@@ -27,6 +27,45 @@ use crate::{
     verify::{self, verify},
 };
 
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    must_ok_msg(result, "expected success")
+}
+
+#[track_caller]
+pub(crate) fn must_ok_msg<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>) -> T {
+    must_some_msg(value, "expected a value")
+}
+
+#[track_caller]
+pub(crate) fn must_some_msg<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn must_err<T, E>(result: Result<T, E>) -> E {
+    must_err_msg(result, "expected an error")
+}
+
+#[track_caller]
+pub(crate) fn must_err_msg<T, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("{msg}"),
+    }
+}
+
 const fn must(ty: Option<Ty>) -> Ty {
     match ty {
         Some(ty) => ty,
@@ -96,7 +135,7 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn pick<T: Copy>(of: &[T], word: u32) -> T {
-    of[word as usize % of.len()]
+    of[crate::index(word) % of.len()]
 }
 
 /// The rows every generated function may name.
@@ -205,14 +244,10 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
         }
         let made = match ty.form() {
             crate::ty::Form::Vector => {
-                let n = ty.const_words() as usize;
+                let n = crate::index(ty.const_words());
                 let bits = ty.bits(self.b.ptr_bits());
-                let mut words = blaze_own::LinearGuard::new(
-        blaze_own::cap::Vec::new(),
-        move |v: blaze_own::cap::Vec<u32>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
-    );
-                with alloc = blaze_own::testing::heap().alloc() { words.resize(n, seed) };
-                let spare = 32 * n as u32 - bits;
+                let mut words = crate::guard_filled(n, seed, blaze_own::testing::heap().alloc());
+                let spare = 32 * ty.const_words() - bits;
                 if spare > 0 {
                     words[n - 1] &= u32::MAX >> spare;
                 }
@@ -222,14 +257,14 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 match ty.elem() {
                     Scalar::Ptr => self.b.null(),
                     Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => {
-                        self.b.fconst(ty, (seed as u128) * 0x9e37_79b9_7f4a_7c15)
+                        self.b.fconst(ty, u128::from(seed) * 0x9e37_79b9_7f4a_7c15)
                     }
                     Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
                         let value = match seed % 4 {
-                            0 => seed as u128,
-                            1 => ((seed as u128) << 40) | 0xffff,
-                            2 => u128::MAX - seed as u128,
-                            _ => (seed as u128) << 100,
+                            0 => u128::from(seed),
+                            1 => (u128::from(seed) << 40) | 0xffff,
+                            2 => u128::MAX - u128::from(seed),
+                            _ => u128::from(seed) << 100,
                         };
                         self.b.iconst(ty, value)
                     }
@@ -241,13 +276,13 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
     }
 
     fn flags(class: FlagClass, word: u32) -> Flags {
-        Flags(class.allowed().0 & word as u8)
+        Flags(class.allowed().0 & word.to_le_bytes()[0])
     }
 
     fn op(&mut self, w: &[u32]) {
         let (a, x, y) = (w[1], w[2], w[3]);
         if y % 7 == 0 {
-            let span = SpanRef { anchor: ContentId([a as u8; 32]), index: x % 3 };
+            let span = SpanRef { anchor: ContentId([a.to_le_bytes()[0]; 32]), index: x % 3 };
             self.b.set_loc(Some(span));
         } else if y % 7 == 1 {
             self.b.set_loc(None);
@@ -358,7 +393,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 let base = self.b.slot_addr(slot);
                 self.keep(base);
                 let usize_ty = self.b.usize_ty();
-                let offset = self.b.iconst(usize_ty, (y % 8) as u128);
+                let offset = self.b.iconst(usize_ty, u128::from(y % 8));
                 let p = self.b.ptr_add(Self::flags(FlagClass::PtrAdd, x), base, offset);
                 self.keep(p);
                 let ty = pick(&[Ty::I8, Ty::I32, Ty::I64, Ty::F64, Ty::PTR, V4I32], a);
@@ -367,10 +402,10 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 } else if ty.elem() == Scalar::Ptr {
                     mem(2, 0, 2, MemAttrsRec::NONNULL | MemAttrsRec::NOUNDEF, None)
                 } else {
-                    MemAttrs::aligned((y % 4) as u8)
+                    MemAttrs::aligned(must_ok(u8::try_from(y % 4)))
                 };
                 let flags = Self::flags(FlagClass::Mem, x >> 2);
-                let loaded = self.b.load(ty, flags, p, (y % 64) as i32 - 8, attrs);
+                let loaded = self.b.load(ty, flags, p, must_ok(i32::try_from(y % 64)) - 8, attrs);
                 self.keep(loaded);
                 let stored = self.value(ty, x);
                 self.b.store(flags, stored, base, 4, attrs);
@@ -482,13 +517,13 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
     /// The arguments block `to` takes.
     fn args(&mut self, to: usize, seed: u32) -> Vec<Value> {
         let tys = self.block_params[to].clone();
-        tys.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(i as u32))).collect()
+        tys.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(must_ok(u32::try_from(i))))).collect()
     }
 
     fn ret(&mut self, seed: u32) {
         let rets = self.rets.clone();
         let values: Vec<Value> =
-            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(i as u32))).collect();
+            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(must_ok(u32::try_from(i))))).collect();
         self.b.ret(&values);
     }
 
@@ -506,7 +541,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
         }
         let term = &plan.blocks[i].term;
         // A target: any block but the entry, which has no predecessors.
-        let target = |word: u32| 1 + word as usize % (n - 1);
+        let target = |word: u32| 1 + crate::index(word) % (n - 1);
         let mut invoked = None;
         match term[0] % 6 {
             0 | 1 if n > 1 => {
@@ -534,7 +569,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 let cases: Vec<(u128, usize, Vec<Value>)> = (0..term[2] % 4)
                     .map(|k| {
                         let to = target(term[1].wrapping_add(k));
-                        (k as u128 * 3 + (bits as u128 % 2), to, self.args(to, k))
+                        (u128::from(k) * 3 + (u128::from(bits) % 2), to, self.args(to, k))
                     })
                     .collect();
                 let cases: Vec<(u128, (Block, &[Value]))> =
@@ -614,10 +649,10 @@ fn a_record_reads_back_as_the_function() {
         let view = func.view();
         let bytes = persist::to_bytes_in(&view, TestHeap);
         let aligned = Aligned::copy_from(&bytes);
-        let read = persist::read(&aligned).expect("a record written reads");
+        let read = must_ok_msg(persist::read(&aligned), "a record written reads");
         assert_eq!(read, view);
         assert_eq!(persist::to_bytes_in(&read, TestHeap), bytes, "a record read and written again is the same bytes");
-        verify(read).expect("a record read is the function verified");
+        must_ok_msg(verify(read), "a record read is the function verified");
     });
 }
 
@@ -640,7 +675,7 @@ fn the_walk_requests_what_the_function_refers_to() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let plan = plan(tape);
         let func = generated(&plan);
-        let requests = build::<RequestsOnly>(&plan).finish().expect("the walk of a valid lowering").0;
+        let requests = must_ok_msg(build::<RequestsOnly>(&plan).finish(), "the walk of a valid lowering").0;
         assert_eq!(requests.refs, func.refs);
         assert_eq!(requests.datas, func.datas);
         assert_eq!(requests.data_bytes, func.data_bytes);
@@ -659,15 +694,15 @@ fn corrupted_bytes_are_refused_without_a_panic() {
         let mut bytes = persist::to_bytes_in(&func.view(), TestHeap);
         let flips = tape.vec(1..=4, "flips", |tape| (tape.int::<u32>("flip at"), tape.int::<u8>("flip bits")));
         for (at, byte) in flips {
-            let at = at as usize % bytes.len();
+            let at = crate::index(at) % bytes.len();
             bytes[at] ^= byte | 1;
         }
         let aligned = Aligned::copy_from(&bytes);
-        if let Ok(view) = persist::read(&aligned)
-            && verify(view).is_ok()
-        {
-            let text = print(view);
-            assert_eq!(parse_in(&text, TestHeap).map(|it| print(it.view())).as_deref(), Ok(text.as_str()));
+        if let Ok(view) = persist::read(&aligned) {
+            if verify(view).is_ok() {
+                let text = print(view);
+                assert_eq!(parse_in(&text, TestHeap).map(|it| print(it.view())).as_deref(), Ok(text.as_str()));
+            }
         }
     });
 }
@@ -691,9 +726,12 @@ fn corrupted_columns_case(tape: &Tape) {
     };
     if !column.is_empty() {
         let len = column.len();
-        column[at as usize % len] = word;
+        column[crate::index(at) % len] = word;
     }
-    let _ = verify(func.view());
+    // A mutation can still be valid. Any accepted body must remain structurally sound.
+    if let Ok(verified) = verify(func.view()) {
+        must_ok_msg(verify::structure(verified.view()), "verified mutated body has valid columns");
+    }
 }
 
 /// The function of the text form's example, built by hand.
@@ -715,7 +753,7 @@ fn example() -> Func<TestHeap> {
     b.begin(done);
     let result = b.param(Ty::I64);
     b.ret(&[result]);
-    b.finish_checked().expect("the example is valid")
+    must_ok_msg(b.finish_checked(), "the example is valid")
 }
 
 const EXAMPLE: &str = "\
@@ -741,7 +779,7 @@ block2 normal:
 fn the_example_prints_as_written_and_parses_as_built() {
     let built = example();
     assert_eq!(print(built.view()), EXAMPLE);
-    let parsed = parse_in(EXAMPLE, TestHeap).expect("the example parses");
+    let parsed = must_ok_msg(parse_in(EXAMPLE, TestHeap), "the example parses");
     assert_eq!(parsed.view(), built.view());
 }
 
@@ -766,7 +804,7 @@ fn naked_asm_requires_a_naked_function() {
     b.begin(entry);
     b.asm(asm, Ty::NONE, &[]);
     b.unreachable();
-    let mut func = b.finish_checked().expect("naked assembly in a naked function");
+    let mut func = must_ok_msg(b.finish_checked(), "naked assembly in a naked function");
     func.head.attrs &= !FnAttrs::NAKED;
     assert_eq!(refused(&func), "a `naked_asm!` block outside a naked function");
 }
@@ -787,19 +825,20 @@ fn a_use_its_value_does_not_dominate_is_refused() {
     b.jump((join, &[]));
     b.begin(join);
     b.ret(&[only_left]);
-    match b.finish_checked() {
-        Err(BuildError::Verify(error)) => assert_eq!(error.rule, "a use its value does not dominate"),
-        other => panic!("{other:?}"),
-    }
+    let result = b.finish_checked();
+    let Err(BuildError::Verify(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.rule, "a use its value does not dominate");
 }
 
 #[test]
 fn each_broken_rule_is_refused() {
     // The control: the example verifies.
     let base = example();
-    verify(base.view()).expect("the control verifies");
+    must_ok_msg(verify(base.view()), "the control verifies");
     // The last instruction of an operation.
-    let at = |func: &Func<TestHeap>, op: Op| func.ops.iter().rposition(|&it| it == op as u8).expect("the operation");
+    let at = |func: &Func<TestHeap>, op: Op| must_some_msg(func.ops.iter().rposition(|&it| it == op.to_byte()), "the operation");
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);
@@ -822,17 +861,17 @@ fn each_broken_rule_is_refused() {
 
     let mut func = base.clone();
     let ret = at(&func, Op::Return);
-    let first = func.data[ret] as usize;
+    let first = crate::index(func.data[ret]);
     func.extra[first + 1] = 1_000;
     assert_eq!(refused(&func), "a value past the last instruction");
 
     let mut func = base.clone();
-    func.block_kinds[1] = BlockKind::Cleanup as u8;
+    func.block_kinds[1] = BlockKind::Cleanup.to_byte();
     assert_eq!(refused(&func), "a landing block whose parameters are not the one exception pointer");
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);
-    let first = func.data[br] as usize;
+    let first = crate::index(func.data[br]);
     // The branch's false edge (after the condition and the true edge's block and count) goes
     // to the entry.
     func.extra[first + 3] = 0;
@@ -840,13 +879,13 @@ fn each_broken_rule_is_refused() {
 
     let mut func = base.clone();
     let trap = at(&func, Op::Trap);
-    func.ops[trap] = Op::Unreachable as u8;
+    func.ops[trap] = Op::Unreachable.to_byte();
     func.data[trap] = 5;
     assert_eq!(refused(&func), "a `data` word where its operation has no operand");
 
     let mut func = base.clone();
     let trap = at(&func, Op::Trap);
-    func.ops[trap] = Op::Fence as u8;
+    func.ops[trap] = Op::Fence.to_byte();
     func.data[trap] = 0;
     assert_eq!(refused(&func), "a block whose last instruction is not a terminator");
 
@@ -867,12 +906,11 @@ fn a_jump_to_a_landing_block_is_refused() {
     b.begin(landing);
     let exception = b.param(Ty::PTR);
     b.resume(exception);
-    match b.finish_checked() {
-        Err(BuildError::Verify(error)) => {
-            assert_eq!(error.rule, "a jump to a landing block, which only unwind edges reach")
-        }
-        other => panic!("{other:?}"),
-    }
+    let result = b.finish_checked();
+    let Err(BuildError::Verify(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.rule, "a jump to a landing block, which only unwind edges reach");
 }
 
 #[test]
@@ -885,10 +923,11 @@ fn atomics_refuse_orderings_their_operation_cannot_have() {
     let p = b.param(Ty::PTR);
     b.atomic_load(Ty::I64, Flags::NONE.with_ordering(Ordering::Release), p, MemAttrs::aligned(3));
     b.ret(&[]);
-    match b.finish_checked() {
-        Err(BuildError::Verify(error)) => assert_eq!(error.rule, "an atomic load that releases"),
-        other => panic!("{other:?}"),
-    }
+    let result = b.finish_checked();
+    let Err(BuildError::Verify(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.rule, "an atomic load that releases");
 }
 
 #[test]
@@ -919,18 +958,18 @@ fn constants_take_the_narrowest_form() {
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let small = b.iconst(Ty::I64, u64::MAX as u128);
+    let small = b.iconst(Ty::I64, u128::from(u64::MAX));
     let wide = b.iconst(Ty::I64, 1 << 40);
     let byte = b.iconst(Ty::I8, 0x1ff);
     b.ret(&[]);
-    let func = b.finish_checked().expect("valid");
+    let func = must_ok_msg(b.finish_checked(), "valid");
     let view = func.view();
     assert_eq!(view.op(small.index()), Op::Iconst, "-1 fits a word sign-extended");
     assert_eq!(view.data[small.index()], u32::MAX);
     assert_eq!(view.op(wide.index()), Op::IconstWide);
     assert_eq!(view.operands(wide.index()).constant(), &[0u32, 1 << 8][..]);
     assert_eq!(view.data[byte.index()], 0xff, "a constant is truncated to its width");
-    let _ = verify::structure(view);
+    must_ok_msg(verify::structure(view), "constant columns are well formed");
 }
 
 /// The access cap (`Builder::cap_access_align`) lowers every later plain access's claimed
@@ -955,7 +994,7 @@ fn the_access_cap_lowers_later_accesses_only() {
     b.store(Flags::NONE, before, p, 5, MemAttrs::aligned(2));
     b.store(Flags::NONE, after, p, 9, MemAttrs::aligned(2));
     b.ret(&[]);
-    let func = b.finish_checked().expect("the capped function is valid");
+    let func = must_ok_msg(b.finish_checked(), "the capped function is valid");
     let text = print(func.view());
     assert!(text.contains("mem m0 = align 2 src_align 0"), "the access before the cap keeps its alignment:\n{text}");
     assert!(text.contains("v1 = load i32 v0, 0 !m0\n"), "the access before the cap claims its alignment:\n{text}");

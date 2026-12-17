@@ -21,12 +21,12 @@
 
 use core::fmt;
 
-use blaze_int::{Int, idx};
+use blaze_int::idx;
 use blaze_own::cap::{String, Vec};
-use blaze_own::Alloc;
+use blaze_own::{ABTreeSet, Alloc};
 
 use crate::bv_lrat::{
-    count32, width_mask as bv_mask, sign_extend_u64 as bv_sign_extend,
+    width_mask as bv_mask, sign_extend_u64 as bv_sign_extend,
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratTrimStats,
     PredId, prove_bv,
 };
@@ -37,6 +37,10 @@ use crate::pcc::{
 
 /// Maximum recursion depth allowed when traversing a [`RuleExpr`] DAG.
 const MAX_EXPR_DEPTH: u32 = 64;
+
+/// Each expanded occurrence weighs at least one. Matching and substitution may
+/// visit every pair of occurrences, even for shallow, heavily shared DAGs.
+const MAX_EXPANDED_WEIGHT: u32 = 1024;
 
 /// Number of edge-case + deterministic SplitMix64 concrete bitvector tests executed in Gate 1.
 const GATE1_FUZZ_CASES: u32 = 256;
@@ -141,7 +145,7 @@ pub struct RuleArena<'a> {
 
 impl fmt::Debug for RuleArena<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RuleArena").field("exprs", &self.exprs.0.as_slice()).finish()
+        f.debug_struct("RuleArena").field("exprs", &self.exprs.as_slice()).finish()
     }
 }
 
@@ -151,21 +155,25 @@ impl<'a> RuleArena<'a> {
     }
 
     fn clone_into<'b>(&self) -> RuleArena<'b> using alloc: Alloc<'b> {
-        let exprs = guard(Vec::from_slice(self.exprs.0.as_slice()), alloc);
+        let exprs = guard(Vec::from_slice(self.exprs.as_slice()), alloc);
         RuleArena { exprs }
     }
 
     #[inline]
     pub fn get(&self, id: RuleExprId) -> Option<RuleExpr> {
-        self.exprs.0.as_slice().get(idx(id.0)).copied()
+        self.exprs.as_slice().get(idx(id.0)).copied()
     }
 
     #[inline]
     pub fn push(&mut self, expr: RuleExpr) -> RuleExprId {
-        let id = count32(self.exprs.0.len());
-        with alloc = self.exprs.1 {
-            self.exprs.0.push(expr);
+        // Reserve a permanently invalid handle when the ID space is exhausted.
+        let Ok(id) = u32::try_from(self.exprs.len()) else {
+            return RuleExprId(u32::MAX);
+        };
+        if id == u32::MAX {
+            return RuleExprId(u32::MAX);
         }
+        self.exprs.push(expr);
         RuleExprId(id)
     }
 
@@ -263,7 +271,7 @@ impl<'a> RuleArena<'a> {
     /// Formats `id` into deterministic canonical prefix/infix S-expression text.
     pub fn format_expr<'b>(&self, id: RuleExprId) -> Guarded<'b, String> using alloc: Alloc<'b> {
         let mut out = guard(String::new(), alloc);
-        self.fmt_into(id, 0, &mut out.0);
+        self.fmt_into(id, 0, out.get_mut());
         out
     }
 
@@ -272,10 +280,18 @@ impl<'a> RuleArena<'a> {
         rule: &RewriteRule<'_>,
         last: Option<RuleExprId>,
     ) -> Guarded<'b, String> using alloc: Alloc<'b> {
-        let mut out = self.format_expr(rule.lhs);
-        for id in [Some(rule.rhs), last].into_iter().flatten() {
-            out.0.push_str(" -> ");
-            self.fmt_into(id, 0, &mut out.0);
+        // Every operator weighs at least one. Large witnesses use scratch IDs instead
+        // of printing exponentially many paths through the same shared subgraph.
+        let mut out = guard(String::new(), alloc);
+        for id in [Some(rule.lhs), Some(rule.rhs), last].into_iter().flatten() {
+            if !out.as_str().is_empty() {
+                out.get_mut().push_str(" -> ");
+            }
+            if (1..=MAX_EXPANDED_WEIGHT).contains(&kbo_weight(self, id)) {
+                self.fmt_into(id, 0, out.get_mut());
+            } else {
+                format_into(out.get_mut(), format_args!("#{}", id.0));
+            }
         }
         out
     }
@@ -409,38 +425,129 @@ pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+#[derive(Clone, Copy)]
+enum Visit {
+    Unseen,
+    Active,
+    Done(u32),
+}
+
+// Each reachable ID occurs once after all its children, even for forward references.
+// Keep the height of completed subgraphs so a longer second path cannot hide excess depth.
+struct RuleDag<'a> {
+    order: Guarded<'a, Vec<RuleExprId>>,
+    var_slots: usize,
+}
+
 fn validate_expr_dag<'a>(
+    arena: &RuleArena<'_>,
+    roots: &[RuleExprId],
+) -> Result<RuleDag<'a>, Guarded<'a, String>> using alloc: Alloc<'a> {
+    let mut visits = guard(Vec::from_elem(Visit::Unseen, arena.exprs.len()), alloc);
+    let mut dag = RuleDag { order: guard(Vec::new(), alloc), var_slots: 0 };
+    for &id in roots {
+        visit_expr(arena, id, 0, visits.get_mut().as_mut_slice(), &mut dag)?;
+    }
+    Ok(dag)
+}
+
+fn visit_expr<'a>(
     arena: &RuleArena<'_>,
     id: RuleExprId,
     depth: u32,
-) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
+    visits: &mut [Visit],
+    dag: &mut RuleDag<'a>,
+) -> Result<u32, Guarded<'a, String>> using alloc: Alloc<'a> {
     if depth >= MAX_EXPR_DEPTH {
         return Err(format_scratch(alloc, format_args!("rule expression exceeded max depth {MAX_EXPR_DEPTH}")));
     }
-    let Some(expr) = arena.get(id) else {
+    let (Some(expr), Some(visit)) = (arena.get(id), visits.get_mut(idx(id.0))) else {
         return Err(format_scratch(alloc, format_args!("rule expression id {} out of bounds", id.0)));
     };
-    for child in expr.children() {
-        validate_expr_dag(arena, child, depth + 1)?;
+    match *visit {
+        Visit::Unseen => (),
+        Visit::Active => {
+            return Err(format_scratch(alloc, format_args!("cycle at rule expression {}", id.0)));
+        }
+        Visit::Done(height) => {
+            if depth + height > MAX_EXPR_DEPTH {
+                return Err(format_scratch(alloc, format_args!("rule expression exceeded max depth {MAX_EXPR_DEPTH}")));
+            }
+            return Ok(height);
+        }
     }
-    Ok(())
+    *visit = Visit::Active;
+    let mut height = 1u32;
+    for child in expr.children() {
+        height = height.max(1 + visit_expr(arena, child, depth + 1, visits, dag)?);
+    }
+    if let RuleExpr::Var(v) = expr {
+        dag.var_slots = dag.var_slots.max(usize::from(v) + 1);
+    }
+    let Some(visit) = visits.get_mut(idx(id.0)) else {
+        return Err(format_scratch(alloc, format_args!("missing visit for rule expression {}", id.0)));
+    };
+    *visit = Visit::Done(height);
+    dag.order.get_mut().push(id);
+    Ok(height)
 }
 
-fn collect_vars(arena: &RuleArena<'_>, id: RuleExprId, out: &mut Vec<u16>, depth: u32) using alloc: Alloc<'_> {
-    if depth >= MAX_EXPR_DEPTH {
-        return;
+// Preflight the two operations that need trees rather than DAGs: enumerating
+// one-step rewrites and serializing the certificate's expression text.
+fn validate_rule_dag<'a>(
+    arena: &RuleArena<'_>,
+    rule: &RewriteRule<'_>,
+) -> Result<RuleDag<'a>, OptGateReject<'a>> using alloc: Alloc<'a> {
+    let dag = validate_expr_dag(arena, &[rule.lhs, rule.rhs])
+        .map_err(|reason| OptGateReject::InvalidRule { reason })?;
+    let mut weights = guard(Vec::from_elem(0u64, arena.exprs.len()), alloc);
+    let lhs = kbo_weight_inner(arena, &dag, rule.lhs, weights.get_mut().as_mut_slice());
+    let rhs = weights.as_slice().get(idx(rule.rhs.0)).copied();
+    if let (Some(l), Some(r)) = (lhs, rhs) {
+        if l.max(r) <= u64::from(MAX_EXPANDED_WEIGHT) {
+            return Ok(dag);
+        }
     }
-    let Some(expr) = arena.get(id) else {
-        return;
-    };
-    if let RuleExpr::Var(v) = expr {
-        if !out.as_slice().contains(&v) {
+    Err(OptGateReject::InvalidRule {
+        reason: format_scratch(
+            alloc,
+            format_args!("expanded rule weight exceeds {MAX_EXPANDED_WEIGHT}"),
+        ),
+    })
+}
+
+fn collect_vars<'a>(
+    arena: &RuleArena<'_>,
+    dag: &RuleDag<'_>,
+    lhs: RuleExprId,
+    out: &mut Vec<u16>,
+) -> Result<(), OptGateReject<'a>> using alloc: Alloc<'a> {
+    let mut seen = guard(Vec::from_elem(false, dag.var_slots), alloc);
+    // The first root's postorder is a prefix. Any new variable after it is unbound.
+    let mut in_rhs = false;
+    for &id in dag.order.as_slice() {
+        let invalid = || OptGateReject::InvalidRule {
+            reason: format_scratch(alloc, format_args!("invalid node or variable for expression {}", id.0)),
+        };
+        if let RuleExpr::Var(v) = arena.get(id).ok_or_else(invalid)? {
+            let slot = seen.get_mut().as_mut_slice().get_mut(usize::from(v)).ok_or_else(invalid)?;
+            if !*slot {
+                if in_rhs {
+                    return Err(OptGateReject::UnboundRhsVar { var: v });
+                }
+                *slot = true;
+            }
+        }
+        if id == lhs {
+            in_rhs = true;
+        }
+    }
+    for (v, &present) in (0..=u16::MAX).zip(seen.as_slice()) {
+        if present {
             out.push(v);
         }
     }
-    for child in expr.children() {
-        collect_vars(arena, child, out, depth + 1);
-    }
+    Ok(())
 }
 
 // ============================================================================
@@ -455,114 +562,89 @@ pub fn eval_expr_poison(
     width: u8,
     env: &[(u16, u64)],
 ) -> Option<u64> {
-    eval_expr_inner(arena, id, width, env, 0)
+    if width == 0 || width > 64 {
+        return None;
+    }
+    with alloc = arena.exprs.allocator() {
+        let dag = match validate_expr_dag(arena, &[id]) {
+            Ok(dag) => dag,
+            Err(_) => return None,
+        };
+        let mut vars = guard(Vec::from_elem(0u64, dag.var_slots), alloc);
+        let mut values = guard(Vec::from_elem(None, arena.exprs.len()), alloc);
+        eval_expr_inner(arena, &dag, width, env, vars.get_mut().as_mut_slice(), values.get_mut().as_mut_slice())?;
+        *values.as_slice().get(idx(id.0))?
+    }
 }
 
 fn eval_expr_inner(
     arena: &RuleArena<'_>,
-    id: RuleExprId,
+    dag: &RuleDag<'_>,
     width: u8,
     env: &[(u16, u64)],
-    depth: u32,
-) -> Option<u64> {
-    if depth >= MAX_EXPR_DEPTH {
-        return None;
+    vars: &mut [u64],
+    values: &mut [Option<u64>],
+) -> Option<()> {
+    // Preserve first-binding wins. Unbound variables read as zero.
+    vars.fill(0);
+    for &(v, val) in env.iter().rev() {
+        if let Some(slot) = vars.get_mut(usize::from(v)) {
+            *slot = val;
+        }
     }
+    for &id in dag.order.as_slice() {
+        let value = eval_node(arena.get(id)?, width, vars, values);
+        *values.get_mut(idx(id.0))? = value;
+    }
+    Some(())
+}
+
+fn eval_node(expr: RuleExpr, width: u8, vars: &[u64], values: &[Option<u64>]) -> Option<u64> {
     let mask = bv_mask(width);
-    let expr = arena.get(id)?;
+    let value = |id: RuleExprId| values.get(idx(id.0)).copied().flatten();
     match expr {
-        RuleExpr::Var(v) => {
-            for &(k, val) in env {
-                if k == v {
-                    return Some(val & mask);
-                }
-            }
-            Some(0)
-        }
+        RuleExpr::Var(v) => Some(*vars.get(usize::from(v))? & mask),
         RuleExpr::Const(c) => Some(c & mask),
-        RuleExpr::Neg(a) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            Some(av.wrapping_neg() & mask)
-        }
-        RuleExpr::Not(a) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            Some((!av) & mask)
-        }
-        RuleExpr::Add(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some(av.wrapping_add(bv) & mask)
-        }
-        RuleExpr::Sub(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some(av.wrapping_sub(bv) & mask)
-        }
-        RuleExpr::Mul(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some(av.wrapping_mul(bv) & mask)
-        }
-        RuleExpr::And(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some((av & bv) & mask)
-        }
-        RuleExpr::Or(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some((av | bv) & mask)
-        }
-        RuleExpr::Xor(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some((av ^ bv) & mask)
-        }
+        RuleExpr::Neg(a) => Some(value(a)?.wrapping_neg() & mask),
+        RuleExpr::Not(a) => Some(!value(a)? & mask),
+        RuleExpr::Add(a, b) => Some(value(a)?.wrapping_add(value(b)?) & mask),
+        RuleExpr::Sub(a, b) => Some(value(a)?.wrapping_sub(value(b)?) & mask),
+        RuleExpr::Mul(a, b) => Some(value(a)?.wrapping_mul(value(b)?) & mask),
+        RuleExpr::And(a, b) => Some(value(a)? & value(b)?),
+        RuleExpr::Or(a, b) => Some(value(a)? | value(b)?),
+        RuleExpr::Xor(a, b) => Some(value(a)? ^ value(b)?),
         RuleExpr::Shl(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
+            let av = value(a)?;
+            let bv = value(b)?;
             if bv >= u64::from(width) {
                 return None;
             }
-            let sh: u32 = bv.truncate_to();
+            let Ok(sh) = u32::try_from(bv) else { return None };
             Some(av.wrapping_shl(sh) & mask)
         }
         RuleExpr::Lshr(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
+            let av = value(a)?;
+            let bv = value(b)?;
             if bv >= u64::from(width) {
                 return None;
             }
-            let sh: u32 = bv.truncate_to();
+            let Ok(sh) = u32::try_from(bv) else { return None };
             Some(av.wrapping_shr(sh) & mask)
         }
         RuleExpr::Ashr(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
+            let av = value(a)?;
+            let bv = value(b)?;
             if bv >= u64::from(width) {
                 return None;
             }
-            let sh: u32 = bv.truncate_to();
+            let Ok(sh) = u32::try_from(bv) else { return None };
             let signed = bv_sign_extend(av, width);
-            Some((signed >> sh).cast_unsigned() & mask)
+            Some(u64::from_ne_bytes((signed >> sh).to_ne_bytes()) & mask)
         }
-        RuleExpr::IcmpEq(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some(if av == bv { 1 & mask } else { 0 })
-        }
-        RuleExpr::IcmpNe(a, b) => {
-            let av = eval_expr_inner(arena, a, width, env, depth + 1)?;
-            let bv = eval_expr_inner(arena, b, width, env, depth + 1)?;
-            Some(if av != bv { 1 & mask } else { 0 })
-        }
+        RuleExpr::IcmpEq(a, b) => Some(u64::from(value(a)? == value(b)?) & mask),
+        RuleExpr::IcmpNe(a, b) => Some(u64::from(value(a)? != value(b)?) & mask),
         RuleExpr::Select { cond, then_val, else_val } => {
-            let cv = eval_expr_inner(arena, cond, width, env, depth + 1)?;
-            if cv != 0 {
-                eval_expr_inner(arena, then_val, width, env, depth + 1)
-            } else {
-                eval_expr_inner(arena, else_val, width, env, depth + 1)
-            }
+            value(if value(cond)? != 0 { then_val } else { else_val })
         }
     }
 }
@@ -591,6 +673,7 @@ fn edge_case_corpus(width: u8) -> [u64; 12] {
 fn run_gate1_fuzz<'a>(
     arena: &RuleArena<'_>,
     rule: &RewriteRule<'_>,
+    dag: &RuleDag<'_>,
     vars: &[u16],
 ) -> Result<u32, OptGateReject<'a>> using alloc: Alloc<'a> {
     let mask = bv_mask(rule.width);
@@ -601,9 +684,22 @@ fn run_gate1_fuzz<'a>(
         ^ u64::from(rule.lhs.0)
         ^ (u64::from(rule.rhs.0) << 16);
 
-    let check_env = |cur_env: Guarded<'a, Vec<(u16, u64)>>| {
-        let lv = eval_expr_poison(arena, rule.lhs, rule.width, cur_env.0.as_slice());
-        let rv = eval_expr_poison(arena, rule.rhs, rule.width, cur_env.0.as_slice());
+    let mut bindings = guard(Vec::from_elem(0u64, dag.var_slots), alloc);
+    let mut values = guard(Vec::from_elem(None, arena.exprs.len()), alloc);
+    let mut check_env = |cur_env: Guarded<'a, Vec<(u16, u64)>>| {
+        let invalid = || OptGateReject::InvalidRule {
+            reason: format_scratch(alloc, format_args!("missing expression during rule evaluation")),
+        };
+        eval_expr_inner(
+            arena,
+            dag,
+            rule.width,
+            cur_env.as_slice(),
+            bindings.get_mut().as_mut_slice(),
+            values.get_mut().as_mut_slice(),
+        ).ok_or_else(invalid)?;
+        let lv = *values.as_slice().get(idx(rule.lhs.0)).ok_or_else(invalid)?;
+        let rv = *values.as_slice().get(idx(rule.rhs.0)).ok_or_else(invalid)?;
         let ok = match rule.kind {
             RuleKind::Canonical => match lv {
                 Some(l) => rv == Some(l),
@@ -626,8 +722,8 @@ fn run_gate1_fuzz<'a>(
 
     // 1. Uniform edge-case assignments.
     for &e in &edges {
-        env.0.clear();
-        env.0.extend_from_iter(vars.iter().map(|&v| (v, e)));
+        env.get_mut().clear();
+        env.get_mut().extend_from_iter(vars.iter().map(|&v| (v, e)));
         env = check_env(env)?;
         cases += 1;
     }
@@ -640,10 +736,10 @@ fn run_gate1_fuzz<'a>(
                 if cases >= GATE1_FUZZ_CASES {
                     break;
                 }
-                env.0.clear();
+                env.get_mut().clear();
                 for (pos, &v) in vars.iter().enumerate() {
                     let val = if (pos & 1) == 0 { ea } else { eb };
-                    env.0.push((v, val));
+                    env.get_mut().push((v, val));
                 }
                 env = check_env(env)?;
                 cases += 1;
@@ -653,10 +749,10 @@ fn run_gate1_fuzz<'a>(
 
     // 3. Deterministic SplitMix64 sampling up to 256 total vectors.
     while cases < GATE1_FUZZ_CASES {
-        env.0.clear();
+        env.get_mut().clear();
         for &v in vars {
             let raw = splitmix64(&mut rng_state);
-            env.0.push((v, raw & mask));
+            env.get_mut().push((v, raw & mask));
         }
         env = check_env(env)?;
         cases += 1;
@@ -669,18 +765,40 @@ fn run_gate1_fuzz<'a>(
 // Gate 1b & Gate 3a Helpers: Structural Matching, Substitution, and Rewriting
 // ============================================================================
 
-fn expr_structurally_eq(arena: &RuleArena<'_>, a: RuleExprId, b: RuleExprId, depth: u32) -> bool {
+fn expr_structurally_eq(arena: &RuleArena<'_>, a: RuleExprId, b: RuleExprId) -> bool {
     if a == b {
-        return true;
+        return arena.get(a).is_some();
     }
+    let mut equal = ABTreeSet::new_in(arena.exprs.allocator());
+    equal_pair(arena, a, b, 0, &mut equal)
+}
+
+fn equal_pair(
+    arena: &RuleArena<'_>,
+    a: RuleExprId,
+    b: RuleExprId,
+    depth: u32,
+    equal: &mut ABTreeSet<'_, (RuleExprId, RuleExprId)>,
+) -> bool {
     if depth >= MAX_EXPR_DEPTH {
         return false;
     }
     let (Some(ea), Some(eb)) = (arena.get(a), arena.get(b)) else {
         return false;
     };
-    ea.same_head(eb)
-        && ea.children().zip(eb.children()).all(|(x, y)| expr_structurally_eq(arena, x, y, depth + 1))
+    if a == b || equal.contains(&(a, b)) {
+        return true;
+    }
+    if !ea.same_head(eb) {
+        return false;
+    }
+    for (x, y) in ea.children().zip(eb.children()) {
+        if !equal_pair(arena, x, y, depth + 1, equal) {
+            return false;
+        }
+    }
+    equal.insert((a, b));
+    true
 }
 
 fn match_pattern(
@@ -699,7 +817,7 @@ fn match_pattern(
     if let RuleExpr::Var(v) = pe {
         for &(bound_v, bound_id) in subst.as_slice() {
             if bound_v == v {
-                return expr_structurally_eq(arena, bound_id, target, 0);
+                return expr_structurally_eq(arena, bound_id, target);
             }
         }
         subst.push((v, target));
@@ -724,83 +842,79 @@ fn instantiate_subst(
     template: RuleExprId,
     subst: &[(u16, RuleExprId)],
     depth: u32,
-) -> RuleExprId {
+) -> Option<RuleExprId> {
     if depth >= MAX_EXPR_DEPTH {
-        return template;
+        return None;
     }
-    let Some(expr) = arena.get(template) else {
-        return template;
-    };
+    let expr = arena.get(template)?;
     if let RuleExpr::Var(v) = expr {
         for &(bv, bid) in subst {
             if bv == v {
-                return bid;
+                return Some(bid);
             }
         }
-        return template;
+        return None;
     }
     if matches!(expr, RuleExpr::Const(_)) {
-        return template;
+        return Some(template);
     }
     let mut parent = expr;
     for child in parent.child_slots().into_iter().flatten() {
-        *child = instantiate_subst(arena, *child, subst, depth + 1);
+        *child = instantiate_subst(arena, *child, subst, depth + 1)?;
     }
-    arena.push(parent)
+    let id = arena.push(parent);
+    arena.get(id).map(|_| id)
 }
 
 /// Collects every single-step rewrite of `term` obtained by applying `rule_lhs => rule_rhs` at the
 /// root or any subexpression position.
-fn collect_one_step_rewrites(
+fn collect_one_step_rewrites<'a>(
     arena: &mut RuleArena<'_>,
     term: RuleExprId,
     rule_lhs: RuleExprId,
     rule_rhs: RuleExprId,
     out: &mut Vec<RuleExprId>,
     depth: u32,
-) using alloc: Alloc<'_> {
+) -> Result<(), OptGateReject<'a>> using alloc: Alloc<'a> {
+    let invalid = || OptGateReject::InvalidRule {
+        reason: format_scratch(alloc, format_args!("invalid or oversized rewrite at expression {}", term.0)),
+    };
     if depth >= MAX_EXPR_DEPTH {
-        return;
+        return Err(invalid());
     }
+    let expr = arena.get(term).ok_or_else(invalid)?;
 
     // 1. Try rewriting at the current node.
     let mut subst = guard(Vec::new(), alloc);
-    if match_pattern(arena, rule_lhs, term, &mut subst.0, 0) {
-        let rewritten = instantiate_subst(arena, rule_rhs, subst.0.as_slice(), 0);
+    if match_pattern(arena, rule_lhs, term, subst.get_mut(), 0) {
+        let rewritten = instantiate_subst(arena, rule_rhs, subst.as_slice(), 0).ok_or_else(invalid)?;
         out.push(rewritten);
     }
 
     // 2. Try rewriting inside each immediate child and rebuilding the parent node.
-    let Some(expr) = arena.get(term) else {
-        return;
-    };
     for (i, child) in expr.children().enumerate() {
         let mut sub = guard(Vec::new(), alloc);
-        collect_one_step_rewrites(arena, child, rule_lhs, rule_rhs, &mut sub.0, depth + 1);
-        for &replacement in sub.0.as_slice() {
+        collect_one_step_rewrites(arena, child, rule_lhs, rule_rhs, sub.get_mut(), depth + 1)?;
+        for &replacement in sub.as_slice() {
             let mut parent = expr;
-            *parent.child_slots()[i].take().expect("enumerated child slot") = replacement;
-            out.push(arena.push(parent));
+            let slot = parent.child_slots().into_iter().flatten().nth(i).ok_or_else(invalid)?;
+            *slot = replacement;
+            let id = arena.push(parent);
+            arena.get(id).ok_or_else(invalid)?;
+            out.push(id);
         }
     }
+    Ok(())
 }
 
-fn expr_contains_subterm(
+fn expr_contains_subterm<'a>(
     arena: &RuleArena<'_>,
     haystack: RuleExprId,
     needle: RuleExprId,
-    depth: u32,
-) -> bool {
-    if depth >= MAX_EXPR_DEPTH {
-        return false;
-    }
-    if expr_structurally_eq(arena, haystack, needle, 0) {
-        return true;
-    }
-    let Some(expr) = arena.get(haystack) else {
-        return false;
-    };
-    expr.children().any(|child| expr_contains_subterm(arena, child, needle, depth + 1))
+) -> Result<bool, OptGateReject<'a>> using alloc: Alloc<'a> {
+    let dag = validate_expr_dag(arena, &[haystack])
+        .map_err(|reason| OptGateReject::InvalidRule { reason })?;
+    Ok(dag.order.as_slice().iter().rev().any(|&id| expr_structurally_eq(arena, id, needle)))
 }
 
 /// Gate 1b: checks whether any rule in `existing_rules` already subsumes `candidate`
@@ -817,10 +931,18 @@ fn check_subsumption<'a>(
         if ex.width != candidate.width {
             continue;
         }
-        rewrites.0.clear();
-        collect_one_step_rewrites(&mut scratch, candidate.lhs, ex.lhs, ex.rhs, &mut rewrites.0, 0);
-        for &rewritten in rewrites.0.as_slice() {
-            if expr_structurally_eq(&scratch, rewritten, candidate.rhs, 0) {
+        // Check references in the original arena before scratch insertions can alias them.
+        let dag = validate_rule_dag(arena, ex)?;
+        let mut vars = guard(Vec::new(), alloc);
+        collect_vars(arena, &dag, ex.lhs, vars.get_mut())?;
+        rewrites.get_mut().clear();
+        collect_one_step_rewrites(&mut scratch, candidate.lhs, ex.lhs, ex.rhs, rewrites.get_mut(), 0)?;
+        if !rewrites.is_empty() {
+            validate_expr_dag(&scratch, rewrites.as_slice())
+                .map_err(|reason| OptGateReject::InvalidRule { reason })?;
+        }
+        for &rewritten in rewrites.as_slice() {
+            if expr_structurally_eq(&scratch, rewritten, candidate.rhs) {
                 return Err(OptGateReject::SubsumedBy {
                     existing_rule: ex.name,
                 });
@@ -836,47 +958,55 @@ fn check_subsumption<'a>(
 
 fn lower_expr_bv_poison(
     arena: &RuleArena<'_>,
-    id: RuleExprId,
+    dag: &RuleDag<'_>,
     width: u8,
-    var_map: &[(u16, BvId)],
+    var_map: &[Option<BvId>],
     b: &mut BvBuilder<'_>,
-) -> (BvId, PredId) {
-    let Some(expr) = arena.get(id) else {
-        return (b.bv_const(0, width), b.pred_const(false));
-    };
-    match expr {
+    memo: &mut [Option<(BvId, PredId)>],
+) -> Option<()> {
+    for &id in dag.order.as_slice() {
+        let lowered = lower_node(arena.get(id)?, width, var_map, b, memo)?;
+        *memo.get_mut(idx(id.0))? = Some(lowered);
+    }
+    Some(())
+}
+
+fn lower_node(
+    expr: RuleExpr,
+    width: u8,
+    var_map: &[Option<BvId>],
+    b: &mut BvBuilder<'_>,
+    memo: &[Option<(BvId, PredId)>],
+) -> Option<(BvId, PredId)> {
+    let get = |id: RuleExprId| memo.get(idx(id.0)).copied().flatten();
+    Some(match expr {
         RuleExpr::Var(v) => {
-            for &(k, bvid) in var_map {
-                if k == v {
-                    return (bvid, b.pred_const(true));
-                }
-            }
-            (b.bv_const(0, width), b.pred_const(true))
+            (var_map.get(usize::from(v)).copied().flatten()?, b.pred_const(true))
         }
         RuleExpr::Const(c) => (b.bv_const(c & bv_mask(width), width), b.pred_const(true)),
         RuleExpr::Neg(a) => {
-            let (av, a_ok) = lower_expr_bv_poison(arena, a, width, var_map, b);
+            let (av, a_ok) = get(a)?;
             (b.bv_un(BvUnOp::Neg, av), a_ok)
         }
         RuleExpr::Not(a) => {
-            let (av, a_ok) = lower_expr_bv_poison(arena, a, width, var_map, b);
+            let (av, a_ok) = get(a)?;
             (b.bv_un(BvUnOp::Not, av), a_ok)
         }
-        RuleExpr::Add(a, c) => lower_total_bin(arena, a, c, BvBinOp::Add, width, var_map, b),
-        RuleExpr::Sub(a, c) => lower_total_bin(arena, a, c, BvBinOp::Sub, width, var_map, b),
-        RuleExpr::Mul(a, c) => lower_total_bin(arena, a, c, BvBinOp::Mul, width, var_map, b),
-        RuleExpr::And(a, c) => lower_total_bin(arena, a, c, BvBinOp::BitAnd, width, var_map, b),
-        RuleExpr::Or(a, c) => lower_total_bin(arena, a, c, BvBinOp::BitOr, width, var_map, b),
-        RuleExpr::Xor(a, c) => lower_total_bin(arena, a, c, BvBinOp::BitXor, width, var_map, b),
-        RuleExpr::Shl(a, c) => lower_shift_poison(arena, a, c, BvBinOp::Shl, width, var_map, b),
-        RuleExpr::Lshr(a, c) => lower_shift_poison(arena, a, c, BvBinOp::LShr, width, var_map, b),
-        RuleExpr::Ashr(a, c) => lower_shift_poison(arena, a, c, BvBinOp::AShr, width, var_map, b),
-        RuleExpr::IcmpEq(a, c) => lower_icmp(arena, a, c, BvCmp::Eq, width, var_map, b),
-        RuleExpr::IcmpNe(a, c) => lower_icmp(arena, a, c, BvCmp::Ne, width, var_map, b),
+        RuleExpr::Add(a, c) => lower_total_bin(get(a)?, get(c)?, BvBinOp::Add, b),
+        RuleExpr::Sub(a, c) => lower_total_bin(get(a)?, get(c)?, BvBinOp::Sub, b),
+        RuleExpr::Mul(a, c) => lower_total_bin(get(a)?, get(c)?, BvBinOp::Mul, b),
+        RuleExpr::And(a, c) => lower_total_bin(get(a)?, get(c)?, BvBinOp::BitAnd, b),
+        RuleExpr::Or(a, c) => lower_total_bin(get(a)?, get(c)?, BvBinOp::BitOr, b),
+        RuleExpr::Xor(a, c) => lower_total_bin(get(a)?, get(c)?, BvBinOp::BitXor, b),
+        RuleExpr::Shl(a, c) => lower_shift_poison(get(a)?, get(c)?, BvBinOp::Shl, width, b),
+        RuleExpr::Lshr(a, c) => lower_shift_poison(get(a)?, get(c)?, BvBinOp::LShr, width, b),
+        RuleExpr::Ashr(a, c) => lower_shift_poison(get(a)?, get(c)?, BvBinOp::AShr, width, b),
+        RuleExpr::IcmpEq(a, c) => lower_icmp(get(a)?, get(c)?, BvCmp::Eq, width, b),
+        RuleExpr::IcmpNe(a, c) => lower_icmp(get(a)?, get(c)?, BvCmp::Ne, width, b),
         RuleExpr::Select { cond, then_val, else_val } => {
-            let (cv, c_ok) = lower_expr_bv_poison(arena, cond, width, var_map, b);
-            let (tv, t_ok) = lower_expr_bv_poison(arena, then_val, width, var_map, b);
-            let (ev, e_ok) = lower_expr_bv_poison(arena, else_val, width, var_map, b);
+            let (cv, c_ok) = get(cond)?;
+            let (tv, t_ok) = get(then_val)?;
+            let (ev, e_ok) = get(else_val)?;
             let zero = b.bv_const(0, width);
             let cond_nz = b.cmp(BvCmp::Ne, cv, zero);
             let not_cond = b.pred_not(cond_nz);
@@ -887,36 +1017,27 @@ fn lower_expr_bv_poison(
             let ok = b.pred_and(c_ok, branch_ok);
             (val, ok)
         }
-    }
+    })
 }
 
 fn lower_total_bin(
-    arena: &RuleArena<'_>,
-    a: RuleExprId,
-    c: RuleExprId,
+    (av, a_ok): (BvId, PredId),
+    (cv, c_ok): (BvId, PredId),
     op: BvBinOp,
-    width: u8,
-    var_map: &[(u16, BvId)],
     b: &mut BvBuilder<'_>,
 ) -> (BvId, PredId) {
-    let (av, a_ok) = lower_expr_bv_poison(arena, a, width, var_map, b);
-    let (cv, c_ok) = lower_expr_bv_poison(arena, c, width, var_map, b);
     let val = b.bv_bin(op, av, cv);
     let ok = b.pred_and(a_ok, c_ok);
     (val, ok)
 }
 
 fn lower_shift_poison(
-    arena: &RuleArena<'_>,
-    a: RuleExprId,
-    c: RuleExprId,
+    (av, a_ok): (BvId, PredId),
+    (cv, c_ok): (BvId, PredId),
     op: BvBinOp,
     width: u8,
-    var_map: &[(u16, BvId)],
     b: &mut BvBuilder<'_>,
 ) -> (BvId, PredId) {
-    let (av, a_ok) = lower_expr_bv_poison(arena, a, width, var_map, b);
-    let (cv, c_ok) = lower_expr_bv_poison(arena, c, width, var_map, b);
     let limit = b.bv_const(u64::from(width), width);
     let in_bounds = b.cmp(BvCmp::Ult, cv, limit);
     let val = b.bv_bin(op, av, cv);
@@ -926,16 +1047,12 @@ fn lower_shift_poison(
 }
 
 fn lower_icmp(
-    arena: &RuleArena<'_>,
-    a: RuleExprId,
-    c: RuleExprId,
+    (av, a_ok): (BvId, PredId),
+    (cv, c_ok): (BvId, PredId),
     cmp: BvCmp,
     width: u8,
-    var_map: &[(u16, BvId)],
     b: &mut BvBuilder<'_>,
 ) -> (BvId, PredId) {
-    let (av, a_ok) = lower_expr_bv_poison(arena, a, width, var_map, b);
-    let (cv, c_ok) = lower_expr_bv_poison(arena, c, width, var_map, b);
     let p = b.cmp(cmp, av, cv);
     let one = b.bv_const(1 & bv_mask(width), width);
     let zero = b.bv_const(0, width);
@@ -947,23 +1064,35 @@ fn lower_icmp(
 fn run_gate2_formal<'a>(
     arena: &RuleArena<'_>,
     rule: &RewriteRule<'_>,
+    dag: &RuleDag<'_>,
     vars: &[u16],
     bv_opts: BvOpts,
 ) -> Result<(LratTrimStats, PccEnvelope<'a>, VerifiedArtifact<'a>), OptGateReject<'a>>
 using alloc: Alloc<'a>
 {
     let mut builder = BvBuilder::new_in(alloc);
-    let mut var_map = guard(Vec::with_capacity(vars.len()), alloc);
+    let invalid = || OptGateReject::InvalidRule {
+        reason: format_scratch(alloc, format_args!("missing rule node or variable during BV lowering")),
+    };
+    let mut var_map = guard(Vec::from_elem(None, dag.var_slots), alloc);
     for &v in vars {
         let name = format_scratch(alloc, format_args!("v{v}"));
-        let bvid = builder.add_bv_var(name.0.as_str(), rule.width);
-        var_map.0.push((v, bvid));
+        let bvid = builder.add_bv_var(name.as_str(), rule.width);
+        *var_map.get_mut().as_mut_slice().get_mut(usize::from(v)).ok_or_else(invalid)? = Some(bvid);
     }
 
-    let (lhs_val, lhs_ok) =
-        lower_expr_bv_poison(arena, rule.lhs, rule.width, var_map.0.as_slice(), &mut builder);
-    let (rhs_val, rhs_ok) =
-        lower_expr_bv_poison(arena, rule.rhs, rule.width, var_map.0.as_slice(), &mut builder);
+    let mut memo = guard(Vec::from_elem(None, arena.exprs.len()), alloc);
+    lower_expr_bv_poison(
+        arena,
+        dag,
+        rule.width,
+        var_map.as_slice(),
+        &mut builder,
+        memo.get_mut().as_mut_slice(),
+    ).ok_or_else(invalid)?;
+    let root = |id: RuleExprId| memo.as_slice().get(idx(id.0)).copied().flatten().ok_or_else(invalid);
+    let (lhs_val, lhs_ok) = root(rule.lhs)?;
+    let (rhs_val, rhs_ok) = root(rule.rhs)?;
 
     let eq_val = builder.cmp(BvCmp::Eq, lhs_val, rhs_val);
     let rhs_refines = builder.pred_and(rhs_ok, eq_val);
@@ -989,7 +1118,7 @@ using alloc: Alloc<'a>
                     "opt-rule:{}:u{}:lhs={}",
                     rule.name,
                     rule.width,
-                    lhs_fmt.0.as_str()
+                    lhs_fmt.as_str()
                 ),
             );
             let impl_text = format_scratch(
@@ -998,14 +1127,14 @@ using alloc: Alloc<'a>
                     "opt-rule:{}:u{}:rhs={}",
                     rule.name,
                     rule.width,
-                    rhs_fmt.0.as_str()
+                    rhs_fmt.as_str()
                 ),
             );
             let (envelope, _seal_trim) = seal_bitvec_lrat_with_stats(
                 rule.name,
                 EffectManifest::pure_total(),
-                spec_text.0.as_bytes(),
-                impl_text.0.as_bytes(),
+                spec_text.as_bytes(),
+                impl_text.as_bytes(),
                 cert.cnf_text.as_str(),
                 cert.lrat_text.as_str(),
                 alloc,
@@ -1072,36 +1201,63 @@ const fn kbo_op_precedence(expr: RuleExpr) -> u8 {
     }
 }
 
-/// Computes total Knuth-Bendix Order weight of `id`.
+/// Displays the weight clamped to u32. Ordering always uses checked u64 values.
 pub fn kbo_weight(arena: &RuleArena<'_>, id: RuleExprId) -> u32 {
-    kbo_weight_inner(arena, id, 0)
+    with alloc = arena.exprs.allocator() {
+        let dag = match validate_expr_dag(arena, &[id]) {
+            Ok(dag) => dag,
+            Err(_) => return 0,
+        };
+        let mut weights = guard(Vec::from_elem(0u64, arena.exprs.len()), alloc);
+        match kbo_weight_inner(arena, &dag, id, weights.get_mut().as_mut_slice()) {
+            Some(weight) => u32::try_from(weight).unwrap_or(u32::MAX),
+            None => u32::MAX,
+        }
+    }
 }
 
-fn kbo_weight_inner(arena: &RuleArena<'_>, id: RuleExprId, depth: u32) -> u32 {
-    if depth >= MAX_EXPR_DEPTH {
-        return 0;
+fn kbo_weight_inner(
+    arena: &RuleArena<'_>,
+    dag: &RuleDag<'_>,
+    root: RuleExprId,
+    weights: &mut [u64],
+) -> Option<u64> {
+    for &id in dag.order.as_slice() {
+        let expr = arena.get(id)?;
+        let mut weight = u64::from(kbo_op_weight(expr));
+        for child in expr.children() {
+            weight = weight.checked_add(*weights.get(idx(child.0))?)?;
+        }
+        *weights.get_mut(idx(id.0))? = weight;
     }
-    let Some(expr) = arena.get(id) else {
-        return 0;
-    };
-    expr.children().fold(kbo_op_weight(expr), |weight, child| {
-        weight.saturating_add(kbo_weight_inner(arena, child, depth + 1))
-    })
+    weights.get(idx(root.0)).copied()
 }
 
-fn count_var_occurrences(arena: &RuleArena<'_>, id: RuleExprId, target_var: u16, depth: u32) -> u32 {
-    if depth >= MAX_EXPR_DEPTH {
-        return 0;
+// Propagate the number of paths from the root in reverse postorder. Each edge contributes
+// once, including repeated operands, so all variable multiplicities take one pass.
+fn count_var_occurrences(
+    arena: &RuleArena<'_>,
+    dag: &RuleDag<'_>,
+    root: RuleExprId,
+    counts: &mut [u64],
+) -> Option<u64> using alloc: Alloc<'_> {
+    let mut paths = guard(Vec::from_elem(0u64, arena.exprs.len()), alloc);
+    *paths.get_mut().as_mut_slice().get_mut(idx(root.0))? = 1;
+    let mut total = 0u64;
+    for &id in dag.order.as_slice().iter().rev() {
+        let n = *paths.as_slice().get(idx(id.0))?;
+        let expr = arena.get(id)?;
+        if let RuleExpr::Var(v) = expr {
+            let count = counts.get_mut(usize::from(v))?;
+            *count = count.checked_add(n)?;
+            total = total.checked_add(n)?;
+        }
+        for child in expr.children() {
+            let slot = paths.get_mut().as_mut_slice().get_mut(idx(child.0))?;
+            *slot = slot.checked_add(n)?;
+        }
     }
-    let Some(expr) = arena.get(id) else {
-        return 0;
-    };
-    if let RuleExpr::Var(v) = expr {
-        return u32::from(v == target_var);
-    }
-    expr.children().fold(0u32, |count, child| {
-        count.saturating_add(count_var_occurrences(arena, child, target_var, depth + 1))
-    })
+    Some(total)
 }
 
 /// Checks whether `lhs ≻_KBO rhs` strictly holds under static Knuth-Bendix Order
@@ -1111,32 +1267,48 @@ pub fn kbo_strictly_greater(
     lhs: RuleExprId,
     rhs: RuleExprId,
 ) -> bool using alloc: Alloc<'_> {
-    kbo_gt_inner(arena, lhs, rhs, 0)
+    let dag = match validate_expr_dag(arena, &[lhs, rhs]) {
+        Ok(dag) => dag,
+        Err(_) => return false,
+    };
+    let mut weights = guard(Vec::from_elem(0u64, arena.exprs.len()), alloc);
+    if kbo_weight_inner(arena, &dag, lhs, weights.get_mut().as_mut_slice()).is_none() {
+        return false;
+    }
+    kbo_gt_inner(arena, &dag, weights.as_slice(), lhs, rhs, 0)
 }
 
 fn kbo_gt_inner(
     arena: &RuleArena<'_>,
+    dag: &RuleDag<'_>,
+    weights: &[u64],
     lhs: RuleExprId,
     rhs: RuleExprId,
     depth: u32,
 ) -> bool using alloc: Alloc<'_> {
-    if depth >= MAX_EXPR_DEPTH {
+    if depth >= MAX_EXPR_DEPTH || lhs == rhs {
         return false;
     }
 
     // 1. Variable-multiplicity admissibility: every variable in `rhs` must appear at least as
     //    many times in `lhs` as in `rhs`.
-    let mut rhs_vars = guard(Vec::new(), alloc);
-    collect_vars(arena, rhs, &mut rhs_vars.0, 0);
-    for &v in rhs_vars.0.as_slice() {
-        if count_var_occurrences(arena, lhs, v, 0) < count_var_occurrences(arena, rhs, v, 0) {
+    let mut left = guard(Vec::from_elem(0u64, dag.var_slots), alloc);
+    let mut right = guard(Vec::from_elem(0u64, dag.var_slots), alloc);
+    if count_var_occurrences(arena, dag, lhs, left.get_mut().as_mut_slice()).is_none()
+        || count_var_occurrences(arena, dag, rhs, right.get_mut().as_mut_slice()).is_none()
+    {
+        return false;
+    }
+    for (&l, &r) in left.as_slice().iter().zip(right.as_slice()) {
+        if l < r {
             return false;
         }
     }
 
     // 2. Total KBO weight comparison.
-    let wl = kbo_weight(arena, lhs);
-    let wr = kbo_weight(arena, rhs);
+    let (Some(&wl), Some(&wr)) = (weights.get(idx(lhs.0)), weights.get(idx(rhs.0))) else {
+        return false;
+    };
     if wl > wr {
         return true;
     }
@@ -1168,8 +1340,8 @@ fn kbo_gt_inner(
     }
     let mut pairs = el.children().zip(er.children()).peekable();
     while let Some((a, b)) = pairs.next() {
-        if pairs.peek().is_none() || !expr_structurally_eq(arena, a, b, 0) {
-            return kbo_gt_inner(arena, a, b, depth + 1);
+        if pairs.peek().is_none() || !expr_structurally_eq(arena, a, b) {
+            return kbo_gt_inner(arena, dag, weights, a, b, depth + 1);
         }
     }
     false
@@ -1192,9 +1364,7 @@ fn run_gate3_termination<'a>(
     let mut scratch = arena.clone_into();
 
     // 1. 1-step self-loop (`t0 -> t0`) or 1-step embedding expansion (`t0` embedded inside `t1`).
-    if expr_structurally_eq(&scratch, candidate.lhs, candidate.rhs, 0)
-        || expr_contains_subterm(&scratch, candidate.rhs, candidate.lhs, 0)
-    {
+    if expr_contains_subterm(&scratch, candidate.rhs, candidate.lhs)? {
         let witness = scratch.cycle_witness(candidate, None);
         return Err(OptGateReject::NonTerminatingCycle { cycle_len: 1, witness });
     }
@@ -1202,12 +1372,10 @@ fn run_gate3_termination<'a>(
     // 2. 2-step self-composition cycle (`candidate(candidate(t0))` loops back to or embeds `t0`).
     let mut step2 = guard(Vec::new(), alloc);
     collect_one_step_rewrites(
-        &mut scratch, candidate.rhs, candidate.lhs, candidate.rhs, &mut step2.0, 0,
-    );
-    for &t2 in step2.0.as_slice() {
-        if expr_structurally_eq(&scratch, t2, candidate.lhs, 0)
-            || expr_contains_subterm(&scratch, t2, candidate.lhs, 0)
-        {
+        &mut scratch, candidate.rhs, candidate.lhs, candidate.rhs, step2.get_mut(), 0,
+    )?;
+    for &t2 in step2.as_slice() {
+        if expr_contains_subterm(&scratch, t2, candidate.lhs)? {
             let witness = scratch.cycle_witness(candidate, Some(t2));
             return Err(OptGateReject::NonTerminatingCycle { cycle_len: 2, witness });
         }
@@ -1219,25 +1387,21 @@ fn run_gate3_termination<'a>(
         if !matches!(ex.kind, RuleKind::Canonical) || ex.width != candidate.width {
             continue;
         }
-        step2.0.clear();
-        collect_one_step_rewrites(&mut scratch, candidate.rhs, ex.lhs, ex.rhs, &mut step2.0, 0);
-        for &t2 in step2.0.as_slice() {
-            if expr_structurally_eq(&scratch, t2, candidate.lhs, 0)
-                || expr_contains_subterm(&scratch, t2, candidate.lhs, 0)
-            {
+        step2.get_mut().clear();
+        collect_one_step_rewrites(&mut scratch, candidate.rhs, ex.lhs, ex.rhs, step2.get_mut(), 0)?;
+        for &t2 in step2.as_slice() {
+            if expr_contains_subterm(&scratch, t2, candidate.lhs)? {
                 let witness = scratch.cycle_witness(candidate, Some(t2));
                 return Err(OptGateReject::NonTerminatingCycle { cycle_len: 2, witness });
             }
         }
 
-        step2.0.clear();
+        step2.get_mut().clear();
         collect_one_step_rewrites(
-            &mut scratch, ex.rhs, candidate.lhs, candidate.rhs, &mut step2.0, 0,
-        );
-        for &u2 in step2.0.as_slice() {
-            if expr_structurally_eq(&scratch, u2, ex.lhs, 0)
-                || expr_contains_subterm(&scratch, u2, ex.lhs, 0)
-            {
+            &mut scratch, ex.rhs, candidate.lhs, candidate.rhs, step2.get_mut(), 0,
+        )?;
+        for &u2 in step2.as_slice() {
+            if expr_contains_subterm(&scratch, u2, ex.lhs)? {
                 let witness = scratch.cycle_witness(ex, Some(u2));
                 return Err(OptGateReject::NonTerminatingCycle { cycle_len: 2, witness });
             }
@@ -1357,27 +1521,16 @@ pub fn verify_rewrite_rule_pr<'r, 'a>(
         });
     }
     let mut lhs_vars = guard(Vec::new(), alloc);
-    let mut rhs_vars = guard(Vec::new(), alloc);
-    for id in [candidate.lhs, candidate.rhs] {
-        validate_expr_dag(arena, id, 0).map_err(|reason| OptGateReject::InvalidRule { reason })?;
-    }
-    collect_vars(arena, candidate.lhs, &mut lhs_vars.0, 0);
-    collect_vars(arena, candidate.rhs, &mut rhs_vars.0, 0);
-    lhs_vars.0.as_mut_slice().sort_unstable();
-
-    for &rv in rhs_vars.0.as_slice() {
-        if lhs_vars.0.as_slice().binary_search(&rv).is_err() {
-            return Err(OptGateReject::UnboundRhsVar { var: rv });
-        }
-    }
+    let dag = validate_rule_dag(arena, candidate)?;
+    collect_vars(arena, &dag, candidate.lhs, lhs_vars.get_mut())?;
 
     // Gate 1: Edge-case + deterministic fuzzing AND structural subsumption check.
-    let fuzz_cases_passed = run_gate1_fuzz(arena, candidate, lhs_vars.0.as_slice())?;
+    let fuzz_cases_passed = run_gate1_fuzz(arena, candidate, &dag, lhs_vars.as_slice())?;
     check_subsumption(arena, candidate, existing_rules)?;
 
     // Gate 2: Zero-TCB `bv_lrat` + `lrat-trim` formal refinement + `BLAZE-PCC-V1` certificate.
     let (trim_stats, envelope, verified) =
-        run_gate2_formal(arena, candidate, lhs_vars.0.as_slice(), bv_opts)?;
+        run_gate2_formal(arena, candidate, &dag, lhs_vars.as_slice(), bv_opts)?;
 
     // Gate 3: Termination (Menendez–Nagarakatte 1/2-step cycle detection + static KBO).
     let (lhs_kbo_weight, rhs_kbo_weight) =
@@ -1415,6 +1568,120 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn dag_rejects_cycles_and_overdeep_second_paths() {
+        use super::{MAX_EXPR_DEPTH, RuleExprId, validate_expr_dag};
+        let alloc = test_alloc();
+        let mut arena = RuleArena::new_in(alloc);
+        let cycle = arena.not(RuleExprId(0));
+        let x = arena.var(0);
+        let shared = arena.not(x);
+        let mut long = shared;
+        for _ in 0..MAX_EXPR_DEPTH - 2 {
+            long = arena.not(long);
+        }
+        let deep = arena.add(shared, long);
+        with alloc = alloc {
+            assert!(validate_expr_dag(&arena, &[cycle]).is_err());
+            assert!(validate_expr_dag(&arena, &[RuleExprId(u32::MAX)]).is_err());
+            assert!(!super::expr_structurally_eq(&arena, RuleExprId(u32::MAX), RuleExprId(u32::MAX)));
+            assert!(validate_expr_dag(&arena, &[long]).is_ok());
+            assert!(validate_expr_dag(&arena, &[deep]).is_err());
+            assert!(!super::kbo_strictly_greater(&arena, deep, x));
+        }
+    }
+
+    #[test]
+    fn shared_dag_visits_each_id_once_but_counts_every_path() {
+        use super::{
+            BvBuilder, Vec, collect_vars, count_var_occurrences, eval_expr_poison,
+            guard, kbo_strictly_greater, lower_expr_bv_poison, validate_expr_dag,
+        };
+        let alloc = test_alloc();
+        let mut arena = RuleArena::new_in(alloc);
+        let x = arena.var(0);
+        let mut term = x;
+        for _ in 0..40 {
+            term = arena.add(term, term);
+        }
+        let bigger = arena.add(term, term);
+        assert_eq!(eval_expr_poison(&arena, term, 64, &[(0, 3)]), Some(3u64 << 40));
+        with alloc = alloc {
+            let dag = validate_expr_dag(&arena, &[bigger, term]).expect("validate fixture DAG");
+            assert_eq!(dag.order.len(), 42);
+            let mut vars = guard(Vec::new(), alloc);
+            collect_vars(&arena, &dag, bigger, vars.get_mut()).expect("collect fixture variables");
+            assert_eq!(vars.as_slice(), &[0]);
+            let mut counts = [0u64];
+            assert_eq!(count_var_occurrences(&arena, &dag, term, &mut counts), Some(1u64 << 40));
+            assert_eq!(counts, [1u64 << 40]);
+            assert!(kbo_strictly_greater(&arena, bigger, term));
+            assert!(!kbo_strictly_greater(&arena, term, bigger));
+
+            let mut builder = BvBuilder::new_in(alloc);
+            let binding = builder.add_bv_var("x", 64);
+            let mut memo = [None; 42];
+            assert!(lower_expr_bv_poison(&arena, &dag, 64, &[Some(binding)], &mut builder, &mut memo).is_some());
+            assert!(memo.iter().all(Option::is_some));
+        }
+    }
+
+    #[test]
+    fn shared_equality_and_cycle_witness_do_not_expand_the_tree() {
+        let alloc = test_alloc();
+        let mut arena = RuleArena::new_in(alloc);
+        let mut a = arena.var(1);
+        let mut b = arena.var(1);
+        for _ in 0..40 {
+            a = arena.or(a, a);
+            b = arena.or(b, b);
+        }
+        let rule = arena.rule("shared", RuleKind::Canonical, 8, a, b);
+        let result = with alloc = alloc { super::run_gate3_termination(&arena, &rule, &[]) };
+        assert!(matches!(result, Err(OptGateReject::NonTerminatingCycle { cycle_len: 1, .. })));
+    }
+
+    #[test]
+    fn variable_counts_still_distinguish_large_multiplicities() {
+        let alloc = test_alloc();
+        let mut arena = RuleArena::new_in(alloc);
+        let mut x = arena.var(1);
+        let mut y = arena.var(2);
+        for _ in 0..40 {
+            x = arena.or(x, x);
+            y = arena.mul(y, y);
+        }
+        let lhs = arena.add(x, y);
+        let rhs = arena.or(x, x);
+        with alloc = alloc {
+            // LHS weighs more but only contains half as many occurrences of x.
+            assert!(!super::kbo_strictly_greater(&arena, lhs, rhs));
+        }
+    }
+
+    #[test]
+    fn kbo_rejects_weight_and_occurrence_overflow() {
+        use super::{count_var_occurrences, kbo_strictly_greater, kbo_weight_inner, validate_expr_dag};
+        let alloc = test_alloc();
+        let mut arena = RuleArena::new_in(alloc);
+        let x = arena.var(0);
+        let mut term = x;
+        for _ in 0..40 {
+            term = arena.select(term, term, term);
+        }
+        // 3^40 fits in u64 but the operators already overflow the total weight.
+        let bigger = arena.select(term, term, term);
+        with alloc = alloc {
+            let dag = validate_expr_dag(&arena, &[term]).expect("validate fixture DAG");
+            assert_eq!(kbo_weight_inner(&arena, &dag, term, &mut [0u64; 42]), None);
+            assert_eq!(count_var_occurrences(&arena, &dag, term, &mut [0]), Some(3u64.pow(40)));
+            assert!(!kbo_strictly_greater(&arena, term, x));
+            let dag = validate_expr_dag(&arena, &[bigger]).expect("validate fixture DAG");
+            assert_eq!(count_var_occurrences(&arena, &dag, bigger, &mut [0]), None);
+            assert!(!kbo_strictly_greater(&arena, bigger, x));
+        }
     }
 
     const COST_BEFORE: RuleCost = RuleCost {
@@ -1499,7 +1766,7 @@ mod tests {
 
         match err {
             OptGateReject::FuzzCounterexample { var_values, lhs_val, rhs_val } => {
-                assert_eq!(var_values.0.len(), 2);
+                assert_eq!(var_values.len(), 2);
                 assert_ne!(lhs_val, rhs_val);
             }
             other => panic!("expected FuzzCounterexample, got {other:?}"),
@@ -1609,7 +1876,7 @@ mod tests {
         match err {
             OptGateReject::NonTerminatingCycle { cycle_len, witness } => {
                 assert_eq!(cycle_len, 2);
-                assert!(witness.0.as_str().contains("->"));
+                assert!(witness.as_str().contains("->"));
             }
             other => panic!("expected NonTerminatingCycle, got {other:?}"),
         }

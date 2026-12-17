@@ -156,7 +156,7 @@ fn the_record_refuses_by_name() {
     assert!(matches!(decode(cut, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
     let rec = CheckedRecord::open(&bytes).unwrap_or_else(|e| panic!("open: {e}"));
     assert!(rec.rows(Col::TyNodes) > 0, "the body has types");
-    let ty_nodes_at = rec.col_bytes(Col::TyNodes).as_ptr() as usize - bytes.as_ptr() as usize;
+    let ty_nodes_at = rec.col_bytes(Col::TyNodes).as_ptr().addr() - bytes.as_ptr().addr();
     let mut tagged = bytes[..].to_vec();
     tagged[ty_nodes_at] = 0xee;
     match decode(&tagged, blaze_own::testing::heap().alloc()) {
@@ -185,7 +185,7 @@ fn captured_places_round_trip_and_refuse_by_name() {
     assert!(with[..] == bytes_of(&back)[..], "the decoded place rows re-encode equal");
     // The projection column's first byte is the kind tag.
     let with_rec = CheckedRecord::open(&with).unwrap_or_else(|e| panic!("open with places: {e}"));
-    let at = with_rec.col_bytes(Col::CaptureProjs).as_ptr() as usize - with.as_ptr() as usize;
+    let at = with_rec.col_bytes(Col::CaptureProjs).as_ptr().addr() - with.as_ptr().addr();
     let mut kind = with[..].to_vec();
     kind[at] = 3;
     match decode(&kind, blaze_own::testing::heap().alloc()) {
@@ -200,6 +200,113 @@ fn captured_places_round_trip_and_refuse_by_name() {
     }
 }
 
+#[test]
+fn capture_paths_recognize_out_references_and_reject_stale_rows() {
+    use crate::body::Expr;
+    use crate::columns::{AdjustKind, CaptureKind};
+    use crate::env_fields::{Cover, PathError, Step, cover, use_path};
+    use crate::ids::{ItemKey, PatId};
+    use crate::portable::PNode;
+
+    let (_, mut b, mut c) = prim_case(|b| b.int(None));
+    let e = ExprId(0);
+    let binding = PatId(0);
+    b.exprs[0] = Expr::Local(binding);
+    let target = c.expr_ty[0];
+    let out = c.types.intern(PNode::OutRef(target)).expect("out reference");
+    c.local_ty[0] = out;
+    c.expr_ty[0] = out;
+    c.adjusts.push((e, AdjustKind::Deref { overloaded: None }, target));
+    c.capture_projs.push((0, 0, 0, target));
+    c.capture_places.push((e, binding, 0, 1, CaptureKind::ByValue, target));
+    let body = b.view(ItemKey(0), e);
+    let path = use_path(&body, &c, e, u32::MAX).unwrap().unwrap();
+    assert_eq!(path.steps(), &[Step::Deref]);
+    let field = c.env_fields_by::<crate::Places>(e).next().unwrap();
+    assert_eq!(field.derefs_box(&c, 0), Some(false));
+    assert_eq!(cover(&c, &[field], &path), Cover::Exact(0));
+    assert!(matches!(use_path(&body, &c, e, 2), Err(PathError::Malformed(x)) if x == e));
+
+    let root = use_path(&body, &c, e, 0).unwrap().unwrap();
+    c.captures.push((e, binding, CaptureKind::ByValue));
+    let whole = c.env_fields_by::<crate::WholeBindings>(e).next().unwrap();
+    assert_eq!(cover(&c, &[whole], &root), Cover::Exact(0));
+    assert_eq!(cover(&c, &[whole], &path), Cover::Under { j: 0, taken: 0 });
+    for start in [0, u32::MAX] {
+        let broken = crate::EnvField { start, len: 2, ..field };
+        assert_eq!(broken.proj(&c, 0), None);
+        assert_eq!(broken.place_ty(&c), None);
+        assert_eq!(cover(&c, &[broken], &root), Cover::NotCaptured);
+        assert_eq!(cover(&c, &[broken], &path), Cover::NotCaptured);
+    }
+    // A stale type row for the index cannot replace a missing body expression.
+    let past = ExprId(crate::fixture::ordinal(b.exprs.len()));
+    c.expr_ty.push(target);
+    b.exprs[1] = Expr::Index { base: e, index: past };
+    let indexed = b.view(ItemKey(0), ExprId(1));
+    assert!(matches!(use_path(&indexed, &c, ExprId(1), 0), Err(PathError::Malformed(x)) if x == past));
+    c.local_ty.clear();
+    assert!(matches!(use_path(&indexed, &c, e, 0), Err(PathError::Malformed(x)) if x == e));
+}
+
+#[test]
+fn capture_lookups_are_owner_local_and_decode_refuses_descending_owners() {
+    use crate::columns::CaptureKind;
+    use crate::ids::PatId;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut c = a_call();
+    for (owner, binding) in [(0, 0), (2, 1), (2, 2)] {
+        c.captures.push((ExprId(owner), PatId(binding), CaptureKind::ByValue));
+    }
+    // Place order follows first use, which need not be binding order.
+    for (owner, binding) in [(0, 0), (2, 2), (2, 1)] {
+        c.capture_places.push((ExprId(owner), PatId(binding), 0, 0, CaptureKind::ByRef, PTy(0)));
+    }
+    let bytes = bytes_of(&c);
+    let back = decode(&bytes, alloc).expect("ordered captures");
+    assert_eq!(bytes[..], bytes_of(&back)[..]);
+    assert!(back.env_fields_by::<crate::WholeBindings>(ExprId(1)).next().is_none());
+    let mut places = back.env_fields_by::<crate::Places>(ExprId(2));
+    assert_eq!(places.len(), 2);
+    assert_eq!(places.next().unwrap().base, PatId(2));
+    assert_eq!(places.count(), 1);
+    assert!(back.env_fields_by::<crate::WholeBindings>(ExprId(2)).map(|f| f.base).eq([PatId(1), PatId(2)]));
+    assert!(back.env_fields_by::<crate::Places>(ExprId(2)).map(|f| f.base).eq([PatId(2), PatId(1)]));
+    assert!(back.moved_whole_beside_places(ExprId(2)).eq([PatId(1), PatId(2)]));
+
+    let record = CheckedRecord::open(&bytes).expect("open");
+    for (col, column) in [(Col::Captures, "captures"), (Col::CapturePlaces, "capture_places")] {
+        let at = record.col_bytes(col).as_ptr().addr() - bytes.as_ptr().addr();
+        let mut bad = bytes[..].to_vec();
+        bad[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(decode(&bad, alloc).map(drop), Err(CheckedRecordError::NotCanonical { column, row: 1 }));
+    }
+}
+
+#[test]
+fn moved_whole_requires_a_unique_exact_place_in_small_and_large_environments() {
+    use crate::columns::CaptureKind;
+    use crate::ids::PatId;
+
+    let owner = ExprId(0);
+    for count in [5, crate::machine::NAME_HASH_THRESHOLD + 1] {
+        let mut c = a_call();
+        c.capture_projs.push((1, 0, 0, PTy(0)));
+        let count = u32::try_from(count).expect("small fixture");
+        for i in 0..count {
+            c.captures.push((owner, PatId(i), CaptureKind::ByValue));
+        }
+        // Root 0 is absent, 1 is borrowed, 2 projected, 3 repeated, the rest exact.
+        for i in (1..count).rev() {
+            let kind = if i == 1 { CaptureKind::ByRef } else { CaptureKind::ByValue };
+            c.capture_places.push((owner, PatId(i), 0, u32::from(i == 2), kind, PTy(0)));
+        }
+        c.capture_places.push((owner, PatId(3), 0, 0, CaptureKind::ByValue, PTy(0)));
+        assert!(c.moved_whole_beside_places(owner).eq([PatId(0), PatId(1), PatId(2), PatId(3)]));
+    }
+}
+
 /// The record is read in place: each expression's type and the call's callee from the bytes,
 /// equal to the check's.
 #[test]
@@ -208,9 +315,9 @@ fn the_record_is_read_in_place() {
     let bytes = bytes_of(&c);
     let rec = CheckedRecord::open(&bytes).unwrap_or_else(|e| panic!("open: {e}"));
     for (i, &t) in c.expr_ty.iter().enumerate() {
-        assert_eq!(rec.expr_ty(ExprId(i as u32)), Some(t), "expression {i}");
+        assert_eq!(rec.expr_ty(ExprId(crate::fixture::ordinal(i))), Some(t), "expression {i}");
     }
-    assert_eq!(rec.expr_ty(ExprId(c.expr_ty.len() as u32)), None, "control: no row past the column");
+    assert_eq!(rec.expr_ty(ExprId(crate::fixture::ordinal(c.expr_ty.len()))), None, "control: no row past the column");
     let e = c.callees.column::<0>()[0];
     assert_eq!(rec.callee_of(e), Some((c.callees.column::<1>()[0], c.callees.column::<2>()[0])));
     let none = ExprId(u32::MAX);
@@ -221,19 +328,22 @@ fn the_record_is_read_in_place() {
 /// past the list decodes to none.
 #[test]
 fn every_lang_tag_decodes_to_its_item() {
+    let mut tags = (0u8..108).chain(109..=u8::MAX);
     for &item in &LangItem::ALL {
-        assert_eq!(LangItem::of_tag(item as u8), Some(item));
+        let tag = tags.next().expect("each lang item has a byte tag");
+        assert_eq!(item.tag(), tag);
+        assert_eq!(LangItem::of_tag(tag), Some(item));
     }
     assert_eq!(LangItem::of_tag(108), None, "retired tag");
-    assert_eq!(LangItem::DropWith as u8, 109);
-    assert_eq!(LangItem::of_tag(LangItem::Hash as u8 + 1), None, "past the list");
+    assert_eq!(LangItem::DropWith.tag(), 109);
+    assert_eq!(tags.next().and_then(LangItem::of_tag), None, "past the list");
 }
 
-/// A record written with the previous layout magic (`bzchkd06`) is rejected cleanly.
+/// A record written with the previous layout magic (`bzchkd14`) is rejected cleanly.
 #[test]
-fn previous_magic_bzchkd06_is_rejected() {
+fn previous_magic_bzchkd14_is_rejected() {
     let h = blaze_own::testing::heap();
     let mut old = bytes_of(&a_call());
-    old[..8].copy_from_slice(b"bzchkd06");
+    old[..8].copy_from_slice(b"bzchkd14");
     assert!(matches!(decode(&old, h.alloc()), Err(CheckedRecordError::Magic)));
 }

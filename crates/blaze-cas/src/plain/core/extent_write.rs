@@ -24,14 +24,14 @@ impl<A: Allocator + Clone> Plain<A> {
         if len > self.cfg.cap_bytes {
             return Err(StoreError::OverCap { request_bytes: len, cap_bytes: self.cfg.cap_bytes }.into());
         }
-        Ok(self.private_segment_file())
+        Ok(self.private_segment_file()?)
     }
 
     pub(in crate::plain) fn check_extent_write(
         &self, seg: &Segment, key: Key, prefix: &[u8], payload: &[u8],
     ) -> Result<(), ExtentError> {
         if self.dropped.contains(&seg.id)
-            || self.by_id.get(&seg.id).is_some_and(|&i| self.maps[i].seg().digest != seg.digest)
+            || self.by_id.get(&seg.id).is_some_and(|&i| self.maps.get(i).map(|m| m.seg().digest) != Some(seg.digest))
         {
             return Err(ExtentError::Conflict);
         }
@@ -40,8 +40,8 @@ impl<A: Allocator + Clone> Plain<A> {
             let overlap = self.needles().iter().map(<[u8]>::len).max().unwrap_or(0).saturating_sub(1);
             let start = prefix.len().saturating_sub(overlap);
             let mut boundary = self.alloc_vec();
-            boundary.extend_from_slice(&prefix[start..]);
-            boundary.extend_from_slice(&payload[..payload.len().min(overlap)]);
+            boundary.extend_from_slice(prefix.get(start..).ok_or(ExtentError::LengthOverflow)?);
+            boundary.extend_from_slice(payload.get(..payload.len().min(overlap)).ok_or(ExtentError::LengthOverflow)?);
             let parts = [(0, prefix), (start, boundary.as_slice()), (prefix.len(), payload)];
             let first = parts.into_iter().filter_map(|(base, part)| {
                 self.machine_at(part).map(|(at, needle)| (base.widen_to::<u64>() + at, needle))
@@ -67,8 +67,12 @@ impl<A: Allocator + Clone> Plain<A> {
 
         self.reset_commit();
         self.direct_extent = Some((key, loc));
-        if self.cfg.reads.contains(&seg.namespace) {
-            self.committed_in_commit.push(key.0);
+        let owner = blaze_own::Erased::new(&self.alloc);
+        with alloc = owner.handle() {
+            if self.cfg.reads.contains(&seg.namespace) {
+                self.committed_in_commit.push((seg.namespace, key.0));
+            }
+            self.pending_extents.push((key, loc));
         }
 
         let mut roots = self.alloc_vec();
@@ -77,7 +81,6 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let mut segs = self.alloc_vec();
         segs.push(ReadySegment { seg, file: self.segment_file(seg.id), written: true, staged: Some(temp) });
-        self.pending_extents.push((key, loc));
         self.start_flip(Change::Commit { scope: CommitScope::PayloadsOnly, segs, started_ns, roots }, effects);
     }
 }

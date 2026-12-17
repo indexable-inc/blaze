@@ -11,7 +11,7 @@
 //! u64  LAYOUT
 //! out-dir     the `OUT_DIR` the script ran with
 //! then twelve sections, each a u32 count and its entries:
-//!   cfgs        name, u8 has-value, [value]
+//!   cfgs        name, u8 has-value, [quoted value]
 //!   check-cfgs  spec
 //!   env         name, value
 //!   link-libs   lib
@@ -91,10 +91,16 @@ use crate::instr::{self, Instr, Line, LinkTo, Malformed, OutputError, OutputLimi
 
 /// The record's layout word: `bzbsout` and the layout's number. `bzbsout5` added the stored
 /// files, `bzbsout6` the C inputs, `bzbsout7` the process trees' folder and environment
-/// ([`CTree`]); a `bzbsout6` record is another layout ([`RecordError::Layout`]) and the run key
+/// ([`CTree`]), `bzbsout8` the control-byte note and stricter directive parsing, and
+/// `bzbsout9` rejected backslashes, CR, LF and drive-qualified components in output names.
+/// `bzbsoutA` preserves cfg quotes for lexer validation and tightens directive checks.
+/// Earlier records have another layout ([`RecordError::Layout`]) and the run key
 /// holds this word (`key.rs`), so an old home's records are never found and are made again
 /// (rule 26).
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout7");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsoutA");
+
+/// Bound the number of owned strings even when every directive is tiny.
+pub(crate) const MAX_DIRECTIVES: usize = 1 << 16;
 
 /// The domain of [`snap_digest`].
 pub const SNAP_DOMAIN: &str = "blaze build-script c input 1";
@@ -102,6 +108,11 @@ pub const SNAP_DOMAIN: &str = "blaze build-script c input 1";
 /// The digest a C input's bytes are held by.
 pub fn snap_digest(bytes: &[u8]) -> [u8; 32] {
     blaze_ids::ContentId::of(SNAP_DOMAIN, bytes).0
+}
+
+/// File and snapshot names share one spelling relative to OUT_DIR.
+pub(crate) fn valid_output_name(name: &str) -> bool {
+    instr::valid_guest_path(name) && blaze_expand::is_root_relative(name)
 }
 
 /// One deferred request: its argv joined by NUL, and the `OUT_DIR` state it saw.
@@ -295,13 +306,25 @@ impl NoteKind {
     fn code(self) -> u8 {
         match self {
             NoteKind::Unknown => 0,
-            NoteKind::Malformed(why) => 1 + why as u8,
+            NoteKind::Malformed(why) => match why {
+                Malformed::NoValue => 1,
+                Malformed::NotUtf8 => 2,
+                Malformed::Cfg => 3,
+                Malformed::Env => 4,
+                Malformed::LinkSearch => 5,
+                Malformed::LinkLib => 6,
+                Malformed::LinkArgBin => 7,
+                Malformed::Metadata => 8,
+                Malformed::Flags => 9,
+                Malformed::Control => 10,
+                Malformed::RerunPath => 11,
+            },
         }
     }
 
     fn from_code(code: u8) -> Option<NoteKind> {
-        use Malformed::*;
-        const ALL: [Malformed; 9] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags];
+        use Malformed::{Cfg, Control, Env, Flags, LinkArgBin, LinkLib, LinkSearch, Metadata, NoValue, NotUtf8, RerunPath};
+        const ALL: [Malformed; 11] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags, Control, RerunPath];
         match code {
             0 => Some(NoteKind::Unknown),
             n => ALL.get(usize::from(n) - 1).copied().map(NoteKind::Malformed),
@@ -429,21 +452,48 @@ impl<'a> Outputs<'a> {
 
     fn parse_output(output: &[u8], out_dir: &str, limits: OutputLimits) -> Result<Self, OutputError> using alloc: Alloc<'a> {
         let mut out = Self::empty(out_dir);
+        let mut remaining = MAX_DIRECTIVES;
         for (at, line) in instr::lines(output, limits)? {
+            // Dropping a damaged directive as a note could suppress a cargo::error.
+            if matches!(line, Line::Malformed { why: Malformed::Control, .. }) {
+                return Err(OutputError::Control { line: at });
+            }
+            if matches!(line, Line::Malformed { why: Malformed::NotUtf8, .. }) {
+                return Err(OutputError::NotUtf8 { line: at });
+            }
+            let mut charge = || {
+                remaining = remaining.checked_sub(1).ok_or(OutputError::TooManyDirectives { line: at, limit: MAX_DIRECTIVES })?;
+                Ok::<(), OutputError>(())
+            };
+            if !matches!(line, Line::Plain | Line::Flags(..)) {
+                charge()?;
+            }
             let at = u32::try_from(at).unwrap_or(u32::MAX);
             match line {
                 Line::Plain => {}
                 Line::Instr(_, instr) => out.take(instr),
                 Line::Flags(_, value) => {
                     for flag in instr::flags(value) {
+                        charge()?;
                         match flag {
                             Ok(instr) => out.take(instr),
-                            Err(why) => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str("rustc-flags") }),
+                            Err(why) => {
+                                // Retain the parsed prefix for diagnostics, but never
+                                // report a successful run with only some of its flags.
+                                out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str("rustc-flags") });
+                                out.errors.push(GuardedString::from_str("invalid rustc-flags directive: expected -l NAME or -L PATH"));
+                                break;
+                            }
                         }
                     }
                 }
                 Line::Unknown { key } => out.notes.push(Note { line: at, kind: NoteKind::Unknown, key: GuardedString::from_str(key) }),
-                Line::Malformed { key, why } => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str(key) }),
+                Line::Malformed { key, why } => {
+                    out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str(key) });
+                    if why == Malformed::LinkLib {
+                        out.errors.push(GuardedString::from_str("invalid rustc-link-lib directive"));
+                    }
+                }
             }
         }
         Ok(out)
@@ -473,7 +523,7 @@ impl<'a> Outputs<'a> {
     /// Takes a file the script left in `OUT_DIR`, kept sorted by name, within `limits`.
     pub fn add_file(&mut self, name: &str, bytes: &[u8], limits: FileLimits, alloc: Alloc<'a>) -> Result<(), FileError> {
         self.room_for(name, limits)?;
-        let total = self.files.iter().map(|f| f.bytes.len() as u64).sum::<u64>() + bytes.len() as u64;
+        let total = self.files.iter().map(|f| crate::wire_len(f.bytes.len())).sum::<u64>() + crate::wire_len(bytes.len());
         if total > limits.bytes {
             return Err(FileError::TooLarge { bytes: total, limit: limits.bytes });
         }
@@ -500,8 +550,7 @@ impl<'a> Outputs<'a> {
     /// That `name` is a name a record may hold, held by neither section yet, with room for
     /// one more file.
     fn room_for(&self, name: &str, limits: FileLimits) -> Result<(), FileError> {
-        let bad = name.is_empty() || name.starts_with('/') || name.split('/').any(|part| matches!(part, "" | "." | ".."));
-        if bad {
+        if !valid_output_name(name) {
             return Err(FileError::BadName);
         }
         if self.files.len() + self.stored.len() >= limits.files {
@@ -518,13 +567,13 @@ impl<'a> Outputs<'a> {
     /// The inline file `name` (relative to `OUT_DIR`); a stored one is [`Outputs::stored_file`].
     pub fn file(&self, name: &str) -> Option<&[u8]> {
         let at = self.files.binary_search_by(|f| f.name.as_str().cmp(name)).ok()?;
-        Some(&self.files[at].bytes)
+        Some(self.files.get(at)?.bytes.as_slice())
     }
 
     /// The stored file `name` (relative to `OUT_DIR`).
     pub fn stored_file(&self, name: &str) -> Option<&StoredFile<'a>> {
         let at = self.stored.binary_search_by(|f| f.name.as_str().cmp(name)).ok()?;
-        Some(&self.stored[at])
+        self.stored.get(at)
     }
 
     /// Append the record to a caller-provided capability buffer.
@@ -542,7 +591,7 @@ impl<'a> Outputs<'a> {
         count(out, self.files.len());
         for file in self.files.iter() {
             text(out, &file.name);
-            out(&(file.bytes.len() as u64).to_le_bytes());
+            out(&crate::wire_len(file.bytes.len()).to_le_bytes());
             out(&file.bytes);
         }
         self.encode_tail(out);
@@ -579,8 +628,9 @@ impl<'a> Outputs<'a> {
         for (digest, bytes) in self.c_bytes.iter() {
             out(digest);
             out(&offset.to_le_bytes());
-            out(&(bytes.len() as u64).to_le_bytes());
-            offset += bytes.len() as u64;
+            let len = crate::wire_len(bytes.len());
+            out(&len.to_le_bytes());
+            offset += len;
         }
         for (_, bytes) in self.c_bytes.iter() {
             out(bytes);
@@ -597,7 +647,10 @@ impl<'a> Outputs<'a> {
             match value {
                 Some(value) => {
                     out(&[1]);
-                    text(out, value);
+                    count(out, value.len().saturating_add(2));
+                    out(b"\"");
+                    out(value.as_bytes());
+                    out(b"\"");
                 }
                 None => out(&[0]),
             }
@@ -609,7 +662,7 @@ impl<'a> Outputs<'a> {
         self.link_libs.iter().for_each(|it| text(out, it));
         count(out, self.link_search.len());
         for (kind, path) in self.link_search.iter() {
-            out(&[*kind as u8]);
+            out(&[kind.tag()]);
             text(out, path);
         }
         count(out, self.link_args.len());
@@ -663,15 +716,17 @@ pub enum RecordError {
     /// The bytes end inside an entry at `at`.
     Short { at: usize },
     /// A string at `at` is not UTF-8.
-    NotUtf8 { at: usize },
+    NotUtf8 { at: usize, source: core::str::Utf8Error },
+    /// The length encoded at `at` exceeds this host's address space.
+    Length { at: usize, value: u64 },
     /// A kind byte at `at` is none this layout has.
     Kind { at: usize },
     /// Bytes are left after the last section.
     Trailing { at: usize },
-    /// The `OUT_DIR` at `at` is not an absolute path.
+    /// The OUT_DIR root or a file name in its sorted, disjoint sections is invalid.
     OutDir { at: usize },
     /// The C inputs at `at` are not whole: a request's state that is not there, a count of
-    /// states other than the requests', a held digest with no bytes, bytes out of order.
+    /// states other than the requests', invalid state names, missing or mismatched bytes.
     CInput { at: usize },
 }
 
@@ -684,14 +739,14 @@ pub(crate) struct Cursor<'b> {
 
 impl<'b> Cursor<'b> {
     pub(crate) fn take(&mut self, n: usize) -> Result<&'b [u8], RecordError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(RecordError::Short { at: self.at })?;
-        let taken = &self.bytes[self.at..end];
+        let end = self.at.checked_add(n).ok_or(RecordError::Short { at: self.at })?;
+        let taken = self.bytes.get(self.at..end).ok_or(RecordError::Short { at: self.at })?;
         self.at = end;
         Ok(taken)
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, RecordError> {
-        Ok(self.take(1)?[0])
+        self.take(1)?.first().copied().ok_or(RecordError::Short { at: self.at })
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32, RecordError> {
@@ -708,18 +763,35 @@ impl<'b> Cursor<'b> {
 
     pub(crate) fn text(&mut self) -> Result<&'b str, RecordError> {
         let at = self.at;
-        let len = self.u32()? as usize;
-        core::str::from_utf8(self.take(len)?).map_err(|_| RecordError::NotUtf8 { at })
+        let len = blaze_own::blaze_int::idx(self.u32()?);
+        core::str::from_utf8(self.take(len)?).map_err(|source| RecordError::NotUtf8 { at, source })
+    }
+
+    /// A field printed in one instruction, never a NUL-separated request.
+    fn field(&mut self) -> Result<&'b str, RecordError> {
+        let at = self.at;
+        let text = self.text()?;
+        if !instr::valid_field(text) {
+            return Err(RecordError::Kind { at });
+        }
+        Ok(text)
     }
 
     fn blob(&mut self) -> Result<&'b [u8], RecordError> {
         let at = self.at;
-        let len = usize::try_from(self.u64()?).map_err(|_| RecordError::Short { at })?;
+        let len = record_len(self.u64()?, at)?;
         self.take(len)
     }
 }
 
-/// The twelve sections' starts (after each count) and counts.
+fn record_len(value: u64, at: usize) -> Result<usize, RecordError> {
+    match usize::try_from(value) {
+        Ok(len) => Ok(len),
+        Err(_) => Err(RecordError::Length { at, value }),
+    }
+}
+
+/// The number of sections before the stored files.
 pub(crate) const SECTIONS: usize = 12;
 
 /// The domain of [`OutputsRef::crate_digest`]; a change to what it covers takes the next number.
@@ -730,16 +802,16 @@ pub const CRATE_VIEW: &str = "blaze v2 build-script crate view 2";
 pub struct OutputsRef<'b> {
     bytes: &'b [u8],
     out_dir: &'b str,
-    starts: [(usize, u32); SECTIONS],
-    /// The stored files' section: its start (after its count) and count.
-    stored_at: (usize, u32),
-    /// The C inputs' sections: the states, the requests' states, the bytes' entries; each its
+    /// Validated section bodies without the count prefix, paired with their counts.
+    sections: [(&'b [u8], u32); SECTIONS],
+    stored_section: (&'b [u8], u32),
+    /// The C inputs' sections: the states and the requests' states; each its
     /// start (after its count) and count. `c_blobs` is where the held bytes start.
     c_states: (usize, u32),
     c_at: (usize, u32),
     /// The process trees' section ([`CTree`]): its start (after its count) and count.
     c_trees: (usize, u32),
-    c_bytes: (usize, u32),
+    c_bytes: &'b [u8],
     c_blobs: usize,
     /// Where its stored files' bytes are read; `None` until [`OutputsRef::with_area`].
     area: Option<&'b dyn StoredBytes>,
@@ -786,7 +858,10 @@ fn stored_entry<'b>(cur: &mut Cursor<'b>) -> Result<StoredRef<'b>, RecordError> 
     let len = cur.u64()?;
     let at = cur.at;
     let mode = FileMode::of_word(cur.u32()?).ok_or(RecordError::Kind { at })?;
-    let sha256 = <&[u8; 32]>::try_from(cur.take(32)?).map_err(|_| RecordError::Short { at: cur.at })?;
+    let at = cur.at;
+    let Ok(sha256) = <&[u8; 32]>::try_from(cur.take(32)?) else {
+        return Err(RecordError::Short { at });
+    };
     Ok(StoredRef { name, len, mode, sha256 })
 }
 
@@ -804,34 +879,64 @@ pub(crate) enum Entry<'b> {
 pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b>, RecordError> {
     Ok(match section {
         0 => {
-            let name = cur.text()?;
+            let name = cur.field()?;
             let at = cur.at;
-            match cur.u8()? {
-                0 => Entry::Cfg(name, None),
-                1 => Entry::Cfg(name, Some(cur.text()?)),
+            let value = match cur.u8()? {
+                0 => None,
+                1 => Some(instr::cfg_value(cur.field()?).ok_or(RecordError::Kind { at })?),
                 _ => return Err(RecordError::Kind { at }),
+            };
+            if !instr::valid_cfg_name(name) {
+                return Err(RecordError::Kind { at });
             }
+            Entry::Cfg(name, value)
         }
-        1 | 3 | 7 | 8 | 11 => Entry::Text(cur.text()?),
-        2 | 6 => Entry::Pair(cur.text()?, cur.text()?),
+        7 | 8 => Entry::Text(cur.field()?),
+        1 | 3 => {
+            let at = cur.at;
+            let value = cur.field()?;
+            if value.trim().is_empty() || (section == 3 && !instr::valid_library(value)) {
+                return Err(RecordError::Kind { at });
+            }
+            Entry::Text(value)
+        }
+        11 => Entry::Text(cur.text()?),
+        2 | 6 => {
+            let at = cur.at;
+            let name = cur.field()?;
+            if !instr::valid_key(name) {
+                return Err(RecordError::Kind { at });
+            }
+            Entry::Pair(name, cur.field()?)
+        }
         4 => {
             let at = cur.at;
             let kind = SearchKind::from_u8(cur.u8()?).ok_or(RecordError::Kind { at })?;
-            Entry::Search(kind, cur.text()?)
+            let path = cur.field()?;
+            let valid = match kind {
+                SearchKind::Unspecified => instr::search(path) == Some((kind, path)),
+                SearchKind::Dependency | SearchKind::Crate | SearchKind::Native | SearchKind::Framework | SearchKind::All => instr::valid_guest_path(path),
+            };
+            if !valid || path.trim().is_empty() {
+                return Err(RecordError::Kind { at });
+            }
+            Entry::Search(kind, path)
         }
         5 => {
             let at = cur.at;
             let to = cur.u8()?;
-            if to > 6 {
+            let bin = cur.field()?;
+            let arg = cur.field()?;
+            if to > 6 || (to == 3 && !instr::valid_key(bin)) || (to != 3 && !bin.is_empty()) || arg.trim().is_empty() {
                 return Err(RecordError::Kind { at });
             }
-            Entry::Arg(to, cur.text()?, cur.text()?)
+            Entry::Arg(to, bin, arg)
         }
         9 => {
             let line = cur.u32()?;
             let at = cur.at;
             let kind = NoteKind::from_code(cur.u8()?).ok_or(RecordError::Kind { at })?;
-            Entry::Note(line, kind, cur.text()?)
+            Entry::Note(line, kind, cur.field()?)
         }
         _ => Entry::File(cur.text()?, cur.blob()?),
     })
@@ -846,33 +951,64 @@ impl<'b> OutputsRef<'b> {
         }
         let at = cur.at;
         let out_dir = cur.text()?;
-        if !out_dir.starts_with('/') {
+        if !out_dir.strip_prefix('/').is_some_and(valid_output_name) {
             return Err(RecordError::OutDir { at });
         }
-        let mut starts = [(0, 0); SECTIONS];
-        for (section, start) in starts.iter_mut().enumerate() {
+        let mut sections: [(&[u8], u32); SECTIONS] = [(&[], 0); SECTIONS];
+        let mut remaining = MAX_DIRECTIVES;
+        for (section, body) in sections.iter_mut().enumerate() {
+            let at = cur.at;
             let n = cur.u32()?;
-            *start = (cur.at, n);
-            for _ in 0..n {
-                entry(section, &mut cur)?;
+            // A malformed directive may emit both a note and an error. Bound
+            // notes separately so those diagnostics can always round-trip.
+            if section <= 9 {
+                let count = usize::try_from(n).map_err(|_| RecordError::Length { at, value: u64::from(n) })?;
+                let budget = if section == 9 { MAX_DIRECTIVES } else { remaining };
+                remaining = budget.checked_sub(count).ok_or(RecordError::Length { at, value: u64::from(n) })?;
             }
+            let start = cur.at;
+            let mut previous: Option<&str> = None;
+            for _ in 0..n {
+                let at = cur.at;
+                if let Entry::File(name, _) = entry(section, &mut cur)? {
+                    if !valid_output_name(name) || previous.is_some_and(|last| last >= name) {
+                        return Err(RecordError::OutDir { at });
+                    }
+                    previous = Some(name);
+                }
+            }
+            *body = (bytes.get(start..cur.at).ok_or(RecordError::Short { at: start })?, n);
         }
         let n = cur.u32()?;
-        let stored_at = (cur.at, n);
+        let stored_at = cur.at;
+        let mut previous: Option<&str> = None;
         for _ in 0..n {
-            stored_entry(&mut cur)?;
+            let at = cur.at;
+            let name = stored_entry(&mut cur)?.name;
+            if !valid_output_name(name) || previous.is_some_and(|last| last >= name) {
+                return Err(RecordError::OutDir { at });
+            }
+            previous = Some(name);
         }
+        let stored_section = (bytes.get(stored_at..cur.at).ok_or(RecordError::Short { at: stored_at })?, n);
         let n = cur.u32()?;
         let c_states = (cur.at, n);
         for _ in 0..n {
             let entries = cur.u32()?;
+            let mut previous: Option<&str> = None;
             for _ in 0..entries {
-                c_entry(&mut cur)?;
+                let at = cur.at;
+                let (name, _) = c_entry(&mut cur)?;
+                if !valid_output_name(name) || previous.is_some_and(|last| last >= name) {
+                    return Err(RecordError::CInput { at });
+                }
+                previous = Some(name);
             }
         }
         let count_at = cur.at;
         let n = cur.u32()?;
-        if n != starts[11].1 {
+        let [.., (_, requests)] = sections;
+        if n != requests {
             return Err(RecordError::CInput { at: count_at });
         }
         let c_at = (cur.at, n);
@@ -888,49 +1024,71 @@ impl<'b> OutputsRef<'b> {
         for _ in 0..n {
             let at = cur.at;
             let tree = c_tree_entry(bytes, &mut cur)?;
-            if tree.request >= starts[11].1 || last_request.is_some_and(|last| last >= tree.request) || !tree.cwd.starts_with('/') {
+            if tree.request >= requests || last_request.is_some_and(|last| last >= tree.request)
+                || !(tree.cwd == "/" || tree.cwd.strip_prefix('/').is_some_and(valid_output_name))
+            {
                 return Err(RecordError::CInput { at });
             }
             last_request = Some(tree.request);
             let mut last_name: Option<&str> = None;
-            for (name, _) in tree.env() {
-                if last_name.is_some_and(|last| last >= name) {
+            for (name, value) in tree.env() {
+                if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') || last_name.is_some_and(|last| last >= name) {
                     return Err(RecordError::CInput { at });
                 }
                 last_name = Some(name);
             }
         }
         let n = cur.u32()?;
-        let c_bytes = (cur.at, n);
+        // Walk the fixed-width index and the payload together. Verify each distinct
+        // blob once, even if many states refer to it by digest.
+        let mut index = cur;
+        let count = blaze_own::blaze_int::idx(n);
+        let size = count.checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
+        let c_bytes = cur.take(size)?;
+        let c_blobs = cur.at;
         let mut last: Option<&[u8]> = None;
-        let mut offset = 0u64;
         for _ in 0..n {
-            let at = cur.at;
-            let digest = cur.take(32)?;
-            let (from, len) = (cur.u64()?, cur.u64()?);
-            if last.is_some_and(|last| last >= digest) || from != offset {
+            let at = index.at;
+            let digest = index.take(32)?;
+            let from = index.u64()?;
+            let len_at = index.at;
+            let len = record_len(index.u64()?, len_at)?;
+            if last.is_some_and(|last| last >= digest) || from != crate::wire_len(cur.at - c_blobs) {
+                return Err(RecordError::CInput { at });
+            }
+            if snap_digest(cur.take(len)?).as_slice() != digest {
                 return Err(RecordError::CInput { at });
             }
             last = Some(digest);
-            offset = offset.checked_add(len).ok_or(RecordError::CInput { at })?;
         }
-        let c_blobs = cur.at;
-        let blobs = usize::try_from(offset).map_err(|_| RecordError::Short { at: c_blobs })?;
-        cur.take(blobs)?;
         if cur.at != bytes.len() {
             return Err(RecordError::Trailing { at: cur.at });
         }
-        let opened = OutputsRef { bytes, out_dir, starts, stored_at, c_states, c_at, c_trees, c_bytes, c_blobs, area: None };
-        // Each held digest has its bytes (a final file is looked up by name where it is laid).
+        let opened = OutputsRef { bytes, out_dir, sections, stored_section, c_states, c_at, c_trees, c_bytes, c_blobs, area: None };
+        let mut inline = opened.files().peekable();
+        for file in opened.stored() {
+            while inline.peek().is_some_and(|(name, _)| *name < file.name) {
+                inline.next().ok_or(RecordError::OutDir { at: stored_at })?;
+            }
+            if inline.peek().is_some_and(|(name, _)| *name == file.name) {
+                return Err(RecordError::OutDir { at: stored_at });
+            }
+        }
+        // Each snapshot has its bytes. Final names and inline files are both sorted.
         let mut cur = Cursor { bytes, at: c_states.0 };
         for _ in 0..c_states.1 {
             let entries = cur.u32()?;
+            let mut finals = opened.files();
             for _ in 0..entries {
                 let at = cur.at;
-                if let (_, Snap::Held(digest)) = c_entry(&mut cur)? {
-                    if opened.c_held(&digest).is_none() {
-                        return Err(RecordError::CInput { at });
-                    }
+                let (name, snap) = c_entry(&mut cur)?;
+                let present = match snap {
+                    Snap::Folder => true,
+                    Snap::Held(digest) => opened.c_held(&digest).is_some(),
+                    Snap::Final => finals.any(|(path, _)| path == name),
+                };
+                if !present {
+                    return Err(RecordError::CInput { at });
                 }
             }
         }
@@ -980,19 +1138,19 @@ impl<'b> OutputsRef<'b> {
 
     /// The held bytes of `digest`, by a search of the sorted entries.
     pub fn c_held(&self, digest: &[u8; 32]) -> Option<&'b [u8]> {
-        let (start, n) = self.c_bytes;
-        let entry = |at: usize| &self.bytes[start + at * C_BYTES_ENTRY..start + (at + 1) * C_BYTES_ENTRY];
-        let (mut lo, mut hi) = (0usize, n as usize);
+        let (mut lo, mut hi) = (0usize, self.c_bytes.len() / C_BYTES_ENTRY);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let one = entry(mid);
-            match one[..32].cmp(&digest[..]) {
+            let at = mid * C_BYTES_ENTRY;
+            let one = self.c_bytes.get(at..at + C_BYTES_ENTRY)?;
+            match one.get(..32)?.cmp(digest.as_slice()) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => {
-                    let word = |at: usize| u64::from_le_bytes(one[at..at + 8].try_into().unwrap_or([0; 8]));
-                    let (from, len) = (usize::try_from(word(32)).ok()?, usize::try_from(word(40)).ok()?);
-                    return self.bytes.get(self.c_blobs + from..self.c_blobs + from + len);
+                    let from = usize::try_from(u64::from_le_bytes(one.get(32..40)?.try_into().ok()?)).ok()?;
+                    let len = usize::try_from(u64::from_le_bytes(one.get(40..48)?.try_into().ok()?)).ok()?;
+                    let start = self.c_blobs.checked_add(from)?;
+                    return self.bytes.get(start..start.checked_add(len)?);
                 }
             }
         }
@@ -1043,15 +1201,10 @@ impl<'b> OutputsRef<'b> {
     pub fn crate_digest(&self) -> blaze_ids::ContentId {
         let mut hasher = blaze_ids::Hasher::new(CRATE_VIEW);
         hasher.part(self.out_dir.as_bytes());
-        for section in [0, 2, 10] {
-            let (start, n) = self.starts[section];
-            // A section's bytes run to the next section's count.
-            let end = self.starts[section + 1].0 - 4;
-            hasher.update(&n.to_le_bytes()).part(&self.bytes[start..end]);
+        let [cfgs, _, env, .., files, _] = self.sections;
+        for (body, n) in [cfgs, env, files, self.stored_section] {
+            hasher.update(&n.to_le_bytes()).part(body);
         }
-        // The stored files' section runs to the C inputs' first count.
-        let (start, n) = self.stored_at;
-        hasher.update(&n.to_le_bytes()).part(&self.bytes[start..self.c_states.0 - 4]);
         hasher.finish()
     }
 
@@ -1071,8 +1224,9 @@ impl<'b> OutputsRef<'b> {
             OutFileRef::Stored(stored) => {
                 let area = self.area.ok_or(StoredError { sha256: *stored.sha256, why: StoredWhy::NoArea })?;
                 let bytes = area.bytes(&stored)?;
-                if bytes.len() as u64 != stored.len {
-                    return Err(StoredError { sha256: *stored.sha256, why: StoredWhy::Length { found: bytes.len() as u64 } });
+                let found = crate::wire_len(bytes.len());
+                if found != stored.len {
+                    return Err(StoredError { sha256: *stored.sha256, why: StoredWhy::Length { found } });
                 }
                 Ok(bytes)
             }
@@ -1081,8 +1235,8 @@ impl<'b> OutputsRef<'b> {
 
     /// The stored files, sorted by name.
     pub fn stored(&self) -> impl Iterator<Item = StoredRef<'b>> + 'b {
-        let (at, n) = self.stored_at;
-        let mut cur = Cursor { bytes: self.bytes, at };
+        let (bytes, n) = self.stored_section;
+        let mut cur = Cursor { bytes, at: 0 };
         (0..n).map_while(move |_| stored_entry(&mut cur).ok())
     }
 
@@ -1094,9 +1248,10 @@ impl<'b> OutputsRef<'b> {
 
     /// The entries of `section`, which `open` checked.
     fn entries(&self, section: usize) -> impl Iterator<Item = Entry<'b>> + 'b {
-        let (at, n) = self.starts[section];
-        let mut cur = Cursor { bytes: self.bytes, at };
-        (0..n).map_while(move |_| entry(section, &mut cur).ok())
+        self.sections.get(section).copied().into_iter().flat_map(move |(bytes, n)| {
+            let mut cur = Cursor { bytes, at: 0 };
+            (0..n).map_while(move |_| entry(section, &mut cur).ok())
+        })
     }
 
     pub fn cfgs(&self) -> impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b {
@@ -1163,8 +1318,8 @@ impl<'b> OutputsRef<'b> {
         self.texts(11)
     }
 
-    /// The record owned in `alloc`.
-    pub fn to_owned<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
+    /// The instructions and files after the deferred requests have been discharged.
+    pub(crate) fn owned_without_requests<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
         let own = |text: &str| GuardedString::from_str_in(text, alloc);
         let mut out = Outputs::new_in(self.out_dir, alloc);
         for (name, value) in self.cfgs() {
@@ -1182,11 +1337,18 @@ impl<'b> OutputsRef<'b> {
         for (name, bytes) in self.files() {
             out.files.push(OutFile { name: own(name), bytes: GuardedVec::from_slice_in(bytes, alloc) });
         }
-        for (argv, state) in self.c_requests().zip(self.c_request_states()) {
-            out.c_requests.push(CRequest { argv: own(argv), state });
-        }
         for stored in self.stored() {
             out.stored.push(StoredFile { name: own(stored.name), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
+        }
+        out
+    }
+
+    /// The record owned in `alloc`.
+    pub fn to_owned<'a>(&self, alloc: Alloc<'a>) -> Outputs<'a> {
+        let mut out = self.owned_without_requests(alloc);
+        let own = |text: &str| GuardedString::from_str_in(text, alloc);
+        for (argv, state) in self.c_requests().zip(self.c_request_states()) {
+            out.c_requests.push(CRequest { argv: own(argv), state });
         }
         for state in 0..self.c_state_count() {
             let entries = with alloc = alloc {
@@ -1199,12 +1361,13 @@ impl<'b> OutputsRef<'b> {
             env.extend_from_iter(tree.env().map(|(a, b)| (own(a), own(b))));
             out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd), env });
         }
-        let (start, n) = self.c_bytes;
-        for at in 0..n as usize {
-            let mut digest = [0u8; 32];
-            digest.copy_from_slice(&self.bytes[start + at * C_BYTES_ENTRY..start + at * C_BYTES_ENTRY + 32]);
-            if let Some(bytes) = self.c_held(&digest) {
-                out.hold_c_bytes(digest, bytes, alloc);
+        for entry in self.c_bytes.chunks_exact(C_BYTES_ENTRY) {
+            if let Some(prefix) = entry.get(..32) {
+                let mut digest = [0; 32];
+                digest.copy_from_slice(prefix);
+                if let Some(bytes) = self.c_held(&digest) {
+                    out.hold_c_bytes(digest, bytes, alloc);
+                }
             }
         }
         out

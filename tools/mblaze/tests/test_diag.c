@@ -281,17 +281,37 @@ static void test_partial_c(char *mblaze) {
     assert(out[0] == '\0');
 }
 
+static void test_pipe_and_guard_diagnostics(char *mblaze) {
+    const char *parse_bad =
+        "fn duplicate() { 1 |> pair(_, _); }\n"
+        "fn missing_semi() { step() |> pair(step(), _) next(); }\n"
+        "fn missing_comma() { match 1 { 1 => step() |> pair(step(), _) _ => () } }\n"
+        "fn second() { match 1 { _ if let 1 = 1 && let 2 = 3 => (), _ => () } }\n"
+        "fn reordered() { match 1 { _ if false && let 1 = side() => (), _ => () } }\n";
+    char out[16384];
+    run_mblaze(mblaze, parse_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"parse\"", 5u);
+    expect_occurrences(out, "\"msg\":\"expected ';' or '}' after expression", 1u);
+    expect_occurrences(out, "\"msg\":\"expected ',' or '}' after match arm", 1u);
+    expect_occurrences(out, "\"msg\":\"pipe target accepts only one placeholder\"", 1u);
+    expect_occurrences(out, "\"msg\":\"Stage 0 requires let to be the first and only binding in a match guard\"", 2u);
+}
+
 static void test_argument_types(char *mblaze) {
     const char *resolve_bad =
         "fn immutable() { let option = None; option.get_or_insert(42u32); }\n"
         "fn immutable_index() { let options = [None; 2]; options[0].get_or_insert(42u32); }\n"
         "fn wrong_payload() { let mut option = Some(42u32); option.get_or_insert(true); }\n"
         "fn expecting_u32(_: u32) {}\n"
-        "fn wrong_width() { expecting_u32(42u64); }\n";
+        "fn wrong_width() { expecting_u32(42u64); }\n"
+        "fn wrong_box_type() { core::hint::black_box::<u32>(1u8); }\n"
+        "fn extra_box_type() { core::hint::black_box::<u8, u32>(1u8); }\n";
     char out[16384];
 
     run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 4u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 6u);
+    expect_occurrences(out, "\"msg\":\"argument type mismatch in black_box\"", 1u);
+    expect_occurrences(out, "\"msg\":\"black_box takes at most one type argument\"", 1u);
     expect_occurrences(out, "\"msg\":\"Option insertion requires a mutable receiver\"", 2u);
     expect_occurrences(out, "\"msg\":\"Option insertion requires a matching payload\"", 1u);
     expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);
@@ -341,17 +361,38 @@ static void test_drop_diagnostics(char *mblaze) {
         "fn main() { let x = Owner { child: Child { n: 1u8 } }; let y = x.child; }\n";
     run_mblaze(mblaze, bad_move, (char *[]){NULL}, out, sizeof(out));
     expect_occurrences(out, "emit error: cannot partially move a field from a type with Drop", 1u);
+
+    char dependency[] = "writer=" MB_DIAG_TEMP_PREFIX "_writer_XXXXXX";
+    char *path = dependency + strlen("writer=");
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE *writer = fdopen(fd, "w");
+    assert(writer != NULL);
+    assert(fputs(bad_move, writer) >= 0);
+    assert(fclose(writer) == 0);
+    run_mblaze(mblaze, "fn main() { writer::main(); }\n",
+               (char *[]){"--extern", dependency, NULL}, out, sizeof(out));
+    assert(unlink(path) == 0);
+    assert(strncmp(out, path, strlen(path)) == 0);
+    expect_occurrences(out, ":5:66: emit error: cannot partially move a field from a type with Drop", 1u);
 }
 
 static void test_integer_match_coverage(char *mblaze) {
     const char *resolve_bad =
         "fn gap(x: u32) -> u32 { match x { ..127 => 1, 128.. => 2 } }\n"
-        "fn guarded(x: i128, g: bool) -> u32 { match x { ..0 if g => 1, 0.. => 2 } }\n";
+        "fn guarded(x: i128, g: bool) -> u32 { match x { ..0 if g => 1, 0.. => 2 } }\n"
+        "fn pair(x: Option<u32>, n: usize) -> u32 { match (x,n) {\n"
+        "    (Some(v),1) => v, (_,0) | (_,2..) => 0, (None,1) if n == 1 => 1 } }\n"
+        "fn payload(x: Option<u32>, n: usize) -> u32 { match (x,n) {\n"
+        "    (Some(0),1) => 1, (None,1) | (_,0) | (_,2..) => 0 } }\n"
+        /* The two variants cover different tuple slots. [(None, Some(1))] is missing. */
+        "fn crossed(xs: &[(Option<u8>, Option<u8>)]) -> u8 { match xs {\n"
+        "    [] | [_, _, ..] => 0, [(Some(_), _)] | [(_, None)] => 1 } }\n";
     char out[16384];
 
     run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 2u);
-    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 2u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 5u);
+    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 5u);
 }
 
 int main(int argc, char **argv) {
@@ -360,6 +401,7 @@ int main(int argc, char **argv) {
     test_sink();
     test_long_identity();
     test_compiler(mblaze);
+    test_pipe_and_guard_diagnostics(mblaze);
     test_partial_c(mblaze);
     test_integer_match_coverage(mblaze);
     test_argument_types(mblaze);

@@ -28,7 +28,7 @@ use blaze_typeck::regions::Region;
 use crate::lower::{AdtFacts, CalleeFacts, Facts, Need, Plant, Requirement};
 use super::region_fixture::{Decls, FnHead, P0, P1, findings};
 
-struct ClosureFacts(ExprId);
+struct ClosureFacts(ExprId, &'static [Requirement]);
 
 impl crate::lower::LowerFacts for ClosureFacts {}
 
@@ -56,7 +56,7 @@ impl Facts for ClosureFacts {
         true
     }
     fn closure_requirements(&self, closure: ExprId) -> &[crate::lower::Requirement] {
-        if closure == self.0 { &A_STATIC } else { &[] }
+        if closure == self.0 { self.1 } else { &[] }
     }
     fn async_bodies_checked(&self) -> bool {
         false
@@ -183,24 +183,66 @@ fn a_closure_requirement_is_the_owners_finding_at_the_closure() {
         let call = b.call(lc, &[]);
         let st2 = b.semi(call);
         let root = b.block(&[st1, st2], None);
-        let facts = ClosureFacts(cl);
+        let facts = ClosureFacts(cl, &A_STATIC);
         let mut heads = Decls::new();
         heads.func(two, two_head);
         heads.func(f, head);
         let got = findings(&fx, &b, f, root, &facts, &heads, Plant::None);
         std::println!("requirement {}: {got:?}", if stated { "stated" } else { "unstated" });
-        let got = got.expect("lowered");
+        let got = crate::must_ok(got, "lowered");
         if stated {
             assert!(got.is_empty(), "{got:?}");
             continue;
         }
         let range = crate::lower::range_of(&b.view(f, root), cl);
         let mut at: blaze_own::FixedString<64> = blaze_own::FixedString::new();
-        core::fmt::Write::write_fmt(&mut at, format_args!("span: Span {{ lo: {}, hi: {} }}", range.start, range.end)).expect("fits");
-        let at = at.text().expect("fits");
+        crate::must_ok(
+            core::fmt::Write::write_fmt(&mut at, format_args!("span: Span {{ lo: {}, hi: {} }}", range.start, range.end)),
+            "fits",
+        );
+        let at = crate::must_ok(at.text(), "fits");
         assert!(got.iter().any(|l| l.starts_with("borrow UnprovenOutlives") && l.contains(at)), "{got:?}; the closure at {at}");
         let planted = findings(&fx, &b, f, root, &facts, &heads, Plant::NoRequirements);
         std::println!("requirement unstated, planted NoRequirements: {planted:?}");
         assert!(planted.as_ref().is_ok_and(|p| p.is_empty()), "{planted:?}");
+    }
+}
+
+/// A closure under `&Rows<Map<I, F>>` may require a proof even when the object
+/// trait has no arguments. An unmet signature requirement must still stop erasure.
+#[test]
+fn only_signature_requirements_force_an_impl_proof_for_wrapped_closures() {
+    use crate::lower::{Form, Lower, one_call::Production};
+    use super::region_fixture::{alloc, checked};
+    use blaze_typeck::PNode;
+
+    let (fx, _, _, _, owner) = world();
+    let mut b = Bb::new();
+    let p = b.param("a");
+    let _second = b.param("b");
+    let a = b.local(p);
+    let closure = b.closure(&[], a);
+    let stmt = b.semi(closure);
+    let root = b.block(&[stmt], None);
+    let view = b.view(owner, root);
+    let mut ck = checked(&fx, &view);
+    let f = ck.expr_ty[closure.ix()];
+    let iter = ck.expr_ty[a.ix()];
+    let args = crate::must_ok(ck.types.intern_list(&[iter, f]), "map arguments");
+    let map = crate::must_ok(ck.types.intern(PNode::Adt(ItemKey(11), args)), "map");
+    let args = crate::must_ok(ck.types.intern_list(&[map]), "rows argument");
+    let rows = crate::must_ok(ck.types.intern(PNode::Adt(ItemKey(12), args)), "rows");
+    let borrowed = crate::must_ok(ck.types.intern(PNode::Ref(Mutbl::Not, rows)), "borrow");
+    const RETURN: [Requirement; 1] = [Requirement { from: Need::Capture(0), into: Need::Sig(0) }];
+    for (needs, proof) in [(&RETURN, true), (&A_STATIC, false)] {
+        let facts = ClosureFacts(closure, needs);
+        let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
+        assert_eq!(lower.needs_closure_sig_tie(borrowed, closure), Ok(proof));
+        let result = lower.closure_sig_kept(borrowed, closure);
+        if proof {
+            assert_eq!(crate::must_err(result, "unproved erasure").form, Form::ClosureSigErased);
+        } else {
+            crate::must_ok(result, "a capture-only obligation is already emitted at construction");
+        }
     }
 }

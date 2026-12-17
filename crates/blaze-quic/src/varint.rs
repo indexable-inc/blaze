@@ -31,7 +31,8 @@ impl VarInt {
     #[inline]
     #[must_use]
     pub const fn from_u32(v: u32) -> Self {
-        Self(v as u64)
+        let [a, b, c, d] = v.to_be_bytes();
+        Self(u64::from_be_bytes([0, 0, 0, 0, a, b, c, d]))
     }
 
     /// Construct from `u64`, refusing values `> 2^62 - 1`.
@@ -67,27 +68,18 @@ impl VarInt {
     #[must_use]
     pub fn encode(self, out: &mut [u8]) -> Option<usize> {
         let len = self.encoded_len();
-        if out.len() < len {
-            return None;
+        let dst = out.get_mut(..len)?;
+        let prefix = match len {
+            1 => 0,
+            2 => 0x40,
+            4 => 0x80,
+            8 => 0xc0,
+            _ => return None,
+        };
+        for (byte, src) in dst.iter_mut().rev().zip(self.0.to_be_bytes().into_iter().rev()) {
+            *byte = src;
         }
-        match len {
-            1 => {
-                out[0] = self.0 as u8;
-            }
-            2 => {
-                let b = ((self.0 as u16) | (0b01 << 14)).to_be_bytes();
-                out[..2].copy_from_slice(&b);
-            }
-            4 => {
-                let b = ((self.0 as u32) | (0b10 << 30)).to_be_bytes();
-                out[..4].copy_from_slice(&b);
-            }
-            8 => {
-                let b = (self.0 | (0b11 << 62)).to_be_bytes();
-                out[..8].copy_from_slice(&b);
-            }
-            _ => unreachable!(),
-        }
+        *dst.first_mut()? |= prefix;
         Some(len)
     }
 
@@ -96,14 +88,11 @@ impl VarInt {
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<(Self, usize)> {
         let &first = bytes.first()?;
-        let tag = first >> 6;
-        let len = 1usize << tag;
-        if bytes.len() < len {
-            return None;
-        }
+        let tag = first.checked_shr(6)?;
+        let len = 1usize.checked_shl(u32::from(tag))?;
         let mut val = u64::from(first & 0x3f);
-        for &b in &bytes[1..len] {
-            val = (val << 8) | u64::from(b);
+        for &b in bytes.get(1..len)? {
+            val = val.checked_mul(256)? | u64::from(b);
         }
         Some((Self(val), len))
     }
@@ -112,7 +101,7 @@ impl VarInt {
 impl From<u32> for VarInt {
     #[inline]
     fn from(v: u32) -> Self {
-        Self(u64::from(v))
+        Self::from_u32(v)
     }
 }
 

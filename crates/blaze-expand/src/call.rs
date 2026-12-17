@@ -171,7 +171,7 @@ fn path_ctx_before_open(stream: &TokenStream<'_>, open: usize) -> Option<Ctx> {
         first = Some(word);
         match prev(word).and_then(|second| Some((second, prev(second)?))) {
             Some((second, colon_one)) if colon(second) && colon(colon_one) => at = colon_one,
-            _ => break,
+            Some(_) | None => break,
         }
     }
     first.and_then(|i| tokens.get(i)).map(|t| t.ctx)
@@ -275,6 +275,7 @@ impl<'a> Call<'a> {
         &self,
         mut pair: impl FnMut(Stream, u32, u32),
     ) -> Result<Checked, ExpandError> {
+        crate::limit::check_table::<&TokenStream<'_>>(0, self.eager.answers.len(), crate::error::Table::Tokens)?;
         for (stream, tokens) in self.streams() {
             if let Some(token) = tokens.check_groups(|open, close| pair(stream, open, close)) {
                 return Err(ExpandError::Unbalanced { stream, token });
@@ -283,7 +284,7 @@ impl<'a> Call<'a> {
                 return Err(ExpandError::Unsealed { stream });
             }
         }
-        if self.site.ctx.node().is_some_and(|at| usize::try_from(at).is_ok_and(|at| at >= self.input().contexts().len())) {
+        if self.site.ctx.node().map_or(false, |at| usize::try_from(at).map_or(true, |at| at >= self.input().contexts().len())) {
             return Err(ExpandError::Stream {
                 stream: Some(Stream::Input),
                 error: StreamError::NoSuchContext { ctx: self.site.ctx.raw() },

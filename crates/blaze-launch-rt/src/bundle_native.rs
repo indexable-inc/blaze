@@ -17,6 +17,7 @@
 //!   exact length, and full BLAKE3 digest of the opened descriptor before `dlopen`.
 
 use core::fmt;
+use std::io::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_launch::bundle_archive::{
@@ -171,12 +172,14 @@ pub fn verify_native_entry<'a>(
     Ok(VerifiedNative { entry, check })
 }
 
-fn trim_slashes(raw: &[u8]) -> &[u8] {
-    let mut end = raw.len();
-    while end > 1 && raw[end - 1] == b'/' {
-        end -= 1;
+fn trim_slashes(mut raw: &[u8]) -> &[u8] {
+    while let Some(rest) = raw.strip_suffix(b"/") {
+        if rest.is_empty() {
+            break;
+        }
+        raw = rest;
     }
-    &raw[..end]
+    raw
 }
 
 fn has_dotdot_segment(path: &[u8]) -> bool {
@@ -204,7 +207,7 @@ pub fn resolve_cache_root(
         if end > max_root_len {
             return Err(BundleNativeError::PathTooLong);
         }
-        out[*len..end].copy_from_slice(part);
+        out.get_mut(*len..end).ok_or(BundleNativeError::PathTooLong)?.copy_from_slice(part);
         *len = end;
         Ok(())
     };
@@ -242,28 +245,12 @@ pub fn resolve_cache_root(
         }
         push(out, &mut len, b"blaze-bundle-native-")?;
         let mut digits = [0u8; 20];
-        let n = format_u64(u64::from(uid), &mut digits);
-        push(out, &mut len, &digits[..n])?;
+        let mut dst = digits.as_mut_slice();
+        write!(dst, "{uid}").map_err(|_| BundleNativeError::PathTooLong)?;
+        let n = 20 - dst.len();
+        push(out, &mut len, digits.get(..n).ok_or(BundleNativeError::PathTooLong)?)?;
     }
     Ok(len)
-}
-
-fn format_u64(mut value: u64, out: &mut [u8; 20]) -> usize {
-    if value == 0 {
-        out[0] = b'0';
-        return 1;
-    }
-    let mut rev = [0u8; 20];
-    let mut n = 0usize;
-    while value > 0 {
-        rev[n] = b'0' + (value % 10) as u8;
-        value /= 10;
-        n += 1;
-    }
-    for i in 0..n {
-        out[i] = rev[n - 1 - i];
-    }
-    n
 }
 
 fn write_all(fd: Fd, mut bytes: &[u8]) -> Result<(), BundleNativeError> {
@@ -275,7 +262,10 @@ fn write_all(fd: Fd, mut bytes: &[u8]) -> Result<(), BundleNativeError> {
                     errno: i32::from(Errno::Inval.raw()),
                 });
             }
-            Ok(n) => bytes = &bytes[n..],
+            Ok(n) => bytes = bytes.get(n..).ok_or(BundleNativeError::Io {
+                op: "write native library byte count",
+                errno: i32::from(Errno::Io.raw()),
+            })?,
             Err(Errno::Intr) => continue,
             Err(err) => {
                 return Err(BundleNativeError::Io {
@@ -322,8 +312,14 @@ fn open_verified_private_dir(parent: Fd, rel: &[u8]) -> Result<OwnedFd, BundleNa
         return Err(BundleNativeError::InsecureCacheDir);
     }
     if (st.st_mode & MODE_PERM_MASK) != MODE_PRIVATE_DIR {
-        change_mode(dir.fd(), MODE_PRIVATE_DIR).map_err(|_| BundleNativeError::InsecureCacheDir)?;
-        let re = stat_fd(dir.fd()).map_err(|_| BundleNativeError::InsecureCacheDir)?;
+        change_mode(dir.fd(), MODE_PRIVATE_DIR).map_err(|err| BundleNativeError::Io {
+            op: "chmod bundle native cache dir",
+            errno: i32::from(err.raw()),
+        })?;
+        let re = stat_fd(dir.fd()).map_err(|err| BundleNativeError::Io {
+            op: "restat bundle native cache dir",
+            errno: i32::from(err.raw()),
+        })?;
         if (re.st_mode & MODE_PERM_MASK) != MODE_PRIVATE_DIR {
             return Err(BundleNativeError::InsecureCacheDir);
         }
@@ -337,9 +333,10 @@ fn ensure_cache_root_dir(cache_root: &[u8]) -> Result<OwnedFd, BundleNativeError
     }
     let mut prefix = [0u8; PATH_MOST];
     // Create ancestor directories up to (and including) `cache_root`.
-    for i in 1..cache_root.len() {
-        if cache_root[i] == b'/' {
-            let p = Path::in_buffer(&cache_root[..i], &mut prefix)
+    for (i, &byte) in cache_root.iter().enumerate().skip(1) {
+        if byte == b'/' {
+            let ancestor = cache_root.get(..i).ok_or(BundleNativeError::PathTooLong)?;
+            let p = Path::in_buffer(ancestor, &mut prefix)
                 .map_err(|_| BundleNativeError::PathTooLong)?;
             match make_dir_mode(p, MODE_PRIVATE_DIR) {
                 Ok(()) | Err(Errno::Exist | Errno::IsDir | Errno::Acces | Errno::Perm) => {}
@@ -366,7 +363,7 @@ fn verify_existing_cached_file(
         op: "stat cached native library",
         errno: i32::from(err.raw()),
     })?;
-    let expected_size = u64::try_from(expected_len).map_err(|_| BundleNativeError::PayloadBounds { index })?;
+    let expected_size = crate::wide(expected_len);
     let actual_size = u64::try_from(st.st_size).map_err(|_| BundleNativeError::CacheCorrupt { index })?;
     if (st.st_mode & S_IFMT) != S_IFREG
         || st.st_uid != geteuid()
@@ -384,8 +381,12 @@ fn verify_existing_cached_file(
                 match read(fd, &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        hasher.update(&buf[..n]);
-                        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                        let chunk = buf.get(..n).ok_or(BundleNativeError::CacheCorrupt { index })?;
+                        total += crate::wide(n);
+                        if total > expected_size {
+                            return Err(BundleNativeError::CacheCorrupt { index });
+                        }
+                        hasher.update(chunk);
                     }
                     Err(Errno::Intr) => continue,
                     Err(err) => {
@@ -427,12 +428,10 @@ pub fn materialize_verified_to_cache(
     if final_len >= PATH_MOST {
         return Err(BundleNativeError::PathTooLong);
     }
-    out_path[..cache_root.len()].copy_from_slice(cache_root);
-    out_path[cache_root.len()] = b'/';
-    out_path[cache_root.len() + 1..cache_root.len() + 65].copy_from_slice(&digest_hex);
-    out_path[cache_root.len() + 65] = b'/';
-    out_path[cache_root.len() + 66..final_len].copy_from_slice(name_bytes);
-    out_path[final_len] = 0;
+    let mut dst = out_path.as_mut_slice();
+    for part in [cache_root, b"/", &digest_hex, b"/", name_bytes, b"\0"] {
+        dst.write_all(part).map_err(|_| BundleNativeError::PathTooLong)?;
+    }
 
     let root_dir = ensure_cache_root_dir(cache_root)?;
     let slot_dir = open_verified_private_dir(root_dir.fd(), &digest_hex)?;
@@ -470,24 +469,14 @@ pub fn materialize_verified_to_cache(
 
     // First unpack: write to a unique temp file in `slot_dir`, tighten mode to `0500`, and
     // publish atomically via exclusive rename so an already-dlopen'd vnode is never replaced.
-    let pid = u64::try_from(getpid()).unwrap_or(0);
+    let pid = getpid();
     let seq = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = [0u8; 64];
-    let mut tmp_len = 0usize;
-    tmp_name[..5].copy_from_slice(b".tmp.");
-    tmp_len += 5;
-    let mut digits = [0u8; 20];
-    let pid_n = format_u64(pid, &mut digits);
-    tmp_name[tmp_len..tmp_len + pid_n].copy_from_slice(&digits[..pid_n]);
-    tmp_len += pid_n;
-    tmp_name[tmp_len] = b'.';
-    tmp_len += 1;
-    let seq_n = format_u64(seq, &mut digits);
-    tmp_name[tmp_len..tmp_len + seq_n].copy_from_slice(&digits[..seq_n]);
-    tmp_len += seq_n;
-
+    let mut dst = tmp_name.as_mut_slice();
+    write!(dst, ".tmp.{pid}.{seq}").map_err(|_| BundleNativeError::PathTooLong)?;
+    let tmp_len = 64 - dst.len();
     let mut tmp_buf = [0u8; 128];
-    let tmp_path = Path::in_buffer(&tmp_name[..tmp_len], &mut tmp_buf)
+    let tmp_path = Path::in_buffer(tmp_name.get(..tmp_len).ok_or(BundleNativeError::PathTooLong)?, &mut tmp_buf)
         .map_err(|_| BundleNativeError::PathTooLong)?;
 
     let create_flags = OpenFlags::WRITE
@@ -502,6 +491,8 @@ pub fn materialize_verified_to_cache(
         }
     })?;
 
+    // On failure, preserve the primary write, chmod or rename error even if
+    // best-effort removal of the unpublished temporary file also fails.
     if let Err(err) = write_all(tmp_fd.fd(), entry.payload()) {
         drop(tmp_fd);
         let _ = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
@@ -521,7 +512,8 @@ pub fn materialize_verified_to_cache(
         Ok(()) => Ok((final_len, MaterializeOutcome::Extracted)),
         Err(Errno::Exist) => {
             // Another process won the race for this exact content-addressed `<digest>/<name>`.
-            let _ = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
+            // Clean up immediately, but give errors opening or verifying the winner priority.
+            let cleanup = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
             let existing = openat(slot_dir.fd(), name_path, read_flags, 0).map_err(|err| {
                 BundleNativeError::Io {
                     op: "open concurrently published native library",
@@ -535,7 +527,13 @@ pub fn materialize_verified_to_cache(
                 check,
                 entry.index(),
             )?;
-            Ok((final_len, MaterializeOutcome::CacheHit))
+            match cleanup {
+                Ok(()) | Err(Errno::NoEnt) => Ok((final_len, MaterializeOutcome::CacheHit)),
+                Err(err) => Err(BundleNativeError::Io {
+                    op: "remove redundant temp native library file",
+                    errno: i32::from(err.raw()),
+                }),
+            }
         }
         Err(err) => {
             let _ = unlink_at(slot_dir.fd(), tmp_path, Unlink::File);
@@ -613,13 +611,10 @@ fn try_materialize_memfd(
     }
     // Verify `/proc/self/fd/<fd>` is mounted and visible before handing off to `dlopen`.
     let mut proc_buf = [0u8; 48];
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-    proc_buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let mut digits = [0u8; 20];
-    let n = format_u64(u64::try_from(fd.fd().raw()).unwrap_or(0), &mut digits);
-    proc_buf[PREFIX.len()..PREFIX.len() + n].copy_from_slice(&digits[..n]);
+    let path = crate::native_lib::format_proc_fd_path(fd.fd().raw(), &mut proc_buf)
+        .ok_or(BundleNativeError::PathTooLong)?;
     let mut cbuf = [0u8; 64];
-    let proc_path = Path::in_buffer(&proc_buf[..PREFIX.len() + n], &mut cbuf)
+    let proc_path = Path::in_buffer(path, &mut cbuf)
         .map_err(|_| BundleNativeError::PathTooLong)?;
     if stat_at(CWD, proc_path, 0).is_err() {
         return Ok(None);
@@ -659,7 +654,9 @@ pub fn load_bundle_natives(
     // Verify ALL embedded native entries upfront once (Rule 22: proof tokens).
     let mut verified_buf: [Option<VerifiedNative<'_>>; blaze_launch::bundle_archive::MOST_EMBEDDED_NATIVES] =
         [None; blaze_launch::bundle_archive::MOST_EMBEDDED_NATIVES];
-    for (index, slot) in verified_buf.iter_mut().take(count).enumerate() {
+    let verified_entries = verified_buf.get_mut(..count)
+        .ok_or(RunModeError::BootImage { why: "BZBA01 native count exceeds capacity" })?;
+    for (index, slot) in verified_entries.iter_mut().enumerate() {
         let entry = archive
             .native(index)
             .ok_or(RunModeError::BootImage { why: "BZBA01 native entry out of range" })?;
@@ -672,8 +669,8 @@ pub fn load_bundle_natives(
     let mut primary_index: Option<usize> = None;
     let mut primary_record: Option<RecordId> = None;
 
-    for index in 0..count {
-        let Some(verified) = verified_buf[index] else {
+    for (index, &item) in verified_entries.iter().enumerate() {
+        let Some(verified) = item else {
             return Err(RunModeError::BootImage { why: "BZBA01 verified native entry missing" });
         };
         let entry = verified.entry();
@@ -707,20 +704,22 @@ pub fn load_bundle_natives(
         };
         let mut file_path = [0u8; PATH_MOST];
         let (path_len, _) = materialize_verified_to_cache(
-            &cache_root_buf[..root_len],
+            cache_root_buf.get(..root_len).ok_or(RunModeError::BundleNative(BundleNativeError::PathTooLong))?,
             verified,
             &mut file_path,
         )
         .map_err(RunModeError::BundleNative)?;
 
+        let path = file_path.get(..path_len)
+            .ok_or(RunModeError::BundleNative(BundleNativeError::PathTooLong))?;
         match entry.kind() {
             NativeArtifactKind::Bnl2Dylib => {
-                natives.open_path(&file_path[..path_len], record)?;
+                natives.open_path(path, record)?;
                 primary_index = Some(index);
                 primary_record = Some(record);
             }
             NativeArtifactKind::DynamicLib => {
-                natives.open_auxiliary_path(&file_path[..path_len], record)?;
+                natives.open_auxiliary_path(path, record)?;
             }
             NativeArtifactKind::StaticArchive => {
                 return Err(RunModeError::BundleNative(BundleNativeError::UnlinkedStaticArchive { index }));
@@ -798,7 +797,7 @@ mod tests {
             payload,
         }];
         let mut wire = guard(cap::Vec::new(), alloc);
-        encode_into(boot, &input, &mut (&mut *wire, alloc)).expect("encode archive");
+        encode_into(boot, &input, &mut (&mut wire.get_mut().0, alloc)).expect("encode archive");
 
         let view = BundleArchiveView::decode(wire.as_slice()).expect("decode archive");
         let entry = view.native(0).expect("native entry");
@@ -845,7 +844,7 @@ mod tests {
         // Same-length cached-file substitution attack: modifying the cached file (even restoring
         // exact length and 0500 mode) MUST be caught by cache-hit BLAKE3 verification.
         std::fs::set_permissions(on_disk, std::fs::Permissions::from_mode(0o700)).expect("chmod rw");
-        let mut substituted = payload.to_vec();
+        let mut substituted = *payload;
         substituted[6] ^= 0x01;
         std::fs::write(on_disk, &substituted).expect("write substituted bytes");
         std::fs::set_permissions(on_disk, std::fs::Permissions::from_mode(0o500)).expect("restore 0500");
@@ -874,12 +873,12 @@ mod tests {
 
         // Tamper test + planted-bug control (Rule 23):
         // Flip 1 bit in the embedded native payload inside the archive.
-        let mut tampered = with alloc = alloc { guard(wire.clone_in(), alloc) };
-        let pos = tampered
+        let mut tampered = with alloc = alloc { guard(wire.get().0.clone_in(), alloc) };
+        let pos = tampered.as_slice()
             .windows(payload.len())
             .position(|w| w == payload)
             .expect("find payload in archive");
-        tampered[pos + 4] ^= 0x80;
+        tampered.as_mut_slice()[pos + 4] ^= 0x80;
         let bad_view = BundleArchiveView::decode(tampered.as_slice()).expect("decode tampered structure");
         let bad_entry = bad_view.native(0).expect("tampered entry");
 
@@ -1032,13 +1031,13 @@ mod tests {
             (Region::ThreadZero, ZERO_AT, 0, 0),
             (Region::Zero, ZERO_AT, 16, 3),
         ].map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 });
-        let mut bytes = with alloc = alloc { cap::Vec::from_elem(0u8, (ZERO_AT - START) as usize) };
+        let mut bytes = with alloc = alloc { cap::Vec::from_elem(0u8, usize::from_ne_bytes((ZERO_AT - START).to_ne_bytes())) };
         let put32 = |buf: &mut [u8], at: u64, v: u32| {
-            let i = (at - START) as usize;
+            let i = usize::from_ne_bytes((at - START).to_ne_bytes());
             buf[i..i + 4].copy_from_slice(&v.to_le_bytes());
         };
         let put64 = |buf: &mut [u8], at: u64, v: u64| {
-            let i = (at - START) as usize;
+            let i = usize::from_ne_bytes((at - START).to_ne_bytes());
             buf[i..i + 8].copy_from_slice(&v.to_le_bytes());
         };
         // c_seven at START: mov w0, #7; ret
@@ -1114,8 +1113,8 @@ mod tests {
                 eh_pointers: cap::Vec::new(),
             }, alloc)
         };
-        let mut bnl2_file = blaze_own::Vec::new_in(alloc);
-        write_bnl2(&image, IDENT, &mut bnl2_file, alloc).expect("write synthetic BNL2");
+        let mut bnl2_file = guard(cap::Vec::new(), alloc);
+        with alloc = alloc { write_bnl2(&image.get().0, IDENT, &mut bnl2_file.get_mut().0) }.expect("write synthetic BNL2");
 
         let target = host_target_triple();
         let archive_name = if cfg!(target_os = "macos") {
@@ -1133,7 +1132,7 @@ mod tests {
             payload: bnl2_file.as_slice(),
         }];
         let mut archive_bytes = guard(cap::Vec::new(), alloc);
-        encode_into(b"BZEX01\0\0placeholder", &inputs, &mut (&mut *archive_bytes, alloc)).expect("encode BZBA01");
+        encode_into(b"BZEX01\0\0placeholder", &inputs, &mut (&mut archive_bytes.get_mut().0, alloc)).expect("encode BZBA01");
 
         let view = BundleArchiveView::decode(archive_bytes.as_slice()).expect("decode BZBA01");
         let entry = view.native(0).expect("bnl2 entry");
@@ -1153,27 +1152,95 @@ mod tests {
         let mut natives = DlNatives::empty_for_bundle();
         natives.open_path(&out_path[..path_len], LIBRARY).expect("dlopen materialized BNL2");
         let word_slots = [NativeWordSlot { slot: SlotId(1), is_new: false }];
+        // Reject invalid tables and even a malformed final row before any write.
+        struct BadCell<'a> { image: &'a mut DlNatives, word_at: u64, cell_at: u64 }
+        impl native_lib::Natives for BadCell<'_> {
+            fn open(&mut self, _: RecordId) -> Result<u64, native_lib::NativeError> {
+                Ok(0x1000)
+            }
+            fn descriptor(&mut self, record: RecordId) -> Result<native_lib::Descriptor, native_lib::NativeError> {
+                let mut d = native_lib::Natives::descriptor(self.image, record)?;
+                d.word_at = self.word_at;
+                d.pointers = 2;
+                d.pointer_at = 0x100;
+                d.init_at = 0x180;
+                Ok(d)
+            }
+            fn pointer_row(&mut self, address: u64) -> native_lib::PointerRow {
+                let at = if address == 0x1100 { 0x300 } else { self.cell_at };
+                native_lib::PointerRow { at, word: 0, pad: 0 }
+            }
+            fn write_word(&mut self, address: u64, _: u64) {
+                panic!("write at {address:#x} before validation completed");
+            }
+            fn lookup(&mut self, _: &str) -> Option<u64> {
+                unreachable!("no bindings during native load")
+            }
+        }
+        for (word_at, cell_at) in [
+            (0x80, u64::MAX), (0x80, 0x110), (0x108, 0x200), (0x180, 0x200),
+            (0x80, 0x179), (0x80, 0x87),
+        ] {
+            let mut bad = BadCell { image: &mut natives, word_at, cell_at };
+            assert!(matches!(
+                NativeLoad::start(LIBRARY, &word_slots, &mut bad, &mut SlotsOnly),
+                Err(RunModeError::Native(native_lib::NativeError::Range { .. }))
+            ));
+        }
         let loaded = NativeLoad::start(LIBRARY, &word_slots, &mut natives, &mut SlotsOnly)
             .expect("NativeLoad::start reuses pre-opened handle and fills word 0");
         assert_eq!((loaded.record, loaded.inits), (LIBRARY, 1));
-        // SAFETY: `loaded.base + ZERO_AT` is the zero-initialized writable data cell in the loaded image.
-        let before_init = unsafe { ((loaded.base + ZERO_AT) as *const u32).read_volatile() };
+        let zero = core::ptr::with_exposed_provenance::<u32>(usize::from_ne_bytes((loaded.base + ZERO_AT).to_ne_bytes()));
+        // SAFETY: ZERO_AT starts the fixture's 16-byte zero region at an
+        // eight-byte boundary. The image remains loaded and no initializer runs
+        // concurrently with this four-byte read.
+        let before_init = unsafe { zero.read_volatile() };
         assert_eq!(before_init, 0, "initializer must not have executed during dlopen");
         native_lib::run_inits(loaded).expect("run_inits succeeds");
-        // SAFETY: `loaded.base + ZERO_AT` was written `0x1337` by the rebased C initializer `c_init`.
-        let after_init = unsafe { ((loaded.base + ZERO_AT) as *const u32).read_volatile() };
+        // SAFETY: c_init has returned, so we can reread the same live aligned
+        // cell after its 32-bit store.
+        let after_init = unsafe { zero.read_volatile() };
         assert_eq!(after_init, 0x1337, "rebased C initializer must execute and write sentinel");
 
-        // SAFETY: `loaded.base + WORDS_AT` is word 0 in the loaded image's writable data segment.
-        let written_word = unsafe { ((loaded.base + WORDS_AT) as *const u64).read() };
+        let word = core::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes((loaded.base + WORDS_AT).to_ne_bytes()));
+        // SAFETY: WORDS_AT names the fixture's eight-byte aligned slot.
+        // NativeLoad::start initialized it and the test still owns the image.
+        let written_word = unsafe { word.read() };
         assert_eq!(written_word, 0x7000_0010, "word 0 must hold slot 1's entry thunk");
 
         let addr = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), "c_seven", false)
             .expect("dlsym c_seven through bundle native handle");
-        // SAFETY: `addr` points to `mov w0, #7; ret` inside the live loaded image.
-        let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
+        assert_ne!(addr, 0);
+        let entry = core::ptr::with_exposed_provenance::<()>(usize::from_ne_bytes(addr.to_ne_bytes()));
+        // SAFETY: the live image exports c_seven at the fixture's executable
+        // entry. It takes no arguments and returns an i32 in w0 per the C ABI.
+        let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(entry) };
         assert_eq!(c_seven(), 7);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_pointer_cell_in_packed_data_preserves_neighbors() {
+        let mut storage = [0xa5a5_a5a5_a5a5_a5a5u64; 2];
+        let cell = crate::wide(storage.as_mut_ptr().expose_provenance()) + 1;
+        let value = 0x1234_5678_aabb_ccddu64;
+        // SAFETY: storage is exclusively owned, and the packed eight-byte cell at
+        // byte offset one fits in its sixteen initialized bytes.
+        unsafe { crate::native_lib::write_native_cell(cell, value) };
+        let mut expected = [0xa5u8; 16];
+        expected[1..9].copy_from_slice(&value.to_ne_bytes());
+        assert_eq!(storage[0].to_ne_bytes(), expected[..8]);
+        assert_eq!(storage[1].to_ne_bytes(), expected[8..]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn invalid_initializer_ranges_are_refused_before_reading() {
+        use crate::native_lib::{Loaded, NativeError, run_inits};
+        for inits_at in [0, 0x1001, u64::MAX - 7] {
+            let loaded = Loaded { record: RecordId([0; 32]), base: 0, inits_at, inits: 2 };
+            assert!(matches!(run_inits(loaded), Err(crate::run_mode::RunModeError::Native(NativeError::Range { .. }))));
+        }
     }
 }

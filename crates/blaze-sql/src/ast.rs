@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
+use core::fmt;
 use core::ops::Range;
 
 use crate::desc::Storage;
@@ -22,35 +23,14 @@ pub struct Span {
 }
 
 impl Span {
-    /// Byte offsets `range` of a text the parser reads as a span. [`crate::parse::parse`]
-    /// refuses a text longer than [`crate::parse::TEXT_MOST`] bytes, far below `u32::MAX`,
-    /// before any span of it is made, so every offset fits a `u32`. The one place an offset
-    /// narrows.
-    #[expect(
-        blaze::as_cast,
-        reason = "an offset into a text of at most `parse::TEXT_MOST` bytes, which `parse` \
-                  checks before any span is made, fits a `u32`"
-    )]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub(crate) fn of(range: Range<usize>) -> Span {
-        Span { start: range.start as u32, end: range.end as u32 }
-    }
-
-    /// The span as byte offsets into its text. The one place an offset widens.
-    #[expect(
-        blaze::as_cast,
-        reason = "a `u32` widens to the `usize` of every target blaze builds for, which is at \
-                  least 32 bits"
-    )]
+    /// Byte offsets into the source. All supported targets have at least 32-bit pointers.
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn range(self) -> Range<usize> {
-        self.start as usize..self.end as usize
+        let offset = |n| usize::try_from(n).unwrap_or(usize::MAX);
+        offset(self.start)..offset(self.end)
     }
 }
 
@@ -167,10 +147,25 @@ pub struct Delete<'s, A: Allocator> {
     pub returning: Vec<ResultColumn<'s, A>, A>,
 }
 
-#[derive(Debug)]
 pub struct Expr<'s, A: Allocator> {
     pub kind: ExprKind<'s, A>,
     pub span: Span,
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for Expr<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Self-comparison completes only for bounded subset trees. In particular
+        // never re-enter query formatting through an analytic expression.
+        let mut out = f.debug_struct("Expr");
+        if let ExprKind::Analytic(form) = &self.kind {
+            out.field("kind", &form.what());
+        } else if crate::same::same_expr(self, self) {
+            out.field("kind", &self.kind);
+        } else {
+            out.field("kind", &"...");
+        }
+        out.field("span", &self.span).finish()
+    }
 }
 
 #[derive(Debug)]

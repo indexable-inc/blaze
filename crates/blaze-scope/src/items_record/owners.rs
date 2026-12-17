@@ -18,6 +18,7 @@
 //! which is what a reader filling a map from every owner's list in key order answered.
 
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_surface::RecordBytes;
 
 use super::{ItemsRecord, ItemsRecordError, LoadItems, RecordItems, T_MEMBERS, T_OWNERS, key_at, le32, pad, put32, u32_of};
@@ -35,30 +36,26 @@ pub(crate) const OWNED_ROW: usize = 8;
 /// whose header is written, and sets its count and offset in the header.
 pub(super) fn append(out: &mut RecordBytes<'_>, owned: &mut [(ItemKey, u32, u32)]) -> Result<(), ItemsRecordError> {
     owned.sort_unstable();
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the member owners section")?;
     let count = u32_of(owned.len(), "the member owners section's rows")?;
     for (_, owner, row) in owned.iter() {
         put32(out, *owner);
         put32(out, *row);
     }
-    let field = 8 + 4 * F_OWNED_COUNT;
-    out[field..field + 4].copy_from_slice(&count.to_le_bytes());
-    let field = 8 + 4 * F_OWNED_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_OWNED_COUNT, [count, at])
 }
 
 impl<'a> ItemsRecord<'a> {
     /// How many rows the member owners section has: one per named member of the crate's
     /// traits and impls.
     pub fn owned_members(&self) -> usize {
-        self.field(F_OWNED_COUNT) as usize
+        idx(self.field(F_OWNED_COUNT))
     }
 
     fn owned_section(&self) -> Result<(usize, usize), ItemsRecordError> {
-        let (base, count) = (self.field(F_OWNED_AT) as usize, self.owned_members());
-        if count.checked_mul(OWNED_ROW).and_then(|len| base.checked_add(len)).is_none_or(|end| end > self.bytes.len()) {
+        let (base, count) = (idx(self.field(F_OWNED_AT)), self.owned_members());
+        if count.checked_mul(OWNED_ROW).and_then(|len| base.checked_add(len)).map_or(true, |end| end > self.bytes.len()) {
             return Err(ItemsRecordError::Short { what: "the member owners section", at: base });
         }
         Ok((base, count))
@@ -137,7 +134,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// crate (found by the key's first eight bytes; opened on first ask). `Ok(None)`: a key of
     /// no crate given, a crate with no record kept, or no named member under that key.
     pub fn member_owner(&self, member: ItemKey) -> Result<Option<(ItemKey, &'a str)>, ItemsRecordError> {
-        match self.of(member) {
+        match self.of(member)? {
             Some((_, r)) => r.member_owner(member),
             None => Ok(None),
         }

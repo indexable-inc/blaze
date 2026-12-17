@@ -25,6 +25,7 @@ use blaze_sys::linux_net_abi::{
 };
 use blaze_text::{Put, Show, Writes};
 
+use crate::int::{Cast, idx};
 use crate::hw::{
     HwError, MrRegion, NicCaps, NicKind, NumaNode, QpNum, RdmaDoorbellBatch, RdmaOp, RdmaReadArgs,
     RdmaSendArgs, RdmaSqBatch, RdmaWriteArgs, SignaledMode,
@@ -77,7 +78,7 @@ pub const IOURING_DEFAULT_NAPI_BUSY_POLL_US: u32 = 50;
 ///
 /// Payloads `<= 256` bytes (e.g. 32-byte BLAKE3 CAS digest lookups + headers) write straight
 /// into the 64-byte write-combining BlueFlame MMIO register with zero PCIe DMA read (~800 ns saved).
-pub const BLUEFLAME_INLINE_MAX_BYTES: u16 = MLX5_BF_MAX_INLINE_BYTES as u16;
+pub const BLUEFLAME_INLINE_MAX_BYTES: u16 = Cast::<usize, u16>::truncate(MLX5_BF_MAX_INLINE_BYTES);
 
 /// Thread count above which shared `mlx5` UAR/doorbell spinlocks hit the SMART (ASPLOS '24)
 /// 74% contention cliff; [`DoorbellAffinity::PerThread`] is mandatory beyond 32 threads.
@@ -136,7 +137,7 @@ pub enum FastNetError {
     RdmaUnavailable { tier: FastDatapathTier },
     /// NIC RX queue count must be >= 1.
     InvalidRssQueueCount { num_rx_queues: u16 },
-    /// Requested `target_rx_queue >= num_rx_queues`.
+    /// Requested `target_rx_queue >= num_rx_queues`. Wider IDs saturate at `u16::MAX`.
     InvalidRssTargetQueue { target_rx_queue: u16, num_rx_queues: u16 },
     /// Bounded O(1) Toeplitz RSS port search did not find a matching ephemeral port.
     RssSolveExhausted,
@@ -453,7 +454,7 @@ pub struct ProbeInputs {
     pub io_uring_present: bool,
     /// Whether `IORING_OP_SEND_ZC` (`47`) is supported.
     pub io_uring_send_zc: bool,
-    /// Whether `IORING_OP_RECV_ZC` (`57`, Linux 6.15+) is supported.
+    /// Whether `IORING_OP_RECV_ZC` (Linux 6.15+) is supported.
     pub io_uring_recv_zc: bool,
     /// Whether `IORING_OP_RECVMSG` multishot (`10` + `IORING_RECV_MULTISHOT`) is supported.
     pub io_uring_recvmsg_multishot: bool,
@@ -505,7 +506,7 @@ pub struct FastDatapathCap {
     pub udp_gro: bool,
     /// Whether `IORING_SETUP_SQPOLL` is permitted.
     pub sq_poll: bool,
-    /// Whether Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) / `IORING_REGISTER_ZCRX_IFQ` (`32`) is supported.
+    /// Whether Linux 6.15+ `IORING_OP_RECV_ZC` / `IORING_REGISTER_ZCRX_IFQ` (`32`) is supported.
     pub zc_rx: bool,
     /// Whether `IORING_OP_RECVMSG` multishot is supported.
     pub recvmsg_multishot: bool,
@@ -535,7 +536,7 @@ impl FastDatapathCap {
                 RdmaDeviceKind::AzureMlx5Sriov => FastDatapathTier::AzureMlx5Sriov,
                 RdmaDeviceKind::Unknown => Self::select_non_rdma_tier(&inputs),
             },
-            _ => Self::select_non_rdma_tier(&inputs),
+            Some(_) | None => Self::select_non_rdma_tier(&inputs),
         };
 
         Self {
@@ -841,7 +842,7 @@ impl UmemSlabSpec {
                 chunk_size,
             });
         }
-        if (frame_count as u64).checked_mul(chunk_size as u64).is_none() {
+        if Cast::<u32, u64>::widen(frame_count).checked_mul(Cast::<u32, u64>::widen(chunk_size)).is_none() {
             return Err(FastNetError::UmemSizeOverflow);
         }
         Ok(Self {
@@ -893,7 +894,7 @@ impl UmemSlabSpec {
     #[inline]
     #[must_use]
     pub const fn total_bytes(&self) -> u64 {
-        (self.frame_count as u64) * (self.chunk_size as u64)
+        Cast::<u32, u64>::widen(self.frame_count) * Cast::<u32, u64>::widen(self.chunk_size)
     }
 
     /// Builds the exact Linux kernel `struct xdp_umem_reg` ([`XdpUmemReg`]) for
@@ -921,23 +922,22 @@ impl UmemSlabSpec {
     /// Returns the UMEM-relative byte offset of `frame_idx`.
     #[inline]
     pub const fn frame_addr(&self, frame_idx: u32) -> Result<u64, FastNetError> {
+        let addr = Cast::<u32, u64>::widen(frame_idx) * Cast::<u32, u64>::widen(self.chunk_size);
         if frame_idx >= self.frame_count {
-            return Err(FastNetError::FrameOutOfRange {
-                addr: (frame_idx as u64).saturating_mul(self.chunk_size as u64),
-            });
+            return Err(FastNetError::FrameOutOfRange { addr });
         }
-        Ok((frame_idx as u64) * (self.chunk_size as u64))
+        Ok(addr)
     }
 
     /// Validates that `addr` is an exact chunk-start offset inside this UMEM and returns its
     /// `frame_idx`.
     #[inline]
     pub const fn frame_index_of(&self, addr: u64) -> Result<u32, FastNetError> {
-        let chunk = self.chunk_size as u64;
+        let chunk = Cast::<u32, u64>::widen(self.chunk_size);
         if addr >= self.total_bytes() || (!self.unaligned_chunks && (addr % chunk) != 0) {
             return Err(FastNetError::FrameOutOfRange { addr });
         }
-        Ok((addr / chunk) as u32)
+        Ok(Cast::<u64, u32>::truncate(addr / chunk))
     }
 }
 
@@ -958,7 +958,7 @@ impl SpscRingCursor {
     #[inline]
     pub const fn try_new(size: u32, start: u32) -> Result<Self, FastNetError> {
         if size < 2 || !size.is_power_of_two() {
-            return Err(FastNetError::InvalidRingCapacity { cap: size as usize });
+            return Err(FastNetError::InvalidRingCapacity { cap: idx(size) });
         }
         Ok(Self {
             producer: start,
@@ -1015,7 +1015,7 @@ impl SpscRingCursor {
     #[inline]
     #[must_use]
     pub const fn slot(&self, counter: u32) -> usize {
-        (counter & self.mask) as usize
+        idx(counter & self.mask)
     }
 
     /// Whether the kernel set `XDP_RING_NEED_WAKEUP` requiring a `poll()`/`sendto()` kick.
@@ -1111,9 +1111,9 @@ impl<const RING_CAP: usize> AfXdpRingState<RING_CAP> {
             return Err(FastNetError::AfXdpCopyModeRefused);
         }
         let max_q = proof.rx_queue_count();
-        if queue_id >= (max_q as u32) {
+        if queue_id >= Cast::<u16, u32>::widen(max_q) {
             return Err(FastNetError::InvalidRssTargetQueue {
-                target_rx_queue: queue_id as u16,
+                target_rx_queue: Cast::<u32, u16>::saturate(queue_id),
                 num_rx_queues: max_q,
             });
         }
@@ -1129,10 +1129,10 @@ impl<const RING_CAP: usize> AfXdpRingState<RING_CAP> {
         bind_flags: u16,
         initial_cursor: u32,
     ) -> Result<Self, FastNetError> {
-        if RING_CAP < 2 || !RING_CAP.is_power_of_two() || RING_CAP > (u32::MAX as usize) {
+        if RING_CAP < 2 || !RING_CAP.is_power_of_two() || RING_CAP > idx(u32::MAX) {
             return Err(FastNetError::InvalidRingCapacity { cap: RING_CAP });
         }
-        let size = RING_CAP as u32;
+        let size = Cast::<usize, u32>::truncate(RING_CAP);
         let Ok(fill_cursor) = SpscRingCursor::try_new(size, initial_cursor) else {
             return Err(FastNetError::InvalidRingCapacity { cap: RING_CAP });
         };
@@ -1166,7 +1166,7 @@ impl<const RING_CAP: usize> AfXdpRingState<RING_CAP> {
     #[must_use]
     pub const fn sockaddr(&self) -> SockaddrXdp {
         SockaddrXdp {
-            sxdp_family: AF_XDP as u16,
+            sxdp_family: Cast::<i32, u16>::truncate(AF_XDP),
             sxdp_flags: self.bind_flags,
             sxdp_ifindex: self.ifindex,
             sxdp_queue_id: self.queue_id,
@@ -1513,7 +1513,7 @@ impl IoUringUdpConfig {
     }
 
     /// Selected RX `(opcode, ioprio)` pair:
-    /// - `(IORING_OP_RECV_ZC = 57, 0)` when `zc_rx.is_some()`
+    /// - `(IORING_OP_RECV_ZC, 0)` when `zc_rx.is_some()`
     /// - `(OP_RECVMSG_MULTISHOT = 10, IORING_RECV_MULTISHOT = 2)` when `recvmsg_multishot`
     /// - `(OP_RECVMSG = 10, 0)` otherwise
     #[inline]
@@ -1601,9 +1601,9 @@ pub enum IoUringTxMode {
 pub enum IoUringRxMode {
     /// Multishot `IORING_OP_RECVMSG` (`10` + `IORING_RECV_MULTISHOT`) over provided buffer ring.
     MultishotRecvMsg,
-    /// Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) multishot (`1 KiB .. 13 KiB`).
+    /// Linux 6.15+ `IORING_OP_RECV_ZC` multishot (`1 KiB .. 13 KiB`).
     ZcrxMultishot,
-    /// Linux 6.15+ `IORING_OP_RECV_ZC` (`57`) single-shot (`>= 13 KiB`, 3.5× fewer cycles/byte).
+    /// Linux 6.15+ `IORING_OP_RECV_ZC` single-shot (`>= 13 KiB`, 3.5× fewer cycles/byte).
     ZcrxSingleShot,
     /// Single-shot `IORING_OP_RECVMSG` (`10`) when kernel lacks both `zcrx` and multishot.
     SingleShotRecvMsg,
@@ -1816,7 +1816,7 @@ impl UdpGsoBatch {
         if segment_size == 0 || segment_size > MAX_UDP_GSO_SEGMENT_BYTES {
             return Err(FastNetError::InvalidGsoSegmentSize { segment_size });
         }
-        let seg = segment_size as usize;
+        let seg = Cast::<u16, usize>::widen(segment_size);
         let full = total_payload_bytes / seg;
         let rem = total_payload_bytes % seg;
         let count = if rem == 0 { full } else { full + 1 };
@@ -1826,10 +1826,10 @@ impl UdpGsoBatch {
                 max_segments: MAX_UDP_GSO_SEGMENTS,
             });
         }
-        let last_segment_bytes = if rem == 0 { segment_size } else { rem as u16 };
+        let last_segment_bytes = if rem == 0 { segment_size } else { Cast::<usize, u16>::truncate(rem) };
         Ok(Self {
             segment_size,
-            datagram_count: count as u8,
+            datagram_count: Cast::<usize, u8>::truncate(count),
             last_segment_bytes,
             total_bytes: total_payload_bytes,
             cmsg_level: SOL_UDP,
@@ -1856,7 +1856,7 @@ impl<'a> UdpGroSliceIter<'a> {
     #[inline]
     #[must_use]
     pub const fn new(coalesced: &'a [u8], gro_segment_bytes: u16) -> Self {
-        Self { remaining: coalesced, gro_segment_bytes: gro_segment_bytes as usize }
+        Self { remaining: coalesced, gro_segment_bytes: Cast::<u16, usize>::widen(gro_segment_bytes) }
     }
 }
 
@@ -2023,7 +2023,7 @@ impl Mlx5SmartPolicy {
             DoorbellAffinity::PerThread => Ok(ThreadDoorbellSlot {
                 thread_id,
                 uar_doorbell_id: thread_id,
-                blueflame_reg_offset: (thread_id as u32) * (MLX5_BF_ALIGNMENT as u32),
+                blueflame_reg_offset: Cast::<u16, u32>::widen(thread_id) * Cast::<usize, u32>::truncate(MLX5_BF_ALIGNMENT),
                 lock_free: true,
             }),
             DoorbellAffinity::SharedBounded => Ok(ThreadDoorbellSlot {
@@ -2042,8 +2042,8 @@ impl Mlx5SmartPolicy {
         if payload_bytes == 0 {
             return Err(FastNetError::ZeroLengthPayload);
         }
-        if payload_bytes <= (self.blueflame_inline_max_bytes as u32) {
-            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: payload_bytes as u16 })
+        if payload_bytes <= Cast::<u16, u32>::widen(self.blueflame_inline_max_bytes) {
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: Cast::<u32, u16>::truncate(payload_bytes) })
         } else {
             Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes })
         }
@@ -2055,14 +2055,14 @@ impl Mlx5SmartPolicy {
         current_inflight: u16,
         add_wqes: u16,
     ) -> Result<u16, FastNetError> {
-        let requested = (current_inflight as u32) + (add_wqes as u32);
-        if requested > (self.max_inflight_wqes as u32) {
+        let requested = Cast::<u16, u32>::widen(current_inflight) + Cast::<u16, u32>::widen(add_wqes);
+        if requested > Cast::<u16, u32>::widen(self.max_inflight_wqes) {
             return Err(FastNetError::InflightWqeLimitExceeded {
                 requested,
                 max_inflight: self.max_inflight_wqes,
             });
         }
-        Ok(requested as u16)
+        Ok(Cast::<u32, u16>::truncate(requested))
     }
 }
 
@@ -2129,33 +2129,20 @@ impl RdmaNativeEscape {
         if !cap.uverbs_present {
             return Err(FastNetError::RdmaUnavailable { tier: cap.tier });
         }
+        let inline = if cap.inline_max_bytes == 0 || cap.inline_max_bytes > BLUEFLAME_INLINE_MAX_BYTES {
+            BLUEFLAME_INLINE_MAX_BYTES
+        } else {
+            cap.inline_max_bytes
+        };
         let (kind, transport) = match cap.tier {
-            FastDatapathTier::BareMetalMlx5Dv => {
-                let inline = if cap.inline_max_bytes > (MLX5_BF_MAX_INLINE_BYTES as u16) {
-                    MLX5_BF_MAX_INLINE_BYTES as u16
-                } else if cap.inline_max_bytes == 0 {
-                    MLX5_BF_MAX_INLINE_BYTES as u16
-                } else {
-                    cap.inline_max_bytes
-                };
-                (
-                    RdmaDeviceKind::MellanoxConnectX,
-                    RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline },
-                )
-            }
-            FastDatapathTier::AzureMlx5Sriov => {
-                let inline = if cap.inline_max_bytes > (MLX5_BF_MAX_INLINE_BYTES as u16) {
-                    MLX5_BF_MAX_INLINE_BYTES as u16
-                } else if cap.inline_max_bytes == 0 {
-                    MLX5_BF_MAX_INLINE_BYTES as u16
-                } else {
-                    cap.inline_max_bytes
-                };
-                (
-                    RdmaDeviceKind::AzureMlx5Sriov,
-                    RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline },
-                )
-            }
+            FastDatapathTier::BareMetalMlx5Dv => (
+                RdmaDeviceKind::MellanoxConnectX,
+                RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline },
+            ),
+            FastDatapathTier::AzureMlx5Sriov => (
+                RdmaDeviceKind::AzureMlx5Sriov,
+                RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline },
+            ),
             FastDatapathTier::AwsEfaSrd => (
                 RdmaDeviceKind::AwsEfa,
                 RdmaTransportMode::AwsEfaSrd {
@@ -2191,7 +2178,7 @@ impl RdmaNativeEscape {
     pub const fn inline_max_bytes(&self) -> u16 {
         match self.transport {
             RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes } => max_inline_bytes,
-            RdmaTransportMode::Mlx5OneSidedRdmaRead => MLX5_BF_MAX_INLINE_BYTES as u16,
+            RdmaTransportMode::Mlx5OneSidedRdmaRead => BLUEFLAME_INLINE_MAX_BYTES,
             RdmaTransportMode::AwsEfaSrd { .. } => 32,
         }
     }
@@ -2247,8 +2234,8 @@ impl RdmaNativeEscape {
         } else {
             max_inline
         };
-        if payload_bytes <= (cap as u32) {
-            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: payload_bytes as u16 })
+        if payload_bytes <= Cast::<u16, u32>::widen(cap) {
+            Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: Cast::<u32, u16>::truncate(payload_bytes) })
         } else {
             Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes })
         }
@@ -2368,21 +2355,18 @@ pub const fn toeplitz_rss_hash_v4(
     ];
 
     let mut result: u32 = 0;
-    let mut k: u32 = ((key[0] as u32) << 24)
-        | ((key[1] as u32) << 16)
-        | ((key[2] as u32) << 8)
-        | (key[3] as u32);
+    let mut k = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
 
     let mut byte_idx = 0usize;
     while byte_idx < 12 {
         let input_byte = tuple[byte_idx];
         let next_key_byte = key[byte_idx + 4];
-        let mut bit = 0u32;
+        let mut bit = 0usize;
         while bit < 8 {
             if (input_byte & (0x80u8 >> bit)) != 0 {
                 result ^= k;
             }
-            let next_bit = ((next_key_byte >> (7 - bit)) & 1) as u32;
+            let next_bit = Cast::<u8, u32>::widen((next_key_byte >> (7 - bit)) & 1);
             k = (k << 1) | next_bit;
             bit += 1;
         }
@@ -2441,25 +2425,22 @@ pub const fn solve_rss_src_port_for_queue(
 
     let mut base_hash: u32 = 0;
     let mut port_cols: [u32; 16] = [0; 16];
-    let mut k: u32 = ((key[0] as u32) << 24)
-        | ((key[1] as u32) << 16)
-        | ((key[2] as u32) << 8)
-        | (key[3] as u32);
+    let mut k = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
 
     let mut byte_idx = 0usize;
     while byte_idx < 12 {
         let input_byte = tuple[byte_idx];
         let next_key_byte = key[byte_idx + 4];
-        let mut bit = 0u32;
+        let mut bit = 0usize;
         while bit < 8 {
             if byte_idx == 8 {
-                port_cols[bit as usize] = k;
+                port_cols[bit] = k;
             } else if byte_idx == 9 {
-                port_cols[8 + (bit as usize)] = k;
+                port_cols[8 + bit] = k;
             } else if (input_byte & (0x80u8 >> bit)) != 0 {
                 base_hash ^= k;
             }
-            let next_bit = ((next_key_byte >> (7 - bit)) & 1) as u32;
+            let next_bit = Cast::<u8, u32>::widen((next_key_byte >> (7 - bit)) & 1);
             k = (k << 1) | next_bit;
             bit += 1;
         }
@@ -2469,8 +2450,8 @@ pub const fn solve_rss_src_port_for_queue(
     // 2. Deterministic stripe-offset bounded O(1) scan across ephemeral ports 49152..=65535.
     //    Each distinct `ecmp_stripe` starts at a disjoint stride so multiple stripes for the same
     //    `target_rx_queue` obtain distinct UDP source ports for Clos L3 ECMP path diversity.
-    let q_mod = num_rx_queues as u32;
-    let target = target_rx_queue as u32;
+    let q_mod = Cast::<u16, u32>::widen(num_rx_queues);
+    let target = Cast::<u16, u32>::widen(target_rx_queue);
     let start_offset = (ecmp_stripe.wrapping_mul(257)) & (EPHEMERAL_PORT_SPAN - 1);
 
     // Maximum 4096 candidates guarantees O(1) bounded latency while covering >64x queue counts.
@@ -2511,7 +2492,7 @@ pub const fn steer_actor_shard_port(
     if num_rx_queues == 0 {
         return Err(FastNetError::InvalidRssQueueCount { num_rx_queues });
     }
-    let target_rx_queue = (actor_shard % (num_rx_queues as u32)) as u16;
+    let target_rx_queue = Cast::<u32, u16>::truncate(actor_shard % Cast::<u16, u32>::widen(num_rx_queues));
     match solve_rss_src_port_for_queue(
         src_ip,
         dst_ip,

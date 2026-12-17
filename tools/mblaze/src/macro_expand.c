@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MB_ME_MAX_TREE_DEPTH 512u
+
 /* =========================================================================
  * Internal memory pool, byte buffer, and string helpers
  * ========================================================================= */
@@ -14,7 +16,7 @@ struct MbMeMemChunk {
     struct MbMeMemChunk *next;
     size_t cap;
     size_t used;
-    unsigned char data[1];
+    unsigned char data[];
 };
 
 static void pool_init(MbMePool *p) {
@@ -29,6 +31,24 @@ static void pool_free(MbMePool *p) {
         cur = next;
     }
     p->head = NULL;
+}
+
+/* Grow an array without publishing the new capacity on failure. */
+static void *grow_array(void *items, size_t *cap, size_t initial, size_t elem_size) {
+    size_t next;
+    void *grown;
+    if (*cap > SIZE_MAX / 2u) {
+        return NULL;
+    }
+    next = *cap == 0u ? initial : *cap * 2u;
+    if (next > SIZE_MAX / elem_size) {
+        return NULL;
+    }
+    grown = realloc(items, next * elem_size);
+    if (grown != NULL) {
+        *cap = next;
+    }
+    return grown;
 }
 
 static size_t align_up_8(size_t n) {
@@ -59,10 +79,10 @@ static void *pool_alloc(MbMePool *p, size_t size) {
     }
 
     cap = need > 4096u ? need : 4096u;
-    if (cap > SIZE_MAX - sizeof(MbMeMemChunk)) {
+    if (cap > SIZE_MAX - offsetof(MbMeMemChunk, data)) {
         return NULL;
     }
-    ch = (MbMeMemChunk *)malloc(sizeof(MbMeMemChunk) + cap);
+    ch = (MbMeMemChunk *)malloc(offsetof(MbMeMemChunk, data) + cap);
     if (ch == NULL) {
         return NULL;
     }
@@ -74,11 +94,15 @@ static void *pool_alloc(MbMePool *p, size_t size) {
 }
 
 static char *pool_dup_n(MbMePool *p, const char *s, size_t len) {
-    char *dst = (char *)pool_alloc(p, len + 1u);
+    char *dst;
+    if (len == SIZE_MAX || (len != 0u && s == NULL)) {
+        return NULL;
+    }
+    dst = (char *)pool_alloc(p, len + 1u);
     if (dst == NULL) {
         return NULL;
     }
-    if (len > 0u && s != NULL) {
+    if (len > 0u) {
         memcpy(dst, s, len);
     }
     dst[len] = '\0';
@@ -182,12 +206,22 @@ static void buf_push_cstr(MbBuf *b, const char *s) {
     }
 }
 
-static void buf_push_u64(MbBuf *b, uint64_t val) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)val);
-    if (n > 0) {
-        buf_push_mem(b, tmp, (size_t)n);
-    }
+/* Divide four little-endian 32-bit limbs by ten per decimal digit.
+ * The partial dividend is less than 10 * 2^32. */
+static void buf_push_u128(MbBuf *b, uint32_t words[4]) {
+    char digits[39];
+    size_t pos = sizeof(digits);
+    do {
+        uint64_t rem = 0u;
+        size_t j = 4u;
+        while (j != 0u) {
+            uint64_t n = (rem << 32) | words[--j];
+            words[j] = (uint32_t)(n / 10u);
+            rem = n % 10u;
+        }
+        digits[--pos] = (char)('0' + rem);
+    } while ((words[0] | words[1] | words[2] | words[3]) != 0u);
+    buf_push_mem(b, digits + pos, sizeof(digits) - pos);
 }
 
 static bool str_eq_n(const char *a, size_t alen, const char *b, size_t blen) {
@@ -210,6 +244,12 @@ static bool str_eq_cstr(const char *a, size_t alen, const char *cstr) {
     return str_eq_n(a, alen, cstr, strlen(cstr));
 }
 
+/* A negative printf precision would discard the slice bound. */
+static int clamp_fmt_len(size_t n) {
+    /* Include one excess byte so err_set can flag truncation. */
+    return n > 256u ? 256 : (int)n;
+}
+
 static void err_clear(MbMeError *err) {
     if (err != NULL) {
         memset(err, 0, sizeof(*err));
@@ -219,14 +259,21 @@ static void err_clear(MbMeError *err) {
 
 static void err_set(MbMeError *err, MbMeErrorKind kind, MbSpan span, const char *fmt, ...) {
     va_list ap;
+    int n;
     if (err == NULL) {
         return;
     }
     err->kind = kind;
     err->span = span;
     va_start(ap, fmt);
-    (void)vsnprintf(err->message, sizeof(err->message), fmt, ap);
+    n = vsnprintf(err->message, sizeof(err->message), fmt, ap);
     va_end(ap);
+    if (n < 0) {
+        static const char failure[] = "failed to format macro diagnostic";
+        memcpy(err->message, failure, sizeof(failure));
+    } else if ((size_t)n >= sizeof(err->message)) {
+        memcpy(err->message + sizeof(err->message) - sizeof("..."), "...", sizeof("..."));
+    }
 }
 
 /* =========================================================================
@@ -355,20 +402,12 @@ static bool stream_push_raw(MbTokStream *s, MbTok tok) {
 
 /* Push token, interning text and str_val into s->pool so s is self-owning. */
 static bool stream_push_owned(MbTokStream *s, MbTok tok) {
-    if (tok.text != NULL) {
-        char *copy = pool_dup_n(&s->pool, tok.text, tok.text_len);
-        if (copy == NULL) {
-            return false;
-        }
-        tok.text = copy;
-    } else {
-        tok.text = pool_dup_n(&s->pool, "", 0u);
-        tok.text_len = 0u;
-        if (tok.text == NULL) {
-            return false;
-        }
+    tok.text = pool_dup_n(&s->pool, tok.text, tok.text_len);
+    if (tok.text == NULL) {
+        return false;
     }
-    if (tok.str_val != NULL) {
+    if (tok.str_val != NULL || tok.str_val_len != 0u ||
+        tok.kind == MB_TOK_STRING || tok.kind == MB_TOK_BYTE_STRING) {
         char *sv = pool_dup_n(&s->pool, tok.str_val, tok.str_val_len);
         if (sv == NULL) {
             return false;
@@ -475,30 +514,37 @@ static bool stream_push_str_lit(
     return ok;
 }
 
-bool mb_tok_stream_link_delims(MbTokStream *s, MbMeError *err) {
+/* A writable destination links the stream. External slices must already
+ * have reciprocal links for exactly the pairs found by the same walk. */
+static bool walk_delims(const MbTok *toks, size_t len, MbTok *dest, MbMeError *err) {
     size_t *stack = NULL;
     size_t sp = 0u;
     size_t cap = 0u;
     size_t i;
 
-    err_clear(err);
-    for (i = 0u; i < s->len; i += 1u) {
-        s->items[i].match_idx = SIZE_MAX;
+    if (len != 0u && toks == NULL) {
+        err_set(err, MB_ME_ERR_LEX, (MbSpan){0}, "missing token storage");
+        return false;
     }
-
-    for (i = 0u; i < s->len; i += 1u) {
-        MbTokKind k = s->items[i].kind;
+    for (i = 0u; i < len; i += 1u) {
+        MbTokKind k = toks[i].kind;
+        if (dest != NULL) {
+            dest[i].match_idx = SIZE_MAX;
+        } else if (toks[i].text == NULL ||
+                   (toks[i].str_val == NULL && toks[i].str_val_len != 0u)) {
+            free(stack);
+            err_set(err, MB_ME_ERR_LEX, toks[i].span, "missing token bytes");
+            return false;
+        }
         if (is_open_delim_kind(k)) {
             if (sp == cap) {
-                size_t ncap = cap == 0u ? 32u : cap * 2u;
-                size_t *nstack = (size_t *)realloc(stack, ncap * sizeof(size_t));
+                size_t *nstack = grow_array(stack, &cap, 32u, sizeof(size_t));
                 if (nstack == NULL) {
                     free(stack);
-                    err_set(err, MB_ME_ERR_OOM, s->items[i].span, "out of memory linking delimiters");
+                    err_set(err, MB_ME_ERR_OOM, toks[i].span, "out of memory linking delimiters");
                     return false;
                 }
                 stack = nstack;
-                cap = ncap;
             }
             stack[sp] = i;
             sp += 1u;
@@ -507,35 +553,41 @@ bool mb_tok_stream_link_delims(MbTokStream *s, MbMeError *err) {
             MbTokKind expected;
             if (sp == 0u) {
                 free(stack);
-                err_set(err, MB_ME_ERR_UNBALANCED_DELIM, s->items[i].span,
+                err_set(err, MB_ME_ERR_UNBALANCED_DELIM, toks[i].span,
                         "unmatched closing delimiter '%.*s'",
-                        (int)s->items[i].text_len, s->items[i].text);
+                        clamp_fmt_len(toks[i].text_len), toks[i].text != NULL ? toks[i].text : "");
                 return false;
             }
             sp -= 1u;
             open_idx = stack[sp];
-            expected = matching_close_kind(s->items[open_idx].kind);
+            expected = matching_close_kind(toks[open_idx].kind);
             if (k != expected) {
                 free(stack);
-                err_set(err, MB_ME_ERR_UNBALANCED_DELIM, s->items[i].span,
+                err_set(err, MB_ME_ERR_UNBALANCED_DELIM, toks[i].span,
                         "mismatched closing delimiter '%.*s' for '%.*s'",
-                        (int)s->items[i].text_len, s->items[i].text,
-                        (int)s->items[open_idx].text_len, s->items[open_idx].text);
+                        clamp_fmt_len(toks[i].text_len), toks[i].text != NULL ? toks[i].text : "",
+                        clamp_fmt_len(toks[open_idx].text_len), toks[open_idx].text != NULL ? toks[open_idx].text : "");
                 return false;
             }
-            s->items[open_idx].match_idx = i;
-            s->items[i].match_idx = open_idx;
+            if (dest != NULL) {
+                dest[open_idx].match_idx = i;
+                dest[i].match_idx = open_idx;
+            } else if (toks[open_idx].match_idx != i || toks[i].match_idx != open_idx) {
+                free(stack);
+                err_set(err, MB_ME_ERR_UNBALANCED_DELIM, toks[i].span, "invalid delimiter link");
+                return false;
+            }
         }
     }
 
     if (sp > 0u) {
         size_t unclosed = stack[sp - 1u];
-        MbSpan span = s->items[unclosed].span;
-        const char *txt = s->items[unclosed].text;
-        size_t tlen = s->items[unclosed].text_len;
+        MbSpan span = toks[unclosed].span;
+        const char *txt = toks[unclosed].text;
+        size_t tlen = toks[unclosed].text_len;
         free(stack);
         err_set(err, MB_ME_ERR_UNBALANCED_DELIM, span,
-                "unclosed delimiter '%.*s'", (int)tlen, txt);
+                "unclosed delimiter '%.*s'", clamp_fmt_len(tlen), txt != NULL ? txt : "");
         return false;
     }
 
@@ -543,16 +595,38 @@ bool mb_tok_stream_link_delims(MbTokStream *s, MbMeError *err) {
     return true;
 }
 
+static bool validate_tok_slice(const MbTok *toks, size_t len, MbMeError *err) {
+    return walk_delims(toks, len, NULL, err);
+}
+
+bool mb_tok_stream_link_delims(MbTokStream *s, MbMeError *err) {
+    err_clear(err);
+    if (s == NULL) {
+        err_set(err, MB_ME_ERR_LEX, (MbSpan){0}, "missing token storage");
+        return false;
+    }
+    return walk_delims(s->items, s->len, s->items, err);
+}
+
 bool mb_tok_stream_from_token_list(const MbTokenList *in, MbTokStream *out, MbMeError *err) {
     size_t i;
     err_clear(err);
+    if (out == NULL) {
+        err_set(err, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0}, "missing output stream");
+        return false;
+    }
     mb_tok_stream_init(out);
     if (in == NULL) {
         return true;
     }
+    if (in->len != 0u && in->items == NULL) {
+        err_set(err, MB_ME_ERR_LEX, (MbSpan){0}, "missing token list storage");
+        return false;
+    }
     for (i = 0u; i < in->len; i += 1u) {
         const MbToken *src = &in->items[i];
         MbTok t;
+        unsigned char byte;
         if (src->kind == MB_TOK_EOF) {
             continue;
         }
@@ -561,12 +635,25 @@ bool mb_tok_stream_from_token_list(const MbTokenList *in, MbTokStream *out, MbMe
         t.span = src->span;
         t.text = src->text.ptr;
         t.text_len = src->text.len;
-        if (src->kind == MB_TOK_STRING || src->kind == MB_TOK_BYTE_STRING) {
+        if (src->kind == MB_TOK_INT && t.text != NULL && t.text_len >= 3u &&
+            t.text[0] == 'b' && t.text[1] == '\'' && t.text[t.text_len - 1u] == '\'') {
+            t.kind = MB_TOK_CHAR;
+            t.flags = MB_TOK_FLAG_BYTE;
+            byte = (unsigned char)src->int_val;
+            t.str_val = (const char *)&byte; /* copied by stream_push_owned */
+            t.str_val_len = 1u;
+        } else if (src->kind == MB_TOK_FLOAT) {
+            t.kind = MB_TOK_INT;
+            t.flags = MB_TOK_FLAG_FLOAT;
+        } else if (src->kind == MB_TOK_STRING || src->kind == MB_TOK_BYTE_STRING ||
+                   src->kind == MB_TOK_CHAR) {
+            if (src->kind == MB_TOK_BYTE_STRING) {
+                t.flags = MB_TOK_FLAG_BYTE;
+            }
             t.str_val = src->str_val.ptr;
             t.str_val_len = src->str_val.len;
         }
         t.hygiene_scope = 0u;
-        t.flags = MB_TOK_FLAG_NONE;
         t.match_idx = SIZE_MAX;
         if (!stream_push_owned(out, t)) {
             mb_tok_stream_free(out);
@@ -574,7 +661,11 @@ bool mb_tok_stream_from_token_list(const MbTokenList *in, MbTokStream *out, MbMe
             return false;
         }
     }
-    return mb_tok_stream_link_delims(out, err);
+    if (!mb_tok_stream_link_delims(out, err)) {
+        mb_tok_stream_free(out);
+        return false;
+    }
+    return true;
 }
 
 /* =========================================================================
@@ -653,7 +744,7 @@ static bool tt_build_range(
     MbMeError *err
 ) {
     size_t i = start;
-    if (depth > 512u) {
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
         MbSpan sp;
         memset(&sp, 0, sizeof(sp));
         if (start < end) {
@@ -713,11 +804,16 @@ static bool tt_build_range(
 
 bool mb_tt_from_stream(const MbTokStream *in, MbTokenTree *out_root, MbMeError *err) {
     err_clear(err);
+    if (out_root == NULL) {
+        err_set(err, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0}, "missing output tree");
+        return false;
+    }
     mb_tt_init(out_root);
     if (in == NULL || in->len == 0u) {
         return true;
     }
-    if (!tt_build_range(&out_root->pool, in->items, 0u, in->len, out_root, 0u, err)) {
+    if (!validate_tok_slice(in->items, in->len, err) ||
+        !tt_build_range(&out_root->pool, in->items, 0u, in->len, out_root, 0u, err)) {
         mb_tt_free(out_root);
         return false;
     }
@@ -726,7 +822,7 @@ bool mb_tt_from_stream(const MbTokStream *in, MbTokenTree *out_root, MbMeError *
 
 static bool tt_flatten_node(const MbTokenTree *node, MbTokStream *out, uint32_t depth, MbMeError *err) {
     size_t i;
-    if (depth > 512u) {
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
         err_set(err, MB_ME_ERR_UNBALANCED_DELIM, node->tok.span, "token tree nesting depth exceeded");
         return false;
     }
@@ -748,6 +844,10 @@ static bool tt_flatten_node(const MbTokenTree *node, MbTokStream *out, uint32_t 
             err_set(err, MB_ME_ERR_OOM, open_tok.span, "out of memory flattening token tree");
             return false;
         }
+    }
+    if (node->child_count != 0u && node->children == NULL) {
+        err_set(err, MB_ME_ERR_LEX, node->tok.span, "missing token tree children");
+        return false;
     }
     for (i = 0u; i < node->child_count; i += 1u) {
         if (!tt_flatten_node(&node->children[i], out, depth + 1u, err)) {
@@ -771,6 +871,10 @@ static bool tt_flatten_node(const MbTokenTree *node, MbTokStream *out, uint32_t 
 
 bool mb_tt_to_stream(const MbTokenTree *root, MbTokStream *out, MbMeError *err) {
     err_clear(err);
+    if (out == NULL) {
+        err_set(err, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0}, "missing output stream");
+        return false;
+    }
     mb_tok_stream_init(out);
     if (root == NULL) {
         return true;
@@ -797,6 +901,7 @@ typedef struct MbMeLexer {
     size_t pos;
     uint32_t line;
     uint32_t col;
+    bool position_overflow;
     MbTokStream *out;
     MbMeError *err;
 } MbMeLexer;
@@ -845,7 +950,10 @@ static unsigned char lx_advance(MbMeLexer *lx) {
     }
     c = (unsigned char)lx->src[lx->pos];
     lx->pos += 1u;
-    if (c == (unsigned char)'\n') {
+    if ((c == (unsigned char)'\n' ? lx->line : lx->col) == UINT32_MAX) {
+        lx->position_overflow = true;
+        lx->len = lx->pos;
+    } else if (c == (unsigned char)'\n') {
         lx->line += 1u;
         lx->col = 1u;
     } else {
@@ -861,6 +969,28 @@ static MbSpan lx_span(const MbMeLexer *lx, uint32_t line, uint32_t col, size_t s
     sp.offset = start;
     sp.len = lx->pos - start;
     return sp;
+}
+
+static bool valid_scalar(uint32_t cp) {
+    return cp <= 0x10FFFFu && (cp < 0xD800u || cp > 0xDFFFu);
+}
+
+/* The lead byte has already been consumed. */
+static bool lx_utf8_tail(MbMeLexer *lx, unsigned char lead) {
+    unsigned int count = lead < 0xE0u ? 1u : lead < 0xF0u ? 2u : 3u;
+    uint32_t minimum = count == 1u ? 0x80u : count == 2u ? 0x800u : 0x10000u;
+    uint32_t cp = lead & (0x3Fu >> count);
+    if (lead < 0xC2u || lead > 0xF4u) {
+        return false;
+    }
+    while (count > 0u) {
+        if ((lx_peek(lx, 0u) & 0xC0u) != 0x80u) {
+            return false;
+        }
+        cp = (cp << 6u) | (lx_advance(lx) & 0x3Fu);
+        count -= 1u;
+    }
+    return cp >= minimum && valid_scalar(cp);
 }
 
 static void push_utf8(MbBuf *b, uint32_t cp) {
@@ -1020,7 +1150,7 @@ static bool lx_lex_escape(MbMeLexer *lx, bool is_byte, MbBuf *val, MbSpan sp) {
                 cp = (cp << 4u) | (uint32_t)d;
                 digits += 1u;
             }
-            if (lx_peek(lx, 0u) != (unsigned char)'}' || digits == 0u || cp > 0x10FFFFu) {
+            if (lx_peek(lx, 0u) != (unsigned char)'}' || digits == 0u || !valid_scalar(cp)) {
                 err_set(lx->err, MB_ME_ERR_LEX, sp, "invalid or unterminated \\u{...} escape");
                 return false;
             }
@@ -1066,11 +1196,21 @@ static bool lx_lex_string(MbMeLexer *lx, bool is_byte, uint32_t line, uint32_t c
         if (c == (unsigned char)'\\') {
             sp = lx_span(lx, line, col, start);
             if (!lx_lex_escape(lx, is_byte, &val, sp)) {
+                if (val.oom) {
+                    err_set(lx->err, MB_ME_ERR_OOM, lx_span(lx, line, col, start), "out of memory");
+                }
                 buf_free(&val);
                 return false;
             }
         } else {
-            buf_push_char(&val, (char)c);
+            size_t first = lx->pos - 1u;
+            if (c >= 0x80u && (is_byte || !lx_utf8_tail(lx, c))) {
+                buf_free(&val);
+                err_set(lx->err, MB_ME_ERR_LEX, lx_span(lx, line, col, start),
+                        is_byte ? "non-ASCII byte string" : "invalid UTF-8 in string");
+                return false;
+            }
+            buf_push_mem(&val, lx->src + first, lx->pos - first);
             if (val.oom) {
                 buf_free(&val);
                 err_set(lx->err, MB_ME_ERR_OOM, lx_span(lx, line, col, start), "out of memory");
@@ -1103,6 +1243,11 @@ static bool lx_lex_raw_string(MbMeLexer *lx, bool is_byte, uint32_t line, uint32
     body_start = lx->pos;
     while (lx->pos < lx->len) {
         unsigned char c = lx_advance(lx);
+        if (c >= 0x80u && (is_byte || !lx_utf8_tail(lx, c))) {
+            err_set(lx->err, MB_ME_ERR_LEX, lx_span(lx, line, col, start),
+                    is_byte ? "non-ASCII raw byte string" : "invalid UTF-8 in raw string");
+            return false;
+        }
         if (c == (unsigned char)'"') {
             size_t h = 0u;
             bool match = true;
@@ -1186,17 +1331,30 @@ static bool lx_lex_char_or_lifetime(MbMeLexer *lx, bool is_byte, uint32_t line, 
         }
         if (lx_peek(lx, 0u) == (unsigned char)'\\') {
             (void)lx_advance(lx);
+            if (lx_peek(lx, 0u) == '\n' || lx_peek(lx, 0u) == '\r') {
+                buf_free(&val);
+                err_set(lx->err, MB_ME_ERR_LEX, lx_span(lx, line, col, start),
+                        "line continuation in character literal");
+                return false;
+            }
             if (!lx_lex_escape(lx, is_byte, &val, lx_span(lx, line, col, start))) {
+                if (val.oom) {
+                    err_set(lx->err, MB_ME_ERR_OOM, lx_span(lx, line, col, start), "out of memory");
+                }
                 buf_free(&val);
                 return false;
             }
         } else {
-            /* Consume one UTF-8 scalar */
+            size_t first = lx->pos;
             unsigned char lead = lx_advance(lx);
-            buf_push_char(&val, (char)lead);
-            while (lx->pos < lx->len && (lx_peek(lx, 0u) & 0xC0u) == 0x80u) {
-                buf_push_char(&val, (char)lx_advance(lx));
+            if (lead == '\'' || lead == '\n' || lead == '\r' ||
+                (lead >= 0x80u && (is_byte || !lx_utf8_tail(lx, lead)))) {
+                buf_free(&val);
+                err_set(lx->err, MB_ME_ERR_LEX, lx_span(lx, line, col, start),
+                        is_byte ? "invalid byte character" : "invalid character literal");
+                return false;
             }
+            buf_push_mem(&val, lx->src + first, lx->pos - first);
         }
         if (lx_peek(lx, 0u) != (unsigned char)'\'') {
             buf_free(&val);
@@ -1215,7 +1373,7 @@ static bool lx_lex_char_or_lifetime(MbMeLexer *lx, bool is_byte, uint32_t line, 
         tok.str_val_len = val.len;
         tok.flags = is_byte ? MB_TOK_FLAG_BYTE : MB_TOK_FLAG_NONE;
         tok.match_idx = SIZE_MAX;
-        ok = stream_push_owned(lx->out, tok);
+        ok = !val.oom && stream_push_owned(lx->out, tok);
         buf_free(&val);
         if (!ok) {
             err_set(lx->err, MB_ME_ERR_OOM, sp, "out of memory lexing char literal");
@@ -1307,13 +1465,22 @@ static bool lx_lex_number(MbMeLexer *lx, uint32_t line, uint32_t col, size_t sta
 bool mb_tok_stream_lex(const char *src, size_t src_len, MbTokStream *out, MbMeError *err) {
     MbMeLexer lx;
     err_clear(err);
+    if (out == NULL) {
+        err_set(err, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0}, "missing output stream");
+        return false;
+    }
     mb_tok_stream_init(out);
 
-    lx.src = src != NULL ? src : "";
+    if (src == NULL && src_len != 0u) {
+        err_set(err, MB_ME_ERR_LEX, (MbSpan){0}, "missing source bytes");
+        return false;
+    }
+    lx.src = src;
     lx.len = src_len;
     lx.pos = 0u;
     lx.line = 1u;
     lx.col = 1u;
+    lx.position_overflow = false;
     lx.out = out;
     lx.err = err;
 
@@ -1370,7 +1537,7 @@ bool mb_tok_stream_lex(const char *src, size_t src_len, MbTokStream *out, MbMeEr
                                  lx_peek(&lx, 3u) != (unsigned char)'*' &&
                                  lx_peek(&lx, 3u) != (unsigned char)'/');
             bool is_inner_doc = (c2 == (unsigned char)'!');
-            uint32_t depth = 1u;
+            size_t depth = 1u;
             size_t doc_start = 0u;
             size_t doc_end = 0u;
             (void)lx_advance(&lx);
@@ -1651,6 +1818,12 @@ bool mb_tok_stream_lex(const char *src, size_t src_len, MbTokStream *out, MbMeEr
         }
     }
 
+    if (lx.position_overflow) {
+        err_set(err, MB_ME_ERR_LEX, lx_span(&lx, lx.line, lx.col, lx.pos - 1u),
+                "source line or column exceeds u32");
+        mb_tok_stream_free(out);
+        return false;
+    }
     if (!mb_tok_stream_link_delims(out, err)) {
         mb_tok_stream_free(out);
         return false;
@@ -1736,7 +1909,13 @@ static bool needs_space_between(MbTokKind prev, MbTokKind next) {
 
 static bool format_tok_slice(const MbTok *toks, size_t len, MbBuf *out) {
     size_t i;
+    if (len != 0u && toks == NULL) {
+        return false;
+    }
     for (i = 0u; i < len; i += 1u) {
+        if (toks[i].text_len != 0u && toks[i].text == NULL) {
+            return false;
+        }
         if (i > 0u && needs_space_between(toks[i - 1u].kind, toks[i].kind)) {
             buf_push_char(out, ' ');
         }
@@ -1963,13 +2142,11 @@ static bool pat_var_vec_add(MbPatVarVec *v, const char *name, size_t name_len, u
         }
     }
     if (v->len == v->cap) {
-        size_t ncap = v->cap == 0u ? 8u : v->cap * 2u;
-        MbPatVarInfo *nitems = (MbPatVarInfo *)realloc(v->items, ncap * sizeof(MbPatVarInfo));
+        MbPatVarInfo *nitems = grow_array(v->items, &v->cap, 8u, sizeof(MbPatVarInfo));
         if (nitems == NULL) {
             return false;
         }
         v->items = nitems;
-        v->cap = ncap;
     }
     v->items[v->len].name = name;
     v->items[v->len].name_len = name_len;
@@ -2021,6 +2198,7 @@ static bool compile_pattern_range(
     const MbTok *toks,
     size_t start,
     size_t end,
+    uint32_t depth,
     MbPatNode **out_nodes,
     size_t *out_count,
     MbMeError *err
@@ -2032,6 +2210,11 @@ static bool compile_pattern_range(
 
     *out_nodes = NULL;
     *out_count = 0u;
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
+        err_set(err, MB_ME_ERR_RECURSION_LIMIT, toks[start - 1u].span,
+                "macro pattern nesting depth exceeded");
+        return false;
+    }
 
     while (i < end) {
         MbPatNode node;
@@ -2088,7 +2271,7 @@ static bool compile_pattern_range(
                     i = after + 2u;
                 }
                 if (!compile_pattern_range(pool, toks, open_idx + 1u,
-                                           close_idx, &node.children, &node.child_count, err)) {
+                                           close_idx, depth + 1u, &node.children, &node.child_count, err)) {
                     goto fail;
                 }
                 memset(&vars, 0, sizeof(vars));
@@ -2110,7 +2293,7 @@ static bool compile_pattern_range(
                 if (!parse_frag_kind(toks[i + 3u].text, toks[i + 3u].text_len, &fk)) {
                     err_set(err, MB_ME_ERR_INVALID_DEF, toks[i + 3u].span,
                             "unknown macro fragment specifier ':%.*s'",
-                            (int)toks[i + 3u].text_len, toks[i + 3u].text);
+                            clamp_fmt_len(toks[i + 3u].text_len), toks[i + 3u].text);
                     goto fail;
                 }
                 vname = pool_dup_n(pool, toks[i + 1u].text, toks[i + 1u].text_len);
@@ -2137,7 +2320,7 @@ static bool compile_pattern_range(
             }
             node.kind = MB_PAT_GROUP;
             node.delim = open_delim_to_enum(toks[i].kind);
-            if (!compile_pattern_range(pool, toks, i + 1u, close_idx,
+            if (!compile_pattern_range(pool, toks, i + 1u, close_idx, depth + 1u,
                                        &node.children, &node.child_count, err)) {
                 goto fail;
             }
@@ -2154,15 +2337,13 @@ static bool compile_pattern_range(
         }
 
         if (len == cap) {
-            size_t ncap = cap == 0u ? 16u : cap * 2u;
-            MbPatNode *nnodes = (MbPatNode *)realloc(nodes, ncap * sizeof(MbPatNode));
+            MbPatNode *nnodes = grow_array(nodes, &cap, 16u, sizeof(MbPatNode));
             if (nnodes == NULL) {
                 pat_node_free(&node);
                 err_set(err, MB_ME_ERR_OOM, toks[start].span, "out of memory");
                 goto fail;
             }
             nodes = nnodes;
-            cap = ncap;
         }
         nodes[len] = node;
         len += 1u;
@@ -2188,6 +2369,7 @@ static bool compile_template_range(
     const MbTok *toks,
     size_t start,
     size_t end,
+    uint32_t depth,
     MbTmplNode **out_nodes,
     size_t *out_count,
     MbMeError *err
@@ -2199,6 +2381,11 @@ static bool compile_template_range(
 
     *out_nodes = NULL;
     *out_count = 0u;
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
+        err_set(err, MB_ME_ERR_RECURSION_LIMIT, toks[start - 1u].span,
+                "macro template nesting depth exceeded");
+        return false;
+    }
 
     while (i < end) {
         MbTmplNode node;
@@ -2266,7 +2453,7 @@ static bool compile_template_range(
                     node.rep_kind = rk;
                     i = after + 2u;
                 }
-                if (!compile_template_range(pool, toks, open_idx + 1u, close_idx,
+                if (!compile_template_range(pool, toks, open_idx + 1u, close_idx, depth + 1u,
                                             &node.children, &node.child_count, err)) {
                     goto fail;
                 }
@@ -2299,7 +2486,7 @@ static bool compile_template_range(
             }
             node.kind = MB_TMPL_GROUP;
             node.delim = open_delim_to_enum(toks[i].kind);
-            if (!compile_template_range(pool, toks, i + 1u, close_idx,
+            if (!compile_template_range(pool, toks, i + 1u, close_idx, depth + 1u,
                                         &node.children, &node.child_count, err)) {
                 goto fail;
             }
@@ -2316,15 +2503,13 @@ static bool compile_template_range(
         }
 
         if (len == cap) {
-            size_t ncap = cap == 0u ? 16u : cap * 2u;
-            MbTmplNode *nnodes = (MbTmplNode *)realloc(nodes, ncap * sizeof(MbTmplNode));
+            MbTmplNode *nnodes = grow_array(nodes, &cap, 16u, sizeof(MbTmplNode));
             if (nnodes == NULL) {
                 tmpl_node_free(&node);
                 err_set(err, MB_ME_ERR_OOM, toks[start].span, "out of memory");
                 goto fail;
             }
             nodes = nnodes;
-            cap = ncap;
         }
         nodes[len] = node;
         len += 1u;
@@ -3486,13 +3671,11 @@ static bool bind_val_clone(const MbBindVal *src, MbBindVal *dst) {
 
 static bool bind_val_push_elem(MbBindVal *seq, MbBindVal child) {
     if (seq->elem_count == seq->elem_cap) {
-        size_t ncap = seq->elem_cap == 0u ? 4u : seq->elem_cap * 2u;
-        MbBindVal *nelems = (MbBindVal *)realloc(seq->elems, ncap * sizeof(MbBindVal));
+        MbBindVal *nelems = grow_array(seq->elems, &seq->elem_cap, 4u, sizeof(MbBindVal));
         if (nelems == NULL) {
             return false;
         }
         seq->elems = nelems;
-        seq->elem_cap = ncap;
     }
     seq->elems[seq->elem_count] = child;
     seq->elem_count += 1u;
@@ -3567,13 +3750,11 @@ static MbBindEntry *bind_env_get_or_create(MbBindEnv *env, const char *name, siz
         return e;
     }
     if (env->count == env->cap) {
-        size_t ncap = env->cap == 0u ? 8u : env->cap * 2u;
-        MbBindEntry *nentries = (MbBindEntry *)realloc(env->entries, ncap * sizeof(MbBindEntry));
+        MbBindEntry *nentries = grow_array(env->entries, &env->cap, 8u, sizeof(MbBindEntry));
         if (nentries == NULL) {
             return NULL;
         }
         env->entries = nentries;
-        env->cap = ncap;
     }
     e = &env->entries[env->count];
     memset(e, 0, sizeof(*e));
@@ -3644,6 +3825,7 @@ typedef struct MbMatchCtx {
     uint32_t steps;
     uint32_t max_steps;
     bool step_limit_hit;
+    bool depth_limit_hit;
     bool oom;
 } MbMatchCtx;
 
@@ -3656,6 +3838,7 @@ static bool tok_lit_matches(const MbTok *pat_tok, const MbTok *in_tok) {
 
 static bool match_pat_seq(
     MbMatchCtx *ctx,
+    uint32_t depth,
     const MbPatNode *nodes,
     size_t idx,
     size_t count,
@@ -3667,6 +3850,7 @@ static bool match_pat_seq(
 
 static bool match_pat_rep(
     MbMatchCtx *ctx,
+    uint32_t depth,
     const MbPatNode *nodes,
     size_t idx,
     size_t count,
@@ -3733,10 +3917,10 @@ static bool match_pat_rep(
         }
 
         bind_env_init(&iter_env);
-        if (!match_pat_seq(ctx, rep->children, 0u, rep->child_count,
+        if (!match_pat_seq(ctx, depth + 1u, rep->children, 0u, rep->child_count,
                            iter_start, in_end, &iter_env, &iter_end)) {
             bind_env_free(&iter_env);
-            if (ctx->step_limit_hit || ctx->oom) {
+            if (ctx->step_limit_hit || ctx->depth_limit_hit || ctx->oom) {
                 goto cleanup;
             }
             break;
@@ -3756,14 +3940,12 @@ static bool match_pat_rep(
         cur_pos = iter_end;
 
         if (step_count == step_cap) {
-            size_t ncap = step_cap * 2u;
-            RepStep *nsteps = (RepStep *)realloc(steps, ncap * sizeof(RepStep));
+            RepStep *nsteps = grow_array(steps, &step_cap, 8u, sizeof(RepStep));
             if (nsteps == NULL) {
                 ctx->oom = true;
                 goto cleanup;
             }
             steps = nsteps;
-            step_cap = ncap;
         }
         steps[step_count].pos_after = cur_pos;
         if (!bind_env_clone(&acc_env, &steps[step_count].env_after)) {
@@ -3786,7 +3968,7 @@ static bool match_pat_rep(
                 ctx->oom = true;
                 goto cleanup;
             }
-            if (match_pat_seq(ctx, nodes, idx + 1u, count,
+            if (match_pat_seq(ctx, depth + 1u, nodes, idx + 1u, count,
                               steps[try_idx].pos_after, in_end, &trial_env, &final_pos)) {
                 bind_env_free(env);
                 *env = trial_env;
@@ -3795,7 +3977,7 @@ static bool match_pat_rep(
                 goto cleanup;
             }
             bind_env_free(&trial_env);
-            if (ctx->step_limit_hit || ctx->oom) {
+            if (ctx->step_limit_hit || ctx->depth_limit_hit || ctx->oom) {
                 goto cleanup;
             }
         }
@@ -3812,6 +3994,7 @@ cleanup:
 
 static bool match_pat_seq(
     MbMatchCtx *ctx,
+    uint32_t depth,
     const MbPatNode *nodes,
     size_t idx,
     size_t count,
@@ -3820,24 +4003,31 @@ static bool match_pat_seq(
     MbBindEnv *env,
     size_t *out_pos
 ) {
-    ctx->steps += 1u;
-    if (ctx->steps > ctx->max_steps) {
-        ctx->step_limit_hit = true;
+    if (depth > MB_ME_MAX_TREE_DEPTH) {
+        ctx->depth_limit_hit = true;
         return false;
     }
-    if (idx == count) {
-        *out_pos = in_pos;
-        return true;
-    }
 
-    {
+    /* Long flat patterns need one frame. Only a group or backtracking
+     * repetition must retain the caller's position during a match. */
+    for (;; ++idx) {
+        if (ctx->steps >= ctx->max_steps) {
+            ctx->step_limit_hit = true;
+            return false;
+        }
+        ctx->steps += 1u;
+        if (idx == count) {
+            *out_pos = in_pos;
+            return true;
+        }
         const MbPatNode *n = &nodes[idx];
         switch (n->kind) {
             case MB_PAT_LIT:
                 if (in_pos >= in_end || !tok_lit_matches(&n->tok, &ctx->toks[in_pos])) {
                     return false;
                 }
-                return match_pat_seq(ctx, nodes, idx + 1u, count, in_pos + 1u, in_end, env, out_pos);
+                in_pos += 1u;
+                break;
 
             case MB_PAT_GROUP: {
                 size_t close_idx;
@@ -3849,14 +4039,15 @@ static bool match_pat_seq(
                 if (close_idx == SIZE_MAX || close_idx >= in_end) {
                     return false;
                 }
-                if (!match_pat_seq(ctx, n->children, 0u, n->child_count,
+                if (!match_pat_seq(ctx, depth + 1u, n->children, 0u, n->child_count,
                                    in_pos + 1u, close_idx, env, &inner_end)) {
                     return false;
                 }
                 if (inner_end != close_idx) {
                     return false;
                 }
-                return match_pat_seq(ctx, nodes, idx + 1u, count, close_idx + 1u, in_end, env, out_pos);
+                in_pos = close_idx + 1u;
+                break;
             }
 
             case MB_PAT_METAVAR: {
@@ -3870,18 +4061,19 @@ static bool match_pat_seq(
                     return false;
                 }
                 if (!bind_env_set_leaf(env, n->var_name, n->var_name_len,
-                                       ctx->toks + in_pos, frag_end - in_pos)) {
+                                       frag_end == in_pos ? NULL : ctx->toks + in_pos,
+                                       frag_end - in_pos)) {
                     ctx->oom = true;
                     return false;
                 }
-                return match_pat_seq(ctx, nodes, idx + 1u, count, frag_end, in_end, env, out_pos);
+                in_pos = frag_end;
+                break;
             }
 
             case MB_PAT_REP:
-                return match_pat_rep(ctx, nodes, idx, count, in_pos, in_end, env, out_pos);
+                return match_pat_rep(ctx, depth, nodes, idx, count, in_pos, in_end, env, out_pos);
         }
     }
-    return false;
 }
 
 /* =========================================================================
@@ -3907,13 +4099,11 @@ static bool name_ref_vec_add(MbNameRefVec *v, const char *name, size_t name_len)
         }
     }
     if (v->len == v->cap) {
-        size_t ncap = v->cap == 0u ? 8u : v->cap * 2u;
-        MbNameRef *nitems = (MbNameRef *)realloc(v->items, ncap * sizeof(MbNameRef));
+        MbNameRef *nitems = grow_array(v->items, &v->cap, 8u, sizeof(MbNameRef));
         if (nitems == NULL) {
             return false;
         }
         v->items = nitems;
-        v->cap = ncap;
     }
     v->items[v->len].name = name;
     v->items[v->len].name_len = name_len;
@@ -3953,6 +4143,16 @@ static const MbBindVal *resolve_bind_at_stack(
     return cur;
 }
 
+static bool output_room(const MbTokStream *out, size_t count, uint32_t limit,
+                        MbSpan span, MbMeError *err) {
+    if (count != 0u && (out->len >= limit || count > limit - out->len)) {
+        err_set(err, MB_ME_ERR_TOKEN_LIMIT, span,
+                "macro expansion exceeded token limit (%lu)", (unsigned long)limit);
+        return false;
+    }
+    return true;
+}
+
 static bool transcribe_nodes(
     const MbMeMacroDef *def,
     const MbTmplNode *nodes,
@@ -3969,9 +4169,9 @@ static bool transcribe_nodes(
     size_t i;
     for (i = 0u; i < count; i += 1u) {
         const MbTmplNode *n = &nodes[i];
-        if (out->len > max_tokens) {
-            err_set(err, MB_ME_ERR_TOKEN_LIMIT, call_span,
-                    "macro expansion exceeded token limit (%u)", max_tokens);
+        /* A repetition or visibility capture may emit nothing at the limit. */
+        if (n->kind != MB_TMPL_REP && n->kind != MB_TMPL_METAVAR &&
+            !output_room(out, n->kind == MB_TMPL_GROUP ? 2u : 1u, max_tokens, call_span, err)) {
             return false;
         }
 
@@ -4019,20 +4219,23 @@ static bool transcribe_nodes(
                 if (e == NULL) {
                     err_set(err, MB_ME_ERR_UNBOUND_METAVAR, call_span,
                             "unbound macro metavariable '$%.*s'",
-                            (int)n->var_name_len, n->var_name);
+                            clamp_fmt_len(n->var_name_len), n->var_name);
                     return false;
                 }
                 if (stack_depth < e->depth) {
                     err_set(err, MB_ME_ERR_LOCKSTEP_MISMATCH, call_span,
-                            "metavariable '$%.*s' is still repeating at depth %u",
-                            (int)n->var_name_len, n->var_name, e->depth);
+                            "metavariable '$%.*s' is still repeating at depth %lu",
+                            clamp_fmt_len(n->var_name_len), n->var_name, (unsigned long)e->depth);
                     return false;
                 }
                 leaf = resolve_bind_at_stack(e, idx_stack, e->depth);
                 if (leaf == NULL || leaf->is_seq) {
                     err_set(err, MB_ME_ERR_LOCKSTEP_MISMATCH, call_span,
                             "metavariable '$%.*s' did not resolve to leaf tokens",
-                            (int)n->var_name_len, n->var_name);
+                            clamp_fmt_len(n->var_name_len), n->var_name);
+                    return false;
+                }
+                if (!output_room(out, leaf->tok_count, max_tokens, call_span, err)) {
                     return false;
                 }
                 /* Preserve original call-site hygiene_scope on captured tokens! */
@@ -4053,6 +4256,9 @@ static bool transcribe_nodes(
                 }
                 if (!transcribe_nodes(def, n->children, n->child_count, env, idx_stack, stack_depth,
                                       call_span, call_scope, max_tokens, out, err)) {
+                    return false;
+                }
+                if (!output_room(out, 1u, max_tokens, call_span, err)) {
                     return false;
                 }
                 if (!stream_push_syn_cstr(out, delim_close_tok_kind(n->delim),
@@ -4085,7 +4291,7 @@ static bool transcribe_nodes(
                     if (e == NULL) {
                         err_set(err, MB_ME_ERR_UNBOUND_METAVAR, call_span,
                                 "unbound metavariable '$%.*s' in repetition",
-                                (int)refs.items[r].name_len, refs.items[r].name);
+                                clamp_fmt_len(refs.items[r].name_len), refs.items[r].name);
                         free(refs.items);
                         return false;
                     }
@@ -4094,7 +4300,7 @@ static bool transcribe_nodes(
                         if (seq == NULL || !seq->is_seq) {
                             err_set(err, MB_ME_ERR_LOCKSTEP_MISMATCH, call_span,
                                     "internal repetition shape error for '$%.*s'",
-                                    (int)refs.items[r].name_len, refs.items[r].name);
+                                    clamp_fmt_len(refs.items[r].name_len), refs.items[r].name);
                             free(refs.items);
                             return false;
                         }
@@ -4104,7 +4310,7 @@ static bool transcribe_nodes(
                         } else if (seq->elem_count != rep_len) {
                             err_set(err, MB_ME_ERR_LOCKSTEP_MISMATCH, call_span,
                                     "lockstep repetition mismatch: '$%.*s' has %lu elements, expected %lu",
-                                    (int)refs.items[r].name_len, refs.items[r].name,
+                                    clamp_fmt_len(refs.items[r].name_len), refs.items[r].name,
                                     (unsigned long)seq->elem_count, (unsigned long)rep_len);
                             free(refs.items);
                             return false;
@@ -4115,8 +4321,8 @@ static bool transcribe_nodes(
 
                 if (!has_len) {
                     err_set(err, MB_ME_ERR_LOCKSTEP_MISMATCH, call_span,
-                            "template repetition contains no metavariable repeating at depth %u",
-                            stack_depth + 1u);
+                            "template repetition contains no metavariable repeating at depth %lu",
+                            (unsigned long)stack_depth + 1u);
                     return false;
                 }
                 if (n->rep_kind == MB_REP_OPT && rep_len > 1u) {
@@ -4129,6 +4335,9 @@ static bool transcribe_nodes(
                 for (iter = 0u; iter < rep_len; iter += 1u) {
                     if (iter > 0u && n->has_sep) {
                         MbTok sep = n->sep_tok;
+                        if (!output_room(out, 1u, max_tokens, call_span, err)) {
+                            return false;
+                        }
                         sep.span = call_span;
                         sep.hygiene_scope = call_scope;
                         sep.flags |= MB_TOK_FLAG_SYNTHETIC;
@@ -4205,7 +4414,7 @@ static bool eval_cfg_predicate(MbMacroExpander *me, const MbTok *toks, size_t le
     if (toks[p].kind != MB_TOK_IDENT) {
         err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, toks[p].span,
                 "expected identifier in cfg!(...) predicate, got '%.*s'",
-                (int)toks[p].text_len, toks[p].text);
+                clamp_fmt_len(toks[p].text_len), toks[p].text);
         return false;
     }
 
@@ -4261,7 +4470,7 @@ static bool eval_cfg_predicate(MbMacroExpander *me, const MbTok *toks, size_t le
         }
         err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, toks[p].span,
                 "unknown cfg!(...) combinator '%.*s'",
-                (int)toks[p].text_len, toks[p].text);
+                clamp_fmt_len(toks[p].text_len), toks[p].text);
         return false;
     }
 
@@ -4280,10 +4489,28 @@ static bool eval_cfg_predicate(MbMacroExpander *me, const MbTok *toks, size_t le
     return true;
 }
 
+/* Defaults are non-null. A failed void setter leaves its field pending
+ * until that specific context string is successfully set again. */
+static bool context_ready(MbMacroExpander *me) {
+    if (me->crate_name == NULL || me->file_name == NULL || me->module_path == NULL) {
+        err_set(&me->last_error, MB_ME_ERR_OOM, (MbSpan){0}, "out of memory setting source context");
+        return false;
+    }
+    return true;
+}
+
 bool mb_me_eval_cfg(MbMacroExpander *me, const MbTok *toks, size_t len, bool *out_result) {
     size_t pos = 0u;
     err_clear(&me->last_error);
-    if (!eval_cfg_predicate(me, toks, len, &pos, out_result)) {
+    if (!context_ready(me)) {
+        return false;
+    }
+    if (out_result == NULL) {
+        err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0}, "missing cfg result storage");
+        return false;
+    }
+    if (!validate_tok_slice(toks, len, &me->last_error) ||
+        !eval_cfg_predicate(me, toks, len, &pos, out_result)) {
         return false;
     }
     if (pos < len && toks[pos].kind == MB_TOK_COMMA) {
@@ -4339,14 +4566,12 @@ static bool split_top_level_delim(
             /* Skip empty trailing segment after a trailing comma */
             if (!(i == len && seg_start == len && sep_kind == MB_TOK_COMMA)) {
                 if (count == cap) {
-                    size_t ncap = cap == 0u ? 8u : cap * 2u;
-                    MbArgSlice *ns = (MbArgSlice *)realloc(slices, ncap * sizeof(MbArgSlice));
+                    MbArgSlice *ns = grow_array(slices, &cap, 8u, sizeof(MbArgSlice));
                     if (ns == NULL) {
                         free(slices);
                         return false;
                     }
                     slices = ns;
-                    cap = ncap;
                 }
                 slices[count].start = seg_start;
                 slices[count].end = i;
@@ -4495,14 +4720,25 @@ provided:
 }
 
 /* Format numeric literal for concat!(...) (strips type suffix & underscores; converts radix). */
-static void concat_push_number(MbBuf *b, const MbTok *tok) {
+static bool concat_push_number(MbBuf *b, const MbTok *tok, MbMeError *err) {
     const char *s = tok->text;
     size_t len = tok->text_len;
     size_t end = len;
+    uint32_t words[4] = {0u};
+    bool has_digit = false;
+    size_t pos;
     uint64_t base = 10u;
     size_t start = 0u;
 
-    if ((tok->flags & MB_TOK_FLAG_FLOAT) != 0u) {
+    /* Check prefix */
+    if (len >= 2u && s[0] == '0') {
+        if (s[1] == 'x' || s[1] == 'X') { base = 16u; start = 2u; }
+        else if (s[1] == 'b' || s[1] == 'B') { base = 2u; start = 2u; }
+        else if (s[1] == 'o' || s[1] == 'O') { base = 8u; start = 2u; }
+    }
+
+    if (base == 10u && (tok->flags & MB_TOK_FLAG_FLOAT) != 0u &&
+        len != 0u && ch_is_digit((unsigned char)s[0])) {
         size_t i;
         /* Strip trailing f32 / f64 */
         if (end >= 3u && (str_eq_cstr(s + end - 3u, 3u, "f32") ||
@@ -4514,53 +4750,48 @@ static void concat_push_number(MbBuf *b, const MbTok *tok) {
                 buf_push_char(b, s[i]);
             }
         }
-        return;
+        return true;
     }
 
-    /* Check prefix */
-    if (len >= 2u && s[0] == '0') {
-        if (s[1] == 'x' || s[1] == 'X') { base = 16u; start = 2u; }
-        else if (s[1] == 'b' || s[1] == 'B') { base = 2u; start = 2u; }
-        else if (s[1] == 'o' || s[1] == 'O') { base = 8u; start = 2u; }
-    }
-
-    /* Strip integer suffix (u8..u128, usize, i8..i128, isize) */
-    {
-        size_t p = start;
-        while (p < len) {
-            unsigned char c = (unsigned char)s[p];
-            if (c == (unsigned char)'_' ||
-                (base == 16u ? (ch_hex_val(c) >= 0) : ch_is_digit(c))) {
-                p += 1u;
-            } else {
+    for (pos = start; pos < len; ++pos) {
+        int digit;
+        uint64_t carry;
+        size_t j;
+        if (s[pos] == '_') {
+            continue;
+        }
+        if (s[pos] == 'u' || s[pos] == 'i') {
+            const char *width = s + pos + 1u;
+            size_t n = len - pos - 1u;
+            if (str_eq_cstr(width, n, "8") || str_eq_cstr(width, n, "16") ||
+                str_eq_cstr(width, n, "32") || str_eq_cstr(width, n, "64") ||
+                str_eq_cstr(width, n, "128") || str_eq_cstr(width, n, "size")) {
                 break;
             }
         }
-        end = p;
-    }
-
-    if (base == 10u) {
-        size_t i;
-        for (i = start; i < end; i += 1u) {
-            if (s[i] != '_') {
-                buf_push_char(b, s[i]);
-            }
+        digit = ch_hex_val((unsigned char)s[pos]);
+        if (digit < 0 || (uint64_t)digit >= base) {
+            err_set(err, MB_ME_ERR_BUILTIN_ARGS, tok->span, "invalid integer in concat!");
+            return false;
         }
-    } else {
-        uint64_t val = 0u;
-        size_t i;
-        for (i = start; i < end; i += 1u) {
-            int d;
-            if (s[i] == '_') {
-                continue;
-            }
-            d = ch_hex_val((unsigned char)s[i]);
-            if (d >= 0) {
-                val = val * base + (uint64_t)d;
-            }
+        has_digit = true;
+        carry = (uint64_t)digit;
+        for (j = 0u; j < 4u; ++j) {
+            carry += words[j] * base;
+            words[j] = (uint32_t)carry;
+            carry >>= 32;
         }
-        buf_push_u64(b, val);
+        if (carry != 0u) {
+            err_set(err, MB_ME_ERR_BUILTIN_ARGS, tok->span, "integer in concat! exceeds u128");
+            return false;
+        }
     }
+    if (!has_digit) {
+        err_set(err, MB_ME_ERR_BUILTIN_ARGS, tok->span, "missing digits in concat! integer");
+        return false;
+    }
+    buf_push_u128(b, words);
+    return true;
 }
 
 static bool concat_push_byte(MbBuf *buf, const MbTok *tok) {
@@ -4646,22 +4877,23 @@ static bool format_offset_field(MbBuf *buf, const MbTok *toks, size_t start, siz
             size_t j;
             /* The lexer can combine two adjacent tuple indices as a float token. */
             for (j = 0u; j < tok->text_len; j += 1u) {
-                if (!ch_is_digit((unsigned char)tok->text[j]) &&
-                    !(tok->text[j] == '.' && j + 1u < tok->text_len)) {
+                if (tok->text[j] == '.' && j > 0u && j + 1u < tok->text_len) { continue; }
+                if (!ch_is_digit((unsigned char)tok->text[j]) ||
+                    (tok->text[j] == '0' && (j == 0u || tok->text[j - 1u] == '.') &&
+                     j + 1u < tok->text_len && tok->text[j + 1u] != '.')) {
                     return false;
                 }
             }
         } else if (want_field || tok->kind != MB_TOK_DOT) {
             return false;
         }
+        if (tok->text_len <= skip) {
+            return false;
+        }
         buf_push_mem(buf, tok->text + skip, tok->text_len - skip);
         want_field = !want_field;
     }
     return !want_field;
-}
-
-static int clamp_fmt_len(size_t n) {
-    return n > 128u ? 128 : (int)n;
 }
 
 static bool rebase_tok_slice(const MbTok *base, size_t start, size_t end, MbTokStream *out) {
@@ -4706,8 +4938,37 @@ static bool expand_subslice(
     return ok;
 }
 
-static bool push_tokens_slice(MbTokStream *out, const MbTok *toks, size_t start, size_t end) {
+/* A push can fail on the token budget before any allocation is attempted. */
+static void builtin_oom(MbMacroExpander *me, MbSpan span) {
+    if (me->last_error.kind == MB_ME_OK) {
+        err_set(&me->last_error, MB_ME_ERR_OOM, span, "out of memory");
+    }
+}
+
+static bool emit_syn(MbMacroExpander *me, MbTokStream *out, MbTokKind kind,
+                     const char *text, size_t len, MbSpan span, uint32_t scope, uint32_t flags) {
+    return output_room(out, 1u, me->max_output_tokens, span, &me->last_error) &&
+           stream_push_syn(out, kind, text, len, span, scope, flags);
+}
+
+static bool emit_tok(MbMacroExpander *me, MbTokStream *out, MbTokKind kind,
+                     const char *text, MbSpan span, uint32_t scope) {
+    return emit_syn(me, out, kind, text, strlen(text), span, scope, MB_TOK_FLAG_NONE);
+}
+
+static bool emit_str(MbMacroExpander *me, MbTokStream *out, const char *raw,
+                     size_t len, bool is_byte, MbSpan span, uint32_t scope) {
+    return output_room(out, 1u, me->max_output_tokens, span, &me->last_error) &&
+           stream_push_str_lit(out, raw, len, is_byte, span, scope);
+}
+
+static bool push_tokens_slice(MbMacroExpander *me, MbTokStream *out,
+                              const MbTok *toks, size_t start, size_t end) {
     size_t i;
+    if (start < end && !output_room(out, end - start, me->max_output_tokens,
+                                   toks[start].span, &me->last_error)) {
+        return false;
+    }
     for (i = start; i < end; i += 1u) {
         if (!stream_push_owned(out, toks[i])) {
             return false;
@@ -4717,21 +4978,21 @@ static bool push_tokens_slice(MbTokStream *out, const MbTok *toks, size_t start,
 }
 
 /* Helper to emit a ::-separated path like `::core::option::Option::Some` */
-static bool emit_path_cstrs(MbTokStream *out, bool leading_cc, const char *const *segs, size_t count,
-                            MbSpan sp, uint32_t scope) {
+static bool emit_path_cstrs(MbMacroExpander *me, MbTokStream *out, bool leading_cc,
+                            const char *const *segs, size_t count, MbSpan sp, uint32_t scope) {
     size_t i;
     if (leading_cc) {
-        if (!stream_push_syn_cstr(out, MB_TOK_COLONCOLON, "::", sp, scope)) {
+        if (!emit_tok(me, out, MB_TOK_COLONCOLON, "::", sp, scope)) {
             return false;
         }
     }
     for (i = 0u; i < count; i += 1u) {
         if (i > 0u) {
-            if (!stream_push_syn_cstr(out, MB_TOK_COLONCOLON, "::", sp, scope)) {
+            if (!emit_tok(me, out, MB_TOK_COLONCOLON, "::", sp, scope)) {
                 return false;
             }
         }
-        if (!stream_push_syn_cstr(out, MB_TOK_IDENT, segs[i], sp, scope)) {
+        if (!emit_tok(me, out, MB_TOK_IDENT, segs[i], sp, scope)) {
             return false;
         }
     }
@@ -4794,7 +5055,7 @@ static bool builtin_format_args(
         goto cleanup;
     }
     if (!split_top_level_delim(expanded_args.items, expanded_args.len, MB_TOK_COMMA, &slices, &slice_count)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        builtin_oom(me, call_span);
         goto cleanup;
     }
     if (slice_count == 0u || slices[0].end - slices[0].start != 1u ||
@@ -4815,7 +5076,7 @@ static bool builtin_format_args(
         buf_push_char(&full_fmt, '\n');
     }
     if (full_fmt.oom) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        builtin_oom(me, call_span);
         goto cleanup;
     }
 
@@ -4832,7 +5093,7 @@ static bool builtin_format_args(
             {
                 char *pdup = (char *)malloc(cur_piece.len + 1u);
                 if (pdup == NULL) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                    builtin_oom(me, call_span);
                     goto cleanup;
                 }
                 if (cur_piece.len > 0u) {
@@ -4840,15 +5101,13 @@ static bool builtin_format_args(
                 }
                 pdup[cur_piece.len] = '\0';
                 if (piece_count == piece_cap) {
-                    size_t ncap = piece_cap == 0u ? 8u : piece_cap * 2u;
-                    FmtPiece *np = (FmtPiece *)realloc(pieces, ncap * sizeof(FmtPiece));
+                    FmtPiece *np = grow_array(pieces, &piece_cap, 8u, sizeof(FmtPiece));
                     if (np == NULL) {
                         free(pdup);
-                        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                        builtin_oom(me, call_span);
                         goto cleanup;
                     }
                     pieces = np;
-                    piece_cap = ncap;
                 }
                 pieces[piece_count].data = pdup;
                 pieces[piece_count].len = cur_piece.len;
@@ -4910,9 +5169,14 @@ static bool builtin_format_args(
                                         "invalid positional index in format_args!");
                                 goto cleanup;
                             }
+                            if (idx_val > (SIZE_MAX - (size_t)(full_fmt.data[d] - '0')) / 10u) {
+                                err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, call_span,
+                                        "positional argument index overflow in format_args!");
+                                goto cleanup;
+                            }
                             idx_val = idx_val * 10u + (size_t)(full_fmt.data[d] - '0');
                         }
-                        if (1u + idx_val >= slice_count) {
+                        if (idx_val >= slice_count - 1u) {
                             err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, call_span,
                                     "positional argument index out of bounds in format_args!");
                             goto cleanup;
@@ -4947,14 +5211,12 @@ static bool builtin_format_args(
                 }
 
                 if (spec_count == spec_cap) {
-                    size_t ncap = spec_cap == 0u ? 8u : spec_cap * 2u;
-                    FmtArgSpec *ns = (FmtArgSpec *)realloc(specs, ncap * sizeof(FmtArgSpec));
+                    FmtArgSpec *ns = grow_array(specs, &spec_cap, 8u, sizeof(FmtArgSpec));
                     if (ns == NULL) {
-                        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                        builtin_oom(me, call_span);
                         goto cleanup;
                     }
                     specs = ns;
-                    spec_cap = ncap;
                 }
                 specs[spec_count] = spec;
                 spec_count += 1u;
@@ -4963,17 +5225,26 @@ static bool builtin_format_args(
         } else if (c == '}' && pos + 1u < full_fmt.len && full_fmt.data[pos + 1u] == '}') {
             buf_push_char(&cur_piece, '}');
             pos += 2u;
+        } else if (c == '}') {
+            err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, call_span,
+                    "unmatched '}' in format_args! format string");
+            goto cleanup;
         } else {
             buf_push_char(&cur_piece, c);
             pos += 1u;
         }
     }
 
+    if (cur_piece.oom) {
+        builtin_oom(me, call_span);
+        goto cleanup;
+    }
+
     /* Flush final trailing piece */
     {
         char *pdup = (char *)malloc(cur_piece.len + 1u);
         if (pdup == NULL) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            builtin_oom(me, call_span);
             goto cleanup;
         }
         if (cur_piece.len > 0u) {
@@ -4981,15 +5252,13 @@ static bool builtin_format_args(
         }
         pdup[cur_piece.len] = '\0';
         if (piece_count == piece_cap) {
-            size_t ncap = piece_cap == 0u ? 8u : piece_cap * 2u;
-            FmtPiece *np = (FmtPiece *)realloc(pieces, ncap * sizeof(FmtPiece));
+            FmtPiece *np = grow_array(pieces, &piece_cap, 8u, sizeof(FmtPiece));
             if (np == NULL) {
                 free(pdup);
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto cleanup;
             }
             pieces = np;
-            piece_cap = ncap;
         }
         pieces[piece_count].data = pdup;
         pieces[piece_count].len = cur_piece.len;
@@ -5000,33 +5269,33 @@ static bool builtin_format_args(
     {
         const char *const segs_const[4] = { "core", "fmt", "Arguments", "new_const" };
         const char *const segs_v1[4]    = { "core", "fmt", "Arguments", "new_v1" };
-        if (!emit_path_cstrs(out, true, spec_count == 0u ? segs_const : segs_v1, 4u,
+        if (!emit_path_cstrs(me, out, true, spec_count == 0u ? segs_const : segs_v1, 4u,
                              call_span, call_scope) ||
-            !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-            !stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) ||
-            !stream_push_syn_cstr(out, MB_TOK_LBRACKET, "[", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+            !emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) ||
+            !emit_tok(me, out, MB_TOK_LBRACKET, "[", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             goto cleanup;
         }
         for (i = 0u; i < piece_count; i += 1u) {
-            if (i > 0u && !stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (i > 0u && !emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope)) {
+                builtin_oom(me, call_span);
                 goto cleanup;
             }
-            if (!stream_push_str_lit(out, pieces[i].data, pieces[i].len, false, call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (!emit_str(me, out, pieces[i].data, pieces[i].len, false, call_span, call_scope)) {
+                builtin_oom(me, call_span);
                 goto cleanup;
             }
         }
-        if (!stream_push_syn_cstr(out, MB_TOK_RBRACKET, "]", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        if (!emit_tok(me, out, MB_TOK_RBRACKET, "]", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             goto cleanup;
         }
         if (spec_count > 0u) {
-            if (!stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_LBRACKET, "[", call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (!emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_LBRACKET, "[", call_span, call_scope)) {
+                builtin_oom(me, call_span);
                 goto cleanup;
             }
             for (i = 0u; i < spec_count; i += 1u) {
@@ -5035,43 +5304,43 @@ static bool builtin_format_args(
                 segs_arg[1] = "fmt";
                 segs_arg[2] = "ArgumentV1";
                 segs_arg[3] = specs[i].helper;
-                if (i > 0u && !stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (i > 0u && !emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope)) {
+                    builtin_oom(me, call_span);
                     goto cleanup;
                 }
-                if (!emit_path_cstrs(out, true, segs_arg, 4u, call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (!emit_path_cstrs(me, out, true, segs_arg, 4u, call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope)) {
+                    builtin_oom(me, call_span);
                     goto cleanup;
                 }
                 if (specs[i].is_inline_ident) {
                     /* Inline capture {x} has call-site hygiene scope 0 */
-                    if (!stream_push_syn(out, MB_TOK_IDENT, specs[i].ident_ptr, specs[i].ident_len,
+                    if (!emit_syn(me, out, MB_TOK_IDENT, specs[i].ident_ptr, specs[i].ident_len,
                                          call_span, 0u, MB_TOK_FLAG_NONE)) {
-                        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                        builtin_oom(me, call_span);
                         goto cleanup;
                     }
                 } else {
-                    if (!push_tokens_slice(out, expanded_args.items, specs[i].expr_start, specs[i].expr_end)) {
-                        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                    if (!push_tokens_slice(me, out, expanded_args.items, specs[i].expr_start, specs[i].expr_end)) {
+                        builtin_oom(me, call_span);
                         goto cleanup;
                     }
                 }
-                if (!stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (!emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
+                    builtin_oom(me, call_span);
                     goto cleanup;
                 }
             }
-            if (!stream_push_syn_cstr(out, MB_TOK_RBRACKET, "]", call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (!emit_tok(me, out, MB_TOK_RBRACKET, "]", call_span, call_scope)) {
+                builtin_oom(me, call_span);
                 goto cleanup;
             }
         }
-        if (!stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        if (!emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             goto cleanup;
         }
     }
@@ -5171,11 +5440,11 @@ static bool emit_panic_call(
 ) {
     if (arg_len == 0u) {
         const char *const segs[3] = { "core", "panicking", "panic" };
-        if (!emit_path_cstrs(out, true, segs, 3u, call_span, call_scope) ||
-            !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-            !stream_push_str_lit(out, default_msg, strlen(default_msg), false, call_span, call_scope) ||
-            !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        if (!emit_path_cstrs(me, out, true, segs, 3u, call_span, call_scope) ||
+            !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+            !emit_str(me, out, default_msg, strlen(default_msg), false, call_span, call_scope) ||
+            !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             return false;
         }
         return true;
@@ -5183,16 +5452,16 @@ static bool emit_panic_call(
     /* ::core::panicking::panic_fmt(::core::fmt::Arguments::...) */
     {
         const char *const segs[3] = { "core", "panicking", "panic_fmt" };
-        if (!emit_path_cstrs(out, true, segs, 3u, call_span, call_scope) ||
-            !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        if (!emit_path_cstrs(me, out, true, segs, 3u, call_span, call_scope) ||
+            !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             return false;
         }
         if (!builtin_format_args(me, args, arg_len, false, call_span, call_scope, out, depth)) {
             return false;
         }
-        if (!stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        if (!emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             return false;
         }
         return true;
@@ -5218,7 +5487,7 @@ static bool expand_assert_cmp(
     mb_tok_stream_init(&right_exp);
 
     if (!split_top_level_delim(args, arg_len, MB_TOK_COMMA, &slices, &sc)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        builtin_oom(me, call_span);
         goto cleanup;
     }
     if (sc < 2u) {
@@ -5232,46 +5501,46 @@ static bool expand_assert_cmp(
     }
 
     /* match (&(left), &(right)) { (left_val, right_val) => { if !(*left_val == *right_val) { panic } } } */
-    if (!stream_push_syn_cstr(out, MB_TOK_KW_MATCH, "match", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-        !push_tokens_slice(out, left_exp.items, 0u, left_exp.len) ||
-        !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-        !push_tokens_slice(out, right_exp.items, 0u, right_exp.len) ||
-        !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_IDENT, "left_val", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_IDENT, "right_val", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_FATARROW, "=>", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_KW_IF, "if", call_span, call_scope)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+    if (!emit_tok(me, out, MB_TOK_KW_MATCH, "match", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+        !push_tokens_slice(me, out, left_exp.items, 0u, left_exp.len) ||
+        !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+        !push_tokens_slice(me, out, right_exp.items, 0u, right_exp.len) ||
+        !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_IDENT, "left_val", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_IDENT, "right_val", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_FATARROW, "=>", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_KW_IF, "if", call_span, call_scope)) {
+        builtin_oom(me, call_span);
         goto cleanup;
     }
 
     if (is_eq) {
-        if (!stream_push_syn_cstr(out, MB_TOK_BANG, "!", call_span, call_scope)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        if (!emit_tok(me, out, MB_TOK_BANG, "!", call_span, call_scope)) {
+            builtin_oom(me, call_span);
             goto cleanup;
         }
     }
-    if (!stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_STAR, "*", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_IDENT, "left_val", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_EQEQ, "==", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_STAR, "*", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_IDENT, "right_val", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LBRACE, "{", call_span, call_scope)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+    if (!emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_STAR, "*", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_IDENT, "left_val", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_EQEQ, "==", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_STAR, "*", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_IDENT, "right_val", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LBRACE, "{", call_span, call_scope)) {
+        builtin_oom(me, call_span);
         goto cleanup;
     }
 
@@ -5285,7 +5554,7 @@ static bool expand_assert_cmp(
         MbTokStream rest_sub;
         bool p_ok;
         if (!rebase_tok_slice(args, rest_start, arg_len, &rest_sub)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            builtin_oom(me, call_span);
             goto cleanup;
         }
         p_ok = emit_panic_call(me, rest_sub.items, rest_sub.len,
@@ -5297,11 +5566,11 @@ static bool expand_assert_cmp(
         }
     }
 
-    if (!stream_push_syn_cstr(out, MB_TOK_SEMI, ";", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RBRACE, "}", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RBRACE, "}", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+    if (!emit_tok(me, out, MB_TOK_SEMI, ";", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RBRACE, "}", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RBRACE, "}", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
+        builtin_oom(me, call_span);
         goto cleanup;
     }
 
@@ -5330,7 +5599,7 @@ static bool expand_assert_cond(
 
     mb_tok_stream_init(&cond_exp);
     if (!split_top_level_delim(args, arg_len, MB_TOK_COMMA, &slices, &sc)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+        builtin_oom(me, call_span);
         goto cleanup;
     }
     if (sc == 0u || slices[0].end == slices[0].start) {
@@ -5342,13 +5611,13 @@ static bool expand_assert_cond(
         goto cleanup;
     }
 
-    if (!stream_push_syn_cstr(out, MB_TOK_KW_IF, "if", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_BANG, "!", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-        !push_tokens_slice(out, cond_exp.items, 0u, cond_exp.len) ||
-        !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_LBRACE, "{", call_span, call_scope)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+    if (!emit_tok(me, out, MB_TOK_KW_IF, "if", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_BANG, "!", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+        !push_tokens_slice(me, out, cond_exp.items, 0u, cond_exp.len) ||
+        !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_LBRACE, "{", call_span, call_scope)) {
+        builtin_oom(me, call_span);
         goto cleanup;
     }
 
@@ -5359,18 +5628,18 @@ static bool expand_assert_cond(
         (void)format_tok_slice(args + slices[0].start, slices[0].end - slices[0].start, &msg);
         if (msg.oom) {
             buf_free(&msg);
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            builtin_oom(me, call_span);
             goto cleanup;
         }
         {
             const char *const segs[3] = { "core", "panicking", "panic" };
-            bool p_ok = emit_path_cstrs(out, true, segs, 3u, call_span, call_scope) &&
-                        stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                        stream_push_str_lit(out, msg.data, msg.len, false, call_span, call_scope) &&
-                        stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+            bool p_ok = emit_path_cstrs(me, out, true, segs, 3u, call_span, call_scope) &&
+                        emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                        emit_str(me, out, msg.data, msg.len, false, call_span, call_scope) &&
+                        emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
             buf_free(&msg);
             if (!p_ok) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto cleanup;
             }
         }
@@ -5379,7 +5648,7 @@ static bool expand_assert_cond(
         MbTokStream rest_sub;
         bool p_ok;
         if (!rebase_tok_slice(args, rest_start, arg_len, &rest_sub)) {
-            err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            builtin_oom(me, call_span);
             goto cleanup;
         }
         p_ok = emit_panic_call(me, rest_sub.items, rest_sub.len,
@@ -5390,9 +5659,9 @@ static bool expand_assert_cond(
         }
     }
 
-    if (!stream_push_syn_cstr(out, MB_TOK_SEMI, ";", call_span, call_scope) ||
-        !stream_push_syn_cstr(out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
-        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+    if (!emit_tok(me, out, MB_TOK_SEMI, ";", call_span, call_scope) ||
+        !emit_tok(me, out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
+        builtin_oom(me, call_span);
         goto cleanup;
     }
     ok = true;
@@ -5421,9 +5690,9 @@ static bool expand_builtin(
             if (!mb_me_eval_cfg(me, args, arg_len, &res)) {
                 return false;
             }
-            if (!stream_push_syn_cstr(out, res ? MB_TOK_KW_TRUE : MB_TOK_KW_FALSE,
+            if (!emit_tok(me, out, res ? MB_TOK_KW_TRUE : MB_TOK_KW_FALSE,
                                       res ? "true" : "false", call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 return false;
             }
             return true;
@@ -5435,13 +5704,13 @@ static bool expand_builtin(
             buf_init(&s);
             if (!format_tok_slice(args, arg_len, &s)) {
                 buf_free(&s);
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 return false;
             }
-            ok = stream_push_str_lit(out, s.data != NULL ? s.data : "", s.len, false, call_span, call_scope);
+            ok = emit_str(me, out, s.data != NULL ? s.data : "", s.len, false, call_span, call_scope);
             buf_free(&s);
             if (!ok) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 return false;
             }
             return true;
@@ -5465,7 +5734,7 @@ static bool expand_builtin(
                 goto concat_done;
             }
             if (!split_top_level_delim(exp_args.items, exp_args.len, MB_TOK_COMMA, &slices, &sc)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto concat_done;
             }
             for (i = 0u; i < sc; i += 1u) {
@@ -5482,13 +5751,18 @@ static bool expand_builtin(
                 } else if (se - ss == 2u && exp_args.items[ss].kind == MB_TOK_MINUS &&
                            exp_args.items[ss + 1u].kind == MB_TOK_INT) {
                     buf_push_char(&acc, '-');
-                    concat_push_number(&acc, &exp_args.items[ss + 1u]);
+                    if (!concat_push_number(&acc, &exp_args.items[ss + 1u], &me->last_error)) {
+                        goto concat_done;
+                    }
                 } else if (se - ss == 1u) {
                     const MbTok *t = &exp_args.items[ss];
-                    if (t->kind == MB_TOK_STRING || t->kind == MB_TOK_CHAR) {
+                    if (t->kind == MB_TOK_STRING ||
+                        (t->kind == MB_TOK_CHAR && (t->flags & MB_TOK_FLAG_BYTE) == 0u)) {
                         buf_push_mem(&acc, t->str_val, t->str_val_len);
                     } else if (t->kind == MB_TOK_INT) {
-                        concat_push_number(&acc, t);
+                        if (!concat_push_number(&acc, t, &me->last_error)) {
+                            goto concat_done;
+                        }
                     } else if (t->kind == MB_TOK_KW_TRUE) {
                         buf_push_cstr(&acc, "true");
                     } else if (t->kind == MB_TOK_KW_FALSE) {
@@ -5496,7 +5770,7 @@ static bool expand_builtin(
                     } else {
                         err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, t->span,
                                 "concat! expects literal arguments, got '%.*s'",
-                                (int)t->text_len, t->text);
+                                clamp_fmt_len(t->text_len), t->text);
                         goto concat_done;
                     }
                 } else {
@@ -5505,14 +5779,14 @@ static bool expand_builtin(
                     goto concat_done;
                 }
                 if (acc.oom) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                    builtin_oom(me, call_span);
                     goto concat_done;
                 }
             }
-            ok = stream_push_str_lit(out, acc.data != NULL ? acc.data : "", acc.len,
+            ok = emit_str(me, out, acc.data != NULL ? acc.data : "", acc.len,
                                      bi == MB_BI_CONCAT_BYTES, call_span, call_scope);
             if (!ok) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
             }
         concat_done:
             free(slices);
@@ -5541,7 +5815,7 @@ static bool expand_builtin(
                 goto env_done;
             }
             if (!split_top_level_delim(exp_args.items, exp_args.len, MB_TOK_COMMA, &slices, &sc)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto env_done;
             }
             if (sc < 1u || (bi == MB_BI_OPTION_ENV && sc > 1u) || (bi == MB_BI_ENV && sc > 2u) ||
@@ -5555,42 +5829,46 @@ static bool expand_builtin(
             var_name = exp_args.items[slices[0].start].str_val;
             var_len = exp_args.items[slices[0].start].str_val_len;
             found = lookup_env_val(me, var_name, var_len, &val_ptr, &val_len);
+            if (found && val_ptr == NULL && val_len != 0u) {
+                err_set(&me->last_error, MB_ME_ERR_ENV_MISSING, call_span, "missing environment value bytes");
+                goto env_done;
+            }
             if (bi == MB_BI_ENV) {
                 if (!found) {
                     if (sc == 2u && slices[1].end - slices[1].start == 1u &&
                         exp_args.items[slices[1].start].kind == MB_TOK_STRING) {
                         const MbTok *mt = &exp_args.items[slices[1].start];
                         err_set(&me->last_error, MB_ME_ERR_ENV_MISSING, call_span,
-                                "%.*s", (int)mt->str_val_len, mt->str_val);
+                                "%.*s", clamp_fmt_len(mt->str_val_len), mt->str_val);
                     } else {
                         err_set(&me->last_error, MB_ME_ERR_ENV_MISSING, call_span,
                                 "environment variable `%.*s` not defined",
-                                (int)var_len, var_name != NULL ? var_name : "");
+                                clamp_fmt_len(var_len), var_name != NULL ? var_name : "");
                     }
                     goto env_done;
                 }
-                ok = stream_push_str_lit(out, val_ptr != NULL ? val_ptr : "", val_len, false, call_span, call_scope);
+                ok = emit_str(me, out, val_ptr != NULL ? val_ptr : "", val_len, false, call_span, call_scope);
             } else {
                 if (found) {
                     const char *const segs[4] = { "core", "option", "Option", "Some" };
-                    ok = emit_path_cstrs(out, true, segs, 4u, call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                         stream_push_str_lit(out, val_ptr != NULL ? val_ptr : "", val_len, false,
+                    ok = emit_path_cstrs(me, out, true, segs, 4u, call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                         emit_str(me, out, val_ptr != NULL ? val_ptr : "", val_len, false,
                                              call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+                         emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
                 } else {
                     const char *const segs[4] = { "core", "option", "Option", "None" };
-                    ok = emit_path_cstrs(out, true, segs, 4u, call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_COLONCOLON, "::", call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_LT, "<", call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_LIFETIME, "'static", call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_IDENT, "str", call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_GT, ">", call_span, call_scope);
+                    ok = emit_path_cstrs(me, out, true, segs, 4u, call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_COLONCOLON, "::", call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_LT, "<", call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_LIFETIME, "'static", call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_IDENT, "str", call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_GT, ">", call_span, call_scope);
                 }
             }
             if (!ok) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
             }
         env_done:
             free(slices);
@@ -5623,7 +5901,7 @@ static bool expand_builtin(
                 goto inc_done;
             }
             if (!split_top_level_delim(exp_args.items, exp_args.len, MB_TOK_COMMA, &slices, &sc)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto inc_done;
             }
             if (sc != 1u || slices[0].end - slices[0].start != 1u ||
@@ -5636,11 +5914,13 @@ static bool expand_builtin(
             path = exp_args.items[slices[0].start].str_val;
             path_len = exp_args.items[slices[0].start].str_val_len;
             if (bi == MB_BI_COMPILE_ERROR) {
-                err_set(&me->last_error, MB_ME_ERR_COMPILE_ERROR, call_span, "%s", path);
+                err_set(&me->last_error, MB_ME_ERR_COMPILE_ERROR, call_span,
+                        "%.*s", clamp_fmt_len(path_len), path);
                 goto inc_done;
             }
             if (!lookup_include_data(me, path, path_len, &data, &data_len,
-                                     bi == MB_BI_INCLUDE ? &included_path : NULL)) {
+                                     bi == MB_BI_INCLUDE ? &included_path : NULL) ||
+                (data == NULL && data_len != 0u)) {
                 err_set(&me->last_error, MB_ME_ERR_INCLUDE_MISSING, call_span,
                         "couldn't read `%.*s`: file not registered or found",
                         clamp_fmt_len(path_len), path);
@@ -5660,10 +5940,10 @@ static bool expand_builtin(
                 mb_tok_stream_free(&included);
                 goto inc_done;
             }
-            ok = stream_push_str_lit(out, data != NULL ? data : "", data_len,
+            ok = emit_str(me, out, data != NULL ? data : "", data_len,
                                      bi == MB_BI_INCLUDE_BYTES, call_span, call_scope);
             if (!ok) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
             }
         inc_done:
             free(slices);
@@ -5696,16 +5976,16 @@ static bool expand_builtin(
                 goto offset_done;
             }
             ok = !field.oom &&
-                 stream_push_syn_cstr(out, MB_TOK_IDENT, "__mb_offset_of", call_span, call_scope) &&
-                 stream_push_syn_cstr(out, MB_TOK_COLONCOLON, "::", call_span, call_scope) &&
-                 stream_push_syn_cstr(out, MB_TOK_LT, "<", call_span, call_scope) &&
-                 push_tokens_slice(out, exp_args.items, 0u, comma) &&
-                 stream_push_syn_cstr(out, MB_TOK_GT, ">", call_span, call_scope) &&
-                 stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                 stream_push_str_lit(out, field.data, field.len, false, call_span, call_scope) &&
-                 stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+                 emit_tok(me, out, MB_TOK_IDENT, "__mb_offset_of", call_span, call_scope) &&
+                 emit_tok(me, out, MB_TOK_COLONCOLON, "::", call_span, call_scope) &&
+                 emit_tok(me, out, MB_TOK_LT, "<", call_span, call_scope) &&
+                 push_tokens_slice(me, out, exp_args.items, 0u, comma) &&
+                 emit_tok(me, out, MB_TOK_GT, ">", call_span, call_scope) &&
+                 emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                 emit_str(me, out, field.data, field.len, false, call_span, call_scope) &&
+                 emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
             if (!ok) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
             }
         offset_done:
             buf_free(&field);
@@ -5724,10 +6004,11 @@ static bool expand_builtin(
                 return false;
             }
             val = (bi == MB_BI_LINE) ? call_span.line : call_span.col;
-            n = snprintf(num, sizeof(num), "%uu32", (unsigned int)val);
-            if (n <= 0 || !stream_push_syn(out, MB_TOK_INT, num, (size_t)n,
-                                           call_span, call_scope, MB_TOK_FLAG_NONE)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            n = snprintf(num, sizeof(num), "%luu32", (unsigned long)val);
+            if (n <= 0 || (size_t)n >= sizeof(num) ||
+                !emit_syn(me, out, MB_TOK_INT, num, (size_t)n,
+                                 call_span, call_scope, MB_TOK_FLAG_NONE)) {
+                builtin_oom(me, call_span);
                 return false;
             }
             return true;
@@ -5744,8 +6025,8 @@ static bool expand_builtin(
             if (s == NULL) {
                 s = "";
             }
-            if (!stream_push_str_lit(out, s, strlen(s), false, call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (!emit_str(me, out, s, strlen(s), false, call_span, call_scope)) {
+                builtin_oom(me, call_span);
                 return false;
             }
             return true;
@@ -5763,7 +6044,7 @@ static bool expand_builtin(
             mb_tok_stream_init(&guard_exp);
 
             if (!split_top_level_delim(args, arg_len, MB_TOK_COMMA, &slices, &sc)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto matches_done;
             }
             if (sc != 2u || slices[0].end == slices[0].start || slices[1].end == slices[1].start) {
@@ -5804,30 +6085,30 @@ static bool expand_builtin(
             }
 
             /* match (<expr>) { <pat> [if <guard>] => true, _ => false } */
-            if (!stream_push_syn_cstr(out, MB_TOK_KW_MATCH, "match", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-                !push_tokens_slice(out, expr_exp.items, 0u, expr_exp.len) ||
-                !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
-                !push_tokens_slice(out, pat_exp.items, 0u, pat_exp.len)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (!emit_tok(me, out, MB_TOK_KW_MATCH, "match", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+                !push_tokens_slice(me, out, expr_exp.items, 0u, expr_exp.len) ||
+                !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
+                !push_tokens_slice(me, out, pat_exp.items, 0u, pat_exp.len)) {
+                builtin_oom(me, call_span);
                 goto matches_done;
             }
             if (if_pos != SIZE_MAX) {
-                if (!stream_push_syn_cstr(out, MB_TOK_KW_IF, "if", call_span, call_scope) ||
-                    !push_tokens_slice(out, guard_exp.items, 0u, guard_exp.len)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (!emit_tok(me, out, MB_TOK_KW_IF, "if", call_span, call_scope) ||
+                    !push_tokens_slice(me, out, guard_exp.items, 0u, guard_exp.len)) {
+                    builtin_oom(me, call_span);
                     goto matches_done;
                 }
             }
-            if (!stream_push_syn_cstr(out, MB_TOK_FATARROW, "=>", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_KW_TRUE, "true", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_IDENT, "_", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_FATARROW, "=>", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_KW_FALSE, "false", call_span, call_scope) ||
-                !stream_push_syn_cstr(out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            if (!emit_tok(me, out, MB_TOK_FATARROW, "=>", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_KW_TRUE, "true", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_IDENT, "_", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_FATARROW, "=>", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_KW_FALSE, "false", call_span, call_scope) ||
+                !emit_tok(me, out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
+                builtin_oom(me, call_span);
                 goto matches_done;
             }
             ok = true;
@@ -5853,9 +6134,9 @@ static bool expand_builtin(
         case MB_BI_DEBUG_ASSERT_NE: {
             bool dbg = lookup_cfg_flag_or_kv(me, "debug_assertions", 16u, NULL, 0u);
             if (!dbg) {
-                if (!stream_push_syn_cstr(out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (!emit_tok(me, out, MB_TOK_LBRACE, "{", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_RBRACE, "}", call_span, call_scope)) {
+                    builtin_oom(me, call_span);
                     return false;
                 }
                 return true;
@@ -5883,10 +6164,10 @@ static bool expand_builtin(
         case MB_BI_VEC: {
             if (arg_len == 0u) {
                 const char *const segs[4] = { "alloc", "vec", "Vec", "new" };
-                if (!emit_path_cstrs(out, true, segs, 4u, call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (!emit_path_cstrs(me, out, true, segs, 4u, call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope)) {
+                    builtin_oom(me, call_span);
                     return false;
                 }
                 return true;
@@ -5896,7 +6177,7 @@ static bool expand_builtin(
                 MbArgSlice *semi_slices = NULL;
                 size_t semi_count = 0u;
                 if (!split_top_level_delim(args, arg_len, MB_TOK_SEMI, &semi_slices, &semi_count)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                    builtin_oom(me, call_span);
                     return false;
                 }
                 if (semi_count == 2u) {
@@ -5909,12 +6190,12 @@ static bool expand_builtin(
                                          semi_slices[0].end, &elem_exp, depth + 1u) &&
                          expand_subslice(me, args, semi_slices[1].start,
                                          semi_slices[1].end, &cnt_exp, depth + 1u) &&
-                         emit_path_cstrs(out, true, segs, 3u, call_span, call_scope) &&
-                         stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                         push_tokens_slice(out, elem_exp.items, 0u, elem_exp.len) &&
-                         stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope) &&
-                         push_tokens_slice(out, cnt_exp.items, 0u, cnt_exp.len) &&
-                         stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+                         emit_path_cstrs(me, out, true, segs, 3u, call_span, call_scope) &&
+                         emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                         push_tokens_slice(me, out, elem_exp.items, 0u, elem_exp.len) &&
+                         emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope) &&
+                         push_tokens_slice(me, out, cnt_exp.items, 0u, cnt_exp.len) &&
+                         emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
                     mb_tok_stream_free(&elem_exp);
                     mb_tok_stream_free(&cnt_exp);
                     free(semi_slices);
@@ -5929,12 +6210,12 @@ static bool expand_builtin(
                 bool ok;
                 mb_tok_stream_init(&elems_exp);
                 ok = expand_slice(me, args, arg_len, &elems_exp, depth + 1u) &&
-                     emit_path_cstrs(out, true, segs, 4u, call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_LBRACKET, "[", call_span, call_scope) &&
-                     push_tokens_slice(out, elems_exp.items, 0u, elems_exp.len) &&
-                     stream_push_syn_cstr(out, MB_TOK_RBRACKET, "]", call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+                     emit_path_cstrs(me, out, true, segs, 4u, call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_LBRACKET, "[", call_span, call_scope) &&
+                     push_tokens_slice(me, out, elems_exp.items, 0u, elems_exp.len) &&
+                     emit_tok(me, out, MB_TOK_RBRACKET, "]", call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
                 mb_tok_stream_free(&elems_exp);
                 return ok;
             }
@@ -5952,7 +6233,7 @@ static bool expand_builtin(
 
             mb_tok_stream_init(&dst_exp);
             if (!split_top_level_delim(args, arg_len, MB_TOK_COMMA, &slices, &sc)) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
                 goto write_done;
             }
             if (sc == 0u || slices[0].end == slices[0].start) {
@@ -5974,36 +6255,36 @@ static bool expand_builtin(
             if (bi == MB_BI_WRITELN && sc == 1u) {
                 /* writeln!(dst) -> ::core::fmt::Write::write_str(&mut (dst), "\n") */
                 const char *const segs[4] = { "core", "fmt", "Write", "write_str" };
-                ok = emit_path_cstrs(out, true, segs, 4u, call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_KW_MUT, "mut", call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
-                     push_tokens_slice(out, dst_exp.items, 0u, dst_exp.len) &&
-                     stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope) &&
-                     stream_push_str_lit(out, "\n", 1u, false, call_span, call_scope) &&
-                     stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+                ok = emit_path_cstrs(me, out, true, segs, 4u, call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_KW_MUT, "mut", call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                     push_tokens_slice(me, out, dst_exp.items, 0u, dst_exp.len) &&
+                     emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope) &&
+                     emit_str(me, out, "\n", 1u, false, call_span, call_scope) &&
+                     emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
             } else {
                 /* ::core::fmt::Write::write_fmt(&mut (dst), <format_args>) */
                 const char *const segs[4] = { "core", "fmt", "Write", "write_fmt" };
                 size_t fmt_start = slices[1].start;
-                if (!emit_path_cstrs(out, true, segs, 4u, call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_AMP, "&", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_KW_MUT, "mut", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
-                    !push_tokens_slice(out, dst_exp.items, 0u, dst_exp.len) ||
-                    !stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
-                    !stream_push_syn_cstr(out, MB_TOK_COMMA, ",", call_span, call_scope)) {
-                    err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                if (!emit_path_cstrs(me, out, true, segs, 4u, call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_AMP, "&", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_KW_MUT, "mut", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_LPAREN, "(", call_span, call_scope) ||
+                    !push_tokens_slice(me, out, dst_exp.items, 0u, dst_exp.len) ||
+                    !emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope) ||
+                    !emit_tok(me, out, MB_TOK_COMMA, ",", call_span, call_scope)) {
+                    builtin_oom(me, call_span);
                     goto write_done;
                 }
                 {
                     MbTokStream fmt_sub;
                     bool fa_ok;
                     if (!rebase_tok_slice(args, fmt_start, arg_len, &fmt_sub)) {
-                        err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                        builtin_oom(me, call_span);
                         goto write_done;
                     }
                     fa_ok = builtin_format_args(me, fmt_sub.items, fmt_sub.len,
@@ -6013,10 +6294,10 @@ static bool expand_builtin(
                         goto write_done;
                     }
                 }
-                ok = stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+                ok = emit_tok(me, out, MB_TOK_RPAREN, ")", call_span, call_scope);
             }
             if (!ok && me->last_error.kind == MB_ME_OK) {
-                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+                builtin_oom(me, call_span);
             }
         write_done:
             free(slices);
@@ -6047,15 +6328,13 @@ static bool register_macro_def(MbMacroExpander *me, MbMeMacroDef def) {
         }
     }
     if (me->def_count == me->def_cap) {
-        size_t ncap = me->def_cap == 0u ? 16u : me->def_cap * 2u;
-        MbMeMacroDef *ndefs = (MbMeMacroDef *)realloc(me->defs, ncap * sizeof(MbMeMacroDef));
+        MbMeMacroDef *ndefs = grow_array(me->defs, &me->def_cap, 16u, sizeof(MbMeMacroDef));
         if (ndefs == NULL) {
             macro_def_free_contents(&def);
             err_set(&me->last_error, MB_ME_ERR_OOM, (MbSpan){0u, 0u, 0u, 0u}, "out of memory");
             return false;
         }
         me->defs = ndefs;
-        me->def_cap = ncap;
     }
     me->defs[me->def_count] = def;
     me->def_count += 1u;
@@ -6118,7 +6397,7 @@ static bool parse_macro_rules_def(
         if (!is_open_delim_kind(toks[ap].kind)) {
             err_set(&me->last_error, MB_ME_ERR_INVALID_DEF, toks[ap].span,
                     "expected pattern delimiter in macro_rules! '%.*s'",
-                    (int)def.name_len, def.name);
+                    clamp_fmt_len(def.name_len), def.name);
             goto fail;
         }
         pat_open = ap;
@@ -6126,14 +6405,14 @@ static bool parse_macro_rules_def(
         if (pat_close == SIZE_MAX || pat_close >= body_close) {
             err_set(&me->last_error, MB_ME_ERR_UNBALANCED_DELIM, toks[pat_open].span,
                     "unclosed pattern group in macro_rules! '%.*s'",
-                    (int)def.name_len, def.name);
+                    clamp_fmt_len(def.name_len), def.name);
             goto fail;
         }
         if (pat_close + 2u >= body_close || toks[pat_close + 1u].kind != MB_TOK_FATARROW ||
             !is_open_delim_kind(toks[pat_close + 2u].kind)) {
             err_set(&me->last_error, MB_ME_ERR_INVALID_DEF, toks[pat_close].span,
                     "expected '=> { ... }' after pattern in macro_rules! '%.*s'",
-                    (int)def.name_len, def.name);
+                    clamp_fmt_len(def.name_len), def.name);
             goto fail;
         }
         tmpl_open = pat_close + 2u;
@@ -6141,15 +6420,15 @@ static bool parse_macro_rules_def(
         if (tmpl_close == SIZE_MAX || tmpl_close >= body_close) {
             err_set(&me->last_error, MB_ME_ERR_UNBALANCED_DELIM, toks[tmpl_open].span,
                     "unclosed template group in macro_rules! '%.*s'",
-                    (int)def.name_len, def.name);
+                    clamp_fmt_len(def.name_len), def.name);
             goto fail;
         }
 
-        if (!compile_pattern_range(&me->pool, toks, pat_open + 1u, pat_close,
+        if (!compile_pattern_range(&me->pool, toks, pat_open + 1u, pat_close, 0u,
                                    &arm.pat_nodes, &arm.pat_count, &me->last_error)) {
             goto fail;
         }
-        if (!compile_template_range(&me->pool, toks, tmpl_open + 1u, tmpl_close,
+        if (!compile_template_range(&me->pool, toks, tmpl_open + 1u, tmpl_close, 0u,
                                     &arm.tmpl_nodes, &arm.tmpl_count, &me->last_error)) {
             size_t j;
             for (j = 0u; j < arm.pat_count; j += 1u) {
@@ -6160,8 +6439,7 @@ static bool parse_macro_rules_def(
         }
 
         if (arm_count == arm_cap) {
-            size_t ncap = arm_cap == 0u ? 4u : arm_cap * 2u;
-            MbMeMacroArm *narms = (MbMeMacroArm *)realloc(arms, ncap * sizeof(MbMeMacroArm));
+            MbMeMacroArm *narms = grow_array(arms, &arm_cap, 4u, sizeof(MbMeMacroArm));
             if (narms == NULL) {
                 size_t j;
                 for (j = 0u; j < arm.pat_count; j += 1u) { pat_node_free(&arm.pat_nodes[j]); }
@@ -6172,7 +6450,6 @@ static bool parse_macro_rules_def(
                 goto fail;
             }
             arms = narms;
-            arm_cap = ncap;
         }
         arms[arm_count] = arm;
         arm_count += 1u;
@@ -6183,7 +6460,7 @@ static bool parse_macro_rules_def(
         } else if (ap < body_close) {
             err_set(&me->last_error, MB_ME_ERR_INVALID_DEF, toks[ap].span,
                     "expected ';' between macro_rules! arms in '%.*s'",
-                    (int)def.name_len, def.name);
+                    clamp_fmt_len(def.name_len), def.name);
             goto fail;
         }
     }
@@ -6325,7 +6602,7 @@ static bool expand_user_macro(
         ctx.max_steps = me->max_match_steps;
         bind_env_init(&env);
 
-        if (match_pat_seq(&ctx, arm->pat_nodes, 0u, arm->pat_count, 0u, arg_len, &env, &end_pos) &&
+        if (match_pat_seq(&ctx, 0u, arm->pat_nodes, 0u, arm->pat_count, 0u, arg_len, &env, &end_pos) &&
             end_pos == arg_len) {
             size_t idx_stack[32];
             bool ok;
@@ -6353,20 +6630,26 @@ static bool expand_user_macro(
         bind_env_free(&env);
         if (ctx.oom) {
             err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory matching macro '%.*s'",
-                    (int)def->name_len, def->name);
+                    clamp_fmt_len(def->name_len), def->name);
+            return false;
+        }
+        if (ctx.depth_limit_hit) {
+            err_set(&me->last_error, MB_ME_ERR_RECURSION_LIMIT, call_span,
+                    "pattern match nesting depth exceeded in macro '%.*s!'",
+                    clamp_fmt_len(def->name_len), def->name);
             return false;
         }
         if (ctx.step_limit_hit) {
             err_set(&me->last_error, MB_ME_ERR_MATCH_STEP_LIMIT, call_span,
                     "pattern match step limit exceeded in macro '%.*s'",
-                    (int)def->name_len, def->name);
+                    clamp_fmt_len(def->name_len), def->name);
             return false;
         }
     }
 
     err_set(&me->last_error, MB_ME_ERR_NO_MATCHING_ARM, call_span,
             "no rules expected the token stream in invocation of macro '%.*s!'",
-            (int)def->name_len, def->name);
+            clamp_fmt_len(def->name_len), def->name);
     return false;
 }
 
@@ -6464,7 +6747,7 @@ static bool expand_slice(
             sp = toks[0].span;
         }
         err_set(&me->last_error, MB_ME_ERR_RECURSION_LIMIT, sp,
-                "macro recursion limit reached (%u)", me->max_depth);
+                "macro recursion limit reached (%lu)", (unsigned long)me->max_depth);
         return false;
     }
 
@@ -6472,12 +6755,6 @@ static bool expand_slice(
         size_t mr_pos = 0u;
         bool is_exported = false;
         MbMacroCallInfo call;
-
-        if (out->len > me->max_output_tokens) {
-            err_set(&me->last_error, MB_ME_ERR_TOKEN_LIMIT, toks[i].span,
-                    "macro expansion exceeded token limit (%u)", me->max_output_tokens);
-            return false;
-        }
 
         /* 1. [#[attr]*] macro_rules! name { ... } */
         if (check_macro_rules_item(toks, len, i, &mr_pos, &is_exported)) {
@@ -6504,6 +6781,12 @@ static bool expand_slice(
             } else if (call.crate_prefix != NULL) {
                 def = lookup_macro_def(me, call.crate_prefix, call.crate_prefix_len,
                                        call.macro_name, call.macro_name_len);
+                /* The imported module spelling mem::offset_of! has no crate prefix. */
+                if (def == NULL && call.bang_pos == i + 3u &&
+                    str_eq_cstr(call.crate_prefix, call.crate_prefix_len, "mem") &&
+                    str_eq_cstr(call.macro_name, call.macro_name_len, "offset_of")) {
+                    bi = MB_BI_OFFSET_OF;
+                }
             } else {
                 def = lookup_macro_def(me, NULL, 0u, call.macro_name, call.macro_name_len);
                 if (def == NULL) {
@@ -6553,6 +6836,10 @@ static bool expand_slice(
             /* Non-strict mode: emit path + '!' untouched and continue into delimiter group */
             {
                 size_t k;
+                if (!output_room(out, call.bang_pos - i + 1u, me->max_output_tokens,
+                                 call_span, &me->last_error)) {
+                    return false;
+                }
                 for (k = i; k <= call.bang_pos; k += 1u) {
                     if (!stream_push_owned(out, toks[k])) {
                         err_set(&me->last_error, MB_ME_ERR_OOM, toks[k].span, "out of memory");
@@ -6565,6 +6852,9 @@ static bool expand_slice(
         }
 
         /* 3. Regular token: pass through */
+        if (!output_room(out, 1u, me->max_output_tokens, toks[i].span, &me->last_error)) {
+            return false;
+        }
         if (!stream_push_owned(out, toks[i])) {
             err_set(&me->last_error, MB_ME_ERR_OOM, toks[i].span, "out of memory");
             return false;
@@ -6608,16 +6898,21 @@ void mb_me_free(MbMacroExpander *me) {
     memset(me, 0, sizeof(*me));
 }
 
+static void set_context_string(MbMacroExpander *me, const char **field, const char *value) {
+    *field = pool_dup_cstr(&me->pool, value);
+    (void)context_ready(me);
+}
+
 void mb_me_set_crate_name(MbMacroExpander *me, const char *crate_name) {
-    me->crate_name = pool_dup_cstr(&me->pool, crate_name != NULL ? crate_name : "crate");
+    set_context_string(me, &me->crate_name, crate_name != NULL ? crate_name : "crate");
 }
 
 void mb_me_set_file_name(MbMacroExpander *me, const char *file_name) {
-    me->file_name = pool_dup_cstr(&me->pool, file_name != NULL ? file_name : "<input>");
+    set_context_string(me, &me->file_name, file_name != NULL ? file_name : "<input>");
 }
 
 void mb_me_set_module_path(MbMacroExpander *me, const char *module_path) {
-    me->module_path = pool_dup_cstr(&me->pool, module_path != NULL ? module_path : "crate");
+    set_context_string(me, &me->module_path, module_path != NULL ? module_path : "crate");
 }
 
 void mb_me_set_max_depth(MbMacroExpander *me, uint32_t max_depth) {
@@ -6648,13 +6943,11 @@ static bool kv_push(
 ) {
     MbMeKvEntry e;
     if (*count == *cap) {
-        size_t ncap = *cap == 0u ? 8u : *cap * 2u;
-        MbMeKvEntry *narr = (MbMeKvEntry *)realloc(*arr, ncap * sizeof(MbMeKvEntry));
+        MbMeKvEntry *narr = grow_array(*arr, cap, 8u, sizeof(MbMeKvEntry));
         if (narr == NULL) {
             return false;
         }
         *arr = narr;
-        *cap = ncap;
     }
     e.key = pool_dup_cstr(pool, key != NULL ? key : "");
     e.key_len = e.key != NULL ? strlen(e.key) : 0u;
@@ -6662,7 +6955,7 @@ static bool kv_push(
         return false;
     }
     if (has_val) {
-        e.val = pool_dup_n(pool, val != NULL ? val : "", val_len);
+        e.val = pool_dup_n(pool, val, val_len);
         e.val_len = val_len;
         if (e.val == NULL) {
             return false;
@@ -6730,6 +7023,9 @@ bool mb_me_register_source(MbMacroExpander *me, const char *crate_name, const ch
     size_t i = 0u;
 
     err_clear(&me->last_error);
+    if (!context_ready(me)) {
+        return false;
+    }
     mb_tok_stream_init(&stream);
     if (!mb_tok_stream_lex(src, src_len, &stream, &me->last_error)) {
         return false;
@@ -6757,11 +7053,20 @@ bool mb_me_register_source(MbMacroExpander *me, const char *crate_name, const ch
 
 bool mb_me_expand_stream(MbMacroExpander *me, const MbTokStream *in, MbTokStream *out) {
     err_clear(&me->last_error);
+    if (out == NULL || out == in) {
+        err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0},
+                "expansion requires a separate output stream");
+        return false;
+    }
     mb_tok_stream_init(out);
+    if (!context_ready(me)) {
+        return false;
+    }
     if (in == NULL || in->len == 0u) {
         return true;
     }
-    if (!expand_slice(me, in->items, in->len, out, 0u)) {
+    if (!validate_tok_slice(in->items, in->len, &me->last_error) ||
+        !expand_slice(me, in->items, in->len, out, 0u)) {
         mb_tok_stream_free(out);
         return false;
     }
@@ -6777,7 +7082,14 @@ bool mb_me_expand_source(MbMacroExpander *me, const char *src, size_t src_len, M
     bool ok;
 
     err_clear(&me->last_error);
+    if (out == NULL) {
+        err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0}, "missing output stream");
+        return false;
+    }
     mb_tok_stream_init(out);
+    if (!context_ready(me)) {
+        return false;
+    }
     mb_tok_stream_init(&in);
     if (!mb_tok_stream_lex(src, src_len, &in, &me->last_error)) {
         return false;
@@ -6792,7 +7104,15 @@ bool mb_me_expand_tree(MbMacroExpander *me, const MbTokenTree *in_root, MbTokenT
     bool ok;
 
     err_clear(&me->last_error);
+    if (out_root == NULL || out_root == in_root) {
+        err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, (MbSpan){0},
+                "expansion requires a separate output tree");
+        return false;
+    }
     mb_tt_init(out_root);
+    if (!context_ready(me)) {
+        return false;
+    }
     mb_tok_stream_init(&in_s);
     mb_tok_stream_init(&out_s);
 

@@ -247,20 +247,12 @@ impl<'id, T> Perm<'id, T> {
         }
         if first < second {
             self.split_disjoint(cells, second, |left, lp, right, rp| {
-                match (left.get(first), right.first()) {
-                    (Some(a), Some(b)) => Some(f(a, lp, b, rp)),
-                    _ => None,
-                }
-            })
-            .flatten()
+                Some(f(left.get(first)?, lp, right.first()?, rp))
+            })?
         } else {
             self.split_disjoint(cells, first, |left, lp, right, rp| {
-                match (right.first(), left.get(second)) {
-                    (Some(a), Some(b)) => Some(f(a, rp, b, lp)),
-                    _ => None,
-                }
-            })
-            .flatten()
+                Some(f(right.first()?, rp, left.get(second)?, lp))
+            })?
         }
     }
 }
@@ -380,7 +372,10 @@ impl core::error::Error for WindowBoundsError {}
 /// ```
 pub struct TypedCodeWindow<'a, State> {
     write: &'a mut [u8],
-    exec: NonNull<u8>,
+    /// Separate RX mapping base for dual-view mappings (`Some`), or `None` for single-view
+    /// writable slices where the executable pointer is derived lazily from `&*self.write`
+    /// after writes finish so its provenance is never invalidated by mutations through `write`.
+    exec: Option<NonNull<u8>>,
     _state: PhantomData<State>,
 }
 
@@ -394,12 +389,23 @@ impl<State> fmt::Debug for TypedCodeWindow<'_, State> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TypedCodeWindow")
             .field("len", &self.write.len())
-            .field("exec", &self.exec)
+            .field("exec", &self.exec_raw())
             .finish()
     }
 }
 
 impl<State> TypedCodeWindow<'_, State> {
+    #[inline]
+    const fn exec_raw(&self) -> NonNull<u8> {
+        match self.exec {
+            Some(ptr) => ptr,
+            None => {
+                // SAFETY: `self.write` is a live slice reference, so its data pointer is non-null.
+                unsafe { NonNull::new_unchecked(self.write.as_ptr() as *mut u8) }
+            }
+        }
+    }
+
     /// Length of this code window in bytes.
     #[inline]
     pub const fn len(&self) -> usize {
@@ -422,15 +428,14 @@ impl<'a> TypedCodeWindow<'a, Writable> {
     /// callback or returned as a raw address after transitioning to [`Executable`].
     #[inline]
     pub const fn from_dual_view(write: &'a mut [u8], exec: NonNull<u8>) -> Self {
-        Self { write, exec, _state: PhantomData }
+        Self { write, exec: Some(exec), _state: PhantomData }
     }
 
     /// Wraps a plain mutable byte slice in the [`Writable`] state (for sans-IO tests and mock
     /// emitters where no separate RX mapping exists).
     #[inline]
     pub fn from_writable_slice(buf: &'a mut [u8]) -> Self {
-        let exec = NonNull::from(&mut *buf).cast::<u8>();
-        Self { write: buf, exec, _state: PhantomData }
+        Self { write: buf, exec: None, _state: PhantomData }
     }
 
     /// Shared view of the bytes currently in the writable window.
@@ -486,7 +491,8 @@ impl<'a> TypedCodeWindow<'a, Writable> {
         self,
         flush: impl FnOnce(NonNull<u8>, usize) -> Result<(), E>,
     ) -> Result<TypedCodeWindow<'a, Executable>, E> {
-        flush(self.exec, self.write.len())?;
+        let exec = self.exec_raw();
+        flush(exec, self.write.len())?;
         Ok(TypedCodeWindow { write: self.write, exec: self.exec, _state: PhantomData })
     }
 }
@@ -495,13 +501,13 @@ impl<'a> TypedCodeWindow<'a, Executable> {
     /// Returns the non-null executable-view base pointer of this flushed window.
     #[inline]
     pub const fn exec_ptr(&self) -> NonNull<u8> {
-        self.exec
+        self.exec_raw()
     }
 
     /// Returns the executable-view base address of this flushed window.
     #[inline]
     pub fn exec_addr(&self) -> usize {
-        self.exec.addr().get()
+        self.exec_raw().as_ptr() as usize
     }
 
     /// Consumes the [`Executable`] window and transitions it back to [`Writable`] for in-place
@@ -739,7 +745,11 @@ mod tests {
         let exec_res: Result<TypedCodeWindow<'_, Executable>, ()> = win.flush_icache(|ptr, len| {
             flushed_calls += 1;
             last_flushed_len = len;
-            assert_ne!(ptr.addr().get(), 0);
+            assert_ne!(ptr.as_ptr() as usize, 0);
+            // SAFETY: `from_writable_slice` derives `ptr` lazily from `&*self.write` after writes
+            // finish, so reading `len` bytes through `ptr` has valid shared provenance.
+            let flushed = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+            assert_eq!(flushed[0], 0x20);
             Ok(())
         });
         let Ok(exec) = exec_res else {
@@ -748,15 +758,19 @@ mod tests {
         assert_eq!(flushed_calls, 1);
         assert_eq!(last_flushed_len, 16);
         let addr_before = exec.exec_addr();
-        assert_eq!(addr_before, exec.exec_ptr().addr().get());
+        assert_eq!(addr_before, exec.exec_ptr().as_ptr() as usize);
+        // SAFETY: `exec_ptr()` has valid shared provenance over the flushed executable window.
+        assert_eq!(unsafe { *exec.exec_ptr().as_ptr() }, 0x20);
 
         // Explicitly reopen `Executable -> Writable` for patching, then re-flush to `Executable`.
         let mut reopened = exec.reopen_for_write();
         assert_eq!(reopened.write_at(0, &[0xe0, 0x00, 0x80, 0x52]), Ok(()));
         let exec_res2: Result<TypedCodeWindow<'_, Executable>, ()> =
-            reopened.flush_icache(|_, len| {
+            reopened.flush_icache(|ptr, len| {
                 flushed_calls += 1;
                 last_flushed_len = len;
+                // SAFETY: `ptr` is freshly derived after the reopened writes completed.
+                assert_eq!(unsafe { *ptr.as_ptr() }, 0xe0);
                 Ok(())
             });
         let Ok(exec2) = exec_res2 else {
@@ -765,5 +779,7 @@ mod tests {
         assert_eq!(flushed_calls, 2);
         assert_eq!(last_flushed_len, 16);
         assert_eq!(exec2.exec_addr(), addr_before);
+        // SAFETY: `exec_ptr()` remains valid for shared reads after re-flushing.
+        assert_eq!(unsafe { *exec2.exec_ptr().as_ptr() }, 0xe0);
     }
 }

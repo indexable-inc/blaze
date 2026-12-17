@@ -8,12 +8,13 @@ use core::alloc::Allocator;
 use blaze_data::Value;
 use blaze_hash::HashMap;
 use blaze_json::{Duplicates, Limits};
-use blaze_own::{AllocFailure, DefaultIn, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DefaultIn, Erased, String};
+use blaze_sys::Errno;
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::source::{Os, join_in, lossy_in};
-use crate::{Roots, Session};
+use crate::source::{Os, has_parent_dir, join_in, lossy_in, open_regular_nofollow};
+use crate::{Roots, Scratch, Session};
 
 /// What a provider's own store says about a conversation.
 pub struct SessionMetadata<A: Allocator> {
@@ -163,15 +164,20 @@ pub fn metadata<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Metad
 }
 
 /// The file at `path` (named `shown` in errors), None when there is none.
-fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, alloc: A) -> Result<Option<Vec<u8, A>>, MetadataError<A>> {
+fn optional_bytes<'a, A: Allocator + Copy>(
+    path: &std::path::Path,
+    shown: &str,
+    alloc: A,
+    grant: Alloc<'a>,
+) -> Result<Option<Scratch<'a, u8>>, MetadataError<A>> {
     use std::io::Read;
     const LIMIT: u64 = 64 << 20;
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if Os::of(&e).not_found() => return Ok(None),
-        Err(e) => return Err(fail(shown, MetadataWhy::Open(Os::of(&e)), alloc)),
+    let (file, _) = match open_regular_nofollow(path) {
+        Ok(opened) => opened,
+        Err(os) if os.not_found() => return Ok(None),
+        Err(os) => return Err(fail(shown, MetadataWhy::Open(os), alloc)),
     };
-    let mut bytes = Vec::new_in(alloc); // one provider metadata snapshot, bounded by LIMIT
+    let mut bytes = Scratch::new(grant); // one provider metadata snapshot, bounded by LIMIT
     let mut chunk = [0u8; 64 << 10];
     let mut limited = file.take(LIMIT + 1);
     loop {
@@ -179,9 +185,10 @@ fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, allo
         if n == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..n]);
+        let part = chunk.get(..n).ok_or_else(|| fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc))?;
+        bytes.extend_from_slice(part);
     }
-    if bytes.len() as u64 > LIMIT {
+    if u64::try_from(bytes.as_slice().len()).unwrap_or(u64::MAX) > LIMIT {
         return Err(fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc));
     }
     Ok(Some(bytes))
@@ -189,7 +196,6 @@ fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, allo
 
 /// The newest `state_<N>.sqlite` in `root`, None when there is none (or no `root`).
 fn codex_db<A: Allocator + Copy>(root: &str, alloc: A) -> Result<Option<String<A>>, MetadataError<A>> {
-    use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if Os::of(&e).not_found() => return Ok(None),
@@ -198,11 +204,15 @@ fn codex_db<A: Allocator + Copy>(root: &str, alloc: A) -> Result<Option<String<A
     let mut newest: Option<(u32, String<A>)> = None;
     for entry in entries {
         let entry = entry.map_err(|e| fail(root, MetadataWhy::List(Os::of(&e)), alloc))?;
+        let ty = entry.file_type().map_err(|e| fail(root, MetadataWhy::List(Os::of(&e)), alloc))?;
+        if !ty.is_file() {
+            continue;
+        }
         let name = entry.file_name();
         // A name that is not UTF-8 is no `state_<N>.sqlite`: not this file, whatever else it is.
-        let Ok(name) = core::str::from_utf8(name.as_bytes()) else { continue };
+        let Ok(name) = core::str::from_utf8(name.as_encoded_bytes()) else { continue };
         let Some(version) = name.strip_prefix("state_").and_then(|s| s.strip_suffix(".sqlite")).and_then(|s| s.parse::<u32>().ok()) else { continue };
-        if newest.as_ref().is_none_or(|(v, _)| version > *v) {
+        if newest.as_ref().map_or(true, |(v, _)| version > *v) {
             newest = Some((version, join_in(root, name, alloc)));
         }
     }
@@ -210,14 +220,18 @@ fn codex_db<A: Allocator + Copy>(root: &str, alloc: A) -> Result<Option<String<A
 }
 
 fn readonly<A: Allocator + Copy>(path: &str, alloc: A) -> Result<Connection, MetadataError<A>> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|e| fail(path, MetadataWhy::Sql(Sql::Engine(e)), alloc))
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|e| fail(path, MetadataWhy::Sql(Sql::Engine(e)), alloc))
 }
 
 fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
     let sql = |e: Sql| fail(path, MetadataWhy::Sql(e), alloc);
     let db = readonly(path, alloc)?;
-    let mut names: Vec<String<A>, A> = Vec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let mut names = Scratch::new(erased.handle());
     {
         let mut columns = db.prepare("pragma table_info(threads)").map_err(|e| sql(e.into()))?;
         let mut rows = columns.query([]).map_err(|e| sql(e.into()))?;
@@ -225,7 +239,7 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
             names.push(String::from_str_in(text_at(row, 1).map_err(sql)?, alloc));
         }
     }
-    let has = |name: &str| names.iter().any(|s| s.as_str() == name);
+    let has = |name: &str| names.as_slice().iter().any(|s| s.as_str() == name);
     if !has("id") || !has("title") {
         return Err(fail(path, MetadataWhy::NoIdTitle, alloc));
     }
@@ -249,7 +263,7 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
     while let Some(r) = rows.next().map_err(|e| sql(e.into()))? {
         let s = |i| text_at(r, i).map(|t| String::from_str_in(t, alloc)).map_err(sql);
         let updated: i64 = r.get(5).map_err(|e| sql(e.into()))?;
-        let meta = SessionMetadata { title: s(1)?, cwd: s(2)?, model: s(3)?, effort: s(4)?, updated_ms: updated.max(0) as u64 };
+        let meta = SessionMetadata { title: s(1)?, cwd: s(2)?, model: s(3)?, effort: s(4)?, updated_ms: u64::try_from(updated).unwrap_or(0) };
         let id = text_at(r, 0).map_err(sql)?;
         all.insert(text_in(alloc, |o| o.str("codex:").str(id)), meta);
     }
@@ -257,17 +271,26 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
 }
 
 fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
-    let Some(bytes) = optional_bytes(std::path::Path::new(path), path, alloc)? else { return Ok(()) };
+    let erased = Erased::new(alloc);
+    let Some(bytes) = optional_bytes(std::path::Path::new(path), path, alloc, erased.handle())? else { return Ok(()) };
     let mut at = 0;
-    for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+    for (i, line) in bytes.as_slice().split_inclusive(|b| *b == b'\n').enumerate() {
         at += line.len();
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let row = match blaze_json::read_in(line, JSON, alloc) {
             Ok(row) => row,
-            // Codex appends while this reads: a final line with no newline that ends early is that append.
-            Err(e) if at == bytes.len() && !line.ends_with(b"\n") && matches!(e.what, blaze_json::What::End { .. }) => break,
+            // Codex appends while this reads: a final line with no newline that ends early (or mid-UTF-8) is that append.
+            Err(e)
+                if at == bytes.as_slice().len()
+                    && !line.ends_with(b"\n")
+                    && (matches!(e.what, blaze_json::What::End { .. })
+                        || (matches!(e.what, blaze_json::What::Utf8)
+                            && core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()))) =>
+            {
+                break;
+            }
             Err(error) => return Err(fail(path, MetadataWhy::Json { line: Some(i + 1), error }, alloc)),
         };
         if let (Some(id), Some(title)) = (row.get("id").and_then(Value::as_str), row.get("thread_name").and_then(Value::as_str)) {
@@ -280,7 +303,15 @@ fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A)
 }
 
 fn harness_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
-    match std::fs::metadata(path) {
+    if has_parent_dir(std::path::Path::new(path)) {
+        return Err(fail(path, MetadataWhy::Open(Os::Errno(Errno::Inval)), alloc));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => return Err(fail(path, MetadataWhy::Open(Os::Errno(Errno::Loop)), alloc)),
+        Ok(m) if !m.is_file() => {
+            let err = if m.is_dir() { Errno::IsDir } else { Errno::Inval };
+            return Err(fail(path, MetadataWhy::Open(Os::Errno(err)), alloc));
+        }
         Ok(_) => {}
         Err(e) if Os::of(&e).not_found() => return Ok(()),
         Err(e) => return Err(fail(path, MetadataWhy::Open(Os::of(&e)), alloc)),
@@ -313,7 +344,6 @@ fn harness_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc:
 }
 
 fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
-    use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if Os::of(&e).not_found() => return Ok(()),
@@ -321,7 +351,7 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
     };
     for entry in entries {
         let entry = entry.map_err(|e| fail(root, MetadataWhy::List(Os::of(&e)), alloc))?;
-        let name = lossy_in(entry.file_name().as_bytes(), alloc);
+        let name = lossy_in(entry.file_name().as_encoded_bytes(), alloc);
         let dir = join_in(root, &name, alloc);
         let ty = entry.file_type().map_err(|e| fail(&dir, MetadataWhy::Open(Os::of(&e)), alloc))?;
         if !ty.is_dir() {
@@ -331,8 +361,9 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
         // text naming it in an error is lossy.
         let path = entry.path().join("sessions-index.json");
         let shown = join_in(&dir, "sessions-index.json", alloc);
-        let Some(bytes) = optional_bytes(&path, &shown, alloc)? else { continue };
-        let v = blaze_json::read_in(&bytes, JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
+        let erased = Erased::new(alloc);
+        let Some(bytes) = optional_bytes(&path, &shown, alloc, erased.handle())? else { continue };
+        let v = blaze_json::read_in(bytes.as_slice(), JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
         for entry in v.get("entries").and_then(Value::as_list).unwrap_or(&[]) {
             let field = |k: &str| entry.get(k).and_then(Value::as_str);
             if let Some(id) = field("sessionId") {
@@ -347,3 +378,57 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+    use bstd::test::expect_ok;
+
+    const H: TestHeap = TestHeap;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("harness-chat-lib-meta-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            expect_ok(std::fs::create_dir_all(&dir));
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn metadata_rejects_symlinks_and_tolerates_torn_utf8_codex_names() {
+        let dir = TempDir::new("symlink-and-utf8");
+        let mut all = HashMap::new_in(H);
+        #[cfg(unix)]
+        {
+            use bstd::test::expect_err;
+            let target = dir.0.join("real.jsonl");
+            let link = dir.0.join("session_index.jsonl");
+            expect_ok(std::fs::write(&target, b"{\"id\":\"a\",\"thread_name\":\"ok\"}\n"));
+            expect_ok(std::os::unix::fs::symlink(&target, &link));
+            let link_str = expect_ok(link.to_str().ok_or("non-utf8 temp path"));
+            let err = expect_err(codex_names(link_str, &mut all, H));
+            assert!(matches!(err.why, MetadataWhy::Open(Os::Errno(Errno::Loop))));
+
+            let db_link = dir.0.join("state_999.sqlite");
+            expect_ok(std::os::unix::fs::symlink(&target, &db_link));
+            let dir_str = expect_ok(dir.0.to_str().ok_or("non-utf8 temp path"));
+            assert!(expect_ok(codex_db(dir_str, H)).is_none());
+        }
+
+        let torn = dir.0.join("torn.jsonl");
+        expect_ok(std::fs::write(&torn, b"{\"id\":\"a\",\"thread_name\":\"first\"}\n{\"id\":\"b\",\"thread_name\":\"\xc3"));
+        let torn_str = expect_ok(torn.to_str().ok_or("non-utf8 temp path"));
+        expect_ok(codex_names(torn_str, &mut all, H));
+        assert_eq!(all.get("codex:a").map(|m| m.title.as_str()), Some("first"));
+        assert!(all.get("codex:b").is_none());
+    }
+}

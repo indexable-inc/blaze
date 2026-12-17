@@ -1,0 +1,122 @@
+{
+  "crate": "blaze-units",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4126,
+  "fixed": [
+    {
+      "pr": 3950,
+      "lane": "H36",
+      "severity": "P1",
+      "summary": "Enforce exact single-rounding binary arithmetic, reject nonfinite/zero divisors, and preserve small nonzero magnitudes in display",
+      "mechanism": "Hardened exact.rs canonical keys and endpoints with exact single-rounding binary arithmetic, rejected NaN/Inf and zero divisors in float.rs, and preserved small nonzero magnitudes in show.rs with regression tests.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/float.rs",
+        "crates/blaze-units/src/show.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4043,
+      "lane": "H181",
+      "severity": "P1",
+      "summary": "Verify #![forbid(unsafe_code)] and remove .expect() calls in exact.rs during Stage-0/panic-free sweep",
+      "mechanism": "Verified crate-level #![forbid(unsafe_code)] with zero unsafe, consolidated checked arithmetic error paths and removed .expect() calls in exact.rs, and confirmed zero Stage-0 traps, finite-enum wildcards, or unchecked narrowing/align bugs.",
+      "files": [
+        "crates/blaze-units/src/exact.rs"
+      ]
+    },
+    {
+      "pr": 4064,
+      "lane": "H212",
+      "severity": "P1",
+      "summary": "Eliminate double rounding above 2^53 in Length and Angle exact accessors",
+      "mechanism": "Computed correctly rounded quotients using exact integer arithmetic in exact.rs so values above 2^53 avoid double rounding, with regression coverage in tests.rs; verified #![forbid(unsafe_code)] and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4094,
+      "lane": "H232",
+      "severity": "P1",
+      "summary": "Avoid double rounding in Length, Angle, and telemetry ratios",
+      "mechanism": "Shared ratio in exact.rs and telemetry.rs to normalize large operands with u128 arithmetic and round once, including quotients below one. Applied both operand signs in from_grid.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/telemetry.rs"
+      ]
+    },
+    {
+      "pr": 4126,
+      "lane": "H262",
+      "severity": "P1",
+      "summary": "Preserve exact grid rounding on Stage-0",
+      "mechanism": "Compute the ceiling of half the unsigned denominator as den / 2 + den % 2, including at u128::MAX.",
+      "files": [
+        "crates/blaze-units/src/exact.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H325",
+      "severity": "P1",
+      "summary": "Remove panics from exact and derived quantity arithmetic",
+      "mechanism": "Saturate signed grid conversions and arithmetic at the i64 endpoints. Normalize derived quantities at construction to keep stored values finite. Document signed zero, infinity and NaN behavior.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/float.rs",
+        "crates/blaze-units/src/lib.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H393",
+      "severity": "P2",
+      "summary": "Replace three quantity macros and remove heap allocation from display assertions",
+      "mechanism": "Use explicit byte kinds, dimension exponents for derived arithmetic and distinct kind markers for telemetry. Preserve named conversions, debug fields and const checked operations. Verify complete output through FixedString::text.",
+      "files": [
+        "crates/blaze-units/src/float.rs",
+        "crates/blaze-units/src/kind.rs",
+        "crates/blaze-units/src/lib.rs",
+        "crates/blaze-units/src/telemetry.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H463",
+      "severity": "P2",
+      "summary": "Remove three integer-to-float casts from quantity tests.",
+      "mechanism": "Use the exact signed grid conversion with unit one for drawn counts. Keep the signed minimum boundary independent with an exact floating-point literal.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained physical quantities and telemetry units crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094)."
+  },
+  "conclusions": [
+    "Exact single-rounding binary arithmetic, nonfinite/zero divisor rejection, and small nonzero display preservation landed in H36 (#3950).",
+    "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants.",
+    "H181 (#4043) verified #![forbid(unsafe_code)], eliminated .expect() in exact.rs, and confirmed zero Stage-0 traps, finite-enum wildcards, or unchecked casts.",
+    "H212 (#4064) eliminated double rounding above 2^53 in Length/Angle exact integer-quotient accessors with regression coverage.",
+    "H232 (#4094) extended single rounding to ratios with either operand above 2^53. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
+    "H262 reviewed source only. This crate implements physical quantities. No unordered collection or worker merge feeds conversion results. The unsafe_code forbid remains intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. The blaze_text Show interface matches. Only documentation mentions blaze_int. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
+    "H325 reviewed all six production files. Telemetry uses checked and saturating methods and IEEE ratios. Display converts only rounded magnitudes below 9e15 to i128. No requested Stage-0 calls, unchecked indexing, finite enum wildcards or unsafe code found. Replaced four stale panic expectations with assertions for saturation, signed zero, infinity and NaN. No compilation or tests ran.",
+    "H353 reviewed production source only. Removed six numeric casts in exact.rs and show.rs. The ratio fast path combines exact 32-bit halves. The slow path encodes the rounded significand and exponent, including carry. Display reuses grid conversion for bounded integral values. No legacy vectors found. No compilation or tests ran.",
+    "H393 reviewed CAD callers, the blaze-std re-export and the mblaze fixture. No legacy public containers, panic sites, allow attributes or discarded errors found. No blaze-std dependency. Static review only.",
+    "H425 source audit only. No blaze_own::Vec, macro_rules! or CompletionV1 in src. Display tests use FixedString.",
+    "H463 static review. No remaining edition blockers found after removing the test casts. This no_std crate uses only workspace dependencies and inherits Rust 2024. Physical units and telemetry carry no compiler edition state.",
+    "H505 zero-macros & zero-unwrap audit. Confirmed 0 macro_rules! definitions and 0 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/** and tests/**; edition_2026_11_ready remains true. Static audit only."
+  ]
+}

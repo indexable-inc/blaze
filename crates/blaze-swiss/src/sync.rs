@@ -108,20 +108,29 @@ impl Backoff {
 
     /// A backoff on `cell` with the bounds `limits`: a simulation's drawn ones.
     ///
-    /// # Panics
-    ///
-    /// When `limits` is outside its fields' ranges (`spin_steps` past 31, `most_rounds` 0).
+    /// Limits are clamped to at most 31 doublings and at least one round.
     pub const fn limited(cell: &'static str, limits: BackoffLimits) -> Backoff {
-        assert!(limits.spin_steps <= 31, "a backoff's spin_steps past 31 overflows a round");
-        assert!(limits.most_rounds >= 1, "a backoff of no rounds");
+        let mut limits = limits;
+        if limits.spin_steps > 31 {
+            limits.spin_steps = 31;
+        }
+        if limits.most_rounds == 0 {
+            limits.most_rounds = 1;
+        }
         Backoff { cell, rounds: 0, limits }
+    }
+
+    /// Reports a wait that has reached its round limit.
+    pub fn hang(&self) -> Option<Hang> {
+        (self.rounds >= self.limits.most_rounds)
+            .then_some(Hang { cell: self.cell, waited: Waited::Rounds(self.rounds) })
     }
 
     /// Waits one round: `1 << (round - 1)` spins for the first `spin_steps` rounds, then
     /// `1 << spin_steps` spins a round. Panics with a [`Hang`] past `most_rounds`.
     #[inline]
     pub fn snooze(&mut self) {
-        self.rounds += 1;
+        self.rounds = self.rounds.saturating_add(1);
         if self.rounds <= u64::from(self.limits.spin_steps) && self.rounds < self.limits.most_rounds
         {
             for _ in 0..1_u32 << (self.rounds - 1) {
@@ -134,8 +143,8 @@ impl Backoff {
 
     #[cold]
     fn long_round(&mut self) {
-        if self.rounds >= self.limits.most_rounds {
-            panic!("{}", Hang { cell: self.cell, waited: Waited::Rounds(self.rounds) });
+        if let Some(hang) = self.hang() {
+            panic!("{hang}");
         }
         // A model build's spin is already a yield to every other thread.
         for _ in 0..1_u32 << self.limits.spin_steps {
@@ -160,7 +169,7 @@ pub use own::{Once, Spin, SpinGuard};
 pub use model::{Spin, SpinGuard};
 
 #[cfg(not(blaze_check))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "a cell written by one thread and read by others: each `unsafe` says what the state word orders"
 )]
@@ -190,11 +199,10 @@ mod own {
         value: UnsafeCell<MaybeUninit<T>>,
     }
 
-    // SAFETY: a `&Once<T>` hands out `&T` to every thread (so `T: Sync`) and moves a `T` made
-    // on one thread into the cell that another may drop (so `T: Send`), as std's `OnceLock`.
+    // SAFETY: only the unique WRITING claimant writes `value` before publishing `READY` with
+    // Release. Every reader observes `READY` with Acquire before taking `&T` (requiring `T: Sync`),
+    // and the initialized `T` may be dropped on another thread under `&mut self` (requiring `T: Send`).
     unsafe impl<T: Send + Sync> Sync for Once<T> {}
-    // SAFETY: moving the cell moves its `T`.
-    unsafe impl<T: Send> Send for Once<T> {}
 
     impl<T> Default for Once<T> {
         fn default() -> Once<T> {
@@ -218,13 +226,15 @@ mod own {
     impl<'a, T> Claim<'a, T> {
         fn fill(self, value: T) -> &'a T {
             let cell = self.cell;
-            core::mem::forget(self);
-            // SAFETY: this thread moved the state to `WRITING`, so no other writes the value
-            // and none reads it until the `READY` store below.
-            unsafe { (*cell.value.get()).write(value) };
+            // Disarm rollback before writing. Dropping a live claim would reset READY to EMPTY.
+            let _ = core::mem::ManuallyDrop::new(self);
+            // SAFETY: this thread moved `state` from `EMPTY` to `WRITING`, so no other thread
+            // writes `value` and none reads it until the `READY` release store below.
+            let _ = unsafe { (*cell.value.get()).write(value) };
             // Release: a reader that loads `READY` sees the value written.
             cell.state.store(READY, Ordering::Release);
-            // SAFETY: just written, and never written again.
+            // SAFETY: `value` was just initialized above and is never mutated or dropped while
+            // `&'a Once<T>` is live; the temporary `&mut T` from `write` has ended before `READY`.
             unsafe { (*cell.value.get()).assume_init_ref() }
         }
     }
@@ -246,8 +256,8 @@ mod own {
         pub fn get(&self) -> Option<&T> {
             // Acquire: pairs with the writer's `READY` release store.
             if self.state.load(Ordering::Acquire) == READY {
-                // SAFETY: `READY` is stored only after the value is written, and the value is
-                // never written again nor dropped while `&self` lives.
+                // SAFETY: `READY` is published with Release only after `value` is initialized,
+                // and `value` is never written again nor dropped while `&self` lives.
                 Some(unsafe { (*self.value.get()).assume_init_ref() })
             } else {
                 None
@@ -262,25 +272,25 @@ mod own {
                 return value;
             }
             match self.claim() {
-                Some(claim) => claim.fill(make()),
-                None => self.get().expect("a claim refused only once the value is written"),
+                Ok(claim) => claim.fill(make()),
+                Err(value) => value,
             }
         }
 
         /// Writes `value` if none was written; else gives it back.
         pub fn set(&self, value: T) -> Result<(), T> {
             match self.claim() {
-                Some(claim) => {
-                    claim.fill(value);
+                Ok(claim) => {
+                    let _ = claim.fill(value);
                     Ok(())
                 }
-                None => Err(value),
+                Err(_) => Err(value),
             }
         }
 
-        /// The right to write the value, or `None` once another thread has written it: waits
+        /// The right to write the value, or the value another thread has written: waits
         /// out a thread that is writing it now.
-        fn claim(&self) -> Option<Claim<'_, T>> {
+        fn claim(&self) -> Result<Claim<'_, T>, &T> {
             let mut backoff = Backoff::new("a once-cell's initializer");
             loop {
                 // Acquire on success: a claim after a panicked one sees its `EMPTY`; on
@@ -291,8 +301,12 @@ mod own {
                     Ordering::Acquire,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return Some(Claim { cell: self }),
-                    Err(READY) => return None,
+                    Ok(_) => return Ok(Claim { cell: self }),
+                    Err(READY) => {
+                        // SAFETY: the failed exchange acquired READY from the sole writer,
+                        // and the value stays initialized while this borrow is live.
+                        return Err(unsafe { (*self.value.get()).assume_init_ref() });
+                    }
                     Err(_) => backoff.snooze(),
                 }
             }
@@ -301,8 +315,11 @@ mod own {
 
     impl<T> Drop for Once<T> {
         fn drop(&mut self) {
-            if *self.state.get_mut() == READY {
-                // SAFETY: `READY` with `&mut self`: the value is written and nobody reads it.
+            let state = self.state.get_mut();
+            if *state == READY {
+                *state = EMPTY;
+                // SAFETY: `&mut self` guarantees exclusive access, and `state == READY` proves
+                // `value` was initialized once and not yet dropped.
                 unsafe { self.value.get_mut().assume_init_drop() };
             }
         }
@@ -321,11 +338,10 @@ mod own {
         value: UnsafeCell<T>,
     }
 
-    // SAFETY: the flag lets one thread at a time reach the value, which moves between threads
-    // with the guard's hand-over, as a mutex's (`T: Send`).
+    // SAFETY: an acquire swap reading false grants the only guard until its release store.
+    // T: Send permits hand-off, and the guard's marker requires T: Sync for shared access
+    // across threads.
     unsafe impl<T: Send> Sync for Spin<T> {}
-    // SAFETY: moving the lock moves its `T`.
-    unsafe impl<T: Send> Send for Spin<T> {}
 
     impl<T> Spin<T> {
         pub const fn new(name: &'static str, value: T) -> Spin<T> {
@@ -337,7 +353,7 @@ mod own {
         pub fn lock(&self) -> SpinGuard<'_, T> {
             // Acquire: the last holder's writes to the value, released by its unlock.
             if !self.held.swap(true, Ordering::Acquire) {
-                return SpinGuard { lock: self };
+                return SpinGuard { lock: self, access: core::marker::PhantomData };
             }
             self.lock_contended()
         }
@@ -351,7 +367,7 @@ mod own {
                 }
                 // Acquire: as in `lock`.
                 if !self.held.swap(true, Ordering::Acquire) {
-                    return SpinGuard { lock: self };
+                    return SpinGuard { lock: self, access: core::marker::PhantomData };
                 }
                 backoff.snooze();
             }
@@ -361,21 +377,24 @@ mod own {
     /// The holder's access to a [`Spin`]'s value; dropping it unlocks.
     pub struct SpinGuard<'a, T> {
         lock: &'a Spin<T>,
+        // Deref shares &T, so sharing the guard also requires T: Sync.
+        access: core::marker::PhantomData<&'a mut T>,
     }
 
     impl<T> Deref for SpinGuard<'_, T> {
         type Target = T;
 
         fn deref(&self) -> &T {
-            // SAFETY: the guard exists only while this thread holds the flag.
+            // SAFETY: this guard owns the flag until drop. Borrowing it keeps it locked
+            // and excludes mutable access through the guard for the returned lifetime.
             unsafe { &*self.lock.value.get() }
         }
     }
 
     impl<T> DerefMut for SpinGuard<'_, T> {
         fn deref_mut(&mut self) -> &mut T {
-            // SAFETY: the guard exists only while this thread holds the flag, and `&mut self`
-            // makes this the one reference through it.
+            // SAFETY: the flag excludes other guards. This exclusive borrow of the sole
+            // guard prevents aliases through it and keeps it locked for the borrow.
             unsafe { &mut *self.lock.value.get() }
         }
     }
@@ -427,7 +446,7 @@ mod tests {
 
     impl Drop for Counted<'_> {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Relaxed);
+            let _ = self.0.fetch_add(1, Relaxed);
         }
     }
 
@@ -439,9 +458,9 @@ mod tests {
         let cell = Once::new();
         thread::scope(|scope| {
             for _ in 0..THREADS {
-                scope.spawn(|| {
+                let _ = scope.spawn(|| {
                     let value = cell.get_or_init(|| {
-                        made.fetch_add(1, Relaxed);
+                        let _ = made.fetch_add(1, Relaxed);
                         Counted(&dropped)
                     });
                     assert!(core::ptr::eq(value.0, &dropped));
@@ -461,12 +480,31 @@ mod tests {
     fn a_panicking_initializer_leaves_the_cell_empty() {
         let cell: Once<Vec<u8>> = Once::new();
         let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            cell.get_or_init(|| panic!("the initializer fails"));
+            let _ = cell.get_or_init(|| panic!("the initializer fails"));
         }));
         assert!(caught.is_err());
         assert!(cell.get().is_none());
         assert_eq!(cell.get_or_init(|| std::vec![7]).as_slice(), [7]);
         drop(Once::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_guard_can_only_share_a_sync_value() {
+        use core::cell::Cell;
+
+        // The second impl makes the inferred marker ambiguous if the guard is Sync.
+        trait AmbiguousIfSync<Marker> {
+            fn witness() {}
+        }
+        impl<T> AmbiguousIfSync<()> for T {}
+        impl<T: Sync> AmbiguousIfSync<u8> for T {}
+        <SpinGuard<'static, Cell<u32>> as AmbiguousIfSync<_>>::witness();
+
+        fn assert_sync<T: Sync>() {}
+        fn assert_send<T: Send>() {}
+        assert_sync::<Spin<Cell<u32>>>();
+        assert_send::<SpinGuard<'static, Cell<u32>>>();
+        assert_sync::<SpinGuard<'static, u32>>();
     }
 
     /// `Spin`'s guard (`Deref`, `DerefMut`, its release) under contention, through the backoff:
@@ -476,7 +514,7 @@ mod tests {
         let lock = Spin::new("swiss.test.count", 0usize);
         thread::scope(|scope| {
             for _ in 0..THREADS {
-                scope.spawn(|| {
+                let _ = scope.spawn(|| {
                     for _ in 0..ROUNDS {
                         *lock.lock() += 1;
                     }

@@ -2,8 +2,8 @@
 //! and run natively: unsizing to `dyn`, `size_of_val` through the vtable, dynamic calls.
 //! codegen.md, "Trait objects: vtables and dynamic calls".
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
@@ -83,12 +83,12 @@ fn world_with(field: BoxField) -> World {
     let tr = fx.tr("Tr", 1, Vec::new(), &[]);
     let m = fx.trait_fn(tr, "m", true, &[r_self], u64_);
     let tr_self = fx.bound(tr, &[p0]);
-    let sub = fx.tr("Sub", 1, std::vec![tr_self], &[]);
+    let sub = fx.tr("Sub", 1, alloc::vec![tr_self], &[]);
     let n = fx.trait_fn(sub, "n", true, &[r_self], u64_);
     let other = fx.tr("Other", 1, Vec::new(), &[]);
     let o = fx.trait_fn(other, "o", true, &[r_self], u64_);
     let other_self = fx.bound(other, &[p0]);
-    let both = fx.tr("Both", 1, std::vec![tr_self, other_self], &[]);
+    let both = fx.tr("Both", 1, alloc::vec![tr_self, other_self], &[]);
     let mut impls = StdVec::new();
     for (label, tr_k, method, c, v) in [
         ("tr_u64", tr, m, u64_, 7),
@@ -114,12 +114,12 @@ fn world_with(field: BoxField) -> World {
     let boxes = boxes(&mut fx, p0, u64_, &mut impls, field);
     fx.finish();
     let method = |item| ObjectMethod { item, dispatch: MethodDispatch::Direct };
-    let traits = std::vec![
-        (tr, StdVec::new(), std::vec![method(m)]),
-        (sub, std::vec![ObjectSuper::plain(tr)], std::vec![method(n)]),
-        (other, StdVec::new(), std::vec![method(o)]),
-        (both, std::vec![ObjectSuper::plain(tr), ObjectSuper::plain(other)], StdVec::new()),
-        (boxes.ob, StdVec::new(), std::vec![method(boxes.get), method(boxes.take)]),
+    let traits = alloc::vec![
+        (tr, StdVec::new(), alloc::vec![method(m)]),
+        (sub, alloc::vec![ObjectSuper::plain(tr)], alloc::vec![method(n)]),
+        (other, StdVec::new(), alloc::vec![method(o)]),
+        (both, alloc::vec![ObjectSuper::plain(tr), ObjectSuper::plain(other)], StdVec::new()),
+        (boxes.ob, StdVec::new(), alloc::vec![method(boxes.get), method(boxes.take)]),
     ];
     World { fx, traits, impls, intrinsics, main, main_us, tr, sub, other, both, u64_, u8_, boxes, rust_call: StdVec::new() }
 }
@@ -166,7 +166,7 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
             let usize_ = fx.usize();
             let lo = fx.ty(PNode::ConstValue { ty: usize_, bits: 1 });
             let hi = fx.ty(PNode::ConstValue { ty: usize_, bits: u128::from(u64::MAX) });
-            let not_null = fx.t.intern_list(&[lo, hi]).expect("the world's table is full");
+            let Ok(not_null) = fx.t.intern_list(&[lo, hi]) else { panic!("the world's table is full") };
             let pat = fx.ty(PNode::Pat(ptr_t, not_null));
             let non_null = fx.strukt("NonNull", 1, &[("pointer", pat)]);
             fx.adt(non_null, &[p0])
@@ -177,7 +177,7 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
     let (box_t, p1) = (fx.adt(box_k, &[p0]), fx.param(1));
     let box_u = fx.adt(box_k, &[p1]);
     let t_unsize_u = fx.bound(unsize, &[p0, p1]);
-    let cu = fx.imp("cu_box", 2, box_t, Some((coerce, &[box_u])), &[], std::vec![t_unsize_u]);
+    let cu = fx.imp("cu_box", 2, box_t, Some((coerce, &[box_u])), &[], alloc::vec![t_unsize_u]);
     fx.unsized_param(cu, 0);
     fx.unsized_param(cu, 1);
     let dr = fx.imp("deref_box", 1, box_t, Some((deref, &[])), &[("Target", p0)], Vec::new());
@@ -194,8 +194,8 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
     for (i, (name, log)) in logs.into_iter().enumerate() {
         let k = if name == "Z" { fx.strukt(name, 0, &[]) } else { fx.strukt(name, 0, &[("x", u64_)]) };
         let c = fx.adt(k, &[]);
-        let i = i as u128;
-        let im = fx.imp(&std::format!("ob_{name}"), 0, c, Some((ob, &[])), &[], Vec::new());
+        let i = blaze_own::blaze_int::Cast::<usize, u128>::widen(i);
+        let im = fx.imp(&alloc::format!("ob_{name}"), 0, c, Some((ob, &[])), &[], Vec::new());
         let rc = fx.r(Mutbl::Not, c);
         let g = fx.impl_fn(im, "get", true, &[rc], u64_);
         impls.push((get, c, g, 1 + i));
@@ -203,29 +203,29 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
         let t = fx.impl_fn(im, "take", true, &[bc], u64_);
         impls.push((take, c, t, 21 + i));
         let mc = fx.r(Mutbl::Mut, c);
-        let d = fx.func(&std::format!("drop_{name}"), 0, &[mc], unit, Vec::new());
+        let d = fx.func(&alloc::format!("drop_{name}"), 0, &[mc], unit, Vec::new());
         drops.push((k, d));
-        host.push((d, log as usize as u64));
+        host.push((d, crate::tests::host_address(log)));
         concrete.push((k, c));
     }
     let mut_box = fx.r(Mutbl::Mut, box_t);
     let box_drop = fx.func("box_drop", 1, &[mut_box], unit, Vec::new());
     fx.unsized_fn_param(box_drop, 0);
     drops.push((box_k, box_drop));
-    host.push((box_drop, host_box_drop as usize as u64));
+    host.push((box_drop, crate::tests::host_address::<extern "C" fn(_) -> _>(host_box_drop)));
     let makers: [(&str, extern "C" fn(*mut *mut u64)); 3] = [("mk_a", host_mk_a), ("mk_b", host_mk_b), ("mk_z", host_mk_z)];
     for (j, (name, mk)) in makers.into_iter().enumerate() {
         let bc = fx.adt(box_k, &[concrete[j].1]);
         let f = fx.func(name, 0, &[], bc, Vec::new());
-        host.push((f, mk as usize as u64));
+        host.push((f, crate::tests::host_address(mk)));
     }
     let a = concrete[0].1;
     let raw_a = fx.ty(PNode::Ptr(Mutbl::Mut, a));
     let f = fx.func("raw_a", 0, &[], raw_a, Vec::new());
-    host.push((f, host_raw_a as usize as u64));
+    host.push((f, crate::tests::host_address::<extern "C" fn() -> _>(host_raw_a)));
     let ref_a = fx.r(Mutbl::Not, a);
     let f = fx.func("ref_a", 0, &[], ref_a, Vec::new());
-    host.push((f, host_ref_a as usize as u64));
+    host.push((f, crate::tests::host_address::<extern "C" fn() -> _>(host_ref_a)));
     let raw_t = fx.ty(PNode::Ptr(Mutbl::Mut, p0));
     let dip = fx.func("drop_in_place", 1, &[raw_t], unit, Vec::new());
     fx.unsized_fn_param(dip, 0);
@@ -246,19 +246,21 @@ fn log(v: u64) {
     LOG.with(|l| l.borrow_mut().push(v));
 }
 
+#[expect(unsafe_code, reason = "allocate and initialize a tracked fixture word")]
 fn host_alloc(x: u64) -> *mut u64 {
-    let layout = std::alloc::Layout::from_size_align(8, 8).expect("a layout");
+    let Ok(layout) = alloc::alloc::Layout::from_size_align(8, 8) else { panic!("a layout") };
     // SAFETY: the layout is of nonzero size.
-    let p = unsafe { std::alloc::alloc(layout) }.cast::<u64>();
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<u64>();
     assert!(!p.is_null(), "the host allocation failed");
     // SAFETY: `p` is a fresh allocation of one u64.
     unsafe { p.write(x) };
-    LIVE.with(|l| l.borrow_mut().push((p as u64, 8)));
+    LIVE.with(|l| l.borrow_mut().push((blaze_own::blaze_int::Cast::<usize, u64>::widen(p.expose_provenance()), 8)));
     p
 }
 
 /// A `Box<T>` is a one-field struct, an aggregate: the Rust ABI returns it through the result
 /// pointer, the first argument (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "write the box pointer into the return slot")]
 fn host_box(out: *mut *mut u64, data: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one pointer.
     unsafe { out.write(data) };
@@ -287,11 +289,13 @@ extern "C" fn host_ref_a() -> *mut u64 {
     (&raw const A).cast_mut()
 }
 
+#[expect(unsafe_code, reason = "read the live A passed to drop glue")]
 extern "C" fn host_drop_a(p: *const u64) {
     // SAFETY: the glue passes the A's address, a live u64.
     log(unsafe { p.read() });
 }
 
+#[expect(unsafe_code, reason = "read the live B passed to drop glue")]
 extern "C" fn host_drop_b(p: *const u64) {
     // SAFETY: as `host_drop_a`.
     log(unsafe { p.read() });
@@ -303,6 +307,7 @@ extern "C" fn host_drop_z(_: *const u64) {
 
 /// std's `impl Drop for Box` (`Global.deallocate(ptr, Layout::for_value_raw(ptr))` when the size
 /// is not 0), by a malloc-like table: `p` is the box, its word 0 the data pointer.
+#[expect(unsafe_code, reason = "read the box pointer and release its tracked allocation")]
 extern "C" fn host_box_drop(p: *const u64) {
     // SAFETY: the glue passes the box's address; its first word is the data pointer.
     let data = unsafe { p.read() };
@@ -313,9 +318,11 @@ extern "C" fn host_box_drop(p: *const u64) {
     });
     match found {
         Some((a, size)) => {
-            let layout = std::alloc::Layout::from_size_align(size as usize, 8).expect("a layout");
+            let Ok(bytes) = usize::try_from(size) else { panic!("host allocation") };
+            let Ok(layout) = alloc::alloc::Layout::from_size_align(bytes, 8) else { panic!("a layout") };
+            let Ok(addr) = usize::try_from(a) else { panic!("host allocation") };
             // SAFETY: `a` was allocated by `host_alloc` with this layout and is freed once.
-            unsafe { std::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(a as usize), layout) };
+            unsafe { alloc::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(addr), layout) };
             log(100 + size);
         }
         // A panic here would abort (an `extern "C"` fn): an address the host never allocated
@@ -329,8 +336,8 @@ impl World {
     fn object_trait(&self, t: ItemKey) -> Option<ObjectTrait<'_>> {
         let (_, supers, methods) = self.traits.iter().find(|(k, _, _)| *k == t)?;
         // The hash covers the trait and every trait above it (a stack, each once).
-        let mut text = std::string::String::new();
-        let mut stack = std::vec![t];
+        let mut text = alloc::string::String::new();
+        let mut stack = alloc::vec![t];
         let mut seen = StdVec::new();
         while let Some(k) = stack.pop() {
             if seen.contains(&k) {
@@ -338,7 +345,7 @@ impl World {
             }
             seen.push(k);
             let (_, s, m) = self.traits.iter().find(|(x, _, _)| *x == k)?;
-            text.push_str(&std::format!("{k:?} {s:?} {m:?};"));
+            text.push_str(&alloc::format!("{k:?} {s:?} {m:?};"));
             stack.extend(s.iter().rev().map(|x| x.trait_));
         }
         Some(ObjectTrait { supers, tys: blaze_typeck::PTys::EMPTY, methods, shape: id(&text) })
@@ -403,9 +410,10 @@ impl Adts for FxAdts<'_> {
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, crate::BuildError> {
-        Ok(match ground.view().node(ty) {
-            Ok(PNode::Adt(k, _)) => self.w.boxes.drops.iter().find(|(a, _)| *a == k).map(|&(_, d)| d),
-            _ => None,
+        Ok(if let Ok(PNode::Adt(k, _)) = ground.view().node(ty) {
+            self.w.boxes.drops.iter().find(|(a, _)| *a == k).map(|&(_, d)| d)
+        } else {
+            None
         })
     }
 
@@ -432,7 +440,7 @@ fn build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)
         Err(error) => panic!("the check of {owner:?} failed: {error:?}"),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.fx.sig_of(owner).expect("the owner's signature");
+    let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).unwrap_or_else(|e| panic!("the build of {owner:?} failed: {e}"));
     super::emits(&built, &[]);
@@ -454,14 +462,14 @@ fn run_main(w: &World, x_ty: PTy, obj: ItemKey, tail: impl FnOnce(&mut Bb, ExprI
         let s1 = b.let_(r, Some(r_ty), borrow);
         let re = b.local(r);
         let out = tail(b, re);
-        (b.block(&[s0, s1], Some(out)), std::vec![(lit, 5u128)])
+        (b.block(&[s0, s1], Some(out)), alloc::vec![(lit, 5u128)])
     })
 }
 
 /// `wrap(dyn <obj>)` in the body's table.
 fn dyn_ty(b: &mut Bb, obj: ItemKey, wrap: impl FnOnce(&mut Bb, PTy) -> PTy) -> PTy {
     let ex = b.ty(PNode::ExTrait(obj, blaze_typeck::List::EMPTY));
-    let dyn_ = b.t.dynamic(&[ex]).expect("dyn");
+    let Ok(dyn_) = b.t.dynamic(&[ex]) else { panic!("dyn") };
     wrap(b, dyn_)
 }
 
@@ -469,7 +477,7 @@ fn dyn_ty(b: &mut Bb, obj: ItemKey, wrap: impl FnOnce(&mut Bb, PTy) -> PTy) -> P
 fn box_dyn(w: &World, b: &mut Bb) -> PTy {
     let k = w.boxes.box_k;
     dyn_ty(b, w.boxes.ob, |b, d| {
-        let l = b.t.intern_list(&[d]).expect("list");
+        let Ok(l) = b.t.intern_list(&[d]) else { panic!("list") };
         b.ty(PNode::Adt(k, l))
     })
 }
@@ -482,12 +490,13 @@ fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, St
     let bx = &w.boxes;
     let full = "the ground table is full";
     let conc: StdVec<PTy> = bx.concrete.iter().map(|&(_, c)| ground_of(&w.fx, &mut ground, c)).collect();
-    let ex = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)).expect(full);
-    let dyn_ob = ground.dynamic(&[ex]).expect(full);
+    let Ok(ex) = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)) else { panic!("{full}") };
+    let Ok(dyn_ob) = ground.dynamic(&[ex]) else { panic!("{full}") };
     let mut glue_tys: StdVec<PTy> = conc.clone();
     for &t in conc.iter().chain([dyn_ob].iter()) {
-        let l = ground.intern_list(&[t]).expect(full);
-        glue_tys.push(ground.intern(PNode::Adt(bx.box_k, l)).expect(full));
+        let Ok(l) = ground.intern_list(&[t]) else { panic!("{full}") };
+        let Ok(box_ty) = ground.intern(PNode::Adt(bx.box_k, l)) else { panic!("{full}") };
+        glue_tys.push(box_ty);
     }
     glue_tys.push(dyn_ob);
     let mut gb = Bb::new();
@@ -499,10 +508,10 @@ fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, St
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
     };
-    let sig = w.fx.sig_of(bx.dip).expect("`drop_in_place`'s signature");
+    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
     let mut glues = StdVec::new();
     for &t in glue_tys.iter() {
-        let args = ground.intern_list(&[t]).expect(full);
+        let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
         let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
@@ -539,12 +548,14 @@ fn logged() -> StdVec<u64> {
 
 /// A primitive type of the world's table in the body's table (`let` annotations are the body's).
 fn map_ty(fx: &Fx, b: &mut Bb, t: PTy) -> PTy {
-    let node = fx.t.view().node(t).expect("a world type");
+    let Ok(node) = fx.t.view().node(t) else { panic!("a world type") };
     b.ty(node)
 }
 
 fn ground_of(fx: &Fx, g: &mut PortableTys<'static>, t: PTy) -> PTy {
-    g.intern(fx.t.view().node(t).expect("a world type")).expect("interned")
+    let Ok(node) = fx.t.view().node(t) else { panic!("a world type") };
+    let Ok(ty) = g.intern(node) else { panic!("interned") };
+    ty
 }
 
 /// `<path>(r)`.
@@ -598,7 +609,7 @@ fn an_upcast_then_a_call() {
         move |b: &mut Bb, r: ExprId| {
             let t = b.bind("t");
             let ex = b.ty(PNode::ExTrait(to, blaze_typeck::List::EMPTY));
-            let dyn_ = b.t.dynamic(&[ex]).expect("dyn");
+            let Ok(dyn_) = b.t.dynamic(&[ex]) else { panic!("dyn") };
             let t_ty = b.ty(PNode::Ref(Mutbl::Not, dyn_));
             let s = b.let_(t, Some(t_ty), r);
             let te = b.local(t);
@@ -629,7 +640,7 @@ fn run_boxes(w: &World, makers: &[&str], tail: impl FnOnce(&mut Bb, &[PatId]) ->
         let mut pats = StdVec::new();
         for (i, m) in makers.iter().enumerate() {
             let t = box_dyn(w, b);
-            let (s, p) = let_call(b, &std::format!("x{i}"), t, m);
+            let (s, p) = let_call(b, &alloc::format!("x{i}"), t, m);
             stmts.push(s);
             pats.push(p);
         }
@@ -641,7 +652,7 @@ fn run_boxes(w: &World, makers: &[&str], tail: impl FnOnce(&mut Bb, &[PatId]) ->
 /// A literal 5 as the block's value.
 fn five(b: &mut Bb, _: &[PatId]) -> (ExprId, StdVec<(ExprId, u128)>) {
     let e = b.int(None);
-    (e, std::vec![(e, 5)])
+    (e, alloc::vec![(e, 5)])
 }
 
 /// The Reference, "Type coercions", "Unsized Coercions" (`Box<T>` to `Box<U>` through
@@ -758,7 +769,7 @@ fn drop_in_place_of_an_object_runs_its_glue() {
 /// What an edit rebuilds, as records: `main` (`let x = 5u64; let r: &dyn <obj> = &x; r.<method>()`)
 /// as LIR text, and `u64`'s table of `obj`: its key, bytes and relocation targets.
 struct Records {
-    main: std::string::String,
+    main: alloc::string::String,
     /// `main`'s record key, made before its build.
     main_key: crate::vtable::RecordKey,
     key: crate::vtable::VtableKey,
@@ -784,12 +795,21 @@ fn records(w: &World, obj: ItemKey, method: &str) -> Records {
     let main = build(w, &b, w.main, root, &[(lit, 5)], &mut ground);
     let main_key = record_key_of(w, &b, w.main, root, &[(lit, 5)], &mut ground);
     let gu64 = ground_of(&w.fx, &mut ground, w.u64_);
-    let facts = w.object_trait(obj).expect("the trait's facts");
+    let Some(facts) = w.object_trait(obj) else { panic!("the trait's facts") };
     let alloc = blaze_own::testing::heap().alloc();
-    let key = crate::vtable::vtable_key(gu64, obj, &[], facts.shape, &mut ground, alloc).expect("the key");
+    let key = match crate::vtable::vtable_key(gu64, obj, &[], facts.shape, &mut ground, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("the key: {err:?}"),
+    };
     let adts = FxAdts { w, lits: &[] };
-    let shape = crate::vtable::Shape::of(obj, |t| w.object_trait(t), alloc).expect("the shape");
-    let table = crate::vtable::Vtable::build(&shape, gu64, &[], 8, 8, None, None, &mut ground, &adts, alloc, Global).expect("the table");
+    let shape = match crate::vtable::Shape::of(obj, |t| w.object_trait(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("the shape: {err:?}"),
+    };
+    let table = match crate::vtable::Vtable::build(&shape, gu64, &[], 8, 8, None, None, &mut ground, &adts, alloc, Global) {
+        Ok(value) => value,
+        Err(err) => panic!("the table: {err:?}"),
+    };
     Records { main: blaze_lir::print(main.func.view()), main_key, key, bytes: table.bytes.to_vec(), relocs: table.relocs.to_vec() }
 }
 
@@ -802,9 +822,18 @@ fn record_key_of(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprI
         panic!("the check of {owner:?}");
     };
     let code = ContentId::of("objects test code", &owner.0.to_le_bytes());
-    let instance = crate::instance_key(code, blaze_typeck::List::EMPTY, ground.view(), Alloc::global()).expect("an instance key");
+    let instance = match crate::instance_key(code, blaze_typeck::List::EMPTY, ground.view(), Alloc::global()) {
+        Ok(value) => value,
+        Err(err) => panic!("an instance key: {err:?}"),
+    };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    let reads = crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }, Global).expect("the object reads");
+    let reads = with alloc = Alloc::global() {
+        let reads = match crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }) {
+            Ok(reads) => reads,
+            Err(err) => panic!("the object reads: {err:?}"),
+        };
+        crate::guarded::scratch(reads, alloc)
+    };
     crate::vtable::record_key(instance, &reads)
 }
 
@@ -818,7 +847,7 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
     let calls = |w: &World| [records(w, w.tr, "m").main_key, records(w, w.sub, "m").main_key, records(w, w.sub, "n").main_key];
     let callee = |w: &World| {
         let mut ground = PortableTys::new_in(Alloc::global());
-        let &(_, _, f, _) = w.impls.first().expect("`impl Tr for u64`");
+        let Some(&(_, _, f, _)) = w.impls.first() else { panic!("`impl Tr for u64`") };
         let mut b = Bb::new();
         b.param("self");
         let e = b.int(None);
@@ -830,7 +859,7 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
     let (tr, e) = (w.tr, w.boxes.get);
     let edit = |at_end: bool| {
         let mut w = world();
-        let methods = &mut w.traits.iter_mut().find(|(k, _, _)| *k == tr).expect("Tr").2;
+        let Some((_, _, methods)) = w.traits.iter_mut().find(|(k, _, _)| *k == tr) else { panic!("Tr") };
         let new = ObjectMethod { item: e, dispatch: MethodDispatch::Direct };
         if at_end { methods.push(new) } else { methods.insert(0, new) }
         w
@@ -849,9 +878,9 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
 }
 
 /// `fn m(&self) -> u64 { <v> }` for `u64`, as LIR text.
-fn impl_text(w: &World, v: u128) -> std::string::String {
+fn impl_text(w: &World, v: u128) -> alloc::string::String {
     let mut ground = PortableTys::new_in(Alloc::global());
-    let &(_, _, f, _) = w.impls.first().expect("`impl Tr for u64`");
+    let Some(&(_, _, f, _)) = w.impls.first() else { panic!("`impl Tr for u64`") };
     let mut b = Bb::new();
     b.param("self");
     let e = b.int(None);
@@ -886,7 +915,7 @@ fn a_trait_method_added_rebuilds_tables_and_only_callers_of_moved_slots() {
     let base = [records(&w, w.tr, "m"), records(&w, w.sub, "m"), records(&w, w.sub, "n")];
     let (tr, e) = (w.tr, w.boxes.get);
     let edit = |w: &mut World, at_end: bool| {
-        let methods = &mut w.traits.iter_mut().find(|(k, _, _)| *k == tr).expect("Tr").2;
+        let Some((_, _, methods)) = w.traits.iter_mut().find(|(k, _, _)| *k == tr) else { panic!("Tr") };
         let new = ObjectMethod { item: e, dispatch: MethodDispatch::Direct };
         if at_end { methods.push(new) } else { methods.insert(0, new) }
     };
@@ -925,7 +954,8 @@ fn a_slotless_method_on_an_object_is_refused_not_called_directly() {
         let mut w = world();
         let tr = w.tr;
         let obj = if obj == "tr" { w.tr } else { w.sub };
-        for m in w.traits.iter_mut().find(|(k, _, _)| *k == tr).expect("Tr").2.iter_mut() {
+        let Some((_, _, methods)) = w.traits.iter_mut().find(|(k, _, _)| *k == tr) else { panic!("Tr") };
+        for m in methods.iter_mut() {
             m.dispatch = MethodDispatch::None;
         }
         let mut b = Bb::new();
@@ -949,7 +979,7 @@ fn a_slotless_method_on_an_object_is_refused_not_called_directly() {
             other => panic!("the check of `main` did not finish: {:?}", other.err()),
         };
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-        let sig = w.fx.sig_of(w.main).expect("main's signature");
+        let Some(sig) = w.fx.sig_of(w.main) else { panic!("main's signature") };
         let mut ground = PortableTys::new_in(Alloc::global());
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
         match crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w: &w, lits: &lits }, Global) {

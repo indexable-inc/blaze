@@ -1,0 +1,85 @@
+{
+  "crate": "blaze-script",
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 3971,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P0",
+      "summary": "Prevent PID-reuse process-group signaling on timeout and prevent destructive cleanup of unrelated/overlapping directories",
+      "mechanism": "Preserved ownership of the unreaped process-group leader through group termination before reaping (child.rs, engine.rs); validated cleanup paths, used exclusive private temp directory creation, and preserved retained source stores in place (engine.rs, ratchet.rs).",
+      "files": [
+        "crates/blaze-script/src/child.rs",
+        "crates/blaze-script/src/engine.rs",
+        "crates/blaze-script/src/ratchet.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Fix inherited pipe hangs, Darwin rusage layout, diagnostic/error retention, bounded JSON/report I/O, recursive pyfmt/pyjson/pypath cliffs, archive/hunk validation, and regex compiler loops",
+      "mechanism": "Consolidated deadline-aware output capture preserving queued diagnostics and read errors (lib.rs, engine.rs); fixed EINTR waits, Darwin rusage layout, deadline overflow, env validation, and linked-log truncation (child.rs); fixed lossy paths/git output, daemon error checks, work-index overflow, and unbounded JSON/saturated report counters (engine.rs, lib.rs, input.rs, report.rs); eliminated recursive pyfmt/pyjson serialization and exponential wildcard backtracking plus non-UTF-8 globbing breaks (pyfmt.rs, pyjson.rs, pypath.rs); hardened ratchet archive traversal, PAX arithmetic, and old/new hunk range validation (ratchet.rs); fixed regex capture overflow, empty-repeat loops, and quadratic scans (regex.rs).",
+      "files": [
+        "crates/blaze-script/src/child.rs",
+        "crates/blaze-script/src/engine.rs",
+        "crates/blaze-script/src/input.rs",
+        "crates/blaze-script/src/lib.rs",
+        "crates/blaze-script/src/pyfmt.rs",
+        "crates/blaze-script/src/pyjson.rs",
+        "crates/blaze-script/src/pypath.rs",
+        "crates/blaze-script/src/ratchet.rs",
+        "crates/blaze-script/src/regex.rs",
+        "crates/blaze-script/src/regex/tests.rs",
+        "crates/blaze-script/src/report.rs"
+      ]
+    },
+    {
+      "pr": 3955,
+      "lane": "H83",
+      "severity": "P1",
+      "summary": "Close remaining pipe-error backpressure loss, untimed run() error conflation, and surviving-leader timeout reap hang",
+      "mechanism": "Routed untimed run() through capture with GroupMode::Inherited so start/read/wait errors remain distinct without breaking terminal Ctrl-C/SIGTTIN process groups (lib.rs, engine.rs); recorded pipe read failures out-of-band in PipeFailure so bounded channel backpressure cannot hide errors at timeout (engine.rs); signaled the owned child leader directly after process-group signaling before reaping so a leader that switched groups cannot hang wait (child.rs).",
+      "files": [
+        "crates/blaze-script/src/child.rs",
+        "crates/blaze-script/src/engine.rs",
+        "crates/blaze-script/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3971,
+      "lane": "H122",
+      "severity": "P2",
+      "summary": "Decompose engine.rs and ratchet.rs into cohesive submodules and document SAFETY invariants on all unsafe FFI sites",
+      "mechanism": "Split engine.rs (1,852 lines) into engine.rs plus engine/{process,storage,status,tests}.rs while keeping STATUS_FORMAT in engine.rs for scripts/layouts.txt alignment; split ratchet.rs (1,868 lines) into ratchet/{mod,workspace,archive,diff,tests}.rs; preserved 100% of public and pub(crate) APIs; added concise // SAFETY: comments to all unsafe calls and extern blocks in child.rs, engine/storage.rs, lib.rs, and report.rs.",
+      "files": [
+        "crates/blaze-script/src/child.rs",
+        "crates/blaze-script/src/engine.rs",
+        "crates/blaze-script/src/engine/process.rs",
+        "crates/blaze-script/src/engine/status.rs",
+        "crates/blaze-script/src/engine/storage.rs",
+        "crates/blaze-script/src/engine/tests.rs",
+        "crates/blaze-script/src/lib.rs",
+        "crates/blaze-script/src/ratchet/mod.rs",
+        "crates/blaze-script/src/ratchet/workspace.rs",
+        "crates/blaze-script/src/ratchet/archive.rs",
+        "crates/blaze-script/src/ratchet/diff.rs",
+        "crates/blaze-script/src/ratchet/tests.rs",
+        "crates/blaze-script/src/report.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live scripting runtime crate consumed by scripts, scripts-release, and tools/astlog; engine.rs and ratchet.rs decomposed into cohesive submodules in H122 (#3971)."
+  },
+  "conclusions": [
+    "All source files audited and cleared of in-crate P0/P1 defects; Stage-0 let-chains, #[allow(...)], and finite-enum wildcards removed (#3914, #3955, #3971).",
+    "Finite-deadline capture bounds pipe draining; detached descendants inheriting stdout/stderr FDs in untimed capture or retaining blocked reader threads remain a known OS-pipe tradeoff intentionally left unchanged to avoid invasive behavioral regressions.",
+    "All 8 unsafe FFI calls and 6 unsafe extern blocks carry // SAFETY: comments (#3971); pre-existing Unix-only API usage in child.rs, lib.rs, engine/process.rs, and engine/storage.rs remains Unix-targeted."
+  ]
+}

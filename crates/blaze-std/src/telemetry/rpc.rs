@@ -9,6 +9,8 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_cbor::{Decoder, Event, Limits, array, boolean, int, null, text, uint};
 use blaze_data::Int;
+use crate::int::{Cast, idx};
+use crate::safety::IntNarrowExt;
 use blaze_meter::{Bytes, Grouped, Ns};
 use blaze_own::{String, Vec, format_in};
 
@@ -237,7 +239,12 @@ impl<A: Allocator> PartialEq for RpcRequest<A> {
                 RpcRequest::Annotate { tag: t1, note: n1 },
                 RpcRequest::Annotate { tag: t2, note: n2 },
             ) => t1 == t2 && n1 == n2,
-            _ => false,
+            (
+                RpcRequest::Status | RpcRequest::SetProfiling { .. } | RpcRequest::Snapshot { .. }
+                | RpcRequest::ListSnapshots { .. } | RpcRequest::GetSnapshot { .. }
+                | RpcRequest::Analyze { .. } | RpcRequest::Annotate { .. },
+                _,
+            ) => false,
         }
     }
 }
@@ -265,7 +272,7 @@ impl<A: Allocator> PartialEq for SnapshotMeta<A> {
             && match (&self.top_advice, &other.top_advice) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
-                _ => false,
+                (Some(_), None) | (None, Some(_)) => false,
             }
     }
 }
@@ -329,7 +336,12 @@ impl<A: Allocator> PartialEq for RpcResponse<A> {
                 RpcResponse::Error { code: c1, message: m1 },
                 RpcResponse::Error { code: c2, message: m2 },
             ) => c1 == c2 && m1 == m2,
-            _ => false,
+            (
+                RpcResponse::Status(_) | RpcResponse::ProfilingSet { .. } | RpcResponse::Snapshot(_)
+                | RpcResponse::Snapshots(_) | RpcResponse::Analysis { .. }
+                | RpcResponse::Annotated { .. } | RpcResponse::Error { .. },
+                _,
+            ) => false,
         }
     }
 }
@@ -361,7 +373,7 @@ pub fn decode_frame_prefix(buf: &[u8]) -> Result<(&[u8], &[u8]), RpcError> {
     if buf.len() < 4 {
         return Err(RpcError::TruncatedHeader);
     }
-    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let len = idx(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
     if len == 0 {
         return Err(RpcError::EmptyFrame);
     }
@@ -422,11 +434,11 @@ fn write_custom_metric<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, m: &Cus
 
 fn write_custom_snapshot<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, snap: &CustomSnapshot<A>) {
     array(out, 5);
-    array(out, snap.metrics.len() as u64);
+    array(out, Cast::<usize, u64>::widen(snap.metrics.len()));
     for metric in snap.metrics.iter() {
         write_custom_metric(out, metric);
     }
-    array(out, snap.marks.len() as u64);
+    array(out, Cast::<usize, u64>::widen(snap.marks.len()));
     for mark in snap.marks.iter() {
         array(out, 3);
         uint(out, mark.at_ns);
@@ -444,7 +456,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
     uint(out, summary.cpu_ns);
     uint(out, u64::from(summary.workers));
 
-    array(out, summary.top_spans.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.top_spans.len()));
     for s in summary.top_spans.iter() {
         array(out, 4);
         text(out, s.path.as_str());
@@ -453,7 +465,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
         uint(out, s.wall_most_ns);
     }
 
-    array(out, summary.top_waits.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.top_waits.len()));
     for w in summary.top_waits.iter() {
         array(out, 6);
         text(out, w.name.as_str());
@@ -464,7 +476,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
         uint(out, w.max_ns);
     }
 
-    array(out, summary.effects.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.effects.len()));
     for e in summary.effects.iter() {
         array(out, 6);
         text(out, e.kind.as_str());
@@ -475,7 +487,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
         uint(out, e.max_ns);
     }
 
-    array(out, summary.top_sites.len() as u64);
+    array(out, Cast::<usize, u64>::widen(summary.top_sites.len()));
     for s in summary.top_sites.iter() {
         array(out, 3);
         text(out, s.site.as_str());
@@ -488,7 +500,7 @@ fn write_profile_summary<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, summa
 }
 
 fn write_advice_list<A: Allocator, B: Allocator>(out: &mut Vec<u8, B>, items: &[Advice<A>]) {
-    array(out, items.len() as u64);
+    array(out, Cast::<usize, u64>::widen(items.len()));
     for item in items {
         array(out, 6);
         uint(out, item.severity.code());
@@ -617,7 +629,7 @@ pub fn encode_response_in<A: Allocator, B: Allocator>(resp: &RpcResponse<A>, all
             array(&mut out, 3);
             uint(&mut out, RPC_VERSION);
             uint(&mut out, 3);
-            array(&mut out, items.len() as u64);
+            array(&mut out, Cast::<usize, u64>::widen(items.len()));
             for item in items.iter() {
                 array(&mut out, 6);
                 uint(&mut out, item.id);
@@ -688,55 +700,76 @@ impl<'a, A: Allocator> CborDec<'a, A> {
     }
 
     fn start_array_exact(&mut self, expected: usize, what: &'static str) -> Result<(), RpcError> {
-        match self.next_event()? {
-            Event::StartList { len } if len == expected => Ok(()),
-            _ => Err(RpcError::InvalidValue { what }),
+        let Event::StartList { len } = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len != expected {
+            return Err(RpcError::InvalidValue { what });
         }
+        Ok(())
     }
 
     fn start_array_bounded(&mut self, max: usize, what: &'static str) -> Result<usize, RpcError> {
-        match self.next_event()? {
-            Event::StartList { len } if len <= max => Ok(len),
-            _ => Err(RpcError::InvalidValue { what }),
+        let Event::StartList { len } = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len > max {
+            return Err(RpcError::InvalidValue { what });
         }
+        Ok(len)
     }
 
     fn opt_array_exact(&mut self, expected: usize, what: &'static str) -> Result<bool, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(false),
-            Event::StartList { len } if len == expected => Ok(true),
-            _ => Err(RpcError::InvalidValue { what }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(false);
         }
+        let Event::StartList { len } = event else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len != expected {
+            return Err(RpcError::InvalidValue { what });
+        }
+        Ok(true)
     }
 
     fn opt_array_bounded(&mut self, max: usize, what: &'static str) -> Result<Option<usize>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::StartList { len } if len <= max => Ok(Some(len)),
-            _ => Err(RpcError::InvalidValue { what }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::StartList { len } = event else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len > max {
+            return Err(RpcError::InvalidValue { what });
+        }
+        Ok(Some(len))
     }
 
     fn end_array(&mut self) -> Result<(), RpcError> {
-        match self.next_event()? {
-            Event::EndList => Ok(()),
-            _ => Err(RpcError::InvalidValue { what: "array end" }),
-        }
+        let Event::EndList = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "array end" });
+        };
+        Ok(())
     }
 
     fn u64(&mut self) -> Result<u64, RpcError> {
-        match self.next_event()? {
-            Event::Int(n) => n.as_u64().ok_or(RpcError::InvalidValue { what: "u64" }),
-            _ => Err(RpcError::InvalidValue { what: "u64" }),
-        }
+        let Event::Int(n) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "u64" });
+        };
+        n.as_u64().ok_or(RpcError::InvalidValue { what: "u64" })
     }
 
     fn opt_u64(&mut self) -> Result<Option<u64>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::Int(n) => n.as_u64().map(Some).ok_or(RpcError::InvalidValue { what: "optional u64" }),
-            _ => Err(RpcError::InvalidValue { what: "optional u64" }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::Int(n) = event else {
+            return Err(RpcError::InvalidValue { what: "optional u64" });
+        };
+        n.as_u64().map(Some).ok_or(RpcError::InvalidValue { what: "optional u64" })
     }
 
     fn u32(&mut self) -> Result<u32, RpcError> {
@@ -748,32 +781,38 @@ impl<'a, A: Allocator> CborDec<'a, A> {
     }
 
     fn i64(&mut self) -> Result<i64, RpcError> {
-        match self.next_event()? {
-            Event::Int(n) => n.as_i64().ok_or(RpcError::InvalidValue { what: "i64" }),
-            _ => Err(RpcError::InvalidValue { what: "i64" }),
-        }
+        let Event::Int(n) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "i64" });
+        };
+        n.as_i64().ok_or(RpcError::InvalidValue { what: "i64" })
     }
 
     fn bool(&mut self) -> Result<bool, RpcError> {
-        match self.next_event()? {
-            Event::Bool(b) => Ok(b),
-            _ => Err(RpcError::InvalidValue { what: "bool" }),
-        }
+        let Event::Bool(b) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "bool" });
+        };
+        Ok(b)
     }
 
     fn opt_bool(&mut self) -> Result<Option<bool>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::Bool(b) => Ok(Some(b)),
-            _ => Err(RpcError::InvalidValue { what: "optional bool" }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::Bool(b) = event else {
+            return Err(RpcError::InvalidValue { what: "optional bool" });
+        };
+        Ok(Some(b))
     }
 
     fn string_in<B: Allocator>(&mut self, max: usize, what: &'static str, alloc: B) -> Result<String<B>, RpcError> {
-        match self.next_event()? {
-            Event::Text(s) if s.len() <= max => Ok(String::from_str_in(s, alloc)),
-            _ => Err(RpcError::InvalidValue { what }),
+        let Event::Text(s) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if s.len() > max {
+            return Err(RpcError::InvalidValue { what });
         }
+        Ok(String::from_str_in(s, alloc))
     }
 
     fn opt_string_in<B: Allocator>(
@@ -782,11 +821,17 @@ impl<'a, A: Allocator> CborDec<'a, A> {
         what: &'static str,
         alloc: B,
     ) -> Result<Option<String<B>>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::Text(s) if s.len() <= max => Ok(Some(String::from_str_in(s, alloc))),
-            _ => Err(RpcError::InvalidValue { what }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::Text(s) = event else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if s.len() > max {
+            return Err(RpcError::InvalidValue { what });
+        }
+        Ok(Some(String::from_str_in(s, alloc)))
     }
 }
 
@@ -841,10 +886,10 @@ fn read_opt_dist<A: Allocator>(d: &mut CborDec<'_, A>) -> Result<Option<Dist>, R
         let idx = d.u64()?;
         let count = d.u64()?;
         d.end_array()?;
-        if idx >= BUCKETS as u64 {
+        if idx >= Cast::<usize, u64>::widen(BUCKETS) {
             return Err(RpcError::InvalidValue { what: "Dist bucket index" });
         }
-        buckets[idx as usize] = count;
+        buckets[Cast::<u64, usize>::truncate(idx)] = count;
     }
     d.end_array()?;
     Ok(Some(Dist::from_buckets(buckets)))
@@ -1315,7 +1360,7 @@ fn write_json_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
             '\n' => out.write_str("\\n")?,
             '\r' => out.write_str("\\r")?,
             '\t' => out.write_str("\\t")?,
-            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c if u32::from(c) < 0x20 => write!(out, "\\u{:04x}", u32::from(c))?,
             c => out.write_char(c)?,
         }
     }
@@ -1571,8 +1616,8 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                 level: self.control.level(),
                 sampler_enabled: self.control.sampler_enabled(),
                 generation: self.control.generation(),
-                custom_metrics: self.recorder.metric_count() as u32,
-                snapshots_kept: self.history.len() as u32,
+                custom_metrics: self.recorder.metric_count().trunc_u32(),
+                snapshots_kept: self.history.len().trunc_u32(),
             }),
             RpcRequest::SetProfiling { enabled, level, sampler } => {
                 let generation = self.control.set(enabled, level, sampler);
@@ -1608,7 +1653,7 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                 RpcResponse::Snapshot(snap)
             }
             RpcRequest::ListSnapshots { limit } => {
-                let cap = (limit as usize).min(self.history.len());
+                let cap = idx(limit).min(self.history.len());
                 let mut items = Vec::with_capacity_in(cap, self.alloc);
                 if cap > 0 {
                     let split = if self.history.len() < MAX_HISTORY { 0 } else { self.history_head };
@@ -1649,7 +1694,7 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                         let advice = analyze_in(&latest.summary, self.alloc);
                         RpcResponse::Analysis { snapshot_id: latest.id, advice }
                     }
-                    _ => {
+                    (Some(_), _) | (None, None) => {
                         let summary = self.build_summary(uptime_ns, report);
                         let advice = analyze_in(&summary, self.alloc);
                         RpcResponse::Analysis { snapshot_id: 0, advice }
@@ -1824,7 +1869,7 @@ mod tests {
         assert_eq!(decode_frame_prefix(&[0, 0, 0, 0]), Err(RpcError::EmptyFrame));
 
         // Oversized frame refused.
-        let too_big = ((MAX_RPC_FRAME_BYTES as u32) + 1).to_be_bytes();
+        let too_big = (u32::try_from(MAX_RPC_FRAME_BYTES).unwrap() + 1).to_be_bytes();
         assert_eq!(
             decode_frame_prefix(&too_big),
             Err(RpcError::FrameTooLarge { len: MAX_RPC_FRAME_BYTES + 1, max: MAX_RPC_FRAME_BYTES })

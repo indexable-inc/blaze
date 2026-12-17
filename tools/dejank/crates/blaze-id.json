@@ -1,0 +1,53 @@
+{
+  "crate": "blaze-id",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Declare the unsafe boundary for Portable and the transparent ItemKey slice view.",
+      "files": [
+        "crates/blaze-id/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P3",
+      "summary": "Correct documented item-hash width in lib.rs from 247 to 191 bits",
+      "mechanism": "Aligned item-hash bit-width documentation with the actual 191-bit layout.",
+      "files": [
+        "crates/blaze-id/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Remove unordered map iteration from Carried Debug output",
+      "mechanism": "Updated Carried Debug formatting in carried.rs to emit deterministic entry count instead of iterating an unordered map.",
+      "files": [
+        "crates/blaze-id/src/carried.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Core foundational ID crate with 60+ workspace consumers; distinct responsibility from blaze-ids."
+  },
+  "conclusions": [
+    "H442 Static review found no callers of the removed Carried::with_capacity_in. The fallible constructor matches blaze_hash::Map::try_new.",
+    "Full audit of lib.rs and carried.rs found zero P0/P1 defects: full-key equality uses all 32 bytes, ItemKey::slice_of has sound transparent layout/alignment, and Display does not truncate stored identity (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production blaze_own::Vec or `as` casts. blaze-own is a dev dependency only.",
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 static audit found no legacy vectors. Carried::try_with_capacity_in now returns allocation failures. Carried::insert still uses infallible Map growth because tests/identity.rs requires Option and lies outside writable src.",
+    "H523 LLM-first whole-port: unwrap/expect 2->0; zero glob imports/macros/casts/allows/finite-enum wildcards. Static review only; no builds or tests run."
+  ]
+}

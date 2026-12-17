@@ -111,7 +111,8 @@ impl<'a> Requirements<'a> {
     /// Files closure `closure`'s requirement `r` (each once, the columns kept sorted).
     pub fn add(&mut self, closure: tc::ExprId, r: Requirement) {
         let (lo, hi) = run_of(&self.closures, closure);
-        let at = match self.needs[lo..hi].binary_search(&r) {
+        let Some(run) = self.needs.as_slice().get(lo..hi) else { return };
+        let at = match run.binary_search(&r) {
             Ok(_) => return,
             Err(i) => lo + i,
         };
@@ -124,7 +125,7 @@ impl<'a> Requirements<'a> {
     /// Closure `closure`'s requirements, in order.
     pub fn of(&self, closure: tc::ExprId) -> &[Requirement] {
         let (lo, hi) = run_of(&self.closures, closure);
-        &self.needs[lo..hi]
+        self.needs.as_slice().get(lo..hi).unwrap_or(&[])
     }
 }
 
@@ -145,12 +146,12 @@ pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> Cova
     // overlapping ranges.  The owner must still be lowered after every body it contains, so
     // order by strict containment depth first and use length only as the stable tie-breaker.
     let mut out = guard(Vec::new(), alloc);
-    for (i, x) in view.exprs.iter().enumerate() {
-        let e = tc::ExprId(i as u32);
+    for (i, x) in (0u32..=u32::MAX).zip(view.exprs.iter()) {
+        let e = tc::ExprId(i);
         if matches!(x, tc::Expr::Closure { .. })
             || (matches!(x, tc::Expr::AsyncBlock { .. }) && FlowOf::AsyncBlock(e).is_nested(view))
         {
-            let range = view.expr_ranges.get(i).copied().unwrap_or_default();
+            let range = view.expr_ranges.get(e.ix()).copied().unwrap_or_default();
             with alloc = alloc {
                 out.0.push((range.start, range.end, range.end.saturating_sub(range.start), e));
             }
@@ -183,11 +184,13 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
     }
     rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.1));
     let mut ranks = 0;
-    for group in rows.chunk_by_mut(|a, b| a.1 == b.1) {
-        ranks += 1;
-        for row in group {
-            row.1 = ranks;
+    let mut previous_end = None;
+    for row in rows.iter_mut() {
+        if previous_end != Some(row.1) {
+            previous_end = Some(row.1);
+            ranks += 1;
         }
+        row.1 = ranks;
     }
 
     // Earlier starts (longest first for ties) can contain a row iff their end rank
@@ -195,18 +198,24 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
     // group so identical macro ranges never count each other as containers.
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let mut counts = guard(Vec::new(), alloc);
-    counts.0.resize(ranks as usize, 0u32);
-    for group in rows.chunk_by_mut(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let rank = group[0].1 as usize;
+    counts.0.resize(blaze_own::blaze_int::idx(ranks), 0u32);
+    let mut remaining = &mut *rows;
+    while let Some(&(start, end_rank, _, _)) = remaining.first() {
+        let len = remaining.iter().take_while(|row| (row.0, row.1) == (start, end_rank)).count();
+        let (group, rest) = remaining.split_at_mut(len);
+        remaining = rest;
+        let rank = blaze_own::blaze_int::idx(end_rank);
         let mut depth = 0;
         let mut i = rank;
         while i != 0 {
-            depth += counts.0[i - 1];
+            let Some(&count) = counts.0.as_slice().get(i - 1) else { return };
+            depth += count;
             i &= i - 1;
         }
+        let Ok(group_len) = u32::try_from(group.len()) else { return };
         i = rank;
-        while i <= counts.0.len() {
-            counts.0[i - 1] += group.len() as u32;
+        while let Some(count) = counts.0.as_mut_slice().get_mut(i - 1) {
+            *count += group_len;
             i += i & i.wrapping_neg();
         }
         for row in group {
@@ -334,6 +343,9 @@ impl Facts for NestedFacts<'_, '_> {
     fn is_future_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.is_future_trait(trait_)
     }
+    fn is_pin_adt(&self, adt: tc::ItemKey) -> bool {
+        self.facts.is_pin_adt(adt)
+    }
     fn is_into_future_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.is_into_future_trait(trait_)
     }
@@ -411,7 +423,7 @@ pub fn nested_range(view: &tc::BodyView<'_>, of: FlowOf) -> Option<(u32, u32)> {
     match of {
         FlowOf::Closure(e) | FlowOf::AsyncBlock(e) if of.is_nested(view) => view.expr_ranges.get(e.ix()).map(|r| (r.start, r.end)),
         FlowOf::ConstBlock(e) => view.expr_ranges.get(e.ix()).map(|r| (r.start, r.end)),
-        _ => None,
+        FlowOf::Owner | FlowOf::Closure(_) | FlowOf::AsyncBlock(_) => None,
     }
 }
 
@@ -423,13 +435,16 @@ pub fn next_nested(view: &tc::BodyView<'_>, at: FlowOf) -> Option<FlowOf> {
         FlowOf::Owner => 0,
         FlowOf::Closure(e) | FlowOf::AsyncBlock(e) | FlowOf::ConstBlock(e) => e.ix() + 1,
     };
-    for i in from..view.exprs.len() {
-        let e = tc::ExprId(i as u32);
-        match view.exprs[i] {
-            tc::Expr::Closure { .. } => return Some(FlowOf::Closure(e)),
-            tc::Expr::AsyncBlock { .. } => return Some(FlowOf::AsyncBlock(e)),
-            tc::Expr::ConstBlock { .. } => return Some(FlowOf::ConstBlock(e)),
-            _ => {}
+    for (i, expr) in view.exprs.iter().enumerate().skip(from) {
+        let e = tc::ExprId(u32::try_from(i).ok()?);
+        if matches!(expr, tc::Expr::Closure { .. }) {
+            return Some(FlowOf::Closure(e));
+        }
+        if matches!(expr, tc::Expr::AsyncBlock { .. }) {
+            return Some(FlowOf::AsyncBlock(e));
+        }
+        if matches!(expr, tc::Expr::ConstBlock { .. }) {
+            return Some(FlowOf::ConstBlock(e));
         }
     }
     None
@@ -446,8 +461,8 @@ pub fn flow_of<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(
     Flow<Alloc<'a>>,
-    impl core::ops::Deref<Target = [ParamOrigin]> + use<'a>,
-    Option<impl core::ops::DerefMut<Target = [(Origin, External)]> + use<'a>>,
+    blaze_own::Vec<ParamOrigin, Alloc<'a>>,
+    Option<blaze_own::Vec<(Origin, External), Alloc<'a>>>,
     Option<Refusal>,
 ), Refusal> {
     // With each flow, its placeholders for the body's type parameters (blaze-borrow
@@ -494,10 +509,8 @@ pub enum ClosureEnvUse {
 
 fn unwrap_parens(view: &tc::BodyView<'_>, mut cur: tc::ExprId) -> tc::ExprId {
     for _ in 0..16 {
-        match view.exprs.get(cur.ix()) {
-            Some(&tc::Expr::Paren(inner)) => cur = inner,
-            _ => break,
-        }
+        let Some(&tc::Expr::Paren(inner)) = view.exprs.get(cur.ix()) else { break };
+        cur = inner;
     }
     cur
 }
@@ -518,10 +531,8 @@ fn unadjusted_to_closure(view: &tc::BodyView<'_>, done: &tc::Checked<'_>, mut cu
         if cur == closure {
             return true;
         }
-        match view.exprs.get(cur.ix()) {
-            Some(&tc::Expr::Paren(inner)) => cur = inner,
-            _ => return false,
-        }
+        let Some(&tc::Expr::Paren(inner)) = view.exprs.get(cur.ix()) else { return false };
+        cur = inner;
     }
     false
 }
@@ -535,13 +546,19 @@ fn arg_contains_closure(view: &tc::BodyView<'_>, done: &tc::Checked<'_>, args: t
 
 fn peel_to_dyn(tys: tc::PTys<'_>, mut ty: tc::PTy, facts: &ReadBy<'_, '_>) -> Option<tc::PTy> {
     for _ in 0..8 {
+        use tc::PNode as N;
         match tys.node(ty).ok()? {
             tc::PNode::Dynamic(_) => return Some(ty),
             tc::PNode::Ref(_, inner) | tc::PNode::Ptr(_, inner) => ty = inner,
             tc::PNode::Adt(k, args) if facts.adt(k).is_some_and(|a| a.is_box) => {
                 ty = *tys.list(args).ok()?.first()?;
             }
-            _ => return None,
+            N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+            | N::Tuple(_) | N::Record(..) | N::Union(_) | N::OutRef(_) | N::Array(..) | N::Slice(_)
+            | N::Pat(..) | N::Adt(..) | N::FnDef(..) | N::FnPtr(..) | N::Closure { .. } | N::Future(..)
+            | N::Coroutine { .. } | N::Param(_) | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
+            | N::ConstValue { .. } | N::ConstParam(_) | N::ExTrait(..) | N::ExProj { .. } | N::ExAuto(_)
+            | N::Foreign(_) => return None,
         }
     }
     None
@@ -567,24 +584,22 @@ pub fn classify_closure_env_use<'a>(
     let Some(&sig_from) = done.closures.column::<4>().get(row) else {
         return ClosureEnvUse::Unknown;
     };
-    let is_fn_or_mut = |tr: tc::ItemKey| Some(tr) == langs.fn_traits[0] || Some(tr) == langs.fn_traits[1];
-    let is_fn_once = |tr: tc::ItemKey| Some(tr) == langs.fn_traits[2];
+    let [fn_, fn_mut, fn_once] = langs.fn_traits;
+    let is_fn_or_mut = |tr: tc::ItemKey| Some(tr) == fn_ || Some(tr) == fn_mut;
+    let is_fn_once = |tr: tc::ItemKey| Some(tr) == fn_once;
     let check_call_fn_once_only = |expr: tc::ExprId, clause_nth: u32, expect_fn_once: bool| -> ClosureEnvUse {
-        let call_expr = match view.exprs.get(expr.ix()) {
+        let direct = matches!(view.exprs.get(expr.ix()),
             Some(tc::Expr::MethodCall { args, .. } | tc::Expr::Call { args, .. })
-                if arg_contains_closure(view, done, *args, closure) =>
-            {
-                Some(expr)
-            }
-            _ => view.exprs.iter().enumerate().find_map(|(ix, x)| match *x {
-                tc::Expr::Call { callee, args }
-                    if unwrap_parens(view, callee) == expr && arg_contains_closure(view, done, args, closure) =>
-                {
-                    u32::try_from(ix).ok().map(tc::ExprId)
+                if arg_contains_closure(view, done, *args, closure));
+        let call_expr = direct.then_some(expr).or_else(|| {
+            view.exprs.iter().enumerate().find_map(|(ix, x)| {
+                let tc::Expr::Call { callee, args } = *x else { return None };
+                if unwrap_parens(view, callee) != expr || !arg_contains_closure(view, done, args, closure) {
+                    return None;
                 }
-                _ => None,
-            }),
-        };
+                u32::try_from(ix).ok().map(tc::ExprId)
+            })
+        });
         let Some(call_expr) = call_expr else {
             return ClosureEnvUse::Unknown;
         };
@@ -600,9 +615,9 @@ pub fn classify_closure_env_use<'a>(
                 .column::<0>()
                 .iter()
                 .position(|&x| x == e)
-                .and_then(|pos| match done.expr_defs.column::<1>().get(pos).copied() {
-                    Some(tc::Def::Fn(k)) => Some(k),
-                    _ => None,
+                .and_then(|pos| {
+                    let tc::Def::Fn(k) = *done.expr_defs.column::<1>().get(pos)? else { return None };
+                    Some(k)
                 })
         };
         let Some(callee_key) = callee_of(expr).or_else(|| callee_of(call_expr)).or_else(|| def_fn_of(expr)) else {
@@ -615,7 +630,7 @@ pub fn classify_closure_env_use<'a>(
         let Ok(cidx) = usize::try_from(clause_nth) else {
             return ClosureEnvUse::Unknown;
         };
-        let Some(&tc::PClause::Trait { trait_, args }) = preds.clauses.get(cidx) else {
+        let Some(&tc::PClause::Trait { trait_, args }) = preds.clauses.as_slice().get(cidx) else {
             return ClosureEnvUse::Unknown;
         };
         if expect_fn_once {
@@ -683,11 +698,11 @@ pub fn classify_closure_env_use<'a>(
                     return ClosureEnvUse::Unknown;
                 };
                 for sc in def.supertraits.iter() {
-                    if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc
-                        && tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(tys.node(f), Ok(tc::PNode::Param(0))))
-                    {
-                        with alloc = alloc {
-                            stack.0.push(sup);
+                    if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc {
+                        if tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(tys.node(f), Ok(tc::PNode::Param(0)))) {
+                            with alloc = alloc {
+                                stack.0.push(sup);
+                            }
                         }
                     }
                 }
@@ -706,89 +721,87 @@ pub fn classify_closure_env_use<'a>(
             } else {
                 done.expr_ty.get(cur.ix()).copied()
             };
-            if let Some(ty) = adj_ty
-                && let Some(dyn_ty) = peel_to_dyn(tys, ty, facts)
-                && let Ok(tc::PNode::Dynamic(preds_list)) = tys.node(dyn_ty)
-                && let Ok(preds) = tys.list(preds_list)
-            {
-                let mut visited = guard(Vec::new(), alloc);
-                let mut stack = guard(Vec::new(), alloc);
-                let mut saw_fn_once = false;
-                let store_tys = store.tys.view();
-                for &p in preds {
-                    if let Ok(tc::PNode::ExTrait(tr, _)) = tys.node(p) {
-                        if is_fn_or_mut(tr) {
-                            return ClosureEnvUse::FnOrFnMut;
-                        }
-                        if is_fn_once(tr) {
-                            saw_fn_once = true;
-                            continue;
-                        }
-                        if !allow_supertraits {
-                            continue;
-                        }
-                        visited.0.clear();
-                        stack.0.clear();
-                        with alloc = alloc {
-                            stack.0.push(tr);
-                        }
-                        while let Some(t) = stack.0.pop() {
-                            if is_fn_or_mut(t) {
-                                return ClosureEnvUse::FnOrFnMut;
-                            }
-                            if is_fn_once(t) {
-                                saw_fn_once = true;
-                                continue;
-                            }
-                            if facts.trait_relates_nothing(t) || facts.is_auto_trait(t) || visited.0.contains(&t) {
-                                continue;
-                            }
-                            if visited.0.len() >= 64 {
-                                return ClosureEnvUse::Unknown;
-                            }
-                            with alloc = alloc {
-                                visited.0.push(t);
-                            }
-                            let Some(def) = store.trait_defs.probe(t).loaded() else {
-                                return ClosureEnvUse::Unknown;
-                            };
-                            for sc in def.supertraits.iter() {
-                                if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc
-                                    && store_tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(store_tys.node(f), Ok(tc::PNode::Param(0))))
-                                {
+            if let Some(ty) = adj_ty {
+                if let Some(dyn_ty) = peel_to_dyn(tys, ty, facts) {
+                    if let Ok(tc::PNode::Dynamic(preds_list)) = tys.node(dyn_ty) {
+                        if let Ok(preds) = tys.list(preds_list) {
+                            let mut visited = guard(Vec::new(), alloc);
+                            let mut stack = guard(Vec::new(), alloc);
+                            let mut saw_fn_once = false;
+                            let store_tys = store.tys.view();
+                            for &p in preds {
+                                if let Ok(tc::PNode::ExTrait(tr, _)) = tys.node(p) {
+                                    if is_fn_or_mut(tr) {
+                                        return ClosureEnvUse::FnOrFnMut;
+                                    }
+                                    if is_fn_once(tr) {
+                                        saw_fn_once = true;
+                                        continue;
+                                    }
+                                    if !allow_supertraits {
+                                        continue;
+                                    }
+                                    visited.0.clear();
+                                    stack.0.clear();
                                     with alloc = alloc {
-                                        stack.0.push(sup);
+                                        stack.0.push(tr);
+                                    }
+                                    while let Some(t) = stack.0.pop() {
+                                        if is_fn_or_mut(t) {
+                                            return ClosureEnvUse::FnOrFnMut;
+                                        }
+                                        if is_fn_once(t) {
+                                            saw_fn_once = true;
+                                            continue;
+                                        }
+                                        if facts.trait_relates_nothing(t) || facts.is_auto_trait(t) || visited.0.contains(&t) {
+                                            continue;
+                                        }
+                                        if visited.0.len() >= 64 {
+                                            return ClosureEnvUse::Unknown;
+                                        }
+                                        with alloc = alloc {
+                                            visited.0.push(t);
+                                        }
+                                        let Some(def) = store.trait_defs.probe(t).loaded() else {
+                                            return ClosureEnvUse::Unknown;
+                                        };
+                                        for sc in def.supertraits.iter() {
+                                            if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc {
+                                                if store_tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(store_tys.node(f), Ok(tc::PNode::Param(0)))) {
+                                                    with alloc = alloc {
+                                                        stack.0.push(sup);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            if saw_fn_once && !behind_ref {
+                                return ClosureEnvUse::FnOnceOnly;
+                            }
+                            return ClosureEnvUse::Unknown;
                         }
                     }
                 }
-                if saw_fn_once && !behind_ref {
-                    return ClosureEnvUse::FnOnceOnly;
-                }
-                return ClosureEnvUse::Unknown;
             }
             let parent = view.exprs.iter().enumerate().find_map(|(ix, expr)| {
                 let pe = tc::ExprId(u32::try_from(ix).ok()?);
-                match *expr {
-                    tc::Expr::Paren(inner) | tc::Expr::Cast { operand: inner, .. } if inner == cur => Some((pe, false)),
-                    tc::Expr::Ref { operand: inner, .. } if inner == cur => Some((pe, true)),
-                    tc::Expr::Call { args, .. } => {
-                        let es = view.expr_lists.get(args.range())?;
-                        if es.len() == 1
-                            && es[0] == cur
-                            && let Some(&pty) = done.expr_ty.get(pe.ix())
-                            && let Ok(tc::PNode::Adt(k, _)) = tys.node(pty)
-                            && facts.adt(k).is_some_and(|a| a.is_box)
-                        {
-                            Some((pe, false))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
+                if matches!(*expr, tc::Expr::Paren(inner) | tc::Expr::Cast { operand: inner, .. } if inner == cur) {
+                    return Some((pe, false));
                 }
+                if matches!(*expr, tc::Expr::Ref { operand, .. } if operand == cur) {
+                    return Some((pe, true));
+                }
+                let tc::Expr::Call { args, .. } = *expr else { return None };
+                let es = view.expr_lists.get(args.range())?;
+                if es != [cur] {
+                    return None;
+                }
+                let &pty = done.expr_ty.get(pe.ix())?;
+                let Ok(tc::PNode::Adt(k, _)) = tys.node(pty) else { return None };
+                facts.adt(k).is_some_and(|a| a.is_box).then_some((pe, false))
             });
             let Some((pe, is_ref)) = parent else {
                 break;
@@ -807,14 +820,16 @@ pub fn classify_closure_env_use<'a>(
             let Ok(idx) = usize::try_from(nth) else {
                 return ClosureEnvUse::Unknown;
             };
-            match preds.clauses.get(idx) {
+            match preds.clauses.as_slice().get(idx) {
                 Some(&tc::PClause::Trait { trait_: st, .. }) if is_fn_or_mut(st) => ClosureEnvUse::FnOrFnMut,
                 Some(&tc::PClause::Trait { trait_: st, .. }) if is_fn_once(st) => match origin {
                     tc::SupertraitOrigin::Clause { expr, nth: root_nth } => check_call_fn_once_only(expr, root_nth, false),
                     tc::SupertraitOrigin::Object { .. } => check_object_use(true),
                     tc::SupertraitOrigin::Other => ClosureEnvUse::Unknown,
                 },
-                _ => ClosureEnvUse::Unknown,
+                Some(tc::PClause::Trait { .. } | tc::PClause::Projection { .. } | tc::PClause::Const { .. }
+                    | tc::PClause::TypeOutlives { .. } | tc::PClause::RegionOutlives { .. }
+                    | tc::PClause::ForFields { .. } | tc::PClause::RowLacks { .. }) | None => ClosureEnvUse::Unknown,
             }
         }
         tc::SigFrom::Object => check_object_use(false),
@@ -898,7 +913,8 @@ pub(crate) fn apply_closure_env<'a>(
         return false;
     }
     for &(idx, pos) in promotions.0.iter() {
-        externals[idx].1 = External::Capture(pos);
+        let Some(entry) = externals.get_mut(idx) else { return false };
+        entry.1 = External::Capture(pos);
     }
     with alloc = forbid_env_escape.get().1 {
         forbid_env_escape.extend_from_slice(&forbidden.0);
@@ -971,8 +987,7 @@ pub fn env_escapes_closure<'a>(
     with alloc = alloc {
         reached.0.push(from);
         let mut i = 0usize;
-        while i < reached.0.len() {
-            let cur = reached.0[i];
+        while let Some(&cur) = reached.0.as_slice().get(i) {
             i += 1;
             for &(a, b) in known {
                 if a == cur && !reached.0.contains(&b) {
@@ -999,146 +1014,179 @@ fn owner_need_of(ext: External) -> Option<Need> {
     }
 }
 
-/// Whether `start` reaches `target` in the directed `known` outlives graph (`a: b` as `a -> b`).
-fn reaches_in(known: &[(Origin, Origin)], start: Origin, target: Origin) -> bool using alloc: Alloc<'_> {
-    if start == target {
-        return true;
-    }
-    let mut visited = guard(Vec::new(), alloc);
-    visited.0.push(start);
-    let mut i = 0usize;
-    while i < visited.0.len() {
-        let cur = visited.0[i];
-        i += 1;
-        for &(a, b) in known {
-            if a == cur {
-                if b == target {
-                    return true;
-                }
-                if !visited.0.contains(&b) {
-                    visited.0.push(b);
-                }
-            }
-        }
-    }
-    false
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundDirection {
+    Upper,
+    Lower,
 }
 
-/// Computes the tightest (minimal) owner-side upper bound `U` of late-bound region `late` in
-/// `known` (`U: late`, i.e., `U ->* late`):
-///
-/// - Collects every non-`'static` owner-side origin `U` that reaches `late` in `known` (reverse
-///   BFS from `late` along `(a, b)` edges `b -> a`).
-/// - If none exists, `'static` is the unique non-local upper bound (`∀ 'a. R: 'a ⇔ R: 'static`):
-///   returns `Some(Need::Static)`.
-/// - Otherwise keeps only minimal candidates (no non-equivalent candidate `V` with `U ->* V`,
-///   meaning `V` is strictly smaller than `U`). If every minimal candidate belongs to one
-///   equivalence class (same `Need` or mutually reachable in `known`), returns its `Need`. If
-///   two incomparable minimal upper bounds exist, returns `None` (conservative).
-fn non_local_upper_bound(
+/// Orient the graph away from `late`: reverse `a: b` for upper bounds, follow it for lower
+/// bounds. In either orientation a candidate strictly dominates every candidate downstream
+/// outside its own SCC. Each pass touches each vertex and edge at most once.
+fn non_local_bound(
     externals: &[(Origin, External)],
     known: &[(Origin, Origin)],
     late: Origin,
+    direction: BoundDirection,
 ) -> Option<Need> using alloc: Alloc<'_> {
-    let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let mut reached = guard(Vec::new(), alloc);
-    reached.0.push(late);
-    let mut i = 0usize;
-    while i < reached.0.len() {
-        let cur = reached.0[i];
-        i += 1;
-        for &(a, b) in known {
-            if b == cur && !reached.0.contains(&a) {
-                reached.0.push(a);
-            }
-        }
+    #[derive(Clone, Copy, Default)]
+    struct Vertex {
+        outgoing: Option<usize>,
+        incoming: Option<usize>,
+        need: Option<Need>,
+        reached: bool,
+        visited: bool,
+        component: Option<usize>,
     }
-    let mut candidates = guard(Vec::new(), alloc);
-    for &orig in reached.0.iter() {
-        if let Some(ext) = end(orig)
-            && let Some(need) = owner_need_of(ext)
-            && need != Need::Static
-        {
-            candidates.0.push((orig, need));
-        }
+    struct Edge {
+        from: usize,
+        to: usize,
+        next_out: Option<usize>,
+        next_in: Option<usize>,
     }
-    if candidates.0.is_empty() {
-        return Some(Need::Static);
-    }
-    let mut minimal = guard(Vec::new(), alloc);
-    for &(u, u_need) in candidates.0.iter() {
-        let dominated = candidates.0.iter().any(|&(v, _)| with alloc = alloc {
-            v != u && reaches_in(known, u, v) && !reaches_in(known, v, u)
-        });
-        if !dominated {
-            minimal.0.push((u, u_need));
-        }
-    }
-    let &(first_orig, first_need) = minimal.0.first()?;
-    let unique = minimal.0.iter().all(|&(m_orig, m_need)| with alloc = alloc {
-        m_need == first_need
-            || (reaches_in(known, first_orig, m_orig) && reaches_in(known, m_orig, first_orig))
-    });
-    unique.then_some(first_need)
-}
 
-/// Computes the loosest (maximal) owner-side lower bound `L` of late-bound region `late` in
-/// `known` (`late: L`, i.e., `late ->* L`):
-///
-/// - Collects every owner-side origin `L` reachable from `late` in `known` (forward BFS).
-/// - If none exists, returns `None` (no owner-side proof can establish `late: into`; for an
-///   owner-side `into`, `escapes_closure` reports E0521).
-/// - If `Need::Static` is reachable (`late: 'static`), `'static` is maximal: returns `Some(Need::Static)`.
-/// - Otherwise keeps only maximal candidates (no non-equivalent candidate `V` with `V ->* l`,
-///   meaning `V` is strictly larger than `l`). Returns the unique maximal equivalence class's
-///   `Need`, or `None` if two incomparable maximal lower bounds exist.
-fn non_local_lower_bound(
-    externals: &[(Origin, External)],
-    known: &[(Origin, Origin)],
-    late: Origin,
-) -> Option<Need> using alloc: Alloc<'_> {
-    let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let mut reached = guard(Vec::new(), alloc);
-    reached.0.push(late);
-    let mut i = 0usize;
-    while i < reached.0.len() {
-        let cur = reached.0[i];
-        i += 1;
-        for &(a, b) in known {
-            if a == cur && !reached.0.contains(&b) {
-                reached.0.push(b);
-            }
+    // Intern only edge endpoints and the root. Prepending in reverse preserves the original
+    // edge order even for sparse origin numbers, parallel edges and cycles.
+    let mut ids = guard(blaze_hash::cap::OrderSet::new(), alloc);
+    let mut vertices = guard(Vec::new(), alloc);
+    let mut edges = guard(Vec::new(), alloc);
+    let root = ids.0.insert_full(late).0;
+    vertices.0.push(Vertex::default());
+    for &(a, b) in known.iter().rev() {
+        let (source, target) = match direction {
+            BoundDirection::Upper => (b, a),
+            BoundDirection::Lower => (a, b),
+        };
+        let from = ids.0.insert_full(source).0;
+        let to = ids.0.insert_full(target).0;
+        vertices.0.resize(ids.0.len(), Vertex::default());
+        let index = edges.0.len();
+        let next_out = vertices.0.as_mut_slice().get_mut(from)?.outgoing.replace(index);
+        let next_in = vertices.0.as_mut_slice().get_mut(to)?.incoming.replace(index);
+        edges.0.push(Edge { from, to, next_out, next_in });
+    }
+    // The first external for an origin wins, even when it is local.
+    for &(origin, external) in externals.iter().rev() {
+        if let Some(i) = ids.0.get_index_of(&origin) {
+            vertices.0.as_mut_slice().get_mut(i)?.need = owner_need_of(external);
         }
     }
+
+    // Keep candidates in BFS order for the final representative choice. Static wins outright
+    // for lower bounds, and is the upper bound only when no non-static owner is reachable.
+    let mut queue = guard(Vec::new(), alloc);
     let mut candidates = guard(Vec::new(), alloc);
-    for &orig in reached.0.iter() {
-        if let Some(ext) = end(orig)
-            && let Some(need) = owner_need_of(ext)
-        {
-            if need == Need::Static {
+    vertices.0.as_mut_slice().get_mut(root)?.reached = true;
+    queue.0.push(root);
+    let mut cursor = 0;
+    while let Some(&u) = queue.0.as_slice().get(cursor) {
+        let vertex = vertices.0.as_slice().get(u)?;
+        cursor += 1;
+        if let Some(need) = vertex.need {
+            if need != Need::Static {
+                candidates.0.push((u, need));
+            } else if direction == BoundDirection::Lower {
                 return Some(Need::Static);
             }
-            candidates.0.push((orig, need));
+        }
+        let mut next = vertex.outgoing;
+        while let Some(i) = next {
+            let edge = edges.0.as_slice().get(i)?;
+            next = edge.next_out;
+            let target = vertices.0.as_mut_slice().get_mut(edge.to)?;
+            if !target.reached {
+                target.reached = true;
+                queue.0.push(edge.to);
+            }
         }
     }
     if candidates.0.is_empty() {
-        return None;
+        return (direction == BoundDirection::Upper).then_some(Need::Static);
     }
-    let mut maximal = guard(Vec::new(), alloc);
-    for &(l, l_need) in candidates.0.iter() {
-        let dominated = candidates.0.iter().any(|&(v, _)| with alloc = alloc {
-            v != l && reaches_in(known, v, l) && !reaches_in(known, l, v)
-        });
-        if !dominated {
-            maximal.0.push((l, l_need));
+    if candidates.0.len() == 1 {
+        return Some(candidates.0.first()?.1);
+    }
+
+    // Iterative Kosaraju, restricted to the rooted subgraph. A frame remembers the next edge
+    // so returning from a child never restarts its parent's adjacency list.
+    let mut frames = guard(Vec::new(), alloc);
+    let mut finished = guard(Vec::new(), alloc);
+    let root_vertex = vertices.0.as_mut_slice().get_mut(root)?;
+    root_vertex.visited = true;
+    frames.0.push((root, root_vertex.outgoing));
+    while let Some((u, next)) = frames.0.pop() {
+        if let Some(i) = next {
+            let edge = edges.0.as_slice().get(i)?;
+            frames.0.push((u, edge.next_out));
+            let target = vertices.0.as_mut_slice().get_mut(edge.to)?;
+            if !target.visited {
+                target.visited = true;
+                frames.0.push((edge.to, target.outgoing));
+            }
+        } else {
+            finished.0.push(u);
         }
     }
-    let &(first_orig, first_need) = maximal.0.first()?;
-    let unique = maximal.0.iter().all(|&(m_orig, m_need)| with alloc = alloc {
-        m_need == first_need
-            || (reaches_in(known, first_orig, m_orig) && reaches_in(known, m_orig, first_orig))
-    });
-    unique.then_some(first_need)
+
+    // The transpose walk visits components in topological order. Every incoming edge from a
+    // different component already knows whether any candidate reaches it, including through
+    // arbitrarily many local regions. Edges inside the component never imply strict domination.
+    struct Component {
+        dominated: bool,
+        has_candidate: bool,
+    }
+    let mut components = guard(Vec::<Component>::new(), alloc);
+    queue.0.clear();
+    while let Some(start) = finished.0.pop() {
+        let start_vertex = vertices.0.as_mut_slice().get_mut(start)?;
+        if start_vertex.component.is_none() {
+            let id = components.0.len();
+            let mut component = Component { dominated: false, has_candidate: false };
+            start_vertex.component = Some(id);
+            queue.0.push(start);
+            while let Some(u) = queue.0.pop() {
+                let vertex = vertices.0.as_slice().get(u)?;
+                if let Some(need) = vertex.need {
+                    component.has_candidate |= need != Need::Static;
+                }
+                let mut next = vertex.incoming;
+                while let Some(i) = next {
+                    let edge = edges.0.as_slice().get(i)?;
+                    next = edge.next_in;
+                    let pred = vertices.0.as_mut_slice().get_mut(edge.from)?;
+                    if pred.reached {
+                        match pred.component {
+                            None => {
+                                pred.component = Some(id);
+                                queue.0.push(edge.from);
+                            }
+                            Some(other) if other != id => {
+                                let prior = components.0.as_slice().get(other)?;
+                                component.dominated |= prior.dominated || prior.has_candidate;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            components.0.push(component);
+        }
+    }
+
+    let mut first = None;
+    for &(u, need) in candidates.0.iter() {
+        let id = vertices.0.as_slice().get(u)?.component?;
+        if !components.0.as_slice().get(id)?.dominated {
+            if let Some((first_id, first_need)) = first {
+                if first_id != id && first_need != need {
+                    return None;
+                }
+            } else {
+                first = Some((id, need));
+            }
+        }
+    }
+    first.map(|(_, need)| need)
 }
 
 /// Maps a nested flow's unproven outlives constraint `from: into` to an owner-side
@@ -1164,20 +1212,28 @@ pub fn propagate_nested_requirement<'a>(
         return Some(direct);
     }
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let from_need = match end(from)? {
-        External::Late => with alloc = alloc { non_local_lower_bound(externals, known, from)? },
-        ext => owner_need_of(ext)?,
+    let from_ext = end(from)?;
+    let from_need = if let External::Late = from_ext {
+        with alloc = alloc { non_local_bound(externals, known, from, BoundDirection::Lower)? }
+    } else {
+        owner_need_of(from_ext)?
     };
-    let into_need = match end(into)? {
-        External::Late => with alloc = alloc { non_local_upper_bound(externals, known, into)? },
-        ext => owner_need_of(ext)?,
+    let into_ext = end(into)?;
+    let into_need = if let External::Late = into_ext {
+        with alloc = alloc { non_local_bound(externals, known, into, BoundDirection::Upper)? }
+    } else {
+        owner_need_of(into_ext)?
     };
     Some(Requirement { from: from_need, into: into_need })
 }
 
 #[cfg(test)]
 mod env_tests {
-    use super::*;
+    use super::{
+        Alloc, BoundDirection, ClosureEnvUse, Covariant, External, Need, Origin, Requirement, Vec,
+        apply_closure_env, env_escapes_closure, guard, non_local_bound, order_nested,
+        propagate_nested_requirement, tc,
+    };
 
     #[test]
     fn nested_order_handles_overlaps_and_equal_macro_ranges() {
@@ -1261,6 +1317,61 @@ mod env_tests {
         assert!(!apply_closure_env(&env_caps, ClosureEnvUse::FnOnceOnly, &mut bad, &mut forbid, alloc));
         assert_eq!(bad[5].1, External::Env);
         assert!(forbid.is_empty());
+    }
+
+    #[test]
+    fn bounds_keep_bfs_representative_across_cycles_and_equal_needs() {
+        let late = Origin(0);
+        let a = Origin(1);
+        let b = Origin(2);
+        let same = Origin(3);
+        let local = Origin(u32::MAX - 1);
+        let ext = [
+            (late, External::Late),
+            (a, External::Capture(1)),
+            (b, External::Capture(2)),
+            (same, External::Capture(2)),
+            (local, External::Env),
+            (local, External::Param(3)),
+        ];
+        with alloc = Alloc::global() {
+            let cycle = [(b, late), (a, late), (a, b), (b, a), (b, late)];
+            assert_eq!(non_local_bound(&ext, &cycle, late, BoundDirection::Upper), Some(Need::Capture(2)));
+            assert_eq!(non_local_bound(&ext, &cycle, late, BoundDirection::Lower), None);
+
+            // Same Need in another minimal SCC agrees only with the first representative.
+            let agree = [(b, late), (a, b), (b, a), (same, late)];
+            let disagree = [(a, late), (a, b), (b, a), (same, late)];
+            assert_eq!(non_local_bound(&ext, &agree, late, BoundDirection::Upper), Some(Need::Capture(2)));
+            assert_eq!(non_local_bound(&ext, &disagree, late, BoundDirection::Upper), None);
+
+            // a is found first but strictly dominated through a local vertex. An unrelated
+            // incoming edge in the transpose must not introduce an unreachable candidate.
+            let chain = [(a, late), (b, late), (a, local), (local, b), (b, same)];
+            assert_eq!(non_local_bound(&ext, &chain, late, BoundDirection::Upper), Some(Need::Capture(2)));
+            assert_eq!(non_local_bound(&ext, &[(local, late)], late, BoundDirection::Upper), Some(Need::Static));
+        }
+    }
+
+    #[test]
+    fn bounds_on_long_owner_chain_and_cycle() {
+        let alloc = Alloc::global();
+        let mut ext = guard(Vec::new(), alloc);
+        let mut known = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            ext.0.push((Origin(0), External::Late));
+            for i in 1..=500u32 {
+                ext.0.push((Origin(i), External::Param(i)));
+                known.0.push((Origin(i), Origin(i - 1)));
+            }
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Upper), Some(Need::Param(1)));
+            known.0.push((Origin(0), Origin(500)));
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Upper), Some(Need::Param(1)));
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Lower), Some(Need::Param(500)));
+            ext.0.push((Origin(501), External::Static));
+            known.0.push((Origin(250), Origin(501)));
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Lower), Some(Need::Static));
+        }
     }
 
     #[test]

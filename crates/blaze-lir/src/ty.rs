@@ -74,6 +74,17 @@ pub enum AddrSpace {
 }
 
 impl AddrSpace {
+    pub(crate) const fn to_bits(self) -> u16 {
+        match self {
+            Self::Generic => 0,
+            Self::Global => 1,
+            Self::Shared => 2,
+            Self::Constant => 3,
+            Self::Local => 4,
+            Self::Param => 5,
+        }
+    }
+
     pub const ALL: [AddrSpace; 6] = [
         AddrSpace::Generic,
         AddrSpace::Global,
@@ -84,9 +95,14 @@ impl AddrSpace {
     ];
 
     pub const fn from_bits(bits: u16) -> Option<AddrSpace> {
-        match (bits as usize) < AddrSpace::ALL.len() {
-            true => Some(AddrSpace::ALL[bits as usize]),
-            false => None,
+        match bits {
+            0 => Some(AddrSpace::Generic),
+            1 => Some(AddrSpace::Global),
+            2 => Some(AddrSpace::Shared),
+            3 => Some(AddrSpace::Constant),
+            4 => Some(AddrSpace::Local),
+            5 => Some(AddrSpace::Param),
+            _ => None,
         }
     }
 
@@ -115,6 +131,11 @@ pub enum Form {
     Compound,
 }
 
+const fn widen(bits: u16) -> u32 {
+    let [a, b] = bits.to_le_bytes();
+    u32::from_le_bytes([a, b, 0, 0])
+}
+
 const COMPOUND: u16 = 1 << 15;
 const ELEM_MASK: u16 = 0xf;
 const FORM_SHIFT: u16 = 4;
@@ -134,7 +155,46 @@ const _: () = assert!((ELEM_MASK | (FORM_MASK << FORM_SHIFT) | (LANES_MASK << LA
 /// The most bits a vector holds (per `vscale` for a scalable one): AVX-512's.
 pub const VECTOR_BITS: u32 = 512;
 
+/// Numeric lanes support literal bits. Pointers carry provenance and resource
+/// handles are opaque, even when their storage width matches an integer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarKind {
+    None,
+    Integer,
+    Float,
+    Pointer,
+    Handle,
+}
+
+/// IEEE binary layout. The fraction excludes the implicit leading bit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FloatFormat {
+    pub bits: u32,
+    pub exp_bits: u32,
+    pub frac_bits: u32,
+}
+
 impl Scalar {
+    pub(crate) const fn to_bits(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::I1 => 1,
+            Self::I8 => 2,
+            Self::I16 => 3,
+            Self::I32 => 4,
+            Self::I64 => 5,
+            Self::I128 => 6,
+            Self::F16 => 7,
+            Self::F32 => 8,
+            Self::F64 => 9,
+            Self::F128 => 10,
+            Self::Ptr => 11,
+            Self::Tex2d => 12,
+            Self::Sampler => 13,
+            Self::Tlas => 14,
+        }
+    }
+
     pub const ALL: [Scalar; 15] = [
         Scalar::None,
         Scalar::I1,
@@ -154,9 +214,23 @@ impl Scalar {
     ];
 
     pub const fn from_bits(bits: u16) -> Option<Scalar> {
-        match (bits as usize) < Scalar::ALL.len() {
-            true => Some(Scalar::ALL[bits as usize]),
-            false => None,
+        match bits {
+            0 => Some(Scalar::None),
+            1 => Some(Scalar::I1),
+            2 => Some(Scalar::I8),
+            3 => Some(Scalar::I16),
+            4 => Some(Scalar::I32),
+            5 => Some(Scalar::I64),
+            6 => Some(Scalar::I128),
+            7 => Some(Scalar::F16),
+            8 => Some(Scalar::F32),
+            9 => Some(Scalar::F64),
+            10 => Some(Scalar::F128),
+            11 => Some(Scalar::Ptr),
+            12 => Some(Scalar::Tex2d),
+            13 => Some(Scalar::Sampler),
+            14 => Some(Scalar::Tlas),
+            _ => None,
         }
     }
 
@@ -198,20 +272,40 @@ impl Scalar {
         }
     }
 
+    pub(crate) const fn kind(self) -> ScalarKind {
+        match self {
+            Scalar::None => ScalarKind::None,
+            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
+                ScalarKind::Integer
+            }
+            Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => ScalarKind::Float,
+            Scalar::Ptr => ScalarKind::Pointer,
+            Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => ScalarKind::Handle,
+        }
+    }
+
+    pub(crate) const fn float_format(self) -> Option<FloatFormat> {
+        match self {
+            Scalar::F16 => Some(FloatFormat { bits: 16, exp_bits: 5, frac_bits: 10 }),
+            Scalar::F32 => Some(FloatFormat { bits: 32, exp_bits: 8, frac_bits: 23 }),
+            Scalar::F64 => Some(FloatFormat { bits: 64, exp_bits: 11, frac_bits: 52 }),
+            Scalar::F128 => Some(FloatFormat { bits: 128, exp_bits: 15, frac_bits: 112 }),
+            Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64
+            | Scalar::I128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
+        }
+    }
+
     pub const fn is_int(self) -> bool {
-        matches!(
-            self,
-            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
-        )
+        matches!(self.kind(), ScalarKind::Integer)
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128)
+        matches!(self.kind(), ScalarKind::Float)
     }
 
     /// Whether this scalar is an opaque GPU resource handle (`tex2d`, `sampler`, `tlas`).
     pub const fn is_handle(self) -> bool {
-        matches!(self, Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas)
+        matches!(self.kind(), ScalarKind::Handle)
     }
 }
 
@@ -234,12 +328,12 @@ impl Ty {
     pub const TLAS: Ty = Ty::scalar(Scalar::Tlas);
 
     pub const fn scalar(scalar: Scalar) -> Ty {
-        Ty(scalar as u16)
+        Ty(scalar.to_bits())
     }
 
     /// A scalar pointer in `space` (`Ty::ptr_in(AddrSpace::Generic) == Ty::PTR`).
     pub const fn ptr_in(space: AddrSpace) -> Ty {
-        Ty((Scalar::Ptr as u16) | ((space as u16) << ADDR_SPACE_SHIFT))
+        Ty(Scalar::Ptr.to_bits() | (space.to_bits() << ADDR_SPACE_SHIFT))
     }
 
     /// This pointer type (scalar, vector, or scalable vector of pointers) moved to `space`;
@@ -248,7 +342,7 @@ impl Ty {
         if self.0 & COMPOUND != 0 || !matches!(self.elem(), Scalar::Ptr) {
             return None;
         }
-        Some(Ty((self.0 & !ADDR_SPACE_FIELD) | ((space as u16) << ADDR_SPACE_SHIFT)))
+        Some(Ty((self.0 & !ADDR_SPACE_FIELD) | (space.to_bits() << ADDR_SPACE_SHIFT)))
     }
 
     /// The address space of a pointer type (`AddrSpace::Generic` for generic pointers and
@@ -293,16 +387,20 @@ impl Ty {
             return None;
         }
         let log2 = lanes.trailing_zeros();
-        if log2 > LANES_MASK as u32 || lanes * elem.bits(64) > VECTOR_BITS {
+        if log2 > widen(LANES_MASK) || lanes * elem.bits(64) > VECTOR_BITS {
             return None;
         }
-        Some(Ty(elem as u16 | (form << FORM_SHIFT) | ((log2 as u16) << LANES_SHIFT)))
+        let [lo, hi, ..] = log2.to_le_bytes();
+        Some(Ty(elem.to_bits() | (form << FORM_SHIFT) | (u16::from_le_bytes([lo, hi]) << LANES_SHIFT)))
     }
 
     /// The compound type of row `row` of the function's `compounds` table.
     pub const fn compound(row: u32) -> Option<Ty> {
-        match row < COMPOUND as u32 {
-            true => Some(Ty(COMPOUND | row as u16)),
+        match row < widen(COMPOUND) {
+            true => {
+                let [lo, hi, ..] = row.to_le_bytes();
+                Some(Ty(COMPOUND | u16::from_le_bytes([lo, hi])))
+            }
             false => None,
         }
     }
@@ -369,7 +467,7 @@ impl Ty {
     /// The row of a compound type in its function's `compounds` table.
     pub const fn compound_row(self) -> Option<u32> {
         match self.0 & COMPOUND != 0 {
-            true => Some((self.0 & !COMPOUND) as u32),
+            true => Some(widen(self.0 & !COMPOUND)),
             false => None,
         }
     }
@@ -390,7 +488,7 @@ impl Ty {
 
     /// Whether this is a scalar or a vector of pointers.
     pub const fn is_ptr(self) -> bool {
-        matches!(self.elem(), Scalar::Ptr)
+        matches!(self.elem().kind(), ScalarKind::Pointer)
     }
 
     /// Whether this is an opaque GPU device handle (`tex2d`, `sampler`, `tlas`).
@@ -420,9 +518,9 @@ impl Ty {
     pub const fn with_elem(self, elem: Scalar) -> Ty {
         let keep_as = if matches!(elem, Scalar::Ptr) { self.0 & ADDR_SPACE_FIELD } else { 0 };
         match self.form() {
-            Form::Scalar => Ty((elem as u16) | keep_as),
+            Form::Scalar => Ty(elem.to_bits() | keep_as),
             Form::Vector | Form::Scalable => {
-                Ty((self.0 & !(ELEM_MASK | ADDR_SPACE_FIELD)) | (elem as u16) | keep_as)
+                Ty((self.0 & !(ELEM_MASK | ADDR_SPACE_FIELD)) | elem.to_bits() | keep_as)
             }
             Form::Compound => self,
         }
@@ -434,17 +532,59 @@ impl Ty {
         self.elem().bits(ptr_bits) * self.lanes()
     }
 
+    /// Width of a scalar eligible for a small copy, in bytes.
+    pub(crate) const fn small_copy_bytes(self, ptr_bits: u32) -> Option<i64> {
+        match self.form() {
+            Form::Vector | Form::Scalable | Form::Compound => None,
+            Form::Scalar => match self.elem() {
+                Scalar::I8 => Some(1),
+                Scalar::I16 | Scalar::F16 => Some(2),
+                Scalar::I32 | Scalar::F32 => Some(4),
+                Scalar::I64 | Scalar::F64 => Some(8),
+                Scalar::I128 | Scalar::F128 => Some(16),
+                Scalar::Ptr => {
+                    let bytes = ptr_bits / 8;
+                    match bytes {
+                        4 => Some(4),
+                        8 => Some(8),
+                        _ => None,
+                    }
+                }
+                Scalar::None | Scalar::I1 | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
+            },
+        }
+    }
+
     /// How many `u32` words a constant of this type takes in `extra`: a scalar's width or a
     /// fixed vector's, in words, rounded up. 0 for a type that has no constants (a pointer, an
     /// opaque GPU handle, a scalable vector, a compound).
     pub const fn const_words(self) -> u32 {
-        match (self.form(), self.elem()) {
-            (_, Scalar::Ptr | Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas)
-            | (Form::Scalable | Form::Compound, _) => 0,
-            (Form::Scalar | Form::Vector, elem) => (elem.bits(64) * self.lanes()).div_ceil(32),
+        match self.form() {
+            Form::Scalable | Form::Compound => 0,
+            Form::Scalar | Form::Vector => match self.elem().kind() {
+                ScalarKind::Integer | ScalarKind::Float => crate::arith::ceil_div_u32(self.bits(64), 32),
+                ScalarKind::None | ScalarKind::Pointer | ScalarKind::Handle => 0,
+            },
         }
     }
 }
+
+// Scalar formats and copy widths must agree with the encoded lane width.
+const _: () = {
+    let mut scalars: &[Scalar] = &Scalar::ALL;
+    while let [scalar, rest @ ..] = scalars {
+        let scalar = *scalar;
+        if let Some(format) = scalar.float_format() {
+            assert!(1 + format.exp_bits + format.frac_bits == format.bits);
+            assert!(format.bits == scalar.bits(64));
+        }
+        if let Some(bytes) = Ty::scalar(scalar).small_copy_bytes(64) {
+            let [a, b, c, d] = scalar.bits(64).to_le_bytes();
+            assert!(bytes * 8 == i64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]));
+        }
+        scalars = rest;
+    }
+};
 
 impl fmt::Display for Ty {
     /// `i64`, `ptr`, `ptr(global)`, `tex2d`, `<4 x i32>`, `<vscale x 4 x i32>`, `t3` for row 3
@@ -481,6 +621,7 @@ impl fmt::Display for Ty {
 #[cfg(test)]
 mod tests {
     use super::{AddrSpace, Form, Scalar, Ty};
+    use crate::tests::must_some;
 
     #[test]
     fn every_valid_type_decodes_to_what_made_it() {
@@ -535,12 +676,12 @@ mod tests {
         assert!(valid_count > 32_768);
         assert!(addr_spaced_count >= 5, "expected all 5 non-generic address spaces across ptr forms");
         // Non-pointer with address-space bits must be rejected.
-        assert!(!Ty((Scalar::I32 as u16) | (1 << 10)).is_valid());
+        assert!(!Ty(Scalar::I32.to_bits() | (1 << 10)).is_valid());
         // Reserved bits 13..15 must be rejected for non-compounds.
-        assert!(!Ty((Scalar::Ptr as u16) | (1 << 13)).is_valid());
+        assert!(!Ty(Scalar::Ptr.to_bits() | (1 << 13)).is_valid());
         // Unknown AddrSpace values 6 and 7 must be rejected.
-        assert!(!Ty((Scalar::Ptr as u16) | (6 << 10)).is_valid());
-        assert!(!Ty((Scalar::Ptr as u16) | (7 << 10)).is_valid());
+        assert!(!Ty(Scalar::Ptr.to_bits() | (6 << 10)).is_valid());
+        assert!(!Ty(Scalar::Ptr.to_bits() | (7 << 10)).is_valid());
         // Opaque handles are scalar-only and have 0 const words.
         for h in [Scalar::Tex2d, Scalar::Sampler, Scalar::Tlas] {
             let t = Ty::scalar(h);
@@ -550,8 +691,9 @@ mod tests {
             assert!(Ty::scalable(h, 4).is_none());
         }
         // `with_elem` strips addr_space when changing ptr -> i1.
-        let vptr = Ty::vector(Scalar::Ptr, 4).unwrap().with_addr_space(AddrSpace::Global).unwrap();
-        assert_eq!(vptr.with_elem(Scalar::I1), Ty::vector(Scalar::I1, 4).unwrap());
+        let ptrs = must_some(Ty::vector(Scalar::Ptr, 4));
+        let vptr = must_some(ptrs.with_addr_space(AddrSpace::Global));
+        assert_eq!(vptr.with_elem(Scalar::I1), must_some(Ty::vector(Scalar::I1, 4)));
         assert_eq!(vptr.lane(), Ty::ptr_in(AddrSpace::Global));
     }
 

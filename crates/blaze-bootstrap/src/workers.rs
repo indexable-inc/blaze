@@ -13,24 +13,33 @@ pub use export::BootstrapExportRunner;
 pub use outline::BootstrapPar;
 
 pub fn jobs() -> usize {
+    let n = cpu_count();
+    // The serial shim reports one CPU and aborts on multi-slot dispatch.
+    // A single online CPU is indistinguishable from that configuration.
+    #[cfg(mblaze)]
+    if n == 1 {
+        return 1;
+    }
     if let Ok(value) = std::env::var("BLAZE_BOOTSTRAP_JOBS") {
         if let Ok(n) = value.as_str().parse::<usize>() {
             return n.max(1);
         }
     }
-    let n = cpu_count();
     if n == 0 { 4 } else { n.min(12) }
 }
 
 #[cfg(mblaze)]
+// SAFETY: mblaze_std_shim.c uses size_t for counts and strides and
+// uint8_t * for the base and the C callback's sole argument.
 unsafe extern "C" {
     fn mb_std_cpu_count() -> usize;
-    fn mb_std_run_workers(base: *mut u8, count: usize, stride: usize, run: extern "C" fn(*mut u8));
+    fn mb_std_run_workers(base: *mut u8, count: usize, stride: usize, run: unsafe extern "C" fn(*mut u8));
 }
 
 #[cfg(mblaze)]
 fn cpu_count() -> usize {
-    // SAFETY: sysconf takes no borrowed data and returns zero here on failure.
+    // SAFETY: no arguments or caller preconditions. The shim returns one
+    // without parallel support and zero if the CPU query fails.
     unsafe { mb_std_cpu_count() }
 }
 
@@ -40,11 +49,14 @@ struct Task<'s, T, F> {
     run: &'s F,
 }
 
+/// # Safety
+/// `ptr` must point to an initialized, aligned Task<T, F> exclusively
+/// borrowed for this invocation, with both referents live through return.
 #[cfg(mblaze)]
-extern "C" fn run_task<T: Send, F: Fn(&mut T) + Sync>(ptr: *mut u8) {
-    // SAFETY: dispatch pairs this specialization with a live, aligned Task<T, F>
-    // array. The shim invokes the callback exactly once per distinct element.
-    let task = unsafe { &mut *(ptr as *mut Task<'_, T, F>) };
+unsafe extern "C" fn run_task<T: Send, F: Fn(&mut T) + Sync>(ptr: *mut u8) {
+    // SAFETY: the callback contract permits this reborrow. Only the Send
+    // slot and a shared reference to the Sync function cross threads.
+    let task = unsafe { &mut *ptr.cast::<Task<'_, T, F>>() };
     (task.run)(task.slot);
 }
 
@@ -64,11 +76,16 @@ fn dispatch<T: Send, F: Fn(&mut T) + Sync>(slots: &mut [T], f: F) {
         tasks.push(Task { slot, run: &f });
     }
     let entries = tasks.as_mut_slice();
-    // SAFETY: the shim strides by Task size and joins before tasks or f drop.
-    // Each task owns a disjoint mutable borrow and shares only the Sync function.
+    // SAFETY: entries is a contiguous, initialized Task<T, F> slice. Each
+    // descriptor contains two references, so even for ZST slots its stride
+    // is nonzero and preserves alignment. The shim runs index 0 here and
+    // each remaining index once in a new pthread. Creation publishes the
+    // descriptors and every thread joins (or the process aborts) before
+    // entries, slots, f or the arena can be reused or dropped.
+    // mblaze panics abort, so no unwind crosses the C callback boundary.
     unsafe {
         mb_std_run_workers(
-            entries.as_mut_ptr() as *mut u8, entries.len(),
+            entries.as_mut_ptr().cast::<u8>(), entries.len(),
             core::mem::size_of::<Task<'_, T, F>>(), run_task::<T, F>,
         );
     }
@@ -81,11 +98,12 @@ fn cpu_count() -> usize {
 
 struct SharedBodies<'s, 'w, 'a>(&'s FrozenBodies<'w, 'a>);
 
-// SAFETY: FrozenBodies is constructed only around owned, immutable type
-// columns and a world with the signature map moved out of its RefCell.
-// Its sole operation reads cached environments, never the source provider,
-// and uses local scratch even on path lookup and coroutine misses. No arena
-// handle from the world is used. The dispatcher joins before thawing.
+// SAFETY: Batch::next freezes signatures outside the pending RefCell until
+// dispatch joins. World, checked body and ground types use owned columns,
+// so PortableTys::over never touches Stable's lease Cell or RefCell index.
+// lower_slot reads cached environments (never SourceTexts), checked bodies,
+// constants and known keys without allocating through their stored handles.
+// Type overlays, callee maps, path and coroutine scratch are lane-local.
 unsafe impl Sync for SharedBodies<'_, '_, '_> {}
 
 impl SharedBodies<'_, '_, '_> {
@@ -97,10 +115,11 @@ impl SharedBodies<'_, '_, '_> {
             // before spawn and joins before the coordinator consumes output.
             let row = lane.next.fetch_add(1, Ordering::Relaxed);
             if row >= lane.len { break; }
-            // SAFETY: all lanes share one counter, each claims at most one
-            // out-of-bounds ticket, and both lane and slot counts are bounded
-            // by the batch window. No wrap or overlapping mutable slices.
-            // The original slice is exclusively lent until dispatch joins.
+            // SAFETY: one counter starts at zero. There are len valid
+            // tickets and at most one terminal fetch per lane. Since
+            // count <= len and BodySlot is nonzero-sized, the slice bounds
+            // len <= isize::MAX, so len + count <= usize::MAX. No wrap
+            // can reissue a row. The exclusive slice stays live until join.
             let slot = unsafe { &mut *lane.base.add(row) };
             self.0.lower_slot(slot, &mut arena, &mut edge);
         }
@@ -113,11 +132,11 @@ struct BodyLane<'s, 'b> {
     next: &'s AtomicUsize,
 }
 
-// SAFETY: The batch privately constructs each slot over a distinct HeapArena.
-// Its cursor cells have no thread affinity and its chunks use the process
-// heap. A runner cannot duplicate slots or extract their allocator handles.
-// Each lane touches only its claimed rows, and dispatch joins before the
-// coordinator reads results or touches those arenas again.
+// SAFETY: Batch::next assigns a distinct HeapArena by slot index. Only
+// the winning lane uses its cursor cells and process-heap chunks. Built,
+// Delta and the key buffer use slot.output, never scratch. No allocator
+// handle escapes the private slot into another lane. The coordinator
+// reads results and resets arenas only after dispatch joins.
 unsafe impl Send for BodyLane<'_, '_> {}
 
 impl BodyRunner for BootstrapPar<'_> {
@@ -146,10 +165,12 @@ impl BodyRunner for BootstrapPar<'_> {
 
 struct ScopedWorker<'s, 'p, 'a>(&'s mut EmitWorker<'p, 'a>);
 
-// SAFETY: the only operation in the scope is EmitWorker::run. Its declaration
-// maps and original LIR are frozen, including their non-Sync arena handles,
-// which are never used to allocate. Only the process heap backs the exclusive
-// result vector and its contents. Scratch is constructed on the worker.
+// SAFETY: EmitWorker::run reads preplanned shapes, world rows, source
+// indexes, symbol maps and original LIR without using their arena handles.
+// Inline trap cells and emission scratch are local. FnCodeCache is Sync
+// and encode_function checks allocator identity on hits. Each stripe owns
+// its heap-backed records and diagnostics until the caller drains them
+// after join.
 unsafe impl Send for ScopedWorker<'_, '_, '_> {}
 
 pub fn run(workers: &mut [EmitWorker<'_, '_>]) {
@@ -165,13 +186,27 @@ pub fn run(workers: &mut [EmitWorker<'_, '_>]) {
 #[cfg(not(mblaze))]
 fn dispatch<T: Send, F: Fn(&mut T) + Sync>(slots: &mut [T], f: F) {
     let Some((first, rest)) = slots.split_first_mut() else { return };
-    let run = &f;
+    // Claim work only after spawn succeeds. A failed spawn leaves its
+    // slot in the queue for the caller, with no duplicate execution.
+    let count = rest.len();
+    let queue = std::sync::Mutex::new(rest.iter_mut());
+    let next = || queue.lock().unwrap_or_else(|err| err.into_inner()).next();
     std::thread::scope(|scope| {
-        for slot in rest {
-            std::thread::Builder::new().stack_size(16 << 20)
-                .spawn_scoped(scope, move || run(slot))
-                .expect("blaze-bootstrap: spawning worker");
+        let mut inline = 0;
+        for index in 0..count {
+            if let Err(err) = std::thread::Builder::new().stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    if let Some(slot) = next() { f(slot); }
+                })
+            {
+                inline = count - index;
+                drop(super::write_err(&format!("blaze-bootstrap: spawning worker failed ({err}), finishing inline\n")));
+                break;
+            }
         }
-        run(first);
+        f(first);
+        for _ in 0..inline {
+            if let Some(slot) = next() { f(slot); }
+        }
     });
 }

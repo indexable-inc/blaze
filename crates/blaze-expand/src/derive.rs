@@ -9,20 +9,21 @@
 //! parameter gets rustc's `*self` `Clone`, and a `#[derive_const]` impl is `impl const`, its
 //! trait bounds `[const]`.
 
-use core::{fmt, ops::Range};
+use core::ops::Range;
 
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::atoms::wide;
 use crate::{
     adt::{self, Adt, AdtKind, FieldsKind, ParamKind, Variant},
-    call::{AlsoCopy, CallKind, Constness, DeriveFacts},
+    call::{AlsoCopy, CallKind, CallShape, Constness, DeriveFacts},
     def::BuiltinDerive,
-    error::ExpandError,
+    error::{ExpandError, StreamError, Table},
     expand::Out,
     expansion::{Diagnostic, TokenOrigin},
     guarded::{GuardedVec, guard},
     literal::{self, Buf},
-    tokens::{Delim, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
+    tokens::{Delim, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
 };
 
 /// What the derives write: def-site.
@@ -39,7 +40,7 @@ pub(crate) fn expand(
     let facts = match out.call.kind {
         CallKind::Derive { facts, .. } => facts,
         CallKind::FnLike { .. } | CallKind::Attr { .. } => {
-            unreachable!("`expand` checks a derive is called as a derive")
+            return Err(ExpandError::WrongCallKind { def: CallShape::Derive, call: out.call.shape() });
         }
     };
     let adt = match adt::read(input, out.alloc) {
@@ -73,8 +74,8 @@ pub(crate) fn expand(
     }
     let mut w = W { out, input, adt: &adt, facts };
     match which {
-        BuiltinDerive::Copy => w.marker("$crate::marker::Copy", false),
-        BuiltinDerive::Eq => w.marker("$crate::cmp::Eq", adt.packed),
+        BuiltinDerive::Copy => w.derive_copy(),
+        BuiltinDerive::Eq => w.derive_eq(),
         BuiltinDerive::Clone => w.derive_clone(),
         BuiltinDerive::Default => w.derive_default(),
         BuiltinDerive::Debug => w.derive_debug(),
@@ -97,7 +98,11 @@ pub fn derive_attr<'a>(attr: &TokenStream<'_>) -> Option<(Constness, GuardedVec<
     if !(is_hash && is_bracket) {
         return None;
     }
-    derive_meta(attr, 2..index(attr.close_of(1)?))
+    let close = attr.close_of(1)?;
+    if close + 1 != tokens.len() {
+        return None;
+    }
+    derive_meta(attr, 2..index(close))
 }
 
 /// [`derive_attr`] of the meta at `meta` of `tokens` (`derive(A, b::C)`, as a
@@ -110,7 +115,7 @@ pub fn derive_meta<'a>(
     let punct = |at: usize, want: char| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char, .. }) if char == want);
     let open = |at: usize, want: Delim| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Open(d)) if d == want);
     let ident = |at: usize| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Ident { .. }));
-    let mut name = meta.start as usize;
+    let mut name = wide(meta.start);
     // A built-in attribute may be named by its path in a standard library prelude (the
     // Reference, Attributes: built-in attributes are in the prelude, so
     // `::core::prelude::v1::derive` names `derive`; libc's `s!` writes it): an optional `::`,
@@ -143,7 +148,7 @@ pub fn derive_meta<'a>(
         _ => return None,
     };
     let close = attr.close_of(name + 1)?;
-    if !open(name + 1, Delim::Paren) || close + 1 != meta.end as usize {
+    if !open(name + 1, Delim::Paren) || close + 1 != wide(meta.end) {
         return None;
     }
     let mut paths = guard(Vec::<Range<u32>>::new(), alloc);
@@ -197,12 +202,12 @@ pub fn attr_call(attr: &TokenStream<'_>) -> Option<(Range<u32>, Option<Range<u32
     if at == close {
         return Some((path, None));
     }
-    match tokens[at].kind {
+    match tokens.get(at)?.kind {
         TokenKind::Open(_) => {
             let args_close = attr.close_of(at)?;
             (args_close + 1 == close).then(|| (path, Some(index(at + 1)..index(args_close))))
         }
-        _ => None,
+        TokenKind::Close(_) | TokenKind::Punct { .. } | TokenKind::Ident { .. } | TokenKind::Literal { .. } => None,
     }
 }
 
@@ -256,51 +261,55 @@ impl<'a> W<'_, '_, 'a> {
 
     /// The item's token at `at`.
     fn input(&mut self, at: usize) -> Written {
-        let token = &self.input.tokens()[at];
-        self.out.push(token.kind, self.input.text_of(token), TokenOrigin::Input(index(at)))
+        let origin = TokenOrigin::Input(index(at));
+        let token = self.input.tokens().get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
+        self.out.push(token.kind, self.input.text_of(token), origin)
     }
 
     /// The item's tokens `range`, the last one not joined to what is written after it.
     fn range(&mut self, range: &Range<usize>) -> Written {
         for at in range.clone() {
-            let token = &self.input.tokens()[at];
+            let origin = TokenOrigin::Input(index(at));
+            let token = self.input.tokens().get(at).ok_or(ExpandError::ForeignOrigin { origin })?;
             let kind = if at + 1 == range.end {
                 token.kind.with_spacing(Spacing::Alone)
             } else {
                 token.kind
             };
-            self.out.push(kind, self.input.text_of(token), TokenOrigin::Input(index(at)))?;
+            self.out.push(kind, self.input.text_of(token), origin)?;
         }
         Ok(())
     }
 
     /// A made identifier whose name `name` writes.
-    fn made_ident(&mut self, name: impl FnOnce(&mut Buf<'a>)) -> Written {
+    fn made_ident(&mut self, name: impl FnOnce(&mut Buf<'a>) -> Written) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        name(&mut text);
+        name(&mut text)?;
         let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
-        self.out.made(ident, text.as_str(), MADE)
+        let mut scratch = Buf::new_in(self.out.alloc);
+        self.out.made(ident, Ident(text.as_str()).nfc(&mut scratch)?, MADE)
     }
 
     /// The binding of field `field` of `side`: the field's name, or `f{i}` for tuple field `i`,
     /// then the side's suffix.
     fn binding(&mut self, field: usize, side: Side) -> Written {
         let (input, adt) = (self.input, self.adt);
-        let field = &adt.fields()[field];
+        let field = adt.fields().get(field).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         self.made_ident(|text| {
             match field.name {
-                Some(at) => text.push_str(input.text_at(at)),
-                None => fmt::Write::write_fmt(text, format_args!("f{}", field.index))
-                    .expect("a `Buf` takes any text"),
+                Some(at) => text.push_output(input.text_at(at))?,
+                None => text.format_output(format_args!("f{}", field.index))?,
             }
-            text.push_str(side.suffix());
+            text.push_output(side.suffix())?;
+            Ok(())
         })
     }
 
     /// A made string literal of the name the item's token `at` is (`r#` not included).
     fn name_literal(&mut self, at: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        literal::escape_str(self.input.text_at(at), &mut text);
+        let mut scratch = Buf::new_in(self.out.alloc);
+        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch)?, &mut text)?;
         let kind =
             TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)
@@ -309,7 +318,7 @@ impl<'a> W<'_, '_, 'a> {
     /// A made integer literal, a tuple field's index.
     fn index_literal(&mut self, value: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        fmt::Write::write_fmt(&mut text, format_args!("{value}")).expect("a `Buf` takes any text");
+        text.format_output(format_args!("{value}"))?;
         let kind =
             TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)
@@ -416,10 +425,23 @@ impl<'a> W<'_, '_, 'a> {
         Ok(())
     }
 
-    /// A marker trait's impl: `Copy`, `Eq`.
-    fn marker(&mut self, path: &str, copy: bool) -> Written {
-        self.header(path, true, copy)?;
+    fn derive_copy(&mut self) -> Written {
+        self.header("$crate::marker::Copy", true, false)?;
         self.code("{ }")
+    }
+
+    /// The header bounds the parameters. Check the actual field types too, including
+    /// concrete types such as `f32`, without borrowing any (possibly packed) field.
+    fn derive_eq(&mut self) -> Written {
+        let adt = self.adt;
+        self.header("$crate::cmp::Eq", true, adt.packed)?;
+        self.code("{ fn assert_receiver_is_total_eq(&self) {")?;
+        for field in adt.fields() {
+            self.code("let _: $crate::cmp::AssertParamIsEq<")?;
+            self.range(&field.ty)?;
+            self.code(">;")?;
+        }
+        self.code("} }")
     }
 
     /// `impl<T: ConstParamTy_> ConstParamTy_ for S<T> { }`: never const, as the trait is no
@@ -450,7 +472,7 @@ impl<'a> W<'_, '_, 'a> {
             FieldsKind::Record => {
                 self.code("{")?;
                 for i in v.fields.clone() {
-                    if let Some(name) = adt.fields()[i].name {
+                    if let Some(name) = adt.fields().get(i).ok_or(StreamError::TooLarge { table: Table::Tokens })?.name {
                         self.input(name)?;
                         self.code(":")?;
                     }
@@ -481,7 +503,7 @@ impl<'a> W<'_, '_, 'a> {
         let adt = self.adt;
         let Some(v) = adt.variants().first() else { return Ok(()) };
         for i in v.fields.clone() {
-            let field = &adt.fields()[i];
+            let field = adt.fields().get(i).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
             self.code("let")?;
             self.binding(i, side)?;
             self.code("= {")?;
@@ -504,7 +526,7 @@ impl<'a> W<'_, '_, 'a> {
         if adt.packed_struct() {
             self.code("{")?;
             self.packed_lets(Side::This)?;
-            body(self, &adt.variants()[0])?;
+            body(self, adt.variants().get(0).ok_or(StreamError::TooLarge { table: Table::Tokens })?)?;
             return self.code("}");
         }
         self.code("match self {")?;
@@ -532,7 +554,7 @@ impl<'a> W<'_, '_, 'a> {
             self.code("{")?;
             self.packed_lets(Side::This)?;
             self.packed_lets(Side::Other)?;
-            body(self, &adt.variants()[0])?;
+            body(self, adt.variants().get(0).ok_or(StreamError::TooLarge { table: Table::Tokens })?)?;
             return self.code("}");
         }
         self.code("match (self, other) {")?;
@@ -602,8 +624,8 @@ impl<'a> W<'_, '_, 'a> {
     fn derive_default(&mut self) -> Written {
         let adt = self.adt;
         let (v, bound) = match adt.kind {
-            AdtKind::Struct => (&adt.variants()[0], true),
-            AdtKind::Enum { default_variant: Some(at) } => (&adt.variants()[at], false),
+            AdtKind::Struct => (adt.variants().get(0).ok_or(StreamError::TooLarge { table: Table::Tokens })?, true),
+            AdtKind::Enum { default_variant: Some(at) } => (adt.variants().get(at).ok_or(StreamError::TooLarge { table: Table::Tokens })?, false),
             AdtKind::Enum { default_variant: None } => {
                 return refuse(self.out, "no default declared");
             }
@@ -611,7 +633,7 @@ impl<'a> W<'_, '_, 'a> {
         };
         self.header("$crate::default::Default", bound, false)?;
         self.code("{ fn default() -> Self {")?;
-        let fields = &adt.fields()[v.fields.clone()];
+        let fields = adt.fields().get(v.fields.clone()).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         if v.kind == FieldsKind::Record && fields.iter().any(|f| f.defaulted) {
             // A field's declared default is its value (RFC 3681, as rustc's derive): each other
             // field is `Default::default()`, and `..` with no base takes the declared ones.
@@ -662,7 +684,7 @@ impl<'a> W<'_, '_, 'a> {
             w.code(");")?;
             for i in v.fields.clone() {
                 w.code(field)?;
-                if let Some(name) = adt.fields()[i].name {
+                if let Some(name) = adt.fields().get(i).ok_or(StreamError::TooLarge { table: Table::Tokens })?.name {
                     w.name_literal(name)?;
                     w.code(",")?;
                 }
@@ -848,7 +870,7 @@ mod tests {
 
     fn expand_derive(which: BuiltinDerive, src: &str) -> Expansion<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        let input = lex(src, Edition::E2021, alloc).expect("lex");
+        let input = crate::ok(lex(src, Edition::E2021, alloc));
         let def = MacroDefinition::builtin_derive(
             which,
             DefAt {
@@ -869,12 +891,76 @@ mod tests {
             CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) },
         );
         let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-        super::expand(which, &mut out).expect("expand");
+        crate::ok(super::expand(which, &mut out));
         out.exp
     }
 
     fn expand_copy(src: &str) -> Expansion<'static> {
         expand_derive(BuiltinDerive::Copy, src)
+    }
+
+    #[test]
+    fn attribute_readers_require_matched_delimiters() {
+        use super::Delim;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let ctx = Ctx::root(Edition::E2021);
+        let mut attr = crate::ok(crate::ok(lex("#[derive(Clone)]", Edition::E2021, alloc)).copy_in(0..5, alloc));
+        crate::ok(attr.close(Delim::Invisible, ctx));
+        crate::ok(attr.close(Delim::Bracket, ctx));
+        assert!(super::attr_call(&attr).is_none());
+        let derive = with alloc = alloc { super::derive_attr(&attr) };
+        assert!(derive.is_none());
+    }
+
+    #[test]
+    fn derived_bounds_match_canonical_parameters_and_debug_prints_nfc() {
+        let copy = expand_copy("struct S<Café>(Cafe\u{301}::Assoc);");
+        assert!(copy.diagnostics.is_empty());
+        assert!(copy.tokens.tokens().iter().any(|token| copy.tokens.text_of(token) == "Assoc"));
+
+        let debug = expand_derive(BuiltinDerive::Debug, "struct Cafe\u{301} { e\u{301}: u8 }");
+        assert!(debug.diagnostics.is_empty());
+        let names = debug.tokens.tokens().iter()
+            .filter(|token| matches!(token.kind, super::TokenKind::Literal { kind: super::LitKind::Str, .. }))
+            .map(|token| debug.tokens.text_of(token));
+        assert!(names.eq(["Café", "é"]));
+    }
+
+    #[test]
+    fn derive_eq_checks_each_field_with_its_input_hygiene() {
+        use super::{MADE, TokenOrigin};
+
+        for (src, field_count, expected) in [
+            ("struct F(f32);", 1, &["f32"][..]),
+            ("struct Unit;", 0, &[][..]),
+            ("struct S { x: u8, y: f32 }", 2, &["u8", "f32"][..]),
+            (
+                "enum E<T> where T: Copy { A, B(T), C { marker: PhantomData<f32> } }",
+                2,
+                &["T", "PhantomData", "f32"][..],
+            ),
+        ] {
+            let exp = expand_derive(BuiltinDerive::Eq, src);
+            assert!(exp.diagnostics.is_empty(), "{src}");
+            let text = |i| exp.tokens.text_at(i);
+            let method = crate::some((0..exp.tokens.len())
+                .find(|&i| text(i) == "assert_receiver_is_total_eq"));
+            assert_eq!(exp.origins[method], TokenOrigin::Made(MADE));
+            let body = method + 1..exp.tokens.len();
+            let checks = body.clone().filter(|&i| text(i) == "AssertParamIsEq");
+            for i in checks.clone() {
+                assert_eq!(text(i - 6), "$crate");
+                assert_eq!(text(i - 3), "cmp");
+                assert_eq!(exp.origins[i], TokenOrigin::Made(MADE));
+            }
+            assert_eq!(checks.count(), field_count, "{src}");
+            let types = body
+                .filter(|&i| matches!(exp.origins[i], TokenOrigin::Input(_)))
+                .map(text)
+                .filter(|s| !s.is_empty());
+            assert!(types.eq(expected.iter().copied()), "{src}");
+        }
     }
 
     #[test]

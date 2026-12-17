@@ -3,6 +3,7 @@
 //! Every hostile input must end in a typed refusal, never a panic, and no object may come back
 //! whose bytes do not hash to its id.
 
+use crate::tests::Required;
 use std::collections::BTreeMap;
 
 use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, oid_of, store::StoreWhy};
@@ -45,14 +46,15 @@ impl GitFiles for Mem {
     }
     fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Some((bytes, _)) = self.files.get(rel) else { return false };
-        let Some(end) = at.checked_add(len).filter(|end| *end <= bytes.len() as u64) else { return false };
-        into.extend_from_slice(&bytes[at as usize..end as usize]);
+        let (Ok(at), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else { return false };
+        let Some(range) = bytes.get(at..).and_then(|rest| rest.get(..len)) else { return false };
+        into.extend_from_slice(range);
         true
     }
     fn stat(&mut self, rel: &str) -> Option<FileStat> {
         let file = |size: u64, mtime: i64, ino: u64| FileStat { kind: FileKind::File, size, mtime: (mtime, 0), ctime: (1000, 0), ino, uid: 0, gid: 0, executable: false };
         if let Some((bytes, mtime)) = self.files.get(rel) {
-            return Some(file(bytes.len() as u64, *mtime, self.ino(rel)));
+            return Some(file(crate::wire_len(bytes.len()), *mtime, self.ino(rel)));
         }
         let prefix = format!("{rel}/");
         self.files.keys().any(|k| rel.is_empty() || k.starts_with(&prefix)).then(|| FileStat { kind: FileKind::Dir, ..file(0, 1000, 0) })
@@ -87,7 +89,7 @@ fn zlib(data: &[u8]) -> std::vec::Vec<u8> {
     let last = chunks.len() - 1;
     for (at, chunk) in chunks.iter().enumerate() {
         out.push(u8::from(at == last));
-        let len = chunk.len() as u16;
+        let len = u16::try_from(chunk.len()).required("Git fixture u16");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&(!len).to_le_bytes());
         out.extend_from_slice(chunk);
@@ -109,12 +111,12 @@ fn loose(kind: &str, body: &[u8]) -> std::vec::Vec<u8> {
 }
 
 fn loose_path(oid: &Oid) -> std::string::String {
-    let hex = std::string::String::from_utf8(oid.hex().to_vec()).unwrap();
+    let hex = std::string::String::from_utf8(oid.hex().to_vec()).required("object ID is UTF-8");
     format!(".git/objects/{}/{}", &hex[..2], &hex[2..])
 }
 
 fn hex(oid: &Oid) -> std::string::String {
-    std::string::String::from_utf8(oid.hex().to_vec()).unwrap()
+    std::string::String::from_utf8(oid.hex().to_vec()).required("object ID is UTF-8")
 }
 
 fn commit(seconds: &str, zone: &str, message: &str) -> std::vec::Vec<u8> {
@@ -125,11 +127,11 @@ fn commit(seconds: &str, zone: &str, message: &str) -> std::vec::Vec<u8> {
 /// 4 bits, then 7 bits per byte while the high bit is set.
 fn entry_header(kind: u8, size: u64) -> std::vec::Vec<u8> {
     let mut out = vec![];
-    let mut c = (kind << 4) | (size & 15) as u8;
+    let mut c = (kind << 4) | u8::try_from(size & 15).required("Git fixture u8");
     let mut s = size >> 4;
     while s != 0 {
         out.push(c | 0x80);
-        c = (s & 0x7f) as u8;
+        c = u8::try_from(s & 0x7f).required("Git fixture u8");
         s >>= 7;
     }
     out.push(c);
@@ -139,11 +141,11 @@ fn entry_header(kind: u8, size: u64) -> std::vec::Vec<u8> {
 /// An `OFS_DELTA`'s distance back: 7 bits per byte, most significant first, each continuation
 /// adding one before the shift (pack-format.txt "offset encoding").
 fn ofs(back: u64) -> std::vec::Vec<u8> {
-    let mut out = vec![(back & 127) as u8];
+    let mut out = vec![u8::try_from(back & 127).required("Git fixture u8")];
     let mut o = back >> 7;
     while o != 0 {
         o -= 1;
-        out.insert(0, 0x80 | (o & 127) as u8);
+        out.insert(0, 0x80 | u8::try_from(o & 127).required("Git fixture u8"));
         o >>= 7;
     }
     out
@@ -163,22 +165,22 @@ fn delta(base_len: u64, result_len: u64, offset: u32, len: u32, tail: &[u8]) -> 
     varint(result_len, &mut out);
     let mut op = 0x80u8;
     let mut args = vec![];
-    for i in 0..4 {
-        if (offset >> (8 * i)) & 0xff != 0 {
+    for (i, byte) in offset.to_le_bytes().into_iter().enumerate() {
+        if byte != 0 {
             op |= 1 << i;
-            args.push((offset >> (8 * i)) as u8);
+            args.push(byte);
         }
     }
-    for i in 0..3 {
-        if (len >> (8 * i)) & 0xff != 0 {
+    for (i, byte) in len.to_le_bytes().into_iter().take(3).enumerate() {
+        if byte != 0 {
             op |= 0x10 << i;
-            args.push((len >> (8 * i)) as u8);
+            args.push(byte);
         }
     }
     out.push(op);
     out.extend(args);
     for chunk in tail.chunks(127) {
-        out.push(chunk.len() as u8);
+        out.push(u8::try_from(chunk.len()).required("Git fixture u8"));
         out.extend_from_slice(chunk);
     }
     out
@@ -195,22 +197,22 @@ impl Pack {
         Pack { bytes: b"PACK\0\0\0\x02\0\0\0\0".to_vec(), count: 0 }
     }
     fn raw(&mut self, header: &[u8], data: &[u8]) -> u64 {
-        let at = self.bytes.len() as u64;
+        let at = crate::wire_len(self.bytes.len());
         self.bytes.extend_from_slice(header);
         self.bytes.extend_from_slice(data);
         self.count += 1;
         at
     }
     fn whole(&mut self, kind: u8, body: &[u8]) -> u64 {
-        self.raw(&entry_header(kind, body.len() as u64), &zlib(body))
+        self.raw(&entry_header(kind, crate::wire_len(body.len())), &zlib(body))
     }
     fn ofs_delta(&mut self, base_at: u64, delta: &[u8]) -> u64 {
-        let mut header = entry_header(6, delta.len() as u64);
-        header.extend(ofs(self.bytes.len() as u64 - base_at));
+        let mut header = entry_header(6, crate::wire_len(delta.len()));
+        header.extend(ofs(crate::wire_len(self.bytes.len()) - base_at));
         self.raw(&header, &zlib(delta))
     }
     fn ref_delta(&mut self, base: &Oid, delta: &[u8]) -> u64 {
-        let mut header = entry_header(7, delta.len() as u64);
+        let mut header = entry_header(7, crate::wire_len(delta.len()));
         header.extend_from_slice(&base.0);
         self.raw(&header, &zlib(delta))
     }
@@ -231,15 +233,15 @@ fn idx(entries: &[(Oid, u64)], large: bool, pack_sum: [u8; 20]) -> std::vec::Vec
     sorted.sort_by(|a, b| a.0.0.cmp(&b.0.0));
     let mut out = b"\xfftOc\0\0\0\x02".to_vec();
     for byte in 0..256usize {
-        let count = sorted.iter().filter(|(id, _)| usize::from(id.0[0]) <= byte).count() as u32;
+        let count = u32::try_from(sorted.iter().filter(|(id, _)| usize::from(id.0[0]) <= byte).count()).required("fanout count");
         out.extend_from_slice(&count.to_be_bytes());
     }
     for (id, _) in &sorted {
         out.extend_from_slice(&id.0);
     }
-    out.extend(std::iter::repeat_n(0u8, 4 * sorted.len()));
+    out.extend(core::iter::repeat(0u8).take(4 * sorted.len()));
     for (at, (_, offset)) in sorted.iter().enumerate() {
-        let small = if large { 0x8000_0000 | at as u32 } else { *offset as u32 };
+        let small = if large { 0x8000_0000 | u32::try_from(at).required("Git fixture u32") } else { u32::try_from(*offset).required("Git fixture u32") };
         out.extend_from_slice(&small.to_be_bytes());
     }
     if large {
@@ -261,7 +263,7 @@ fn install(mem: &mut Mem, pack: &[u8], idx: &[u8], sum: [u8; 20]) {
 
 fn read(mem: &mut Mem, oid: &Oid) -> Result<(Kind, std::vec::Vec<u8>), Refused> {
     with alloc = blaze_own::testing::heap().alloc() {
-        let store = Store::open(".git", mem)?;
+        let mut store = Store::open(".git", mem)?;
         store.read(oid, mem, |kind, body| (kind, body.to_vec()))
     }
 }
@@ -272,19 +274,75 @@ fn ask(mem: &mut Mem, folder: &str, args: &[&str]) -> Result<std::string::String
     }
 }
 
+#[test]
+fn git_log_format_prefixes_and_presets_are_not_literal_text() {
+    let args = |format: &str| question(&["show", "-s", format]);
+    assert_eq!(args("--format=format:%H"), args("--pretty=format:%H"));
+    assert_eq!(args("--format=tformat:%H"), args("--format=%H"));
+    assert_eq!(args("--format=oneline"), crate::git::Question::Other);
+    assert_eq!(args("--format=%H\0%ct"), crate::git::Question::Other);
+}
+
+#[test]
+fn hostile_symbolic_names_are_refused_at_every_hop() {
+    let mut mem = Mem::default();
+    for name in ["refs/../HEAD", "refs/heads/../main", "refs//main", "refs/heads/a.lock", "refs/a\\b", "refs/a\0b", "refs/a\nb", "refs/a ", "/head"] {
+        let bad = format!("ref: {name}\n");
+        mem.put(".git/HEAD", bad.as_bytes());
+        assert_eq!(ask(&mut mem, "", &["symbolic-ref", "HEAD"]), Err(Refused::Malformed(GitFile::Head)), "{name:?}");
+        mem.put(".git/HEAD", b"ref: refs/heads/alias\n");
+        mem.put(".git/refs/heads/alias", bad.as_bytes());
+        assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::LooseRef)), "{name:?}");
+    }
+    mem.put(".git/refs/heads/alias", b"ref: refs/heads/alias\n");
+    assert_eq!(ask(&mut mem, "", &["branch", "--show-current"]), Err(Refused::Malformed(GitFile::LooseRef)));
+}
+
+#[test]
+fn terminal_symbolic_name_and_complete_packed_refs() {
+    let mut mem = Mem::default();
+    mem.put(".git/HEAD", b"ref: refs/heads/alias\r\n");
+    mem.put(".git/refs/heads/alias", "ref: refs/heads/é\r\n".as_bytes());
+    assert_eq!(ask(&mut mem, "", &["branch", "--show-current"]).required("Git query"), "é\n");
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::NoCommit));
+    let id = "1234567890123456789012345678901234567890";
+    let row = format!("{id} refs/heads/é\n");
+    mem.put(".git/packed-refs", row.as_bytes());
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]).required("Git query"), format!("{id}\n"));
+    mem.put(".git/packed-refs", row.trim_end().as_bytes());
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::PackedRefs)));
+    for tail in [row.as_str(), "bad refs/heads/other\n", "^bad\n"] {
+        mem.put(".git/packed-refs", format!("{row}{tail}").as_bytes());
+        assert_eq!(ask(&mut mem, "", &["rev-parse", "HEAD"]), Err(Refused::Malformed(GitFile::PackedRefs)));
+    }
+}
+
+#[test]
+fn repository_lookup_requires_a_served_path_and_one_gitdir_line() {
+    let mut mem = Mem::default();
+    for folder in ["../repo", "/repo", "dir/../repo", "dir\\repo", "dir\0repo", "C:/repo"] {
+        assert_eq!(ask(&mut mem, folder, &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Gitdir)));
+    }
+    mem.put(".git", b"gitdir: linked\nother\n");
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "--git-dir"]), Err(Refused::Malformed(GitFile::Gitdir)));
+    mem.put(".git", b"gitdir: linked\n");
+    assert_eq!(ask(&mut mem, "", &["rev-parse", "--git-dir"]), Err(Refused::Malformed(GitFile::Head)));
+}
+
 /// A pack holding a whole commit, an `OFS_DELTA` and a `REF_DELTA` on it; the three ids.
 fn three() -> (std::vec::Vec<u8>, [u8; 20], [(Oid, u64); 3]) {
     let base = commit("1700000000", "+0530", "base");
     let base_id = oid_of(Kind::Commit, &base);
-    let keep = base.len() as u32 - 5;
-    let mut ofs_body = base[..keep as usize].to_vec();
+    let keep = base.len() - 5;
+    let mut ofs_body = base[..keep].to_vec();
     ofs_body.extend_from_slice(b"ofs!\n");
-    let mut ref_body = base[..keep as usize].to_vec();
+    let mut ref_body = base[..keep].to_vec();
     ref_body.extend_from_slice(b"ref!\n");
     let mut pack = Pack::new();
     let at = pack.whole(1, &base);
-    let ofs_at = pack.ofs_delta(at, &delta(base.len() as u64, ofs_body.len() as u64, 0, keep, b"ofs!\n"));
-    let ref_at = pack.ref_delta(&base_id, &delta(base.len() as u64, ref_body.len() as u64, 0, keep, b"ref!\n"));
+    let keep = u32::try_from(keep).required("delta copy length");
+    let ofs_at = pack.ofs_delta(at, &delta(crate::wire_len(base.len()), crate::wire_len(ofs_body.len()), 0, keep, b"ofs!\n"));
+    let ref_at = pack.ref_delta(&base_id, &delta(crate::wire_len(base.len()), crate::wire_len(ref_body.len()), 0, keep, b"ref!\n"));
     let (bytes, sum) = pack.finish();
     (bytes, sum, [(base_id, at), (oid_of(Kind::Commit, &ofs_body), ofs_at), (oid_of(Kind::Commit, &ref_body), ref_at)])
 }
@@ -307,7 +365,7 @@ fn a_loose_commit_answers_log() {
     let mut mem = Mem::default();
     mem.put(&loose_path(&id), &loose("commit", &body));
     mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
-    assert_eq!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI %cs %ct %H"]).unwrap(), format!("2023-11-14T22:13:20Z 2023-11-14 1700000000 {}", hex(&id)));
+    assert_eq!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI %cs %ct %H"]).required("Git query"), format!("2023-11-14T22:13:20Z 2023-11-14 1700000000 {}", hex(&id)));
 }
 
 /// A packed base, an `OFS_DELTA` (base named by its distance back) and a `REF_DELTA` (base
@@ -318,7 +376,7 @@ fn packed_objects_and_both_delta_kinds_read_back() {
     for large in [false, true] {
         let (mut mem, ids) = three_installed(large);
         for (id, _) in ids {
-            let (kind, body) = read(&mut mem, &id).unwrap();
+            let (kind, body) = read(&mut mem, &id).required("read Git object");
             assert_eq!((kind, oid_of(kind, &body)), (Kind::Commit, id));
         }
     }
@@ -330,21 +388,36 @@ fn describe_always_without_tags_prints_seven_digits() {
     let (mut mem, ids) = three_installed(false);
     mem.put(".git/HEAD", format!("{}\n", hex(&ids[1].0)).as_bytes());
     mem.put(".git/refs/heads/.keep", b"");
-    assert_eq!(ask(&mut mem, "", &["describe", "--always"]).unwrap().trim_end(), &hex(&ids[1].0)[..7]);
+    assert_eq!(ask(&mut mem, "", &["describe", "--always"]).required("Git query").trim_end(), &hex(&ids[1].0)[..7]);
+
+    // Loose names represent hex digits even when the directory lists uppercase letters.
+    let mut mem = Mem::default();
+    let head = "ababcdef00000000000000000000000000000000";
+    mem.put(".git/HEAD", head.as_bytes());
+    mem.put(".git/objects/ab/ABCDEF00000000000000000000000000000000", b"");
+    assert_eq!(ask(&mut mem, "", &["describe", "--always"]).required("Git query"), "ababcde\n");
+    mem.put(".git/objects/ab/ABCDEF10000000000000000000000000000000", b"");
+    assert_eq!(ask(&mut mem, "", &["describe", "--always"]).required("Git query"), "ababcdef0\n");
 }
 
 fn chain(depth: usize) -> (Mem, Oid) {
-    let base = commit("1700000000", "+0000", "chain");
-    let id = oid_of(Kind::Commit, &base);
+    let mut base = commit("1700000000", "+0000", "chain00000000");
     let mut pack = Pack::new();
     let mut at = pack.whole(1, &base);
-    let copy = delta(base.len() as u64, base.len() as u64, 0, base.len() as u32, b"");
-    for _ in 0..depth {
-        at = pack.ofs_delta(at, &copy);
+    let keep = base.len() - 9;
+    let mut entries = std::vec::Vec::new();
+    for step in 1..=depth {
+        entries.push((oid_of(Kind::Commit, &base), at));
+        let tail = format!("{step:08}\n");
+        base[keep..].copy_from_slice(tail.as_bytes());
+        let edit = delta(crate::wire_len(base.len()), crate::wire_len(base.len()), 0, u32::try_from(keep).required("Git fixture u32"), tail.as_bytes());
+        at = pack.ofs_delta(at, &edit);
     }
+    let id = oid_of(Kind::Commit, &base);
+    entries.push((id, at));
     let (bytes, sum) = pack.finish();
     let mut mem = Mem::default();
-    install(&mut mem, &bytes, &idx(&[(id, at)], false, sum), sum);
+    install(&mut mem, &bytes, &idx(&entries, false, sum), sum);
     (mem, id)
 }
 
@@ -352,21 +425,23 @@ fn chain(depth: usize) -> (Mem, Oid) {
 #[test]
 fn a_delta_chain_at_the_cap_reads_and_one_past_is_refused() {
     let (mut mem, id) = chain(MOST_DEPTH);
-    assert_eq!(read(&mut mem, &id).unwrap().0, Kind::Commit);
+    assert_eq!(read(&mut mem, &id).required("read Git object").0, Kind::Commit);
     let (mut mem, id) = chain(MOST_DEPTH + 1);
     assert!(matches!(read(&mut mem, &id), Err(Refused::DepthOver { .. })));
 }
 
-/// `objects/info/alternates` names another object folder, relative to `objects`.
+/// A relative alternate may climb to the served root, but never above it.
 #[test]
 fn an_alternate_object_folder_is_read() {
     let body = commit("1700000000", "+0000", "alt");
     let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
+    mem.put(".git/objects/info/alternates", b"../../../shared/objects\n");
+    assert!(matches!(read(&mut mem, &id), Err(Refused::Outside(GitFile::Alternates))));
     mem.put(".git/objects/info/alternates", b"../../shared/objects\n");
     let hex = hex(&id);
     mem.put(&format!("shared/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
-    assert_eq!(oid_of(Kind::Commit, &read(&mut mem, &id).unwrap().1), id);
+    assert_eq!(oid_of(Kind::Commit, &read(&mut mem, &id).required("read Git object").1), id);
 }
 
 /// A linked worktree's `.git` file says `gitdir: <main>/.git/worktrees/<name>`, whose
@@ -381,9 +456,14 @@ fn a_linked_worktree_reads_its_main_repository_and_not_outside() {
     mem.put(&format!("main/.git/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
     mem.put("main/.git/HEAD", b"ref: refs/heads/main\n");
     mem.put("main/.git/worktrees/wt/HEAD", format!("{hex}\n").as_bytes());
-    mem.put("main/.git/worktrees/wt/commondir", b"../..\n");
+    mem.put("main/.git/worktrees/wt/commondir", b"../../../../..\n");
     mem.put("wt/.git", b"gitdir: /served/main/.git/worktrees/wt\n");
-    assert_eq!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]).unwrap(), "2023-11-14T18:43:20-03:30");
+    assert!(matches!(ask(&mut mem, "wt", &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Commondir))));
+    mem.put("main/.git/worktrees/wt/commondir", b"../..\n");
+    mem.put("wt/.git", b"gitdir: ../main/.git/worktrees/wt\n");
+    assert_eq!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]).required("Git query"), "2023-11-14T18:43:20-03:30");
+    mem.put("wt/.git", b"gitdir: /served/other/../main/.git/worktrees/wt\n");
+    assert!(matches!(ask(&mut mem, "wt", &["rev-parse", "HEAD"]), Err(Refused::Outside(GitFile::Gitdir))));
     mem.put("wt/.git", b"gitdir: /elsewhere/.git/worktrees/wt\n");
     assert!(matches!(ask(&mut mem, "wt", &["log", "-1", "--pretty=format:%cI"]), Err(Refused::Outside(GitFile::Gitdir))));
 }
@@ -401,7 +481,7 @@ fn committer_dates_in_every_zone() {
         let mut mem = Mem::default();
         mem.put(&loose_path(&id), &loose("commit", &body));
         mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
-        assert_eq!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]).unwrap(), want);
+        assert_eq!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]).required("Git query"), want);
     }
     let body = commit("-5", "+0000", "d");
     let id = oid_of(Kind::Commit, &body);
@@ -430,22 +510,26 @@ fn author_and_committer_dates_and_date_flag_formats() {
 
     // Exact issue #2908 reproducer: `git show --no-patch --format=%ad --date=format:%Y%m%d`
     assert_eq!(
-        ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Y%m%d"]).unwrap(),
+        ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Y%m%d"]).required("Git query"),
         "20261202\n"
+    );
+    assert_eq!(
+        ask(&mut mem, "", &["show", "--no-patch", "--format=é%ad!", "--date=format:年%Y月%m日"]).required("Git query"),
+        "é年2026月12日!\n"
     );
     // Reverse flag order and `HEAD` argument, plus `--date <val>` two-arg form.
     assert_eq!(
-        ask(&mut mem, "", &["show", "--date=short", "--no-patch", "--format=%ad", "HEAD"]).unwrap(),
+        ask(&mut mem, "", &["show", "--date=short", "--no-patch", "--format=%ad", "HEAD"]).required("Git query"),
         "2026-12-02\n"
     );
     assert_eq!(
-        ask(&mut mem, "", &["show", "-s", "--date", "short", "--format=%cd"]).unwrap(),
+        ask(&mut mem, "", &["show", "-s", "--date", "short", "--format=%cd"]).required("Git query"),
         "2023-11-15\n"
     );
 
     // Every standalone placeholder for both author and committer.
     assert_eq!(
-        ask(&mut mem, "", &["log", "-1", "--pretty=format:%aI|%ai|%as|%at|%cI|%ci|%cs|%ct|%%"]).unwrap(),
+        ask(&mut mem, "", &["log", "-1", "--pretty=format:%aI|%ai|%as|%at|%cI|%ci|%cs|%ct|%%"]).required("Git query"),
         "2026-12-02T11:57:51-08:00|2026-12-02 11:57:51 -0800|2026-12-02|1796241471|2023-11-15T03:43:20+05:30|2023-11-15 03:43:20 +0530|2023-11-15|1700000000|%"
     );
 
@@ -465,7 +549,7 @@ fn author_and_committer_dates_and_date_flag_formats() {
     for (mode, want) in cases {
         let flag = format!("--date={mode}");
         assert_eq!(
-            ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad | %cd", &flag]).unwrap(),
+            ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad | %cd", &flag]).required("Git query"),
             want,
             "mode={mode}"
         );
@@ -473,7 +557,7 @@ fn author_and_committer_dates_and_date_flag_formats() {
 
     // Omitted `--date=` defaults to `DateFormat::Default`.
     assert_eq!(
-        ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad"]).unwrap(),
+        ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad"]).required("Git query"),
         "Wed Dec 2 11:57:51 2026 -0800"
     );
 
@@ -526,20 +610,53 @@ fn hostile_a_fanout_that_is_not_monotonic() {
 /// An offset at or past the pack's trailer.
 #[test]
 fn hostile_an_offset_past_the_packs_end() {
-    let (pack, sum, ids) = three();
-    let mut bytes = idx(&[(ids[0].0, pack.len() as u64 + 100)], false, sum);
+    let (pack, sum, mut ids) = three();
+    ids[0].1 = crate::wire_len(pack.len()) + 100;
+    let mut bytes = idx(&ids, false, sum);
     let mut mem = Mem::default();
     install(&mut mem, &pack, &bytes, sum);
     assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::IdxOffset { .. })));
     // The same through the 8-byte table, and an 8-byte index past the table.
-    bytes = idx(&[(ids[0].0, u64::MAX)], true, sum);
+    ids[0].1 = u64::MAX;
+    bytes = idx(&ids, true, sum);
     install(&mut mem, &pack, &bytes, sum);
     assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::IdxOffset { .. })));
-    bytes = idx(&[(ids[0].0, 12)], true, sum);
-    let small = 8 + 1024 + 20 + 4;
+    ids[0].1 = 12;
+    bytes = idx(&ids, true, sum);
+    let small = 8 + 1024 + ids.len() * 24;
     bytes[small..small + 4].copy_from_slice(&0x8000_0005u32.to_be_bytes());
+    let trailer = bytes.len() - 20;
+    let checksum = blaze_sha1::digest(&bytes[..trailer]);
+    bytes[trailer..].copy_from_slice(&checksum);
     install(&mut mem, &pack, &bytes, sum);
     assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::IdxOffset { .. })));
+}
+
+#[test]
+fn corrupt_pack_index_cannot_answer_a_lookup_or_abbreviation() {
+    let (pack, sum, ids) = three();
+    let mut bytes = idx(&ids, false, sum);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let mut mem = Mem::default();
+    install(&mut mem, &pack, &bytes, sum);
+    assert!(matches!(refused_why(read(&mut mem, &ids[0].0)), (StoreFile::Idx(_), StoreWhy::Id { .. })));
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut store = Store::open(".git", &mut mem).required("open object store");
+        assert!(matches!(store.abbrev(&ids[0].0, &mut mem), Err(Refused::Store { file: StoreFile::Idx(_), .. })));
+    }
+}
+
+#[test]
+fn delta_base_must_be_an_indexed_entry() {
+    let mut pack = Pack::new();
+    let base = pack.whole(3, b"abc");
+    let top = pack.ofs_delta(base + 1, b"");
+    let (bytes, sum) = pack.finish();
+    let id = Oid([7; 20]);
+    let mut mem = Mem::default();
+    install(&mut mem, &bytes, &idx(&[(oid_of(Kind::Blob, b"abc"), base), (id, top)], false, sum), sum);
+    assert!(matches!(refused_why(read(&mut mem, &id)).1, StoreWhy::Entry(PackWhy::BaseOffset { .. })));
 }
 
 fn one_delta(delta_bytes: &[u8]) -> (Mem, Oid) {
@@ -550,14 +667,14 @@ fn one_delta(delta_bytes: &[u8]) -> (Mem, Oid) {
     let (bytes, sum) = pack.finish();
     let id = Oid([7; 20]);
     let mut mem = Mem::default();
-    install(&mut mem, &bytes, &idx(&[(id, top)], false, sum), sum);
+    install(&mut mem, &bytes, &idx(&[(oid_of(Kind::Commit, &base), at), (id, top)], false, sum), sum);
     (mem, id)
 }
 
 /// A delta's first size must equal its base's length.
 #[test]
 fn hostile_a_delta_whose_base_size_does_not_match() {
-    let len = commit("1700000000", "+0000", "base").len() as u64;
+    let len = crate::wire_len(commit("1700000000", "+0000", "base").len());
     let (mut mem, id) = one_delta(&delta(len + 1, 4, 0, 4, b""));
     assert!(matches!(refused_why(read(&mut mem, &id)).1, StoreWhy::Entry(PackWhy::Delta(DeltaWhy::BaseSize { .. }))));
 }
@@ -565,8 +682,8 @@ fn hostile_a_delta_whose_base_size_does_not_match() {
 /// A copy instruction must lie inside its base.
 #[test]
 fn hostile_a_delta_copy_past_its_base() {
-    let len = commit("1700000000", "+0000", "base").len() as u64;
-    let (mut mem, id) = one_delta(&delta(len, len + 10, 0, len as u32 + 10, b""));
+    let len = crate::wire_len(commit("1700000000", "+0000", "base").len());
+    let (mut mem, id) = one_delta(&delta(len, len + 10, 0, u32::try_from(len).required("Git fixture u32") + 10, b""));
     assert!(matches!(refused_why(read(&mut mem, &id)).1, StoreWhy::Entry(PackWhy::Delta(DeltaWhy::CopyPast { .. }))));
 }
 
@@ -603,7 +720,7 @@ fn hostile_an_object_that_does_not_hash_to_its_id() {
     let (pack, sum, ids) = three();
     let mut mem = Mem::default();
     let wrong = Oid([0x42; 20]);
-    install(&mut mem, &pack, &idx(&[(wrong, ids[0].1)], false, sum), sum);
+    install(&mut mem, &pack, &idx(&[(wrong, ids[0].1), ids[1], ids[2]], false, sum), sum);
     assert!(matches!(refused_why(read(&mut mem, &wrong)), (StoreFile::Pack(_), StoreWhy::Id { .. })));
     let mut mem = Mem::default();
     mem.put(&loose_path(&wrong), &loose("commit", b"tree x\n"));
@@ -622,31 +739,34 @@ const TREE: Oid = Oid([0x11; 20]);
 fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
     let mut out = b"DIRC".to_vec();
     out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(entries.len()).required("Git fixture u32").to_be_bytes());
     let mut previous = "";
     for (at, (path, content, mtime)) in entries.iter().enumerate() {
         let start = out.len();
-        for field in [1000, 0, *mtime as u32, 0, 0, at as u32 + 1, 0o100644, 0, 0, content.len() as u32] {
+        let time = u32::try_from(*mtime).required("index timestamp");
+        let ino = u32::try_from(at + 1).required("index inode");
+        let size = u32::try_from(content.len()).required("index file size");
+        for field in [1000, 0, time, 0, 0, ino, 0o100644, 0, 0, size] {
             out.extend_from_slice(&u32::to_be_bytes(field));
         }
         out.extend_from_slice(&oid_of(Kind::Blob, content).0);
-        out.extend_from_slice(&(path.len().min(0xfff) as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(path.len().min(0xfff)).required("Git fixture u16").to_be_bytes());
         if version == 4 {
             let shared = previous.bytes().zip(path.bytes()).take_while(|(a, b)| a == b).count();
-            out.extend(ofs((previous.len() - shared) as u64));
+            out.extend(ofs(crate::wire_len(previous.len() - shared)));
             out.extend_from_slice(&path.as_bytes()[shared..]);
             out.push(0);
         } else {
             out.extend_from_slice(path.as_bytes());
             let length = out.len() - start;
-            out.extend(std::iter::repeat_n(0u8, (length + 8) / 8 * 8 - length));
+            out.extend(core::iter::repeat(0u8).take((length + 8) / 8 * 8 - length));
         }
         previous = path;
     }
-    let mut tree = b"\x002 0\n".to_vec();
+    let mut tree = format!("\0{} 0\n", entries.len()).into_bytes();
     tree.extend_from_slice(&TREE.0);
     out.extend_from_slice(b"TREE");
-    out.extend_from_slice(&(tree.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(tree.len()).required("Git fixture u32").to_be_bytes());
     out.extend(tree);
     let sum = blaze_sha1::digest(&out);
     out.extend_from_slice(&sum);
@@ -674,12 +794,15 @@ fn write_index(mem: &mut Mem, version: u32, entries: &[(&str, &[u8], i64)], at_t
     let mut at = 12;
     let mut previous = "";
     for (path, _, _) in entries {
-        let ino = mem.ino(path) as u32;
+        let ino = u32::try_from(mem.ino(path)).required("Git fixture u32");
         bytes[at + 20..at + 24].copy_from_slice(&ino.to_be_bytes());
         let shared = previous.bytes().zip(path.bytes()).take_while(|(a, b)| a == b).count();
-        at += if version == 4 { 62 + ofs((previous.len() - shared) as u64).len() + (path.len() - shared) + 1 } else { (62 + path.len() + 8) / 8 * 8 };
+        at += if version == 4 { 62 + ofs(crate::wire_len(previous.len() - shared)).len() + (path.len() - shared) + 1 } else { (62 + path.len() + 8) / 8 * 8 };
         previous = path;
     }
+    let end = bytes.len() - 20;
+    let sum = blaze_sha1::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum);
     mem.put_at(".git/index", &bytes, at_time);
 }
 
@@ -693,10 +816,10 @@ fn porcelain(mem: &mut Mem, untracked: bool) -> Result<std::string::String, Refu
 #[test]
 fn index_a_clean_worktree() {
     let mut mem = worktree(2, &[("a.txt", b"hello\n", 1000), ("src/b.rs", b"fn b() {}\n", 1000)]);
-    assert_eq!(porcelain(&mut mem, true).unwrap(), "");
+    assert_eq!(porcelain(&mut mem, true).required("Git status"), "");
     // A config like tempo's: `filemode = true` and another key `false` (a wrong refusal once).
     mem.put(".git/config", b"[core]\n\tfilemode = true\n\tbare = false\n");
-    assert_eq!(porcelain(&mut mem, true).unwrap(), "");
+    assert_eq!(porcelain(&mut mem, true).required("Git status"), "");
     mem.put(".git/config", b"[core]\n\tfileMode = false\n");
     assert!(matches!(porcelain(&mut mem, true), Err(Refused::ConfigNotRead)));
 }
@@ -709,19 +832,19 @@ fn index_the_racy_case_is_hashed_and_a_deleted_file_shows() {
     mem.put_at("a.txt", b"jello\n", 2000);
     mem.put_at("b.txt", b"same\n", 2000);
     mem.files.remove("c.txt");
-    assert_eq!(porcelain(&mut mem, false).unwrap(), " M a.txt\n D c.txt\n");
+    assert_eq!(porcelain(&mut mem, false).required("Git status"), " M a.txt\n D c.txt\n");
 }
 
 /// Version 4 compresses each path against the one before it.
 #[test]
 fn index_version_four_paths() {
     let entries: &[(&str, &[u8], i64)] = &[("src/lib.rs", b"a\n", 1000), ("src/main.rs", b"b\n", 1000), ("zz", b"c\n", 1000)];
-    let paths = crate::git::index_paths(&index(4, entries), blaze_own::testing::heap().alloc()).unwrap();
+    let paths = crate::git::index_paths(&index(4, entries), blaze_own::testing::heap().alloc()).required("decode index paths");
     assert!(paths.iter().map(|path| path.as_str()).eq(entries.iter().map(|entry| entry.0)));
     let mut mem = worktree(4, entries);
-    assert_eq!(porcelain(&mut mem, false).unwrap(), "");
+    assert_eq!(porcelain(&mut mem, false).required("Git status"), "");
     mem.put_at("src/main.rs", b"B\n", 2000);
-    assert_eq!(porcelain(&mut mem, false).unwrap(), " M src/main.rs\n");
+    assert_eq!(porcelain(&mut mem, false).required("Git status"), " M src/main.rs\n");
 }
 
 /// A file that is not tracked is printed in porcelain form when untracked files count, and not
@@ -730,8 +853,8 @@ fn index_version_four_paths() {
 fn index_an_untracked_file_is_printed() {
     let mut mem = worktree(2, &[("a.txt", b"hello\n", 1000)]);
     mem.put("new.txt", b"x");
-    assert_eq!(porcelain(&mut mem, true).unwrap(), "?? new.txt\n");
-    assert_eq!(porcelain(&mut mem, false).unwrap(), "");
+    assert_eq!(porcelain(&mut mem, true).required("Git status"), "?? new.txt\n");
+    assert_eq!(porcelain(&mut mem, false).required("Git status"), "");
 }
 
 #[test]
@@ -746,21 +869,61 @@ fn index_untracked_uses_negation_nested_and_info_exclude_rules() {
     mem.put("nested/other.txt", b"x");
     mem.put(".git/info/exclude", b"excluded.txt\n");
     mem.put("excluded.txt", b"x");
-    assert_eq!(porcelain(&mut mem, true).unwrap(), "?? important.tmp\n?? nested/\n");
+    assert_eq!(porcelain(&mut mem, true).required("Git status"), "?? important.tmp\n?? nested/\n");
     let alloc = Alloc::global();
     let text = with alloc = alloc { status(".git", ".git", "", true, true, TREE, &mut mem) };
-    let text = text.unwrap();
+    let text = text.required("Git status");
     assert_eq!(text.0.as_str(), "?? important.tmp\n?? nested/kept.txt\n?? nested/other.txt\n");
 }
 
 /// An entry path git would never write (`verify_path`): `..`, absolute, `.git` inside.
 #[test]
 fn hostile_index_paths_outside_the_worktree() {
-    for path in ["../x", "/etc/passwd", "a/../../x", ".git/config", "a//b", "A/.GIT/x"] {
+    for path in ["../x", "/etc/passwd", "a/../../x", ".git/config", "a//b", "A/.GIT/x", "a\rb", "a\nb", "a\\b", "dir/C:x"] {
         let bytes = index(2, &[(path, b"x", 1000)]);
         let alloc = Alloc::global();
         assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexPath { at: 12 })), "{path}");
     }
+}
+
+#[test]
+fn index_leaves_cannot_also_be_directories() {
+    let alloc = Alloc::global();
+    for version in [2, 4] {
+        let bytes = index(version, &[("a", b"x", 1000), ("a-b", b"y", 1000), ("a/c", b"z", 1000)]);
+        assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexPath { .. })));
+    }
+}
+
+#[test]
+fn gitlink_replacements_and_child_changes_cannot_answer_clean() {
+    use crate::git_objects::{CoveredSince, Gen, StatusPlant, status_after};
+    let mut mem = Mem::default();
+    let mut bytes = index(2, &[("Dep", b"", 1000)]);
+    bytes[36..40].copy_from_slice(&0o160000u32.to_be_bytes());
+    let end = bytes.len() - 20;
+    let sum = blaze_sha1::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum);
+    mem.put(".git/index", &bytes);
+    let alloc = Alloc::global();
+    with alloc = alloc {
+        let start = Gen { journal: [0; 24], at: 1 };
+        let old = status_after(None, None, false, false, ".git", ".git", "", |_, _| Ok(TREE), start, &mut mem, StatusPlant::None).required("status after changes");
+        assert!(old.answer.text.is_empty());
+        mem.put("Dep/file", b"child");
+        let now = Gen { at: 2, ..start };
+        // The journal can report a case alias of the indexed path or its child.
+        for event in ["Dep/file", "dep/file", "dep"] {
+            let changed = [event];
+            let covered = CoveredSince::replayed(start, &changed);
+            let new = status_after(Some(&old.answer), Some(&covered), false, false, ".git", ".git", "", |_, _| Ok(TREE), now, &mut mem, StatusPlant::None);
+            assert!(matches!(new, Err(Refused::Submodule)), "{event}");
+        }
+    }
+    assert_eq!(porcelain(&mut mem, false), Err(Refused::Submodule));
+    mem.files.remove("Dep/file");
+    mem.put("Dep", b"replacement");
+    assert_eq!(porcelain(&mut mem, false), Err(Refused::TypeChanged));
 }
 
 /// A v4 entry whose path varint would start at the checksum (found by reading: it indexed past
@@ -768,8 +931,8 @@ fn hostile_index_paths_outside_the_worktree() {
 #[test]
 fn hostile_index_v4_entry_ending_at_the_checksum() {
     let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x01".to_vec();
-    bytes.extend(std::iter::repeat_n(0u8, 62));
-    bytes.extend(std::iter::repeat_n(0x80u8, 20));
+    bytes.extend_from_slice(&[0u8; 62]);
+    bytes.extend_from_slice(&[0x80u8; 20]);
     let alloc = Alloc::global();
     assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexMalformed { .. })));
 }
@@ -818,7 +981,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
     let good_index = index(2, &[("a.txt", b"hello\n", 1000), ("b/c.rs", b"c\n", 1000)]);
     {
         let mut files = [pack.clone(), good_idx.clone(), good_index.clone()];
-        let which = tape.below(3, "file") as usize;
+        let which = usize::try_from(tape.below(3, "file")).required("bounded tape choice");
         let file = &mut files[which];
         if which == 0 && tape.coin("well-formed lie") {
             // Sound zlib and headers, but the base object's bytes are not the ones its id
@@ -826,9 +989,9 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             // The same three entries at the same offsets, so the index's bounds still fit.
             let mut base = commit("1700000000", "+0530", "base");
             let base_id = oid_of(Kind::Commit, &base);
-            let len = base.len() as u64;
-            let keep = base.len() as u32 - 5;
-            let at = tape.below(len, "lie at") as usize;
+            let len = crate::wire_len(base.len());
+            let keep = u32::try_from(base.len()).required("Git fixture u32") - 5;
+            let at = usize::try_from(tape.below(len, "lie at")).required("bounded tape choice");
             base[at] ^= 1 << tape.below(8, "lie bit");
             let mut lie = Pack::new();
             let base_at = lie.whole(1, &base);
@@ -837,7 +1000,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             *file = lie.finish().0;
         }
         if tape.coin("random") {
-            let mut noise = vec![0u8; tape.below(200, "len") as usize];
+            let mut noise = vec![0u8; usize::try_from(tape.below(200, "len")).required("bounded tape choice")];
             tape.fill(&mut noise, "noise");
             *file = noise;
         }
@@ -845,7 +1008,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             if file.is_empty() {
                 break;
             }
-            let at = tape.below(file.len() as u64, "at") as usize;
+            let at = usize::try_from(tape.below(crate::wire_len(file.len()), "at")).required("bounded tape choice");
             match tape.below(3, "kind") {
                 0 => file[at] ^= 1 << tape.below(8, "bit"),
                 1 => file.truncate(at),
@@ -855,14 +1018,20 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
         let mut mem = Mem::default();
         install(&mut mem, &files[0], &files[1], sum);
         for (id, _) in ids {
-            if let Ok((kind, body)) = read(&mut mem, &id)
-                && oid_of(kind, &body) != id
-            {
-                return Err(id);
+            if let Ok((kind, body)) = read(&mut mem, &id) {
+                if oid_of(kind, &body) != id {
+                    return Err(id);
+                }
             }
         }
         let alloc = Alloc::global();
-        let _ = with alloc = alloc { parse_index(&files[2]) };
+        // Mutations may be refused. Any accepted index must still be strictly ordered.
+        let parsed = with alloc = alloc { parse_index(&files[2]) };
+        if let Ok(index) = parsed {
+            assert!(index.entries.windows(2).all(|pair| {
+                matches!(pair, [a, b] if a.path.as_bytes() < b.path.as_bytes())
+            }));
+        }
     }
     Ok(())
 }
@@ -870,6 +1039,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
 // ---- (f) the status after a change (E2, E3) ----
 
 mod after {
+    use crate::tests::Required;
     //! E2: one status reads each ignore file once. E3: the status after a change
     //! (`status_after`) is byte-equal to the whole computation after every step of a model
     //! repository, computes whole only for a typed reason the model also sees, and asks no fact
@@ -877,7 +1047,7 @@ mod after {
     //! named path): its work is bounded by the changed paths, never a walk.
 
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fmt;
+    use core::fmt;
 
     use blaze_own::Alloc;
     use blaze_own::cap::Vec;
@@ -950,7 +1120,7 @@ mod after {
         }
         let mut counting = Counting::new(&mut mem);
         let status_text = with alloc = alloc { status(".git", ".git", "", true, true, TREE, &mut counting) };
-        let status_text = status_text.expect("the status");
+        let status_text = status_text.required("the status");
         let text = status_text.0.as_str();
         assert!(text.contains("?? d/f00.txt\n") && text.contains("?? d/e/g31.txt\n"), "{text}");
         assert!(!text.contains("skip.txt") && !text.contains("deep.tmp"), "{text}");
@@ -1079,13 +1249,13 @@ mod after {
 
         fn restage(&mut self, at_time: i64) {
             let entries: std::vec::Vec<(&str, &[u8], i64)> = self.staged.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice(), self.mem.files.get(path).map_or(1000, |(_, mtime)| *mtime))).collect();
-            let mut mem = std::mem::take(&mut self.mem);
+            let mut mem = core::mem::take(&mut self.mem);
             write_index(&mut mem, 2, &entries, at_time);
             self.mem = mem;
         }
 
         fn step(&mut self, tape: &Tape) {
-            let content = CONTENTS[tape.below(CONTENTS.len() as u64, "content") as usize];
+            let content = CONTENTS[usize::try_from(tape.below(crate::wire_len(CONTENTS.len()), "content")).required("bounded tape choice")];
             match tape.below(11, "step") {
                 // An edit.
                 0 => {
@@ -1124,10 +1294,11 @@ mod after {
                 4 => {
                     let from = tape.pick(&self.files(), "a file to rename").cloned();
                     let to = tape.pick(&CREATE, "its new name").copied();
-                    if let (Some(from), Some(to)) = (from, to)
-                        && from != to
-                        && let Some((bytes, _)) = self.mem.files.remove(&from)
-                    {
+                    if let (Some(from), Some(to)) = (from, to) {
+                        if from == to {
+                            return;
+                        }
+                        let Some((bytes, _)) = self.mem.files.remove(&from) else { return };
                         let at = self.tick();
                         self.mem.put_at(to, &bytes, at);
                         self.change(&from);
@@ -1203,7 +1374,7 @@ mod after {
             if all {
                 return changed;
             }
-            let ends = changed.match_indices('/').map(|(at, _)| at).chain(std::iter::once(changed.len()));
+            let ends = changed.match_indices('/').map(|(at, _)| at).chain(core::iter::once(changed.len()));
             for end in ends {
                 let folder = &changed[..end];
                 if !self.staged.keys().any(|path| inside(folder, path)) {
@@ -1220,9 +1391,7 @@ mod after {
             if path.starts_with(".git/") || path == ".gitignore" {
                 return true;
             }
-            if let Some(folder) = path.strip_suffix("/.gitignore")
-                && near(folder)
-            {
+            if path.strip_suffix("/.gitignore").is_some_and(near) {
                 return true;
             }
             near(path)
@@ -1263,21 +1432,21 @@ mod after {
             };
             let after = after
                 .map_err(|why| Broken::Harness(format!("the status after refused: {why:?}")))?;
-            let asked = std::mem::take(&mut counting.asked);
+            let asked = core::mem::take(&mut counting.asked);
             let whole = with alloc = alloc { whole(".git", ".git", "", true, all, TREE, &mut self.mem) };
             let whole = whole.map_err(|why| Broken::Harness(format!("the whole status refused: {why:?}")))?;
             match after.made {
                 Made::Whole(why) if !expected.contains(&why) => return Err(Broken::Oracle(StatusBroken::WholeWithoutReason { why })),
                 Made::Incremental { .. } if !expected.is_empty() => return Err(Broken::Oracle(StatusBroken::ReasonIgnored { expected: format!("{expected:?}") })),
-                _ => {}
+                Made::Whole(_) | Made::Incremental { .. } => {}
             }
             if after.answer.text.as_str() != whole.text.0.as_str() {
                 return Err(Broken::Oracle(StatusBroken::Differs { after: after.answer.text.as_str().to_owned(), whole: whole.text.0.as_str().to_owned() }));
             }
-            if let Made::Incremental { .. } = after.made
-                && let Some((_, path)) = asked.iter().find(|(_, path)| !self.reached(path, all))
-            {
-                return Err(Broken::Oracle(StatusBroken::Untouched { path: path.clone() }));
+            if let Made::Incremental { .. } = after.made {
+                if let Some((_, path)) = asked.iter().find(|(_, path)| !self.reached(path, all)) {
+                    return Err(Broken::Oracle(StatusBroken::Untouched { path: path.clone() }));
+                }
             }
             self.previous = Some(after.answer);
             self.changed.clear();

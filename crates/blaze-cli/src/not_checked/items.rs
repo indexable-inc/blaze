@@ -18,7 +18,7 @@
 //! name the one case: the refusal's debug, the record's error). [`keep`] reads it back where
 //! print.rs counts it.
 
-use blaze_own::Vec;
+use blaze_run::guarded::GuardedVec;
 use bstd::mem::Frame;
 
 use crate::CliError;
@@ -38,7 +38,7 @@ pub(crate) struct Unchecked<'f> {
 /// the listed finding (its words and path live as long as the list, `'f`) and pushed onto
 /// `into` with the finding's file: nothing is copied. A finding not of that form is a typed
 /// refusal naming the rule (rule 3): it is never counted as some other item.
-pub(crate) fn keep<'f>(into: &mut Vec<Unchecked<'f>, &'f Frame>, file: Option<&'f str>, words: &'f [u8]) -> Result<(), CliError> {
+pub(crate) fn keep<'f>(into: &mut GuardedVec<'f, Unchecked<'f>>, file: Option<&'f str>, words: &'f [u8]) -> Result<(), CliError> {
     let refused = CliError::Text { what: "a types-not-checked finding without its item and cause (blaze-cli not_checked/items.rs `keep`)" };
     let mut parts = words.split(|b| *b == 0x1f);
     let (Some(item), Some(cause), Some(_detail), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Err(refused) };
@@ -60,13 +60,13 @@ pub(crate) fn summary(own: u32, behind: super::Behind, frame: &Frame) -> Option<
     if all == 0 {
         return None;
     }
-    let mut words = bstd::mem::format_in!(frame, "the check is incomplete: blaze could not check {all} {}", items(all));
+    let mut words = blaze_own::text::format(frame, core::format_args!("the check is incomplete: blaze could not check {all} {}", items(all)));
     if behind.items > 0 {
         let failures = if behind.failures == 1 { "failure" } else { "failures" };
-        let more = bstd::mem::format_in!(frame, ": {} behind {} {failures}", behind.items, behind.failures);
+        let more = blaze_own::text::format(frame, core::format_args!(": {} behind {} {failures}", behind.items, behind.failures));
         words.push_str(more.as_str());
         if own > 0 {
-            let more = bstd::mem::format_in!(frame, ", {own} for the reasons above");
+            let more = blaze_own::text::format(frame, core::format_args!(", {own} for the reasons above"));
             words.push_str(more.as_str());
         }
     }

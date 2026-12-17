@@ -49,15 +49,15 @@ pub struct SiteWorld<'a> {
 
 impl<'a> SiteWorld<'a> {
     /// Look up a `RefEntry` entity by its key (e.g. `"koka"`).
-    pub fn ref_entity(&self, key: &str) -> Option<Entity> {
+    pub fn ref_entity(&self, key: &str) -> Result<Option<Entity>, EcsError> {
         for &child in self.world.parent_children_slice(self.refs_root) {
-            if let Ok(Some(entry)) = self.world.get::<RefEntry>(child) {
+            if let Some(entry) = self.world.get::<RefEntry>(child)? {
                 if entry.key == key {
-                    return Some(child);
+                    return Ok(Some(child));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// All site pages in deterministic declaration order.

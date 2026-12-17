@@ -27,7 +27,7 @@ use blaze_manifest::lock::{Checksum, Lock, LockId};
 use blaze_own::Alloc;
 use blaze_proc_macro::comptime_patch::{COMPTIME_PATCH_VERSION, ElisionVerdict, check_sources_elision, is_patched_crate, normalize_crate_name};
 use blaze_proc_macro::hook::ComptimePatch;
-use blaze_proc_macro::module::{LockedPackages, ModuleError, find_module};
+use blaze_proc_macro::module::{LockedPackages, ModuleError};
 use blaze_unit_graph::{Unit, UnitKind};
 use blaze_world::procs::{MacroIdentity, Unidentified, git_folders, identify};
 use bstd::cx::Cx;
@@ -46,6 +46,43 @@ const OUT_DOMAIN: &str = "blaze-cli macro module out 1";
 const ELIDED_OUT_DOMAIN: &str = "blaze-cli macro module elided 1";
 /// The rule a refusal of this task names.
 const RULE: &str = "macros.rs";
+
+/// Registration retains a Missing key for the hook to reload after self-compilation.
+/// Only stale inputs take that route. Damaged records remain store failures.
+pub(crate) fn module_lookup_error(store: &std::path::Path, identity: &MacroIdentity, failure: ModuleError) -> ModuleError {
+    // read_module_by_key checks for a digest before verifying includes.
+    // A damaged sidecar still matters when all digests are absent.
+    if let ModuleError::Missing { key, .. } = &failure {
+        let dir = store.join("proc-macro/modules").join(key);
+        match blaze_proc_macro::include_reads::verify_sidecar(&dir) {
+            Ok(()) => return failure,
+            Err(error) if crate::native_module_compile::stale_include(&error) => return failure,
+            Err(error) => return ModuleError::Io { path: dir.join(blaze_proc_macro::include_reads::SIDECAR), error },
+        }
+    }
+    let ModuleError::Io { path, error } = &failure else { return failure };
+    if path.ends_with(blaze_proc_macro::include_reads::SIDECAR) && crate::native_module_compile::stale_include(error) {
+        return ModuleError::Missing {
+            name: identity.package.clone(),
+            version: identity.version.clone(),
+            key: identity.with_id(blaze_proc_macro::module::module_key),
+        };
+    }
+    failure
+}
+
+pub(crate) fn find_module(
+    modules: &std::path::Path,
+    identity: &MacroIdentity,
+) -> Result<(std::string::String, std::string::String), ModuleError> {
+    identity.with_id(|id| blaze_proc_macro::module::find_module(modules, id))
+        // find_module already verified the sidecar before returning Missing.
+        .map_err(|error| match error {
+            ModuleError::Missing { .. } => error,
+            ModuleError::Io { .. } | ModuleError::Digest { .. } | ModuleError::Macros { .. } => module_lookup_error(modules, identity, error),
+        })
+}
+
 /// The module store's folder under blaze's folder in the home (`<home>/.blaze`): its listing
 /// (one folder a module, named by the module's key, renamed into place whole by the bootstrap
 /// tool) is a `HomeListing` row of the leaf table, read with the layout (main.rs). It is in the
@@ -143,7 +180,7 @@ pub(crate) fn is_elision_candidate(unit: &Unit<'_>, lock: &Lock<'_>) -> bool {
         && blaze_proc_macro::patches::supports_proc_macro_version(name, unit.version.as_str())
         // The catalog cannot tell which derive_more exports the unit's features enable.
         && !matches!(normalize_crate_name(name).as_str(), "derive_more" | "derive_more_impl")
-        && lock.packages.get(unit.package.index()).is_some_and(|package| {
+        && lock.packages.get(unit.package.index()).map_or(false, |package| {
             package.source.is_crates_io() && matches!(package.checksum, Checksum::Sha256(_))
         })
 }
@@ -166,17 +203,20 @@ pub(crate) fn compute_elided_proc_macros(
     if !patched.clone().any(|(_, unit)| is_elision_candidate(unit, lock)) {
         return elided;
     }
-    let mut reverse = blaze_own::Vec::with_capacity_in(graph.units.len(), scratch);
-    reverse.resize_with(graph.units.len(), || blaze_own::Vec::new_in(scratch));
+    use blaze_run::guarded::GuardedVec;
+    let mut reverse = GuardedVec::with_capacity_in(graph.units.len(), scratch);
+    reverse.extend((0..graph.units.len()).map(|_| GuardedVec::new_in(scratch)));
     for (at, unit) in graph.units.iter().enumerate() {
         for dep in unit.deps.iter() {
-            reverse[dep.unit.index()].push(at);
+            // A missing dependency prevents proving coverage for any candidate.
+            let Some(consumers) = reverse.get_mut(dep.unit.index()) else { return elided };
+            consumers.push(at);
         }
     }
-    let mut declined = blaze_own::Vec::new_in(scratch);
-    let mut visited = blaze_own::Vec::with_capacity_in(graph.units.len(), scratch);
+    let mut declined = GuardedVec::new_in(scratch);
+    let mut visited = GuardedVec::with_capacity_in(graph.units.len(), scratch);
     visited.resize(graph.units.len(), false);
-    let mut pending = blaze_own::Vec::new_in(scratch);
+    let mut pending = GuardedVec::new_in(scratch);
     for (at, unit) in patched {
         let subject = subject(unit);
         if !is_elision_candidate(unit, lock) {
@@ -184,9 +224,13 @@ pub(crate) fn compute_elided_proc_macros(
             continue;
         }
         visited.fill(false);
-        visited[at] = true;
+        let (Some(mark), Some(consumers)) = (visited.get_mut(at), reverse.get(at)) else {
+            elided.clear();
+            return elided;
+        };
+        *mark = true;
         pending.clear();
-        pending.extend_from_slice(&reverse[at]);
+        pending.extend_from_slice(consumers);
         let mut covered = true;
         let label = std::format!("{} {}", unit.name.as_str(), unit.version.as_str());
         let mut check_source = |text: &str, edition: Edition| {
@@ -194,14 +238,18 @@ pub(crate) fn compute_elided_proc_macros(
                 && matches!(check_sources_elision(&label, &[(text, edition)], scratch), ElisionVerdict::Elided { .. })
         };
         while let Some(consumer) = pending.pop() {
-            if core::mem::replace(&mut visited[consumer], true) {
+            let (Some(mark), Some(unit), Some(next)) = (visited.get_mut(consumer), graph.units.get(consumer), reverse.get(consumer)) else {
+                covered = false;
+                break;
+            };
+            if core::mem::replace(mark, true) {
                 continue;
             }
-            if !check_unit_sources(consumer, &graph.units[consumer], &mut check_source) {
+            if !check_unit_sources(consumer, unit, &mut check_source) {
                 covered = false;
                 break;
             }
-            pending.extend_from_slice(&reverse[consumer]);
+            pending.extend_from_slice(next);
         }
         if covered {
             elided.push(subject);
@@ -246,7 +294,7 @@ pub(crate) fn plan_elision(
     let mut bytes = bstd::mem::Bytes::new_in(frame, "reflect patch consumer source");
     compute_elided_proc_macros(mode, names.graph(), lock, |at, unit, check_source| {
         let Some(Some(krate)) = world.crate_of_unit.get(at) else { return false };
-        let Some(krate) = world.crates.get(*krate as usize) else { return false };
+        let Some(krate) = world.crates.get(blaze_own::Int::widen_to::<usize>(*krate)) else { return false };
         if unit.for_host || world.corrections.iter().any(|correction| {
             correction.package == unit.name.as_str() && correction.version == unit.version.as_str()
         }) {
@@ -254,7 +302,7 @@ pub(crate) fn plan_elision(
         }
         let input = &krate.input;
         let prefix = |path: &str, dir: &str| {
-            dir.is_empty() || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))
+            dir.is_empty() || path.strip_prefix(dir).map_or(false, |tail| tail.starts_with('/'))
         };
         if let Some(root_path) = input.root.strip_prefix("/0/") {
             let Some(dir) = input.shown_from.strip_prefix("/0/") else { return false };
@@ -327,17 +375,10 @@ pub(crate) fn plan_elision(
 /// graph is scratch, made over `scratch` and dropped here.
 pub(crate) fn parts(graph_source: ContentId, graph_record: &[u8], scratch: Alloc<'_>) -> Result<std::vec::Vec<(Name, ContentId), Global>, blaze_unit_graph::record::RecordRefused> {
     let decoded = blaze_unit_graph::record::decode(graph_record, scratch)?;
-    let made = parts_of(graph_source, &decoded.graph, scratch);
+    let made = parts_of_subjects(graph_source, macro_subjects(&decoded.graph), scratch);
     let mut parts = std::vec::Vec::with_capacity_in(made.len(), Global);
     parts.extend_from_slice(&made);
     Ok(parts)
-}
-
-/// The `MacroModule` parts of the decoded graph `graph` over the graph source `graph_source`
-/// ([`parts`]'s one maker): for a reader that already holds the decoded graph (engine_units.rs
-/// discover, over the names world's), so the graph section is decoded once a command.
-pub(crate) fn parts_of<A: core::alloc::Allocator>(graph_source: ContentId, graph: &blaze_unit_graph::UnitGraph<'_>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
-    parts_of_subjects(graph_source, macro_subjects(graph), alloc)
 }
 
 /// Each proc-macro unit's subject ([`subject`]), in the graph's order (repeats kept).
@@ -417,22 +458,22 @@ pub(crate) fn seal_part_source_with_dep_probes<'s>(
 }
 
 /// The `MacroModule` parts of the proc-macro crates `subjects` over the graph source
-/// `graph_source`: [`parts_of`] without the graph, for a reader of the crate list's macro table
+/// `graph_source`: [`parts`] without the graph, for a reader of the crate list's macro table
 /// (crate_list.rs version 6, engine_units.rs `read_back`: no graph decoded under a standing
 /// graph). Sorted by subject, each once.
-pub(crate) fn parts_of_subjects<A: core::alloc::Allocator>(graph_source: ContentId, subjects: impl Iterator<Item = ContentId>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
+pub(crate) fn parts_of_subjects<'s>(graph_source: ContentId, subjects: impl Iterator<Item = ContentId>, alloc: Alloc<'s>) -> crate::guarded::Scratch<'s, (Name, ContentId)> {
     let coarse_graph = CoarseDigest::new(graph_source);
-    let mut parts = blaze_own::Vec::new_in(alloc);
+    let mut parts = with alloc = alloc { crate::guarded::Scratch::new() };
     scope(|snap| {
         for subject in subjects {
             let proof = seal_part_source(snap, coarse_graph, subject);
             let source = proof.key();
             proof.discard();
-            parts.push((Name::new(Kind::MacroModule, subject), source));
+            with alloc = alloc { parts.push((Name::new(Kind::MacroModule, subject), source)); }
         }
     });
     parts.sort_unstable_by_key(|(name, _)| name.subject);
-    parts.dedup_by_key(|(name, _)| name.subject);
+    crate::guarded::dedup_sorted_by_key(&mut parts, |(name, _)| name.subject);
     parts
 }
 
@@ -548,12 +589,14 @@ pub(crate) fn list(
                                 Ok(live_hex) => Err(MacroListFailure::Probes(
                                     crate::scripts::ProbeSetupError::from_str(
                                         crate::scripts::ProbeErrorKind::PlannedDrift,
-                                        bstd::mem::format_in!(
+                                        blaze_own::text::format(
                                             cx.frame(),
-                                            "live C-probe or derived-fact pin identity changed after planning {} (planned {}, now {}); refusing to file drifted result under planned task key",
-                                            unit.name.as_str(),
-                                            planned_hex.as_str(),
-                                            live_hex.as_str()
+                                            core::format_args!(
+                                                "live C-probe or derived-fact pin identity changed after planning {} (planned {}, now {}); refusing to file drifted result under planned task key",
+                                                unit.name.as_str(),
+                                                planned_hex.as_str(),
+                                                live_hex.as_str()
+                                            ),
                                         )
                                         .as_str(),
                                         probes.shared(),
@@ -626,9 +669,11 @@ pub(crate) fn classify_self_compile_error<'b>(
     held: &'b Frame,
 ) -> Did<'b> {
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
-    let words = bstd::mem::format_in!(
+    let words = blaze_own::text::format(
         held,
-        "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+        core::format_args!(
+            "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+        ),
     );
     if why.is_timed_out() {
         return Did::Hole(
@@ -678,28 +723,30 @@ pub(crate) fn run<'b>(
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under BLAZE_HOME or HOME, and neither is set"));
     };
     let modules = home_root.store_dir();
-    if crates.is_none() {
-        let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
-            let mut wants = blaze_own::Vec::with_capacity_in(1, held);
-            wants.push(Want { name: Name::unit_graph(), home: Name::unit_graph() });
-            return Ok(Did::Need(wants));
-        };
-        let read = crate::work::payload(&cx, store, graph, frame)?;
-        // The task's frame carries no header: erased here, for this task's scratch.
-        let scratch = blaze_own::Erased::new(frame);
-        let listed = match lock {
-            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, &[], scratch.handle()),
-            None => Err(MacrosError::NoLock),
-        };
-        match listed {
-            Ok(listed) => *crates = Some(std::sync::Arc::new(listed)),
-            Err(error) => {
-                let words = bstd::mem::format_in!(held, "the proc-macro crates of the graph could not be listed: {error}");
-                return Ok(Did::Hole(refused("the macro crates could not be listed"), held_str(words.as_str(), held)));
+    let crates = match crates {
+        Some(listed) => listed,
+        None => {
+            let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
+                let mut wants = blaze_own::Vec::with_capacity_in(1, held);
+                wants.push(Want { name: Name::unit_graph(), home: Name::unit_graph() });
+                return Ok(Did::Need(wants));
+            };
+            let read = crate::work::payload(&cx, store, graph, frame)?;
+            // The task's frame carries no header: erased here, for this task's scratch.
+            let scratch = blaze_own::Erased::new(frame);
+            let listed = match lock {
+                Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, &[], scratch.handle()),
+                None => Err(MacrosError::NoLock),
+            };
+            match listed {
+                Ok(listed) => crates.insert(std::sync::Arc::new(listed)),
+                Err(error) => {
+                    let words = blaze_own::text::format(held, core::format_args!("the proc-macro crates of the graph could not be listed: {error}"));
+                    return Ok(Did::Hole(refused("the macro crates could not be listed"), held_str(words.as_str(), held)));
+                }
             }
         }
-    }
-    let crates = crates.as_ref().expect("listed above");
+    };
     let at = crates.partition_point(|(subject, _)| *subject < name.subject);
     let Some(entry) = crates.get(at).filter(|(subject, _)| *subject == name.subject) else {
         return Ok(Did::FailedSaying(refused("a macro crate the graph does not name"), "a `MacroModule` part names a crate this command's graph does not hold"));
@@ -707,16 +754,16 @@ pub(crate) fn run<'b>(
     let listed = match &entry.1 {
         Ok(listed) => listed,
         Err(MacroListFailure::Unidentified(why)) => {
-            let words = bstd::mem::format_in!(held, "proc-macro module not looked up: {why}");
+            let words = blaze_own::text::format(held, core::format_args!("proc-macro module not looked up: {why}"));
             return Ok(Did::FailedSaying(refused("a macro crate without a module identity"), held_str(words.as_str(), held)));
         }
         Err(MacroListFailure::Probes(why)) => {
-            let words = bstd::mem::format_in!(held, "proc-macro dependency probe identity refused: {why}");
+            let words = blaze_own::text::format(held, core::format_args!("proc-macro dependency probe identity refused: {why}"));
             return Ok(Did::Hole(refused("the proc-macro's dependency probe identity could not be verified"), held_str(words.as_str(), held)));
         }
     };
     let identity = &listed.identity;
-    let found = identity.with_id(|id| find_module(&modules, id));
+    let found = find_module(&modules, identity);
     match found {
         Ok((_key, module_sha256)) => {
             let mut made = Made::new_in(name, held);
@@ -732,7 +779,7 @@ pub(crate) fn run<'b>(
                 match crate::native_module_compile::single_flight_proc_macro(
                     &modules,
                     &key,
-                    || match identity.with_id(|id| find_module(&modules, id)) {
+                    || match find_module(&modules, identity) {
                         Ok((_, digest)) => Ok(Some(digest)),
                         Err(ModuleError::Missing { .. }) => Ok(None),
                         Err(error) => Err(crate::native_module_compile::SelfCompileError::StoreError(error.to_string())),
@@ -752,11 +799,13 @@ pub(crate) fn run<'b>(
                     }
                 }
             }
-            let words = bstd::mem::format_in!(
+            let words = blaze_own::text::format(
                 held,
-                "{package} {version}: no compiled proc-macro module in {} (key {key}) and no on-disk checkout ({}) was available for native self-compilation (no rustc fallback, rules 1 & 3)",
-                modules.join("proc-macro/modules").display(),
-                place.checkout_shown(),
+                core::format_args!(
+                    "{package} {version}: no compiled proc-macro module in {} (key {key}) and no on-disk checkout ({}) was available for native self-compilation (no rustc fallback, rules 1 & 3)",
+                    modules.join("proc-macro/modules").display(),
+                    place.checkout_shown(),
+                ),
             );
             // Filed: the store's listing is in this part's key ([`MODULE_LISTING`]), and a
             // member's files are too (its `MacroFiles` row), so the failure stands until a
@@ -764,7 +813,7 @@ pub(crate) fn run<'b>(
             Ok(Did::FailedSaying(refused("a proc-macro module the store lacks"), held_str(words.as_str(), held)))
         }
         Err(error) => {
-            let words = bstd::mem::format_in!(held, "the proc-macro module store: {error}");
+            let words = blaze_own::text::format(held, core::format_args!("the proc-macro module store: {error}"));
             Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)))
         }
     }
@@ -819,7 +868,7 @@ mod tracked_key_tests {
     ///     never `Did::FailedSaying`, so it is never persisted as a cached refusal record;
     ///     deterministic compile failures still map to `Did::FailedSaying`.
     #[test]
-    fn compiler_identity_moves_module_key_and_missing_host_tool_is_never_cached_refusal() {
+    fn compiler_identity_moves_module_key_and_missing_host_tool_is_never_cached_refusal() -> Result<(), bstd::mem::MemError> {
         use blaze_drive::{Kind, Name};
         use blaze_ids::producer::{Producers, Scripts};
         use blaze_proc_macro::module::{CrateId, Source, module_key};
@@ -854,7 +903,7 @@ mod tracked_key_tests {
         // (b) Missing host tool (`blaze-fact-shim` / probe open / MissingHostTool) must return
         // `Did::Hole` (never persisted as a cached refusal), while deterministic compile errors
         // still return `Did::FailedSaying`.
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)?;
         let task_name = Name::new(Kind::MacroModule, subject_of("variadics_please", "1.1.0"));
 
         let missing_shim = UnitScriptError::Native(NativeUnitError::Facts {
@@ -936,13 +985,14 @@ mod tracked_key_tests {
             ),
             "concurrency gate timeout must return Did::Hole (never cached as a refusal)",
         );
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod elision_tests {
     use super::{ComptimePatch, Edition, Lock, LockId, compute_elided_proc_macros, has_source_indirection};
-    use blaze_own::{Alloc, String, Vec};
+    use blaze_own::{Alloc, String};
     use blaze_unit_graph::{HostFeatureSide, Resolver, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     fn unit<'a>(at: u32, name: &str, kind: UnitKind<'a>, alloc: Alloc<'a>) -> Unit<'a> {
@@ -954,19 +1004,19 @@ mod elision_tests {
             kind,
             for_host,
             feature_side: if for_host { HostFeatureSide::Host } else { HostFeatureSide::Target },
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust edition"),
+            edition: edition::PackageEdition { syntax: edition::Edition::Edition2024, blaze: None },
             crate_name: String::from_str_in(name, alloc),
             root: String::from_str_in("src/lib.rs", alloc),
-            features: Vec::new_in(alloc),
-            cfg: Vec::new_in(alloc),
-            deps: Vec::new_in(alloc),
+            features: blaze_unit_graph::scratch(alloc),
+            cfg: blaze_unit_graph::scratch(alloc),
+            deps: blaze_unit_graph::scratch(alloc),
             build_script: None,
             links: None,
         }
     }
 
     #[test]
-    fn scans_transitive_consumers_and_declines_mixed_package_origins() {
+    fn scans_transitive_consumers_and_declines_mixed_package_origins() -> Result<(), blaze_manifest::lock::LockRefused<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let lock = Lock::read(br#"
 version = 4
@@ -984,8 +1034,8 @@ version = "1.0.219"
 [[package]]
 name = "consumer"
 version = "1.0.219"
-"#, alloc).expect("lock with a registry package and a local package of the same subject");
-        let mut graph = UnitGraph { units: Vec::new_in(alloc), resolver: Resolver::V2, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+"#, alloc)?;
+        let mut graph = UnitGraph { units: blaze_unit_graph::scratch(alloc), resolver: Resolver::V2, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) };
         graph.units.push(unit(0, "serde_derive", UnitKind::ProcMacro, alloc));
         let mut bridge = unit(2, "bridge", UnitKind::Lib, alloc);
         bridge.deps.push(UnitDep { name: String::from_str_in("serde_derive", alloc), unit: UnitId(0) });
@@ -1012,6 +1062,7 @@ version = "1.0.219"
 
         graph.units.push(unit(1, "serde_derive", UnitKind::ProcMacro, alloc));
         assert!(scan(&graph, covered).is_empty());
+        Ok(())
     }
 
     #[test]

@@ -1,18 +1,15 @@
 use super::*;
 
 pub(super) const PATH_FIRST: TokenSet =
-    TokenSet::new(&[IDENT, T![self], T![super], T![crate], T![Self], T![:], T![<]]);
+    TokenSet::new(&[IDENT, SELF_KW, SUPER_KW, CRATE_KW, SELF_TYPE_KW, COLON, L_ANGLE]);
 
 pub(super) fn is_path_start<S: Sink>(p: &Parser<'_, S>) -> bool {
-    is_use_path_start(p) || p.at(T![<]) || p.at(T![Self])
+    is_use_path_start(p) || p.at(L_ANGLE) || p.at(SELF_TYPE_KW)
 }
 
 pub(super) fn is_use_path_start<S: Sink>(p: &Parser<'_, S>) -> bool {
-    match p.current() {
-        IDENT | T![self] | T![super] | T![crate] => true,
-        T![:] if p.at(T![::]) => true,
-        _ => false,
-    }
+    let kind = p.current();
+    matches!(kind, IDENT | SELF_KW | SUPER_KW | CRATE_KW) || (kind == COLON && p.at(COLON2))
 }
 
 pub(super) fn use_path<S: Sink>(p: &mut Parser<'_, S>) {
@@ -67,22 +64,22 @@ fn path_for_qualifier<S: Sink>(
     mut qual: CompletedMarker,
 ) -> CompletedMarker {
     loop {
-        if p.at(T![::]) && !(mode == Mode::Use && matches!(p.nth(2), T![*] | T!['{'])) {
+        if p.at(COLON2) && !(mode == Mode::Use && matches!(p.nth(2), STAR | L_CURLY)) {
             let path = qual.precede(p);
-            p.bump(T![::]);
+            p.bump(COLON2);
             path_segment(p, mode, false);
             let path = path.complete(p, PATH);
             qual = path;
         } else if mode == Mode::Type
             && p.blaze_comptime_enabled()
-            && p.at(T![.])
-            && !p.at(T![..])
+            && p.at(DOT)
+            && !p.at(DOT2)
             && p.nth_at(1, IDENT)
         {
             // Blaze comptime field-type projection in type position (`f.ty`, `Option<f.ty>`),
             // strictly gated on Blaze editions / extensions.
             let path = qual.precede(p);
-            p.bump(T![.]);
+            p.bump(DOT);
             path_segment(p, mode, false);
             let path = path.complete(p, PATH);
             qual = path;
@@ -101,27 +98,29 @@ fn path_segment<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, first: bool) -> Opti
     // test qual_paths
     // type X = <A as B>::Output;
     // fn foo() { <usize as Default>::default(); }
-    if first && p.at(T![<]) {
+    if first && p.at(L_ANGLE) {
         let m = p.start();
-        p.bump(T![<]);
+        p.bump(L_ANGLE);
         // test_err angled_path_without_qual
         // type X = <()>;
         // type Y = <A as B>;
-        types::type_(p);
-        if p.eat(T![as]) {
-            if is_use_path_start(p) {
-                types::path_type_bounds(p, true);
-            } else {
-                p.error("expected a trait");
+        p.without_cast_type(|p| {
+            types::type_(p);
+            if p.eat(AS_KW) {
+                if is_use_path_start(p) {
+                    types::path_type_bounds(p, true);
+                } else {
+                    p.error("expected a trait");
+                }
             }
-        }
-        p.expect(T![>]);
+        });
+        p.expect_token(R_ANGLE);
         m.complete(p, TYPE_ANCHOR);
-        if !p.at(T![::]) {
+        if !p.at(COLON2) {
             p.error("expected `::`");
         }
     } else {
-        let mut empty = if first { !p.eat(T![::]) } else { true };
+        let mut empty = if first { !p.eat(COLON2) } else { true };
         if p.at_ts(PATH_NAME_REF_KINDS) {
             // test crate_path
             // use crate::foo;
@@ -131,9 +130,9 @@ fn path_segment<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, first: bool) -> Opti
             let recover_set = match mode {
                 Mode::Use => items::ITEM_RECOVERY_SET,
                 Mode::Attr => {
-                    items::ITEM_RECOVERY_SET.union(TokenSet::new(&[T![']'], T![=], T![#]]))
+                    items::ITEM_RECOVERY_SET.union(TokenSet::new(&[R_BRACK, EQ, POUND]))
                 }
-                Mode::Vis => items::ITEM_RECOVERY_SET.union(TokenSet::new(&[T![')']])),
+                Mode::Vis => items::ITEM_RECOVERY_SET.union(TokenSet::new(&[R_PAREN])),
                 Mode::Type => TYPE_PATH_SEGMENT_RECOVERY_SET,
                 Mode::Expr => EXPR_PATH_SEGMENT_RECOVERY_SET,
             };
@@ -157,32 +156,32 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
     // type F = Start::(Middle) -> (Middle)::End;
     // type GenericArg = S<Start(Middle)::End>;
     let m;
-    if p.at(T![::]) && matches!(p.nth(2), T![<] | T!['(']) {
+    if p.at(COLON2) && matches!(p.nth(2), L_ANGLE | L_PAREN) {
         m = p.start();
-        p.bump(T![::]);
-    } else if (p.current() == T![<] && p.nth(1) != T![=]) || p.current() == T!['('] {
+        p.bump(COLON2);
+    } else if (p.current() == L_ANGLE && p.nth(1) != EQ) || p.current() == L_PAREN {
         m = p.start();
     } else {
         return;
     }
     let current = p.current();
-    if current == T![<] {
+    if current == L_ANGLE {
         // test_err generic_arg_list_recover
         // type T = T<0, ,T>;
         // type T = T::<0, ,T>;
         p.with_unions(true, |p| {
             delimited(
                 p,
-                T![<],
-                T![>],
-                T![,],
+                L_ANGLE,
+                R_ANGLE,
+                COMMA,
                 || "expected generic argument".into(),
                 generic_args::GENERIC_ARG_FIRST,
                 generic_args::generic_arg,
             )
         });
         m.complete(p, GENERIC_ARG_LIST);
-    } else if p.nth_at(1, T![..]) {
+    } else if p.nth_at(1, DOT2) {
         // test return_type_syntax_in_path
         // fn foo<T>()
         // where
@@ -190,9 +189,9 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
         //     method(..): Send,
         //     method::(..): Send,
         // {}
-        p.bump(T!['(']);
-        p.bump(T![..]);
-        p.expect(T![')']);
+        p.bump(L_PAREN);
+        p.bump(DOT2);
+        p.expect_token(R_PAREN);
         m.complete(p, RETURN_TYPE_SYNTAX);
     } else {
         // test path_fn_trait_args
@@ -203,9 +202,9 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
         p.with_unions(true, |p| {
             delimited(
                 p,
-                T!['('],
-                T![')'],
-                T![,],
+                L_PAREN,
+                R_PAREN,
+                COMMA,
                 || "expected type".into(),
                 types::TYPE_FIRST,
                 |p| {
@@ -218,6 +217,7 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
         });
         m.complete(p, PARENTHESIZED_ARG_LIST);
         opt_ret_type(p);
+        types::opt_slash_effect_row(p);
     }
 }
 

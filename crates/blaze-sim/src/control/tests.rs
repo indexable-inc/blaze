@@ -113,7 +113,9 @@ fn the_macro_names_each_plant_and_its_invariant_by_its_pattern() {
 #[test]
 fn a_typed_control_whose_clean_run_fails_is_blocked_naming_the_plant() {
     let (judged, _) = judged(64, |tape, plant: CounterPlant| counter(tape, plant, Clean::Reports));
-    let failed = judged.expect_err("a control whose clean run fails is refused");
+    let Err(failed) = judged else {
+        panic!("a control whose clean run fails is refused");
+    };
     assert!(failed.blocked(), "{failed}");
     assert_eq!(failed.refusal(0), Some(Refusal::Blocked));
     assert!(
@@ -130,10 +132,11 @@ fn a_typed_control_whose_clean_run_fails_is_blocked_naming_the_plant() {
 /// control from a missed one by type, not by words.
 #[test]
 fn a_blocked_control_unwinds_with_a_payload_that_says_blocked() {
-    let payload = catch_unwind(AssertUnwindSafe(|| {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         controls(Config::cases(16), |tape, plant: CounterPlant| counter(tape, plant, Clean::Reports));
-    }))
-    .expect_err("a blocked control fails its test");
+    })) else {
+        panic!("a blocked control fails its test");
+    };
     let failed = payload
         .downcast_ref::<ControlsFailed>()
         .unwrap_or_else(|| panic!("a control's payload is a `ControlsFailed`"));
@@ -163,7 +166,9 @@ fn a_plant_caught_by_another_invariant_and_one_missed_are_each_refused_by_name()
         };
         counter(tape, planted, Clean::Holds)
     });
-    let failed = judged.expect_err("a plant caught by the wrong invariant is refused");
+    let Err(failed) = judged else {
+        panic!("a plant caught by the wrong invariant is refused");
+    };
     assert!(!failed.blocked());
     assert_eq!(failed.plants(), 2);
     assert_eq!(failed.refusal(0), Some(Refusal::OtherInvariant));
@@ -216,13 +221,14 @@ impl Plant<CounterBroken> for HandPlant {
 
 #[test]
 fn a_plant_variant_left_out_of_all_fails_naming_the_enum() {
-    let payload = catch_unwind(AssertUnwindSafe(|| {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         let _ = judged(16, |tape, plant: HandPlant| {
             let planted = if plant == HandPlant::Listed { CounterPlant::Unbounded } else { CounterPlant::None };
             counter(tape, planted, Clean::Holds)
         });
-    }))
-    .expect_err("a plant left out of `ALL` fails the test");
+    })) else {
+        panic!("a plant left out of `ALL` fails the test");
+    };
     let said = payload
         .downcast_ref::<String>()
         .cloned()
@@ -308,8 +314,9 @@ fn a_plant_caught_saying_the_words_passes() {
 
 #[test]
 fn an_oracle_that_misses_the_plant_is_refused_as_missed() {
-    let failed = judged_by_text(Bug::None, Bug::None, "past its bound", counter_by_text)
-        .expect_err("a control whose plant is the clean code is refused");
+    let Err(failed) = judged_by_text(Bug::None, Bug::None, "past its bound", counter_by_text) else {
+        panic!("a control whose plant is the clean code is refused");
+    };
     assert_eq!(failed.refusal(0), Some(Refusal::Missed));
     assert_eq!(
         failed.message,
@@ -319,8 +326,9 @@ fn an_oracle_that_misses_the_plant_is_refused_as_missed() {
 
 #[test]
 fn a_plant_caught_with_other_words_is_refused_quoting_them() {
-    let failed = judged_by_text(Bug::None, Bug::Unbounded, "lost a message", counter_by_text)
-        .expect_err("a control caught with other words is refused");
+    let Err(failed) = judged_by_text(Bug::None, Bug::Unbounded, "lost a message", counter_by_text) else {
+        panic!("a control caught with other words is refused");
+    };
     assert_eq!(failed.refusal(0), Some(Refusal::OtherInvariant));
     let said = failed.message.as_str();
     assert!(
@@ -361,8 +369,9 @@ fn a_plant_caught_by_another_check_first_passes_a_control_naming_the_later_one()
 #[test]
 fn a_control_whose_words_no_case_says_is_refused_with_the_count_and_the_first_other_text() {
     let calls = core::cell::Cell::new(0);
-    let failed = judged_by_text(Bug::None, Bug::Unbounded, "check C", two_checks(&calls))
-        .expect_err("a control whose words no case says is refused");
+    let Err(failed) = judged_by_text(Bug::None, Bug::Unbounded, "check C", two_checks(&calls)) else {
+        panic!("a control whose words no case says is refused");
+    };
     assert_eq!(failed.refusal(0), Some(Refusal::OtherInvariant));
     let said = failed.message.as_str();
     let count: u32 = said
@@ -378,14 +387,15 @@ fn a_control_whose_words_no_case_says_is_refused_with_the_count_and_the_first_ot
 
 #[test]
 fn a_plant_caught_by_a_panic_is_not_the_oracle_catching_it() {
-    let failed = judged_by_text(Bug::None, Bug::Unbounded, "past its bound", |tape, bug| {
+    let Err(failed) = judged_by_text(Bug::None, Bug::Unbounded, "past its bound", |tape, bug| {
         let steps = tape.below(8, "steps");
         if bug == Bug::Unbounded && steps > 4 {
             panic!("the count is past its bound");
         }
         Ok(())
-    })
-    .expect_err("a plant caught by a panic, not the oracle, is refused");
+    }) else {
+        panic!("a plant caught by a panic, not the oracle, is refused");
+    };
     assert_eq!(failed.refusal(0), Some(Refusal::OtherInvariant));
     let said = failed.message.as_str();
     assert!(
@@ -398,8 +408,9 @@ fn a_plant_caught_by_a_panic_is_not_the_oracle_catching_it() {
 /// (i) for the text form too: the clean run's failure names the plant and is BLOCKED.
 #[test]
 fn a_text_control_whose_clean_run_fails_is_blocked_naming_the_plant() {
-    let failed = judged_by_text(Bug::AlwaysReports, Bug::Unbounded, "past its bound", counter_by_text)
-        .expect_err("a control whose clean run fails is refused");
+    let Err(failed) = judged_by_text(Bug::AlwaysReports, Bug::Unbounded, "past its bound", counter_by_text) else {
+        panic!("a control whose clean run fails is refused");
+    };
     assert!(failed.blocked());
     let said = failed.message.as_str();
     assert!(
@@ -417,10 +428,11 @@ fn a_text_control_whose_clean_run_fails_is_blocked_naming_the_plant() {
 
 #[test]
 fn a_text_control_unwinds_with_the_typed_payload() {
-    let payload = catch_unwind(AssertUnwindSafe(|| {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         control(Config::cases(16), Bug::None, Bug::None, "past its bound", counter_by_text);
-    }))
-    .expect_err("a missed plant fails its test");
+    })) else {
+        panic!("a missed plant fails its test");
+    };
     let failed = payload
         .downcast_ref::<ControlsFailed>()
         .unwrap_or_else(|| panic!("a control's payload is a `ControlsFailed`"));

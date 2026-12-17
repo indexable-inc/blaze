@@ -46,16 +46,16 @@ impl Rgb {
             [b'#', rest @ ..] => rest,
             _ => bytes,
         };
-        if hex.len() != 6 {
-            return None;
-        }
-        let Some(r) = hex_byte(hex[0], hex[1]) else {
+        let &[rh, rl, gh, gl, bh, bl] = hex else {
             return None;
         };
-        let Some(g) = hex_byte(hex[2], hex[3]) else {
+        let Some(r) = hex_byte(rh, rl) else {
             return None;
         };
-        let Some(b) = hex_byte(hex[4], hex[5]) else {
+        let Some(g) = hex_byte(gh, gl) else {
+            return None;
+        };
+        let Some(b) = hex_byte(bh, bl) else {
             return None;
         };
         Some(Rgb { r, g, b })
@@ -79,25 +79,25 @@ impl Rgb {
     /// Nearest xterm-256 palette index (16..=255) by squared RGB distance across the 6×6×6 cube
     /// and 24-step grayscale ramp. Pure `const fn`, zero lookup tables.
     pub const fn to_ansi256(self) -> u8 {
-        const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
-
-        let ri = nearest_cube_idx(self.r);
-        let gi = nearest_cube_idx(self.g);
-        let bi = nearest_cube_idx(self.b);
-        let cube_rgb = Rgb::new(CUBE[ri], CUBE[gi], CUBE[bi]);
-        let cube_idx = 16 + ri.to_le_bytes()[0] * 36 + gi.to_le_bytes()[0] * 6 + bi.to_le_bytes()[0];
+        let (ri, r) = nearest_cube_channel(self.r);
+        let (gi, g) = nearest_cube_channel(self.g);
+        let (bi, b) = nearest_cube_channel(self.b);
+        let cube_rgb = Rgb::new(r, g, b);
+        let cube_idx = 16 + ri * 36 + gi * 6 + bi;
         let cube_dist = dist_sq(self, cube_rgb);
 
         // Grayscale ramp: indices 232..=255 represent gray levels 8, 18, ..., 238.
-        let avg = (widen_channel(self.r) + widen_channel(self.g) + widen_channel(self.b) + 1) / 3;
-        let gray_step = if avg < 8 {
+        // Round once in channel-sum units. Rounding the mean first moves
+        // colors just below the midpoint onto the brighter step.
+        let sum = widen_channel(self.r) + widen_channel(self.g) + widen_channel(self.b);
+        let gray_step = if sum < 3 * 8 {
             0
-        } else if avg > 238 {
+        } else if sum > 3 * 238 {
             23
         } else {
-            (avg - 8 + 5) / 10
+            (sum - 3 * 8 + 15) / 30
         };
-        let gray_step = if gray_step > 23 { 23 } else { gray_step.to_le_bytes()[0] };
+        let [gray_step, _] = gray_step.to_le_bytes();
         let gray_val = 8 + gray_step * 10;
         let gray_rgb = Rgb::new(gray_val, gray_val, gray_val);
         let gray_idx = 232 + gray_step;
@@ -128,14 +128,14 @@ const fn widen_channel(channel: u8) -> u16 {
 }
 
 const fn signed_channel(channel: u8) -> i32 {
-    crate::u16_to_u32(widen_channel(channel)).cast_signed()
+    i32::from_le_bytes([channel, 0, 0, 0])
 }
 
 const fn lerp_channel(a: u8, b: u8, num: u16, den: u16) -> u8 {
     let a = signed_channel(a);
     let b = signed_channel(b);
-    let n = crate::u16_to_u32(num).cast_signed();
-    let d = crate::u16_to_u32(den).cast_signed();
+    let n = i32::from_le_bytes(crate::u16_to_u32(num).to_le_bytes());
+    let d = i32::from_le_bytes(crate::u16_to_u32(den).to_le_bytes());
     let diff = b - a;
     let delta = if diff >= 0 {
         (diff * n + d / 2) / d
@@ -148,18 +148,20 @@ const fn lerp_channel(a: u8, b: u8, num: u16, den: u16) -> u8 {
     } else if out > 255 {
         255
     } else {
-        out.to_le_bytes()[0]
+        let [channel, ..] = out.to_le_bytes();
+        channel
     }
 }
 
-const fn nearest_cube_idx(c: u8) -> usize {
-    if c < 48 {
-        0
-    } else if c < 115 {
-        1
-    } else {
-        let idx = (crate::u16_to_usize(widen_channel(c)) - 35) / 40;
-        if idx > 5 { 5 } else { idx }
+// Return the cube coordinate and its intensity together, rounding midpoint ties up.
+const fn nearest_cube_channel(c: u8) -> (u8, u8) {
+    match c {
+        0..=47 => (0, 0),
+        48..=114 => (1, 95),
+        115..=154 => (2, 135),
+        155..=194 => (3, 175),
+        195..=234 => (4, 215),
+        235..=255 => (5, 255),
     }
 }
 
@@ -167,7 +169,7 @@ const fn dist_sq(a: Rgb, b: Rgb) -> u32 {
     let dr = signed_channel(a.r) - signed_channel(b.r);
     let dg = signed_channel(a.g) - signed_channel(b.g);
     let db = signed_channel(a.b) - signed_channel(b.b);
-    (dr * dr + dg * dg + db * db).cast_unsigned()
+    u32::from_le_bytes((dr * dr + dg * dg + db * db).to_le_bytes())
 }
 
 /// Built-in named theme presets selectable via `BLAZE_THEME=<name>` or `preset = "..."` in
@@ -481,17 +483,14 @@ impl Theme {
             return Ok(false);
         }
         if self.mono {
-            return match fallback {
-                Token::Dim => {
-                    out.write_str("\x1b[2m")?;
-                    Ok(true)
-                }
-                _ if bold => {
-                    out.write_str("\x1b[1m")?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            };
+            if fallback == Token::Dim {
+                out.write_str("\x1b[2m")?;
+            } else if bold {
+                out.write_str("\x1b[1m")?;
+            } else {
+                return Ok(false);
+            }
+            return Ok(true);
         }
         if terminal.ground == Ground::Light || depth == Depth::Ansi16 {
             let sgr = terminal.sgr(fallback);
@@ -527,8 +526,8 @@ impl Theme {
         }
     }
 
-    /// Writes `text` painted with `rgb` (or `fallback` on 16-color / light terminals), closing
-    /// with `\x1b[0m` whenever SGR was emitted.
+    /// Paints plain text with `rgb` (or `fallback` on 16-color / light terminals), stripping
+    /// control characters and closing with `\x1b[0m` whenever SGR was emitted.
     pub fn write_styled(
         self,
         out: &mut dyn fmt::Write,
@@ -542,7 +541,9 @@ impl Theme {
             return Ok(());
         }
         let styled = self.write_fg(out, terminal, rgb, fallback, bold)?;
-        out.write_str(text)?;
+        for part in text.split(char::is_control) {
+            out.write_str(part)?;
+        }
         if styled {
             out.write_str("\x1b[0m")?;
         }
@@ -561,7 +562,8 @@ impl Theme {
         if depth == Depth::None {
             return Ok(false);
         }
-        if self.mono || terminal.ground == Ground::Light || depth == Depth::Ansi16 {
+        // A custom theme can make the selected foreground and background identical.
+        if self.mono || terminal.ground == Ground::Light || depth == Depth::Ansi16 || self.track == self.text {
             out.write_str("\x1b[7m")?;
             return Ok(true);
         }
@@ -577,7 +579,11 @@ impl Theme {
             Depth::Ansi256 => {
                 let bg = self.track.to_ansi256();
                 let fg = self.text.to_ansi256();
-                write!(out, "\x1b[1;48;5;{bg};38;5;{fg}m")?;
+                if bg == fg {
+                    out.write_str("\x1b[7m")?;
+                } else {
+                    write!(out, "\x1b[1;48;5;{bg};38;5;{fg}m")?;
+                }
                 Ok(true)
             }
             Depth::Ansi16 | Depth::None => Ok(false),
@@ -657,7 +663,8 @@ fn strip_toml_comment(line: &str) -> &str {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'#' => return &line[..idx],
+            // An ASCII '#' always starts at a UTF-8 boundary.
+            None if b == b'#' => return line.get(..idx).unwrap_or(line),
             None => {}
         }
     }
@@ -665,9 +672,10 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn toml_value(s: &str, line: usize) -> Result<&str, ThemeParseError> {
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"') || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')) {
-        Ok(&s[1..s.len() - 1])
+    if let Some(value) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Ok(value)
+    } else if let Some(value) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        Ok(value)
     } else if !s.is_empty() && !s.contains('"') && !s.contains('\'') {
         Ok(s)
     } else {
@@ -779,6 +787,26 @@ mod tests {
             .write_styled(&mut buf_mono, &term(Depth::True, Ground::Dark), Theme::MONO.accent, Token::Running, true, "blaze")
             .unwrap();
         assert_eq!(buf_mono.as_str(), "\x1b[1mblaze\x1b[0m");
+    }
+
+    #[test]
+    fn ansi256_gray_rounds_once_at_the_true_midpoint() {
+        // The midpoint between gray levels 8 and 18 is 13.
+        assert_eq!(Rgb::new(12, 13, 13).to_ansi256(), 232);
+        assert_eq!(Rgb::new(13, 13, 13).to_ansi256(), 233);
+        assert_eq!(Rgb::new(13, 13, 14).to_ansi256(), 233);
+    }
+
+    #[test]
+    fn selected_text_survives_palette_collisions() {
+        let mut theme = Theme { track: Rgb::new(0, 0, 0), text: Rgb::new(1, 1, 1), ..Theme::GRUVBOX };
+        let mut out = LineBuf::<64>::new();
+        assert!(theme.write_selected_start(&mut out, &term(Depth::Ansi256, Ground::Dark)).unwrap());
+        assert_eq!(out.as_str(), "\x1b[7m");
+        out.clear();
+        theme.text = theme.track;
+        assert!(theme.write_selected_start(&mut out, &term(Depth::True, Ground::Dark)).unwrap());
+        assert_eq!(out.as_str(), "\x1b[7m");
     }
 
     #[test]

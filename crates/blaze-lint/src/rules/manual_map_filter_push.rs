@@ -1,8 +1,7 @@
 #![blaze::spelling_table = "Vec push and control-flow spellings checked by manual-map-filter-push"]
 //! `manual-map-filter-push` (`blaze::manual_map_filter_push`): warns on imperative
 //! map-and-push or filter-and-push loops (`let mut out = Vec::new(); for x in xs {
-//! [if p(x) {] out.push(f(x)); [}] }`), suggesting declarative `.iter().filter(...).map(...)
-//! .collect_in(...)` / fused iterator pipelines.
+//! [if p(x) {] out.push(f(x)); [}] }`), suggesting `extend_from_iter` on a capability vector.
 //!
 //! Carefully skips:
 //! - temporary vectors immediately consumed by the next `for` loop (deferred to
@@ -15,13 +14,12 @@
 //! - test code (`TestBits::ANY`) and `#[allow(blaze::manual_map_filter_push)]` /
 //!   `#[expect(blaze::manual_map_filter_push)]` / `#![allow(blaze::manual_map_filter_push)]`.
 
-use crate::engine::K;
 use crate::rules::func_scan::{
     Binding, VecInitializer, matches_temp_vec_second_loop, range_has_assignment,
     range_has_early_exit, range_mentions_ident,
 };
 use crate::rules::scope_track::is_locally_allowed;
-use crate::rules::{Kind, Module, Sink, View, find_loop_body_open};
+use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -29,20 +27,18 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualMapFilterPush,
     name: "manual-map-filter-push",
     lint: "manual_map_filter_push",
-    version: 2,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "manual-map-push",
-            message: "imperative map-and-push loop: replace with `.iter().map(|...| ...).collect_in(...)` \
-                      (or `.collect()`) to fuse iteration and avoid repeated growth checks \
-                      (`#[allow(blaze::manual_map_filter_push)]` to silence)",
+            message: "imperative map-and-push loop: use `out.extend_from_iter(iter.map(...))` \
+                      on `blaze_own::cap::Vec` with `using alloc: Alloc<'_>`",
         },
         Kind {
             name: "manual-filter-map-push",
-            message: "imperative filter-and-push loop: replace with `.iter().filter(|...| ...).map(|...| ...).collect_in(...)` \
-                      (or `.filter_map(...)`) for a fused declarative pipeline \
-                      (`#[allow(blaze::manual_map_filter_push)]` to silence)",
+            message: "imperative filter-and-push loop: use `out.extend_from_iter(iter.filter_map(...))` \
+                      on `blaze_own::cap::Vec` with `using alloc: Alloc<'_>`",
         },
     ],
 };
@@ -122,57 +118,8 @@ fn matches_sole_push(view: &View<'_, '_>, from: usize, to: usize, name: &str) ->
 /// Matches `from..to` consisting solely of `if <pure_cond> { <name>.push(<pure_expr>)[;] }[;]`
 /// (no `else` branch; supports both `if <cond>` and `if let <pat> = <expr>`).
 fn matches_sole_if_push(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> bool {
-    if from >= to || !view.is_ident(from, "if") {
-        return false;
-    }
-    let Some(then_open) = find_loop_body_open(view, from + 1) else {
-        return false;
-    };
-    if then_open >= to {
-        return false;
-    }
-    let Some(then_close) = view.closing(then_open) else {
-        return false;
-    };
-    if then_close >= to {
-        return false;
-    }
-    let mut after = then_close + 1;
-    if after < to && view.punct(after, b';') {
-        after += 1;
-    }
-    if after != to {
-        return false;
-    }
-    let cond_from = if view.is_ident(from + 1, "let") {
-        let mut cur = from + 2;
-        let mut found_eq = None;
-        // Bounded: scans pattern to top-level `=` before `then_open`.
-        while cur < then_open {
-            if let Some(tok) = view.tok(cur) {
-                match tok.k {
-                    K::P(b'(' | b'[' | b'{') => {
-                        let Some(close) = view.closing(cur) else { return false };
-                        if close >= then_open {
-                            return false;
-                        }
-                        cur = close + 1;
-                        continue;
-                    }
-                    K::P(b'=') if !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') => {
-                        found_eq = Some(cur + 1);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            cur += 1;
-        }
-        let Some(eq_after) = found_eq else { return false };
-        eq_after
-    } else {
-        from + 1
-    };
+    let Some((cond_from, _, then_open, then_close)) = super::manual_any_all_find::match_sole_if_no_else(view, from, to)
+    else { return false };
     if range_has_early_exit(view, cond_from, then_open)
         || range_has_assignment(view, cond_from, then_open)
         || range_mentions_ident(view, cond_from, then_open, name)
@@ -188,6 +135,17 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::ManualMapFilterPush;
+
+    #[test]
+    fn pipe_predicates_and_postfix_match_preserve_early_exits() {
+        assert_eq!(found(R,
+            "fn f() { let mut v = Vec::new(); for x in xs { if x |> keep { v.push(x.match { y => y }); } } }",
+            FILE), [("manual-filter-map-push", "for x in xs")]);
+        none(R, &[
+            "fn f() { let mut v = Vec::new(); for x in xs { if x |> keep { v.push(x.match { y => read(y)? }); } } }",
+            "fn f() { let mut v = Vec::new(); inline for x in xs { v.push(x |> map); } }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {
@@ -246,7 +204,7 @@ mod tests {
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
         let msg = message(&only, src, &out, &out.list[0]);
-        assert!(msg.as_str().contains(".collect_in("), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains(".extend_from_iter("), "msg: {}", msg.as_str());
     }
 
     #[test]

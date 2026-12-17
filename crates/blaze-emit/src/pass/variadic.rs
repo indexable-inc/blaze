@@ -51,7 +51,7 @@ use blaze_lir::{Op, Scalar, Ty};
 
 use super::{EmitError, Loc, Pass, Regs, unsupported};
 use crate::Os;
-use crate::enc::{Size, X9};
+use crate::enc::{SP, Size, X9};
 
 /// Why a function whose OWN signature is variadic is not emitted (pass.rs, `emit`): a C-variadic
 /// definition in Rust (`unsafe extern "C" fn f(x: i32, mut args: ...)`, the unstable
@@ -109,13 +109,14 @@ fn var_class(ty: Ty) -> Result<Scalar, VarRefusal> {
         s @ (Scalar::I32 | Scalar::I64 | Scalar::Ptr | Scalar::F64) => Ok(s),
         Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::F32 => Err(VarRefusal::Unpromoted),
         Scalar::I128 => Err(VarRefusal::Wide),
-        _ => Err(VarRefusal::NotScalar),
+        Scalar::None | Scalar::F16 | Scalar::F128 | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => Err(VarRefusal::NotScalar),
     }
 }
 
 /// The outgoing area for `slots` stacked variable arguments: 8 bytes each, rounded up to 16.
 pub(crate) const fn area_of(slots: u32) -> u32 {
-    (8 * slots).next_multiple_of(16)
+    let bytes = 8 * slots;
+    bytes + (bytes & 8)
 }
 
 /// The offset of the first stacked variable argument's slot, past the named stacked arguments
@@ -123,14 +124,30 @@ pub(crate) const fn area_of(slots: u32) -> u32 {
 /// offset is from here. Both AArch64 emitters place by it (this module's `place_varargs`, opt
 /// isel.rs `Op::Call`).
 pub(crate) const fn slots_base(named_end: u32) -> u32 {
-    named_end.next_multiple_of(8)
+    named_end + (named_end.wrapping_neg() & 7)
 }
 
 /// The outgoing area of a call whose named stacked arguments end at `named_end` and which
 /// stacks `slots` variable ones from [`slots_base`]: rounded up to 16 (AAPCS64 keeps `sp`
 /// 16-aligned at a public interface).
 pub(crate) const fn call_area(named_end: u32, slots: u32) -> u32 {
-    (slots_base(named_end) + area_of(slots)).next_multiple_of(16)
+    // Count the bounded named area and the variable slots together before
+    // rounding. An 8-byte named slot and one vararg fit in the same 16 bytes.
+    area_of(slots_base(named_end) / 8 + slots)
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_call_area_rounds_once_after_the_last_slot() {
+    // Apple packs narrow named arguments. Linux uses a full eight bytes.
+    for named in [1, 4, 8] {
+        assert_eq!(call_area(named, 1), 16);
+        assert_eq!(call_area(named, 2), 32);
+        assert_eq!(call_area(named, 3), 32);
+    }
+    assert_eq!(call_area(16, 1), 32);
+    let limit = super::stack::MOST_AREA;
+    assert_eq!(call_area(limit - 24, 1), limit - 16);
 }
 
 /// The place of the next variable argument, of type `ty`, on `os`: `regs` is the register walk
@@ -217,7 +234,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 // reads the slot's low 4 bytes (little-endian), of a `long`, a pointer or a
                 // `double` all 8.
                 self.ld_sp(X9, self.cell_of(value.index()) + area);
-                self.st_sp_sized(Size::X, X9, base + offset);
+                self.st_sp_sized(Size::X, base + offset);
             }
         }
         Ok(area)
@@ -225,6 +242,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Closes the outgoing area [`Pass::place_varargs`] opened: `add sp, sp, #area`.
     pub(super) fn close_varargs(&mut self, area: u32) {
-        self.close_area(area);
+        self.add_area(SP, area);
     }
 }

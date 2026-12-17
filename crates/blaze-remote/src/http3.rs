@@ -38,11 +38,11 @@ use blaze_http::h3::{
     self, ClientConfig, ConnId, Early, Endpoint, Event, Length, Range, RequestEnd, RequestId,
     ResponseHead, Trust, Wire,
 };
-use blaze_own::{Alloc, BTreeMap, SharedAlloc, String, Vec, format_in};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, DropWith, FixedVec, SharedAlloc, String, Vec, cap, format_in, replace_linear};
 
 use crate::{
-    bucket::{Asked, Asks, Bucket, Counts, Failure, Misuse, Op, Replies, Reply, Ticket},
-    http::{Want, anonymous, reply},
+    bucket::{Asked, Asks, Bucket, Counts, Failure, Misuse, Op, Payload, Replies, Reply, Ticket},
+    http::{Want, anonymous, reply_for},
     name::ObjectName,
     s3,
     settings::TRANSPORT_SETTING,
@@ -117,31 +117,7 @@ impl core::error::Error for NotAnOrigin<'_> {}
 /// The origin of `public_url`, which is `https://<host>[:<port>]` with no path, as
 /// [`crate::settings`] checks.
 pub fn origin(public_url: &str) -> Result<Origin<'_>, NotAnOrigin<'_>> {
-    let refused = NotAnOrigin { public_url };
-    let authority = public_url.strip_prefix("https://").ok_or(refused)?.trim_end_matches('/');
-    if authority.is_empty() || authority.contains(['/', '@', '?', '#']) {
-        return Err(refused);
-    }
-    // An IPv6 literal is bracketed, as in a URL; otherwise a port follows the last colon.
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, rest) = bracketed.split_once(']').ok_or(refused)?;
-            match rest {
-                "" => (host, HTTPS_PORT),
-                _ => {
-                    let port = rest.strip_prefix(':').ok_or(refused)?;
-                    (host, port.parse::<u16>().map_err(|_| refused)?)
-                }
-            }
-        }
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, port.parse::<u16>().map_err(|_| refused)?),
-            None => (authority, HTTPS_PORT),
-        },
-    };
-    if host.is_empty() {
-        return Err(refused);
-    }
+    let (host, authority, port) = crate::settings::parse_origin(public_url).ok_or(NotAnOrigin { public_url })?;
     Ok(Origin { host, authority, port })
 }
 
@@ -151,12 +127,16 @@ struct Pending<'a, 's> {
     ticket: Ticket,
     object: ObjectName,
     want: Want,
+    range: Option<(u64, u64)>,
     head: Option<ResponseHead<'s>>,
-    body: Vec<u8, Alloc<'a>>,
+    most: u64,
+    body: Payload<'a, u8>,
 }
 
 /// Why an ask was not handed to the core.
 enum NotAsked<'s> {
+    Invalid,
+    Address(s3::Error),
     /// It is not an anonymous read: it must be signed, and goes over HTTP/1.1 only.
     Signed,
     /// The QUIC connection could not be opened.
@@ -184,12 +164,27 @@ pub struct H3BucketOpts<'k, 'a, 's, W: Wire> {
     pub alloc: Alloc<'a>,
 }
 
+/// Reuse the endpoint allocator for both datagram columns. This owner can drop independently
+/// when `into_wire` moves the wire out of the bucket.
+struct Receive<'s> {
+    shared: SharedAlloc<'s>,
+    bytes: cap::Vec<u8>,
+    ends: cap::Vec<(SocketAddr, usize)>,
+}
+
+impl Drop for Receive<'_> {
+    fn drop(&mut self) {
+        let alloc = Alloc::from(self.shared);
+        replace_linear(&mut self.bytes, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.ends, cap::Vec::new()).drop_with(alloc);
+    }
+}
+
 /// The bucket's anonymous reads over HTTP/3, on `W`: answers in `'a` (the machines'), the
 /// endpoint in `'s`.
 pub struct H3Bucket<'a, 's, W: Wire> {
     wire: W,
     endpoint: Endpoint<'s>,
-    shared: SharedAlloc<'s>,
     alloc: Alloc<'a>,
     peer: SocketAddr,
     host: String<Alloc<'a>>,
@@ -199,12 +194,11 @@ pub struct H3Bucket<'a, 's, W: Wire> {
     pending: BTreeMap<RequestId, Pending<'a, 's>, Alloc<'a>>,
     answered: Replies<'a>,
     /// Tickets the server sent, newest last, at most [`TICKETS_KEPT`].
-    tickets: Vec<h3::Ticket<'s>, SharedAlloc<'s>>,
+    tickets: FixedVec<h3::Ticket<'s>, TICKETS_KEPT>,
     /// The datagrams of one wait, copied out so the clock is advanced before the core is
     /// handed them: their bytes end to end, and each one's sender and end. Kept between waits
     /// (cleared at each), so a wait allocates only when it receives more than any before.
-    came: Vec<u8, SharedAlloc<'s>>,
-    came_ends: Vec<(SocketAddr, usize), SharedAlloc<'s>>,
+    receive: Receive<'s>,
     counts: Counts,
 }
 
@@ -232,26 +226,24 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         Ok(H3Bucket {
             wire,
             endpoint,
-            shared,
             alloc,
             peer,
-            host: String::from_str_in(host, alloc),
-            authority: String::from_str_in(authority, alloc),
-            public_url: String::from_str_in(public_url.trim_end_matches('/'), alloc),
+            host: String::try_from_str_in(host, alloc)?,
+            authority: String::try_from_str_in(authority, alloc)?,
+            public_url: String::try_from_str_in(public_url.trim_end_matches('/'), alloc)?,
             conn: None,
             pending: BTreeMap::new_in(alloc),
-            answered: Vec::new_in(alloc),
-            tickets: Vec::new_in(shared),
-            came: Vec::new_in(shared),
-            came_ends: Vec::new_in(shared),
+            answered: Replies::new(alloc),
+            tickets: FixedVec::new(),
+            receive: Receive { shared, bytes: cap::Vec::new(), ends: cap::Vec::new() },
             counts: Counts::default(),
         })
     }
 
     /// The tickets the server sent since the last call, oldest first: the driver writes them
     /// to [`TICKETS_FILE`].
-    pub fn take_tickets(&mut self) -> Vec<h3::Ticket<'s>, SharedAlloc<'s>> {
-        core::mem::replace(&mut self.tickets, Vec::new_in(self.shared))
+    pub fn take_tickets(&mut self) -> FixedVec<h3::Ticket<'s>, TICKETS_KEPT> {
+        core::mem::take(&mut self.tickets)
     }
 
     /// The wire, for a driver or a test to look at.
@@ -269,21 +261,27 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         if !anonymous(op) {
             return Err(NotAsked::Signed);
         }
+        if !crate::http::valid_request(op) {
+            return Err(NotAsked::Invalid);
+        }
         // The URL is made in the machines' allocator and dropped here; the core takes its
         // path in its own.
-        let url = s3::public(&self.public_url, op.name(), self.alloc);
-        let path = String::from_str_in(&url[self.public_url.len()..], self.shared);
-        let authority = String::from_str_in(&self.authority, self.shared);
+        let url = s3::public(&self.public_url, op.name(), self.alloc).map_err(NotAsked::Address)?;
+        let path = url.strip_prefix(self.public_url.as_str()).ok_or(NotAsked::Invalid)?;
+        let refused = |why| NotAsked::Address(s3::Error::Allocation(why));
+        let path = String::try_from_str_in(path, self.receive.shared).map_err(refused)?;
+        let authority = String::try_from_str_in(&self.authority, self.receive.shared).map_err(refused)?;
         let (early, want) = match *op {
-            Op::Get { range: Some((at, len)), most, .. } => {
-                let range = Range { at, len: len.max(1) };
-                let length = Length::AtMost(most.min(len));
+            Op::Get { range: Some((at, len)), .. } => {
+                let range = Range { at, len };
+                let length = Length::Exactly(len);
                 (Early::get(authority, path, Some(range), length, deadline), Want::Get { ranged: true })
             }
             Op::Get { most, .. } => {
                 (Early::get(authority, path, None, Length::AtMost(most), deadline), Want::Get { ranged: false })
             }
-            _ => (Early::head(authority, path, deadline), Want::Head),
+            Op::Head { .. } => (Early::head(authority, path, deadline), Want::Head),
+            Op::Put { .. } | Op::Begin { .. } | Op::Part { .. } | Op::Finish { .. } => return Err(NotAsked::Signed),
         };
         let conn = match self.conn {
             Some(conn) => conn,
@@ -300,6 +298,8 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
     /// Why `object` was not asked, in the machines' allocator.
     fn not_asked(&self, object: &ObjectName, why: &NotAsked<'_>) -> String<Alloc<'a>> {
         match why {
+            NotAsked::Invalid => format_in!(self.alloc, "{object}: invalid cache object or byte range"),
+            NotAsked::Address(why) => format_in!(self.alloc, "{object}: {why}"),
             NotAsked::Signed => format_in!(
                 self.alloc,
                 "{object}: only an anonymous read of a public object goes over HTTP/3; a signed request goes over HTTP/1.1"
@@ -320,26 +320,30 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
     }
 
     /// The reply to a read that ended `end`.
-    fn ended(&self, pending: Pending<'a, 's>, end: RequestEnd<'s>) -> Reply<'a> {
-        let Pending { object, want, head, body, .. } = pending;
-        match end {
+    fn ended(&self, pending: Pending<'a, 's>, end: RequestEnd<'s>) -> Result<Reply<'a>, AllocFailure> {
+        let Pending { object, want, head, body, range, .. } = pending;
+        Ok(match end {
             RequestEnd::Done => {
                 let Some(head) = head else {
-                    return Reply::Failed { why: format_in!(self.alloc, "{object}: the HTTP/3 answer ended with no head") };
+                    return Ok(Reply::Failed { why: format_in!(self.alloc, "{object}: the HTTP/3 answer ended with no head") });
                 };
-                // The two fields the reply reads, as an HTTP/1.1 answer gives them.
+                // ResponseHead retains only one value per field. Repeated QPACK fields
+                // must be rejected by the endpoint before it constructs this head.
                 let length = head.content_length.map(|len| format_in!(self.alloc, "{len}"));
-                let mut headers = [("", ""); 2];
-                let mut fields = 0;
-                if let Some(etag) = &head.etag {
-                    headers[fields] = ("etag", etag.as_str());
-                    fields += 1;
+                let fields = [
+                    head.content_range.as_ref().map(|span| ("content-range", span.as_str())),
+                    head.etag.as_ref().map(|etag| ("etag", etag.as_str())),
+                    length.as_ref().map(|len| ("content-length", len.as_str())),
+                ];
+                let mut headers = [("", ""); 3];
+                let count = fields.iter().flatten().count();
+                let Some(headers) = headers.get_mut(..count) else {
+                    return Ok(Reply::Failed { why: format_in!(self.alloc, "{object}: too many HTTP/3 response fields") });
+                };
+                for (slot, field) in headers.iter_mut().zip(fields.into_iter().flatten()) {
+                    *slot = field;
                 }
-                if let Some(length) = &length {
-                    headers[fields] = ("content-length", length.as_str());
-                    fields += 1;
-                }
-                reply(&object, want, head.status, &headers[..fields], body, self.alloc)
+                reply_for(&object, want, head.status, headers, body, self.alloc, range)?
             }
             RequestEnd::TimedOut => Reply::TimedOut,
             RequestEnd::NotStarted { why } => Reply::Failed { why: self.quic_failed(&object, &why) },
@@ -350,7 +354,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             },
             // This bucket never cancels: a machine's ask is answered or times out.
             RequestEnd::Cancelled => Reply::Failed { why: format_in!(self.alloc, "{object}: the read was cancelled") },
-        }
+        })
     }
 
     /// Every datagram the core has, onto the wire.
@@ -372,17 +376,27 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                 Event::ResponseData { request, bytes } => {
                     self.endpoint.consumed_response(request, bytes.len());
                     if let Some(pending) = self.pending.get_mut(&request) {
-                        pending.body.extend_from_slice(&bytes);
+                        if crate::wide(bytes.len()) > pending.most.saturating_sub(crate::wide(pending.body.len())) {
+                            self.fail_request(request, &"HTTP/3 data exceeded the requested byte limit");
+                        } else if let Err(error) = pending.body.try_extend_from_slice(&bytes) {
+                            if let Some(pending) = self.pending.remove(&request) {
+                                self.refused(request, pending, error);
+                            }
+                        }
                     }
                 }
                 Event::RequestEnded { request, end } => {
                     if let Some(pending) = self.pending.remove(&request) {
                         let ticket = pending.ticket;
-                        let reply = self.ended(pending, end);
-                        if let Reply::Got { bytes, .. } = &reply {
-                            self.counts.received += bytes.len() as u64;
+                        match self.ended(pending, end) {
+                            Ok(reply) => {
+                                if let Reply::Got { bytes, .. } = &reply {
+                                    self.counts.received = self.counts.received.saturating_add(crate::wide(bytes.len()));
+                                }
+                                self.answered.push((ticket, reply));
+                            }
+                            Err(why) => self.answered.refuse(why),
                         }
-                        self.answered.push((ticket, reply));
                     }
                 }
                 Event::ConnectionClosed { conn, .. } => {
@@ -391,24 +405,50 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                     }
                 }
                 Event::Ticket { ticket } => {
-                    if self.tickets.len() >= TICKETS_KEPT {
-                        // At most TICKETS_KEPT (4): the shift is of three.
-                        self.tickets.remove_shift(0);
+                    if let Err(mut newest) = self.tickets.try_push(ticket) {
+                        // Shift the four entries towards the front, evicting the oldest.
+                        for slot in self.tickets.iter_mut().rev() {
+                            core::mem::swap(slot, &mut newest);
+                        }
                     }
-                    self.tickets.push(ticket);
                 }
                 // A client endpoint serves nothing, and the rest are WebTransport's.
-                _ => {}
+                Event::SessionRequest { .. } | Event::SessionOpened { .. } | Event::SessionClosed { .. }
+                | Event::StreamOpened { .. } | Event::StreamData { .. } | Event::StreamFinished { .. }
+                | Event::StreamReset { .. } | Event::StreamStopped { .. } | Event::StreamSent { .. }
+                | Event::StreamAcked { .. } | Event::StreamsAvailable { .. } | Event::Datagram { .. }
+                | Event::Refused { .. } | Event::Request { .. } => {}
             }
+        }
+    }
+
+    /// A local allocation failed after the endpoint accepted a request. Release it
+    /// before reporting the refusal, even when no response could be buffered.
+    fn refused(&mut self, request: RequestId, pending: Pending<'a, 's>, why: AllocFailure) {
+        match self.endpoint.cancel(request) {
+            Ok(()) => self.answered.refuse(why),
+            Err(cancel) => {
+                let why = format_in!(self.alloc, "{}: {why}, cancellation failed: {cancel}", pending.object);
+                self.answered.push((pending.ticket, Reply::Failed { why }));
+            }
+        }
+    }
+
+    fn fail_request(&mut self, request: RequestId, why: &dyn fmt::Display) {
+        if let Some(pending) = self.pending.remove(&request) {
+            let detail = match self.endpoint.cancel(request) {
+                Ok(()) => format_in!(self.alloc, "{}: {why}", pending.object),
+                Err(error) => format_in!(self.alloc, "{}: {why}, cancellation failed: {error}", pending.object),
+            };
+            let reply = Reply::Failed { why: detail };
+            self.answered.push((pending.ticket, reply));
         }
     }
 
     /// Fails every read still waiting, saying `why`.
     fn fail_pending(&mut self, why: &dyn fmt::Display) {
-        let pending = core::mem::replace(&mut self.pending, BTreeMap::new_in(self.alloc));
-        for (_, pending) in pending {
-            let reply = Reply::Failed { why: format_in!(self.alloc, "{}: {why}", pending.object) };
-            self.answered.push((pending.ticket, reply));
+        while let Some((&request, _)) = self.pending.first_key_value() {
+            self.fail_request(request, why);
         }
     }
 
@@ -421,10 +461,10 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             self.pump();
             self.flush();
             if !self.answered.is_empty() || self.pending.is_empty() {
-                return core::mem::replace(&mut self.answered, Vec::new_in(self.alloc));
+                return core::mem::replace(&mut self.answered, Replies::new(self.alloc));
             }
             if cap.is_some_and(|cap| now >= cap) {
-                return Vec::new_in(self.alloc);
+                return Replies::new(self.alloc);
             }
             let Some(next) = self.endpoint.next_deadline() else {
                 self.fail_pending(&"the HTTP/3 core holds no deadline while reads wait on it (a bug in the core)");
@@ -433,42 +473,80 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             let until = cap.map_or(next, |cap| cap.min(next));
             // Copied out, so the clock is advanced before the core is handed them (the driver
             // contract's first step).
-            self.came.clear();
-            self.came_ends.clear();
-            let (came, came_ends) = (&mut self.came, &mut self.came_ends);
+            let alloc = Alloc::from(self.receive.shared);
+            let (came, came_ends) = (&mut self.receive.bytes, &mut self.receive.ends);
+            came.clear();
+            came_ends.clear();
+            let mut oversized = false;
+            let mut refused = None;
             Wire::wait(&mut self.wire, until, &mut |from, bytes| {
-                came.extend_from_slice(bytes);
-                came_ends.push((from, came.len()));
+                if refused.is_some() {
+                    return;
+                }
+                // Bound both packet storage and the table, including empty datagrams.
+                if oversized || bytes.len() > 65_535 || came_ends.len() >= 4096 || bytes.len() > (8 << 20) - came.len() {
+                    oversized = true;
+                    return;
+                }
+                with alloc = alloc {
+                    if let Err(error) = came.try_extend_from_slice(bytes) {
+                        refused = Some(error);
+                    } else if let Err(error) = came_ends.try_push((from, came.len())) {
+                        refused = Some(error.why);
+                    }
+                };
             });
+            if let Some(why) = refused {
+                let pending = core::mem::replace(&mut self.pending, BTreeMap::new_in(self.alloc));
+                for (request, read) in pending {
+                    self.refused(request, read, why);
+                }
+                return core::mem::replace(&mut self.answered, Replies::new(self.alloc));
+            }
+            if oversized {
+                self.fail_pending(&"HTTP/3 datagram batch exceeded receive limits");
+                return core::mem::replace(&mut self.answered, Replies::new(self.alloc));
+            }
             let now = self.wire.now();
             self.endpoint.advance_clock(now);
             let mut start = 0;
-            for &(from, end) in self.came_ends.iter() {
-                self.endpoint.received(from, &self.came[start..end]);
+            for &(from, end) in self.receive.ends.as_slice() {
+                let Some(packet) = self.receive.bytes.as_slice().get(start..end) else {
+                    self.fail_pending(&"invalid HTTP/3 datagram boundary");
+                    return core::mem::replace(&mut self.answered, Replies::new(self.alloc));
+                };
+                self.endpoint.received(from, packet);
                 start = end;
             }
         }
         self.fail_pending(&format_args!("the HTTP/3 core made no progress in {TURNS_MOST_PER_WAIT} turns of one wait"));
-        core::mem::replace(&mut self.answered, Vec::new_in(self.alloc))
+        core::mem::replace(&mut self.answered, Replies::new(self.alloc))
     }
 }
 
 impl<'a, W: Wire> Bucket<'a> for H3Bucket<'a, '_, W> {
     fn now_ms(&mut self) -> u64 {
-        self.wire.now().as_millis() as u64
+        u64::try_from(self.wire.now().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn send(&mut self, asked: Asks<'a>) {
         let now = self.wire.now();
         self.endpoint.advance_clock(now);
         for Asked { ticket, op, deadline_ms } in asked {
-            self.counts.requests += 1;
+            self.counts.requests = self.counts.requests.saturating_add(1);
             let object = *op.name();
             match self.ask(&op, Duration::from_millis(deadline_ms)) {
                 Ok((request, want)) => {
-                    let body = Vec::new_in(self.alloc);
-                    self.pending.insert(request, Pending { ticket, object, want, head: None, body });
+                    let body = Payload::new(self.alloc);
+                    let most = op.receives();
+                    let range = if let Op::Get { range, .. } = op { range } else { None };
+                    let pending = Pending { ticket, object, want, head: None, most, body, range };
+                    if let Err(error) = self.pending.try_insert(request, pending) {
+                        let (request, pending) = error.value;
+                        self.refused(request, pending, error.why);
+                    }
                 }
+                Err(NotAsked::Address(s3::Error::Allocation(why))) => self.answered.refuse(why),
                 Err(why) => {
                     let why = self.not_asked(&object, &why);
                     self.answered.push((ticket, Reply::Failed { why }));
@@ -524,14 +602,18 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
 
     fn send(&mut self, asked: Asks<'a>) {
         let (h1_now, h3_now) = (self.h1.now_ms(), self.h3.now_ms());
-        let (mut to_h3, mut to_h1) = (Vec::new_in(self.h3.alloc), Vec::new_in(self.h3.alloc));
+        let (mut to_h3, mut to_h1) = (Asks::new(self.h3.alloc), Asks::new(self.h3.alloc));
         for mut it in asked {
             if anonymous(&it.op) {
-                it.deadline_ms = it.deadline_ms.saturating_sub(h1_now) + h3_now;
+                it.deadline_ms = it.deadline_ms.saturating_sub(h1_now).saturating_add(h3_now);
                 to_h3.push(it);
             } else {
                 to_h1.push(it);
             }
+        }
+        if let Some(cause) = to_h3.failure().or(to_h1.failure()) {
+            self.h3.answered.refuse(cause);
+            return;
         }
         if !to_h3.is_empty() {
             self.h3.send(to_h3);
@@ -542,7 +624,7 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
     }
 
     fn in_flight(&self) -> usize {
-        self.h3.in_flight() + self.h1.in_flight()
+        self.h3.in_flight().saturating_add(self.h1.in_flight())
     }
 
     fn wait(&mut self) -> Replies<'a> {
@@ -556,7 +638,7 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
                 return Bucket::wait(&mut self.h3);
             }
             let mut out = self.h1.ready();
-            let cap = self.h3.wire.now() + MIXED_SLICE;
+            let cap = self.h3.wire.now().saturating_add(MIXED_SLICE);
             out.extend(self.h3.wait_until(Some(cap)));
             if !out.is_empty() {
                 return out;
@@ -569,29 +651,46 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
 
     fn counts(&self) -> Counts {
         let (a, b) = (self.h3.counts(), self.h1.counts());
-        Counts { requests: a.requests + b.requests, sent: a.sent + b.sent, received: a.received + b.received }
+        Counts {
+            requests: a.requests.saturating_add(b.requests),
+            sent: a.sent.saturating_add(b.sent),
+            received: a.received.saturating_add(b.received),
+        }
     }
 }
 
-/// The tickets file's bytes for `tickets`, in `alloc`: at most the [`TICKETS_KEPT`] newest of
+/// Append a tickets file to `out`, taking at most the [`TICKETS_KEPT`] newest of
 /// those within the bounds [`decode_tickets`] holds a file to.
-pub fn encode_tickets<'o>(tickets: &[h3::Ticket<'_>], alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
-    let fits = |it: &&h3::Ticket<'_>| it.server_name.len() <= TICKET_NAME_MOST && it.bytes.len() <= TICKET_BYTES_MOST;
-    let fitting = tickets.iter().filter(fits).count();
-    let kept = fitting.min(TICKETS_KEPT);
-    let mut out = Vec::new_in(alloc);
-    out.extend_from_slice(TICKETS_MAGIC);
-    out.push(TICKETS_LAYOUT);
-    out.push(kept as u8);
-    for ticket in tickets.iter().filter(fits).skip(fitting - kept) {
-        out.extend_from_slice(&(ticket.server_name.len() as u16).to_le_bytes());
-        out.extend_from_slice(ticket.server_name.as_bytes());
-        out.extend_from_slice(&ticket.issued_unix_s.to_le_bytes());
-        out.extend_from_slice(&ticket.lifetime_s.to_le_bytes());
-        out.extend_from_slice(&(ticket.bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&ticket.bytes);
-    }
-    out
+pub fn encode_tickets(tickets: &[h3::Ticket<'_>], out: &mut cap::Vec<u8>, alloc: Alloc<'_>) -> Result<(), AllocFailure> {
+    let fitting = tickets.iter().filter_map(|ticket| {
+        if ticket.server_name.len() > TICKET_NAME_MOST || ticket.bytes.len() > TICKET_BYTES_MOST {
+            return None;
+        }
+        let Ok(name_len) = u16::try_from(ticket.server_name.len()) else { return None };
+        let Ok(bytes_len) = u32::try_from(ticket.bytes.len()) else { return None };
+        Some((ticket, name_len, bytes_len))
+    });
+    let count = fitting.clone().count();
+    let kept = u8::try_from(count.min(TICKETS_KEPT)).unwrap_or(u8::MAX);
+    let selected = fitting.skip(count - usize::from(kept));
+    // Bound by TICKETS_FILE_MOST. Reserve first so refusal leaves the sink intact.
+    let len = selected.clone().fold(TICKETS_MAGIC.len() + 2, |len, (ticket, _, _)| {
+        len + 2 + ticket.server_name.len() + 8 + 4 + 4 + ticket.bytes.len()
+    });
+    with alloc = alloc {
+        out.try_reserve(len)?;
+        out.try_extend_from_slice(TICKETS_MAGIC)?;
+        out.try_extend_from_slice(&[TICKETS_LAYOUT, kept])?;
+        for (ticket, name_len, bytes_len) in selected {
+            out.try_extend_from_slice(&name_len.to_le_bytes())?;
+            out.try_extend_from_slice(ticket.server_name.as_bytes())?;
+            out.try_extend_from_slice(&ticket.issued_unix_s.to_le_bytes())?;
+            out.try_extend_from_slice(&ticket.lifetime_s.to_le_bytes())?;
+            out.try_extend_from_slice(&bytes_len.to_le_bytes())?;
+            out.try_extend_from_slice(&ticket.bytes)?;
+        }
+    };
+    Ok(())
 }
 
 /// The most bytes a tickets file may be: its head and [`TICKETS_KEPT`] tickets at their
@@ -603,6 +702,8 @@ pub const TICKETS_FILE_MOST: usize =
 /// for it to be deleted: it holds only resumption tickets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TicketsRefused {
+    /// The endpoint could not retain a ticket.
+    Allocation(AllocFailure),
     /// Past [`TICKETS_FILE_MOST`].
     TooLong { len: usize },
     /// It does not start with [`TICKETS_MAGIC`].
@@ -631,6 +732,7 @@ impl fmt::Display for TicketsRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{TICKETS_FILE}: ")?;
         match *self {
+            TicketsRefused::Allocation(why) => return write!(f, "{why}"),
             TicketsRefused::TooLong { len } => write!(f, "{len} bytes, past the {TICKETS_FILE_MOST} a tickets file may be")?,
             TicketsRefused::NotATicketsFile => f.write_str("not a tickets file")?,
             TicketsRefused::NoLayout => f.write_str("no layout byte")?,
@@ -653,45 +755,51 @@ impl core::error::Error for TicketsRefused {}
 /// endpoint's, which [`Endpoint::add_ticket`] takes them from): one past its age
 /// ([`TICKET_AGE_MOST_S`], or its own lifetime if shorter) is left out, as the server would
 /// refuse it. A file of another layout or out of bounds is refused.
-pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>) -> Result<Vec<h3::Ticket<'s>, SharedAlloc<'s>>, TicketsRefused> {
+pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>) -> Result<FixedVec<h3::Ticket<'s>, TICKETS_KEPT>, TicketsRefused> {
     if bytes.len() > TICKETS_FILE_MOST {
         return Err(TicketsRefused::TooLong { len: bytes.len() });
     }
     let Some(rest) = bytes.strip_prefix(TICKETS_MAGIC.as_slice()) else {
         return Err(TicketsRefused::NotATicketsFile);
     };
-    let mut at = Reader { bytes: rest };
-    let layout = at.take(1).ok_or(TicketsRefused::NoLayout)?[0];
+    let (&layout, rest) = rest.split_first().ok_or(TicketsRefused::NoLayout)?;
     if layout != TICKETS_LAYOUT {
         return Err(TicketsRefused::Layout { layout });
     }
-    let count = usize::from(at.take(1).ok_or(TicketsRefused::NoCount)?[0]);
+    let (&count, rest) = rest.split_first().ok_or(TicketsRefused::NoCount)?;
+    let count = usize::from(count);
     if count > TICKETS_KEPT {
         return Err(TicketsRefused::TooMany { count });
     }
-    let mut out = Vec::with_capacity_in(count, alloc);
+    let mut at = Reader { bytes: rest };
+    let mut out = FixedVec::new();
     for i in 0..count {
         let short = TicketsRefused::Cut { ticket: i };
         let name_len = usize::from(at.u16().ok_or(short)?);
         if name_len > TICKET_NAME_MOST {
             return Err(TicketsRefused::NameTooLong { ticket: i, len: name_len });
         }
-        let name = core::str::from_utf8(at.take(name_len).ok_or(short)?).map_err(|_| TicketsRefused::NameNotUtf8 { ticket: i })?;
+        let name = match core::str::from_utf8(at.take(name_len).ok_or(short)?) {
+            Ok(name) => name,
+            Err(_) => return Err(TicketsRefused::NameNotUtf8 { ticket: i }),
+        };
         let issued_unix_s = at.u64().ok_or(short)?;
         let lifetime_s = at.u32().ok_or(short)?;
-        let len = at.u32().ok_or(short)? as usize;
+        let len = crate::index(at.u32().ok_or(short)?);
         if len > TICKET_BYTES_MOST {
             return Err(TicketsRefused::TicketTooLong { ticket: i, len });
         }
         let ticket = at.take(len).ok_or(short)?;
         let age_most = TICKET_AGE_MOST_S.min(u64::from(lifetime_s));
-        if now_unix_s < issued_unix_s.saturating_add(age_most) {
+        if now_unix_s.checked_sub(issued_unix_s).is_some_and(|age| age < age_most) {
+            let mut bytes = Vec::new_in(alloc);
+            bytes.try_extend_from_slice(ticket).map_err(TicketsRefused::Allocation)?;
             out.push(h3::Ticket {
-                server_name: String::from_str_in(name, alloc),
+                server_name: String::try_from_str_in(name, alloc).map_err(TicketsRefused::Allocation)?,
                 issued_unix_s,
                 lifetime_s,
-                bytes: Vec::from_slice_in(ticket, alloc),
-            });
+                bytes,
+            }).map_err(|full| TicketsRefused::TooMany { count: full.cap + 1 })?;
         }
     }
     if !at.bytes.is_empty() {
@@ -707,8 +815,8 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, rest) = self.bytes.split_at_checked(n)?;
-        self.bytes = rest;
+        let head = self.bytes.get(..n)?;
+        self.bytes = self.bytes.get(n..)?;
         Some(head)
     }
 

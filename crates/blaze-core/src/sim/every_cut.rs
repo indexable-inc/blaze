@@ -12,7 +12,7 @@
 //! takes changes the disk only as it completes (sim.rs: `Sim::complete`), and a write from
 //! memory, which lands sectors while in flight (sim.rs: `Sim::land_some`), is refused by name
 //! ([`Refused::NotEnumerated`]). Of each moment it enumerates every disk the crash may leave,
-//! dedupes them by their bytes, rebuilds each on a fresh [`Sim`] and calls the caller's
+//! dedupes them by their bytes within that moment, rebuilds each on a fresh [`Sim`] and calls the caller's
 //! recovery and invariant on it with the [`CrashPoint`] that names it.
 //!
 //! What a crash may leave is exactly what `Sim::crash_cut` and `Sim::crash_with` (sim.rs) can
@@ -98,10 +98,10 @@
 
 use core::fmt;
 
-use blaze_own::Share;
+use blaze_own::{AllocFailure, Share, cap};
 
 use super::host::Plant;
-use super::{Duration, Global, NameChange, Named, Op, Rng, Sim, SimFile, keep_ordered};
+use super::{Duration, Global, NameChange, Named, Op, Rng, SIM_ALLOC, Sim, SimFile, keep_ordered};
 use crate::world::disk::{SECTOR, mixed, sectors};
 use crate::{Completion, Done, Driver, Effect, FileName, Tag, wait::Deadline};
 
@@ -197,7 +197,7 @@ pub(super) fn short_receive(inject: Inject, rng: &mut Rng, all: usize) -> usize 
     if !inject.has(Kind::ShortReceive) || all < 2 || !rng.one_in(2) {
         return all;
     }
-    1 + rng.below(all as u64 - 1) as usize
+    1 + rng.index(all - 1)
 }
 
 /// With `clock-jump` on, one poll in [`JUMP_ONE_IN`] starts with the clock moved forward by a
@@ -211,55 +211,114 @@ pub(super) fn jump_clock(sim: &mut Sim) {
 }
 
 /// One file a crash left: its name, whether it is a symbolic link, and its bytes.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Left {
     pub name: FileName,
     pub link: bool,
-    pub bytes: Vec<u8>,
+    bytes: cap::Vec<u8>,
+}
+
+impl Left {
+    fn prefix(name: &FileName, file: &SimFile, changes: usize) -> Result<Self, AllocFailure> {
+        if changes == 0 {
+            return Self::new(name, file.link, &file.durable);
+        }
+        Self::new(name, file.link, &file.after(changes))
+    }
+
+    fn new(name: &FileName, link: bool, bytes: &[u8]) -> Result<Self, AllocFailure> {
+        let bytes = with alloc = SIM_ALLOC.handle() { cap::Vec::try_from_slice(bytes) }?;
+        Ok(Self { name: name.share(), link, bytes })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        with alloc = SIM_ALLOC.handle() { self.bytes.clear_and_free() }
+    }
 }
 
 /// A disk a crash left: every file there, by name, and every directory there but the root,
 /// sorted (a directory a crash keeps is there empty or not, as the simulation's are).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AfterCrash {
-    pub files: Vec<Left>,
-    pub dirs: Vec<FileName>,
+    files: cap::Vec<Left>,
+    dirs: cap::Vec<FileName>,
+}
+
+impl Drop for AfterCrash {
+    fn drop(&mut self) {
+        with alloc = SIM_ALLOC.handle() {
+            self.files.clear_and_free();
+            self.dirs.clear_and_free();
+        }
+    }
 }
 
 impl AfterCrash {
+    fn empty() -> Self {
+        Self { files: cap::Vec::new(), dirs: cap::Vec::new() }
+    }
+
+    pub fn files(&self) -> &[Left] {
+        self.files.as_slice()
+    }
+
+    pub fn dirs(&self) -> &[FileName] {
+        self.dirs.as_slice()
+    }
+
     /// The bytes of `name`, if it is there.
     pub fn file(&self, name: &FileName) -> Option<&[u8]> {
-        self.files.binary_search_by(|it| it.name.cmp(name)).ok().map(|at| &self.files[at].bytes[..])
+        let Ok(at) = self.files.binary_search_by(|it| it.name.cmp(name)) else { return None };
+        Some(self.files.get(at)?.bytes())
     }
 
     /// The disk `sim` holds now, every change made: after [`Sim::crash`], what the crash left.
-    pub fn of(sim: &Sim) -> AfterCrash {
-        let mut files: Vec<Left> = Vec::with_capacity_in(sim.files.len(), Global);
-        for (name, file) in sim.files.iter() {
-            // clone: a refcount; the bytes are the disk's copy, which is what is asked.
-            files.push(Left { name: name.share(), link: file.link, bytes: file.contents() });
+    pub fn of(sim: &Sim) -> Result<AfterCrash, AllocFailure> {
+        let mut disk = Self::empty();
+        with alloc = SIM_ALLOC.handle() {
+            disk.files.try_reserve_exact(sim.files.len())?;
+            for (name, file) in sim.files.iter() {
+                let left = Left::prefix(name, file, file.ops.len())?;
+                disk.files.try_push(left).map_err(|e| e.why)?;
+            }
+            disk.files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            disk.dirs.try_extend_from_iter(sim.host.made.iter().cloned())?;
         }
-        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let mut dirs: Vec<FileName> = Vec::with_capacity_in(sim.host.made.len(), Global);
-        // clone: refcounts; `made` is sorted.
-        dirs.extend(sim.host.made.iter().cloned());
-        AfterCrash { files, dirs }
+        Ok(disk)
     }
 }
 
 /// Of a file's changes not synced, what a cut landed past those kept whole.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Tear {
     /// Its first `upto` changes made is the file the landed sectors are taken from.
     pub upto: usize,
     /// The file's length after the crash.
     pub len: usize,
     /// Each sector under `len`, in order: the new bytes, or the old.
-    pub landed: Vec<bool>,
+    landed: cap::Vec<bool>,
+}
+
+impl Tear {
+    pub fn landed(&self) -> &[bool] {
+        self.landed.as_slice()
+    }
+}
+
+impl Drop for Tear {
+    fn drop(&mut self) {
+        with alloc = SIM_ALLOC.handle() { self.landed.clear_and_free() }
+    }
 }
 
 /// What a crash point keeps of one file.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FileCut {
     pub name: FileName,
     /// Its changes not synced at the moment.
@@ -271,26 +330,45 @@ pub struct FileCut {
 }
 
 /// One crash point, by name: the moment, and what the crash kept there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CrashPoint {
     /// After how many steps of the run (0: before the first).
     pub after: usize,
     /// The step that ended the moment, as the program named it ("start" for none).
     pub step: &'static str,
     /// Of each file, in the order of the names.
-    pub files: Vec<FileCut>,
+    files: cap::Vec<FileCut>,
     /// Of each change of a name not synced, in its order, whether the crash undid it.
-    pub undone: Vec<bool>,
+    undone: cap::Vec<bool>,
+}
+
+impl CrashPoint {
+    pub fn files(&self) -> &[FileCut] {
+        self.files.as_slice()
+    }
+
+    pub fn undone(&self) -> &[bool] {
+        self.undone.as_slice()
+    }
+}
+
+impl Drop for CrashPoint {
+    fn drop(&mut self) {
+        with alloc = SIM_ALLOC.handle() {
+            self.files.clear_and_free();
+            self.undone.clear_and_free();
+        }
+    }
 }
 
 impl fmt::Display for CrashPoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "after step {} ({:?}):", self.after, self.step)?;
-        for cut in &self.files {
+        for cut in self.files() {
             write!(f, " {}: {} of {} changes whole", cut.name, cut.whole, cut.changes)?;
             if let Some(tear) = &cut.tear {
                 write!(f, ", then up to change {} torn to {} bytes, sectors landed [", tear.upto, tear.len)?;
-                for (i, landed) in tear.landed.iter().enumerate() {
+                for (i, landed) in tear.landed().iter().enumerate() {
                     let sep = if i == 0 { "" } else { " " };
                     write!(f, "{sep}{}", u8::from(*landed))?;
                 }
@@ -309,6 +387,8 @@ impl fmt::Display for CrashPoint {
 /// What [`every_cut`] refuses, each naming the moment or step and the rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
+    /// A crash snapshot or failure report could not be allocated.
+    Allocation(AllocFailure),
     /// More crash points than the cap: the count, made before any disk was built.
     TooMany { points: u128, cap: usize },
     /// A moment with more cut tuples than [`TUPLES_MOST`] to close.
@@ -329,10 +409,17 @@ pub enum Refused {
     LinkNotText { name: FileName },
 }
 
+impl From<AllocFailure> for Refused {
+    fn from(why: AllocFailure) -> Self {
+        Self::Allocation(why)
+    }
+}
+
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = "every_cut (test.md S5)";
         match self {
+            Refused::Allocation(why) => write!(f, "allocating a crash report: {why}"),
             Refused::TooMany { points, cap } => {
                 write!(f, "too many: {points} crash points over the cap of {cap}; {rule}: the random crash is for a run this long")
             }
@@ -343,7 +430,7 @@ impl fmt::Display for Refused {
                 write!(f, "too many: {names} changes of names not synced after step {after}, over {NAMES_MOST}; {rule}")
             }
             Refused::NotEnumerated { step, effect } => {
-                write!(f, "step {step:?}: a {effect} lands sectors while in flight, which {rule} does not enumerate")
+                write!(f, "step {step:?}: {rule} cannot enumerate {effect}")
             }
             Refused::InFlight { after, effects } => {
                 write!(f, "after step {after}: {effects} effects in flight, which a crash may land; {rule} takes one at a time")
@@ -389,7 +476,7 @@ fn copy_op(op: &Op) -> Op {
 }
 
 fn copy_file(file: &SimFile) -> SimFile {
-    let mut ops = Vec::with_capacity_in(file.ops.len(), Global);
+    let mut ops = Vec::with_capacity_in(file.ops.len().min(4096), Global);
     for op in &file.ops {
         ops.push(copy_op(op));
     }
@@ -425,17 +512,17 @@ fn copy_change_of_name(named: &Named) -> Named {
 
 impl DiskCopy {
     fn of(sim: &Sim) -> DiskCopy {
-        let mut files: Vec<(FileName, SimFile)> = Vec::with_capacity_in(sim.files.len(), Global);
+        let mut files: Vec<(FileName, SimFile)> = Vec::with_capacity_in(sim.files.len().min(4096), Global);
         for (name, file) in sim.files.iter() {
             // clone: a refcount.
             files.push((name.share(), copy_file(file)));
         }
         files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut names = Vec::with_capacity_in(sim.names.len(), Global);
+        let mut names = Vec::with_capacity_in(sim.names.len().min(4096), Global);
         for named in &sim.names {
             names.push(copy_named(named));
         }
-        let mut dirs: Vec<FileName> = Vec::with_capacity_in(sim.host.made.len(), Global);
+        let mut dirs: Vec<FileName> = Vec::with_capacity_in(sim.host.made.len().min(4096), Global);
         // clone: refcounts.
         dirs.extend(sim.host.made.iter().cloned());
         DiskCopy { files, dirs, names, epoch: sim.epoch, barriers_not_kept: sim.planted(Plant::BarriersNotKept) }
@@ -458,7 +545,7 @@ impl DiskCopy {
 
     /// Each file's stamps as `Sim::stamp_epochs` leaves them at a crash.
     fn stamps(&self) -> Vec<Vec<u64>> {
-        let mut all = Vec::with_capacity_in(self.files.len(), Global);
+        let mut all = Vec::with_capacity_in(self.files.len().min(4096), Global);
         for (_, file) in &self.files {
             // clone: the crash's own copy, as `stamp_epochs` extends the file's.
             let mut stamps = file.stamps.clone();
@@ -496,10 +583,11 @@ impl Steps<'_> {
     /// `effect` given to the simulation alone and waited for: its completion. The moment after
     /// it is kept. A write from memory and a mapping for writing are refused by name.
     pub fn step(&mut self, what: &'static str, effect: Effect) -> Result<Done, Refused> {
-        match &effect {
-            Effect::WriteFrom { .. } => return Err(Refused::NotEnumerated { step: what, effect: "write from memory" }),
-            Effect::MapWrite { .. } => return Err(Refused::NotEnumerated { step: what, effect: "mapping for writing" }),
-            _ => {}
+        if let Effect::WriteFrom { .. } = &effect {
+            return Err(Refused::NotEnumerated { step: what, effect: "write from memory" });
+        }
+        if let Effect::MapWrite { .. } = &effect {
+            return Err(Refused::NotEnumerated { step: what, effect: "mapping for writing" });
         }
         let tag = effect.tag();
         let mut effects = Vec::with_capacity_in(1, Global);
@@ -557,17 +645,29 @@ pub struct Swept<E> {
     pub moments: usize,
     /// Crash points enumerated: every cut at every moment.
     pub cuts: u128,
-    /// The distinct disks among them: the recovery's runs, one for each.
+    /// Recovery runs, one per distinct disk at each moment.
     pub points: usize,
-    /// Each run of the recovery that failed: the first crash point that left the disk, and
+    /// Each failed run: the first crash point that left the disk at that moment, and
     /// the recovery's error.
-    pub failures: Vec<(CrashPoint, E)>,
+    failures: cap::Vec<(CrashPoint, E)>,
+}
+
+impl<E> Swept<E> {
+    pub fn failures(&self) -> &[(CrashPoint, E)] {
+        self.failures.as_slice()
+    }
+}
+
+impl<E> Drop for Swept<E> {
+    fn drop(&mut self) {
+        with alloc = SIM_ALLOC.handle() { self.failures.clear_and_free() }
+    }
 }
 
 /// Every crash point of `program`'s run on `sim`: the run once, one effect at a time
-/// ([`Steps::step`]); then, of every disk a crash at any moment may leave (the module's doc),
-/// each distinct one rebuilt on a fresh `Sim` and `recover` called on it with the first point
-/// that left it. Past `sweep.cap` crash points, [`Refused::TooMany`] with the count; a run
+/// ([`Steps::step`]); then, at each moment, each distinct disk a crash may leave rebuilt on a
+/// fresh `Sim` and `recover` called with the first point of that moment that left it.
+/// Past `sweep.cap` crash points, [`Refused::TooMany`] with the count; a run
 /// whose crash may do what this does not enumerate is refused by name.
 pub fn every_cut<E>(
     sim: &mut Sim,
@@ -580,22 +680,28 @@ pub fn every_cut<E>(
     for moment in &moments {
         cuts = cuts.saturating_add(count(moment)?);
     }
-    if cuts > sweep.cap as u128 {
+    if cuts > u128::from(crate::wide_len(sweep.cap)) {
         return Err(Refused::TooMany { points: cuts, cap: sweep.cap });
     }
     let mut seen: Vec<AfterCrash> = Vec::new_in(Global);
-    let mut failures = Vec::new_in(Global);
+    let mut report = Swept { moments: moments.len(), cuts, points: 0, failures: cap::Vec::new() };
     for moment in &moments {
+        // A sync can change which bytes are required without changing the disk.
+        // A successful recovery before that acknowledgement proves nothing after it.
+        seen.clear();
         for (point, disk) in enumerate(moment)? {
             let Err(at) = seen.binary_search(&disk) else { continue };
             let mut fresh = rebuilt(&disk, sweep.recovery_seed);
             if let Err(error) = recover(&mut fresh, &point) {
-                failures.push((point, error));
+                with alloc = SIM_ALLOC.handle() {
+                    report.failures.try_push((point, error)).map_err(|e| e.why)?;
+                }
             }
             seen.insert(at, disk);
         }
+        report.points += seen.len();
     }
-    Ok(Swept { moments: moments.len(), cuts, points: seen.len(), failures })
+    Ok(report)
 }
 
 /// The run of `program` on `sim`, each moment kept, the first before any step.
@@ -609,15 +715,15 @@ fn record(sim: &mut Sim, program: impl FnOnce(&mut Steps<'_>) -> Result<(), Refu
 /// A fresh simulation holding `disk`, every file and directory of it durable.
 fn rebuilt(disk: &AfterCrash, seed: u64) -> Sim {
     let mut sim = Sim::new(seed, super::Faults::default());
-    for left in &disk.files {
+    for left in disk.files() {
         // clone: the rebuilt disk's own bytes.
-        let mut file = SimFile::whole(left.bytes.clone());
+        let mut file = SimFile::whole(left.bytes().to_vec());
         file.link = left.link;
         // clone: a refcount.
         sim.files.insert(left.name.share(), file);
     }
     // clone: refcounts; sorted, as `made` is kept.
-    sim.host.made.extend(disk.dirs.iter().cloned());
+    sim.host.made.extend(disk.dirs().iter().cloned());
     sim
 }
 
@@ -625,7 +731,7 @@ fn rebuilt(disk: &AfterCrash, seed: u64) -> Sim {
 /// changes not synced, as `crash_cut` draws them: kept any of `0..=all`, upto any of
 /// `kept..=all`.
 fn pairs_of(all: usize) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::with_capacity_in((all + 1) * (all + 2) / 2, Global);
+    let mut pairs = Vec::with_capacity_in(((all + 1) * (all + 2) / 2).min(4096), Global);
     for kept in 0..=all {
         for upto in kept..=all {
             pairs.push((kept, upto));
@@ -638,8 +744,8 @@ fn pairs_of(all: usize) -> Vec<(usize, usize)> {
 /// ([`keep_ordered`], the rule's one home), with `names` the newest epoch of the changes of
 /// names the crash keeps.
 fn close(disk: &DiskCopy, stamps: &[Vec<u64>], names: Option<u64>, cut: &mut [(usize, usize)]) {
-    let mut files: Vec<(&[u64], &[(usize, u64)])> = Vec::with_capacity_in(disk.files.len(), Global);
-    files.extend(disk.files.iter().zip(stamps).map(|((_, file), stamps)| (&stamps[..], &file.barriers[..])));
+    let mut files: Vec<(&[u64], &[(usize, u64)])> = Vec::with_capacity_in(disk.files.len().min(4096), Global);
+    files.extend(disk.files.iter().zip(stamps).map(|((_, file), stamps)| (stamps.as_slice(), file.barriers.as_slice())));
     keep_ordered(&files, names, disk.barriers_not_kept, cut);
 }
 
@@ -658,7 +764,12 @@ fn groups(moment: &Moment) -> Result<Vec<(Vec<Vec<(usize, usize)>>, Vec<Vec<bool
     for set in undone_sets(moment)? {
         let newest = names_kept(&moment.disk, &set);
         match by_newest.binary_search_by(|(it, _)| it.cmp(&newest)) {
-            Ok(at) => by_newest[at].1.push(set),
+            Ok(at) => {
+                let (_, sets) = by_newest.get_mut(at).ok_or(Refused::NotEnumerated {
+                    step: moment.step, effect: "missing epoch group",
+                })?;
+                sets.push(set);
+            }
             Err(at) => {
                 let mut sets = Vec::new_in(Global);
                 sets.push(set);
@@ -666,7 +777,7 @@ fn groups(moment: &Moment) -> Result<Vec<(Vec<Vec<(usize, usize)>>, Vec<Vec<bool
             }
         }
     }
-    let mut out = Vec::with_capacity_in(by_newest.len(), Global);
+    let mut out = Vec::with_capacity_in(by_newest.len().min(4096), Global);
     for (newest, sets) in by_newest {
         out.push((closed_tuples(moment, newest)?, sets));
     }
@@ -677,36 +788,35 @@ fn groups(moment: &Moment) -> Result<Vec<(Vec<Vec<(usize, usize)>>, Vec<Vec<bool
 /// epoch up to `names`, sorted, each once.
 fn closed_tuples(moment: &Moment, names: Option<u64>) -> Result<Vec<Vec<(usize, usize)>>, Refused> {
     let disk = &moment.disk;
-    let mut lists = Vec::with_capacity_in(disk.files.len(), Global);
     let mut tuples: u128 = 1;
     for (_, file) in &disk.files {
-        let pairs = pairs_of(file.ops.len());
-        tuples = tuples.saturating_mul(pairs.len() as u128);
-        lists.push(pairs);
+        // Count before allocating the quadratic list, including for a single long log.
+        let all = u128::from(crate::wide_len(file.ops.len()));
+        tuples = tuples.saturating_mul((all + 1) * (all + 2) / 2);
     }
     if tuples > TUPLES_MOST {
         return Err(Refused::TooManyTuples { after: moment.after, tuples });
     }
+    let mut lists = Vec::with_capacity_in(disk.files.len().min(4096), Global);
+    lists.extend(disk.files.iter().map(|(_, file)| pairs_of(file.ops.len())));
     let stamps = disk.stamps();
     let mut closed: Vec<Vec<(usize, usize)>> = Vec::new_in(Global);
-    let mut index = Vec::with_capacity_in(lists.len(), Global);
+    let mut index = Vec::with_capacity_in(lists.len().min(4096), Global);
     index.resize(lists.len(), 0usize);
     for _ in 0..tuples {
-        let mut cut = Vec::with_capacity_in(lists.len(), Global);
+        let mut cut = Vec::with_capacity_in(lists.len().min(4096), Global);
         for (list, at) in lists.iter().zip(&index) {
-            cut.push(list[*at]);
+            cut.push(*list.get(*at).ok_or(Refused::NotEnumerated { step: moment.step, effect: "missing cut pair" })?);
         }
         close(disk, &stamps, names, &mut cut);
         closed.push(cut);
         // The next tuple: the last file's pair moves fastest.
-        let mut file = lists.len();
-        while file > 0 {
-            file -= 1;
-            index[file] += 1;
-            if index[file] < lists[file].len() {
+        for (at, list) in index.iter_mut().zip(&lists).rev() {
+            *at += 1;
+            if *at < list.len() {
                 break;
             }
-            index[file] = 0;
+            *at = 0;
         }
     }
     closed.sort_unstable();
@@ -721,11 +831,11 @@ fn undone_sets(moment: &Moment) -> Result<Vec<Vec<bool>>, Refused> {
     if names.len() > NAMES_MOST {
         return Err(Refused::TooManyNames { after: moment.after, names: names.len() });
     }
-    let mut sets: Vec<Vec<bool>> = Vec::with_capacity_in(1 << names.len(), Global);
+    let mut sets: Vec<Vec<bool>> = Vec::with_capacity_in((1usize << names.len()).min(4096), Global);
     for choice in 0u32..(1u32 << names.len()) {
-        let mut undone = Vec::with_capacity_in(names.len(), Global);
-        for i in 0..names.len() {
-            let forced = (0..i).any(|earlier| undone[earlier] && names[earlier].named.shares(&names[i].named));
+        let mut undone: Vec<bool> = Vec::with_capacity_in(names.len().min(4096), Global);
+        for (i, current) in names.iter().enumerate() {
+            let forced = names.iter().zip(&undone).any(|(earlier, &undo)| undo && earlier.named.shares(&current.named));
             undone.push(forced || (choice >> i) & 1 == 1);
         }
         sets.push(undone);
@@ -741,18 +851,19 @@ fn tear_count(file: &SimFile, kept: usize, upto: usize) -> u128 {
     if upto <= kept {
         return 1;
     }
-    let (old, new) = (file.len_after(kept) as usize, file.len_after(upto) as usize);
+    let Ok(old) = usize::try_from(file.len_after(kept)) else { return u128::MAX };
+    let Ok(new) = usize::try_from(file.len_after(upto)) else { return u128::MAX };
     let (low, high) = (old.min(new), old.max(new));
     let mut total: u128 = 0;
     let mut len = low;
     while len <= high {
         let count = sectors(len);
         // The lengths with as many sectors as `len`: up to the end of its last sector.
-        let last = (count * SECTOR).min(high).max(len);
-        let lengths = (last - len + 1) as u128;
+        let last = count.saturating_mul(SECTOR).min(high).max(len);
+        let lengths = u128::from(crate::wide_len(last - len)) + 1;
         let each = if count >= 127 { u128::MAX } else { 1u128 << count };
         total = total.saturating_add(lengths.saturating_mul(each));
-        if total == u128::MAX {
+        if total == u128::MAX || last == high {
             break;
         }
         len = last + 1;
@@ -765,7 +876,7 @@ fn count(moment: &Moment) -> Result<u128, Refused> {
     let mut total: u128 = 0;
     for (tuples, sets) in groups(moment)? {
         for cut in tuples {
-            let mut points = sets.len() as u128;
+            let mut points = u128::from(crate::wide_len(sets.len()));
             for ((_, file), (kept, upto)) in moment.disk.files.iter().zip(&cut) {
                 points = points.saturating_mul(tear_count(file, *kept, *upto));
             }
@@ -775,27 +886,42 @@ fn count(moment: &Moment) -> Result<u128, Refused> {
     Ok(total)
 }
 
+/// Keep the mask packed while enumerating. Expand only the point being returned.
+struct TearMask {
+    upto: usize,
+    len: usize,
+    mask: u64,
+}
+
+impl TearMask {
+    fn expand(&self) -> Result<Tear, AllocFailure> {
+        let mut tear = Tear { upto: self.upto, len: self.len, landed: cap::Vec::new() };
+        with alloc = SIM_ALLOC.handle() {
+            let bits = (0..sectors(self.len)).map(|sector| (self.mask >> sector) & 1 == 1);
+            tear.landed.try_extend_from_iter(bits)?;
+        }
+        Ok(tear)
+    }
+}
+
 /// Every tear of one file for one closed pair, in order: the lengths ascending, the landed
 /// sectors counted up from none (sector 0 the lowest bit).
-fn tears_of(file: &SimFile, kept: usize, upto: usize) -> Vec<Option<Tear>> {
+fn tears_of(file: &SimFile, kept: usize, upto: usize) -> Option<Vec<Option<TearMask>>> {
     let mut tears = Vec::new_in(Global);
     if upto <= kept {
         tears.push(None);
-        return tears;
+        return Some(tears);
     }
-    let (old, new) = (file.len_after(kept) as usize, file.len_after(upto) as usize);
+    let old = usize::try_from(file.len_after(kept)).ok()?;
+    let new = usize::try_from(file.len_after(upto)).ok()?;
     for len in old.min(new)..=old.max(new) {
         let count = sectors(len);
         // `count` is small here: `every_cut` counted every tear against its cap first.
-        for mask in 0u64..(1u64 << count) {
-            let mut landed = Vec::with_capacity_in(count, Global);
-            for sector in 0..count {
-                landed.push((mask >> sector) & 1 == 1);
-            }
-            tears.push(Some(Tear { upto, len, landed }));
+        for mask in 0u64..1u64.checked_shl(u32::try_from(count).ok()?)? {
+            tears.push(Some(TearMask { upto, len, mask }));
         }
     }
-    tears
+    Some(tears)
 }
 
 /// Where `name` is, or would go, in a disk's files sorted by name.
@@ -803,37 +929,43 @@ fn find(files: &[Left], name: &FileName) -> Result<usize, usize> {
     files.binary_search_by(|it| it.name.cmp(name))
 }
 
-fn put(files: &mut Vec<Left>, left: Left) {
+fn put(files: &mut cap::Vec<Left>, left: Left) -> Result<(), AllocFailure> {
     match find(files, &left.name) {
-        Ok(at) => files[at] = left,
-        Err(at) => files.insert(at, left),
+        Ok(at) => {
+            if let Some(entry) = files.get_mut(at) {
+                *entry = left;
+            }
+        }
+        Err(at) => with alloc = SIM_ALLOC.handle() {
+            files.try_insert_shift(at, left).map_err(|e| e.why)?;
+        },
     }
+    Ok(())
 }
 
-fn take(files: &mut Vec<Left>, name: &FileName) -> Option<Left> {
-    find(files, name).ok().map(|at| files.remove(at))
-}
-
-/// A file put back by an undo: its durable bytes, as `SimFile::durable_only` leaves it.
-fn put_back(name: &FileName, was: &SimFile) -> Left {
-    // clone: a refcount and the rebuilt disk's own bytes.
-    Left { name: name.share(), link: was.link, bytes: was.durable.clone() }
+fn take(files: &mut cap::Vec<Left>, name: &FileName) -> Option<Left> {
+    let Ok(at) = find(files, name) else { return None };
+    Some(files.remove_shift(at))
 }
 
 /// The disk one crash point leaves, as `crash_with` makes it: each file's cut, then each
 /// change of a name undone, the newest first.
-fn left_by(disk: &DiskCopy, files: &[FileCut], undone: &[bool]) -> AfterCrash {
-    let mut dirs: Vec<FileName> = Vec::with_capacity_in(disk.dirs.len(), Global);
-    // clone: refcounts.
-    dirs.extend(disk.dirs.iter().cloned());
-    let mut left: Vec<Left> = Vec::with_capacity_in(disk.files.len(), Global);
+fn left_by(disk: &DiskCopy, files: &[FileCut], undone: &[bool]) -> Result<AfterCrash, AllocFailure> {
+    let mut snapshot = AfterCrash::empty();
+    let AfterCrash { files: left, dirs } = &mut snapshot;
+    with alloc = SIM_ALLOC.handle() {
+        dirs.try_extend_from_slice(&disk.dirs)?;
+        left.try_reserve_exact(disk.files.len())?;
+    }
     for ((name, file), cut) in disk.files.iter().zip(files) {
-        let bytes = match &cut.tear {
-            None => file.after(cut.whole),
-            Some(tear) => mixed(&file.after(cut.whole), &file.after(tear.upto), tear.len, &tear.landed),
+        let entry = match &cut.tear {
+            None => Left::prefix(name, file, cut.whole)?,
+            Some(tear) => {
+                let bytes = mixed(&file.after(cut.whole), &file.after(tear.upto), tear.len, tear.landed());
+                Left::new(name, file.link, &bytes)?
+            }
         };
-        // clone: a refcount.
-        left.push(Left { name: name.share(), link: file.link, bytes });
+        with alloc = SIM_ALLOC.handle() { left.try_push(entry).map_err(|e| e.why)?; }
     }
     for (change, undo) in disk.names.iter().zip(undone).rev() {
         if !*undo {
@@ -841,36 +973,40 @@ fn left_by(disk: &DiskCopy, files: &[FileCut], undone: &[bool]) -> AfterCrash {
         }
         match &change.named {
             Named::Put { file, was } => {
-                take(&mut left, file);
+                drop(take(left, file));
                 if let Some(was) = was {
-                    put(&mut left, put_back(file, was));
+                    put(left, Left::prefix(file, was, 0)?)?;
                 }
             }
-            Named::Gone { file, was } => put(&mut left, put_back(file, was)),
+            Named::Gone { file, was } => put(left, Left::prefix(file, was, 0)?)?,
             Named::Moved { from, to, was } => {
-                if let Some(moved) = take(&mut left, to) {
+                if let Some(mut moved) = take(left, to) {
                     // clone: a refcount.
-                    put(&mut left, Left { name: from.share(), ..moved });
+                    moved.name = from.share();
+                    put(left, moved)?;
                 }
                 if let Some(was) = was {
-                    put(&mut left, put_back(to, was));
+                    put(left, Left::prefix(to, was, 0)?)?;
                 }
             }
             // As `Sim::undo_made_dir`: the directory goes with every file and directory at or
             // under it (every later change under it was undone first, newest first).
             Named::MadeDir { dir } => {
-                left.retain(|it| !it.name.is_under(dir));
-                dirs.retain(|it| !it.is_under(dir));
+                left.retain_mut(|it| !it.name.is_under(dir));
+                dirs.retain_mut(|it| !it.is_under(dir));
             }
             // As `Sim::undo_removed_dir`: back, empty but for the names undone after.
-            Named::RemovedDir { dir } => match dirs.binary_search(dir) {
-                Ok(_) => unreachable!("{dir}: a directory whose removal is undone is not there: a later make of it was undone first"),
-                // clone: a refcount.
-                Err(at) => dirs.insert(at, dir.share()),
-            },
+            Named::RemovedDir { dir } => {
+                if let Err(at) = dirs.binary_search(dir) {
+                    // clone: a refcount.
+                    with alloc = SIM_ALLOC.handle() {
+                        dirs.try_insert_shift(at, dir.share()).map_err(|e| e.why)?;
+                    }
+                }
+            }
         }
     }
-    AfterCrash { files: left, dirs }
+    Ok(snapshot)
 }
 
 /// Every crash point of a moment with the disk it leaves, in the module's order.
@@ -879,35 +1015,47 @@ fn enumerate(moment: &Moment) -> Result<Vec<(CrashPoint, AfterCrash)>, Refused> 
     let mut out = Vec::new_in(Global);
     for (tuples, undone) in groups(moment)? {
         for cut in tuples {
-            let mut lists = Vec::with_capacity_in(cut.len(), Global);
+            let mut lists = Vec::with_capacity_in(cut.len().min(4096), Global);
             for ((_, file), (kept, upto)) in disk.files.iter().zip(&cut) {
-                lists.push(tears_of(file, *kept, *upto));
+                lists.push(tears_of(file, *kept, *upto).ok_or(Refused::NotEnumerated {
+                    step: moment.step, effect: "tear outside addressable range",
+                })?);
             }
-            let mut index = Vec::with_capacity_in(lists.len(), Global);
+            let mut index = Vec::with_capacity_in(lists.len().min(4096), Global);
             index.resize(lists.len(), 0usize);
             loop {
-                let mut files = Vec::with_capacity_in(lists.len(), Global);
-                for ((((name, file), (kept, _)), list), at) in disk.files.iter().zip(&cut).zip(&lists).zip(&index) {
-                    // clone: a refcount and the point's own copy of its tear.
-                    files.push(FileCut { name: name.share(), changes: file.ops.len(), whole: *kept, tear: list[*at].clone() });
-                }
                 for set in &undone {
-                    let left = left_by(disk, &files, set);
-                    // clone: the point's own copies.
-                    let point = CrashPoint { after: moment.after, step: moment.step, files: files.clone(), undone: set.clone() };
+                    let mut point = CrashPoint {
+                        after: moment.after,
+                        step: moment.step,
+                        files: cap::Vec::new(),
+                        undone: cap::Vec::new(),
+                    };
+                    with alloc = SIM_ALLOC.handle() {
+                        point.undone.try_extend_from_slice(set)?;
+                        point.files.try_reserve_exact(lists.len())?;
+                        let rows = disk.files.iter().zip(&cut).zip(&lists).zip(&index);
+                        for ((((name, file), (kept, _)), list), at) in rows {
+                            let mask = list.get(*at).ok_or(Refused::NotEnumerated {
+                                step: moment.step, effect: "missing tear",
+                            })?;
+                            let tear = mask.as_ref().map(TearMask::expand).transpose()?;
+                            let entry = FileCut { name: name.share(), changes: file.ops.len(), whole: *kept, tear };
+                            point.files.try_push(entry).map_err(|e| e.why)?;
+                        }
+                    }
+                    let left = left_by(disk, point.files(), point.undone())?;
                     out.push((point, left));
                 }
                 // The next combination of tears: the last file's moves fastest; done when all wrap.
-                let mut file = lists.len();
                 let mut moved = false;
-                while file > 0 {
-                    file -= 1;
-                    index[file] += 1;
-                    if index[file] < lists[file].len() {
+                for (at, list) in index.iter_mut().zip(&lists).rev() {
+                    *at += 1;
+                    if *at < list.len() {
                         moved = true;
                         break;
                     }
-                    index[file] = 0;
+                    *at = 0;
                 }
                 if !moved {
                     break;
@@ -922,12 +1070,15 @@ fn enumerate(moment: &Moment) -> Result<Vec<(CrashPoint, AfterCrash)>, Refused> 
 mod tests {
     use blaze_sim::{Broke, Config, check};
 
-    use super::*;
+    use super::{
+        AfterCrash, Deadline, Done, Driver, Duration, Effect, FileName, Plant, Refused, Rng,
+        Share, Sim, Sweep, Swept, Tag, UnknownKind, enumerate, every_cut, record,
+    };
     use crate::sim::Faults;
     use crate::{Address, DirName, run_until_idle};
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).expect("a name")
+        crate::some(FileName::new(it))
     }
 
     /// FNV-1a over a record's length and payload: odd for every input (an odd start times an
@@ -938,7 +1089,7 @@ mod tests {
 
     /// A record: its payload's length, its checksum, then the payload.
     fn record_of(payload: &[u8]) -> Vec<u8> {
-        let len = payload.len() as u32;
+        let len = crate::ok(u32::try_from(payload.len()));
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&checksum(len, payload).to_le_bytes());
@@ -949,7 +1100,7 @@ mod tests {
     /// The two payloads: the first record is 504 bytes, so the second's header is in the first
     /// sector and its payload in the second. Never zero.
     fn payloads() -> [Vec<u8>; 2] {
-        [(0..496u32).map(|i| (i % 251) as u8 + 1).collect(), (0..40u32).map(|i| (i % 241) as u8 + 3).collect()]
+        [(0..496u32).map(|i| (i % 251).to_le_bytes()[0] + 1).collect(), (0..40u32).map(|i| (i % 241).to_le_bytes()[0] + 3).collect()]
     }
 
     /// The log's run: append, sync, the name synced, append, sync.
@@ -990,11 +1141,11 @@ mod tests {
     /// and, unless `trust_length` (the planted bug), the checksum matches.
     fn parse(bytes: &[u8], trust_length: bool) -> Vec<Vec<u8>> {
         let mut records = Vec::new();
-        let mut at = 0;
+        let mut at = 0usize;
         while at + 8 <= bytes.len() {
-            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
-            let sum = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("four bytes"));
-            let end = at + 8 + len as usize;
+            let len = u32::from_le_bytes(crate::ok(bytes[at..at + 4].try_into()));
+            let sum = u32::from_le_bytes(crate::ok(bytes[at + 4..at + 8].try_into()));
+            let Some(end) = (at + 8).checked_add(blaze_own::blaze_int::idx(len)) else { break };
             if end > bytes.len() {
                 break;
             }
@@ -1047,20 +1198,47 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_disk_allowed_before_sync_must_be_checked_again_after_acknowledgement() {
+        for plant in [false, true] {
+            let mut sim = Sim::new(1, Faults::default());
+            if plant {
+                sim.plant(Plant::SyncCoversLess);
+            }
+            let file = name("log");
+            let swept = crate::ok(every_cut(
+                &mut sim,
+                Sweep { cap: 64, recovery_seed: 2 },
+                |steps| {
+                    steps.step("create", Effect::Write { file: file.share(), bytes: Vec::new(), tag: Tag(1) })?;
+                    steps.step("append", Effect::Append { file: file.share(), bytes: vec![42], tag: Tag(2) })?;
+                    let done = steps.step("ack", Effect::Sync { file: file.share(), tag: Tag(3) })?;
+                    assert_eq!(done, Done::Synced);
+                    Ok(())
+                },
+                |fresh, point| {
+                    if point.after == 3 && fresh.contents(&file).is_empty() {
+                        return Err(());
+                    }
+                    Ok(())
+                },
+            ));
+            assert_eq!(swept.failures().len(), usize::from(plant));
+        }
+    }
+
     /// (a) A tiny write-ahead log with a correct recovery holds at every crash point.
-    /// Prints (counted by hand from the module's rules, to verify by the run):
-    /// "every cut: 1186 crash points, 0 failures (2207 cuts at 6 moments)".
     #[test]
     fn every_crash_point_of_a_write_ahead_log_recovers() {
         let swept = sweep_wal(1 << 16, false).unwrap_or_else(|refused| panic!("{refused}"));
         eprintln!(
             "every cut: {} crash points, {} failures ({} cuts at {} moments)",
             swept.points,
-            swept.failures.len(),
+            swept.failures().len(),
             swept.cuts,
             swept.moments
         );
-        if let Some((point, broken)) = swept.failures.first() {
+        if let Some((point, broken)) = swept.failures().first() {
             panic!("the log's recovery failed at {point}: {broken:?}");
         }
         assert_eq!(swept.moments, 6);
@@ -1072,25 +1250,25 @@ mod tests {
     /// many seeds to find it where the enumeration needs one run. Prints:
     /// "the planted bug: first at after step 1 ("append record 1"): wal: 0 of 1 changes whole,
     /// then up to change 1 torn to 8 bytes, sectors landed [0]; no change of a name undone"
-    /// and "the random crash found it after <k> seeds; the enumeration in 1 run of 1186 crash
+    /// and "the random crash found it after <k> seeds; the enumeration in 1 run of <n> crash
     /// points" (k to verify by the run; about fifty by the module's odds).
     #[test]
     fn every_cut_names_where_a_recovery_that_trusts_a_length_fails() {
         let swept = sweep_wal(1 << 16, true).unwrap_or_else(|refused| panic!("{refused}"));
-        let Some((point, broken)) = swept.failures.first() else {
+        let Some((point, broken)) = swept.failures().first() else {
             panic!("the planted bug passed every one of {} crash points", swept.points);
         };
-        eprintln!("the planted bug: first at {point}: {broken:?}; {} of {} crash points fail", swept.failures.len(), swept.points);
+        eprintln!("the planted bug: first at {point}: {broken:?}; {} of {} crash points fail", swept.failures().len(), swept.points);
         assert_eq!(point.after, 1, "the first failing point is a torn first record: {point}");
         let steps = wal_steps().len();
         let mut found = None;
         for seed in 0..100_000u64 {
             let mut pick = Rng::new(seed ^ 0x5eed_c0de);
-            let crash_after = pick.below(steps as u64 + 1) as usize;
+            let crash_after = pick.index(steps + 1);
             let mut sim = Sim::new(seed, Faults::default());
             for (_, effect) in wal_steps().into_iter().take(crash_after) {
                 let mut effects = vec![effect];
-                run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the effect ends");
+                crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
             }
             sim.crash();
             if recover_wal(&mut sim, acknowledged(crash_after), true).is_err() {
@@ -1120,7 +1298,7 @@ mod tests {
     /// The old table and the new: two sectors of the new one, no byte of either zero, so a
     /// tear is told from both.
     fn tables() -> (Vec<u8>, Vec<u8>) {
-        (vec![0xEE; 300], (0..600u32).map(|at| (at % 250) as u8 + 1).collect())
+        (vec![0xEE; 300], (0..600u32).map(|at| (at % 250).to_le_bytes()[0] + 1).collect())
     }
 
     /// A table committed by its name, as blaze-solo commits its table: the old table durable
@@ -1186,8 +1364,8 @@ mod tests {
     #[test]
     fn every_crash_point_of_a_rename_after_a_barrier_holds_a_whole_table() {
         let swept = sweep_table(false).unwrap_or_else(|refused| panic!("{refused}"));
-        eprintln!("every cut of the table's commit: {} crash points, {} failures", swept.points, swept.failures.len());
-        if let Some((point, broken)) = swept.failures.first() {
+        eprintln!("every cut of the table's commit: {} crash points, {} failures", swept.points, swept.failures().len());
+        if let Some((point, broken)) = swept.failures().first() {
             panic!("the table's name held a broken table at {point}: {broken:?}");
         }
         assert_eq!(swept.moments, 6);
@@ -1199,7 +1377,7 @@ mod tests {
     #[test]
     fn every_cut_finds_a_torn_table_where_the_barriers_keep_nothing() {
         let swept = sweep_table(true).unwrap_or_else(|refused| panic!("{refused}"));
-        let Some((point, broken)) = swept.failures.first() else {
+        let Some((point, broken)) = swept.failures().first() else {
             panic!("the planted bug passed every one of {} crash points", swept.points);
         };
         eprintln!("the planted bug: first at {point}: {broken:?}");
@@ -1217,8 +1395,8 @@ mod tests {
         let file = name(["j/a", "j/b"][tape.index(2, "file")]);
         match tape.below(4, "effect") {
             0 => {
-                let len = 1 + tape.below(3, "append length") as usize;
-                let bytes = (0..len).map(|_| 1 + tape.below(255, "byte") as u8).collect();
+                let len = 1 + tape.index(3, "append length");
+                let bytes = (0..len).map(|_| 1 + tape.below(255, "byte").to_le_bytes()[0]).collect();
                 ("append", Effect::Append { file, bytes, tag: Tag(tag) })
             }
             1 => ("sync", Effect::Sync { file, tag: Tag(tag) }),
@@ -1261,7 +1439,7 @@ mod tests {
                     let mut fresh = Sim::new(seed, Faults::default());
                     moment.disk.restore(&mut fresh);
                     fresh.crash();
-                    let got = AfterCrash::of(&fresh);
+                    let got = AfterCrash::of(&fresh).map_err(|error| Broke::Harness(error.to_string()))?;
                     match want.binary_search(&got) {
                         Ok(at) => {
                             if !seen[at] {
@@ -1295,11 +1473,11 @@ mod tests {
     /// takes one receive as the frame is wrong exactly when this is short.
     fn one_receive(seed: u64, kinds: &[&'static str]) -> Vec<u8> {
         let mut sim = Sim::new(seed, Faults::default());
-        sim.inject(kinds).expect("known kinds");
+        crate::ok(sim.inject(kinds));
         let at = Address::Unix(name("frames.sock"));
         let mut effects = vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }];
         sim.submit(&mut effects);
-        let outside = sim.dial(&at).expect("the listen is up");
+        let outside = crate::ok(sim.dial(&at));
         sim.peer_send(outside, FRAME);
         let mut out = Vec::new();
         for _ in 0..64 {
@@ -1310,7 +1488,22 @@ mod tests {
                         effects.push(Effect::Recv { conn, most: 64, into: Vec::new(), tag: Tag(2) })
                     }
                     Done::Read(bytes) if completion.tag == Tag(2) => return bytes,
-                    _ => {}
+                    Done::Read(_) | Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended
+                    | Done::Synced | Done::Ordered | Done::WrittenBack | Done::Truncated
+                    | Done::Written | Done::Listed(_) | Done::Renamed | Done::Moded
+                    | Done::Private(_) | Done::Timed | Done::Cloned | Done::Copied { .. }
+                    | Done::Prewarmed { .. } | Done::Linked | Done::Stat(_) | Done::Removed
+                    | Done::Locked | Done::Contended | Done::Unlocked | Done::Changed { .. }
+                    | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_) | Done::Unwatched
+                    | Done::Pressed { .. } | Done::Flushed | Done::Fired | Done::Mapped(_)
+                    | Done::MappedWrite(_) | Done::Exited(_) | Done::Connected { .. }
+                    | Done::Unlistened | Done::Sent(_) | Done::HungUp | Done::Broken { .. }
+                    | Done::Bound { .. } | Done::Datagrams(_) | Done::SentDatagrams(_)
+                    | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(_)
+                    | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_) | Done::Roots(_)
+                    | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(_)
+                    | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped
+                    | Done::WrittenMany { .. } | Done::Failed(_) => {}
                 }
             }
             sim.submit(&mut effects);
@@ -1333,10 +1526,10 @@ mod tests {
     /// How long a 1 ms timer took to fire, on the virtual clock.
     fn timer_took(seed: u64, kinds: &[&'static str]) -> Duration {
         let mut sim = Sim::new(seed, Faults::default());
-        sim.inject(kinds).expect("known kinds");
+        crate::ok(sim.inject(kinds));
         let start = sim.now();
         let mut effects = vec![Effect::Timer { after: Duration::from_millis(1), tag: Tag(1) }];
-        run_until_idle(&mut sim, &mut effects, |_, _| {}).expect("the timer fires");
+        crate::ok(run_until_idle(&mut sim, &mut effects, |_, _| {}));
         sim.now() - start
     }
 

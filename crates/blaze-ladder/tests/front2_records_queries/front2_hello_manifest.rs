@@ -36,6 +36,7 @@
 //! writer (a write-only lane).
 
 
+use crate::test_assert::Must;
 use blaze_build::data::DataTarget;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -100,17 +101,17 @@ fn le8(bytes: &[u8], at: usize) -> u64 {
 /// Every static of [`MAIN`] has its value, and the values are the ones the rules give.
 #[test]
 fn manifest_statics_evaluate() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/manifest/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").must("a known edition");
     let user = UserCrate { name: "manifest", dir: "/manifest/", root: "/manifest/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut buckets = None;
@@ -170,13 +171,13 @@ fn manifest_statics_evaluate() {
     // The `params` half: the relocation whose target is the one-`Param` array (PARAM's bytes).
     let params_reloc = root.relocs.iter().copied().find_map(|(at, target)| {
         let DataTarget::Local(n) = target else { return None };
-        let array = manifest.get(n as usize)?;
+        let array = manifest.get(usize::try_from(n).must("manifest offset"))?;
         (array.bytes == param[0].bytes).then_some((at, array))
     });
     let (at, array) = params_reloc.unwrap_or_else(|| panic!("MANIFEST's root points at an array holding PARAM's bytes; relocs at {:?}", offsets(root)));
     let half = at - at % 16;
     let len_at = half + if at % 16 == 0 { 8 } else { 0 };
-    assert_eq!(le8(&root.bytes, len_at as usize), 1, "MANIFEST's `params` slice holds one `Param`");
+    assert_eq!(le8(&root.bytes, usize::try_from(len_at).must("manifest offset")), 1, "MANIFEST's `params` slice holds one `Param`");
     // The `defaults` half: `&[]`, length 0 (whichever of its two words is the length).
     let other = if half == 0 { 16usize } else { 0 };
     assert!(
@@ -187,7 +188,7 @@ fn manifest_statics_evaluate() {
     assert_eq!(array.bytes, param[0].bytes, "MANIFEST's one `Param` is PARAM");
     let name = array.relocs.iter().find_map(|(_, t)| {
         let DataTarget::Local(n) = t else { return None };
-        Some(&manifest[*n as usize])
+        Some(&manifest[usize::try_from(*n).must("manifest offset")])
     });
     let name = name.unwrap_or_else(|| panic!("the `Param`'s name points into MANIFEST's record"));
     assert_eq!(&name.bytes[..], b"out", "`stringify!(out)` is \"out\"");
@@ -199,7 +200,7 @@ fn manifest_statics_evaluate() {
 /// expansion's `static MANIFEST`.
 #[test]
 fn hello_d104_gets_past_the_manifest() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [SourceFile { path: "src/main.rs", text: HELLO }];

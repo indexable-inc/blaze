@@ -7,7 +7,7 @@
  * Standalone, zero-allocation, read-only lookup tables covering the canonical
  * Rust core:: and alloc:: types (Rank #6), traits + associated types (Rank #7),
  * and inherent/trait built-in methods + C99 lowering specs (Rank #5) needed
- * across the 83-crate blaze-bootstrap sweep.
+ * across the blaze-bootstrap dependency graph.
  *
  * Design guarantees:
  *   - Strict ISO C99 (-std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion
@@ -40,11 +40,16 @@
  * ------------------------------------------------------------------------- */
 
 typedef enum MbCoreCrateKind {
-    MB_CRATE_NONE = 0,
+    MB_CORE_CRATE_NONE = 0,
     MB_CRATE_CORE,
     MB_CRATE_ALLOC,
     MB_CRATE_STD
 } MbCoreCrateKind;
+
+/* Standalone spelling. export_graph.h reserves it for an invalid crate ID. */
+#ifndef MB_CRATE_NONE
+#define MB_CRATE_NONE MB_CORE_CRATE_NONE
+#endif
 
 typedef struct MbCorePathParts {
     MbCoreCrateKind crate_kind;
@@ -191,6 +196,9 @@ typedef enum MbCoreTypeId {
     MB_CORE_TY_LOCAL_KEY,
     MB_CORE_TY_ACCESS_ERROR,
     MB_CORE_TY_LOCATION,
+    MB_CORE_TY_IPV6_ADDR,
+    MB_CORE_TY_ADDR_PARSE_ERROR,
+    MB_CORE_TY_TRY_RESERVE_ERROR,
     MB_CORE_TY_COUNT
 } MbCoreTypeId;
 
@@ -298,6 +306,7 @@ typedef enum MbCoreTraitId {
     MB_CORE_TR_WRITE,
     MB_CORE_TR_ALLOCATOR,
     MB_CORE_TR_SLICE_INDEX,
+    MB_CORE_TR_FUSED_ITERATOR,
     MB_CORE_TR_COUNT
 } MbCoreTraitId;
 
@@ -325,6 +334,7 @@ extern const char *const mb_std_host_source[];
 const char *mb_core_error_source(void);
 const char *mb_core_hash_source(void);
 const char *mb_core_allocator_source(void);
+const char *mb_core_ops_source(void);
 const char *mb_core_cell_source(void);
 const char *mb_core_vec_source(void);
 const MbCoreTraitInfo *mb_core_lookup_trait(const char *path);

@@ -1,0 +1,55 @@
+{
+  "crate": "blaze-diag-parse",
+  "lane": "H493",
+  "edition_2026_11_ready": true,
+  "zero_as_cast": true,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3895,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P2",
+      "summary": "Preserve bold after an unmatched italic opener and distinguish source coordinates from tool errors.",
+      "mechanism": "Keep paired stars intact, split decimal locations from the right without narrowing, distinguish ellipsis frames from paths, and exclude drive prefixes, standalone coordinates and URLs from tool-prefix inference. Added focused regression tests. Static review only.",
+      "files": [
+        "crates/blaze-diag-parse/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Fix Markdown delimiter indexing and nested URL parens, location-first/Windows/badge/note classification, and overflow-safe summary count parsing",
+      "mechanism": "Indexed matching Markdown delimiters and nested URL parentheses with bounded backtick storage, preserved location-first/Windows/badge/note diagnostic classification, and parsed summary counts with overflow-safe arithmetic in lib.rs.",
+      "files": [
+        "crates/blaze-diag-parse/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Consume Markdown candidates and ordered summary fields explicitly",
+      "mechanism": "Truncate skipped delimiters in one pass and require the peeked summary field to advance. Scratch and token vectors already use guarded cap::Vec.",
+      "files": [
+        "crates/blaze-diag-parse/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. No listed Stage-0 calls or source changes. No builds or tests ran."
+  },
+  "conclusions": [
+    "H460 static audit only. No local builds, checks or tests ran. The #4292 delimiter and summary parser changes preserve the API used by blaze-shell. No source edits needed.",
+    "Markdown delimiter/URL parsing uses bounded storage, diagnostic line classification handles location-first/Windows/badge/note formats, and summary counts are overflow-safe (#3895).",
+    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906).",
+    "H201 static review covered durability, denial of service from preallocation, Stage-0 compatibility and wildcard matches. Confirmed #![forbid(unsafe_code)]. No code changes needed.",
+    "H316 static sign-off. All six safe-by-default rules passed in production. Reservations are constant and the wildcard matches a byte slice. No source changes, builds or tests.",
+    "H523 LLM-first whole-port: glob imports 1->0; zero unwrap/expect/macros/casts/allows/finite-enum wildcards. Static review only; no builds or tests run."
+  ]
+}

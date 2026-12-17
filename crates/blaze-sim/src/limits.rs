@@ -68,7 +68,6 @@ impl PointId {
     /// For [`points!`](crate::points) alone: the id of the variant at `path`, which the macro
     /// writes from `module_path!()` and the variant's tokens.
     #[doc(hidden)]
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -77,7 +76,6 @@ impl PointId {
     }
 
     /// The variant's path: what a report prints of a point no case reached.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -160,7 +158,6 @@ pub(crate) const LIMIT_KINDS: u64 = 16;
 /// second choice, `Tape::limit`'s). Seven kinds in sixteen are the smallest legal value (the calm
 /// one among them), four the next value up, two the one above that, one uniform, two the shipped
 /// value: the boundaries first, the shipped value now and then.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -191,16 +188,21 @@ pub(crate) enum TinyCapChoice {
 
 /// Maps `kind` (below [`TINY_CAP_KINDS`]) into a hostile-scale cap choice in `min..=max`
 /// (`min < max`). Calm (`0`) is `min`, so shrinking converges to the tightest failing cap.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-pub(crate) fn tiny_cap_of_kind(kind: u64, min: u128, max: u128) -> TinyCapChoice {
+pub(crate) fn tiny_cap_of_kind<T: crate::tape::Int>(kind: u64, min: u128, max: u128) -> TinyCapChoice {
     match kind {
         0..=4 => TinyCapChoice::Fixed(min),
         5..=7 => TinyCapChoice::Fixed(min.saturating_add(1).min(max)),
-        8..=9 => TinyCapChoice::Fixed(min.saturating_mul(2).max(min.saturating_add(2)).min(max)),
-        10..=11 => TinyCapChoice::Fixed(min.saturating_mul(4).max(min.saturating_add(3)).min(max)),
+        8..=11 => {
+            // Only scale the distance above zero. Multiplying the ordered value
+            // itself also multiplies the signed type's bias and saturates to max.
+            let zero = if T::SIGNED { crate::tape::SIGN } else { 0 };
+            let positive = min.saturating_sub(zero);
+            let step = if kind < 10 { positive.max(2) } else { positive.saturating_mul(3).max(3) };
+            TinyCapChoice::Fixed(min.saturating_add(step).min(max))
+        }
         12..=13 => TinyCapChoice::LogScale,
         14 => TinyCapChoice::Uniform,
         _ => TinyCapChoice::Fixed(max),
@@ -270,35 +272,56 @@ impl SimLimits {
     }
 }
 
+/// A validated range, or one of the fixed ranges in `SimLimits` below.
+pub(crate) struct CapRange<T> {
+    shipped: T,
+    min: T,
+    hostile_max: T,
+}
+
+impl<T: crate::tape::Int> CapRange<T> {
+    pub(crate) fn new(shipped: T, min: T, hostile_max: T) -> Option<Self> {
+        let hi = hostile_max.to_ordered();
+        if min.to_ordered() > hi || hi > shipped.to_ordered() {
+            return None;
+        }
+        Some(Self { shipped, min, hostile_max })
+    }
+
+    pub(crate) fn draw(self, tape: &Tape, label: &'static str) -> T {
+        if self.min.to_ordered() == self.shipped.to_ordered() || tape.below(8, label) == 7 {
+            self.shipped
+        } else {
+            tape.tiny_cap(self.min, self.hostile_max, label)
+        }
+    }
+}
+
 impl Limits for SimLimits {
     const SHIPPED: SimLimits = SimLimits::SHIPPED;
 
     fn draw(tape: &Tape) -> SimLimits {
         SimLimits {
-            segment_bytes: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.segment_bytes,
-                SimLimits::HOSTILE_MIN.segment_bytes,
-                SimLimits::HOSTILE_MAX.segment_bytes,
-                "segment bytes",
-            ),
-            max_segments: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.max_segments,
-                SimLimits::HOSTILE_MIN.max_segments,
-                SimLimits::HOSTILE_MAX.max_segments,
-                "max segments",
-            ),
-            batch_items: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.batch_items,
-                SimLimits::HOSTILE_MIN.batch_items,
-                SimLimits::HOSTILE_MAX.batch_items,
-                "batch items",
-            ),
-            cache_slots: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.cache_slots,
-                SimLimits::HOSTILE_MIN.cache_slots,
-                SimLimits::HOSTILE_MAX.cache_slots,
-                "cache slots",
-            ),
+            segment_bytes: CapRange {
+                shipped: SimLimits::SHIPPED.segment_bytes,
+                min: SimLimits::HOSTILE_MIN.segment_bytes,
+                hostile_max: SimLimits::HOSTILE_MAX.segment_bytes,
+            }.draw(tape, "segment bytes"),
+            max_segments: CapRange {
+                shipped: SimLimits::SHIPPED.max_segments,
+                min: SimLimits::HOSTILE_MIN.max_segments,
+                hostile_max: SimLimits::HOSTILE_MAX.max_segments,
+            }.draw(tape, "max segments"),
+            batch_items: CapRange {
+                shipped: SimLimits::SHIPPED.batch_items,
+                min: SimLimits::HOSTILE_MIN.batch_items,
+                hostile_max: SimLimits::HOSTILE_MAX.batch_items,
+            }.draw(tape, "batch items"),
+            cache_slots: CapRange {
+                shipped: SimLimits::SHIPPED.cache_slots,
+                min: SimLimits::HOSTILE_MIN.cache_slots,
+                hostile_max: SimLimits::HOSTILE_MAX.cache_slots,
+            }.draw(tape, "cache slots"),
         }
     }
 }

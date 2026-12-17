@@ -6,56 +6,79 @@ use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use std::vec::Vec;
 
-use super::*;
+use super::{
+    Advice, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_THREAD_CPUTIME_ID, CWD, ClockId, FIONBIO, GETENTROPY_MAX, IoSlice, IoSliceMut, MapFlags,
+    MsyncFlags, O_ACCMODE, OpenFlags, PollEvents, PollFd, Prot, Timespec, Timeval, Whence,
+    clock_gettime, close, close_on_exec, dup_at_least, fd, fionbio, getentropy, madvise, mincore,
+    mmap_anonymous, mprotect, munmap, nanosleep, openat, pipe, poll, pread, pread_uninit, preadv,
+    pwrite, pwritev, read, set_close_on_exec, set_nonblocking, status_flags, write,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC_COARSE, EventFlags, FallocateFlags, InotifyFlags, InotifyMask,
+    MemfdFlags, Seals, add_seals, dup, dup2, dup3, fallocate, ftruncate, memfd_create, mmap, msync,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    AllocateFlags, CLOCK_MONOTONIC_RAW_APPROX, CLOCK_UPTIME_RAW, CLOCK_UPTIME_RAW_APPROX,
+    F_GETPATH, Filter, Fstore, IoPolicy, IoScope, Kevent, KeventFlags, NoteFlags, PosMode,
+    Radvisory, TimeValue, Tm, event, fcntl_getpath, get_io_policy, kevent, kqueue, localtime,
+    read_advise, set_global_no_cache, set_io_policy, set_read_ahead,
+};
+#[cfg(target_os = "macos")]
+use super::{fd::sys_fd, mem::on_macos::sys_mem};
+use crate::test_support::{ok, some};
 use crate::Fd;
+use crate::posix::{abi_number, same_shape};
 
 /// The flag sets' members and constants are libc's numbers.
 #[test]
 fn the_constants_are_libcs() {
     let pairs: &[(&str, i64, i64)] = &[
-        ("PROT_READ", Prot::READ.bits() as i64, libc::PROT_READ as i64),
-        ("PROT_WRITE", Prot::WRITE.bits() as i64, libc::PROT_WRITE as i64),
-        ("PROT_EXEC", Prot::EXEC.bits() as i64, libc::PROT_EXEC as i64),
-        ("PROT_NONE", Prot::NONE.bits() as i64, libc::PROT_NONE as i64),
-        ("MAP_SHARED", MapFlags::SHARED.bits() as i64, libc::MAP_SHARED as i64),
-        ("MAP_PRIVATE", MapFlags::PRIVATE.bits() as i64, libc::MAP_PRIVATE as i64),
-        ("MAP_FIXED", MapFlags::FIXED.bits() as i64, libc::MAP_FIXED as i64),
-        ("MAP_ANON", MapFlags::ANONYMOUS.bits() as i64, libc::MAP_ANON as i64),
-        ("MAP_ANONYMOUS", MapFlags::ANONYMOUS.bits() as i64, libc::MAP_ANONYMOUS as i64),
-        ("MAP_NORESERVE", MapFlags::NO_RESERVE.bits() as i64, libc::MAP_NORESERVE as i64),
-        ("MS_ASYNC", MsyncFlags::ASYNC.bits() as i64, libc::MS_ASYNC as i64),
-        ("MS_INVALIDATE", MsyncFlags::INVALIDATE.bits() as i64, libc::MS_INVALIDATE as i64),
-        ("MS_SYNC", MsyncFlags::SYNC.bits() as i64, libc::MS_SYNC as i64),
-        ("POLLIN", PollEvents::IN.bits() as i64, libc::POLLIN as i64),
-        ("POLLPRI", PollEvents::PRI.bits() as i64, libc::POLLPRI as i64),
-        ("POLLOUT", PollEvents::OUT.bits() as i64, libc::POLLOUT as i64),
-        ("POLLERR", PollEvents::ERR.bits() as i64, libc::POLLERR as i64),
-        ("POLLHUP", PollEvents::HUP.bits() as i64, libc::POLLHUP as i64),
-        ("POLLNVAL", PollEvents::NVAL.bits() as i64, libc::POLLNVAL as i64),
-        ("O_RDONLY", OpenFlags::READ.bits() as i64, libc::O_RDONLY as i64),
-        ("O_WRONLY", OpenFlags::WRITE.bits() as i64, libc::O_WRONLY as i64),
-        ("O_RDWR", OpenFlags::READ_WRITE.bits() as i64, libc::O_RDWR as i64),
-        ("O_CREAT", OpenFlags::CREATE.bits() as i64, libc::O_CREAT as i64),
-        ("O_EXCL", OpenFlags::EXCLUSIVE.bits() as i64, libc::O_EXCL as i64),
-        ("O_NOCTTY", OpenFlags::NO_CONTROLLING_TTY.bits() as i64, libc::O_NOCTTY as i64),
-        ("O_APPEND", OpenFlags::APPEND.bits() as i64, libc::O_APPEND as i64),
-        ("O_NONBLOCK", OpenFlags::NONBLOCK.bits() as i64, libc::O_NONBLOCK as i64),
-        ("O_DIRECTORY", OpenFlags::DIRECTORY.bits() as i64, libc::O_DIRECTORY as i64),
-        ("O_NOFOLLOW", OpenFlags::NO_FOLLOW.bits() as i64, libc::O_NOFOLLOW as i64),
-        ("O_CLOEXEC", OpenFlags::CLOSE_ON_EXEC.bits() as i64, libc::O_CLOEXEC as i64),
-        ("O_ACCMODE", O_ACCMODE as i64, libc::O_ACCMODE as i64),
-        ("AT_FDCWD", CWD.raw() as i64, libc::AT_FDCWD as i64),
-        ("F_DUPFD", fd::F_DUPFD as i64, libc::F_DUPFD as i64),
-        ("F_GETFD", fd::F_GETFD as i64, libc::F_GETFD as i64),
-        ("F_SETFD", fd::F_SETFD as i64, libc::F_SETFD as i64),
-        ("F_GETFL", fd::F_GETFL as i64, libc::F_GETFL as i64),
-        ("F_SETFL", fd::F_SETFL as i64, libc::F_SETFL as i64),
-        ("F_DUPFD_CLOEXEC", fd::F_DUPFD_CLOEXEC as i64, libc::F_DUPFD_CLOEXEC as i64),
-        ("FD_CLOEXEC", fd::FD_CLOEXEC as i64, libc::FD_CLOEXEC as i64),
-        ("FIONBIO", FIONBIO as i64, libc::FIONBIO as i64),
-        ("SEEK_DATA", Whence::Data as i64, libc::SEEK_DATA as i64),
-        ("SEEK_HOLE", Whence::Hole as i64, libc::SEEK_HOLE as i64),
-        ("GETENTROPY_MAX", GETENTROPY_MAX as i64, 256),
+        ("PROT_READ", abi_number(Prot::READ.bits()), abi_number(libc::PROT_READ)),
+        ("PROT_WRITE", abi_number(Prot::WRITE.bits()), abi_number(libc::PROT_WRITE)),
+        ("PROT_EXEC", abi_number(Prot::EXEC.bits()), abi_number(libc::PROT_EXEC)),
+        ("PROT_NONE", abi_number(Prot::NONE.bits()), abi_number(libc::PROT_NONE)),
+        ("MAP_SHARED", abi_number(MapFlags::SHARED.bits()), abi_number(libc::MAP_SHARED)),
+        ("MAP_PRIVATE", abi_number(MapFlags::PRIVATE.bits()), abi_number(libc::MAP_PRIVATE)),
+        ("MAP_FIXED", abi_number(MapFlags::FIXED.bits()), abi_number(libc::MAP_FIXED)),
+        ("MAP_ANON", abi_number(MapFlags::ANONYMOUS.bits()), abi_number(libc::MAP_ANON)),
+        ("MAP_ANONYMOUS", abi_number(MapFlags::ANONYMOUS.bits()), abi_number(libc::MAP_ANONYMOUS)),
+        ("MAP_NORESERVE", abi_number(MapFlags::NO_RESERVE.bits()), abi_number(libc::MAP_NORESERVE)),
+        ("MS_ASYNC", abi_number(MsyncFlags::ASYNC.bits()), abi_number(libc::MS_ASYNC)),
+        ("MS_INVALIDATE", abi_number(MsyncFlags::INVALIDATE.bits()), abi_number(libc::MS_INVALIDATE)),
+        ("MS_SYNC", abi_number(MsyncFlags::SYNC.bits()), abi_number(libc::MS_SYNC)),
+        ("POLLIN", abi_number(PollEvents::IN.bits()), abi_number(libc::POLLIN)),
+        ("POLLPRI", abi_number(PollEvents::PRI.bits()), abi_number(libc::POLLPRI)),
+        ("POLLOUT", abi_number(PollEvents::OUT.bits()), abi_number(libc::POLLOUT)),
+        ("POLLERR", abi_number(PollEvents::ERR.bits()), abi_number(libc::POLLERR)),
+        ("POLLHUP", abi_number(PollEvents::HUP.bits()), abi_number(libc::POLLHUP)),
+        ("POLLNVAL", abi_number(PollEvents::NVAL.bits()), abi_number(libc::POLLNVAL)),
+        ("O_RDONLY", abi_number(OpenFlags::READ.bits()), abi_number(libc::O_RDONLY)),
+        ("O_WRONLY", abi_number(OpenFlags::WRITE.bits()), abi_number(libc::O_WRONLY)),
+        ("O_RDWR", abi_number(OpenFlags::READ_WRITE.bits()), abi_number(libc::O_RDWR)),
+        ("O_CREAT", abi_number(OpenFlags::CREATE.bits()), abi_number(libc::O_CREAT)),
+        ("O_EXCL", abi_number(OpenFlags::EXCLUSIVE.bits()), abi_number(libc::O_EXCL)),
+        ("O_NOCTTY", abi_number(OpenFlags::NO_CONTROLLING_TTY.bits()), abi_number(libc::O_NOCTTY)),
+        ("O_APPEND", abi_number(OpenFlags::APPEND.bits()), abi_number(libc::O_APPEND)),
+        ("O_NONBLOCK", abi_number(OpenFlags::NONBLOCK.bits()), abi_number(libc::O_NONBLOCK)),
+        ("O_DIRECTORY", abi_number(OpenFlags::DIRECTORY.bits()), abi_number(libc::O_DIRECTORY)),
+        ("O_NOFOLLOW", abi_number(OpenFlags::NO_FOLLOW.bits()), abi_number(libc::O_NOFOLLOW)),
+        ("O_CLOEXEC", abi_number(OpenFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::O_CLOEXEC)),
+        ("O_ACCMODE", abi_number(O_ACCMODE), abi_number(libc::O_ACCMODE)),
+        ("AT_FDCWD", abi_number(CWD.raw()), abi_number(libc::AT_FDCWD)),
+        ("F_DUPFD", abi_number(fd::F_DUPFD), abi_number(libc::F_DUPFD)),
+        ("F_GETFD", abi_number(fd::F_GETFD), abi_number(libc::F_GETFD)),
+        ("F_SETFD", abi_number(fd::F_SETFD), abi_number(libc::F_SETFD)),
+        ("F_GETFL", abi_number(fd::F_GETFL), abi_number(libc::F_GETFL)),
+        ("F_SETFL", abi_number(fd::F_SETFL), abi_number(libc::F_SETFL)),
+        ("F_DUPFD_CLOEXEC", abi_number(fd::F_DUPFD_CLOEXEC), abi_number(libc::F_DUPFD_CLOEXEC)),
+        ("FD_CLOEXEC", abi_number(fd::FD_CLOEXEC), abi_number(libc::FD_CLOEXEC)),
+        ("FIONBIO", abi_number(FIONBIO), abi_number(libc::FIONBIO)),
+        ("SEEK_DATA", abi_number(Whence::Data.raw()), abi_number(libc::SEEK_DATA)),
+        ("SEEK_HOLE", abi_number(Whence::Hole.raw()), abi_number(libc::SEEK_HOLE)),
+        ("GETENTROPY_MAX", abi_number(GETENTROPY_MAX), 256),
     ];
     for &(name, ours, libcs) in pairs {
         assert_eq!(ours, libcs, "{name}");
@@ -69,143 +92,160 @@ fn the_constants_are_libcs() {
 #[cfg(target_os = "linux")]
 fn os_constants() -> Vec<(&'static str, i64, i64)> {
     vec![
-        ("MAP_POPULATE", MapFlags::POPULATE.bits() as i64, libc::MAP_POPULATE as i64),
-        ("O_DIRECT", OpenFlags::DIRECT.bits() as i64, libc::O_DIRECT as i64),
-        ("O_PATH", OpenFlags::PATH.bits() as i64, libc::O_PATH as i64),
-        ("EFD_CLOEXEC", EventFlags::CLOSE_ON_EXEC.bits() as i64, libc::EFD_CLOEXEC as i64),
-        ("EFD_NONBLOCK", EventFlags::NONBLOCK.bits() as i64, libc::EFD_NONBLOCK as i64),
-        ("MFD_CLOEXEC", MemfdFlags::CLOSE_ON_EXEC.bits() as i64, libc::MFD_CLOEXEC as i64),
-        ("MFD_ALLOW_SEALING", MemfdFlags::ALLOW_SEALING.bits() as i64, libc::MFD_ALLOW_SEALING as i64),
-        ("F_ADD_SEALS", fd::F_ADD_SEALS as i64, libc::F_ADD_SEALS as i64),
-        ("F_SEAL_SHRINK", Seals::SHRINK.bits() as i64, libc::F_SEAL_SHRINK as i64),
-        ("F_SEAL_GROW", Seals::GROW.bits() as i64, libc::F_SEAL_GROW as i64),
-        ("F_SEAL_SEAL", Seals::SEAL.bits() as i64, libc::F_SEAL_SEAL as i64),
-        ("F_SEAL_WRITE", Seals::WRITE.bits() as i64, libc::F_SEAL_WRITE as i64),
-        ("FALLOC_FL_KEEP_SIZE", FallocateFlags::KEEP_SIZE.bits() as i64, libc::FALLOC_FL_KEEP_SIZE as i64),
-        ("FALLOC_FL_PUNCH_HOLE", FallocateFlags::PUNCH_HOLE.bits() as i64, libc::FALLOC_FL_PUNCH_HOLE as i64),
-        ("IN_CLOEXEC", InotifyFlags::CLOSE_ON_EXEC.bits() as i64, libc::IN_CLOEXEC as i64),
-        ("IN_NONBLOCK", InotifyFlags::NONBLOCK.bits() as i64, libc::IN_NONBLOCK as i64),
-        ("IN_CREATE", InotifyMask::CREATE.bits() as i64, libc::IN_CREATE as i64),
-        ("IN_MOVED_TO", InotifyMask::MOVED_TO.bits() as i64, libc::IN_MOVED_TO as i64),
-        ("IN_MOVED_FROM", InotifyMask::MOVED_FROM.bits() as i64, libc::IN_MOVED_FROM as i64),
-        ("IN_DELETE", InotifyMask::DELETE.bits() as i64, libc::IN_DELETE as i64),
-        ("IN_DELETE_SELF", InotifyMask::DELETE_SELF.bits() as i64, libc::IN_DELETE_SELF as i64),
-        ("IN_MOVE_SELF", InotifyMask::MOVE_SELF.bits() as i64, libc::IN_MOVE_SELF as i64),
-        ("IN_MODIFY", InotifyMask::MODIFY.bits() as i64, libc::IN_MODIFY as i64),
-        ("IN_CLOSE_WRITE", InotifyMask::CLOSE_WRITE.bits() as i64, libc::IN_CLOSE_WRITE as i64),
-        ("IN_ATTRIB", InotifyMask::ATTRIB.bits() as i64, libc::IN_ATTRIB as i64),
-        ("IN_EXCL_UNLINK", InotifyMask::EXCLUDE_UNLINKED.bits() as i64, libc::IN_EXCL_UNLINK as i64),
-        ("IN_Q_OVERFLOW", InotifyMask::OVERFLOW.bits() as i64, libc::IN_Q_OVERFLOW as i64),
-        ("IN_IGNORED", InotifyMask::IGNORED.bits() as i64, libc::IN_IGNORED as i64),
-        ("IN_ISDIR", InotifyMask::IS_DIR.bits() as i64, libc::IN_ISDIR as i64),
-        ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
-        ("CLOCK_MONOTONIC", CLOCK_MONOTONIC as i64, libc::CLOCK_MONOTONIC as i64),
-        ("CLOCK_PROCESS_CPUTIME_ID", CLOCK_PROCESS_CPUTIME_ID as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
-        ("CLOCK_THREAD_CPUTIME_ID", CLOCK_THREAD_CPUTIME_ID as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
-        ("CLOCK_MONOTONIC_RAW", CLOCK_MONOTONIC_RAW as i64, libc::CLOCK_MONOTONIC_RAW as i64),
-        ("CLOCK_MONOTONIC_COARSE", CLOCK_MONOTONIC_COARSE as i64, libc::CLOCK_MONOTONIC_COARSE as i64),
-        ("CLOCK_BOOTTIME", CLOCK_BOOTTIME as i64, libc::CLOCK_BOOTTIME as i64),
+        ("MAP_POPULATE", abi_number(MapFlags::POPULATE.bits()), abi_number(libc::MAP_POPULATE)),
+        ("O_DIRECT", abi_number(OpenFlags::DIRECT.bits()), abi_number(libc::O_DIRECT)),
+        ("O_PATH", abi_number(OpenFlags::PATH.bits()), abi_number(libc::O_PATH)),
+        ("EFD_CLOEXEC", abi_number(EventFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::EFD_CLOEXEC)),
+        ("EFD_NONBLOCK", abi_number(EventFlags::NONBLOCK.bits()), abi_number(libc::EFD_NONBLOCK)),
+        ("MFD_CLOEXEC", abi_number(MemfdFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::MFD_CLOEXEC)),
+        ("MFD_ALLOW_SEALING", abi_number(MemfdFlags::ALLOW_SEALING.bits()), abi_number(libc::MFD_ALLOW_SEALING)),
+        ("F_ADD_SEALS", abi_number(fd::F_ADD_SEALS), abi_number(libc::F_ADD_SEALS)),
+        ("F_SEAL_SHRINK", abi_number(Seals::SHRINK.bits()), abi_number(libc::F_SEAL_SHRINK)),
+        ("F_SEAL_GROW", abi_number(Seals::GROW.bits()), abi_number(libc::F_SEAL_GROW)),
+        ("F_SEAL_SEAL", abi_number(Seals::SEAL.bits()), abi_number(libc::F_SEAL_SEAL)),
+        ("F_SEAL_WRITE", abi_number(Seals::WRITE.bits()), abi_number(libc::F_SEAL_WRITE)),
+        ("FALLOC_FL_KEEP_SIZE", abi_number(FallocateFlags::KEEP_SIZE.bits()), abi_number(libc::FALLOC_FL_KEEP_SIZE)),
+        ("FALLOC_FL_PUNCH_HOLE", abi_number(FallocateFlags::PUNCH_HOLE.bits()), abi_number(libc::FALLOC_FL_PUNCH_HOLE)),
+        ("IN_CLOEXEC", abi_number(InotifyFlags::CLOSE_ON_EXEC.bits()), abi_number(libc::IN_CLOEXEC)),
+        ("IN_NONBLOCK", abi_number(InotifyFlags::NONBLOCK.bits()), abi_number(libc::IN_NONBLOCK)),
+        ("IN_CREATE", abi_number(InotifyMask::CREATE.bits()), abi_number(libc::IN_CREATE)),
+        ("IN_MOVED_TO", abi_number(InotifyMask::MOVED_TO.bits()), abi_number(libc::IN_MOVED_TO)),
+        ("IN_MOVED_FROM", abi_number(InotifyMask::MOVED_FROM.bits()), abi_number(libc::IN_MOVED_FROM)),
+        ("IN_DELETE", abi_number(InotifyMask::DELETE.bits()), abi_number(libc::IN_DELETE)),
+        ("IN_DELETE_SELF", abi_number(InotifyMask::DELETE_SELF.bits()), abi_number(libc::IN_DELETE_SELF)),
+        ("IN_MOVE_SELF", abi_number(InotifyMask::MOVE_SELF.bits()), abi_number(libc::IN_MOVE_SELF)),
+        ("IN_MODIFY", abi_number(InotifyMask::MODIFY.bits()), abi_number(libc::IN_MODIFY)),
+        ("IN_CLOSE_WRITE", abi_number(InotifyMask::CLOSE_WRITE.bits()), abi_number(libc::IN_CLOSE_WRITE)),
+        ("IN_ATTRIB", abi_number(InotifyMask::ATTRIB.bits()), abi_number(libc::IN_ATTRIB)),
+        ("IN_EXCL_UNLINK", abi_number(InotifyMask::EXCLUDE_UNLINKED.bits()), abi_number(libc::IN_EXCL_UNLINK)),
+        ("IN_Q_OVERFLOW", abi_number(InotifyMask::OVERFLOW.bits()), abi_number(libc::IN_Q_OVERFLOW)),
+        ("IN_IGNORED", abi_number(InotifyMask::IGNORED.bits()), abi_number(libc::IN_IGNORED)),
+        ("IN_ISDIR", abi_number(InotifyMask::IS_DIR.bits()), abi_number(libc::IN_ISDIR)),
+        ("CLOCK_REALTIME", abi_number(CLOCK_REALTIME), abi_number(libc::CLOCK_REALTIME)),
+        ("CLOCK_MONOTONIC", abi_number(CLOCK_MONOTONIC), abi_number(libc::CLOCK_MONOTONIC)),
+        ("CLOCK_PROCESS_CPUTIME_ID", abi_number(CLOCK_PROCESS_CPUTIME_ID), abi_number(libc::CLOCK_PROCESS_CPUTIME_ID)),
+        ("CLOCK_THREAD_CPUTIME_ID", abi_number(CLOCK_THREAD_CPUTIME_ID), abi_number(libc::CLOCK_THREAD_CPUTIME_ID)),
+        ("CLOCK_MONOTONIC_RAW", abi_number(CLOCK_MONOTONIC_RAW), abi_number(libc::CLOCK_MONOTONIC_RAW)),
+        ("CLOCK_MONOTONIC_COARSE", abi_number(CLOCK_MONOTONIC_COARSE), abi_number(libc::CLOCK_MONOTONIC_COARSE)),
+        ("CLOCK_BOOTTIME", abi_number(CLOCK_BOOTTIME), abi_number(libc::CLOCK_BOOTTIME)),
     ]
 }
 
 #[cfg(target_os = "macos")]
 fn os_constants() -> Vec<(&'static str, i64, i64)> {
     vec![
-        ("MAP_NOCACHE", MapFlags::NO_CACHE.bits() as i64, libc::MAP_NOCACHE as i64),
-        ("MAP_JIT", MapFlags::JIT.bits() as i64, libc::MAP_JIT as i64),
-        ("MADV_RANDOM", Advice::Random.raw() as i64, libc::MADV_RANDOM as i64),
-        ("MADV_SEQUENTIAL", Advice::Sequential.raw() as i64, libc::MADV_SEQUENTIAL as i64),
-        ("MADV_WILLNEED", Advice::WillNeed.raw() as i64, libc::MADV_WILLNEED as i64),
-        ("MADV_DONTNEED", Advice::DontNeed.raw() as i64, libc::MADV_DONTNEED as i64),
-        ("MADV_FREE", Advice::Free.raw() as i64, libc::MADV_FREE as i64),
-        ("MADV_FREE_REUSABLE", Advice::FreeReusable.raw() as i64, libc::MADV_FREE_REUSABLE as i64),
-        ("MADV_FREE_REUSE", Advice::FreeReuse.raw() as i64, libc::MADV_FREE_REUSE as i64),
-        ("MADV_PAGEOUT", Advice::PageOut.raw() as i64, 10),
-        ("O_SHLOCK", OpenFlags::SHLOCK.bits() as i64, libc::O_SHLOCK as i64),
-        ("O_EXLOCK", OpenFlags::EXLOCK.bits() as i64, libc::O_EXLOCK as i64),
-        ("O_RESOLVE_BENEATH", OpenFlags::RESOLVE_BENEATH.bits() as i64, 0x0000_1000),
-        ("O_SYMLINK", OpenFlags::SYMLINK.bits() as i64, libc::O_SYMLINK as i64),
-        ("O_DSYNC", OpenFlags::DATA_SYNC.bits() as i64, libc::O_DSYNC as i64),
-        ("O_EVTONLY", OpenFlags::EVTONLY.bits() as i64, libc::O_EVTONLY as i64),
-        ("EVFILT_READ", Filter::READ.0 as i64, libc::EVFILT_READ as i64),
-        ("EVFILT_WRITE", Filter::WRITE.0 as i64, libc::EVFILT_WRITE as i64),
-        ("EVFILT_VNODE", Filter::VNODE.0 as i64, libc::EVFILT_VNODE as i64),
-        ("EVFILT_PROC", Filter::PROC.0 as i64, libc::EVFILT_PROC as i64),
-        ("EVFILT_TIMER", Filter::TIMER.0 as i64, libc::EVFILT_TIMER as i64),
-        ("EVFILT_USER", Filter::USER.0 as i64, libc::EVFILT_USER as i64),
-        ("EV_ADD", KeventFlags::ADD.bits() as i64, libc::EV_ADD as i64),
-        ("EV_DELETE", KeventFlags::DELETE.bits() as i64, libc::EV_DELETE as i64),
-        ("EV_ENABLE", KeventFlags::ENABLE.bits() as i64, libc::EV_ENABLE as i64),
-        ("EV_DISABLE", KeventFlags::DISABLE.bits() as i64, libc::EV_DISABLE as i64),
-        ("EV_ONESHOT", KeventFlags::ONESHOT.bits() as i64, libc::EV_ONESHOT as i64),
-        ("EV_CLEAR", KeventFlags::CLEAR.bits() as i64, libc::EV_CLEAR as i64),
-        ("EV_RECEIPT", KeventFlags::RECEIPT.bits() as i64, libc::EV_RECEIPT as i64),
-        ("EV_DISPATCH", KeventFlags::DISPATCH.bits() as i64, libc::EV_DISPATCH as i64),
-        ("EV_ERROR", KeventFlags::ERROR.bits() as i64, libc::EV_ERROR as i64),
-        ("EV_EOF", KeventFlags::EOF.bits() as i64, libc::EV_EOF as i64),
-        ("NOTE_DELETE", NoteFlags::DELETE.bits() as i64, libc::NOTE_DELETE as i64),
-        ("NOTE_WRITE", NoteFlags::WRITE.bits() as i64, libc::NOTE_WRITE as i64),
-        ("NOTE_EXTEND", NoteFlags::EXTEND.bits() as i64, libc::NOTE_EXTEND as i64),
-        ("NOTE_ATTRIB", NoteFlags::ATTRIB.bits() as i64, libc::NOTE_ATTRIB as i64),
-        ("NOTE_LINK", NoteFlags::LINK.bits() as i64, libc::NOTE_LINK as i64),
-        ("NOTE_RENAME", NoteFlags::RENAME.bits() as i64, libc::NOTE_RENAME as i64),
-        ("NOTE_REVOKE", NoteFlags::REVOKE.bits() as i64, libc::NOTE_REVOKE as i64),
-        ("NOTE_TRIGGER", NoteFlags::TRIGGER.bits() as i64, libc::NOTE_TRIGGER as i64),
-        ("NOTE_EXITSTATUS", NoteFlags::EXIT_STATUS.bits() as i64, libc::NOTE_EXITSTATUS as i64),
-        ("NOTE_EXIT", NoteFlags::EXIT.bits() as i64, libc::NOTE_EXIT as i64),
-        ("F_PREALLOCATE", fd::F_PREALLOCATE as i64, libc::F_PREALLOCATE as i64),
-        ("F_RDADVISE", fd::F_RDADVISE as i64, libc::F_RDADVISE as i64),
-        ("F_RDAHEAD", fd::F_RDAHEAD as i64, libc::F_RDAHEAD as i64),
-        ("F_NOCACHE", fd::F_NOCACHE as i64, libc::F_NOCACHE as i64),
-        ("F_GETPATH", F_GETPATH as i64, libc::F_GETPATH as i64),
-        ("F_FULLFSYNC", fd::F_FULLFSYNC as i64, libc::F_FULLFSYNC as i64),
-        ("F_GLOBAL_NOCACHE", fd::F_GLOBAL_NOCACHE as i64, libc::F_GLOBAL_NOCACHE as i64),
-        ("F_BARRIERFSYNC", fd::F_BARRIERFSYNC as i64, libc::F_BARRIERFSYNC as i64),
-        ("F_PUNCHHOLE", fd::F_PUNCHHOLE as i64, libc::F_PUNCHHOLE as i64),
-        ("F_ALLOCATECONTIG", AllocateFlags::CONTIGUOUS.bits() as i64, libc::F_ALLOCATECONTIG as i64),
-        ("F_ALLOCATEALL", AllocateFlags::ALL.bits() as i64, libc::F_ALLOCATEALL as i64),
-        ("F_ALLOCATEPERSIST", AllocateFlags::PERSIST.bits() as i64, libc::F_ALLOCATEPERSIST as i64),
-        ("F_PEOFPOSMODE", PosMode::PHYSICAL_END.0 as i64, libc::F_PEOFPOSMODE as i64),
-        ("F_VOLPOSMODE", PosMode::VOLUME.0 as i64, libc::F_VOLPOSMODE as i64),
-        ("CLOCK_REALTIME", CLOCK_REALTIME as i64, libc::CLOCK_REALTIME as i64),
-        ("CLOCK_MONOTONIC", CLOCK_MONOTONIC as i64, libc::CLOCK_MONOTONIC as i64),
-        ("CLOCK_MONOTONIC_RAW", CLOCK_MONOTONIC_RAW as i64, libc::CLOCK_MONOTONIC_RAW as i64),
-        ("CLOCK_MONOTONIC_RAW_APPROX", CLOCK_MONOTONIC_RAW_APPROX as i64, libc::CLOCK_MONOTONIC_RAW_APPROX as i64),
-        ("CLOCK_UPTIME_RAW", CLOCK_UPTIME_RAW as i64, libc::CLOCK_UPTIME_RAW as i64),
-        ("CLOCK_UPTIME_RAW_APPROX", CLOCK_UPTIME_RAW_APPROX as i64, libc::CLOCK_UPTIME_RAW_APPROX as i64),
-        ("CLOCK_PROCESS_CPUTIME_ID", CLOCK_PROCESS_CPUTIME_ID as i64, libc::CLOCK_PROCESS_CPUTIME_ID as i64),
-        ("CLOCK_THREAD_CPUTIME_ID", CLOCK_THREAD_CPUTIME_ID as i64, libc::CLOCK_THREAD_CPUTIME_ID as i64),
+        ("MAP_NOCACHE", abi_number(MapFlags::NO_CACHE.bits()), abi_number(libc::MAP_NOCACHE)),
+        ("MAP_JIT", abi_number(MapFlags::JIT.bits()), abi_number(libc::MAP_JIT)),
+        ("MADV_RANDOM", abi_number(Advice::Random.raw()), abi_number(libc::MADV_RANDOM)),
+        ("MADV_SEQUENTIAL", abi_number(Advice::Sequential.raw()), abi_number(libc::MADV_SEQUENTIAL)),
+        ("MADV_WILLNEED", abi_number(Advice::WillNeed.raw()), abi_number(libc::MADV_WILLNEED)),
+        ("MADV_DONTNEED", abi_number(Advice::DontNeed.raw()), abi_number(libc::MADV_DONTNEED)),
+        ("MADV_FREE", abi_number(Advice::Free.raw()), abi_number(libc::MADV_FREE)),
+        ("MADV_FREE_REUSABLE", abi_number(Advice::FreeReusable.raw()), abi_number(libc::MADV_FREE_REUSABLE)),
+        ("MADV_FREE_REUSE", abi_number(Advice::FreeReuse.raw()), abi_number(libc::MADV_FREE_REUSE)),
+        ("MADV_PAGEOUT", abi_number(Advice::PageOut.raw()), 10),
+        ("O_SHLOCK", abi_number(OpenFlags::SHLOCK.bits()), abi_number(libc::O_SHLOCK)),
+        ("O_EXLOCK", abi_number(OpenFlags::EXLOCK.bits()), abi_number(libc::O_EXLOCK)),
+        ("O_RESOLVE_BENEATH", abi_number(OpenFlags::RESOLVE_BENEATH.bits()), 0x0000_1000),
+        ("O_SYMLINK", abi_number(OpenFlags::SYMLINK.bits()), abi_number(libc::O_SYMLINK)),
+        ("O_DSYNC", abi_number(OpenFlags::DATA_SYNC.bits()), abi_number(libc::O_DSYNC)),
+        ("O_EVTONLY", abi_number(OpenFlags::EVTONLY.bits()), abi_number(libc::O_EVTONLY)),
+        ("EVFILT_READ", abi_number(Filter::READ.0), abi_number(libc::EVFILT_READ)),
+        ("EVFILT_WRITE", abi_number(Filter::WRITE.0), abi_number(libc::EVFILT_WRITE)),
+        ("EVFILT_VNODE", abi_number(Filter::VNODE.0), abi_number(libc::EVFILT_VNODE)),
+        ("EVFILT_PROC", abi_number(Filter::PROC.0), abi_number(libc::EVFILT_PROC)),
+        ("EVFILT_TIMER", abi_number(Filter::TIMER.0), abi_number(libc::EVFILT_TIMER)),
+        ("EVFILT_USER", abi_number(Filter::USER.0), abi_number(libc::EVFILT_USER)),
+        ("EV_ADD", abi_number(KeventFlags::ADD.bits()), abi_number(libc::EV_ADD)),
+        ("EV_DELETE", abi_number(KeventFlags::DELETE.bits()), abi_number(libc::EV_DELETE)),
+        ("EV_ENABLE", abi_number(KeventFlags::ENABLE.bits()), abi_number(libc::EV_ENABLE)),
+        ("EV_DISABLE", abi_number(KeventFlags::DISABLE.bits()), abi_number(libc::EV_DISABLE)),
+        ("EV_ONESHOT", abi_number(KeventFlags::ONESHOT.bits()), abi_number(libc::EV_ONESHOT)),
+        ("EV_CLEAR", abi_number(KeventFlags::CLEAR.bits()), abi_number(libc::EV_CLEAR)),
+        ("EV_RECEIPT", abi_number(KeventFlags::RECEIPT.bits()), abi_number(libc::EV_RECEIPT)),
+        ("EV_DISPATCH", abi_number(KeventFlags::DISPATCH.bits()), abi_number(libc::EV_DISPATCH)),
+        ("EV_ERROR", abi_number(KeventFlags::ERROR.bits()), abi_number(libc::EV_ERROR)),
+        ("EV_EOF", abi_number(KeventFlags::EOF.bits()), abi_number(libc::EV_EOF)),
+        ("NOTE_DELETE", abi_number(NoteFlags::DELETE.bits()), abi_number(libc::NOTE_DELETE)),
+        ("NOTE_WRITE", abi_number(NoteFlags::WRITE.bits()), abi_number(libc::NOTE_WRITE)),
+        ("NOTE_EXTEND", abi_number(NoteFlags::EXTEND.bits()), abi_number(libc::NOTE_EXTEND)),
+        ("NOTE_ATTRIB", abi_number(NoteFlags::ATTRIB.bits()), abi_number(libc::NOTE_ATTRIB)),
+        ("NOTE_LINK", abi_number(NoteFlags::LINK.bits()), abi_number(libc::NOTE_LINK)),
+        ("NOTE_RENAME", abi_number(NoteFlags::RENAME.bits()), abi_number(libc::NOTE_RENAME)),
+        ("NOTE_REVOKE", abi_number(NoteFlags::REVOKE.bits()), abi_number(libc::NOTE_REVOKE)),
+        ("NOTE_TRIGGER", abi_number(NoteFlags::TRIGGER.bits()), abi_number(libc::NOTE_TRIGGER)),
+        ("NOTE_EXITSTATUS", abi_number(NoteFlags::EXIT_STATUS.bits()), abi_number(libc::NOTE_EXITSTATUS)),
+        ("NOTE_EXIT", abi_number(NoteFlags::EXIT.bits()), abi_number(libc::NOTE_EXIT)),
+        ("F_PREALLOCATE", abi_number(fd::F_PREALLOCATE), abi_number(libc::F_PREALLOCATE)),
+        ("F_RDADVISE", abi_number(fd::F_RDADVISE), abi_number(libc::F_RDADVISE)),
+        ("F_RDAHEAD", abi_number(fd::F_RDAHEAD), abi_number(libc::F_RDAHEAD)),
+        ("F_NOCACHE", abi_number(fd::F_NOCACHE), abi_number(libc::F_NOCACHE)),
+        ("F_GETPATH", abi_number(F_GETPATH), abi_number(libc::F_GETPATH)),
+        ("F_FULLFSYNC", abi_number(fd::F_FULLFSYNC), abi_number(libc::F_FULLFSYNC)),
+        ("F_GLOBAL_NOCACHE", abi_number(fd::F_GLOBAL_NOCACHE), abi_number(libc::F_GLOBAL_NOCACHE)),
+        ("F_BARRIERFSYNC", abi_number(fd::F_BARRIERFSYNC), abi_number(libc::F_BARRIERFSYNC)),
+        ("F_PUNCHHOLE", abi_number(fd::F_PUNCHHOLE), abi_number(libc::F_PUNCHHOLE)),
+        ("F_ALLOCATECONTIG", abi_number(AllocateFlags::CONTIGUOUS.bits()), abi_number(libc::F_ALLOCATECONTIG)),
+        ("F_ALLOCATEALL", abi_number(AllocateFlags::ALL.bits()), abi_number(libc::F_ALLOCATEALL)),
+        ("F_ALLOCATEPERSIST", abi_number(AllocateFlags::PERSIST.bits()), abi_number(libc::F_ALLOCATEPERSIST)),
+        ("F_PEOFPOSMODE", abi_number(PosMode::PHYSICAL_END.0), abi_number(libc::F_PEOFPOSMODE)),
+        ("F_VOLPOSMODE", abi_number(PosMode::VOLUME.0), abi_number(libc::F_VOLPOSMODE)),
+        ("CLOCK_REALTIME", abi_number(CLOCK_REALTIME), abi_number(libc::CLOCK_REALTIME)),
+        ("CLOCK_MONOTONIC", abi_number(CLOCK_MONOTONIC), abi_number(libc::CLOCK_MONOTONIC)),
+        ("CLOCK_MONOTONIC_RAW", abi_number(CLOCK_MONOTONIC_RAW), abi_number(libc::CLOCK_MONOTONIC_RAW)),
+        ("CLOCK_MONOTONIC_RAW_APPROX", abi_number(CLOCK_MONOTONIC_RAW_APPROX), abi_number(libc::CLOCK_MONOTONIC_RAW_APPROX)),
+        ("CLOCK_UPTIME_RAW", abi_number(CLOCK_UPTIME_RAW), abi_number(libc::CLOCK_UPTIME_RAW)),
+        ("CLOCK_UPTIME_RAW_APPROX", abi_number(CLOCK_UPTIME_RAW_APPROX), abi_number(libc::CLOCK_UPTIME_RAW_APPROX)),
+        ("CLOCK_PROCESS_CPUTIME_ID", abi_number(CLOCK_PROCESS_CPUTIME_ID), abi_number(libc::CLOCK_PROCESS_CPUTIME_ID)),
+        ("CLOCK_THREAD_CPUTIME_ID", abi_number(CLOCK_THREAD_CPUTIME_ID), abi_number(libc::CLOCK_THREAD_CPUTIME_ID)),
     ]
 }
 
 /// Every `#[repr(C)]` type here is laid out as libc's.
 #[test]
 fn the_layouts_are_libcs() {
-    macro_rules! same {
-        ($ours:ty, $libcs:ty $(, $field:ident = $libc_field:ident)*) => {
-            assert_eq!(size_of::<$ours>(), size_of::<$libcs>(), stringify!($ours));
-            assert_eq!(align_of::<$ours>(), align_of::<$libcs>(), stringify!($ours));
-            $(assert_eq!(offset_of!($ours, $field), offset_of!($libcs, $libc_field), concat!(stringify!($ours), ".", stringify!($field)));)*
-        };
-    }
-    same!(PollFd, libc::pollfd);
-    same!(Timespec, libc::timespec, sec = tv_sec, nsec = tv_nsec);
-    same!(Timeval, libc::timeval, sec = tv_sec, usec = tv_usec);
-    same!(IoSlice<'static>, libc::iovec);
-    same!(IoSliceMut<'static>, libc::iovec);
+    same_shape::<PollFd, libc::pollfd>();
+    same_shape::<Timespec, libc::timespec>();
+    assert_eq!(offset_of!(Timespec, sec), offset_of!(libc::timespec, tv_sec), "Timespec.sec");
+    assert_eq!(offset_of!(Timespec, nsec), offset_of!(libc::timespec, tv_nsec), "Timespec.nsec");
+    same_shape::<Timeval, libc::timeval>();
+    assert_eq!(offset_of!(Timeval, sec), offset_of!(libc::timeval, tv_sec), "Timeval.sec");
+    assert_eq!(offset_of!(Timeval, usec), offset_of!(libc::timeval, tv_usec), "Timeval.usec");
+    same_shape::<IoSlice<'static>, libc::iovec>();
+    same_shape::<IoSliceMut<'static>, libc::iovec>();
     #[cfg(target_os = "macos")]
     {
-        same!(Tm, libc::tm, sec = tm_sec, mday = tm_mday, year = tm_year, isdst = tm_isdst, gmtoff = tm_gmtoff, zone = tm_zone);
-        same!(Kevent, libc::kevent, ident = ident, filter = filter, flags = flags, fflags = fflags, data = data, udata = udata);
-        same!(TimeValue, libc::time_value_t, seconds = seconds, microseconds = microseconds);
-        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes) to match
-        // macOS `<sys/fcntl.h>` `#pragma pack(4)`.
-        assert_eq!(size_of::<Radvisory>(), 12);
-        assert_eq!(align_of::<Radvisory>(), 4);
-        assert_eq!(offset_of!(Radvisory, offset), offset_of!(libc::radvisory, ra_offset));
-        assert_eq!(offset_of!(Radvisory, count), offset_of!(libc::radvisory, ra_count));
+        same_shape::<Tm, libc::tm>();
+        assert_eq!(offset_of!(Tm, sec), offset_of!(libc::tm, tm_sec), "Tm.sec");
+        assert_eq!(offset_of!(Tm, mday), offset_of!(libc::tm, tm_mday), "Tm.mday");
+        assert_eq!(offset_of!(Tm, year), offset_of!(libc::tm, tm_year), "Tm.year");
+        assert_eq!(offset_of!(Tm, isdst), offset_of!(libc::tm, tm_isdst), "Tm.isdst");
+        assert_eq!(offset_of!(Tm, gmtoff), offset_of!(libc::tm, tm_gmtoff), "Tm.gmtoff");
+        assert_eq!(offset_of!(Tm, zone), offset_of!(libc::tm, tm_zone), "Tm.zone");
+        same_shape::<Kevent, libc::kevent>();
+        assert_eq!(offset_of!(Kevent, ident), offset_of!(libc::kevent, ident), "Kevent.ident");
+        assert_eq!(offset_of!(Kevent, filter), offset_of!(libc::kevent, filter), "Kevent.filter");
+        assert_eq!(offset_of!(Kevent, flags), offset_of!(libc::kevent, flags), "Kevent.flags");
+        assert_eq!(offset_of!(Kevent, fflags), offset_of!(libc::kevent, fflags), "Kevent.fflags");
+        assert_eq!(offset_of!(Kevent, data), offset_of!(libc::kevent, data), "Kevent.data");
+        assert_eq!(offset_of!(Kevent, udata), offset_of!(libc::kevent, udata), "Kevent.udata");
+        same_shape::<TimeValue, libc::time_value_t>();
+        assert_eq!(offset_of!(TimeValue, seconds), offset_of!(libc::time_value_t, seconds), "TimeValue.seconds");
+        assert_eq!(
+            offset_of!(TimeValue, microseconds),
+            offset_of!(libc::time_value_t, microseconds),
+            "TimeValue.microseconds",
+        );
+        same_shape::<Radvisory, libc::radvisory>();
+        assert_eq!(offset_of!(Radvisory, offset), offset_of!(libc::radvisory, ra_offset), "Radvisory.offset");
+        assert_eq!(offset_of!(Radvisory, count), offset_of!(libc::radvisory, ra_count), "Radvisory.count");
         assert_eq!(size_of::<Fstore>(), 32);
-        same!(Fstore, libc::fstore_t, flags = fst_flags, posmode = fst_posmode, offset = fst_offset, length = fst_length, bytes_alloc = fst_bytesalloc);
+        same_shape::<Fstore, libc::fstore_t>();
+        assert_eq!(offset_of!(Fstore, flags), offset_of!(libc::fstore_t, fst_flags), "Fstore.flags");
+        assert_eq!(offset_of!(Fstore, posmode), offset_of!(libc::fstore_t, fst_posmode), "Fstore.posmode");
+        assert_eq!(offset_of!(Fstore, offset), offset_of!(libc::fstore_t, fst_offset), "Fstore.offset");
+        assert_eq!(offset_of!(Fstore, length), offset_of!(libc::fstore_t, fst_length), "Fstore.length");
+        assert_eq!(offset_of!(Fstore, bytes_alloc), offset_of!(libc::fstore_t, fst_bytesalloc), "Fstore.bytes_alloc");
     }
 }
 
@@ -231,19 +271,19 @@ fn the_declarations_are_libcs() {
 /// and polled for and read, a copy above 10.
 #[test]
 fn a_pipe_takes_the_fcntl_operations() {
-    let (read_end, write_end) = pipe().expect("a pipe");
+    let (read_end, write_end) = ok(pipe());
     let (r, w) = (read_end.fd(), write_end.fd());
-    assert!(!status_flags(r).unwrap().contains(OpenFlags::NONBLOCK));
-    set_nonblocking(r, true).unwrap();
-    assert!(status_flags(r).unwrap().contains(OpenFlags::NONBLOCK));
+    assert!(!ok(status_flags(r)).contains(OpenFlags::NONBLOCK));
+    ok(set_nonblocking(r, true));
+    assert!(ok(status_flags(r)).contains(OpenFlags::NONBLOCK));
     // SAFETY: an open descriptor; F_GETFL takes nothing.
     assert_ne!(unsafe { libc::fcntl(r.raw(), libc::F_GETFL) } & libc::O_NONBLOCK, 0, "libc sees it too");
     let mut nothing = [0u8; 1];
     assert_eq!(read(r, &mut nothing), Err(crate::Errno::Again));
-    set_nonblocking(r, false).unwrap();
-    assert!(!close_on_exec(w).unwrap());
-    set_close_on_exec(w, true).unwrap();
-    assert!(close_on_exec(w).unwrap());
+    ok(set_nonblocking(r, false));
+    assert!(!ok(close_on_exec(w)));
+    ok(set_close_on_exec(w, true));
+    assert!(ok(close_on_exec(w)));
     assert_eq!(write(w, b"x"), Ok(1));
     let mut fds = [PollFd::new(r, PollEvents::IN)];
     assert_eq!(poll(&mut fds, Some(Timespec { sec: 1, nsec: 0 })), Ok(1));
@@ -251,11 +291,11 @@ fn a_pipe_takes_the_fcntl_operations() {
     let mut byte = [0u8; 1];
     assert_eq!(read(r, &mut byte), Ok(1));
     assert_eq!(&byte, b"x");
-    let copy = dup_at_least(w, 10, true).unwrap();
-    assert!(copy.fd().raw() >= 10 && close_on_exec(copy.fd()).unwrap());
-    fionbio(copy.fd(), true).unwrap();
-    assert!(status_flags(w).unwrap().contains(OpenFlags::NONBLOCK), "one open file, one status");
-    close(copy).unwrap();
+    let copy = ok(dup_at_least(w, 10, true));
+    assert!(copy.fd().raw() >= 10 && ok(close_on_exec(copy.fd())));
+    ok(fionbio(copy.fd(), true));
+    assert!(ok(status_flags(w)).contains(OpenFlags::NONBLOCK), "one open file, one status");
+    ok(close(copy));
     // A number no descriptor has: the check of whether one is open.
     assert_eq!(close_on_exec(Fd::new(1 << 20)), Err(crate::Errno::BadF));
     // An empty poll times out: 0 ready.
@@ -267,38 +307,43 @@ fn a_pipe_takes_the_fcntl_operations() {
 #[test]
 fn a_mapping_maps_and_unmaps() {
     let len = 1 << 16;
+    let flags = MapFlags::SHARED.with(MapFlags::NO_RESERVE);
+    assert_eq!(
+        flags.private_anonymous(),
+        MapFlags::PRIVATE.with(MapFlags::ANONYMOUS).with(MapFlags::NO_RESERVE),
+    );
     // SAFETY: a new private anonymous mapping, not fixed.
-    let at = unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::PRIVATE.with(MapFlags::ANONYMOUS), None, 0) }.unwrap();
+    let at = ok(unsafe { mmap_anonymous(None, len, Prot::READ.with(Prot::WRITE), flags) });
     // SAFETY: the mapping is `len` bytes, writable.
     unsafe { at.as_ptr().write(7) };
     let mut held = [0u8; 64];
     // SAFETY: 64 bytes cover 64 KiB at the smallest page of either system (4 KiB: 16 pages).
-    unsafe { mincore(at, len, &mut held) }.unwrap();
+    ok(unsafe { mincore(at, len, &mut held) });
     assert_eq!(held[0] & 1, 1, "the page written is resident");
     // SAFETY: nothing else uses the mapping; read-only is taken away below by the unmap.
-    unsafe { mprotect(at, len, Prot::READ) }.unwrap();
-    // SAFETY: as above.
-    unsafe { madvise(at, len, Advice::WillNeed) }.unwrap();
+    ok(unsafe { mprotect(at, len, Prot::READ) });
+    // SAFETY: this page-aligned mapping is still live and private to the test.
+    ok(unsafe { madvise(at, len, Advice::WillNeed) });
     // SAFETY: nothing uses the mapping after.
-    unsafe { munmap(at, len) }.unwrap();
+    ok(unsafe { munmap(at, len) });
 }
 
 /// The clock goes forward across a sleep; entropy fills and refuses more than 256 bytes; the
 /// epoch's local time is in 1969 or 1970.
 #[test]
 fn clocks_sleeps_and_entropy() {
-    let before = clock_gettime(ClockId::Monotonic).unwrap();
-    nanosleep(Timespec { sec: 0, nsec: 2_000_000 }).unwrap();
-    let after = clock_gettime(ClockId::Monotonic).unwrap();
+    let before = ok(clock_gettime(ClockId::Monotonic));
+    ok(nanosleep(Timespec { sec: 0, nsec: 2_000_000 }));
+    let after = ok(clock_gettime(ClockId::Monotonic));
     assert!(after > before);
     assert_eq!(nanosleep(Timespec { sec: 0, nsec: 1_000_000_000 }), Err(crate::Errno::Inval));
     let mut seed = [0u8; 32];
-    getentropy(&mut seed).unwrap();
+    ok(getentropy(&mut seed));
     assert_ne!(seed, [0u8; 32]);
     assert_eq!(getentropy(&mut [0u8; 257]), Err(crate::Errno::Inval));
     #[cfg(target_os = "macos")]
     {
-        let epoch = localtime(0).unwrap();
+        let epoch = ok(localtime(0));
         assert!(epoch.year == 69 || epoch.year == 70);
     }
 }
@@ -309,7 +354,7 @@ fn clocks_sleeps_and_entropy() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_raw_descriptor_calls_answer_as_libcs() {
-    let file = memfd_create(crate::Path::new(c"blaze-sys-fdctl"), MemfdFlags::CLOSE_ON_EXEC).unwrap();
+    let file = ok(memfd_create(crate::Path::new(c"blaze-sys-fdctl"), MemfdFlags::CLOSE_ON_EXEC));
     let fd = file.fd();
     let raw: c_int = fd.raw();
     assert_eq!(pwrite(fd, b"hello world", 0), Ok(11));
@@ -325,41 +370,41 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
     assert_eq!(dup3(fd, fd, false), Err(crate::Errno::Inval), "dup3 refuses the same number");
 
     // dup, then dup2 onto that copy's number: the copy is of the same open file.
-    let copy = dup(fd).unwrap();
-    assert!(!close_on_exec(copy.fd()).unwrap());
+    let copy = ok(dup(fd));
+    assert!(!ok(close_on_exec(copy.fd())));
     assert_eq!(dup2(fd, copy.fd()).map(Fd::raw), Ok(copy.fd().raw()));
-    close(copy).unwrap();
+    ok(close(copy));
 
     // preadv from offset 2 into 3 + 5 bytes, against libc's on the same file.
     let (mut a, mut b) = ([0u8; 3], [0u8; 5]);
-    let read = preadv(fd, &mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)], 2).unwrap();
+    let read = ok(preadv(fd, &mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)], 2));
     let (mut la, mut lb) = ([0u8; 3], [0u8; 5]);
     let iov = [
         libc::iovec { iov_base: la.as_mut_ptr().cast::<c_void>(), iov_len: la.len() },
         libc::iovec { iov_base: lb.as_mut_ptr().cast::<c_void>(), iov_len: lb.len() },
     ];
-    // SAFETY: two live iovecs over live buffers.
+    // SAFETY: the two iovecs cover distinct writable arrays kept live through preadv.
     let libcs = unsafe { libc::preadv(raw, iov.as_ptr(), 2, 2) };
-    assert_eq!(read as isize, libcs);
+    assert_eq!(ok(isize::try_from(read)), libcs);
     assert_eq!((&a, &b), (&la, &lb));
     assert_eq!((&a, &b), (b"llo", b" worl"));
     assert_eq!(preadv(fd, &mut [IoSliceMut::new(&mut a)], u64::MAX), Err(crate::Errno::Inval));
 
     // fallocate keeping the size, then a shared mapping written, synced and resident.
-    fallocate(fd, FallocateFlags::KEEP_SIZE, 0, 8192).unwrap();
+    ok(fallocate(fd, FallocateFlags::KEEP_SIZE, 0, 8192));
     let len = 4096;
-    // SAFETY: a new shared mapping of the memfd, not fixed.
-    let at = unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::SHARED, Some(fd), 0) }.unwrap();
-    // SAFETY: the mapping is `len` bytes, writable.
+    // SAFETY: the test owns the memfd and maps it without MAP_FIXED or concurrent access.
+    let at = ok(unsafe { mmap(None, len, Prot::READ.with(Prot::WRITE), MapFlags::SHARED, Some(fd), 0) });
+    // SAFETY: byte zero is writable and within the 11 bytes stored before KEEP_SIZE.
     unsafe { at.as_ptr().write(b'H') };
     // SAFETY: the range is this mapping, page-aligned.
-    unsafe { msync(at, len, MsyncFlags::SYNC) }.unwrap();
+    ok(unsafe { msync(at, len, MsyncFlags::SYNC) });
     let mut held = [0u8; 1];
     // SAFETY: one byte covers one page.
-    unsafe { mincore(at, len, &mut held) }.unwrap();
+    ok(unsafe { mincore(at, len, &mut held) });
     assert_eq!(held[0] & 1, 1, "the page written is resident");
     // SAFETY: nothing uses the mapping after.
-    unsafe { munmap(at, len) }.unwrap();
+    ok(unsafe { munmap(at, len) });
     let mut first = [0u8; 1];
     assert_eq!(pread(fd, &mut first, 0), Ok(1));
     assert_eq!(&first, b"H", "the mapping's write reached the file");
@@ -369,7 +414,7 @@ fn the_raw_descriptor_calls_answer_as_libcs() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_kqueue_fires_a_user_event() {
-    let kq = kqueue().unwrap();
+    let kq = ok(kqueue());
     let add = Kevent { ident: 7, filter: Filter::USER, flags: KeventFlags::ADD.with(KeventFlags::CLEAR), fflags: NoteFlags::NONE, data: 0, udata: 42 };
     assert_eq!(kevent(kq.fd(), &[add], &mut [], None), Ok(0));
     let fire = Kevent { flags: KeventFlags::NONE, fflags: NoteFlags::TRIGGER, ..add };
@@ -387,13 +432,13 @@ fn a_kqueue_fires_a_user_event() {
 #[test]
 fn evtonly_vnode_watch_reports_mutations() {
     let dir = std::env::temp_dir().join(format!("blaze-sys-evtonly-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    ok(std::fs::create_dir_all(&dir));
     let path = dir.join("watched.txt");
-    std::fs::write(&path, b"a").unwrap();
-    let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    ok(std::fs::write(&path, b"a"));
+    let cpath = ok(std::ffi::CString::new(some(path.to_str())));
 
-    let vnode = openat(CWD, crate::Path::new(&cpath), OpenFlags::EVTONLY.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
-    let kq = kqueue().unwrap();
+    let vnode = ok(openat(CWD, crate::Path::new(&cpath), OpenFlags::EVTONLY.with(OpenFlags::CLOSE_ON_EXEC), 0));
+    let kq = ok(kqueue());
     let all_notes = NoteFlags::DELETE
         .with(NoteFlags::WRITE)
         .with(NoteFlags::EXTEND)
@@ -402,7 +447,7 @@ fn evtonly_vnode_watch_reports_mutations() {
         .with(NoteFlags::RENAME)
         .with(NoteFlags::REVOKE);
     let add = Kevent {
-        ident: vnode.fd().raw() as usize,
+        ident: ok(usize::try_from(vnode.fd().raw())),
         filter: Filter::VNODE,
         flags: KeventFlags::ADD.with(KeventFlags::CLEAR),
         fflags: all_notes,
@@ -412,7 +457,7 @@ fn evtonly_vnode_watch_reports_mutations() {
     assert_eq!(kevent(kq.fd(), &[add], &mut [], None), Ok(0));
 
     // Extending the file synchronously triggers WRITE | EXTEND.
-    std::fs::write(&path, b"abcdef").unwrap();
+    ok(std::fs::write(&path, b"abcdef"));
     let mut out = [add; 1];
     assert_eq!(kevent(kq.fd(), &[], &mut out, Some(Timespec::ZERO)), Ok(1));
     let got = out[0];
@@ -422,12 +467,12 @@ fn evtonly_vnode_watch_reports_mutations() {
     assert!(fflags.contains(NoteFlags::EXTEND), "expected NOTE_EXTEND, got {fflags:?}");
 
     // Unlinking the file synchronously triggers DELETE.
-    std::fs::remove_file(&path).unwrap();
+    ok(std::fs::remove_file(&path));
     assert_eq!(kevent(kq.fd(), &[], &mut out, Some(Timespec::ZERO)), Ok(1));
     let fflags = out[0].fflags;
     assert!(fflags.contains(NoteFlags::DELETE), "expected NOTE_DELETE, got {fflags:?}");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    ok(std::fs::remove_dir_all(&dir));
 }
 
 /// `poll`'s milliseconds round up and cap.
@@ -445,9 +490,9 @@ fn poll_millis_rounds_up() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_memfd_takes_seals() {
-    let file = memfd_create(crate::Path::new(c"blaze-sys-io"), MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING)).unwrap();
-    ftruncate(file.fd(), 4096).unwrap();
-    add_seals(file.fd(), Seals::GROW.with(Seals::SHRINK)).unwrap();
+    let file = ok(memfd_create(crate::Path::new(c"blaze-sys-io"), MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING)));
+    ok(ftruncate(file.fd(), 4096));
+    ok(add_seals(file.fd(), Seals::GROW.with(Seals::SHRINK)));
     assert_eq!(ftruncate(file.fd(), 8192), Err(crate::Errno::Perm));
 }
 
@@ -455,9 +500,9 @@ fn a_memfd_takes_seals() {
 #[cfg(target_os = "macos")]
 #[test]
 fn fcntl_getpath_reads_open_file_path() {
-    let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
-    let mut buf = [0u8; crate::posix::proc::PATH_MAX as usize];
-    let len = fcntl_getpath(file.fd(), &mut buf).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0));
+    let mut buf = [0u8; crate::u32_to_usize(crate::posix::proc::PATH_MAX.unsigned_abs())];
+    let len = ok(fcntl_getpath(file.fd(), &mut buf));
     assert!(len > 0 && buf[len] == 0);
     assert!(buf[..len].ends_with(b"/bin/sh"), "unexpected path: {:?}", core::str::from_utf8(&buf[..len]));
 }
@@ -465,11 +510,11 @@ fn fcntl_getpath_reads_open_file_path() {
 /// `pread_uninit` reads the same bytes as `pread` into an uninitialized buffer.
 #[test]
 fn pread_uninit_reads_into_uninit_buffer() {
-    let file = openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(c"/bin/sh"), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0));
     let mut init_buf = [0u8; 16];
-    let n_init = pread(file.fd(), &mut init_buf, 0).unwrap();
+    let n_init = ok(pread(file.fd(), &mut init_buf, 0));
     let mut uninit_buf = [core::mem::MaybeUninit::<u8>::uninit(); 16];
-    let n_uninit = pread_uninit(file.fd(), &mut uninit_buf, 0).unwrap();
+    let n_uninit = ok(pread_uninit(file.fd(), &mut uninit_buf, 0));
     assert_eq!(n_init, n_uninit);
     assert!(n_uninit > 0);
     for i in 0..n_uninit {
@@ -478,20 +523,26 @@ fn pread_uninit_reads_into_uninit_buffer() {
     }
 }
 
+fn reset_test_dir(dir: &std::path::Path) {
+    if let Err(error) = std::fs::remove_dir_all(dir) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    }
+    ok(std::fs::create_dir_all(dir));
+}
+
 /// `pwritev` and `preadv` round-trip scattered buffers at explicit offsets on both macOS and Linux.
 #[test]
 fn pwritev_and_preadv_round_trip() {
     let dir = std::env::temp_dir().join(format!("blaze-sys-pwritev-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    reset_test_dir(&dir);
     let path = dir.join("vec.bin");
-    let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let cpath = ok(std::ffi::CString::new(some(path.to_str())));
 
     let flags = OpenFlags::READ_WRITE
         .with(OpenFlags::CREATE)
         .with(OpenFlags::TRUNCATE)
         .with(OpenFlags::CLOSE_ON_EXEC);
-    let file = openat(CWD, crate::Path::new(&cpath), flags, 0o600).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(&cpath), flags, 0o600));
 
     assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"hello "), IoSlice::new(b"world!")], 0), Ok(12));
     assert_eq!(pwritev(file.fd(), &[IoSlice::new(b"bl"), IoSlice::new(b"aze!")], 6), Ok(6));
@@ -502,7 +553,7 @@ fn pwritev_and_preadv_round_trip() {
     assert_eq!((&a, &b), (b"hello ", b"blaze!"));
 
     drop(file);
-    let _ = std::fs::remove_dir_all(&dir);
+    ok(std::fs::remove_dir_all(&dir));
 }
 
 /// `rename_at_ex` enforces `EXCL` (refusing an existing target) and atomically swaps with `SWAP`.
@@ -511,43 +562,41 @@ fn rename_at_ex_excl_and_swap() {
     use crate::posix::proc::{RenameFlags, rename_at_ex};
 
     let dir = std::env::temp_dir().join(format!("blaze-sys-rename-ex-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    reset_test_dir(&dir);
     let a = dir.join("a");
     let b = dir.join("b");
     let c = dir.join("c");
-    std::fs::write(&a, b"alpha").unwrap();
-    std::fs::write(&b, b"beta").unwrap();
+    ok(std::fs::write(&a, b"alpha"));
+    ok(std::fs::write(&b, b"beta"));
 
-    let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
-    let dir_fd = openat(
+    let cdir = ok(std::ffi::CString::new(some(dir.to_str())));
+    let dir_fd = ok(openat(
         CWD,
         crate::Path::new(&cdir),
         OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC),
         0,
-    )
-    .unwrap();
+    ));
 
     // EXCL refuses to overwrite an existing destination.
     assert_eq!(
         rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::EXCL),
         Err(crate::Errno::Exist)
     );
-    assert_eq!(std::fs::read(&a).unwrap(), b"alpha");
-    assert_eq!(std::fs::read(&b).unwrap(), b"beta");
+    assert_eq!(ok(std::fs::read(&a)), b"alpha");
+    assert_eq!(ok(std::fs::read(&b)), b"beta");
 
     // SWAP atomically exchanges both names.
-    rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::SWAP).unwrap();
-    assert_eq!(std::fs::read(&a).unwrap(), b"beta");
-    assert_eq!(std::fs::read(&b).unwrap(), b"alpha");
+    ok(rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"b"), RenameFlags::SWAP));
+    assert_eq!(ok(std::fs::read(&a)), b"beta");
+    assert_eq!(ok(std::fs::read(&b)), b"alpha");
 
     // EXCL succeeds when the destination does not exist.
-    rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"c"), RenameFlags::EXCL).unwrap();
+    ok(rename_at_ex(dir_fd.fd(), crate::Path::new(c"a"), dir_fd.fd(), crate::Path::new(c"c"), RenameFlags::EXCL));
     assert!(!a.exists());
-    assert_eq!(std::fs::read(&c).unwrap(), b"beta");
+    assert_eq!(ok(std::fs::read(&c)), b"beta");
 
     drop(dir_fd);
-    let _ = std::fs::remove_dir_all(&dir);
+    ok(std::fs::remove_dir_all(&dir));
 }
 
 /// macOS `set_read_ahead`, `set_global_no_cache`, `read_advise`, `get_io_policy`/`set_io_policy`,
@@ -558,46 +607,44 @@ fn macos_fcntl_cache_read_ahead_and_io_policy() {
     use crate::posix::proc::{CloneFlags, fclonefile_at};
 
     let dir = std::env::temp_dir().join(format!("blaze-sys-macos-io-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    reset_test_dir(&dir);
     let src = dir.join("src.bin");
-    let csrc = std::ffi::CString::new(src.to_str().unwrap()).unwrap();
-    let cdir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    let csrc = ok(std::ffi::CString::new(some(src.to_str())));
+    let cdir = ok(std::ffi::CString::new(some(dir.to_str())));
 
     let flags = OpenFlags::READ_WRITE
         .with(OpenFlags::CREATE)
         .with(OpenFlags::TRUNCATE)
         .with(OpenFlags::CLOSE_ON_EXEC);
-    let file = openat(CWD, crate::Path::new(&csrc), flags, 0o600).unwrap();
+    let file = ok(openat(CWD, crate::Path::new(&csrc), flags, 0o600));
     let payload = [0x5au8; 4096];
     assert_eq!(pwrite(file.fd(), &payload, 0), Ok(payload.len()));
 
-    set_read_ahead(file.fd(), false).unwrap();
-    set_read_ahead(file.fd(), true).unwrap();
-    set_global_no_cache(file.fd(), true).unwrap();
-    set_global_no_cache(file.fd(), false).unwrap();
-    read_advise(file.fd(), 0, payload.len() as u32).unwrap();
+    ok(set_read_ahead(file.fd(), false));
+    ok(set_read_ahead(file.fd(), true));
+    ok(set_global_no_cache(file.fd(), true));
+    ok(set_global_no_cache(file.fd(), false));
+    ok(read_advise(file.fd(), 0, ok(u32::try_from(payload.len()))));
 
-    let prev = get_io_policy(IoScope::Thread).unwrap();
-    set_io_policy(IoScope::Thread, IoPolicy::Throttle).unwrap();
+    let prev = ok(get_io_policy(IoScope::Thread));
+    ok(set_io_policy(IoScope::Thread, IoPolicy::Throttle));
     assert_eq!(get_io_policy(IoScope::Thread), Ok(IoPolicy::Throttle));
-    set_io_policy(IoScope::Thread, prev).unwrap();
+    ok(set_io_policy(IoScope::Thread, prev));
     assert_eq!(get_io_policy(IoScope::Thread), Ok(prev));
 
-    let dir_fd = openat(
+    let dir_fd = ok(openat(
         CWD,
         crate::Path::new(&cdir),
         OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC),
         0,
-    )
-    .unwrap();
+    ));
     match fclonefile_at(file.fd(), dir_fd.fd(), crate::Path::new(c"cloned.bin"), CloneFlags::NONE) {
-        Ok(()) => assert_eq!(std::fs::read(dir.join("cloned.bin")).unwrap(), payload),
+        Ok(()) => assert_eq!(ok(std::fs::read(dir.join("cloned.bin"))), payload),
         Err(crate::Errno::NotSup | crate::Errno::OpNotSupp) => {}
         Err(other) => panic!("fclonefile_at failed unexpectedly: {other}"),
     }
 
     drop(dir_fd);
     drop(file);
-    let _ = std::fs::remove_dir_all(&dir);
+    ok(std::fs::remove_dir_all(&dir));
 }

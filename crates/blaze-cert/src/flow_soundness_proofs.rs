@@ -728,11 +728,9 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let phase = state[0];
-        let shared_count = state[1];
-        let other_mut = state[2];
-        let moved = state[3];
-        let ub_flag = state[4];
+        let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let p0 = b.cmp(BvCmp::Eq, phase, c0);
@@ -744,11 +742,9 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let phase = state[0];
-        let shared_count = state[1];
-        let other_mut = state[2];
-        let moved = state[3];
-        let ub_flag = state[4];
+        let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -816,19 +812,17 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let phase = state[0];
-        let shared_count = state[1];
-        let other_mut = state[2];
-        let moved = state[3];
-        let ub_flag = state[4];
+        let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
-        let op = event[0];
+        let &[op] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_phase = next_state[0];
-        let n_shared = next_state[1];
-        let n_other_mut = next_state[2];
-        let n_moved = next_state[3];
-        let n_ub = next_state[4];
+        let &[n_phase, n_shared, n_other_mut, n_moved, n_ub] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -1075,8 +1069,9 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
             let off_v = lookup_bv(&ce, "offset");
             let min_v = lookup_bv(&ce, "min_len");
             let idx_v = lookup_bv(&ce, "i");
-            match (len_v, cell_v, off_v, min_v, idx_v) {
-                (Some(lv), Some(cv), Some(ov), Some(mv), Some(iv))
+            let witness = len_v.and_then(|lv| Some((lv, cell_v?, off_v?, min_v?, idx_v?)));
+            match witness {
+                Some((lv, cv, ov, mv, iv))
                     if lv >= 1 && cv < lv && ov < mv && mv <= lv && cv == ov && cv == iv =>
                 {
                     FlowSoundnessReport {
@@ -1092,7 +1087,7 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
                         counterexample: Some(ce_str),
                     }
                 }
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     NAME,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
                     format_scratch(
@@ -1157,39 +1152,20 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
             let p2_a = lookup_bv(&ce, "p2_a");
             let p2_b = lookup_bv(&ce, "p2_b");
 
-            let extracted = match (
-                len_v, cell_v, p1_sub, p1_end, p1_a, p1_b, p2_sub, p2_end, p2_a, p2_b,
-            ) {
-                (
-                    Some(lv),
-                    Some(cv),
-                    Some(false),
-                    Some(false),
-                    Some(off),
-                    Some(_),
-                    Some(true),
-                    Some(false),
-                    Some(from),
-                    Some(to),
-                ) => Some((lv, cv, off, from, to)),
-                (
-                    Some(lv),
-                    Some(cv),
-                    Some(true),
-                    Some(false),
-                    Some(from),
-                    Some(to),
-                    Some(false),
-                    Some(false),
-                    Some(off),
-                    Some(_),
-                ) => Some((lv, cv, off, from, to)),
-                _ => None,
+            let p1 = p1_sub.and_then(|sub| Some((sub, p1_end?, p1_a?, p1_b?)));
+            let p2 = p2_sub.and_then(|sub| Some((sub, p2_end?, p2_a?, p2_b?)));
+            let extracted = match len_v.and_then(|lv| Some((lv, cell_v?, p1?, p2?))) {
+                Some((lv, cv, (false, false, off, _), (true, false, from, to)))
+                | Some((lv, cv, (true, false, from, to), (false, false, off, _))) => {
+                    Some((lv, cv, off, from, to))
+                }
+                Some(_) | None => None,
             };
 
             match extracted {
                 Some((lv, cv, off, from, to))
-                    if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to && off + 1 == to =>
+                    if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to
+                        && off.checked_add(1) == Some(to) =>
                 {
                     FlowSoundnessReport {
                         name: guard(String::from_str(NAME), alloc),
@@ -1204,7 +1180,7 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
                         counterexample: Some(ce_str),
                     }
                 }
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     NAME,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
                     format_scratch(
@@ -1260,8 +1236,8 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
             let shared_v = lookup_bv(&ce, "shared_count");
             let op_v = lookup_bv(&ce, "ev::op");
             let next_ub_v = lookup_bv(&ce, "next::ub_flag");
-            match (phase_v, shared_v, op_v, next_ub_v) {
-                (Some(PHASE_RESERVED), Some(sh), Some(TP_OP_WRITE_TWO_PHASE), Some(1))
+            match phase_v.and_then(|phase| Some((phase, shared_v?, op_v?, next_ub_v?))) {
+                Some((PHASE_RESERVED, sh, TP_OP_WRITE_TWO_PHASE, 1))
                     if sh >= 1 =>
                 {
                     FlowSoundnessReport {
@@ -1277,7 +1253,7 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
                         counterexample: Some(ce_str),
                     }
                 }
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     name,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
                     format_scratch(
@@ -1291,7 +1267,10 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
                 ),
             }
         }
-        other => failed_report(
+        other @ (CoindVerdict::Proved { .. }
+        | CoindVerdict::InitViolated(_)
+        | CoindVerdict::BudgetExceeded { .. }
+        | CoindVerdict::Refused { .. }) => failed_report(
             name,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
             format_scratch(
@@ -1314,13 +1293,13 @@ pub fn verify_flow_soundness_suite<'a>() -> Guarded<'a, Vec<FlowSoundnessReport<
     using alloc: Alloc<'a>
 {
     let mut reports = guard(Vec::with_capacity(7), alloc);
-    reports.0.push(prove_constant_disjoint_soundness());
-    reports.0.push(prove_move_overlap_soundness());
-    reports.0.push(prove_nested_index_eval_order_soundness());
-    reports.0.push(prove_two_phase_borrow_soundness());
-    reports.0.push(verify_planted_moves_prefix_only_uaf());
-    reports.0.push(verify_planted_constant_disjoint_off_by_one());
-    reports.0.push(verify_planted_two_phase_write_while_reserved());
+    reports.get_mut().push(prove_constant_disjoint_soundness());
+    reports.get_mut().push(prove_move_overlap_soundness());
+    reports.get_mut().push(prove_nested_index_eval_order_soundness());
+    reports.get_mut().push(prove_two_phase_borrow_soundness());
+    reports.get_mut().push(verify_planted_moves_prefix_only_uaf());
+    reports.get_mut().push(verify_planted_constant_disjoint_off_by_one());
+    reports.get_mut().push(verify_planted_two_phase_write_while_reserved());
     reports
 }
 

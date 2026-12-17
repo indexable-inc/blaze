@@ -6,6 +6,7 @@
 //! Runs standalone (`#![no_core]` + `Toolchain::none`) through the full front2 pipeline:
 //! `blaze-scope` -> `blaze-typeck` (`blaze-solve`) -> `blaze-borrow` -> `blaze-flow`.
 
+use crate::test_assert::Must;
 use blaze_build::Panic;
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -673,17 +674,17 @@ pub fn touch_tuple<'w, 's>(
             dir: "/qd/",
             root,
             files: &files,
-            edition: edition::PackageEdition::of_manifest(EDITION).expect("2021"),
+            edition: edition::PackageEdition::of_manifest(EDITION).must("2021"),
             panic: Panic::Abort,
         };
-        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let inputs = Inputs::new(&user, &tc).must("inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("resolve");
         let sources = [SourceFile { path: "src/main.rs", text: &source }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let gauge = NoopGauge;
         let cost = Cost::new(&gauge);
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("world");
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("world");
         world.set_cost(Some(&cost));
         let bodies = world.bodies(alloc);
 

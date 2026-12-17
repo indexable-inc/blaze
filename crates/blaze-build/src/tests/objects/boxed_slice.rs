@@ -24,8 +24,8 @@
 //! Without the fix the glue of `Box<[A]>` is refused: "the drop of a boxed slice's or `str`'s
 //! elements".
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
@@ -37,10 +37,11 @@ use crate::{Built, Subst};
 
 /// `fn mk_as() -> Box<[A]>`: the box is two words (data, length), an aggregate, returned
 /// through the result pointer, the first argument (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "allocate and initialize the tracked slice fixture")]
 extern "C" fn host_mk_as(out: *mut [u64; 2]) {
-    let layout = std::alloc::Layout::from_size_align(24, 8).expect("a layout");
+    let Ok(layout) = alloc::alloc::Layout::from_size_align(24, 8) else { panic!("a layout") };
     // SAFETY: the layout is of nonzero size.
-    let p = unsafe { std::alloc::alloc(layout) }.cast::<u64>();
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<u64>();
     assert!(!p.is_null(), "the host allocation failed");
     // SAFETY: `p` is a fresh allocation of three u64s, each an `A { x }`; `out` is the caller's
     // result slot of two words.
@@ -48,16 +49,17 @@ extern "C" fn host_mk_as(out: *mut [u64; 2]) {
         p.write(4);
         p.add(1).write(5);
         p.add(2).write(6);
-        out.write([p as u64, 3]);
+        out.write([blaze_own::blaze_int::Cast::<usize, u64>::widen(p.expose_provenance()), 3]);
     }
-    LIVE.with(|l| l.borrow_mut().push((p as u64, 24)));
+    LIVE.with(|l| l.borrow_mut().push((blaze_own::blaze_int::Cast::<usize, u64>::widen(p.expose_provenance()), 24)));
 }
 
 /// `fn mk_s() -> Box<str>`: "abc" in one 8-byte host allocation, length 3.
+#[expect(unsafe_code, reason = "write the slice pointer and length to the return slot")]
 extern "C" fn host_mk_s(out: *mut [u64; 2]) {
     let data = super::host_alloc(u64::from_le_bytes(*b"abc\0\0\0\0\0"));
     // SAFETY: `out` is the caller's result slot of two words.
-    unsafe { out.write([data as u64, 3]) };
+    unsafe { out.write([blaze_own::blaze_int::Cast::<usize, u64>::widen(data.expose_provenance()), 3]) };
 }
 
 /// objects.rs's world with `mk_as` and `mk_s` (the module doc), and A's ground key.
@@ -73,8 +75,8 @@ fn world_slices() -> (World, PTy) {
     let box_str = fx.adt(box_k, &[str_]);
     let mk_s = fx.func("mk_s", 0, &[], box_str, StdVec::new());
     fx.finish();
-    w.boxes.host.push((mk_as, host_mk_as as usize as u64));
-    w.boxes.host.push((mk_s, host_mk_s as usize as u64));
+    w.boxes.host.push((mk_as, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_as)));
+    w.boxes.host.push((mk_s, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_s)));
     (w, a)
 }
 
@@ -90,10 +92,10 @@ fn glues(w: &World, ground: &mut PortableTys<'static>, tys: &[PTy]) -> StdVec<(L
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
     };
-    let sig = w.fx.sig_of(bx.dip).expect("`drop_in_place`'s signature");
+    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
     let mut out = StdVec::new();
     for &t in tys {
-        let args = ground.intern_list(&[t]).expect("the ground table is full");
+        let Ok(args) = ground.intern_list(&[t]) else { panic!("the ground table is full") };
         let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
@@ -116,11 +118,12 @@ fn a_boxed_slice_drops_its_elements_then_frees() {
     let mut ground = PortableTys::new_in(Alloc::global());
     let full = "the ground table is full";
     let ga = ground_of(&w.fx, &mut ground, a);
-    let slice_a = ground.intern(PNode::Slice(ga)).expect(full);
-    let str_ = ground.intern(PNode::Str).expect(full);
-    let (ls, lt) = (ground.intern_list(&[slice_a]).expect(full), ground.intern_list(&[str_]).expect(full));
-    let box_slice = ground.intern(PNode::Adt(bx.box_k, ls)).expect(full);
-    let box_str = ground.intern(PNode::Adt(bx.box_k, lt)).expect(full);
+    let Ok(slice_a) = ground.intern(PNode::Slice(ga)) else { panic!("{full}") };
+    let Ok(str_) = ground.intern(PNode::Str) else { panic!("{full}") };
+    let Ok(ls) = ground.intern_list(&[slice_a]) else { panic!("{full}") };
+    let Ok(lt) = ground.intern_list(&[str_]) else { panic!("{full}") };
+    let Ok(box_slice) = ground.intern(PNode::Adt(bx.box_k, ls)) else { panic!("{full}") };
+    let Ok(box_str) = ground.intern(PNode::Adt(bx.box_k, lt)) else { panic!("{full}") };
     let built = glues(&w, &mut ground, &[ga, box_slice, box_str]);
     let mut b = Bb::new();
     let x = b.bind("x");

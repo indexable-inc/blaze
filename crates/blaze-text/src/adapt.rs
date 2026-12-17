@@ -140,6 +140,16 @@ impl<P: Put + ?Sized> fmt::Write for FromFormat<'_, P> {
     }
 }
 
+/// Share the core Debug bridge with pointer formatting, including alternate padding.
+pub(crate) fn put_debug<P: Put + ?Sized>(out: &mut P, value: &dyn fmt::Debug, pretty: bool) {
+    use core::fmt::Write as _;
+    let mut sink = FromFormat(out);
+    let result = if pretty { write!(sink, "{value:#?}") } else { write!(sink, "{value:?}") };
+    if result.is_err() {
+        out.put_str("<Debug returned fmt::Error>");
+    }
+}
+
 /// Writing a foreign `Display` through `core::fmt`.
 pub trait PutDisplay: Put {
     /// `value`'s `Display` form, through `fmt::Arguments` (the slow path this crate exists to

@@ -1,0 +1,113 @@
+{
+  "crate": "blaze-bench",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4278,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fix bootstrap estimator mismatch, exact-zero median bisection, Walsh pair-count overflow, and NaN/Inf/threshold verdicts",
+      "mechanism": "Used Hodges-Lehmann consistently across all bootstrap sample sizes, bisected ordered f64 bit representations for exact-zero medians, computed Walsh pair counts in u128, and explicitly guarded NaN/Inf and impossible speedup/regression thresholds.",
+      "files": [
+        "crates/blaze-bench/src/stats.rs",
+        "crates/blaze-bench/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Prevent median/percentile float overflow and under-resolved calibration hiding regressions",
+      "mechanism": "Used overflow-safe midpoint and interpolation arithmetic in math.rs and rejected overflowing target durations or insufficient max_batch_iters in harness.rs.",
+      "files": [
+        "crates/blaze-bench/src/harness.rs",
+        "crates/blaze-bench/src/math.rs"
+      ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden bench/meter/sysmon numeric stability, wide decimal formatting, counter generations, and wrap-aware CPU ticks",
+      "mechanism": "Added conservative singleton handling, centered sorted-log moments, exact constant-group u64 saturation, and carry-safe wide decimal formatting in blaze-bench; added slot/holder generations and independent lock-overflow reporting in blaze-meter; added per-core unified 32/64-bit counter-width wrap deltas and consistent NaN/Inf sanitization in blaze-sysmon.",
+      "files": [
+        "crates/blaze-bench/src/report.rs",
+        "crates/blaze-bench/src/stats.rs",
+        "crates/blaze-bench/src/tests.rs",
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/os.rs",
+        "crates/blaze-meter/src/print.rs",
+        "crates/blaze-meter/src/tests.rs",
+        "crates/blaze-sysmon/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4050,
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Prevent intermediate overflow in calibration and square root estimates.",
+      "mechanism": "Widen calibration arithmetic to u128 and saturate arithmetic in the square root estimate.",
+      "files": [
+        "crates/blaze-bench/src/harness.rs",
+        "crates/blaze-bench/src/math.rs"
+      ]
+    },
+    {
+      "pr": 4223,
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Simplify the clock probe and benchmark output disposal.",
+      "mechanism": "Propagate now_ns with ? and drop the black-boxed output directly within each timed iteration.",
+      "files": [
+        "crates/blaze-bench/src/clock.rs",
+        "crates/blaze-bench/src/harness.rs"
+      ]
+    },
+    {
+      "pr": 4242,
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Use a checked slice split for schedule lookup.",
+      "mechanism": "Read the word with split_at_checked and a nonempty slice pattern, retaining the logical pair bound and const Option API.",
+      "files": [
+        "crates/blaze-bench/src/harness.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Standalone Wilcoxon truncates above 2,048 samples",
+      "files": [
+        "crates/blaze-bench/src/stats.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained no_std interleaved A/B benchmarking and non-parametric statistics crate."
+  },
+  "conclusions": [
+    "Walsh selection remains O(n log U) via <=64 linear passes per rank with zero quadratic storage (#3894).",
+    "Empty-input guards, zero-duration rejection, total-order sorting, #![no_std], #![forbid(unsafe_code)], and Stage-0 compatibility verified (#3894).",
+    "H108 cross-crate seam audit verified blaze-bench <-> blaze-meter <-> blaze-sysmon unit, overflow, and finiteness contracts (#3989). Out-of-scope follow-up in blaze-std/src/telemetry/report.rs: use saturating_add when combining worker wait counters before Waited::gathered.",
+    "H190 covered calibration and square root arithmetic. No P0 or P1 findings remain.",
+    "Known P2 limitation in stats.rs: standalone wilcoxon_signed_rank considers only the first 2,048 samples.",
+    "H217 static audit found no child or descriptor ownership and no targeted Stage-0 syntax. Native clock calls read counters only.",
+    "H244 static audit confirmed SplitMix64 and Linux, macOS and Windows clock signatures. Replaced two div_ceil calls and six f64::midpoint calls for Stage-0 compatibility.",
+    "H267 verified total-order sample sorting, pooled tied ranks and run-local results on clock errors. No unordered output or targeted Stage-0 traps found.",
+    "H302 replaced unchecked sample, scratch and report buffer access in the harness, math, statistics and reporting code.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 confirmed fixed-size scratch storage and typed clock, statistics and silicon errors. No legacy allocator containers or dead helpers found.",
+    "H361 static audit. No macro definitions or allow attributes. The Windows probe propagates clock errors and the timed loop consumes each generic output after the optimizer barrier.",
+    "H392 made schedule word access checked. Fixed buffers and typed clock and statistics errors remain. No legacy containers, trivial macros or blaze-std dependency.",
+    "H414 static audit confirmed SplitMix64 and native clock signatures. Added unrun PairSchedule tests for empty, partial and full words, clamped length and out-of-range indices. No production changes.",
+    "H446 edition_2026_11_ready=true (static review only). The benchmark harness already uses blaze-2026.11. No source changes required.",
+    "H466 P2 (clock.rs, harness.rs, math.rs, report.rs, stats.rs, tests.rs). Preserve tiny timing differences, account for tied ranks and reject backward batches. Compute integer deltas before conversion, use doubled ranks for exact small-sample tails and saturate excessive slowdowns. Reduce drift before evaluating sine, guard the synthetic clock inputs and retain the unsigned duration range.",
+    "H466 edition_2026_11_ready=true (static review only). Truncated reports retain a UTF-8 prefix. Added unrun tests for truncation, tied subnormal ranks, adjacent maximum timings, finite confidence limits, invalid work and backward clocks."
+  ]
+}

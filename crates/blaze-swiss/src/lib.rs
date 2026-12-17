@@ -39,11 +39,11 @@ extern crate std;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
-use core::alloc::Allocator;
+use core::alloc::{Allocator, Layout};
 use core::fmt;
 
 use blaze_int::Int;
-use blaze_own::{Box, Vec};
+use blaze_own::{AllocFailure, Box, Vec, alloc_ref::Describe};
 
 // The atomics are `core`'s, or under `cfg(blaze_check)` the model checker's
 // (docs/plan/design/model-checker.md "The switch"), as is the once-cell.
@@ -83,17 +83,17 @@ pub fn live_tag(hash: u64) -> u8 {
 
 /// A group's control word: byte `i` (from the least significant) is slot `i`'s tag, [`EMPTY`]
 /// or `0x80 |` seven bits. Bytes `SLOTS..8` stay 0 and are masked out of every answer, so a
-/// group of seven pointers and its word fill one 64-byte line.
+/// group of seven pointers and its word fill one 64-byte line. Zero slots produce
+/// an empty mask and only the first eight slots can be represented.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Ctrl<const SLOTS: usize>(pub u64);
 
 impl<const SLOTS: usize> Ctrl<SLOTS> {
     /// Bit 0 of each slot byte.
     pub const LOW: u64 = {
-        assert!(SLOTS >= 1 && SLOTS <= 8, "a control word holds one to eight slots");
         let mut low = 0u64;
         let mut slot = 0;
-        while slot < SLOTS {
+        while slot < SLOTS && slot < 8 {
             low |= 1 << (slot * 8);
             slot += 1;
         }
@@ -131,18 +131,22 @@ impl<const SLOTS: usize> Ctrl<SLOTS> {
         Slots(self.0 & ((self.0 & Self::SEVEN) + Self::SEVEN) & Self::HIGH)
     }
 
-    /// Slot `slot`'s tag.
+    /// Slot `slot`'s tag, or [`EMPTY`] outside the group.
     #[inline]
     pub fn tag_at(self, slot: usize) -> u8 {
-        debug_assert!(slot < SLOTS);
+        if slot >= SLOTS || slot >= 8 {
+            return EMPTY;
+        }
         // The slot's byte: the bytes above it are dropped on purpose.
         (self.0 >> (slot * 8)).truncate_to::<u8>()
     }
 
-    /// The word with slot `slot`'s tag set to `tag`.
+    /// The word with slot `slot`'s tag set to `tag`, unchanged outside the group.
     #[inline]
     pub fn with(self, slot: usize, tag: u8) -> Ctrl<SLOTS> {
-        debug_assert!(slot < SLOTS);
+        if slot >= SLOTS || slot >= 8 {
+            return self;
+        }
         let shift = slot * 8;
         Ctrl((self.0 & !(0xff << shift)) | (u64::from(tag) << shift))
     }
@@ -186,9 +190,15 @@ pub struct At<const SLOTS: usize> {
 
 impl<const SLOTS: usize> At<SLOTS> {
     /// The slot's index among the table's, for a column beside the groups (a slot's hash).
+    ///
+    /// Panics for an unrepresentable index.
     #[inline]
     pub fn index(self) -> usize {
-        self.group * SLOTS + self.slot
+        let Some(index) = self.group.checked_mul(SLOTS).and_then(|base| base.checked_add(self.slot))
+        else {
+            panic!("SwissTable slot index exceeds usize");
+        };
+        index
     }
 
     /// The group's word with this slot tagged `tag`: what the inserter publishes.
@@ -200,10 +210,10 @@ impl<const SLOTS: usize> At<SLOTS> {
 
 /// The group a probe of `hash` starts at in a table of `groups` (a power of two): where
 /// [`find`] and [`vacant`] begin, and what a prefetch ahead of either loads.
+/// Returns zero for an empty table.
 #[inline]
 pub fn home(hash: u64, groups: usize) -> usize {
-    debug_assert!(groups.is_power_of_two());
-    hash.truncate_to::<usize>() & (groups - 1)
+    hash.truncate_to::<usize>() & groups.saturating_sub(1)
 }
 
 /// Starts loading the cache line at `at` for a read soon, into the nearest cache: a hint that
@@ -215,7 +225,7 @@ pub fn prefetch<T>(at: *const T) {
 
 /// The first slot tagged `tag` that `hit` accepts, probing from `hash`'s home group in a table
 /// of `groups` (a power of two) until a group with an empty slot. `ctrl` loads group `g`'s
-/// word; a table never fills, so a miss ends.
+/// word. If no empty slot remains, a miss ends after one pass.
 #[inline]
 pub fn find<const SLOTS: usize, T>(
     hash: u64,
@@ -224,23 +234,47 @@ pub fn find<const SLOTS: usize, T>(
     ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
     hit: impl FnMut(At<SLOTS>) -> Option<T>,
 ) -> Option<T> {
-    find_or_vacant(hash, tag, groups, ctrl, hit).ok()
+    match probe(hash, tag, groups, ctrl, hit) {
+        Ok(found) => Some(found),
+        Err(_) => None,
+    }
 }
 
 /// [`find`], and on a miss the slot an insert of `hash` takes: the first empty slot of the
 /// group the probe stopped at, which is where [`vacant`] would put it. So a get-or-insert
 /// probes once either way; the vacancy holds until the table changes.
+/// Panics on a miss if the table has no empty slot.
 #[inline]
 pub fn find_or_vacant<const SLOTS: usize, T>(
     hash: u64,
     tag: u8,
     groups: usize,
+    ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
+    hit: impl FnMut(At<SLOTS>) -> Option<T>,
+) -> Result<T, At<SLOTS>> {
+    match probe(hash, tag, groups, ctrl, hit) {
+        Ok(found) => Ok(found),
+        Err(Some(at)) => Err(at),
+        // Neither result can describe a full table. Inventing an At loses a live key.
+        Err(None) => panic!("SwissTable miss without an empty slot"),
+    }
+}
+
+// DEAD is also a valid tag in append-only tables. An exhausted probe cannot
+// treat it as a vacancy without overwriting a potentially live value.
+#[inline]
+fn probe<const SLOTS: usize, T>(
+    hash: u64,
+    tag: u8,
+    groups: usize,
     mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
     mut hit: impl FnMut(At<SLOTS>) -> Option<T>,
-) -> Result<T, At<SLOTS>> {
-    let mask = groups - 1;
+) -> Result<T, Option<At<SLOTS>>> {
+    if groups == 0 {
+        return Err(None);
+    }
     let mut group = home(hash, groups);
-    loop {
+    for _ in 0..groups {
         let word = ctrl(group);
         for slot in word.matching(tag) {
             if let Some(found) = hit(At { group, slot, ctrl: word }) {
@@ -248,29 +282,30 @@ pub fn find_or_vacant<const SLOTS: usize, T>(
             }
         }
         if let Some(slot) = word.empty().first() {
-            return Err(At { group, slot, ctrl: word });
+            return Err(Some(At { group, slot, ctrl: word }));
         }
-        group = (group + 1) & mask;
+        group = if group + 1 == groups { 0 } else { group + 1 };
     }
+    Err(None)
 }
 
 /// The first empty slot from `hash`'s home group, where an insert of `hash` goes: the group a
-/// [`find`] of it stops at. For the table's one writer.
+/// [`find`] of it stops at. For the table's one writer. Panics if no slot is empty.
 #[inline]
 pub fn vacant<const SLOTS: usize>(
     hash: u64,
     groups: usize,
     mut ctrl: impl FnMut(usize) -> Ctrl<SLOTS>,
 ) -> At<SLOTS> {
-    let mask = groups - 1;
     let mut group = home(hash, groups);
-    loop {
+    for _ in 0..groups {
         let word = ctrl(group);
         if let Some(slot) = word.empty().first() {
             return At { group, slot, ctrl: word };
         }
-        group = (group + 1) & mask;
+        group = if group + 1 == groups { 0 } else { group + 1 };
     }
+    panic!("SwissTable has no empty slot")
 }
 
 /// Slots in a group of an [`Index`]: a control word and six `u32`s, 32 bytes aligned to 32, so
@@ -291,17 +326,6 @@ struct Group {
 #[cfg(not(blaze_check))]
 const _: () = assert!(size_of::<Group>() == 32 && align_of::<Group>() == 32);
 
-/// A table of `len` empty groups in `alloc`: growth, one table per doubling of the values,
-/// over the inserts that filled the last.
-fn new_table<A: Allocator>(len: usize, alloc: A) -> Box<[Group], A> {
-    let mut groups = Vec::with_capacity_in(len, alloc);
-    groups.resize_with(len, || Group {
-        ctrl: AtomicU64::new(0),
-        values: core::array::from_fn(|_| AtomicU32::new(0)),
-    });
-    groups.into_boxed_slice()
-}
-
 /// One level of an [`Index`]: its groups, and the log of the values inserted into them while
 /// the next level is built from them outside the writer's lock ([`Grow`]).
 struct Table<A: Allocator> {
@@ -312,42 +336,53 @@ struct Table<A: Allocator> {
 }
 
 impl<A: Allocator + Clone> Table<A> {
-    fn new_in(groups: usize, alloc: A) -> Table<A> {
-        // clone: the allocator's handle, once per level.
-        let mut log = Vec::with_capacity_in(groups, alloc.clone());
-        log.resize_with(groups, || AtomicU32::new(0));
-        Table { groups: new_table(groups, alloc), log: log.into_boxed_slice() }
+    fn try_new_in(len: usize, alloc: A) -> Result<Table<A>, AllocFailure> {
+        // Reserve both blocks before initializing either. Refusal of the second
+        // releases the first without constructing a level's worth of atomics.
+        let mut log = Vec::try_with_capacity_in(len, alloc.clone())?;
+        let mut groups = Vec::try_with_capacity_in(len, alloc)?;
+        log.resize_with(len, || AtomicU32::new(0));
+        groups.resize_with(len, || Group {
+            ctrl: AtomicU64::new(0),
+            values: core::array::from_fn(|_| AtomicU32::new(0)),
+        });
+        Ok(Table { groups: groups.into_boxed_slice(), log: log.into_boxed_slice() })
     }
 }
 
 /// Whether a table of `groups` takes its `len + 1`th value without starting to grow: at most
 /// three quarters full after it.
+/// Both thresholds scale the allocated group count, never the caller's length. A group
+/// occupies at least 32 bytes, so even 42 times the count fits in `usize` for a valid slice.
 fn below_growth(len: usize, groups: usize) -> bool {
-    (len + 1) * 4 <= groups * INDEX_SLOTS * 3
+    len < groups * INDEX_SLOTS * 3 / 4
 }
 
 /// Whether a table of `groups` has room for its `len + 1`th value while it grows: at most
 /// seven eighths full after it, so a probe always meets an empty slot.
 fn below_full(len: usize, groups: usize) -> bool {
-    (len + 1) * 8 <= groups * INDEX_SLOTS * 7
+    len < groups * INDEX_SLOTS * 7 / 8
 }
 
 /// [`Index::find`] in the level `groups`.
 #[inline]
 fn find_in(groups: &[Group], hash: u64, mut is: impl FnMut(u32) -> bool) -> Option<u32> {
+    // probe starts below groups.len() and wraps at that exact bound before each load.
     let ctrl = |at: usize| Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Acquire));
     find(hash, tag(hash), groups.len(), ctrl, |at| {
         // Relaxed: the tag's `Acquire` ordered the slot's store before us.
-        let value = groups[at.group].values[at.slot].load(Ordering::Relaxed);
+        let value = groups.get(at.group)?.values.get(at.slot)?.load(Ordering::Relaxed);
         is(value).then_some(value)
     })
 }
 
 /// Whether `groups` holds `value` under `hash`, for the one thread filling them.
 fn holds(groups: &[Group], hash: u64, value: u32) -> bool {
+    // As in find_in, probe bounds its control loads by this same slice's length.
     let ctrl = |at: usize| Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed));
     find(hash, tag(hash), groups.len(), ctrl, |at| {
-        (groups[at.group].values[at.slot].load(Ordering::Relaxed) == value).then_some(())
+        let entry = groups.get(at.group)?.values.get(at.slot)?;
+        (entry.load(Ordering::Relaxed) == value).then_some(())
     })
     .is_some()
 }
@@ -366,8 +401,9 @@ fn holds(groups: &[Group], hash: u64, value: u32) -> bool {
 /// lock again, [`Built::publish`] re-checks the log, copies what came in during the build and
 /// publishes the level with one release store. A reader never waits: it finishes on the level
 /// it loaded, and the levels outgrown stay readable until [`Index::release_outgrown`] frees
-/// them with `&mut`. So the lock is held for O(1) per insert and O(inserts during the build)
-/// per growth, never for the O(n) copy. A value costs 7.6 to 15.2 bytes of table and log, and
+/// them with `&mut`. With well-distributed hashes the lock is held for expected O(1) per
+/// insert and O(inserts during the build) per growth, outside the bulk copy.
+/// A value costs 7.6 to 15.2 bytes of table and log, and
 /// nothing is stored of its hash: growing asks the caller for it. [`Index::insert`] does all
 /// of it in one call, for a writer whose lock nobody else waits on.
 ///
@@ -391,16 +427,16 @@ pub struct Index<A: Allocator + Clone> {
 #[must_use = "a vacancy is room for one value; fill it under the same lock"]
 pub struct Vacancy<'a, A: Allocator + Clone> {
     index: &'a Index<A>,
+    table: &'a Table<A>,
     level: usize,
-    /// The log entry to write too, while a [`Grow`] of the level is out.
-    log: Option<usize>,
+    /// The reserved entry and its position while a [`Grow`] of the level is out.
+    log: Option<(&'a AtomicU32, usize)>,
     /// The growth this insert starts, handed to its writer.
     grow: Option<Grow<'a, A>>,
 }
 
-/// The table in use is seven eighths full and its next level is being built: the writer
-/// unlocks, runs `grow` if it holds it (the grower before it panicked), and waits for
-/// [`Index::level`] to pass `level`.
+/// No vacancy was granted. The writer unlocks and runs `grow` if it holds it.
+/// With no growth token another writer is growing the table.
 #[must_use = "an insert that met a full table did not happen"]
 pub struct Full<'a, A: Allocator + Clone> {
     pub level: usize,
@@ -411,7 +447,7 @@ impl<A: Allocator + Clone> fmt::Debug for Vacancy<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Vacancy")
             .field("level", &self.level)
-            .field("log", &self.log)
+            .field("log", &self.log.map(|(_, position)| position))
             .field("grows", &self.grow.is_some())
             .finish()
     }
@@ -432,6 +468,7 @@ impl<A: Allocator + Clone> fmt::Debug for Full<'_, A> {
 pub struct Grow<'a, A: Allocator + Clone> {
     growing: Growing<'a, A>,
     level: usize,
+    next_groups: usize,
 }
 
 /// A next level built from the one in use and the log up to `copied`; [`Built::publish`]
@@ -447,6 +484,7 @@ pub struct Built<'a, A: Allocator + Clone> {
 /// Clears `growing` when a growth ends, published or dropped.
 struct Growing<'a, A: Allocator + Clone> {
     index: &'a Index<A>,
+    from: &'a Table<A>,
 }
 
 impl<A: Allocator + Clone> Drop for Growing<'_, A> {
@@ -486,9 +524,17 @@ impl<A: Allocator + Clone> Index<A> {
         }
     }
 
+    #[cold]
+    fn table_failure(&self, error: AllocFailure) -> ! {
+        match self.alloc.refusal() {
+            Some(full) => panic!("allocating index table: {error}: {full}"),
+            None => panic!("allocating index table: {error}"),
+        }
+    }
+
     fn table_at(&self, level: usize) -> Option<&Table<A>> {
         let level = level.checked_sub(1)?;
-        Some(self.tables[level].get().expect("a published index level holds its table"))
+        self.tables.get(level)?.get()
     }
 
     fn at_level(&self, level: usize) -> Option<&[Group]> {
@@ -514,8 +560,9 @@ impl<A: Allocator + Clone> Index<A> {
     /// after finds the line on its way.
     #[inline]
     pub fn prefetch(&self, hash: u64) {
-        if let Some(groups) = self.at_level(self.level.load(Ordering::Acquire)) {
-            prefetch(core::ptr::from_ref(&groups[home(hash, groups.len())]));
+        let groups = self.at_level(self.level.load(Ordering::Acquire));
+        if let Some(group) = groups.and_then(|row| row.get(home(hash, row.len()))) {
+            prefetch::<Group>(group);
         }
     }
 
@@ -540,18 +587,20 @@ impl<A: Allocator + Clone> Index<A> {
         let Some(groups) = self.at_level(self.level.load(Ordering::Acquire)) else {
             return [None; N];
         };
-        for &hash in &hashes {
-            prefetch(core::ptr::from_ref(&groups[home(hash, groups.len())]));
+        let home_group = |hash| groups.get(home(hash, groups.len()));
+        for group in hashes.iter().copied().filter_map(home_group) {
+            prefetch::<Group>(group);
         }
         for &hash in &hashes {
-            let group = &groups[home(hash, groups.len())];
-            // Acquire, as `find`'s word: the slot's store is ordered before its tag's.
-            let word = Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire));
-            if let Some(slot) = word.matching(tag(hash)).next() {
-                ahead(group.values[slot].load(Ordering::Relaxed));
+            if let Some(entry) = home_group(hash).and_then(|group| {
+                // Acquire, as `find`'s word: the slot's store is ordered before its tag's.
+                let word = Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire));
+                group.values.get(word.matching(tag(hash)).first()?)
+            }) {
+                ahead(entry.load(Ordering::Relaxed));
             }
         }
-        core::array::from_fn(|at| find_in(groups, hashes[at], |value| is(at, value)))
+        core::array::from_fn(|at| find_in(groups, *hashes.get(at)?, |value| is(at, value)))
     }
 
     /// Publishes `value` under `hash` and, if that fills the table to three quarters, grows it
@@ -560,6 +609,7 @@ impl<A: Allocator + Clone> Index<A> {
     /// hash a held value was inserted under, which growing asks for. Whatever `find`'s `is`
     /// reads of `value` must be written before this call. A writer that others wait on calls
     /// [`Index::vacancy`] and runs the [`Grow`] after unlocking.
+    /// Panics if another growth prevents insertion. Returning normally promises publication.
     pub fn insert(&self, len: usize, hash: u64, value: u32, hash_of: impl Fn(u32) -> u64) {
         loop {
             match self.vacancy(len) {
@@ -571,8 +621,7 @@ impl<A: Allocator + Clone> Index<A> {
                 }
                 Err(Full { grow: Some(grow), .. }) => grow.build(&hash_of).publish(&hash_of),
                 Err(Full { level, grow: None }) => panic!(
-                    "Index::insert met level {level} growing in another thread: `insert` is \
-                     for a writer that grows its own index"
+                    "Index::insert cannot grow level {level}: another writer is growing the table"
                 ),
             }
         }
@@ -581,40 +630,62 @@ impl<A: Allocator + Clone> Index<A> {
     /// Room for one more value, for the one writer at a time the caller lets in; `len` is how
     /// many values the index holds. O(1): the first table (one group) is made here, and every
     /// later one by the [`Grow`] that fills it.
+    /// Panics on inconsistent writer state or exhausted level or allocation bounds.
+    /// A [`Full`] without a token promises another writer is already growing the index,
+    /// so it cannot signal permanent exhaustion.
     pub fn vacancy(&self, len: usize) -> Result<Vacancy<'_, A>, Full<'_, A>> {
         // Relaxed: only the one writer stores `level`.
         let level = self.level.load(Ordering::Relaxed);
-        let Some(table) = self.table_at(level) else {
+        if level == 0 {
+            assert_eq!(len, 0, "nonzero length for an empty index");
             // clone: the allocator's handle, once per index.
-            if self.tables[0].set(Table::new_in(1, self.alloc.clone())).is_err() {
-                unreachable!("index level 0 published twice");
-            }
+            let [first, ..] = &self.tables;
+            let table = first.get_or_init(|| match Table::try_new_in(1, self.alloc.clone()) {
+                Ok(table) => table,
+                Err(error) => self.table_failure(error),
+            });
             // Release: a reader that loads the level sees the table's empty groups.
-            self.level.store(1, Ordering::Release);
-            return Ok(Vacancy { index: self, level: 1, log: None, grow: None });
+            assert!(
+                self.level.compare_exchange(0, 1, Ordering::Release, Ordering::Relaxed).is_ok(),
+                "index level 0 published twice"
+            );
+            return Ok(Vacancy { index: self, table, level: 1, log: None, grow: None });
+        }
+        let Some(table) = self.table_at(level) else {
+            panic!("missing published index level {level}");
         };
         let groups = table.groups.len();
+        assert!(len <= groups * INDEX_SLOTS, "invalid index length {len} at level {level}");
         // Acquire: a growth dropped unpublished outside the lock released its end.
         if self.growing.load(Ordering::Acquire) {
             // Relaxed: only the one writer stores `logged` while a growth is out.
             let logged = self.logged.load(Ordering::Relaxed);
-            if below_full(len, groups) && logged < table.log.len() {
-                return Ok(Vacancy { index: self, level, log: Some(logged), grow: None });
+            if below_full(len, groups) {
+                if let Some(entry) = table.log.get(logged) {
+                    return Ok(Vacancy { index: self, table, level, log: Some((entry, logged)), grow: None });
+                }
             }
             return Err(Full { level, grow: None });
         }
         let room = below_full(len, groups);
         if room && below_growth(len, groups) {
-            return Ok(Vacancy { index: self, level, log: None, grow: None });
+            return Ok(Vacancy { index: self, table, level, log: None, grow: None });
         }
-        assert!(level < LEVELS, "an index of more than 2^32 values");
+        // An existing group slice fits in isize::MAX bytes, so twice its length fits usize.
+        let next_groups = groups * 2;
+        if level >= LEVELS
+            || Layout::array::<Group>(next_groups).is_err()
+            || Layout::array::<AtomicU32>(next_groups).is_err()
+        {
+            panic!("index capacity exhausted at level {level}");
+        }
         self.growing.store(true, Ordering::Relaxed);
         self.logged.store(0, Ordering::Relaxed);
-        let grow = Grow { growing: Growing { index: self }, level };
+        let grow = Grow { growing: Growing { index: self, from: table }, level, next_groups };
         // The value that crosses three quarters goes in before the growth's scan, which sees
         // it; past seven eighths (a growth before was dropped) it waits for this one.
         if room {
-            Ok(Vacancy { index: self, level, log: None, grow: Some(grow) })
+            Ok(Vacancy { index: self, table, level, log: None, grow: Some(grow) })
         } else {
             Err(Full { level, grow: Some(grow) })
         }
@@ -629,7 +700,7 @@ impl<A: Allocator + Clone> Index<A> {
     /// Frees the tables the index outgrew. With `&mut`, no reader is probing one.
     pub fn release_outgrown(&mut self) {
         let level = self.level.load(Ordering::Relaxed);
-        for table in &mut self.tables[..level.saturating_sub(1)] {
+        for table in self.tables.iter_mut().take(level.saturating_sub(1)) {
             *table = Once::new();
         }
     }
@@ -641,12 +712,12 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
     /// table to three quarters, and its writer runs the [`Grow`] once it unlocks.
     pub fn fill(self, hash: u64, value: u32) -> Option<Grow<'a, A>> {
         let index = self.index;
-        let table = index.table_at(self.level).expect("a vacancy's level is published");
-        put(&table.groups, hash, value, Ordering::Release);
-        if let Some(entry) = self.log {
-            table.log[entry].store(value, Ordering::Relaxed);
+        let table = self.table;
+        let _ = put(&table.groups, hash, tag(hash), value, Ordering::Release);
+        if let Some((entry, position)) = self.log {
+            entry.store(value, Ordering::Relaxed);
             // Release: a grower that loads the count sees the entries below it.
-            index.logged.store(entry + 1, Ordering::Release);
+            index.logged.store(position + 1, Ordering::Release);
         }
         self.grow
     }
@@ -654,31 +725,78 @@ impl<'a, A: Allocator + Clone> Vacancy<'a, A> {
 
 impl<'a, A: Allocator + Clone> Grow<'a, A> {
     /// The next level, built outside the writer's lock from the level in use and the log so
-    /// far: O(n), while writers go on inserting into the level in use and readers probe it.
+    /// far: expected O(n) with well-distributed hashes. Replaying concurrent inserts
+    /// still searches for duplicates and can take a linear probe per log entry.
+    /// Panics on allocation failure. Use [`Self::try_build`] to handle refusal.
     pub fn build(self, hash_of: impl Fn(u32) -> u64) -> Built<'a, A> {
         let index = self.growing.index;
+        match self.try_build(hash_of) {
+            Ok(built) => built,
+            Err(error) => index.table_failure(error),
+        }
+    }
+
+    /// Builds the next level. On allocation failure the published level keeps
+    /// every insertion and the growth claim is released for the next writer.
+    pub fn try_build(self, hash_of: impl Fn(u32) -> u64) -> Result<Built<'a, A>, AllocFailure> {
+        let index = self.growing.index;
         let level = self.level;
-        let from = index.table_at(level).expect("a growth's level is published");
-        let table = Table::new_in(1 << level, index.alloc.clone());
+        let from = self.growing.from;
+        let table = Table::try_new_in(self.next_groups, index.alloc.clone())?;
         // Every value in `from` when the growth began: its writer handed us the growth, and
         // its lock ordered what came before.
         for group in &*from.groups {
-            // Acquire: a full slot's value was stored before its tag was released.
+            // full masks to INDEX_SLOTS, the exact length of values. Acquire pairs
+            // with the release of the tag after the slot's value was stored.
             for slot in Ctrl::<INDEX_SLOTS>(group.ctrl.load(Ordering::Acquire)).full() {
                 let value = group.values[slot].load(Ordering::Relaxed);
-                put(&table.groups, hash_of(value), value, Ordering::Relaxed);
+                let hash = hash_of(value);
+                // The unpublished log doubles as a successor forest. Zero means room,
+                // otherwise the one-based link skips only full groups. The next growth
+                // overwrites each log entry before publishing its count. Both home
+                // and each stored successor are masked to log.len() - 1 before encoding.
+                let start = home(hash, self.next_groups);
+                let mut dest = start;
+                loop {
+                    let link = table.log[dest].load(Ordering::Relaxed);
+                    if link == 0 {
+                        break;
+                    }
+                    dest = (link - 1).widen_to::<usize>();
+                }
+                // Compress the path so repeated collisions needn't rescan the cluster.
+                // There are at most 2^30 groups, and the doubled table always has room,
+                // so even a cluster crossing group zero ends at an unlinked group.
+                let mut at = start;
+                let target = (dest + 1).narrow_or_stop::<u32>();
+                while at != dest {
+                    let link = table.log[at].load(Ordering::Relaxed);
+                    table.log[at].store(target, Ordering::Relaxed);
+                    at = (link - 1).widen_to::<usize>();
+                }
+                let slot = put(
+                    &table.groups,
+                    u64::from(target - 1),
+                    tag(hash),
+                    value,
+                    Ordering::Relaxed,
+                );
+                if slot + 1 == INDEX_SLOTS {
+                    let next = (dest + 1) & (self.next_groups - 1);
+                    table.log[dest].store((next + 1).narrow_or_stop::<u32>(), Ordering::Relaxed);
+                }
             }
         }
         // Acquire: pairs with each logging writer's release of the count.
         let copied = index.logged.load(Ordering::Acquire);
-        copy_log(&table, &from.log[..copied], &hash_of);
-        Built { growing: self.growing, level, table, copied }
+        copy_log(&table, from.log.iter().take(copied), &hash_of);
+        Ok(Built { growing: self.growing, level, table, copied })
     }
 }
 
 impl<A: Allocator + Clone> Built<'_, A> {
     /// Re-checks the log under the writer's lock, copies the values inserted since
-    /// [`Grow::build`] read it, and publishes the level: O(inserts during the build).
+    /// [`Grow::build`] read it, and publishes the level: expected O(inserts during the build).
     pub fn publish(self, hash_of: impl Fn(u32) -> u64) {
         self.publish_planted(hash_of, NoPlant);
     }
@@ -688,10 +806,10 @@ impl<A: Allocator + Clone> Built<'_, A> {
     pub(crate) fn publish_planted(self, hash_of: impl Fn(u32) -> u64, plant: impl Planted<IndexPlant>) {
         if !plant.has(IndexPlant::SkipsRecheck) {
             let index = self.growing.index;
-            let from = index.table_at(self.level).expect("a growth's level is published");
+            let from = self.growing.from;
             // Relaxed: the writer's lock, which we hold, ordered every logging insert.
             let logged = index.logged.load(Ordering::Relaxed);
-            copy_log(&self.table, &from.log[self.copied..logged], &hash_of);
+            copy_log(&self.table, from.log.iter().take(logged).skip(self.copied), &hash_of);
         }
         self.swap();
     }
@@ -699,8 +817,9 @@ impl<A: Allocator + Clone> Built<'_, A> {
     fn swap(self) {
         let Built { growing, level, table, copied: _ } = self;
         let index = growing.index;
-        if index.tables[level].set(table).is_err() {
-            unreachable!("index level {level} published twice");
+        // Only vacancy can issue a Grow and it checks level < LEVELS first.
+        if !index.tables.get(level).is_some_and(|cell| cell.set(table).is_ok()) {
+            panic!("index level {level} out of bounds or published twice");
         }
         // Release: a reader that loads the new level sees the table's slots and, through the
         // caller's order, the values they name.
@@ -710,31 +829,39 @@ impl<A: Allocator + Clone> Built<'_, A> {
 }
 
 /// Puts each logged value not in `table` already: the build's scan may have seen it too.
-fn copy_log<A: Allocator>(table: &Table<A>, log: &[AtomicU32], hash_of: impl Fn(u32) -> u64) {
+fn copy_log<'a, A: Allocator>(
+    table: &Table<A>,
+    log: impl Iterator<Item = &'a AtomicU32>,
+    hash_of: impl Fn(u32) -> u64,
+) {
     for entry in log {
         let value = entry.load(Ordering::Relaxed);
         let hash = hash_of(value);
         if !holds(&table.groups, hash, value) {
-            put(&table.groups, hash, value, Ordering::Relaxed);
+            let _ = put(&table.groups, hash, tag(hash), value, Ordering::Relaxed);
         }
     }
 }
 
-/// Fills the first empty slot from `hash`'s home group of `groups`, for the one writer.
-fn put(groups: &[Group], hash: u64, value: u32, publish: Ordering) {
-    let at = vacant(hash, groups.len(), |at: usize| {
+/// Fills and returns the first free slot from `start` (the hash or a known successor).
+fn put(groups: &[Group], start: u64, key_tag: u8, value: u32, publish: Ordering) -> usize {
+    // vacant wraps at groups.len() and empty masks to the INDEX_SLOTS values.
+    let at = vacant(start, groups.len(), |at: usize| {
         Ctrl::<INDEX_SLOTS>(groups[at].ctrl.load(Ordering::Relaxed))
     });
     let group = &groups[at.group];
     group.values[at.slot].store(value, Ordering::Relaxed);
-    group.ctrl.store(at.tagged(tag(hash)).0, publish);
+    group.ctrl.store(at.tagged(key_tag).0, publish);
+    at.slot
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{boxed::Box, vec, vec::Vec};
+    use std::{vec, vec::Vec};
 
     // The index's tests alone, which a model build leaves out.
+    #[cfg(not(blaze_check))]
+    use std::boxed::Box;
     #[cfg(not(blaze_check))]
     use blaze_own::testing::heap;
 
@@ -780,12 +907,13 @@ mod tests {
             hit: impl Fn(usize) -> bool,
         ) -> Option<usize> {
             let mask = words.len() - 1;
-            let mut at = hash as usize & mask;
+            let masked = hash & u64::try_from(mask).expect("group mask");
+            let mut at = usize::try_from(masked).expect("masked hash");
             loop {
                 let word = words[at];
                 let mut hits = matching(word, tag, low);
                 while hits != 0 {
-                    let byte = (hits.trailing_zeros() / 8) as usize;
+                    let byte = blaze_int::idx(hits.trailing_zeros() / 8);
                     hits &= hits - 1;
                     if hit(at * slots + byte) {
                         return Some(at * slots + byte);
@@ -856,21 +984,19 @@ mod tests {
     const CASES: u32 = if cfg!(miri) { 16 } else { Config::DEFAULT.cases };
 
     /// A bound that is `small` under Miri.
-    macro_rules! sized {
-        ($full:expr, $small:expr) => {
-            if cfg!(miri) { $small } else { $full }
-        };
+    const fn sized<T: Copy>(full: T, small: T) -> T {
+        if cfg!(miri) { small } else { full }
     }
 
     fn probes_agree(tape: &Tape) {
-        let log_groups: u32 = tape.int_in(0..=sized!(5u32, 2), "log groups");
+        let log_groups: u32 = tape.int_in(0..=sized(5u32, 2), "log groups");
         let fill: u64 = tape.int_in(3..=7u64, "fill eighths");
         let hash: u64 = tape.int("hash");
         const SLOTS: usize = 7;
         let groups = 1usize << log_groups;
         let mut words = vec![0u64; groups];
         let mut keys = vec![u64::MAX; groups * SLOTS];
-        let total = (groups * SLOTS) as u64 * fill / 8;
+        let total = u64::try_from(groups * SLOTS).expect("small test table") * fill / 8;
         for _ in 0..total {
             let key = tape.next_u64("key") >> 60;
             let key_hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key << 57);
@@ -899,9 +1025,52 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_lookup_visits_each_group_once() {
+        let mut reads = 0usize;
+        let miss = find::<2, usize>(
+            1,
+            live_tag(1),
+            2,
+            |group| {
+                assert!(reads < 2);
+                assert_eq!(group, 1 - reads);
+                reads += 1;
+                Ctrl(0x8080)
+            },
+            |at| Some(at.index()),
+        );
+        assert_eq!(miss, None);
+        assert_eq!(reads, 2);
+        // Append-only tables may have a live key tagged 0x80 in the last group.
+        let hit = find_or_vacant::<2, usize>(
+            1,
+            tag(1),
+            2,
+            |_| Ctrl(0x8080),
+            |at| (at.index() == 1).then_some(at.index()),
+        );
+        assert_eq!(hit, Ok(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "SwissTable miss without an empty slot")]
+    fn exhausted_insert_probe_rejects_tombstones() {
+        let mut word = Some(Ctrl::<2>(0x8080));
+        let result = find_or_vacant(0, live_tag(0), 1, |_| word.take().expect("repeated group"), |_| None::<()>);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "SwissTable has no empty slot")]
+    fn exhausted_vacancy_rejects_full_table() {
+        let mut word = Some(Ctrl::<2>(0xffff));
+        let _ = vacant(0, 1, |_| word.take().expect("repeated group"));
+    }
+
+    #[test]
     fn tags_are_full_and_live_tags_never_dead() {
         for top in 0..128u64 {
-            assert_eq!(tag(top << 57), 0x80 | top as u8);
+            assert_eq!(tag(top << 57), 0x80 | u8::try_from(top).expect("seven tag bits"));
             assert!((0x81..=0xff).contains(&live_tag(top << 57)));
         }
     }
@@ -945,7 +1114,7 @@ mod tests {
         {
             let want: Vec<usize> = (0..7)
                 .filter(|&slot| {
-                    let byte = (word >> (slot * 8)) as u8;
+                    let byte = word.to_le_bytes()[slot];
                     byte & 0x80 != 0 && byte != DEAD
                 })
                 .collect();
@@ -963,6 +1132,7 @@ mod tests {
 
     /// Few distinct hashes for many keys, some differing only in the tag or only in the home
     /// group, so tags and groups collide.
+    #[cfg(not(blaze_check))]
     fn hash_of(key: u64) -> u64 {
         match key % 3 {
             0 => key % 97,
@@ -976,8 +1146,8 @@ mod tests {
     #[cfg(not(blaze_check))]
     #[test]
     fn index_agrees_with_a_map() {
-        let (steps, distinct) = sized!((40_000, 9_000), (600, 150));
-        for seed in 0..sized!(4u64, 1) {
+        let (steps, distinct) = sized((40_000, 9_000), (600, 150));
+        for seed in 0..sized(4u64, 1) {
             let mut index = Index::new_in(heap().shared());
             assert_eq!(index.capacity(), 0);
             let mut keys: Vec<u64> = Vec::new();
@@ -985,15 +1155,15 @@ mod tests {
             let mut rng = blaze_rng::SplitMix64::new(seed);
             for step in 0..steps {
                 let key = rng.below(distinct);
-                let found = index.find(hash_of(key), |value| keys[value as usize] == key);
+                let found = index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key);
                 assert_eq!(found, model.get(&key).copied(), "seed {seed} step {step}");
                 if found.is_none() {
-                    let value = keys.len() as u32;
+                    let value = u32::try_from(keys.len()).expect("test key count");
                     keys.push(key);
                     index.insert(model.len(), hash_of(key), value, |value| {
-                        hash_of(keys[value as usize])
+                        hash_of(keys[blaze_int::idx(value)])
                     });
-                    model.insert(key, value);
+                    assert_eq!(model.insert(key, value), None);
                 }
                 if step % (steps / 4) == 0 {
                     index.release_outgrown();
@@ -1002,7 +1172,7 @@ mod tests {
             assert!(index.capacity() >= model.len());
             index.release_outgrown();
             for (&key, &value) in &model {
-                assert_eq!(index.find(hash_of(key), |it| keys[it as usize] == key), Some(value));
+                assert_eq!(index.find(hash_of(key), |it| keys[blaze_int::idx(it)] == key), Some(value));
             }
         }
     }
@@ -1016,14 +1186,14 @@ mod tests {
         blaze_sim::check(Config::cases(CASES), |tape: &Tape| {
             let index = Index::new_in(heap().shared());
             let mut keys: Vec<u64> = Vec::new();
-            let held = tape.below(sized!(400, 60), "held");
+            let held = tape.below(sized(400, 60), "held");
             for _ in 0..held {
                 let key = tape.below(500, "key");
-                if index.find(hash_of(key), |value| keys[value as usize] == key).is_none() {
-                    let value = keys.len() as u32;
+                if index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key).is_none() {
+                    let value = u32::try_from(keys.len()).expect("test key count");
                     keys.push(key);
                     index.insert(keys.len() - 1, hash_of(key), value, |value| {
-                        hash_of(keys[value as usize])
+                        hash_of(keys[blaze_int::idx(value)])
                     });
                 }
             }
@@ -1033,11 +1203,11 @@ mod tests {
                 asked[7] = asked[tape.index(7, "duplicated")];
                 let found = index.find_many(
                     asked.map(hash_of),
-                    |value| assert!((value as usize) < keys.len(), "ahead of a held value"),
-                    |at, value| keys[value as usize] == asked[at],
+                    |value| assert!(blaze_int::idx(value) < keys.len(), "ahead of a held value"),
+                    |at, value| keys[blaze_int::idx(value)] == asked[at],
                 );
                 for (at, &key) in asked.iter().enumerate() {
-                    let one = index.find(hash_of(key), |value| keys[value as usize] == key);
+                    let one = index.find(hash_of(key), |value| keys[blaze_int::idx(value)] == key);
                     assert_eq!(found[at], one, "key {key} at {at} of {asked:?}");
                 }
             }
@@ -1055,13 +1225,13 @@ mod tests {
     fn readers_race_a_growing_index() {
         use std::sync::{Mutex, atomic::AtomicU64 as Key};
 
-        const KEYS: usize = sized!(20_000, 400);
-        const EARLY: u64 = sized!(100, 20);
+        const KEYS: usize = sized(20_000, 400);
+        const EARLY: u64 = sized(100, 20);
         let index = Index::new_in(heap().shared());
         let column: Box<[Key]> = (0..KEYS).map(|_| Key::new(u64::MAX)).collect();
         let len = Mutex::new(0usize);
         let intern = |key: u64| -> u32 {
-            let is = |value: u32| column[value as usize].load(Ordering::Relaxed) == key;
+            let is = |value: u32| column[blaze_int::idx(value)].load(Ordering::Relaxed) == key;
             if let Some(value) = index.find(hash_of(key), is) {
                 return value;
             }
@@ -1069,28 +1239,29 @@ mod tests {
             if let Some(value) = index.find(hash_of(key), is) {
                 return value;
             }
-            let value = *len as u32;
-            column[value as usize].store(key, Ordering::Relaxed);
+            let value = u32::try_from(*len).expect("test key count");
+            column[blaze_int::idx(value)].store(key, Ordering::Relaxed);
             index.insert(*len, hash_of(key), value, |value| {
-                hash_of(column[value as usize].load(Ordering::Relaxed))
+                hash_of(column[blaze_int::idx(value)].load(Ordering::Relaxed))
             });
             *len += 1;
             value
         };
+        let half = u64::try_from(KEYS / 2).expect("test key count");
         let early: Vec<u32> = (0..EARLY).map(intern).collect();
         std::thread::scope(|scope| {
-            for worker in 0..sized!(8u64, 3) {
+            for worker in 0..sized(8u64, 3) {
                 let (intern, early, column, index) = (&intern, &early, &column, &index);
-                scope.spawn(move || {
-                    for n in 0..KEYS as u64 / 2 {
-                        let key = (n * 7 + worker * 131) % (KEYS as u64 / 2);
+                let _ = scope.spawn(move || {
+                    for n in 0..half {
+                        let key = (n * 7 + worker * 131) % half;
                         let value = intern(key);
-                        assert_eq!(column[value as usize].load(Ordering::Relaxed), key);
-                        let first = (n % EARLY) as usize;
-                        let found = index.find(hash_of(first as u64), |it| {
-                            column[it as usize].load(Ordering::Relaxed) == first as u64
+                        assert_eq!(column[blaze_int::idx(value)].load(Ordering::Relaxed), key);
+                        let first = n % EARLY;
+                        let found = index.find(hash_of(first), |it| {
+                            column[blaze_int::idx(it)].load(Ordering::Relaxed) == first
                         });
-                        assert_eq!(found, Some(early[first]));
+                        assert_eq!(found, Some(early[usize::try_from(first).expect("early key")]));
                     }
                 });
             }
@@ -1105,17 +1276,82 @@ mod tests {
     fn index_groups_never_straddle_a_line() {
         let index = Index::new_in(heap().shared());
         // Under Miri, enough for six levels: the sixth (32 groups) is made at the 73rd value.
-        let keys: Vec<u64> = (0..sized!(5_000, 200)).collect();
+        let keys: Vec<u64> = (0..sized(5_000, 200)).collect();
         for (len, &key) in keys.iter().enumerate() {
-            index.insert(len, hash_of(key), len as u32, |value| hash_of(keys[value as usize]));
+            let value = u32::try_from(len).expect("test key count");
+            index.insert(len, hash_of(key), value, |id| hash_of(keys[blaze_int::idx(id)]));
         }
         let levels = index.level.load(Ordering::Relaxed);
         assert!(levels > 5);
         for table in index.tables[..levels].iter().filter_map(Once::get) {
             for group in table.groups.iter() {
-                let at = std::ptr::from_ref(group).addr();
+                let at = core::ptr::from_ref(group).addr();
                 assert_eq!(at / 64, (at + size_of::<Group>() - 1) / 64, "a group in one line");
             }
+        }
+    }
+
+    #[cfg(all(not(blaze_check), panic = "unwind"))]
+    #[test]
+    fn panicking_log_replay_keeps_wrapped_cluster_and_releases_growth() {
+        // Home is the last group at both levels. The append-only tag is 0x80.
+        const HASH: u64 = 7;
+        let index = Index::new_in(heap().shared());
+        for value in 0..18u32 {
+            index.insert(blaze_int::idx(value), HASH, value, |_| HASH);
+        }
+        let grow = index.vacancy(18).expect("room").fill(HASH, 18).expect("growth");
+        let built = grow.build(|_| HASH);
+        for value in 19..21u32 {
+            let vacancy = index.vacancy(blaze_int::idx(value)).expect("log space");
+            assert!(vacancy.fill(HASH, value).is_none());
+        }
+        // Fail after the first late insert has already entered the unpublished level.
+        let replayed = core::cell::Cell::new((0u32, 0u32));
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            built.publish(|value| {
+                replayed.set((replayed.get().1, value));
+                assert_ne!(value, 20, "second logged hash failed");
+                HASH
+            });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(replayed.get(), (19, 20));
+        assert_eq!(index.level(), 3);
+        let full = index.vacancy(21).expect_err("seven eighths full");
+        let retry = full.grow.expect("growth claim released");
+        retry.build(|_| HASH).publish(|_| HASH);
+        assert_eq!(index.level(), 4);
+        for value in 0..21u32 {
+            assert_eq!(index.find(HASH, |it| it == value), Some(value));
+        }
+    }
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn refused_growth_releases_both_storage_and_claim() {
+        use blaze_own::testing::{Counting, FailAt};
+
+        for refused in 0..2 {
+            let alloc = FailAt::never(Counting::new(heap().shared()));
+            let index = Index::new_in(&alloc);
+            for value in 0u32..4 {
+                index.insert(value.widen_to::<usize>(), u64::from(value), value, u64::from);
+            }
+            let grow = index.vacancy(4).expect("fifth slot").fill(4, 4).expect("growth");
+            let live = alloc.inner().live();
+            alloc.fail_at(alloc.seen() + refused);
+            assert!(matches!(grow.try_build(u64::from), Err(AllocFailure::Refused { .. })));
+            assert_eq!(alloc.inner().live(), live);
+            assert_eq!(index.level(), 1);
+            let full = index.vacancy(5).expect_err("full first level");
+            let retry = full.grow.expect("claim released");
+            retry.try_build(u64::from).expect("retry").publish(u64::from);
+            for value in 0u32..5 {
+                assert_eq!(index.find(u64::from(value), |v| v == value), Some(value));
+            }
+            drop(index);
+            assert_eq!(alloc.inner().live(), 0);
         }
     }
 
@@ -1123,18 +1359,19 @@ mod tests {
     #[test]
     fn an_index_allocates_only_to_grow() {
         let index = blaze_alloc_count::assert_at_most(0, "a new index", || Index::new_in(heap().shared()));
-        let keys: Vec<u64> = (0..sized!(1_000, 100)).collect();
+        let keys: Vec<u64> = (0..sized(1_000, 100)).collect();
         for (len, &key) in keys.iter().enumerate() {
-            index.insert(len, hash_of(key), len as u32, |value| hash_of(keys[value as usize]));
+            let value = u32::try_from(len).expect("test key count");
+            index.insert(len, hash_of(key), value, |id| hash_of(keys[blaze_int::idx(id)]));
         }
         blaze_alloc_count::assert_at_most(0, "an index's finds", || {
             for &key in &keys {
                 assert_eq!(
-                    index.find(hash_of(key), |it| keys[it as usize] == key),
-                    Some(key as u32)
+                    index.find(hash_of(key), |it| keys[blaze_int::idx(it)] == key),
+                    Some(u32::try_from(key).expect("test key"))
                 );
             }
-            assert_eq!(index.find(hash_of(5_000), |it| keys[it as usize] == 5_000), None);
+            assert_eq!(index.find(hash_of(5_000), |it| keys[blaze_int::idx(it)] == 5_000), None);
         });
     }
 
@@ -1174,7 +1411,7 @@ mod model {
         blaze_check::model(|| {
             let index = Arc::new(Index::new_in(heap().shared()));
             for value in 0..4u32 {
-                index.insert(value as usize, HASH, value, |_| HASH);
+                index.insert(blaze_int::idx(value), HASH, value, |_| HASH);
             }
             assert_eq!(index.capacity(), 4);
             let reader = {
@@ -1212,9 +1449,9 @@ mod model {
         blaze_check::model(move || {
             let index = Arc::new(Index::new_in(heap().shared()));
             for value in 0..BEFORE_GROWTH {
-                index.insert(value as usize, HASH, value, |_| HASH);
+                index.insert(blaze_int::idx(value), HASH, value, |_| HASH);
             }
-            let len = Arc::new(Spin::new("swiss.test.writer", BEFORE_GROWTH as usize));
+            let len = Arc::new(Spin::new("swiss.test.writer", blaze_int::idx(BEFORE_GROWTH)));
             let grow = {
                 let mut len = len.lock();
                 let vacancy = index.vacancy(*len).expect("room below seven eighths");

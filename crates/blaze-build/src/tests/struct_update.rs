@@ -16,7 +16,7 @@ fn p_lit(b: &mut BodyBuf, a: u128, n: u128, c: u128) -> ExprId {
     let path = b.path("P");
     let (ga, gc) = (g_lit(b, a), g_lit(b, c));
     let nv = b.int(n, None);
-    let start = b.field_inits.0.len() as u32;
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: ga });
         b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: nv });
@@ -28,7 +28,7 @@ fn p_lit(b: &mut BodyBuf, a: u128, n: u128, c: u128) -> ExprId {
 /// `G { x: from }`.
 fn g_of(b: &mut BodyBuf, from: ExprId) -> ExprId {
     let path = b.path("G");
-    let start = b.field_inits.0.len() as u32;
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: from });
     }
@@ -41,10 +41,10 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, mb: &BodyBuf, mroot: ExprI
     let mut ground = PortableTys::new_in(Alloc::global());
     let main = build_instance(w, b, MAIN, root, &[], &mut ground)?;
     let make = build_instance(w, mb, MAKE, mroot, &[], &mut ground)?;
-    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
-    let mut seen: Vec<i32, Global> = Vec::new_in(Global);
+    #[cfg(not(target_arch = "aarch64"))]
+    let seen = Vec::new_in(Global);
     #[cfg(target_arch = "aarch64")]
-    {
+    let seen = {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
         with alloc = blaze_own::testing::heap().alloc() {
@@ -57,12 +57,12 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, mb: &BodyBuf, mroot: ExprI
             Ok(Outcome::Done(c)) => c,
             other => panic!("the check did not finish: {:?}", other.err()),
         };
-        let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-        let gty = ground.intern(g).expect("intern");
-        let g_args = ground.intern_list(&[gty]).expect("intern");
+        let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+        let Ok(gty) = ground.intern(g) else { panic!("intern") };
+        let Ok(g_args) = ground.intern_list(&[gty]) else { panic!("intern") };
         // `P` dropped whole (the update's result) by `drop_in_place::<P>`, whose glue calls G's.
-        let pty = ground.intern(PNode::Adt(P, List::EMPTY)).expect("intern");
-        let p_args = ground.intern_list(&[pty]).expect("intern");
+        let Ok(pty) = ground.intern(PNode::Adt(P, List::EMPTY)) else { panic!("intern") };
+        let Ok(p_args) = ground.intern_list(&[pty]) else { panic!("intern") };
         let mut subst = Subst { args: &[gty], ground: &mut ground, scratch: Alloc::global() };
         let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -71,11 +71,11 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, mb: &BodyBuf, mroot: ExprI
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
-            &[(G_DROP, host_g_drop as usize as u64)],
+            &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))],
             &[(DROP_IN_PLACE, Some(g_args), &g_glue), (DROP_IN_PLACE, Some(p_args), &p_glue), (MAKE, None, &make), (MAIN, None, &main)],
         );
-        seen = DROPPED.with(|d| d.borrow().clone());
-    }
+        DROPPED.with(|d| d.borrow().clone())
+    };
     let _ = (&main, &make, g);
     Ok(seen)
 }
@@ -127,7 +127,7 @@ fn a_struct_update_copies_and_moves_the_fields_it_does_not_name() {
         // let q = P { a: G { x: 4 }, ..base };
         let path = b.path("P");
         let g4 = g_lit(&mut b, 4);
-        let start = b.field_inits.0.len() as u32;
+        let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: g4 });
         }

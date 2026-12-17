@@ -13,7 +13,7 @@ use core::{
     ptr, slice,
 };
 
-/// A value [`FixedVec`] had no room for, handed back with its capacity.
+/// A value [`FixedVec`] could not insert, handed back with its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full<T> {
     pub value: T,
@@ -24,7 +24,7 @@ impl<T> fmt::Display for Full<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "a fixed vector of `{}` is full at {} values",
+            "cannot insert `{}` into a fixed vector of capacity {} because it is full or the index exceeds its length",
             core::any::type_name::<T>(),
             self.cap
         )
@@ -41,8 +41,8 @@ pub type FixedIntoIter<T, const N: usize> = IntoIter<T, N>;
 
 /// Up to `N` values of `T`, stored inline with zero heap allocation.
 ///
-/// Invariant: slots `0..self.len` hold initialized `T` values and slots `self.len..N` are
-/// uninitialized.
+/// Invariant: `len <= N` and exactly the slots in `0..len` own live values.
+/// This counts logical slots even when `T` is zero-sized.
 pub struct FixedVec<T, const N: usize> {
     /// Slots `..len` hold values; the rest are empty.
     len: usize,
@@ -80,28 +80,22 @@ impl<T, const N: usize> FixedVec<T, N> {
         N
     }
 
-    #[inline]
-    fn base_ptr(&self) -> *const T {
-        self.slots.as_ptr().cast()
-    }
-
-    #[inline]
-    fn base_ptr_mut(&mut self) -> *mut T {
-        self.slots.as_mut_ptr().cast()
-    }
-
     /// Borrows the initialized prefix as a slice.
     #[inline]
+    #[expect(unsafe_code, reason = "only the initialized prefix can be viewed as T")]
     pub fn as_slice(&self) -> &[T] {
+        let prefix = self.slots.get(..self.len).unwrap_or_default();
         // SAFETY: the first `len` slots hold initialized values.
-        unsafe { slice::from_raw_parts(self.base_ptr(), self.len) }
+        unsafe { prefix.assume_init_ref() }
     }
 
     /// Mutably borrows the initialized prefix as a slice.
     #[inline]
+    #[expect(unsafe_code, reason = "only the initialized prefix can be viewed as T")]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
+        let prefix = self.slots.get_mut(..self.len).unwrap_or_default();
         // SAFETY: the first `len` slots hold initialized values.
-        unsafe { slice::from_raw_parts_mut(self.base_ptr_mut(), self.len) }
+        unsafe { prefix.assume_init_mut() }
     }
 
     /// Appends `value` at the back, or hands it back in [`Full`] when all `N` slots are used.
@@ -132,6 +126,7 @@ impl<T, const N: usize> FixedVec<T, N> {
 
     /// Removes and returns the last value, or `None` when empty.
     #[inline]
+    #[expect(unsafe_code, reason = "move out the slot excluded by shortening len")]
     pub fn pop(&mut self) -> Option<T> {
         let next_len = self.len.checked_sub(1)?;
         self.len = next_len;
@@ -140,28 +135,19 @@ impl<T, const N: usize> FixedVec<T, N> {
     }
 
     /// Inserts `value` at `index`, moving values from `index..len` one slot back; hands `value`
-    /// back in [`Full`] when full.
-    ///
-    /// # Panics
-    ///
-    /// When `index > len`.
+    /// back in [`Full`] when full or when `index > len`.
     #[track_caller]
     pub fn insert_shift(&mut self, index: usize, value: T) -> Result<(), Full<T>> {
-        assert!(
-            index <= self.len,
-            "blaze_fixed::FixedVec::insert_shift: index {index} is out of bounds of the length {}",
-            self.len
-        );
-        if self.len == N {
+        // Include the spare slot at len. A missing or empty range rejects
+        // the insertion before modifying any initialized slot.
+        let Some(tail) = self.slots.get_mut(index..=self.len) else {
             return Err(Full { value, cap: N });
-        }
-        // SAFETY: `index <= len < N`: slots `index..len` move to `index + 1..len + 1`, inside the
-        // array; slot `index` is then written.
-        unsafe {
-            let at = self.base_ptr_mut().add(index);
-            ptr::copy(at, at.add(1), self.len - index);
-            at.write(value);
-        }
+        };
+        let Some(last) = tail.last_mut() else {
+            return Err(Full { value, cap: N });
+        };
+        last.write(value);
+        tail.rotate_right(1);
         self.len += 1;
         Ok(())
     }
@@ -173,19 +159,7 @@ impl<T, const N: usize> FixedVec<T, N> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_shift(&mut self, index: usize) -> T {
-        assert!(
-            index < self.len,
-            "blaze_fixed::FixedVec::remove_shift: index {index} is out of bounds of the length {}",
-            self.len
-        );
-        self.len -= 1;
-        // SAFETY: `index` held a value, read once; slots `index + 1..=len` move down over it.
-        unsafe {
-            let at = self.base_ptr_mut().add(index);
-            let value = at.read();
-            ptr::copy(at.add(1), at, self.len - index);
-            value
-        }
+        self.remove_at(index, "remove_shift", |tail| tail.rotate_left(1))
     }
 
     /// Removes and returns the value at `index`, moving the last value into its slot.
@@ -195,32 +169,41 @@ impl<T, const N: usize> FixedVec<T, N> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_swap(&mut self, index: usize) -> T {
-        assert!(
-            index < self.len,
-            "blaze_fixed::FixedVec::remove_swap: index {index} is out of bounds of the length {}",
+        self.remove_at(index, "remove_swap", |tail| {
+            if let Some((first, rest)) = tail.split_first_mut() {
+                if let Some(last) = rest.last_mut() {
+                    core::mem::swap(first, last);
+                }
+            }
+        })
+    }
+
+    #[track_caller]
+    fn remove_at(&mut self, index: usize, method: &str, move_to_end: impl FnOnce(&mut [T])) -> T {
+        if let Some(tail) = self.as_mut_slice().get_mut(index..).filter(|tail| !tail.is_empty()) {
+            move_to_end(tail);
+            if let Some(value) = self.pop() {
+                return value;
+            }
+        }
+        panic!(
+            "blaze_fixed::FixedVec::{method}: index {index} is out of bounds of the length {}",
             self.len
-        );
-        let last = self.len - 1;
-        self.as_mut_slice().swap(index, last);
-        self.len = last;
-        // SAFETY: `last` was `old_len - 1`, which held a value now excluded from `len`; read once.
-        unsafe { self.base_ptr().add(last).read() }
+        )
     }
 
     /// Drops the values from `new_len` on; does nothing when `new_len >= len`. A drop that panics
     /// leaves the rest dropped too (the slice's drop goes on), and the length already cut.
+    #[expect(unsafe_code, reason = "drop only the initialized tail after shortening len")]
     pub fn truncate(&mut self, new_len: usize) {
         if new_len >= self.len {
             return;
         }
-        let tail = ptr::slice_from_raw_parts_mut(
-            // SAFETY: `new_len < len <= N`.
-            unsafe { self.base_ptr_mut().add(new_len) },
-            self.len - new_len,
-        );
-        self.len = new_len;
-        // SAFETY: the tail held values the length no longer counts, dropped once.
-        unsafe { ptr::drop_in_place(tail) };
+        if let Some(tail) = self.slots.get_mut(new_len..self.len) {
+            self.len = new_len;
+            // SAFETY: the tail held values the length no longer counts, dropped once.
+            unsafe { tail.assume_init_drop() };
+        }
     }
 
     /// Drops all stored values and resets `len` to `0`.
@@ -231,40 +214,37 @@ impl<T, const N: usize> FixedVec<T, N> {
 
     /// Keeps the values `keep` says yes to, in order. A panic in `keep` or in a drop keeps the
     /// values not yet seen, after the ones kept.
+    #[expect(unsafe_code, reason = "the read cursor identifies the next live slot")]
     pub fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
-        /// Slots `..write` kept, `write..read` empty, `read..total` not yet seen. Every slot is
-        /// reached from `base`, taken once: a second borrow of the slots would end the pointers
-        /// taken from the first under the aliasing model.
+        /// Slots `..write` kept, `write..read` empty, `read..` not yet seen.
         struct Compact<'a, T> {
-            base: *mut T,
+            slots: &'a mut [MaybeUninit<T>],
             len: &'a mut usize,
             read: usize,
             write: usize,
-            total: usize,
         }
         impl<T> Drop for Compact<'_, T> {
             fn drop(&mut self) {
-                let unseen = self.total - self.read;
-                // SAFETY: the unseen slots move down to right after the kept ones; `copy`
-                // allows the overlap.
-                unsafe { ptr::copy(self.base.add(self.read), self.base.add(self.write), unseen) };
+                let unseen = self.slots.len() - self.read;
+                if unseen != 0 && self.write < self.read {
+                    // On unwind move all holes past the unseen suffix in one rotation.
+                    if let Some(tail) = self.slots.get_mut(self.write..) {
+                        tail.rotate_left(self.read - self.write);
+                    }
+                }
                 *self.len = self.write + unseen;
             }
         }
-        let total = self.len;
-        // Nothing counts as held while the slots are in motion. The base and the length are
-        // borrowed apart: two fields.
+        let Some(slots) = self.slots.get_mut(..self.len) else { return };
+        // The guard owns the initialized slots until it restores the length.
         self.len = 0;
-        let base = self.slots.as_mut_ptr().cast::<T>();
-        let mut at = Compact { base, len: &mut self.len, read: 0, write: 0, total };
-        while at.read < at.total {
-            // SAFETY: `read < total <= N` holds a value not yet seen.
-            let slot = unsafe { at.base.add(at.read) };
-            // SAFETY: as above; no other reference to it is live.
-            if keep(unsafe { &mut *slot }) {
-                if at.read != at.write {
-                    // SAFETY: `write < read`: an empty slot; the value moves.
-                    unsafe { ptr::copy_nonoverlapping(slot, at.base.add(at.write), 1) };
+        let mut at = Compact { slots, len: &mut self.len, read: 0, write: 0 };
+        while let Some(slot) = at.slots.get_mut(at.read) {
+            // SAFETY: the unseen suffix starts with this live, exclusively borrowed slot.
+            if keep(unsafe { slot.assume_init_mut() }) {
+                // get_mut proved read < slots.len(), and write never passes read.
+                if at.write < at.read {
+                    at.slots.swap(at.read, at.write);
                 }
                 at.write += 1;
                 at.read += 1;
@@ -272,7 +252,7 @@ impl<T, const N: usize> FixedVec<T, N> {
                 // Seen before the drop, so a panicking drop does not drop it again.
                 at.read += 1;
                 // SAFETY: the value is dropped once; its slot is now in the empty run.
-                unsafe { ptr::drop_in_place(slot) };
+                unsafe { slot.assume_init_drop() };
             }
         }
     }
@@ -287,8 +267,7 @@ impl<T, const N: usize> Default for FixedVec<T, N> {
 
 impl<T, const N: usize> Drop for FixedVec<T, N> {
     fn drop(&mut self) {
-        // SAFETY: the first `len` slots hold values, dropped once.
-        unsafe { ptr::drop_in_place(self.as_mut_slice()) };
+        self.clear();
     }
 }
 
@@ -310,11 +289,10 @@ impl<T, const N: usize> DerefMut for FixedVec<T, N> {
 impl<T: Clone, const N: usize> Clone for FixedVec<T, N> {
     fn clone(&self) -> FixedVec<T, N> {
         let mut out = FixedVec::new();
-        for value in self.as_slice() {
-            // The same length fits the same capacity `N`.
-            if out.push(T::clone(value)).is_err() {
-                break;
-            }
+        for (slot, value) in out.slots.iter_mut().zip(self.as_slice()) {
+            slot.write(T::clone(value));
+            // Count each initialized slot immediately in case the next clone unwinds.
+            out.len += 1;
         }
         out
     }
@@ -362,11 +340,13 @@ impl<T, const N: usize> IntoIterator for FixedVec<T, N> {
     type Item = T;
     type IntoIter = IntoIter<T, N>;
     #[inline]
+    #[expect(unsafe_code, reason = "transfer the slot array out of a Drop type exactly once")]
     fn into_iter(self) -> IntoIter<T, N> {
         let me = ManuallyDrop::new(self);
+        let left = 0..me.len;
         // SAFETY: `me` is never dropped, so the slots move out once.
         let slots = unsafe { ptr::read(&me.slots) };
-        IntoIter { slots, left: 0..me.len }
+        IntoIter { slots, left }
     }
 }
 
@@ -380,6 +360,7 @@ pub struct IntoIter<T, const N: usize> {
 impl<T, const N: usize> Iterator for IntoIter<T, N> {
     type Item = T;
     #[inline]
+    #[expect(unsafe_code, reason = "move out the front slot removed from left")]
     fn next(&mut self) -> Option<T> {
         let at = self.left.next()?;
         // SAFETY: slot `at` held a value no longer in `left`, read once.
@@ -394,6 +375,7 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
 
 impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
     #[inline]
+    #[expect(unsafe_code, reason = "move out the back slot removed from left")]
     fn next_back(&mut self) -> Option<T> {
         let at = self.left.next_back()?;
         // SAFETY: slot `at` held a value no longer in `left`, read once.
@@ -406,13 +388,11 @@ impl<T, const N: usize> ExactSizeIterator for IntoIter<T, N> {}
 impl<T, const N: usize> FusedIterator for IntoIter<T, N> {}
 
 impl<T, const N: usize> Drop for IntoIter<T, N> {
+    #[expect(unsafe_code, reason = "only unyielded slots in left still own values")]
     fn drop(&mut self) {
-        let left = ptr::slice_from_raw_parts_mut(
-            // SAFETY: `left.start <= N`.
-            unsafe { self.slots.as_mut_ptr().cast::<T>().add(self.left.start) },
-            self.left.len(),
-        );
-        // SAFETY: the slots in `left` hold values, dropped once.
-        unsafe { ptr::drop_in_place(left) };
+        if let Some(left) = self.slots.get_mut(self.left.clone()) {
+            // SAFETY: the slots in `left` hold values, dropped once.
+            unsafe { left.assume_init_drop() };
+        }
     }
 }

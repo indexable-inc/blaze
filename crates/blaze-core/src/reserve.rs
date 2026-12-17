@@ -60,9 +60,9 @@ pub enum Step {
     /// The mapping is the caller's, to write and then [`Reserve::finish`] or
     /// [`Reserve::abandon`].
     Mapped,
-    /// Cut to the written length ([`Effect::Truncate`]).
+    /// Cut to the written length ([`Effect::TruncateExisting`]).
     Cutting,
-    /// The bytes synced ([`Effect::Sync`]).
+    /// The bytes synced ([`Effect::SyncExisting`]).
     Syncing,
     /// Renamed to the key, its directory synced ([`Effect::Rename`]).
     Renaming,
@@ -142,7 +142,8 @@ impl Reserve {
     /// submit first.
     pub fn new(key: FileName, room: u64, tag: Tag) -> (Reserve, Effect) {
         // alloc: the scratch file's name, once per reservation.
-        let tmp = FileName::new(&format!("{key}{PART}{}", tag.0)).expect("a key's name with a suffix is a name");
+        // The suffix has no separator and only extends the key's valid final part.
+        let tmp = FileName(format!("{key}{PART}{}", tag.0).into());
         // clone: a refcount, the name the effect carries.
         let ask = Effect::MapWrite { file: tmp.share(), len: room, tag };
         let reserve = Reserve {
@@ -183,7 +184,7 @@ impl Reserve {
         let planted = self.planted();
         match (self.step, done) {
             (Step::Mapping, Done::MappedWrite(mapping)) => {
-                if mapping.len() as u64 != self.room {
+                if crate::wide_len(mapping.len()) != self.room {
                     return Err(self.error(Why::Answer("a mapping of another length")));
                 }
                 self.step = Step::Mapped;
@@ -198,7 +199,7 @@ impl Reserve {
             (Step::Renaming, Done::Renamed) if planted => {
                 self.step = Step::Syncing;
                 // clone: a refcount, the name the effect carries.
-                Ok(Next::Ask(Effect::Sync { file: self.key.share(), tag: self.tag }))
+                Ok(Next::Ask(Effect::SyncExisting { file: self.key.share(), tag: self.tag }))
             }
             (Step::Syncing, Done::Synced) if planted => {
                 self.step = Step::Stored;
@@ -207,7 +208,7 @@ impl Reserve {
             (Step::Cutting, Done::Truncated) => {
                 self.step = Step::Syncing;
                 // clone: a refcount, the name the effect carries.
-                Ok(Next::Ask(Effect::Sync { file: self.tmp.share(), tag: self.tag }))
+                Ok(Next::Ask(Effect::SyncExisting { file: self.tmp.share(), tag: self.tag }))
             }
             (Step::Syncing, Done::Synced) => {
                 self.step = Step::Renaming;
@@ -251,7 +252,7 @@ impl Reserve {
         drop(mapping);
         self.step = Step::Cutting;
         // clone: a refcount, the name the effect carries.
-        Ok(Effect::Truncate { file: self.tmp.share(), len, tag: self.tag })
+        Ok(Effect::TruncateExisting { file: self.tmp.share(), len, tag: self.tag })
     }
 
     /// Undo the reservation, at any step before the record is stored: the mapping (if the
@@ -273,23 +274,24 @@ impl Reserve {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Done, Effect, FileName, Next, Plant, Reserve, Share, Tag, Why};
     use crate::{
         Completion, run_until_idle,
         sim::{Faults, Sim},
     };
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).expect("a test's name")
+        crate::some(FileName::new(it))
     }
 
     /// One effect run to its completion in `driver`.
     fn ask(driver: &mut impl crate::Driver, effect: Effect) -> Done {
         let mut effects = vec![effect];
         let mut got = None;
-        run_until_idle(driver, &mut effects, |Completion { done, .. }, _| got = Some(done))
-            .expect("the effect ends");
-        got.expect("one completion")
+        crate::ok(run_until_idle(driver, &mut effects, |Completion { done, .. }, _| {
+            got = Some(done);
+        }));
+        crate::some(got)
     }
 
     /// The whole protocol on this machine's driver: the record is under its key, the
@@ -298,16 +300,17 @@ mod tests {
     #[test]
     fn a_record_written_in_place_is_stored_on_the_native_driver() {
         let root = crate::temp::TempDir::for_test("blaze-core-reserve-");
-        std::fs::create_dir_all(root.path().join("records")).expect("records/");
-        let mut driver = crate::native(root.path(), 2).expect("the native driver");
-        let record: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        crate::ok(std::fs::create_dir_all(root.path().join("records")));
+        let mut driver = crate::ok(crate::native(root.path(), 2));
+        let record: Vec<u8> = (0..300_000u32).map(|i| crate::ok(u8::try_from(i % 251))).collect();
         let (mut reserve, first) = Reserve::new(name("records/k9"), 1 << 20, Tag(3));
         let mut next = ask(&mut driver, first);
         loop {
             next = match reserve.answer(next) {
                 Ok(Next::Write(mut mapping)) => {
                     mapping.bytes_mut()[..record.len()].copy_from_slice(&record);
-                    let effect = reserve.finish(mapping, record.len() as u64).expect("finish");
+                    let len = crate::ok(u64::try_from(record.len()));
+                    let effect = crate::ok(reserve.finish(mapping, len));
                     ask(&mut driver, effect)
                 }
                 Ok(Next::Ask(effect)) => ask(&mut driver, effect),
@@ -317,7 +320,7 @@ mod tests {
             };
         }
         assert!(!root.path().join("records/k9.part-3").exists(), "the scratch file is left");
-        let stored = std::fs::read(root.path().join("records/k9")).expect("the record");
+        let stored = crate::ok(std::fs::read(root.path().join("records/k9")));
         assert!(stored == record, "{} bytes stored, {} written", stored.len(), record.len());
     }
 
@@ -338,8 +341,8 @@ mod tests {
         // Rooms around a sector and a page, and up to a few of them.
         let room = 1 + sim.rng().below(40_000);
         let len = sim.rng().below(room + 1);
-        let fill = sim.rng().below(255) as u8 + 1;
-        let record: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i as u8)).collect();
+        let fill = crate::ok(u8::try_from(sim.rng().below(255))) + 1;
+        let record: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i.to_le_bytes()[0])).collect();
         let crash_after = sim.rng().below(8);
         let (mut reserve, first) = Reserve::new(key.share(), room, Tag(7));
         if let Some(plant) = plant {
@@ -357,7 +360,7 @@ mod tests {
             next = match reserve.answer(done) {
                 Ok(Next::Ask(effect)) => Some(effect),
                 Ok(Next::Write(mut mapping)) => {
-                    mapping.bytes_mut()[..len as usize].copy_from_slice(&record);
+                    mapping.bytes_mut()[..record.len()].copy_from_slice(&record);
                     match reserve.finish(mapping, len) {
                         Ok(effect) => Some(effect),
                         Err(error) => panic!("{error}"),
@@ -423,7 +426,7 @@ mod tests {
         let done = ask(&mut sim, first);
         let Ok(Next::Write(mut mapping)) = reserve.answer(done) else { panic!("no mapping") };
         mapping.bytes_mut().fill(9);
-        let remove = reserve.abandon(Some(mapping)).expect("a remove");
+        let remove = crate::some(reserve.abandon(Some(mapping)));
         let done = ask(&mut sim, remove);
         assert!(matches!(reserve.answer(done), Ok(Next::Abandoned)));
         assert!(!sim.exists(&tmp) && !sim.exists(&name("records/k3")));

@@ -237,7 +237,9 @@ type Coercion = (&'static str, fn(&mut Fx, &Objs) -> PTy, fn(&mut Fx, &Objs) -> 
 const COERCIONS: &[Coercion] = &[
     ("d_ref", |fx, o| fx.r(Mutbl::Not, o.foo), |fx, o| fx.r(Mutbl::Not, o.dyn_tr), "* -> Foo, & -> &Foo, unsize -> &dyn Tr"),
     ("d_mut", |fx, o| fx.r(Mutbl::Mut, o.foo), |fx, o| fx.r(Mutbl::Mut, o.dyn_tr), "* -> Foo, &mut -> &mut Foo, unsize -> &mut dyn Tr"),
-    ("d_raw", |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.dyn_tr)), "* -> Foo, & -> *const Foo, unsize -> *const dyn Tr"),
+    ("d_raw", |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.dyn_tr)), "unsize -> *const dyn Tr"),
+    ("d_raw_drop_mut", |fx, o| fx.ty(PNode::Ptr(Mutbl::Mut, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.dyn_tr)), "unsize -> *const dyn Tr"),
+    ("d_raw_add_mut", |fx, o| fx.ty(PNode::Ptr(Mutbl::Not, o.foo)), |fx, o| fx.ty(PNode::Ptr(Mutbl::Mut, o.dyn_tr)), ""),
     ("d_box", |fx, o| fx.adt(o.box_k, &[o.foo]), |fx, o| fx.adt(o.box_k, &[o.dyn_tr]), "unsize -> Box<dyn Tr>"),
     ("d_upcast", |fx, o| fx.r(Mutbl::Not, o.dyn_sub), |fx, o| fx.r(Mutbl::Not, o.dyn_tr), "* -> dyn Sub, & -> &dyn Sub, unsize -> &dyn Tr"),
     ("d_drop_auto", |fx, o| fx.r(Mutbl::Not, o.dyn_tr_send), |fx, o| fx.r(Mutbl::Not, o.dyn_tr), "* -> dyn Tr + Send, & -> &dyn Tr + Send, unsize -> &dyn Tr"),
@@ -411,7 +413,7 @@ fn dyn_incompatible_diags_with(plant: Plant) -> Vec<(&'static str, Option<Name>,
     let c = check_body(&fx, &b, fx.key_of("f"), root, plant, InferPlant::None);
     let rule = |d: &crate::diag::Diag| match d.because {
         Some(crate::diag::Because::Dyn { rule, .. }) => Some(rule),
-        _ => None,
+        Some(_) | None => None,
     };
     c.diags.iter().map(|d| (d.code.code(), d.name, rule(d))).collect()
 }
@@ -486,14 +488,15 @@ fn dyn_in_a_field_or_a_bodiless_signature_is_e0038() {
         (DiagCode::DynIncompatible, 0, 0, Some(Name::of("N")), Some((tr, DynRule::AssocConst))),
     ];
     for item in [s, take] {
-        let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-        item_dyn_findings(&fx, item, &mut out).expect("the fixture answers");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = crate::scratch_vec(alloc);
+        with alloc = alloc { item_dyn_findings(&fx, item, &mut out).expect("the fixture answers"); }
         let got: Vec<_> = out
             .iter()
             .map(|d| {
                 let because = match d.because {
                     Some(crate::diag::Because::Dyn { trait_, rule, .. }) => Some((trait_, rule)),
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 (d.code, d.at.start, d.at.end, d.name, because)
             })

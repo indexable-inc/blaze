@@ -8,7 +8,7 @@
 //! - Preserves observable state labels (`label(s) == label(t)`).
 //! - Covers every initial implementation state (`forall s0 in Init_impl, exists t0 in Init_spec`).
 //! - Matches every implementation step `s -> s'` by either:
-//!   1. a direct or `k`-step stuttering catch-up path in `spec_lts`, OR
+//!   1. a nonempty spec path whose proper prefix stays related to `s`, OR
 //!   2. a strictly well-founded internal implementation stuttering step (`rank(s', t) < rank(s, t)`),
 //!      refusing silent divergence / livelock!
 //!
@@ -17,13 +17,15 @@
 
 #![blaze::sans_io]
 
+use core::num::NonZeroU32;
+
 use blaze_blake3::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::error::{FormalError, ProofDigest, alloc_vec};
 
-const DOMAIN_STUTTER_PROOF: &str = "blaze-formal v1 stuttering-refinement-proof";
+const DOMAIN_STUTTER_PROOF: &str = "blaze-formal v2 stuttering-refinement-proof";
 
 /// State identifier inside a finite-state [`Lts`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
@@ -38,7 +40,7 @@ pub struct ObsLabel(pub u32);
 pub struct Lts<'a> {
     /// Total number of states `StateId(0)..StateId(state_count)`.
     pub state_count: u16,
-    /// Initial state set.
+    /// Nonempty initial state set.
     pub initial: &'a [StateId],
     /// Observable label of each state (must have length `state_count`).
     pub labels: &'a [ObsLabel],
@@ -91,7 +93,7 @@ pub struct StutterCounterexample {
     pub impl_state: StateId,
     /// Observable label of `impl_state`.
     pub impl_label: ObsLabel,
-    /// First outgoing successor of `impl_state` (if any) involved in the mismatch.
+    /// An unmatched successor for the first same-label initial candidate, if one exists.
     pub witness_succ: Option<StateId>,
     /// Distinguishing refusal reason.
     pub reason: StutterRefusalReason,
@@ -161,6 +163,9 @@ fn validate_lts(lts: &Lts<'_>) -> Result<(), StutterError> {
             actual: lts.labels.len(),
         });
     }
+    if lts.initial.is_empty() {
+        return Err(StutterError::Domain(FormalError::DimensionMismatch { lhs: 0, rhs: 1 }));
+    }
     for &s in lts.initial {
         if s.0 >= lts.state_count {
             return Err(StutterError::StateOutOfRange { state: s, count: lts.state_count });
@@ -183,6 +188,14 @@ pub fn verify_stuttering_simulation(
     impl_lts: &Lts<'_>,
     spec_lts: &Lts<'_>,
 ) -> Result<StutterOutcome, StutterError> using alloc: Alloc<'_> {
+    let mut fuel = WORK_LIMIT;
+    charge(&mut fuel, impl_lts.labels.len())?;
+    charge(&mut fuel, spec_lts.labels.len())?;
+    charge(&mut fuel, impl_lts.initial.len())?;
+    charge(&mut fuel, spec_lts.initial.len())?;
+    charge(&mut fuel, impl_lts.edges.len())?;
+    charge(&mut fuel, spec_lts.edges.len())?;
+
     validate_lts(impl_lts)?;
     validate_lts(spec_lts)?;
 
@@ -192,203 +205,160 @@ pub fn verify_stuttering_simulation(
         .checked_mul(n_spec)
         .ok_or(StutterError::Domain(FormalError::SizeOverflow))?;
 
-    // 1. Initialize greatest candidate relation `rel[s * n_spec + t] = (label(s) == label(t))`.
+    // Charge the product before allocation. Each strict outer round removes a pair.
+    charge(&mut fuel, pairs)?;
     let mut rel = LinearGuard::new(
         alloc_vec(pairs).map_err(StutterError::Domain)?,
         move |v: CompactVec<bool>| v.drop_with(alloc),
     );
-    let mut s = 0usize;
-    while s < n_impl {
-        let l_s = impl_lts.labels.get(s).copied().unwrap_or_default();
-        let mut t = 0usize;
-        while t < n_spec {
-            let l_t = spec_lts.labels.get(t).copied().unwrap_or_default();
-            rel.try_push(l_s == l_t)
+    for &left in impl_lts.labels {
+        for &right in spec_lts.labels {
+            rel.try_push(left == right)
                 .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-            t += 1;
         }
-        s += 1;
     }
-
-    // Scratch buffers reused across fixpoint iterations (zero per-iteration allocations).
-    let mut catchup = LinearGuard::new(
+    let mut edges = LinearGuard::new(
+        alloc_vec(spec_lts.edges.len()).map_err(StutterError::Domain)?,
+        move |v: CompactVec<(StateId, StateId)>| v.drop_with(alloc),
+    );
+    edges.try_extend_from_slice(spec_lts.edges)
+        .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+    edges.as_mut_slice().sort_unstable();
+    let mut seen = LinearGuard::new(
         CompactVec::try_from_elem(false, n_spec)
             .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?,
         move |v: CompactVec<bool>| v.drop_with(alloc),
     );
     let mut queue = LinearGuard::new(
         alloc_vec(n_spec).map_err(StutterError::Domain)?,
-        move |v: CompactVec<u16>| v.drop_with(alloc),
+        move |v: CompactVec<StateId>| v.drop_with(alloc),
     );
-    let mut ranks = LinearGuard::new(
-        CompactVec::try_from_elem(None, n_impl)
+    let mut nodes = LinearGuard::new(
+        CompactVec::try_from_elem(RankNode::default(), n_impl)
             .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?,
-        move |v: CompactVec<Option<u32>>| v.drop_with(alloc),
+        move |v: CompactVec<RankNode>| v.drop_with(alloc),
     );
-    let mut next_ranks = LinearGuard::new(
-        CompactVec::try_from_elem(None, n_impl)
-            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?,
-        move |v: CompactVec<Option<u32>>| v.drop_with(alloc),
+    let mut dependencies = LinearGuard::new(
+        alloc_vec(impl_lts.edges.len()).map_err(StutterError::Domain)?,
+        move |v: CompactVec<(StateId, Option<NonZeroU32>)>| v.drop_with(alloc),
+    );
+    let mut ready = LinearGuard::new(
+        alloc_vec(n_impl).map_err(StutterError::Domain)?,
+        move |v: CompactVec<StateId>| v.drop_with(alloc),
     );
 
-    // 2. Greatest-fixpoint refinement loop with inner well-founded impl-stutter rank assignment.
-    let mut max_stutter_rank = 0u32;
-    loop {
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
+    let max_stutter_rank = loop {
         let mut changed = false;
-        let mut round_max_rank = 0u32;
-
-        let mut t = 0usize;
-        while t < n_spec {
-            let t_label = spec_lts.labels.get(t).copied().unwrap_or_default();
-
-            // Compute `catchup`: all spec states `t_k` reachable from `t` via a non-empty path
-            // `t = t_0 -> ... -> t_k` where intermediate states `t_0..t_{k-1}` share `t_label`.
-            compute_spec_catchup(spec_lts, t, t_label, &mut catchup, &mut queue)?;
-
-            // Reset ranks for this spec state `t`.
-            for slot in ranks.as_mut_slice() {
-                *slot = None;
-            }
-            for slot in next_ranks.as_mut_slice() {
-                *slot = None;
-            }
-
-            // Inner well-founded rank fixpoint:
-            // `rank[s] = Some(r)` iff every outgoing `s -> s'` either hits a `catchup` state
-            // `(s', t_k) in rel` or stutters to `(s', t)` with strictly smaller rank `< r`.
-            let mut rank_round = 0u32;
-            loop {
-                let mut rank_progress = false;
-                let mut s_idx = 0usize;
-                while s_idx < n_impl {
-                    let in_rel = rel.as_slice().get(s_idx * n_spec + t).copied().unwrap_or(false);
-                    let cur_rank = ranks.as_slice().get(s_idx).copied().flatten();
-                    if in_rel && cur_rank.is_none() {
-                        let s_id = StateId(u16::try_from(s_idx).unwrap_or(u16::MAX));
-                        let mut all_matched = true;
-                        for &(src, dst) in impl_lts.edges {
-                            if src != s_id {
-                                continue;
-                            }
-                            let dst_idx = usize::from(dst.0);
-                            // (a) Direct or multi-step spec catch-up match?
-                            let mut matched = false;
-                            let mut tk = 0usize;
-                            while tk < n_spec {
-                                if catchup.as_slice().get(tk) == Some(&true)
-                                    && rel.as_slice().get(dst_idx * n_spec + tk) == Some(&true)
-                                {
-                                    matched = true;
-                                    break;
-                                }
-                                tk += 1;
-                            }
-                            // (b) Well-founded impl stuttering step (strictly smaller rank)?
-                            if !matched
-                                && rel.as_slice().get(dst_idx * n_spec + t) == Some(&true)
-                                && ranks.as_slice().get(dst_idx).copied().flatten().is_some()
-                            {
-                                matched = true;
-                            }
-                            if !matched {
-                                all_matched = false;
-                                break;
-                            }
-                        }
-                        if all_matched {
-                            if let Some(slot) = next_ranks.as_mut_slice().get_mut(s_idx) {
-                                *slot = Some(rank_round);
-                            }
-                            rank_progress = true;
-                            if rank_round > round_max_rank {
-                                round_max_rank = rank_round;
-                            }
-                        }
-                    }
-                    s_idx += 1;
-                }
-                if !rank_progress {
-                    break;
-                }
-                let mut k = 0usize;
-                while k < n_impl {
-                    if let Some(nr) = next_ranks.as_slice().get(k).copied().flatten()
-                        && let Some(slot) = ranks.as_mut_slice().get_mut(k)
-                    {
-                        *slot = Some(nr);
-                    }
-                    k += 1;
-                }
-                rank_round = rank_round.saturating_add(1);
-            }
-
-            // Prune any `(s, t)` still in `rel` that failed to receive a finite well-founded rank.
-            let mut s_idx = 0usize;
-            while s_idx < n_impl {
-                let cell_idx = s_idx * n_spec + t;
-                if rel.as_slice().get(cell_idx) == Some(&true)
-                    && ranks.as_slice().get(s_idx).copied().flatten().is_none()
+        let mut round_max = 0u32;
+        for t in 0..n_spec {
+            charge(&mut fuel, n_impl)?;
+            charge(&mut fuel, impl_lts.edges.len())?;
+            nodes.as_mut_slice().fill(RankNode::default());
+            dependencies.clear();
+            ready.clear();
+            // Test each implementation edge once per column. Every unmatched edge requires
+            // its destination to have a finite, strictly smaller rank at the same spec state.
+            for &(src, dst) in impl_lts.edges {
+                let s = usize::from(src.0);
+                let d = usize::from(dst.0);
+                let source = row(rel.as_slice(), s, n_spec)?;
+                if *source.get(t).ok_or(overflow)?
+                    && !matches_path(
+                        t, edges.as_slice(), source,
+                        row(rel.as_slice(), d, n_spec)?, seen.as_mut_slice(), &mut queue, &mut fuel,
+                    )?
                 {
-                    if let Some(cell) = rel.as_mut_slice().get_mut(cell_idx) {
-                        *cell = false;
+                    let dst_node = nodes.as_mut_slice().get_mut(d).ok_or(overflow)?;
+                    dependencies.try_push((src, dst_node.head))
+                        .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+                    let end = u32::try_from(dependencies.len()).map_err(|_| overflow)?;
+                    dst_node.head = Some(NonZeroU32::new(end).ok_or(overflow)?);
+                    let src_node = nodes.as_mut_slice().get_mut(s).ok_or(overflow)?;
+                    src_node.pending = src_node.pending.checked_add(1).ok_or(overflow)?;
+                }
+            }
+            for (s, node) in nodes.as_slice().iter().enumerate() {
+                if node.pending == 0 && *rel.as_slice().get(s * n_spec + t).ok_or(overflow)? {
+                    let state = StateId(u16::try_from(s).map_err(|_| overflow)?);
+                    ready.try_push(state).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+                }
+            }
+            let mut cursor = 0;
+            while let Some(&index) = ready.as_slice().get(cursor) {
+                let &node = nodes.as_slice().get(usize::from(index.0)).ok_or(overflow)?;
+                cursor += 1;
+                round_max = round_max.max(node.rank);
+                let mut link = node.head;
+                while let Some(index) = link {
+                    let index = usize::try_from(index.get() - 1).map_err(|_| overflow)?;
+                    let &(src, next) = dependencies.as_slice().get(index).ok_or(overflow)?;
+                    link = next;
+                    let parent = nodes.as_mut_slice().get_mut(usize::from(src.0)).ok_or(overflow)?;
+                    parent.pending = parent.pending.checked_sub(1).ok_or(overflow)?;
+                    // Every ranked dependency chain is simple and has at most u16::MAX nodes.
+                    parent.rank = parent.rank.max(node.rank + 1);
+                    if parent.pending == 0 {
+                        ready.try_push(src)
+                            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
                     }
+                }
+            }
+            // Cycles and dependencies on absent pairs never enter the ready queue.
+            for (s, node) in nodes.as_slice().iter().enumerate() {
+                if node.pending != 0 {
+                    *rel.as_mut_slice().get_mut(s * n_spec + t).ok_or(overflow)? = false;
                     changed = true;
                 }
-                s_idx += 1;
             }
-
-            t += 1;
         }
-
-        max_stutter_rank = round_max_rank;
         if !changed {
-            break;
+            break round_max;
         }
-    }
+    };
 
-    // 3. Verify initial coverage: forall s0 in Init_impl, exists t0 in Init_spec: (s0, t0) in rel.
     for &s0 in impl_lts.initial {
-        let s0_idx = usize::from(s0.0);
-        let s0_label = impl_lts.labels.get(s0_idx).copied().unwrap_or_default();
+        charge(&mut fuel, spec_lts.initial.len())?;
+        let s = usize::from(s0.0);
+        let &label = impl_lts.labels.get(s).ok_or(overflow)?;
+        let source = row(rel.as_slice(), s, n_spec)?;
+        let mut candidate = None;
         let mut covered = false;
-        let mut any_same_label = false;
         for &t0 in spec_lts.initial {
-            let t0_idx = usize::from(t0.0);
-            if spec_lts.labels.get(t0_idx).copied() == Some(s0_label) {
-                any_same_label = true;
-            }
-            if rel.as_slice().get(s0_idx * n_spec + t0_idx) == Some(&true) {
+            let t = usize::from(t0.0);
+            if *source.get(t).ok_or(overflow)? {
                 covered = true;
                 break;
             }
+            if candidate.is_none() && *spec_lts.labels.get(t).ok_or(overflow)? == label {
+                candidate = Some(t);
+            }
         }
         if !covered {
-            let witness_succ = impl_lts
-                .edges
-                .iter()
-                .find(|&&(src, _)| src == s0)
-                .map(|&(_, dst)| dst);
-            let reason = if any_same_label {
+            let mut witness_succ = None;
+            let reason = if let Some(t) = candidate {
+                for &(src, dst) in impl_lts.edges {
+                    let dest = row(rel.as_slice(), usize::from(dst.0), n_spec)?;
+                    if src == s0 && !*dest.get(t).ok_or(overflow)? && !matches_path(
+                        t, edges.as_slice(), source,
+                        dest, seen.as_mut_slice(), &mut queue, &mut fuel,
+                    )? {
+                        witness_succ = Some(dst);
+                        break;
+                    }
+                }
                 StutterRefusalReason::UnmatchedTransitionOrDivergence
             } else {
                 StutterRefusalReason::NoMatchingInitialLabel
             };
             return Ok(StutterOutcome::Refuted(StutterCounterexample {
-                impl_state: s0,
-                impl_label: s0_label,
-                witness_succ,
-                reason,
+                impl_state: s0, impl_label: label, witness_succ, reason,
             }));
         }
     }
-
-    let mut relation_size = 0u32;
-    for &b in rel.as_slice() {
-        if b {
-            relation_size = relation_size.saturating_add(1);
-        }
-    }
-    let digest = seal_stutter_proof(impl_lts, spec_lts, relation_size, max_stutter_rank);
+    let relation_size = u32::try_from(rel.as_slice().iter().filter(|&&b| b).count())
+        .map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
+    let digest = seal_stutter_proof(impl_lts, spec_lts, relation_size, max_stutter_rank)?;
     Ok(StutterOutcome::Refines(StutteringRefinementProof {
         relation_size,
         max_stutter_rank,
@@ -396,54 +366,76 @@ pub fn verify_stuttering_simulation(
     }))
 }
 
-/// BFS over `spec_lts` collecting all states reachable from `start` via a non-empty path whose
-/// prefix states all carry `stutter_label`.
-fn compute_spec_catchup(
-    spec_lts: &Lts<'_>,
-    start: usize,
-    stutter_label: ObsLabel,
-    catchup: &mut CompactVec<bool>,
-    queue: &mut CompactVec<u16>,
-) -> Result<(), StutterError> using alloc: Alloc<'_> {
-    for slot in catchup.as_mut_slice() {
-        *slot = false;
-    }
-    queue.clear();
-    let start_u16 = u16::try_from(start).map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
-    queue
-        .try_push(start_u16)
-        .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+const WORK_LIMIT: u32 = 64 * 1024 * 1024;
 
-    let mut head = 0usize;
-    while head < queue.len() {
-        let Some(&cur) = queue.as_slice().get(head) else {
-            break;
-        };
+fn charge(fuel: &mut u32, steps: usize) -> Result<(), StutterError> {
+    let exhausted = StutterError::Domain(FormalError::LimitExceeded { limit: WORK_LIMIT });
+    *fuel = fuel.checked_sub(u32::try_from(steps).map_err(|_| exhausted)?).ok_or(exhausted)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct RankNode {
+    /// One-based dependency index. Each edge was charged against WORK_LIMIT.
+    head: Option<NonZeroU32>,
+    pending: u32,
+    rank: u32,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RankNode>() == 12);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<(StateId, Option<NonZeroU32>)>() == 8);
+
+fn row(rel: &[bool], s: usize, width: usize) -> Result<&[bool], StutterError> {
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
+    let start = s.checked_mul(width).ok_or(overflow)?;
+    let end = start.checked_add(width).ok_or(overflow)?;
+    rel.get(start..end).ok_or(overflow)
+}
+
+/// The endpoint needs only to match the destination. Every intermediate state must still
+/// simulate the source, including all its other choices. An empty path cannot discharge rank.
+fn matches_path(
+    start: usize,
+    edges: &[(StateId, StateId)],
+    source: &[bool],
+    dest: &[bool],
+    seen: &mut [bool],
+    queue: &mut CompactVec<StateId>,
+    fuel: &mut u32,
+) -> Result<bool, StutterError> using alloc: Alloc<'_> {
+    // The previous queue contains exactly the marked states, even on early success.
+    charge(fuel, 1)?;
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
+    for &previous in queue.as_slice() {
+        *seen.get_mut(usize::from(previous.0)).ok_or(overflow)? = false;
+    }
+    *seen.get_mut(start).ok_or(overflow)? = true;
+    queue.clear();
+    let first = u16::try_from(start).map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
+    queue.try_push(StateId(first)).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
+    let mut head = 0;
+    while let Some(&cur) = queue.as_slice().get(head) {
         head += 1;
-        let cur_id = StateId(cur);
-        // Only expand outgoing edges from states that stutter on `stutter_label` (which includes
-        // `start`, since `label(start) == stutter_label`).
-        if spec_lts.labels.get(usize::from(cur)).copied() != Some(stutter_label) {
-            continue;
-        }
-        for &(src, dst) in spec_lts.edges {
-            if src != cur_id {
-                continue;
+        let begin = edges.partition_point(|&(src, _)| src < cur);
+        for &(src, next) in edges.get(begin..).ok_or(overflow)? {
+            if src != cur {
+                break;
             }
-            let dst_idx = usize::from(dst.0);
-            if catchup.as_slice().get(dst_idx) != Some(&true) {
-                if let Some(slot) = catchup.as_mut_slice().get_mut(dst_idx) {
-                    *slot = true;
-                }
-                if spec_lts.labels.get(dst_idx).copied() == Some(stutter_label) {
-                    queue
-                        .try_push(dst.0)
-                        .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-                }
+            charge(fuel, 1)?;
+            let i = usize::from(next.0);
+            if *dest.get(i).ok_or(overflow)? {
+                return Ok(true);
+            }
+            let marked = seen.get_mut(i).ok_or(overflow)?;
+            if *source.get(i).ok_or(overflow)? && !*marked {
+                *marked = true;
+                queue.try_push(next).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn seal_stutter_proof(
@@ -451,27 +443,29 @@ fn seal_stutter_proof(
     spec_lts: &Lts<'_>,
     relation_size: u32,
     max_stutter_rank: u32,
-) -> ProofDigest {
+) -> Result<ProofDigest, StutterError> {
     let mut h = Hasher::new_derive_key(DOMAIN_STUTTER_PROOF);
-    hash_lts(&mut h, impl_lts);
-    hash_lts(&mut h, spec_lts);
+    hash_lts(&mut h, impl_lts)?;
+    hash_lts(&mut h, spec_lts)?;
     h.update(&relation_size.to_le_bytes());
     h.update(&max_stutter_rank.to_le_bytes());
-    ProofDigest(h.finalize())
+    Ok(ProofDigest(h.finalize()))
 }
 
-fn hash_lts(h: &mut Hasher, lts: &Lts<'_>) {
+fn hash_lts(h: &mut Hasher, lts: &Lts<'_>) -> Result<(), StutterError> {
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
     h.update(&lts.state_count.to_le_bytes());
-    h.update(&(u32::try_from(lts.initial.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    h.update(&(u64::try_from(lts.initial.len()).map_err(|_| overflow)?).to_le_bytes());
     for &s in lts.initial {
         h.update(&s.0.to_le_bytes());
     }
     for &l in lts.labels {
         h.update(&l.0.to_le_bytes());
     }
-    h.update(&(u32::try_from(lts.edges.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    h.update(&(u64::try_from(lts.edges.len()).map_err(|_| overflow)?).to_le_bytes());
     for &(u, v) in lts.edges {
         h.update(&u.0.to_le_bytes());
         h.update(&v.0.to_le_bytes());
     }
+    Ok(())
 }

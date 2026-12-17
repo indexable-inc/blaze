@@ -72,6 +72,28 @@ static void test_path(char out[BOOTSTRAP_PATH_CAP], const char *suffix) {
     TEST_CHECK(path_join2(out, BOOTSTRAP_PATH_CAP, test_root, suffix));
 }
 
+/* Exercise the production DDC table and argv construction without building
+ * a second compiler. Every row must independently produce a fresh C file. */
+static void test_ddc_targets(const char *mblaze) {
+    char out[BOOTSTRAP_PATH_CAP];
+    size_t i, libraries = 0u;
+    test_path(out, "ddc.c");
+    for (i = 0u; i < sizeof(DDC_TARGETS) / sizeof(DDC_TARGETS[0]); ++i) {
+        const DdcTarget *target = &DDC_TARGETS[i];
+        TEST_CHECK(target->path != NULL && target->path[0] != '\0');
+        if (target->kind == DDC_LIBRARY) {
+            char package[BOOTSTRAP_PATH_CAP];
+            TEST_CHECK(path_join2(package, sizeof(package), "crates", target->label));
+            TEST_CHECK(strcmp(target->path, package) == 0);
+            ++libraries;
+        }
+        TEST_CHECK(transpile_ddc_target(mblaze, target, "tools/mblaze", out));
+        TEST_CHECK(os_is_file(out));
+        TEST_CHECK(unlink(out) == 0);
+    }
+    TEST_CHECK(libraries == 6u);
+}
+
 static int test_run(const char *const *args) {
     int rc = -1;
     size_t len = 0u;
@@ -237,6 +259,7 @@ int main(int argc, char **argv) {
     TEST_CHECK(sha256_self_test(false));
     TEST_CHECK(mb_blake3_self_test());
     TEST_CHECK(sha256_file(argv[1], genesis, NULL));
+    test_ddc_targets(argv[1]);
     test_compile(cc, "tools/mblaze/bootstrap.c", driver, "-DTEST_STANDALONE");
     (void)puts("PASS [stage1-driver]: standalone strict C99 + ASan/UBSan compile");
     test_write_mock(mock);

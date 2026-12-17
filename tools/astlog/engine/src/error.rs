@@ -14,6 +14,8 @@ pub enum Error<S: core::error::Error + 'static> {
 
     TooDeep { line: usize, max: usize },
 
+    Limit { line: usize, resource: &'static str, cap: usize },
+
     Regex { line: usize, name: String, pattern: String, source: blaze_script::regex::Error },
 
     UnboundHeadVar { line: usize, var: String },
@@ -68,6 +70,9 @@ impl<S: core::error::Error + 'static> fmt::Display for Error<S> {
         match self {
             Self::Source { source } => fmt::Display::fmt(source, f),
             Self::Dsl { line, message } => write!(f, "rules:{line}: {message}"),
+            Self::Limit { line, resource, cap } => {
+                write!(f, "rules:{line}: {resource} limit exceeded (cap {cap})")
+            }
             Self::TooDeep { line, max } => write!(
                 f,
                 "rules:{line}: this `(` is nested past {max} lists, the deepest a rules file may nest"
@@ -167,7 +172,29 @@ impl<S: core::error::Error + 'static> core::error::Error for Error<S> {
             // Transparent: the source error displays as this one, so its own source is next.
             Self::Source { source } => source.source(),
             Self::Regex { source, .. } => Some(source),
-            _ => None,
+            Self::Dsl { .. }
+            | Self::TooDeep { .. }
+            | Self::Limit { .. }
+            | Self::UnboundHeadVar { .. }
+            | Self::UnboundBuiltinArg { .. }
+            | Self::UnboundSourceArg { .. }
+            | Self::BuiltinArity { .. }
+            | Self::BuiltinNotNode { .. }
+            | Self::BuiltinNotNumber { .. }
+            | Self::CaseNotIdentifier { .. }
+            | Self::UnknownRelation { .. }
+            | Self::ArityMismatch { .. }
+            | Self::ReplaceNotNode { .. }
+            | Self::TemplateVar { .. }
+            | Self::LintSeverity { .. }
+            | Self::LintVar { .. }
+            | Self::LintNoNode { .. }
+            | Self::UnsafeNegation { .. }
+            | Self::UnstratifiableProgram { .. }
+            | Self::TooManyRows { .. }
+            | Self::TooManySourceRows { .. }
+            | Self::TooManyBindings { .. }
+            | Self::Internal { .. } => None,
         }
     }
 }

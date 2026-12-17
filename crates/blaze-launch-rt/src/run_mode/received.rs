@@ -49,7 +49,7 @@ pub enum SentRefused {
     TotalChanged { total: u64, was: u64 },
     /// A part of this record while record `assembling` is not whole.
     Interleaved { assembling: RecordId },
-    /// Another message came while the record had `got` of its `total` bytes.
+    /// Another message or EOF arrived after only `got` of the record's `total` bytes.
     Partial { got: u64, total: u64 },
     /// The record is held already: the parent sends each record once a run.
     Again,
@@ -75,7 +75,7 @@ impl fmt::Display for SentRefused {
                 write!(f, "a part of it came while record {} is not whole (a record's parts come together)", Short(&assembling.0))
             }
             SentRefused::Partial { got, total } => {
-                write!(f, "another message came when {got} of its {total} bytes had (the record was cut short)")
+                write!(f, "the record was cut short after {got} of its {total} bytes")
             }
             SentRefused::Again => write!(f, "it was sent a second time (the parent sends a record once a run)"),
             SentRefused::HeldFull { total, held } => write!(
@@ -124,7 +124,7 @@ impl<'a> Received<'a> {
     pub(super) fn assembling(&self) -> Option<RunModeError> {
         self.open.as_ref().map(|open| RunModeError::Sent {
             record: open.record,
-            why: SentRefused::Partial { got: open.bytes.get().0.len() as u64, total: open.total },
+            why: SentRefused::Partial { got: crate::wide(open.bytes.get().0.len()), total: open.total },
         })
     }
 
@@ -147,34 +147,34 @@ impl<'a> Received<'a> {
                 return Err(refused(SentRefused::HeldFull { total, held: self.counted }));
             }
             let mut bytes = guard(cap::Vec::new(), self.alloc);
-            // `total <= BYTES_RECORD_MOST` (the decode), which a usize holds on the 64-bit
-            // hosts the launcher runs on.
+            let capacity = usize::try_from(total).map_err(|_| refused(SentRefused::NoRoom { total }))?;
             with alloc = self.alloc {
-                bytes.get_mut().0.try_reserve_exact(total as usize).map_err(|_| refused(SentRefused::NoRoom { total }))?;
+                bytes.get_mut().0.try_reserve_exact(capacity).map_err(|_| refused(SentRefused::NoRoom { total }))?;
             }
             self.counted += total;
             self.open = Some(Open { record, total, bytes });
         }
-        let Some(open) = self.open.as_mut() else { unreachable!("a record was opened just above") };
+        let open = self.open.as_mut().ok_or_else(|| refused(SentRefused::NotSent))?;
         if open.record != record {
             return Err(refused(SentRefused::Interleaved { assembling: open.record }));
         }
         if open.total != total {
             return Err(refused(SentRefused::TotalChanged { total, was: open.total }));
         }
-        let want = open.bytes.get().0.len() as u64;
+        let want = crate::wide(open.bytes.get().0.len());
         if at != want {
             return Err(refused(SentRefused::OutOfOrder { at, want }));
         }
         // Within the capacity reserved: `at + part.len() <= total`, so no reallocation.
         with alloc = self.alloc { open.bytes.get_mut().0.extend_from_slice(part); }
-        if let Some(whole) = self.open.take_if(|open| open.bytes.get().0.len() as u64 == open.total) {
+        if let Some(whole) = self.open.take_if(|open| crate::wide(open.bytes.get().0.len()) == open.total) {
             let got = blaze_blake3::hash(whole.bytes.get().0.as_slice());
             if got != record.0 {
                 return Err(refused(SentRefused::Digest { got }));
             }
-            let inserted = self.held.insert(record.0, whole.bytes);
-            debug_assert!(inserted, "a held record was refused at its first part");
+            if !self.held.insert(record.0, whole.bytes) {
+                return Err(refused(SentRefused::Again));
+            }
         }
         Ok(())
     }
@@ -187,12 +187,13 @@ impl<'a> Received<'a> {
     /// Record `record`'s bytes, read the one way this run reads: held, in a run whose records
     /// come inline (one never sent is `SentRefused::NotSent`); else from `source`, the store's
     /// files, into `scratch` (and from then on a `Bytes` is refused).
-    pub(super) fn bytes_of<'s>(&'s self, record: RecordId, source: &'s impl RecordSource, scratch: &'s mut std::vec::Vec<u8>) -> Result<&'s [u8], RunModeError> {
+    pub(super) fn bytes_of<'s>(&'s self, record: RecordId, source: &'s impl RecordSource, scratch: &'s mut Guarded<'_, cap::Vec<u8>>) -> Result<&'s [u8], RunModeError> {
         match self.inline() {
             true => self.held(record).ok_or(RunModeError::Sent { record, why: SentRefused::NotSent }),
             false => {
                 self.files.set(true);
-                source.read_into(record, scratch)
+                let (bytes, alloc) = scratch.get_mut();
+                with alloc = *alloc { source.read_into(record, bytes) }
             }
         }
     }

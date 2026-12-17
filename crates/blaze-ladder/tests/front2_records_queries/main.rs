@@ -62,3 +62,6 @@ mod front2_unsafety;
 mod front2_walk_cap;
 mod front2_walk_scratch;
 mod front2_witness_records;
+
+#[path = "../ladder_rungs/test_assert.rs"]
+mod test_assert;

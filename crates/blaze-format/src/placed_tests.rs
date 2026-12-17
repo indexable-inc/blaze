@@ -2,12 +2,11 @@
 
 use blaze_sim::Config;
 
-use blaze_own::Alloc;
-
-use crate::{Own, Placed, Record, SchemaHash, Slice, Writer, WriterOpts};
+use crate::test_writer::TestHeap;
+use crate::{Placed, Record, SchemaHash, Slice, Writer, WriterOpts};
 
 /// A writer on the test's heap (D170 C1: a test names its allocator too).
-type Out = Writer<Own<Alloc<'static>>>;
+type Out = Writer<TestHeap>;
 
 /// The copy `hir-ty`'s `consteval.rs`, `infer/persist.rs`, `lower/persist.rs`,
 /// `body_store/infer.rs`, `body_store/mir.rs` and `check_cache/part.rs` each had.
@@ -36,7 +35,7 @@ impl Reference {
 fn writer() -> Out {
     Writer::new(WriterOpts {
         schema: SchemaHash(blaze_ids::ContentId([0; 32])),
-        alloc: Own(blaze_own::testing::heap().alloc()),
+        alloc: TestHeap,
         capacity: None,
     })
 }
@@ -52,7 +51,7 @@ fn placed_is_the_copies_it_replaced() {
         theirs.push_slice(&before);
         let placed = Placed::push(&mut ours, &values);
         let reference = Reference::push(&mut theirs, &values);
-        assert_eq!(&ours.bytes, &theirs.bytes);
+        assert_eq!(ours.bytes.as_slice(), theirs.bytes.as_slice());
         assert_eq!((placed.at, placed.len), (reference.at, reference.len));
         let field_at = ours.next::<Slice<u32>>() + gap;
         assert_eq!(placed.slice::<u32>(field_at), reference.slice::<u32>(field_at));
@@ -70,7 +69,7 @@ fn push_each_writes_what_push_writes() {
         let a = Placed::push_each(&mut each, values.len(), values.iter().copied());
         let b = Placed::push(&mut whole, &values);
         assert_eq!(a, b);
-        assert_eq!(&each.bytes, &whole.bytes);
+        assert_eq!(each.bytes.as_slice(), whole.bytes.as_slice());
     });
 }
 

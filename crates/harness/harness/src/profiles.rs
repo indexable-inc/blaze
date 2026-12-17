@@ -1,10 +1,10 @@
 //! How each agent kind is launched: binary, locked-down default flags and environment.
 //! Defaults strip built-in tools, plugins, skills, other MCP servers and auto-update, so the
 //! only tool an agent has is the harness `ts` REPL. User args are appended after the defaults.
-use crate::err::{Result, bail, err};
+use crate::err::{Error, Result};
 use crate::json::{self, J};
 use crate::paths;
-use crate::proto::{self, H, List, Map, Value};
+use crate::proto::{self, H, Map, Value};
 use blaze_data::{ToValue, value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -125,12 +125,12 @@ pub fn launch(kind: &str, ctx: &Ctx) -> Result<Launch> {
         "codex" => codex(ctx, &Note::of(ctx)?)?,
         "cursor" => cursor(ctx, &Note::of(ctx)?)?,
         "shell" => Launch {
-            program: login_shell(),
+            program: login_shell()?,
             args: vec!["-l".into()],
             env: common_env(ctx),
             effort: None,
         },
-        other => bail!("unknown agent kind {other:?} (expected one of {KINDS:?})"),
+        other => return Err(Error::msg(format!("unknown agent kind {other:?} (expected one of {KINDS:?})"))),
     };
     // A codex chat already took the user's args into its app-server config (codex()).
     if !(ctx.chat && kind == "codex") {
@@ -156,10 +156,10 @@ fn claude_effort(user_args: &[String], a: H) -> (String, bool) {
         if let Some(v) = a.strip_prefix("--effort=") {
             return (v.to_owned(), false);
         }
-        if a == "--effort"
-            && let Some(v) = it.next()
-        {
-            return (v.clone(), false);
+        if a == "--effort" {
+            if let Some(v) = it.next() {
+                return (v.clone(), false);
+            }
         }
     }
     let user = std::env::var_os("HOME")
@@ -224,6 +224,15 @@ const CODEX_DISABLE: &[&str] = &[
     "sleep_tool", "tool_suggest", "view_image", "hooks", "goals", "shell_snapshot",
 ];
 
+/// Only absence permits starting a fresh configuration.
+fn read_config(path: &std::path::Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => return Err(Error::msg(format!("read {}: {e}", path.display()))),
+    }
+}
+
 fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // A private CODEX_HOME keeps the user's config.toml, AGENTS.md, MCP servers, skills and plugins out;
     // only auth is shared (symlinked).
@@ -237,7 +246,7 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
     let toml_str = |s: &str| json::quoted(s, ctx.a); // JSON strings are valid TOML basic strings
     // Pre-trust the session's directory so Codex doesn't stop on its folder-trust prompt.
     let config = home.join("config.toml");
-    let existing = std::fs::read_to_string(&config).unwrap_or_default();
+    let existing = read_config(&config)?.unwrap_or_default();
     let header = format!("[projects.{}]", toml_str(ctx.cwd));
     if !existing.contains(&header) {
         std::fs::write(&config, format!("{existing}\n{header}\ntrust_level = \"trusted\"\n"))?;
@@ -265,7 +274,7 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
         while let Some(a) = user.next() {
             match a.as_str() {
                 "-m" | "--model" => {
-                    let m = user.next().ok_or_else(|| err!("codex {a} needs a model name after it"))?;
+                    let m = user.next().ok_or_else(|| Error::msg(format!("codex {a} needs a model name after it")))?;
                     args.extend(["-c".to_owned(), format!("model={}", toml_str(m))]);
                 }
                 _ => args.push(a.clone()),
@@ -298,17 +307,18 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
 /// leaving only MCP tools. Returns None until Codex has fetched its catalog once.
 fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let path = home.join("models_cache.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else { return Ok(None) };
-    let mut doc = json::read(&raw, a).map_err(|e| err!("codex's model catalog {}: {e}", path.display()))?;
-    let Some(models) = doc.get_mut("models").and_then(Value::as_list_mut) else { return Ok(None) };
-    for m in models.iter_mut().filter_map(Value::as_map_mut) {
+    let Some(raw) = read_config(&path)? else { return Ok(None) };
+    let mut doc = json::read(&raw, a).map_err(|e| Error::msg(format!("codex's model catalog {}: {e}", path.display())))?;
+    let Some(models) = doc.get_mut("models") else { return Ok(None) };
+    let Value::List(entries) = models else { return Ok(None) };
+    for m in entries.iter_mut().filter_map(Value::as_map_mut) {
         m.insert(proto::text("tool_mode", a), "direct_model_only".to_value(a));
         m.remove("multi_agent_version");
         m.insert(proto::text("apply_patch_tool_type", a), Value::Null);
-        m.insert(proto::text("experimental_supported_tools", a), Value::List(List::new_in(a)));
+        m.insert(proto::text("experimental_supported_tools", a), value!(in a; []));
         m.insert(proto::text("supports_search_tool", a), Value::Bool(false));
     }
-    let models = Value::List(core::mem::replace(models, List::new_in(a)));
+    let models = core::mem::replace(models, Value::Null);
     let out = home.join("catalog.locked.json");
     std::fs::write(&out, json::line(&value!(in a; { "models": models }), a))?;
     Ok(Some(out))
@@ -354,15 +364,16 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // Pretty with sorted keys, byte for byte what serde_json's `to_vec_pretty` wrote, so an unchanged file is not
     // rewritten.
     let mcp = json::pretty(&value!(in a; { "mcpServers": { "harness": { "command": "bun", "args": mcp_args, "env": env } } }), a);
-    if std::fs::read(dot.join("mcp.json")).ok().as_deref() != Some(mcp.as_bytes()) {
+    if read_config(&dot.join("mcp.json"))?.as_deref() != Some(mcp.as_str()) {
         std::fs::write(dot.join("mcp.json"), mcp)?;
     }
 
     // Permissions: ts runs without prompts, every built-in that could still slip through is denied.
-    // The first launch inherits the user's model choice from their real config. A file that is no JSON is started
-    // afresh, as before (the private home's own copy, rewritten every launch).
+    // The first launch inherits the user's model choice from their real config.
     let cfg_path = dot.join("cli-config.json");
-    let mut cfg = std::fs::read(&cfg_path).ok().and_then(|b| json::read_bytes(&b, a).ok()).unwrap_or_else(|| {
+    let mut cfg = if let Some(raw) = read_config(&cfg_path)? {
+        json::read(&raw, a).map_err(|e| Error::msg(format!("read {}: {e}", cfg_path.display())))?
+    } else {
         let user = std::fs::read(real_home.join(".cursor/cli-config.json")).ok().and_then(|b| json::read_bytes(&b, a).ok());
         let mut c = Map::new_in(a);
         json::put(&mut c, "version", &1_u64, a);
@@ -372,9 +383,9 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
             }
         }
         Value::Map(c)
-    });
+    };
     let Some(m) = cfg.as_map_mut() else {
-        bail!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())
+        return Err(Error::msg(format!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())))
     };
     m.insert(
         proto::text("permissions", a),
@@ -448,11 +459,11 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
     let dir = dot.join("projects").join(slug);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("mcp-disabled.json");
-    // A file that is no list of names is started afresh, as before.
-    let mut have: Vec<String> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| blaze_json::from_slice_in::<Vec<String>, H>(&b, json::LIMITS, a).ok())
-        .unwrap_or_default();
+    let mut have = match read_config(&path)? {
+        Some(raw) => blaze_json::from_slice_in::<Vec<String>, H>(raw.as_bytes(), json::LIMITS, a)
+            .map_err(|e| Error::msg(format!("read {}: {e}", path.display())))?,
+        None => Vec::new(),
+    };
     for n in names {
         if !have.contains(&n) {
             have.push(n);
@@ -468,12 +479,47 @@ fn which(bin: &str) -> Option<String> {
 
 /// The user's login shell from the account database (what Terminal/Ghostty start), not `$SHELL`, which is whatever
 /// shell happened to launch the daemon.
-fn login_shell() -> String {
-    // SAFETY: getpwuid returns a pointer into static storage or null; we copy the string out at once.
-    let from_db = unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        (!pw.is_null() && !(*pw).pw_shell.is_null())
-            .then(|| std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned())
-    };
-    from_db.filter(|s| !s.is_empty()).or_else(|| std::env::var("SHELL").ok()).unwrap_or_else(|| "/bin/zsh".into())
+fn login_shell() -> Result<String> {
+    // Concurrent launches must not borrow the same static passwd record.
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut record = core::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = core::ptr::null_mut();
+        // SAFETY: getuid has no preconditions. The aligned passwd slot, result
+        // pointer and buf.len() writable bytes are disjoint and live throughout
+        // getpwuid_r. It retains none of them. Only the success path reads record.
+        let status = unsafe {
+            libc::getpwuid_r(libc::getuid(), record.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result)
+        };
+        if status == libc::EINTR {
+            continue;
+        } else if status == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+        } else if status != 0 {
+            return Err(Error::msg(format!("look up login shell: {}", std::io::Error::from_raw_os_error(status))));
+        } else {
+            if result.is_null() {
+                break;
+            }
+            if result != record.as_mut_ptr() {
+                return Err(Error::msg("login shell lookup returned an unexpected passwd record"));
+            }
+            // SAFETY: getpwuid_r returned success and identified this exact
+            // record as initialized. Copy only pw_shell. Never dereference it,
+            // instead bound the NUL search to the still-live scratch buffer.
+            let shell = unsafe { (*record.as_ptr()).pw_shell };
+            if shell.is_null() {
+                break;
+            }
+            let bytes = buf.iter().position(|byte| core::ptr::eq(byte, shell.cast::<u8>()))
+                .and_then(|offset| buf.get(offset..))
+                .ok_or_else(|| Error::msg("login shell outside passwd buffer"))?;
+            let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;
+            if name.to_bytes().is_empty() {
+                break;
+            }
+            return Ok(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
 }

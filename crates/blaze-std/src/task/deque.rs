@@ -6,7 +6,7 @@
 //!
 //! - **push** (owner): the slot at `bottom` is written (`Relaxed`), then `bottom + 1` stored
 //!   with `Release`. A thief that loads that `bottom` with `Acquire` sees the slot's write.
-//! - **pop** (owner): `bottom - 1` is stored (`Relaxed`), then a `SeqCst` fence, then `top` is
+//! - **pop** (owner): `bottom - 1` is stored (`Release`), then a `SeqCst` fence, then `top` is
 //!   loaded. The fence and the thief's own fence between its loads of `top` and `bottom` order
 //!   the owner's claim on the last slot against every thief's (a Dekker pair): the owner sees a
 //!   thief's advance of `top`, or the thief sees the lowered `bottom`. With more than one task
@@ -87,10 +87,10 @@ impl<H> Deque<H> {
         let b = self.bottom.0.load(Ordering::Relaxed);
         // A stale `top` is lower than the true one, so the ring looks fuller, never emptier.
         let t = self.top.0.load(Ordering::Acquire);
-        if b.wrapping_sub(t) >= DEQUE as isize {
+        if b.wrapping_sub(t) >= isize::from_ne_bytes(DEQUE.to_ne_bytes()) {
             return Err(job);
         }
-        self.slots[(b as usize) & MASK].store(job.as_ptr(), Ordering::Relaxed);
+        self.slots[usize::from_ne_bytes(b.to_ne_bytes()) & MASK].store(job.as_ptr(), Ordering::Relaxed);
         self.bottom.0.store(b.wrapping_add(1), Ordering::Release);
         Ok(())
     }
@@ -98,7 +98,9 @@ impl<H> Deque<H> {
     /// The owner's pop of its newest task.
     pub(crate) fn pop(&self) -> Option<NonNull<H>> {
         let b = self.bottom.0.load(Ordering::Relaxed).wrapping_sub(1);
-        self.bottom.0.store(b, Ordering::Relaxed);
+        // A thief may acquire this lower bound while older tasks remain. A plain store
+        // breaks the push's release sequence, so publish those slots again here.
+        self.bottom.0.store(b, Ordering::Release);
         fence(Ordering::SeqCst);
         let t = self.top.0.load(Ordering::Relaxed);
         if t > b {
@@ -106,7 +108,7 @@ impl<H> Deque<H> {
             self.bottom.0.store(b.wrapping_add(1), Ordering::Relaxed);
             return None;
         }
-        let job = self.slots[(b as usize) & MASK].load(Ordering::Relaxed);
+        let job = self.slots[usize::from_ne_bytes(b.to_ne_bytes()) & MASK].load(Ordering::Relaxed);
         if t < b {
             return NonNull::new(job);
         }
@@ -124,7 +126,7 @@ impl<H> Deque<H> {
         if t >= b {
             return Steal::Empty;
         }
-        let job = self.slots[(t as usize) & MASK].load(Ordering::Relaxed);
+        let job = self.slots[usize::from_ne_bytes(t.to_ne_bytes()) & MASK].load(Ordering::Relaxed);
         let claimed = match self.plant {
             DequePlant::StealSkipsRecheck => {
                 self.top.0.store(t.wrapping_add(1), Ordering::SeqCst);

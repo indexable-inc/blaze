@@ -2,10 +2,10 @@
 //! "Tests"): one line per declaration, directive or goal, read into a syntax tree that
 //! [`super::world`] lowers into the world's portable tables or the case's arena.
 
-use std::string::{String, ToString};
-use std::vec::Vec;
-use std::boxed::Box;
-use std::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::boxed::Box;
+use alloc::format;
 
 use crate::term::{FloatTy, IntTy, Mutbl, TypingMode, UintTy};
 
@@ -87,7 +87,7 @@ pub fn lex(line: u32, s: &str) -> Parsed<Vec<Tok>> {
                 continue 'outer;
             }
         }
-        return Err(CaseError { line, what: format!("unexpected character {:?}", c as char) });
+        return Err(CaseError { line, what: format!("unexpected character {:?}", char::from(c)) });
     }
     Ok(out)
 }
@@ -289,7 +289,10 @@ pub struct FileA {
 pub fn parse_file(text: &str) -> Parsed<FileA> {
     let mut file = FileA::default();
     for (n, raw) in text.lines().enumerate() {
-        let line = n as u32 + 1;
+        let line = u32::try_from(n + 1).map_err(|cause| CaseError {
+            line: u32::MAX,
+            what: format!("line number exceeds u32: {cause}"),
+        })?;
         let s = strip_comment(raw).trim();
         if s.is_empty() {
             continue;
@@ -303,13 +306,13 @@ pub fn parse_file(text: &str) -> Parsed<FileA> {
         let mut p = P { t: &toks, i: 0, line };
         let first = match &toks[0] {
             Tok::Ident(w) => w.as_str(),
-            _ => "",
+            Tok::Num(_) | Tok::P(_) => "",
         };
         match first {
             "case" => {
                 p.i = 1;
                 let name = p.ident()?;
-                p.expect("=")?;
+                p.require_token("=")?;
                 let rule = s.split_once('=').map(|(_, r)| r.trim().to_string()).unwrap_or_default();
                 file.cases.push(CaseA { name, rule, line, ..CaseA::default() });
             }
@@ -343,23 +346,23 @@ pub fn parse_file(text: &str) -> Parsed<FileA> {
                     }
                     "goal" => {
                         let pred = p.pred()?;
-                        p.expect("=>")?;
+                        p.require_token("=>")?;
                         let expect = p.expect_()?;
                         case.goals.push(GoalA { line, check: CheckA::Goal(pred), expect });
                     }
                     "overlap" => {
-                        p.expect("@")?;
+                        p.require_token("@")?;
                         let a = p.ident()?;
-                        p.expect("@")?;
+                        p.require_token("@")?;
                         let b = p.ident()?;
-                        p.expect("=>")?;
+                        p.require_token("=>")?;
                         let expect = p.expect_()?;
                         case.goals.push(GoalA { line, check: CheckA::Overlap(a, b), expect });
                     }
                     _ => {
-                        p.expect("@")?;
+                        p.require_token("@")?;
                         let a = p.ident()?;
-                        p.expect("=>")?;
+                        p.require_token("=>")?;
                         let expect = p.expect_()?;
                         case.goals.push(GoalA { line, check: CheckA::Orphan(a), expect });
                     }
@@ -432,7 +435,7 @@ impl P<'_> {
         }
     }
 
-    fn expect(&mut self, p: &str) -> Parsed<()> {
+    fn require_token(&mut self, p: &str) -> Parsed<()> {
         if self.eat(p) { Ok(()) } else { Err(self.err(&format!("expected `{p}`"))) }
     }
 
@@ -443,7 +446,7 @@ impl P<'_> {
                 self.i += 1;
                 Ok(w)
             }
-            _ => Err(self.err("expected a name")),
+            None | Some(Tok::Num(_) | Tok::P(_)) => Err(self.err("expected a name")),
         }
     }
 
@@ -454,7 +457,7 @@ impl P<'_> {
                 self.i += 1;
                 Ok(n)
             }
-            _ => Err(self.err("expected a number")),
+            None | Some(Tok::Ident(_) | Tok::P(_)) => Err(self.err("expected a number")),
         }
     }
 
@@ -465,7 +468,7 @@ impl P<'_> {
                 let mut binds = Vec::new();
                 while self.eat("?") {
                     let name = self.var_name()?;
-                    self.expect("=")?;
+                    self.require_token("=")?;
                     let t = self.ty()?;
                     binds.push((name, t));
                     if !self.eat(",") {
@@ -485,10 +488,12 @@ impl P<'_> {
             "not_local" => Expect::NotLocal,
             "coherent_not_scopable" => Expect::CoherentNotScopable,
             "uncovered" => {
-                self.expect("(")?;
+                self.require_token("(")?;
                 let n = self.num()?;
-                self.expect(")")?;
-                Expect::Uncovered(n as u32)
+                self.require_token(")")?;
+                Expect::Uncovered(u32::try_from(n).map_err(|cause| {
+                    self.err(&format!("uncovered parameter index {n} exceeds u32: {cause}"))
+                })?)
             }
             _ => return Err(self.err("unknown expectation")),
         })
@@ -507,7 +512,7 @@ impl P<'_> {
                 self.i += 1;
                 Ok(s)
             }
-            _ => Err(self.err("expected a variable")),
+            None | Some(Tok::P(_)) => Err(self.err("expected a variable")),
         }
     }
 
@@ -536,7 +541,7 @@ impl P<'_> {
                                     break;
                                 }
                             }
-                            self.expect(")")?;
+                            self.require_token(")")?;
                         } else {
                             a.no_auto.push(String::from("all"));
                         }
@@ -546,14 +551,14 @@ impl P<'_> {
                     "scoped_impl" => a.scoped_impl = true,
                     "lang" => {
                         self.i += 1;
-                        self.expect("(")?;
+                        self.require_token("(")?;
                         a.lang = Some(self.ident()?);
-                        self.expect(")")?;
+                        self.require_token(")")?;
                         continue;
                     }
                     _ => return Ok(a),
                 },
-                _ => return Ok(a),
+                None | Some(Tok::Num(_) | Tok::P(_)) => return Ok(a),
             }
             self.i += 1;
         }
@@ -569,7 +574,7 @@ impl P<'_> {
             let bounds = if self.eat(":") { self.bounds()? } else { Vec::new() };
             out.push(ParamA { name, bounds });
             if !self.eat(",") {
-                self.expect(">")?;
+                self.require_token(">")?;
                 break;
             }
         }
@@ -597,9 +602,9 @@ impl P<'_> {
                 if self.eat("{") {
                     while !self.eat("}") {
                         let lang = if self.eat_word("lang") {
-                            self.expect("(")?;
+                            self.require_token("(")?;
                             let l = self.ident()?;
-                            self.expect(")")?;
+                            self.require_token(")")?;
                             Some(l)
                         } else {
                             None
@@ -623,7 +628,7 @@ impl P<'_> {
                             }
                         }
                         let default = if self.eat("=") { Some(self.ty()?) } else { None };
-                        self.expect(";")?;
+                        self.require_token(";")?;
                         items.push(TraitItemA { lang, is_const, name, params, bounds, ty, default });
                     }
                 }
@@ -635,7 +640,7 @@ impl P<'_> {
                 let params = self.generics()?;
                 let mut variants = Vec::new();
                 if is_enum {
-                    self.expect("{")?;
+                    self.require_token("{")?;
                     let mut cur = Vec::new();
                     loop {
                         if self.eat("}") {
@@ -655,7 +660,7 @@ impl P<'_> {
                         while !self.eat(")") {
                             fields.push(self.ty()?);
                             if !self.eat(",") {
-                                self.expect(")")?;
+                                self.require_token(")")?;
                                 break;
                             }
                         }
@@ -700,12 +705,12 @@ impl P<'_> {
                         let name = self.ident()?;
                         let params = self.generics()?;
                         if is_const {
-                            self.expect(":")?;
+                            self.require_token(":")?;
                             self.ty()?;
                         }
-                        self.expect("=")?;
+                        self.require_token("=")?;
                         let value = self.ty()?;
-                        self.expect(";")?;
+                        self.require_token(";")?;
                         items.push(ImplItemA { is_default, is_const, name, params, value });
                     }
                 }
@@ -714,12 +719,12 @@ impl P<'_> {
             "fn" => {
                 let name = self.ident()?;
                 let params = self.generics()?;
-                self.expect("(")?;
+                self.require_token("(")?;
                 let mut inputs = Vec::new();
                 while !self.eat(")") {
                     inputs.push(self.ty()?);
                     if !self.eat(",") {
-                        self.expect(")")?;
+                        self.require_token(")")?;
                         break;
                     }
                 }
@@ -729,7 +734,7 @@ impl P<'_> {
             "opaque" => {
                 let name = self.ident()?;
                 let params = self.generics()?;
-                self.expect(":")?;
+                self.require_token(":")?;
                 let bounds = self.bounds()?;
                 let hidden = if self.eat("=") { Some(self.ty()?) } else { None };
                 Ok(DeclA::Opaque { name, params, bounds, hidden })
@@ -787,17 +792,17 @@ impl P<'_> {
             let constraint = named && matches!(self.peek_at(1), Some(Tok::P(":")));
             if binding {
                 let n = self.ident()?;
-                self.expect("=")?;
+                self.require_token("=")?;
                 assoc.push((n, self.ty()?));
             } else if constraint {
                 let n = self.ident()?;
-                self.expect(":")?;
+                self.require_token(":")?;
                 assoc_bounds.push((n, self.bounds()?));
             } else {
                 args.push(self.ty()?);
             }
             if !self.eat(",") {
-                self.expect(">")?;
+                self.require_token(">")?;
                 break;
             }
         }
@@ -871,7 +876,7 @@ impl P<'_> {
                 continue;
             } else if self.eat("{") {
                 let n = self.num()?;
-                self.expect("}")?;
+                self.require_token("}")?;
                 TyA::Const(n)
             } else if self.eat("?") {
                 TyA::Var(self.var_name()?)
@@ -940,7 +945,7 @@ impl P<'_> {
                         }
                     }
                     "closure" => {
-                        self.expect("#")?;
+                        self.require_token("#")?;
                         let n = self.num()?;
                         let a = self.ty_args()?;
                         let [k, s, u]: [TyA; 3] = a.try_into().map_err(|args: Vec<TyA>| {
@@ -949,7 +954,7 @@ impl P<'_> {
                         TyA::Closure(n, Box::new(k), Box::new(s), Box::new(u))
                     }
                     "opaque" => {
-                        self.expect("#")?;
+                        self.require_token("#")?;
                         let n = self.ident()?;
                         let a = self.ty_args()?;
                         TyA::Opaque(n, a, false)
@@ -982,10 +987,10 @@ impl P<'_> {
                     Frame::Ref(lt, m) => val = TyA::Ref(lt, Box::new(val), m),
                     Frame::Ptr(m) => val = TyA::Ptr(Box::new(val), m),
                     Frame::Rigid => {
-                        val = match val {
-                            TyA::Opaque(n, a, _) => TyA::Opaque(n, a, true),
-                            _ => return Err(self.err("`rigid` takes an alias")),
+                        let TyA::Opaque(n, a, _) = val else {
+                            return Err(self.err("`rigid` takes an alias"));
                         };
+                        val = TyA::Opaque(n, a, true);
                     }
                     Frame::Tuple { start } => {
                         buf.push(val);
@@ -995,7 +1000,7 @@ impl P<'_> {
                             continue 'parse;
                         }
                         if !trailing {
-                            self.expect(")")?;
+                            self.require_token(")")?;
                         }
                         let mut items = buf.split_off(start);
                         val = if items.len() == 1 && !trailing { items.remove(0) } else { TyA::Tuple(items) };
@@ -1004,15 +1009,15 @@ impl P<'_> {
                         if self.eat(";") {
                             let n = if self.eat("{") {
                                 let n = self.num()?;
-                                self.expect("}")?;
+                                self.require_token("}")?;
                                 n
                             } else {
                                 self.num()?
                             };
-                            self.expect("]")?;
+                            self.require_token("]")?;
                             val = TyA::Array(Box::new(val), Box::new(TyA::Const(n)));
                         } else {
-                            self.expect("]")?;
+                            self.require_token("]")?;
                             val = TyA::Slice(Box::new(val));
                         }
                     }
@@ -1024,7 +1029,7 @@ impl P<'_> {
                             continue 'parse;
                         }
                         if !comma {
-                            self.expect(")")?;
+                            self.require_token(")")?;
                         }
                         if self.eat("->") {
                             push_frame(&mut stack, &mut sp, Frame::FnPtrOut { start }).map_err(|()| self.err("type nesting depth exceeded"))?;
@@ -1051,8 +1056,8 @@ impl P<'_> {
         }
         let trait_ = self.ident()?;
         let args = self.ty_args()?;
-        self.expect(">")?;
-        self.expect("::")?;
+        self.require_token(">")?;
+        self.require_token("::")?;
         let name = self.ident()?;
         let own = self.ty_args()?;
         Ok(TyA::Proj { self_ty: Box::new(self_ty), trait_, args, name, own, rigid })
@@ -1065,12 +1070,12 @@ impl P<'_> {
             let Some(slot) = binders.get_mut(nb) else {
                 return Err(self.err("nested `for<..>` binder depth exceeded"));
             };
-            self.expect("<")?;
+            self.require_token("<")?;
             let mut names = Vec::new();
             while !self.eat(">") {
                 names.push(self.ident()?);
                 if !self.eat(",") {
-                    self.expect(">")?;
+                    self.require_token(">")?;
                     break;
                 }
             }
@@ -1080,16 +1085,16 @@ impl P<'_> {
         let mut p = if self.is_word("wf") && matches!(self.peek_at(1), Some(Tok::P("("))) {
             self.i += 2;
             let t = self.ty()?;
-            self.expect(")")?;
+            self.require_token(")")?;
             PredA::Wf(t)
         } else if self.eat_word("const") {
             let name = self.ident()?;
-            self.expect("(")?;
+            self.require_token("(")?;
             let mut args = Vec::new();
             while !self.eat(")") {
                 args.push(self.ty()?);
                 if !self.eat(",") {
-                    self.expect(")")?;
+                    self.require_token(")")?;
                     break;
                 }
             }
@@ -1097,8 +1102,8 @@ impl P<'_> {
         } else if self.is_word("normalizes") && matches!(self.peek_at(1), Some(Tok::P("("))) {
             self.i += 2;
             let a = self.ty()?;
-            self.expect(")")?;
-            self.expect("==")?;
+            self.require_token(")")?;
+            self.require_token("==")?;
             PredA::Normalizes(a, self.ty()?)
         } else {
             let a = self.ty()?;
@@ -1107,7 +1112,7 @@ impl P<'_> {
             } else if self.eat("<:") {
                 PredA::Sub(a, self.ty()?)
             } else {
-                self.expect(":")?;
+                self.require_token(":")?;
                 PredA::Bound(a, self.bound()?)
             }
         };

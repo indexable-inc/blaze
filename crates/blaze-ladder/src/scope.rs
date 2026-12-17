@@ -160,6 +160,7 @@ impl Front2Refusal {
             Front2Refusal::Asked { error, .. } | Front2Refusal::Check(error) => error.scope(),
             Front2Refusal::Front(_)
             | Front2Refusal::MissingModule { .. }
+            | Front2Refusal::ItemMacro { .. }
             | Front2Refusal::AmbiguousModule { .. }
             | Front2Refusal::Capped { .. }
             | Front2Refusal::Unlisted { .. }
@@ -349,23 +350,23 @@ mod tests {
         };
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut work = Vec::new();
-        for entry in std::fs::read_dir(&crates).expect("the crates folder is readable") {
-            let src = entry.expect("a directory entry").path().join("src");
+        for entry in crate::must_ok(std::fs::read_dir(&crates), "the crates folder is readable") {
+            let src = crate::must_ok(entry, "a directory entry").path().join("src");
             if src.is_dir() {
                 work.push(src);
             }
         }
         let (mut files, mut found) = (0usize, Vec::new());
         while let Some(dir) = work.pop() {
-            for entry in std::fs::read_dir(&dir).expect("a source folder is readable") {
-                let path = entry.expect("a directory entry").path();
+            for entry in crate::must_ok(std::fs::read_dir(&dir), "a source folder is readable") {
+                let path = crate::must_ok(entry, "a directory entry").path();
                 if path.is_dir() {
                     work.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && let Ok(text) = std::fs::read_to_string(&path)
-                {
-                    files += 1;
-                    hits(&path.display().to_string(), &text, &mut found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        files += 1;
+                        hits(&path.display().to_string(), &text, &mut found);
+                    }
                 }
             }
         }

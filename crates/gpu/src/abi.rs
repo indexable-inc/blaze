@@ -2,6 +2,8 @@
 //! [`blaze_silicon::abi`] (Rule 30: one-concept-one-home) so `gpu::abi::UnifiedCmdBuf` executes
 //! directly on live Apple Silicon Metal hardware via [`blaze_silicon::abi_driver`].
 
+#![forbid(unsafe_code)]
+
 pub use blaze_silicon::abi::{
     BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat,
     DepthStencilState, DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc,
@@ -24,7 +26,7 @@ mod tests {
     use core::mem::{align_of, size_of};
 
     #[test]
-    fn frame_alloc_alignment_gpu_addr_and_oom() {
+    fn frame_alloc_alignment_gpu_addr_and_oom() -> Result<(), FrameAllocError> {
         assert_eq!(size_of::<GpuAddr>(), 8);
         assert_eq!(size_of::<RootPtr<'_, Vec4>>(), 8);
 
@@ -33,13 +35,13 @@ mod tests {
         let mut alloc = GpuFrameAlloc::new(&mut backing, base);
 
         let scalar: u32 = 0x1122_3344;
-        let p0 = alloc.alloc(&scalar).expect("first 4-byte allocation succeeds");
+        let p0 = alloc.alloc(&scalar)?;
         assert_eq!(p0.addr(), GpuAddr(0x0001_0000_0000));
         assert!(p0.addr().is_aligned(16));
         assert_eq!(alloc.used(), 4);
 
         let v = vec4(1.0, 2.0, 3.0, 4.0);
-        let p1 = alloc.alloc(&v).expect("second 16-byte aligned allocation succeeds");
+        let p1 = alloc.alloc(&v)?;
         assert_eq!(p1.addr(), GpuAddr(0x0001_0000_0010));
         assert!(p1.addr().is_aligned(16));
         assert_eq!(alloc.used(), 32);
@@ -49,9 +51,7 @@ mod tests {
         assert_eq!(&alloc.written_bytes()[16..32], v.as_bytes());
 
         let arr: [u32; 4] = [1, 2, 3, 4];
-        let p2 = alloc
-            .alloc_aligned::<[u32; 4]>(16, arr.as_bytes())
-            .expect("exact-fit 16-byte allocation succeeds");
+        let p2 = alloc.alloc_aligned::<[u32; 4]>(16, arr.as_bytes())?;
         assert_eq!(p2.addr(), GpuAddr(0x0001_0000_0020));
         assert_eq!(alloc.remaining(), 0);
 
@@ -74,7 +74,7 @@ mod tests {
             Err(FrameAllocError::SizeMismatch { expected: 16, actual: 4 })
         );
 
-        let p_aligned = alloc2.alloc(&v).expect("aligns against base_gpu_addr");
+        let p_aligned = alloc2.alloc(&v)?;
         assert_eq!(p_aligned.addr(), GpuAddr(0x1000_0010));
         assert!(p_aligned.addr().is_aligned(16));
         assert_eq!(alloc2.used(), 12 + 16);
@@ -82,10 +82,11 @@ mod tests {
         let mut overflow_buf = [0u8; 32];
         let mut alloc3 = GpuFrameAlloc::new(&mut overflow_buf, GpuAddr::new(u64::MAX - 4));
         assert_eq!(alloc3.alloc(&v), Err(FrameAllocError::AddressOverflow));
+        Ok(())
     }
 
     #[test]
-    fn descriptor_heap_uniform_256bit_stride_and_material_indexing() {
+    fn descriptor_heap_uniform_256bit_stride_and_material_indexing() -> Result<(), HeapOutOfBounds> {
         assert_eq!(size_of::<TexId>(), 4);
         assert_eq!(size_of::<TexDesc256>(), 32);
         assert_eq!(align_of::<TexDesc256>(), 32);
@@ -107,9 +108,9 @@ mod tests {
         let normal_desc = TexDesc256::new([0x22u8; 32]);
         let rough_desc = TexDesc256::new([0x33u8; 32]);
 
-        heap.write(albedo_id, albedo_desc).expect("albedo write succeeds");
-        heap.write(normal_id, normal_desc).expect("normal write succeeds");
-        heap.write(rough_metal_id, rough_desc).expect("roughness write succeeds");
+        heap.write(albedo_id, albedo_desc)?;
+        heap.write(normal_id, normal_desc)?;
+        heap.write(rough_metal_id, rough_desc)?;
 
         assert_eq!(heap.read(albedo_id), Some(&albedo_desc));
         assert_eq!(heap.read(normal_id), Some(&normal_desc));
@@ -124,6 +125,7 @@ mod tests {
         assert_eq!(heap.write(oob, albedo_desc), Err(HeapOutOfBounds { id: oob, capacity: 16 }));
         assert_eq!(heap.read(oob), None);
         assert_eq!(heap.gpu_addr_of(oob), None);
+        Ok(())
     }
 
     #[test]
@@ -175,7 +177,7 @@ mod tests {
                 hazards: HazardFlags::COLOR_CACHE,
             })
         );
-        assert!(!b_color.expect("color barrier present").after.contains(StageFlags::VERTEX));
+        assert!(b_color.is_some_and(|barrier| !barrier.after.contains(StageFlags::VERTEX)));
 
         tracker.record_write(StageFlags::DEPTH_OUT, StageWriteKind::DepthTarget);
         let b_depth = tracker.synthesize_barrier(StageFlags::FRAGMENT, StageReadKind::DepthTarget);
@@ -295,22 +297,18 @@ mod tests {
     }
 
     #[test]
-    fn unified_cmd_buf_bounded_spawn_wave_and_validation() {
+    fn unified_cmd_buf_bounded_spawn_wave_and_validation() -> Result<(), FrameAllocError> {
         let mut frame_mem = [0u8; 128];
         let mut alloc = GpuFrameAlloc::new(&mut frame_mem, GpuAddr::new(0x0004_0000_0000));
         let mut cmd: UnifiedCmdBuf<'_, 8> = UnifiedCmdBuf::for_frame(&alloc);
 
         let kernel = PipelineKey::for_compute(0xABCD_1234);
-        let root = alloc.alloc(&vec4(1.0, 0.0, 0.0, 1.0)).expect("root alloc succeeds");
+        let root = alloc.alloc(&vec4(1.0, 0.0, 0.0, 1.0))?;
 
-        let b2 = cmd.spawn_wave(kernel, root, 3).expect("spawn at budget 3 succeeds");
-        assert_eq!(b2, 2);
-        let b1 = cmd.spawn_wave(kernel, root, b2).expect("spawn at budget 2 succeeds");
-        assert_eq!(b1, 1);
-        let b0 = cmd.spawn_wave(kernel, root, b1).expect("spawn at budget 1 succeeds");
-        assert_eq!(b0, 0);
-
-        assert_eq!(cmd.spawn_wave(kernel, root, b0), Err(CmdError::WaveBudgetExhausted));
+        for budget in (1..=3).rev() {
+            assert_eq!(cmd.spawn_wave(kernel, root, budget), Ok(budget - 1));
+        }
+        assert_eq!(cmd.spawn_wave(kernel, root, 0), Err(CmdError::WaveBudgetExhausted));
         assert_eq!(cmd.len(), 3);
         assert_eq!(
             cmd.commands(),
@@ -336,15 +334,16 @@ mod tests {
         );
 
         let mut tiny: UnifiedCmdBuf<'_, 1> = UnifiedCmdBuf::for_frame(&alloc);
-        tiny.dispatch(kernel, root, [4, 1, 1]).expect("first cmd fits");
+        assert_eq!(tiny.dispatch(kernel, root, [4, 1, 1]), Ok(()));
         assert_eq!(
             tiny.dispatch(kernel, root, [4, 1, 1]),
             Err(CmdError::BufferFull { capacity: 1 })
         );
+        Ok(())
     }
 
     #[test]
-    fn unified_cmd_buf_end_to_end_gpu_driven_frame() {
+    fn unified_cmd_buf_end_to_end_gpu_driven_frame() -> Result<(), FrameAllocError> {
         let mut frame_mem = [0u8; 256];
         let mut alloc = GpuFrameAlloc::new(&mut frame_mem, GpuAddr::new(0x0008_0000_0000));
         let mut cmd: UnifiedCmdBuf<'_, 16> = UnifiedCmdBuf::for_frame(&alloc);
@@ -357,38 +356,32 @@ mod tests {
         let counter_addr = GpuAddr::new(0x0009_0000_0000);
         let indirect_addr = GpuAddr::new(0x0009_0000_0100);
 
-        let cull_root = alloc.alloc(&vec4(1024.0, 0.0, 0.0, 0.0)).expect("cull root alloc");
-        let draw_root = alloc.alloc(&vec4(0.0, 1.0, 0.0, 1.0)).expect("draw root alloc");
+        let cull_root = alloc.alloc(&vec4(1024.0, 0.0, 0.0, 0.0))?;
+        let draw_root = alloc.alloc(&vec4(0.0, 1.0, 0.0, 1.0))?;
 
-        cmd.dispatch(cull_pso, cull_root, [16, 1, 1]).expect("dispatch cull");
+        assert_eq!(cmd.dispatch(cull_pso, cull_root, [16, 1, 1]), Ok(()));
         cmd.hazards_mut().record_write(StageFlags::COMPUTE, StageWriteKind::IndirectArgs);
         cmd.hazards_mut().record_write(StageFlags::COMPUTE, StageWriteKind::DescriptorHeap);
-        cmd.signal_after(StageFlags::COMPUTE, counter_addr, 42).expect("signal timeline");
+        assert_eq!(cmd.signal_after(StageFlags::COMPUTE, counter_addr, 42), Ok(()));
 
-        let b_ind = cmd
-            .auto_barrier(StageFlags::VERTEX, StageReadKind::IndirectArgs)
-            .expect("auto indirect barrier");
         assert_eq!(
-            b_ind,
-            Some(BarrierCmd::new(
+            cmd.auto_barrier(StageFlags::VERTEX, StageReadKind::IndirectArgs),
+            Ok(Some(BarrierCmd::new(
                 StageFlags::COMPUTE,
                 StageFlags::VERTEX,
                 HazardFlags::INDIRECT_ARG
-            ))
+            )))
         );
-        let b_desc = cmd
-            .auto_barrier(StageFlags::FRAGMENT, StageReadKind::DescriptorHeap)
-            .expect("auto descriptor barrier");
         assert_eq!(
-            b_desc,
-            Some(BarrierCmd::new(
+            cmd.auto_barrier(StageFlags::FRAGMENT, StageReadKind::DescriptorHeap),
+            Ok(Some(BarrierCmd::new(
                 StageFlags::COMPUTE,
                 StageFlags::FRAGMENT,
                 HazardFlags::DESCRIPTOR
-            ))
+            )))
         );
 
-        cmd.wait_before(StageFlags::VERTEX, counter_addr, 42).expect("wait timeline");
+        assert_eq!(cmd.wait_before(StageFlags::VERTEX, counter_addr, 42), Ok(()));
         let mirrored_state = DynamicDrawState {
             cull_mode: CullMode::Back,
             front_face_ccw: false,
@@ -396,11 +389,11 @@ mod tests {
             scissor: ScissorRect::new(1280, 720),
             stencil_ref: 1,
         };
-        cmd.set_dynamic_state(mirrored_state).expect("set dynamic state");
-        cmd.set_depth_stencil(DepthStencilState::REVERSE_Z).expect("set depth stencil");
-        cmd.set_blend_state(BlendState::OPAQUE).expect("set blend state");
-        cmd.draw_indirect(mesh_pso, draw_root, indirect_addr).expect("draw indirect");
-        cmd.kick_meshlets(mesh_pso, draw_root, 256, 126).expect("kick meshlets");
+        assert_eq!(cmd.set_dynamic_state(mirrored_state), Ok(()));
+        assert_eq!(cmd.set_depth_stencil(DepthStencilState::REVERSE_Z), Ok(()));
+        assert_eq!(cmd.set_blend_state(BlendState::OPAQUE), Ok(()));
+        assert_eq!(cmd.draw_indirect(mesh_pso, draw_root, indirect_addr), Ok(()));
+        assert_eq!(cmd.kick_meshlets(mesh_pso, draw_root, 256, 126), Ok(()));
 
         assert_eq!(cmd.len(), 10);
         assert_eq!(
@@ -428,5 +421,6 @@ mod tests {
                 max_prims: 126,
             }
         );
+        Ok(())
     }
 }

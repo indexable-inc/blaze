@@ -1,7 +1,7 @@
 //! The traits nodes share, on views; implemented in `generated/nodes.rs`.
 
 use crate::{
-    SyntaxKind, T, match_ast,
+    SyntaxKind,
     view::{self as ast, AstChildren, AstNode, Node, Token, support},
 };
 
@@ -19,6 +19,10 @@ pub trait HasVisibility<'t>: AstNode<'t> {
 
 pub trait HasLoopBody<'t>: AstNode<'t> {
     fn loop_body(&self) -> Option<ast::BlockExpr<'t>> {
+        // AnyHasLoopBody also wraps loops whose condition or iterable is itself a block.
+        if matches!(self.syntax().kind(), SyntaxKind::FOR_EXPR | SyntaxKind::WHILE_EXPR) {
+            return crate::ast::node_ext::second_or_first(support::children(self.syntax()));
+        }
         support::child(self.syntax())
     }
 
@@ -61,7 +65,7 @@ pub trait HasTypeBounds<'t>: AstNode<'t> {
     }
 
     fn colon_token(&self) -> Option<Token<'t>> {
-        support::token(self.syntax(), T![:])
+        support::token(self.syntax(), SyntaxKind::COLON)
     }
 }
 
@@ -82,37 +86,26 @@ pub trait HasAttrs<'t>: AstNode<'t> {
     /// `SourceFile`): the caller avoids taking an attribute twice.
     fn inner_attributes_node(&self) -> Option<Node<'t>> {
         let syntax = self.syntax();
-        Some(match_ast! {
-            match syntax {
-                // A `SourceFile` contains the inner attributes of itself.
-                ast::SourceFile(_) => syntax,
-                ast::ExternBlock(it) => it.extern_item_list()?.syntax(),
-                ast::Fn(it) => {
-                    let body = it.body()?;
-                    // An outline's lazy body is parsed when a walk enters it: one that surely
-                    // starts with no inner attribute stays unparsed.
-                    let lazy = body.syntax().is_lazy();
-                    if lazy && !block_may_start_with_inner_attr(body.syntax().text(), false) {
-                        return None;
-                    }
-                    body.stmt_list()?.syntax()
-                },
-                ast::MatchExpr(it) => it.match_arm_list()?.syntax(),
-                ast::Impl(it) => it.assoc_item_list()?.syntax(),
-                ast::Trait(it) => it.assoc_item_list()?.syntax(),
-                ast::Module(it) => it.item_list()?.syntax(),
-                // Any block expression's, as rustc reads them (`may_carry_attributes` is where
-                // outer ones may go), but a body's, which are its function's. The parser puts
-                // them in the block's statement list.
-                ast::BlockExpr(it) => {
-                    if syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN) {
-                        return None;
-                    }
-                    it.stmt_list()?.syntax()
-                },
-                _ => return None,
+        let kind = syntax.kind();
+        if kind == SyntaxKind::SOURCE_FILE {
+            return Some(syntax);
+        }
+        if kind == SyntaxKind::FN {
+            let body = syntax.child_where(ast::BlockExpr::can_cast)?;
+            // Avoid opening a lazy body that cannot start with an inner attribute.
+            if body.is_lazy() && !block_may_start_with_inner_attr(body.text(), true) {
+                return None;
             }
-        })
+            return body.child_where(ast::StmtList::can_cast);
+        }
+        // A function's block attributes belong to the function.
+        if kind == SyntaxKind::BLOCK_EXPR
+            && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN)
+        {
+            return None;
+        }
+        let list = crate::ast::node_ext::inner_attr_list(kind)?;
+        syntax.child_where(|child| child == list)
     }
 }
 
@@ -143,7 +136,7 @@ pub fn block_may_start_with_inner_attr(block: &str, inner_docs: bool) -> bool {
                 None => return true,
             }
         } else {
-            return rest.chars().next().is_none_or(|c| c == '#' || !c.is_ascii());
+            return rest.chars().next().map_or(true, |c| c == '#' || !c.is_ascii());
         }
     }
 }
@@ -175,20 +168,38 @@ fn block_comment_len(text: &str) -> Option<usize> {
 /// Every attribute of `owner` with its doc comments, the inner ones under a child included.
 pub fn attrs_with_doc_including_inner<'t, O: HasAttrs<'t>>(
     owner: &O,
-) -> impl Iterator<Item = ast::AnyAttr<'t>> + Clone + use<'t, O> {
-    owner.attrs_with_doc().filter(|attr| attr.kind().is_outer()).chain(
-        owner
-            .inner_attributes_node()
-            .into_iter()
-            .flat_map(support::children::<ast::AnyAttr<'t>>)
-            .filter(|attr| attr.kind().is_inner()),
-    )
+) -> AttrsWithDocIncludingInner<'t> {
+    AttrsWithDocIncludingInner {
+        outer: Some(owner.attrs_with_doc()),
+        inner: owner.inner_attributes_node().map(support::children),
+    }
+}
+
+/// The iterator borrows the tree, independently of the borrow of the owner.
+#[derive(Clone)]
+pub struct AttrsWithDocIncludingInner<'t> {
+    outer: Option<AstChildren<'t, ast::AnyAttr<'t>>>,
+    inner: Option<AstChildren<'t, ast::AnyAttr<'t>>>,
+}
+
+impl<'t> Iterator for AttrsWithDocIncludingInner<'t> {
+    type Item = ast::AnyAttr<'t>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(outer) = &mut self.outer {
+            match outer.find(|attr| attr.kind().is_outer()) {
+                Some(attr) => return Some(attr),
+                None => self.outer = None,
+            }
+        }
+        self.inner.as_mut()?.find(|attr| attr.kind().is_inner())
+    }
 }
 
 /// Every attribute of `owner`, the inner ones under a child included.
 pub fn attrs_including_inner<'t, O: HasAttrs<'t>>(
     owner: &O,
-) -> impl Iterator<Item = ast::Attr<'t>> + Clone + use<'t, O> {
+) -> AttrsIter<AttrsWithDocIncludingInner<'t>> {
     AttrsIter::new(attrs_with_doc_including_inner(owner))
 }
 

@@ -78,7 +78,7 @@ pub const NESTING: &str = "a body nested in more items than the bound, whose out
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum At {
     /// `keys[start..end]`, sorted.
-    Traits { start: u32, end: u32 },
+    Traits { start: usize, end: usize },
     Refused(LocalGap),
 }
 
@@ -115,12 +115,12 @@ impl BlockTraits {
     /// The traits in scope at block `scope` of the body.
     pub fn at(&self, scope: u32) -> InScope<'_> {
         let at = match self.scopes.binary_search_by_key(&scope, |e| e.0) {
-            Ok(i) => Some(self.scopes[i].1),
+            Ok(i) => self.scopes.as_slice().get(i).map(|row| row.1),
             Err(_) => self.default,
         };
         match at {
             None => InScope::Module,
-            Some(At::Traits { start, end }) => InScope::Traits(&self.keys[start as usize..end as usize]),
+            Some(At::Traits { start, end }) => InScope::Traits(self.keys.as_slice().get(start..end).unwrap_or_default()),
             Some(At::Refused(gap)) => InScope::Refused(gap),
         }
     }
@@ -132,20 +132,22 @@ impl BlockTraits {
             let mut keys = Covariant::new(Vec::new(), alloc);
             let mut scopes = Covariant::new(Vec::with_capacity(self.scopes.len()), alloc);
             // Old range to new, for each distinct range met.
-            let mut moved = guard(Vec::<(u32, u32, u32, u32)>::new(), alloc);
+            let mut moved = guard(Vec::<(usize, usize, usize, usize)>::new(), alloc);
             let mut redo = |at: At, keys: &mut Vec<ItemKey>| -> At {
                 let At::Traits { start, end } = at else { return at };
                 if let Some(&(_, _, s, e)) = moved.0.iter().find(|m| m.0 == start && m.1 == end) {
                     return At::Traits { start: s, end: e };
                 }
-                let s = keys.len() as u32;
-                let old = &self.keys[start as usize..end as usize];
+                let s = keys.len();
+                let old = self.keys.as_slice().get(start..end).unwrap_or_default();
                 keys.extend_from_slice(old);
                 if old.binary_search(&own).is_err() {
                     keys.push(own);
-                    keys[s as usize..].sort_unstable();
+                    if let Some(added) = keys.as_mut_slice().get_mut(s..) {
+                        added.sort_unstable();
+                    }
                 }
-                let e = keys.len() as u32;
+                let e = keys.len();
                 moved.0.push((start, end, s, e));
                 At::Traits { start: s, end: e }
             };
@@ -183,7 +185,9 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         match row.kind {
             LocalKind::Trait => return self.declared(row, out),
             LocalKind::Use => {}
-            _ => return Ok(()),
+            LocalKind::Fn | LocalKind::Const | LocalKind::Static | LocalKind::Struct | LocalKind::Enum | LocalKind::Union
+            | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Mod | LocalKind::ExternBlock | LocalKind::ExternCrate
+            | LocalKind::MacroRules | LocalKind::MacroDef | LocalKind::Other => return Ok(()),
         }
         // The path, its first segment taken through the block imports around the row.
         let mut abs = row.abs;
@@ -199,7 +203,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         loop {
             let first = match path.first() {
                 Some(&f) if !abs && !is_head(f) => f,
-                _ => break,
+                Some(_) | None => break,
             };
             let Some(local) = self.locals.find(owner, Some(row.scope), first, LocalNs::Type) else { break };
             // The row's own statement binds the name (`use log::log;`): read at the module.
@@ -214,7 +218,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                     }
                     let mut through = Covariant::new(Vec::new(), alloc);
                     through.extend_from_slice(local.path);
-                    through.extend_from_slice(&path[1..]);
+                    through.extend_from_slice(path.as_slice().get(1..).ok_or(Self::gap(row, UNRESOLVED))?);
                     path = through;
                     abs = local.abs;
                     first_mark = local.first_mark;
@@ -233,7 +237,9 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                     None => return Err(LocalGap { item: local.key, form: local.kind.unplaced(), range: row.range }),
                 },
                 k if k.in_block_module() => return Ok(()),
-                _ => return Err(LocalGap { item: local.key, form: THROUGH_LOCAL, range: row.range }),
+                LocalKind::Fn | LocalKind::Const | LocalKind::Static | LocalKind::Struct | LocalKind::Enum | LocalKind::Union
+                | LocalKind::Trait | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Use | LocalKind::ExternBlock | LocalKind::MacroRules
+                | LocalKind::MacroDef | LocalKind::Other => return Err(LocalGap { item: local.key, form: THROUGH_LOCAL, range: row.range }),
             }
         }
         let krate = self.names.crate_of(self.module).ok_or(Self::gap(row, UNRESOLVED))?;
@@ -241,7 +247,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         // A `$crate` (or an opaque `crate`) a macro wrote names the macro's crate, by its mark
         // (`Row::first_mark`): read as the names library reads a module's `use`.
         let (kind, skip) = to_path_head(abs, path.as_slice(), first_mark, krate_key);
-        let w = Written { kind, segments: &path.as_slice()[skip..] };
+        let w = Written { kind, segments: path.as_slice().get(skip..).ok_or(Self::gap(row, UNRESOLVED))? };
         if row.name == GLOB {
             return self.glob(row, w, krate, at, out);
         }
@@ -299,9 +305,9 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                     Ok(())
                 }
                 DefKind::Other if matches!((Paths { names: self.names }).kind_of(r.def), Ok(Kind::TraitAlias)) => Err(Self::gap(row, LOCAL_TRAIT_ALIAS)),
-                _ => Err(Self::gap(row, LOCAL_TRAIT)),
+                DefKind::Module | DefKind::Enum | DefKind::Macro(_) | DefKind::Other => Err(Self::gap(row, LOCAL_TRAIT)),
             },
-            _ => Err(Self::gap(row, LOCAL_TRAIT)),
+            Ok(_) | Err(_) => Err(Self::gap(row, LOCAL_TRAIT)),
         }
     }
 
@@ -315,7 +321,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                 PathKind::SelfMod => self.names.written_module(self.module, 0).map_err(|_| Self::gap(row, UNRESOLVED))?,
                 PathKind::Crate => self.names.root_module(krate).ok_or(Self::gap(row, UNRESOLVED))?,
                 PathKind::Super(n) => self.names.written_module(self.module, n).map_err(|_| Self::gap(row, UNRESOLVED))?,
-                _ => return Err(Self::gap(row, UNRESOLVED)),
+                PathKind::Plain | PathKind::Abs | PathKind::DollarCrate(_) => return Err(Self::gap(row, UNRESOLVED)),
             }
         } else {
             let len = w.segments.len();
@@ -323,7 +329,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                 Ok(r) if r.consumed == len => match r.def.kind {
                     DefKind::Module => r.def.key,
                     DefKind::Enum => return Ok(()),
-                    _ => return Err(Self::gap(row, GLOB_NOT_MODULE)),
+                    DefKind::Other | DefKind::Macro(_) | DefKind::Trait => return Err(Self::gap(row, GLOB_NOT_MODULE)),
                 },
                 Ok(_) => return Err(Self::gap(row, PARTIAL)),
                 Err(_) => return Err(Self::gap(row, UNRESOLVED)),
@@ -334,7 +340,9 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         // glob-importing from a later-edition crate (e.g. an Edition 2018 crate expanding
         // Edition 2021 `quote!`'s `use $crate::__private::ext::*;`) never leaks `target`'s
         // edition prelude into the body's scope.
-        let traits = self.names.traits_exported(target, alloc).map_err(|_| Self::gap(row, UNRESOLVED))?;
+        // Keep the importing side of the path walk. A local module is seen from
+        // its declaring block. A `$crate` head changes the target alone.
+        let traits = self.names.traits_exported_for(target, at, alloc).map_err(|_| Self::gap(row, UNRESOLVED))?;
         for &k in traits.iter() {
             out.push(checker_of(k));
         }
@@ -354,22 +362,22 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                     refused = refused.or(Some(g));
                 }
             }
-            here = body.parents.get(h as usize).copied().flatten();
+            here = usize::try_from(h).ok().and_then(|i| body.parents.get(i)).copied().flatten();
         }
         refused
     }
 }
 
 /// Appends `list` to `keys` unless the last kept list is equal: its range.
-fn keep_list(keys: &mut Vec<ItemKey>, last: &mut Option<(u32, u32)>, list: &[ItemKey]) -> At using alloc: Alloc<'_> {
+fn keep_list(keys: &mut Vec<ItemKey>, last: &mut Option<(usize, usize)>, list: &[ItemKey]) -> At using alloc: Alloc<'_> {
     if let Some((s, e)) = *last {
-        if &keys[s as usize..e as usize] == list {
+        if keys.as_slice().get(s..e) == Some(list) {
             return At::Traits { start: s, end: e };
         }
     }
-    let s = keys.len() as u32;
+    let s = keys.len();
     keys.extend_from_slice(list);
-    let e = keys.len() as u32;
+    let e = keys.len();
     *last = Some((s, e));
     At::Traits { start: s, end: e }
 }
@@ -412,10 +420,10 @@ fn collect<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey
     }
     base.sort_unstable();
     dedup_sorted(&mut base);
-    let mut last: Option<(u32, u32)> = None;
+    let mut last: Option<(usize, usize)> = None;
     out.default = match base_refused {
         Some(g) => Some(At::Refused(g)),
-        None if &base[..] == module_traits => None,
+        None if base.as_slice() == module_traits => None,
         None => Some(keep_list(&mut out.keys, &mut last, base.as_slice())),
     };
     let Some(b) = body else { return out };
@@ -423,33 +431,32 @@ fn collect<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey
     let blocks = b.parents.len();
     let mut own_keys = Covariant::new(Vec::new(), alloc);
     let mut own = guard(Vec::with_capacity(blocks), alloc);
-    for s in 0..blocks {
-        let start = own_keys.len() as u32;
+    for s in (0..=u32::MAX).take(blocks) {
+        let start = own_keys.len();
         let mut refused = None;
-        for row in b.rows.iter().filter(|r| r.scope == s as u32) {
+        for row in b.rows.iter().filter(|r| r.scope == s) {
             if let Err(g) = reader.row(owner, row, &mut own_keys) {
                 refused = refused.or(Some(g));
             }
         }
-        own.0.push((start, own_keys.len() as u32, refused));
+        own.0.push((start, own_keys.len(), refused));
     }
     // Each block's answer: `None` is the default's. A block that adds nothing answers as its
     // parent does.
     let mut answer = guard(Vec::with_capacity(blocks), alloc);
     let mut list = Covariant::new(Vec::new(), alloc);
-    for s in 0..blocks {
-        let (start, end, refused) = own.0[s];
-        let parent = b.parents[s];
+    for (s, (&(start, end, refused), &parent)) in (0..=u32::MAX).zip(own.0.iter().zip(b.parents.iter())) {
         if start == end && refused.is_none() {
             match parent {
                 None => {
                     answer.0.push(None);
                     continue;
                 }
-                Some(p) if (p as usize) < s => {
-                    let a = answer.0[p as usize];
-                    answer.0.push(a);
-                    continue;
+                Some(p) if p < s => {
+                    if let Some(&a) = usize::try_from(p).ok().and_then(|i| answer.0.as_slice().get(i)) {
+                        answer.0.push(a);
+                        continue;
+                    }
                 }
                 Some(_) => {}
             }
@@ -457,30 +464,31 @@ fn collect<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey
         list.clear();
         list.extend_from_slice(base.as_slice());
         let mut refused = None;
-        let mut here = Some(s as u32);
+        let mut here = Some(s);
         for _ in 0..=blocks {
             let Some(h) = here else { break };
-            let (a, e, r) = own.0[h as usize];
-            list.extend_from_slice(&own_keys[a as usize..e as usize]);
+            let Some(&(a, e, r)) = usize::try_from(h).ok().and_then(|i| own.0.as_slice().get(i)) else { break };
+            let Some(keys) = own_keys.as_slice().get(a..e) else { break };
+            list.extend_from_slice(keys);
             if refused.is_none() {
                 refused = r;
             }
-            here = b.parents.get(h as usize).copied().flatten();
+            here = usize::try_from(h).ok().and_then(|i| b.parents.get(i)).copied().flatten();
         }
         let a = match refused.or(base_refused) {
             Some(g) => Some(At::Refused(g)),
             None => {
                 list.sort_unstable();
                 dedup_sorted(&mut list);
-                if list[..] == base[..] { None } else { Some(keep_list(&mut out.keys, &mut last, list.as_slice())) }
+                if list.as_slice() == base.as_slice() { None } else { Some(keep_list(&mut out.keys, &mut last, list.as_slice())) }
             }
         };
         answer.0.push(a);
     }
-    for (s, a) in answer.0.iter().enumerate() {
+    for (s, a) in (0..=u32::MAX).zip(answer.0.iter()) {
         if let Some(a) = *a {
             if Some(a) != out.default {
-                out.scopes.push((s as u32, a));
+                out.scopes.push((s, a));
             }
         }
     }

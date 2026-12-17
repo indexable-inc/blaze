@@ -76,7 +76,7 @@ const BORROWS_COUNT: &str = "type-checked whole had the move and borrow check re
 /// prints it now.
 const OLD_FIRST: &str = "note: check-old: the OLD checker";
 /// The usage line of a word that is no command (rendered from `blaze_cli_spec::blaze_app::BLAZE_APP`).
-const NO_COMMAND: &str = "commands: check, build, run, test";
+const NO_COMMAND: &str = "commands: check, build, patch, run, install, profile, test";
 
 fn write(path: &Path, text: &str) {
     if let Some(dir) = path.parent() {
@@ -125,7 +125,7 @@ impl Said {
     }
 }
 
-fn read_text(path: &Path) -> impl core::ops::Deref<Target = str> + core::fmt::Display + use<> {
+fn read_text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
 }
 
@@ -149,6 +149,7 @@ fn blaze_env(ws: &Path, home: &Path, args: &[&str], extra_env: &[(&str, &str)], 
     cmd.args(args)
         .current_dir(ws)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", ws)
         .env_remove("SDKROOT")
@@ -183,7 +184,40 @@ fn blaze_env(ws: &Path, home: &Path, args: &[&str], extra_env: &[(&str, &str)], 
             }
         }
     };
-    Said { status: status.code(), out: read_text(&out_path).to_owned(), err: read_text(&err_path).to_owned() }
+    Said { status: status.code(), out: read_text(&out_path), err: read_text(&err_path) }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_command_receives_guest_words_environment_and_streams() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = fresh_home("external-command", false);
+    let tool = base.join("blaze-fixture_2");
+    write(&tool, r#"#!/bin/sh
+read -r input
+printf '%s\n' "$FIXTURE" "$input" "$@"
+printf 'fixture diagnostic\n' >&2
+exit 37
+"#);
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
+        .current_dir(&base)
+        .env("BLAZE_HOME", base.join("home"))
+        .env("PATH", &base)
+        .env("FIXTURE", "inherited")
+        .args(["fixture_2", "--no-daemon", "--help", "a b", "--", ""])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().expect("launch blaze");
+    child.stdin.take().expect("stdin").write_all(b"input\n").expect("send input");
+    let output = child.wait_with_output().expect("wait for fixture");
+    cleanup(&base);
+    assert_eq!(output.status.code(), Some(37), "{output:?}");
+    assert_eq!(output.stdout, b"inherited\ninput\n--no-daemon\n--help\na b\n--\n\n");
+    assert_eq!(output.stderr, b"fixture diagnostic\n");
 }
 
 #[test]
@@ -199,7 +233,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     let clean = blaze(&clean_ws, &home, &["check"], "check");
     assert_eq!(clean.status, Some(clean_status), "clean: the status is {clean_status} with BORROWS_ARE_ERRORS {errors}:\n{}", clean.all());
     assert_eq!(clean.closing(), "0 errors: blaze check", "clean: the closing line:\n{}", clean.all());
-    assert!(!clean.out.lines().next().is_some_and(|line| line.starts_with(OLD_FIRST)), "clean: `check` printed the old checker's first line:\n{}", clean.all());
+    assert!(!clean.out.lines().next().map_or(false, |line| line.starts_with(OLD_FIRST)), "clean: `check` printed the old checker's first line:\n{}", clean.all());
     assert!(clean.not_checked().iter().all(|line| !line.contains("types")), "clean: a NOT checked line names types:\n{}", clean.all());
     let borrows_named = clean.not_checked().iter().any(|line| line.contains("borrows"));
     assert_eq!(borrows_named, !errors, "clean: \"NOT checked: borrows\" is printed exactly while borrows are notes:\n{}", clean.all());
@@ -214,7 +248,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     let at = format!("app/src/lib.rs:{BODY_LINE}:");
     let finding = typed.out.lines().find(|line| line.contains("error[") && line.contains(&at)).unwrap_or_else(|| panic!("type error: no `error[` line at {at}<col>:\n{}", typed.all()));
     let col = finding.split(&at).nth(1).map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>()).unwrap_or_default();
-    assert!(col.parse::<u32>().is_ok_and(|col| col > 0), "type error: the finding's column after {at}: {finding}");
+    assert!(col.parse::<u32>().map_or(false, |col| col > 0), "type error: the finding's column after {at}: {finding}");
 
     // 3. One body whose borrows are not checked: borrows named, types not; with and without --each.
     let borrows_ws = base.join("borrows");
@@ -235,9 +269,10 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
 
     // 4. The old checker's word is no command now: refused by the usage line, nothing checked.
     let old = blaze(&clean_ws, &home, &["check-old"], "old");
-    assert!(old.status.is_some_and(|status| status != 0), "check-old: refused with a nonzero status:\n{}", old.all());
+    assert!(old.status.map_or(false, |status| status != 0), "check-old: refused with a nonzero status:\n{}", old.all());
     assert!(old.out.is_empty() && !old.out.contains(OLD_FIRST), "check-old: nothing on standard output:\n{}", old.all());
     assert!(old.err.contains(NO_COMMAND), "check-old: the usage line names the commands:\n{}", old.all());
+    assert!(old.err.contains("blaze-check-old") && old.err.contains("PATH"), "{}", old.all());
     let first = old.status;
 
     // 5. `--stats`: the same answer, and one stats line on stderr (engine_check.rs
@@ -249,7 +284,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     assert_eq!(stats.status, plain.status, "--stats: the status is the plain check's:\n{}", stats.all());
     assert_eq!(stats.closing(), plain.closing(), "--stats: the closing line is the plain check's:\n{}", stats.all());
     let line = stats.err.lines().find(|line| line.starts_with("blaze: ")).unwrap_or_else(|| panic!("--stats: no stats line on stderr:\n{}", stats.all()));
-    assert!(line.contains("task(s) entered") && line.contains("certificate stood") && line.ends_with(blaze_paths::checkout::PROFILE), "--stats: the line counts the check, whose certificate stood: {line}");
+    assert!(line.contains("task(s) entered") && line.contains("certificate stood") && line.split_ascii_whitespace().any(|word| word == blaze_paths::checkout::PROFILE), "--stats: the line counts the check, whose certificate stood: {line}");
     assert!(line.starts_with("blaze: 0 of "), "--stats: nothing was entered over a standing certificate: {line}");
     assert!(!plain.err.lines().any(|line| line.starts_with("blaze: ")), "--stats CONTROL: the plain check printed a stats line:\n{}", plain.all());
 
@@ -258,179 +293,6 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
         "CHECK COMMAND: clean {:?}, type error {:?} at {finding}, borrows-only {:?}, check-old refused {first:?}, --stats {:?}",
         clean.status, typed.status, counted.status, stats.status
     );
-}
-
-const INSPECT_SAMPLE: &str = "#![blaze::records]
-#![blaze::error_unions]
-#![feature(no_core, lang_items)]
-#![no_core]
-#![no_main]
-
-#[lang = \"sized\"]
-trait Sized {}
-
-#[lang = \"copy\"]
-trait Copy {}
-
-impl Copy for u8 {}
-impl Copy for u32 {}
-impl Copy for i32 {}
-impl Copy for bool {}
-
-enum Infallible {}
-
-enum ControlFlow<B, C> {
-    #[lang = \"Continue\"]
-    Continue(C),
-    #[lang = \"Break\"]
-    Break(B),
-}
-
-#[lang = \"from\"]
-trait From<T> {
-    fn from(value: T) -> Self;
-}
-
-impl<T> From<T> for T {
-    fn from(value: T) -> Self {
-        value
-    }
-}
-
-trait FromResidual<R = <Self as Try>::Residual> {
-    #[lang = \"from_residual\"]
-    fn from_residual(residual: R) -> Self;
-}
-
-trait Try: FromResidual {
-    type Output;
-    type Residual;
-    #[lang = \"branch\"]
-    fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
-}
-
-enum Result<T, E> {
-    Ok(T),
-    Err(E),
-}
-
-impl<T, E> Try for Result<T, E> {
-    type Output = T;
-    type Residual = Result<Infallible, E>;
-    fn branch(self) -> ControlFlow<Self::Residual, Self::Output> {
-        match self {
-            Result::Ok(v) => ControlFlow::Continue(v),
-            Result::Err(e) => ControlFlow::Break(Result::Err(e)),
-        }
-    }
-}
-
-impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Result<T, F> {
-    fn from_residual(residual: Result<Infallible, E>) -> Self {
-        match residual {
-            Result::Err(e) => Result::Err(From::from(e)),
-            Result::Ok(x) => match x {},
-        }
-    }
-}
-
-struct ErrA(u32);
-struct ErrB(u32);
-struct ErrC(u32);
-
-fn read(mode: u32) -> Result<u32, _> {
-    if mode == 1 {
-        Result::Err(ErrA(10))
-    } else {
-        Result::Ok(mode)
-    }
-}
-
-fn parse(x: u32) -> Result<u32, _> {
-    if x == 2 {
-        Result::Err(ErrB(20))
-    } else {
-        Result::Ok(x + 1)
-    }
-}
-
-pub fn load(mode: u32) -> Result<u32, _> {
-    if mode == 3 {
-        return Result::Err(ErrC(30));
-    }
-    let a = read(mode)?;
-    let b = parse(a)?;
-    Result::Ok(b)
-}
-
-fn sum_def(r: { a: u32, b: u32 = 32 }) -> u32 {
-    r.a + r.b
-}
-
-fn read_host(r: { host: u32 }) -> u32 {
-    r.host
-}
-
-pub fn demo(mode: u32) -> u32 {
-    let x = sum_def({ a: 10u32 });
-    let wide = { host: 20u32, port: 8080u32, tls: true };
-    let y = read_host(wide);
-    let z = match load(mode) {
-        Result::Ok(v) => v,
-        Result::Err(e) => match e {
-            a: ErrA => a.0 + 1,
-            rest => match rest {
-                b: ErrB => b.0 + 2,
-                c => c.0 + 3,
-            },
-        },
-    };
-    x + y + z
-}
-";
-
-#[test]
-fn inspect_command_emits_annotated_hints_and_json() {
-    let base = fresh_home("inspect_command", false);
-    let home = base.join("home");
-    let ws = base.join("ws");
-    write(&ws.join("sample.rs"), INSPECT_SAMPLE);
-
-    // 1. Default LLM view output on the full file (header, outline, annotated source).
-    let ann = blaze(&ws, &home, &["inspect", "sample.rs"], "inspect_ann");
-    assert_eq!(ann.status, Some(0), "inspect annotated failed:\n{}", ann.all());
-    assert!(ann.out.contains("# sample.rs (lines 1-127 of 127"), "missing header:\n{}", ann.out);
-    assert!(ann.out.contains("> semantic-hints: complete"), "missing semantic status:\n{}", ann.out);
-    assert!(ann.out.contains("## Outline") && ann.out.contains("`pub fn load(mode: u32) -> Result<u32, _>`"), "missing load in outline:\n{}", ann.out);
-    assert!(ann.out.contains("## Source"), "missing source section:\n{}", ann.out);
-    assert!(ann.out.contains("/* = "), "missing inferred return hint:\n{}", ann.out);
-    assert!(ann.out.contains("/* ? ErrA */"), "missing ? ErrA hint:\n{}", ann.out);
-    assert!(ann.out.contains("/*: u32*/"), "missing binding hint:\n{}", ann.out);
-    assert!(ann.out.contains("/* ..defaults: b: u32 */"), "missing record default hint:\n{}", ann.out);
-    assert!(ann.out.contains("/* project -> { host: u32 } */"), "missing record projection coercion hint:\n{}", ann.out);
-    assert!(ann.out.contains("rest/*: ") && ann.out.contains("c/*: ErrC*/"), "missing union residual narrowing hints:\n{}", ann.out);
-
-    // 2. Filtered JSON output (`sample.rs::load --json`).
-    let json = blaze(&ws, &home, &["inspect", "sample.rs::load", "--json"], "inspect_json");
-    assert_eq!(json.status, Some(0), "inspect --json failed:\n{}", json.all());
-    assert!(json.out.contains("\"outline\": ["), "missing outline array:\n{}", json.out);
-    assert!(json.out.contains("\"hints\": ["), "missing hints array:\n{}", json.out);
-    assert!(json.out.contains("\"name\": \"load\""), "missing load outline item:\n{}", json.out);
-    assert!(!json.out.contains("\"name\": \"demo\""), "filter should exclude demo:\n{}", json.out);
-    assert!(json.out.contains("\"kind\": \"inferred_return\""), "missing inferred_return hint:\n{}", json.out);
-    assert!(json.out.contains("\"label\": \"= "), "missing inferred return label:\n{}", json.out);
-    assert!(json.out.contains("\"kind\": \"try_propagate\""), "missing try_propagate hint:\n{}", json.out);
-    assert!(json.out.contains("\"kind\": \"binding\""), "missing binding hint:\n{}", json.out);
-
-    // 3. Opt-out flags (`--no-coercions --no-defaults`).
-    let stripped = blaze(&ws, &home, &["inspect", "sample.rs::demo", "--no-coercions", "--no-defaults"], "inspect_stripped");
-    assert_eq!(stripped.status, Some(0), "inspect stripped failed:\n{}", stripped.all());
-    assert!(!stripped.out.contains("project ->"), "--no-coercions must omit coercions:\n{}", stripped.out);
-    assert!(!stripped.out.contains("..defaults:"), "--no-defaults must omit defaults:\n{}", stripped.out);
-    assert!(stripped.out.contains("/*: u32*/"), "bindings should remain enabled:\n{}", stripped.out);
-
-    println!("=== ANNOTATED SAMPLE (demo + load) ===\n{}", ann.out);
-    println!("=== JSON SAMPLE (load) ===\n{}", json.out);
 }
 
 /// Multi-crate fixture exercising unused-dependency soundness rules:

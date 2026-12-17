@@ -27,7 +27,7 @@
 //!    launch keeps out on purpose (profiles.rs).
 //! 3. project: `.agents/skills` and `.claude/skills` at the git root of the session's directory (blaze's own skills),
 //!    the same file through both counted once.
-use crate::err::{self, Context, bail, err};
+use crate::err::{self, Context, Error};
 use crate::paths;
 use crate::proto::{H, Value};
 use blaze_data::{ToValue, value};
@@ -104,13 +104,13 @@ impl Skills {
                 match by_name.get(&skill.name) {
                     // The same file through two folders (blaze's .claude/skills links to .agents/skills).
                     Some(had) if same_file(&had.path, &skill.path) => {}
-                    Some(had) if had.source == skill.source => bail!(
+                    Some(had) if had.source == skill.source => return Err(Error::msg(format!(
                         "two {source:?} skills named {:?}: {} and {}; a name means one skill, so rename or remove one",
                         skill.name,
                         had.path.display(),
                         skill.path.display()
-                    ),
-                    _ => {
+                    ))),
+                    Some(_) | None => {
                         by_name.insert(skill.name.clone(), skill);
                     }
                 }
@@ -140,9 +140,7 @@ impl Skills {
 
     /// `HARNESS_SKILLS` for the kernel: the list as compact JSON, `[{ name, description, source, path }]`, each map's
     /// keys in that order; built in `a`.
-    ///
-    /// # Panics
-    /// A skill's path is not UTF-8 (serde_json refused it too): JSON has no bytes.
+    /// If encoding fails, report the error and offer no skills.
     #[must_use]
     pub fn env(&self, a: H) -> String {
         const AS_SERDE_WROTE: blaze_json::WriteOptions = blaze_json::WriteOptions {
@@ -150,8 +148,13 @@ impl Skills {
             keys: blaze_json::KeyOrder::Insertion,
             bytes: blaze_json::BytesAs::Refuse,
         };
-        let text = blaze_json::to_string_of_in(self.0.as_slice(), AS_SERDE_WROTE, a).expect("a skill is text and a UTF-8 path");
-        text.as_str().to_owned()
+        match blaze_json::to_string_of_in(self.0.as_slice(), AS_SERDE_WROTE, a) {
+            Ok(text) => text.as_str().to_owned(),
+            Err(e) => {
+                eprintln!("HARNESS_SKILLS: could not encode skills: {e:?}");
+                "[]".to_owned()
+            }
+        }
     }
 }
 
@@ -164,7 +167,7 @@ fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && source != Source::Harness => return Ok(Vec::new()),
-        Err(e) => return Err(err!("skills: reading the {source:?} skills folder {}: {e}", dir.display())),
+        Err(e) => return Err(Error::msg(format!("skills: reading the {source:?} skills folder {}: {e}", dir.display()))),
     };
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
@@ -182,19 +185,22 @@ fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
         }
     }
     found.sort();
-    let mut out = Vec::with_capacity(found.len());
+    let mut out = Vec::with_capacity(found.len().min(256));
     for (name, path) in found {
+        if path.to_str().is_none() {
+            return Err(Error::msg(format!("skill {path:?}: path must be UTF-8 for HARNESS_SKILLS")));
+        }
         let text = std::fs::read_to_string(&path).with_context(|| format!("skill {}: reading it", path.display()))?;
-        let fm = front_matter(&text, a).map_err(|why| err!("skill {}: {why}", path.display()))?;
+        let fm = front_matter(&text, a).map_err(|why| Error::msg(format!("skill {}: {why}", path.display())))?;
         if fm.name != name {
-            bail!(
+            return Err(Error::msg(format!(
                 "skill {}: its front matter names it {:?}, but a skill's name is its file's or folder's name, {name:?}",
                 path.display(),
                 fm.name
-            );
+            )));
         }
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-            bail!("skill {}: its name {name:?} must be lower-case letters, digits and '-'", path.display());
+            return Err(Error::msg(format!("skill {}: its name {name:?} must be lower-case letters, digits and '-'", path.display())));
         }
         out.push(Skill { name, description: fm.description, source, path });
     }
@@ -223,10 +229,10 @@ fn front_matter(text: &str, a: H) -> Result<FrontMatter, String> {
         }
         // A blank line, a comment, or a nested or continued value (under a key we skip, such as `metadata:`).
         if line.trim().is_empty() || line.starts_with([' ', '\t', '#', '-']) {
-            if let Some(key @ ("name" | "description")) = last
-                && !line.trim().is_empty()
-            {
-                return Err(format!("`{key}` must be one line"));
+            if let Some(key @ ("name" | "description")) = last {
+                if !line.trim().is_empty() {
+                    return Err(format!("`{key}` must be one line"));
+                }
             }
             continue;
         }
@@ -248,8 +254,8 @@ fn front_matter(text: &str, a: H) -> Result<FrontMatter, String> {
     }
     match (name, description) {
         (Some(name), Some(description)) => Ok(FrontMatter { name, description }),
-        (None, _) => Err("its front matter has no `name:`".into()),
-        (_, None) => Err("its front matter has no `description:` (one line: what it covers and when to read it)".into()),
+        (None, Some(_) | None) => Err("its front matter has no `name:`".into()),
+        (Some(_), None) => Err("its front matter has no `description:` (one line: what it covers and when to read it)".into()),
     }
 }
 
@@ -297,15 +303,16 @@ mod tests {
 
     /// harness's own skills (mcp/skills) all load, so a launch never stops on one, and each gives the index one line.
     #[test]
-    fn harness_skills_load() {
+    fn harness_skills_load() -> err::Result<()> {
         let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp/skills"));
-        let skills = Skills::from_dirs(&[(Source::Harness, dir)], h()).unwrap();
+        let skills = Skills::from_dirs(&[(Source::Harness, dir)], h())?;
         let names: Vec<&str> = skills.list().iter().map(|s| s.name.as_str()).collect();
         for want in ["github", "gmail", "ui"] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }
         let index = skills.index();
         assert_eq!(index.lines().count(), 1 + skills.list().len(), "one line per skill:\n{index}");
+        Ok(())
     }
 
     /// The front matter rules, each refusal naming the rule.
@@ -316,12 +323,12 @@ mod tests {
             fm("---\nname: a\ndescription: \"Say \\\"hi\\\"\"\nlicense: MIT\nmetadata:\n  k: v\n---\nbody"),
             Ok(FrontMatter { name: "a".into(), description: "Say \"hi\"".into() })
         );
-        assert_eq!(fm("---\nname: 'it''s'\ndescription: x\n---\n").unwrap().name, "it's");
-        assert!(fm("# no front matter").unwrap_err().contains("no front matter"));
-        assert!(fm("---\nname: a\ndescription: x\n").unwrap_err().contains("closing"));
-        assert!(fm("---\nname: a\n---\n").unwrap_err().contains("description"));
-        assert!(fm("---\nname: a\ndescription: >\n  folded\n---\n").unwrap_err().contains("one-line"));
-        assert!(fm("---\nname: a\ndescription: one\n  two\n---\n").unwrap_err().contains("one line"));
-        assert!(fm("---\nname: a\nname: b\ndescription: x\n---\n").unwrap_err().contains("twice"));
+        assert_eq!(fm("---\nname: 'it''s'\ndescription: x\n---\n").map(|f| f.name), Ok("it's".to_owned()));
+        assert!(fm("# no front matter").is_err_and(|e| e.contains("no front matter")));
+        assert!(fm("---\nname: a\ndescription: x\n").is_err_and(|e| e.contains("closing")));
+        assert!(fm("---\nname: a\n---\n").is_err_and(|e| e.contains("description")));
+        assert!(fm("---\nname: a\ndescription: >\n  folded\n---\n").is_err_and(|e| e.contains("one-line")));
+        assert!(fm("---\nname: a\ndescription: one\n  two\n---\n").is_err_and(|e| e.contains("one line")));
+        assert!(fm("---\nname: a\nname: b\ndescription: x\n---\n").is_err_and(|e| e.contains("twice")));
     }
 }

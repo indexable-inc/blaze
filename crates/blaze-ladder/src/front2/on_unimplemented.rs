@@ -43,7 +43,7 @@ impl fmt::Display for ReadError {
     }
 }
 
-impl core::error::Error for ReadError {}
+impl std::error::Error for ReadError {}
 
 /// The options of one `#[diagnostic::on_unimplemented(..)]`: the text inside its parentheses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +51,11 @@ pub struct Options<'t> {
     args: &'t str,
     /// `args`' first byte in the item's text, for the errors' places.
     from: u32,
+}
+
+// Byte positions are diagnostic only. Keep the last representable position on overflow.
+fn position(from: u32, offset: usize) -> u32 {
+    from.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX))
 }
 
 impl<'t> Options<'t> {
@@ -63,9 +68,9 @@ impl<'t> Options<'t> {
             if i == b.len() {
                 return Ok(());
             }
-            let at = self.from + i as u32;
+            let at = position(self.from, i);
             let name_end = ident_end(b, i).ok_or(ReadError::NotAnOption { at })?;
-            let name = &self.args[i..name_end];
+            let name = self.args.get(i..name_end).ok_or(ReadError::NotAnOption { at })?;
             i = skip_ws(b, name_end);
             if b.get(i) != Some(&b'=') {
                 return Err(ReadError::NotAnOption { at });
@@ -77,7 +82,7 @@ impl<'t> Options<'t> {
             match b.get(i) {
                 None => return Ok(()),
                 Some(b',') => i += 1,
-                Some(_) => return Err(ReadError::NotAnOption { at: self.from + i as u32 }),
+                Some(_) => return Err(ReadError::NotAnOption { at: position(self.from, i) }),
             }
         }
     }
@@ -131,9 +136,9 @@ pub fn find(item: &str) -> Result<Option<Options<'_>>, ReadError> {
             return Ok(None);
         }
         let close = closing(item, open)?;
-        let content = &item[open + 1..close];
+        let content = item.get(open + 1..close).ok_or(ReadError::Unclosed { at: position(0, open), what: "attribute" })?;
         if let Some((args, from)) = on_unimplemented_args(content) {
-            return Ok(Some(Options { args, from: (open + 1 + from) as u32 }));
+            return Ok(Some(Options { args, from: position(0, open + 1 + from) }));
         }
         i = close + 1;
     }
@@ -163,7 +168,7 @@ pub fn write_value<'f>(value: Lit<'_>, at: u32, fill: &dyn Fn(&str) -> Option<&'
                 }
                 if c == '}' {
                     held = None;
-                    let written = core::str::from_utf8(&name[..len]).map_err(|_| fmt::Error)?;
+                    let written = core::str::from_utf8(name.get(..len).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?;
                     return match fill(written) {
                         Some(filled) => out.write_str(filled),
                         None => write!(out, "{{{written}}}"),
@@ -174,10 +179,10 @@ pub fn write_value<'f>(value: Lit<'_>, at: u32, fill: &dyn Fn(&str) -> Option<&'
                 if len + bytes.len() > name.len() {
                     held = None;
                     out.write_char('{')?;
-                    out.write_str(core::str::from_utf8(&name[..len]).map_err(|_| fmt::Error)?)?;
+                    out.write_str(core::str::from_utf8(name.get(..len).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?)?;
                     return out.write_char(c);
                 }
-                name[len..len + bytes.len()].copy_from_slice(bytes);
+                name.get_mut(len..len + bytes.len()).ok_or(fmt::Error)?.copy_from_slice(bytes);
                 held = Some(len + bytes.len());
                 Ok(())
             }
@@ -197,7 +202,7 @@ pub fn write_value<'f>(value: Lit<'_>, at: u32, fill: &dyn Fn(&str) -> Option<&'
     // A `{` never closed, or a lone `}` last, is written as it stands.
     if let Some(len) = held {
         out.write_char('{')?;
-        out.write_str(core::str::from_utf8(&name[..len]).map_err(|_| fmt::Error)?)?;
+        out.write_str(core::str::from_utf8(name.get(..len).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?)?;
     }
     if brace_close {
         out.write_char('}')?;
@@ -213,7 +218,7 @@ fn unescape(body: &str, at: u32, each: &mut dyn FnMut(char) -> fmt::Result) -> R
             each(c)?;
             continue;
         }
-        let bad = ReadError::Escape { at: at + i as u32 };
+        let bad = ReadError::Escape { at: position(at, i) };
         let Some((_, e)) = chars.next() else { return Ok(Err(bad)) };
         let made = match e {
             'n' => '\n',
@@ -231,10 +236,9 @@ fn unescape(body: &str, at: u32, each: &mut dyn FnMut(char) -> fmt::Result) -> R
             'x' => {
                 let hi = chars.next().and_then(|(_, d)| d.to_digit(8));
                 let lo = chars.next().and_then(|(_, d)| d.to_digit(16));
-                match (hi, lo) {
-                    (Some(hi), Some(lo)) => char::from((hi * 16 + lo) as u8),
-                    _ => return Ok(Err(bad)),
-                }
+                let (Some(hi), Some(lo)) = (hi, lo) else { return Ok(Err(bad)) };
+                let Some(c) = char::from_u32(hi * 16 + lo) else { return Ok(Err(bad)) };
+                c
             }
             'u' => {
                 if chars.next().map(|(_, b)| b) != Some('{') {
@@ -250,7 +254,7 @@ fn unescape(body: &str, at: u32, each: &mut dyn FnMut(char) -> fmt::Result) -> R
                             v = v * 16 + d.to_digit(16).unwrap_or(0);
                             digits += 1;
                         }
-                        _ => return Ok(Err(bad)),
+                        Some(_) | None => return Ok(Err(bad)),
                     }
                 }
                 match char::from_u32(v) {
@@ -280,10 +284,10 @@ fn on_unimplemented_args(content: &str) -> Option<(&str, usize)> {
 /// The index of the `]` closing the `[` at `open`, over nested brackets, strings and comments.
 fn closing(text: &str, open: usize) -> Result<usize, ReadError> {
     let b = text.as_bytes();
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     let mut i = open;
-    while i < b.len() {
-        match b[i] {
+    while let Some(&byte) = b.get(i) {
+        match byte {
             b'[' | b'(' | b'{' => depth += 1,
             b']' | b')' | b'}' => {
                 depth -= 1;
@@ -305,26 +309,26 @@ fn closing(text: &str, open: usize) -> Result<usize, ReadError> {
         }
         i += 1;
     }
-    Err(ReadError::Unclosed { at: open as u32, what: "attribute" })
+    Err(ReadError::Unclosed { at: position(0, open), what: "attribute" })
 }
 
 /// The string literal starting at `i` (`"..."`, `r"..."` or `r#"..."#`) and the index after
 /// it; `None` when no string starts there (an `r` that begins a name).
 fn string_at(text: &str, i: usize, from: u32) -> Result<Option<(Lit<'_>, usize)>, ReadError> {
     let b = text.as_bytes();
-    let at = from + i as u32;
+    let at = position(from, i);
     if b.get(i) == Some(&b'"') {
         let mut j = i + 1;
-        while j < b.len() {
-            match b[j] {
+        while let Some(&byte) = b.get(j) {
+            match byte {
                 b'\\' => j += 2,
-                b'"' => return Ok(Some((Lit { body: &text[i + 1..j], raw: false }, j + 1))),
+                b'"' => return Ok(Some((Lit { body: text.get(i + 1..j).ok_or(ReadError::Unclosed { at, what: "string" })?, raw: false }, j + 1))),
                 _ => j += 1,
             }
         }
         return Err(ReadError::Unclosed { at, what: "string" });
     }
-    if b.get(i) != Some(&b'r') || (i > 0 && is_ident(b[i - 1])) {
+    if b.get(i) != Some(&b'r') || (i > 0 && b.get(i - 1).copied().is_some_and(is_ident)) {
         return Ok(None);
     }
     let mut j = i + 1;
@@ -337,9 +341,10 @@ fn string_at(text: &str, i: usize, from: u32) -> Result<Option<(Lit<'_>, usize)>
     }
     let start = j + 1;
     let mut k = start;
-    while k < b.len() {
-        if b[k] == b'"' && b.len() >= k + 1 + hashes && b[k + 1..k + 1 + hashes].iter().all(|&h| h == b'#') {
-            return Ok(Some((Lit { body: &text[start..k], raw: true }, k + 1 + hashes)));
+    while let Some(&byte) = b.get(k) {
+        if byte == b'"' && b.get(k + 1..k + 1 + hashes).is_some_and(|end| end.iter().all(|&h| h == b'#')) {
+            let body = text.get(start..k).ok_or(ReadError::Unclosed { at, what: "raw string" })?;
+            return Ok(Some((Lit { body, raw: true }, k + 1 + hashes)));
         }
         k += 1;
     }
@@ -352,13 +357,13 @@ fn skip_trivia(b: &[u8], mut i: usize) -> Result<usize, ReadError> {
         i = skip_ws(b, i);
         match (b.get(i), b.get(i + 1)) {
             (Some(b'/'), Some(b'/')) => {
-                while i < b.len() && b[i] != b'\n' {
+                while b.get(i).is_some_and(|&c| c != b'\n') {
                     i += 1;
                 }
             }
             (Some(b'/'), Some(b'*')) => {
                 let open = i;
-                let mut depth = 0u32;
+                let mut depth = 0usize;
                 loop {
                     match (b.get(i), b.get(i + 1)) {
                         (Some(b'/'), Some(b'*')) => {
@@ -373,17 +378,17 @@ fn skip_trivia(b: &[u8], mut i: usize) -> Result<usize, ReadError> {
                             }
                         }
                         (Some(_), _) => i += 1,
-                        (None, _) => return Err(ReadError::Unclosed { at: open as u32, what: "block comment" }),
+                        (None, _) => return Err(ReadError::Unclosed { at: position(0, open), what: "block comment" }),
                     }
                 }
             }
-            _ => return Ok(i),
+            (Some(_), _) | (None, _) => return Ok(i),
         }
     }
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && b[i].is_ascii_whitespace() {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
     }
     i
@@ -399,7 +404,7 @@ fn ident_end(b: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let mut j = i;
-    while j < b.len() && is_ident(b[j]) {
+    while b.get(j).copied().is_some_and(is_ident) {
         j += 1;
     }
     Some(j)
@@ -418,24 +423,26 @@ mod tests {
     fn shown(lit: Lit<'_>) -> FixedString<256> {
         let mut out = FixedString::new();
         let fill = |name: &str| (name == "Self").then_some("Io");
-        write_value(lit, 0, &fill, &mut out).expect("256 bytes hold the words").expect("the literal reads");
+        let read = crate::must_ok(write_value(lit, 0, &fill, &mut out), "256 bytes hold the words");
+        crate::must_ok(read, "the literal reads");
         out
     }
 
     #[test]
     fn bstd_grants_words_are_read_and_filled() {
-        let options = find(GRANT).expect("it reads").expect("the attribute is found past the doc comments");
-        let words = Words::of(options).expect("its options read");
-        assert_eq!(shown(words.message.expect("a message")).as_str(), "`main` cannot take a `Io`");
-        assert_eq!(shown(words.label.expect("a label")).as_str(), "not a capability `main` may take");
+        let options = crate::must_some(crate::must_ok(find(GRANT), "it reads"), "the attribute is found past the doc comments");
+        let words = crate::must_ok(Words::of(options), "its options read");
+        assert_eq!(shown(crate::must_some(words.message, "a message")).as_str(), "`main` cannot take a `Io`");
+        assert_eq!(shown(crate::must_some(words.label, "a label")).as_str(), "not a capability `main` may take");
         let mut notes = 0;
-        words
-            .notes(|n| {
+        crate::must_ok(
+            words.notes(|n| {
                 notes += 1;
                 // A planted unescape that kept the line continuation's newline and indent fails here.
                 assert_eq!(shown(n).as_str(), "a whole world (`Io`) cannot be asked for. Write `out: Out`, `args: Args` ({as named})");
-            })
-            .expect("the notes read");
+            }),
+            "the notes read",
+        );
         assert_eq!(notes, 1);
     }
 
@@ -447,7 +454,8 @@ mod tests {
 
     #[test]
     fn a_malformed_option_is_named_not_passed_over() {
-        let options = find("#[diagnostic::on_unimplemented(message)] trait T {}").expect("the attribute closes").expect("found");
+        let options = crate::must_ok(find("#[diagnostic::on_unimplemented(message)] trait T {}"), "the attribute closes");
+        let options = crate::must_some(options, "found");
         assert!(matches!(Words::of(options), Err(ReadError::NotAnOption { .. })));
         assert!(matches!(find("#[diagnostic::on_unimplemented(message = \"open)] trait T {}"), Err(ReadError::Unclosed { .. })));
     }

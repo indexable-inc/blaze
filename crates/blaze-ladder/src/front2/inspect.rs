@@ -15,7 +15,8 @@ use blaze_expand::seen::SeenRoot;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_scope::body_macros::Prepares;
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String as OwnString};
+use crate::guarded::SharedVec;
 use blaze_own::cap::Vec;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts};
 use blaze_scope::graph::Sysroot;
@@ -33,11 +34,11 @@ use super::Front2;
 use super::body::{Body, BodyError, lower_fn, lower_member};
 use super::check::{BuildOrder, Records, check_body, eval_len};
 use super::consts::{ConstFail, Consts};
-use super::heads::{HeadError, Store};
+use super::heads::Store;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::source::NamesSource;
 use super::spell::Spelling;
-use super::types::{Why, type_children_into};
+use super::types::type_children_into;
 use crate::guarded::guard;
 use crate::refusal::SourceFile;
 
@@ -134,7 +135,7 @@ pub struct Hint<A: Allocator> {
 
 /// Inspected summary and inlay hints for one function or method item.
 #[derive(Debug)]
-pub struct InspectedItem<A: Allocator> {
+pub struct InspectedItem<A: Allocator + Copy> {
     /// Function or method display name (e.g. `load` or `Type::method`).
     pub name: OwnString<A>,
     /// Compact resolved signature header (e.g. `fn load(x: u32) -> Result<u32, ErrA | ErrB>`).
@@ -152,14 +153,14 @@ pub struct InspectedItem<A: Allocator> {
     /// Ending byte offset of the item in `InspectOutput::source`.
     pub byte_end: usize,
     /// Deterministic, sorted inlay hints for this item.
-    pub hints: OwnVec<Hint<A>, A>,
+    pub hints: SharedVec<Hint<A>, A>,
 }
 
 /// Complete inspection output for a source file.
 #[derive(Debug)]
-pub struct InspectOutput<A: Allocator> {
+pub struct InspectOutput<A: Allocator + Copy> {
     pub source: OwnString<A>,
-    pub items: OwnVec<InspectedItem<A>, A>,
+    pub items: SharedVec<InspectedItem<A>, A>,
 }
 
 /// Typed failure returned by [`inspect_source`].
@@ -168,7 +169,7 @@ pub enum InspectError {
     /// Could not allocate an inference memory frame.
     Frame(blaze_mem::MemError),
     /// Could not initialize the synthetic crate environment.
-    CrateEnv,
+    CrateEnv { message: OwnString<Alloc<'static>> },
     /// Name resolution of the source file failed.
     Resolve { message: OwnString<Alloc<'static>> },
     /// Item-level `comptime for` expansion failed.
@@ -185,7 +186,7 @@ impl fmt::Display for InspectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InspectError::Frame(e) => write!(f, "inspect: failed to allocate frame: {e}"),
-            InspectError::CrateEnv => f.write_str("inspect: failed to initialize crate environment"),
+            InspectError::CrateEnv { message } => write!(f, "inspect: failed to initialize crate environment: {}", message.as_str()),
             InspectError::Resolve { message } => write!(f, "inspect: name resolution failed: {}", message.as_str()),
             InspectError::ComptimeFor(e) => write!(f, "inspect: {e}"),
             InspectError::Front(e) => write!(f, "inspect: front-end setup failed: {e}"),
@@ -195,7 +196,7 @@ impl fmt::Display for InspectError {
     }
 }
 
-impl core::error::Error for InspectError {}
+impl std::error::Error for InspectError {}
 
 /// Mapping from `blaze_typeck::Name` hashes back to identifier text collected from the source
 /// file and body lowering tables.
@@ -257,12 +258,12 @@ impl<'s, A: Allocator + Copy> NameTable<'s, A> {
                                 break;
                             }
                         }
-                        if j > r_start
-                            && let Some(raw_ident) = source.get(r_start..j)
-                        {
-                            table.insert(Name::of(raw_ident), raw_ident);
-                            i = j;
-                            continue;
+                        if j > r_start {
+                            if let Some(raw_ident) = source.get(r_start..j) {
+                                table.insert(Name::of(raw_ident), raw_ident);
+                                i = j;
+                                continue;
+                            }
                         }
                     }
                     table.insert(Name::of(ident), ident);
@@ -288,10 +289,10 @@ pub struct TypeFmtCx<'a, 'n, S: NamesSource<'n>, A: Allocator> {
 
 impl<'a, 'n, S: NamesSource<'n>, A: Allocator> TypeFmtCx<'a, 'n, S, A> {
     fn spell(&self, name: Name) -> Option<&str> {
-        if let Some(s) = self.spelling
-            && let Ok(text) = s.get(name)
-        {
-            return Some(text);
+        if let Some(s) = self.spelling {
+            if let Ok(text) = s.get(name) {
+                return Some(text);
+            }
         }
         self.name_table.get(name)
     }
@@ -307,11 +308,11 @@ impl<'a, 'n, S: NamesSource<'n>, A: Allocator> TypeFmtCx<'a, 'n, S, A> {
 
     fn write_item_short<B: Allocator>(&self, key: ItemKey, out: &mut OwnString<B>) {
         if let Some(Origin::Member { container, name, .. }) = self.keys.origin(key) {
-            if let Some(c_lib) = self.keys.library_in(self.names, *container)
-                && let Some(c_name) = self.names.name_of(c_lib)
-            {
-                out.push_str(c_name);
-                out.push_str("::");
+            if let Some(c_lib) = self.keys.library_in(self.names, *container) {
+                if let Some(c_name) = self.names.name_of(c_lib) {
+                    out.push_str(c_name);
+                    out.push_str("::");
+                }
             }
             out.push_str(name);
             return;
@@ -516,31 +517,30 @@ where
                     }
                     PNode::Adt(key, args) => {
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push('<');
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push('<');
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::FnDef(key, args) => {
                         out.push_str("fn ");
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push_str("::<");
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push_str("::<");
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::FnPtr(list, header) => {
                         write_fn_ptr_header(header, out);
                         out.push_str("fn(");
-                        if let Ok(items) = tys.list(list)
-                            && let Some((&ret, inputs)) = items.split_last()
-                        {
+                        if let Ok([inputs @ .., ret]) = tys.list(list) {
+                            let ret = *ret;
                             let is_unit = matches!(
                                 tys.node(ret),
                                 Ok(PNode::Tuple(l)) if l.len == 0
@@ -592,18 +592,17 @@ where
                     PNode::Opaque(key, args) => {
                         out.push_str("impl ");
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push('<');
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push('<');
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::Alias { trait_, name, args } => {
-                        if let Ok(arg_slice) = tys.list(args)
-                            && let Some((&self_ty, rest)) = arg_slice.split_first()
-                        {
+                        if let Ok([self_ty, rest @ ..]) = tys.list(args) {
+                            let self_ty = *self_ty;
                             out.push('<');
                             stack.push(FmtOp::Name { name, fallback_index: 0 });
                             stack.push(FmtOp::Static(">::"));
@@ -629,12 +628,12 @@ where
                     }
                     PNode::ExTrait(key, args) => {
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push('<');
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push('<');
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::ExProj { name, term, .. } => {
@@ -725,55 +724,49 @@ fn format_const_value<B: Allocator>(tys: PTys<'_>, ty: PTy, bits: u128, out: &mu
     match tys.node(ty) {
         Ok(PNode::Bool) => out.push_str(if bits != 0 { "true" } else { "false" }),
         Ok(PNode::Char) => {
-            if let Ok(code) = u32::try_from(bits)
-                && let Some(ch) = char::from_u32(code)
-            {
+            if let Some(ch) = u32::try_from(bits).map_or(None, char::from_u32) {
                 let _ = write!(out, "'{ch}'");
             } else {
                 let _ = write!(out, "{bits}");
             }
         }
         Ok(PNode::Int(i)) => {
-            let signed = match i {
-                IntTy::I8 => i128::from(i8::from_le_bytes([bits.to_le_bytes()[0]])),
-                IntTy::I16 => {
-                    let b = bits.to_le_bytes();
-                    i128::from(i16::from_le_bytes([b[0], b[1]]))
-                }
-                IntTy::I32 => {
-                    let b = bits.to_le_bytes();
-                    i128::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                }
-                IntTy::I64 | IntTy::Isize => {
-                    let b = bits.to_le_bytes();
-                    i128::from(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-                }
-                IntTy::I128 => i128::from_le_bytes(bits.to_le_bytes()),
-                IntTy::Bits(w) => {
-                    let shift = 128 - u32::from(w.get());
-                    ((bits << shift) as i128) >> shift
-                }
+            // Move the sign bit to bit 127 before the arithmetic shift back.
+            let shift = match i {
+                IntTy::I8 => 120,
+                IntTy::I16 => 112,
+                IntTy::I32 => 96,
+                IntTy::I64 | IntTy::Isize => 64,
+                IntTy::I128 => 0,
+                IntTy::Bits(w) => 128 - u32::from(w.get()),
             };
+            let signed = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
             let _ = write!(out, "{signed}");
         }
-        _ => {
+        Ok(PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..)
+           | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+           | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+           | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+           | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+           | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+           | PNode::ExAuto(..) | PNode::Foreign(..)) | Err(_) => {
             let _ = write!(out, "{bits}");
         }
     }
 }
 
 /// Precomputed line start byte offsets for fast 1-based `(line, col)` lookup.
-pub(super) struct LineIndex<A: Allocator> {
-    pub(super) starts: OwnVec<usize, A>,
+pub(super) struct LineIndex<A: Allocator + Copy> {
+    pub(super) starts: SharedVec<usize, A>,
 }
 
 impl<A: Allocator + Copy> LineIndex<A> {
     pub(super) fn new(source: &str, alloc: A) -> Self {
-        let mut starts = OwnVec::new_in(alloc);
-        starts.push(0);
+        let mut starts = SharedVec::new_in(alloc);
+        starts.push_in(0);
         for (i, b) in source.as_bytes().iter().enumerate() {
             if *b == b'\n' {
-                starts.push(i + 1);
+                starts.push_in(i + 1);
             }
         }
         Self { starts }
@@ -822,7 +815,7 @@ pub(super) fn clamp_char_boundary(s: &str, offset: usize) -> usize {
 }
 
 /// Iteratively checks whether `root` in `tys` contains any `PNode::Infer` hole.
-fn has_infer_hole<A: Allocator + Copy>(tys: PTys<'_>, root: PTy, alloc: A) -> bool {
+fn has_infer_hole<A: Allocator + Copy>(tys: PTys<'_>, root: PTy, alloc: A) -> Option<bool> {
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
     let mut stack = with alloc = scratch {
@@ -834,17 +827,17 @@ fn has_infer_hole<A: Allocator + Copy>(tys: PTys<'_>, root: PTy, alloc: A) -> bo
     while let Some(ty) = stack.0.pop() {
         steps += 1;
         if steps > MOST_WALK_STEPS {
-            return false;
+            return None;
         }
-        let Ok(node) = tys.node(ty) else { continue };
+        let node = tys.node(ty).ok()?;
         if matches!(node, PNode::Infer) {
-            return true;
+            return Some(true);
         }
         with alloc = scratch {
-            let _ = type_children_into(tys, node, &mut stack.0);
+            type_children_into(tys, node, &mut stack.0).ok()?;
         }
     }
-    false
+    Some(false)
 }
 
 /// Finds the byte offset right after the `_` hole in a function's return type header.
@@ -900,7 +893,7 @@ fn find_return_hole_offset(item_text: &str, header_end: usize, error_arg_only: b
                     .is_some_and(|c| !c.is_ascii_alphanumeric() && *c != b'_');
             let after_ok = ret_bytes
                 .get(p + 5)
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+                .map_or(true, |c| !c.is_ascii_alphanumeric() && *c != b'_');
             if before_ok && after_ok {
                 scan_end = p;
                 break;
@@ -925,7 +918,7 @@ fn find_return_hole_offset(item_text: &str, header_end: usize, error_arg_only: b
                         .is_some_and(|c| !c.is_ascii_alphanumeric() && *c != b'_');
                 let next_ok = ret_bytes
                     .get(j + 1)
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+                    .map_or(true, |c| !c.is_ascii_alphanumeric() && *c != b'_');
                 if prev_ok && next_ok {
                     return Some(ret_start + j + 1);
                 }
@@ -1107,20 +1100,20 @@ pub fn collect_body_hints<'a, 'n, S, A>(
     cx: &TypeFmtCx<'a, 'n, S, A>,
     opts: InspectOpts,
     alloc: A,
-) -> OwnVec<Hint<A>, A>
+) -> SharedVec<Hint<A>, A>
 where
     S: NamesSource<'n>,
     A: Allocator + Copy,
 {
     let lines = LineIndex::new(full_source, alloc);
-    let mut hints: OwnVec<Hint<A>, A> = OwnVec::new_in(alloc);
+    let mut hints: SharedVec<Hint<A>, A> = SharedVec::new_in(alloc);
     let checked_tys = checked.types.view();
     let store_tys = cx.store.tys.view();
 
-    let push_hint = |hints: &mut OwnVec<Hint<A>, A>, abs_offset: usize, kind: HintKind, label: OwnString<A>| {
+    let push_hint = |hints: &mut SharedVec<Hint<A>, A>, abs_offset: usize, kind: HintKind, label: OwnString<A>| {
         let clamped = clamp_char_boundary(full_source, abs_offset);
         let (line, col) = lines.line_col(full_source, clamped);
-        hints.push(Hint {
+        hints.push_in(Hint {
             line,
             col,
             byte_offset: clamped,
@@ -1163,7 +1156,7 @@ where
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
     let mut synthetic_expr = with alloc = scratch {
-        let mut flags = guard(Vec::with_capacity(body_view.exprs.len()), alloc);
+        let mut flags = guard(Vec::new(), alloc);
         flags.0.resize(body_view.exprs.len(), false);
         flags
     };
@@ -1203,7 +1196,7 @@ where
         let (Ok(start), Ok(end)) = (usize::try_from(match_range.start), usize::try_from(match_range.end)) else {
             continue;
         };
-        if item_text.get(start..end).is_none_or(|s| !s.trim_end().ends_with('?')) {
+        if item_text.get(start..end).map_or(true, |s| !s.trim_end().ends_with('?')) {
             continue;
         }
         let Some(arg_slice) = body_view.expr_lists.get(args.range()) else { continue };
@@ -1226,7 +1219,7 @@ where
     // 3. Binding hints: locals, match arms (including narrowed union residuals), if-let, closure params.
     if opts.bindings {
         let mut skip_pat = with alloc = scratch {
-            let mut flags = guard(Vec::with_capacity(body_view.pats.len()), alloc);
+            let mut flags = guard(Vec::new(), alloc);
             flags.0.resize(body_view.pats.len(), false);
             flags
         };
@@ -1238,23 +1231,24 @@ where
         }
         // Skip `let pat: ConcreteTy = ...` when the annotation has no `_` hole.
         for stmt in body_view.stmts {
-            if let Stmt::Let { pat, ty: Some(ann_ty), .. } = *stmt
-                && !has_infer_hole(body_view.types, ann_ty, alloc)
-            {
-                with alloc = scratch { mark_pat_tree(body_view, pat, skip_pat) };
+            if let Stmt::Let { pat, ty: Some(ann_ty), .. } = *stmt {
+                if has_infer_hole(body_view.types, ann_ty, alloc) != Some(true) {
+                    with alloc = scratch { mark_pat_tree(body_view, pat, skip_pat) };
+                }
             }
         }
         // Skip explicitly typed closure parameters.
         for expr in body_view.exprs {
-            if let Expr::Closure { params, param_tys, .. } = *expr
-                && let Some(p_slice) = body_view.pat_lists.get(params.range())
-                && let Some(t_slice) = body_view.opt_types.get(param_tys.range())
-            {
-                for (&p, &opt_ty) in p_slice.iter().zip(t_slice.iter()) {
-                    if let Some(ann_ty) = opt_ty
-                        && !has_infer_hole(body_view.types, ann_ty, alloc)
-                    {
-                        with alloc = scratch { mark_pat_tree(body_view, p, skip_pat) };
+            if let Expr::Closure { params, param_tys, .. } = *expr {
+                if let Some(p_slice) = body_view.pat_lists.get(params.range()) {
+                    if let Some(t_slice) = body_view.opt_types.get(param_tys.range()) {
+                        for (&p, &opt_ty) in p_slice.iter().zip(t_slice.iter()) {
+                            if let Some(ann_ty) = opt_ty {
+                                if has_infer_hole(body_view.types, ann_ty, alloc) != Some(true) {
+                                    with alloc = scratch { mark_pat_tree(body_view, p, skip_pat) };
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1266,10 +1260,10 @@ where
             }
             let Pat::Bind { name, sub, ty: written_ty, .. } = *pat else { continue };
             // Skip typed union patterns like `a: ErrA => ...`.
-            if let Some(wt) = written_ty
-                && !has_infer_hole(body_view.types, wt, alloc)
-            {
-                continue;
+            if let Some(wt) = written_ty {
+                if has_infer_hole(body_view.types, wt, alloc) != Some(true) {
+                    continue;
+                }
             }
             let Some(ident) = cx.spell(name) else { continue };
             if ident == "_" {
@@ -1372,9 +1366,10 @@ where
                     // Only show overloaded deref coercions when target type differs from
                     // the expression's inner referenced type (e.g. `&String -> str`).
                     let src_ty = checked.expr_ty.get(eid.ix()).copied();
-                    let redundant = src_ty.is_some_and(|st| match checked_tys.node(st) {
-                        Ok(PNode::Ref(_, inner)) => inner == target_ty,
-                        _ => st == target_ty,
+                    let redundant = src_ty.is_some_and(|st| if let Ok(PNode::Ref(_, inner)) = checked_tys.node(st) {
+                        inner == target_ty
+                    } else {
+                        st == target_ty
                     });
                     if redundant {
                         continue;
@@ -1477,7 +1472,15 @@ fn mark_expr_shallow_synthetic(body: &BodyView<'_>, root: ExprId, marked: &mut [
                     }
                 }
             }
-            _ => {}
+            Expr::Return { value: None } | Expr::Break { value: None, .. } | Expr::Missing | Expr::Lit(..) | Expr::Local(..)
+            | Expr::Path(..) | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+            | Expr::Loop { .. } | Expr::Continue { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+            | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+            | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..)
+            | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. }
+            | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
         }
     }
 }
@@ -1488,7 +1491,7 @@ fn is_result_error_hole<A: Allocator + Copy>(store: &Store<'_>, owner: ItemKey, 
     let Ok(PNode::Adt(_, args)) = tys.node(head.output) else { return false };
     let Ok(slice) = tys.list(args) else { return false };
     let (Some(&ok_ty), Some(&err_ty)) = (slice.first(), slice.get(1)) else { return false };
-    slice.len() == 2 && !has_infer_hole(tys, ok_ty, alloc) && has_infer_hole(tys, err_ty, alloc)
+    slice.len() == 2 && has_infer_hole(tys, ok_ty, alloc) == Some(false) && has_infer_hole(tys, err_ty, alloc) == Some(true)
 }
 
 fn find_fru_ty(fru_indices: &[u32], fru_tys: &[PTy], wanted: u32) -> Option<PTy> {
@@ -1521,35 +1524,43 @@ fn write_default_field_entry<'a, 'n, S, A>(
     if let Some(et) = expr_ty {
         match checked_tys.node(et) {
             Ok(PNode::Record(schema, fields_list)) => {
-                if let Some(names) = checked_tys.record_names(schema)
-                    && let Some(&nm) = names.get(field_idx)
-                    && let Some(spelled) = cx.spell(nm)
-                {
-                    out.push_str(spelled);
-                    name_written = true;
+                if let Some(names) = checked_tys.record_names(schema) {
+                    if let Some(&nm) = names.get(field_idx) {
+                        if let Some(spelled) = cx.spell(nm) {
+                            out.push_str(spelled);
+                            name_written = true;
+                        }
+                    }
                 }
-                if let Ok(list) = checked_tys.list(fields_list)
-                    && let Some(&ty) = list.get(field_idx)
-                {
-                    fallback_ty = Some((checked_tys, ty));
+                if let Ok(list) = checked_tys.list(fields_list) {
+                    if let Some(&ty) = list.get(field_idx) {
+                        fallback_ty = Some((checked_tys, ty));
+                    }
                 }
             }
             Ok(PNode::Adt(adt_key, _)) => {
                 if let Some(adt) = cx.store.adts.get(&adt_key) {
                     let variant_idx = find_expr_variant(checked, eid).unwrap_or(0);
-                    if let Some(variant) = adt.variants.get(variant_idx)
-                        && let Some(fields) = adt.fields.get(variant.fields.range())
-                        && let Some(field) = fields.get(field_idx)
-                    {
-                        if let Some(spelled) = cx.spell(field.name) {
-                            out.push_str(spelled);
-                            name_written = true;
+                    if let Some(variant) = adt.variants.as_slice().get(variant_idx) {
+                        if let Some(fields) = adt.fields.as_slice().get(variant.fields.range()) {
+                            if let Some(field) = fields.get(field_idx) {
+                                if let Some(spelled) = cx.spell(field.name) {
+                                    out.push_str(spelled);
+                                    name_written = true;
+                                }
+                                fallback_ty = Some((cx.store.tys.view(), field.ty));
+                            }
                         }
-                        fallback_ty = Some((cx.store.tys.view(), field.ty));
                     }
                 }
             }
-            _ => {}
+            Ok(PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+               | PNode::Tuple(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+               | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+               | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+               | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+               | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+               | PNode::ExAuto(..) | PNode::Foreign(..)) | Err(_) => {}
         }
     }
 
@@ -1564,11 +1575,11 @@ fn write_default_field_entry<'a, 'n, S, A>(
             return;
         }
     }
-    if let Some((tys_view, ty)) = fallback_ty
-        && !matches!(tys_view.node(ty), Ok(PNode::Error | PNode::Infer))
-    {
-        out.push_str(": ");
-        format_ty_in(tys_view, ty, cx, out, alloc);
+    if let Some((tys_view, ty)) = fallback_ty {
+        if !matches!(tys_view.node(ty), Ok(PNode::Error | PNode::Infer)) {
+            out.push_str(": ");
+            format_ty_in(tys_view, ty, cx, out, alloc);
+        }
     }
 }
 
@@ -1579,11 +1590,12 @@ fn find_expr_variant(checked: &Checked<'_>, eid: ExprId) -> Option<usize> {
     match defs.get(at)? {
         tc::Def::Ctor { variant, .. } => usize::try_from(*variant).ok(),
         tc::Def::Adt(_) => Some(0),
-        _ => None,
+        tc::Def::Fn(_) | tc::Def::Const(_) | tc::Def::Static(..) | tc::Def::Trait(_) | tc::Def::TyParam(_)
+        | tc::Def::Prim(_) | tc::Def::SelfTy | tc::Def::Alias(_) => None,
     }
 }
 
-fn dedup_hints<A: Allocator>(hints: &mut OwnVec<Hint<A>, A>) {
+fn dedup_hints<A: Allocator + Copy>(hints: &mut SharedVec<Hint<A>, A>) {
     let mut write_at = 0usize;
     for read_at in 0..hints.len() {
         let is_dup = write_at > 0 && {
@@ -1595,7 +1607,7 @@ fn dedup_hints<A: Allocator>(hints: &mut OwnVec<Hint<A>, A>) {
                         && p.kind == c.kind
                         && p.label.as_str() == c.label.as_str()
                 }
-                _ => false,
+                (None, _) | (Some(_), None) => false,
             }
         };
         if !is_dup {
@@ -1633,10 +1645,10 @@ where
     if has_leading_keyword(head_prefix, "const") {
         sig.push_str("const ");
     }
-    if let Some(head) = cx.store.fns.get(&owner)
-        && head.header.safety == Safety::Unsafe
-    {
-        sig.push_str("unsafe ");
+    if let Some(head) = cx.store.fns.get(&owner) {
+        if head.header.safety == Safety::Unsafe {
+            sig.push_str("unsafe ");
+        }
     }
     sig.push_str("fn ");
     sig.push_str(fn_name);
@@ -1703,7 +1715,7 @@ fn has_leading_keyword(header: &str, kw: &str) -> bool {
                             break;
                         }
                     }
-                    _ => {}
+                    Some(_) | None => {}
                 }
                 i += 1;
             }
@@ -1842,7 +1854,7 @@ fn short_impl_target(header: &str) -> &str {
 /// matching function or method.
 ///
 /// Detailed result of [`inspect_source_detailed`] preserving partial-check stats.
-pub(super) struct DetailedInspect<A: Allocator> {
+pub(super) struct DetailedInspect<A: Allocator + Copy> {
     pub(super) output: InspectOutput<A>,
     pub(super) skipped: u32,
     pub(super) first_failure: Option<OwnString<Alloc<'static>>>,
@@ -1861,10 +1873,10 @@ pub fn inspect_source<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<InspectOutput<A>, InspectError> {
     let detailed = inspect_source_detailed(source, edition, filter_item, opts, store_alloc, alloc)?;
-    if detailed.output.items.is_empty()
-        && let Some(message) = detailed.first_failure
-    {
-        return Err(InspectError::CheckFailed { message });
+    if detailed.output.items.is_empty() {
+        if let Some(message) = detailed.first_failure {
+            return Err(InspectError::CheckFailed { message });
+        }
     }
     Ok(detailed.output)
 }
@@ -1903,7 +1915,13 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
         bin_exes: BinNames::NONE,
         meta: None,
     };
-    let crate_env = CrateEnv::of(facts, store_alloc).map_err(|_| InspectError::CrateEnv)?;
+    let crate_env = CrateEnv::of(facts, store_alloc).map_err(|why| {
+        let mut message = OwnString::new_in(store_alloc);
+        if write!(message, "{why}").is_err() {
+            message.push_str(" (failed to format crate environment error)");
+        }
+        InspectError::CrateEnv { message }
+    })?;
     let one_source = OneSource { text: source, env: crate_env };
     let target_cfg = Cfg::of(&Target::AARCH64_APPLE_DARWIN, &[], bump.alloc());
     let input = CrateInput {
@@ -1947,7 +1965,7 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                 let Some(name) = it.name else { continue };
                 let byte_start = match NamesSource::item_start(&names, lib_key) {
                     Some((At::File(0), off)) => usize::try_from(off).unwrap_or(0),
-                    _ => source.find(it.text).unwrap_or(0),
+                    Some((At::File(_) | At::Expansion(_), _)) | None => source.find(it.text).unwrap_or(0),
                 };
                 with alloc = scratch {
                     candidates.0.push(FnCandidate::Free {
@@ -1962,7 +1980,7 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                 let Some(impl_it) = NamesSource::text_of(&names, lib_key) else { continue };
                 let container_start = match NamesSource::item_start(&names, lib_key) {
                     Some((At::File(0), off)) => usize::try_from(off).unwrap_or(0),
-                    _ => source.find(impl_it.text).unwrap_or(0),
+                    Some((At::File(_) | At::Expansion(_), _)) | None => source.find(impl_it.text).unwrap_or(0),
                 };
                 let container_name = impl_it.impl_header.map_or("impl", short_impl_target);
                 let mut search_from = 0usize;
@@ -1990,13 +2008,16 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                     }
                 });
             }
-            _ => {}
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Const
+            | ItemKind::Static | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2 | ItemKind::TraitAlias
+            | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => {}
         }
     }
 
     candidates.0.as_mut_slice().sort_by_key(FnCandidate::byte_start);
 
-    let mut items: OwnVec<InspectedItem<A>, A> = OwnVec::new_in(alloc);
+    let mut items: SharedVec<InspectedItem<A>, A> = SharedVec::new_in(alloc);
     let mut matched_any = false;
     let mut skipped: u32 = 0;
     let mut first_failure: Option<OwnString<Alloc<'static>>> = None;
@@ -2150,7 +2171,7 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
         let end_probe = byte_end.saturating_sub(1).max(byte_start);
         let (end_line, _) = line_index.line_col(source, end_probe);
 
-        items.push(InspectedItem {
+        items.push_in(InspectedItem {
             name: display_name,
             signature,
             inferred_output,
@@ -2203,10 +2224,8 @@ fn lower_with_consts<'n>(
     let mut lens = 0u32;
     loop {
         match lower(&mut front.keys, store) {
-            Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. })
-            | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. })
-                if lens < MOST_LENS =>
-            {
+            Err(error) if lens < MOST_LENS => {
+                let Some(c) = error.need_const() else { return Err(LowerStepError::Body(error)) };
                 lens += 1;
                 let mut records = Records {
                     names,
@@ -2232,7 +2251,7 @@ fn lower_with_consts<'n>(
 pub fn render_annotated<A: Allocator + Copy>(output: &InspectOutput<A>, alloc: A) -> OwnString<A> {
     let source = output.source.as_str();
     let lines = LineIndex::new(source, alloc);
-    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2), alloc);
+    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2).min(65536), alloc);
 
     // Compute line-number gutter width from the last inspected line.
     let max_line = output.items.iter().map(|it| it.end_line).max().unwrap_or(1);
@@ -2413,7 +2432,10 @@ pub(super) fn write_json_str<A: Allocator>(s: &str, out: &mut OwnString<A>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BLAZE_EDITION, HintKind, InspectOpts, OwnString, RUST_2024, inspect_source,
+        render_annotated, render_json,
+    };
 
     const BLAZE_PRELUDE: &str = "#![blaze::records]
 #![blaze::error_unions]
@@ -2544,22 +2566,24 @@ fn dispatch(mode: u32) -> u32 {
 ",
         );
 
-        let out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("load"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect load");
+        let out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("load"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect load",
+        );
         assert_eq!(out.items.len(), 1);
-        let load = out.items.first().expect("load item");
+        let load = crate::must_some(out.items.first(), "load item");
         assert_eq!(load.name.as_str(), "load");
         let sig = load.signature.as_str();
         assert!(sig.contains("pub fn load(mode: u32) -> Result<u32, "), "sig: {sig}");
         assert!(sig.contains("ErrA") && sig.contains("ErrB") && sig.contains("ErrC"), "sig: {sig}");
-        let err_set = load.inferred_error_set.as_ref().expect("inferred_error_set");
+        let err_set = crate::must_some(load.inferred_error_set.as_ref(), "inferred_error_set");
         assert!(
             err_set.as_str().contains("ErrA")
                 && err_set.as_str().contains("ErrB")
@@ -2594,16 +2618,18 @@ fn dispatch(mode: u32) -> u32 {
         assert!(json.as_str().contains("\"kind\": \"try_propagate\""));
 
         // Inspect `dispatch` to verify narrowed residual binding types (`rest` -> 2-member union, `c` -> `ErrC`).
-        let disp_out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("dispatch"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect dispatch");
-        let disp = disp_out.items.first().expect("dispatch item");
+        let disp_out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("dispatch"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect dispatch",
+        );
+        let disp = crate::must_some(disp_out.items.first(), "dispatch item");
         assert!(
             disp.hints.iter().any(|h| h.kind == HintKind::Binding && h.label.as_str().contains("ErrB") && h.label.as_str().contains("ErrC")),
             "expected narrowed residual 2-member union binding for `rest`: {:?}",
@@ -2644,16 +2670,18 @@ fn demo() -> u32 {
 ",
         );
 
-        let out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("demo"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect demo");
-        let demo = out.items.first().expect("demo item");
+        let out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("demo"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect demo",
+        );
+        let demo = crate::must_some(out.items.first(), "demo item");
         assert!(
             demo.hints.iter().any(|h| h.kind == HintKind::DefaultFields && h.label.as_str().contains("b: u32")),
             "expected DefaultFields b: u32 hint: {:?}",
@@ -2670,16 +2698,18 @@ fn demo() -> u32 {
             demo.hints
         );
 
-        let rec_out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("make_rec"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect make_rec");
-        let rec = rec_out.items.first().expect("make_rec item");
+        let rec_out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("make_rec"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect make_rec",
+        );
+        let rec = crate::must_some(rec_out.items.first(), "make_rec item");
         assert_eq!(
             rec.inferred_output.as_ref().map(OwnString::as_str),
             Some("{ a: u32, b: u32 }")
@@ -2697,10 +2727,12 @@ fn double(x: u32) -> _ {
     z
 }
 ";
-        let out = inspect_source(src, RUST_2024, None, InspectOpts::default(), alloc, alloc)
-            .expect("inspect plain rust");
+        let out = crate::must_ok(
+            inspect_source(src, RUST_2024, None, InspectOpts::default(), alloc, alloc),
+            "inspect plain rust",
+        );
         assert_eq!(out.items.len(), 1);
-        let f = out.items.first().expect("double");
+        let f = crate::must_some(out.items.first(), "double");
         assert_eq!(f.signature.as_str(), "fn double(x: u32) -> u32");
         assert!(
             f.hints.iter().any(|h| h.kind == HintKind::Binding && h.label.as_str() == ": u32"),

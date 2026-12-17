@@ -3,9 +3,9 @@
 use core::alloc::Allocator;
 
 use blaze_data::Int;
-use blaze_own::Vec;
+use blaze_own::{Int as _, Vec};
 
-use crate::{major, wide};
+use crate::{Event, major, wide};
 
 pub(crate) const FALSE: u8 = 0xf4;
 pub(crate) const TRUE: u8 = 0xf5;
@@ -19,31 +19,90 @@ pub(crate) const NAN_HALF: u16 = 0x7e00;
 /// A head of `major` and `n` in its shortest form, for a sink that is not a blaze-own `Vec`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Head {
-    bytes: [u8; 9],
-    len: usize,
+    bytes: HeadBytes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeadBytes {
+    Inline([u8; 1]),
+    Byte([u8; 2]),
+    Short([u8; 3]),
+    Word([u8; 5]),
+    Long([u8; 9]),
 }
 
 impl Head {
     pub fn new(major: u8, n: u64) -> Head {
         let major = major << 5;
-        let be = n.to_be_bytes();
-        let mut bytes = [0u8; 9];
-        let (info, len) = match n {
-            0..=23 => (be[7], 1),
-            24..=0xff => (24, 2),
-            0x100..=0xffff => (25, 3),
-            0x1_0000..=0xffff_ffff => (26, 5),
-            _ => (27, 9),
+        let [a, b, c, d, e, f, g, h] = n.to_be_bytes();
+        let bytes = match n {
+            0..=23 => HeadBytes::Inline([major | h]),
+            24..=0xff => HeadBytes::Byte([major | 24, h]),
+            0x100..=0xffff => HeadBytes::Short([major | 25, g, h]),
+            0x1_0000..=0xffff_ffff => HeadBytes::Word([major | 26, e, f, g, h]),
+            _ => HeadBytes::Long([major | 27, a, b, c, d, e, f, g, h]),
         };
-        bytes[0] = major | info;
-        if len > 1 {
-            bytes[1..len].copy_from_slice(&be[9 - len..]);
-        }
-        Head { bytes, len }
+        Head { bytes }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        match &self.bytes {
+            HeadBytes::Inline(bytes) => bytes,
+            HeadBytes::Byte(bytes) => bytes,
+            HeadBytes::Short(bytes) => bytes,
+            HeadBytes::Word(bytes) => bytes,
+            HeadBytes::Long(bytes) => bytes,
+        }
+    }
+
+    fn integer(n: Int) -> Self {
+        // Int spans i64::MIN through u64::MAX. For negatives, !v = -1 - v.
+        let v = n.as_i128();
+        if v < 0 {
+            Self::new(major::NEGATIVE, (!v).truncate_to::<u64>())
+        } else {
+            Self::new(major::UINT, v.truncate_to::<u64>())
+        }
+    }
+
+    fn float(x: f64) -> Self {
+        let half = if x.is_nan() { Some(NAN_HALF) } else { to_half(x) };
+        let bytes = if let Some(half) = half {
+            let [a, b] = half.to_be_bytes();
+            HeadBytes::Short([HALF, a, b])
+        } else if let Some(single) = to_single(x) {
+            let [a, b, c, d] = single.to_bits().to_be_bytes();
+            HeadBytes::Word([SINGLE, a, b, c, d])
+        } else {
+            let [a, b, c, d, e, f, g, h] = x.to_bits().to_be_bytes();
+            HeadBytes::Long([DOUBLE, a, b, c, d, e, f, g, h])
+        };
+        Self { bytes }
+    }
+
+    pub(crate) fn append<A: Allocator>(&self, out: &mut Vec<u8, A>, payload: &[u8]) {
+        // Reserve the complete item before appending either part.
+        out.reserve(self.as_bytes().len().saturating_add(payload.len()));
+        out.extend_from_slice(self.as_bytes());
+        out.extend_from_slice(payload);
+    }
+}
+
+impl<'a> Event<'a> {
+    /// Definite-length containers need no closing bytes.
+    pub(crate) fn parts(self) -> Option<(Head, &'a [u8])> {
+        let head = match self {
+            Self::Null => Head { bytes: HeadBytes::Inline([NULL]) },
+            Self::Bool(b) => Head { bytes: HeadBytes::Inline([if b { TRUE } else { FALSE }]) },
+            Self::Int(n) => Head::integer(n),
+            Self::Float(x) => Head::float(x),
+            Self::Bytes(bytes) => return Some((Head::new(major::BYTES, wide(bytes.len())), bytes)),
+            Self::Text(t) | Self::Key(t) => return Some((Head::new(major::TEXT, wide(t.len())), t.as_bytes())),
+            Self::StartList { len } => Head::new(major::ARRAY, wide(len)),
+            Self::StartMap { len } => Head::new(major::MAP, wide(len)),
+            Self::EndList | Self::EndMap => return None,
+        };
+        Some((head, &[]))
     }
 }
 
@@ -58,43 +117,32 @@ pub const fn head_len(n: u64) -> usize {
     }
 }
 
-fn head<A: Allocator>(out: &mut Vec<u8, A>, major: u8, n: u64) {
-    out.extend_from_slice(Head::new(major, n).as_bytes());
-}
-
 pub fn uint<A: Allocator>(out: &mut Vec<u8, A>, n: u64) {
-    head(out, major::UINT, n);
+    out.extend_from_slice(Head::new(major::UINT, n).as_bytes());
 }
 
 /// The negative integer `-1 - n`.
 pub fn negative<A: Allocator>(out: &mut Vec<u8, A>, n: u64) {
-    head(out, major::NEGATIVE, n);
+    out.extend_from_slice(Head::new(major::NEGATIVE, n).as_bytes());
 }
 
 /// An integer of either sign.
 pub fn int<A: Allocator>(out: &mut Vec<u8, A>, n: Int) {
-    match n.as_u64() {
-        Some(n) => uint(out, n),
-        None => match n.as_i64() {
-            // -1 - (!v) == v, and !v >= 0 for a negative v.
-            Some(v) => negative(out, (!v).cast_unsigned()),
-            None => unreachable!("an Int is a u64 or a negative i64"),
-        },
-    }
+    out.extend_from_slice(Head::integer(n).as_bytes());
 }
 
 pub fn bytes<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    head(out, major::BYTES, wide(bytes.len()));
+    out.extend_from_slice(Head::new(major::BYTES, wide(bytes.len())).as_bytes());
     out.extend_from_slice(bytes);
 }
 
 /// The head of a byte string of `len` bytes, which the caller appends (from parts).
 pub fn bytes_head<A: Allocator>(out: &mut Vec<u8, A>, len: usize) {
-    head(out, major::BYTES, wide(len));
+    out.extend_from_slice(Head::new(major::BYTES, wide(len)).as_bytes());
 }
 
 pub fn text<A: Allocator>(out: &mut Vec<u8, A>, text: &str) {
-    head(out, major::TEXT, wide(text.len()));
+    out.extend_from_slice(Head::new(major::TEXT, wide(text.len())).as_bytes());
     out.extend_from_slice(text.as_bytes());
 }
 
@@ -108,73 +156,65 @@ pub fn null<A: Allocator>(out: &mut Vec<u8, A>) {
 
 /// The head of an array of `len` items, which follow it.
 pub fn array<A: Allocator>(out: &mut Vec<u8, A>, len: u64) {
-    head(out, major::ARRAY, len);
+    out.extend_from_slice(Head::new(major::ARRAY, len).as_bytes());
 }
 
 /// The head of a map of `len` entries, whose keys and values follow, keys in order.
 pub fn map<A: Allocator>(out: &mut Vec<u8, A>, len: u64) {
-    head(out, major::MAP, len);
+    out.extend_from_slice(Head::new(major::MAP, len).as_bytes());
 }
 
 /// `x` in the shortest of half, single and double precision that holds it exactly; every NaN
 /// as `f9 7e00`.
 pub fn float<A: Allocator>(out: &mut Vec<u8, A>, x: f64) {
-    if x.is_nan() {
-        out.push(HALF);
-        out.extend_from_slice(&NAN_HALF.to_be_bytes());
-    } else if let Some(half) = to_half(x) {
-        out.push(HALF);
-        out.extend_from_slice(&half.to_be_bytes());
-    } else if let Some(single) = to_single(x) {
-        out.push(SINGLE);
-        out.extend_from_slice(&single.to_bits().to_be_bytes());
-    } else {
-        out.push(DOUBLE);
-        out.extend_from_slice(&x.to_bits().to_be_bytes());
-    }
+    out.extend_from_slice(Head::float(x).as_bytes());
 }
 
 /// `x` as a single if that is exact.
 pub(crate) fn to_single(x: f64) -> Option<f32> {
-    // Rounds to nearest (the one float narrowing core has); exact when it comes back with the
-    // same bits.
-    let single = x as f32;
-    (f64::from(single).to_bits() == x.to_bits()).then_some(single)
+    exact_bits(x, 23, 127, 0x8000_0000).map(f32::from_bits)
 }
 
-/// `x` (not NaN) as a half's bits if that is exact.
+/// `x` as a half's bits if that is exact.
 pub(crate) fn to_half(x: f64) -> Option<u16> {
+    let bits = exact_bits(x, 10, 15, 0x8000)?;
+    let Ok(half) = u16::try_from(bits) else { return None };
+    Some(half)
+}
+
+/// Rebase a double into binary16 or binary32 without rounding. NaNs have
+/// their own canonical encoding and never enter the numeric path.
+fn exact_bits(x: f64, fraction: u32, bias: i64, sign_bit: u32) -> Option<u32> {
+    let sign = if x.is_sign_negative() { sign_bit } else { 0 };
     let bits = x.to_bits();
-    let sign = if bits >> 63 == 1 { 0x8000u16 } else { 0 };
     let exp = (bits >> 52) & 0x7ff;
     let mantissa = bits & ((1 << 52) - 1);
     if exp == 0x7ff {
-        return Some(sign | 0x7c00);
+        return (mantissa == 0).then_some(sign | (sign_bit - (1 << fraction)));
     }
     if exp == 0 {
-        // Zero, or a double's subnormal, far below a half's least.
+        // A double subnormal is smaller than either format's least value.
         return (mantissa == 0).then_some(sign);
     }
-    let e = i64::try_from(exp).unwrap_or_else(|_| unreachable!("eleven bits")) - 1023;
-    let low = |n: u32| -> u16 { u16::try_from(n).unwrap_or_else(|_| unreachable!("fits a half")) };
-    if (-14..=15).contains(&e) {
-        if mantissa & ((1 << 42) - 1) != 0 {
-            return None;
-        }
-        let biased = u32::try_from(e + 15).unwrap_or_else(|_| unreachable!("1..=30"));
-        let top = u32::try_from(mantissa >> 42).unwrap_or_else(|_| unreachable!("ten bits"));
-        return Some(sign | low(biased << 10) | low(top));
+    // The 11-bit exponent has a clear sign bit. Keep Stage-0's native-byte conversion.
+    let biased = i64::from_ne_bytes(exp.to_ne_bytes()) - 1023 + bias;
+    if biased > 2 * bias {
+        return None;
     }
-    if (-24..-14).contains(&e) {
-        let full = (1u64 << 52) | mantissa;
-        let shift = u32::try_from(28 - e).unwrap_or_else(|_| unreachable!("43..=52"));
-        if full & ((1 << shift) - 1) != 0 {
-            return None;
-        }
-        let m = u32::try_from(full >> shift).unwrap_or_else(|_| unreachable!("under 1024"));
-        return Some(sign | low(m));
+    // Subnormals store the leading one explicitly at exponent 1 - bias.
+    let (exponent, significand, extra) = if biased < 1 {
+        let Ok(extra) = u32::try_from(1 - biased) else { return None };
+        (0, (1u64 << 52) | mantissa, extra)
+    } else {
+        let Ok(exponent) = u32::try_from(biased) else { return None };
+        (exponent, mantissa, 0)
+    };
+    let shift = 52 - fraction + extra;
+    if significand.trailing_zeros() < shift {
+        return None;
     }
-    None
+    let Ok(field) = u32::try_from(significand.checked_shr(shift)?) else { return None };
+    Some(sign | (exponent << fraction) | field)
 }
 
 /// A half's bits as the double it is.

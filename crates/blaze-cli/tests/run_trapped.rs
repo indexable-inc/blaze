@@ -33,6 +33,7 @@ fn a_trap_is_said_by_the_function_s_path_and_its_reason() {
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

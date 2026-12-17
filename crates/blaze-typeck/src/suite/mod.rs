@@ -82,6 +82,7 @@ mod impl_const_params;
 mod impl_sig;
 mod index_arg_coerce;
 mod instance_holes;
+mod instance_regions;
 mod infer_const_arg;
 mod legacy_const;
 mod lower_forms;
@@ -136,6 +137,7 @@ mod why_maybe;
 mod suggest;
 mod where_const;
 mod where_projection;
+mod wildcard_enum_match;
 mod env_shadow_projection;
 mod promote;
 mod reborrow_capture;
@@ -373,7 +375,7 @@ fn differences(fx: &Fx, b: &Bb, c: &Checked<'_>, want: &Want<'_>) -> Vec<String>
     let mut out = Vec::new();
     let types = c.types.view();
     for i in 0..b.exprs.len() {
-        let e = ExprId(i as u32);
+        let e = ExprId(crate::fixture::ordinal(i));
         let got = show(fx, types, c.expr_ty[i]);
         match want.exprs.iter().find(|(x, _)| *x == e) {
             Some((_, w)) if *w == got => {}
@@ -382,7 +384,7 @@ fn differences(fx: &Fx, b: &Bb, c: &Checked<'_>, want: &Want<'_>) -> Vec<String>
         }
     }
     for &(p, w) in want.pats {
-        let got = show(fx, types, c.local_ty[p.0 as usize]);
+        let got = show(fx, types, c.local_ty[p.ix()]);
         if got != w {
             out.push(format!("binding {}: want {w}, got {got}", p.0));
         }
@@ -1068,8 +1070,3 @@ fn solver_cases_over_terms() {
     std::eprintln!("{summary}");
     assert!(only_real.is_empty(), "{summary}\n{kinds:#?}\nfirst: {:#?}", only_real.iter().take(3).collect::<Vec<_>>());
 }
-
-/// Every control's plant is off in the cases above: each case passes with `Plant::None`, and
-/// the planted run of the same body differs. The clause type is used by the world's builder.
-#[allow(dead_code)]
-fn _uses(_: PClause) {}

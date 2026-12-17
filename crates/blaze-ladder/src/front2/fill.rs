@@ -12,14 +12,14 @@ use super::heads::Want;
 use super::keys::Keys;
 
 /// Why a question has no [`Want`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FillError {
     /// The checker key is in no row of the key map.
     UnknownKey(ItemKey),
     /// The library holds no item detail for the key.
     NoDetail(LibKey),
     /// The question is not filled from item heads (paths, lang items, buckets, bodies).
-    NotAHead(Question),
+    NotAHead(Box<Question>),
     /// A library item of a kind no want makes (a module, a `use`, a macro, an `extern` block,
     /// ..): it has no head ([`super::by_origin::item_want`]).
     NoHead(LibKey, SurfaceKind),
@@ -34,8 +34,10 @@ pub enum FillError {
     NotAContainer { member: ItemKey, container: ItemKey, class: KeyClass },
     /// An item declared in a body of a kind whose head is not made from its key (a struct,
     /// a `use`, ..: [`super::by_origin::kind_of_local`]): the item and its form.
-    LocalWithoutHead { lib: LibKey, form: &'static str },
+    LocalWithoutHead { lib: Box<LibKey>, form: &'static str },
 }
+
+const _: () = assert!(core::mem::size_of::<FillError>() <= 48);
 
 impl core::fmt::Display for FillError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -93,16 +95,19 @@ pub fn want_of<'n, S: super::source::NamesSource<'n>>(names: S, keys: &Keys, q: 
         | Question::FieldDefaults(k)
         | Question::MemberVisible(k, _)
         | Question::MemberUnstable(k, _)
-        | Question::ConstCall(k) => want_of_key(names, keys, k),
+        | Question::ConstCall(k)
+        | Question::SameCrate(k) => want_of_key(names, keys, k),
         Question::AdtHeader(k) => {
-            if let Some(lib) = keys.library_in(names, k)
-                && matches!(names.detail_of(lib), Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union))
-            {
-                Ok(Want::Head(lib))
-            } else {
-                want_of_key(names, keys, k)
+            if let Some(lib) = keys.library_in(names, k) {
+                if matches!(names.detail_of(lib), Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union)) {
+                    return Ok(Want::Head(lib));
+                }
             }
+            want_of_key(names, keys, k)
         }
-        _ => Err(FillError::NotAHead(q)),
+        Question::ImplsOf(..) | Question::Inherent(..) | Question::TraitsInScope(..)
+        | Question::Path(..) | Question::Lang(..) | Question::LangPath(..)
+        | Question::Const(..) | Question::Opaque(..) | Question::ConstHolds(..)
+        | Question::ConstParams(..) | Question::Closure(..) | Question::Coroutine(..) => Err(FillError::NotAHead(Box::new(q))),
     }
 }

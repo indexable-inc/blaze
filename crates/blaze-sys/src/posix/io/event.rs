@@ -18,22 +18,33 @@ pub use crate::linux::PollFd;
 pub use crate::linux::PollEvents;
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// What a poll waits for and what it found (`POLL*`, poll.h: the same numbers as Linux's).
-    PollEvents: i16 {
-        /// `POLLIN`. replaces libc::POLLIN.
-        IN = 0x01;
-        /// `POLLPRI`. replaces libc::POLLPRI.
-        PRI = 0x02;
-        /// `POLLOUT`. replaces libc::POLLOUT.
-        OUT = 0x04;
-        /// `POLLERR`. replaces libc::POLLERR.
-        ERR = 0x08;
-        /// `POLLHUP`. replaces libc::POLLHUP.
-        HUP = 0x10;
-        /// `POLLNVAL`. replaces libc::POLLNVAL.
-        NVAL = 0x20;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PollEventsDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for PollEventsDomain {
+    const NAME: &'static str = "PollEvents";
+}
+
+#[cfg(target_os = "macos")]
+/// What a poll waits for and what it found (`POLL*`, poll.h: the same numbers as Linux's).
+pub type PollEvents = crate::flags::Flags<i16, PollEventsDomain>;
+
+#[cfg(target_os = "macos")]
+impl PollEvents {
+    /// `POLLIN`. replaces libc::POLLIN.
+    pub const IN: Self = Self::from_bits(0x01);
+    /// `POLLPRI`. replaces libc::POLLPRI.
+    pub const PRI: Self = Self::from_bits(0x02);
+    /// `POLLOUT`. replaces libc::POLLOUT.
+    pub const OUT: Self = Self::from_bits(0x04);
+    /// `POLLERR`. replaces libc::POLLERR.
+    pub const ERR: Self = Self::from_bits(0x08);
+    /// `POLLHUP`. replaces libc::POLLHUP.
+    pub const HUP: Self = Self::from_bits(0x10);
+    /// `POLLNVAL`. replaces libc::POLLNVAL.
+    pub const NVAL: Self = Self::from_bits(0x20);
 }
 
 /// `struct pollfd` (poll.h), with [`crate::linux::PollFd`]'s methods. replaces libc::pollfd.
@@ -49,6 +60,7 @@ pub struct PollFd {
 // poll.h, macOS arm64: `int fd; short events; short revents;`.
 #[cfg(target_os = "macos")]
 const _: () = {
+    use core::mem::{align_of, size_of};
     assert!(size_of::<PollFd>() == 8);
     assert!(align_of::<PollFd>() == 4);
     assert!(core::mem::offset_of!(PollFd, fd) == 0);
@@ -80,6 +92,7 @@ pub(in crate::posix::io) mod sys_event {
 
     use crate::posix::types::nfds_t;
 
+    // SAFETY: Darwin poll.h uses the checked pollfd layout above and unsigned 32-bit nfds_t.
     unsafe extern "C" {
         /// poll.h: `int poll(struct pollfd fds[], nfds_t nfds, int timeout)`.
         #[blaze::noalloc(trusted = "POSIX poll C syscall")]
@@ -100,10 +113,10 @@ pub(in crate::posix::io) fn poll_millis(timeout: Option<Timespec>) -> c_int {
     if left.sec < 0 || left.nsec < 0 {
         return 0;
     }
-    let whole = (left.sec as u64).saturating_mul(1_000);
-    let part = (left.nsec as u64).saturating_add(999_999) / 1_000_000;
+    let whole = left.sec.unsigned_abs().saturating_mul(1_000);
+    let part = left.nsec.unsigned_abs().saturating_add(999_999) / 1_000_000;
     let millis = whole.saturating_add(part);
-    if millis > c_int::MAX as u64 { c_int::MAX } else { millis as c_int }
+    c_int::try_from(millis).unwrap_or(c_int::MAX)
 }
 
 /// `poll` of `fds` for up to `timeout` (a length of time; no limit for `None`): how many
@@ -127,14 +140,17 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Timespec>) -> Result<usize, Errn
         // SAFETY: `fds` is `fds.len()` live `struct pollfd`s (the layout asserted above) the
         // call writes `revents` of; it keeps no pointer after it returns.
         let ready = unsafe { sys_event::poll(fds.as_mut_ptr(), count, poll_millis(timeout)) };
-        super::said(ready).map(|ready| ready as usize)
+        super::said(ready).map(|ready| crate::u32_to_usize(ready.unsigned_abs()))
     }
 }
 
 // ---- kqueue (macOS) ----
 
 #[cfg(target_os = "macos")]
-pub use kq::*;
+pub use kq::{
+    Filter, Kevent, KeventFlags, KeventFlagsDomain, NoteFlags, NoteFlagsDomain, kevent,
+    kevent_uninit, kqueue,
+};
 
 /// `kqueue` and `kevent` (sys/event.h): macOS's event queue.
 #[cfg(target_os = "macos")]
@@ -171,72 +187,88 @@ mod kq {
         pub const USER: Filter = Filter(-10);
     }
 
-    flag_set! {
-        /// A kevent's `flags` (`EV_*`, sys/event.h): what a change does, and what an event
-        /// says.
-        KeventFlags: u16 {
-            /// `EV_ADD`. replaces libc::EV_ADD.
-            ADD = 0x0001;
-            /// `EV_DELETE`. replaces libc::EV_DELETE.
-            DELETE = 0x0002;
-            /// `EV_ENABLE`.
-            /// replaces libc::EV_ENABLE (blaze_sys::posix::io::KeventFlags::ENABLE; macOS only)
-            ENABLE = 0x0004;
-            /// `EV_DISABLE`.
-            /// replaces libc::EV_DISABLE (blaze_sys::posix::io::KeventFlags::DISABLE; macOS only)
-            DISABLE = 0x0008;
-            /// `EV_ONESHOT`: removed after its first event. replaces libc::EV_ONESHOT.
-            ONESHOT = 0x0010;
-            /// `EV_CLEAR`: its state is reset once it is reported. replaces libc::EV_CLEAR.
-            CLEAR = 0x0020;
-            /// `EV_RECEIPT`: a change answers with an event of its own, `EV_ERROR` set.
-            /// replaces libc::EV_RECEIPT (blaze_sys::posix::io::KeventFlags::RECEIPT; macOS only)
-            RECEIPT = 0x0040;
-            /// `EV_DISPATCH`.
-            /// replaces libc::EV_DISPATCH (blaze_sys::posix::io::KeventFlags::DISPATCH; macOS only)
-            DISPATCH = 0x0080;
-            /// `EV_ERROR` (an event only): the change failed; `data` is its errno. replaces
-            /// libc::EV_ERROR.
-            /// replaces libc::EV_ERROR (blaze_sys::posix::io::KeventFlags::ERROR; macOS only)
-            ERROR = 0x4000;
-            /// `EV_EOF` (an event only).
-            /// replaces libc::EV_EOF (blaze_sys::posix::io::KeventFlags::EOF; macOS only)
-            EOF = 0x8000;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum KeventFlagsDomain {}
+
+    impl crate::flags::Domain for KeventFlagsDomain {
+        const NAME: &'static str = "KeventFlags";
     }
 
-    flag_set! {
-        /// A kevent's `fflags` (`NOTE_*`, sys/event.h): the filter's own flags.
-        NoteFlags: u32 {
-            /// `NOTE_DELETE` ([`Filter::VNODE`]): the file was unlinked. replaces
-            /// libc::NOTE_DELETE.
-            DELETE = 0x0000_0001;
-            /// `NOTE_WRITE` ([`Filter::VNODE`]): the file was written; of a directory, an entry
-            /// was added, removed or renamed in it. replaces libc::NOTE_WRITE.
-            WRITE = 0x0000_0002;
-            /// `NOTE_EXTEND` ([`Filter::VNODE`]): the file was extended in size. replaces
-            /// libc::NOTE_EXTEND.
-            EXTEND = 0x0000_0004;
-            /// `NOTE_ATTRIB` ([`Filter::VNODE`]): the file's attributes (chmod, utimes, etc.)
-            /// changed. replaces libc::NOTE_ATTRIB.
-            ATTRIB = 0x0000_0008;
-            /// `NOTE_LINK` ([`Filter::VNODE`]): the file's link count changed. replaces
-            /// libc::NOTE_LINK.
-            LINK = 0x0000_0010;
-            /// `NOTE_RENAME` ([`Filter::VNODE`]): the file was renamed. replaces
-            /// libc::NOTE_RENAME.
-            RENAME = 0x0000_0020;
-            /// `NOTE_REVOKE` ([`Filter::VNODE`]): access to the file was revoked (revoke or
-            /// unmount). replaces libc::NOTE_REVOKE.
-            REVOKE = 0x0000_0040;
-            /// `NOTE_TRIGGER` ([`Filter::USER`]): fire the event. replaces libc::NOTE_TRIGGER.
-            TRIGGER = 0x0100_0000;
-            /// `NOTE_EXITSTATUS` ([`Filter::PROC`]): `data` holds the exit's wait status.
-            /// replaces libc::NOTE_EXITSTATUS (blaze_sys::posix::io::NoteFlags::EXIT_STATUS; macOS only)
-            EXIT_STATUS = 0x0400_0000;
-            /// `NOTE_EXIT` ([`Filter::PROC`]): the process exited. replaces libc::NOTE_EXIT.
-            EXIT = 0x8000_0000;
-        }
+    /// A kevent's `flags` (`EV_*`, sys/event.h): what a change does, and what an event
+    /// says.
+    pub type KeventFlags = crate::flags::Flags<u16, KeventFlagsDomain>;
+
+    impl KeventFlags {
+        /// `EV_ADD`. replaces libc::EV_ADD.
+        pub const ADD: Self = Self::from_bits(0x0001);
+        /// `EV_DELETE`. replaces libc::EV_DELETE.
+        pub const DELETE: Self = Self::from_bits(0x0002);
+        /// `EV_ENABLE`.
+        /// replaces libc::EV_ENABLE (blaze_sys::posix::io::KeventFlags::ENABLE; macOS only)
+        pub const ENABLE: Self = Self::from_bits(0x0004);
+        /// `EV_DISABLE`.
+        /// replaces libc::EV_DISABLE (blaze_sys::posix::io::KeventFlags::DISABLE; macOS only)
+        pub const DISABLE: Self = Self::from_bits(0x0008);
+        /// `EV_ONESHOT`: removed after its first event. replaces libc::EV_ONESHOT.
+        pub const ONESHOT: Self = Self::from_bits(0x0010);
+        /// `EV_CLEAR`: its state is reset once it is reported. replaces libc::EV_CLEAR.
+        pub const CLEAR: Self = Self::from_bits(0x0020);
+        /// `EV_RECEIPT`: a change answers with an event of its own, `EV_ERROR` set.
+        /// replaces libc::EV_RECEIPT (blaze_sys::posix::io::KeventFlags::RECEIPT; macOS only)
+        pub const RECEIPT: Self = Self::from_bits(0x0040);
+        /// `EV_DISPATCH`.
+        /// replaces libc::EV_DISPATCH (blaze_sys::posix::io::KeventFlags::DISPATCH; macOS only)
+        pub const DISPATCH: Self = Self::from_bits(0x0080);
+        /// `EV_ERROR` (an event only): the change failed; `data` is its errno. replaces
+        /// libc::EV_ERROR.
+        /// replaces libc::EV_ERROR (blaze_sys::posix::io::KeventFlags::ERROR; macOS only)
+        pub const ERROR: Self = Self::from_bits(0x4000);
+        /// `EV_EOF` (an event only).
+        /// replaces libc::EV_EOF (blaze_sys::posix::io::KeventFlags::EOF; macOS only)
+        pub const EOF: Self = Self::from_bits(0x8000);
+    }
+
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum NoteFlagsDomain {}
+
+    impl crate::flags::Domain for NoteFlagsDomain {
+        const NAME: &'static str = "NoteFlags";
+    }
+
+    /// A kevent's `fflags` (`NOTE_*`, sys/event.h): the filter's own flags.
+    pub type NoteFlags = crate::flags::Flags<u32, NoteFlagsDomain>;
+
+    impl NoteFlags {
+        /// `NOTE_DELETE` ([`Filter::VNODE`]): the file was unlinked. replaces
+        /// libc::NOTE_DELETE.
+        pub const DELETE: Self = Self::from_bits(0x0000_0001);
+        /// `NOTE_WRITE` ([`Filter::VNODE`]): the file was written; of a directory, an entry
+        /// was added, removed or renamed in it. replaces libc::NOTE_WRITE.
+        pub const WRITE: Self = Self::from_bits(0x0000_0002);
+        /// `NOTE_EXTEND` ([`Filter::VNODE`]): the file was extended in size. replaces
+        /// libc::NOTE_EXTEND.
+        pub const EXTEND: Self = Self::from_bits(0x0000_0004);
+        /// `NOTE_ATTRIB` ([`Filter::VNODE`]): the file's attributes (chmod, utimes, etc.)
+        /// changed. replaces libc::NOTE_ATTRIB.
+        pub const ATTRIB: Self = Self::from_bits(0x0000_0008);
+        /// `NOTE_LINK` ([`Filter::VNODE`]): the file's link count changed. replaces
+        /// libc::NOTE_LINK.
+        pub const LINK: Self = Self::from_bits(0x0000_0010);
+        /// `NOTE_RENAME` ([`Filter::VNODE`]): the file was renamed. replaces
+        /// libc::NOTE_RENAME.
+        pub const RENAME: Self = Self::from_bits(0x0000_0020);
+        /// `NOTE_REVOKE` ([`Filter::VNODE`]): access to the file was revoked (revoke or
+        /// unmount). replaces libc::NOTE_REVOKE.
+        pub const REVOKE: Self = Self::from_bits(0x0000_0040);
+        /// `NOTE_TRIGGER` ([`Filter::USER`]): fire the event. replaces libc::NOTE_TRIGGER.
+        pub const TRIGGER: Self = Self::from_bits(0x0100_0000);
+        /// `NOTE_EXITSTATUS` ([`Filter::PROC`]): `data` holds the exit's wait status.
+        /// replaces libc::NOTE_EXITSTATUS (blaze_sys::posix::io::NoteFlags::EXIT_STATUS; macOS only)
+        pub const EXIT_STATUS: Self = Self::from_bits(0x0400_0000);
+        /// `NOTE_EXIT` ([`Filter::PROC`]): the process exited. replaces libc::NOTE_EXIT.
+        pub const EXIT: Self = Self::from_bits(0x8000_0000);
     }
 
     /// `struct kevent` (sys/event.h), packed to 4 as the header packs it, with `udata` a
@@ -258,6 +290,7 @@ mod kq {
 
     // sys/event.h, macOS arm64 (`#pragma pack(4)`): 32 bytes, aligned 4.
     const _: () = {
+        use core::mem::{align_of, size_of};
         assert!(size_of::<Kevent>() == 32);
         assert!(align_of::<Kevent>() == 4);
         assert!(core::mem::offset_of!(Kevent, ident) == 0);
@@ -301,7 +334,11 @@ mod kq {
                 timeout,
             )
         };
-        said(written).map(|written: c_int| written as usize)
+        let written: c_int = said(written)?;
+        if written > room {
+            return Err(Errno::Io);
+        }
+        Ok(crate::u32_to_usize(written.unsigned_abs()))
     }
 
     /// [`kevent`] into room not yet initialized: the events the call wrote, the first ones of
@@ -318,7 +355,9 @@ mod kq {
     ) -> Result<&'a mut [Kevent], Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
         let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
-        // SAFETY: as `kevent`'s; the call only writes `events`, never reads it.
+        // SAFETY: the checked counts match disjoint input and output slices.
+        // MaybeUninit preserves Kevent layout and the kernel only writes the
+        // output. The optional timespec stays live and no buffer is retained.
         let written = unsafe {
             crate::macos::cold::kevent(
                 kq.raw(),
@@ -330,10 +369,13 @@ mod kq {
             )
         };
         let written: c_int = said(written)?;
-        let written = (written as usize).min(events.len());
-        // SAFETY: the call wrote `written` whole `struct kevent`s from the start of `events`
-        // (at most its room), so those slots are initialized; the borrow is `events`'s.
-        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), written) })
+        if written > room {
+            return Err(Errno::Io);
+        }
+        // SAFETY: success initializes exactly this bounded prefix of integer-only
+        // records. The exclusive slice supplies a non-null aligned pointer even
+        // when empty, and the returned borrow lasts no longer than the input.
+        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), crate::u32_to_usize(written.unsigned_abs())) })
     }
 
     #[cfg(test)]
@@ -345,7 +387,7 @@ mod kq {
         /// An empty kqueue looked at with no wait writes no event into uninitialized room.
         #[test]
         fn an_empty_queue_fills_nothing() {
-            let kq = kqueue().unwrap();
+            let kq = crate::test_support::ok(kqueue());
             let mut room = [const { MaybeUninit::<Kevent>::uninit() }; 4];
             assert_eq!(kevent_uninit(kq.fd(), &[], &mut room, Some(Timespec::ZERO)).map(|it| it.len()), Ok(0));
         }

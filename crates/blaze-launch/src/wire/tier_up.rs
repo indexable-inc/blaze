@@ -21,12 +21,12 @@ use blaze_own::Vec;
 
 use super::cbor::{Reader, Writer};
 use super::run::Symbol;
-use super::{LONGEST_FRAME, RecordId, WireError, id, variant};
+use super::{LONGEST_FRAME, List, RecordId, WireError, id, variant};
 use crate::Slot;
 use crate::sink::Bytes;
 
 /// Schema version of the background opt tier-up and mid-loop OSR wire.
-pub const TIER_UP_SCHEMA: u32 = 3;
+pub const TIER_UP_SCHEMA: u32 = 4;
 
 /// Maximum 3-bit OSR urgency (`0..=7`, matching V8's `osr_urgency > loop_depth` gating).
 pub const OSR_URGENCY_MAX: u8 = 7;
@@ -54,13 +54,15 @@ pub struct TierUpRequest {
 }
 
 /// Parent -> child delivery of a compiled opt `CodeRecord` ready for atomic slot-word swap.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct TierUpReady<'a> {
     pub slot: Slot,
     pub symbol: Symbol,
     pub record: RecordId,
     pub code_record: &'a [u8],
     pub values: &'a [u8],
+    /// Declared callee slots whose bodies were inlined into this record.
+    pub inlined: List<'a, Slot>,
 }
 
 /// Messages sent from the running child launcher to the parent over descriptor 3.
@@ -83,15 +85,16 @@ pub enum TierUpUp<'a> {
 
 /// Decodes packed little-endian `(Slot, calls)` pairs from [`TierUpUp::Heat::entries`].
 pub fn iter_heat_entries(entries: &[u8]) -> impl Iterator<Item = (Slot, u32)> + '_ {
-    entries.chunks_exact(HEAT_ENTRY_LEN).map(|chunk| {
-        let slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let calls = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        (Slot(slot), calls)
+    entries.chunks_exact(HEAT_ENTRY_LEN).filter_map(|chunk| {
+        let &[a, b, c, d, e, f, g, h] = chunk else { return None };
+        let slot = u32::from_le_bytes([a, b, c, d]);
+        let calls = u32::from_le_bytes([e, f, g, h]);
+        Some((Slot(slot), calls))
     })
 }
 
 /// Messages sent from the parent to the running child launcher over descriptor 3.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TierUpDown<'a> {
     /// Enables tiered JIT-on-call in the child with bounded threshold and inflight limit.
     Enable { threshold: u32, max_inflight: u32 },
@@ -118,7 +121,9 @@ pub enum TierUpDown<'a> {
 /// Ordinary run-wire frames (`{"id", "run", "body"}`) and patch-protocol frames
 /// (`{"id", "body", "schema"}`) always return `false`.
 pub fn is_tier_up_frame(item: &[u8]) -> bool {
-    let mut from = Reader::new(item);
+    let Ok(mut from) = Reader::frame(item) else {
+        return false;
+    };
     if from.map(3, "a tier-up message, a map of 3").is_err() {
         return false;
     }
@@ -126,6 +131,9 @@ pub fn is_tier_up_frame(item: &[u8]) -> bool {
         return false;
     }
     from.key("tu").is_ok()
+        && from.uint().is_ok()
+        && from.key("body").is_ok()
+        && from.map(1, "a body, a map of one variant").is_ok()
 }
 
 fn tier_up_frame<O: Bytes>(
@@ -143,25 +151,18 @@ fn tier_up_frame<O: Bytes>(
     to.uint(u64::from(TIER_UP_SCHEMA));
     to.text("body");
     body(&mut to);
-    let bytes = out.as_mut_slice();
-    let body_len = bytes.len() - start - 4;
-    let Some(len) = u32::try_from(body_len).ok().filter(|&n| n <= LONGEST_FRAME) else {
-        out.truncate(start);
-        return Err(WireError::Long { len: u64::try_from(body_len).unwrap_or(u64::MAX) });
-    };
-    bytes[start..start + 4].copy_from_slice(&len.to_be_bytes());
-    Ok(())
+    super::finish_frame(out, start, LONGEST_FRAME)
 }
 
 fn tier_up_envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
-    let mut from = Reader::new(item);
+    let mut from = Reader::frame(item)?;
     from.map(3, "a tier-up message, a map of 3")?;
     from.key("id")?;
     let msg_id = from.uint()?;
     from.key("tu")?;
     let said = from.uint()?;
     if said != u64::from(TIER_UP_SCHEMA) {
-        return Err(WireError::RunSchema { said });
+        return Err(WireError::TierUpSchema { said });
     }
     from.key("body")?;
     Ok((msg_id, from))
@@ -225,7 +226,7 @@ impl<'a> TierUpUp<'a> {
                 from.key("entries")?;
                 let entries_at = from.at();
                 let entries = from.bytes()?;
-                if !entries.len().is_multiple_of(HEAT_ENTRY_LEN) || entries.len() > MAX_HEAT_BYTES {
+                if entries.len() % HEAT_ENTRY_LEN != 0 || entries.len() > MAX_HEAT_BYTES {
                     return Err(WireError::Range {
                         at: entries_at,
                         what: "tier-up heat entries must be a bounded multiple of 8 bytes",
@@ -282,9 +283,8 @@ impl<'a> TierUpDown<'a> {
                 to.text("max_inflight");
                 to.uint(u64::from(max_inflight));
             }
-            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
-                // Canonical key order: "slot"(4), "record"(6), "symbol"(6), "values"(6), "code_record"(11).
-                variant(to, "TierUpReady", 5);
+            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values, inlined }) => {
+                variant(to, "TierUpReady", 6);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("record");
@@ -293,6 +293,8 @@ impl<'a> TierUpDown<'a> {
                 to.bytes(&symbol.0);
                 to.text("values");
                 to.bytes(values);
+                to.text("inlined");
+                inlined.write(to);
                 to.text("code_record");
                 to.bytes(code_record);
             }
@@ -346,22 +348,23 @@ impl<'a> TierUpDown<'a> {
                 TierUpDown::Enable { threshold, max_inflight }
             }
             "TierUpReady" => {
-                from.map(5, "TierUpReady, a map of 5")?;
+                from.map(6, "TierUpReady, a map of 6")?;
                 from.key("slot")?;
                 let slot = Slot(from.uint32("a slot past the 32 bits a table has")?);
                 from.key("record")?;
                 let record = RecordId(id(&mut from, "a record id is 32 bytes")?);
                 from.key("symbol")?;
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
-                from.key("values")?;
-                let values = from.bytes()?;
+                let values = super::run::position_values(&mut from)?;
+                from.key("inlined")?;
+                let inlined = List::read(&mut from)?;
                 from.key("code_record")?;
                 let code_at = from.at();
                 let code_record = from.bytes()?;
                 if code_record.is_empty() {
                     return Err(WireError::Range { at: code_at, what: "an empty opt code record" });
                 }
-                TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values })
+                TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values, inlined })
             }
             "TierUpSkip" => {
                 from.map(2, "TierUpSkip, a map of 2")?;
@@ -381,8 +384,7 @@ impl<'a> TierUpDown<'a> {
                 let record = RecordId(id(&mut from, "a record id is 32 bytes")?);
                 from.key("symbol")?;
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
-                from.key("values")?;
-                let values = from.bytes()?;
+                let values = super::run::position_values(&mut from)?;
                 from.key("code_record")?;
                 let code_at = from.at();
                 let code_record = from.bytes()?;
@@ -417,6 +419,8 @@ mod tests {
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
+        // The frame ends immediately after "tu", before its schema or body.
+        assert!(!is_tier_up_frame(&item[..8]));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpUp::decode(item), Ok((9, req)));
         assert!(TierUpDown::decode(item).is_err());
@@ -424,6 +428,9 @@ mod tests {
         for cut in 0..item.len() {
             assert!(TierUpUp::decode(&item[..cut]).is_err());
         }
+        let at = item.len();
+        (&mut *buf, alloc).extend_from_slice(&[0]);
+        assert_eq!(TierUpUp::decode(&buf[4..]), Err(WireError::Left { at }));
 
         let enable = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 32 };
         buf.clear();
@@ -432,6 +439,9 @@ mod tests {
         assert!(is_tier_up_frame(item));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpDown::decode(item), Ok((1, enable)));
+        let at = item.len();
+        (&mut *buf, alloc).extend_from_slice(&[0]);
+        assert_eq!(TierUpDown::decode(&buf[4..]), Err(WireError::Left { at }));
 
         let ready = TierUpDown::Ready(TierUpReady {
             slot: Slot(17),
@@ -439,6 +449,7 @@ mod tests {
             record: RecordId([0x99; 32]),
             code_record: b"opt-code-record-bytes",
             values: &[1, 0, 0, 0],
+            inlined: List::of(&[Slot(1), Slot(256), Slot(u32::MAX)]),
         });
         buf.clear();
         ready.encode_into(10, &mut (&mut *buf, alloc)).expect("encode TierUpReady");
@@ -478,6 +489,7 @@ mod tests {
             record: RecordId([2; 32]),
             code_record: &[],
             values: &[],
+            inlined: List::of(&[]),
         });
         buf.clear();
         empty.encode_into(2, &mut (&mut *buf, alloc)).expect("encode empty");

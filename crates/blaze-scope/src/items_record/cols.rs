@@ -7,7 +7,7 @@
 //! sub-columns end to end. A sub-column whose values are all equal to its default is omitted
 //! (length 0), so small crates and sparse fields pay zero bytes.
 
-use blaze_columns::enc::{EncError, IdView, IntPolicy, IntView, encode_ids, encode_ints};
+use blaze_columns::enc::{IdView, IntPolicy, IntView, encode_ids, encode_ints};
 use blaze_own::Alloc;
 use blaze_surface::RecordBytes;
 
@@ -27,7 +27,7 @@ pub(super) fn int_col_bound(rows: usize) -> usize {
     const ENTRY: usize = 24;
     const PAD: usize = 8;
     5usize
-        .saturating_add(rows.div_ceil(BLOCK).saturating_mul(ENTRY))
+        .saturating_add((1 + (rows - 1) / BLOCK).saturating_mul(ENTRY))
         .saturating_add(rows.saturating_mul(8))
         .saturating_add(PAD)
 }
@@ -51,28 +51,20 @@ pub(super) type ImplCol = (u64, u64, u64, u64, u64, u64, u64, [u8; 32], [u8; 32]
 pub(super) type BucketCol = (u64, [u8; 32], [u8; 32], u64);
 pub(super) type VariantCol = ([u8; 32], u64);
 
-fn map_enc(err: EncError, what: &'static str) -> ItemsRecordError {
-    match err {
-        EncError::TooLong { .. } | EncError::Alloc(_) => ItemsRecordError::TooBig { what },
-        EncError::Corrupt { at, .. } | EncError::Buffer { index: at, .. } => ItemsRecordError::Short { what, at },
-    }
-}
-
 /// Appends an optional integer column: 0 bytes when every value equals `default`, else a
 /// constant-time [`IntView`] column under [`IntPolicy::CONSTANT`].
 pub(super) fn encode_opt_u64(
     values: &[u64],
     default: u64,
     what: &'static str,
-    alloc: Alloc<'_>,
-    scratch: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    scratch: &mut blaze_own::cap::Vec<u8>,
     out: &mut RecordBytes<'_>,
-) -> Result<u32, ItemsRecordError> {
+) -> Result<u32, ItemsRecordError> using alloc: Alloc<'_> {
     if values.iter().all(|&v| v == default) {
         return Ok(0);
     }
     scratch.clear();
-    let choice = encode_ints(values, IntPolicy::CONSTANT, alloc, scratch).map_err(|e| map_enc(e, what))?;
+    let choice = encode_ints(values, IntPolicy::CONSTANT, scratch).map_err(|why| ItemsRecordError::Column { what, at: out.len(), why })?;
     out.extend_from_slice(scratch.as_slice());
     u32_of(choice.bytes, what)
 }
@@ -82,27 +74,27 @@ pub(super) fn encode_opt_u64(
 pub(super) fn encode_opt_id(
     rows: &[[u8; 32]],
     what: &'static str,
-    alloc: Alloc<'_>,
-    scratch: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    scratch: &mut blaze_own::cap::Vec<u8>,
     out: &mut RecordBytes<'_>,
-) -> Result<u32, ItemsRecordError> {
+) -> Result<u32, ItemsRecordError> using alloc: Alloc<'_> {
     if rows.iter().all(|r| *r == ZERO_ID) {
         return Ok(0);
     }
     scratch.clear();
-    let written = encode_ids::<32>(rows, alloc, scratch).map_err(|e| map_enc(e, what))?;
+    let written = encode_ids::<32>(rows, scratch).map_err(|why| ItemsRecordError::Column { what, at: out.len(), why })?;
     out.extend_from_slice(scratch.as_slice());
     u32_of(written, what)
 }
 
-/// Writes the `[u32; K]` sub-column byte-length directory at `dir_at` of `out`.
-pub(super) fn patch_dir<const K: usize>(out: &mut RecordBytes<'_>, dir_at: usize, lens: [u32; K]) {
-    for (i, len) in lens.into_iter().enumerate() {
-        let pos = dir_at + i * 4;
-        if let Some(dst) = out.get_mut(pos..pos + 4) {
-            dst.copy_from_slice(&len.to_le_bytes());
-        }
+/// Fill the reserved header or column directory only if every word fits.
+pub(super) fn patch_dir<const K: usize>(out: &mut RecordBytes<'_>, dir_at: usize, words: [u32; K]) -> Result<(), ItemsRecordError> {
+    let dir = K.checked_mul(4).and_then(|len| dir_at.checked_add(len))
+        .and_then(|end| out.get_mut(dir_at..end))
+        .ok_or(ItemsRecordError::Short { what: "items directory", at: dir_at })?;
+    for (dst, word) in dir.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
     }
+    Ok(())
 }
 
 /// Slices a columnar section starting at `base` of `bytes`: `[u32; K]` directory, optional
@@ -113,7 +105,7 @@ pub(super) fn read_dir<'a, const K: usize>(
     keys_bytes: usize,
     what: &'static str,
 ) -> Result<(&'a [u8], [&'a [u8]; K]), ItemsRecordError> {
-    let dir_bytes = K * 4;
+    let dir_bytes = K.checked_mul(4).ok_or(ItemsRecordError::Short { what, at: base })?;
     let Some(dir_end) = base.checked_add(dir_bytes) else {
         return Err(ItemsRecordError::Short { what, at: base });
     };
@@ -122,10 +114,8 @@ pub(super) fn read_dir<'a, const K: usize>(
     };
     let mut lens = [0usize; K];
     for (i, slot) in lens.iter_mut().enumerate() {
-        let Some(chunk) = dir.get(i * 4..i * 4 + 4).and_then(<[u8]>::first_chunk::<4>) else {
-            return Err(ItemsRecordError::Short { what, at: base + i * 4 });
-        };
-        let Ok(len) = usize::try_from(u32::from_le_bytes(*chunk)) else {
+        // The directory above contains exactly K four-byte lengths.
+        let Ok(len) = usize::try_from(super::le32(dir, i * 4)) else {
             return Err(ItemsRecordError::Short { what, at: base + i * 4 });
         };
         *slot = len;
@@ -167,7 +157,7 @@ impl<'a> OptInt<'a> {
         if bytes.is_empty() {
             return Ok(OptInt { view: None, default });
         }
-        let view = IntView::open(bytes).map_err(|_| ItemsRecordError::Short { what, at })?;
+        let view = IntView::open(bytes).map_err(|why| ItemsRecordError::Column { what, at, why })?;
         if view.len() < min_len {
             return Err(ItemsRecordError::Short { what, at });
         }
@@ -176,7 +166,7 @@ impl<'a> OptInt<'a> {
 
     #[inline]
     pub(super) fn get(&self, i: usize) -> u64 {
-        match self.view {
+        match &self.view {
             Some(view) => view.get(i),
             None => self.default,
         }
@@ -203,7 +193,7 @@ impl<'a> OptId<'a> {
         if bytes.is_empty() {
             return Ok(OptId { view: None });
         }
-        let view = IdView::<32>::open(bytes).map_err(|_| ItemsRecordError::Short { what, at })?;
+        let view = IdView::<32>::open(bytes).map_err(|why| ItemsRecordError::Column { what, at, why })?;
         if view.len() < min_len {
             return Err(ItemsRecordError::Short { what, at });
         }
@@ -212,7 +202,7 @@ impl<'a> OptId<'a> {
 
     #[inline]
     pub(super) fn get(&self, i: usize) -> &'a [u8; 32] {
-        match self.view {
+        match &self.view {
             Some(view) => view.get(i),
             None => &ZERO_ID,
         }

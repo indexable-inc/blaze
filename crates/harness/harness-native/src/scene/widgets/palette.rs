@@ -1,5 +1,6 @@
 //! Command palette, chat library, and new-object picker prefabs (ported from `scene/widgets/palette.flecs`).
 
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Hoverable, Pressable};
 use harness_native_ui_layout_api::{
@@ -8,20 +9,6 @@ use harness_native_ui_layout_api::{
 use harness_native_ui_look_api::{Fill, HoverLook, PressLook, Shape, TextStyle};
 use harness_native_ui_node_api::{Layer, Level};
 use harness_native_ui_text_api::{Icon, Text, Truncate, TruncateMode};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
-
-fn tok_i32(w: WorldRef<'_>, name: &str) -> i32 {
-    w.try_var::<i32>(name)
-        .or_else(|| w.try_var::<f32>(name).map(|v| v as i32))
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as i32))
-        .unwrap_or_else(|| panic!("missing integer token {name}"))
-}
 
 fn hover_of(f: Fill, pad: f32, radius: f32) -> HoverLook {
     HoverLook { dark: f.dark, light: f.light, pad, radius }
@@ -32,13 +19,13 @@ fn press_of(f: Fill) -> PressLook {
 }
 
 pub fn build(w: WorldRef<'_>) {
-    let tone_scrim = w.var::<Fill>("tone_scrim");
-    let tone_card = w.var::<Fill>("tone_card");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_selection = w.var::<Fill>("tone_selection");
-    let tone_wash = w.var::<Fill>("tone_wash");
+    let tone_scrim = tone(w, "tone_scrim");
+    let tone_card = tone(w, "tone_card");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_selection = tone(w, "tone_selection");
+    let tone_wash = tone(w, "tone_wash");
 
     let overlay_radius = tok(w, "overlay_radius");
     let overlay_pad = tok(w, "overlay_pad");

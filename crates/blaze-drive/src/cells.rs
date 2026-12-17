@@ -84,12 +84,12 @@ impl Cells {
     pub const NONE: Cells = Cells { of: [None; KINDS] };
 
     pub fn with(mut self, kind: Kind, of: CellOf) -> Cells {
-        self.of[kind.index()] = Some(of);
+        *kind.slot_mut(&mut self.of) = Some(of);
         self
     }
 
     pub fn of(&self, kind: Kind) -> Option<CellOf> {
-        self.of[kind.index()]
+        self.of.get(kind.index()).copied().flatten()
     }
 }
 
@@ -98,8 +98,5 @@ pub(crate) fn write_cell(w: &mut Writer<impl FnMut(&[u8])>, cell: Cell) {
 }
 
 pub(crate) fn read_cell(r: &mut Reader<'_>) -> Result<Cell, WireError> {
-    let bytes = r.take_bytes(CELL_BYTES)?;
-    let mut cell = [0; CELL_BYTES];
-    cell.copy_from_slice(bytes);
-    Ok(Cell(cell))
+    Ok(Cell(r.array()?))
 }

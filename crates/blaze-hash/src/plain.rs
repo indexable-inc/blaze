@@ -16,12 +16,10 @@
 //! Each specializing impl here is in `min_specialization`'s sound subset: it is "always
 //! applicable", which is what makes choosing it independent of lifetimes (the unsound part of
 //! full `specialization`, where an impl could apply for `'static` and not for `'a`, and
-//! codegen, which erases lifetimes, could not tell). Concretely: its self type is the concrete
-//! [`FixedState`]; its one type parameter appears once in the impl header (no repeated
-//! parameter, which would mean "when these two are equal", a condition on lifetimes too); it
-//! has no lifetime parameter and no lifetime bound; and its only bound beyond what the base
-//! impl asks is [`PlainKey`], a `#[rustc_specialization_trait]`, whose every impl must itself
-//! be always applicable: each is lifetime-free and says nothing of `'static`.
+//! codegen, which erases lifetimes, could not tell). Each parameter appears once, with no
+//! lifetime bound. Allocator and index bounds come from the owner types themselves. The
+//! extra bounds are [`PlainKey`] and [`HashOwner`]. Both are specialization traits whose
+//! implementations must always apply regardless of lifetimes.
 //!
 //! # What specialization does not buy here
 //!
@@ -37,7 +35,9 @@
 //!
 //! # A borrowed form must hash alike
 //!
-//! A table asked with `Q` hashes the probe by `KeyHash<Q>`. For a `PlainKey` key, `Q` is the
+//! A table hashes probes with [`KeyHash::hash_for`], using the stored type to choose the path.
+//! A wrapper deriving `Hash` over a vector needs the slice's length prefix even when the
+//! slice alone could use the plain path. For a `PlainKey` key, `Q` is the
 //! key's own type (`Borrow<T> for T`), or a slice `[T]` of an array key (`Borrow<[T]> for
 //! [T; N]`), which [`KeyHash<[T]>`](KeyHash) for `FixedState` hashes by the same bytes, the
 //! same way. A hand-written `Equivalent` from another type to a `PlainKey` key is hashed by
@@ -81,15 +81,34 @@ pub unsafe trait PlainKey: Copy + Eq + Hash {
     const UNIFORM: bool = false;
 }
 
-macro_rules! plain {
-    ($($ty:ty),* $(,)?) => {$(
-        // SAFETY: an integer, `bool` or `char` has no padding and holds no address, and two
-        // are equal exactly when their bytes are.
-        unsafe impl PlainKey for $ty {}
-    )*};
-}
-
-plain!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char);
+// SAFETY: u8 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u8 {}
+// SAFETY: u16 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u16 {}
+// SAFETY: u32 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u32 {}
+// SAFETY: u64 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u64 {}
+// SAFETY: u128 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for u128 {}
+// SAFETY: usize has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for usize {}
+// SAFETY: i8 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i8 {}
+// SAFETY: i16 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i16 {}
+// SAFETY: i32 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i32 {}
+// SAFETY: i64 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i64 {}
+// SAFETY: i128 has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for i128 {}
+// SAFETY: isize has no padding or pointers and a unique bit pattern per value.
+unsafe impl PlainKey for isize {}
+// SAFETY: bool has one byte, either zero or one.
+unsafe impl PlainKey for bool {}
+// SAFETY: char stores exactly the Unicode scalar value in four bytes.
+unsafe impl PlainKey for char {}
 
 // SAFETY: an array's stride is its element's size, so it has no padding between elements and
 // none of its own; it holds what its elements hold, and two arrays are equal exactly when each
@@ -130,13 +149,13 @@ pub fn hash_plain<K: PlainKey>(key: &K) -> u64 {
     hash_bytes(bytes_of_slice(core::slice::from_ref(key)), K::UNIFORM)
 }
 
-/// The bytes of a slice of plain values, all `size_of_val(values)` of them.
+/// The bytes of a slice of plain values, all `core::mem::size_of_val(values)` of them.
 #[inline(always)]
 fn bytes_of_slice<T: PlainKey>(values: &[T]) -> &[u8] {
-    // SAFETY: `values` is a live shared slice, so its `size_of_val(values)` bytes are one
-    // readable allocation, unchanged for the borrow; elements sit at a stride of their size,
-    // so there is no padding between them, and `PlainKey` promises none within one.
-    unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
+    // SAFETY: the slice pointer remains non-null and byte-aligned even for zero bytes.
+    // The same borrow covers the entire byte range (at most isize::MAX bytes).
+    // PlainKey guarantees initialized, padding-free elements and slices add no gaps.
+    unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), core::mem::size_of_val(values)) }
 }
 
 /// [`hash_plain`]'s three paths on a key's bytes: one function, so an array key and its slice
@@ -145,13 +164,13 @@ fn bytes_of_slice<T: PlainKey>(values: &[T]) -> &[u8] {
 #[inline(always)]
 fn hash_bytes(bytes: &[u8], uniform: bool) -> u64 {
     if uniform {
-        if let Some(word) = bytes.first_chunk::<8>() {
-            return u64::from_le_bytes(*word);
+        if let Some((word, _)) = crate::fold::take_block::<8>(bytes) {
+            return u64::from_le_bytes(word);
         }
     }
-    if bytes.len() <= 8 {
-        let mut word = [0u8; 8];
-        word[..bytes.len()].copy_from_slice(bytes);
+    let mut word = [0u8; 8];
+    if let Some(prefix) = word.get_mut(..bytes.len()) {
+        prefix.copy_from_slice(bytes);
         return mix(u64::from_le_bytes(word));
     }
     let mut hasher = FixedHasher::default();
@@ -165,60 +184,146 @@ fn hash_bytes(bytes: &[u8], uniform: bool) -> u64 {
 /// with a borrowed form `Q` needs `KeyHash<Q>` too.
 pub trait KeyHash<Q: ?Sized> {
     fn hash_key(&self, key: &Q) -> u64;
+
+    /// Hash a probe for a table storing keys of type `K`.
+    #[inline(always)]
+    fn hash_for<K: ?Sized>(&self, key: &Q) -> u64
+    where
+        Self: Sized,
+    {
+        self.hash_key(key)
+    }
 }
 
-/// The base impl, which the two below specialize for `FixedState`.
+/// The base impl, specialized only for FixedState.
 impl<Q: Hash + ?Sized, S: BuildHasher> KeyHash<Q> for S {
     #[inline(always)]
     default fn hash_key(&self, key: &Q) -> u64 {
         self.hash_one(key)
     }
-}
 
-// In min_specialization's sound subset (always applicable): the self type is the concrete
-// `FixedState`; `K` appears once in the header; no lifetime parameter or bound; the one bound
-// beyond the base impl's (`FixedState: BuildHasher` holds, and `K: Hash` is `PlainKey`'s
-// supertrait) is `K: PlainKey`, a `#[rustc_specialization_trait]` whose impls are always
-// applicable themselves. Only `FixedState`: a seeded `SipKey` keeps its seeded hash, and
-// `BuildKeyHasher` its identity fold.
-impl<K: PlainKey> KeyHash<K> for FixedState {
     #[inline(always)]
-    fn hash_key(&self, key: &K) -> u64 {
-        hash_plain(key)
+    default fn hash_for<K: ?Sized>(&self, key: &Q) -> u64
+    where
+        Self: Sized,
+    {
+        self.hash_key(key)
     }
 }
 
-// In min_specialization's sound subset, as the impl above: concrete `FixedState`, `T` once,
-// no lifetimes, the one added bound `T: PlainKey` (`[T]: Hash` follows from `T: Hash`). It
-// does not overlap the impl above: `[T]` is unsized and a `PlainKey` is `Sized`. It is the
-// probe side of an array key: `map.get(&bytes[..])` on a table of `[u8; 16]` hashes the
-// slice's bytes exactly as `hash_plain` hashes the array's, so it finds the key.
-impl<T: PlainKey> KeyHash<[T]> for FixedState {
+impl<Q: Hash + ?Sized> KeyHash<Q> for FixedState {
     #[inline(always)]
-    fn hash_key(&self, key: &[T]) -> u64 {
-        hash_bytes(bytes_of_slice(key), T::UNIFORM)
+    fn hash_key(&self, key: &Q) -> u64 {
+        self.hash_for::<Q>(key)
+    }
+
+    #[inline(always)]
+    fn hash_for<K: ?Sized>(&self, key: &Q) -> u64 {
+        if <K as BorrowedHash>::uses_plain() {
+            if let Some(word) = BorrowedHash::borrowed_hash(key) {
+                return word;
+            }
+        }
+        self.hash_one(key)
     }
 }
 
-// Keep `Borrow<[T]>` hash parity for owned slice containers under `FixedState`: `Map<Vec<u8, A>, V>`
-// and `Map<Box<[u8], A>, V>` queried with `&[u8]` must hash the stored key by the exact same
-// `hash_bytes(bytes_of_slice(..), T::UNIFORM)` path that `KeyHash<[T]>` uses for the probe.
-impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Vec<T, A>> for FixedState {
+// The choice is constant per type. A slice and an array of the same elements must
+// hash alike because [T; N] implements Borrow<[T]>.
+trait PlainHash {
+    fn uses_plain() -> bool;
+    fn plain_hash(&self) -> Option<u64>;
+}
+
+impl<Q: ?Sized> PlainHash for Q {
     #[inline(always)]
-    fn hash_key(&self, key: &blaze_own::Vec<T, A>) -> u64 {
-        KeyHash::<[T]>::hash_key(self, key.as_slice())
+    default fn uses_plain() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    default fn plain_hash(&self) -> Option<u64> {
+        None
     }
 }
 
-impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Box<[T], A>> for FixedState {
+impl<K: PlainKey> PlainHash for K {
     #[inline(always)]
-    fn hash_key(&self, key: &blaze_own::Box<[T], A>) -> u64 {
-        KeyHash::<[T]>::hash_key(self, key.as_ref())
+    fn uses_plain() -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn plain_hash(&self) -> Option<u64> {
+        Some(hash_plain(self))
+    }
+}
+
+impl<T: PlainKey> PlainHash for [T] {
+    #[inline(always)]
+    fn uses_plain() -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn plain_hash(&self) -> Option<u64> {
+        Some(hash_bytes(bytes_of_slice(self), T::UNIFORM))
+    }
+}
+
+// Peel references and owners recursively so even &&T hashes like its Borrow
+// target &T. Dispatch separately because &T and K: PlainKey can overlap.
+trait BorrowedHash {
+    fn uses_plain() -> bool;
+    fn borrowed_hash(&self) -> Option<u64>;
+}
+
+impl<Q: ?Sized> BorrowedHash for Q {
+    #[inline(always)]
+    default fn uses_plain() -> bool {
+        <Q as PlainHash>::uses_plain()
+    }
+
+    #[inline(always)]
+    default fn borrowed_hash(&self) -> Option<u64> {
+        PlainHash::plain_hash(self)
+    }
+}
+
+// Only owners whose Eq and Hash follow their dereference target may opt in.
+#[rustc_specialization_trait]
+trait HashOwner: core::ops::Deref {}
+
+impl<T: ?Sized> HashOwner for &T {}
+impl<T: ?Sized> HashOwner for &mut T {}
+impl<T> HashOwner for blaze_own::cap::Box<T> {}
+impl<T> HashOwner for blaze_own::cap::BrandedBox<'_, T> {}
+impl<T> HashOwner for blaze_own::cap::Arc<T> {}
+impl<T> HashOwner for blaze_own::cap::Rc<T> {}
+// Only the unit-header alias compares by the slice alone.
+impl<T> HashOwner for blaze_own::cap::ThinArcSlice<T> {}
+impl<T, I: blaze_own::LenIdx> HashOwner for blaze_own::cap::VecIdx<T, I> {}
+impl<T, I: blaze_own::LenIdx> HashOwner for blaze_own::cap::BrandedVecIdx<'_, T, I> {}
+impl<T: ?Sized, A: core::alloc::Allocator> HashOwner for blaze_own::Box<T, A> {}
+impl<T: ?Sized, A: core::alloc::Allocator> HashOwner for blaze_own::Arc<T, A> {}
+impl<T: ?Sized, A: core::alloc::Allocator> HashOwner for blaze_own::Rc<T, A> {}
+impl<T, A: core::alloc::Allocator> HashOwner for blaze_own::Vec<T, A> {}
+
+impl<Q: HashOwner> BorrowedHash for Q {
+    #[inline(always)]
+    fn uses_plain() -> bool {
+        <Q::Target as BorrowedHash>::uses_plain()
+    }
+
+    #[inline(always)]
+    fn borrowed_hash(&self) -> Option<u64> {
+        BorrowedHash::borrowed_hash(&**self)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use std::{alloc::Global, collections::BTreeMap, vec::Vec};
 
     use blaze_sim::{Config, Tape};
@@ -241,7 +346,7 @@ mod tests {
         assert_ne!(hash_plain(&7u32), FixedState.hash_one(7u32), "the two paths differ");
         assert_eq!(map.get(&7), Some(&1));
 
-        let key: [u8; 16] = core::array::from_fn(|at| at as u8 * 3);
+        let key: [u8; 16] = core::array::from_fn(|at| bounded::<u8>(at) * 3);
         let mut set: HashSet<[u8; 16], Global> = HashSet::new_in(Global);
         set.insert(key);
         assert_eq!(KeyHash::<[u8]>::hash_key(set.hasher(), &key[..]), hash_plain(&key));
@@ -253,6 +358,103 @@ mod tests {
         assert_eq!(KeyHash::<u32>::hash_key(&sip, &7), BuildHasher::hash_one(&sip, 7u32));
         let by_hash = BuildKeyHasher::default();
         assert_eq!(KeyHash::<u64>::hash_key(&by_hash, &7), by_hash.hash_one(7u64));
+    }
+
+    #[derive(Clone, Eq, PartialEq, Hash)]
+    struct CustomBytes(Vec<u8>);
+
+    impl core::borrow::Borrow<[u8]> for CustomBytes {
+        fn borrow(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    fn slice_roundtrip<K>(key: K, bytes: &[u8], expected: u64)
+    where
+        K: core::borrow::Borrow<[u8]> + core::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    {
+        assert_eq!(FixedState.hash_for::<K>(&key), expected);
+        assert_eq!(FixedState.hash_for::<K>(bytes), expected);
+
+        let mut map: HashMap<K, u32, Global> = HashMap::new_in(Global);
+        assert_eq!(map.insert(key.clone(), 1), None);
+        assert_eq!(map.get(bytes), Some(&1));
+        assert_eq!(map.remove(bytes), Some(1));
+
+        let heap = blaze_own::testing::heap();
+        with alloc = heap.alloc() {
+            let mut cap = crate::cap::Map::new();
+            assert_eq!(cap.insert(key.clone(), 2), None);
+            assert_eq!(cap.get(bytes), Some(&2));
+            assert_eq!(cap.remove(bytes), Some(2));
+            cap.free();
+        }
+
+        let mut order: crate::IndexMap<K, u32, Global> = crate::OrderMap::new_in(Global);
+        assert_eq!(order.insert(key.clone(), 3), None);
+        assert_eq!(order.get(bytes), Some(&3));
+        assert_eq!(order.swap_remove(bytes), Some(3));
+
+        let arena = blaze_own::testing::arena();
+        let mut frame = crate::FrameMap::new();
+        assert_eq!(frame.insert(&arena, key.clone(), 4), None);
+        assert_eq!(frame.get(bytes), Some(&4));
+        assert_eq!(frame.remove(bytes), Some(4));
+
+        blaze_own::BrandedAlloc::scope(&Global, |alloc| {
+            let mut unmanaged = crate::UnmanagedMap::new();
+            assert_eq!(unmanaged.insert(alloc, key.clone(), 5), None);
+            assert_eq!(unmanaged.get(bytes), Some(&5));
+            assert_eq!(unmanaged.remove(bytes), Some(5));
+            unmanaged.free(alloc);
+        });
+
+        #[cfg(all(feature = "shared", not(blaze_check)))]
+        {
+            let shared: crate::SharedMap<K, u32, Global, crate::shared::TestLock> =
+                crate::SharedMap::new_in("test.slice_roundtrip", Global);
+            let pin = shared.pin();
+            assert_eq!(pin.insert(key, 6), None);
+            assert_eq!(pin.get(bytes), Some(&6));
+            assert_eq!(pin.remove(bytes), Some(&6));
+        }
+    }
+
+    #[test]
+    fn slice_probes_follow_the_stored_keys_hash_path() {
+        fn exercise<const N: usize>(bytes: [u8; N]) {
+            let custom = CustomBytes(bytes.to_vec());
+            slice_roundtrip(custom, &bytes, FixedState.hash_one(&bytes[..]));
+            slice_roundtrip(bytes, &bytes, hash_plain(&bytes));
+        }
+        exercise(*b"12345678");
+        exercise(*b"123456789");
+    }
+
+    #[test]
+    fn capability_owners_follow_their_plain_targets() {
+        use super::BorrowedHash;
+        use blaze_own::cap;
+
+        let bytes = *b"123456789";
+        let expected = Some(hash_plain(&bytes));
+        with alloc = blaze_own::testing::heap().alloc() {
+            let boxed = cap::Box::new(bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&boxed), expected);
+            boxed.free();
+            let shared = cap::ThinArcSlice::from_header_and_slice((), &bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&shared), expected);
+            shared.free();
+        }
+        blaze_own::BrandedAlloc::scope(&Global, |alloc| {
+            let boxed = cap::BrandedBox::new(alloc, bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&boxed), expected);
+            boxed.free(alloc);
+            let mut values = cap::BrandedVec::new();
+            values.extend_from_slice(alloc, &bytes);
+            assert_eq!(BorrowedHash::borrowed_hash(&values), expected);
+            values.free(alloc);
+        });
     }
 
     /// `Borrow<[T]>` hash parity under `FixedState`: `blaze_own::Vec<u8, _>` and
@@ -269,13 +471,13 @@ mod tests {
             let mut v = blaze_own::Vec::new_in(alloc);
             v.extend_from_slice(bytes);
             assert_eq!(KeyHash::<blaze_own::Vec<u8, _>>::hash_key(&FixedState, &v), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
-            vec_map.insert(v, idx as u32);
-            assert_eq!(vec_map.get(bytes), Some(&(idx as u32)), "Vec<u8> slice probe must hit for len {}", bytes.len());
+            vec_map.insert(v, bounded::<u32>(idx));
+            assert_eq!(vec_map.get(bytes), Some(&bounded::<u32>(idx)), "Vec<u8> slice probe must hit for len {}", bytes.len());
 
             let b = blaze_own::Box::from_slice_in(bytes, alloc);
             assert_eq!(KeyHash::<blaze_own::Box<[u8], _>>::hash_key(&FixedState, &b), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
-            box_map.insert(b, idx as u32);
-            assert_eq!(box_map.get(bytes), Some(&(idx as u32)), "Box<[u8]> slice probe must hit for len {}", bytes.len());
+            box_map.insert(b, bounded::<u32>(idx));
+            assert_eq!(box_map.get(bytes), Some(&bounded::<u32>(idx)), "Box<[u8]> slice probe must hit for len {}", bytes.len());
         }
     }
 
@@ -293,7 +495,7 @@ mod tests {
     /// bytes in one write.
     #[test]
     fn a_wide_key_is_fixed_hashers_one_write() {
-        let wide: [u8; 24] = core::array::from_fn(|at| (at as u8).wrapping_mul(37));
+        let wide: [u8; 24] = core::array::from_fn(|at| (bounded::<u8>(at)).wrapping_mul(37));
         let mut fixed = FixedHasher::default();
         fixed.write(&wide);
         assert_eq!(hash_plain(&wide), fixed.finish());
@@ -307,7 +509,7 @@ mod tests {
     /// A uniform key is its first word, as `KeyHasher` takes it; a short key is its word mixed.
     #[test]
     fn the_short_and_uniform_paths() {
-        let digest = Digest(core::array::from_fn(|at| at as u8 + 1));
+        let digest = Digest(core::array::from_fn(|at| bounded::<u8>(at) + 1));
         assert_eq!(hash_plain(&digest), u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
         assert_eq!(hash_plain(&7u32), mix(7));
         assert_eq!(hash_plain(&[1u8, 2]), mix(0x0201));
@@ -321,8 +523,8 @@ mod tests {
         let (mut index, mut tag) = (vec![0usize; 1 << 12], vec![0usize; 128]);
         for key in keys {
             let hash = mix(key);
-            index[(hash & 0xfff) as usize] += 1;
-            tag[(hash >> 57) as usize] += 1;
+            index[bounded::<usize>(hash & 0xfff)] += 1;
+            tag[bounded::<usize>(hash >> 57)] += 1;
         }
         (index.into_iter().max().unwrap_or(0), tag.into_iter().max().unwrap_or(0))
     }
@@ -349,7 +551,7 @@ mod tests {
         assert_eq!(over_bound(mix), [], "(shift, fullest bucket, fullest tag) over the bound");
         // A `u32` key is its word zero-extended: sequential, and in the top half.
         for shift in [0, 16] {
-            let (index, tag) = spread(|key| hash_plain(&(key as u32)), (0..1 << 15).map(|key| key << shift));
+            let (index, tag) = spread(|key| hash_plain(&bounded::<u32>(key)), (0..1 << 15).map(|key| key << shift));
             assert!(index <= 3 * 8 && tag <= 256 * 3 / 2, "u32 keys << {shift}: {index}, {tag}");
         }
     }
@@ -377,7 +579,7 @@ mod tests {
         let ops = tape.range(0..if cfg!(miri) { 64 } else { 512 }, "ops");
         for _ in 0..ops {
             let key = key(tape);
-            let value = tape.below(1 << 20, "value") as u32;
+            let value = bounded::<u32>(tape.below(1 << 20, "value"));
             match tape.below(4, "op") {
                 0 => assert_eq!(map.insert(key, value), model.insert(key, value), "insert {key:?}"),
                 1 => assert_eq!(map.remove(&key), model.remove(&key), "remove {key:?}"),
@@ -385,7 +587,9 @@ mod tests {
                 _ => match map.entry(key) {
                     Entry::Occupied(mut held) => {
                         *held.get_mut() += value;
-                        let want = model.get_mut(&key).expect("the model holds an occupied key");
+                        let Some(want) = model.get_mut(&key) else {
+                            panic!("model missing occupied key {key:?}");
+                        };
                         *want += value;
                         assert_eq!(*held.get(), *want, "entry {key:?}");
                     }
@@ -408,7 +612,7 @@ mod tests {
     fn a_hash_map_of_u32_is_a_btree_map() {
         // Keys from a small range, so removes and entries meet held keys.
         blaze_sim::check(Config::cases(CASES), |tape: &Tape| {
-            agrees_with_btree(tape, |tape| tape.below(64, "key") as u32)
+            agrees_with_btree(tape, |tape| bounded::<u32>(tape.below(64, "key")))
         });
     }
 
@@ -417,8 +621,8 @@ mod tests {
         blaze_sim::check(Config::cases(CASES), |tape: &Tape| {
             agrees_with_btree(tape, |tape| {
                 let mut key = [0u8; 16];
-                key[0] = tape.below(64, "key") as u8;
-                key[15] = tape.below(2, "key tail") as u8;
+                key[0] = bounded::<u8>(tape.below(64, "key"));
+                key[15] = bounded::<u8>(tape.below(2, "key tail"));
                 key
             })
         });

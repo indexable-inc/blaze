@@ -6,11 +6,12 @@
 //! in the app's shared heap (a `SharedAlloc`: the link's thread holds a copy, src/link.rs `Link::start`, so the
 //! value must be `Send`; text in a frame or an `Alloc` is not). [`Config::read`] is the one line that touches the `Env`
 //! capability.
-use blaze_own::{SharedAlloc, String};
-use blaze_text::{Put, Show, Writes};
+use blaze_own::{AllocFailure, Arc, DropWith, SharedAlloc, cap::String, replace_linear, take_option};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
 /// Each variable the app reads, by what it is for. [`Var::name`] is its name in the environment.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug, PartialOrd))]
 pub enum Var {
     /// `HOME`: the person's home, where `~` points and the daemon's home is under by default.
     Home,
@@ -221,22 +222,27 @@ impl Var {
     }
 }
 
-/// What [`Config::read`] could not read: the variable, and whether the grant refused it or its name is no name.
+/// Reading the environment or retaining the configuration failed.
+#[cfg_attr(test, derive(Debug))]
 pub enum ConfigError {
     /// `main`'s `Env` was narrowed away from `var` (bstd::env::Env::only).
-    NotAllowed { var: Var },
+    NotAllowed { var: Var, why: bstd::env::NotAllowed },
     /// `var`'s name was refused as a variable name (it never is: the names are this file's literals).
-    BadName { var: Var },
+    BadName { var: Var, why: bstd::env::VarNameError },
+    NoMemory { why: AllocFailure },
 }
 
 impl Show for ConfigError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            ConfigError::NotAllowed { var } => {
-                out.str("harness-native config: the environment grant may not read ").str(var.name());
+            ConfigError::NotAllowed { var, why } => {
+                out.str("harness-native config: reading ").str(var.name()).str(": ").put_display(why);
             }
-            ConfigError::BadName { var } => {
-                out.str("harness-native config: ").str(var.name()).str(" is no environment variable name");
+            ConfigError::BadName { var, why } => {
+                out.str("harness-native config: naming ").str(var.name()).str(": ").put_display(why);
+            }
+            ConfigError::NoMemory { why } => {
+                out.str("harness-native config: ").put_display(why);
             }
         }
     }
@@ -252,63 +258,75 @@ impl core::fmt::Display for ConfigError {
 /// Every variable of [`Var`] as the process was started with it: read once, by `main`, and then only lent (a shot keeps
 /// a copy beside the app it drives, src/shot.rs).
 #[derive(Clone)]
-pub struct Config {
-    /// Each variable's value by `var as usize`; `None` when it is unset.
-    values: [Option<String<SharedAlloc<'static>>>; Var::COUNT],
-    /// The daemon's home, `$HARNESS_HOME` or `$HOME/.harness`, made once.
-    harness_home: String<SharedAlloc<'static>>,
+pub struct Config(Arc<Values, SharedAlloc<'static>>);
+
+struct Values {
+    heap: SharedAlloc<'static>,
+    /// Each variable's value in `Var::ALL` order, `None` when it is unset.
+    slots: [Option<String>; Var::COUNT],
+    default_home: String,
+}
+
+impl Drop for Values {
+    fn drop(&mut self) {
+        let alloc = self.heap.local();
+        for slot in &mut self.slots {
+            take_option(slot).drop_with(alloc);
+        }
+        replace_linear(&mut self.default_home, String::new()).drop_with(alloc);
+    }
 }
 
 impl Config {
-    /// The configuration `lookup` gives for each variable's name (a test's table, a shot's), its text in `alloc`.
-    pub fn from_lookup<'v>(alloc: SharedAlloc<'static>, mut lookup: impl FnMut(&'static str) -> Option<&'v str>) -> Config {
-        let mut values = [const { None }; Var::COUNT];
-        for var in Var::ALL {
-            values[var as usize] = lookup(var.name()).map(|v| String::from_str_in(v, alloc));
-        }
-        let harness_home = match &values[Var::HarnessHome as usize] {
-            Some(h) => String::from_str_in(h.as_str(), alloc),
-            None => {
-                let home = values[Var::Home as usize].as_ref().map_or("", |h| h.as_str());
-                blaze_text::text_in(alloc, |out| out.str(home).str("/.harness"))
-            }
+    /// Read each variable once. Clones share the immutable snapshot across threads.
+    pub fn from_lookup<'v>(
+        heap: SharedAlloc<'static>,
+        mut lookup: impl FnMut(Var) -> Result<Option<&'v str>, ConfigError>,
+    ) -> Result<Config, ConfigError> {
+        let mut values = Values {
+            heap,
+            slots: [const { None }; Var::COUNT],
+            default_home: String::new(),
         };
-        Config { values, harness_home }
+        with alloc = heap.local() {
+            for (var, slot) in Var::ALL.into_iter().zip(&mut values.slots) {
+                if let Some(text) = lookup(var)? {
+                    let value = String::try_from_str(text).map_err(|why| ConfigError::NoMemory { why })?;
+                    replace_linear(slot, Some(value)).drop_with(heap.local());
+                }
+            }
+            if Self::value(&values.slots, Var::HarnessHome).is_none() {
+                let home = Self::value(&values.slots, Var::Home).unwrap_or("");
+                values.default_home.try_push_str(home).map_err(|why| ConfigError::NoMemory { why })?;
+                values.default_home.try_push_str("/.harness").map_err(|why| ConfigError::NoMemory { why })?;
+            }
+        }
+        Arc::try_new_in(values, heap).map(Config).map_err(|refused| ConfigError::NoMemory { why: refused.why })
     }
 
     /// The configuration from `main`'s `Env` grant: each of [`Var::ALL`] asked for once, the text kept in `alloc`.
     pub fn read(env: &bstd::env::Env, alloc: SharedAlloc<'static>) -> Result<Config, ConfigError> {
-        let mut refused = None;
-        let config = Config::from_lookup(alloc, |name| {
-            let var = Var::ALL.into_iter().find(|v| v.name() == name)?;
-            let Ok(named) = bstd::env::VarName::new(name) else {
-                refused.get_or_insert(ConfigError::BadName { var });
-                return None;
-            };
-            match env.get(&named) {
-                Ok(value) => value,
-                Err(_) => {
-                    refused.get_or_insert(ConfigError::NotAllowed { var });
-                    None
-                }
-            }
-        });
-        match refused {
-            Some(e) => Err(e),
-            None => Ok(config),
-        }
+        Config::from_lookup(alloc, |var| {
+            let named = bstd::env::VarName::new(var.name()).map_err(|why| ConfigError::BadName { var, why })?;
+            env.get(&named).map_err(|why| ConfigError::NotAllowed { var, why })
+        })
+    }
+
+    fn value(values: &[Option<String>], var: Var) -> Option<&str> {
+        let index = Var::ALL.iter().position(|v| *v == var)?;
+        Some(values.get(index)?.as_ref()?.as_str())
     }
 
     /// `var`'s value; `None` when it is unset.
     #[must_use]
     pub fn get(&self, var: Var) -> Option<&str> {
-        self.values[var as usize].as_ref().map(|v| v.as_str())
+        Self::value(&self.0.slots, var)
     }
 
     /// Whether `var` is set (to anything, empty included: `var_os(..).is_some()`).
     #[must_use]
     pub fn is_set(&self, var: Var) -> bool {
-        self.values[var as usize].is_some()
+        self.get(var).is_some()
     }
 
     /// Whether `var` is set to exactly `value`.
@@ -332,7 +350,7 @@ impl Config {
     /// The daemon's home: `$HARNESS_HOME`, else `$HOME/.harness`.
     #[must_use]
     pub fn harness_home(&self) -> &str {
-        self.harness_home.as_str()
+        self.get(Var::HarnessHome).unwrap_or(self.0.default_home.as_str())
     }
 }
 
@@ -342,25 +360,28 @@ mod tests {
 
     #[test]
     fn every_var_has_its_slot() {
-        for (i, var) in Var::ALL.into_iter().enumerate() {
-            assert_eq!(var as usize, i, "{} out of place in Var::ALL", var.name());
+        for (prev, var) in Var::ALL.iter().zip(Var::ALL.iter().skip(1)) {
+            assert!(prev < var, "{} out of place after {} in Var::ALL", var.name(), prev.name());
         }
     }
 
     #[test]
-    fn harness_home_defaults_under_home() {
+    fn harness_home_defaults_under_home() -> Result<(), ConfigError> {
         let alloc = blaze_own::testing::heap().shared();
-        let c = Config::from_lookup(alloc, |name| (name == "HOME").then_some("/Users/k"));
+        let c = Config::from_lookup(alloc, |var| Ok((var == Var::Home).then_some("/Users/k")))?;
         assert_eq!(c.harness_home(), "/Users/k/.harness");
         assert_eq!(c.home(), "/Users/k");
         assert!(!c.is_set(Var::Shot));
-        let c = Config::from_lookup(alloc, |name| match name {
+        let c = Config::from_lookup(alloc, |var| Ok(match var.name() {
             "HOME" => Some("/Users/k"),
             "HARNESS_HOME" => Some("/tmp/h"),
             "HARNESS_NATIVE_SHOT_SECS" => Some(" 1.5 "),
             _ => None,
-        });
-        assert_eq!(c.harness_home(), "/tmp/h");
-        assert_eq!(c.parsed::<f32>(Var::ShotSecs), Some(1.5));
+        }))?;
+        let copy = c.clone();
+        drop(c);
+        assert_eq!(copy.harness_home(), "/tmp/h");
+        assert_eq!(copy.parsed::<f32>(Var::ShotSecs), Some(1.5));
+        Ok(())
     }
 }

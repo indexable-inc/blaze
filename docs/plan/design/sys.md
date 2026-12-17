@@ -173,7 +173,7 @@ the one trusted crate. The JSON list records the remaining migration work.
 
 | slice | what | off the list |
 |---|---|---|
-| 1 (built) | blaze-sys for Linux; the `threads` driver's Read, Append, Sync, Truncate and WriteAt (`crates/blaze-core/src/fs/linux.rs`); the direct wait driver's kernel as a patch against all-1110 (`crates/blaze-core/patches/wait-direct-on-blaze-sys.patch`); bstd `#![no_std]` with `rt.rs` its one std module | five effects' calls; `wait/direct.rs` when the patch applies; every bstd module but `rt.rs` |
+| 1 (built) | blaze-sys for Linux; the `threads` driver's Read, Append, Sync, Truncate and WriteAt (`crates/blaze-core/src/fs/linux.rs`); the direct wait driver's kernel in `crates/blaze-core/src/wait/direct.rs`; bstd `#![no_std]` with `rt.rs` its one std module | five effects' calls; direct waits; every bstd module but `rt.rs` |
 | 2 | the rest of Linux: Write and Rename (and all-1110's `WriteUnsynced`, `RenameUnsynced`, `WriteBack` on `sync_file_range`), List, Stat, Clone; sockets; spawn and reap; the ring's calls; inotify and fanotify | `fs`, `net`, `process`, `raw`, `uring`, `watch`, `fanotify`, `wait/ring`, `wait/linux` |
 | 3 | macOS: the typed layer on the declared symbols (declared: `crates/blaze-sys/src/macos.rs`), then `kqueue`, `fsevents`, `wait/macos` | those |
 | 4 | Windows, later (out of scope now): the imports, then `iocp` | `iocp/*` |

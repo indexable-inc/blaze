@@ -4,13 +4,11 @@
 //!
 //! [`Memo`] is exact (linear probing, at most half full): for maps whose answers must not be
 //! lost (relate's seen pairs, fresh bound variables).
-//! [`Cache`] is a fixed direct-mapped table that may lose entries: a fold's memo, where a
-//! lost entry is only work done again.
+//! Fold walks also require exact retention. Repeated evictions can double the work at
+//! every level of a shared DAG.
 
 use blaze_int::Int;
-use blaze_own::Alloc;
-
-use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::hash;
 
@@ -22,14 +20,21 @@ struct Slot {
 }
 
 pub(crate) struct Memo<'a> {
-    slots: GuardedVec<'a, Slot>,
+    slots: Vec<Slot>,
+    alloc: Alloc<'a>,
     gen_now: u32,
     len: usize,
 }
 
+impl Drop for Memo<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.slots, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> Memo<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Memo<'a> {
-        Memo { slots: GuardedVec::new_in(alloc), gen_now: 1, len: 0 }
+        Memo { slots: Vec::new(), alloc, gen_now: 1, len: 0 }
     }
 
     /// Forgets every entry.
@@ -96,72 +101,17 @@ impl<'a> Memo<'a> {
     }
 }
 
-/// Slots of a [`Cache`]: 64 KiB, half an Apple core's L1 data cache.
-const CACHE_SLOTS: usize = 4096;
-
-/// A fold's memo: a direct-mapped cache of [`CACHE_SLOTS`] slots, where an insert overwrites
-/// what was in its slot. A lost entry costs a walk of that subtree again, never a wrong
-/// answer, and the table stays in L1: an exact table of a million-node pass was 64 MiB, and
-/// its get and insert were two cache misses a node, which the cost example measured as 61 of
-/// the 110 ns a field of a substitution over a million fields. A subtree met again soon (the
-/// sharing a DAG has: `(T, T)`, a parameter's argument used twice) is still met in the cache,
-/// since nothing is inserted between its first walk's end and its second's start but the
-/// first's own result.
-pub(crate) struct Cache<'a> {
-    slots: GuardedVec<'a, Slot>,
-    gen_now: u32,
-}
-
-impl<'a> Cache<'a> {
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Cache<'a> {
-        Cache { slots: GuardedVec::new_in(alloc), gen_now: 1 }
-    }
-
-    /// Forgets every entry.
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.gen_now = self.gen_now.wrapping_add(1);
-        if self.gen_now == 0 {
-            for s in self.slots.iter_mut() {
-                s.generation = 0;
-            }
-            self.gen_now = 1;
-        }
-    }
-
-    #[inline(always)]
-    fn at(key: u64) -> usize {
-        hash::key(key).truncate_to::<usize>() & (CACHE_SLOTS - 1)
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, key: u64) -> Option<u32> {
-        let s = self.slots.get(Cache::at(key))?;
-        (s.generation == self.gen_now && s.key == key).then_some(s.val)
-    }
-
-    #[inline]
-    pub(crate) fn insert(&mut self, key: u64, val: u32) {
-        if self.slots.is_empty() {
-            self.slots.resize(CACHE_SLOTS, Slot::default());
-        }
-        self.slots[Cache::at(key)] = Slot { key, val, generation: self.gen_now };
-    }
-}
-
 impl Memo<'_> {
     /// Moves every entry to a table of `cap` slots.
     #[cold]
     fn grow_to(&mut self, cap: usize) {
-        let alloc = self.slots.allocator();
-        let mut slots = GuardedVec::new_in(alloc);
-        slots.resize(cap, Slot::default());
-        let old = core::mem::replace(&mut self.slots, slots);
+        let slots = with alloc = self.alloc { Vec::from_elem(Slot::default(), cap) };
+        let old = crate::guarded::guard(blaze_own::replace_linear(&mut self.slots, slots), self.alloc);
         let was = self.gen_now;
         self.gen_now = 1;
         self.len = 0;
         let mask = cap - 1;
-        for s in old.iter() {
+        for s in old.0.iter() {
             if s.generation != was {
                 continue;
             }

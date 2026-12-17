@@ -35,7 +35,8 @@
 //! `opaque_ambiguity_gap`; blaze-ladder's front2 (opaque_auto.rs) then has the opaque's defining
 //! body checked and checks the caller again with the hidden type given.
 
-use crate::error::Stop;
+use blaze_own::blaze_int::idx;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey};
 use crate::machine::{Lower, Machine};
 use crate::portable::{PTy, PTys};
@@ -50,9 +51,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.plant == crate::machine::Plant::OpaqueNotOpened {
             return self.lower_sig_ty(types, t, cause);
         }
-        self.opening = true;
+        let was_opening = core::mem::replace(&mut self.opening, true);
         let got = self.lower_sig_ty(types, t, cause);
-        self.opening = false;
+        self.opening = was_opening;
         got
     }
 
@@ -76,22 +77,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         }
         let Some(crate::body::CoroutineKind::Async { output }) = self.body.coroutine else { return Ok(None) };
-        self.opening = true;
+        let was_opening = core::mem::replace(&mut self.opening, true);
         let got = self.lower_body_ty(output, crate::diag::At::Expr(e));
-        self.opening = false;
+        self.opening = was_opening;
         Ok(Some(got?))
     }
 
     /// Each opaque this body defined with its hidden type, for the record (`Checked::hidden`),
     /// in the order the opaques were met in the signature. An opaque whose hidden type is still
     /// an inference variable (a body that never returns, or one with errors) has no row.
-    pub(crate) fn defined_hidden(&mut self) -> Result<blaze_own::Vec<(ItemKey, Ty), blaze_own::Alloc<'a>>, crate::error::CheckError> {
-        let mut out: blaze_own::Vec<(ItemKey, Ty), blaze_own::Alloc<'a>> = blaze_own::Vec::with_capacity_in(self.defining.len(), self.alloc);
-        for i in 0..self.defining.len() {
-            let (k, v) = self.defining[i];
+    pub(crate) fn defined_hidden(&mut self) -> Result<crate::zir::Guarded<'a, blaze_own::cap::Vec<(ItemKey, Ty)>>, CheckError> {
+        let mut out = crate::zir::Guarded::new(blaze_own::cap::Vec::new(), self.alloc);
+        let mut i = 0;
+        while let Some(&(k, v)) = self.deferred.defining.get(i) {
+            i += 1;
             let t = self.ty.resolve(v)?;
             if !self.is_ty_var(t) && !self.is_err(t) {
-                out.push((k, t));
+                with alloc = self.alloc { out.value_mut().try_push((k, t)) }
+                    .map_err(|r| crate::error::table_alloc(r.why))?;
             }
         }
         Ok(out)
@@ -99,25 +102,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The hidden-type variable of the opaque `k` this body defines, made on first use.
     pub(crate) fn defining_var(&mut self, k: ItemKey) -> Result<Ty, Stop> {
-        if let Some(&(_, v)) = self.defining.iter().find(|(d, _)| *d == k) {
+        if let Some(&(_, v)) = self.deferred.defining.iter().find(|(d, _)| *d == k) {
             return Ok(v);
         }
+        if self.deferred.defining.len() >= 1 << 16 {
+            return Err(CheckError::Limit(Limit::Steps).into());
+        }
         let v = self.fresh()?;
-        self.defining.push((k, v));
+        with alloc = self.alloc { self.deferred.value_mut().defining.try_push((k, v)) }.map_err(|r| crate::error::table_alloc(r.why))?;
         Ok(v)
     }
 
     /// Registers each defined opaque's bounds on its hidden type, at the body's root.
     pub(crate) fn close_opaques(&mut self) -> Result<(), Stop> {
         let cause = Cause::Expr(self.body.root);
-        self.opening = true;
+        let was_opening = core::mem::replace(&mut self.opening, true);
         let mut i = 0;
         let mut got = Ok(());
-        while i < self.defining.len() && got.is_ok() {
-            got = self.close_one(self.defining[i].0, cause);
+        while let Some(&(key, _)) = self.deferred.defining.get(i) {
+            got = self.close_one(key, cause);
+            if got.is_err() {
+                break;
+            }
             i += 1;
         }
-        self.opening = false;
+        self.opening = was_opening;
         got
     }
 
@@ -140,7 +149,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn opaque_ambiguity_gap(&mut self, goal: Goal) -> Result<Option<crate::error::CheckError>, Stop> {
         // The most type nodes one goal's walk visits (rule 18); interned types are acyclic, so
         // only a shared subtree met many times can reach it.
-        const MOST_GOAL_NODES: u32 = 1 << 16;
+        const MOST_GOAL_NODES: usize = 1 << 16;
         let Goal::Trait { trait_, args } = goal else { return Ok(None) };
         let n = self.ty.list_len(args);
         if n == 0 {
@@ -154,33 +163,39 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             return Ok(auto.then_some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
         }
-        let mut work: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-        let mut kids: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-        for i in (0..n).rev() {
-            work.push(self.ty.list_get(args, i));
+        let mut work = crate::scratch_vec::<Ty>(self.alloc);
+        let mut kids = crate::scratch_vec::<Ty>(self.alloc);
+        if idx(n) > MOST_GOAL_NODES {
+            return Err(CheckError::Limit(Limit::Steps).into());
         }
-        let mut met = 0u32;
+        for i in (0..n).rev() {
+            with alloc = self.alloc { work.try_push(self.ty.list_get(args, i)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+        }
+        let mut met = 0usize;
         while let Some(t) = work.pop() {
             met += 1;
             if met > MOST_GOAL_NODES {
                 return Err(crate::error::CheckError::Limit(crate::error::Limit::Steps).into());
             }
             let v = self.view(t);
-            if let crate::ty::TyView::Opaque(opaque, _) = v
-                && !self.defining.iter().any(|&(d, _)| d == opaque)
-                && self.reads.opaque_hidden(opaque)?.is_none()
-            {
-                return Ok(Some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
+            if let crate::ty::TyView::Opaque(opaque, _) = v {
+                if !self.deferred.defining.iter().any(|&(d, _)| d == opaque) && self.reads.opaque_hidden(opaque)?.is_none() {
+                    return Ok(Some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
+                }
             }
             kids.clear();
-            self.ty_children(v, &mut kids);
+            let available = (MOST_GOAL_NODES - met).saturating_sub(work.len());
+            self.bounded_ty_children(v, &mut kids, available)?;
             while let Some(k) = kids.pop() {
-                work.push(k);
+                with alloc = self.alloc { work.try_push(k) }.map_err(|r| crate::error::table_alloc(r.why))?;
             }
             if let Some((_, Some(env))) = self.closure_witness(v) {
                 // The undecided requirement may belong to a captured opaque.
                 // The signature alone never mentions a discarded capture.
-                work.push(env);
+                if work.len() >= MOST_GOAL_NODES - met {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
+                with alloc = self.alloc { work.try_push(env) }.map_err(|r| crate::error::table_alloc(r.why))?;
             }
         }
         Ok(None)
@@ -212,10 +227,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn lower_list_for(&mut self, types: PTys<'_>, l: crate::ids::List, cause: Cause) -> Result<crate::ty::TyList, Stop> {
         let src = types.list(l)?;
-        let mut v: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::with_capacity_in(src.len(), self.alloc);
-        for &t in src {
-            v.push(self.lower(types, t, Lower::Body, cause)?);
-        }
-        self.mk_list(&v)
+        self.map_types(src.iter().copied(), |m, t| m.lower(types, t, Lower::Body, cause))
     }
 }

@@ -10,6 +10,7 @@
 //! that class is closed; its own test covers a refusal raised while a row is made).
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -63,7 +64,7 @@ fn one_refused_fn_is_counted_and_the_survey_goes_on() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("BUILDS: no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();

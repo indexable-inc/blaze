@@ -39,14 +39,14 @@ fn a_wide_pointer_reborrows_and_reads_back_whole() {
         w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
     }
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let slice = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("a type interns");
-    let ref_ref = b.types.intern(PNode::Ref(Mutbl::Not, ref_slice)).expect("a type interns");
-    let p = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
-    let l = b.types.intern_list(&[p, usize_ty]).expect("a list interns");
-    let pair = b.types.intern(PNode::Tuple(l)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(slice) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("a type interns") };
+    let Ok(ref_ref) = b.types.intern(PNode::Ref(Mutbl::Not, ref_slice)) else { panic!("a type interns") };
+    let Ok(p) = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)) else { panic!("a type interns") };
+    let Ok(l) = b.types.intern_list(&[p, usize_ty]) else { panic!("a list interns") };
+    let Ok(pair) = b.types.intern(PNode::Tuple(l)) else { panic!("a type interns") };
     let (a, s, t, r, u, pp) = (b.bind("a"), b.bind("s"), b.bind("t"), b.bind("r"), b.bind("u"), b.bind("p"));
     let e7 = b.int(7, None);
     let e2 = b.int(2, None);
@@ -105,7 +105,7 @@ fn a_wide_pointer_reborrows_and_reads_back_whole() {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(MAIN, None, &built)]), 32307);
     }
     let _ = built;
@@ -153,7 +153,7 @@ fn a_struct_with_a_slice_tail_is_read_through_its_wide_pointer() {
     with alloc = blaze_own::testing::heap().alloc() {
         c.params.0.push(s);
     }
-    let usize_c = c.types.intern(USIZE).expect("a type interns");
+    let Ok(usize_c) = c.types.intern(USIZE) else { panic!("a type interns") };
     let mut sum = None;
     for i in 0..4u128 {
         let s_e = c.local(s);
@@ -171,13 +171,13 @@ fn a_struct_with_a_slice_tail_is_read_through_its_wide_pointer() {
     let sum4 = build_instance(&w, &c, SUM4, croot, &[], &mut g).unwrap_or_else(|e| panic!("{e}"));
 
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let p_u8 = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
-    let packet = b.types.intern(PNode::Adt(PACKET, List::EMPTY)).expect("a type interns");
-    let ref_packet = b.types.intern(PNode::Ref(Mutbl::Not, packet)).expect("a type interns");
-    let l = b.types.intern_list(&[p_u8, usize_ty]).expect("a list interns");
-    let pair = b.types.intern(PNode::Tuple(l)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(p_u8) = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)) else { panic!("a type interns") };
+    let Ok(packet) = b.types.intern(PNode::Adt(PACKET, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(ref_packet) = b.types.intern(PNode::Ref(Mutbl::Not, packet)) else { panic!("a type interns") };
+    let Ok(l) = b.types.intern_list(&[p_u8, usize_ty]) else { panic!("a list interns") };
+    let Ok(pair) = b.types.intern(PNode::Tuple(l)) else { panic!("a type interns") };
     let su16 = Some(IntSuffix::Uint(UintTy::U16));
     let (a, q, p, t) = (b.bind("a"), b.bind("q"), b.bind("p"), b.bind("t"));
     let e0 = b.int(7, su16);
@@ -234,7 +234,7 @@ fn a_struct_with_a_slice_tail_is_read_through_its_wide_pointer() {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(SUM4, None, &sum4), (MAIN, None, &built)]), 14437);
     }
     let _ = (built, sum4);
@@ -290,10 +290,10 @@ fn a_nested_unsized_tail_struct_field_projection_is_read_without_by_value_refusa
 
     // fn main() -> usize { let raw = [42usize, 0]; let p: &Protected = transmute((&raw as *const usize, 4usize)); length(p) }
     let mut b = BodyBuf::new();
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let p_usize = b.types.intern(PNode::Ptr(Mutbl::Not, usize_ty)).expect("a type interns");
-    let prot = b.types.intern(PNode::Adt(PROTECTED, List::EMPTY)).expect("a type interns");
-    let ref_prot = b.types.intern(PNode::Ref(Mutbl::Not, prot)).expect("a type interns");
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(p_usize) = b.types.intern(PNode::Ptr(Mutbl::Not, usize_ty)) else { panic!("a type interns") };
+    let Ok(prot) = b.types.intern(PNode::Adt(PROTECTED, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(ref_prot) = b.types.intern(PNode::Ref(Mutbl::Not, prot)) else { panic!("a type interns") };
     let (raw, q, p) = (b.bind("raw"), b.bind("q"), b.bind("p"));
     let e0 = b.int(42, Some(IntSuffix::Uint(UintTy::Usize)));
     let e1 = b.int(0, Some(IntSuffix::Uint(UintTy::Usize)));
@@ -384,7 +384,7 @@ fn extern_weak_static_evaluates_to_symbol_address_without_deref() {
     let normal_ptr_static = ItemKey(62);
     let u8_ptr = PNode::Ptr(Mutbl::Mut, w.ty(U8));
     let u32_ty = w.ty(U32);
-    let fn_sig = w.types.intern_list(&[u32_ty]).expect("fn sig list");
+    let Ok(fn_sig) = w.types.intern_list(&[u32_ty]) else { panic!("fn sig list") };
     let c_fn_ptr = PNode::FnPtr(
         fn_sig,
         blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Unsafe, c_variadic: false },
@@ -430,7 +430,7 @@ fn extern_weak_static_evaluates_to_symbol_address_without_deref() {
     //    `data_addr` into a temp slot rather than loading/copying bytes from `data_addr`.
     let mut w_opt = TestWorld::new();
     let u32_ty2 = w_opt.ty(U32);
-    let fn_sig2 = w_opt.types.intern_list(&[u32_ty2]).expect("fn sig list");
+    let Ok(fn_sig2) = w_opt.types.intern_list(&[u32_ty2]) else { panic!("fn sig list") };
     let c_fn_ptr2 = PNode::FnPtr(
         fn_sig2,
         blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Unsafe, c_variadic: false },
@@ -452,14 +452,16 @@ fn extern_weak_static_evaluates_to_symbol_address_without_deref() {
     let built_opt = build(&w_opt, &b_opt, f_root).unwrap_or_else(|e| panic!("{e}"));
     let text_opt = blaze_lir::print(built_opt.func.view());
     assert!(text_opt.contains("data_addr"), "expected data_addr for WEAK_FN:\n{text_opt}");
-    let addr_val = text_opt
+    let Some(addr_val) = text_opt
         .lines()
         .find_map(|line| {
             line.contains("data_addr")
                 .then(|| line.trim().split_whitespace().next())
                 .flatten()
         })
-        .expect("data_addr result SSA name");
+    else {
+        panic!("data_addr result SSA name");
+    };
     let derefs_sym = text_opt.lines().any(|line| {
         (line.contains("load") || line.contains("memcpy") || line.contains("memmove"))
             && line.contains(addr_val)

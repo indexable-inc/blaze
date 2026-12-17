@@ -80,22 +80,22 @@ const fn ct_eq_u64(a: u64, b: u64) -> u64 {
 
 /// Constant-time 32-byte array equality.
 pub(crate) const fn ct_bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
+    ct_array_eq(a, b)
 }
 
 /// Constant-time 64-byte array equality.
 pub(crate) const fn ct_bytes_eq_64(a: &[u8; 64], b: &[u8; 64]) -> bool {
+    ct_array_eq(a, b)
+}
+
+const fn ct_array_eq<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
     let mut diff = 0u8;
-    let mut i = 0;
-    while i < 64 {
-        diff |= a[i] ^ b[i];
-        i += 1;
+    let mut left: &[u8] = a;
+    let mut right: &[u8] = b;
+    while let ([x, xs @ ..], [y, ys @ ..]) = (left, right) {
+        diff |= *x ^ *y;
+        left = xs;
+        right = ys;
     }
     diff == 0
 }
@@ -105,11 +105,13 @@ pub(crate) const fn ct_bytes_eq_64(a: &[u8; 64], b: &[u8; 64]) -> bool {
 const fn ct_select_limbs(a: &[u64; 4], b: &[u64; 4], choice: u64) -> [u64; 4] {
     let bit = (choice | choice.wrapping_neg()) >> 63;
     let mask = 0u64.wrapping_sub(bit);
+    let [a0, a1, a2, a3] = *a;
+    let [b0, b1, b2, b3] = *b;
     [
-        (a[0] & !mask) | (b[0] & mask),
-        (a[1] & !mask) | (b[1] & mask),
-        (a[2] & !mask) | (b[2] & mask),
-        (a[3] & !mask) | (b[3] & mask),
+        (a0 & !mask) | (b0 & mask),
+        (a1 & !mask) | (b1 & mask),
+        (a2 & !mask) | (b2 & mask),
+        (a3 & !mask) | (b3 & mask),
     ]
 }
 
@@ -117,12 +119,16 @@ const fn ct_select_limbs(a: &[u64; 4], b: &[u64; 4], choice: u64) -> [u64; 4] {
 const fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     let mut out = [0u64; 4];
     let mut carry = 0u64;
-    let mut i = 0;
-    while i < 4 {
-        let sum = wide(a[i]) + wide(b[i]) + wide(carry);
-        out[i] = low(sum);
+    let mut left: &[u64] = a;
+    let mut right: &[u64] = b;
+    let mut dst: &mut [u64] = &mut out;
+    while let ([x, xs @ ..], [y, ys @ ..], [slot, tail @ ..]) = (left, right, dst) {
+        let sum = wide(*x) + wide(*y) + wide(carry);
+        *slot = low(sum);
         carry = low(sum >> 64);
-        i += 1;
+        left = xs;
+        right = ys;
+        dst = tail;
     }
     (out, carry)
 }
@@ -131,12 +137,16 @@ const fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
 const fn sub_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     let mut out = [0u64; 4];
     let mut borrow = 0u64;
-    let mut i = 0;
-    while i < 4 {
-        let diff = wide(a[i]).wrapping_sub(wide(b[i])).wrapping_sub(wide(borrow));
-        out[i] = low(diff);
+    let mut left: &[u64] = a;
+    let mut right: &[u64] = b;
+    let mut dst: &mut [u64] = &mut out;
+    while let ([x, xs @ ..], [y, ys @ ..], [slot, tail @ ..]) = (left, right, dst) {
+        let diff = wide(*x).wrapping_sub(wide(*y)).wrapping_sub(wide(borrow));
+        *slot = low(diff);
         borrow = low(diff >> 127);
-        i += 1;
+        left = xs;
+        right = ys;
+        dst = tail;
     }
     (out, borrow)
 }
@@ -161,17 +171,25 @@ const fn compute_barrett_mu() -> [u64; 5] {
     while bit > 0 {
         bit -= 1;
         let incoming = if bit == 512 { 1u64 } else { 0u64 };
+        let [r0, r1, r2, r3] = rem;
         rem = [
-            (rem[0] << 1) | incoming,
-            (rem[1] << 1) | (rem[0] >> 63),
-            (rem[2] << 1) | (rem[1] >> 63),
-            (rem[3] << 1) | (rem[2] >> 63),
+            (r0 << 1) | incoming,
+            (r1 << 1) | (r0 >> 63),
+            (r2 << 1) | (r1 >> 63),
+            (r3 << 1) | (r2 >> 63),
         ];
         let (diff, borrow) = sub_raw(&rem, &GROUP_ORDER_L);
         if borrow == 0 {
             rem = diff;
-            quotient[bit / 64] |= 1u64 << (bit % 64);
         }
+        let [q0, q1, q2, q3, q4] = quotient;
+        quotient = [
+            (q0 << 1) | (borrow ^ 1),
+            (q1 << 1) | (q0 >> 63),
+            (q2 << 1) | (q1 >> 63),
+            (q3 << 1) | (q2 >> 63),
+            (q4 << 1) | (q3 >> 63),
+        ];
     }
     quotient
 }
@@ -182,20 +200,26 @@ const fn mul_low<const A: usize, const B: usize, const C: usize>(
     b: &[u64; B],
 ) -> [u64; C] {
     let mut out = [0u64; C];
-    let mut i = 0;
-    while i < A && i < C {
+    let mut left: &[u64] = a;
+    let mut row: &mut [u64] = &mut out;
+    while let [x, xs @ ..] = left {
         let mut carry = 0u64;
-        let mut j = 0;
-        while j < B && i + j < C {
-            let t = wide(out[i + j]) + wide(a[i]) * wide(b[j]) + wide(carry);
-            out[i + j] = low(t);
+        let mut right: &[u64] = b;
+        let mut dst = &mut *row;
+        while let [y, ys @ ..] = right {
+            let [slot, tail @ ..] = dst else { break };
+            let t = wide(*slot) + wide(*x) * wide(*y) + wide(carry);
+            *slot = low(t);
             carry = low(t >> 64);
-            j += 1;
+            right = ys;
+            dst = tail;
         }
-        if i + B < C {
-            out[i + B] = carry;
+        if let [slot, ..] = dst {
+            *slot = carry;
         }
-        i += 1;
+        let [_, next @ ..] = row else { break };
+        row = next;
+        left = xs;
     }
     out
 }
@@ -203,21 +227,36 @@ const fn mul_low<const A: usize, const B: usize, const C: usize>(
 /// Constant-time Barrett reduction of an arbitrary 512-bit little-endian integer `x` modulo `L`.
 const fn reduce_limbs(x: &[u64; 8]) -> Scalar {
     let product: [u64; 13] = mul_low(x, &BARRETT_MU);
-    let q = [product[8], product[9], product[10], product[11], product[12]];
+    let [.., q0, q1, q2, q3, q4] = product;
+    let q = [q0, q1, q2, q3, q4];
     let ql: [u64; 4] = mul_low(&q, &GROUP_ORDER_L);
     // 0 <= x - q*L < 2*L < 2^254 < 2^256, so low 256 bits give the exact remainder before final sub.
-    let (r, _) = sub_raw(&[x[0], x[1], x[2], x[3]], &ql);
+    let [x0, x1, x2, x3, ..] = *x;
+    let (r, _) = sub_raw(&[x0, x1, x2, x3], &ql);
     Scalar(ct_reduce_once(r))
 }
 
-const fn load_limbs_32(bytes: &[u8; SCALAR_LEN]) -> [u64; 4] {
-    let mut limbs = [0u64; 4];
-    let mut i = 0;
-    while i < SCALAR_LEN {
-        limbs[i / 8] |= Cast::<u8, u64>::widen(bytes[i]) << (8 * (i % 8));
-        i += 1;
+// All callers supply exactly eight bytes per limb.
+const fn load_limbs<const N: usize>(mut bytes: &[u8]) -> [u64; N] {
+    let mut limbs = [0u64; N];
+    let mut dst: &mut [u64] = &mut limbs;
+    while let ([a, b, c, d, e, f, g, h, rest @ ..], [word, tail @ ..]) = (bytes, dst) {
+        *word = u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]);
+        bytes = rest;
+        dst = tail;
     }
     limbs
+}
+
+const fn store_limbs([a, b, c, d]: [u64; 4]) -> [u8; 32] {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.to_le_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.to_le_bytes();
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = c.to_le_bytes();
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = d.to_le_bytes();
+    [
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+        c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7,
+    ]
 }
 
 /// Canonical scalar modulo the Edwards25519 prime subgroup order `L`.
@@ -254,7 +293,7 @@ impl Scalar {
 
     /// Decodes a canonical 32-byte little-endian scalar strictly below `L` (RFC 9591 Section 6.1).
     pub const fn from_canonical_bytes(bytes: &[u8; SCALAR_LEN]) -> Result<Scalar, FrostError> {
-        let limbs = load_limbs_32(bytes);
+        let limbs = load_limbs::<4>(bytes);
         if ct_lt(&limbs, &GROUP_ORDER_L) {
             Ok(Scalar(limbs))
         } else {
@@ -265,34 +304,21 @@ impl Scalar {
     /// Encodes this scalar as 32 little-endian bytes (`SerializeScalar`, RFC 9591 Section 6.1).
     #[must_use]
     pub const fn to_bytes(&self) -> [u8; SCALAR_LEN] {
-        let mut out = [0u8; SCALAR_LEN];
-        let mut i = 0;
-        while i < SCALAR_LEN {
-            out[i] = Cast::<u64, u8>::truncate(self.0[i / 8] >> (8 * (i % 8)));
-            i += 1;
-        }
-        out
+        store_limbs(self.0)
     }
 
     /// Reduces a 64-byte little-endian integer modulo `L` in constant time.
     #[must_use]
     pub const fn reduce_wide(bytes: &[u8; 64]) -> Scalar {
-        let mut x = [0u64; 8];
-        let mut i = 0;
-        while i < 64 {
-            x[i / 8] |= Cast::<u8, u64>::widen(bytes[i]) << (8 * (i % 8));
-            i += 1;
-        }
-        reduce_limbs(&x)
+        reduce_limbs(&load_limbs::<8>(bytes))
     }
 
     /// Constant-time equality check.
     #[must_use]
     pub const fn ct_eq(&self, other: &Scalar) -> bool {
-        let diff = (self.0[0] ^ other.0[0])
-            | (self.0[1] ^ other.0[1])
-            | (self.0[2] ^ other.0[2])
-            | (self.0[3] ^ other.0[3]);
+        let [a0, a1, a2, a3] = self.0;
+        let [b0, b1, b2, b3] = other.0;
+        let diff = (a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3);
         diff == 0
     }
 
@@ -351,13 +377,18 @@ impl Scalar {
             return None;
         }
         let mut acc = Scalar::ONE;
-        let mut bit = 253usize;
-        while bit > 0 {
-            bit -= 1;
-            acc = acc.square();
-            let b = (L_MINUS_2[bit / 64] >> (bit % 64)) & 1;
-            let prod = acc.mul(self);
-            acc = Scalar::ct_select(&acc, &prod, b);
+        let mut exponent: &[u64] = &L_MINUS_2;
+        let mut bit = 253 - 3 * 64;
+        while let [rest @ .., limb] = exponent {
+            while bit > 0 {
+                bit -= 1;
+                acc = acc.square();
+                let b = (*limb >> bit) & 1;
+                let prod = acc.mul(self);
+                acc = Scalar::ct_select(&acc, &prod, b);
+            }
+            exponent = rest;
+            bit = 64;
         }
         Some(acc)
     }
@@ -407,23 +438,13 @@ const fn fe_mul_limb(x: u64, y: u64) -> u128 {
     wide(x) * wide(y)
 }
 
-const fn load8(bytes: &[u8; 32], at: usize) -> u64 {
-    let mut word = 0u64;
-    let mut i = 0;
-    while i < 8 {
-        word |= Cast::<u8, u64>::widen(bytes[at + i]) << (8 * i);
-        i += 1;
-    }
-    word
-}
-
-const fn carry_wide(c: [u128; 5]) -> Fe {
+const fn carry_wide([w0, w1, w2, w3, w4]: [u128; 5]) -> Fe {
     let mask = wide(FE_MASK);
-    let c1 = c[1] + (c[0] >> 51);
-    let c2 = c[2] + (c1 >> 51);
-    let c3 = c[3] + (c2 >> 51);
-    let c4 = c[4] + (c3 >> 51);
-    let l0 = (c[0] & mask) + (c4 >> 51) * 19;
+    let c1 = w1 + (w0 >> 51);
+    let c2 = w2 + (c1 >> 51);
+    let c3 = w3 + (c2 >> 51);
+    let c4 = w4 + (c3 >> 51);
+    let l0 = (w0 & mask) + (c4 >> 51) * 19;
     let l1 = (c1 & mask) + (l0 >> 51);
     Fe([low(l0 & mask), low(l1), low(c2 & mask), low(c3 & mask), low(c4 & mask)])
 }
@@ -433,92 +454,79 @@ impl Fe {
     const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
     const fn from_bytes(bytes: &[u8; 32]) -> Fe {
+        let [w0, w1, w2, w3] = load_limbs::<4>(bytes);
         Fe([
-            load8(bytes, 0) & FE_MASK,
-            (load8(bytes, 6) >> 3) & FE_MASK,
-            (load8(bytes, 12) >> 6) & FE_MASK,
-            (load8(bytes, 19) >> 1) & FE_MASK,
-            (load8(bytes, 24) >> 12) & FE_MASK,
+            w0 & FE_MASK,
+            ((w0 >> 51) | (w1 << 13)) & FE_MASK,
+            ((w1 >> 38) | (w2 << 26)) & FE_MASK,
+            ((w2 >> 25) | (w3 << 39)) & FE_MASK,
+            (w3 >> 12) & FE_MASK,
         ])
     }
 
     const fn carried(&self) -> Fe {
-        let l = self.0;
-        let c0 = l[0] >> 51;
-        let c1 = l[1] >> 51;
-        let c2 = l[2] >> 51;
-        let c3 = l[3] >> 51;
-        let c4 = l[4] >> 51;
+        let [l0, l1, l2, l3, l4] = self.0;
         Fe([
-            (l[0] & FE_MASK) + c4 * 19,
-            (l[1] & FE_MASK) + c0,
-            (l[2] & FE_MASK) + c1,
-            (l[3] & FE_MASK) + c2,
-            (l[4] & FE_MASK) + c3,
+            (l0 & FE_MASK) + (l4 >> 51) * 19,
+            (l1 & FE_MASK) + (l0 >> 51),
+            (l2 & FE_MASK) + (l1 >> 51),
+            (l3 & FE_MASK) + (l2 >> 51),
+            (l4 & FE_MASK) + (l3 >> 51),
         ])
     }
 
     const fn to_bytes(&self) -> [u8; 32] {
-        let mut l = self.carried().0;
-        let mut q = (l[0] + 19) >> 51;
-        q = (l[1] + q) >> 51;
-        q = (l[2] + q) >> 51;
-        q = (l[3] + q) >> 51;
-        q = (l[4] + q) >> 51;
-        l[0] += 19 * q;
-        l[1] += l[0] >> 51;
-        l[0] &= FE_MASK;
-        l[2] += l[1] >> 51;
-        l[1] &= FE_MASK;
-        l[3] += l[2] >> 51;
-        l[2] &= FE_MASK;
-        l[4] += l[3] >> 51;
-        l[3] &= FE_MASK;
-        l[4] &= FE_MASK;
-        let words = [
-            l[0] | (l[1] << 51),
-            (l[1] >> 13) | (l[2] << 38),
-            (l[2] >> 26) | (l[3] << 25),
-            (l[3] >> 39) | (l[4] << 12),
-        ];
-        let mut out = [0u8; 32];
-        let mut i = 0;
-        while i < 32 {
-            out[i] = Cast::<u64, u8>::truncate(words[i / 8] >> (8 * (i % 8)));
-            i += 1;
-        }
-        out
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.carried().0;
+        let mut q = (l0 + 19) >> 51;
+        q = (l1 + q) >> 51;
+        q = (l2 + q) >> 51;
+        q = (l3 + q) >> 51;
+        q = (l4 + q) >> 51;
+        l0 += 19 * q;
+        l1 += l0 >> 51;
+        l0 &= FE_MASK;
+        l2 += l1 >> 51;
+        l1 &= FE_MASK;
+        l3 += l2 >> 51;
+        l2 &= FE_MASK;
+        l4 += l3 >> 51;
+        l3 &= FE_MASK;
+        l4 &= FE_MASK;
+        store_limbs([
+            l0 | (l1 << 51),
+            (l1 >> 13) | (l2 << 38),
+            (l2 >> 26) | (l3 << 25),
+            (l3 >> 39) | (l4 << 12),
+        ])
     }
 
     const fn ct_select(a: &Fe, b: &Fe, choice: u64) -> Fe {
         let bit = (choice | choice.wrapping_neg()) >> 63;
         let mask = 0u64.wrapping_sub(bit);
+        let [a0, a1, a2, a3, a4] = a.0;
+        let [b0, b1, b2, b3, b4] = b.0;
         Fe([
-            (a.0[0] & !mask) | (b.0[0] & mask),
-            (a.0[1] & !mask) | (b.0[1] & mask),
-            (a.0[2] & !mask) | (b.0[2] & mask),
-            (a.0[3] & !mask) | (b.0[3] & mask),
-            (a.0[4] & !mask) | (b.0[4] & mask),
+            (a0 & !mask) | (b0 & mask),
+            (a1 & !mask) | (b1 & mask),
+            (a2 & !mask) | (b2 & mask),
+            (a3 & !mask) | (b3 & mask),
+            (a4 & !mask) | (b4 & mask),
         ])
     }
 
     const fn add(&self, other: &Fe) -> Fe {
-        let (a, b) = (self.0, other.0);
-        Fe([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]])
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = other.0;
+        Fe([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
     }
 
     const fn sub(&self, other: &Fe) -> Fe {
         const P16_0: u64 = 16 * ((1 << 51) - 19);
         const P16: u64 = 16 * ((1 << 51) - 1);
-        let (a, b) = (self.0, other.0);
-        Fe([
-            a[0] + P16_0 - b[0],
-            a[1] + P16 - b[1],
-            a[2] + P16 - b[2],
-            a[3] + P16 - b[3],
-            a[4] + P16 - b[4],
-        ])
-        .carried()
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = other.0;
+        Fe([a0 + P16_0 - b0, a1 + P16 - b1, a2 + P16 - b2, a3 + P16 - b3, a4 + P16 - b4])
+            .carried()
     }
 
     const fn neg(&self) -> Fe {
@@ -526,47 +534,48 @@ impl Fe {
     }
 
     const fn mul(&self, other: &Fe) -> Fe {
-        let (a, b) = (self.0, other.0);
-        let (b1, b2, b3, b4) = (b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = other.0;
+        let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
         carry_wide([
-            fe_mul_limb(a[0], b[0])
-                + fe_mul_limb(a[4], b1)
-                + fe_mul_limb(a[3], b2)
-                + fe_mul_limb(a[2], b3)
-                + fe_mul_limb(a[1], b4),
-            fe_mul_limb(a[1], b[0])
-                + fe_mul_limb(a[0], b[1])
-                + fe_mul_limb(a[4], b2)
-                + fe_mul_limb(a[3], b3)
-                + fe_mul_limb(a[2], b4),
-            fe_mul_limb(a[2], b[0])
-                + fe_mul_limb(a[1], b[1])
-                + fe_mul_limb(a[0], b[2])
-                + fe_mul_limb(a[4], b3)
-                + fe_mul_limb(a[3], b4),
-            fe_mul_limb(a[3], b[0])
-                + fe_mul_limb(a[2], b[1])
-                + fe_mul_limb(a[1], b[2])
-                + fe_mul_limb(a[0], b[3])
-                + fe_mul_limb(a[4], b4),
-            fe_mul_limb(a[4], b[0])
-                + fe_mul_limb(a[3], b[1])
-                + fe_mul_limb(a[2], b[2])
-                + fe_mul_limb(a[1], b[3])
-                + fe_mul_limb(a[0], b[4]),
+            fe_mul_limb(a0, b0)
+                + fe_mul_limb(a4, b1_19)
+                + fe_mul_limb(a3, b2_19)
+                + fe_mul_limb(a2, b3_19)
+                + fe_mul_limb(a1, b4_19),
+            fe_mul_limb(a1, b0)
+                + fe_mul_limb(a0, b1)
+                + fe_mul_limb(a4, b2_19)
+                + fe_mul_limb(a3, b3_19)
+                + fe_mul_limb(a2, b4_19),
+            fe_mul_limb(a2, b0)
+                + fe_mul_limb(a1, b1)
+                + fe_mul_limb(a0, b2)
+                + fe_mul_limb(a4, b3_19)
+                + fe_mul_limb(a3, b4_19),
+            fe_mul_limb(a3, b0)
+                + fe_mul_limb(a2, b1)
+                + fe_mul_limb(a1, b2)
+                + fe_mul_limb(a0, b3)
+                + fe_mul_limb(a4, b4_19),
+            fe_mul_limb(a4, b0)
+                + fe_mul_limb(a3, b1)
+                + fe_mul_limb(a2, b2)
+                + fe_mul_limb(a1, b3)
+                + fe_mul_limb(a0, b4),
         ])
     }
 
     const fn square(&self) -> Fe {
-        let a = self.0;
-        let (a3_19, a4_19) = (a[3] * 19, a[4] * 19);
-        let (d0, d1, d2) = (a[0] * 2, a[1] * 2, a[2] * 2);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let (a3_19, a4_19) = (a3 * 19, a4 * 19);
+        let (d0, d1, d2) = (a0 * 2, a1 * 2, a2 * 2);
         carry_wide([
-            fe_mul_limb(a[0], a[0]) + fe_mul_limb(d1, a4_19) + fe_mul_limb(d2, a3_19),
-            fe_mul_limb(a[3], a3_19) + fe_mul_limb(d0, a[1]) + fe_mul_limb(d2, a4_19),
-            fe_mul_limb(a[1], a[1]) + fe_mul_limb(d0, a[2]) + fe_mul_limb(a[4] * 2, a3_19),
-            fe_mul_limb(a[4], a4_19) + fe_mul_limb(d0, a[3]) + fe_mul_limb(d1, a[2]),
-            fe_mul_limb(a[2], a[2]) + fe_mul_limb(d0, a[4]) + fe_mul_limb(d1, a[3]),
+            fe_mul_limb(a0, a0) + fe_mul_limb(d1, a4_19) + fe_mul_limb(d2, a3_19),
+            fe_mul_limb(a3, a3_19) + fe_mul_limb(d0, a1) + fe_mul_limb(d2, a4_19),
+            fe_mul_limb(a1, a1) + fe_mul_limb(d0, a2) + fe_mul_limb(a4 * 2, a3_19),
+            fe_mul_limb(a4, a4_19) + fe_mul_limb(d0, a3) + fe_mul_limb(d1, a2),
+            fe_mul_limb(a2, a2) + fe_mul_limb(d0, a4) + fe_mul_limb(d1, a3),
         ])
     }
 
@@ -606,7 +615,8 @@ impl Fe {
     }
 
     const fn is_negative(&self) -> bool {
-        (self.to_bytes()[0] & 1) == 1
+        let [first, ..] = self.to_bytes();
+        (first & 1) == 1
     }
 
     const fn is_zero(&self) -> bool {
@@ -714,11 +724,14 @@ impl Cached {
     }
 
     const fn ct_lookup(table: &[Cached; 16], digit: u64) -> Cached {
-        let mut out = table[0];
-        let mut i = 1usize;
-        while i < 16 {
-            let choice = ct_eq_u64(Cast::<usize, u64>::widen(i), digit);
-            out = Cached::ct_select(&out, &table[i], choice);
+        let [first, rest @ ..] = table;
+        let mut out = *first;
+        let mut remaining: &[Cached] = rest;
+        let mut i = 1u64;
+        while let [entry, tail @ ..] = remaining {
+            let choice = ct_eq_u64(i, digit);
+            out = Cached::ct_select(&out, entry, choice);
+            remaining = tail;
             i += 1;
         }
         out
@@ -731,10 +744,8 @@ pub const BASEPOINT_BYTES: [u8; ELEMENT_LEN] = [
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
 
-const BASEPOINT_POINT: Point = match Point::decode_canonical(&BASEPOINT_BYTES) {
-    Ok(point) => point,
-    Err(_) => panic!("RFC 8032 Edwards25519 basepoint must decode"),
-};
+const BASEPOINT_POINT: Point = GroupElement::BASEPOINT.to_point();
+const _: () = assert!(Point::decode_canonical(&BASEPOINT_BYTES).is_ok());
 
 /// Compile-time 4-bit fixed-window table `[0*B, 1*B, ..., 15*B]` for constant-time basepoint mul.
 const BASE_RADIX16: [Cached; 16] = BASEPOINT_POINT.radix16_table();
@@ -759,11 +770,22 @@ impl Point {
     pub const fn decode_canonical(bytes: &[u8; ELEMENT_LEN]) -> Result<Point, FrostError> {
         let y = Fe::from_bytes(bytes);
         let mut low_bytes = *bytes;
-        low_bytes[31] &= 0x7f;
+        let [.., last] = &mut low_bytes;
+        let x_odd = (*last >> 7) == 1;
+        *last &= 0x7f;
         if !ct_bytes_eq(&y.to_bytes(), &low_bytes) {
             return Err(FrostError::InvalidPointEncoding);
         }
-        let x_odd = (bytes[31] >> 7) == 1;
+        let (point, valid) = Self::recover_point(y, x_odd);
+        if !valid {
+            return Err(FrostError::InvalidPointEncoding);
+        }
+        Ok(point)
+    }
+
+    // RFC 8032 x recovery. Only a validated GroupElement can use the candidate
+    // directly. Decoding external bytes also requires a square root and no -0.
+    const fn recover_point(y: Fe, x_odd: bool) -> (Point, bool) {
         let yy = y.square();
         let u = yy.sub(&Fe::ONE);
         let v = D.mul(&yy).add(&Fe::ONE);
@@ -771,20 +793,16 @@ impl Point {
         let v7 = v3.square().mul(&v);
         let mut x = u.mul(&v3).mul(&u.mul(&v7).pow_p58());
         let vxx = v.mul(&x.square());
-        if vxx.equals(&u) {
-            // x is a square root of u / v.
-        } else if vxx.equals(&u.neg()) {
+        let square = vxx.equals(&u);
+        let rotated = !square && vxx.equals(&u.neg());
+        if rotated {
             x = x.mul(&SQRT_M1);
-        } else {
-            return Err(FrostError::InvalidPointEncoding);
         }
-        if x.is_zero() && x_odd {
-            return Err(FrostError::InvalidPointEncoding);
-        }
+        let valid = (square || rotated) && !(x.is_zero() && x_odd);
         if x.is_negative() != x_odd {
             x = x.neg();
         }
-        Ok(Point { x, y, z: Fe::ONE, t: x.mul(&y) })
+        (Point { x, y, z: Fe::ONE, t: x.mul(&y) }, valid)
     }
 
     /// Encodes this point to its canonical 32-byte RFC 8032 representation (branchless sign bit).
@@ -794,7 +812,9 @@ impl Point {
         let x = self.x.mul(&z_inv);
         let y = self.y.mul(&z_inv);
         let mut out = y.to_bytes();
-        out[31] |= (x.to_bytes()[0] & 1) << 7;
+        let [first, ..] = x.to_bytes();
+        let [.., last] = &mut out;
+        *last |= (first & 1) << 7;
         out
     }
 
@@ -836,11 +856,12 @@ impl Point {
         let mut table = [Point::IDENTITY.to_cached(); 16];
         let mut current = Point::IDENTITY;
         let step = self.to_cached();
-        let mut i = 1;
-        while i < 16 {
+        let [_, rest @ ..] = &mut table;
+        let mut remaining: &mut [Cached] = rest;
+        while let [slot, tail @ ..] = remaining {
             current = step.add_to(&current).to_point();
-            table[i] = current.to_cached();
-            i += 1;
+            *slot = current.to_cached();
+            remaining = tail;
         }
         table
     }
@@ -880,21 +901,23 @@ impl Point {
     /// Constant-time 4-bit fixed-window scalar multiplication over an arbitrary 256-bit table.
     const fn scalar_mul_table(table: &[Cached; 16], limbs: &[u64; 4]) -> Point {
         let mut acc = Point::IDENTITY;
-        let mut nibble_idx = 64usize;
-        while nibble_idx > 0 {
-            nibble_idx -= 1;
-            if nibble_idx < 63 {
-                let mut proj = acc.to_projective();
-                proj = proj.double().to_projective();
-                proj = proj.double().to_projective();
-                proj = proj.double().to_projective();
-                acc = proj.double().to_point();
+        let mut remaining: &[u64] = limbs;
+        while let [rest @ .., limb] = remaining {
+            let mut shift = 64;
+            while shift > 0 {
+                shift -= 4;
+                if rest.len() < 3 || shift < 60 {
+                    let mut proj = acc.to_projective();
+                    proj = proj.double().to_projective();
+                    proj = proj.double().to_projective();
+                    proj = proj.double().to_projective();
+                    acc = proj.double().to_point();
+                }
+                let digit = (*limb >> shift) & 0xf;
+                let selected = Cached::ct_lookup(table, digit);
+                acc = selected.add_to(&acc).to_point();
             }
-            let limb = limbs[nibble_idx / 16];
-            let shift = (nibble_idx % 16) * 4;
-            let digit = (limb >> shift) & 0xf;
-            let selected = Cached::ct_lookup(table, digit);
-            acc = selected.add_to(&acc).to_point();
+            remaining = rest;
         }
         acc
     }
@@ -1047,10 +1070,8 @@ impl GroupElement {
     /// Decompresses this validated element into extended coordinates.
     #[must_use]
     pub const fn to_point(&self) -> Point {
-        match Point::decode_canonical(&self.0) {
-            Ok(point) => point,
-            Err(_) => unreachable!(),
-        }
+        let [.., last] = self.0;
+        Point::recover_point(Fe::from_bytes(&self.0), (last >> 7) == 1).0
     }
 }
 
@@ -1073,11 +1094,12 @@ pub fn lagrange_coefficient(
     }
     // Check uniqueness and membership.
     let mut found = false;
-    for (idx, &id_a) in participants.iter().enumerate() {
+    let mut remaining = participants.iter();
+    while let Some(&id_a) = remaining.next() {
         if id_a == participant {
             found = true;
         }
-        for &id_b in &participants[idx + 1..] {
+        for &id_b in remaining.as_slice() {
             if id_a == id_b {
                 return Err(FrostError::DuplicateParticipant(id_a));
             }

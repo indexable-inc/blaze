@@ -46,10 +46,10 @@
 //! Which impl an operator's trait method runs is `blaze_typeck::resolve_instance`'s answer,
 //! as in the driver: the forwarding impls are ordinary impls, and the walk knows none of them.
 
-use std::alloc::Global;
-use std::format;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -166,7 +166,7 @@ fn world() -> World {
         }
         let at_t = fx.imp("for i32", 0, t, Some((tr, &[t])), &[], StdVec::new());
         let bound = fx.bound(tr, &[p0, p1]);
-        let at_ref = fx.imp("for &A", 2, rp0, Some((tr, &[rp1])), &[], std::vec![bound]);
+        let at_ref = fx.imp("for &A", 2, rp0, Some((tr, &[rp1])), &[], alloc::vec![bound]);
         for &(op, method) in ops {
             let item = fx.impl_fn(at_t, method, true, &[r, r], bool_);
             impls.push(impl_body(item, Shape::Binary(op), 1, 1));
@@ -321,7 +321,7 @@ fn run_main(w: &World, mb: &Bb, root: ExprId, lits: &[(ExprId, u128)], planted: 
             checked[at] = Some(checked_of(w, &views[at], name)?);
         }
         let Some(c) = checked[at].as_ref() else { return Err(String::from("a body checked and lost")) };
-        let gargs = ground.view().list(r.args).map_err(|_| String::from("an instance's arguments past the ground table"))?.to_vec();
+        let gargs = ground.view().list(r.args).map_err(|error| format!("read arguments of `{name}`: {error:?}"))?.to_vec();
         let sig = w.fx.sig_of(r.item).ok_or_else(|| format!("no signature for `{name}`'s impl fn"))?;
         let built = {
             let mut subst = Subst { args: &gargs, ground: &mut ground, scratch: Alloc::global() };
@@ -333,7 +333,7 @@ fn run_main(w: &World, mb: &Bb, root: ExprId, lits: &[(ExprId, u128)], planted: 
     }
     // Callees before callers, as tests/closures.rs `run_progs` places them.
     let mut fns: StdVec<(ItemKey, Option<List>, &Built<Global>)> = StdVec::new();
-    let mut placed = std::vec![false; bodies.len()];
+    let mut placed = alloc::vec![false; bodies.len()];
     for _ in 0..=bodies.len() {
         for (j, (i, a, b)) in bodies.iter().enumerate() {
             let ready = b.refs.iter().all(|r| bodies.iter().zip(&placed).all(|((ci, ca, _), &p)| p || *ci != r.item || *ca != r.args));
@@ -347,7 +347,7 @@ fn run_main(w: &World, mb: &Bb, root: ExprId, lits: &[(ExprId, u128)], planted: 
         return Err(String::from("a cycle among the built bodies"));
     }
     fns.push((w.main, None, &main));
-    Ok(run_native_with(&[], &fns) as i64)
+    Ok(i64::from_ne_bytes(run_native_with(&[], &fns).to_ne_bytes()))
 }
 
 /// One operator of the table.
@@ -491,8 +491,14 @@ fn agree(w: &World, form: Form, named: bool, a: i32, b: i32, planted: Planted) -
 /// through locals.
 fn operators_agree(w: &World, tape: &Tape, planted: Planted) -> Result<(), Broke> {
     let form = FORMS[tape.index(FORMS.len(), "operator")];
-    let a = tape.below(20_001, "a") as i32 - 10_000;
-    let b = if tape.coin("equal operands") { a } else { tape.below(20_001, "b") as i32 - 10_000 };
+    let Ok(a) = i32::try_from(tape.below(20_001, "a")) else { panic!("bounded operand") };
+    let a = a - 10_000;
+    let b = if tape.coin("equal operands") {
+        a
+    } else {
+        let Ok(b) = i32::try_from(tape.below(20_001, "b")) else { panic!("bounded operand") };
+        b - 10_000
+    };
     let named = tape.coin("operands bound to locals first");
     agree(w, form, named, a, b, planted)
 }
@@ -555,7 +561,10 @@ fn an_operator_with_no_callee_row_and_no_builtin_types_is_refused_by_name() {
     fx.finish();
     let w = World { fx, main, impls: StdVec::new() };
     let (mb, root, lits) = main_body(Form::Cmp(BinOp::Eq), (1, 1), false, 4, 4);
-    let error = run_main(&w, &mb, root, &lits, Planted::Nothing).expect_err("a comparison of references with no callee is refused");
+    let error = match run_main(&w, &mb, root, &lits, Planted::Nothing) {
+        Err(error) => error,
+        Ok(value) => panic!("a comparison of references with no callee is refused: got Ok({value:?})"),
+    };
     assert!(error.contains("operator `==` on Ref("), "{error}");
     assert!(error.contains("recorded no callee"), "{error}");
 }

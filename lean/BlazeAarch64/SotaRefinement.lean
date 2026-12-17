@@ -300,8 +300,10 @@ theorem movz_movk_exact_u64 (s : ArmState) (rd : Reg) (imm : BitVec 64)
 
 /-! ### Core LIR Semantics & CompCert-Style Forward Simulation to Bare 32-Bit AArch64 -/
 
-/-- SSA virtual register index in Blaze LIR. -/
-abbrev VReg := Nat
+/-- Virtual slots for the spill-free fragment. State matching tracks all slots
+simultaneously, so there can be at most 31. The interval model below allows
+arbitrarily many virtual registers with disjoint lifetimes. -/
+abbrev VReg := { r : Reg // r ≠ XZR }
 
 /-- LIR 64-bit integer comparison predicates. -/
 inductive LirCmp where
@@ -404,7 +406,7 @@ structure LirState where
 
 /-- Update one virtual register in `LirState`. -/
 def LirState.set (ls : LirState) (v : VReg) (val : BitVec 64) : LirState :=
-  { ls with vregs := fun v' => if v' == v then val else ls.vregs v' }
+  { ls with vregs := fun v' => if v' = v then val else ls.vregs v' }
 
 /-- Exact operational semantics of a single `LirOp`. -/
 def execLirOp (op : LirOp) (ls : LirState) : LirState :=
@@ -460,6 +462,10 @@ def lowerLirBlock (ra : VReg → Reg) : List LirOp → List (BitVec 32)
 /-- Valid injective non-XZR register assignment. -/
 def ValidAlloc (ra : VReg → Reg) : Prop :=
   (∀ v, ra v ≠ XZR) ∧ (∀ v1 v2, ra v1 = ra v2 → v1 = v2)
+
+/-- The forward simulation admits a concrete register assignment. -/
+theorem validAlloc_exists : ∃ ra : VReg → Reg, ValidAlloc ra :=
+  ⟨Subtype.val, fun v => v.property, fun _ _ h => Subtype.ext h⟩
 
 /-- CompCert-style state matching invariant between `LirState` and `ArmState`. -/
 def StatesMatch (ra : VReg → Reg) (ls : LirState) (as : ArmState) : Prop :=
@@ -720,6 +726,28 @@ theorem regalloc_disjoint_intervals_sound (iv : VReg → Interval) (ra : VReg �
     (hdst : LiveAt iv pos dst) :
     readGpr (writeGpr s (ra dst) val) (ra dst) = val ∧
     ∀ v, v ≠ dst → LiveAt iv pos v →
+      readGpr (writeGpr s (ra dst) val) (ra v) = readGpr s (ra v) := by
+  refine ⟨readGpr_writeGpr_same s (ra dst) val (halloc.1 dst), ?_⟩
+  intro v hne hv
+  have hov : Overlaps (iv v) (iv dst) := ⟨pos, hv.1, hv.2, hdst.1, hdst.2⟩
+  have hphys : ra v ≠ ra dst := halloc.2 v dst hne hov
+  exact readGpr_writeGpr_other s (ra dst) (ra v) val hphys
+
+/-! ### Live intervals for unbounded virtual registers -/
+
+def LiveAtNat (iv : Nat → Interval) (pos : Nat) (v : Nat) : Prop :=
+  (iv v).start ≤ pos ∧ pos ≤ (iv v).end_
+
+def DisjointIntervalAllocNat (iv : Nat → Interval) (ra : Nat → Reg) : Prop :=
+  (∀ v, ra v ≠ XZR) ∧ (∀ v1 v2, v1 ≠ v2 → Overlaps (iv v1) (iv v2) → ra v1 ≠ ra v2)
+
+/-- The same preservation result holds for unbounded virtual register indices. -/
+theorem regalloc_disjoint_intervals_sound_unbounded (iv : Nat → Interval) (ra : Nat → Reg)
+    (pos : Nat) (dst : Nat) (val : BitVec 64) (s : ArmState)
+    (halloc : DisjointIntervalAllocNat iv ra)
+    (hdst : LiveAtNat iv pos dst) :
+    readGpr (writeGpr s (ra dst) val) (ra dst) = val ∧
+    ∀ v, v ≠ dst → LiveAtNat iv pos v →
       readGpr (writeGpr s (ra dst) val) (ra v) = readGpr s (ra v) := by
   refine ⟨readGpr_writeGpr_same s (ra dst) val (halloc.1 dst), ?_⟩
   intro v hne hv

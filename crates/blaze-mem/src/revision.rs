@@ -12,7 +12,7 @@
 //! back to the cache), the build, and two release stores.
 
 use core::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     marker::PhantomData,
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
@@ -53,7 +53,7 @@ impl core::fmt::Display for PublishError {
     }
 }
 
-impl core::error::Error for PublishError {}
+impl std::error::Error for PublishError {}
 
 /// A revision as placed in its arena: what a reader reaches with one load.
 struct Placed<'a, B: Built> {
@@ -62,15 +62,18 @@ struct Placed<'a, B: Built> {
 }
 
 struct Slot<B: Built> {
-    arena: UnsafeCell<Arena>,
+    // A value can retain local.arena() itself. Keep that address stable across moves
+    // of Revisions and allocate the box only when this slot is first published.
+    arena: UnsafeCell<Option<blaze_own::Box<Arena, crate::Kept>>>,
     /// The revision's record, in its arena; null when the slot holds none.
     value: AtomicPtr<Placed<'static, B>>,
     /// Started when the slot stopped being current; its arena is reused once it has passed.
-    retired: UnsafeCell<Option<Grace>>,
+    retired: Cell<Option<Grace>>,
 }
 
 /// Two arenas, one revision current in each turn.
 pub struct Revisions<B: Built> {
+    tag: Tag,
     slots: [Slot<B>; 2],
     /// The current revision's record; null before the first publish. What readers load.
     current: AtomicPtr<Placed<'static, B>>,
@@ -81,12 +84,12 @@ pub struct Revisions<B: Built> {
     _built: PhantomData<B>,
 }
 
-// SAFETY: readers share only `&B::Value`, which is `Sync`; a slot's arena and grace are touched
-// by the one publisher (`publishing`) and only while no reader can reach that slot (its grace
-// has passed or it never held a value); values are `Send`, built on the publisher's thread and
-// dropped on whichever thread publishes or drops later.
+// SAFETY: only the publisher accesses the slot cells. Readers acquire a fully
+// initialized Sync value and may share its Sync arena until their guards end.
+// Reuse waits for the grace started after unlinking the record.
 unsafe impl<B: Built> Sync for Revisions<B> {}
-// SAFETY: as for `Sync`.
+// SAFETY: Arena and every B::Value are Send, the boxed arena and its records
+// stay put across moves, and the marker owns no instance of B.
 unsafe impl<B: Built> Send for Revisions<B> {}
 
 /// The current revision, read for as long as the reader's task guard lives.
@@ -98,7 +101,8 @@ pub struct Current<'g, B: Built> {
 impl<B: Built> Revisions<B> {
     pub const fn new(tag: Tag) -> Revisions<B> {
         Revisions {
-            slots: [Slot::new(tag), Slot::new(tag)],
+            tag,
+            slots: [Slot::new(), Slot::new()],
             current: AtomicPtr::new(ptr::null_mut()),
             state: AtomicU64::new(0),
             publishing: AtomicBool::new(false),
@@ -113,11 +117,9 @@ impl<B: Built> Revisions<B> {
         if placed.is_null() {
             return None;
         }
-        // SAFETY: `placed` was published with a release store after it was built and is
-        // dropped only after a grace started once it stopped being current has passed; this
-        // thread is in a task (`guard`) that began before such a grace or sees the newer
-        // revision, so the record outlives `'g`. It was built borrowing its arena, which lives
-        // as long as the slot, so reading it as `'static` and shortening to `'g` is sound.
+        // SAFETY: Acquire observes the initialized, aligned arena record. The guard
+        // either pins it through 'g or forces us to see its replacement. The erased
+        // arena lifetime never escapes: shorten is generic over that lifetime.
         let placed: &'g Placed<'static, B> = unsafe { &*placed };
         Some(Current { number: placed.number, value: B::shorten(&placed.value) })
     }
@@ -130,6 +132,7 @@ impl<B: Built> Revisions<B> {
     /// Builds the next revision with `build`, in the arena the revision before the current
     /// one used, and makes it current. Errs, building nothing, when a task may still read that
     /// revision or another thread publishes at once. Returns the new revision's number.
+    /// Panics if the 63-bit revision number is exhausted.
     pub fn publish(
         &self,
         build: impl for<'a> FnOnce(&ArenaLocal<'a>) -> B::Value<'a>,
@@ -146,30 +149,35 @@ impl<B: Built> Revisions<B> {
         let _unlock = Unlock(&self.publishing);
 
         let current = self.state.load(Ordering::Acquire);
-        let next_slot = if current == 0 { 0 } else { 1 - (current & 1) as usize };
-        let slot = &self.slots[next_slot];
-        // SAFETY: only the publisher (this thread, by `publishing`) reads or writes `retired`.
-        let retired = unsafe { &mut *slot.retired.get() };
-        if let Some(grace) = *retired {
+        let number = (current >> 1) + 1;
+        assert!(number <= (u64::MAX >> 1), "revision number exhausted");
+        let [first, second] = &self.slots;
+        let (next_slot, slot, before) = if current == 0 || current & 1 != 0 {
+            (0u64, first, second)
+        } else {
+            (1u64, second, first)
+        };
+        if let Some(grace) = slot.retired.get() {
             if !grace.passed() {
                 return Err(PublishError::Readers);
             }
-            *retired = None;
+            slot.retired.set(None);
         }
-        // SAFETY: the slot is not current and its grace has passed (or it never held a value),
-        // so no reader holds its value or anything in its arena; the publisher is alone here.
-        let arena = unsafe { &mut *slot.arena.get() };
         let old = slot.value.swap(ptr::null_mut(), Ordering::Relaxed);
         if !old.is_null() {
-            // SAFETY: `old` is the record this slot's last publish placed in its arena, unread
-            // now (above), dropped once.
+            // SAFETY: the slot is not current and its grace passed. Drop the record once
+            // before borrowing the arena mutably, as its destructor may use &Arena.
             unsafe { ptr::drop_in_place(old) };
         }
+        // SAFETY: only the publisher touches this slot and no borrow of its arena remains.
+        let storage = unsafe { &mut *slot.arena.get() };
+        let arena = storage.get_or_insert_with(|| {
+            blaze_own::Box::new_in(Arena::new(self.tag), crate::Kept(self.tag))
+        });
         arena.reset();
 
         let arena: &Arena = arena;
         let local = arena.local();
-        let number = (current >> 1) + 1;
         let value = build(&local);
         let placed: *mut Placed<'_, B> = local.alloc(Placed { number, value });
         drop(local);
@@ -180,36 +188,32 @@ impl<B: Built> Revisions<B> {
 
         // Release: the record's bytes are seen by a reader that loads the pointer.
         self.current.store(placed, Ordering::Release);
-        self.state.store((number << 1) | next_slot as u64, Ordering::Release);
+        self.state.store((number << 1) | next_slot, Ordering::Release);
         if current != 0 {
-            let before = &self.slots[(current & 1) as usize];
-            // SAFETY: the publisher alone touches `retired`.
-            unsafe { *before.retired.get() = Some(Grace::start()) };
+            before.retired.set(Some(Grace::start()));
         }
         Ok(number)
     }
 }
 
 impl<B: Built> Slot<B> {
-    const fn new(tag: Tag) -> Slot<B> {
+    const fn new() -> Slot<B> {
         Slot {
-            arena: UnsafeCell::new(Arena::new(tag)),
+            arena: UnsafeCell::new(None),
             value: AtomicPtr::new(ptr::null_mut()),
-            retired: UnsafeCell::new(None),
+            retired: Cell::new(None),
         }
     }
 }
 
-impl<B: Built> Drop for Revisions<B> {
+// Array drop also runs the other slot's destructor if the first value unwinds.
+impl<B: Built> Drop for Slot<B> {
     fn drop(&mut self) {
-        for slot in &mut self.slots {
-            let value = *slot.value.get_mut();
-            if !value.is_null() {
-                // SAFETY: `&mut self`: no reader is left, and the value is dropped once,
-                // before its arena.
-                unsafe { ptr::drop_in_place(value) };
-            }
-            slot.arena.get_mut().reset();
+        let value = *self.value.get_mut();
+        if !value.is_null() {
+            // SAFETY: no reader is left. Drop the value once, before field drop
+            // destroys its boxed arena.
+            unsafe { ptr::drop_in_place(value) };
         }
     }
 }

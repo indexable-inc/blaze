@@ -2,7 +2,7 @@
 //! that reads it, never once per reader (rule 74; blaze-scope scope_record.rs `Verified`). A
 //! child of main.rs's tests: its helpers are theirs.
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 use crate::engine_names::CHECKED;
 
 /// A virtual workspace of 21 members: `hub`, whose lib is `pub mod m { pub fn f() {} }`, and

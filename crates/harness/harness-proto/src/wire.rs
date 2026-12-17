@@ -15,10 +15,49 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, ToValue, Value};
 use blaze_own::{DefaultIn, String};
+use crate::OwnedVec;
 
-/// `s` in `alloc`.
-pub(crate) fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
+/// Limit speculative allocation for incoming collections. Grow as entries are decoded.
+pub(crate) const INITIAL_ENTRIES: usize = 256;
+
+/// Copy protocol text into `alloc`.
+#[must_use]
+pub fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
     String::from_str_in(s, alloc)
+}
+
+/// Copy protocol text into `alloc`, returning an allocation failure instead of panicking.
+pub(crate) fn try_text<A: Allocator>(s: &str, alloc: A) -> Result<String<A>, blaze_own::AllocFailure> {
+    String::try_from_str_in(s, alloc)
+}
+
+/// An allocation-free [`ShapeError`] for out-of-memory decode failures.
+///
+/// Unlike [`Cursor::invalid`] or [`Cursor::error`], both `path` and `note` are empty
+/// (`String::new_in` performs zero allocations), so persistent allocator exhaustion
+/// returns a typed error instead of panicking while formatting the diagnostic.
+pub(crate) fn alloc_error<A: Allocator + Clone>(alloc: A, ty: &'static str) -> ShapeError<A> {
+    ShapeError {
+        path: String::new_in(alloc.clone()),
+        shape: Shape::Invalid { ty },
+        note: String::new_in(alloc),
+    }
+}
+
+/// Copy optional protocol text into `alloc`.
+#[must_use]
+pub fn opt_text<A: Allocator>(s: Option<&str>, alloc: A) -> Option<String<A>> {
+    s.map(|s| text(s, alloc))
+}
+
+/// Copy a list and its strings into `alloc`.
+#[must_use]
+pub fn texts<S: AsRef<str>, A: Allocator + Clone>(v: &[S], alloc: A) -> OwnedVec<String<A>, A> {
+    let mut out = OwnedVec::with_capacity_in(v.len().min(INITIAL_ENTRIES), alloc.clone());
+    for s in v {
+        out.push(text(s.as_ref(), alloc.clone()));
+    }
+    out
 }
 
 /// A map being written, one call per field.
@@ -86,9 +125,12 @@ impl<A: Allocator + Clone> Out<A> {
     }
 
     /// Every entry of `m` beside the fields (serde's `flatten` of an open record).
+    /// Never overwrite envelope tags or fields already written on this message.
     pub(crate) fn entries<B: Allocator>(&mut self, m: &Map<B>) -> &mut Self {
         for (key, value) in m.iter() {
-            self.map.insert(text(key, self.alloc.clone()), value.copy_in(self.alloc.clone()));
+            if !self.map.contains_key(key) {
+                self.map.insert(text(key, self.alloc.clone()), value.copy_in(self.alloc.clone()));
+            }
         }
         self
     }
@@ -126,25 +168,40 @@ pub(crate) fn value_or_null<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key
 
 /// A float field, an integer read as the float it is.
 pub(crate) fn float<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f64, ShapeError<A>> {
-    f.cursor(key)?.f64_or_int()
+    finite_value(&f.cursor(key)?)
+}
+
+fn finite_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f64, ShapeError<A>> {
+    let x = c.f64_or_int()?;
+    if !x.is_finite() {
+        return Err(c.error(Shape::OutOfRange { ty: "f64" }));
+    }
+    Ok(x)
 }
 
 /// A float field that may be missing or null.
 pub(crate) fn float_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Option<f64>, ShapeError<A>> {
     match f.cursor_opt(key)? {
-        Some(c) if !c.is_null() => c.f64_or_int().map(Some),
-        _ => Ok(None),
+        Some(c) if !c.is_null() => finite_value(&c).map(Some),
+        Some(_) | None => Ok(None),
     }
 }
 
 /// A float field, 0 when missing or null (`#[serde(default)] x: f32`).
-pub(crate) fn float_or_zero<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f64, ShapeError<A>> {
-    Ok(float_opt(f, key)?.unwrap_or(0.0))
+pub(crate) fn single_or_zero<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f32, ShapeError<A>> {
+    match f.cursor_opt(key)? {
+        Some(c) if !c.is_null() => single_value(&c),
+        Some(_) | None => Ok(0.0),
+    }
 }
 
 /// A single-precision float field: the double read, narrowed as serde's `f32` narrowed it.
 pub(crate) fn single<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f32, ShapeError<A>> {
-    float(f, key).map(|x| x as f32)
+    single_value(&f.cursor(key)?)
+}
+
+fn single_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f32, ShapeError<A>> {
+    bstd::ecs::guarded::f64_to_f32_no_cast(c.f64_or_int()?).ok_or_else(|| c.error(Shape::OutOfRange { ty: "f32" }))
 }
 
 /// A pair of `u32`s, written as a list of two (`[u32; 2]`).
@@ -165,7 +222,7 @@ pub(crate) fn pair_field<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &
 pub(crate) fn pair_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Option<[u32; 2]>, ShapeError<A>> {
     match f.cursor_opt(key)? {
         Some(c) if !c.is_null() => pair(&c).map(Some),
-        _ => Ok(None),
+        Some(_) | None => Ok(None),
     }
 }
 
@@ -190,7 +247,7 @@ pub(crate) fn unknown_tag<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, key: &'st
 pub(crate) fn rest<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, consumed: &[&str]) -> Result<Map<A>, ShapeError<A>> {
     let map = c.map()?;
     let alloc = c.alloc().clone();
-    let mut out = Map::with_capacity_in(map.len(), alloc.clone());
+    let mut out = Map::with_capacity_in(map.len().min(INITIAL_ENTRIES), alloc.clone());
     for (key, value) in map.iter() {
         if !consumed.contains(&key) {
             out.insert(text(key, alloc.clone()), value.copy_in(alloc.clone()));
@@ -199,34 +256,12 @@ pub(crate) fn rest<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, consumed: &[&str
     Ok(out)
 }
 
-/// A unit enum written as its snake-case name: [`ToValue`] and [`FromValue`] from the one table of names.
-macro_rules! names {
-    ($ty:ident { $($variant:ident => $name:literal),* $(,)? }) => {
-        impl $ty {
-            /// Its name on the wire.
-            #[must_use]
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)*
-                }
-            }
-
-            /// Every name, in declaration order.
-            pub const NAMES: &'static [&'static str] = &[$($name),*];
-            const ALL: &'static [$ty] = &[$(Self::$variant),*];
-        }
-
-        impl<A: ::core::alloc::Allocator + ::core::clone::Clone> ::blaze_data::ToValue<A> for $ty {
-            fn to_value(&self, alloc: A) -> ::blaze_data::Value<A> {
-                ::blaze_data::Value::Text(::blaze_own::String::from_str_in(self.name(), alloc))
-            }
-        }
-
-        impl<A: ::core::alloc::Allocator + ::core::clone::Clone> ::blaze_data::FromValue<A> for $ty {
-            fn from_value(c: &::blaze_data::Cursor<'_, '_, A>) -> ::core::result::Result<Self, ::blaze_data::ShapeError<A>> {
-                c.one_of(Self::NAMES).map(|i| Self::ALL[i])
-            }
-        }
-    };
+/// Derive the accepted spellings from the writer, retaining one_of's typo suggestions.
+pub(crate) fn named<A: Allocator + Clone, T: Copy, const N: usize>(
+    c: &Cursor<'_, '_, A>,
+    variants: [T; N],
+    name: fn(T) -> &'static str,
+) -> Result<T, ShapeError<A>> {
+    let index = c.one_of(&variants.map(name))?;
+    variants.get(index).copied().ok_or_else(|| c.error(Shape::UnknownVariant))
 }
-pub(crate) use names;

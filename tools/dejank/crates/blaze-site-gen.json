@@ -1,0 +1,179 @@
+{
+  "crate": "blaze-site-gen",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove the temporary dependency list and two guards from documentation metadata rendering.",
+      "mechanism": "Copy the first status target and release the vector before lookup. Render dependency links directly in target order while a LinearGuard protects the target vector. Static review only.",
+      "files": [
+        "crates/blaze-site-gen/src/pages/docs.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H546",
+      "severity": "P2",
+      "summary": "Shrink each render buffer by 32 bytes and halve citation order storage on 64-bit targets.",
+      "mechanism": "Store either the text and allocator or the first allocation failure. Release partial output on failure. Keep borrowed reference entries in citation order so the bibliography needs no second key lookup.",
+      "files": [
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/lib.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Reject invalid --wasm overrides and publish exact hashed bytes",
+      "mechanism": "Required explicit --wasm overrides to be readable and nonempty, propagated non-NotFound filesystem errors on optional reads, and published the exact hashed wasm bytes after static copy.",
+      "files": [
+        "crates/blaze-site-gen/src/main.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Sanitize link URLs, bound inline-markup recursion, eliminate quadratic delimiter rescans, and harden JSON/XML/SVG output",
+      "mechanism": "Added crate-local href.rs URL sanitizer, enforced MAX_INLINE_DEPTH=32 and cached failed closing-delimiter scans in render_inline, tightened JSON/XML escaping and SVG isolation while preserving custom sizing, and eliminated Stage-0 wildcards.",
+      "files": [
+        "crates/blaze-site-gen/src/css/home.rs",
+        "crates/blaze-site-gen/src/href.rs",
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/lib.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs",
+        "crates/blaze-site-gen/src/pages/home.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P1",
+      "summary": "Use Stage-0 string slicing and escape HTML quotes and CSS angle brackets",
+      "mechanism": "Split highlighted TOML sections and comments with checked get ranges. Encode apostrophes as HTML entities and delimit CSS hex escapes with a space to preserve following digits.",
+      "files": [
+        "crates/blaze-site-gen/src/css/mod.rs",
+        "crates/blaze-site-gen/src/highlight.rs",
+        "crates/blaze-site-gen/src/html.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Propagate ECS lookup errors and replace Stage-0-incompatible div_ceil",
+      "mechanism": "Propagated blaze-ecs lookup errors in world/mod.rs and replaced .div_ceil(2) in pages/mod.rs with overflow-safe ceiling division.",
+      "files": [
+        "crates/blaze-site-gen/src/pages/mod.rs",
+        "crates/blaze-site-gen/src/world/mod.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Cap speculative initial string preallocations in site generator",
+      "mechanism": "Bounded initial buffer capacity hints with MAX_INITIAL_BYTES across css/mod.rs, html.rs, lib.rs, and pages/mod.rs while preserving fallible growth and public signatures.",
+      "files": [
+        "crates/blaze-site-gen/src/css/mod.rs",
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/lib.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ]
+    },
+    {
+      "lane": "H349",
+      "severity": "P2",
+      "summary": "Migrate private generator scratch vectors and remove the asset copy.",
+      "mechanism": "Guard cap::Vec buffers for sidebar items, RFCs, dependencies and static paths with LinearGuard and the original allocator. Propagate growth failures. Return the frame-backed Bytes from asset reads directly.",
+      "files": [
+        "crates/blaze-site-gen/src/main.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs"
+      ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Use bstd link, path and snippet validation and handle formatting results.",
+      "mechanism": "Use SafeUrl for links and SafeRelPath for generated filenames, rejecting reserved device names and trailing dots. Limit snippets to 600 bytes with truncate_utf8. Use format_into for string output and propagate CLI summary formatting errors. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-site-gen/src/href.rs",
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/main.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs",
+        "crates/blaze-site-gen/src/pages/home.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove the unused test import of Rust std.",
+      "mechanism": "Tests use core assertions and inline storage. The CLI uses the Blaze edition standard library.",
+      "files": [
+        "crates/blaze-site-gen/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H510",
+      "severity": "P2",
+      "summary": "Use the Blaze edition name for three safety imports.",
+      "mechanism": "Bind Blaze's std via explicit extern crate std under #![no_std] and import SafeUrl, SafeRelPath and truncate_utf8 from std::safety.",
+      "files": [
+        "crates/blaze-site-gen/src/lib.rs",
+        "crates/blaze-site-gen/src/href.rs",
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Propagate configuration errors in the published RFC test example.",
+      "mechanism": "Return Result from reads_defaults and use ? before checking the port. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-site-gen/src/world/rfcs.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "The unused public SiteWorld::ref_entity helper still treats an ECS lookup error as an absent reference",
+      "files": [
+        "crates/blaze-site-gen/src/world/mod.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean split between sans-IO library core and thin bstd::fs CLI driver in main.rs."
+  },
+  "conclusions": [
+    "H546 static review only. On 64-bit targets RenderBuffer, HtmlDoc and CssSheet each go from 72 to 40 bytes. Citations stays at 48 bytes and each order element goes from 16 to 8 bytes. Public signatures are unchanged. No targeted macros found. No builds or tests ran.",
+    "H111 source review. Links, URL attributes and font sources use the identical crate-local src/href.rs policy. Generation validates mount, origin and routes before joining metadata and sitemap URLs. Quoted font strings and inline JSON use context-specific escapes.",
+    "Deterministic page declaration order and UTF-8-safe syntax highlighter advancement verified (#3894).",
+    "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894).",
+    "H202 static review only. The generator retains the 32-level inline markup limit and the URL policy for links and font sources. Added HTML and CSS escaping assertions.",
+    "H221 static review only. No unordered map or set contributes to output. Pages use declaration order, children use ECS slices, relation targets follow archetype and sparse vector order, and asset hashes consume a fixed input order. No listed Stage-0 traps or finite-enum catchalls remain.",
+    "H221 href.rs rejects control encodings, entities and malformed web authorities. html.rs and pages/mod.rs constrain mounts, routes and output names to canonical segments. main.rs validates output directories separately from relative files, skips static links, sorts static files by path, refuses unexpected walk prefixes and reports invalid UTF-8. Filesystem resolution remains delegated to bstd.",
+    "H221 pages/docs.rs escapes status labels and classes, propagates picker lookup errors and refuses document recursion beyond 32 calls. Inline markup already has a 32-level bound. Film JSON escapes HTML delimiters, executable scripts and CSS are external, and custom SVG stays percent-encoded in an image context. Added URL and path assertions without running them.",
+    "H249 (#4127) aligned blaze-ecs lookup error propagation and removed Stage-0-incompatible div_ceil (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts. Stored vectors remain for Citations.order, GeneratedFile.bytes and the output list returned by render_all and generate_site, including its construction in push_text_file.",
+    "H405 static port. Citation order, generated bytes and the output list use cap::Vec. Renderers retain the first allocation error and transfer cap::String storage without copying. DropWith, guards and refusal cleanup cover the site world, rendering and CLI publication. Replaced newer predicate helpers. Repository search found no external callers. Added an unrun allocation failure case.",
+    "H442 static review only. PR #4274 changed rendering, citation and generated file APIs. The CLI consumes the new files and no external Rust callers were found.",
+    "H510 source review of Pre-HC13 blaze-2026.11 production violations 3 -> 0.",
+    "H549. HTML paths and links use std::safety::RelPath and std::safety::Url with the same validation rules. Static review only."
+  ]
+}

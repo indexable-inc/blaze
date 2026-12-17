@@ -37,6 +37,7 @@ use core::fmt::Write as _;
 
 use blaze_zir::nested::{Nested, NestedEnd, scan};
 use blaze_id::ItemKey;
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec};
 
@@ -129,10 +130,11 @@ pub(crate) fn written<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'
         // A chain is at most as long as the body's blocks.
         for _ in 0..blocks.len() {
             let Some(b) = at else { break };
-            if core::mem::replace(&mut written[b as usize], true) {
+            let Some(slot) = written.get_mut(idx(b)) else { break };
+            if core::mem::replace(slot, true) {
                 break;
             }
-            at = blocks[b as usize].parent;
+            at = blocks.get(idx(b)).and_then(|block| block.parent);
         }
     }
     written
@@ -157,7 +159,7 @@ pub(crate) fn emit_cfg_attrs(
     alloc: Alloc<'_>,
 ) {
     blaze_zir::nested::for_each_cfg_attr(text, range, alloc, |piece| match piece {
-        blaze_zir::nested::CfgEmit::Lit(s) => out.write_str(s).expect("writing to an owned string"),
+        blaze_zir::nested::CfgEmit::Lit(s) => out.push_str(s),
         blaze_zir::nested::CfgEmit::Src(r) => {
             if let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end)) {
                 let Some(part) = text.get(start..end) else { return };
@@ -166,7 +168,7 @@ pub(crate) fn emit_cfg_attrs(
                     to: u32::try_from(out.len()).unwrap_or(u32::MAX),
                     len: r.end.saturating_sub(r.start),
                 });
-                out.write_str(part).expect("writing to an owned string");
+                out.push_str(part);
             }
         }
     });
@@ -181,19 +183,27 @@ pub(crate) fn render<'a>(
     synthetic_blocks: &mut GuardedVec<'_, u32>,
 ) -> GuardedString<'a> using alloc: Alloc<'a> {
     let mut out = GuardedString::new_in(alloc);
-    let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
+    // Event indices remain compact. A scan of u32-addressable text fits,
+    // but public callers may also hand in manually assembled tables.
+    if u32::try_from(nested.blocks.len()).is_err()
+        || u32::try_from(nested.items.len()).is_err()
+        || u32::try_from(nested.calls.len()).is_err()
+    {
+        return out;
+    }
+    let is_written = |b: u32| written.get(idx(b)).copied().unwrap_or(false);
     let mut event_storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     let events = &mut event_storage.0;
-    for (b, block) in nested.blocks.iter().enumerate() {
+    for (b, block) in (0u32..u32::MAX).zip(nested.blocks.iter()) {
         let inlined = matches!(outer, Outer::Inline { .. }) && b == 0;
-        if is_written(b as u32) && !inlined {
-            events.push((block.open, Event::Open(b as u32)));
+        if is_written(b) && !inlined {
+            events.push((block.open, Event::Open(b)));
             events.push((block.close, Event::Close));
         }
     }
-    for (i, item) in nested.items.iter().enumerate() {
+    for (i, item) in (0u32..u32::MAX).zip(nested.items.iter()) {
         if is_written(item.block) {
-            events.push((item.range.start, Event::Item(i as u32)));
+            events.push((item.range.start, Event::Item(i)));
         }
     }
     // A macro call in statement position of a written block: the Reference, "Macro
@@ -201,9 +211,9 @@ pub(crate) fn render<'a>(
     // declaration is a statement, so the call may write items. It is written into the block's
     // module as the item-position call it also is, where the one expansion driver expands it
     // in text order.
-    for (i, call) in nested.calls.iter().enumerate() {
+    for (i, call) in (0u32..u32::MAX).zip(nested.calls.iter()) {
         if is_written(call.block) {
-            events.push((call.range.start, Event::Call(i as u32)));
+            events.push((call.range.start, Event::Call(i)));
         }
     }
     // Text order: blocks nest and an item lies in its block, outside the blocks written
@@ -217,14 +227,14 @@ pub(crate) fn render<'a>(
                 // removes the block and so the module, its items and its calls with it (hyper's
                 // `trace!`: `#[cfg(feature = "tracing")] { tracing::trace!(..); }`). The
                 // Reference, "Conditional compilation": a false `cfg` removes the thing it is on.
-                let block = nested.blocks[b as usize];
+                let Some(block) = nested.blocks.get(idx(b)) else { continue };
                 emit_cfg_attrs(text, block.attrs, &mut out, copied, alloc);
                 emit_cfg_attrs(text, block.elem_attrs, &mut out, copied, alloc);
                 // Record the exact byte offset of the synthetic block module's name in `out`,
-                // so `resolve::make_modules` identifies synthetic blocks structurally rather than
+                // so `task::lower` identifies synthetic blocks structurally rather than
                 // by name prefix (a user or macro module legitimately named `__blaze_block_*` is
                 // not in this list).
-                let name_start = u32::try_from(out.len() + "mod ".len()).unwrap_or(u32::MAX);
+                let name_start = u32::try_from(out.len().saturating_add("mod ".len())).unwrap_or(u32::MAX);
                 synthetic_blocks.push(name_start);
                 // Writing to an own string does not fail.
                 let _ = match outer {
@@ -233,28 +243,30 @@ pub(crate) fn render<'a>(
                 };
                 ordinal += 1;
             }
-            Event::Close => out.write_str("}\n").expect("writing to an owned string"),
+            Event::Close => out.push_str("}\n"),
             Event::Item(i) => {
-                let r = nested.items[i as usize].range;
-                copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.end - r.start });
-                out.write_str(&text[r.start as usize..r.end as usize]).expect("writing to an owned string");
-                out.write_str("\n").expect("writing to an owned string");
+                let Some(item) = nested.items.get(idx(i)) else { continue };
+                let r = item.range;
+                let Some(item) = r.get(text) else { continue };
+                copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.len() });
+                out.push_str(item);
+                out.push('\n');
             }
             Event::Call(i) => {
-                let c = nested.calls[i as usize];
+                let Some(c) = nested.calls.get(idx(i)) else { continue };
+                let r = c.range;
+                let Some(call) = r.get(text) else { continue };
                 // An expression call goes under its statement's/field's/param's outer `#[cfg(..)]`
                 // attributes: a false `cfg` removes it as it removes the element (the Reference,
                 // "Conditional compilation"; tempo actor.rs:325, `#[cfg(feature = "fuzz")] let
                 // details = serde_json::json!(..);`). A statement call's path holds its own.
                 emit_cfg_attrs(text, c.attrs, &mut out, copied, alloc);
                 emit_cfg_attrs(text, c.elem_attrs, &mut out, copied, alloc);
-                let r = c.range;
-                let call = &text[r.start as usize..r.end as usize];
-                copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.end - r.start });
-                out.write_str(call).expect("writing to an owned string");
+                copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.len() });
+                out.push_str(call);
                 // The Reference, "Macro invocation": an item-position call with `(..)` or
                 // `[..]` ends with `;`; one with `{..}` takes none.
-                out.write_str(if call.ends_with('}') { "\n" } else { ";\n" }).expect("writing to an owned string");
+                out.push_str(if call.ends_with('}') { "\n" } else { ";\n" });
             }
         }
     }
@@ -269,12 +281,16 @@ pub const WRAP_OPEN: u32 = 1;
 /// The text a statement call's expansion `text` is scanned as. The Reference, "Macro
 /// invocation", "Statements": the expansion is the statements of the calling block, so one
 /// `{ .. }` around it stands for that block (block 0 of the scan).
-fn wrapped<'a>(text: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+fn wrapped<'a>(text: &str, alloc: Alloc<'a>) -> Result<GuardedString<'a>, StatementsRefused> {
+    // The scan must be able to address both the opening and closing brace.
+    if text.len() > idx(u32::MAX).min(usize::MAX >> 1) - 3 {
+        return Err(StatementsRefused::Unbalanced);
+    }
     let mut wrapped = GuardedString::new_in(alloc);
     wrapped.push_str("{");
     wrapped.push_str(text);
     wrapped.push_str("\n}");
-    wrapped
+    Ok(wrapped)
 }
 
 /// Each block's ordinal among an expansion's written blocks, as [`render`] names them with
@@ -307,7 +323,7 @@ pub struct ExpansionBlocks<'a> {
 
 /// [`ExpansionBlocks`] of the expansion text `text`.
 pub fn expansion_blocks<'a>(text: &str, alloc: Alloc<'a>) -> Result<ExpansionBlocks<'a>, StatementsRefused> {
-    let wrapped = wrapped(text, alloc);
+    let wrapped = wrapped(text, alloc)?;
     let nested = with alloc = alloc { scan(wrapped.as_str()) };
     if nested.end != NestedEnd::Whole {
         return Err(StatementsRefused::Unbalanced);
@@ -331,7 +347,7 @@ pub(crate) fn statements_as_items<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Option<(GuardedString<'a>, GuardedVec<'a, crate::crate_roots::Copied>, GuardedVec<'a, u32>)>, StatementsRefused> {
     // The calling block in the scan ([`wrapped`], where the rule is quoted).
-    let wrapped = wrapped(text, alloc);
+    let wrapped = wrapped(text, alloc)?;
     let nested = with alloc = alloc { scan(wrapped.as_str()) };
     if nested.end != NestedEnd::Whole {
         return Err(StatementsRefused::Unbalanced);

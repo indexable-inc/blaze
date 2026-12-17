@@ -39,7 +39,7 @@ use blaze_ladder::code_records::{CodeKey, CodeStore};
 
 use super::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx};
 use super::roots::{CleanupLine, keep_program, keep_toolchain};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::start_list::{self, Certificate, HEAD, ListName, ROW, Today};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -79,7 +79,7 @@ fn code(n: u32) -> CodeKey {
 /// Instance `n`'s one entry: 40 to 340 bytes, 16 KiB more for the first checkout's own.
 fn entry(n: u32) -> std::vec::Vec<u8> {
     let long = if A_ONLY.contains(&n) { 16 * 1024 } else { 0 };
-    (0..40 + long + (n as usize * 41) % 300).map(|i| (n as usize).wrapping_mul(151).wrapping_add(i) as u8).collect()
+    (0..40 + long + (bstd::int::idx(n) * 41) % 300).map(|i| bstd::int::idx(n).wrapping_mul(151).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 fn content(n: u32) -> CodeKey {
@@ -218,7 +218,7 @@ fn disk(sim: &mut Sim) -> u64 {
         sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
     }
     let Some(Completion { done: Done::Listed(listed), .. }) = done.pop() else { panic!("a listing") };
-    listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| sim.contents(&name).len() as u64).sum()
+    listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| bstd::int::Cast::<usize, u64>::widen(sim.contents(&name).len())).sum()
 }
 
 /// What the history showed: each claim broken, in words, and the last run of the second
@@ -268,7 +268,7 @@ fn history(keep: bool) -> (std::vec::Vec<std::string::String>, Ran) {
     if last.made != 0 {
         problems.push(std::format!("the live checkout's run after the sweep made {} of {}", last.made, B.len()));
     }
-    let live: u64 = B.map(|i| entry(i).len() as u64 + 2 * 32 + 64).sum::<u64>() + b.list().len() as u64;
+    let live: u64 = B.map(|i| bstd::int::Cast::<usize, u64>::widen(entry(i).len()) + 2 * 32 + 64).sum::<u64>() + bstd::int::Cast::<usize, u64>::widen(b.list().len());
     let slack = 64 * 1024;
     let on_disk = disk(&mut sim);
     if on_disk > 2 * live + slack {

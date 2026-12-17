@@ -5,6 +5,7 @@
 //! gave the short list instead of only that one was short.
 
 
+use blaze_own::Int as _;
 use super::{Inst, Scratch, import};
 use crate::error::{Malformed, SolveError};
 use crate::facts::Portable;
@@ -123,7 +124,7 @@ fn import_list_shares_memo_and_spills_past_eight() -> Result<(), SolveError> {
         &mut tys,
         &mut scratch,
         p,
-        List { start: 0, len: lists.len() as u32 },
+        List { start: 0, len: lists.len().truncate_to::<u32>() },
         Inst { args: &[t1], bound: &[] },
         at,
     )?;
@@ -146,7 +147,7 @@ fn import_list_shares_memo_and_spills_past_eight() -> Result<(), SolveError> {
         &mut tys,
         &mut scratch,
         p,
-        List { start: 0, len: lists.len() as u32 },
+        List { start: 0, len: lists.len().truncate_to::<u32>() },
         Inst { args: &[t2], bound: &[] },
         at,
     )?;

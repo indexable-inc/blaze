@@ -24,7 +24,33 @@ pub enum FeatureRegion {
     Capsule { a: Vec3, b: Vec3, radius: Length },
 }
 
+fn finite(p: Vec3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+// Reject out-of-segment parameters before division, even for tiny segments.
+fn segment_parameter(num: f64, den: f64) -> Option<f64> {
+    if den.is_finite() && den != 0.0 && (den.min(0.0)..=den.max(0.0)).contains(&num) {
+        Some(num / den)
+    } else {
+        None
+    }
+}
+
 impl FeatureRegion {
+    /// Zone inputs must have finite coordinates. Check capsule endpoints directly:
+    /// coordinate-wise min/max can discard a NaN before the bounds are examined.
+    pub(crate) fn is_valid(&self) -> bool {
+        match *self {
+            FeatureRegion::Box(b) => finite(b.lo) && finite(b.hi) && !b.is_empty(),
+            FeatureRegion::Ball { center, radius } => finite(center) && radius >= Length::ZERO,
+            FeatureRegion::Capsule { a, b, radius } => {
+                let d = b - a;
+                finite(a) && finite(b) && d.dot(d).is_finite() && radius >= Length::ZERO
+            }
+        }
+    }
+
     /// Axis-aligned bounding box enclosing this region.
     #[inline]
     pub fn aabb(&self) -> Aabb3 {
@@ -43,20 +69,22 @@ impl FeatureRegion {
         }
     }
 
-    /// Expand this region outward by `margin` on every side.
+    /// Expand this region outward by `margin` on every side. Negative margins and radii
+    /// count as zero. Radii add in whole nanometres and saturate at `i64::MAX` nm.
     #[inline]
     pub fn pad(&self, margin: Length) -> FeatureRegion {
-        let m = margin.as_m().max(0.0);
+        let margin = margin.max(Length::ZERO);
+        let padded = |radius: Length| Length::nm(radius.as_nm().max(0).saturating_add(margin.as_nm()));
         match *self {
             FeatureRegion::Box(b) => {
-                let ext = Vec3::new(m, m, m);
+                let ext = Vec3::splat(margin.as_m());
                 FeatureRegion::Box(Aabb3::new(b.lo - ext, b.hi + ext))
             }
             FeatureRegion::Ball { center, radius } => {
-                FeatureRegion::Ball { center, radius: Length::m((radius.as_m().max(0.0) + m).max(0.0)) }
+                FeatureRegion::Ball { center, radius: padded(radius) }
             }
             FeatureRegion::Capsule { a, b, radius } => {
-                FeatureRegion::Capsule { a, b, radius: Length::m((radius.as_m().max(0.0) + m).max(0.0)) }
+                FeatureRegion::Capsule { a, b, radius: padded(radius) }
             }
         }
     }
@@ -65,20 +93,41 @@ impl FeatureRegion {
     /// `> 0.0` outside.
     #[inline]
     pub fn signed_distance(&self, p: Vec3) -> f64 {
+        if !finite(p) {
+            return f64::INFINITY;
+        }
         match *self {
             FeatureRegion::Box(b) => {
-                let half = (b.hi - b.lo) * 0.5;
-                let center = (b.lo + b.hi) * 0.5;
-                let q = Vec3::new((p.x - center.x).abs() - half.x, (p.y - center.y).abs() - half.y, (p.z - center.z).abs() - half.z);
+                // Distances to planes also work for unbounded slabs, where centre ± half
+                // would subtract infinities. The empty set has no nearest point.
+                if b.is_empty() {
+                    return f64::INFINITY;
+                }
+                let q = (b.lo - p).max(p - b.hi);
                 let out = Vec3::new(q.x.max(0.0), q.y.max(0.0), q.z.max(0.0)).length();
                 let inside = q.x.max(q.y).max(q.z).min(0.0);
                 out + inside
             }
-            FeatureRegion::Ball { center, radius } => (p - center).length() - radius.as_m().max(0.0),
+            FeatureRegion::Ball { center, radius } => {
+                if !finite(center) {
+                    return f64::INFINITY;
+                }
+                (p - center).length() - radius.as_m().max(0.0)
+            }
             FeatureRegion::Capsule { a, b, radius } => {
                 let ab = b - a;
                 let denom = ab.dot(ab);
-                let t = if denom > 1e-24 { ((p - a).dot(ab) / denom).clamp(0.0, 1.0) } else { 0.0 };
+                if !denom.is_finite() {
+                    return f64::INFINITY;
+                }
+                if denom == 0.0 {
+                    return (p - a).length() - radius.as_m().max(0.0);
+                }
+                let num = (p - a).dot(ab);
+                if !num.is_finite() {
+                    return f64::INFINITY;
+                }
+                let t = num.clamp(0.0, denom) / denom;
                 let closest = a + ab * t;
                 (p - closest).length() - radius.as_m().max(0.0)
             }
@@ -91,11 +140,12 @@ impl FeatureRegion {
         self.signed_distance(p) <= 0.0
     }
 
-    /// Conservative-exact intersection test against an axis-aligned box `box3`.
+    /// Conservative intersection test. Capsule bounds include the expanded box's corners.
     #[inline]
     pub fn intersects_aabb(&self, box3: &Aabb3) -> bool {
         let mine = self.aabb();
-        if mine.hi.x < box3.lo.x
+        if mine.is_empty() || box3.is_empty()
+            || mine.hi.x < box3.lo.x
             || mine.lo.x > box3.hi.x
             || mine.hi.y < box3.lo.y
             || mine.lo.y > box3.hi.y
@@ -114,35 +164,8 @@ impl FeatureRegion {
             }
             FeatureRegion::Capsule { a, b, radius } => {
                 let r = radius.as_m().max(0.0);
-                let r2 = r * r;
-                // Check endpoints and closest point along the segment to the box's clamped points.
-                let ca = clamp_point_to_aabb(a, box3);
-                if (a - ca).dot(a - ca) <= r2 {
-                    return true;
-                }
-                let cb = clamp_point_to_aabb(b, box3);
-                if (b - cb).dot(b - cb) <= r2 {
-                    return true;
-                }
-                // Alternating projection (4 steps converges to exact segment-box distance).
-                let ab = b - a;
-                let denom = ab.dot(ab);
-                if !(denom > 1e-24) {
-                    return false;
-                }
-                let mut q = clamp_point_to_aabb((a + b) * 0.5, box3);
-                for _ in 0..4 {
-                    let t = ((q - a).dot(ab) / denom).clamp(0.0, 1.0);
-                    let seg_p = a + ab * t;
-                    let box_p = clamp_point_to_aabb(seg_p, box3);
-                    let d = seg_p - box_p;
-                    if d.dot(d) <= r2 {
-                        return true;
-                    }
-                    q = box_p;
-                }
-                // Also test slab intersection of segment with the radius-expanded AABB so diagonal
-                // segments clipping a corner of the box are never missed.
+                // Every Euclidean contact is also in the radius-expanded slabs, including
+                // very short segments whose squared length would round to zero.
                 let expanded = Aabb3::new(box3.lo - Vec3::new(r, r, r), box3.hi + Vec3::new(r, r, r));
                 segment_hits_aabb(a, b, &expanded)
             }
@@ -152,23 +175,48 @@ impl FeatureRegion {
     /// True when triangle `(a, b, c)` overlaps or touches this region.
     #[inline]
     pub fn intersects_triangle(&self, a: Vec3, b: Vec3, c: Vec3) -> bool {
+        if !finite(a) || !finite(b) || !finite(c) {
+            return false;
+        }
         let tb = Aabb3::new(a.min(b).min(c), a.max(b).max(c));
         if !self.intersects_aabb(&tb) {
             return false;
         }
-        let centroid = (a + b + c) * (1.0 / 3.0);
-        if self.contains(a) || self.contains(b) || self.contains(c) || self.contains(centroid) {
-            return true;
-        }
         match *self {
             FeatureRegion::Box(bx) => {
-                // Closest point on triangle to box center + edge midpoints.
-                let center = (bx.lo + bx.hi) * 0.5;
-                let cp = closest_point_on_triangle(center, a, b, c).point;
-                self.contains(cp)
-                    || self.contains((a + b) * 0.5)
-                    || self.contains((b + c) * 0.5)
-                    || self.contains((c + a) * 0.5)
+                // Separating axes: the three box normals were tested above. Test the
+                // triangle normal and each triangle edge crossed with each box edge.
+                let clipped = bx.intersect(&tb);
+                let separated = |axis: Vec3| {
+                    // Project relative to the supporting corners directly. Reconstructing
+                    // them as centre ± half can round a touching corner out of the box.
+                    let lo = clipped.lo;
+                    let hi = clipped.hi;
+                    let low = Vec3::new(
+                        if axis.x < 0.0 { hi.x } else { lo.x },
+                        if axis.y < 0.0 { hi.y } else { lo.y },
+                        if axis.z < 0.0 { hi.z } else { lo.z },
+                    );
+                    let high = Vec3::new(
+                        if axis.x < 0.0 { lo.x } else { hi.x },
+                        if axis.y < 0.0 { lo.y } else { hi.y },
+                        if axis.z < 0.0 { lo.z } else { hi.z },
+                    );
+                    [a, b, c].iter().all(|&p| (p - high).dot(axis) > 0.0)
+                        || [a, b, c].iter().all(|&p| (p - low).dot(axis) < 0.0)
+                };
+                if separated((b - a).cross(c - a)) {
+                    return false;
+                }
+                for e in [b - a, c - b, a - c] {
+                    if separated(Vec3::new(0.0, e.z, -e.y))
+                        || separated(Vec3::new(-e.z, 0.0, e.x))
+                        || separated(Vec3::new(e.y, -e.x, 0.0))
+                    {
+                        return false;
+                    }
+                }
+                true
             }
             FeatureRegion::Ball { center, radius } => {
                 let r = radius.as_m().max(0.0);
@@ -178,25 +226,42 @@ impl FeatureRegion {
             FeatureRegion::Capsule { a: sa, b: sb, radius } => {
                 let r = radius.as_m().max(0.0);
                 let r2 = r * r;
-                let ab = sb - sa;
-                let denom = ab.dot(ab);
-                if !(denom > 1e-24) {
-                    let cp = closest_point_on_triangle(sa, a, b, c).point;
-                    return (cp - sa).dot(cp - sa) <= r2;
-                }
-                let mut t = ((centroid - sa).dot(ab) / denom).clamp(0.0, 1.0);
-                for _ in 0..4 {
-                    let sp = sa + ab * t;
-                    let cp = closest_point_on_triangle(sp, a, b, c).point;
-                    if (cp - sp).dot(cp - sp) <= r2 {
+                // The minimum occurs at an endpoint, a triangle vertex, an interior
+                // edge/segment pair or a crossing of the triangle face. Parallel pairs
+                // attain the same minimum at a boundary.
+                for p in [sa, sb] {
+                    let delta = closest_point_on_triangle(p, a, b, c).point - p;
+                    if delta.dot(delta) <= r2 {
                         return true;
                     }
-                    t = ((cp - sa).dot(ab) / denom).clamp(0.0, 1.0);
                 }
-                // Also test endpoints directly against the triangle.
-                let ca = closest_point_on_triangle(sa, a, b, c).point;
-                let cb = closest_point_on_triangle(sb, a, b, c).point;
-                (ca - sa).dot(ca - sa) <= r2 || (cb - sb).dot(cb - sb) <= r2
+                let d = sb - sa;
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    if self.contains(p) {
+                        return true;
+                    }
+                    let e = q - p;
+                    let n = d.cross(e);
+                    let denom = n.dot(n);
+                    if let (Some(t), Some(u)) = (
+                        segment_parameter((p - sa).cross(e).dot(n), denom),
+                        segment_parameter((p - sa).cross(d).dot(n), denom),
+                    ) {
+                        let delta = (sa + d * t) - (p + e * u);
+                        if delta.dot(delta) <= r2 {
+                            return true;
+                        }
+                    }
+                }
+                let n = (b - a).cross(c - a);
+                let denom = d.dot(n);
+                let Some(t) = segment_parameter((a - sa).dot(n), denom) else {
+                    return false;
+                };
+                let p = sa + d * t;
+                (b - a).cross(p - a).dot(n) >= 0.0
+                    && (c - b).cross(p - b).dot(n) >= 0.0
+                    && (a - c).cross(p - c).dot(n) >= 0.0
             }
         }
     }
@@ -329,17 +394,27 @@ fn clamp_point_to_aabb(p: Vec3, b: &Aabb3) -> Vec3 {
 #[inline]
 fn segment_hits_aabb(a: Vec3, b: Vec3, bx: &Aabb3) -> bool {
     let d = b - a;
+    if !finite(d) {
+        return false;
+    }
     let mut tmin = 0.0f64;
     let mut tmax = 1.0f64;
     for (o, dir, lo, hi) in [(a.x, d.x, bx.lo.x, bx.hi.x), (a.y, d.y, bx.lo.y, bx.hi.y), (a.z, d.z, bx.lo.z, bx.hi.z)] {
-        if dir.abs() <= 1e-18 {
+        if dir == 0.0 {
             if o < lo || o > hi {
                 return false;
             }
         } else {
-            let inv = 1.0 / dir;
-            let mut t0 = (lo - o) * inv;
-            let mut t1 = (hi - o) * inv;
+            // Clip slabs to the segment before dividing by a possibly tiny direction.
+            let min = dir.min(0.0);
+            let max = dir.max(0.0);
+            let start = (lo - o).max(min);
+            let end = (hi - o).min(max);
+            if start > end {
+                return false;
+            }
+            let mut t0 = start / dir;
+            let mut t1 = end / dir;
             if t0 > t1 {
                 core::mem::swap(&mut t0, &mut t1);
             }
@@ -375,9 +450,19 @@ pub struct ClosestTrianglePoint {
 }
 
 /// Exact Voronoi-region closest point on triangle `(a, b, c)` to query point `p` (Ericson,
-/// *Real-Time Collision Detection*, §5.1.5).
+/// *Real-Time Collision Detection*, §5.1.5). For non-finite input use the first finite
+/// vertex, or return vertex `c` unchanged if none is finite.
 #[inline]
 pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestTrianglePoint {
+    if !finite(a) || !finite(b) || !finite(c) || !finite(p) {
+        if finite(a) {
+            return ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: TriangleRegion::VertA };
+        }
+        if finite(b) {
+            return ClosestTrianglePoint { point: b, bary: [0.0, 1.0, 0.0], region: TriangleRegion::VertB };
+        }
+        return ClosestTrianglePoint { point: c, bary: [0.0, 0.0, 1.0], region: TriangleRegion::VertC };
+    }
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
@@ -395,9 +480,8 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestT
     }
 
     let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom > 1e-24 { d1 / denom } else { 0.0 };
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 && (d1 - d3).is_finite() {
+        let v = d1 / (d1 - d3);
         return ClosestTrianglePoint { point: a + ab * v, bary: [1.0 - v, v, 0.0], region: TriangleRegion::EdgeAB };
     }
 
@@ -409,27 +493,58 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestT
     }
 
     let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom > 1e-24 { d2 / denom } else { 0.0 };
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && d2 > d6 && (d2 - d6).is_finite() {
+        let w = d2 / (d2 - d6);
         return ClosestTrianglePoint { point: a + ac * w, bary: [1.0 - w, 0.0, w], region: TriangleRegion::EdgeCA };
     }
 
     let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 && (d4 > d3 || d5 > d6) {
         let num = d4 - d3;
         let denom = num + (d5 - d6);
-        let w = if denom > 1e-24 { num / denom } else { 0.0 };
-        return ClosestTrianglePoint { point: b + (c - b) * w, bary: [0.0, 1.0 - w, w], region: TriangleRegion::EdgeBC };
+        if let Some(w) = segment_parameter(num, denom) {
+            return ClosestTrianglePoint { point: b + (c - b) * w, bary: [0.0, 1.0 - w, w], region: TriangleRegion::EdgeBC };
+        }
     }
 
     let sum = va + vb + vc;
-    if !(sum > 1e-24) {
-        return ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: TriangleRegion::Face };
+    if !(sum > 0.0 && sum.is_finite() && va >= 0.0 && vb >= 0.0 && vc >= 0.0) {
+        // The face collapsed (or its signed subareas cancelled). Its boundary is three
+        // closed segments. Compare their projections instead of inventing a face hit.
+        use TriangleRegion::{EdgeAB, EdgeBC, EdgeCA, VertA, VertB, VertC};
+        let mut best = ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: VertA };
+        let mut distance_sq = ap.dot(ap);
+        for (start, end, from, to, edge) in [
+            (a, b, VertA, VertB, EdgeAB),
+            (b, c, VertB, VertC, EdgeBC),
+            (c, a, VertC, VertA, EdgeCA),
+        ] {
+            let d = end - start;
+            let len_sq = d.dot(d);
+            let num = (p - start).dot(d);
+            if len_sq > 0.0 && len_sq.is_finite() && num.is_finite() {
+                let t = num.clamp(0.0, len_sq) / len_sq;
+                let point = start + d * t;
+                let delta = p - point;
+                let sq = delta.dot(delta);
+                if sq < distance_sq {
+                    distance_sq = sq;
+                    let bary = if edge == EdgeAB {
+                        [1.0 - t, t, 0.0]
+                    } else if edge == EdgeBC {
+                        [0.0, 1.0 - t, t]
+                    } else {
+                        [t, 0.0, 1.0 - t]
+                    };
+                    let region = if t == 0.0 { from } else if t == 1.0 { to } else { edge };
+                    best = ClosestTrianglePoint { point, bary, region };
+                }
+            }
+        }
+        return best;
     }
-    let inv = 1.0 / sum;
-    let v = vb * inv;
-    let w = vc * inv;
+    let v = vb / sum;
+    let w = vc / sum;
     let u = (1.0 - v - w).max(0.0);
     ClosestTrianglePoint { point: a + ab * v + ac * w, bary: [u, v, w], region: TriangleRegion::Face }
 }

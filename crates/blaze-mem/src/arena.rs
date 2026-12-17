@@ -17,13 +17,13 @@
 use core::alloc::{AllocError, Allocator, Layout};
 use core::{
     cell::Cell,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
     slice, str,
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use blaze_own::{Headed, Header};
+use blaze_own::{DropWith, Headed, Header, LinearGuard, cap};
 
 use crate::{
     MemError, Region, Tag,
@@ -33,10 +33,39 @@ use crate::{
     tag,
 };
 
+/// Bulk copy even for a slice of arbitrarily many zero-sized elements.
+#[inline]
+pub(crate) fn copy_into_slots<'a, T: Copy>(slots: &'a mut [MaybeUninit<T>], values: &[T]) -> &'a mut [T] {
+    assert_eq!(slots.len(), values.len());
+    let dst = slots.as_mut_ptr().cast::<T>();
+    // SAFETY: the exclusive destination cannot overlap the source. MaybeUninit<T>
+    // has T's layout and the copy initializes every slot before we expose it.
+    unsafe {
+        ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
+        slice::from_raw_parts_mut(dst, values.len())
+    }
+}
+
+/// Keep the grant paired with the vector, including if iteration unwinds.
+pub(crate) fn collect_in<'a, T>(
+    arena: blaze_own::Arena<'a>,
+    items: impl IntoIterator<Item = T>,
+) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
+    let items = items.into_iter();
+    with alloc = arena.alloc() {
+        let values = cap::Vec::<T>::with_capacity(items.size_hint().0);
+        // Returning the top block rewinds the frame even when iteration unwinds.
+        // DropWith<Arena> only drops elements and would retain every temporary buffer.
+        let mut out = LinearGuard::new(values, move |values| values.drop_with(arena.alloc()));
+        out.extend_from_iter(items);
+        out
+    }
+}
+
 /// The unit an [`ArenaLocal`] takes from its arena.
 pub const BLOCK: usize = 64 << 10;
 
-const BLOCKS: u32 = (CHUNK / BLOCK) as u32;
+const BLOCKS: u32 = blaze_own::blaze_int::Cast::<usize, u32>::narrow_or_stop(CHUNK / BLOCK);
 
 /// An allocation of at most this goes in the local block; a bigger one takes blocks of its
 /// own, so a block's unused tail is at most this.
@@ -46,7 +75,14 @@ const SMALL: usize = BLOCK / 8;
 const NO_CHUNK: u64 = pack(NONE, BLOCKS);
 
 const fn pack(chunk: u32, next_block: u32) -> u64 {
-    ((chunk as u64) << 32) | next_block as u64
+    let [a, b, c, d] = next_block.to_le_bytes();
+    let [e, f, g, h] = chunk.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+fn unpack(cursor: u64) -> (u32, u32) {
+    let [a, b, c, d, e, f, g, h] = cursor.to_le_bytes();
+    (u32::from_le_bytes([e, f, g, h]), u32::from_le_bytes([a, b, c, d]))
 }
 
 /// The chunks' own link table, so an arena chains the chunks it holds without memory of its
@@ -62,7 +98,7 @@ impl Links for ChunkLinks {
 /// A region of one allocation bigger than a chunk, its header at its start.
 struct Large {
     next: *mut Large,
-    region: ManuallyDrop<Region>,
+    region: Region,
 }
 
 /// 128-byte cache-line padded wrapper isolating hot shared `Arena` atomics across cores (rule 86).
@@ -81,12 +117,6 @@ pub struct Arena {
     held_bytes: AtomicUsize,
     allocated: Padded<AtomicUsize>,
 }
-
-// SAFETY: every shared field is atomic; the chunks and regions it holds are reached only
-// through blocks handed out once each, whose users synchronize their own data.
-unsafe impl Sync for Arena {}
-// SAFETY: as for `Sync`; the `*mut Large` it holds are owned regions, freed by whoever drops it.
-unsafe impl Send for Arena {}
 
 impl Arena {
     /// An empty arena for `tag`: no memory, no system call until its first allocation.
@@ -140,8 +170,7 @@ impl Arena {
         }
         let mut current = self.current.0.load(Ordering::Acquire);
         loop {
-            let chunk = (current >> 32) as u32;
-            let next = current as u32;
+            let (chunk, next) = unpack(current);
             if chunk != NONE && next + n <= BLOCKS {
                 match self.current.0.compare_exchange_weak(
                     current,
@@ -150,9 +179,9 @@ impl Arena {
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        self.taken(n as usize * BLOCK);
+                        self.taken(crate::index(n) * BLOCK);
                         let base = Chunk::from_index(chunk).ptr();
-                        return Ok(offset(base, next as usize * BLOCK));
+                        return Ok(offset(base, crate::index(next) * BLOCK));
                     }
                     Err(now) => {
                         current = now;
@@ -166,8 +195,7 @@ impl Arena {
             // `fresh` would leave (`BLOCKS - n`), keep `current` intact for smaller refills instead
             // of overwriting it and stranding its unused tail.
             let latest = self.current.0.load(Ordering::Acquire);
-            let latest_chunk = (latest >> 32) as u32;
-            let latest_next = latest as u32;
+            let (latest_chunk, latest_next) = unpack(latest);
             if latest_chunk != NONE && latest_next + n <= BLOCKS {
                 chunks::give(fresh, self.tag);
                 current = latest;
@@ -176,7 +204,7 @@ impl Arena {
             if latest_chunk != NONE && n >= latest_next {
                 self.held.push(fresh.index(), &ChunkLinks);
                 self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
-                self.taken(n as usize * BLOCK);
+                self.taken(crate::index(n) * BLOCK);
                 return Ok(fresh.ptr());
             }
             match self.current.0.compare_exchange(
@@ -188,7 +216,7 @@ impl Arena {
                 Ok(_) => {
                     self.held.push(fresh.index(), &ChunkLinks);
                     self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
-                    self.taken(n as usize * BLOCK);
+                    self.taken(crate::index(n) * BLOCK);
                     return Ok(fresh.ptr());
                 }
                 Err(now) => {
@@ -216,7 +244,12 @@ impl Arena {
             });
         }
         let header = Layout::new::<Large>();
-        let start = header.size().next_multiple_of(layout.align().max(header.align()));
+        let start = crate::align::checked_align_up(header.size(), layout.align().max(header.align()))
+            .ok_or(MemError::TooLarge {
+                tag: self.tag,
+                what: "an aligned arena header",
+                wanted: layout.align(),
+            })?;
         let bytes = start.checked_add(layout.size()).ok_or(MemError::TooLarge {
             tag: self.tag,
             what: "an arena allocation",
@@ -229,7 +262,7 @@ impl Arena {
         let reserved = region.reserved();
         // SAFETY: the region is fresh, committed for `bytes >= size_of::<Large>()` and
         // page-aligned, so its start holds a `Large`; nothing else knows of it yet.
-        unsafe { node.write(Large { next: ptr::null_mut(), region: ManuallyDrop::new(region) }) };
+        unsafe { node.as_ptr().write(Large { next: ptr::null_mut(), region }) };
         let mut head = self.large.load(Ordering::Relaxed);
         loop {
             // SAFETY: `node` is ours until the swap below publishes it.
@@ -251,35 +284,36 @@ impl Arena {
 
     /// Frees everything: its chunks go back to the cache, its large regions to the kernel.
     pub fn reset(&mut self) {
+        // Detach the bump cursor before returning any chunk. Even if cleanup unwinds,
+        // a later local must never allocate from a chunk the cache can already reuse.
+        *self.current.0.get_mut() = NO_CHUNK;
         // `&mut self`: no local takes a chunk meanwhile, so the held list is walked with plain
         // loads and given back up to `GIVE_RUN` chunks per compare-and-swap.
         let mut run = [NONE; chunks::GIVE_RUN];
-        let mut len = 0;
         let mut next = self.held.take_all();
         while next != NONE {
-            run[len] = next;
-            len += 1;
-            next = ChunkLinks.link(next).load(Ordering::Relaxed);
-            if len == run.len() {
-                chunks::give_all(&run, self.tag);
-                len = 0;
+            let mut len = 0;
+            for slot in &mut run {
+                *slot = next;
+                len += 1;
+                next = ChunkLinks.link(next).load(Ordering::Relaxed);
+                if next == NONE {
+                    break;
+                }
             }
+            // Each iteration filled exactly one slot of this run.
+            let (filled, _) = run.split_at(len);
+            chunks::give_all(filled, self.tag);
         }
-        chunks::give_all(&run[..len], self.tag);
         let mut node = *self.large.get_mut();
         *self.large.get_mut() = ptr::null_mut();
         while !node.is_null() {
-            // SAFETY: `node` heads a region this arena made in `large` and linked once; `&mut
-            // self` says no block of it is borrowed, so this is the only reference to it.
-            let header = unsafe { &mut *node };
-            let next = header.next;
-            // SAFETY: the region is taken out of its own header once; the header is not used
-            // after, as dropping the region unmaps it.
-            let region = unsafe { ManuallyDrop::take(&mut header.region) };
-            drop(region);
-            node = next;
+            // SAFETY: each aligned, initialized Large was linked once. Exclusive reset
+            // detached the list, so we can move the header out before unmapping its storage.
+            let header = unsafe { node.read() };
+            node = header.next;
+            drop(header.region);
         }
-        *self.current.0.get_mut() = NO_CHUNK;
         *self.held_bytes.get_mut() = 0;
     }
 }
@@ -300,10 +334,10 @@ impl core::fmt::Debug for Arena {
     }
 }
 
-fn offset(base: NonNull<u8>, by: usize) -> NonNull<u8> {
-    // SAFETY: callers offset within a block, chunk or region they hold, which does not wrap
-    // around the address space, so the result is not null.
-    unsafe { NonNull::new_unchecked(base.as_ptr().wrapping_add(by)) }
+/// Preserve the allocation's provenance. Callers establish the byte range before access.
+#[inline]
+pub(crate) fn offset(base: NonNull<u8>, by: usize) -> NonNull<u8> {
+    NonNull::new(base.as_ptr().wrapping_add(by)).unwrap_or_else(|| crate::sync::abort())
 }
 
 /// One task's bump allocator into an [`Arena`]. What it allocates lives as long as the arena.
@@ -344,16 +378,24 @@ impl<'a> ArenaLocal<'a> {
     /// Takes `layout`'s bytes, aligned, for as long as the arena lives.
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
+        if layout.size() == 0 {
+            return NonNull::new(ptr::without_provenance_mut(layout.align())).ok_or(MemError::TooLarge {
+                tag: self.arena.tag,
+                what: "an arena allocation's alignment",
+                wanted: layout.align(),
+            });
+        }
         if let Some(block) = NonNull::new(self.block.get()) {
-            let base = block.as_ptr() as usize;
-            let at = base + self.used.get();
-            if let Some(aligned) = crate::align::checked_align_up(at, layout.align())
-                && let Some(from) = aligned.checked_sub(base)
-                && let Some(end) = from.checked_add(layout.size())
-                && end <= BLOCK
-            {
-                self.used.set(end);
-                return Ok(offset(block, from));
+            let used = self.used.get();
+            let base = block.as_ptr().addr();
+            let from = base.checked_add(used)
+                .and_then(|at| crate::align::checked_align_up(at, layout.align()))
+                .and_then(|at| at.checked_sub(base));
+            if let Some(from) = from {
+                if let Some(end) = from.checked_add(layout.size()).filter(|&end| end <= BLOCK) {
+                    self.used.set(end);
+                    return Ok(offset(block, from));
+                }
             }
         }
         self.refill(layout)
@@ -374,7 +416,12 @@ impl<'a> ArenaLocal<'a> {
     /// Blocks (or a region) of its own for an allocation too big for the local block.
     fn alone(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.align() <= BLOCK && layout.size() <= CHUNK {
-            let n = layout.size().div_ceil(BLOCK).max(1) as u32;
+            let blocks = crate::align::units_for(layout.size(), BLOCK).max(1);
+            let n = u32::try_from(blocks).map_err(|_overflow| MemError::TooLarge {
+                tag: self.arena.tag,
+                what: "an arena block count",
+                wanted: blocks,
+            })?;
             return self.arena.blocks(n);
         }
         self.arena.large(layout)
@@ -393,12 +440,14 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     #[track_caller]
     pub fn alloc<T>(&self, value: T) -> &'a mut T {
-        let ptr = self.alloc_layout(Layout::new::<T>()).cast::<T>();
-        // SAFETY: fresh memory of the arena, sized and aligned for `T`, handed out once; it is
-        // valid until the arena resets, which takes `&mut Arena` and so outlives `'a`.
-        unsafe { ptr.write(value) };
-        // SAFETY: just initialized, and no other reference to it exists.
-        unsafe { &mut *ptr.as_ptr() }
+        let [slot] = self.alloc_uninit_slice::<T>(1) else {
+            fail(&MemError::Exhausted {
+                tag: self.arena.tag,
+                reserved: 0,
+                wanted: core::mem::size_of::<T>(),
+            })
+        };
+        slot.write(value)
     }
 
     #[inline]
@@ -413,27 +462,15 @@ impl<'a> ArenaLocal<'a> {
             }),
         };
         let ptr = self.alloc_layout(layout).cast::<MaybeUninit<T>>();
-        // SAFETY: fresh memory for `len` elements, aligned, handed out once, valid for `'a`.
+        // SAFETY: Layout::array bounds the exclusive storage by isize::MAX. Even for
+        // zero bytes the pointer is non-null and aligned. Reset is excluded for 'a.
         unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) }
     }
 
     #[inline]
     #[track_caller]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &'a mut [T] {
-        let slots = self.alloc_uninit_slice::<T>(values.len());
-        if !values.is_empty() {
-            // SAFETY: `slots` is freshly allocated, aligned for `T`, and disjoint from `values`,
-            // with room for `values.len()` elements; copying `Copy` values initializes every slot.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    values.as_ptr(),
-                    slots.as_mut_ptr().cast::<T>(),
-                    values.len(),
-                );
-            }
-        }
-        // SAFETY: every element was just written.
-        unsafe { slots.assume_init_mut() }
+        copy_into_slots(self.alloc_uninit_slice(values.len()), values)
     }
 
     #[inline]
@@ -447,8 +484,9 @@ impl<'a> ArenaLocal<'a> {
         for (i, slot) in slots.iter_mut().enumerate() {
             slot.write(f(i));
         }
-        // SAFETY: every element was just written.
-        unsafe { slots.assume_init_mut() }
+        // SAFETY: every slot was written. MaybeUninit<T> has T's layout, and
+        // the allocation remains exclusively borrowed for the returned slice.
+        unsafe { slice::from_raw_parts_mut(slots.as_mut_ptr().cast::<T>(), len) }
     }
 
     #[inline]
@@ -459,37 +497,34 @@ impl<'a> ArenaLocal<'a> {
         unsafe { str::from_utf8_unchecked_mut(bytes) }
     }
 
-    /// Keeps what `vec` holds for the arena's life, as a slice: a vector built in the arena
-    /// and then frozen.
-    pub fn keep<T>(&self, vec: blaze_own::Vec<T, &ArenaLocal<'a>>) -> &'a mut [T] {
-        let mut vec = ManuallyDrop::new(vec);
-        let len = vec.len();
-        let ptr = vec.as_mut_ptr();
-        // SAFETY: the vector's buffer is a block of an arena that lives for `'a` (its
-        // allocator is an `ArenaLocal<'a>`, which borrows its arena for `'a`), its first `len`
-        // elements are initialized, and the vector is forgotten, so nothing frees the buffer
-        // or drops the elements.
-        unsafe { slice::from_raw_parts_mut(ptr, len) }
+    /// Collects directly in this arena and freezes the initialized elements for its lifetime.
+    pub fn keep<T>(&self, items: impl IntoIterator<Item = T>) -> &'a mut [T] {
+        let values = collect_in(self.as_arena(), items);
+        let (ptr, len, _) = LinearGuard::dismiss(values).into_raw_parts();
+        // SAFETY: construction here fixes the allocation to this local's arena, which lives
+        // for 'a. Consuming the vector transfers exclusive access to its initialized prefix.
+        unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) }
     }
 
     /// Whether `[ptr, ptr + size)` is in the local block and ends where its free part begins.
     #[inline]
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
-        let block = self.block.get() as usize;
-        let at = ptr.as_ptr() as usize;
-        block != 0
+        let block = self.block.get().addr();
+        let at = ptr.as_ptr().addr();
+        size != 0
+            && block != 0
             && at >= block
             && (block + self.used.get()).checked_sub(size) == Some(at)
     }
 
     /// The offset of `ptr`, the top allocation, in the local block.
     fn offset_in_block(&self, ptr: NonNull<u8>) -> usize {
-        ptr.as_ptr() as usize - self.block.get() as usize
+        ptr.as_ptr().addr() - self.block.get().addr()
     }
 }
 
-// SAFETY: `ArenaLocal` bump-allocates from its parent `Arena`, whose chunks are reclaimed in bulk
-// when the arena resets or drops; forgetting a handle never leaks memory past the arena.
+// SAFETY: only the owner can release or resize a live allocation. The parent Arena
+// reclaims even forgotten blocks in bulk, and reset/drop require ending its borrow.
 unsafe impl blaze_own::BumpAlloc for ArenaLocal<'_> {}
 
 // SAFETY: `#[repr(C)]` with `header: Header::of::<ArenaLocal>()` its first field, made in
@@ -533,21 +568,20 @@ impl blaze_own::ExtendTop for ArenaLocal<'_> {
             return Ok(None);
         }
         let from = self.offset_in_block(ptr);
-        match from.checked_add(new.size()) {
-            Some(end) if end <= BLOCK => {
-                self.used.set(end);
-                // The local block's pointer, so the block's provenance covers its new bytes.
-                Ok(Some(NonNull::slice_from_raw_parts(offset(block, from), new.size())))
-            }
-            _ => Ok(None),
+        if new.size() > BLOCK - from {
+            return Ok(None);
         }
+        self.used.set(from + new.size());
+        // The local block's pointer, so the block's provenance covers its new bytes.
+        Ok(Some(NonNull::slice_from_raw_parts(offset(block, from), new.size())))
     }
 }
 
 impl blaze_own::ExtendTop for &ArenaLocal<'_> {
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> blaze_own::Extension {
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: the same owned nonempty block and equal-alignment growth request
+        // are forwarded unchanged to the borrowed local.
         unsafe { blaze_own::ExtendTop::extend_top(*self, ptr, old, new) }
     }
 }
@@ -556,11 +590,11 @@ impl blaze_own::ExtendTop for &ArenaLocal<'_> {
 // out once each, disjoint and committed. Each stays valid until the arena resets or drops, both
 // of which take `&mut Arena` or ownership, impossible while this local (which borrows the arena
 // for `'a`) is alive. `deallocate` and `shrink` move only this local's cursor, and only over the
-// top block; nothing here unwinds.
+// top block. No allocator operation runs a destructor on the stored bytes.
 unsafe impl Allocator for ArenaLocal<'_> {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let ptr = self.try_alloc_layout(layout).map_err(|_| AllocError)?;
+        let ptr = self.try_alloc_layout(layout).map_err(crate::error::alloc_error)?;
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
@@ -578,15 +612,14 @@ unsafe impl Allocator for ArenaLocal<'_> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        if self.is_top(ptr, old.size())
-            && ptr.as_ptr().align_offset(new.align()) == 0
-            && let Some(end) = self.offset_in_block(ptr).checked_add(new.size())
-            && end <= BLOCK
-        {
-            self.used.set(end);
-            return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+        if old.size() != 0 && old.align() == new.align() {
+            // SAFETY: grow owns this live allocation and cannot reduce its size. Use the
+            // block's provenance for the new tail, even if ptr came from a narrower borrow.
+            if let Some(block) = unsafe { blaze_own::ExtendTop::extend_top(self, ptr, old, new) }? {
+                return Ok(block);
+            }
         }
-        let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
+        let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
         // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is fresh
         // and at least as big, so they do not overlap.
         unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), old.size()) };
@@ -617,7 +650,7 @@ unsafe impl Allocator for ArenaLocal<'_> {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         if ptr.as_ptr().align_offset(new.align()) != 0 {
-            let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
+            let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
             // SAFETY: `ptr` is a live block of at least `new.size()` bytes, `to` a fresh one.
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), new.size()) };
             return Ok(NonNull::slice_from_raw_parts(to, new.size()));

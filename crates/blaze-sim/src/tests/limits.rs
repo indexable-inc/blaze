@@ -10,7 +10,7 @@
 )]
 
 use core::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::catch_unwind;
 
 use crate::check::{check_given, search};
 use crate::control::{NoPlant, Planted, controls};
@@ -273,12 +273,11 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
         let _cap = tape.limit(16u32, 1, "cap");
         tape.assume(tape.below(2, "pinned") == 1);
     };
-    check_given(Config::cases(200), Given::NOTHING, pinned);
-    let payload = catch_unwind(AssertUnwindSafe(|| {
-        check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned);
-    }))
-    .expect_err("a draw that never varied fails an enforced run");
-    let said = payload.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert_eq!(check_given(Config::cases(200), Given::NOTHING, pinned), Ok(()));
+    let Err(said) = check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned)
+    else {
+        panic!("a draw that never varied fails an enforced run");
+    };
     assert!(said.contains("under `ObserveMode::Enforce`"), "{said}");
     assert!(said.contains("  `pinned` never varied ("), "{said}");
     assert!(!said.contains("`cap` never varied"), "{said}");
@@ -288,12 +287,19 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
 /// than ignore it.
 #[test]
 fn search_refuses_enforce_by_name() {
-    let payload = catch_unwind(|| search(Config::cases(1).observe(ObserveMode::Enforce), |tape| {
+    let Err(payload) = catch_unwind(|| search(Config::cases(1).observe(ObserveMode::Enforce), |tape| {
         let _ = tape.below(2, "n");
-    }))
-    .expect_err("`search` refuses `Enforce`");
+    })) else { panic!("`search` refuses `Enforce`") };
     let said = payload.downcast_ref::<&str>().map(|said| (*said).to_owned()).unwrap_or_default();
     assert!(said.contains("`ObserveMode::Enforce` is judged by the driver"), "{said}");
+}
+
+#[test]
+fn tiny_cap_scales_signed_values_without_multiplying_the_sign_bias() {
+    assert_eq!(Tape::replay(&[8]).tiny_cap(64i32, 4096, "double"), 128);
+    assert_eq!(Tape::replay(&[10]).tiny_cap(64i128, 4096, "quadruple"), 256);
+    assert_eq!(Tape::replay(&[10]).tiny_cap(i128::MAX - 1, i128::MAX, "cap"), i128::MAX);
+    assert_eq!(Tape::replay(&[8]).tiny_cap(i128::MIN, 0, "negative"), i128::MIN + 2);
 }
 
 /// `tiny_cap` biases hard to tiny boundaries (`min`, `min + 1`, `2x`, `4x`, log-scale steps, `max`)
@@ -333,12 +339,16 @@ fn tiny_cap_biases_to_hostile_boundaries_and_log_scales() {
 #[test]
 fn tiny_cap_or_shipped_hammers_hostile_range_for_4gib_cap() {
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    assert_eq!(Tape::calm().tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg"), 64);
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg"), Some(64));
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(64, 65, 64, "seg"), None);
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(64, 1, 65, "seg"), None);
 
     let mut hostile = 0usize;
     let mut shipped = 0usize;
     for seed in 0..256 {
-        let cap = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg");
+        let Some(cap) = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg") else {
+            panic!("ordered limits");
+        };
         if (64..=4096).contains(&cap) {
             hostile += 1;
         } else if cap == FOUR_GIB {

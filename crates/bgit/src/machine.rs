@@ -296,6 +296,26 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
         let Self { dir, bytes, state, plant } = self;
         match state {
             State::Init { lock_path, ref_path, oid_buf } => {
+                // OpenWrite truncates its target. Only open the sibling lock of
+                // this ref, whether the caller scoped the directory at .git or above.
+                let path = ref_path.as_str();
+                let name = path.strip_prefix(".git/").unwrap_or(path);
+                if lock_path.as_str().strip_suffix(".lock") != Some(path)
+                    || !crate::valid_path(name.as_bytes())
+                    || !blaze_git::refs::ref_name_safe(name)
+                {
+                    oid_buf.release();
+                    return Turn::Fail(RefUpdateError::UnexpectedState("invalid ref or lock path"));
+                }
+                let line = oid_buf.as_slice();
+                if !line.strip_suffix(b"\n").is_some_and(|hex| {
+                    hex.len() == 40
+                        && hex.iter().all(u8::is_ascii_hexdigit)
+                        && hex.iter().any(|&byte| byte != b'0')
+                }) {
+                    oid_buf.release();
+                    return Turn::Fail(RefUpdateError::UnexpectedState("invalid Git ref OID line"));
+                }
                 let req = dir.lock(LockOpts {
                     path: lock_path.share(),
                     mode: LockMode::Exclusive,
@@ -817,7 +837,13 @@ pub fn atomic_ref_update_graph() -> MachineGraph<'static> {
         },
     ];
 
-    static EDGES: [GraphEdge; 34] = [
+    static EDGES: [GraphEdge; 35] = [
+        GraphEdge {
+            from: INIT,
+            kind: EdgeKind::Fail,
+            handle_op: HandleOp::None,
+            label: "invalid_ref_update",
+        },
         GraphEdge {
             from: INIT,
             kind: EdgeKind::Ask { to: LOCKING },
@@ -1040,14 +1066,44 @@ mod tests {
     use blaze_core::sim::{Faults, Sim};
     use blaze_core::{FileName, LockMode};
     use blaze_machine::{DriveError, DriveOpts, drive, emit_lean, verify_graph};
-    use blaze_own::{FixedString, testing::heap, with_brand};
+    use blaze_own::{Erased, FixedString, with_brand};
 
     use super::{
         AtomicRefUpdateMachine, RefUpdateError, RefUpdateOpts, RefUpdatePlant, RefUpdated,
         atomic_ref_update_graph,
     };
 
+    static TEST_ALLOC: Erased<std::alloc::Global> = Erased::new(std::alloc::Global);
     const OID_LINE: &[u8] = b"0123456789abcdef0123456789abcdef01234567\n";
+
+    #[test]
+    fn invalid_updates_fail_before_opening_the_lock_or_ref() {
+        let alloc = TEST_ALLOC.handle();
+        let lock = FileName::new(".git/refs/heads/main.lock").unwrap();
+        let target = FileName::new(".git/refs/heads/main").unwrap();
+        for (path, line) in [
+            (&target, OID_LINE),
+            (&lock, &OID_LINE[..40]),
+            (&lock, b"0123456789abcdef0123456789abcdef0123456g\n".as_slice()),
+            (&lock, b"0000000000000000000000000000000000000000\n".as_slice()),
+        ] {
+            let mut sim = Sim::new(42, Faults::default());
+            with_brand(|brand| {
+                let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, alloc);
+                let machine = AtomicRefUpdateMachine::new(RefUpdateOpts {
+                    dir: handler.root(),
+                    lock_path: (*path).clone(),
+                    ref_path: target.clone(),
+                    oid_buf: DmaBuf::from_slice_in(line, alloc),
+                });
+                let res = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
+                assert!(matches!(res, Err(DriveError::Machine(RefUpdateError::UnexpectedState(_)))));
+                assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+            });
+            assert!(!sim.exists(&lock));
+            assert!(!sim.exists(&target));
+        }
+    }
 
     #[test]
     fn atomic_ref_update_graph_verifies_two_linear_handles_and_emits_lean() {
@@ -1072,8 +1128,7 @@ mod tests {
     #[test]
     fn atomic_ref_update_commits_durably_across_crash_over_sim_handler() {
         assert_eq!(OID_LINE.len(), 41);
-        let h = heap();
-        let alloc = h.alloc();
+        let alloc = TEST_ALLOC.handle();
         let lock_path = FileName::new(".git/refs/heads/main.lock").expect("valid lock path");
         let ref_path = FileName::new(".git/refs/heads/main").expect("valid ref path");
 
@@ -1157,8 +1212,7 @@ mod tests {
 
     #[test]
     fn atomic_ref_update_closes_and_unlocks_on_fault_with_planted_leak_control() {
-        let h = heap();
-        let alloc = h.alloc();
+        let alloc = TEST_ALLOC.handle();
         let dir_name = FileName::new(".git/refs/heads").expect("valid dir name");
         let lock_path = FileName::new(".git/refs/heads/feature.lock").expect("valid lock path");
         let ref_path = FileName::new(".git/refs/heads/feature").expect("valid ref path");

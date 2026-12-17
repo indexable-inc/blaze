@@ -68,7 +68,8 @@ pub enum Role {
 }
 
 impl Role {
-    const fn byte(self) -> u8 {
+    /// Stable role tag shared by the manifest and world keys.
+    pub const fn byte(self) -> u8 {
         match self {
             Role::Core => 1,
             Role::Alloc => 2,
@@ -159,6 +160,8 @@ pub struct TargetIn<'s> {
 pub enum RecordRefused {
     /// The part that is wrong.
     Form { why: &'static str },
+    /// Invalid UTF-8, with the byte offset relative to the manifest string table.
+    StringEncoding(core::str::Utf8Error),
     /// Its BLAKE3 is not the id it was opened as.
     NotTheId { expected: ToolchainId, found: ToolchainId },
     /// A manifest of an earlier form (`found` its first eight bytes): cut again.
@@ -172,6 +175,7 @@ impl core::fmt::Display for RecordRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RecordRefused::Form { why } => write!(f, "not a toolchain manifest: {why}"),
+            RecordRefused::StringEncoding(why) => write!(f, "invalid toolchain manifest string table: {why}"),
             RecordRefused::NotTheId { expected, found } => write!(f, "its BLAKE3 is {found}, not the toolchain id {expected}"),
             RecordRefused::OldForm { found } => write!(
                 f,
@@ -197,34 +201,42 @@ struct Strings(Vec<u8>);
 impl Strings {
     fn text(&mut self, s: &str) -> Result<[u8; 8], RecordRefused> using alloc: Alloc<'_> {
         let at = u32_of(self.0.len())?;
+        let len = u32_of(s.len())?;
+        at.checked_add(len).ok_or(RecordRefused::TooLarge)?;
         self.0.try_extend_from_slice(s.as_bytes()).map_err(RecordRefused::Alloc)?;
-        let mut out = [0u8; 8];
-        out[..4].copy_from_slice(&at.to_le_bytes());
-        out[4..].copy_from_slice(&u32_of(s.len())?.to_le_bytes());
-        Ok(out)
+        let [a, b, c, d] = at.to_le_bytes();
+        let [e, f, g, h] = len.to_le_bytes();
+        Ok([a, b, c, d, e, f, g, h])
     }
 }
 
-/// The record of `crates` and `targets`, in `alloc`.
+/// The record of `crates` and `targets`, in `alloc`. Targets are keyed by triple and
+/// emitted in key order, independent of the order in which the cut requested them.
 pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>) -> Result<Vec<u8>, RecordRefused> {
+    let mut sorted = with alloc = alloc {
+        LinearGuard::new(Vec::try_from_slice(targets).map_err(RecordRefused::Alloc)?, move |v: Vec<TargetIn<'_>>| v.drop_with(alloc))
+    };
+    sorted.sort_unstable_by(|a, b| a.triple.cmp(b.triple));
+    let targets = sorted.as_slice();
     let all_units = || targets.iter().flat_map(|t| t.units.iter());
-    let units = all_units().count();
-    let deps: usize = all_units().map(|u| u.deps.len()).sum();
-    let features: usize = all_units().map(|u| u.features.len()).sum();
-    let cfgs: usize = targets.iter().map(|t| t.cfg.len()).sum();
-    for t in targets {
-        if !t.cfg.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(RecordRefused::Form { why: "a target's cfg atoms not sorted, each once" });
-        }
+    let units = targets.iter().map(|t| t.units.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
+    u32_of(units)?;
+    let deps = all_units().map(|u| u.deps.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
+    let features = all_units().map(|u| u.features.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
+    let cfgs = targets.iter().map(|t| t.cfg.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
+    let counts = [crates.len(), targets.len(), units, deps, features, cfgs];
+    let mut fixed = HEADER;
+    for (count, size) in counts.into_iter().zip([CRATE, TARGET, UNIT, DEP, FEATURE, CFG]) {
+        u32_of(count)?;
+        fixed = fixed.checked_add(count.checked_mul(size).ok_or(RecordRefused::TooLarge)?).ok_or(RecordRefused::TooLarge)?;
     }
     with alloc = alloc {
         let mut strings = LinearGuard::new(Strings(Vec::new()), move |s: Strings| s.0.drop_with(alloc));
         let mut text = |s: &str| strings.text(s);
         let mut body = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
-        let fixed = HEADER + crates.len() * CRATE + targets.len() * TARGET + units * UNIT + deps * DEP + features * FEATURE + cfgs * CFG;
         body.try_reserve(fixed).map_err(RecordRefused::Alloc)?;
         body.extend_from_slice(MAGIC);
-        for count in [crates.len(), targets.len(), units, deps, features, cfgs] {
+        for count in counts {
             body.extend_from_slice(&u32_of(count)?.to_le_bytes());
         }
         // The strings' length is written once they are all known.
@@ -248,9 +260,6 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
         }
         let (mut first_dep, mut first_feature) = (0usize, 0usize);
         for u in all_units() {
-            if usize::try_from(u.krate).expect("crate index fits usize") >= crates.len() {
-                return Err(RecordRefused::Form { why: "a unit of no crate" });
-            }
             body.extend_from_slice(&u.krate.to_le_bytes());
             body.extend_from_slice(&[u.kind.byte(), u8::from(u.for_host), u.sysroot.byte(), 0]);
             body.extend_from_slice(&text(u.root)?);
@@ -262,9 +271,6 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
         }
         for t in targets {
             for (name, unit) in t.units.iter().flat_map(|u| u.deps.iter()) {
-                if usize::try_from(*unit).expect("unit index fits usize") >= t.units.len() {
-                    return Err(RecordRefused::Form { why: "a dependency on no unit of its target" });
-                }
                 body.extend_from_slice(&text(name)?);
                 body.extend_from_slice(&unit.to_le_bytes());
             }
@@ -275,7 +281,13 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
         for (name, value) in targets.iter().flat_map(|t| t.cfg.iter()) {
             body.extend_from_slice(&text(name)?);
             match value {
-                Some(value) => body.extend_from_slice(&text(value)?),
+                Some(value) => {
+                    let encoded = text(value)?;
+                    if encoded.starts_with(&NO_VALUE.to_le_bytes()) {
+                        return Err(RecordRefused::TooLarge);
+                    }
+                    body.extend_from_slice(&encoded);
+                }
                 None => {
                     body.extend_from_slice(&NO_VALUE.to_le_bytes());
                     body.extend_from_slice(&[0; 4]);
@@ -283,9 +295,10 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
             }
         }
         let strings = strings.0.as_slice();
-        body[32..36].copy_from_slice(&u32_of(strings.len())?.to_le_bytes());
-        body.try_reserve(strings.len() + FOOTER).map_err(RecordRefused::Alloc)?;
+        body.get_mut(32..HEADER).ok_or(RecordRefused::Form { why: "no header" })?.copy_from_slice(&u32_of(strings.len())?.to_le_bytes());
+        body.try_reserve(strings.len().checked_add(FOOTER).ok_or(RecordRefused::TooLarge)?).map_err(RecordRefused::Alloc)?;
         body.extend_from_slice(strings);
+        ToolchainView::validate_body(&body)?;
         let digest = Blake3::of(&body).0;
         body.extend_from_slice(&digest);
         Ok(LinearGuard::dismiss(body))
@@ -296,8 +309,14 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
 #[derive(Clone, Copy)]
 pub struct ToolchainView<'b> {
     bytes: &'b [u8],
-    counts: [usize; 7],
-    at: [usize; 7],
+    crate_count: u32,
+    targets: usize,
+    targets_at: usize,
+    units_at: usize,
+    deps_at: usize,
+    features_at: usize,
+    cfgs_at: usize,
+    strings: &'b str,
 }
 
 /// One crate of the toolchain.
@@ -316,6 +335,15 @@ pub struct CrateRow<'b> {
     pub pack: [u8; 32],
 }
 
+/// Only registry crates and trees are valid sources on the toolchain shelf.
+pub fn source_pack_kind(byte: u8) -> Option<blaze_pack::pack::Kind> {
+    match byte {
+        1 => Some(blaze_pack::pack::Kind::Crate),
+        3 => Some(blaze_pack::pack::Kind::Tree),
+        _ => None,
+    }
+}
+
 /// One unit of a target's sysroot graph.
 #[derive(Clone, Copy)]
 pub struct UnitRow<'b> {
@@ -330,23 +358,20 @@ pub struct UnitRow<'b> {
     deps: (usize, usize),
 }
 
-const CRATES: usize = 0;
-const TARGETS: usize = 1;
-const UNITS: usize = 2;
-const DEPS: usize = 3;
-const FEATURES: usize = 4;
-const CFGS: usize = 5;
-const STRINGS: usize = 6;
+// Keep wire indices in their original type until indexing.
+fn field32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..)?.get(..4)?.try_into().ok()?))
+}
 
-fn le32(bytes: &[u8], at: usize) -> usize {
-    usize::try_from(u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))).expect("u32 field fits usize")
+fn le32(bytes: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(field32(bytes, at)?).ok()
 }
 
 impl<'b> ToolchainView<'b> {
     /// The id a record of `bytes` is named by: the BLAKE3 of all but its last 32 bytes. Nothing
     /// is checked; [`ToolchainView::open`] checks.
     pub fn id_of_bytes(bytes: &[u8]) -> ToolchainId {
-        ToolchainId(Blake3::of(&bytes[..bytes.len().saturating_sub(FOOTER)]).0)
+        ToolchainId(Blake3::of(bytes.split_at(bytes.len().saturating_sub(FOOTER)).0).0)
     }
 
     /// `bytes` as the manifest of toolchain `id`: its length, its BLAKE3 against `id`, and every
@@ -356,96 +381,199 @@ impl<'b> ToolchainView<'b> {
         if bytes.len() < HEADER + FOOTER {
             return Err(form("no header"));
         }
-        if &bytes[..8] != MAGIC {
-            if bytes[..6] == MAGIC[..6] {
-                return Err(RecordRefused::OldForm { found: bytes[..8].try_into().expect("8 bytes") });
+        let magic: &[u8; 8] = bytes.get(..8).ok_or(form("no header"))?.try_into().map_err(|_| form("no header"))?;
+        if magic != MAGIC {
+            if magic.get(..6) == MAGIC.get(..6) {
+                return Err(RecordRefused::OldForm { found: *magic });
             }
             return Err(form("no header"));
         }
-        let body = bytes.len() - FOOTER;
-        let found = ToolchainId(Blake3::of(&bytes[..body]).0);
-        if found.0 != bytes[body..] {
+        let (body, footer) = bytes.split_at(bytes.len() - FOOTER);
+        let found = ToolchainId(Blake3::of(body).0);
+        if found.0.as_slice() != footer {
             return Err(form("its footer is not the BLAKE3 of its bytes"));
         }
         if found != id {
             return Err(RecordRefused::NotTheId { expected: id, found });
         }
+        Self::validate_body(body)
+    }
+
+    fn validate_body(bytes: &'b [u8]) -> Result<Self, RecordRefused> {
+        let form = |why| RecordRefused::Form { why };
+        let header = bytes.get(..HEADER).ok_or(form("no header"))?;
+        let body = bytes.len();
+        let read = |at| le32(bytes, at).ok_or(form("invalid manifest field"));
         let mut counts = [0usize; 7];
         for (k, count) in counts.iter_mut().enumerate() {
-            *count = le32(bytes, 8 + k * 4);
+            *count = le32(header, 8 + k * 4).ok_or(form("invalid header count"))?;
         }
         let sizes = [CRATE, TARGET, UNIT, DEP, FEATURE, CFG, 1];
         let mut at = [0usize; 7];
-        let mut next = u64::try_from(HEADER).expect("header size fits u64");
-        for k in 0..7 {
-            at[k] = usize::from_le_bytes(core::array::from_fn(|i| next.to_le_bytes()[i]));
-            next += u64::try_from(counts[k]).expect("u32 count fits u64") * u64::try_from(sizes[k]).expect("row size fits u64");
+        let mut next = HEADER;
+        for ((offset, count), size) in at.iter_mut().zip(counts).zip(sizes) {
+            *offset = next;
+            let len = count.checked_mul(size).ok_or(RecordRefused::TooLarge)?;
+            next = next.checked_add(len).ok_or(RecordRefused::TooLarge)?;
         }
-        if next != u64::try_from(body).expect("body size fits u64") {
+        if next != body {
             return Err(form("counts that do not add up to its size"));
         }
-        let view = ToolchainView { bytes, counts, at };
-        for c in 0..counts[CRATES] {
-            let row = at[CRATES] + c * CRATE;
-            for s in 0..6 {
-                view.text(row + s * 8).ok_or(form("a crate's text outside the strings"))?;
+        let [crates, targets, units, deps, features, cfgs, strings] = counts;
+        let [crates_at, targets_at, units_at, deps_at, features_at, cfgs_at, strings_at] = at;
+        let view = ToolchainView {
+            bytes,
+            crate_count: u32_of(crates)?,
+            targets,
+            targets_at,
+            units_at,
+            deps_at,
+            features_at,
+            cfgs_at,
+            strings: core::str::from_utf8(bytes.get(strings_at..).ok_or(form("missing string table"))?)
+                .map_err(RecordRefused::StringEncoding)?,
+        };
+        // The writer appends each text once in table order. The whole table is UTF-8,
+        // but an individual field could still end inside a multibyte character.
+        let mut cursor = 0usize;
+        let mut take = |row: usize| {
+            if read(row)? != cursor {
+                return Err(form("text outside string append order"));
             }
-            if Role::of(bytes[row + 48]).is_none() || bytes[row + 50..row + 56] != [0; 6] {
+            let end = cursor.checked_add(read(row + 4)?).ok_or(RecordRefused::TooLarge)?;
+            view.strings.get(cursor..end).ok_or(form("invalid string range or character boundary"))?;
+            cursor = end;
+            Ok(())
+        };
+        for c in 0..crates {
+            for s in 0..6 {
+                take(crates_at + c * CRATE + s * 8)?;
+            }
+        }
+        for (base, count, size, offset) in [
+            (targets_at, targets, TARGET, 0),
+            (units_at, units, UNIT, 8),
+            (deps_at, deps, DEP, 0),
+            (features_at, features, FEATURE, 0),
+        ] {
+            for i in 0..count {
+                take(base + i * size + offset)?;
+            }
+        }
+        for i in 0..cfgs {
+            let row = cfgs_at + i * CFG;
+            take(row)?;
+            if field32(bytes, row + 8).ok_or(form("invalid cfg value"))? != NO_VALUE {
+                take(row + 8)?;
+            }
+        }
+        if cursor != strings {
+            return Err(form("texts do not cover strings"));
+        }
+        let valid_path = |path: &str| {
+            blaze_pack::tree::bad_path(path).is_none() && !path.contains('\\') && !path.contains('\0') && !path.contains(':')
+        };
+        for c in 0..crates {
+            let row = crates_at + c * CRATE;
+            let root = view.text(row + 32).ok_or(form("a crate's text outside the strings"))?;
+            let dir = view.text(row + 40).ok_or(form("a crate's text outside the strings"))?;
+            let Some(&[role, pack_kind, 0, 0, 0, 0, 0, 0]) = bytes.get(row + 48..row + 56) else {
                 return Err(form("an unknown role"));
+            };
+            if Role::of(role).is_none() {
+                return Err(form("an unknown role"));
+            }
+            if source_pack_kind(pack_kind).is_none() {
+                return Err(form("an unknown source pack kind"));
+            }
+            if (!root.is_empty() && !valid_path(root)) || (!dir.is_empty() && !valid_path(dir)) {
+                return Err(form("invalid crate root or directory in source pack"));
             }
         }
         let (mut units_seen, mut cfgs_seen) = (0, 0);
-        for t in 0..counts[TARGETS] {
-            let row = at[TARGETS] + t * TARGET;
-            view.text(row).ok_or(form("a triple outside the strings"))?;
-            let (first, n) = (le32(bytes, row + 8), le32(bytes, row + 12));
-            if first != units_seen || first + n > counts[UNITS] {
+        let (mut features_seen, mut deps_seen) = (0, 0);
+        let mut previous = "";
+        for t in 0..targets {
+            let row = targets_at + t * TARGET;
+            let triple = view.text(row).ok_or(form("a triple outside the strings"))?;
+            if triple <= previous {
+                return Err(form("target triples must be nonempty, sorted and unique"));
+            }
+            previous = triple;
+            let (first, n) = (read(row + 8)?, read(row + 12)?);
+            if first != units_seen || n > units - units_seen {
                 return Err(form("a target's units out of order"));
             }
             units_seen += n;
-            let (cfg_first, cfg_n) = (le32(bytes, row + 16), le32(bytes, row + 20));
-            if cfg_first != cfgs_seen || cfg_first + cfg_n > counts[CFGS] {
+            let (cfg_first, cfg_n) = (read(row + 16)?, read(row + 20)?);
+            if cfg_first != cfgs_seen || cfg_n > cfgs - cfgs_seen {
                 return Err(form("a target's cfgs out of order"));
             }
             cfgs_seen += cfg_n;
             let mut last: Option<(&str, Option<&str>)> = None;
-            for c in cfg_first..cfg_first + cfg_n {
-                let atom = view.cfg_row(at[CFGS] + c * CFG).ok_or(form("a cfg outside the strings"))?;
-                if last.is_some_and(|last| last >= atom) {
+            for c in cfg_first..cfgs_seen {
+                let atom = view.cfg_row(cfgs_at + c * CFG).ok_or(form("a cfg outside the strings"))?;
+                if matches!(last, Some(previous) if previous >= atom) {
                     return Err(form("a target's cfg atoms not sorted, each once"));
                 }
                 last = Some(atom);
             }
-            for u in first..first + n {
-                let unit = at[UNITS] + u * UNIT;
-                if le32(bytes, unit) >= counts[CRATES] {
+            let mut roles = [[false; 6]; 2];
+            for u in first..units_seen {
+                let unit = units_at + u * UNIT;
+                let crate_index = read(unit)?;
+                if crate_index >= crates {
                     return Err(form("a unit of no crate"));
                 }
-                if UnitKind::of(bytes[unit + 4]).is_none() || bytes[unit + 5] > 1 || ImplicitSysroot::of(bytes[unit + 6]).is_none() || bytes[unit + 7] != 0 {
+                let Some(&[kind, host @ 0..=1, sysroot, 0]) = bytes.get(unit + 4..unit + 8) else {
+                    return Err(form("an unknown unit kind"));
+                };
+                let kind = UnitKind::of(kind).ok_or(form("an unknown unit kind"))?;
+                if ImplicitSysroot::of(sysroot).is_none() {
                     return Err(form("an unknown unit kind"));
                 }
-                view.text(unit + 8).ok_or(form("a unit's root outside the strings"))?;
-                let (ff, fnum, df, dnum) = (le32(bytes, unit + 16), le32(bytes, unit + 20), le32(bytes, unit + 24), le32(bytes, unit + 28));
-                if ff + fnum > counts[FEATURES] || df + dnum > counts[DEPS] {
-                    return Err(form("a unit's ranges outside the record"));
+                if kind == UnitKind::Lib {
+                    let krate = crates_at + crate_index * CRATE;
+                    let role = bytes.get(krate + 48).copied().and_then(Role::of).ok_or(form("an unknown role"))?;
+                    // Slot zero is the test harness, selected by test_unit.
+                    let unique = match role {
+                        Role::Core | Role::Alloc | Role::Std | Role::ProcMacro | Role::Bstd => Some(usize::from(role.byte())),
+                        Role::Library if read(krate + 28)? == 4 && view.text(krate + 24) == Some("test") => Some(0),
+                        Role::Library | Role::Blaze | Role::Registry => None,
+                    };
+                    if let Some(index) = unique {
+                        let slot = roles.get_mut(usize::from(host)).and_then(|side| side.get_mut(index)).ok_or(form("invalid sysroot slot"))?;
+                        if *slot {
+                            return Err(form("duplicate sysroot library role on one side"));
+                        }
+                        *slot = true;
+                    }
                 }
-                for d in df..df + dnum {
-                    let dep = at[DEPS] + d * DEP;
-                    view.text(dep).ok_or(form("a dependency's name outside the strings"))?;
-                    if le32(bytes, dep + 8) >= n {
+                if !valid_path(view.text(unit + 8).ok_or(form("a unit's root outside the strings"))?) {
+                    return Err(form("invalid unit root in source pack"));
+                }
+                let (ff, fnum, df, dnum) = (read(unit + 16)?, read(unit + 20)?, read(unit + 24)?, read(unit + 28)?);
+                if ff != features_seen || df != deps_seen || fnum > features - features_seen || dnum > deps - deps_seen {
+                    return Err(form("a unit's feature or dependency range out of order"));
+                }
+                features_seen += fnum;
+                deps_seen += dnum;
+                for d in df..deps_seen {
+                    let dep = deps_at + d * DEP;
+                    if read(dep + 8)? >= n {
                         return Err(form("a dependency on no unit of its target"));
                     }
                 }
-                for f in ff..ff + fnum {
-                    view.text(at[FEATURES] + f * FEATURE).ok_or(form("a feature outside the strings"))?;
-                }
             }
         }
-        if units_seen != counts[UNITS] {
+        if units_seen != units {
             return Err(form("units no target holds"));
         }
-        if cfgs_seen != counts[CFGS] {
+        if cfgs_seen != cfgs {
             return Err(form("cfgs no target holds"));
+        }
+        if features_seen != features || deps_seen != deps {
+            return Err(form("features or dependencies no unit holds"));
         }
         Ok(view)
     }
@@ -454,61 +582,88 @@ impl<'b> ToolchainView<'b> {
     /// missing value is not written as exactly `(u32::MAX, 0)`.
     fn cfg_row(&self, row: usize) -> Option<(&'b str, Option<&'b str>)> {
         let name = self.text(row)?;
-        if le32(self.bytes, row + 8) == usize::try_from(NO_VALUE).expect("u32 sentinel fits usize") {
-            return (le32(self.bytes, row + 12) == 0).then_some((name, None));
+        if field32(self.bytes, row + 8)? == NO_VALUE {
+            return (le32(self.bytes, row + 12)? == 0).then_some((name, None));
         }
         Some((name, Some(self.text(row + 8)?)))
+    }
+
+    fn target_row(&self, triple: &str) -> Option<usize> {
+        let mut low = 0;
+        let mut high = self.targets;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let row = self.targets_at + mid * TARGET;
+            match self.text(row)?.cmp(triple) {
+                core::cmp::Ordering::Less => low = mid + 1,
+                core::cmp::Ordering::Greater => high = mid,
+                core::cmp::Ordering::Equal => return Some(row),
+            }
+        }
+        None
     }
 
     /// The cfg atoms of `triple` (name, value), sorted: the target's own, before a unit's
     /// `feature = ".."`s are added. `None` when the toolchain was not cut for it.
     pub fn cfg(&self, triple: &str) -> Option<impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b> {
-        let t = (0..self.counts[TARGETS]).find(|t| self.text_checked(self.at[TARGETS] + t * TARGET) == triple)?;
-        let row = self.at[TARGETS] + t * TARGET;
-        let (first, n) = (le32(self.bytes, row + 16), le32(self.bytes, row + 20));
+        let row = self.target_row(triple)?;
+        let (first, n) = (le32(self.bytes, row + 16)?, le32(self.bytes, row + 20)?);
         let view = *self;
-        Some((first..first + n).map(move |c| view.cfg_row(view.at[CFGS] + c * CFG).expect("checked at open")))
+        Some((first..first.checked_add(n)?).map_while(move |c| view.cfg_row(view.cfgs_at + c * CFG)))
     }
 
     /// The text whose reference is at `row`.
     fn text(&self, row: usize) -> Option<&'b str> {
-        let (at, len) = (le32(self.bytes, row), le32(self.bytes, row + 4));
+        let (at, len) = (le32(self.bytes, row)?, le32(self.bytes, row + 4)?);
         let end = at.checked_add(len)?;
-        if end > self.counts[STRINGS] {
-            return None;
-        }
-        core::str::from_utf8(&self.bytes[self.at[STRINGS] + at..self.at[STRINGS] + end]).ok()
-    }
-
-    fn text_checked(&self, row: usize) -> &'b str {
-        self.text(row).expect("checked at open")
+        self.strings.get(at..end)
     }
 
     pub fn crate_count(&self) -> u32 {
-        u32::try_from(self.counts[CRATES]).expect("crate count is a u32 field")
+        self.crate_count
     }
 
     pub fn crates(&self) -> impl Iterator<Item = CrateRow<'b>> + '_ {
-        (0..self.counts[CRATES]).map(|c| self.krate(u32::try_from(c).expect("crate index is below a u32 count")))
+        (0..self.crate_count()).map_while(|c| self.crate_row(c))
     }
 
-    /// The crate at `index`, which must be below [`ToolchainView::crate_count`].
+    /// The crate at `index`. An out-of-range index yields an invalid row with
+    /// index u32::MAX and pack kind zero, rejected by source_pack_kind.
     pub fn krate(&self, index: u32) -> CrateRow<'b> {
-        let row = self.at[CRATES] + usize::try_from(index).expect("crate index fits usize") * CRATE;
-        let b = self.bytes;
-        CrateRow {
-            index,
-            name: self.text_checked(row),
-            version: self.text_checked(row + 8),
-            edition: self.text_checked(row + 16),
-            lib: self.text_checked(row + 24),
-            root: self.text_checked(row + 32),
-            dir: self.text_checked(row + 40),
-            role: Role::of(b[row + 48]).expect("checked at open"),
-            pack_kind: b[row + 49],
-            pack_len: u64::from_le_bytes(b[row + 56..row + 64].try_into().expect("8 bytes")),
-            pack: b[row + 64..row + 96].try_into().expect("32 bytes"),
+        self.crate_row(index).unwrap_or(CrateRow {
+            index: u32::MAX,
+            name: "",
+            version: "",
+            edition: "",
+            lib: "",
+            root: "",
+            dir: "",
+            role: Role::Library,
+            pack_kind: 0,
+            pack_len: 0,
+            pack: [0; 32],
+        })
+    }
+
+    fn crate_row(&self, index: u32) -> Option<CrateRow<'b>> {
+        if index >= self.crate_count {
+            return None;
         }
+        let row = HEADER + usize::try_from(index).ok()? * CRATE;
+        let b = self.bytes;
+        Some(CrateRow {
+            index,
+            name: self.text(row)?,
+            version: self.text(row + 8)?,
+            edition: self.text(row + 16)?,
+            lib: self.text(row + 24)?,
+            root: self.text(row + 32)?,
+            dir: self.text(row + 40)?,
+            role: Role::of(*b.get(row + 48)?)?,
+            pack_kind: *b.get(row + 49)?,
+            pack_len: u64::from_le_bytes(b.get(row + 56..row + 64)?.try_into().ok()?),
+            pack: b.get(row + 64..row + 96)?.try_into().ok()?,
+        })
     }
 
     /// The first crate of `role`: the toolchain's `core`, `std` or bstd.
@@ -518,29 +673,28 @@ impl<'b> ToolchainView<'b> {
 
     /// The triples it has a sysroot graph for.
     pub fn triples(&self) -> impl Iterator<Item = &'b str> + '_ {
-        (0..self.counts[TARGETS]).map(|t| self.text_checked(self.at[TARGETS] + t * TARGET))
+        (0..self.targets).map_while(|t| self.text(self.targets_at + t * TARGET))
     }
 
     /// The sysroot's units for `triple`, in blaze-unit-graph's order; `None` when the toolchain
     /// was not cut for it.
     pub fn units(&self, triple: &str) -> Option<impl Iterator<Item = UnitRow<'b>> + 'b> {
-        let t = (0..self.counts[TARGETS]).find(|t| self.text_checked(self.at[TARGETS] + t * TARGET) == triple)?;
-        let row = self.at[TARGETS] + t * TARGET;
-        let (first, n) = (le32(self.bytes, row + 8), le32(self.bytes, row + 12));
+        let row = self.target_row(triple)?;
+        let (first, n) = (le32(self.bytes, row + 8)?, le32(self.bytes, row + 12)?);
         let view = *self;
-        Some((first..first + n).map(move |u| {
-            let unit = view.at[UNITS] + u * UNIT;
+        Some((first..first.checked_add(n)?).map_while(move |u| {
+            let unit = view.units_at + u * UNIT;
             let b = view.bytes;
-            UnitRow {
+            Some(UnitRow {
                 view,
-                krate: u32::try_from(le32(b, unit)).expect("crate index is a u32 field"),
-                kind: UnitKind::of(b[unit + 4]).expect("checked at open"),
-                for_host: b[unit + 5] == 1,
-                sysroot: ImplicitSysroot::of(b[unit + 6]).expect("checked at open"),
-                root: view.text_checked(unit + 8),
-                features: (le32(b, unit + 16), le32(b, unit + 20)),
-                deps: (le32(b, unit + 24), le32(b, unit + 28)),
-            }
+                krate: field32(b, unit)?,
+                kind: UnitKind::of(*b.get(unit + 4)?)?,
+                for_host: *b.get(unit + 5)? == 1,
+                sysroot: ImplicitSysroot::of(*b.get(unit + 6)?)?,
+                root: view.text(unit + 8)?,
+                features: (le32(b, unit + 16)?, le32(b, unit + 20)?),
+                deps: (le32(b, unit + 24)?, le32(b, unit + 28)?),
+            })
         }))
     }
 }
@@ -549,16 +703,142 @@ impl<'b> UnitRow<'b> {
     pub fn features(&self) -> impl Iterator<Item = &'b str> + 'b {
         let (first, n) = self.features;
         let view = self.view;
-        (first..first + n).map(move |f| view.text_checked(view.at[FEATURES] + f * FEATURE))
+        (first..first + n).map_while(move |f| view.text(view.features_at + f * FEATURE))
     }
 
     /// (extern name, unit index within the target).
     pub fn deps(&self) -> impl Iterator<Item = (&'b str, u32)> + 'b {
         let (first, n) = self.deps;
         let view = self.view;
-        (first..first + n).map(move |d| {
-            let row = view.at[DEPS] + d * DEP;
-            (view.text_checked(row), u32::try_from(le32(view.bytes, row + 8)).expect("dependency index is a u32 field"))
+        (first..first + n).map_while(move |d| {
+            let row = view.deps_at + d * DEP;
+            Some((view.text(row)?, field32(view.bytes, row + 8)?))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CRATE, FOOTER, HEADER, TARGET, UNIT, CrateIn, RecordRefused, Role, TargetIn, ToolchainView, UnitIn, UnitKind, write};
+    use crate::ImplicitSysroot;
+    use crate::tests::Bytes;
+
+    const CORE: CrateIn<'static> = CrateIn {
+        name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "lib.rs",
+        dir: "", role: Role::Core, pack_kind: 3, pack_len: 0, pack: [0; 32],
+    };
+    const LIB: UnitIn<'static> = UnitIn {
+        krate: 0, kind: UnitKind::Lib, for_host: false, root: "lib.rs",
+        features: &["a"], deps: &[], sysroot: ImplicitSysroot::None,
+    };
+
+    #[test]
+    fn target_keys_are_unique_and_independent_of_request_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let a = TargetIn { triple: "a", units: &[LIB], cfg: &[] };
+        let b = TargetIn { triple: "b", units: &[], cfg: &[("unix", None)] };
+        let record = match write(&[CORE], &[b, a], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("two targets: {err:?}"),
+        };
+        let bytes = Bytes::own(record);
+        let record = match write(&[CORE], &[a, b], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("ordered: {err:?}"),
+        };
+        let ordered = Bytes::own(record);
+        assert_eq!(bytes.as_ref(), ordered.as_ref());
+        let bytes = bytes.as_ref();
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        let Some(units) = view.units("a") else { panic!("a") };
+        assert_eq!(units.count(), 1);
+        let Some(cfg) = view.cfg("b") else { panic!("b") };
+        assert!(cfg.eq([("unix", None)]));
+        assert!(matches!(write(&[CORE], &[a, b, a], alloc).map(Bytes::own), Err(RecordRefused::Form { .. })));
+    }
+
+    #[test]
+    fn roles_are_unique_per_side_and_paths_stay_in_pack() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let t = TargetIn { triple: "t", units: &[LIB, LIB], cfg: &[] };
+        assert!(write(&[CORE], &[t], alloc).map(Bytes::own).is_err());
+        let harness = CrateIn { role: Role::Library, lib: "test", ..CORE };
+        assert!(write(&[harness], &[t], alloc).map(Bytes::own).is_err());
+        let both = TargetIn { units: &[LIB, UnitIn { for_host: true, ..LIB }], ..t };
+        assert!(write(&[CORE], &[both], alloc).map(Bytes::own).is_ok());
+        for bad in [CrateIn { pack_kind: 2, ..CORE }, CrateIn { dir: "../x", ..CORE }, CrateIn { root: "/x", ..CORE }] {
+            assert!(write(&[bad], &[both], alloc).map(Bytes::own).is_err());
+        }
+        let escape = TargetIn { units: &[UnitIn { root: "..\\x", ..LIB }], ..t };
+        assert!(write(&[CORE], &[escape], alloc).map(Bytes::own).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_invalid_utf8_and_split_characters() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let record = match write(&[CORE], &[], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        let mut bytes = Bytes::own(record);
+        let bytes = bytes.as_mut();
+        let end = bytes.len() - FOOTER;
+        let Some(body) = bytes.get_mut(..end) else { panic!("body") };
+        let boundary = HEADER + CRATE + CORE.name.len();
+        let pair = boundary - 1..boundary + 1;
+        let Some(field) = body.get_mut(pair.clone()) else { panic!("name and version") };
+        field.copy_from_slice(&[0xff, b'0']);
+        assert!(matches!(ToolchainView::validate_body(body), Err(RecordRefused::StringEncoding(why)) if why.valid_up_to() == CORE.name.len() - 1));
+        let Some(field) = body.get_mut(pair) else { panic!("name and version") };
+        field.copy_from_slice("é".as_bytes());
+        assert!(matches!(ToolchainView::validate_body(body), Err(RecordRefused::Form { .. })));
+    }
+
+    #[test]
+    fn crate_index_cannot_address_another_table() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let record = match write(&[CORE], &[], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        let bytes = Bytes::own(record);
+        let bytes = bytes.as_ref();
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        assert_eq!(view.krate(0).name, CORE.name);
+        for index in [view.crate_count(), u32::MAX] {
+            let row = view.krate(index);
+            assert_eq!(row.index, u32::MAX);
+            assert_eq!(row.pack_kind, 0);
+            assert!(super::source_pack_kind(row.pack_kind).is_none());
+        }
+    }
+
+    #[test]
+    fn even_a_matching_digest_cannot_alias_or_orphan_rows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let host = UnitIn { for_host: true, deps: &[("core", 0)], ..LIB };
+        let units = [LIB, host];
+        let t = TargetIn { triple: "t", units: &units, cfg: &[] };
+        let record = match write(&[CORE], &[t], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("valid ranges: {err:?}"),
+        };
+        let bytes = Bytes::own(record);
+        let second = HEADER + CRATE + TARGET + UNIT;
+        for (at, value) in [(second + 16, 0u32), (second + 20, u32::MAX), (second + 28, 0), (second + 8, 0)] {
+            let mut changed = Bytes::copy(bytes.as_ref());
+            let changed = changed.as_mut();
+            changed[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let id = ToolchainView::id_of_bytes(changed);
+            let footer = changed.len() - FOOTER;
+            changed[footer..].copy_from_slice(&id.0);
+            assert!(matches!(ToolchainView::open(changed, id), Err(RecordRefused::Form { .. })));
+        }
     }
 }

@@ -60,8 +60,8 @@ fn a_listed_argument_is_the_const_generic() {
     let types = c.types.view();
     // `show` writes a const value with its type (fixture.rs: `3i32`, only `usize` bare), so
     // this names both the value and that it is the `i32` of `IMM`.
-    assert_eq!(show(&fx, types, c.expr_ty[callee.0 as usize]), "fn vget<3i32>");
-    assert_eq!(show(&fx, types, c.expr_ty[three.0 as usize]), "i32");
+    assert_eq!(show(&fx, types, c.expr_ty[callee.ix()]), "fn vget<3i32>");
+    assert_eq!(show(&fx, types, c.expr_ty[three.ix()]), "i32");
 }
 
 /// `vget::<_>(5u64, 3)`: the callee writes its generic arguments, so the call is checked as

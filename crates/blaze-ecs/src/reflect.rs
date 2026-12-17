@@ -74,6 +74,7 @@ impl From<EcsError> for ReflectError {
             | EcsError::SlotNotFound { .. }
             | EcsError::ComponentNotToggleable(_)
             | EcsError::DeferDepthUnderflow
+            | EcsError::ReservedEntity(_)
             | EcsError::InvalidSnapshot { .. } => Self::Ecs(err),
         }
     }
@@ -168,7 +169,7 @@ pub trait ReflectComponent: 'static {
                 for (k, v) in patch_map.iter() {
                     let key_owned = OwnString::try_from_str_in(k, alloc)?;
                     let val_copy = v.copy_in(alloc);
-                    let _ = cur_map.insert(key_owned, val_copy);
+                    let _: Option<_> = cur_map.insert(key_owned, val_copy);
                 }
                 let updated = Self::from_patch_value(&current)?;
                 *self = updated;
@@ -185,7 +186,7 @@ pub(super) fn schema_map<'a>(entries: &[(&str, &str)]) -> Result<Map<Alloc<'a>>,
 using alloc: Alloc<'a> {
     let mut map = Map::new_in(alloc);
     for &(key, value) in entries {
-        let _ = map.insert(
+        let _: Option<_> = map.insert(
             OwnString::try_from_str_in(key, alloc)?,
             Value::Text(OwnString::try_from_str_in(value, alloc)?),
         );
@@ -199,66 +200,162 @@ using alloc: Alloc<'a> {
     Ok(Value::Map(schema_map(&[("kind", "primitive"), ("type", ty_name)])?))
 }
 
-macro_rules! reflect_primitive {
-    ($ty:ident, $cursor:ident => $decode:expr) => {
-        impl ReflectComponent for $ty {
-            #[inline]
-            fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError>
-            using alloc: Alloc<'a> {
-                Ok(ToValue::to_value(self, alloc))
-            }
+// Only the primitives below participate. Other components supply their own schema.
+trait Primitive: Sized + 'static + for<'a> ToValue<Alloc<'a>> {
+    // Schema names are wire data and must stay stable across compiler versions.
+    const TAG: TypeTag;
 
-            #[inline]
-            fn reflect_from_cursor<'a>(
-                $cursor: &Cursor<'_, '_, Alloc<'a>>,
-            ) -> Result<Self, ShapeError<Alloc<'a>>> {
-                $decode
-            }
-
-            #[inline]
-            fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-                primitive_schema(stringify!($ty))
-            }
-        }
-    };
-    ($($ty:ident),+) => {
-        $(reflect_primitive!($ty, cursor => FromValue::from_value(cursor));)+
-    };
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>>;
 }
 
-reflect_primitive!(bool, i8, i16, i32, i64, u8, u16, u32, u64, usize);
-reflect_primitive!(isize, cursor => {
-    let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
-    n.as_i64()
-        .and_then(|v| isize::try_from(v).ok())
-        .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "isize" }))
-});
+impl<T: Primitive> ReflectComponent for T {
+    #[inline]
+    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
+        Ok(ToValue::to_value(self, alloc))
+    }
+
+    #[inline]
+    fn reflect_from_cursor<'a>(
+        cursor: &Cursor<'_, '_, Alloc<'a>>,
+    ) -> Result<Self, ShapeError<Alloc<'a>>> {
+        Self::decode(cursor)
+    }
+
+    #[inline]
+    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+        primitive_schema(T::TAG.as_str())
+    }
+}
+
+impl Primitive for bool {
+    const TAG: TypeTag = TypeTag::Bool;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for i8 {
+    const TAG: TypeTag = TypeTag::I8;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for i16 {
+    const TAG: TypeTag = TypeTag::I16;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for i32 {
+    const TAG: TypeTag = TypeTag::I32;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for i64 {
+    const TAG: TypeTag = TypeTag::I64;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for u8 {
+    const TAG: TypeTag = TypeTag::U8;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for u16 {
+    const TAG: TypeTag = TypeTag::U16;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for u32 {
+    const TAG: TypeTag = TypeTag::U32;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for u64 {
+    const TAG: TypeTag = TypeTag::U64;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for usize {
+    const TAG: TypeTag = TypeTag::Usize;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        FromValue::from_value(cursor)
+    }
+}
+
+impl Primitive for isize {
+    const TAG: TypeTag = TypeTag::Isize;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
+        n.as_i64()
+            .and_then(|v| isize::try_from(v).ok())
+            .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "isize" }))
+    }
+}
 
 // Parse integers directly at the destination precision to avoid double rounding.
-macro_rules! reflect_float {
-    ($ty:ident, $convert:expr) => {
-        reflect_primitive!($ty, cursor => {
-            let value = match cursor.value() {
-                Value::Float(f) => ($convert)(*f),
-                Value::Int(n) => {
-                    let mut buf = FixedString::<64>::new();
-                    write!(buf, "{n}").ok().and_then(|_| buf.as_str().parse::<$ty>().ok())
-                }
-                Value::Null
-                | Value::Bool(_)
-                | Value::Text(_)
-                | Value::Bytes(_)
-                | Value::List(_)
-                | Value::Map(_) => return Err(cursor.expected(Kind::Float)),
-            };
-            value.filter(|v| v.is_finite())
-                .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: stringify!($ty) }))
-        });
+fn decode_float<'a, T: Primitive + core::str::FromStr>(
+    cursor: &Cursor<'_, '_, Alloc<'a>>,
+    convert: impl FnOnce(f64) -> Option<T>,
+    finite: impl FnOnce(&T) -> bool,
+) -> Result<T, ShapeError<Alloc<'a>>> {
+    let value = match cursor.value() {
+        Value::Float(f) => convert(*f),
+        Value::Int(n) => {
+            let mut buf = FixedString::<64>::new();
+            write!(buf, "{n}").ok().and_then(|_| buf.as_str().parse::<T>().ok())
+        }
+        Value::Null
+        | Value::Bool(_)
+        | Value::Text(_)
+        | Value::Bytes(_)
+        | Value::List(_)
+        | Value::Map(_) => return Err(cursor.expected(Kind::Float)),
     };
+    value.filter(finite)
+        .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: T::TAG.as_str() }))
 }
 
-reflect_float!(f32, f64_to_f32_no_cast);
-reflect_float!(f64, Some);
+impl Primitive for f32 {
+    const TAG: TypeTag = TypeTag::F32;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        decode_float(cursor, f64_to_f32_no_cast, |v| v.is_finite())
+    }
+}
+
+impl Primitive for f64 {
+    const TAG: TypeTag = TypeTag::F64;
+
+    fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        decode_float(cursor, Some, |v| v.is_finite())
+    }
+}
 
 impl<T: ReflectComponent> ReflectComponent for Option<T> {
     fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
@@ -280,7 +377,7 @@ impl<T: ReflectComponent> ReflectComponent for Option<T> {
 
     fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
         let mut map = schema_map(&[("kind", "option")])?;
-        let _ = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema()?);
+        let _: Option<_> = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema()?);
         Ok(Value::Map(map))
     }
 }
@@ -298,7 +395,7 @@ using alloc: Alloc<'a> {
         let fobj = schema_map(&[("name", fname), ("type", ftype)])?;
         list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
     }
-    let _ = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
+    let _: Option<_> = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
     Ok(Value::Map(root))
 }
 

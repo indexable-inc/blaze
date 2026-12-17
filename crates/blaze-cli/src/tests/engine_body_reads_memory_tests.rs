@@ -15,7 +15,11 @@
 //! a body's tail is coerced to its return type, and no coercion turns `u16` into `u8`, so
 //! `base` made to return `u16` is one E0308 in every body whose tail is `base()`.
 
-use super::*;
+use bstd::int::Int as _;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, MANIFEST, Path, Phases, SHELF_CFG, SimWorld, TASK_FRAME, engine_check,
+    graph, stdout, toolchain, write,
+};
 use super::engine_check_tests::{engine_opts, opts, profile};
 
 /// The member's bodies, `std`'s types, and how many of them each body calls.
@@ -70,7 +74,7 @@ fn wide_shelf(io: &Io, alloc: blaze_own::Alloc<'_>) -> blaze_toolchain::Toolchai
     let (id, files) = blaze_world::fixture::shelf(graph::TRIPLE, std_text.as_str(), SHELF_CFG, alloc);
     for (name, bytes) in files {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-        let path = bstd::mem::format_in!(alloc, "h/{}/{name}", toolchain::SHELF);
+        let path = blaze_own::text::format(alloc, core::format_args!("h/{}/{name}", toolchain::SHELF));
         let path = Path::new(path.as_str()).expect("a path");
         io.need_fs().expect("files").root().publish(&cx, &path, Content::bytes(&bytes), Durable::No).expect("write");
     }
@@ -215,7 +219,7 @@ fn a_body_leaves_its_row_alone_at_its_length() {
         m.row,
         m.row_most,
         m.floor,
-        m.row as f64 / m.floor.max(1) as f64,
+        crate::metric(m.row) / crate::metric(m.floor.max(1)),
         m.bodies,
         m.recorded,
         m.before,
@@ -225,7 +229,7 @@ fn a_body_leaves_its_row_alone_at_its_length() {
         m.scope,
         m.recorder
     );
-    assert!(m.bodies as usize > BODIES, "every body counted (and `base`): {m:?}");
+    assert!(usize::try_from(m.bodies).expect("fixture index fits usize") > BODIES, "every body counted (and `base`): {m:?}");
     assert!(m.row >= m.floor, "a row under its floor: the count misses a list: {m:?}");
     assert!(m.row * 10 <= m.floor * 11, "the row is not at its length (over 10% past its floor): {m:?}");
     assert!(m.row <= ROW_MOST, "a body keeps {} bytes in the request's arena, over {ROW_MOST}: {m:?}", m.row);
@@ -255,12 +259,12 @@ fn the_old_row_and_the_fine_buckets_each_keep_several_times_more() {
     let fine = answer(&io, true);
     crate::engine_bodies::PLANT_FINE_BUCKETS.with(|plant| plant.set(false));
     let f = mem_line(&profile(&io));
-    println!("ROW PLANTS: row {} bytes; old row {} ({:.1}x); fine buckets {} ({:.1}x), bucket cells {} -> {}", m.row, o.row, o.row as f64 / m.row.max(1) as f64, f.row, f.row as f64 / m.row.max(1) as f64, m.buckets, f.buckets);
+    println!("ROW PLANTS: row {} bytes; old row {} ({:.1}x); fine buckets {} ({:.1}x), bucket cells {} -> {}", m.row, o.row, crate::metric(o.row) / crate::metric(m.row.max(1)), f.row, crate::metric(f.row) / crate::metric(m.row.max(1)), m.buckets, f.buckets);
     assert_eq!((&old.ids, old.lines()), (&now.ids, now.lines()), "the old row's plant changed the answer");
     assert_eq!((&fine.ids, fine.lines()), (&now.ids, now.lines()), "the fine buckets' plant changed the answer");
     assert!(o.row >= 3 * m.row, "the old row kept {} bytes a body, not several times {}: the row's capacity is not the cause", o.row, m.row);
     assert_eq!(o.after, m.after, "the old row's plant changed which cells a row holds");
-    assert!(f.buckets >= m.buckets + (PER as u64) / 2, "the fine buckets kept {} bucket cells a body, not about {PER} more than {}", f.buckets, m.buckets);
+    assert!(f.buckets >= m.buckets + PER.widen_to::<u64>() / 2, "the fine buckets kept {} bucket cells a body, not about {PER} more than {}", f.buckets, m.buckets);
     assert!(f.row >= 3 * m.row, "the fine buckets kept {} bytes a body, not several times {}", f.row, m.row);
 }
 
@@ -287,7 +291,7 @@ fn an_edit_a_body_read_still_enters_it_under_the_coarse_reads() {
     println!("ORACLE: cold {} errors; after the edit {} errors, bodies entered {entered}; equal a fresh world's: {}", cold.errors(), edited.errors(), if equal { "yes" } else { "no" });
     assert!(equal, "the answer after the edit is not a fresh world's (stale under the coarse reads)\nafter the edit:\n{}\nfresh:\n{}", edited.lines(), fresh.lines());
     assert_eq!(edited.errors(), BODIES, "every body whose tail is `base()` entered and found its E0308:\n{}", edited.lines());
-    assert!(entered as usize >= BODIES, "the edit entered {entered} bodies, not every one that read `base`");
+    assert!(bstd::int::idx(entered) >= BODIES, "the edit entered {entered} bodies, not every one that read `base`");
 }
 
 fn dependency_answer(io: &Io, fresh: bool) -> Answer {
@@ -316,16 +320,7 @@ fn registry(io: &Io, source: &str) -> blaze_drive::Name {
 /// `dep`'s archive of `source` and its lock entry written (its SHA-256 the pin), the archive NOT
 /// in cargo's cache: the `Fetch` name and the archive's bytes.
 fn locked(io: &Io, source: &str) -> (blaze_drive::Name, blaze_own::Vec<u8, blaze_own::Alloc<'static>>) {
-    use blaze_tar::{Make, Writer};
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut tar = blaze_own::Vec::new_in(alloc);
-    let mut writer = Writer::new();
-    writer.entry("dep-1.0.0/Cargo.toml", Make::File { exec: false }, DEP_MANIFEST.as_bytes(), &mut tar).expect("manifest");
-    writer.entry("dep-1.0.0/src/lib.rs", Make::File { exec: false }, source.as_bytes(), &mut tar).expect("library");
-    writer.finish(&mut tar).expect("tar trailer");
-    let mut archive = blaze_own::Vec::new_in(alloc);
-    blaze_deflate::gzip(&tar, blaze_deflate::Level::Fast, alloc, &mut archive).expect("a .crate archive");
-    let sha256 = blaze_sha256::digest(&archive);
+    let (sha256, archive) = crate_archive("dep", source);
     let checksum = crate::fetch::key_hex(&blaze_ids::ContentId(sha256));
     let checksum = core::str::from_utf8(&checksum).expect("hex digits");
     write(io, "Cargo.lock", &format!("version = 4\n\n[[package]]\nname = \"wide\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{checksum}\"\n"));
@@ -382,7 +377,10 @@ fn check_archive_row(io: &Io, fetch: blaze_drive::Name) -> std::vec::Vec<(blaze_
                 match id.of.kind {
                     Kind::CrateScope => assert!(rows[&id.of].defines.iter().any(|(cell, _)| *cell == CELLS), "redundant dependency names read {id:?}"),
                     Kind::ImplBucket => assert_ne!(id.cell, WHOLE, "redundant dependency tables read {id:?}"),
-                    _ => {}
+                    Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
+                    | Kind::Group | Kind::Expansion | Kind::Signature | Kind::BodyCheck | Kind::Code
+                    | Kind::Test | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script
+                    | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
                 }
             }
         }

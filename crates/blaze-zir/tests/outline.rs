@@ -4,11 +4,16 @@
 //! own item's hashes (and its ancestors' whole hashes), and text inserted at the top moves
 //! nothing but the items' places, with the control its oracle must catch.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
 
+mod support;
+
+use support::guarded;
 use std::fmt::Write as _;
 
 use blaze_format::AlignedIn;
+use blaze_own::Int;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_surface::{
     AttrKind, ContentId, Edition, FileItemsView, Item, ItemDetail, ItemIndex, Range, Rename,
@@ -32,14 +37,19 @@ fn parse_as<F: blaze_zir::file_items::Feed>(text: &str, edition: Edition) -> Out
 mod token_keys;
 
 /// The first entry in source order whose name is `name`.
-fn named<'o>(outline: &'o Outline<'_>, text: &str, name: &str) -> (ItemIndex, &'o Item) {
-    outline
+fn named<'o>(
+    outline: &'o Outline<'_>,
+    text: &str,
+    name: &str,
+) -> Result<(ItemIndex, &'o Item), String> {
+    let (at, item) = outline
         .items()
         .iter()
         .enumerate()
         .find(|(_, item)| item.name.is_some_and(|it| item.text(text, it) == name))
-        .map(|(at, item)| (ItemIndex(u32::try_from(at).expect("a small fixture")), item))
-        .unwrap_or_else(|| panic!("no entry is named `{name}`"))
+        .ok_or_else(|| format!("no entry is named `{name}`"))?;
+    let index = u32::try_from(at).map_err(|e| format!("index of `{name}`: {e}"))?;
+    Ok((ItemIndex(index), item))
 }
 
 /// The text of one of `item`'s optional ranges, `None` as "".
@@ -151,7 +161,7 @@ thread_local! { static DEPTH: u32 = 0; }
 /// Every item form of the fixture is listed with its kind, name, visibility and ranges, its
 /// variants and fields as children, and nothing in a function body.
 #[test]
-fn each_item_form_has_its_kind_name_and_ranges() {
+fn each_item_form_has_its_kind_name_and_ranges() -> Result<(), String> {
     let text = FORMS;
     let outline = parse(text);
     assert!(outline.errors().is_empty(), "the fixture parses: {:?}", outline.errors());
@@ -188,13 +198,13 @@ fn each_item_form_has_its_kind_name_and_ranges() {
         outline.file_attrs().iter().map(|attr| (attr.inner, attr.kind)).collect();
     assert_eq!(file_attrs, [(true, AttrKind::Doc), (true, AttrKind::Other)]);
 
-    let (_, heap) = named(&outline, text, "alloc");
+    let (_, heap) = named(&outline, text, "alloc")?;
     let ItemDetail::ExternCrate { rename: Rename::To(rename) } = heap.detail else {
         panic!("`extern crate alloc as heap` renames: {:?}", heap.detail)
     };
     assert_eq!(heap.text(text, rename), "heap");
     assert_eq!(
-        named(&outline, text, "core").1.detail,
+        named(&outline, text, "core")?.1.detail,
         ItemDetail::ExternCrate { rename: Rename::Same }
     );
 
@@ -209,7 +219,7 @@ fn each_item_form_has_its_kind_name_and_ranges() {
     assert_eq!(uses[0].name, None);
     assert_eq!(uses[1].visibility, WrittenVis::Crate);
 
-    let (_, add) = named(&outline, text, "add");
+    let (_, add) = named(&outline, text, "add")?;
     assert_eq!(add.detail, ItemDetail::Fn { body_holds_items: false });
     assert_eq!(add.visibility, WrittenVis::Pub);
     assert_eq!(
@@ -224,22 +234,22 @@ fn each_item_form_has_its_kind_name_and_ranges() {
     );
     assert_eq!(add.text(text, outline.attrs(add)[2].range), "#[cfg(feature = \"fast\")]");
 
-    let (_, declares) = named(&outline, text, "declares");
+    let (_, declares) = named(&outline, text, "declares")?;
     assert_eq!(declares.detail, ItemDetail::Fn { body_holds_items: true });
     assert_eq!(declares.visibility, WrittenVis::Super);
     assert!(
         outline
             .items()
             .iter()
-            .all(|item| item.name.is_none_or(|name| item.text(text, name) != "Local"))
+            .all(|item| item.name.map_or(true, |name| item.text(text, name) != "Local"))
     );
 
-    let (_, plain) = named(&outline, text, "plain");
+    let (_, plain) = named(&outline, text, "plain")?;
     assert_eq!(plain.detail, ItemDetail::Fn { body_holds_items: false });
     assert_eq!(plain.visibility, WrittenVis::Private);
     assert_eq!(plain.range.of(text), "fn plain() -> u8 { 1 }");
 
-    let (point_at, point) = named(&outline, text, "Point");
+    let (point_at, point) = named(&outline, text, "Point")?;
     assert_eq!(point.detail, ItemDetail::Struct);
     assert_eq!(point.text(text, point.signature), "pub struct Point<T> where T: Clone");
     let fields: Vec<_> = outline.children(Some(point_at)).map(|(_, field)| field).collect();
@@ -258,7 +268,7 @@ fn each_item_form_has_its_kind_name_and_ranges() {
     );
     assert!(fields.iter().all(|field| field.parent == Some(point_at)));
 
-    let (pair_at, _) = named(&outline, text, "Pair");
+    let (pair_at, _) = named(&outline, text, "Pair")?;
     let fields: Vec<_> = outline.children(Some(pair_at)).map(|(_, field)| field).collect();
     let shapes: Vec<_> = fields
         .iter()
@@ -269,28 +279,28 @@ fn each_item_form_has_its_kind_name_and_ranges() {
         .collect();
     assert_eq!(shapes, [(None, "u8", WrittenVis::Pub, 0), (None, "u16", WrittenVis::Private, 1)]);
 
-    let (shape_at, shape) = named(&outline, text, "Shape");
+    let (shape_at, shape) = named(&outline, text, "Shape")?;
     assert_eq!(shape.detail, ItemDetail::Enum);
     assert_eq!(kinds(&outline, Some(shape_at)), ["variant", "variant", "variant"]);
-    let (circle_at, _) = named(&outline, text, "Circle");
+    let (circle_at, _) = named(&outline, text, "Circle")?;
     assert_eq!(kinds(&outline, Some(circle_at)), ["field"]);
-    let (square_at, _) = named(&outline, text, "Square");
+    let (square_at, _) = named(&outline, text, "Square")?;
     assert_eq!(kinds(&outline, Some(square_at)), ["field"]);
-    let (_, empty) = named(&outline, text, "Empty");
+    let (_, empty) = named(&outline, text, "Empty")?;
     let ItemDetail::Variant { discriminant } = empty.detail else { panic!("{:?}", empty.detail) };
     assert_eq!(text_of(text, empty, discriminant), "3");
 
-    let (bits_at, bits) = named(&outline, text, "Bits");
+    let (bits_at, bits) = named(&outline, text, "Bits")?;
     assert_eq!(bits.detail, ItemDetail::Union);
     assert_eq!(kinds(&outline, Some(bits_at)), ["field", "field"]);
 
-    let (area_at, area) = named(&outline, text, "Area");
+    let (area_at, area) = named(&outline, text, "Area")?;
     assert_eq!(area.detail, ItemDetail::Trait);
     assert_eq!(kinds(&outline, Some(area_at)), ["fn", "const", "type"]);
-    let (_, area_fn) = outline.children(Some(area_at)).next().expect("the trait has items");
+    let (_, area_fn) = outline.children(Some(area_at)).next().ok_or("trait has no items")?;
     assert_eq!(area_fn.body, None);
     assert_eq!(area_fn.text(text, area_fn.signature), "fn area(&self) -> f64");
-    assert_eq!(named(&outline, text, "Both").1.detail, ItemDetail::TraitAlias);
+    assert_eq!(named(&outline, text, "Both")?.1.detail, ItemDetail::TraitAlias);
 
     let impls: Vec<_> =
         outline.children(None).filter(|(_, item)| item.detail == ItemDetail::Impl).collect();
@@ -301,39 +311,39 @@ fn each_item_form_has_its_kind_name_and_ranges() {
         "impl<T: Clone> Area for Point<T> where T: Copy"
     );
     assert_eq!(kinds(&outline, Some(impl_at)), ["fn", "const", "type"]);
-    let (_, impl_fn) = outline.children(Some(impl_at)).next().expect("the impl has items");
+    let (_, impl_fn) = outline.children(Some(impl_at)).next().ok_or("impl has no items")?;
     assert_eq!(text_of(text, impl_fn, impl_fn.body), "{ 0.0 }");
     assert_eq!((impls[0].1.disambiguator, impls[1].1.disambiguator), (0, 0));
 
-    let (_, limit) = named(&outline, text, "LIMIT");
+    let (_, limit) = named(&outline, text, "LIMIT")?;
     assert_eq!(limit.detail, ItemDetail::Const { body_holds_items: false });
     assert_eq!(limit.text(text, limit.signature), "const LIMIT: usize");
     assert_eq!(text_of(text, limit, limit.body), "10");
-    let (_, count) = named(&outline, text, "COUNT");
+    let (_, count) = named(&outline, text, "COUNT")?;
     assert_eq!(count.detail, ItemDetail::Static { body_holds_items: false });
     assert_eq!(count.text(text, count.signature), "static mut COUNT: u32");
-    let (_, map) = named(&outline, text, "Map");
+    let (_, map) = named(&outline, text, "Map")?;
     assert_eq!(map.detail, ItemDetail::TypeAlias);
     assert_eq!(map.text(text, map.signature), "type Map<K> = HashMap<K, u32>");
     assert_eq!(map.body, None);
 
-    let (_, place) = named(&outline, text, "place");
+    let (_, place) = named(&outline, text, "place")?;
     let ItemDetail::Mod { inline: false, path: Some(path) } = place.detail else {
         panic!("{:?}", place.detail)
     };
     assert_eq!(place.text(text, path), "\"other/place.rs\"");
     assert_eq!(place.visibility, WrittenVis::Pub);
 
-    let (inner_at, inner) = named(&outline, text, "inner");
+    let (inner_at, inner) = named(&outline, text, "inner")?;
     assert_eq!(inner.detail, ItemDetail::Mod { inline: true, path: None });
     let inner_attrs: Vec<_> =
         outline.attrs(inner).iter().map(|attr| (attr.inner, attr.kind)).collect();
     assert_eq!(inner_attrs, [(true, AttrKind::Other)]);
     assert_eq!(kinds(&outline, Some(inner_at)), ["struct", "mod"]);
-    let (deeper_at, deeper) = named(&outline, text, "deeper");
+    let (deeper_at, deeper) = named(&outline, text, "deeper")?;
     assert_eq!(deeper.visibility, WrittenVis::SelfOnly);
     assert_eq!(deeper.parent, Some(inner_at));
-    let (leaf_at, leaf) = named(&outline, text, "leaf");
+    let (leaf_at, leaf) = named(&outline, text, "leaf")?;
     assert_eq!(leaf.parent, Some(deeper_at));
     assert_eq!(leaf.range.of(text), "fn leaf() {}");
     assert!(leaf_at.0 < inner.end.0, "a module's descendants come before its end");
@@ -341,26 +351,27 @@ fn each_item_form_has_its_kind_name_and_ranges() {
     let (block_at, block) = outline
         .children(None)
         .find(|(_, item)| matches!(item.detail, ItemDetail::ExternBlock { .. }))
-        .expect("the fixture has an extern block");
+        .ok_or("missing extern block")?;
     let ItemDetail::ExternBlock { abi } = block.detail else {
         unreachable!("found as an extern block")
     };
     assert_eq!(text_of(text, block, abi), "extern \"C\"");
     assert_eq!(kinds(&outline, Some(block_at)), ["fn", "static"]);
-    assert_eq!(named(&outline, text, "abs").1.body, None);
+    assert_eq!(named(&outline, text, "abs")?.1.body, None);
 
-    assert_eq!(named(&outline, text, "square").1.detail, ItemDetail::MacroRules { exported: true });
-    let (_, twice) = named(&outline, text, "twice");
+    assert_eq!(named(&outline, text, "square")?.1.detail, ItemDetail::MacroRules { exported: true });
+    let (_, twice) = named(&outline, text, "twice")?;
     assert_eq!(twice.detail, ItemDetail::MacroDef);
     assert_eq!(twice.text(text, twice.signature), "pub macro twice($e:expr)");
     assert_eq!(text_of(text, twice, twice.body), "{ $e + $e }");
 
-    let (_, call) = outline.children(None).last().expect("the fixture has items");
+    let (_, call) = outline.children(None).last().ok_or("fixture has no items")?;
     let ItemDetail::MacroCall { path, input } = call.detail else { panic!("{:?}", call.detail) };
     assert_eq!(text_of(text, call, path), "thread_local");
     assert_eq!(text_of(text, call, input), "{ static DEPTH: u32 = 0; }");
     assert_eq!(call.text(text, call.signature), "thread_local!");
     assert_eq!(call.name, None);
+    Ok(())
 }
 
 /// A second `impl S {}` after the first is told apart by its disambiguator, 1; the first keeps
@@ -400,21 +411,21 @@ const BROKEN: &str = "fn before() {}\nfn broken() { let x = ; }\nstruct Missing 
 /// A file with syntax errors still lists the items around them, the stray `;` as an error
 /// entry, and each error at a range of the file.
 #[test]
-fn a_syntax_error_in_one_item_leaves_the_others() {
+fn a_syntax_error_in_one_item_leaves_the_others() -> Result<(), String> {
     let text = BROKEN;
     let outline = parse(text);
     assert!(!outline.errors().is_empty(), "the fixture has syntax errors");
     for error in outline.errors() {
-        assert!(error.range.end as usize <= text.len(), "{error:?} is a range of the file");
+        assert!(error.range.end.widen_to::<usize>() <= text.len(), "{error:?} is a range of the file");
         assert!(!outline.message(error).is_empty());
     }
     for name in ["before", "broken", "after", "last"] {
         assert!(
-            matches!(named(&outline, text, name).1.detail, ItemDetail::Fn { .. }),
+            matches!(named(&outline, text, name)?.1.detail, ItemDetail::Fn { .. }),
             "`{name}` is listed"
         );
     }
-    let (missing_at, missing) = named(&outline, text, "Missing");
+    let (missing_at, missing) = named(&outline, text, "Missing")?;
     assert_eq!(missing.detail, ItemDetail::Struct);
     let fields: Vec<_> = outline
         .children(Some(missing_at))
@@ -425,23 +436,24 @@ fn a_syntax_error_in_one_item_leaves_the_others() {
         outline.items().iter().any(|item| item.detail == ItemDetail::Error),
         "the stray `;` is an entry"
     );
+    Ok(())
 }
 
 /// One item of a drawn file: a kind and one of three names, so names repeat.
 #[derive(Clone, Copy, Debug)]
 enum Snip {
-    Fn(u8),
-    Struct(u8),
-    Enum(u8),
-    Impl(u8),
-    Mod(u8),
-    Call(u8),
-    Use(u8),
-    Const(u8),
+    Fn(u64),
+    Struct(u64),
+    Enum(u64),
+    Impl(u64),
+    Mod(u64),
+    Call(u64),
+    Use(u64),
+    Const(u64),
 }
 
 fn snip(tape: &Tape) -> Snip {
-    let name = u8::try_from(tape.below(3, "name")).expect("a draw below 3 fits a u8");
+    let name = tape.below(3, "name");
     match tape.below(8, "kind") {
         0 => Snip::Fn(name),
         1 => Snip::Struct(name),
@@ -458,7 +470,7 @@ fn snip(tape: &Tape) -> Snip {
 const BODY: &str = "x";
 const EDITED_BODY: &str = "let y = x; y";
 
-fn render(snip: Snip, body: &str, out: &mut String) {
+fn render(snip: Snip, body: &str, out: &mut String) -> std::fmt::Result {
     match snip {
         Snip::Fn(n) => writeln!(
             out,
@@ -476,7 +488,6 @@ fn render(snip: Snip, body: &str, out: &mut String) {
         Snip::Use(n) => writeln!(out, "use std::collections::HashMap as H{n};"),
         Snip::Const(n) => writeln!(out, "const C{n}: u8 = {n};"),
     }
-    .expect("writing to a String does not fail");
 }
 
 /// A drawn file, and which of its snippets is a function (or a module holding one) to edit.
@@ -489,23 +500,26 @@ struct File {
 fn file(tape: &Tape) -> File {
     let mut snips = tape.vec(0..=8, "items", snip);
     let target = tape.index(snips.len() + 1, "target");
-    let name = u8::try_from(tape.below(3, "target name")).expect("a draw below 3 fits a u8");
+    let name = tape.below(3, "target name");
     snips.insert(target, if tape.coin("nested") { Snip::Mod(name) } else { Snip::Fn(name) });
     File { snips, target }
 }
 
 /// The file's text after `prefix`, the target's body edited or not, and where the target
 /// starts.
-fn text(file: &File, prefix: &str, edited: bool) -> (String, u32) {
+fn text(file: &File, prefix: &str, edited: bool) -> Result<(String, u32), Broke> {
     let mut out = String::from(prefix);
     let mut target_start = 0;
     for (at, &snip) in file.snips.iter().enumerate() {
         if at == file.target {
-            target_start = u32::try_from(out.len()).expect("a small file");
+            target_start = u32::try_from(out.len())
+                .map_err(|error| Broke::Harness(format!("target offset: {error}")))?;
         }
-        render(snip, if edited && at == file.target { EDITED_BODY } else { BODY }, &mut out);
+        let body = if edited && at == file.target { EDITED_BODY } else { BODY };
+        render(snip, body, &mut out)
+            .map_err(|error| Broke::Harness(format!("rendering {snip:?}: {error}")))?;
     }
-    (out, target_start)
+    Ok((out, target_start))
 }
 
 /// The invariant: an outline is a function of the text.
@@ -513,7 +527,7 @@ fn text(file: &File, prefix: &str, edited: bool) -> (String, u32) {
 fn an_outline_is_a_function_of_the_text() {
     assert_eq!(parse(FORMS), parse(FORMS));
     blaze_sim::check(Config::cases(200), |tape| {
-        let (text, _) = text(&file(tape), "", false);
+        let (text, _) = text(&file(tape), "", false)?;
         match parse(&text) == parse(&text) {
             true => Ok(()),
             false => Err(Broke::Oracle(format!("two outlines of one text differ:\n{text}"))),
@@ -536,8 +550,9 @@ fn record_answers_as_outline(text: &str) -> Result<(), Broke> {
         && view.items().map(|entry| entry.item).eq(made.items().iter().copied())
         && view.items().all(|entry| entry.name == text_of(text, &entry, entry.item.name))
         && view.items().all(|entry| view.attrs(&entry).eq(made.attrs(&entry).iter().copied()));
-    let parents =
-        (0..made.items().len()).map(|at| Some(ItemIndex(u32::try_from(at).expect("a small file"))));
+    let count = u32::try_from(made.items().len())
+        .map_err(|error| Broke::Harness(format!("outline item count: {error}")))?;
+    let parents = (0..count).map(|at| Some(ItemIndex(at)));
     let children = core::iter::once(None).chain(parents).all(|parent| {
         let (ours, theirs) = (view.children(parent), made.children(parent));
         ours.map(|(at, entry)| (at, entry.item)).eq(theirs.map(|(at, item)| (at, *item)))
@@ -556,20 +571,22 @@ fn record_answers_as_outline(text: &str) -> Result<(), Broke> {
 /// The refinement: an outline's record answers what the outline answers, on the fixture of
 /// every form, the file with syntax errors, and drawn files.
 #[test]
-fn the_record_answers_what_the_outline_answers() {
+fn the_record_answers_what_the_outline_answers() -> Result<(), Broke> {
     for text in [FORMS, BROKEN] {
-        record_answers_as_outline(text).expect("the record of a fixture answers as its outline");
+        record_answers_as_outline(text)?;
     }
     blaze_sim::check(Config::cases(200), |tape| {
-        record_answers_as_outline(&text(&file(tape), "", false).0)
+        let (text, _) = text(&file(tape), "", false)?;
+        record_answers_as_outline(&text)
     });
+    Ok(())
 }
 
 /// Each entry's flags are its own tokens', in a body the skeleton leaves unlexed too (`m`'s,
 /// whose bytes hold a `#` and `unsafe` but no call or item keyword), whichever way the file is
 /// outlined, and the record rolls them up.
 #[test]
-fn each_entry_has_the_flags_of_its_own_tokens() {
+fn each_entry_has_the_flags_of_its_own_tokens() -> Result<(), String> {
     const TEXT: &str = "#![no_std]
 mod a {
     pub unsafe fn f() {}
@@ -578,7 +595,7 @@ mod a {
 extern \"C\" { fn h(); }
 #[derive(Clone)] struct S { x: u8 }
 fn k() { unsafe { core::arch::asm!(\"nop\") } }
-fn m() { #[allow(unused)] let y = unsafe { 1 }; }
+fn m() { #[warn(unused)] let y = unsafe { 1 }; }
 fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
 ";
     use blaze_surface::ItemFlags as F;
@@ -601,7 +618,7 @@ fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
         };
         for (name, flags) in want {
             assert_eq!(
-                named(&made, TEXT, name).1.flags,
+                named(&made, TEXT, name)?.1.flags,
                 flags,
                 "{name}'s flags, outlined by {bodies:?}"
             );
@@ -619,13 +636,14 @@ fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
     let made = parse(TEXT);
     let bytes = made
         .to_file_items(TEXT, ContentId([7; 32]), blaze_own::testing::heap().alloc())
-        .expect("the outline's record");
+        .map_err(|e| format!("writing the outline record: {e:?}"))?;
     let buffer = AlignedIn::copy_from(&bytes, blaze_own::testing::heap().alloc());
-    let view = FileItemsView::read(&buffer).expect("a record just written");
-    let flagged: Vec<_> = view
-        .flagged()
-        .map(|(at, flags)| (view.item(at).expect("an entry").name.to_owned(), flags))
-        .collect();
+    let view = FileItemsView::read(&buffer).map_err(|e| format!("reading the outline record: {e:?}"))?;
+    let mut flagged = Vec::new();
+    for (at, flags) in view.flagged() {
+        let entry = view.item(at).ok_or_else(|| format!("missing flagged entry {}", at.0))?;
+        flagged.push((entry.name.to_owned(), flags));
+    }
     let want = want
         .iter()
         .filter(|(_, flags)| !flags.is_empty())
@@ -636,6 +654,7 @@ fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
     assert_eq!(blaze_surface::flags_of_files([&view]), made.flags());
     let clean = parse("fn f() { let x = \"unsafe\"; }");
     assert!(clean.flags().is_empty() && clean.items().iter().all(|item| item.flags.is_empty()));
+    Ok(())
 }
 
 /// Whether the outline that skips bodies equals the one that parses them, apart from the
@@ -699,38 +718,40 @@ fn skipping_equals_parsing(what: &str, text: &str) -> Result<(), String> {
 /// The refinement: skipping `fn` bodies changes no entry, attribute or hash, on the fixtures,
 /// drawn files, and every file of library/core.
 #[test]
-fn skipping_bodies_outlines_as_parsing_them() {
+fn skipping_bodies_outlines_as_parsing_them() -> Result<(), String> {
     for (what, text) in [("FORMS", FORMS), ("BROKEN", BROKEN)] {
-        skipping_equals_parsing(what, text).unwrap_or_else(|why| panic!("{why}"));
-        digests_are_the_definition(what, text).unwrap_or_else(|why| panic!("{why}"));
+        skipping_equals_parsing(what, text)?;
+        digests_are_the_definition(what, text)?;
     }
     blaze_sim::check(Config::cases(200), |tape| {
-        let (text, _) = text(&file(tape), "", false);
+        let (text, _) = text(&file(tape), "", false)?;
         skipping_equals_parsing("a drawn file", &text).map_err(Broke::Oracle)?;
         digests_are_the_definition("a drawn file", &text).map_err(Broke::Oracle)
     });
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("missing workspace root above blaze-zir")?;
     let root = workspace.join("library/core");
     let mut stack = vec![root.clone()];
     let mut files = 0usize;
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let entry = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
             let path = entry.path();
-            if entry.file_type().unwrap_or_else(|e| panic!("{}: {e}", path.display())).is_dir() {
+            if entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
                 let text = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                skipping_equals_parsing(&path.display().to_string(), &text)
-                    .unwrap_or_else(|why| panic!("{why}"));
-                digests_are_the_definition(&path.display().to_string(), &text)
-                    .unwrap_or_else(|why| panic!("{why}"));
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                skipping_equals_parsing(&path.display().to_string(), &text)?;
+                digests_are_the_definition(&path.display().to_string(), &text)?;
                 files += 1;
             }
         }
     }
     assert!(files > 250, "library/core under {} holds only {files} .rs files", root.display());
+    Ok(())
 }
 
 /// Whether the digests hashed side by side equal those hashed one by one (the whole outline,
@@ -751,47 +772,59 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
         return Err(format!("{what}: the digests side by side are not those one by one"));
     }
     let bytes = text.as_bytes();
-    let wide = |offset: u32| usize::try_from(offset).expect("a small file");
+    let wide = |offset: u32| {
+        usize::try_from(offset).map_err(|e| format!("{what}: offset {offset}: {e}"))
+    };
     // The text's tokens, lexed here.
     let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
     let items = side.items();
+    // A macro sees its entire subtree. In preorder, its exclusive end also
+    // covers every nested macro, so only the outermost end is needed.
+    let mut bytes_until = 0;
+    let mut by_bytes = Vec::with_capacity(items.len());
+    for (at, item) in items.iter().enumerate() {
+        if item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL) {
+            bytes_until = bytes_until.max(item.end.at());
+        }
+        by_bytes.push(at < bytes_until);
+    }
     let mut want = vec![(ContentId([0; 32]), ContentId([0; 32])); items.len()];
     for at in (0..items.len()).rev() {
         let item = &items[at];
         let (start, end) = (item.range.start, item.range.end);
-        // The crate docs' exception: an entry that calls a macro is fed by its bytes.
-        let by_bytes = item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL);
-        let run = |digest: &mut blaze_ids::Hasher, from: u32, to: u32| {
-            if by_bytes {
-                digest.update(&[0]).part(&bytes[wide(from)..wide(to)]);
+        let run = |digest: &mut blaze_ids::Hasher, from: u32, to: u32| -> Result<(), String> {
+            let (from, to) = (wide(from)?, wide(to)?);
+            if by_bytes[at] {
+                digest.update(&[0]).part(&bytes[from..to]);
             } else {
-                defined_tokens(digest, bytes, &lexed, wide(from), wide(to), wide(end));
+                defined_tokens(digest, bytes, &lexed, from, to, wide(end)?);
             }
+            Ok(())
         };
         let signature_end = start + item.signature.end;
         let mut digest = blaze_ids::Hasher::new(blaze_zir::file_items::SIGNATURE_DOMAIN);
-        // Edition 2024's byte.
-        digest.update(&[3]);
+        // Edition 2024's byte plus the verification gate bit.
+        digest.update(&[3 | (u8::from(side.verification().is_enabled()) << 2)]);
         let mut fed = start;
         let mut signature = None;
-        let index = ItemIndex(u32::try_from(at).expect("a small outline"));
+        let index = ItemIndex(u32::try_from(at).map_err(|e| format!("{what}: item {at}: {e}"))?);
         for (child, inner) in side.children(Some(index)) {
             if signature.is_none() && signature_end <= inner.range.start {
-                run(&mut digest, fed, signature_end);
+                run(&mut digest, fed, signature_end)?;
                 let cut = digest.finish();
                 signature = Some(cut);
                 digest = blaze_ids::Hasher::new(blaze_zir::file_items::ITEM_DOMAIN);
                 digest.id(&cut);
                 fed = signature_end;
             }
-            run(&mut digest, fed, inner.range.start);
+            run(&mut digest, fed, inner.range.start)?;
             digest.update(&[1]).id(&want[child.at()].0);
             fed = inner.range.end;
         }
         let signature = match signature {
             Some(signature) => signature,
             None => {
-                run(&mut digest, fed, signature_end);
+                run(&mut digest, fed, signature_end)?;
                 fed = signature_end;
                 let cut = digest.finish();
                 digest = blaze_ids::Hasher::new(blaze_zir::file_items::ITEM_DOMAIN);
@@ -799,7 +832,7 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
                 cut
             }
         };
-        run(&mut digest, fed, end);
+        run(&mut digest, fed, end)?;
         want[at] = (digest.finish(), signature);
     }
     for (at, (item, (hash, signature))) in items.iter().zip(&want).enumerate() {
@@ -840,7 +873,7 @@ fn defined_tokens(
     };
     let inside = |at: usize| token(at).filter(|&(_, start, end)| from <= start && end <= to);
     let leb = |digest: &mut blaze_ids::Hasher, value: usize| {
-        let (bytes, len) = blaze_leb128::encode_u64(value as u64);
+        let (bytes, len) = blaze_leb128::encode_u64(value.widen_to::<u64>());
         digest.update(&bytes[..len]);
     };
     let left = |kind: parser::SyntaxKind| {
@@ -876,7 +909,7 @@ fn defined_tokens(
                     && (left(next) || next == LIFETIME_IDENT)
             },
         );
-        digest.update(&((kind as u16) | (u16::from(joined) << 15)).to_le_bytes());
+        digest.update(&(u16::from(kind) | (u16::from(joined) << 15)).to_le_bytes());
         if !kind.is_punct() {
             leb(digest, end - start);
             digest.update(&bytes[start..end]);
@@ -899,7 +932,8 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
         }
         from = part.end;
     }
-    if usize::try_from(from).expect("a small file") != text.len() {
+    let end = usize::try_from(from).map_err(|e| format!("{what}: final offset {from}: {e}"))?;
+    if end != text.len() {
         return Err(format!("{what}: the parts end at {from}, the file at {}", text.len()));
     }
     let whole = OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_with(
@@ -931,7 +965,12 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
     let mut scratch = OutlineScratch::new_in(alloc);
     let alone: Vec<Outline<'static>> = parts
         .iter()
-        .map(|part| scratch.outline_item(&text[part.to_usize()], Edition::E2024, alloc))
+        .map(|part| with alloc = alloc {
+            scratch.outline_with_syntax(
+                &text[part.to_usize()], Edition::E2024, Bodies::Skipped,
+                whole.extensions(), whole.verification(),
+            )
+        })
         .collect();
     let put = with alloc = alloc {
         Assembled::new(parts.iter().zip(&alone).map(|(part, it)| (part.start, it))).to_outline()
@@ -948,43 +987,50 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
 /// The composition: a file outlined part by part equals the whole file's walk, on the
 /// fixtures, drawn files, and every file of library/.
 #[test]
-fn a_file_outlined_by_parts_equals_its_whole_walk() {
+fn a_file_outlined_by_parts_equals_its_whole_walk() -> Result<(), String> {
     for (what, text) in [("FORMS", FORMS), ("BROKEN", BROKEN)] {
-        parts_equal_whole(what, text).unwrap_or_else(|why| panic!("{why}"));
+        parts_equal_whole(what, text)?;
     }
     blaze_sim::check(Config::cases(200), |tape| {
-        let (text, _) = text(&file(tape), "", false);
+        let (text, _) = text(&file(tape), "", false)?;
         parts_equal_whole("a drawn file", &text).map(|_| ()).map_err(Broke::Oracle)
     });
-    library_parts_equal_whole(0);
+    library_parts_equal_whole(0)?;
+    Ok(())
 }
 
 #[test]
-fn library_parts_equal_whole_shard_one() {
-    library_parts_equal_whole(1);
+fn library_parts_equal_whole_shard_one() -> Result<(), String> {
+    library_parts_equal_whole(1)?;
+    Ok(())
 }
 
 #[test]
-fn library_parts_equal_whole_shard_two() {
-    library_parts_equal_whole(2);
+fn library_parts_equal_whole_shard_two() -> Result<(), String> {
+    library_parts_equal_whole(2)?;
+    Ok(())
 }
 
 #[test]
-fn library_parts_equal_whole_shard_three() {
-    library_parts_equal_whole(3);
+fn library_parts_equal_whole_shard_three() -> Result<(), String> {
+    library_parts_equal_whole(3)?;
+    Ok(())
 }
 
 /// Every library file is visited by one test. Each shard has its own test deadline.
-fn library_parts_equal_whole(shard: usize) {
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+fn library_parts_equal_whole(shard: usize) -> Result<(), String> {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("missing workspace root above blaze-zir")?;
     let root = workspace.join("library");
     let mut stack = vec![root.clone()];
     let mut paths = Vec::new();
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let entry = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
             let path = entry.path();
-            if entry.file_type().unwrap_or_else(|e| panic!("{}: {e}", path.display())).is_dir() {
+            if entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
                 paths.push(path);
@@ -1001,15 +1047,15 @@ fn library_parts_equal_whole(shard: usize) {
     let (mut files, mut parts) = (0usize, 0usize);
     for path in paths.into_iter().skip(shard).step_by(4) {
         let text =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        parts += parts_equal_whole(&path.display().to_string(), &text)
-            .unwrap_or_else(|why| panic!("{why}"));
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        parts += parts_equal_whole(&path.display().to_string(), &text)?;
         files += 1;
     }
     assert!(
         parts > 10 * files,
         "library/ shard {shard}'s {files} files split into only {parts} parts"
     );
+    Ok(())
 }
 
 /// The invariant: editing one function's body changes that entry's whole hash and no other
@@ -1018,8 +1064,8 @@ fn library_parts_equal_whole(shard: usize) {
 fn a_body_edit_changes_only_its_own_items_hashes() {
     blaze_sim::check(Config::cases(200), |tape| {
         let file = file(tape);
-        let (before_text, start) = text(&file, "", false);
-        let (after_text, _) = text(&file, "", true);
+        let (before_text, start) = text(&file, "", false)?;
+        let (after_text, _) = text(&file, "", true)?;
         let (before, after) = (parse(&before_text), parse(&after_text));
         if before.items().len() != after.items().len() {
             return Err(Broke::Oracle(format!(
@@ -1041,18 +1087,18 @@ fn a_body_edit_changes_only_its_own_items_hashes() {
                     )));
                 }
             },
-            _ => (top, Vec::new()),
+            Snip::Fn(_) | Snip::Struct(_) | Snip::Enum(_) | Snip::Impl(_) | Snip::Call(_)
+            | Snip::Use(_) | Snip::Const(_) => (top, Vec::new()),
         };
         for (at, (old, new)) in before.items().iter().zip(after.items()).enumerate() {
-            let at = ItemIndex(u32::try_from(at).expect("a small file"));
-            let whole_changes = at == edited || ancestors.contains(&at);
+            let whole_changes = at == edited.at() || ancestors.iter().any(|p| p.at() == at);
             if (old.hash != new.hash) != whole_changes
                 || old.signature_hash != new.signature_hash
                 || old.disambiguator != new.disambiguator
             {
                 return Err(Broke::Oracle(format!(
                     "editing the body of entry {} changed entry {}: {old:?} became {new:?}",
-                    edited.0, at.0
+                    edited.0, at
                 )));
             }
         }
@@ -1092,9 +1138,10 @@ const PREFIXES: [&str; 5] = ["\n", "\n\n\n", "// a comment\n", "/* a block comme
 /// each entry by the text's length and nothing else.
 fn insert_at_top_moves_only_places(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let file = file(tape);
-    let prefix = *tape.pick(&PREFIXES, "prefix").expect("the prefixes are not empty");
-    let (before_text, _) = text(&file, "", false);
-    let (after_text, _) = text(&file, prefix, false);
+    let prefix = *tape.pick(&PREFIXES, "prefix")
+        .ok_or_else(|| Broke::Harness("no prefixes to draw from".to_owned()))?;
+    let (before_text, _) = text(&file, "", false)?;
+    let (after_text, _) = text(&file, prefix, false)?;
     let (before, after) = (parse(&before_text), parse(&after_text));
     let (old, new) = (identities(&before, plant), identities(&after, plant));
     if old.len() != new.len() {
@@ -1106,7 +1153,8 @@ fn insert_at_top_moves_only_places(tape: &Tape, plant: Plant) -> Result<(), Brok
             old[at], new[at]
         )));
     }
-    let moved = u32::try_from(prefix.len()).expect("a short prefix");
+    let moved = u32::try_from(prefix.len())
+        .map_err(|error| Broke::Harness(format!("prefix length: {error}")))?;
     for (at, (old, new)) in before.items().iter().zip(after.items()).enumerate() {
         if (Item { range: old.range.shifted(moved), ..*old }) != *new {
             return Err(Broke::Oracle(format!(
@@ -1233,17 +1281,21 @@ fn a_type_edit_keeps_the_surface_and_a_name_edit_moves_it() {
 
 /// `text` lexed and written as a token record, every token made (an expansion's form, with no
 /// source): what `outline_token_record` reads.
-fn token_record_of<'a>(text: &str, arena: blaze_own::Arena<'a>) -> blaze_tokens::Tokens<'a> {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+fn token_record_of<'a>(
+    text: &str,
+    arena: blaze_own::Arena<'a>,
+) -> Result<blaze_tokens::Tokens<'a>, String> {
+    use blaze_own::cap::Vec;
 
     let alloc = arena.alloc();
-    let stream = blaze_expand::lex(text, Edition::E2024, alloc).expect("the fixture lexes");
+    let stream = blaze_expand::lex(text, Edition::E2024, alloc)
+        .map_err(|err| format!("lexing fixture: {err:?}"))?;
     let made = blaze_expand::TokenOrigin::Made(blaze_expand::Transparency::Transparent);
     with alloc = alloc {
-        let origins = LinearGuard::new(Vec::from_elem(made, stream.len()), |v: Vec<_>| v.drop_with(alloc));
+        let origins = guarded(Vec::from_elem(made, stream.len()), alloc);
         let record = blaze_expand::token_record(arena, &stream, &origins, &blaze_expand::OriginMaps::NONE)
-            .expect("a lexed fixture makes a token record");
-        blaze_tokens::Tokens::open(record).expect("the record opens")
+            .map_err(|err| format!("writing token record: {err:?}"))?;
+        blaze_tokens::Tokens::open(record).map_err(|err| format!("opening token record: {err:?}"))
     }
 }
 
@@ -1257,18 +1309,18 @@ fn text_shape(text: &str) -> (Shape, bool) {
     let name = |item: &Item| item.name.map(|it| item.text(text, it).to_owned());
     let named = items
         .iter()
-        .filter(|item| item.name.is_some())
-        .map(|item| (name(item).expect("named"), item.parent.and_then(|p| name(&items[p.at()]))))
+        .filter_map(|item| Some((name(item)?, item.parent.and_then(|p| name(&items[p.at()])))))
         .collect();
     let nesting = items.iter().map(|item| (item.parent.map(|p| p.0), item.end.0)).collect();
     ((named, nesting), outline.errors().is_empty())
 }
 
-fn token_shape(text: &str) -> Shape {
+fn token_shape(text: &str) -> Result<Shape, String> {
     let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
-    let tokens = token_record_of(text, arena.arena());
+    let tokens = token_record_of(text, arena.arena())?;
     let outline = with alloc = arena.arena().alloc() {
-        blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
+        blaze_zir::file_items::outline_token_record(tokens, blaze_zir::detect_verification_enabled(text))
+            .map_err(|err| format!("outlining token record: {err:?}"))?
     };
     let entries = outline.entries();
     let name =
@@ -1277,11 +1329,18 @@ fn token_shape(text: &str) -> Shape {
         .iter()
         .filter(|entry| entry.name.is_some())
         .map(|entry| {
-            (name(entry).expect("named"), entry.parent.and_then(|p| name(&entries[p as usize])))
+            let own = name(entry).ok_or("named token entry has no readable name")?;
+            let parent = if let Some(index) = entry.parent {
+                let at = usize::try_from(index).map_err(|err| format!("parent index: {err}"))?;
+                name(entries.get(at).ok_or("parent index outside token outline")?)
+            } else {
+                None
+            };
+            Ok((own, parent))
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     let nesting = entries.iter().map(|entry| (entry.parent, entry.end)).collect();
-    (named, nesting)
+    Ok((named, nesting))
 }
 
 /// For every fixture of these tests, the outline of its token record names the same items
@@ -1292,17 +1351,17 @@ fn token_shape(text: &str) -> Shape {
 /// item inside a body, or lost a list's nesting fails. Prints "token outline: N fixtures, M
 /// named entries as the text outline's".
 #[test]
-fn a_token_outline_names_the_items_of_the_text_outline() {
+fn a_token_outline_names_the_items_of_the_text_outline() -> Result<(), String> {
     let fixtures = [
         FORMS,
         BROKEN,
-        "fn k() { unsafe { core::arch::asm!(\"nop\") } }\nfn m() { #[allow(unused)] let y = unsafe { 1 }; }\nfn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }\n",
+        "fn k() { unsafe { core::arch::asm!(\"nop\") } }\nfn m() { #[warn(unused)] let y = unsafe { 1 }; }\nfn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }\n",
         "mod a { /// one\n pub struct S { pub x: u8, y: (u16, u32) } enum E { A(u8), B { c: u8 } } }\nimpl a::S { fn new() -> Self { loop {} } }\ntrait T { type U; const C: u8; fn f(&self); }\nextern \"C\" { fn g(); static H: u8; }\nmacro_rules! m { () => {} }\nm!();\n",
     ];
     let mut named = 0;
     for text in fixtures {
         let ((text_named, text_nesting), parses) = text_shape(text);
-        let (token_named, token_nesting) = token_shape(text);
+        let (token_named, token_nesting) = token_shape(text)?;
         assert_eq!(token_named, text_named, "the named entries of:\n{text}");
         if parses {
             assert_eq!(token_nesting, text_nesting, "the nesting of:\n{text}");
@@ -1313,16 +1372,18 @@ fn a_token_outline_names_the_items_of_the_text_outline() {
         "token outline: {} fixtures, {named} named entries as the text outline's",
         fixtures.len()
     );
+    Ok(())
 }
 
 /// Each entry's token digest in order.
-fn token_digests(text: &str) -> Vec<ContentId> {
+fn token_digests(text: &str) -> Result<Vec<ContentId>, String> {
     let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
-    let tokens = token_record_of(text, arena.arena());
+    let tokens = token_record_of(text, arena.arena())?;
     let outline = with alloc = arena.arena().alloc() {
-        blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
+        blaze_zir::file_items::outline_token_record(tokens, blaze_zir::detect_verification_enabled(text))
+            .map_err(|err| format!("outlining token record: {err:?}"))?
     };
-    outline.entries().iter().map(|entry| entry.digest).collect()
+    Ok(outline.entries().iter().map(|entry| entry.digest).collect())
 }
 
 /// An entry's token digest is of its tokens: spaces and comments of the text they came from
@@ -1330,18 +1391,19 @@ fn token_digests(text: &str) -> Vec<ContentId> {
 /// ancestors') and no other's, even when the change moves the other entry's tokens. Prints
 /// "token digests: spaces and comments kept 4 digests, an edit to `f` moved 1 of 2".
 #[test]
-fn a_token_digest_is_of_its_entrys_tokens_alone() {
+fn a_token_digest_is_of_its_entrys_tokens_alone() -> Result<(), String> {
     let tight = "fn f() { a + b } // c\nstruct S { x: u8, y: Vec<u8> }\n";
     let loose = "fn  f( ) {\n    a+b\n}\n/* other */ struct S{x:u8,y:Vec< u8 > }";
-    let (a, b) = (token_digests(tight), token_digests(loose));
+    let (a, b) = (token_digests(tight)?, token_digests(loose)?);
     assert_eq!(a.len(), 4, "f, S and its two fields");
     assert_eq!(a, b, "spaces and comments moved a digest");
-    let before = token_digests("fn f() { 1 }\nfn g() { 2 }\n");
-    let after = token_digests("fn f() { 1 + 1 }\nfn g() { 2 }\n");
+    let before = token_digests("fn f() { 1 }\nfn g() { 2 }\n")?;
+    let after = token_digests("fn f() { 1 + 1 }\nfn g() { 2 }\n")?;
     assert_ne!(before[0], after[0], "an edit to `f` left its digest");
     assert_eq!(before[1], after[1], "an edit to `f` moved `g`'s digest");
     println!(
         "token digests: spaces and comments kept {} digests, an edit to `f` moved 1 of 2",
         a.len()
     );
+    Ok(())
 }

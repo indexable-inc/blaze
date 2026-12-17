@@ -2,112 +2,128 @@
 //! names their keys, arrays to lists, strings to text, integers and floats as they are, booleans,
 //! and a datetime to its RFC 3339 text (TOML's datetimes have no `Value` variant of their own;
 //! [`Item::as_datetime`] keeps the typed form for a caller that needs it).
-//!
-//! The lowering walks the node columns (first child, next sibling, parent) into a [`Build`],
-//! so no depth recurses.
 
 use core::alloc::Allocator;
 
-use blaze_data::{Build, Int, Map, Value};
-use blaze_own::String;
+use blaze_data::{ArrayBuilder, Build, Int, Map, Value};
+use blaze_own::{Erased, String, cap};
 
-use crate::doc::{Document, Item, Kind, NONE, widen};
+use crate::doc::{Document, Item, Kind};
 
 impl Document<'_, '_> {
     /// The whole document as a map in `alloc`.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        self.root().to_value_in(alloc)
+        Value::Map(self.to_map_in(alloc))
     }
 
     /// The whole document as a map in `alloc`, unwrapped: the root is always a table.
     pub fn to_map_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
-        match self.to_value_in(alloc).into_map() {
-            Some(map) => map,
-            None => unreachable!("a document's root is a table"),
+        let root = self.root();
+        let mut map = root.table_in(alloc.clone());
+        for child in root.children() {
+            put(&mut map, child.key(), child.to_value_in(alloc.clone()), &alloc);
         }
+        map
+    }
+}
+
+enum Container<B: Allocator + Clone> {
+    Table(Map<B>),
+    Array(ArrayBuilder<B>),
+}
+
+fn put<B: Allocator + Clone>(map: &mut Map<B>, key: &str, value: Value<B>, alloc: &B) {
+    if let Some(slot) = map.get_mut(key) {
+        *slot = value;
+    } else {
+        drop(map.insert(String::from_str_in(key, alloc.clone()), value));
     }
 }
 
 impl Item<'_, '_, '_> {
+    // Build wide indexes once, avoiding quadratic shifts for descending keys. Only keys
+    // are staged, so if scratch allocation fails ordinary insertion can still fill every
+    // entry in order, with the same infallible allocation policy as the other containers.
+    fn table_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
+        const SMALL: usize = 32;
+        if self.len() <= SMALL {
+            return Map::with_capacity_in(self.len().min(SMALL), alloc);
+        }
+        let mut build = Build::new_in(alloc.clone(), alloc.clone());
+        build.start_map(SMALL);
+        for child in self.children() {
+            if build.alloc_failed() {
+                break;
+            }
+            build.key_last_wins(String::from_str_in(child.key(), alloc.clone()));
+            build.value(Value::Null);
+        }
+        build.end();
+        build.finish().and_then(Value::into_map).unwrap_or_else(|| Map::new_in(alloc))
+    }
+
     /// This node and all under it as a value in `alloc`; the walk's stack is in `alloc` too.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let nodes = &self.doc.nodes;
-        let mut build = Build::new_in(alloc.clone(), alloc.clone());
-        let mut at = self.id;
-        loop {
-            let item = Item { doc: self.doc, id: at };
-            if at != self.id && nodes.kinds()[widen(nodes.parents()[widen(at)])] == Kind::Table {
-                // The reader refused every duplicate, so no key here is twice.
-                if build.key(String::from_str_in(item.key(), alloc.clone())).is_err() {
-                    unreachable!("the reader refused a key twice in one table");
-                }
-            }
-            let opened = match item.kind() {
-                Kind::Table => {
-                    build.start_map(0);
-                    true
-                }
-                Kind::Array => {
-                    build.start_list(0);
-                    true
-                }
-                _ => {
-                    build.value(leaf(item, alloc.clone()));
-                    false
-                }
-            };
-            if opened {
-                let first = nodes.first_children()[widen(at)];
-                if first != NONE {
-                    at = first;
-                    continue;
-                }
-                build.end();
-            }
-            // Climb to the next sibling, closing each container whose last child this was.
+        let owner = alloc;
+        let erased = Erased::new(&owner);
+        with alloc = erased.handle() {
+            let mut stack = cap::Vec::new();
+            let mut item = *self;
             loop {
-                if at == self.id {
-                    return match build.finish() {
-                        Some(value) => value,
-                        None => unreachable!("the walk closed every container it opened"),
+                let mut value = match item.kind() {
+                    Kind::Table | Kind::Array => {
+                        let container = if item.is_table() {
+                            Container::Table(item.table_in(owner.clone()))
+                        } else {
+                            Container::Array(ArrayBuilder::with_capacity(item.len().min(32), owner.clone()))
+                        };
+                        let mut children = item.children();
+                        if let Some(first) = children.next() {
+                            stack.push((item, children, container));
+                            item = first;
+                            continue;
+                        }
+                        match container {
+                            Container::Table(map) => Value::Map(map),
+                            Container::Array(list) => list.build(),
+                        }
+                    }
+                    Kind::String => Value::Text(String::from_str_in(item.string_payload(), owner.clone())),
+                    Kind::Integer => Value::Int(Int::from_i64(item.integer_payload())),
+                    Kind::Float => Value::Float(f64::from_bits(item.payload())),
+                    Kind::Bool => Value::Bool(item.payload() != 0),
+                    Kind::Datetime => {
+                        let mut text = String::new_in(owner.clone());
+                        if let Some(dt) = item.as_datetime() {
+                            blaze_own::text::format_into(&mut text, core::format_args!("{dt}"));
+                        } else if let Some(raw) = item.doc.text().get(item.span()) {
+                            text.push_str(raw);
+                        }
+                        Value::Text(text)
+                    }
+                };
+                loop {
+                    let Some((parent, mut children, mut container)) = stack.pop() else {
+                        return value;
+                    };
+                    match &mut container {
+                        Container::Table(map) => put(map, item.key(), value, &owner),
+                        Container::Array(list) => {
+                            list.push_value(value);
+                        }
+                    }
+                    if let Some(next) = children.next() {
+                        stack.push((parent, children, container));
+                        item = next;
+                        break;
+                    }
+                    item = parent;
+                    value = match container {
+                        Container::Table(map) => Value::Map(map),
+                        Container::Array(list) => list.build(),
                     };
                 }
-                let next = nodes.next_siblings()[widen(at)];
-                if next != NONE {
-                    at = next;
-                    break;
-                }
-                at = nodes.parents()[widen(at)];
-                build.end();
             }
         }
-    }
-}
-
-/// A node that is no table or array as a value in `alloc`.
-fn leaf<B: Allocator + Clone>(item: Item<'_, '_, '_>, alloc: B) -> Value<B> {
-    match item.kind() {
-        Kind::String => match item.as_str() {
-            Some(text) => Value::Text(String::from_str_in(text, alloc)),
-            None => unreachable!("a string node has text"),
-        },
-        Kind::Integer => match item.as_integer() {
-            Some(n) => Value::Int(Int::from_i64(n)),
-            None => unreachable!("an integer node has a value"),
-        },
-        Kind::Float => match item.as_float() {
-            Some(x) => Value::Float(x),
-            None => unreachable!("a float node has a value"),
-        },
-        Kind::Bool => Value::Bool(item.as_bool() == Some(true)),
-        Kind::Datetime => match item.as_datetime() {
-            Some(dt) => {
-                let mut text = String::new_in(alloc);
-                blaze_own::format_into!(&mut text, "{dt}");
-                Value::Text(text)
-            }
-            None => unreachable!("a datetime node has a datetime"),
-        },
-        Kind::Table | Kind::Array => unreachable!("`leaf` of a container"),
     }
 }

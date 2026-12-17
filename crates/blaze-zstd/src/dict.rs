@@ -4,11 +4,11 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, Vec, lz77_preload_default, lz77_preload_fast,
+    Erased, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, LinearGuard, cap::Vec, lz77_preload_default,
+    lz77_preload_fast, replace_linear,
 };
 
 use crate::ZstdError;
-use blaze_own::xxhash::xxh64;
 
 /// Maximum raw-content dictionary size (128 KiB, well within both fast 512 KiB and default 2 MiB
 /// LZ77 windows).
@@ -21,10 +21,23 @@ pub const MAX_DICT_BYTES: usize = 128 * 1024;
 /// calls: each frame copies the pre-hashed LZ77 table in one `memcpy` and matches directly into
 /// the dictionary prefix.
 pub struct ZstdDict<A: Allocator + Copy> {
-    bytes: Vec<u8, A>,
-    hash: u64,
-    fast_table: Vec<u32, A>,
-    default_table: Vec<u64, A>,
+    alloc: A,
+    bytes: Vec<u8>,
+    fast_table: Vec<u32>,
+    default_table: Vec<u64>,
+}
+
+impl<A: Allocator + Copy> Drop for ZstdDict<A> {
+    fn drop(&mut self) {
+        let alloc = &self.alloc;
+        let _default = LinearGuard::new(replace_linear(&mut self.default_table, Vec::new()), |v| {
+            v.drop_with_fn(alloc, drop)
+        });
+        let _fast = LinearGuard::new(replace_linear(&mut self.fast_table, Vec::new()), |v| {
+            v.drop_with_fn(alloc, drop)
+        });
+        replace_linear(&mut self.bytes, Vec::new()).drop_with_fn(alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy> ZstdDict<A> {
@@ -33,59 +46,32 @@ impl<A: Allocator + Copy> ZstdDict<A> {
     /// If `dict_bytes` exceeds [`MAX_DICT_BYTES`], only its trailing [`MAX_DICT_BYTES`] are kept
     /// (the closest prefix to the start of compressed frames).
     pub fn try_new_in(dict_bytes: &[u8], alloc: A) -> Result<Self, ZstdError> {
-        let slice = if dict_bytes.len() > MAX_DICT_BYTES {
-            dict_bytes
-                .get(dict_bytes.len() - MAX_DICT_BYTES..)
-                .unwrap_or(&[])
-        } else {
-            dict_bytes
+        let slice = dict_bytes
+            .get(dict_bytes.len().saturating_sub(MAX_DICT_BYTES)..)
+            .ok_or(ZstdError::CorruptSequences)?;
+        let mut dict = Self {
+            alloc,
+            bytes: Vec::new(),
+            fast_table: Vec::new(),
+            default_table: Vec::new(),
         };
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            dict.bytes.try_reserve_exact(slice.len())?;
+            dict.bytes.try_extend_from_slice(slice)?;
+            dict.fast_table.try_resize(LZ77_FAST_HASH_SIZE, 0)?;
+            dict.default_table.try_resize(LZ77_DEF_BUCKETS, 0)?;
+        }
+        let Ok(fast) = dict.fast_table.as_mut_slice().try_into() else {
+            return Err(ZstdError::CorruptSequences);
+        };
+        lz77_preload_fast(slice, fast);
+        let Ok(default) = dict.default_table.as_mut_slice().try_into() else {
+            return Err(ZstdError::CorruptSequences);
+        };
+        lz77_preload_default(slice, default);
 
-        let mut bytes = Vec::try_with_capacity_in(slice.len(), alloc)?;
-        bytes.try_extend_from_slice(slice)?;
-
-        let mut fast_table = Vec::try_with_capacity_in(LZ77_FAST_HASH_SIZE, alloc)?;
-        let z32 = [0u32; 256];
-        let mut rem = LZ77_FAST_HASH_SIZE;
-        while rem >= z32.len() {
-            fast_table.try_extend_from_slice(&z32)?;
-            rem -= z32.len();
-        }
-        if rem > 0
-            && let Some(tail) = z32.get(..rem)
-        {
-            fast_table.try_extend_from_slice(tail)?;
-        }
-        if let Some(arr) = fast_table
-            .as_mut_slice()
-            .get_mut(..LZ77_FAST_HASH_SIZE)
-            .and_then(|s| <&mut [u32; LZ77_FAST_HASH_SIZE]>::try_from(s).ok())
-        {
-            lz77_preload_fast(slice, arr);
-        }
-
-        let mut default_table = Vec::try_with_capacity_in(LZ77_DEF_BUCKETS, alloc)?;
-        let z64 = [0u64; 128];
-        let mut rem = LZ77_DEF_BUCKETS;
-        while rem >= z64.len() {
-            default_table.try_extend_from_slice(&z64)?;
-            rem -= z64.len();
-        }
-        if rem > 0
-            && let Some(tail) = z64.get(..rem)
-        {
-            default_table.try_extend_from_slice(tail)?;
-        }
-        if let Some(arr) = default_table
-            .as_mut_slice()
-            .get_mut(..LZ77_DEF_BUCKETS)
-            .and_then(|s| <&mut [u64; LZ77_DEF_BUCKETS]>::try_from(s).ok())
-        {
-            lz77_preload_default(slice, arr);
-        }
-
-        let hash = xxh64(slice, 0);
-        Ok(Self { bytes, hash, fast_table, default_table })
+        Ok(dict)
     }
 
     /// Raw dictionary bytes (at most [`MAX_DICT_BYTES`]).
@@ -95,17 +81,10 @@ impl<A: Allocator + Copy> ZstdDict<A> {
     }
 
     #[inline]
-    pub(crate) fn hash(&self) -> u64 {
-        self.hash
-    }
-
-    #[inline]
-    pub(crate) fn fast_table(&self) -> &[u32] {
-        self.fast_table.as_slice()
-    }
-
-    #[inline]
-    pub(crate) fn default_table(&self) -> &[u64] {
-        self.default_table.as_slice()
+    pub(crate) fn history(&self) -> Option<(&[u8], &[u32], &[u64])> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        Some((self.bytes(), self.fast_table.as_slice(), self.default_table.as_slice()))
     }
 }

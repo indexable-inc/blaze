@@ -103,14 +103,14 @@ fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
     let beneath = tape.one_in(2, "beneath src");
     let pick = |label: &'static str| {
-        let folder = tape.int_in(0..=FOLDERS.len() as u64 - 1, label) as usize;
-        (folder, tape.int_in(0..=LEAVES.len() as u64 - 1, "leaf") as usize)
+        let folder = tape.int_in(0..=FOLDERS.len() - 1, label);
+        (folder, tape.int_in(0..=LEAVES.len() - 1, "leaf"))
     };
     let files = (0..tape.int_in(0..=20u64, "files")).map(|_| pick("a file's folder")).collect();
     let asked = (0..tape.int_in(1..=24u64, "asked")).map(|_| pick("an asked path's folder")).collect();
     let folders_asked =
-        (0..tape.int_in(0..=3u64, "folders asked")).map(|_| tape.int_in(1..=FOLDERS.len() as u64 - 1, "a folder asked") as usize).collect();
-    let vanish = tape.one_in(3, "a folder vanishes").then(|| tape.int_in(1..=FOLDERS.len() as u64 - 1, "the vanishing folder") as usize);
+        (0..tape.int_in(0..=3u64, "folders asked")).map(|_| tape.int_in(1..=FOLDERS.len() - 1, "a folder asked")).collect();
+    let vanish = tape.one_in(3, "a folder vanishes").then(|| tape.int_in(1..=FOLDERS.len() - 1, "the vanishing folder"));
     Plan { seed, beneath, files, asked, folders_asked, vanish }
 }
 

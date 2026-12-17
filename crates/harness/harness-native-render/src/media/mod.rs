@@ -131,15 +131,15 @@ pub struct Media {
 }
 
 impl Media {
-    #[must_use]
-    pub fn new(dev: &Dev) -> Self {
-        Self {
-            shaders: shader::Shaders::new(dev),
+    /// Returns the missing Metal resource if the shader pass cannot be initialized.
+    pub fn new(dev: &Dev) -> Result<Self, crate::gpu::ShaderError> {
+        Ok(Self {
+            shaders: shader::Shaders::new(dev)?,
             videos: video::Videos::new(dev),
             browsers: browser::Browsers::new(dev),
             serial: 0,
             done: Arc::default(),
-        }
+        })
     }
 
     /// Called by Renderer::render with draw.media before encoding: build pipelines, take in finished renders, step players
@@ -170,7 +170,7 @@ impl Media {
             .flat_map(|s| s.textures.iter())
             .filter_map(|i| match i {
                 Input::Surface(k) => Some(*k),
-                _ => None,
+                Input::Photo(_) | Input::None => None,
             })
             .collect();
         self.videos.prepare(&videos, &sampled, now, done);
@@ -208,6 +208,11 @@ impl Media {
         self.browsers.forget(view);
     }
 
+    /// The browser link ended. Drop its latch sink and every ring, including unlisted views with pending frames.
+    pub fn browser_reset(&mut self) {
+        self.browsers.reset();
+    }
+
     /// Where Media reports each browser view's latch (the app sends `AppUp::Latched`).
     pub fn set_browser_latch(&mut self, sink: browser::LatchSink) {
         self.browsers.set_latch(sink);
@@ -228,7 +233,7 @@ impl Media {
             .front(key, self.serial)
             .or_else(|| self.videos.front(key, self.serial))
             .or_else(|| self.browsers.front(key, self.serial))?;
-        Some((t, [t.width() as u32, t.height() as u32]))
+        Some((t, [u32::try_from(t.width()).ok()?, u32::try_from(t.height()).ok()?]))
     }
 
     /// How what [`Media::texture`] gives for `key` encodes light, as `SurfaceInst::hdr`: an HDR video frame's PQ or HLG
@@ -292,6 +297,11 @@ impl Media {
             }
             std::thread::sleep(SETTLE_STEP);
         }
+    }
+
+    /// Keep sampled CoreVideo mappings alive even if a player disappears before GPU completion.
+    pub(crate) fn retain_video_frames(&self, cmd: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>) {
+        self.videos.retain_samples(cmd, self.serial);
     }
 
     /// Where the renderer reports finished frames, and this frame's serial (crate::gpu's completion handler stores it).

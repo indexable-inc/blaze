@@ -163,8 +163,9 @@ fn round_point_value(x: f64) -> f64 {
     }
 }
 
-fn copysign_one(v: f64) -> f64 {
-    1.0f64.copysign(v)
+/// Keep direction separate so the destination calculation can fuse the origin addition.
+fn free_displacement(v: f64, k: f64) -> (f64, f64) {
+    (1.0f64.copysign(v), k * pow(v.abs() / (4.0 * k), DISPLACEMENT_EXPONENT))
 }
 
 /// `_NSElasticDeltaForTimeDelta2(pos, vel, t, stiffness)` at 0x187235134:
@@ -321,7 +322,6 @@ impl CatesMomentum {
     /// `initWithInitialOrigin:initialVelocity:documentFrame:constrainedClippingOrigin:clippingSize:tolerance:decelerationRate:shouldRoundCalculations:`
     /// (0x1870cb844): stores the ivars, then `[self calculateDestination]`.
     /// `deceleration_rate <= 0` selects `MOMENTUM_CONSTANT`.
-    #[allow(clippy::too_many_arguments)] // mirrors the AppKit designated initializer
     pub fn with_options(
         initial_origin: Point,
         velocity: Point,
@@ -538,11 +538,10 @@ impl CatesMomentum {
         let k4 = k * 4.0;
         self.duration_until_rubberband = -1.0;
         let v = self.initial_velocity;
-        let (sx, sy) = (copysign_one(v.x), copysign_one(v.y));
-        let dx = mul_add(sx, k * pow(v.x.abs() / k4, DISPLACEMENT_EXPONENT), self.initial_origin.x);
-        self.destination_ignoring_rubberbanding.x = self.round_if(dx);
-        let dy = mul_add(sy, k * pow(v.y.abs() / k4, DISPLACEMENT_EXPONENT), self.initial_origin.y);
-        self.destination_ignoring_rubberbanding.y = self.round_if(dy);
+        let (sx, dx) = free_displacement(v.x, k);
+        let (sy, dy) = free_displacement(v.y, k);
+        self.destination_ignoring_rubberbanding.x = self.round_if(mul_add(sx, dx, self.initial_origin.x));
+        self.destination_ignoring_rubberbanding.y = self.round_if(mul_add(sy, dy, self.initial_origin.y));
         self.calculate_cached_properties();
 
         let expanded = expanded_document_frame(
@@ -629,17 +628,12 @@ impl CatesMomentum {
         self.duration_until_rubberband = -1.0;
         self.destination_ignoring_rubberbanding = self.destination_origin;
         let v = self.initial_velocity;
-        let (sx, sy) = (copysign_one(v.x), copysign_one(v.y));
-        let mut dx0 = sx * (k * pow(v.x.abs() / k4, DISPLACEMENT_EXPONENT));
-        let mut dy0 = sy * (k * pow(v.y.abs() / k4, DISPLACEMENT_EXPONENT));
-        let mut ddx = self.destination_origin.x - self.initial_origin.x;
-        let mut ddy = self.destination_origin.y - self.initial_origin.y;
-        if self.should_round {
-            dx0 = round_point_value(dx0);
-            dy0 = round_point_value(dy0);
-            ddx = round_point_value(ddx);
-            ddy = round_point_value(ddy);
-        }
+        let (sx, dx) = free_displacement(v.x, k);
+        let (sy, dy) = free_displacement(v.y, k);
+        let dx0 = self.round_if(sx * dx);
+        let dy0 = self.round_if(sy * dy);
+        let ddx = self.round_if(self.destination_origin.x - self.initial_origin.x);
+        let ddy = self.round_if(self.destination_origin.y - self.initial_origin.y);
         let reach = sqrt(mul_add(dx0, dx0, dy0 * dy0));
         let needed = sqrt(mul_add(ddx, ddx, ddy * ddy));
         let total_cubed = pow(self.duration_until_stop_ignoring_rubberbanding, 3.0);

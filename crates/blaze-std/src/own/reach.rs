@@ -140,7 +140,7 @@ impl Reason {
         if self.len == NONE {
             return;
         }
-        if self.len + text.len() + 3 > TEXT {
+        if text.len() > TEXT - 3 - self.len {
             let mut dots = 0;
             while dots < 3 {
                 self.bytes[self.len + dots] = b'.';
@@ -444,10 +444,11 @@ fn visit(walk: &mut Walk, at: usize, start: TypeId, ask: &Ask) -> Option<Reason>
                 None
             }
             Shape::Borrow => {
-                if borrowed
-                    && let Some(inner) = raw::inner(ty) {
+                if borrowed {
+                    if let Some(inner) = raw::inner(ty) {
                         walk.add(inner, cell, at, Step::Inside);
                     }
+                }
                 None
             }
             Shape::Pointer | Shape::Dyn | Shape::Unseen => {
@@ -467,10 +468,11 @@ fn visit(walk: &mut Walk, at: usize, start: TypeId, ask: &Ask) -> Option<Reason>
                     // Its trait answers for whatever is inside, and nothing can put a pointer
                     // back into it later: it is outside every cell. Not asked of the type the
                     // walk started at, which is the type being decided.
-                    if let Some(vouch) = ask.vouch
-                        && raw::implements(ty, vouch) {
+                    if let Some(vouch) = ask.vouch {
+                        if raw::implements(ty, vouch) {
                             return None;
                         }
+                    }
                 }
                 if !ask.unseen_refuses {
                     return None;

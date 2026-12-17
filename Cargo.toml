@@ -87,6 +87,10 @@ std-allow-rust = [
     "blaze-cas",
     "blaze-check",
     "blaze-cli",
+    "blaze-cli-cmd",
+    "blaze-cli-core",
+    "blaze-cli-source",
+    "blaze-cli-store-ops",
     "blaze-consteval",
     "blaze-core",
     "blaze-data",
@@ -105,7 +109,6 @@ std-allow-rust = [
     "blaze-launch-rt",
     "blaze-launcher",
     "blaze-lir",
-    "blaze-machine",
     "blaze-manifest",
     "blaze-mem",
     "blaze-new",
@@ -126,15 +129,22 @@ std-allow-rust = [
     "blaze-surface",
     "blaze-tool-codemod",
     "blaze-tool-deploy",
+    "blaze-tool-env",
+    "blaze-tool-inspect",
     "blaze-tool-mcp",
+    "blaze-tool-prof",
     "blaze-tool-prove",
+    "blaze-tool-query",
     "blaze-tool-repl",
+    "blaze-tool-replay",
+    "blaze-tool-shell",
+    "blaze-tool-size",
+    "blaze-tool-top",
     "blaze-trace",
     "blaze-typeck",
     "blaze-url",
     "blaze-world",
     "parser",
-    "paths",
     "scripts",
     "scripts-release",
     "test-utils",
@@ -181,6 +191,7 @@ memchr.opt-level = 3
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
 # them. `cargo check` does no codegen, so only a test build of an edited one of these pays for it.
 blaze-scope.opt-level = 3
+blaze-lib-features.opt-level = 3
 blaze-expand.opt-level = 3
 blaze-zir.opt-level = 3
 blaze-surface.opt-level = 3
@@ -197,13 +208,21 @@ blaze-ids.opt-level = 2
 blaze-ty.opt-level = 2
 blaze-solve.opt-level = 2
 blaze-typeck.opt-level = 2
+blaze-air.opt-level = 2
+blaze-regex-dfa.opt-level = 2
 blaze-impls.opt-level = 2
 blaze-flow.opt-level = 2
 blaze-borrow.opt-level = 2
 blaze-consteval.opt-level = 2
 blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
+blaze-portable-pgo.opt-level = 2
+blaze-abi.opt-level = 2
+blaze-cfg-layout.opt-level = 2
 blaze-emit.opt-level = 2
+blaze-enc-a64.opt-level = 2
+blaze-enc-x64.opt-level = 2
+blaze-ra.opt-level = 2
 blaze-ed25519.opt-level = 2
 blaze-pqc.opt-level = 2
 blaze-bzip2.opt-level = 2
@@ -226,9 +245,17 @@ blaze-fetch.opt-level = 2
 blaze-cas.opt-level = 2
 blaze-engine.opt-level = 2
 blaze-drive.opt-level = 2
+blaze-ar.opt-level = 2
 blaze-code.opt-level = 2
+blaze-codesign.opt-level = 2
+blaze-dwarf.opt-level = 2
 blaze-export.opt-level = 2
+blaze-exttsp.opt-level = 2
+blaze-icf.opt-level = 2
 blaze-native.opt-level = 2
+blaze-native-object.opt-level = 2
+blaze-tbd.opt-level = 2
+blaze-unwind.opt-level = 2
 blaze-manifest.opt-level = 2
 blaze-unit-graph.opt-level = 2
 blaze-build-script.opt-level = 2
@@ -328,11 +355,14 @@ codegen-units = 1
 [workspace.dependencies]
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
+blaze-abi = { path = "crates/blaze-abi" }
+blaze-air = { path = "crates/blaze-air" }
 blaze-algebra = { path = "crates/blaze-algebra" }
 blaze-alloc-count = { path = "crates/blaze-alloc-count" }
 blaze-answer = { path = "crates/blaze-answer" }
 blaze-api = { path = "crates/blaze-api" }
 blaze-apple-sdk = { path = "crates/blaze-apple-sdk" }
+blaze-ar = { path = "crates/blaze-ar" }
 blaze-arrow-ipc = { path = "crates/blaze-arrow-ipc" }
 blaze-ask = { path = "crates/blaze-ask" }
 blaze-audit = { path = "crates/blaze-audit" }
@@ -343,12 +373,12 @@ blaze-bitflags = { path = "crates/blaze-bitflags" }
 blaze-blake3 = { path = "crates/blaze-blake3" }
 blaze-bootstrap = { path = "crates/blaze-bootstrap" }
 blaze-borrow = { path = "crates/blaze-borrow" }
+blaze-bpg2 = { path = "crates/blaze-bpg2" }
 blaze-build = { path = "crates/blaze-build", features = ["borrow"] }
 blaze-build-script = { path = "crates/blaze-build-script", features = ["runner"] }
 blaze-bytes = { path = "crates/blaze-bytes" }
 blaze-bzip2 = { path = "crates/blaze-bzip2" }
 blaze-c = { path = "crates/blaze-c" }
-blaze-c-front = { path = "crates/blaze-c-front" }
 blaze-cad = { path = "crates/blaze-cad" }
 blaze-cad-cloth = { path = "crates/blaze-cad-cloth" }
 blaze-cad-field = { path = "crates/blaze-cad-field" }
@@ -362,11 +392,30 @@ blaze-cas = { path = "crates/blaze-cas" }
 blaze-causal = { path = "crates/blaze-causal" }
 blaze-cbor = { path = "crates/blaze-cbor" }
 blaze-cert = { path = "crates/blaze-cert" }
+blaze-cfg-layout = { path = "crates/blaze-cfg-layout" }
 blaze-check = { path = "crates/blaze-check" }
 blaze-cli = { path = "crates/blaze-cli" }
+blaze-cli-cmd = { path = "crates/blaze-cli-cmd" }
+blaze-cli-core = { path = "crates/blaze-cli-core" }
+blaze-cli-daemon-wire = { path = "crates/blaze-cli-daemon-wire" }
+blaze-cli-fault = { path = "crates/blaze-cli-fault" }
+blaze-cli-inputs = { path = "crates/blaze-cli-inputs" }
+blaze-cli-journal = { path = "crates/blaze-cli-journal" }
+blaze-cli-lint = { path = "crates/blaze-cli-lint" }
+blaze-cli-peer = { path = "crates/blaze-cli-peer" }
+blaze-cli-pgo = { path = "crates/blaze-cli-pgo" }
+blaze-cli-prebuilt = { path = "crates/blaze-cli-prebuilt", default-features = false }
+blaze-cli-records = { path = "crates/blaze-cli-records" }
+blaze-cli-sandbox = { path = "crates/blaze-cli-sandbox" }
+blaze-cli-source = { path = "crates/blaze-cli-source", default-features = false }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
+blaze-cli-store-ops = { path = "crates/blaze-cli-store-ops", default-features = false }
+blaze-cli-test-cone = { path = "crates/blaze-cli-test-cone" }
+blaze-cli-ui = { path = "crates/blaze-cli-ui" }
 blaze-code = { path = "crates/blaze-code" }
 blaze-codemod = { path = "crates/blaze-codemod" }
+blaze-codesign = { path = "crates/blaze-codesign" }
+blaze-coff = { path = "crates/blaze-coff" }
 blaze-columns = { path = "crates/blaze-columns" }
 blaze-comptime = { path = "crates/blaze-comptime", features = ["protocol"] }
 blaze-comptime-sys = { path = "crates/blaze-comptime-sys" }
@@ -378,14 +427,20 @@ blaze-data = { path = "crates/blaze-data" }
 blaze-db = { path = "crates/blaze-db" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
+blaze-driver = { path = "crates/blaze-driver" }
+blaze-dwarf = { path = "crates/blaze-dwarf" }
 blaze-ecs = { path = "crates/blaze-ecs" }
+blaze-ecs-explorer = { path = "crates/blaze-ecs-explorer" }
 blaze-ed25519 = { path = "crates/blaze-ed25519" }
 blaze-effects = { path = "crates/blaze-effects", features = ["cap"] }
 blaze-emit = { path = "crates/blaze-emit", features = ["sfi"] }
+blaze-enc-a64 = { path = "crates/blaze-enc-a64" }
+blaze-enc-x64 = { path = "crates/blaze-enc-x64" }
 blaze-engine = { path = "crates/blaze-engine" }
-blaze-env = { path = "crates/blaze-env" }
+blaze-env = { path = "crates/blaze-env", default-features = false }
 blaze-expand = { path = "crates/blaze-expand", features = ["mem", "pins"] }
 blaze-export = { path = "crates/blaze-export", features = ["native"] }
+blaze-exttsp = { path = "crates/blaze-exttsp" }
 blaze-fact-shim = { path = "crates/blaze-fact-shim" }
 blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-fixed = { path = "crates/blaze-fixed" }
@@ -405,6 +460,7 @@ blaze-hashcons = { path = "crates/blaze-hashcons" }
 blaze-hex = { path = "crates/blaze-hex" }
 blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-hw-probe = { path = "crates/blaze-hw-probe" }
+blaze-icf = { path = "crates/blaze-icf" }
 blaze-id = { path = "crates/blaze-id" }
 blaze-ids = { path = "crates/blaze-ids", features = ["data", "roots", "radix", "rng", "meter"] }
 blaze-ifc = { path = "crates/blaze-ifc" }
@@ -419,8 +475,10 @@ blaze-ladder = { path = "crates/blaze-ladder" }
 blaze-launch = { path = "crates/blaze-launch" }
 blaze-launch-rt = { path = "crates/blaze-launch-rt" }
 blaze-launcher = { path = "crates/blaze-launcher" }
+blaze-lazy-demand = { path = "crates/blaze-lazy-demand" }
 blaze-leb128 = { path = "crates/blaze-leb128" }
 blaze-lex = { path = "crates/blaze-lex" }
+blaze-lib-features = { path = "crates/blaze-lib-features" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lir = { path = "crates/blaze-lir" }
@@ -433,6 +491,7 @@ blaze-mem = { path = "crates/blaze-mem" }
 blaze-memchr = { path = "crates/blaze-memchr" }
 blaze-meter = { path = "crates/blaze-meter" }
 blaze-native = { path = "crates/blaze-native" }
+blaze-native-object = { path = "crates/blaze-native-object" }
 blaze-new = { path = "crates/blaze-new" }
 blaze-own = { path = "crates/blaze-own" }
 blaze-p2p = { path = "crates/blaze-p2p" }
@@ -442,6 +501,7 @@ blaze-paths = { path = "crates/blaze-paths" }
 blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
+blaze-portable-pgo = { path = "crates/blaze-portable-pgo" }
 blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
 blaze-profile = { path = "crates/blaze-profile" }
@@ -449,11 +509,13 @@ blaze-qtt = { path = "crates/blaze-qtt" }
 blaze-query = { path = "crates/blaze-query" }
 blaze-queue = { path = "crates/blaze-queue" }
 blaze-quic = { path = "crates/blaze-quic" }
+blaze-ra = { path = "crates/blaze-ra" }
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-regex = { path = "crates/blaze-regex" }
-blaze-remote = { path = "crates/blaze-remote" }
+blaze-regex-dfa = { path = "crates/blaze-regex-dfa" }
+blaze-remote = { path = "crates/blaze-remote", default-features = false }
 blaze-repl = { path = "crates/blaze-repl" }
 blaze-replay = { path = "crates/blaze-replay" }
 blaze-report = { path = "crates/blaze-report" }
@@ -485,6 +547,7 @@ blaze-swiss = { path = "crates/blaze-swiss" }
 blaze-sys = { path = "crates/blaze-sys" }
 blaze-tab = { path = "crates/blaze-tab" }
 blaze-tar = { path = "crates/blaze-tar" }
+blaze-tbd = { path = "crates/blaze-tbd" }
 blaze-text = { path = "crates/blaze-text" }
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-tier = { path = "crates/blaze-tier" }
@@ -501,9 +564,9 @@ blaze-typeck = { path = "crates/blaze-typeck", features = ["contracts", "machine
 blaze-unicode = { path = "crates/blaze-unicode" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" }
 blaze-units = { path = "crates/blaze-units" }
+blaze-unwind = { path = "crates/blaze-unwind" }
 blaze-url = { path = "crates/blaze-url" }
 blaze-verify = { path = "crates/blaze-verify" }
-blaze-whole-opt = { path = "crates/blaze-whole-opt" }
 blaze-world = { path = "crates/blaze-world" }
 blaze-zir = { path = "crates/blaze-zir" }
 blaze-zstd = { path = "crates/blaze-zstd" }
@@ -516,7 +579,6 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = ["s
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "crates/parser", version = "0.0.0", features = ["trace", "mem"] }
-paths = { path = "crates/paths", version = "0.0.0" }
 rustc_lexer = { path = "crates/rustc_lexer" }
 scripts = { path = "scripts" }
 scripts-release = { path = "scripts-release" }
@@ -636,9 +698,9 @@ match_same_arms = "warn"
 # Listed in clippy's table but not implemented by `blaze check`, so turning them on does nothing
 # until they are: string_slice, missing_assert_message, let_underscore_lock, unused_async,
 # unused_self. wildcard_imports and shadow_unrelated are `blaze::glob_import` and
-# `blaze::shadow_changes_meaning` instead (in `internal`; their levels are in `lints-ratchet`). wildcard_enum_match_arm and
-# match_wildcard_for_single_variants are `blaze::wildcard_arm` instead, which checks the
-# workspace's enums only (clippy's also fires on other crates' enums such as
-# `std::io::ErrorKind`).
+# `blaze::shadow_changes_meaning` instead (in `internal`; their levels are in `lints-ratchet`).
+# `blaze::wildcard_enum_match` covers wildcard_enum_match_arm and
+# match_wildcard_for_single_variants. It checks enums except those declared
+# `#[non_exhaustive]` in another crate, such as `std::io::ErrorKind`.
 
 str_to_string = "warn"

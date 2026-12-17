@@ -46,12 +46,6 @@ impl<A: Allocator> OsString<A> {
         OsString { bytes }
     }
 
-    /// Any bytes: on unix every byte string is an `OsStr`.
-    #[inline]
-    pub fn from_bytes(bytes: Vec<u8, A>) -> OsString<A> {
-        OsString { bytes }
-    }
-
     #[inline]
     pub fn as_os_str(&self) -> &OsStr {
         OsStr::from_bytes(&self.bytes)
@@ -97,11 +91,6 @@ impl<A: Allocator> OsString<A> {
     #[inline]
     pub fn allocator(&self) -> &A {
         self.bytes.allocator()
-    }
-
-    #[inline]
-    pub fn into_bytes(self) -> Vec<u8, A> {
-        self.bytes
     }
 
     /// The same bytes as a path.
@@ -281,13 +270,7 @@ impl<A: Allocator> PathBuf<A> {
     /// Extends it with `path` as std's `PathBuf::push` does on unix: a `path` with a root
     /// replaces it, and otherwise a `/` goes between unless it already ends in one or is empty.
     pub fn push(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref();
-        if path.has_root() {
-            self.bytes.clear();
-        } else if self.bytes.last().is_some_and(|&last| last != b'/') {
-            self.bytes.push(b'/');
-        }
-        self.bytes.extend_from_slice(path.as_os_str().as_bytes());
+        self.push_host(blaze_own::HostPath::from_bytes(path.as_ref().as_os_str().as_bytes()));
     }
 
     /// Cuts it to its parent, as std's `PathBuf::pop` does; false when it has none.
@@ -307,10 +290,14 @@ impl<A: Allocator> PathBuf<A> {
         A: Clone,
     {
         let path = path.as_ref();
-        let mut out = PathBuf::with_capacity_in(
-            self.bytes.len() + 1 + path.as_os_str().len(),
-            self.allocator().clone(),
-        );
+        if path.has_root() {
+            return PathBuf::from_path_in(path, self.allocator().clone());
+        }
+        // Each byte slice is at most isize::MAX, so both lengths and one separator
+        // fit in usize. The allocator still checks the resulting layout.
+        let separator = usize::from(self.bytes.last().is_some_and(|&last| last != b'/'));
+        let capacity = self.bytes.len() + separator + path.as_os_str().len();
+        let mut out = PathBuf::with_capacity_in(capacity, self.allocator().clone());
         out.bytes.extend_from_slice(&self.bytes);
         out.push(path);
         out
@@ -379,17 +366,16 @@ impl<A: Allocator> PathBuf<A> {
     /// [`PathBuf::push`] for a [`blaze_own::HostPath`]: a rooted `path` replaces it; otherwise
     /// a `/` goes between unless it already ends in one or is empty.
     pub fn push_host(&mut self, path: &blaze_own::HostPath) {
+        let bytes = path.as_bytes();
+        // Obtain all room before replacing the old path or appending a separator.
         if path.is_rooted() {
+            self.bytes.reserve(bytes.len().saturating_sub(self.bytes.len()));
             self.bytes.clear();
         } else if self.bytes.last().is_some_and(|&last| last != b'/') {
+            self.bytes.reserve(bytes.len() + 1);
             self.bytes.push(b'/');
         }
-        self.bytes.extend_from_slice(path.as_bytes());
-    }
-
-    #[inline]
-    pub fn into_bytes(self) -> Vec<u8, A> {
-        self.bytes
+        self.bytes.extend_from_slice(bytes);
     }
 }
 
@@ -515,7 +501,7 @@ mod tests {
         let mut theirs = PathBuf::from_path_in("/a", &buffer);
         theirs.push("b");
         assert_eq!(path.as_host_path().as_bytes(), theirs.as_os_str().as_encoded_bytes());
-        assert_eq!(path.as_rooted().ok().map(|rooted| rooted.as_bytes()), Some(&b"/a/b"[..]));
+        assert!(path.as_rooted().is_ok_and(|rooted| rooted.as_bytes() == b"/a/b"));
         path.push_host(HostPath::from_text("/root"));
         assert_eq!(path.as_host_path().as_bytes(), b"/root");
         let relative = PathBuf::from_host_path_in(HostPath::from_text("x"), &buffer);

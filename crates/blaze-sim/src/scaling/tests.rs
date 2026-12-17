@@ -1,5 +1,7 @@
+use crate::board::u64_of;
+
 use super::{
-    Axis, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, assert_scaling, check_axis,
+    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis,
     check_scaling, log2_q16_clamped, verify_scaling,
 };
 
@@ -18,22 +20,29 @@ fn linear_work(n: usize, planted_quadratic: bool) -> WorkSample {
             steps += 3;
         }
     }
-    WorkSample::new(steps, (n as u64) * 16)
+    WorkSample::new(steps, u64_of(n) * 16)
 }
 
 /// The invariant: linear work satisfies `O(N)` scaling on both time and space axes.
 #[test]
 fn linear_passes_on() {
-    let cfg = ScalingCheck::new(64, 256);
-    assert_scaling(ScalingBound::ON, ScalingBound::ON, cfg, |n| linear_work(n, false));
+    let Some(cfg) = ScalingCheck::new(64, 256) else {
+        panic!("valid sizes");
+    };
+    if let Err(error) = verify_scaling(ScalingBound::ON, ScalingBound::ON, cfg, |n| linear_work(n, false)) {
+        panic!("scaling exceeded bounds: {error}");
+    }
 }
 
 /// Planted-bug control: an `O(N^2)` regression fails `O(N)` with a `Time` violation.
 #[test]
 fn the_oracle_catches_planted_quadratic_under_on() {
-    let cfg = ScalingCheck::new(64, 256);
-    let err = verify_scaling(ScalingBound::ON, ScalingBound::ON, cfg, |n| linear_work(n, true))
-        .expect_err("planted O(N^2) must violate O(N)");
+    let Some(cfg) = ScalingCheck::new(64, 256) else {
+        panic!("valid sizes");
+    };
+    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::ON, cfg, |n| linear_work(n, true)) else {
+        panic!("planted O(N^2) must violate O(N)");
+    };
     assert_eq!(
         err,
         ScalingViolation {
@@ -49,37 +58,37 @@ fn the_oracle_catches_planted_quadratic_under_on() {
     );
 }
 
-#[test]
-#[should_panic(expected = "scaling violation on time (bound O(N))")]
-fn assert_scaling_panics_with_detailed_violation() {
-    let cfg = ScalingCheck::new(64, 256);
-    assert_scaling(ScalingBound::ON, ScalingBound::ON, cfg, |n| linear_work(n, true));
-}
-
 /// Deterministic merge-sort-like step counter: `N * ceil(log2(N))` steps, `N * 8` bytes.
 fn n_log_n_work(n: usize) -> WorkSample {
     let mut width = 1usize;
     let mut steps = 0u64;
     while width < n {
-        steps += n as u64;
+        steps += u64_of(n);
         width <<= 1;
     }
-    WorkSample::new(steps, (n as u64) * 8)
+    WorkSample::new(steps, u64_of(n) * 8)
 }
 
 /// An `O(N log N)` pass satisfies `ONLogN`.
 #[test]
 fn n_log_n_passes_onlogn() {
-    let cfg = ScalingCheck::new(64, 16384);
-    assert_scaling(ScalingBound::ONLogN, ScalingBound::ON, cfg, n_log_n_work);
+    let Some(cfg) = ScalingCheck::new(64, 16384) else {
+        panic!("valid sizes");
+    };
+    if let Err(error) = verify_scaling(ScalingBound::ONLogN, ScalingBound::ON, cfg, n_log_n_work) {
+        panic!("scaling exceeded bounds: {error}");
+    }
 }
 
 /// Planted-bug control: `O(N log N)` fails `ON` at sufficient separation (`64 -> 16384`).
 #[test]
 fn the_oracle_catches_n_log_n_under_on() {
-    let cfg = ScalingCheck::new(64, 16384);
-    let err = verify_scaling(ScalingBound::ON, ScalingBound::ON, cfg, n_log_n_work)
-        .expect_err("O(N log N) must violate O(N) at 64 -> 16384");
+    let Some(cfg) = ScalingCheck::new(64, 16384) else {
+        panic!("valid sizes");
+    };
+    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::ON, cfg, n_log_n_work) else {
+        panic!("O(N log N) must violate O(N) at 64 -> 16384");
+    };
     assert_eq!(err.axis, Axis::Time);
     assert_eq!(err.bound, ScalingBound::ON);
     assert_eq!(err.n_small, 64);
@@ -92,11 +101,15 @@ fn the_oracle_catches_n_log_n_under_on() {
 /// Planted-bug control: `O(N^2)` fails `ONLogN`.
 #[test]
 fn the_oracle_catches_quadratic_under_onlogn() {
-    let cfg = ScalingCheck::new(64, 256);
-    let err = verify_scaling(ScalingBound::ONLogN, ScalingBound::ON, cfg, |n| {
-        WorkSample::new((n as u64) * (n as u64), n as u64)
-    })
-    .expect_err("O(N^2) must violate O(N log N)");
+    let Some(cfg) = ScalingCheck::new(64, 256) else {
+        panic!("valid sizes");
+    };
+    let Err(err) = verify_scaling(ScalingBound::ONLogN, ScalingBound::ON, cfg, |n| {
+        let n = u64_of(n);
+        WorkSample::new(n * n, n)
+    }) else {
+        panic!("O(N^2) must violate O(N log N)");
+    };
     assert_eq!(err.axis, Axis::Time);
     assert_eq!(err.bound, ScalingBound::ONLogN);
     assert!(err.observed_ratio_x100 > err.max_allowed_ratio_x100);
@@ -106,7 +119,7 @@ fn the_oracle_catches_quadratic_under_onlogn() {
 /// fallback bug.
 fn search_work(n: usize, planted_linear_scan: bool) -> WorkSample {
     if planted_linear_scan {
-        return WorkSample::steps_only(n as u64);
+        return WorkSample::steps_only(u64_of(n));
     }
     let mut lo = 0usize;
     let mut hi = n;
@@ -127,18 +140,25 @@ fn search_work(n: usize, planted_linear_scan: bool) -> WorkSample {
 /// Binary search passes `OLogN` time and `O1` space.
 #[test]
 fn log_n_passes_ologn() {
-    let cfg = ScalingCheck::new(64, 16384);
-    assert_scaling(ScalingBound::OLogN, ScalingBound::O1, cfg, |n| search_work(n, false));
+    let Some(cfg) = ScalingCheck::new(64, 16384) else {
+        panic!("valid sizes");
+    };
+    if let Err(error) = verify_scaling(ScalingBound::OLogN, ScalingBound::O1, cfg, |n| search_work(n, false)) {
+        panic!("scaling exceeded bounds: {error}");
+    }
 }
 
 /// Planted-bug control: linear scan fails `OLogN` on `Axis::Time`.
 #[test]
 fn the_oracle_catches_linear_under_ologn() {
-    let cfg = ScalingCheck::new(64, 16384);
-    let err = verify_scaling(ScalingBound::OLogN, ScalingBound::O1, cfg, |n| {
+    let Some(cfg) = ScalingCheck::new(64, 16384) else {
+        panic!("valid sizes");
+    };
+    let Err(err) = verify_scaling(ScalingBound::OLogN, ScalingBound::O1, cfg, |n| {
         search_work(n, true)
-    })
-    .expect_err("O(N) must violate O(log N)");
+    }) else {
+        panic!("O(N) must violate O(log N)");
+    };
     assert_eq!(err.axis, Axis::Time);
     assert_eq!(err.bound, ScalingBound::OLogN);
     // 16384 / 64 = 256.00x; max allowed = (14/6) * 1.50 = 3.50x.
@@ -149,29 +169,39 @@ fn the_oracle_catches_linear_under_ologn() {
 /// Streaming pass: `O(N)` steps and `O(1)` space (fixed scratch buffer), with a planted `O(N)`
 /// space allocation bug.
 fn streaming_work(n: usize, planted_linear_alloc: bool) -> WorkSample {
-    let steps = (n as u64) * 2 + 5;
-    let bytes = if planted_linear_alloc { (n as u64) * 8 } else { 64 };
+    let n = u64_of(n);
+    let steps = n * 2 + 5;
+    let bytes = if planted_linear_alloc { n * 8 } else { 64 };
     WorkSample::new(steps, bytes)
 }
 
 /// An `O(1)`-space streaming pass satisfies `(ON, O1)` (both constant non-zero and zero bytes).
 #[test]
 fn streaming_passes_on_time_o1_space() {
-    let cfg = ScalingCheck::new(64, 256);
-    assert_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| streaming_work(n, false));
-    assert_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
-        WorkSample::new(n as u64, 0)
-    });
+    let Some(cfg) = ScalingCheck::new(64, 256) else {
+        panic!("valid sizes");
+    };
+    if let Err(error) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| streaming_work(n, false)) {
+        panic!("scaling exceeded bounds: {error}");
+    }
+    if let Err(error) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
+        WorkSample::new(u64_of(n), 0)
+    }) {
+        panic!("scaling exceeded bounds: {error}");
+    }
 }
 
 /// Planted-bug control: an `O(N)`-space allocation fails `(ON, O1)` specifically on `Axis::Space`.
 #[test]
 fn the_oracle_catches_linear_space_under_o1() {
-    let cfg = ScalingCheck::new(64, 256);
-    let err = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
+    let Some(cfg) = ScalingCheck::new(64, 256) else {
+        panic!("valid sizes");
+    };
+    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
         streaming_work(n, true)
-    })
-    .expect_err("O(N) space must violate O(1) space");
+    }) else {
+        panic!("O(N) space must violate O(1) space");
+    };
     assert_eq!(
         err,
         ScalingViolation {
@@ -191,12 +221,16 @@ fn the_oracle_catches_linear_space_under_o1() {
 /// violates `O(1)` space with infinite observed ratio.
 #[test]
 fn the_oracle_catches_zero_to_nonzero_spill() {
-    let cfg = ScalingCheck::new(64, 256);
-    let err = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
-        let bytes = if n <= 64 { 0 } else { (n as u64) * 8 };
-        WorkSample::new(n as u64, bytes)
-    })
-    .expect_err("0 -> >0 byte spill must violate O(1) space");
+    let Some(cfg) = ScalingCheck::new(64, 256) else {
+        panic!("valid sizes");
+    };
+    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
+        let n = u64_of(n);
+        let bytes = if n <= 64 { 0 } else { n * 8 };
+        WorkSample::new(n, bytes)
+    }) else {
+        panic!("0 -> >0 byte spill must violate O(1) space");
+    };
     assert_eq!(err.axis, Axis::Space);
     assert_eq!(err.bound, ScalingBound::O1);
     assert_eq!(err.observed_ratio_x100, u64::MAX);
@@ -211,15 +245,21 @@ fn the_oracle_catches_zero_to_nonzero_spill() {
 /// `O(N^2)` passes `ON2`, and planted `O(N^3)` fails `ON2`.
 #[test]
 fn quadratic_passes_on2_and_cubic_fails_on2() {
-    let cfg = ScalingCheck::new(16, 64);
-    assert_scaling(ScalingBound::ON2, ScalingBound::O1, cfg, |n| {
-        WorkSample::steps_only((n as u64) * (n as u64))
-    });
-    let err = verify_scaling(ScalingBound::ON2, ScalingBound::O1, cfg, |n| {
-        let n = n as u64;
+    let Some(cfg) = ScalingCheck::new(16, 64) else {
+        panic!("valid sizes");
+    };
+    if let Err(error) = verify_scaling(ScalingBound::ON2, ScalingBound::O1, cfg, |n| {
+        let n = u64_of(n);
+        WorkSample::steps_only(n * n)
+    }) {
+        panic!("scaling exceeded bounds: {error}");
+    }
+    let Err(err) = verify_scaling(ScalingBound::ON2, ScalingBound::O1, cfg, |n| {
+        let n = u64_of(n);
         WorkSample::steps_only(n * n * n)
-    })
-    .expect_err("O(N^3) must violate O(N^2)");
+    }) else {
+        panic!("O(N^3) must violate O(N^2)");
+    };
     assert_eq!(err.axis, Axis::Time);
     assert_eq!(err.bound, ScalingBound::ON2);
     // 4^3 = 64.00x; max allowed = 4^2 * 1.50 = 24.00x.
@@ -231,27 +271,35 @@ fn quadratic_passes_on2_and_cubic_fails_on2() {
 fn exact_boundary_and_slack_math() {
     // N = 100 -> 400 under ON with 50% slack: exact max ratio = 6.00x.
     assert!(check_scaling(ScalingBound::ON, 100, 400, 1000, 6000, 50).is_ok());
-    let err = check_scaling(ScalingBound::ON, 100, 400, 1000, 6001, 50)
-        .expect_err("6001/1000 > 6.00x must fail");
+    let Err(err) = check_scaling(ScalingBound::ON, 100, 400, 1000, 6001, 50) else {
+        panic!("6001/1000 > 6.00x must fail");
+    };
+    let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
     assert_eq!(err.observed_ratio_x100, 601);
     assert_eq!(err.max_allowed_ratio_x100, 600);
     assert!(err.observed_ratio_x100 > err.max_allowed_ratio_x100);
 
     // Tighter slack (20%) rejects 5.00x on 4x input (max 4.80x).
-    let tight = ScalingCheck::new(100, 400).with_slack_pct(20);
-    let err = verify_scaling(ScalingBound::ON, ScalingBound::O1, tight, |n| {
+    let Some(tight) = ScalingCheck::new(100, 400) else {
+        panic!("valid sizes");
+    };
+    let tight = tight.with_slack_pct(20);
+    let Err(err) = verify_scaling(ScalingBound::ON, ScalingBound::O1, tight, |n| {
         let steps = if n == 100 { 1000 } else { 5000 };
         WorkSample::steps_only(steps)
-    })
-    .expect_err("5.00x must violate ON with 20% slack (max 4.80x)");
+    }) else {
+        panic!("5.00x must violate ON with 20% slack (max 4.80x)");
+    };
     assert_eq!(err.observed_ratio_x100, 500);
     assert_eq!(err.max_allowed_ratio_x100, 480);
 
     // Tight fractional ratio: OLogN for 128 -> 1024 (log2: 7 -> 10; 10/7 * 1.50 = 2.142857x).
     // 2142 / 1000 = 2.142 <= 2.142857 passes; 2143 / 1000 = 2.143 > 2.142857 fails with 215 > 214.
     assert!(check_axis(Axis::Time, ScalingBound::OLogN, 128, 1024, 1000, 2142, 50).is_ok());
-    let err = check_axis(Axis::Time, ScalingBound::OLogN, 128, 1024, 1000, 2143, 50)
-        .expect_err("2.143x must exceed 2.142857x");
+    let Err(err) = check_axis(Axis::Time, ScalingBound::OLogN, 128, 1024, 1000, 2143, 50) else {
+        panic!("2.143x must exceed 2.142857x");
+    };
+    let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
     assert_eq!(err.observed_ratio_x100, 215);
     assert_eq!(err.max_allowed_ratio_x100, 214);
 }
@@ -299,27 +347,29 @@ fn large_values_never_overflow() {
     // (2^32 / 1)^2 = 2^64 > u64::MAX: passes ON2 without overflow.
     assert!(check_scaling(ScalingBound::ON2, 1, 1 << 32, 1, u64::MAX, 50).is_ok());
     // (2^30 / 2^20)^2 * 1.5 = 1_572_864 << u64::MAX: fails ON2 cleanly without overflow.
-    let err = check_scaling(ScalingBound::ON2, 1 << 20, 1 << 30, 1, u64::MAX, 50)
-        .expect_err("u64::MAX / 1 must exceed (2^10)^2 * 1.5");
+    let Err(err) = check_scaling(ScalingBound::ON2, 1 << 20, 1 << 30, 1, u64::MAX, 50) else {
+        panic!("u64::MAX / 1 must exceed (2^10)^2 * 1.5");
+    };
+    let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
     assert_eq!(err.observed_ratio_x100, u64::MAX);
     assert_eq!(err.max_allowed_ratio_x100, 157_286_400);
     // Extreme usize on ON2 where n_large^2 * scale would overflow u128 if unguarded.
-    let err = check_scaling(ScalingBound::ON2, 1, usize::MAX, 0, 1, 50)
-        .expect_err("0 -> 1 must still report violation cleanly without overflow");
+    let Err(err) = check_scaling(ScalingBound::ON2, 1, usize::MAX, 0, 1, 50) else {
+        panic!("0 -> 1 must still report violation cleanly without overflow");
+    };
+    let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
     assert_eq!(err.observed_ratio_x100, u64::MAX);
     assert_eq!(err.max_allowed_ratio_x100, u64::MAX);
 }
 
 #[test]
-#[should_panic(expected = "`n_small` must be at least 1")]
 fn scaling_check_rejects_zero_small() {
-    let _ = ScalingCheck::new(0, 16);
+    assert!(ScalingCheck::new(0, 16).is_none());
 }
 
 #[test]
-#[should_panic(expected = "`n_large` must be at least `4 * n_small`")]
 fn scaling_check_rejects_insufficient_separation() {
-    let _ = ScalingCheck::new(64, 255);
+    assert!(ScalingCheck::new(64, 255).is_none());
 }
 
 #[test]

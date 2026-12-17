@@ -114,10 +114,10 @@ pub(crate) fn text_into<A: Allocator + Copy, B: Allocator>(report: &Report<A>, b
     if !report.finished() {
         return Err(SinkError::Report(TelemetryError::Unfinished));
     }
-    let mut text = Text { bytes };
+    let mut text = Text { bytes, failure: TelemetryError::Reserve { what: "the report's text", bytes: 0 } };
     // A `fmt::Write` into the caller's allocator: its only error is a reservation refused.
     if fmt::write(&mut text, format_args!("{report}")).is_err() {
-        return Err(SinkError::Report(TelemetryError::Reserve { what: "the report's text", bytes: 0 }));
+        return Err(SinkError::Report(text.failure));
     }
     Ok(())
 }
@@ -125,11 +125,15 @@ pub(crate) fn text_into<A: Allocator + Copy, B: Allocator>(report: &Report<A>, b
 /// A `fmt::Write` appending to bytes in the caller's allocator.
 struct Text<'a, B: Allocator> {
     bytes: &'a mut Vec<u8, B>,
+    failure: TelemetryError,
 }
 
 impl<B: Allocator> fmt::Write for Text<'_, B> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.bytes.try_reserve(s.len()).map_err(|_| fmt::Error)?;
+        if let Err(cause) = self.bytes.try_reserve(s.len()) {
+            self.failure = TelemetryError::reservation::<u8>("the report's text", cause);
+            return Err(fmt::Error);
+        }
         self.bytes.extend_from_slice(s.as_bytes());
         Ok(())
     }

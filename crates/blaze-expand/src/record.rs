@@ -18,6 +18,7 @@ use core::mem::size_of;
 
 use blaze_own::{Alloc, Arena};
 use blaze_own::cap::Vec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts};
@@ -26,7 +27,7 @@ use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_tokens::{OpenError, Tokens};
 
 use crate::{
-    error::StreamError,
+    error::{StreamError, Table},
     token_record::{OriginMaps, TokenRecordError},
     expansion::{
         Diagnostic, Expansion, Hole, HoleOf, IncludeFailure, NestedCall, NestedKind, TokenOrigin,
@@ -71,6 +72,27 @@ pub enum RecordColumn {
 }
 
 impl RecordColumn {
+    pub(crate) fn select<T>(self, columns: &mut [T; COLUMNS]) -> &mut T {
+        let [tokens, text, lens, ctxs, origins, suffixes, contexts, nested, holes,
+            reads, subjects, diagnostics, notes, arm] = columns;
+        match self {
+            Self::Tokens => tokens,
+            Self::Text => text,
+            Self::TextLens => lens,
+            Self::Ctxs => ctxs,
+            Self::Origins => origins,
+            Self::Suffixes => suffixes,
+            Self::Contexts => contexts,
+            Self::Nested => nested,
+            Self::Holes => holes,
+            Self::Reads => reads,
+            Self::ReadText => subjects,
+            Self::Diagnostics => diagnostics,
+            Self::Notes => notes,
+            Self::Arm => arm,
+        }
+    }
+
     const ALL: [RecordColumn; COLUMNS] = [
         RecordColumn::Tokens,
         RecordColumn::Text,
@@ -117,6 +139,12 @@ pub const EXPANSION_SCHEMA: SchemaHash = blaze_format::schema_of(&[
 /// Why bytes are not an expansion record.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RecordError {
+    /// Could not allocate aligned storage for a kept entry's embedded token record.
+    AlignmentCopy(blaze_own::AllocFailure),
+    /// A column could not be reconstructed in the caller's allocation.
+    Allocation { column: RecordColumn, at: usize, error: blaze_own::AllocFailure },
+    /// The set did not supply the requested entry's column.
+    Kept { column: RecordColumn, index: usize, error: crate::kept::KeptError },
     /// Not a buffer of [`EXPANSION_SCHEMA`], or its root does not check.
     Format(FormatError),
     /// The entry at byte `at` of `column` is not one this crate writes: `what` says why.
@@ -142,6 +170,9 @@ impl From<FormatError> for RecordError {
 impl fmt::Display for RecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RecordError::AlignmentCopy(error) => write!(f, "aligning a kept expansion's token record: {error}"),
+            RecordError::Allocation { column, at, error } => write!(f, "allocating {column:?} at byte {at}: {error}"),
+            RecordError::Kept { column, index, error } => write!(f, "reading {column:?} for kept entry {index}: {error}"),
             RecordError::Format(error) => write!(f, "an expansion record: {error}"),
             RecordError::Invalid { column, at, what } => {
                 write!(f, "an expansion record's {column:?} column, at byte {at}: {what}")
@@ -163,25 +194,8 @@ impl fmt::Display for RecordError {
 
 impl core::error::Error for RecordError {}
 
-fn wide(value: usize) -> u64 {
-    u64::try_from(value).expect("a usize fits a u64 on every target blaze runs on")
-}
-
-fn spacing_bits(spacing: Spacing) -> u32 {
-    match spacing {
-        Spacing::Alone => 0,
-        Spacing::Joint => 1,
-        Spacing::JointHidden => 2,
-    }
-}
-
-fn delim_bits(delim: Delim) -> u32 {
-    match delim {
-        Delim::Paren => 0,
-        Delim::Brace => 1,
-        Delim::Bracket => 2,
-        Delim::Invisible => 3,
-    }
+fn size64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn lit_bits(kind: LitKind) -> (u32, u8) {
@@ -207,15 +221,15 @@ fn lit_bits(kind: LitKind) -> (u32, u8) {
 pub fn token_word(kind: TokenKind) -> u32 {
     match kind {
         TokenKind::Ident { raw, spacing } => {
-            spacing_bits(spacing) << 3 | u32::from(raw == Raw::Yes) << 5
+            u32::from(spacing.byte()) << 3 | u32::from(raw == Raw::Yes) << 5
         }
-        TokenKind::Punct { char, spacing } => 1 | spacing_bits(spacing) << 3 | u32::from(char) << 8,
+        TokenKind::Punct { char, spacing } => 1 | u32::from(spacing.byte()) << 3 | u32::from(char) << 8,
         TokenKind::Literal { kind, spacing, .. } => {
             let (tag, hashes) = lit_bits(kind);
-            2 | spacing_bits(spacing) << 3 | tag << 5 | u32::from(hashes) << 9
+            2 | u32::from(spacing.byte()) << 3 | tag << 5 | u32::from(hashes) << 9
         }
-        TokenKind::Open(delim) => 3 | delim_bits(delim) << 5,
-        TokenKind::Close(delim) => 4 | delim_bits(delim) << 5,
+        TokenKind::Open(delim) => 3 | u32::from(delim.byte()) << 5,
+        TokenKind::Close(delim) => 4 | u32::from(delim.byte()) << 5,
     }
 }
 
@@ -236,11 +250,11 @@ impl<'a> Columns<'a> {
 
     fn leb(&mut self, column: RecordColumn, value: u64) using alloc: Alloc<'_> {
         let (bytes, len) = blaze_leb128::encode_u64(value);
-        self.put(column, &bytes[..len]);
+        column.select(&mut self.columns).0.extend_from_iter(bytes.into_iter().take(len));
     }
 
     fn put(&mut self, column: RecordColumn, bytes: &[u8]) using alloc: Alloc<'_> {
-        self.columns[column as usize].0.extend_from_slice(bytes);
+        column.select(&mut self.columns).0.extend_from_slice(bytes);
     }
 
     /// A text of the notes: its start and length.
@@ -306,7 +320,7 @@ impl Expansion<'_> {
         }
         for hole in self.holes.iter() {
             c.leb(RecordColumn::Holes, u64::from(hole.token));
-            c.put(RecordColumn::Holes, &[hole.of as u8]);
+            c.put(RecordColumn::Holes, &[hole.of.byte()]);
         }
         for read in self.reads.list() {
             let kind = match read.kind {
@@ -323,7 +337,7 @@ impl Expansion<'_> {
             };
             let subject = self.reads.subject(read);
             c.put(RecordColumn::Reads, &[kind]);
-            c.leb(RecordColumn::Reads, wide(subject.len()));
+            c.leb(RecordColumn::Reads, size64(subject.len()));
             c.put(RecordColumn::ReadText, subject.as_bytes());
             match read.answer {
                 ReadAnswer::Absent => c.put(RecordColumn::Reads, &[0]),
@@ -365,6 +379,7 @@ impl<'a> TokenStream<'a> {
     pub fn read_record(buffer: &[u8], alloc: Alloc<'a>) -> Result<TokenStream<'a>, RecordError> {
         let mut r = open_columns(buffer, STREAM_SCHEMA)?;
         let stream = read_tokens(&mut r, alloc)?;
+        check_pairs(&stream)?;
         for col in &r.columns {
             col.done()?;
         }
@@ -396,7 +411,7 @@ fn write_stream(c: &mut Columns<'_>, tokens: &TokenStream<'_>) using alloc: Allo
         c.put(RecordColumn::Tokens, &token_word(token.kind).to_le_bytes());
         let text = tokens.text_of(token);
         c.put(RecordColumn::Text, text.as_bytes());
-        c.leb(RecordColumn::TextLens, wide(text.len()));
+        c.leb(RecordColumn::TextLens, size64(text.len()));
         c.leb(RecordColumn::Ctxs, u64::from(token.ctx.raw()));
         if let TokenKind::Literal { suffix_len, .. } = token.kind {
             c.leb(RecordColumn::Suffixes, u64::from(suffix_len));
@@ -425,16 +440,19 @@ fn finish_columns<'b>(
     schema: SchemaHash,
     alloc: Alloc<'b>,
 ) -> RecordBytes<'b> {
-    let slots: [&[u8]; COLUMNS] = core::array::from_fn(|i| &c.columns[i].0[..]);
+    let mut slots: [&[u8]; COLUMNS] = [&[]; COLUMNS];
+    for (slot, column) in slots.iter_mut().zip(&c.columns) {
+        *slot = column.0.as_slice();
+    }
     finish_slots(&slots, None, schema, alloc)
 }
 
 /// An expansion's columns and its token record `tokens` as one buffer of [`EXPANSION_SCHEMA`].
 fn finish_expansion<'b>(c: &Columns<'_>, tokens: &[u8], alloc: Alloc<'b>) -> RecordBytes<'b> {
-    let slots: [&[u8]; COLUMNS + 1] = core::array::from_fn(|i| match i == TOKENS_SLOT {
-        true => tokens,
-        false => &c.columns[i].0[..],
-    });
+    let mut slots: [&[u8]; COLUMNS + 1] = [tokens; COLUMNS + 1];
+    for (slot, column) in slots.iter_mut().zip(&c.columns) {
+        *slot = column.0.as_slice();
+    }
     finish_slots(&slots, Some(TOKENS_SLOT), EXPANSION_SCHEMA, alloc)
 }
 
@@ -462,14 +480,15 @@ where
         }
     }
     let root_at = out.next::<[Slice<u8>; N]>();
-    let field = wide(size_of::<Slice<u8>>());
-    let root: [Slice<u8>; N] = core::array::from_fn(|i| match places[i] {
-        (_, 0) => Slice::EMPTY,
-        (at, len) => Slice::between(root_at + wide(i) * field, at, len),
-    });
+    let field = size64(size_of::<Slice<u8>>());
+    let mut root = [Slice::<u8>::EMPTY; N];
+    for (i, (slot, (at, len))) in root.iter_mut().zip(places).enumerate() {
+        if len != 0 {
+            *slot = Slice::between(root_at + size64(i) * field, at, len);
+        }
+    }
     let written = out.push(&root);
-    debug_assert_eq!(written, root_at);
-    out.finish(root_at)
+    out.finish(written)
 }
 
 /// A buffer of `schema` opened: each column's bytes, none read yet.
@@ -480,8 +499,8 @@ fn open_columns(buffer: &[u8], schema: SchemaHash) -> Result<Reader<'_>, RecordE
 /// An expansion record opened: each column's bytes, none read yet, and its token record's.
 fn open_expansion(buffer: &[u8]) -> Result<(Reader<'_>, &[u8]), RecordError> {
     let slots = open_slots::<{ COLUMNS + 1 }>(buffer, EXPANSION_SCHEMA)?;
-    let columns: [&[u8]; COLUMNS] = core::array::from_fn(|i| slots[i]);
-    Ok((reader(columns), slots[TOKENS_SLOT]))
+    let [columns @ .., tokens] = slots;
+    Ok((reader(columns), tokens))
 }
 
 /// Each slot's bytes of a buffer of `schema` whose root is `N` slices.
@@ -498,7 +517,11 @@ where
 }
 
 fn reader(bytes: [&[u8]; COLUMNS]) -> Reader<'_> {
-    Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: bytes[i], at: 0 }) }
+    let mut columns = RecordColumn::ALL.map(|column| Col { column, bytes: &[], at: 0 });
+    for (col, data) in columns.iter_mut().zip(bytes) {
+        col.bytes = data;
+    }
+    Reader { columns }
 }
 
 /// The token record of an expansion record ([`Expansion::write_record`]'s bytes), opened where
@@ -507,7 +530,8 @@ fn reader(bytes: [&[u8]; COLUMNS]) -> Reader<'_> {
 /// every expansion record.
 pub fn expansion_tokens(buffer: &[u8]) -> Result<Tokens<'_>, RecordError> {
     let slots = open_slots::<{ COLUMNS + 1 }>(buffer, EXPANSION_SCHEMA)?;
-    Tokens::open(slots[TOKENS_SLOT]).map_err(|error| RecordError::Tokens { error })
+    let [.., tokens] = slots;
+    Tokens::open(tokens).map_err(|error| RecordError::Tokens { error })
 }
 
 fn write_diagnostic(c: &mut Columns<'_>, diagnostic: Diagnostic) using alloc: Alloc<'_> {
@@ -636,9 +660,9 @@ impl<'b> Col<'b> {
     }
 
     fn take(&mut self, len: usize) -> Result<&'b [u8], RecordError> {
-        let end = self.at.checked_add(len).filter(|&end| end <= self.bytes.len());
+        let end = self.at.checked_add(len);
         let end = end.ok_or_else(|| self.bad("cut off by its end"))?;
-        let bytes = &self.bytes[self.at..end];
+        let bytes = self.bytes.get(self.at..end).ok_or_else(|| self.bad("cut off by its end"))?;
         self.at = end;
         Ok(bytes)
     }
@@ -646,9 +670,9 @@ impl<'b> Col<'b> {
     fn str(&mut self, len: usize) -> Result<&'b str, RecordError> {
         let start = self.at;
         let bytes = self.take(len)?;
-        core::str::from_utf8(bytes).map_err(|_| RecordError::Invalid {
+        core::str::from_utf8(bytes).map_err(|error| RecordError::Invalid {
             column: self.column,
-            at: start,
+            at: start + error.valid_up_to(),
             what: "text that is not UTF-8",
         })
     }
@@ -662,7 +686,7 @@ impl<'b> Col<'b> {
 
     fn usize(&mut self) -> Result<usize, RecordError> {
         let value = self.u32()?;
-        Ok(usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on"))
+        usize::try_from(value).map_err(|_| self.bad("a length past usize::MAX"))
     }
 
     /// The column read to its end, as every column is.
@@ -672,14 +696,6 @@ impl<'b> Col<'b> {
             false => Ok(()),
         }
     }
-}
-
-fn spacing_of(bits: u32) -> Option<Spacing> {
-    [Spacing::Alone, Spacing::Joint, Spacing::JointHidden].get(bits as usize).copied()
-}
-
-fn delim_of(bits: u32) -> Option<Delim> {
-    [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible].get(bits as usize).copied()
 }
 
 fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
@@ -703,7 +719,8 @@ fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
 /// The kind a token entry is, its suffix length still 0; `None` for an entry [`token_word`]
 /// does not write (an unknown kind, a bit no field uses, a character that is not one).
 pub fn token_of(word: u32) -> Option<TokenKind> {
-    let spacing = spacing_of(word >> 3 & 0b11)?;
+    let [low, ..] = word.to_le_bytes();
+    let spacing = Spacing::from_byte(low >> 3 & 0b11)?;
     let kind = match word & 0b111 {
         0 => {
             let raw = if word >> 5 & 1 == 1 { Raw::Yes } else { Raw::No };
@@ -714,8 +731,8 @@ pub fn token_of(word: u32) -> Option<TokenKind> {
             let hashes = u8::try_from(word >> 9 & 0xff).ok()?;
             TokenKind::Literal { kind: lit_of(word >> 5 & 0b1111, hashes)?, suffix_len: 0, spacing }
         }
-        3 => TokenKind::Open(delim_of(word >> 5 & 0b11)?),
-        4 => TokenKind::Close(delim_of(word >> 5 & 0b11)?),
+        3 => TokenKind::Open(Delim::from_byte(low >> 5 & 0b11)?),
+        4 => TokenKind::Close(Delim::from_byte(low >> 5 & 0b11)?),
         _ => return None,
     };
     (token_word(kind) == word).then_some(kind)
@@ -732,7 +749,7 @@ struct Reader<'b> {
 
 impl<'b> Reader<'b> {
     fn col(&mut self, column: RecordColumn) -> &mut Col<'b> {
-        &mut self.columns[column as usize]
+        column.select(&mut self.columns)
     }
 }
 
@@ -747,37 +764,49 @@ pub(crate) fn ctx_of(raw: u64, nodes: &[Ctx]) -> Option<Ctx> {
 impl<'a> Expansion<'a> {
     /// The expansion a [`Expansion::write_record`] buffer holds, in `alloc`, checked once:
     /// equal to the expansion written, and refused with the column and byte otherwise. Its
-    /// token record is opened by blaze-tokens and must hold one token per parser word of the
-    /// stream read ([`RecordError::TokenCount`]); the expansion read holds no copy of it (read
+    /// token record is opened by blaze-tokens and must agree with the parser words, groups,
+    /// spellings and hygiene of the stream. The expansion read holds no copy of it (read
     /// it in place: [`expansion_tokens`]). The buffer is 16-aligned, as blaze-format buffers
     /// are, so the token record inside it opens where it is.
     pub fn read_record(buffer: &[u8], alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
+        Self::read_projected(buffer, alloc, None)
+    }
+
+    /// Additionally require each projected origin to name the exact record token
+    /// of its source. Use this when the call and definition are available.
+    pub fn read_record_with_maps(
+        buffer: &[u8], alloc: Alloc<'a>, maps: &OriginMaps<'_>,
+    ) -> Result<Expansion<'a>, RecordError> {
+        Self::read_projected(buffer, alloc, Some(maps))
+    }
+
+    fn read_projected(
+        buffer: &[u8], alloc: Alloc<'a>, maps: Option<&OriginMaps<'_>>,
+    ) -> Result<Expansion<'a>, RecordError> {
         let (mut r, token_record) = open_expansion(buffer)?;
         let tokens = read_tokens(&mut r, alloc)?;
         let record = Tokens::open(token_record).map_err(|error| RecordError::Tokens { error })?;
-        let words = crate::body::emit_words(&tokens, |_| {}, |_| {});
-        if record.len() != words {
-            return Err(RecordError::TokenCount {
-                tokens: crate::tokens::index(record.len()),
-                words: crate::tokens::index(words),
-            });
-        }
-        Expansion::read_rest(r, tokens, alloc)
+        let expansion = Expansion::read_rest(r, tokens, alloc)?;
+        crate::token_record::verify_projection(&expansion, record, maps)?;
+        Ok(expansion)
     }
 
     /// The expansion whose columns ([`Expansion::write_columns`]'s) are `columns`, checked as
     /// [`Expansion::read_record`] checks: a kept expansion's entry ([`crate::kept::KeptEntry`]).
-    pub(crate) fn read_columns(columns: [&[u8]; COLUMNS], alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
-        let mut r = Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: columns[i], at: 0 }) };
+    pub(crate) fn read_columns(columns: [&[u8]; COLUMNS], record: Tokens<'_>, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
+        let mut r = reader(columns);
         let tokens = read_tokens(&mut r, alloc)?;
-        Expansion::read_rest(r, tokens, alloc)
+        let expansion = Expansion::read_rest(r, tokens, alloc)?;
+        crate::token_record::verify_projection(&expansion, record, None)?;
+        Ok(expansion)
     }
 
     /// `tokens`, read already where they are kept (a kept set's atoms: [`crate::kept_set`]), with
     /// the rest of an expansion's columns: `columns` with the stream's columns
     /// ([`RecordColumn::Tokens`] to [`RecordColumn::Contexts`]) empty.
     pub(crate) fn read_after_tokens(columns: [&[u8]; COLUMNS], tokens: TokenStream<'a>, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
-        let r = Reader { columns: core::array::from_fn(|i| Col { column: RecordColumn::ALL[i], bytes: columns[i], at: 0 }) };
+        check_pairs(&tokens)?;
+        let r = reader(columns);
         Expansion::read_rest(r, tokens, alloc)
     }
 
@@ -786,25 +815,31 @@ impl<'a> Expansion<'a> {
         let mut exp = Expansion::new_in(alloc);
         let len = tokens.len();
         exp.tokens = tokens;
+        if r.col(RecordColumn::Origins).bytes.len() < len {
+            return Err(r.col(RecordColumn::Origins).bad("fewer origins than tokens"));
+        }
+        exp.origins.try_reserve(len, Table::Tokens)
+            .map_err(|error| RecordError::Stream { column: RecordColumn::Origins, error })?;
         for _ in 0..len {
             let origins = r.col(RecordColumn::Origins);
             let word = origins.u64()?;
             let origin = TokenOrigin::from_word(word).ok_or_else(|| origins.bad("an origin of no kind"))?;
             exp.origins.push(origin);
         }
-        let token_at = |col: &Col<'_>, at: u32| match (at as usize) < len {
+        let token_at = |col: &Col<'_>, at: u32| match wide(at) < len {
             true => Ok(at),
             false => Err(col.bad("a token index past the expansion's tokens")),
         };
         let range = |col: &mut Col<'_>| -> Result<Range, RecordError> {
             let start = col.u32()?;
             let end = col.u32()?;
-            match start <= end && (end as usize) <= len {
+            match start <= end && wide(end) <= len {
                 true => Ok(Range { start, end }),
                 false => Err(col.bad("a range of tokens the expansion does not have")),
             }
         };
         let nested = r.col(RecordColumn::Nested);
+        let mut previous_end = 0;
         while nested.more() {
             let kind = match nested.byte()? {
                 0 => NestedKind::FnLike,
@@ -818,12 +853,15 @@ impl<'a> Expansion<'a> {
                 _ => return Err(nested.bad("a nested call's path of no scope")),
             };
             let path = range(nested)?;
+            if path.start < previous_end || path.start == path.end {
+                return Err(nested.bad("empty or overlapping nested call path"));
+            }
             let name = match nested.u32()? {
                 0 => None,
                 name => Some(token_at(&*nested, name - 1)?),
             };
             let args = range(nested)?;
-            if args.end - args.start < 2 {
+            if args.start < path.end || args.end - args.start < 2 {
                 return Err(nested.bad("a nested call's arguments without their delimiters"));
             }
             let params = match nested.byte()? {
@@ -831,26 +869,62 @@ impl<'a> Expansion<'a> {
                 1 => Some(range(nested)?),
                 _ => return Err(nested.bad("a nested call's parameters neither absent nor given")),
             };
+            // Only examine disjoint ranges, even when a record repeats a group.
+            let group = |r: Range| exp.tokens.close_of(wide(r.start)) == Some(wide(r.end) - 1);
+            if let Some(params) = params {
+                if kind != NestedKind::Macro2 || params.start < path.end || params.end != args.start
+                    || params.end - params.start < 2
+                    || exp.tokens.tokens().get(wide(params.start)).map(|t| t.kind) != Some(TokenKind::Open(Delim::Paren))
+                    || !group(params)
+                {
+                    return Err(nested.bad("invalid nested macro parameter group"));
+                }
+            }
+            if kind == NestedKind::Macro2
+                && exp.tokens.tokens().get(wide(args.start)).map(|t| t.kind) != Some(TokenKind::Open(Delim::Brace))
+            {
+                return Err(nested.bad("a nested macro body without braces"));
+            }
+            if !group(args) || (kind == NestedKind::FnLike) != name.is_none() {
+                return Err(nested.bad("invalid nested call group or name"));
+            }
+            previous_end = args.end;
             exp.nested.push(NestedCall { kind, path, name, args, params, scope });
         }
         let holes = r.col(RecordColumn::Holes);
         while holes.more() {
             let token = holes.u32()?;
             let token = token_at(&*holes, token)?;
+            if matches!(exp.holes.last(), Some(previous) if previous.token >= token) {
+                return Err(holes.bad("duplicate or out-of-order hole"));
+            }
             let of = HoleOf::from_byte(holes.byte()?).ok_or_else(|| holes.bad("a hole of no kind"))?;
             exp.holes.push(Hole { token, of });
         }
         read_reads(&mut r, &mut exp)?;
         let notes = r.col(RecordColumn::Notes);
-        exp.notes.extend_from_slice(notes.bytes);
-        notes.at = notes.bytes.len();
-        read_diagnostics(&mut r, &mut exp)?;
+        exp.notes.try_reserve(notes.bytes.len(), Table::Notes)
+            .map_err(|error| RecordError::Stream { column: RecordColumn::Notes, error })?;
+        let notes_len = notes.bytes.len();
+        let text = notes.str(notes_len)?;
+        exp.notes.extend_from_slice(text.as_bytes());
+        read_diagnostics(&mut r, &mut exp, text)?;
         exp.arm = r.col(RecordColumn::Arm).u32()?.checked_sub(1);
         for col in &r.columns {
             col.done()?;
         }
         Ok(exp)
     }
+}
+
+/// Standalone streams and detached columns lack a parser projection to verify.
+fn check_pairs(stream: &TokenStream<'_>) -> Result<(), RecordError> {
+    if let Some(at) = stream.unbalanced() {
+        return Err(RecordError::Invalid {
+            column: RecordColumn::Tokens, at: wide(at) * 4, what: "unpaired or crossing delimiters",
+        });
+    }
+    Ok(())
 }
 
 /// The token stream: the context table first, then each token.
@@ -867,6 +941,19 @@ fn read_tokens_in<'a>(
     r: &mut Reader<'_>,
 ) -> Result<TokenStream<'a>, RecordError> using alloc: Alloc<'a> {
     let mut stream = TokenStream::new_in(alloc);
+    let words = r.col(RecordColumn::Tokens).bytes;
+    if words.len() % 4 != 0 {
+        return Err(r.col(RecordColumn::Tokens).bad("a token entry cut off by the column's end"));
+    }
+    let count = words.len() / 4;
+    for column in [RecordColumn::TextLens, RecordColumn::Ctxs] {
+        let col = r.col(column);
+        if col.bytes.len() < count {
+            return Err(col.bad("fewer entries than tokens"));
+        }
+    }
+    stream.check_growth(count, r.col(RecordColumn::Text).bytes.len())
+        .map_err(|error| RecordError::Stream { column: RecordColumn::Tokens, error })?;
     let mut node_storage = guard(Vec::<Ctx>::new(), alloc);
     let nodes = &mut node_storage.0;
     let contexts = r.col(RecordColumn::Contexts);
@@ -904,15 +991,14 @@ fn read_tokens_in<'a>(
                 what: "a context the table already holds",
             });
         }
-        nodes.push(ctx);
-    }
-    let words = r.col(RecordColumn::Tokens).bytes;
-    if words.len() % 4 != 0 {
-        return Err(r.col(RecordColumn::Tokens).bad("a token entry cut off by the column's end"));
+        nodes.try_push(ctx).map_err(|failure| RecordError::Allocation {
+            column: RecordColumn::Contexts, at, error: failure.why,
+        })?;
     }
     for word in words.chunks_exact(4) {
         let entries = r.col(RecordColumn::Tokens);
-        let raw = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        let &[a, b, c, d] = word else { return Err(entries.bad("incomplete token word")) };
+        let raw = u32::from_le_bytes([a, b, c, d]);
         let mut kind =
             token_of(raw).ok_or_else(|| entries.bad("a token entry this crate does not write"))?;
         entries.at += 4;
@@ -925,8 +1011,8 @@ fn read_tokens_in<'a>(
         if let TokenKind::Literal { kind: lit, spacing, .. } = kind {
             let suffixes = r.col(RecordColumn::Suffixes);
             let suffix_len = suffixes.u32()?;
-            if suffix_len as usize > text.len()
-                || !text.is_char_boundary(text.len() - suffix_len as usize)
+            if wide(suffix_len) > text.len()
+                || !text.is_char_boundary(text.len() - wide(suffix_len))
             {
                 return Err(suffixes.bad("a literal's suffix longer than its text"));
             }
@@ -981,19 +1067,19 @@ fn read_reads(
 fn read_diagnostics(
     r: &mut Reader<'_>,
     exp: &mut Expansion<'_>,
+    notes: &str,
 ) -> Result<(), RecordError> {
-    let notes = &exp.notes;
     let col = r.col(RecordColumn::Diagnostics);
     // A text of the notes: a whole `str` of them, as `Text::of` reads it.
     let note = |col: &mut Col<'_>| -> Result<Text, RecordError> {
         let start = col.at;
         let at = col.u32()?;
         let len = col.u32()?;
-        let end = (at as usize).checked_add(len as usize);
-        let text = end.and_then(|end| notes.get(at as usize..end));
-        match text.map(core::str::from_utf8) {
-            Some(Ok(_)) => Ok(Text { at, len }),
-            _ => Err(RecordError::Invalid {
+        let end = wide(at).checked_add(wide(len));
+        let text = end.and_then(|end| notes.get(wide(at)..end));
+        match text {
+            Some(_) => Ok(Text { at, len }),
+            None => Err(RecordError::Invalid {
                 column: RecordColumn::Diagnostics,
                 at: start,
                 what: "a text that is not a str of the notes",
@@ -1014,6 +1100,8 @@ fn read_diagnostics(
         }
     };
     while col.more() {
+        exp.diagnostics.try_reserve(1, Table::Notes)
+            .map_err(|error| RecordError::Stream { column: RecordColumn::Diagnostics, error })?;
         let diagnostic = match col.byte()? {
             0 => {
                 let rules = col.u32()?;

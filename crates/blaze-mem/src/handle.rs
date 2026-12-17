@@ -3,8 +3,8 @@
 //! live-patch sites) are named by `(index, generation)`. A handle to a freed object is
 //! detected, not dereferenced, even after its slot holds another.
 //!
-//! A [`Slab<T>`] keeps its entries in a [`RegionVec`], so it grows without moving, and its free
-//! slots on an intrusive list, newest first (warm in cache). An entry's generation is odd while
+//! A [`Slab<T>`] grows in place in a reserved [`crate::Region`]. It keeps free slots on an
+//! intrusive list, newest first (warm in cache). An entry's generation is odd while
 //! it holds a value and even while free; a slot whose generation would wrap is retired, never
 //! reused, so a stale handle can never match again.
 //!
@@ -19,7 +19,7 @@ use core::{
     mem::{self, MaybeUninit},
 };
 
-use crate::{MemError, RegionVec, Tag, error::fail};
+use crate::{MemError, Tag, error::fail, region_column::RegionColumn};
 
 /// A `T` in a [`Slab<T>`]: its slot and the generation the slot had when the value went in.
 #[repr(C)]
@@ -43,13 +43,20 @@ impl<T> Handle<T> {
 
     /// The handle as one `u64`: generation high, index low.
     pub const fn to_bits(self) -> u64 {
-        ((self.generation as u64) << 32) | self.index as u64
+        let [a, b, c, d] = self.index.to_le_bytes();
+        let [e, f, g, h] = self.generation.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
     }
 
     /// The handle [`Handle::to_bits`] gave. Any `u64` is a handle; one no slab issued is just
     /// stale.
     pub const fn from_bits(bits: u64) -> Handle<T> {
-        Handle { index: bits as u32, generation: (bits >> 32) as u32, _of: PhantomData }
+        let [a, b, c, d, e, f, g, h] = bits.to_le_bytes();
+        Handle {
+            index: u32::from_le_bytes([a, b, c, d]),
+            generation: u32::from_le_bytes([e, f, g, h]),
+            _of: PhantomData,
+        }
     }
 }
 
@@ -118,7 +125,7 @@ impl<T> Entry<T> {
 
 /// Values named by generational [`Handle`]s, for one owner.
 pub struct Slab<T> {
-    entries: RegionVec<Entry<T>>,
+    entries: RegionColumn<Entry<T>>,
     free: u32,
     len: u32,
 }
@@ -126,11 +133,12 @@ pub struct Slab<T> {
 impl<T> Slab<T> {
     /// A slab of at most `max` values for `tag`, reserving their room and committing none.
     pub fn new(max: u32, tag: Tag) -> Result<Slab<T>, MemError> {
-        Ok(Slab { entries: RegionVec::new(max.min(NONE) as usize, tag)?, free: NONE, len: 0 })
+        let entries = RegionColumn::new(crate::index(max.min(NONE)), tag)?;
+        Ok(Slab { entries, free: NONE, len: 0 })
     }
 
     pub fn len(&self) -> usize {
-        self.len as usize
+        crate::index(self.len)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -146,34 +154,44 @@ impl<T> Slab<T> {
         self.entries.tag()
     }
 
-    /// Places the value `make` builds from its own handle.
+    /// Places the value `make` builds from its own handle. If `make` unwinds,
+    /// the handle it received stays stale even after this slot is reused.
     pub fn try_insert_with(
         &mut self,
         make: impl FnOnce(Handle<T>) -> T,
     ) -> Result<Handle<T>, MemError> {
-        if self.free != NONE {
-            let index = self.free;
-            let generation = self.entries[index as usize].generation + 1;
-            let handle = Handle { index, generation, _of: PhantomData };
-            let value = make(handle);
-            let entry = &mut self.entries[index as usize];
-            self.free = entry.next;
-            entry.value.write(value);
-            entry.generation = generation;
-            self.len += 1;
-            return Ok(handle);
+        if self.free == NONE {
+            let index = self.entries.len();
+            let slot = match u32::try_from(index) {
+                Ok(slot) if slot != NONE => slot,
+                Ok(_) | Err(_) => return Err(MemError::TooLarge {
+                    tag: self.tag(),
+                    what: "a slab's slot count",
+                    wanted: index,
+                }),
+            };
+            self.entries.try_push(Entry { generation: 0, next: NONE, value: MaybeUninit::uninit() })?;
+            self.free = slot;
         }
-        let index = self.entries.len();
-        let index =
-            u32::try_from(index).ok().filter(|&index| index != NONE).ok_or(MemError::TooLarge {
-                tag: self.tag(),
-                what: "a slab's slot count",
-                wanted: index,
-            })?;
-        let handle = Handle { index, generation: 1, _of: PhantomData };
-        self.entries.reserve(1)?;
+        let index = self.free;
+        let tag = self.tag();
+        let entry = self.entries.get_mut(crate::index(index)).ok_or(MemError::TooLarge {
+            tag,
+            what: "a slab's free slot index",
+            wanted: crate::index(index),
+        })?;
+        let generation = entry.generation + 1;
+        let handle = Handle { index, generation, _of: PhantomData };
+        // The callback can publish the handle before panicking. Leave the slot
+        // vacant at the next even generation, or retire it on its last use.
+        match generation.checked_add(1) {
+            Some(next) => entry.generation = next,
+            None => self.free = entry.next,
+        }
         let value = make(handle);
-        self.entries.push(Entry { generation: 1, next: NONE, value: MaybeUninit::new(value) });
+        self.free = entry.next;
+        entry.value.write(value);
+        entry.generation = generation;
         self.len += 1;
         Ok(handle)
     }
@@ -196,7 +214,7 @@ impl<T> Slab<T> {
     }
 
     fn entry(&self, handle: Handle<T>) -> Option<&Entry<T>> {
-        self.entries.get(handle.index as usize).filter(|entry| entry.holds(handle))
+        self.entries.get(crate::index(handle.index)).filter(|entry| entry.holds(handle))
     }
 
     /// The value `handle` names, if it is still there.
@@ -210,11 +228,11 @@ impl<T> Slab<T> {
 
     #[inline]
     pub fn get_mut(&mut self, handle: Handle<T>) -> Option<&mut T> {
-        let entry = self.entries.get_mut(handle.index as usize)?;
+        let entry = self.entries.get_mut(crate::index(handle.index))?;
         if !entry.holds(handle) {
             return None;
         }
-        // SAFETY: as for `get`.
+        // SAFETY: `holds` proves initialization and get_mut uniquely borrowed this slot.
         Some(unsafe { entry.value.assume_init_mut() })
     }
 
@@ -225,17 +243,18 @@ impl<T> Slab<T> {
     /// The handle of the value in slot `index`, if the slot holds one: for an owner that names
     /// its values by slot alone, such as an I/O tag that completes exactly once.
     pub fn handle_at(&self, index: u32) -> Option<Handle<T>> {
-        let entry = self.entries.get(index as usize)?;
+        let entry = self.entries.get(crate::index(index))?;
         entry.occupied().then_some(Handle { index, generation: entry.generation, _of: PhantomData })
     }
 
     /// Takes the value `handle` names out; every handle to it is stale from now on.
     pub fn remove(&mut self, handle: Handle<T>) -> Option<T> {
-        let entry = self.entries.get_mut(handle.index as usize)?;
+        let entry = self.entries.get_mut(crate::index(handle.index))?;
         if !entry.holds(handle) {
             return None;
         }
-        // SAFETY: as for `get`; the generation moves on below, so the value is read out once.
+        // SAFETY: `holds` proves initialization. Exclusive access lasts through the
+        // non-panicking transition to an even generation, preventing a second read or drop.
         let value = unsafe { entry.value.assume_init_read() };
         if entry.generation == u32::MAX {
             // Its next generation would wrap to one an old handle may hold: retire the slot.
@@ -251,10 +270,9 @@ impl<T> Slab<T> {
 
     /// Every value with its handle, in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (Handle<T>, &T)> {
-        self.entries.iter().enumerate().filter(|(_, entry)| entry.occupied()).map(
+        (0..NONE).zip(self.entries.iter()).filter(|(_, entry)| entry.occupied()).map(
             |(index, entry)| {
-                let handle =
-                    Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
+                let handle = Handle { index, generation: entry.generation, _of: PhantomData };
                 // SAFETY: the entry is occupied, so it holds a value.
                 (handle, unsafe { entry.value.assume_init_ref() })
             },
@@ -262,11 +280,10 @@ impl<T> Slab<T> {
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (Handle<T>, &mut T)> {
-        self.entries.iter_mut().enumerate().filter(|(_, entry)| entry.occupied()).map(
+        (0..NONE).zip(self.entries.iter_mut()).filter(|(_, entry)| entry.occupied()).map(
             |(index, entry)| {
-                let handle =
-                    Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
-                // SAFETY: the entry is occupied, so it holds a value.
+                let handle = Handle { index, generation: entry.generation, _of: PhantomData };
+                // SAFETY: the filter proves initialization and iter_mut yields disjoint slots.
                 (handle, unsafe { entry.value.assume_init_mut() })
             },
         )
@@ -274,26 +291,21 @@ impl<T> Slab<T> {
 
     /// Removes every value; every handle becomes stale.
     pub fn clear(&mut self) {
-        for index in 0..self.entries.len() {
-            let entry = &self.entries[index];
-            if entry.occupied() {
-                let handle =
-                    Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
+        for index in (0..NONE).take(self.entries.len()) {
+            if let Some(handle) = self.handle_at(index) {
                 drop(self.remove(handle));
             }
         }
     }
 }
 
-impl<T> Drop for Slab<T> {
+// RegionColumn's slice drop glue continues with the remaining entries if a T panics.
+impl<T> Drop for Entry<T> {
     fn drop(&mut self) {
-        if mem::needs_drop::<T>() {
-            for entry in self.entries.iter_mut() {
-                if entry.occupied() {
-                    // SAFETY: the entry holds a value, dropped once: the slab is going away.
-                    unsafe { entry.value.assume_init_drop() };
-                }
-            }
+        if mem::needs_drop::<T>() && self.occupied() {
+            // SAFETY: odd generation means initialized and never removed. This is the
+            // entry's sole drop and MaybeUninit has no drop glue for its contents.
+            unsafe { self.value.assume_init_drop() };
         }
     }
 }

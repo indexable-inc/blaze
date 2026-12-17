@@ -1,5 +1,5 @@
-//! Model tests (docs/plan/design/model-checker.md) of the tagged lock-free stack every pool
-//! and the chunk cache move batches through: 2 or 3 threads under every interleaving to the
+//! Model tests (docs/plan/design/model-checker.md) of the stack shared by pools and the
+//! chunk cache. Pops serialize while pushes stay lock-free. We check every interleaving to the
 //! preemption bound and every value C11 lets a load read, against a sequential model (the
 //! multiset of indices on the stack or held).
 
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use blaze_check::{model, thread};
 
 use crate::{
+    ok,
     stack::{Links, NONE, Stack},
     sync::atomic::AtomicU32,
 };
@@ -16,7 +17,7 @@ struct Table(Vec<AtomicU32>);
 
 impl Links for Table {
     fn link(&self, index: u32) -> &AtomicU32 {
-        &self.0[index as usize]
+        &self.0[crate::index(index)]
     }
 }
 
@@ -55,7 +56,7 @@ fn model_pops_and_pushes_from_two_threads_lose_nothing() {
         };
         let a = spawn(2);
         let b = spawn(3);
-        let (a, b) = (a.join().unwrap_or(None), b.join().unwrap_or(None));
+        let (a, b) = (ok(a.join()), ok(b.join()));
         assert!(a.is_some() && b.is_some(), "two items were on the stack for two pops");
         assert_eq!(drain(&stack, &links), vec![0, 1, 2, 3]);
     });
@@ -86,8 +87,8 @@ fn model_a_stale_top_does_not_link_a_popped_next() {
                 second
             })
         };
-        let popped = popper.join().unwrap_or(None);
-        let kept = shuffler.join().unwrap_or(None);
+        let popped = ok(popper.join());
+        let kept = ok(shuffler.join());
         let mut held: Vec<u32> = drain(&stack, &links);
         held.extend(popped);
         held.extend(kept);
@@ -121,8 +122,8 @@ fn model_a_pop_of_some_racing_a_chain_push_holds_each_item_once() {
                 stack.push_all(&back, &*links);
             })
         };
-        let mut held = popper.join().unwrap_or_default();
-        shuffler.join().unwrap_or(());
+        let mut held = ok(popper.join());
+        ok(shuffler.join());
         held.extend(drain(&stack, &links));
         held.sort_unstable();
         assert_eq!(held, vec![0, 1, 2, 3], "each item is on the stack or held by one thread");
@@ -151,8 +152,8 @@ fn model_a_pop_sees_what_its_pusher_wrote() {
                 stack.pop(&*links).map(|_| payload.load(crate::sync::atomic::Ordering::Relaxed))
             })
         };
-        pusher.join().ok();
-        if let Ok(Some(seen)) = popper.join() {
+        ok(pusher.join());
+        if let Some(seen) = ok(popper.join()) {
             assert_eq!(seen, 7, "the push's release orders the payload before the pop");
         }
     });

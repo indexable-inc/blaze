@@ -23,6 +23,7 @@
 //! The fixture, reader and walk are tests/foreign_abi_everywhere.rs's, which are
 //! tests/d106_records.rs's (one test file cannot use another's helpers).
 
+use crate::test_assert::{Must, MustErr};
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -55,7 +56,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OverflowChecks::Off, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -131,7 +132,7 @@ struct Fixture {
 fn fixture(text: &str) -> Fixture {
     let a = alloc();
     let files = [(String::from(ROOT), String::from(text))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "ladder", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
@@ -153,7 +154,7 @@ fn fixture(text: &str) -> Fixture {
 /// A FRESH reader of `f`'s records, as one `blaze run` process makes it.
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -534,7 +535,7 @@ fn a_bodiless_fn_in_a_body_is_refused_by_name() {
 }";
     let text = program(items, "holder()");
     let f = fixture(&text);
-    let e = try_walk(&f).expect_err("a fn with no body outside an `extern` block is refused");
+    let e = try_walk(&f).must_err("a fn with no body outside an `extern` block is refused");
     assert!(e.contains("a fn in a block `nobody`"), "the refusal names the item: {e}");
     // Its body by path (`holder`, under whatever the crate root's path is shown as).
     assert!(e.contains("declared in the body of") && e.contains("holder"), "the refusal names its body: {e}");
@@ -688,11 +689,11 @@ fn enum_with_more_than_64_const_discriminants_builds_row() {
     let a = alloc();
     let mut items = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), a);
     for i in 1..=80 {
-        writeln!(items, "const C{i}: i32 = {i};").expect("write enum source");
+        writeln!(items, "const C{i}: i32 = {i};").must("write enum source");
     }
     with alloc = a { items.push_str("#[repr(i32)]\nenum BigErrno {\n    Zero = 0,\n") };
     for i in 1..=80 {
-        writeln!(items, "    E{i} = C{i},").expect("write enum source");
+        writeln!(items, "    E{i} = C{i},").must("write enum source");
     }
     with alloc = a { items.push_str("}\n#[inline(never)]\nfn pick(e: BigErrno) -> i32 {\n    match e {\n        BigErrno::E80 => 3,\n        _ => 4,\n    }\n}\n") };
     walks_clean("big errno discriminants", &items, "pick(BigErrno::E80)");
@@ -832,7 +833,7 @@ fn handle_tip() -> i32 {{
     META.1
 }}"
     );
-    let refusal = try_walk(&fixture(&program(&items, "handle_tip()"))).expect_err("`file!()` in a body of a program with no package");
+    let refusal = try_walk(&fixture(&program(&items, "handle_tip()"))).must_err("`file!()` in a body of a program with no package");
     assert!(refusal.contains("HostError { ask: Place, why: Refused }"), "refused at the place question: {refusal}");
 }
 
@@ -1089,7 +1090,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     // and ZERO `check_body` invocations on the reading side.
     let names = reader(&f);
     let checking = Maker::new(names, Some(main_key), &b, alloc());
-    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).expect("rechecked double");
+    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).must("rechecked double");
     let reading = Maker::typed(names, Some(main_key), typing, &b, alloc());
     let mut twin = Twin::new(checking, reading, alloc());
     let mut store = MemoryStore::new_in(alloc());
@@ -1098,7 +1099,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(logged(names.records).is_empty(), "records log must be empty: {:?}", logged(names.records));
     assert!(counts.made > 0, "expected makes in walk: {counts}");
     assert_eq!(twin.compared, counts.make_calls(), "every entry must match byte-for-byte");
-    let program = twin.reading.program().expect("reading program");
+    let program = twin.reading.program().must("reading program");
     assert_eq!(program.counts().checked, 0, "cold reading maker must not run check_body");
 
     // 2. Inspect the emitted code entry of `use_foreign_statics` (byte-identical to the cold
@@ -1106,12 +1107,12 @@ pub extern \"C-unwind\" fn main() -> i32 {
     // (`Space::WeakOutside`).
     let use_row = (0..walk.len())
         .find(|&r| walk.tabled(r) == use_key)
-        .expect("use_foreign_statics reached by walk");
-    let use_code_key = walk.key(use_row).expect("use_foreign_statics code key");
+        .must("use_foreign_statics reached by walk");
+    let use_code_key = walk.key(use_row).must("use_foreign_statics code key");
     let bytes = blaze_ladder::code_records::entry_of(&store, use_code_key)
-        .expect("store read")
-        .expect("use_foreign_statics entry bytes");
-    let entry = blaze_ladder::code_records::EntryView::read(bytes).expect("valid EntryView");
+        .must("store read")
+        .must("use_foreign_statics entry bytes");
+    let entry = blaze_ladder::code_records::EntryView::read(bytes).must("valid EntryView");
     use blaze_code::record::Space;
     let mut saw_environ = false;
     let mut saw_pidfd_getpid = false;
@@ -1260,14 +1261,14 @@ pub extern \"C-unwind\" fn main() -> i32 {
     let (cold_walk, cold_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut cold_maker, alloc())
         .unwrap_or_else(|e| panic!("cold walk failed: {e}"));
     assert!(cold_counts.made > 0, "expected cold makes: {cold_counts}");
-    let cold_prog = cold_maker.program().expect("cold program");
+    let cold_prog = cold_maker.program().must("cold program");
 
     // Verify `environ` emitted `Space::Outside("environ")` and `register` emitted `Space::WeakOutside("__dso_handle")`.
     let check_target = |fn_key, want_space, want_name| {
-        let row = (0..cold_walk.len()).find(|&r| cold_walk.tabled(r) == fn_key).expect("fn reached");
-        let code_key = cold_walk.key(row).expect("fn code key");
-        let bytes = blaze_ladder::code_records::entry_of(&store, code_key).expect("store read").expect("entry bytes");
-        let entry = blaze_ladder::code_records::EntryView::read(bytes).expect("valid EntryView");
+        let row = (0..cold_walk.len()).find(|&r| cold_walk.tabled(r) == fn_key).must("fn reached");
+        let code_key = cold_walk.key(row).must("fn code key");
+        let bytes = blaze_ladder::code_records::entry_of(&store, code_key).must("store read").must("entry bytes");
+        let entry = blaze_ladder::code_records::EntryView::read(bytes).must("valid EntryView");
         let found = (0..entry.record.targets()).any(|i| {
             let t = entry.record.target(i);
             t.space == want_space && entry.record.name(t.symbol) == Some(want_name)
@@ -1280,7 +1281,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     // Control: `LOCAL_VAL` must be walked as a Rust static datum (not foreign).
     let local_static_row = (0..cold_walk.len())
         .find(|&r| cold_walk.kind(r) == blaze_ladder::body_ids::RowKind::Static)
-        .expect("control in-body Rust static LOCAL_VAL must be walked as a Rust static datum");
+        .must("control in-body Rust static LOCAL_VAL must be walked as a Rust static datum");
     let local_static_key = cold_walk.tabled(local_static_row);
     assert_eq!(cold_prog.foreign_static(local_static_key), None, "control Rust static must not be foreign");
 
@@ -1443,13 +1444,13 @@ pub extern \"C-unwind\" fn second_caller() -> i32 {
     let (cold_walk, cold_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut cold_maker, alloc())
         .unwrap_or_else(|e| panic!("cold walk failed: {e}"));
     assert!(cold_counts.made > 0, "expected cold makes: {cold_counts}");
-    let cold_prog = cold_maker.program().expect("cold program");
+    let cold_prog = cold_maker.program().must("cold program");
 
     let has_target_in = |fn_key, want_space, want_name| {
-        let row = (0..cold_walk.len()).find(|&r| cold_walk.tabled(r) == fn_key).expect("fn reached");
-        let code_key = cold_walk.key(row).expect("fn code key");
-        let bytes = blaze_ladder::code_records::entry_of(&store, code_key).expect("store read").expect("entry bytes");
-        let entry = blaze_ladder::code_records::EntryView::read(bytes).expect("valid EntryView");
+        let row = (0..cold_walk.len()).find(|&r| cold_walk.tabled(r) == fn_key).must("fn reached");
+        let code_key = cold_walk.key(row).must("fn code key");
+        let bytes = blaze_ladder::code_records::entry_of(&store, code_key).must("store read").must("entry bytes");
+        let entry = blaze_ladder::code_records::EntryView::read(bytes).must("valid EntryView");
         (0..entry.record.targets()).any(|i| {
             let t = entry.record.target(i);
             t.space == want_space && entry.record.name(t.symbol) == Some(want_name)
@@ -1477,7 +1478,7 @@ pub extern \"C-unwind\" fn second_caller() -> i32 {
     // Control: `LOCAL_VAL` walks as a Rust static datum (not foreign).
     let local_static_row = (0..cold_walk.len())
         .find(|&r| cold_walk.kind(r) == blaze_ladder::body_ids::RowKind::Static)
-        .expect("control Rust static LOCAL_VAL must be walked as RowKind::Static");
+        .must("control Rust static LOCAL_VAL must be walked as RowKind::Static");
     assert!(cold_prog.foreign_static(cold_walk.tabled(local_static_row)).is_none(), "control Rust static must not be foreign");
 
     // 2. Warm walk of `main` on a fresh `Maker`: 0 re-makes.
@@ -1609,7 +1610,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     let main_key = fn_named(&f, "main");
     let names = reader(&f);
     let checking = Maker::new(names, Some(main_key), &b, alloc());
-    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).expect("rechecked double");
+    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).must("rechecked double");
     let reading = Maker::typed(names, Some(main_key), typing, &b, alloc());
     let mut twin = Twin::new(checking, reading, alloc());
     let mut store = MemoryStore::new_in(alloc());
@@ -1619,7 +1620,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(counts.made > 0, "expected makes in walk: {counts}");
     assert_eq!(twin.compared, counts.make_calls(), "every entry must match byte-for-byte");
     assert_eq!(
-        twin.reading.program().expect("reading program").counts().checked,
+        twin.reading.program().must("reading program").counts().checked,
         0,
         "cold reading maker must not run check_body"
     );
@@ -1650,9 +1651,7 @@ impl blaze_ladder::code_records::CodeStore for OnlyEntry<'_, '_> {
         self.extra.put(class, key, bytes)
     }
     fn pointed(&self, key: blaze_ladder::code_records::CodeKey) -> Result<Option<blaze_ladder::code_records::CodeKey>, blaze_ladder::code_records::StoreError> {
-        if let Some(target) = self.seed.pointed(key)?
-            && target == self.keep
-        {
+        if let Some(target) = self.seed.pointed(key)?.filter(|target| *target == self.keep) {
             return Ok(Some(target));
         }
         self.extra.pointed(key)
@@ -1729,8 +1728,8 @@ pub extern \"C-unwind\" fn main() -> i32 {
 }
 ";
 
-    let plain_line = text.lines().position(|l| l.contains("PLAIN_CALL_LINE")).expect("plain line") + 1;
-    let tracked_outer_line = text.lines().position(|l| l.contains("TRACKED_OUTER_LINE")).expect("tracked line") + 1;
+    let plain_line = text.lines().position(|l| l.contains("PLAIN_CALL_LINE")).must("plain line") + 1;
+    let tracked_outer_line = text.lines().position(|l| l.contains("TRACKED_OUTER_LINE")).must("tracked line") + 1;
     assert_eq!(plain_line, 39, "update fixture line numbers if lines shift");
     assert_eq!(tracked_outer_line, 59, "update fixture line numbers if lines shift");
 
@@ -1739,7 +1738,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     let main_key = fn_named(&f, "main");
     let names = reader(&f);
     let checking = Maker::new(names, Some(main_key), &b, alloc());
-    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).expect("rechecked double");
+    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).must("rechecked double");
     let reading = Maker::typed(names, Some(main_key), typing, &b, alloc());
     let mut twin = Twin::new(checking, reading, alloc());
     let mut store = MemoryStore::new_in(alloc());
@@ -1749,7 +1748,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(counts.made > 0, "expected makes in walk: {counts}");
     assert_eq!(twin.compared, counts.make_calls(), "every entry must match byte-for-byte");
     assert_eq!(
-        twin.reading.program().expect("reading program").counts().checked,
+        twin.reading.program().must("reading program").counts().checked,
         0,
         "cold reading maker must not run check_body"
     );
@@ -1759,12 +1758,12 @@ pub extern \"C-unwind\" fn main() -> i32 {
     // fresh `MemoryStore` with ONLY `main`'s code entry so the fresh `Maker::typed` never touches
     // `PlainTrait` or `TrackedTrait` while building `main`, and must build `call_plain` and
     // `call_tracked` directly from cached `Typed` records.
-    let main_row = (0..walk.len()).find(|&r| walk.tabled(r) == main_key).expect("main row");
-    let main_code_key = walk.key(main_row).expect("main code key");
+    let main_row = (0..walk.len()).find(|&r| walk.tabled(r) == main_key).must("main row");
+    let main_code_key = walk.key(main_row).must("main code key");
     let mut main_only_store = OnlyEntry { seed: &store, keep: main_code_key, extra: MemoryStore::new_in(alloc()) };
     let names2 = reader(&f);
     let checking2 = Maker::new(names2, Some(main_key), &b, alloc());
-    let typing2 = FromRecord::rechecked(names2, Some(main_key), alloc()).expect("rechecked double 2");
+    let typing2 = FromRecord::rechecked(names2, Some(main_key), alloc()).must("rechecked double 2");
     let reading2 = Maker::typed(names2, Some(main_key), typing2, &b, alloc());
     let mut twin2 = Twin::new(checking2, reading2, alloc());
     let (_, counts2) = walk_records(main_key, &EveryItem, &mut main_only_store, &b, &producer(), &mut twin2, alloc())
@@ -1774,7 +1773,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(counts2.made >= 2, "expected cold makes for call_plain and call_tracked: {counts2}");
     assert_eq!(twin2.compared, counts2.make_calls(), "every cold impl entry must match byte-for-byte");
     assert_eq!(
-        twin2.reading.program().expect("reading2 program").counts().checked,
+        twin2.reading.program().must("reading2 program").counts().checked,
         0,
         "cold reading maker 2 must not run check_body"
     );
@@ -1847,7 +1846,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     let main_key = fn_named(&f, "main");
     let names = reader(&f);
     let checking = Maker::new(names, Some(main_key), &b, alloc());
-    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).expect("rechecked double");
+    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).must("rechecked double");
     let reading = Maker::typed(names, Some(main_key), typing, &b, alloc());
     let mut twin = Twin::new(checking, reading, alloc());
     let mut store = MemoryStore::new_in(alloc());
@@ -1857,7 +1856,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(counts.made > 0, "expected makes in walk: {counts}");
     assert_eq!(twin.compared, counts.make_calls(), "every entry must match byte-for-byte");
     assert_eq!(
-        twin.reading.program().expect("reading program").counts().checked,
+        twin.reading.program().must("reading program").counts().checked,
         0,
         "cold reading maker must not run check_body"
     );
@@ -1928,7 +1927,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     let main_key = fn_named(&f, "main");
     let names = reader(&f);
     let checking = Maker::new(names, Some(main_key), &b, alloc());
-    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).expect("rechecked double");
+    let typing = FromRecord::rechecked(names, Some(main_key), alloc()).must("rechecked double");
     let reading = Maker::typed(names, Some(main_key), typing, &b, alloc());
     let mut twin = Twin::new(checking, reading, alloc());
     let mut store = MemoryStore::new_in(alloc());
@@ -1938,7 +1937,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert!(counts.made > 0, "expected makes in walk: {counts}");
     assert_eq!(twin.compared, counts.make_calls(), "every entry must match byte-for-byte");
     assert_eq!(
-        twin.reading.program().expect("reading program").counts().checked,
+        twin.reading.program().must("reading program").counts().checked,
         0,
         "cold reading maker must not run check_body"
     );

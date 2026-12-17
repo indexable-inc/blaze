@@ -1,0 +1,84 @@
+{
+  "crate": "blaze-comptime-sys",
+  "status": "clean",
+  "edition_2026_11_ready": false,
+  "wave": 3,
+  "last_pr": 3944,
+  "fixed": [
+    {
+      "pr": 3922,
+      "lane": "H34",
+      "severity": "P1",
+      "summary": "Harden C-ABI entry points, reentrancy guards, Darwin/Linux stat & dirent layouts, descriptor/pipe lifecycle, env/spawn snapshots, and bounds validation",
+      "mechanism": "Added atomic reentrancy guard before borrowing layer, isolated exported data words, typed C entry points, validated slice/read/iovec bounds copying initialized prefixes only, corrected Darwin/Linux stat and dirent layouts/termination, independent copy-state handles and env mutation copies, writable argv provenance, native poll widths and variadic syscall dispatch, and fresh session on callback replacement in child.rs and c_export.rs; hardened live shared file contents, post-mutation path updates, host answer/length validation, fd/dup/pipe/status-flag/EOF lifecycle, shared-offset race guards, access-mode/append/truncate/pwrite checks, indexed env lookup with NUL validation, and snapshotted spawn actions with deferred child publication in sys.rs.",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-comptime-sys/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3944,
+      "lane": "H88",
+      "severity": "P1",
+      "summary": "Fix pipe request/reply lockstep framing, Cwd(None) startup, local wire-limit pre-flights, chunked getrandom, realpath(NULL) C allocation, and readdir_r bounds",
+      "mechanism": "Rejected unsolicited trailing pipe reply bytes while preserving fragmented frame reassembly and truncated-EOF classification in c_export.rs; allowed valid Cwd(None) grants to complete startup (failing relative lookups with ENOENT and supporting absolute spawn chdir) and enforced local pre-flight wire bounds on paths, env, spawn, stream writes, and /dev/null in sys.rs; chunked large getrandom/getentropy requests with accurate partial reporting, allocated C-owned NUL-terminated memory for realpath(_, NULL) compatible with system free, and capped readdir_r writes to caller-guaranteed capacity (distinguishing Darwin ERANGE from field overflow) in child.rs; added focused regression tests in c_export.rs, child.rs, and tests.rs.",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-comptime-sys/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H489",
+      "severity": "P2",
+      "summary": "Remove numeric casts and seven macros while preserving native C signatures and conversion semantics.",
+      "mechanism": "Replaced numeric casts with exact widening, checked bounds, explicit low bits and signed bit conversions across production and tests. Preserved pointer provenance and platform-specific mode, poll and character widths. Wrote native st_blksize widths and reserved u32::MAX for spawn action exhaustion so the C initializer reports ENOMEM before publishing a handle. Static source comparison covered C names, signatures and export attributes. No builds or tests ran. Mock replies now use guarded cap::Vec storage and report frame and host errors before returning TransportError::Frame.",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs",
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/sys.rs",
+        "crates/blaze-comptime-sys/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Two ABI generators remain. table_fns! centralizes raw function-pointer casts for 187 heterogeneous bindings. export_direct! shares typed forwarding, unsafe pointer conversion and export attributes across 179 declarations under target configurations. Expanding both would duplicate the casts and safety contracts at every binding. Production panics remain for unavailable child state, in-process exit and faults, callback teardown and missing bindings.",
+      "files": [
+        "crates/blaze-comptime-sys/src/child.rs",
+        "crates/blaze-comptime-sys/src/c_export.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "The outer test oracle still uses StdVec for owned, cloneable and debug-printable data. In production, a missing pending directory descriptor yields EBADF internally. close_pending marks the layer broken and maps this to Fault::Busy because the public fault variant carries state only.",
+      "files": [
+        "crates/blaze-comptime-sys/src/tests.rs",
+        "crates/blaze-comptime-sys/src/sys.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Pipe transport cannot distinguish unsolicited replies arriving strictly after pre-send poll without protocol request IDs.",
+      "files": [
+        "crates/blaze-comptime-sys/src/c_export.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical child-side POSIX/C-ABI system layer over blaze-comptime protocol v3 used by blaze-cli, blaze-launch-rt, blaze-launcher, and blaze-proc-macro."
+  },
+  "conclusions": [
+    "Full child C-ABI, descriptor lifecycle, stat/dirent layout, and spawn/env hardening completed (#3922).",
+    "Cross-crate seam audit with blaze-comptime verified all 148 macOS / 157 Linux C exports, protocol v3 framing, errno tables, and stat/dirent ABI, and fixed all 6 transport/startup/limit/C-ABI edge cases with regression tests (#3944)."
+  ]
+}

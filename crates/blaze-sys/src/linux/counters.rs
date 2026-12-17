@@ -9,6 +9,8 @@
 //!   (`perf_event_paranoid` above 2, a seccomp filter, no PMU in the VM) answers with an
 //!   [`Errno`], which the meter keeps as the counter's typed unavailability.
 
+use core::mem::{align_of, size_of, size_of_val};
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr,
@@ -39,7 +41,7 @@ pub fn getrusage(who: Who) -> Result<Rusage, Errno> {
     let mut usage = Rusage { user: [0; 2], system: [0; 2], max_rss_kb: 0, rest: [0; 13] };
     // SAFETY: the kernel writes one `struct rusage` (144 bytes of integers, any bytes valid)
     // into the live local given and keeps nothing.
-    raw::check(unsafe { raw::syscall2(nr::GETRUSAGE, who, core::ptr::from_mut(&mut usage) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::GETRUSAGE, who, core::ptr::addr_of_mut!(usage).expose_provenance()) })?;
     Ok(usage)
 }
 
@@ -59,6 +61,9 @@ struct PerfAttr {
     bp_type: u32,
     bp_addr: u64,
 }
+
+const PERF_ATTR_SIZE_VER0: u32 = 64;
+const _: () = assert!(size_of::<PerfAttr>() == raw::unsigned(PERF_ATTR_SIZE_VER0));
 
 /// `PERF_TYPE_HARDWARE`, and its `PERF_COUNT_HW_CPU_CYCLES` and `PERF_COUNT_HW_INSTRUCTIONS`.
 const HARDWARE: u32 = 0;
@@ -80,9 +85,9 @@ pub struct PerfCounters {
 }
 
 fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
-    let attr = PerfAttr {
+    let mut attr = PerfAttr {
         kind: HARDWARE,
-        size: size_of::<PerfAttr>() as u32,
+        size: PERF_ATTR_SIZE_VER0,
         config,
         sample_period: 0,
         sample_type: 0,
@@ -93,10 +98,10 @@ fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
         bp_addr: 0,
     };
     let group = group.map_or(usize::MAX, arg);
-    // SAFETY: the kernel reads `attr.size` bytes of the live local given and keeps nothing of
-    // it; pid 0 and cpu -1 are this thread on any CPU; the result is a new descriptor.
+    // SAFETY: the kernel can read all 64 bytes and write its expected size on
+    // E2BIG. It retains no pointer and returns a fresh descriptor on success.
     owned(unsafe {
-        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::from_ref(&attr) as usize, 0, usize::MAX, group, FD_CLOEXEC)
+        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::addr_of_mut!(attr).expose_provenance(), 0, usize::MAX, group, FD_CLOEXEC)
     })
 }
 
@@ -160,11 +165,13 @@ pub struct PerfEventAttr {
     pub reserved_2: u16,
 }
 
+const PERF_ATTR_SIZE_VER5: u32 = 112;
+
 impl PerfEventAttr {
     /// Every field 0 and `size` this struct's: the start of an attribute.
     pub const ZERO: PerfEventAttr = PerfEventAttr {
         kind: 0,
-        size: size_of::<PerfEventAttr>() as u32,
+        size: PERF_ATTR_SIZE_VER5,
         config: 0,
         sample_period_or_freq: 0,
         sample_type: 0,
@@ -187,7 +194,7 @@ impl PerfEventAttr {
 
 // linux/perf_event.h, PERF_ATTR_SIZE_VER5; the same on x86-64 and aarch64.
 const _: () = {
-    assert!(size_of::<PerfEventAttr>() == 112);
+    assert!(size_of::<PerfEventAttr>() == raw::unsigned(PERF_ATTR_SIZE_VER5));
     assert!(align_of::<PerfEventAttr>() == 8);
     assert!(core::mem::offset_of!(PerfEventAttr, kind) == 0);
     assert!(core::mem::offset_of!(PerfEventAttr, size) == 4);
@@ -210,59 +217,75 @@ const _: () = {
     assert!(core::mem::offset_of!(PerfEventAttr, reserved_2) == 110);
 };
 
-flag_set! {
-    /// `perf_event_attr`'s bit fields (linux/perf_event.h), as [`PerfEventAttr::flags`] holds
-    /// them.
-    PerfAttrFlags: u64 {
-        /// `disabled`: off until enabled.
-        DISABLED = 1 << 0;
-        /// `inherit`: children count too.
-        INHERIT = 1 << 1;
-        /// `exclude_user`.
-        EXCLUDE_USER = 1 << 4;
-        /// `exclude_kernel`: user mode only (allowed at `perf_event_paranoid` 2).
-        EXCLUDE_KERNEL = 1 << 5;
-        /// `exclude_hv`.
-        EXCLUDE_HV = 1 << 6;
-        /// `exclude_idle`.
-        EXCLUDE_IDLE = 1 << 7;
-        /// `mmap`: `PERF_RECORD_MMAP` records.
-        MMAP = 1 << 8;
-        /// `comm`: `PERF_RECORD_COMM` records.
-        COMM = 1 << 9;
-        /// `freq`: `sample_freq`, not `sample_period`.
-        FREQ = 1 << 10;
-        /// `enable_on_exec`.
-        ENABLE_ON_EXEC = 1 << 12;
-        /// `task`: fork and exit records.
-        TASK = 1 << 13;
-        /// `watermark`: `wakeup_watermark`, not `wakeup_events`.
-        WATERMARK = 1 << 14;
-        /// `sample_id_all`: every record carries the sample id fields.
-        SAMPLE_ID_ALL = 1 << 18;
-        /// `exclude_callchain_kernel`.
-        EXCLUDE_CALLCHAIN_KERNEL = 1 << 21;
-        /// `exclude_callchain_user`.
-        EXCLUDE_CALLCHAIN_USER = 1 << 22;
-        /// `use_clockid`: times on [`PerfEventAttr::clockid`].
-        USE_CLOCKID = 1 << 25;
-        /// `context_switch`: `PERF_RECORD_SWITCH` records.
-        CONTEXT_SWITCH = 1 << 26;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PerfAttrFlagsDomain {}
+
+impl crate::flags::Domain for PerfAttrFlagsDomain {
+    const NAME: &'static str = "PerfAttrFlags";
 }
 
-flag_set! {
-    /// `perf_event_open`'s flags (`PERF_FLAG_*`).
-    PerfOpenFlags: usize {
-        /// `PERF_FLAG_FD_NO_GROUP`.
-        FD_NO_GROUP = 1 << 0;
-        /// `PERF_FLAG_FD_OUTPUT`.
-        FD_OUTPUT = 1 << 1;
-        /// `PERF_FLAG_PID_CGROUP`: `pid` is a cgroup's directory descriptor.
-        PID_CGROUP = 1 << 2;
-        /// `PERF_FLAG_FD_CLOEXEC`.
-        FD_CLOEXEC = 1 << 3;
-    }
+/// `perf_event_attr`'s bit fields (linux/perf_event.h), as [`PerfEventAttr::flags`] holds
+/// them.
+pub type PerfAttrFlags = crate::flags::Flags<u64, PerfAttrFlagsDomain>;
+
+impl PerfAttrFlags {
+    /// `disabled`: off until enabled.
+    pub const DISABLED: Self = Self::from_bits(1 << 0);
+    /// `inherit`: children count too.
+    pub const INHERIT: Self = Self::from_bits(1 << 1);
+    /// `exclude_user`.
+    pub const EXCLUDE_USER: Self = Self::from_bits(1 << 4);
+    /// `exclude_kernel`: user mode only (allowed at `perf_event_paranoid` 2).
+    pub const EXCLUDE_KERNEL: Self = Self::from_bits(1 << 5);
+    /// `exclude_hv`.
+    pub const EXCLUDE_HV: Self = Self::from_bits(1 << 6);
+    /// `exclude_idle`.
+    pub const EXCLUDE_IDLE: Self = Self::from_bits(1 << 7);
+    /// `mmap`: `PERF_RECORD_MMAP` records.
+    pub const MMAP: Self = Self::from_bits(1 << 8);
+    /// `comm`: `PERF_RECORD_COMM` records.
+    pub const COMM: Self = Self::from_bits(1 << 9);
+    /// `freq`: `sample_freq`, not `sample_period`.
+    pub const FREQ: Self = Self::from_bits(1 << 10);
+    /// `enable_on_exec`.
+    pub const ENABLE_ON_EXEC: Self = Self::from_bits(1 << 12);
+    /// `task`: fork and exit records.
+    pub const TASK: Self = Self::from_bits(1 << 13);
+    /// `watermark`: `wakeup_watermark`, not `wakeup_events`.
+    pub const WATERMARK: Self = Self::from_bits(1 << 14);
+    /// `sample_id_all`: every record carries the sample id fields.
+    pub const SAMPLE_ID_ALL: Self = Self::from_bits(1 << 18);
+    /// `exclude_callchain_kernel`.
+    pub const EXCLUDE_CALLCHAIN_KERNEL: Self = Self::from_bits(1 << 21);
+    /// `exclude_callchain_user`.
+    pub const EXCLUDE_CALLCHAIN_USER: Self = Self::from_bits(1 << 22);
+    /// `use_clockid`: times on [`PerfEventAttr::clockid`].
+    pub const USE_CLOCKID: Self = Self::from_bits(1 << 25);
+    /// `context_switch`: `PERF_RECORD_SWITCH` records.
+    pub const CONTEXT_SWITCH: Self = Self::from_bits(1 << 26);
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PerfOpenFlagsDomain {}
+
+impl crate::flags::Domain for PerfOpenFlagsDomain {
+    const NAME: &'static str = "PerfOpenFlags";
+}
+
+/// `perf_event_open`'s flags (`PERF_FLAG_*`).
+pub type PerfOpenFlags = crate::flags::Flags<usize, PerfOpenFlagsDomain>;
+
+impl PerfOpenFlags {
+    /// `PERF_FLAG_FD_NO_GROUP`.
+    pub const FD_NO_GROUP: Self = Self::from_bits(1 << 0);
+    /// `PERF_FLAG_FD_OUTPUT`.
+    pub const FD_OUTPUT: Self = Self::from_bits(1 << 1);
+    /// `PERF_FLAG_PID_CGROUP`: `pid` is a cgroup's directory descriptor.
+    pub const PID_CGROUP: Self = Self::from_bits(1 << 2);
+    /// `PERF_FLAG_FD_CLOEXEC`.
+    pub const FD_CLOEXEC: Self = Self::from_bits(1 << 3);
 }
 
 /// `perf_event_open(attr, pid, cpu, group, flags)`, the general form: an event as `attr`
@@ -286,17 +309,16 @@ pub fn perf_event_open(
 ) -> Result<OwnedFd, Errno> {
     let group = group.map_or(usize::MAX, arg);
     // The size is this struct's, whatever the caller wrote: the kernel reads no byte past it.
-    let attr = PerfEventAttr { size: size_of::<PerfEventAttr>() as u32, ..*attr };
-    // SAFETY: the kernel reads `attr.size` bytes of the live local (all of it) and keeps
-    // nothing of it; an address it finds in `config1` (a probe's name) it reads with its own
-    // checks (`copy_from_user`), never writing this process's memory; the result is a new
-    // descriptor.
+    let mut attr = PerfEventAttr { size: PERF_ATTR_SIZE_VER5, ..*attr };
+    // SAFETY: the initialized local is readable for size bytes and writable
+    // for size negotiation on E2BIG. The kernel checks probe names itself,
+    // retains no user pointer and returns a fresh descriptor on success.
     owned(unsafe {
         raw::syscall5(
             nr::PERF_EVENT_OPEN,
-            core::ptr::from_ref(&attr) as usize,
-            pid as isize as usize,
-            cpu as isize as usize,
+            core::ptr::addr_of_mut!(attr).expose_provenance(),
+            raw::signed(pid),
+            raw::signed(cpu),
             group,
             flags.bits(),
         )
@@ -310,7 +332,7 @@ pub fn perf_counters_read(leader: Fd) -> Result<(u64, u64), Errno> {
     // `PERF_FORMAT_GROUP` without other bits: `nr`, then each counter's value.
     let mut read = [0u64; 3];
     // SAFETY: the kernel writes at most 24 bytes into the live local of 24 bytes.
-    let got = raw::check(unsafe { raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr() as usize, size_of_val(&read)) })?;
+    let got = raw::check(unsafe { raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr().expose_provenance(), size_of_val(&read)) })?;
     let [count, insns, cycles] = read;
     if got != size_of_val(&read) || count != 2 {
         return Err(Errno::Inval);

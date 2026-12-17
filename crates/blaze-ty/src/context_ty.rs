@@ -19,10 +19,12 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_int::Cast;
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased};
 
 use crate::cx::TyCx;
-use crate::ids::{Mutability, Ty};
+use crate::guarded::GuardedVec;
+use crate::ids::{Mutability, Region, Ty};
 use crate::type_set::erase_regions;
 use crate::tys::{TyKind, Tys};
 
@@ -31,6 +33,10 @@ pub const MAX_CONTEXT_PARAMS: usize = 64;
 
 /// Maximum lexical nesting depth of `with(...)` frames tracked by [`ContextScope`] (Rule 18).
 pub const MAX_SCOPE_DEPTH: usize = 256;
+
+// Clause construction and frame entry enforce these bounds before storing entries.
+const _: () = assert!(MAX_CONTEXT_PARAMS <= Cast::<u32, usize>::widen(u32::MAX));
+const _: () = assert!(MAX_SCOPE_DEPTH <= Cast::<u32, usize>::widen(u32::MAX));
 
 /// Number of general-purpose ABI argument registers before spilling to stack slots (AAPCS64 `x0..x7`).
 pub const ABI_REGISTER_SLOTS: u8 = 8;
@@ -202,39 +208,39 @@ pub enum ContextCoercion {
 /// Two signatures requiring the same context types in different source orders
 /// (`using cx: &Cx, alloc: Alloc` vs `using alloc: Alloc, cx: &Cx`) produce identical
 /// [`ContextClause`]s and identical [`ContextLoweringPlan`]s.
-#[derive(Debug)]
 pub struct ContextClause<A: Allocator> {
     /// Strictly ascending by `param.ty`, with no duplicate `ty`.
-    params: Vec<ContextParam, A>,
+    params: Vec<ContextParam>,
+    storage: Erased<A>,
+}
+
+impl<A: Allocator> Drop for ContextClause<A> {
+    fn drop(&mut self) {
+        with alloc = self.storage.handle() {
+            self.params.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for ContextClause<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextClause")
+            .field("params", &self.params.as_slice())
+            .finish()
+    }
 }
 
 impl<A: Allocator> ContextClause<A> {
     /// Constructs an empty context clause (no `using` requirements).
     #[inline]
     pub const fn empty_in(alloc: A) -> Self {
-        Self { params: Vec::new_in(alloc) }
+        Self { params: Vec::new(), storage: Erased::new(alloc) }
     }
 
     /// Canonicalizes an unordered slice of [`ContextParam`]s into a sorted, duplicate-free
     /// [`ContextClause`], rejecting duplicate types and clauses above [`MAX_CONTEXT_PARAMS`].
     pub fn from_params_in(raw: &[ContextParam], alloc: A) -> Result<Self, ContextError> {
-        if raw.len() > MAX_CONTEXT_PARAMS {
-            return Err(ContextError::TooManyParams {
-                count: raw.len(),
-                limit: MAX_CONTEXT_PARAMS,
-            });
-        }
-        let mut params = Vec::with_capacity_in(raw.len(), alloc);
-        params.extend_from_slice(raw);
-        params.sort_unstable_by_key(|p| p.ty);
-        for window in params.windows(2) {
-            if let [prev, cur] = window
-                && prev.ty == cur.ty
-            {
-                return Err(ContextError::DuplicateType { ty: cur.ty });
-            }
-        }
-        Ok(Self { params })
+        Self::canonicalize_in(raw, alloc, core::convert::identity)
     }
 
     /// Canonicalizes an unordered slice of [`ContextParam`]s after erasing all regions in each
@@ -245,31 +251,39 @@ impl<A: Allocator> ContextClause<A> {
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<Self, ContextError> {
+        Self::canonicalize_in(raw, alloc, |ty| erase_regions(cx, ty, scratch))
+    }
+
+    fn canonicalize_in(
+        raw: &[ContextParam],
+        alloc: A,
+        mut canonical_ty: impl FnMut(Ty) -> Ty,
+    ) -> Result<Self, ContextError> {
         if raw.len() > MAX_CONTEXT_PARAMS {
             return Err(ContextError::TooManyParams {
                 count: raw.len(),
                 limit: MAX_CONTEXT_PARAMS,
             });
         }
-        let mut params = Vec::with_capacity_in(raw.len(), alloc);
-        for &param in raw {
-            let erased = erase_regions(cx, param.ty, scratch);
-            params.push(ContextParam { ty: erased, ..param });
-        }
-        params.sort_unstable_by_key(|p| p.ty);
-        for window in params.windows(2) {
-            if let [prev, cur] = window
-                && prev.ty == cur.ty
-            {
-                return Err(ContextError::DuplicateType { ty: cur.ty });
+        let mut clause = Self::empty_in(alloc);
+        with alloc = clause.storage.handle() {
+            clause.params.reserve_exact(raw.len());
+            for &param in raw {
+                clause.params.push(ContextParam { ty: canonical_ty(param.ty), ..param });
             }
         }
-        Ok(Self { params })
+        clause.params.as_mut_slice().sort_unstable_by_key(|p| p.ty);
+        for window in clause.params().windows(2) {
+            if window[0].ty == window[1].ty {
+                return Err(ContextError::DuplicateType { ty: window[1].ty });
+            }
+        }
+        Ok(clause)
     }
 
     /// Inserts one [`ContextParam`] maintaining sorted, deduplicated canonical order.
     pub fn insert(&mut self, param: ContextParam) -> Result<(), ContextError> {
-        match self.params.binary_search_by_key(&param.ty, |p| p.ty) {
+        match self.params().binary_search_by_key(&param.ty, |p| p.ty) {
             Ok(_) => Err(ContextError::DuplicateType { ty: param.ty }),
             Err(idx) => {
                 if self.params.len() >= MAX_CONTEXT_PARAMS {
@@ -278,7 +292,7 @@ impl<A: Allocator> ContextClause<A> {
                         limit: MAX_CONTEXT_PARAMS,
                     });
                 }
-                self.params.insert_shift(idx, param);
+                with alloc = self.storage.handle() { self.params.insert_shift(idx, param); }
                 Ok(())
             }
         }
@@ -305,14 +319,14 @@ impl<A: Allocator> ContextClause<A> {
     /// O(log N) lookup of a context parameter by its canonical [`Ty`].
     #[inline]
     pub fn get(&self, ty: Ty) -> Option<ContextParam> {
-        let idx = self.params.binary_search_by_key(&ty, |p| p.ty).ok()?;
-        self.params.get(idx).copied()
+        let idx = self.params().binary_search_by_key(&ty, |p| p.ty).ok()?;
+        self.params().get(idx).copied()
     }
 
     /// Returns `true` iff `ty` appears in this clause.
     #[inline]
     pub fn contains(&self, ty: Ty) -> bool {
-        self.params.binary_search_by_key(&ty, |p| p.ty).is_ok()
+        self.params().binary_search_by_key(&ty, |p| p.ty).is_ok()
     }
 
     /// Subset satisfaction (`self ⊇ callee`): returns `Ok(())` iff every context parameter
@@ -361,7 +375,10 @@ impl<A: Allocator> ContextClause<A> {
     ) -> Result<ContextClause<C>, ContextError> {
         let a = self.params.as_slice();
         let b = other.params.as_slice();
-        let mut out = Vec::with_capacity_in(a.len().saturating_add(b.len()), alloc);
+        let mut out = ContextClause::empty_in(alloc);
+        with alloc = out.storage.handle() {
+            out.params.reserve_exact(a.len().saturating_add(b.len()));
+        }
         let mut i: usize = 0;
         let mut j: usize = 0;
 
@@ -378,6 +395,9 @@ impl<A: Allocator> ContextClause<A> {
                 Ordering::Equal => {
                     i += 1;
                     j += 1;
+                    if pa.name.is_some() && pb.name.is_some() && pa.name != pb.name {
+                        return Err(ContextError::AmbiguousBinding { ty: pa.ty });
+                    }
                     let mutability = match (pa.mutability, pb.mutability) {
                         (Mutability::Not, Mutability::Not) => Mutability::Not,
                         (Mutability::Mut, Mutability::Not)
@@ -398,7 +418,7 @@ impl<A: Allocator> ContextClause<A> {
                     limit: MAX_CONTEXT_PARAMS,
                 });
             }
-            out.push(merged);
+            with alloc = out.storage.handle() { out.params.push(merged); }
         }
         while let Some(&pa) = a.get(i) {
             if out.len() >= MAX_CONTEXT_PARAMS {
@@ -407,7 +427,7 @@ impl<A: Allocator> ContextClause<A> {
                     limit: MAX_CONTEXT_PARAMS,
                 });
             }
-            out.push(pa);
+            with alloc = out.storage.handle() { out.params.push(pa); }
             i += 1;
         }
         while let Some(&pb) = b.get(j) {
@@ -417,18 +437,16 @@ impl<A: Allocator> ContextClause<A> {
                     limit: MAX_CONTEXT_PARAMS,
                 });
             }
-            out.push(pb);
+            with alloc = out.storage.handle() { out.params.push(pb); }
             j += 1;
         }
-        Ok(ContextClause { params: out })
+        Ok(out)
     }
 
     /// Checks that none of the `escaped_tys` correspond to a `non_escaping` parameter in `self`.
     pub fn check_no_escape(&self, escaped_tys: &[Ty]) -> Result<(), ContextError> {
         for &ty in escaped_tys {
-            if let Some(param) = self.get(ty)
-                && param.non_escaping
-            {
+            if self.get(ty).is_some_and(|param| param.non_escaping) {
                 return Err(ContextError::EscapesScope { ty });
             }
         }
@@ -488,12 +506,30 @@ pub struct LoweredContextSlot {
 
 /// Deterministic ABI lowering plan mapping every [`ContextParam`] of a [`ContextClause`] to a
 /// hidden leading or trailing register/stack parameter index with **zero TLS overhead**.
-#[derive(Debug)]
 pub struct ContextLoweringPlan<A: Allocator> {
     position: LoweringPosition,
     explicit_param_count: u32,
     /// Sorted strictly ascending by `slot.param.ty` (inheriting [`ContextClause`] order).
-    slots: Vec<LoweredContextSlot, A>,
+    slots: Vec<LoweredContextSlot>,
+    storage: Erased<A>,
+}
+
+impl<A: Allocator> Drop for ContextLoweringPlan<A> {
+    fn drop(&mut self) {
+        with alloc = self.storage.handle() {
+            self.slots.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for ContextLoweringPlan<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextLoweringPlan")
+            .field("position", &self.position)
+            .field("explicit_param_count", &self.explicit_param_count)
+            .field("slots", &self.slots.as_slice())
+            .finish()
+    }
 }
 
 impl<A: Allocator> ContextLoweringPlan<A> {
@@ -506,25 +542,29 @@ impl<A: Allocator> ContextLoweringPlan<A> {
         alloc: A,
     ) -> Self {
         let params = clause.params();
-        let mut slots = Vec::with_capacity_in(params.len(), alloc);
+        let hidden = Cast::<usize, u32>::truncate(params.len());
+        assert!(explicit_param_count <= u32::MAX - hidden, "context ABI parameter count exceeds u32");
+        let mut plan = Self { position, explicit_param_count, slots: Vec::new(), storage: Erased::new(alloc) };
+        with alloc = plan.storage.handle() { plan.slots.reserve_exact(params.len()); }
         let reg_limit = Cast::<u8, u32>::widen(ABI_REGISTER_SLOTS);
 
-        for (idx, &param) in params.iter().enumerate() {
-            let ordinal = u32::try_from(idx).unwrap_or(u32::MAX);
+        for (ordinal, &param) in (0..hidden).zip(params) {
             let abi_param_index = match position {
                 LoweringPosition::Leading => ordinal,
-                LoweringPosition::Trailing => explicit_param_count.saturating_add(ordinal),
+                LoweringPosition::Trailing => explicit_param_count + ordinal,
             };
             let passing_mode = if abi_param_index < reg_limit {
-                let reg = u8::try_from(abi_param_index).unwrap_or(ABI_REGISTER_SLOTS);
+                let reg = Cast::<u32, u8>::truncate(abi_param_index);
                 ContextPassMode::Register(reg)
             } else {
-                ContextPassMode::StackSlot(abi_param_index.saturating_sub(reg_limit))
+                ContextPassMode::StackSlot(abi_param_index - reg_limit)
             };
-            slots.push(LoweredContextSlot { param, abi_param_index, passing_mode });
+            with alloc = plan.storage.handle() {
+                plan.slots.push(LoweredContextSlot { param, abi_param_index, passing_mode });
+            }
         }
 
-        Self { position, explicit_param_count, slots }
+        plan
     }
 
     /// Placement of hidden context parameters (`Leading` or `Trailing`).
@@ -542,8 +582,8 @@ impl<A: Allocator> ContextLoweringPlan<A> {
     /// Total ABI parameter count (explicit + hidden context parameters).
     #[inline]
     pub fn total_abi_params(&self) -> u32 {
-        let ctx_len = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
-        self.explicit_param_count.saturating_add(ctx_len)
+        let ctx_len = Cast::<usize, u32>::truncate(self.slots.len());
+        self.explicit_param_count + ctx_len
     }
 
     /// Maps an explicit source parameter index (`0..explicit_param_count`) to its lowered ABI index.
@@ -554,8 +594,8 @@ impl<A: Allocator> ContextLoweringPlan<A> {
         }
         match self.position {
             LoweringPosition::Leading => {
-                let ctx_len = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
-                Some(ctx_len.saturating_add(explicit_idx))
+                let ctx_len = Cast::<usize, u32>::truncate(self.slots.len());
+                Some(ctx_len + explicit_idx)
             }
             LoweringPosition::Trailing => Some(explicit_idx),
         }
@@ -570,8 +610,8 @@ impl<A: Allocator> ContextLoweringPlan<A> {
     /// O(log N) lookup of the lowered ABI slot for context type `ty`.
     #[inline]
     pub fn slot_for_ty(&self, ty: Ty) -> Option<LoweredContextSlot> {
-        let idx = self.slots.binary_search_by_key(&ty, |s| s.param.ty).ok()?;
-        self.slots.get(idx).copied()
+        let idx = self.slots().binary_search_by_key(&ty, |s| s.param.ty).ok()?;
+        self.slots().get(idx).copied()
     }
 
     /// Always `false`: Blaze context parameters lower strictly to hidden ABI arguments with zero
@@ -620,22 +660,48 @@ pub struct ResolvedBinding {
 /// Lexical stack of active context bindings supporting `with(...)` shadowing, `&mut T -> &T`
 /// reborrow coercion, subset satisfaction (`caller_clause ⊇ callee_clause`), ambiguity detection,
 /// and `&mut` aliasing rejection.
-#[derive(Debug)]
 pub struct ContextScope<A: Allocator> {
     /// Flat stack of bindings across all open lexical frames.
-    bindings: Vec<ScopeBinding, A>,
+    bindings: Vec<ScopeBinding>,
     /// Start index into `bindings` for each open lexical frame (frame `0` starts at `0`).
-    frame_marks: Vec<usize, A>,
+    frame_marks: Vec<usize>,
     /// Monotonic counter issuing [`BindingId`]s.
     next_id: u32,
+    storage: Erased<A>,
+}
+
+impl<A: Allocator> Drop for ContextScope<A> {
+    fn drop(&mut self) {
+        let alloc = self.storage.handle();
+        let _frame_marks = crate::GuardedVec::take_from(&mut self.frame_marks, alloc);
+        let _bindings = crate::GuardedVec::take_from(&mut self.bindings, alloc);
+    }
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for ContextScope<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextScope")
+            .field("bindings", &self.bindings.as_slice())
+            .field("frame_marks", &self.frame_marks.as_slice())
+            .field("next_id", &self.next_id)
+            .finish()
+    }
 }
 
 impl<A: Allocator + Copy> ContextScope<A> {
     /// Creates an empty lexical context scope with root frame `0`.
     pub fn new_in(alloc: A) -> Self {
-        let mut frame_marks = Vec::with_capacity_in(8, alloc);
-        frame_marks.push(0);
-        Self { bindings: Vec::new_in(alloc), frame_marks, next_id: 0 }
+        let mut scope = Self {
+            bindings: Vec::new(),
+            frame_marks: Vec::new(),
+            next_id: 0,
+            storage: Erased::new(alloc),
+        };
+        with alloc = scope.storage.handle() {
+            scope.frame_marks.reserve_exact(8);
+            scope.frame_marks.push(0);
+        }
+        scope
     }
 
     /// Initializes a lexical context scope whose root frame `0` holds the enclosing function's
@@ -656,7 +722,7 @@ impl<A: Allocator> ContextScope<A> {
     /// Number of currently active lexical frames (`>= 1`; `1` means root frame only).
     #[inline]
     pub fn depth(&self) -> u32 {
-        u32::try_from(self.frame_marks.len()).unwrap_or(u32::MAX)
+        Cast::<usize, u32>::truncate(self.frame_marks.len())
     }
 
     /// Total number of active bindings across all open lexical frames.
@@ -676,8 +742,8 @@ impl<A: Allocator> ContextScope<A> {
         if self.frame_marks.len() >= MAX_SCOPE_DEPTH {
             return Err(ContextError::ScopeDepthExceeded { limit: MAX_SCOPE_DEPTH });
         }
-        let new_depth = u32::try_from(self.frame_marks.len()).unwrap_or(u32::MAX);
-        self.frame_marks.push(self.bindings.len());
+        let new_depth = self.depth();
+        with alloc = self.storage.handle() { self.frame_marks.push(self.bindings.len()); }
         Ok(new_depth)
     }
 
@@ -699,28 +765,34 @@ impl<A: Allocator> ContextScope<A> {
     /// Adds one context binding to the current innermost lexical frame.
     pub fn bind(&mut self, param: ContextParam) -> Result<BindingId, ContextError> {
         let id = BindingId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        let depth = u32::try_from(self.frame_marks.len().saturating_sub(1)).unwrap_or(u32::MAX);
-        self.bindings.push(ScopeBinding { id, param, depth });
+        self.next_id = self.next_id.checked_add(1).ok_or(ContextError::TooManyParams {
+            count: Cast::<u32, usize>::widen(self.next_id).saturating_add(1),
+            limit: Cast::<u32, usize>::widen(u32::MAX),
+        })?;
+        let depth = self.depth() - 1;
+        with alloc = self.storage.handle() { self.bindings.push(ScopeBinding { id, param, depth }); }
         Ok(id)
     }
 
     /// Convenience helper: pushes a new `with(...)` lexical frame and binds every entry in `params`.
     pub fn push_with_frame(&mut self, params: &[ContextParam]) -> Result<u32, ContextError> {
         let depth = self.push_frame()?;
+        let first_id = self.next_id;
         for &param in params {
-            let _ = self.bind(param)?;
+            if let Err(err) = self.bind(param) {
+                self.pop_frame();
+                self.next_id = first_id;
+                return Err(err);
+            }
         }
         Ok(depth)
     }
 
     /// Returns the slice of bindings in lexical frame `frame_idx`.
     fn frame_slice(&self, frame_idx: usize) -> &[ScopeBinding] {
-        let Some(&start) = self.frame_marks.get(frame_idx) else {
-            return &[];
-        };
-        let end = self.frame_marks.get(frame_idx.saturating_add(1)).copied().unwrap_or(self.bindings.len());
-        self.bindings.get(start..end).unwrap_or(&[])
+        let start = self.frame_marks.as_slice()[frame_idx];
+        let end = self.frame_marks.as_slice().get(frame_idx.saturating_add(1)).copied().unwrap_or(self.bindings.len());
+        &self.bindings.as_slice()[start..end]
     }
 
     /// Resolves one required [`ContextParam`] strictly from the lexical stack (innermost frame
@@ -791,7 +863,10 @@ impl<A: Allocator> ContextScope<A> {
         tys: &Tys<'_>,
         req: ContextParam,
     ) -> Result<ResolvedBinding, ContextError> {
-        let (req_base, req_mut) = unwrap_ref_in_tys(tys, req.ty, req.mutability);
+        let (req_base, req_region, req_mut) = unwrap_ref_in_tys(tys, req);
+        if req_region.is_some() && req.is_mut() && req_mut == Mutability::Not {
+            return Err(ContextError::MissingContext { required: req.ty });
+        }
         let mut frame_idx = self.frame_marks.len();
         while frame_idx > 0 {
             frame_idx -= 1;
@@ -802,9 +877,8 @@ impl<A: Allocator> ContextScope<A> {
             let mut name_match_count: usize = 0;
 
             for &binding in frame {
-                let (avail_base, avail_mut) =
-                    unwrap_ref_in_tys(tys, binding.param.ty, binding.param.mutability);
-                if avail_base == req_base {
+                let (avail_base, avail_region, avail_mut) = unwrap_ref_in_tys(tys, binding.param);
+                if avail_base == req_base && avail_region.is_some() == req_region.is_some() {
                     matched = Some((binding, avail_mut));
                     match_count += 1;
                     if req.name.is_some() && binding.param.name == req.name {
@@ -832,6 +906,9 @@ impl<A: Allocator> ContextScope<A> {
                 return Err(ContextError::AmbiguousBinding { ty: req.ty });
             };
 
+            if req_mut == Mutability::Mut && !chosen.param.is_mut() {
+                return Err(ContextError::MissingContext { required: req.ty });
+            }
             let coercion = match (chosen_mut, req_mut) {
                 (Mutability::Not, Mutability::Not) | (Mutability::Mut, Mutability::Mut) => {
                     ContextCoercion::Exact
@@ -841,6 +918,16 @@ impl<A: Allocator> ContextScope<A> {
                     return Err(ContextError::MissingContext { required: req.ty });
                 }
             };
+            // Only 'static is known to outlive an unrelated parameter. A
+            // non-escaping mutable-to-shared reborrow gets a fresh lifetime.
+            let (_, region, _) = unwrap_ref_in_tys(tys, chosen.param);
+            if region != req_region
+                && ((coercion == ContextCoercion::Exact && region != Some(Region::STATIC))
+                    || !req.non_escaping
+                    || req_region == Some(Region::STATIC))
+            {
+                return Err(ContextError::EscapesScope { ty: req.ty });
+            }
             if chosen.param.non_escaping && !req.non_escaping {
                 return Err(ContextError::EscapesScope { ty: req.ty });
             }
@@ -852,28 +939,28 @@ impl<A: Allocator> ContextScope<A> {
 
     /// Resolves every required parameter in a canonical [`ContextClause`] and verifies that no
     /// active binding is borrowed simultaneously with conflicting `&mut` aliasing.
-    pub fn resolve_clause_in<C: Allocator, B: Allocator>(
+    pub fn resolve_clause_in<'a, C: Allocator>(
         &self,
         callee: &ContextClause<C>,
-        alloc: B,
-    ) -> Result<Vec<ResolvedBinding, B>, ContextError> {
+        alloc: Alloc<'a>,
+    ) -> Result<GuardedVec<'a, ResolvedBinding>, ContextError> {
         self.resolve_params_in(callee.params(), alloc)
     }
 
     /// Resolves a list of (possibly non-deduplicated) [`ContextParam`] requirements at one call
     /// site, rejecting any simultaneous overlapping `&mut` borrow of the same [`BindingId`] with
     /// [`ContextError::MutAliasing`].
-    pub fn resolve_params_in<B: Allocator>(
+    pub fn resolve_params_in<'a>(
         &self,
         reqs: &[ContextParam],
-        alloc: B,
-    ) -> Result<Vec<ResolvedBinding, B>, ContextError> {
-        let mut resolved: Vec<ResolvedBinding, B> = Vec::with_capacity_in(reqs.len(), alloc);
+        alloc: Alloc<'a>,
+    ) -> Result<GuardedVec<'a, ResolvedBinding>, ContextError> {
+        let mut resolved = GuardedVec::<ResolvedBinding>::with_capacity_in(reqs.len(), alloc);
         for &req in reqs {
             let hit = self.resolve(req)?;
             // Enforce Rust's XOR-aliasing rule across all resolved bindings at this call site:
             // two simultaneous borrows of the same `BindingId` conflict iff at least one is `Mut`.
-            for (prev_idx, prev) in resolved.iter().enumerate() {
+            for (prev_idx, prev) in resolved.as_slice().iter().enumerate() {
                 if prev.binding.id == hit.binding.id {
                     let prev_mut = reqs.get(prev_idx).is_some_and(|p| p.is_mut());
                     if prev_mut || req.is_mut() {
@@ -933,7 +1020,7 @@ impl<A: Allocator> ContextScope<A> {
             let frame = self.frame_slice(frame_idx);
             for (idx, &binding) in frame.iter().enumerate() {
                 // Detect intra-frame duplicates (ambiguity within one lexical frame).
-                for &other in frame.get(idx.saturating_add(1)..).unwrap_or(&[]) {
+                for &other in &frame[idx + 1..] {
                     if other.param.ty == binding.param.ty {
                         return Err(ContextError::AmbiguousBinding { ty: binding.param.ty });
                     }
@@ -948,19 +1035,12 @@ impl<A: Allocator> ContextScope<A> {
     }
 }
 
-/// Peels a single outer `TyKind::Ref(_, inner, ref_mut)` in `tys`, combining reference mutability
-/// with `param_mut` (`Mut` only when mutable at the reference level or parameter level).
-fn unwrap_ref_in_tys(tys: &Tys<'_>, ty: Ty, param_mut: Mutability) -> (Ty, Mutability) {
-    if let TyKind::Ref(_, inner, ref_mut) = tys.ty_kind(ty) {
-        let effective_mut = match (ref_mut, param_mut) {
-            (Mutability::Not, Mutability::Not) => Mutability::Not,
-            (Mutability::Mut, Mutability::Not)
-            | (Mutability::Not, Mutability::Mut)
-            | (Mutability::Mut, Mutability::Mut) => Mutability::Mut,
-        };
-        (inner, effective_mut)
+/// Preserve reference shape and pointee authority independently of binding access.
+fn unwrap_ref_in_tys(tys: &Tys<'_>, param: ContextParam) -> (Ty, Option<Region>, Mutability) {
+    if let TyKind::Ref(region, inner, ref_mut) = tys.ty_kind(param.ty) {
+        (inner, Some(region), ref_mut)
     } else {
-        (ty, param_mut)
+        (param.ty, None, param.mutability)
     }
 }
 
@@ -978,6 +1058,75 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("{msg}: unexpected Err({e:?})"),
         }
+    }
+
+    #[test]
+    fn arena_resolution_never_upgrades_or_moves_shared_references() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let ty = Ty::uint(UintTy::U32);
+        let local = cx.tys.re_early_param(0);
+        let shared = cx.tys.reference(local, ty, Mutability::Not);
+        let unique = cx.tys.reference(local, ty, Mutability::Mut);
+        let other = cx.tys.re_early_param(1);
+        let unrelated = cx.tys.reference(other, ty, Mutability::Not);
+        let static_ref = cx.tys.reference(Region::STATIC, ty, Mutability::Not);
+        let mut scope = ContextScope::new_in(alloc);
+        expect_ok(scope.bind(ContextParam::mutable(shared)), "mutable binding of &T");
+        for req in [ContextParam::shared(ty), ContextParam::mutable(unique)] {
+            assert_eq!(
+                scope.resolve_in_tys(&cx.tys, req),
+                Err(ContextError::MissingContext { required: req.ty })
+            );
+        }
+        assert_eq!(
+            scope.resolve_in_tys(&cx.tys, ContextParam::shared(unrelated)),
+            Err(ContextError::EscapesScope { ty: unrelated })
+        );
+        assert_eq!(
+            scope.resolve_in_tys(&cx.tys, ContextParam::shared(static_ref)),
+            Err(ContextError::EscapesScope { ty: static_ref })
+        );
+        let mut global = ContextScope::new_in(alloc);
+        expect_ok(global.bind(ContextParam::shared(static_ref)), "static reference");
+        assert!(global.resolve_in_tys(&cx.tys, ContextParam::shared(shared)).is_ok());
+        let mut restricted = ContextScope::new_in(alloc);
+        expect_ok(restricted.bind(ContextParam::shared(unique)), "shared binding of &mut T");
+        assert!(restricted.resolve_in_tys(&cx.tys, ContextParam::mutable(unique)).is_err());
+    }
+
+    #[test]
+    fn conflicting_names_cannot_collapse_to_one_implicit_argument() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ty = Ty::uint(UintTy::U32);
+        let clause = |name| expect_ok(
+            ContextClause::from_params_in(&[ContextParam::named(name, ty, Mutability::Not)], alloc),
+            "named parameter",
+        );
+        assert_eq!(clause(1).union_in(&clause(2), alloc), Err(ContextError::AmbiguousBinding { ty }));
+    }
+
+    #[test]
+    fn binding_exhaustion_does_not_publish_partial_frames() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut scope = ContextScope::new_in(alloc);
+        scope.next_id = u32::MAX - 1;
+        let param = ContextParam::shared(Ty::uint(UintTy::U32));
+        assert!(matches!(scope.push_with_frame(&[param, param]), Err(ContextError::TooManyParams { .. })));
+        assert!(scope.is_empty());
+        assert_eq!(scope.depth(), 1);
+        assert_eq!(scope.next_id, u32::MAX - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "context ABI parameter count exceeds u32")]
+    fn rejects_aliased_abi_slots() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let clause = expect_ok(
+            ContextClause::from_params_in(&[ContextParam::shared(Ty::uint(UintTy::U32))], alloc),
+            "context parameter",
+        );
+        let _ = clause.lowering_plan_in(LoweringPosition::Trailing, u32::MAX, alloc);
     }
 
     #[test]
@@ -1211,9 +1360,9 @@ mod tests {
             ),
             "two shared reborrows",
         );
-        assert_eq!(two_shared.len(), 2);
-        assert_eq!(two_shared[0].coercion, ContextCoercion::ReborrowMutToShared);
-        assert_eq!(two_shared[1].coercion, ContextCoercion::ReborrowMutToShared);
+        let hits = two_shared.as_slice();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.coercion == ContextCoercion::ReborrowMutToShared));
     }
 
     #[test]

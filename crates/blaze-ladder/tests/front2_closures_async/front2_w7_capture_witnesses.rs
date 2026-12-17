@@ -35,26 +35,26 @@ fn main() {}
 #[test]
 fn hooks_and_future_factories_use_their_capture_modes() {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let tc = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let root = "/w7/src/main.rs";
     let files = [(root.to_owned(), SOURCE.to_owned())];
     let user = UserCrate {
         name: "w7", dir: "/w7/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+        edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+    let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "body checker");
     for (name, send) in [
         ("hook", true), ("borrowed_hook", true), ("local_hook", false), ("once", true), ("repeat", true),
         ("factory", true), ("local_factory", false), ("discard_place", true),
         ("consume_once", true), ("consume_local", false), ("copied_target", true), ("repeatable_factory", true),
     ] {
-        let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+        let key = crate::must_some(names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)), name);
         let v = world.check(BodyRef::Free(key), alloc);
         assert!(v.gaps.is_empty() && v.undecided.is_empty() && v.refused.is_none(), "{name}: {v:?}");
         if send {
@@ -67,9 +67,9 @@ fn hooks_and_future_factories_use_their_capture_modes() {
             println!("{name}: E0277 (Send)");
         }
     }
-    let key = names.items(0).find_map(|(key, _, _)| {
+    let key = crate::must_some(names.items(0).find_map(|(key, _, _)| {
         (names.item_text(key)?.name == Some("consumed_factory")).then_some(key)
-    }).expect("consumed_factory");
+    }), "consumed_factory");
     let v = world.check(BodyRef::Free(key), alloc);
     assert!(v.gaps.is_empty() && v.undecided.is_empty() && v.refused.is_none(), "{v:?}");
     let [d] = v.diagnostics.as_slice() else { panic!("expected one Fn error: {v:?}") };

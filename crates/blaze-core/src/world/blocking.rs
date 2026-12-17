@@ -98,7 +98,7 @@ impl Blocking {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Answer, Blocking, Duration, Ended};
 
     fn ns(n: u64) -> Duration {
         Duration::from_nanos(n)

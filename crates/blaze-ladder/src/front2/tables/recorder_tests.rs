@@ -40,12 +40,12 @@ fn read_of(i: u32) -> TableRead {
         2 => {
             let mut item = [0u8; 16];
             item[..4].copy_from_slice(&i.to_be_bytes());
-            TableRead::Head { item, part: (i % 7) as u8 }
+            TableRead::Head { item, part: crate::must_ok(u8::try_from(i % 7), "part below seven") }
         }
         _ => {
             let mut krate = [0u8; 16];
             krate[..4].copy_from_slice(&i.to_be_bytes());
-            TableRead::Impls { krate, bucket: [(i % 251) as u8; 16] }
+            TableRead::Impls { krate, bucket: [crate::must_ok(u8::try_from(i % 251), "bucket below 251"); 16] }
         }
     }
 }
@@ -62,7 +62,7 @@ fn a_hundred_thousand_reads_of_fifty_cells_keep_fifty() {
     }
     let so_far = r.tally();
     assert_eq!((so_far.offered, so_far.kept), (100_000, 50), "{so_far:?}");
-    let (list, tally) = r.finish_tallied().expect("within the cap");
+    let (list, tally) = crate::must_ok(r.finish_tallied(), "within the cap");
     assert_eq!(tally.offered, 100_000);
     assert_eq!(tally.kept, 50);
     assert_eq!(list.len(), 50);
@@ -79,10 +79,10 @@ fn a_hundred_thousand_reads_of_fifty_cells_keep_fifty() {
 #[test]
 fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
     let read = |i: u32| -> (ItemKey, Namespace, &'static str) {
-        let at = (i * 7 + i / 5) as usize % NAMES.len();
+        let at = blaze_own::blaze_int::idx(i * 7 + i / 5) % NAMES.len();
         // The module and namespace are functions of the name: 37 distinct reads in all.
-        let ns = if at.is_multiple_of(2) { Namespace::Types } else { Namespace::Values };
-        (key((at % 3) as u32), ns, NAMES[at])
+        let ns = if at % 2 == 0 { Namespace::Types } else { Namespace::Values };
+        (key(crate::must_ok(u32::try_from(at % 3), "module below three")), ns, NAMES[at])
     };
     let r = Recorder::new(RecorderOpts { alloc: a() });
     let walk = NamesInto(&r);
@@ -95,7 +95,7 @@ fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
     }
     assert_eq!(r.binding_keys_derived(), 37, "one key a distinct read");
     assert_eq!(oracle.binding_keys_derived(), 0, "CONTROL: keyed by the caller, the recorder derived none");
-    let (mine, theirs) = (r.finish().expect("within the cap"), oracle.finish().expect("within the cap"));
+    let (mine, theirs) = (crate::must_ok(r.finish(), "within the cap"), crate::must_ok(oracle.finish(), "within the cap"));
     assert_eq!(mine.len(), 37);
     assert_eq!(&mine[..], &theirs[..], "byte-equal cells however the key is derived");
     // The owned recorder, through one owner.
@@ -111,7 +111,7 @@ fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
     assert_eq!(owned.binding_keys_derived(), 37, "the owned recorder: one key a distinct read");
     let alloc = a();
     let mut kept = Covariant::new(Vec::new(), alloc);
-    owned.reads_of(owner, &mut |one| with alloc = alloc { kept.push(one) }).expect("its reads");
+    crate::must_ok(owned.reads_of(owner, &mut |one| with alloc = alloc { kept.push(one) }), "its reads");
     assert_eq!(&kept[..], &mine[..], "the owned recorder's cells equal the recorder's");
 }
 
@@ -121,8 +121,8 @@ fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
 #[test]
 fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
     blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
-        let pool = tape.below(64, "pool") as u32 + 1;
-        let len = tape.below(2_000, "len") as usize;
+        let pool = crate::must_ok(u32::try_from(tape.below(64, "pool")), "pool below 64") + 1;
+        let len = tape.below(2_000, "len");
         let planted = tape.below(2, "plant") == 1;
         let dropped = NameCell::Item { key: key(0) };
         let r = Recorder::new(RecorderOpts { alloc: a() });
@@ -132,7 +132,7 @@ fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
         let alloc = a();
         let mut oracle = Covariant::new(Vec::new(), alloc);
         for _ in 0..len {
-            let read = read_of(tape.below(u64::from(pool), "read") as u32);
+            let read = read_of(crate::must_ok(u32::try_from(tape.below(u64::from(pool), "read")), "read below pool"));
             r.read(read);
             if !(planted && read == TableRead::Names(dropped)) {
                 with alloc = alloc {
@@ -142,9 +142,9 @@ fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
         }
         oracle.sort_unstable();
         dedup_sorted(&mut oracle);
-        let (list, tally) = r.finish_tallied().expect("within the cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within the cap");
         assert_eq!(&list[..], &oracle[..], "the old recorder's list");
-        assert_eq!(tally.kept as usize, oracle.len());
+        assert_eq!(crate::must_ok(usize::try_from(tally.kept), "kept count"), oracle.len());
     });
 }
 
@@ -193,7 +193,7 @@ fn worker_scratch_is_clean_between_bodies_and_persistent_across_items() {
         assert_eq!(r.tally().kept, u64::from(count) + 1);
         assert_eq!(r.placed_keys().iter().next(), Some(Some(spill.placed)));
         assert!(r.placed_keys().iter().skip(1).all(|id| id.is_none()));
-        let (batch, _) = r.take_item().expect("first item");
+        let (batch, _) = crate::must_ok(r.take_item(), "first item");
         assert_eq!(r.transferred_placements().len(), batch.len());
         assert_eq!(r.transferred_placements().iter().next(), Some(Some(spill.placed)));
         r.reuse_item_buffer(batch);
@@ -203,7 +203,7 @@ fn worker_scratch_is_clean_between_bodies_and_persistent_across_items() {
         assert!(r.placed_keys().is_empty());
         r.read(upstream_head(count + 1));
         assert!(r.placed_keys().iter().eq([None]));
-        assert_eq!(&r.finish().expect("second item")[..], &[upstream_head(count + 1)]);
+        assert_eq!(&crate::must_ok(r.finish(), "second item")[..], &[upstream_head(count + 1)]);
     }
 }
 
@@ -228,11 +228,11 @@ fn reusing_overflow_after_a_clear_migrates_all_inline_keys_again() {
 #[test]
 fn at_the_read_limit_a_duplicate_cannot_hide_the_next_new_key() {
     let mut r = Recorder::new(RecorderOpts { alloc: a() });
-    let limit = u32::try_from(MOST_READS).expect("read ordinal");
+    let limit = crate::must_ok(u32::try_from(MOST_READS), "read ordinal");
     for i in 0..limit {
         r.read(upstream_head(i));
-        if (i + 1).is_multiple_of(4096) {
-            let (batch, _) = r.take_item().expect("still within the cap");
+        if (i + 1) % 4096 == 0 {
+            let (batch, _) = crate::must_ok(r.take_item(), "still within the cap");
             r.reuse_item_buffer(batch);
         }
     }
@@ -283,7 +283,7 @@ fn a_structural_alias_cannot_hide_an_exact_binding_on_the_same_placed_cell() {
             if is_structural {
                 r.read_cell(structural, SCOPE.placed);
             } else {
-                r.binding_mapped(module, Namespace::Types, "A", |_| Ok::<_, ()>(Some(SCOPE.placed))).expect("placed");
+                crate::must_ok(r.binding_mapped(module, Namespace::Types, "A", |_| Ok::<_, ()>(Some(SCOPE.placed))), "placed");
             }
         }
         assert!(r.placed_keys().iter().eq([Some(SCOPE.placed)]));
@@ -307,7 +307,7 @@ fn replay_of_a_hashed_binding_widens_even_after_an_exact_hit() {
                 coarse.read_coarse(raw, SCOPE);
             } else {
                 plain.binding(module, ns, "A");
-                placed.binding_mapped(module, ns, "A", |_| Ok::<_, ()>(Some(SCOPE.placed))).expect("placed");
+                crate::must_ok(placed.binding_mapped(module, ns, "A", |_| Ok::<_, ()>(Some(SCOPE.placed))), "placed");
                 coarse.binding_coarse(module, ns, "A", SCOPE);
             }
         }
@@ -347,13 +347,13 @@ fn placement_callbacks_can_record_nested_reads_before_the_outer_commit() {
     let shared = SharedBindingKeys::new(a());
     let mut scratch = BodyReadScratch::new(a());
     let r = Recorder::with_scratch(RecorderOpts { alloc: a() }, &shared, &mut scratch);
-    r.binding_mapped(module, Namespace::Types, "outer", |_| {
+    crate::must_ok(r.binding_mapped(module, Namespace::Types, "outer", |_| {
         r.read_mapped(upstream_head(1), || {
             r.binding(module, Namespace::Values, "inner");
             Ok::<_, ()>(Some(SCOPE.placed))
         })?;
         Ok::<_, ()>(Some(SCOPE.placed))
-    }).expect("nested placement");
+    }), "nested placement");
     assert_eq!(shared.derived(), 2);
     assert!(r.placed_keys().iter().eq([None, Some(SCOPE.placed)]));
     assert_eq!(r.recorded_prefix()[1], upstream_head(1));
@@ -380,7 +380,7 @@ fn an_incomplete_entry_leaves_no_state_in_the_next_worker_recorder() {
     assert!(!r.front_seeded());
     assert!(!r.in_repeat_ask());
     assert!(!r.has_plant_drop());
-    assert!(r.keys().expect("fresh proof").is_empty());
+    assert!(crate::must_ok(r.keys(), "fresh proof").is_empty());
     assert!(r.mod_blooms().is_empty());
     let mut deps = Covariant::new(Vec::new(), a());
     r.collect_semantic_deps([1; 8], &mut deps);

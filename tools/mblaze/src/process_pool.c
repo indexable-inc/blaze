@@ -32,6 +32,7 @@ int pool_run(size_t count, unsigned jobs, void *ctx, PoolWork work, PoolConsume 
     size_t i;
     int failed = 0;
     (void)jobs;
+    if (count && !work) return 1;
     for (i = 0; i < count; ++i) {
         FILE *payload = tmpfile();
         int status;
@@ -40,7 +41,7 @@ int pool_run(size_t count, unsigned jobs, void *ctx, PoolWork work, PoolConsume 
             return 1;
         }
         status = work(ctx, i, payload);
-        if (ferror(payload) || fseek(payload, 0, SEEK_SET) != 0) {
+        if (fseek(payload, 0, SEEK_SET) != 0 || ferror(payload)) {
             perror("process pool: payload");
             status = 1;
         }
@@ -89,10 +90,13 @@ static FILE *pool_capture(void) {
     return file;
 }
 
-static void pool_close(PoolSlot *slot) {
-    if (slot->out) (void)fclose(slot->out);
-    if (slot->err) (void)fclose(slot->err);
-    if (slot->payload) (void)fclose(slot->payload);
+static int pool_close(PoolSlot *slot) {
+    int failed = 0;
+    if (slot->out && fclose(slot->out)) failed = 1;
+    if (slot->err && fclose(slot->err)) failed = 1;
+    if (slot->payload && fclose(slot->payload)) failed = 1;
+    if (failed) (void)fprintf(stderr, "process pool: failed to close captures\n");
+    return failed;
 }
 
 static int pool_start(PoolSlot *slot, void *ctx, size_t index, PoolWork work) {
@@ -160,7 +164,7 @@ static int pool_finish(PoolSlot *slot, void *ctx, size_t index, PoolConsume cons
     }
     if (failed && !status) status = 1;
     if (consume && consume(ctx, index, status, slot->payload)) status = 1;
-    pool_close(slot);
+    if (pool_close(slot)) status = 1;
     return status != 0;
 }
 
@@ -173,6 +177,7 @@ int pool_run(size_t count, unsigned jobs, void *ctx, PoolWork work, PoolConsume 
     PoolSlot *slots;
     int failed = 0;
     if (count == 0u) return 0;
+    if (!work) return 1;
     /* A capture must never occupy a replay destination. Otherwise replay
      * could append to the very file it is reading, without reaching EOF. */
     if (pool_fd_flags(STDOUT_FILENO, F_GETFD, 0) < 0 ||
@@ -208,6 +213,7 @@ int pool_run(size_t count, unsigned jobs, void *ctx, PoolWork work, PoolConsume 
             for (i = first; i < next; ++i) pool_close(&slots[i % capacity]);
             break;
         }
+        if (!WIFEXITED(status) && !WIFSIGNALED(status)) continue;
         for (i = first; i < next; ++i) {
             PoolSlot *slot = &slots[i % capacity];
             if (slot->pid != pid) continue;

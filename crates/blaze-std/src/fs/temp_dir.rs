@@ -106,7 +106,7 @@ impl Dir<ReadWrite> {
         let mut rest = sequence;
         loop {
             at -= 1;
-            decimal[at] = b'0' + (rest % 10) as u8;
+            decimal[at] = b'0' + crate::int::Cast::<u64, u8>::truncate(rest % 10);
             rest /= 10;
             if rest == 0 {
                 break;

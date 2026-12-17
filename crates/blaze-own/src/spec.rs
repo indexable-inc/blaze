@@ -6,7 +6,6 @@
 //! |---|---|---|---|
 //! | clone a slice's values into room (`extend_from_slice`, `from_slice_in`, `insert_many`, `Clone` of `Vec` and `VecDeque`) | one `clone` and one write each | one `copy_nonoverlapping`, for `T: TrivialClone` | [`CloneSlice`], specialized |
 //! | `Soa` clone and `clone_in` | one row at a time, a clone per field | one `copy_nonoverlapping` per column, when every field is `TrivialClone` | [`CloneSlice::trivial`], read by `CloneColumns::clone_rows` |
-//! | copy into another allocator (`clone_in` of `Vec`, `[T]`, `VecDeque`, so of `Packed`, `Box<[T]>`) | one `try_clone_in` and one write each | one `copy_nonoverlapping`, for `T: Copy` | `CloneIn::try_clone_slice_in`, overridden by the `Copy` blanket impl: no specialization |
 //! | `Vec::extend`, so `from_iter_in` and `collect_in` | a capacity check per value, growing by the lower bound | reserved once, written with no check, for a `TrustedLen` iterator | `vec::SpecExtend`, specialized |
 //! | `Vec::extend` from another vector's `into_iter` | as above | one `copy_nonoverlapping` | `vec::SpecExtend`, specialized |
 //! | `Vec::extend` from `&[T]`'s `iter()` (`Extend<&T>`) | a copy per value | one `copy_nonoverlapping` | `vec::SpecExtendRef`, specialized |
@@ -41,10 +40,9 @@
 //! - None for [`Find`]: its fast impls are for the concrete types `u8`, `i8` and `bool`, always
 //!   applicable.
 //!
-//! The copy into another allocator needs no marker: [`CloneIn`](crate::CloneIn)'s hidden
-//! provided method `try_clone_slice_in` copies one value at a time, and the blanket impl for
-//! `T: Copy`, where `Self::In` is `T` by its own definition, overrides it with one block copy.
-//! Coherence makes that impl the only one for any `Copy` type, so nothing is assumed.
+//! Copies into another allocator use `make::try_clone_slice_in` to count initialized
+//! values locally. A safe [`CloneIn`](crate::CloneIn) implementation cannot be trusted
+//! with the destination length.
 //!
 //! # Already fast, so not specialized here
 //!
@@ -69,8 +67,10 @@ pub(crate) trait CloneSlice: Clone {
     ///
     /// # Safety
     ///
-    /// The `values.len()` slots from `dst.add(*count)` are in one allocation, hold no value and
-    /// do not overlap `values`.
+    /// `dst` must be non-null and aligned even for an empty copy or zero-sized elements.
+    /// The offset to `dst.add(*count)` must be valid, and the next `values.len()` slots
+    /// must be empty and exclusively writable. Any bytes written must lie in one
+    /// allocation and be disjoint from `values` and `count`. The final count must fit in `usize`.
     unsafe fn clone_to(values: &[Self], dst: *mut Self, count: &mut usize);
 
     /// Whether a clone is a bitwise copy (`TrivialClone`), so a caller may copy bytes itself.
@@ -78,6 +78,8 @@ pub(crate) trait CloneSlice: Clone {
 }
 
 impl<T: Clone> CloneSlice for T {
+    /// # Safety
+    /// Supply the empty, disjoint destination range required by `CloneSlice::clone_to`.
     #[inline]
     default unsafe fn clone_to(values: &[T], dst: *mut T, count: &mut usize) {
         let mut i = 0;
@@ -100,6 +102,8 @@ impl<T: Clone> CloneSlice for T {
 // Sound under `min_specialization`: the one added bound is `TrivialClone`, a specialization
 // trait (the module's notes).
 impl<T: TrivialClone> CloneSlice for T {
+    /// # Safety
+    /// Supply the empty, disjoint destination range required by `CloneSlice::clone_to`.
     #[inline]
     unsafe fn clone_to(values: &[T], dst: *mut T, count: &mut usize) {
         // SAFETY: the caller's slots: in one allocation, empty, apart from `values`. A
@@ -148,7 +152,8 @@ impl Find for i8 {
         // SAFETY: `i8` and `u8` have one size and alignment and every bit pattern of either is a
         // value of both; two `i8`s are equal exactly when their bytes are.
         let bytes = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
-        blaze_memchr::memchr(needle.cast_unsigned(), bytes)
+        let [byte] = needle.to_ne_bytes();
+        blaze_memchr::memchr(byte, bytes)
     }
 }
 

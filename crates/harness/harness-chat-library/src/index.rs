@@ -6,16 +6,19 @@
 //! Driver over SQLite (rusqlite: FTS5, triggers, `bm25`/`snippet`, pragmas, transactions; blaze-sqlite has none of
 //! these yet, the crate's report lists them) and, in [`Index::open`], std's file system.
 use core::alloc::Allocator;
+use core::num::TryFromIntError;
 use core::time::Duration;
 
 use blaze_hash::{HashMap, HashSet};
-use blaze_own::{String, Vec};
-use blaze_text::{Put, Show, Writes, text_in};
+use blaze_own::{AllocFailure, DropWith, Erased, String, cap, replace_linear};
+use blaze_sys::Errno;
+use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
+use harness_proto::OwnedVec;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::metadata::{Metadata, MetadataError, Sql, text_at};
-use crate::source::{Os, SourceError};
-use crate::{Parsed, Roots, Session, Source};
+use crate::source::{Os, ParseWhy, SourceError, SourceWhy};
+use crate::{Parsed, Roots, Scratch, Session, Source};
 
 const SCHEMA: i64 = 1;
 const APP_ID: i64 = 0x4843_4c31;
@@ -57,10 +60,17 @@ impl<A: Allocator> Show for Failed<A> {
 pub struct Index<A: Allocator> {
     db: Connection,
     path: String<A>,
-    diagnostics: Vec<Failed<A>, A>,
+    diagnostics: cap::Vec<Failed<A>>,
     alloc: A,
     #[cfg(test)]
     plant: Plant,
+}
+
+impl<A: Allocator> Drop for Index<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.diagnostics, cap::Vec::new()).drop_with(erased.handle());
+    }
 }
 
 #[cfg(test)]
@@ -86,11 +96,13 @@ pub enum Doing<A: Allocator> {
 
 /// An index that cannot be opened, refreshed, searched or read: the index's path, and why.
 pub struct IndexError<A: Allocator> {
+    /// Empty on allocation refusal, when copying the index path could itself fail.
     pub index: String<A>,
     pub why: IndexWhy<A>,
 }
 
 pub enum IndexWhy<A: Allocator> {
+    Allocation { doing: &'static str, error: AllocFailure },
     /// The file exists and is empty: a lost index is not taken for a fresh one.
     Empty,
     Stat(Os),
@@ -102,9 +114,9 @@ pub enum IndexWhy<A: Allocator> {
     /// Another application or schema.
     Schema { app: i64, version: i64 },
     /// A stored integer of `source` that is negative.
-    Negative { source: String<A>, what: &'static str, value: i64 },
+    Negative { source: String<A>, what: &'static str, value: i64, cause: TryFromIntError },
     /// An integer of `source` past SQLite's.
-    PastSqlite { source: String<A>, what: &'static str, value: u64 },
+    PastSqlite { source: String<A>, what: &'static str, value: u64, cause: TryFromIntError },
     /// A stored session record that is no session: the source (or the search) it was read for.
     Record { of: String<A>, error: harness_proto::cbor::Error<A> },
     /// The parser described `source` under another path.
@@ -141,6 +153,7 @@ impl<A: Allocator> Show for IndexError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let index = self.index.as_str();
         match &self.why {
+            IndexWhy::Allocation { doing, error } => _ = out.str("chat index ").str(doing).str(": ").put_display(error),
             IndexWhy::Empty => {
                 _ = out.str("chat index ").str(index).str(" already exists but is empty; refusing to treat a lost index as a fresh one");
             }
@@ -164,10 +177,10 @@ impl<A: Allocator> Show for IndexError<A> {
                     .str(", schema ")
                     .int(SCHEMA);
             }
-            IndexWhy::Negative { source, what, value } => {
+            IndexWhy::Negative { source, what, value, .. } => {
                 _ = out.str("chat index ").str(index).str(": source ").str(source).str(": stored ").str(what).byte(b' ').int(*value).str(" is negative");
             }
-            IndexWhy::PastSqlite { source, what, value } => {
+            IndexWhy::PastSqlite { source, what, value, .. } => {
                 _ = out.str("chat index source ").str(source).str(": ").str(what).byte(b' ').int(*value).str(" exceeds SQLite's integer range");
             }
             IndexWhy::Record { of, error } => {
@@ -221,11 +234,35 @@ impl<A: Allocator> core::fmt::Debug for IndexError<A> {
     }
 }
 
-impl<A: Allocator> core::error::Error for IndexError<A> {}
+impl<A: Allocator> core::error::Error for IndexError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let IndexWhy::Allocation { error, .. } = &self.why {
+            return Some(error);
+        }
+        if let IndexWhy::Discover(error) | IndexWhy::Source(error) = &self.why {
+            return core::error::Error::source(error);
+        }
+        if let IndexWhy::Negative { cause, .. } | IndexWhy::PastSqlite { cause, .. } = &self.why {
+            return Some(cause);
+        }
+        None
+    }
+}
 
 /// The error for the index at `index`.
 fn fail<A: Allocator + Copy>(index: &String<A>, why: IndexWhy<A>) -> IndexError<A> {
-    IndexError { index: String::from_str_in(index, *index.allocator()), why }
+    let alloc = *index.allocator();
+    let index = if matches!(
+        &why,
+        IndexWhy::Allocation { .. }
+            | IndexWhy::Discover(SourceError { why: SourceWhy::Catalogue(_), .. })
+            | IndexWhy::Source(SourceError { why: SourceWhy::Parse { why: ParseWhy::Events(_), .. }, .. })
+    ) {
+        String::new_in(alloc)
+    } else {
+        String::from_str_in(index, alloc)
+    };
+    IndexError { index, why }
 }
 
 /// SQLite's refusal while `doing`.
@@ -240,23 +277,45 @@ impl<A: Allocator + Copy> Index<A> {
     /// The file cannot be made or opened, or holds another application's or schema's tables.
     pub fn open(path: &str, alloc: A) -> Result<Self, IndexError<A>> {
         let index = String::from_str_in(path, alloc);
-        let exists = match std::fs::metadata(path) {
-            Ok(m) if m.len() == 0 => return Err(fail(&index, IndexWhy::Empty)),
-            Ok(_) => true,
-            Err(e) if Os::of(&e).not_found() => false,
-            Err(e) => return Err(fail(&index, IndexWhy::Stat(Os::of(&e)))),
+        if path != ":memory:" && crate::source::has_parent_dir(std::path::Path::new(path)) {
+            return Err(fail(&index, IndexWhy::Stat(Os::Errno(Errno::Inval))));
+        }
+        let exists = if path == ":memory:" {
+            false
+        } else {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => return Err(fail(&index, IndexWhy::Stat(Os::Errno(Errno::Loop)))),
+                Ok(m) if !m.is_file() => {
+                    let err = if m.is_dir() { Errno::IsDir } else { Errno::Inval };
+                    return Err(fail(&index, IndexWhy::Stat(Os::Errno(err))));
+                }
+                Ok(m) if m.len() == 0 => return Err(fail(&index, IndexWhy::Empty)),
+                Ok(_) => true,
+                Err(e) if Os::of(&e).not_found() => false,
+                Err(e) => return Err(fail(&index, IndexWhy::Stat(Os::of(&e)))),
+            }
         };
         if let Some(parent) = crate::source::parent(path).filter(|p| !p.is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| fail(&index, IndexWhy::CreateDir { dir: String::from_str_in(parent, alloc), os: Os::of(&e) }))?;
         }
         if !exists && path != ":memory:" {
-            use std::os::unix::fs::OpenOptionsExt;
             let mut file = std::fs::OpenOptions::new();
-            file.read(true).write(true).create_new(true).mode(0o600);
+            file.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                file.mode(0o600);
+            }
             file.open(path).map_err(|e| fail(&index, IndexWhy::Create(Os::of(&e))))?;
         }
-        let db = Connection::open(path).map_err(|e| sql(&index, Doing::Open, e))?;
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if path != ":memory:" {
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
+        let db = Connection::open_with_flags(path, flags).map_err(|e| sql(&index, Doing::Open, e))?;
         Self::from_connection(db, index, alloc)
     }
 
@@ -329,7 +388,7 @@ impl<A: Allocator + Copy> Index<A> {
         Ok(Self {
             db,
             path,
-            diagnostics: Vec::new_in(alloc),
+            diagnostics: cap::Vec::new(),
             alloc,
             #[cfg(test)]
             plant: Plant::None,
@@ -357,11 +416,11 @@ impl<A: Allocator + Copy> Index<A> {
     pub fn refresh_with_progress(&mut self, roots: &Roots<A>, progress: impl FnMut(&Self, usize, usize)) -> Result<usize, IndexError<A>> {
         self.diagnostics.clear();
         let alloc = self.alloc;
-        let sources = crate::discover(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Discover(e)))?;
+        let mut sources = crate::discover(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Discover(e)))?;
         let metadata = crate::metadata(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Metadata(e)))?;
         self.patch_metadata(&metadata)?;
         self.refresh_sources(
-            sources,
+            sources.as_mut_slice(),
             |source| {
                 let mut parsed = crate::read(source, alloc)?;
                 crate::apply_metadata(&mut parsed.session, &metadata);
@@ -376,32 +435,36 @@ impl<A: Allocator + Copy> Index<A> {
     fn patch_metadata(&mut self, metadata: &Metadata<A>) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let mut patched: HashSet<String<A>, A> = HashSet::new_in(alloc); // descriptors matched by both their key and provider identity
-        for key in metadata.keys() {
-            let mut rows: Vec<(String<A>, Vec<u8, A>), A> = Vec::new_in(alloc);
+        let erased = Erased::new(alloc);
+        let mut keys = Scratch::new(erased.handle());
+        with alloc = erased.handle() { keys.values.extend_from_iter(metadata.keys().map(|key| key.as_str())) }
+        keys.as_mut_slice().sort_unstable();
+        for &key in keys.as_slice() {
+            let mut rows = Scratch::new(erased.handle());
             {
                 let doing = || Doing::PatchMetadata { source: self.s(key) };
                 let mut query = self
                     .db
-                    .prepare("SELECT path,session FROM documents WHERE session_key=?1 OR identity=?1")
+                    .prepare("SELECT path,session FROM documents WHERE session_key=?1 OR identity=?1 ORDER BY path")
                     .map_err(|e| sql(&self.path, doing(), e))?;
-                let mut found = query.query([key.as_str()]).map_err(|e| sql(&self.path, doing(), e))?;
+                let mut found = query.query([key]).map_err(|e| sql(&self.path, doing(), e))?;
                 while let Some(r) = found.next().map_err(|e| sql(&self.path, doing(), e))? {
                     let path = text_at(r, 0).map_err(|e| sql(&self.path, doing(), e))?;
                     let bytes = r.get_ref(1).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| sql(&self.path, doing(), e))?;
-                    let mut held = Vec::with_capacity_in(bytes.len(), alloc);
+                    let mut held = Scratch::new(erased.handle());
                     held.extend_from_slice(bytes);
                     rows.push((self.s(path), held));
                 }
             }
-            for (path, bytes) in rows.iter() {
+            for (path, bytes) in rows.as_slice() {
                 if patched.contains(path.as_str()) {
                     continue;
                 }
                 patched.insert(self.s(path));
                 let record = |error| fail(&self.path, IndexWhy::Record { of: text_in(alloc, |o| o.str("source ").str(path)), error });
-                let old: Session<A> = harness_proto::cbor::decode(bytes, alloc).map_err(record)?;
+                let old: Session<A> = harness_proto::cbor::decode(bytes.as_slice(), alloc).map_err(record)?;
                 // A second decode is the copy that changes: one allocation pass either way, and no `Clone`.
-                let mut session: Session<A> = harness_proto::cbor::decode(bytes, alloc).map_err(record)?;
+                let mut session: Session<A> = harness_proto::cbor::decode(bytes.as_slice(), alloc).map_err(record)?;
                 crate::apply_metadata(&mut session, metadata);
                 if old == session {
                     continue;
@@ -430,11 +493,12 @@ impl<A: Allocator + Copy> Index<A> {
 
     fn refresh_sources(
         &mut self,
-        mut sources: Vec<Source<A>, A>,
+        sources: &mut [Source<A>],
         mut read: impl FnMut(&Source<A>) -> Result<Parsed<A>, SourceError<A>>,
         mut progress: impl FnMut(&Self, usize, usize),
     ) -> Result<usize, IndexError<A>> {
         self.diagnostics.clear();
+        let erased = Erased::new(self.alloc);
         sources.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.path.as_str().cmp(b.path.as_str())));
         let mut old = self.stamps()?;
         let total = sources.len();
@@ -454,13 +518,16 @@ impl<A: Allocator + Copy> Index<A> {
                     Err(error) => {
                         // This source is explicitly failed, not answered from an older indexed copy. Other sources
                         // continue, and the UI can report every named failure alongside successful results.
+                        let refused = |error| fail(&self.path, IndexWhy::Allocation { doing: "recording source failure", error });
+                        let path = String::try_from_str_in(key, self.alloc).map_err(refused)?;
+                        let reserved = with alloc = erased.handle() { self.diagnostics.try_reserve(1) };
+                        reserved.map_err(refused)?;
                         if !self.keep_failed() {
                             self.db
                                 .execute("DELETE FROM documents WHERE path=?1", [key])
                                 .map_err(|e| sql(&self.path, Doing::Delete { source: self.s(key) }, e))?;
                         }
-                        let path = self.s(key);
-                        self.diagnostics.push(Failed { path, error });
+                        with alloc = erased.handle() { self.diagnostics.push(Failed { path, error }) }
                     }
                 }
             }
@@ -471,9 +538,12 @@ impl<A: Allocator + Copy> Index<A> {
         }
         if !old.is_empty() && !self.keep_removed() {
             let index = &self.path;
+            let mut paths = Scratch::new(erased.handle());
+            with alloc = erased.handle() { paths.values.extend_from_iter(old.keys().map(|path| path.as_str())) }
+            paths.as_mut_slice().sort_unstable();
             let tx = self.db.transaction().map_err(|e| sql(index, Doing::RemoveDisappeared, e))?;
-            for path in old.keys() {
-                tx.execute("DELETE FROM documents WHERE path=?1", [path.as_str()])
+            for &path in paths.as_slice() {
+                tx.execute("DELETE FROM documents WHERE path=?1", [path])
                     .map_err(|e| sql(index, Doing::Delete { source: String::from_str_in(path, self.alloc) }, e))?;
             }
             tx.commit().map_err(|e| sql(index, Doing::RemoveDisappeared, e))?;
@@ -525,9 +595,11 @@ impl<A: Allocator + Copy> Index<A> {
             let agent = text_at(r, 1).map_err(error)?;
             let modified: i64 = r.get(2).map_err(|e| error(e.into()))?;
             let len: i64 = r.get(3).map_err(|e| error(e.into()))?;
-            let negative = |what, value| fail(&self.path, IndexWhy::Negative { source: self.s(path), what, value });
-            let modified = u64::try_from(modified).map_err(|_| negative("modification time", modified))?;
-            let len = u64::try_from(len).map_err(|_| negative("length", len))?;
+            let unsigned = |what, value: i64| {
+                u64::try_from(value).map_err(|cause| fail(&self.path, IndexWhy::Negative { source: self.s(path), what, value, cause }))
+            };
+            let modified = unsigned("modification time", modified)?;
+            let len = unsigned("length", len)?;
             stamps.insert(self.s(path), (self.s(agent), modified, len));
         }
         Ok(stamps)
@@ -586,18 +658,20 @@ impl<A: Allocator + Copy> Index<A> {
     /// Typed punctuation is treated as text, never as an FTS expression or SQL.
     ///
     /// # Errors
-    /// A query past its length limit, SQLite refusing, or a stored record that is no session.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit<A>, A>, IndexError<A>> {
+    /// A query past its length limit, SQLite refusing, a result page that cannot grow, or an invalid session.
+    pub fn search(&self, query: &str, limit: usize) -> Result<OwnedVec<Hit<A>, A>, IndexError<A>> {
         let alloc = self.alloc;
         if limit == 0 {
-            return Ok(Vec::new_in(alloc));
+            return Ok(OwnedVec::new_in(alloc));
         }
         if query.chars().count() > MAX_QUERY_CHARS {
             return Err(fail(&self.path, IndexWhy::QueryTooLong { most: MAX_QUERY_CHARS }));
         }
         let limit = limit.min(MAX_HITS);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut out = OwnedVec::try_with_capacity_in(limit, alloc)
+            .map_err(|error| fail(&self.path, IndexWhy::Allocation { doing: "reserving search results", error }))?;
         let query = fold_in(query.trim(), alloc);
-        let mut out = Vec::with_capacity_in(limit, alloc); // returned search result page
         let mut seen: HashSet<String<A>, A> = HashSet::new_in(alloc); // one page's keys, preserving SQL rank across stages
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Search, error: e });
         if query.is_empty() {
@@ -607,7 +681,7 @@ impl<A: Allocator + Copy> Index<A> {
                     .str("\n                ORDER BY d.updated_ms DESC,d.session_key,d.path LIMIT ?1")
             });
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
-            let mut rows = q.query([limit as i64]).map_err(|e| error(e.into()))?;
+            let mut rows = q.query([sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
                 self.append_hit(&mut out, &mut seen, r)?;
             }
@@ -625,7 +699,7 @@ impl<A: Allocator + Copy> Index<A> {
         });
         {
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
-            let mut rows = q.query(params![query.as_str(), prefix.as_str(), limit as i64]).map_err(|e| error(e.into()))?;
+            let mut rows = q.query(params![query.as_str(), prefix.as_str(), sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
                 self.append_hit(&mut out, &mut seen, r)?;
             }
@@ -646,7 +720,7 @@ impl<A: Allocator + Copy> Index<A> {
             }
             let expression = if title_only { text_in(alloc, |o| o.str("title : (").str(&terms).byte(b')')) } else { self.s(&terms) };
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
-            let mut rows = q.query(params![expression.as_str(), limit as i64]).map_err(|e| error(e.into()))?;
+            let mut rows = q.query(params![expression.as_str(), sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
                 if out.len() >= limit {
                     break;
@@ -658,7 +732,7 @@ impl<A: Allocator + Copy> Index<A> {
     }
 
     /// A result row (session record, excerpt) onto the page, unless its conversation is on it already.
-    fn append_hit(&self, out: &mut Vec<Hit<A>, A>, seen: &mut HashSet<String<A>, A>, r: &rusqlite::Row<'_>) -> Result<(), IndexError<A>> {
+    fn append_hit(&self, out: &mut OwnedVec<Hit<A>, A>, seen: &mut HashSet<String<A>, A>, r: &rusqlite::Row<'_>) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Search, error: e });
         let bytes = r.get_ref(0).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| error(e.into()))?;
@@ -668,11 +742,13 @@ impl<A: Allocator + Copy> Index<A> {
         if seen.contains(session.key.as_str()) {
             return Ok(());
         }
-        seen.insert(self.s(&session.key));
+        let refused = |error| fail(&self.path, IndexWhy::Allocation { doing: "storing a search result", error });
+        let key = session.key.try_clone_in(alloc).map_err(refused)?;
+        _ = seen.try_replace(key).map_err(|r| refused(r.why))?;
         let excerpt = excerpt.trim();
         let end = excerpt.char_indices().nth(SNIPPET_CHARS).map_or(excerpt.len(), |(i, _)| i);
-        out.push(Hit { session, snippet: self.s(&excerpt[..end]) }); // bounded result excerpt
-        Ok(())
+        let snippet = String::try_from_str_in(excerpt.get(..end).unwrap_or(excerpt), alloc).map_err(refused)?;
+        out.try_push(Hit { session, snippet }).map_err(|r| refused(r.why))
     }
 
     /// Read a selected chat from its original source, with current contents. The index never owns source logs.
@@ -705,13 +781,16 @@ impl<A: Allocator + Copy> Index<A> {
 
 /// `n` as SQLite's integer, or the error naming `what` of `source`.
 fn sql_u64<A: Allocator + Copy>(index: &String<A>, n: u64, what: &'static str, source: &str) -> Result<i64, IndexError<A>> {
-    i64::try_from(n).map_err(|_| fail(index, IndexWhy::PastSqlite { source: String::from_str_in(source, *index.allocator()), what, value: n }))
+    i64::try_from(n).map_err(|cause| {
+        let source = String::from_str_in(source, *index.allocator());
+        fail(index, IndexWhy::PastSqlite { source, what, value: n, cause })
+    })
 }
 
 /// `s` lowercased character by character (`char::to_lowercase`; `str::to_lowercase`'s final-sigma rule is not
 /// applied), the one fold both the stored columns and the query take.
 fn fold_in<A: Allocator>(s: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(s.len(), alloc);
+    let mut out = String::with_capacity_in(s.len().min(4096), alloc);
     for c in s.chars().flat_map(char::to_lowercase) {
         out.push(c);
     }
@@ -720,7 +799,7 @@ fn fold_in<A: Allocator>(s: &str, alloc: A) -> String<A> {
 
 /// `s` as a `LIKE` prefix: its `%`, `_` and `\` escaped, then `%`.
 fn like_prefix_in<A: Allocator>(s: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(s.len() + 1, alloc); // one bound SQL prefix
+    let mut out = String::with_capacity_in(s.len().min(4096) + 1, alloc); // one bound SQL prefix
     for c in s.chars() {
         if matches!(c, '%' | '_' | '\\') {
             out.push('\\');

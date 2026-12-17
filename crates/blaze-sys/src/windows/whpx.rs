@@ -7,15 +7,10 @@
 //!   the host, never file-backed, never shared) — may be passed to [`WhvPartition::map_gpa_range`].
 //! - Every mapping validates 4 KiB page alignment and strict bounds via
 //!   [`crate::win_pure::whpx_validate_gpa_mapping`] before entering `WHvMapGpaRange`.
-//! - Virtual processors borrow their owning [`WhvPartition`] so every VP is deleted before the
-//!   partition is destroyed.
-
-#![allow(
-    non_upper_case_globals,
-    reason = "WHPX enum constants keep their WinHvPlatformDefs.h names (`WHvCapabilityCode*`)"
-)]
+//! - Virtual processors borrow their owning [`WhvPartition`] so no VP can run after teardown.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 
 use super::foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
@@ -30,9 +25,10 @@ use crate::win_pure::{WHPX_PAGE_SIZE, WhvMapRangeError, whpx_validate_gpa_mappin
 #[repr(transparent)]
 pub struct WHV_PARTITION_HANDLE(pub *mut c_void);
 
-// SAFETY: WHPX partition handles are kernel handles safe to transfer across threads.
+// SAFETY: this opaque WHPX token has no thread affinity. Moving it never accesses guest RAM.
 unsafe impl Send for WHV_PARTITION_HANDLE {}
-// SAFETY: WHPX synchronizes concurrent partition calls internally.
+// SAFETY: sharing copies only the token. WHPX supports concurrent VPs, and the
+// owning partition cannot drop while borrowed. Raw operations remain unsafe.
 unsafe impl Sync for WHV_PARTITION_HANDLE {}
 
 impl WHV_PARTITION_HANDLE {
@@ -72,35 +68,61 @@ pub type WHV_REGISTER_NAME = u32;
 /// `WHV_RUN_VP_EXIT_REASON` (`WinHvPlatformDefs.h`).
 pub type WHV_RUN_VP_EXIT_REASON = u32;
 pub const WHvRunVpExitReasonNone: WHV_RUN_VP_EXIT_REASON = 0x0000_0000;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonMemoryAccess: WHV_RUN_VP_EXIT_REASON = 0x0000_0001;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonUnmappedGpa: WHV_RUN_VP_EXIT_REASON = 0x8000_0000;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonGpaIntercept: WHV_RUN_VP_EXIT_REASON = 0x8000_0001;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonMemoryAccess: WHV_RUN_VP_EXIT_REASON = WHvRunVpExitReasonGpaIntercept;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonX64IoPortAccess: WHV_RUN_VP_EXIT_REASON = 0x0000_0002;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonUnrecoverableException: WHV_RUN_VP_EXIT_REASON = 0x0000_0004;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonUnrecoverableException: WHV_RUN_VP_EXIT_REASON = 0x8000_0021;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonInvalidVpRegisterValue: WHV_RUN_VP_EXIT_REASON = 0x0000_0005;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonInvalidVpRegisterValue: WHV_RUN_VP_EXIT_REASON = 0x8000_0020;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonUnsupportedFeature: WHV_RUN_VP_EXIT_REASON = 0x0000_0006;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonUnsupportedFeature: WHV_RUN_VP_EXIT_REASON = 0x8000_0022;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonX64Halt: WHV_RUN_VP_EXIT_REASON = 0x0000_0008;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonException: WHV_RUN_VP_EXIT_REASON = 0x0000_1002;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonHypercall: WHV_RUN_VP_EXIT_REASON = 0x0000_1005;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonHypercall: WHV_RUN_VP_EXIT_REASON = 0x8000_0050;
+#[cfg(target_arch = "x86_64")]
 pub const WHvRunVpExitReasonCanceled: WHV_RUN_VP_EXIT_REASON = 0x0000_2001;
+#[cfg(target_arch = "aarch64")]
+pub const WHvRunVpExitReasonCanceled: WHV_RUN_VP_EXIT_REASON = 0xffff_ffff;
 
 // ---- ABI structs -----------------------------------------------------------------------------
 
 /// `WHV_UINT128` (`WinHvPlatformDefs.h`): 128-bit register value.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct WHV_UINT128 {
     pub Low64: u64,
     pub High64: u64,
 }
 
 /// `WHV_REGISTER_VALUE` (`WinHvPlatformDefs.h`): 16-byte aligned register storage.
+/// Construct through `Reg128` even for scalars. A register name can select all
+/// 16 bytes independently of the value supplied to `set_registers`.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 pub union WHV_REGISTER_VALUE {
     pub Reg128: WHV_UINT128,
-    pub Reg64: u64,
-    pub Reg32: u32,
-    pub Reg16: u16,
-    pub Reg8: u8,
+    // Read-only view by crate convention for hv_windows_whpx::read_reg64.
+    // Every constructor must initialize Reg128 to keep safe register writes sound.
+    pub(crate) Reg64: u64,
 }
 
 impl Default for WHV_REGISTER_VALUE {
@@ -109,35 +131,47 @@ impl Default for WHV_REGISTER_VALUE {
     }
 }
 
-/// `WHV_RUN_VP_EXIT_CONTEXT` (`WinHvPlatformDefs.h`): exit header plus arch-neutral exit payload
-/// buffer (264 bytes total, strictly covering both x64 and ARM64 exit payloads).
+// Following the common eight-byte header, x64 has a 40-byte VP context
+// and a 176-byte union. ARM64 has a reserved u64 and a 256-byte union.
+#[cfg(target_arch = "x86_64")]
+const EXIT_WORDS: usize = 27;
+#[cfg(target_arch = "aarch64")]
+const EXIT_WORDS: usize = 33;
+
+/// `WHV_RUN_VP_EXIT_CONTEXT` (WinHvPlatformDefs.h), with architecture-specific payload.
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct WHV_RUN_VP_EXIT_CONTEXT {
     pub ExitReason: WHV_RUN_VP_EXIT_REASON,
     pub Reserved: u32,
-    pub Payload: [u64; 32],
+    pub Payload: [u64; EXIT_WORDS],
 }
 
 impl Default for WHV_RUN_VP_EXIT_CONTEXT {
     fn default() -> Self {
-        WHV_RUN_VP_EXIT_CONTEXT { ExitReason: WHvRunVpExitReasonNone, Reserved: 0, Payload: [0; 32] }
+        WHV_RUN_VP_EXIT_CONTEXT { ExitReason: WHvRunVpExitReasonNone, Reserved: 0, Payload: [0; EXIT_WORDS] }
     }
 }
 
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<WHV_PARTITION_HANDLE>() == size_of::<usize>());
-    assert!(size_of::<WHV_UINT128>() == 16 && align_of::<WHV_UINT128>() == 8);
+    assert!(size_of::<WHV_UINT128>() == 16 && align_of::<WHV_UINT128>() == 16);
     assert!(size_of::<WHV_REGISTER_VALUE>() == 16 && align_of::<WHV_REGISTER_VALUE>() == 16);
-    assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 264 && align_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 8);
-    assert!(offset_of!(WHV_RUN_VP_EXIT_CONTEXT, ExitReason) == 0);
-    assert!(offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Reserved) == 4);
-    assert!(offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Payload) == 8);
+    assert!(align_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 16);
+    #[cfg(target_arch = "x86_64")]
+    assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 224);
+    #[cfg(target_arch = "aarch64")]
+    assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 272);
+    assert!(core::mem::offset_of!(WHV_RUN_VP_EXIT_CONTEXT, ExitReason) == 0);
+    assert!(core::mem::offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Reserved) == 4);
+    assert!(core::mem::offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Payload) == 8);
 };
 
 // ---- Raw `WinHvPlatform.dll` imports ---------------------------------------------------------
 
+// SAFETY: WinHvPlatform.h uses the system ABI, HRESULTs, UINT32 buffer
+// lengths/register counts and UINT64 GPA ranges. Callers own handle lifetimes,
+// buffer validity and synchronization of retained mappings.
 #[link(name = "WinHvPlatform", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `WHvGetCapability` (`WinHvPlatform.h`).
@@ -242,18 +276,26 @@ const fn check_hr(hr: HRESULT) -> Result<(), WhvError> {
     if hr < 0 { Err(WhvError::HResult(hr)) } else { Ok(()) }
 }
 
-flag_set! {
-    /// Stage-2 GPA access permissions for [`WhvPartition::map_gpa_range`].
-    WhvMapGpaRangeFlags: u32 {
-        /// Guest may read from the mapped GPA range.
-        READ = WHvMapGpaRangeFlagRead;
-        /// Guest may write to the mapped GPA range.
-        WRITE = WHvMapGpaRangeFlagWrite;
-        /// Guest may execute code from the mapped GPA range (host pages stay non-executable!).
-        EXECUTE = WHvMapGpaRangeFlagExecute;
-        /// Track dirty pages in the mapped GPA range.
-        TRACK_DIRTY = WHvMapGpaRangeFlagTrackDirtyPages;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WhvMapGpaRangeFlagsDomain {}
+
+impl crate::flags::Domain for WhvMapGpaRangeFlagsDomain {
+    const NAME: &'static str = "WhvMapGpaRangeFlags";
+}
+
+/// Stage-2 GPA access permissions for [`WhvPartition::map_gpa_range`].
+pub type WhvMapGpaRangeFlags = crate::flags::Flags<u32, WhvMapGpaRangeFlagsDomain>;
+
+impl WhvMapGpaRangeFlags {
+    /// Guest may read from the mapped GPA range.
+    pub const READ: Self = Self::from_bits(WHvMapGpaRangeFlagRead);
+    /// Guest may write to the mapped GPA range.
+    pub const WRITE: Self = Self::from_bits(WHvMapGpaRangeFlagWrite);
+    /// Guest may execute code from the mapped GPA range (host pages stay non-executable!).
+    pub const EXECUTE: Self = Self::from_bits(WHvMapGpaRangeFlagExecute);
+    /// Track dirty pages in the mapped GPA range.
+    pub const TRACK_DIRTY: Self = Self::from_bits(WHvMapGpaRangeFlagTrackDirtyPages);
 }
 
 // ---- SPTM-safe `AnonymousPrivateGuestRam` proof type -----------------------------------------
@@ -268,9 +310,10 @@ pub struct AnonymousPrivateGuestRam {
     len: usize,
 }
 
-// SAFETY: `AnonymousPrivateGuestRam` uniquely owns its private virtual memory allocation.
+// SAFETY: the reservation has one owner and VirtualFree has no thread affinity.
 unsafe impl Send for AnonymousPrivateGuestRam {}
-// SAFETY: shared immutable reads (`as_slice`) are synchronized by Rust's borrow rules.
+// SAFETY: shared safe access is read-only. Unsafe mappers must exclude
+// overlapping guest writes for the full lifetime of every shared slice.
 unsafe impl Sync for AnonymousPrivateGuestRam {}
 
 impl AnonymousPrivateGuestRam {
@@ -285,6 +328,9 @@ impl AnonymousPrivateGuestRam {
         };
         if bytes == 0 || (bytes & mask) != 0 {
             return Err(WhvError::Range(WhvMapRangeError::Unaligned));
+        }
+        if isize::try_from(bytes).is_err() {
+            return Err(WhvError::Range(WhvMapRangeError::OutOfBounds));
         }
         // SAFETY: null base address allocates a brand-new private anonymous `PAGE_READWRITE`
         // region owned exclusively by the returned `AnonymousPrivateGuestRam`.
@@ -315,7 +361,8 @@ impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.base` points to `self.len` committed `PAGE_READWRITE` bytes owned by `self`.
+        // SAFETY: one non-null, zero-initialized allocation of at most isize::MAX
+        // bytes lives through this borrow. The mapping contract excludes guest writes.
         unsafe { core::slice::from_raw_parts(self.base.as_ptr().cast(), self.len) }
     }
 
@@ -323,7 +370,8 @@ impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.base` points to `self.len` committed `PAGE_READWRITE` bytes uniquely owned by `self`.
+        // SAFETY: the exclusive borrow covers the single non-null, initialized
+        // allocation (len <= isize::MAX). Mappers must exclude all guest access.
         unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr().cast(), self.len) }
     }
 
@@ -338,7 +386,10 @@ impl AnonymousPrivateGuestRam {
 
 impl Drop for AnonymousPrivateGuestRam {
     fn drop(&mut self) {
-        // SAFETY: `self.base` is the reservation base returned by `VirtualAlloc`, and `self` owns it.
+        // SAFETY: mappings have ended by contract. This is the unique original
+        // reservation base and MEM_RELEASE requires a zero size.
+        // Drop cannot return a release error. On failure the unmapped reservation
+        // stays allocated until process exit.
         unsafe { VirtualFree(self.base.as_ptr(), 0, MEM_RELEASE) };
     }
 }
@@ -359,11 +410,14 @@ pub fn hypervisor_present() -> Result<bool, WhvError> {
     check_hr(unsafe {
         WHvGetCapability(
             WHvCapabilityCodeHypervisorPresent,
-            (&raw mut present).cast(),
+            core::ptr::addr_of_mut!(present).cast(),
             size,
-            &raw mut written,
+            core::ptr::addr_of_mut!(written),
         )
     })?;
+    if written != size {
+        return Err(WhvError::InvalidArgs);
+    }
     Ok(present != 0)
 }
 
@@ -378,7 +432,7 @@ impl WhvPartition {
     pub fn create() -> Result<WhvPartition, WhvError> {
         let mut handle = WHV_PARTITION_HANDLE::NULL;
         // SAFETY: `handle` is a live output pointer written by `WHvCreatePartition`.
-        check_hr(unsafe { WHvCreatePartition(&raw mut handle) })?;
+        check_hr(unsafe { WHvCreatePartition(core::ptr::addr_of_mut!(handle)) })?;
         if handle.is_null() {
             return Err(WhvError::Os(WinError(ERROR_NOT_SUPPORTED)));
         }
@@ -401,7 +455,7 @@ impl WhvPartition {
             WHvSetPartitionProperty(
                 self.0,
                 WHvPartitionPropertyCodeProcessorCount,
-                (&raw const count).cast(),
+                core::ptr::addr_of!(count).cast(),
                 size,
             )
         })
@@ -420,8 +474,10 @@ impl WhvPartition {
     ///
     /// # Safety
     ///
-    /// Caller must keep `ram` alive and unmoved until [`Self::unmap_gpa_range`] succeeds or this
-    /// partition is deleted (`Drop`).
+    /// Keep the allocation committed and alive until successful unmap or partition
+    /// deletion, even if the partition is forgotten. Synchronize every VP and
+    /// mapping alias with host access. No guest writes may overlap a shared slice,
+    /// and no guest access may overlap a mutable slice of the mapped bytes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn map_gpa_range(
@@ -435,11 +491,10 @@ impl WhvPartition {
         if let Err(err) = whpx_validate_gpa_mapping(ram.len(), host_offset, guest_address, size_in_bytes) {
             return Err(WhvError::Range(err));
         }
-        // SAFETY: `whpx_validate_gpa_mapping` proved `host_offset + size_in_bytes <= ram.len()`,
-        // so `add(host_offset)` stays strictly inside the `AnonymousPrivateGuestRam` allocation.
-        let src = unsafe { ram.base.as_ptr().cast::<u8>().add(host_offset) };
-        // SAFETY: `src` points to `size_in_bytes` valid 4 KiB-aligned anonymous private pages,
-        // and caller guarantees `ram` outlives the GPA mapping.
+        let src = ram.base.as_ptr().cast::<u8>().wrapping_add(host_offset);
+        // SAFETY: validation proves aligned, nonwrapping ranges inside the live
+        // allocation and GPA space. The caller preserves backing and excludes
+        // conflicting host borrows through unmap or partition deletion.
         check_hr(unsafe {
             WHvMapGpaRange(self.0, src.cast(), guest_address, size_in_bytes, flags.bits())
         })
@@ -453,16 +508,20 @@ impl WhvPartition {
         if size_in_bytes == 0 || (guest_address & mask) != 0 || (size_in_bytes & mask) != 0 {
             return Err(WhvError::Range(WhvMapRangeError::Unaligned));
         }
-        // SAFETY: `self.0` is an owned live WHPX partition handle.
+        if guest_address.checked_add(size_in_bytes).is_none() {
+            return Err(WhvError::Range(WhvMapRangeError::OutOfBounds));
+        }
+        // SAFETY: the partition is live and the nonempty GPA range is aligned
+        // and nonwrapping. WHPX validates its mapping state.
         check_hr(unsafe { WHvUnmapGpaRange(self.0, guest_address, size_in_bytes) })
     }
 
-    /// Creates virtual processor `vp_index` scoped to the lifetime of `&self` so it is always
-    /// destroyed before the partition drops.
+    /// Creates virtual processor `vp_index` scoped to the lifetime of `&self`.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn create_virtual_processor(&self, vp_index: u32) -> Result<WhvVirtualProcessor<'_>, WhvError> {
-        // SAFETY: `self.0` is a live set-up partition handle.
+        // SAFETY: the borrowed partition is live. WHPX validates setup and
+        // index availability, and the reserved flags are zero.
         check_hr(unsafe { WHvCreateVirtualProcessor(self.0, vp_index, 0) })?;
         Ok(WhvVirtualProcessor { partition: self, vp_index })
     }
@@ -478,9 +537,11 @@ impl WhvPartition {
 impl Drop for WhvPartition {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `WhvPartition` uniquely owns `self.0`, and all `WhvVirtualProcessor<'_>`
-            // borrows have already dropped.
-            unsafe { WHvDeletePartition(self.0) };
+            // SAFETY: we own the partition and no borrowed VP can still run.
+            // Returning after failure could let the owner free still-mapped RAM.
+            if unsafe { WHvDeletePartition(self.0) } < 0 {
+                super::threading::abort();
+            }
         }
     }
 }
@@ -500,10 +561,16 @@ impl WhvVirtualProcessor<'_> {
             Ok(n) => n,
             Err(_) => return Err(WhvError::InvalidArgs),
         };
-        // SAFETY: `exit` is a live `WHV_RUN_VP_EXIT_CONTEXT` of `size` writable bytes, and
-        // `self.partition` is alive for `'p`.
+        // SAFETY: this exclusive VP borrow keeps the partition live. The
+        // 16-aligned output spans the native context and remains exclusively
+        // writable for the call. Mappers guarantee guest memory access.
         check_hr(unsafe {
-            WHvRunVirtualProcessor(self.partition.0, self.vp_index, core::ptr::from_mut(exit).cast(), size)
+            WHvRunVirtualProcessor(
+                self.partition.0,
+                self.vp_index,
+                core::ptr::from_mut(exit).cast(),
+                size,
+            )
         })
     }
 
@@ -525,7 +592,8 @@ impl WhvVirtualProcessor<'_> {
             Ok(n) => n,
             Err(_) => return Err(WhvError::Os(WinError(ERROR_INVALID_PARAMETER))),
         };
-        // SAFETY: `names` and `values` have identical length `count` and are live for the call.
+        // SAFETY: live VP, count readable names and count disjoint, exclusively
+        // writable 16-aligned union slots, all borrowed for the synchronous call.
         check_hr(unsafe {
             WHvGetVirtualProcessorRegisters(
                 self.partition.0,
@@ -555,7 +623,9 @@ impl WhvVirtualProcessor<'_> {
             Ok(n) => n,
             Err(_) => return Err(WhvError::Os(WinError(ERROR_INVALID_PARAMETER))),
         };
-        // SAFETY: `names` and `values` have identical length `count` and are live for the call.
+        // SAFETY: live VP, count names and count 16-aligned values borrowed
+        // for this call. All constructors initialize Reg128, so even a
+        // full-width register selected by a caller has 16 initialized bytes.
         check_hr(unsafe {
             WHvSetVirtualProcessorRegisters(
                 self.partition.0,
@@ -578,6 +648,7 @@ impl WhvVirtualProcessor<'_> {
 impl Drop for WhvVirtualProcessor<'_> {
     fn drop(&mut self) {
         // SAFETY: `self` uniquely owns this virtual processor on the live partition `self.partition`.
+        // The partition still owns any VP left behind and deletes it on teardown.
         unsafe { WHvDeleteVirtualProcessor(self.partition.0, self.vp_index) };
     }
 }

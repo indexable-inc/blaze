@@ -36,7 +36,7 @@ pub(crate) enum DeriveMoreMacro {
 
 /// derive_more's predicate (module docs' table): no derive_more attribute anywhere, no
 /// `#[cfg]` on members, and the shape each derive's emitter writes.
-pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Result<(ParsedAdt, DeriveMoreMacro), Declined> {
+pub(crate) fn plan_derive_more<'a>(stream: &TokenStream<'a>, macro_name: &str) -> Result<(ParsedAdt<'a>, DeriveMoreMacro), Declined> {
     let which = match macro_name {
         "From" => DeriveMoreMacro::From,
         "Into" => DeriveMoreMacro::Into,
@@ -56,20 +56,16 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
     if has_derive_more_attr(&adt.attrs) || adt.variants.iter().any(|v| has_derive_more_attr(&v.attrs) || v.fields.iter().any(|f| has_derive_more_attr(&f.attrs))) {
         return Err(Declined::Attribute);
     }
-    let one_field_struct = adt.kind == AdtKind::Struct && adt.variants[0].fields.len() == 1;
+    let one_field_struct = adt.kind == AdtKind::Struct && adt.variants.first().map_or(false, |v| v.fields.len() == 1);
     let fits = match which {
         // A one-field struct, or an enum whose variants each hold one field of a type no other
         // variant holds.
         DeriveMoreMacro::From => match adt.kind {
             AdtKind::Struct => one_field_struct,
             AdtKind::Enum => {
-                let mut seen: Vec<&str> = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
                 adt.variants.iter().all(|v| {
-                    let fresh = v.fields.len() == 1 && !seen.contains(&v.fields[0].ty.as_str());
-                    if fresh {
-                        seen.push(v.fields[0].ty.as_str());
-                    }
-                    fresh
+                    matches!(v.fields.as_slice(), [field] if seen.insert(field.ty.as_str()))
                 })
             }
         },
@@ -90,7 +86,7 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
             if !adt.generics.is_empty() {
                 return Err(Declined::Generics);
             }
-            adt.kind == AdtKind::Struct && !adt.variants[0].fields.is_empty()
+            adt.kind == AdtKind::Struct && adt.variants.first().map_or(false, |v| !v.fields.is_empty())
         }
     };
     if !fits {
@@ -100,7 +96,7 @@ pub(crate) fn plan_derive_more(stream: &TokenStream<'_>, macro_name: &str) -> Re
 }
 
 /// derive_more's emitter over an accepted plan; `None` only for a bug.
-pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Option<String> {
+pub(crate) fn emit_derive_more(adt: &ParsedAdt<'_>, which: DeriveMoreMacro) -> Option<String> {
     let name = &adt.name;
     let impl_g = adt.impl_generics(None);
     let ty_g = adt.ty_generics();
@@ -121,7 +117,7 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
     match which {
         DeriveMoreMacro::From => {
             let mut out = String::new();
-            for v in &adt.variants {
+            for v in adt.variants.iter() {
                 let field = v.fields.first()?;
                 let ty = &field.ty;
                 let _ = write!(out, "#[automatically_derived] impl{impl_g} ::core::convert::From<{ty}> for {name}{ty_g}{where_c} {{ #[inline] fn from(__v: {ty}) -> Self {{ {name}");
@@ -172,16 +168,15 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
             ))
         }
         DeriveMoreMacro::Constructor => {
-            let v = &adt.variants[0];
-            let params: Vec<String> = v
+            let v = adt.variants.first()?;
+            let params = crate::comptime_patch::join_source(v
                 .fields
                 .iter()
                 .enumerate()
                 .map(|(i, f)| match f.name.as_deref() {
                     Some(pname) => format!("{pname}: {}", f.ty),
                     None => format!("__f{i}: {}", f.ty),
-                })
-                .collect();
+                }), ", ");
             let body = match v.shape {
                 FieldsShape::Unit => "Self".to_owned(),
                 FieldsShape::Tuple => {
@@ -209,12 +204,12 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
             };
             Some(format!(
                 "#[automatically_derived] impl{impl_g} {name}{ty_g}{where_c} {{ #[doc = \"Constructs this value from its fields.\"] #[inline] pub const fn new({}) -> Self {{ {body} }} }}",
-                params.join(", ")
+                params
             ))
         }
         DeriveMoreMacro::Display => {
             match adt.kind {
-                AdtKind::Struct if adt.variants[0].fields.len() == 1 => {
+                AdtKind::Struct if adt.variants.first().map_or(false, |v| v.fields.len() == 1) => {
                     let (key, ty) = member()?;
                     let mut disp_where = where_c;
                     if adt.generics.iter().any(|param| param.kind == GenericParamKind::Type) {
@@ -227,7 +222,7 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
                 }
                 AdtKind::Enum if adt.variants.iter().all(|v| v.shape == FieldsShape::Unit) => {
                     let mut arms = String::new();
-                    for v in &adt.variants {
+                    for v in adt.variants.iter() {
                         let _ = writeln!(
                             arms,
                             "            {name}::{} => ::core::fmt::Formatter::write_str(__f, {}),",
@@ -239,12 +234,12 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
                         "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{where_c} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ match *self {{\n{arms}        }} }} }}"
                     ))
                 }
-                _ => None,
+                AdtKind::Struct | AdtKind::Enum => None,
             }
         }
         DeriveMoreMacro::IsVariant => {
             let mut methods = String::new();
-            for v in &adt.variants {
+            for v in adt.variants.iter() {
                 let fn_name = format!("is_{}", to_snake_case(&v.name));
                 let pat = match v.shape {
                     FieldsShape::Unit => format!("{name}::{}", v.name),
@@ -263,14 +258,12 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
         }
         DeriveMoreMacro::Add | DeriveMoreMacro::Sub => {
             let (trait_name, method) = if which == DeriveMoreMacro::Add { ("Add", "add") } else { ("Sub", "sub") };
-            let variant = &adt.variants[0];
-            let mut fields = Vec::with_capacity(variant.fields.len());
-            for (index, field) in variant.fields.iter().enumerate() {
+            let variant = adt.variants.first()?;
+            let fields = crate::comptime_patch::join_source(variant.fields.iter().enumerate().map(|(index, field)| {
                 let member = field.name.clone().unwrap_or_else(|| index.to_string());
                 let value = format!("::core::ops::{trait_name}::{method}(self.{member}, __rhs.{member})");
-                fields.push(if variant.shape == FieldsShape::Named { format!("{member}: {value}") } else { value });
-            }
-            let fields = fields.join(", ");
+                if variant.shape == FieldsShape::Named { format!("{member}: {value}") } else { value }
+            }), ", ");
             let body = match variant.shape {
                 FieldsShape::Named => format!("Self {{ {fields} }}"),
                 FieldsShape::Tuple => format!("Self({fields})"),

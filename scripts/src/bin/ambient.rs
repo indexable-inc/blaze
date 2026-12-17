@@ -20,6 +20,8 @@
 //! `crate_of`, `Members`), `Hit`, `BaseError` and `added_lines` are `blaze_script::ratchet`'s
 //! (AGENTS.md one-concept-one-home). A manifest is read by the small TOML reader here.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and from their collections, only goes down (docs/plan/design/bottom.md; AGENTS.md nothing-ambient, rule 75).
 
@@ -111,6 +113,9 @@ A crate is the nearest directory above the file, under crates/, that holds a Car
 by its path under crates/ (`blaze-own`, `harness/harness-native`).
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -120,13 +125,12 @@ use std::{
 use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
-    git,
     input::{self, Fields, Input, InputError},
     ratchet::{
         self, APPS_MANIFEST, BaseError, Hit, Members, Moves, Since, Tests, Workspaces, added_lines, comment_end, crate_of, ident_len, is_ident, item_end,
         module_files, quote_end, string_end, test_path, word_end,
     },
-    read_text, universal_newlines,
+    universal_newlines,
 };
 
 /// The tests' count (decision D72): the code this count skips, read by the same walk.
@@ -159,7 +163,34 @@ use producers::ProducerUse;
 #[path = "ambient/sansio.rs"]
 mod sansio;
 
+#[path = "thirdparty/base_list.rs"]
+mod base_list;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+
 const SCRIPT: &str = "ambient";
+
+/// Lexer offsets must describe a UTF-8 span. Refuse to report a partial scan on drift.
+fn source_span(text: &str, start: usize, end: usize) -> &str {
+    text.get(start..end).unwrap_or_else(|| fail(SCRIPT, &format!("invalid source span {start}..{end} in {} bytes", text.len())))
+}
+
+fn lower_row<const N: usize>(mut now: [usize; N], held: &[usize; N]) -> [usize; N] {
+    for (value, &limit) in now.iter_mut().zip(held) {
+        *value = (*value).min(limit);
+    }
+    now
+}
+
+/// Only an absent list can be initialized from today's counts.
+fn read_text(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(universal_newlines(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => fail(SCRIPT, &format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 /// The list, from the root.
 const LIST: &str = "tools/ratchets/std-alloc.txt";
 const TEST_DIRS: [&str; 2] = ["tests", "benches"];
@@ -313,7 +344,8 @@ type Site = Hit<Kind>;
 fn tally(sites: &[Site]) -> Row {
     let mut row = [0; 4];
     for it in sites {
-        row[it.what.column()] += 1;
+        let slot = row.get_mut(it.what.column()).unwrap_or_else(|| fail(SCRIPT, "invalid ambient column"));
+        *slot += 1;
     }
     row
 }
@@ -362,6 +394,7 @@ impl fmt::Display for AtBaseError {
 /// A crate's manifest or root could not be read: which file, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TreeError {
+    ScanWorker { why: String },
     /// A file under crates/ that could not be read, from the root, and the system's message.
     Unreadable { path: String, why: String },
     /// A package's manifest, from the root, that names no root this script finds: no `[lib]
@@ -375,6 +408,7 @@ enum TreeError {
 impl fmt::Display for TreeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TreeError::ScanWorker { why } => write!(f, "source scan worker failed: {why}"),
             TreeError::Unreadable { path, why } => write!(f, "{path} could not be read: {why}"),
             TreeError::NoRoot { manifest } => write!(
                 f,
@@ -404,7 +438,7 @@ fn cfg_testing_end(line: &str, inner: bool) -> Option<usize> {
     let open = if inner { "#![cfg(" } else { "#[cfg(" };
     let rest = trimmed.strip_prefix(open)?;
     let close = rest.find(']')?;
-    let cond: String = rest[..close].chars().filter(|c| !c.is_whitespace()).collect();
+    let cond: String = rest.get(..close)?.chars().filter(|c| !c.is_whitespace()).collect();
     let testing = matches!(cond.as_str(), "any(test,feature=\"testing\"))" | "any(feature=\"testing\",test))");
     testing.then(|| at + open.len() + close + 1)
 }
@@ -416,11 +450,11 @@ fn module_decl(line: &str) -> Option<&str> {
     let mut rest = line.trim_start();
     // Bounded: each turn takes one attribute off the front.
     while let Some(attr) = rest.strip_prefix("#[") {
-        rest = attr[attr.find(']')? + 1..].trim_start();
+        rest = attr.split_once(']')?.1.trim_start();
     }
     if let Some(after) = rest.strip_prefix("pub") {
         let after = match after.strip_prefix('(') {
-            Some(scope) => &scope[scope.find(')')? + 1..],
+            Some(scope) => scope.split_once(')')?.1,
             None => after,
         };
         if !after.starts_with(char::is_whitespace) {
@@ -435,7 +469,7 @@ fn module_decl(line: &str) -> Option<&str> {
     let after = after.trim_start();
     let after = after.strip_prefix("r#").unwrap_or(after);
     let len = ident_len(after.as_bytes());
-    (len > 0 && after[len..].trim_start().starts_with(';')).then(|| &after[..len])
+    (len > 0 && after.get(len..)?.trim_start().starts_with(';')).then_some(after.get(..len)?)
 }
 
 /// Whether the crate root `text` says `#![no_std]` (or `#![cfg_attr(not(test), no_std)]`) at
@@ -497,9 +531,8 @@ struct ModDecl {
 
 /// The file a `#[path = "<file>"]` on `line` names, if any.
 fn path_attr(line: &str) -> Option<&str> {
-    let at = line.find("#[path")?;
-    let rest = line[at + "#[path".len()..].trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
-    Some(&rest[..rest.find('"')?])
+    let rest = line.split_once("#[path")?.1.trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
+    Some(rest.split_once('"')?.0)
 }
 
 fn cached_tests() -> &'static Tests {
@@ -518,6 +551,9 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     let test = file_tests.test;
     // The lines under `cfg(any(test, feature = "testing"))`: test code for the heap columns.
     let mut testing = vec![false; lines.len()];
+    let marked = |flags: &[bool], at: usize| {
+        flags.get(at).copied().unwrap_or_else(|| fail(SCRIPT, &format!("missing test marker at line index {at}")))
+    };
     let mut out = Scanned { test: file_tests.whole, ..Scanned::default() };
     // A `#[path]` on an attribute line, waiting for the `mod` it is on.
     let mut path: Option<&str> = None;
@@ -529,17 +565,15 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
         }
         if let Some(end) = cfg_testing_end(line, false) {
             let last = match item_end(text, start + end) {
-                Some(end) => at + text[start..end - 1].matches('\n').count(),
+                Some(end) => at + source_span(text, start, end.saturating_sub(1)).matches('\n').count(),
                 None => at,
             };
-            for it in &mut testing[at..=last] {
-                *it = true;
-            }
+            testing.get_mut(at..=last).unwrap_or_else(|| fail(SCRIPT, "invalid testing item line range")).fill(true);
         }
         let named = path_attr(line).or(path);
         if let Some(name) = module_decl(line) {
-            let in_test = test[at];
-            out.mods.push(ModDecl { name: name.to_owned(), path: named.map(str::to_owned), in_test, in_testing: in_test || testing[at] });
+            let in_test = marked(&test, at);
+            out.mods.push(ModDecl { name: name.to_owned(), path: named.map(str::to_owned), in_test, in_testing: in_test || marked(&testing, at) });
             path = None;
         } else if line.trim_start().starts_with("#[") {
             path = named;
@@ -562,13 +596,15 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     }
     // One scan; each site is on test code's side of the line or on the other, by `test`.
     let (sites, effects) = all_sites(text);
-    (out.test_sites, out.sites) = sites.into_iter().partition(|(line, _)| whole || test[line - 1]);
-    (out.test_effects, out.effects) = effects.into_iter().partition(|(line, _)| whole || test[line - 1]);
+    let line_index = |line: usize| line.checked_sub(1).unwrap_or_else(|| fail(SCRIPT, "invalid source line zero"));
+    let is_test = |line: usize| whole || marked(&test, line_index(line));
+    (out.test_sites, out.sites) = sites.into_iter().partition(|(line, _)| is_test(*line));
+    (out.test_effects, out.effects) = effects.into_iter().partition(|(line, _)| is_test(*line));
     (out.test_heap, out.heap) =
-        heap::heap_uses(text).into_iter().partition(|(line, _)| whole_testing || test[line - 1] || testing[line - 1]);
-    (out.test_reach, out.reach) = reach::reach_uses(text).into_iter().partition(|(line, _)| whole || test[line - 1]);
+        heap::heap_uses(text).into_iter().partition(|(line, _)| whole_testing || is_test(*line) || marked(&testing, line_index(*line)));
+    (out.test_reach, out.reach) = reach::reach_uses(text).into_iter().partition(|(line, _)| is_test(*line));
     (out.test_producers, out.producers) =
-        producers::producer_uses(text).into_iter().partition(|(line, _)| whole || test[line - 1]);
+        producers::producer_uses(text).into_iter().partition(|(line, _)| is_test(*line));
     out.no_std = declares_no_std(text);
     out.has_sans_io_attr = text.contains("sans_io");
     out
@@ -590,7 +626,7 @@ impl Own {
     /// Takes in the names of the `use` item whose tree (after `use`, to its `;`) is `tree`.
     fn take_use(&mut self, tree: &str) {
         let mut leaves = Vec::new();
-        use_leaves(&without_comments(tree), None, "", &mut leaves);
+        use_leaves(&without_comments(tree), &mut leaves);
         for (head, leaf) in leaves {
             let own = OWN.contains(&head.as_str());
             match leaf.as_str() {
@@ -612,11 +648,11 @@ fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
-        let end = match bytes[at] {
+        let end = match byte {
             b'/' if next == Some(b'/') => {
-                at = text[at..].find('\n').map_or(bytes.len(), |n| at + n);
+                at = source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n);
                 continue;
             }
             b'/' if next == Some(b'*') => {
@@ -626,75 +662,59 @@ fn without_comments(text: &str) -> String {
             }
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
-            _ => at + text[at..].chars().next().map_or(1, char::len_utf8),
+            _ => at + source_span(text, at, text.len()).chars().next().map_or(1, char::len_utf8),
         };
-        out.push_str(&text[at..end]);
+        out.push_str(source_span(text, at, end));
         at = end;
     }
     out
 }
 
-/// Pushes onto `out` each name the `use` tree `tree` imports, with the first segment of its
-/// path: `head` when an enclosing `{..}` gave one, `parent` the last segment before that `{`
-/// (what `self` in it names). A glob is the name `*`; a rename, its new name.
-fn use_leaves(tree: &str, head: Option<&str>, parent: &str, out: &mut Vec<(String, String)>) {
-    let tree = tree.trim();
-    let tree = tree.strip_prefix("::").unwrap_or(tree).trim_start();
-    if let Some(open) = tree.find('{') {
-        let path = tree[..open].trim().trim_end_matches(':').trim();
-        let segments: Vec<&str> = path.split("::").map(str::trim).filter(|it| !it.is_empty()).collect();
-        let first = head.or(segments.first().copied());
-        let last = segments.last().copied().unwrap_or(parent);
-        let Some(close) = tree.rfind('}') else { return };
-        for item in top_level(&tree[open + 1..close.max(open + 1)]) {
-            use_leaves(item, first, last, out);
-        }
-        return;
-    }
-    if tree.is_empty() {
-        return;
-    }
-    let (path, alias) = match tree.split_once(" as ") {
-        Some((path, alias)) => (path.trim(), Some(alias.trim())),
-        None => (tree, None),
-    };
-    let segments: Vec<&str> = path.split("::").map(str::trim).filter(|it| !it.is_empty()).collect();
-    let Some(&last) = segments.last() else { return };
-    let first = head.unwrap_or(segments[0]);
-    let leaf = match (alias, last) {
-        (Some(alias), _) => alias,
-        (None, "self") if segments.len() == 1 => parent,
-        (None, "self") => segments[segments.len() - 2],
-        (None, last) => last,
-    };
-    out.push((first.to_owned(), leaf.to_owned()));
-}
-
-/// `text` split at its commas outside `{..}`, `(..)`, `[..]` and `<..>`.
-fn top_level(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth: usize = 0;
+/// Push each import's first path segment and local name, keeping the enclosing
+/// paths on a stack so deeply nested groups need one pass and no recursion.
+fn use_leaves(tree: &str, out: &mut Vec<(String, String)>) {
+    let mut parents = Vec::new();
+    let mut head = None;
+    let mut parent = "";
     let mut from = 0;
-    for (at, byte) in text.bytes().enumerate() {
-        match byte {
-            b'{' | b'(' | b'[' | b'<' => depth += 1,
-            b'}' | b')' | b']' | b'>' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                out.push(&text[from..at]);
-                from = at + 1;
-            }
-            _ => {}
+    for (at, sep) in tree.match_indices(['{', '}', ',']).chain(core::iter::once((tree.len(), ""))) {
+        let item = source_span(tree, from, at).trim();
+        from = at + sep.len();
+        let (path, alias) = match item.split_once(" as ") {
+            Some((path, alias)) => (path.trim(), Some(alias.trim())),
+            None => (item, None),
+        };
+        let mut segments = path.split("::").map(str::trim).filter(|it| !it.is_empty());
+        let first = segments.next();
+        let mut last = first;
+        let mut previous = parent;
+        for segment in segments {
+            previous = last.unwrap_or(parent);
+            last = Some(segment);
+        }
+        if sep == "{" {
+            parents.push((head, parent));
+            head = head.or(first);
+            parent = last.unwrap_or(parent);
+            continue;
+        }
+        if let (Some(root), Some(name)) = (head.or(first), last) {
+            let leaf = alias.unwrap_or(if name == "self" { previous } else { name });
+            out.push((root.to_owned(), leaf.to_owned()));
+        }
+        if sep == "}" {
+            let Some(outer) = parents.pop() else { return };
+            head = outer.0;
+            parent = outer.1;
         }
     }
-    out.push(&text[from..]);
-    out
 }
 
 /// The word that ends `text` after its trailing spaces, empty when it ends in no word.
 fn trailing_word(text: &str) -> &str {
     let text = text.trim_end();
     let len = text.bytes().rev().take_while(|b| is_ident(*b)).count();
-    &text[text.len() - len..]
+    source_span(text, text.len() - len, text.len())
 }
 
 /// The first segment of the path whose last segment is the word at byte `at` of `text`, or
@@ -706,7 +726,7 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
     let mut to = at;
     // Bounded: each turn moves `to` back by one segment, to the text's start at most.
     loop {
-        let before = text[..to].trim_end();
+        let before = text.get(..to)?.trim_end();
         if head.is_none() && before.ends_with('.') && !before.ends_with("..") {
             return Some("");
         }
@@ -720,60 +740,12 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
     }
 }
 
-/// Whether the word at byte `at` of `text` (`std` or `alloc`, `after` the text past it trimmed)
-/// names Rust's crate of that name, the one rule of the `std` and `alloc` columns: it is a
-/// path's first segment ([`path_head`]: so `::std::..` in code, but not `use ::std::..`, a miss
-/// it reads as a path under `use`) and leads one (`alloc::vec::Vec`),
-/// or follows `use` or `extern crate`; inside a `use` tree (`use_from` the byte after its
-/// `use`), it must also be a root of the whole tree ([`use_root`]), so `alloc` in
-/// `use core::{alloc::Layout, fmt};` is `core::alloc` and no use of the crate.
-fn names_crate(text: &str, at: usize, after: &str, use_from: Option<usize>) -> bool {
-    let before = trailing_word(&text[..at]);
+/// A path's first segment, leading a path or following `use` or `extern crate`.
+/// The caller also excludes nested segments of a grouped import.
+fn names_crate(text: &str, at: usize, after: &str) -> bool {
+    let before = trailing_word(source_span(text, 0, at));
     let leads = after.starts_with("::") || before == "use" || before == "crate";
-    // `use<..>` (in `impl Trait + use<'a>`) captures, and starts no tree.
-    let tree = use_from.filter(|from| !text[*from..].trim_start().starts_with('<'));
-    leads && path_head(text, at).is_none() && tree.is_none_or(|from| use_root(text, from, at))
-}
-
-/// Whether no segment of the `use` tree from byte `from` of `text` leads to byte `at`: the word
-/// there is a root of the tree (`use alloc::..`, `use ::alloc::..`, `use {alloc::.., core::..}`),
-/// not a segment under one (`use core::alloc::..`, `use core::{alloc::{..}}`). Comments in the
-/// tree are skipped.
-fn use_root(text: &str, from: usize, at: usize) -> bool {
-    let bytes = &text.as_bytes()[..at];
-    // `led`: some segment leads to the brace level the scan is in; `stack` holds the levels
-    // outside it; `path`: a segment came before in the level's current item.
-    let (mut led, mut path) = (false, false);
-    let mut stack: Vec<bool> = Vec::new();
-    let mut i = from;
-    // Bounded: every turn moves `i` forward, to `at` at most.
-    while i < bytes.len() {
-        let next = bytes.get(i + 1).copied();
-        i = match bytes[i] {
-            b'/' if next == Some(b'/') => text[i..at].find('\n').map_or(at, |n| i + n),
-            b'/' if next == Some(b'*') => comment_end(bytes, i),
-            b'{' => {
-                stack.push(led);
-                led = led || path;
-                path = false;
-                i + 1
-            }
-            b'}' => {
-                led = stack.pop().unwrap_or(false);
-                i + 1
-            }
-            b',' => {
-                path = false;
-                i + 1
-            }
-            b if is_ident(b) => {
-                path = true;
-                i + ident_len(&bytes[i..])
-            }
-            _ => i + 1,
-        };
-    }
-    !led && !path
+    leads && path_head(text, at).is_none()
 }
 
 /// The sites of `text`, test code included ([`scan_file`] takes it out): each line (from 1) in
@@ -796,6 +768,9 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
     let mut own = Own::default();
     // From the word `use` to its `;`: an import, whose names are no use.
     let mut use_from: Option<usize> = None;
+    // Track path prefixes as we go instead of rescanning the import for each name.
+    let mut groups = Vec::new();
+    let mut prefixed = false;
     // The word before was `struct`, `enum`, `union`, `trait` or `type`: this one is defined.
     let mut defining = false;
     // The line of byte `counted`, kept up to date as `at` moves on.
@@ -803,40 +778,55 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
     let mut counted = 0;
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
             b';' => {
                 if let Some(from) = use_from.take() {
-                    own.take_use(&text[from..at]);
+                    own.take_use(source_span(text, from, at));
+                    groups.clear();
+                    prefixed = false;
                 }
+                at + 1
+            }
+            b'{' if use_from.is_some() => {
+                groups.push(prefixed);
+                at + 1
+            }
+            b'}' if use_from.is_some() => {
+                prefixed = groups.pop().unwrap_or(false);
+                at + 1
+            }
+            b',' if use_from.is_some() => {
+                prefixed = groups.last().copied().unwrap_or(false);
                 at + 1
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(text, at);
-                let word = &text[at..end];
-                let after = text[end..].trim_start();
+                let word = source_span(text, at, end);
+                let after = source_span(text, end, text.len()).trim_start();
                 // The line of this word: `counted` only moves forward, so the text is read once.
-                line += text[counted..at].matches('\n').count();
+                line += source_span(text, counted, at).matches('\n').count();
                 counted = at;
                 if let Some(effect) = in_tests::effect_of(text, at, end) {
                     effects.insert((line, effect));
                 }
                 let was_defining = core::mem::replace(&mut defining, DEFINING.contains(&word));
+                let nested = prefixed;
+                prefixed = use_from.is_some();
                 match word {
-                    "use" if use_from.is_none() => use_from = Some(end),
-                    "std" | "alloc" if names_crate(text, at, after, use_from) => {
+                    "use" if use_from.is_none() && !after.starts_with('<') => use_from = Some(end),
+                    "std" | "alloc" if !nested && names_crate(text, at, after) => {
                         sites.insert((line, if word == "std" { Kind::Std } else { Kind::Alloc }));
                     }
                     _ if COLLECTIONS.contains(&word) && use_from.is_none() && !was_defining => {
                         let shaped = word == TEXT || after.starts_with('<') || after.starts_with("::");
                         match path_head(text, at) {
-                            _ if !shaped => {}
+                            None | Some(_) if !shaped => {}
                             None => bare.push((line, word)),
                             Some(head) if STD_HEADS.contains(&head) => {
                                 sites.insert((line, Kind::VecBox));
@@ -855,7 +845,7 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                 end
             }
             // A number's digits and suffix (`1u8`, `0x1F`): never the start of a word.
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + ident_len(source_span(text, at, text.len()).as_bytes()),
             _ => at + 1,
         };
     }
@@ -873,7 +863,7 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
 /// The file a `#[path = "<named>"]` on a module the file `parts` declares names: relative to
 /// that file's directory, `.` and `..` taken.
 fn path_file(parts: &[String], named: &str) -> String {
-    let mut out: Vec<&str> = parts.split_last().map_or(&[][..], |(_, dirs)| dirs).iter().map(String::as_str).collect();
+    let mut out: Vec<&str> = parts.split_last().map(|(_, dirs)| dirs).unwrap_or_default().iter().map(String::as_str).collect();
     for part in named.split('/') {
         match part {
             "" | "." => {}
@@ -903,12 +893,30 @@ fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeE
     // Bounded: each directory is listed once, and links to directories are not followed.
     while let Some(dir) = todo.pop() {
         let full: PathBuf = dir.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        let Ok(listed) = std::fs::read_dir(&full) else { continue };
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let unreadable = |e: std::io::Error| TreeError::Unreadable { path: dir.join("/"), why: e.to_string() };
+        if dir.len() == 1 && !std::fs::symlink_metadata(&full).map_err(unreadable)?.is_dir() {
+            return Err(TreeError::Unreadable { path: dir.join("/"), why: "expected a directory without a symlink".to_owned() });
+        }
+        let listed = std::fs::read_dir(&full).map_err(unreadable)?;
+        for entry in listed {
+            let entry = entry.map_err(unreadable)?;
+            let name = entry.file_name().into_string().map_err(|name| TreeError::Unreadable {
+                path: format!("{}/{name:?}", dir.join("/")),
+                why: "file name is not UTF-8".to_owned(),
+            })?;
             let mut parts = dir.clone();
             parts.push(name.clone());
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let kind = entry.file_type().map_err(|e| TreeError::Unreadable {
+                path: parts.join("/"),
+                why: e.to_string(),
+            })?;
+            let is_dir = kind.is_dir();
+            if !is_dir && !kind.is_file() && (name.ends_with(".rs") || name == "Cargo.toml") {
+                return Err(TreeError::Unreadable {
+                    path: parts.join("/"),
+                    why: "expected a regular source file or manifest".to_owned(),
+                });
+            }
             // A directory right under crates/ that neither workspace holds (its own
             // workspace, or a parked crate) is not the repository's code: not counted.
             if is_dir && parts.len() == 2 && !members.holds(&parts.join("/")) {
@@ -960,6 +968,14 @@ fn manifest_targets(text: &str, manifest: &str) -> Result<Option<(Option<String>
         let Some(path) = value.strip_prefix('"').and_then(|it| it.strip_suffix('"')) else {
             return Err(TreeError::NotAPath { manifest: manifest.to_owned(), line: at + 1 });
         };
+        if path.is_empty() || Path::new(path).has_root()
+            || matches!(Path::new(path).components().next(), Some(std::path::Component::Prefix(_)))
+        {
+            return Err(TreeError::Unreadable {
+                path: format!("{manifest}:{}", at + 1),
+                why: format!("expected a relative target path, got {path:?}"),
+            });
+        }
         *wanted = Some(path.to_owned());
     }
     Ok(package.then_some((lib, bin)))
@@ -974,12 +990,25 @@ fn crate_root(root: &Path, parts: &[String]) -> Result<Option<String>, TreeError
     let text = std::fs::read_to_string(&full)
         .map_err(|e| TreeError::Unreadable { path: manifest.clone(), why: e.to_string() })?;
     let Some((lib, bin)) = manifest_targets(&universal_newlines(text), &manifest)? else { return Ok(None) };
-    let dir = parts[..parts.len() - 1].join("/");
+    let Some((_, dirs)) = parts.split_last() else { return Err(TreeError::NoRoot { manifest }) };
+    let dir = dirs.join("/");
     let candidates = [lib, Some("src/lib.rs".to_owned()), bin, Some("src/main.rs".to_owned())];
     for path in candidates.into_iter().flatten() {
         let path = format!("{dir}/{}", path.trim_start_matches("./"));
-        if root.join(&path).is_file() {
-            return Ok(Some(path));
+        let resolved = match root.join(&path).canonicalize() {
+            Ok(resolved) => resolved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(TreeError::Unreadable { path, why: e.to_string() }),
+        };
+        let workspace = root.canonicalize()
+            .map_err(|e| TreeError::Unreadable { path: root.display().to_string(), why: e.to_string() })?;
+        if !resolved.starts_with(&workspace) {
+            return Err(TreeError::Unreadable { path, why: format!("target in {manifest} leaves the workspace") });
+        }
+        match std::fs::metadata(&resolved) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => {}
+            Err(e) => return Err(TreeError::Unreadable { path, why: e.to_string() }),
         }
     }
     Err(TreeError::NoRoot { manifest })
@@ -1014,7 +1043,8 @@ fn count_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<Site>
         let Some(path) = crate_root(root, parts)? else { continue };
         let text = std::fs::read(root.join(&path)).map_err(|e| TreeError::Unreadable { path: path.clone(), why: e.to_string() })?;
         if !declares_no_std(&universal_newlines(String::from_utf8_lossy(&text).into_owned())) {
-            let krate = parts[1..parts.len() - 1].join("/");
+            let [_, dirs @ .., _] = parts.as_slice() else { return Err(TreeError::NoRoot { manifest: parts.join("/") }) };
+            let krate = dirs.join("/");
             out.entry(krate).or_default().push(Site { path, line: 1, what: Kind::IsStd });
         }
     }
@@ -1039,21 +1069,18 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
     let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut raw_scanned: Vec<Option<Result<Scanned, TreeError>>> = (0..n).map(|_| None).collect();
-    let slots = std::sync::Mutex::new(&mut raw_scanned);
     std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut status = Ok(());
         for _ in 0..workers {
             let files_ref = &files;
             let next_ref = &next;
-            let slots_ref = &slots;
-            scope.spawn(move || {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let tests = cached_tests();
                 let mut local: Vec<(usize, Result<Scanned, TreeError>)> = Vec::new();
                 loop {
                     let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let parts = &files_ref[idx];
+                    let Some(parts) = files_ref.get(idx) else { break };
                     let path = parts.join("/");
                     let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
                     let res = std::fs::read(&full)
@@ -1064,24 +1091,42 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
                         });
                     local.push((idx, res));
                 }
-                if let Ok(mut guard) = slots_ref.lock() {
+                local
+            });
+            match worker {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    status = Err(TreeError::ScanWorker { why: e.to_string() });
+                    break;
+                }
+            }
+        }
+        // Join every started worker even after a failure so scope cannot rethrow a panic.
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => {
                     for (idx, res) in local {
-                        guard[idx] = Some(res);
+                        match raw_scanned.get_mut(idx) {
+                            Some(slot) => *slot = Some(res),
+                            None => status = Err(TreeError::ScanWorker { why: format!("invalid file index {idx} of {n}") }),
+                        }
                     }
                 }
-            });
+                Err(_) => status = Err(TreeError::ScanWorker { why: "worker panicked".to_owned() }),
+            }
         }
-    });
+        status
+    })?;
 
     let known: BTreeSet<String> = files.iter().map(|it| it.join("/")).collect();
-    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::with_capacity(n);
+    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::new();
     // The files not counted: test code, and the modules it declares.
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut testing: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (parts, item) in files.into_iter().zip(raw_scanned.into_iter()) {
-        let found = item.expect("every file index scanned")?;
         let path = parts.join("/");
+        let found = item.ok_or_else(|| TreeError::ScanWorker { why: format!("no result for {path}") })??;
         if test_path(&parts) || found.test {
             skipped.insert(path.clone());
         }
@@ -1165,7 +1210,7 @@ fn written_rows(counts: &BTreeMap<String, Vec<Site>>, rows: &BTreeMap<String, Ro
                 if now.iter().zip(held).any(|(n, h)| n > h) {
                     out.over.push(krate.clone());
                 }
-                core::array::from_fn(|at| now[at].min(held[at]))
+                lower_row(now, held)
             }
             None => {
                 if now != [0; 4] {
@@ -1231,8 +1276,9 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
         let Some((krate, n)) = row else {
             return Err(ListError::NotARow { line: at + 1, text: line.to_owned() });
         };
-        if n[Kind::IsStd.column()] > 1 {
-            return Err(ListError::NotABit { line: at + 1, krate: krate.to_owned(), found: n[Kind::IsStd.column()] });
+        let [_, is_std, _, _] = n;
+        if is_std > 1 {
+            return Err(ListError::NotABit { line: at + 1, krate: krate.to_owned(), found: is_std });
         }
         if rows.insert(krate.to_owned(), n).is_some() {
             return Err(ListError::TwoRows { line: at + 1, krate: krate.to_owned() });
@@ -1246,19 +1292,10 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
 type AtBase = (Option<BTreeMap<String, Row>>, Since);
 
 fn at_base(root: &Path, base: &str) -> Result<AtBase, AtBaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| AtBaseError::Base(BaseError::NoCommit { base: base.to_owned(), why }))?;
-    let failed = |what: &'static str| move |why: String| AtBaseError::Base(BaseError::Git { base: base.to_owned(), what, why });
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
-    let rows = if listed.trim().is_empty() {
-        None
-    } else {
-        let spec = format!("{base}:{LIST}");
-        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    let rows = if let Some(text) = base_list::read(root, base, LIST).map_err(AtBaseError::Base)? {
         Some(parse_rows(&text).map_err(|error| AtBaseError::List { base: base.to_owned(), error })?)
+    } else {
+        None
     };
     Ok((rows, ratchet::since(root, base).map_err(AtBaseError::Base)?))
 }
@@ -1276,12 +1313,10 @@ fn problems(
     let mut out = Vec::new();
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let row = rows.get(krate).copied();
         let now_row = tally(sites);
-        for kind in KINDS {
-            let now = now_row[kind.column()];
-            let held = row.map_or(0, |it| it[kind.column()]);
+        for ((kind, now), held) in KINDS.into_iter().zip(now_row).zip(row.unwrap_or([0; 4])) {
             let what = kind.what();
             let column = kind.name();
             if now > held {
@@ -1292,11 +1327,11 @@ fn problems(
                 let of_kind = sites.iter().filter(|it| it.what == kind);
                 let new = match (kind, added) {
                     // The root is the site whatever the diff says: it is one line of one file.
-                    (Kind::IsStd, _) => {
+                    (Kind::IsStd, Some(_) | None) => {
                         let roots: Vec<&str> = of_kind.map(|it| it.path.as_str()).collect();
                         format!("its root {} has no `#![no_std]`", roots.join(", "))
                     }
-                    (_, Some(added)) => {
+                    (Kind::Std | Kind::Alloc | Kind::VecBox, Some(added)) => {
                         let new: Vec<String> = of_kind
                             .filter(|it| added.get(&it.path).is_some_and(|lines| lines.contains(&it.line)))
                             .map(|it| format!("{}:{}", it.path, it.line))
@@ -1307,7 +1342,7 @@ fn problems(
                             format!("new: {}", new.join(", "))
                         }
                     }
-                    (_, None) => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
+                    (Kind::Std | Kind::Alloc | Kind::VecBox, None) => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
                 };
                 out.push(format!(
                     "`{krate}` has {now} {what} outside tests, over {shown} in {LIST} by {} ({new}): {} ({RULE})",
@@ -1330,8 +1365,7 @@ fn problems(
         for krate in &crates {
             let n = rows.get(krate).copied().unwrap_or([0; 4]);
             let was = base.get(krate).copied().unwrap_or([0; 4]);
-            for kind in KINDS {
-                let (now, then) = (n[kind.column()], was[kind.column()]);
+            for ((kind, now), then) in KINDS.into_iter().zip(n).zip(was) {
                 out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
@@ -1362,15 +1396,13 @@ fn summary(counts: &BTreeMap<String, Vec<Site>>) -> String {
 }
 
 fn main_with(it: &Args) {
-    // `Path(root).resolve()`.
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
     if it.command == "check-all" {
         let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        let base = it.base.as_deref();
+        let base = base.as_deref();
         let mut failed: Vec<&'static str> = Vec::new();
         if !check_std_alloc(&root, base, &walked) {
             failed.push("std and alloc");
@@ -1396,28 +1428,28 @@ fn main_with(it: &Args) {
         return;
     }
     if it.command.starts_with("tests-") {
-        in_tests::main_with(&it.command, it.base.as_deref(), &root);
+        in_tests::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("heap-") {
-        heap::main_with(&it.command, it.base.as_deref(), &root);
+        heap::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("reach-") {
-        reach::main_with(&it.command, it.base.as_deref(), &root);
+        reach::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("producers-") {
-        producers::main_with(&it.command, it.base.as_deref(), &root);
+        producers::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("sansio-") {
-        sansio::main_with(&it.command, it.base.as_deref(), &root);
+        sansio::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command == "check" {
         let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        if !check_std_alloc(&root, it.base.as_deref(), &walked) {
+        if !check_std_alloc(&root, base.as_deref(), &walked) {
             std::process::exit(1);
         }
         return;
@@ -1434,9 +1466,7 @@ fn main_with(it: &Args) {
         let listed = read_text(&root.join(LIST)).unwrap_or_default();
         let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let written = written_rows(&counts, &rows);
-        if let Err(e) = std::fs::write(root.join(LIST), render_rows(&written.rows, &row_notes(&listed, HEADER))) {
-            fail(SCRIPT, &format!("{LIST} is not written: {e}"));
-        }
+        heap::write_table(LIST, &root, &[], &render_rows(&written.rows, &row_notes(&listed, HEADER)));
         println!("{SCRIPT}: wrote {LIST}: {}", summary(&counts));
         if !written.fresh.is_empty() {
             println!("{SCRIPT}: {} crates had no row and got one at today's count: {}", written.fresh.len(), written.fresh.join(", "));
@@ -1488,6 +1518,10 @@ fn check_std_alloc(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
     }
     println!("{SCRIPT}: {}, each crate at its row in {LIST}", summary(&counts));
     true
+}
+
+fn one_message(messages: &[String], fragments: &[&str]) -> bool {
+    matches!(messages, [message] if fragments.iter().all(|part| message.contains(*part)))
 }
 
 fn expect(holds: bool, what: &str) {
@@ -1639,7 +1673,7 @@ fn selftest() {
         "a crate root's `#![no_std]`",
     );
     let mut leaves = Vec::new();
-    use_leaves("::blaze_own::{self, vec::{Vec as V, self}, *}", None, "", &mut leaves);
+    use_leaves("::blaze_own::{self, vec::{Vec as V, self}, *}", &mut leaves);
     let pairs: Vec<(&str, &str)> = leaves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     expect(
         pairs == [("blaze_own", "blaze_own"), ("blaze_own", "V"), ("blaze_own", "vec"), ("blaze_own", "*")],
@@ -1679,7 +1713,7 @@ fn selftest() {
     expect(rooted == [(1, Kind::Alloc)], &format!("`use alloc::vec::Vec;` counts 1: {rooted:?}"));
     let both = code_sites("use core::{alloc::Layout}; extern crate alloc;\n");
     expect(both == [(1, Kind::Alloc)], &format!("`use core::{{alloc::Layout}}; extern crate alloc;` counts 1: {both:?}"));
-    let captures = code_sites("fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { alloc::vec::Vec::<u8>::new() }\n");
+    let captures = code_sites(concat!("fn f<'a>(x: &'a u8) -> impl Sized + ", "use<'a> { alloc::vec::Vec::<u8>::new() }\n"));
     expect(captures.contains(&(1, Kind::Alloc)), &format!("`use<..>` starts no tree: {captures:?}"));
     let braced = code_sites("use {alloc::boxed, core::fmt};\nuse self::alloc::x;\n");
     expect(braced == [(1, Kind::Alloc)], &format!("a root of a braced tree counts, a module under `self` not: {braced:?}"));
@@ -1753,7 +1787,7 @@ fn selftest() {
     // no row, gets one at its count.
     let written = written_rows(&counts, &BTreeMap::from([("a".to_owned(), [0, 9, 9, 9])]));
     expect(
-        written.over == ["a"] && written.fresh == ["b/c"] && written.rows.get("a").is_some_and(|it| it[0] == 0 && it[1] == 1),
+        written.over == ["a"] && written.fresh == ["b/c"] && written.rows.get("a").is_some_and(|it| matches!(it, [0, 1, ..])),
         &format!("write's rows: {:?}, fresh {:?}, over {:?}", written.rows, written.fresh, written.over),
     );
     // A hand-raised row's comment stays above it through `write`.
@@ -1775,12 +1809,7 @@ fn selftest() {
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([4]))]);
     let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
-        said.len() == 1
-            && said[0].contains("`a` has 7 lines naming a collection of `std` or `alloc`")
-            && said[0].contains("over its row's `vec_box` 6")
-            && said[0].contains("new: crates/a/src/lib.rs:4)")
-            && said[0].contains("blaze_own::cap::{Vec, String, Box}")
-            && said[0].contains("rule 75"),
+        one_message(&said, &["`a` has 7 lines naming a collection of `std` or `alloc`", "over its row's `vec_box` 6", "new: crates/a/src/lib.rs:4)", "blaze_own::cap::{Vec, String, Box}", "rule 75"]),
         &format!("one collection added is caught and named: {said:?}"),
     );
     // Planted: the root's `#![no_std]` taken away, named by the root.
@@ -1788,24 +1817,24 @@ fn selftest() {
     no_std.insert("a".to_owned(), [3, 0, 2, 7]);
     let said = problems(&counts, &no_std, None, None, &Moves::none());
     expect(
-        said.len() == 1 && said[0].contains("`is_std` 0") && said[0].contains("its root crates/a/src/lib.rs has no `#![no_std]`"),
+        one_message(&said, &["`is_std` 0", "its root crates/a/src/lib.rs has no `#![no_std]`"]),
         &format!("a root on `std` is caught: {said:?}"),
     );
     // Planted: one site removed. Its column must come down; a crate with none left goes.
     let mut more = rows.clone();
     more.insert("b/c".to_owned(), [0, 0, 2, 0]);
     let said = problems(&counts, &more, None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower its `alloc` to 1"), &format!("one site removed: {said:?}"));
+    expect(one_message(&said, &["`b/c`", "lower its `alloc` to 1"]), &format!("one site removed: {said:?}"));
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [1, 0, 0, 0]);
     let said = problems(&counts, &gone, None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`old`") && said[0].contains("remove the row"), &format!("a crate gone: {said:?}"));
+    expect(one_message(&said, &["`old`", "remove the row"]), &format!("a crate gone: {said:?}"));
     // Planted: a crate with no row is held to 0; a row raised above the base's is caught even
     // where the tree matches it.
     let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 1, 2, 7])]), None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
+    expect(one_message(&said, &["`b/c` has 1", "held"]), &format!("a new crate starts at 0: {said:?}"));
     let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("the row `a`'s `vec_box` is 7 and was 6 at the base"), &format!("a row raised: {said:?}"));
+    expect(one_message(&said, &["the row `a`'s `vec_box` is 7 and was 6 at the base"]), &format!("a row raised: {said:?}"));
     // Files moved whole between crates: `x` had 5 `std` lines at the base, 3 of them in m.rs,
     // which moves to `y`; a new file `n.rs` in the new crate `z` holds 2.
     let hits = |path: &str, n: usize| -> Vec<Site> { (1..=n).map(|line| Site { path: path.to_owned(), line, what: Kind::Std }).collect() };
@@ -1916,15 +1945,17 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     /// The script's own cases run under `blaze test` and `cargo test` too: one that fails ends
     /// the test process with status 1, which fails the run.

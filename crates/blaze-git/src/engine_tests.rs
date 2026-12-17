@@ -42,6 +42,55 @@ fn test_alloc() -> Alloc<'static> {
     heap().alloc()
 }
 
+#[test]
+fn ssh_commit_requires_a_single_complete_signature() {
+    use crate::ssh_sign::{Ed25519SigningKey, SshKeyError, sign_git_commit_ssh, verify_git_commit_ssh};
+
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let key = Ed25519SigningKey::from_seed([42; 32]);
+        let mut signed = Scratch::new();
+        sign_git_commit_ssh(b"tree 0123456789012345678901234567890123456789\n\nmessage", &key, &mut signed)
+            .expect("sign");
+        assert_eq!(verify_git_commit_ssh(&signed, alloc), Ok(*key.public_key()));
+        let mut altered = Scratch::new();
+        altered.extend_from_slice(b"gpgsig \n");
+        altered.extend_from_slice(&signed);
+        assert_eq!(verify_git_commit_ssh(&altered, alloc), Err(SshKeyError::Malformed));
+        assert_eq!(sign_git_commit_ssh(&signed, &key, &mut altered), Err(SshKeyError::Malformed));
+        // Replacing the final base64 pad with a zero sextet appends one
+        // decoded byte after the otherwise intact signature field.
+        let pad = signed.iter().position(|&b| b == b'=').expect("SSHSIG padding");
+        signed[pad] = b'A';
+        assert_eq!(verify_git_commit_ssh(&signed, alloc), Err(SshKeyError::Malformed));
+        signed[pad] = b'=';
+        signed.push(b'!');
+        assert_eq!(verify_git_commit_ssh(&signed, alloc), Err(SshKeyError::CheckFailed));
+    }
+}
+
+#[test]
+fn openssh_private_key_checks_outer_public_key_and_envelope() {
+    use crate::ssh_sign::{Ed25519SigningKey, SshKeyError};
+
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let key = Ed25519SigningKey::from_seed([42; 32]);
+        let pem = key.encode_openssh_private_key("test", 1).expect("encode test key");
+        let mut bytes = Scratch::from_slice_in(pem.as_str().as_bytes(), alloc);
+        bytes.push(b'!');
+        assert_eq!(Ed25519SigningKey::parse_openssh_private_key(&bytes, alloc), Err(SshKeyError::Malformed));
+        // Base64 symbol 84 encodes the second byte of the outer public key
+        // (byte 63), after a 70-column line break.
+        let offset = b"-----BEGIN OPENSSH PRIVATE KEY-----\n".len() + 84 + 1;
+        bytes[offset] = if bytes[offset] == b'A' { b'B' } else { b'A' };
+        assert_eq!(
+            Ed25519SigningKey::parse_openssh_private_key(&bytes[..bytes.len() - 1], alloc),
+            Err(SshKeyError::CheckFailed),
+        );
+    }
+}
+
 fn sig() -> Signature<'static> {
     Signature { name: "Blaze", email: "dev@ix.dev", timestamp: 1_700_000_000, tz: "+0000" }
 }
@@ -83,13 +132,13 @@ fn mk_commit<'a>(
 fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
     let alloc = test_alloc();
     check(Config::cases(64), |tape| {
-        let count = tape.int_in(1..=16, "object_count") as usize;
+        let count = tape.int_in(1usize..=16, "object_count");
         let mode = if tape.coin("raw_only") {
             SlabCompression::RawOnly
         } else {
             SlabCompression::AutoZstd
         };
-        let mut writer = SlabWriter::new(0, mode, alloc);
+        let mut writer = SlabWriter::new(0, mode, alloc).unwrap();
         let mut expected = with alloc = alloc { Scratch::with_capacity(count) };
 
         for i in 0..count {
@@ -99,15 +148,15 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
                 2 => ObjectKind::Commit,
                 _ => ObjectKind::Tag,
             };
-            let len = tape.int_in(0..=600, "len") as usize;
+            let len = tape.int_in(0usize..=600, "len");
             let repeat = tape.coin("compressible");
             with alloc = alloc {
                 let mut body = Scratch::with_capacity(len);
                 for j in 0..len {
                     let b = if repeat {
-                        b'A' + ((j / 32) % 4) as u8
+                        b'A' + u8::try_from((j / 32) % 4).expect("two bits")
                     } else {
-                        ((i * 31 + j * 17) & 0xff) as u8
+                        (i * 31 + j * 17).to_le_bytes()[0]
                     };
                     body.push(b);
                 }
@@ -127,7 +176,7 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
 
         for (oid, kind, body) in expected.iter() {
             let loc = idx.lookup(oid).expect("lookup oid");
-            assert_eq!(loc.raw_len as usize, body.len());
+            assert_eq!(crate::index32(loc.raw_len), body.len());
             let rec = reader
                 .read_at_planted(loc.offset, 1 << 20, alloc, &mut scratch, plant)
                 .expect("read slab record");
@@ -140,9 +189,9 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
             assert_eq!(actual, body.as_slice());
         }
 
-        // Flip one byte inside the first record's payload/header and assert CRC refuses it.
+        // Flip only the CRC so identity verification cannot mask a skipped checksum.
         let first_loc = idx.lookup(&expected[0].0).expect("first loc");
-        let flip_at = (first_loc.offset as usize) + 2;
+        let flip_at = usize::try_from(first_loc.offset).expect("offset inside slab") + crate::slab::RECORD_HEADER_LEN - 4;
         slab_bytes[flip_at] ^= 0x01;
         let corrupted = SlabReader::parse(&slab_bytes).expect("header intact");
         let res = corrupted.read_at_planted(first_loc.offset, 1 << 20, alloc, &mut scratch, plant);
@@ -151,6 +200,110 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
             "expected ChecksumMismatch on corrupted slab record, got {res:?}"
         );
     });
+}
+
+#[test]
+fn storage_rejects_ambiguous_tree_and_tag_headers() {
+    let alloc = test_alloc();
+    let mut buf = Scratch::new_in(alloc);
+    let oid = Oid([1; 20]);
+    let entries = [
+        TreeBuildEntry { mode: 0o100644, name: b"a", oid },
+        TreeBuildEntry { mode: 0o100644, name: b"a-b", oid },
+        TreeBuildEntry { mode: 0o040000, name: b"a", oid },
+    ];
+    with alloc = alloc {
+        assert!(encode_tree_into(&entries, &mut buf).is_err());
+        assert!(buf.is_empty());
+    }
+    let body = b"object 1111111111111111111111111111111111111111\ntype blob\ntag a\ntag b\n\n";
+    let tag = blaze_git_fetch::oid_of(ObjectKind::Tag, body);
+    assert!(matches!(crate::storage::parse_tag(tag, body), Err(e) if e.kind == ErrorKind::Malformed));
+    assert!(matches!(crate::storage::parse_tag(oid, body), Err(e) if e.kind == ErrorKind::ChecksumMismatch));
+    let body = b"object 1111111111111111111111111111111111111111\ntype blob\ntag @\n\n";
+    let tag = blaze_git_fetch::oid_of(ObjectKind::Tag, body);
+    assert!(matches!(crate::storage::parse_tag(tag, body), Ok(parsed) if parsed.name == b"@"));
+}
+
+#[test]
+fn slab_identity_framing_and_detached_index_proofs() {
+    let alloc = test_alloc();
+    let mut writer = SlabWriter::new(1, SlabCompression::RawOnly, alloc).unwrap();
+    let entry = writer.append(ObjectKind::Blob, b"a").unwrap();
+    assert!(writer.append_with_oid(entry.oid, ObjectKind::Blob, b"b").is_err());
+    let (mut bytes, entries) = writer.into_parts();
+    let mut out = Scratch::new_in(alloc);
+    let torn = SlabReader::parse(&bytes[..bytes.len() - 1]).unwrap();
+    assert!(torn.read_at(entry.offset, 1, alloc, &mut out).is_err());
+
+    // Recomputing the CRC must not make stale object metadata valid.
+    let start = usize::try_from(entry.offset).expect("offset inside slab");
+    let body = start + crate::slab::RECORD_HEADER_LEN;
+    bytes[body] = b'b';
+    let mut crc = blaze_deflate::Crc32::new();
+    crc.update(&bytes[start..body - 4]);
+    crc.update(&bytes[body..body + 1]);
+    bytes[body - 4..body].copy_from_slice(&crc.finish().to_le_bytes());
+    let reader = SlabReader::parse(&bytes).unwrap();
+    assert!(matches!(reader.read_at(entry.offset, 1, alloc, &mut out),
+        Err(e) if e.kind == ErrorKind::ChecksumMismatch));
+    let mut scanned = Scratch::new_in(alloc);
+    assert!(reader.scan_headers(1, &mut scanned).is_err());
+    assert!(scanned.is_empty());
+
+    let mut idx = Scratch::new_in(alloc);
+    encode_slab_index(&entries, &mut idx).unwrap();
+    let proof = SlabIndex::parse_header_fast(&idx, 1).unwrap().proof();
+    let mut other = entry;
+    other.slab_id = 2;
+    encode_slab_index(&[other], &mut idx).unwrap();
+    assert!(SlabIndex::from_verified(&idx, proof).is_err());
+}
+
+#[test]
+fn commit_graph_rejects_cycles_and_omits_shallow_parents() {
+    let alloc = test_alloc();
+    let oid = Oid([1; 20]);
+    let mut item = crate::slab::GraphCommitInput {
+        oid,
+        tree: Oid([2; 20]),
+        commit_time: 1,
+        parents: Scratch::from_slice_in(&[oid], alloc),
+    };
+    let mut graph = Scratch::new_in(alloc);
+    assert!(crate::slab::encode_commit_graph(core::slice::from_ref(&item), &mut graph).is_err());
+    item.parents[0] = Oid([3; 20]);
+    crate::slab::encode_commit_graph(&[item], &mut graph).unwrap();
+    let parsed = CommitGraph::from_layers(&[&graph], alloc).unwrap();
+    let tip = parsed.lookup(&oid).unwrap();
+    assert_eq!(tip.generation, 1);
+    let mut parents = Scratch::new_in(alloc);
+    with alloc = alloc { parsed.parents_into(0, &tip, &mut parents).unwrap(); }
+    assert!(parents.is_empty());
+}
+
+#[test]
+fn reftable_allows_sixteen_symbolic_hops_and_distinguishes_cycles() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let tip = mk_blob(&mut store, b"target");
+    let name = |i: u32| Text::from_guard(format_scratch(alloc, format_args!("refs/tags/{i}")));
+    store.set_ref(name(16).as_str(), RefTarget::Direct(tip)).unwrap();
+    for i in 0..16 {
+        store.set_ref(name(i).as_str(), RefTarget::Symbolic(name(i + 1))).unwrap();
+    }
+    assert_eq!(store.resolve_ref("refs/tags/0").unwrap(), Some(tip));
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into("", &mut refs) }.unwrap();
+    refs.push_in(crate::storage::RefEntry {
+        name: name(17), target: RefTarget::Symbolic(name(17)), peeled: None,
+    });
+    let mut bytes = Scratch::new_in(alloc);
+    encode_reftable(Some(&RefTarget::Symbolic(name(0))), &refs, &mut bytes).unwrap();
+    let view = crate::slab::RefTableView::parse_fast(&bytes, 18).unwrap();
+    assert_eq!(view.resolve("refs/tags/0").unwrap(), Some(tip));
+    assert_eq!(view.resolve("HEAD").unwrap_err().kind, ErrorKind::DepthExceeded { most: 16 });
+    assert_eq!(view.resolve("refs/tags/17").unwrap_err().kind, ErrorKind::RefCycle);
 }
 
 #[test]
@@ -179,6 +332,13 @@ fn slab_index_reftable_and_commit_graph_roundtrip() {
     assert_eq!(decoded.refs.len(), 1);
     assert_eq!(decoded.refs[0].name.as_str(), "refs/heads/main");
     assert_eq!(decoded.refs[0].target, RefTarget::Direct(c2));
+    let crc_at = rt_bytes.len() - 4;
+    rt_bytes[crc_at] ^= 1;
+    assert!(crate::slab::RefTableView::parse_fast(&rt_bytes, 1024).is_err());
+    rt_bytes[crc_at - 4..crc_at].copy_from_slice(&0u32.to_le_bytes());
+    let crc = blaze_deflate::crc32(&rt_bytes[..crc_at]);
+    rt_bytes[crc_at..].copy_from_slice(&crc.to_le_bytes());
+    assert!(crate::slab::RefTableView::parse_fast(&rt_bytes, 1024).is_err());
 
     let mut cg_bytes = Scratch::new_in(alloc);
     let n_cg = build_commit_graph_from_store(&store, &mut cg_bytes).expect("cgph");
@@ -241,6 +401,42 @@ fn run_blob_merge_oracle<P: Planted<GitEnginePlant>>(plant: P) {
         }
         other => panic!("expected Conflicted, got {other:?}"),
     }
+}
+
+#[test]
+fn zero_diff_budget_reports_a_whole_file_conflict() {
+    let mut opts = MergeOpts::DEFAULT;
+    opts.limits.most_diff_d = 0;
+    let merged = merge_blobs(b"a\n", b"b\n", b"c\n", opts, test_alloc());
+    assert!(matches!(merged, BlobMerge::Conflicted(_)));
+    // Disjoint insertions and disjoint deletions each need one edit per side.
+    let inserted = merge_blobs(b"b\n", b"a\nb\n", b"b\nc\n", opts, test_alloc());
+    assert!(matches!(inserted, BlobMerge::Conflicted(_)));
+    let deleted = merge_blobs(b"a\nb\nc\n", b"b\nc\n", b"a\nb\n", opts, test_alloc());
+    assert!(matches!(deleted, BlobMerge::Conflicted(_)));
+}
+
+#[test]
+fn merge_base_shared_frontier_spends_one_visit_per_commit() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let tree = mk_tree(&mut store, &[], alloc);
+    let root = mk_commit(&mut store, tree, &[], 1, "root\n", alloc);
+    let a = mk_commit(&mut store, tree, &[root], 2, "a\n", alloc);
+    let b = mk_commit(&mut store, tree, &[root], 3, "b\n", alloc);
+    let c = mk_commit(&mut store, tree, &[root], 4, "c\n", alloc);
+    let ours = mk_commit(&mut store, tree, &[a, b, c, root], 5, "ours\n", alloc);
+    let theirs = mk_commit(&mut store, tree, &[c, b, a], 6, "theirs\n", alloc);
+
+    // The root counts on discovery even though it becomes stale before its turn.
+    let limits = MergeLimits { most_commits: 6, ..MergeLimits::SHIPPED };
+    let tight = MergeLimits { most_commits: 5, ..limits };
+    assert!(matches!(
+        find_merge_bases(&store, None, ours, theirs, tight, alloc),
+        Err(crate::GitError { kind: ErrorKind::BudgetExceeded, .. })
+    ));
+    let bases = find_merge_bases(&store, None, ours, theirs, limits, alloc).expect("merge bases");
+    assert_eq!(bases.as_slice(), &[c, b, a]);
 }
 
 #[test]
@@ -326,7 +522,7 @@ fn merge_blobs_ort_trees_lca_renames_and_crisscross() {
     while let Some(e) = iter.next_entry().unwrap() {
         match e.name {
             b"main.rs" => found_main = Some(e.oid),
-            b"new.txt" => found_new = Some(e.oid),
+            b"new.txt" => assert_eq!(found_new.replace(e.oid), None),
             b"untouched" => found_untouched = Some(e.oid),
             other => panic!("unexpected entry {:?}", core::str::from_utf8(other)),
         }
@@ -355,7 +551,9 @@ fn merge_blobs_ort_trees_lca_renames_and_crisscross() {
     let tb = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"x", oid: bin_b }], alloc);
     let to = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"x", oid: bin_o }], alloc);
     let tt = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o040000, name: b"x", oid: untouched_tree }], alloc);
-    let df = merge_trees(&mut store, Some(tb), Some(to), Some(tt), MergeOpts::DEFAULT, alloc).unwrap();
+    let mut root_only = MergeOpts::DEFAULT;
+    root_only.limits.most_tree_depth = 0;
+    let df = merge_trees(&mut store, Some(tb), Some(to), Some(tt), root_only, alloc).unwrap();
     assert_eq!(df.status, MergeStatus::Conflicted);
     assert_eq!(df.conflicts.len(), 1);
     assert_eq!(df.conflicts[0].kind, ConflictKind::DirectoryFile);
@@ -385,7 +583,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         let mut b2_bytes = Scratch::new();
         server.read_object_into(&b1, &mut b1_bytes).unwrap();
         server.read_object_into(&b2, &mut b2_bytes).unwrap();
-        assert!(encode_delta(&b1_bytes, &b2_bytes, &mut delta));
+        assert!(encode_delta(&b1_bytes, &b2_bytes, &mut delta).unwrap());
     }
 
     let t1 = mk_tree(&mut server, &[TreeBuildEntry { mode: 0o100644, name: b"f.txt", oid: b1 }], alloc);
@@ -407,7 +605,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         oids.truncate(count);
         oids
     };
-    let mut pack_bytes = Vec::new_in(alloc);
+    let mut pack_bytes = Scratch::new_in(alloc);
     let written = write_pack_from_store_planted(
         &server,
         &oids,
@@ -427,21 +625,22 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     let stats = unpack_pack_into_store_planted(
         &pack_bytes,
         &mut unpacked_store,
-        PackLimits::SHIPPED,
+        PackLimits { most_cache: 0, ..PackLimits::SHIPPED },
         alloc,
         NoPlant,
     )
     .expect("unpack pack");
-    assert_eq!(stats.objects_unpacked as usize, oids.len());
+    assert!(stats.deltas_resolved > 0);
+    assert_eq!(crate::index32(stats.objects_unpacked), oids.len());
 
     // 2. UploadPackServer <-> WireClient (v2 advertise, ls-refs, clone fetch, shallow fetch)
-    let mut advert = Vec::new_in(alloc);
-    UploadPackServer::advertise(Transport::Http, &mut advert).expect("advertise");
+    let mut advert = Scratch::new_in(alloc);
+    UploadPackServer::advertise(Transport::Http, alloc, &mut advert).expect("advertise");
     blaze_git_fetch::check_advertisement(&advert).expect("valid v2 advertisement");
 
-    let mut ls_req = Vec::new_in(alloc);
-    WireClient::encode_ls_refs(&["refs/heads/", "HEAD"], &mut ls_req).expect("encode ls-refs");
-    let mut ls_resp = Vec::new_in(alloc);
+    let mut ls_req = Scratch::new_in(alloc);
+    WireClient::encode_ls_refs(&["refs/heads/", "HEAD"], alloc, &mut ls_req).expect("encode ls-refs");
+    let mut ls_resp = Scratch::new_in(alloc);
     UploadPackServer::handle_request(
         &ls_req,
         &server,
@@ -452,14 +651,14 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     )
     .expect("handle ls-refs");
     let remote_refs = with alloc = alloc { WireClient::parse_ls_refs(&ls_resp) }.expect("parse ls-refs");
-    let tips = with alloc = alloc { WireClient::unique_tips([c2, c1, c2].into_iter()) };
+    let tips = with alloc = alloc { WireClient::unique_tips([c2, c1, c2].into_iter()) }.unwrap();
     assert_eq!(tips.as_slice(), &[c2, c1]);
     assert!(remote_refs.iter().any(|r| r.name.as_str() == "HEAD" && r.oid == Some(c2)));
     assert!(remote_refs.iter().any(|r| r.name.as_str() == "refs/heads/main" && r.oid == Some(c2)));
 
-    let mut fetch_req = Vec::new_in(alloc);
-    WireClient::encode_fetch(&[c2], &[], None, &mut fetch_req).expect("encode fetch");
-    let mut fetch_resp = Vec::new_in(alloc);
+    let mut fetch_req = Scratch::new_in(alloc);
+    WireClient::encode_fetch_with_opts(&[c2], &[], None, None, false, alloc, &mut fetch_req).expect("encode fetch");
+    let mut fetch_resp = Scratch::new_in(alloc);
     UploadPackServer::handle_request_planted(
         &fetch_req,
         &server,
@@ -488,7 +687,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     let t3 = mk_tree(&mut client, &[TreeBuildEntry { mode: 0o100644, name: b"f.txt", oid: b3 }], alloc);
     let c3 = mk_commit(&mut client, t3, &[c2], 1_700_000_030, "c3\n", alloc);
 
-    let mut rp_advert_bytes = Vec::new_in(alloc);
+    let mut rp_advert_bytes = Scratch::new_in(alloc);
     ReceivePackServer::advertise(Transport::Http, &server, alloc, &mut rp_advert_bytes).unwrap();
     let rp_advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&rp_advert_bytes) }.unwrap();
     assert!(rp_advert.report_status && rp_advert.sideband_64k && rp_advert.atomic);
@@ -499,7 +698,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         old: Some(c1),
         new: c3,
     }];
-    let mut stale_req = Vec::new_in(alloc);
+    let mut stale_req = Scratch::new_in(alloc);
     WireClient::encode_push_request(
         &client,
         &rp_advert,
@@ -511,7 +710,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         &mut stale_req,
     )
     .unwrap();
-    let mut stale_resp = Vec::new_in(alloc);
+    let mut stale_resp = Scratch::new_in(alloc);
     let stale_handled = ReceivePackServer::handle_push_planted(
         &stale_req,
         &mut server,
@@ -530,7 +729,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         old: Some(c2),
         new: c3,
     }];
-    let mut push_req = Vec::new_in(alloc);
+    let mut push_req = Scratch::new_in(alloc);
     WireClient::encode_push_request(
         &client,
         &rp_advert,
@@ -542,7 +741,7 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         &mut push_req,
     )
     .unwrap();
-    let mut push_resp = Vec::new_in(alloc);
+    let mut push_resp = Scratch::new_in(alloc);
     let handled = ReceivePackServer::handle_push_planted(
         &push_req,
         &mut server,
@@ -593,8 +792,157 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
 }
 
 #[test]
+fn pack_metadata_must_match_written_bytes() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let oid = mk_blob(&mut store, b"verified");
+    let mut chunk = crate::pack_write::encode_pack_chunk(&store, &[oid], PackWriteOpts::FAST, alloc).unwrap();
+    let mut pack = Scratch::new_in(alloc);
+    let mut entries = crate::pack_write::assemble_pack_from_chunks(
+        &[(&chunk.bytes, &chunk.entries)], 1, alloc, &mut pack,
+    ).unwrap();
+    let mut idx = Scratch::new_in(alloc);
+    write_pack_index_v2(&pack, &entries, &mut idx).unwrap();
+    entries[0].crc32 ^= 1;
+    assert!(write_pack_index_v2(&pack, &entries, &mut idx).is_err());
+    entries[0].crc32 ^= 1;
+    entries[0].oid.0[0] ^= 1;
+    assert!(write_pack_index_v2(&pack, &entries, &mut idx).is_err());
+    entries[0].oid = oid;
+    let last = pack.len() - 1;
+    pack[last] ^= 1;
+    assert!(write_pack_index_v2(&pack, &entries, &mut idx).is_err());
+    chunk.entries[0].offset = u64::MAX;
+    assert!(crate::pack_write::assemble_pack_from_chunks(
+        &[(&chunk.bytes, &chunk.entries)], 1, alloc, &mut pack,
+    ).is_err());
+}
+
+#[test]
+fn undeltified_nested_trees_need_no_delta_depth() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let child = mk_tree(&mut store, &[], alloc);
+    let root = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o040000, name: b"dir", oid: child }], alloc);
+    let mut pack = Scratch::new_in(alloc);
+    let opts = PackWriteOpts { use_ofs_delta: false, ..PackWriteOpts::FAST };
+    write_pack_from_store_planted(&store, &[root, child], opts, alloc, &mut pack, NoPlant).unwrap();
+    let mut dual = crate::merkle::SimDualStore::new(alloc);
+    let limits = PackLimits { most_depth: 0, ..PackLimits::SHIPPED };
+    let stats = crate::pack_write::unpack_pack_into_dual_store(&pack, &mut dual, limits, alloc).unwrap();
+    assert_eq!(stats.trees_unpacked, 2);
+}
+
+#[test]
+fn dual_pack_requires_the_declared_child_kind() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let blob = mk_blob(&mut store, b"file");
+    let tree = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o040000, name: b"dir", oid: blob }], alloc);
+    let mut pack = Scratch::new_in(alloc);
+    write_pack_from_store_planted(&store, &[tree, blob], PackWriteOpts::FAST, alloc, &mut pack, NoPlant).unwrap();
+    let mut dual = crate::merkle::SimDualStore::new(alloc);
+    let error = crate::pack_write::unpack_pack_into_dual_store(
+        &pack, &mut dual, PackLimits::SHIPPED, alloc,
+    ).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::WrongObjectKind { want: ObjectKind::Tree, got: ObjectKind::Blob });
+}
+
+#[test]
 fn pack_wire_server_client_and_smart_http_work() {
     run_pack_and_wire_roundtrip(NoPlant);
+}
+
+#[test]
+fn wire_requires_complete_reports_and_exact_http_framing() {
+    let alloc = test_alloc();
+    with alloc = alloc {
+        let mut report = Vec::new_in(alloc);
+        blaze_git_fetch::pkt::data(b"unpack ok\n", &mut report).unwrap();
+        blaze_git_fetch::pkt::data(b"ok refs/heads/main\n", &mut report).unwrap();
+        assert!(WireClient::parse_push_response(&report, false).is_err());
+        blaze_git_fetch::pkt::flush(&mut report).unwrap();
+        assert!(WireClient::parse_push_response(&report, false).unwrap().unpack_ok);
+        blaze_git_fetch::pkt::flush(&mut report).unwrap();
+        assert!(WireClient::parse_push_response(&report, false).is_err());
+        assert!(WireClient::parse_ls_refs(b"00000000").is_err());
+
+        let mut advert = Vec::new_in(alloc);
+        let oid = Oid([1; 20]);
+        blaze_git_fetch::pkt::line(&[&oid.hex(), b" refs/heads/main\0atomic\n"], &mut advert).unwrap();
+        blaze_git_fetch::pkt::line(&[&oid.hex(), b" .have\n"], &mut advert).unwrap();
+        blaze_git_fetch::pkt::line(&[b"shallow ", &oid.hex(), b"\n"], &mut advert).unwrap();
+        blaze_git_fetch::pkt::flush(&mut advert).unwrap();
+        let parsed = WireClient::parse_receive_pack_advert(&advert).unwrap();
+        assert!(parsed.atomic);
+        assert_eq!(parsed.refs.len(), 1);
+        assert_eq!(parsed.refs[0].name.as_str(), "refs/heads/main");
+
+        let both = b"POST / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(parse_http_request(both, 16).is_err());
+        let broken = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx!!0\r\n\r\n";
+        assert!(parse_http_request(broken, 16).is_err());
+        let request = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX: 1\r\n\r\n";
+        assert!(matches!(parse_http_request(&request[..request.len() - 1], 16), Ok(HttpParse::Incomplete)));
+        let HttpParse::Complete { req, consumed } = parse_http_request(request, 16).unwrap() else {
+            panic!("complete chunk and trailers");
+        };
+        assert_eq!(consumed, request.len());
+        assert_eq!(req.body.as_slice(), b"x");
+    }
+}
+
+#[test]
+fn wire_graph_accounts_for_tree_tips_blobs_and_shorter_parent_paths() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let blob = mk_blob(&mut store, b"body");
+    let tree = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"f", oid: blob }], alloc);
+    let a = mk_commit(&mut store, tree, &[], 1, "a", alloc);
+    let b = mk_commit(&mut store, tree, &[a], 2, "b", alloc);
+    let c = mk_commit(&mut store, tree, &[b], 3, "c", alloc);
+    let invalid = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"file", oid: tree }], alloc);
+    with alloc = alloc {
+        let limits = WireLimits::SHIPPED;
+        let mut out = Scratch::new();
+        crate::wire::collect_closure(&store, &[blob], &[tree], None, limits, &mut out).unwrap();
+        assert!(out.is_empty());
+        let tiny = WireLimits { most_objects: 1, ..limits };
+        let err = crate::wire::collect_closure(&store, &[tree], &[], None, tiny, &mut out).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::BudgetExceeded);
+        crate::wire::collect_closure(&store, &[b, c], &[], Some(2), limits, &mut out).unwrap();
+        assert!(out.contains(&a));
+        let err = crate::wire::collect_closure(&store, &[invalid], &[tree], None, limits, &mut out).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::WrongObjectKind { want: ObjectKind::Blob, got: ObjectKind::Tree });
+    }
+}
+
+#[test]
+fn push_pack_must_contain_or_resolve_the_command_target() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let blob = mk_blob(&mut store, b"unrelated");
+    let mut pack = Scratch::new_in(alloc);
+    write_pack_from_store_planted(&store, &[blob], PackWriteOpts::FAST, alloc, &mut pack, NoPlant).unwrap();
+    let mut request = Vec::new_in(alloc);
+    let missing = Oid([1; 20]);
+    let mut response = Scratch::new_in(alloc);
+    let mut server = MemStore::new(alloc);
+    let incomplete = mk_commit(&mut server, missing, &[], 1, "missing tree", alloc);
+    for target in [missing, incomplete] {
+        request.clear();
+        blaze_git_fetch::pkt::line(
+            &[&Oid([0; 20]).hex(), b" ", &target.hex(), b" refs/heads/main\0report-status\n"],
+            &mut request,
+        ).unwrap();
+        blaze_git_fetch::pkt::flush(&mut request).unwrap();
+        request.extend_from_slice(&pack);
+        let handled = ReceivePackServer::handle_push(
+            &request, &mut server, WireLimits::SHIPPED, alloc, &mut response,
+        ).unwrap();
+        assert_eq!(handled.unpack_error.unwrap().kind, ErrorKind::ObjectMissing(missing));
+        assert_eq!(server.resolve_ref("refs/heads/main").unwrap(), None);
+    }
 }
 
 #[test]
@@ -664,11 +1012,11 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
     let mut oids = with alloc = alloc {
         let mut oids = Scratch::with_capacity(24);
         let mut body = Scratch::new();
-        for i in 0..24usize {
+        for i in 0..24u8 {
             body.clear();
             for _ in 0..20 {
                 body.extend_from_slice(b"compressible line repeated for zstd + delta testing ");
-                body.push(b'a' + (i % 26) as u8);
+                body.push(b'a' + i);
                 body.push(b'\n');
             }
             oids.push(store.write_object(ObjectKind::Blob, &body).unwrap());
@@ -678,9 +1026,9 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
     oids.sort_unstable();
 
     // 1. Standalone `encode_slab_record_with_oid` must match `SlabWriter` byte-for-byte!
-    let mut seq_writer = SlabWriter::new(0, SlabCompression::AutoZstd, alloc);
+    let mut seq_writer = SlabWriter::new(0, SlabCompression::AutoZstd, alloc).unwrap();
     let mut par_bytes = Scratch::new_in(alloc);
-    crate::slab::write_slab_header(&mut par_bytes);
+    crate::slab::write_slab_header(&mut par_bytes).unwrap();
     let mut obj_buf = Scratch::new_in(alloc);
     for &oid in oids.iter() {
         let kind = with alloc = alloc { store.read_object_into(&oid, &mut obj_buf) }.unwrap().unwrap();
@@ -713,7 +1061,7 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
         .unwrap();
     let c2 = crate::pack_write::encode_pack_chunk(&store, &oids[mid..], PackWriteOpts::FAST, alloc)
         .unwrap();
-    let mut assembled_pack = Vec::new_in(alloc);
+    let mut assembled_pack = Scratch::new_in(alloc);
     let written = crate::pack_write::assemble_pack_from_chunks(
         &[(&c1.bytes, &c1.entries), (&c2.bytes, &c2.entries)],
         1024,
@@ -735,7 +1083,7 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
         alloc,
     )
     .unwrap();
-    assert_eq!(stats.objects_unpacked as usize, oids.len());
+    assert_eq!(crate::index32(stats.objects_unpacked), oids.len());
     with alloc = alloc {
         let mut a_buf = Scratch::new();
         let mut b_buf = Scratch::new();
@@ -758,6 +1106,73 @@ use crate::{
     nfs3::Nfs3Conn,
     vfs::{LazyVfs, ROOT_INO, VfsKind, VfsOpts, decode_overlay_status, encode_overlay_status},
 };
+
+#[test]
+fn lazy_vfs_preserves_unloaded_moves_and_gitlinks() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let file = mk_blob(&mut store, b"preserve");
+    let dir = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"file", oid: file }], alloc);
+    let link = TreeBuildEntry { mode: 0o160000, name: b"module", oid: Oid([3; 20]) };
+    let base = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o040000, name: b"old", oid: dir }, link], alloc);
+    let mut vfs = LazyVfs::new(Some(base), VfsOpts::DEFAULT, alloc);
+    vfs.rename(ROOT_INO, "old", ROOT_INO, "new", 1, &store).unwrap();
+    let expected = mk_tree(&mut store, &[
+        TreeBuildEntry { mode: 0o160000, name: b"module", oid: Oid([3; 20]) },
+        TreeBuildEntry { mode: 0o040000, name: b"new", oid: dir },
+    ], alloc);
+    assert_eq!(vfs.write_tree(&mut store).unwrap(), expected);
+    let (new, _) = vfs.lookup(ROOT_INO, "new", &store).unwrap();
+    assert_eq!(vfs.lookup(new, "..", &store).unwrap().0, ROOT_INO);
+    assert_eq!(vfs.lookup(ROOT_INO, "..", &store).unwrap().0, ROOT_INO);
+    assert!(vfs.rename(ROOT_INO, "new", new, "nested", 2, &store).is_err());
+    let (ino, _) = vfs.lookup(new, "file", &store).unwrap();
+    assert!(vfs.lookup(ino, ".", &store).is_err());
+    let generation = vfs.overlay_generation();
+    assert_eq!(vfs.write(ino, 42, b"", 3, &store).unwrap().size, 8);
+    assert_eq!(vfs.overlay_generation(), generation);
+    assert_eq!(vfs.write_tree(&mut store).unwrap(), expected);
+
+    let (replacement, _) = vfs.mkdir(ROOT_INO, "old", 4, &store).unwrap();
+    let (_, entries) = vfs.dirty_status(UntrackedMode::All, &store, alloc).unwrap();
+    assert!(entries.iter().any(|e| e.path.as_str() == "old/file" && e.worktree == FileStatus::Deleted));
+    vfs.rmdir(ROOT_INO, "old", 5, &store).unwrap();
+    assert!(vfs.getattr(replacement, &store).is_err());
+    assert!(vfs.rename(new, "file", replacement, "lost", 6, &store).is_err());
+    assert_eq!(vfs.lookup(new, "file", &store).unwrap().0, ino);
+    assert!(vfs.symlink(ROOT_INO, "escape", b"../file", 7, &store).is_err());
+    let (link, _) = vfs.symlink(new, "link", b"../file", 7, &store).unwrap();
+    assert!(vfs.rename(new, "link", ROOT_INO, "escape", 8, &store).is_err());
+    assert_eq!(vfs.lookup(new, "link", &store).unwrap().0, link);
+    assert!(vfs.lookup(ROOT_INO, "escape", &store).is_err());
+    let mut target = Scratch::new_in(alloc);
+    with alloc = alloc { vfs.readlink(link, &store, &mut target).unwrap(); }
+    assert_eq!(target.as_slice(), b"../file");
+    assert!(vfs.symlink(new, ".GitModules", b"file", 9, &store).is_err());
+    assert!(vfs.mkdir(new, ".GitModules", 9, &store).is_err());
+    assert!(vfs.rename(new, "link", new, ".GitModules", 9, &store).is_err());
+    assert!(vfs.create(new, ".GitModules", 0o100644, true, 9, &store).is_ok());
+    assert!(vfs.write_tree(&mut store).is_ok());
+}
+
+#[test]
+fn lazy_vfs_reports_renamed_gitlinks_as_leaves() {
+    let alloc = test_alloc();
+    let mut store = MemStore::new(alloc);
+    let base = mk_tree(&mut store, &[
+        TreeBuildEntry { mode: 0o160000, name: b"a", oid: Oid([1; 20]) },
+        TreeBuildEntry { mode: 0o160000, name: b"b", oid: Oid([2; 20]) },
+    ], alloc);
+    let mut vfs = LazyVfs::new(Some(base), VfsOpts::DEFAULT, alloc);
+    vfs.rename(ROOT_INO, "a", ROOT_INO, "b", 1, &store).unwrap();
+    let (_, entries) = vfs.dirty_status(UntrackedMode::All, &store, alloc).unwrap();
+    assert!(entries.iter().any(|e| e.path.as_str() == "b" && e.worktree == FileStatus::Modified));
+    vfs.rename(ROOT_INO, "b", ROOT_INO, "c", 2, &store).unwrap();
+    for mode in [UntrackedMode::Normal, UntrackedMode::All] {
+        let (_, entries) = vfs.dirty_status(mode, &store, alloc).unwrap();
+        assert!(entries.iter().any(|e| e.path.as_str() == "c" && e.worktree == FileStatus::Untracked));
+    }
+}
 
 #[test]
 fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
@@ -864,6 +1279,15 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
     // Flip a byte -> CRC-32 must reject!
     bgov[10] ^= 0xff;
     assert!(decode_overlay_status(&bgov, alloc).is_err());
+    // A valid CRC does not authorize bytes beyond the declared entry list.
+    bgov[10] ^= 0xff;
+    let end = bgov.len() - 4;
+    with alloc = alloc {
+        bgov.insert_shift(end, 0);
+    }
+    let crc = blaze_deflate::crc32(&bgov[..end + 1]);
+    bgov[end + 1..].copy_from_slice(&crc.to_le_bytes());
+    assert!(decode_overlay_status(&bgov, alloc).is_err());
 
     // 5. `write_tree` materializes ONLY dirty subtrees (reuses `t_untouched` OID directly!).
     let new_root = vfs.write_tree(&mut store).unwrap();
@@ -892,7 +1316,7 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
                 body.extend_from_slice(&w.to_be_bytes());
             }
             body.extend_from_slice(args);
-            let rm = 0x8000_0000u32 | (body.len() as u32);
+            let rm = 0x8000_0000u32 | u32::try_from(body.len()).expect("small RPC message");
             rpc_req.extend_from_slice(&rm.to_be_bytes());
             rpc_req.extend_from_slice(&body);
         }
@@ -918,14 +1342,14 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
     }
     // Parse both framed SunRPC replies and verify XIDs + payload bytes `"brand new\n"`.
     assert!(replies.len() > 40);
-    let r1_len = (u32::from_be_bytes(replies[0..4].try_into().unwrap()) & 0x7fff_ffff) as usize;
+    let r1_len = crate::index32(u32::from_be_bytes(replies[0..4].try_into().unwrap()) & 0x7fff_ffff);
     let r1 = &replies[4..4 + r1_len];
     assert_eq!(u32::from_be_bytes(r1[0..4].try_into().unwrap()), 101); // XID 101
     assert_eq!(u32::from_be_bytes(r1[20..24].try_into().unwrap()), 0); // ACCEPT_SUCCESS
     assert_eq!(u32::from_be_bytes(r1[24..28].try_into().unwrap()), 0); // MNT3_OK
 
     let r2_off = 4 + r1_len;
-    let r2_len = (u32::from_be_bytes(replies[r2_off..r2_off + 4].try_into().unwrap()) & 0x7fff_ffff) as usize;
+    let r2_len = crate::index32(u32::from_be_bytes(replies[r2_off..r2_off + 4].try_into().unwrap()) & 0x7fff_ffff);
     let r2 = &replies[r2_off + 4..r2_off + 4 + r2_len];
     assert_eq!(u32::from_be_bytes(r2[0..4].try_into().unwrap()), 102); // XID 102
     assert_eq!(u32::from_be_bytes(r2[20..24].try_into().unwrap()), 0); // ACCEPT_SUCCESS
@@ -936,6 +1360,20 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
 // ---------------------------------------------------------------------------
 // 7. Worktree BGWT manifest, tracked-branch auto-merge/auto-delete, and FS 3-way planner
 // ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_ref_import_preserves_staged_refs() {
+    let mut builder = InfectBuilder::new(PackLimits::SHIPPED, test_alloc());
+    let packed = b"1111111111111111111111111111111111111111 refs/heads/main\n2222222222222222222222222222222222222222 refs/heads/bad.lock\n";
+    assert!(builder.feed_packed_refs(packed).is_err());
+    assert_eq!(builder.store().ref_count(), 0);
+    assert!(builder.feed_packed_refs(b"^1111111111111111111111111111111111111111\n").is_err());
+    assert!(builder.feed_loose_ref("config", b"1111111111111111111111111111111111111111").is_err());
+    for name in ["refs/heads/../x", "refs/heads/a\\b", "refs/heads/a@{b", "refs/heads/a.lock/x"] {
+        assert!(builder.feed_loose_ref(name, b"1111111111111111111111111111111111111111").is_err());
+    }
+    assert_eq!(builder.store().ref_count(), 0);
+}
 
 #[test]
 fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
@@ -969,7 +1407,7 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
     // 1. BGWT v1 manifest round-trip & CRC corruption rejection.
     let mut rec = WorktreeRecord {
         name: Text::from_str_in("wt-feat", alloc),
-        path: Text::from_str_in("/tmp/wt-feat", alloc),
+        path: Text::from_str_in("/tmp/a-b", alloc),
         branch: Text::from_str_in("refs/heads/feat", alloc),
         track_branch: Text::from_str_in("refs/heads/main", alloc),
         base_commit: c0,
@@ -978,10 +1416,19 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
         is_vfs: false,
         auto_delete_on_merge: true,
     };
-    let mut bgwt = with alloc = alloc { encode_worktrees(core::slice::from_ref(&rec)) };
+    let mut bgwt = with alloc = alloc { encode_worktrees(core::slice::from_ref(&rec)) }.unwrap();
     let decoded = with alloc = alloc { decode_worktrees(&bgwt, 64) }.unwrap();
     assert_eq!(decoded.len(), 1);
     assert_eq!(decoded[0], rec);
+    let body_len = bgwt.len() - 4;
+    for (index, value) in [(body_len - 1, 0x80), (16, b'/'), (8, 0)] {
+        let mut invalid = Scratch::from_slice_in(&bgwt, alloc);
+        invalid[index] = value;
+        let crc = blaze_deflate::crc32(&invalid[..body_len]);
+        invalid[body_len..].copy_from_slice(&crc.to_le_bytes());
+        let rejected = with alloc = alloc { decode_worktrees(&invalid, 64) };
+        assert_eq!(rejected.unwrap_err().kind, ErrorKind::Malformed);
+    }
     bgwt[12] ^= 0xff;
     let corrupt = with alloc = alloc { decode_worktrees(&bgwt, 64) };
     assert_eq!(corrupt.unwrap_err().kind, ErrorKind::ChecksumMismatch);
@@ -1073,6 +1520,34 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
     assert!(!plan_conflict.is_clean());
     assert_eq!(plan_conflict.conflicts.len(), 1);
     assert_eq!(plan_conflict.conflicts[0].kind, FsConflictKind::ContentConflict);
+
+    // Identical bytes in a locally substituted symlink must not be overwritten as a file.
+    let type_change = plan_worktree_fs_update(
+        &store,
+        t0,
+        t1,
+        |rel| {
+            if rel == "shared.txt" {
+                Some(DiskFile {
+                    mode: 0o120000,
+                    bytes: Scratch::from_slice_in(b"line1\nline2\nline3\nline4\nline5\n", alloc),
+                })
+            } else {
+                None
+            }
+        },
+        MergeOpts::DEFAULT,
+        alloc,
+    ).unwrap();
+    assert_eq!(type_change.conflicts[0].kind, FsConflictKind::ContentConflict);
+
+    let outside = mk_blob(&mut store, b"../outside");
+    let unsafe_tree = mk_tree(
+        &mut store,
+        &[TreeBuildEntry { mode: 0o120000, name: b"link", oid: outside }],
+        alloc,
+    );
+    assert!(plan_worktree_fs_update(&store, t0, unsafe_tree, |_| None, MergeOpts::DEFAULT, alloc).is_err());
 
     // 5. `feat` makes its own commit c2, then `main` merges `feat` in c3 -> MergedIntoTracked (auto-delete)!
     let b_feat = mk_blob(&mut store, b"feat work\n");

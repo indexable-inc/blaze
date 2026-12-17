@@ -127,8 +127,10 @@ pub fn encode_have(nonce: u64, hashes: &[[u8; 32]], out: &mut [u8; HAVE_MAX_BYTE
 /// Decodes a `HAVE` datagram, validating magic, version, kind, non-zero bounded count, and exact
 /// payload length.
 pub fn decode_have(bytes: &[u8]) -> Option<HaveRef<'_>> {
-    let (head, payload) = bytes.split_first_chunk::<HAVE_HEADER_BYTES>()?;
-    let [m0, m1, m2, m3, ver, kind, c0, c1, n0, n1, n2, n3, n4, n5, n6, n7] = *head;
+    let mut head = [0; HAVE_HEADER_BYTES];
+    head.copy_from_slice(bytes.get(..HAVE_HEADER_BYTES)?);
+    let payload = bytes.get(HAVE_HEADER_BYTES..)?;
+    let [m0, m1, m2, m3, ver, kind, c0, c1, n0, n1, n2, n3, n4, n5, n6, n7] = head;
     if [m0, m1, m2, m3] != MAGIC || ver != VERSION || kind != KIND_HAVE {
         return None;
     }
@@ -284,16 +286,14 @@ pub enum PeerRequest {
 
 /// Parses an HTTP/1.x request head for the peer server (`GET /v1/crate/<64-lower-hex>`).
 pub fn parse_http_request(buf: &[u8]) -> PeerRequest {
-    let head_end = find_crlf_crlf(buf);
+    // The final CRLF pair is part of the head budget.
+    let head_end = find_crlf_crlf(buf.get(..MAX_REQUEST_HEAD).unwrap_or(buf));
     let Some(end) = head_end else {
         if buf.len() >= MAX_REQUEST_HEAD {
             return PeerRequest::BadRequest;
         }
         return PeerRequest::NeedMore;
     };
-    if end > MAX_REQUEST_HEAD {
-        return PeerRequest::BadRequest;
-    }
     let Some(head) = buf.get(..end) else {
         return PeerRequest::BadRequest;
     };
@@ -302,22 +302,8 @@ pub fn parse_http_request(buf: &[u8]) -> PeerRequest {
         return PeerRequest::BadRequest;
     };
 
-    let Some(sp1) = line.iter().position(|&b| b == b' ') else {
-        return PeerRequest::BadRequest;
-    };
-    let Some((method, after_sp1)) = line.split_at_checked(sp1) else {
-        return PeerRequest::BadRequest;
-    };
-    let Some((_, rest)) = after_sp1.split_first() else {
-        return PeerRequest::BadRequest;
-    };
-    let Some(sp2) = rest.iter().position(|&b| b == b' ') else {
-        return PeerRequest::BadRequest;
-    };
-    let Some((target, after_sp2)) = rest.split_at_checked(sp2) else {
-        return PeerRequest::BadRequest;
-    };
-    let Some((_, version)) = after_sp2.split_first() else {
+    let mut fields = line.splitn(3, |&b| b == b' ');
+    let (Some(method), Some(target), Some(version)) = (fields.next(), fields.next(), fields.next()) else {
         return PeerRequest::BadRequest;
     };
 

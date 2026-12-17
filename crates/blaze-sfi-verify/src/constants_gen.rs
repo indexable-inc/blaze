@@ -103,3 +103,8 @@ pub const LR_REG: u8 = 30;
 pub const SP_REG: u8 = 31;
 /// Zero register encoding (31)
 pub const XZR_REG: u8 = 31;
+
+/// Number of eight-byte hostcall table entries.
+pub const HOSTCALL_TABLE_SLOTS: u16 = 64;
+/// Maximum verified stack frame size.
+pub const MAX_SFI_FRAME_BYTES: u32 = 65536;

@@ -20,7 +20,7 @@ use blaze_own::Alloc;
 use blaze_surface::{Namespace, PathKind};
 use blaze_toolchain::record::{CrateIn, TargetIn, UnitIn};
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind};
-use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch};
 use edition::PackageEdition;
 
 use super::{Member, UnitCrates, UnitsError, unit_crates};
@@ -120,12 +120,12 @@ pub(super) fn toolchain(macro_side: bool) -> impl core::ops::Deref<Target = [u8]
 }
 
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
-    let mut d = blaze_own::Vec::new_in(a());
+    let mut d = scratch(a());
     for (n, u) in deps {
         d.push(UnitDep { name: t(n), unit: UnitId(*u) });
     }
     // The unit graph's target atoms: the host's (no `target_arch = "wasm32"`).
-    let mut cfg = blaze_own::Vec::new_in(a());
+    let mut cfg = scratch(a());
     cfg.push(CfgAtom::flag("unix", a()));
     Unit {
         package: LockId(package),
@@ -137,7 +137,7 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
         edition: PackageEdition::of_manifest("2021").expect("an edition"),
         crate_name: t(name),
         root: t("src/lib.rs"),
-        features: blaze_own::Vec::new_in(a()),
+        features: scratch(a()),
         cfg,
         deps: d,
         build_script: None,
@@ -149,12 +149,12 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
 /// depends on `dep` too: the target's `dep` (unit 1) and the host's (unit 3), as the unit
 /// graph gives a proc macro's dependencies.
 pub(super) fn graph() -> UnitGraph<'static> {
-    let mut units = blaze_own::Vec::new_in(a());
+    let mut units = scratch(a());
     units.push(unit(0, "app", UnitKind::Lib, false, &[("dep", 1), ("pm", 2)]));
     units.push(unit(1, "dep", UnitKind::Lib, false, &[]));
     units.push(unit(2, "pm", UnitKind::ProcMacro, true, &[("dep", 3)]));
     units.push(unit(1, "dep", UnitKind::Lib, true, &[]));
-    UnitGraph { units, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) }
+    UnitGraph { units, resolver: Resolver::V3, meta: scratch(a()), left_out: scratch(a()) }
 }
 
 /// Each crate's one file, at the root the list gave it: by its name.

@@ -57,3 +57,6 @@ mod front2_view_types;
 mod front2_w10_coercions;
 mod front2_w8_gat_const_arg;
 mod front2_written_types;
+
+#[path = "../ladder_rungs/test_assert.rs"]
+mod test_assert;

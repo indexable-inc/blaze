@@ -11,6 +11,8 @@ use core::{
 use blaze_own::{String, Vec};
 
 use super::{Dist, Level};
+use crate::int::Cast;
+use crate::safety::truncate_utf8;
 
 /// Maximum distinct custom metrics retained by a [`CustomRecorder`].
 pub const MAX_CUSTOM_METRICS: usize = 256;
@@ -26,18 +28,6 @@ pub const MAX_NOTE_BYTES: usize = 160;
 
 /// Maximum UTF-8 byte length of a metric unit string.
 pub const MAX_UNIT_BYTES: usize = 32;
-
-/// Truncate `text` to at most `max_bytes` on a valid UTF-8 character boundary.
-pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
 
 fn truncate_string<A: Allocator>(text: &mut String<A>, max_bytes: usize) {
     let keep = truncate_utf8(text.as_str(), max_bytes).len();
@@ -135,8 +125,8 @@ impl<A: Allocator> CustomMetric<A> {
         if self.total == 0 {
             return None;
         }
-        let pct = (self.hits as u128 * 100) / (self.total as u128);
-        Some(if pct > 100 { 100 } else { pct as u8 })
+        let pct = (Cast::<u64, u128>::widen(self.hits) * 100) / Cast::<u64, u128>::widen(self.total);
+        Some(if pct > 100 { 100 } else { Cast::<u128, u8>::truncate(pct) })
     }
 
     /// Deep copy into `alloc`.
@@ -508,7 +498,7 @@ impl ProfileControl {
     pub const fn new(enabled: bool, level: Level, sampler: bool) -> ProfileControl {
         ProfileControl {
             enabled: AtomicBool::new(enabled),
-            level: AtomicU8::new(level.code() as u8),
+            level: AtomicU8::new(Cast::<u64, u8>::truncate(level.code())),
             sampler: AtomicBool::new(sampler),
             generation: AtomicU64::new(0),
         }
@@ -542,7 +532,7 @@ impl ProfileControl {
     pub fn set(&self, enabled: bool, level: Option<Level>, sampler: Option<bool>) -> u64 {
         self.enabled.store(enabled, Ordering::Release);
         if let Some(level) = level {
-            self.level.store(level.code() as u8, Ordering::Release);
+            self.level.store(Cast::<u64, u8>::truncate(level.code()), Ordering::Release);
         }
         if let Some(sampler) = sampler {
             self.sampler.store(sampler, Ordering::Release);
@@ -636,7 +626,7 @@ mod tests {
         for i in 0..(MAX_MARKS + 10) {
             let tag = format!("t{i}");
             let note = format!("event-{i}");
-            rec.mark(i as u64 * 100, &tag, &note);
+            rec.mark(crate::int::Cast::<usize, u64>::widen(i) * 100, &tag, &note);
         }
         let snap = rec.snapshot_in(alloc);
         assert_eq!(snap.marks.len(), MAX_MARKS);
@@ -644,7 +634,7 @@ mod tests {
         // Oldest 10 evicted; remaining marks are in strict chronological insertion order.
         assert_eq!(snap.marks[0].at_ns, 1_000);
         assert_eq!(snap.marks[0].tag.as_str(), "t10");
-        assert_eq!(snap.marks[MAX_MARKS - 1].at_ns, (MAX_MARKS as u64 + 9) * 100);
+        assert_eq!(snap.marks[MAX_MARKS - 1].at_ns, (crate::int::Cast::<usize, u64>::widen(MAX_MARKS) + 9) * 100);
         assert_eq!(snap.marks[MAX_MARKS - 1].tag.as_str(), format!("t{}", MAX_MARKS + 9).as_str());
 
         // Multi-byte UTF-8 truncation never splits a code point.

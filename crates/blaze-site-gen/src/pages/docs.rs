@@ -3,10 +3,11 @@
 //! Queries `SiteWorld` (`blaze-ecs` `Parent` hierarchy, `DependsOn`, `Cites`, `Status`, `NavGroup`)
 //! directly — zero external Flecs WASM runtime!
 
-use core::fmt::Write as _;
-
 use blaze_ecs::Entity;
-use blaze_own::{Alloc, DropWith as _, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::text::format_into;
+use blaze_own::{Alloc, DropWith as _, LinearGuard};
+use crate::RenderBuffer;
 
 use crate::highlight::highlight_into;
 use crate::html::{Citations, HtmlDoc, render_inline, write_escaped, write_href};
@@ -24,7 +25,7 @@ pub(crate) fn render_doc_page<'a>(
     served: Served,
     assets_hash: &str,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
+) -> Result<RenderBuffer<'a>, SiteGenError> {
     let route = sw
         .world
         .get::<PageRoute>(page_ent)?
@@ -81,7 +82,7 @@ pub(crate) fn render_doc_page<'a>(
     write_escaped(&mut doc.buf, title);
     doc.raw("</span></div>\n<h1>");
     if let Some(num) = rfc_num {
-        let _ = write!(doc.buf, "RFC {num:04}: ");
+        format_into(&mut doc.buf, format_args!("RFC {num:04}: "));
     }
     write_escaped(&mut doc.buf, title);
     doc.raw("</h1>\n");
@@ -94,7 +95,7 @@ pub(crate) fn render_doc_page<'a>(
     let mut cites = Citations::new(ALL_REFS, alloc);
     let mut picker_seq = 0usize;
     for &child in sw.world.parent_children_slice(page_ent) {
-        render_block(sw, child, served, &mut cites, &mut picker_seq, &mut doc.buf, alloc)?;
+        render_block(sw, child, served, &mut cites, &mut picker_seq, &mut doc.buf, alloc, 0)?;
     }
 
     doc.raw("</main>\n");
@@ -109,14 +110,14 @@ pub(crate) fn render_doc_page<'a>(
     write_href(&mut doc.buf, served, "/search.json");
     doc.raw("\"><form method=\"dialog\"><input type=\"search\" id=\"search-input\" placeholder=\"Search docs and RFCs...\" autocomplete=\"off\" spellcheck=\"false\" /></form><ul id=\"search-results\"></ul></dialog>\n");
     doc.raw("</body>\n</html>\n");
-    Ok(doc.finish())
+    Ok(doc.finish()?)
 }
 
 fn render_sidebar<'a>(
     sw: &SiteWorld<'a>,
     current: Entity,
     served: Served,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
     out.push_str("<aside class=\"side\" id=\"menu\">\n<div class=\"sidetop\"><a class=\"brand\" href=\"");
@@ -136,11 +137,15 @@ fn render_sidebar<'a>(
         out.push_str("</span></summary><div>\n");
 
         // Collect pages in this group (`InGroup` relation) sorted by `NavItem.order`
-        let mut items: OwnVec<(u32, Entity, &'static str), Alloc<'a>> = OwnVec::new_in(alloc);
+        let mut items = LinearGuard::new(Vec::new(), move |v: Vec<(u32, Entity, &'static str)>| {
+            v.drop_with(alloc)
+        });
         for page_ent in sw.all_pages() {
             if sw.world.has_relation::<crate::schema::InGroup>(page_ent, group_ent)? {
                 if let Some(nav) = sw.world.get::<NavItem>(page_ent)? {
-                    items.push((nav.order, page_ent, nav.label));
+                    with alloc = alloc {
+                        items.try_push((nav.order, page_ent, nav.label)).map_err(|r| r.why)?;
+                    }
                 }
             }
         }
@@ -174,7 +179,7 @@ fn render_sidebar<'a>(
                         if rfc_ent == current {
                             out.push_str(" aria-current=\"page\"");
                         }
-                        let _ = write!(out, "><span class=\"num\">{num:04}</span><span class=\"label\">");
+                        format_into(out, format_args!("><span class=\"num\">{num:04}</span><span class=\"label\">"));
                         write_escaped(out, rfc_title);
                         out.push_str("</span></a>");
                     }
@@ -188,7 +193,7 @@ fn render_sidebar<'a>(
         for &link_ent in sw.world.parent_children_slice(group_ent) {
             if let Some(link) = sw.world.get::<NavLink>(link_ent)? {
                 out.push_str("<div class=\"rowwrap\"><a class=\"row\" href=\"");
-                write_escaped(out, link.href);
+                write_href(out, served, link.href);
                 out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\"><span class=\"label\">");
                 write_escaped(out, link.label);
                 out.push_str("</span></a></div>\n");
@@ -205,18 +210,22 @@ fn render_sidebar<'a>(
     Ok(())
 }
 
+type RfcRow = (u32, Entity, &'static str, &'static str);
+
 fn collect_sorted_rfcs<'a>(
     sw: &SiteWorld<'a>,
     alloc: Alloc<'a>,
-) -> Result<OwnVec<(u32, Entity, &'static str, &'static str), Alloc<'a>>, SiteGenError> {
-    let mut out = OwnVec::new_in(alloc);
+) -> Result<LinearGuard<Vec<RfcRow>, impl FnOnce(Vec<RfcRow>) + 'a>, SiteGenError> {
+    let mut out = LinearGuard::new(Vec::new(), move |v: Vec<RfcRow>| v.drop_with(alloc));
     for &rfc_ent in sw.world.parent_children_slice(sw.page_rfcs) {
         if let (Some(num), Some(title), Some(route)) = (
             sw.world.get::<RfcNumber>(rfc_ent)?,
             sw.world.get::<Title>(rfc_ent)?,
             sw.world.get::<PageRoute>(rfc_ent)?,
         ) {
-            out.push((num.value, rfc_ent, title.text, route.url));
+            with alloc = alloc {
+                out.try_push((num.value, rfc_ent, title.text, route.url)).map_err(|r| r.why)?;
+            }
         }
     }
     out.as_mut_slice().sort_unstable_by_key(|r| r.0);
@@ -227,7 +236,7 @@ fn render_page_meta<'a>(
     sw: &SiteWorld<'a>,
     page_ent: Entity,
     served: Served,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
     let status_rel = sw.world.relation_entity_id::<Status>();
@@ -237,68 +246,53 @@ fn render_page_meta<'a>(
     if let Some(rel) = status_rel {
         with alloc = alloc {
             let targets = sw.world.targets_of(page_ent, rel)?;
-            let res = if let Some(&t) = targets.as_slice().first() {
-                sw.world.get::<StatusKind>(t).map(|opt| opt.copied())
-            } else {
-                Ok(None)
-            };
+            let first = targets.as_slice().first().copied();
             targets.drop_with(alloc);
-            status_kind = res?;
+            if let Some(t) = first {
+                status_kind = sw.world.get::<StatusKind>(t)?.copied();
+            }
         }
     }
 
-    let mut deps: OwnVec<(&'static str, &'static str), Alloc<'a>> = OwnVec::new_in(alloc);
+    if let Some(st) = status_kind {
+        out.push_str("<p class=\"meta\"><span class=\"status ");
+        write_escaped(out, st.css_class);
+        out.push_str("\">");
+        write_escaped(out, st.label);
+        out.push_str("</span>");
+    }
+    let mut has_deps = false;
     if let Some(rel) = dep_rel {
         with alloc = alloc {
-            let targets = sw.world.targets_of(page_ent, rel)?;
-            let mut res: Result<(), SiteGenError> = Ok(());
+            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
             for &t in targets.as_slice() {
-                match (sw.world.get::<PageRoute>(t), sw.world.get::<Title>(t)) {
-                    (Ok(Some(r)), Ok(Some(ti))) => deps.push((r.url, ti.text)),
-                    (Ok(_), Ok(_)) => {}
-                    (Err(e), _) | (_, Err(e)) => {
-                        res = Err(SiteGenError::from(e));
-                        break;
+                if let (Some(route), Some(title)) = (sw.world.get::<PageRoute>(t)?, sw.world.get::<Title>(t)?) {
+                    if has_deps {
+                        out.push_str(", ");
+                    } else {
+                        out.push_str(if status_kind.is_some() { " &middot; " } else { "<p class=\"meta\">" });
+                        out.push_str("<span>Depends on </span>");
+                        has_deps = true;
                     }
+                    out.push_str("<a href=\"");
+                    write_href(out, served, route.url);
+                    out.push_str("\">");
+                    write_escaped(out, title.text);
+                    out.push_str("</a>");
                 }
             }
-            targets.drop_with(alloc);
-            res?;
         }
     }
-
-    if status_kind.is_none() && deps.is_empty() {
-        return Ok(());
+    if status_kind.is_some() || has_deps {
+        out.push_str("</p>\n");
     }
-
-    out.push_str("<p class=\"meta\">");
-    if let Some(st) = status_kind {
-        let _ = write!(out, "<span class=\"status {}\">{}</span>", st.css_class, st.label);
-    }
-    if !deps.is_empty() {
-        if status_kind.is_some() {
-            out.push_str(" &middot; ");
-        }
-        out.push_str("<span>Depends on </span>");
-        for (i, &(url, label)) in deps.as_slice().iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str("<a href=\"");
-            write_href(out, served, url);
-            out.push_str("\">");
-            write_escaped(out, label);
-            out.push_str("</a>");
-        }
-    }
-    out.push_str("</p>\n");
     Ok(())
 }
 
 fn render_toc<'a>(
     sw: &SiteWorld<'a>,
     page_ent: Entity,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
 ) -> Result<(), SiteGenError> {
     let mut has_sections = false;
     for &child in sw.world.parent_children_slice(page_ent) {
@@ -328,36 +322,28 @@ fn append_block_citations<'a>(
     sw: &SiteWorld<'a>,
     ent: Entity,
     cites: &mut Citations<'a>,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
     let Some(cites_rel) = sw.world.relation_entity_id::<Cites>() else {
         return Ok(());
     };
     with alloc = alloc {
-        let targets = sw.world.targets_of(ent, cites_rel)?;
-        let mut res: Result<(), SiteGenError> = Ok(());
+        let targets = LinearGuard::new(sw.world.targets_of(ent, cites_rel)?, |v| v.drop_with(alloc));
         for &t in targets.as_slice() {
-            match sw.world.get::<RefEntry>(t) {
-                Ok(Some(entry)) => {
-                    if let Some((num, _)) = cites.cite(entry.key) {
-                        out.push_str("<sup class=\"cite\"><a href=\"#ref-");
-                        write_escaped(out, entry.key);
-                        let _ = write!(out, "\">[{num}]</a></sup>");
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    res = Err(SiteGenError::from(e));
-                    break;
+            if let Some(entry) = sw.world.get::<RefEntry>(t)? {
+                if let Some((num, _)) = cites.cite(entry.key)? {
+                    out.push_str("<sup class=\"cite\"><a href=\"#ref-");
+                    write_escaped(out, entry.key);
+                    format_into(out, format_args!("\">[{num}]</a></sup>"));
                 }
             }
         }
-        targets.drop_with(alloc);
-        res?;
     }
     Ok(())
 }
+
+const MAX_BLOCK_DEPTH: usize = 32;
 
 fn render_block<'a>(
     sw: &SiteWorld<'a>,
@@ -365,28 +351,32 @@ fn render_block<'a>(
     served: Served,
     cites: &mut Citations<'a>,
     picker_seq: &mut usize,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
+    depth: usize,
 ) -> Result<(), SiteGenError> {
+    if depth >= MAX_BLOCK_DEPTH {
+        return Err(SiteGenError::InvalidData { what: "document block nesting exceeds 32 levels" });
+    }
     let Some(&block) = sw.world.get::<Block>(ent)? else {
         return Ok(());
     };
     match block {
         Block::Lede(text) => {
             out.push_str("<p class=\"lede\">");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             append_block_citations(sw, ent, cites, out, alloc)?;
             out.push_str("</p>\n");
         }
         Block::Paragraph(text) => {
             out.push_str("<p>");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             append_block_citations(sw, ent, cites, out, alloc)?;
             out.push_str("</p>\n");
         }
         Block::Dim(text) => {
             out.push_str("<p class=\"dim\">");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             out.push_str("</p>\n");
         }
         Block::H3 { id, text } => {
@@ -398,7 +388,7 @@ fn render_block<'a>(
         }
         Block::Li(text) => {
             out.push_str("<li>");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             append_block_citations(sw, ent, cites, out, alloc)?;
             out.push_str("</li>\n");
         }
@@ -428,7 +418,7 @@ fn render_block<'a>(
             write_escaped(out, title);
             out.push_str("</a></h2>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</section>\n");
         }
@@ -439,21 +429,21 @@ fn render_block<'a>(
             write_escaped(out, title);
             out.push_str(" <span class=\"status status-open\">Open</span></h3>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</div>\n");
         }
         Block::Ul => {
             out.push_str("<ul>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</ul>\n");
         }
         Block::Ol => {
             out.push_str("<ol>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</ol>\n");
         }
@@ -464,12 +454,17 @@ fn render_block<'a>(
             write_escaped(out, label);
             out.push_str("</span>");
             let kids = sw.world.parent_children_slice(ent);
+            let mut has_selection = false;
+            for &kid in kids {
+                if matches!(sw.world.get::<Block>(kid)?, Some(Block::Pick { picked: true, .. })) {
+                    has_selection = true;
+                    break;
+                }
+            }
             for (idx, &kid) in kids.iter().enumerate() {
                 if let Some(Block::Pick { label: p_label, picked }) = sw.world.get::<Block>(kid)? {
-                    let checked = *picked || (idx == 0 && kids.iter().all(|&k| {
-                        !matches!(sw.world.get::<Block>(k).ok().flatten(), Some(Block::Pick { picked: true, .. }))
-                    }));
-                    let _ = write!(out, "<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>", if checked { " checked" } else { "" });
+                    let checked = *picked || (idx == 0 && !has_selection);
+                    format_into(out, format_args!("<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>", if checked { " checked" } else { "" }));
                     write_escaped(out, p_label);
                     out.push_str("</span></label>");
                 }
@@ -478,7 +473,7 @@ fn render_block<'a>(
             for &kid in kids {
                 out.push_str("<div class=\"panel\">");
                 for &grand in sw.world.parent_children_slice(kid) {
-                    render_block(sw, grand, served, cites, picker_seq, out, alloc)?;
+                    render_block(sw, grand, served, cites, picker_seq, out, alloc, depth + 1)?;
                 }
                 out.push_str("</div>\n");
             }
@@ -490,7 +485,7 @@ fn render_block<'a>(
             out.push_str("<ul class=\"rfc-index\">\n");
             for &(num, rfc_ent, rfc_title, rfc_url) in rfcs.as_slice() {
                 let rfc_desc = sw.world.get::<Description>(rfc_ent)?.map(|d| d.text).unwrap_or("");
-                let _ = write!(out, "<li><span class=\"num\">{num:04}</span><a href=\"");
+                format_into(out, format_args!("<li><span class=\"num\">{num:04}</span><a href=\""));
                 write_href(out, served, rfc_url);
                 out.push_str("\"><strong>");
                 write_escaped(out, rfc_title);
@@ -507,21 +502,19 @@ fn render_block<'a>(
         Block::References => {
             if !cites.order.is_empty() {
                 out.push_str("<section id=\"references\"><h2>References</h2><ol class=\"references\">\n");
-                for &key in cites.order.as_slice() {
-                    if let Some(entry) = ALL_REFS.iter().find(|r| r.key == key) {
-                        out.push_str("<li id=\"ref-");
-                        write_escaped(out, entry.key);
-                        out.push_str("\"><a href=\"");
-                        write_escaped(out, entry.href);
-                        out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-                        write_escaped(out, entry.label);
-                        out.push_str("</a>");
-                        if !entry.note.is_empty() {
-                            out.push_str(" &mdash; ");
-                            write_escaped(out, entry.note);
-                        }
-                        out.push_str("</li>\n");
+                for &entry in cites.order.as_slice() {
+                    out.push_str("<li id=\"ref-");
+                    write_escaped(out, entry.key);
+                    out.push_str("\"><a href=\"");
+                    write_href(out, served, entry.href);
+                    out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+                    write_escaped(out, entry.label);
+                    out.push_str("</a>");
+                    if !entry.note.is_empty() {
+                        out.push_str(" &mdash; ");
+                        write_escaped(out, entry.note);
                     }
+                    out.push_str("</li>\n");
                 }
                 out.push_str("</ol></section>\n");
             }

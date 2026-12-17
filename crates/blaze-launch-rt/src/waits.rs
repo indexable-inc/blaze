@@ -235,12 +235,16 @@ impl RawRow {
 #[derive(Clone, Copy)]
 pub struct Waits<'r> {
     rows: &'r [RawRow],
+    count: u32,
 }
 
 impl<'r> Waits<'r> {
     /// The bytes a region needs for `rows` rows.
     pub const fn bytes_for(rows: u32) -> usize {
-        size_of::<Header>() + rows as usize * size_of::<RawRow>()
+        const {
+            assert!(blaze_own::blaze_int::idx(u32::MAX) <= (isize::MAX.cast_unsigned() - size_of::<Header>()) / size_of::<RawRow>());
+        }
+        size_of::<Header>() + blaze_own::blaze_int::idx(rows) * size_of::<RawRow>()
     }
 
     /// Makes a fresh table of every row the region has room for: the program's call, once, at
@@ -248,20 +252,22 @@ impl<'r> Waits<'r> {
     ///
     /// # Safety
     ///
-    /// `base..base + bytes` is memory this process may read and write for `'r`, mapped for the
-    /// whole of `'r` (a shared mapping the monitor maps too), and nothing else in this process
-    /// uses it as anything but this table for `'r`. No other call of `init` or `attach` on it
-    /// runs at the same time as this one.
+    /// Provide a single live allocation covering the region, exclusively writable during
+    /// initialization (including across processes). Keep it mapped read/write for `'r` and
+    /// thereafter access it only through this table and its atomic protocol.
+    // SAFETY: the caller supplies exclusive storage and preserves the resulting table.
     pub unsafe fn init(base: NonNull<u8>, bytes: usize) -> Result<Self, RegionError> {
-        let rows = Self::rows_in(base, bytes)?;
+        let count = Self::rows_in(base, bytes)?;
+        let rows = blaze_own::blaze_int::idx(count);
         let header = base.cast::<Header>();
-        let first = Self::first_row(base);
+        // SAFETY: rows_in found room for the header and at least one row in this allocation.
+        let first = unsafe { base.add(size_of::<Header>()).cast::<RawRow>() };
         // SAFETY: the caller gives `bytes` writable bytes at `base`, aligned (checked by
         // `rows_in`), and `rows` rows fit after the header (`rows_in`); a header and rows are
         // atomics, valid at every bit pattern once written, so writing each in place before
         // any reference to it exists makes them valid. Nothing else uses the memory meanwhile.
         unsafe {
-            header.write(Header { magic: AtomicU64::new(0), rows: AtomicU64::new(rows as u64) });
+            header.write(Header { magic: AtomicU64::new(0), rows: AtomicU64::new(u64::from(count)) });
             for i in 0..rows {
                 first.add(i).write(RawRow {
                     seq: AtomicU64::new(0),
@@ -278,17 +284,18 @@ impl<'r> Waits<'r> {
             unsafe { (header.as_ref(), core::slice::from_raw_parts(first.as_ptr(), rows)) };
         // Release: a monitor that acquires the magic sees the rows' first values.
         header.magic.store(MAGIC, Ordering::Release);
-        Ok(Self { rows })
+        Ok(Self { rows, count })
     }
 
     /// The table another process made with [`Waits::init`]: the monitor's call. It only reads.
     ///
     /// # Safety
     ///
-    /// `base..base + bytes` is mapped readable for the whole of `'r`, and is the region the
-    /// program gave to `init` (or memory this check refuses: any bytes that are not a header
-    /// with [`MAGIC`] are refused before a row is looked at). Atomics are valid at every bit
-    /// pattern, so a region the program writes while this reads holds no invalid value.
+    /// The region must be one allocation, live and mapped read/write for `'r` even for a
+    /// monitor, since the returned table permits claims. Initialization must have finished
+    /// before this call. All header and row fields must be initialized (zeroed storage is
+    /// fine), and all concurrent accesses must follow this layout's atomic protocol.
+    // SAFETY: the caller keeps initialized, atomically accessible storage live for the view.
     pub unsafe fn attach(base: NonNull<u8>, bytes: usize) -> Result<Self, RegionError> {
         let room = Self::rows_in(base, bytes)?;
         // SAFETY: aligned and in bounds (`rows_in`); readable for `'r` by the caller's promise;
@@ -299,52 +306,47 @@ impl<'r> Waits<'r> {
             return Err(RegionError::NotATable { base: base.addr().get(), magic });
         }
         let rows = header.rows.load(Ordering::Relaxed);
-        if rows > room as u64 {
-            return Err(RegionError::RowsPastEnd { base: base.addr().get(), rows, bytes });
-        }
+        let count = match u32::try_from(rows) {
+            Ok(count) if count <= room => count,
+            Ok(_) | Err(_) => return Err(RegionError::RowsPastEnd { base: base.addr().get(), rows, bytes }),
+        };
         // SAFETY: `rows` rows fit after the header (just checked), aligned, readable for `'r`,
         // atomics valid at any bits.
         let rows = unsafe {
-            core::slice::from_raw_parts(Self::first_row(base).as_ptr(), rows as usize)
+            core::slice::from_raw_parts(base.add(size_of::<Header>()).cast::<RawRow>().as_ptr(), blaze_own::blaze_int::idx(count))
         };
-        Ok(Self { rows })
+        Ok(Self { rows, count })
     }
 
     /// How many rows fit in the region, checking its alignment and size.
-    fn rows_in(base: NonNull<u8>, bytes: usize) -> Result<usize, RegionError> {
+    fn rows_in(base: NonNull<u8>, bytes: usize) -> Result<u32, RegionError> {
         let at = base.addr().get();
         if at % ALIGN != 0 {
             return Err(RegionError::Misaligned { base: at });
         }
         let rows = bytes.saturating_sub(size_of::<Header>()) / size_of::<RawRow>();
         // The row index is a `u32` in a `Row`; more rows than that are not used.
-        let rows = rows.min(u32::MAX as usize);
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
         if rows == 0 {
             return Err(RegionError::TooSmall { base: at, bytes });
         }
         Ok(rows)
     }
 
-    fn first_row(base: NonNull<u8>) -> NonNull<RawRow> {
-        // SAFETY: the header is one aligned cache line inside the region (`rows_in` found room
-        // for it and at least one row), so the address after it is in bounds or one past.
-        unsafe { base.add(size_of::<Header>()).cast::<RawRow>() }
-    }
-
     /// How many rows the table has.
     pub fn rows(&self) -> u32 {
-        self.rows.len() as u32
+        self.count
     }
 
     /// Claims a free row for `thread`: the thread's call, once, at its start (threads.rs's
     /// birth). The row is the thread's until the [`WaitSlot`] drops.
     pub fn claim(&self, thread: Thread) -> Result<WaitSlot<'r>, TableFull> {
-        for (i, row) in self.rows.iter().enumerate() {
+        for (slot, row) in (0..self.count).zip(self.rows) {
             // Acquire: the previous owner's writes, released by its give-back, happen before
             // this owner's first write, so the row never has two writers.
             if row.claimed.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 row.write(thread, 0, 0, 0);
-                return Ok(WaitSlot { row, slot: i as u32, thread, not_sync: PhantomData });
+                return Ok(WaitSlot { row, slot, thread, not_sync: PhantomData });
             }
         }
         Err(TableFull { thread, rows: self.rows() })
@@ -359,7 +361,7 @@ impl<'r> Waits<'r> {
 
     fn snapshot_by<const CHECK: bool>(&self, now: u64, bound: u64, out: &mut [Row]) -> Snapshot {
         let mut found = Snapshot::default();
-        for (i, raw) in self.rows.iter().enumerate() {
+        for (slot, raw) in (0..self.count).zip(self.rows) {
             let mut tries = 0;
             let fields = loop {
                 if let Some(fields) = raw.read::<CHECK>() {
@@ -387,7 +389,7 @@ impl<'r> Waits<'r> {
             if now.saturating_sub(since) <= bound {
                 continue;
             }
-            let row = Row { slot: i as u32, thread: Thread(thread), what, arg, since };
+            let row = Row { slot, thread: Thread(thread), what, arg, since };
             match out.get_mut(found.listed) {
                 Some(to) => {
                     *to = row;
@@ -425,7 +427,7 @@ impl<'r> WaitSlot<'r> {
     /// Says this thread now waits for `what` (and `arg`), since `now`: the call just before a
     /// blocking wait. The row says so until the guard drops.
     pub fn enter(&mut self, what: What, arg: u64, now: u64) -> Waiting<'_, 'r> {
-        self.row.write(self.thread, what as u32, arg, now);
+        self.row.write(self.thread, core::intrinsics::discriminant_value(&what), arg, now);
         Waiting { slot: self }
     }
 }

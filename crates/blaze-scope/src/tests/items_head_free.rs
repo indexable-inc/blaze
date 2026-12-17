@@ -26,6 +26,7 @@
 //! `test tests::items_head_free::a_type_only_edit_leaves_every_row_fact_equal ... ok` and
 //! `test tests::items_head_free::a_type_only_edit_is_fresh_through_the_old_record ... ok`.
 
+use blaze_own::blaze_int::idx;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 
@@ -96,7 +97,7 @@ fn facts<'a>(record: &ItemsRecord<'a>) -> std::vec::Vec<Fact<'a>> {
         let row = record.item_at(i).unwrap_or_else(|e| panic!("item row {i}: {e:?}")).unwrap_or_else(|| panic!("no item row {i}"));
         out.push(Fact::Item {
             key: row.key,
-            kind: row.kind as u8,
+            kind: row.kind.byte(),
             module: row.module,
             outline: row.outline.0,
             name: row.name,
@@ -114,7 +115,7 @@ fn facts<'a>(record: &ItemsRecord<'a>) -> std::vec::Vec<Fact<'a>> {
                     key: m.key,
                     name: m.name,
                     outline: m.outline.0,
-                    kind: m.kind as u8,
+                    kind: m.kind.byte(),
                     body_holds_items: m.body_holds_items,
                     written_by: m.written_by,
                 });
@@ -130,11 +131,11 @@ fn facts_with_head<'a>(record: &ItemsRecord<'a>, text: &str) -> std::vec::Vec<Fa
     let mut out = facts(record);
     let outline = blaze_zir::file_items::outline(text, record.edition(), Alloc::global());
     for i in 0..record.items() {
-        let row = record.item_at(i).ok().flatten().unwrap_or_else(|| panic!("no item row {i}"));
+        let row = record.item_at(i).expect("read item row").unwrap_or_else(|| panic!("no item row {i}"));
         if row.text.is_none() {
             continue;
         }
-        let Some(item) = outline.items().get(row.outline.0 as usize) else { continue };
+        let Some(item) = outline.items().get(idx(row.outline.0)) else { continue };
         out.push(Fact::Head { key: row.key, head: blaze_zir::file_items::head_of(item) });
     }
     out
@@ -191,12 +192,12 @@ fn a_type_only_edit_is_fresh_through_the_old_record() {
         let read = RecordItems::new(&[krate], Today { record: bytes, text }, super::SyncFrame::leaked());
         for name in touched.iter() {
             let key = (0..base.items())
-                .find_map(|i| base.item_at(i).ok().flatten().filter(|row| row.name == Some(*name)).map(|row| row.key))
+                .find_map(|i| base.item_at(i).expect("read item row").filter(|row| row.name == Some(*name)).map(|row| row.key))
                 .unwrap_or_else(|| panic!("no item row named `{name}`"));
             match read.item_now_since(key, &base) {
                 Ok(Some(ItemNow::Fresh { row, text: today, body_changed: true })) => {
                     let span = row.text.unwrap_or_else(|| panic!("{what}: `{name}` fresh with no place"));
-                    let seen = &today[span.start as usize..(span.start + span.len) as usize];
+                    let seen = &today[idx(span.start)..idx(span.start + span.len)];
                     assert!(seen.contains(&**name), "{what}: `{name}` read at today's place gave `{seen}`");
                 }
                 other => panic!("{what}: `{name}` is not fresh with its text changed through the old record: {other:?}"),

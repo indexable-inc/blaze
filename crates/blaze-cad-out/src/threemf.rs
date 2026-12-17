@@ -12,7 +12,7 @@
 //!   `<build><item .../></build>`.
 //! - **Multi-color AMS plates**: `<m:colorgroup id="1">` (`xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"`)
 //!   with per-part colors (`pid`/`pindex` on `<object>`) and optional per-triangle role color tables
-//!   (`pid`/`pindex` on `<triangle>`).
+//!   (`pid`/`p1` on `<triangle>`).
 
 #![blaze::sans_io]
 
@@ -20,7 +20,7 @@ use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::wide;
 use blaze_deflate::{DeflateError, Level, crc32, deflate};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::Limits;
@@ -143,13 +143,17 @@ pub enum ThreeMfError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(ThreeMfError);
+impl From<AllocFailure> for ThreeMfError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Export a single [`Verified`] mesh as a 3MF OPC ZIP archive.
 pub fn threemf_mesh<'a>(
     mesh: &Verified<'_>,
     opts: ThreeMfOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
+) -> Result<Vec<u8>, ThreeMfError> {
     let parts = [ThreeMfPart {
         name: if opts.title.is_empty() { "part" } else { opts.title },
         mesh,
@@ -164,7 +168,7 @@ pub fn threemf_mesh<'a>(
 pub fn threemf<'a>(
     parts: &[ThreeMfPart<'_>],
     opts: ThreeMfOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
+) -> Result<Vec<u8>, ThreeMfError> {
     if parts.is_empty() {
         return Err(ThreeMfError::EmptyParts);
     }
@@ -172,7 +176,11 @@ pub fn threemf<'a>(
         return Err(ThreeMfError::TooManyParts { parts: parts.len(), most: opts.limits.most_parts });
     }
 
-    let model_xml = build_model_xml(parts, opts.title, opts.unit, opts.scratch)?;
+    let mut model_xml = Vec::new();
+    if let Err(error) = build_model_xml(parts, opts.title, opts.unit, opts.scratch, &mut model_xml) {
+        model_xml.drop_with(opts.scratch);
+        return Err(error);
+    }
 
     let entries: [(&[u8], &[u8]); 3] = [
         (b"[Content_Types].xml", CONTENT_TYPES_XML),
@@ -180,50 +188,37 @@ pub fn threemf<'a>(
         (b"3D/3dmodel.model", model_xml.as_slice()),
     ];
 
-    write_deterministic_zip(&entries, opts.compression, opts.max_bytes, opts.alloc, opts.scratch)
+    let archive = write_deterministic_zip(&entries, opts.compression, opts.max_bytes, opts.alloc, opts.scratch);
+    model_xml.drop_with(opts.scratch);
+    archive
 }
 
-fn build_model_xml<'s>(
+fn build_model_xml(
     parts: &[ThreeMfPart<'_>],
     title: &str,
     unit: ThreeMfUnit,
-    scratch: Alloc<'s>,
-) -> Result<Vec<u8, Alloc<'s>>, ThreeMfError> {
+    scratch: Alloc<'_>,
+    xml: &mut blaze_own::cap::Vec<u8>,
+) -> Result<(), ThreeMfError> {
     // 1. Collect deterministic deduplicated palette for `<m:colorgroup id="1">`.
-    let mut palette: Vec<[u8; 4], Alloc<'s>> = Vec::new_in(scratch);
-    let mut intern_color = |rgba: [u8; 4]| -> Result<u32, ThreeMfError> {
-        for (i, &existing) in palette.iter().enumerate() {
-            if existing == rgba {
-                return u32::try_from(i).map_err(|_| ThreeMfError::TooLarge {
-                    bytes: i.widen_to::<u64>(),
-                    most: u64::from(u32::MAX),
-                });
+    let mut palette = crate::work_vec::<[u8; 4]>(0, scratch)?;
+    with alloc = scratch {
+        for part in parts {
+            if let Some(color) = part.color {
+                palette.try_push(color).map_err(|r| r.why)?;
             }
-        }
-        let id = u32::try_from(palette.len()).map_err(|_| ThreeMfError::TooLarge {
-            bytes: palette.len().widen_to::<u64>(),
-            most: u64::from(u32::MAX),
-        })?;
-        palette.try_push(rgba).map_err(|r| r.why)?;
-        Ok(id)
-    };
-
-    // Pre-scan all colors in canonical part & role order so `<m:colorgroup>` can be emitted first.
-    let mut part_color_idx: Vec<Option<u32>, Alloc<'s>> = Vec::try_with_capacity_in(parts.len(), scratch)?;
-    for part in parts {
-        let p_idx = match part.color {
-            Some(c) => Some(intern_color(c)?),
-            None => None,
-        };
-        part_color_idx.try_push(p_idx).map_err(|r| r.why)?;
-        for &rc in part.role_colors {
-            let _ = intern_color(rc)?;
+            palette.try_extend_from_slice(part.role_colors)?;
         }
     }
+    palette.sort_unstable();
+    palette.dedup();
+    // Every query below comes from these same immutable tables. Its lower
+    // bound is its exact index among at most 2^32 distinct RGBA values.
+    let color_index = |rgba: [u8; 4]| palette.partition_point(|c| *c < rgba);
 
     let has_colors = !palette.is_empty();
     let scale = unit.scale_from_metres();
-    let mut out = Bytes::new(scratch);
+    let mut out = Bytes::new(xml, scratch);
 
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<model unit=\"");
@@ -246,13 +241,13 @@ fn build_model_xml<'s>(
     // Color group id="1" when any color is present.
     let first_object_id: u32 = if has_colors {
         out.str("    <m:colorgroup id=\"1\">\n");
-        for &rgba in palette.iter() {
+        for &[r, g, b, a] in palette.iter() {
             out.str("      <m:color color=\"#");
-            put_hex_byte(&mut out, rgba[0]);
-            put_hex_byte(&mut out, rgba[1]);
-            put_hex_byte(&mut out, rgba[2]);
-            if rgba[3] != 255 {
-                put_hex_byte(&mut out, rgba[3]);
+            put_hex_byte(&mut out, r);
+            put_hex_byte(&mut out, g);
+            put_hex_byte(&mut out, b);
+            if a != 255 {
+                put_hex_byte(&mut out, a);
             }
             out.str("\"/>\n");
         }
@@ -262,12 +257,18 @@ fn build_model_xml<'s>(
         1
     };
 
+    let object_id = |pi: usize| -> Result<u32, ThreeMfError> {
+        let limit = ThreeMfError::TooManyParts {
+            parts: parts.len(),
+            most: if has_colors { u32::MAX - 1 } else { u32::MAX },
+        };
+        let offset: u32 = crate::checked_int(pi, limit)?;
+        first_object_id.checked_add(offset).ok_or(limit)
+    };
+
     // Emit each part as a mesh `<object>`.
     for (pi, part) in parts.iter().enumerate() {
-        let obj_id = first_object_id.checked_add(u32::try_from(pi).map_err(|_| ThreeMfError::TooManyParts {
-            parts: parts.len(),
-            most: u32::MAX,
-        })?).ok_or(ThreeMfError::TooManyParts { parts: parts.len(), most: u32::MAX })?;
+        let obj_id = object_id(pi)?;
 
         out.str("    <object id=\"").int(obj_id).str("\" type=\"model\"");
         if !part.name.is_empty() {
@@ -275,17 +276,18 @@ fn build_model_xml<'s>(
             xml_escape(part.name, &mut out);
             out.byte(b'"');
         }
-        if let Some(cidx) = part_color_idx[pi] {
-            out.str(" pid=\"1\" pindex=\"").int(cidx).byte(b'"');
+        if let Some(color) = part.color {
+            out.str(" pid=\"1\" pindex=\"").int(color_index(color)).byte(b'"');
         }
         out.str(">\n      <mesh>\n        <vertices>\n");
 
         let view = part.mesh.view();
-        for &pos in view.positions() {
-            let p = wide(pos);
-            let sx = canon(p[0] * scale);
-            let sy = canon(p[1] * scale);
-            let sz = canon(p[2] * scale);
+        // The verified solid is closed by position. Separate shading vertices
+        // at a UV or normal seam must share one 3MF vertex index.
+        let spots = crate::guard(part.mesh.spots(scratch)?, scratch);
+        for &vertex in spots.first.iter() {
+            let pos = mesh_entry(view.positions(), vertex)?;
+            let [sx, sy, sz] = wide(pos).map(|x| canon(x * scale));
             if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
                 return Err(ThreeMfError::NonFinite { part: pi });
             }
@@ -299,20 +301,18 @@ fn build_model_xml<'s>(
         }
         out.str("        </vertices>\n        <triangles>\n");
 
-        let roles = view.roles();
-        for (ti, &tri) in view.triangles().iter().enumerate() {
+        for (&vertices, role) in view.triangles().iter().zip(view.roles()) {
+            let [a, b, c] = vertices.map(|v| mesh_entry(&spots.of_vertex, v));
             out.str("          <triangle v1=\"")
-                .int(tri[0])
+                .int(a?)
                 .str("\" v2=\"")
-                .int(tri[1])
+                .int(b?)
                 .str("\" v3=\"")
-                .int(tri[2])
+                .int(c?)
                 .byte(b'"');
-            let role_idx = idx(roles[ti].0);
+            let role_idx = idx(role.0);
             if let Some(&rgba) = part.role_colors.get(role_idx) {
-                if let Some(pidx) = palette.iter().position(|&c| c == rgba) {
-                    out.str(" pid=\"1\" p1=\"").int(pidx).byte(b'"');
-                }
+                out.str(" pid=\"1\" p1=\"").int(color_index(rgba)).byte(b'"');
             }
             out.str("/>\n");
         }
@@ -323,43 +323,26 @@ fn build_model_xml<'s>(
     out.str("  </resources>\n  <build>\n");
 
     for (pi, part) in parts.iter().enumerate() {
-        let obj_id = first_object_id + u32::try_from(pi).unwrap_or(0);
+        let obj_id = object_id(pi)?;
         out.str("    <item objectid=\"").int(obj_id).byte(b'"');
         if let Some(m) = part.transform {
-            for r in 0..3 {
-                for c in 0..3 {
-                    if !m.linear[r][c].is_finite() {
-                        return Err(ThreeMfError::NonFinite { part: pi });
-                    }
-                }
-                if !m.translation[r].is_finite() {
-                    return Err(ThreeMfError::NonFinite { part: pi });
-                }
+            if !m.linear.iter().flatten().chain(m.translation.iter()).all(|x| x.is_finite()) {
+                return Err(ThreeMfError::NonFinite { part: pi });
             }
-            if m.det() == 0.0 {
+            let det = m.det();
+            if !det.is_finite() {
+                return Err(ThreeMfError::NonFinite { part: pi });
+            }
+            if det == 0.0 {
                 return Err(ThreeMfError::SingularTransform { part: pi });
             }
-            let tx = canon(m.translation[0] * scale);
-            let ty = canon(m.translation[1] * scale);
-            let tz = canon(m.translation[2] * scale);
+            let [tx, ty, tz] = m.translation.map(|x| canon(x * scale));
             if !(tx.is_finite() && ty.is_finite() && tz.is_finite()) {
                 return Err(ThreeMfError::NonFinite { part: pi });
             }
             // 3MF uses row-vector 4x3 matrix: m00 m10 m20 m01 m11 m21 m02 m12 m22 tx ty tz.
-            let vals = [
-                canon(m.linear[0][0]),
-                canon(m.linear[1][0]),
-                canon(m.linear[2][0]),
-                canon(m.linear[0][1]),
-                canon(m.linear[1][1]),
-                canon(m.linear[2][1]),
-                canon(m.linear[0][2]),
-                canon(m.linear[1][2]),
-                canon(m.linear[2][2]),
-                tx,
-                ty,
-                tz,
-            ];
+            let [[a, b, c], [d, e, f], [g, h, i]] = m.linear;
+            let vals = [a, d, g, b, e, h, c, f, i, tx, ty, tz].map(canon);
             out.str(" transform=\"");
             for (k, &v) in vals.iter().enumerate() {
                 if k > 0 {
@@ -376,7 +359,17 @@ fn build_model_xml<'s>(
     out.finish().map_err(ThreeMfError::Alloc)
 }
 
+fn mesh_entry<T: Copy>(column: &[T], vertex: u32) -> Result<T, AllocFailure> {
+    let index = idx(vertex);
+    column.get(index).copied().ok_or_else(|| AllocFailure::CapacityOverflow {
+        what: "3MF mesh column",
+        len: column.len(),
+        additional: index.saturating_sub(column.len()).saturating_add(1),
+    })
+}
+
 struct ZipEntryMeta<'a> {
+    name_len: u16,
     name: &'a [u8],
     method: u16,
     crc: u32,
@@ -386,20 +379,20 @@ struct ZipEntryMeta<'a> {
 }
 
 fn write_deterministic_zip<'a>(
-    entries: &[(&[u8], &[u8])],
+    entries: &[(&[u8], &[u8]); 3],
     compression: ThreeMfCompression,
     max_bytes: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
-    let mut out: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    let mut metas: Vec<ZipEntryMeta<'_>, Alloc<'_>> = Vec::try_with_capacity_in(entries.len(), scratch)?;
-    let mut comp_buf: Vec<u8, Alloc<'_>> = Vec::new_in(scratch);
+) -> Result<Vec<u8>, ThreeMfError> {
+    let mut out = crate::work_vec(0, alloc)?;
+    let mut metas = crate::work_vec::<ZipEntryMeta<'_>>(entries.len(), scratch)?;
+    let mut comp_buf = blaze_own::Vec::new_in(scratch);
 
     for &(name, data) in entries {
         let local_offset = to_zip_u32(out.len(), max_bytes)?;
         let uncomp_len = to_zip_u32(data.len(), max_bytes)?;
-        let name_len = u16::try_from(name.len()).map_err(|_| ThreeMfError::TooLarge {
+        let name_len: u16 = crate::checked_int(name.len(), ThreeMfError::TooLarge {
             bytes: name.len().widen_to::<u64>(),
             most: u64::from(u16::MAX),
         })?;
@@ -416,71 +409,76 @@ fn write_deterministic_zip<'a>(
         let comp_len = to_zip_u32(payload.len(), max_bytes)?;
 
         // Local File Header (30 bytes + name + payload).
-        out.try_extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes())?;
-        out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
-        out.try_extend_from_slice(&method.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0 (deterministic)
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0 (deterministic)
-        out.try_extend_from_slice(&crc.to_le_bytes())?;
-        out.try_extend_from_slice(&comp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&uncomp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&name_len.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
-        out.try_extend_from_slice(name)?;
-        out.try_extend_from_slice(payload)?;
+        with alloc = alloc {
+            out.try_extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes())?;
+            out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
+            out.try_extend_from_slice(&method.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0 (deterministic)
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0 (deterministic)
+            out.try_extend_from_slice(&crc.to_le_bytes())?;
+            out.try_extend_from_slice(&comp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&uncomp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&name_len.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
+            out.try_extend_from_slice(name)?;
+            out.try_extend_from_slice(payload)?;
+        }
 
         check_cap(out.len(), max_bytes)?;
-        metas
-            .try_push(ZipEntryMeta { name, method, crc, comp_len, uncomp_len, local_offset })
-            .map_err(|r| r.why)?;
+        let meta = ZipEntryMeta { name, name_len, method, crc, comp_len, uncomp_len, local_offset };
+        with alloc = scratch { metas.try_push(meta) }.map_err(|r| r.why)?;
     }
 
     let cd_offset = to_zip_u32(out.len(), max_bytes)?;
 
     // Central Directory Headers (46 bytes + name each).
     for meta in metas.iter() {
-        let name_len = u16::try_from(meta.name.len()).unwrap_or(0);
-        out.try_extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes())?;
-        out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version made by
-        out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version needed
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
-        out.try_extend_from_slice(&meta.method.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0
-        out.try_extend_from_slice(&meta.crc.to_le_bytes())?;
-        out.try_extend_from_slice(&meta.comp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&meta.uncomp_len.to_le_bytes())?;
-        out.try_extend_from_slice(&name_len.to_le_bytes())?;
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk start
-        out.try_extend_from_slice(&0u16.to_le_bytes())?; // internal attrs
-        out.try_extend_from_slice(&0u32.to_le_bytes())?; // external attrs
-        out.try_extend_from_slice(&meta.local_offset.to_le_bytes())?;
-        out.try_extend_from_slice(meta.name)?;
+        let name_len = meta.name_len;
+        with alloc = alloc {
+            out.try_extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes())?;
+            out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version made by
+            out.try_extend_from_slice(&ZIP_VERSION_20.to_le_bytes())?; // version needed
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // flags
+            out.try_extend_from_slice(&meta.method.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod time = 0
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // DOS mod date = 0
+            out.try_extend_from_slice(&meta.crc.to_le_bytes())?;
+            out.try_extend_from_slice(&meta.comp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&meta.uncomp_len.to_le_bytes())?;
+            out.try_extend_from_slice(&name_len.to_le_bytes())?;
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // extra len
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk start
+            out.try_extend_from_slice(&0u16.to_le_bytes())?; // internal attrs
+            out.try_extend_from_slice(&0u32.to_le_bytes())?; // external attrs
+            out.try_extend_from_slice(&meta.local_offset.to_le_bytes())?;
+            out.try_extend_from_slice(meta.name)?;
+        }
         check_cap(out.len(), max_bytes)?;
     }
 
     let cd_end = to_zip_u32(out.len(), max_bytes)?;
     let cd_size = cd_end - cd_offset;
-    let entry_count = u16::try_from(metas.len()).map_err(|_| ThreeMfError::TooLarge {
+    let entry_count: u16 = crate::checked_int(metas.len(), ThreeMfError::TooLarge {
         bytes: metas.len().widen_to::<u64>(),
         most: u64::from(u16::MAX),
     })?;
 
     // End of Central Directory Record (22 bytes).
-    out.try_extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes())?;
-    out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk number
-    out.try_extend_from_slice(&0u16.to_le_bytes())?; // start disk
-    out.try_extend_from_slice(&entry_count.to_le_bytes())?;
-    out.try_extend_from_slice(&entry_count.to_le_bytes())?;
-    out.try_extend_from_slice(&cd_size.to_le_bytes())?;
-    out.try_extend_from_slice(&cd_offset.to_le_bytes())?;
-    out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
+    with alloc = alloc {
+        out.try_extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes())?;
+        out.try_extend_from_slice(&0u16.to_le_bytes())?; // disk number
+        out.try_extend_from_slice(&0u16.to_le_bytes())?; // start disk
+        out.try_extend_from_slice(&entry_count.to_le_bytes())?;
+        out.try_extend_from_slice(&entry_count.to_le_bytes())?;
+        out.try_extend_from_slice(&cd_size.to_le_bytes())?;
+        out.try_extend_from_slice(&cd_offset.to_le_bytes())?;
+        out.try_extend_from_slice(&0u16.to_le_bytes())?; // comment len
+    }
 
     check_cap(out.len(), max_bytes)?;
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 #[inline]
@@ -490,7 +488,7 @@ fn to_zip_u32(len: usize, max_bytes: u32) -> Result<u32, ThreeMfError> {
     if u > cap {
         return Err(ThreeMfError::TooLarge { bytes: u, most: cap });
     }
-    u32::try_from(len).map_err(|_| ThreeMfError::TooLarge { bytes: u, most: cap })
+    crate::checked_int(len, ThreeMfError::TooLarge { bytes: u, most: cap })
 }
 
 #[inline]
@@ -503,8 +501,8 @@ fn check_cap(len: usize, max_bytes: u32) -> Result<(), ThreeMfError> {
     Ok(())
 }
 
-fn put_hex_byte(out: &mut Bytes<'_>, b: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.byte(HEX[idx(u32::from(b >> 4))]);
-    out.byte(HEX[idx(u32::from(b & 0x0F))]);
+fn put_hex_byte(out: &mut Bytes<'_, '_>, b: u8) {
+    for digit in [b >> 4, b & 0x0F] {
+        out.byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
+    }
 }

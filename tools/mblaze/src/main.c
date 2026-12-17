@@ -38,7 +38,7 @@ static void print_usage(FILE *out) {
                   "  --shards <N>         Function shards (default 16, clamped to 1..256)\n"
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
-                  "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
+                  "  --extern <n>=<path>  Load a crate or override its workspace source in dependency order\n"
                   "  --cfg feature=<name> Enable a feature for the input and loaded crates\n"
                   "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
                   "  --workspace-pkg <name>  Select a crate from the resolved workspace graph\n"
@@ -83,11 +83,11 @@ static const char *read_entire_file(const char *path, char **out_buf, size_t *ou
         return "cannot rewind input file";
     }
 
-    len = (size_t)sz;
-    if (len == SIZE_MAX) {
+    if ((uintmax_t)sz >= SIZE_MAX) {
         (void)fclose(f);
         return "input file too large";
     }
+    len = (size_t)sz;
     buf = (char *)malloc(len + 1u);
     if (buf == NULL) {
         (void)fclose(f);
@@ -125,8 +125,9 @@ typedef struct MbExternSpec {
     const char *name;
     size_t name_len;
     const char *path;
-    const char *const *features;
+    char *const *features;
     size_t feature_count;
+    const char *manifest_path;
 } MbExternSpec;
 
 /* Private, same-executable transport. Span offsets address the accompanying
@@ -168,7 +169,8 @@ static int lex_worker(void *ctx, size_t index, FILE *out) {
     char *source = NULL;
     const char *error = read_entire_file(path, &source, &h.source_len);
     if (error != NULL) {
-        (void)snprintf(h.read_error, sizeof(h.read_error), "%s", error);
+        int n = snprintf(h.read_error, sizeof(h.read_error), "%s", error);
+        if (n < 0 || (size_t)n >= sizeof(h.read_error)) { return 1; }
         return fwrite(&h, sizeof(h), 1u, out) == 1u ? 0 : 1;
     }
     if (!mb_diag_init(&sink, MB_DIAG_MAX_RECORDS, true, true)) {
@@ -183,16 +185,23 @@ static int lex_worker(void *ctx, size_t index, FILE *out) {
     h.diag_count = sink.count;
     h.total_seen = sink.total_seen;
     bool written = fwrite(&h, sizeof(h), 1u, out) == 1u &&
-                   fwrite(sink.records, sizeof(*sink.records), sink.count, out) == sink.count;
+                   (!sink.count || (sink.records &&
+                    fwrite(sink.records, sizeof(*sink.records), sink.count, out) == sink.count));
     if (h.ok && written) {
         written = fwrite(source, 1u, h.source_len, out) == h.source_len;
         for (size_t i = 0u; written && i < tokens.len; ++i) {
             const MbToken *t = &tokens.items[i];
+            if ((t->int_suffix.len && !t->int_suffix.ptr) || t->str_val.len == SIZE_MAX ||
+                (t->str_val.len && !t->str_val.ptr)) {
+                written = false;
+                break;
+            }
             PackedToken p = {t->kind, t->span, t->int_val, t->int_val_hi,
                              t->int_suffix.len, t->str_val.ptr ? t->str_val.len + 1u : 0u};
             written = fwrite(&p, sizeof(p), 1u, out) == 1u &&
                       (!p.suffix_len || fwrite(t->int_suffix.ptr, 1u, p.suffix_len, out) == p.suffix_len) &&
-                      (!p.string_bytes || fwrite(t->str_val.ptr, 1u, p.string_bytes, out) == p.string_bytes);
+                      (!p.string_bytes || (fwrite(t->str_val.ptr, 1u, t->str_val.len, out) == t->str_val.len &&
+                                           fputc(0, out) != EOF));
         }
     }
     mb_diag_free(&sink);
@@ -206,7 +215,9 @@ static int collect_lex(void *ctx, size_t index, int status, FILE *in) {
     MbArena *arena = batch->arena;
     LexResult *r = &batch->results[index];
     LexHeader *h = &r->header;
-    if (status != 0 || fread(h, sizeof(*h), 1u, in) != 1u ||
+    if (status != 0 || !in || fread(h, sizeof(*h), 1u, in) != 1u ||
+        !memchr(h->read_error, '\0', sizeof(h->read_error)) ||
+        (h->ok && !h->token_count) || h->token_count > SIZE_MAX / sizeof(MbToken) ||
         h->source_len == SIZE_MAX || h->token_count > h->source_len + 1u ||
         h->diag_count > MB_DIAG_MAX_RECORDS || h->total_seen < h->diag_count) {
         goto failed;
@@ -214,10 +225,14 @@ static int collect_lex(void *ctx, size_t index, int status, FILE *in) {
     if (h->diag_count != 0u) {
         r->records = mb_arena_alloc_array(arena, h->diag_count, sizeof(*r->records), 8u);
         if (fread(r->records, sizeof(*r->records), h->diag_count, in) != h->diag_count) { goto failed; }
+        for (size_t i = 0u; i < h->diag_count; ++i) {
+            if (!memchr(r->records[i].raw_msg, '\0', sizeof(r->records[i].raw_msg))) { goto failed; }
+        }
     }
     if (!h->ok) { return 0; }
     char *src = mb_arena_alloc(arena, h->source_len + 1u, 1u);
     if (fread(src, 1u, h->source_len, in) != h->source_len) { goto failed; }
+    src[h->source_len] = '\0';
     r->tokens.len = h->token_count;
     r->tokens.items = mb_arena_alloc_array(arena, h->token_count, sizeof(MbToken), 8u);
     for (size_t i = 0u; i < h->token_count; ++i) {
@@ -236,12 +251,14 @@ static int collect_lex(void *ctx, size_t index, int status, FILE *in) {
         if (p.suffix_len) {
             char *suffix = mb_arena_alloc(arena, p.suffix_len + 1u, 1u);
             if (fread(suffix, 1u, p.suffix_len, in) != p.suffix_len) { goto failed; }
+            suffix[p.suffix_len] = '\0';
             t->int_suffix.ptr = suffix;
             t->int_suffix.len = p.suffix_len;
         }
         if (p.string_bytes) {
             char *value = mb_arena_alloc(arena, p.string_bytes, 1u);
-            if (fread(value, 1u, p.string_bytes, in) != p.string_bytes) { goto failed; }
+            if (fread(value, 1u, p.string_bytes, in) != p.string_bytes ||
+                value[p.string_bytes - 1u] != '\0') { goto failed; }
             t->str_val.ptr = value;
             t->str_val.len = p.string_bytes - 1u;
         }
@@ -291,12 +308,14 @@ static bool parse_source(MbArena *arena, const char *path, const MbTokenList *ra
     return mb_parse_module(arena, path, &tokens, macro_env, mod, stderr);
 }
 
-static void activate_features(MbArena *arena, const char *const *features, size_t count,
+static void activate_features(MbArena *arena, char *const *features, size_t count,
                               const char *const *cli_features, size_t cli_count) {
-    if (cli_count == 0u) {
-        mb_set_active_features(features, count);
+    if (count == 0u) {
+        mb_set_active_features(cli_features, cli_count);
         return;
     }
+    /* Convert each workspace char * to const char * without aliasing the
+     * char * array as an array of a different pointer type. */
     const char **combined = (const char **)mb_arena_alloc_array(
         arena, count + cli_count, sizeof(*combined), 8u);
     for (size_t i = 0u; i < count; i += 1u) { combined[i] = features[i]; }
@@ -318,12 +337,48 @@ typedef struct CompileOptions {
     bool jsonl_errors;
     bool emit_partial;
     size_t max_errors;
-    MbExternSpec externs[128];
+    /* Allow a full bootstrap driver graph (BOOTSTRAP_MAX_CRATES), including
+     * the root library when compiling its binary. */
+    MbExternSpec externs[256];
     size_t extern_count;
     const char *cli_features[128];
     size_t cli_feature_count;
     unsigned jobs;
 } CompileOptions;
+
+/* The Stage-0 module namespace is flat. Never silently substitute the first
+ * library for a different one with the same extern name. */
+static bool add_extern(CompileOptions *opts, MbExternSpec spec) {
+    for (size_t i = 0u; i < opts->extern_count; ++i) {
+        MbExternSpec *prev = &opts->externs[i];
+        if (prev->name_len == spec.name_len && memcmp(prev->name, spec.name, spec.name_len) == 0) {
+            /* An explicit path overrides only the source. Keep the graph's
+             * features and dependency order: macro providers must be expanded
+             * before an overridden crate using them. */
+            if (!prev->manifest_path && spec.manifest_path) {
+                spec.path = prev->path;
+                memmove(prev, prev + 1, (opts->extern_count - i - 1u) * sizeof(*prev));
+                opts->externs[opts->extern_count - 1u] = spec;
+                return true;
+            }
+            if (!spec.manifest_path && strcmp(prev->path, spec.path) == 0) {
+                return true;
+            }
+            (void)fprintf(stderr, "mblaze error: conflicting extern '%.*s' from '%s' and '%s'\n",
+                          (int)spec.name_len, spec.name,
+                          prev->manifest_path ? prev->manifest_path : prev->path,
+                          spec.manifest_path ? spec.manifest_path : spec.path);
+            return false;
+        }
+    }
+    if (opts->extern_count >= sizeof(opts->externs) / sizeof(opts->externs[0])) {
+        (void)fprintf(stderr, "mblaze error: too many extern crates adding '%.*s' (max %zu)\n",
+                      (int)spec.name_len, spec.name, sizeof(opts->externs) / sizeof(opts->externs[0]));
+        return false;
+    }
+    opts->externs[opts->extern_count++] = spec;
+    return true;
+}
 
 static bool write_shard_file(const char *dir, const char *name, const MbStrBuf *contents) {
     MbStrBuf path = {0};
@@ -377,7 +432,11 @@ static bool emit_shards(MbArena *arena, const MbResolvedProgram *prog,
     mb_strbuf_push_cstr(&manifest, "shard_main.c\n");
     for (unsigned i = 0u; i < opts->shard_count; ++i) {
         char name[32];
-        (void)snprintf(name, sizeof(name), "shard_%02u.c", i);
+        int n = snprintf(name, sizeof(name), "shard_%02u.c", i);
+        if (n < 0 || (size_t)n >= sizeof(name)) {
+            (void)fprintf(stderr, "mblaze error: cannot format shard filename\n");
+            goto cleanup;
+        }
         if (!write_shard_file(dir, name, &shards[i])) { goto cleanup; }
         mb_strbuf_push_cstr(&manifest, name);
         mb_strbuf_push_char(&manifest, '\n');
@@ -408,7 +467,8 @@ static int write_graph(const MbWorkspaceGraph *graph, const size_t *order,
             (void)fprintf(stderr, "mblaze workspace error: cannot allocate graph indices\n");
             return 1;
         }
-        for (size_t i = 0u; i < count; ++i) { positions[order[i]] = i; }
+        /* One-based so a missing dependency cannot alias the first row. */
+        for (size_t i = 0u; i < count; ++i) { positions[order[i]] = i + 1u; }
     }
     for (size_t i = 0u; i < count; ++i) {
         const MbGraphNode *node = &graph->nodes[order[i]];
@@ -422,11 +482,17 @@ static int write_graph(const MbWorkspaceGraph *graph, const size_t *order,
                 if (strpbrk(node->active_features[j], ",\r\n\t")) { goto invalid; }
             }
         }
-        (void)printf("%lu: %s (%s)", (unsigned long)i, name, path);
+        (void)printf("%zu: %s (%s)", i, name, path);
         if (deps) {
             (void)putchar('\t');
             for (size_t j = 0u; j < node->dep_count; ++j) {
-                (void)printf("%s%lu", j ? "," : "", (unsigned long)positions[node->dep_indices[j]]);
+                size_t pos = positions[node->dep_indices[j]];
+                if (!pos || pos > i) {
+                    free(positions);
+                    (void)fprintf(stderr, "mblaze workspace error: invalid dependency order for '%s'\n", name);
+                    return 1;
+                }
+                (void)printf("%s%zu", j ? "," : "", pos - 1u);
             }
             (void)printf("\t%s\t", m->crate_dir);
             for (size_t j = 0u; j < node->active_feature_count; ++j) {
@@ -643,7 +709,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (opts.cli_feature_count == sizeof(opts.cli_features) / sizeof(opts.cli_features[0])) {
-                (void)fprintf(stderr, "mblaze error: too many '--cfg' features (max 128)\n");
+                (void)fprintf(stderr, "mblaze error: too many '--cfg' features (max %zu)\n",
+                              sizeof(opts.cli_features) / sizeof(opts.cli_features[0]));
                 return 1;
             }
             opts.cli_features[opts.cli_feature_count++] = argv[++i] + sizeof(prefix) - 1u;
@@ -656,10 +723,6 @@ int main(int argc, char **argv) {
                 (void)fprintf(stderr, "mblaze error: '--extern' requires <name>=<path>\n");
                 return 1;
             }
-            if (opts.extern_count >= 128u) {
-                (void)fprintf(stderr, "mblaze error: too many '--extern' crates (max 128)\n");
-                return 1;
-            }
             i += 1;
             spec = argv[i];
             eq = strchr(spec, '=');
@@ -667,12 +730,10 @@ int main(int argc, char **argv) {
                 (void)fprintf(stderr, "mblaze error: invalid '--extern' spec '%s' (expected <name>=<path>)\n", spec);
                 return 1;
             }
-            opts.externs[opts.extern_count].name = spec;
-            opts.externs[opts.extern_count].name_len = (size_t)(eq - spec);
-            opts.externs[opts.extern_count].path = eq + 1;
-            opts.externs[opts.extern_count].features = NULL;
-            opts.externs[opts.extern_count].feature_count = 0u;
-            opts.extern_count += 1u;
+            MbExternSpec ext = {spec, (size_t)(eq - spec), eq + 1, NULL, 0u, NULL};
+            if (!add_extern(&opts, ext)) {
+                return 1;
+            }
             continue;
         }
         if (arg[0] == '-') {
@@ -729,8 +790,36 @@ int main(int argc, char **argv) {
         }
         order_ptr = ws_graph.topo_order;
         order_count = ws_graph.topo_count;
+        /* All three driver modes index the same resolved graph. */
+        if (!order_ptr || !ws_graph.nodes || !order_count || order_count != ws_graph.node_count ||
+            order_count > SIZE_MAX / sizeof(*order_ptr)) {
+            (void)fprintf(stderr, "mblaze workspace error: invalid graph for '%s'\n", ws_dir);
+            mb_ws_graph_free(&ws_graph);
+            return 1;
+        }
+        for (size_t k = 0u; k < order_count; ++k) {
+            const MbGraphNode *node = &ws_graph.nodes[k];
+            const MbCrateManifest *m = &node->manifest;
+            if (order_ptr[k] >= order_count || !m->name || !m->crate_dir ||
+                (m->bin_count && !m->bins) || (node->dep_count && !node->dep_indices) ||
+                (node->active_feature_count && !node->active_features) ||
+                node->active_feature_count > SIZE_MAX / sizeof(char *) - opts.cli_feature_count) {
+                goto invalid_node;
+            }
+            for (size_t j = 0u; j < node->dep_count; ++j) {
+                if (node->dep_indices[j] >= order_count) { goto invalid_node; }
+            }
+            for (size_t j = 0u; j < node->active_feature_count; ++j) {
+                if (!node->active_features[j]) { goto invalid_node; }
+            }
+            continue;
+invalid_node:
+            (void)fprintf(stderr, "mblaze workspace error: invalid node %zu in '%s'\n", k, ws_dir);
+            mb_ws_graph_free(&ws_graph);
+            return 1;
+        }
         if (ws_pkg != NULL) {
-            sub_order = calloc(order_count > 0u ? order_count : 1u, sizeof(*sub_order));
+            sub_order = calloc(order_count, sizeof(*sub_order));
             if (sub_order == NULL) {
                 (void)fprintf(stderr, "mblaze workspace error: out of memory selecting '%s' (%s)\n", ws_pkg, ws_dir);
                 mb_ws_graph_free(&ws_graph);
@@ -764,8 +853,9 @@ int main(int argc, char **argv) {
 static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *graph,
                          size_t selected_root_idx, const size_t *order_ptr, size_t order_count) {
     CompileOptions opts = *options;
+    char pal_path_buf[4096];
     const char *root_crate_name = NULL;
-    const char *const *root_features = NULL;
+    char *const *root_features = NULL;
     size_t root_feature_count = 0u;
     const bool use_diag = true;
     bool resolve_ok;
@@ -805,56 +895,48 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                         compiling_bin_with_own_lib = true;
                     }
                 }
-                root_features = (const char *const *)gn->active_features;
+                root_features = gn->active_features;
                 root_feature_count = gn->active_feature_count;
                 if (!compiling_bin_with_own_lib) {
                     continue;
                 }
             }
             if (gn->manifest.has_lib && gn->manifest.lib_path != NULL && gn->manifest.lib_name != NULL) {
-                bool dup = false;
-                size_t k;
-                for (k = 0u; k < opts.extern_count; k += 1u) {
-                    if (strlen(gn->manifest.lib_name) == opts.externs[k].name_len &&
-                        memcmp(gn->manifest.lib_name, opts.externs[k].name, opts.externs[k].name_len) == 0) {
-                        dup = true;
-                        break;
-                    }
+                const char *epath = gn->manifest.lib_path;
+                size_t slot = opts.extern_count;
+                MbExternSpec ext = {gn->manifest.lib_name, strlen(gn->manifest.lib_name), epath,
+                                    gn->active_features, gn->active_feature_count,
+                                    gn->manifest.manifest_path};
+                if (!add_extern(&opts, ext)) {
+                    return 1;
                 }
-                if (!dup) {
-                    if (opts.extern_count >= sizeof(opts.externs) / sizeof(opts.externs[0])) {
-                        (void)fprintf(stderr, "mblaze workspace error: too many extern crates adding '%s' (max 128)\n",
-                                      gn->manifest.lib_name);
-                        return 1;
-                    }
-                    const char *epath = gn->manifest.lib_path;
-                    /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
-                     * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
-                    if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0 && epath != NULL) {
-                        const char *marker = strstr(epath, "/crates/blaze-sys/");
-                        if (marker != NULL) {
-                            static char pal_path_buf[2048];
-                            size_t prefix_len = (size_t)(marker - epath);
-                            const char *suffix = "/tools/mblaze/runtime/blaze_sys_c99.rs";
-                            size_t suffix_len = strlen(suffix);
-                            if (prefix_len + suffix_len + 1u < sizeof(pal_path_buf)) {
-                                FILE *pf;
-                                memcpy(pal_path_buf, epath, prefix_len);
-                                memcpy(pal_path_buf + prefix_len, suffix, suffix_len + 1u);
-                                pf = fopen(pal_path_buf, "rb");
-                                if (pf != NULL) {
-                                    (void)fclose(pf);
-                                    epath = pal_path_buf;
-                                }
-                            }
+                if (slot == opts.extern_count) {
+                    continue;
+                }
+                /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
+                 * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
+                if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0) {
+                    static const char relative[] = "crates/blaze-sys/";
+                    const char *marker = strncmp(epath, relative, sizeof(relative) - 1u) == 0
+                                       ? epath : strstr(epath, "/crates/blaze-sys/");
+                    if (marker != NULL) {
+                        size_t prefix_len = (size_t)(marker - epath) + (*marker == '/');
+                        static const char suffix[] = "tools/mblaze/runtime/blaze_sys_c99.rs";
+                        if (prefix_len > sizeof(pal_path_buf) - sizeof(suffix)) {
+                            (void)fprintf(stderr, "mblaze error: PAL path too long for '%s'\n", epath);
+                            return 1;
+                        }
+                        memcpy(pal_path_buf, epath, prefix_len);
+                        memcpy(pal_path_buf + prefix_len, suffix, sizeof(suffix));
+                        FILE *pf = fopen(pal_path_buf, "rb");
+                        if (pf != NULL) {
+                            (void)fclose(pf);
+                            opts.externs[slot].path = pal_path_buf;
+                        } else if (errno != ENOENT) {
+                            (void)fprintf(stderr, "mblaze error: cannot open '%s': %s\n", pal_path_buf, strerror(errno));
+                            return 1;
                         }
                     }
-                    opts.externs[opts.extern_count].name = gn->manifest.lib_name;
-                    opts.externs[opts.extern_count].name_len = strlen(gn->manifest.lib_name);
-                    opts.externs[opts.extern_count].path = epath;
-                    opts.externs[opts.extern_count].features = (const char *const *)gn->active_features;
-                    opts.externs[opts.extern_count].feature_count = gn->active_feature_count;
-                    opts.extern_count += 1u;
                 }
             }
         }
@@ -975,11 +1057,16 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                 mb_strbuf_free(&buf);
                 MbTokenList tokens = {0};
                 if (!mb_lex_all(&arena, "<std>", source, strlen(source), &tokens, stderr) ||
-                    !mb_parse_module(&arena, "<std>", &tokens, NULL, &host, stderr) || host.item_count != 1u) {
+                    !mb_parse_module(&arena, "<std>", &tokens, NULL, &host, stderr) ||
+                    host.item_count != 1u || !host.items || !host.items[0]) {
                     goto cleanup;
                 }
                 host.items[0]->mod_filename = host.filename;
                 extern_mod_items[opts.extern_count++] = host.items[0];
+            }
+            if ((mod.item_count && !mod.items) || mod.item_count > SIZE_MAX / sizeof(MbItem *) - opts.extern_count) {
+                (void)fprintf(stderr, "mblaze error: invalid module item list for '%s'\n", opts.input_path);
+                goto cleanup;
             }
             size_t total = opts.extern_count + mod.item_count;
             MbItem **merged = (MbItem **)mb_arena_alloc_array(&arena, total, sizeof(MbItem *), 8u);
@@ -1038,6 +1125,7 @@ cleanup:
         mb_diag_set_active(NULL);
         mb_diag_free(&diag);
     }
+    mb_set_active_features(NULL, 0u);
     mb_macro_env_free(&macro_env);
     mb_strbuf_free(&out_c);
     mb_arena_free_all(&arena);

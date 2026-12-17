@@ -104,18 +104,14 @@ pub(crate) fn escape_markup<E>(
                 continue;
             }
         };
-        if let Some(chunk) = input.get(start..i)
-            && !chunk.is_empty()
-        {
+        if let Some(chunk) = input.get(start..i).filter(|chunk| !chunk.is_empty()) {
             write(chunk)?;
         }
         write(replacement)?;
         i += 1;
         start = i;
     }
-    if let Some(tail) = input.get(start..)
-        && !tail.is_empty()
-    {
+    if let Some(tail) = input.get(start..).filter(|tail| !tail.is_empty()) {
         write(tail)?;
     }
     Ok(())
@@ -138,25 +134,20 @@ pub fn unescape_html_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Resul
     let mut start = 0usize;
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
-        if b == b'&'
-            && let Some(rest) = input.get(i..)
-            && let Some((ch, consumed)) = decode_entity(rest)
-        {
-            if let Some(chunk) = input.get(start..i)
-                && !chunk.is_empty()
-            {
-                out.write_str(chunk)?;
+        if b == b'&' {
+            if let Some((ch, consumed)) = input.get(i..).and_then(decode_entity) {
+                if let Some(chunk) = input.get(start..i).filter(|chunk| !chunk.is_empty()) {
+                    out.write_str(chunk)?;
+                }
+                out.write_char(ch)?;
+                i += consumed;
+                start = i;
+                continue;
             }
-            out.write_char(ch)?;
-            i += consumed;
-            start = i;
-            continue;
         }
         i += 1;
     }
-    if let Some(tail) = input.get(start..)
-        && !tail.is_empty()
-    {
+    if let Some(tail) = input.get(start..).filter(|tail| !tail.is_empty()) {
         out.write_str(tail)?;
     }
     Ok(())
@@ -330,8 +321,7 @@ impl<'a> Tokens<'a> {
         while i < bytes.len() {
             if bytes.get(i) == Some(&b'<')
                 && bytes.get(i + 1) == Some(&b'/')
-                && let Some(candidate) = self.rest.get((i + 2)..(i + 2 + tag_len))
-                && candidate.eq_ignore_ascii_case(tag)
+                && self.rest.get((i + 2)..(i + 2 + tag_len)).is_some_and(|candidate| candidate.eq_ignore_ascii_case(tag))
             {
                 let after_name = i + 2 + tag_len;
                 let boundary_ok = match bytes.get(after_name) {
@@ -359,7 +349,7 @@ impl<'a> Tokens<'a> {
     fn consume_literal_lt(&mut self) -> Token<'a> {
         let tail_bytes = self.rest.as_bytes().get(1..).unwrap_or(&[]);
         let next_lt = tail_bytes.iter().position(|&b| b == b'<').map_or(self.rest.len(), |p| p + 1);
-        let (head, tail) = self.rest.split_at_checked(next_lt).unwrap_or((self.rest, ""));
+        let (head, tail) = crate::strx::split_str_at(self.rest, next_lt).unwrap_or((self.rest, ""));
         self.rest = tail;
         Token::Text(head)
     }
@@ -373,7 +363,7 @@ impl<'a> Iterator for Tokens<'a> {
         let first = *bytes.first()?;
         if first != b'<' {
             let next_lt = bytes.iter().position(|&b| b == b'<').unwrap_or(self.rest.len());
-            let (head, tail) = self.rest.split_at_checked(next_lt).unwrap_or((self.rest, ""));
+            let (head, tail) = crate::strx::split_str_at(self.rest, next_lt).unwrap_or((self.rest, ""));
             self.rest = tail;
             return Some(Token::Text(head));
         }
@@ -392,8 +382,7 @@ impl<'a> Iterator for Tokens<'a> {
 
         // Doctype: `<!DOCTYPE ...>` (ASCII case-insensitive)
         if bytes.get(1) == Some(&b'!')
-            && let Some(kw) = self.rest.get(2..9)
-            && kw.eq_ignore_ascii_case("doctype")
+            && self.rest.get(2..9).is_some_and(|kw| kw.eq_ignore_ascii_case("doctype"))
         {
             let after_kw = self.rest.get(9..).unwrap_or("");
             if let Some(rel_end) = after_kw.as_bytes().iter().position(|&b| b == b'>') {
@@ -780,9 +769,7 @@ fn sanitize_html_in_planted<A: Allocator + Copy>(
                 }
             }
             Token::EndTag { name } => {
-                if let Some(tag) = allowed_tag(name)
-                    && !tag.is_void
-                {
+                if let Some(tag) = allowed_tag(name).filter(|tag| !tag.is_void) {
                     let mut writer = BoundedWriter::new(&mut out, limits.most_output_bytes);
                     writer.push_str("</")?;
                     writer.push_str(tag.name)?;

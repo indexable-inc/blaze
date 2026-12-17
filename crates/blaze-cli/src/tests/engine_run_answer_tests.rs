@@ -6,9 +6,10 @@
 //! the stored unit graph as the run reads them. A child of main.rs's tests: its helpers are
 //! theirs.
 
-use super::*;
+use super::{Io, Limits, SimWorld, work, write};
 
 use blaze_drive::{Kind, Name, Tool};
+use blaze_engine::last::LastError;
 use blaze_ids::ContentId;
 
 use crate::engine_run_answer::EngineAnswer;
@@ -73,7 +74,7 @@ fn today_is_the_engines_row() {
                 continue;
             }
             scopes += 1;
-            assert_eq!(answer.out(*name), Some(row.out), "{name}: its out is its row's");
+            assert_eq!(answer.out(*name), Ok(Some(row.out)), "{name}: its out is its row's");
             for (cell, digest) in row.defines.iter() {
                 defined += 1;
                 assert_eq!(answer.cell(*name, *cell), Some(*digest), "{name}: a defined cell's digest is its row's entry");
@@ -82,7 +83,7 @@ fn today_is_the_engines_row() {
         assert!(scopes >= 2, "the two members and the shelf's crates have a `CrateScope` row each: {scopes}");
         assert!(defined > 0, "a crate's scope defines at least one cell");
         let nowhere = Name::file(b"nowhere.rs");
-        assert_eq!(answer.out(nowhere), None, "control: no row, no out");
+        assert_eq!(answer.out(nowhere), Ok(None), "control: no row, no out");
         assert_eq!(answer.cell(nowhere, blaze_drive::Cell([0; 16])), None, "control: no row, no cell");
     });
 }
@@ -119,7 +120,7 @@ fn the_walk_over_the_engines_answer_finds_the_planned_bodies() {
             .iter()
             .filter_map(|edge| match edge {
                 crate::run_ids::Edge::Part { child, .. } if child.kind == Kind::BodyCheck => Some(*child),
-                _ => None,
+                crate::run_ids::Edge::Walked(_) | crate::run_ids::Edge::Part { .. } => None,
             })
             .collect();
         plain.sort_unstable();
@@ -193,7 +194,7 @@ const EXTRA_BIN: &str = "fn main() {\n    let _ = one::good();\n}\n";
 struct Unsaid<'x, A: Answer + ?Sized>(&'x mut A);
 
 impl<A: Answer + ?Sized> Today for Unsaid<'_, A> {
-    fn out(&self, name: Name) -> Option<ContentId> {
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
         self.0.out(name)
     }
     fn cell(&self, name: Name, cell: blaze_drive::Cell) -> Option<ContentId> {
@@ -255,8 +256,8 @@ fn a_features_skipped_bin_is_not_walked_over_the_stored_answer() {
         let mut answer = EngineAnswer::new(&rows, &stored, store);
         assert!(answer.skipped(extra), "the features-skipped bin's file is said skipped by the root's places");
         assert!(!answer.skipped(lib), "control: the lib's file is checked");
-        assert_eq!(answer.out(unchecked), None, "the cause: the skipped bin's body has no row");
-        assert!(answer.out(good).is_some(), "control: the lib's body has a row");
+        assert_eq!(answer.out(unchecked), Ok(None), "the cause: the skipped bin's body has no row");
+        assert!(matches!(answer.out(good), Ok(Some(_))), "control: the lib's body has a row");
         let heap = blaze_own::testing::heap();
         let walk = workspace_of(cx, &mut answer, TOOL, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("the skipped bin stopped the walk: {e}"));
         assert!(walk.bodies.iter().any(|body| body.check == good), "the lib's body is walked");
@@ -304,7 +305,7 @@ fn a_second_command_reads_the_stored_answers_reads_in_place_by_need() {
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
         let units = crate::run_ids::unit_roots(&list, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
-        let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([at as u8; 32])));
+        let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([u8::try_from(at).expect("fixture id fits u8"); 32])));
         let mut answer = EngineAnswer::new(&rows, &stored, store);
         let walk = workspace_of(cx, &mut answer, TOOL, &units, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
         let item_of = |check: Name| walk.bodies.iter().find(|body| body.check == check).map(|body| body.item).expect("the body is walked");
@@ -350,7 +351,7 @@ fn the_stored_rows_refuse_past_the_reads_cap_by_name() {
     asked(&io, |_, _, kept| {
         let proof = kept.answer.proof(good, Most::USUAL.reads).unwrap_or_else(|e| panic!("control: {e}"));
         match kept.answer.proof(good, 0) {
-            Err(Unread::TooManyReads { check, count, most }) => assert_eq!((check, count, most), (good, proof.reads as usize, 0), "names the check, its count and the cap"),
+            Err(Unread::TooManyReads { check, count, most }) => assert_eq!((check, count, most), (good, usize::try_from(proof.reads).expect("fixture index fits usize"), 0), "names the check, its count and the cap"),
             other => panic!("past the cap: {other:?}"),
         }
         let nowhere = Name::new(Kind::BodyCheck, ContentId([0xee; 32]));
@@ -493,8 +494,8 @@ struct HidingBody<'x, A: Answer + ?Sized> {
 }
 
 impl<A: Answer + ?Sized> Today for HidingBody<'_, A> {
-    fn out(&self, name: Name) -> Option<ContentId> {
-        if name == self.hide { None } else { self.inner.out(name) }
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
+        if name == self.hide { Ok(None) } else { self.inner.out(name) }
     }
     fn cell(&self, name: Name, cell: blaze_drive::Cell) -> Option<ContentId> {
         self.inner.cell(name, cell)
@@ -554,12 +555,12 @@ fn a_plan_time_cfg_cut_body_is_omitted_while_an_uncut_missing_row_fails() {
     let example_main = body_of(b"examples/demo.rs", CFG_CUT_EXAMPLE, "main");
     let example_test = body_of(b"examples/demo.rs", CFG_CUT_EXAMPLE, "example_test");
     asked_with_units(&io, |cx, answer, units| {
-        assert!(answer.out(alive).is_some(), "control: `alive` has a row");
-        assert!(answer.out(live_test).is_some(), "control: `live_test` has a row");
-        assert!(answer.out(example_main).is_some(), "control: `examples/demo.rs::main` has a row");
-        assert_eq!(answer.out(dead_any), None, "cause: `#[cfg(any())]` body has no planned row");
-        assert_eq!(answer.out(dead_in_test_mod), None, "cause: `#[cfg(not(test))]` in `#[cfg(test)] mod` has no planned row");
-        assert_eq!(answer.out(example_test), None, "cause: `#[cfg(test)]` in example has no planned row");
+        assert!(matches!(answer.out(alive), Ok(Some(_))), "control: `alive` has a row");
+        assert!(matches!(answer.out(live_test), Ok(Some(_))), "control: `live_test` has a row");
+        assert!(matches!(answer.out(example_main), Ok(Some(_))), "control: `examples/demo.rs::main` has a row");
+        assert_eq!(answer.out(dead_any), Ok(None), "cause: `#[cfg(any())]` body has no planned row");
+        assert_eq!(answer.out(dead_in_test_mod), Ok(None), "cause: `#[cfg(not(test))]` in `#[cfg(test)] mod` has no planned row");
+        assert_eq!(answer.out(example_test), Ok(None), "cause: `#[cfg(test)]` in example has no planned row");
 
         let units_only: std::vec::Vec<UnitRoot> = units.iter().map(|(unit, _)| *unit).collect();
         let heap = blaze_own::testing::heap();

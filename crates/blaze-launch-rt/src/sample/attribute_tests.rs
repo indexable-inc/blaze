@@ -10,7 +10,7 @@ use std::format;
 use std::string::String;
 
 use blaze_code::record::Symbol;
-use blaze_own::{Alloc, cap};
+use blaze_own::cap;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::sample::SampleEntry;
 
@@ -58,21 +58,22 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     for at in 0..functions {
         let low = 0x10_0000 + at * 0x1000;
         let len = 16 + 4 * tape.below(64, "length");
-        ranges.push(Range { low, high: low + len, symbol: symbol(at) });
+        ranges.get_mut().0.push(Range { low, high: low + len, symbol: symbol(at) });
     }
-    let mut given = guard(cap::Vec::with_capacity(ranges.len()), alloc);
+    let mut given = guard(cap::Vec::with_capacity(ranges.as_slice().len()), alloc);
     // Given in an order the tape chooses: `from_ranges` sorts.
-    let mut left = guard(ranges.clone_in(), alloc);
-    while !left.is_empty() {
-        let pick = tape.index(left.len(), "range order");
-        given.push(left.remove_swap(pick));
+    let mut left = guard(ranges.get().0.clone_in(), alloc);
+    while !left.as_slice().is_empty() {
+        let pick = tape.index(left.as_slice().len(), "range order");
+        given.get_mut().0.push(left.get_mut().0.remove_swap(pick));
     }
-    let placed = Placed::from_ranges(&mut given).map_err(|error| Broke::Harness(format!("{error}")))?;
+    let placed = Placed::from_ranges(given.as_mut_slice()).map_err(|error| Broke::Harness(format!("{error}")))?;
+    let ranges = ranges.as_slice();
     let mut entries = guard(cap::Vec::new(), alloc);
     let mut expected = Expected::default();
     for _ in 0..tape.range(1..40, "entries") {
         if tape.one_in(10, "outside placed code") {
-            entries.push(SampleEntry { pc: 0x8000, lr: 0, fp: 0, frame_ret: 0, word: 0, thread: 0 });
+            entries.get_mut().0.push(SampleEntry { pc: 0x8000, lr: 0, fp: 0, frame_ret: 0, word: 0, thread: 0 });
             expected.summary.outside += 1;
             continue;
         }
@@ -105,7 +106,7 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             // At a `ret`: the epilogue loaded the caller's x29; the link register is the return.
             _ => (leaf.low + 4 * tape.range(2..words, "ret word"), into_caller, grand, RET),
         };
-        entries.push(SampleEntry { pc, lr, fp: 0x7000_0000, frame_ret, word, thread: 1 });
+        entries.get_mut().0.push(SampleEntry { pc, lr, fp: 0x7000_0000, frame_ret, word, thread: 1 });
         expected.summary.attributed += 1;
         let rows = &mut expected.rows.get_mut().0;
         match rows.get_mut(&leaf.symbol) {
@@ -127,24 +128,24 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
     }
     let (profile, summary) =
-        attribute_with(&entries, &placed, Alloc::global(), plant).map_err(|error| Broke::Harness(format!("{error}")))?;
+        attribute_with(entries.as_slice(), &placed, alloc, plant).map_err(|error| Broke::Harness(format!("{error}")))?;
     let mut rows = guard(cap::BTreeMap::new(), alloc);
     for row in profile.rows.iter() {
-        rows.insert(row.symbol, row.samples);
+        rows.get_mut().0.insert(row.symbol, row.samples);
     }
     if rows.get().0 != expected.rows.get().0 {
         let wanted = &expected.rows.get().0;
-        let actual = rows.iter().find(|(symbol, samples)| wanted.get(*symbol) != Some(*samples));
+        let actual = rows.get().0.iter().find(|(symbol, samples)| wanted.get(*symbol) != Some(*samples));
         let missing = wanted.iter().find(|(symbol, samples)| rows.get().0.get(*symbol) != Some(*samples));
         return Err(Broke::Oracle(format!("rows differ: actual {actual:?}, expected {missing:?}")));
     }
     let mut edges = guard(cap::BTreeMap::new(), alloc);
     for edge in profile.edges.iter() {
-        edges.insert((edge.caller, edge.callee), edge.samples);
+        edges.get_mut().0.insert((edge.caller, edge.callee), edge.samples);
     }
     if edges.get().0 != expected.edges.get().0 {
         let wanted = &expected.edges.get().0;
-        let actual = edges.iter().find(|(pair, samples)| wanted.get(*pair) != Some(*samples));
+        let actual = edges.get().0.iter().find(|(pair, samples)| wanted.get(*pair) != Some(*samples));
         let missing = wanted.iter().find(|(pair, samples)| edges.get().0.get(*pair) != Some(*samples));
         return Err(Broke::Oracle(format!("a wrong caller: edges differ: actual {actual:?}, expected {missing:?}")));
     }
@@ -157,9 +158,9 @@ fn attribute_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         return Err(Broke::Oracle(String::from("rows or edges not sorted and unique")));
     }
     // The same entries in another order give the same record.
-    entries.reverse();
+    entries.as_mut_slice().reverse();
     let (again, _) =
-        attribute_with(&entries, &placed, Alloc::global(), plant).map_err(|error| Broke::Harness(format!("{error}")))?;
+        attribute_with(entries.as_slice(), &placed, alloc, plant).map_err(|error| Broke::Harness(format!("{error}")))?;
     if again.rows[..] != profile.rows[..] || again.edges[..] != profile.edges[..] {
         return Err(Broke::Oracle(String::from("the entries' order changed the profile")));
     }
@@ -211,12 +212,36 @@ fn the_ret_words() {
 /// Prints `test sample::attribute_tests::startup_is_first_calls_in_order ... ok`.
 #[test]
 fn startup_is_first_calls_in_order() {
-    let mut calls = FirstCalls::new_in(Alloc::global());
+    let mut calls = FirstCalls::new_in(blaze_own::testing::heap().alloc());
     for n in [5, 3, 5, 9, 3, 1] {
-        calls.called(symbol(n));
+        calls.called(symbol(n)).expect("record first call");
     }
     calls.close();
-    calls.called(symbol(7));
+    calls.called(symbol(7)).expect("ignore a call after close");
     let startup = calls.record();
     assert_eq!(startup.order[..], [symbol(5), symbol(3), symbol(9), symbol(1)]);
+}
+
+#[test]
+fn startup_allocation_failure_keeps_first_call_retryable() {
+    // Refuse the order buffer or the first membership node, then retry.
+    for at in [0, 1] {
+        let fail = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), at);
+        let provider = blaze_own::Erased::new(fail);
+        let mut calls = FirstCalls::new_in(provider.handle());
+        assert!(matches!(calls.called(symbol(5)), Err(blaze_own::AllocFailure::Refused { .. })));
+        calls.called(symbol(5)).expect("retry the refused symbol");
+        calls.called(symbol(5)).expect("ignore a duplicate");
+        assert_eq!(calls.record().order.as_slice(), &[symbol(5)]);
+    }
+}
+
+#[test]
+fn startup_preserves_descending_calls_across_tree_splits() {
+    let mut calls = FirstCalls::new_in(blaze_own::testing::heap().alloc());
+    for n in (0..256).rev().chain(0..256) {
+        calls.called(symbol(n)).expect("record first call");
+    }
+    let startup = calls.record();
+    assert!(startup.order.iter().copied().eq((0..256).rev().map(symbol)));
 }

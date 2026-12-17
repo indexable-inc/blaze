@@ -5,7 +5,8 @@
 //! of what it saw. A run is entered again exactly when a row of its reads moved; the CONTROL
 //! (`ReadsPlant::FileDropped`) drops the `file:` read and misses the edit a fresh run sees.
 
-use super::*;
+use bstd::int::Int as _;
+use super::{BUDGET, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, write};
 
 use crate::engine_script_reads::{self as reads, CheckoutRead, NoCell, ReadKind, ReadsPlant};
 use crate::sweep::{Follow, LeafKind, Leaves, Plant, Rows, Stamp, Stamps};
@@ -235,7 +236,7 @@ pub(super) fn status_files(link: bool) -> std::vec::Vec<(std::string::String, st
 
 fn porcelain(stdout: &[u8]) -> blaze_ids::ContentId {
     let mut reply = 0i32.to_le_bytes().to_vec();
-    reply.extend_from_slice(&(stdout.len() as u64).to_le_bytes());
+    reply.extend_from_slice(&stdout.len().widen_to::<u64>().to_le_bytes());
     reply.extend_from_slice(stdout);
     reply.extend_from_slice(&0u64.to_le_bytes()); // stderr
     blaze_proc_macro::script_sandbox::file_answer(&reply)

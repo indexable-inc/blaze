@@ -72,17 +72,19 @@ impl Default for Ring {
 
 impl Ring {
     fn push(&mut self, x: f32) {
-        self.v[self.at] = x;
+        let Some(slot) = self.v.get_mut(self.at) else { return };
+        *slot = x;
         self.at = (self.at + 1) % RING;
         self.n = (self.n + 1).min(RING);
     }
 
     fn last(&self) -> f32 {
-        if self.n == 0 { 0.0 } else { self.v[(self.at + RING - 1) % RING] }
+        if self.n == 0 { 0.0 } else { self.v.get((self.at + RING - 1) % RING).copied().unwrap_or_default() }
     }
 
     fn ordered(&self) -> Vec<f32> {
-        (0..self.n).map(|i| self.v[(self.at + RING - self.n + i) % RING]).collect()
+        let start = (self.at + RING - self.n) % RING;
+        self.v.iter().cycle().skip(start).take(self.n).copied().collect()
     }
 
     /// The `q` quantile (0 to 1) of what it holds.
@@ -92,7 +94,8 @@ impl Ring {
             return 0.0;
         }
         v.sort_by(f32::total_cmp);
-        v[((v.len() - 1) as f32 * q).round() as usize]
+        let rank = super::whole((super::count(v.len() - 1) * q.clamp(0.0, 1.0)).round());
+        v.get(usize::try_from(rank).unwrap_or(0)).copied().unwrap_or_default()
     }
 }
 
@@ -153,20 +156,23 @@ impl Stats {
 }
 
 fn rss_bytes() -> Option<u64> {
+    // SAFETY: Darwin's mach/mach_init.h declares this libSystem global as mach_port_t.
+    unsafe extern "C" {
+        #[link_name = "mach_task_self_"]
+        static mut MACH_TASK_SELF: libc::mach_port_t;
+    }
     let mut info = core::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
-    // SAFETY: task_info writes at most `count` integers of MACH_TASK_BASIC_INFO into `info`, which is that struct.
-    #[allow(deprecated)]
-    let kr = unsafe {
-        libc::task_info(
-            libc::mach_task_self(),
-            libc::MACH_TASK_BASIC_INFO,
-            info.as_mut_ptr().cast(),
-            &mut count,
-        )
-    };
-    // SAFETY: task_info succeeded, so it filled the struct (zeroed before in any case).
-    (kr == 0).then(|| unsafe { info.assume_init() }.resident_size)
+    // SAFETY: libSystem initializes this process's task port before main. The flavor's
+    // word count fits the aligned output exactly. Read the packed integer by value
+    // only after Mach reports a complete reply. All fields are integers, zeroed first.
+    unsafe {
+        let kr = libc::task_info(MACH_TASK_SELF, libc::MACH_TASK_BASIC_INFO, info.as_mut_ptr().cast(), &mut count);
+        if kr != 0 || count != libc::MACH_TASK_BASIC_INFO_COUNT {
+            return None;
+        }
+        Some(info.assume_init().resident_size)
+    }
 }
 
 fn mb(b: f64) -> String {
@@ -180,8 +186,8 @@ fn mb(b: f64) -> String {
 }
 
 fn rate(d: (u64, u64)) -> String {
-    let n = d.0 + d.1;
-    if n == 0 { "-".into() } else { format!("{:.1}%", d.0 as f64 * 100.0 / n as f64) }
+    let n = super::wide(d.0) + super::wide(d.1);
+    if n == 0.0 { "-".into() } else { format!("{:.1}%", super::wide(d.0) * 100.0 / n) }
 }
 
 impl App {
@@ -288,9 +294,7 @@ impl App {
             last.1 = s.asked;
         }
         s.asked = false;
-        if let Some((pending, why)) = s.tick.take()
-            && s.real == 0
-        {
+        if let (Some((pending, why)), 0) = (s.tick.take(), s.real) {
             self.pending = pending;
             self.stats.why = why;
         }
@@ -333,26 +337,24 @@ impl App {
             let te = w.entity_from_id(t);
             (
                 te.try_cloned::<&TermGrid>().unwrap_or_default(),
-                te.parent().and_then(|p| model::shows(w, *p.id())).map(|e| *e.id()),
+                te.parent().and_then(|p| model::shows(w, p.id().0)).map(|e| e.id().0),
             )
         });
-        if let Some((g, Some(e))) = shown
-            && g.cols > 0
-        {
+        if let Some((g, Some(e))) = shown.filter(|(g, _)| g.cols > 0) {
             let (label, key, bytes) = match (self.session_of(e), self.run_of(e)) {
                 (Some(sid), _) => (format!("s{sid}"), sid, self.link.session_bytes(sid)),
                 (None, Some((n, k))) => (
                     k.map_or(format!("r{n}"), |k| format!("r{n}.{k}")),
-                    n << 8 | u64::from(k.map_or(255, |k| k.min(254) as u8)),
+                    n << 8 | u64::from(k.map_or(255, |k| k.min(254))),
                     self.link.run_bytes(n, k),
                 ),
-                _ => ("-".into(), 0, 0),
+                (None, None) => ("-".into(), 0, 0),
             };
             let bps = match s.prev.pty {
                 Some((k, b, t)) if k == key && now > t => {
-                    bytes.saturating_sub(b) as f64 / (now - t).as_secs_f64()
+                    super::wide(bytes.saturating_sub(b)) / (now - t).as_secs_f64()
                 }
-                _ => 0.0,
+                Some(_) | None => 0.0,
             };
             pty = Some((key, bytes, now));
             term = (
@@ -362,26 +364,27 @@ impl App {
                 f64::from((self.grid.cw * self.grid.scale).round()),
                 f64::from((self.grid.ch * self.grid.scale).round()),
                 mb(bps),
-                mb(bytes as f64),
+                mb(super::wide(bytes)),
             );
         }
-        let link = w.lookup(model::LOCAL).target(model::Link::id(), 0).map_or(0, |t| *t.id());
-        let link = if link == *w.component_id::<model::Up>() {
+        let link = w.lookup(model::LOCAL).target(model::Link::id(), 0).map_or(0, |t| t.id().0);
+        let link = if link == w.component_id::<model::Up>().0 {
             "up"
-        } else if link == *w.component_id::<model::Down>() {
+        } else if link == w.component_id::<model::Down>().0 {
             "down"
-        } else if link == *w.component_id::<model::Refused>() {
+        } else if link == w.component_id::<model::Refused>().0 {
             "refused"
         } else {
             "connecting"
         };
         let rtt = self.link.rtt_ms().map_or("-".into(), |r| format!("{r:.2} ms"));
         let pid = self.link.daemon_pid().map_or("-".into(), |p| p.to_string());
-        let rss = rss_bytes().map_or("-".into(), |b| mb(b as f64));
+        let rss = rss_bytes().map_or("-".into(), |b| mb(super::wide(b)));
         let pointer = self.pointer_line();
         let top = f64::from(self.chrome.strip / self.zoom());
         let f = |v: f32| Prop::Float(f64::from(v));
-        let n = |v: usize| Prop::Float(v as f64);
+        let n = |v: usize| Prop::Float(super::wide(u64::try_from(v).unwrap_or(u64::MAX)));
+        let [panels, glyphs, sprites] = s.draws;
         node.props(
             "hn.Stats",
             &[
@@ -397,12 +400,12 @@ impl App {
                 ("state", Prop::Str(state)),
                 ("asked", n(asked)),
                 ("why", Prop::Str(&why)),
-                ("ents", n(w.alive_count() as usize)),
+                ("ents", n(usize::try_from(w.alive_count()).unwrap_or(usize::MAX))),
                 ("nodes", n(nodes)),
                 ("laid", n(laid)),
-                ("panels", n(s.draws[0])),
-                ("glyphs", n(s.draws[1])),
-                ("sprites", n(s.draws[2])),
+                ("panels", n(panels)),
+                ("glyphs", n(glyphs)),
+                ("sprites", n(sprites)),
                 ("atlas", Prop::Float(f64::from(self.paint.borrow().cache.fill()) * 100.0)),
                 ("glyph_hit", Prop::Str(&glyph_hit)),
                 ("shape_hit", Prop::Str(&shape_hit)),
@@ -434,22 +437,24 @@ impl App {
         let hot = pick(e.lookup_child("hot").and_then(|h| h.try_cloned::<&Fill>()));
         let budget = e.try_cloned::<&StatsSpark>().map_or(16.67, |s| s.budget_ms).max(0.1);
         let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
-        let bw = r[2] / RING as f32;
+        let [left, top, width, height] = r;
+        let bw = width / super::count(RING);
         let full = 2.0 * budget;
         let n = self.stats.spark.len();
         for (i, v) in self.stats.spark.iter().enumerate() {
-            let h = (v / full).clamp(0.0, 1.0) * r[3];
-            let x = r[0] + r[2] - (n - i) as f32 * bw;
+            let h = (v / full).clamp(0.0, 1.0) * height;
+            let x = left + width - super::count(n - i) * bw;
             d.panel(panel_from(
                 if *v > budget { hot } else { ok },
                 [0.0; 4],
                 flat,
-                [x, r[1] + r[3] - h.max(0.5), (bw - 0.5).max(0.5), h.max(0.5)],
+                [x, top + height - h.max(0.5), (bw - 0.5).max(0.5), h.max(0.5)],
                 alpha,
             ));
         }
-        let line = [ok[0], ok[1], ok[2], ok[3] * 0.35];
-        d.panel(panel_from(line, [0.0; 4], flat, [r[0], r[1] + r[3] * 0.5, r[2], 0.5], alpha));
+        let [red, green, blue, opacity] = ok;
+        let line = [red, green, blue, opacity * 0.35];
+        d.panel(panel_from(line, [0.0; 4], flat, [left, top + height * 0.5, width, 0.5], alpha));
     }
 
     /// The focused terminal's scrollback lines, from its draw (the parser's one reader) while the overlay is shown.

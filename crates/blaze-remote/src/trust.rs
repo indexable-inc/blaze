@@ -40,7 +40,7 @@ pub use blaze_keyed::kind::Tier;
 use blaze_keyed::store::{Refused, SegmentRef, StoreError, Verifier, WireError};
 pub use blaze_keyed::store::Statement;
 use blaze_hex::Hex;
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, Vec, btree::Entry, cap, replace_linear};
 #[cfg(feature = "sign")]
 use blaze_pqc::ed25519_sign::Ed25519SigningKey;
 
@@ -113,9 +113,13 @@ impl Signer {
     /// The signer of a seed in hex (64 digits), `what` naming where it came from. The error
     /// never holds the text.
     pub fn from_hex(what: &'static str, text: &str) -> Result<Signer, BadSeed> {
-        // Not the `DecodeError`: it names a byte of the seed.
-        let seed = blaze_hex::decode_array::<32>(text.trim().as_bytes()).map_err(|_| BadSeed { what })?;
-        Ok(Signer::from_seed(&seed))
+        // Deliberately redact all decoder details, which can include a byte of the seed.
+        use blaze_hex::DecodeError;
+        match blaze_hex::decode_array::<32>(text.trim().as_bytes()) {
+            Ok(seed) => Ok(Signer::from_seed(&seed)),
+            Err(DecodeError::Length { .. } | DecodeError::OddLength { .. }
+                | DecodeError::NotADigit { .. } | DecodeError::OutputTooSmall(_)) => Err(BadSeed { what }),
+        }
     }
 
     pub fn public(&self) -> PublicKey {
@@ -156,7 +160,7 @@ impl core::error::Error for BadSeed {}
 /// Whether `statement`'s signature holds over its body under the key it names, by
 /// blaze-ed25519: `Err` carries its reason. Counted once, in `ledger`.
 fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, statement.signature[..32].try_into().expect("32 bytes"));
+    ledger.note_signature(&statement.signature);
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -166,7 +170,7 @@ fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), bla
 /// Whether `signature` is `key`'s over `domain || 0x00 || body`, by blaze-ed25519 (its parts
 /// hashed in turn, nothing copied): `Err` carries its reason. Counted once, in `ledger`.
 pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
+    ledger.note_signature(signature);
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -177,7 +181,7 @@ pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: 
 /// what `bound` names (a published set's id, published/set.rs), so it stands for that alone.
 /// Counted once, in `ledger`, as [`verify_sig`].
 pub(crate) fn verify_bound(key: &PublicKey, domain: &str, bound: &[u8], body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
-    ledger.note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
+    ledger.note_signature(signature);
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -226,6 +230,10 @@ impl<'a> Ledger<'a> {
         self.checked.borrow_mut().clear();
     }
 
+    fn note_signature(&self, signature: &[u8; 64]) {
+        self.note(Check::Signature, core::array::from_fn(|i| signature[i]));
+    }
+
     /// Counts one check of `what`.
     pub(crate) fn note(&self, check: Check, what: [u8; 32]) {
         let again = !self.checked.borrow_mut().insert((check, what));
@@ -248,6 +256,8 @@ impl fmt::Debug for Ledger<'_> {
 /// Why an object was refused.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Why {
+    /// The allocator refused storage for the object.
+    Allocation(blaze_own::AllocFailure),
     /// Its signature does not verify under the key it names: blaze-ed25519's reason.
     Signature(blaze_ed25519::Refused),
     /// Its signer is not in the namespace's key list (or, for a key list, not an anchor).
@@ -327,6 +337,12 @@ impl Refusal {
     }
 }
 
+impl From<BadName> for crate::bucket::Failure<'_> {
+    fn from(why: BadName) -> Self {
+        Self::Refused(Refusal::new(why.name.as_str(), None, Why::Name(why)))
+    }
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} refused", self.object)?;
@@ -356,6 +372,7 @@ impl fmt::Display for Why {
             Why::Statement(why) => write!(f, "{why}"),
             Why::Wire(why) => write!(f, "{why}"),
             Why::Length { len, wanted } => write!(f, "it is {len} bytes, {wanted} named"),
+            Why::Allocation(error) => write!(f, "{error}"),
             Why::Malformed(what) => write!(f, "{what}"),
             Why::OutsideSegment => write!(f, "an index entry places a record outside its segment"),
             Why::StaleKeyList { serial, seen } => write!(f, "key list serial {serial} is older than serial {seen} already seen"),
@@ -410,7 +427,7 @@ const KEY_ENTRY: usize = 56;
 /// The most keys a list may name.
 pub const KEYS_MOST: usize = 1024;
 /// The most bytes a key list may be.
-pub const KEY_LIST_MOST: u64 = (KEYS_HEADER + KEYS_MOST * KEY_ENTRY + 96) as u64;
+pub const KEY_LIST_MOST: u64 = crate::wide(KEYS_HEADER + KEYS_MOST * KEY_ENTRY + 96);
 
 impl<'a> KeyList<'a> {
     /// Its bytes in `alloc`, signed by `anchor`.
@@ -422,7 +439,8 @@ impl<'a> KeyList<'a> {
         put_u64(&mut out, self.namespace.0);
         put_u64(&mut out, self.serial);
         put_u64(&mut out, self.issued);
-        put_u32(&mut out, self.keys.len() as u32);
+        // Bounded limits the count to KEYS_MOST. An overflow marker is invalid on decode.
+        put_u32(&mut out, u32::try_from(self.keys.len()).unwrap_or(u32::MAX));
         put_u32(&mut out, 0);
         put_u64(&mut out, 0);
         for key in &self.keys {
@@ -442,39 +460,66 @@ impl<'a> KeyList<'a> {
     /// `anchors` (counted in `ledger`); its keys in `alloc`.
     pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, anchors: &[PublicKey], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<KeyList<'a>, Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
-        if bytes.len() as u64 > KEY_LIST_MOST {
-            return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: KEY_LIST_MOST }));
+        let truncated = || refuse(Why::Malformed("truncated key list"));
+        crate::name::space(namespace).map_err(|why| refuse(Why::Name(why)))?;
+        let len = crate::wide(bytes.len());
+        if len > KEY_LIST_MOST {
+            return Err(refuse(Why::TooLarge { len, most: KEY_LIST_MOST }));
         }
-        if bytes.len() < KEYS_HEADER + 96 || bytes[0..4] != *b"BLRK" || u32_at(bytes, 4) != 1 {
+        if bytes.len() < KEYS_HEADER + 96 || !bytes.starts_with(b"BLRK") || u32_at(bytes, 4).ok_or_else(truncated)? != 1 {
             return Err(refuse(Why::Malformed("not a key list of format 1")));
         }
-        let count = u32_at(bytes, 32) as usize;
+        let count = crate::index(u32_at(bytes, 32).ok_or_else(truncated)?);
         if count > KEYS_MOST || bytes.len() != KEYS_HEADER + count * KEY_ENTRY + 96 {
-            return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: (KEYS_HEADER + count.min(KEYS_MOST) * KEY_ENTRY + 96) as u64 }));
+            return Err(refuse(Why::Length { len, wanted: crate::wide(KEYS_HEADER + count.min(KEYS_MOST) * KEY_ENTRY + 96) }));
         }
         let body_len = bytes.len() - 64;
-        let anchor = PublicKey(key_at(bytes, body_len - 32));
+        let anchor = PublicKey(key_at(bytes, body_len - 32).ok_or_else(truncated)?);
         if !anchors.contains(&anchor) {
             return Err(Refusal::new(object, Some(About::Signer(anchor)), Why::UnknownSigner));
         }
-        if let Err(why) = verify_sig(&anchor, KEYS_DOMAIN, &bytes[..body_len], &sig_at(bytes, body_len), ledger) {
+        let signed = bytes.get(..body_len).ok_or_else(truncated)?;
+        if let Err(why) = verify_sig(&anchor, KEYS_DOMAIN, signed, &sig_at(bytes, body_len).ok_or_else(truncated)?, ledger) {
             return Err(Refusal::new(object, Some(About::Signer(anchor)), Why::Signature(why)));
         }
-        let found = u64_at(bytes, 8);
+        let found = u64_at(bytes, 8).ok_or_else(truncated)?;
         if found != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found, wanted: namespace.0 }));
         }
-        let mut keys = Vec::with_capacity_in(count, alloc);
+        let padding = signed.get(36..KEYS_HEADER).ok_or_else(|| refuse(Why::Malformed("truncated key list header")))?;
+        if padding.iter().any(|byte| *byte != 0) {
+            return Err(refuse(Why::Malformed("nonzero key list padding")));
+        }
+        let mut unique = BTreeSet::new_in(alloc);
+        let mut keys = Vec::try_with_capacity_in(count, alloc).map_err(|error| refuse(Why::Allocation(error)))?;
         for i in 0..count {
             let at = KEYS_HEADER + i * KEY_ENTRY;
-            let revoked = match u32_at(bytes, at + 36) {
+            let key = PublicKey(key_at(bytes, at).ok_or_else(truncated)?);
+            if !unique.try_insert(key).map_err(|failure| refuse(Why::Allocation(failure.why)))? {
+                return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("duplicate builder key")));
+            }
+            let revoked = match u32_at(bytes, at + 36).ok_or_else(truncated)? {
                 0 => false,
                 1 => true,
                 _ => return Err(refuse(Why::Malformed("a key's revoked flag is neither 0 nor 1"))),
             };
-            keys.push(KeyEntry { key: PublicKey(key_at(bytes, at)), roles: Roles(u32_at(bytes, at + 32)), revoked, from: u64_at(bytes, at + 40), until: u64_at(bytes, at + 48) });
+            let roles = Roles(u32_at(bytes, at + 32).ok_or_else(truncated)?);
+            if roles.0 & !(Roles::BUILD.0 | Roles::ROOT.0) != 0 {
+                return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("unknown builder role bits")));
+            }
+            let from = u64_at(bytes, at + 40).ok_or_else(truncated)?;
+            let until = u64_at(bytes, at + 48).ok_or_else(truncated)?;
+            if from > until {
+                return Err(Refusal::new(object, Some(About::Signer(key)), Why::Malformed("inverted builder key validity window")));
+            }
+            keys.push(KeyEntry { key, roles, revoked, from, until });
         }
-        Ok(KeyList { namespace, serial: u64_at(bytes, 16), issued: u64_at(bytes, 24), keys: Bounded::new(keys).map_err(refuse)? })
+        Ok(KeyList {
+            namespace,
+            serial: u64_at(bytes, 16).ok_or_else(truncated)?,
+            issued: u64_at(bytes, 24).ok_or_else(truncated)?,
+            keys: Bounded::new(keys).map_err(refuse)?,
+        })
     }
 
     /// Whether `key` may sign an object needing `role` issued at `at`.
@@ -541,11 +586,10 @@ impl Bound<'_, '_> {
 
 impl Verifier for Bound<'_, '_> {
     /// In order: the namespace is the one bound; the toolchain the one this machine reads; the
-    /// segment and its length are `segment`'s; the signer is a builder of the namespace's key
+    /// segment, length and record count are `segment`'s; the public tier is top;
+    /// the signer is a builder of the namespace's key
     /// list (not revoked, with the build role) valid when the statement was issued; and the
-    /// signature holds over [`Statement::body`]. A revoked key or one without the build role is
-    /// [`Refused::Untrusted`] (the shared `Refused` has no finer variant), one outside its window
-    /// [`Refused::Expired`].
+    /// signature holds over [`Statement::body`].
     fn verify(&self, statement: &Statement, segment: &SegmentRef) -> Result<(), Refused> {
         if statement.namespace != self.namespace && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(Refused::Namespace { found: statement.namespace, wanted: self.namespace });
@@ -561,11 +605,25 @@ impl Verifier for Bound<'_, '_> {
             return Err(Refused::Length { found: statement.len, wanted: segment.segment_len() });
         }
         let signer = statement.signer;
+        if statement.records != segment.count() {
+            // The shared refusal has no separate variant for conflicting segment geometry.
+            return Err(Refused::Untrusted { signer });
+        }
+        if self.namespace == Namespace::PUBLIC && statement.tier != Tier::Top {
+            return Err(Refused::Role { signer });
+        }
         let Some(list) = self.trusted.list(self.namespace) else { return Err(Refused::Untrusted { signer }) };
         match list.entry_allows(&PublicKey(signer), Roles::BUILD, statement.issued) {
             Ok(()) => {}
             Err(Why::NotValid { .. }) => return Err(Refused::Expired { signer, issued: statement.issued }),
-            Err(_) => return Err(Refused::Untrusted { signer }),
+            Err(Why::Revoked) => return Err(Refused::Revoked { signer }),
+            Err(Why::Role { .. }) => return Err(Refused::Role { signer }),
+            Err(
+                Why::Allocation(_) | Why::UnknownSigner | Why::Signature(_) | Why::Namespace { .. } | Why::Toolchain | Why::Digest
+                | Why::TooLarge { .. } | Why::TooMany { .. } | Why::Segment(_) | Why::Statement(_) | Why::Wire(_)
+                | Why::Length { .. } | Why::Malformed(_) | Why::OutsideSegment | Why::StaleKeyList { .. }
+                | Why::NotDeterministic { .. } | Why::Private { .. } | Why::Tier | Why::Name(_),
+            ) => return Err(Refused::Untrusted { signer }),
         }
         // blaze-keyed's `Refused::Signature` has no field for blaze-ed25519's reason.
         if statement_holds(statement, self.ledger).is_err() {
@@ -575,36 +633,80 @@ impl Verifier for Bound<'_, '_> {
     }
 }
 
+/// One grant for every namespace. Keep teardown here so callers may still move
+/// the public toolchain out of `Trusted`.
+#[derive(Debug)]
+struct Anchors<'a> {
+    alloc: Alloc<'a>,
+    keys: BTreeMap<u64, cap::Vec<PublicKey>, Alloc<'a>>,
+}
+
+impl Anchors<'_> {
+    fn set(&mut self, namespace: u64, keys: &[PublicKey]) {
+        let slot = self.keys.entry(namespace).or_insert_with(cap::Vec::new);
+        with alloc = self.alloc {
+            replace_linear(slot, cap::Vec::from_slice(keys)).drop_with(self.alloc);
+        }
+    }
+}
+
+impl Clone for Anchors<'_> {
+    fn clone(&self) -> Self {
+        let mut copy = Self { alloc: self.alloc, keys: BTreeMap::new_in(self.alloc) };
+        for (&namespace, keys) in &self.keys {
+            copy.set(namespace, keys.as_slice());
+        }
+        copy
+    }
+}
+
+impl Drop for Anchors<'_> {
+    fn drop(&mut self) {
+        while let Some((_, keys)) = self.keys.pop_first() {
+            keys.drop_with(self.alloc);
+        }
+    }
+}
+
 /// What this machine trusts: per namespace, the anchors from settings, the highest key list
 /// serial seen, and the key list verified for this session; and the one toolchain it reads.
 /// Its tables are in the allocator it was made with.
 #[derive(Clone, Debug)]
 pub struct Trusted<'a> {
     pub toolchain: Toolchain,
-    alloc: Alloc<'a>,
-    anchors: BTreeMap<u64, Vec<PublicKey, Alloc<'a>>, Alloc<'a>>,
+    anchors: Anchors<'a>,
     seen: BTreeMap<u64, u64, Alloc<'a>>,
     lists: BTreeMap<u64, KeyList<'a>, Alloc<'a>>,
 }
 
 impl<'a> Trusted<'a> {
     pub fn new(toolchain: Toolchain, alloc: Alloc<'a>) -> Trusted<'a> {
-        Trusted { toolchain, alloc, anchors: BTreeMap::new_in(alloc), seen: BTreeMap::new_in(alloc), lists: BTreeMap::new_in(alloc) }
+        Trusted { toolchain, anchors: Anchors { alloc, keys: BTreeMap::new_in(alloc) }, seen: BTreeMap::new_in(alloc), lists: BTreeMap::new_in(alloc) }
     }
 
     /// Trusts `keys` as `namespace`'s anchors, in place of any before.
     pub fn anchor(&mut self, namespace: Namespace, keys: &[PublicKey]) {
-        self.anchors.insert(namespace.0, Vec::from_slice_in(keys, self.alloc));
+        if self.anchors(namespace) != keys {
+            self.lists.remove(&namespace.0);
+        }
+        self.anchors.set(namespace.0, keys);
     }
 
     pub fn anchors(&self, namespace: Namespace) -> &[PublicKey] {
-        self.anchors.get(&namespace.0).map_or(&[], |it| it.as_slice())
+        self.anchors.keys.get(&namespace.0).map_or(&[], |it| it.as_slice())
     }
 
     /// Records a serial already seen (persisted by the caller between processes).
-    pub fn saw(&mut self, namespace: Namespace, serial: u64) {
-        let seen = self.seen.entry(namespace.0).or_insert(0);
+    pub fn saw(&mut self, namespace: Namespace, serial: u64) -> Result<(), blaze_own::AllocFailure> {
+        let seen = match self.seen.entry(namespace.0) {
+            Entry::Vacant(slot) => slot.try_insert(serial).map_err(|failure| failure.why)?,
+            Entry::Occupied(slot) => slot.into_mut(),
+        };
         *seen = (*seen).max(serial);
+        if self.lists.get(&namespace.0).is_some_and(|list| list.serial < *seen) {
+            self.lists.remove(&namespace.0);
+        }
+        Ok(())
     }
 
     pub fn seen(&self, namespace: Namespace) -> u64 {
@@ -618,14 +720,38 @@ impl<'a> Trusted<'a> {
     /// Decodes and takes the key list in `bytes` for `namespace`, refusing one older than any
     /// seen; its signature counted in `ledger`.
     pub fn take_list(&mut self, object: &str, namespace: Namespace, bytes: &[u8], ledger: &Ledger<'_>) -> Result<&KeyList<'a>, Refusal> {
-        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.alloc, ledger)?;
+        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.anchors.alloc, ledger)?;
+        self.install_list(object, list)
+    }
+
+    /// A bucket key list is immutable and is addressed by its signed serial.
+    pub(crate) fn take_named_list(&mut self, object: &str, namespace: Namespace, serial: u64, bytes: &[u8], ledger: &Ledger<'_>) -> Result<&KeyList<'a>, Refusal> {
+        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.anchors.alloc, ledger)?;
+        if list.serial != serial {
+            return Err(Refusal::new(object, None, Why::Malformed("a key list under another serial")));
+        }
+        self.install_list(object, list)
+    }
+
+    fn install_list(&mut self, object: &str, list: KeyList<'a>) -> Result<&KeyList<'a>, Refusal> {
+        let namespace = list.namespace;
         let seen = self.seen(namespace);
         if list.serial < seen {
             return Err(Refusal::new(object, None, Why::StaleKeyList { serial: list.serial, seen }));
         }
-        self.saw(namespace, list.serial);
-        self.lists.insert(namespace.0, list);
-        Ok(self.lists.get(&namespace.0).expect("just put"))
+        if self.list(namespace).is_some_and(|old| old.serial == list.serial && old != &list) {
+            return Err(Refusal::new(object, None, Why::Malformed("conflicting key lists under one serial")));
+        }
+        let allocation = |error| Refusal::new(object, None, Why::Allocation(error));
+        self.saw(namespace, list.serial).map_err(allocation)?;
+        match self.lists.entry(namespace.0) {
+            Entry::Vacant(slot) => Ok(slot.try_insert(list).map_err(|failure| allocation(failure.why))?),
+            Entry::Occupied(slot) => {
+                let current = slot.into_mut();
+                *current = list;
+                Ok(current)
+            }
+        }
     }
 
     /// The verifier of `namespace`'s statements under what this holds now (its key list for

@@ -18,10 +18,11 @@
 
 use core::fmt;
 
-use crate::{DERIVE_KEY_MATERIAL, Engine, IV, KEYED_HASH, OUT_LEN, many, many_on, words_of};
+use crate::{DERIVE_KEY_MATERIAL, Engine, IV, KEYED_HASH, KeyWords, OUT_LEN, many, many_on, scrub, words_of};
 
-/// The BLAKE3 mode a batch hashes in, its key with it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The BLAKE3 mode a batch hashes in, its key with it. Debug output omits the
+/// key. The variant is public. Callers own any copies of the key.
+#[derive(Clone, Copy, Eq)]
 pub enum Mode {
     /// [`crate::hash`]: the plain mode.
     Hash,
@@ -32,15 +33,46 @@ pub enum Mode {
     DeriveKey([u8; OUT_LEN]),
 }
 
+impl PartialEq for Mode {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Mode::Hash, Mode::Hash) => true,
+            (Mode::Keyed(a), Mode::Keyed(b)) | (Mode::DeriveKey(a), Mode::DeriveKey(b)) => {
+                let mut diff = 0u8;
+                for (&left, &right) in a.iter().zip(b) {
+                    diff |= core::hint::black_box(left ^ right);
+                }
+                core::hint::black_box(diff) == 0
+            }
+            (Mode::Hash, Mode::Keyed(_) | Mode::DeriveKey(_))
+            | (Mode::Keyed(_), Mode::Hash | Mode::DeriveKey(_))
+            | (Mode::DeriveKey(_), Mode::Hash | Mode::Keyed(_)) => false,
+        }
+    }
+}
+
+impl fmt::Debug for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mode::Hash => "Hash",
+            Mode::Keyed(_) => "Keyed([redacted])",
+            Mode::DeriveKey(_) => "DeriveKey([redacted])",
+        })
+    }
+}
+
 impl Mode {
     /// The key words and the mode's flag a compression of this mode starts from (the BLAKE3
     /// paper, section 2.3 "Modes": the IV for the plain mode, the key's words otherwise).
-    pub(crate) fn key_and_flags(self) -> ([u32; 8], u32) {
-        match self {
-            Mode::Hash => (IV, 0),
-            Mode::Keyed(key) => (words_of(&key), KEYED_HASH),
-            Mode::DeriveKey(key) => (words_of(&key), DERIVE_KEY_MATERIAL),
-        }
+    pub(super) fn key_and_flags(&mut self) -> (KeyWords, u32) {
+        let (bytes, flags) = match self {
+            Mode::Hash => return (KeyWords(IV), 0),
+            Mode::Keyed(key) => (key, KEYED_HASH),
+            Mode::DeriveKey(key) => (key, DERIVE_KEY_MATERIAL),
+        };
+        let key = KeyWords(words_of(bytes));
+        scrub(bytes, 0);
+        (key, flags)
     }
 }
 
@@ -69,12 +101,12 @@ impl core::error::Error for CountMismatch {}
 /// order: exactly the bytes the one-at-a-time entry of `mode` gives each input, at any lengths
 /// (empty, a block, a chunk, many chunks, all different in one call). Refuses, writing nothing,
 /// when `out` is not one slot an input.
-pub fn many_checked(mode: Mode, inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) -> Result<(), CountMismatch> {
+pub fn many_checked(mut mode: Mode, inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) -> Result<(), CountMismatch> {
+    let (key, flags) = mode.key_and_flags();
     if inputs.len() != out.len() {
         return Err(CountMismatch { inputs: inputs.len(), digests: out.len() });
     }
-    let (key, flags) = mode.key_and_flags();
-    many(&key, flags, inputs, out);
+    many(&key.0, flags, inputs, out);
     Ok(())
 }
 
@@ -82,15 +114,15 @@ pub fn many_checked(mode: Mode, inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) -> 
 /// on its instructions, the same digests.
 pub fn many_checked_on(
     engine: Engine,
-    mode: Mode,
+    mut mode: Mode,
     inputs: &[&[u8]],
     out: &mut [[u8; OUT_LEN]],
 ) -> Result<(), CountMismatch> {
+    let (key, flags) = mode.key_and_flags();
     if inputs.len() != out.len() {
         return Err(CountMismatch { inputs: inputs.len(), digests: out.len() });
     }
-    let (key, flags) = mode.key_and_flags();
-    many_on(engine, &key, flags, inputs, out);
+    many_on(engine, &key.0, flags, inputs, out);
     Ok(())
 }
 
@@ -106,7 +138,7 @@ pub const MANY_DEFAULT: usize = 64;
 /// slot cannot be read before its digest is written (the borrow checker says so, not a
 /// comment).
 pub struct Many<'a, const N: usize = MANY_DEFAULT> {
-    key: [u32; 8],
+    key: KeyWords,
     flags: u32,
     /// The pushed inputs not yet hashed: `inputs[..len]`.
     inputs: [&'a [u8]; N],
@@ -117,7 +149,7 @@ pub struct Many<'a, const N: usize = MANY_DEFAULT> {
 
 impl<'a, const N: usize> Many<'a, N> {
     /// An empty batcher hashing in `mode`.
-    pub fn new(mode: Mode) -> Many<'a, N> {
+    pub fn new(mut mode: Mode) -> Many<'a, N> {
         const { assert!(N > 0, "a batch holds at least one input") };
         let (key, flags) = mode.key_and_flags();
         Many { key, flags, inputs: [&[]; N], slots: [const { None }; N], len: 0 }
@@ -125,11 +157,14 @@ impl<'a, const N: usize> Many<'a, N> {
 
     /// Adds `input`, its digest to go to `slot`; hashes the batch if this fills it.
     pub fn push(&mut self, input: &'a [u8], slot: &'a mut [u8; OUT_LEN]) {
-        self.inputs[self.len] = input;
-        self.slots[self.len] = Some(slot);
-        self.len += 1;
-        if self.len == N {
-            self.flush();
+        // Both arrays have N entries and flush resets len on the Nth push.
+        if let Some((source, dest)) = self.inputs.get_mut(self.len).zip(self.slots.get_mut(self.len)) {
+            *source = input;
+            *dest = Some(slot);
+            self.len += 1;
+            if self.len == N {
+                self.flush();
+            }
         }
     }
 
@@ -150,17 +185,19 @@ impl<'a, const N: usize> Many<'a, N> {
             return;
         }
         let mut digests = [[0u8; OUT_LEN]; N];
-        let (inputs, _) = self.inputs.split_at_mut(len);
-        let (batch, _) = digests.split_at_mut(len);
-        many(&self.key, self.flags, inputs, batch);
-        for (slot, digest) in self.slots.iter_mut().zip(batch.iter()) {
-            let Some(dest) = slot.take() else {
-                panic!("missing BLAKE3 output slot for a pushed input");
-            };
-            *dest = *digest;
+        if let Some((inputs, batch)) = self.inputs.get_mut(..len).zip(digests.get_mut(..len)) {
+            many(&self.key.0, self.flags, inputs, batch);
+            for (slot, digest) in self.slots.iter_mut().zip(batch.iter()) {
+                if let Some(dest) = slot.take() {
+                    *dest = *digest;
+                }
+            }
+            if self.flags != 0 {
+                scrub(batch, [0; OUT_LEN]);
+            }
+            inputs.fill(&[]);
+            self.len = 0;
         }
-        inputs.fill(&[]);
-        self.len = 0;
     }
 }
 

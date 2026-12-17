@@ -2,7 +2,7 @@ use blaze_typeck::borrow_air::FieldRegion::{Arg, Bound, Lifetime, Static};
 use blaze_id::ContentId;
 
 use super::super::head_tests::{a, world_of};
-use super::{FreezeError, FrozenError, FrozenHead, file_frozen, freeze};
+use super::{FreezeFailure, FrozenError, FrozenHead, file_frozen, freeze};
 use crate::front2::heads::{CoherenceMarks, Store, Want};
 use crate::front2::keys::{Keys, checker_of};
 use crate::front2::receiver::Pointers;
@@ -29,16 +29,16 @@ fn wrapper(text: &'static str) -> (ContentId, CoherenceMarks) {
             key = Some(k);
         }
     });
-    let lib = key.expect("fixture Wrapper");
-    let built = freeze(names, sized, Pointers::NOT_LOOKED_UP, Want::Adt(lib), frame, a(), a()).expect("freeze Wrapper");
-    let frozen = FrozenHead::read(&built.bytes).expect("read frozen Wrapper");
+    let lib = crate::must_some(key, "fixture Wrapper");
+    let built = crate::must_ok(freeze(names, sized, Pointers::NOT_LOOKED_UP, Want::Adt(lib), frame, a(), a()), "freeze Wrapper");
+    let frozen = crate::must_ok(FrozenHead::read(&built.bytes), "read frozen Wrapper");
     let store = Store::new(sized, frame, a());
     let keys = Keys::new_in(a());
     let wrong = Want::Fn(lib);
-    let error = file_frozen(names, wrong, frozen, &store, &keys, a()).expect_err("a body can only import the requested cell");
-    assert!(matches!(error, FreezeError::Read { want, error: FrozenError::WrongCell { found } } if want == wrong && found == Want::Adt(lib)));
-    file_frozen(names, Want::Adt(lib), frozen, &store, &keys, a()).expect("import the completed Wrapper record");
-    let row = store.adts.get(&checker_of(lib)).expect("imported Wrapper");
+    let error = crate::must_err(file_frozen(names, wrong, frozen, &store, &keys, a()), "a body can only import the requested cell");
+    assert!(matches!(error.failure(), Some(FreezeFailure::Read { want, error: FrozenError::WrongCell { found } }) if *want == wrong && *found == Want::Adt(lib)));
+    crate::must_ok(file_frozen(names, Want::Adt(lib), frozen, &store, &keys, a()), "import the completed Wrapper record");
+    let row = crate::must_some(store.adts.get(&checker_of(lib)), "imported Wrapper");
     assert_eq!(row.lifetimes, 2);
     assert_eq!(row.field_regions.at[..], [(0, 2), (2, 1), (3, 1), (4, 0), (4, 2)]);
     assert_eq!(row.field_regions.list[..], [Lifetime(1), Arg(0), Lifetime(0), Static, Bound(0), Bound(0)]);

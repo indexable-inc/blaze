@@ -34,15 +34,10 @@ pub fn read_bytes(bytes: &[u8], a: H) -> Result<Value, blaze_json::Error> {
 }
 
 /// `v` as indented JSON, two spaces a level, keys sorted (serde_json's `to_vec_pretty` of its sorted map): a config
-/// file another tool reads.
-///
-/// # Panics
-/// As [`line`].
+/// file another tool reads. Non-JSON values are described as in [`line`].
 #[must_use]
 pub fn pretty(v: &Value, a: H) -> String {
-    let text = blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, a)
-        .expect("a value read from JSON or built of text, integers and booleans has nothing JSON cannot say");
-    text.as_str().to_owned()
+    render(v, blaze_json::WriteOptions::PRETTY, a)
 }
 
 /// `s` as a JSON string, quoted and escaped (serde_json's `to_string` of a `&str`; also a TOML basic string).
@@ -51,16 +46,36 @@ pub fn quoted(s: &str, a: H) -> String {
     line(&Value::Text(crate::proto::text(s, a)), a)
 }
 
+/// `v` as one line of compact JSON, keys sorted: returns an error rather than
+/// synthesizing a diagnostic string when `v` contains non-JSON data (bytes or a
+/// nonfinite float), so persistence paths never overwrite structured records
+/// with error prose.
+///
+/// # Errors
+/// `v` cannot be serialized as JSON.
+pub fn try_line(v: &Value, a: H) -> Result<String, blaze_json::WriteError<H>> {
+    blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, a)
+        .map(|text| text.as_str().to_owned())
+}
+
 /// `v` as one line of compact JSON, keys sorted: a line to an agent, or a value shown in words.
 ///
-/// # Panics
-/// `v` holds bytes or a float that is not finite, which JSON cannot say: never for a value read from JSON text or built
-/// of text, integers, booleans and such values.
+/// If a wire value cannot be represented in JSON (bytes or a nonfinite float),
+/// return a quoted diagnostic, or `null` if the diagnostic itself cannot be encoded.
 #[must_use]
 pub fn line(v: &Value, a: H) -> String {
-    let text = blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, a)
-        .expect("a value read from JSON or built of text, integers and booleans has nothing JSON cannot say");
-    text.as_str().to_owned()
+    render(v, blaze_json::WriteOptions::COMPACT, a)
+}
+
+fn render(v: &Value, options: blaze_json::WriteOptions, a: H) -> String {
+    match blaze_json::to_string_in(v, options, a) {
+        Ok(text) => text.as_str().to_owned(),
+        Err(e) => {
+            let message = Value::Text(crate::proto::text(&format!("cannot render as JSON: {e}"), a));
+            blaze_json::to_string_in(&message, blaze_json::WriteOptions::COMPACT, a)
+                .map_or_else(|_| "null".to_owned(), |text| text.as_str().to_owned())
+        }
+    }
 }
 
 /// An empty map, in `a` (serde_json's `json!({})`).
@@ -189,7 +204,7 @@ impl<'v> J<'v> {
     /// Nothing, or a JSON null (serde_json's `v["k"].is_null()` of a missing key is true).
     #[must_use]
     pub fn is_null(self) -> bool {
-        self.0.is_none_or(Value::is_null)
+        self.0.map_or(true, Value::is_null)
     }
 
     /// Whether this is the text `s` (serde_json's `v["k"] == "s"`).
@@ -216,8 +231,8 @@ mod tests {
     /// Reading loosely is serde_json's indexing: nothing past a missing key or a list's end, a later duplicate wins, an
     /// integer reads as the float it is, and a line comes back compact with its keys sorted.
     #[test]
-    fn reads_as_serde_json_indexed() {
-        let v = read(r#"{"b":{"n":42,"l":[1,"x"]},"a":true,"b2":1,"b2":2}"#, h()).unwrap();
+    fn reads_as_serde_json_indexed() -> Result<(), blaze_json::Error> {
+        let v = read(r#"{"b":{"n":42,"l":[1,"x"]},"a":true,"b2":1,"b2":2}"#, h())?;
         let j = J::of(&v);
         assert_eq!(j.k("b").k("n").u64(), Some(42));
         assert_eq!(j.k("b").k("n").f64(), Some(42.0));
@@ -230,5 +245,6 @@ mod tests {
         assert!(j.k("nope").list().is_empty());
         assert_eq!(line(&v, h()), r#"{"a":true,"b":{"l":[1,"x"],"n":42},"b2":2}"#);
         assert!(read("not json", h()).is_err());
+        Ok(())
     }
 }

@@ -31,17 +31,20 @@ use core::alloc::Allocator;
 
 use blaze_core::planted::{NoPlant, Planted};
 use blaze_deflate::Crc32;
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec};
 
 use super::io::{BlockIo, PAGE_BYTES, PageBuf, StoragePlant, core_error};
 use super::slab::{AppendSlab, SlabOffset};
-use super::{BlockError, BlockKind, BlockOp, Blocks, Lba, Range};
+use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Lba, Range};
+use crate::mem::scratch_oom;
+use crate::int::{Cast, Int, idx};
 
 /// Magic tag of a framed ring-WAL record.
 pub const WAL_MAGIC: [u8; 4] = *b"BZWR";
 
 /// Fixed 8-byte-aligned header length of every WAL record (`24` bytes).
 pub const WAL_RECORD_HEADER_LEN: usize = 24;
+const HEADER_BYTES: u64 = Cast::<usize, u64>::widen(WAL_RECORD_HEADER_LEN);
 
 /// Default WAL region start LBA (immediately after the two 4 KiB superblock slots).
 pub const DEFAULT_WAL_BASE_LBA: Lba = Lba(2);
@@ -51,7 +54,7 @@ pub const DEFAULT_WAL_BLOCKS: Blocks = Blocks(4096);
 
 #[inline]
 const fn align8(n: u64) -> Option<u64> {
-    n.checked_next_multiple_of(8)
+    blaze_mem::align::checked_align_up_u64(n, 8)
 }
 
 #[inline]
@@ -81,7 +84,7 @@ impl WalConfig {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub const fn ring_bytes(self) -> Option<u64> {
-        self.wal_blocks.0.checked_mul(PAGE_BYTES as u64)
+        self.wal_blocks.0.checked_mul(BlockSize::PAGE.bytes())
     }
 
     fn validate(self, op: BlockOp) -> Result<u64, BlockError> {
@@ -166,13 +169,6 @@ impl WalWatermark {
     }
 }
 
-/// One decoded WAL record yielded during replay.
-pub struct WalRecord<A: Allocator> {
-    pub seq: u64,
-    pub logical_offset: u64,
-    pub payload: Vec<u8, A>,
-}
-
 /// Summary of one compacted record moved from WAL to [`AppendSlab`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CompactedEntry {
@@ -221,14 +217,17 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         mut on_record: impl FnMut(u64, &[u8]),
     ) -> Result<Self, BlockError> {
         let ring_bytes = config.validate(BlockOp::Open)?;
-        if watermark.head_seq == 0 || !watermark.head_offset.is_multiple_of(8) {
+        if watermark.head_seq == 0 || watermark.head_offset % 8 != 0 {
             return Err(core_error(
                 BlockOp::Open,
                 None,
                 BlockKind::InvalidArg { what: "WAL watermark head_seq must be >= 1 and head_offset 8-byte aligned" },
             ));
         }
-        if watermark.valid_bytes > ring_bytes || !watermark.valid_bytes.is_multiple_of(8) {
+        if watermark.valid_bytes > ring_bytes
+            || watermark.valid_bytes % 8 != 0
+            || watermark.head_offset.checked_add(watermark.valid_bytes).is_none()
+        {
             return Err(core_error(
                 BlockOp::Open,
                 None,
@@ -249,7 +248,9 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             plant,
         };
 
-        let mut scratch = Vec::<u8, A>::new_in(alloc);
+        let erased = Erased::new(alloc);
+        let handle = erased.handle();
+        let mut scratch = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(handle));
         let mut cursor = watermark.head_offset;
         let mut expected_seq = watermark.head_seq;
         let mut page_cache = PageBuf::zeroed();
@@ -260,9 +261,12 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         // `WAL_RECORD_HEADER_LEN` (24 bytes), so loop executes at most `ring_bytes / 24` times.
         loop {
             let consumed = cursor.saturating_sub(watermark.head_offset);
-            if consumed.saturating_add(WAL_RECORD_HEADER_LEN as u64) > ring_bytes {
+            if consumed.saturating_add(HEADER_BYTES) > ring_bytes {
                 break;
             }
+            let Some(payload_start) = cursor.checked_add(HEADER_BYTES) else {
+                break;
+            };
 
             let mut hdr = [0u8; WAL_RECORD_HEADER_LEN];
             wal.read_ring_bytes_cached(io, cursor, &mut hdr, &mut page_cache, &mut cached_ring_page)?;
@@ -292,7 +296,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
                 saw_torn_tail = true;
                 break;
             };
-            let Some(total_len) = (WAL_RECORD_HEADER_LEN as u64).checked_add(aligned_payload) else {
+            let Some(total_len) = HEADER_BYTES.checked_add(aligned_payload) else {
                 saw_torn_tail = true;
                 break;
             };
@@ -301,17 +305,19 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
                 break;
             }
 
-            let payload_len = len as usize;
-            scratch.clear();
-            scratch
-                .try_reserve(payload_len)
-                .map_err(|_| core_error(BlockOp::Read, None, BlockKind::InvalidArg { what: "WAL replay alloc failed" }))?;
-            scratch.resize(payload_len, 0);
+            let next_cursor = cursor.checked_add(total_len).ok_or_else(|| {
+                core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "WAL replay offset overflow" })
+            })?;
+            let payload_len = idx(len);
+            let resized = with alloc = handle { scratch.try_resize(payload_len, 0) };
+            resized.map_err(|error| {
+                core_error(BlockOp::Read, None, BlockKind::Stopped(scratch_oom(error, "WAL replay")))
+            })?;
 
             if payload_len > 0 {
                 wal.read_ring_bytes_cached(
                     io,
-                    cursor + WAL_RECORD_HEADER_LEN as u64,
+                    payload_start,
                     scratch.as_mut_slice(),
                     &mut page_cache,
                     &mut cached_ring_page,
@@ -330,9 +336,11 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
                 }
             }
 
+            expected_seq = seq.checked_add(1).ok_or_else(|| {
+                core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "WAL replay sequence overflow" })
+            })?;
             on_record(seq, scratch.as_slice());
-            cursor = cursor.saturating_add(total_len);
-            expected_seq = expected_seq.saturating_add(1);
+            cursor = next_cursor;
         }
 
         wal.write_offset = cursor;
@@ -410,10 +418,12 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         let Some(aligned_payload) = align8(u64::from(payload_len_u32)) else {
             return Err(core_error(BlockOp::Write, None, BlockKind::WalFull));
         };
-        let Some(total_len) = (WAL_RECORD_HEADER_LEN as u64).checked_add(aligned_payload) else {
+        let Some(total_len) = HEADER_BYTES.checked_add(aligned_payload) else {
             return Err(core_error(BlockOp::Write, None, BlockKind::WalFull));
         };
-        if self.used_bytes().saturating_add(total_len) > self.ring_bytes {
+        if self.used_bytes().saturating_add(total_len) > self.ring_bytes
+            || self.write_offset.checked_add(total_len).is_none()
+        {
             return Err(core_error(
                 BlockOp::Write,
                 Some(Range { at: self.config.base_lba, len: self.config.wal_blocks }),
@@ -422,6 +432,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         }
 
         let seq = self.next_seq;
+        let next_seq = seq.checked_add(1).ok_or_else(|| core_error(BlockOp::Write, None, BlockKind::WalFull))?;
         let mut hdr_prefix = [0u8; 20];
         hdr_prefix[0..4].copy_from_slice(&WAL_MAGIC);
         hdr_prefix[4..8].copy_from_slice(&0u32.to_le_bytes());
@@ -433,7 +444,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         hdr[0..20].copy_from_slice(&hdr_prefix);
         hdr[20..24].copy_from_slice(&crc.to_le_bytes());
 
-        let pad_len = (aligned_payload - u64::from(payload_len_u32)) as usize;
+        let pad_len = (aligned_payload - u64::from(payload_len_u32)).truncate_to::<usize>();
         let pad = [0u8; 8];
 
         let mut cursor = self.write_offset;
@@ -445,13 +456,13 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             self.write_stream_chunk(io, &mut cursor, &pad[..pad_len])?;
         }
         // Flush the active partial tail page so it reaches the block device's write path.
-        if !cursor.is_multiple_of(PAGE_BYTES as u64) && self.tail_loaded {
+        if cursor % BlockSize::PAGE.bytes() != 0 && self.tail_loaded {
             let lba = Lba(self.config.base_lba.0 + self.tail_ring_page);
             io.write_blocks(lba, self.tail_page.as_aligned())?;
         }
 
         self.write_offset = cursor;
-        self.next_seq = seq.saturating_add(1);
+        self.next_seq = next_seq;
         Ok(seq)
     }
 
@@ -461,14 +472,13 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
     /// **Crash safety:** Does NOT mutate `self.head_seq`/`self.head_offset` yet! The caller must
     /// flush the slab (`slab.flush_tail(io)`), commit the superblock flip containing
     /// `next_watermark`, and only THEN call [`RingWal::commit_compaction(next_watermark)`].
-    pub fn compact_to_slab<B: BlockIo, SP: Planted<StoragePlant>, A: Allocator + Copy>(
+    pub fn compact_to_slab<B: BlockIo, SP: Planted<StoragePlant>>(
         &self,
         io: &mut B,
         slab: &mut AppendSlab<SP>,
-        alloc: A,
-    ) -> Result<(Vec<CompactedEntry, A>, WalWatermark), BlockError> {
-        let mut entries = Vec::<CompactedEntry, A>::new_in(alloc);
-        let mut scratch = Vec::<u8, A>::new_in(alloc);
+    ) -> Result<(Vec<CompactedEntry>, WalWatermark), BlockError> using alloc: Alloc<'_> {
+        let mut entries = LinearGuard::new(Vec::<CompactedEntry>::new(), move |v| v.drop_with(alloc));
+        let mut scratch = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let mut page_cache = PageBuf::zeroed();
         let mut cached_ring_page: Option<u64> = None;
 
@@ -476,6 +486,10 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
         let mut expected_seq = self.head_seq;
 
         while cursor < self.write_offset {
+            let remaining = self.write_offset - cursor;
+            let Some(payload_start) = cursor.checked_add(HEADER_BYTES).filter(|&end| end <= self.write_offset) else {
+                return Err(core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "truncated WAL header" }));
+            };
             let mut hdr = [0u8; WAL_RECORD_HEADER_LEN];
             self.read_ring_bytes_cached(io, cursor, &mut hdr, &mut page_cache, &mut cached_ring_page)?;
 
@@ -490,18 +504,22 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             let Some(aligned_payload) = align8(u64::from(len)) else {
                 return Err(core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "WAL compaction len overflow" }));
             };
-            let total_len = (WAL_RECORD_HEADER_LEN as u64).saturating_add(aligned_payload);
+            let total_len = HEADER_BYTES.saturating_add(aligned_payload);
 
-            let payload_len = len as usize;
-            scratch.clear();
-            scratch
-                .try_reserve(payload_len)
-                .map_err(|_| core_error(BlockOp::Read, None, BlockKind::InvalidArg { what: "WAL compaction alloc failed" }))?;
-            scratch.resize(payload_len, 0);
+            if total_len > remaining {
+                return Err(core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "truncated WAL record" }));
+            }
+            expected_seq = seq.checked_add(1).ok_or_else(|| {
+                core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "WAL compaction sequence overflow" })
+            })?;
+            let payload_len = idx(len);
+            scratch.try_resize(payload_len, 0).map_err(|error| {
+                core_error(BlockOp::Read, None, BlockKind::Stopped(scratch_oom(error, "WAL compaction")))
+            })?;
             if payload_len > 0 {
                 self.read_ring_bytes_cached(
                     io,
-                    cursor + WAL_RECORD_HEADER_LEN as u64,
+                    payload_start,
                     scratch.as_mut_slice(),
                     &mut page_cache,
                     &mut cached_ring_page,
@@ -509,12 +527,11 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             }
 
             let slab_offset = slab.append(io, scratch.as_slice())?;
-            entries
-                .try_push(CompactedEntry { seq, slab_offset, len })
-                .map_err(|_| core_error(BlockOp::Write, None, BlockKind::InvalidArg { what: "WAL compaction vec alloc failed" }))?;
+            entries.try_push(CompactedEntry { seq, slab_offset, len }).map_err(|refused| {
+                core_error(BlockOp::Write, None, BlockKind::Stopped(scratch_oom(refused.why, "WAL entries")))
+            })?;
 
-            cursor = cursor.saturating_add(total_len);
-            expected_seq = expected_seq.saturating_add(1);
+            cursor += total_len;
         }
 
         let next_watermark = WalWatermark {
@@ -522,7 +539,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             head_offset: self.write_offset,
             valid_bytes: 0,
         };
-        Ok((entries, next_watermark))
+        Ok((LinearGuard::dismiss(entries), next_watermark))
     }
 
     /// Advances the in-memory WAL head watermark AFTER a durable superblock flip has committed
@@ -541,8 +558,8 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
     }
 
     fn load_tail_page_clean<B: BlockIo>(&mut self, io: &mut B, scrub_torn_tail: bool) -> Result<(), BlockError> {
-        let in_page = (self.write_offset % PAGE_BYTES as u64) as usize;
-        let ring_page = (self.write_offset % self.ring_bytes) / PAGE_BYTES as u64;
+        let in_page = (self.write_offset % BlockSize::PAGE.bytes()).truncate_to::<usize>();
+        let ring_page = (self.write_offset % self.ring_bytes) / BlockSize::PAGE.bytes();
         self.tail_ring_page = ring_page;
         if in_page == 0 {
             self.tail_page.clear();
@@ -576,8 +593,8 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
     ) -> Result<(), BlockError> {
         while !data.is_empty() {
             let phys = *cursor % self.ring_bytes;
-            let ring_page = phys / PAGE_BYTES as u64;
-            let in_page = (phys % PAGE_BYTES as u64) as usize;
+            let ring_page = phys / BlockSize::PAGE.bytes();
+            let in_page = (phys % BlockSize::PAGE.bytes()).truncate_to::<usize>();
 
             if !self.tail_loaded || self.tail_ring_page != ring_page {
                 self.tail_page.clear();
@@ -589,7 +606,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             let take = data.len().min(space);
             self.tail_page.as_mut_slice()[in_page..in_page + take].copy_from_slice(&data[..take]);
             data = &data[take..];
-            *cursor = cursor.saturating_add(take as u64);
+            *cursor = cursor.saturating_add(take.widen_to::<u64>());
 
             if in_page + take == PAGE_BYTES {
                 let lba = Lba(self.config.base_lba.0 + ring_page);
@@ -611,8 +628,8 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
     ) -> Result<(), BlockError> {
         while !dst.is_empty() {
             let phys = logical_off % self.ring_bytes;
-            let ring_page = phys / PAGE_BYTES as u64;
-            let in_page = (phys % PAGE_BYTES as u64) as usize;
+            let ring_page = phys / BlockSize::PAGE.bytes();
+            let in_page = (phys % BlockSize::PAGE.bytes()).truncate_to::<usize>();
 
             if *cached_ring_page != Some(ring_page) {
                 let lba = Lba(self.config.base_lba.0 + ring_page);
@@ -624,7 +641,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             let take = dst.len().min(avail);
             dst[..take].copy_from_slice(&page_cache.as_slice()[in_page..in_page + take]);
             dst = &mut dst[take..];
-            logical_off = logical_off.saturating_add(take as u64);
+            logical_off = logical_off.saturating_add(take.widen_to::<u64>());
         }
         Ok(())
     }

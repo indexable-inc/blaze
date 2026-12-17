@@ -7,6 +7,7 @@
 //! `shasum -a 512` on the same inputs.
 
 use blaze_ed25519::sha512::{self, IV, IV_384, K, Sha384, Sha512};
+use blaze_int::Cast;
 use blaze_sim::Config;
 
 fn hex(text: &str) -> Vec<u8> {
@@ -60,18 +61,18 @@ fn a_million_a() {
     assert_eq!(hasher.finalize().to_vec(), hex(MILLION_A));
 }
 
-/// `floor(x^(1/n))` for x below 2^256, n of 2 or 3, by bisection on exact integers.
-fn integer_root(x: &Big, n: u32) -> u128 {
+/// Low 64 bits of `floor(x^(1/n))` for the scaled primes, by exact integer bisection.
+fn root_word(x: &Big, n: u32) -> u64 {
     let (mut lo, mut hi) = (0u128, 1u128 << 70);
     while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
+        let mid = hi - (hi - lo) / 2;
         let mut power = Big::from(1);
         for _ in 0..n {
             power = power.mul(mid);
         }
         if power.le(x) { lo = mid } else { hi = mid - 1 }
     }
-    lo
+    Cast::<u128, u64>::truncate(lo)
 }
 
 /// A 256-bit unsigned integer, little-endian limbs: just enough for the roots above.
@@ -80,12 +81,12 @@ struct Big([u64; 4]);
 
 impl Big {
     fn from(x: u128) -> Big {
-        Big([x as u64, (x >> 64) as u64, 0, 0])
+        Big([Cast::<u128, u64>::truncate(x), Cast::<u128, u64>::truncate(x >> 64), 0, 0])
     }
 
-    fn shifted(x: u64, by: u32) -> Big {
+    fn shifted(x: u64, by: usize) -> Big {
         let mut out = [0u64; 4];
-        let (limb, bit) = ((by / 64) as usize, by % 64);
+        let (limb, bit) = (by / 64, by % 64);
         out[limb] = x << bit;
         if bit > 0 && limb + 1 < 4 {
             out[limb + 1] = x >> (64 - bit);
@@ -95,21 +96,21 @@ impl Big {
 
     /// `self * m`; panics past 256 bits.
     fn mul(self, m: u128) -> Big {
-        let m = [m as u64, (m >> 64) as u64];
+        let Big([lo, hi, _, _]) = Big::from(m);
         let mut out = [0u128; 6];
         for (i, &a) in self.0.iter().enumerate() {
-            for (j, &b) in m.iter().enumerate() {
-                let product = a as u128 * b as u128;
-                out[i + j] += product & u64::MAX as u128;
+            for (j, &b) in [lo, hi].iter().enumerate() {
+                let product = u128::from(a) * u128::from(b);
+                out[i + j] += product & u128::from(u64::MAX);
                 out[i + j + 1] += product >> 64;
             }
         }
         for i in 0..5 {
             out[i + 1] += out[i] >> 64;
-            out[i] &= u64::MAX as u128;
+            out[i] &= u128::from(u64::MAX);
         }
         assert!(out[4] == 0 && out[5] == 0, "past 256 bits");
-        Big([out[0] as u64, out[1] as u64, out[2] as u64, out[3] as u64])
+        Big(core::array::from_fn(|i| Cast::<u128, u64>::truncate(out[i])))
     }
 
     fn le(&self, other: &Big) -> bool {
@@ -141,13 +142,13 @@ fn first_primes(n: usize) -> Vec<u64> {
 fn the_constants_are_the_standards_roots() {
     let primes = first_primes(80);
     for (i, &p) in primes.iter().enumerate() {
-        assert_eq!(integer_root(&Big::shifted(p, 192), 3) as u64, K[i], "K[{i}], the cube root of {p}");
+        assert_eq!(root_word(&Big::shifted(p, 192), 3), K[i], "K[{i}], the cube root of {p}");
     }
     for (i, &p) in primes[..8].iter().enumerate() {
-        assert_eq!(integer_root(&Big::shifted(p, 128), 2) as u64, IV[i], "IV[{i}], the square root of {p}");
+        assert_eq!(root_word(&Big::shifted(p, 128), 2), IV[i], "IV[{i}], the square root of {p}");
     }
     for (i, &p) in primes[8..16].iter().enumerate() {
-        assert_eq!(integer_root(&Big::shifted(p, 128), 2) as u64, IV_384[i], "IV_384[{i}], the square root of {p}");
+        assert_eq!(root_word(&Big::shifted(p, 128), 2), IV_384[i], "IV_384[{i}], the square root of {p}");
     }
 }
 
@@ -159,7 +160,7 @@ fn slow_sha512(message: &[u8], (k, iv): &(Vec<u64>, Vec<u64>)) -> [u8; 64] {
     while padded.len() % 128 != 112 {
         padded.push(0);
     }
-    padded.extend_from_slice(&((message.len() as u128) * 8).to_be_bytes());
+    padded.extend_from_slice(&(Cast::<usize, u128>::widen(message.len()) * 8).to_be_bytes());
     for block in padded.chunks(128) {
         let mut w = [0u64; 80];
         for t in 0..16 {
@@ -199,8 +200,8 @@ fn equals_the_slow_one_at_every_length() {
     let lengths: Vec<usize> = if cfg!(miri) { vec![0, 111, 112, 128, 239, 240, 256] } else { (0..=300).collect() };
     let primes = first_primes(80);
     let constants = (
-        primes.iter().map(|&p| integer_root(&Big::shifted(p, 192), 3) as u64).collect::<Vec<u64>>(),
-        primes[..8].iter().map(|&p| integer_root(&Big::shifted(p, 128), 2) as u64).collect::<Vec<u64>>(),
+        primes.iter().map(|&p| root_word(&Big::shifted(p, 192), 3)).collect::<Vec<u64>>(),
+        primes[..8].iter().map(|&p| root_word(&Big::shifted(p, 128), 2)).collect::<Vec<u64>>(),
     );
     blaze_sim::check(Config::cases(if cfg!(miri) { 2 } else { 4 }), |tape| {
         for &len in &lengths {

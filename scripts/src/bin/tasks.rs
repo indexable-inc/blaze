@@ -12,6 +12,7 @@
 //!     blaze run -q -p scripts --bin tasks -- '{"command": "stage", "id": "my-task", "branch": "feat/x", "commit": "abc1234567"}'
 //!     blaze run -q -p scripts --bin tasks -- '{"command": "done", "id": "my-task", "pr": 3055}'
 //!     blaze run -q -p scripts --bin tasks -- '{"command": "status"}'
+//!     blaze run -q -p scripts --bin tasks -- converge --resume --sync-tasks --format tab
 //!     blaze run -q -p scripts --bin tasks -- selftest
 //!
 //! Optional remote coordinator mode: pass `"endpoint": "https://tasks.ix.dev"` in the JSON
@@ -24,14 +25,13 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs::OpenOptions,
     io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{Alloc, cap};
+use blaze_own::{Alloc, DropWith, cap};
 use blaze_script::{
     Value, exit,
     input::{self, Fields, Input, InputError},
@@ -39,6 +39,14 @@ use blaze_script::{
     run_within,
 };
 use blaze_text::{PutDisplay as _, Writes as _, frame_text_in};
+
+// Use the same manifest resolution, checker, checkpoint and report schema as
+// changed. The task-file transaction is local.
+#[path = "changed.rs"]
+pub mod changed;
+use changed::{atomic, converge::{Options, execute}};
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
 const SCRIPT: &str = "tasks";
 const REMOTE_TIMEOUT_SECS: u64 = 20;
@@ -53,16 +61,26 @@ const DOC: &str = r#"scripts/src/bin/tasks.rs: pure-Blaze Kahn DAG task-queue CL
     blaze run -q -p scripts --bin tasks -- '{"command": "stage", "id": "x", "branch": "feat/x", "commit": "abc1234"}'
     blaze run -q -p scripts --bin tasks -- '{"command": "done", "id": "x", "pr": 3055}'
     blaze run -q -p scripts --bin tasks -- '{"command": "status"}'
+    blaze run -q -p scripts --bin tasks -- '{"command":"converge","plan_only":true,"format":"tab"}'
+    tasks converge [--resume] [--plan-only] [--root DIR] [--queue PATH] [--checkpoint PATH]
+                   [--format json|tab|text] [--tab-out PATH] [--max-parallel N] [--layer N]
+                   [--blaze-bin PATH] [--sync-tasks] [--file PATH]
     blaze run -q -p scripts --bin tasks -- selftest
+
+Converge runs locally. JSON accepts root, queue, checkpoint, format, tab_out, max_parallel,
+max_layer (inclusive), blaze_bin, resume, plan_only, sync_tasks and file. A halted run exits
+with code 1 after publishing the queue. Sync updates an existing task file only. It reserves
+converge-l<layer>-... IDs, retires obsolete pending tasks in checked layers and leaves active
+workers alone. A failure that returns after completion gets a new generation (-g2, -g3, ...).
 
 The input is one strict JSON object (unknown fields refused, Rule 42):
 
-    command              check | ready | pop | add | stage | done | status
+    command              check | ready | pop | add | stage | done | status | converge
     root                 checkout root (default ".")
     file                 explicit path to tasks.json (default "<root>/agents/tasks.json")
     endpoint             optional remote coordinator URL (e.g. "https://tasks.ix.dev";
                          overrides BLAZE_TASKS_URL env var read once in main)
-    format               "json" (default) | "text"
+    format               "json" (default) | "text" | "tab" (converge only)
     include_staged_deps  bool (ready, pop; default false)
     max                  non-negative integer or null (pop)
     id                   unique kebab-case task id (add, stage, done)
@@ -94,7 +112,7 @@ mod dag {
     #![blaze::sans_io]
 
     use blaze_own::{
-        Alloc, DropWith, replace_linear, take_option,
+        Alloc, DropWith, LinearGuard, replace_linear, take_option,
         cap::{FlatMap, FlatSet, String, Vec, VecDeque},
     };
     use blaze_script::{
@@ -104,6 +122,8 @@ mod dag {
     use blaze_text::{Put as TextPut, PutDisplay as _, Show, Writes as _, frame_text_in};
 
     use super::OutputFormat;
+    use super::changed::converge::norm_path_slice;
+    pub(super) use super::changed::converge::paths_conflict;
 
     pub(super) const VALID_STATUS_NAMES: [&str; 5] = [
         "pending",
@@ -192,16 +212,6 @@ mod dag {
                 _ => None,
             }
         }
-
-        const fn index(self) -> usize {
-            match self {
-                Status::Pending => 0,
-                Status::InProgress => 1,
-                Status::Staged => 2,
-                Status::Done => 3,
-                Status::Blocked => 4,
-            }
-        }
     }
 
     /// Typed refusal naming the exact schema or DAG invariant violated.
@@ -237,12 +247,24 @@ mod dag {
     }
 
     impl Task {
+        #[blaze::consumes]
+        pub(super) fn drop_with_alloc(self, alloc: Alloc<'_>) {
+            self.id.drop_with(alloc);
+            self.title.drop_with(alloc);
+            self.deps.drop_with_alloc_elems(alloc);
+            self.touches.drop_with_alloc_elems(alloc);
+            self.owner.drop_with(alloc);
+            self.branch.drop_with(alloc);
+            self.commit.drop_with(alloc);
+            self.notes.drop_with(alloc);
+        }
+
         pub(super) fn clone_in(&self) -> Task using alloc: Alloc<'_> {
-            let mut deps = Vec::with_capacity(self.deps.len());
+            let mut deps = Vec::new();
             for dep in self.deps.iter() {
                 deps.push(String::from_str(dep.as_str()));
             }
-            let mut touches = Vec::with_capacity(self.touches.len());
+            let mut touches = Vec::new();
             for path in self.touches.iter() {
                 touches.push(String::from_str(path.as_str()));
             }
@@ -266,6 +288,13 @@ mod dag {
     pub(super) struct TaskFile {
         pub(super) version: u64,
         pub(super) tasks: Vec<Task>,
+    }
+
+    impl<'a> DropWith<Alloc<'a>> for TaskFile {
+        #[blaze::consumes]
+        fn drop_with(self, alloc: Alloc<'a>) {
+            self.tasks.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+        }
     }
 
     /// Ready task deferred because its `touches` overlap an active or already-chosen task.
@@ -301,40 +330,6 @@ mod dag {
         bytes
             .iter()
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }
-
-    /// Normalizes a `touches` path slice without allocating: trims whitespace and strips leading `./`.
-    fn norm_path_slice(raw: &str) -> &str {
-        let mut cleaned = raw.trim();
-        while let Some(rest) = cleaned.strip_prefix("./") {
-            cleaned = rest.trim_start();
-        }
-        cleaned
-    }
-
-    fn prefix_matches(prefix: &str, target: &str) -> bool {
-        if let Some(stem) = prefix.strip_suffix('*') {
-            return target.starts_with(stem);
-        }
-        if let Some(dir) = prefix.strip_suffix('/') {
-            return target.starts_with(prefix) || target == dir;
-        }
-        if prefix.ends_with('_') {
-            return target.starts_with(prefix);
-        }
-        target.len() > prefix.len()
-            && target.starts_with(prefix)
-            && target.as_bytes()[prefix.len()] == b'/'
-    }
-
-    /// Returns `true` if two `touches` path prefixes can overlap on any file.
-    pub(super) fn paths_conflict(a: &str, b: &str) -> bool {
-        let na = norm_path_slice(a);
-        let nb = norm_path_slice(b);
-        if na == "*" || nb == "*" || na == nb {
-            return true;
-        }
-        prefix_matches(na, nb) || prefix_matches(nb, na)
     }
 
     /// Returns `true` if two tasks have any overlapping `touches` entry.
@@ -390,7 +385,7 @@ mod dag {
             }));
         };
 
-        let mut unknown_top: Vec<String> = Vec::new();
+        let mut unknown_top = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
         for (key, _) in top.iter() {
             if key != "version" && key != "tasks" {
                 unknown_top.push(String::from_str(key));
@@ -405,9 +400,9 @@ mod dag {
             }));
         }
 
-        let version = match top.get("version") {
-            Some(Value::Int(n)) if n.as_u64() == Some(1) => 1u64,
-            _ => {
+        let version = match top.get("version").and_then(Value::as_u64) {
+            Some(1) => 1u64,
+            None | Some(_) => {
                 return Err(err_text(|out| {
                     out.str("unsupported or missing version (expected 1)")
                 }));
@@ -418,22 +413,13 @@ mod dag {
             return Err(err_text(|out| out.str("'tasks' must be a list")));
         };
 
-        let mut tasks = Vec::with_capacity(raw_tasks.len());
-        let mut seen_ids: FlatSet<String> = FlatSet::new();
-
+        let mut file = LinearGuard::new(TaskFile { version, tasks: Vec::new() }, |file| file.drop_with(alloc));
         for (idx, raw_task) in raw_tasks.iter().enumerate() {
-            let task = parse_one_task(raw_task, idx)?;
-            if !seen_ids.insert(String::from_str(task.id.as_str())) {
-                return Err(err_text(|out| {
-                    out.str("duplicate task id: '").str(task.id.as_str()).byte(b'\'')
-                }));
-            }
-            tasks.push(task);
+            file.tasks.push(parse_one_task(raw_task, idx)?);
         }
-
-        let file = TaskFile { version, tasks };
-        let _topo = validate_dag(&file)?;
-        Ok(file)
+        // Validation already indexes and rejects duplicate IDs.
+        validate_dag(&file)?.drop_with_alloc_elems(alloc);
+        Ok(LinearGuard::dismiss(file))
     }
 
     fn parse_one_task(
@@ -446,13 +432,13 @@ mod dag {
             }));
         };
 
-        let tid_hint = if let Some(Value::Text(s)) = obj.get("id") {
+        let tid_hint = LinearGuard::new(if let Some(Value::Text(s)) = obj.get("id") {
             String::from_str(s.as_str())
         } else {
             frame_text_in(|out| out.str("index ").int(idx))
-        };
+        }, |s| s.drop_with(alloc));
 
-        let mut unknown: Vec<String> = Vec::new();
+        let mut unknown = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
         for (key, _) in obj.iter() {
             if !ALLOWED_FIELDS.contains(&key) {
                 unknown.push(String::from_str(key));
@@ -469,7 +455,7 @@ mod dag {
             }));
         }
 
-        let mut missing: Vec<&'static str> = Vec::new();
+        let mut missing = LinearGuard::new(Vec::<&str>::new(), |v| v.drop_with(alloc));
         for &req in REQUIRED_FIELDS.iter() {
             if !obj.contains_key(req) {
                 missing.push(req);
@@ -490,11 +476,9 @@ mod dag {
             }));
         }
 
-        let id = match obj.get("id") {
-            Some(Value::Text(s)) if is_valid_id(s.as_str()) => {
-                String::from_str(s.as_str())
-            }
-            _ => {
+        let id = match obj.get("id").and_then(Value::as_str) {
+            Some(s) if is_valid_id(s) => s,
+            None | Some(_) => {
                 return Err(err_text(|out| {
                     out.str("tasks[")
                         .int(idx)
@@ -503,68 +487,49 @@ mod dag {
             }
         };
 
-        let title = match obj.get("title") {
-            Some(Value::Text(s)) if !s.as_str().trim().is_empty() => {
-                String::from_str(s.as_str())
-            }
-            _ => {
+        let title = match obj.get("title").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => s,
+            None | Some(_) => {
                 return Err(err_text(|out| {
                     out.str("task '")
-                        .str(id.as_str())
+                        .str(id)
                         .str("': 'title' must be a non-empty string")
                 }));
             }
         };
 
-        let status = match obj.get("status") {
-            Some(Value::Text(s)) => match Status::parse(s.as_str()) {
+        let status = match obj.get("status").and_then(Value::as_str) {
+            Some(s) => match Status::parse(s) {
                 Some(st) => st,
                 None => {
                     return Err(err_text(|out| {
                         out.str("task '")
-                            .str(id.as_str())
+                            .str(id)
                             .str("': invalid status '")
-                            .str(s.as_str())
+                            .str(s)
                             .str("' (expected one of pending, in_progress, staged, done, blocked)")
                     }));
                 }
             },
-            _ => {
+            None => {
                 return Err(err_text(|out| {
                     out.str("task '")
-                        .str(id.as_str())
+                        .str(id)
                         .str("': 'status' must be a valid status string")
                 }));
             }
         };
 
-        let priority = match obj.get("priority") {
-            Some(Value::Int(n)) => match n.as_u64() {
-                Some(p) => p,
-                None => {
-                    return Err(err_text(|out| {
-                        out.str("task '")
-                            .str(id.as_str())
-                            .str("': 'priority' must be a non-negative integer")
-                    }));
-                }
-            },
-            _ => {
+        let priority = match obj.get("priority").and_then(Value::as_u64) {
+            Some(p) => p,
+            None => {
                 return Err(err_text(|out| {
                     out.str("task '")
-                        .str(id.as_str())
+                        .str(id)
                         .str("': 'priority' must be a non-negative integer")
                 }));
             }
         };
-
-        let deps = parse_deps_list(obj.get("deps"), id.as_str())?;
-        let touches = parse_touches_list(obj.get("touches"), id.as_str())?;
-
-        let owner = parse_opt_str(obj.get("owner"), id.as_str(), "owner", false)?;
-        let branch = parse_opt_str(obj.get("branch"), id.as_str(), "branch", false)?;
-        let commit = parse_opt_str(obj.get("commit"), id.as_str(), "commit", false)?;
-        let notes = parse_opt_str(obj.get("notes"), id.as_str(), "notes", true)?;
 
         let pr = match obj.get("pr") {
             None | Some(Value::Null) => None,
@@ -573,33 +538,47 @@ mod dag {
                 None => {
                     return Err(err_text(|out| {
                         out.str("task '")
-                            .str(id.as_str())
+                            .str(id)
                             .str("': 'pr' must be a non-negative integer")
                     }));
                 }
             },
-            Some(_) => {
+            Some(
+                Value::Bool(_)
+                | Value::Float(_)
+                | Value::Text(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Map(_)
+            ) => {
                 return Err(err_text(|out| {
                     out.str("task '")
-                        .str(id.as_str())
+                        .str(id)
                         .str("': 'pr' must be a non-negative integer")
                 }));
             }
         };
 
-        Ok(Task {
-            id,
-            title,
+        let deps = parse_deps_list(obj.get("deps"), id)?;
+        let mut task = LinearGuard::new(Task {
+            id: String::from_str(id),
+            title: String::from_str(title),
             status,
             priority,
             deps,
-            touches,
-            owner,
-            branch,
-            commit,
+            touches: Vec::new(),
+            owner: None,
+            branch: None,
+            commit: None,
             pr,
-            notes,
-        })
+            notes: None,
+        }, |task| task.drop_with_alloc(alloc));
+        task.touches = parse_touches_list(obj.get("touches"), id)?;
+        task.owner = parse_opt_str(obj.get("owner"), id, "owner", false)?;
+        task.branch = parse_opt_str(obj.get("branch"), id, "branch", false)?;
+        task.commit = parse_opt_str(obj.get("commit"), id, "commit", false)?;
+        task.notes = parse_opt_str(obj.get("notes"), id, "notes", true)?;
+        Ok(LinearGuard::dismiss(task))
     }
 
     fn parse_deps_list(
@@ -613,8 +592,7 @@ mod dag {
                     .str("': 'deps' must be a list of non-empty strings")
             }));
         };
-        let mut out = Vec::with_capacity(items.len());
-        let mut seen: FlatSet<&str> = FlatSet::new();
+        let mut out = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
         for item in items.iter() {
             let Value::Text(s) = item else {
                 return Err(err_text(|out| {
@@ -630,16 +608,9 @@ mod dag {
                         .str("': 'deps' must be a list of non-empty strings")
                 }));
             }
-            if !seen.insert(s.as_str()) {
-                return Err(err_text(|out| {
-                    out.str("task '")
-                        .str(tid)
-                        .str("': 'deps' contains duplicate entries")
-                }));
-            }
             out.push(String::from_str(s.as_str()));
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     fn parse_touches_list(
@@ -653,7 +624,7 @@ mod dag {
                     .str("': 'touches' must be a list of non-empty path strings")
             }));
         };
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
         for item in items.iter() {
             let Value::Text(s) = item else {
                 return Err(err_text(|out| {
@@ -664,7 +635,7 @@ mod dag {
             };
             out.push(String::from_str(s.as_str()));
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     fn parse_opt_str(
@@ -687,7 +658,14 @@ mod dag {
                 }
                 Ok(Some(String::from_str(s.as_str())))
             }
-            Some(_) => Err(err_text(|out| {
+            Some(
+                Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Map(_)
+            ) => Err(err_text(|out| {
                 out.str("task '")
                     .str(tid)
                     .str("': '")
@@ -712,7 +690,7 @@ mod dag {
         }
 
         let n = file.tasks.len();
-        let mut id_to_idx: FlatMap<&str, usize> = FlatMap::new();
+        let mut id_to_idx = LinearGuard::new(FlatMap::<&str, usize>::new(), |v| v.drop_with(alloc));
 
         for (idx, task) in file.tasks.iter().enumerate() {
             if !is_valid_id(task.id.as_str()) {
@@ -754,17 +732,14 @@ mod dag {
             id_to_idx.insert(task.id.as_str(), idx);
         }
 
-        let mut in_degree: Vec<usize> = Vec::with_capacity(n);
-        let mut dependents: Vec<Vec<usize>> = Vec::with_capacity(n);
-        let mut deps_idx: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut in_degree = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(alloc));
+        let mut dependents = LinearGuard::new(Vec::<Vec<usize>>::new(), |v| v.drop_with_alloc_elems(alloc));
         for _ in 0..n {
-            in_degree.push(0);
             dependents.push(Vec::new());
-            deps_idx.push(Vec::new());
         }
 
         for (idx, task) in file.tasks.iter().enumerate() {
-            let mut seen_deps: FlatSet<&str> = FlatSet::new();
+            let mut seen_deps = LinearGuard::new(FlatSet::<&str>::new(), |v| v.drop_with(alloc));
             for dep in task.deps.iter() {
                 if !seen_deps.insert(dep.as_str()) {
                     return Err(err_text(|out| {
@@ -790,48 +765,60 @@ mod dag {
                             .byte(b'\'')
                     }));
                 };
-                in_degree[idx] += 1;
-                dependents[dep_i].push(idx);
-                deps_idx[idx].push(dep_i);
+                let incoming = dependents.as_mut_slice().get_mut(dep_i).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency bucket for ").str(dep.as_str()))
+                })?;
+                incoming.push(idx);
             }
+            in_degree.push(task.deps.len());
         }
 
         // Kahn topological sort with deterministic lexicographical tie-breaking by task id.
-        let mut initial_zero: Vec<usize> = Vec::new();
-        for (idx, &deg) in in_degree.iter().enumerate() {
-            if deg == 0 {
-                initial_zero.push(idx);
+        let mut initial_zero = LinearGuard::new(Vec::<(&str, usize)>::new(), |v| v.drop_with(alloc));
+        for (idx, task) in file.tasks.iter().enumerate() {
+            if task.deps.is_empty() {
+                initial_zero.push((task.id.as_str(), idx));
             }
         }
-        initial_zero
-            .as_mut_slice()
-            .sort_unstable_by(|&a, &b| file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str()));
+        initial_zero.as_mut_slice().sort_unstable();
 
-        let mut queue: VecDeque<usize> = VecDeque::with_capacity(n);
-        for &idx in initial_zero.iter() {
-            queue.push_back(idx);
+        let mut queue = LinearGuard::new(VecDeque::<(&str, usize)>::new(), |v| v.drop_with(alloc));
+        for &node in initial_zero.iter() {
+            queue.push_back(node);
         }
 
-        let mut topo: Vec<String> = Vec::with_capacity(n);
-        while let Some(node) = queue.pop_front() {
-            topo.push(String::from_str(file.tasks[node].id.as_str()));
-            let mut newly_zero: Vec<usize> = Vec::new();
-            for &nxt in dependents[node].iter() {
-                in_degree[nxt] -= 1;
-                if in_degree[nxt] == 0 {
-                    newly_zero.push(nxt);
+        let mut topo = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
+        while let Some((id, node)) = queue.pop_front() {
+            topo.push(String::from_str(id));
+            let mut newly_zero = LinearGuard::new(Vec::<(&str, usize)>::new(), |v| v.drop_with(alloc));
+            let incoming = dependents.as_slice().get(node).ok_or_else(|| {
+                err_text(|out| out.str("missing dependency bucket for ").str(id))
+            })?;
+            for &nxt in incoming.iter() {
+                let task = file.tasks.as_slice().get(nxt).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependent of ").str(id))
+                })?;
+                let name = task.id.as_str();
+                let degree = in_degree.as_mut_slice().get_mut(nxt).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency count for ").str(name))
+                })?;
+                *degree = degree.checked_sub(1).ok_or_else(|| {
+                    err_text(|out| out.str("inconsistent dependency count for ").str(name))
+                })?;
+                if *degree == 0 {
+                    newly_zero.push((name, nxt));
                 }
             }
-            newly_zero.as_mut_slice().sort_unstable_by(|&a, &b| {
-                file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str())
-            });
-            for &nxt in newly_zero.iter() {
-                queue.push_back(nxt);
+            newly_zero.as_mut_slice().sort_unstable();
+            for &next in newly_zero.iter() {
+                queue.push_back(next);
             }
         }
 
         if topo.len() != n {
-            let cycle = find_cycle(file, &in_degree, &deps_idx);
+            let cycle = LinearGuard::new(find_cycle(file, in_degree.as_slice(), &id_to_idx)?, |ids| {
+                ids.drop_with_alloc_elems(alloc);
+            });
             return Err(err_text(|out| {
                 out.str("cycle detected in task DAG: ");
                 join_strings(out, cycle.as_slice(), " -> ");
@@ -839,112 +826,74 @@ mod dag {
             }));
         }
 
-        Ok(topo)
+        Ok(LinearGuard::dismiss(topo))
     }
 
-    /// Finds a deterministic directed cycle `[a, b, ..., a]` among nodes with `in_degree > 0`.
+    /// Every remaining node has at least one remaining dependency. Following the
+    /// lexicographically first one must revisit a node, so no backtracking is needed.
     fn find_cycle(
         file: &TaskFile,
         in_degree: &[usize],
-        deps_idx: &[Vec<usize>],
-    ) -> Vec<String> using alloc: Alloc<'_> {
-        let n = file.tasks.len();
-        let mut remaining: Vec<usize> = Vec::new();
-        for (i, &deg) in in_degree.iter().enumerate() {
-            if deg > 0 {
-                remaining.push(i);
+        id_to_idx: &FlatMap<&str, usize>,
+    ) -> Result<Vec<String>, DagError> using alloc: Alloc<'_> {
+        let mut current = file.tasks.iter().zip(in_degree.iter()).enumerate()
+            .filter_map(|(idx, (task, &degree))| (degree > 0).then_some((task.id.as_str(), idx)))
+            .min()
+            .ok_or_else(|| err_text(|out| out.str("incomplete DAG traversal without remaining nodes")))?;
+        let mut positions = LinearGuard::new(Vec::<Option<usize>>::new(), |v| v.drop_with(alloc));
+        for _ in in_degree {
+            positions.push(None);
+        }
+        let mut path = LinearGuard::new(Vec::<&str>::new(), |v| v.drop_with(alloc));
+        loop {
+            let (id, idx) = current;
+            let position = positions.as_mut_slice().get_mut(idx).ok_or_else(|| {
+                err_text(|out| out.str("missing cycle position for ").str(id))
+            })?;
+            if let Some(cut) = *position {
+                let mut cycle = Vec::new();
+                for &name in path.iter().skip(cut) {
+                    cycle.push(String::from_str(name));
+                }
+                cycle.push(String::from_str(id));
+                return Ok(cycle);
             }
-        }
-        remaining
-            .as_mut_slice()
-            .sort_unstable_by(|&a, &b| file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str()));
-
-        // 0 = unvisited, 1 = visiting, 2 = done
-        let mut state: Vec<u8> = Vec::with_capacity(n);
-        let mut pos_in_stack: Vec<usize> = Vec::with_capacity(n);
-        for _ in 0..n {
-            state.push(0);
-            pos_in_stack.push(0);
-        }
-
-        struct DfsStep {
-            node: usize,
-            neighbors: Vec<usize>,
-            next_i: usize,
-        }
-
-        for &start in remaining.iter() {
-            if state[start] != 0 {
-                continue;
-            }
-            let mut dfs_stack: Vec<DfsStep> = Vec::new();
-            let mut path: Vec<usize> = Vec::new();
-
-            state[start] = 1;
-            pos_in_stack[start] = 0;
-            path.push(start);
-            dfs_stack.push(DfsStep {
-                node: start,
-                neighbors: sorted_remaining_deps(file, in_degree, &deps_idx[start]),
-                next_i: 0,
-            });
-
-            while let Some(top) = dfs_stack.as_mut_slice().last_mut() {
-                if top.next_i < top.neighbors.len() {
-                    let nxt = top.neighbors[top.next_i];
-                    top.next_i += 1;
-                    if state[nxt] == 1 {
-                        let cut = pos_in_stack[nxt];
-                        let mut cycle = Vec::new();
-                        for &node_i in &path.as_slice()[cut..] {
-                            cycle.push(String::from_str(file.tasks[node_i].id.as_str()));
-                        }
-                        cycle.push(String::from_str(file.tasks[nxt].id.as_str()));
-                        return cycle;
-                    }
-                    if state[nxt] == 0 {
-                        state[nxt] = 1;
-                        pos_in_stack[nxt] = path.len();
-                        path.push(nxt);
-                        let neighbors = sorted_remaining_deps(file, in_degree, &deps_idx[nxt]);
-                        dfs_stack.push(DfsStep { node: nxt, neighbors, next_i: 0 });
-                    }
-                } else {
-                    let finished = top.node;
-                    let _ = dfs_stack.pop();
-                    let _ = path.pop();
-                    state[finished] = 2;
+            *position = Some(path.len());
+            path.push(id);
+            let task = file.tasks.as_slice().get(idx).ok_or_else(|| {
+                err_text(|out| out.str("missing dependencies for ").str(id))
+            })?;
+            let mut next: Option<(&str, usize)> = None;
+            for dependency in task.deps.iter() {
+                let name = dependency.as_str();
+                let &dep = id_to_idx.get(name).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency index for ").str(name))
+                })?;
+                let degree = in_degree.get(dep).ok_or_else(|| {
+                    err_text(|out| out.str("missing dependency count for ").str(name))
+                })?;
+                if *degree > 0 && next.map_or(true, |(best, _)| name < best) {
+                    next = Some((name, dep));
                 }
             }
+            current = next.ok_or_else(|| {
+                err_text(|out| out.str("no remaining dependency for ").str(id))
+            })?;
         }
-
-        let mut fallback = Vec::with_capacity(remaining.len());
-        for &node_i in remaining.iter() {
-            fallback.push(String::from_str(file.tasks[node_i].id.as_str()));
-        }
-        fallback
-    }
-
-    fn sorted_remaining_deps(
-        file: &TaskFile,
-        in_degree: &[usize],
-        deps: &[usize],
-    ) -> Vec<usize> using alloc: Alloc<'_> {
-        let mut out = Vec::new();
-        for &d in deps {
-            if in_degree[d] > 0 {
-                out.push(d);
-            }
-        }
-        out.as_mut_slice()
-            .sort_unstable_by(|&a, &b| file.tasks[a].id.as_str().cmp(file.tasks[b].id.as_str()));
-        out
     }
 
     /// Sorts tasks by `id`, sorts/dedups `deps` and normalized `touches`, and strips empty optional strings.
     pub(super) fn canonicalize(file: &mut TaskFile) using alloc: Alloc<'_> {
+        canonicalize_matching(file, |_| true);
+    }
+
+    pub(super) fn canonicalize_matching(
+        file: &mut TaskFile,
+        include: impl Fn(Status) -> bool,
+    ) using alloc: Alloc<'_> {
         file.version = 1;
         for task in file.tasks.as_mut_slice().iter_mut() {
+            if !include(task.status) { continue; }
             task.deps.as_mut_slice().sort_unstable();
             task.deps.dedup_with(|duplicate| duplicate.drop_with(alloc));
 
@@ -990,7 +939,7 @@ mod dag {
                     match status_by_id.get(dep.as_str()) {
                         Some(Status::Done) => true,
                         Some(Status::Staged) => include_staged_deps,
-                        _ => false,
+                        None | Some(Status::Pending | Status::Blocked | Status::InProgress) => false,
                     }
                 });
                 if all_satisfied {
@@ -1024,6 +973,8 @@ mod dag {
             }
         }
 
+        in_progress.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+        status_by_id.drop_with(alloc);
         ReadyReport {
             include_staged_deps,
             ready,
@@ -1170,10 +1121,9 @@ mod dag {
     }
 
     fn short_commit(commit: &str) -> &str {
-        match commit.char_indices().nth(10) {
-            Some((end, _)) => &commit[..end],
-            None => commit,
-        }
+        commit.char_indices().nth(10)
+            .and_then(|(end, _)| commit.get(..end))
+            .unwrap_or(commit)
     }
 
     pub(super) fn exec_check(
@@ -1182,16 +1132,13 @@ mod dag {
         format: OutputFormat,
     ) -> Result<CommandOutput, DagError> using alloc: Alloc<'_> {
         let topo = validate_dag(file)?;
-        let mut counts = [0usize; 5];
-        for task in file.tasks.iter() {
-            counts[task.status.index()] += 1;
-        }
+        let count_for = |st: Status| file.tasks.iter().filter(|task| task.status == st).count();
 
         let stdout = match format {
             OutputFormat::Json => {
                 let mut counts_map: Map = json::map();
                 for st in ALL_STATUSES {
-                    counts_map.put(st.as_str(), Value::Int(Int::from_u64(usize_to_u64(counts[st.index()]))));
+                    counts_map.put(st.as_str(), Value::Int(Int::from_u64(usize_to_u64(count_for(st)))));
                 }
                 let mut res = json::map();
                 res.put("ok", Value::Bool(true));
@@ -1210,7 +1157,7 @@ mod dag {
                     .str(" tasks, acyclic DAG (");
                 let mut first = true;
                 for st in STATUS_ORDER {
-                    let count = counts[st.index()];
+                    let count = count_for(st);
                     if count > 0 {
                         if !first {
                             out.str(", ");
@@ -1313,7 +1260,7 @@ mod dag {
         };
         let take_n = limit.min(info.parallel_wave.len());
 
-        let mut popped_ids: Vec<String> = Vec::with_capacity(take_n);
+        let mut popped_ids: Vec<String> = Vec::new();
         for item in info.parallel_wave.as_slice().iter().take(take_n) {
             popped_ids.push(String::from_str(item.id.as_str()));
         }
@@ -1339,7 +1286,7 @@ mod dag {
         let _topo = validate_dag(file)?;
         let updated_file = task_file_to_json(file);
 
-        let mut popped_canon: Vec<Task> = Vec::with_capacity(take_n);
+        let mut popped_canon: Vec<Task> = Vec::new();
         for popped_id in popped_ids.iter() {
             if let Some(task) = file
                 .tasks
@@ -1616,18 +1563,14 @@ mod dag {
             status_by_id.insert(task.id.as_str(), task.status);
         }
 
-        let mut grouped: [Vec<Task>; 5] = [
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ];
-        for task in file.tasks.iter() {
-            grouped[task.status.index()].push(task.clone_in());
-        }
-        for bucket in &mut grouped {
+        let mut grouped = Vec::new();
+        for st in STATUS_ORDER {
+            let mut bucket = Vec::new();
+            for task in file.tasks.iter().filter(|task| task.status == st) {
+                bucket.push(task.clone_in());
+            }
             sort_tasks_by_priority_id(bucket.as_mut_slice());
+            grouped.push((st, bucket));
         }
 
         let ready_strict = compute_ready(file.tasks.as_slice(), false);
@@ -1637,8 +1580,7 @@ mod dag {
             OutputFormat::Json => {
                 let mut counts_map = json::map();
                 let mut by_status_map = json::map();
-                for st in STATUS_ORDER {
-                    let items = &grouped[st.index()];
+                for (st, items) in grouped.iter() {
                     counts_map.put(st.as_str(), Value::Int(Int::from_u64(usize_to_u64(items.len()))));
                     by_status_map.put(
                         st.as_str(),
@@ -1675,18 +1617,17 @@ mod dag {
                 out.str("DAG Task Queue (")
                     .int(file.tasks.len())
                     .str(" total) - ");
-                for (i, st) in STATUS_ORDER.iter().enumerate() {
+                for (i, (st, items)) in grouped.iter().enumerate() {
                     if i > 0 {
                         out.str(" | ");
                     }
                     out.str(st.as_str())
                         .str(": ")
-                        .int(grouped[st.index()].len());
+                        .int(items.len());
                 }
                 out.byte(b'\n');
 
-                for st in STATUS_ORDER {
-                    let items = &grouped[st.index()];
+                for (st, items) in grouped.iter() {
                     if items.is_empty() {
                         continue;
                     }
@@ -1696,7 +1637,7 @@ mod dag {
                         .int(items.len())
                         .str("):\n");
                     for task in items.iter() {
-                        if st == Status::Pending && !task.deps.is_empty() {
+                        if *st == Status::Pending && !task.deps.is_empty() {
                             let mut unmet: Vec<String> = Vec::new();
                             for dep in task.deps.iter() {
                                 if status_by_id.get(dep.as_str()) != Some(&Status::Done) {
@@ -1783,6 +1724,305 @@ mod dag {
     }
 }
 
+/// Turn a file-disjoint wave into DAG nodes. Keep ownership, dependencies and
+/// progress when the same checkpoint produces the same batch again.
+mod converge {
+    #![blaze::sans_io]
+
+    use blaze_own::{Alloc, DropWith, cap::{BTreeSet, FlatMap, FlatSet, String, Vec}, replace_linear};
+    use blaze_text::{PutDisplay as _, Writes as _, frame_text_in};
+
+    use super::changed::converge::Batch;
+    use super::dag::{self, DagError, Status, Task, TaskFile};
+
+    const TITLE: &str = "Fix blaze check for ";
+
+    fn task_crates(task: &Task) -> Option<&str> {
+        let (layer, slug) = task.id.as_str().strip_prefix("converge-l")?.split_once('-')?;
+        if slug.is_empty() || layer.parse::<u64>().is_err() { return None; }
+        // Generated titles preserve original crate names. Older singleton IDs used the name directly.
+        Some(task.title.as_str().strip_prefix(TITLE).unwrap_or(slug))
+    }
+
+    // Match the complete length-delimited base first. A crate name can itself end in "-g2".
+    fn generation(id: &str, base: &str) -> Option<u64> {
+        if id == base { return Some(1); }
+        let suffix = id.strip_prefix(base)?.strip_prefix("-g")?;
+        let Ok(n) = suffix.parse::<u64>() else { return None };
+        (n >= 2).then_some(n)
+    }
+
+    fn record(
+        file: &mut TaskFile,
+        batch: &Batch,
+        priority: u64,
+    ) -> Result<usize, DagError> using alloc: Alloc<'_> {
+        let base = batch.batch_id.as_str();
+        let mut title = String::from_str(TITLE);
+        for (index, name) in batch.crates.iter().enumerate() {
+            if index != 0 {
+                title.push_str(", ");
+            }
+            title.push_str(name);
+        }
+        let metadata = || {
+            let mut touches = Vec::new();
+            for path in &batch.ownership_paths {
+                touches.push(String::from_str(path));
+            }
+            let mut details = String::from_str(&batch.verify_cmd);
+            for path in &batch.affected_files {
+                details.push_str("\nAffected: ");
+                details.push_str(path);
+            }
+            (touches, Some(details))
+        };
+        let latest = file.tasks.as_mut_slice().iter_mut().enumerate()
+            .filter_map(|(index, task)| {
+                generation(task.id.as_str(), base).map(|n| (n, index, task))
+            })
+            .max_by_key(|(n, _, _)| *n);
+        let id = if let Some((n, index, task)) = latest {
+            if task.title.as_str() != title.as_str() {
+                title.drop_with(alloc);
+                return Err(DagError::of(frame_text_in(|out| {
+                    out.str("converge task id already used by another task: ").str(task.id.as_str())
+                })));
+            }
+            if task.status == Status::Pending {
+                title.drop_with(alloc);
+                let (touches, notes) = metadata();
+                replace_linear(&mut task.touches, touches).drop_with_alloc_elems(alloc);
+                replace_linear(&mut task.notes, notes).drop_with(alloc);
+                task.priority = priority;
+                return Ok(index);
+            }
+            if task.status != Status::Done {
+                title.drop_with(alloc);
+                return Ok(index);
+            }
+            let Some(next) = n.checked_add(1) else {
+                title.drop_with(alloc);
+                return Err(DagError::of(frame_text_in(|out| out.str("generation overflow for ").str(base))));
+            };
+            frame_text_in(|out| out.str(base).str("-g").int(next))
+        } else {
+            String::from_str(base)
+        };
+        let (touches, notes) = metadata();
+        let index = file.tasks.len();
+        file.tasks.push(Task {
+            id,
+            title,
+            status: Status::Pending,
+            priority,
+            deps: Vec::new(),
+            touches,
+            notes,
+            owner: None,
+            branch: None,
+            commit: None,
+            pr: None,
+        });
+        Ok(index)
+    }
+
+    fn reconcile<'a>(
+        file: &mut TaskFile,
+        green_crates: impl IntoIterator<Item = &'a str>,
+        batches: &[Batch],
+    ) -> Result<(), DagError> using alloc: Alloc<'_> {
+        let mut current = FlatMap::<usize, &Batch>::new();
+        for (index, batch) in batches.iter().enumerate() {
+            let slot = match u64::try_from(index)
+                .map_err(|err| DagError::of(frame_text_in(|out| {
+                    out.str("batch priority overflow: ").put_display(&err)
+                })))
+                .and_then(|priority| record(file, batch, priority))
+            {
+                Ok(slot) => slot,
+                Err(err) => {
+                    current.drop_with(alloc);
+                    return Err(err);
+                }
+            };
+            current.insert(slot, batch);
+        }
+        let mut green = BTreeSet::<&str>::new();
+        for name in green_crates {
+            green.insert(name);
+        }
+        // Borrow the actual generation IDs only after record has finished growing the file.
+        let mut failing = FlatMap::<&str, (usize, &str)>::new();
+        for (index, task) in file.tasks.iter().enumerate() {
+            if let Some(batch) = current.get(&index) {
+                for name in &batch.crates {
+                    failing.insert(name.as_str(), (index, task.id.as_str()));
+                }
+            }
+        }
+        let mut done = FlatSet::new();
+        let mut redirects = FlatMap::<&str, &str>::new();
+        for (index, task) in file.tasks.iter().enumerate() {
+            if task.status != Status::Pending || current.contains_key(&index) { continue; }
+            let Some(names) = task_crates(task) else { continue };
+            if !names.split(", ").all(|name| failing.contains_key(name) || green.contains(name)) {
+                continue;
+            }
+            if names.split(", ").any(|name| failing.contains_key(name)) {
+                redirects.insert(task.id.as_str(), names);
+            } else {
+                done.insert(index);
+            }
+        }
+        current.drop_with(alloc);
+        green.drop_with(alloc);
+
+        // Expand each end of an edge independently. Internal edges of a merged batch vanish.
+        let mut removed = FlatSet::new();
+        let mut rewritten = FlatSet::new();
+        let mut edges = Vec::new();
+        if !redirects.is_empty() {
+            for (index, task) in file.tasks.iter().enumerate() {
+                let superseded = redirects.get(task.id.as_str());
+                if superseded.is_some() {
+                    removed.insert(index);
+                } else if task.deps.iter().any(|dep| redirects.contains_key(dep.as_str())) {
+                    rewritten.insert(index);
+                } else {
+                    continue;
+                }
+                let mut transfer = |slot: usize, target: &str| {
+                    for dep in task.deps.iter() {
+                        if let Some(names) = redirects.get(dep.as_str()) {
+                            for &(_, next) in names.split(", ").filter_map(|name| failing.get(name)) {
+                                if superseded.is_none() || target != next {
+                                    edges.push((slot, String::from_str(next)));
+                                }
+                            }
+                        } else if superseded.is_none() || target != dep.as_str() {
+                            edges.push((slot, String::from_str(dep.as_str())));
+                        }
+                    }
+                };
+                if let Some(names) = superseded {
+                    for &(slot, target) in names.split(", ").filter_map(|name| failing.get(name)) {
+                        transfer(slot, target);
+                    }
+                } else {
+                    transfer(index, task.id.as_str());
+                }
+            }
+        }
+        redirects.drop_with(alloc);
+        failing.drop_with(alloc);
+        // Refuse both incoming prerequisites and redirected dependencies before applying the plan.
+        let active = rewritten.iter().chain(edges.iter().map(|(slot, _)| slot))
+            .filter_map(|slot| file.tasks.as_slice().get(*slot))
+            .find(|task| task.status == Status::InProgress);
+        if let Some(task) = active {
+            edges.drop_with_fn(alloc, |(_, dep)| dep.drop_with(alloc));
+            rewritten.drop_with(alloc);
+            removed.drop_with(alloc);
+            done.drop_with(alloc);
+            return Err(DagError::of(frame_text_in(|out| {
+                out.str("cannot modify dependencies of InProgress task ").str(task.id.as_str())
+            })));
+        }
+        for (index, task) in file.tasks.as_mut_slice().iter_mut().enumerate() {
+            if done.contains(&index) {
+                task.status = Status::Done;
+                let notes = task.notes.get_or_insert_with(String::new);
+                if !notes.is_empty() { notes.push_str("\n"); }
+                notes.push_str("All crates passed convergence checks.");
+            }
+        }
+        done.drop_with(alloc);
+        if !removed.is_empty() {
+            // Descending original slots keep the plan valid as tasks move out.
+            edges.as_mut_slice().sort_unstable_by_key(|(slot, _)| *slot);
+            let mut old_tasks = replace_linear(&mut file.tasks, Vec::new());
+            while let Some(mut task) = old_tasks.pop() {
+                let index = old_tasks.len();
+                if removed.contains(&index) {
+                    task.drop_with_alloc(alloc);
+                    continue;
+                }
+                if rewritten.contains(&index) {
+                    replace_linear(&mut task.deps, Vec::new()).drop_with_alloc_elems(alloc);
+                }
+                while edges.as_slice().last().is_some_and(|(slot, _)| *slot == index) {
+                    if let Some((_, dep)) = edges.pop() {
+                        task.deps.push(dep);
+                    }
+                }
+                file.tasks.push(task);
+            }
+            old_tasks.drop_with(alloc);
+        }
+        edges.drop_with_fn(alloc, |(_, dep)| dep.drop_with(alloc));
+        rewritten.drop_with(alloc);
+        removed.drop_with(alloc);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reconciliation_releases_owned_fields_and_scratch() {
+        use blaze_own::{Erased, testing::{Counting, heap}};
+
+        fn exercise() using alloc: Alloc<'_> {
+            let mut file = TaskFile { version: 1, tasks: Vec::new() };
+            let mut old = super::make_test_task("converge-l1-a", Status::Pending, 1, &["setup"], &["a/"]);
+            old.owner = Some(String::from_str("owner"));
+            old.branch = Some(String::from_str("branch"));
+            old.commit = Some(String::from_str("commit"));
+            old.notes = Some(String::from_str("notes"));
+            file.tasks.push(old);
+            file.tasks.push(super::make_test_task("setup", Status::Pending, 1, &[], &[]));
+            let mut batch = Batch::default();
+            batch.batch_id = "converge-l1-1-a".to_owned();
+            batch.crates.push("a".to_owned());
+            batch.ownership_paths.push("a/".to_owned());
+            batch.verify_cmd = "check a".to_owned();
+            for _ in 0..2 {
+                let json = materialize(&mut file, [], std::slice::from_ref(&batch))
+                    .unwrap_or_else(|err| blaze_script::fail(super::SCRIPT, err.message.as_str()));
+                let parsed = dag::parse_task_file(json.as_str(), "sync")
+                    .unwrap_or_else(|err| blaze_script::fail(super::SCRIPT, err.message.as_str()));
+                json.drop_with(alloc);
+                parsed.drop_with(alloc);
+            }
+            assert_eq!(file.tasks.len(), 2);
+            let mut collision = Batch::default();
+            collision.batch_id = "setup".to_owned();
+            let Err(err) = materialize(&mut file, [], &[batch, collision]) else {
+                blaze_script::fail(super::SCRIPT, "expected task ID collision");
+            };
+            err.message.drop_with(alloc);
+            file.drop_with(alloc);
+        }
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        with alloc = Alloc::of(&erased) {
+            exercise();
+        }
+        counting.assert_empty();
+    }
+
+    pub(super) fn materialize<'a>(
+        file: &mut TaskFile,
+        green_crates: impl IntoIterator<Item = &'a str>,
+        batches: &[Batch],
+    ) -> Result<String, DagError> using alloc: Alloc<'_> {
+        reconcile(file, green_crates, batches)?;
+        dag::canonicalize_matching(file, |status| status != Status::InProgress);
+        dag::validate_dag(file)?.drop_with_alloc_elems(alloc);
+        Ok(dag::task_file_to_json(file))
+    }
+}
+
 /// Typed CLI input (Rule 42: single strict JSON object, unknown fields refused).
 struct RequestArgs {
     command: String,
@@ -1816,7 +2056,14 @@ fn opt_u64_field(f: &Fields<'_>, name: &str) -> Result<Option<u64>, InputError> 
                 Err(InputError(msg))
             }
         },
-        Some(_) => {
+        Some(
+            Value::Bool(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_)
+        ) => {
             let mut msg = f.at(name);
             msg.push_str(" must be a non-negative integer or null");
             Err(InputError(msg))
@@ -1905,19 +2152,19 @@ struct DriverConfig {
 
 fn write_stdout(bytes: &[u8]) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(bytes);
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) { blaze_script::fail(SCRIPT, &format!("stdout: {e}")); }
 }
 
 fn write_stderr(bytes: &[u8]) {
     let mut err = std::io::stderr().lock();
-    let _ = err.write_all(bytes);
+    if err.write_all(bytes).and_then(|()| err.flush()).is_err() { exit(1); }
 }
 
-fn resolve_tasks_path(args: &RequestArgs) -> PathBuf {
-    if let Some(ref explicit) = args.file {
+fn resolve_tasks_path(root: &str, file: Option<&str>) -> PathBuf {
+    if let Some(explicit) = file {
         return PathBuf::from(explicit);
     }
-    Path::new(&args.root).join("agents").join("tasks.json")
+    Path::new(root).join("agents").join("tasks.json")
 }
 
 /// Atomic file write: sibling temp file + `sync_all` + `rename` (cleans up temp on error).
@@ -1925,79 +2172,12 @@ fn save_atomic(
     path: &Path,
     payload: &str,
 ) -> Result<(), dag::DagError> using alloc: Alloc<'_> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    if let Err(err) = std::fs::create_dir_all(parent) {
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("cannot create directory for ")
-                .str(&path.to_string_lossy())
-                .str(": ")
-                .put_display(&err)
-        })));
-    }
-
-    let pid = std::process::id();
-    let mut chosen_tmp: Option<(PathBuf, std::fs::File)> = None;
-    for attempt in 0u32..64 {
-        let name = frame_text_in(|out| {
-            out.str(".tasks.")
-                .int(pid)
-                .byte(b'.')
-                .int(attempt)
-                .str(".tmp")
-        });
-        let candidate = parent.join(name.as_str());
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(file) => {
-                chosen_tmp = Some((candidate, file));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(dag::DagError::of(frame_text_in(|out| {
-                    out.str("cannot create temp file ")
-                        .str(&candidate.to_string_lossy())
-                        .str(": ")
-                        .put_display(&err)
-                })));
-            }
-        }
-    }
-
-    let Some((tmp_path, mut tmp_file)) = chosen_tmp else {
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("exhausted temp file names next to ")
-                .str(&path.to_string_lossy())
-        })));
-    };
-
-    let write_res = tmp_file
-        .write_all(payload.as_bytes())
-        .and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("cannot write temp file ")
-                .str(&tmp_path.to_string_lossy())
-                .str(": ")
-                .put_display(&err)
-        })));
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("cannot rename ")
-                .str(&tmp_path.to_string_lossy())
-                .str(" -> ")
-                .str(&path.to_string_lossy())
-                .str(": ")
-                .put_display(&err)
-        })));
-    }
-
-    Ok(())
+    // The caller holds the directory lock and has read this exact file.
+    atomic::write(path, payload.as_bytes()).map_err(|err| {
+        dag::DagError::of(frame_text_in(|out| {
+            out.str("cannot write ").str(&path.to_string_lossy()).str(": ").put_display(&err)
+        }))
+    })
 }
 
 fn build_remote_payload(args: &RequestArgs) -> String {
@@ -2065,6 +2245,8 @@ fn run_remote(
     let body = build_remote_payload(args);
     let argv = [
         "curl",
+        "-q",
+        "--globoff",
         "-sS",
         "--fail-with-body",
         "--max-time",
@@ -2140,12 +2322,34 @@ fn require_arg<'s>(
     }
 }
 
-fn run_local(
-    path: &Path,
-    args: &RequestArgs,
-) -> Result<cap::String, dag::DagError> using alloc: Alloc<'_> {
+fn lock_tasks(path: &Path) -> Result<std::fs::File, dag::DagError> using alloc: Alloc<'_> {
+    lock::directory(path.parent().unwrap_or_else(|| Path::new("."))).map_err(|err| {
+        dag::DagError::of(frame_text_in(|out| {
+            out.str("cannot lock directory for ").str(&path.to_string_lossy()).str(": ").put_display(&err)
+        }))
+    })
+}
+
+fn read_regular_string(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    let mut file = lock::open_read(path)?;
+    #[cfg(unix)]
+    let regular = file.metadata()?.is_file();
+    #[cfg(not(unix))]
+    let regular = path.metadata()?.is_file();
+    if !regular {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(path)?;
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut file, &mut raw)?;
+    Ok(raw)
+}
+
+fn read_tasks(path: &Path) -> Result<dag::TaskFile, dag::DagError> using alloc: Alloc<'_> {
     let path_label = path.to_string_lossy();
-    let raw = std::fs::read_to_string(path).map_err(|err| {
+    let raw = read_regular_string(path).map_err(|err| {
         dag::DagError::of(frame_text_in(|out| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 out.str("task file not found: ").str(&path_label)
@@ -2157,8 +2361,70 @@ fn run_local(
             }
         }))
     })?;
+    dag::parse_task_file(&raw, &path_label)
+}
 
-    let mut file = dag::parse_task_file(&raw, &path_label)?;
+fn sync_batches<'a>(
+    path: &Path,
+    green_crates: impl IntoIterator<Item = &'a str>,
+    batches: &[changed::converge::Batch],
+) -> Result<(), dag::DagError> using alloc: Alloc<'_> {
+    if !path.try_exists().map_err(|err| {
+        dag::DagError::of(frame_text_in(|out| {
+            out.str("cannot inspect ").str(&path.to_string_lossy()).str(": ").put_display(&err)
+        }))
+    })? {
+        return Ok(());
+    }
+    // Take the same lock as pop/add/stage/done only after the check processes finish.
+    let _guard = lock_tasks(path)?;
+    let mut file = read_tasks(path)?;
+    let result = converge::materialize(&mut file, green_crates, batches);
+    file.drop_with(alloc);
+    let payload = result?;
+    let saved = save_atomic(path, payload.as_str());
+    payload.drop_with(alloc);
+    saved
+}
+
+fn execute_and_sync(args: &Options) -> changed::converge::Report {
+    let report = execute(args).unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err));
+    if args.sync_tasks && !args.plan_only {
+        let path = resolve_tasks_path(&args.root, args.file.as_deref());
+        let frame = Frame::new(Tag::Other)
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &format!("frame allocation failed: {err}")));
+        with alloc = Alloc::of(&frame) {
+            sync_batches(&path, report.green_crates(), &report.batches)
+                .unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()));
+        }
+    }
+    report
+}
+
+fn run_converge(parsed: Result<Options, InputError>) {
+    let args = parsed.unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.0));
+    let report = execute_and_sync(&args);
+    let output = report.render(&args.format);
+    write_stdout(output.as_bytes());
+    if !output.ends_with('\n') {
+        write_stdout(b"\n");
+    }
+    if report.halted() {
+        exit(1);
+    }
+}
+
+fn run_local(
+    path: &Path,
+    args: &RequestArgs,
+) -> Result<cap::String, dag::DagError> using alloc: Alloc<'_> {
+    let path_label = path.to_string_lossy();
+    let _guard = if matches!(args.command.as_str(), "pop" | "add" | "stage" | "done") {
+        Some(lock_tasks(path)?)
+    } else {
+        None
+    };
+    let mut file = read_tasks(path)?;
 
     let outcome = match args.command.as_str() {
         "check" => dag::exec_check(&file, &path_label, args.format)?,
@@ -2183,11 +2449,11 @@ fn run_local(
                 None => dag::Status::Pending,
             };
             let priority = args.priority.unwrap_or(1);
-            let mut deps = cap::Vec::with_capacity(args.deps.len());
+            let mut deps = cap::Vec::new();
             for d in &args.deps {
                 deps.push(cap::String::from_str(d.as_str()));
             }
-            let mut touches = cap::Vec::with_capacity(args.touches.len());
+            let mut touches = cap::Vec::new();
             for p in &args.touches {
                 touches.push(cap::String::from_str(p.as_str()));
             }
@@ -2285,7 +2551,7 @@ fn dispatch(args: &RequestArgs, config: &DriverConfig) -> i32 {
         let result = match effective_endpoint {
             Some(endpoint) => run_remote(endpoint, args),
             None => {
-                let path = resolve_tasks_path(args);
+                let path = resolve_tasks_path(&args.root, args.file.as_deref());
                 run_local(&path, args)
             }
         };
@@ -2319,6 +2585,266 @@ fn run_all_checks() {
     check_add_cycle_rejected_without_mutating_file();
     check_canonical_round_trip_serialization();
     check_typed_input_and_endpoint_validation();
+    check_converge();
+}
+
+fn check_converge() {
+    fn has(file: &dag::TaskFile, id: &str, status: dag::Status) -> bool {
+        file.tasks.iter().any(|task| task.id.as_str() == id && task.status == status)
+    }
+
+    fn reconcile<'a>(
+        file: &mut dag::TaskFile,
+        green: impl IntoIterator<Item = &'a str>,
+        batches: &[changed::converge::Batch],
+    ) using alloc: Alloc<'_> {
+        converge::materialize(file, green, batches)
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()))
+            .drop_with(alloc);
+    }
+
+    changed::selftest_converge()
+        .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err));
+    let cli = [
+        "converge", "--resume", "--plan-only", "--sync-tasks", "--format", "tab",
+        "--root", "checkout", "--file", "local.json", "--layer", "1",
+    ].map(str::to_owned);
+    let from_flags = Options::cli(&cli, true)
+        .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.0));
+    let from_json = input::read(r#"{"command":"converge","resume":true,"plan_only":true,
+        "sync_tasks":true,"format":"tab","root":"checkout","file":"local.json","max_layer":1}"#)
+        .and_then(|value| Options::json(&value, true))
+        .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.0));
+    for options in [&from_flags, &from_json] {
+        check_ok(options.resume && options.plan_only && options.sync_tasks, "converge flags");
+        check_ok(options.format == "tab" && options.root == "checkout", "converge presentation");
+        check_ok(options.file.as_deref() == Some("local.json"), "explicit task file");
+    }
+    let unknown = input::read(r#"{"command":"converge","sync_task":true}"#)
+        .and_then(|value| Options::json(&value, true));
+    check_ok(unknown.is_err(), "converge rejects unknown fields");
+
+    let tmp = blaze_script::TempDir::new("bz-tasks-converge-")
+        .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.to_string()));
+    let path = tmp.path().join("tasks.json");
+    let mut batch = changed::converge::Batch::default();
+    batch.batch_id = "converge-l0-1-a-1-b".to_owned();
+    batch.crates = vec!["a".to_owned(), "b".to_owned()];
+    batch.verify_cmd = "blaze check -p a -p b".to_owned();
+    let frame = make_frame();
+    with alloc = Alloc::of(&frame) {
+        sync_batches(&path, [], std::slice::from_ref(&batch))
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()));
+        check_ok(!path.exists(), "missing task file is optional");
+        let mut file = dag::TaskFile { version: 1, tasks: cap::Vec::new() };
+        file.tasks.push(make_test_task("other", dag::Status::InProgress, 1, &[], &["other/"]));
+        let seed = dag::task_file_to_json(&file);
+        std::fs::write(&path, seed.as_bytes())
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.to_string()));
+        for source in ["old.rs", "shared.rs"] {
+            batch.affected_files = vec![source.to_owned()];
+            batch.ownership_paths = vec!["a".to_owned(), "b".to_owned(), source.to_owned()];
+            sync_batches(&path, [], std::slice::from_ref(&batch))
+                .unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()));
+        }
+        let saved = read_tasks(&path).unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()));
+        check_ok(saved.tasks.len() == 2, "sync is idempotent");
+        check_ok(saved.tasks.first().is_some_and(|task| {
+            task.id.as_str() == batch.batch_id.as_str() && task.status == dag::Status::Pending
+                && task.notes.as_ref().is_some_and(|s| {
+                    s.as_str().contains(batch.verify_cmd.as_str()) && s.as_str().contains("shared.rs")
+                })
+                && task.touches.iter().map(|s| s.as_str()).eq(["a", "b", "shared.rs"])
+        }), "canonical fix entry owns the latest files and verification command");
+        let mut collision = changed::converge::Batch::default();
+        collision.batch_id = "other".to_owned();
+        check_ok(sync_batches(&path, [], &[collision]).is_err(), "sync refuses to overwrite unrelated work");
+        let unchanged = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.to_string()));
+        check_ok(unchanged == dag::task_file_to_json(&saved).as_str(), "failed sync preserves the file");
+
+        // A successful layer 0 leaves the dependent crate unchecked and the report planned.
+        let root = tmp.path();
+        let fixture = || -> std::io::Result<()> {
+            std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['a', 'b', 'c']\n")?;
+            for (name, deps) in [("a", ""), ("b", ""), ("c", "[dependencies]\na = { path = '../a' }\n")] {
+                let dir = root.join(name);
+                std::fs::create_dir(&dir)?;
+                std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = '{name}'\n{deps}"))?;
+            }
+            Ok(())
+        };
+        if let Err(err) = fixture() {
+            blaze_script::fail(SCRIPT, &err.to_string());
+        }
+        let flags = [
+            "converge", "--layer", "0", "--sync-tasks", "--blaze-bin", "true",
+            "--root", &root.to_string_lossy(), "--file", &path.to_string_lossy(),
+        ].map(str::to_owned);
+        let bounded = match Options::cli(&flags, true) {
+            Ok(options) => options,
+            Err(err) => blaze_script::fail(SCRIPT, &err.0),
+        };
+        let report = execute_and_sync(&bounded);
+        check_ok(report.status() == "planned" && report.green_crates().eq(["a", "b"]),
+            "bounded sync checks only layer zero");
+        let mut green = read_tasks(&path)
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()));
+        check_ok(has(&green, &batch.batch_id, dag::Status::Done), "bounded sync retires checked green fixes");
+        check_ok(has(&green, "other", dag::Status::InProgress), "green keeps unrelated work");
+        let merged = std::slice::from_ref(&batch);
+        for _ in 0..2 {
+            reconcile(&mut green, [], merged);
+        }
+        check_ok(green.tasks.len() == 3 && has(&green, "converge-l0-1-a-1-b-g2", dag::Status::Pending),
+            "recurrence after completion creates exactly one new generation");
+
+        let split = ["a", "b"].map(|name| {
+            let mut single = changed::converge::Batch::default();
+            single.batch_id = format!("converge-l0-1-{name}");
+            single.crates = vec![name.to_owned()];
+            single.ownership_paths = vec![name.to_owned()];
+            single.verify_cmd = format!("blaze check -p {name}");
+            single
+        });
+        green.tasks.push(make_test_task("after-both", dag::Status::Pending, 1,
+            &["converge-l0-1-a-1-b-g2"], &["later/"]));
+        reconcile(&mut green, [], &split);
+        check_ok(!green.tasks.iter().any(|t| t.id.as_str() == "converge-l0-1-a-1-b-g2")
+            && green.tasks.iter().any(|t| t.id.as_str() == "after-both"
+                && t.deps.iter().map(|s| s.as_str()).eq(["converge-l0-1-a", "converge-l0-1-b"]))
+            && split.iter().all(|b| has(&green, &b.batch_id, dag::Status::Pending)),
+            "split redirects dependents to both pending tasks");
+        for task in green.tasks.as_mut_slice() {
+            if task.id.as_str() == "converge-l0-1-a" {
+                task.status = dag::Status::InProgress;
+                task.owner = Some(cap::String::from_str("worker"));
+            }
+        }
+        reconcile(&mut green, [], merged);
+        check_ok(!green.tasks.iter().any(|t| t.id.as_str() == "converge-l0-1-b")
+            && has(&green, "converge-l0-1-a-1-b-g2", dag::Status::Pending)
+            && green.tasks.iter().any(|t| t.id.as_str() == "after-both"
+                && t.deps.iter().map(|s| s.as_str()).eq(["converge-l0-1-a", "converge-l0-1-a-1-b-g2"])),
+            "merge redirects only obsolete pending work to the current generation");
+        check_ok(green.tasks.iter().any(|task| {
+            task.id.as_str() == "converge-l0-1-a" && task.status == dag::Status::InProgress
+                && task.owner.as_deref() == Some("worker")
+                && task.touches.iter().map(|s| s.as_str()).eq(["a"])
+        }), "merge preserves worker ownership");
+        let ready = dag::compute_ready(green.tasks.as_slice(), false);
+        check_ok(ready.deferred_by_conflict.iter().any(|entry| {
+            entry.task.id.as_str() == "converge-l0-1-a-1-b-g2"
+        }), "merged task waits for the active worker");
+        green.tasks.push(make_test_task("converge-l2-1-d", dag::Status::Pending, 1, &[], &["d"]));
+        let mut later = changed::converge::Batch::default();
+        later.batch_id = "converge-l1-1-c".to_owned();
+        later.layer = 1;
+        later.crates = vec!["c".to_owned()];
+        later.ownership_paths = vec!["c".to_owned()];
+        later.verify_cmd = "blaze check -p c".to_owned();
+        reconcile(&mut green, ["a", "b"], &[later]);
+        check_ok(has(&green, "converge-l0-1-a-1-b-g2", dag::Status::Done)
+            && has(&green, "converge-l0-1-a", dag::Status::InProgress)
+            && has(&green, "converge-l1-1-c", dag::Status::Pending)
+            && has(&green, "converge-l2-1-d", dag::Status::Pending),
+            "later halt retires only checked pending work");
+
+        let mut chain = dag::TaskFile { version: 1, tasks: cap::Vec::new() };
+        chain.tasks.push(make_test_task("setup", dag::Status::Pending, 1, &[], &[]));
+        let mut old = make_test_task("converge-l1-a", dag::Status::Pending, 1, &["setup"], &["a/"]);
+        old.owner = Some(cap::String::from_str("worker"));
+        old.branch = Some(cap::String::from_str("work"));
+        old.commit = Some(cap::String::from_str("abc"));
+        old.notes = Some(cap::String::from_str("obsolete"));
+        chain.tasks.push(old);
+        chain.tasks.push(make_test_task("converge-l1-b", dag::Status::Pending, 1,
+            &["setup", "converge-l1-a"], &["b/"]));
+        chain.tasks.push(make_test_task("after-a", dag::Status::Pending, 1, &["converge-l1-a"], &[]));
+        chain.tasks.push(make_test_task("after-both", dag::Status::Pending, 1,
+            &["converge-l1-a", "converge-l1-b"], &[]));
+        batch.layer = 1;
+        batch.batch_id = "converge-l1-1-a-1-b".to_owned();
+        reconcile(&mut chain, [], std::slice::from_ref(&batch));
+        for id in ["after-a", "after-both"] {
+            check_ok(chain.tasks.iter().any(|t| t.id.as_str() == id
+                && t.deps.iter().map(|s| s.as_str()).eq([batch.batch_id.as_str()])),
+                "merge redirects and deduplicates downstream dependencies");
+        }
+        check_ok(chain.tasks.len() == 4 && chain.tasks.iter().any(|task| {
+            task.id.as_str() == batch.batch_id.as_str()
+                && task.deps.iter().map(|s| s.as_str()).eq(["setup"])
+        }), "merged task inherits setup once and drops internal edges");
+        let blocked = dag::compute_ready(chain.tasks.as_slice(), false);
+        check_ok(blocked.ready.iter().map(|t| t.id.as_str()).eq(["setup"]),
+            "setup blocks both the replacement and its dependents");
+        for task in chain.tasks.as_mut_slice() {
+            if task.id.as_str() == "setup" { task.status = dag::Status::Done; }
+        }
+        let waiting = dag::compute_ready(chain.tasks.as_slice(), false);
+        check_ok(waiting.ready.iter().map(|t| t.id.as_str()).eq([batch.batch_id.as_str()]),
+            "after-a waits for the merged batch");
+        reconcile(&mut chain, ["a", "b"], &[]);
+        let released = dag::compute_ready(chain.tasks.as_slice(), false);
+        check_ok(released.ready.iter().map(|t| t.id.as_str()).eq(["after-a", "after-both"]),
+            "completed merged batch releases dependents");
+
+        let mut fork = dag::TaskFile { version: 1, tasks: cap::Vec::new() };
+        fork.tasks.push(make_test_task("setup", dag::Status::Pending, 1, &[], &[]));
+        reconcile(&mut fork, [], std::slice::from_ref(&batch));
+        for task in fork.tasks.as_mut_slice() {
+            if task.id.as_str() == batch.batch_id.as_str() {
+                task.deps.push(cap::String::from_str("setup"));
+            }
+        }
+        reconcile(&mut fork, [], &split);
+        check_ok(split.iter().all(|part| fork.tasks.iter().any(|task| {
+            task.id.as_str() == part.batch_id.as_str()
+                && task.deps.iter().map(|s| s.as_str()).eq(["setup"])
+        })), "every split batch inherits setup");
+
+        for active_target in [true, false] {
+            let mut busy = dag::TaskFile { version: 1, tasks: cap::Vec::new() };
+            busy.tasks.push(make_test_task("setup", dag::Status::Done, 1, &[], &[]));
+            let batches = std::slice::from_ref(&batch);
+            reconcile(&mut busy, [], batches);
+            busy.tasks.push(make_test_task("converge-l1-a", dag::Status::Pending, 1, &["setup"], &[]));
+            let active_id = if active_target {
+                for task in busy.tasks.as_mut_slice() {
+                    if task.id.as_str() == batch.batch_id.as_str() {
+                        task.status = dag::Status::InProgress;
+                    }
+                }
+                batch.batch_id.as_str()
+            } else {
+                busy.tasks.push(make_test_task("worker", dag::Status::InProgress, 1,
+                    &["converge-l1-a"], &[]));
+                "worker"
+            };
+            let before = dag::task_file_to_json(&busy);
+            let Err(err) = converge::materialize(&mut busy, [], batches) else {
+                blaze_script::fail(SCRIPT, "supersession changed an active task");
+            };
+            check_ok(err.message.as_str().contains(active_id), "refusal names the active task");
+            let after = dag::task_file_to_json(&busy);
+            check_ok(before.as_str() == after.as_str(), "refusal preserves active tasks and prerequisites");
+            before.drop_with(alloc);
+            after.drop_with(alloc);
+            err.message.drop_with(alloc);
+            busy.drop_with(alloc);
+        }
+
+        let mut cycle = dag::TaskFile { version: 1, tasks: cap::Vec::new() };
+        reconcile(&mut cycle, [], std::slice::from_ref(&batch));
+        cycle.tasks.push(make_test_task("converge-l1-a", dag::Status::Pending, 1, &[], &[]));
+        for task in cycle.tasks.as_mut_slice() {
+            if task.id.as_str() == batch.batch_id.as_str() {
+                task.deps.push(cap::String::from_str("converge-l1-a"));
+            }
+        }
+        check_ok(converge::materialize(&mut cycle, [], std::slice::from_ref(&batch)).is_err(),
+            "redirecting a prerequisite to its own dependent must fail DAG validation");
+    }
 }
 
 fn check_ok(cond: bool, msg: &str) {
@@ -2460,6 +2986,12 @@ fn check_duplicate_id_and_unknown_field_rejected() {
 }
 
 fn check_paths_conflict_prefix_star_and_boundaries() {
+    let stem = "crates/foo_";
+    let member = "crates/foo_bar";
+    check_ok(
+        dag::paths_conflict(stem, member) && changed::converge::paths_conflict(stem, member),
+        "both DAG and convergence recognize underscore stems",
+    );
     check_ok(dag::paths_conflict("*", "crates/foo/src/lib.rs"), "wildcard conflicts");
     check_ok(
         dag::paths_conflict("crates/blaze-cli/", "crates/blaze-cli/src/main.rs"),
@@ -2524,9 +3056,11 @@ fn check_touches_conflict_exclusion_between_popped_and_in_progress() {
 
         let mut file = dag::TaskFile { version: 1, tasks };
         let ready = dag::compute_ready(file.tasks.as_slice(), false);
-        check_ok(ready.parallel_wave.len() == 2, "parallel wave picks exactly 2 disjoint tasks");
-        check_ok(ready.parallel_wave[0].id.as_str() == "win-a", "first wave task is win-a");
-        check_ok(ready.parallel_wave[1].id.as_str() == "win-b", "second wave task is win-b");
+        let [first, second] = ready.parallel_wave.as_slice() else {
+            blaze_script::fail(SCRIPT, "parallel wave picks exactly 2 disjoint tasks");
+        };
+        check_ok(first.id.as_str() == "win-a", "first wave task is win-a");
+        check_ok(second.id.as_str() == "win-b", "second wave task is win-b");
         check_ok(ready.deferred_by_conflict.len() == 3, "3 tasks deferred by conflict");
 
         let popped1 = dag::exec_pop(
@@ -2612,7 +3146,7 @@ fn check_kahn_forward_wake_and_round_trip() {
 
         let staged_ready = dag::compute_ready(file.tasks.as_slice(), true);
         check_ok(
-            staged_ready.parallel_wave.len() == 1 && staged_ready.parallel_wave[0].id.as_str() == "step-2",
+            matches!(staged_ready.parallel_wave.as_slice(), [task] if task.id.as_str() == "step-2"),
             "staged ready includes step-2",
         );
 
@@ -2635,7 +3169,7 @@ fn check_kahn_forward_wake_and_round_trip() {
             blaze_script::fail(SCRIPT, "done stdout has newly_unlocked list");
         };
         check_ok(unlocked.len() == 1, "done step-1 unlocks exactly 1 task");
-        if let Value::Map(ref item) = unlocked[0] {
+        if let [Value::Map(item)] = unlocked.as_slice() {
             check_ok(
                 matches!(item.get("id"), Some(Value::Text(s)) if s.as_str() == "step-2"),
                 "done step-1 wakes step-2 (not step-3)",
@@ -2689,7 +3223,7 @@ fn check_add_cycle_rejected_without_mutating_file() {
         let res = run_local(&path, &bad_req);
         check_ok(res.is_err(), "adding self-cycle task fails");
         bad_req.deps.clear();
-        bad_req.touches[0] = String::from("././");
+        bad_req.touches = vec![String::from("././")];
         check_ok(run_local(&path, &bad_req).is_err(), "a path that normalizes to empty is rejected");
         bad_req.touches.clear();
         bad_req.owner = Some(String::from("  "));
@@ -2735,12 +3269,13 @@ fn check_canonical_round_trip_serialization() {
         dag::canonicalize(&mut reparsed);
         let canon2 = dag::task_file_to_json(&reparsed);
         check_ok(canon1.as_str() == canon2.as_str(), "canonical JSON round-trips byte-identically");
-        check_ok(reparsed.tasks[0].id.as_str() == "alpha", "tasks sorted by id");
-        check_ok(reparsed.tasks[1].notes.is_none(), "empty notes stripped on canonicalize");
+        let [first, second] = reparsed.tasks.as_slice() else {
+            blaze_script::fail(SCRIPT, "expected two canonical tasks");
+        };
+        check_ok(first.id.as_str() == "alpha", "tasks sorted by id");
+        check_ok(second.notes.is_none(), "empty notes stripped on canonicalize");
         check_ok(
-            reparsed.tasks[1].touches.len() == 2
-                && reparsed.tasks[1].touches[0].as_str() == "crates/a/"
-                && reparsed.tasks[1].touches[1].as_str() == "crates/z/",
+            matches!(second.touches.as_slice(), [a, z] if a.as_str() == "crates/a/" && z.as_str() == "crates/z/"),
             "touches normalized, sorted, and deduplicated",
         );
     }
@@ -2782,10 +3317,16 @@ fn check_typed_input_and_endpoint_validation() {
 fn main() {
     // Capture ambient BLAZE_TASKS_URL once at the process boundary (Rule 75).
     let config = DriverConfig {
-        env_endpoint: std::env::var("BLAZE_TASKS_URL").ok().filter(|v| !v.trim().is_empty()),
+        env_endpoint: match std::env::var("BLAZE_TASKS_URL") {
+            Ok(value) => (!value.trim().is_empty()).then_some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => blaze_script::fail(SCRIPT, "BLAZE_TASKS_URL is not UTF-8"),
+        },
     };
 
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     match raw_args.as_slice() {
         [one] if one == "selftest" => {
             run_all_checks();
@@ -2794,8 +3335,14 @@ fn main() {
         [one] if one == "-h" || one == "--help" => {
             write_stdout(DOC.as_bytes());
         }
+        [cmd, ..] if cmd == "converge" => run_converge(Options::cli(&raw_args, true)),
         [one] => {
-            let parsed = input::parse::<RequestArgs>(one, SCRIPT);
+            let value = input::read(one).unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.0));
+            if value.get("command").and_then(Value::as_str) == Some("converge") {
+                return run_converge(Options::json(&value, true));
+            }
+            let parsed = input::of::<RequestArgs>(&value, "")
+                .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.0));
             let code = dispatch(&parsed, &config);
             if code != 0 {
                 exit(code);
@@ -2811,7 +3358,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, check_add_cycle_rejected_without_mutating_file, check_canonical_round_trip_serialization,
+        check_cycle_detection_reports_exact_cycle, check_dangling_dependency_rejected,
+        check_duplicate_id_and_unknown_field_rejected, check_kahn_forward_wake_and_round_trip,
+        check_paths_conflict_prefix_star_and_boundaries, check_self_dependency_cycle_rejected,
+        check_touches_conflict_exclusion_between_popped_and_in_progress, check_typed_input_and_endpoint_validation,
+        dag, make_frame,
+    };
+
+    #[test]
+    fn convergence_and_task_sync() {
+        super::check_converge();
+    }
 
     #[test]
     fn cycle_detection_reports_exact_cycle() {
@@ -2866,7 +3425,10 @@ mod tests {
     #[test]
     fn repo_live_tasks_json_is_valid_and_canonical() {
         let live = blaze_script::repo_root().join("agents").join("tasks.json");
-        let raw = std::fs::read_to_string(&live).expect("agents/tasks.json exists");
+        let raw = match std::fs::read_to_string(&live) {
+            Ok(raw) => raw,
+            Err(error) => panic!("cannot read {}: {error}", live.display()),
+        };
         let frame = make_frame();
         with alloc = Alloc::of(&frame) {
             let mut parsed = dag::parse_task_file(&raw, "agents/tasks.json")

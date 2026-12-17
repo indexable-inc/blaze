@@ -103,7 +103,8 @@ pub struct BuildScriptExecMachine<'io, 'a, P: Planted<BuildScriptPlant> = NoPlan
     args: &'a [&'a str],
     env: &'a [(&'a str, &'a str)],
     phase: Phase<'io>,
-    cancel_reason: Option<CancelReason>,
+    // Keep a failed termination request until the mandatory wait completes.
+    cancel_reason: Option<Result<CancelReason, ProcsReqError>>,
     plant: P,
 }
 
@@ -242,32 +243,30 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
             }
             // Regardless of whether `KillReq` succeeded or raced with a natural exit
             // (`AlreadyExited`), unconditionally reap the linear handle via `WaitExitReq`.
-            (Phase::Cancelling(child), ProcsAns::Killed(_)) => Turn::Ask {
+            (Phase::Cancelling(child), ProcsAns::Killed(killed)) => Turn::Ask {
                 request: ProcsReq::WaitExit(child.wait_exit()),
                 next: Self {
                     program,
                     args,
                     env,
                     phase: Phase::Reaping,
-                    cancel_reason,
+                    cancel_reason: match killed {
+                        Ok(()) | Err(ProcsReqError::AlreadyExited) => cancel_reason,
+                        Err(err) => Some(Err(err)),
+                    },
                     plant,
                 },
             },
             (Phase::Reaping, ProcsAns::Exited(Ok(exit))) => {
-                if let Some(reason) = cancel_reason {
-                    Turn::Fail(BuildScriptMachineError::Cancelled { reason, exit: Some(exit) })
-                } else if exit.is_success() {
-                    Turn::Done(BuildScriptExecOutcome { exit })
-                } else {
-                    Turn::Fail(BuildScriptMachineError::NonZeroExit { exit })
+                match cancel_reason {
+                    Some(Err(err)) => Turn::Fail(BuildScriptMachineError::Process(err)),
+                    Some(Ok(reason)) => Turn::Fail(BuildScriptMachineError::Cancelled { reason, exit: Some(exit) }),
+                    None if exit.is_success() => Turn::Done(BuildScriptExecOutcome { exit }),
+                    None => Turn::Fail(BuildScriptMachineError::NonZeroExit { exit }),
                 }
             }
             (Phase::Reaping, ProcsAns::Exited(Err(err))) => {
-                if let Some(reason) = cancel_reason {
-                    Turn::Fail(BuildScriptMachineError::Cancelled { reason, exit: None })
-                } else {
-                    Turn::Fail(BuildScriptMachineError::Process(err))
-                }
+                Turn::Fail(BuildScriptMachineError::Process(err))
             }
             (Phase::ReapingUnexpected { extra: Some(child), message }, ProcsAns::Exited(_)) => {
                 Turn::Ask {
@@ -346,7 +345,7 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                             args,
                             env,
                             phase: Phase::Cancelling(child),
-                            cancel_reason: Some(stopped.reason),
+                            cancel_reason: Some(Ok(stopped.reason)),
                             plant,
                         },
                     })
@@ -358,7 +357,7 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                             args,
                             env,
                             phase: Phase::Reaping,
-                            cancel_reason: Some(stopped.reason),
+                            cancel_reason: Some(Ok(stopped.reason)),
                             plant,
                         },
                     })
@@ -371,7 +370,7 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                     args,
                     env,
                     phase: Phase::Reaping,
-                    cancel_reason: Some(cancel_reason.unwrap_or(stopped.reason)),
+                    cancel_reason: cancel_reason.or(Some(Ok(stopped.reason))),
                     plant,
                 },
             }),
@@ -383,7 +382,7 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                         args,
                         env,
                         phase: Phase::ReapingUnexpected { extra: None, message },
-                        cancel_reason: Some(cancel_reason.unwrap_or(stopped.reason)),
+                        cancel_reason: cancel_reason.or(Some(Ok(stopped.reason))),
                         plant,
                     },
                 })
@@ -398,6 +397,7 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
 
 #[cfg(test)]
 mod tests {
+    use crate::TestValue as _;
     use blaze_own::{Alloc, testing::heap, with_brand};
     use bstd::machine::{
         CancelAction, CancelReason, DriveError, DriveOpts, GraceBudget, Handler, Machine, Perform,
@@ -405,7 +405,7 @@ mod tests {
     };
     use bstd::procs::Signal;
     use bstd::procs::req::{
-        ExitCode, ProcsReq, ProcsReqError, SimProcsHandler, SimProcsOpts, SpawnOpts, SpawnReq,
+        ExitCode, ProcsAns, ProcsReq, ProcsReqError, SimProcsHandler, SimProcsOpts, SpawnOpts, SpawnReq,
     };
 
     use super::{
@@ -425,7 +425,7 @@ mod tests {
                 SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc });
             handler
                 .register("/build/script", ExitCode::Code(0))
-                .expect("register build script");
+                .required("register build script");
 
             let child = match Handler::perform(
                 &mut handler,
@@ -436,9 +436,9 @@ mod tests {
                 }),
                 core::convert::identity,
             )
-            .expect("infallible handler")
+            .required("infallible handler")
             {
-                Perform::Answered(res) => res.expect("spawn ok"),
+                Perform::Answered(res) => res.required("spawn ok"),
                 Perform::Stopped(_) => unreachable!("SimProcsHandler does not stop"),
             };
             let child_slot = child.slot();
@@ -465,7 +465,7 @@ mod tests {
                             assert!(matches!(next.phase(), Phase::Cancelling(_)));
                         }
                         turn = match Handler::perform(&mut handler, request, core::convert::identity)
-                            .expect("infallible handler")
+                            .required("infallible handler")
                         {
                             Perform::Answered(ans) => next.resume(ans, &mut ()),
                             Perform::Stopped(_) => unreachable!("SimProcsHandler does not stop"),
@@ -484,7 +484,7 @@ mod tests {
             out_sig = sig;
         });
 
-        (out_err.expect("cancellation produced typed error"), out_sig)
+        (out_err.required("cancellation produced typed error"), out_sig)
     }
 
     #[test]
@@ -497,7 +497,7 @@ mod tests {
                 SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc });
             handler
                 .register("/build/ok-script", ExitCode::Code(0))
-                .expect("register ok script");
+                .required("register ok script");
 
             let machine = BuildScriptExecMachine::new(SpawnOpts {
                 program: "/build/ok-script",
@@ -521,7 +521,7 @@ mod tests {
                 SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc });
             handler
                 .register("/build/fail-script", ExitCode::Code(1))
-                .expect("register fail script");
+                .required("register fail script");
 
             let machine = BuildScriptExecMachine::new(SpawnOpts {
                 program: "/build/fail-script",
@@ -552,6 +552,15 @@ mod tests {
             );
             assert_eq!(handler.finish_check(), Ok(()));
         });
+    }
+
+    #[test]
+    fn cancellation_cannot_hide_a_failed_reap() {
+        let mut machine = BuildScriptExecMachine::new(SpawnOpts { program: "/demo", args: &[], env: &[] });
+        machine.phase = Phase::Reaping;
+        machine.cancel_reason = Some(Ok(CancelReason::Cancelled));
+        let turn = machine.resume(ProcsAns::Exited(Err(ProcsReqError::OutOfMemory)), &mut ());
+        assert!(matches!(turn, Turn::Fail(BuildScriptMachineError::Process(ProcsReqError::OutOfMemory))));
     }
 
     #[test]

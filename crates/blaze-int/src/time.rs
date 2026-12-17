@@ -126,16 +126,20 @@ impl Deadline {
         self.0
     }
 
-    /// What is left of it at `now`: zero once it has passed.
+    /// Time remaining at `now`. A passed deadline has zero left and
+    /// [`Deadline::NEVER`] always has [`Nanos::MAX`] left.
     #[blaze::pure]
     pub const fn left(self, now: Nanos) -> Nanos {
-        self.0.saturating_sub(now)
+        match self.finite() {
+            Some(deadline) => deadline.0.saturating_sub(now),
+            None => Nanos::MAX,
+        }
     }
 
     /// Whether it has passed at `now`.
     #[blaze::pure]
     pub const fn passed(self, now: Nanos) -> bool {
-        now.0 >= (self.0).0
+        self.finite().is_some() && now.0 >= (self.0).0
     }
 
     /// `None` for [`Deadline::NEVER`]: the form a wait takes (`None` waits with no limit).

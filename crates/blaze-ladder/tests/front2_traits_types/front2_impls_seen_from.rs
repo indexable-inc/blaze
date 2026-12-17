@@ -28,6 +28,7 @@
 //! ```
 //! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::buckets::{Buckets, Seen};
@@ -111,33 +112,33 @@ fn check<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, target: LowerTarg
 
 #[test]
 fn a_body_sees_its_crates_impls_whichever_is_checked_first() {
-    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "probe", dir: "/probe/", root: "/probe/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let core = crates.iter().position(|c| c.name == "core").expect("the toolchain's `core`");
+    let core = crates.iter().position(|c| c.name == "core").must("the toolchain's `core`");
     let program = 0usize;
     let imp = names
         .items(core)
         .map(|(k, _, _)| k)
         .find(|&k| names.item_text(k).is_some_and(|t| t.impl_header.is_some_and(|h| h.contains("ErrorKind") && !h.contains(" for ")) && t.text.contains("fn from_prim")))
-        .expect("core's `impl ErrorKind` with `from_prim`");
-    let g = names.items(program).map(|(k, _, _)| k).find(|&k| names.item_text(k).is_some_and(|t| t.text.starts_with("fn g()"))).expect("the program's `fn g`");
+        .must("core's `impl ErrorKind` with `from_prim`");
+    let g = names.items(program).map(|(k, _, _)| k).find(|&k| names.item_text(k).is_some_and(|t| t.text.starts_with("fn g()"))).must("the program's `fn g`");
     let prepared = Prepares::new_in(blaze_own::testing::bump());
 
     // (planted, core's body first)
     for (planted, core_first) in [(false, true), (false, false), (true, false)] {
         let mut front = Front2::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
-        let mine_impl = front.index.impls.iter().find(|at| at.krate == program && at.header.contains("Mine")).map(|at| checker_of(at.key)).expect("the program's `impl PartialEq<Mine> for u32`");
+        let mine_impl = front.index.impls.iter().find(|at| at.krate == program && at.header.contains("Mine")).map(|at| checker_of(at.key)).must("the program's `impl PartialEq<Mine> for u32`");
         let mut store = Store::new(front.index.lang("sized"), front.frame, a);
         store.pointers = Pointers::find(&front.index, front.resolver);
         let mut buckets = Some(Buckets::for_source_in(&names, &front.index, blaze_own::testing::heap().alloc()));
@@ -148,8 +149,8 @@ fn a_body_sees_its_crates_impls_whichever_is_checked_first() {
         }
         let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
-        let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
-        let eq = checker_of(front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)"));
+        let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").must("`from_prim` filed as a member of `impl ErrorKind`");
+        let eq = checker_of(front.index.lang("eq").must("core's `eq` lang item (`PartialEq`)"));
         let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
         let (from_prim, g_got) = match core_first {
             true => {

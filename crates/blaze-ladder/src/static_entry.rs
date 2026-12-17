@@ -107,7 +107,7 @@ impl fmt::Display for StaticRecordError {
     }
 }
 
-impl core::error::Error for StaticRecordError {}
+impl std::error::Error for StaticRecordError {}
 
 /// What a `DataTarget::Fn` word in a static or thread-local template points at.
 pub enum StaticFnTarget<'a, 's> {
@@ -120,6 +120,12 @@ pub enum StaticFnTarget<'a, 's> {
 enum DeclaredName<'a, 'd> {
     Borrowed(&'d [u8]),
     Target(Covariant<'a, CapVec<u8>>),
+}
+
+impl PartialEq for DeclaredName<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
 }
 
 impl DeclaredName<'_, '_> {
@@ -197,8 +203,9 @@ where
     if !kind.thread_local {
         return Err(StaticRecordError::NotThreadLocal);
     }
-    if let Some(n) = value.allocs.iter().skip(1).position(|a| a.mutable) {
-        return Err(StaticRecordError::SharedMutable { alloc: n as u32 + 1 });
+    if let Some((n, _)) = value.allocs.iter().enumerate().skip(1).find(|(_, a)| a.mutable) {
+        let alloc = u32::try_from(n).map_err(|_| StaticRecordError::TooLarge { what: "allocation index" })?;
+        return Err(StaticRecordError::SharedMutable { alloc });
     }
     datum_entry(value, Place::ReadOnly, true, &mut fn_target, &mut vtable_target, &mut foreign_static, extra_declared, vtables, alloc)
 }
@@ -226,18 +233,25 @@ where
     let mut starts = with alloc = alloc { guard(CapVec::with_capacity(value.allocs.len()), alloc) };
     let mut end = 0u64;
     let mut align = first.align;
+    let too_large = |what| StaticRecordError::TooLarge { what };
     for a in value.allocs.iter() {
-        let at = end.next_multiple_of(1u64 << a.align);
-        with alloc = alloc { starts.0.push(at) };
-        end = at + a.bytes.len() as u64;
+        let at = 1u64.checked_shl(u32::from(a.align))
+            .and_then(|boundary| blaze_mem::align::checked_align_up_u64(end, boundary))
+            .ok_or_else(|| too_large("value"))?;
+        let start = u32::try_from(at).map_err(|_| too_large("value"))?;
+        with alloc = alloc { starts.0.push(start) };
+        let size = u64::try_from(a.bytes.len()).map_err(|_| too_large("value"))?;
+        end = at.checked_add(size).ok_or_else(|| too_large("value"))?;
         align = align.max(a.align);
     }
-    let len = usize::try_from(end).ok().filter(|&n| u32::try_from(n).is_ok()).ok_or(StaticRecordError::TooLarge { what: "value" })?;
+    let len = u32::try_from(end).map_err(|_| too_large("value"))?;
+    let len = usize::try_from(len).map_err(|_| too_large("value"))?;
     let mut d = Datum::new_in(place, align, alloc);
-    d.bytes.resize(len, 0);
-    for (n, a) in value.allocs.iter().enumerate() {
-        let at = starts.0[n] as usize;
-        d.bytes[at..at + a.bytes.len()].copy_from_slice(&a.bytes);
+    with alloc = alloc { d.bytes.resize(len, 0); }
+    for (a, &start) in value.allocs.iter().zip(starts.0.iter()) {
+        let at = usize::try_from(start).map_err(|_| too_large("value"))?;
+        let end = at.checked_add(a.bytes.len()).ok_or_else(|| too_large("value"))?;
+        d.bytes.as_mut_slice().get_mut(at..end).ok_or_else(|| too_large("value"))?.copy_from_slice(&a.bytes);
     }
     let mut statics = guard(CapVec::new(), alloc);
     let mut declared = with alloc = alloc {
@@ -245,27 +259,31 @@ where
         rows.0.extend_from_iter(extra_declared.iter().map(|row| (row.tabled, DeclaredName::Borrowed(row.name))));
         rows
     };
-    for (n, a) in value.allocs.iter().enumerate() {
+    for (n, (a, &start)) in value.allocs.iter().zip(starts.0.iter()).enumerate() {
+        let alloc_idx = u32::try_from(n).map_err(|_| too_large("allocation index"))?;
         for (r, reloc) in a.relocs.iter().enumerate() {
-            let refused = StaticRecordError::Reloc { alloc: n as u32, reloc: r as u32 };
-            let off = reloc.offset as usize;
-            if off.checked_add(8).is_none_or(|e| e > a.bytes.len()) {
+            let reloc_idx = u32::try_from(r).map_err(|_| too_large("relocation index"))?;
+            let refused = StaticRecordError::Reloc { alloc: alloc_idx, reloc: reloc_idx };
+            let off = usize::try_from(reloc.offset).map_err(|_| refused)?;
+            if off.checked_add(8).map_or(true, |e| e > a.bytes.len()) {
                 return Err(refused);
             }
-            let at = starts.0[n] as usize + off;
+            let at = start.checked_add(reloc.offset).ok_or(refused)?;
+            let end = at.checked_add(8).ok_or(refused)?;
+            let begin = usize::try_from(at).map_err(|_| refused)?;
+            let end = usize::try_from(end).map_err(|_| refused)?;
+            let bytes = d.bytes.as_mut_slice().get_mut(begin..end).ok_or(refused)?;
             let mut word = [0u8; 8];
-            word.copy_from_slice(&d.bytes[at..at + 8]);
+            word.copy_from_slice(bytes);
             let addend = i64::from_le_bytes(word);
-            d.bytes[at..at + 8].fill(0);
-            // `at` is under the datum's length, which fits a u32.
-            let at = at as u32;
+            bytes.fill(0);
             let (target, addend) = match reloc.target {
                 DataTarget::Local(0) if template => {
-                    return Err(StaticRecordError::SelfPointer { alloc: n as u32, at: reloc.offset });
+                    return Err(StaticRecordError::SelfPointer { alloc: alloc_idx, at: reloc.offset });
                 }
                 DataTarget::Local(m) => {
-                    let start = *starts.0.get(m as usize).ok_or(refused)?;
-                    (OWN_DATUM, addend.checked_add(start as i64).ok_or(refused)?)
+                    let start = *starts.0.get(usize::try_from(m).map_err(|_| refused)?).ok_or(refused)?;
+                    (OWN_DATUM, addend.checked_add(i64::from(start)).ok_or(refused)?)
                 }
                 DataTarget::Static(k) => {
                     if let Some((cname, weak)) = foreign_static(k) {
@@ -277,7 +295,6 @@ where
                     }
                 }
                 DataTarget::Fn(key) => {
-                    let alloc_idx = u32::try_from(n).unwrap_or(u32::MAX);
                     match fn_target(key)
                         .map_err(|error| StaticRecordError::FnName { alloc: alloc_idx, at: reloc.offset, error })?
                         .ok_or(StaticRecordError::Fn { alloc: alloc_idx, at: reloc.offset })?
@@ -294,18 +311,16 @@ where
                     }
                 }
                 DataTarget::Vtable(key) => {
-                    let alloc_idx = u32::try_from(n).unwrap_or(u32::MAX);
                     let symbol = vtable_target(key)
                         .map_err(|error| StaticRecordError::VtableName { alloc: alloc_idx, at: reloc.offset, error })?
                         .ok_or(StaticRecordError::Vtable { alloc: alloc_idx, at: reloc.offset })?;
                     (d.target(Target { space: Space::Vtable, symbol }), addend)
                 }
             };
-            d.words.push(Word { at, target, addend });
+            with alloc = alloc { d.words.push(Word { at, target, addend }); }
         }
     }
     let sealed = d.seal().map_err(StaticRecordError::Datum)?;
-    let too_large = |what| StaticRecordError::TooLarge { what };
     let mut out = EncodedRecord::new_in(alloc);
     out.extend_from_slice(&STATIC_ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
@@ -314,12 +329,11 @@ where
     let datum_start = out.len();
     sealed.encode(&mut out);
     let datum_len = u32::try_from(out.len() - datum_start).map_err(|_| too_large("datum"))?;
-    out[datum_len_at..datum_start].copy_from_slice(&datum_len.to_le_bytes());
+    out.as_mut_slice().get_mut(datum_len_at..datum_start).ok_or_else(|| too_large("datum"))?.copy_from_slice(&datum_len.to_le_bytes());
     declared.0.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
-    let groups = declared.0.chunk_by(|a, b| a.0 == b.0 && a.1.as_slice() == b.1.as_slice());
-    out.extend_from_slice(&u32::try_from(groups.clone().count()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
-    for group in groups {
-        let (tabled, name) = &group[0];
+    declared.0.dedup_with(drop);
+    out.extend_from_slice(&u32::try_from(declared.0.len()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
+    for (tabled, name) in declared.0.iter() {
         out.extend_from_slice(&tabled.0.to_le_bytes());
         let name = name.as_slice();
         out.extend_from_slice(&u32::try_from(name.len()).map_err(|_| too_large("declared instance's name"))?.to_le_bytes());
@@ -360,7 +374,7 @@ impl<'b> StaticEntryView<'b> {
         if form != ENTRY_FORM {
             return Err(EntryError::Form { found: form });
         }
-        let len = c.u32("datum's length")? as usize;
+        let len = c.size("datum's length")?;
         let datum = DatumView::read(c.take(len, "datum")?).map_err(EntryError::Datum)?;
         let (declared, count) = c.declared_block()?;
         let statics = c.statics_block()?;
@@ -483,7 +497,7 @@ pub fn each_vtable_datum<'e, E>(entry: &'e [u8], mut each: impl FnMut(Symbol, &'
 pub fn entry_record(entry: &[u8]) -> Result<&[u8], EntryError> {
     match entry.get(..8) {
         Some(magic) if magic == STATIC_ENTRY_MAGIC => Ok(StaticEntryView::read(entry)?.datum.encoded()),
-        _ => Ok(super::EntryView::read(entry)?.record.bytes()),
+        Some(_) | None => Ok(super::EntryView::read(entry)?.record.bytes()),
     }
 }
 
@@ -529,12 +543,12 @@ mod tests {
     /// Prints "template: read-only, 26 bytes, one own word at +24; a thread-local as a static, a shared mutable, a self pointer and a plain static refused".
     #[test]
     fn a_thread_local_is_a_read_only_template_and_never_a_static() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let tls = StaticItem { thread_local: true, mutable: false, extern_weak: false };
-        let made = make_template_entry(&value(false, DataTarget::Local(1)), tls, alloc).expect("the template");
-        let view = StaticEntryView::read(&made).expect("the template's entry reads as a static's");
+        let made = crate::must_ok(make_template_entry(&value(false, DataTarget::Local(1)), tls, alloc), "the template");
+        let view = crate::must_ok(StaticEntryView::read(&made), "the template's entry reads as a static's");
         assert_eq!((view.datum.place(), view.datum.bytes().len(), view.datum.words()), (Place::ReadOnly, 26, 1));
         let word = view.datum.word(0);
         assert_eq!((word.at, word.target, word.addend), (0, OWN_DATUM, 24), "the pointer names the string inside the datum");
@@ -556,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_fn_word_names_its_slot_and_declares_its_instance() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let key = blaze_build::InstanceKey(blaze_ids::ContentId([7; 32]));
@@ -578,21 +592,21 @@ mod tests {
                 let name = with alloc = alloc { super::Covariant::new(CapVec::from_slice(&expected), alloc) };
                 Ok(Some(StaticFnTarget::Instance { tabled: item, name }))
             };
-            let made = if thread_local {
+            let made = crate::must_ok(if thread_local {
                 make_template_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
             } else {
                 make_static_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
-            }.expect("a fn word has a place in both kinds of datum");
-            let view = StaticEntryView::read(&made).expect("the entry reads");
+            }, "a fn word has a place in both kinds of datum");
+            let view = crate::must_ok(StaticEntryView::read(&made), "the entry reads");
             assert_eq!(view.datum.place(), Place::ReadOnly);
             assert_eq!((view.datum.words(), view.datum.targets()), (1, 1));
             assert_eq!(view.datum.word(0), Word { at: 0, target: 0, addend: 0 });
             assert_eq!(view.datum.target(0), Target { space: Space::Func, symbol: crate::symbols::fn_symbol_of_name(&expected) });
             let mut declared = std::vec::Vec::new();
-            view.each_declared(|row| {
+            crate::must_ok(view.each_declared(|row| {
                 declared.push((row.tabled, row.name));
                 Ok::<(), ()>(())
-            }, |_| ()).expect("the declared instance reads");
+            }, |_| ()), "the declared instance reads");
             assert_eq!(declared, [(item, expected.as_slice())]);
         }
         std::println!("a static fn word names Space::Func and declares its instance name");
@@ -600,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_foreign_fn_word_names_outside_and_omits_declared() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let key = blaze_build::InstanceKey(blaze_ids::ContentId([9; 32]));
@@ -611,13 +625,12 @@ mod tests {
                 assert_eq!(asked, key);
                 Ok(Some(StaticFnTarget::Foreign { symbol: "ring_core_0_17_14__p384_elem_mul_mont", weak: false }))
             };
-            let made = if thread_local {
+            let made = crate::must_ok(if thread_local {
                 make_template_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
             } else {
                 make_static_entry_with_targets(&value, kind, target, |_| Ok(None), |_| None, &[], &[], alloc)
-            }
-            .expect("a foreign fn word has a place in both kinds of datum");
-            let view = StaticEntryView::read(&made).expect("the entry reads");
+            }, "a foreign fn word has a place in both kinds of datum");
+            let view = crate::must_ok(StaticEntryView::read(&made), "the entry reads");
             assert_eq!(view.datum.place(), Place::ReadOnly);
             assert_eq!((view.datum.words(), view.datum.targets()), (1, 1));
             assert_eq!(view.datum.word(0), Word { at: 0, target: 0, addend: 0 });
@@ -626,21 +639,20 @@ mod tests {
                 Target { space: Space::Outside, symbol: blaze_code::record::Symbol::of_name("ring_core_0_17_14__p384_elem_mul_mont") }
             );
             let mut declared = 0usize;
-            view.each_declared(
+            crate::must_ok(view.each_declared(
                 |_| {
                     declared += 1;
                     Ok::<(), ()>(())
                 },
                 |_| (),
-            )
-            .expect("the declared list reads");
+            ), "the declared list reads");
             assert_eq!(declared, 0, "foreign fn words must not be declared as internal Rust bodies");
         }
     }
 
     #[test]
     fn a_vtable_word_names_its_table_and_carries_its_datum() {
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let vkey = blaze_build::vtable::VtableKey(blaze_ids::ContentId([9; 32]));
@@ -650,28 +662,30 @@ mod tests {
         assert_eq!(make_static_entry(&value, kind, alloc).map(|_| ()), Err(StaticRecordError::Vtable { alloc: 0, at: 0 }));
 
         let mut vd = blaze_code::datum::Datum::new_in(Place::ReadOnly, 3, alloc);
-        vd.bytes.extend_from_slice(&[0; 24]);
-        let sealed = vd.seal().expect("vtable datum seals");
-        let mut vbytes = blaze_own::Vec::new_in(alloc);
-        sealed.encode(&mut vbytes);
+        with alloc = alloc { vd.bytes.extend_from_slice(&[0; 24]); }
+        let sealed = crate::must_ok(vd.seal(), "vtable datum seals");
+        let mut vbytes = crate::guarded::OwnedVec::new_in(alloc);
+        sealed.encode(&mut (&mut *vbytes, alloc));
         let carried = [super::VtableDatum { symbol: vsym, datum: vbytes.as_slice() }];
         let item = ItemKey(22);
         let mut fn_name = [0u8; 20];
         fn_name[..16].copy_from_slice(&item.0.to_le_bytes());
         let extra = [super::Declared { tabled: item, name: &fn_name }];
 
-        let made = make_static_entry_with_targets(&value, kind, |_| Ok(None), |asked| Ok((asked == vkey).then_some(vsym)), |_| None, &extra, &carried, alloc)
-            .expect("a vtable word builds into a static entry");
-        let view = StaticEntryView::read(&made).expect("static entry reads");
+        let made = crate::must_ok(
+            make_static_entry_with_targets(&value, kind, |_| Ok(None), |asked| Ok((asked == vkey).then_some(vsym)), |_| None, &extra, &carried, alloc),
+            "a vtable word builds into a static entry",
+        );
+        let view = crate::must_ok(StaticEntryView::read(&made), "static entry reads");
         assert_eq!(view.datum.target(0), Target { space: Space::Vtable, symbol: vsym });
         let mut got_vtables = guard(CapVec::new(), alloc);
         let mut named = guard(CapVec::new(), alloc);
         with alloc = alloc {
-            super::each_vtable_datum(&made, |sym, bytes| {
+            crate::must_ok(super::each_vtable_datum(&made, |sym, bytes| {
                 got_vtables.0.push((sym, bytes));
                 Ok::<(), ()>(())
-            }, |_| ()).expect("each_vtable_datum reads static entry");
-            super::each_static_named(&made, |sym| named.0.push(sym)).expect("each_static_named");
+            }, |_| ()), "each_vtable_datum reads static entry");
+            crate::must_ok(super::each_static_named(&made, |sym| named.0.push(sym)), "each_static_named");
         }
         assert_eq!(got_vtables.0.as_slice(), [(vsym, vbytes.as_slice())]);
         assert_eq!(named.0.as_slice(), [vsym]);
@@ -698,7 +712,7 @@ mod tests {
             }
         }
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let words = |values: &[u64]| values.iter().flat_map(|n| n.to_le_bytes()).collect();
         let fill = |second_offset: u64| {
@@ -712,14 +726,15 @@ mod tests {
                         DataReloc { offset: 16, target: DataTarget::Static(OTHER_ITEM) }] },
                 DataAlloc { align: 0, mutable: false, bytes: b"/ab".to_vec(), relocs: vec![] },
             ] };
-            let entry = make_static_entry(&value, StaticItem { mutable: false, thread_local: false, extern_weak: false }, erased.handle()).expect("the slice's entry");
-            let datum = StaticEntryView::read(&entry).expect("the slice's datum").datum;
+            let kind = StaticItem { mutable: false, thread_local: false, extern_weak: false };
+            let entry = crate::must_ok(make_static_entry(&value, kind, erased.handle()), "the slice's entry");
+            let datum = crate::must_ok(StaticEntryView::read(&entry), "the slice's datum").datum;
             let mut bytes = vec![0; datum.bytes().len()];
-            datum::fill(&datum, static_symbol(ItemKey(23)), OWN, &mut OtherStatic, &mut bytes).expect("place the slice");
+            crate::must_ok(datum::fill(&datum, static_symbol(ItemKey(23)), OWN, &mut OtherStatic, &mut bytes), "place the slice");
             bytes
         };
         let second_is_cdef = |bytes: &[u8]| {
-            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let word = |at: usize| u64::from_le_bytes(crate::must_ok(bytes[at..at + 8].try_into(), "eight-byte word"));
             assert_eq!((word(0), word(8)), (OWN + 16, 2), "the outer slice names its two elements");
             assert_eq!((word(16), word(24)), (OWN + 48 + 1, 2), "the first string starts inside the local allocation");
             assert_eq!(&bytes[49..51], b"ab");
@@ -738,7 +753,7 @@ mod tests {
         use blaze_emit::{Named, Names, Outside};
         use crate::code_records::{ForeignStatic, InstanceNames};
 
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
 
@@ -771,14 +786,12 @@ mod tests {
             }],
         };
         let kind = StaticItem { thread_local: false, mutable: false, extern_weak: false };
-        let foreign = |k| match k {
-            k if k == weak_key => Some(("weak_ext", true)),
-            k if k == strong_key => Some(("strong_ext", false)),
-            _ => None,
-        };
-        let entry = make_static_entry_with_targets(&value, kind, |_| Ok(None), |_| Ok(None), foreign, &[], &[], alloc)
-            .expect("foreign static pointers in static initializer");
-        let view = StaticEntryView::read(&entry).expect("entry reads");
+        let foreign = |k| c_statics.iter().find(|s| s.item == k).map(|s| (s.name, s.weak));
+        let entry = crate::must_ok(
+            make_static_entry_with_targets(&value, kind, |_| Ok(None), |_| Ok(None), foreign, &[], &[], alloc),
+            "foreign static pointers in static initializer",
+        );
+        let view = crate::must_ok(StaticEntryView::read(&entry), "entry reads");
         assert_eq!(view.datum.targets(), 2);
         assert_eq!(view.datum.target(0), Target { space: Space::Outside, symbol: Symbol::of_name("strong_ext") });
         assert_eq!(view.datum.target(1), Target { space: Space::WeakOutside, symbol: Symbol::of_name("weak_ext") });

@@ -137,7 +137,7 @@ pub(crate) enum Access {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TablePlant {
     /// The table as it is.
-    #[cfg_attr(not(test), allow(dead_code, reason = "the clean run of descriptors/tests.rs's controls"))]
+    #[cfg(test)]
     None,
     /// A keep compares no forget: a descriptor opened before a forget of its name is kept after
     /// it, so a read after the driver's change reads the file the change replaced.
@@ -190,7 +190,6 @@ impl<H: Send + Sync + 'static> Table<H> {
     /// A table of at most `bound` descriptors, empty: a driver whose reads are elsewhere (io_uring's,
     /// on its ring) allocates no shard's table for it.
     pub(crate) fn new(bound: usize) -> Table<H> {
-        assert!(bound > 0, "a table of descriptors keeps at least one");
         Table {
             found: SharedMap::new(SharedMapOpts { name: "core.descriptors.found", hasher: FixedState, alloc: Global, capacity: None }),
             owned: Lock::new(
@@ -234,6 +233,10 @@ impl<H: Send + Sync + 'static> Table<H> {
     /// kept one, and `opened` closes as this call returns; one a forget may have let go while it
     /// opened is the read's alone, kept by nothing.
     pub(crate) fn keep(&self, key: Key, opening: Opening, opened: Arc<H>, plant: impl Planted<TablePlant>) -> Arc<H> {
+        if self.bound == 0 {
+            self.closed.fetch_add(1, Ordering::Relaxed);
+            return opened;
+        }
         let (file, let_go) = {
             let mut owned = self.owned.lock();
             let pinned = self.found.pin();
@@ -258,13 +261,13 @@ impl<H: Send + Sync + 'static> Table<H> {
                         evicted = owned.files.remove(&oldest);
                     }
                 }
-                if plant.has(TablePlant::Lingers)
-                    && let Some(evicted) = evicted.take()
-                {
-                    owned.lingering.push(evicted);
-                    self.closed.fetch_add(1, Ordering::Relaxed);
+                if plant.has(TablePlant::Lingers) {
+                    if let Some(evicted) = evicted.take() {
+                        owned.lingering.push(evicted);
+                        self.closed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+                let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                 // alloc: an entry of each half, once a descriptor kept.
                 pinned.insert((key.0.share(), key.1, key.2), Found { file: Arc::downgrade(&opened), used: AtomicU64::new(now) }); // clone: a refcount
                 owned.files.insert(key, Arc::clone(&opened)); // clone: a refcount, the table's
@@ -298,7 +301,7 @@ impl<H: Send + Sync + 'static> Table<H> {
         owned.files.retain(|(kept, _, _), _| !kept.is_under(name));
         let gone = before - owned.files.len();
         drop(owned);
-        self.closed.fetch_add(gone as u64, Ordering::Relaxed);
+        self.closed.fetch_add(crate::wide_len(gone), Ordering::Relaxed);
     }
 
     /// Descriptors let go since the table was made.
@@ -415,9 +418,11 @@ impl Descriptors {
 /// The process's descriptor limit, as a count of descriptors.
 #[cfg(unix)]
 fn limit() -> usize {
-    let limit = crate::raw::nofile()
-        .expect("getrlimit(RLIMIT_NOFILE) into a live rlimit fails only for an unknown resource");
-    usize::try_from(limit).unwrap_or(usize::MAX)
+    match crate::raw::nofile() {
+        Ok(limit) => usize::try_from(limit).unwrap_or(usize::MAX),
+        // With no known budget, keep only the single descriptor minimum in `new`.
+        Err(_) => 0,
+    }
 }
 
 /// Windows has no small per-process limit of handles (about 16 million), and WASI none blaze

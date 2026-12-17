@@ -114,25 +114,21 @@ fn mark_protected_generations<'id, A: Allocator>(
             if log.get_generation(cur_id).is_none() {
                 break;
             }
-            live_gens
-                .try_insert(alloc, cur_id, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            live_gens.try_insert(alloc, cur_id, ())?;
             if remaining == 0 {
                 break;
             }
             remaining -= 1;
             match log.get_generation(cur_id).and_then(|g| g.parent) {
                 Some(pid) if !live_gens.contains_key(&pid) => cur_id = pid,
-                _ => break,
+                Some(_) | None => break,
             }
         }
     }
 
     for g in log.generations() {
         if g.pinned {
-            live_gens
-                .try_insert(alloc, g.id, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            live_gens.try_insert(alloc, g.id, ())?;
         }
     }
     Ok(())
@@ -163,20 +159,10 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
         )?,
         |m| m.free(alloc),
     );
-    for g in log.generations() {
-        if live_gens.contains_key(&g.id) {
-            for binding in g.bindings.as_slice() {
-                live_apps
-                    .try_insert(alloc, binding.app_hash, ())
-                    .map_err(|_| ProfileError::AllocFailed)?;
-            }
-        }
-    }
-    for pin in log.directory_pins() {
-        live_apps
-            .try_insert(alloc, pin.app_hash, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
-    }
+    log.visit_apps(alloc, |id| live_gens.contains_key(&id), |app_hash| {
+        live_apps.try_insert(alloc, app_hash, ())?;
+        Ok(())
+    })?;
 
     let mut live_records = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
@@ -189,9 +175,7 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
     for manifest in registry.installed_apps() {
         if live_apps.contains_key(&manifest.root_hash) {
             for rec in manifest.view().code_records {
-                live_records
-                    .try_insert(alloc, rec.record_hash, ())
-                    .map_err(|_| ProfileError::AllocFailed)?;
+                live_records.try_insert(alloc, rec.record_hash, ())?;
             }
         }
     }
@@ -274,7 +258,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
     let mut dead_gen_set = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
             alloc,
-            plan.dead_generations.len(),
+            plan.dead_generations.len().min(log.generation_count()),
             BuildKeyHasher::new(),
         )?,
         |m| m.free(alloc),
@@ -283,54 +267,40 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
         if protected_gens.contains_key(&gid) {
             return Err(ProfileError::CannotReclaimLiveGeneration { id: gid });
         }
-        dead_gen_set
-            .try_insert(alloc, gid, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        dead_gen_set.try_insert(alloc, gid, ())?;
     }
 
     // 2. Validate dead_apps does not touch any app referenced by surviving generations or dir pins.
     let mut dead_app_set = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
             alloc,
-            plan.dead_apps.len(),
+            plan.dead_apps.len().min(registry.app_count()),
             BuildKeyHasher::new(),
         )?,
         |m| m.free(alloc),
     );
     for &ah in plan.dead_apps.as_slice() {
-        dead_app_set
-            .try_insert(alloc, ah, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        dead_app_set.try_insert(alloc, ah, ())?;
     }
 
-    for g in log.generations() {
-        if !dead_gen_set.contains_key(&g.id) {
-            for b in g.bindings.as_slice() {
-                if dead_app_set.contains_key(&b.app_hash) {
-                    return Err(ProfileError::CannotReclaimLiveApp { app_hash: b.app_hash });
-                }
-            }
+    log.visit_apps(alloc, |id| !dead_gen_set.contains_key(&id), |app_hash| {
+        if dead_app_set.contains_key(&app_hash) {
+            return Err(ProfileError::CannotReclaimLiveApp { app_hash });
         }
-    }
-    for pin in log.directory_pins() {
-        if dead_app_set.contains_key(&pin.app_hash) {
-            return Err(ProfileError::CannotReclaimLiveApp { app_hash: pin.app_hash });
-        }
-    }
+        Ok(())
+    })?;
 
     // 3. Validate dead_records does not touch any CodeRecord used by any surviving app.
     let mut dead_rec_set = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
             alloc,
-            plan.dead_records.len(),
+            plan.dead_records.len().min(registry.live_page_count()),
             BuildKeyHasher::new(),
         )?,
         |m| m.free(alloc),
     );
     for &rh in plan.dead_records.as_slice() {
-        dead_rec_set
-            .try_insert(alloc, rh, ())
-            .map_err(|_| ProfileError::AllocFailed)?;
+        dead_rec_set.try_insert(alloc, rh, ())?;
     }
     for manifest in registry.installed_apps() {
         if !dead_app_set.contains_key(&manifest.root_hash) {

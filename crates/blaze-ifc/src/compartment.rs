@@ -22,6 +22,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use blaze_pqc::ct::zeroize_bytes;
 use blaze_sfi_verify::{
     SfiVerifyError, SfiVerifyPolicy, VerifiedAarch64Blob, verify_aarch64_blob,
 };
@@ -106,21 +107,25 @@ impl core::error::Error for CompartmentError {}
 
 /// Base-relative 32-bit offset into a compartment's `x26` isolated slice (never a host pointer).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct CompartmentOffset(u32);
+pub struct CompartmentOffset {
+    offset: u32,
+    generation: u64,
+    empty: bool,
+}
 
 impl CompartmentOffset {
     /// Raw 32-bit offset relative to `x26`.
     #[inline]
     #[must_use]
     pub const fn as_u32(self) -> u32 {
-        self.0
+        self.offset
     }
 
     /// Convert to `usize` without loss on 32/64-bit targets.
     #[inline]
     #[must_use]
     pub fn as_usize(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
+        usize::try_from(self.offset).unwrap_or(usize::MAX)
     }
 }
 
@@ -130,6 +135,7 @@ impl CompartmentOffset {
 #[must_use = "CompartmentSlot<T> locates a value inside the isolated x26 slice"]
 pub struct CompartmentSlot<T: CompartmentPod> {
     offset: CompartmentOffset,
+    generation: u64,
     _ty: PhantomData<T>,
 }
 
@@ -155,6 +161,7 @@ impl<T: CompartmentPod> CompartmentSlot<T> {
 pub struct CompartmentSlice {
     offset: CompartmentOffset,
     len: u32,
+    generation: u64,
 }
 
 impl CompartmentSlice {
@@ -200,45 +207,132 @@ pub trait CompartmentPod: sealed::Sealed + Copy + Sized {
     fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError>;
 }
 
-macro_rules! impl_pod_int {
-    ($ty:ty, $size:expr, $name:literal) => {
-        impl sealed::Sealed for $ty {}
-        impl CompartmentPod for $ty {
-            const WIRE_SIZE: usize = $size;
-
-            #[inline]
-            fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
-                if dst.len() != $size {
-                    return Err(CompartmentError::InvalidPodEncoding {
-                        type_name: $name,
-                        detail: "destination slice length mismatch",
-                    });
-                }
-                dst.copy_from_slice(&self.to_le_bytes());
-                Ok(())
-            }
-
-            #[inline]
-            fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
-                let arr: [u8; $size] =
-                    src.try_into().map_err(|_| CompartmentError::InvalidPodEncoding {
-                        type_name: $name,
-                        detail: "source slice length mismatch",
-                    })?;
-                Ok(<$ty>::from_le_bytes(arr))
-            }
-        }
-    };
+fn write_integer<const N: usize>(
+    dst: &mut [u8],
+    bytes: [u8; N],
+    type_name: &'static str,
+) -> Result<(), CompartmentError> {
+    let dst: &mut [u8; N] = dst.try_into().map_err(|_| CompartmentError::InvalidPodEncoding {
+        type_name,
+        detail: "destination slice length mismatch",
+    })?;
+    *dst = bytes;
+    Ok(())
 }
 
-impl_pod_int!(u8, 1, "u8");
-impl_pod_int!(u16, 2, "u16");
-impl_pod_int!(u32, 4, "u32");
-impl_pod_int!(u64, 8, "u64");
-impl_pod_int!(i8, 1, "i8");
-impl_pod_int!(i16, 2, "i16");
-impl_pod_int!(i32, 4, "i32");
-impl_pod_int!(i64, 8, "i64");
+fn read_integer<const N: usize>(
+    src: &[u8],
+    type_name: &'static str,
+) -> Result<[u8; N], CompartmentError> {
+    src.try_into().map_err(|_| CompartmentError::InvalidPodEncoding {
+        type_name,
+        detail: "source slice length mismatch",
+    })
+}
+
+impl sealed::Sealed for u8 {}
+impl CompartmentPod for u8 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u8")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u8").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for u16 {}
+impl CompartmentPod for u16 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u16")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u16").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for u32 {}
+impl CompartmentPod for u32 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u32")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u32").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for u64 {}
+impl CompartmentPod for u64 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u64")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u64").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i8 {}
+impl CompartmentPod for i8 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i8")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i8").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i16 {}
+impl CompartmentPod for i16 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i16")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i16").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i32 {}
+impl CompartmentPod for i32 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i32")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i32").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i64 {}
+impl CompartmentPod for i64 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i64")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i64").map(Self::from_le_bytes)
+    }
+}
 
 impl sealed::Sealed for bool {}
 impl CompartmentPod for bool {
@@ -368,16 +462,20 @@ impl<const N: usize> CompartmentPod for [u32; N] {
 }
 
 /// Isolated `x26` base-relative flat memory slice owned by an [`SfiCompartment`].
+/// Generations invalidate handles on reset within this memory. Handles are relative
+/// coordinates, so the trusted adapter must never mix handles from different memories.
 pub struct CompartmentMemory<const SLICE_LEN: usize> {
     slab: [u8; SLICE_LEN],
     cursor: u32,
+    generation: u64,
+    in_guest: bool,
 }
 
 impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
     /// Allocate a zero-initialized `x26` linear slice.
     #[must_use]
     pub const fn new() -> Self {
-        Self { slab: [0u8; SLICE_LEN], cursor: 0 }
+        Self { slab: [0u8; SLICE_LEN], cursor: 0, generation: 1, in_guest: false }
     }
 
     /// Total byte capacity of this `x26` slice.
@@ -396,14 +494,17 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
 
     /// Reset the slice cursor and wipe every byte to zero so no prior call's data lingers.
     pub fn reset_and_zeroize(&mut self) {
-        for slot in self.slab.iter_mut() {
-            *slot = 0;
-        }
-        core::hint::black_box(&mut self.slab);
+        zeroize_bytes(&mut self.slab);
         self.cursor = 0;
+        self.generation = self.generation.saturating_add(1);
     }
 
     fn alloc_range(&mut self, len: usize) -> Result<CompartmentOffset, CompartmentError> {
+        if self.generation == u64::MAX {
+            return Err(CompartmentError::InvalidConfiguration {
+                reason: "compartment allocation generation counter exhausted",
+            });
+        }
         let start = usize::try_from(self.cursor).unwrap_or(usize::MAX);
         let Some(end) = start.checked_add(len) else {
             return Err(CompartmentError::SliceOutOfBounds {
@@ -426,7 +527,11 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
                 slice_len: SLICE_LEN,
             });
         };
-        let off = CompartmentOffset(self.cursor);
+        let off = CompartmentOffset {
+            offset: self.cursor,
+            generation: self.generation,
+            empty: len == 0,
+        };
         self.cursor = next_cursor;
         Ok(off)
     }
@@ -447,7 +552,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
             });
         };
         value.write_le_bytes(dst)?;
-        Ok(CompartmentSlot { offset, _ty: PhantomData })
+        Ok(CompartmentSlot { offset, generation: self.generation, _ty: PhantomData })
     }
 
     /// Copy raw bytes by value into the compartment's `x26` slice.
@@ -470,44 +575,88 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
             });
         };
         dst.copy_from_slice(src);
-        Ok(CompartmentSlice { offset, len: len_u32 })
+        Ok(CompartmentSlice { offset, len: len_u32, generation: self.generation })
     }
 
-    /// Guest-side read of a [`CompartmentPod`] inside the isolated slice.
+    /// Raw guest-side read during [`SfiCompartment::call_sandboxed`].
+    /// Host callers must use [`Self::read_out`].
     pub fn guest_read<T: CompartmentPod>(
         &self,
         slot: CompartmentSlot<T>,
     ) -> Result<T, CompartmentError> {
+        if !self.in_guest {
+            return Err(CompartmentError::ForbiddenCrossing {
+                kind: "raw guest read outside a sandboxed call",
+            });
+        }
+        self.decode_slot(slot)
+    }
+
+    fn decode_slot<T: CompartmentPod>(
+        &self,
+        slot: CompartmentSlot<T>,
+    ) -> Result<T, CompartmentError> {
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
+        if slot.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slot.offset.as_u32(),
+                len: T::WIRE_SIZE,
+                slice_len: allocated,
+            });
+        }
         let start = slot.offset.as_usize();
         let Some(end) = start.checked_add(T::WIRE_SIZE) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slot.offset.as_u32(),
                 len: T::WIRE_SIZE,
-                slice_len: SLICE_LEN,
+                slice_len: allocated,
             });
         };
-        let Some(src) = self.slab.get(start..end) else {
+        let Some(active) = self.slab.get(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slot.offset.as_u32(),
                 len: T::WIRE_SIZE,
                 slice_len: SLICE_LEN,
             });
         };
+        let Some(src) = active.get(start..end) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slot.offset.as_u32(),
+                len: T::WIRE_SIZE,
+                slice_len: allocated,
+            });
+        };
         T::read_le_bytes(src)
     }
 
-    /// Guest-side mutation of a byte at a relative `x26` offset (bounds-checked against `SLICE_LEN`).
+    /// Guest-side mutation of a byte at a relative `x26` offset (bounds-checked against allocated
+    /// slice prefix `[0, allocated_bytes)`).
     pub fn guest_write_byte(
         &mut self,
         offset: CompartmentOffset,
         value: u8,
     ) -> Result<(), CompartmentError> {
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
+        if offset.empty || offset.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: offset.as_u32(),
+                len: 1,
+                slice_len: allocated,
+            });
+        }
         let idx = offset.as_usize();
-        let Some(slot) = self.slab.get_mut(idx) else {
+        let Some(active) = self.slab.get_mut(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: offset.as_u32(),
                 len: 1,
                 slice_len: SLICE_LEN,
+            });
+        };
+        let Some(slot) = active.get_mut(idx) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: offset.as_u32(),
+                len: 1,
+                slice_len: allocated,
             });
         };
         *slot = value;
@@ -520,7 +669,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slot: CompartmentSlot<T>,
     ) -> Result<Untrusted<T>, CompartmentError> {
-        let val = self.guest_read(slot)?;
+        let val = self.decode_slot(slot)?;
         Ok(Untrusted::from_boundary(val, TaintSource::SfiCompartment))
     }
 
@@ -530,20 +679,35 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slice: CompartmentSlice,
     ) -> Result<Untrusted<&[u8]>, CompartmentError> {
-        let start = slice.offset.as_usize();
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
         let len = usize::try_from(slice.len).unwrap_or(usize::MAX);
+        if slice.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        }
+        let start = slice.offset.as_usize();
         let Some(end) = start.checked_add(len) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        };
+        let Some(active) = self.slab.get(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
                 slice_len: SLICE_LEN,
             });
         };
-        let Some(bytes) = self.slab.get(start..end) else {
+        let Some(bytes) = active.get(start..end) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
-                slice_len: SLICE_LEN,
+                slice_len: allocated,
             });
         };
         Ok(Untrusted::from_boundary(bytes, TaintSource::SfiCompartment))
@@ -555,20 +719,35 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slice: CompartmentSlice,
     ) -> Result<Untrusted<&str>, CompartmentError> {
-        let start = slice.offset.as_usize();
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
         let len = usize::try_from(slice.len).unwrap_or(usize::MAX);
+        if slice.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        }
+        let start = slice.offset.as_usize();
         let Some(end) = start.checked_add(len) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        };
+        let Some(active) = self.slab.get(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
                 slice_len: SLICE_LEN,
             });
         };
-        let Some(bytes) = self.slab.get(start..end) else {
+        let Some(bytes) = active.get(start..end) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
-                slice_len: SLICE_LEN,
+                slice_len: allocated,
             });
         };
         let text = core::str::from_utf8(bytes).map_err(|_| {
@@ -581,9 +760,25 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
     }
 }
 
+impl<const SLICE_LEN: usize> Drop for CompartmentMemory<SLICE_LEN> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.slab);
+    }
+}
+
 impl<const SLICE_LEN: usize> Default for CompartmentMemory<SLICE_LEN> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Wipe both normal and exceptional exits, including unwinding through the host adapter.
+struct GuestCall<'a, const N: usize>(&'a mut CompartmentMemory<N>);
+
+impl<const N: usize> Drop for GuestCall<'_, N> {
+    fn drop(&mut self) {
+        self.0.in_guest = false;
+        self.0.reset_and_zeroize();
     }
 }
 
@@ -602,9 +797,14 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
         verified_blob: VerifiedAarch64Blob<'code>,
         fuel_budget: u64,
     ) -> Result<Self, CompartmentError> {
-        if SLICE_LEN == 0 {
+        if !SLICE_LEN.is_power_of_two() || u32::try_from(SLICE_LEN).is_err() {
             return Err(CompartmentError::InvalidConfiguration {
-                reason: "SLICE_LEN must be non-zero",
+                reason: "SLICE_LEN must be a nonzero power of two representable by the u32 cursor",
+            });
+        }
+        if verified_blob.policy() == SfiVerifyPolicy::Uxtw4GiB {
+            return Err(CompartmentError::InvalidConfiguration {
+                reason: "Uxtw4GiB requires a full 4 GiB address space",
             });
         }
         if fuel_budget == 0 {
@@ -658,8 +858,10 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
         &mut self.memory
     }
 
-    /// Invoke sandboxed C/FFI logic across the typed boundary:
-    /// - charges `fuel_cost` against `x27` fuel,
+    /// Invoke a trusted host adapter with fresh scratch memory, wiped again on exit.
+    /// The adapter must retain the supplied memory in place and enforce execution
+    /// metering. The verified blob does not constrain arbitrary Rust closure captures.
+    /// - charges a nonzero `fuel_cost` against `x27` fuel,
     /// - copies `input: In` BY VALUE (`CompartmentPod` — zero host pointers or secrets),
     /// - runs `guest_fn` with access ONLY to `&mut CompartmentMemory<SLICE_LEN>` and the relative
     ///   `CompartmentSlot<In>`,
@@ -678,16 +880,24 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
             CompartmentSlot<In>,
         ) -> Result<CompartmentSlot<Out>, CompartmentError>,
     {
+        if fuel_cost == 0 {
+            return Err(CompartmentError::InvalidConfiguration {
+                reason: "x27 fuel_cost must be non-zero",
+            });
+        }
         if fuel_cost > self.fuel_remaining {
             return Err(CompartmentError::FuelExhausted {
                 requested: fuel_cost,
                 remaining: self.fuel_remaining,
             });
         }
-        self.fuel_remaining = self.fuel_remaining.saturating_sub(fuel_cost);
-        let in_slot = self.memory.copy_in(input)?;
-        let out_slot = guest_fn(&mut self.memory, in_slot)?;
-        self.memory.read_out(out_slot)
+        self.fuel_remaining -= fuel_cost;
+        self.memory.reset_and_zeroize();
+        let call = GuestCall(&mut self.memory);
+        let in_slot = call.0.copy_in(input)?;
+        call.0.in_guest = true;
+        let out_slot = guest_fn(&mut *call.0, in_slot)?;
+        call.0.read_out(out_slot)
     }
 
     /// Explicit runtime rejection helper for dynamic FFI descriptors attempting to pass a host
@@ -789,6 +999,14 @@ mod tests {
             comp.call_sandboxed(1u32, 100, |_mem, s| Ok(s)),
             Err(CompartmentError::FuelExhausted { requested: 100, remaining: 25 })
         ));
+        assert!(comp.call_sandboxed(1u32, 25, |_mem, s| Ok(s)).is_ok());
+        assert_eq!(comp.fuel_remaining(), 0);
+        let allocated = comp.memory().allocated_bytes();
+        assert!(matches!(
+            comp.call_sandboxed(1u32, 0, |_mem, s| Ok(s)),
+            Err(CompartmentError::InvalidConfiguration { .. })
+        ));
+        assert_eq!(comp.memory().allocated_bytes(), allocated);
     }
 
     #[test]
@@ -829,5 +1047,33 @@ mod tests {
         ));
         comp.memory_mut().reset_and_zeroize();
         assert_eq!(comp.memory().allocated_bytes(), 0);
+        // Stale handles from before reset_and_zeroize must be rejected loudly,
+        // even after the same byte range is reallocated in a new generation.
+        assert!(matches!(
+            comp.memory().read_out_utf8(slice),
+            Err(CompartmentError::SliceOutOfBounds { slice_len: 0, .. })
+        ));
+        assert!(matches!(
+            comp.memory_mut().guest_write_byte(slice.offset(), 0x41),
+            Err(CompartmentError::SliceOutOfBounds { slice_len: 0, .. })
+        ));
+        let fresh_slice = comp
+            .memory_mut()
+            .copy_in_bytes(b"fresh/clean/file")
+            .expect("reallocate same range in new generation");
+        assert!(matches!(
+            comp.memory().read_out_utf8(slice),
+            Err(CompartmentError::SliceOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            comp.memory().read_out_bytes(slice),
+            Err(CompartmentError::SliceOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            comp.memory_mut().guest_write_byte(slice.offset(), 0x41),
+            Err(CompartmentError::SliceOutOfBounds { .. })
+        ));
+        let fresh_out = comp.memory().read_out_utf8(fresh_slice).expect("fresh slice valid");
+        assert!(fresh_out.validate_rel_path().is_ok());
     }
 }

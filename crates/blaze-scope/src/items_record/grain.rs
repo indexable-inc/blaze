@@ -4,13 +4,14 @@
 
 use blaze_zir::file_items::Outline;
 use blaze_id::{ContentId, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_surface::{Item, RecordBytes};
 
 use super::{ItemsRecord, ItemsRecordError, NONE, T_ITEMS, id_at, le32, pad, put32, u32_of};
 use crate::resolve::{At, CrateNames};
 
 pub(super) const F_GRAIN_AT: usize = 37;
-const GRAIN_ROW: usize = 36;
+pub(super) const GRAIN_ROW: usize = 36;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ItemPieces {
@@ -37,7 +38,7 @@ pub fn pieces_of(outline: &Outline<'_>, item: &Item, text: &str) -> ItemPieces {
 /// Appends the grain section for `items` (the item rows' keys, in their order) to `out`, a
 /// record whose header is written, and sets its offset in the header.
 pub(super) fn append(out: &mut RecordBytes<'_>, names: &CrateNames<'_>, items: &[ItemKey]) -> Result<(), ItemsRecordError> {
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the item grain section")?;
     let expansion_count = items
         .iter()
@@ -47,7 +48,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, names: &CrateNames<'_>, items: &
     for key in items {
         let (it, place) = names.tables.texts.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
         let (text, outline) = names.outline_at(*place).ok_or(ItemsRecordError::NoOutline { item: *key })?;
-        let item = outline.items().get(it.item.0 as usize).ok_or(ItemsRecordError::NoOutline { item: *key })?;
+        let item = outline.items().get(it.item.at()).ok_or(ItemsRecordError::NoOutline { item: *key })?;
         out.extend_from_slice(&item_chain(outline, item, text).0);
         let offset = match place {
             At::Expansion(_) => {
@@ -60,16 +61,14 @@ pub(super) fn append(out: &mut RecordBytes<'_>, names: &CrateNames<'_>, items: &
         put32(out, offset);
     }
     out.extend_from_slice(&expansion_hashes);
-    let field = 8 + 4 * F_GRAIN_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_GRAIN_AT, [at])
 }
 
 impl<'a> ItemsRecord<'a> {
     /// Item row `i`'s chain, read directly from the grain section without opening its source file.
     pub fn chain_at(&self, i: usize) -> Result<ContentId, ItemsRecordError> {
         let short = ItemsRecordError::Short { what: "an item grain row", at: i };
-        if self.counts.get(T_ITEMS).is_none_or(|&n| i >= n) {
+        if self.counts.get(T_ITEMS).map_or(true, |&n| i >= n) {
             return Err(short);
         }
         let Ok(base) = usize::try_from(self.field(F_GRAIN_AT)) else {
@@ -78,7 +77,7 @@ impl<'a> ItemsRecord<'a> {
         if base == 0 {
             return Err(short);
         }
-        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).is_some_and(|end| end <= self.bytes.len())) else {
+        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).map_or(false, |end| end <= self.bytes.len())) else {
             return Err(short);
         };
         Ok(id_at(self.bytes, r))
@@ -95,7 +94,7 @@ impl<'a> ItemsRecord<'a> {
     /// Item row `i`'s pieces, as the solve saw them.
     pub fn pieces_at(&self, i: usize) -> Result<ItemPieces, ItemsRecordError> {
         let short = ItemsRecordError::Short { what: "an item grain row", at: i };
-        if self.counts.get(T_ITEMS).is_none_or(|&n| i >= n) {
+        if self.counts.get(T_ITEMS).map_or(true, |&n| i >= n) {
             return Err(short);
         }
         let Ok(base) = usize::try_from(self.field(F_GRAIN_AT)) else {
@@ -104,15 +103,22 @@ impl<'a> ItemsRecord<'a> {
         if base == 0 {
             return Err(short);
         }
-        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).is_some_and(|end| end <= self.bytes.len())) else {
+        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).map_or(false, |end| end <= self.bytes.len())) else {
             return Err(short);
         };
+        let offset = le32(self.bytes, r + 32);
         let body = match self.at_of(self.item_code(i))? {
-            Some(At::File(file)) => self.file_entry(file, self.item_outline(i))?.1.hash,
+            Some(At::File(file)) => {
+                if offset != NONE {
+                    return Err(short);
+                }
+                self.file_body_hash(file, self.item_outline(i))?
+            }
             Some(At::Expansion(_)) => {
-                let offset = le32(self.bytes, r + 32) as usize;
+                let offset = idx(offset);
+                let limit = idx(self.field(super::owners::F_OWNED_AT));
                 let hashes = self.counts[T_ITEMS].checked_mul(GRAIN_ROW).and_then(|n| base.checked_add(n)).ok_or(short)?;
-                let pos = hashes.checked_add(offset).filter(|n| n.checked_add(32).is_some_and(|end| end <= self.bytes.len()))
+                let pos = hashes.checked_add(offset).filter(|n| offset % 32 == 0 && n.checked_add(32).map_or(false, |end| end <= limit))
                     .ok_or(ItemsRecordError::Short { what: "an expansion item hash", at: offset })?;
                 id_at(self.bytes, pos)
             }
@@ -140,7 +146,7 @@ impl<'a, L: super::LoadItems<'a>> super::RecordItems<'a, L> {
     /// Compare two snapshots of the same surface. Only the FileItems records carry the
     /// before and after body digests. Trivia can move a span without changing either digest.
     pub fn item_now_since(&self, key: ItemKey, before: &ItemsRecord<'_>) -> Result<Option<ItemNow<'a>>, ItemsRecordError> {
-        let Some((krate, record)) = self.of(key) else { return Ok(None) };
+        let Some((krate, record)) = self.of(key)? else { return Ok(None) };
         let Some(row) = record.item(key)? else { return Ok(None) };
         let at = row.text.ok_or(ItemsRecordError::NoPlace { key })?.at;
         let text = self.whole(krate, at)?;
@@ -157,14 +163,14 @@ impl<'a, L: super::LoadItems<'a>> super::RecordItems<'a, L> {
             }
             return Err(ItemsRecordError::NoPlace { key });
         };
-        let (was, previous) = before.file_entry(old_file, old.outline)?;
-        let (now, current) = record.file_entry(file, row.outline)?;
-        if was.surface() != now.surface() {
-            return Err(ItemsRecordError::Stale { krate: record.key(), file: Some(file), call: None, saw: was.surface(), found: now.surface() });
+        let (saw, was, previous) = before.file_entry(old_file, old.outline, |s, item| (s.surface(), s.id(), item.hash))?;
+        let (found, now, current) = record.file_entry(file, row.outline, |s, item| (s.surface(), s.id(), item.hash))?;
+        if saw != found {
+            return Err(ItemsRecordError::Stale { krate: record.key(), file: Some(file), call: None, saw, found });
         }
-        if was.id() == now.id() {
+        if was == now {
             return Ok(Some(ItemNow::Same(row)));
         }
-        Ok(Some(ItemNow::Fresh { row, text, body_changed: previous.hash != current.hash }))
+        Ok(Some(ItemNow::Fresh { row, text, body_changed: previous != current }))
     }
 }

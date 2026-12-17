@@ -36,6 +36,8 @@ use blaze_core::planted::{NoPlant, Planted};
 use super::io::{BlockIo, PAGE_BYTES, PageBuf, StoragePlant, core_error};
 use super::{BlockError, BlockKind, BlockOp, Blocks, Lba, Range};
 use crate::digest::{BLAKE3_LEN, Blake3, ct_eq};
+use crate::int::idx;
+use crate::safety::IntNarrowExt;
 
 /// Size in bytes of one superblock slot (one 4 KiB page).
 pub const SUPERBLOCK_PAGE_BYTES: usize = PAGE_BYTES;
@@ -76,7 +78,7 @@ impl SuperblockState {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn payload(&self) -> &[u8] {
-        let len = (self.header.payload_len as usize).min(SUPERBLOCK_MAX_PAYLOAD);
+        let len = idx(self.header.payload_len).min(SUPERBLOCK_MAX_PAYLOAD);
         self.payload.as_slice().get(..len).unwrap_or(&[])
     }
 }
@@ -152,12 +154,13 @@ fn decode_slot(
     let flags = u32::from_le_bytes(flags_arr);
     let generation = u64::from_le_bytes(gen_arr);
     let payload_len = u32::from_le_bytes(len_arr);
+    let plen = idx(payload_len);
     let reserved = u32::from_le_bytes(res_arr);
 
     if version != expected_version
         || generation == 0
         || reserved != 0
-        || (payload_len as usize) > SUPERBLOCK_MAX_PAYLOAD
+        || plen > SUPERBLOCK_MAX_PAYLOAD
     {
         return SlotStatus::Corrupt;
     }
@@ -177,7 +180,6 @@ fn decode_slot(
     }
 
     let mut payload = [0u8; SUPERBLOCK_MAX_PAYLOAD];
-    let plen = payload_len as usize;
     if let (Some(dst), Some(src)) = (
         payload.get_mut(..plen),
         bytes.get(SUPERBLOCK_HEADER_BYTES..SUPERBLOCK_HEADER_BYTES + plen),
@@ -200,26 +202,26 @@ fn encode_slot(
     flags: u32,
     generation: u64,
     payload: &[u8],
-) -> Result<(), BlockError> {
-    if payload.len() > SUPERBLOCK_MAX_PAYLOAD {
+) -> Result<u32, BlockError> {
+    let Some(payload_len) = payload.len().try_u32().filter(|&len| idx(len) <= SUPERBLOCK_MAX_PAYLOAD) else {
         return Err(core_error(
             BlockOp::Write,
             None,
             BlockKind::InvalidArg { what: "superblock payload exceeds 4032 bytes" },
         ));
-    }
+    };
     page.clear();
     let dst = page.as_mut_slice();
     dst[0..8].copy_from_slice(&magic);
     dst[8..12].copy_from_slice(&version.to_le_bytes());
     dst[12..16].copy_from_slice(&flags.to_le_bytes());
     dst[16..24].copy_from_slice(&generation.to_le_bytes());
-    dst[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    dst[24..28].copy_from_slice(&payload_len.to_le_bytes());
     dst[28..32].copy_from_slice(&0u32.to_le_bytes());
     dst[SUPERBLOCK_HEADER_BYTES..SUPERBLOCK_HEADER_BYTES + payload.len()].copy_from_slice(payload);
     let digest = superblock_digest(&dst[0..SUPERBLOCK_DIGEST_OFFSET]);
     dst[SUPERBLOCK_DIGEST_OFFSET..SUPERBLOCK_PAGE_BYTES].copy_from_slice(&digest);
-    Ok(())
+    Ok(payload_len)
 }
 
 /// 4 KiB-aligned 2-slot alternating superblock manager (`LBA 0` and `LBA 1`).
@@ -352,7 +354,7 @@ impl<P: Planted<StoragePlant>> AlternatingSuperblock<P> {
         })?;
 
         let mut page = PageBuf::zeroed();
-        encode_slot(&mut page, self.magic, self.version, flags, next_gen, payload)?;
+        let payload_len = encode_slot(&mut page, self.magic, self.version, flags, next_gen, payload)?;
 
         // Step 1: Data/WAL durability barrier BEFORE touching either superblock slot.
         if !self.plant.has(StoragePlant::SkipPreFlipSync) {
@@ -377,7 +379,7 @@ impl<P: Planted<StoragePlant>> AlternatingSuperblock<P> {
             version: self.version,
             flags,
             generation: next_gen,
-            payload_len: payload.len() as u32,
+            payload_len,
         };
         self.state.payload.fill(0);
         self.state.payload[..payload.len()].copy_from_slice(payload);

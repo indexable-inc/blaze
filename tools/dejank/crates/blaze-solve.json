@@ -1,0 +1,410 @@
+{
+  "crate": "blaze-solve",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "The testing feature uses std::panic::catch_unwind in testing/run.rs and Arena.vars takes std::collections::HashMap in testing/world.rs. crates/blaze-cert/src/tests.rs:44,76,97 passes its own HashMap. Unit tests also use thread_local!, Mutex, env and println!.",
+    "Rust 2024 requires explicit derives on all-public records such as term::Ty and DbspSolveStats until the edition changes."
+  ],
+  "status": "dirty",
+  "wave": 3,
+  "last_pr": 4129,
+  "fixed": [
+    {
+      "pr": 3875,
+      "lane": "H4",
+      "severity": "P0",
+      "summary": "Fix ReBound lifetimes and ConstArgHasType/HostEffect/TyKind::Pat solver handling by construction",
+      "mechanism": "Corrected binder shifting for ReBound lifetimes and added exhaustive handling for ConstArgHasType, HostEffect, and TyKind::Pat across assembly, eval, fold, and structural.",
+      "files": [
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/tests/mod.rs"
+      ]
+    },
+    {
+      "pr": 3887,
+      "lane": "H25A",
+      "severity": "P0",
+      "summary": "Wave-2 deep de-jank clearing remaining P0/P1 soundness bugs and O(N^3) cliffs across blaze-solve (38 files)",
+      "mechanism": "Replaced O(N^3) dyn-upcast/supertrait closure with O(V+E) hash-indexed traversal; fixed canonicalization/universe/binder/region-sort soundness, &T: Send/raw-pointer/PhantomData/Unpin auto-trait rules, depth-sensitive provisional caching and cycle ownership, coherence/GAT/negative supertrait soundness, and Stop::Need obligation preservation across 38 files.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/async_fn.rs",
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/congruence.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/facts.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/fulfill.rs",
+        "crates/blaze-solve/src/object_shape.rs",
+        "crates/blaze-solve/src/prefilter.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/share.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/term.rs",
+        "crates/blaze-solve/src/testing/parse.rs",
+        "crates/blaze-solve/src/testing/run.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/testing/world.rs",
+        "crates/blaze-solve/src/tests/auto_copy_pub.rs",
+        "crates/blaze-solve/src/tests/cases/auto.solve",
+        "crates/blaze-solve/src/tests/dbsp_congruence.rs",
+        "crates/blaze-solve/src/tests/dbsp_traits.rs",
+        "crates/blaze-solve/src/tests/head_shape.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tests/overflow_cache.rs",
+        "crates/blaze-solve/src/tests/share.rs",
+        "crates/blaze-solve/src/tests/why_no.rs",
+        "crates/blaze-solve/src/trait_goals.rs",
+        "crates/blaze-solve/src/tys.rs",
+        "crates/blaze-solve/src/why_maybe.rs",
+        "crates/blaze-solve/src/why_no.rs",
+        "crates/blaze-solve/src/witness.rs"
+      ]
+    },
+    {
+      "pr": 3974,
+      "lane": "H97",
+      "severity": "P0",
+      "summary": "Close all 4 cross-crate (blaze-solve, blaze-typeck) follow-ups from #3930: const-bound slots, portable ReParam, explicit unused FnPtr binder counts, and existential lifetimes",
+      "mechanism": "Added clean const-bound slot opening/shifting in fold.rs matching blaze-typeck's CONST_SLOT encoding while blocking bound-var escape through inference bindings and deferred aliases; made ReParam early/late scoped instantiation portable across fold/alias/assembly/builtin/coherence/eval; preserved explicit unused FnPtr binder counts in canonical forms (rejecting missing outputs, invalid sorts, and undersized binders); preserved existential trait-object lifetimes while rejecting excess lifetime args and inconsistent projection arities, with additive defaulted TypeCtx hooks.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/term.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/testing/world.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tys.rs"
+      ]
+    },
+    {
+      "pr": 4081,
+      "lane": "H220",
+      "severity": "P0",
+      "summary": "Prevent capture during object projection and opaque substitution, preserve higher-ranked obligations and bound orphan walks.",
+      "mechanism": "Use depth-aware folds and checked shift_in for free region, type and const slots. Match projection arguments in the same scope as replay, reject non-type results and cap probes. Open callable and object assumptions with shared fresh slots, retain binders on well-formedness and unsizing goals, exclude local and const slots from orphan type-variable checks and charge pending work. Replace split_at_checked and checked_next_multiple_of for Stage-0.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/prefilter.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tests/projection.rs"
+      ]
+    },
+    {
+      "pr": 4129,
+      "lane": "H247",
+      "severity": "P0",
+      "summary": "Preserve DBSP error determinism, fix GAT/const/auto-trait/unsizing soundness, verify cross-crate signature parity, and clear Stage-0 methods.",
+      "mechanism": "Preserve first-seen order in wide DBSP sums, joins and conflicting impl deltas. Separate lifetime and type/const ordinals across parent and GAT args in fold/coherence and validate projection/impl-item arities before bounds, WF and impl steps. Normalize nonrigid associated constants once for ConstEvaluatable/ConstArgHasType, reject non-type expectations, and guard canonical key bit-packing widths. Fix lifetime-prefix indexing in nested auto-trait summaries and struct unsizing, check explicit TryAsDyn lifetimes, and require dyn-compatible upcast targets. Replace is_none_or and div_ceil for Stage-0.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/tests/auto_copy_pub.rs",
+        "crates/blaze-solve/src/tests/canon_keys.rs",
+        "crates/blaze-solve/src/tests/cases/auto.solve",
+        "crates/blaze-solve/src/tests/coherence.rs",
+        "crates/blaze-solve/src/tests/dbsp_congruence.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tests/projection.rs",
+        "crates/blaze-solve/src/why_no.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H296",
+      "severity": "P0",
+      "summary": "Stabilize DBSP traversal and reject malformed projections, ADT arguments, integer widths and callable signatures",
+      "mechanism": "Use ordered sets for DBSP updates, preserve unfolding order and sort test impl buckets by stable keys. Validate the full ADT lifetime prefix and compare parent and member arities separately. Reject integer widths the canonical decoder cannot read. Check callable and well-formedness operands and binder widths. Require Sized for structural defaults and PartialEq for structural Eq. Add regression cases for malformed inputs and missing language items.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/testing/world.rs",
+        "crates/blaze-solve/src/tests/auto_copy_pub.rs",
+        "crates/blaze-solve/src/tests/canon_keys.rs",
+        "crates/blaze-solve/src/tests/projection.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H321",
+      "severity": "P0",
+      "summary": "Audited all 29 production Rust files against the six safe-by-default rules after H296 and hardened 22 files.",
+      "mechanism": "Replaced unchecked indexing and narrowing conversions in canonical decoding, solver frames, caches, proof traversal and prefiltering. Bounded initial vector capacities and preserved both halves of 128-bit fingerprint inputs. Static review found no remaining listed panic constructs, order-dependent hash iteration, unwrapped partial comparisons, finite-enum wildcard arms or listed Stage-0 traps. Public signatures unchanged. Excluded test-only code and the testing feature. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/congruence.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/error.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/fulfill.rs",
+        "crates/blaze-solve/src/prefilter.rs",
+        "crates/blaze-solve/src/readlog.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/share.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/term.rs",
+        "crates/blaze-solve/src/trait_goals.rs",
+        "crates/blaze-solve/src/why_maybe.rs",
+        "crates/blaze-solve/src/why_no.rs",
+        "crates/blaze-solve/src/witness.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replaced 13 glob imports, 17 expect calls and 3 numeric casts.",
+      "mechanism": "Used explicit imports, caller-tracked Result checks and split u64 conversion. Two fixtures now match IDs with explicit Shape guards. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-solve/examples/cost.rs",
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/fulfill.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/tests/for_fields.rs",
+        "crates/blaze-solve/src/tests/mod.rs"
+      ]
+    },
+    {
+      "lane": "H531",
+      "severity": "P2",
+      "summary": "Compact interned inputs, auto-trait summaries, congruence nodes, queued goals and solver logs.",
+      "mechanism": "Derive pool starts from the preceding row's end offsets. Pack completion into the field index's spare high bit and represent groundness and concreteness with one enum. Read overflow from the cache entry and omit the refusal reason already counted before enqueueing. Use CompactVec and SmallVec for bounded columns.",
+      "files": [
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/congruence.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/readlog.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/share.rs",
+        "crates/blaze-solve/src/why_maybe.rs",
+        "crates/blaze-solve/src/witness.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Port the shared solver buffers with blaze-typeck, blaze-cert and blaze-ladder. Vec below means blaze_own::Vec. The cost example is outside src ownership.",
+      "files": [
+        "crates/blaze-typeck/src/infer/terms.rs",
+        "crates/blaze-typeck/src/infer/mod.rs",
+        "crates/blaze-typeck/src/machine.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-typeck/src/infer/scratch.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/tests.rs",
+        "crates/blaze-solve/examples/cost.rs",
+        "crates/blaze-typeck/src/infer/facts.rs",
+        "crates/blaze-typeck/src/impl_tree.rs",
+        "crates/blaze-typeck/src/impl_tree/tests.rs",
+        "crates/blaze-ladder/src/front2/buckets.rs"
+      ],
+      "blocked_by": "External concrete buffers and test fixtures listed per signature. The ladder bucket stores Vec<Fingerprint, Alloc<'static>> in answer_fps and exposes slices from impl_fingerprints and impl_fingerprints_seen. It does not call the changed prefilter entry points.",
+      "external_apis": [
+        {
+          "signature": "Tys::unify(&mut self, a: Ty, b: Ty, how: Relate, deferred: &mut Vec<(Ty, Ty), Alloc<'_>>) -> Result<bool, SolveError>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/terms.rs": "impl Tys for Terms, wake_cursor_sees_interleaved_region_and_type_bindings, type_and_const_slots_are_distinct_in_terms_and_canonical_keys, rigid_regions_and_object_bounds_keep_their_scope_and_slot, higher_ranked_signatures_survive_canonical_decode_and_changed_children, free_variables_cannot_capture_a_signature_binder",
+            "crates/blaze-typeck/src/infer/mod.rs": "unify_at",
+            "crates/blaze-typeck/src/machine.rs": "normalization_reuses_scratch_after_projection_bindings_change",
+            "crates/blaze-cert/src/emit.rs": "match_header"
+          }
+        },
+        {
+          "signature": "fold::visit<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'_>>, root: Ty, f: impl FnMut(Ty, TyKind) -> bool) -> Result<(), SolveError>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_adopt, list_has_infer_since",
+            "crates/blaze-typeck/src/infer/scratch.rs": "visit_work: Vec<(STy, u32), Alloc<'f>>"
+          }
+        },
+        {
+          "signature": "Canon::term<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, root: Ty) -> Result<(), SolveError>",
+          "callers": {
+            "crates/blaze-cert/src/derivation.rs": "RowEncoder::encode",
+            "crates/blaze-typeck/src/infer/terms.rs": "rigid_round_trip, canonical_slots_decode_as_fresh_variables_of_their_original_sort"
+          }
+        },
+        {
+          "signature": "Canon::pred<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, p: Pred) -> Result<(), SolveError>",
+          "callers": {
+            "crates/blaze-cert/src/derivation.rs": "RowEncoder::encode"
+          }
+        },
+        {
+          "signature": "Canon<'a>::orig: Vec<Ty, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/terms.rs": "canonical_slots_decode_as_fresh_variables_of_their_original_sort"
+          }
+        },
+        {
+          "signature": "coherence::fresh_for<'a, T: Tys>(tys: &mut T, s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<Ty, Alloc<'a>>, SolveError>",
+          "callers": {
+            "crates/blaze-cert/src/emit.rs": "match_header"
+          }
+        },
+        {
+          "signature": "Solver::env<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, clauses: &[Clause], reads: &mut Vec<Read, Alloc<'a>>) -> Result<EnvId, Stop>",
+          "callers": {
+            "crates/blaze-cert/src/tests.rs": "fixture_with, chain_checks_and_costs_a_line",
+            "crates/blaze-solve/examples/cost.rs": "goals_per_sec, fulfill"
+          }
+        },
+        {
+          "signature": "Solver::evaluate<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<Answer, Stop>",
+          "callers": {
+            "crates/blaze-cert/src/tests.rs": "Fx::solve_with_reads",
+            "crates/blaze-solve/examples/cost.rs": "goals_per_sec"
+          }
+        },
+        {
+          "signature": "Solver::env_from<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, clauses: &[Clause], reads: &mut Vec<Read, Alloc<'a>>) -> Result<EnvId, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "env via pulled"
+          }
+        },
+        {
+          "signature": "Solver::evaluate_from_with_stall_reads<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<Answer, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "probe_answer via pulled"
+          }
+        },
+        {
+          "signature": "Solver::why_no<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<WhyNo<'a>, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_walk_in via pulled"
+          }
+        },
+        {
+          "signature": "Solver::why_maybe<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<WhyMaybe<'a>, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_maybe_in via pulled"
+          }
+        },
+        {
+          "signature": "WhyNo<'a>::steps: Vec<WhyStep, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_walk_in"
+          }
+        },
+        {
+          "signature": "WhyMaybe<'a>::steps: Vec<WhyStep, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_maybe_in"
+          }
+        },
+        {
+          "signature": "Fulfill<'a, S>::state: Vec<State, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "fulfill_pending"
+          }
+        },
+        {
+          "signature": "Fulfill<'a, S>::resolved: Vec<u32, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "fulfill_pending"
+          }
+        },
+        {
+          "signature": "Fulfill::select<T: Tys, F: Facts>(&mut self, solver: &mut Solver<'a>, tys: &mut T, facts: &F, mode: TypingMode, reads: &mut Vec<Read, Alloc<'a>>) -> Result<(), Stop>",
+          "callers": {
+            "crates/blaze-solve/examples/cost.rs": "fulfill"
+          }
+        },
+        {
+          "signature": "prefilter::columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32",
+          "callers": {
+            "crates/blaze-typeck/src/infer/facts.rs": "append_columns",
+            "crates/blaze-typeck/src/impl_tree.rs": "packed_candidates_match_source_order",
+            "crates/blaze-typeck/src/impl_tree/tests.rs": "sparse_probes_visit_only_matching_rows_in_source_order",
+            "crates/blaze-solve/examples/cost.rs": "prefilter_cost"
+          }
+        },
+        {
+          "signature": "prefilter::filter(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>)",
+          "callers": {
+            "crates/blaze-typeck/src/infer/facts.rs": "BucketIndex::filter",
+            "crates/blaze-typeck/src/impl_tree.rs": "ImplTree::filter",
+            "crates/blaze-solve/examples/cost.rs": "prefilter_cost"
+          }
+        },
+        {
+          "signature": "prefilter::filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>)",
+          "callers": {
+            "crates/blaze-typeck/src/impl_tree/tests.rs": "sparse_probes_visit_only_matching_rows_in_source_order",
+            "crates/blaze-solve/examples/cost.rs": "prefilter_cost"
+          }
+        }
+      ],
+      "remaining": "Canon::list, goal_input and Responses::make_for_input share the Canon::term/pred output type. Responses::apply still passes deferred pairs to Tys::unify. Solver::evaluate_from, DbspSolverState::evaluate and coherence::overlap still pass the concrete read buffer through the same evaluation path as Solver::evaluate. Read export reserves before applying inference and truncates on failure. Other infallible growth remains in caches and temporary tables."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H220 keeps binder traversal in fold.rs and uses the existing Tys shift_in and reindex_bound hooks. Public interfaces are unchanged. The testing feature uses std::panic::catch_unwind in testing/run.rs and Arena.vars takes std::collections::HashMap in testing/world.rs. crates/blaze-cert/src/tests.rs:44,76,97 passes its own HashMap. Unit tests also use thread_local!, Mutex, env and println!. Rust 2024 requires explicit derives on all-public records such as term::Ty and DbspSolveStats until the edition changes. H464 edition readiness is false by static inspection."
+  },
+  "conclusions": [
+    "H496 static review. Cleared 554 matches across 32 Rust files under src. Tests replaced 320 expect, 187 unwrap and one unwrap_err call with error propagation or explicit checks. The other 46 calls used a private, fallible token parser method named expect. Renamed that method without changing the public testing API. No compilation or tests ran.",
+    "H464 static review. Replaced SmallTys dereferencing with slice access and Guarded with the existing LinearGuard. Moved portable test imports to alloc and core. Reviewed #4296 solver callers, allocation failures and teardown with no mismatch found. edition_2026_11_ready = false.",
+    "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875).",
+    "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; downstream blaze-cert auto-trait alignment landed in #3936.",
+    "Wave-3 cross-crate tuple pass (#3974, H97, 13 blaze-solve files paired with 12 blaze-typeck files) closed all 4 #3930 follow-ups (const-bound slot opening, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime argument preservation); blaze-solve is clean.",
+    "blaze-cert #4020 closed the #3974 replay follow-ups. H220 aligns solver projection shifting with certificate replay and adds nested binder, overflow, callable, well-formedness and orphan regressions. Static review only. Compilation and execution are pending Horde verification.",
+    "H247 (#4129) preserved first-seen order for wide DBSP sums, join results and conflicting impl additions; validated projection and impl item arities; separated lifetime and type/const ordinals across parent and GAT arguments; normalized nonrigid associated constants once and guarded canonical key bit widths; fixed nested auto-trait and struct-unsizing lifetime prefixes, TryAsDyn explicit lifetimes, and upcast dyn-compatibility; replaced is_none_or and div_ceil for Stage-0.",
+    "H247 (#4129) verified blaze-own, blaze-hash, blaze-sim and downstream blaze-typeck/blaze-cert/blaze-ladder signature parity against origin/main with zero public signature or trait-default changes. Source-only audit and adversarial diff review clean; compilation and tests deferred per Horde directive.",
+    "H296 found no listed Stage-0 traps or dependency and consumer signature mismatches in static review against origin/main. The public solver API is unchanged. Outside this crate, blaze-cert by_alias_bound lacks equivalent member arity checks. No compilation or tests ran.",
+    "H375 static review. Migrated private solver buffers and scratch storage to cap::Vec with explicit teardown. Replaced numeric casts and lossy error mappings while retaining public vector signatures. No compilation or tests ran.",
+    "H419 static review only. Migrated Inputs::{words,success,overflow,on_stack,nested_pool,reads_pool}, Decode::slots, Fulfill::goal, Responses::apply goal output, prefilter::header_may_match and candidate buffers to cap storage. Solver evaluation and tests use alias::{assemble,assemble_alias_bounds,merge}, builtin::{assemble,assemble_object}, structural::{assemble_auto,assemble_wf}, trait_goals::{assemble,assemble_deferred_global_env,assemble_impls,merge}, coherence::unknowable and assembly::filter_specialized_impls with these buffers. Removed Cx::list/list_range, Responses::make, Fulfill::select_from, filter_width and stats_fields!. Canon::list, goal_input and Responses::apply are internal. Coherence orphan_check and permitted now take impl Log, with explicit allocation for orphan_check in testing/run.rs and tests/coherence.rs. Cx::{add,add_from,add_bound,add_bound_from,add_via} return Result<(), SolveError> to assembly, alias, async_fn, builtin, coherence, eval, structural and trait_goals. Canonical encoding, decoding, response pools, memo growth, environment construction, fold traversal, coherence queues and wake lists propagate allocation refusal. Propagated typed allocation failures and made ReadLog::export fallible. No ignored Result or allow attribute found in production. No builds or tests ran.",
+    "H419 adversarial review. Reserve pending goal and probe result buffers fallibly. Preflight marker storage for already-ground keys and export reads before committing inference. Discard speculative reads on refusal or a decisive stall-only answer. No stale external call sites found by source search. No compilation or tests ran.",
+    "H531 Under the default 64-bit rustc layout (not(mblaze)), byte sizes shrink as follows. Inputs 496 -> 424, interned word range 8 -> 4 per input, auto_summary::Row 24 -> 12, auto_summary::State 8 -> 4, SummaryColumns 120 -> 80, Parsed 12 -> 8, Form 40 -> 28, NewGoal 40 -> 36, SegmentColumns 72 -> 48, MaybeColumns 72 -> 36 and TraceColumns 96 -> 48. Entry stays at 32 bytes. Public APIs and wire formats are unchanged. Static review only. No builds or tests ran.",
+    "H557 Moved traversal, canonicalization and prefilter scratch to cap::Vec with DropWith cleanup. Preserved caller-owned vector interfaces. Static review only."
+  ]
+}

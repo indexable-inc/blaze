@@ -45,10 +45,21 @@ impl<D: core::fmt::Debug> Drop for Case<D> {
     }
 }
 
+#[track_caller]
+fn read_fixture(path: &Path) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => panic!("reading {}: {error}", path.display()),
+    }
+}
+
 fn infer_edition(file_path: &Path) -> Edition {
-    let file_content = std::fs::read_to_string(file_path).unwrap();
+    let file_content = read_fixture(file_path);
     if let Some(edition) = file_content.strip_prefix("//@ edition: ") {
-        edition[..4].parse().expect("invalid edition directive")
+        let Ok(edition) = edition[..4].parse() else {
+            panic!("invalid edition directive in {}", file_path.display());
+        };
+        edition
     } else {
         Edition::CURRENT
     }
@@ -82,7 +93,7 @@ fn lex(text: &str, edition: Edition) -> String {
         let error = lexed.error(i);
 
         let error = error.map(|err| format!(" error: {err}")).unwrap_or_default();
-        writeln!(res, "{kind:?} {text:?}{error}").unwrap();
+        assert_eq!(writeln!(res, "{kind:?} {text:?}{error}"), Ok(()));
     }
     res
 }
@@ -92,12 +103,19 @@ fn sources() -> Vec<String> {
     let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut out = Vec::new();
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => panic!("reading directory {}: {error}", dir.display()),
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => panic!("reading entry in {}: {error}", dir.display()),
+            };
             if path.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
-                out.push(fs::read_to_string(&path).unwrap());
+                out.push(read_fixture(&path));
             }
         }
     }
@@ -140,7 +158,7 @@ fn a_lex_dropped_on_another_thread_gives_it_the_columns() {
             let first = crate::scratch::lend_u32s();
             let second = crate::scratch::lend_u32s();
             assert!(first.capacity() >= tokens, "the token column, on top");
-            assert!(second.capacity() >= tokens.div_ceil(16), "the checkpoint column under it");
+            assert!(second.capacity() >= tokens / 16 + usize::from(tokens % 16 != 0), "the checkpoint column under it");
         });
     });
 }
@@ -191,12 +209,12 @@ fn parse(entry: TopEntryPoint, text: &str, edition: Edition) -> (String, bool) {
         crate::StrStep::Token { kind, text } => {
             assert!(depth > 0);
             len += text.len();
-            writeln!(buf, "{indent}{kind:?} {text:?}").unwrap();
+            assert_eq!(writeln!(buf, "{indent}{kind:?} {text:?}"), Ok(()));
         }
         crate::StrStep::Enter { kind } => {
             assert!(depth > 0 || len == 0);
             depth += 1;
-            writeln!(buf, "{indent}{kind:?}").unwrap();
+            assert_eq!(writeln!(buf, "{indent}{kind:?}"), Ok(()));
             indent.push_str("  ");
         }
         crate::StrStep::Exit => {
@@ -238,6 +256,13 @@ fn parse_lines(text: &str, edition: Edition) -> (Vec<String>, Vec<String>) {
     (tree, errors)
 }
 
+#[track_caller]
+fn clean(text: &str) -> Vec<String> {
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert!(errors.is_empty(), "{text}: {errors:#?}\n{tree:#?}");
+    tree
+}
+
 fn has_run(lines: &[String], run: &[&str]) -> bool {
     lines.windows(run.len()).any(|window| window.iter().zip(run).all(|(a, b)| a == b))
 }
@@ -270,7 +295,10 @@ fn a_break_of_a_labeled_loop_takes_it_as_its_value() {
         has_run(&tree, &["BREAK_EXPR", "BREAK_KW \"break\"", "WHITESPACE \" \"", "LIFETIME"]),
         "the inner `break 'a 42` keeps its label: {tree:#?}"
     );
-    let end = text.find("42; }").unwrap() + "42; }".len();
+    let Some(start) = text.find("42; }") else {
+        panic!("missing labeled loop tail in {text}");
+    };
+    let end = start + "42; }".len();
     assert_eq!(errors, [format!("error {end}: {LABELED_LOOP_IN_BREAK}")]);
 }
 
@@ -282,7 +310,10 @@ fn every_labeled_value_of_a_break_is_parenthesized() {
         for value in ["'a: loop {}", "'a: while x {}", "'a: for x in y {}", "'a: {}"] {
             let text = format!("fn f() {{ loop {{ break {value}; }} }}");
             let (tree, errors) = parse_lines(&text, edition);
-            let end = text.find(value).unwrap() + value.len();
+            let Some(start) = text.find(value) else {
+                panic!("missing {value} in {text}");
+            };
+            let end = start + value.len();
             assert_eq!(errors, [format!("error {end}: {LABELED_LOOP_IN_BREAK}")], "{value}");
             assert!(!tree.iter().any(|it| it == "ERROR"), "{value}: {tree:#?}");
         }
@@ -338,12 +369,15 @@ impl TestCase {
         let read_dir = fs::read_dir(&dir)
             .unwrap_or_else(|err| panic!("can't `read_dir` {}: {err}", dir.display()));
         for file in read_dir {
-            let file = file.unwrap();
+            let file = match file {
+                Ok(file) => file,
+                Err(error) => panic!("reading entry in {}: {error}", dir.display()),
+            };
             let path = file.path();
             if path.extension().unwrap_or_default() == "rs" {
                 let rs = path;
                 let rast = rs.with_extension("rast");
-                let text = fs::read_to_string(&rs).unwrap();
+                let text = read_fixture(&rs);
                 res.push(TestCase { rs, rast, text });
             }
         }
@@ -365,7 +399,7 @@ fn run_and_expect_errors(path: &str) {
 #[track_caller]
 fn run_and_expect_no_errors_with_edition(path: &str, edition: Edition) {
     let path = PathBuf::from(path);
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = read_fixture(&path);
     let (actual, errors) = parse(TopEntryPoint::SourceFile, &text, edition);
     assert!(!errors, "errors in an OK file {}:\n{actual}", path.display());
     let mut p = PathBuf::from("..");
@@ -377,7 +411,7 @@ fn run_and_expect_no_errors_with_edition(path: &str, edition: Edition) {
 #[track_caller]
 fn run_and_expect_errors_with_edition(path: &str, edition: Edition) {
     let path = PathBuf::from(path);
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = read_fixture(&path);
     let (actual, errors) = parse(TopEntryPoint::SourceFile, &text, edition);
     assert!(errors, "no errors in an ERR file {}:\n{actual}", path.display());
     let mut p = PathBuf::from("..");
@@ -448,7 +482,7 @@ mod termination {
 
     impl Alphabet {
         fn new() -> Alphabet {
-            let kinds: Vec<SyntaxKind> = (SyntaxKind::EOF as u16 + 1..=SyntaxKind::SHEBANG as u16)
+            let kinds: Vec<SyntaxKind> = (SyntaxKind::EOF.raw() + 1..=SyntaxKind::SHEBANG.raw())
                 .map(SyntaxKind::from)
                 .filter(|&kind| !kind.is_trivia())
                 .collect();
@@ -466,9 +500,10 @@ mod termination {
 
         fn token(&self, random: &mut SplitMix64, edition: Edition) -> Token {
             let kind = self.kinds[random.index(self.kinds.len())];
-            let contextual = match kind {
-                SyntaxKind::IDENT => self.contextual[random.index(self.contextual.len())],
-                _ => SyntaxKind::EOF,
+            let contextual = if kind == SyntaxKind::IDENT {
+                self.contextual[random.index(self.contextual.len())]
+            } else {
+                SyntaxKind::EOF
             };
             (kind, contextual, edition, random.index(2) == 0, random.index(16) == 0)
         }
@@ -503,7 +538,7 @@ mod termination {
                     ][random.index(8)];
                     let token = (delimiter, SyntaxKind::EOF, edition, false, false);
                     let count = 1 + random.index(64);
-                    tokens.splice(at..at, core::iter::repeat_n(token, count));
+                    tokens.splice(at..at, (0..count).map(|_| token));
                 }
                 6 => {
                     let other = &known[random.index(known.len())];
@@ -524,15 +559,16 @@ mod termination {
     fn fill(input: &mut Input, tokens: &[Token]) {
         input.clear();
         for (i, &(kind, contextual, edition, joint, fragment)) in tokens.iter().enumerate() {
-            match kind {
-                SyntaxKind::IDENT => input.push_ident(contextual, edition),
-                _ => input.push(kind, edition),
+            if kind == SyntaxKind::IDENT {
+                input.push_ident(contextual, edition);
+            } else {
+                input.push(kind, edition);
             }
             if joint {
-                input.was_joint();
+                assert_eq!(input.was_joint(), Ok(()));
             }
             if fragment {
-                input.mark_fragment_start(i);
+                assert_eq!(input.mark_fragment_start(i), Ok(()));
             }
         }
     }
@@ -602,7 +638,11 @@ mod termination {
             })
         };
         match wait.recv_timeout(DEADLINE) {
-            Ok(()) => worker.join().unwrap(),
+            Ok(()) => {
+                if let Err(panic) = worker.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
             Err(blaze_core::chan::RecvTimeoutError::Disconnected) => match worker.join() {
                 Ok(()) => unreachable!("the runs end by sending"),
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -739,17 +779,60 @@ fn parse_errors_only(entry: TopEntryPoint, text: &str) -> Vec<String> {
     errors
 }
 
+#[test]
+fn array_repeat_requires_a_count() {
+    for valid in ["[]", "[1,]", "[1; 0]"] {
+        assert!(parse_errors_only(TopEntryPoint::Expr, valid).is_empty());
+    }
+    let errors = parse_errors_only(TopEntryPoint::Expr, "[1;]");
+    assert!(errors.iter().any(|e| e == "expected expression"));
+}
+
+#[test]
+fn negative_const_argument_requires_a_literal() {
+    assert!(parse_errors_only(TopEntryPoint::Type, "S<-1>").is_empty());
+    for text in ["S<->", "S<-, T>"] {
+        let errors = parse_errors_only(TopEntryPoint::Type, text);
+        assert!(errors.iter().any(|e| e == "expected a literal after `-`"));
+    }
+}
+
+#[test]
+fn incomplete_builtin_expr_reports_an_error() {
+    for text in ["builtin #", "builtin # unknown"] {
+        let errors = parse_errors_only(TopEntryPoint::Expr, text);
+        assert!(errors.iter().any(|e| e.contains("expected a builtin expression")));
+    }
+}
+
+#[test]
+fn missing_view_field_preserves_the_closing_brace() {
+    for fields in ["mut", "-", ".. -", ".. -, a"] {
+        let text = format!("fn f(s: &S.{{{fields}}}, t: u8) {{}}");
+        let errors = parse_errors_only(TopEntryPoint::SourceFile, &text);
+        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("expected a field name")));
+    }
+}
+
+#[test]
+fn ref_binding_consumes_at_most_one_mut() {
+    assert!(parse_errors_only(TopEntryPoint::Pattern, "ref mut x").is_empty());
+    let errors = parse_errors_only(TopEntryPoint::Pattern, "ref mut mut x");
+    assert!(errors.iter().any(|e| e == "expected a name"));
+}
+
 /// Long `else if` chains and deeply nested macro token trees parse iteratively in O(1) call
 /// stack without hitting the recursion depth limit or overflowing a 2 MiB thread stack.
 #[test]
-fn deep_iterative_constructs_parse_without_errors() {
-    std::thread::Builder::new()
+fn deep_iterative_constructs_parse_without_errors() -> std::io::Result<()> {
+    let worker = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             // 5,204-arm `else if` chain (matches rustc's stress test).
             let mut else_if = String::from("fn f(x: u32) -> u32 {\n    if x == 0 { 0 }");
             for i in 1..5_204 {
-                writeln!(else_if, " else if x == {i} {{ {i} }}").unwrap();
+                assert_eq!(writeln!(else_if, " else if x == {i} {{ {i} }}"), Ok(()));
             }
             else_if.push_str(" else { 0 }\n}\n");
             let errors = parse_errors_only(TopEntryPoint::SourceFile, &else_if);
@@ -771,20 +854,26 @@ fn deep_iterative_constructs_parse_without_errors() {
                 "deep token tree had errors: {:?}",
                 &errors[..errors.len().min(5)]
             );
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+        })?;
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
 }
 
 /// Hostile deeply nested syntax in every recursive grammar family stops cleanly at the parser's
 /// recursion limit with `"recursion limit exceeded"` instead of overflowing a 2 MiB stack.
 #[test]
-fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
-    std::thread::Builder::new()
+fn hostile_deep_nesting_hits_recursion_limit_cleanly() -> std::io::Result<()> {
+    let worker = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let cases: [(&str, String); 10] = [
+            let binders = format!("{}Copy{}", "for<U: ".repeat(600), "> ".repeat(600));
+            let cases = [
+                (
+                    "array_expr",
+                    format!("fn f() {{ {}1{} }}", "[".repeat(2_000), "]".repeat(2_000)),
+                ),
                 (
                     "paren_expr",
                     format!("fn f() {{ {}1{} }}", "(".repeat(2_000), ")".repeat(2_000)),
@@ -805,6 +894,8 @@ fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
                 ),
                 ("nested_mod", format!("{}{}", "mod m { ".repeat(500), "}".repeat(500))),
                 ("paren_type", format!("type T = {}u8{};", "(".repeat(2_000), ")".repeat(2_000))),
+                ("for_type", format!("type T = {binders}fn();")),
+                ("for_bound", format!("fn f<T: {binders}>() {{}}")),
                 (
                     "generic_arg",
                     format!("type T = {}u8{};", "Foo<".repeat(2_000), ">".repeat(2_000)),
@@ -823,8 +914,9 @@ fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
                     "{name}: expected recursion limit error, got {errors:?}"
                 );
             }
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+        })?;
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
 }

@@ -236,6 +236,8 @@ pub enum X509Error {
     UnsupportedPublicKey,
     /// Malformed public key bytes (e.g. wrong point length or bad DER RSAPublicKey).
     InvalidPublicKey,
+    /// Ed25519 rejected the certificate's encoded verification key.
+    Ed25519Key(blaze_ed25519::Refused),
     /// Malformed UTCTime or GeneralizedTime field or inverted validity interval.
     InvalidValidityTime,
     /// Certificate is not yet valid (`now_unix_secs < not_before`).
@@ -286,6 +288,7 @@ impl fmt::Display for X509Error {
             }
             Self::UnsupportedPublicKey => f.write_str("X.509: unsupported SubjectPublicKeyInfo algorithm"),
             Self::InvalidPublicKey => f.write_str("X.509: malformed public key encoding"),
+            Self::Ed25519Key(reason) => write!(f, "X.509: {reason}"),
             Self::InvalidValidityTime => f.write_str("X.509: malformed validity timestamp"),
             Self::NotYetValid { now, not_before } => {
                 write!(f, "X.509: certificate not yet valid (now={now}, not_before={not_before})")
@@ -322,6 +325,12 @@ impl fmt::Display for X509Error {
 
 impl core::error::Error for X509Error {}
 
+impl From<core::array::TryFromSliceError> for X509Error {
+    fn from(_: core::array::TryFromSliceError) -> Self {
+        Self::InvalidPublicKey
+    }
+}
+
 /// Errors from the TLS 1.3 handshake state machine (RFC 8446 §4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HandshakeError {
@@ -339,6 +348,8 @@ pub enum HandshakeError {
     UnsupportedSignatureScheme(u16),
     /// Server key share was malformed or produced a low-order/weak shared secret.
     InvalidKeyShare,
+    /// ML-KEM rejected the peer's hybrid key share.
+    MlKem(blaze_pqc::ml_kem::MlKemError),
     /// Invalid field in `ServerHello` (version, compression, session id echo, etc.).
     InvalidServerHello(&'static str),
     /// Server sent a second `HelloRetryRequest` (forbidden by RFC 8446 §4.1.4).
@@ -365,6 +376,16 @@ pub enum HandshakeError {
     BufferTooSmall,
 }
 
+impl HandshakeError {
+    /// QUIC requires a transport protocol violation at a CRYPTO level boundary (§4.1.3).
+    pub const QUIC_TRAILING_CRYPTO: Self =
+        Self::MalformedMessage("trailing CRYPTO bytes at level change");
+
+    /// QUIC tickets must use the early-data sentinel (RFC 9001 §4.6.1).
+    pub const QUIC_INVALID_EARLY_DATA_SIZE: Self =
+        Self::MalformedMessage("QUIC NST max_early_data_size != 0xffffffff");
+}
+
 impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -385,6 +406,7 @@ impl fmt::Display for HandshakeError {
                 write!(f, "TLS 1.3 handshake: unsupported CertificateVerify scheme 0x{s:04x}")
             }
             Self::InvalidKeyShare => f.write_str("TLS 1.3 handshake: invalid or weak peer key share"),
+            Self::MlKem(reason) => write!(f, "TLS 1.3 handshake: {reason}"),
             Self::InvalidServerHello(why) => write!(f, "TLS 1.3 handshake: invalid ServerHello ({why})"),
             Self::SecondHelloRetryRequest => {
                 f.write_str("TLS 1.3 handshake: peer sent a second HelloRetryRequest")
@@ -420,6 +442,18 @@ impl fmt::Display for HandshakeError {
 }
 
 impl core::error::Error for HandshakeError {}
+
+impl From<core::num::TryFromIntError> for HandshakeError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::BufferTooSmall
+    }
+}
+
+impl From<blaze_pqc::nist_ecc::InvalidEccInput> for HandshakeError {
+    fn from(_: blaze_pqc::nist_ecc::InvalidEccInput) -> Self {
+        Self::InvalidKeyShare
+    }
+}
 
 /// Top-level error returned by `blaze-tls`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

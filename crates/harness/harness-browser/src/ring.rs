@@ -7,7 +7,7 @@
 //!
 //! Lifetimes (the unsafe assumptions):
 //! - CEF's IOSurface (`AcceleratedPaintInfo::shared_texture_io_surface`) belongs to CEF's pool and is valid only during
-//!   the callback; the texture wrapping it is dropped before the callback returns, and every blit reading it has
+//!   the callback. The borrowed surface's temporary retain and texture are dropped before return, and every blit reading it has
 //!   completed (`waitUntilCompleted`) by then. Nothing keeps a reference past the call.
 //! - A ring slot's IOSurface is ours (+1 from `IOSurfaceCreate`, held by its `Surface`) and its texture holds its own
 //!   reference to the surface, so both live as long as the `Slot`. The app holds its own references through the ports
@@ -35,23 +35,27 @@ use crate::slots::Slots;
 
 // ---------------------------------------------------------------- IOSurfaceCreate, by hand (four keys)
 
-#[allow(non_upper_case_globals)]
+// SAFETY: the IOSurface C ABI uses CFStringRef keys, CFDictionaryRef input and an opaque Create result.
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
-    static kIOSurfaceWidth: *const c_void;
-    static kIOSurfaceHeight: *const c_void;
-    static kIOSurfaceBytesPerElement: *const c_void;
-    static kIOSurfacePixelFormat: *const c_void;
+    #[link_name = "kIOSurfaceWidth"]
+    static IO_SURFACE_WIDTH: *const c_void;
+    #[link_name = "kIOSurfaceHeight"]
+    static IO_SURFACE_HEIGHT: *const c_void;
+    #[link_name = "kIOSurfaceBytesPerElement"]
+    static IO_SURFACE_BYTES_PER_ELEMENT: *const c_void;
+    #[link_name = "kIOSurfacePixelFormat"]
+    static IO_SURFACE_PIXEL_FORMAT: *const c_void;
     fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
-    fn IOSurfaceGetWidth(surface: *mut c_void) -> usize;
-    fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
 }
 
-#[allow(non_upper_case_globals)]
+// SAFETY: CFIndex is pointer-sized. Only the addresses of the opaque callback tables are passed.
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
+    #[link_name = "kCFTypeDictionaryKeyCallBacks"]
+    static CF_TYPE_DICTIONARY_KEY_CALLBACKS: c_void;
+    #[link_name = "kCFTypeDictionaryValueCallBacks"]
+    static CF_TYPE_DICTIONARY_VALUE_CALLBACKS: c_void;
     fn CFDictionaryCreateMutable(alloc: *const c_void, capacity: isize, keys: *const c_void, values: *const c_void) -> *mut c_void;
     fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
     fn CFNumberCreate(alloc: *const c_void, the_type: isize, value: *const c_void) -> *const c_void;
@@ -62,9 +66,45 @@ const K_CF_NUMBER_SINT32: isize = 3;
 /// 'BGRA' (kCVPixelFormatType_32BGRA).
 const BGRA: i32 = 0x4247_5241;
 
+/// One non-null Create reference, independent of references held by the dictionary.
+struct CreatedCf(*const c_void);
+
+impl Drop for CreatedCf {
+    fn drop(&mut self) {
+        // SAFETY: each guard owns exactly one checked CF Create result.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// Metal's maximum 2D texture dimension in pixels on macOS.
+pub const MAX_TEXTURE_DIM: u32 = 16_384;
+
+/// Both dimensions must fit Metal's texture limits and SInt32 properties, and the packed texture must fit in memory.
+fn bgra_size<T: TryFrom<u32>>(w: u32, h: u32) -> Result<(T, T), GpuError> {
+    if w == 0 || h == 0 {
+        return Err(GpuError::Empty { w, h });
+    }
+    if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    }
+    let (Ok(width), Ok(height)) = (T::try_from(w), T::try_from(h)) else {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    };
+    let Some(pixels) = u64::from(w).checked_mul(u64::from(h)) else {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    };
+    if usize::try_from(pixels).map_or(true, |n| n > harness_mach::iosurface::MAX_FRAME_PIXELS)
+        || i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4)
+    {
+        return Err(GpuError::BadSurface { w, h, at: 0 });
+    }
+    Ok((width, height))
+}
+
 /// What the GPU or the surface calls refused, naming the size.
 pub enum GpuError {
     NoDictionary,
+    NoNumber { value: i32 },
     NoSurface { w: u32, h: u32 },
     NoDevice,
     NoQueue,
@@ -82,6 +122,7 @@ impl Show for GpuError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::NoDictionary => out.str("CFDictionaryCreateMutable returned NULL"),
+            Self::NoNumber { value } => out.str("CFNumberCreate returned NULL for IOSurface property value ").int(*value),
             Self::NoSurface { w, h } => out.str("IOSurfaceCreate(").int(*w).str("x").int(*h).str(" BGRA8) returned NULL"),
             Self::NoDevice => out.str("MTLCreateSystemDefaultDevice returned nil (no Metal device)"),
             Self::NoQueue => out.str("the Metal device gave no command queue"),
@@ -104,23 +145,24 @@ impl Show for GpuError {
 
 /// A new BGRA8 IOSurface `w` by `h`.
 fn create_surface(w: u32, h: u32) -> Result<Surface, GpuError> {
-    // SAFETY: CF calls with live CF objects we create and release here; the dictionary retains what it holds.
+    let (width, height) = bgra_size::<i32>(w, h)?;
+    // SAFETY: framework keys and callbacks are static. CFNumber copies a live i32, the
+    // dictionary retains each number, and Surface takes the checked IOSurfaceCreate +1.
     unsafe {
-        let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
+        let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const CF_TYPE_DICTIONARY_KEY_CALLBACKS, &raw const CF_TYPE_DICTIONARY_VALUE_CALLBACKS);
         if dict.is_null() {
             return Err(GpuError::NoDictionary);
         }
-        for (key, v) in [(kIOSurfaceWidth, w as i32), (kIOSurfaceHeight, h as i32), (kIOSurfaceBytesPerElement, 4), (kIOSurfacePixelFormat, BGRA)] {
+        let _dictionary = CreatedCf(dict);
+        for (key, v) in [(IO_SURFACE_WIDTH, width), (IO_SURFACE_HEIGHT, height), (IO_SURFACE_BYTES_PER_ELEMENT, 4), (IO_SURFACE_PIXEL_FORMAT, BGRA)] {
             let n = CFNumberCreate(core::ptr::null(), K_CF_NUMBER_SINT32, (&raw const v).cast());
-            CFDictionarySetValue(dict, key, n);
-            CFRelease(n);
+            if n.is_null() {
+                return Err(GpuError::NoNumber { value: v });
+            }
+            let number = CreatedCf(n);
+            CFDictionarySetValue(dict, key, number.0);
         }
-        let s = IOSurfaceCreate(dict);
-        CFRelease(dict);
-        if s.is_null() {
-            return Err(GpuError::NoSurface { w, h });
-        }
-        Ok(Surface::from_owned(s))
+        Surface::from_owned(IOSurfaceCreate(dict)).ok_or(GpuError::NoSurface { w, h })
     }
 }
 
@@ -150,36 +192,33 @@ impl Gpu {
         Ok(Self { device, queue })
     }
 
-    fn descriptor(w: u32, h: u32, storage: MTLStorageMode) -> Retained<MTLTextureDescriptor> {
+    fn descriptor(w: usize, h: usize, storage: MTLStorageMode) -> Retained<MTLTextureDescriptor> {
         // SAFETY: a plain 2D descriptor; w and h are checked non-zero by the callers.
-        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w as usize, h as usize, false) };
+        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w, h, false) };
         d.setUsage(MTLTextureUsage::ShaderRead);
         d.setStorageMode(storage);
         d
     }
 
-    /// A texture on IOSurface `surface` (an IOSurfaceRef, BGRA8, `w` by `h`).
-    ///
-    /// # Safety
-    /// `surface` is a live IOSurfaceRef for as long as the texture is used (see the module doc).
-    pub unsafe fn wrap(&self, surface: *mut c_void, w: u32, h: u32) -> Result<Tex, GpuError> {
-        if surface.is_null() || w == 0 || h == 0 {
-            return Err(GpuError::BadSurface { w, h, at: surface as usize });
+    /// Import only packed BGRA8 surfaces. CEF's texture must stay within the paint callback.
+    pub fn wrap(&self, surface: &Surface) -> Result<Tex, GpuError> {
+        let (w, h) = surface.size();
+        let (width, height) = bgra_size(w, h)?;
+        if surface.packed_bgra_id().is_none() {
+            return Err(GpuError::BadSurface { w, h, at: surface.as_ptr().addr() });
         }
-        // SAFETY: the caller's live IOSurfaceRef, viewed as objc2's opaque IOSurfaceRef type.
-        let s: &IOSurfaceRef = unsafe { &*surface.cast::<IOSurfaceRef>() };
+        // SAFETY: Surface owns a non-null IOSurfaceRef through this call. Metal retains the backing surface.
+        let s: &IOSurfaceRef = unsafe { &*surface.as_ptr().cast::<IOSurfaceRef>() };
         // IOSurface-backed textures are managed storage on macOS (as cef-rs's own importer makes them).
         self.device
-            .newTextureWithDescriptor_iosurface_plane(&Self::descriptor(w, h, MTLStorageMode::Managed), s, 0)
+            .newTextureWithDescriptor_iosurface_plane(&Self::descriptor(width, height, MTLStorageMode::Managed), s, 0)
             .ok_or(GpuError::WrapRefused { w, h })
     }
 
     /// A private texture `w` by `h` (a popup's pixels).
     pub fn private(&self, w: u32, h: u32) -> Result<Tex, GpuError> {
-        if w == 0 || h == 0 {
-            return Err(GpuError::Empty { w, h });
-        }
-        self.device.newTextureWithDescriptor(&Self::descriptor(w, h, MTLStorageMode::Private)).ok_or(GpuError::PrivateRefused { w, h })
+        let (width, height) = bgra_size(w, h)?;
+        self.device.newTextureWithDescriptor(&Self::descriptor(width, height, MTLStorageMode::Private)).ok_or(GpuError::PrivateRefused { w, h })
     }
 
     /// Run `copies` in one command buffer and wait for it: well under a millisecond, and required, since a CEF surface
@@ -188,26 +227,28 @@ impl Gpu {
         let cb = self.queue.commandBuffer().ok_or(GpuError::NoCommandBuffer)?;
         let enc = cb.blitCommandEncoder().ok_or(GpuError::NoEncoder)?;
         for c in copies {
-            let (sw, sh) = (c.src.width() as u32, c.src.height() as u32);
-            let (dw, dh) = (c.dst.width() as u32, c.dst.height() as u32);
+            let idx = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
             // Clamp to both textures: a popup partly outside the view, a surface a pixel short of the ring.
-            let w = c.size.0.min(sw.saturating_sub(c.from.0)).min(dw.saturating_sub(c.to.0));
-            let h = c.size.1.min(sh.saturating_sub(c.from.1)).min(dh.saturating_sub(c.to.1));
+            let from = MTLOrigin { x: idx(c.from.0), y: idx(c.from.1), z: 0 };
+            let to = MTLOrigin { x: idx(c.to.0), y: idx(c.to.1), z: 0 };
+            let w = idx(c.size.0).min(c.src.width().saturating_sub(from.x)).min(c.dst.width().saturating_sub(to.x));
+            let h = idx(c.size.1).min(c.src.height().saturating_sub(from.y)).min(c.dst.height().saturating_sub(to.y));
             if w == 0 || h == 0 {
                 continue;
             }
-            // SAFETY: both textures live through the wait below; the region is inside both (clamped above).
+            // SAFETY: clamped level-zero regions of live 2D BGRA textures. The UI thread serializes
+            // blits, Slots excludes the newest and in-flight frames as targets, and we wait before return.
             unsafe {
                 enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                     c.src,
                     0,
                     0,
-                    MTLOrigin { x: c.from.0 as usize, y: c.from.1 as usize, z: 0 },
-                    MTLSize { width: w as usize, height: h as usize, depth: 1 },
+                    from,
+                    MTLSize { width: w, height: h, depth: 1 },
                     c.dst,
                     0,
                     0,
-                    MTLOrigin { x: c.to.0 as usize, y: c.to.1 as usize, z: 0 },
+                    to,
                 );
             }
         }
@@ -221,15 +262,6 @@ impl Gpu {
         }
         Ok(())
     }
-}
-
-/// An IOSurface's size in pixels.
-///
-/// # Safety
-/// `surface` is a live IOSurfaceRef.
-pub unsafe fn surface_size(surface: *mut c_void) -> (u32, u32) {
-    // SAFETY: the caller's.
-    unsafe { (IOSurfaceGetWidth(surface) as u32, IOSurfaceGetHeight(surface) as u32) }
 }
 
 // ---------------------------------------------------------------- one view's frames
@@ -247,8 +279,6 @@ pub struct Ring {
     pub state: Slots,
 }
 
-const _: () = assert!(SLOTS == 3, "Ring::new makes three slots");
-
 impl Ring {
     /// A new ring `w` by `h`: no allocation of ours, the slots inline.
     ///
@@ -257,8 +287,10 @@ impl Ring {
     pub fn new(gpu: &Gpu, generation: u32, w: u32, h: u32) -> Result<Self, GpuError> {
         let slot = || -> Result<Slot, GpuError> {
             let surface = create_surface(w, h)?;
-            // SAFETY: our own surface, held by the Slot beside the texture (the texture retains it too).
-            let tex = unsafe { gpu.wrap(surface.as_ptr(), w, h)? };
+            if surface.size() != (w, h) {
+                return Err(GpuError::BadSurface { w, h, at: surface.as_ptr().addr() });
+            }
+            let tex = gpu.wrap(&surface)?;
             Ok(Slot { surface, tex })
         };
         let slots = [slot()?, slot()?, slot()?];
@@ -297,8 +329,29 @@ impl Frames {
         }
         let (x, y, w, h) = p.rect;
         // A popup starting left of or above the view: skip its part outside.
-        let (fx, tx) = if x < 0 { (x.unsigned_abs(), 0) } else { (0, x as u32) };
-        let (fy, ty) = if y < 0 { (y.unsigned_abs(), 0) } else { (0, y as u32) };
+        let (fx, tx) = if x < 0 { (x.unsigned_abs(), 0) } else { (0, x.unsigned_abs()) };
+        let (fy, ty) = if y < 0 { (y.unsigned_abs(), 0) } else { (0, y.unsigned_abs()) };
         Some(Copy { src: tex, from: (fx, fy), size: (w.saturating_sub(fx), h.saturating_sub(fy)), dst, to: (tx, ty) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_size_bounds_dimensions_and_area() {
+        assert!(matches!(bgra_size::<usize>(0, 10), Err(GpuError::Empty { w: 0, h: 10 })));
+        assert!(matches!(bgra_size::<usize>(10, 0), Err(GpuError::Empty { w: 10, h: 0 })));
+        // Exceeds Metal 2D texture dimension cap even when pixel area is small.
+        assert!(matches!(bgra_size::<usize>(MAX_TEXTURE_DIM + 1, 1), Err(GpuError::BadSurface { .. })));
+        assert!(matches!(bgra_size::<usize>(1_000_000, 1), Err(GpuError::BadSurface { .. })));
+        assert!(matches!(bgra_size::<usize>(1, MAX_TEXTURE_DIM + 1), Err(GpuError::BadSurface { .. })));
+        // Exceeds MAX_FRAME_PIXELS (8192 * 4320) or overflows u32*u32.
+        assert!(matches!(bgra_size::<usize>(8193, 4320), Err(GpuError::BadSurface { .. })));
+        assert!(matches!(bgra_size::<usize>(u32::MAX, u32::MAX), Err(GpuError::BadSurface { .. })));
+        // Valid boundaries.
+        assert!(matches!(bgra_size::<usize>(8192, 4320), Ok((8192, 4320))));
+        assert!(matches!(bgra_size::<i32>(MAX_TEXTURE_DIM, 1), Ok((16_384, 1))));
     }
 }

@@ -22,7 +22,9 @@ use blaze_own::{Alloc, DropWith, replace_linear};
 /// Compact a survivor into a gap without dropping either linear owner.
 #[inline]
 pub(crate) fn swap_survivor<T>(#[blaze::consumes] items: &mut [T], index: usize, gap: usize) {
-    items.swap(index, gap);
+    if index < items.len() && gap < items.len() {
+        items.swap(index, gap);
+    }
 }
 
 /// Opaque address of a live heap-pinned variable value inside the JIT runtime.
@@ -76,8 +78,10 @@ impl VarAccess {
     /// Join two access requirements for the same variable within one cell.
     pub const fn join(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Move, _) | (_, Self::Move) => Self::Move,
-            (Self::BorrowMut, _) | (_, Self::BorrowMut) => Self::BorrowMut,
+            (Self::Move, Self::Move | Self::BorrowMut | Self::Borrow)
+            | (Self::BorrowMut | Self::Borrow, Self::Move) => Self::Move,
+            (Self::BorrowMut, Self::BorrowMut | Self::Borrow)
+            | (Self::Borrow, Self::BorrowMut) => Self::BorrowMut,
             (Self::Borrow, Self::Borrow) => Self::Borrow,
         }
     }
@@ -424,7 +428,9 @@ impl ReplStateTable {
         slot: StateSlot,
     ) -> Option<EvictedSlot> using alloc: Alloc<'_> {
         if let Some(pos) = self.slots.iter().position(|s| s.name.as_str() == slot.name.as_str()) {
-            let old = replace_linear(&mut self.slots[pos], slot);
+            // Rebinding creates the newest definition, dropped first on reset.
+            let old = self.slots.remove_shift(pos);
+            self.slots.push(slot);
             old.ty_text.free();
             Some(EvictedSlot {
                 name: old.name,
@@ -445,14 +451,14 @@ impl ReplStateTable {
         name: &str,
         expected_layout_hash: [u8; 32],
     ) -> Result<EvictedSlot, StateError> using alloc: Alloc<'_> {
-        let Some(pos) = self.slots.iter().position(|s| s.name.as_str() == name) else {
+        let Some((pos, slot)) = self.slots.iter().enumerate().find(|(_, s)| s.name.as_str() == name) else {
             return Err(StateError::MissingSlot { name: CompactString::from_str(name) });
         };
-        if self.slots[pos].layout_hash != expected_layout_hash {
+        if slot.layout_hash != expected_layout_hash {
             return Err(StateError::LayoutMismatch {
                 name: CompactString::from_str(name),
                 expected: expected_layout_hash,
-                found: self.slots[pos].layout_hash,
+                found: slot.layout_hash,
             });
         }
         let old = self.slots.remove_shift(pos);
@@ -490,9 +496,9 @@ impl ReplStateTable {
         mut evict: impl FnMut(&StateSlot) -> bool,
     ) using alloc: Alloc<'_> {
         let mut kept = 0;
-        for i in 0..self.slots.len() {
-            if evict(&self.slots[i]) {
-                let slot = &mut self.slots[i];
+        let mut i = 0;
+        while let Some(slot) = self.slots.as_mut_slice().get_mut(i) {
+            if evict(slot) {
                 evicted.push(EvictedSlot {
                     name: replace_linear(&mut slot.name, CompactString::new()),
                     layout_hash: slot.layout_hash,
@@ -506,6 +512,7 @@ impl ReplStateTable {
                 }
                 kept += 1;
             }
+            i += 1;
         }
         while self.slots.len() > kept {
             if let Some(slot) = self.slots.pop() {
@@ -516,7 +523,7 @@ impl ReplStateTable {
 
     /// Evict every slot on `:reset`, returning them in reverse definition order (LIFO drop order).
     pub fn clear(&mut self) -> CompactVec<EvictedSlot> using alloc: Alloc<'_> {
-        let mut evicted = CompactVec::with_capacity(self.slots.len());
+        let mut evicted = CompactVec::with_capacity(self.slots.len().min(crate::MAX_PREALLOC));
         while let Some(old) = self.slots.pop() {
             old.ty_text.free();
             evicted.push(
@@ -534,7 +541,7 @@ impl ReplStateTable {
 
     /// Clone the entire table into `alloc`.
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let mut slots = CompactVec::with_capacity(self.slots.len());
+        let mut slots = CompactVec::with_capacity(self.slots.len().min(crate::MAX_PREALLOC));
         for slot in self.slots.iter() {
             slots.push(slot.clone_in());
         }

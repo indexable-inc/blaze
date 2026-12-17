@@ -34,10 +34,10 @@ pub(super) fn adt_segment_defaults<H: Heads>(heads: &H, adt: LibKey, own: &[PTy]
         return Ok(false);
     }
     let (g, defaults) = heads.adt_generics(adt).ok_or(Why::Need(adt))?;
-    if own.len() >= g as usize {
+    if own.len() >= blaze_own::blaze_int::idx(g) {
         return Ok(false);
     }
-    let every_default = (own.len()..g as usize).all(|i| defaults.get(i).copied().flatten().is_some());
+    let every_default = (own.len()..blaze_own::blaze_int::idx(g)).all(|i| defaults.get(i).copied().flatten().is_some());
     if !every_default {
         return Ok(false);
     }

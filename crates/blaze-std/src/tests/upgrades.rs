@@ -114,8 +114,9 @@ fn resolver_uses_effect_resolve_and_simhost_override_and_lookup_into() {
     });
 
     let hp = HostPort::new("multi.example", 443).expect("valid host:port");
-    let mut out = blaze_own::Vec::new_in(cx.frame());
-    let n = resolver.lookup_into(&cx, &hp, &mut out).expect("resolves via Effect::Resolve");
+    let alloc = blaze_own::Alloc::of(cx.frame());
+    let mut out = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v| blaze_own::DropWith::drop_with(v, alloc));
+    let n = with alloc = alloc { resolver.lookup_into(&cx, &hp, &mut out) }.expect("resolves via Effect::Resolve");
     assert_eq!(n, 2);
     assert_eq!(out.as_slice(), &[SocketAddr::new(ip1, 443), SocketAddr::new(ip2, 443)]);
     assert_eq!(resolver.lookup(&cx, &hp).expect("first addr"), SocketAddr::new(ip1, 443));
@@ -362,7 +363,7 @@ fn par_weighted_and_dynamic_visit_every_item_exactly_once() {
     assert!(matches!(ragged, Err(ParError::Ragged { first: 4, other: 64 })));
 
     // 2. `for_each_dynamic` visits every index exactly once on simulated pool.
-    let items: Vec<u64> = (0..128).collect();
+    let items: Vec<usize> = (0..128).collect();
     let seen: Vec<AtomicUsize> = (0..items.len()).map(|_| AtomicUsize::new(0)).collect();
     let dyn_res = par::for_each_dynamic(
         &cx,
@@ -372,7 +373,7 @@ fn par_weighted_and_dynamic_visit_every_item_exactly_once() {
         64 * 1024,
         |_wcx, start, slice| {
             for (off, &val) in slice.iter().enumerate() {
-                assert_eq!(val as usize, start + off);
+                assert_eq!(val, start + off);
                 seen[start + off].fetch_add(1, Ordering::Relaxed);
             }
         },

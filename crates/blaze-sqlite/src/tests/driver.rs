@@ -5,6 +5,7 @@
 use core::any::TypeId;
 use std::alloc::Global;
 
+use blaze_int::idx;
 use blaze_sql::Checked;
 use blaze_sql::ddl::create_table;
 use blaze_sql::desc::{Backend, RustTy, Slot, Storage, ValueRef};
@@ -107,11 +108,11 @@ fn placeholder(statement: &Statement<'_>, checked: &Checked<'_, Global>, name: &
         .slots()
         .iter()
         .position(|slot| match slot {
-            Slot::Scalar { param } => params[*param as usize].name == name,
-            _ => false,
+            Slot::Scalar { param } => params[idx(*param)].name == name,
+            Slot::ListItem { .. } | Slot::Array { .. } => false,
         })
         .unwrap_or_else(|| panic!("no placeholder binds ${name}"));
-    at as u32 + 1
+    u32::try_from(at + 1).expect("fewer than 2^32 placeholders")
 }
 
 /// Binds every placeholder from `values`, by its parameter's name.
@@ -126,13 +127,14 @@ fn bind_all(
         let Slot::Scalar { param } = slot else {
             panic!("placeholder {} is not a scalar: {slot:?}", at + 1);
         };
-        let name = params[*param as usize].name;
+        let name = params[idx(*param)].name;
         let value = values
             .iter()
             .find(|(given, _)| *given == name)
             .map(|(_, value)| *value)
             .unwrap_or_else(|| panic!("no value given for ${name}"));
-        ok(statement.bind(at as u32 + 1, value));
+        let k = u32::try_from(at + 1).expect("fewer than 2^32 placeholders");
+        ok(statement.bind(k, value));
     }
 }
 
@@ -206,14 +208,12 @@ fn verify_after(script: &str) -> Error {
 
 fn assert_schema_error(error: Error, table: &str, want: SchemaDifference) {
     let message = format!("{error}");
-    match error {
-        Error::Schema(SchemaError { table: got_table, difference }) => {
-            assert_eq!(got_table, table, "{message}");
-            assert_eq!(difference, want, "{message}");
-            assert!(message.contains(table), "the message names the table: {message}");
-        }
-        other => panic!("not a schema difference: {other}"),
-    }
+    let Error::Schema(SchemaError { table: got_table, difference }) = error else {
+        panic!("not a schema difference: {message}");
+    };
+    assert_eq!(got_table, table, "{message}");
+    assert_eq!(difference, want, "{message}");
+    assert!(message.contains(table), "the message names the table: {message}");
 }
 
 #[test]
@@ -239,18 +239,17 @@ fn verify_names_a_column_of_another_storage() {
     let error = verify_after(&format!("{}; {maybe};", ddl(&KINDS)));
     let message = format!("{error}");
     // SQLite may give the declared type in another case than it was written in.
-    match error {
-        Error::Schema(SchemaError {
-            table,
-            difference: SchemaDifference::Storage(DeclaredType { column, expected, declared }),
-        }) => {
-            assert_eq!(table, "maybe", "{message}");
-            assert_eq!(column, "ratio", "{message}");
-            assert_eq!(expected, Storage::Real, "{message}");
-            assert!(declared.eq_ignore_ascii_case("text"), "{message}");
-        }
-        other => panic!("not a storage difference: {other}"),
-    }
+    let Error::Schema(SchemaError {
+        table,
+        difference: SchemaDifference::Storage(DeclaredType { column, expected, declared }),
+    }) = error
+    else {
+        panic!("not a storage difference: {message}");
+    };
+    assert_eq!(table, "maybe", "{message}");
+    assert_eq!(column, "ratio", "{message}");
+    assert_eq!(expected, Storage::Real, "{message}");
+    assert!(declared.eq_ignore_ascii_case("text"), "{message}");
 }
 
 #[test]
@@ -346,17 +345,15 @@ fn column_refuses_text_in_an_integer_column_of_a_table_not_strict() {
     let error =
         statement.column(0).err().unwrap_or_else(|| panic!("column read text as an integer"));
     let message = format!("{error}");
-    match error {
-        Error::ColumnType(ColumnTypeError { column, index, expected, got, .. }) => {
-            assert_eq!(column, "n");
-            assert_eq!(index, 0);
-            assert_eq!(expected.storage, Storage::Integer);
-            assert!(!expected.nullable);
-            assert_eq!(got, Found::Text { bytes: 3 });
-            assert!(message.contains("`n`"), "the message names the column: {message}");
-        }
-        other => panic!("not a column type error: {other}"),
-    }
+    let Error::ColumnType(ColumnTypeError { column, index, expected, got, .. }) = error else {
+        panic!("not a column type error: {message}");
+    };
+    assert_eq!(column, "n");
+    assert_eq!(index, 0);
+    assert_eq!(expected.storage, Storage::Integer);
+    assert!(!expected.nullable);
+    assert_eq!(got, Found::Text { bytes: 3 });
+    assert!(message.contains("`n`"), "the message names the column: {message}");
 }
 
 #[test]
@@ -392,10 +389,11 @@ fn bind_refuses_a_value_of_another_storage() {
     let insert = checked(&SCHEMA, INSERT_KINDS);
     let mut statement = ok(connection.prepare(&insert, &[]));
     let k = placeholder(&statement, &insert, "amount");
-    let message = match statement.bind(k, ValueRef::Text("7")) {
-        Err(error @ Error::BindType { .. }) => format!("{error}"),
-        other => panic!("bound text to an integer parameter: {other:?}"),
+    let result = statement.bind(k, ValueRef::Text("7"));
+    let Err(error @ Error::BindType { .. }) = result else {
+        panic!("bound text to an integer parameter: {result:?}");
     };
+    let message = format!("{error}");
     assert!(message.contains("$amount"), "the message names the parameter: {message}");
     let k = placeholder(&statement, &insert, "label");
     assert!(matches!(statement.bind(k, ValueRef::Null), Err(Error::BindType { .. })));
@@ -411,14 +409,137 @@ fn bind_refuses_a_nan() {
 }
 
 #[test]
+fn mid_script_error_rolls_back_only_new_tables() -> Result<(), Error> {
+    let connection = Connection::open_memory()?;
+    connection.create(&Schema { tables: &[&MAYBE] })?;
+    // "kinds" succeeds before the collision on "maybe".
+    assert!(matches!(connection.create(&SCHEMA), Err(Error::Sqlite { .. })));
+    connection.verify(&Schema { tables: &[&MAYBE] })?;
+    connection.create(&Schema { tables: &[&KINDS] })?;
+    connection.verify(&SCHEMA)
+}
+
+#[test]
+fn quoted_schema_names_and_literal_data_remain_distinct() -> Result<(), Error> {
+    let table = Table { name: "a\"; drop table pair; --", columns: &PAIR_COLUMNS };
+    let schema = Schema { tables: &[&PAIR, &table] };
+    let connection = Connection::open_memory()?;
+    connection.create(&schema)?;
+    connection.verify(&schema)?;
+    let mut raw = crate::Raw::prepare(&connection, crate::Text::of("select ?1, 'it''s'"), 0)?;
+    let value = "';\0 drop table pair; --";
+    raw.bind(1, ValueRef::Text(value))?;
+    assert!(raw.step()?);
+    assert_eq!(raw.text_at(0)?, value);
+    assert_eq!(raw.text_at(1)?, "it's");
+    assert!(!raw.step()?);
+    connection.verify(&schema)
+}
+
+#[test]
+fn malformed_text_and_nul_are_rejected_at_string_boundaries() -> Result<(), Error> {
+    assert!(matches!(Connection::open("bad\0path"), Err(Error::Nul { at: 3, .. })));
+    assert!(matches!(Connection::open(""), Err(Error::Open { .. })));
+    assert!(matches!(Connection::open(":memory:"), Err(Error::Open { .. })));
+    let connection = Connection::open_memory()?;
+    let invalid = Table { name: "bad\0name", columns: &PAIR_COLUMNS };
+    assert!(matches!(
+        connection.create(&Schema { tables: &[&PAIR, &invalid] }),
+        Err(Error::Ddl { .. })
+    ));
+    assert!(matches!(
+        connection.execute_script("create table partial(x);\0select 1;"),
+        Err(Error::Nul { .. })
+    ));
+    connection.verify(&Schema { tables: &[] })?;
+    assert!(matches!(
+        connection.query_text("select cast(x'80' as text)"),
+        Err(Error::NotUtf8 { index: 0, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rebind_and_reset_charge_only_live_copies() -> Result<(), Error> {
+    let connection = created(&SCHEMA);
+    let insert = checked(&SCHEMA, INSERT_KINDS);
+    let mut statement = connection.prepare(&insert, &[])?;
+    let label = placeholder(&statement, &insert, "label");
+    let data = placeholder(&statement, &insert, "data");
+    statement.bind(label, ValueRef::Text("ab"))?;
+    statement.bind(data, ValueRef::Blob(b"123"))?;
+    assert_eq!(statement.bound_bytes, 5);
+    assert!(matches!(statement.bind(label, ValueRef::Null), Err(Error::BindType { .. })));
+    assert_eq!(statement.bound_bytes, 5);
+    statement.bind(label, ValueRef::Text("x"))?;
+    assert_eq!(statement.bound_bytes, 4);
+    statement.reset()?;
+    assert_eq!(statement.bound_bytes, 0);
+    assert!(matches!(statement.step(), Err(Error::Unbound { .. })));
+    Ok(())
+}
+
+#[test]
+fn payload_budget_accounts_for_replacements_and_overflow() -> Result<(), Error> {
+    use crate::{MAX_PAYLOAD_BYTES, payload_bytes};
+
+    let full = payload_bytes(0, 0, MAX_PAYLOAD_BYTES)?;
+    assert_eq!(payload_bytes(full, 8, 8)?, full);
+    assert_eq!(payload_bytes(full, full, 0)?, 0);
+    assert!(matches!(payload_bytes(full, 0, 1), Err(Error::Limit { .. })));
+    assert!(matches!(payload_bytes(1, 0, usize::MAX), Err(Error::Limit { .. })));
+    assert!(matches!(payload_bytes(0, 1, 0), Err(Error::Limit { .. })));
+    Ok(())
+}
+
+#[test]
+fn create_does_not_roll_back_an_existing_transaction() {
+    let connection = ok(Connection::open_memory());
+    ok(connection.execute_script("begin; create table pending (id integer);"));
+    assert!(connection.create(&SCHEMA).is_err());
+    ok(connection.execute_script("commit;"));
+    assert_eq!(ok(connection.query_int("select count(*) from pending")), Some(0));
+}
+
+#[test]
+fn missing_quoted_column_cannot_turn_a_predicate_into_a_constant() {
+    let connection = ok(Connection::open_memory());
+    ok(connection.execute_script("create table kinds (id integer not null) strict;"));
+    // The result shape still agrees. With double-quoted strings enabled SQLite
+    // would silently compare the text 'label' to itself on every row.
+    let select = checked(&SCHEMA, "select id from kinds where label = 'label'");
+    assert!(matches!(
+        connection.prepare(&select, &[]),
+        Err(Error::Sqlite { call: "sqlite3_prepare_v3", .. })
+    ));
+    assert!(matches!(
+        connection.execute_script(r#"create table bad (id integer check ("missing" = 'missing'));"#),
+        Err(Error::Sqlite { call: "sqlite3_exec", .. })
+    ));
+}
+
+#[test]
+fn failed_rebind_requires_a_fresh_value_before_step() {
+    let connection = created(&SCHEMA);
+    let select = checked(&SCHEMA, SELECT_KINDS);
+    let mut statement = ok(connection.prepare(&select, &[]));
+    ok(statement.bind(1, ValueRef::Integer(1)));
+    assert!(matches!(statement.bind(1, ValueRef::Text("1")), Err(Error::BindType { .. })));
+    assert!(matches!(statement.step(), Err(Error::Unbound { placeholder: 1, .. })));
+    ok(statement.bind(1, ValueRef::Integer(2)));
+    assert!(matches!(ok(statement.step()), Step::Done { changed: 0 }));
+}
+
+#[test]
 fn step_refuses_an_unbound_placeholder() {
     let connection = created(&SCHEMA);
     let select = checked(&SCHEMA, SELECT_KINDS);
     let mut statement = ok(connection.prepare(&select, &[]));
-    match statement.step() {
-        Err(Error::Unbound { param, placeholder: 1, .. }) => assert_eq!(param, "id"),
-        other => panic!("stepped with $id unbound: {other:?}"),
-    }
+    let result = statement.step();
+    let Err(Error::Unbound { param, placeholder: 1, .. }) = result else {
+        panic!("stepped with $id unbound: {result:?}");
+    };
+    assert_eq!(param, "id");
 }
 
 /// What the round trip writes: a value of every storage.
@@ -558,11 +679,13 @@ impl TempDb {
     fn cleanup(&self) {
         for suffix in ["", "-wal", "-shm"] {
             let file = format!("{}{suffix}", self.path);
-            if let Err(error) = std::fs::remove_file(&file)
-                && error.kind() != std::io::ErrorKind::NotFound
-                && !std::thread::panicking()
-            {
-                panic!("failed to remove temp sqlite file `{file}`: {error}");
+            match std::fs::remove_file(&file) {
+                Err(error)
+                    if error.kind() != std::io::ErrorKind::NotFound && !std::thread::panicking() =>
+                {
+                    panic!("failed to remove temp sqlite file `{file}`: {error}");
+                }
+                Ok(()) | Err(_) => {}
             }
         }
     }

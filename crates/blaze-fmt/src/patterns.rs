@@ -1,11 +1,11 @@
 // Follows `src/tools/rustfmt/src/patterns.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use crate::ast::{self, BindingMode, ByRef, Pat, PatField, PatKind};
-use crate::span::{BytePos, Span};
+use crate::span::Span;
 
-use crate::comment::{FindUncommented, combine_strs_with_missing_comments};
+use crate::comment::{combine_strs_with_missing_comments, contains_comment};
 use crate::config::StyleEdition;
-use crate::config::lists::*;
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
 use crate::expr::{can_be_overflowed_expr, rewrite_unary_prefix, wrap_struct_field};
 use crate::lists::{
     ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, shape_for_tactic,
@@ -20,8 +20,7 @@ use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::types::{PathContext, rewrite_path};
 use crate::utils::{
-    format_mutability, format_pinnedness_and_mutability, format_range_end, mk_sp,
-    mk_sp_lo_plus_one, rewrite_ident,
+    format_mutability, format_pinnedness_and_mutability, format_range_end, mk_sp, rewrite_ident,
 };
 
 /// Returns `true` if the given pattern is "short".
@@ -46,21 +45,19 @@ pub(crate) fn is_short_pattern(
 
 fn is_short_pattern_inner(context: &RewriteContext<'_>, pat: &ast::Pat) -> bool {
     match &pat.kind {
-        ast::PatKind::Missing => unreachable!(),
+        ast::PatKind::Missing => false,
         ast::PatKind::Rest | ast::PatKind::Never | ast::PatKind::Wild | ast::PatKind::Err(_) => {
             true
         }
-        ast::PatKind::Expr(expr) => match &expr.kind {
-            ast::ExprKind::Lit(_) => true,
-            ast::ExprKind::Unary(ast::UnOp::Neg, expr) => match &expr.kind {
-                ast::ExprKind::Lit(_) => true,
-                _ => unreachable!(),
-            },
-            ast::ExprKind::ConstBlock(_) | ast::ExprKind::Path(..) => {
-                context.config.style_edition() <= StyleEdition::Edition2024
+        ast::PatKind::Expr(expr) => {
+            if let ast::ExprKind::Unary(ast::UnOp::Neg, inner) = &expr.kind {
+                matches!(inner.kind, ast::ExprKind::Lit(_))
+            } else {
+                matches!(expr.kind, ast::ExprKind::Lit(_))
+                    || (matches!(expr.kind, ast::ExprKind::ConstBlock(_) | ast::ExprKind::Path(..))
+                        && context.config.style_edition() <= StyleEdition::Edition2024)
             }
-            _ => unreachable!(),
-        },
+        }
         ast::PatKind::Ident(_, _, pat) => pat.is_none(),
         ast::PatKind::Struct(..)
         | ast::PatKind::MacCall(..)
@@ -82,7 +79,7 @@ fn is_short_pattern_inner(context: &RewriteContext<'_>, pat: &ast::Pat) -> bool 
 impl Rewrite for Pat {
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         match self.kind {
-            PatKind::Missing => unreachable!(),
+            PatKind::Missing => Err(RewriteError::Unknown),
             PatKind::Or(ref pats) => {
                 let pat_strs = pats
                     .iter()
@@ -196,7 +193,7 @@ impl Rewrite for Pat {
                         )
                     }
                     (false, true) => (first_lo, first),
-                    (true, false) => unreachable!("pin_infix necessarily follows a ref"),
+                    (true, false) => return Err(RewriteError::Unknown),
                     (true, true) => (self.span.lo(), "".to_owned()),
                 };
 
@@ -222,7 +219,7 @@ impl Rewrite for Pat {
                         )
                     }
                     (false, true) => (second_lo, second),
-                    (true, false) => unreachable!("mut_infix necessarily follows a pin or ref"),
+                    (true, false) => return Err(RewriteError::Unknown),
                     (true, true) => (self.span.lo(), "".to_owned()),
                 };
 
@@ -372,13 +369,7 @@ fn rewrite_struct_pat(
         fields.iter(),
         terminator,
         ",",
-        |f| {
-            if f.attrs.is_empty() {
-                f.span.lo()
-            } else {
-                f.attrs.first().unwrap().span.lo()
-            }
-        },
+        |f| f.attrs.first().map_or(f.span.lo(), |attr| attr.span.lo()),
         |f| f.span.hi(),
         |f| f.rewrite_result(context, v_shape),
         context.snippet_provider.span_after(span, "{"),
@@ -527,7 +518,19 @@ pub(crate) fn can_be_overflowed_pat(
                 can_be_overflowed_pat(context, &TuplePatField::Pat(p), len)
             }
             ast::PatKind::Expr(ref expr) => can_be_overflowed_expr(context, expr, len),
-            _ => false,
+            ast::PatKind::Missing
+            | ast::PatKind::Wild
+            | ast::PatKind::Ident(..)
+            | ast::PatKind::Or(..)
+            | ast::PatKind::Deref(..)
+            | ast::PatKind::Range(..)
+            | ast::PatKind::Slice(..)
+            | ast::PatKind::Rest
+            | ast::PatKind::Never
+            | ast::PatKind::Guard(..)
+            | ast::PatKind::Paren(..)
+            | ast::PatKind::MacCall(..)
+            | ast::PatKind::Err(..) => false,
         },
         TuplePatField::Dotdot(..) => false,
     }
@@ -545,21 +548,25 @@ fn rewrite_tuple_pat(
     }
     let mut pat_vec: Vec<_> = pats.iter().map(TuplePatField::Pat).collect();
 
-    let wildcard_suffix_len = count_wildcard_suffix_len(context, &pat_vec, span, shape);
-    let (pat_vec, span) = if context.config.condense_wildcard_suffixes() && wildcard_suffix_len >= 2
+    // Inspect the AST directly. Rewriting all children to recognize underscores
+    // duplicated the entire nested rewrite at every tuple level.
+    if context.config.condense_wildcard_suffixes()
+        && !pat_vec.iter().any(TuplePatField::is_dotdot)
     {
-        let new_item_count = 1 + pat_vec.len() - wildcard_suffix_len;
-        let sp = pat_vec[new_item_count - 1].span();
-        let snippet = context.snippet(sp);
-        let lo = sp.lo() + BytePos(snippet.find_uncommented("_").unwrap() as u32);
-        pat_vec[new_item_count - 1] = TuplePatField::Dotdot(mk_sp_lo_plus_one(lo));
-        (
-            &pat_vec[..new_item_count],
-            mk_sp(span.lo(), lo + BytePos(1)),
-        )
-    } else {
-        (&pat_vec[..], span)
-    };
+        let count = pats.iter().rev().take_while(|p| matches!(p.kind, PatKind::Wild)).count();
+        if count >= 2 {
+            let start = pats.len() - count;
+            let suffix = mk_sp(
+                pats.get(start).unknown_error()?.span.lo(),
+                pats.last().unknown_error()?.span.hi(),
+            );
+            // Keep surrounding comments outside the replacement span.
+            if !contains_comment(context.snippet(suffix)) {
+                pat_vec.truncate(start);
+                pat_vec.push(TuplePatField::Dotdot(suffix));
+            }
+        }
+    }
 
     let is_last_pat_dotdot = pat_vec.last().map_or(false, |p| p.is_dotdot());
     let add_comma = path_str.is_none() && pat_vec.len() == 1 && !is_last_pat_dotdot;
@@ -578,41 +585,4 @@ fn rewrite_tuple_pat(
             None
         },
     )
-}
-
-fn count_wildcard_suffix_len(
-    context: &RewriteContext<'_>,
-    patterns: &[TuplePatField<'_>],
-    span: Span,
-    shape: Shape,
-) -> usize {
-    let mut suffix_len = 0;
-
-    let items: Vec<_> = itemize_list(
-        context.snippet_provider,
-        patterns.iter(),
-        ")",
-        ",",
-        |item| item.span().lo(),
-        |item| item.span().hi(),
-        |item| item.rewrite_result(context, shape),
-        context.snippet_provider.span_after(span, "("),
-        span.hi() - BytePos(1),
-        false,
-    )
-    .collect();
-
-    for item in items
-        .iter()
-        .rev()
-        .take_while(|i| matches!(i.item, Ok(ref internal_string) if internal_string == "_"))
-    {
-        suffix_len += 1;
-
-        if item.has_comment() {
-            break;
-        }
-    }
-
-    suffix_len
 }

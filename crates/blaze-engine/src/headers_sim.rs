@@ -29,19 +29,13 @@
 //! [`a_ready_edit_reads_no_shard_and_pages_its_names_alone`] is the cost claim: one body edit in a
 //! 938-item crate, committed by the ready writer, and the next edit read over the absent index,
 //! touches only the pages of the names the request is about, and no shard.
-//!
-//! The engine's last answer must live for `'static` (sim.rs `request` folds into an
-//! `Answer<'static>`), so each request's snapshot of the store and its reader are leaked: a test's
-//! memory, a few kilobytes a request.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-use ::alloc::boxed::Box;
+use crate::test_support::Require;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::string::String;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
-use std::sync::Mutex;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
@@ -51,6 +45,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 use crate::StoredPages;
 use crate::engine::{Answer, CellId, Gen, Phase, Plant, Planned, Row};
 use crate::last::LastError;
+use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
 use crate::pages::{
     Header, Headers, HeadersPlant, IndexedHeaders, Kept, PagesError, ROOT_PAGE, Root, Sealed, VerifiedPage, Writer,
     content_page_of, decode, decode_root, encode, encode_changes, page_for_ask, readers_page_of,
@@ -80,8 +75,8 @@ struct Reader<'b> {
     pages: StdVec<Option<VerifiedPage<'b>>>,
     /// Each slot's shard; empty when the index is absent.
     shards: StdVec<Option<IndexedHeaders<'b>>>,
-    /// The pages a lookup reached, by index.
-    touched: Mutex<BTreeSet<u32>>,
+    /// One flag per page keeps this `StoredPages` reader Sync.
+    touched: StdVec<AtomicBool>,
     /// Every ask of a shard, answered or refused.
     shard_reads: AtomicU64,
 }
@@ -101,7 +96,7 @@ impl<'b> Reader<'b> {
         for (index, &key) in root.pages.iter().enumerate() {
             pages.push(match key == Key::default() {
                 true => None,
-                false => Some(VerifiedPage::open_whole(sealed(key, index as u32)?, index as u32, root.bits).map_err(|error| harness("a page", error))?),
+                false => Some(VerifiedPage::open_whole(sealed(key, sat_u32(index))?, sat_u32(index), root.bits).map_err(|error| harness("a page", error))?),
             });
         }
         let mut shards = StdVec::new();
@@ -109,15 +104,17 @@ impl<'b> Reader<'b> {
             for (index, &key) in keys.keys.iter().enumerate() {
                 shards.push(match key == Key::default() {
                     true => None,
-                    false => Some(IndexedHeaders::open_whole(sealed(key, index as u32)?, index).map_err(|error| harness("a shard", error))?),
+                    false => Some(IndexedHeaders::open_whole(sealed(key, sat_u32(index))?, index).map_err(|error| harness("a shard", error))?),
                 });
             }
         }
-        Ok(Reader { root, headers: pointer.headers.clone(), pages, shards, touched: Mutex::new(BTreeSet::new()), shard_reads: AtomicU64::new(0) })
+        let touched = (0..pages.len()).map(|_| AtomicBool::new(false)).collect();
+        Ok(Reader { root, headers: pointer.headers.clone(), pages, shards, touched, shard_reads: AtomicU64::new(0) })
     }
 
     fn page_at(&self, index: usize) -> Result<Option<&VerifiedPage<'b>>, PagesError> {
-        self.touched.lock().expect("no reader panics holding it").insert(index as u32);
+        let flag = self.touched.get(index).ok_or(PagesError::Count { page: ROOT_PAGE, count: sat_u32(index) })?;
+        flag.store(true, Ordering::Relaxed);
         Ok(self.pages.get(index).and_then(|page| page.as_ref()))
     }
 
@@ -125,7 +122,7 @@ impl<'b> Reader<'b> {
         self.shard_reads.fetch_add(1, Ordering::Relaxed);
         match &self.headers {
             Headers::Current(_) => Ok(self.shards.get(index).and_then(|shard| shard.as_ref())),
-            Headers::Absent { since } => Err(PagesError::HeadersAbsent { page: index as u32, since: *since }),
+            Headers::Absent { since } => Err(PagesError::HeadersAbsent { page: sat_u32(index), since: *since }),
         }
     }
 
@@ -135,7 +132,7 @@ impl<'b> Reader<'b> {
 
     /// The answer the engine starts from: the pages, and the root's sparse columns (blaze-cli
     /// engine_answer.rs `Stored::answer`).
-    fn answer(&'b self) -> Answer<'b> {
+    fn answer(&self) -> Answer<'_> {
         let mut answer = Answer::from_pages(self, self.root.serial, alloc());
         answer.owed_tasks.extend(self.root.owed_tasks.iter().map(|(&name, &plan)| (name, plan)));
         answer.owed_cells.extend(self.root.owed_cells.iter().map(|(&id, &at)| (id, at)));
@@ -144,17 +141,19 @@ impl<'b> Reader<'b> {
     }
 
     fn touched(&self) -> BTreeSet<u32> {
-        self.touched.lock().expect("no reader panics holding it").clone()
+        self.touched.iter().enumerate()
+            .filter_map(|(index, flag)| flag.load(Ordering::Relaxed).then_some(sat_u32(index)))
+            .collect()
     }
 }
 
 impl StoredPages for Reader<'_> {
     fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-        self.page_at(content_page_of(name, self.root.bits) as usize)
+        self.page_at(sat_usize(content_page_of(name, self.root.bits)))
     }
 
     fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-        self.page_at(page_for_ask(name, ask, self.root.bits) as usize)
+        self.page_at(sat_usize(page_for_ask(name, ask, self.root.bits)))
     }
 
     fn header(&self, name: Name) -> Result<Option<Header>, PagesError> {
@@ -225,27 +224,23 @@ impl History {
         let plans = self.world.plans();
         let changed: BTreeMap<Name, StdVec<Planned>> =
             plans.iter().filter(|(name, plan)| self.last_plans.get(*name) != Some(*plan)).map(|(name, plan)| (*name, plan.clone())).collect();
-        // The snapshot the request reads, for `'static` (the module docs).
-        let reader: Option<&'static Reader<'static>> = match &self.store.pointer {
-            Some(pointer) => {
-                let records: &'static BTreeMap<Key, StdVec<u8>> = Box::leak(Box::new(self.store.records.clone()));
-                let leaked: &'static Reader<'static> = Box::leak(Box::new(Reader::open(records, pointer)?));
-                Some(leaked)
-            }
-            None => None,
-        };
+        let snapshot = self.store.pointer.as_ref().map(|pointer| Reader::open(&self.store.records, pointer)).transpose()?;
+        let reader = snapshot.as_ref();
         let last = match reader {
             Some(reader) => reader.answer(),
             None => Answer::new_in(alloc()),
         };
-        let ours = request(&self.world, last, &changed, self.scope(), Plant::None, Pools::One)
-            .map_err(|error| Broke::Oracle(format!("request {serial}: the engine over the stored answer failed: {error}")))?;
-        let entered: StdVec<Name> = ours.entered.iter().copied().collect();
-        let kept = Kept::after(crate::SMap::new_in(alloc()), ours.answer, &ours.causes, crate::SMap::new_in(alloc()));
+        let (kept, entered) = {
+            let ours = request(&self.world, last, &changed, self.scope(), Plant::None, Pools::One)
+                .map_err(|error| Broke::Oracle(format!("request {serial}: the engine over the stored answer failed: {error}")))?;
+            let entered = ours.entered.to_vec();
+            (Kept::after(crate::SMap::new_in(alloc()), ours.answer, &ours.causes, crate::SMap::new_in(alloc())), entered)
+        };
         let encoded = match reader {
             Some(reader) => encode_changes(&kept, &reader.root, alloc(), |k| self.store.records.get(&k).map(|b| Sealed::hashed(k, b)))
                 .map_err(|error| Broke::Oracle(format!("request {serial}: the pages' commit: {error}")))?,
-            None => encode(&kept, None, alloc()),
+            None => encode(&kept, None, alloc())
+                .map_err(|error| Broke::Oracle(format!("request {serial}: initial pages: {error}")))?,
         };
         let (headers, shard_puts) = Headers::after(
             reader.map(|reader| &reader.headers),
@@ -260,31 +255,35 @@ impl History {
             alloc(),
         )
         .map_err(|error| Broke::Oracle(format!("request {serial}: the header index's commit: {error}")))?;
-        let step = |committed| Step {
-            committed,
+        let shard_puts: StdVec<_> = shard_puts.collect();
+        let mut step = Step {
+            committed: None,
             shard_puts: shard_puts.len(),
             touched: reader.map(|reader| reader.touched()).unwrap_or_default(),
             shard_reads: reader.map_or(0, |reader| reader.shard_reads.load(Ordering::Relaxed)),
             read_headers: reader.map(|reader| reader.headers.clone()),
             pages: reader.map_or(0, |reader| reader.pages.len()),
             bits: reader.map_or(0, |reader| reader.root.bits),
-            entered: entered.clone(),
+            entered,
         };
+        drop(kept);
+        drop(snapshot);
         // The durable order: every page and the root, then every shard, then the flip.
         let mut at = 0usize;
         for (key, bytes) in encoded.puts.iter().chain(shard_puts.iter()) {
             if crash == Some(at) {
-                return Ok(step(None));
+                return Ok(step);
             }
             self.store.records.insert(*key, bytes.iter().copied().collect());
             at += 1;
         }
         if crash == Some(at) {
-            return Ok(step(None));
+            return Ok(step);
         }
         self.store.pointer = Some(Pointer { root: encoded.root, headers });
         self.last_plans = plans;
-        Ok(step(Some(writer)))
+        step.committed = Some(writer);
+        Ok(step)
     }
 
     /// Oracles 1 and 2 over the committed answer (the module docs). `before`: the names the last
@@ -331,7 +330,7 @@ fn full(name: Name) -> bool {
 fn histories(tape: &Tape, plant: HeadersPlant) -> Result<(), Broke> {
     let mut history = History::new(first_world(tape), plant);
     let mut before: BTreeSet<Name> = BTreeSet::new();
-    for serial in 0..2 + tape.index(9, "requests") as u64 {
+    for serial in 0..2 + sat_u64(tape.index(9, "requests")) {
         if serial > 0 {
             history.world = edit(tape, &history.world);
         }
@@ -351,20 +350,37 @@ fn histories(tape: &Tape, plant: HeadersPlant) -> Result<(), Broke> {
             oracle(step.shard_puts == 0, || format!("request {serial}: a ready commit put {} shards", step.shard_puts))?;
         }
         if step.committed.is_some() {
-            let after = &history.store.pointer.as_ref().expect("just committed").headers;
+            let after = &history.store.pointer.as_ref().require("just committed").headers;
             // The index's states: a cold write is current; a ready commit over any index leaves
             // it absent since its first such request; a phase commit keeps an absent one absent.
             let expected_absent = match (&step.read_headers, step.committed) {
-                (None, _) => false,
-                (Some(Headers::Absent { .. }), _) => true,
+                (None, Some(Writer::Phases | Writer::Ready) | None) => false,
+                (Some(Headers::Absent { .. }), Some(Writer::Phases | Writer::Ready) | None) => true,
                 (Some(Headers::Current(_)), Some(Writer::Ready)) => plant == HeadersPlant::None,
-                (Some(Headers::Current(_)), _) => false,
+                (Some(Headers::Current(_)), Some(Writer::Phases) | None) => false,
             };
             oracle(matches!(after, Headers::Absent { .. }) == expected_absent, || format!("request {serial}: the index after the commit is {after:?}"))?;
             before = history.held(serial, &before)?;
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_plan_for_another_file_cannot_certify_the_original_file() {
+    let tools = crate::Tools([crate::sim::TOOL; blaze_drive::key::KINDS]);
+    let file = Name::new(Kind::FileItems, ContentId([1; 32]));
+    let plan = Planned {
+        name: Name::new(Kind::Signature, ContentId([2; 32])),
+        phase: Phase::new(crate::engine::Stage::Names, 0),
+        source: ContentId([3; 32]),
+        file,
+    };
+    let moved = Planned { file: Name::new(Kind::FileItems, ContentId([4; 32])), ..plan };
+    assert_ne!(
+        crate::pages::plan_digest(file, &[plan], &tools, alloc()),
+        crate::pages::plan_digest(file, &[moved], &tools, alloc()),
+    );
 }
 
 /// The refinement: across both phase and ready commits and crashes, the producer header index answers identically to reading the pages directly and never serves stale shards.
@@ -387,7 +403,6 @@ fn the_oracle_catches_a_ready_commit_that_keeps_the_shards() {
 /// none, and reaches only the pages of the names the request is about: the changed file's
 /// planned tasks and the file itself, the tasks entered, the definers of those names' reads, and
 /// the readers of what the entered tasks define, in the last answer and today's.
-/// Expected: "pages touched T of P, all within the B pages of the request's names; 0 shard asks".
 #[test]
 fn a_ready_edit_reads_no_shard_and_pages_its_names_alone() {
     let mut next = 0u32;
@@ -402,26 +417,26 @@ fn a_ready_edit_reads_no_shard_and_pages_its_names_alone() {
     }
     let world = World { crates: StdVec::from([StdVec::new()]), files, next_id: next };
     let mut history = History::new(world, HeadersPlant::None);
-    let cold = history.request(0, Writer::Phases, None).expect("the cold request");
+    let cold = history.request(0, Writer::Phases, None).require("the cold request");
     assert_eq!(cold.committed, Some(Writer::Phases));
-    let before = history.held(0, &BTreeSet::new()).expect("the cold answer holds");
+    let before = history.held(0, &BTreeSet::new()).require("the cold answer holds");
     history.world.files[40].1[3].body = 2;
-    let ready = history.request(1, Writer::Ready, None).expect("the ready edit");
+    let ready = history.request(1, Writer::Ready, None).require("the ready edit");
     assert_eq!(ready.shard_puts, 0, "a ready commit writes no shard");
-    let before = history.held(1, &before).expect("the ready commit holds");
+    let before = history.held(1, &before).require("the ready commit holds");
     assert!(matches!(history.store.pointer.as_ref().map(|pointer| &pointer.headers), Some(Headers::Absent { since: Gen(_) })));
     // The last answer, whole, for the bound.
     let records = &history.store.records;
-    let last_root = history.store.pointer.as_ref().expect("committed").root;
-    let last = decode(last_root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the last answer reads");
+    let last_root = history.store.pointer.as_ref().require("committed").root;
+    let last = decode(last_root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).require("the last answer reads");
     let last_plans = history.last_plans.clone();
     history.world.files[90].1[5].body = 3;
     let plans = history.world.plans();
-    let step = history.request(2, Writer::Ready, None).expect("the edit over the absent index");
+    let step = history.request(2, Writer::Ready, None).require("the edit over the absent index");
     assert_eq!(step.shard_reads, 0, "an absent index is asked no shard");
     assert_eq!(step.shard_puts, 0, "a ready commit writes no shard");
-    history.held(2, &before).expect("the second ready commit holds");
-    let fresh = request(&history.world, Answer::new_in(alloc()), &plans, history.scope(), Plant::None, Pools::One).expect("a fresh build");
+    history.held(2, &before).require("the second ready commit holds");
+    let fresh = request(&history.world, Answer::new_in(alloc()), &plans, history.scope(), Plant::None, Pools::One).require("a fresh build");
     // The request's names, and the bound's pages.
     let mut names: BTreeSet<Name> = BTreeSet::new();
     for (file, plan) in plans.iter().filter(|(file, plan)| last_plans.get(*file) != Some(*plan)) {
@@ -454,14 +469,6 @@ fn a_ready_edit_reads_no_shard_and_pages_its_names_alone() {
     let mut pages: BTreeSet<u32> = bound.iter().map(|name| content_page_of(*name, step.bits)).collect();
     pages.extend(reader_cells.iter().map(|id| readers_page_of(id, step.bits)));
     let beyond: StdVec<u32> = step.touched.difference(&pages).copied().collect();
-    println!(
-        "pages touched {} of {}, all within the {} pages of the request's names ({} names); {} shard asks",
-        step.touched.len(),
-        step.pages,
-        pages.len(),
-        bound.len(),
-        step.shard_reads
-    );
     assert!(step.pages >= 4, "the fixture pages by several pages: {}", step.pages);
     assert!(beyond.is_empty(), "pages {beyond:?} touched beyond the pages of the request's names {pages:?}");
 }

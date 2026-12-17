@@ -132,7 +132,7 @@ fn af_xdp_ring_wraparound_full_empty_and_need_wakeup() {
     .unwrap();
 
     let sa = ring.sockaddr();
-    assert_eq!(sa.sxdp_family, AF_XDP as u16);
+    assert_eq!(sa.sxdp_family, u16::try_from(AF_XDP).unwrap());
     assert_eq!(sa.sxdp_ifindex, 7);
     assert_eq!(sa.sxdp_queue_id, 3);
     assert_eq!(sa.sxdp_flags, XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP);
@@ -196,7 +196,7 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
     const FRAMES: usize = 32;
     const RING_CAP: usize = 16;
 
-    let umem = UmemSlabSpec::try_new(0x2000_0000, FRAMES as u32, 2048, 128, 0, false).unwrap();
+    let umem = UmemSlabSpec::try_new(0x2000_0000, u32::try_from(FRAMES).unwrap(), 2048, 128, 0, false).unwrap();
     let mut ring = AfXdpRingState::<RING_CAP>::try_new_at_cursor(
         umem,
         1,
@@ -211,7 +211,7 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
     let mut free_stack = [0u32; FRAMES];
     let mut free_len = FRAMES;
     for i in 0..FRAMES {
-        free_stack[i] = i as u32;
+        free_stack[i] = u32::try_from(i).unwrap();
     }
     let mut proc_stack = [0u32; FRAMES];
     let mut proc_len = 0usize;
@@ -229,25 +229,24 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
     let mut total_tx_comp = 0u64;
 
     for step in 0..10_000u32 {
-        let op = (next_u64() % 6) as u8;
-        match op {
+        match next_u64() % 6 {
             // 0: User pushes free frame to Fill ring
             0 => {
-                if free_len > 0 && ring.fill_len() < (RING_CAP as u32) {
+                if free_len > 0 && ring.fill_len() < u32::try_from(RING_CAP).unwrap() {
                     let f = free_stack[free_len - 1];
                     let addr = umem.frame_addr(f).unwrap();
                     if ring.fill_push(addr).is_ok() {
                         free_len -= 1;
-                        assert_eq!(owner[f as usize], FrameOwner::UserFree);
-                        owner[f as usize] = FrameOwner::InFillRing;
+                        assert_eq!(owner[crate::int::idx(f)], FrameOwner::UserFree);
+                        owner[crate::int::idx(f)] = FrameOwner::InFillRing;
                     }
                 }
             }
             // 1: NIC DMA delivers packet from Fill -> RX
             1 => {
-                let pkt_len = 64 + ((next_u64() % 1400) as u32);
+                let pkt_len = 64 + u32::try_from(next_u64() % 1400).unwrap();
                 if let Ok(desc) = ring.nic_rx_deliver(pkt_len, 0) {
-                    let f = umem.frame_index_of(desc.addr).unwrap() as usize;
+                    let f = crate::int::idx(umem.frame_index_of(desc.addr).unwrap());
                     assert_eq!(owner[f], FrameOwner::InFillRing);
                     owner[f] = FrameOwner::InRxRing;
                 }
@@ -256,8 +255,8 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
             2 => {
                 if let Some(desc) = ring.rx_pop() {
                     let f = umem.frame_index_of(desc.addr).unwrap();
-                    assert_eq!(owner[f as usize], FrameOwner::InRxRing);
-                    owner[f as usize] = FrameOwner::UserProcessing;
+                    assert_eq!(owner[crate::int::idx(f)], FrameOwner::InRxRing);
+                    owner[crate::int::idx(f)] = FrameOwner::UserProcessing;
                     proc_stack[proc_len] = f;
                     proc_len += 1;
                     total_rx += 1;
@@ -265,24 +264,24 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
             }
             // 3: User transmits processed frame via TX ring
             3 => {
-                if proc_len > 0 && ring.tx_len() < (RING_CAP as u32) {
+                if proc_len > 0 && ring.tx_len() < u32::try_from(RING_CAP).unwrap() {
                     let f = proc_stack[proc_len - 1];
                     let desc = XdpDesc {
                         addr: umem.frame_addr(f).unwrap(),
-                        len: 64 + ((next_u64() % 1200) as u32),
+                        len: 64 + u32::try_from(next_u64() % 1200).unwrap(),
                         options: 0,
                     };
                     if ring.tx_push(desc).is_ok() {
                         proc_len -= 1;
-                        assert_eq!(owner[f as usize], FrameOwner::UserProcessing);
-                        owner[f as usize] = FrameOwner::InTxRing;
+                        assert_eq!(owner[crate::int::idx(f)], FrameOwner::UserProcessing);
+                        owner[crate::int::idx(f)] = FrameOwner::InTxRing;
                     }
                 }
             }
             // 4: NIC DMA completes TX -> Completion ring
             4 => {
                 if let Some(desc) = ring.nic_tx_complete() {
-                    let f = umem.frame_index_of(desc.addr).unwrap() as usize;
+                    let f = crate::int::idx(umem.frame_index_of(desc.addr).unwrap());
                     assert_eq!(owner[f], FrameOwner::InTxRing);
                     owner[f] = FrameOwner::InCompRing;
                 }
@@ -291,8 +290,8 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
             _ => {
                 if let Some(addr) = ring.comp_pop() {
                     let f = umem.frame_index_of(addr).unwrap();
-                    assert_eq!(owner[f as usize], FrameOwner::InCompRing);
-                    owner[f as usize] = FrameOwner::UserFree;
+                    assert_eq!(owner[crate::int::idx(f)], FrameOwner::InCompRing);
+                    owner[crate::int::idx(f)] = FrameOwner::UserFree;
                     free_stack[free_len] = f;
                     free_len += 1;
                     total_tx_comp += 1;
@@ -324,7 +323,7 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
         assert_eq!(c_tx, ring.tx_len(), "step {step}: tx ring count mismatch");
         assert_eq!(c_comp, ring.comp_len(), "step {step}: comp ring count mismatch");
         assert_eq!(
-            c_free + c_proc + (c_fill + c_rx + c_tx + c_comp) as usize,
+            c_free + c_proc + crate::int::idx(c_fill + c_rx + c_tx + c_comp),
             FRAMES,
             "step {step}: frame conservation violated"
         );
@@ -570,8 +569,8 @@ fn solve_rss_src_port_steers_exact_queue_across_1_to_64_queues_and_ecmp_stripes(
                 &DEFAULT_TOEPLITZ_RSS_KEY,
             );
             assert_eq!(
-                (hash % u32::from(num_queues)) as u16,
-                target_q,
+                hash % u32::from(num_queues),
+                u32::from(target_q),
                 "queue steering mismatch for num_queues={num_queues}, target_q={target_q}"
             );
         }
@@ -594,8 +593,8 @@ fn solve_rss_src_port_steers_exact_queue_across_1_to_64_queues_and_ecmp_stripes(
         assert_eq!(q, 3);
         let hash =
             toeplitz_rss_hash_v4(src_ip, dst_ip, port, dst_port, &DEFAULT_TOEPLITZ_RSS_KEY);
-        assert_eq!((hash % 16) as u16, 3);
-        stripe_ports[stripe as usize] = port;
+        assert_eq!(hash % 16, 3);
+        stripe_ports[usize::from(stripe)] = port;
     }
     for i in 0..8 {
         for j in (i + 1)..8 {
@@ -609,8 +608,8 @@ fn solve_rss_src_port_steers_exact_queue_across_1_to_64_queues_and_ecmp_stripes(
     // Verify `ecmp_src_port` produces distinct ephemeral ports across stripes.
     let mut sprayed = [0u16; 16];
     for s in 0..16u16 {
-        sprayed[s as usize] = ecmp_src_port(50_000, s, 16);
-        assert!(sprayed[s as usize] >= EPHEMERAL_PORT_MIN);
+        sprayed[usize::from(s)] = ecmp_src_port(50_000, s, 16);
+        assert!(sprayed[usize::from(s)] >= EPHEMERAL_PORT_MIN);
     }
     for i in 0..16 {
         for j in (i + 1)..16 {
@@ -830,12 +829,13 @@ fn mlx5_smart_policy_per_thread_doorbells_over_32_cores_and_blueflame_256b_thres
     assert_eq!(policy_64.max_inflight_wqes, SMART_DEFAULT_MAX_INFLIGHT_WQES);
     assert_eq!(policy_64.blueflame_inline_max_bytes, BLUEFLAME_INLINE_MAX_BYTES);
 
+    let alignment = u32::try_from(MLX5_BF_ALIGNMENT).unwrap();
     for tid in 0..64u16 {
         let slot = policy_64.doorbell_for_thread(tid).unwrap();
         assert_eq!(slot.thread_id, tid);
         assert_eq!(slot.uar_doorbell_id, tid);
-        assert_eq!(slot.blueflame_reg_offset, u32::from(tid) * (MLX5_BF_ALIGNMENT as u32));
-        assert_eq!(slot.blueflame_reg_offset % (MLX5_BF_ALIGNMENT as u32), 0);
+        assert_eq!(slot.blueflame_reg_offset, u32::from(tid) * alignment);
+        assert_eq!(slot.blueflame_reg_offset % alignment, 0);
         assert!(slot.lock_free);
     }
     assert_eq!(

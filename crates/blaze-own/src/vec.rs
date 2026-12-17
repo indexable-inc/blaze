@@ -172,7 +172,8 @@ impl<T, A: Allocator> Vec<T, A> {
 
     #[inline]
     pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
-        // SAFETY: as `as_slice`, and `&mut self` is the only access.
+        // SAFETY: the buffer supplies an aligned, non-null pointer even when empty.
+        // Its initialized prefix of `len` elements is exclusively borrowed here.
         unsafe { slice::from_raw_parts_mut(self.buf.ptr(), self.len) }
     }
 
@@ -292,7 +293,7 @@ impl<T, A: Allocator> Vec<T, A> {
         if let Err(why) = self.buf.try_reserve(self.len, 1) {
             return Err(Refused { value, why });
         }
-        // SAFETY: as `push`.
+        // SAFETY: successful reservation leaves slot `len` in bounds and vacant.
         unsafe { ptr::write(self.buf.ptr().add(self.len), value) };
         self.len += 1;
         Ok(())
@@ -470,7 +471,7 @@ impl<T, A: Allocator> Vec<T, A> {
             out_of_bounds("Vec::try_insert_many", index, self.len);
         }
         self.try_reserve(values.len())?;
-        // SAFETY: as in `insert_many`.
+        // SAFETY: `index <= len` and reservation succeeded for all `values.len()` slots.
         unsafe { self.insert_cloned(index, values) };
         Ok(())
     }
@@ -504,7 +505,7 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// The index of the first value equal to `needle`, by a linear scan: blaze-memchr's vector
     /// search for `u8`, `i8` and `bool`, `==` per value otherwise ([`Find`]). For repeated
-    /// lookups keep the values sorted (`FrameSortedSet`) or in a map.
+    /// lookups keep the values sorted or in a map.
     #[blaze::cost(O(n), space = O(1))]
     #[inline]
     pub fn scan_for(&self, needle: &T) -> Option<usize>
@@ -531,7 +532,7 @@ impl<T, A: Allocator> Vec<T, A> {
             unsafe { ptr::write(self.buf.ptr().add(self.len), clone) };
             self.len += 1;
         }
-        // SAFETY: as above, the last of the reserved slots.
+        // SAFETY: the loop filled only `more - 1` slots, leaving slot `len` reserved and empty.
         unsafe { ptr::write(self.buf.ptr().add(self.len), value) };
         self.len += 1;
     }
@@ -636,10 +637,13 @@ impl<T, A: Allocator> Vec<T, A> {
         if n <= 20 {
             // Insertion by adjacent swaps: the slice is a permutation of itself after every step.
             for end in 1..n {
-                let mut at = end;
-                while at > 0 && cmp(&values[at], &values[at - 1]) == Ordering::Less {
-                    values.swap(at, at - 1);
-                    at -= 1;
+                for at in (1..=end).rev() {
+                    let (before, after) = values.split_at_mut(at);
+                    let (Some(prev), Some(curr)) = (before.last_mut(), after.first_mut()) else { break };
+                    if cmp(curr, prev) != Ordering::Less {
+                        break;
+                    }
+                    core::mem::swap(prev, curr);
                 }
             }
             return Ok(());
@@ -655,26 +659,25 @@ impl<T, A: Allocator> Vec<T, A> {
         let (mut from, mut into) = (order, spare);
         let mut width = 1;
         while width < n {
-            let mut start = 0;
-            while start < n {
-                let middle = (start + width).min(n);
-                let end = (start + 2 * width).min(n);
-                let (mut left, mut right, mut out) = (start, middle, start);
-                while left < middle && right < end {
+            for (runs, output) in from.chunks(2 * width).zip(into.chunks_mut(2 * width)) {
+                let (mut left, mut right) = runs.split_at(width.min(runs.len()));
+                let mut out = output.iter_mut();
+                while let (Some((&l, ls)), Some((&r, rs))) = (left.split_first(), right.split_first()) {
+                    // Each pass permutes 0..n, so both positions refer to live values.
+                    let (Some(a), Some(b)) = (values.get(l), values.get(r)) else { break };
+                    let Some(slot) = out.next() else { break };
                     // Stable: the right run's value goes first only when strictly less.
-                    if cmp(&values[from[right]], &values[from[left]]) == Ordering::Less {
-                        into[out] = from[right];
-                        right += 1;
+                    if cmp(b, a) == Ordering::Less {
+                        *slot = r;
+                        right = rs;
                     } else {
-                        into[out] = from[left];
-                        left += 1;
+                        *slot = l;
+                        left = ls;
                     }
-                    out += 1;
                 }
-                into[out..out + (middle - left)].copy_from_slice(&from[left..middle]);
-                out += middle - left;
-                into[out..out + (end - right)].copy_from_slice(&from[right..end]);
-                start = end;
+                for (slot, &source) in out.zip(left.iter().chain(right.iter())) {
+                    *slot = source;
+                }
             }
             core::mem::swap(&mut from, &mut into);
             width *= 2;
@@ -683,14 +686,10 @@ impl<T, A: Allocator> Vec<T, A> {
         // swap a step, marking each place done.
         const DONE: usize = usize::MAX;
         for first in 0..n {
-            if from[first] == DONE {
-                continue;
-            }
             let mut at = first;
-            loop {
-                let source = from[at];
-                from[at] = DONE;
-                if source == first {
+            while let Some(slot) = from.get_mut(at) {
+                let source = core::mem::replace(slot, DONE);
+                if source == DONE || source == first {
                     break;
                 }
                 values.swap(at, source);
@@ -777,7 +776,8 @@ impl<T, A: Allocator> Vec<T, A> {
                 continue;
             }
             if at.read != at.write {
-                // SAFETY: as in `retain_mut`.
+                // SAFETY: `write < read` puts the hole before the initialized source.
+                // Advancing both cursors transfers ownership to the kept prefix.
                 unsafe { ptr::copy_nonoverlapping(base.add(at.read), base.add(at.write), 1) };
             }
             at.read += 1;
@@ -920,8 +920,9 @@ pub trait CollectIn: Iterator + Sized {
 
 impl<I: Iterator> CollectIn for I {}
 
-// SAFETY (`may_dangle`): the drop drops the `T`s it owns (the buffer's `PhantomData<T>` tells
-// drop check so) and reads nothing else of `T`.
+// SAFETY: `RawBuf::_owns: PhantomData<T>` preserves drop checking for owned elements
+// that need drop glue. We only drop the initialized prefix, without inspecting any
+// borrowed data in `T`. The allocator remains live until the buffer is freed.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
     fn drop(&mut self) {
         // SAFETY: the first `len` slots hold values (the invariant), each dropped once; the
@@ -932,26 +933,6 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
 
 impl_vec_slice_traits!(Allocator, Vec<T, I>, Vec<U, J>);
 
-impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
-    type Output = I::Output;
-
-    #[inline]
-    #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-    #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
-    fn index(&self, index: I) -> &I::Output {
-        Index::index(self.as_slice(), index)
-    }
-}
-
-impl<T, I: SliceIndex<[T]>, A: Allocator> IndexMut<I> for Vec<T, A> {
-    #[inline]
-    #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-    #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
-    fn index_mut(&mut self, index: I) -> &mut I::Output {
-        IndexMut::index_mut(self.as_mut_slice(), index)
-    }
-}
-
 impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
     /// Allocates from the collection's own allocator: prefer `clone_in`.
     fn clone(&self) -> Vec<T, A> {
@@ -961,8 +942,7 @@ impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
 
 impl<T, A: Allocator> Vec<T, A> {
     /// A deep copy in another allocator: room for exactly the length in `alloc`, and each value
-    /// copied with [`CloneIn`] into `alloc` too, one block copy for `Copy` values. A refusal
-    /// drops what was copied.
+    /// copied with [`CloneIn`] into `alloc` too. A refusal drops what was copied.
     pub fn try_clone_in<B: Allocator + Clone>(&self, alloc: B) -> Result<Vec<T::In, B>, AllocFailure>
     where
         T: CloneIn<B>,
@@ -983,15 +963,14 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 }
 
-/// Copies of `values` in a vector of exactly their length in `alloc`, through
-/// [`CloneIn::try_clone_slice_in`] (one block copy for `Copy` values); a refusal drops what was
-/// copied.
+/// Copies of `values` in a vector of exactly their length in `alloc`. A refusal drops
+/// the initialized prefix.
 pub(crate) fn clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(values: &[T], alloc: B) -> Result<Vec<T::In, B>, AllocFailure> {
     let mut out = Vec::try_with_capacity_in(values.len(), alloc.clone())?;
     let base = out.buf.ptr();
     // SAFETY: `out` has room for `values.len()` values and holds none; it is a new block, apart
     // from `values`. Its length counts each copy as it lands, so a refusal drops those.
-    unsafe { T::try_clone_slice_in(values, base, &mut out.len, &alloc)? };
+    unsafe { crate::make::try_clone_slice_in(values, base, &mut out.len, &alloc)? };
     Ok(out)
 }
 
@@ -1138,7 +1117,8 @@ impl<T, A: Allocator> IntoIter<T, A> {
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: as `as_slice`, with `&mut self` the only access.
+        // SAFETY: `front..back` is the initialized, unconsumed range in the aligned
+        // buffer. The exclusive borrow prevents iteration while the slice is live.
         unsafe {
             slice::from_raw_parts_mut(self.buf.ptr().add(self.front), self.back - self.front)
         }
@@ -1202,7 +1182,9 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
     }
 }
 
-// SAFETY (`may_dangle`): drops the `T`s not given out and reads nothing else of `T`.
+// SAFETY: `RawBuf::_owns: PhantomData<T>` preserves drop checking for owned elements
+// that need drop glue. We only drop the unconsumed range, without inspecting any
+// borrowed data in `T`. The buffer is freed afterwards.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
         let left = self.back - self.front;
@@ -1277,4 +1259,34 @@ impl<T, A: Allocator> Drop for Drain<'_, T, A> {
         // else (`front` moved past them), each dropped once.
         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(base.add(first), left)) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn into_iter_drops_overaligned_zsts_once_from_both_ends() {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use crate::testing::TestHeap;
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(align(256))]
+    struct Aligned;
+
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Relaxed);
+        }
+    }
+
+    DROPS.store(0, Relaxed);
+    let mut iter = Vec::from_array_in([Aligned, Aligned, Aligned, Aligned], TestHeap).into_iter();
+    assert_eq!((iter.as_slice().as_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
+    drop(iter.next().unwrap());
+    drop(iter.next_back().unwrap());
+    assert_eq!(DROPS.load(Relaxed), 2);
+    assert_eq!(iter.len(), 2);
+    assert_eq!((iter.as_mut_slice().as_mut_ptr() as usize) % core::mem::align_of::<Aligned>(), 0);
+    drop(iter);
+    assert_eq!(DROPS.load(Relaxed), 4);
 }

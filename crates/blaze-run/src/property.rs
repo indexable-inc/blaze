@@ -31,7 +31,7 @@ use core::fmt;
 
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
-use blaze_sim::board::{Board, Budget, CaseOrigin, CaseRecord, End, Progress, Seeds, Spec, TailWord};
+use blaze_sim::board::{Board, Budget, CaseOrigin, CaseRecord, End, Progress, Seeds, Shape, Spec, TailWord};
 use blaze_sim::shrink::Shrinker;
 use blaze_sim::{Choice, Record, Span};
 
@@ -240,10 +240,10 @@ struct First {
 enum Phase {
     /// The first child's board has not come.
     First,
-    /// Candidate `id` is in flight.
-    Shrinking { id: u32 },
-    /// The least tape's replay, run `id`, is in flight.
-    Replay { id: u32 },
+    /// The candidate is in flight.
+    Shrinking(Rerun),
+    /// The least tape's replay is in flight.
+    Replay(Rerun),
     Done,
 }
 
@@ -262,7 +262,6 @@ pub struct Property<'a> {
     least: GuardedVec<'a, u64>,
     /// The first failure's text, or an unreached run's missing points.
     text: GuardedString<'a>,
-    next_id: u32,
     #[cfg(test)]
     plant: PropPlant,
 }
@@ -279,7 +278,6 @@ impl<'a> Property<'a> {
             tape: GuardedVec::new(),
             least: GuardedVec::new(),
             text: GuardedString::new(),
-            next_id: 1,
             #[cfg(test)]
             plant: PropPlant::None,
         }
@@ -370,22 +368,24 @@ impl<'a> Property<'a> {
             record_cap: shape.record_cap,
             coverage_bytes: shape.coverage_bytes,
         });
-        let runs = counts.declared.shrink_runs.min(self.config.most_shrink_runs);
+        // Run IDs start at one. Reserve the last ID for the mandatory replay.
+        let runs = counts.declared.shrink_runs.min(self.config.most_shrink_runs).min(u32::MAX - 1);
         self.shrinker = Some(Shrinker::new(&self.record, runs));
         self.propose(out)
     }
 
     /// Run `id` (a candidate or the replay) is gone; `board` is its board, opened.
     pub fn ran(&mut self, id: u32, board: &Board<'_>, how: ChildEnd, out: &mut Vec<PropAct>) -> Result<(), PropertyError> using alloc: Alloc<'_> {
-        let waiting = match self.phase {
-            Phase::Shrinking { id } | Phase::Replay { id } => Some(id),
-            Phase::First | Phase::Done => None,
+        let (rerun, replay) = match self.phase {
+            Phase::Shrinking(run) => (run, false),
+            Phase::Replay(run) => (run, true),
+            Phase::First | Phase::Done => return Err(PropertyError::NotWaiting { id, waiting: None }),
         };
-        if waiting != Some(id) {
-            return Err(PropertyError::NotWaiting { id, waiting });
+        if rerun.id != id {
+            return Err(PropertyError::NotWaiting { id, waiting: Some(rerun.id) });
         }
         let Some(first) = self.first else { return Err(PropertyError::NotWaiting { id, waiting: None }) };
-        if !self.is_candidate_board(board, first.check) {
+        if !self.is_candidate_board(board, rerun) {
             return Err(PropertyError::NotTheCandidate { id });
         }
         let seen = self.fault_of(board, how, first.check)?;
@@ -398,24 +398,19 @@ impl<'a> Property<'a> {
             (PropPlant::None | PropPlant::AcceptUnfailed, seen) => seen,
         };
         let same = seen == Some(first.fault);
-        match self.phase {
-            Phase::Shrinking { .. } => {
-                let Some(shrinker) = self.shrinker.as_mut() else {
-                    return Err(PropertyError::NotWaiting { id, waiting: None });
-                };
-                shrinker.ran(&self.record, same);
-                self.propose(out)
-            }
-            Phase::Replay { .. } | Phase::First | Phase::Done => {
-                let verdict = if same {
-                    let shrink_runs = self.shrinker.as_ref().map_or(0, Shrinker::runs);
-                    PropVerdict::Failed { check: first.check, case: first.case, fault: first.fault, shrink_runs }
-                } else {
-                    PropVerdict::CaseNotAFunction { check: first.check, case: first.case, fault: first.fault, replay: seen }
-                };
-                self.done(verdict, out)
-            }
+        let Some(shrinker) = self.shrinker.as_mut() else {
+            return Err(PropertyError::NotWaiting { id, waiting: None });
+        };
+        if !replay {
+            shrinker.ran(&self.record, same);
+            return self.propose(out);
         }
+        let verdict = if same {
+            PropVerdict::Failed { check: first.check, case: first.case, fault: first.fault, shrink_runs: shrinker.runs() }
+        } else {
+            PropVerdict::CaseNotAFunction { check: first.check, case: first.case, fault: first.fault, replay: seen }
+        };
+        self.done(verdict, out)
     }
 
     /// The verdict's line, for the run report: `FAILED <path>: least tape <tape>` with the
@@ -453,8 +448,7 @@ impl<'a> Property<'a> {
     fn propose(&mut self, out: &mut Vec<PropAct>) -> Result<(), PropertyError> using alloc: Alloc<'_> {
         let Some(first) = self.first else { return Err(PropertyError::NotFirst) };
         let Some(shrinker) = self.shrinker.as_mut() else { return Err(PropertyError::NotFirst) };
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = shrinker.runs() + 1;
         let candidate = shrinker.next();
         let replay = candidate.is_none();
         self.tape.clear();
@@ -475,10 +469,10 @@ impl<'a> Property<'a> {
             coverage_bytes: first.coverage_bytes,
         };
         if replay {
-            self.phase = Phase::Replay { id };
+            self.phase = Phase::Replay(rerun);
             out.push(PropAct::Replay(rerun));
         } else {
-            self.phase = Phase::Shrinking { id };
+            self.phase = Phase::Shrinking(rerun);
             out.push(PropAct::RunCandidate(rerun));
         }
         Ok(())
@@ -490,13 +484,25 @@ impl<'a> Property<'a> {
         Ok(())
     }
 
-    /// The board plans the tape in flight alone, for `check`.
-    fn is_candidate_board(&self, board: &Board<'_>, check: u32) -> bool {
-        let plan = board.plan();
-        if board.shape().target_check != check || plan.tapes_len() != 1 {
+    /// Match the complete plan, including its empty seed range. A later seed must
+    /// never count as a reproduction of the candidate's failure.
+    fn is_candidate_board(&self, board: &Board<'_>, rerun: Rerun) -> bool {
+        let tapes = [self.tape()];
+        if Shape::of(&rerun.spec(&tapes)) != Ok(board.shape()) {
             return false;
         }
-        plan.tapes().next().is_some_and(|given| given.values().eq(self.tape.iter().copied()))
+        let Some(given) = board.plan().tapes().next() else { return false };
+        if !given.values().eq(self.tape.iter().copied()) {
+            return false;
+        }
+        match board.progress() {
+            Progress::Running { counts, case, tape } | Progress::Ended { counts, case, tape, .. }
+                if counts.check == rerun.check => {
+                counts.given_run == 1 && case == 1 && tape.tail == TailWord::Calm && tape.prefix().eq(given.values())
+            }
+            // An earlier termination or a different check cannot confirm this failure.
+            Progress::Untouched | Progress::Begun(_) | Progress::Running { .. } | Progress::Ended { .. } => true,
+        }
     }
 
     /// How the run's case failed, with `self.record` its record; `None` when it did not fail in
@@ -563,20 +569,24 @@ fn fill_from_record(record: &mut Record, from: &CaseRecord<'_>) -> Result<(), Pr
 /// text.rs gives a `Display` form of its own (one home for the form, rule 30).
 pub fn write_tape(out: &mut impl fmt::Write, values: &[u64]) -> fmt::Result {
     let kept = values.iter().rposition(|&value| value != 0).map_or(0, |last| last + 1);
-    let values = &values[..kept];
-    let mut at = 0;
-    while at < values.len() {
-        if at > 0 {
+    let mut values = values.iter().copied().take(kept).peekable();
+    let mut first = true;
+    while let Some(value) = values.next() {
+        if !first {
             out.write_char(' ')?;
         }
-        let zeros = values[at..].iter().take_while(|&&value| value == 0).count();
-        if zeros >= 2 {
-            write!(out, "0*{zeros}")?;
-            at += zeros;
-        } else {
-            write!(out, "{}", values[at])?;
-            at += 1;
+        first = false;
+        if value == 0 {
+            let mut zeros = 1usize;
+            while values.next_if_eq(&0).is_some() {
+                zeros += 1;
+            }
+            if zeros > 1 {
+                write!(out, "0*{zeros}")?;
+                continue;
+            }
         }
+        write!(out, "{value}")?;
     }
     Ok(())
 }

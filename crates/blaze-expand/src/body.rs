@@ -22,6 +22,7 @@
 use blaze_id::ContentId;
 use blaze_ids::Hasher;
 use blaze_own::{Alloc, cap::{String, Vec}};
+use crate::atoms::wide;
 use crate::guarded::{GuardedVec, guard};
 
 use crate::origin_column::TextMark;
@@ -75,11 +76,11 @@ impl ParserWords<'_> {
     ) -> impl Iterator<Item = core::ops::Range<usize>> + 's {
         let tokens = stream.tokens();
         let mut quote = None;
-        self.word_at.windows(2).enumerate().filter_map(move |(at, limits)| {
-            if limits[0] != limits[1] {
+        self.word_at.windows(2).zip(tokens.iter()).enumerate().filter_map(move |(at, (limits, token))| {
+            if limits.first() != limits.last() {
                 return Some(quote.take().unwrap_or(at)..at + 1);
             }
-            if matches!(tokens[at].kind, TokenKind::Punct { char: '\'', .. }) {
+            if matches!(token.kind, TokenKind::Punct { char: '\'', .. }) {
                 quote = Some(at);
             }
             None
@@ -90,8 +91,9 @@ impl ParserWords<'_> {
 /// The parser's words for `stream`, in `alloc`.
 pub fn parser_words<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> ParserWords<'a> {
     with alloc = alloc {
-        let mut words = GuardedVec::new(guard(Vec::with_capacity(stream.len() + parser::Tokens::PAD), alloc));
-        let mut word_at = GuardedVec::new(guard(Vec::with_capacity(stream.len() + 1), alloc));
+        let count = stream.len().min(crate::limit::OUTPUT_BYTES / core::mem::size_of::<u32>());
+        let mut words = GuardedVec::new(guard(Vec::with_capacity(count + parser::Tokens::PAD), alloc));
+        let mut word_at = GuardedVec::new(guard(Vec::with_capacity(count + 1), alloc));
         emit_words(stream, |word| words.push(word), |at| word_at.push(at));
         ParserWords { words, word_at }
     }
@@ -104,15 +106,19 @@ pub(crate) fn emit_words(
     push_at: impl FnMut(u32),
 ) -> usize {
     let tokens = stream.tokens();
-    crate::rules::words_of(
+    wide(crate::rules::words_of(
         crate::tokens::index(tokens.len()),
         |at| {
-            let token = tokens[at as usize];
-            (token.kind, stream.text_of(&token), stream.edition_of(token.ctx))
+            let Some(token) = tokens.get(wide(at)) else {
+                // A missing word must parse as ERROR, never a valid identifier.
+                let error = TokenKind::Literal { kind: LitKind::Err, suffix_len: 0, spacing: crate::Spacing::Alone };
+                return (error, "", crate::Edition::E2024);
+            };
+            (token.kind, stream.text_of(token), stream.edition_of(token.ctx))
         },
         push_word,
         push_at,
-    ) as usize
+    ))
 }
 
 /// Hash domain shared by [`local_hygiene`] and [`crate::TextMark::local_hygiene`].
@@ -138,10 +144,9 @@ pub fn local_hygiene(stream: &TokenStream<'_>, mut ctx: Ctx, this: ContentId) ->
         None => 0,
         Some(h) => {
             let id = h.finish();
-            let mut first = [0u8; 8];
-            first.copy_from_slice(&id.0[..8]);
+            let [a, b, c, d, e, f, g, h, ..] = id.0;
             // Never 0, which is a token of no mark's.
-            u64::from_le_bytes(first) | 1
+            u64::from_le_bytes([a, b, c, d, e, f, g, h]) | 1
         }
     }
 }
@@ -209,18 +214,20 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
     let parser = parser_words(stream, alloc);
     let tokens = stream.tokens();
     with alloc = alloc {
-        let mut words: GuardedVec<'a, BodyWord> = GuardedVec::new(guard(Vec::with_capacity(tokens.len()), alloc));
+        let count = tokens.len().min(crate::limit::OUTPUT_BYTES / core::mem::size_of::<BodyWord>());
+        let mut words: GuardedVec<'a, BodyWord> = GuardedVec::new(guard(Vec::with_capacity(count), alloc));
         let mut text = crate::GuardedString::new_in(alloc);
         let mut glued = false;
         for range in parser.source_tokens(stream) {
             let start = crate::tokens::index(text.len());
-            let last = tokens[range.end - 1];
+            let Some(source) = tokens.get(range.clone()) else { return BodyWords::new_in(alloc) };
+            let Some(last) = source.last() else { return BodyWords::new_in(alloc) };
             let ctx = last.ctx;
             let mark = stream.text_mark_of(ctx, this);
             // `$crate` "refers to the crate defining the macro" (the Reference, "Macros By
             // Example", Hygiene): written as `$crate`; its crate is its word's mark
             // (`BodyWord::mark`), which the lowering keeps beside the text.
-            for token in &tokens[range.clone()] {
+            for token in source {
                 spell_token(stream, token, &mut |piece| text.push_str(piece));
             }
             words.push(BodyWord {
@@ -240,12 +247,15 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
 
 /// Whether a renderer that keeps the stream's spacing writes no space between `written` and
 /// `next`, the token written after it: `written` is not `Alone` (it touched `next` where it
-/// was read), unless the two would lex back as another token. The one such pair is an integer
+/// was read), unless the two would lex back as another token. One such pair is an integer
 /// with no suffix before a `.`: rustc's lexer reads `999.` that a space or an operator follows
 /// as the float `999.`, so core's `999.try_into()`, whose `.` is `Alone` before an identifier,
 /// would be written `999. try_into()` and not parse; `999 .try_into()` lexes as its tokens.
 /// blaze-scope resolve.rs `render_with` (an item expansion's text) asks it.
 pub fn glued_in_text(written: TokenKind, next: TokenKind) -> bool {
+    if let (TokenKind::Punct { char: '\'', spacing }, TokenKind::Ident { .. }) = (written, next) {
+        return spacing == crate::tokens::Spacing::Joint;
+    }
     if let (TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, .. }, TokenKind::Punct { char: '.', .. }) = (written, next) {
         return false;
     }
@@ -337,7 +347,8 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
             Delim::Invisible => "",
         }),
         TokenKind::Literal { kind, suffix_len, .. } => {
-            let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
+            let Some(split) = text.len().checked_sub(wide(suffix_len)) else { return put(text) };
+            let (Some(body), Some(suffix)) = (text.get(..split), text.get(split..)) else { return put(text) };
             if matches!(kind, LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !raw_str_fits(n, body)) {
                 put("\"");
                 for ch in body.escape_debug() {
@@ -378,6 +389,41 @@ mod tests {
     use crate::literal::Buf;
     use crate::tokens::{Edition, LitKind, TokenKind, lex};
 
+    #[test]
+    fn only_a_joint_quote_forms_a_lifetime_in_text() {
+        use crate::tokens::{Raw, Spacing};
+        let name = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
+        for spacing in [Spacing::Alone, Spacing::JointHidden, Spacing::Joint] {
+            let quote = TokenKind::Punct { char: '\'', spacing };
+            assert_eq!(glued_in_text(quote, name), spacing == Spacing::Joint);
+        }
+    }
+
+    #[test]
+    fn a_stray_quote_cannot_consume_an_empty_group_or_its_fragment_bit() {
+        use crate::{Ctx, Delim, OriginMaps, Spacing, TokenOrigin, TokenStream, Transparency};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut stream = TokenStream::new_in(alloc);
+        let ctx = Ctx::root(Edition::E2021);
+        crate::ok(stream.punct('\'', Spacing::Alone, ctx));
+        crate::ok(stream.open(Delim::Invisible, ctx));
+        crate::ok(stream.close(Delim::Invisible, ctx));
+        crate::ok(stream.punct('\'', Spacing::Joint, ctx));
+        crate::ok(stream.ident("a", ctx));
+        let parser = super::parser_words(&stream, alloc);
+        assert_eq!(&parser.word_at[..], &[0, 1, 1, 1, 1, 2]);
+        assert_eq!(parser::word_kind(parser.words[0]), parser::SyntaxKind::ERROR);
+        assert_eq!(parser::word_kind(parser.words[1]), parser::SyntaxKind::LIFETIME_IDENT);
+        assert_ne!(parser.words[1] & parser::FRAGMENT, 0);
+        assert!(parser.source_tokens(&stream).eq([0..1, 3..5]));
+        let origins = [TokenOrigin::Made(Transparency::Transparent); 5];
+        let bytes = crate::ok(crate::token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE));
+        let record = crate::ok(blaze_tokens::Tokens::open(bytes));
+        assert_eq!(record.len(), 2);
+        assert_eq!(record.word(0), parser.words[0]);
+        assert_eq!(record.word(1), parser.words[1]);
+    }
+
     /// core's `_fmt_inner` (library/core/src/fmt/num.rs) holds `999.try_into()` and
     /// `1_00_00.try_into()`: written with the stream's spacing they read `999. try_into ..`,
     /// the float `999.` then a name, and the expansion of `impl_Display!` did not parse
@@ -390,7 +436,7 @@ mod tests {
     fn an_integer_before_a_dot_stays_an_integer() {
         let alloc = blaze_own::testing::heap().alloc();
         for text in ["999.try_into()", "1_00_00.try_into()", "0x1f.min(3)", "x.0.1", "1..2", "a.b"] {
-            let stream = lex(text, Edition::E2024, alloc).expect("the text lexes");
+            let stream = crate::ok(lex(text, Edition::E2024, alloc));
             let tokens = stream.tokens();
             let mut out = Buf::new_in(alloc);
             for (at, token) in tokens.iter().enumerate() {
@@ -400,7 +446,7 @@ mod tests {
                 spell_token(&stream, token, &mut |piece| out.push_str(piece));
             }
             let out = out.as_str();
-            let again = lex(out, Edition::E2024, alloc).expect("the written text lexes");
+            let again = crate::ok(lex(out, Edition::E2024, alloc));
             assert_eq!(again.tokens().len(), tokens.len(), "{text} written as {out}");
             for (was, now) in tokens.iter().zip(again.tokens()) {
                 let kind = |k: TokenKind| match k {
@@ -412,7 +458,7 @@ mod tests {
         }
         // `1..2` keeps its range: the integer's next token is `.`, and a space before it
         // changes nothing.
-        let stream = lex("1..2", Edition::E2024, alloc).expect("the text lexes");
+        let stream = crate::ok(lex("1..2", Edition::E2024, alloc));
         assert!(matches!(stream.tokens()[0].kind, TokenKind::Literal { kind: LitKind::Integer, .. }));
     }
 }

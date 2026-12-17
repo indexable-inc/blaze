@@ -56,7 +56,7 @@ fn started() -> io::Result<()> {
 }
 
 pub(super) fn raw(socket: &OwnedSocket) -> Socket {
-    Socket::from_raw(socket.as_raw_socket() as usize)
+    usize::try_from(socket.as_raw_socket()).map_or(Socket::INVALID, Socket::from_raw)
 }
 
 /// A stream socket of `family`, overlapped and kept from children.
@@ -81,7 +81,7 @@ fn stream(family: u16) -> io::Result<OwnedSocket> {
         return Err(last());
     }
     // SAFETY: the socket just made, owned from here.
-    Ok(unsafe { OwnedSocket::from_raw_socket(socket.raw() as u64) })
+    Ok(unsafe { OwnedSocket::from_raw_socket(crate::wide_len(socket.raw())) })
 }
 
 /// An address as Winsock takes one.
@@ -121,7 +121,7 @@ fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
             }
             un.sun_family = AF_UNIX;
             for (to, &from) in un.sun_path.iter_mut().zip(text.as_bytes()) {
-                *to = from as i8;
+                *to = i8::from_ne_bytes([from]);
             }
             (size_of::<SOCKADDR_UN>(), AF_UNIX)
         }
@@ -154,7 +154,7 @@ fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
             (size_of::<SOCKADDR_IN6>(), AF_INET6)
         }
     };
-    Ok(SockAddr { storage, len: len as i32, family })
+    Ok(SockAddr { storage, len: i32::try_from(len).map_err(io::Error::other)?, family })
 }
 
 /// A socket listening, and the file of a Unix one's, removed with it.
@@ -180,7 +180,7 @@ impl Listener {
         }
         // SAFETY: all zeros is a valid `SOCKADDR_STORAGE`.
         let mut storage: SOCKADDR_STORAGE = unsafe { core::mem::zeroed() };
-        let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
+        let mut len = i32::try_from(size_of::<SOCKADDR_STORAGE>()).ok()?;
         // SAFETY: an open socket and room of the length given.
         if unsafe { getsockname(raw(&self.socket), (&raw mut storage).cast(), &mut len) } != 0 {
             return None;
@@ -276,6 +276,7 @@ impl Accepting {
     /// moving either first is a write to freed memory.
     pub(super) unsafe fn accept(&mut self, overlapped: *mut OVERLAPPED) -> io::Result<()> {
         let accepted = stream(self.listener.family)?;
+        let address_len = u32::try_from(ADDRESS).map_err(io::Error::other)?;
         let mut got = 0;
         // SAFETY: two open sockets, the address buffer of the lengths given, and an
         // `OVERLAPPED`, all in the request's entry, which is kept until the completion is
@@ -286,8 +287,8 @@ impl Accepting {
                 raw(&accepted),
                 self.addresses.get().cast(),
                 0,
-                ADDRESS as u32,
-                ADDRESS as u32,
+                address_len,
+                address_len,
                 &mut got,
                 overlapped,
             )
@@ -298,7 +299,7 @@ impl Accepting {
 
     /// The connection the completed accept made.
     pub(super) fn take(&mut self) -> io::Result<OwnedSocket> {
-        let accepted = self.accepted.take().expect("an accept completed");
+        let accepted = self.accepted.take().ok_or_else(|| io::Error::other("no accepted socket"))?;
         let listener = raw(&self.listener.socket);
         // So the socket is the listener's in every call that asks (shutdown, its names).
         set(&accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, &listener)?;
@@ -318,14 +319,15 @@ fn pending(ok: bool) -> io::Result<()> {
     let error = last();
     match error.raw_os_error() {
         Some(WSA_IO_PENDING) => Ok(()),
-        _ => Err(error),
+        Some(_) | None => Err(error),
     }
 }
 
 fn set<T>(socket: &OwnedSocket, level: i32, name: i32, value: &T) -> io::Result<()> {
+    let len = i32::try_from(size_of::<T>()).map_err(io::Error::other)?;
     // SAFETY: an open socket and a value of the size given.
     let set = unsafe {
-        setsockopt(raw(socket), level, name, (value as *const T).cast(), size_of::<T>() as i32)
+        setsockopt(raw(socket), level, name, (&raw const *value).cast(), len)
     };
     match set {
         0 => Ok(()),
@@ -401,7 +403,7 @@ impl Connecting {
 
     /// The connection, once the connect has completed.
     pub(super) fn take(self) -> io::Result<OwnedSocket> {
-        let socket = self.socket.expect("a connect completed was asked for");
+        let socket = self.socket.ok_or_else(|| io::Error::other("no connecting socket"))?;
         // So the socket is connected in every call that asks (shutdown, its names).
         // SAFETY: a connected socket; the option takes no value.
         if unsafe {
@@ -439,9 +441,9 @@ fn connect_ex(socket: &OwnedSocket) -> io::Result<ConnectEx> {
             raw(socket),
             SIO_GET_EXTENSION_FUNCTION_POINTER,
             (&raw const guid).cast(),
-            size_of_val(&guid) as u32,
+            u32::try_from(size_of_val(&guid)).map_err(io::Error::other)?,
             (&raw mut function).cast(),
-            size_of::<LPFN_CONNECTEX>() as u32,
+            u32::try_from(size_of::<LPFN_CONNECTEX>()).map_err(io::Error::other)?,
             &mut got,
             core::ptr::null_mut(),
             None,
@@ -485,7 +487,7 @@ pub(super) unsafe fn recv(
     flags: *mut u32,
     overlapped: *mut OVERLAPPED,
 ) -> io::Result<()> {
-    let buffer = WSABUF { len: len.min(u32::MAX as usize) as u32, buf: into };
+    let buffer = WSABUF { len: u32::try_from(len).unwrap_or(u32::MAX), buf: into };
     // SAFETY: the request's flags, which nothing reads or writes while no receive is in flight.
     unsafe { flags.write(0) };
     // SAFETY: an open socket; Winsock takes the `WSABUF` before it returns, and the bytes it
@@ -507,7 +509,7 @@ pub(super) unsafe fn send(
     overlapped: *mut OVERLAPPED,
 ) -> io::Result<()> {
     let buffer =
-        WSABUF { len: bytes.len().min(u32::MAX as usize) as u32, buf: bytes.as_ptr().cast_mut() };
+        WSABUF { len: u32::try_from(bytes.len()).unwrap_or(u32::MAX), buf: bytes.as_ptr().cast_mut() };
     // SAFETY: as in `recv`; the bytes are only read.
     let ok = unsafe { WSASend(socket, &buffer, 1, core::ptr::null_mut(), 0, overlapped, None) };
     pending(ok == 0)
@@ -522,6 +524,6 @@ pub(super) fn hang_up(socket: &OwnedSocket) -> io::Result<()> {
     let error = last();
     match error.raw_os_error() {
         Some(WSAENOTCONN) => Ok(()),
-        _ => Err(error),
+        Some(_) | None => Err(error),
     }
 }

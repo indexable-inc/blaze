@@ -222,16 +222,11 @@ harness/harness-vt	0	0	0	3	0
 harness/vendor/cef-dll-sys	0	0	295	11	0
 harness/vendor/hyperion-abi	0	0	2	3	0
 harness/vendor/hyperion-api-layouts	0	0	3	0	0
-harness/vendor/hyperion-ecs	1	0	8	27	4
-harness/vendor/hyperion-ecs-core	0	0	0	2	0
-harness/vendor/hyperion-ecs-sys	0	0	1	0	0
-harness/vendor/hyperion-flecs-c	0	0	0	3	0
 harness/vendor/hyperion-layout	0	0	7	0	0
 harness/vendor/hyperion-manifest-types	0	0	0	5	0
 harness/vendor/hyperion-panic	0	0	0	3	5
 intern	3	5	3	6	21
 parser	3	0	28	43	12
-paths	2	2	2	0	17
 rustc_lexer	0	0	7	0	0
 syntax	430	396	89	18	2921
 syntax-tree	9	10	29	23	79

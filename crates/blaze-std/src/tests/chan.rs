@@ -43,7 +43,7 @@ struct Plan {
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let capacity = tape.int_in(1..=4u64, "capacity") as usize;
+    let capacity = tape.int_in(1..=4usize, "capacity");
     let ops = (0..tape.int_in(1..=40u64, "ops"))
         .map(|_| match tape.int_in(0..=9u64, "op") {
             0..=4 => Op::Offer,
@@ -107,7 +107,8 @@ fn waits(seed: u64, capacity: NonZeroUsize, plant: Plant) -> Result<(), String> 
         Err(RecvError::Stopped(Stopped::Deadline { .. })) => {}
         other => return Err(format!("a receive from an empty channel gave {other:?}, not its deadline")),
     }
-    for value in 0..capacity.get() as u32 {
+    let count = u32::try_from(capacity.get()).expect("small channel capacity");
+    for value in 0..count {
         chan.send(&cx, value).map_err(|e| format!("a send with room: {e}"))?;
     }
     let brief = cx.until(clock.after(Duration::from_millis(5)));
@@ -116,7 +117,7 @@ fn waits(seed: u64, capacity: NonZeroUsize, plant: Plant) -> Result<(), String> 
         other => return Err(format!("a send to a full channel gave {other:?}, not its deadline and its value")),
     }
     chan.close();
-    for value in 0..capacity.get() as u32 {
+    for value in 0..count {
         match chan.recv(&cx) {
             Ok(got) if got == value => {}
             other => return Err(format!("a closed channel's value {value} came out as {other:?}")),
@@ -159,12 +160,12 @@ struct Many {
 }
 
 fn many(tape: &Tape) -> Many {
-    let capacity = tape.int_in(1..=5u64, "capacity") as usize;
-    let producers = tape.int_in(1..=6u64, "producers") as u8;
+    let capacity = tape.int_in(1..=5usize, "capacity");
+    let producers = tape.int_in(1..=6u8, "producers");
     let steps = (0..tape.int_in(1..=80u64, "steps"))
         .map(|_| match tape.coin("receive") {
             true => None,
-            false => Some(tape.int_in(0..=u64::from(producers - 1), "producer") as u8),
+            false => Some(tape.int_in(0..=producers - 1, "producer")),
         })
         .collect();
     Many { capacity, producers, steps }

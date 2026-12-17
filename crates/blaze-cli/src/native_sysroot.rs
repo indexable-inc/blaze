@@ -18,7 +18,7 @@
 //!    `blaze_core::Mapping` records (`exports`, `read`, `names`, `items`, `links`, `expansions`)
 //!    in both directions during a command, and drops to zero memory when the command ends.
 
-use core::cell::{Cell, RefCell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::alloc::Global;
@@ -40,13 +40,13 @@ use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, Heap, SharedAlloc, Vec as Ow
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::crate_scope::{EXPORTS_DOMAIN, Kept, resolve_crate_verified_with};
 use blaze_scope::expansion_records::{
-    DIRECTORY_FORM, DIRECTORY_ROW, Directory, ExpansionRecord, compress_chunk, key_of,
+    DIRECTORY_FORM, DIRECTORY_ROW, Directory, ExpansionRecord, compress_chunk, key_of, record_key,
 };
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::items_record::{self, VerifiedItems};
 use blaze_scope::names_record;
 use blaze_scope::resolve::{
-    CrateInput, ParMapWork, ResolveOpts, SharedOutline, SharedPrepares, SourceTexts,
+    CrateInput, ResolveOpts, SharedOutline, SharedPrepares, SourceTexts,
 };
 use blaze_scope::scope_record::Verified as VerifiedExports;
 use blaze_scope::task::{Par, Scratch};
@@ -55,10 +55,8 @@ use blaze_toolchain::{ToolchainId, ToolchainView};
 use blaze_world::{Needs, Toolchain, ToolchainCrate};
 use bstd::cx::Cx;
 
-/// Hash domain for `<store>/native-sysroot-v1/<dir>/` (Rule 21, Rule 26):
-/// bumped to `2` for unified `Toolchain::open` keys (`backtrace_in_libstd` + dependency keys),
-/// `include_grain = false` items records matching `Stage::Names`, plus `links.bin` and `meta.bin`.
-const NATIVE_SYSROOT_DIR_DOMAIN: &str = "blaze-cli native sysroot dir 2";
+/// Version 3 requires an immutable, sealed snapshot including the optional Names sidecar.
+const NATIVE_SYSROOT_DIR_DOMAIN: &str = "blaze-cli native sysroot dir 3";
 
 /// Bounded wait cap for followers awaiting the host sysroot singleflight leader (Rule 18).
 const SYSROOT_SINGLEFLIGHT_WAIT: Duration = Duration::from_secs(180);
@@ -90,8 +88,7 @@ const EXPANSIONS_V2_ROW: usize = 48;
 
 /// Binary magic for pre-compressed `Stage::Names` expansion records (`stage_names_exp.bin`),
 /// eliminating zstd re-compression on cold checks when reusing disk-cached sysroot crates.
-const STAGE_NAMES_EXP_MAGIC: [u8; 8] = *b"BZNEXP3N";
-const STAGE_NAMES_EXP_DOMAIN_TAG: &str = "blaze-cli stage names exp domain 1";
+const STAGE_NAMES_EXP_MAGIC: [u8; 8] = *b"BZNEXP4N";
 const STAGE_NAMES_EXP_HEADER: usize = 84;
 const STAGE_NAMES_EXP_FILE: &str = "stage_names_exp.bin";
 
@@ -169,7 +166,7 @@ fn bounded_deadline(cx: &Cx, clock: &WaitClock<'_>, limit: Duration) -> Deadline
     let cap = Deadline::after(WaitClockTrait::now(clock), limit);
     match cx.deadline().finite() {
         Some(cx_dl) if cx_dl.get() < cap.get() => cx_dl,
-        _ => cap,
+        Some(_) | None => cap,
     }
 }
 
@@ -180,25 +177,27 @@ fn bounded_deadline(cx: &Cx, clock: &WaitClock<'_>, limit: Duration) -> Deadline
 pub(crate) fn encode_expansions_v2<'a>(
     expansions: &blaze_own::cap::BTreeMap<LibKey, &str>,
     origins: &blaze_own::cap::BTreeMap<LibKey, &[u8]>,
-) -> crate::guarded::Scratch<'a, u8> using alloc: Alloc<'a> {
-    let count = expansions.len();
-    let table_len = EXPANSIONS_V2_HEADER + count * EXPANSIONS_V2_ROW;
-    let mut payload_len = 0usize;
+) -> Option<crate::guarded::Scratch<'a, u8>> using alloc: Alloc<'a> {
+    let count = u32::try_from(expansions.len()).ok()?;
+    let table_len = expansions.len().checked_mul(EXPANSIONS_V2_ROW)?.checked_add(EXPANSIONS_V2_HEADER)?;
+    let mut cursor = u32::try_from(table_len).ok()?;
+    let mut end = table_len;
     for (call, text) in expansions.iter() {
-        payload_len += text.len() + origins.get(call).map_or(0, |b| b.len());
+        end = end.checked_add(text.len())?.checked_add(origins.get(call).map_or(0, |b| b.len()))?;
     }
-    let mut out = crate::guarded::Scratch::with_capacity(table_len + payload_len);
+    u32::try_from(end).ok()?;
+    isize::try_from(end).ok()?;
+    let mut out = crate::guarded::Scratch::with_capacity(end);
     out.extend_from_slice(&EXPANSIONS_V2_MAGIC);
-    out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
-    let mut cursor = table_len;
+    out.extend_from_slice(&count.to_le_bytes());
     for (call, text) in expansions.iter() {
         let orig = origins.get(call).copied().unwrap_or(&[]);
-        let text_off = u32::try_from(cursor).unwrap_or(u32::MAX);
-        let text_len = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        cursor += text.len();
-        let orig_off = u32::try_from(cursor).unwrap_or(u32::MAX);
-        let orig_len = u32::try_from(orig.len()).unwrap_or(u32::MAX);
-        cursor += orig.len();
+        let text_off = cursor;
+        let text_len = u32::try_from(text.len()).ok()?;
+        cursor = cursor.checked_add(text_len)?;
+        let orig_off = cursor;
+        let orig_len = u32::try_from(orig.len()).ok()?;
+        cursor = cursor.checked_add(orig_len)?;
         out.extend_from_slice(&call.0.0);
         out.extend_from_slice(&text_off.to_le_bytes());
         out.extend_from_slice(&text_len.to_le_bytes());
@@ -210,7 +209,7 @@ pub(crate) fn encode_expansions_v2<'a>(
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(orig);
     }
-    out
+    Some(out)
 }
 
 pub(crate) fn validate_expansions_v2(bytes: &[u8]) -> Result<(), &'static str> {
@@ -218,7 +217,7 @@ pub(crate) fn validate_expansions_v2(bytes: &[u8]) -> Result<(), &'static str> {
         return Err("invalid native sysroot expansions.bin header");
     }
     let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]))
-        .unwrap_or(usize::MAX);
+        .map_err(|_| "native sysroot expansion count exceeds usize")?;
     let table_end = count
         .checked_mul(EXPANSIONS_V2_ROW)
         .and_then(|n| n.checked_add(EXPANSIONS_V2_HEADER))
@@ -266,10 +265,7 @@ pub(crate) fn lookup_mapped_expansion_v2<'a>(
                 let origins = if orig_bytes.is_empty() {
                     Some((&[][..], &[][..]))
                 } else {
-                    Some(
-                        blaze_scope::expansion_origins::split(orig_bytes)
-                            .unwrap_or((&[][..], &[][..])),
-                    )
+                    Some(blaze_scope::expansion_origins::split(orig_bytes).ok()?)
                 };
                 return Some(LoadedExpansion { text, origins });
             }
@@ -349,9 +345,8 @@ fn encode_expansions_v2_to_stage_names(
     for &(dedup_key, i) in by_key.iter() {
         let ci = calls.get(i)?;
         if let Some((_, first, uid)) = last.filter(|(held, _, _)| *held == dedup_key) {
-            if let Some(a) = calls.get(first)
-                && (a.text != ci.text || a.column != ci.column)
-            {
+            let a = calls.get(first)?;
+            if a.text != ci.text || a.column != ci.column {
                 return None;
             }
             if let Some(slot) = call_to_unique.get_mut(i) {
@@ -391,10 +386,10 @@ fn encode_expansions_v2_to_stage_names(
     let mut flat: OwnVec<(ContentId, OwnVec<u8, Global>), Global> = OwnVec::with_capacity_in(n_rec, Global);
     let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
     if par_workers > 1 && n_rec >= 128 {
-        let chunk_size = n_rec.div_ceil(par_workers).max(32);
+        let chunk_size = (n_rec / par_workers + usize::from(n_rec % par_workers != 0)).max(32);
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
-        let mut jobs = with alloc = alloc {
+        let jobs = with alloc = alloc {
             let chunks = unique.as_slice().chunks(chunk_size);
             let mut jobs = crate::guarded::Scratch::with_capacity(chunks.len());
             for chunk in chunks {
@@ -407,11 +402,10 @@ fn encode_expansions_v2_to_stage_names(
             jobs
         };
         let mut ok = true;
-        jobs.as_mut_slice().reverse();
-        while let Some(job) = jobs.pop() {
+        for job in jobs {
             match job.join(cx) {
                 Ok(Some(part)) => flat.extend(part),
-                _ => ok = false,
+                Ok(None) | Err(_) => ok = false,
             }
         }
         if scope.join(cx).is_err() || !ok {
@@ -440,11 +434,11 @@ fn encode_expansions_v2_to_stage_names(
     };
     for (sorted_idx, &u) in order.iter().enumerate() {
         if let Some(slot) = rank.get_mut(u) {
-            *slot = u32::try_from(sorted_idx).unwrap_or(u32::MAX);
+            *slot = u32::try_from(sorted_idx).ok()?;
         }
     }
 
-    let blob_len: usize = calls.iter().map(|c| c.call_part.len()).sum();
+    let blob_len = calls.iter().try_fold(0usize, |sum, c| sum.checked_add(c.call_part.len()))?;
     let _ = u32::try_from(blob_len).ok()?;
     let keys_bytes = n_rec.checked_mul(32)?;
     let dir_cap = 16usize
@@ -464,15 +458,15 @@ fn encode_expansions_v2_to_stage_names(
     let mut at = 0u32;
     for (c, &u) in calls.iter().zip(call_to_unique.iter()) {
         dir_bytes.extend_from_slice(&c.call.0.0);
-        let r = usize::try_from(u).ok().and_then(|idx| rank.get(idx).copied()).unwrap_or(0);
+        let r = *rank.get(usize::try_from(u).ok()?)?;
         dir_bytes.extend_from_slice(&r.to_le_bytes());
-        let text_len = u32::try_from(c.text.len()).unwrap_or(0);
-        let col_len = u32::try_from(c.column.len()).unwrap_or(0);
-        let part_len = u32::try_from(c.call_part.len()).unwrap_or(0);
+        let text_len = u32::try_from(c.text.len()).ok()?;
+        let col_len = u32::try_from(c.column.len()).ok()?;
+        let part_len = u32::try_from(c.call_part.len()).ok()?;
         for word in [text_len, col_len, at, part_len] {
             dir_bytes.extend_from_slice(&word.to_le_bytes());
         }
-        at = at.saturating_add(part_len);
+        at = at.checked_add(part_len)?;
     }
     for c in calls.iter() {
         dir_bytes.extend_from_slice(c.call_part);
@@ -489,19 +483,38 @@ fn encode_expansions_v2_to_stage_names(
     drop(flat);
 
     let dir = Directory::open(dir_bytes.as_slice()).ok()?;
-    let calls_u32 = u32::try_from(dir.len()).ok()?;
-    let mut expansions_hash = blaze_ids::Hasher::new(expansions_out_domain);
-    expansions_hash.update(&u64::from(calls_u32).to_le_bytes());
-    for i in 0..dir.len() {
-        let entry = dir.entry_at(i).ok()?;
-        expansions_hash.id(&entry.call.0).id(&entry.record);
-    }
-    let expansions_out = expansions_hash.finish();
-    let extras = crate::work::Extras { records, calls: calls_u32, released: None };
+    let expansions_out = stage_names_exp_digest(dir, expansions_out_domain, |_| Some(()))?;
+    let extras = crate::work::Extras { records, calls: call_count, released: None };
     Some((dir_bytes, extras, expansions_out))
 }
 
-/// Encodes `(dir_bytes, extras, expansions_out)` into the compact flat `BZNEXP3N` blob persisted
+/// Match names::encode_expansions_section. Check each referenced key in the same directory walk.
+fn stage_names_exp_digest(
+    dir: Directory<'_>,
+    domain: &'static str,
+    mut visit: impl FnMut(ContentId) -> Option<()>,
+) -> Option<ContentId> {
+    let calls = u32::try_from(dir.len()).ok()?;
+    let mut hash = blaze_ids::Hasher::new(domain);
+    hash.update(&u64::from(calls).to_le_bytes());
+    for i in 0..dir.len() {
+        let entry = dir.entry_at(i).ok()?;
+        visit(entry.record)?;
+        hash.id(&entry.call.0).id(&entry.record);
+    }
+    Some(hash.finish())
+}
+
+/// Bind the entire directory to the requested domain. The Stage::Names output identity
+/// covers only call and record keys, so lengths, offsets and call data need this separate check.
+fn stage_names_directory_digest(domain: &str, directory: &[u8]) -> ContentId {
+    blaze_ids::Hasher::new("blaze-cli stage names exp directory 1")
+        .part(domain.as_bytes())
+        .part(directory)
+        .finish()
+}
+
+/// Encodes `(dir_bytes, extras, expansions_out)` into the compact flat `BZNEXP4N` blob persisted
 /// as `stage_names_exp.bin` alongside `expansions.bin` (Rule 21: domain-tagged).
 fn encode_stage_names_exp_blob(
     dir_bytes: &[u8],
@@ -516,10 +529,10 @@ fn encode_stage_names_exp_blob(
         let _ = u32::try_from(bytes.len()).ok()?;
         total = total.checked_add(36)?.checked_add(bytes.len())?;
     }
-    let domain_digest = ContentId::of(STAGE_NAMES_EXP_DOMAIN_TAG, expansions_out_domain.as_bytes());
+    let directory_digest = stage_names_directory_digest(expansions_out_domain, dir_bytes);
     let mut out: OwnVec<u8, Global> = OwnVec::with_capacity_in(total, Global);
     out.extend_from_slice(&STAGE_NAMES_EXP_MAGIC);
-    out.extend_from_slice(&domain_digest.0);
+    out.extend_from_slice(&directory_digest.0);
     out.extend_from_slice(&expansions_out.0);
     out.extend_from_slice(&extras.calls.to_le_bytes());
     out.extend_from_slice(&dir_len.to_le_bytes());
@@ -534,17 +547,12 @@ fn encode_stage_names_exp_blob(
     Some(out)
 }
 
-/// Decodes a verified `BZNEXP3N` blob back into `(dir_bytes, Extras, expansions_out)` in O(bytes)
-/// with zero zstd re-compression, rejecting domain mismatches cleanly (Rule 21).
+/// Verify the stored bytes and exact directory coverage before constructing CAS extras.
 fn decode_stage_names_exp_blob(
     bytes: &[u8],
     expansions_out_domain: &'static str,
 ) -> Option<(OwnVec<u8, Global>, crate::work::Extras, ContentId)> {
     if bytes.len() < STAGE_NAMES_EXP_HEADER || bytes.get(..8) != Some(STAGE_NAMES_EXP_MAGIC.as_slice()) {
-        return None;
-    }
-    let want_domain = ContentId::of(STAGE_NAMES_EXP_DOMAIN_TAG, expansions_out_domain.as_bytes());
-    if bytes.get(8..40) != Some(want_domain.0.as_slice()) {
         return None;
     }
     let mut out_id = [0u8; 32];
@@ -555,55 +563,62 @@ fn decode_stage_names_exp_blob(
     let rec_count = usize::try_from(u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]])).ok()?;
     let dir_end = STAGE_NAMES_EXP_HEADER.checked_add(dir_len)?;
     let dir_slice = bytes.get(STAGE_NAMES_EXP_HEADER..dir_end)?;
-    let _ = Directory::open(dir_slice).ok()?;
+    if rec_count > bytes.len().checked_sub(dir_end)? / 36 {
+        return None;
+    }
     let mut dir_bytes: OwnVec<u8, Global> = OwnVec::with_capacity_in(dir_len, Global);
     dir_bytes.extend_from_slice(dir_slice);
+    let directory_digest = stage_names_directory_digest(expansions_out_domain, dir_bytes.as_slice());
+    if bytes.get(8..40)? != directory_digest.0.as_slice() {
+        return None;
+    }
+    let dir = Directory::open(dir_bytes.as_slice()).ok()?;
+    if calls != u32::try_from(dir.len()).ok()?
+        || rec_count != usize::try_from(dir.records()).ok()?
+        || rec_count > dir.len()
+    {
+        return None;
+    }
 
     let mut cursor = dir_end;
     let mut records: OwnVec<(ContentId, OwnVec<u8, Global>), Global> = OwnVec::with_capacity_in(rec_count, Global);
     for _ in 0..rec_count {
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(bytes.get(cursor..cursor + 32)?);
-        let len_slice = bytes.get(cursor + 32..cursor + 36)?;
-        let len = usize::try_from(u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])).ok()?;
         let data_start = cursor.checked_add(36)?;
+        let header = bytes.get(cursor..data_start)?;
+        let len = usize::try_from(u32::from_le_bytes(header.get(32..)?.try_into().ok()?)).ok()?;
         let data_end = data_start.checked_add(len)?;
         let data = bytes.get(data_start..data_end)?;
         let mut rec: OwnVec<u8, Global> = OwnVec::with_capacity_in(len, Global);
         rec.extend_from_slice(data);
-        records.push((ContentId(key_bytes), rec));
+        let key = record_key(rec.as_slice());
+        if header.get(..32)? != key.0.as_slice() {
+            return None;
+        }
+        if let Some((previous, _)) = records.as_slice().last() {
+            if *previous >= key {
+                return None;
+            }
+        }
+        records.push((key, rec));
         cursor = data_end;
     }
     if cursor != bytes.len() {
         return None;
     }
+    // Several calls can share one record. Every call must resolve and every record must be used.
+    let heap = Erased::new(Global);
+    let mut seen = blaze_build_script::guarded::GuardedVec::with_capacity_in(rec_count, heap.handle());
+    seen.resize(rec_count, false);
+    let digest = stage_names_exp_digest(dir, expansions_out_domain, |key| {
+        let pos = records.as_slice().binary_search_by_key(&key, |(k, _)| *k).ok()?;
+        *seen.get_mut(pos)? = true;
+        Some(())
+    })?;
+    if digest != expansions_out || seen.iter().any(|used| !*used) {
+        return None;
+    }
     let extras = crate::work::Extras { records, calls, released: None };
-    Some((dir_bytes, extras, expansions_out))
-}
-
-/// Atomically writes `stage_names_exp.bin` inside an already-published `<sysroot_dir>/<key_hex>/`.
-fn persist_stage_names_exp_to_disk(sysroot_dir: &Path, key: CrateItemKey, blob: &[u8]) {
-    let key_hex_buf = hex_bytes_buf(&key.0.0);
-    let Ok(key_hex) = core::str::from_utf8(&key_hex_buf) else {
-        return;
-    };
-    let final_dir = sysroot_dir.join(key_hex);
-    if !final_dir.is_dir() {
-        return;
-    }
-    let dest = final_dir.join(STAGE_NAMES_EXP_FILE);
-    if dest.is_file() {
-        return;
-    }
-    let seq = next_sysroot_stage_seq();
-    let tmp = final_dir.join(std::format!(".{STAGE_NAMES_EXP_FILE}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, blob).is_ok() {
-        if std::fs::rename(&tmp, &dest).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    Some((dir_bytes, extras, digest))
 }
 
 /// Decodes a `Stage::Names` form-5 `Directory` + compressed `Extras` pair into `BZNEXP02`
@@ -630,13 +645,13 @@ fn decode_stage_names_expansions_to_v2(
                 orig_map.0.insert(entry.call, &[][..]);
             } else {
                 let mut joined: OwnVec<u8, Bump<'_>> =
-                    OwnVec::with_capacity_in(entry.call_part.len() + rec.column.len(), bump);
+                    OwnVec::with_capacity_in(entry.call_part.len().checked_add(rec.column.len())?, bump);
                 joined.extend_from_slice(entry.call_part);
                 joined.extend_from_slice(rec.column);
                 orig_map.0.insert(entry.call, joined.into_bump_slice());
             }
         }
-        encode_expansions_v2(&exp_map.0, &orig_map.0)
+        encode_expansions_v2(&exp_map.0, &orig_map.0)?
     };
     Some(Mapping::copy(encoded.as_slice()))
 }
@@ -649,10 +664,12 @@ fn encode_sysroot_meta<'a>(
     unresolved: u32,
     handed_deps: &[(CrateItemKey, ContentId)],
     alloc: Alloc<'a>,
-) -> crate::guarded::Scratch<'a, u8> {
+) -> Result<crate::guarded::Scratch<'a, u8>, &'static str> {
     with alloc = alloc {
-        let count = u32::try_from(handed_deps.len()).unwrap_or(u32::MAX);
-        let mut out = crate::guarded::Scratch::with_capacity(SYSROOT_META_HEADER + handed_deps.len() * SYSROOT_META_ROW);
+        let count = u32::try_from(handed_deps.len()).map_err(|_| "sysroot dependency count exceeds u32")?;
+        let len = handed_deps.len().checked_mul(SYSROOT_META_ROW).and_then(|n| n.checked_add(SYSROOT_META_HEADER))
+            .filter(|&n| isize::try_from(n).is_ok()).ok_or("sysroot metadata exceeds address space")?;
+        let mut out = crate::guarded::Scratch::with_capacity(len);
         out.extend_from_slice(&SYSROOT_META_MAGIC);
         out.extend_from_slice(&unresolved.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
@@ -660,7 +677,7 @@ fn encode_sysroot_meta<'a>(
             out.extend_from_slice(&dep_key.0.0);
             out.extend_from_slice(&dep_digest.0);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -734,9 +751,13 @@ impl SharedSysrootCrate {
 
     /// Rule 21 airtight check: returns `true` iff every dependency recorded in `self.handed_deps`
     /// is present in `deps` with the exact same `EXPORTS_DOMAIN` digest.
-    pub(crate) fn matches_deps(&self, deps: &[VerifiedExports<'_>]) -> bool {
+    pub(crate) fn matches_deps(&self, deps: &[VerifiedExports<'_>], alloc: impl core::alloc::Allocator) -> bool {
+        let mut by_key = blaze_own::BTreeMap::new_in(alloc);
+        for dep in deps {
+            by_key.entry(dep.key()).or_insert(dep);
+        }
         for &(want_key, want_digest) in self.handed_deps.iter() {
-            let Some(found) = deps.iter().find(|d| d.key() == want_key) else {
+            let Some(found) = by_key.get(&want_key) else {
                 return false;
             };
             let actual_digest = ContentId::of(EXPORTS_DOMAIN, found.bytes());
@@ -911,9 +932,7 @@ pub(crate) struct HostSysrootLease(Arc<HostSysrootBridge>);
 /// Acquires or creates the active command's [`HostSysrootLease`].
 pub(crate) fn acquire_command_lease() -> HostSysrootLease {
     let mut guard = ACTIVE_HOST_SYSROOT.lock();
-    if let Some(weak) = guard.as_ref()
-        && let Some(existing) = weak.upgrade()
-    {
+    if let Some(existing) = guard.as_ref().and_then(|weak| weak.upgrade()) {
         return HostSysrootLease(existing);
     }
     let created = Arc::new(HostSysrootBridge::new());
@@ -956,12 +975,6 @@ pub(crate) fn configure_command_bridge_disk_dir(
     guard.sysroot_dir = Some(sysroot_dir);
 }
 
-fn bridge_sysroot_dir() -> Option<std::path::PathBuf> {
-    let bridge = active_bridge()?;
-    let guard = bridge.inner.lock();
-    guard.sysroot_dir.clone()
-}
-
 fn bridge_get(key: CrateItemKey) -> Option<SharedSysrootCrate> {
     let bridge = active_bridge()?;
     let guard = bridge.inner.lock();
@@ -997,7 +1010,7 @@ impl CrateFlightLead {
             if guard
                 .in_flight
                 .get(&self.key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                .map_or(false, |cur| Arc::ptr_eq(cur, &self.flight))
             {
                 guard.in_flight.remove(&self.key);
             }
@@ -1015,7 +1028,7 @@ impl Drop for CrateFlightLead {
                 if guard
                     .in_flight
                     .get(&self.key)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                    .map_or(false, |cur| Arc::ptr_eq(cur, &self.flight))
                 {
                     guard.in_flight.remove(&self.key);
                 }
@@ -1110,9 +1123,7 @@ fn bridge_claim_or_wait(
     require_registered: bool,
 ) -> CrateClaim {
     let Some(bridge) = active_bridge() else {
-        if let Some(dir) = disk_dir_override
-            && let Some(on_disk) = load_sysroot_crate_from_disk(dir, key)
-        {
+        if let Some(on_disk) = disk_dir_override.and_then(|dir| load_sysroot_crate_from_disk(dir, key)) {
             return CrateClaim::Ready(on_disk);
         }
         return CrateClaim::Bypass;
@@ -1129,29 +1140,18 @@ fn build_stage_names_resolution_from_shared(
     items_out_domain: &'static str,
     expansions_out_domain: &'static str,
 ) -> Option<crate::names::Resolution> {
-    if !entry.matches_deps(job.deps) {
+    if !entry.matches_deps(job.deps, job.kept) {
         return None;
     }
     let _span = cx.span("crate scope: reuse resolved host sysroot crate");
-    let (dir_bytes, extras, expansions_out) = if let Some(cached_blob) = entry.stage_names_exp.as_ref()
-        && let Some(decoded) = decode_stage_names_exp_blob(cached_blob.bytes(), expansions_out_domain)
-    {
+    let cached = entry.stage_names_exp.as_ref()
+        .and_then(|blob| decode_stage_names_exp_blob(blob.bytes(), expansions_out_domain));
+    let (dir_bytes, extras, expansions_out) = if let Some(decoded) = cached {
         decoded
     } else {
         let v2 = entry.expansions_v2()?;
-        let (dir_bytes, extras, expansions_out) =
-            encode_expansions_v2_to_stage_names(cx, job.workers, v2, expansions_out_domain)?;
-        if let Some(dir) = bridge_sysroot_dir()
-            && let Some(blob) = encode_stage_names_exp_blob(
-                dir_bytes.as_slice(),
-                &extras,
-                expansions_out,
-                expansions_out_domain,
-            )
-        {
-            persist_stage_names_exp_to_disk(&dir, entry.key, blob.as_slice());
-        }
-        (dir_bytes, extras, expansions_out)
+        // Native-first snapshots have no compressed sidecar. Never mutate a sealed directory.
+        encode_expansions_v2_to_stage_names(cx, job.workers, v2, expansions_out_domain)?
     };
 
     let exports = entry.exports.bytes();
@@ -1341,14 +1341,7 @@ pub(crate) fn publish_from_stage_names(
     extras_copied.sort_unstable_by_key(|(k, _)| *k);
 
     let stage_names_exp = Directory::open(secs.expansions).ok().and_then(|d| {
-        let calls_u32 = u32::try_from(d.len()).ok()?;
-        let mut h = blaze_ids::Hasher::new(expansions_out_domain);
-        h.update(&u64::from(calls_u32).to_le_bytes());
-        for i in 0..d.len() {
-            let e = d.entry_at(i).ok()?;
-            h.id(&e.call.0).id(&e.record);
-        }
-        let expansions_out = h.finish();
+        let expansions_out = stage_names_exp_digest(d, expansions_out_domain, |_| Some(()))?;
         let blob = encode_stage_names_exp_blob(secs.expansions, extras_src, expansions_out, expansions_out_domain)?;
         Some(Mapping::copy(blob.as_slice()))
     });
@@ -1377,11 +1370,13 @@ pub(crate) fn publish_from_stage_names(
     }
     // Persist the freshly resolved sysroot crate (and its pre-compressed `stage_names_exp.bin`)
     // to `<store>/native-sysroot-v1/<dir>/` so future cold checks hit disk at `t = 0.0 s`.
-    if let Some(sysroot_dir) = disk_dir
-        && let Ok(meta_frame) = Frame::with_reserve(256 << 10, Tag::Other)
-    {
-        let meta_erased = Erased::new(&meta_frame);
-        let _ = publish_sysroot_crate_to_disk(&sysroot_dir, &entry, meta_erased.handle());
+    if let Some(sysroot_dir) = disk_dir {
+        if let Ok(meta_frame) = Frame::with_reserve(256 << 10, Tag::Other) {
+            let meta_erased = Erased::new(&meta_frame);
+            if let Err(error) = publish_sysroot_crate_to_disk(&sysroot_dir, &entry, meta_erased.handle()) {
+                std::eprintln!("blaze: publish native sysroot {}: {error}", sysroot_dir.display());
+            }
+        }
     }
 }
 
@@ -1590,34 +1585,134 @@ impl HostSysrootSingleflight {
 // Disk Load / Atomic Publish (`<store>/native-sysroot-v1/<dir>/<crate_key_hex>/`)
 // ============================================================================
 
+const MANIFEST_FILE: &str = "manifest.bin";
+const SECTION_FILES: [&str; 8] = [
+    "exports.bin", "read.bin", "names.bin", "items.bin", "links.bin", "meta.bin",
+    "expansions.bin", STAGE_NAMES_EXP_FILE,
+];
+const MANIFEST_LEN: usize = 8 + 32 * SECTION_FILES.len() + 32;
+
+/// Canonical fixed-order digest table followed by its root. Hash optional presence separately
+/// from the bytes, so even an empty file cannot stand in for an absent sidecar.
+fn snapshot_manifest(
+    sysroot_dir: &Path,
+    key: CrateItemKey,
+    sections: [Option<&[u8]>; SECTION_FILES.len()],
+) -> [u8; MANIFEST_LEN] {
+    let mut manifest = [0u8; MANIFEST_LEN];
+    manifest[..8].copy_from_slice(b"BZNSMF01");
+    let mut root = blaze_ids::Hasher::new("blaze-cli native sysroot snapshot 1");
+    root.opt_part(sysroot_dir.file_name().map(|name| name.as_encoded_bytes())).id(&key.0);
+    for (i, (name, bytes)) in SECTION_FILES.iter().zip(sections).enumerate() {
+        let mut section = blaze_ids::Hasher::new("blaze-cli native sysroot section 1");
+        section.part(name.as_bytes()).opt_part(bytes);
+        let at = 8 + 32 * i;
+        manifest[at..at + 32].copy_from_slice(&section.finish().0);
+    }
+    let end = MANIFEST_LEN - 32;
+    root.update(&manifest[..end]);
+    manifest[end..].copy_from_slice(&root.finish().0);
+    manifest
+}
+
+#[derive(Debug)]
+enum SnapshotError {
+    Read(&'static str, std::io::Error),
+    Unexpected(std::ffi::OsString),
+    Digest(&'static str),
+    Invalid(&'static str),
+}
+
+impl core::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Read(name, error) => write!(f, "read {name}: {error}"),
+            Self::Unexpected(name) => write!(f, "unexpected snapshot entry {name:?}"),
+            Self::Digest(name) => write!(f, "missing or incorrect digest for {name}"),
+            Self::Invalid(name) => write!(f, "invalid {name}"),
+        }
+    }
+}
+
 fn load_sysroot_crate_from_disk(
     sysroot_dir: &Path,
     key: CrateItemKey,
 ) -> Option<SharedSysrootCrate> {
     let key_hex_buf = hex_bytes_buf(&key.0.0);
-    let key_hex = core::str::from_utf8(&key_hex_buf).ok()?;
+    let key_hex = match core::str::from_utf8(&key_hex_buf) {
+        Ok(key) => key,
+        Err(error) => {
+            std::eprintln!("blaze: invalid native sysroot key encoding: {error}");
+            return None;
+        }
+    };
     let dir = sysroot_dir.join(key_hex);
-    let exports = Mapping::map_file(&dir.join("exports.bin")).ok()?;
-    let read = Mapping::map_file(&dir.join("read.bin")).ok()?;
-    let names = Mapping::map_file(&dir.join("names.bin")).ok()?;
-    let items = Mapping::map_file(&dir.join("items.bin")).ok()?;
-    let links = Mapping::map_file(&dir.join("links.bin")).ok()?;
-    let meta = Mapping::map_file(&dir.join("meta.bin")).ok()?;
-    let expansions = Mapping::map_file(&dir.join("expansions.bin")).ok()?;
-
-    if exports.bytes().is_empty()
-        || names.bytes().is_empty()
-        || items.bytes().is_empty()
-        || validate_expansions_v2(expansions.bytes()).is_err()
-        || VerifiedExports::check_header(exports.bytes()).is_err()
-        || names_record::Verified::check_header(names.bytes()).is_err()
-        || VerifiedItems::check_header(items.bytes()).is_err()
-    {
-        return None;
+    match read_snapshot(sysroot_dir, &dir, key) {
+        Ok(entry) => Some(entry),
+        Err(SnapshotError::Read("directory", ref error))
+            if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            std::eprintln!("blaze: rejecting native sysroot {}: {error}", dir.display());
+            None
+        }
     }
-    let (unresolved, handed_deps) = decode_sysroot_meta(meta.bytes())?;
-    let stage_names_exp = Mapping::map_file(&dir.join(STAGE_NAMES_EXP_FILE)).ok();
-    Some(SharedSysrootCrate {
+}
+
+fn read_snapshot(
+    sysroot_dir: &Path,
+    dir: &Path,
+    key: CrateItemKey,
+) -> Result<SharedSysrootCrate, SnapshotError> {
+    // Reject unsealed entries and non-regular files before opening any mapping.
+    let entries = std::fs::read_dir(dir).map_err(|e| SnapshotError::Read("directory", e))?;
+    for item in entries {
+        let item = item.map_err(|e| SnapshotError::Read("directory entry", e))?;
+        let name = item.file_name();
+        let known = name.to_str().map_or(false, |s| s == MANIFEST_FILE || SECTION_FILES.contains(&s));
+        if !known || !item.file_type().map_err(|e| SnapshotError::Read("file type", e))?.is_file() {
+            return Err(SnapshotError::Unexpected(name));
+        }
+    }
+    let map = |name: &'static str| {
+        Mapping::map_file(&dir.join(name)).map_err(|e| SnapshotError::Read(name, e))
+    };
+    let manifest = map(MANIFEST_FILE)?;
+    let [exports, read, names, items, links, meta, expansions, sidecar] = SECTION_FILES.map(map);
+    let (exports, read, names, items) = (exports?, read?, names?, items?);
+    let (links, meta, expansions) = (links?, meta?, expansions?);
+    let stage_names_exp = match sidecar {
+        Ok(mapping) => Some(mapping),
+        Err(SnapshotError::Read(_, ref error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    // Verify exactly the mappings retained by the reader, before decoding any section.
+    let expected = snapshot_manifest(sysroot_dir, key, [
+        Some(exports.bytes()), Some(read.bytes()), Some(names.bytes()), Some(items.bytes()),
+        Some(links.bytes()), Some(meta.bytes()), Some(expansions.bytes()),
+        stage_names_exp.as_ref().map(Mapping::bytes),
+    ]);
+    if manifest.bytes() != expected.as_slice() {
+        for (i, name) in SECTION_FILES.iter().enumerate() {
+            let at = 8 + 32 * i;
+            if manifest.bytes().get(at..at + 32) != expected.get(at..at + 32) {
+                return Err(SnapshotError::Digest(*name));
+            }
+        }
+        return Err(SnapshotError::Digest(MANIFEST_FILE));
+    }
+    validate_expansions_v2(expansions.bytes()).map_err(SnapshotError::Invalid)?;
+    if !matches!(VerifiedExports::check_header(exports.bytes()), Ok(v) if v.key() == key) {
+        return Err(SnapshotError::Invalid("exports.bin"));
+    }
+    if !matches!(names_record::Verified::check_header(names.bytes()), Ok(v) if v.key() == key) {
+        return Err(SnapshotError::Invalid("names.bin"));
+    }
+    if !matches!(VerifiedItems::check_header(items.bytes()), Ok(v) if v.key() == key) {
+        return Err(SnapshotError::Invalid("items.bin"));
+    }
+    let (unresolved, handed_deps) =
+        decode_sysroot_meta(meta.bytes()).ok_or(SnapshotError::Invalid("meta.bin"))?;
+    Ok(SharedSysrootCrate {
         key,
         exports,
         read,
@@ -1636,56 +1731,58 @@ fn publish_sysroot_crate_to_disk(
     entry: &SharedSysrootCrate,
     alloc: Alloc<'_>,
 ) -> Result<(), std::string::String> {
-    let Some(expansions) = entry.expansions_v2() else {
-        return Ok(());
-    };
-    if entry.exports.bytes().is_empty()
-        || entry.names.bytes().is_empty()
-        || entry.items.bytes().is_empty()
-        || validate_expansions_v2(expansions).is_err()
-    {
-        return Ok(());
+    let expansions = entry.expansions_v2()
+        .ok_or_else(|| std::string::String::from("cannot decode native sysroot expansions"))?;
+    validate_expansions_v2(expansions).map_err(std::string::String::from)?;
+    if entry.exports.bytes().is_empty() || entry.names.bytes().is_empty() || entry.items.bytes().is_empty() {
+        return Err(std::string::String::from("empty native sysroot exports, names or items"));
     }
     let key_hex_buf = hex_bytes_buf(&entry.key.0.0);
-    let key_hex = core::str::from_utf8(&key_hex_buf).unwrap_or("");
+    let key_hex = core::str::from_utf8(&key_hex_buf).map_err(|error| std::format!("invalid native sysroot key encoding: {error}"))?;
+    let meta = encode_sysroot_meta(entry.unresolved, &entry.handed_deps, alloc)?;
     let final_dir = sysroot_dir.join(key_hex);
-    if final_dir.join("expansions.bin").is_file() {
-        if let Some(ref blob) = entry.stage_names_exp {
-            persist_stage_names_exp_to_disk(sysroot_dir, entry.key, blob.bytes());
-        }
-        return Ok(());
+    if final_dir.try_exists().map_err(|e| std::format!("inspect {}: {e}", final_dir.display()))? {
+        return read_snapshot(sysroot_dir, &final_dir, entry.key)
+            .map(|_| ())
+            .map_err(|e| std::format!("existing snapshot {}: {e}", final_dir.display()));
     }
     std::fs::create_dir_all(sysroot_dir)
         .map_err(|e| std::format!("create {}: {e}", sysroot_dir.display()))?;
     let stage_root = sysroot_dir.parent().unwrap_or(sysroot_dir).join(".stage");
     std::fs::create_dir_all(&stage_root)
         .map_err(|e| std::format!("create {}: {e}", stage_root.display()))?;
-    let seq = next_sysroot_stage_seq();
-    let stage = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)
-        .map_err(|e| std::format!("create {}: {e}", stage.display()))?;
-    let meta = encode_sysroot_meta(entry.unresolved, &entry.handed_deps, alloc);
-    std::fs::write(stage.join("exports.bin"), entry.exports.bytes())
-        .map_err(|e| std::format!("write exports.bin: {e}"))?;
-    std::fs::write(stage.join("read.bin"), entry.read.bytes())
-        .map_err(|e| std::format!("write read.bin: {e}"))?;
-    std::fs::write(stage.join("names.bin"), entry.names.bytes())
-        .map_err(|e| std::format!("write names.bin: {e}"))?;
-    std::fs::write(stage.join("items.bin"), entry.items.bytes())
-        .map_err(|e| std::format!("write items.bin: {e}"))?;
-    std::fs::write(stage.join("links.bin"), entry.links.bytes())
-        .map_err(|e| std::format!("write links.bin: {e}"))?;
-    std::fs::write(stage.join("meta.bin"), meta.as_slice())
-        .map_err(|e| std::format!("write meta.bin: {e}"))?;
-    std::fs::write(stage.join("expansions.bin"), expansions)
-        .map_err(|e| std::format!("write expansions.bin: {e}"))?;
-    if let Some(ref blob) = entry.stage_names_exp {
-        std::fs::write(stage.join(STAGE_NAMES_EXP_FILE), blob.bytes())
-            .map_err(|e| std::format!("write {STAGE_NAMES_EXP_FILE}: {e}"))?;
+    let stage = loop {
+        let seq = next_sysroot_stage_seq();
+        let path = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(std::format!("create {}: {e}", path.display())),
+        }
+    };
+    let sections = [
+        Some(entry.exports.bytes()), Some(entry.read.bytes()), Some(entry.names.bytes()),
+        Some(entry.items.bytes()), Some(entry.links.bytes()), Some(meta.as_slice()),
+        Some(expansions), entry.stage_names_exp.as_ref().map(Mapping::bytes),
+    ];
+    let manifest = snapshot_manifest(sysroot_dir, entry.key, sections);
+    for (name, bytes) in SECTION_FILES.into_iter().zip(sections)
+        .chain(core::iter::once((MANIFEST_FILE, Some(manifest.as_slice()))))
+    {
+        if let Some(bytes) = bytes {
+            if let Err(error) = std::fs::write(stage.join(name), bytes) {
+                std::fs::remove_dir_all(&stage)
+                    .map_err(|e| std::format!("write {name}: {error}, cleanup {}: {e}", stage.display()))?;
+                return Err(std::format!("write {name}: {error}"));
+            }
+        }
     }
-    if std::fs::rename(&stage, &final_dir).is_err() {
-        let _ = std::fs::remove_dir_all(&stage);
+    if let Err(error) = std::fs::rename(&stage, &final_dir) {
+        std::fs::remove_dir_all(&stage)
+            .map_err(|e| std::format!("publish {}: {error}, cleanup {}: {e}", final_dir.display(), stage.display()))?;
+        // A competing writer wins only if its snapshot is complete and valid.
+        read_snapshot(sysroot_dir, &final_dir, entry.key)
+            .map_err(|e| std::format!("publish {}: {error}, destination: {e}", final_dir.display()))?;
     }
     Ok(())
 }
@@ -1729,69 +1826,58 @@ impl Drop for SysrootScratchGuard {
     }
 }
 
-/// Thread-safe [`Par`] implementation for parallel host-sysroot DAG resolution: parallelizes both
-/// `outline_files` and macro-expansion `map` waves across `cx.scope()` with thread-local scratch
-/// frames reclaimed on scope exit (zero `unsafe`, Rule 11 & Rule 70).
+/// Independent files can be outlined in parallel. [`Par::map`] keeps its callbacks and
+/// results on the calling thread because both can borrow thread-local state.
 struct SysrootPar<'c> {
     cx: &'c Cx,
     workers: core::num::NonZeroU32,
     shared: SharedAlloc<'static>,
+    failure: BlazeLock<Option<std::string::String>>,
+}
+
+impl SysrootPar<'_> {
+    // Scratch hooks are infallible. Record a refused frame for the solve boundary
+    // and let the caller own the work until the failed solve can return its error.
+    fn scratch(
+        &self,
+        key: &'static std::thread::LocalKey<RefCell<Option<Frame>>>,
+        reserve: impl FnOnce() -> Result<Frame, blaze_mem::MemError>,
+        keep: usize,
+        work: impl FnOnce(&Frame),
+    ) -> Scratch {
+        let used = key.with(|slot| -> Result<(), blaze_mem::MemError> {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                let frame = reserve()?;
+                work(&frame);
+                return Ok(());
+            };
+            let frame = match *slot {
+                Some(ref mut frame) => frame,
+                None => slot.insert(reserve()?),
+            };
+            work(frame);
+            frame.reset();
+            if frame.committed() > keep {
+                frame.trim(keep);
+            }
+            Ok(())
+        });
+        match used {
+            Ok(()) => Scratch::Reset,
+            Err(error) => {
+                self.failure.lock().get_or_insert_with(|| std::format!("reserve native sysroot scratch: {error}"));
+                Scratch::Kept
+            }
+        }
+    }
 }
 
 impl Par for SysrootPar<'_> {
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
-        let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
-        if par_workers <= 1 || n < 4 {
-            out.reserve(n);
-            for i in 0..n {
-                out.push(f(i));
-            }
-            return;
-        }
-        let mut slots: OwnVec<UnsafeCell<Option<T>>, SharedAlloc<'static>> =
-            OwnVec::with_capacity_in(n, self.shared);
-        slots.resize_with(n, || UnsafeCell::new(None));
-        let next = AtomicUsize::new(0);
-        let denom = par_workers.saturating_mul(4).max(1);
-        let stride = if n >= par_workers.saturating_mul(8) { (n / denom).clamp(1, 16) } else { 1 };
-        let work = ParMapWork::new(&f, slots.as_slice(), &next, stride);
-        let scope = self.cx.scope();
-        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = OwnVec::with_capacity_in(helpers, self.shared);
-        for _ in 0..helpers {
-            jobs.push(scope.may_overlap(
-                "native sysroot: parallel map",
-                64 << 10,
-                move |_| {
-                    let _guard = SysrootScratchGuard::enter();
-                    work.drain();
-                    Ok::<_, core::convert::Infallible>(())
-                },
-            ));
-        }
-        {
-            let _guard = SysrootScratchGuard::enter();
-            work.drain();
-        }
-        let mut failed = None;
-        for job in jobs {
-            if let Err(why) = job.join(self.cx) {
-                failed.get_or_insert(why);
-            }
-        }
-        if let Err(why) = scope.join(self.cx) {
-            failed.get_or_insert(why);
-        }
-        if let Some(why) = failed {
-            panic!("native sysroot: parallel map of {n} items failed: {why}");
-        }
+        let _guard = SysrootScratchGuard::enter();
         out.reserve(n);
-        for (idx, slot) in slots.into_iter().enumerate() {
-            match slot.into_inner() {
-                Some(v) => out.push(v),
-                None => panic!("native sysroot: parallel map item {idx} missing after join"),
-            }
+        for i in 0..n {
+            out.push(f(i));
         }
     }
 
@@ -1825,9 +1911,9 @@ impl Par for SysrootPar<'_> {
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
         let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = OwnVec::with_capacity_in(helpers, alloc);
+        let mut jobs = with alloc = alloc { crate::guarded::Scratch::with_capacity(helpers) };
         for _ in 0..helpers {
-            jobs.push(scope.may_overlap(
+            with alloc = alloc { jobs.push(scope.may_overlap(
                 "native sysroot: outline module file",
                 64 << 10,
                 move |_| {
@@ -1843,11 +1929,10 @@ impl Par for SysrootPar<'_> {
                     }
                     Ok::<_, core::convert::Infallible>(local)
                 },
-            ));
+            )); }
         }
-        let mut slots: OwnVec<Option<SharedOutline<'static>>, SharedAlloc<'static>> =
-            OwnVec::with_capacity_in(n, heap);
-        slots.resize_with(n, || None);
+        let mut slots = blaze_build_script::guarded::GuardedVec::with_capacity_in(n, heap.local());
+        slots.extend_from_iter((0..n).map(|_| None));
         loop {
             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
             let Some(&(path, text)) = files.get(idx) else {
@@ -1877,7 +1962,7 @@ impl Par for SysrootPar<'_> {
             failed.get_or_insert(why);
         }
         if let Some(why) = failed {
-            let words = blaze_own::format_in!(self.shared, "{why}");
+            let words = blaze_own::text::format(self.shared, core::format_args!("{why}"));
             return Err(blaze_scope::resolve::NamesError::OutlineWorker {
                 krate,
                 path: krate,
@@ -1888,13 +1973,11 @@ impl Par for SysrootPar<'_> {
         for (idx, slot) in slots.into_iter().enumerate() {
             let parsed = match slot {
                 Some(file) => file,
-                None => {
-                    let Some(&(path, text)) = files.get(idx) else {
-                        continue;
-                    };
-                    let file_defaults = edition::default_extensions_for_path(path, defaults);
-                    SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)
-                }
+                None => return Err(blaze_scope::resolve::NamesError::OutlineWorker {
+                    krate,
+                    path: files.get(idx).map_or(krate, |(path, _)| *path),
+                    why: "native sysroot outline worker returned no result",
+                }),
             };
             out.push(parsed.into_frame(alloc));
         }
@@ -1902,61 +1985,13 @@ impl Par for SysrootPar<'_> {
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
-        let used = SYSROOT_CALL_SCRATCH.with(|slot| {
-            let Ok(mut guard) = slot.try_borrow_mut() else {
-                return false;
-            };
-            if guard.is_none() {
-                let frame = Frame::with_reserve(SYSROOT_CALL_SCRATCH_RESERVE, Tag::Expand)
-                    .unwrap_or_else(|e| panic!("native sysroot call scratch frame: {e:?}"));
-                *guard = Some(frame);
-            }
-            let local = guard.as_mut().expect("sysroot call scratch initialized");
-            {
-                let erased = Erased::new(&*local);
-                work(erased.arena());
-            }
-            local.reset();
-            if local.committed() > SYSROOT_CALL_SCRATCH_KEEP {
-                local.trim(SYSROOT_CALL_SCRATCH_KEEP);
-            }
-            true
-        });
-        if !used {
-            let local = Frame::with_reserve(SYSROOT_CALL_SCRATCH_RESERVE, Tag::Expand)
-                .unwrap_or_else(|e| panic!("native sysroot reentrant call scratch frame: {e:?}"));
-            let erased = Erased::new(&local);
-            work(erased.arena());
-        }
-        Scratch::Reset
+        self.scratch(&SYSROOT_CALL_SCRATCH, || Frame::with_reserve(SYSROOT_CALL_SCRATCH_RESERVE, Tag::Expand),
+            SYSROOT_CALL_SCRATCH_KEEP, |frame| work(Erased::new(frame).arena()))
     }
 
     fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
-        let used = SYSROOT_SOLVE_SCRATCH.with(|slot| {
-            let Ok(mut guard) = slot.try_borrow_mut() else {
-                return false;
-            };
-            if guard.is_none() {
-                let frame = Frame::new(Tag::Nameres)
-                    .unwrap_or_else(|e| panic!("native sysroot solve scratch frame: {e:?}"));
-                *guard = Some(frame);
-            }
-            let local = guard.as_mut().expect("sysroot solve scratch initialized");
-            {
-                let erased = Erased::new(&*local);
-                work(erased.handle());
-            }
-            local.reset();
-            local.trim(0);
-            true
-        });
-        if !used {
-            let local = Frame::new(Tag::Nameres)
-                .unwrap_or_else(|e| panic!("native sysroot reentrant solve scratch frame: {e:?}"));
-            let erased = Erased::new(&local);
-            work(erased.handle());
-        }
-        Scratch::Reset
+        self.scratch(&SYSROOT_SOLVE_SCRATCH, || Frame::new(Tag::Nameres), 0,
+            |frame| work(Erased::new(frame).handle()))
     }
 
     fn track_by_place(&self) -> bool {
@@ -1998,16 +2033,16 @@ impl<'a> SourceTexts<'a> for SysrootCrateSources<'a> {
     }
 }
 
-fn count_non_member_unresolved(names: &blaze_scope::resolve::CrateNames<'_>) -> u32 {
-    let mut count = u32::try_from(names.notes.len()).unwrap_or(u32::MAX);
+fn count_non_member_unresolved(names: &blaze_scope::resolve::CrateNames<'_>) -> Result<u32, &'static str> {
+    let mut count = u32::try_from(names.notes.len()).map_err(|_| "host sysroot note count exceeds u32")?;
     for r in names.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.as_ref().errors.iter() {
             if matches!(error, ScopeError::Import { .. } | ScopeError::Macro { .. }) {
-                count = count.saturating_add(1);
+                count = count.checked_add(1).ok_or("host sysroot unresolved count exceeds u32")?;
             }
         }
     }
-    count
+    Ok(count)
 }
 
 #[expect(clippy::too_many_arguments, reason = "single host-sysroot crate solve with explicit inputs and shared prepares")]
@@ -2022,7 +2057,7 @@ fn resolve_one_sysroot_crate<'tc>(
     per_crate_workers: core::num::NonZeroU32,
     shared: SharedAlloc<'static>,
 ) -> Result<SharedSysrootCrate, std::string::String> {
-    let tc = &tc_crates[at];
+    let tc = tc_crates.get(at).ok_or_else(|| std::format!("invalid sysroot crate index {at}"))?;
     let frame = Frame::with_reserve(SYSROOT_CRATE_FRAME_RESERVE, Tag::Nameres)
         .map_err(|e| std::format!("reserve sysroot frame for `{}`: {e:?}", tc.name))?;
     let par_workers = usize::try_from(per_crate_workers.get().min(cx.workers())).unwrap_or(1);
@@ -2050,11 +2085,13 @@ fn resolve_one_sysroot_crate<'tc>(
     let mut local_globals = with alloc = alloc {
         crate::guarded::Scratch::with_capacity(tc.deps.len() + 4)
     };
+    let mut positions = blaze_own::BTreeMap::new_in(bump);
     let mut place = |g: usize| -> usize {
-        if let Some(p) = local_globals.iter().position(|&x| x == g) {
+        if let Some(&p) = positions.get(&g) {
             return p;
         }
         let p = local_globals.len();
+        let _previous = positions.insert(g, p);
         with alloc = alloc { local_globals.push(g); }
         p
     };
@@ -2069,7 +2106,7 @@ fn resolve_one_sysroot_crate<'tc>(
     for ((slot, id), give) in sys_ids.iter_mut().zip(all_sysroot).zip(given) {
         if let Some(id) = id {
             if give {
-                *slot = Some(CrateId(u32::try_from(place(id)).unwrap_or(u32::MAX)));
+                *slot = Some(CrateId(u32::try_from(place(id)).map_err(|_| "sysroot dependency index exceeds u32")?));
             } else if id == at {
                 // Updated below once final `local_globals.len()` is known.
                 *slot = Some(CrateId(u32::MAX));
@@ -2089,22 +2126,26 @@ fn resolve_one_sysroot_crate<'tc>(
         bin_exes: BinNames::NONE,
         meta: None,
     };
-    let env = CrateEnv::of(facts, alloc).ok();
+    let env = Some(CrateEnv::of(facts, alloc).map_err(|e| std::format!("host sysroot crate environment: {e}"))?);
     let sources = SysrootCrateSources {
-        pack: tc_packs[at],
+        pack: *tc_packs.get(at).ok_or_else(|| std::format!("missing pack for host sysroot crate {}", tc.name))?,
         prefix: tc.shown_from,
         env,
         bump: read_bump,
     };
-    let par = SysrootPar { cx, workers: per_crate_workers, shared };
+    let par = SysrootPar {
+        cx, workers: per_crate_workers, shared,
+        failure: BlazeLock::new("native_sysroot.solve_failure", None),
+    };
     let resolve_opts =
         ResolveOpts { write_inner: false, parallel_bump, par_workers: effective_workers };
 
     let mut tries = 0usize;
     let max_tries = tc_crates.len().saturating_add(1);
+    let mut globals_by_key = blaze_own::BTreeMap::new_in(bump);
     let (done, handed_deps) = loop {
         tries += 1;
-        let me = u32::try_from(local_globals.len()).unwrap_or(u32::MAX);
+        let me = u32::try_from(local_globals.len()).map_err(|_| "sysroot crate index exceeds u32")?;
         let resolve_slot = |idx: usize| -> Option<CrateId> {
             match (sys_ids[idx], all_sysroot[idx]) {
                 (_, Some(id)) if id == at => Some(CrateId(me)),
@@ -2124,19 +2165,20 @@ fn resolve_one_sysroot_crate<'tc>(
         let mut handed_vec: std::vec::Vec<(CrateItemKey, ContentId)> =
             std::vec::Vec::with_capacity(local_globals.len());
         for &g in local_globals.iter() {
-            let (dep_key, dep_exports) = &done_exports[g];
+            let dependency = tc_crates.get(g).ok_or_else(|| std::format!("sysroot {} dependency index {g} out of range", tc.name))?;
+            let (dep_key, dep_exports) = done_exports.get(g).ok_or_else(|| std::format!("missing export slot for sysroot crate {}", dependency.name))?;
             if dep_exports.bytes().is_empty() {
                 return Err(std::format!(
                     "host sysroot `{}` requested unresolved dependency `{}`",
                     tc.name,
-                    tc_crates[g].name
+                    dependency.name
                 ));
             }
             let proof = VerifiedExports::check_header(dep_exports.bytes()).map_err(|e| {
                 std::format!(
                     "host sysroot `{}` dependency `{}` exports header invalid: {e:?}",
                     tc.name,
-                    tc_crates[g].name
+                    dependency.name
                 )
             })?;
             with alloc = alloc { verified_deps.push(proof); }
@@ -2154,7 +2196,7 @@ fn resolve_one_sysroot_crate<'tc>(
             cfg: tc.cfg,
             script: None,
         };
-        match resolve_crate_verified_with(
+        let resolved = crate::work::unwinding_msg(|| resolve_crate_verified_with(
             &local_input,
             verified_deps.as_slice(),
             local_sysroot,
@@ -2164,21 +2206,31 @@ fn resolve_one_sysroot_crate<'tc>(
             shared_prepares.prepares(),
             resolve_opts,
             bump,
-        ) {
+        ), shared).map_err(|why| std::format!("host sysroot crate {}: {}", tc.name, why.as_str()))?;
+        if let Some(why) = par.failure.lock().take() {
+            return Err(std::format!("resolving host sysroot crate {}: {why}", tc.name));
+        }
+        match resolved {
             Ok(done) => {
                 handed_vec.sort_unstable();
                 handed_vec.dedup();
                 break (done, handed_vec);
             }
             Err(blaze_scope::crate_scope::CrateScopeError::Need(keys)) if tries <= max_tries => {
+                if globals_by_key.is_empty() {
+                    for (index, krate) in tc_crates.iter().enumerate() {
+                        globals_by_key.entry(krate.key).or_insert(index);
+                    }
+                }
                 for needed_key in keys.iter() {
-                    let Some(g) = tc_crates.iter().position(|c| c.key == *needed_key) else {
+                    let Some(&g) = globals_by_key.get(needed_key) else {
                         return Err(std::format!(
                             "host sysroot `{}` needed unknown crate key {needed_key:?}",
                             tc.name
                         ));
                     };
-                    if !local_globals.contains(&g) {
+                    if !positions.contains_key(&g) {
+                        let _previous = positions.insert(g, local_globals.len());
                         with alloc = alloc { local_globals.push(g); }
                     }
                 }
@@ -2219,10 +2271,10 @@ fn resolve_one_sysroot_crate<'tc>(
                 o_map.0.insert(*call, orig);
             }
         }
-        encode_expansions_v2(&e_map.0, &o_map.0)
+        encode_expansions_v2(&e_map.0, &o_map.0).ok_or_else(|| std::format!("host sysroot expansion offsets exceed u32 for {}", tc.name))?
     };
     let expansions = SharedExpansions::ReadyV2(Mapping::copy(exp_v2.as_slice()));
-    let unresolved = count_non_member_unresolved(done.names);
+    let unresolved = count_non_member_unresolved(done.names)?;
 
     Ok(SharedSysrootCrate {
         key: tc.key,
@@ -2258,6 +2310,9 @@ fn resolve_missing_sysroot_crates<'tc>(
 ) -> Result<std::vec::Vec<SharedSysrootCrate>, std::string::String> {
     let tc_crates = tc.crates();
     let n = tc_crates.len();
+    if entries.len() != n {
+        return Err(std::format!("expected {n} host sysroot entries, got {}", entries.len()));
+    }
     let mut tc_packs: std::vec::Vec<PackView<'_>> = std::vec::Vec::with_capacity(n);
     for c in tc_crates {
         let pack = PackView::open_verified(tc.pack(c))
@@ -2272,16 +2327,16 @@ fn resolve_missing_sysroot_crates<'tc>(
         let mut seen_deps: std::vec::Vec<usize> = c.deps.iter().map(|&(_, d)| d).collect();
         let given = crate::names::sysroot_given(true, at, all_sysroot, c.deps);
         for (id, give) in all_sysroot.into_iter().zip(given) {
-            if give && let Some(id) = id {
+            if let Some(id) = id.filter(|_| give) {
                 seen_deps.push(id);
             }
         }
         seen_deps.sort_unstable();
         seen_deps.dedup();
         for d in seen_deps {
-            if d != at && d < n {
-                dependents[d].push(at);
-                blocked[at] = blocked[at].saturating_add(1);
+            if d != at {
+                dependents.get_mut(d).ok_or_else(|| std::format!("sysroot {} dependency index {d} out of range", c.name))?.push(at);
+                blocked[at] = blocked[at].checked_add(1).ok_or("sysroot dependency count exceeds u32")?;
             }
         }
     }
@@ -2431,18 +2486,16 @@ fn resolve_missing_sysroot_crates<'tc>(
             };
 
             match (&outcome, lead) {
-                (Ok(entry), Some(lead)) => {
-                    lead.finish(Some(entry.clone()));
-                    if let Ok(meta_frame) = Frame::with_reserve(256 << 10, Tag::Other) {
-                        let meta_erased = Erased::new(&meta_frame);
-                        let _ = publish_sysroot_crate_to_disk(sysroot_dir, entry, meta_erased.handle());
+                (Ok(entry), leader) => {
+                    match leader {
+                        Some(lead) => lead.finish(Some(entry.clone())),
+                        None => bridge_insert(entry.clone()),
                     }
-                }
-                (Ok(entry), None) => {
-                    bridge_insert(entry.clone());
                     if let Ok(meta_frame) = Frame::with_reserve(256 << 10, Tag::Other) {
                         let meta_erased = Erased::new(&meta_frame);
-                        let _ = publish_sysroot_crate_to_disk(sysroot_dir, entry, meta_erased.handle());
+                        if let Err(error) = publish_sysroot_crate_to_disk(sysroot_dir, entry, meta_erased.handle()) {
+                            std::eprintln!("blaze: publish native sysroot {}: {error}", sysroot_dir.display());
+                        }
                     }
                 }
                 (Err(_), Some(lead)) => {
@@ -2482,22 +2535,31 @@ fn resolve_missing_sysroot_crates<'tc>(
     } else {
         let scope = cx.scope();
         let helpers = dag_workers.saturating_sub(1);
-        let mut handles = OwnVec::with_capacity_in(helpers, shared);
+        let alloc = shared.local();
+        let mut handles = with alloc = alloc { crate::guarded::Scratch::with_capacity(helpers) };
         for _ in 0..helpers {
-            handles.push(scope.may_overlap(
+            with alloc = alloc { handles.push(scope.may_overlap(
                 "native sysroot: resolve worker",
                 2 << 20,
                 |worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
                     run_worker(worker_cx);
                     Ok(())
                 },
-            ));
+            )); }
         }
         run_worker(cx);
+        let mut failed = None;
         for h in handles {
-            let _ = h.join(cx);
+            if let Err(why) = h.join(cx) {
+                failed.get_or_insert(why);
+            }
         }
-        let _ = scope.join(cx);
+        if let Err(why) = scope.join(cx) {
+            failed.get_or_insert(why);
+        }
+        if let Some(why) = failed {
+            return Err(std::format!("host sysroot DAG worker failed: {why}"));
+        }
     }
 
     let q = queue.into_inner();
@@ -2784,7 +2846,7 @@ mod tests {
             origs.0.insert(k1, &[][..]);
             origs.0.insert(k2, &[][..]);
 
-            encode_expansions_v2(&exps.0, &origs.0)
+            encode_expansions_v2(&exps.0, &origs.0).expect("fixture expansions fit the wire format")
         };
         let workers = core::num::NonZeroU32::new(2).expect("2");
         let (dir_bytes, extras, _out) = encode_expansions_v2_to_stage_names(
@@ -2837,9 +2899,9 @@ mod tests {
             handed_deps: Arc::from([(dep_key, digest1)]),
             unresolved: 0,
         };
-        assert!(entry.matches_deps(&[v1]), "matching exports digest must pass");
-        assert!(!entry.matches_deps(&[v2]), "mismatched exports digest must be rejected (Rule 21)");
-        assert!(!entry.matches_deps(&[]), "missing dependency must be rejected (Rule 21)");
+        assert!(entry.matches_deps(&[v1], alloc), "matching exports digest must pass");
+        assert!(!entry.matches_deps(&[v2], alloc), "mismatched exports digest must be rejected (Rule 21)");
+        assert!(!entry.matches_deps(&[], alloc), "missing dependency must be rejected (Rule 21)");
     }
 
     #[test]
@@ -2908,7 +2970,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_cached_core_reused_at_t0_without_resolve_or_load() {
+    fn disk_snapshot_rejects_each_corrupt_section_before_reuse() {
         let frame = Frame::new(Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
@@ -2917,14 +2979,43 @@ mod tests {
         let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
 
         let core_key = CrateItemKey(ContentId([0xd1; 32]));
-        let exports_rec = error_record(core_key, "core", Edition::E2024, alloc).expect("exports");
+        struct Source;
+        impl<'a> blaze_scope::resolve::SourceTexts<'a> for Source {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                (krate == 0 && path == "/core/lib.rs").then_some("#![no_core]\npub struct Value;")
+            }
+        }
+        let input = super::CrateInput {
+            name: "core",
+            key: core_key,
+            edition: Edition::E2021,
+            implicit: blaze_unit_graph::Implicit {
+                std: blaze_unit_graph::StdIs::Rust,
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false,
+                entry: false,
+            },
+            root: "/core/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let (solved, _) = blaze_scope::crate_scope::resolve_by_records(
+            &[input], super::Sysroot::default(), &Source, &blaze_scope::task::Serial,
+            &blaze_scope::crate_scope::Ready::serial(super::SYSROOT_DAG_WAIT), erased.bump(),
+        ).expect("resolve fixture");
+        let fixture = solved.first().expect("one crate");
+        let names = super::names_record::encode(erased.arena(), fixture.names).expect("names");
+        let items = super::items_record::encode_for(fixture.names, false, alloc).expect("items");
         let k1 = LibKey(ContentId([0x33; 32]));
         let v2 = with alloc = alloc {
             let mut exps = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
             let mut origs = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
             exps.0.insert(k1, "pub const CORE_VAL: u32 = 7;");
             origs.0.insert(k1, &[][..]);
-            encode_expansions_v2(&exps.0, &origs.0)
+            encode_expansions_v2(&exps.0, &origs.0).expect("fixture expansions fit the wire format")
         };
 
         let domain = "test stage names exp domain";
@@ -2933,11 +3024,11 @@ mod tests {
             encode_expansions_v2_to_stage_names(&cx, workers, v2.as_slice(), domain)
                 .expect("encode stage names exp");
         let blob = encode_stage_names_exp_blob(dir_bytes.as_slice(), &extras, exp_out, domain)
-            .expect("encode BZNEXP3N blob");
+            .expect("encode BZNEXP4N blob");
 
-        // Verify BZNEXP3N round-trip and domain rejection (Rule 21).
+        // Verify BZNEXP4N round-trip and domain rejection (Rule 21).
         let (dec_dir, dec_extras, dec_out) =
-            decode_stage_names_exp_blob(blob.as_slice(), domain).expect("decode BZNEXP3N");
+            decode_stage_names_exp_blob(blob.as_slice(), domain).expect("decode BZNEXP4N");
         assert_eq!(dec_dir.as_slice(), dir_bytes.as_slice());
         assert_eq!(dec_extras.calls, extras.calls);
         assert_eq!(dec_extras.records.len(), extras.records.len());
@@ -2946,9 +3037,23 @@ mod tests {
             decode_stage_names_exp_blob(blob.as_slice(), "wrong domain").is_none(),
             "mismatched expansions_out_domain must miss cleanly"
         );
+        // This single-call directory has a 16-byte header and one 32-byte record key.
+        let key_start = super::STAGE_NAMES_EXP_HEADER + 16;
+        let text_len = key_start + 32 + 32 + 4;
+        let record_start = super::STAGE_NAMES_EXP_HEADER + dir_bytes.len();
+        let mut damaged = blob.as_slice().to_vec();
+        for at in [
+            8, 40, 72, key_start, text_len, text_len + 4, text_len + 8, text_len + 12,
+            record_start, blob.len() - 1,
+        ] {
+            damaged[at] ^= 1;
+            assert!(decode_stage_names_exp_blob(&damaged, domain).is_none(), "byte {at}");
+            damaged[at] ^= 1;
+        }
+        damaged[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_stage_names_exp_blob(&damaged, domain).is_none());
 
-        // Publish minimal valid headers to a temp sysroot_dir and confirm a fresh bridge hits
-        // disk at t = 0.0 s without `resolve_or_load_host_sysroot` ever running.
+        // Publish real headers so a digest regression cannot be masked by a decoder miss.
         let tmp = std::env::temp_dir().join(std::format!(
             "blaze-sysroot-t0-test-{}",
             std::process::id()
@@ -2956,32 +3061,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let sysroot_dir = tmp.join("native-sysroot-v1").join("test-dir");
 
-        // Build minimal valid names/items records via `blaze_scope::crate_scope::resolve_crate_verified_with`
-        // or test directly with disk load of a verified crate; here we verify `bridge_claim_or_wait_on`
-        // honors `sysroot_dir` on a fresh bridge by verifying `publish_sysroot_crate_to_disk` writes
-        // `stage_names_exp.bin` alongside `expansions.bin`.
-        let dummy = SharedSysrootCrate {
+        let entry = SharedSysrootCrate {
             key: core_key,
-            exports: Mapping::copy(&exports_rec),
-            read: Mapping::copy(&[]),
-            names: Mapping::copy(&[1u8; 4]),
-            items: Mapping::copy(&[1u8; 4]),
-            links: Mapping::copy(&[]),
+            exports: Mapping::copy(&fixture.record),
+            read: Mapping::copy(b"read"),
+            names: Mapping::copy(&names),
+            items: Mapping::copy(&items),
+            links: Mapping::copy(b"links"),
             expansions: SharedExpansions::ReadyV2(Mapping::copy(v2.as_slice())),
             stage_names_exp: Some(Mapping::copy(blob.as_slice())),
             handed_deps: Arc::from([]),
             unresolved: 0,
         };
-        publish_sysroot_crate_to_disk(&sysroot_dir, &dummy, alloc).expect("publish to disk");
+        publish_sysroot_crate_to_disk(&sysroot_dir, &entry, alloc).expect("publish to disk");
 
         let key_hex_buf = super::hex_bytes_buf(&core_key.0.0);
         let key_hex = core::str::from_utf8(&key_hex_buf).expect("hex");
-        assert!(
-            sysroot_dir.join(key_hex).join(super::STAGE_NAMES_EXP_FILE).is_file(),
-            "stage_names_exp.bin must be persisted atomically beside expansions.bin"
-        );
+        let dir = sysroot_dir.join(key_hex);
+        let load = || super::read_snapshot(&sysroot_dir, &dir, core_key);
+        assert_eq!(load().expect("sealed snapshot").expansions_v2(), Some(v2.as_slice()));
+        let unexpected = dir.join("extra.bin");
+        std::fs::write(&unexpected, b"unsealed").expect("extra section");
+        assert!(matches!(load(), Err(super::SnapshotError::Unexpected(_))));
+        std::fs::remove_file(unexpected).expect("remove extra section");
+        for name in super::SECTION_FILES {
+            let file = dir.join(name);
+            let mut bytes = std::fs::read(&file).expect("published section");
+            // In expansions.bin this changes only the text, preserving every offset and length.
+            *bytes.last_mut().expect("nonempty fixture") ^= 1;
+            std::fs::write(&file, &bytes).expect("damage");
+            assert!(matches!(load(), Err(super::SnapshotError::Digest(bad)) if bad == name), "{name}");
+            *bytes.last_mut().expect("nonempty fixture") ^= 1;
+            std::fs::write(&file, &bytes).expect("restore");
+        }
+        let sidecar = dir.join(super::STAGE_NAMES_EXP_FILE);
+        std::fs::remove_file(&sidecar).expect("remove sealed sidecar");
+        assert!(matches!(load(), Err(super::SnapshotError::Digest(super::STAGE_NAMES_EXP_FILE))));
+        std::fs::write(&sidecar, blob.as_slice()).expect("restore");
+        let manifest = dir.join(super::MANIFEST_FILE);
+        let mut seal = std::fs::read(&manifest).expect("manifest");
+        *seal.last_mut().expect("snapshot digest") ^= 1;
+        std::fs::write(&manifest, &seal).expect("damage root");
+        assert!(matches!(load(), Err(super::SnapshotError::Digest(super::MANIFEST_FILE))));
+        std::fs::write(&manifest, &seal[..8]).expect("truncate digest table");
+        assert!(matches!(load(), Err(super::SnapshotError::Digest(_))));
+        std::fs::remove_file(&manifest).expect("remove manifest");
+        assert!(matches!(load(), Err(super::SnapshotError::Read(super::MANIFEST_FILE, _))));
 
-        // Fresh bridge with `sysroot_dir` configured, invalid headers rejected -> claims Leader (never corrupts).
+        let native_dir = tmp.join("native-sysroot-v1").join("native-first");
+        let native = SharedSysrootCrate { stage_names_exp: None, ..entry };
+        publish_sysroot_crate_to_disk(&native_dir, &native, alloc).expect("publish without sidecar");
+        let native_crate = native_dir.join(key_hex);
+        assert!(super::read_snapshot(&native_dir, &native_crate, core_key).is_ok());
+        std::fs::write(native_crate.join(super::STAGE_NAMES_EXP_FILE), blob.as_slice())
+            .expect("inject unsealed sidecar");
+        assert!(matches!(
+            super::read_snapshot(&native_dir, &native_crate, core_key),
+            Err(super::SnapshotError::Digest(super::STAGE_NAMES_EXP_FILE))
+        ));
+
+        // A missing manifest must never yield a Ready claim.
         let bridge = Arc::new(HostSysrootBridge::new());
         {
             let mut guard = bridge.inner.lock();
@@ -2991,7 +3130,7 @@ mod tests {
         let claim = bridge_claim_or_wait_on(&bridge, &cx, &clock, core_key, None, true);
         assert!(
             matches!(claim, CrateClaim::Leader(_)),
-            "unverified dummy names/items headers must be rejected cleanly on disk load (Rule 74)"
+            "a fresh bridge must reject the unsealed snapshot"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

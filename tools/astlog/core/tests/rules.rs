@@ -3,6 +3,8 @@
 //! (`line:column rule`, in scan order), fixing it gives `good.fixture` (unchanged when the rules
 //! have no rewrites), and every `good*.fixture` reports nothing and needs no fix.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,12 +19,25 @@ struct TempDir {
 impl TempDir {
     fn new() -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("astlog-core-rules-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        let base = std::env::temp_dir().canonicalize()?;
+        for _ in 0..64 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("astlog-core-rules-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
 
     fn path(&self) -> &Path {
@@ -32,7 +47,14 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            // The directory may already be gone. Never panic twice during unwinding.
+            assert!(
+                error.kind() == std::io::ErrorKind::NotFound || std::thread::panicking(),
+                "failed to remove {}: {error}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -56,6 +78,11 @@ fn analyze(
     fixture: &Path,
     place: &Path,
 ) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
+    if place.file_name().is_none()
+        || !place.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(format!("invalid relative fixture path: {}", place.display()).into());
+    }
     let dir = TempDir::new()?;
     let source = dir.path().join(place);
     if let Some(parent) = source.parent() {
@@ -78,10 +105,10 @@ fn check(name: &str) -> TestResult {
     // Where the fixtures are placed: `fixture.rs`, or the path a `path` file names (a rule
     // scoped by `file-path` to one tree).
     let named = fixtures.join("path");
-    let place = if named.exists() {
-        PathBuf::from(std::fs::read_to_string(&named)?.trim())
-    } else {
-        PathBuf::from("fixture.rs")
+    let place = match std::fs::read_to_string(&named) {
+        Ok(path) => PathBuf::from(path.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathBuf::from("fixture.rs"),
+        Err(e) => return Err(e.into()),
     };
 
     let (_dir, analysis) = analyze(&rules, &bad, &place)?;
@@ -256,7 +283,10 @@ fn f() -> std::io::Result<()> {
     // 25 pure core `use` lines + 3 qualified sites in `f()` = 28 findings, all warnings.
     assert_eq!(found.len(), 28, "unexpected findings: {found:?}");
     assert!(found.iter().all(|f| f.rule == "std-to-core" && f.severity == astlog_core::Severity::Warning));
-    let [rewritten] = analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    let [rewritten]: [astlog_core::FileRewrite; 1] = analysis
+        .rewritten()
+        .try_into()
+        .map_err(|files: Vec<_>| format!("expected one rewritten file, got {}", files.len()))?;
     assert_eq!(rewritten.content, expected);
     Ok(())
 }
@@ -288,7 +318,10 @@ fn scan<'a>(hay: &'a [u8]) -> (bstd::search::Memchr<'a>, bstd::search::memmem::F
 }
 ";
     let (_dir, analysis) = analyze_inline("bstd-dropin-batteries", dropin_input)?;
-    let [rewritten] = analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    let [rewritten]: [astlog_core::FileRewrite; 1] = analysis
+        .rewritten()
+        .try_into()
+        .map_err(|files: Vec<_>| format!("expected one rewritten file, got {}", files.len()))?;
     assert_eq!(rewritten.content, dropin_expected);
 
     // 2. Lint-only batteries and non-drop-in imports emit warnings with ZERO edits.
@@ -344,10 +377,10 @@ fn every_rules_file_has_a_test() -> TestResult {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(rules_dir())? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "astlog")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            found.push(stem.to_owned());
+        if path.extension().is_some_and(|e| e == "astlog") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                found.push(stem.to_owned());
+            }
         }
     }
     found.sort();

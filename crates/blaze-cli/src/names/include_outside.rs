@@ -13,8 +13,6 @@
 //! the same finding): "`#[derive(Abi)]` reads `crates/sibling/y.json`, outside its package
 //! `crates/m`".
 
-use std::alloc::Global;
-
 use blaze_scope::resolve::CrateNames;
 
 use super::Unresolved;
@@ -30,7 +28,7 @@ pub(crate) const INCLUDE_OUTSIDE_PACKAGE: u16 = 21;
 pub(crate) type Left<'n> = (&'n str, u32, blaze_surface::CallShape, &'n str, &'n str);
 
 /// The call as the message writes it: `name!`, `#[name]`, `#[derive(name)]`.
-fn write_call(out: &mut blaze_own::Vec<u8, Global>, shape: blaze_surface::CallShape, name: &str) {
+fn write_call(out: &mut std::vec::Vec<u8>, shape: blaze_surface::CallShape, name: &str) {
     let (before, after): (&[u8], &[u8]) = match shape {
         blaze_surface::CallShape::FnLike => (b"", b"!"),
         blaze_surface::CallShape::Attr => (b"#[", b"]"),
@@ -45,8 +43,8 @@ fn write_call(out: &mut blaze_own::Vec<u8, Global>, shape: blaze_surface::CallSh
 /// name it), sorted by (message, range) and without repeats (the host may be asked twice for
 /// one call). A call whose file or item is not found is placed at the crate (an empty file
 /// piece), never dropped.
-pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> blaze_own::Vec<Unresolved, Global> {
-    let mut own = blaze_own::Vec::new_in(Global);
+pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> std::vec::Vec<Unresolved> {
+    let mut own = std::vec::Vec::new();
     let cut = |path: &str| -> std::string::String {
         match path.trim_end_matches('/') {
             "/0" => std::string::String::from("."),
@@ -54,13 +52,16 @@ pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> 
         }
     };
     for &(from, at, shape, call, path) in left {
-        let mut message = blaze_own::Vec::new_in(Global);
+        let mut message = std::vec::Vec::new();
         let mut range = (0u32, 0u32);
         let place = c.files.iter().find(|file| file.path == from).and_then(|file| Some((*file, crate::work::item_holding(&file.outline, at)?)));
         match place {
             Some((file, item)) => {
                 let start = at.saturating_sub(item.range.start);
-                range = (start, start + call.len() as u32);
+                // A generated macro name may extend past the enclosing source item.
+                let remaining = item.range.end.saturating_sub(at);
+                let width = u32::try_from(call.len()).map_or(remaining, |n| n.min(remaining));
+                range = (start, start + width);
                 message.extend_from_slice(cut(file.path).as_bytes());
                 message.push(0x1F);
                 let chain = crate::work::item_chain(&file.outline, item, file.text);
@@ -79,12 +80,6 @@ pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> 
         own.push(Unresolved { at: range, message });
     }
     own.sort_unstable_by(|a, b| (&a.message[..], a.at).cmp(&(&b.message[..], b.at)));
-    let mut kept: blaze_own::Vec<Unresolved, Global> = blaze_own::Vec::new_in(Global);
-    for finding in own {
-        if kept.last().is_some_and(|last| last.message == finding.message && last.at == finding.at) {
-            continue;
-        }
-        kept.push(finding);
-    }
-    kept
+    own.dedup_by(|a, b| a.message == b.message && a.at == b.at);
+    own
 }

@@ -38,6 +38,22 @@ fn guard() -> Guard {
     Guard { shared: Counter { value: 10 }, mutable: Counter { value: 20 } }
 }
 
+struct Borrowed<T>(T);
+
+impl<T> Deref for Borrowed<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Borrowed<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
 struct Factory {
     ready: bool,
 }
@@ -49,6 +65,9 @@ impl Factory {
 }
 
 fn main() {
+    let mut counter = Counter { value: 0 };
+    let mut wrapped = Borrowed(&mut counter);
+    assert_eq!(wrapped.tick(), 1);
     let factory = Factory { ready: true };
     let mut named = guard();
     let first = named.tick();

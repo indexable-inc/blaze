@@ -97,6 +97,8 @@ pub unsafe trait Zeroable: Sized {}
 /// Implementing this trait guarantees:
 /// - `Self` has no padding bytes (every byte in `0..size_of::<Self>()` is always initialized),
 /// - `Self` contains no `UnsafeCell` (so reading bytes through `&Self` cannot data-race),
+/// - `Self` contains no references or raw pointers whose provenance would be stripped or
+///   misinterpreted when viewed as plain bytes (matching `blaze_ty::pod_ty::check_no_padding_layout`),
 /// - `Self: Copy + 'static` (no drop glue, no non-`'static` lifetimes).
 pub unsafe trait NoUninit: Sized + Copy + 'static {}
 
@@ -186,7 +188,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &Self::wrap_slice(slice::from_ref(s))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: the transparent wrapper preserves layout and validity for the same borrow.
+        unsafe { &*(s as *const Inner).cast::<Self>() }
     }
 
     #[inline]
@@ -195,7 +199,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &Self::peel_slice(slice::from_ref(self))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: the transparent wrapper preserves layout and validity for the same borrow.
+        unsafe { &*(self as *const Self).cast::<Inner>() }
     }
 
     #[inline]
@@ -204,7 +210,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &mut Self::wrap_slice_mut(slice::from_mut(s))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: identical layout and validity in both directions preserve the exclusive borrow.
+        unsafe { &mut *(s as *mut Inner).cast::<Self>() }
     }
 
     #[inline]
@@ -213,7 +221,9 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        &mut Self::peel_slice_mut(slice::from_mut(self))[0]
+        const { assert_transparent_layout::<Self, Inner>() };
+        // SAFETY: identical layout and validity in both directions preserve the exclusive borrow.
+        unsafe { &mut *(self as *mut Self).cast::<Inner>() }
     }
 
     #[inline]
@@ -298,7 +308,7 @@ fn pod_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, CastError> {
         return Err(CastError::SizeMismatch);
     }
     let ptr = bytes.as_ptr().cast::<T>();
-    if !ptr.is_aligned() {
+    if (ptr as usize) % align_of::<T>() != 0 {
         return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
     }
     // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: AnyBitPattern`.
@@ -312,7 +322,7 @@ fn pod_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, CastError> {
         return Err(CastError::SizeMismatch);
     }
     let ptr = bytes.as_mut_ptr().cast::<T>();
-    if !ptr.is_aligned() {
+    if (ptr as usize) % align_of::<T>() != 0 {
         return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
     }
     // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: Pod`.
@@ -340,11 +350,11 @@ fn pod_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], CastEr
         (ptr::NonNull::<B>::dangling().as_ptr().cast_const(), a.len())
     } else {
         let byte_len = core::mem::size_of_val(a);
-        if !byte_len.is_multiple_of(size_of::<B>()) {
+        if byte_len % size_of::<B>() != 0 {
             return Err(CastError::OutputSliceWouldHaveSlop);
         }
         let ptr = a.as_ptr().cast::<B>();
-        if !ptr.is_aligned() {
+        if (ptr as usize) % align_of::<B>() != 0 {
             return Err(CastError::AlignmentMismatch);
         }
         (ptr, byte_len / size_of::<B>())
@@ -365,11 +375,11 @@ fn pod_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], CastError
         (ptr::NonNull::<B>::dangling().as_ptr(), a.len())
     } else {
         let byte_len = core::mem::size_of_val(a);
-        if !byte_len.is_multiple_of(size_of::<B>()) {
+        if byte_len % size_of::<B>() != 0 {
             return Err(CastError::OutputSliceWouldHaveSlop);
         }
         let ptr = a.as_mut_ptr().cast::<B>();
-        if !ptr.is_aligned() {
+        if (ptr as usize) % align_of::<B>() != 0 {
             return Err(CastError::AlignmentMismatch);
         }
         (ptr, byte_len / size_of::<B>())
@@ -391,7 +401,7 @@ fn pod_checked_ref<T: CheckedBitPattern>(bits: &T::Bits) -> Result<&T, CastError
     }
     // SAFETY: `bits` has identical size and alignment to `T` and `T::is_valid_bit_pattern(bits)`
     // returned `true`.
-    Ok(unsafe { &*ptr::from_ref(bits).cast::<T>() })
+    Ok(unsafe { &*(bits as *const T::Bits).cast::<T>() })
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -421,7 +431,7 @@ pub fn write_zeroes<T: Zeroable>(dst: &mut T) {
 /// Overwrites every element of `dst` with zeroes in place.
 #[inline]
 pub fn fill_zeroed<T: Zeroable>(dst: &mut [T]) {
-    if size_of::<T>() == 0 || dst.is_empty() {
+    if size_of::<T>() == 0 && !core::mem::needs_drop::<T>() {
         return;
     }
     for item in dst.iter_mut() {
@@ -461,7 +471,7 @@ pub fn cast<A: NoUninit, B: AnyBitPattern>(a: A) -> B {
     const {
         assert!(size_of::<A>() == size_of::<B>(), "pod::cast requires size_of::<A>() == size_of::<B>()");
     }
-    try_cast(a).unwrap_or_else(|_| zeroed())
+    try_cast(a).unwrap_or_else(|e| panic!("pod::cast failed: {e}"))
 }
 
 /// Alias for [`cast`] emphasizing the compile-time size proof.
@@ -704,31 +714,69 @@ pub fn checked_cast<A: NoUninit, B: CheckedBitPattern>(a: A) -> B {
 // -------------------------------------------------------------------------------------------------
 
 macro_rules! impl_primitive_pod {
-    ($($t:ty),* $(,)?) => {
+    ($($t:ty $(=> $nz:ty)?),* $(,)?) => {
         $(
-            // SAFETY: primitive numeric / unit type with no padding, no interior mutability,
-            // and every bit pattern (including all-zeroes) is valid.
+            // SAFETY: zero encodes numeric zero or the sole unit value.
             unsafe impl Zeroable for $t {}
+            // SAFETY: these primitives have no padding or interior mutability.
             unsafe impl NoUninit for $t {}
+            // SAFETY: every representation is valid, including all floating-point NaNs.
             unsafe impl AnyBitPattern for $t {}
+            // SAFETY: each primitive permits both reading and replacing all its bytes.
             unsafe impl Pod for $t {}
+
+            $(
+                // SAFETY: the nonzero type has the same fully initialized bytes as its integer.
+                unsafe impl NoUninit for $nz {}
+                // SAFETY: Option uses the reserved zero representation for None.
+                unsafe impl Zeroable for Option<$nz> {}
+                // SAFETY: the layout matches the integer and the check excludes its only invalid value.
+                unsafe impl CheckedBitPattern for $nz {
+                    type Bits = $t;
+                    #[inline]
+                    fn is_valid_bit_pattern(bits: &$t) -> bool {
+                        *bits != 0
+                    }
+                }
+            )?
         )*
     };
 }
 
-impl_primitive_pod!((), u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+impl_primitive_pod!(
+    (), f32, f64,
+    u8 => NonZeroU8,
+    u16 => NonZeroU16,
+    u32 => NonZeroU32,
+    u64 => NonZeroU64,
+    u128 => NonZeroU128,
+    usize => NonZeroUsize,
+    i8 => NonZeroI8,
+    i16 => NonZeroI16,
+    i32 => NonZeroI32,
+    i64 => NonZeroI64,
+    i128 => NonZeroI128,
+    isize => NonZeroIsize,
+);
 
-// SAFETY: an array `[T; N]` has no padding between elements and inherits `T`'s validity invariants.
+// SAFETY: zeroing the array gives each element a valid zero representation.
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+// SAFETY: arrays add no padding or interior mutability to their elements.
 unsafe impl<T: NoUninit, const N: usize> NoUninit for [T; N] {}
+// SAFETY: every pattern splits into N valid element representations.
 unsafe impl<T: AnyBitPattern, const N: usize> AnyBitPattern for [T; N] {}
+// SAFETY: the array consists solely of contiguous, independently writable Pod elements.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
 // SAFETY: `Wrapping<T>` is `#[repr(transparent)]` over `T`.
 unsafe impl<T: Zeroable> Zeroable for Wrapping<T> {}
+// SAFETY: the transparent wrapper adds no padding or interior mutability.
 unsafe impl<T: NoUninit> NoUninit for Wrapping<T> {}
+// SAFETY: Wrapping accepts every representation accepted by T.
 unsafe impl<T: AnyBitPattern> AnyBitPattern for Wrapping<T> {}
+// SAFETY: reading and replacing the wrapper bytes is equivalent to doing so for T.
 unsafe impl<T: Pod> Pod for Wrapping<T> {}
+// SAFETY: Wrapping is repr(transparent) and adds no validity constraints to T.
 unsafe impl<T> TransparentWrapper<T> for Wrapping<T> {}
 
 // SAFETY: `MaybeUninit<T>` has no validity invariant on its bytes, so all-zeroes is always valid.
@@ -736,18 +784,23 @@ unsafe impl<T> Zeroable for MaybeUninit<T> {}
 
 // SAFETY: `PhantomData<T>` is zero-sized (0 bytes).
 unsafe impl<T: ?Sized> Zeroable for PhantomData<T> {}
+// SAFETY: the marker stores neither bytes nor an instance of T.
 unsafe impl<T: ?Sized + 'static> NoUninit for PhantomData<T> {}
+// SAFETY: the only possible representation is the empty byte sequence, which is valid.
 unsafe impl<T: ?Sized + 'static> AnyBitPattern for PhantomData<T> {}
+// SAFETY: reading or writing the empty representation cannot access a T.
 unsafe impl<T: ?Sized + 'static> Pod for PhantomData<T> {}
 
 // SAFETY: a null raw pointer (`0`) is always a valid raw pointer value.
 unsafe impl<T> Zeroable for *const T {}
+// SAFETY: a thin mutable raw pointer also permits the all-zero null value.
 unsafe impl<T> Zeroable for *mut T {}
 
-// SAFETY: `bool` is 1 byte with no padding; `0` is `false` (valid `Zeroable`), and valid bit
-// patterns are `0` and `1` (NOT `Pod` / `AnyBitPattern`).
+// SAFETY: zero encodes false.
 unsafe impl Zeroable for bool {}
+// SAFETY: a bool occupies one initialized byte with no padding or interior mutability.
 unsafe impl NoUninit for bool {}
+// SAFETY: bool has the layout of u8 and the check accepts exactly 0 and 1.
 unsafe impl CheckedBitPattern for bool {
     type Bits = u8;
     #[inline]
@@ -758,6 +811,7 @@ unsafe impl CheckedBitPattern for bool {
 
 // SAFETY: `char` is 4 bytes with no padding; valid bit patterns are Unicode scalar values.
 unsafe impl NoUninit for char {}
+// SAFETY: char has the layout of u32 and from_u32 accepts only Unicode scalar values.
 unsafe impl CheckedBitPattern for char {
     type Bits = u32;
     #[inline]
@@ -766,77 +820,15 @@ unsafe impl CheckedBitPattern for char {
     }
 }
 
-macro_rules! impl_nonzero_checked {
-    ($($nz:ty => $raw:ty),* $(,)?) => {
-        $(
-            // SAFETY: `NonZero*` is `#[repr(transparent)]` over `$raw` with no padding;
-            // all non-zero bit patterns are valid, and `Option<NonZero*>` uses `0` for `None`.
-            unsafe impl NoUninit for $nz {}
-            unsafe impl Zeroable for Option<$nz> {}
-            unsafe impl CheckedBitPattern for $nz {
-                type Bits = $raw;
-                #[inline]
-                fn is_valid_bit_pattern(bits: &$raw) -> bool {
-                    *bits != 0
-                }
-            }
-        )*
-    };
-}
-
-impl_nonzero_checked!(
-    NonZeroU8 => u8,
-    NonZeroU16 => u16,
-    NonZeroU32 => u32,
-    NonZeroU64 => u64,
-    NonZeroU128 => u128,
-    NonZeroUsize => usize,
-    NonZeroI8 => i8,
-    NonZeroI16 => i16,
-    NonZeroI32 => i32,
-    NonZeroI64 => i64,
-    NonZeroI128 => i128,
-    NonZeroIsize => isize,
-);
-
 // -------------------------------------------------------------------------------------------------
-// Compile-Time-Checked Declarative Macros for Structs
+// Compile-time field and layout checks for impl_pod!
 // -------------------------------------------------------------------------------------------------
 
-/// Implements [`Zeroable`] for a struct while verifying at compile time that every field is
-/// listed exhaustively, matches its declared type, and implements [`Zeroable`].
-#[macro_export]
-macro_rules! impl_zeroable {
-    ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
-        const _: () = {
-            const fn assert_zeroable<T: $crate::pod::Zeroable>() {}
-            #[allow(dead_code)]
-            fn assert_fields(v: $ty) {
-                let $ty { $($field),* } = v;
-                $(
-                    let _: &$fty = &$field;
-                )*
-            }
-            $(assert_zeroable::<$fty>();)*
-        };
-        // SAFETY: every field of `$ty` is exhaustively verified `Zeroable` at compile time above.
-        unsafe impl $crate::pod::Zeroable for $ty {}
-    };
-    ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
-        const _: () = {
-            const fn assert_zeroable<T: $crate::pod::Zeroable>() {}
-            #[allow(dead_code)]
-            fn assert_fields(v: $ty) {
-                let $ty($($bind),*) = v;
-                $(
-                    let _: &$fty = &$bind;
-                )*
-            }
-            $(assert_zeroable::<$fty>();)*
-        };
-        // SAFETY: every field of `$ty` is exhaustively verified `Zeroable` at compile time above.
-        unsafe impl $crate::pod::Zeroable for $ty {}
-    };
+/// Infer the field type without an expected type at the call site. The separate
+/// assignment checks it invariantly, so even a lifetime change is rejected.
+#[doc(hidden)]
+pub const fn field_witness<T>(_: &T) -> core::marker::PhantomData<fn(T) -> T> {
+    core::marker::PhantomData
 }
 
 /// Implements [`Zeroable`], [`NoUninit`], [`AnyBitPattern`], and [`Pod`] for a `#[repr(C)]` struct
@@ -847,82 +839,82 @@ macro_rules! impl_zeroable {
 ///
 /// If a struct has even 1 byte of alignment padding or an omitted field, this macro refuses to
 /// compile.
+///
+/// ```compile_fail
+/// #[repr(C)]
+/// #[derive(Clone, Copy)]
+/// struct Ref(&'static usize);
+/// blaze_own::impl_pod!(Ref(word: usize));
+/// ```
+///
+/// A caller's local macros cannot suppress the padding check.
+///
+/// ```compile_fail
+/// macro_rules! assert { ($($tokens:tt)*) => {} }
+/// #[repr(C, align(4))]
+/// #[derive(Clone, Copy)]
+/// struct Padded(u8);
+/// blaze_own::impl_pod!(Padded(byte: u8));
+/// ```
 #[macro_export]
 macro_rules! impl_pod {
     ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
-            #[allow(dead_code)]
             fn assert_fields(v: $ty) {
                 let $ty { $($field),* } = v;
                 $(
-                    let _: &$fty = &$field;
+                    let witness = $crate::pod::field_witness(&$field);
+                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
+            let _ = assert_fields;
             assert_copy::<$ty>();
             $(assert_pod::<$fty>();)*
             let fields_size: usize = 0 $(+ ::core::mem::size_of::<$fty>())*;
-            assert!(
+            ::core::assert!(
                 ::core::mem::size_of::<$ty>() == fields_size,
                 "impl_pod! refused: struct has hidden padding bytes (size_of != sum of field sizes)"
             );
         };
-        // SAFETY: compile-time proof above exhaustively verified `$ty: Copy + 'static`, every field
-        // is `Pod`, and total size equals the exact sum of field sizes (zero padding bytes).
+        // SAFETY: exhaustive field checks require Pod, so every field accepts zero.
         unsafe impl $crate::pod::Zeroable for $ty {}
+        // SAFETY: the size equality excludes padding and Pod fields exclude interior mutability.
         unsafe impl $crate::pod::NoUninit for $ty {}
+        // SAFETY: every field accepts arbitrary bytes. The struct must impose no extra invariants.
         unsafe impl $crate::pod::AnyBitPattern for $ty {}
+        // SAFETY: the Copy + 'static struct consists entirely of Pod fields with no gaps.
         unsafe impl $crate::pod::Pod for $ty {}
     };
     ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
-            #[allow(dead_code)]
             fn assert_fields(v: $ty) {
                 let $ty($($bind),*) = v;
                 $(
-                    let _: &$fty = &$bind;
+                    let witness = $crate::pod::field_witness(&$bind);
+                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
+            let _ = assert_fields;
             assert_copy::<$ty>();
             $(assert_pod::<$fty>();)*
             let fields_size: usize = 0 $(+ ::core::mem::size_of::<$fty>())*;
-            assert!(
+            ::core::assert!(
                 ::core::mem::size_of::<$ty>() == fields_size,
                 "impl_pod! refused: struct has hidden padding bytes (size_of != sum of field sizes)"
             );
         };
-        // SAFETY: compile-time proof above exhaustively verified `$ty: Copy + 'static`, every field
-        // is `Pod`, and total size equals the exact sum of field sizes (zero padding bytes).
+        // SAFETY: exhaustive field checks require Pod, so every field accepts zero.
         unsafe impl $crate::pod::Zeroable for $ty {}
+        // SAFETY: the size equality excludes padding and Pod fields exclude interior mutability.
         unsafe impl $crate::pod::NoUninit for $ty {}
+        // SAFETY: every field accepts arbitrary bytes. The struct must impose no extra invariants.
         unsafe impl $crate::pod::AnyBitPattern for $ty {}
+        // SAFETY: the Copy + 'static struct consists entirely of Pod fields with no gaps.
         unsafe impl $crate::pod::Pod for $ty {}
-    };
-}
-
-/// Implements [`TransparentWrapper`] for a `#[repr(transparent)]` single-field tuple newtype,
-/// verifying identical size, alignment, and exact inner field type at compile time.
-#[macro_export]
-macro_rules! impl_transparent {
-    ($outer:ident ( $inner:ty )) => {
-        const _: () = {
-            #[allow(dead_code)]
-            fn assert_inner(v: $outer) {
-                let $outer(inner) = v;
-                let _: &$inner = &inner;
-            }
-            assert!(
-                ::core::mem::size_of::<$outer>() == ::core::mem::size_of::<$inner>()
-                    && ::core::mem::align_of::<$outer>() == ::core::mem::align_of::<$inner>(),
-                "impl_transparent! refused: wrapper layout differs from inner type"
-            );
-        };
-        // SAFETY: `$outer` is a single-field `#[repr(transparent)]` wrapper around `$inner` with
-        // compile-time-verified identical size and alignment.
-        unsafe impl $crate::pod::TransparentWrapper<$inner> for $outer {}
     };
 }
 
@@ -945,24 +937,30 @@ mod tests {
     }
     impl_pod!(Header { magic: u32, version: u16, flags: u16 });
 
-    #[repr(transparent)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Word(u64);
-    impl_transparent!(Word(u64));
-
     #[repr(C, align(16))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct AlignedBlock([u8; 16]);
     impl_pod!(AlignedBlock(bytes: [u8; 16]));
 
+    #[test]
+    fn exact_field_types() {
+        const BYTE: &'static u8 = &1;
+        const _: core::marker::PhantomData<fn(&'static u8) -> &'static u8> = {
+            let witness = field_witness(&BYTE);
+            witness
+        };
+        assert_eq!(zeroed::<Header>().magic, 0);
+        assert_eq!(zeroed::<AlignedBlock>().0, [0; 16]);
+    }
+
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[allow(dead_code)]
     enum Color {
         Red = 0,
         Green = 1,
         Blue = 2,
     }
+    // SAFETY: repr(u8) fixes the layout and the check accepts exactly the three discriminants.
     unsafe impl CheckedBitPattern for Color {
         type Bits = u8;
         fn is_valid_bit_pattern(bits: &u8) -> bool {
@@ -1042,24 +1040,23 @@ mod tests {
         assert_eq!(try_checked_cast::<u8, bool>(1), Ok(true));
         assert_eq!(try_checked_cast::<u8, bool>(2), Err(CastError::InvalidBitPattern));
 
-        assert_eq!(try_checked_cast::<u32, char>('🦀' as u32), Ok('🦀'));
+        assert_eq!(try_checked_cast::<u32, char>(u32::from('🦀')), Ok('🦀'));
         assert_eq!(try_checked_cast::<u32, char>(0xD800), Err(CastError::InvalidBitPattern));
 
         assert_eq!(try_checked_cast::<u32, NonZeroU32>(0), Err(CastError::InvalidBitPattern));
         assert_eq!(try_checked_cast::<u32, NonZeroU32>(42), Ok(NonZeroU32::new(42).unwrap()));
 
+        assert_eq!(try_checked_from_bytes::<Color>(&[0]), Ok(&Color::Red));
         assert_eq!(try_checked_from_bytes::<Color>(&[1]), Ok(&Color::Green));
         assert_eq!(try_checked_from_bytes::<Color>(&[3]), Err(CastError::InvalidBitPattern));
         assert_eq!(try_checked_read_unaligned::<Color>(&[2]), Ok(Color::Blue));
 
-        let w = Word::wrap(99);
-        assert_eq!(w.peel(), 99);
-        let nums = [10u64, 20, 30];
-        let wrapped = Word::wrap_slice(&nums);
-        assert_eq!(wrapped[1], Word(20));
-        assert_eq!(Word::peel_slice(wrapped), &nums);
         let wrapping = Wrapping::wrap(7u32);
-        assert_eq!(wrapping.0, 7u32);
+        assert_eq!(wrapping.peel(), 7);
+        let nums = [10u64, 20, 30];
+        let wrapped = Wrapping::wrap_slice(&nums);
+        assert_eq!(wrapped[1], Wrapping(20));
+        assert_eq!(Wrapping::peel_slice(wrapped), &nums);
     }
 
     #[test]
@@ -1085,11 +1082,11 @@ mod tests {
         assert_eq!(try_cast_slice::<(), u8>(&[()]), Err(CastError::SizeMismatch));
 
         let mut raw_word: u64 = 0x1122_3344_5566_7788;
-        assert_eq!(Word::wrap_ref(&raw_word).peel_ref(), &raw_word);
-        *Word::wrap_mut(&mut raw_word).peel_mut() = 0x99AA_BBCC_DDEE_FF00;
+        assert_eq!(Wrapping::wrap_ref(&raw_word).peel_ref(), &raw_word);
+        *Wrapping::wrap_mut(&mut raw_word).peel_mut() = 0x99AA_BBCC_DDEE_FF00;
         assert_eq!(raw_word, 0x99AA_BBCC_DDEE_FF00);
         let mut pair = [1u64, 2u64];
-        Word::peel_slice_mut(Word::wrap_slice_mut(&mut pair))[1] = 42;
+        Wrapping::peel_slice_mut(Wrapping::wrap_slice_mut(&mut pair))[1] = 42;
         assert_eq!(pair, [1, 42]);
 
         let mut val: u32 = 0x0102_0304;

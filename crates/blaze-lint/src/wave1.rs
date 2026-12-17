@@ -4,73 +4,166 @@
 use blaze_lint_defs::{Level, LintId, LintSet};
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::sequences::{byte_index, word_index};
 use crate::engine::{K, NO_MATCH_POS, Tok};
 use crate::{Findings, LintError, Linted, Rule, RuleSet, Scratch, Span, Unit, Variants};
 
-enum Anchor {
-    Word(&'static str),
+#[derive(Clone, Copy)]
+pub(crate) enum Anchor {
     Punct(u8),
+    Word(&'static str),
+    Int,
     Float,
+    Lit,
+    Life,
     AnyWord,
 }
 
 use Anchor::{AnyWord, Float, Punct, Word};
 
-macro_rules! checks {
-    ($($check:ident => $name:literal @ $anchor:expr),+ $(,)?) => {
-        #[derive(Clone, Copy)]
-        #[repr(u8)]
-        enum Check { $($check),+ }
-
-        const CHECKS: &[Check] = &[$(Check::$check),+];
-        pub(super) const IDS: &[LintId] = &[$(LintId::named($name)),+];
-        const ANCHORS: &[Anchor] = &[$($anchor),+];
-    };
+/// Each spec's position is also its activation bit and the discriminant of its check.
+#[derive(Clone, Copy)]
+pub(super) struct CheckSpec<C: Copy> {
+    pub(super) check: C,
+    pub(super) name: &'static str,
+    pub(super) anchor: Anchor,
 }
 
-checks! {
-    WhileTrue => "while_true" @ Word("while"),
-    DoubleNegations => "double_negations" @ Punct(b'-'),
-    RedundantSemicolons => "redundant_semicolons" @ Punct(b';'),
-    UnusedParens => "unused_parens" @ Punct(b'('),
-    UnusedBraces => "unused_braces" @ Punct(b'{'),
-    SnakeCase => "non_snake_case" @ Word("fn"),
-    CamelCase => "non_camel_case_types" @ Word("struct"),
-    UpperCase => "non_upper_case_globals" @ Word("const"),
-    AlmostSwapped => "clippy::almost_swapped" @ Punct(b';'),
-    EmptyRanges => "clippy::reversed_empty_ranges" @ Punct(b'.'),
-    ApproxConstant => "clippy::approx_constant" @ Float,
-    ZeroDivided => "clippy::zero_divided_by_zero" @ Punct(b'/'),
-    BadMask => "clippy::bad_bit_mask" @ Punct(b'&'),
-    AssignmentFormatting => "clippy::suspicious_assignment_formatting" @ Punct(b'='),
-    DuplicateArgument => "clippy::duplicate_underscore_argument" @ Word("fn"),
-    DoubleComparisons => "clippy::double_comparisons" @ Punct(b'|'),
-    SameCondition => "clippy::ifs_same_cond" @ Word("if"),
-    MutRangeBound => "clippy::mut_range_bound" @ Word("for"),
-    NeedlessBool => "clippy::needless_bool" @ Word("if"),
-    IdentityOp => "clippy::identity_op" @ Punct(b'+'),
-    ClosureCall => "clippy::redundant_closure_call" @ Punct(b'('),
-    NeedlessElse => "clippy::needless_else" @ Word("else"),
-    NeedlessReturn => "clippy::needless_return" @ Word("return"),
-    CollapseIf => "clippy::collapsible_if" @ Word("if"),
-    CollapseElseIf => "clippy::collapsible_else_if" @ Word("else"),
-    RedundantField => "clippy::redundant_field_names" @ Punct(b':'),
-    UnneededField => "clippy::unneeded_field_pattern" @ Punct(b':'),
-    LetAndReturn => "clippy::let_and_return" @ Word("let"),
-    RangeContains => "clippy::manual_range_contains" @ Punct(b'&'),
-    AsciiCheck => "clippy::manual_is_ascii_check" @ Punct(b'&'),
-    VecPush => "clippy::vec_init_then_push" @ Word("let"),
-    FormatString => "clippy::to_string_in_format_args" @ Word("to_string"),
-    RedundantVisibility => "clippy::redundant_pub_crate" @ Word("pub"),
-    SharedBranches => "clippy::branches_sharing_code" @ Word("if"),
-    DebugMut => "clippy::debug_assert_with_mut_call" @ Word("mut"),
-    CognitiveComplexity => "clippy::cognitive_complexity" @ Word("fn"),
-    ExcessivePrecision => "clippy::excessive_precision" @ Float,
-    UseSelf => "clippy::use_self" @ AnyWord,
+pub(super) const fn check_spec<C: Copy>(
+    check: C,
+    name: &'static str,
+    anchor: Anchor,
+) -> CheckSpec<C> {
+    CheckSpec { check, name, anchor }
 }
+
+pub(super) const fn spec_checks<C: Copy, const N: usize>(specs: &[CheckSpec<C>; N]) -> [C; N] {
+    assert!(N > 0);
+    let mut checks = [specs[0].check; N];
+    let mut i = 1;
+    while i < N {
+        checks[i] = specs[i].check;
+        i += 1;
+    }
+    checks
+}
+
+pub(super) const fn spec_ids<C: Copy, const N: usize>(specs: &[CheckSpec<C>; N]) -> [LintId; N] {
+    assert!(N > 0);
+    let mut ids = [LintId::named(specs[0].name); N];
+    let mut i = 1;
+    while i < N {
+        ids[i] = LintId::named(specs[i].name);
+        i += 1;
+    }
+    ids
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    WhileTrue,
+    DoubleNegations,
+    RedundantSemicolons,
+    UnusedParens,
+    UnusedBraces,
+    SnakeCase,
+    CamelCase,
+    UpperCase,
+    AlmostSwapped,
+    EmptyRanges,
+    ApproxConstant,
+    ZeroDivided,
+    BadMask,
+    AssignmentFormatting,
+    DuplicateArgument,
+    DoubleComparisons,
+    SameCondition,
+    MutRangeBound,
+    NeedlessBool,
+    IdentityOp,
+    ClosureCall,
+    NeedlessElse,
+    NeedlessReturn,
+    CollapseIf,
+    CollapseElseIf,
+    RedundantField,
+    UnneededField,
+    LetAndReturn,
+    RangeContains,
+    AsciiCheck,
+    VecPush,
+    FormatString,
+    RedundantVisibility,
+    SharedBranches,
+    DebugMut,
+    CognitiveComplexity,
+    ExcessivePrecision,
+    UseSelf,
+}
+
+const SPECS: [CheckSpec<Check>; 38] = [
+    check_spec(Check::WhileTrue, "while_true", Word("while")),
+    check_spec(Check::DoubleNegations, "double_negations", Punct(b'-')),
+    check_spec(Check::RedundantSemicolons, "redundant_semicolons", Punct(b';')),
+    check_spec(Check::UnusedParens, "unused_parens", Punct(b'(')),
+    check_spec(Check::UnusedBraces, "unused_braces", Punct(b'{')),
+    check_spec(Check::SnakeCase, "non_snake_case", Word("fn")),
+    check_spec(Check::CamelCase, "non_camel_case_types", Word("struct")),
+    check_spec(Check::UpperCase, "non_upper_case_globals", Word("const")),
+    check_spec(Check::AlmostSwapped, "clippy::almost_swapped", Punct(b';')),
+    check_spec(Check::EmptyRanges, "clippy::reversed_empty_ranges", Punct(b'.')),
+    check_spec(Check::ApproxConstant, "clippy::approx_constant", Float),
+    check_spec(Check::ZeroDivided, "clippy::zero_divided_by_zero", Punct(b'/')),
+    check_spec(Check::BadMask, "clippy::bad_bit_mask", Punct(b'&')),
+    check_spec(
+        Check::AssignmentFormatting,
+        "clippy::suspicious_assignment_formatting",
+        Punct(b'='),
+    ),
+    check_spec(Check::DuplicateArgument, "clippy::duplicate_underscore_argument", Word("fn")),
+    check_spec(Check::DoubleComparisons, "clippy::double_comparisons", Punct(b'|')),
+    check_spec(Check::SameCondition, "clippy::ifs_same_cond", Word("if")),
+    check_spec(Check::MutRangeBound, "clippy::mut_range_bound", Word("for")),
+    check_spec(Check::NeedlessBool, "clippy::needless_bool", Word("if")),
+    check_spec(Check::IdentityOp, "clippy::identity_op", Punct(b'+')),
+    check_spec(Check::ClosureCall, "clippy::redundant_closure_call", Punct(b'(')),
+    check_spec(Check::NeedlessElse, "clippy::needless_else", Word("else")),
+    check_spec(Check::NeedlessReturn, "clippy::needless_return", Word("return")),
+    check_spec(Check::CollapseIf, "clippy::collapsible_if", Word("if")),
+    check_spec(Check::CollapseElseIf, "clippy::collapsible_else_if", Word("else")),
+    check_spec(Check::RedundantField, "clippy::redundant_field_names", Punct(b':')),
+    check_spec(Check::UnneededField, "clippy::unneeded_field_pattern", Punct(b':')),
+    check_spec(Check::LetAndReturn, "clippy::let_and_return", Word("let")),
+    check_spec(Check::RangeContains, "clippy::manual_range_contains", Punct(b'&')),
+    check_spec(Check::AsciiCheck, "clippy::manual_is_ascii_check", Punct(b'&')),
+    check_spec(Check::VecPush, "clippy::vec_init_then_push", Word("let")),
+    check_spec(Check::FormatString, "clippy::to_string_in_format_args", Word("to_string")),
+    check_spec(Check::RedundantVisibility, "clippy::redundant_pub_crate", Word("pub")),
+    check_spec(Check::SharedBranches, "clippy::branches_sharing_code", Word("if")),
+    check_spec(Check::DebugMut, "clippy::debug_assert_with_mut_call", Word("mut")),
+    check_spec(Check::CognitiveComplexity, "clippy::cognitive_complexity", Word("fn")),
+    check_spec(Check::ExcessivePrecision, "clippy::excessive_precision", Float),
+    check_spec(Check::UseSelf, "clippy::use_self", AnyWord),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 const fn bit(check: Check) -> u128 {
-    1 << check as u8
+    1 << core::intrinsics::discriminant_value(&check)
 }
 
 /// Dense activation bits for both waves of the syntax/token recognizers.
@@ -177,16 +270,26 @@ pub(crate) const WORD_BASE: usize = LIFE_CLASS + 1;
 pub(crate) const OTHER_WORD: usize = WORD_BASE + crate::sequences::WORDS.len();
 pub(crate) const OTHER_CLASS: usize = OTHER_WORD + 1;
 
-pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
+pub(super) const fn spec_masks<C: Copy, const N: usize>(
+    specs: &[CheckSpec<C>; N],
+) -> [u128; OTHER_CLASS + 1] {
+    assert!(N <= 128);
     let mut masks = [0; OTHER_CLASS + 1];
     let mut i = 0;
-    while i < ANCHORS.len() {
-        let bits = 1 << i;
-        match ANCHORS[i] {
-            Punct(p) => masks[p as usize] |= bits,
-            Float => masks[FLOAT_CLASS] |= bits,
-            Word(w) => masks[WORD_BASE + crate::sequences::word(w) as usize] |= bits,
-            AnyWord => {
+    while i < N {
+        let bits = 1u128 << i;
+        match specs[i].anchor {
+            Anchor::Punct(p) => {
+                let class = byte_index(p);
+                assert!(class < PUNCT_CLASSES);
+                masks[class] |= bits;
+            }
+            Anchor::Word(w) => masks[WORD_BASE + word_index(w)] |= bits,
+            Anchor::Int => masks[INT_CLASS] |= bits,
+            Anchor::Float => masks[FLOAT_CLASS] |= bits,
+            Anchor::Lit => masks[LIT_CLASS] |= bits,
+            Anchor::Life => masks[LIFE_CLASS] |= bits,
+            Anchor::AnyWord => {
                 let mut word = WORD_BASE;
                 while word <= OTHER_WORD {
                     masks[word] |= bits;
@@ -196,25 +299,30 @@ pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
         }
         i += 1;
     }
-    masks[b'-' as usize] |= bit(Check::IdentityOp);
-    masks[b'*' as usize] |= bit(Check::IdentityOp);
-    masks[b'/' as usize] |= bit(Check::IdentityOp);
-    masks[b'&' as usize] |= bit(Check::DoubleComparisons);
-    masks[b':' as usize] |= bit(Check::DuplicateArgument);
-    masks[b'=' as usize] |= bit(Check::MutRangeBound);
-    masks[WORD_BASE + crate::sequences::word("mod") as usize] |=
+    masks
+}
+
+pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
+    let mut masks = MASKS;
+    masks[byte_index(b'-')] |= bit(Check::IdentityOp);
+    masks[byte_index(b'*')] |= bit(Check::IdentityOp);
+    masks[byte_index(b'/')] |= bit(Check::IdentityOp);
+    masks[byte_index(b'&')] |= bit(Check::DoubleComparisons);
+    masks[byte_index(b':')] |= bit(Check::DuplicateArgument);
+    masks[byte_index(b'=')] |= bit(Check::MutRangeBound);
+    masks[WORD_BASE + word_index("mod")] |=
         bit(Check::SnakeCase) | bit(Check::RedundantVisibility);
-    masks[WORD_BASE + crate::sequences::word("let") as usize] |= bit(Check::SnakeCase);
-    masks[WORD_BASE + crate::sequences::word("enum") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("trait") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("type") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("union") as usize] |= bit(Check::CamelCase);
-    masks[WORD_BASE + crate::sequences::word("static") as usize] |= bit(Check::UpperCase);
-    masks[WORD_BASE + crate::sequences::word("if") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("match") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("for") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("while") as usize] |= bit(Check::CognitiveComplexity);
-    masks[WORD_BASE + crate::sequences::word("loop") as usize] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("let")] |= bit(Check::SnakeCase);
+    masks[WORD_BASE + word_index("enum")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("trait")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("type")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("union")] |= bit(Check::CamelCase);
+    masks[WORD_BASE + word_index("static")] |= bit(Check::UpperCase);
+    masks[WORD_BASE + word_index("if")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("match")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("for")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("while")] |= bit(Check::CognitiveComplexity);
+    masks[WORD_BASE + word_index("loop")] |= bit(Check::CognitiveComplexity);
     masks
 };
 
@@ -227,7 +335,7 @@ pub(crate) fn class(t: Tok) -> usize {
         K::Int => INT_CLASS,
         K::Lit => LIT_CLASS,
         K::Life => LIFE_CLASS,
-        _ => OTHER_CLASS,
+        K::P(_) | K::Hole | K::Other => OTHER_CLASS,
     }
 }
 
@@ -240,6 +348,7 @@ enum MacroBody {
 
 pub(crate) struct Stream<'o, 'a> {
     wave2_state: Option<crate::wave2::State<'a>>,
+    pub(crate) cap_types: u16,
     pub(crate) active: ActiveLintMask,
     out: Option<&'o mut Vec<SyntaxFinding>>,
     macro_body: MacroBody,
@@ -249,7 +358,9 @@ pub(crate) struct Stream<'o, 'a> {
     module_end: usize,
     impl_type: Option<Span>,
     impl_end: usize,
+    pending_function: Option<usize>,
     function: Option<Function>,
+    enclosing_functions: Option<crate::LintOutput<'a, Vec<Function>>>,
     parameters: Parameters,
     range_loop: Option<RangeLoop>,
     #[cfg(test)]
@@ -282,6 +393,7 @@ impl<'o, 'a> Stream<'o, 'a> {
     pub(crate) const fn disabled() -> Self {
         Self {
             wave2_state: None,
+            cap_types: 0,
             active: ActiveLintMask::EMPTY,
             out: None,
             macro_body: MacroBody::Opaque,
@@ -291,7 +403,9 @@ impl<'o, 'a> Stream<'o, 'a> {
             module_end: 0,
             impl_type: None,
             impl_end: 0,
+            pending_function: None,
             function: None,
+            enclosing_functions: None,
             parameters: Parameters { end: 0, start: 0, names: [Span::new(0, 0); 12], count: 0 },
             range_loop: None,
             #[cfg(test)]
@@ -305,7 +419,9 @@ impl<'o, 'a> Stream<'o, 'a> {
         } else {
             None
         };
-        Self { active, wave2_state, out: Some(out), ..Self::disabled() }
+        let enclosing_functions = (active.0 & bit(Check::CognitiveComplexity) != 0)
+            .then(|| crate::LintOutput::keep(Vec::new(), alloc));
+        Self { active, wave2_state, enclosing_functions, out: Some(out), ..Self::disabled() }
     }
 
     pub(crate) fn runs_sequences(&self) -> bool {
@@ -330,17 +446,40 @@ impl<'o, 'a> Stream<'o, 'a> {
     ) using alloc: Alloc<'_> {
         let v = Tokens { text, toks, links };
         let t = toks[i];
+        // The engine identifies the actual function body, including after generics,
+        // return types, where constraints and using clauses. Start scoring at its
+        // first token so signature keywords never add to the score.
+        if let (true, Some(stack)) = (WAVE1, &mut self.enclosing_functions) {
+            if let (Some(start), Some(end)) = (self.pending_function, function_end) {
+                if start < parent && parent.checked_add(1) == Some(i) && end < toks.len() {
+                    self.pending_function = None;
+                    if let Some(outer) = self.function.take() {
+                        with alloc = stack.allocator() {
+                            stack.columns_mut().push(outer);
+                        }
+                    }
+                    self.function = Some(Function { start, end, score: 0, control_end: 0 });
+                }
+            }
+            // Empty bodies open and close on the same visit. A local function
+            // must not consume the enclosing function's score or nesting.
+            if self.function.as_ref().is_some_and(|f| i == f.end) {
+                self.function = stack.columns_mut().pop();
+            }
+        }
         let in_macro = i < self.macro_end;
-        if WAVE2 && !in_use && !in_macro
-            && let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out)
-        {
-            state.token(v, i, parent, out);
+        if WAVE2 && !in_use && !in_macro {
+            if let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out) {
+                state.token(v, i, parent, out);
+            }
         }
         if t.in_attr() {
             return;
         }
-        if WAVE2 && !in_macro && let Some(out) = &mut self.out {
-            crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out);
+        if WAVE2 && !in_macro {
+            if let Some(out) = &mut self.out {
+                crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out);
+            }
         }
         if !in_macro && t.k == K::P(b'!') {
             self.enter_macro(v, i);
@@ -359,16 +498,16 @@ impl<'o, 'a> Stream<'o, 'a> {
         };
         let mut checks = (crate::sequences::CLASS_LINT_MASK[class(t)] & allowed) & self.active.0;
         while checks != 0 {
-            let at = checks.trailing_zeros() as usize;
+            let at = crate::index(checks.trailing_zeros());
             checks &= checks - 1;
             #[cfg(test)]
             {
                 self.handlers += 1;
             }
-            if let Some(range) = self.check(CHECKS[at], v, i, in_use, function_end)
-                && let Some(out) = &mut self.out
-            {
-                out.push(SyntaxFinding { lint: IDS[at], range });
+            if let Some(range) = self.check(CHECKS[at], v, i, in_use, function_end) {
+                if let Some(out) = &mut self.out {
+                    out.push(SyntaxFinding { lint: IDS[at], range });
+                }
             }
         }
     }
@@ -431,7 +570,7 @@ impl<'t> Tokens<'t> {
 
     pub(crate) fn close(self, open: usize) -> Option<usize> {
         let end = *self.links.get(open)?;
-        (end != NO_MATCH_POS && end as usize > open).then_some(end as usize)
+        (end != NO_MATCH_POS && crate::index(end) > open).then_some(crate::index(end))
     }
 
     pub(crate) fn span(self, first: usize, last: usize) -> Span {
@@ -439,7 +578,19 @@ impl<'t> Tokens<'t> {
     }
 
     pub(crate) fn pair(self, i: usize, a: &str, b: &str) -> bool {
-        self.is(i, a) && self.is(i + 1, b) && self.toks[i].end == self.toks[i + 1].start
+        let Some([left, right, ..]) = self.toks.get(i..) else { return false };
+        left.end == right.start && self.is(i, a) && self.is(i + 1, b)
+    }
+
+    /// Index of the operator in `expr.match { ... }` or `expr |> match { ... }`.
+    pub(crate) fn match_operator(self, keyword: usize) -> Option<usize> {
+        if !self.is(keyword, "match") || !self.is(keyword + 1, "{") {
+            return None;
+        }
+        if self.prev(keyword) == "." {
+            return keyword.checked_sub(1);
+        }
+        keyword.checked_sub(2).filter(|&op| self.pair(op, "|", ">"))
     }
 
     pub(crate) fn word_trigger(self, i: usize) -> bool {
@@ -451,7 +602,13 @@ impl<'t> Tokens<'t> {
         if !self.is_kind(i, K::Int) {
             return None;
         }
-        let text = self.at(i);
+        let (value, overflow) = Self::integer_digits(self.at(i))?;
+        (!overflow).then_some(value)
+    }
+
+    /// Parse the entire unsuffixed magnitude. Even after overflow, validate the
+    /// remaining digits so an unknown literal suffix cannot look like an integer.
+    pub(crate) fn integer_digits(text: &str) -> Option<(u128, bool)> {
         let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
             (16, rest)
         } else if let Some(rest) = text.strip_prefix("0b") {
@@ -462,12 +619,17 @@ impl<'t> Tokens<'t> {
             (10, text)
         };
         let mut value = 0u128;
+        let mut overflow = false;
         let mut seen = false;
         for c in digits.chars().filter(|&c| c != '_') {
-            value = value.checked_mul(radix)?.checked_add(u128::from(c.to_digit(radix as u32)?))?;
+            let digit = u128::from(c.to_digit(radix)?);
+            let (product, high) = value.overflowing_mul(u128::from(radix));
+            let (sum, carry) = product.overflowing_add(digit);
+            overflow |= high || carry;
+            value = sum;
             seen = true;
         }
-        seen.then_some(value)
+        seen.then_some((value, overflow))
     }
 }
 
@@ -485,6 +647,7 @@ impl Stream<'_, '_> {
         let before_prev = i.wrapping_sub(2);
         let next = i + 1;
         if v.is_kind(i, K::Ident) && !v.word_trigger(i) && !matches!(check, FormatString)
+            && !(matches!(check, CognitiveComplexity) && v.match_operator(i).is_some())
         {
             return None;
         }
@@ -521,19 +684,22 @@ impl Stream<'_, '_> {
                 end
             }
             SnakeCase | CamelCase | UpperCase => {
+                if v.is(i, "type") && i.checked_sub(2).is_some_and(|arrow| v.pair(arrow, "-", ">")) {
+                    return None;
+                }
                 let name = next + usize::from(v.is(next, "mut"));
                 if !v.ident(name) {
                     return None;
                 }
                 let spelling = v.at(name).strip_prefix("r#").unwrap_or(v.at(name));
                 let start = spelling.trim_start_matches('_');
-                let bad = match check {
-                    SnakeCase => (!v.is(i, "let") || matches!(v.at(name + 1), "=" | ":" | ";"))
-                        && spelling.chars().any(char::is_uppercase),
-                    CamelCase => start.starts_with(char::is_lowercase)
-                        || start.trim_end_matches('_').contains('_'),
-                    UpperCase => v.is(name + 1, ":") && spelling.chars().any(char::is_lowercase),
-                    _ => false,
+                let bad = if matches!(check, SnakeCase) {
+                    (!v.is(i, "let") || matches!(v.at(name + 1), "=" | ":" | ";"))
+                        && spelling.chars().any(char::is_uppercase)
+                } else if matches!(check, CamelCase) {
+                    start.starts_with(char::is_lowercase) || start.trim_end_matches('_').contains('_')
+                } else {
+                    v.is(name + 1, ":") && spelling.chars().any(char::is_lowercase)
                 };
                 return bad.then(|| v.span(name, name));
             }
@@ -616,16 +782,16 @@ impl Stream<'_, '_> {
                 {
                     return None;
                 }
-                match check {
-                    RedundantField if v.is(next, v.at(prev)) => return Some(v.span(prev, next)),
-                    UnneededField if v.is(next, "_") => return Some(v.span(prev, next)),
-                    _ => return None,
-                }
+                let expected = if matches!(check, RedundantField) { v.at(prev) } else { "_" };
+                return v.is(next, expected).then(|| v.span(prev, next));
             }
             LetAndReturn if v.ident(next) && v.is(i + 2, "=") && v.atom(i + 3)
                 && v.is(i + 4, ";") && v.is(i + 5, v.at(next)) && v.is(i + 6, "}") => i + 5,
             RangeContains | AsciiCheck => return range_comparison(check, v, i),
-            VecPush => return vec_push(v, i),
+            // The standard vec! replacement would change the allocator and result type.
+            VecPush if self.cap_types & crate::rules::prefer_bstd_battery::parse_collection_bit("Vec") == 0 => {
+                return vec_push(v, i);
+            }
             FormatString if before_prev == self.macro_first + 2
                 && v.is(self.macro_first, "\"{}\"") && v.is(prev, ".") && v.atom(before_prev)
                 && v.is(next, "(") && v.is(i + 2, ")")
@@ -647,7 +813,10 @@ impl Stream<'_, '_> {
             CognitiveComplexity => return self.complexity(v, i),
             ExcessivePrecision if excessive_precision(v, i) => i,
             UseSelf => return self.use_self(v, i),
-            _ => return None,
+            WhileTrue | DoubleNegations | RedundantSemicolons | EmptyRanges | ApproxConstant
+            | ZeroDivided | AssignmentFormatting | ClosureCall | NeedlessElse | NeedlessReturn
+            | CollapseElseIf | LetAndReturn | VecPush | FormatString | DebugMut
+            | ExcessivePrecision => return None,
         };
         Some(v.span(i, end))
     }
@@ -662,28 +831,27 @@ impl Stream<'_, '_> {
     }
 
     fn complexity(&mut self, v: Tokens<'_>, i: usize) -> Option<Span> {
-        if v.is(i, "fn") && v.ident(i + 1) && v.is(i + 2, "(") {
-            let close = v.close(i + 2)?;
-            let open = if v.is(close + 1, "{") { close + 1 } else { close + 4 };
-            if v.is(open, "{") && let Some(end) = v.close(open) {
-                self.function = Some(Function { start: i, end, score: 0, control_end: 0 });
-            }
+        if v.is(i, "fn") && v.ident(i + 1) {
+            self.pending_function = Some(i);
             return None;
         }
         let f = self.function.as_mut()?;
-        if i >= f.end || !v.word_trigger(i) {
+        if i >= f.end {
             return None;
         }
         if matches!(v.at(i), "if" | "while" | "for" | "match" | "loop") {
             let previous = f.score;
-            f.score += 1 + u32::from(i < f.control_end);
+            f.score = f.score.saturating_add(1 + u32::from(i < f.control_end));
             let open = match v.at(i) {
                 "loop" => i + 1,
+                "match" if v.match_operator(i).is_some() => i + 1,
                 "for" => i + 4,
                 _ => i + 2,
             };
-            if v.is(open, "{") && let Some(end) = v.close(open) {
-                f.control_end = f.control_end.max(end);
+            if v.is(open, "{") {
+                if let Some(end) = v.close(open) {
+                    f.control_end = f.control_end.max(end);
+                }
             }
             if previous <= 25 && f.score > 25 {
                 return Some(v.span(f.start, f.start + 1));
@@ -749,30 +917,29 @@ fn check_if(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
         return None;
     }
     let other = end + 2;
-    match check {
-        Check::SameCondition if v.is(other, "if") => {
-            let (other_open, _) = if_body(v, other)?;
-            (open == i + 2 && other_open == other + 2 && v.is(other + 1, v.at(i + 1)))
-                .then(|| v.span(other + 1, other + 1))
-        }
-        Check::NeedlessBool if v.is(other, "{") => {
-            let a = v.at(open + 1);
-            let b = v.at(other + 1);
-            (end == open + 2 && v.is(other + 2, "}")
-                && matches!((a, b), ("true", "false") | ("false", "true")))
-                .then(|| v.span(i, other + 2))
-        }
-        Check::SharedBranches if v.is(other, "{") => {
-            let call = open + 1;
-            let second_call = other + 1;
-            (v.ident(call) && v.is(second_call, v.at(call))
-                && v.is(call + 1, "(") && v.is(call + 2, ")") && v.is(call + 3, ";")
-                && v.is(second_call + 1, "(") && v.is(second_call + 2, ")")
-                && v.is(second_call + 3, ";"))
-                .then(|| v.span(call, call + 3))
-        }
-        _ => None,
+    if matches!(check, Check::SameCondition) && v.is(other, "if") {
+        let (other_open, _) = if_body(v, other)?;
+        return (open == i + 2 && other_open == other + 2 && v.is(other + 1, v.at(i + 1)))
+            .then(|| v.span(other + 1, other + 1));
     }
+    if !v.is(other, "{") {
+        return None;
+    }
+    if matches!(check, Check::NeedlessBool) {
+        let a = v.at(open + 1);
+        let b = v.at(other + 1);
+        return (end == open + 2 && v.is(other + 2, "}")
+            && matches!((a, b), ("true", "false") | ("false", "true")))
+            .then(|| v.span(i, other + 2));
+    }
+    let call = open + 1;
+    let second_call = other + 1;
+    (matches!(check, Check::SharedBranches)
+        && v.ident(call) && v.is(second_call, v.at(call))
+        && v.is(call + 1, "(") && v.is(call + 2, ")") && v.is(call + 3, ";")
+        && v.is(second_call + 1, "(") && v.is(second_call + 2, ")")
+        && v.is(second_call + 3, ";"))
+        .then(|| v.span(call, call + 3))
 }
 
 impl Parameters {
@@ -931,17 +1098,25 @@ fn range_comparison(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
     if !v.is(i, "&") {
         return None;
     }
-    let (lo, hi, inclusive) = match (a, b) {
-        (Ge, Lt | Le) if v.ident(left) && v.is(i + 2, v.at(left)) => (rhs, end, b == Le),
-        (Le, Lt | Le) if v.ident(rhs) && v.is(i + 2, v.at(rhs)) => (left, end, b == Le),
-        _ => return None,
+    if !matches!(b, Lt | Le) {
+        return None;
+    }
+    let (lo, variable) = match a {
+        Ge => (rhs, left),
+        Le => (left, rhs),
+        Lt | Gt | Eq | Ne => return None,
     };
+    if !v.ident(variable) || !v.is(i + 2, v.at(variable)) {
+        return None;
+    }
+    let hi = end;
+    let inclusive = b == Le;
     let ascii = inclusive && matches!((v.at(lo), v.at(hi)),
         ("'a'", "'z'") | ("'A'", "'Z'") | ("'0'", "'9'")
         | ("b'a'", "b'z'") | ("b'A'", "b'Z'") | ("b'0'", "b'9'"));
     let lint = if ascii { Check::AsciiCheck } else { Check::RangeContains };
     let numeric = v.uint(lo).zip(v.uint(hi)).is_some_and(|(lo, hi)| lo < hi);
-    (check as u8 == lint as u8 && (ascii || numeric)).then(|| v.span(left, end))
+    (check == lint && (ascii || numeric)).then(|| v.span(left, end))
 }
 
 fn vec_push(v: Tokens<'_>, i: usize) -> Option<Span> {
@@ -989,7 +1164,11 @@ fn excessive_precision(v: Tokens<'_>, i: usize) -> bool {
         }
     }
     if f32 {
-        significant > 9 && (value as f32).is_finite()
+        // Round-to-nearest overflows at half a spacing above the largest finite f32.
+        let max = f64::from(f32::MAX);
+        let previous = f64::from(f32::from_bits(f32::MAX.to_bits() - 1));
+        let overflow = max + (max - previous) * 0.5;
+        significant > 9 && value.abs() < overflow
     } else {
         significant > 17 && value.is_finite()
     }

@@ -12,7 +12,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 enum Shape {
     Circle(u32),

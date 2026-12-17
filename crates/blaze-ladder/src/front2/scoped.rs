@@ -11,7 +11,8 @@
 //!   under an opaque mark (a `macro`'s) in the definition's module; every other path at the call
 //!   site, the body's module, as a written one.
 //!
-//! One question is asked of the source, [`NamesSource::macro_at`]: the item the path names in
+//! [`NamesSource::body_macro_at`] bounds a body's textual lookup. It and
+//! [`NamesSource::macro_at`] return the item the path names in
 //! the macro namespace, its lowered source (a `macro_rules!`' or `macro`'s body, a builtin's
 //! name, a proc macro's kind) and the defining crate's key, proc-macro key and edition. Over
 //! records that is one walk through the names records and one macro row of the defining crate's
@@ -22,6 +23,7 @@
 //! A `macro_rules!` or `macro` is lexed and compiled once per build, not at each call:
 //! [`Prepares`] holds each by the key of the item that defines it.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use blaze_expand::{DefAt, DefSite, Export, LocalInner, MacroDefinition, ProcKind};
 use blaze_id::ItemKey;
 use blaze_own::{Alloc, cap::Vec};
@@ -38,6 +40,8 @@ use blaze_zir::body::scope_origin::CallAt;
 use crate::guarded::{Guarded, guard};
 
 use super::source::NamesSource;
+
+pub(super) const FORBIDDEN_MACRO: &str = "MacrosForbiddenInBlazeEdition";
 
 /// The macro names of one module, from the source `S`.
 pub struct ScopedBy<'d, 'n: 'd, S> {
@@ -112,11 +116,16 @@ pub fn body_blocks_from<'a>(
     BodyBlocks { krate, nested, hand, read: core::cell::RefCell::new(read), alloc }
 }
 
-/// The two questions [`ScopedBy`] asks of a body's blocks ([`BodyBlocks`]). It holds them
+/// The questions [`ScopedBy`] asks of a body's blocks ([`BodyBlocks`]). It holds them
 /// behind this trait because a [`BodyBlocks`] keeps the expansions it has read in a cell, so
 /// its lifetime is invariant, and a `&'d BodyBlocks<'d>` of a body's local could not be
 /// borrowed for as long as its own lifetime.
 pub trait BlockModules {
+    /// The item's or member's key for reading its module's textual mark.
+    fn body_key(&self) -> Option<ItemKey> {
+        None
+    }
+
     /// The module of the innermost block of the body's text holding the call written at
     /// `call` (item-relative) that the names library made a module. `None` when no such block
     /// holds the call.
@@ -128,6 +137,13 @@ pub trait BlockModules {
 }
 
 impl BlockModules for BodyBlocks<'_> {
+    fn body_key(&self) -> Option<ItemKey> {
+        match &self.hand {
+            super::scope_table::OwnedHandBlocks::Library { body, .. } => Some(*body),
+            super::scope_table::OwnedHandBlocks::Mapped { .. } => None,
+        }
+    }
+
     /// The module of the innermost block of the body's text holding the call written at
     /// `call` (item-relative) that the names library made a module: the last in text order of
     /// those that hold it, since a block inside another opens after it. `None` when no block
@@ -158,22 +174,22 @@ impl BlockModules for BodyBlocks<'_> {
         // Each step goes to an earlier expansion (a call is read before the expansion it
         // makes), so the walk takes at most one step per expansion.
         for _ in 0..=expansions.len() {
-            let one = read.made.0.get(e as usize).and_then(|m| m.as_ref()).ok_or("an expansion of the chain was not read")?;
+            let one = read.made.0.get(u32_idx(e)).and_then(|m| m.as_ref()).ok_or("an expansion of the chain was not read")?;
             let nested = &one.blocks.nested;
-            let pos = at + blaze_scope::expanded_blocks::WRAP_OPEN;
+            let pos = at.checked_add(blaze_scope::expanded_blocks::WRAP_OPEN).ok_or("an expansion position exceeds u32")?;
             // The innermost block holding the call: the last in text order of those holding it.
-            let mut b = nested.blocks.iter().rposition(|blk| blk.open < pos && pos < blk.close).map(|b| b as u32);
+            let mut b = nested.blocks.iter().rposition(|blk| blk.open < pos && pos < blk.close).map(u32::try_from).transpose().map_err(|_| "an expansion block index exceeds u32")?;
             // Block 0 stands for the calling block (expanded_blocks.rs `wrapped`), whose names
             // are the writer's, read after this loop.
             while let Some(i) = b.filter(|i| *i != 0) {
-                if one.blocks.ordinals.get(i as usize).copied().flatten().is_some() {
-                    match one.modules.as_slice().get(i as usize).copied().flatten() {
+                if one.blocks.ordinals.get(u32_idx(i)).copied().flatten().is_some() {
+                    match one.modules.as_slice().get(u32_idx(i)).copied().flatten() {
                         Some(module) => return Ok(Some(module)),
                         None if binds(nested, i) => return Err(UNFILED_BLOCK),
                         None => {}
                     }
                 }
-                b = nested.blocks.get(i as usize).and_then(|blk| blk.parent);
+                b = nested.blocks.get(u32_idx(i)).and_then(|blk| blk.parent);
             }
             match expansions.call_at(e).ok_or("an expansion's call is not in the body's text")? {
                 CallAt::Item { .. } => return Ok(None),
@@ -196,14 +212,21 @@ impl<'a> BodyBlocks<'a> {
     /// Reads the blocks of expansion `e` and of every expansion whose text holds a call of
     /// the chain to it, writers first, each once.
     fn read_chain(&self, read: &mut ReadExpansions<'a>, expansions: blaze_zir::body::Expansions<'_>, e: u32) -> Result<(), &'static str> {
-        let place = |j: u32| -> Option<(u32, u32)> { Some((*expansions.starts.get(j as usize)?, u32::try_from(expansions.text(j)?.len()).ok()?)) };
+        let place = |j: u32| -> Option<(u32, u32)> { Some((*expansions.starts.get(u32_idx(j))?, u32::try_from(expansions.text(j)?.len()).ok()?)) };
         // An entry read from another lowering's expansions: read all again.
-        let stale = read.at.0.iter().enumerate().any(|(j, p)| p.is_some() && *p != place(j as u32));
+        let mut stale = false;
+        for (j, p) in read.at.0.iter().enumerate() {
+            let j = u32::try_from(j).map_err(|_| "an expansion index exceeds u32")?;
+            if p.is_some() && *p != place(j) {
+                stale = true;
+                break;
+            }
+        }
         if stale {
             read.made.0.clear();
             read.at.0.clear();
         }
-        let wanted = e as usize + 1;
+        let wanted = u32_idx(e).checked_add(1).ok_or("an expansion index exceeds the address space")?;
         let additional = wanted.saturating_sub(read.made.0.len());
         if additional != 0 {
             with alloc = self.alloc {
@@ -218,7 +241,7 @@ impl<'a> BodyBlocks<'a> {
         let mut chain = guard(Vec::new(), self.alloc);
         let mut j = e;
         for _ in 0..=expansions.len() {
-            if read.made.0.get(j as usize).is_some_and(|m| m.is_some()) {
+            if read.made.0.get(u32_idx(j)).is_some_and(|m| m.is_some()) {
                 break;
             }
             with alloc = self.alloc {
@@ -231,8 +254,10 @@ impl<'a> BodyBlocks<'a> {
         }
         for &j in chain.0.iter().rev() {
             let one = super::scope_table::expanded(self.krate, &self.nested, Some(self.hand.as_ref()), &expansions, j, read.made.0.as_slice(), self.alloc).map_err(|r| r.form())?;
-            read.made.0[j as usize] = Some(one);
-            read.at.0[j as usize] = place(j);
+            let made = read.made.0.as_mut_slice().get_mut(u32_idx(j)).ok_or("missing expansion block slot")?;
+            let at = read.at.0.as_mut_slice().get_mut(u32_idx(j)).ok_or("missing expansion position slot")?;
+            *made = Some(one);
+            *at = place(j);
         }
         Ok(())
     }
@@ -246,10 +271,15 @@ fn binds(nested: &blaze_zir::nested::Nested<'_>, b: u32) -> bool {
 }
 
 /// A kept definition as this resolver answers it.
-fn resolved<'d, 'a>(kept: Kept<'d>) -> Resolved<'d, 'a>
+fn resolved<'d, 'a>(kept: Kept<'d>, library: bool) -> Resolved<'d, 'a>
 where
     'd: 'a,
 {
+    // The item key can be shared by graphs with different sysroot slots.
+    let def = kept.def();
+    if def.is_library_macro() != library {
+        return Resolved::Def(def.clone().with_library_macro(library));
+    }
     match kept {
         Kept::Prepared(prepared) => Resolved::Prepared(prepared),
         Kept::Written(def) => Resolved::Def(def.clone()),
@@ -257,8 +287,19 @@ where
     }
 }
 
-impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
-    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+struct AtOwner<'d, 'n: 'd, S> {
+    scope: ScopedBy<'d, 'n, S>,
+    owner: ItemKey,
+}
+
+impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
+    /// Attach the enclosing library item to a signature or a synthetic constant.
+    /// A library body's own key takes precedence over this enclosing item.
+    pub fn with_owner(self, owner: ItemKey) -> impl MacroNames<'d> {
+        AtOwner { scope: self, owner }
+    }
+
+    fn resolve_at<'a>(&self, owner: Option<ItemKey>, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
     where
         'd: 'a,
     {
@@ -278,27 +319,27 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         let site = blaze_zir::body::mark_site::site_of(at.mark, first, absolute, self.module).map_err(NoMacro::Site)?;
         let local_inner_krate = match (kind, site.dollar_crate) {
             (ProcKind::FnLike, None) => blaze_zir::body::mark_site::local_inner_crate(at.mark, first, segments.0.len(), absolute),
-            _ => None,
+            (ProcKind::FnLike, Some(_)) | (ProcKind::Attr | ProcKind::Derive, _) => None,
         };
-        let (written_kind, rest) = match (first, site.dollar_crate, local_inner_krate) {
-            _ if absolute => (PathKind::Abs, 0),
-            (_, Some(krate), _) => (PathKind::DollarCrate(krate), 1),
-            (_, None, Some(krate)) => (PathKind::DollarCrate(krate), 0),
-            (first, None, None) => match first {
-            "crate" => (PathKind::Crate, 1),
-            "self" => (PathKind::SelfMod, 1),
-            "super" => {
-                let supers = segments.0.iter().take_while(|s| **s == "super").count();
-                (PathKind::Super(u8::try_from(supers).map_err(|_| NoMacro::NotAPath)?), supers)
-            }
-            _ => (PathKind::Plain, 0),
+        let (written_kind, rest) = match (absolute, site.dollar_crate, local_inner_krate) {
+            (true, _, _) => (PathKind::Abs, 0),
+            (false, Some(krate), _) => (PathKind::DollarCrate(krate), 1),
+            (false, None, Some(krate)) => (PathKind::DollarCrate(krate), 0),
+            (false, None, None) => match first {
+                "crate" => (PathKind::Crate, 1),
+                "self" => (PathKind::SelfMod, 1),
+                "super" => {
+                    let supers = segments.0.iter().take_while(|s| **s == "super").count();
+                    (PathKind::Super(u8::try_from(supers).map_err(|_| NoMacro::NotAPath)?), supers)
+                }
+                _ => (PathKind::Plain, 0),
             },
         };
-        for seg in &mut segments.0[rest..] {
+        for seg in segments.0.as_mut_slice().iter_mut().skip(rest) {
             *seg = seg.strip_prefix("r#").unwrap_or(seg);
         }
         let segments = segments.0.as_slice();
-        let written = Written { kind: written_kind, segments: &segments[rest..] };
+        let written = Written { kind: written_kind, segments: segments.get(rest..).ok_or(NoMacro::NotAPath)? };
         let shape = match kind {
             ProcKind::FnLike => CallShape::FnLike,
             ProcKind::Attr => CallShape::Attr,
@@ -311,7 +352,7 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         // `const _` block). Every cell of that walk is the block module's (rule 21). Rust's
         // order is the walk's own (blaze-scope names.rs `lexical`): a one-segment name is read
         // first in textual scope, the block's `macro_rules!` and then each enclosing module's
-        // (the body's module whole: a body's block has no `mod` line there), and only then as a
+        // (up to the mark of the child block or body), and only then as a
         // path from the block outward (its items, its `use super::*`, the preludes).
         // A call an expansion wrote inside a block of its own is read at that block first
         // (`PathAt::block`, `BlockModules::expansion_module`): proptest's `prop_assert!` writes
@@ -319,12 +360,44 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         let at_call = site.dollar_crate.is_none()
             && local_inner_krate.is_none()
             && !matches!(at.mark, Some(m) if m.transparency == blaze_expand::Transparency::Opaque);
-        let module = match (at.block, at.written) {
-            (Some(block), _) if at_call => block,
-            (None, Some(call)) if at_call => self.blocks.and_then(|b| b.hand_module(call)).unwrap_or(site.module),
-            _ => site.module,
+        let module = match (at_call, at.block, at.written) {
+            (true, Some(block), _) => block,
+            (true, None, Some(call)) => self.blocks.and_then(|b| b.hand_module(call)).unwrap_or(site.module),
+            (true, None, None) | (false, _, _) => site.module,
         };
-        let found = self.names.macro_at(module, written).map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;
+        // Block walks already cross their parent's textual mark. A call made
+        // directly in the enclosing module needs the body's own mark instead.
+        let direct = at_call && module == self.module && written.kind == PathKind::Plain && written.segments.len() == 1;
+        let body = self.blocks.and_then(|blocks| blocks.body_key()).or(owner);
+        let found = match body {
+            Some(key) if direct && key != module => {
+                // A local item's library twin is declared in the block module.
+                // Members use their container's module, supplied by the caller.
+                let home = self.names.home_of(key).unwrap_or(module);
+                self.names.body_macro_at(home, self.names.body_cut(home, key), written)
+            }
+            // A constant filed only under its module has no item mark.
+            // Looking up that module's home would move the call to its parent.
+            Some(_) | None => self.names.macro_at(module, written),
+        }
+        .map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;
+        // Reject forbidden named calls before consulting the shared preparation
+        // cache. ZIR also forwards the caller's edition for body-local expansion.
+        let edition = self.names.crate_of(self.module).and_then(|krate| self.names.blaze_edition(krate));
+        let library = self.names.library_macros(found.krate);
+        if blaze_expand::denies_rust_macros(edition) {
+            let cause = match found.src.map(|src| src.body) {
+                Some(MacroBody::Rules(_) | MacroBody::Macro2 { .. }) if library => None,
+                Some(MacroBody::Rules(_)) => Some("the calling edition forbids `macro_rules!`"),
+                Some(MacroBody::Macro2 { .. }) => Some("the calling edition forbids `macro`"),
+                Some(MacroBody::Proc { .. }) => Some("the calling edition forbids procedural macros"),
+                None if found.proc_key.is_some() => Some("the calling edition forbids procedural macros"),
+                None | Some(MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_)) => None,
+            };
+            if let Some(cause) = cause {
+                return Err(NoMacro::Names(MacroLookupError::Refused { category: FORBIDDEN_MACRO, cause }));
+            }
+        }
         let Some(src) = found.src else {
             // A procedural macro with no source row: its crate's runner, by the name it is
             // defined under. The last segment is that name unless a `use .. as` renamed it,
@@ -346,13 +419,43 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         // A `macro_rules!` or `macro` is prepared once, by its defining item's key.
         if let (Some(prepared), MacroBody::Rules(_) | MacroBody::Macro2 { .. }) = (self.prepared, src.body) {
             if let Some(kept) = prepared.get(found.def.key) {
-                return Ok(resolved(kept));
+                return Ok(resolved(kept, library));
             }
-            let def = definition_of(src, found.crate_key, found.proc_key, found.edition, shape, prepared.alloc()).map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))?;
-            return Ok(resolved(prepared.keep(found.def.key, def)));
+            let def = definition_of(src, found.crate_key, found.proc_key, found.edition, shape, prepared.alloc())
+                .map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))?
+                .with_library_macro(library);
+            return Ok(resolved(prepared.keep(found.def.key, def), library));
         }
         let src: MacroSrc<'a> = src;
-        definition_of(src, found.crate_key, found.proc_key, found.edition, shape, alloc).map(Resolved::Def).map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))
+        definition_of(src, found.crate_key, found.proc_key, found.edition, shape, alloc)
+            .map(|def| Resolved::Def(def.with_library_macro(library)))
+            .map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))
+    }
+}
+
+impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for AtOwner<'d, 'n, S> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        self.scope.resolve_at(Some(self.owner), path, at, kind, alloc)
+    }
+
+    fn local_site(&self) -> Option<DefSite> {
+        self.scope.local_site()
+    }
+
+    fn expansion_block(&self, expansions: blaze_zir::body::Expansions<'_>, call: blaze_surface::Range) -> Result<Option<ItemKey>, &'static str> {
+        self.scope.expansion_block(expansions, call)
+    }
+}
+
+impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        self.resolve_at(None, path, at, kind, alloc)
     }
 
     /// The crate of the body's module.
@@ -382,6 +485,79 @@ mod tests {
     use crate::guarded::{Guarded, guard};
 
     use super::{BlockModules, UNFILED_BLOCK, body_blocks};
+
+    #[test]
+    fn a_blaze_body_refuses_a_macro_already_prepared_by_its_rust_dependency() {
+        use crate::front2::body::{BodyError, lower_fn};
+        use crate::front2::heads::Store;
+        use crate::front2::keys::Keys;
+        use blaze_scope::graph::{CrateId, Sysroot};
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_zir::body::by_name::{MacroNames, PathAt, Resolved};
+
+        struct Files;
+        impl<'a> SourceTexts<'a> for Files {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                match (krate, path) {
+                    // The spelling of a standard macro grants no exemption.
+                    (0, "/app/lib.rs") => Some("#![no_core]\npub fn f() -> u8 { dep::write!() }"),
+                    (1, "/dep/lib.rs") => Some("#![no_core]\n#[macro_export]\nmacro_rules! write { () => { 7 } }"),
+                    _ => None,
+                }
+            }
+        }
+        let implicit = |manifest| {
+            let package = crate::must_ok(edition::PackageEdition::of_manifest(manifest), "known edition");
+            blaze_unit_graph::implicit(package, &blaze_unit_graph::UnitKind::Lib)
+        };
+        let crates = [
+            CrateInput {
+                name: "app", key: CrateItemKey(key(b"app")), edition: blaze_surface::Edition::E2024,
+                implicit: implicit("blaze-2026.11"), root: "/app/lib.rs", shown_from: "/app/",
+                features: &[], deps: &[("dep", 1)], cfg: &[], script: None,
+            },
+            CrateInput {
+                name: "dep", key: CrateItemKey(key(b"dep")), edition: blaze_surface::Edition::E2024,
+                implicit: implicit("2024"), root: "/dep/lib.rs", shown_from: "/dep/",
+                features: &[], deps: &[], cfg: &[], script: None,
+            },
+        ];
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let names = crate::must_ok(resolve_crates(&crates, Sysroot::default(), &Files, &Serial, erased.bump()), "resolve app and dep");
+        let prepared = super::Prepares::new_in(erased.bump());
+        let dep = super::ScopedBy { names: &names, module: names.root(1), prepared: Some(prepared), blocks: None };
+        assert!(matches!(
+            dep.resolve("write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc),
+            Ok(Resolved::Prepared(_))
+        ));
+        let (item, _, _) = crate::must_some(
+            names.items(0).find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f")),
+            "app function",
+        );
+        let mut store = Store::new(None, &frame, alloc);
+        let mut keys = Keys::new_in(alloc);
+        match lower_fn(&names, prepared, &mut keys, &mut store, item) {
+            Err(BodyError::Calls { errors, .. }) => assert!(errors.iter().any(|error| error.why.contains(super::FORBIDDEN_MACRO))),
+            Err(other) => panic!("unexpected refusal: {other}"),
+            Ok(_) => panic!("the Blaze caller expanded the Rust macro"),
+        };
+
+        // Give the same dependency the core slot, retaining the old cache as a control.
+        let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
+        let library = crate::must_ok(resolve_crates(&crates, sysroot, &Files, &Serial, erased.bump()), "resolve with core");
+        let fresh = super::Prepares::new_in(erased.bump());
+        for cache in [Some(prepared), None, Some(fresh)] {
+            let app = super::ScopedBy { names: &library, module: library.root(0), prepared: cache, blocks: None };
+            match app.resolve("dep::write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc) {
+                Ok(Resolved::Def(def)) => assert!(def.is_library_macro()),
+                Ok(Resolved::Prepared(p)) => assert!(p.def().is_library_macro()),
+                Ok(Resolved::Failed { .. }) | Err(_) => panic!("core macro should resolve"),
+            }
+        }
+    }
 
     fn key(s: &[u8]) -> ContentId {
         ContentId::of("blaze-ladder scoped test", s)
@@ -421,6 +597,7 @@ mod tests {
         let krate = CrateItemKey(key(b"app"));
         let body = ItemKey(key(b"body"));
         let blocks = body_blocks(krate, body, text, alloc).unwrap_or_else(|| panic!("the text scans whole"));
+        assert_eq!(blocks.modules().body_key(), Some(body));
         let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
         let modules = blaze_scope::blocks::block_modules(krate, body, &nested, alloc);
         let outer = modules.first().copied().flatten().unwrap_or_else(|| panic!("the constant's block is written: {modules:?}"));
@@ -533,7 +710,7 @@ mod tests {
             starts: &[0],
             calls: &const_calls,
         };
-        let head_mod = const_blocks.hand.as_ref().head_module.expect("top-level const call must have a head module");
+        let head_mod = crate::must_some(const_blocks.hand.as_ref().head_module, "top-level const call must have a head module");
         let call_key = key_of(krate, head_mod, "MacroCall", "", 0);
         assert_eq!(
             const_blocks.expansion_module(const_expansions, nth(const_text, "__d :: unit ! ( )", 0)),

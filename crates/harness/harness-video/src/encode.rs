@@ -12,11 +12,11 @@
 //! its status; the file's path is said by the caller, who chose it. Left on std, each for a piece bstd lacks (listed in
 //! the lane's report): the channel from the encoder's own threads (`std::sync::mpsc`: bstd's `Chan::send` takes a `Cx`,
 //! which a VideoToolbox callback thread has none of, and carries only `Flat` values, which a retained CMSampleBuffer is
-//! not) and the bounded waits on it (`recv_timeout`), the callback's boxed `Sender`, the pending samples' `VecDeque` and
+//! not) and the bounded waits on it (`recv_timeout`), each callback's `Sender`, the pending samples' `VecDeque` and
 //! the soundtrack's `Vec` (harness-native-blaze's `soundtrack` gives a std `Vec`; the encoder takes no allocator yet: the
 //! next step is `EncoderOpts { alloc, .. }` from `main`'s heap). The writer's stall is timed and waited out on `main`'s
-//! `Clock` grant; the old file is removed by `main` through its `Fs` grant before the writer is made.
-use core::ffi::c_void;
+//! `Clock` grant. The caller publishes the staged file through its `Fs` grant after the writer finishes.
+use core::num::TryFromIntError;
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -51,7 +51,8 @@ use objc2_core_video::{
     kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020,
     kCVMetalTextureUsage, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
     kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-    kCVReturnSuccess,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetPixelFormatType, kCVReturnSuccess,
 };
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
 use objc2_metal::{MTLPixelFormat, MTLTextureUsage};
@@ -81,7 +82,7 @@ const AUDIO_CHUNK: usize = 4096;
 const AUDIO_LEAD: f64 = 1.0;
 /// Frames handed to the encoder and not yet back: past this, the caller waits for one (each holds a pool buffer, 100 MB
 /// at 8K).
-const IN_FLIGHT: u32 = 32;
+const IN_FLIGHT: u16 = 32;
 /// The longest any one wait (the encoder, the writer's readiness, the finish) may take before it is an error.
 const WAIT: Duration = Duration::from_secs(120);
 
@@ -129,9 +130,18 @@ pub enum Property {
     HdrMetadataInsertion,
 }
 
-/// What the encoder could not do. Each names the framework call or the missing piece and, where one came back, the
-/// status or AVFoundation's error.
+/// Rejected inputs, missing resources and failures returned by the frameworks.
 pub enum EncodeError {
+    InvalidDimensions { w: u32, h: u32 },
+    InvalidFrameRate { fps: f32 },
+    InvalidAudioRate { rate: u32 },
+    EmptyAudioChunk { at: usize },
+    FrameOrder { frame: u32, last: u32 },
+    FrameLimit { frame: u32, sent: u32 },
+    TargetSize { frame: u32, actual: (usize, usize), expected: (usize, usize) },
+    InvalidPixelBuffer { format: u32, planes: usize },
+    IntegerRange { field: &'static str, why: TryFromIntError },
+    InvalidPlane { plane: usize, w: usize, h: usize, stride: usize, expected: (usize, usize) },
     /// A frame the encoder's callback said nothing usable of.
     Lost(Lost),
     /// A call returned a status other than 0.
@@ -149,6 +159,7 @@ pub enum EncodeError {
     EncoderSilent { frame: u32, in_flight: u32 },
     ChannelClosed,
     NoFormatHint,
+    InvalidTimestamp,
     NoVideoType,
     NoAudioType,
     NoAudioKey { name: &'static str },
@@ -162,8 +173,8 @@ pub enum EncodeError {
     VideoAppend(Option<Retained<NSError>>),
     AudioAppend { at_s: f64, why: Option<Retained<NSError>> },
     WriterStalled { pending: usize, audio_left: bool, why: Option<Retained<NSError>> },
-    CountMismatch { sent: u32, received: u32 },
-    FinishTimeout,
+    CountMismatch { sent: u32, received: u64 },
+    FinishWait(RecvTimeoutError),
     FinishFailed { status: isize, why: Option<Retained<NSError>> },
     NoAudioFormat,
     NoBlockBuffer,
@@ -223,6 +234,35 @@ impl Show for EncodeError {
         out.str("encode: ");
         let wait = WAIT.as_secs();
         match self {
+            EncodeError::InvalidDimensions { w, h } => {
+                out.str("invalid frame size ").int(*w).byte(b'x').int(*h).str(" (expected positive even i32 dimensions)");
+            }
+            EncodeError::InvalidFrameRate { fps } => {
+                out.str("invalid frame rate ").float(*fps).str(" fps (rounded fps × 1000 must fit a positive i32)");
+            }
+            EncodeError::InvalidAudioRate { rate } => {
+                out.str("invalid audio sample rate ").int(*rate).str(" Hz (expected a positive i32)");
+            }
+            EncodeError::EmptyAudioChunk { at } => _ = out.str("empty audio chunk at sample ").int(*at),
+            EncodeError::FrameOrder { frame, last } => {
+                out.str("invalid frame index ").int(*frame).str(" (must exceed ").int(*last).byte(b')');
+            }
+            EncodeError::FrameLimit { frame, sent } => {
+                out.str("cannot submit frame ").int(*frame).str(" after reaching the frame limit of ").int(*sent);
+            }
+            EncodeError::TargetSize { frame, actual, expected } => {
+                out.str("frame ").int(*frame).str(" has target size ").int(actual.0).byte(b'x').int(actual.1);
+                out.str(", expected ").int(expected.0).byte(b'x').int(expected.1);
+            }
+            EncodeError::IntegerRange { field, why } => _ = out.str(field).str(": ").put_display(why),
+            EncodeError::InvalidPixelBuffer { format, planes } => {
+                out.str("invalid pixel buffer format ").int(*format).str(" with ").int(*planes).str(" planes (expected two-plane x420)");
+            }
+            EncodeError::InvalidPlane { plane, w, h, stride, expected } => {
+                out.str("invalid x420 plane ").int(*plane).str(" layout ").int(*w).byte(b'x').int(*h);
+                out.str(" with byte stride ").int(*stride).str(" (expected ").int(expected.0).byte(b'x').int(expected.1);
+                out.str(" with whole texels and sufficient row storage)");
+            }
             EncodeError::Lost(Lost::Failed { frame, status }) => {
                 out.str("VideoToolbox failed frame ").int(*frame).str(" (OSStatus ").int(*status).byte(b')');
             }
@@ -255,6 +295,7 @@ impl Show for EncodeError {
             }
             EncodeError::ChannelClosed => _ = out.str("the encoder's channel closed"),
             EncodeError::NoFormatHint => _ = out.str("the first compressed frame has no format description"),
+            EncodeError::InvalidTimestamp => _ = out.str("compressed frame has no finite nonnegative presentation time"),
             EncodeError::NoVideoType => _ = out.str("AVFoundation has no AVMediaTypeVideo"),
             EncodeError::NoAudioType => _ = out.str("AVFoundation has no AVMediaTypeAudio"),
             EncodeError::NoAudioKey { name } => _ = out.str("AVFAudio has no ").str(name),
@@ -278,7 +319,8 @@ impl Show for EncodeError {
             EncodeError::CountMismatch { sent, received } => {
                 out.str("sent ").int(*sent).str(" frames, the encoder gave back ").int(*received);
             }
-            EncodeError::FinishTimeout => _ = out.str("AVAssetWriter did not finish within ").int(wait).str(" s"),
+            EncodeError::FinishWait(RecvTimeoutError::Timeout) => _ = out.str("AVAssetWriter did not finish within ").int(wait).str(" s"),
+            EncodeError::FinishWait(RecvTimeoutError::Disconnected) => _ = out.str("AVAssetWriter completion channel disconnected"),
             EncodeError::FinishFailed { status, why } => {
                 out.str("finishing failed (status ").int(*status).str("): ").show(&Words(why));
             }
@@ -292,47 +334,53 @@ impl Show for EncodeError {
 /// A compressed sample buffer, moved from the encoder's thread to the writer's.
 struct Sample(CFRetained<CMSampleBuffer>);
 
-// SAFETY: a CMSampleBuffer is a CoreFoundation object (atomic retain and release); VideoToolbox hands it over finished and
-// never touches it again, and after the send only the receiving thread uses it.
+// SAFETY: only completed VT output is wrapped. Retain/release are thread-safe, and the
+// callback transfers its retained sample once without sharing mutable sample state.
 unsafe impl Send for Sample {}
 
-/// The encoder's callback: `refcon` is the session's boxed `Sender<Encoded>`, `frame` the frame number given to
-/// `encode_frame`.
-unsafe extern "C-unwind" fn encoded(
-    refcon: *mut c_void,
-    frame: *mut c_void,
-    status: i32,
-    flags: VTEncodeInfoFlags,
-    sample: *mut CMSampleBuffer,
-) {
-    // SAFETY: `refcon` is the Box<Sender<Encoded>> the Encoder owns, freed only after the session is invalidated (Drop),
-    // after which VideoToolbox makes no more calls; Sender is Sync, so the encoder's threads may share it.
-    let tx = unsafe { &*refcon.cast::<Sender<Encoded>>() };
-    let i = frame as usize;
-    let msg = if status != 0 {
-        Err(Lost::Failed { frame: i, status })
-    } else if flags.contains(VTEncodeInfoFlags::FrameDropped) {
-        Err(Lost::Dropped { frame: i })
-    } else {
-        match NonNull::new(sample) {
-            // SAFETY: a live sample buffer VideoToolbox lends for this call; retaining it keeps it past the call.
-            Some(s) => Ok(Sample(unsafe { CFRetained::retain(s) })),
-            None => Err(Lost::NoSampleBuffer { frame: i }),
+// The workspace enables block2 for AVFoundation only. Match VideoToolbox's
+// VTCompressionSession.h block entry point so each in-flight frame owns its sender.
+// SAFETY: C ABI, CoreMedia's by-value CMTime and the SDK's nullable properties/flags
+// and non-null escaping block. The linked objc2-video-toolbox crate supplies the framework.
+unsafe extern "C-unwind" {
+    fn VTCompressionSessionEncodeFrameWithOutputHandler(
+        session: &VTCompressionSession,
+        image: &CVPixelBuffer,
+        pts: CMTime,
+        duration: CMTime,
+        properties: Option<&CFDictionary>,
+        flags: *mut VTEncodeInfoFlags,
+        handler: *mut block2::Block<dyn Fn(i32, VTEncodeInfoFlags, *mut CMSampleBuffer)>,
+    ) -> i32;
+}
+
+fn callback(body: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        // Release the payload, containing a second panic before it reaches the block trampoline.
+        if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+            let _secondary = core::mem::ManuallyDrop::new(second);
         }
-    };
-    // The receiver is gone only once the Encoder is dropped, when nothing is left to tell.
-    let _ = tx.send(msg);
+    }
+}
+
+struct Session(CFRetained<VTCompressionSession>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: this unique owner invalidates once before releasing its +1, even on setup failure.
+        unsafe { self.0.invalidate() };
+    }
 }
 
 /// A frame's target: a pixel buffer from the encoder's pool and its two planes mapped into Metal.
 pub struct Target {
-    buf: CFRetained<CVPixelBuffer>,
     /// The `R16Unorm` luma plane, `w x h`.
     pub luma: Tex,
     /// The `RG16Unorm` CbCr plane, `w/2 x h/2`.
     pub chroma: Tex,
     /// While these live, CoreVideo keeps the planes' textures bound to `buf`'s IOSurface.
     _cv: [CFRetained<CVMetalTexture>; 2],
+    buf: CFRetained<CVPixelBuffer>,
 }
 
 /// The soundtrack: interleaved stereo frames at `rate` Hz, fed as LPCM and encoded to ALAC by the writer.
@@ -346,11 +394,11 @@ struct Audio {
 }
 
 pub struct Encoder {
-    session: CFRetained<VTCompressionSession>,
+    session: Session,
     pool: CFRetained<CVPixelBufferPool>,
     cache: CFRetained<CVMetalTextureCache>,
-    /// The callback's refcon: freed after the session is invalidated (Drop).
-    tx: *mut Sender<Encoded>,
+    tx: Sender<Encoded>,
+    last_frame: Option<u32>,
     rx: Receiver<Encoded>,
     writer: Retained<AVAssetWriter>,
     /// Made on the first compressed sample: its format description is the passthrough input's format hint.
@@ -361,14 +409,12 @@ pub struct Encoder {
     w: usize,
     h: usize,
     /// A frame is `tick` units of a `timescale`-a-second clock.
-    tick: i64,
+    tick: i32,
     timescale: i32,
     sent: u32,
     received: u32,
     /// Where the video appended so far ends, seconds.
     video_end: f64,
-    /// Every frame is sent and the encoder completed them all.
-    done: bool,
     /// `main`'s clock: the writer's stalls are timed and waited out on it.
     clock: Clock,
 }
@@ -377,29 +423,40 @@ fn status(call: Call, r: i32) -> Result<(), EncodeError> {
     if r == 0 { Ok(()) } else { Err(EncodeError::Status { call, status: r }) }
 }
 
-/// A CoreFoundation string constant as the NSString it is.
-fn bridged(s: &CFString) -> &NSString {
-    // SAFETY: CFStringRef and NSString* are toll-free bridged: the same object, usable as either.
-    unsafe { &*core::ptr::from_ref(s).cast::<NSString>() }
-}
-
 /// The mastering display colour volume (SMPTE ST 2086) as VideoToolbox takes it: 24 bytes, big-endian, the primaries in
 /// G, B, R order then the white point, in 0.00002 units, then the max and min luminance in 0.0001 nits. P3-D65 at 1000
 /// nits, 0.0001 nits black.
 fn mastering_display() -> [u8; 24] {
     let xy: [u16; 8] = [13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450];
     let mut out = [0u8; 24];
-    for (i, v) in xy.iter().enumerate() {
-        out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+    let peak = u32::try_from(crate::rounded_count(f64::from(PEAK_NITS) * 10_000.0)).unwrap_or(u32::MAX);
+    let bytes = xy.into_iter().flat_map(u16::to_be_bytes).chain(peak.to_be_bytes()).chain(1u32.to_be_bytes());
+    for (slot, byte) in out.iter_mut().zip(bytes) {
+        *slot = byte;
     }
-    out[16..20].copy_from_slice(&((PEAK_NITS * 10_000.0) as u32).to_be_bytes());
-    out[20..24].copy_from_slice(&1u32.to_be_bytes());
     out
+}
+
+/// Whether `(w, h)` is a valid 4:2:0 HEVC frame size within edge and pixel caps.
+pub(crate) fn valid_dimensions(w: u32, h: u32) -> bool {
+    usize::try_from(w)
+        .ok()
+        .zip(usize::try_from(h).ok())
+        .is_some_and(|(wu, hu)| crate::hdr::valid_dimensions(wu, hu))
+}
+
+/// The integer CoreMedia timescale (`round(fps * 1000)`) for a finite positive frame rate.
+pub(crate) fn frame_timescale(fps: f32) -> Option<i32> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    let scale = i32::try_from(crate::rounded_count(f64::from(fps) * 1000.0)).ok()?;
+    (scale > 0).then_some(scale)
 }
 
 impl Encoder {
     /// A hardware HEVC Main 10 session for `w x h` frames at `fps`, writing the host path `path` (nothing may be there:
-    /// the caller removes an old file), with `sound` (interleaved stereo at its rate) as the ALAC track, or no audio
+    /// the caller supplies a fresh staging directory), with `sound` (interleaved stereo at its rate) as the ALAC track, or no audio
     /// track. `clock` times and waits out the writer's stalls.
     pub fn new(
         dev: &Dev,
@@ -409,6 +466,16 @@ impl Encoder {
         sound: Option<(u32, Vec<[f32; 2]>)>,
         clock: Clock,
     ) -> Result<Self, EncodeError> {
+        if !valid_dimensions(w, h) {
+            return Err(EncodeError::InvalidDimensions { w, h });
+        }
+        let scale = frame_timescale(fps).ok_or(EncodeError::InvalidFrameRate { fps })?;
+        let width = i32::try_from(w).map_err(|why| EncodeError::IntegerRange { field: "encoder width", why })?;
+        let height = i32::try_from(h).map_err(|why| EncodeError::IntegerRange { field: "encoder height", why })?;
+        let audio = match sound {
+            None => None,
+            Some((rate, frames)) => Some(Audio { rate, frames, at: 0, format: lpcm(rate)?, input: None }),
+        };
         // SAFETY: CoreVideo and VideoToolbox string constants, alive for the process.
         let session = unsafe {
             let spec = CFDictionary::<CFString, CFType>::from_slices(
@@ -416,9 +483,9 @@ impl Encoder {
                 &[CFBoolean::new(true)],
             );
             let (fmt, cw, ch) = (
-                CFNumber::new_i32(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange as i32),
-                CFNumber::new_i32(w as i32),
-                CFNumber::new_i32(h as i32),
+                CFNumber::new_i32(i32::from_ne_bytes(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange.to_ne_bytes())),
+                CFNumber::new_i32(width),
+                CFNumber::new_i32(height),
             );
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
@@ -434,104 +501,72 @@ impl Encoder {
             (spec, attrs)
         };
         let (tx, rx) = std::sync::mpsc::channel::<Encoded>();
-        let tx = Box::into_raw(Box::new(tx));
         let mut out: *mut VTCompressionSession = core::ptr::null_mut();
-        // SAFETY: the dictionaries hold the key types VideoToolbox documents (CFBoolean, CFNumber, CFDictionary); the
-        // callback matches VTCompressionOutputCallback and `tx` stays valid until the session is invalidated (Drop); `out`
-        // is a valid place for the session, returned +1 (Create rule).
+        // SAFETY: the dictionaries hold the key types VideoToolbox documents (CFBoolean, CFNumber, CFDictionary).
+        // No session callback or context is installed because encode uses per-frame blocks. The dimensions fit
+        // signed 32-bit fields and the out pointer receives a nullable Create result.
         let r = unsafe {
             VTCompressionSession::create(
                 None,
-                w as i32,
-                h as i32,
+                width,
+                height,
                 kCMVideoCodecType_HEVC,
                 Some(session.0.as_opaque()),
                 Some(session.1.as_opaque()),
                 None,
-                Some(encoded),
-                tx.cast(),
+                None,
+                core::ptr::null_mut(),
                 NonNull::from(&mut out),
             )
         };
-        let Some(s) = NonNull::new(out).filter(|_| r == 0) else {
-            // SAFETY: no session was made, so nothing holds `tx`.
-            drop(unsafe { Box::from_raw(tx) });
-            return Err(EncodeError::NoHardwareEncoder { w, h, status: r });
-        };
-        // SAFETY: the +1 reference VTCompressionSessionCreate made.
-        let session = unsafe { CFRetained::from_raw(s) };
-        // From here the session owns the callback's `tx`: a failure below drops the Encoder (Drop invalidates, then frees).
+        let session = NonNull::new(out).map(|s| {
+            // SAFETY: adopt VTCompressionSessionCreate's non-null +1 for invalidation and release.
+            Session(unsafe { CFRetained::from_raw(s) })
+        });
+        let session = session.filter(|_| r == 0).ok_or(EncodeError::NoHardwareEncoder { w, h, status: r })?;
         let mut cache_out: *mut CVMetalTextureCache = core::ptr::null_mut();
         // SAFETY: a live device, no attributes, and a valid place for the result (+1, Create rule).
         let r = unsafe { CVMetalTextureCache::create(None, None, dev, None, NonNull::from(&mut cache_out)) };
-        let cache = match NonNull::new(cache_out).filter(|_| r == kCVReturnSuccess) {
-            // SAFETY: the +1 reference CVMetalTextureCacheCreate made.
-            Some(c) => unsafe { CFRetained::from_raw(c) },
-            None => {
-                // SAFETY: the session is live; after Invalidate it makes no more callbacks, so `tx` can go.
-                unsafe {
-                    session.invalidate();
-                    drop(Box::from_raw(tx));
-                }
-                return Err(EncodeError::NoTextureCache { cv: r });
-            }
+        let cache = NonNull::new(cache_out).map(|c| {
+            // SAFETY: adopt CVMetalTextureCacheCreate's non-null +1 before handling status.
+            unsafe { CFRetained::from_raw(c) }
+        });
+        let cache = cache.filter(|_| r == kCVReturnSuccess).ok_or(EncodeError::NoTextureCache { cv: r })?;
+        Self::configure(&session.0, fps)?;
+        // SAFETY: the session is live and configured.
+        status(Call::PrepareToEncode, unsafe { session.0.prepare_to_encode_frames() })?;
+        // SAFETY: the session is live; the pool it gives is retained (Get rule, the binding retains).
+        let pool = unsafe { session.0.pixel_buffer_pool() }.ok_or(EncodeError::NoPool)?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        // SAFETY: AVFoundation's constant for the mp4 file type (present on every macOS it supports), and its
+        // documented constructor with a file URL.
+        let writer = unsafe {
+            let mp4 = AVFileTypeMPEG4.ok_or(EncodeError::NoMp4Type)?;
+            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, mp4).map_err(EncodeError::Writer)?;
+            // The moov atom first (ffmpeg's +faststart): playable while it downloads.
+            writer.setShouldOptimizeForNetworkUse(true);
+            writer
         };
-        let setup = || -> Result<(CFRetained<CVPixelBufferPool>, Retained<AVAssetWriter>, Option<Audio>), EncodeError> {
-            Self::configure(&session, fps)?;
-            // SAFETY: the session is live and configured.
-            status(Call::PrepareToEncode, unsafe { session.prepare_to_encode_frames() })?;
-            // SAFETY: the session is live; the pool it gives is retained (Get rule, the binding retains).
-            let pool = unsafe { session.pixel_buffer_pool() }.ok_or(EncodeError::NoPool)?;
-            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-            // SAFETY: AVFoundation's constant for the mp4 file type (present on every macOS it supports), and its
-            // documented constructor with a file URL.
-            let writer = unsafe {
-                let mp4 = AVFileTypeMPEG4.ok_or(EncodeError::NoMp4Type)?;
-                let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, mp4).map_err(EncodeError::Writer)?;
-                // The moov atom first (ffmpeg's +faststart): playable while it downloads.
-                writer.setShouldOptimizeForNetworkUse(true);
-                writer
-            };
-            let audio = match sound {
-                None => None,
-                Some((rate, frames)) => Some(Audio { rate, frames, at: 0, format: lpcm(rate)?, input: None }),
-            };
-            Ok((pool, writer, audio))
-        };
-        match setup() {
-            Ok((pool, writer, audio)) => {
-                let tick = 1000;
-                let timescale = (f64::from(fps) * 1000.0).round() as i32;
-                Ok(Self {
-                    session,
-                    pool,
-                    cache,
-                    tx,
-                    rx,
-                    writer,
-                    video: None,
-                    audio,
-                    pending: VecDeque::new(),
-                    w: w as usize,
-                    h: h as usize,
-                    tick,
-                    timescale,
-                    sent: 0,
-                    received: 0,
-                    video_end: 0.0,
-                    done: false,
-                    clock,
-                })
-            }
-            Err(e) => {
-                // SAFETY: as above: invalidate, then free the callback's `tx`.
-                unsafe {
-                    session.invalidate();
-                    drop(Box::from_raw(tx));
-                }
-                Err(e)
-            }
-        }
+        Ok(Self {
+            session,
+            pool,
+            cache,
+            tx,
+            rx,
+            writer,
+            video: None,
+            audio,
+            pending: VecDeque::new(),
+            w: usize::try_from(w).map_err(|why| EncodeError::IntegerRange { field: "texture width", why })?,
+            h: usize::try_from(h).map_err(|why| EncodeError::IntegerRange { field: "texture height", why })?,
+            tick: 1000,
+            timescale: scale,
+            last_frame: None,
+            sent: 0,
+            received: 0,
+            video_end: 0.0,
+            clock,
+        })
     }
 
     /// Every property, each checked: one VideoToolbox refuses is an error naming it.
@@ -541,7 +576,8 @@ impl Encoder {
             let r = unsafe { VTSessionSetProperty(s, key, Some(value)) };
             status(Call::Set(property), r)
         };
-        let gop = (fps / 2.0).round().max(1.0) as i32;
+        let gop = i32::try_from(crate::rounded_count(f64::from(fps) / 2.0).max(1))
+            .map_err(|why| EncodeError::IntegerRange { field: "key frame interval", why })?;
         let mastering = CFData::from_bytes(&mastering_display());
         // SAFETY: VideoToolbox and CoreVideo string constants, alive for the process.
         unsafe {
@@ -582,11 +618,12 @@ impl Encoder {
         let mut out: *mut CVPixelBuffer = core::ptr::null_mut();
         // SAFETY: a live pool and a valid place for the buffer (+1, Create rule).
         let r = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut out)) };
-        let Some(buf) = NonNull::new(out).filter(|_| r == kCVReturnSuccess) else {
-            return Err(EncodeError::NoPixelBuffer { frame: self.sent, cv: r });
-        };
-        // SAFETY: the +1 reference CVPixelBufferPoolCreatePixelBuffer made.
-        let buf = unsafe { CFRetained::from_raw(buf) };
+        let buf = NonNull::new(out).map(|p| {
+            // SAFETY: adopt CVPixelBufferPoolCreatePixelBuffer's non-null +1 before handling status.
+            unsafe { CFRetained::from_raw(p) }
+        });
+        let buf = buf.filter(|_| r == kCVReturnSuccess)
+            .ok_or(EncodeError::NoPixelBuffer { frame: self.sent, cv: r })?;
         // SAFETY: CoreVideo's documented attachment keys with their documented CFString values, on a live buffer.
         unsafe {
             for (key, value) in [
@@ -599,14 +636,31 @@ impl Encoder {
                 buf.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
             }
         }
-        let usage = CFNumber::new_i64((MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits() as i64);
+        let flags = (MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits();
+        let usage = i64::try_from(flags).map_err(|why| EncodeError::IntegerRange { field: "Metal texture usage", why })?;
+        let usage = CFNumber::new_i64(usage);
         // SAFETY: a CoreVideo string constant, alive for the process.
         let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCVMetalTextureUsage }], &[&usage]);
         let (w, h) = (self.w, self.h);
+        let format = CVPixelBufferGetPixelFormatType(&buf);
+        let planes = CVPixelBufferGetPlaneCount(&buf);
+        if format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || planes != 2 {
+            return Err(EncodeError::InvalidPixelBuffer { format, planes });
+        }
         let map = |plane: usize, format: MTLPixelFormat, pw: usize, ph: usize| -> Result<(CFRetained<CVMetalTexture>, Tex), EncodeError> {
             let mut out: *mut CVMetalTexture = core::ptr::null_mut();
-            // SAFETY: a live cache and a live IOSurface-backed, Metal-compatible x420 buffer (the pool's attributes ask
-            // for one) whose plane `plane` is `pw x ph` of the format given (16-bit luma, 2x16-bit CbCr at half size); the
+            // GPU-only access needs no CPU base-address lock. Check the actual pool layout
+            // before requesting a view, including the byte extent of the padded rows.
+            let w = CVPixelBufferGetWidthOfPlane(&buf, plane);
+            let h = CVPixelBufferGetHeightOfPlane(&buf, plane);
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(&buf, plane);
+            let texel = if plane == 0 { 2 } else { 4 };
+            if (w, h) != (pw, ph) || stride % texel != 0 || stride / texel < pw
+                || stride.checked_mul(ph).map_or(true, |n| isize::try_from(n).is_err())
+            {
+                return Err(EncodeError::InvalidPlane { plane, w, h, stride, expected: (pw, ph) });
+            }
+            // SAFETY: a live cache and checked x420 plane (16-bit luma or 2x16-bit CbCr); the
             // attributes hold kCVMetalTextureUsage as a CFNumber; `out` is a valid place for the +1 result.
             let r = unsafe {
                 CVMetalTextureCache::create_texture_from_image(
@@ -621,11 +675,12 @@ impl Encoder {
                     NonNull::from(&mut out),
                 )
             };
-            let Some(cv) = NonNull::new(out).filter(|_| r == kCVReturnSuccess) else {
-                return Err(EncodeError::MapPlane { plane, w: pw, h: ph, format, cv: r });
-            };
-            // SAFETY: the +1 reference CVMetalTextureCacheCreateTextureFromImage made.
-            let cv = unsafe { CFRetained::from_raw(cv) };
+            let cv = NonNull::new(out).map(|p| {
+                // SAFETY: adopt CVMetalTextureCacheCreateTextureFromImage's non-null +1 before handling status.
+                unsafe { CFRetained::from_raw(p) }
+            });
+            let cv = cv.filter(|_| r == kCVReturnSuccess)
+                .ok_or(EncodeError::MapPlane { plane, w: pw, h: ph, format, cv: r })?;
             let tex = CVMetalTextureGetTexture(&cv).ok_or(EncodeError::NoPlaneTexture { plane })?;
             Ok((cv, tex))
         };
@@ -639,15 +694,54 @@ impl Encoder {
         let Target { buf, luma, chroma, _cv } = target;
         // The Metal views go first: only the pixel buffer travels on.
         drop((luma, chroma, _cv));
-        // SAFETY: CMTimeMake with a positive timescale.
-        let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * self.tick, self.timescale), CMTime::new(self.tick, self.timescale)) };
-        // SAFETY: a live session and a pixel buffer from its own pool; the frame refcon is a number the callback only
-        // reads back, and the info-flags out pointer may be null.
-        let r = unsafe { self.session.encode_frame(&buf, pts, dur, None, i as usize as *mut c_void, core::ptr::null_mut()) };
+        if let Some(last) = self.last_frame.filter(|&last| i <= last) {
+            return Err(EncodeError::FrameOrder { frame: i, last });
+        }
+        if self.sent == u32::MAX {
+            return Err(EncodeError::FrameLimit { frame: i, sent: self.sent });
+        }
+        let actual = (objc2_core_video::CVPixelBufferGetWidth(&buf), objc2_core_video::CVPixelBufferGetHeight(&buf));
+        let expected = (self.w, self.h);
+        if actual != expected {
+            return Err(EncodeError::TargetSize { frame: i, actual, expected });
+        }
+        let tick = i64::from(self.tick);
+        // SAFETY: new checks the positive timescale and fixes tick at 1000, so even
+        // the last u32 frame timestamp fits i64.
+        let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * tick, self.timescale), CMTime::new(tick, self.timescale)) };
+        let tx = self.tx.clone();
+        let frame = usize::try_from(i).map_err(|why| EncodeError::IntegerRange { field: "frame index", why })?;
+        let handler = RcBlock::new(move |status: i32, flags: VTEncodeInfoFlags, sample: *mut CMSampleBuffer| {
+            callback(|| {
+                let msg = if status != 0 {
+                    Err(Lost::Failed { frame, status })
+                } else if flags.contains(VTEncodeInfoFlags::FrameDropped) {
+                    Err(Lost::Dropped { frame })
+                } else {
+                    match NonNull::new(sample) {
+                        // SAFETY: VT lends the completed non-null sample for this invocation.
+                        // Retain before sending so the writer owns an independent +1.
+                        Some(s) => Ok(Sample(unsafe { CFRetained::retain(s) })),
+                        None => Err(Lost::NoSampleBuffer { frame }),
+                    }
+                };
+                // If teardown closed the receiver the unsent sample drops here.
+                let _ = tx.send(msg);
+            });
+        });
+        // SAFETY: callback-free session, matching retained x420 buffer, positive duration
+        // and increasing PTS. VT copies the escaping block for asynchronous work. Its
+        // Sender and frame number are owned, with no pointers into the Encoder.
+        let r = unsafe {
+            VTCompressionSessionEncodeFrameWithOutputHandler(
+                &self.session.0, &buf, pts, dur, None, core::ptr::null_mut(), RcBlock::as_ptr(&handler),
+            )
+        };
         status(Call::EncodeFrame { frame: i }, r)?;
+        self.last_frame = Some(i);
         self.sent += 1;
         // A bound on the pool buffers held: wait for the encoder once too many frames are in it.
-        while self.sent - self.received > IN_FLIGHT {
+        while self.sent - self.received > u32::from(IN_FLIGHT) {
             match self.rx.recv_timeout(WAIT) {
                 Ok(m) => self.take(m)?,
                 Err(RecvTimeoutError::Timeout) => {
@@ -660,7 +754,13 @@ impl Encoder {
     }
 
     fn take(&mut self, m: Encoded) -> Result<(), EncodeError> {
-        self.pending.push_back(m.map_err(EncodeError::Lost)?);
+        let sample = m.map_err(EncodeError::Lost)?;
+        // Keep received <= sent even if VT delivers an extra callback. Both
+        // the increment here and the in-flight subtraction rely on this bound.
+        if self.received >= self.sent {
+            return Err(EncodeError::CountMismatch { sent: self.sent, received: u64::from(self.received) + 1 });
+        }
+        self.pending.push_back(sample);
         self.received += 1;
         Ok(())
     }
@@ -691,13 +791,13 @@ impl Encoder {
                     key(AVNumberOfChannelsKey, "AVNumberOfChannelsKey")?,
                     key(AVEncoderBitDepthHintKey, "AVEncoderBitDepthHintKey")?,
                 ];
-                let values = [
+                let [codec, rate, channels, bits] = [
                     NSNumber::numberWithUnsignedInt(kAudioFormatAppleLossless),
                     NSNumber::numberWithDouble(f64::from(a.rate)),
                     NSNumber::numberWithInt(2),
                     NSNumber::numberWithInt(AUDIO_BITS),
                 ];
-                let values: [&AnyObject; 4] = [&values[0], &values[1], &values[2], &values[3]];
+                let values: [&AnyObject; 4] = [&codec, &rate, &channels, &bits];
                 let settings = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &values);
                 if !self.writer.canApplyOutputSettings_forMediaType(Some(&settings), audio_type) {
                     return Err(EncodeError::AlacRefused { rate: a.rate });
@@ -719,60 +819,88 @@ impl Encoder {
     }
 
     /// Append what can be: compressed frames as they come, audio up to [`AUDIO_LEAD`] past them (all of it once the
-    /// video is done). With `wait`, until everything is appended, each stall bounded by [`WAIT`].
-    fn pump(&mut self, cx: &Cx, wait: bool) -> Result<(), EncodeError> {
+    /// video is done). Apply backpressure at [`IN_FLIGHT`] queued samples even before the final drain. Otherwise
+    /// a stalled writer can retain the entire movie while the encoder keeps returning frames.
+    fn pump(&mut self, cx: &Cx, final_drain: bool) -> Result<(), EncodeError> {
+        while let Ok(m) = self.rx.try_recv() {
+            self.take(m)?;
+        }
+        if self.video.is_none() {
+            if self.pending.is_empty() {
+                return if final_drain { Err(EncodeError::NoFrames) } else { Ok(()) };
+            }
+            self.start()?;
+        }
         let mut stalled = self.clock.now();
         loop {
-            while let Ok(m) = self.rx.try_recv() {
-                self.take(m)?;
-            }
-            if self.video.is_none() {
-                if self.pending.is_empty() {
-                    if !wait {
-                        return Ok(());
-                    }
-                    return Err(EncodeError::NoFrames);
-                }
-                self.start()?;
-            }
             let mut moved = false;
-            let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
-            // SAFETY: AVAssetWriterInput's readiness getter and append, with live sample buffers in decode order; the
-            // writer is writing (started above).
-            while !self.pending.is_empty() && unsafe { video.isReadyForMoreMediaData() } {
+            while !self.pending.is_empty() {
+                let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
+                // SAFETY: the input belongs to the writer started above.
+                if !unsafe { video.isReadyForMoreMediaData() } {
+                    break;
+                }
                 let Some(s) = self.pending.pop_front() else { break };
-                // SAFETY: a live sample buffer.
+                // SAFETY: a live sample buffer in decode order.
                 let pts = unsafe { s.0.presentation_time_stamp() };
+                // SAFETY: CMTimeGetSeconds accepts the by-value CMSampleBuffer timestamp,
+                // returning NaN or infinity for nonnumeric times. Reject those before append.
+                let seconds = unsafe { pts.seconds() };
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(EncodeError::InvalidTimestamp);
+                }
+                // SAFETY: the input is ready and the sample is retained through the append.
                 if !unsafe { video.appendSampleBuffer(&s.0) } {
                     // SAFETY: AVAssetWriter's error getter.
                     return Err(EncodeError::VideoAppend(unsafe { self.writer.error() }));
                 }
-                // SAFETY: CMTimeGetSeconds of a valid time.
-                let end = unsafe { pts.seconds() } + self.tick as f64 / f64::from(self.timescale);
+                let end = seconds + f64::from(self.tick) / f64::from(self.timescale);
                 self.video_end = self.video_end.max(end);
                 moved = true;
             }
-            let video_done = self.done && self.pending.is_empty();
-            let mut audio_left = false;
+            // Finish each input independently. AVAssetWriter can withhold readiness
+            // on one track while waiting for the other track's next sample.
+            let video_done = final_drain && self.pending.is_empty();
+            if video_done {
+                if let Some(video) = self.video.take() {
+                    // SAFETY: the writer started, all callbacks returned and every sample was appended.
+                    unsafe { video.markAsFinished() };
+                    moved = true;
+                }
+            }
             if let Some(a) = &mut self.audio {
                 let input = a.input.as_ref().ok_or(EncodeError::NoAudioInput)?;
                 let limit = if video_done { f64::INFINITY } else { self.video_end + AUDIO_LEAD };
-                // SAFETY: AVAssetWriterInput's readiness getter.
-                while a.at < a.frames.len() && (a.at as f64 / f64::from(a.rate)) < limit && unsafe { input.isReadyForMoreMediaData() } {
-                    let end = (a.at + AUDIO_CHUNK).min(a.frames.len());
-                    let s = chunk(&a.format, a.rate, a.at, &a.frames[a.at..end])?;
+                while a.at < a.frames.len() {
+                    let at = i64::try_from(a.at).map_err(|why| EncodeError::IntegerRange { field: "audio offset", why })?;
+                    let rate = i32::try_from(a.rate).map_err(|why| EncodeError::IntegerRange { field: "audio rate", why })?;
+                    // SAFETY: lpcm verified a positive rate and the offset fits CMTimeValue.
+                    let pts = unsafe { CMTime::new(at, rate) };
+                    // SAFETY: a numeric CMTime and a live writer input.
+                    let at_s = unsafe { pts.seconds() };
+                    if at_s >= limit || !unsafe { input.isReadyForMoreMediaData() } {
+                        break;
+                    }
+                    let end = a.at.saturating_add(AUDIO_CHUNK).min(a.frames.len());
+                    let frames = a.frames.get(a.at..end).ok_or(EncodeError::EmptyAudioChunk { at: a.at })?;
+                    let s = chunk(&a.format, pts, a.at, frames)?;
                     // SAFETY: a live LPCM sample buffer in the format the input's settings encode from.
                     if !unsafe { input.appendSampleBuffer(&s) } {
-                        let at_s = a.at as f64 / f64::from(a.rate);
                         // SAFETY: AVAssetWriter's error getter.
                         return Err(EncodeError::AudioAppend { at_s, why: unsafe { self.writer.error() } });
                     }
                     a.at = end;
                     moved = true;
                 }
-                audio_left = a.at < a.frames.len();
+                if a.at == a.frames.len() {
+                    // SAFETY: the writer started and there are no more samples for this input.
+                    unsafe { input.markAsFinished() };
+                    self.audio = None;
+                    moved = true;
+                }
             }
-            if !wait {
+            let audio_left = self.audio.is_some();
+            if !final_drain && self.pending.len() < usize::from(IN_FLIGHT) {
                 return Ok(());
             }
             if video_done && !audio_left {
@@ -794,31 +922,25 @@ impl Encoder {
     /// Complete every frame, append the rest, and finish the file.
     pub fn finish(mut self, cx: &Cx) -> Result<(), EncodeError> {
         // SAFETY: a live session; kCMTimeInvalid (a constant) completes every pending frame before returning.
-        status(Call::CompleteFrames, unsafe { self.session.complete_frames(kCMTimeInvalid) })?;
+        status(Call::CompleteFrames, unsafe { self.session.0.complete_frames(kCMTimeInvalid) })?;
         while let Ok(m) = self.rx.try_recv() {
             self.take(m)?;
         }
         if self.received != self.sent {
-            return Err(EncodeError::CountMismatch { sent: self.sent, received: self.received });
+            return Err(EncodeError::CountMismatch { sent: self.sent, received: u64::from(self.received) });
         }
-        self.done = true;
         self.pump(cx, true)?;
-        let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let handler = RcBlock::new(move || {
+        let handler = RcBlock::new(move || callback(|| {
             let _ = tx.send(());
-        });
-        // SAFETY: every append has returned; markAsFinished on each input, then the documented asynchronous finish, whose
-        // handler (a Send closure over a Sender) may run on any queue.
+        }));
+        // SAFETY: the final drain finished both inputs. The completion handler owns a Sender and can run on any queue.
         unsafe {
-            video.markAsFinished();
-            if let Some(input) = self.audio.as_ref().and_then(|a| a.input.as_ref()) {
-                input.markAsFinished();
-            }
             self.writer.finishWritingWithCompletionHandler(&handler);
         }
-        // A timeout and a handler dropped unrun are the same failure: the writer did not say it finished.
-        rx.recv_timeout(WAIT).map_err(|_| EncodeError::FinishTimeout)?;
+        // Release our sender so dropping the writer's copy without calling it disconnects the channel.
+        drop(handler);
+        rx.recv_timeout(WAIT).map_err(EncodeError::FinishWait)?;
         // SAFETY: AVAssetWriter's status and error getters.
         let (st, err) = unsafe { (self.writer.status(), self.writer.error()) };
         if st != AVAssetWriterStatus::Completed {
@@ -830,17 +952,20 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // SAFETY: invalidating stops every callback (it waits for any in progress), so the callback's Sender is freed only
-        // after the last use; `tx` came from Box::into_raw and is freed once, here.
+        // SAFETY: only this owner appends, and cancellation is confined to a live writing session.
         unsafe {
-            self.session.invalidate();
-            drop(Box::from_raw(self.tx));
+            if self.writer.status() == AVAssetWriterStatus::Writing {
+                self.writer.cancelWriting();
+            }
         }
     }
 }
 
 /// An LPCM format: interleaved stereo float32 at `rate`.
 fn lpcm(rate: u32) -> Result<CFRetained<CMFormatDescription>, EncodeError> {
+    if rate == 0 || i32::try_from(rate).is_err() {
+        return Err(EncodeError::InvalidAudioRate { rate });
+    }
     let asbd = AudioStreamBasicDescription {
         mSampleRate: f64::from(rate),
         mFormatID: kAudioFormatLinearPCM,
@@ -858,14 +983,20 @@ fn lpcm(rate: u32) -> Result<CFRetained<CMFormatDescription>, EncodeError> {
     let r = unsafe {
         CMAudioFormatDescriptionCreate(None, NonNull::from(&asbd), 0, core::ptr::null(), 0, core::ptr::null(), None, NonNull::from(&mut out))
     };
+    let d = NonNull::new(out.cast_mut()).map(|p| {
+        // SAFETY: the nullable CoreMedia Create output transfers one retain when present.
+        unsafe { CFRetained::from_raw(p) }
+    });
     status(Call::AudioFormat { rate }, r)?;
-    let d = NonNull::new(out.cast_mut()).ok_or(EncodeError::NoAudioFormat)?;
-    // SAFETY: the +1 reference it made.
-    Ok(unsafe { CFRetained::from_raw(d) })
+    d.ok_or(EncodeError::NoAudioFormat)
 }
 
 /// One sample buffer of the soundtrack: `frames` from frame `at`, copied into a block buffer.
-fn chunk(format: &CMFormatDescription, rate: u32, at: usize, frames: &[[f32; 2]]) -> Result<CFRetained<CMSampleBuffer>, EncodeError> {
+fn chunk(format: &CMFormatDescription, pts: CMTime, at: usize, frames: &[[f32; 2]]) -> Result<CFRetained<CMSampleBuffer>, EncodeError> {
+    if frames.is_empty() {
+        return Err(EncodeError::EmptyAudioChunk { at });
+    }
+    let count = isize::try_from(frames.len()).map_err(|why| EncodeError::IntegerRange { field: "audio sample count", why })?;
     let bytes = core::mem::size_of_val(frames);
     let mut block: *mut CMBlockBuffer = core::ptr::null_mut();
     // SAFETY: a block buffer CoreMedia allocates now (null memory block, the default allocator), `bytes` long; `block`
@@ -883,28 +1014,33 @@ fn chunk(format: &CMFormatDescription, rate: u32, at: usize, frames: &[[f32; 2]]
             NonNull::from(&mut block),
         )
     };
+    let block = NonNull::new(block).map(|p| {
+        // SAFETY: the nullable CoreMedia Create output transfers one retain when present.
+        unsafe { CFRetained::from_raw(p) }
+    });
     status(Call::BlockBufferCreate, r)?;
-    let block = NonNull::new(block).ok_or(EncodeError::NoBlockBuffer)?;
-    // SAFETY: the +1 reference it made.
-    let block = unsafe { CFRetained::from_raw(block) };
+    let block = block.ok_or(EncodeError::NoBlockBuffer)?;
     // SAFETY: `frames` is `bytes` long and the block holds `bytes` from offset 0.
     status(Call::BlockBufferReplace, unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(frames).cast(), &block, 0, bytes) })?;
     let mut out: *mut CMSampleBuffer = core::ptr::null_mut();
-    // SAFETY: a live block of `frames.len()` packets of the LPCM format (constant size, so no packet descriptions), a
-    // presentation time in samples, and a valid place for the +1 result.
+    // SAFETY: pump takes at most AUDIO_CHUNK stereo frames from one Vec, so the packet
+    // count fits isize and its starting index fits i64. lpcm checked rate fits a positive
+    // i32. The copied block contains only fixed-size packets and out receives the +1.
     let r = unsafe {
         CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             None,
             &block,
             format,
-            frames.len() as isize,
-            CMTime::new(at as i64, rate as i32),
+            count,
+            pts,
             core::ptr::null(),
             NonNull::from(&mut out),
         )
     };
+    let s = NonNull::new(out).map(|p| {
+        // SAFETY: the nullable CoreMedia Create output transfers one retain when present.
+        unsafe { CFRetained::from_raw(p) }
+    });
     status(Call::AudioSampleBuffer { at }, r)?;
-    let s = NonNull::new(out).ok_or(EncodeError::NoAudioSample)?;
-    // SAFETY: the +1 reference it made.
-    Ok(unsafe { CFRetained::from_raw(s) })
+    s.ok_or(EncodeError::NoAudioSample)
 }

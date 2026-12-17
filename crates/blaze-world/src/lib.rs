@@ -30,6 +30,8 @@
 //! [`Toolchain::open`] over a `Shelf`, a [`Tree`] for the checkout).
 
 #![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(feature = "std", feature(allocator_api))]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
@@ -66,7 +68,7 @@ use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::found::{Found, Unread};
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, cap::Vec};
 use blaze_scope::crate_env::{CrateEnv, MemberDirError, RepoDirError};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
@@ -84,6 +86,92 @@ pub use machine::StoredFileFetchMachine;
 #[cfg(feature = "std")]
 pub use stored_files::StoredFiles;
 pub use toolchain::{Needs, Toolchain, ToolchainCrate};
+
+/// Scratch storage paired with the allocator that owns its buffer.
+pub(crate) struct Scoped<'a, T>(Vec<T>, Alloc<'a>);
+
+impl<'a, T> Scoped<'a, T> {
+    fn new(#[blaze::consumes] values: Vec<T>, alloc: Alloc<'a>) -> Self {
+        Self(values, alloc)
+    }
+
+    // Arm every sibling before the first deallocation. Locals drop in reverse order.
+    fn take(#[blaze::consumes] values: &mut Vec<T>, alloc: Alloc<'a>) -> Self {
+        Self::new(blaze_own::replace_linear(values, Vec::new()), alloc)
+    }
+}
+
+impl<T> core::ops::Deref for Scoped<'_, T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for Scoped<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> Drop for Scoped<'_, T> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("expected Err, got Ok"),
+    }
+}
+
+// World indices are u32 on disk. All supported hosts can address every index.
+const _: () = assert!(usize::BITS >= u32::BITS && usize::BITS <= u64::BITS);
+
+fn index(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+fn manifest_error<'w>(
+    id: blaze_toolchain::ToolchainId,
+    shelf: blaze_toolchain::shelf::ShelfAt,
+    why: blaze_toolchain::record::RecordRefused,
+) -> WorldError<'w> {
+    use blaze_toolchain::shelf::{ToolchainError, What, Why};
+    WorldError::Toolchain(ToolchainError { toolchain: id, what: What::Manifest, digest: id.0, shelf, why: Why::Record(why) })
+}
+
+// A shelf's AsRef implementation need not return the same slice on every call.
+fn manifest_view<'b, 'w>(
+    bytes: &'b [u8],
+    id: blaze_toolchain::ToolchainId,
+    shelf: &impl blaze_toolchain::Shelf,
+) -> Result<blaze_toolchain::ToolchainView<'b>, WorldError<'w>> {
+    blaze_toolchain::ToolchainView::open(bytes, id).map_err(|why| manifest_error(id, shelf.at(), why))
+}
 
 /// A tree of files a crate is read from: a path is `/`-separated, relative to the tree's root,
 /// without `.` or `..`.
@@ -154,15 +242,25 @@ pub struct Fetched<'s, 'l, 'w, R: Records<'w>> {
     pub alloc: Bump<'w>,
 }
 
+fn checkout_place<'w>(paths: &[CheckoutPath<'w>], package: LockId, name: &str, bump: Bump<'w>) -> Result<Place<'w>, WorldError<'w>> {
+    let mut entries = paths.iter().filter(|entry| entry.id == package);
+    let Some(first) = entries.next() else {
+        return Err(WorldError::PathNotPlaced { package: bump.alloc_str(name) });
+    };
+    if entries.any(|entry| entry != first) {
+        return Err(WorldError::PathNotPlaced { package: bump.alloc_str(name) });
+    }
+    Ok(match first.kind {
+        PathKind::Member => Place::Checkout { dir: first.dir },
+        PathKind::External => Place::Path { dir: first.dir },
+    })
+}
+
 impl<'w, R: Records<'w>> Packages<'w> for Fetched<'_, '_, 'w, R> {
     fn place(&mut self, package: LockId) -> Result<Place<'w>, WorldError<'w>> {
-        let p = self.lock.package(package);
+        let p = self.lock.packages.get(package.index()).ok_or(WorldError::SourceRecord { package: "invalid lock package index" })?;
         if matches!(p.source, blaze_manifest::lock::LockSource::Path) {
-            return match self.paths.iter().find(|entry| entry.id == package) {
-                Some(CheckoutPath { dir, kind: PathKind::Member, .. }) => Ok(Place::Checkout { dir }),
-                Some(CheckoutPath { dir, kind: PathKind::External, .. }) => Ok(Place::Path { dir }),
-                None => Err(WorldError::PathNotPlaced { package: self.alloc.alloc_str(&p.name) }),
-            };
+            return checkout_place(self.paths, package, &p.name, self.alloc);
         }
         let (view, dir) = self.store.files(package).map_err(WorldError::Source)?;
         Ok(Place::Pack { view, dir: self.alloc.alloc_str(&dir) })
@@ -210,6 +308,52 @@ pub struct Crate<'w> {
     pub side: Side,
 }
 
+impl Crate<'_> {
+    pub const fn forces_cap_prelude(&self) -> bool {
+        self.input.implicit.forces_cap_prelude()
+    }
+
+    pub const fn forces_auto_drop_with(&self) -> bool {
+        self.input.implicit.forces_auto_drop_with()
+    }
+
+    pub const fn forces_native_entry_and_test(&self) -> bool {
+        self.input.implicit.forces_native_entry_and_test()
+    }
+
+    pub const fn forces_comptime_type_position(&self) -> bool {
+        self.input.implicit.forces_comptime_type_position()
+    }
+
+    pub const fn forces_safe_defaults(&self) -> bool {
+        self.input.implicit.forces_safe_defaults()
+    }
+
+    pub const fn forces_explicit_effects(&self) -> bool {
+        self.input.implicit.forces_explicit_effects()
+    }
+
+    pub const fn forces_single_canonical_syntax(&self) -> bool {
+        self.input.implicit.forces_single_canonical_syntax()
+    }
+
+    pub const fn forces_checked_arith(&self) -> bool {
+        self.input.implicit.forces_checked_arith()
+    }
+
+    pub const fn forces_named_ambiguous_args(&self) -> bool {
+        self.input.implicit.forces_named_ambiguous_args()
+    }
+
+    pub const fn denies_glob_imports(&self) -> bool {
+        self.input.implicit.denies_glob_imports()
+    }
+
+    pub const fn forces_witness_diagnostics(&self) -> bool {
+        self.input.implicit.forces_witness_diagnostics()
+    }
+}
+
 /// Every crate's input, and where their files are.
 pub struct World<'w> {
     pub crates: GuardedVec<'w, Crate<'w>>,
@@ -231,7 +375,10 @@ pub struct World<'w> {
 impl<'w> World<'w> {
     /// Why the crate at `krate` cannot be made, when it cannot ([`Self::refused`]).
     pub fn refusal(&self, krate: usize) -> Option<&UnitsError<'w>> {
-        self.refused.iter().find(|r| r.krate == krate).map(|r| &r.why)
+        match self.refused.binary_search_by_key(&krate, |r| r.krate) {
+            Ok(index) => self.refused.get(index).map(|r| &r.why),
+            Err(_) => None,
+        }
     }
 
     /// The inputs `resolve_crates` takes, in crate order.
@@ -247,32 +394,49 @@ impl<'w> World<'w> {
     }
 
     /// Every input as bytes, in crate order: what two builders of one graph write equal.
+    /// Variable lengths and indices in the crate and refusal rows use a u32 prefix.
+    /// A prefix of u32::MAX is followed by the full eight-byte value.
     pub fn write(&self, out: &mut GuardedVec<'_, u8>) {
+        // Preserve compact fields below u32::MAX. Escape larger values, including
+        // the marker itself, so different inputs cannot alias by truncation.
+        let number = |out: &mut GuardedVec<'_, u8>, n: usize| {
+            match u32::try_from(n) {
+                Ok(small) if small != u32::MAX => out.extend_from_slice(&small.to_le_bytes()),
+                Ok(_) | Err(_) => {
+                    out.extend_from_slice(&u32::MAX.to_le_bytes());
+                    out.extend_from_slice(&len_bytes(n));
+                }
+            }
+        };
         let text = |out: &mut GuardedVec<'_, u8>, s: &str| {
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            number(out, s.len());
             out.extend_from_slice(s.as_bytes());
         };
         for id in self.sysroot.all() {
             out.extend_from_slice(&id.map_or(u32::MAX, |it| it.0).to_le_bytes());
         }
+        out.extend_from_slice(&len_bytes(self.crates.len()));
         for c in self.crates.iter() {
+            text(out, c.package);
+            text(out, c.version);
+            out.push(u8::from(c.member));
             let i = &c.input;
             text(out, i.name);
             out.extend_from_slice(&i.key.0.0);
-            out.push(i.edition as u8);
-            text(out, &alloc_free_debug(&i.implicit));
+            out.push(i.edition.byte());
+            out.extend_from_slice(&implicit_bytes(&i.implicit));
             text(out, i.root);
             text(out, i.shown_from);
-            out.extend_from_slice(&(i.features.len() as u32).to_le_bytes());
+            number(out, i.features.len());
             for f in i.features {
                 text(out, f);
             }
-            out.extend_from_slice(&(i.deps.len() as u32).to_le_bytes());
+            number(out, i.deps.len());
             for (name, at) in i.deps {
                 text(out, name);
-                out.extend_from_slice(&(*at as u32).to_le_bytes());
+                number(out, *at);
             }
-            out.extend_from_slice(&(i.cfg.len() as u32).to_le_bytes());
+            number(out, i.cfg.len());
             for (name, value) in i.cfg {
                 text(out, name);
                 match value {
@@ -291,55 +455,38 @@ impl<'w> World<'w> {
                 }
             }
             out.push(u8::from(c.proc_macro));
-            out.push(c.side as u8);
+            out.push(crate_list::side_byte(c.side));
         }
-        out.extend_from_slice(&(self.refused.len() as u32).to_le_bytes());
+        number(out, self.refused.len());
         for r in self.refused.iter() {
-            out.extend_from_slice(&(r.krate as u32).to_le_bytes());
+            number(out, r.krate);
         }
     }
 }
 
-/// `implicit`'s fields as a short fixed text (no allocation): what [`World::write`] writes.
-fn alloc_free_debug(i: &blaze_unit_graph::Implicit) -> FixedText {
+/// Lengths occupy eight little-endian bytes even on 32-bit hosts.
+fn len_bytes(n: usize) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    for (slot, byte) in bytes.iter_mut().zip(n.to_le_bytes()) {
+        *slot = byte;
+    }
+    bytes
+}
+
+/// A fixed encoding shared by the world, crate key and implicit extern key.
+fn implicit_bytes(i: &blaze_unit_graph::Implicit) -> [u8; 5] {
     use blaze_unit_graph::{Prelude, StdIs};
-    let mut t = FixedText::default();
-    t.push(match i.std {
-        StdIs::Rust => "rust-std ",
-        StdIs::Bstd(_) => "bstd ",
-    });
-    t.push(match i.prelude {
-        Prelude::Rust(_) | Prelude::Blaze(_) => i.prelude.module(),
-    });
-    t.push(if i.proc_macro { " proc_macro" } else { "" });
-    t
-}
-
-/// A text of at most 64 bytes on the stack.
-struct FixedText {
-    bytes: [u8; 64],
-    len: usize,
-}
-
-impl Default for FixedText {
-    fn default() -> FixedText {
-        FixedText { bytes: [0; 64], len: 0 }
-    }
-}
-
-impl FixedText {
-    fn push(&mut self, s: &str) {
-        let end = (self.len + s.len()).min(64);
-        self.bytes[self.len..end].copy_from_slice(&s.as_bytes()[..end - self.len]);
-        self.len = end;
-    }
-}
-
-impl core::ops::Deref for FixedText {
-    type Target = str;
-    fn deref(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
+    // Preserve the edition wire tags (Blaze 2026.11 / 2027 and Rust 2015 through 2024).
+    let blaze_tag = |version: &str| u8::from(version == "2027");
+    let std = match i.std {
+        StdIs::Rust => 0,
+        StdIs::Bstd(edition) => 1 + blaze_tag(edition.version()),
+    };
+    let (kind, edition) = match i.prelude {
+        Prelude::Rust(edition) => (0, u8::from(edition.at_least_2018()) + u8::from(edition.at_least_2021()) + u8::from(edition.at_least_2024())),
+        Prelude::Blaze(edition) => (1, blaze_tag(edition.version())),
+    };
+    [std, kind, edition, u8::from(i.proc_macro), u8::from(i.entry)]
 }
 
 /// Where a tree's pack is kept, by content, never by a path of this machine (rule 25): what a
@@ -366,9 +513,15 @@ pub struct Texts<'w> {
     corrected: &'w [(u32, &'w str, &'w str)],
     /// Each crate's environment, by crate index ([`SourceTexts::crate_env`]): what its `env!`
     /// reads, `CARGO_MANIFEST_DIR` the root it sees (D96).
-    envs: GuardedVec<'w, CrateEnv<'w>>,
+    envs: Vec<CrateEnv<'w>>,
     /// World arena for decompressing compressed `BLZFPK04` pack files on read.
     bump: Bump<'w>,
+}
+
+impl Drop for Texts<'_> {
+    fn drop(&mut self) {
+        with alloc = self.bump.alloc() { self.envs.clear_and_free(); }
+    }
 }
 
 impl<'w> Texts<'w> {
@@ -379,7 +532,7 @@ impl<'w> Texts<'w> {
         packs: &[PackView<'w>],
         origins: &[PackOrigin],
         corrected: &[(u32, &'w str, &'w str)],
-        envs: GuardedVec<'w, CrateEnv<'w>>,
+        envs: &mut Vec<CrateEnv<'w>>,
         bump: Bump<'w>,
     ) -> Self {
         Self {
@@ -387,7 +540,7 @@ impl<'w> Texts<'w> {
             packs: bump.alloc_slice_copy(packs),
             origins: bump.alloc_slice_copy(origins),
             corrected: bump.alloc_slice_copy(corrected),
-            envs,
+            envs: blaze_own::replace_linear(envs, Vec::new()),
             bump,
         }
     }
@@ -421,7 +574,7 @@ impl<'w> Texts<'w> {
             return Found::Absent;
         };
         let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
-        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
+        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| index(*t) == tree && *p == inner) {
             return Found::Known(text.as_bytes());
         }
         match tree {
@@ -504,7 +657,7 @@ impl<'w> SourceTexts<'w> for Texts<'w> {
 pub enum WorldError<'w> {
     /// A fetched package's sources: not in the store, refused, or without its manifest.
     Source(SourceError<'w>),
-    /// A path package the caller placed nowhere in the checkout.
+    /// A path package without one consistent checkout placement.
     PathNotPlaced { package: &'w str },
     /// A decoded or directly constructed Blaze unit declares or reads a build script.
     BlazeEditionBuildScript { package: &'w str },
@@ -534,10 +687,9 @@ pub enum WorldError<'w> {
     /// The toolchain's kept crates depend on each other in a cycle, so none of them has a key.
     ToolchainCycle { krate: &'w str },
     /// A toolchain pack read and verified is no pack form.
-    Pack { krate: &'w str },
-    /// A fetched package's record whose key the lock's fetch plan does not give (no unit of
-    /// the plan is that package's, or its record is of no fetched kind): the crate list's tree
-    /// table names each fetched tree by that key ([`PackOrigin::Source`]).
+    Pack { krate: &'w str, cause: blaze_fetch::PackRefused },
+    /// The package has no matching crate row, or its source kind or digest does not
+    /// match a record in the lock's fetch plan ([`PackOrigin::Source`]).
     SourceRecord { package: &'w str },
     /// A source correction (D58, `blaze_fetch::correct`) refused this package: the words say
     /// which file and why (a stale row, a missing file).
@@ -548,8 +700,8 @@ pub enum WorldError<'w> {
     RepoDir { package: &'w str, error: RepoDirError<'w> },
     /// A crate's environment cannot be made (its version has not three parts).
     Env(blaze_scope::crate_env::CrateEnvError<'w>),
-    /// Two units under one crate key name two build-script runs ([`script_subject`]): the key
-    /// misses what tells the runs apart (rule 21). Unreachable by construction.
+    /// One crate key names different build-script runs, or distinct lock entries
+    /// claim the same build-script subject ([`script_subject`]).
     ScriptClash { first: &'w str, second: &'w str },
 }
 
@@ -564,9 +716,9 @@ impl fmt::Display for WorldError<'_> {
             WorldError::Env(e) => write!(f, "{e}"),
             WorldError::ScriptClash { first, second } => write!(
                 f,
-                "the crates `{first}` and `{second}` have one crate key but name two build-script runs: the key misses what tells the runs apart (rule 21; blaze-world `script_subject`)"
+                "ambiguous build-script identity for `{first}` and `{second}` (one crate key names different runs or distinct lock entries share a script subject)"
             ),
-            WorldError::PathNotPlaced { package } => write!(f, "the path package `{package}` is in no directory the workspace's layout found"),
+            WorldError::PathNotPlaced { package } => write!(f, "the path package `{package}` has no unambiguous directory and membership in the workspace layout"),
             WorldError::Correction { package, version, why } => write!(f, "{package} {version}: {why}"),
             WorldError::Units(e) => write!(f, "the crate list: {e}"),
             WorldError::ToolchainCrateNotOpened { krate } => write!(f, "the toolchain crate `{krate}` of the crate list was not opened from the shelf"),
@@ -583,10 +735,10 @@ impl fmt::Display for WorldError<'_> {
             WorldError::ToolchainDependencyNotKept { krate, dep } => {
                 write!(f, "the toolchain crate `{krate}` depends on `{dep}`, which is not a target-side library of the toolchain")
             }
-            WorldError::Pack { krate } => write!(f, "the toolchain's pack of `{krate}` is no pack"),
+            WorldError::Pack { krate, cause } => write!(f, "the toolchain's pack of `{krate}` was refused: {cause:?}"),
             WorldError::SourceRecord { package } => write!(
                 f,
-                "the package `{package}`'s files were placed from a fetched record the lock's fetch plan holds no unit of (blaze-fetch `plan`), so the crate list cannot name the record's key"
+                "no matching crate row or verified source record for `{package}` in the locked fetch plan"
             ),
         }
     }
@@ -613,7 +765,7 @@ fn correct_pack<'w>(
     tree: u32,
     dir: &'w str,
     unit: &'w blaze_unit_graph::Unit<'w>,
-    corrected: &mut GuardedVec<'w, (u32, &'w str, &'w str)>,
+    corrected: &mut Vec<(u32, &'w str, &'w str)>,
     used: &mut GuardedVec<'w, Corrected<'w>>,
     bump: Bump<'w>,
 ) -> Result<(), WorldError<'w>> {
@@ -627,17 +779,42 @@ fn correct_pack<'w>(
         path.push_str(file);
         path
     };
+    // correct_crate accepts only Option and stops at the first missing file. Keep
+    // a pack refusal alongside it so a failed read cannot become MissingFile.
+    let mut failure = None;
     let files = row
-        .correct_crate(&unit.version, |file| view.read_slice(&path_of(file), bump).ok().flatten(), blaze_lex::Cpu::BASELINE, alloc)
+        .correct_crate(&unit.version, |file| {
+            let path = path_of(file);
+            match view.read_slice(&path, bump) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failure = Some((path, PackReadRefused(error)));
+                    None
+                }
+            }
+        }, blaze_lex::Cpu::BASELINE, alloc)
         .map_err(|why| {
             let mut words = GuardedString::new_in(alloc);
-            fmt::write(&mut words, format_args!("{why}")).expect("writing a correction error to a guarded string");
-            WorldError::Correction { package: &unit.name, version: &unit.version, why: bump.alloc_str(&words) }
+            let formatted = match failure {
+                Some((path, error)) => fmt::write(&mut words, format_args!("{}: {error}", path.as_str())),
+                None => fmt::write(&mut words, format_args!("{why}")),
+            };
+            let why: &str = match formatted {
+                Ok(()) => bump.alloc_str(&words),
+                Err(_) => "failed to format the source correction error",
+            };
+            WorldError::Correction { package: &unit.name, version: &unit.version, why }
         })?;
-    let mut predicates = 0;
+    let mut predicates = 0usize;
     for (file, fixed) in files.iter() {
-        predicates += fixed.replaced.len();
-        corrected.push((tree, bump.alloc_str(&path_of(file)), bump.alloc_str(fixed.text.as_str())));
+        predicates = predicates.checked_add(fixed.replaced.len()).ok_or(WorldError::Correction {
+            package: &unit.name,
+            version: &unit.version,
+            why: "source correction predicate count overflow",
+        })?;
+        with alloc = alloc {
+            corrected.push((tree, bump.alloc_str(&path_of(file)), bump.alloc_str(fixed.text.as_str())));
+        }
     }
     used.push(Corrected {
         package: &unit.name,
@@ -667,16 +844,17 @@ impl fmt::Display for Corrected<'_> {
 
 fn push_u32(out: &mut GuardedString<'_>, mut n: u32) {
     let mut digits = [0u8; 10];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
+    for digit in digits.iter_mut().rev() {
+        let [ones, ..] = (n % 10).to_le_bytes();
+        *digit = b'0' + ones;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    out.push_str(core::str::from_utf8(&digits[at..]).unwrap_or("0"));
+    for digit in digits.into_iter().skip_while(|&digit| digit == 0) {
+        out.push(char::from(digit));
+    }
 }
 
 /// The key of what a unit given `implicit` reaches of the toolchain without naming it: its
@@ -688,16 +866,19 @@ pub fn implicit_key<'w, B: AsRef<[u8]>>(toolchain: &Toolchain<'w, B>, implicit: 
         blaze_unit_graph::StdIs::Rust => (toolchain.std(), "std"),
         blaze_unit_graph::StdIs::Bstd(_) => (toolchain.bstd(), "bstd"),
     };
-    let std = std.ok_or(WorldError::NoToolchainCrate { role })?;
-    let mut bytes = [0u8; 65];
-    bytes[..32].copy_from_slice(&toolchain.crates()[std].key.0.0);
-    if matches!(implicit.std, blaze_unit_graph::StdIs::Rust) || implicit.proc_macro {
+    let std = std.and_then(|at| toolchain.crates().get(at)).ok_or(WorldError::NoToolchainCrate { role })?;
+    let pm_key = if matches!(implicit.std, blaze_unit_graph::StdIs::Rust) || implicit.proc_macro {
         let pm = toolchain
             .proc_macro()
             .and_then(|pm| toolchain.crates().get(pm))
             .ok_or(WorldError::NoToolchainCrate { role: "proc_macro" })?;
-        bytes[32..64].copy_from_slice(&pm.key.0.0);
-        bytes[64] = u8::from(implicit.proc_macro);
+        pm.key.0.0
+    } else {
+        [0; 32]
+    };
+    let mut bytes = [0u8; 69];
+    for (slot, byte) in bytes.iter_mut().zip(std.key.0.0.into_iter().chain(pm_key).chain(implicit_bytes(&implicit))) {
+        *slot = byte;
     }
-    Ok(CrateItemKey(ContentId::of("blaze world implicit 2", &bytes)))
+    Ok(CrateItemKey(ContentId::of("blaze world implicit 3", &bytes)))
 }

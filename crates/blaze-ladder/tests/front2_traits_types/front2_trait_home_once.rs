@@ -18,6 +18,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::lower_fn;
@@ -39,17 +40,17 @@ const EDITION: &str = "blaze-2026.11";
 const BODY: &str = "use core::ops::Add;\nstruct P(u32);\nimpl Add for P {\n    type Output = P;\n    fn add(self, o: P) -> P {\n        P(self.0.wrapping_add(o.0))\n    }\n}\nfn adds(a: P, b: P) -> P {\n    a + b\n}\nfn main() {}\n";
 
 fn with_front(text: &str, check: impl FnOnce(Front2<'_>)) {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     check(front);
 }
@@ -88,11 +89,11 @@ fn check_add_orders(mut front: Front2<'_>) {
         let seen = Seen::of_checked_body(names, scope.module).unwrap_or_else(|e| panic!("the body's impl sight: {e}"));
         let mut records = Records { names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
         check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("checking `adds` (head first: {head_first}): {e}"));
-        let b = buckets.as_ref().expect("`a + b` asked a trait question");
+        let b = buckets.as_ref().must("`a + b` asked a trait question");
         assert!(b.impls_seen(checker_of(add), shape, seen).is_some(), "head first: {head_first}: `P: Add` was not answered");
         let by_head = trait_home(names, &front.keys, &store, checker_of(add), shape).unwrap_or_else(|e| panic!("trait home: {e}"));
         assert_eq!(b.home_of(checker_of(add), shape), by_head, "head first: {head_first}: `P: Add` was answered with another home than its trait's head gives");
-        digests.push(store.reads.get(body.owner).expect("`adds` checked clean filed a digest"));
+        digests.push(store.reads.get(body.owner).must("`adds` checked clean filed a digest"));
     }
     assert_eq!(digests[0], digests[1], "`adds` read other answers over a store that made `Add`'s head first");
     println!("trait home once: P: Add homed by its head in both orders, one digest");
@@ -115,10 +116,10 @@ fn main() {}
         let alloc = Alloc::global();
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
         let prepared = Prepares::new_in(blaze_own::testing::bump());
-        let body = lower_fn(front.names, prepared, &mut front.keys, &mut store, propagate).expect("lower propagate");
+        let body = lower_fn(front.names, prepared, &mut front.keys, &mut store, propagate).must("lower propagate");
         assert!(!store.made(Want::Adt(io)), "the question must start with Io's ADT row absent");
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spell propagate");
+        let spell = Spelling::of(&view).must("spell propagate");
         let scope = body.scope(&spell);
         let mut buckets = None;
         let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
@@ -157,14 +158,14 @@ fn main() {}
         let store = Store::new(sized, front.frame, alloc);
         for want in [Want::Adt(s), Want::Fn(f)] {
             let (frozen, _) = heads.cell(want).unwrap_or_else(|e| panic!("freezing {want:?}: {e}"));
-            file_frozen(front.names, want, frozen, &store, &front.keys, alloc).expect("import the completed head");
+            file_frozen(front.names, want, frozen, &store, &front.keys, alloc).must("import the completed head");
         }
-        let field = store.adts.get(&checker_of(s)).expect("S").fields[0].ty;
-        let output = store.fns.get(&checker_of(f)).expect("f").output;
+        let field = store.adts.get(&checker_of(s)).must("S").fields[0].ty;
+        let output = store.fns.get(&checker_of(f)).must("f").output;
         let tys = store.tys.view();
         for ty in [field, output] {
-            let PNode::Array(elem, len) = tys.node(ty).expect("the frozen type") else { panic!("expected an array") };
-            assert_eq!(tys.node(elem).expect("the element"), PNode::Uint(UintTy::U8));
+            let PNode::Array(elem, len) = tys.node(ty).must("the frozen type") else { panic!("expected an array") };
+            assert_eq!(tys.node(elem).must("the element"), PNode::Uint(UintTy::U8));
             assert_eq!(tys.value_u64(len), Some(3));
         }
         println!("S's field and f's result both freeze as [u8; 3]");

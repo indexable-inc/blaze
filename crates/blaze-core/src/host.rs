@@ -61,8 +61,8 @@ pub(crate) fn random(len: usize) -> Done {
     let mut bytes = Vec::with_capacity(len);
     while bytes.len() < len {
         let word: u64 = std::random::random(..);
-        let take = (len - bytes.len()).min(8);
-        bytes.extend_from_slice(&word.to_le_bytes()[..take]);
+        let remaining = len - bytes.len();
+        bytes.extend(word.to_le_bytes().into_iter().take(remaining));
     }
     Done::Random(bytes)
 }
@@ -142,7 +142,7 @@ pub(crate) fn refused(effect: crate::Effect) -> Done {
         Effect::Bind { .. } => Done::Failed(IoError(format!("Effect::Bind is refused {why}"))),
         // alloc: an error path.
         Effect::Unbind { .. } => Done::Failed(IoError(format!("Effect::Unbind is refused {why}"))),
-        effect => unreachable!("{:?} is no socket's or stream's", effect.tag()),
+        effect => Done::Failed(IoError(format!("{:?} is no socket's or stream's", effect.tag()))),
     }
 }
 
@@ -193,6 +193,7 @@ mod unix {
     impl Stop {
         fn new() -> io::Result<Stop> {
             let (read, write) = crate::raw::pipe()?;
+            crate::raw::set_nonblocking(write.as_fd())?;
             Ok(Stop { read, write })
         }
 
@@ -216,7 +217,7 @@ mod unix {
         receives: SegQueue<Receive, std::alloc::Global>,
         /// What its receiving thread parks on while `receives` is empty.
         parker: Parker,
-        /// Whether its receiving thread was started.
+        /// Whether a worker owns the receive queue, including while it starts.
         receiving: AtomicBool,
         /// Set as it is unbound: its receiving thread ends once `receives` is drained.
         unbound: AtomicBool,
@@ -351,10 +352,13 @@ mod unix {
                     }
                 }
                 Effect::Bind { at, options, tag } => {
+                    let Some(next) = self.next.checked_add(1) else {
+                        return self.tell(tag, Done::Failed(IoError("UDP socket IDs exhausted".into())));
+                    };
                     let sock = Dgram(self.next);
                     let done = match bind(sock, at, options) {
                         Ok(bound) => {
-                            self.next += 1;
+                            self.next = next;
                             let (local, buffers) = (bound.local, bound.buffers);
                             // Once per socket bound, shared with its receiving thread.
                             self.socks.insert(sock.0, Arc::new_in(bound, Global));
@@ -390,7 +394,9 @@ mod unix {
                 Effect::Resolve { name, port, tag } => self.resolve(name, port, tag),
                 Effect::WriteOut { stream, bytes, tag } => self.write_out(stream, bytes, tag),
                 Effect::ReadStdin { most, into, tag } => self.read_stdin(most, into, tag),
-                effect => unreachable!("{:?} is no effect of the host's", effect.tag()),
+                effect => self.tell(effect.tag(), Done::Failed(IoError(format!(
+                    "{:?} is no effect of the host's", effect.tag()
+                )))),
             }
         }
 
@@ -415,21 +421,21 @@ mod unix {
                 let done = bound.failed(batch, false, peer, None, format_args!("sending {refused}"));
                 return self.tell(tag, done);
             }
-            if !bound.options.ecn
-                && let Some(head) = batch.heads.iter().find(|it| it.ecn != Ecn::NotEct)
-            {
-                let (peer, ecn) = (head.peer, head.ecn);
-                let done = bound.failed(
-                    batch,
-                    false,
-                    Some(peer),
-                    None,
-                    format_args!(
-                        "sending a datagram marked {ecn:?} on a socket bound without \
-                         Options::ecn: its codepoint would not be sent"
-                    ),
-                );
-                return self.tell(tag, done);
+            if !bound.options.ecn {
+                if let Some(head) = batch.heads.iter().find(|it| it.ecn != Ecn::NotEct) {
+                    let (peer, ecn) = (head.peer, head.ecn);
+                    let done = bound.failed(
+                        batch,
+                        false,
+                        Some(peer),
+                        None,
+                        format_args!(
+                            "sending a datagram marked {ecn:?} on a socket bound without \
+                             Options::ecn: its codepoint would not be sent"
+                        ),
+                    );
+                    return self.tell(tag, done);
+                }
             }
             match send_now(bound, batch, At::default()) {
                 Ok(done) => self.tell(tag, done),
@@ -437,19 +443,19 @@ mod unix {
                 Err((batch, at)) => {
                     // clone: a count of the socket, for the thread that waits on it.
                     let bound = Arc::clone(bound);
-                    let started = self.shared().and_then(|shared| {
-                        // clone: a count, for the thread.
-                        let thread = Arc::clone(&shared);
+                    let started = start_send(batch, |pending| {
+                        let thread = self.shared()?;
+                        let socket = Arc::clone(&bound);
                         spawn("blaze-host-send", move || {
-                            let done = send_when_room(&thread, &bound, batch, at);
+                            let batch = core::mem::take(&mut *pending.lock());
+                            let done = send_when_room(&thread, &socket, batch, at);
                             thread.sink.tell(Completion { tag, done });
                         })
                     });
-                    if let Err(error) = started {
-                        // The batch went with the thread not started.
+                    if let Err((batch, error)) = started {
+                        let peer = batch.heads.get(at.run).map(|it| it.peer);
                         let why = format!("sending: starting its wait for room: {error}");
-                        let done =
-                            Done::dgram_failed(Batch::new(), false, sock, None, None, None, why);
+                        let done = bound.failed(batch, false, peer, Some(&error), why);
                         self.tell(tag, done);
                     }
                 }
@@ -488,11 +494,11 @@ mod unix {
                 spawn("blaze-host-recv", move || serve_receives(&shared, &thread))
             });
             if let Err(error) = started {
-                bound.receiving.store(false, Ordering::Release);
                 while let Some(Receive { tag, into, .. }) = bound.receives.pop() {
                     let why = format!("receiving: starting its thread: {error}");
                     self.tell(tag, bound.failed(into, true, None, None, why));
                 }
+                bound.receiving.store(false, Ordering::Release);
             }
         }
 
@@ -573,7 +579,9 @@ mod unix {
         }
 
         fn read_stdin(&mut self, most: usize, into: Vec<u8>, tag: Tag) {
-            if self.stdin.is_none() {
+            let queue: &Sender<Read> = if let Some(queue) = self.stdin.as_ref() {
+                queue
+            } else {
                 let started = self.shared().and_then(|shared| {
                     // alloc: once per host that reads its input, the queue of its reads.
                     let (send, take): (Sender<Read>, Receiver<Read>) =
@@ -587,7 +595,7 @@ mod unix {
                     Ok(send)
                 });
                 match started {
-                    Ok(send) => self.stdin = Some(send),
+                    Ok(send) => self.stdin.insert(send),
                     Err(error) => {
                         let done = Done::unread(
                             into,
@@ -598,8 +606,7 @@ mod unix {
                         return self.tell(tag, done);
                     }
                 }
-            }
-            let queue = self.stdin.as_ref().expect("started above");
+            };
             if let Err(crate::chan::SendError(read)) = queue.send(Read { tag, most, into }) {
                 let why = "reading the standard input: its thread has ended";
                 self.tell(tag, Done::unread(read.into, why));
@@ -698,7 +705,7 @@ mod unix {
         ];
         match wait::readable(what, &mut fds, None, &Monotonic::new()) {
             Ok(Waited::Ready(_))
-                if fds[1].found() != PollEvents::NONE || fds[2].found() != PollEvents::NONE =>
+                if fds.iter().skip(1).any(|fd| fd.found() != PollEvents::NONE) =>
             {
                 Woke::Stopped
             }
@@ -707,6 +714,36 @@ mod unix {
             Ok(Waited::Deadline) => Woke::Ready,
             Err(error) => Woke::Failed(io::Error::other(error)),
         }
+    }
+
+    /// Spawning consumes the closure even on failure. Keep the batch recoverable
+    /// until the worker starts, without copying its bytes on the blocked path.
+    fn start_send(
+        batch: Batch,
+        start: impl FnOnce(Arc<Lock<Batch>>) -> io::Result<()>,
+    ) -> Result<(), (Batch, io::Error)> {
+        let pending = Arc::new_in(Lock::new("core.host.pending_send", batch), Global);
+        start(Arc::clone(&pending)).map_err(|error| {
+            (core::mem::take(&mut *pending.lock()), error)
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn failed_send_start_returns_the_original_batch() {
+        let mut batch = Batch::new();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1234));
+        batch.push(peer, Ecn::NotEct, b"sent");
+        batch.push(peer, Ecn::NotEct, b"pending");
+        let bytes = batch.bytes.as_ptr();
+        let (back, error) = start_send(batch, |worker| {
+            drop(worker);
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(back.bytes.as_ptr(), bytes);
+        assert_eq!(back.bytes.as_slice(), b"sentpending");
+        assert_eq!(back.heads.len(), 2);
     }
 
     /// The rest of a batch's send after a wait for room. Each wait ends with room, the
@@ -731,6 +768,32 @@ mod unix {
                 Err((back, next)) => (batch, at) = (back, next),
             }
         }
+    }
+
+    /// Release the failed worker's claim after draining errors. A submitter that
+    /// saw the old claim published its push before our swap, so check again.
+    /// A later submitter can start a replacement, in which case it owns the queue.
+    fn reclaim_receives(receiving: &AtomicBool, pending: impl FnOnce() -> bool) -> bool {
+        let _ = receiving.swap(false, Ordering::AcqRel);
+        pending() && !receiving.swap(true, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn park_failure_hands_off_receives_without_losing_a_push() {
+        let receiving = AtomicBool::new(true);
+        // Empty queue. The next submission starts a new worker.
+        assert!(!reclaim_receives(&receiving, || false));
+        assert!(!receiving.swap(true, Ordering::AcqRel));
+        // A push after the failed worker's last pop, before release.
+        assert!(receiving.swap(true, Ordering::AcqRel));
+        assert!(reclaim_receives(&receiving, || true));
+        // A push during the recheck already started a replacement.
+        assert!(!reclaim_receives(&receiving, || {
+            assert!(!receiving.swap(true, Ordering::AcqRel));
+            true
+        }));
+        assert!(receiving.load(Ordering::Acquire));
     }
 
     /// A socket's receiving thread: each receive queued, in order, until the socket is
@@ -758,7 +821,9 @@ mod unix {
                     let done = bound.failed(into, true, None, None, format_args!("{error}"));
                     shared.sink.tell(Completion { tag, done });
                 }
-                return;
+                if !reclaim_receives(&bound.receiving, || !bound.receives.is_empty()) {
+                    return;
+                }
             }
         }
     }
@@ -866,7 +931,7 @@ mod unix {
             Stream::Stdout => out.as_fd(),
             Stream::Stderr => err.as_fd(),
         };
-        let mut at = 0;
+        let mut at = 0usize;
         while at < bytes.len() {
             let what = "room in a standard stream for an Effect::WriteOut";
             match wait_for(what, fd, PollEvents::OUT.bits(), None, shared) {
@@ -878,9 +943,14 @@ mod unix {
                     return Done::unsent(bytes, format_args!("writing {stream}: {error}"));
                 }
             }
-            let end = bytes.len().min(at + WRITE_MOST);
-            match crate::raw::write(fd, &bytes[at..end]) {
-                Ok(n) => at += n,
+            let end = bytes.len().min(at.saturating_add(WRITE_MOST));
+            let Some(chunk) = bytes.get(at..end) else {
+                return Done::unsent(bytes, format_args!("writing {stream}: invalid output range"));
+            };
+            match crate::raw::write(fd, chunk) {
+                Ok(0) => return Done::unsent(bytes, format_args!("writing {stream}: zero progress")),
+                Ok(n) if n <= chunk.len() => at += n,
+                Ok(_) => return Done::unsent(bytes, format_args!("writing {stream}: invalid count")),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -917,11 +987,22 @@ mod unix {
             }
             let kept = into.len();
             // alloc: none once the asker's buffer has room for what comes.
+            if let Err(error) = into.try_reserve(most) {
+                return Done::unread(into, format_args!("reserving standard input buffer: {error}"));
+            }
             into.resize(kept + most, 0);
-            match crate::raw::read(fd, &mut into[kept..]) {
-                Ok(n) => {
+            let Some(dst) = into.get_mut(kept..) else {
+                into.truncate(kept);
+                return Done::unread(into, "reading the standard input: invalid buffer range");
+            };
+            match crate::raw::read(fd, dst) {
+                Ok(n) if n <= most => {
                     into.truncate(kept + n);
                     return Done::Read(into);
+                }
+                Ok(_) => {
+                    into.truncate(kept);
+                    return Done::unread(into, "reading the standard input: invalid byte count");
                 }
                 Err(error)
                     if matches!(

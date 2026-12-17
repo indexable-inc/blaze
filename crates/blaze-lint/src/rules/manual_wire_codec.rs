@@ -31,14 +31,10 @@ const MANUAL_WIRE_CODEC: u8 = 0;
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if !view.marked(WIRE_CODEC_IMPL)
         && !view.marked(HOST_GLUE)
-        && let Some(tok) = view.tok(i)
-        && !tok.in_attr()
-        && !tok.after_dot()
-        && let Some(ty_name) = view.ident(i)
-        && is_wire_int_type(ty_name)
+        && view.tok(i).is_some_and(|tok| !tok.in_attr() && !tok.after_dot())
+        && view.ident(i).is_some_and(is_wire_int_type)
         && view.colons(i + 1)
-        && let Some(method) = view.ident(i + 3)
-        && matches!(method, "from_le_bytes" | "from_be_bytes")
+        && matches!(view.ident(i + 3), Some("from_le_bytes" | "from_be_bytes"))
         && !is_locally_allowed(view, i, "manual_wire_codec")
     {
         sink.report(view.span(i, i + 3), MANUAL_WIRE_CODEC);

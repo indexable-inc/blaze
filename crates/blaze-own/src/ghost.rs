@@ -152,13 +152,11 @@ const _: () = {
     assert!(size_of::<GhostCell<'_, [u8; 32]>>() == 32);
 };
 
-// SAFETY (Iris/GhostCell Send invariant):
-// Owning a `GhostCell<'id, T>` by value confers exclusive ownership of its `T` (just like `T`
-// itself), and no `&GhostCell` alias can exist while moving `GhostCell` by value. Therefore
-// sending `GhostCell<'id, T>` across threads is sound whenever `T: Send`.
+// SAFETY: Moving the cell transfers exclusive ownership of its contents.
+// No borrow can survive the move, and `T: Send` permits the transfer.
 unsafe impl<T: ?Sized + Send> Send for GhostCell<'_, T> {}
 
-// SAFETY (Iris/GhostCell Sync invariant):
+// SAFETY: The token controls access to the contents across threads.
 // A shared `&GhostCell<'id, T>` can only be dereferenced by presenting a token of the unique
 // invariant brand `'id`:
 // - Shared access (`borrow` via `&GhostToken<'id>`, `&Perm<'id, T>`, or `SharedPerm<'id, T>`)
@@ -214,20 +212,13 @@ impl<'id, T> GhostCell<'id, T> {
         cells: [&'a Self; N],
         _token: &'a mut GhostToken<'id>,
     ) -> Option<[&'a mut T; N]> {
-        let size = size_of::<T>();
-        for i in 0..N {
-            let addr_i = (cells[i] as *const Self).addr();
-            for j in (i + 1)..N {
-                let addr_j = (cells[j] as *const Self).addr();
-                let overlaps = if size == 0 {
-                    addr_i == addr_j
-                } else {
-                    addr_i.abs_diff(addr_j) < size
-                };
-                if overlaps {
-                    return None;
-                }
-            }
+        // Equal-width ranges overlap iff a neighbouring pair overlaps in address
+        // order. Sort only the addresses so the returned borrows keep input order.
+        let mut addresses = cells.map(|cell| cell as *const Self as usize);
+        addresses.sort_unstable();
+        let width = size_of::<T>().max(1);
+        if addresses.iter().zip(addresses.iter().skip(1)).any(|(&a, &b)| b - a < width) {
+            return None;
         }
 
         // SAFETY:

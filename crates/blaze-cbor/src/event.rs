@@ -7,9 +7,9 @@
 use core::{alloc::Allocator, cmp::Ordering, fmt};
 
 use blaze_data::Int;
-use blaze_own::Vec;
+use blaze_own::{Erased, Vec, cap, replace_linear};
 
-use crate::{Error, Limits, Reader, major, wide, why, write};
+use crate::{Error, Limits, Reader, major, why, write};
 
 /// One step of a value.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -35,65 +35,71 @@ pub struct Item<'a> {
     pub event: Event<'a>,
 }
 
-/// What an open container takes next: one state, in place of a map flag and a key flag.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Due {
-    /// A list's next item.
-    Item,
-    /// A map's next key.
-    Key,
-    /// The value of the map's key just read.
-    Value,
-}
-
-impl Due {
-    /// The state of a container opened as a map (`map`) or a list.
-    fn opened(map: bool) -> Due {
-        if map { Due::Key } else { Due::Item }
-    }
-
-    fn is_map(self) -> bool {
-        self != Due::Item
-    }
-
-    /// The state after an item (a list's) or a value (a map's) was taken.
-    fn after_item(self) -> Due {
-        match self {
-            Due::Item => Due::Item,
-            Due::Key | Due::Value => Due::Key,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Frame {
-    /// Items (a map's: entries) still to come.
+    /// Entries still to come. Only a value consumes an entry, never its key.
     left: usize,
-    due: Due,
-    /// The previous key's encoded bytes, as a range; empty before the first.
+    /// Encoded key range. Lists use (0, 0). A new map starts with an empty
+    /// range after its head, which always occupies at least one byte.
     prev: (usize, usize),
 }
 
-/// Where a stream is in its one value.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// Nothing read or written yet.
-    Before,
-    /// The value has begun (it may also have ended: the stack says).
-    Begun,
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame>() == 24);
+
+impl Frame {
+    fn opened(left: usize, map: bool, at: usize) -> Self {
+        Self { left, prev: if map { (at, at) } else { (0, 0) } }
+    }
+
+    fn is_map(&self) -> bool {
+        self.prev.1 != 0
+    }
+
+    /// Even the empty key has a head. Its value advances the cursor by at
+    /// least one byte, including for empty containers. Failed steps roll back.
+    fn key_due(&self, at: usize) -> bool {
+        self.is_map() && (self.prev.0 == self.prev.1 || self.prev.1 < at)
+    }
+}
+
+/// Keep teardown local to the frames so it never borrows the input or output.
+struct Stack<A: Allocator> {
+    frames: cap::Vec<Frame>,
+    storage: A,
+}
+
+impl<A: Allocator> Stack<A> {
+    fn new(storage: A) -> Self {
+        Self { frames: cap::Vec::new(), storage }
+    }
+}
+
+impl<A: Allocator> Drop for Stack<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.frames, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 /// Bytes to events, one at a time, within [`Limits`]. A pull reader over the whole input (the
 /// input is one record already in memory), not a `feed`/`finish` codec: see the crate's docs.
 pub struct Decoder<'a, A: Allocator> {
     reader: Reader<'a>,
-    limits: Limits,
-    stack: Vec<Frame, A>,
-    place: Place,
+    most_depth: usize,
+    values_left: usize,
+    /// One byte per unread head, including keys and siblings in all ancestors.
+    heads_due: usize,
+    payload_left: usize,
+    stack: Stack<A>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Decoder<'static, &'static blaze_own::Inline<1024>>>() == 88);
+
 /// `(new, prev)` keys' encodings compared: the rule's refusal if `new` is not after `prev`.
-fn key_order(new: &[u8], prev: &[u8]) -> Result<(), &'static str> {
+fn key_order(bytes: &[u8], start: usize, end: usize, prev: (usize, usize)) -> Result<(), &'static str> {
+    let new = bytes.get(start..end).ok_or(why::KEY_ORDER)?;
+    let prev = bytes.get(prev.0..prev.1).ok_or(why::KEY_ORDER)?;
     if prev.is_empty() {
         return Ok(());
     }
@@ -110,7 +116,14 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         if input.len() > limits.most_bytes {
             return Err(Error { at: 0, why: why::TOO_LARGE });
         }
-        Ok(Decoder { reader: Reader::new(input), limits, stack: Vec::new_in(alloc), place: Place::Before })
+        Ok(Decoder {
+            reader: Reader::new(input),
+            most_depth: limits.most_depth,
+            values_left: Limits::MOST_VALUES - 1, // the root
+            heads_due: 1,
+            payload_left: limits.most_bytes.min(Limits::SHIPPED.most_bytes),
+            stack: Stack::new(alloc),
+        })
     }
 
     /// Where the next event starts.
@@ -125,26 +138,32 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     /// The next event; `None` once the one value has ended where the input does.
     pub fn next(&mut self) -> Result<Option<Item<'a>>, Error> {
         let at = self.reader.at;
-        match self.stack.last() {
-            Some(top) if top.left == 0 && top.due != Due::Value => {
-                let map = top.due.is_map();
-                self.stack.pop();
+        match self.stack.frames.as_slice().last() {
+            Some(top) if top.left == 0 => {
+                let map = top.is_map();
+                self.stack.frames.pop();
                 let event = if map { Event::EndMap } else { Event::EndList };
                 return Ok(Some(Item { at, event }));
             }
-            Some(top) if top.due == Due::Key => return self.key().map(Some),
+            Some(top) if top.key_due(at) => return self.key().map(Some),
             Some(_) => {}
-            None if self.place == Place::Begun => {
+            None if at != 0 => {
                 self.reader.end()?;
                 return Ok(None);
             }
-            None => self.place = Place::Begun,
+            None => {}
         }
-        if let Some(top) = self.stack.last_mut() {
-            top.left -= 1;
-            top.due = top.due.after_item();
+        // Commit the parent only after a successful read. A container value
+        // pushes a new frame, so remember the parent's index before reading.
+        let parent = self.stack.frames.len().checked_sub(1);
+        let item = self.value()?;
+        self.heads_due -= 1;
+        if let Some(index) = parent {
+            let error = Error { at, why: why::END_IN_VALUE };
+            let top = self.stack.frames.get_mut_at(index).ok_or(error)?;
+            top.left = top.left.checked_sub(1).ok_or(error)?;
         }
-        self.value().map(Some)
+        Ok(Some(item))
     }
 
     fn key(&mut self) -> Result<Item<'a>, Error> {
@@ -154,25 +173,73 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             Some(first) if first >> 5 != major::TEXT => return self.fail(start, why::KEY_NOT_TEXT),
             Some(_) => {}
         }
-        let key = self.reader.text(usize::MAX, why::TEXT_PAST_INPUT)?;
-        let end = self.reader.at;
-        let Some(top) = self.stack.last_mut() else { unreachable!("a key is read in a map") };
-        let input = self.reader.input;
-        if let Err(why) = key_order(&input[start..end], &input[top.prev.0..top.prev.1]) {
-            self.reader.at = start;
+        let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
+        let mut reader = self.payload_reader()?;
+        let key = reader.text(cap, reason)?;
+        let end = reader.at;
+        let Some(top) = self.stack.frames.as_mut_slice().last_mut() else {
+            return self.fail(start, why::NOT_MAP);
+        };
+        if let Err(why) = key_order(self.reader.input, start, end, top.prev) {
             return self.fail(start, why);
         }
+        self.reader.at = end;
+        self.payload_left -= key.len();
+        self.heads_due -= 1;
         top.prev = (start, end);
-        top.due = Due::Value;
         Ok(Item { at: start, event: Event::Key(key) })
     }
 
+    // Leave one byte per pending head, including a key's value and all
+    // ancestor siblings. Bound the whole string (head and payload) before
+    // UTF-8 validation or an owned copy, keeping offsets input-relative.
+    fn payload_reader(&self) -> Result<Reader<'a>, Error> {
+        let at = self.reader.at;
+        let error = Error { at, why: why::END_AT_VALUE };
+        let pending = self.heads_due.checked_sub(1).ok_or(error)?;
+        let end = self.reader.input.len().checked_sub(pending).ok_or(error)?;
+        let input = self.reader.input.get(..end).ok_or(error)?;
+        Ok(Reader { input, at })
+    }
+
+    // Check the budget at the head, before UTF-8 validation. When the rest of the
+    // input fits, let Reader diagnose impossible lengths as truncated input.
+    fn payload_cap(&self, past: &'static str) -> (usize, &'static str) {
+        if self.payload_left < self.reader.input.len() - self.reader.at {
+            (self.payload_left, why::TOO_MUCH_PAYLOAD)
+        } else {
+            (usize::MAX, past)
+        }
+    }
+
     fn open(&mut self, start: usize, len: usize, map: bool) -> Result<(), Error> {
-        if self.stack.len() >= self.limits.most_depth {
+        if self.stack.frames.len() >= self.most_depth {
             self.reader.at = start;
             return self.fail(start, why::TOO_DEEP);
         }
-        self.stack.push(Frame { left: len, due: Due::opened(map), prev: (0, 0) });
+        // Charge every child before exposing the length to a builder. Closing a
+        // container keeps its children in the tree, so never refund these slots.
+        let Some(left) = self.values_left.checked_sub(len) else {
+            self.reader.at = start;
+            return self.fail(start, why::TOO_MANY_VALUES);
+        };
+        // Reader checked the new count in isolation. Reserve space for siblings
+        // too, without walking the stack. The current head retires in next().
+        // At most two heads per charged value can be outstanding.
+        let children = if map { 2 * len } else { len };
+        if self.heads_due - 1 + children > self.reader.input.len() - self.reader.at {
+            self.reader.at = start;
+            return self.fail(start, if map { why::MAP_PAST_INPUT } else { why::ARRAY_PAST_INPUT });
+        }
+        let frame = Frame::opened(len, map, self.reader.at);
+        let erased = Erased::new(&self.stack.storage);
+        let pushed = with alloc = erased.handle() { self.stack.frames.try_push(frame) };
+        if pushed.is_err() {
+            self.reader.at = start;
+            return self.fail(start, why::ALLOCATION);
+        }
+        self.values_left = left;
+        self.heads_due += children;
         Ok(())
     }
 
@@ -194,21 +261,29 @@ impl<'a, A: Allocator> Decoder<'a, A> {
                     }
                 }
             }
-            major::BYTES => Event::Bytes(self.reader.bytes(usize::MAX, why::BYTES_PAST_INPUT)?),
-            major::TEXT => Event::Text(self.reader.text(usize::MAX, why::TEXT_PAST_INPUT)?),
+            major::BYTES => {
+                let (cap, reason) = self.payload_cap(why::BYTES_PAST_INPUT);
+                let mut reader = self.payload_reader()?;
+                let bytes = reader.bytes(cap, reason)?;
+                self.reader.at = reader.at;
+                self.payload_left -= bytes.len();
+                Event::Bytes(bytes)
+            }
+            major::TEXT => {
+                let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
+                let mut reader = self.payload_reader()?;
+                let text = reader.text(cap, reason)?;
+                self.reader.at = reader.at;
+                self.payload_left -= text.len();
+                Event::Text(text)
+            }
             major::ARRAY => {
                 let len = self.reader.array(usize::MAX, why::ARRAY_PAST_INPUT)?;
                 self.open(start, len, false)?;
                 Event::StartList { len }
             }
             major::MAP => {
-                let n = self.reader.number(major::MAP, why::NOT_ARRAY)?;
-                let left = wide(self.reader.input.len() - self.reader.at);
-                if n.checked_mul(2).is_none_or(|items| items > left) {
-                    self.reader.at = start;
-                    return self.fail(start, why::MAP_PAST_INPUT);
-                }
-                let len = usize::try_from(n).unwrap_or_else(|_| unreachable!("checked against the input"));
+                let len = self.reader.map(usize::MAX, why::MAP_PAST_INPUT)?;
                 self.open(start, len, true)?;
                 Event::StartMap { len }
             }
@@ -237,21 +312,23 @@ impl<'a, A: Allocator> Decoder<'a, A> {
                 return self.fail(start, why::END_IN_VALUE);
             }
         };
-        let bits = raw.iter().fold(0u64, |n, byte| (n << 8) | u64::from(*byte));
-        let low = |n: u64| u32::try_from(n).unwrap_or_else(|_| unreachable!("as many bytes as asked"));
-        let (x, refused) = match size {
-            2 => {
-                let half = u16::try_from(bits).unwrap_or_else(|_| unreachable!("two bytes"));
+        let (x, refused) = match *raw {
+            [a, b] => {
+                let half = u16::from_be_bytes([a, b]);
                 let x = write::from_half(half);
                 (x, x.is_nan() && half != write::NAN_HALF)
             }
-            4 => {
-                let x = f64::from(f32::from_bits(low(bits)));
+            [a, b, c, d] => {
+                let x = f64::from(f32::from_be_bytes([a, b, c, d]));
                 (x, x.is_nan() || write::to_half(x).is_some())
             }
-            _ => {
-                let x = f64::from_bits(bits);
+            [a, b, c, d, e, f, g, h] => {
+                let x = f64::from_be_bytes([a, b, c, d, e, f, g, h]);
                 (x, x.is_nan() || write::to_half(x).is_some() || write::to_single(x).is_some())
+            }
+            _ => {
+                self.reader.at = start;
+                return self.fail(start, why::END_IN_VALUE);
             }
         };
         if refused {
@@ -268,10 +345,29 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     }
 }
 
+#[test]
+fn payload_is_charged_before_utf8_and_only_once() {
+    let storage = blaze_own::Inline::<1024>::new();
+    let bytes = [0xa1, 0x61, b'k', 0x82, 0x41, 1, 0x61, 0xff];
+    let limits = Limits { most_bytes: usize::MAX, ..Limits::SHIPPED };
+    let mut decoder = crate::must_ok(Decoder::new_in(&bytes, limits, &storage), "create decoder");
+    assert_eq!(decoder.payload_left, Limits::SHIPPED.most_bytes);
+    // Exercise the boundary without a 256 MiB fixture.
+    decoder.payload_left = 2;
+    for _ in 0..4 {
+        assert!(crate::must_ok(decoder.next(), "decode event").is_some());
+    }
+    for _ in 0..2 {
+        assert_eq!(decoder.next(), Err(Error { at: 6, why: why::TOO_MUCH_PAYLOAD }));
+        assert_eq!(decoder.at(), 6);
+        assert_eq!(decoder.payload_left, 0);
+    }
+}
+
 /// `Ok` when `bytes` are exactly one value in this crate's encoding within `limits`: every
 /// rule of the crate's docs held, keys text in their order and none twice, nothing after the
 /// value. Otherwise the first offence and its offset, the [`Error`] [`crate::read_in`] gives
-/// for the same bytes. Reads as [`Decoder`] does and builds nothing: only the decoder's stack
+/// for the same bytes, barring allocation failures. Builds only the [`Decoder`]'s stack
 /// of open containers, in `alloc`. The check a test or a peer holds bytes written by hand to
 /// (blaze-launch's wire), with no type to read them into.
 pub fn check<A: Allocator>(bytes: &[u8], limits: Limits, alloc: A) -> Result<(), Error> {
@@ -320,7 +416,7 @@ impl core::error::Error for StreamError {}
 /// Events to deterministic bytes appended to `out`; its stack in its own allocator.
 pub struct Encoder<'o, A: Allocator, S: Allocator> {
     out: &'o mut Vec<u8, A>,
-    stack: Vec<Frame, S>,
+    stack: Stack<S>,
     count: usize,
     written: Written,
 }
@@ -343,7 +439,7 @@ impl Written {
 
 impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
     pub fn new_in(out: &'o mut Vec<u8, A>, alloc: S) -> Encoder<'o, A, S> {
-        Encoder { out, stack: Vec::new_in(alloc), count: 0, written: Written::Open }
+        Encoder { out, stack: Stack::new(alloc), count: 0, written: Written::Open }
     }
 
     fn fail(&self, what: StreamWhat) -> Result<(), StreamError> {
@@ -351,8 +447,9 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
     }
 
     pub fn event(&mut self, event: &Event<'_>) -> Result<(), StreamError> {
+        let Some(next) = self.count.checked_add(1) else { return self.fail(StreamWhat::TooMany) };
         let result = self.step(event);
-        self.count += 1;
+        self.count = next;
         result
     }
 
@@ -360,68 +457,64 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         if self.written == Written::Whole {
             return self.fail(StreamWhat::AfterEnd);
         }
-        match *event {
-            Event::EndList | Event::EndMap => {
-                let map = matches!(event, Event::EndMap);
-                let Some(top) = self.stack.last() else { return self.fail(StreamWhat::Unbalanced) };
-                if top.due.is_map() != map {
-                    return self.fail(StreamWhat::Unbalanced);
-                }
-                if top.left != 0 || top.due == Due::Value {
-                    return self.fail(StreamWhat::TooFew);
-                }
-                self.stack.pop();
-                self.written = Written::after(self.stack.is_empty());
-                return Ok(());
+        let Some((head, payload)) = event.parts() else {
+            let map = matches!(event, Event::EndMap);
+            let Some(top) = self.stack.frames.as_slice().last() else { return self.fail(StreamWhat::Unbalanced) };
+            if top.is_map() != map {
+                return self.fail(StreamWhat::Unbalanced);
             }
-            Event::Key(key) => {
-                let start = self.out.len();
-                match self.stack.last() {
-                    Some(top) if top.due == Due::Key => {}
-                    _ => return self.fail(StreamWhat::KeyNotDue),
-                }
-                write::text(self.out, key);
-                let Some(top) = self.stack.last_mut() else { unreachable!("seen above") };
-                let end = self.out.len();
-                let bytes = self.out.as_slice();
-                if let Err(why) = key_order(&bytes[start..end], &bytes[top.prev.0..top.prev.1]) {
-                    self.out.truncate(start);
-                    let what = if why == why::KEY_TWICE { StreamWhat::KeyTwice } else { StreamWhat::KeyOrder };
-                    return self.fail(what);
-                }
-                top.prev = (start, end);
-                top.due = Due::Value;
-                return Ok(());
+            if top.left != 0 {
+                return self.fail(StreamWhat::TooFew);
             }
-            _ => {}
+            self.stack.frames.pop();
+            self.written = Written::after(self.stack.frames.is_empty());
+            return Ok(());
+        };
+
+        let start = self.out.len();
+        if matches!(event, Event::Key(_)) {
+            let Some(top) = self.stack.frames.as_mut_slice().last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
+            if !top.key_due(start) {
+                return self.fail(StreamWhat::KeyNotDue);
+            }
+            if top.left == 0 {
+                return self.fail(StreamWhat::TooMany);
+            }
+            head.append(self.out, payload);
+            let end = self.out.len();
+            if let Err(why) = key_order(self.out.as_slice(), start, end, top.prev) {
+                self.out.truncate(start);
+                let what = if why == why::KEY_TWICE { StreamWhat::KeyTwice } else { StreamWhat::KeyOrder };
+                return self.fail(what);
+            }
+            top.prev = (start, end);
+            return Ok(());
         }
-        match self.stack.last_mut() {
-            Some(top) if top.due == Due::Key => return self.fail(StreamWhat::KeyDue),
-            Some(top) if top.left == 0 => return self.fail(StreamWhat::TooMany),
-            Some(top) => {
-                top.left -= 1;
-                top.due = top.due.after_item();
+
+        // Reserve a child frame before committing bytes or consuming a parent slot.
+        if let Some(top) = self.stack.frames.as_slice().last() {
+            if top.key_due(start) {
+                return self.fail(StreamWhat::KeyDue);
             }
-            None => {}
+            if top.left == 0 {
+                return self.fail(StreamWhat::TooMany);
+            }
         }
-        match *event {
-            Event::Null => write::null(self.out),
-            Event::Bool(b) => write::boolean(self.out, b),
-            Event::Int(n) => write::int(self.out, n),
-            Event::Float(x) => write::float(self.out, x),
-            Event::Bytes(b) => write::bytes(self.out, b),
-            Event::Text(t) => write::text(self.out, t),
-            Event::StartList { len } => {
-                write::array(self.out, wide(len));
-                self.stack.push(Frame { left: len, due: Due::opened(false), prev: (0, 0) });
-            }
-            Event::StartMap { len } => {
-                write::map(self.out, wide(len));
-                self.stack.push(Frame { left: len, due: Due::opened(true), prev: (0, 0) });
-            }
-            Event::Key(_) | Event::EndList | Event::EndMap => unreachable!("handled above"),
+        let erased = Erased::new(&self.stack.storage);
+        if matches!(event, Event::StartList { .. } | Event::StartMap { .. }) {
+            with alloc = erased.handle() { self.stack.frames.reserve(1); }
         }
-        self.written = Written::after(self.stack.is_empty());
+        head.append(self.out, payload);
+        if let Some(top) = self.stack.frames.as_mut_slice().last_mut() {
+            top.left -= 1;
+        }
+        if let Event::StartList { len } | Event::StartMap { len } = *event {
+            let map = matches!(event, Event::StartMap { .. });
+            with alloc = erased.handle() {
+                self.stack.frames.push(Frame::opened(len, map, self.out.len()));
+            }
+        }
+        self.written = Written::after(self.stack.frames.is_empty());
         Ok(())
     }
 

@@ -11,9 +11,11 @@
 //!
 //! A driver over Metal.
 use core::ptr::NonNull;
+use std::sync::Mutex;
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
-use harness_native_render::gpu::{Dev, Tex};
+use harness_native_render::gpu::{Dev, MAX_FRAME_PIXELS, PIXEL_FORMAT, Tex};
+use harness_native_render::hdr::WHITE_NITS;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
@@ -29,8 +31,15 @@ pub enum HdrError {
     Pipeline(Retained<NSError>),
     NoQueue,
     NoPeakBuffer,
+    PeakLock(String),
     NoCommandBuffer,
     NoComputeEncoder,
+    InvalidThreadgroup { width: usize, limit: usize },
+    Incomplete { status: usize },
+    InvalidDimensions { w: usize, h: usize },
+    SourceSize { actual: (usize, usize), w: usize, h: usize },
+    InvalidTexture { role: &'static str, reason: &'static str },
+    TextureFormat { role: &'static str, actual: MTLPixelFormat, expected: MTLPixelFormat },
     /// The planes handed in are not the sizes a `w x h` frame's are.
     Planes { luma: (usize, usize), chroma: (usize, usize), w: usize, h: usize },
     /// The pass ran and failed (Metal's words).
@@ -46,8 +55,23 @@ impl Show for HdrError {
             HdrError::Pipeline(e) => _ = out.str("P010 pipeline: ").put_display(&**e),
             HdrError::NoQueue => _ = out.str("no Metal command queue"),
             HdrError::NoPeakBuffer => _ = out.str("no peak buffer"),
+            HdrError::PeakLock(why) => _ = out.str("peak buffer lock: ").str(why),
             HdrError::NoCommandBuffer => _ = out.str("no command buffer"),
             HdrError::NoComputeEncoder => _ = out.str("no compute encoder"),
+            HdrError::InvalidThreadgroup { width, limit } => {
+                out.str("invalid execution width ").int(*width).str(" for threadgroup limit ").int(*limit);
+            }
+            HdrError::Incomplete { status } => _ = out.str("P010 did not complete, Metal status ").int(*status),
+            HdrError::InvalidDimensions { w, h } => {
+                out.str("invalid P010 size ").int(*w).byte(b'x').int(*h).str(" (expected positive even i32 dimensions)");
+            }
+            HdrError::SourceSize { actual, w, h } => {
+                out.str("source is ").int(actual.0).byte(b'x').int(actual.1).str(", expected ").int(*w).byte(b'x').int(*h);
+            }
+            HdrError::InvalidTexture { role, reason } => _ = out.str(role).str(" texture ").str(reason),
+            HdrError::TextureFormat { role, actual, expected } => {
+                out.str(role).str(" texture format is ").debug(actual).str(", expected ").debug(expected);
+            }
             HdrError::Planes { luma, chroma, w, h } => {
                 out.str("planes [(").int(luma.0).str(", ").int(luma.1).str("), (").int(chroma.0).str(", ").int(chroma.1);
                 out.str(")] for a ").int(*w).byte(b'x').int(*h).str(" frame (want luma ").int(*w).byte(b'x').int(*h);
@@ -58,10 +82,24 @@ impl Show for HdrError {
     }
 }
 
-/// Nits of SDR reference white (BT.2408).
-pub const WHITE_NITS: f32 = 203.0;
 /// The mastering display's peak, nits; brighter is clipped here.
 pub const PEAK_NITS: f32 = 1000.0;
+/// The renderer grades frames for this target before the HDR or SDR readout.
+pub const HEADROOM: f32 = PEAK_NITS / WHITE_NITS;
+/// Maximum single Metal texture edge accepted by the HDR10 P010 pass.
+const MAX_EDGE: usize = 16_384;
+
+/// Whether `(w, h)` is a valid 4:2:0 P010 frame size: positive, even, within Metal's edge and pixel caps,
+/// and representable as `i32` for shader coordinates.
+pub(crate) fn valid_dimensions(w: usize, h: usize) -> bool {
+    (2..=MAX_EDGE).contains(&w)
+        && (2..=MAX_EDGE).contains(&h)
+        && w % 2 == 0
+        && h % 2 == 0
+        && i32::try_from(w).is_ok()
+        && i32::try_from(h).is_ok()
+        && w.checked_mul(h).is_some_and(|n| n <= MAX_FRAME_PIXELS)
+}
 
 const KERNEL: &str = r#"
 #include <metal_stdlib>
@@ -85,19 +123,25 @@ static float pq(float nits) {
 static float3 hdr(texture2d<half, access::read> t, int x, int y, constant Params& p, thread float& nits) {
     uint2 at = uint2(clamp(x, 0, int(p.w) - 1), clamp(y, 0, int(p.h) - 1));
     float3 s = float3(t.read(at).rgb);
+    // Sanitize NaN/Inf half-float pixels before matrix math so +Inf/-Inf cannot produce NaN or poison peak_nits.
+    s = clamp(select(float3(0.0f), s, !isnan(s)), -65504.0f, 65504.0f);
     float3 l = float3(srgb_linear(s.r), srgb_linear(s.g), srgb_linear(s.b));
     // BT.709 to BT.2020 primaries, linear light (ITU-R BT.2087).
     float3 r = float3(dot(float3(0.627404f, 0.329283f, 0.043313f), l),
                       dot(float3(0.069097f, 0.919540f, 0.011362f), l),
                       dot(float3(0.016391f, 0.088013f, 0.895595f), l));
     float3 n = min(max(r, 0.0f) * p.white, p.peak);
+    n = select(float3(0.0f), n, isfinite(n));
     nits = max(nits, max(n.r, max(n.g, n.b)));
     return float3(pq(n.r), pq(n.g), pq(n.b));
 }
 
 static float luma(float3 c) { return dot(float3(0.2627f, 0.6780f, 0.0593f), c); }
 // A 10-bit code, MSB-aligned in 16 bits, as the unorm value that stores those exact bits.
-static float code(float v) { return float(ushort(clamp(rint(v), 4.0f, 1019.0f)) << 6) / 65535.0f; }
+static float code(float v) {
+    float safe = isfinite(v) ? v : 4.0f;
+    return float(ushort(clamp(rint(safe), 4.0f, 1019.0f)) << 6) / 65535.0f;
+}
 
 // One thread per 2x2 block: four luma samples and one chroma pair, filtered [1 2 1] across (left sited) and averaged
 // down the two rows.
@@ -124,6 +168,7 @@ kernel void p010(texture2d<half, access::read> src [[texture(0)]],
     chroma_plane.write(float4(cb, cr, 0.0f, 0.0f), g);
     // Non-negative floats order as their bits do: one atomic per SIMD group for the frame's brightest pixel.
     float m = simd_max(nits);
+    m = isfinite(m) ? max(m, 0.0f) : 0.0f;
     if (simd_is_first()) atomic_fetch_max_explicit(top, as_type<uint>(m), memory_order_relaxed);
 }
 "#;
@@ -140,31 +185,89 @@ struct Params {
 pub struct P010 {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    top: Retained<ProtocolObject<dyn MTLBuffer>>,
+    top: Mutex<Retained<ProtocolObject<dyn MTLBuffer>>>,
     w: u32,
     h: u32,
 }
 
+fn peak_word(buffer: &ProtocolObject<dyn MTLBuffer>) -> Option<NonNull<u32>> {
+    if buffer.storageMode() != MTLStorageMode::Shared || buffer.length() < core::mem::size_of::<u32>() {
+        return None;
+    }
+    // SAFETY: MTLBuffer.contents returns void*. Request the raw ABI type so a null
+    // result can be rejected before constructing the binding's NonNull.
+    let raw: *mut core::ffi::c_void = unsafe { objc2::msg_send![buffer, contents] };
+    NonNull::new(raw.cast::<u32>()).filter(|p| p.as_ptr().is_aligned())
+}
+
 impl P010 {
     pub fn new(dev: &Dev, w: u32, h: u32) -> Result<Self, HdrError> {
+        let wu = usize::try_from(w).unwrap_or(usize::MAX);
+        let hu = usize::try_from(h).unwrap_or(usize::MAX);
+        if !valid_dimensions(wu, hu) {
+            return Err(HdrError::InvalidDimensions { w: wu, h: hu });
+        }
         let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(KERNEL), None).map_err(HdrError::Kernel)?;
         let f = lib.newFunctionWithName(&NSString::from_str("p010")).ok_or(HdrError::NoFunction)?;
         let pso = dev.newComputePipelineStateWithFunction_error(&f).map_err(HdrError::Pipeline)?;
         let queue = dev.newCommandQueue().ok_or(HdrError::NoQueue)?;
         let top = dev.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared).ok_or(HdrError::NoPeakBuffer)?;
-        // SAFETY: a 4-byte shared buffer, written before any GPU use.
-        unsafe { top.contents().cast::<u32>().write(0) };
-        Ok(Self { queue, pso, top, w, h })
+        let word = peak_word(&top).ok_or(HdrError::NoPeakBuffer)?;
+        // SAFETY: checked aligned, writable shared word in a new buffer with no other users.
+        unsafe { word.write(0) };
+        Ok(Self { queue, pso, top: Mutex::new(top), w, h })
     }
 
     /// Convert one rendered frame (the renderer has finished with `src`) into a pixel buffer's planes, `luma` (`R16Unorm`,
     /// `w x h`) and `chroma` (`RG16Unorm`, `w/2 x h/2`), and wait for it, so `src` can be drawn over next.
     pub fn convert(&self, src: &Tex, luma: &Tex, chroma: &Tex) -> Result<(), HdrError> {
         let sizes = [(luma.width(), luma.height()), (chroma.width(), chroma.height())];
-        let (w, h) = (self.w as usize, self.h as usize);
-        if sizes != [(w, h), (w / 2, h / 2)] {
-            return Err(HdrError::Planes { luma: sizes[0], chroma: sizes[1], w, h });
+        let w = usize::try_from(self.w).unwrap_or(usize::MAX);
+        let h = usize::try_from(self.h).unwrap_or(usize::MAX);
+        if !valid_dimensions(w, h) {
+            return Err(HdrError::InvalidDimensions { w, h });
         }
+        let actual = (src.width(), src.height());
+        if actual != (w, h) {
+            return Err(HdrError::SourceSize { actual, w, h });
+        }
+        if sizes != [(w, h), (w / 2, h / 2)] {
+            let [luma, chroma] = sizes;
+            return Err(HdrError::Planes { luma, chroma, w, h });
+        }
+        let device = self.queue.device();
+        for (role, texture, expected, usage) in [
+            ("source", src, PIXEL_FORMAT, MTLTextureUsage::ShaderRead),
+            ("luma", luma, MTLPixelFormat::R16Unorm, MTLTextureUsage::ShaderWrite),
+            ("chroma", chroma, MTLPixelFormat::RG16Unorm, MTLTextureUsage::ShaderWrite),
+        ] {
+            if Retained::as_ptr(&texture.device()) != Retained::as_ptr(&device) {
+                return Err(HdrError::InvalidTexture { role, reason: "belongs to a different Metal device" });
+            }
+            if texture.textureType() != MTLTextureType::Type2D {
+                return Err(HdrError::InvalidTexture { role, reason: "must be 2D" });
+            }
+            if texture.isFramebufferOnly() {
+                return Err(HdrError::InvalidTexture { role, reason: "is framebuffer-only" });
+            }
+            let actual = texture.pixelFormat();
+            if actual != expected {
+                return Err(HdrError::TextureFormat { role, actual, expected });
+            }
+            let flags = texture.usage();
+            if !flags.is_empty() && !flags.contains(usage) {
+                let reason = if usage == MTLTextureUsage::ShaderRead { "requires ShaderRead usage" } else { "requires ShaderWrite usage" };
+                return Err(HdrError::InvalidTexture { role, reason });
+            }
+        }
+        let tg = self.pso.threadExecutionWidth();
+        let limit = self.pso.maxTotalThreadsPerThreadgroup();
+        if tg == 0 || tg > limit {
+            return Err(HdrError::InvalidThreadgroup { width: tg, limit });
+        }
+        // Serialize all GPU writes and CPU reads through completion, including calls
+        // from different threads sharing this P010. Poison prevents reuse after unwind.
+        let top = self.top.lock().map_err(|why| HdrError::PeakLock(why.to_string()))?;
         let cmd = self.queue.commandBuffer().ok_or(HdrError::NoCommandBuffer)?;
         let enc = cmd.computeCommandEncoder().ok_or(HdrError::NoComputeEncoder)?;
         let p = Params { w: self.w, h: self.h, white: WHITE_NITS, peak: PEAK_NITS };
@@ -176,17 +279,16 @@ impl P010 {
             enc.setTexture_atIndex(Some(src), 0);
             enc.setTexture_atIndex(Some(luma), 1);
             enc.setTexture_atIndex(Some(chroma), 2);
-            enc.setBuffer_offset_atIndex(Some(&self.top), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&**top), 0, 0);
             enc.setBytes_length_atIndex(
                 NonNull::from(&p).cast(),
                 core::mem::size_of::<Params>(),
                 1,
             );
         }
-        let tg = self.pso.threadExecutionWidth();
         enc.dispatchThreads_threadsPerThreadgroup(
-            MTLSize { width: (self.w / 2) as usize, height: (self.h / 2) as usize, depth: 1 },
-            MTLSize { width: tg, height: (self.pso.maxTotalThreadsPerThreadgroup() / tg).max(1), depth: 1 },
+            MTLSize { width: w / 2, height: h / 2, depth: 1 },
+            MTLSize { width: tg, height: limit / tg, depth: 1 },
         );
         enc.endEncoding();
         cmd.commit();
@@ -194,12 +296,20 @@ impl P010 {
         if let Some(e) = cmd.error() {
             return Err(HdrError::Pass(e));
         }
+        let status = cmd.status();
+        if status != MTLCommandBufferStatus::Completed {
+            return Err(HdrError::Incomplete { status: status.0 });
+        }
         Ok(())
     }
 
     /// The brightest pixel of every frame so far, nits (after the clip).
+    /// Returns NaN if the pass was interrupted or its shared buffer is unavailable.
     pub fn peak_nits(&self) -> f32 {
-        // SAFETY: the 4-byte shared buffer, not being written (no pass in flight).
-        f32::from_bits(unsafe { self.top.contents().cast::<u32>().read() })
+        let Ok(top) = self.top.lock() else { return f32::NAN };
+        let Some(word) = peak_word(&top) else { return f32::NAN };
+        // SAFETY: aligned word initialized in new, kept live and excluded from every
+        // GPU dispatch by the guard until this read completes.
+        f32::from_bits(unsafe { word.read() })
     }
 }

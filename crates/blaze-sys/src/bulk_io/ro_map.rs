@@ -79,7 +79,9 @@ impl SealedRoMap {
                 NumberOfBytes: len,
             };
             // SAFETY: INVALID is the current-process pseudo-handle and range describes our view.
-            let _ = unsafe { PrefetchVirtualMemory(Handle::INVALID, 1, &range, 0) };
+            if !unsafe { PrefetchVirtualMemory(Handle::INVALID, 1, &range, 0) }.is_true() {
+                // Demand paging still supplies the bytes if Windows declines prefetch.
+            }
             stats.mmap_ro_maps = stats.mmap_ro_maps.saturating_add(1);
             Ok(Self { base: base.cast(), len })
         }
@@ -109,12 +111,7 @@ impl SealedRoMap {
         {
             let file = openat(dir, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
                 .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
-            let stat = stat_fd(file.fd()).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
-            let size = u64::try_from(stat.st_size).map_err(|_| BulkError::InvalidArg {
-                op: BulkOp::Stat,
-                what: "negative file length",
-            })?;
-            let len = checked_len(size)?;
+            let len = checked_len(file_size(file.fd())?)?;
             // SAFETY: caller upholds the immutable backing-file contract.
             unsafe { Self::from_fd(file.fd(), len, stats) }
         }
@@ -144,15 +141,10 @@ impl SealedRoMap {
             if len == 0 {
                 return Ok(Self::empty());
             }
-            if len > isize::MAX as usize {
+            if len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
                 return Err(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" });
             }
-            let stat = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
-            let file_size = u64::try_from(stat.st_size).map_err(|_| BulkError::InvalidArg {
-                op: BulkOp::Stat,
-                what: "negative file length",
-            })?;
-            if (len as u64) > file_size {
+            if crate::usize_to_u64(len) > file_size(fd)? {
                 return Err(BulkError::InvalidArg {
                     op: BulkOp::RoMap,
                     what: "mapping length exceeds file size",
@@ -163,9 +155,13 @@ impl SealedRoMap {
                 .map_err(|errno| BulkError::Os { op: BulkOp::RoMap, errno })?;
             #[cfg(target_os = "linux")]
             // SAFETY: base and len describe the live mapping.
-            let _ = unsafe { madvise(base, len, Advice::HugePage) };
+            if let Err(_errno) = unsafe { madvise(base, len, Advice::HugePage) } {
+                // The mapping works with ordinary pages when huge pages are unavailable.
+            }
             // SAFETY: base and len describe the live mapping.
-            let _ = unsafe { madvise(base, len, Advice::WillNeed) };
+            if let Err(_errno) = unsafe { madvise(base, len, Advice::WillNeed) } {
+                // Demand paging still supplies the bytes if the kernel declines read-ahead.
+            }
             stats.mmap_ro_maps = stats.mmap_ro_maps.saturating_add(1);
             Ok(Self { base, len })
         }
@@ -214,9 +210,23 @@ impl SealedRoMap {
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 fn checked_len(size: u64) -> Result<usize, BulkError> {
-    usize::try_from(size).ok().filter(|&len| len <= isize::MAX as usize).ok_or(
-        BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" },
-    )
+    match isize::try_from(size) {
+        Ok(len) => Ok(len.unsigned_abs()),
+        Err(_overflow) => Err(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" }),
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+#[blaze::noalloc]
+fn file_size(fd: Fd) -> Result<u64, BulkError> {
+    let size = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?.st_size;
+    if size < 0 {
+        return Err(BulkError::InvalidArg { op: BulkOp::Stat, what: "negative file length" });
+    }
+    Ok(u64::from_ne_bytes(size.to_ne_bytes()))
 }
 
 impl AsRef<[u8]> for SealedRoMap {
@@ -241,10 +251,14 @@ impl Drop for SealedRoMap {
                 all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
             ))]
             // SAFETY: this is our mapping and no borrows survive Drop.
-            let _ = unsafe { munmap(self.base, self.len) };
+            if let Err(_errno) = unsafe { munmap(self.base, self.len) } {
+                // Drop cannot report a leaked mapping. The OS removes it at process exit.
+            }
             #[cfg(windows)]
             // SAFETY: this is our view and no borrows survive Drop.
-            let _ = unsafe { crate::windows::memory::unmap_view(self.base.cast()) };
+            if let Err(_error) = unsafe { crate::windows::memory::unmap_view(self.base.cast()) } {
+                // Drop cannot report a leaked view. Windows removes it at process exit.
+            }
         }
     }
 }

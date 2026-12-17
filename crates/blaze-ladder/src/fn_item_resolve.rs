@@ -142,7 +142,7 @@ fn resolve_fn_item<'g, P: FrontEnd>(
         Ok(resolved) => Ok(resolved),
         Err(ResolveError::NoImpl { trait_, .. }) => match language_body_past_no_impl(program, caller, target, trait_, ground)? {
             Some(LanguageBody::Redirect(item, args)) => Ok((item, args)),
-            Some(_) => Ok((target.item, target.args)),
+            Some(LanguageBody::OwnKey | LanguageBody::Built | LanguageBody::Callable) => Ok((target.item, target.args)),
             None => Err(NoteError::Resolve(ResolveError::NoImpl { trait_, item: target.item })),
         },
         Err(error) => Err(NoteError::Resolve(error)),

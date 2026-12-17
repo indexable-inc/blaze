@@ -15,10 +15,9 @@ doctest = false
 
 # Zero third-party crates.
 [dependencies]
-# Ownership rows and checked body records. The writer uses the caller's allocator.
+# Checked AIR bodies and ownership rows.
+blaze-air.workspace = true
 blaze-flow.workspace = true
-blaze-format = { path = "../blaze-format", default-features = false }
-blaze-lir.workspace = true
 # `Vec`: every column, queue and the work stack, in the allocator the caller gives; no `alloc`.
 blaze-own.workspace = true
 # `HashMap` and `ByHash`: the one hash table (rule 30). By path, not the workspace entry, which
@@ -37,7 +36,7 @@ blaze-format-core.workspace = true
 blaze-machine = { workspace = true, optional = true }
 blaze-formal = { workspace = true, optional = true }
 blaze-lint-defs = { workspace = true, optional = true }
-blaze-regex = { workspace = true, optional = true }
+blaze-regex-dfa = { workspace = true, optional = true }
 edition.workspace = true
 
 [features]
@@ -51,7 +50,7 @@ contracts = ["dep:blaze-formal"]
 machine-check = ["dep:blaze-machine"]
 # Late typed lint dispatch (`check_with_typed_lints`, `ActiveLintMask`, `blaze-lint-defs`).
 typed-lints = ["dep:blaze-lint-defs"]
-regex = ["dep:blaze-regex"]
+regex = ["dep:blaze-regex-dfa"]
 # `fixture` (a hand-written world and body builder, on `std`, its allocator the test heap
 # `blaze_own::testing::heap()`) for `examples/cost.rs`; always on under `cfg(test)`.
 testing = ["blaze-own/testing"]

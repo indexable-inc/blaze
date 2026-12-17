@@ -57,16 +57,18 @@ fn alloc() -> Alloc<'static> {
 
 fn record(platform: Platform, value: u8, min_len: usize) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(alloc());
-    if platform.is_x86_64() {
-        emitted.code.extend_from_slice(&[0xB8, value, 0, 0, 0]); // mov eax, imm32
-        emitted.code.resize(min_len.saturating_sub(1).max(5), 0x90);
-        emitted.code.push(0xC3);
-    } else {
-        emitted.code.extend_from_slice(&(0x5280_0000u32 | (u32::from(value) << 5)).to_le_bytes());
-        while emitted.code.len() + 4 < min_len {
-            emitted.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+    with alloc = emitted.allocator() {
+        if platform.is_x86_64() {
+            emitted.code.extend_from_slice(&[0xB8, value, 0, 0, 0]); // mov eax, imm32
+            emitted.code.resize(min_len.saturating_sub(1).max(5), 0x90);
+            emitted.code.push(0xC3);
+        } else {
+            emitted.code.extend_from_slice(&(0x5280_0000u32 | (u32::from(value) << 5)).to_le_bytes());
+            while emitted.code.len() + 4 < min_len {
+                emitted.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+            }
+            emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         }
-        emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
     }
     declare(&mut emitted, &BasicDeclares).unwrap();
     let sealed = if platform.is_x86_64() { seal_x86_64(emitted) } else { seal(emitted) }.unwrap();
@@ -223,7 +225,12 @@ struct Store {
 fn executable_tear_size(fault: Option<StorageFault>) -> Option<usize> {
     match fault {
         Some(StorageFault::TornTail { artifact_slot: 0, keep_bytes, .. }) => Some(keep_bytes),
-        _ => None,
+        Some(StorageFault::TornTail { .. })
+        | Some(StorageFault::MissingArtifact { .. })
+        | Some(StorageFault::StaleManifestRoot { .. })
+        | Some(StorageFault::ReorderedSync { .. })
+        | Some(StorageFault::CrashMidGc { .. })
+        | None => None,
     }
 }
 
@@ -464,7 +471,7 @@ fn exercise(tape: &Tape, plant: impl Planted<PatchPlant>) -> Result<(), Violatio
         let torn = StorageFault::TornTail {
             artifact_slot: 0, keep_bytes: TORN_WRITE_BYTES, granularity: TearGranularity::AnyByte,
         };
-        edit(&mut tiny, a, &record(platform, 29, 0), None, tape, Some(torn), &plant)?;
+        edit(&mut tiny, a, record(platform, 29, 0).as_slice(), None, tape, Some(torn), &plant)?;
         for (value, fault) in [
             StorageFault::MissingArtifact { artifact_slot: 0 },
             StorageFault::TornTail { artifact_slot: 1, keep_bytes: TORN_WRITE_BYTES, granularity: TearGranularity::AnyByte },
@@ -472,16 +479,16 @@ fn exercise(tape: &Tape, plant: impl Planted<PatchPlant>) -> Result<(), Violatio
             StorageFault::ReorderedSync { promote_slot: 1, defer_slot: 0 },
             StorageFault::CrashMidGc { phase: 1 },
         ].into_iter().enumerate() {
-            edit(&mut tiny, a, &record(platform, 40 + value as u8, 0), None, tape, Some(fault), &plant)?;
+            edit(&mut tiny, a, record(platform, 40 + value as u8, 0).as_slice(), None, tape, Some(fault), &plant)?;
         }
-        edit(&mut tiny, a, &record(platform, 31, 0), None, tape, fault, &plant)?;
+        edit(&mut tiny, a, record(platform, 31, 0).as_slice(), None, tape, fault, &plant)?;
         if first_growth <= pool {
-            edit(&mut tiny, a, &record(platform, 32, min_slot_cap as usize + 4), None, tape, None, &plant)?;
+            edit(&mut tiny, a, record(platform, 32, min_slot_cap as usize + 4).as_slice(), None, tape, None, &plant)?;
         }
         let files = &tiny.files;
         let slots = files.clean_slots().unwrap();
         let too_large = record(platform, 32, pool as usize + 4);
-        let changes = [(a, read(&too_large).unwrap())];
+        let changes = [(a, read(too_large.as_slice()).unwrap())];
         let image = &files.executable.as_ref().unwrap().image;
         if !matches!(
             plan_records_par_incremental_patch(image, &slots, &changes, alloc(), &SequentialExportRunner).unwrap(),
@@ -496,13 +503,13 @@ fn exercise(tape: &Tape, plant: impl Planted<PatchPlant>) -> Result<(), Violatio
             overflow_pool_bytes: 5 * first_growth, ..config
         }, cold_keep_bytes)?;
         let start = reuse.files.clean_slots().unwrap().overflow_range().start;
-        edit(&mut reuse, a, &record(platform, 33, min_slot_cap as usize + 4), Some(start), tape, None, &plant)?;
-        edit(&mut reuse, a, &record(platform, 34, first_growth as usize + 4), Some(start + first_growth), tape, None, &plant)?;
-        edit(&mut reuse, b, &record(platform, 35, min_slot_cap as usize + 4), Some(start), tape, None, &plant)?;
+        edit(&mut reuse, a, record(platform, 33, min_slot_cap as usize + 4).as_slice(), Some(start), tape, None, &plant)?;
+        edit(&mut reuse, a, record(platform, 34, first_growth as usize + 4).as_slice(), Some(start + first_growth), tape, None, &plant)?;
+        edit(&mut reuse, b, record(platform, 35, min_slot_cap as usize + 4).as_slice(), Some(start), tape, None, &plant)?;
         let slots = reuse.files.clean_slots().unwrap();
         let image = &reuse.files.executable.as_ref().unwrap().image;
         let grow_again = record(platform, 36, first_growth as usize + 4);
-        let changed = [(b, read(&grow_again).unwrap())];
+        let changed = [(b, read(grow_again.as_slice()).unwrap())];
         if slots.overflow_remaining() != 0 || !matches!(
             plan_records_par_incremental_patch(image, &slots, &changed, alloc(), &SequentialExportRunner).unwrap(),
             IncrementalPatchResult::RequiresFullLink(DeltaRefusal::SlotOverflow { symbol, .. }) if symbol == b
@@ -512,7 +519,7 @@ fn exercise(tape: &Tape, plant: impl Planted<PatchPlant>) -> Result<(), Violatio
         let fault = swarm.draw_fault(tape, StorageFaultState {
             artifacts: 2, unsynced_tail_bytes: 64, prior_generations: 1, pending_syncs: 2, gc_phases: 2,
         });
-        edit(&mut reuse, b, &record(platform, 37, min_slot_cap as usize + 4), Some(start), tape, fault, &plant)?;
+        edit(&mut reuse, b, record(platform, 37, min_slot_cap as usize + 4).as_slice(), Some(start), tape, fault, &plant)?;
     }
     Ok(())
 }

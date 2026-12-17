@@ -44,11 +44,13 @@
 
 use core::cell::RefCell;
 
+use blaze_hash::cap::{Map, Set as CapSet};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, Int};
 use blaze_surface::{Binding, CrateRootHead, CrateRootView, DefKind, Globs, ItemKind, MacroShapes, Namespace, RefusedWhy, ScopeView};
 
 use crate::cell_key::{BindingKey, BindingKeys, cell_key};
@@ -56,12 +58,12 @@ use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
 use crate::guarded::{GuardedVec, guard};
 use crate::items_record::{ExpansionRow, ItemRow, ItemsRecord, ItemsRecordError, Members, ModuleRow, TextOf, TextSpan};
-use crate::names::{RootRead, ScopeRead, VariantHit, World};
+use crate::names::{RootRead, ScopeRead, TraitEntry, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
 use crate::resolve::{CrateNames, aligned_ref};
 
 pub use crate::cell_key::{KEY_DOMAIN, NameCell, Section};
-use crate::cell_key::KEYS;
+use crate::cell_key::{KEYS, tagged_digest};
 /// The default domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
 /// and marks, now the `Textual` cell's. "4": 128-bit cell digests in `TABLE_ROW` (32 B rows).
 /// "5": `ModExports` covers `chain`, `refused`, and `macro_exports`; adds `ModImplRows` (tag 25).
@@ -108,7 +110,7 @@ fn span_text<'a>(h: &mut Hasher, items: &ItemsRecord<'a>, span: Option<TextSpan>
         }
         Some(span) => {
             let text = items.slice(span, read)?;
-            h.update(&[1]).std(&span.at).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
+            h.update(&[1]).std(&span.at).part(text.as_bytes());
         }
     }
     Ok(())
@@ -157,7 +159,8 @@ fn item_rows_digest<'a>(items: &ItemsRecord<'a>, item: Option<ItemRow<'a>>, modu
                             return Err(ItemsRecordError::Byte { what: "a value row's state", byte: 2 });
                         }
                     };
-                    h.update(&[6, byte as u8, state]).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
+                    let tag = u8::try_from(byte).map_err(|_| ItemsRecordError::TooBig { what: "attribute tags" })?;
+                    h.update(&[6, tag, state]).part(text.as_bytes());
                 }
             }
             if row.kind == ItemKind::Module {
@@ -170,7 +173,7 @@ fn item_rows_digest<'a>(items: &ItemsRecord<'a>, item: Option<ItemRow<'a>>, modu
                     }
                     Some(span) => {
                         let head = module_head(items.slice(span, read)?);
-                        h.update(&[2]).std(&span.at).update(&(head.len() as u64).to_le_bytes()).update(head.as_bytes());
+                        h.update(&[2]).std(&span.at).part(head.as_bytes());
                     }
                 }
             } else {
@@ -189,7 +192,7 @@ pub fn module_head(text: &str) -> &str {
     let b = text.as_bytes();
     let mut i = 0;
     // Depth of `[` inside an attribute: a `{` or `;` there is the attribute's, not the head's.
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     while i < b.len() {
         match b[i] {
             b'/' if b.get(i + 1) == Some(&b'/') => {
@@ -198,7 +201,7 @@ pub fn module_head(text: &str) -> &str {
                 }
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut nest = 1u32;
+                let mut nest = 1usize;
                 i += 2;
                 while i < b.len() && nest > 0 {
                     if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
@@ -224,6 +227,9 @@ pub fn module_head(text: &str) -> &str {
                     j += 1;
                     while j < b.len() && !(b[j] == b'"' && b.len() - j > hashes && b[j + 1..=j + hashes].iter().all(|c| *c == b'#')) {
                         j += 1;
+                    }
+                    if j == b.len() {
+                        return text;
                     }
                     i = j + hashes;
                 }
@@ -259,7 +265,7 @@ pub fn module_head(text: &str) -> &str {
 /// What `Members(owner)` holds: each member's meaning and text, in order.
 fn members_digest<'a>(items: &ItemsRecord<'a>, members: Members<'_, 'a>, read: ReadText<'_, 'a>) -> Result<ContentId, ItemsRecordError> {
     let mut h = Hasher::of(&DIGESTS);
-    h.update(&[6]).update(&(members.len() as u64).to_le_bytes());
+    h.update(&[6]).update(&members.len().widen_to::<u64>().to_le_bytes());
     for member in members.iter() {
         let member = member?;
         h.id(&member.key.0).std(&member.name).std(&member.kind).update(&[u8::from(member.body_holds_items)]).std(&member.written_by);
@@ -306,7 +312,7 @@ fn lang_digest(items: &ItemsRecord<'_>) -> Result<Option<ContentId>, ItemsRecord
         return Ok(None);
     }
     let mut h = Hasher::of(&DIGESTS);
-    h.update(&[12]).update(&(items.langs() as u64).to_le_bytes());
+    h.update(&[12]).update(&items.langs().widen_to::<u64>().to_le_bytes());
     for i in 0..items.langs() {
         let (name, key) = items.lang_at(i)?.ok_or(ItemsRecordError::Short { what: "the lang rows", at: i })?;
         h.part(name.as_bytes()).id(&key.0);
@@ -326,7 +332,7 @@ fn incoherent_digest(items: &ItemsRecord<'_>) -> Option<ContentId> {
 /// of that flag and every such function's key, name, and text in key order.
 fn internal_symbols_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
     let has_panic_runtime = match items.file_surface(0)? {
-        Some(file) => read(TextOf::File { index: 0, path: file.path }).is_some_and(|text| text.contains("panic_runtime")),
+        Some(file) => read(TextOf::File { index: 0, path: file.path }).map_or(false, |text| text.contains("panic_runtime")),
         None => false,
     };
     let mut h = Hasher::of(&DIGESTS);
@@ -618,7 +624,7 @@ fn take_beginning(first: [u8; 16], lists: &mut [&[ItemKey]; 3]) -> Option<Conten
         let (run, rest) = (*list).split_at(len);
         *list = rest;
         any |= !run.is_empty();
-        h.update(&(run.len() as u64).to_le_bytes());
+        h.update(&run.len().widen_to::<u64>().to_le_bytes());
         for key in run {
             h.id(&key.0);
         }
@@ -637,7 +643,7 @@ fn take_ordinals(list: &[ItemKey], cursor: &mut usize, key: ItemKey) -> core::op
 
 /// What `Whole(section)` holds: the digest of the section's bytes as the record holds them.
 pub fn whole_digest(section: Section, bytes: &[u8]) -> ContentId {
-    norm_digest(Hasher::of(&DIGESTS).update(&[8, section as u8]).part(bytes).finish())
+    norm_digest(Hasher::of(&DIGESTS).update(&[8, section.byte()]).part(bytes).finish())
 }
 
 fn binding_digest(binding: Binding) -> ContentId {
@@ -656,15 +662,15 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
     let root = record.crate_root();
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[3]).std(&walked_head(CrateRootView::head(&root)));
-    h.update(&(root.externs().len() as u64).to_le_bytes());
+    h.update(&root.externs().len().widen_to::<u64>().to_le_bytes());
     for extern_crate in root.externs() {
         h.std(&extern_crate);
     }
-    h.update(&(root.deps().len() as u64).to_le_bytes());
+    h.update(&root.deps().len().widen_to::<u64>().to_le_bytes());
     for dep in root.deps() {
         h.std(&dep);
     }
-    h.update(&(root.macro_use_entries().len() as u64).to_le_bytes());
+    h.update(&root.macro_use_entries().len().widen_to::<u64>().to_le_bytes());
     for (key, only) in root.macro_use_entries() {
         h.id(&key.0);
         match only {
@@ -677,7 +683,7 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
             }
         }
     }
-    h.update(&(root.macro_exports().len() as u64).to_le_bytes());
+    h.update(&root.macro_exports().len().widen_to::<u64>().to_le_bytes());
     for export in root.macro_exports() {
         h.std(&export);
     }
@@ -688,7 +694,7 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
 }
 
 fn names<'x>(h: &mut Hasher, list: impl ExactSizeIterator<Item = &'x str>) {
-    h.update(&(list.len() as u64).to_le_bytes());
+    h.update(&list.len().widen_to::<u64>().to_le_bytes());
     for name in list {
         h.std(name);
     }
@@ -704,26 +710,87 @@ fn variants_digest(record: &NamesRecord<'_>, owner: ItemKey) -> Option<ContentId
     Some(h.finish())
 }
 
+#[derive(Clone, Copy)]
+struct Ancestry {
+    digest: ContentId,
+    excluded: bool,
+}
+
+impl Ancestry {
+    const EMPTY: Self = Self { digest: ContentId([0; 32]), excluded: false };
+
+    fn child(self, key: ItemKey, excluded: bool) -> Self {
+        static CHAIN: Domain = Domain::new("blaze v2 module ancestry 1");
+        let digest = Hasher::of(&CHAIN).id(&self.digest).id(&key.0).finish();
+        Self { digest, excluded: self.excluded || excluded }
+    }
+
+    fn read(record: &NamesRecord<'_>, module: ItemKey) -> Option<Self> {
+        Some(record.chain(module)?.iter().rev().fold(Self::EMPTY, |parent, &key| {
+            parent.child(key, record.no_implicit_prelude_here(key))
+        }))
+    }
+}
+
+/// The writer shares ancestor slices. Memoize by exact record range so even a
+/// separately encoded chain with a conflicting suffix hashes as it was read.
+/// Only module rows need cache entries, regardless of how many keys a branch repeats.
+fn each_ancestry<'m>(
+    record: &NamesRecord<'m>,
+    alloc: Alloc<'_>,
+    mut visit: impl FnMut(ItemKey, bool, Option<Ancestry>, Option<ScopeView<'m>>),
+) {
+    let mut excluded = guard(CapSet::<ItemKey>::new(), alloc);
+    let mut memo = with alloc = alloc { guard(Map::<(usize, usize), Option<Ancestry>>::with_capacity(record.modules().len()), alloc) };
+    record.index_chains(|module, local, range| {
+        with alloc = alloc {
+            if local {
+                excluded.0.insert(module);
+            }
+            if let Some(range) = range {
+                memo.0.insert(range, None);
+            }
+        }
+    });
+    record.each_module(|module, anonymous, chain, scope| {
+        let ancestry = chain.map(|(first, keys)| {
+            let mut parent = Ancestry::EMPTY;
+            let mut missing = 0;
+            while missing < keys.len() {
+                if let Some(&Some(found)) = memo.0.get(&(first + missing, keys.len() - missing)) {
+                    parent = found;
+                    break;
+                }
+                missing += 1;
+            }
+            for i in (0..missing).rev() {
+                parent = parent.child(keys[i], excluded.0.contains(&keys[i]));
+                if let Some(slot) = memo.0.get_mut(&(first + i, keys.len() - i)) {
+                    *slot = Some(parent);
+                }
+            }
+            parent
+        });
+        visit(module, anonymous, ancestry, scope);
+    });
+}
+
 /// What `Module(module)` holds, `None` for a module the record has no row of.
-fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeView<'_>>) -> Option<ContentId> {
-    let chain = record.chain(module);
+fn module_digest(chain: Option<Ancestry>, anonymous: bool, scope: Option<ScopeView<'_>>) -> Option<ContentId> {
     if chain.is_none() && scope.is_none() {
         return None;
     }
-    let mut h = Hasher::of(&DIGESTS);
-    h.update(&[2]);
+    static MODULE: Domain = Domain::new("blaze v2 module cell digest 1");
+    let mut h = Hasher::of(&MODULE);
     match chain {
         Some(chain) => {
-            h.update(&(chain.len() as u64).to_le_bytes());
-            for key in chain {
-                h.id(&key.0);
-            }
+            h.update(&[1]).id(&chain.digest).update(&[u8::from(chain.excluded)]);
         }
         None => {
             h.update(&[0xff]);
         }
     }
-    h.update(&[u8::from(record.no_implicit_prelude(module)), u8::from(record.anonymous(module))]);
+    h.update(&[u8::from(anonymous)]);
     match scope {
         None => {
             h.update(&[0]);
@@ -742,10 +809,14 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeV
                 h.std(&anon);
             }
             h.update(&[0xfb]);
-            // Scope rows are namespace-sorted, with types first.
+            // A private type can shadow a glob trait. A trait's bound name
+            // matters even in a leaf, since an importer may shadow that alias.
+            let imports = !view.edges().is_empty();
             for entry in view.bindings().take_while(|entry| entry.ns == Namespace::Types) {
                 if entry.binding.def.kind == DefKind::Trait {
-                    h.id(&entry.binding.def.key.0);
+                    h.update(&[1]).part(entry.name.as_bytes()).id(&entry.binding.def.key.0).std(&entry.binding.vis);
+                } else if imports {
+                    h.update(&[0]).part(entry.name.as_bytes());
                 }
             }
         }
@@ -761,12 +832,12 @@ fn textual_cell_digest(view: ScopeView<'_>) -> ContentId {
     h.update(&[14]);
     // The inherent reads, named, as in [`module_digest`].
     let defs = ScopeView::textual(&view);
-    h.update(&(defs.len() as u64).to_le_bytes());
+    h.update(&defs.len().widen_to::<u64>().to_le_bytes());
     for def in defs {
         h.std(&def);
     }
     let marks = view.marks();
-    h.update(&(marks.len() as u64).to_le_bytes());
+    h.update(&marks.len().widen_to::<u64>().to_le_bytes());
     for mark in marks {
         h.std(&mark);
     }
@@ -813,7 +884,7 @@ where
     items.use_solved_texts(names, bump);
     let read = |of: TextOf<'_>| -> Option<&'i str> {
         match of {
-            TextOf::File { index, .. } => names.files.get(index as usize).map(|file| file.text),
+            TextOf::File { index, .. } => names.files.get(idx(index)).map(|file| file.text),
             TextOf::Expansion { call } => names.expansions.get(&call).and_then(|expansion| expansion.made).map(|made| made.text),
         }
     };
@@ -825,11 +896,20 @@ where
 /// every owner's members, every expansion); each of `wholes` is a [`NameCell::Whole`] over
 /// those bytes.
 pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>, wholes: &[(Section, &[u8])], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, CellsError> {
+    // The estimate can overcount shared keys. Bound the reservation, leaving
+    // the actual row count to encode_rows.
     let est = wholes.len()
-        + record.modules().len() * 4
-        + record.enums().len()
-        + 1
-        + items.map_or(0, |(it, _)| it.items() * 3 + it.modules() * 2 + it.expansions() + it.owned_members() + it.variant_rows());
+        .saturating_add(record.modules().len().saturating_mul(4))
+        .saturating_add(record.enums().len())
+        .saturating_add(1)
+        .saturating_add(items.map_or(0, |(it, _)| {
+            it.items().saturating_mul(3)
+                .saturating_add(it.modules().saturating_mul(2))
+                .saturating_add(it.expansions())
+                .saturating_add(it.owned_members())
+                .saturating_add(it.variant_rows())
+        }))
+        .min(MAX_ROWS);
     let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let krate = record.key().prefix();
     for (section, bytes) in wholes {
@@ -953,9 +1033,8 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
             rows.push((NameCell::Exports { krate }.key(), cell_digest(digest)));
         }
     }
-    for module in record.modules() {
-        let scope = record.scope(module);
-        if let Some(digest) = module_digest(record, module, scope) {
+    each_ancestry(record, alloc, |module, anonymous, chain, scope| {
+        if let Some(digest) = module_digest(chain, anonymous, scope) {
             rows.push((NameCell::Module { module }.key(), cell_digest(digest)));
         }
         if let Some(view) = scope {
@@ -965,7 +1044,7 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
                 rows.push((cell.key(), cell_digest(binding_digest(entry.binding))));
             }
         }
-    }
+    });
     for owner in record.enums() {
         if let Some(digest) = variants_digest(record, owner) {
             rows.push((NameCell::Variants { owner }.key(), cell_digest(digest)));
@@ -1074,7 +1153,7 @@ impl<'a> Log<'a> {
         for cell in self.cells.borrow().iter() {
             all.push((cell.key(), *cell));
         }
-        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        all.sort_unstable();
         all
     }
 
@@ -1116,7 +1195,7 @@ pub struct LoggedScope<'w, S> {
 }
 
 impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
-    fn get(self, ns: Namespace, name: N) -> Option<Binding> {
+    fn get(self, ns: Namespace, name: N) -> Result<Option<Binding>, crate::names::Why> {
         // Logged as the read itself: no key is derived per lookup ([`CellSink::put_binding`]).
         self.log.put_binding(self.module, ns, name.as_ref());
         self.scope.get(ns, name)
@@ -1137,13 +1216,18 @@ impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
         self.scope.textual(child, name)
     }
 
+    fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>> {
+        self.log.put(NameCell::Textual { module: self.module });
+        self.scope.textual_prefix(len, name)
+    }
+
     /// The marks are the scope's `Textual` cell's ([`textual_cell_digest`]).
     fn marked(self, child: ItemKey) -> bool {
         self.log.put(NameCell::Textual { module: self.module });
         self.scope.marked(child)
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         self.log.put(NameCell::Module { module: self.module });
         self.scope.each_trait(each)
     }
@@ -1226,6 +1310,10 @@ impl<'l, N: Name, W: World<N>> World<N> for Logged<'l, W> {
         self.log.put(NameCell::Module { module });
         self.world.anonymous(module)
     }
+
+    fn body_cut(&self, child: ItemKey) -> Option<u32> {
+        self.world.body_cut(child)
+    }
 }
 
 /// The digest `key` holds in a crate's names, read from the record itself rather than its
@@ -1239,7 +1327,7 @@ pub fn seen_by_record<'a>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<
             let view: ScopeView<'_> = view;
             view.bindings().find(|entry| cell_key(entry.ns, entry.name) == name).map(|entry| binding_digest(entry.binding))
         }
-        NameCell::Module { module } => module_digest(record, module, record.scope(module)),
+        NameCell::Module { module } => module_digest(Ancestry::read(record, module), record.anonymous(module), record.scope(module)),
         NameCell::Textual { module } => record.scope(module).map(textual_cell_digest),
         NameCell::Root { krate } => (krate == record.key().prefix()).then(|| root_digest(record)),
         NameCell::Variants { owner } => variants_digest(record, owner),
@@ -1314,7 +1402,7 @@ fn beginning_by_record(items: &ItemsRecord<'_>, first: [u8; 16]) -> Result<Optio
             end += 1;
         }
         any |= end > lo;
-        h.update(&((end - lo) as u64).to_le_bytes());
+        h.update(&(end - lo).widen_to::<u64>().to_le_bytes());
         for i in lo..end {
             h.id(&key_at(i)?.0);
         }
@@ -1350,15 +1438,14 @@ pub enum InterfaceCell {
 impl InterfaceCell {
     /// The cell's 16-byte key in [`KEY_DOMAIN`], using tags `22..=25` (disjoint from [`NameCell`]).
     pub fn key(self) -> [u8; 16] {
-        let mut h = Hasher::of(&KEYS);
-        match self {
-            InterfaceCell::ModNames { module } => h.update(&[22]).id(&module.0),
-            InterfaceCell::ModExports { module } => h.update(&[23]).id(&module.0),
-            InterfaceCell::CrateMeta { krate } => h.update(&[24]).update(&krate),
-            InterfaceCell::ModImplRows { module } => h.update(&[25]).id(&module.0),
+        let digest = match self {
+            InterfaceCell::ModNames { module } => tagged_digest(&KEYS, 22, &[], &module.0.0),
+            InterfaceCell::ModExports { module } => tagged_digest(&KEYS, 23, &[], &module.0.0),
+            InterfaceCell::CrateMeta { krate } => tagged_digest(&KEYS, 24, &[], &krate),
+            InterfaceCell::ModImplRows { module } => tagged_digest(&KEYS, 25, &[], &module.0.0),
         };
         let mut key = [0u8; 16];
-        key.copy_from_slice(&h.finish().0[..16]);
+        key.copy_from_slice(&digest.0[..16]);
         key
     }
 
@@ -1376,7 +1463,7 @@ impl InterfaceCell {
 /// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a
 /// chain nor a scope for `module`.
 pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    interface_digests(record, module, InterfacePart::Names).0
+    interface_digests(module, record.anonymous(module), Ancestry::read(record, module), record.scope(module), InterfacePart::Names).0
 }
 
 /// Digest of [`InterfaceCell::ModExports`] for `module`: covers `record.chain(module)`,
@@ -1384,7 +1471,7 @@ pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<Con
 /// and `view.macro_exports()`. Returns `None` when `record` holds neither a chain nor a scope for
 /// `module`.
 pub fn mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    interface_digests(record, module, InterfacePart::Exports).1
+    interface_digests(module, record.anonymous(module), Ancestry::read(record, module), record.scope(module), InterfacePart::Exports).1
 }
 
 enum InterfacePart {
@@ -1405,7 +1492,7 @@ fn binding_filter(view: &ScopeView<'_>, module: ItemKey) -> Option<ItemKey> {
 }
 
 fn included_binding(filter: Option<ItemKey>, binding: Binding) -> bool {
-    filter.is_none_or(|module| is_exported_vis(module, binding.vis))
+    filter.map_or(true, |module| is_exported_vis(module, binding.vis))
 }
 
 // The local use ordinal is not observable by importers.
@@ -1418,16 +1505,20 @@ fn feed_binding(h: &mut Hasher, entry: blaze_surface::ScopeEntry<&str>) {
 }
 
 // The table needs both cells. Decode each binding once for their shared name stream.
-fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfacePart) -> (Option<ContentId>, Option<ContentId>) {
-    let scope = record.scope(module);
-    let chain = record.chain(module);
+fn interface_digests(
+    module: ItemKey,
+    anonymous: bool,
+    chain: Option<Ancestry>,
+    scope: Option<ScopeView<'_>>,
+    part: InterfacePart,
+) -> (Option<ContentId>, Option<ContentId>) {
     if chain.is_none() && scope.is_none() {
         return (None, None);
     }
     let mut names = if matches!(part, InterfacePart::Exports) {
         None
     } else {
-        module_digest(record, module, scope).map(|mod_part| {
+        module_digest(chain, anonymous, scope).map(|mod_part| {
             let mut h = Hasher::of(&DIGESTS);
             h.update(&[22]).id(&mod_part);
             match scope.map(textual_cell_digest) {
@@ -1443,13 +1534,10 @@ fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfaceP
     } else {
         // Version this cell independently. An older digest omitted anonymous
         // traits and shadows and could otherwise match after their removal.
-        static MOD_EXPORTS: Domain = Domain::new("blaze v2 module exports digest 2");
+        static MOD_EXPORTS: Domain = Domain::new("blaze v2 module exports digest 3");
         let mut h = Hasher::of(&MOD_EXPORTS);
         if let Some(chain) = chain {
-            h.update(&[1]).update(&(chain.len() as u64).to_le_bytes());
-            for key in chain {
-                h.id(&key.0);
-            }
+            h.update(&[1]).id(&chain.digest);
         } else {
             h.update(&[0]);
         }
@@ -1620,19 +1708,19 @@ fn interface_table_inner<'a, 'b>(
     cell_table: Option<&[u8]>,
 ) -> Result<GuardedVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
     let krate = record.key().prefix();
-    let est = record.modules().len().saturating_mul(3).saturating_add(1);
+    let est = record.modules().len().saturating_mul(3).saturating_add(1).min(MAX_ROWS);
     let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let meta = crate_meta_digest_inner(record, items, cell_table)?;
     rows.push((InterfaceCell::CrateMeta { krate }.key(), cell_digest(meta)));
-    for module in record.modules() {
-        let (names, exports) = interface_digests(record, module, InterfacePart::Both);
+    each_ancestry(record, alloc, |module, anonymous, chain, scope| {
+        let (names, exports) = interface_digests(module, anonymous, chain, scope, InterfacePart::Both);
         if let Some(d) = names {
             rows.push((InterfaceCell::ModNames { module }.key(), cell_digest(d)));
         }
         if let Some(d) = exports {
             rows.push((InterfaceCell::ModExports { module }.key(), cell_digest(d)));
         }
-    }
+    });
     if let Some((items_rec, _)) = items {
         let impl_mods = mod_impl_rows_all(items_rec, alloc).map_err(CellsError::Items)?;
         for (module, d) in impl_mods.iter() {
@@ -1683,11 +1771,16 @@ fn bindings<'a>(view: &ScopeView<'a>, exported_from: Option<ItemKey>) -> impl It
 fn diff_bindings<'a>(a: &ScopeView<'a>, b: &ScopeView<'a>, exported_from: Option<ItemKey>) -> (bool, u128) {
     let mut traits = false;
     let mut bits = 0;
+    let imports = match exported_from {
+        Some(module) => binding_filter(a, module).is_none() || binding_filter(b, module).is_none(),
+        None => !a.edges().is_empty() || !b.edges().is_empty(),
+    };
     merge_rows(bindings(a, exported_from), bindings(b, exported_from), |(ns, name), old, new| {
         if old != new {
             bits |= name_bloom_bits(ns, name);
-            traits |= ns == Namespace::Types && (old.is_some_and(|v| v.def.kind == DefKind::Trait)
-                || new.is_some_and(|v| v.def.kind == DefKind::Trait));
+            traits |= ns == Namespace::Types && (old.map_or(false, |v| v.def.kind == DefKind::Trait)
+                || new.map_or(false, |v| v.def.kind == DefKind::Trait)
+                || (imports && old.is_some() != new.is_some()));
         }
     });
     (traits, bits)
@@ -1696,7 +1789,7 @@ fn diff_bindings<'a>(a: &ScopeView<'a>, b: &ScopeView<'a>, exported_from: Option
 /// Diffs one module's old and new [`ScopeView`]s into `(globs_or_traits_changed, changed_name_bits)`.
 ///
 /// - `globs_or_traits_changed`: `true` if the module was added/removed, any glob edge changed,
-///   any anonymous trait import (`use Tr as _`) changed, any trait-kind binding changed, or the
+///   any anonymous trait import (`use Tr as _`) changed, a glob's type blocker or trait binding changed, or the
 ///   module's first refused call changed.
 /// - `changed_name_bits`: 128-bit Bloom mask over `(ns, ident)` for every binding added, removed,
 ///   or altered between `old` and `new` (zero false negatives).
@@ -2058,6 +2151,19 @@ mod interface_tests {
         let changed = (false, name_bloom_bits(Namespace::Values, "secret"));
         assert_eq!(diff_module_exports(m, None, None, Some(&v_glob), Some(&v_shadow)), changed);
         assert_eq!(diff_module_exports(m, None, None, Some(&v_shadow), Some(&v_glob)), changed);
+        let type_shadow = make_scope(
+            m,
+            &[
+                (Namespace::Values, "alpha", fn_a, Visibility::Public),
+                (Namespace::Types, "T", Def::module(key("T")), Visibility::Restricted(m)),
+            ],
+            &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
+            alloc,
+        );
+        let v_type = ScopeView::read(aligned(&type_shadow, bump)).expect("glob with a private type");
+        let shadowed = (true, name_bloom_bits(Namespace::Types, "T"));
+        assert_eq!(diff_module_scope(Some(&v_glob), Some(&v_type)), shadowed);
+        assert_eq!(diff_module_exports(m, None, None, Some(&v_type), Some(&v_glob)), shadowed);
         // Base export bloom contains `alpha` and not private `secret`.
         let b = mod_export_bloom(&v_priv, m);
         assert!(bloom_may_contain(b, Namespace::Values, "alpha"));

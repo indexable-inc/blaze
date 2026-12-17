@@ -12,9 +12,10 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
+#![deny(unsafe_code)]
 #![blaze::trust(
     unsafe,
-    reason = "inline `MaybeUninit<T>` prefix in `FixedVec`: slots `0..len` hold initialized values dropped once; every `unsafe` block states its invariant"
+    reason = "FixedVec and IntoIter track initialized slots explicitly; Brand::of_arena_borrow requires a live arena"
 )]
 
 pub mod brand;
@@ -35,6 +36,35 @@ mod tests {
         Flip,
     }
     impl Plants for SamplePlant {}
+
+    #[test]
+    fn zero_sized_values_still_use_one_slot_each() {
+        let mut empty = FixedVec::<(), 0>::new();
+        assert!(empty.is_empty() && empty.is_full());
+        assert_eq!(empty.push(()), Err(Full { value: (), cap: 0 }));
+        assert_eq!(empty.pop(), None);
+
+        let mut one = FixedVec::<(), 1>::new();
+        assert_eq!(one.push(()), Ok(()));
+        assert_eq!(one.try_push(()), Err(()));
+        let mut iter = one.into_iter();
+        assert_eq!(iter.next_back(), Some(()));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn rejected_insertions_and_oversized_truncation_preserve_live_slots() {
+        let mut v = FixedVec::<u32, 2>::new();
+        assert_eq!(v.insert_shift(0, 10), Ok(()));
+        for index in [2, usize::MAX] {
+            assert_eq!(v.insert_shift(index, 20), Err(Full { value: 20, cap: 2 }));
+            assert_eq!(v.as_slice(), &[10]);
+        }
+        assert_eq!(v.insert_shift(1, 20), Ok(()));
+        assert_eq!(v.insert_shift(0, 30), Err(Full { value: 30, cap: 2 }));
+        v.truncate(usize::MAX);
+        assert_eq!(v.as_slice(), &[10, 20]);
+    }
 
     #[test]
     fn fixed_vec_push_pop_shift_swap_retain_and_iter() {

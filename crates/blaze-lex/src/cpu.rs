@@ -36,9 +36,12 @@ impl Cpu {
     ///
     /// # Safety
     ///
-    /// The CPU this value is used on has AVX2 (for example, `is_x86_feature_detected!("avx2")`
-    /// said so): every function that takes this `Cpu` runs AVX2 instructions.
+    /// AVX2 must be usable wherever this value or any of its copies runs, including
+    /// after thread migration. This includes OS support for saving YMM state, as
+    /// checked by `is_x86_feature_detected!("avx2")`.
     #[cfg(target_arch = "x86_64")]
+    #[expect(blaze::forbid_unsafe_by_default, reason = "The caller guarantees AVX2 and OS support for every use of this Cpu")]
+    // SAFETY: only the caller can establish this machine-wide guarantee in no_std.
     pub const unsafe fn avx2_unchecked() -> Cpu {
         // SAFETY: this function's caller promised the CPU has AVX2, which is `Avx2`'s contract.
         let avx2 = unsafe { Avx2::new_unchecked() };
@@ -57,14 +60,11 @@ impl Cpu {
 
     /// This path and every narrower one, widest first: what a test runs against each other.
     pub fn and_narrower(self) -> impl Iterator<Item = Cpu> {
-        let wide = match self.path {
-            Path::Scalar | Path::Portable => None,
+        let (wide, baseline): (Option<Cpu>, Option<Cpu>) = match self.path {
+            Path::Scalar => (None, None),
+            Path::Portable => (None, Some(Cpu::BASELINE)),
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2(_) => Some(self),
-        };
-        let baseline = match self.path {
-            Path::Scalar => None,
-            _ => Some(Cpu::BASELINE),
+            Path::Avx2(_) => (Some(self), Some(Cpu::BASELINE)),
         };
         wide.into_iter().chain(baseline).chain(core::iter::once(Cpu::SCALAR))
     }

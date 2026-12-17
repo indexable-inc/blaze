@@ -1,11 +1,121 @@
 //! Automatic per-function effort from Pareto membership and LIR control flow.
-//! Profile decoding and ranking stay outside the bootstrap emitter.
+//! Profile decoding and ranking stay outside the bootstrap emitter. The CFG
+//! walk lives in blaze-cfg-layout. Tier mapping stays with OptTier::optimizer.
 
 use core::alloc::Allocator;
 
-use blaze_lir::{View, summary::FnSummary};
+pub use blaze_cfg_layout::layout::view_has_loops;
+pub(super) use blaze_cfg_layout::layout::{for_each_succ, has_backward_edge};
+use blaze_lir::View;
 
-use super::{EmitProfile, OptTier};
+/// Explicit compilation effort profile for AArch64 / x86-64 `Optimizer` / `misel` emission
+/// (Rule 3: never a silent fallback; callers and PGO select the tier explicitly).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmitProfile {
+    /// **Fast-tier (default for cold / unprofiled loop-free functions, `docs/plan/design/bottom.md`):**
+    /// Skips all expensive LIR mid-end optimization passes (SROA/jump-threading, `aegraph`
+    /// GVN/LICM/strength-reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling, modulo
+    /// scheduling, mach-egraph, superopt, DAG scheduling, cold splitting), uses `O(V + E)` RPO
+    /// block layout (skipping Ext-TSP on both AArch64 and x86-64), skips pre-RA & post-RA `mopt`
+    /// and `msched` (AArch64) and multi-instruction ISLE pattern fusion (x86-64).
+    /// AArch64 and x86-64 stream eligible bodies directly to machine code. Other AArch64
+    /// functions use single-pass bitmask linear-scan `mra_fast`.
+    ///
+    /// Preserves **100% identical runtime semantics**, AAPCS64 / SysV64 / Win64 / `InternalFast` /
+    /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, call/import sites, trap rows,
+    /// and source positions.
+    Fast,
+    /// **Lean mid-end optimizing tier (for unprofiled static loop-bearing functions):**
+    /// Runs ONLY lean linear mid-end passes (`aegraph` + LICM + BCE, plus minimal pre-`aegraph`
+    /// SROA only when local slots or bulk memops exist) and full coalescing `mra` — skipping heavy
+    /// PGO-only loop/vector/superopt passes (`optimize_gemm_loops`, `rewrite_local_aos_to_soa`,
+    /// `interleave_amac_loops`, `swing_modulo_schedule`, 1024-enode `optimize_mach_egraph_hot`,
+    /// multi-round `superopt_a64`, 8-round `auto_vectorize`/`unroll`/`rotate`, `lower_simd_idioms`,
+    /// `slp_vectorize`, `unswitch_loops`, `fuse_adjacent_loops`, `interchange_and_tile_loops`,
+    /// `tail_duplicate_dispatch`, `schedule_dag`, `partition_cold_blocks`, and redundant
+    /// pre-`aegraph` SROA when already clean).
+    MidOpt,
+    /// **Full optimizing tier for Pareto-hot functions and explicit release optimization.**
+    /// Runs the full 25-pass LIR mid-end (`aegraph` + LICM + BCE + loop-versioning BCE hoisting +
+    /// GEMM/SME2 + unswitch + if-convert + memory LICM/DSE + AoS->SoA + loop fusion/interchange +
+    /// SIMD idioms + AMAC + auto-vectorize + SLP + unroll + rotate + prefetch + SMS + tail-dup +
+    /// 1024-enode `mach_egraph` + `superopt_a64` + DAG-sched + cold-split), Ext-TSP block layout,
+    /// pre-RA & post-RA `mopt` + `msched`, and full coalescing/remat/cold-exit-splitting `mra`.
+    Opt,
+}
+
+/// High-level optimization tier mapping CLI build modes (`--fast-dev`, cold `--bundle` /
+/// `--bundle=hot`, PGO-hot functions, and `--release`) cleanly onto [`EmitProfile`]:
+///
+/// - [`OptTier::FastDev`]: `-O0`-equivalent fast dev codegen (`EmitProfile::Fast`). Skips all
+///   expensive multi-pass optimizations (SROA, `aegraph` GVN, LICM, BCE, inlining, peephole
+///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc). Eligible AArch64 and x86-64 bodies stream
+///   directly into a record. Other AArch64 bodies use the fast machine-IR pipeline.
+/// - [`OptTier::Balanced`]: lean PGO-hot optimization (`EmitProfile::MidOpt`). Runs single-pass
+///   `aegraph` + LICM + BCE + coalescing `mra` while skipping heavy release-only passes
+///   (GEMM, AoS->SoA, AMAC, SMS, 1024-enode `mach_egraph`, `superopt_a64`, auto-vectorize).
+/// - [`OptTier::Release`]: full optimizing pipeline (`EmitProfile::Opt`). Runs the complete
+///   25-pass mid-end, Ext-TSP layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum OptTier {
+    FastDev = 0,
+    Balanced = 1,
+    Release = 2,
+}
+
+impl OptTier {
+    /// Human-readable name for telemetry, `--stats`, and `.blaze/profile.txt`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FastDev => "fast-dev",
+            Self::Balanced => "balanced",
+            Self::Release => "release",
+        }
+    }
+
+    /// Maps this high-level tier to the backend [`EmitProfile`].
+    #[inline]
+    pub const fn emit_profile(self) -> EmitProfile {
+        match self {
+            Self::FastDev => EmitProfile::Fast,
+            Self::Balanced => EmitProfile::MidOpt,
+            Self::Release => EmitProfile::Opt,
+        }
+    }
+
+    /// Maps a backend [`EmitProfile`] back to its canonical [`OptTier`].
+    #[inline]
+    pub const fn from_emit_profile(profile: EmitProfile) -> Self {
+        match profile {
+            EmitProfile::Fast => Self::FastDev,
+            EmitProfile::MidOpt => Self::Balanced,
+            EmitProfile::Opt => Self::Release,
+        }
+    }
+
+    /// Selects the canonical [`OptTier`] for one function given build flags and PGO heat:
+    /// - `--release` (without `--fast-dev`): [`OptTier::Release`]
+    /// - PGO-hot functions in dev / `--bundle=all` / `--bundle=hot` / `--fast-dev`: [`OptTier::Balanced`]
+    /// - Cold / non-hot functions in dev / `--bundle=all` / `--bundle=hot` / `--fast-dev`: [`OptTier::FastDev`]
+    #[inline]
+    pub const fn for_function(fast_dev: bool, is_release: bool, is_pgo_hot: bool) -> Self {
+        if is_release && !fast_dev {
+            Self::Release
+        } else if is_pgo_hot {
+            Self::Balanced
+        } else {
+            Self::FastDev
+        }
+    }
+
+    /// Returns `true` iff this tier skips expensive multi-pass optimization (`OptTier::FastDev`).
+    #[inline]
+    pub const fn skips_heavy_opt_passes(self) -> bool {
+        matches!(self, Self::FastDev)
+    }
+}
 
 /// Effective compilation class after applying the build mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,12 +178,6 @@ pub const fn automatic_opt_tier(is_pareto_hot: bool, has_loops: bool, fast_dev: 
     classify_pareto_tier_for_mode(is_pareto_hot, has_loops, fast_dev).opt_tier()
 }
 
-/// Detect any cycle in verified LIR. The summary checks backward edges with
-/// Kahn's algorithm, including irreducible cycles and acyclic block reorderings.
-pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
-    FnSummary::compute(view, alloc).has_loops
-}
-
 pub fn select_emit_profile_for_view<A: Allocator>(
     view: View<'_>,
     is_pareto_hot: bool,
@@ -95,6 +199,7 @@ pub fn select_tier_for_view<A: Allocator>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok_msg;
     use blaze_lir::{
         BlockKind, Flags, Ty,
         builder::{Builder, Full, Param, Variadic},
@@ -164,7 +269,7 @@ mod tests {
                 }
             }
         }
-        let func = b.finish_verified().expect("valid tier selection fixture");
+        let func = must_ok_msg(b.finish_verified(), "valid tier selection fixture");
         let view = func.view();
         assert_eq!(view_has_loops(view, &alloc), cyclic);
         let fallback = if cyclic { WarmLoop } else { Cold };

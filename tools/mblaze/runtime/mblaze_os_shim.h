@@ -14,20 +14,11 @@
  *   - Process & env: getenv, setenv, unsetenv, args init/count/get, exit, abort
  *   - Clocks: monotonic_ns, monotonic_elapsed_ns, realtime_ns
  *
- * NOTE: On Linux glibc under strict `-std=c99`, include this header before
- * `<stdlib.h>` / `<stdio.h>` or pass `-D_POSIX_C_SOURCE=200809L` so POSIX
- * prototypes (`setenv`, `clock_gettime`, `mmap`, `pread`, etc.) are exposed.
+ * Include this header or mblaze_sys_state.h before system headers so the
+ * feature macros expose POSIX prototypes even under strict C99.
  */
 
-#if !defined(_WIN32)
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE 1
-#endif
-#endif
-
+#include "mblaze_sys_state.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -97,6 +88,10 @@ static inline MbOsErr mb_os_errno_to_err(int e) {
         case EISDIR: return MB_OS_ERR_IS_DIR;
         case ENOTDIR:return MB_OS_ERR_NOT_DIR;
         case ENOMEM: return MB_OS_ERR_NO_MEM;
+#ifdef EOVERFLOW
+        case EOVERFLOW:
+#endif
+        case ENAMETOOLONG:
         case ERANGE: return MB_OS_ERR_RANGE;
         default:     return MB_OS_ERR_IO;
     }
@@ -106,6 +101,7 @@ static inline MbOsErr mb_os_errno_to_err(int e) {
 static inline MbOsErr mb_os_winerr_to_err(DWORD e) {
     switch (e) {
         case ERROR_SUCCESS:          return MB_OS_OK;
+        case ERROR_INVALID_HANDLE:
         case ERROR_INVALID_PARAMETER:
         case ERROR_INVALID_NAME:     return MB_OS_ERR_INVALID;
         case ERROR_FILE_NOT_FOUND:
@@ -114,9 +110,11 @@ static inline MbOsErr mb_os_winerr_to_err(DWORD e) {
         case ERROR_SHARING_VIOLATION:return MB_OS_ERR_PERMISSION;
         case ERROR_ALREADY_EXISTS:
         case ERROR_FILE_EXISTS:      return MB_OS_ERR_ALREADY_EXISTS;
+        case ERROR_NOT_SUPPORTED:    return MB_OS_ERR_UNSUPPORTED;
         case ERROR_DIRECTORY:        return MB_OS_ERR_NOT_DIR;
         case ERROR_NOT_ENOUGH_MEMORY:
         case ERROR_OUTOFMEMORY:      return MB_OS_ERR_NO_MEM;
+        case ERROR_FILENAME_EXCED_RANGE:
         case ERROR_ARITHMETIC_OVERFLOW:
         case ERROR_INSUFFICIENT_BUFFER:return MB_OS_ERR_RANGE;
         default:                     return MB_OS_ERR_IO;
@@ -174,6 +172,67 @@ static inline void mb_os_buf_free(MbOsBuf *buf) {
  * Whole-file read / write / append / executable / rename / remove
  * ------------------------------------------------------------------------- */
 
+#if MBLAZE_OS_POSIX
+static inline int mb_os_open_cloexec(const char *path, int flags, mode_t mode) {
+    int fd;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    do {
+        fd = open(path, flags, mode);
+    } while (fd < 0 && errno == EINTR);
+#ifndef O_CLOEXEC
+    if (fd >= 0) {
+        int rc;
+        do {
+            rc = fcntl(fd, F_SETFD, FD_CLOEXEC);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            int saved = errno;
+            (void)close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+#endif
+    return fd;
+}
+#endif
+
+static inline FILE *mb_os_open_stream(const char *path, const char *mode) {
+    FILE *stream;
+    bool reading = strcmp(mode, "rb") == 0;
+    bool writing = strcmp(mode, "wb") == 0;
+    bool appending = strcmp(mode, "ab") == 0;
+#if MBLAZE_OS_POSIX
+    if (reading || writing || appending) {
+        int flags = reading ? O_RDONLY : (O_WRONLY | O_CREAT | (appending ? O_APPEND : O_TRUNC));
+        int fd = mb_os_open_cloexec(path, flags, (mode_t)0666);
+        if (fd < 0) { return NULL; }
+        stream = fdopen(fd, mode);
+        if (stream == NULL) {
+            int saved = errno;
+            (void)close(fd);
+            errno = saved;
+        }
+        return stream;
+    }
+#elif MBLAZE_OS_WINDOWS
+    /* The CRT's N modifier suppresses descriptor inheritance. */
+    if (reading || writing || appending) {
+        mode = reading ? "rbN" : (appending ? "abN" : "wbN");
+    }
+#else
+    (void)reading;
+    (void)writing;
+    (void)appending;
+#endif
+    do {
+        stream = fopen(path, mode);
+    } while (stream == NULL && errno == EINTR);
+    return stream;
+}
+
 static inline bool mb_os_read_file(const char *path, MbOsBuf *out, MbOsErr *err_out) {
     FILE *f;
     uint8_t *buf = NULL;
@@ -190,43 +249,38 @@ static inline bool mb_os_read_file(const char *path, MbOsBuf *out, MbOsErr *err_
     }
 
     errno = 0;
-    f = fopen(path, "rb");
+    f = mb_os_open_stream(path, "rb");
     if (f == NULL) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
 
-    /* Pre-size from fseek when regular file, fall back to growing chunks on pipes. */
-    if (fseek(f, 0L, SEEK_END) == 0) {
-        long sz = ftell(f);
-        if (sz >= 0L && fseek(f, 0L, SEEK_SET) == 0) {
-            size_t want = (size_t)sz;
-            if (want < SIZE_MAX) {
-                buf = (uint8_t *)malloc(want + 1u);
-                if (buf == NULL) {
-                    (void)fclose(f);
-                    mb_os_set_err(err_out, MB_OS_ERR_NO_MEM);
-                    return false;
-                }
-                cap = want + 1u;
-            }
-        } else {
-            (void)fseek(f, 0L, SEEK_SET);
+    /* Never seek to EOF to size a stream. A failed rewind would lose data. */
+    cap = sizeof(chunk);
+#if MBLAZE_OS_POSIX
+    {
+        struct stat st;
+        if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+            (uintmax_t)st.st_size < SIZE_MAX) {
+            cap = (size_t)st.st_size + 1u;
         }
     }
-
+#endif
+    buf = (uint8_t *)malloc(cap);
     if (buf == NULL) {
-        cap = 4096u;
-        buf = (uint8_t *)malloc(cap);
-        if (buf == NULL) {
-            (void)fclose(f);
-            mb_os_set_err(err_out, MB_OS_ERR_NO_MEM);
-            return false;
-        }
+        int saved = errno;
+        (void)fclose(f);
+        errno = saved;
+        mb_os_set_err(err_out, MB_OS_ERR_NO_MEM);
+        return false;
     }
 
     for (;;) {
-        size_t n = fread(chunk, 1u, sizeof(chunk), f);
+        size_t n;
+        int saved;
+        errno = 0;
+        n = fread(chunk, 1u, sizeof(chunk), f);
+        saved = errno;
         if (n > 0u) {
             if (n > SIZE_MAX - 1u - len) {
                 free(buf);
@@ -246,8 +300,10 @@ static inline bool mb_os_read_file(const char *path, MbOsBuf *out, MbOsErr *err_
                 }
                 grown = (uint8_t *)realloc(buf, new_cap);
                 if (grown == NULL) {
+                    saved = errno;
                     free(buf);
                     (void)fclose(f);
+                    errno = saved;
                     mb_os_set_err(err_out, MB_OS_ERR_NO_MEM);
                     return false;
                 }
@@ -259,9 +315,13 @@ static inline bool mb_os_read_file(const char *path, MbOsBuf *out, MbOsErr *err_
         }
         if (n < sizeof(chunk)) {
             if (ferror(f) != 0) {
-                int saved = errno;
+                if (saved == EINTR) {
+                    clearerr(f);
+                    continue;
+                }
                 free(buf);
                 (void)fclose(f);
+                errno = saved;
                 mb_os_set_err(err_out, saved != 0 ? mb_os_errno_to_err(saved) : MB_OS_ERR_IO);
                 return false;
             }
@@ -269,13 +329,68 @@ static inline bool mb_os_read_file(const char *path, MbOsBuf *out, MbOsErr *err_
         }
     }
 
-    (void)fclose(f);
+    if (fclose(f) != 0) {
+        int saved = errno;
+        free(buf);
+        errno = saved;
+        mb_os_set_err(err_out, saved != 0 ? mb_os_errno_to_err(saved) : MB_OS_ERR_IO);
+        return false;
+    }
     buf[len] = (uint8_t)'\0';
     out->data = buf;
     out->len = len;
     out->cap = cap;
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
+}
+
+#if MBLAZE_OS_WINDOWS
+/* COFF coalesces these definitions across translation units, including
+ * standalone PAL/shim consumers that do not link the bridge. */
+__declspec(selectany) SRWLOCK mb_os_cursor_lock = SRWLOCK_INIT;
+static inline intptr_t mb_os_fd_handle(int fd);
+#endif
+
+static inline bool mb_os_write_stream(FILE *stream, const void *data, size_t len, MbOsErr *err_out) {
+    size_t done = 0u;
+    MbOsErr result = MB_OS_OK;
+    if (len > 0u && data == NULL) {
+        mb_os_set_err(err_out, MB_OS_ERR_INVALID);
+        return false;
+    }
+#if MBLAZE_OS_WINDOWS
+    intptr_t osf = mb_os_fd_handle(_fileno(stream));
+    bool disk = osf != (intptr_t)-1 && GetFileType((HANDLE)osf) == FILE_TYPE_DISK;
+    if (disk) { AcquireSRWLockShared(&mb_os_cursor_lock); }
+#endif
+    while (done < len) {
+        size_t written;
+        int saved;
+        size_t chunk = len - done;
+        if (chunk > (size_t)INT_MAX) { chunk = (size_t)INT_MAX; }
+        errno = 0;
+        written = fwrite((const unsigned char *)data + done, 1u, chunk, stream);
+        saved = errno;
+        done += written;
+        if (ferror(stream) != 0 || written == 0u) {
+            if (saved == EINTR && written < chunk) {
+                clearerr(stream);
+                continue;
+            }
+            result = saved != 0 ? mb_os_errno_to_err(saved) : MB_OS_ERR_IO;
+            break;
+        }
+    }
+#if MBLAZE_OS_WINDOWS
+    if (disk) {
+        if (result == MB_OS_OK && len != 0u && fflush(stream) != 0) {
+            result = errno != 0 ? mb_os_errno_to_err(errno) : MB_OS_ERR_IO;
+        }
+        ReleaseSRWLockShared(&mb_os_cursor_lock);
+    }
+#endif
+    mb_os_set_err(err_out, result);
+    return result == MB_OS_OK;
 }
 
 static inline bool mb_os_write_file_mode(
@@ -291,17 +406,22 @@ static inline bool mb_os_write_file_mode(
     }
 
     errno = 0;
-    f = fopen(path, mode);
+    f = mb_os_open_stream(path, mode);
     if (f == NULL) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
     if (len > 0u) {
-        size_t written = fwrite(data, 1u, len, f);
-        if (written != len) {
+        /* Avoid a deferred, non-retryable flush on fclose after EINTR. */
+        if (setvbuf(f, NULL, _IONBF, 0u) != 0) {
+            (void)fclose(f);
+            mb_os_set_err(err_out, MB_OS_ERR_IO);
+            return false;
+        }
+        if (!mb_os_write_stream(f, data, len, err_out)) {
             int saved = errno;
             (void)fclose(f);
-            mb_os_set_err(err_out, saved != 0 ? mb_os_errno_to_err(saved) : MB_OS_ERR_IO);
+            errno = saved;
             return false;
         }
     }
@@ -328,8 +448,11 @@ static inline bool mb_os_write_file_executable(
         return false;
     }
 #if MBLAZE_OS_POSIX
-    errno = 0;
-    if (chmod(path, (mode_t)0755) != 0) {
+    int rc;
+    do {
+        rc = chmod(path, (mode_t)0755);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
@@ -394,11 +517,7 @@ static inline bool mb_os_open_read(const char *path, int *fd_out, MbOsErr *err_o
     }
 #if MBLAZE_OS_POSIX
     {
-        int fd;
-        do {
-            errno = 0;
-            fd = open(path, O_RDONLY);
-        } while (fd < 0 && errno == EINTR);
+        int fd = mb_os_open_cloexec(path, O_RDONLY, (mode_t)0);
         if (fd < 0) {
             mb_os_set_err(err_out, mb_os_errno_to_err(errno));
             return false;
@@ -423,10 +542,12 @@ static inline bool mb_os_open_read(const char *path, int *fd_out, MbOsErr *err_o
             mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
             return false;
         }
-        fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+        fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
         if (fd < 0) {
+            int saved = errno;
             CloseHandle(h);
-            mb_os_set_err(err_out, MB_OS_ERR_IO);
+            errno = saved;
+            mb_os_set_err(err_out, saved != 0 ? mb_os_errno_to_err(saved) : MB_OS_ERR_IO);
             return false;
         }
         *fd_out = fd;
@@ -450,11 +571,7 @@ static inline bool mb_os_open_write_create(
     }
 #if MBLAZE_OS_POSIX
     {
-        int fd;
-        do {
-            errno = 0;
-            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)(mode & 07777u));
-        } while (fd < 0 && errno == EINTR);
+        int fd = mb_os_open_cloexec(path, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)(mode & 07777u));
         if (fd < 0) {
             mb_os_set_err(err_out, mb_os_errno_to_err(errno));
             return false;
@@ -481,10 +598,12 @@ static inline bool mb_os_open_write_create(
             mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
             return false;
         }
-        fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+        fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY | _O_NOINHERIT);
         if (fd < 0) {
+            int saved = errno;
             CloseHandle(h);
-            mb_os_set_err(err_out, MB_OS_ERR_IO);
+            errno = saved;
+            mb_os_set_err(err_out, saved != 0 ? mb_os_errno_to_err(saved) : MB_OS_ERR_IO);
             return false;
         }
         *fd_out = fd;
@@ -498,6 +617,61 @@ static inline bool mb_os_open_write_create(
 #endif
 }
 
+#if MBLAZE_OS_WINDOWS
+#if defined(_MSC_VER)
+/* Let the UCRT report EBADF to the caller instead of terminating. */
+static inline void __cdecl mb_os_invalid_fd(const wchar_t *expr, const wchar_t *fn,
+                                            const wchar_t *file, unsigned int line,
+                                            uintptr_t reserved) {
+    (void)expr; (void)fn; (void)file; (void)line; (void)reserved;
+}
+#define MB_OS_FD_CALL(result, call) do {                                      \
+    _invalid_parameter_handler previous =                                    \
+        _set_thread_local_invalid_parameter_handler(mb_os_invalid_fd);        \
+    int saved_errno;                                                         \
+    (result) = (call);                                                       \
+    saved_errno = errno;                                                     \
+    _set_thread_local_invalid_parameter_handler(previous);                    \
+    errno = saved_errno;                                                      \
+} while (0)
+#else
+#define MB_OS_FD_CALL(result, call) ((result) = (call))
+#endif
+
+static inline intptr_t mb_os_fd_handle(int fd) {
+    intptr_t osf;
+    MB_OS_FD_CALL(osf, _get_osfhandle(fd));
+    /* A detached standard stream may also return _NO_CONSOLE_FILENO. */
+    if (osf == (intptr_t)-1 || osf == (intptr_t)-2) {
+        errno = EBADF;
+        return (intptr_t)-1;
+    }
+    return osf;
+}
+
+static inline int mb_os_fd_close(int fd) {
+    int rc;
+    AcquireSRWLockExclusive(&mb_os_cursor_lock);
+    MB_OS_FD_CALL(rc, _close(fd));
+    ReleaseSRWLockExclusive(&mb_os_cursor_lock);
+    return rc;
+}
+
+static inline int mb_os_fd_transfer(int fd, void *dst, const void *src, unsigned int len) {
+    intptr_t osf = mb_os_fd_handle(fd);
+    bool disk;
+    int n;
+    if (osf == (intptr_t)-1) { return -1; }
+    /* A pipe may block indefinitely waiting for its peer. */
+    disk = GetFileType((HANDLE)osf) == FILE_TYPE_DISK;
+    if (disk) { AcquireSRWLockShared(&mb_os_cursor_lock); }
+    MB_OS_FD_CALL(n, dst != NULL ? _read(fd, dst, len) : _write(fd, src, len));
+    if (disk) { ReleaseSRWLockShared(&mb_os_cursor_lock); }
+    return n;
+}
+#undef MB_OS_FD_CALL
+#endif
+
 static inline bool mb_os_close(int fd, MbOsErr *err_out) {
 #if MBLAZE_OS_POSIX
     if (fd < 0) {
@@ -505,6 +679,7 @@ static inline bool mb_os_close(int fd, MbOsErr *err_out) {
         return false;
     }
     errno = 0;
+    /* Retrying close can close a descriptor reused by another thread. */
     if (close(fd) != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
@@ -517,7 +692,7 @@ static inline bool mb_os_close(int fd, MbOsErr *err_out) {
         return false;
     }
     errno = 0;
-    if (_close(fd) != 0) {
+    if (mb_os_fd_close(fd) != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
@@ -529,6 +704,73 @@ static inline bool mb_os_close(int fd, MbOsErr *err_out) {
     return false;
 #endif
 }
+
+#if MBLAZE_OS_WINDOWS
+/* Synchronous disk handles can advance the cursor even with OVERLAPPED.
+ * Wait for pending operations before releasing the stack OVERLAPPED. */
+static inline DWORD mb_os_handle_transfer_at(HANDLE h, void *dst, const void *src, size_t len,
+                                      uint64_t offset, size_t *count) {
+    OVERLAPPED ov;
+    LARGE_INTEGER zero, cursor;
+    DWORD chunk = (len > (size_t)INT_MAX) ? (DWORD)INT_MAX : (DWORD)len;
+    DWORD done = 0u;
+    DWORD e = ERROR_SUCCESS;
+    if (GetFileType(h) != FILE_TYPE_DISK) { return ERROR_NOT_SUPPORTED; }
+    memset(&ov, 0, sizeof(ov));
+    ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
+    ov.OffsetHigh = (DWORD)(offset >> 32u);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (ov.hEvent == NULL) { return GetLastError(); }
+    zero.QuadPart = 0;
+    AcquireSRWLockExclusive(&mb_os_cursor_lock);
+    if (!SetFilePointerEx(h, zero, &cursor, FILE_CURRENT)) {
+        e = GetLastError();
+    } else {
+        BOOL ok = dst != NULL ? ReadFile(h, dst, chunk, &done, &ov)
+                              : WriteFile(h, src, chunk, &done, &ov);
+        if (!ok) {
+            e = GetLastError();
+            if (e == ERROR_IO_PENDING) {
+                e = GetOverlappedResult(h, &ov, &done, TRUE) ? ERROR_SUCCESS : GetLastError();
+            }
+            if (dst != NULL && e == ERROR_HANDLE_EOF) {
+                done = 0u;
+                e = ERROR_SUCCESS;
+            }
+        }
+        if (!SetFilePointerEx(h, cursor, NULL, FILE_BEGIN) && e == ERROR_SUCCESS) {
+            e = GetLastError();
+        }
+    }
+    ReleaseSRWLockExclusive(&mb_os_cursor_lock);
+    if (!CloseHandle(ov.hEvent) && e == ERROR_SUCCESS) {
+        e = GetLastError();
+    }
+    if (e == ERROR_SUCCESS && count != NULL) { *count = (size_t)done; }
+    return e;
+}
+
+static inline DWORD mb_os_transfer_at(int fd, void *dst, const void *src, size_t len,
+                                      uint64_t offset, size_t *count) {
+    HANDLE process = GetCurrentProcess();
+    HANDLE h = NULL;
+    intptr_t osf;
+    DWORD e = ERROR_SUCCESS;
+    /* Pin the file before allowing close to recycle its handle. */
+    AcquireSRWLockShared(&mb_os_cursor_lock);
+    osf = mb_os_fd_handle(fd);
+    if (osf == (intptr_t)-1) {
+        e = ERROR_INVALID_HANDLE;
+    } else if (!DuplicateHandle(process, (HANDLE)osf, process, &h, 0u, FALSE, DUPLICATE_SAME_ACCESS)) {
+        e = GetLastError();
+    }
+    ReleaseSRWLockShared(&mb_os_cursor_lock);
+    if (e != ERROR_SUCCESS) { return e; }
+    e = mb_os_handle_transfer_at(h, dst, src, len, offset, count);
+    if (!CloseHandle(h) && e == ERROR_SUCCESS) { e = GetLastError(); }
+    return e;
+}
+#endif
 
 static inline bool mb_os_pread(
     int fd, void *buf, size_t len, uint64_t offset, size_t *nread_out, MbOsErr *err_out) {
@@ -550,6 +792,11 @@ static inline bool mb_os_pread(
 #if MBLAZE_OS_POSIX
     {
         ssize_t n;
+        if (sizeof(off_t) < sizeof(int64_t) && offset > INT32_MAX) {
+            mb_os_set_err(err_out, MB_OS_ERR_RANGE);
+            return false;
+        }
+        if (len > (size_t)INT_MAX) { len = (size_t)INT_MAX; }
         do {
             errno = 0;
             n = pread(fd, buf, len, (off_t)offset);
@@ -566,37 +813,10 @@ static inline bool mb_os_pread(
     }
 #elif MBLAZE_OS_WINDOWS
     {
-        intptr_t osf = _get_osfhandle(fd);
-        HANDLE h;
-        OVERLAPPED ov;
-        DWORD chunk;
-        DWORD got = 0u;
-        if (osf == -1) {
-            mb_os_set_err(err_out, MB_OS_ERR_INVALID);
-            return false;
-        }
-        h = (HANDLE)osf;
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
-        ov.OffsetHigh = (DWORD)(offset >> 32u);
-        chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
-        if (!ReadFile(h, buf, chunk, &got, &ov)) {
-            DWORD e = GetLastError();
-            if (e == ERROR_HANDLE_EOF) {
-                if (nread_out != NULL) {
-                    *nread_out = 0u;
-                }
-                mb_os_set_err(err_out, MB_OS_OK);
-                return true;
-            }
-            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
-            return false;
-        }
-        if (nread_out != NULL) {
-            *nread_out = (size_t)got;
-        }
-        mb_os_set_err(err_out, MB_OS_OK);
-        return true;
+        DWORD e = mb_os_transfer_at(fd, buf, NULL, len, offset, nread_out);
+        if (e != ERROR_SUCCESS) { SetLastError(e); }
+        mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+        return e == ERROR_SUCCESS;
     }
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
@@ -624,6 +844,11 @@ static inline bool mb_os_pwrite(
 #if MBLAZE_OS_POSIX
     {
         ssize_t n;
+        if (sizeof(off_t) < sizeof(int64_t) && offset > INT32_MAX) {
+            mb_os_set_err(err_out, MB_OS_ERR_RANGE);
+            return false;
+        }
+        if (len > (size_t)INT_MAX) { len = (size_t)INT_MAX; }
         do {
             errno = 0;
             n = pwrite(fd, buf, len, (off_t)offset);
@@ -640,29 +865,10 @@ static inline bool mb_os_pwrite(
     }
 #elif MBLAZE_OS_WINDOWS
     {
-        intptr_t osf = _get_osfhandle(fd);
-        HANDLE h;
-        OVERLAPPED ov;
-        DWORD chunk;
-        DWORD wrote = 0u;
-        if (osf == -1) {
-            mb_os_set_err(err_out, MB_OS_ERR_INVALID);
-            return false;
-        }
-        h = (HANDLE)osf;
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
-        ov.OffsetHigh = (DWORD)(offset >> 32u);
-        chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
-        if (!WriteFile(h, buf, chunk, &wrote, &ov)) {
-            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
-            return false;
-        }
-        if (nwritten_out != NULL) {
-            *nwritten_out = (size_t)wrote;
-        }
-        mb_os_set_err(err_out, MB_OS_OK);
-        return true;
+        DWORD e = mb_os_transfer_at(fd, NULL, buf, len, offset, nwritten_out);
+        if (e != ERROR_SUCCESS) { SetLastError(e); }
+        mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+        return e == ERROR_SUCCESS;
     }
 #else
     mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
@@ -676,8 +882,11 @@ static inline bool mb_os_fsync(int fd, MbOsErr *err_out) {
         mb_os_set_err(err_out, MB_OS_ERR_INVALID);
         return false;
     }
-    errno = 0;
-    if (fsync(fd) != 0) {
+    int rc;
+    do {
+        rc = fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }
@@ -690,7 +899,7 @@ static inline bool mb_os_fsync(int fd, MbOsErr *err_out) {
             mb_os_set_err(err_out, MB_OS_ERR_INVALID);
             return false;
         }
-        osf = _get_osfhandle(fd);
+        osf = mb_os_fd_handle(fd);
         if (osf == -1) {
             mb_os_set_err(err_out, MB_OS_ERR_INVALID);
             return false;
@@ -710,37 +919,11 @@ static inline bool mb_os_fsync(int fd, MbOsErr *err_out) {
 }
 
 static inline bool mb_os_write_stdout(const void *data, size_t len, MbOsErr *err_out) {
-    if (len == 0u) {
-        mb_os_set_err(err_out, MB_OS_OK);
-        return true;
-    }
-    if (data == NULL) {
-        mb_os_set_err(err_out, MB_OS_ERR_INVALID);
-        return false;
-    }
-    if (fwrite(data, 1u, len, stdout) != len) {
-        mb_os_set_err(err_out, MB_OS_ERR_IO);
-        return false;
-    }
-    mb_os_set_err(err_out, MB_OS_OK);
-    return true;
+    return mb_os_write_stream(stdout, data, len, err_out);
 }
 
 static inline bool mb_os_write_stderr(const void *data, size_t len, MbOsErr *err_out) {
-    if (len == 0u) {
-        mb_os_set_err(err_out, MB_OS_OK);
-        return true;
-    }
-    if (data == NULL) {
-        mb_os_set_err(err_out, MB_OS_ERR_INVALID);
-        return false;
-    }
-    if (fwrite(data, 1u, len, stderr) != len) {
-        mb_os_set_err(err_out, MB_OS_ERR_IO);
-        return false;
-    }
-    mb_os_set_err(err_out, MB_OS_OK);
-    return true;
+    return mb_os_write_stream(stderr, data, len, err_out);
 }
 
 /* -------------------------------------------------------------------------
@@ -780,22 +963,13 @@ static inline void mb_os_fill_stat(const struct stat *st, MbOsStat *out) {
         out->kind = MB_OS_FILE_OTHER;
     }
 #if defined(__APPLE__)
-    {
-        uint64_t sec = (st->st_mtimespec.tv_sec > 0) ? (uint64_t)st->st_mtimespec.tv_sec : UINT64_C(0);
-        uint64_t nsec = (st->st_mtimespec.tv_nsec > 0) ? (uint64_t)st->st_mtimespec.tv_nsec : UINT64_C(0);
-        out->mtime_ns = sec * UINT64_C(1000000000) + nsec;
-    }
+    out->mtime_ns = st->st_mtimespec.tv_sec < 0 ? 0u :
+        mb_os_ns((uint64_t)st->st_mtimespec.tv_sec, (uint64_t)st->st_mtimespec.tv_nsec);
 #elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
-    {
-        uint64_t sec = (st->st_mtim.tv_sec > 0) ? (uint64_t)st->st_mtim.tv_sec : UINT64_C(0);
-        uint64_t nsec = (st->st_mtim.tv_nsec > 0) ? (uint64_t)st->st_mtim.tv_nsec : UINT64_C(0);
-        out->mtime_ns = sec * UINT64_C(1000000000) + nsec;
-    }
+    out->mtime_ns = st->st_mtim.tv_sec < 0 ? 0u :
+        mb_os_ns((uint64_t)st->st_mtim.tv_sec, (uint64_t)st->st_mtim.tv_nsec);
 #else
-    {
-        uint64_t sec = (st->st_mtime > 0) ? (uint64_t)st->st_mtime : UINT64_C(0);
-        out->mtime_ns = sec * UINT64_C(1000000000);
-    }
+    out->mtime_ns = st->st_mtime < 0 ? 0u : mb_os_ns((uint64_t)st->st_mtime, 0u);
 #endif
 }
 #endif /* MBLAZE_OS_POSIX */
@@ -803,16 +977,7 @@ static inline void mb_os_fill_stat(const struct stat *st, MbOsStat *out) {
 #if MBLAZE_OS_WINDOWS
 static inline uint64_t mb_os_filetime_to_unix_ns(FILETIME ft) {
     uint64_t ticks = (((uint64_t)ft.dwHighDateTime) << 32u) | (uint64_t)ft.dwLowDateTime;
-    const uint64_t epoch_diff = UINT64_C(116444736000000000);
-    uint64_t delta;
-    if (ticks <= epoch_diff) {
-        return UINT64_C(0);
-    }
-    delta = ticks - epoch_diff;
-    if (delta > UINT64_MAX / UINT64_C(100)) {
-        return UINT64_MAX;
-    }
-    return delta * UINT64_C(100);
+    return mb_os_filetime_ns(ticks);
 }
 
 static inline void mb_os_fill_win_attrs(
@@ -844,8 +1009,11 @@ static inline bool mb_os_stat(const char *path, MbOsStat *out, MbOsErr *err_out)
 #if MBLAZE_OS_POSIX
     {
         struct stat st;
-        errno = 0;
-        if (stat(path, &st) != 0) {
+        int rc;
+        do {
+            rc = stat(path, &st);
+        } while (rc < 0 && errno == EINTR);
+        if (rc != 0) {
             mb_os_set_err(err_out, mb_os_errno_to_err(errno));
             return false;
         }
@@ -876,7 +1044,10 @@ static inline bool mb_os_stat(const char *path, MbOsStat *out, MbOsErr *err_out)
             mb_os_set_err(err_out, mb_os_winerr_to_err(e));
             return false;
         }
-        CloseHandle(h);
+        if (!CloseHandle(h)) {
+            mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+            return false;
+        }
         mb_os_fill_win_attrs(
             info.dwFileAttributes,
             (((uint64_t)info.nFileSizeHigh) << 32u) | (uint64_t)info.nFileSizeLow,
@@ -904,8 +1075,11 @@ static inline bool mb_os_lstat(const char *path, MbOsStat *out, MbOsErr *err_out
 #if MBLAZE_OS_POSIX
     {
         struct stat st;
-        errno = 0;
-        if (lstat(path, &st) != 0) {
+        int rc;
+        do {
+            rc = lstat(path, &st);
+        } while (rc < 0 && errno == EINTR);
+        if (rc != 0) {
             mb_os_set_err(err_out, mb_os_errno_to_err(errno));
             return false;
         }
@@ -924,12 +1098,15 @@ static inline bool mb_os_lstat(const char *path, MbOsStat *out, MbOsErr *err_out
         if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
             WIN32_FIND_DATAA fd;
             HANDLE fh = FindFirstFileA(path, &fd);
-            if (fh != INVALID_HANDLE_VALUE) {
-                if (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
-                    fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT) {
-                    is_symlink = true;
-                }
-                FindClose(fh);
+            if (fh == INVALID_HANDLE_VALUE) {
+                mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+                return false;
+            }
+            /* All name-surrogate reparse tags can redirect directory walks. */
+            is_symlink = (fd.dwReserved0 & UINT32_C(0x20000000)) != 0u;
+            if (!FindClose(fh)) {
+                mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+                return false;
             }
         }
         mb_os_fill_win_attrs(
@@ -1182,6 +1359,21 @@ static inline size_t mb_os_page_size(void) {
     return 4096u;
 }
 
+#if MBLAZE_OS_POSIX
+static inline void *mb_os_map_nonnull(size_t len, int prot, int flags, int fd) {
+    void *addr;
+    do {
+        addr = mmap(NULL, len, prot, flags, fd, (off_t)0);
+    } while (addr == MAP_FAILED && errno == EINTR);
+    /* Address zero is legal for mmap but cannot back a C byte slice. */
+    if (addr == NULL) {
+        if (munmap(addr, len) == 0) { errno = ENOMEM; }
+        return MAP_FAILED;
+    }
+    return addr;
+}
+#endif
+
 static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *err_out) {
     if (out != NULL) {
         *out = mb_os_mmap_empty();
@@ -1200,10 +1392,14 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
         if (!mb_os_open_read(path, &fd, err_out)) {
             return false;
         }
-        errno = 0;
-        if (fstat(fd, &st) != 0) {
+        int rc;
+        do {
+            rc = fstat(fd, &st);
+        } while (rc < 0 && errno == EINTR);
+        if (rc != 0) {
             int saved = errno;
             (void)close(fd);
+            errno = saved;
             mb_os_set_err(err_out, mb_os_errno_to_err(saved));
             return false;
         }
@@ -1213,7 +1409,7 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
             return false;
         }
         if (st.st_size <= 0) {
-            (void)close(fd);
+            if (!mb_os_close(fd, err_out)) { return false; }
             *out = mb_os_mmap_empty();
             mb_os_set_err(err_out, MB_OS_OK);
             return true;
@@ -1224,15 +1420,20 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
             return false;
         }
         sz = (size_t)st.st_size;
-        errno = 0;
-        addr = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, (off_t)0);
+        addr = mb_os_map_nonnull(sz, PROT_READ, MAP_PRIVATE, fd);
         if (addr == MAP_FAILED) {
             int saved = errno;
             (void)close(fd);
+            errno = saved;
             mb_os_set_err(err_out, mb_os_errno_to_err(saved));
             return false;
         }
-        (void)close(fd);
+        if (!mb_os_close(fd, err_out)) {
+            int saved = errno;
+            (void)munmap(addr, sz);
+            errno = saved;
+            return false;
+        }
         out->ptr = addr;
         out->len = sz;
         out->is_mapped = true;
@@ -1247,6 +1448,7 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
         LARGE_INTEGER fsz;
         HANDLE mapping;
         void *view;
+        DWORD status;
 
         if (attrs == INVALID_FILE_ATTRIBUTES) {
             mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
@@ -1272,11 +1474,15 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
         if (!GetFileSizeEx(file, &fsz)) {
             DWORD e = GetLastError();
             CloseHandle(file);
+            SetLastError(e);
             mb_os_set_err(err_out, mb_os_winerr_to_err(e));
             return false;
         }
         if (fsz.QuadPart <= 0) {
-            CloseHandle(file);
+            if (!CloseHandle(file)) {
+                mb_os_set_err(err_out, mb_os_winerr_to_err(GetLastError()));
+                return false;
+            }
             *out = mb_os_mmap_empty();
             mb_os_set_err(err_out, MB_OS_OK);
             return true;
@@ -1290,19 +1496,21 @@ static inline bool mb_os_mmap_file_ro(const char *path, MbOsMmap *out, MbOsErr *
         if (mapping == NULL) {
             DWORD e = GetLastError();
             CloseHandle(file);
+            SetLastError(e);
             mb_os_set_err(err_out, mb_os_winerr_to_err(e));
             return false;
         }
-        view = MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 0u);
-        if (view == NULL) {
-            DWORD e = GetLastError();
-            CloseHandle(mapping);
-            CloseHandle(file);
-            mb_os_set_err(err_out, mb_os_winerr_to_err(e));
+        /* Reject a section shorter than the measured length after a concurrent shrink. */
+        view = MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, (SIZE_T)fsz.QuadPart);
+        status = view == NULL ? GetLastError() : ERROR_SUCCESS;
+        if (!CloseHandle(mapping) && status == ERROR_SUCCESS) { status = GetLastError(); }
+        if (!CloseHandle(file) && status == ERROR_SUCCESS) { status = GetLastError(); }
+        if (status != ERROR_SUCCESS) {
+            if (view != NULL) { (void)UnmapViewOfFile(view); }
+            SetLastError(status);
+            mb_os_set_err(err_out, mb_os_winerr_to_err(status));
             return false;
         }
-        CloseHandle(mapping);
-        CloseHandle(file);
         out->ptr = view;
         out->len = (size_t)fsz.QuadPart;
         out->is_mapped = true;
@@ -1340,8 +1548,7 @@ static inline bool mb_os_mmap_anon_rw(size_t len, MbOsMmap *out, MbOsErr *err_ou
         mb_os_set_err(err_out, MB_OS_ERR_UNSUPPORTED);
         return false;
 #endif
-        errno = 0;
-        addr = mmap(NULL, len, PROT_READ | PROT_WRITE, flags, -1, (off_t)0);
+        addr = mb_os_map_nonnull(len, PROT_READ | PROT_WRITE, flags, -1);
         if (addr == MAP_FAILED) {
             mb_os_set_err(err_out, mb_os_errno_to_err(errno));
             return false;
@@ -1378,7 +1585,7 @@ static inline bool mb_os_munmap(MbOsMmap *m, MbOsErr *err_out) {
         mb_os_set_err(err_out, MB_OS_ERR_INVALID);
         return false;
     }
-    if (!m->is_mapped || m->ptr == NULL || m->len == 0u) {
+    if (!m->is_mapped || m->len == 0u) {
         *m = mb_os_mmap_empty();
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
@@ -1422,7 +1629,7 @@ static inline const char *mb_os_getenv(const char *name) {
 
 static inline bool mb_os_setenv(
     const char *name, const char *value, bool overwrite, MbOsErr *err_out) {
-    if (name == NULL || name[0] == '\0' || value == NULL) {
+    if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL || value == NULL) {
         mb_os_set_err(err_out, MB_OS_ERR_INVALID);
         return false;
     }
@@ -1439,8 +1646,9 @@ static inline bool mb_os_setenv(
         mb_os_set_err(err_out, MB_OS_OK);
         return true;
     }
-    if (_putenv_s(name, value) != 0) {
-        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+    int rc = _putenv_s(name, value);
+    if (rc != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(rc));
         return false;
     }
     mb_os_set_err(err_out, MB_OS_OK);
@@ -1453,7 +1661,7 @@ static inline bool mb_os_setenv(
 }
 
 static inline bool mb_os_unsetenv(const char *name, MbOsErr *err_out) {
-    if (name == NULL || name[0] == '\0') {
+    if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL) {
         mb_os_set_err(err_out, MB_OS_ERR_INVALID);
         return false;
     }
@@ -1466,8 +1674,9 @@ static inline bool mb_os_unsetenv(const char *name, MbOsErr *err_out) {
     mb_os_set_err(err_out, MB_OS_OK);
     return true;
 #elif MBLAZE_OS_WINDOWS
-    if (_putenv_s(name, "") != 0) {
-        mb_os_set_err(err_out, mb_os_errno_to_err(errno));
+    int rc = _putenv_s(name, "");
+    if (rc != 0) {
+        mb_os_set_err(err_out, mb_os_errno_to_err(rc));
         return false;
     }
     mb_os_set_err(err_out, MB_OS_OK);
@@ -1545,7 +1754,7 @@ static inline uint64_t mb_os_monotonic_ns(void) {
 #if MBLAZE_OS_POSIX && defined(CLOCK_MONOTONIC)
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
-        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+        return mb_os_ns((uint64_t)ts.tv_sec, (uint64_t)ts.tv_nsec);
     }
 #elif MBLAZE_OS_WINDOWS
     LARGE_INTEGER counter;
@@ -1554,17 +1763,13 @@ static inline uint64_t mb_os_monotonic_ns(void) {
         QueryPerformanceFrequency(&freq) &&
         counter.QuadPart >= 0 &&
         freq.QuadPart > 0) {
-        uint64_t c = (uint64_t)counter.QuadPart;
-        uint64_t f = (uint64_t)freq.QuadPart;
-        uint64_t sec = c / f;
-        uint64_t rem = c % f;
-        return sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / f;
+        return mb_os_ticks_ns((uint64_t)counter.QuadPart, (uint64_t)freq.QuadPart);
     }
 #endif
     {
         clock_t c = clock();
         if (c > (clock_t)0) {
-            return ((uint64_t)c * UINT64_C(1000000000)) / (uint64_t)CLOCKS_PER_SEC;
+            return mb_os_ticks_ns((uint64_t)c, (uint64_t)CLOCKS_PER_SEC);
         }
         return UINT64_C(0);
     }
@@ -1579,7 +1784,7 @@ static inline uint64_t mb_os_realtime_ns(void) {
 #if MBLAZE_OS_POSIX && defined(CLOCK_REALTIME)
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
-        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+        return mb_os_ns((uint64_t)ts.tv_sec, (uint64_t)ts.tv_nsec);
     }
 #elif MBLAZE_OS_WINDOWS
     {
@@ -1591,7 +1796,7 @@ static inline uint64_t mb_os_realtime_ns(void) {
     {
         time_t t = time(NULL);
         if (t > (time_t)0) {
-            return (uint64_t)t * UINT64_C(1000000000);
+            return mb_os_ns((uint64_t)t, 0u);
         }
         return UINT64_C(0);
     }

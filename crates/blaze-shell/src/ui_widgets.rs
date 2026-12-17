@@ -71,7 +71,6 @@ impl ScrollState {
 }
 
 /// Draw a subtle vertical scrollbar track + proportional thumb when `state.is_scrollable()`.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_scrollbar(
     scene: &mut Scene,
     state: ScrollState,
@@ -117,7 +116,6 @@ pub fn draw_scrollbar(
 
 /// Draw a compact section header with bold `label`, optional right-aligned `count_badge`,
 /// and a subtle bottom hairline divider. Returns the consumed vertical height.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_section_header(
     scene: &mut Scene,
     x0: f32,
@@ -134,9 +132,7 @@ pub fn draw_section_header(
 
     scene.ui_small(x0, ty, label, theme::INK_3, true, false, clip_id);
 
-    if let Some(badge) = count_badge
-        && !badge.is_empty()
-    {
+    if let Some(badge) = count_badge.filter(|s| !s.is_empty()) {
         let bw = m.measure(badge, TextFace::UiSmall);
         let bx = (x1 - bw).max(x0);
         scene.ui_small(bx, ty, badge, theme::INK_4, false, false, clip_id);
@@ -147,7 +143,6 @@ pub fn draw_section_header(
 }
 
 /// Draw a clickable pill button and register its clipped hit target. Returns the button width.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_pill_button(
     scene: &mut Scene,
     x0: f32,
@@ -164,7 +159,8 @@ pub fn draw_pill_button(
     let text_h = m.line_h(TextFace::UiSmall);
     let h = text_h + 7.0;
     let w = m.measure_styled(label, TextFace::UiSmall, bold) + 16.0;
-    let border_w = if border[3] > 0.0 { 1.0 } else { 0.0 };
+    let [_, _, _, alpha] = border;
+    let border_w = if alpha > 0.0 { 1.0 } else { 0.0 };
 
     scene.round_rect(x0, y0, x0 + w, y0 + h, 5.0, bg, border_w, border, clip_id);
 
@@ -177,7 +173,6 @@ pub fn draw_pill_button(
 
 /// Draw a rounded status badge pill with a left status dot and `UiSmall` label.
 /// Returns the pill width.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_status_pill(
     scene: &mut Scene,
     x0: f32,
@@ -202,7 +197,8 @@ pub fn draw_status_pill(
     let text_x = dot_cx + dot_r + gap;
     let text_w = m.measure_styled(label, TextFace::UiSmall, true);
     let w = (text_x - x0) + text_w + pad_r;
-    let border_w = if border[3] > 0.0 { 1.0 } else { 0.0 };
+    let [_, _, _, alpha] = border;
+    let border_w = if alpha > 0.0 { 1.0 } else { 0.0 };
 
     scene.round_rect(x0, y0, x0 + w, y0 + h, radius, bg, border_w, border, clip_id);
     scene.over_circle(dot_cx, y0 + h * 0.5, dot_r, dot_col, clip_id);
@@ -214,7 +210,10 @@ pub fn draw_status_pill(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CellMetrics, HitAction, Scene, ScrollState, TextFace, draw_pill_button, draw_scrollbar,
+        draw_section_header, draw_status_pill, theme,
+    };
 
     #[test]
     fn scroll_state_bounds_and_clamp() {

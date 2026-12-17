@@ -38,7 +38,7 @@ use core::alloc::Allocator;
 
 use blaze_lir::{Op, Ty, Value, View};
 
-use super::{EmitError, Pass, unsupported};
+use super::{EmitError, Pass, WideOp, unsupported};
 use crate::enc::{self, Cond, SP, Size, X0, X1, X9, X10, X11};
 use crate::opt::soft_fp_abi::{RegWidth, fp_width};
 
@@ -94,28 +94,53 @@ impl FloatWidth {
                 "an `f128` operation other than a move, a constant or a bitcast to or from `i128` (its arithmetic, \
                  comparisons and conversions are legalize's calls of compiler_builtins' routines)"
             }
-            _ => {
+            FloatWidth::Half => {
                 "an `f16` operation other than a move, a constant, a bitcast to or from `i16`, `fpext` to `f32` or \
                  `f64`, or `fptrunc` from them (legalize does its arithmetic in `f32`)"
             }
+            FloatWidth::Single | FloatWidth::Double => "a computed float routed to the move-only path",
         }
     }
 }
 
-/// The width of the `f16` or `f128` value instruction `inst` (`op`) moves or converts, if it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MoveOp { Load, Store, Select, Freeze, Fconst, FconstWide, Bitcast, Fpext, Fptrunc }
+
+/// The operation and width of the `f16` or `f128` value instruction `inst` (`op`) moves or converts, if it
 /// moves one; `None` sends it on to the integer, `i128` and `f32`/`f64` routes (pass.rs
 /// `lower`), which refuse an `f16` or `f128` operand by name.
-pub(super) fn moved_of(view: View<'_>, inst: usize, op: Op) -> Option<FloatWidth> {
+pub(super) fn moved_of(view: View<'_>, inst: usize, op: Op) -> Option<(MoveOp, FloatWidth)> {
     let only_moved = |ty: Ty| FloatWidth::of(ty).filter(|w| w.computed().is_none());
-    let result = view.ty(Value(inst as u32));
-    match op {
-        Op::Load | Op::Select | Op::Freeze | Op::Fconst | Op::FconstWide => only_moved(result),
-        Op::Store => only_moved(view.ty(view.operands(inst).value())),
-        Op::Bitcast | Op::Fpext | Op::Fptrunc => {
+    let result = Ty(*view.tys.get(inst)?);
+    let kind = if op == Op::Load {
+        MoveOp::Load
+    } else if op == Op::Store {
+        MoveOp::Store
+    } else if op == Op::Select {
+        MoveOp::Select
+    } else if op == Op::Freeze {
+        MoveOp::Freeze
+    } else if op == Op::Fconst {
+        MoveOp::Fconst
+    } else if op == Op::FconstWide {
+        MoveOp::FconstWide
+    } else if op == Op::Bitcast {
+        MoveOp::Bitcast
+    } else if op == Op::Fpext {
+        MoveOp::Fpext
+    } else if op == Op::Fptrunc {
+        MoveOp::Fptrunc
+    } else {
+        return None;
+    };
+    let width = match kind {
+        MoveOp::Load | MoveOp::Select | MoveOp::Freeze | MoveOp::Fconst | MoveOp::FconstWide => only_moved(result),
+        MoveOp::Store => only_moved(view.ty(view.operands(inst).value())),
+        MoveOp::Bitcast | MoveOp::Fpext | MoveOp::Fptrunc => {
             only_moved(result).or_else(|| only_moved(view.ty(view.operands(inst).value())))
         }
-        _ => None,
-    }
+    }?;
+    Some((kind, width))
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
@@ -150,10 +175,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
-    /// `ldr q<v>` (`load`) or `str q<v>` of the 16 bytes at `sp + off` (a cell: a multiple of
-    /// 16); past the scaled immediate's reach through [`super::FAR`], as `ld_sp` does.
+    /// Access 16 bytes at `sp + off`. Materialize the address in [`super::FAR`] when
+    /// the offset cannot be encoded as a scaled immediate.
     fn q_cell(&mut self, load: bool, v: u32, off: u32) {
-        let (base, imm) = match off / 16 < 4096 {
+        let (base, imm) = match off & 15 == 0 && off / 16 < 4096 {
             true => (SP, off / 16),
             false => {
                 self.sp_addr(super::FAR, off);
@@ -168,29 +193,31 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// `op` at `inst`, which moves or converts an `f16` or `f128` value of width `w`
     /// ([`moved_of`]).
-    pub(super) fn moved(&mut self, inst: usize, op: Op, w: FloatWidth) -> Result<(), EmitError> {
+    pub(super) fn moved(&mut self, inst: usize, kind: MoveOp, w: FloatWidth) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let view = self.view;
         let mut o = view.operands(inst);
-        match (w, op) {
+        match (w, kind) {
             // Two words, as an `i128`'s (pass/wide.rs moves them whatever the type).
-            (FloatWidth::Quad, Op::Load | Op::Store | Op::Select) => return self.wide(inst, op),
-            (FloatWidth::Quad, Op::Freeze) => {
+            (FloatWidth::Quad, MoveOp::Load) => return self.wide(inst, WideOp::Load),
+            (FloatWidth::Quad, MoveOp::Store) => return self.wide(inst, WideOp::Store),
+            (FloatWidth::Quad, MoveOp::Select) => return self.wide(inst, WideOp::Select),
+            (FloatWidth::Quad, MoveOp::Freeze) => {
                 let a = o.value();
                 self.ld2(X0, X1, a);
                 self.st2(X0, X1, inst);
             }
-            (FloatWidth::Quad, Op::FconstWide) => {
-                let words = o.constant();
-                if words.len() != 4 {
+            (FloatWidth::Quad, MoveOp::FconstWide) => {
+                let &[a, b, c, d] = o.constant() else {
                     return Err(unsupported(inst, op, "an `f128` constant of other than four words"));
-                }
-                self.mov_imm(X0, u64::from(words[0]) | (u64::from(words[1]) << 32));
-                self.mov_imm(X1, u64::from(words[2]) | (u64::from(words[3]) << 32));
+                };
+                self.mov_imm(X0, u64::from(a) | (u64::from(b) << 32));
+                self.mov_imm(X1, u64::from(c) | (u64::from(d) << 32));
                 self.st2(X0, X1, inst);
             }
-            (FloatWidth::Quad, Op::Bitcast) => {
+            (FloatWidth::Quad, MoveOp::Bitcast) => {
                 let a = o.value();
-                let (from, to) = (view.ty(a), view.ty(Value(inst as u32)));
+                let (from, to) = (view.ty(a), view.ty(super::inst_value(inst)?));
                 let fits = |t: Ty| t == Ty::I128 || FloatWidth::of(t) == Some(FloatWidth::Quad);
                 if !fits(from) || !fits(to) {
                     return Err(unsupported(inst, op, "a bitcast of `f128` to or from other than `i128`"));
@@ -198,19 +225,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld2(X0, X1, a);
                 self.st2(X0, X1, inst);
             }
-            (FloatWidth::Half, Op::Load) => {
+            (FloatWidth::Half, MoveOp::Load) => {
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X9, ptr);
                 self.mem(true, Size::H, X9, X9, off);
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Store) => {
+            (FloatWidth::Half, MoveOp::Store) => {
                 let (value, ptr, off) = (o.value(), o.value(), o.offset());
                 self.ld(X9, value);
                 self.ld(X10, ptr);
                 self.mem(false, Size::H, X9, X10, off);
             }
-            (FloatWidth::Half, Op::Select) => {
+            (FloatWidth::Half, MoveOp::Select) => {
                 let (cond, a, b) = (o.value(), o.value(), o.value());
                 self.ld(X9, cond);
                 self.ld(X10, a);
@@ -219,18 +246,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::csel(X9, X10, X11, Cond::Ne));
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Freeze) => {
+            (FloatWidth::Half, MoveOp::Freeze) => {
                 let a = o.value();
                 self.ld(X9, a);
+                self.narrow(X9, 16);
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Fconst) => {
+            (FloatWidth::Half, MoveOp::Fconst) => {
                 self.mov_imm(X9, u64::from(o.imm() & 0xffff));
                 self.st(X9, inst);
             }
-            (FloatWidth::Half, Op::Bitcast) => {
+            (FloatWidth::Half, MoveOp::Bitcast) => {
                 let a = o.value();
-                let (from, to) = (view.ty(a), view.ty(Value(inst as u32)));
+                let (from, to) = (view.ty(a), view.ty(super::inst_value(inst)?));
                 let fits = |t: Ty| t == Ty::I16 || FloatWidth::of(t) == Some(FloatWidth::Half);
                 if !fits(from) || !fits(to) {
                     return Err(unsupported(inst, op, "a bitcast of `f16` to or from other than `i16`"));
@@ -239,9 +267,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X9, inst);
             }
             // `f16` to `f32` or `f64`: exact.
-            (FloatWidth::Half, Op::Fpext) => {
+            (FloatWidth::Half, MoveOp::Fpext) => {
                 let a = o.value();
-                let to = FloatWidth::of(view.ty(Value(inst as u32))).and_then(FloatWidth::computed);
+                let to = FloatWidth::of(view.ty(super::inst_value(inst)?)).and_then(FloatWidth::computed);
                 let (Some(double), Some(FloatWidth::Half)) = (to, FloatWidth::of(view.ty(a))) else {
                     return Err(unsupported(inst, op, "an `fpext` of `f16` to other than `f32` or `f64`"));
                 };
@@ -251,10 +279,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.float_in(V0, inst, double);
             }
             // `f32` or `f64` to `f16`: rounded to nearest, ties to even.
-            (FloatWidth::Half, Op::Fptrunc) => {
+            (FloatWidth::Half, MoveOp::Fptrunc) => {
                 let a = o.value();
                 let from = FloatWidth::of(view.ty(a)).and_then(FloatWidth::computed);
-                let (Some(double), Some(FloatWidth::Half)) = (from, FloatWidth::of(view.ty(Value(inst as u32)))) else {
+                let (Some(double), Some(FloatWidth::Half)) = (from, FloatWidth::of(view.ty(super::inst_value(inst)?))) else {
                     return Err(unsupported(inst, op, "an `fptrunc` to `f16` from other than `f32` or `f64`"));
                 };
                 self.float_out(V0, a, double);
@@ -262,8 +290,38 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::umov_h0(X9, V0));
                 self.st(X9, inst);
             }
-            _ => return Err(unsupported(inst, op, w.refused())),
+            (FloatWidth::Single | FloatWidth::Double,
+                MoveOp::Load | MoveOp::Store | MoveOp::Select | MoveOp::Freeze | MoveOp::Bitcast
+                | MoveOp::Fconst | MoveOp::FconstWide | MoveOp::Fpext | MoveOp::Fptrunc)
+            | (FloatWidth::Quad, MoveOp::Fconst | MoveOp::Fpext | MoveOp::Fptrunc)
+            | (FloatWidth::Half, MoveOp::FconstWide) => return Err(unsupported(inst, op, w.refused())),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::must_ok_msg;
+
+    #[test]
+    fn q_cell_stores_quad_returns_in_distinct_aligned_slots() {
+        let func = crate::tests::one(&[], super::Ty::F128, |b, _| {
+            let rets = [blaze_lir::builder::Param::of(super::Ty::F128); 2];
+            let sig = b.sig(blaze_lir::func::Conv::C, blaze_lir::builder::Variadic::No, &[], &rets);
+            let callee = b.reference(blaze_lir::func::RefKind::Func, 0);
+            let pair = b.call(blaze_lir::Flags::NONE, callee, sig, &[]);
+            b.project(pair, 1)
+        });
+        let view = func.view();
+        assert_eq!(view.op(0), super::Op::Call);
+        let layout = must_ok_msg(crate::pass::frame::layout_cells(view, blaze_own::testing::heap().alloc()), "cells");
+        let off = layout.cell_at.as_slice()[0];
+        assert_eq!(off % 16, 0);
+        let code = must_ok_msg(crate::tests::emitted(view, &[crate::Via::Address]), "quad HFA");
+        for v in 0..2u32 {
+            let store = super::enc::str_q(v, super::SP, off / 16 + v).to_le_bytes();
+            assert!(code.bytes.chunks_exact(4).any(|word| word == &store[..]));
+        }
     }
 }

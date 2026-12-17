@@ -49,9 +49,9 @@ use crate::probe::{Row, Table};
 
 /// The identity of [`decide`]: held in the answers' identity (`probe::answers_id`), so a
 /// change to what blaze decides itself reruns every script that probed.
-pub const DECIDER: &str = "blaze v2 probe decider 2: inner attributes and #![feature] (language list at rustc 16d1ffac17, library listings)";
+pub const DECIDER: &str = "blaze v2 probe decider 3: inner attributes and #![feature] (language list at rustc 16d1ffac17, library listings)";
 
-const KEY_DOMAIN: &str = "blaze v2 build-script probe 3";
+const KEY_DOMAIN: &str = "blaze v2 build-script probe 4";
 const SHIPS_DOMAIN: &str = "blaze v2 build-script ships 1";
 const FEATURE_DOMAIN: &str = "blaze v2 build-script library feature 1";
 
@@ -173,7 +173,7 @@ impl Emits {
 /// Why the arguments are not an ask blaze reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
-    /// An argument starting with `-` that rustc's driver may take and this reader does not.
+    /// An option, response file or argument encoding this reader does not model.
     UnknownFlag,
     /// A flag that takes a value, last on the line.
     NoValue,
@@ -222,7 +222,7 @@ impl core::fmt::Display for Why {
 pub enum Ask<'a, 's> {
     /// `--version`, `-V`, `-vV`, `--version --verbose`: `verbose` for the long form.
     Version { verbose: bool },
-    /// `--print <what>` (the first one asked), with the line's `--target` (rustc prints the
+    /// `--print <what>` (exactly one), with the line's `--target` (rustc prints the
     /// host's when none).
     Print { what: &'s str, target: Option<&'s str> },
     /// A try-compile.
@@ -269,7 +269,7 @@ enum Arg<'s> {
 
 /// The argument at `at` and the next one, read: the argument and how many words it took.
 fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
-    let arg = args[at];
+    let &arg = args.get(at).ok_or(Refused { at, why: Why::NoValue })?;
     let valued = |flag: Flag, joined: Option<&'s str>| -> Result<(Arg<'s>, usize), Refused> {
         match joined {
             Some(value) => Ok((Arg::Flag(flag, value), 1)),
@@ -283,6 +283,13 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
         return Ok((Arg::Input(Snippet::Stdin), 1));
     }
     if !arg.starts_with('-') {
+        use blaze_expand::seen::{PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT};
+        if !crate::instr::valid_guest_path(arg)
+            || (arg.starts_with('/') && ![PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT, "/target", "/out"].iter()
+                .any(|root| arg.strip_prefix(*root).is_some_and(|rest| rest.starts_with('/'))))
+        {
+            return Err(Refused { at, why: Why::UnknownFlag });
+        }
         return Ok((Arg::Input(Snippet::File(arg)), 1));
     }
     if arg.starts_with("--") {
@@ -304,13 +311,13 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
         return Err(Refused { at, why: Why::UnknownFlag });
     };
     if *takes {
-        let rest = &arg[2..];
+        let rest = arg.get(2..).ok_or(Refused { at, why: Why::UnknownFlag })?;
         return valued(*flag, (!rest.is_empty()).then_some(rest));
     }
     // Joined letters without values (`-vV`): each must be one; the flag read is the last
     // that matters, and a version among them makes it a version ask (see `classify`).
     if bytes.len() > 2 {
-        if !bytes[1..].iter().all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) {
+        if !bytes.iter().skip(1).all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) {
             return Err(Refused { at, why: Why::UnknownFlag });
         }
         return Ok((Arg::Flag(Flag::Joined, arg), 1));
@@ -336,7 +343,6 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
     let (mut version, mut verbose) = (false, false);
     let mut input: Option<(usize, Snippet<'s>)> = None;
     let (mut target, mut edition, mut cap_lints) = (None, None, None);
-    let mut once: [bool; 3] = [false; 3];
     let mut crate_types = GuardedVec::new();
     let mut cfgs = GuardedVec::new();
     let mut check_cfgs = GuardedVec::new();
@@ -345,6 +351,10 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
     let mut emits = Emits(0);
     let (mut crate_name, mut out, mut out_dir): (Option<&'s str>, Option<&'s str>, Option<&'s str>) = (None, None, None);
     let mut at = 0;
+    // rustc expands response files before parsing flags, including their values.
+    if let Some(at) = args.iter().position(|arg| arg.starts_with('@') || arg.contains('\0')) {
+        return Err(Refused { at, why: Why::UnknownFlag });
+    }
     while at < args.len() {
         let (arg, took) = read(args, at)?;
         let single = |slot: &mut Option<&'s str>, value: &'s str| -> Result<(), Refused> {
@@ -358,15 +368,13 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                 input = Some((at, snippet));
             }
             Arg::Flag(flag, value) => match flag {
-                Flag::Print => {
-                    print.get_or_insert(value);
-                }
+                Flag::Print => single(&mut print, value)?,
                 Flag::Version => version = true,
                 Flag::Verbose => verbose = true,
                 Flag::Quiet => {}
                 Flag::Joined => {
                     // Each letter is a short flag without a value (`read`): `V`, `v`, `O`, `g`.
-                    let letters = &value.as_bytes()[1..];
+                    let letters = value.as_bytes().get(1..).ok_or(Refused { at, why: Why::UnknownFlag })?;
                     version |= letters.contains(&b'V');
                     verbose |= letters.contains(&b'v');
                     if letters.contains(&b'O') {
@@ -376,22 +384,12 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                         flags.push((b'g', ""));
                     }
                 }
-                Flag::CrateName | Flag::Out | Flag::OutDir => {
-                    let slot = match flag {
-                        Flag::CrateName => 0,
-                        Flag::Out => 1,
-                        _ => 2,
-                    };
-                    if core::mem::replace(&mut once[slot], true) {
-                        return Err(Refused { at, why: Why::Repeated });
-                    }
-                    match flag {
-                        Flag::CrateName => crate_name = Some(value),
-                        Flag::Out => out = Some(value),
-                        Flag::OutDir => out_dir = Some(value),
-                        _ => {}
-                    }
+                Flag::CrateName => single(&mut crate_name, value)?,
+                Flag::Out | Flag::OutDir | Flag::Sysroot if !crate::instr::valid_guest_path(value) => {
+                    return Err(Refused { at, why: Why::UnknownFlag });
                 }
+                Flag::Out => single(&mut out, value)?,
+                Flag::OutDir => single(&mut out_dir, value)?,
                 Flag::Target => single(&mut target, value)?,
                 Flag::Edition => single(&mut edition, value)?,
                 // rustc takes `--cap-lints` again (thiserror 2.0.16's build/probe.rs passes
@@ -410,7 +408,11 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                 Flag::Emit => {
                     emitted = true;
                     for kind in value.split(',') {
-                        let kind = kind.split_once('=').map_or(kind, |(kind, _)| kind);
+                        let kind = match kind.split_once('=') {
+                            Some((kind, path)) if crate::instr::valid_guest_path(path) => kind,
+                            Some(_) => return Err(Refused { at, why: Why::Emit }),
+                            None => kind,
+                        };
                         let Some(bit) = EMIT_KINDS.iter().position(|k| *k == kind) else {
                             return Err(Refused { at, why: Why::Emit });
                         };
@@ -478,7 +480,7 @@ impl<'s> Compile<'_, 's> {
         let mut h = Hasher::new(KEY_DOMAIN);
         h.part(RUSTC_V.as_bytes()).part(COMMIT_HASH.as_bytes()).part(self.target_or(host).as_bytes());
         let list = |h: &mut Hasher, label: &[u8], values: &[&str]| {
-            h.part(label).update(&(values.len() as u64).to_le_bytes());
+            h.part(label).update(&crate::wire_len(values.len()).to_le_bytes());
             for value in values {
                 h.part(value.as_bytes());
             }
@@ -489,10 +491,10 @@ impl<'s> Compile<'_, 's> {
         }
         h.part(b"edition").part(self.edition.unwrap_or("2015").as_bytes());
         h.part(b"cap-lints").opt_part(self.cap_lints);
-        h.update(&[u8::from(self.codegen), u8::from(self.test)]);
+        h.update(&[u8::from(self.codegen), u8::from(self.test), self.emits.0]);
         list(&mut h, b"cfg", &self.cfgs);
         list(&mut h, b"check-cfg", &self.check_cfgs);
-        h.part(b"flags").update(&(self.flags.len() as u64).to_le_bytes());
+        h.part(b"flags").update(&crate::wire_len(self.flags.len()).to_le_bytes());
         for (letter, value) in self.flags.iter() {
             h.update(&[*letter]).part(value.as_bytes());
         }
@@ -597,10 +599,19 @@ impl Rejection {
             Rejection::Table => out.push_str("error: the pinned nightly rejects this probe (blaze's table of answers)\n"),
             Rejection::RemovedFeature { .. } => out.push_str("error[E0557]: feature has been removed\n"),
             Rejection::UnknownFeature { at, len } => {
-                let name = snippet.get(at as usize..(at + len) as usize).and_then(|name| core::str::from_utf8(name).ok());
-                out.push_str("error[E0635]: unknown feature `");
-                out.push_str(name.expect("a feature's range is in the snippet decide read as UTF-8"));
-                out.push_str("`\n");
+                use blaze_own::blaze_int::idx;
+                let Some(bytes) = snippet.get(idx(at)..).and_then(|rest| rest.get(..idx(len))) else {
+                    out.push_str("error[E0635]: unknown feature (range outside probe source)\n");
+                    return out;
+                };
+                match core::str::from_utf8(bytes) {
+                    Ok(name) => {
+                        out.push_str("error[E0635]: unknown feature `");
+                        out.push_str(name);
+                        out.push_str("`\n");
+                    }
+                    Err(_) => out.push_str("error[E0635]: unknown feature (invalid UTF-8 range)\n"),
+                }
             }
         }
         out
@@ -628,8 +639,11 @@ pub enum Open {
     CrateType,
     /// The `future` edition (unstable: needs `-Z unstable-options`).
     Edition,
-    /// The snippet is not UTF-8, or a comment does not end.
+    /// The snippet has malformed comment or attribute syntax.
     Text,
+    Utf8(core::str::Utf8Error),
+    /// A feature's span cannot fit its wire representation.
+    FeatureRange { at: usize, len: usize },
     /// Decided accepted if the toolchain ships this crate for the target, and the table holds
     /// no [`ships_key`] row saying it does (no sysroot of that target was handed).
     Sysroot(Needs),
@@ -645,7 +659,9 @@ impl Open {
             Open::Flag => "unmodeled compiler flag",
             Open::CrateType => "unmodeled crate type",
             Open::Edition => "future edition",
-            Open::Text => "non-UTF-8 or unterminated comment",
+            Open::Text => "malformed attribute or unterminated comment",
+            Open::Utf8(_) => "non-UTF-8 snippet",
+            Open::FeatureRange { .. } => "feature byte range exceeds u32",
             Open::Sysroot(_) => "missing sysroot ships row",
         }
     }
@@ -680,7 +696,10 @@ pub fn decide(compile: &Compile<'_, '_>, snippet: &[u8]) -> Decided {
     if !compile.cfgs.iter().all(|cfg| plain_cfg(cfg)) {
         return Decided::Open(Open::Flag);
     }
-    let Ok(text) = core::str::from_utf8(snippet) else { return Decided::Open(Open::Text) };
+    let text = match core::str::from_utf8(snippet) {
+        Ok(text) => text,
+        Err(source) => return Decided::Open(Open::Utf8(source)),
+    };
     let inner = match inner_attributes(text) {
         Ok(inner) => inner,
         Err(open) => return Decided::Open(open),
@@ -691,7 +710,12 @@ pub fn decide(compile: &Compile<'_, '_>, snippet: &[u8]) -> Decided {
     let mut library = false;
     for &(at, name) in inner.features() {
         match blaze_surface::lang_features::lang(name) {
-            Some(Lang::Removed) => return Decided::Rejected(Rejection::RemovedFeature { at: at as u32, len: name.len() as u32 }),
+            Some(Lang::Removed) => {
+                let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(name.len())) else {
+                    return Decided::Open(Open::FeatureRange { at, len: name.len() });
+                };
+                return Decided::Rejected(Rejection::RemovedFeature { at, len });
+            }
             Some(Lang::Accepted | Lang::Unstable) => {}
             None => library = true,
         }
@@ -714,7 +738,9 @@ fn plain_cfg(cfg: &str) -> bool {
         None => (cfg, None),
     };
     let ident = !name.is_empty() && name.bytes().enumerate().all(|(at, b)| b == b'_' || b.is_ascii_alphabetic() || (at > 0 && b.is_ascii_digit()));
-    ident && value.is_none_or(|v| v.len() >= 2 && v.starts_with('"') && v.ends_with('"') && !v[1..v.len() - 1].contains(['"', '\\']))
+    ident && value.map_or(true, |v| {
+        v.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).is_some_and(|body| !body.contains(['"', '\\']))
+    })
 }
 
 /// The most names the `#![feature(..)]` attributes of a probe blaze decides may give.
@@ -729,8 +755,8 @@ struct Inner<'t> {
 }
 
 impl<'t> Inner<'t> {
-    fn features(&self) -> &[(usize, &'t str)] {
-        &self.features[..self.count]
+    fn features(&self) -> impl Iterator<Item = &(usize, &'t str)> {
+        self.features.iter().take(self.count)
     }
 }
 
@@ -739,6 +765,9 @@ impl<'t> Inner<'t> {
 /// item, an attribute not `no_std`, `feature` or in [`HARMLESS`], or anything else is
 /// [`Open`], at its byte.
 fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
+    if u32::try_from(text.len()).is_err() {
+        return Err(Open::Text);
+    }
     let bytes = text.as_bytes();
     let mut at = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let mut inner = Inner { no_std: false, features: [(0, ""); MOST_FEATURES], count: 0 };
@@ -748,15 +777,15 @@ fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
             return Ok(inner);
         }
         let start = at;
-        if !bytes[at..].starts_with(b"#![") {
+        if !bytes.get(at..).ok_or(Open::Text)?.starts_with(b"#![") {
             return Err(Open::Items { at });
         }
         at += 3;
         let name_start = at;
-        while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
+        while bytes.get(at).is_some_and(|b| *b == b'_' || b.is_ascii_alphanumeric()) {
             at += 1;
         }
-        let name = &text[name_start..at];
+        let name = text.get(name_start..at).ok_or(Open::Text)?;
         at = skip_trivia(bytes, at)?;
         let with_args = bytes.get(at) == Some(&b'(');
         let args_at = at;
@@ -783,7 +812,7 @@ fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
 /// The names of `#![feature(..)]` (the attribute at `attr`), whose list is `text[from..to]`:
 /// identifiers between commas (a trailing comma allowed), each new, into `inner`.
 fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: &mut Inner<'t>) -> Result<(), Open> {
-    let list = &text[from..to];
+    let list = text.get(from..to).ok_or(Open::Text)?;
     let pieces = list.split(',').count();
     let mut offset = from;
     for (index, piece) in list.split(',').enumerate() {
@@ -794,10 +823,10 @@ fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: 
             break;
         }
         let ident = !name.is_empty() && name.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
-        if !ident || inner.count == MOST_FEATURES || inner.features().iter().any(|(_, seen)| *seen == name) {
+        if !ident || inner.features().any(|(_, seen)| *seen == name) {
             return Err(Open::Attribute { at: attr });
         }
-        inner.features[inner.count] = (at, name);
+        *inner.features.get_mut(inner.count).ok_or(Open::Attribute { at: attr })? = (at, name);
         inner.count += 1;
     }
     Ok(())
@@ -807,10 +836,10 @@ fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: 
 /// documentation: an outer one (`///`, `/**`) is [`Open::Items`]; an inner one is trivia.
 fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
     loop {
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
         }
-        let rest = &bytes[at..];
+        let rest = bytes.get(at..).ok_or(Open::Text)?;
         if rest.starts_with(b"//") {
             if rest.starts_with(b"///") && !rest.starts_with(b"////") {
                 return Err(Open::Items { at });
@@ -822,10 +851,11 @@ fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
             }
             let mut depth = 0usize;
             loop {
-                if bytes[at..].starts_with(b"/*") {
+                let remaining = bytes.get(at..).ok_or(Open::Text)?;
+                if remaining.starts_with(b"/*") {
                     depth += 1;
                     at += 2;
-                } else if bytes[at..].starts_with(b"*/") {
+                } else if remaining.starts_with(b"*/") {
                     depth -= 1;
                     at += 2;
                     if depth == 0 {
@@ -847,8 +877,8 @@ fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
 /// does not close.
 fn balanced(bytes: &[u8], mut at: usize) -> Option<usize> {
     let mut depth = 0usize;
-    while at < bytes.len() {
-        match bytes[at] {
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -858,8 +888,11 @@ fn balanced(bytes: &[u8], mut at: usize) -> Option<usize> {
             }
             b'"' => {
                 at += 1;
-                while at < bytes.len() && bytes[at] != b'"' {
-                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                while let Some(&ch) = bytes.get(at) {
+                    if ch == b'"' {
+                        break;
+                    }
+                    at += if ch == b'\\' { 2 } else { 1 };
                 }
             }
             _ => {}
@@ -928,7 +961,7 @@ pub fn answer<'s: 't, 't>(compile: &Compile<'_, 's>, host: &'t str, snippet: &[u
 /// (`Err(Ok)`), certain whatever the others are; else the first name known neither way
 /// (`Err(Err)`).
 fn library_features(snippet: &[u8], target: &str, needs: Needs, table: &Table<'_>) -> Result<(), Result<Rejection, Open>> {
-    let text = core::str::from_utf8(snippet).map_err(|_| Err(Open::Text))?;
+    let text = core::str::from_utf8(snippet).map_err(|source| Err(Open::Utf8(source)))?;
     let inner = inner_attributes(text).map_err(Err)?;
     let listed = table.answer(&features_listed_key(target, needs)) == Some(true);
     let mut open = None;
@@ -941,7 +974,12 @@ fn library_features(snippet: &[u8], target: &str, needs: Needs, table: &Table<'_
             Some(false) => {
                 open.get_or_insert(Open::Feature { at });
             }
-            None if listed => return Err(Ok(Rejection::UnknownFeature { at: at as u32, len: name.len() as u32 })),
+            None if listed => {
+                let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(name.len())) else {
+                    return Err(Err(Open::FeatureRange { at, len: name.len() }));
+                };
+                return Err(Ok(Rejection::UnknownFeature { at, len }));
+            }
             None => {
                 open.get_or_insert(Open::Features(needs));
             }

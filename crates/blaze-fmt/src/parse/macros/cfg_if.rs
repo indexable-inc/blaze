@@ -1,10 +1,11 @@
 // Follows `src/tools/rustfmt/src/parse/macros/cfg_if.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use crate::ast;
 use crate::ast::token::TokenKind;
-use crate::parse::stream::{InnerAttrPolicy, Parser, exp};
+use crate::parse::stream::{Exp, InnerAttrPolicy, Parser};
 use crate::span::symbol::kw;
 
 use crate::parse::session::ParseSess;
@@ -12,9 +13,10 @@ use crate::parse::session::ParseSess;
 pub(crate) fn parse_cfg_if<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
-) -> Result<Vec<ast::Item>, &'static str> {
+) -> Result<Vec<ast::Item>, String> {
     catch_unwind(AssertUnwindSafe(|| parse_cfg_if_inner(psess, mac)))
-        .map_err(|_| "failed to parse cfg_if!")?
+        .map_err(|payload| super::cfg_parse_failure("cfg_if!", payload))?
+        .map_err(String::from)
 }
 
 fn parse_cfg_if_inner<'a>(
@@ -28,7 +30,7 @@ fn parse_cfg_if_inner<'a>(
 
     while parser.token.kind != TokenKind::Eof {
         if process_if_cfg {
-            if !parser.eat_keyword(exp!(If)) {
+            if !parser.eat_keyword(Exp::Kw(kw::If)) {
                 return Err("Expected `if`");
             }
 
@@ -53,12 +55,18 @@ fn parse_cfg_if_inner<'a>(
         }
 
         super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::If)?;
-        if parser.eat(exp!(Eof)) {
+        if parser.eat(Exp::Tok(TokenKind::Eof)) {
             break;
         }
 
-        if !parser.eat_keyword(exp!(Else)) {
+        if !process_if_cfg {
+            return Err("Unexpected tokens after the final branch");
+        }
+        if !parser.eat_keyword(Exp::Kw(kw::Else)) {
             return Err("Expected `else`");
+        }
+        if parser.token.kind == TokenKind::Eof {
+            return Err("Expected a branch after `else`");
         }
 
         process_if_cfg = parser.token.is_keyword(kw::If);

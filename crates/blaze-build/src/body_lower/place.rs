@@ -2,11 +2,13 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
-use blaze_typeck::{Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
+use blaze_own::{Alloc, Erased, cap::Vec};
+use blaze_typeck::{CaptureKind, Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
 
-use super::{Lower, malformed};
-use crate::{BuildError, ground};
+use super::{
+    Block, BlockKind, BuildError, DropAction, Lower, PlaceId, Proj, PtyMap, Span, Unwind,
+    ground, ix, malformed,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaceKind {
@@ -91,14 +93,26 @@ fn all_fields_trivial<A: Allocator + Copy>(
     tys: PTys<'_>,
     ty: PTy,
     no_drop: bool,
-    mut adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
+    adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
     alloc: A,
 ) -> Result<bool, BuildError> {
-    let mut work = Vec::new_in(alloc);
-    let mut visited = Vec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() {
+        trivial_fields(tys, ty, no_drop, adt_is_copy)
+    }
+}
+
+fn trivial_fields(
+    tys: PTys<'_>,
+    ty: PTy,
+    no_drop: bool,
+    mut adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
+) -> Result<bool, BuildError> using alloc: Alloc<'_> {
+    let mut work = super::scratch(Vec::new(), alloc);
+    let mut visited = super::scratch(Vec::new(), alloc);
     let mut next = Some(ty);
     while let Some(ty) = next.take().or_else(|| work.pop()) {
-        let node = tys.node(ty).map_err(|_| malformed("an AIR Copy or drop type"))?;
+        let node = tys.node(ty).map_err(BuildError::Erasure)?;
         if matches!(node, PNode::Pat(..) | PNode::Array(..) | PNode::Slice(_)
             | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
             | PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_))
@@ -124,15 +138,24 @@ fn all_fields_trivial<A: Allocator + Copy>(
                     return Ok(false);
                 }
             }
-            PNode::Pat(base, _) | PNode::Array(base, _) => next = Some(base),
+            PNode::Pat(base, _) => next = Some(base),
+            PNode::Array(elem, len) => {
+                // A known empty array drops no elements, but Copy still requires T: Copy.
+                if !no_drop || !matches!(
+                    tys.node(len).map_err(BuildError::Erasure)?,
+                    PNode::ConstValue { bits: 0, .. }
+                ) {
+                    next = Some(elem);
+                }
+            }
             PNode::Slice(elem) if no_drop => next = Some(elem),
             PNode::Tuple(fields) | PNode::Record(_, fields) | PNode::Union(fields) => {
                 work.extend_from_slice(
-                    tys.list(fields).map_err(|_| malformed("AIR Copy or drop fields"))?,
+                    tys.list(fields).map_err(BuildError::Erasure)?,
                 );
             }
             PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_) => {
-                if no_drop || !adt_is_copy.as_mut().is_some_and(|query| query(ty)) {
+                if no_drop || !adt_is_copy.as_mut().map_or(false, |query| query(ty)) {
                     return Ok(false);
                 }
             }
@@ -154,19 +177,284 @@ fn all_fields_trivial<A: Allocator + Copy>(
     Ok(true)
 }
 
-impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
+#[derive(Clone, Copy)]
+enum ProductShape {
+    Ordinary,
+    Fields { count: u32 },
+    Unsupported(&'static str),
+}
+
+// A product can occur both outside a closure and under a different provider
+// inside it. Keep separate plans for each provider of that ground type.
+struct Products<'p, A: Allocator> {
+    heads: PtyMap<usize, A>,
+    rows: &'p mut Vec<(Option<PTy>, ProductShape, Option<usize>)>,
+}
+
+impl<A: Allocator> Products<'_, A> {
+    fn get(&self, ty: PTy, provider: Option<PTy>) -> Option<ProductShape> {
+        let mut next = self.heads.get(ty);
+        while let Some(index) = next {
+            let &(key, shape, prev) = self.rows.get(index)?;
+            if key == provider {
+                return Some(shape);
+            }
+            next = prev;
+        }
+        None
+    }
+}
+
+impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
+    // Discover products before creating any projections. A tuple or struct
+    // with only ordinary glue keeps its single, possibly partial DropPlace.
+    pub(super) fn product_drop(
+        &mut self, place: PlaceId, drop: DropAction,
+    ) -> Result<DropAction, BuildError> {
+        if !matches!(drop, DropAction::None | DropAction::Ordinary)
+            || self.active_alloc == Some(place) || self.adts.symbolic_air()
+        {
+            return Ok(drop);
+        }
+        let ty = self.ground_row(self.place_row(place)?.ty)?;
+        if !matches!(self.subst.ground.view().node(ty).map_err(BuildError::Erasure)?,
+            PNode::Adt(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Closure { .. } | PNode::Array(..))
+        {
+            return Ok(drop);
+        }
+        let provider = self.active_alloc.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+        with alloc = self.air.1 {
+            let mut rows = super::scratch(Vec::new(), self.air.1);
+            let mut products = Products { heads: PtyMap::new_in(self.backing), rows: &mut rows };
+            self.product_shape(ty, provider, &mut products, 0)?;
+            let mut remaining = crate::drop_facts::SEEN_CAP;
+            self.project_drop_fields(place, drop, &products, 0, &mut remaining)
+        }
+    }
+
+    fn contextual_field(
+        &mut self, field: PTy, provider: Option<PTy>, products: &mut Products<'_, A>, depth: u32,
+    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
+        use crate::body_layout::{ContextualDrop, contextual_drop};
+
+        let action = contextual_drop(self.adts, field, provider, self.subst.ground, &mut self.allocator)?;
+        Ok(action != ContextualDrop::None || self.product_shape(field, provider, products, depth + 1)?)
+    }
+
+    // Memoize by ground type within this provider's scope. Only expand
+    // products that have a contextual descendant and no whole destructor.
+    fn product_shape(
+        &mut self, ty: PTy, provider: Option<PTy>, products: &mut Products<'_, A>, depth: u32,
+    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
+        use blaze_typeck::{AdtKind, LangItem};
+
+        if let Some(shape) = products.get(ty, provider) {
+            return Ok(!matches!(shape, ProductShape::Ordinary));
+        }
+        if depth >= 256 {
+            return Err(BuildError::UnsupportedSig { what: "contextual drop exceeds 256 nested products" });
+        }
+        let node = self.subst.ground.view().node(ty).map_err(BuildError::Erasure)?;
+        // A closure dropped before invocation owns its captures too. The
+        // environment tuple is layout storage, not a user tuple receiver.
+        let captures = matches!(node, PNode::Closure { .. });
+        let product = if captures { self.field_ground_type(ty, 0, 0)? } else { ty };
+        let mut shape = ProductShape::Ordinary;
+        let count = if captures {
+            let PNode::Tuple(fields) = self.subst.ground.view().node(product).map_err(BuildError::Erasure)? else {
+                return Err(malformed("a closure environment without tuple storage"));
+            };
+            fields.len
+        } else if let PNode::Tuple(fields) | PNode::Record(_, fields) = node {
+            fields.len
+        } else if let PNode::Array(elem, len) = node {
+            // The field plan has no initialized-prefix or active-variant guard.
+            // Ordinary glue cannot discharge a contextual obligation in either.
+            if !matches!(self.subst.ground.view().node(len).map_err(BuildError::Erasure)?,
+                PNode::ConstValue { bits: 0, .. })
+                && self.contextual_field(elem, provider, products, depth)?
+            {
+                shape = ProductShape::Unsupported("contextual drop of live array elements");
+            }
+            0
+        } else if let PNode::Adt(item, _) = node {
+            if self.adts.lang_adt(LangItem::ManuallyDrop) == Some(item)
+                || self.adts.lang_adt(LangItem::OwnedBox) == Some(item)
+            {
+                0
+            } else {
+                let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                match adt.kind {
+                    AdtKind::Struct if self.adts.drop_impl(ty, self.subst.ground)?.is_some() => 0,
+                    AdtKind::Struct => adt.variants.first().ok_or(malformed("a struct without a variant"))?.fields.len,
+                    AdtKind::Union => 0,
+                    AdtKind::Enum => {
+                        'variants: for (index, variant) in adt.variants.iter().enumerate() {
+                            for i in 0..variant.fields.len {
+                                let field = self.field_ground_type(ty, ix(index)?, i)?;
+                                if self.contextual_field(field, provider, products, depth)? {
+                                    shape = ProductShape::Unsupported("contextual drop of live enum fields");
+                                    break 'variants;
+                                }
+                            }
+                        }
+                        0
+                    }
+                }
+            }
+        } else {
+            return Ok(false);
+        };
+        if let PNode::Closure { owner, ordinal, .. } = node {
+            // Only the owning body's checked record proves a borrow capture.
+            // A foreign environment supplies field types but no capture modes.
+            let mut modes = if owner == self.body.owner {
+                let &expr = self.checked.closures.column::<0>().get(crate::u32_to_usize(ordinal))
+                    .ok_or(BuildError::ClosureOwnerUnchecked { owner, ordinal })?;
+                let fields = self.checked.env_fields_by::<crate::layout::BuildEnv>(expr);
+                if fields.len() != crate::u32_to_usize(count) {
+                    return Err(malformed("a closure environment with mismatched capture count"));
+                }
+                Some(fields)
+            } else {
+                None
+            };
+            // Probe exact stored types, including reference providers,
+            // but never use a type match as an owner-to-binding identity.
+            // A whole unresolved drop lets move analysis discharge consumed
+            // closures without reading a possibly uninitialized environment.
+            let mut providers = super::scratch(Vec::new(), alloc);
+            providers.push(None);
+            for i in 0..count {
+                let field = self.field_ground_type(product, 0, i)?;
+                if !providers.contains(&Some(field)) {
+                    providers.push(Some(field));
+                }
+                if let PNode::Ref(_, inner) = self.subst.ground.view().node(field).map_err(BuildError::Erasure)? {
+                    if !providers.contains(&Some(inner)) { providers.push(Some(inner)); }
+                }
+            }
+            'owners: for i in 0..count {
+                if let Some(fields) = &mut modes {
+                    let capture = fields.next().ok_or(malformed("a missing closure capture mode"))?;
+                    if capture.how != CaptureKind::ByValue {
+                        continue;
+                    }
+                }
+                let field = self.field_ground_type(product, 0, i)?;
+                for &candidate in providers.iter() {
+                    if self.contextual_field(field, candidate, products, depth)? {
+                        shape = ProductShape::Unsupported(
+                            "closure teardown without a proven allocator binding for its owned capture",
+                        );
+                        break 'owners;
+                    }
+                }
+            }
+        } else {
+            for i in 0..count {
+                let field = self.field_ground_type(product, 0, i)?;
+                if self.contextual_field(field, provider, products, depth)? {
+                    shape = ProductShape::Fields { count };
+                }
+            }
+        }
+        let index = products.rows.len();
+        products.rows.push((provider, shape, products.heads.get(ty)));
+        products.heads.set(ty, index);
+        Ok(!matches!(shape, ProductShape::Ordinary))
+    }
+
+    // Store leaves in declaration order. Each nested product owns a slice of
+    // the same plan for assignments, without adding lexical storage entries.
+    fn project_drop_fields(
+        &mut self, place: PlaceId, drop: DropAction, products: &Products<'_, A>, depth: u32,
+        remaining: &mut usize,
+    ) -> Result<DropAction, BuildError> using alloc: Alloc<'a> {
+        let ty = self.place_row(place)?.ty;
+        let provider = self.active_alloc.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+        if !matches!(drop, DropAction::None | DropAction::Ordinary) {
+            return Ok(drop);
+        }
+        let count = match products.get(self.ground_row(ty)?, provider) {
+            None | Some(ProductShape::Ordinary) => return Ok(drop),
+            Some(ProductShape::Unsupported(what)) => {
+                return Ok(self.unresolved_drop(place, super::DropRefusal::Aggregate(what)));
+            }
+            Some(ProductShape::Fields { count }) => count,
+        };
+        if depth >= 256 {
+            return Err(BuildError::UnsupportedSig { what: "contextual drop exceeds 256 nested products" });
+        }
+        let start = self.work.0.drop_fields.len();
+        for i in 0..count {
+            *remaining = remaining.checked_sub(1).ok_or(BuildError::UnsupportedSig {
+                what: "contextual drop field expansion exceeds its limit",
+            })?;
+            let field_ty = self.field_type(ty, 0, i)?;
+            let child = self.intern_projection(place, Proj::Field(i), field_ty)?;
+            let action = self.scheduled_drop(child)?;
+            let action = self.project_drop_fields(child, action, products, depth + 1, remaining)?;
+            self.remember_drop(child, action)?;
+            if !matches!(action, DropAction::None | DropAction::Fields { .. }) {
+                self.work.0.drop_fields.push((child, action));
+            }
+        }
+        let end = self.work.0.drop_fields.len();
+        if end == start {
+            return Err(malformed("an empty contextual field plan"));
+        }
+        Ok(DropAction::Fields { start, end })
+    }
+
+    pub(super) fn emit_drop(
+        &mut self, drop: DropAction, place: PlaceId, mut next: Block, mut unwind: Unwind, span: Span,
+    ) -> Result<(), BuildError> {
+        let DropAction::Fields { start, end } = drop else {
+            let stmt = drop.statement(place, next, unwind).ok_or(malformed("an empty AIR drop action"))?;
+            return self.emit(stmt, span);
+        };
+        // Build both chains backwards. A panic runs only the remaining fields
+        // before the enclosing cleanup (including any projected replacement).
+        // Cancellation uses normal blocks even though a second panic terminates.
+        let current = self.current.take().ok_or(malformed("an AIR field drop outside a block"))?;
+        let kind = self.work.0.blocks.get(current.index()).ok_or(malformed("an AIR field drop block"))?.kind;
+        for i in (start..end).rev() {
+            let &(field, action) = self.work.0.drop_fields.get(i).ok_or(malformed("an AIR drop field"))?;
+            let stmt = action.statement(field, next, unwind).ok_or(malformed("an empty AIR field drop"))?;
+            if i == start {
+                self.current = Some(current);
+                return self.emit(stmt, span);
+            }
+            next = self.block(kind)?;
+            self.begin(next)?;
+            self.emit(stmt, span)?;
+            let tail = match unwind {
+                Unwind::Continue => self.resume_block(span)?,
+                Unwind::Cleanup(block) => block,
+                Unwind::Terminate | Unwind::Unreachable => continue,
+            };
+            let cleanup = self.block(BlockKind::Cleanup)?;
+            self.begin(cleanup)?;
+            let stmt = action.statement(field, tail, Unwind::Terminate)
+                .ok_or(malformed("an empty AIR field cleanup"))?;
+            self.emit(stmt, span)?;
+            unwind = Unwind::Cleanup(cleanup);
+        }
+        Err(malformed("an empty AIR drop field range"))
+    }
+
     pub(super) fn is_extern_weak_static(&self, item: ItemKey) -> bool {
-        self.adts.static_item(item).is_some_and(|facts| facts.extern_weak)
+        self.adts.static_item(item).map_or(false, |facts| facts.extern_weak)
     }
 
     pub(super) fn classify_place_expr(&self, expr: ExprId) -> Result<Option<PlaceKind>, BuildError> {
         let expr = self.unadjusted_parens(expr)?;
         let form = self.expr(expr)?;
         let def = if matches!(form, Expr::Path(_)) {
-            match self.expr_def(expr) {
-                Some(Def::Static(item, _)) if self.is_extern_weak_static(item) => None,
-                other => other,
-            }
+            self.expr_def(expr).filter(|&def| {
+                !matches!(def, Def::Static(item, _) if self.is_extern_weak_static(item))
+            })
         } else {
             None
         };
@@ -174,13 +462,19 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
     }
 
     pub(super) fn contains_interior_mut(&self, ty: PTy) -> Result<bool, BuildError> {
+        with alloc = self.air.1 {
+            self.check_interior_mut(ty)
+        }
+    }
+
+    fn check_interior_mut(&self, ty: PTy) -> Result<bool, BuildError> using alloc: Alloc<'_> {
         let scratch = self.subst.scratch;
         // Keep field instantiation local to this query. The overlay preserves the ground ids.
         let mut types = PortableTys::over(self.subst.ground, scratch)
-            .map_err(|_| malformed("an AIR interior mutability type table"))?;
+            .map_err(BuildError::Erasure)?;
         let facts = self.adts.facts();
-        let mut work = Vec::new_in(self.backing);
-        let mut visited = Vec::new_in(self.backing);
+        let mut work = super::scratch(Vec::new(), alloc);
+        let mut visited = super::scratch(Vec::new(), alloc);
         work.push(ty);
         while let Some(ty) = work.pop() {
             match visited.binary_search(&ty) {
@@ -188,43 +482,43 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                 Err(at) => visited.insert_shift(at, ty),
             }
             let view = types.view();
-            match view.node(ty).map_err(|_| malformed("an AIR interior mutability type"))? {
+            match view.node(ty).map_err(BuildError::Erasure)? {
                 PNode::Pat(base, _) | PNode::Array(base, _) | PNode::Slice(base) => work.push(base),
                 PNode::Tuple(fields) | PNode::Record(_, fields) | PNode::Union(fields) => {
                     work.extend_from_slice(
-                        view.list(fields).map_err(|_| malformed("AIR interior mutability fields"))?,
+                        view.list(fields).map_err(BuildError::Erasure)?,
                     );
                 }
                 PNode::Adt(item, args) => {
-                    if facts.repr(item).map_err(|_| BuildError::NoAdt { adt: item })?.hide_niche {
+                    if facts.repr(item).map_err(super::missing_record)?.hide_niche {
                         return Ok(true);
                     }
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                    let args = view.list(args).map_err(|_| malformed("AIR ADT arguments"))?;
-                    if args.len() != adt.generics as usize {
+                    let args = view.list(args).map_err(BuildError::Erasure)?;
+                    let generics = usize::try_from(adt.generics)
+                        .map_err(|_| malformed("an AIR ADT generic count outside usize"))?;
+                    if args.len() != generics {
                         return Err(malformed("AIR ADT generic argument count"));
                     }
-                    let mut owned_args = Vec::new_in(self.backing);
-                    owned_args.extend_from_slice(args);
+                    let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     for (i, field) in adt.fields.iter().enumerate() {
+                        let i = ix(i)?;
                         work.push(ground(adt.types, field.ty, &owned_args, &mut types, scratch, facts)
-                            .map_err(|error| error.in_field(item, i as u32))?);
+                            .map_err(|error| error.in_field(item, i))?);
                     }
                 }
                 PNode::Closure { owner, ordinal, args } => {
                     let closure = facts.closure(owner, ordinal).ok_or(malformed("AIR closure fields"))?;
-                    let args = view.list(args).map_err(|_| malformed("AIR closure arguments"))?;
-                    let mut owned_args = Vec::new_in(self.backing);
-                    owned_args.extend_from_slice(args);
+                    let args = view.list(args).map_err(BuildError::Erasure)?;
+                    let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     work.push(ground(closure.types, closure.env, &owned_args, &mut types, scratch, facts)?);
                 }
                 PNode::Future(_, _, interior) => work.push(interior),
                 PNode::Coroutine { owner, ordinal, args } => {
                     let coroutine = facts.coroutine(owner, ordinal)
                         .ok_or(malformed("AIR coroutine captures"))?;
-                    let args = view.list(args).map_err(|_| malformed("AIR coroutine arguments"))?;
-                    let mut owned_args = Vec::new_in(self.backing);
-                    owned_args.extend_from_slice(args);
+                    let args = view.list(args).map_err(BuildError::Erasure)?;
+                    let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     work.push(ground(coroutine.types, coroutine.env, &owned_args, &mut types, scratch, facts)?);
                 }
                 PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
@@ -292,34 +586,35 @@ mod tests {
     }
 
     #[test]
-    fn copy_and_symbolic_drop_walk_deep_types_and_cycles() {
+    fn copy_and_symbolic_drop_walk_deep_types_and_cycles() -> Result<(), BuildError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut nodes = [PNode::Bool; 301];
         let mut fields = [PTy(0); 300];
-        for (i, field) in fields.iter_mut().enumerate() {
-            *field = PTy(i as u32);
-            nodes[i + 1] = PNode::Tuple(blaze_typeck::List { start: i as u32, len: 1 });
+        for (start, (field, node)) in (0u32..).zip(fields.iter_mut().zip(nodes.iter_mut().skip(1))) {
+            *field = PTy(start);
+            *node = PNode::Tuple(blaze_typeck::List { start, len: 1 });
         }
         let root = PTy(300);
         let view = PTys::flat(&nodes, &fields);
-        assert!(is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(!symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(is_copy_pty(view, root, None, alloc)?);
+        assert!(!symbolic_needs_drop(view, root, alloc)?);
 
         nodes[0] = PNode::Ref(Mutbl::Mut, PTy(0));
         let view = PTys::flat(&nodes, &fields);
-        assert!(!is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(!symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(!is_copy_pty(view, root, None, alloc)?);
+        assert!(!symbolic_needs_drop(view, root, alloc)?);
 
         nodes[0] = PNode::Param(0);
         let view = PTys::flat(&nodes, &fields);
-        assert!(!is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(is_copy_pty(view, root, Some(&mut |ty| ty == PTy(0)), alloc).unwrap());
-        assert!(symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(!is_copy_pty(view, root, None, alloc)?);
+        assert!(is_copy_pty(view, root, Some(&mut |ty| ty == PTy(0)), alloc)?);
+        assert!(symbolic_needs_drop(view, root, alloc)?);
 
         fields[0] = root;
         let view = PTys::flat(&nodes, &fields);
-        assert!(is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(!symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(is_copy_pty(view, root, None, alloc)?);
+        assert!(!symbolic_needs_drop(view, root, alloc)?);
+        Ok(())
     }
 
     struct CellFacts<'a> {
@@ -400,22 +695,29 @@ mod tests {
         let root = body.block(&[word_let], Some(tail));
         let body = body.view(owner, root);
         let mut infer = InferCtx::new_in(alloc);
-        let Outcome::Done(checked) =
-            blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
-        else {
-            panic!("fixture needs additional facts");
+        let checked = match blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(checked)) => checked,
+            Ok(Outcome::Need(_)) => panic!("fixture needs additional facts"),
+            Err(err) => panic!("type check: {err:?}"),
         };
         assert!(checked.diags.is_empty(), "{:?}", checked.diags);
         assert!(checked.adjusts.column::<0>().iter().zip(checked.adjusts.column::<1>())
             .any(|(&expr, &adjustment)| expr == receiver && matches!(adjustment, AdjustKind::Borrow { .. })));
 
         let facts = CellFacts { world: &world, cell, statics: [storage, word_storage] };
-        let sig = world.sig_of(owner).unwrap();
+        let Some(sig) = world.sig_of(owner) else { panic!("missing static borrow fixture signature") };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let air = crate::lower_checked_to_air(&body, &checked, &sig, &mut subst, &facts, alloc).unwrap();
+        let air = match crate::lower_checked_to_air(&body, &checked, &sig, &mut subst, &facts, alloc) {
+            Ok(air) => air,
+            Err(err) => panic!("lower static borrow fixture: {err:?}"),
+        };
         let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-        let view = air.body.verify().unwrap().view();
+        let verified = match air.body.verify() {
+            Ok(body) => body,
+            Err(err) => panic!("verify static borrow fixture: {err:?}"),
+        };
+        let view = verified.view();
 
         let from_static = |place: blaze_typeck::typed_body::PlaceId, item_key| {
             let source = view.places[place.index()];
@@ -448,18 +750,26 @@ mod tests {
         }));
 
         let mut lower = Lower::new(&body, &checked, &mut subst, &facts, alloc, alloc);
-        let receiver_ty = lower.raw_ty(receiver).unwrap();
-        let cell_ty = lower.ground_type(receiver_ty).unwrap();
-        let bool_ty = lower.subst.ground.intern(PNode::Bool).unwrap();
-        let args = lower.subst.ground.intern_list(&[cell_ty]).unwrap();
-        let wrapped = lower.subst.ground.intern(PNode::Adt(wrapper, args)).unwrap();
-        let reference = lower.subst.ground.intern(PNode::Ref(Mutbl::Not, wrapped)).unwrap();
-        let captured = lower.subst.ground.intern(PNode::Future(receiver, bool_ty, wrapped)).unwrap();
-        let returned = lower.subst.ground.intern(PNode::Future(receiver, wrapped, bool_ty)).unwrap();
-        assert!(lower.contains_interior_mut(wrapped).unwrap());
-        assert!(!lower.contains_interior_mut(reference).unwrap());
-        assert!(lower.contains_interior_mut(captured).unwrap());
-        assert!(!lower.contains_interior_mut(returned).unwrap());
+        let Ok(receiver_ty) = lower.raw_ty(receiver) else { panic!("missing receiver type") };
+        let Ok(cell_ty) = lower.ground_type(receiver_ty) else { panic!("cannot ground receiver type") };
+        let Ok(bool_ty) = lower.subst.ground.intern(PNode::Bool) else { panic!("cannot intern bool") };
+        let Ok(args) = lower.subst.ground.intern_list(&[cell_ty]) else { panic!("cannot intern cell arguments") };
+        let Ok(wrapped) = lower.subst.ground.intern(PNode::Adt(wrapper, args)) else {
+            panic!("cannot intern wrapper")
+        };
+        let Ok(reference) = lower.subst.ground.intern(PNode::Ref(Mutbl::Not, wrapped)) else {
+            panic!("cannot intern reference")
+        };
+        let Ok(captured) = lower.subst.ground.intern(PNode::Future(receiver, bool_ty, wrapped)) else {
+            panic!("cannot intern future capturing wrapper")
+        };
+        let Ok(returned) = lower.subst.ground.intern(PNode::Future(receiver, wrapped, bool_ty)) else {
+            panic!("cannot intern future returning wrapper")
+        };
+        assert!(matches!(lower.contains_interior_mut(wrapped), Ok(true)));
+        assert!(matches!(lower.contains_interior_mut(reference), Ok(false)));
+        assert!(matches!(lower.contains_interior_mut(captured), Ok(true)));
+        assert!(matches!(lower.contains_interior_mut(returned), Ok(false)));
         assert!(matches!(
             lower.assert_no_forbidden_stack_copy(Some(PlaceKind::Static), bool_ty),
             Err(BuildError::Malformed { what: "a stack temporary copy of a static place for a borrow" })

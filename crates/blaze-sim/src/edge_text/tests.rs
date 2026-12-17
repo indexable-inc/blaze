@@ -13,7 +13,7 @@
 )]
 
 #[cfg(feature = "edge-first")]
-use blaze_own::{DropWith, LinearGuard, testing};
+use blaze_own::{DropWith, testing};
 
 #[cfg(feature = "edge-first")]
 use crate::search::{Broke, Config, Verdict};
@@ -45,8 +45,11 @@ fn covered(seen: &[u32]) -> usize {
 
 /// The index of `x` in the table of the width's edge floats, by bits.
 #[cfg(feature = "edge-first")]
-fn float_entry<W: Width, B: PartialEq>(x: W, bits: impl Fn(W) -> B) -> Option<usize> {
-    EDGE_FLOATS.iter().position(|edge| bits(W::of(*edge)) == bits(x))
+fn float_entry<W: Width, B: PartialEq>(x: W, bits: impl Fn(W) -> B) -> usize {
+    let Some(at) = EDGE_FLOATS.iter().position(|edge| bits(W::of(*edge)) == bits(x)) else {
+        panic!("an edge float is missing from the table");
+    };
+    at
 }
 
 /// (a) Every entry of every table is produced at least once over `DRAWS` seeded draws, where
@@ -75,7 +78,9 @@ fn every_table_entry_is_produced() {
             bytes[at] += 1;
         }
         if let Some(c) = super::char(&tape, "char") {
-            let at = EDGE_CHARS.iter().position(|e| *e == c).expect("an edge char is in the table");
+            let Some(at) = EDGE_CHARS.iter().position(|e| *e == c) else {
+                panic!("an edge char is in the table");
+            };
             chars[at] += 1;
         }
         let mut out = String::new();
@@ -93,26 +98,44 @@ fn every_table_entry_is_produced() {
             names[at] += 1;
         }
         if let Some(x) = super::float::<f64>(&tape, "f64") {
-            f64s[float_entry(x, f64::to_bits).expect("an edge f64 is in the table")] += 1;
+            f64s[float_entry(x, f64::to_bits)] += 1;
         }
         if let Some(x) = super::float_finite::<f64>(&tape, "f64_finite") {
-            f64_finite[float_entry(x, f64::to_bits).expect("an edge f64 is in the table")] += 1;
+            f64_finite[float_entry(x, f64::to_bits)] += 1;
         }
         if let Some(x) = super::float::<f32>(&tape, "f32") {
-            f32s[float_entry(x, f32::to_bits).expect("an edge f32 is in the table")] += 1;
+            f32s[float_entry(x, f32::to_bits)] += 1;
         }
         if let Some(x) = super::float_finite::<f32>(&tape, "f32_finite") {
-            f32_finite[float_entry(x, f32::to_bits).expect("an edge f32 is in the table")] += 1;
+            f32_finite[float_entry(x, f32::to_bits)] += 1;
         }
         if let Some(x) = super::float_in::<f64>(&tape, -3.0, 5.0, "f64_in") {
-            let edges = [-3.0f64, 5.0, (-3.0f64).next_up(), 5.0f64.next_down(), 0.0, -0.0];
-            let at = edges.iter().position(|e| e.to_bits() == x.to_bits());
-            f64_in[at.expect("a range edge is one of the six")] += 1;
+            let edges = [
+                -3.0,
+                5.0,
+                f64::from_bits(0xC007_FFFF_FFFF_FFFF),
+                f64::from_bits(0x4013_FFFF_FFFF_FFFF),
+                0.0,
+                -0.0,
+            ];
+            let Some(at) = edges.iter().position(|e| e.to_bits() == x.to_bits()) else {
+                panic!("a range edge is one of the six");
+            };
+            f64_in[at] += 1;
         }
         if let Some(x) = super::float_in::<f32>(&tape, -3.0, 5.0, "f32_in") {
-            let edges = [-3.0f32, 5.0, (-3.0f32).next_up(), 5.0f32.next_down(), 0.0, -0.0];
-            let at = edges.iter().position(|e| e.to_bits() == x.to_bits());
-            f32_in[at.expect("a range edge is one of the six")] += 1;
+            let edges = [
+                -3.0,
+                5.0,
+                f32::from_bits(0xC03F_FFFF),
+                f32::from_bits(0x409F_FFFF),
+                0.0,
+                -0.0,
+            ];
+            let Some(at) = edges.iter().position(|e| e.to_bits() == x.to_bits()) else {
+                panic!("a range edge is one of the six");
+            };
+            f32_in[at] += 1;
         }
     }
     let finite = EDGE_FLOATS.iter().filter(|e| f64::of(**e).is_finite()).count();
@@ -179,11 +202,10 @@ fn the_draws_keep_their_promises() {
         }
         let text = tape.text(sizes.clone(), "text");
         let alloc = testing::heap().alloc();
-        let name = LinearGuard::new(
-            with alloc = alloc { tape.name(sizes.clone(), "name") },
-            |v| v.drop_with(alloc),
-        );
-        for (what, count) in [("text", text.chars().count()), ("name", name.chars().count())] {
+        let name = with alloc = alloc { tape.name(sizes.clone(), "name") };
+        let name_len = name.chars().count();
+        name.drop_with(alloc);
+        for (what, count) in [("text", text.chars().count()), ("name", name_len)] {
             if !sizes.contains(&count) {
                 return Err(broke(format_args!("{what}: {count} characters outside {sizes:?}")));
             }
@@ -249,9 +271,8 @@ fn least<T>(verdict: &Verdict, draw: impl Fn(&Tape) -> T) -> (u32, u32, T) {
     let Verdict::Failed(failed) = verdict else {
         panic!("the search did not find the bug in the default case count: {verdict:?}")
     };
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    failed.least.values_in(&mut values);
-    (failed.case, failed.cases, draw(&Tape::replay(&values)))
+    let replay = crate::tests::with_replay_values(&failed.least, Tape::replay);
+    (failed.case, failed.cases, draw(&replay))
 }
 
 /// Whether `bytes` is at least 9 bytes of valid UTF-8 holding a character past ASCII, then one

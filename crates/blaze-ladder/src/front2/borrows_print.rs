@@ -40,6 +40,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 if !done.diags.is_empty() {
                     return Err(NotPrinted::Untyped);
                 }
+                if lowered.typeck.fn_mode != blaze_typeck::FnMode::Exec {
+                    return writeln!(out, "no runtime flow for a verification function").map_err(|_| NotPrinted::Write);
+                }
                 let facts = gather_facts(r, lowered.owner, done, BorrowLangs::of(r.index), alloc);
                 // Every fn's signature regions are its head record's, read in place (D148).
                 let reader = r.store.regions.reader(r.store.work_alloc());
@@ -56,10 +59,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 // closure or nested async block DOES put requirements on its maker, which this
                 // path does not compute, so a body with one is asked with the plain facts and
                 // refused as before (`ClosureRefused::BodiesUnchecked`), never printed weaker.
-                let makes_nested = view.exprs.iter().enumerate().any(|(i, x)| match x {
-                    blaze_typeck::Expr::Closure { .. } => true,
-                    blaze_typeck::Expr::AsyncBlock { .. } => !(view.coroutine.is_some() && i == view.root.ix()),
-                    _ => false,
+                let makes_nested = view.exprs.iter().enumerate().any(|(i, x)| {
+                    matches!(x, blaze_typeck::Expr::Closure { .. })
+                        || (matches!(x, blaze_typeck::Expr::AsyncBlock { .. }) && !(view.coroutine.is_some() && i == view.root.ix()))
                 });
                 let l = if makes_nested {
                     lower(&view, done, &facts, alloc)

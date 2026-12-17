@@ -17,13 +17,16 @@ use crate::{Error, Expected, Limits, What, stack::Stack};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Str<'t> {
     raw: &'t str,
-    escaped: bool,
+    // Every JSON escape shortens the spelling, including surrogate pairs.
+    decoded_len: usize,
 }
 
 impl<'t> Str<'t> {
+    const MAX_RESERVE: usize = 4096;
+
     /// Text to be written: no escapes in it yet (a writer escapes it).
     pub const fn plain(text: &'t str) -> Str<'t> {
-        Str { raw: text, escaped: false }
+        Str { raw: text, decoded_len: text.len() }
     }
 
     /// The text as written, escapes and all; for a [`Str::plain`], the text itself.
@@ -32,85 +35,104 @@ impl<'t> Str<'t> {
     }
 
     pub fn has_escapes(&self) -> bool {
-        self.escaped
+        self.decoded_len != self.raw.len()
     }
 
     /// The text borrowed, when it has no escapes.
     pub fn as_plain(&self) -> Option<&'t str> {
-        (!self.escaped).then_some(self.raw)
+        (!self.has_escapes()).then_some(self.raw)
     }
 
     /// The decoded text appended to `out`.
     pub fn decode_into<A: Allocator>(&self, out: &mut String<A>) {
-        if !self.escaped {
+        if !self.has_escapes() {
             out.push_str(self.raw);
             return;
         }
-        let bytes = self.raw.as_bytes();
-        let mut run = 0;
-        while let Some(offset) = bytes.get(run..).and_then(|rest| find_byte(rest, b'\\')) {
-            let i = run + offset;
-            out.push_str(&self.raw[run..i]);
-            let (ch, len) = match bytes.get(i + 1) {
-                Some(b'"') => ('"', 2),
-                Some(b'\\') => ('\\', 2),
-                Some(b'/') => ('/', 2),
-                Some(b'b') => ('\u{8}', 2),
-                Some(b'f') => ('\u{c}', 2),
-                Some(b'n') => ('\n', 2),
-                Some(b'r') => ('\r', 2),
-                Some(b't') => ('\t', 2),
-                Some(b'u') => {
-                    let high =
-                        hex4(bytes, i + 2).unwrap_or_else(|| unreachable!("checked when read"));
-                    match high {
-                        0xD800..=0xDBFF => {
-                            let low = hex4(bytes, i + 8)
-                                .unwrap_or_else(|| unreachable!("checked when read"));
-                            let cp = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-                            (
-                                char::from_u32(cp)
-                                    .unwrap_or_else(|| unreachable!("a pair is a scalar")),
-                                12,
-                            )
-                        }
-                        _ => (
-                            char::from_u32(high)
-                                .unwrap_or_else(|| unreachable!("checked when read")),
-                            6,
-                        ),
-                    }
-                }
-                _ => unreachable!("escape was checked when read"),
-            };
+        out.reserve(self.decoded_len.min(Self::MAX_RESERVE));
+        let mut rest = self.raw;
+        while let Some(i) = find_byte(rest.as_bytes(), b'\\') {
+            // The reader accepted this exact escape. Keep the remaining text intact
+            // if that invariant ever changes.
+            let Ok((ch, end)) = escape(rest, i) else { break };
+            let (Some(prefix), Some(tail)) = (rest.get(..i), rest.get(end..)) else { break };
+            out.push_str(prefix);
             out.push(ch);
-            run = i + len;
+            rest = tail;
         }
-        out.push_str(&self.raw[run..]);
+        out.push_str(rest);
     }
 
     /// The decoded text in `alloc`.
     pub fn to_string_in<A: Allocator>(&self, alloc: A) -> String<A> {
-        let mut out = String::with_capacity_in(self.raw.len(), alloc);
+        let mut out = String::with_capacity_in(self.decoded_len.min(Self::MAX_RESERVE), alloc);
         self.decode_into(&mut out);
         out
     }
 }
 
-/// The value of four hex digits at `at`, if there are four.
-fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
-    let digits = bytes.get(at..at + 4)?;
+/// The scalar and next byte offset for an escape starting at a backslash.
+/// Both validation and decoding use the same surrogate and width checks.
+fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
+    let bytes = text.as_bytes();
+    let ch = match bytes.get(i + 1) {
+        Some(b'"') => '"',
+        Some(b'\\') => '\\',
+        Some(b'/') => '/',
+        Some(b'b') => '\u{8}',
+        Some(b'f') => '\u{c}',
+        Some(b'n') => '\n',
+        Some(b'r') => '\r',
+        Some(b't') => '\t',
+        Some(b'u') => {
+            let unit = hex4(bytes, i + 2).map_err(|at| unexpected(text, at, Expected::Hex))?;
+            let lone = Error { at: i, what: What::LoneSurrogate };
+            let (scalar, end) = match unit {
+                0xD800..=0xDBFF => {
+                    if !matches!(bytes.get(i + 6..i + 8), Some(b"\\u")) {
+                        return Err(lone);
+                    }
+                    let Ok(low @ 0xDC00..=0xDFFF) = hex4(bytes, i + 8) else { return Err(lone) };
+                    (0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00), i + 12)
+                }
+                0xDC00..=0xDFFF => return Err(lone),
+                _ => (unit, i + 6),
+            };
+            return Ok((char::from_u32(scalar).ok_or(lone)?, end));
+        }
+        None | Some(_) => {
+            let what = match text.get(i + 1..).and_then(|rest| rest.chars().next()) {
+                Some(found) => What::BadEscape { found },
+                None => What::End { expected: Expected::Quote },
+            };
+            return Err(Error { at: i + 1, what });
+        }
+    };
+    Ok((ch, i + 2))
+}
+
+fn unexpected(text: &str, at: usize, expected: Expected) -> Error {
+    let what = match text.get(at..).and_then(|rest| rest.chars().next()) {
+        None => What::End { expected },
+        Some(found) => What::Unexpected { found, expected },
+    };
+    Error { at, what }
+}
+
+/// Four hex digits or the offset of the first missing or invalid digit.
+fn hex4(bytes: &[u8], at: usize) -> Result<u32, usize> {
     let mut value = 0;
-    for &d in digits {
+    for pos in at..at + 4 {
+        let &d = bytes.get(pos).ok_or(pos)?;
         let v = match d {
             b'0'..=b'9' => d - b'0',
             b'a'..=b'f' => d - b'a' + 10,
             b'A'..=b'F' => d - b'A' + 10,
-            _ => return None,
+            _ => return Err(pos),
         };
         value = value * 16 + u32::from(v);
     }
-    Some(value)
+    Ok(value)
 }
 
 /// One step of a JSON text.
@@ -149,18 +171,24 @@ enum State {
     Key,
     /// After a whole value.
     AfterValue,
-    /// The top value is whole.
-    Done,
+    /// Terminal. The reader's cursor now holds the diagnostic offset.
+    Failed(What),
 }
 
 /// JSON text to [`Event`]s; see the module documentation.
 pub struct Reader<'t, S: Allocator> {
     text: &'t str,
     at: usize,
-    limits: Limits,
+    most_depth: usize,
+    most_number_len: usize,
     stack: Stack<S>,
     state: State,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<State>() == 32);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Reader<'static, blaze_own::Alloc<'static>>>() == 240);
 
 impl<'t, S: Allocator> Reader<'t, S> {
     /// A reader over `bytes`, refused when they are past the size limit or not UTF-8. Nesting
@@ -177,7 +205,14 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Ok(text) => text,
             Err(error) => return Err(Error { at: error.valid_up_to(), what: What::Utf8 }),
         };
-        Ok(Reader { text, at: 0, limits, stack: Stack::new_in(scratch), state: State::Value })
+        Ok(Reader {
+            text,
+            at: 0,
+            most_depth: limits.most_depth,
+            most_number_len: limits.most_number_len,
+            stack: Stack::new_in(scratch),
+            state: State::Value,
+        })
     }
 
     /// The text, as UTF-8.
@@ -200,10 +235,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
 
     /// The error for what stands at `at`, where `expected` was wanted.
     fn unexpected(&self, at: usize, expected: Expected) -> Error {
-        match self.text[at..].chars().next() {
-            None => self.err(at, What::End { expected }),
-            Some(found) => self.err(at, What::Unexpected { found, expected }),
-        }
+        unexpected(self.text, at, expected)
     }
 
     fn spaces(&mut self) {
@@ -213,19 +245,27 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     /// The next event, or `None` once the top value is whole and only blanks follow.
+    /// An error is terminal. Later calls return it without rescanning or accepting a suffix.
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
+        let result = self.advance();
+        if let Err(error) = result {
+            self.at = error.at;
+            self.state = State::Failed(error.what);
+        }
+        result
+    }
+
+    fn advance(&mut self) -> Result<Option<Item<'t>>, Error> {
         loop {
-            self.spaces();
+            if !matches!(self.state, State::Failed(_)) {
+                self.spaces();
+            }
             let at = self.at;
             match self.state {
-                State::Done => {
-                    return match self.peek() {
-                        None => Ok(None),
-                        Some(_) => Err(self.unexpected(at, Expected::End)),
-                    };
-                }
+                State::Failed(what) => return Err(Error { at, what }),
                 State::AfterValue => match (self.stack.top(), self.peek()) {
-                    (None, _) => self.state = State::Done,
+                    (None, None) => return Ok(None),
+                    (None, Some(_)) => return Err(self.unexpected(at, Expected::End)),
                     (Some(true), Some(b',')) => {
                         self.at += 1;
                         self.state = State::Key;
@@ -236,8 +276,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     }
                     (Some(true), Some(b'}')) => return Ok(Some(self.close(Event::EndMap))),
                     (Some(false), Some(b']')) => return Ok(Some(self.close(Event::EndList))),
-                    (Some(true), _) => return Err(self.unexpected(at, Expected::CommaOrEndMap)),
-                    (Some(false), _) => return Err(self.unexpected(at, Expected::CommaOrEndList)),
+                    (Some(true), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndMap)),
+                    (Some(false), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndList)),
                 },
                 State::FirstInList if self.peek() == Some(b']') => {
                     return Ok(Some(self.close(Event::EndList)));
@@ -246,10 +286,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     return Ok(Some(self.close(Event::EndMap)));
                 }
                 State::FirstInMap | State::Key => {
-                    let expected = match self.state {
-                        State::Key => Expected::Key,
-                        _ => Expected::KeyOrEndMap,
-                    };
+                    let expected = if self.state == State::Key { Expected::Key } else { Expected::KeyOrEndMap };
                     if self.peek() != Some(b'"') {
                         return Err(self.unexpected(at, expected));
                     }
@@ -263,10 +300,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     return Ok(Some(Item { at, event: Event::Key(key) }));
                 }
                 State::Value | State::FirstInList => {
-                    let expected = match self.state {
-                        State::FirstInList => Expected::ValueOrEndList,
-                        _ => Expected::Value,
-                    };
+                    let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
                     return self.value(expected).map(Some);
                 }
             }
@@ -283,10 +317,13 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     fn open(&mut self, map: bool) -> Result<(), Error> {
-        if self.stack.depth() == self.limits.most_depth {
-            return Err(self.err(self.at, What::TooDeep { most: self.limits.most_depth }));
+        if self.stack.depth() == self.most_depth {
+            return Err(self.err(self.at, What::TooDeep { most: self.most_depth }));
         }
-        self.stack.push(map);
+        self.stack.push(map).ok_or(Error {
+            at: self.at,
+            what: What::TooDeep { most: self.most_depth },
+        })?;
         self.at += 1;
         self.state = match map {
             true => State::FirstInMap,
@@ -311,17 +348,17 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b'f') => self.literal("false", Event::Bool(false))?,
             Some(b'n') => self.literal("null", Event::Null)?,
             Some(b'-' | b'0'..=b'9') => self.number()?,
-            _ => return Err(self.unexpected(at, expected)),
+            None | Some(_) => return Err(self.unexpected(at, expected)),
         };
         self.state = State::AfterValue;
         Ok(Item { at, event })
     }
 
     fn literal(&mut self, word: &'static str, event: Event<'t>) -> Result<Event<'t>, Error> {
-        let rest = &self.text.as_bytes()[self.at..];
         for (i, &b) in word.as_bytes().iter().enumerate() {
-            if rest.get(i) != Some(&b) {
-                return Err(self.unexpected(self.at + i, Expected::Literal(word)));
+            let at = self.at + i;
+            if self.text.as_bytes().get(at) != Some(&b) {
+                return Err(self.unexpected(at, Expected::Literal(word)));
             }
         }
         self.at += word.len();
@@ -333,7 +370,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         let bytes = self.text.as_bytes();
         let start = self.at + 1;
         let mut i = start;
-        let mut escaped = false;
+        let mut saved = 0;
         loop {
             if let Some(rest) = bytes.get(i..) {
                 i += find_json_string_special(rest);
@@ -342,50 +379,17 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 None => return Err(self.err(i, What::End { expected: Expected::Quote })),
                 Some(b'"') => break,
                 Some(b'\\') => {
-                    escaped = true;
-                    i = self.escape(i)?;
+                    let (ch, end) = escape(self.text, i)?;
+                    saved += end - i - ch.len_utf8();
+                    i = end;
                 }
                 // Apart from quotes and escapes, the scan stops at control bytes.
                 Some(&byte) => return Err(self.err(i, What::Control { byte })),
             }
         }
         self.at = i + 1;
-        Ok(Str { raw: &self.text[start..i], escaped })
-    }
-
-    /// The escape whose `\` is at `i`, checked; the offset past it.
-    fn escape(&self, i: usize) -> Result<usize, Error> {
-        let bytes = self.text.as_bytes();
-        match bytes.get(i + 1) {
-            None => Err(self.err(i + 1, What::End { expected: Expected::Quote })),
-            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => Ok(i + 2),
-            Some(b'u') => {
-                let Some(unit) = hex4(bytes, i + 2) else {
-                    return Err(self.unexpected(i + 2, Expected::Hex));
-                };
-                match unit {
-                    0xD800..=0xDBFF => {
-                        let low = match bytes.get(i + 6..i + 8) {
-                            Some(b"\\u") => hex4(bytes, i + 8),
-                            _ => None,
-                        };
-                        match low {
-                            Some(0xDC00..=0xDFFF) => Ok(i + 12),
-                            _ => Err(self.err(i, What::LoneSurrogate)),
-                        }
-                    }
-                    0xDC00..=0xDFFF => Err(self.err(i, What::LoneSurrogate)),
-                    _ => Ok(i + 6),
-                }
-            }
-            Some(_) => {
-                let found = self.text[i + 1..]
-                    .chars()
-                    .next()
-                    .unwrap_or_else(|| unreachable!("a byte is there"));
-                Err(self.err(i + 1, What::BadEscape { found }))
-            }
-        }
+        let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
+        Ok(Str { raw, decoded_len: raw.len() - saved })
     }
 
     /// The number at the cursor: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
@@ -393,16 +397,26 @@ impl<'t, S: Allocator> Reader<'t, S> {
         let bytes = self.text.as_bytes();
         let start = self.at;
         let mut i = start;
-        let negative = bytes[i] == b'-';
+        let negative = bytes.get(i) == Some(&b'-');
         if negative {
             i += 1;
         }
-        let digits = |i: usize| bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-        let int_digits = digits(i);
+        let most = self.most_number_len;
+        let digits = |i: usize| {
+            let consumed = i.checked_sub(start).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
+            let remaining = most.saturating_sub(consumed);
+            let rest = bytes.get(i..).ok_or_else(|| self.unexpected(i, Expected::Digit))?;
+            let n = rest.iter().take(remaining.saturating_add(1)).take_while(|b| b.is_ascii_digit()).count();
+            if consumed > most || n > remaining {
+                return Err(Error { at: start, what: What::NumberTooLong { most } });
+            }
+            Ok(n)
+        };
+        let int_digits = digits(i)?;
         if int_digits == 0 {
             return Err(self.unexpected(i, Expected::Digit));
         }
-        if bytes[i] == b'0' && int_digits > 1 {
+        if bytes.get(i) == Some(&b'0') && int_digits > 1 {
             return Err(self.err(i, What::LeadingZero));
         }
         let int_start = i;
@@ -412,7 +426,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if bytes.get(i) == Some(&b'.') {
             float = true;
             i += 1;
-            let n = digits(i);
+            let n = digits(i)?;
             if n == 0 {
                 return Err(self.unexpected(i, Expected::Digit));
             }
@@ -424,28 +438,23 @@ impl<'t, S: Allocator> Reader<'t, S> {
             if let Some(b'+' | b'-') = bytes.get(i) {
                 i += 1;
             }
-            let n = digits(i);
+            let n = digits(i)?;
             if n == 0 {
                 return Err(self.unexpected(i, Expected::Digit));
             }
             i += n;
         }
-        if i - start > self.limits.most_number_len {
-            return Err(self.err(start, What::NumberTooLong { most: self.limits.most_number_len }));
-        }
         self.at = i;
-        let written = &self.text[start..i];
         if float {
+            let written = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok(Event::Float(f)),
-                Ok(_) => Err(self.err(start, What::FloatOutOfRange)),
-                Err(error) => {
-                    unreachable!("{written:?} is a JSON number, which Rust reads: {error}")
-                }
+                Ok(_) | Err(_) => Err(self.err(start, What::FloatOutOfRange)),
             };
         }
         let mut magnitude: u64 = 0;
-        for &d in &bytes[int_start..int_end] {
+        let integer = bytes.get(int_start..int_end).ok_or_else(|| self.unexpected(int_start, Expected::Digit))?;
+        for &d in integer {
             magnitude =
                 match magnitude.checked_mul(10).and_then(|m| m.checked_add(u64::from(d - b'0'))) {
                     Some(m) => m,

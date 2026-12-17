@@ -17,7 +17,7 @@
 //! one twice its size, published once full; the tables it outgrew are kept, as a reader may be
 //! probing one, so a shard's tables cost at most twice its last.
 //!
-//! Shards are a power of two of at least four times the core count, chosen once per process
+//! Shards are a power of two targeting four times the core count, chosen once per process
 //! (docs/plan/design/end-state.md D179). Readers load only the packed
 //! table pointers, which change when a table grows; writers lock a separate, padded array, so a
 //! write never dirties a line a reader loads.
@@ -38,7 +38,7 @@
 use core::{alloc::Layout, ptr::NonNull};
 use std::sync::OnceLock;
 
-use self::lock::{InsertLock, Locked};
+use self::lock::InsertLock;
 use crate::{
     space::{self, GROUP, Group, Published},
     swiss::{self, Ctrl},
@@ -59,9 +59,9 @@ const LAST_CHUNK: usize = 2 * 1024 * 1024;
 fn shard_bits() -> u32 {
     static BITS: OnceLock<u32> = OnceLock::new();
     *BITS.get_or_init(|| {
-        let cores = std::thread::available_parallelism()
-            .expect("intern: the core count to size interner shards (available_parallelism)")
-            .get();
+        // Parallelism is a sizing hint only. Bound each padded writer array to 65536
+        // shards even if the platform returns an implausible core count.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(1 << 14));
         (cores * 4).next_power_of_two().trailing_zeros().max(LEAST_SHARD_BITS)
     })
 }
@@ -97,18 +97,33 @@ struct Table {
     hashes: Cells<AtomicU64>,
 }
 
+// An invalid probe or shard is a broken store invariant. Treating it as a miss
+// would allow a duplicate identity to be published.
+#[inline]
+#[track_caller]
+fn cell<T>(cells: &[T], index: usize) -> &T {
+    cells.get(index).unwrap_or_else(|| {
+        space::capacity_exhausted(format_args!("arena index {index} outside {} cells", cells.len()))
+    })
+}
+
 impl Table {
     /// Read from fresh pages in place: a zero control word is every slot empty.
     #[cfg(not(blaze_check))]
     fn new(groups: usize) -> Table {
-        debug_assert!(groups.is_power_of_two());
-        Table { groups: space::zeroed(groups), hashes: space::zeroed(groups * GROUP) }
+        let slots = groups.checked_mul(GROUP)
+            .unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
+        Table { groups: space::zeroed(groups), hashes: space::zeroed(slots) }
     }
 
     /// The checker's atomics are not plain words, so a model build makes each one.
     #[cfg(blaze_check)]
     fn new(groups: usize) -> Table {
-        debug_assert!(groups.is_power_of_two());
+        let slots = groups.checked_mul(GROUP)
+            .unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
+        if Layout::array::<Group>(groups).is_err() || Layout::array::<AtomicU64>(slots).is_err() {
+            space::capacity_exhausted("probe table layout overflow");
+        }
         let group = |_| Group {
             ctrl: AtomicU64::new(0),
             values: core::array::from_fn(|_| {
@@ -119,7 +134,7 @@ impl Table {
             // alloc: a shard's table, once a doubling, over the inserts that filled the last
             groups: (0..groups).map(group).collect(),
             // alloc: as the groups
-            hashes: (0..groups * GROUP).map(|_| AtomicU64::new(0)).collect(),
+            hashes: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -130,48 +145,54 @@ impl Table {
     /// Lock-free lookup: the value with `hash` that `matches`, probing groups from the hash's home
     /// until one with an empty slot.
     #[inline]
-    fn find(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
-        self.find_with(hash, Ordering::Acquire, matches)
-    }
-
-    /// Lookup while holding the shard's exclusive [`InsertLock`]: the lock acquisition already
-    /// synchronizes with every prior insert on this shard, so `Relaxed` control-word loads suffice.
-    #[inline]
-    fn find_locked(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
-        self.find_with(hash, Ordering::Relaxed, matches)
-    }
-
-    #[inline]
-    fn find_with(
+    fn probe(
         &self,
         hash: u64,
-        order: Ordering,
         mut matches: impl FnMut(NonNull<u8>) -> bool,
-    ) -> Option<NonNull<u8>> {
+    ) -> Result<NonNull<u8>, swiss::At<GROUP>> {
         let ctrl = |at: usize| {
             crate::table::probes::count();
-            Ctrl::<GROUP>(self.groups[at].ctrl.load(order))
+            Ctrl::<GROUP>(cell(&self.groups, at).ctrl.load(Ordering::Acquire))
         };
-        swiss::find(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
-            // Relaxed: either the tag's `Acquire` above or the caller's exclusive `InsertLock`
-            // ordered the slot's writes before us; only tags published in the loaded word match.
-            let value = NonNull::new(self.groups[at.group].values[at.slot].load(Ordering::Relaxed))
-                .expect("a published slot holds a value");
+        swiss::find_or_vacant(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
+            // Acquire on the tag orders the slot's writes before this load.
+            let group = cell(&self.groups, at.group);
+            let value = NonNull::new(cell(&group.values, at.slot).load(Ordering::Relaxed))?;
             matches(value).then_some(value)
         })
     }
 
     /// Fills the first empty slot from `hash`'s home group. Called by the holder of the shard's
     /// lock, the only writer, on a table that stays at most half full.
-    fn put(&self, hash: u64, value: *mut u8, publish: Ordering) {
-        let at = swiss::vacant(hash, self.groups.len(), |at: usize| {
+    /// During growth, return the home and destination for the next insertion.
+    fn put(
+        &self,
+        hash: u64,
+        value: *mut u8,
+        publish: Ordering,
+        previous: Option<(usize, usize)>,
+    ) -> (usize, usize) {
+        // Linear probing takes the low bits as the home. Every group before the
+        // previous destination on that walk was full and stays full, even across
+        // wraparound. Revisit the destination since it may still have space.
+        let home = swiss::home(hash, self.groups.len());
+        let seed = match previous {
+            Some((last, destination)) if last == home => u64::try_from(destination)
+                .unwrap_or_else(|error| space::capacity_exhausted(error)),
+            Some(_) | None => hash,
+        };
+        let at = swiss::vacant(seed, self.groups.len(), |at: usize| {
             crate::table::probes::count();
-            Ctrl::<GROUP>(self.groups[at].ctrl.load(Ordering::Relaxed))
+            Ctrl::<GROUP>(cell(&self.groups, at).ctrl.load(Ordering::Relaxed))
         });
-        let group = &self.groups[at.group];
-        group.values[at.slot].store(value, Ordering::Relaxed);
-        self.hashes[at.index()].store(hash, Ordering::Relaxed);
+        let group = cell(&self.groups, at.group);
+        let slot = cell(&group.values, at.slot);
+        let cached = cell(&self.hashes, at.index());
+        slot.store(value, Ordering::Relaxed);
+        cached.store(hash, Ordering::Relaxed);
+        let destination = at.group;
         group.ctrl.store(at.tagged(swiss::tag(hash)).0, publish);
+        (home, destination)
     }
 }
 
@@ -184,7 +205,7 @@ pub(crate) enum Entry<'a> {
 
 pub(crate) struct Vacant<'a> {
     table: &'a Published<Table>,
-    state: Locked<'a>,
+    state: crate::sync::LockGuard<'a, State>,
     hash: u64,
 }
 
@@ -208,7 +229,8 @@ impl Store {
         // The probe starts from the hash's low bits and the tag is its top ones; the shard is
         // picked by all of them, mixed.
         let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (mixed >> (u64::BITS - self.bits)) as usize
+        usize::try_from(mixed >> (u64::BITS - self.bits))
+            .unwrap_or_else(|error| space::capacity_exhausted(error))
     }
 
     /// The value with `hash` that `matches`, without a lock or a write.
@@ -218,7 +240,10 @@ impl Store {
         hash: u64,
         matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Option<NonNull<u8>> {
-        self.tables[self.shard(hash)].load(Ordering::Acquire)?.find(hash, matches)
+        match cell(&self.tables, self.shard(hash)).load()?.probe(hash, matches) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
     }
 
     /// The value with `hash` that `matches`, or the shard locked to insert it. `matches` is
@@ -229,21 +254,31 @@ impl Store {
         mut matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Entry<'_> {
         let shard = self.shard(hash);
-        let slot = &self.tables[shard];
-        if let Some(table) = slot.load(Ordering::Acquire)
-            && let Some(found) = table.find(hash, &mut matches)
-        {
-            return Entry::Found(found);
+        let slot = cell(&self.tables, shard);
+        loop {
+            // Eq can itself intern into this shard. Run it outside the writer lock.
+            let miss = match slot.load() {
+                Some(table) => match table.probe(hash, &mut matches) {
+                    Ok(found) => return Entry::Found(found),
+                    Err(at) => Some((table, at)),
+                },
+                None => None,
+            };
+            let state = cell(&self.writers, shard).lock();
+            // Earlier groups were full and never change. Only growth or a change to
+            // the first non-full group can invalidate this miss. Tables are never reused.
+            let unchanged = match (miss, slot.load()) {
+                (None, None) => true,
+                (Some((old, at)), Some(current)) => {
+                    core::ptr::eq(old, current)
+                        && cell(&current.groups, at.group).ctrl.load(Ordering::Relaxed) == at.ctrl.0
+                }
+                (None, Some(_)) | (Some(_), None) => false,
+            };
+            if unchanged {
+                return Entry::Vacant(Vacant { table: slot, state, hash });
+            }
         }
-        let state = self.writers[shard].lock();
-        // Another thread may have inserted it between the look above and the lock. Under the
-        // shard's exclusive lock, only prior lock holders wrote `slot` and its control words.
-        if let Some(table) = slot.load(Ordering::Relaxed)
-            && let Some(found) = table.find_locked(hash, &mut matches)
-        {
-            return Entry::Found(found);
-        }
-        Entry::Vacant(Vacant { table: slot, state, hash })
     }
 
     /// How many values the store holds.
@@ -252,7 +287,7 @@ impl Store {
         self.writers.iter().map(|writer| writer.lock().len).sum()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(blaze_check)))]
     fn shards(&self) -> usize {
         self.tables.len()
     }
@@ -260,39 +295,40 @@ impl Store {
 
 impl Vacant<'_> {
     /// Allocates `layout` in the shard's arena, has `write` initialize it and publishes it.
-    pub(crate) fn insert(mut self, layout: Layout, write: impl FnOnce(NonNull<u8>)) -> NonNull<u8> {
-        let at = self.state.bump.alloc(layout);
+    pub(crate) fn insert(self, layout: Layout, write: impl FnOnce(NonNull<u8>)) -> NonNull<u8> {
+        // Locals drop before parameters. On allocation failure unlock before dropping
+        // the captured value in `write`, whose destructor may intern into this shard.
+        let mut vacant = self;
+        // Growth can fail. Finish it before moving a value or publishing its ID column slot.
+        let table = vacant.table_for_one_more();
+        let at = vacant.state.bump.alloc(layout);
         write(at);
-        self.publish(at);
+        table.put(vacant.hash, at.as_ptr(), Ordering::Release, None);
+        vacant.state.len += 1;
         at
-    }
-
-    /// Publishes `value`, initialized by `insert` and never moved or freed, as everything
-    /// [`Store::find`] hands out is.
-    fn publish(mut self, value: NonNull<u8>) {
-        let table = self.table_for_one_more();
-        table.put(self.hash, value.as_ptr(), Ordering::Release);
-        self.state.len += 1;
     }
 
     /// The table to insert one more value into, at most half full after it.
     fn table_for_one_more(&mut self) -> &'static Table {
-        // Relaxed: `self.state` holds the shard's exclusive lock, the only writer to `self.table`.
-        let current = self.table.load(Ordering::Relaxed);
-        let capacity = current.map_or(0, Table::capacity);
-        if let Some(table) = current
-            && (self.state.len + 1) * 2 <= capacity
-        {
-            return table;
+        let current = self.table.load();
+        if let Some(table) = current {
+            if self.state.len < table.capacity() / 2 {
+                return table;
+            }
         }
-        let groups = current.map_or(FIRST_GROUPS, |table| table.groups.len() * 2);
+        let groups = current.map_or(FIRST_GROUPS, |table| {
+            table.groups.len().checked_mul(2)
+                .unwrap_or_else(|| space::capacity_exhausted("probe group count overflow"))
+        });
         let grown = Table::new(groups);
         if let Some(old) = current {
+            let mut previous = None;
             // Relaxed: every write to the table was made by a holder of the lock we hold.
             for (at, group) in old.groups.iter().enumerate() {
                 for slot in Ctrl::<GROUP>(group.ctrl.load(Ordering::Relaxed)).full() {
-                    let hash = old.hashes[at * GROUP + slot].load(Ordering::Relaxed);
-                    grown.put(hash, group.values[slot].load(Ordering::Relaxed), Ordering::Relaxed);
+                    let hash = cell(&old.hashes, at * GROUP + slot).load(Ordering::Relaxed);
+                    let value = cell(&group.values, slot).load(Ordering::Relaxed);
+                    previous = Some(grown.put(hash, value, Ordering::Relaxed, previous));
                 }
             }
         }
@@ -305,24 +341,17 @@ impl Vacant<'_> {
         let grown: &'static Table = space::place(grown);
         // Release: a reader that loads the new table sees its slots and, through the lock's
         // order, the values they point to.
-        self.table.store(grown, Ordering::Release);
+        self.table.store(grown);
         grown
     }
 }
 
 mod lock {
-    #![allow(
-        clippy::disallowed_types,
-        reason = "the one lock of `intern`, named and bounded as docs/plan/design/end-state.md D179 asks"
-    )]
-
-    use core::ops::{Deref, DerefMut};
-
     use super::State;
     use crate::sync::{Lock, LockGuard};
 
     /// The lock a shard's writers take to look again for a value and insert it. It is held
-    /// only for that: the caller's `Eq` against the shard's values, one bump allocation, the
+    /// only for that: validation of a miss, table growth, one bump allocation, the
     /// value's write and the slot's publication. Nothing called under it reaches a query or
     /// another lock, so it can't be held across a query call; a reader never takes it.
     ///
@@ -331,30 +360,18 @@ mod lock {
     #[repr(align(128))]
     pub(super) struct InsertLock(Lock<State>);
 
-    pub(super) struct Locked<'a>(LockGuard<'a, State>);
-
     impl InsertLock {
         pub(super) fn new(state: State) -> InsertLock {
             InsertLock(Lock::new("intern.arena.insert", state))
         }
 
-        pub(super) fn lock(&self) -> Locked<'_> {
-            // A panic under the lock (in a caller's `Eq`) leaves the shard as it was.
-            Locked(self.0.lock())
+        pub(super) fn lock(&self) -> LockGuard<'_, State> {
+            self.0.lock()
         }
-    }
 
-    impl Deref for Locked<'_> {
-        type Target = State;
-
-        fn deref(&self) -> &State {
-            &self.0
-        }
-    }
-
-    impl DerefMut for Locked<'_> {
-        fn deref_mut(&mut self) -> &mut State {
-            &mut self.0
+        #[cfg(all(test, not(blaze_check)))]
+        pub(super) fn is_unlocked(&self) -> bool {
+            self.0.try_lock().is_some()
         }
     }
 }
@@ -383,22 +400,32 @@ impl Bump {
         let size = layout.size().max(1);
         let align = layout.align();
         if align > CHUNK_ALIGN || size > LAST_CHUNK / 4 {
-            return space::claim(Layout::from_size_align(size, align).expect("a value's layout"));
+            // claim itself reserves at least one byte for zero-sized values.
+            return space::claim(layout);
         }
-        let mut pad = self.cursor.next_multiple_of(align) - self.cursor;
+        // Only the low bits of the cursor determine padding. Both padding and
+        // size are bounded by LAST_CHUNK, and the claimed chunk bounds cursor.
+        let mut pad = (align - (self.cursor & (align - 1))) & (align - 1);
         if pad + size > self.left {
-            let bytes = self.next.max(size.next_multiple_of(CHUNK_ALIGN));
-            self.next = (self.next * 2).min(LAST_CHUNK);
-            self.cursor = space::claim_offset(
-                Layout::from_size_align(bytes, CHUNK_ALIGN).expect("a chunk's layout"),
-            );
-            self.left = bytes;
+            self.refill(size, space::claim_offset);
             pad = 0;
         }
         let at = self.cursor + pad;
         self.cursor = at + size;
         self.left -= pad + size;
         space::at(at)
+    }
+
+    fn refill(&mut self, size: usize, claim: impl FnOnce(Layout) -> usize) {
+        // The small-allocation bound in alloc leaves room to round up.
+        let rounded = (size + (CHUNK_ALIGN - 1)) & !(CHUNK_ALIGN - 1);
+        let bytes = self.next.max(rounded);
+        let layout = Layout::from_size_align(bytes, CHUNK_ALIGN)
+            .unwrap_or_else(|error| space::capacity_exhausted(error));
+        // A failed claim keeps both the old tail and the next request size.
+        self.cursor = claim(layout);
+        self.left = bytes;
+        self.next = self.next.saturating_mul(2).min(LAST_CHUNK);
     }
 }
 
@@ -407,7 +434,7 @@ impl Bump {
 /// against a set: an insert is new exactly when the value was not there, a find sees what was
 /// inserted before it, and each value has one address and is read whole.
 #[cfg(all(test, blaze_check))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the model's values are `u64`s written and read through the store's raw pointers"
 )]
@@ -435,10 +462,10 @@ mod model {
         let (at, new) = match store.entry(HASH, |at| read(at) == value) {
             Entry::Found(at) => (at, false),
             Entry::Vacant(vacant) => {
-                // SAFETY: `insert` hands `write` fresh memory of `Layout::new::<u64>()`, aligned
-                // and written by no one else.
-                let at = vacant
-                    .insert(Layout::new::<u64>(), |to| unsafe { to.cast::<u64>().write(value) });
+                let at = vacant.insert(Layout::new::<u64>(), |to| {
+                    // SAFETY: `insert` provides exclusive, aligned space for one u64.
+                    unsafe { to.cast::<u64>().write(value) }
+                });
                 (at, true)
             }
         };
@@ -504,7 +531,7 @@ mod model {
             let store = Arc::new(Store::new());
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let (store, history) = (store.clone(), history.clone());
+                let (store, history) = (Arc::clone(&store), Arc::clone(&history));
                 thread::spawn(move || {
                     let one = run(&history, &store, Op::Intern(1));
                     let two = run(&history, &store, Op::Find(2));
@@ -535,7 +562,7 @@ mod model {
             let before: Vec<usize> = (0..7).map(|value| intern(&store, value).0).collect();
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let (store, history) = (store.clone(), history.clone());
+                let (store, history) = (Arc::clone(&store), Arc::clone(&history));
                 thread::spawn(move || {
                     [Op::Intern(7), Op::Intern(8)].map(|op| run(&history, &store, op))
                 })
@@ -561,14 +588,15 @@ mod model {
             assert_eq!(all.len(), 9, "nine values, nine addresses");
             assert_eq!(store.len(), 9);
             for (value, &at) in before.iter().enumerate() {
-                assert_eq!(find(&store, value as u64), Some(at), "kept across the growth");
+                let value = u64::try_from(value).unwrap();
+                assert_eq!(find(&store, value), Some(at), "kept across the growth");
             }
         });
     }
 }
 
 #[cfg(all(test, not(blaze_check)))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the tests' values are `u64`s written and read through the store's raw pointers"
 )]
@@ -580,24 +608,91 @@ mod tests {
     use super::*;
 
     fn read(at: NonNull<u8>) -> u64 {
-        // SAFETY: Every value of the test stores is a `u64`.
+        // SAFETY: Every published slot in these stores holds an aligned, immutable u64.
         unsafe { *at.cast::<u64>().as_ref() }
     }
 
     fn intern(store: &Store, hash: u64, value: u64) -> NonNull<u8> {
         match store.entry(hash, |at| read(at) == value) {
             Entry::Found(at) => at,
-            Entry::Vacant(vacant) => vacant
-                // SAFETY: `insert` hands `write` fresh memory of `Layout::new::<u64>()`, aligned
-                // and written by no one else.
-                .insert(Layout::new::<u64>(), |to| unsafe { to.cast::<u64>().write(value) }),
+            Entry::Vacant(vacant) => vacant.insert(Layout::new::<u64>(), |to| {
+                // SAFETY: `insert` provides exclusive, aligned space for one u64.
+                unsafe { to.cast::<u64>().write(value) }
+            }),
         }
+    }
+
+    #[test]
+    fn reentrant_comparison_invalidates_a_miss() {
+        let store = Store::new();
+        intern(&store, 7, 1);
+        let mut nested = None;
+        let found = store.entry(7, |at| {
+            assert!(store.writers[store.shard(7)].is_unlocked());
+            if nested.is_none() {
+                nested = Some(intern(&store, 7, 2));
+            }
+            read(at) == 2
+        });
+        match found {
+            Entry::Found(at) => assert_eq!(Some(at), nested),
+            Entry::Vacant(_) => panic!("nested insert missed"),
+        }
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn failed_allocation_unlocks_before_dropping_the_value() {
+        struct OnDrop<'a>(&'a InsertLock, &'a core::cell::Cell<bool>);
+        impl Drop for OnDrop<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.0.is_unlocked());
+            }
+        }
+
+        let store = Store::new();
+        let unlocked = core::cell::Cell::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let value = OnDrop(&store.writers[store.shard(7)], &unlocked);
+            let Entry::Vacant(vacant) = store.entry(7, |_| false) else {
+                panic!("expected a miss");
+            };
+            let oversized = Layout::from_size_align(usize::try_from(isize::MAX).unwrap(), 1).unwrap();
+            let _ = vacant.insert(oversized, move |_| drop(value));
+        }));
+        assert!(result.is_err());
+        assert!(unlocked.get());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn growth_precedes_initialization_and_unwind_keeps_the_slot_empty() {
+        let store = Store::new();
+        for n in 0..7 {
+            intern(&store, 7, n);
+        }
+        let mut grown = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Entry::Vacant(vacant) = store.entry(7, |_| false) else {
+                panic!("expected a miss");
+            };
+            vacant.insert(Layout::new::<u64>(), |_| {
+                let table = store.tables[store.shard(7)].load().unwrap();
+                grown = table.groups.len() == FIRST_GROUPS * 2;
+                panic!("initializer failed");
+            });
+        }));
+        assert!(result.is_err());
+        assert!(grown);
+        assert_eq!(store.len(), 7);
+        assert_eq!(read(intern(&store, 7, 7)), 7);
+        assert_eq!(store.len(), 8);
     }
 
     #[test]
     fn shards_scale_with_cores() {
         let store = Store::new();
-        let cores = std::thread::available_parallelism().unwrap().get();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(1 << 14));
         assert!(store.shards().is_power_of_two());
         assert!(store.shards() >= cores * 4);
         assert!(store.shards() >= 1 << LEAST_SHARD_BITS);
@@ -615,8 +710,9 @@ mod tests {
         let first: Vec<_> = (0..5_000).map(|n| intern(&store, 7, n)).collect();
         assert_eq!(store.len(), 5_000);
         for (n, &at) in first.iter().enumerate() {
-            assert_eq!(intern(&store, 7, n as u64), at);
-            assert_eq!(read(at), n as u64);
+            let n = u64::try_from(n).unwrap();
+            assert_eq!(intern(&store, 7, n), at);
+            assert_eq!(read(at), n);
         }
         assert_eq!(store.len(), 5_000);
     }
@@ -700,6 +796,19 @@ mod tests {
         assert_eq!(store.find(42, |it| read(it) == 1), Some(at));
         assert_eq!(store.find(42, |it| read(it) == 2), None);
         assert_eq!(store.find(43, |_| true), None);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn failed_refill_keeps_tail_and_growth_size() {
+        let mut bump = Bump::new();
+        let _ = bump.alloc(Layout::new::<u8>());
+        let before = (bump.cursor, bump.left, bump.next);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bump.refill(FIRST_CHUNK, |_| panic!("chunk unavailable"));
+        }));
+        assert!(failed.is_err());
+        assert_eq!((bump.cursor, bump.left, bump.next), before);
     }
 
     #[test]

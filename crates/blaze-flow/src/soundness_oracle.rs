@@ -292,11 +292,15 @@ fn infer_local_layouts<A: Allocator>(flow: &Flow<A>) -> [LocalLayout; MAX_TRACKE
         let mut projs = [Proj::Deref; MAX_PLACE_DEPTH];
         let mut proj_len = 0usize;
         let mut cur = place;
-        while let Some(proj) = flow.place(cur).proj {
-            if proj_len < MAX_PLACE_DEPTH {
-                projs[proj_len] = proj;
-                proj_len += 1;
-            }
+        // The resolver cannot observe deeper places. Their prefixes have
+        // their own rows, so never infer a layout from a truncated suffix.
+        if !matches!(usize::try_from(row.depth), Ok(depth) if depth <= MAX_PLACE_DEPTH) {
+            continue;
+        }
+        for slot in &mut projs {
+            let Some(proj) = flow.place(cur).proj else { break };
+            *slot = proj;
+            proj_len += 1;
             match flow.place(cur).parent {
                 Some(parent) => cur = parent,
                 None => break,
@@ -398,6 +402,7 @@ impl CellRange {
 }
 
 /// Resolves `place` to one or more concrete cell masks inside its [`Local`].
+/// Invalid flows and unknown places have no concrete resolutions.
 ///
 /// - When `runtime_index_choices` is non-empty, each `Proj::Index` consumes the next concrete
 ///   index from `runtime_index_choices`.
@@ -408,6 +413,9 @@ pub fn resolve_cells<A: Allocator>(
     place: Place,
     runtime_index_choices: &[u8],
 ) -> Vec<ResolvedCells> using alloc: Alloc<'_> {
+    if place.index() >= flow.places.len() || flow.validate().is_err() {
+        return Vec::new();
+    }
     let layouts = infer_local_layouts(flow);
     LinearGuard::dismiss(resolve_cells_with_layouts(flow, &layouts, place, runtime_index_choices)).0
 }
@@ -527,35 +535,20 @@ fn resolve_cells_with_layouts<'a, A: Allocator>(
                     }
                 }
                 Proj::Subslice { from, to, from_end } => {
-                    let elem_u32 = u32::from(elem_count);
-                    let bounds_opt = if from_end {
-                        if from.saturating_add(to) <= elem_u32 {
-                            let hi = elem_u32 - to;
-                            match (u8::try_from(from), u8::try_from(hi)) {
-                                (Ok(lo8), Ok(hi8)) if lo8 <= hi8 => Some((lo8, hi8)),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        }
-                    } else if to <= elem_u32 && from <= to {
-                        match (u8::try_from(from), u8::try_from(to)) {
-                            (Ok(lo8), Ok(hi8)) => Some((lo8, hi8)),
-                            _ => None,
-                        }
-                    } else {
-                        None
+                    let (Ok(lo), Ok(end)) = (u8::try_from(from), u8::try_from(to)) else {
+                        continue;
                     };
-                    if let Some((lo8, hi8)) = bounds_opt {
-                        let sub_len = hi8.saturating_sub(lo8).saturating_mul(stride);
-                        if sub_len > 0 {
-                            next_frontier.push(CellRange {
-                                start: range.start.saturating_add(lo8.saturating_mul(stride)),
-                                len: sub_len,
-                                step_index: range.step_index.saturating_add(1),
-                                chosen_index: range.chosen_index,
-                            });
-                        }
+                    if end > elem_count {
+                        continue;
+                    }
+                    let hi = if from_end { elem_count - end } else { end };
+                    if lo < hi {
+                        next_frontier.push(CellRange {
+                            start: range.start.saturating_add(lo.saturating_mul(stride)),
+                            len: (hi - lo).saturating_mul(stride),
+                            step_index: range.step_index.saturating_add(1),
+                            chosen_index: range.chosen_index,
+                        });
                     }
                 }
                 Proj::Index => {
@@ -630,6 +623,9 @@ impl ConflictCause {
 struct MachineState {
     pc: u32,
     init_mask: [u8; MAX_TRACKED_LOCALS],
+    // Dereferences share a concrete cell. When its contents are moved out,
+    // remember the depth of the innermost dereference crossed by the move.
+    live_pointers: [[u8; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
     moved_mask: [u8; MAX_TRACKED_LOCALS],
     shared_loans: [[u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
     mut_loans: [[u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
@@ -651,6 +647,7 @@ impl MachineState {
         Self {
             pc: flow.entry().0,
             init_mask,
+            live_pointers: [[0; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
             moved_mask: [0u8; MAX_TRACKED_LOCALS],
             shared_loans: [[0u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
             mut_loans: [[0u32; CELLS_PER_LOCAL]; MAX_TRACKED_LOCALS],
@@ -658,6 +655,19 @@ impl MachineState {
             invalidated_loans: 0,
             loan_cell_mask: [0u8; MAX_TRACKED_LOANS],
         }
+    }
+
+    fn clear_cells<A: Allocator>(&mut self, flow: &Flow<A>, place: Place, mask: u8) {
+        let li = flow.place(place).local.index();
+        // Only resolved projections (at most MAX_PLACE_DEPTH) reach this point.
+        let depth = u8::try_from(flow.last_deref_depth(place)).unwrap_or(u8::MAX);
+        for (cell, live) in self.live_pointers[li].iter_mut().enumerate() {
+            let bit = 1u8 << cell;
+            if mask & bit != 0 {
+                *live = if self.init_mask[li] & bit != 0 { depth } else { (*live).min(depth) };
+            }
+        }
+        self.init_mask[li] &= !mask;
     }
 
     fn cell_state(&self, local: Local, cell: usize) -> CellState {
@@ -689,13 +699,17 @@ impl MachineState {
             if packed != 0 {
                 mix(&mut h, packed ^ (u64::try_from(li).unwrap_or(0) << 56));
             }
+            let live = u32::from_le_bytes(self.live_pointers[li]);
+            if live != 0 {
+                mix(&mut h, u64::from(live) | (u64::try_from(li).unwrap_or(0) << 32));
+            }
             for c in 0..CELLS_PER_LOCAL {
                 let s = self.shared_loans[li][c];
                 let m = self.mut_loans[li][c];
                 if s != 0 || m != 0 {
                     // Sparse hashing must preserve position. Otherwise all permutations of
                     // occupied cells with the same loan sequence share one collision chain.
-                    mix(&mut h, (li * CELLS_PER_LOCAL + c) as u64);
+                    mix(&mut h, crate::count64(li * CELLS_PER_LOCAL + c));
                     mix(&mut h, u64::from(s) | (u64::from(m) << 32));
                 }
             }
@@ -864,14 +878,16 @@ fn deref_boundary_allows_conflict<A: Allocator>(
         return false;
     }
 
-    if rb.depth < ra.depth && flow.is_prefix(access.place, loan_row.place) {
+    // The caller already intersected the loan and access on a concrete cell,
+    // so their prefixes overlap even when their index projections differ.
+    if rb.depth < ra.depth {
         for d in (rb.depth + 1)..=ra.depth {
             let step = flow.place(flow.ancestor(loan_row.place, d));
-            if step.of_shared_ref {
+            if step.of_shared_ref || (!access.write && !access.deep && step.proj == Some(Proj::DerefBox)) {
                 return false;
             }
         }
-        if access.drop {
+        if access.drop && flow.is_prefix(access.place, loan_row.place) {
             for d in (rb.depth + 1)..=ra.depth {
                 let step = flow.place(flow.ancestor(loan_row.place, d));
                 if step.of_drop_type {
@@ -1080,22 +1096,30 @@ fn push_branch_capped(
     }
 }
 
-/// Applies one operand (`Copy` / `Move` / `Const`) across every concrete state in `frontier`.
+enum Input {
+    Operand(Operand),
+    PointerPrefix(Place),
+}
+
+/// A pointer prefix uses the same concrete index choices as an operand. It is
+/// read shallowly and does not transfer the pointer's loans into the result.
 fn apply_operand_frontier<A: Allocator>(
     flow: &Flow<A>,
     ctx: &OracleCtx,
     stmt: Stmt,
-    op: Operand,
+    input: Input,
     frontier: &mut Vec<BranchState>,
     next_frontier: &mut Vec<BranchState>,
     branch_cap: usize,
 ) -> Option<(UbKind, Option<u8>)> using alloc: Alloc<'_> {
-    let (place, is_move) = match op {
-        Operand::Copy(p) => (p, false),
-        Operand::Move(p) => (p, true),
-        Operand::Const => return None,
+    let (place, is_move, deep) = match input {
+        Input::Operand(Operand::Copy(p)) => (p, false, true),
+        Input::Operand(Operand::Move(p)) => (p, true, true),
+        Input::Operand(Operand::Const) => return None,
+        Input::PointerPrefix(p) => (p, false, false),
     };
     let resolved = resolve_cells_with_layouts(flow, &ctx.layouts, place, &[]);
+    let pointer_depth = if deep { None } else { Some(flow.place(place).depth) };
     next_frontier.clear();
 
     for br in frontier.iter() {
@@ -1105,7 +1129,7 @@ fn apply_operand_frontier<A: Allocator>(
         }
         if resolved.0.is_empty() {
             let mut updated = *br;
-            if li < MAX_TRACKED_LOCALS {
+            if deep && li < MAX_TRACKED_LOCALS {
                 updated.incoming_loans |= br.state.local_loans[li];
             }
             push_branch_capped(next_frontier, &updated, branch_cap);
@@ -1113,9 +1137,15 @@ fn apply_operand_frontier<A: Allocator>(
         }
         for res in resolved.0.iter() {
             let idx_choice = res.chosen_index.or(br.index_choice);
-            if let Some(ub) =
-                check_cells_initialized(&br.state, stmt, res.local, res.cell_mask, is_move)
-            {
+            let mut required = res.cell_mask;
+            if let Some(depth) = pointer_depth {
+                for (cell, &live) in br.state.live_pointers[li].iter().enumerate() {
+                    if depth < u32::from(live) {
+                        required &= !(1u8 << cell);
+                    }
+                }
+            }
+            if let Some(ub) = check_cells_initialized(&br.state, stmt, res.local, required, is_move) {
                 return Some((ub, idx_choice));
             }
             let mut updated = *br;
@@ -1130,16 +1160,16 @@ fn apply_operand_frontier<A: Allocator>(
                     stmt,
                     place,
                     write: is_move,
-                    deep: true,
+                    deep,
                     drop: false,
                     is_borrow_or_activate: false,
                     except: None,
                 },
             );
-            if li < MAX_TRACKED_LOCALS {
+            if deep && li < MAX_TRACKED_LOCALS {
                 updated.incoming_loans |= updated.state.local_loans[li];
                 if is_move {
-                    updated.state.init_mask[li] &= !res.cell_mask;
+                    updated.state.clear_cells(flow, place, res.cell_mask);
                     updated.state.moved_mask[li] |= res.cell_mask;
                     if flow.place(place).depth == 0 {
                         updated.state.local_loans[li] = 0;
@@ -1215,6 +1245,11 @@ fn apply_dest_frontier<A: Allocator>(
             apply_kills(flow, &mut updated.state, dest);
             if dest_li < MAX_TRACKED_LOCALS {
                 updated.state.init_mask[dest_li] |= res.cell_mask;
+                for (cell, live) in updated.state.live_pointers[dest_li].iter_mut().enumerate() {
+                    if res.cell_mask & (1u8 << cell) != 0 {
+                        *live = 0;
+                    }
+                }
                 updated.state.moved_mask[dest_li] &= !res.cell_mask;
                 let filtered = ctx.filter_loans_for_local(dest_row.local, updated.incoming_loans);
                 if dest_row.depth == 0 {
@@ -1260,7 +1295,7 @@ fn build_trace<'a>(
 ///
 /// Branches across every successor of `Switch`/`Suspend` AND every concrete runtime index
 /// `i in 0..len` of `Proj::Index`. Returns the first concrete [`ConcreteUbTrace`] discovered,
-/// or `None` if all explored executions are UB-free.
+/// or `None` if no UB was observed. Malformed flows have no executions.
 pub fn explore_concrete_ub<'a, A: Allocator>(
     flow: &Flow<A>,
     max_states: usize,
@@ -1275,11 +1310,7 @@ fn explore<'a, A: Allocator>(
     flow: &Flow<A>,
     max_states: usize,
 ) -> Option<ConcreteUbTrace<'a>> using alloc: Alloc<'a> {
-    if max_states == 0 || flow.blocks.is_empty() || flow.stmts.is_empty() {
-        return None;
-    }
-    let entry_range = flow.blocks[0];
-    if entry_range.end <= entry_range.start {
+    if max_states == 0 || flow.validate().is_err() {
         return None;
     }
 
@@ -1330,58 +1361,38 @@ fn explore<'a, A: Allocator>(
 
         match kind {
             StmtKind::Assign { dest, value } => match value {
-                Value::Use(op) => {
-                    if let Some((ub, idx_choice)) = apply_operand_frontier(
-                        flow,
-                        &ctx,
-                        stmt,
-                        op,
-                        &mut frontier,
-                        &mut next_frontier,
-                        branch_cap,
-                    ) {
-                        return Some(build_trace(
-                            &nodes,
-                            node_idx,
-                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
-                            ub,
-                        ));
-                    }
-                    if let Some((ub, idx_choice)) = apply_dest_frontier(
-                        flow,
-                        &ctx,
-                        stmt,
-                        dest,
-                        &mut frontier,
-                        &mut next_frontier,
-                        branch_cap,
-                    ) {
-                        return Some(build_trace(
-                            &nodes,
-                            node_idx,
-                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
-                            ub,
-                        ));
-                    }
-                }
-                Value::Aggregate(ops) => {
-                    for &op in flow.ops(ops) {
-                        if let Some((ub, idx_choice)) = apply_operand_frontier(
+                Value::Use(_) | Value::Aggregate(_) => {
+                    let mut apply = |input| {
+                        apply_operand_frontier(
                             flow,
                             &ctx,
                             stmt,
-                            op,
+                            input,
                             &mut frontier,
                             &mut next_frontier,
                             branch_cap,
-                        ) {
-                            return Some(build_trace(
-                                &nodes,
-                                node_idx,
-                                TraceStep { stmt, index_choice: idx_choice, branch_target: None },
-                                ub,
-                            ));
+                        )
+                    };
+                    let failure = match flow.raw_address(stmt) {
+                        Some((place, _)) => flow.deref_pointers(place)
+                            .find_map(|prefix| apply(Input::PointerPrefix(prefix))),
+                        None => {
+                            let mut error = None;
+                            crate::moves::for_each_operand(flow, value, |op| {
+                                if error.is_none() {
+                                    error = apply(Input::Operand(op));
+                                }
+                            });
+                            error
                         }
+                    };
+                    if let Some((ub, idx_choice)) = failure {
+                        return Some(build_trace(
+                            &nodes,
+                            node_idx,
+                            TraceStep { stmt, index_choice: idx_choice, branch_target: None },
+                            ub,
+                        ));
                     }
                     if let Some((ub, idx_choice)) = apply_dest_frontier(
                         flow,
@@ -1554,7 +1565,7 @@ fn explore<'a, A: Allocator>(
                         flow,
                         &ctx,
                         stmt,
-                        op,
+                        Input::Operand(op),
                         &mut frontier,
                         &mut next_frontier,
                         branch_cap,
@@ -1584,17 +1595,7 @@ fn explore<'a, A: Allocator>(
                     ));
                 }
             }
-            StmtKind::StorageLive(l) => {
-                let li = l.index();
-                if li < MAX_TRACKED_LOCALS {
-                    for br in frontier.iter_mut() {
-                        br.state.init_mask[li] = 0;
-                        br.state.moved_mask[li] = 0;
-                        br.state.local_loans[li] = 0;
-                    }
-                }
-            }
-            StmtKind::StorageDead(l) => {
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
                 let li = l.index();
                 if li < MAX_TRACKED_LOCALS {
                     let full_mask = ctx.layouts[li].full_mask();
@@ -1618,6 +1619,7 @@ fn explore<'a, A: Allocator>(
                         );
                         apply_kills(flow, &mut br.state, lp);
                         br.state.init_mask[li] = 0;
+                        br.state.live_pointers[li] = [0; CELLS_PER_LOCAL];
                         br.state.moved_mask[li] = 0;
                         br.state.local_loans[li] = 0;
                     }
@@ -1674,12 +1676,12 @@ fn explore<'a, A: Allocator>(
                                         except: None,
                                     },
                                 );
-                                updated.state.init_mask[li] &= !res.cell_mask;
                                 updated.state.moved_mask[li] &= !res.cell_mask;
                                 if row.depth == 0 {
                                     updated.state.local_loans[li] = 0;
                                 }
                             }
+                            updated.state.clear_cells(flow, place, res.cell_mask);
                         }
                         push_branch_capped(&mut next_frontier, &updated, branch_cap);
                     }
@@ -1816,10 +1818,14 @@ fn explore<'a, A: Allocator>(
                 }
                 blaze_own::swap_linear(&mut frontier, &mut next_frontier);
 
-                let succ_start = usize::try_from(targets.start).unwrap_or(0);
-                let succ_end = usize::try_from(targets.end).unwrap_or(0);
+                let (Ok(succ_start), Ok(succ_end)) =
+                    (usize::try_from(targets.start), usize::try_from(targets.end))
+                else {
+                    return None;
+                };
+                let successors = flow.succ.get(succ_start..succ_end)?;
                 for br in frontier.iter() {
-                    for &target_blk in &flow.succ[succ_start..succ_end] {
+                    for &target_blk in successors {
                         let Some(blk_range) = flow.blocks.get(target_blk.index()) else {
                             continue;
                         };
@@ -2002,6 +2008,14 @@ pub fn check_flow_soundness_against_oracle<'a>(
 
 // --------------------------------------------------------------------------- hard regression gallery
 
+#[track_caller]
+fn finish_fixture<'a>(builder: FlowBuilder<Alloc<'a>>, context: &str) -> Flow<Alloc<'a>> {
+    match builder.finish() {
+        Ok(flow) => flow,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
 /// Builds Dave Plummer's nested-index UAF flow on `arr: [[Box<T>; 2]; 2]`:
 /// `let [row, _] = arr;` (`ConstantIndex(0)` move) followed by `&mut arr[i][j]` (`Index`, `Index` borrow).
 pub fn build_dave_plummer_nested_index_uaf<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
@@ -2022,7 +2036,7 @@ pub fn build_dave_plummer_nested_index_uaf<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid dave plummer flow")
+    finish_fixture(b, "valid dave plummer flow")
 }
 
 /// Builds `Subslice(0..1)` move followed by `Index` borrow (`UseAfterMoveOrUninit`).
@@ -2043,7 +2057,7 @@ pub fn build_subslice_move_then_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid subslice uaf flow")
+    finish_fixture(b, "valid subslice uaf flow")
 }
 
 /// Builds `ConstantIndex { offset: 1, from_end: true }` move followed by `Index` borrow.
@@ -2065,7 +2079,7 @@ pub fn build_from_end_move_then_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid from_end uaf flow")
+    finish_fixture(b, "valid from_end uaf flow")
 }
 
 /// Builds write to `arr[0]` while `&mut arr[0]` is live (`WriteWhileBorrowed`).
@@ -2086,7 +2100,7 @@ pub fn build_write_while_mut_borrowed<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid write-while-mut-borrowed flow")
+    finish_fixture(b, "valid write-while-mut-borrowed flow")
 }
 
 /// Builds write to `arr[0]` while `&arr[i]` is live (`WriteWhileBorrowed`).
@@ -2108,7 +2122,7 @@ pub fn build_write_while_index_borrowed<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>>
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid write-while-index-borrowed flow")
+    finish_fixture(b, "valid write-while-index-borrowed flow")
 }
 
 /// Builds simultaneous `&mut arr[0]` and `&arr[i]` with both kept live (`MutAliasing`).
@@ -2134,7 +2148,7 @@ pub fn build_simultaneous_mut_and_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<All
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid mut-aliasing flow")
+    finish_fixture(b, "valid mut-aliasing flow")
 }
 
 // --------------------------------------------------------------------------- deterministic PRNG
@@ -2415,7 +2429,7 @@ fn generate_structured_safe_or_boundary_flow<'a>(
         }
     }
 
-    b.finish().expect("valid structured flow")
+    finish_fixture(b, "valid structured flow")
 }
 
 /// Archetype 1: adversarial pair-interaction multi-block flows pairing arbitrary projections
@@ -2572,7 +2586,7 @@ fn generate_adversarial_pair_flow<'a>(
         }
     }
 
-    b.finish().expect("valid adversarial pair flow")
+    finish_fixture(b, "valid adversarial pair flow")
 }
 
 /// Archetype 2: general free-form multi-block randomized flow mixing all statement kinds
@@ -2711,7 +2725,7 @@ fn generate_freeform_multiblock_flow<'a>(
     b.assign(ret_place, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
 
-    b.finish().expect("valid freeform flow")
+    finish_fixture(b, "valid freeform flow")
 }
 
 /// Runs the full deterministic soundness-hole hunter suite:
@@ -2755,10 +2769,12 @@ pub fn run_soundness_hunter_suite<'a>(
         let oracle_ub = explore_concrete_ub(flow, DEFAULT_MAX_STATES, alloc);
         match oracle_ub {
             Some(trace) if checker_accepted => {
-                summary.soundness_holes += 1;
+                summary.soundness_holes = summary.soundness_holes.saturating_add(1);
                 if summary.first_hole.is_none() {
                     let mut description = HoleDescription { text: guard(String::new()) };
-                    write!(description, "gallery[{name}]: {trace}").expect("format gallery witness");
+                    if let Err(error) = write!(description, "gallery[{name}]: {trace}") {
+                        panic!("format gallery witness: {error:?}");
+                    }
                     summary.first_hole_description = Some(description);
                     summary.first_hole = Some(trace);
                 }
@@ -2786,11 +2802,15 @@ pub fn run_soundness_hunter_suite<'a>(
         let oracle_ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
         match (checker_accepted, oracle_ub) {
             (true, Some(trace)) => {
-                summary.soundness_holes += 1;
+                summary.soundness_holes = summary.soundness_holes.saturating_add(1);
                 if summary.first_hole.is_none() {
                     let mut description = HoleDescription { text: guard(String::new()) };
-                    write!(description, "random[{idx}]: {trace}\n--- FLOW ---\n").expect("format random witness");
-                    flow.print(&mut description).expect("format witness flow");
+                    if let Err(error) = write!(description, "random[{idx}]: {trace}\n--- FLOW ---\n") {
+                        panic!("format random witness: {error:?}");
+                    }
+                    if let Err(error) = flow.print(&mut description) {
+                        panic!("format witness flow: {error:?}");
+                    }
                     summary.first_hole_description = Some(description);
                     summary.first_hole = Some(trace);
                 }
@@ -2865,15 +2885,17 @@ mod tests {
 
         // 1. Dave Plummer's nested-index UAF: ConstantIndex(0) move + Index/Index borrow -> cell 0.
         let dave = build_dave_plummer_nested_index_uaf(alloc);
-        let trace = explore_concrete_ub(&dave, DEFAULT_MAX_STATES, alloc)
-            .expect("concrete oracle must detect Dave Plummer nested-index UAF");
+        let trace = crate::must_some(
+            explore_concrete_ub(&dave, DEFAULT_MAX_STATES, alloc),
+            "concrete oracle must detect Dave Plummer nested-index UAF",
+        );
         assert_eq!(
             trace.kind,
             UbKind::UseAfterMoveOrUninit { stmt: Stmt(1), local: Local(1), cell: 0 },
             "expected concrete UseAfterMoveOrUninit at cell 0, got {}",
             trace,
         );
-        let rec = record::check(&dave, alloc).expect("record::check should complete");
+        let rec = crate::must_ok(record::check(&dave, alloc), "record::check should complete");
         assert!(
             rec.proof.is_none() && !rec.moves.is_empty(),
             "blaze_flow::record::check must reject Dave Plummer nested-index UAF",
@@ -2882,54 +2904,64 @@ mod tests {
 
         // 2. Subslice(0..1) move + Index borrow -> UseAfterMoveOrUninit at cell 0.
         let sub = build_subslice_move_then_index_borrow(alloc);
-        let sub_ub = explore_concrete_ub(&sub, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch Subslice(0..1) + Index UAF");
+        let sub_ub = crate::must_some(
+            explore_concrete_ub(&sub, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch Subslice(0..1) + Index UAF",
+        );
         assert!(matches!(
             sub_ub.kind,
             UbKind::UseAfterMoveOrUninit { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&sub, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&sub, alloc), "check").proof.is_none());
         assert!(check_flow_soundness_against_oracle(&sub, alloc).is_sound());
 
         // 3. ConstantIndex(from_end: true) move + Index borrow -> UseAfterMoveOrUninit.
         let from_end = build_from_end_move_then_index_borrow(alloc);
-        let fe_ub = explore_concrete_ub(&from_end, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch from_end + Index UAF");
+        let fe_ub = crate::must_some(
+            explore_concrete_ub(&from_end, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch from_end + Index UAF",
+        );
         assert!(matches!(
             fe_ub.kind,
             UbKind::UseAfterMoveOrUninit { local: Local(1), .. }
         ));
-        assert!(record::check(&from_end, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&from_end, alloc), "check").proof.is_none());
         assert!(check_flow_soundness_against_oracle(&from_end, alloc).is_sound());
 
         // 4. Write to arr[0] while &mut arr[0] or &arr[i] is live -> WriteWhileBorrowed.
         let w_mut = build_write_while_mut_borrowed(alloc);
-        let wm_ub = explore_concrete_ub(&w_mut, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch write while &mut arr[0] live");
+        let wm_ub = crate::must_some(
+            explore_concrete_ub(&w_mut, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch write while &mut arr[0] live",
+        );
         assert!(matches!(
             wm_ub.kind,
             UbKind::WriteWhileBorrowed { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&w_mut, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&w_mut, alloc), "check").proof.is_none());
 
         let w_idx = build_write_while_index_borrowed(alloc);
-        let wi_ub = explore_concrete_ub(&w_idx, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch write while &arr[i] live");
+        let wi_ub = crate::must_some(
+            explore_concrete_ub(&w_idx, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch write while &arr[i] live",
+        );
         assert!(matches!(
             wi_ub.kind,
             UbKind::WriteWhileBorrowed { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&w_idx, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&w_idx, alloc), "check").proof.is_none());
 
         // 5. Simultaneous &mut arr[0] and &arr[i] -> MutAliasing.
         let alias = build_simultaneous_mut_and_index_borrow(alloc);
-        let al_ub = explore_concrete_ub(&alias, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch simultaneous &mut arr[0] and &arr[i]");
+        let al_ub = crate::must_some(
+            explore_concrete_ub(&alias, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch simultaneous &mut arr[0] and &arr[i]",
+        );
         assert!(matches!(
             al_ub.kind,
             UbKind::MutAliasing { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&alias, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&alias, alloc), "check").proof.is_none());
         assert!(check_flow_soundness_against_oracle(&alias, alloc).is_sound());
     }
 
@@ -2983,17 +3015,19 @@ mod tests {
         b.aggregate(p_tmp, &[Operand::Move(p_arg), Operand::Move(p_arg)], span);
         b.assign(p_ret, Operand::Const, span);
         b.ret(span);
-        let flow = b.finish().expect("valid double-move aggregate flow");
+        let flow = crate::must_ok(b.finish(), "valid double-move aggregate flow");
 
         // Real unplanted checker rejects it cleanly.
         assert!(check_flow_soundness_against_oracle(&flow, alloc).is_sound());
 
         // Planted buggy checker accepts `(move _1, move _1)`, while our concrete oracle catches
         // `UbKind::DoubleMove` — proving the soundness check detects real checker bugs.
-        let planted = record::check_planted(&flow, Plant::OperandsAtEntry, alloc).expect("planted");
+        let planted = crate::must_ok(record::check_planted(&flow, Plant::OperandsAtEntry, alloc), "planted");
         assert!(planted.proof.is_some(), "planted bug should wrongly accept double-move");
-        let trace = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must detect DoubleMove in aggregate operands");
+        let trace = crate::must_some(
+            explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc),
+            "oracle must detect DoubleMove in aggregate operands",
+        );
         assert!(matches!(
             trace.kind,
             UbKind::DoubleMove { stmt: Stmt(0), local: Local(1), cell: 0 }

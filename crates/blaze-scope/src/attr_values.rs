@@ -18,7 +18,7 @@
 //! - A builtin that asks for its input's calls first (`concat!`) has each one expanded the same
 //!   way, every result sealed by its call's key, and is entered again with the answers.
 //! - A result that is again one call (`prefix!()` gives `concat!(core_name_and_version!(),
-//!   "_")`) is expanded in turn, at most [`EAGER_DEPTH`] calls deep, so a macro that writes itself
+//!   "_")`) is expanded in turn, at most [`crate::resolve::EAGER_DEPTH`] calls deep, so a macro that writes itself
 //!   is refused by name, never followed.
 //! - The last form must be ONE string literal with no suffix: its value is the row's.
 //!
@@ -37,17 +37,19 @@ use blaze_expand::{
     Call, CallKind, CallSite, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
+use blaze_hash::HashSet;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::String;
 use blaze_own::{Alloc, Bump};
 use crate::guarded::{GuardedString, GuardedVec, guard};
-use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, DefKind, Edition, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder};
+use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, Edition, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder};
 
 use crate::asked::Question;
 use crate::crate_scope::Dep;
-use crate::names::{PathError, RootRead, ScopeRead, VariantHit, Why, World, Written, variant_in};
+use crate::names::{PathError, RootRead, ScopeRead, TraitEntry, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
-use crate::resolve::{Built, CrateNames, EAGER_DEPTH, definition_of};
+use crate::resolve::{Built, CrateNames, definition_of, eager_limit};
 use crate::task::{Loc, to_fn_macro_path_head};
 
 /// One attribute value written as a macro call, as the lowering found it.
@@ -59,6 +61,8 @@ pub struct ValueSite<'t> {
     pub attr: &'static str,
     /// The module the item is declared in.
     pub module: ItemKey,
+    /// Expansions already consumed by the fragment that wrote this attribute.
+    pub depth: u32,
     /// The item's place: its fragment's owner (a module's key, or the key of the call whose
     /// expansion wrote it) and the last ordered entry's place before it there, as a body's
     /// place is kept (`BodySrc::place`); the names solve counts the module's textual sequence
@@ -74,13 +78,28 @@ pub struct ValueSite<'t> {
     pub tokens: CallTokens<'t>,
 }
 
-/// Whether an attribute value as written (`expr` after the `=`) is a macro call: a `!` before
-/// any `"` (`"a!b"` is a string, `concat!("a")` a call). The lowering's rule
-/// (`crate::task::attr_string`), said once here for the readers of [`ValueRow`]s.
+/// Recognize a macro path, bang and opening delimiter. Lowering and readers of
+/// [`ValueRow`]s must agree even when a comment contains quotes or bangs.
+/// [`one_call`] checks the complete invocation once the tokens are available.
 pub fn is_call(expr: &str) -> bool {
-    match (expr.find('!'), expr.find('"')) {
-        (Some(bang), quote) => quote.is_none_or(|q| bang < q),
-        (None, _) => false,
+    use crate::task::skip_attr_trivia;
+    let expr = skip_attr_trivia(expr);
+    let mut rest = expr.strip_prefix("::").unwrap_or(expr);
+    loop {
+        let start = skip_attr_trivia(rest);
+        let dollar = start.strip_prefix('$');
+        let segment = dollar.map_or(start, skip_attr_trivia);
+        let end = segment.find(|c: char| c.is_whitespace() || matches!(c, '/' | ':' | '!')).unwrap_or(segment.len());
+        let (word, tail) = segment.split_at(end);
+        if (dollar.is_some() && word != "crate") || blaze_expand::meta_list_ident(word).is_none() {
+            return false;
+        }
+        let tail = skip_attr_trivia(tail);
+        if let Some(next) = tail.strip_prefix("::") {
+            rest = next;
+        } else {
+            return tail.strip_prefix('!').map_or(false, |after| skip_attr_trivia(after).starts_with(['(', '[', '{']));
+        }
     }
 }
 
@@ -111,7 +130,7 @@ pub enum ValueWhy<'a> {
     NotACall { mac: &'a str },
     /// A builtin re-entered with its answers asked again.
     AskedAgain { mac: &'a str },
-    /// The value is still a call [`EAGER_DEPTH`] calls deep.
+    /// The value is still a call at the crate or eager expansion limit.
     TooDeep { mac: &'a str },
     /// A call's input did not copy out of the stream it is written in.
     Stream { mac: &'a str, error: StreamError },
@@ -119,8 +138,8 @@ pub enum ValueWhy<'a> {
     NotAString,
     /// The string literal has a suffix (the Reference forbids it).
     Suffixed,
-    /// The literal's escapes did not read.
-    Escape,
+    /// The final token looked like a string but failed literal decoding.
+    Literal(blaze_expand::AttrLiteralError<'a>),
 }
 
 impl fmt::Display for ValueWhy<'_> {
@@ -139,11 +158,11 @@ impl fmt::Display for ValueWhy<'_> {
             ValueWhy::Failed { mac, failed } => write!(f, "`{mac}!` failed: {failed}"),
             ValueWhy::NotACall { mac } => write!(f, "`{mac}!` asked for a definition in its input to be expanded"),
             ValueWhy::AskedAgain { mac } => write!(f, "`{mac}!` asked for its input's calls again after their answers"),
-            ValueWhy::TooDeep { mac } => write!(f, "`{mac}!` is still a macro call {EAGER_DEPTH} calls deep"),
+            ValueWhy::TooDeep { mac } => write!(f, "`{mac}!` reached the attribute expansion recursion limit"),
             ValueWhy::Stream { mac, error } => write!(f, "the input of `{mac}!` did not copy: {error}"),
             ValueWhy::NotAString => f.write_str("the value expanded to no single string literal"),
             ValueWhy::Suffixed => f.write_str("the value's string literal has a suffix"),
-            ValueWhy::Escape => f.write_str("the value's string literal has an escape that does not read"),
+            ValueWhy::Literal(error) => write!(f, "the value's string literal did not decode: {error}"),
         }
     }
 }
@@ -170,7 +189,7 @@ impl fmt::Display for ValueRefused<'_> {
 
 /// What a value read: a macro's source (its digest, `crate::asked::macro_digest`), or a fact of
 /// the host (an `env!` variable, as blaze-expand records it).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ValueRead<'a> {
     Macro { def: ItemKey, digest: ContentId },
     Host { kind: ReadKind, subject: &'a str, answer: ReadAnswer },
@@ -264,7 +283,8 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
 
 /// One site's row.
 fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: &[((ItemKey, u32), u32)], cx: &C, site: ValueSite<'a>, alloc: Bump<'a>) -> ValueRow<'a> {
-    let Some(cut) = cuts.binary_search_by_key(&site.place, |c| c.0).ok().map(|i| cuts[i].1) else {
+    let cut = cuts.binary_search_by_key(&site.place, |c| c.0).ok().map(|i| cuts[i].1);
+    let Some(cut) = cut.filter(|&len| own.done.get(&site.module).map_or(false, |m| idx(len) <= m.scope.0.textual.len())) else {
         let why = ValueRefused { item: site.item, attr: site.attr, why: ValueWhy::NoCut, form: site.value };
         return ValueRow { item: site.item, attr: site.attr, value: Err(why), reads: &[] };
     };
@@ -273,9 +293,11 @@ fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: 
         bump: alloc,
         cx,
         edition: own.edition,
+        limit: eager_limit(own.root_attrs.recursion_limit, site.depth),
         item: site.item,
         attr: site.attr,
         reads: GuardedVec::new_in(alloc.alloc()),
+        seen: HashSet::new_in(alloc.alloc()),
         form: site.value,
     };
     let value = driver.value(site);
@@ -351,7 +373,7 @@ impl<'a> ValueWorld<'_, '_, 'a> {
             recursion_limit: u32::from(crate::RECURSION_LIMIT),
             prelude: None,
         };
-        ValueRoot::Dep { head, built: self.built, alloc: self.alloc }
+        ValueRoot::Dep { head }
     }
 }
 
@@ -369,22 +391,19 @@ enum ValueScope<'w, 'a> {
 #[derive(Clone, Copy)]
 enum ValueRoot<'w, 'a> {
     Own(&'w CrateRootBuilder<&'a str>),
-    Dep { head: CrateRootHead, built: &'w Built<'w, 'a>, alloc: Alloc<'w> },
+    Dep { head: CrateRootHead },
 }
 
 /// `name` in `ns` of a dependency's `module`, its answer noted.
-pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Option<Binding> {
+pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Result<Option<Binding>, Why> {
     let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
     let tracked = built.lookup_tracked_in(module, ns, name, &mut scratch);
-    match tracked {
-        crate::resolve::DepLookup::Direct(b) => built.ask(|| Question::direct_name(module, ns, name, b)),
-        crate::resolve::DepLookup::Walked(found) => built.ask(|| Question::lookup(module, ns, name, found, alloc)),
-    }
-    tracked.binding()
+    built.ask(|| tracked.question(module, ns, name));
+    tracked.binding().map_err(|error| error.why(module))
 }
 
 impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
-    fn get(self, ns: Namespace, name: &'a str) -> Option<Binding> {
+    fn get(self, ns: Namespace, name: &'a str) -> Result<Option<Binding>, Why> {
         match self {
             ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::get(scope, ns, name),
             ValueScope::Dep { built, module, alloc } => dep_lookup(built, module, ns, name, alloc),
@@ -411,12 +430,23 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
             // The site's own module: the definitions before the item (the Reference, "Macros
             // By Example", "Textual scope": a `macro_rules!` is in scope after it is defined).
             (ValueScope::Own { scope, cut: Some(cut) }, None) => {
-                let end = (cut as usize).min(scope.textual.len());
-                scope.textual[..end].iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
+                scope.textual_prefix(cut, name).flatten()
             }
             (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
             // A walk never enters a dependency's textual scope.
             (ValueScope::Dep { .. }, _) => None,
+        }
+    }
+
+    fn textual_prefix(self, len: u32, name: &'a str) -> Option<Option<(ItemKey, MacroShapes)>> {
+        match self {
+            ValueScope::Own { scope, cut } => {
+                if cut.map_or(false, |limit| len > limit) {
+                    return None;
+                }
+                scope.textual_prefix(len, name)
+            }
+            ValueScope::Dep { .. } => None,
         }
     }
 
@@ -427,7 +457,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
         }
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         if let ValueScope::Own { scope, .. } = self {
             <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
         }
@@ -438,7 +468,7 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
     fn head(self) -> CrateRootHead {
         match self {
             ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::head(root),
-            ValueRoot::Dep { head, .. } => head,
+            ValueRoot::Dep { head } => head,
         }
     }
 
@@ -463,17 +493,12 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
         }
     }
 
-    /// A dependency's `#[macro_export]` macro: bound in its root module's macro namespace.
+    /// Only the local root has a separate index. Dependency exports are ordinary
+    /// root bindings, read once by the fallible `in_source` step immediately after this.
     fn macro_export(self, name: &'a str) -> Option<(ItemKey, MacroShapes)> {
         match self {
             ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_export(root, name),
-            ValueRoot::Dep { head, built, alloc } => {
-                let found = dep_lookup(built, head.root_module, Namespace::Macros, name, alloc)?;
-                match found.def.kind {
-                    DefKind::Macro(shapes) if shapes.in_macro_use_prelude() => Some((found.def.key, shapes)),
-                    _ => None,
-                }
-            }
+            ValueRoot::Dep { .. } => None,
         }
     }
 }
@@ -531,7 +556,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
         for ns in [Namespace::Types, Namespace::Values] {
             self.built.ask(|| {
                 let found = self.built.lookup(owner, ns, name, self.alloc);
-                Question::lookup(owner, ns, name, found, self.alloc)
+                Question::lookup(owner, ns, name, found)
             });
         }
         Some(self.built.of(owner)?.enum_of(owner)?.find(name))
@@ -539,7 +564,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.own.chains.get(&module) else { return false };
-        chain.iter().any(|m| self.own.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.own.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
@@ -566,9 +591,11 @@ struct Driver<'q, 'r, 'a, C> {
     cx: &'q C,
     /// The crate's edition: the site's tokens' and its calls'.
     edition: Edition,
+    limit: usize,
     item: ItemKey,
     attr: &'static str,
     reads: GuardedVec<'a, ValueRead<'a>>,
+    seen: HashSet<ValueRead<'a>, Alloc<'a>>,
     /// The last form reached, rendered.
     form: &'a str,
 }
@@ -604,7 +631,7 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
         match (stream.dollar_crate_len(i), tokens.get(i).map(|t| t.kind)) {
             (Some(n), _) => i += n,
             (None, Some(TokenKind::Ident { .. })) => i += 1,
-            _ => return None,
+            (None, Some(TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_)) | None) => return None,
         }
         if is_colons(stream, i) {
             i += 2;
@@ -617,9 +644,8 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
         return None;
     }
     let open = i + 1;
-    match tokens.get(open).map(|t| t.kind) {
-        Some(TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)) => {}
-        _ => return None,
+    if !crate::nested_input::visible_open(stream, open) {
+        return None;
     }
     let close = stream.close_of(open)?;
     (close + 1 == hi).then_some(CallAt { path, open, close })
@@ -654,7 +680,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
     }
 
     /// `stream` expanded while it is one call: the call's expansion, and its expansion's, at
-    /// most [`EAGER_DEPTH`] deep counted from `depth`.
+    /// most [`crate::resolve::EAGER_DEPTH`] deep counted from `depth`.
     fn reduce(&mut self, mut stream: TokenStream<'a>, mut depth: usize) -> Result<TokenStream<'a>, ValueRefused<'a>> {
         while let Some(at) = one_call(&stream) {
             stream = self.expand_one(&stream, at, depth)?;
@@ -679,13 +705,20 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             } => {
                 let mut text = guard(String::new(), self.alloc());
                 with alloc = self.alloc() { write_token(stream, &token, &mut text.0); }
-                attr_literal(text.0.as_str(), self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
+                attr_literal(text.0.as_str(), self.edition, self.bump).map_err(|error| self.refused(ValueWhy::Literal(error)))
             }
             TokenKind::Literal {
                 kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
                 ..
             } => Err(self.refused(ValueWhy::Suffixed)),
-            _ => Err(self.refused(ValueWhy::NotAString)),
+            TokenKind::Literal {
+                kind: LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::ByteStr
+                    | LitKind::ByteStrRaw(_) | LitKind::CStr | LitKind::CStrRaw(_) | LitKind::Err,
+                ..
+            }
+            | TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
+                Err(self.refused(ValueWhy::NotAString))
+            }
         }
     }
 
@@ -743,12 +776,12 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             self.reached(cur_stream);
             let (segments, abs, first) = self.segments(cur_stream, cur_at);
             let mac: &'a str = segments.last().copied().unwrap_or("");
-            if cur_depth >= EAGER_DEPTH {
+            if cur_depth >= self.limit {
                 return Err(self.refused(ValueWhy::TooDeep { mac }));
             }
             let own = self.world.own;
             let (kind, skip) = to_fn_macro_path_head(abs, &segments, first, own.key);
-            let written = Written { kind, segments: &segments[skip..] };
+            let written = Written { kind, segments: segments.get(skip..).ok_or_else(|| self.refused(ValueWhy::NotACall { mac }))? };
             let module = self.world.module;
             let resolved = crate::names::path(&self.world, module, Namespace::Macros, written, alloc).map_err(|why| self.refused(ValueWhy::NotFound { mac, why }))?;
             let Some(def) = resolved.whole(written.segments.len()) else {
@@ -774,7 +807,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 Ok(definition) => definition,
                 Err(note) => {
                     let mut text = GuardedString::new_in(alloc);
-                    write!(text, "{note:?}").expect("writing to a string");
+                    write!(text, "{note:?}").map_err(|fmt::Error| self.refused(ValueWhy::Definition { mac, note: "definition diagnostic formatting failed" }))?;
                     let note: &'a str = self.bump.alloc_str(&text);
                     return Err(self.refused(ValueWhy::Definition { mac, note }));
                 }
@@ -790,16 +823,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                     // Each call in the input, expanded at the site in written order (and its
                     // result while it is one call), then the builtin entered again with them.
                     if let Some(first_inner) = nested.first() {
-                        if first_inner.kind != NestedKind::FnLike {
-                            return Err(self.refused(ValueWhy::NotACall { mac }));
-                        }
-                        let (start, end) = (first_inner.path.start as usize, first_inner.args.end as usize);
-                        let one = args.copy_in(start..end, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
-                        let next_at = CallAt {
-                            path: (0, first_inner.path.end as usize - start),
-                            open: first_inner.args.start as usize - start,
-                            close: end - 1 - start,
-                        };
+                        let (one, next_at) = self.nested_call(&args, first_inner, mac)?;
                         let answers = GuardedVec::with_capacity_in(nested.len(), alloc);
                         stack.push(Frame {
                             mac,
@@ -847,22 +871,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 top.answers.push(tokens);
                 top.next_idx += 1;
                 if let Some(inner) = top.nested.get(top.next_idx) {
-                    if inner.kind != NestedKind::FnLike {
-                        let mac = top.mac;
-                        return Err(self.refused(ValueWhy::NotACall { mac }));
-                    }
-                    let start = usize::try_from(inner.path.start).unwrap_or(0);
-                    let end = usize::try_from(inner.args.end).unwrap_or(0);
-                    let path_end = usize::try_from(inner.path.end).unwrap_or(0);
-                    let args_start = usize::try_from(inner.args.start).unwrap_or(0);
-                    let mac = top.mac;
-                    let one = top.args.copy_in(start..end, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
+                    let (one, next_at) = self.nested_call(&top.args, inner, top.mac)?;
                     cur_owned = Some(one);
-                    cur_at = CallAt {
-                        path: (0, path_end - start),
-                        open: args_start - start,
-                        close: end - 1 - start,
-                    };
+                    cur_at = next_at;
                     cur_depth = top.depth + 1;
                     top.reduce_depth = top.depth + 2;
                     break;
@@ -886,9 +897,28 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
         }
     }
 
+    /// Check the enclosing token range before copying by index or rebasing the nested call.
+    fn nested_call(
+        &self, args: &TokenStream<'a>, inner: &blaze_expand::NestedCall, mac: &'a str,
+    ) -> Result<(TokenStream<'a>, CallAt), ValueRefused<'a>> {
+        if inner.kind != NestedKind::FnLike {
+            return Err(self.refused(ValueWhy::NotACall { mac }));
+        }
+        let path = inner.path.to_usize();
+        let group = inner.args.to_usize();
+        if path.start >= path.end || path.end > group.start || group.end > args.len()
+            || group.end.saturating_sub(group.start) < 2 {
+            return Err(self.refused(ValueWhy::Nested(NestedInputError::TooLarge)));
+        }
+        let one = args.copy_in(path.start..group.end, self.alloc())
+            .map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
+        let at = CallAt { path: (0, path.end - path.start), open: group.start - path.start, close: group.end - 1 - path.start };
+        Ok((one, at))
+    }
+
     /// `read` noted once, in the order first read.
     fn read(&mut self, read: ValueRead<'a>) {
-        if !self.reads.contains(&read) {
+        if self.seen.insert(read) {
             self.reads.push(read);
         }
     }
@@ -907,6 +937,23 @@ mod tests {
 
     const ROOT: &str = "/ring/src/lib.rs";
 
+    #[test]
+    fn lowering_and_symbol_readers_agree_on_calls() {
+        for (expr, call) in [
+            (r#"/* ! */ "plain""#, false),
+            (r##"r#"a!b"#"##, false),
+            (r#"/* " */ ::m::r#name /* " */ ! { "symbol" }"#, true),
+            ("$ crate :: prefix ! // comment\n []", true),
+            ("!false", false),
+        ] {
+            assert_eq!(is_call(expr), call, "{expr}");
+            let attr = std::format!("/* lead */ link_name /* = */ = {expr}");
+            assert_eq!(crate::task::attr_string(&attr).1.is_some(), call, "{expr}");
+        }
+        assert_eq!(crate::task::attr_string(r#"path = /* ! */ "a.rs""#).0, Some("a.rs"));
+        assert_eq!(crate::task::attr_string(r#"path = f("a.rs")"#), (None, None));
+    }
+
     /// One crate, `ring`, its root `text`, its package at `version`.
     struct OneCrate {
         text: &'static str,
@@ -923,9 +970,11 @@ mod tests {
         }
     }
 
-    /// `text` solved as crate `ring` of package version `version`.
-    fn solved(text: &'static str, version: &'static str) -> &'static CrateNames<'static> {
+    /// Solve the source fragments in order as crate `ring` of package version `version`.
+    fn solved(parts: &[&str], version: &'static str) -> &'static CrateNames<'static> {
         let bump = crate::tests::SyncFrame::leaked();
+        let arena = blaze_own::Arena::of(bump);
+        let source = arena.put_str(&parts.concat());
         let alloc: Alloc<'static> = bump.alloc();
         let facts = EnvFacts {
             crate_name: "ring",
@@ -940,7 +989,7 @@ mod tests {
             bin_exes: crate::crate_env::BinNames::NONE,
             meta: None,
         };
-        let sources = OneCrate { text, env: CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
+        let sources = OneCrate { text: source, env: CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
         let input = CrateInput {
             name: "ring",
             key: CrateItemKey(ContentId::of("blaze-scope attr_values test crate", b"ring")),
@@ -968,17 +1017,14 @@ mod tests {
         *row(&c.values, key_named(c, name), "link_name").unwrap_or_else(|| panic!("no `link_name` row of `{name}`: {:?}", c.values.as_slice()))
     }
 
-    macro_rules! builtins {
-        () => { "#![no_core]\n\
+    const BUILTINS: &str = "#![no_core]\n\
         #[rustc_builtin_macro]\nmacro_rules! concat { () => {} }\n\
         #[rustc_builtin_macro]\nmacro_rules! stringify { () => {} }\n\
-        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n" };
-    }
+        #[rustc_builtin_macro]\nmacro_rules! env { () => {} }\n";
 
     /// ring 0.17.14 src/prefixed.rs, its four macros as written, and one `prefixed_extern!`
     /// call (src/limb.rs declares `LIMBS_are_zero` so).
-    macro_rules! ring_source {
-        () => { concat!(builtins!(), "\
+    const RING: &str = "\
         macro_rules! core_name_and_version {\n\
             () => {\n\
                 concat!(\n\
@@ -1033,10 +1079,7 @@ mod tests {
         }\n\
         prefixed_extern! {\n\
             fn LIMBS_are_zero(num_limbs: usize) -> usize;\n\
-        }\n") };
-    }
-
-    const RING: &str = ring_source!();
+        }\n";
 
     /// The variable `name`'s read among `reads`.
     fn env_read<'a>(reads: &[ValueRead<'a>], name: &str) -> Option<ValueRead<'a>> {
@@ -1054,7 +1097,7 @@ mod tests {
     /// Without the piece: the link table's `NotAString(NeedsContext { mac: "prefix" })`.
     #[test]
     fn ring_s_prefixed_link_name_is_its_symbol() {
-        let ring = solved(RING, "0.17.14");
+        let ring = solved(&[BUILTINS, RING], "0.17.14");
         let row = link_name(ring, "LIMBS_are_zero");
         assert_eq!(row.value, Ok("ring_core_0_17_14__LIMBS_are_zero"), "ring's symbol: {:?}", row.value.map_err(|e| std::format!("{e}")));
         assert_eq!(ring.values.len(), 1, "one value site in the crate: {:?}", ring.values.as_slice());
@@ -1064,7 +1107,7 @@ mod tests {
         assert!(row.reads.iter().any(|r| matches!(r, ValueRead::Macro { def, .. } if *def == key_named_macro(ring, "prefix"))), "the value read `prefix!`'s source: {:?}", row.reads);
 
         // CONTROL (d): the major version moved.
-        let one = solved(RING, "1.17.14");
+        let one = solved(&[BUILTINS, RING], "1.17.14");
         let moved = link_name(one, "LIMBS_are_zero");
         assert_eq!(moved.value, Ok("ring_core_1_17_14__LIMBS_are_zero"));
         assert_ne!(env_read(row.reads, "CARGO_PKG_VERSION_MAJOR"), env_read(moved.reads, "CARGO_PKG_VERSION_MAJOR"), "the major's read moved with it");
@@ -1085,20 +1128,9 @@ mod tests {
     /// Prints `attr_values: below the item: #[link_name = ..] on item ..: cannot find macro `prefix` in this scope ..`.
     #[test]
     fn a_macro_written_after_the_item_is_not_in_its_scope() {
-        fn text(above: bool) -> &'static str {
-            macro_rules! definition {
-                () => { "macro_rules! prefix { () => { \"p_\" } }\n" };
-            }
-            macro_rules! item {
-                () => { "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n" };
-            }
-            if above {
-                concat!(builtins!(), definition!(), item!())
-            } else {
-                concat!(builtins!(), item!(), definition!())
-            }
-        }
-        let below = solved(text(false), "0.17.14");
+        const DEFINITION: &str = "macro_rules! prefix { () => { \"p_\" } }\n";
+        const ITEM: &str = "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\n";
+        let below = solved(&[BUILTINS, ITEM, DEFINITION], "0.17.14");
         let row = link_name(below, "x");
         let refused = row.value.expect_err("a macro defined after the item is not in its textual scope");
         assert!(matches!(refused.why, ValueWhy::NotFound { mac: "prefix", why: PathError { why: Why::NotFound, .. } }), "{refused}");
@@ -1106,7 +1138,7 @@ mod tests {
         let shown = std::format!("{refused}");
         assert!(shown.contains("cannot find macro `prefix`") && shown.contains("link_name"), "{shown}");
 
-        let above = solved(text(true), "0.17.14");
+        let above = solved(&[BUILTINS, DEFINITION, ITEM], "0.17.14");
         assert_eq!(link_name(above, "x").value, Ok("p_x"), "twin: written above, it is in scope");
         std::println!("attr_values: below the item: {shown}");
     }
@@ -1126,7 +1158,7 @@ mod tests {
                 #[link_name = stringify!(b_sym)] fn b();\n\
                 #[link_name = five!()] fn c();\n\
             }\n";
-        let c = solved(text, "0.17.14");
+        let c = solved(&[text], "0.17.14");
         assert_eq!(link_name(c, "a").value, Ok(""));
         assert_eq!(link_name(c, "b").value, Ok("b_sym"));
         let number = link_name(c, "c").value.expect_err("a number is no string");
@@ -1137,7 +1169,7 @@ mod tests {
     /// (e) A crate with no value written as a call: no site is walked, no row is made.
     #[test]
     fn a_crate_with_no_call_value_has_no_rows() {
-        let c = solved("#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n", "0.17.14");
+        let c = solved(&["#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n"], "0.17.14");
         assert!(c.tables.values.is_empty(), "no site: {:?}", c.tables.values.as_slice());
         assert!(c.values.is_empty(), "no row: {:?}", c.values.as_slice());
     }
@@ -1170,27 +1202,27 @@ mod tests {
     #[cfg(feature = "records")]
     #[test]
     fn a_value_row_reads_back_from_the_items_record() {
-        let ring = solved(RING, "0.17.14");
+        let ring = solved(&[BUILTINS, RING], "0.17.14");
         let key = key_named(ring, "LIMBS_are_zero");
         let (_, record) = items_record_of(ring);
-        let solved_value = link_name(ring, "LIMBS_are_zero").value.ok();
-        assert_eq!(solved_value, Some("ring_core_0_17_14__LIMBS_are_zero"));
-        assert_eq!(record.attr_value(key, "link_name").ok(), Some(solved_value.map(Ok)), "the record's answer is the solve's");
-        assert_eq!(record.attr_value(key, "export_name").ok(), Some(None), "no row of another attribute");
-        assert_eq!(record.attr_value(key, "no_mangle").ok(), Some(None), "no table of an attribute that takes no call");
-        assert_eq!(record.attr_value(ItemKey(ContentId([7; 32])), "link_name").ok(), Some(None), "no row of another item");
+        let solved_value = link_name(ring, "LIMBS_are_zero").value.expect("ring's link name");
+        assert_eq!(solved_value, "ring_core_0_17_14__LIMBS_are_zero");
+        assert_eq!(record.attr_value(key, "link_name").expect("read link_name"), Some(Ok(solved_value)), "the record's answer is the solve's");
+        assert_eq!(record.attr_value(key, "export_name").expect("read export_name"), None, "no row of another attribute");
+        assert_eq!(record.attr_value(key, "no_mangle").expect("read no_mangle"), None, "no table of an attribute that takes no call");
+        assert_eq!(record.attr_value(ItemKey(ContentId([7; 32])), "link_name").expect("read unrelated item"), None, "no row of another item");
 
         // A refused row reads back as the solve's words.
-        let text = concat!(
-            builtins!(),
+        let text = [
+            BUILTINS,
             "extern \"C\" {\n    #[link_name = concat!(prefix!(), \"x\")]\n    fn x();\n}\nmacro_rules! prefix { () => { \"p_\" } }\n",
-        );
-        let below = solved(text, "0.17.14");
+        ];
+        let below = solved(&text, "0.17.14");
         let refused = link_name(below, "x").value.expect_err("a macro written after the item is not in its scope");
         let words = std::format!("{refused}");
         let (_, record) = items_record_of(below);
-        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").ok(), Some(Some(Err(RowRefusal::Recorded(words.as_str())))), "the refusal's words");
-        std::println!("attr_values: the record reads back {} and a refusal's words", solved_value.unwrap_or(""));
+        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").expect("read refusal"), Some(Err(RowRefusal::Recorded(words.as_str()))), "the refusal's words");
+        std::println!("attr_values: the record reads back {solved_value} and a refusal's words");
     }
 
     /// (h) The `Item` cell of an item holds its value rows (names_cells.rs `item_digest`, rule
@@ -1210,7 +1242,7 @@ mod tests {
             let table = crate::names_cells::crate_table(c, &names, &items, &[], bump).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
             crate::names_cells::seen_in(&table, crate::names_cells::NameCell::Item { key }.key()).unwrap_or_else(|e| panic!("the `Item` cell: {e:?}"))
         }
-        let text: &'static str = concat!(ring_source!(), "pub fn plain() {}\n");
+        let text = &[BUILTINS, RING, "pub fn plain() {}\n"];
         let (zero, one) = (solved(text, "0.17.14"), solved(text, "1.17.14"));
         let (f, f_one) = (key_named(zero, "LIMBS_are_zero"), key_named(one, "LIMBS_are_zero"));
         let (p, p_one) = (key_named(zero, "plain"), key_named(one, "plain"));
@@ -1230,22 +1262,22 @@ mod tests {
     #[cfg(feature = "records")]
     #[test]
     fn a_crate_with_no_rows_writes_no_section() {
-        let c = solved("#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n", "0.17.14");
+        let c = solved(&["#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n"], "0.17.14");
         assert!(c.values.is_empty());
         let (bytes, record) = items_record_of(c);
         use crate::items_record::values::{F_VALUES_AT, F_VALUES_COUNT};
         assert_eq!((header_field(bytes, F_VALUES_COUNT), header_field(bytes, F_VALUES_AT)), (0, 0), "no section");
-        assert_eq!(record.attr_value(key_named(c, "g"), "link_name").ok(), Some(None), "no row");
+        assert_eq!(record.attr_value(key_named(c, "g"), "link_name").expect("read link_name"), None, "no row");
     }
 
-    /// (f) A macro that expands to a call of itself is refused at [`EAGER_DEPTH`] by name,
+    /// (f) A macro that expands to a call of itself is refused at [`crate::resolve::EAGER_DEPTH`] by name,
     /// never followed further (rule 18).
     #[test]
     fn a_self_expanding_value_is_refused_at_the_depth() {
         let text = "#![no_core]\n\
             macro_rules! again { () => { again!() } }\n\
             extern \"C\" { #[link_name = again!()] fn d(); }\n";
-        let c = solved(text, "0.17.14");
+        let c = solved(&[text], "0.17.14");
         let refused = link_name(c, "d").value.expect_err("a value that never ends is refused");
         assert_eq!(refused.why, ValueWhy::TooDeep { mac: "again" });
         assert!(std::format!("{refused}").contains("`again!`"));

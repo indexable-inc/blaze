@@ -18,7 +18,7 @@ fn pane_prefab(kind: Option<PaneKind>) -> &'static str {
         Some(PaneKind::Run) => "hn.RunPane",
         Some(PaneKind::Archive) => "hn.ArchivePane",
         Some(PaneKind::Chat) => "hn.ChatPane",
-        Some(_) => "hn.TermPane",
+        Some(PaneKind::Term) => "hn.TermPane",
         None => "hn.LearnPane",
     }
 }
@@ -28,7 +28,18 @@ fn pane_prefab(kind: Option<PaneKind>) -> &'static str {
 /// off screen his clock stops (harness-native-render kips.rs).
 pub(super) fn show_kip(node: View<'_>, look: Option<(&str, Option<&str>)>, fade: f32) {
     let e = node.entity();
-    let Some((look, mood)) = look else {
+    let resolved = look.and_then(|(name, mood)| {
+        let Some(prefab) = view::prefab(e.world(), name) else {
+            eprintln!("harness-native: the scene has no {name} for Kip");
+            return None;
+        };
+        let Some(kip) = prefab.try_cloned::<&Kip>() else {
+            eprintln!("harness-native: {name} has no Kip");
+            return None;
+        };
+        Some((prefab, kip, mood))
+    });
+    let Some((p, mut k, mood)) = resolved else {
         if e.has(Kip::id()) {
             _ = e.remove(Kip::id());
         }
@@ -37,8 +48,6 @@ pub(super) fn show_kip(node: View<'_>, look: Option<(&str, Option<&str>)>, fade:
         }
         return;
     };
-    let p = view::prefab(e.world(), look).unwrap_or_else(|| panic!("the scene has no {look} (Kip's look in the chrome)"));
-    let mut k = p.try_cloned::<&Kip>().unwrap_or_else(|| panic!("{look} has no Kip"));
     if let Some(m) = mood {
         k.mood = m.into();
     }
@@ -48,7 +57,7 @@ pub(super) fn show_kip(node: View<'_>, look: Option<(&str, Option<&str>)>, fade:
     match p.try_cloned::<&KipStand>() {
         Some(s) if e.try_cloned::<&KipStand>() != Some(s) => _ = e.set(s),
         None if e.has(KipStand::id()) => _ = e.remove(KipStand::id()),
-        _ => {}
+        Some(_) | None => {}
     }
     let pose = harness_native_ui_motion_api::Pose { fade: fade.clamp(0.0, 1.0), ..Default::default() };
     if e.try_cloned::<&harness_native_ui_motion_api::Pose>().unwrap_or_default() != pose {
@@ -78,7 +87,7 @@ impl App {
         let mut out = Vec::new();
         self.world.entity_from_id(self.ids.main).each_child(|c| {
             if c.has(PaneNode::id()) {
-                out.push(*c.id());
+                out.push(c.id().0);
             }
         });
         out
@@ -113,7 +122,7 @@ impl App {
     /// The object terminal `t`'s pane shows.
     fn shown_by(&self, t: u64) -> Option<u64> {
         let pane = self.world.entity_from_id(t).parent()?;
-        model::shows(self.world.world_ref(), *pane.id()).map(|e| *e.id())
+        model::shows(self.world.world_ref(), pane.id().0).map(|e| e.id().0)
     }
 
     /// Keep the pane nodes in step with the model: at least one, the focused one showing the selection, each made from
@@ -133,10 +142,10 @@ impl App {
         model::show(w, focus, self.selected());
         for p in self.panes() {
             let pe = w.entity_from_id(p);
-            let shown = model::shows(w, p).map(|e| *e.id());
+            let shown = model::shows(w, p).map(|e| e.id().0);
             let want = pane_prefab(shown.map(|e| model::pane_kind(w.entity_from_id(e))));
             let Some(proto) = view::prefab(w, want) else { continue };
-            let pane = if pe.owns((flecs::IsA::ID, *proto.id())) {
+            let pane = if pe.owns((flecs::IsA::ID, proto.id().0)) {
                 p
             } else {
                 // Its object's Kind wants another prefab: a new node in its place, showing the same, keeping its focus.
@@ -146,14 +155,14 @@ impl App {
                 }
                 // Where its back affordance went comes along.
                 if let Some(b) = pe.target(crate::pane::Back::id(), 0) {
-                    n.add((crate::pane::Back::id(), *b.id()));
+                    n.add((crate::pane::Back::id(), b.id().0));
                 }
                 model::show(w, n.id(), shown);
                 let mut order = Vec::new();
-                main.entity().each_child(|c| order.push(*c.id()));
+                main.entity().each_child(|c| order.push(c.id().0));
                 order.retain(|&c| c != n.id());
-                if let Some(at) = order.iter().position(|&c| c == p) {
-                    order[at] = n.id();
+                if let Some(slot) = order.iter_mut().find(|c| **c == p) {
+                    *slot = n.id();
                 }
                 pe.destruct();
                 main.entity().set_child_order(&order);
@@ -184,7 +193,7 @@ impl App {
                 Some((_, PaneKind::Archive)) => self.fill_archive_pane(pane),
                 Some((e, PaneKind::Chat)) => self.fill_chat_pane(pane, e),
                 None => self.fill_learn_pane(pane),
-                _ => {}
+                Some((_, PaneKind::Term)) => {}
             }
         }
     }
@@ -196,7 +205,7 @@ impl App {
         let up = w
             .lookup(model::LOCAL)
             .target(model::Link::id(), 0)
-            .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
+            .is_some_and(|t| t.id().0 == w.component_id::<model::Up>().0);
         let v = View::of(w.entity_from_id(pane));
         if let Some(k) = v.part("kip") {
             show_kip(k, up.then_some(("hn.KipEmpty", None)), 0.0);
@@ -230,7 +239,7 @@ impl App {
         };
         match self.run_took(e) {
             Some(t) if s != "pending" && s != "skipped" => format!("{s} \u{00B7} {t}"),
-            _ => s,
+            Some(_) | None => s,
         }
     }
 
@@ -253,7 +262,7 @@ impl App {
         if let Some(r) = run {
             r.each_child(|c| {
                 if let Some(s) = c.try_cloned::<&model::StageNo>() {
-                    stages.push((s.k, *c.id()));
+                    stages.push((s.k, c.id().0));
                 }
             });
         }
@@ -315,7 +324,7 @@ impl App {
             }
         }
         self.world.entity_from_id(p).add(PaneFocus::id());
-        if let Some(e) = model::shows(self.world.world_ref(), p).map(|e| *e.id()) {
+        if let Some(e) = model::shows(self.world.world_ref(), p).map(|e| e.id().0) {
             self.select(Some(e));
         }
         self.poke();
@@ -363,7 +372,7 @@ impl App {
         let mut shown_runs: HashMap<u64, (u64, Option<u32>)> = HashMap::new();
         for p in self.panes() {
             let w = self.world.world_ref();
-            let Some(e) = model::shows(w, p).map(|e| *e.id()) else { continue };
+            let Some(e) = model::shows(w, p).map(|e| e.id().0) else { continue };
             let Some(t) = self.terminal_of(p) else { continue };
             let run = self.run_of(e);
             if let Some(r) = run {
@@ -390,10 +399,13 @@ impl App {
             if let Some((n, stage)) = run {
                 // A run (or stage): its output, read-only, from the start into a fresh parser the pane's size.
                 if !self.watching.contains_key(&e) {
+                    if let Err(err) = self.link.watch_run(n, stage) {
+                        eprintln!("harness-native: starting output reader for run {n}, stage {stage:?}: {err}");
+                        continue;
+                    }
                     self.watching.insert(e, (n, stage));
                     self.run_terms.borrow_mut().remove(&e);
                     o.set(model::Term { cols, rows, scroll: 0, seq: 0 });
-                    self.link.watch_run(n, stage);
                     continue;
                 }
                 if let Some(mut tm) =
@@ -413,7 +425,7 @@ impl App {
             // Attach when it is not: a running object again a second after its last try, an ended one once (its last screen).
             let last = self.tried.get(&sid).copied();
             let due =
-                if running { last.is_none_or(|t| self.time - t > 1.0) } else { last.is_none() };
+                if running { last.map_or(true, |t| self.time - t > 1.0) } else { last.is_none() };
             if !self.link.attached(sid) && due {
                 self.tried.insert(sid, self.time);
                 // A fresh parser for the snapshot the attach starts with.
@@ -433,12 +445,13 @@ impl App {
                 self.link.resize(sid, cols, rows);
             }
         }
-        let gone: Vec<(u64, (u64, Option<u32>))> = self
+        let mut gone: Vec<(u64, (u64, Option<u32>))> = self
             .watching
             .iter()
             .filter(|(e, _)| !shown_runs.contains_key(e))
             .map(|(&e, &r)| (e, r))
             .collect();
+        gone.sort_unstable();
         for (e, (n, stage)) in gone {
             self.watching.remove(&e);
             self.link.unwatch_run(n, stage);
@@ -465,15 +478,16 @@ impl App {
     fn scroll(&self, t: u64) -> usize {
         self.shown_by(t)
             .and_then(|e| self.world.entity_from_id(e).try_cloned::<&model::Term>())
-            .map_or(0, |tm| tm.scroll as usize)
+            .map_or(0, |tm| usize::try_from(tm.scroll).unwrap_or(usize::MAX))
     }
 
     fn set_scroll(&mut self, t: u64, s: usize) {
         if let Some(e) = self.shown_by(t) {
             let o = self.world.entity_from_id(e);
             if let Some(mut tm) = o.try_cloned::<&model::Term>() {
-                if tm.scroll as usize != s {
-                    tm.scroll = s as u32;
+                let scroll = u32::try_from(s).unwrap_or(u32::MAX);
+                if tm.scroll != scroll {
+                    tm.scroll = scroll;
                     o.set(tm);
                 }
             }
@@ -505,7 +519,8 @@ impl App {
         // The alternate screen has no history, so no scroller.
         let bar = Some(parser.scrollbar()).filter(|_| !parser.alternate_screen());
         let history = if self.stats_shown() { parser.history() } else { 0 };
-        let snap = term::snapshot(parser, &self.look.themes[usize::from(self.dark)]);
+        let [light, dark] = &self.look.themes;
+        let snap = term::snapshot(parser, if self.dark { dark } else { light });
         parser.set_scrollback(0);
         drop(map);
         let snap = match snap {
@@ -516,9 +531,10 @@ impl App {
             }
         };
         self.stats_history(t, history);
-        let moved = shown as i64 != st.shift;
+        let shift = i64::try_from(shown).unwrap_or(i64::MAX);
+        let moved = shift != st.shift;
         st.top = g.y;
-        st.shift = shown as i64;
+        st.shift = shift;
         (st.total, st.len) = bar.map_or((0, 0), |b| (b.total, b.len));
         st.row = self.feed_term_scroller(t, bar, moved, gripped);
         self.put(t, st);
@@ -532,13 +548,14 @@ impl App {
             .filter(|s| focus && !s.is_empty());
         let sel = self.get::<TermSelection>(t).get();
         let select = harness_native_render::select::Look::of(self.world.world_ref());
+        let [light, dark] = &self.look.themes;
         let paint = term::Paint {
             origin: (g.x, st.top),
             scale: sc,
             focused: focus && self.focused && self.palette.is_none(),
             sel,
             scroll: shown,
-            theme: &self.look.themes[usize::from(self.dark)],
+            theme: if self.dark { dark } else { light },
             time: self.time,
             marked: marked.as_deref(),
             select: &select,
@@ -572,7 +589,7 @@ impl App {
         }
         let Some(s) = te.try_cloned::<&ScrollState>().filter(|_| st.row > 0.0 && st.total > st.len) else { return true };
         let top = st.total - st.len;
-        let offset = ((s.y / st.row).round().max(0.0) as u64).min(top);
+        let offset = super::whole((s.y / st.row).round()).min(top);
         let back = usize::try_from(top - offset).unwrap_or(0);
         if back != self.scroll(t) {
             self.set_scroll(t, back);
@@ -590,8 +607,8 @@ impl App {
         let Some(l) = te.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return 0.0 };
         let (h, y, row) = match bar.filter(|b| b.len > 0 && b.total > b.len) {
             Some(b) => {
-                let row = l.h / b.len as f32;
-                (b.total as f32 * row, b.offset as f32 * row, row)
+                let row = l.h / super::scalar(super::wide(b.len));
+                (super::scalar(super::wide(b.total)) * row, super::scalar(super::wide(b.offset)) * row, row)
             }
             None => (l.h, 0.0, 0.0),
         };
@@ -633,24 +650,29 @@ impl App {
         self.pointer.y = y / z;
     }
 
-    /// The viewport cell of terminal `t` under the pointer (row, column), clamped to the grid when `clamp`, else only
-    /// within it.
-    fn pointer_cell(&self, t: u64, clamp: bool) -> Option<(i64, u16)> {
+    /// Keep fractional cells until the VT encoder knows the report format.
+    fn pointer_grid(&self, t: u64, clamp: bool) -> Option<(f32, f32)> {
         let g = self.get::<TermGrid>(t);
         let (x, y) = (self.pointer.x, self.pointer.y);
         if g.w <= 0.0 || (!clamp && !g.holds(x, y, 4.0)) {
             return None;
         }
-        let (cols, rows) = self.input_of(t).size;
         let top = self.get::<TermScroll>(t).top;
-        let col = ((x - g.x) / self.grid.cw).floor().clamp(0.0, f32::from(cols.max(1) - 1)) as u16;
-        let row = ((y - top) / self.grid.ch).floor().clamp(0.0, f32::from(rows.max(1) - 1)) as i64;
-        Some((row, col))
+        Some(((x - g.x) / self.grid.cw, (y - top) / self.grid.ch))
     }
 
-    /// The pointer's cell as a mouse report to `t` addresses it (viewport column and row).
-    fn report_cell(&self, t: u64) -> Option<(u16, u16)> {
-        self.pointer_cell(t, true).map(|(r, c)| (c, r as u16))
+    /// The viewport cell (row, column), clamped to the grid for selection drags.
+    fn pointer_cell(&self, t: u64, clamp: bool) -> Option<(i64, u16)> {
+        let (x, y) = self.pointer_grid(t, clamp)?;
+        let (cols, rows) = self.input_of(t).size;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let cell = |v: f32, n: u16| {
+            let end = n.saturating_sub(1);
+            u16::try_from(super::whole(v)).unwrap_or(end).min(end)
+        };
+        Some((i64::from(cell(y, rows)), cell(x, cols)))
     }
 
     /// Whether the pointer goes to `t`'s program: it turned a mouse mode on, and Shift is not held to select instead.
@@ -658,17 +680,13 @@ impl App {
         self.input_of(t).modes.mouse != MouseTracking::None && !m.shift && self.palette.is_none()
     }
 
-    fn report_mouse(&mut self, t: u64, b: Button, act: MouseAct, m: KeyMods) {
-        let Some((col, row)) = self.report_cell(t) else { return };
+    fn report_mouse(&mut self, t: u64, b: Button, act: MouseAct, m: KeyMods, count: usize) {
+        let Some(pos) = self.pointer_grid(t, true) else { return };
         let mut tm = self.get::<TermMouse>(t);
-        if act == MouseAct::Motion && tm.reported == Some((col, row)) {
-            return;
-        }
-        tm.reported = Some((col, row));
-        self.put(t, tm);
-        let bytes = term::mouse(b, act, col, row, m, &self.input_of(t).modes);
+        let bytes = term::mouse(b, act, pos, m, &self.input_of(t), &mut tm.reported);
         if !bytes.is_empty() {
-            self.send_to(t, &bytes);
+            self.put(t, tm);
+            self.send_repeated(t, &bytes, count);
         }
     }
 
@@ -727,7 +745,7 @@ impl App {
         }
         if let Some(t) = self.term_with(|a, t| a.get::<TermMouse>(t).report.is_some()) {
             if let Some(b) = self.get::<TermMouse>(t).button() {
-                self.report_mouse(t, b, MouseAct::Motion, m);
+                self.report_mouse(t, b, MouseAct::Motion, m, 1);
             }
         } else if let Some(t) = self.term_with(|a, t| a.get::<TermSelection>(t).selecting) {
             if let Some((vr, col)) = self.pointer_cell(t, true) {
@@ -744,12 +762,10 @@ impl App {
                     }),
                 );
             }
-        } else if let Some(t) = self.term_at()
-            && self.input_of(t).modes.mouse == MouseTracking::Any
-            && self.reporting(t, m)
-            && self.pointer_cell(t, false).is_some()
-        {
-            self.report_mouse(t, Button::None, MouseAct::Motion, m);
+        } else if let Some(t) = self.term_at() {
+            if self.input_of(t).modes.mouse == MouseTracking::Any && self.reporting(t, m) {
+                self.report_mouse(t, Button::None, MouseAct::Motion, m, 1);
+            }
         }
         self.poke();
     }
@@ -816,7 +832,7 @@ impl App {
         if self.reporting(t, m) {
             self.set_sel(t, None);
             self.put(t, TermMouse { report: Some(TermMouse::code(b)), reported: None });
-            self.report_mouse(t, b, MouseAct::Press, m);
+            self.report_mouse(t, b, MouseAct::Press, m, 1);
             return;
         }
         if b != Button::Left {
@@ -861,16 +877,16 @@ impl App {
         let code = TermMouse::code(b);
         if let Some(t) = self.term_with(|a, t| a.get::<TermMouse>(t).report == Some(code)) {
             self.put(t, TermMouse { report: None, ..self.get::<TermMouse>(t) });
-            self.report_mouse(t, b, MouseAct::Release, m);
-        } else if b == Button::Left
-            && let Some(t) = self.term_with(|a, t| a.get::<TermSelection>(t).selecting)
-        {
-            let mut ts = self.get::<TermSelection>(t);
-            ts.selecting = false;
-            if ts.unit == Unit::Cell && ts.sel.is_some_and(|(a, b)| a == b) {
-                ts.sel = None;
+            self.report_mouse(t, b, MouseAct::Release, m, 1);
+        } else if b == Button::Left {
+            if let Some(t) = self.term_with(|a, t| a.get::<TermSelection>(t).selecting) {
+                let mut ts = self.get::<TermSelection>(t);
+                ts.selecting = false;
+                if ts.unit == Unit::Cell && ts.sel.is_some_and(|(a, b)| a == b) {
+                    ts.sel = None;
+                }
+                self.put(t, ts);
             }
-            self.put(t, ts);
         }
         self.poke();
     }
@@ -886,30 +902,36 @@ impl App {
         let (crow, ccol) = (i64::from(input.cursor.0), i64::from(input.cursor.1));
         let cols = i64::from(input.size.0);
         let col = i64::from(col);
-        let mut out = Vec::new();
-        let mut step = |code: u16, n: i64, keys: &mut term::Keys| {
-            out.extend(keys.press(code, &modes).repeat(n.unsigned_abs() as usize))
-        };
+        self.set_sel(t, None);
         if modes.alt_screen {
+            // Each axis spans at most u16::MAX cells. Keep both moves in one frame.
+            let mut out = Vec::new();
+            let mut step = |code: u16, n: i64, keys: &mut term::Keys| {
+                let cells = u16::try_from(n.unsigned_abs()).unwrap_or(u16::MAX);
+                out.extend(keys.press(code, &modes).repeat(usize::from(cells)))
+            };
             step(if row > crow { term::DOWN } else { term::UP }, row - crow, &mut self.keys);
             step(if col > ccol { term::RIGHT } else { term::LEFT }, col - ccol, &mut self.keys);
+            self.send_to(t, &out);
         } else {
             let d = (row - crow) * cols + (col - ccol);
-            step(if d > 0 { term::RIGHT } else { term::LEFT }, d, &mut self.keys);
+            let key = self.keys.press(if d > 0 { term::RIGHT } else { term::LEFT }, &modes);
+            self.send_repeated(t, &key, usize::try_from(d.unsigned_abs()).unwrap_or(usize::MAX));
         }
-        self.set_sel(t, None);
-        self.send_to(t, &out);
     }
 
     /// Screen row `s` of `t` (negative: history) as the terminal holds it.
     fn row_at(&self, t: u64, s: i64) -> Option<harness_vt::Row<'static>> {
         self.with_parser(t, |p| {
-            p.set_scrollback(usize::try_from(-s).unwrap_or(0));
-            let n = p.scrollback() as i64;
+            p.set_scrollback(usize::try_from(s.saturating_neg()).unwrap_or(0));
+            let n = i64::try_from(p.scrollback()).unwrap_or(i64::MAX);
             let read = p.rows();
             p.set_scrollback(0);
             match read {
-                Ok((rows, _)) => usize::try_from(s + n).ok().and_then(|i| rows.into_iter().nth(i)),
+                Ok((rows, _)) => match usize::try_from(s.saturating_add(n)) {
+                    Ok(i) => rows.take(i),
+                    Err(_) => None,
+                },
                 Err(e) => {
                     eprintln!("harness-native: terminal {t}: row {s} could not be read: {}", blaze_text::Shown(&e));
                     None
@@ -926,9 +948,9 @@ impl App {
             Unit::Word => self
                 .row_at(t, at.0)
                 .map(|row| {
-                    let cells: Vec<&str> = row.cells.iter().map(|c| c.text.as_str()).collect();
+                    let cells: Vec<&str> = row.cells().iter().map(|c| c.text.as_str()).collect();
                     let (a, b) = term::word_span(&cells, usize::from(at.1));
-                    ((at.0, a as u16), (at.0, b as u16))
+                    ((at.0, u16::try_from(a).unwrap_or(u16::MAX)), (at.0, u16::try_from(b).unwrap_or(u16::MAX)))
                 })
                 .unwrap_or((at, at)),
             Unit::Line => {
@@ -964,7 +986,7 @@ impl App {
         if rows == 0 {
             return;
         }
-        let all = ((-(input.history as i64), 0), (i64::from(rows) - 1, cols.saturating_sub(1)));
+        let all = ((-i64::try_from(input.history).unwrap_or(i64::MAX), 0), (i64::from(rows) - 1, cols.saturating_sub(1)));
         self.put(
             t,
             TermSelection { sel: Some(all), selecting: false, unit: Unit::Cell, anchor: all },
@@ -979,6 +1001,10 @@ impl App {
         self.dismiss_tooltip();
         let Some(t) = self.term_at().or_else(|| self.focused_term()) else { return };
         let lines = if precise { dy / self.grid.ch } else { dy };
+        if !lines.is_finite() {
+            eprintln!("harness-native: terminal {t}: invalid wheel delta {dy} at row height {}", self.grid.ch);
+            return;
+        }
         let input = self.input_of(t);
         let modes = input.modes;
         let report = self.reporting(t, m);
@@ -992,31 +1018,23 @@ impl App {
             }
             st.wheel -= n;
             self.put(t, st);
-            let count = n.abs() as usize;
-            let bytes = if report {
-                let (col, row) = self.report_cell(t).unwrap_or((0, 0));
-                term::mouse(
-                    if n > 0.0 { Button::WheelUp } else { Button::WheelDown },
-                    MouseAct::Press,
-                    col,
-                    row,
-                    m,
-                    &modes,
-                )
-                .repeat(count)
+            let count = usize::try_from(super::whole(n.abs())).unwrap_or(usize::MAX);
+            if report {
+                let b = if n > 0.0 { Button::WheelUp } else { Button::WheelDown };
+                self.report_mouse(t, b, MouseAct::Press, m, count);
             } else {
-                self.keys.press(if n > 0.0 { term::UP } else { term::DOWN }, &modes).repeat(count)
-            };
-            self.send_to(t, &bytes);
+                let key = self.keys.press(if n > 0.0 { term::UP } else { term::DOWN }, &modes);
+                self.send_repeated(t, &key, count);
+            }
             return;
         }
-        let max = input.history as f32;
-        let s = (self.scroll(t) as f32 + st.frac + lines).clamp(0.0, max);
+        let max = super::count(input.history);
+        let s = (super::count(self.scroll(t)) + st.frac + lines).clamp(0.0, max);
         let s = if precise { s } else { s.round() };
         let whole = s.floor();
         st.frac = s - whole;
         self.put(t, st);
-        self.set_scroll(t, whole as usize);
+        self.set_scroll(t, usize::try_from(super::whole(whole)).unwrap_or(usize::MAX));
     }
 
     /// Typing into the focused terminal: its selection goes and it scrolls to the bottom.
@@ -1033,6 +1051,23 @@ impl App {
     pub(super) fn send(&mut self, bytes: &[u8]) {
         if let Some(t) = self.focused_term() {
             self.send_to(t, bytes);
+        }
+    }
+
+    /// A wheel delta or a wrapped cursor move can exceed a PTY frame. Check
+    /// before repeating, even when a float-to-usize conversion saturated.
+    fn send_repeated(&mut self, t: u64, bytes: &[u8], count: usize) {
+        if bytes.is_empty() || count == 0 {
+            return;
+        }
+        if count > harness_proto::frame::MAX_FRAME / bytes.len() {
+            eprintln!("harness-native: terminal {t}: {count} repeats of {} bytes exceed the frame limit", bytes.len());
+            return;
+        }
+        if count == 1 {
+            self.send_to(t, bytes);
+        } else {
+            self.send_to(t, &bytes.repeat(count));
         }
     }
 
@@ -1059,12 +1094,12 @@ impl App {
         if self.genui_common_key(k) {
             return super::Outcome::None;
         }
-        if k.action != KeyAction::Release
-            && let Some(c) = crate::keys::Chord::of(k.code, k.unshifted, k.mods)
-        {
-            let out = self.dispatch(&c);
-            if out != super::Outcome::None {
-                return out;
+        if k.action != KeyAction::Release {
+            if let Some(c) = crate::keys::Chord::of(k.code, k.unshifted, k.mods) {
+                let out = self.dispatch(&c);
+                if out != super::Outcome::None {
+                    return out;
+                }
             }
         }
         self.key_unbound(k);
@@ -1202,9 +1237,10 @@ impl App {
         let c = self.get::<TermCursor>(t);
         let st = self.get::<TermScroll>(t);
         let z = self.zoom();
-        let col = f32::from(c.col) + self.marked().as_deref().map_or(0, term::columns) as f32;
+        let col = f32::from(c.col) + super::count(self.marked().as_deref().map_or(0, term::columns));
         let x = g.x + col * self.grid.cw;
-        let y = st.top + (i64::from(c.row) + st.shift) as f32 * self.grid.ch;
+        let row = usize::from(c.row).saturating_add(usize::try_from(st.shift).unwrap_or(0));
+        let y = st.top + super::count(row) * self.grid.ch;
         Some([x * z, y * z, self.grid.cw * z, self.grid.ch * z])
     }
 

@@ -1,0 +1,262 @@
+{
+  "crate": "blaze-cad-out",
+  "status": "clean",
+  "wave": 7,
+  "last_pr": 4083,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Rust std host I/O in examples remains. cost uses Rust std timing, boxed errors, formatting and console output."
+  ],
+  "fixed": [
+    {
+      "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Use capability vectors for ZIP and PNG test data and release temporary exporter buffers explicitly.",
+      "mechanism": "Guard each ZIP entry during decoding and array construction. Guard PNG rows and pixels across allocation and filtering. Decode bounded slices with InflateInto and ZlibInto, write a stored block for the PNG filter fixture and release comparison buffers before assertions. The 3MF encoder still requires the legacy blaze-deflate output vector.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
+    },
+    {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name exporter test dependencies and make success and failure checks explicit.",
+      "mechanism": "Replace crate and parent globs in the output, I/O, blueprint and Flecs tests. Check fallible exports and decoded values explicitly. Retain the allocator-backed PNG and ZIP buffers required by blaze-deflate.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden GLB/STL/JSON readers and PNG/GLB/STEP/SVG/OBJ/3MF/Flecs/blueprint/summary writers against OOB, integer overflow, amplification, and degenerate geometry",
+      "mechanism": "Added checked chunk/accessor/pixel/stride/count arithmetic, cumulative decoded mesh and image memory budgets in glb_read, forest-ownership and affine/quaternion/LOD validation, preflight BIN/JSON size enforcement and socket scale preservation in glb, two-row swappable PNG filter scratch, single-root JSON enforcement, binary STL detection hardening, rounded-facet winding validation in stl, and derived geometry/mass/escaping validation across step, svg, blueprint, flecs, and summary.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/json.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/stl.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic 3MF palette, OBJ name-interning, and Flecs indentation cliffs",
+      "mechanism": "Replaced quadratic 3MF palette lookup with sorted deduplicated lookup, streamed OBJ triangle fans with ordered maps for identifier interning, and bounded Flecs indentation formatting.",
+      "files": [
+        "crates/blaze-cad-out/src/threemf.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/flecs.rs"
+      ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Guard GLB transforms and scene expansion.",
+      "mechanism": "Reject scales that narrow to zero or infinity before transforming normals and bound pending nodes during scene traversal.",
+      "files": [
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/svg.rs"
+      ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Reject invalid normalized GLB accessors and malformed/duplicate/misplaced PNG palettes",
+      "mechanism": "Hardened normalized accessor type checks in glb_read.rs and PLTE chunk ordering/duplicate/length validation in png.rs; verified output determinism, workspace signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/png.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Migrate CAD reader and writer scratch storage to guarded cap::Vec buffers",
+      "mechanism": "LinearGuard releases temporary buffers on every exit. STEP groups faces by shell in one flat buffer. Public outputs and buffers required by blaze-deflate retain their existing types.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/lib.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/scene.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Replace four macros and retain CAD reader diagnostics",
+      "mechanism": "Explicit allocation conversions, unit methods and typed test options replace macro expansion. GLB, PNG and STL use checked slice copies. Binary STL reads twelve complete words per facet. OBJ and STL each have one UTF-8 error carrying the cause. OBJ reports integer index parse failures as syntax errors, and GLB identifies invalid material fields.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/lib.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/scene.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/stl.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Move CAD import records and writer outputs to cap containers and explicit release.",
+      "mechanism": "glb, glb_planted, glb_textured, glb_textured_planted, glb_textured_with_alpha, flecs_prefab, flecs_prefab_planted, flecs_prefab_with_aux_meshes, stl, stl_planted, summary, summary_planted, svg, svg_planted, png_planted, obj, obj_verified, step, step_mesh, step_primitive, threemf, threemf_mesh and blueprint return cap::Vec<u8>. Bytes borrows guarded output. read_obj, read_stl, read_stl_binary, read_stl_ascii, decode_png, read_glb and read_glb_with_materials return linear LoadedObj, LoadedStl, DecodedPng, LoadedGlb and GlbWithMaterials. LoadedPart, LoadedImage and LoadedMaterial release nested vectors and names, including refused pushes. DropWith and LinearGuard cover Bin, Children, JDoc, weld inputs, OBJ name maps, mesh spots, components, quantized positions, and test outputs including unexpected successes. No production panic, assertion, unwrap, expect or infallible growth site found to convert. Removed test numeric casts and wildcard error mappings.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/lib.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/scene.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/stl.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H431",
+      "severity": "P2",
+      "summary": "Remove the test std import and borrow mesh columns explicitly during GLB decoding.",
+      "mechanism": "Use MeshColumnMut::as_slice for vertex counts and normal synthesis. Guard GLB copies, PNG scratch, XML tag borrows and SVG grids. Read the three ZIP records into an array, borrowing names and retaining the inflate output without an extra copy. Use mesh geometry math for nonnegative square roots. Replace plants! with explicit Plant implementations, format! with alloc::fmt::format and format_args!, and vec! with arrays, guarded scratch or iterator collection.",
+      "files": [
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/lib.rs",
+        "crates/blaze-cad-out/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H469",
+      "severity": "P2",
+      "summary": "Guard the PNG result and benchmark pixels and remove the legacy byte sink.",
+      "mechanism": "png guards the output of png_planted. The benchmark destructures noise bytes and computes the truncated disc intensity one bit at a time.",
+      "files": [
+        "crates/blaze-cad-out/examples/cost.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Embedded PNG/JPEG export validates signatures without full decode; quantized tangent correction under nonuniform scale is incomplete; text exporters build intermediate buffers before final byte caps",
+      "files": [
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/step.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Sanitized export identifiers can collide",
+      "files": [
+        "crates/blaze-cad-out/src/obj.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "PNG and ZIP codec scratch buffers still use allocator-carrying vectors.",
+      "files": [
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/threemf.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/io_tests.rs"
+      ],
+      "blocked_by": "blaze-deflate requires allocator-carrying output vectors for deflate, zlib, inflate and unzlib. Migration needs the codec API and its PNG, 3MF and test callers together."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-out/src/glb_read.rs",
+      "crates/blaze-cad-out/src/glb.rs"
+    ],
+    "notes": "Import/export format codecs share scene and sink abstractions; GLB JSON/binary layout can split internally."
+  },
+  "conclusions": [
+    "GLB/STL/PNG readers and writers enforce checked bounds, cumulative decode budgets, and forest/transform validity (#3916).",
+    "Long chains of valid rotations in GLB no longer falsely trip transform overflow checks; rounded STL facets verify emitted winding (#3916).",
+    "Preserves #![no_std] and public function signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit export determinism, cross-crate signature parity, and Stage-0 compatibility; hardened GLB normalized accessor and PNG PLTE validation (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace three is_none_or calls in material validation tests. Use map_or(true, ...) to accept absent optional fields and validate present factors as before. Reviewed tests.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
+    "H279 Reviewed mesh geometry, welding, quantization and blaze-own APIs. No source changes. Static review only. No builds or tests ran.",
+    "H326 (#4160) Checked scene, mesh and wire access, bounded metadata reservations, validated GLB alignment and replaced narrowing conversions across import and export. Six-rule static audit only. No builds or tests ran.",
+    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
+    "H364 Static review only, no builds or tests. No macro_rules! or allow attributes in src. No production wildcard map_err, let _ bindings or as casts.",
+    "H399 static source and call-site inspection only. No build, compiler check or test run. No blaze-std dependency. Pack 1–4 WireSlice for binary reads, Depth for JSON and finite floats for geometry await dependency wiring that avoids the optional blaze-std CAD facade cycle.",
+    "H431 inspected #4262 statically, including guards on partial imports and rejected rows. No pre-existing call-site mismatch found. The example blocks a package flip. Test oracles in tests.rs still import alloc for formatting, owned diagnostic strings and vectors. The simulator returns Vec from Tape::vec and consumes String in Broken::Harness. Stored-allocator PNG and codec boundaries remain open above. LegacyVecInBlazeEdition does not name plain Vec. No build or tests ran.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. Source and unit tests appear edition-ready. No remaining targeted example lint issues found. Migrate the Rust std host APIs to bstd with the H453 manifest change."
+  ]
+}

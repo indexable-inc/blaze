@@ -12,12 +12,18 @@ pub enum IntError {
     Overflow,
 }
 
+impl From<core::num::TryFromIntError> for IntError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::Overflow
+    }
+}
+
 /// The value of `text` in `radix` (2..=36), within `min..=max`.
 pub(crate) fn parse_int(text: &[u8], radix: u32, min: i64, max: i64) -> Result<i64, IntError> {
-    let (negative, body) = match text.first() {
+    let (negative, body) = match text.split_first() {
         None => return Err(IntError::InvalidCharacter),
-        Some(b'+') => (false, &text[1..]),
-        Some(b'-') => (true, &text[1..]),
+        Some((&b'+', rest)) => (false, rest),
+        Some((&b'-', rest)) => (true, rest),
         Some(_) => (false, text),
     };
     let (Some(&first), Some(&last)) = (body.first(), body.last()) else {
@@ -57,17 +63,18 @@ fn digit_of(c: u8, radix: u32) -> Option<i64> {
 
 /// `u32` in decimal.
 pub(crate) fn parse_u32(text: &[u8]) -> Result<u32, IntError> {
-    parse_int(text, 10, 0, i64::from(u32::MAX)).map(|v| v as u32)
+    u32::try_from(parse_int(text, 10, 0, i64::from(u32::MAX))?).map_err(IntError::from)
 }
 
 /// `i32` in decimal.
 pub(crate) fn parse_i32(text: &[u8]) -> Result<i32, IntError> {
-    parse_int(text, 10, i64::from(i32::MIN), i64::from(i32::MAX)).map(|v| v as i32)
+    let value = parse_int(text, 10, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    i32::try_from(value).map_err(IntError::from)
 }
 
 /// Zig's `u21` in hexadecimal: a code point as the glyph protocol writes it (`cp=e0a0`).
 pub(crate) fn parse_u21_hex(text: &[u8]) -> Result<u32, IntError> {
-    parse_int(text, 16, 0, 0x1F_FFFF).map(|v| v as u32)
+    u32::try_from(parse_int(text, 16, 0, 0x1F_FFFF)?).map_err(IntError::from)
 }
 
 /// `@round` for the non-negative and negative values a placement computes: half away from zero.
@@ -88,12 +95,26 @@ fn trunc(x: f64) -> f64 {
     if !x.is_finite() || x.abs() >= 4_503_599_627_370_496.0 {
         return x;
     }
-    (x as i64) as f64
+    if x.abs() < 1.0 {
+        return 0.0;
+    }
+    // For 1 <= |x| < 2^52 the unbiased exponent is 0..=51.
+    let bits = x.to_bits();
+    let fractional = 52 + 1023 - ((bits >> 52) & 0x7ff);
+    f64::from_bits(bits & !(u64::MAX >> (64 - fractional)))
 }
 
 /// `@intFromFloat(@round(x))` into `u32`, saturating where Zig's would be undefined.
 pub(crate) fn round_u32(x: f64) -> u32 {
-    round(x) as u32
+    trunc_u32(round(x))
+}
+
+/// Clamp before truncating toward zero. NaN denotes no pixels.
+pub(crate) fn trunc_u32(x: f64) -> u32 {
+    let whole = trunc(x.max(0.0).min(f64::from(u32::MAX)));
+    // Adding 2^52 to a whole u32 is exact. Its bits occupy the low 32 mantissa bits.
+    let [a, b, c, d, ..] = (whole + 4_503_599_627_370_496.0).to_bits().to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 status: plan
 summary: "The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it)."
 date: 2026-11-10
-unbuilt: [crates/blaze-diff, crates/blaze-diff-mir, crates/blaze-graph/lean/, crates/blaze-graph/lean/BlazeGraph/Ledger.lean]
+unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
 ---
 # Formal verification: blaze's MIR to Lean
 
@@ -344,8 +344,8 @@ Second targets:
 
 The translator is not built on the new layer: its crate went with the old front end, and nothing translates the new layer's bodies to Lean. What is in the tree: `lean/Blaze`
 (the library), the golden models in `lean/BlazeModel` (what the old translator emitted, byte for
-byte), the first proof in `crates/blaze-graph/lean/`, the pinned Lean in `lean/lean-toolchain`
-(4.35.0), `harness/lean_differential.py`, and `lake build` in `lean/` checking all of it
+byte), the first proof in `lean/BlazeGraph/`, the pinned Lean in `lean/lean-toolchain`,
+and `lake build` in `lean/` checking all of it
 without blaze in the loop. A rebuilt translator makes the choices below, which the goldens hold.
 
 **Structured MIR.**
@@ -416,8 +416,8 @@ out of fuel is allowed, so a function with a loop gets partial correctness.
   copies under `lean/BlazeModel` are test expectations: the golden tests hold each to what
   the translator emits, byte for byte, so `lake build` in `lean/` type-checks the
   translator's output and the proofs over it without blaze in the loop.
-- Proofs: `lean/` beside the crate's `src/`, one file per Rust module, each path segment in
-  upper camel case (`blaze_graph::ledger` is `crates/blaze-graph/lean/BlazeGraph/Ledger.lean`,
+- Proofs: the repository’s `lean/` tree, one file per Rust module, each path segment in
+  upper camel case (`blaze_graph::ledger` is `lean/BlazeGraph/Ledger.lean`,
   the crate's root `<Crate>/Lib.lean`). A proof file imports the model and gives
   `theorem <fn>.spec.proof : <fn>.spec.statement`. It never restates the statement, so there
   is nothing to re-bind: blaze's check module states
@@ -436,11 +436,11 @@ persisted, and `blaze check --verify` does not exist.
 **The first proof.** `blaze_graph::ledger::fnv1a_from`, the checksum of the
 memory ledger's file. blaze's own crates do not turn `blaze_verify` on yet, so its `ensures`
 is on a test fixture that reads the function's text from the tree. The proof file
-`crates/blaze-graph/lean/BlazeGraph/Ledger.lean` states and proves: the loop never fails (no
+`lean/BlazeGraph/Ledger.lean` states and proves: the loop never fails (no
 index out of bounds, no counter overflow), what it returns is FNV-1a's fold of the seed over
 the bytes, it returns with more fuel than bytes, and the generated statement follows. The
 test `fnv1a_from_is_the_fold_of_its_bytes` states the invariant as proved.
-`harness/lean_differential.py` runs the compiled model against the function blaze built.
+The retired differential harness ran the compiled model against the function blaze built.
 
 ## The semantics of MIR (2026-11-10)
 
@@ -536,9 +536,9 @@ and no axiom.
   `State.read_write_other` (a write at a place leaves the read of every place in another
   slot as it was); two places in one slot are not covered.
 
-**The differential harness.** `harness/mir_semantics.py differential` draws programs
+**The differential harness.** The former MIR harness drew programs
 (arithmetic with overflow, a struct through a `&mut` parameter, an enum built and matched, a
-loop, an array index, an explicit panic with an early return and a division, shifts) and gets
+loop, an array index, an explicit panic with an early return and a division, shifts) and got
 three answers per call: the Lean semantics on the body the encoder writes (not built on the
 new layer), blaze's evaluator, and the executable blaze builds. They must agree on the value or the kind of panic. The program is
 Lean source, the encoder's one output: the runner (`Blaze/Mir/Runner.lean`) has the programs
@@ -549,7 +549,7 @@ from a script; there is no `blaze debug` command for either.
 **A model is tied to the semantics.** The chain for `fnv1a_from`:
 
 ```text
-MIR of crates/blaze-graph/src/ledger.rs
+MIR of the former blaze_graph::ledger::fnv1a_from
   = (golden test fnv1a_from_is_embedded_as_the_body_its_proof_walks)
 lean/BlazeMir/blaze_graph/ledger/fnv1a_from.lean       the embedded body
   = (theorem BlazeGraph.LedgerMir.fnv1a_from_model_agrees)
@@ -1129,7 +1129,7 @@ anything that depends on layout beyond what the layout query proves (until v4).
 **Trust base:** v0's, plus the MIR semantics in Lean and its memory model, held to the MIR
 evaluator and to built code by the differential harness's runs.
 
-**First target:** the bump arena behind `Vec::new_in(frame)` (`bump-allocate`). Every block it
+**First target:** the bump arena supplied to `cap::Vec` growth via `using alloc`. Every block it
 hands out is in bounds, aligned, and disjoint from every other live block, and a reset frees
 exactly the frame's blocks.
 

@@ -4,7 +4,7 @@
 //! and uses Blaze's deterministic `bstd::math` functions so audio synthesis, vocoder inference, and
 //! WAV quantization are bit-for-bit identical across machines.
 
-use bstd::math::{expf, floorf, roundf, sqrtf};
+use bstd::math::{expf, roundf, sqrtf};
 
 /// Mathematical constant `pi` in `f32`.
 pub const PI_F32: f32 = core::f32::consts::PI;
@@ -29,10 +29,12 @@ pub const fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
-/// Sanitizes non-finite `f32` values to `0.0` and canonicalizes `-0.0` to `+0.0`.
+/// Map non-finite values, subnormals and both signed zeros to positive zero.
+/// Inspect the exponent so the result is independent of hardware denormal modes.
 #[inline]
 pub const fn f32_sanitize(x: f32) -> f32 {
-    if !x.is_finite() || x == 0.0 {
+    let exponent = x.to_bits() & 0x7f80_0000;
+    if exponent == 0 || exponent == 0x7f80_0000 {
         0.0
     } else {
         x
@@ -97,8 +99,8 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
     if !x.is_finite() || x <= 0.0 {
         return 0;
     }
-    let floored = floorf(x);
-    let bits = floored.to_bits();
+    // The right shift below already discards the fractional part.
+    let bits = x.to_bits();
     let exp_raw = (bits >> 23) & 0xFF;
     if exp_raw < 127 {
         return 0;
@@ -111,7 +113,7 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
     let val = if shift <= 23 {
         mant >> (23 - shift)
     } else {
-        mant.checked_shl(shift - 23).unwrap_or(u32::MAX)
+        mant << (shift - 23)
     };
     val.min(max_val)
 }
@@ -120,10 +122,7 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
 /// (`[-32767, 32767]`) using IEEE-754 bit decoding with zero `as` casts.
 #[inline]
 pub fn f32_to_i16_pcm(sample: f32) -> i16 {
-    if !sample.is_finite() {
-        return 0;
-    }
-    let clamped = f32_clamp(sample, -1.0, 1.0);
+    let clamped = f32_clamp(f32_sanitize(sample), -1.0, 1.0);
     let scaled = roundf(clamped * 32_767.0);
     let bits = scaled.to_bits();
     let sign = (bits >> 31) != 0;
@@ -179,14 +178,21 @@ pub fn tanh_f32(x: f32) -> f32 {
 #[inline]
 pub fn gelu_f32(x: f32) -> f32 {
     let x = f32_sanitize(x);
+    // Beyond these limits tanh_f32 already saturates. Avoid cubing large inputs.
+    if x >= 10.0 {
+        return x;
+    }
+    if x <= -10.0 {
+        return 0.0;
+    }
     let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
-    0.5 * x * (1.0 + tanh_f32(inner))
+    f32_sanitize(0.5 * x * (1.0 + tanh_f32(inner)))
 }
 
-/// Deterministic `sqrt(x)` returning `0.0` for non-positive or NaN inputs.
+/// Deterministic `sqrt(x)` returning `0.0` unless the input is positive and normal.
 #[inline]
 pub fn safe_sqrt_f32(x: f32) -> f32 {
-    if !x.is_finite() || x <= 0.0 {
+    if !x.is_normal() || x <= 0.0 {
         0.0
     } else {
         sqrtf(x)

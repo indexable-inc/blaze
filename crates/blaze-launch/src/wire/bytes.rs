@@ -63,7 +63,7 @@ pub(super) fn read<'a>(from: &mut Reader<'a>) -> Result<(RecordId, u64, u64, &'a
     if part.is_empty() {
         return Err(WireError::Range { at: opened, what: "an empty part of a record's bytes" });
     }
-    if part.len() as u64 > BYTES_PART_MOST {
+    if crate::wide(part.len()) > BYTES_PART_MOST {
         return Err(WireError::Range { at: opened, what: "a part of a record's bytes longer than BYTES_PART_MOST (4 MiB)" });
     }
     from.key("total")?;
@@ -73,7 +73,7 @@ pub(super) fn read<'a>(from: &mut Reader<'a>) -> Result<(RecordId, u64, u64, &'a
         return Err(WireError::Range { at: counted, what: "a record's total longer than BYTES_RECORD_MOST (1 GiB)" });
     }
     // `at <= total` first, so `total - at` cannot wrap.
-    if at > total || part.len() as u64 > total - at {
+    if at > total || crate::wide(part.len()) > total - at {
         return Err(WireError::Range { at: opened, what: "a part of a record's bytes that ends past its total" });
     }
     from.key("record")?;
@@ -112,15 +112,19 @@ mod tests {
             assert!(Down::decode(&item[..cut]).is_err(), "a Bytes cut to {cut} bytes was read");
         }
 
-        let refused = |down: Down<'_>, what: &str| match Down::decode(&item_of(&down)) {
-            Err(WireError::Range { what: said, .. }) => assert_eq!(said, what),
-            other => panic!("{down:?} was not refused by its shape: {other:?}"),
+        let refused = |down: Down<'_>, what: &str| {
+            let item = item_of(&down);
+            let error = Down::decode(&item).expect_err("invalid Bytes shape");
+            let WireError::Range { what: said, .. } = error else {
+                panic!("{down:?} was not refused by its shape: {error:?}");
+            };
+            assert_eq!(said, what);
         };
         refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: 9, part: &[] }, "an empty part of a record's bytes");
         refused(Down::Bytes { record: RecordId([1; 32]), at: 10, total: 9, part: &[1] }, "a part of a record's bytes that ends past its total");
         refused(Down::Bytes { record: RecordId([1; 32]), at: 5, total: 9, part: &[1; 5] }, "a part of a record's bytes that ends past its total");
         refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: BYTES_RECORD_MOST + 1, part: &[1] }, "a record's total longer than BYTES_RECORD_MOST (1 GiB)");
-        let long = std::vec![0u8; BYTES_PART_MOST as usize + 1];
-        refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: long.len() as u64, part: &long }, "a part of a record's bytes longer than BYTES_PART_MOST (4 MiB)");
+        let long = std::vec![0u8; usize::try_from(BYTES_PART_MOST).expect("4 MiB") + 1];
+        refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: crate::wide(long.len()), part: &long }, "a part of a record's bytes longer than BYTES_PART_MOST (4 MiB)");
     }
 }

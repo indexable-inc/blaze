@@ -76,7 +76,7 @@ pub mod base32 {
         Alloc(AllocFailure),
     }
 
-    crate::enum_from!(Base32Error { Alloc(AllocFailure) });
+    blaze_own::enum_from!(Base32Error { Alloc(AllocFailure) });
 
     impl fmt::Display for Base32Error {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -519,7 +519,7 @@ pub mod pem {
         Alloc(AllocFailure),
     }
 
-    crate::enum_from!(PemError { Alloc(AllocFailure), Write(fmt::Error) });
+    blaze_own::enum_from!(PemError { Alloc(AllocFailure), Write(fmt::Error) });
 
     impl fmt::Display for PemError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -609,7 +609,11 @@ pub mod pem {
 
         let mut blocks = Vec::new_in(alloc);
         let mut current: Option<(String<A>, usize)> = None;
-        let mut b64_buf: Vec<u8, A> = Vec::new_in(alloc);
+        let storage = blaze_own::Erased::new(alloc);
+        let scratch = storage.handle();
+        let mut b64_buf = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<u8>::new(), move |v| {
+            blaze_own::DropWith::drop_with(v, scratch)
+        });
 
         for (zero_idx, raw_line) in input.split('\n').enumerate() {
             let line_no = zero_idx.saturating_add(1);
@@ -638,7 +642,7 @@ pub mod pem {
                 } else {
                     for &b in line.as_bytes() {
                         if !matches!(b, b' ' | b'\t' | b'\r') {
-                            b64_buf.try_push(b).map_err(|r| PemError::Alloc(r.why))?;
+                            with alloc = scratch { b64_buf.try_push(b) }.map_err(|r| PemError::Alloc(r.why))?;
                         }
                     }
                     current = Some((open_label, start_line));
@@ -681,12 +685,10 @@ pub mod pem {
             let Ok(n) = STANDARD.encode_into(chunk, &mut line_buf) else {
                 return Err(PemError::Write(fmt::Error));
             };
-            if let Some(encoded_bytes) = line_buf.get(..n)
-                && let Ok(text) = core::str::from_utf8(encoded_bytes)
-            {
-                out.write_str(text)?;
-                out.write_char('\n')?;
-            }
+            let encoded_bytes = line_buf.get(..n).ok_or(PemError::Write(fmt::Error))?;
+            let text = core::str::from_utf8(encoded_bytes).map_err(|_| PemError::Write(fmt::Error))?;
+            out.write_str(text)?;
+            out.write_char('\n')?;
         }
 
         out.write_str("-----END ")?;
@@ -780,6 +782,8 @@ impl TotpConfig {
 /// Why an HOTP, TOTP, or `otpauth://` URI operation failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OtpError {
+    /// Formatting the provisioning URI failed.
+    Format(fmt::Error),
     /// Shared secret slice was empty.
     EmptySecret,
     /// Digit count was outside the supported range `6..=8`.
@@ -792,11 +796,12 @@ pub enum OtpError {
     Alloc(AllocFailure),
 }
 
-crate::enum_from!(OtpError { Alloc(AllocFailure) });
+blaze_own::enum_from!(OtpError { Alloc(AllocFailure) });
 
 impl fmt::Display for OtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            OtpError::Format(error) => write!(f, "bstd::otp: cannot format provisioning URI ({error})"),
             OtpError::EmptySecret => f.write_str("bstd::otp: shared secret must not be empty"),
             OtpError::InvalidDigits { digits } => {
                 write!(f, "bstd::otp: digit count {digits} is outside 6..=8")
@@ -828,7 +833,7 @@ fn dynamic_truncate(mac: &[u8], digits: u8, plant_missing_msb_mask: bool) -> Res
     let offset = usize::from(last & 0x0f);
     let [b0, b1, b2, b3] = match mac.get(offset..offset + 4) {
         Some(&[x0, x1, x2, x3]) => [x0, x1, x2, x3],
-        _ => [0, 0, 0, 0],
+        Some(_) | None => [0, 0, 0, 0],
     };
     let top = if plant_missing_msb_mask { b0 } else { b0 & 0x7f };
     let bin_code = u32::from_be_bytes([top, b1, b2, b3]);
@@ -977,7 +982,7 @@ pub fn format_otpauth_uri_in<A: Allocator + Copy>(
     if let Some(alloc_err) = writer.err {
         return Err(OtpError::Alloc(alloc_err));
     }
-    let _ = write_res;
+    write_res.map_err(OtpError::Format)?;
     Ok(out)
 }
 

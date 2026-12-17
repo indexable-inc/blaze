@@ -5,8 +5,8 @@
 //! every question about positions goes through [`GraphicsScreen`], which the screen implements.
 //! Positions are plain rows and columns, so the storage is independent of how pages are kept.
 
-use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, Alloc, AllocFailure, DropWith, LinearGuard};
+use blaze_own::cap::{BTreeMap, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use core::ops::Bound::{Excluded, Unbounded};
 
 use super::command::{Delete, FreeImages};
@@ -50,6 +50,14 @@ impl Grid {
     }
 }
 
+/// Cells covered along one axis, or zero when the cell size is unknown.
+pub(super) fn cells_for_pixels(pixels: u32, cell: u32) -> u32 {
+    if cell == 0 {
+        return 0;
+    }
+    pixels / cell + u32::from(pixels % cell != 0)
+}
+
 /// The screen could not track the cursor's pin (ghostty's `trackPin` out of memory).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TrackFailed;
@@ -80,9 +88,9 @@ pub struct Generations {
 }
 
 impl Generations {
-    /// The next stamp: strictly greater than every one before, never zero.
+    /// The next stamp: never zero, saturating at the largest stamp.
     pub fn next(&mut self) -> Generation {
-        self.last += 1;
+        self.last = self.last.saturating_add(1);
         Generation(self.last)
     }
 }
@@ -160,8 +168,16 @@ impl Placement {
     /// The pixel size it is drawn at (`pixelSize`): the source rectangle, or the image, scaled
     /// to the columns and rows asked, one of them alone keeping the aspect ratio.
     pub fn pixel_size(&self, image: &Image<'_>, grid: Grid) -> PixelSize {
-        let width = if self.source_width > 0 { self.source_width } else { image.width };
-        let height = if self.source_height > 0 { self.source_height } else { image.height };
+        // A replacement image may be smaller than the original crop.
+        let remaining_w = image.width.saturating_sub(self.source_x);
+        let remaining_h = image.height.saturating_sub(self.source_y);
+        let width =
+            if self.source_width == 0 { remaining_w } else { self.source_width.min(remaining_w) };
+        let height =
+            if self.source_height == 0 { remaining_h } else { self.source_height.min(remaining_h) };
+        if width == 0 || height == 0 {
+            return PixelSize { width: 0, height: 0 };
+        }
         if self.columns == 0 && self.rows == 0 {
             return PixelSize { width, height };
         }
@@ -191,10 +207,9 @@ impl Placement {
         }
         let px = self.pixel_size(image, grid);
         let (cell_w, cell_h) = grid.cell_px();
-        let div_ceil = |n: u32, d: u32| if d == 0 { 0 } else { n.div_ceil(d) };
         GridSize {
-            cols: div_ceil(px.width.saturating_add(self.x_offset), cell_w),
-            rows: div_ceil(px.height.saturating_add(self.y_offset), cell_h),
+            cols: cells_for_pixels(px.width.saturating_add(self.x_offset), cell_w),
+            rows: cells_for_pixels(px.height.saturating_add(self.y_offset), cell_h),
         }
     }
 
@@ -212,7 +227,8 @@ impl Placement {
             tl.row.saturating_add(u64::from(size.rows.saturating_sub(1))).min(screen.last_row());
         let br_col = (u32::from(tl.col).saturating_add(size.cols.saturating_sub(1)))
             .min(u32::from(grid.cols.saturating_sub(1)));
-        Some(Rect { top_left: tl, bottom_right: ScreenPoint { row: br_row, col: br_col as u16 } })
+        let bottom_right = ScreenPoint { row: br_row, col: u16::try_from(br_col).ok()? };
+        Some(Rect { top_left: tl, bottom_right })
     }
 }
 
@@ -238,9 +254,10 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// `Pin.isBetween`: in stream order from the top-left to the bottom-right.
+    /// A rectangular placement covers only its own columns on every row.
     pub fn contains(&self, p: ScreenPoint) -> bool {
-        self.top_left <= p && p <= self.bottom_right
+        (self.top_left.row..=self.bottom_right.row).contains(&p.row)
+            && (self.top_left.col..=self.bottom_right.col).contains(&p.col)
     }
 }
 
@@ -266,6 +283,10 @@ impl From<AllocFailure> for OutOfMemory {
 /// The first image id given to a command that sent none (`next_image_id`).
 const FIRST_IMPLICIT_ID: u32 = 2_147_483_647;
 
+// Pixel bytes alone cannot bound map nodes, eviction scratch space or tracked pins.
+// Limit each map independently, allowing replacements even at capacity.
+const MAX_RECORDS: usize = 65_536;
+
 /// One screen's images and placements (`ImageStorage`).
 pub struct ImageStorage<'a> {
     /// Set by every change; the renderer clears it.
@@ -274,8 +295,8 @@ pub struct ImageStorage<'a> {
     pub generation: Generation,
     pub(crate) next_image_id: u32,
     next_internal_placement_id: u32,
-    images: ABTreeMap<'a, u32, Image<'a>>,
-    placements: ABTreeMap<'a, PlacementKey, Placement>,
+    images: BTreeMap<u32, Image<'a>>,
+    placements: BTreeMap<PlacementKey, Placement>,
     /// A chunked transmission in progress (`m=1`).
     pub(crate) loading: Option<LoadingImage<'a>>,
     /// The media beyond direct this screen accepts.
@@ -283,6 +304,13 @@ pub struct ImageStorage<'a> {
     total_bytes: usize,
     total_limit: StorageLimit,
     alloc: Alloc<'a>,
+}
+
+impl Drop for ImageStorage<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.images, BTreeMap::new()).drop_with(self.alloc);
+        replace_linear(&mut self.placements, BTreeMap::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> ImageStorage<'a> {
@@ -294,12 +322,12 @@ impl<'a> ImageStorage<'a> {
             generation: Generation::default(),
             next_image_id: FIRST_IMPLICIT_ID,
             next_internal_placement_id: 0,
-            images: ABTreeMap::new_in(alloc),
-            placements: ABTreeMap::new_in(alloc),
+            images: BTreeMap::new(),
+            placements: BTreeMap::new(),
             loading: None,
             media,
             total_bytes: 0,
-            total_limit: limit,
+            total_limit: StorageLimit(limit.0.min(super::image::MAX_SIZE)),
             alloc,
         }
     }
@@ -347,15 +375,14 @@ impl<'a> ImageStorage<'a> {
         self.generation = gens.next();
     }
 
-    /// Drop everything, untracking every pin, keeping the media (ghostty's `deinit` then
-    /// `self.* = .{ .image_limits = image_limits }`).
+    /// Drop everything, untracking every pin and keeping the host's media and byte cap.
     pub fn reset(&mut self, screen: &mut impl GraphicsScreen) {
         for p in self.placements.values() {
             if let Location::Pin(pin) = p.location {
                 screen.untrack(pin);
             }
         }
-        *self = ImageStorage::new_in(StorageLimit::DEFAULT, self.media, self.alloc);
+        *self = ImageStorage::new_in(self.total_limit, self.media, self.alloc);
     }
 
     /// Set the byte cap (`setLimit`): 0 resets and disables; a lower one evicts.
@@ -365,14 +392,13 @@ impl<'a> ImageStorage<'a> {
         screen: &mut impl GraphicsScreen,
         gens: &mut Generations,
     ) -> Result<(), OutOfMemory> {
+        let limit = StorageLimit(limit.0.min(super::image::MAX_SIZE));
         if limit.0 == 0 {
             self.reset(screen);
             self.mark_mutated(gens);
         }
         if limit.0 < self.total_bytes {
-            let req = self.total_bytes - limit.0;
-            // Not finding enough to evict is not an error here (ghostty logs it).
-            self.evict(req, screen, gens)?;
+            self.fit(None, limit, screen, gens)?;
         }
         self.total_limit = limit;
         Ok(())
@@ -381,27 +407,16 @@ impl<'a> ImageStorage<'a> {
     /// Store an image (`addImage`), replacing one of the same id, evicting to make room.
     pub fn add_image(
         &mut self,
-        mut img: Image<'a>,
+        img: Image<'a>,
         screen: &mut impl GraphicsScreen,
         gens: &mut Generations,
     ) -> Result<(), OutOfMemory> {
-        let len = img.data.len();
-        if len > self.total_limit.0 {
+        if !self.enabled()
+            || (self.images.len() >= MAX_RECORDS && !self.images.contains_key(&img.id))
+        {
             return Err(OutOfMemory);
         }
-        let total = self.total_bytes + len;
-        if total > self.total_limit.0 && !self.evict(total - self.total_limit.0, screen, gens)? {
-            return Err(OutOfMemory);
-        }
-        self.mark_mutated(gens);
-        img.generation = self.generation;
-        let id = img.id;
-        let old = self.images.try_insert(id, img).map_err(|r| OutOfMemory::from(r.why))?;
-        if let Some(old) = old {
-            self.total_bytes -= old.data.len();
-        }
-        self.total_bytes += len;
-        Ok(())
+        self.fit(Some(img), self.total_limit, screen, gens)
     }
 
     /// Place an image (`addPlacement`): `placement_id` 0 gets an internal id.
@@ -412,16 +427,31 @@ impl<'a> ImageStorage<'a> {
         p: Placement,
         gens: &mut Generations,
     ) -> Result<(), OutOfMemory> {
-        debug_assert!(self.images.contains_key(&image_id), "placement of an image not stored");
+        if !self.images.contains_key(&image_id) {
+            return Err(OutOfMemory);
+        }
         let key = match placement_id {
             0 => {
-                let id = self.next_internal_placement_id;
-                self.next_internal_placement_id = id.wrapping_add(1);
+                let mut id = self.next_internal_placement_id;
+                while self.placements.contains_key(&PlacementKey::internal(image_id, id)) {
+                    id = id.wrapping_add(1);
+                    if id == self.next_internal_placement_id {
+                        return Err(OutOfMemory);
+                    }
+                }
                 PlacementKey::internal(image_id, id)
             }
             id => PlacementKey::external(image_id, id),
         };
-        self.placements.try_insert(key, p).map_err(|r| OutOfMemory::from(r.why))?;
+        if self.placements.len() >= MAX_RECORDS && !self.placements.contains_key(&key) {
+            return Err(OutOfMemory);
+        }
+        with alloc = self.alloc {
+            self.placements.try_insert(key, p).map_err(|r| OutOfMemory::from(r.why))?;
+        };
+        if placement_id == 0 {
+            self.next_internal_placement_id = key.id.wrapping_add(1);
+        }
         self.mark_mutated(gens);
         Ok(())
     }
@@ -451,13 +481,15 @@ impl<'a> ImageStorage<'a> {
                 if free == FreeImages::Yes {
                     let placements = &self.placements;
                     let total = &mut self.total_bytes;
-                    self.images.retain(|id, img| {
-                        let used = image_used(placements, *id);
-                        if !used {
-                            *total -= img.data.len();
-                        }
-                        used
-                    });
+                    with alloc = self.alloc {
+                        self.images.retain(|id, img| {
+                            let used = image_used(placements, *id);
+                            if !used {
+                                *total -= img.data.as_slice().len();
+                            }
+                            used
+                        });
+                    };
                 }
             }
             Delete::Id { free, image_id, placement_id } => {
@@ -514,11 +546,16 @@ impl<'a> ImageStorage<'a> {
             }
             Delete::Range { free, first, last } => {
                 if first > 0 && last > 0 && first <= last {
-                    // ghostty's test is `id >= first or id <= last`, true for every id: every
-                    // placement goes (its range tests encode this; kept for parity).
-                    self.remove_placements(screen, free, |_, _, k, _| {
-                        k.image_id >= first || k.image_id <= last
-                    });
+                    // An upper-case range also frees images transmitted without a placement.
+                    let mut start = first;
+                    loop {
+                        let Some((&id, _)) = self.images.range(start..=last).next() else { break };
+                        self.delete_by_id(id, 0, free, screen);
+                        if id == last {
+                            break;
+                        }
+                        start = id + 1;
+                    }
                 }
             }
             Delete::AnimationFrames(_) => {}
@@ -536,13 +573,13 @@ impl<'a> ImageStorage<'a> {
         screen: &mut impl GraphicsScreen,
     ) {
         if placement_id == 0 {
-            let removed = remove_image_placements(&mut self.placements, image_id, screen, |_| true);
-            let _ = removed;
-        } else if let Some(p) =
+            remove_image_placements(&mut self.placements, self.alloc, image_id, screen, |_| true);
+        } else if let Some(p) = (with alloc = self.alloc {
             self.placements.remove(&PlacementKey::external(image_id, placement_id))
-            && let Location::Pin(pin) = p.location
-        {
-            screen.untrack(pin);
+        }) {
+            if let Location::Pin(pin) = p.location {
+                screen.untrack(pin);
+            }
         }
         if free == FreeImages::Yes {
             self.delete_if_unused(image_id);
@@ -553,8 +590,8 @@ impl<'a> ImageStorage<'a> {
         if image_used(&self.placements, image_id) {
             return;
         }
-        if let Some(img) = self.images.remove(&image_id) {
-            self.total_bytes -= img.data.len();
+        if let Some(img) = (with alloc = self.alloc { self.images.remove(&image_id) }) {
+            self.total_bytes -= img.data.as_slice().len();
         }
     }
 
@@ -569,7 +606,7 @@ impl<'a> ImageStorage<'a> {
             return;
         };
         self.remove_placements(screen, free, |s, img, _, p| {
-            p.rect(img, s).is_some_and(|r| r.contains(target)) && z.is_none_or(|z| p.z == z)
+            p.rect(img, s).is_some_and(|r| r.contains(target)) && z.map_or(true, |z| p.z == z)
         });
     }
 
@@ -585,69 +622,79 @@ impl<'a> ImageStorage<'a> {
         while let Some(id) = next {
             next = self.images.range((Excluded(id), Unbounded)).next().map(|(k, _)| *k);
             let Some(img) = self.images.get(&id) else { continue };
-            let removed = remove_image_placements(&mut self.placements, id, screen, |args| {
-                doomed(args.0, img, args.1, args.2)
-            });
+            let removed =
+                remove_image_placements(&mut self.placements, self.alloc, id, screen, |args| {
+                    doomed(args.0, img, args.1, args.2)
+                });
             if removed > 0 && free == FreeImages::Yes {
                 self.delete_if_unused(id);
             }
         }
     }
 
-    /// Free at least `req` bytes (`evictImage`): unused images first, then the oldest, each with
-    /// its placements. Returns whether more than `req` was freed.
-    fn evict(
+    /// Reserve the incoming bytes first. Only other images compete for the remaining
+    /// budget. Finish both fallible allocations before removing any image or pin.
+    fn fit(
         &mut self,
-        req: usize,
+        incoming: Option<Image<'a>>,
+        limit: StorageLimit,
         screen: &mut impl GraphicsScreen,
         gens: &mut Generations,
-    ) -> Result<bool, OutOfMemory> {
+    ) -> Result<(), OutOfMemory> {
         struct Candidate {
             id: u32,
             generation: Generation,
             used: bool,
         }
+        let id = incoming.as_ref().map(|img| img.id);
+        let len = incoming.as_ref().map_or(0, |img| img.data.as_slice().len());
+        let budget = limit.0.checked_sub(len).ok_or(OutOfMemory)?;
+        let old = id.and_then(|key| self.images.get(&key)).map_or(0, |img| img.data.as_slice().len());
+        let mut retained = self.total_bytes - old;
         let owner = self.alloc;
         let mut candidates = with alloc = owner {
-            let items = Vec::<Candidate>::try_with_capacity(self.images.len())?;
+            let count = if retained > budget { self.images.len() } else { 0 };
+            let items = Vec::<Candidate>::try_with_capacity(count)?;
             let mut items = LinearGuard::new(items, move |v| v.drop_with(owner));
-            for img in self.images.values() {
-                let used = image_used(&self.placements, img.id);
-                items.push(Candidate { id: img.id, generation: img.generation, used });
+            if retained > budget {
+                for img in self.images.values() {
+                    if Some(img.id) != id && !img.data.as_slice().is_empty() {
+                        let used = image_used(&self.placements, img.id);
+                        items
+                            .try_push(Candidate { id: img.id, generation: img.generation, used })
+                            .map_err(|r| r.why)?;
+                    }
+                }
             }
             items
         };
         candidates.sort_unstable_by(|a, b| {
             a.used.cmp(&b.used).then(a.generation.cmp(&b.generation)).then(a.id.cmp(&b.id))
         });
-        let mut any = false;
-        let mut evicted = 0usize;
-        let mut enough = false;
+        let generation = gens.next();
+        if let Some(mut img) = incoming {
+            img.generation = generation;
+            with alloc = owner {
+                self.images.try_insert(img.id, img).map_err(|r| OutOfMemory::from(r.why))?;
+            };
+        }
         for c in candidates.iter() {
-            // ghostty removes these placements without untracking their pins; they are
-            // untracked here so no pin outlives its placement.
-            if remove_image_placements(&mut self.placements, c.id, screen, |_| true) > 0 {
-                any = true;
+            if retained <= budget {
+                break;
             }
-            if let Some(img) = self.images.remove(&c.id) {
-                evicted += img.data.len();
-                self.total_bytes -= img.data.len();
-                any = true;
-                if evicted > req {
-                    enough = true;
-                    break;
-                }
-            }
+            remove_image_placements(&mut self.placements, owner, c.id, screen, |_| true);
+            let img = (with alloc = owner { self.images.remove(&c.id) }).ok_or(OutOfMemory)?;
+            retained -= img.data.as_slice().len();
         }
-        if any {
-            self.mark_mutated(gens);
-        }
-        Ok(enough)
+        self.total_bytes = retained + len;
+        self.dirty = true;
+        self.generation = generation;
+        Ok(())
     }
 }
 
 /// Whether any placement shows this image.
-fn image_used(placements: &ABTreeMap<'_, PlacementKey, Placement>, image_id: u32) -> bool {
+fn image_used(placements: &BTreeMap<PlacementKey, Placement>, image_id: u32) -> bool {
     placements
         .range(PlacementKey::first_of(image_id)..)
         .next()
@@ -656,7 +703,8 @@ fn image_used(placements: &ABTreeMap<'_, PlacementKey, Placement>, image_id: u32
 
 /// Remove the placements of one image `doomed` names, untracking their pins; returns how many.
 fn remove_image_placements<S: GraphicsScreen>(
-    placements: &mut ABTreeMap<'_, PlacementKey, Placement>,
+    placements: &mut BTreeMap<PlacementKey, Placement>,
+    owner: Alloc<'_>,
     image_id: u32,
     screen: &mut S,
     mut doomed: impl FnMut((&S, &PlacementKey, &Placement)) -> bool,
@@ -666,7 +714,7 @@ fn remove_image_placements<S: GraphicsScreen>(
     let mut after: Option<PlacementKey> = None;
     loop {
         let found = match (from.take(), after) {
-            (Some(start), _) => placements.range(start..).next(),
+            (Some(start), None | Some(_)) => placements.range(start..).next(),
             (None, Some(prev)) => placements.range((Excluded(prev), Unbounded)).next(),
             (None, None) => None,
         };
@@ -676,7 +724,7 @@ fn remove_image_placements<S: GraphicsScreen>(
         }
         after = Some(key);
         if doomed((&*screen, &key, &p)) {
-            placements.remove(&key);
+            with alloc = owner { placements.remove(&key); };
             if let Location::Pin(pin) = p.location {
                 screen.untrack(pin);
             }
@@ -1021,7 +1069,8 @@ pub(crate) mod tests {
         let mut f = Fixture::three_two();
         f.delete(Delete::Range { free: No, first: 1, last: 1 });
         assert!(f.s.dirty);
-        assert_eq!((f.s.image_count(), f.s.placement_count(), f.t.tracked()), (3, 0, 0));
+        assert_eq!((f.s.image_count(), f.s.placement_count(), f.t.tracked()), (3, 1, 1));
+        assert!(f.s.placement(PlacementKey::external(2, 1)).is_some());
     }
 
     // ghostty graphics_storage.zig:1385 "storage: delete images by range 4"
@@ -1030,7 +1079,28 @@ pub(crate) mod tests {
         let mut f = Fixture::three_two();
         f.delete(Delete::Range { free: Yes, first: 1, last: 1 });
         assert!(f.s.dirty);
-        assert_eq!((f.s.image_count(), f.s.placement_count(), f.t.tracked()), (1, 0, 0));
+        assert_eq!((f.s.image_count(), f.s.placement_count(), f.t.tracked()), (2, 1, 1));
+        assert!(f.s.image_by_id(1).is_none());
+        assert!(f.s.placement(PlacementKey::external(2, 1)).is_some());
+    }
+
+    #[test]
+    fn storage_delete_range_includes_unplaced_images_and_max_id() {
+        let mut f = Fixture::three_two();
+        f.add(bytes_image(u32::MAX, 4));
+        f.delete(Delete::Range { free: No, first: 2, last: u32::MAX });
+        assert_eq!((f.s.image_count(), f.s.total_bytes(), f.t.tracked()), (4, 4, 1));
+        f.delete(Delete::Range { free: Yes, first: 2, last: u32::MAX });
+        assert_eq!((f.s.image_count(), f.s.total_bytes(), f.t.tracked()), (1, 0, 1));
+        assert!(f.s.image_by_id(1).is_some());
+    }
+
+    #[test]
+    fn storage_delete_cell_outside_placement_columns() {
+        let mut f = Fixture::hundred();
+        f.delete(Delete::IntersectCell { free: Yes, x: 99, y: 30 });
+        assert!(!f.s.dirty);
+        assert_eq!(f.t.tracked(), 2);
     }
 
     // ghostty graphics_storage.zig:1410 "storage: aspect ratio calculation when only columns or rows specified"
@@ -1146,6 +1216,34 @@ pub(crate) mod tests {
         let mut img = image(id, 1, 1);
         img.data.try_extend_from_slice(&alloc::vec![0u8; n]).unwrap();
         img
+    }
+
+    #[test]
+    fn storage_exact_fit_preserves_replaced_placement_and_stops_eviction() {
+        let mut f = Fixture::new(3, 3, (0, 0));
+        f.s.set_limit(StorageLimit(8), &mut f.t, &mut f.g).unwrap();
+        f.add(bytes_image(1, 4));
+        f.place(1, 1, 0, 0);
+        f.add(bytes_image(2, 4));
+        f.add(bytes_image(1, 4));
+        assert_eq!(f.s.image_count(), 2);
+        f.add(bytes_image(3, 4));
+        assert!(f.s.image_by_id(2).is_none());
+        assert_eq!(f.t.tracked(), 1);
+        f.add(bytes_image(1, 8));
+        assert_eq!(f.s.total_bytes(), 8);
+        assert_eq!(f.s.image_count(), 1);
+        assert_eq!(f.t.tracked(), 1);
+        assert!(f.s.placement(PlacementKey::external(1, 1)).is_some());
+    }
+
+    #[test]
+    fn storage_reset_preserves_disabled_limit() {
+        let mut f = Fixture::new(3, 3, (0, 0));
+        f.s.set_limit(StorageLimit(0), &mut f.t, &mut f.g).unwrap();
+        f.s.reset(&mut f.t);
+        assert!(!f.s.enabled());
+        assert_eq!(f.s.add_image(bytes_image(1, 1), &mut f.t, &mut f.g), Err(OutOfMemory));
     }
 
     /// Inventory §9 "Limits": the byte cap evicts unused images first, then the oldest; an

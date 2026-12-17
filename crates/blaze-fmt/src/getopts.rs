@@ -63,23 +63,6 @@ pub(crate) struct Matches {
     pub(crate) free: Vec<String>,
 }
 
-macro_rules! argument_options {
-    ($($name:ident($mode:ident, $occur:ident)),+ $(,)?) => {
-        $(
-            pub(crate) fn $name(
-                &mut self,
-                short: &'static str,
-                long: &'static str,
-                desc: &str,
-                hint: &str,
-            ) -> &mut Options {
-                self.push(short, long, desc, hint, HasArg::$mode, Occur::$occur);
-                self
-            }
-        )+
-    };
-}
-
 impl Options {
     fn push(
         &mut self,
@@ -110,11 +93,38 @@ impl Options {
         self
     }
 
-    argument_options!(
-        optopt(Yes, Optional),
-        optmulti(Yes, Multi),
-        optflagopt(Maybe, Optional),
-    );
+    pub(crate) fn optopt(
+        &mut self,
+        short: &'static str,
+        long: &'static str,
+        desc: &str,
+        hint: &str,
+    ) -> &mut Self {
+        self.push(short, long, desc, hint, HasArg::Yes, Occur::Optional);
+        self
+    }
+
+    pub(crate) fn optmulti(
+        &mut self,
+        short: &'static str,
+        long: &'static str,
+        desc: &str,
+        hint: &str,
+    ) -> &mut Self {
+        self.push(short, long, desc, hint, HasArg::Yes, Occur::Multi);
+        self
+    }
+
+    pub(crate) fn optflagopt(
+        &mut self,
+        short: &'static str,
+        long: &'static str,
+        desc: &str,
+        hint: &str,
+    ) -> &mut Self {
+        self.push(short, long, desc, hint, HasArg::Maybe, Occur::Optional);
+        self
+    }
 
     fn find(&self, name: &str) -> Option<usize> {
         self.opts
@@ -148,14 +158,15 @@ impl Options {
                     None => names.push((long.to_owned(), None, true)),
                 }
             } else {
-                let shorts: Vec<char> = arg[1..].chars().collect();
-                for (i, c) in shorts.iter().enumerate() {
+                let mut shorts = arg.strip_prefix('-').unwrap_or(&arg).chars();
+                while let Some(c) = shorts.next() {
                     let name = c.to_string();
                     let takes_arg = self
                         .find(&name)
-                        .is_some_and(|id| self.opts[id].hasarg != HasArg::No);
-                    if takes_arg && i + 1 < shorts.len() {
-                        names.push((name, Some(shorts[i + 1..].iter().collect()), false));
+                        .and_then(|id| self.opts.get(id))
+                        .is_some_and(|opt| opt.hasarg != HasArg::No);
+                    if takes_arg && !shorts.as_str().is_empty() {
+                        names.push((name, Some(shorts.as_str().to_owned()), false));
                         break;
                     }
                     names.push((name, None, false));
@@ -165,24 +176,28 @@ impl Options {
                 let Some(id) = self.find(&name) else {
                     return Err(Fail::UnrecognizedOption(name));
                 };
-                let opt = &self.opts[id];
+                let (Some(opt), Some(values)) = (self.opts.get(id), vals.get_mut(id)) else {
+                    return Err(Fail::UnrecognizedOption(name));
+                };
                 let value = match (opt.hasarg, attached) {
                     (HasArg::No, Some(_)) => return Err(Fail::UnexpectedArgument(name)),
                     (HasArg::No, None) => Val::Given,
                     (HasArg::Yes | HasArg::Maybe, Some(value)) => Val::Arg(value),
                     // GNU getopt doesn't take a separate value for an optional long option.
-                    (HasArg::Maybe, None) if was_long || args.peek().is_none_or(|n| is_opt(n)) => {
+                    (HasArg::Maybe, None) if was_long || args.peek().map_or(true, |n| is_opt(n)) => {
                         Val::Given
                     }
                     (HasArg::Yes | HasArg::Maybe, None) => {
-                        let Some(value) = args.next() else {
+                        // In particular, never consume --check as a config path.
+                        // A path beginning with '-' can use --config-path=PATH.
+                        let Some(value) = args.next_if(|word| !is_opt(word)) else {
                             return Err(Fail::ArgumentMissing(name));
                         };
                         Val::Arg(value)
                     }
                 };
-                vals[id].push(value);
-                if opt.occur == Occur::Optional && vals[id].len() > 1 {
+                values.push(value);
+                if opt.occur == Occur::Optional && values.len() > 1 {
                     return Err(Fail::OptionDuplicated(name));
                 }
             }
@@ -263,7 +278,8 @@ impl Matches {
         self.names
             .iter()
             .position(|&(s, l)| l == name || s == name)
-            .map_or(&[], |id| &self.vals[id])
+            .and_then(|id| self.vals.get(id))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn opt_present(&self, name: &str) -> bool {

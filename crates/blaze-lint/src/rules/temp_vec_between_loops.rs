@@ -30,7 +30,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::TempVecBetweenLoops,
     name: "temp-vec-between-loops",
     lint: "temp_vec_between_loops",
-    version: 2,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "temp-vec-between-loops",
@@ -59,13 +59,17 @@ pub(super) fn check_first_loop(
         if v.data.semi >= for1_idx || body1_close >= v.data.block_close {
             continue;
         }
+        // Reject unrelated loops before looking back. Repeated loops sharing
+        // one long setup must not rescan its entire prefix on every visit.
+        if for1_idx - v.data.semi > 4096
+            || !is_pure_vec_populate_loop(view, body1_open + 1, body1_close, v.name)
+        {
+            continue;
+        }
         // `v` must not be touched between its declaration and loop 1, nor in loop 1's header.
         if range_mentions_ident(view, v.data.semi + 1, for1_idx, v.name)
             || range_mentions_ident(view, for1_idx + 1, body1_open, v.name)
         {
-            continue;
-        }
-        if !is_pure_vec_populate_loop(view, body1_open + 1, body1_close, v.name) {
             continue;
         }
         let Some(for2_idx) = matches_temp_vec_second_loop(view, v.name, body1_close, v.data.block_close) else {
@@ -88,6 +92,17 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::TempVecBetweenLoops;
+
+    #[test]
+    fn piped_push_operand_and_comptime_consumers() {
+        assert_eq!(found(R,
+            "fn f() { let mut v = Vec::new(); for x in xs { v.push(x |> map); } for y in v { emit(y); } }",
+            FILE), [("temp-vec-between-loops", "let mut v = Vec::new();")]);
+        none(R, &[
+            "fn f() { let mut v = Vec::new(); for x in xs { v.push(x); } inline for y in v { emit(y); } }",
+            "fn f() { comptime { let mut v = Vec::new(); for x in xs { v.push(x); } for y in v { emit(y); } } }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

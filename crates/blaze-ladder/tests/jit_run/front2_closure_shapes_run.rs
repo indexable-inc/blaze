@@ -311,7 +311,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ");
     println!("DISJOINT CAPTURE: {got:?}");
-    assert_eq!(got, Ok((1712u32 % 256) as u8));
+    assert_eq!(got, Ok(1712u32.to_le_bytes()[0]));
 }
 
 /// An `Fn` closure called directly in a program where no bound names `Fn`: the builder calls

@@ -2,7 +2,7 @@
 //! `ProcRule`, `ResourceLimits`), canonical path/host/CIDR validation, built-in sensitive path /
 //! cloud metadata IP / secret env denials, and safe named presets.
 //!
-//! Zero stored allocators (`cap::Vec` + `&BrandedAlloc<'id, A>` + `DropWith`), zero `unsafe`,
+//! Zero stored allocators (`cap::SmallVec` + `&BrandedAlloc<'id, A>` + `DropWith`), zero `unsafe`,
 //! zero `core::fmt`, zero `as` casts.
 
 #![blaze::sans_io]
@@ -11,7 +11,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 
 use blaze_own::{
-    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, cap::Vec,
+    AllocFailure, Brand, BrandedAlloc, DropWith, Erased, FixedString, cap::SmallVec,
 };
 use blaze_text::{Put, Show, Writes};
 
@@ -26,6 +26,133 @@ pub const MAX_NAME_LEN: usize = 128;
 /// Maximum number of rules per section in a single policy (Rule 18: bounded tables).
 pub const MAX_POLICY_RULES_PER_SECTION: usize = 512;
 
+/// Number of explicit `using` domains, independent of intrinsic effect rows.
+pub const CAP_DOMAIN_BITS: usize = 8;
+
+/// The domains a body requires. Individual operations still need broker grants.
+#[blaze::no_auto]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CapSet(u16);
+
+const _: () = assert!(core::mem::size_of::<CapSet>() <= 2);
+
+impl CapSet {
+    pub const NONE: Self = Self(0);
+    pub const ALLOC: Self = Self(1 << 0);
+    pub const FS: Self = Self(1 << 1);
+    pub const NET: Self = Self(1 << 2);
+    pub const ENV: Self = Self(1 << 3);
+    pub const PROC: Self = Self(1 << 4);
+    pub const STDIO: Self = Self(1 << 5);
+    pub const CLOCK: Self = Self(1 << 6);
+    pub const RNG: Self = Self(1 << 7);
+    pub const ALL: Self = Self((1 << CAP_DOMAIN_BITS) - 1);
+    /// CTFE supplies allocation from its compile-time arena.
+    pub const CTFE_ALLOWED: Self = Self::ALLOC;
+    /// All domains outside the compile-time arena block CTFE.
+    pub const CTFE_FORBIDDEN: Self = Self::ALL.difference(Self::CTFE_ALLOWED);
+
+    /// Canonical names in bit order.
+    pub const DOMAINS: [(&'static str, Self); CAP_DOMAIN_BITS] = [
+        ("alloc", Self::ALLOC),
+        ("fs", Self::FS),
+        ("net", Self::NET),
+        ("env", Self::ENV),
+        ("proc", Self::PROC),
+        ("stdio", Self::STDIO),
+        ("clock", Self::CLOCK),
+        ("rng", Self::RNG),
+    ];
+
+    /// Keep only defined domains.
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "alloc" | "Alloc" => Some(Self::ALLOC),
+            "fs" | "Fs" => Some(Self::FS),
+            "net" | "Net" => Some(Self::NET),
+            "env" | "Env" => Some(Self::ENV),
+            "proc" | "Proc" => Some(Self::PROC),
+            "stdio" | "Stdio" => Some(Self::STDIO),
+            "clock" | "Clock" => Some(Self::CLOCK),
+            "rng" | "Rng" => Some(Self::RNG),
+            _ => None,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Exact capability domains to report in a CTFE refusal.
+    pub const fn ctfe_blocking_caps(self) -> Self {
+        self.intersection(Self::CTFE_FORBIDDEN)
+    }
+
+    /// Whether the compile-time arena supplies every required capability.
+    pub const fn is_ctfe_eligible(self) -> bool {
+        self.ctfe_blocking_caps().is_empty()
+    }
+
+    pub const fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
+
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        other.contains(self)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+const _: () = assert!(
+    CapSet::CTFE_FORBIDDEN.bits()
+        == (CapSet::FS.bits()
+            | CapSet::NET.bits()
+            | CapSet::ENV.bits()
+            | CapSet::PROC.bits()
+            | CapSet::STDIO.bits()
+            | CapSet::CLOCK.bits()
+            | CapSet::RNG.bits())
+);
+
+impl Default for CapSet {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Show for CapSet {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let _ = out.str("using {");
+        let mut separator = "";
+        for (name, domain) in Self::DOMAINS {
+            if self.contains(domain) {
+                let _ = out.str(separator).str(name);
+                separator = ", ";
+            }
+        }
+        let _ = out.str("}");
+    }
+}
+
 /// Validation error for paths, hosts, names, CIDRs, or port ranges.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PathError {
@@ -33,6 +160,8 @@ pub enum PathError {
     Empty,
     /// Input exceeded the fixed byte capacity.
     TooLong,
+    /// Inline storage refused a validated input at this byte capacity.
+    StorageFull(usize),
     /// Input contained a NUL byte or control character.
     ControlByte,
     /// Path was not an absolute canonical POSIX path starting with `/`.
@@ -58,6 +187,10 @@ impl Show for PathError {
         let msg = match self {
             Self::Empty => "empty identifier or path",
             Self::TooLong => "identifier or path exceeds fixed byte cap",
+            Self::StorageFull(cap) => {
+                let _ = out.str("validated input exceeds storage capacity of ").int(*cap).str(" bytes");
+                return;
+            }
             Self::ControlByte => "contains NUL or ASCII control byte",
             Self::NotAbsolute => "path must be absolute (start with '/')",
             Self::DotSegment => "path contains '.' or '..' segment",
@@ -116,6 +249,26 @@ impl Show for CapError {
     }
 }
 
+/// Denials keep the longest prefix of whole characters that fits. Stop at the
+/// first refusal even if a later, shorter character would fit.
+fn denial_prefix<const N: usize>(raw: &str) -> FixedString<N> {
+    let mut prefix = FixedString::<N>::new();
+    for ch in raw.chars() {
+        if prefix.try_push(ch).is_err() {
+            break;
+        }
+    }
+    prefix
+}
+
+#[cfg(test)]
+#[test]
+fn denial_prefix_stops_before_a_split_character() {
+    assert_eq!(denial_prefix::<3>("a€b").as_str(), "a");
+    assert_eq!(denial_prefix::<4>("a€b").as_str(), "a€");
+    assert_eq!(denial_prefix::<5>("a€b").as_str(), "a€b");
+}
+
 /// Canonical absolute POSIX path stored inline with zero heap allocation (up to 256 bytes).
 ///
 /// Guaranteed invariants (verified once at construction, Rule 74):
@@ -133,7 +286,7 @@ impl FixedPath {
     pub fn from_canonical(raw: &str) -> Result<Self, PathError> {
         validate_canonical_path(raw)?;
         let mut inner = FixedString::<MAX_PATH_LEN>::new();
-        inner.try_push_str(raw).map_err(|_| PathError::TooLong)?;
+        inner.try_push_str(raw).map_err(|full| PathError::StorageFull(full.cap))?;
         Ok(Self { inner })
     }
 
@@ -141,15 +294,7 @@ impl FixedPath {
     /// error reporting in [`crate::CapDenied`]. Truncates cleanly at a UTF-8 boundary if longer
     /// than [`MAX_PATH_LEN`].
     pub(crate) fn for_denial_display(raw: &str) -> Self {
-        let mut inner = FixedString::<MAX_PATH_LEN>::new();
-        let mut kept = raw.len().min(MAX_PATH_LEN);
-        while kept > 0 && !raw.is_char_boundary(kept) {
-            kept -= 1;
-        }
-        if let Some(prefix) = raw.get(..kept) {
-            let _ = inner.try_push_str(prefix);
-        }
-        Self { inner }
+        Self { inner: denial_prefix(raw) }
     }
 
     /// Returns the path as a `&str`.
@@ -247,7 +392,7 @@ impl FixedHost {
             raw
         };
         // Strip single trailing DNS root dot if present (and not empty).
-        let trimmed = if unwrapped.len() > 1 && unwrapped.ends_with('.') {
+        let trimmed = if !unwrapped.contains(':') && unwrapped.len() > 1 && unwrapped.ends_with('.') {
             unwrapped.get(..unwrapped.len() - 1).unwrap_or("")
         } else {
             unwrapped
@@ -268,12 +413,31 @@ impl FixedHost {
                 return Err(PathError::InvalidHost);
             }
             let lower = b.to_ascii_lowercase();
-            inner.try_push(char::from(lower)).map_err(|_| PathError::TooLong)?;
+            inner.try_push(char::from(lower)).map_err(|full| PathError::StorageFull(full.cap))?;
         }
-        // Reject leading/trailing dot or consecutive dots.
         let s = inner.as_str();
-        if s.starts_with('.') || s.ends_with('.') || s.contains("..") {
-            return Err(PathError::InvalidHost);
+        if s.contains(':') || raw.starts_with('[') {
+            if parse_ipv6(s).is_none() {
+                return Err(PathError::InvalidHost);
+            }
+        } else {
+            // Reject ambiguous legacy IPv4 spellings (octal, hexadecimal, shortened)
+            // that a resolver could interpret differently from our strict IPv4 parser.
+            let mut numeric = true;
+            for label in s.split('.') {
+                if label.is_empty() || label.len() > 63
+                    || label.starts_with('-') || label.ends_with('-')
+                {
+                    return Err(PathError::InvalidHost);
+                }
+                numeric &= match label.strip_prefix("0x") {
+                    Some(hex) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                    None => label.bytes().all(|b| b.is_ascii_digit()),
+                };
+            }
+            if numeric && parse_ipv4(s).is_none() {
+                return Err(PathError::InvalidHost);
+            }
         }
         Ok(Self { inner })
     }
@@ -296,15 +460,7 @@ impl FixedHost {
 
     /// Best-effort bounded display copy for denial diagnostics.
     pub(crate) fn for_denial_display(raw: &str) -> Self {
-        let mut inner = FixedString::<MAX_HOST_LEN>::new();
-        let mut kept = raw.len().min(MAX_HOST_LEN);
-        while kept > 0 && !raw.is_char_boundary(kept) {
-            kept -= 1;
-        }
-        if let Some(prefix) = raw.get(..kept) {
-            let _ = inner.try_push_str(prefix);
-        }
-        Self { inner }
+        Self { inner: denial_prefix(raw) }
     }
 
     /// Returns the canonical lowercase host string.
@@ -355,7 +511,7 @@ impl FixedName {
             }
         }
         let mut inner = FixedString::<MAX_NAME_LEN>::new();
-        inner.try_push_str(raw).map_err(|_| PathError::TooLong)?;
+        inner.try_push_str(raw).map_err(|full| PathError::StorageFull(full.cap))?;
         Ok(Self { inner })
     }
 
@@ -371,6 +527,10 @@ impl FixedName {
     /// Validates an executable allowlist entry (either a bare program name with no `/` or a
     /// canonical absolute path).
     pub fn from_executable(raw: &str) -> Result<Self, PathError> {
+        // Root is a valid filesystem prefix, but has no executable basename.
+        if raw == "/" {
+            return Err(PathError::Empty);
+        }
         let name = Self::from_name(raw)?;
         if raw.starts_with('/') {
             validate_canonical_path(raw)?;
@@ -382,15 +542,7 @@ impl FixedName {
 
     /// Best-effort bounded display copy for denial diagnostics.
     pub(crate) fn for_denial_display(raw: &str) -> Self {
-        let mut inner = FixedString::<MAX_NAME_LEN>::new();
-        let mut kept = raw.len().min(MAX_NAME_LEN);
-        while kept > 0 && !raw.is_char_boundary(kept) {
-            kept -= 1;
-        }
-        if let Some(prefix) = raw.get(..kept) {
-            let _ = inner.try_push_str(prefix);
-        }
-        Self { inner }
+        Self { inner: denial_prefix(raw) }
     }
 
     /// Returns the name as `&str`.
@@ -493,6 +645,7 @@ impl Show for FsAccess {
 }
 
 /// Fine-grained filesystem capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FsRule {
     pub access: FsAccess,
@@ -540,7 +693,22 @@ pub fn path_matches_prefix_planted(
     canonical_prefix: &str,
     plant: CapPlant,
 ) -> bool {
-    if plant == CapPlant::FsPrefixWithoutSegmentBoundary {
+    // A denial diagnostic can also carry an unvalidated FixedPath. In particular
+    // the empty string would otherwise match every absolute path at byte zero.
+    if validate_canonical_path(canonical_path).is_err()
+        || validate_canonical_path(canonical_prefix).is_err()
+    {
+        return false;
+    }
+    matches_validated_path(canonical_path, canonical_prefix, plant)
+}
+
+fn matches_validated_path(canonical_path: &str, canonical_prefix: &str, plant: CapPlant) -> bool {
+    // Any nonempty segment prefix of a validated path is itself canonical.
+    if canonical_prefix.is_empty() {
+        return false;
+    }
+    if plant.active(CapPlant::FsPrefixWithoutSegmentBoundary) {
         return canonical_path.starts_with(canonical_prefix);
     }
     if canonical_prefix == "/" {
@@ -627,6 +795,7 @@ impl Show for NetKind {
 }
 
 /// Inclusive TCP/UDP port range (`start..=end`).
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PortRange {
     pub start: u16,
@@ -685,6 +854,7 @@ impl Show for PortRange {
 }
 
 /// Canonical IPv4 CIDR block (`addr` masked to `prefix_len`, `prefix_len <= 32`).
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CidrV4 {
     pub addr: [u8; 4],
@@ -711,6 +881,9 @@ impl CidrV4 {
     /// Returns whether this CIDR contains `ip`.
     #[inline]
     pub const fn contains(self, ip: [u8; 4]) -> bool {
+        if self.prefix_len > 32 {
+            return false;
+        }
         let mask = ipv4_prefix_mask(self.prefix_len);
         (u32::from_be_bytes(ip) & mask) == u32::from_be_bytes(self.addr)
     }
@@ -718,7 +891,7 @@ impl CidrV4 {
     /// Returns whether `self` is a superset of (or equal to) `other`.
     #[inline]
     pub const fn contains_cidr(self, other: Self) -> bool {
-        self.prefix_len <= other.prefix_len && self.contains(other.addr)
+        self.prefix_len <= other.prefix_len && other.contains(other.addr) && self.contains(other.addr)
     }
 
     /// Exact intersection of two IPv4 CIDR blocks (always a CIDR block or empty).
@@ -736,14 +909,15 @@ impl CidrV4 {
 
 impl Show for CidrV4 {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let [a, b, c, d] = self.addr;
         let _ = out
-            .int(self.addr[0])
+            .int(a)
             .byte(b'.')
-            .int(self.addr[1])
+            .int(b)
             .byte(b'.')
-            .int(self.addr[2])
+            .int(c)
             .byte(b'.')
-            .int(self.addr[3])
+            .int(d)
             .byte(b'/')
             .int(self.prefix_len);
     }
@@ -795,6 +969,23 @@ impl HostPattern {
             Self::SuffixDomain(suffix) => host_matches_suffix(host, suffix.as_str()),
             Self::LoopbackOnly => is_loopback_host(host),
             Self::CidrV4(cidr) => parse_ipv4(host).is_some_and(|ip| cidr.contains(ip)),
+        }
+    }
+
+    // A mapped socket reaches the same endpoint as native IPv4. Apply denials
+    // across both spellings without extending IPv4 grants to IPv6 sockets.
+    fn denies(&self, host: &str) -> bool {
+        if self.matches_canonical(host) {
+            return true;
+        }
+        let Some(ip) = ipv4_endpoint(host) else {
+            return false;
+        };
+        match self {
+            Self::ExactHost(h) => ipv4_endpoint(h.as_str()) == Some(ip),
+            Self::CidrV4(cidr) => cidr.contains(ip),
+            Self::LoopbackOnly => matches!(ip, [127, ..]),
+            Self::SuffixDomain(_) => false,
         }
     }
 
@@ -887,6 +1078,7 @@ impl Show for HostPattern {
 }
 
 /// Fine-grained network capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NetRule {
     pub kind: NetKind,
@@ -901,15 +1093,52 @@ impl NetRule {
         Self { kind, host, port }
     }
 
+    pub(crate) fn validate(&self) -> Result<(), PathError> {
+        let _ = PortRange::new(self.port.start, self.port.end)?;
+        match self.host {
+            HostPattern::ExactHost(host) => {
+                let _ = canonical_host(host.as_str(), false)?;
+            }
+            HostPattern::SuffixDomain(host) => {
+                let _ = canonical_host(host.as_str(), true)?;
+            }
+            HostPattern::LoopbackOnly => {}
+            HostPattern::CidrV4(cidr) => {
+                let _ = canonical_cidr(cidr.addr, cidr.prefix_len)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Exact set-theoretic intersection of two network rules.
     pub fn intersect(&self, other: &Self) -> Option<Self> {
         if self.kind != other.kind {
             return None;
         }
-        let host = self.host.intersect(&other.host)?;
         let port = self.port.intersect(other.port)?;
+        let host = self.host.intersect(&other.host)?;
         Some(Self { kind: self.kind, host, port })
     }
+}
+
+pub(crate) fn canonical_host(raw: &str, suffix: bool) -> Result<FixedHost, PathError> {
+    let host = if suffix {
+        FixedHost::from_suffix_domain(raw)?
+    } else {
+        FixedHost::from_host(raw)?
+    };
+    if host.as_str() != raw {
+        return Err(PathError::InvalidHost);
+    }
+    Ok(host)
+}
+
+pub(crate) fn canonical_cidr(addr: [u8; 4], prefix_len: u8) -> Result<CidrV4, PathError> {
+    let cidr = CidrV4::new(addr, prefix_len)?;
+    if cidr.addr != addr {
+        return Err(PathError::InvalidHost);
+    }
+    Ok(cidr)
 }
 
 /// Matches a canonical lowercase `host` against a suffix domain on a dot boundary.
@@ -933,9 +1162,10 @@ pub fn host_matches_suffix(host: &str, suffix: &str) -> bool {
 /// Parses a strict dotted-decimal IPv4 address (`a.b.c.d`, no leading zeros except `"0"`).
 pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut octets = [0u8; 4];
-    let mut count: usize = 0;
-    for part in s.split('.') {
-        if count >= 4 || part.is_empty() || part.len() > 3 {
+    let mut parts = s.split('.');
+    for octet in &mut octets {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
             return None;
         }
         if part.len() > 1 && part.starts_with('0') {
@@ -948,11 +1178,9 @@ pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
             }
             val = val * 10 + u16::from(b - b'0');
         }
-        let byte = u8::try_from(val).ok()?;
-        octets[count] = byte;
-        count += 1;
+        *octet = u8::try_from(val).ok()?;
     }
-    if count == 4 { Some(octets) } else { None }
+    if parts.next().is_none() { Some(octets) } else { None }
 }
 
 /// Parses a standard IPv6 literal (with optional `[...]` brackets) into 8 big-endian 16-bit groups.
@@ -962,82 +1190,18 @@ pub fn parse_ipv6(raw: &str) -> Option<[u16; 8]> {
     } else {
         raw
     };
-    if !s.contains(':') {
-        return None;
-    }
-    let mut out = [0u16; 8];
-    if let Some(split_pos) = s.find("::") {
-        let left = s.get(..split_pos)?;
-        let right = s.get(split_pos + 2..)?;
-        // Only one `::` is valid in IPv6.
-        if right.contains("::") {
-            return None;
-        }
-        let mut left_vals = [0u16; 8];
-        let mut left_len: usize = 0;
-        if !left.is_empty() {
-            for part in left.split(':') {
-                if left_len >= 8 {
-                    return None;
-                }
-                left_vals[left_len] = parse_hex_u16(part)?;
-                left_len += 1;
-            }
-        }
-        let mut right_vals = [0u16; 8];
-        let mut right_len: usize = 0;
-        if !right.is_empty() {
-            for part in right.split(':') {
-                if right_len >= 8 {
-                    return None;
-                }
-                right_vals[right_len] = parse_hex_u16(part)?;
-                right_len += 1;
-            }
-        }
-        if left_len + right_len >= 8 {
-            return None;
-        }
-        let mut i: usize = 0;
-        while i < left_len {
-            out[i] = left_vals[i];
-            i += 1;
-        }
-        let right_start = 8 - right_len;
-        let mut j: usize = 0;
-        while j < right_len {
-            out[right_start + j] = right_vals[j];
-            j += 1;
-        }
-        Some(out)
-    } else {
-        let mut idx: usize = 0;
-        for part in s.split(':') {
-            if idx >= 8 {
-                return None;
-            }
-            out[idx] = parse_hex_u16(part)?;
-            idx += 1;
-        }
-        if idx == 8 { Some(out) } else { None }
+    // The core parser also accepts standard IPv6 literals with a dotted IPv4 tail.
+    match s.parse::<core::net::Ipv6Addr>() {
+        Ok(ip) => Some(ip.segments()),
+        Err(_) => None,
     }
 }
 
-fn parse_hex_u16(part: &str) -> Option<u16> {
-    if part.is_empty() || part.len() > 4 {
-        return None;
+fn ipv4_endpoint(host: &str) -> Option<[u8; 4]> {
+    if let Some(v6) = parse_ipv6(host) {
+        return core::net::Ipv6Addr::from(v6).to_ipv4_mapped().map(|ip| ip.octets());
     }
-    let mut val: u16 = 0;
-    for b in part.bytes() {
-        let digit: u16 = match b {
-            b'0'..=b'9' => u16::from(b - b'0'),
-            b'a'..=b'f' => u16::from(b - b'a') + 10,
-            b'A'..=b'F' => u16::from(b - b'A') + 10,
-            _ => return None,
-        };
-        val = (val << 4) | digit;
-    }
-    Some(val)
+    parse_ipv4(host)
 }
 
 /// Returns whether `host` refers to a loopback address (`localhost`, `127.0.0.0/8`, or `::1`).
@@ -1046,7 +1210,7 @@ pub fn is_loopback_host(host: &str) -> bool {
         return true;
     }
     if let Some(ip) = parse_ipv4(host) {
-        return ip[0] == 127;
+        return matches!(ip, [127, ..]);
     }
     if let Some(v6) = parse_ipv6(host) {
         return v6 == [0, 0, 0, 0, 0, 0, 0, 1];
@@ -1063,23 +1227,14 @@ pub fn is_cloud_metadata_host(host: &str) -> bool {
     {
         return true;
     }
-    if let Some(ip) = parse_ipv4(trimmed) {
+    if let Some(ip) = ipv4_endpoint(trimmed) {
         return ip == [169, 254, 169, 254] || ip == [169, 254, 170, 2];
     }
-    if let Some(v6) = parse_ipv6(trimmed) {
-        // AWS EC2 IPv6 IMDS: `fd00:ec2::254`
-        if v6 == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
-            return true;
-        }
-        // IPv4-mapped IPv6 `::ffff:169.254.169.254` (`0xa9fe`, `0xa9fe`)
-        if v6 == [0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe] {
-            return true;
-        }
-    }
-    false
+    parse_ipv6(trimmed) == Some([0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254])
 }
 
 /// Environment variable capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EnvRule {
     pub var_name: FixedName,
@@ -1119,8 +1274,8 @@ pub fn is_secret_looking_env(name: &str) -> bool {
         || ends_with_ascii_ci(name, "_SECRET")
         || ends_with_ascii_ci(name, "_PASSWORD")
         || ends_with_ascii_ci(name, "_PASSWD")
-        || ends_with_ascii_ci(name, "_CREDENTIAL")
-        || ends_with_ascii_ci(name, "_CREDENTIALS")
+        || name.as_bytes().windows(b"_CREDENTIAL".len())
+            .any(|part| part.eq_ignore_ascii_case(b"_CREDENTIAL"))
         || ends_with_ascii_ci(name, "_AUTH")
 }
 
@@ -1148,6 +1303,7 @@ fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
 }
 
 /// Subprocess execution capability rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProcRule {
     pub executable: FixedName,
@@ -1161,6 +1317,7 @@ impl ProcRule {
 }
 
 /// Quantitative resource bounds enforced alongside capabilities.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceLimits {
     /// Maximum linear heap / sandbox memory budget in bytes.
@@ -1170,6 +1327,8 @@ pub struct ResourceLimits {
     /// Maximum concurrent open file descriptors.
     pub max_open_fds: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<ResourceLimits>() <= 24);
 
 impl ResourceLimits {
     /// Default limits for `remote_run_default` (256 MiB, 1B fuel, 16 fds).
@@ -1219,17 +1378,17 @@ impl ResourceLimits {
 /// independently between policies, including during effect-based attenuation.
 #[blaze::linear]
 pub struct PolicyRules<'id, T> {
-    rules: Vec<T>,
+    rules: SmallVec<T>,
     _brand: Brand<'id>,
 }
 
+// The section limit applies before every growth, so both counters fit in u16.
+const _: () = assert!(MAX_POLICY_RULES_PER_SECTION < 1 << 16);
+const _: () = assert!(core::mem::size_of::<PolicyRules<'static, FsRule>>() <= 12);
+
 impl<'id, T: Copy> PolicyRules<'id, T> {
     const fn new() -> Self {
-        Self { rules: Vec::new(), _brand: Brand::PHANTOM }
-    }
-
-    pub fn as_slice(&self) -> &[T] {
-        self.rules.as_slice()
+        Self { rules: SmallVec::new(), _brand: Brand::PHANTOM }
     }
 
     /// Inherit a section without exceeding the manifest rule limit.
@@ -1247,11 +1406,21 @@ impl<'id, T: Copy> PolicyRules<'id, T> {
     }
 }
 
-impl<T> core::ops::Deref for PolicyRules<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
+impl<T> PolicyRules<'_, T> {
+    pub fn as_slice(&self) -> &[T] {
         self.rules.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
     }
 }
 
@@ -1294,7 +1463,62 @@ pub struct CapabilityPolicy<'id> {
     pub limits: ResourceLimits,
 }
 
+// Eight 12-byte sections, 24 bytes of limits and five flags, aligned to eight.
+const _: () = assert!(core::mem::size_of::<CapabilityPolicy<'static>>() <= 128);
+
 impl<'id> CapabilityPolicy<'id> {
+    /// Domain preflight only. Even the pure dependency budget permits bounded allocation
+    /// when its memory limit is positive. Rule denials still apply at each hostcall.
+    pub fn granted_caps(&self) -> CapSet {
+        let mut caps = CapSet::NONE;
+        for (domain, granted) in [
+            (CapSet::ALLOC, self.limits.max_memory_bytes > 0),
+            (CapSet::FS, self.allow_all || !self.fs_allow.is_empty()),
+            (CapSet::NET, self.allow_all || !self.net_allow.is_empty()),
+            (CapSet::ENV, self.allow_all || !self.env_allow.is_empty()),
+            (CapSet::PROC, self.allow_all || !self.proc_allow.is_empty()),
+            (CapSet::STDIO, self.allow_stdio),
+            (CapSet::CLOCK, self.allow_monotonic_clock),
+            (CapSet::RNG, self.allow_deterministic_rng),
+        ] {
+            if granted {
+                caps = caps.union(domain);
+            }
+        }
+        caps
+    }
+
+    /// Reports all missing `using` domains together.
+    pub fn permits_caps(&self, required: CapSet) -> Result<(), CapSet> {
+        let missing = required.difference(self.granted_caps());
+        if missing.is_empty() { Ok(()) } else { Err(missing) }
+    }
+
+    /// Only explicit allocation and descriptor-using domains raise the baseline budgets.
+    pub const fn limits_for_caps(caps: CapSet) -> ResourceLimits {
+        let mut limits = ResourceLimits::pure_dependency();
+        let dev = ResourceLimits::workspace_dev_default();
+        if caps.contains(CapSet::ALLOC) {
+            limits.max_memory_bytes = dev.max_memory_bytes;
+        }
+        let descriptors = CapSet::FS.union(CapSet::NET).union(CapSet::STDIO).union(CapSet::PROC);
+        if !caps.intersection(descriptors).is_empty() {
+            limits.max_open_fds = dev.max_open_fds;
+        }
+        limits
+    }
+
+    /// Builds a standalone policy. Rule-based domains require explicit allowlists.
+    pub const fn for_caps(caps: CapSet) -> Self {
+        Self {
+            allow_stdio: caps.contains(CapSet::STDIO),
+            allow_monotonic_clock: caps.contains(CapSet::CLOCK),
+            allow_deterministic_rng: caps.contains(CapSet::RNG),
+            limits: Self::limits_for_caps(caps),
+            ..Self::pure_dependency()
+        }
+    }
+
     /// **DENY-ALL** default for remote/untrusted runs: stdio + monotonic clock + deterministic
     /// RNG only; zero FS, zero Net, zero Env, zero Proc; built-in denials active.
     pub const fn remote_run_default() -> Self {
@@ -1307,7 +1531,7 @@ impl<'id> CapabilityPolicy<'id> {
         }
     }
 
-    /// **ZERO capabilities (`NONE`)** for third-party transitive dependencies!
+    /// No host access for third-party transitive dependencies.
     /// Denies stdio, clock, RNG, FS, Net, Env, and Proc by default.
     pub const fn pure_dependency() -> Self {
         Self {
@@ -1345,14 +1569,26 @@ impl<'id> CapabilityPolicy<'id> {
         workspace_root: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let mut policy = LinearGuard::new(Self::remote_run_default(), |p: Self| p.free(alloc));
-        policy.limits = ResourceLimits::workspace_dev_default();
-        policy.allow_fs(FsRule::new(FsAccess::ReadWrite, workspace_root)?, alloc)?;
-        const SAFE_ENVS: [&str; 4] = ["TERM", "LANG", "TZ", "NO_COLOR"];
-        for var in SAFE_ENVS {
-            policy.allow_env(EnvRule::new(var)?, alloc)?;
-        }
-        Ok(LinearGuard::dismiss(policy))
+        let rule = FsRule::new(FsAccess::ReadWrite, workspace_root)?;
+        Self::remote_run_default().try_populate(alloc, |policy| {
+            policy.limits = ResourceLimits::workspace_dev_default();
+            policy.allow_fs(rule, alloc)?;
+            for var in ["TERM", "LANG", "TZ", "NO_COLOR"] {
+                policy.allow_env(EnvRule::new(var)?, alloc)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Publish the completed policy or release every partially filled section.
+    pub(crate) fn try_populate<A: Allocator, E>(
+        #[blaze::consumes] self,
+        alloc: &BrandedAlloc<'id, A>,
+        populate: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut policy = crate::Scoped::new(self, alloc);
+        populate(&mut policy)?;
+        Ok(policy.into_inner())
     }
 
     /// Deep-clones this policy into `alloc` with zero leaks on OOM.
@@ -1369,16 +1605,62 @@ impl<'id> CapabilityPolicy<'id> {
             limits: self.limits,
             ..Self::pure_dependency()
         };
-        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
-        out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
-        out.fs_deny.try_extend_from_slice(alloc, self.fs_deny.as_slice())?;
-        out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
-        out.net_deny.try_extend_from_slice(alloc, self.net_deny.as_slice())?;
-        out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
-        out.env_deny.try_extend_from_slice(alloc, self.env_deny.as_slice())?;
-        out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
-        out.proc_deny.try_extend_from_slice(alloc, self.proc_deny.as_slice())?;
-        Ok(LinearGuard::dismiss(out))
+        self.copy_rules_to(out, CapSet::ALL, alloc)
+    }
+
+    /// Retains only explicit rules in selected domains, never the blanket `allow_all`.
+    /// Empty requests need no rule copies because all host access is already denied.
+    pub fn attenuate_to_caps<A: Allocator>(
+        &self,
+        caps: CapSet,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CapError> {
+        let mut out = Self::for_caps(caps);
+        out.limits = out.limits.attenuate(self.limits);
+        if caps.is_empty() {
+            return Ok(out);
+        }
+        out.allow_stdio &= self.allow_stdio;
+        out.allow_monotonic_clock &= self.allow_monotonic_clock;
+        out.allow_deterministic_rng &= self.allow_deterministic_rng;
+        self.copy_rules_to(out, caps, alloc)
+    }
+
+    /// Appends explicit denials to a policy under construction. On error earlier
+    /// sections may have been copied, so keep the destination guarded until success.
+    pub fn copy_denies_from<A: Allocator>(
+        &mut self,
+        parent: &Self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CapError> {
+        self.fs_deny.try_extend_from_slice(alloc, parent.fs_deny.as_slice())?;
+        self.net_deny.try_extend_from_slice(alloc, parent.net_deny.as_slice())?;
+        self.env_deny.try_extend_from_slice(alloc, parent.env_deny.as_slice())?;
+        self.proc_deny.try_extend_from_slice(alloc, parent.proc_deny.as_slice())?;
+        Ok(())
+    }
+
+    fn copy_rules_to<A: Allocator>(
+        &self,
+        out: Self,
+        caps: CapSet,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CapError> {
+        out.try_populate(alloc, |out| {
+            if caps.contains(CapSet::FS) {
+                out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
+            }
+            if caps.contains(CapSet::NET) {
+                out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
+            }
+            if caps.contains(CapSet::ENV) {
+                out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
+            }
+            if caps.contains(CapSet::PROC) {
+                out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
+            }
+            out.copy_denies_from(self, alloc)
+        })
     }
 
     /// Adds a filesystem allow rule (deduplicated).
@@ -1387,6 +1669,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: FsRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        validate_canonical_path(rule.canonical_prefix.as_str())?;
         push_unique(&mut self.fs_allow, rule, alloc)
     }
 
@@ -1396,6 +1679,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: FsRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        validate_canonical_path(rule.canonical_prefix.as_str())?;
         push_unique(&mut self.fs_deny, rule, alloc)
     }
 
@@ -1405,6 +1689,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: NetRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        rule.validate()?;
         push_unique(&mut self.net_allow, rule, alloc)
     }
 
@@ -1414,6 +1699,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: NetRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        rule.validate()?;
         push_unique(&mut self.net_deny, rule, alloc)
     }
 
@@ -1423,6 +1709,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: EnvRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        let _ = FixedName::from_env_name(rule.var_name.as_str())?;
         push_unique(&mut self.env_allow, rule, alloc)
     }
 
@@ -1432,6 +1719,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: EnvRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        let _ = FixedName::from_env_name(rule.var_name.as_str())?;
         push_unique(&mut self.env_deny, rule, alloc)
     }
 
@@ -1441,6 +1729,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: ProcRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        let _ = FixedName::from_executable(rule.executable.as_str())?;
         push_unique(&mut self.proc_allow, rule, alloc)
     }
 
@@ -1450,10 +1739,11 @@ impl<'id> CapabilityPolicy<'id> {
         rule: ProcRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        let _ = FixedName::from_executable(rule.executable.as_str())?;
         push_unique(&mut self.proc_deny, rule, alloc)
     }
 
-    /// Returns whether this policy has zero capabilities (pure dependency isolation).
+    /// Returns whether this policy has no host access, independent of memory and fuel.
     pub fn is_pure_dependency(&self) -> bool {
         !self.allow_all
             && !self.allow_stdio
@@ -1500,7 +1790,7 @@ impl<'id> CapabilityPolicy<'id> {
         // Explicit deny ALWAYS beats allow.
         for rule in self.fs_deny.as_slice() {
             if rule.access.allows(bit)
-                && path_matches_prefix_planted(canonical_path, rule.canonical_prefix.as_str(), plant)
+                && matches_validated_path(canonical_path, rule.canonical_prefix.as_str(), plant)
             {
                 return Err(FsDenyCause::ExplicitDeny);
             }
@@ -1510,7 +1800,7 @@ impl<'id> CapabilityPolicy<'id> {
         }
         for rule in self.fs_allow.as_slice() {
             if rule.access.allows(bit)
-                && path_matches_prefix_planted(canonical_path, rule.canonical_prefix.as_str(), plant)
+                && matches_validated_path(canonical_path, rule.canonical_prefix.as_str(), plant)
             {
                 return Ok(());
             }
@@ -1526,17 +1816,17 @@ impl<'id> CapabilityPolicy<'id> {
         port: u16,
         plant: CapPlant,
     ) -> Result<(), NetDenyCause> {
-        let canonical = FixedHost::from_host(raw_host).map_err(|_| NetDenyCause::InvalidHost)?;
+        let canonical = FixedHost::from_host(raw_host).map_err(NetDenyCause::InvalidHost)?;
         let host = canonical.as_str();
         if self.enforce_builtin_denies
-            && plant != CapPlant::SkipMetadataIpDeny
+            && !plant.active(CapPlant::SkipMetadataIpDeny)
             && is_cloud_metadata_host(host)
         {
             return Err(NetDenyCause::CloudMetadataIp);
         }
         // Explicit deny ALWAYS beats allow.
         for rule in self.net_deny.as_slice() {
-            if rule.kind == kind && rule.port.contains(port) && rule.host.matches_canonical(host) {
+            if rule.kind == kind && rule.port.contains(port) && rule.host.denies(host) {
                 return Err(NetDenyCause::ExplicitDeny);
             }
         }
@@ -1603,14 +1893,16 @@ impl<'id> CapabilityPolicy<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let erased = Erased::new(alloc.alloc());
-        self.fs_allow.rules.drop_with(erased.handle());
-        self.fs_deny.rules.drop_with(erased.handle());
-        self.net_allow.rules.drop_with(erased.handle());
-        self.net_deny.rules.drop_with(erased.handle());
-        self.env_allow.rules.drop_with(erased.handle());
-        self.env_deny.rules.drop_with(erased.handle());
-        self.proc_allow.rules.drop_with(erased.handle());
-        self.proc_deny.rules.drop_with(erased.handle());
+        let handle = erased.handle();
+        // Bind in reverse so unwinding preserves the remaining teardown order.
+        let _proc_deny = crate::Scoped::new(self.proc_deny.rules, handle);
+        let _proc_allow = crate::Scoped::new(self.proc_allow.rules, handle);
+        let _env_deny = crate::Scoped::new(self.env_deny.rules, handle);
+        let _env_allow = crate::Scoped::new(self.env_allow.rules, handle);
+        let _net_deny = crate::Scoped::new(self.net_deny.rules, handle);
+        let _net_allow = crate::Scoped::new(self.net_allow.rules, handle);
+        let _fs_deny = crate::Scoped::new(self.fs_deny.rules, handle);
+        let _fs_allow = crate::Scoped::new(self.fs_allow.rules, handle);
     }
 }
 
@@ -1632,7 +1924,7 @@ pub enum FsDenyCause {
 /// Internal network evaluation denial cause.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NetDenyCause {
-    InvalidHost,
+    InvalidHost(PathError),
     CloudMetadataIp,
     ExplicitDeny,
     NotAllowed,

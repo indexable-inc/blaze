@@ -5,6 +5,7 @@
 //! so the Fast tier's code keeps them in registers. Each pass is validated as a tier is:
 //! evaluator equality on generated programs, and a planted wrong rewrite caught.
 //!
+//! - [`stack_promo()`]: bounded heap-to-stack promotion in the symbol-aware Opt pipeline.
 //! - [`sroa`]: scalar replacement of slots whose address does not escape.
 //! - `prop`: copy and constant propagation, folding by the evaluator's arithmetic ([`propagate`]).
 //! - `dce`: dead code and trivial branches ([`dead`]), and the rewrite every pass makes its output with.
@@ -12,7 +13,178 @@
 
 use core::fmt;
 
-use crate::{BuildError, VerifyError};
+use crate::{AlgebraicLaws, BuildError, Flags, Op, Ty, VerifyError, View};
+use blaze_ids::ContentId;
+use crate::body::{Bodies, BodyId};
+use crate::func::{ParamKind, RefId, RefKind, RefRec, SigId};
+use crate::{guard_filled as scratch_filled, scratch_vec};
+
+#[cfg(test)]
+use crate::tests::must_ok;
+
+/// Domain for the versioned encoding of an algebraic law certificate.
+pub const ALGEBRAIC_LAW_CERT_DOMAIN: &str = "blaze v1 algebraic-law-cert";
+
+/// Bind a verifier's witness to the exact call subject, law bits and optional identity.
+pub fn algebraic_law_cert_digest(
+    callee: ContentId,
+    laws: AlgebraicLaws,
+    identity_const: Option<u64>,
+    witness_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blaze_blake3::Hasher::new_derive_key(ALGEBRAIC_LAW_CERT_DOMAIN);
+    hasher.update(&callee.0);
+    hasher.update(&[laws.bits()]);
+    if let Some(value) = identity_const {
+        hasher.update(&[1]);
+        hasher.update(&value.to_le_bytes());
+    } else {
+        hasher.update(&[0]);
+    }
+    hasher.update(&witness_digest);
+    hasher.finalize()
+}
+
+/// Evidence for one verified function and the exact identity bit pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallAlgebraicSpec {
+    callee: ContentId,
+    laws: AlgebraicLaws,
+    identity_const: Option<u64>,
+    proof_digest: [u8; 32],
+}
+
+impl CallAlgebraicSpec {
+    /// Validate the structural binding of the witness to the callee, laws and identity.
+    ///
+    /// `blaze-lir` has no Cargo dependency on `blaze-verify`. The trusted verifier
+    /// `blaze-verify::VerifiedLawSet::algebraic_law_cert` mints the
+    /// `(witness_digest, cert_digest)` pair using the shared [`ALGEBRAIC_LAW_CERT_DOMAIN`].
+    /// The verifier remains responsible for proving the laws.
+    pub fn verified(
+        callee: ContentId,
+        laws: AlgebraicLaws,
+        identity_const: Option<u64>,
+        witness_digest: [u8; 32],
+        cert_digest: [u8; 32],
+    ) -> Option<Self> {
+        if (!laws.is_empty() && witness_digest == [0; 32])
+            || cert_digest != algebraic_law_cert_digest(callee, laws, identity_const, witness_digest)
+        {
+            return None;
+        }
+        Some(Self { callee, laws, identity_const, proof_digest: witness_digest })
+    }
+
+    pub const fn callee(self) -> ContentId { self.callee }
+    pub const fn laws(self) -> AlgebraicLaws { self.laws }
+    pub const fn identity_const(self) -> Option<u64> { self.identity_const }
+    pub const fn proof_digest(self) -> [u8; 32] { self.proof_digest }
+}
+
+#[derive(Clone, Copy)]
+struct CallScope<'a> {
+    ops: &'a [u8],
+    refs: &'a [RefRec],
+    root: BodyId,
+    bodies: &'a dyn Bodies,
+}
+
+/// Keep rows in content order for logarithmic lookup. Duplicate subjects
+/// grant no laws. Bind the table with [`Self::for_body`] for standalone passes.
+#[derive(Clone, Copy)]
+pub struct AlgebraicLawTable<'a> {
+    rows: &'a [CallAlgebraicSpec],
+    sorted: bool,
+    scope: Option<CallScope<'a>>,
+}
+
+impl fmt::Debug for AlgebraicLawTable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlgebraicLawTable")
+            .field("rows", &self.rows)
+            .field("root", &self.scope.map(|scope| scope.root))
+            .finish()
+    }
+}
+
+impl<'a> AlgebraicLawTable<'a> {
+    pub const EMPTY: Self = Self { rows: &[], sorted: true, scope: None };
+
+    pub fn new(rows: &'a [CallAlgebraicSpec]) -> Self {
+        let sorted = rows.iter().zip(rows.iter().skip(1)).all(|(a, b)| a.callee <= b.callee);
+        Self { rows, sorted, scope: None }
+    }
+
+    /// Bind the caller's identity to the borrowed code and reference columns.
+    /// Rebind for each root. Two roots can share the exact same LIR storage,
+    /// in which case only the caller can distinguish them.
+    pub fn for_body<'b>(
+        self, view: View<'b>, root: BodyId, bodies: &'b dyn Bodies,
+    ) -> AlgebraicLawTable<'b> where 'a: 'b {
+        AlgebraicLawTable {
+            rows: self.rows, sorted: self.sorted,
+            scope: Some(CallScope { ops: view.ops, refs: view.refs, root, bodies }),
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn lookup(self, callee: ContentId) -> Option<CallAlgebraicSpec> {
+        if self.sorted {
+            let first = self.rows.partition_point(|row| row.callee < callee);
+            let (row, rest) = self.rows.get(first..)?.split_first()?;
+            return (row.callee == callee && !rest.first().is_some_and(|r| r.callee == callee))
+                .then_some(*row);
+        }
+        let mut rows = self.rows.iter().filter(|row| row.callee == callee);
+        let row = *rows.next()?;
+        rows.next().is_none().then_some(row)
+    }
+
+    /// Shared gate for graph rewrites, tree formation and reduction planning.
+    fn binary(self, view: &View<'_>, inst: usize) -> Option<(CallAlgebraicSpec, RefId, [u32; 2])> {
+        if self.is_empty() || view.op(inst) != Op::Call || !view.flags(inst).contains(Flags::PURE) {
+            return None;
+        }
+        let at = to_idx(*view.data.get(inst)?);
+        let &[callee, sig, 2, left, right, ..] = view.extra.get(at..)? else { return None };
+        let scope = self.scope?;
+        let reference = RefId(callee);
+        if !core::ptr::eq(scope.ops, view.ops) || !core::ptr::eq(scope.refs, view.refs)
+            || RefKind::from_word(view.try_reference(reference)?.kind) != Some(RefKind::Func)
+        {
+            return None;
+        }
+        let spec = self.lookup(scope.bodies.callee_content(scope.root, reference)?)?;
+        let sig = view.try_sig(SigId(sig))?;
+        let ty = Ty(*view.tys.get(inst)?);
+        if spec.laws.is_empty() || sig.bits != 0 || sig.params.len() != 2 || sig.rets.len() != 1
+            || !ty.is_scalar() || !(ty.is_int() || ty.is_float())
+            || !sig.params.iter().chain(sig.rets).all(|p| p.kind == ParamKind::Value.to_byte() && p.ty == ty.0)
+            // A new intermediate might violate a narrower argument domain.
+            || sig.params.iter().any(|p| view.facts(p).is_some_and(|facts| facts.range != 0))
+            || view.tys.get(to_idx(left)) != Some(&ty.0) || view.tys.get(to_idx(right)) != Some(&ty.0)
+        {
+            return None;
+        }
+        Some((spec, reference, [left, right]))
+    }
+}
+
+impl Default for AlgebraicLawTable<'_> {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl<T> AsMut<[T]> for crate::GuardedVec<'_, T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
 
 #[cfg(any(test, feature = "cert"))]
 use blaze_own::{Alloc, DropWith, cap, replace_linear};
@@ -71,17 +243,68 @@ mod counted;
 pub(crate) mod dce;
 mod decode;
 pub mod devirt;
-pub mod escape;
+#[path = "escape.rs"]
+mod escape_analysis;
+
+/// The Opt emitter resolves external names before bulk-memory scalarization and SROA.
+/// A bare LIR view only carries reference indices, so the linear stage cannot
+/// distinguish an allocation from an arbitrary pointer-returning call.
+pub mod escape {
+    use core::alloc::Allocator;
+
+    use super::SimplifyError;
+    pub(crate) use super::escape_analysis::escape_sources;
+    pub use super::escape_analysis::{
+        AllocRole, EscapeOutput, EscapeStats, EscapeSummary, summarize_escape,
+    };
+    use super::stack_promo::{StackAllocRole, stack_promo};
+    use crate::View;
+
+    /// Preserve the emitter's counters. For zeroing allocators or per-reason
+    /// refusal counts, use [`super::stack_promo::stack_promo`] directly.
+    pub fn promote_heap_to_stack<A: Allocator + Copy>(
+        view: View<'_>,
+        classify_ref: impl Fn(u32) -> AllocRole,
+        alloc: A,
+    ) -> Result<EscapeOutput<A>, SimplifyError> {
+        // Callers can explicitly classify a size-only allocator. The symbol
+        // classifier does not grant that role to malloc by name.
+        // Reject extra allocator or context arguments for either ABI.
+        let classify = |id, arity| {
+            let role = classify_ref(id);
+            let expected = match role {
+                AllocRole::Alloc { size_arg: 0, align_arg: None } => arity == 1,
+                AllocRole::Alloc { size_arg: 0, align_arg: Some(1) } => arity == 2,
+                AllocRole::Dealloc { ptr_arg: 0 } => arity == 1 || arity == 3,
+                AllocRole::Alloc { .. } | AllocRole::Dealloc { .. }
+                | AllocRole::EscapingCall | AllocRole::NonEscapingCall => false,
+            };
+            StackAllocRole::Ordinary(if expected { role } else { AllocRole::EscapingCall })
+        };
+        let out = stack_promo(view, classify, alloc)?;
+        Ok(EscapeOutput {
+            func: out.func,
+            stats: EscapeStats {
+                allocations_analyzed: out.stats.candidates,
+                promoted_to_stack: out.stats.promoted,
+                deallocs_elided: out.stats.deallocs_elided,
+            },
+        })
+    }
+}
 pub mod gemm;
+pub mod heapfwd;
 pub mod ifconv;
 pub mod jump_thread;
 pub mod licm;
 pub mod loopnest;
 pub mod mach_egraph;
 pub mod memssa;
+pub mod modiv;
 pub mod modulo_sched;
 pub mod prefetch;
 mod prop;
+mod reassoc;
 pub mod reg_budget;
 pub mod rules;
 pub mod rvsdg;
@@ -92,6 +315,7 @@ pub mod slp;
 pub mod soa;
 pub mod sroa;
 pub mod stack_color;
+pub mod stack_promo;
 mod stage;
 pub mod stream_fusion;
 pub mod superopt;
@@ -103,7 +327,7 @@ pub mod validate;
 pub mod value_info;
 pub mod vectorize;
 
-pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize};
+pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize, aegraph_optimize_with_laws};
 pub use alias::{
     BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr,
     may_alias_base_objs, provably_noalias_bases, provably_noalias_bases_with_escape,
@@ -124,18 +348,26 @@ pub use coro_opt::{
     CoroFramePlan, CoroFrameSlot, CoroFrameStats, pack_coroutine_frame_colored,
 };
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
-pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
-pub use escape::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape};
+pub use devirt::{
+    DevirtOutput, DevirtStats, IndirectTarget, VtableMethodOffset, VtableSlotOffset,
+    find_vtable_load_slot, speculative_devirt,
+};
+// LTO has its own interprocedural escape summaries and larger layout budget.
+pub use escape_analysis::{
+    AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape,
+};
 pub use gemm::{
     GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
     SME2_GEMM_I8_I32_INTRINSIC, SME2_GEMM_U8_U32_INTRINSIC, optimize_gemm_loops,
 };
+pub use heapfwd::{HeapFwdCallRole, HeapFwdOutput, HeapFwdStats, forward_readonly_heap_clones};
 pub use ifconv::{IfConvOutput, IfConvStats, if_convert};
 pub use jump_thread::thread_jumps;
 pub use licm::hoist_loop_invariants;
+pub use modiv::{ModIvOutput, ModIvStats, reduce_mod_ivs};
 pub use loopnest::{LoopNestOutput, LoopNestStats, fuse_adjacent_loops, interchange_and_tile_loops};
 pub use mach_egraph::{
-    AppleM5PortModel, CacheDecodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
+    AppleM5PortModel, CacheDecodeError, CacheEncodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
     SuperoptCache, optimize_mach_egraph,
 };
 pub use memssa::{
@@ -148,9 +380,10 @@ pub use prefetch::{
     insert_software_prefetch,
 };
 pub use prop::{Plant, propagate, propagate_planted};
+pub use reassoc::{reassociate, reassociate_with_laws};
 pub use reg_budget::{
-    OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_opportunistic_inlining,
-    plan_ssa_regalloc,
+    OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_ssa_regalloc,
+    visit_opportunistic_inline_sites,
 };
 pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
@@ -169,7 +402,8 @@ pub use simd_idioms::{
 pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vectorize_memchr_loops};
 pub use soa::{SoaOutput, SoaStats, rewrite_local_aos_to_soa};
 pub use sroa::scalar_replace;
-pub use stage::{simplify, simplify_linear};
+pub use stack_promo::{StackAllocRole, StackPromoOutput, StackPromoStats, stack_promo};
+pub use stage::{TrapOrigin, bind_traps, restore_traps, simplify, simplify_linear, simplify_with_laws};
 pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
@@ -182,18 +416,35 @@ pub use unswitch::{UnswitchOutput, UnswitchStats, unswitch_loops};
 pub use validate::{
     Counterexample, OutcomeSummary, ValidationOpts, ValidationReport, prove_i8_rewrite_exact, validate_equivalence,
 };
-pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_vectorize_loops_with_width, vectorize_iv_div_loops};
+pub use vectorize::{
+    ParallelCallReduction, ReductionOrder, VectorizeOutput, VectorizeStats,
+    auto_vectorize_loops, auto_vectorize_loops_with_width, recognize_parallel_call_reductions,
+    vectorize_iv_div_loops,
+};
 
 #[cfg(test)]
 mod diff_fuzz_tests;
 #[cfg(test)]
 mod functional_opt_tests;
 #[cfg(test)]
+mod heapfwd_tests;
+#[cfg(test)]
+mod modiv_tests;
+#[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod reassoc_tests;
 #[cfg(test)]
 mod sound_tests;
 #[cfg(test)]
 mod sroa_tests;
+
+#[cfg(test)]
+fn defined_param(ty: crate::Ty) -> crate::builder::Param {
+    let mut param = crate::builder::Param::of(ty);
+    param.facts.bits = crate::func::ParamFactsRec::NOUNDEF;
+    param
+}
 
 #[inline]
 fn to_idx(v: u32) -> usize {

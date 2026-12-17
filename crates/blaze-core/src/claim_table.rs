@@ -64,7 +64,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, cap::Vec, replace_linear};
 
 use crate::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -118,6 +118,7 @@ pub struct Claim<'t, A: Allocator> {
 /// A claim's slot and its abandonment path.
 struct Owned<'t, A: Allocator> {
     table: &'t ClaimTable<A>,
+    slot: &'t Slot,
     at: At,
     me: TaskId,
     /// Whether the slot is still this value's to end: cleared by the publish.
@@ -130,7 +131,7 @@ impl<A: Allocator> Drop for Owned<'_, A> {
             return;
         }
         // An unwind past the claim: published as abandoned, its waiters kept as orphans.
-        let slot = &self.table.slots[self.at.0 as usize];
+        let slot = self.slot;
         let head = self.table.close(slot, state(DONE, 0) | ABANDONED);
         if is_waiter(head) {
             slot.orphans.store(head, SeqCst);
@@ -155,9 +156,9 @@ impl<'t, A: Allocator> Claim<'t, A> {
     pub fn publish(self, value: u32) -> Woken<'t, A> {
         let Claim { mut owned } = self;
         owned.armed = false;
-        let slot = &owned.table.slots[owned.at.0 as usize];
+        let slot = owned.slot;
         let head = owned.table.close(slot, state(DONE, value));
-        Woken { rest: Rest { table: owned.table, at: Some(owned.at), next: head, scan: None } }
+        Woken { rest: Rest { table: owned.table, slot: Some(slot), next: head, scan: None } }
     }
 }
 
@@ -238,8 +239,8 @@ const CLAIMED: u64 = 2;
 const DONE: u64 = 3;
 const ABANDONED: u64 = 1 << 32;
 
-const fn state(tag: u64, low: u32) -> u64 {
-    (tag << TAG) | low as u64
+fn state(tag: u64, low: u32) -> u64 {
+    (tag << TAG) | u64::from(low)
 }
 
 const fn tag_of(word: u64) -> u64 {
@@ -247,7 +248,8 @@ const fn tag_of(word: u64) -> u64 {
 }
 
 const fn low_of(word: u64) -> u32 {
-    word as u32
+    let [a, b, c, d, ..] = word.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 const fn abandoned(word: u64) -> bool {
@@ -283,10 +285,18 @@ struct TaskRow {
 
 /// The table. See the module's doc.
 pub struct ClaimTable<A: Allocator> {
-    slots: Vec<Slot, A>,
-    tasks: Vec<TaskRow, A>,
+    alloc: Erased<A>,
+    slots: Vec<Slot>,
+    tasks: Vec<TaskRow>,
     mask: u32,
     plant: ClaimPlant,
+}
+
+impl<A: Allocator> Drop for ClaimTable<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.slots, Vec::new()).drop_with(self.alloc.handle());
+        replace_linear(&mut self.tasks, Vec::new()).drop_with(self.alloc.handle());
+    }
 }
 
 impl<A: Allocator> ClaimTable<A> {
@@ -314,21 +324,26 @@ impl<A: Allocator> ClaimTable<A> {
     {
         let refused = ClaimError::Memory { slots, tasks };
         let capacity = slots.max(1).checked_next_power_of_two().ok_or(refused)?;
-        let mut slot_rows = Vec::try_with_capacity_in(capacity as usize, alloc.clone()).map_err(|_| refused)?;
-        for _ in 0..capacity {
-            let slot = Slot {
-                key: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-                state: AtomicU64::new(state(EMPTY, 0)),
-                waiters: AtomicU64::new(NO_WAITER),
-                orphans: AtomicU64::new(NO_WAITER),
-            };
-            slot_rows.try_push(slot).map_err(|_| refused)?;
+        let mut table = Self {
+            alloc: Erased::new(alloc), slots: Vec::new(), tasks: Vec::new(), mask: capacity - 1, plant,
+        };
+        with alloc = table.alloc.handle() {
+            table.slots.try_reserve_exact(usize::try_from(capacity).map_err(|_| refused)?).map_err(|_| refused)?;
+            table.tasks.try_reserve_exact(usize::try_from(tasks).map_err(|_| refused)?).map_err(|_| refused)?;
+            for _ in 0..capacity {
+                let slot = Slot {
+                    key: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+                    state: AtomicU64::new(state(EMPTY, 0)),
+                    waiters: AtomicU64::new(NO_WAITER),
+                    orphans: AtomicU64::new(NO_WAITER),
+                };
+                table.slots.push(slot);
+            }
+            for _ in 0..tasks {
+                table.tasks.push(TaskRow { waiting_on: AtomicU64::new(0), next: AtomicU64::new(0) });
+            }
         }
-        let mut task_rows = Vec::try_with_capacity_in(tasks as usize, alloc).map_err(|_| refused)?;
-        for _ in 0..tasks {
-            task_rows.try_push(TaskRow { waiting_on: AtomicU64::new(0), next: AtomicU64::new(0) }).map_err(|_| refused)?;
-        }
-        Ok(ClaimTable { slots: slot_rows, tasks: task_rows, mask: capacity - 1, plant })
+        Ok(table)
     }
 
     /// The number of slots.
@@ -337,11 +352,13 @@ impl<A: Allocator> ClaimTable<A> {
     }
 
     fn task(&self, task: TaskId) -> Result<&TaskRow, ClaimError> {
-        self.tasks.get(task.0 as usize).ok_or(ClaimError::NoSuchTask { task, tasks: self.tasks.len() as u32 })
+        let missing = ClaimError::NoSuchTask { task, tasks: u32::try_from(self.tasks.len()).unwrap_or(u32::MAX) };
+        self.tasks.get(usize::try_from(task.0).map_err(|_| missing)?).ok_or(missing)
     }
 
     fn slot(&self, at: At) -> Result<&Slot, ClaimError> {
-        self.slots.get(at.0 as usize).ok_or(ClaimError::NoSuchSlot { at, capacity: self.capacity() })
+        let missing = ClaimError::NoSuchSlot { at, capacity: self.capacity() };
+        self.slots.get(usize::try_from(at.0).map_err(|_| missing)?).ok_or(missing)
     }
 
     fn holds(slot: &Slot, key: Key) -> bool {
@@ -351,10 +368,11 @@ impl<A: Allocator> ClaimTable<A> {
     /// The key's slot for `me`: taken if the key is new (`Mine`), else how it stands.
     pub fn claim(&self, key: Key, me: TaskId) -> Result<Claimed<'_, A>, ClaimError> {
         self.task(me)?;
-        let start = key.0[0] as u32 & self.mask;
+        let [first, ..] = key.0;
+        let start = low_of(first) & self.mask;
         for probe in 0..self.capacity() {
             let at = At(start.wrapping_add(probe) & self.mask);
-            let slot = &self.slots[at.0 as usize];
+            let slot = self.slot(at)?;
             let mut spins = 0;
             loop {
                 let word = slot.state.load(SeqCst);
@@ -365,7 +383,9 @@ impl<A: Allocator> ClaimTable<A> {
                                 slot.state.store(state(RESERVING, me.0), SeqCst);
                                 true
                             }
-                            _ => slot.state.compare_exchange(word, state(RESERVING, me.0), SeqCst, SeqCst).is_ok(),
+                            ClaimPlant::None | ClaimPlant::WalkBeforeEdge | ClaimPlant::CloseByLoad => {
+                                slot.state.compare_exchange(word, state(RESERVING, me.0), SeqCst, SeqCst).is_ok()
+                            }
                         };
                         if !reserved {
                             // Another task reserved it first: look at it again.
@@ -375,7 +395,7 @@ impl<A: Allocator> ClaimTable<A> {
                             word.store(value, SeqCst);
                         }
                         slot.state.store(state(CLAIMED, me.0), SeqCst);
-                        return Ok(Claimed::Mine(Claim { owned: Owned { table: self, at, me, armed: true } }));
+                        return Ok(Claimed::Mine(Claim { owned: Owned { table: self, slot, at, me, armed: true } }));
                     }
                     RESERVING => {
                         spins += 1;
@@ -405,7 +425,7 @@ impl<A: Allocator> ClaimTable<A> {
     fn closes(&self, at: At, me: TaskId) -> bool {
         let mut cur = at;
         for _ in 0..self.tasks.len() {
-            let Some(slot) = self.slots.get(cur.0 as usize) else { return false };
+            let Ok(slot) = self.slot(cur) else { return false };
             let word = slot.state.load(SeqCst);
             if tag_of(word) != CLAIMED {
                 return false;
@@ -414,12 +434,12 @@ impl<A: Allocator> ClaimTable<A> {
             if owner == me {
                 return true;
             }
-            let Some(row) = self.tasks.get(owner.0 as usize) else { return false };
+            let Ok(row) = self.task(owner) else { return false };
             let edge = row.waiting_on.load(SeqCst);
             if edge == 0 {
                 return false;
             }
-            cur = At((edge - 1) as u32);
+            cur = At(low_of(edge - 1));
         }
         false
     }
@@ -435,7 +455,7 @@ impl<A: Allocator> ClaimTable<A> {
                 row.waiting_on.store(edge, SeqCst);
                 cycle
             }
-            _ => {
+            ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::CloseByLoad => {
                 row.waiting_on.store(edge, SeqCst);
                 self.closes(at, me)
             }
@@ -472,7 +492,7 @@ impl<A: Allocator> ClaimTable<A> {
                 slot.waiters.store(CLOSED, SeqCst);
                 head
             }
-            _ => slot.waiters.swap(CLOSED, SeqCst),
+            ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::WalkBeforeEdge => slot.waiters.swap(CLOSED, SeqCst),
         }
     }
 
@@ -481,7 +501,7 @@ impl<A: Allocator> ClaimTable<A> {
     /// (their re-claim finds [`Claimed::Abandoned`] or the published value). One pass over the
     /// slots.
     pub fn orphans(&self) -> Woken<'_, A> {
-        Woken { rest: Rest { table: self, at: None, next: NO_WAITER, scan: Some(0) } }
+        Woken { rest: Rest { table: self, slot: None, next: NO_WAITER, scan: Some(0) } }
     }
 
     /// The owners met walking from slot `at` (owner, its edge, ...), at most one per task row:
@@ -505,7 +525,7 @@ pub struct Woken<'t, A: Allocator> {
 struct Rest<'t, A: Allocator> {
     table: &'t ClaimTable<A>,
     /// The slot whose stack `next` is on.
-    at: Option<At>,
+    slot: Option<&'t Slot>,
     next: u64,
     /// For the orphans' take: the next slot to look at.
     scan: Option<u32>,
@@ -515,19 +535,20 @@ impl<A: Allocator> Rest<'_, A> {
     fn step(&mut self) -> Option<TaskId> {
         loop {
             if is_waiter(self.next) {
-                let task = TaskId((self.next - 1) as u32);
-                let row = self.table.tasks.get(task.0 as usize)?;
+                let task = TaskId(low_of(self.next - 1));
+                let Ok(row) = self.table.task(task) else { return None };
                 self.next = row.next.load(SeqCst);
                 row.waiting_on.store(0, SeqCst);
                 return Some(task);
             }
             let from = self.scan?;
             let found = (from..self.table.capacity()).find_map(|i| {
-                let head = self.table.slots[i as usize].orphans.swap(NO_WAITER, SeqCst);
-                is_waiter(head).then_some((i, head))
+                let Ok(slot) = self.table.slot(At(i)) else { return None };
+                let head = slot.orphans.swap(NO_WAITER, SeqCst);
+                is_waiter(head).then_some((i, slot, head))
             });
-            let (i, head) = found?;
-            self.at = Some(At(i));
+            let (i, slot, head) = found?;
+            self.slot = Some(slot);
             self.next = head;
             self.scan = Some(i + 1);
         }
@@ -537,8 +558,8 @@ impl<A: Allocator> Rest<'_, A> {
 impl<A: Allocator> Drop for Rest<'_, A> {
     fn drop(&mut self) {
         // An unwind before every task was handed out: the rest stays on its slot.
-        if let (true, Some(at)) = (is_waiter(self.next), self.at) {
-            self.table.slots[at.0 as usize].orphans.store(self.next, SeqCst);
+        if let (true, Some(slot)) = (is_waiter(self.next), self.slot) {
+            slot.orphans.store(self.next, SeqCst);
         }
     }
 }
@@ -569,14 +590,16 @@ impl<A: Allocator> Iterator for Chain<'_, A> {
             return None;
         }
         self.left -= 1;
-        let word = self.table.slots.get(at.0 as usize)?.state.load(SeqCst);
+        let Ok(slot) = self.table.slot(at) else { return None };
+        let word = slot.state.load(SeqCst);
         if tag_of(word) != CLAIMED {
             return None;
         }
         let owner = TaskId(low_of(word));
-        let edge = self.table.tasks.get(owner.0 as usize)?.waiting_on.load(SeqCst);
+        let Ok(task) = self.table.task(owner) else { return None };
+        let edge = task.waiting_on.load(SeqCst);
         if edge != 0 {
-            self.cur = Some(At((edge - 1) as u32));
+            self.cur = Some(At(low_of(edge - 1)));
         }
         Some((at, owner))
     }
@@ -598,7 +621,7 @@ mod tests {
     const L: Key = Key([5, 9, 9, 9]);
 
     fn table(plant: ClaimPlant) -> ClaimTable<TestHeap> {
-        ClaimTable::planted_in(8, 4, plant, TestHeap).expect("a small table")
+        crate::ok(ClaimTable::planted_in(8, 4, plant, TestHeap))
     }
 
     fn s(n: usize) -> impl Iterator<Item = Step> {
@@ -688,7 +711,8 @@ mod tests {
         let t = table(plant);
         match threads::two(schedule, || t.claim(K, TaskId(0)).map(seen_of), || t.claim(K, TaskId(1)).map(seen_of)) {
             (Ended::Done(Ok(a)), Ended::Done(Ok(b))) => Some((a, b)),
-            _ => None,
+            (Ended::Running | Ended::Asleep | Ended::Done(Err(_)), _)
+            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep | Ended::Done(Err(_))) => None,
         }
     }
 
@@ -704,11 +728,11 @@ mod tests {
         let (published, waited) = threads::two(schedule, || woken(claim.publish(7)), || t.wait(at, TaskId(1)));
         let woken = match published {
             Ended::Done(woken) => Some(woken),
-            _ => None,
+            Ended::Running | Ended::Asleep => None,
         };
         let waited = match waited {
             Ended::Done(Ok(waited)) => Some(waited),
-            _ => None,
+            Ended::Running | Ended::Asleep | Ended::Done(Err(_)) => None,
         };
         (waited, woken)
     }
@@ -718,7 +742,7 @@ mod tests {
             (Some(Waited::Parked), Some(woken)) => woken.contains(&TaskId(1)),
             (Some(Waited::Ready(value)), _) => *value == 7,
             (Some(Waited::Cycle { .. } | Waited::Abandoned { .. }), _) => false,
-            _ => true,
+            (None, _) | (Some(Waited::Parked), None) => true,
         }
     }
 
@@ -730,7 +754,8 @@ mod tests {
         let (at_a, at_b) = (a.at(), b.at());
         let got = match threads::two(schedule, || t.wait(at_b, TaskId(0)), || t.wait(at_a, TaskId(1))) {
             (Ended::Done(Ok(x)), Ended::Done(Ok(y))) => Some((x, y)),
-            _ => None,
+            (Ended::Running | Ended::Asleep | Ended::Done(Err(_)), _)
+            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep | Ended::Done(Err(_))) => None,
         };
         let _ = (woken(a.publish(0)), woken(b.publish(0)));
         got
@@ -757,7 +782,7 @@ mod tests {
                     match got.0 {
                         Some(Waited::Parked) if got.1.is_some() => tape.reached("a waiter parked and was woken"),
                         Some(Waited::Ready(_)) => tape.reached("a waiter found the slot published"),
-                        _ => {}
+                        None | Some(Waited::Parked | Waited::Cycle { .. } | Waited::Abandoned { .. }) => {}
                     }
                     match none_lost(&got) {
                         true => Ok(()),

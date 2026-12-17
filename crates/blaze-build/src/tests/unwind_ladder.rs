@@ -83,7 +83,7 @@ fn two_locals(panic: crate::Panic) -> String {
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
@@ -149,8 +149,8 @@ fn glue_of_p(panic: crate::Panic, own_drop: bool) -> String {
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     let mut ground = PortableTys::new_in(Alloc::global());
-    let pt = ground.intern(PNode::Adt(ItemKey(10), List::EMPTY)).expect("intern");
-    let sig = w.sig(DROP_IN_PLACE).expect("a signature");
+    let Ok(pt) = ground.intern(PNode::Adt(ItemKey(10), List::EMPTY)) else { panic!("intern") };
+    let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let mut subst = Subst { args: &[pt], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
         .unwrap_or_else(|e| panic!("{e}"));

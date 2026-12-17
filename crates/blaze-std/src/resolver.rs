@@ -15,8 +15,7 @@ use alloc::{format, string::ToString};
 use core::{fmt, net::SocketAddr};
 
 use blaze_core::{Done, Effect};
-use blaze_mem::Frame;
-use blaze_own::Vec;
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::{
     cx::Cx,
@@ -50,14 +49,29 @@ impl Resolver {
 
     /// The first address `name` resolves to, with its port.
     pub fn lookup(&self, cx: &Cx, name: &HostPort) -> Result<SocketAddr, NetError> {
-        let mut out = Vec::new_in(cx.frame());
-        self.lookup_into(cx, name, &mut out)?;
-        out.first().copied().ok_or_else(|| net::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::NoSuchName))
+        self.resolve(cx, name, |addresses| {
+            addresses.first().copied().ok_or_else(|| net::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::NoSuchName))
+        })
     }
 
-    /// Every address `name` resolves to, with its port, appended into `into` (in the caller's
-    /// frame).
-    pub fn lookup_into(&self, cx: &Cx, name: &HostPort, into: &mut Vec<SocketAddr, &Frame>) -> Result<usize, NetError> {
+    /// Append every resolved address using the allocator that owns `into`.
+    pub fn lookup_into(&self, cx: &Cx, name: &HostPort, into: &mut Vec<SocketAddr>) -> Result<usize, NetError>
+    using alloc: Alloc<'_> {
+        self.resolve(cx, name, |addresses| {
+            with alloc = alloc { into.try_extend_from_slice(addresses) }.map_err(|error| {
+                let stopped = crate::mem::scratch_oom(error, "bstd::resolver");
+                net::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::Stopped(stopped))
+            })?;
+            Ok(addresses.len())
+        })
+    }
+
+    fn resolve<T>(
+        &self,
+        cx: &Cx,
+        name: &HostPort,
+        accept: impl FnOnce(&[SocketAddr]) -> Result<T, NetError>,
+    ) -> Result<T, NetError> {
         // clone: the name as an address, a refcount.
         let addr = Addr::Tcp(name.clone());
         let refuse = |kind| net::error(NetOp::Lookup, &addr, kind);
@@ -66,17 +80,11 @@ impl Resolver {
         }
         cx.stopped_by(self.io.now()).map_err(|stopped| refuse(NetKind::Stopped(stopped)))?;
         if let Some(found) = name.socket_addr() {
-            into.try_reserve(1)
-                .map_err(|_| refuse(NetKind::Stopped(crate::Stopped::OutOfMemory { arena: "bstd::resolver", asked: size_of::<SocketAddr>() })))?;
-            into.push(found);
-            return Ok(1);
+            return accept(&[found]);
         }
         // In a simulated world, `SimHost::names` overrides DNS when an entry is scripted.
         if let Some(Some(ip)) = self.io.script(|host| host.names.iter().find(|(it, _)| it == name.host()).map(|(_, ip)| *ip)) {
-            into.try_reserve(1)
-                .map_err(|_| refuse(NetKind::Stopped(crate::Stopped::OutOfMemory { arena: "bstd::resolver", asked: size_of::<SocketAddr>() })))?;
-            into.push(SocketAddr::new(ip, name.port()));
-            return Ok(1);
+            return accept(&[SocketAddr::new(ip, name.port())]);
         }
         // Native (and simulations without a `SimHost` override): resolve through `Effect::Resolve`.
         // alloc: the effect owns the host name string.
@@ -91,11 +99,7 @@ impl Resolver {
                 if addrs.is_empty() {
                     return Err(refuse(NetKind::NoSuchName));
                 }
-                into.try_reserve(addrs.len())
-                    .map_err(|_| refuse(NetKind::Stopped(crate::Stopped::OutOfMemory { arena: "bstd::resolver", asked: addrs.len() * size_of::<SocketAddr>() })))?;
-                let count = addrs.len();
-                into.extend(addrs);
-                Ok(count)
+                accept(&addrs)
             }
             Done::Unresolved { .. } => Err(refuse(NetKind::NoSuchName)),
             Done::Failed(error) => Err(refuse(NetKind::Driver(error.0))),

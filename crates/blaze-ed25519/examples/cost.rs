@@ -11,6 +11,8 @@
 //!
 //! Each number is the best of seven timed runs of about 20 ms each, hot in cache.
 
+#![forbid(unsafe_code)]
+
 use core::hint::black_box;
 // The clock is std's: bstd's facade depends on blaze-ed25519 (`bstd::crypto::ed25519`), so an
 // example on bstd would link two copies of this crate.
@@ -20,18 +22,17 @@ use blaze_ed25519::cost::{Element as Fe, digits, order_digits};
 use blaze_ed25519::{Encoding, Refused, VerifyingKey, sha512, verify};
 
 #[path = "../tests/data/mod.rs"]
-#[allow(dead_code)]
 mod data;
 
 /// Seconds a call of `f`, best of seven runs of about 20 ms.
 fn seconds_a_call(mut f: impl FnMut()) -> f64 {
-    let mut calls = 1u64;
+    let mut calls = 1u32;
     loop {
         let start = Instant::now();
         for _ in 0..calls {
             f();
         }
-        if start.elapsed().as_secs_f64() > 0.005 {
+        if start.elapsed().as_secs_f64() > 0.005 || calls > u32::MAX / 8 {
             break;
         }
         calls *= 2;
@@ -43,7 +44,7 @@ fn seconds_a_call(mut f: impl FnMut()) -> f64 {
         for _ in 0..calls {
             f();
         }
-        best = best.min(start.elapsed().as_secs_f64() / calls as f64);
+        best = best.min(start.elapsed().as_secs_f64().max(1e-9) / f64::from(calls));
     }
     best
 }
@@ -80,22 +81,22 @@ fn main() {
     let vector = &data::RFC[1];
     let key = VerifyingKey::decode(&vector.public).expect("TEST 2's key");
     assert_eq!(verify(&vector.public, vector.message, &vector.signature), Ok::<(), Refused>(()));
-    let _ = Encoding::NotOnCurve;
 
     let whole = seconds_a_call(|| {
-        black_box(verify(black_box(&vector.public), black_box(vector.message), black_box(&vector.signature))).ok();
+        black_box(verify(black_box(&vector.public), black_box(vector.message), black_box(&vector.signature)))
+            .expect("TEST 2 verification");
     });
     let decoded = seconds_a_call(|| {
-        black_box(key.verify(black_box(vector.message), black_box(&vector.signature))).ok();
+        black_box(key.verify(black_box(vector.message), black_box(&vector.signature))).expect("TEST 2 verification");
     });
     let key_only = seconds_a_call(|| {
-        black_box(VerifyingKey::decode(black_box(&vector.public))).ok();
+        black_box(VerifyingKey::decode(black_box(&vector.public))).expect("TEST 2's key");
     });
 
     // One field multiplication and squaring, 8 independent chains (throughput) and 1 (latency).
-    let seeds: [Fe; 8] = core::array::from_fn(|i| {
+    let seeds = [0u8, 1, 2, 3, 4, 5, 6, 7].map(|i| {
         let mut bytes = [0x5au8; 32];
-        bytes[0] = i as u8;
+        bytes[0] = i;
         bytes[31] = 0x3f;
         Fe::from_bytes(&bytes)
     });
@@ -183,8 +184,10 @@ fn main() {
 
     // One buffer of the longest input on the stack (1 MiB): nothing is allocated.
     let mut buffer = [0u8; 1 << 20];
-    for (i, byte) in buffer.iter_mut().enumerate() {
-        *byte = (i * 31 + 7) as u8;
+    let mut next = 7u8;
+    for byte in &mut buffer {
+        *byte = next;
+        next = next.wrapping_add(31);
     }
     for len in [64usize, 1024, 1 << 20] {
         let input = &buffer[..len];

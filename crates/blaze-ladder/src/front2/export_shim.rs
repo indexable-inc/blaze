@@ -16,9 +16,9 @@
 //!   to be resolved via the native image / `dlsym` as before.
 //! - When TWO OR MORE strong Rust exports in the link closure export the same symbol, binding
 //!   refuses cleanly with [`ExportRefused::DefinedTwice`] naming the two smallest keys.
-//! - Weak definitions (`#[linkage = "weak"]`) in non-`compiler_builtins` crates and standard C99
+//! - Weak definitions (`#[linkage = "weak"]`) in non-`compiler_builtins` crates and standard C
 //!   `libc`/`libm` fallbacks in `compiler_builtins` (`memcpy`, `fma`, `sqrt`, `roundeven`, ..)
-//!   are skipped so they yield to libc/libm and [`super::program::lazy::seam_rules::libm_float_intrinsic`].
+//!   are skipped so the native linker or loader resolves the foreign symbol.
 //! - Runtime/builtin symbols owned by `compiler_builtins` that OS libraries do not reliably
 //!   provide (`__*` such as `__rust_enable_lse`, `__rust_mulhc3`/`__rust_multc3`/`__rust_divhc3`/
 //!   `__rust_divtc3`, `__mulsc3`/`__muldc3`/`__divsc3`/`__divdc3`, `__powisf2`/`__powidf2`/
@@ -236,8 +236,8 @@ pub fn declares<'n, 'a, S: NamesSource<'n>>(
 /// OS-library (`libc`/`libm`/`libSystem`) definition, so `export_shim` should fall back to
 /// `compiler_builtins`'s `#[linkage = "weak"]` export when no strong Rust export defines it.
 ///
-/// Standard C99 `libc`/`libm` fallbacks (`memcpy`, `fma`, `sqrt`, `roundeven`, etc.) stay
-/// unbound so they yield to system libraries and `seam_rules::libm_float_intrinsic`.
+/// Standard C `libc`/`libm` fallbacks (`memcpy`, `fma`, `sqrt`, `roundeven`, etc.) stay
+/// unbound for native symbol resolution.
 pub(crate) fn is_compiler_builtins_runtime_symbol(symbol: &str) -> bool {
     if symbol.starts_with("__") {
         return true;
@@ -423,7 +423,7 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
                     found = Some(key);
                 }
                 Some(_) => {
-                    if second.is_none_or(|s| key < s) {
+                    if second.map_or(true, |s| key < s) {
                         second = Some(key);
                     }
                 }
@@ -463,10 +463,10 @@ pub fn definition_in<'n, 'a, S: NamesSource<'n>>(
     sig_shape: Option<(usize, bool)>,
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
-    if !override_crates.is_empty()
-        && let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, false, alloc)?
-    {
-        return Ok(Some(found));
+    if !override_crates.is_empty() {
+        if let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, false, alloc)? {
+            return Ok(Some(found));
+        }
     }
     if let Some(found) = definition_in_tier(names, crates, override_crates, symbol, sig_shape, false, alloc)? {
         return Ok(Some(found));

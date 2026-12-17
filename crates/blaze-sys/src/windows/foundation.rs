@@ -4,6 +4,7 @@
 //! ([`Handle`], [`Handle::INVALID`], [`NTSTATUS`]).
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{Bool, Handle, NTSTATUS, WinError};
 
@@ -93,6 +94,8 @@ pub const ERROR_INVALID_HANDLE: WIN32_ERROR = 6u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
 pub const ERROR_NOT_ENOUGH_MEMORY: WIN32_ERROR = 8u32;
+/// `ERROR_INVALID_DATA` (13).
+pub const ERROR_INVALID_DATA: WIN32_ERROR = 13u32;
 /// `ERROR_OUTOFMEMORY` (14).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY
@@ -249,7 +252,7 @@ pub const STATUS_PENDING: NTSTATUS = 0x0000_0103i32;
 /// `STATUS_COMMITMENT_LIMIT` (`0xC000012D`): the system's commit limit was reached.
 ///
 /// replaces windows_sys::Win32::Foundation::STATUS_COMMITMENT_LIMIT
-pub const STATUS_COMMITMENT_LIMIT: NTSTATUS = 0xC000012D_u32 as _;
+pub const STATUS_COMMITMENT_LIMIT: NTSTATUS = i32::from_ne_bytes(0xC000_012Du32.to_ne_bytes());
 
 /// `OBJ_CASE_INSENSITIVE` (`0x00000040`): case-insensitive NT object lookup (`OBJECT_ATTRIBUTES`).
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32;
@@ -302,20 +305,19 @@ pub union IO_STATUS_BLOCK_0 {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<UNICODE_STRING>() == 16 && align_of::<UNICODE_STRING>() == 8);
-    assert!(offset_of!(UNICODE_STRING, Length) == 0);
-    assert!(offset_of!(UNICODE_STRING, MaximumLength) == 2);
-    assert!(offset_of!(UNICODE_STRING, Buffer) == 8);
+    assert!(core::mem::offset_of!(UNICODE_STRING, Length) == 0);
+    assert!(core::mem::offset_of!(UNICODE_STRING, MaximumLength) == 2);
+    assert!(core::mem::offset_of!(UNICODE_STRING, Buffer) == 8);
     assert!(size_of::<OBJECT_ATTRIBUTES>() == 48 && align_of::<OBJECT_ATTRIBUTES>() == 8);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, Length) == 0);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, ObjectName) == 16);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, Attributes) == 24);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, Length) == 0);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, ObjectName) == 16);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, Attributes) == 24);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
     assert!(size_of::<IO_STATUS_BLOCK>() == 16 && align_of::<IO_STATUS_BLOCK>() == 8);
-    assert!(offset_of!(IO_STATUS_BLOCK, Information) == 8);
+    assert!(core::mem::offset_of!(IO_STATUS_BLOCK, Information) == 8);
 };
 
 /// `WAIT_OBJECT_0` (0): the object is signaled.
@@ -372,6 +374,7 @@ const _: () = {
     assert!(core::mem::offset_of!(FILETIME, dwHighDateTime) == 4);
 };
 
+// SAFETY: kernel32 uses WINAPI, pointer-sized HANDLE/HLOCAL, and 32-bit BOOL/DWORD.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `CloseHandle` (handleapi.h).
@@ -410,6 +413,7 @@ unsafe extern "system" {
     pub fn SetLastError(dwerrcode: WIN32_ERROR);
 }
 
+// SAFETY: winternl.h declares NTAPI with a signed NTSTATUS and unsigned ULONG result.
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `RtlNtStatusToDosError` (winternl.h): the Win32 code an `NTSTATUS` means.
@@ -440,18 +444,17 @@ pub fn set_last_error(code: u32) {
     unsafe { SetLastError(code) }
 }
 
-/// `CloseHandle`: closes `handle`; the handle is gone afterwards whatever the result.
+/// `CloseHandle`: closes `handle` on success. A protected handle can remain open on failure.
 ///
 /// # Safety
 ///
-/// The caller owns `handle` (no other owner closes or uses it after this), and it is not a
-/// pseudo-handle another owner relies on: closing a handle that is not yours closes someone
-/// else's object, or one the number was reused for.
+/// The caller uniquely owns a live kernel handle closed by `CloseHandle` (never a
+/// pseudo-handle, socket or search handle). No wait may be pending on it and no
+/// other user may race the close or use the handle after successful close.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn close_handle(handle: Handle) -> Result<(), WinError> {
-    // SAFETY: the caller owns `handle` (this function's contract); the call takes a number and
-    // reads no memory of ours.
+    // SAFETY: the caller guarantees exclusive close rights and no pending wait.
     unsafe { CloseHandle(handle) }.ok()
 }
 
@@ -466,21 +469,33 @@ pub fn set_handle_inherit(handle: Handle, inherit: bool) -> Result<(), WinError>
 }
 
 /// Duplicates `source` in the current process with `DUPLICATE_SAME_ACCESS` and `bInheritHandle`
-/// set to `true`, returning an owned inheritable [`super::OwnedHandle`].
+/// set to `true`, returning an owned inheritable [`super::OwnedHandle`]. Rejects
+/// `INVALID_HANDLE_VALUE`, which would grant the child access to this process.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn duplicate_inheritable(source: Handle) -> Result<super::OwnedHandle, WinError> {
+    if source.is_invalid() {
+        return Err(WinError(ERROR_INVALID_HANDLE));
+    }
+    duplicate_handle(source, true)
+}
+
+/// Duplicate within this process. Here -1 means the current process pseudo-handle.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(super) fn duplicate_handle(source: Handle, inherit: bool) -> Result<super::OwnedHandle, WinError> {
     let current = super::threading::get_current_process();
     let mut dup = Handle::NULL;
-    // SAFETY: `current` is the current-process pseudo-handle, `dup` is a live out `Handle`.
+    // SAFETY: both processes are current, the kernel validates the source token,
+    // and only the exclusive local output is written. SAME_ACCESS leaves source open.
     check_bool(unsafe {
         DuplicateHandle(
             current,
             source,
             current,
-            &raw mut dup,
+            core::ptr::addr_of_mut!(dup),
             0,
-            Bool::TRUE,
+            Bool::from(inherit),
             DUPLICATE_SAME_ACCESS,
         )
     })?;
@@ -490,13 +505,15 @@ pub fn duplicate_inheritable(source: Handle) -> Result<super::OwnedHandle, WinEr
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, STATUS_COMMITMENT_LIMIT, WAIT_FAILED,
+    };
 
     /// winerror.h's values for the codes the IOCP driver tells apart.
     #[test]
     fn the_codes_are_winerror_h_s() {
         assert_eq!((ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_HANDLE_EOF), (997, 995, 38));
-        assert_eq!(STATUS_COMMITMENT_LIMIT as u32, 0xC000_012D);
+        assert_eq!(u32::from_ne_bytes(STATUS_COMMITMENT_LIMIT.to_ne_bytes()), 0xC000_012D);
         assert_eq!(WAIT_FAILED, u32::MAX);
     }
 }

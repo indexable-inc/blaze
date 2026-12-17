@@ -5,9 +5,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_math::{expf, sin_cosf, sqrtf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, harness_native_flecs::Layout)]
@@ -32,6 +29,14 @@ impl Spring {
     /// Advance by `dt` seconds towards `target`: the exact solution of the damped oscillator, so any `dt` is stable.
     pub fn step(&mut self, target: f32, tune: Tune, dt: f32) {
         let Tune { omega: w, zeta: z } = tune;
+        if !target.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        // A disabled or invalid spring has no trajectory to integrate.
+        if !w.is_finite() || w <= 0.0 || !z.is_finite() || z < 0.0 {
+            *self = Self::at(target);
+            return;
+        }
         let x0 = self.x - target;
         let v0 = self.v;
         let (x, v) = if z < 0.999 {
@@ -48,14 +53,20 @@ impl Spring {
             (e * (x0 + b * dt), e * (v0 - w * b * dt))
         } else {
             let q = sqrtf(z * z - 1.0);
-            let (r1, r2) = (-w * (z - q), -w * (z + q));
+            // z - q rounds to zero at high damping. Its reciprocal form keeps the slow mode moving.
+            let (r1, r2) = (-w / (z + q), -w * (z + q));
             let c2 = (v0 - r1 * x0) / (r2 - r1);
             let c1 = x0 - c2;
             let (e1, e2) = (expf(r1 * dt), expf(r2 * dt));
             (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
         };
-        self.x = target + x;
-        self.v = v;
+        let position = target + x;
+        // Extreme finite scene parameters can overflow the intermediate products.
+        *self = if position.is_finite() && v.is_finite() {
+            Self { x: position, v }
+        } else {
+            Self::at(target)
+        };
     }
 
     #[must_use]
@@ -70,8 +81,8 @@ mod tests {
 
     const CRIT: Tune = Tune { omega: 18.0, zeta: 1.0 };
 
-    fn run(s: &mut Spring, target: f32, tune: Tune, secs: f32) {
-        let steps = (secs * 240.0) as usize;
+    fn run(s: &mut Spring, target: f32, tune: Tune, millis: u32) {
+        let steps = millis * 240 / 1_000;
         for _ in 0..steps {
             s.step(target, tune, 1.0 / 240.0);
         }
@@ -99,7 +110,7 @@ mod tests {
         }
         assert!(peak > 1.05);
         let mut b = Spring::at(0.0);
-        run(&mut b, 1.0, Tune { omega: 18.0, zeta: 2.0 }, 2.0);
+        run(&mut b, 1.0, Tune { omega: 18.0, zeta: 2.0 }, 2_000);
         assert!(b.x <= 1.0 + 1e-4 && b.settled(1.0), "{b:?}");
     }
 
@@ -118,7 +129,7 @@ mod tests {
     #[test]
     fn retargeting_keeps_velocity() {
         let mut s = Spring::at(0.0);
-        run(&mut s, 1.0, CRIT, 0.08);
+        run(&mut s, 1.0, CRIT, 80);
         let v = s.v;
         assert!(v > 0.0);
         s.step(0.0, CRIT, 1.0 / 240.0);

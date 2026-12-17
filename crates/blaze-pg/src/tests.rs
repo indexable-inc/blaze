@@ -1,10 +1,9 @@
-use std::borrow::ToOwned;
-use std::format;
-use std::string::{String, ToString};
-use std::vec;
-use std::vec::Vec;
-
 use alloc::alloc::Global;
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 use blaze_base64::{DecodeError as Base64Error, STANDARD};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::Tape;
@@ -53,14 +52,13 @@ pub(crate) enum Owned {
 
 impl PartialEq for Owned {
     fn eq(&self, other: &Owned) -> bool {
-        match (self, other) {
-            (Owned::Null, Owned::Null) => true,
-            (Owned::Boolean(a), Owned::Boolean(b)) => a == b,
-            (Owned::Integer(a), Owned::Integer(b)) => a == b,
-            (Owned::Real(a), Owned::Real(b)) => a.to_bits() == b.to_bits(),
-            (Owned::Text(a), Owned::Text(b)) => a == b,
-            (Owned::Blob(a), Owned::Blob(b)) => a == b,
-            _ => false,
+        match self {
+            Owned::Null => matches!(other, Owned::Null),
+            Owned::Boolean(a) => matches!(other, Owned::Boolean(b) if a == b),
+            Owned::Integer(a) => matches!(other, Owned::Integer(b) if a == b),
+            Owned::Real(a) => matches!(other, Owned::Real(b) if a.to_bits() == b.to_bits()),
+            Owned::Text(a) => matches!(other, Owned::Text(b) if a == b),
+            Owned::Blob(a) => matches!(other, Owned::Blob(b) if a == b),
         }
     }
 }
@@ -135,7 +133,7 @@ pub(crate) mod server {
 
     pub(crate) fn message(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
         out.push(tag);
-        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
         out.extend_from_slice(body);
     }
 
@@ -165,7 +163,7 @@ pub(crate) mod server {
     }
 
     pub(crate) fn parameter_description(out: &mut Vec<u8>, oids: &[u32]) {
-        let mut body = (oids.len() as u16).to_be_bytes().to_vec();
+        let mut body = u16::try_from(oids.len()).unwrap().to_be_bytes().to_vec();
         for oid in oids {
             body.extend_from_slice(&oid.to_be_bytes());
         }
@@ -173,12 +171,12 @@ pub(crate) mod server {
     }
 
     pub(crate) fn row_description(out: &mut Vec<u8>, columns: &[(&str, u32)]) {
-        let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+        let mut body = u16::try_from(columns.len()).unwrap().to_be_bytes().to_vec();
         for (index, (name, oid)) in columns.iter().enumerate() {
             body.extend_from_slice(name.as_bytes());
             body.push(0);
             body.extend_from_slice(&16384u32.to_be_bytes());
-            body.extend_from_slice(&(index as u16 + 1).to_be_bytes());
+            body.extend_from_slice(&u16::try_from(index + 1).unwrap().to_be_bytes());
             body.extend_from_slice(&oid.to_be_bytes());
             body.extend_from_slice(&(-1i16).to_be_bytes());
             body.extend_from_slice(&(-1i32).to_be_bytes());
@@ -188,7 +186,7 @@ pub(crate) mod server {
     }
 
     pub(crate) fn data_row(out: &mut Vec<u8>, values: &[Owned]) {
-        let mut body = (values.len() as u16).to_be_bytes().to_vec();
+        let mut body = u16::try_from(values.len()).unwrap().to_be_bytes().to_vec();
         for value in values {
             codec::encode(value.as_ref(), &mut body).expect("the test's values encode");
         }
@@ -243,8 +241,8 @@ pub(crate) mod server {
             password: &[u8],
             client_final: &[u8],
         ) -> Result<Vec<u8>, String> {
-            let text =
-                core::str::from_utf8(client_final).map_err(|_| "client-final is not UTF-8")?;
+            let text = core::str::from_utf8(client_final)
+                .map_err(|e| format!("client-final is not UTF-8: {e}"))?;
             let (without_proof, proof) =
                 text.rsplit_once(",p=").ok_or("client-final has no proof")?;
             let want = format!("c=biws,r={}", String::from_utf8_lossy(&self.nonce));
@@ -290,8 +288,8 @@ pub(crate) mod server {
         pub(crate) fn next(&mut self) -> Result<Option<(u8, Vec<u8>)>, String> {
             let (tag, head) = if self.started { (None, 1) } else { (Some(0), 0) };
             let Some(len) = self.buffer.get(head..head + 4) else { return Ok(None) };
-            let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
-            if len < 4 {
+            let len = blaze_int::idx(u32::from_be_bytes(len.try_into().unwrap()));
+            if !(4..=MESSAGE_MOST).contains(&len) {
                 return Err(format!("a frontend message of length {len}"));
             }
             let total = head + len;
@@ -455,7 +453,7 @@ fn pbkdf2_is_rfc_7914() {
 fn scram_is_rfc_7677() {
     let nonce = b"rOprNGfwEbeRWgbNEkqO";
     let mut first = Vec::new();
-    scram::client_first(b"user", nonce, &mut first);
+    assert_eq!(scram::client_first(b"user", nonce, &mut first), Ok(()));
     assert_eq!(first, b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
     let server_first =
         b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
@@ -478,12 +476,20 @@ fn scram_is_rfc_7677() {
 }
 
 #[test]
+fn scram_escapes_user_bytes_after_existing_output() {
+    let mut first = b"prefix".to_vec();
+    assert_eq!(scram::client_first(b"=,a", b"xyz", &mut first), Ok(()));
+    assert_eq!(first, b"prefixn,,n==3D=2Ca,r=xyz");
+}
+
+#[test]
 fn scram_refuses_a_server_first_message_by_name() {
     let nonce = b"abc";
     let first = |message: &[u8]| scram::server_first(message, nonce).map(|_| ());
     assert_eq!(first(b"r=xyz1,s=c2FsdA==,i=4096"), Err(AuthError::Nonce));
     assert_eq!(first(b"r=abc,s=c2FsdA==,i=4096"), Err(AuthError::Nonce));
     assert_eq!(first(b"r=abcd,s=c2FsdA==,i=0"), Err(AuthError::Iterations { iterations: 0 }));
+    assert!(matches!(first(b"r=abcd,s=c2FsdA==,i=01"), Err(AuthError::ServerFirst { .. })));
     assert_eq!(
         first(b"r=abcd,s=c2FsdA==,i=99999999"),
         Err(AuthError::Iterations { iterations: 99_999_999 })
@@ -533,6 +539,28 @@ fn an_array_round_trips() {
 }
 
 #[test]
+fn malformed_utf8_is_rejected_in_values_and_parameter_status() {
+    for invalid in [&b"\xc0\x80"[..], &b"\xed\xa0\x80"[..]] {
+        assert_eq!(
+            codec::decode(Storage::Text, Some(invalid)),
+            Err(ValueError::NotUtf8 { valid_up_to: 0 })
+        );
+        let mut body = b"server_version\0".to_vec();
+        body.extend_from_slice(invalid);
+        body.push(0);
+        let mut stream = Vec::new();
+        message(&mut stream, b'S', &body);
+        let mut connection = ready();
+        connection.received(&stream);
+        assert!(matches!(
+            connection.next_event(),
+            Some(Event::Close { why: Fatal::Protocol(error) })
+                if error.what == (What::NotUtf8 { field: "parameter value" })
+        ));
+    }
+}
+
+#[test]
 fn codecs_refuse_by_name() {
     assert_eq!(codec::decode(Storage::Boolean, Some(&[2])), Err(ValueError::Boolean { byte: 2 }));
     assert_eq!(
@@ -560,9 +588,16 @@ fn codecs_refuse_by_name() {
             got: Storage::Text
         })
     );
+    assert!(out.is_empty());
+    out.push(42);
+    assert_eq!(
+        codec::encode_array(Storage::Text, &[ValueRef::Text("a"), ValueRef::Text("b\0")], &mut out),
+        Err(EncodeError::TextHasNul { at: 1 })
+    );
+    assert_eq!(out, [42]);
     let header = |dimensions: i32, flag: i32, oid: u32, bound: i32| {
         let mut bytes = Vec::new();
-        for word in [dimensions, flag, oid as i32, 1, bound] {
+        for word in [dimensions, flag, i32::from_ne_bytes(oid.to_ne_bytes()), 1, bound] {
             bytes.extend_from_slice(&word.to_be_bytes());
         }
         bytes
@@ -576,6 +611,15 @@ fn codecs_refuse_by_name() {
         refused(header(1, 0, codec::TEXT, 1)),
         ValueError::ElementOid { expected: codec::INT8, got: codec::TEXT }
     );
+    // Scalar and array text have the same domain as their bind encoders.
+    let text = "é\0".as_bytes();
+    let nul = ValueError::TextHasNul { at: 2 };
+    assert_eq!(codec::decode(Storage::Text, Some(text)), Err(nul));
+    assert_eq!(codec::decode(Storage::Blob, Some(text)), Ok(ValueRef::Blob(text)));
+    assert_eq!(codec::decode(Storage::Text, None), Ok(ValueRef::Null));
+    let mut array = header(1, 0, codec::TEXT, 1);
+    codec::encode(ValueRef::Blob(text), &mut array).unwrap();
+    assert_eq!(codec::decode_array(Storage::Text, &array).unwrap().next(), Some(Err(nul)));
     // A null in an array whose flag says it has none.
     let mut bytes = header(1, 0, codec::INT8, 1);
     bytes.extend_from_slice(&(-1i32).to_be_bytes());
@@ -591,7 +635,7 @@ fn startup_is_protocol_3_with_utf8() {
     let mut connection = Connection::new(config("secret"), [7; 18], Global);
     let mut want = Vec::new();
     let body = b"\0\x03\0\0user\0app\0database\0db\0client_encoding\0UTF8\0\0";
-    want.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    want.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
     want.extend_from_slice(body);
     assert_eq!(sends(&mut connection), want);
     assert_eq!(connection.next_deadline(), Some(1_000_000));
@@ -627,7 +671,7 @@ fn scram_through_the_connection() {
     let mut body = Body(&sent[5..]);
     assert_eq!(sent[0], b'p');
     assert_eq!(body.cstr().unwrap(), b"SCRAM-SHA-256");
-    let len = body.i32().unwrap() as usize;
+    let len = usize::try_from(body.i32().unwrap()).unwrap();
     let client_first = body.take(len).unwrap().to_vec();
     body.end().unwrap();
     let server = ScramServer::new(&client_first, b"pepper and salt", 64).unwrap();
@@ -741,7 +785,8 @@ fn a_message_the_state_does_not_allow_names_its_type_and_the_state() {
 fn a_length_past_the_bound_is_refused_before_its_body() {
     let mut connection = ready();
     let mut stream = vec![b'D'];
-    stream.extend_from_slice(&(MESSAGE_MOST as u32 + 1).to_be_bytes());
+    let len = u32::try_from(MESSAGE_MOST + 1).unwrap();
+    stream.extend_from_slice(&len.to_be_bytes());
     connection.received(&stream);
     let mut closed = None;
     while let Some(event) = connection.next_event() {
@@ -749,7 +794,154 @@ fn a_length_past_the_bound_is_refused_before_its_body() {
             closed = Some(error.what);
         }
     }
-    assert_eq!(closed, Some(What::TooLong { len: MESSAGE_MOST as u32 + 1, most: MESSAGE_MOST }));
+    assert_eq!(closed, Some(What::TooLong { len, most: MESSAGE_MOST }));
+}
+
+#[test]
+fn startup_rejects_bad_passwords_and_impossible_lengths() {
+    let oversized = "a".repeat(scram::PASSWORD_MOST + 1);
+    for password in ["secret\0suffix", oversized.as_str()] {
+        let mut connection = Connection::new(config(password), [7; 18], Global);
+        assert!(connection.next_send().is_none());
+        assert!(matches!(
+            connection.next_event(),
+            Some(Event::Close { why: Fatal::Nul { .. } | Fatal::StartupTooLong { .. } })
+        ));
+    }
+    let past = u32::try_from(crate::STARTUP_MESSAGE_MOST + 1).unwrap();
+    for len in [0, 3, 7, past, u32::MAX] {
+        let mut connection = Connection::new(config("secret"), [7; 18], Global);
+        sends(&mut connection);
+        connection.received(b"R");
+        connection.received(&len.to_be_bytes());
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn duplicate_auth_mechanisms_and_backend_keys_are_rejected() {
+    for duplicate_key in [true, false] {
+        let mut connection = Connection::new(config("secret"), [7; 18], Global);
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        if duplicate_key {
+            authentication(&mut stream, 0, &[]);
+            message(&mut stream, b'K', &[1; 8]);
+            message(&mut stream, b'K', &[2; 8]);
+        } else {
+            authentication(&mut stream, 10, b"SCRAM-SHA-256\0SCRAM-SHA-256\0\0");
+        }
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+        assert!(connection.next_send().is_none());
+    }
+}
+
+#[test]
+fn unsupported_copy_and_malformed_backend_frames_close_at_the_header() {
+    for tag in *b"GHWdc" {
+        let mut connection = ready();
+        connection.received(&[tag]);
+        connection.received(&1_000_000u32.to_be_bytes());
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+    for tag in *b"TD" {
+        for len in [3u32, 5, u32::MAX] {
+            let mut connection = ready();
+            connection.received(&[tag]);
+            connection.received(&len.to_be_bytes());
+            assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+        }
+    }
+}
+
+#[test]
+fn result_names_and_column_counts_are_bounded_before_parse() {
+    let mut connection = ready();
+    let names = [("a\0b", Storage::Text)];
+    assert_eq!(
+        connection.prepare(StatementId(1), "select 1", &[], Expect::Rows(&names), 100),
+        Err(Refused::TextHasNul { at: 1 })
+    );
+    let count = crate::conn::COLUMNS_MOST + 1;
+    let wide = vec![("a", Storage::Text); count];
+    assert_eq!(
+        connection.prepare(StatementId(1), "select 1", &[], Expect::Rows(&wide), 100),
+        Err(Refused::TooManyColumns { count })
+    );
+    assert!(connection.next_send().is_none());
+}
+
+#[test]
+fn impossible_description_lengths_close_before_the_count_arrives() {
+    for (tag, len) in [(b't', 11u32), (b'T', 24u32)] {
+        let mut connection = ready();
+        connection.prepare(StatementId(1), "select 1", &[], Expect::Rows(&INTEGER_N), 100).unwrap();
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        message(&mut stream, b'1', &[]);
+        if tag == b'T' {
+            parameter_description(&mut stream, &[]);
+        }
+        stream.push(tag);
+        stream.extend_from_slice(&len.to_be_bytes());
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::PrepareFailed { .. })));
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn split_excessive_result_count_stops_before_the_first_field() {
+    let statement = StatementId(1);
+    for tag in *b"TD" {
+        let mut stream = Vec::new();
+        let mut connection = if tag == b'T' {
+            let mut connection = ready();
+            connection.prepare(statement, "select 1", &[], Expect::Rows(&INTEGER_N), 100).unwrap();
+            message(&mut stream, b'1', &[]);
+            parameter_description(&mut stream, &[]);
+            connection
+        } else {
+            let mut connection = prepared(statement);
+            let values = [Bound::Value(ValueRef::Integer(1))];
+            connection.query(QueryId(1), statement, &values, 100).unwrap();
+            message(&mut stream, b'2', &[]);
+            connection
+        };
+        sends(&mut connection);
+        stream.push(tag);
+        stream.extend_from_slice(&1_000_000u32.to_be_bytes());
+        connection.received(&stream);
+        assert!(connection.next_event().is_none());
+        connection.received(&u16::try_from(crate::conn::COLUMNS_MOST + 1).unwrap().to_be_bytes());
+        assert!(matches!(connection.next_event(), Some(Event::Failed { .. } | Event::PrepareFailed { .. })));
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn malformed_value_lengths_are_fatal_even_while_draining_a_failed_query() {
+    for failed in [true, false] {
+        for length in [-2i32, i32::MAX] {
+            let statement = StatementId(1);
+            let mut connection = prepared(statement);
+            let values = [Bound::Value(ValueRef::Integer(1))];
+            connection.query(QueryId(1), statement, &values, 100).unwrap();
+            sends(&mut connection);
+            let mut stream = Vec::new();
+            message(&mut stream, b'2', &[]);
+            if failed {
+                report(&mut stream, b'E', "ERROR", "22000", "bad data");
+            }
+            let mut body = 1u16.to_be_bytes().to_vec();
+            body.extend_from_slice(&length.to_be_bytes());
+            message(&mut stream, b'D', &body);
+            connection.received(&stream);
+            assert!(matches!(connection.next_event(), Some(Event::Failed { .. })));
+            assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+        }
+    }
 }
 
 /// The server's answer to a prepare: `ParseComplete`, the parameters' types, the columns (or
@@ -1039,6 +1231,76 @@ fn each_difference_is_named() {
 }
 
 #[test]
+fn startup_requires_one_idle_status_byte() {
+    for body in [&b"T"[..], &b"E"[..], &b"Ix"[..], &b"?"[..]] {
+        let mut connection = Connection::new(config("secret"), [7; 18], Global);
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        authentication(&mut stream, 0, &[]);
+        message(&mut stream, b'Z', body);
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn describe_cannot_choose_binary_format_or_start_a_transaction() {
+    for binary in [true, false] {
+        let mut connection = ready();
+        connection
+            .prepare(StatementId(1), "select 1 as n", &[], Expect::Rows(&INTEGER_N), 100)
+            .unwrap();
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        message(&mut stream, b'1', &[]);
+        parameter_description(&mut stream, &[]);
+        row_description(&mut stream, &[("n", codec::INT8)]);
+        if binary {
+            *stream.last_mut().expect("last byte of the column format") = 1;
+            message(&mut stream, b'Z', b"I");
+        } else {
+            message(&mut stream, b'Z', b"T");
+        }
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::PrepareFailed { .. })));
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn failed_transaction_drains_to_sync_before_explicit_rollback() {
+    let mut connection = ready();
+    let mut stream = Vec::new();
+    for (id, sql) in [(1, "BEGIN"), (2, "UPDATE t SET n = 1"), (3, "ROLLBACK")] {
+        connection.prepare(StatementId(id), sql, &[], Expect::Count, 100).unwrap();
+        prepare_answer(&mut stream, &[], None);
+    }
+    sends(&mut connection);
+    connection.received(&stream);
+    assert_eq!(events(&mut connection).len(), 3);
+    for id in 1..=3 {
+        connection.query(QueryId(id), StatementId(id), &[], 100).unwrap();
+    }
+    sends(&mut connection);
+    stream.clear();
+    message(&mut stream, b'2', &[]);
+    command_complete(&mut stream, "BEGIN");
+    message(&mut stream, b'Z', b"T");
+    message(&mut stream, b'2', &[]);
+    report(&mut stream, b'E', "ERROR", "23505", "duplicate key");
+    message(&mut stream, b'Z', b"E");
+    message(&mut stream, b'2', &[]);
+    command_complete(&mut stream, "ROLLBACK");
+    message(&mut stream, b'Z', b"I");
+    connection.received(&stream);
+    assert!(matches!(connection.next_event(), Some(Event::Done { id: QueryId(1), .. })));
+    assert!(matches!(connection.next_event(), Some(Event::Failed { id: QueryId(2), .. })));
+    assert!(matches!(connection.next_event(), Some(Event::Done { id: QueryId(3), .. })));
+    assert!(connection.next_event().is_none());
+    assert_eq!(connection.next_deadline(), None);
+}
+
+#[test]
 fn done_waits_for_the_commit_at_ready_for_query() {
     let statement = StatementId(1);
     let mut connection = prepared(statement);
@@ -1090,6 +1352,37 @@ fn a_close_sends_close_and_sync_and_lets_the_statement_go() {
     report(&mut stream, b'E', "ERROR", "XX000", "could not close");
     connection.received(&stream);
     assert!(close_text(&mut connection).contains("XX000"));
+}
+
+#[test]
+fn a_failed_query_keeps_its_deadline_until_ready() {
+    let statement = StatementId(1);
+    for ready in [false, true] {
+        let mut connection = prepared(statement);
+        let one = [Bound::Value(ValueRef::Integer(1))];
+        connection.query(QueryId(1), statement, &one, 50).unwrap();
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        report(&mut stream, b'E', "ERROR", "40001", "could not serialize access");
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::Failed { .. })));
+        assert_eq!(connection.next_deadline(), Some(50));
+        if ready {
+            stream.clear();
+            message(&mut stream, b'Z', b"I");
+            connection.received(&stream);
+            assert_eq!(connection.next_deadline(), None);
+        }
+        connection.advance_clock(50);
+        if !ready {
+            assert!(matches!(
+                connection.next_event(),
+                Some(Event::Close { why: Fatal::Deadline { .. } })
+            ));
+        }
+        assert!(connection.next_event().is_none());
+        assert_eq!(connection.next_deadline(), None);
+    }
 }
 
 #[test]

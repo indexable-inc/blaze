@@ -1,9 +1,7 @@
 //! Where a column of records was written, for the [`Slice`] of a record written after it.
 #![blaze::sans_io]
 
-use core::mem::{align_of, size_of};
-
-use crate::{Offset, Record, Slice, Unfit, WriteBuffer, Writer, WriterIn};
+use crate::{Offset, Record, Slice, Unfit, Writer, WriterIn};
 
 /// Where a column was written: nowhere when it is empty.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,33 +21,37 @@ impl Placed {
         }
     }
 
-    /// Pushes the `len` values of `values` straight into `out`, one after another: a record's
-    /// size is a multiple of its alignment, so none needs padding after the first.
+    /// Writes at most `len` records without allocating from the claimed count. The returned
+    /// column always describes the actual values written. Tests check the caller's count.
     pub fn push_each<T: Record, P: WriterIn>(
         out: &mut Writer<P>,
         len: usize,
-        values: impl Iterator<Item = T>,
+        mut values: impl Iterator<Item = T>,
     ) -> Placed {
-        if len == 0 {
-            return Placed::EMPTY;
+        let mut column = Placed::EMPTY;
+        for value in values.by_ref().take(len) {
+            let at = out.push_slice(core::slice::from_ref(&value));
+            if column.len == 0 {
+                column.at = at;
+            }
+            column.len += 1;
         }
-        out.bytes.reserve(align_of::<T>() + len * size_of::<T>());
-        let at = out.next::<T>();
-        let mut pushed = 0;
-        for value in values {
-            out.push(&value);
-            pushed += 1;
+        #[cfg(test)]
+        {
+            assert_eq!(column.len, len, "too few values for column");
+            assert!(values.next().is_none(), "too many values for column");
         }
-        debug_assert_eq!(pushed, len);
-        debug_assert_eq!(out.bytes.len() as u64, at + (len * size_of::<T>()) as u64);
-        Placed { at, len }
+        column
     }
 
     /// The slice of this column for a field that is written at `field_at`, after it: an `i32`
-    /// offset, which reaches across any buffer under 2 GiB. Panics past that, or when the field
-    /// is not after the column; a narrow slice is made by [`Placed::slice_as`].
+    /// offset, which reaches across any buffer under 2 GiB. Use [`Placed::slice_as`] for a
+    /// narrow slice or to recover the cause of an unrepresentable offset.
     pub fn slice<T>(self, field_at: u64) -> Slice<T> {
-        self.slice_as(field_at).unwrap_or_else(|unfit| panic!("{unfit}"))
+        match self.len {
+            0 => Slice::EMPTY,
+            len => Slice::between(field_at, self.at, len),
+        }
     }
 
     /// [`Placed::slice`] with an offset of `O`, refused when the column is too far back or too

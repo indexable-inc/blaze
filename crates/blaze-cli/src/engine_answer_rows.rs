@@ -45,7 +45,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_answer::{
-    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, LinesKey, MAX_READS_PER_ROW, Plant, ROW_COLD_BYTES, ROW_FIXED_BYTES, RowIn, RowView, RunWriter, SegmentKind,
+    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, LinesKey, MAX_READS_PER_ROW, Plant, ROW_COLD_BYTES, ROW_FIXED_BYTES, RowIn, RowView, SegmentKind,
     RootView, SegmentRef, Serial, TaskId, TreeDigest, Write, has_findings,
 };
 use blaze_core::Driver;
@@ -80,7 +80,7 @@ const NAME_PROBE_BYTES: u64 = 3 * 8 + 22 * (4 + 33);
 /// A cell's search in one dictionary: its filter and 22 steps of an index, a definer and a cell.
 const CELL_PROBE_BYTES: u64 = 3 * 8 + 22 * (4 + 4 + 16);
 /// A row's fixed and cold fields.
-const ROW_BYTES: u64 = (ROW_FIXED_BYTES + ROW_COLD_BYTES) as u64;
+const ROW_BYTES: u64 = len64(ROW_FIXED_BYTES + ROW_COLD_BYTES);
 /// A read, at most: the widest a read list packs one (32 bits).
 const READ_BYTES_MOST: u64 = 4;
 
@@ -98,8 +98,8 @@ pub(crate) fn summary(facts: &Facts) -> [u8; SUMMARY_BYTES] {
     out
 }
 
-fn word(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..)?.get(..4)?.try_into().ok()?))
 }
 
 /// The facts a summary holds; `None`: not a summary of this form.
@@ -113,7 +113,7 @@ fn facts_of(bytes: &[u8]) -> Option<Facts> {
         replayable: bytes[4] & 4 != 0,
         lints_skipped: bytes[4] & 8 != 0,
     };
-    Some(Facts { files: word(bytes, 0), printed, findings: word(bytes, 5), owed: word(bytes, 9) })
+    Some(Facts { files: word(bytes, 0)?, printed, findings: word(bytes, 5)?, owed: word(bytes, 9)? })
 }
 
 /// The store key of a root's bytes.
@@ -137,17 +137,17 @@ pub(crate) struct RootNames<'f> {
 /// no tools, so its checkout names keep them: the tools' digest after `.rows`.
 pub(crate) fn root_names<'f>(checkout: &str, tools: &Tools, tree: &TreeDigest, frame: &'f Frame) -> RootNames<'f> {
     let checkout_root = crate::engine_answer::root_name(checkout, frame);
-    let pages = bstd::mem::format_in!(frame, "{}.{:x}", checkout_root.as_str(), crate::engine_answer::tools_digest(tools));
+    let pages = blaze_own::text::format(frame, core::format_args!("{}.{:x}", checkout_root.as_str(), crate::engine_answer::tools_digest(tools)));
     let mut input = blaze_ids::Hasher::new(TREE_DOMAIN);
     input.update(&tree.0);
     for tool in tools.0.iter() {
         input.id(&tool.0);
     }
-    let tree_name = bstd::mem::format_in!(frame, "engine.tree.{:x}", input.finish());
+    let tree_name = blaze_own::text::format(frame, core::format_args!("engine.tree.{:x}", input.finish()));
     RootNames {
-        checkout: bstd::mem::format_in!(frame, "{}.rows", pages.as_str()),
-        checkout_segments: bstd::mem::format_in!(frame, "{}.rows.segments", pages.as_str()),
-        tree_segments: bstd::mem::format_in!(frame, "{}.segments", tree_name.as_str()),
+        checkout: blaze_own::text::format(frame, core::format_args!("{}.rows", pages.as_str())),
+        checkout_segments: blaze_own::text::format(frame, core::format_args!("{}.rows.segments", pages.as_str())),
+        tree_segments: blaze_own::text::format(frame, core::format_args!("{}.segments", tree_name.as_str())),
         tree: tree_name,
     }
 }
@@ -194,7 +194,7 @@ pub(crate) struct RowsRoot<'m> {
 impl<'m> RowsRoot<'m> {
     pub(crate) fn open(key: Key, bytes: &'m [u8]) -> Result<Self, RowsUnreadable> {
         if bytes.len() > RootView::MAX_BYTES {
-            let why = AnswerError::Cap { what: "root bytes", cap: RootView::MAX_BYTES as u64 };
+            let why = AnswerError::Cap { what: "root bytes", cap: len64(RootView::MAX_BYTES) };
             return Err(RowsUnreadable::Answer(why.into()));
         }
         let found = root_key(bytes);
@@ -282,8 +282,8 @@ impl Counters {
     }
 }
 
-fn len64(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
+const fn len64(n: usize) -> u64 {
+    bstd::int::Cast::<usize, u64>::widen(n)
 }
 
 fn len32(n: usize) -> u32 {
@@ -592,14 +592,11 @@ impl<'a> LastAnswer for RowsAnswer<'a> {
 }
 
 /// One request's next answer in blaze-answer's form, over the last ([`RowsAnswer::view`], or
-/// `AnswerView::empty` for an answer written anew): the coordinator's `Commit` and one
-/// `RunWriter` for the reverse entries (the engine's merge is single-threaded; per-worker runs
-/// are the switch's choice). The dictionary is the answer's own: every name and cell gets its
-/// dense id from the `Commit`, never from a second table.
+/// `AnswerView::empty` for an answer written anew). [`Commit`] assigns dense ids to names
+/// and cells and derives reverse entries from row changes.
 pub(crate) struct RowsNext<'v, 'a, 'm> {
     last: &'v AnswerView<'a>,
     commit: Commit<'v, 'a, 'm>,
-    run: RunWriter<'m>,
     reads: crate::guarded::Scratch<'m, CellNo>,
     defines: crate::guarded::Scratch<'m, (CellNo, CellDigest)>,
     counts: Counts,
@@ -610,9 +607,8 @@ impl<'v, 'a, 'm> RowsNext<'v, 'a, 'm> {
     /// The request after `last`, whose summary held `counts`.
     pub(crate) fn new(last: &'v AnswerView<'a>, counts: Counts, plant: Plant, alloc: Alloc<'m>) -> RowsNext<'v, 'a, 'm> {
         let commit = Commit::new(last, plant, alloc);
-        let run = RunWriter::new(commit.serial(), alloc);
         with alloc = alloc {
-            RowsNext { last, commit, run, reads: crate::guarded::Scratch::new(), defines: crate::guarded::Scratch::new(), counts, alloc }
+            RowsNext { last, commit, reads: crate::guarded::Scratch::new(), defines: crate::guarded::Scratch::new(), counts, alloc }
         }
     }
 
@@ -634,7 +630,7 @@ impl<'v, 'a, 'm> RowsNext<'v, 'a, 'm> {
             match (was, now) {
                 (false, true) => previous.checked_add(1),
                 (true, false) => previous.checked_sub(1),
-                _ => Some(previous),
+                (true, true) | (false, false) => Some(previous),
             }.ok_or(LastError::CertificateCount { task, column, previous })
         };
         self.counts = Counts {
@@ -710,16 +706,11 @@ impl<'m> NextAnswer for RowsNext<'_, '_, 'm> {
         let Some(task) = last.task(&name) else { return Ok(()) };
         let Some(old) = last.row(task) else { return Ok(()) };
         self.commit.retire(task)?;
-        self.run.row_retired(task, old);
         self.recount(name, Some(old), None)
     }
 
     fn finish(self, tree: &TreeDigest, summary: &[u8], lines: &LinesKey) -> Result<Effects<'m>, LastError> {
-        let RowsNext { mut commit, run, .. } = self;
-        if let Some(entries) = run.finish()? {
-            commit.add_run(&entries)?;
-        }
-        Ok(commit.finish(tree, summary, lines)?)
+        Ok(self.commit.finish(tree, summary, lines)?)
     }
 }
 
@@ -733,12 +724,18 @@ impl<'m> RowsNext<'_, '_, 'm> {
         owed: &blaze_engine::SMap<'_, Name, Planned>,
         other_cells: impl Iterator<Item = CellId>,
     ) -> Result<(), LastError> {
+        let remaining = |cap: u32, used: u32, what: &'static str| {
+            let exceeded = || AnswerError::Cap { what, cap: u64::from(cap) };
+            usize::try_from(cap.checked_sub(used).ok_or_else(exceeded)?).map_err(|_| exceeded())
+        };
+        let cell_room = remaining(blaze_answer::MAX_CELLS, self.last.cells(), "cell numbers")?;
+        let task_room = remaining(blaze_answer::MAX_TASKS, self.last.tasks(), "task ids")?;
         let mut cells = blaze_own::BTreeSet::new_in(self.alloc);
         let definitions = rows.clone().flat_map(|(name, row)| row.defines.iter().map(move |(cell, _)| CellId { of: *name, cell: *cell }));
         for id in definitions.chain(other_cells) {
             if self.last.cell(&id.of, &id.cell).is_none() {
                 cells.insert(id);
-                if cells.len() > (blaze_answer::MAX_CELLS - self.last.cells()) as usize {
+                if cells.len() > cell_room {
                     return Err(AnswerError::Cap { what: "cell numbers", cap: u64::from(blaze_answer::MAX_CELLS) }.into());
                 }
             }
@@ -749,7 +746,7 @@ impl<'m> RowsNext<'_, '_, 'm> {
         for name in made.chain(planned).chain(cells.iter().map(|id| id.of)) {
             if self.last.task(&name).is_none() {
                 tasks.insert(name);
-                if tasks.len() > (blaze_answer::MAX_TASKS - self.last.tasks()) as usize {
+                if tasks.len() > task_room {
                     return Err(AnswerError::Cap { what: "task ids", cap: u64::from(blaze_answer::MAX_TASKS) }.into());
                 }
             }
@@ -785,7 +782,6 @@ impl<'m> RowsNext<'_, '_, 'm> {
         let stage = stage_byte(row.phase.stage);
         let input = RowIn { key: row.key, out: row.out, file, stage, wave: row.phase.wave, flags: row.flags, source: row.source, findings: row.findings, record: row.record };
         self.commit.put_row_from(task, &input, self.reads.as_slice(), self.defines.as_slice(), from)?;
-        self.run.row_reads(task, old, self.reads.as_slice());
         self.recount(name, old, Some((stage, row.flags, row.key, row.findings)))
     }
 
@@ -841,20 +837,23 @@ pub(crate) fn put_whole(answer: &Answer<'_>, records: &dyn Fn(&Name) -> Option<K
 
 #[cfg(test)]
 mod dictionary_tests {
-    use super::*;
+    use super::{
+        ABSENT, AnswerView, Cell, CellId, CellNo, Commit, ContentId, Counts, Key, LinesKey, Name,
+        NextAnswer, Phase, Plant, Row, RowsNext, SegmentRef, Stage, TaskId, TreeDigest, Vec, Write, next_row,
+    };
     use blaze_drive::Kind;
     use blaze_sim::{Broke, Config, Tape};
 
-    fn bytes_of<'b>(write: &'b Write<'_>) -> &'b [u8] {
+    fn bytes_of<'b>(write: &'b Write) -> &'b [u8] {
         match write {
             Write::Segment { bytes, .. } | Write::Root { bytes } => bytes.as_slice(),
         }
     }
 
-    fn segment<'b>(writes: &'b [Write<'_>], one: &SegmentRef) -> Option<&'b [u8]> {
+    fn segment<'b>(writes: &'b [Write], one: &SegmentRef) -> Option<&'b [u8]> {
         writes.iter().find_map(|write| match write {
             Write::Segment { at, bytes } if at == one => Some(bytes.as_slice()),
-            _ => None,
+            Write::Segment { .. } | Write::Root { .. } => None,
         })
     }
 
@@ -907,10 +906,10 @@ mod dictionary_tests {
         let tasks = [name(9), file, name(1), name(2), name(3), name(8)];
         let cells = [name(9), name(1), name(2), name(3), name(8)];
         for (i, task) in tasks.iter().enumerate() {
-            assert_eq!(opened.task(task), Some(TaskId(i as u32)), "existing task numbers persist and new tasks follow stable name order");
+            assert_eq!(opened.task(task), Some(TaskId(u32::try_from(i).expect("test row fits u32"))), "existing task numbers persist and new tasks follow stable name order");
         }
         for (i, of) in cells.iter().enumerate() {
-            assert_eq!(opened.cell(of, &selector), Some(CellNo(i as u32)), "existing cell numbers persist and new cells follow stable key order");
+            assert_eq!(opened.cell(of, &selector), Some(CellNo(u32::try_from(i).expect("test row fits u32"))), "existing cell numbers persist and new cells follow stable key order");
         }
         Ok(())
     }
@@ -1023,7 +1022,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
                     let record = match (close.records)(name) {
                         Some(RowPayload::Stored(key)) if key != Key::default() => key,
                         Some(RowPayload::NoPayload) => Key::default(),
-                        _ => return Err(LastError::RowPayload { task: *name }),
+                        Some(RowPayload::Stored(_)) | None => return Err(LastError::RowPayload { task: *name }),
                     };
                     let put = next_row(row, self.work.owed_tasks.get(name), record);
                     next.put_from(*name, &put, row.reads.iter().map(|(id, _)| *id), &row.defines, Serial(generations.row(row).0))?;
@@ -1039,7 +1038,7 @@ impl<'w, 'a> RowsFolded<'w, 'a> {
             if self.work.rows.contains_key(name) {
                 continue;
             }
-            let kept = self.last.view().task(name).filter(|task| view.is_owed(*task)).and_then(|task| view.row(task)).is_some_and(|row| {
+            let kept = self.last.view().task(name).filter(|task| view.is_owed(*task)).and_then(|task| view.row(task)).map_or(false, |row| {
                 stage_byte(planned.phase.stage) == row.stage() && planned.phase.wave == row.wave() && planned.source == row.source() && view.task(&planned.file) == Some(row.file())
             });
             if !kept {
@@ -1074,9 +1073,9 @@ pub(crate) trait AnswerSink {
     type Error;
     fn put(&mut self, key: Key, bytes: &[u8]) -> Result<(), Self::Error>;
     fn pin(&mut self, name: &str, keys: &[Key]) -> Result<(), Self::Error>;
-    fn index_rows(&mut self, owner: Key, records: &[Key], scopes: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), Self::Error>;
+    fn index_rows(&mut self, owner: Key, records: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), Self::Error>;
     fn pin_children(&mut self, names: &RootNames<'_>, segments: &[SegmentRef], lines: Key, alloc: Alloc<'_>) -> Result<(), Self::Error>;
-    fn keep_toolchain(&mut self, scopes: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), Self::Error>;
+    fn keep_toolchain(&mut self, records: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), Self::Error>;
 }
 
 /// The command's store as a sink: its puts and pins, visible from its one commit after the
@@ -1094,7 +1093,8 @@ pub(crate) enum PublishError {
     Cas(blaze_cas::plain::LentError),
     /// A `CrateScope` record a page lists whose expansion records could not be read from it.
     ScopeRecord { record: Key, why: ScopeRecordWhy },
-    MissingSignature { name: Name, record: Key },
+    MissingPayload { name: Name, record: Key, key: Key },
+    InvalidPayload { record: Key, what: &'static str },
     RowsIndex { segment: Key, index: Key },
     RowsReach { segment: Key, cap: usize },
 }
@@ -1149,7 +1149,8 @@ impl fmt::Display for PublishError {
             Self::Command(why) => write!(f, "{why}"),
             Self::Cas(why) => write!(f, "answer publication: {why}"),
             Self::ScopeRecord { record, why } => write!(f, "names record {record:?}: {why} (engine_answer_rows.rs `index_rows_into`)"),
-            Self::MissingSignature { record, .. } => write!(f, "signature record {record:?} is missing from the store"),
+            Self::MissingPayload { name, record, key } => write!(f, "{name:?} record {record:?} requires missing store key {key:?}"),
+            Self::InvalidPayload { record, what } => write!(f, "answer record {record:?}: {what}"),
             Self::RowsIndex { segment, index } => write!(f, "rows segment {segment:?} is missing its admitted local payload index {index:?}"),
             Self::RowsReach { segment, cap } => write!(f, "rows segment {segment:?} reaches more than {cap} record keys"),
         }
@@ -1163,13 +1164,17 @@ impl fmt::Display for PublishError {
 /// `engine_store.rs` `put_all` filed beside `record` from `made.extras.records` (`names.rs`
 /// `encode_expansions_section` + `engine_names.rs` `d189_extras`), read strictly from the record's
 /// own content-addressed bytes so they are a pure function of it (rule 21).
-fn scope_owned_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], out: &mut Vec<blaze_cas::Key, A>) -> Result<(), PublishError> {
+fn scope_owned_keys_into<A: core::alloc::Allocator>(name: Name, record: Key, bytes: &[u8], out: &mut Vec<blaze_cas::Key, A>) -> Result<usize, PublishError> {
+    let start = out.len();
     let refused = |why| PublishError::ScopeRecord { record, why };
     let view = match blaze_drive::record::open(bytes) {
         Ok(blaze_drive::record::Stored::Whole(view)) => view,
         Ok(blaze_drive::record::Stored::Shape(_)) => return Err(refused(ScopeRecordWhy::NotWhole)),
         Err(why) => return Err(refused(ScopeRecordWhy::Wire(why))),
     };
+    if view.name != name {
+        return Err(PublishError::InvalidPayload { record, what: "scope belongs to another task" });
+    }
     let parts = crate::names::sections::sections(view.payload).map_err(|why| refused(ScopeRecordWhy::Sections(why)))?;
     let directory = blaze_scope::expansion_records::Directory::open(parts.expansions).map_err(|why| refused(ScopeRecordWhy::Directory(why)))?;
     let d189 = crate::engine_body_plan::d189_parts_of(view.name, &view);
@@ -1178,36 +1183,49 @@ fn scope_owned_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], o
         let entry = directory.entry_at(i).map_err(|why| refused(ScopeRecordWhy::Directory(why)))?;
         out.push(blaze_cas::Key(entry.record));
     }
-    if let Some(d189) = d189 {
-        out.push(blaze_cas::Key(d189.held_bodies.0));
-        out.push(blaze_cas::Key(d189.tree_record.0));
-        if let Some(effect_items) = d189.effect_items {
+    let listed_start = out.len();
+    if let Some(crate::engine_body_plan::CrateD189Parts { held_bodies, held_count: _, tree_record, effect_items }) = d189 {
+        out.push(blaze_cas::Key(held_bodies.0));
+        out.push(blaze_cas::Key(tree_record.0));
+        if let Some(effect_items) = effect_items {
             out.push(blaze_cas::Key(effect_items.0));
         }
     }
-    Ok(())
+    // BSD1 is a page dependency, outside the immutable put_all extras index.
+    let owned = out.len() - start;
+    if let Some(key) = crate::unused_deps::semantic_deps_key_from_parts(view.name, &view) {
+        out.push(blaze_cas::Key(key.0));
+    }
+    // The readers return None for partial sidecar sets or a non-source locator.
+    // Only the inline links digest can legitimately contribute no store key.
+    let links = Name::links_of(name);
+    if view.parts().filter(|part| part.name != links).count() != out.len() - listed_start {
+        return Err(PublishError::InvalidPayload { record, what: "incomplete, duplicate or unknown scope sidecar" });
+    }
+    Ok(owned)
 }
 
 /// Verifies that the `CrateScope` record under `record` AND every expansion and D189 sidecar child
 /// record it lists are present in `lent`, appending all owned child keys onto `out` and returning
-/// the starting index of the newly pushed child slice (`&out[owned_from..]`).
+/// the count belonging to the scope's own side index (before BSD1).
 ///
 /// Enforces strict bottom-up Merkle visibility: no answer page, `beside` index, or reach root may
 /// ever reference a `CrateScope` record unless both the record itself and 100% of its owned child
 /// records are already present in `lent`.
-pub(crate) fn verify_scope_record_owned<D: Driver, A: core::alloc::Allocator>(
+fn verify_scope_record_owned<D: Driver, A: core::alloc::Allocator>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    name: Name,
     record: Key,
     out: &mut Vec<blaze_cas::Key, A>,
 ) -> Result<usize, PublishError> {
     let owned_from = out.len();
     let read = lent
-        .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| scope_owned_keys_into(record, bytes, out))
+        .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| scope_owned_keys_into(name, record, bytes, out))
         .map_err(PublishError::Cas)?;
-    match read {
+    let owned = match read {
         Some(read) => read?,
         None => return Err(PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing }),
-    }
+    };
     for &child in &out[owned_from..] {
         if lent.tag_of(&child).map_err(PublishError::Cas)?.is_none() {
             return Err(PublishError::ScopeRecord {
@@ -1216,28 +1234,72 @@ pub(crate) fn verify_scope_record_owned<D: Driver, A: core::alloc::Allocator>(
             });
         }
     }
-    Ok(owned_from)
+    Ok(owned)
 }
 
-/// Verify the payloads with mandatory pre-publication checks. Every row payload, including
-/// signatures, is independently included in the reach index by the encoder's page records.
+/// Append every indirect record the row needs and verify it in this store generation.
+/// Return the scope side-index prefix length and whether this is a shared signature.
+/// Both page and segment publishers flatten this list because GC follows only one index.
 pub(crate) fn verify_page_record<D: Driver, A: core::alloc::Allocator>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: Name,
     record: Key,
-    scratch: &mut Vec<blaze_cas::Key, A>,
-) -> Result<(), PublishError> {
+    out: &mut Vec<blaze_cas::Key, A>,
+) -> Result<(usize, bool), PublishError> {
+    use blaze_drive::{Kind, Locate, record::Stored};
+    use crate::engine_body_facts::{self, BodyFacts};
+
     match name.kind {
-        blaze_drive::Kind::CrateScope => {
-            scratch.clear();
-            verify_scope_record_owned(lent, record, scratch)?;
-        }
-        blaze_drive::Kind::Signature if lent.tag_of(&blaze_cas::Key(record.0)).map_err(PublishError::Cas)?.is_none() => {
-            return Err(PublishError::MissingSignature { name, record });
-        }
-        _ => {}
+        Kind::CrateScope => return verify_scope_record_owned(lent, name, record, out).map(|owned| (owned, false)),
+        Kind::BodyCheck | Kind::Signature => {}
+        // Fetch is the engine's source receipt. The pack manifest of the drive
+        // protocol is not persisted in an engine answer.
+        Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
+        | Kind::Group | Kind::Expansion | Kind::ImplBucket | Kind::Code | Kind::Test
+        | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links
+        | Kind::Native | Kind::Given | Kind::Lint => return Ok((0, false)),
     }
-    Ok(())
+    let start = out.len();
+    let invalid = |what| PublishError::InvalidPayload { record, what };
+    let missing = |key| PublishError::MissingPayload { name, record, key };
+    let shared = lent.with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| {
+        let view = match blaze_drive::record::open(bytes) {
+            Ok(Stored::Whole(view)) => view,
+            Ok(Stored::Shape(_)) => return Err(invalid("run facts require a whole drive record")),
+            Err(_) => return Err(invalid("invalid drive record for run facts")),
+        };
+        if name.kind == Kind::Signature {
+            // A shared constructor record names its backing Names/Heads shard
+            // and all members' BSD1 parts. Its closure must be row-independent.
+            if view.name != name {
+                if view.name != Name::new(Kind::Signature, view.source) {
+                    return Err(invalid("signature belongs to another task"));
+                }
+                out.push(blaze_cas::Key(view.source));
+            }
+            for part in view.parts() {
+                match part.locate {
+                    Locate::Source(id) => out.push(blaze_cas::Key(id)),
+                    Locate::File { .. } | Locate::Key(_) => return Err(invalid("invalid signature semantic dependency")),
+                }
+            }
+        } else if view.name != name {
+            return Err(invalid("body facts belong to another task"));
+        }
+        let facts = crate::engine_run_answer::facts_of(name, view.payload).map_err(invalid)?;
+        let BodyFacts { class: _, covers: _, typed, body_ir, semantic_deps } =
+            engine_body_facts::read(facts).map_err(|_| invalid("malformed BRF2 run facts"))?;
+        if let Some(key) = typed { out.push(blaze_cas::Key(key.0)); }
+        if let Some(key) = body_ir { out.push(key); }
+        if let Some(key) = semantic_deps { out.push(blaze_cas::Key(key.0)); }
+        Ok(view.name != name)
+    }).map_err(PublishError::Cas)?.ok_or_else(|| missing(record))??;
+    for &child in &out[start..] {
+        if lent.tag_of(&child).map_err(PublishError::Cas)?.is_none() {
+            return Err(missing(Key(child.0)));
+        }
+    }
+    Ok((0, shared))
 }
 
 impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
@@ -1247,41 +1309,36 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
     pub(crate) fn index_rows_into<A: core::alloc::Allocator>(
         &mut self,
         owner: Key,
-        records: &[Key],
-        scopes: &[(Name, Key)],
+        records: &[(Name, Key)],
         cas_buf: &mut Vec<blaze_cas::Key, A>,
     ) -> Result<blaze_cas::Key, PublishError> {
         use blaze_cas::plain::INDEX_KEYS_MOST;
 
-        // Fast path for a single-key page with no CrateScope expansions (e.g. a readers-only page):
-        // skip buffer copy/sort/dedup and file the 32-byte beside index directly.
-        if scopes.is_empty() && let [only] = records {
-            return self.lent.index_beside(blaze_cas::Key(owner.0), &[blaze_cas::Key(only.0)]).map_err(PublishError::Cas);
-        }
-        // CAS reach follows one index level. Include every extra record each `CrateScope` owns
-        // (macro expansions + D189 sidecars) and its owner's side index so a later carried names
-        // row can be indexed again after compaction.
-        //
-        // The index is filed under the page's key alone (blaze-cas `beside_key`), so what it holds must
-        // be a function of the page (rule 21). The owned keys are therefore read from each names
-        // record's own bytes (its expansions directory + listed D189 sidecar parts, which its key
-        // covers), never from whether the index beside it happens to be held right now: a names
-        // record carried while that index was swept, or written by a command that filed none, once
-        // made this page's index without them, and the next command that held the index made it
-        // with them, under the same key (the store's two-values stop, rule 21).
-        // The index beside the names record is filed again from the exact same keys `put_all`
-        // filed (`made.extras.records`): equal bytes, so a put of what is held is no new value.
-        // Use `with_bytes` rather than `get` so the record read never pins the shared arena across
-        // commit.
+        // GC follows one index level. Flatten every payload's children here.
+        // Only the owned prefix belongs in the immutable scope index written
+        // by engine_store::put_all (expansions and D189 sidecars, excluding BSD1).
         cas_buf.clear();
-        cas_buf.reserve(records.len());
-        cas_buf.extend(records.iter().map(|key| blaze_cas::Key(key.0)));
-        for &(_, record) in scopes {
-            let owned_from = verify_scope_record_owned(self.lent, record, cas_buf)?;
-            // `put_all` files an index beside a names record only for a nonempty extras set
-            // (expansions or D189 sidecars).
-            if cas_buf.len() > owned_from {
-                let index = self.lent.index_beside(blaze_cas::Key(record.0), &cas_buf[owned_from..]).map_err(PublishError::Cas)?;
+        cas_buf.reserve(records.len() + 1);
+        cas_buf.push(blaze_cas::Key(owner.0));
+        for group in crate::adjacent_runs(records, |a, b| {
+            a.1 == b.1 && a.0.kind == blaze_drive::Kind::Signature && b.0.kind == blaze_drive::Kind::Signature
+        }) {
+            let Some(&(name, record)) = group.first() else { continue };
+            cas_buf.push(blaze_cas::Key(record.0));
+            let start = cas_buf.len();
+            let (owned, shared) = verify_page_record(self.lent, name, record, cas_buf)?;
+            if !shared && group.iter().any(|&(task, _)| task != name) {
+                return Err(PublishError::InvalidPayload { record, what: "unshared signature belongs to another task" });
+            }
+            let children = cas_buf.get(start..).ok_or(PublishError::InvalidPayload { record, what: "missing child records" })?;
+            if group.iter().any(|&(task, _)| self.store.is_toolchain(task)) {
+                for child in children {
+                    self.store.keep_with_toolchain(Key(child.0)).map_err(PublishError::Command)?;
+                }
+            }
+            if owned != 0 {
+                let prefix = children.get(..owned).ok_or(PublishError::InvalidPayload { record, what: "invalid owned child count" })?;
+                let index = self.lent.index_beside(blaze_cas::Key(record.0), prefix).map_err(PublishError::Cas)?;
                 cas_buf.push(index);
             }
         }
@@ -1305,9 +1362,9 @@ impl<D: Driver, S: Sharing> AnswerSink for StoreSink<'_, '_, '_, '_, D, S> {
         self.store.pin(name, keys).map_err(PublishError::Command)
     }
 
-    fn index_rows(&mut self, owner: Key, records: &[Key], scopes: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), PublishError> {
+    fn index_rows(&mut self, owner: Key, records: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), PublishError> {
         let mut cas_buf = Vec::with_capacity_in(records.len(), alloc);
-        let _ = self.index_rows_into(owner, records, scopes, &mut cas_buf)?;
+        let _ = self.index_rows_into(owner, records, &mut cas_buf)?;
         Ok(())
     }
 
@@ -1325,7 +1382,7 @@ impl<D: Driver, S: Sharing> AnswerSink for StoreSink<'_, '_, '_, '_, D, S> {
             // A portable segment may arrive before its local reach index. root_through
             // accepts index names, so check presence before publishing those names.
             let held = self.lent.get(&index).map_err(PublishError::Cas)?;
-            if !held.is_some_and(|held| held.namespace == Namespace::LOCAL && ReservedTag::Index.is(held.tag) &&held.bytes.len() % 32 == 0 && held.bytes.len() / 32 <= INDEX_KEYS_MOST) {
+            if !held.map_or(false, |held| held.namespace == Namespace::LOCAL && ReservedTag::Index.is(held.tag) &&held.bytes.len() % 32 == 0 && held.bytes.len() / 32 <= INDEX_KEYS_MOST) {
                 return Err(PublishError::RowsIndex { segment: Key(one.id), index: Key(index.0) });
             }
             indexes.push(index);
@@ -1336,8 +1393,8 @@ impl<D: Driver, S: Sharing> AnswerSink for StoreSink<'_, '_, '_, '_, D, S> {
         Ok(())
     }
 
-    fn keep_toolchain(&mut self, scopes: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), PublishError> {
-        let keys = Vec::from_iter_in(scopes.iter().filter_map(|(name, key)| self.store.is_toolchain(*name).then_some(*key)), alloc);
+    fn keep_toolchain(&mut self, records: &[(Name, Key)], alloc: Alloc<'_>) -> Result<(), PublishError> {
+        let keys = Vec::from_iter_in(records.iter().filter_map(|(name, key)| self.store.is_toolchain(*name).then_some(*key)), alloc);
         self.store.keep_toolchain(self.toolchain, &keys).map_err(PublishError::Command)
     }
 }
@@ -1358,14 +1415,14 @@ pub(crate) struct RowsSaved {
 /// when it publishes a root that no longer names their segments.
 pub(crate) fn write_effects<K: AnswerSink>(sink: &mut K, names: &RootNames<'_>, effects: &Effects<'_>, alloc: Alloc<'_>) -> Result<RowsSaved, K::Error> {
     let root = root_key(effects.root());
-    let (records, scopes) = effects.row_records();
+    let records = effects.row_records();
     let mut saved = RowsSaved { segments: len32(effects.segments().len()), ..RowsSaved::default() };
     for write in effects.writes() {
         match write {
             Write::Segment { at, bytes } => {
                 sink.put(Key(at.id), &bytes[..])?;
                 if at.kind == SegmentKind::Rows {
-                    sink.index_rows(Key(at.id), records, scopes, alloc)?;
+                    sink.index_rows(Key(at.id), records, alloc)?;
                 }
                 saved.puts += 1;
                 saved.new_segments += 1;
@@ -1374,7 +1431,7 @@ pub(crate) fn write_effects<K: AnswerSink>(sink: &mut K, names: &RootNames<'_>, 
             Write::Root { bytes } => {
                 sink.put(root, &bytes[..])?;
                 saved.puts += 1;
-                sink.keep_toolchain(scopes, alloc)?;
+                sink.keep_toolchain(records, alloc)?;
                 sink.pin_children(names, effects.segments(), Key(ContentId(effects.lines().0)), alloc)?;
                 sink.pin(names.checkout.as_str(), &[root])?;
                 sink.pin(names.tree.as_str(), &[root])?;
@@ -1627,7 +1684,8 @@ impl LastAnswer for PagesAnswer<'_, '_> {
 
 #[cfg(test)]
 mod d189_sidecar_reach_tests {
-    use super::*;
+    use super::{Alloc, CommandStore, ContentId, Driver, Key, Name, PublishError, StoreSink, Vec, scope_owned_keys_into};
+    use crate::store::Store as _;
 
     use blaze_cas::plain::Settings;
     use blaze_drive::{Kind, Locate, Part};
@@ -1644,6 +1702,7 @@ mod d189_sidecar_reach_tests {
         krate: Name,
         expansions: &[Key],
         d189: Option<(Key, Key, Key)>,
+        semantic_deps: Key,
         alloc: Alloc<'a>,
     ) -> Vec<u8, Alloc<'a>> {
         let count = u32::try_from(expansions.len()).expect("u32 expansion count");
@@ -1671,6 +1730,7 @@ mod d189_sidecar_reach_tests {
             locate: Locate::Source(ContentId::of("engine-answer-rows links digest", b"links")),
             place: 0,
         });
+        parts.push(Part { name: crate::unused_deps::semantic_deps_part_name(krate), locate: Locate::Source(semantic_deps.0), place: 0 });
         if let Some((hb, tree, fx)) = d189 {
             parts.push(Part { name: crate::engine_names::held_bodies_part_name(krate), locate: Locate::Source(hb.0), place: 1 });
             parts.push(Part { name: crate::engine_names::tree_record_part_name(krate), locate: Locate::Source(tree.0), place: 0 });
@@ -1734,9 +1794,20 @@ mod d189_sidecar_reach_tests {
         let hb_a = test_key(5);
         let tree_a = test_key(6);
         let fx_a = test_key(7);
-        let bytes_a = listed_scope_record(krate_a, &[exp_1, exp_2], Some((hb_a, tree_a, fx_a)), alloc);
+        let deps = crate::unused_deps::encode_semantic_deps(&[], alloc);
+        let deps_key = crate::unused_deps::semantic_deps_key(&deps);
+        let bytes_a = listed_scope_record(krate_a, &[exp_1, exp_2], Some((hb_a, tree_a, fx_a)), deps_key, alloc);
+        let mut partial = bytes_a.clone();
+        let tree_name = crate::engine_names::tree_record_part_name(krate_a);
+        let at = partial.windows(32).position(|bytes| bytes == tree_name.subject.0).expect("tree part");
+        partial[at] ^= 1;
+        match scope_owned_keys_into(krate_a, scope_a, &partial, &mut Vec::new_in(alloc)).expect_err("partial scope") {
+            PublishError::InvalidPayload { .. } => {}
+            other => panic!("unexpected scope failure: {other:?}"),
+        }
         for (k, b) in [
             (page_a, b"page_a".as_slice()),
+            (deps_key, deps.as_slice()),
             (scope_a, bytes_a.as_slice()),
             (exp_1, b"exp1"),
             (exp_2, b"exp2"),
@@ -1758,7 +1829,7 @@ mod d189_sidecar_reach_tests {
         let hb_b = test_key(15);
         let tree_b = test_key(16);
         let fx_b = test_key(17);
-        let bytes_b = listed_scope_record(krate_b, &[], Some((hb_b, tree_b, fx_b)), alloc);
+        let bytes_b = listed_scope_record(krate_b, &[], Some((hb_b, tree_b, fx_b)), deps_key, alloc);
         for (k, b) in [
             (page_b, b"page_b".as_slice()),
             (scope_b, bytes_b.as_slice()),
@@ -1779,21 +1850,21 @@ mod d189_sidecar_reach_tests {
         // Case 2 omitted the 3 D189 sidecars and `beside_key(scope_b)` from `beside_key(page_b)`.
         let mut sink = StoreSink { cx: &cx, store: &mut store, lent: &lent, toolchain };
         let mut cas_buf = Vec::new_in(alloc);
-        sink.index_rows_into(page_a, &[page_a, scope_a], &[(krate_a, scope_a)], &mut cas_buf)
+        sink.index_rows_into(page_a, &[(krate_a, scope_a)], &mut cas_buf)
             .expect("index_rows_into on page_a must match committed put_all beside index");
-        sink.index_rows_into(page_b, &[page_b, scope_b], &[(krate_b, scope_b)], &mut cas_buf)
+        sink.index_rows_into(page_b, &[(krate_b, scope_b)], &mut cas_buf)
             .expect("index_rows_into on page_b must include 3 D189 sidecars even with 0 expansions");
         drop(sink);
         lent.commit().expect("commit page reach indexes");
 
         let scope_a_beside = Key(blaze_cas::plain::beside_key(blaze_cas::Key(scope_a.0)).0);
-        let mut expected_page_a = Vec::from_iter_in([page_a, scope_a, scope_a_beside, exp_1, exp_2, hb_a, tree_a, fx_a], alloc);
+        let mut expected_page_a = Vec::from_iter_in([page_a, scope_a, scope_a_beside, exp_1, exp_2, hb_a, tree_a, fx_a, deps_key], alloc);
         expected_page_a.sort_unstable();
         assert_eq!(beside_of(&lent, scope_a, alloc), expected_scope_a);
         assert_eq!(beside_of(&lent, page_a, alloc), expected_page_a);
 
         let scope_b_beside = Key(blaze_cas::plain::beside_key(blaze_cas::Key(scope_b.0)).0);
-        let mut expected_page_b = Vec::from_iter_in([page_b, scope_b, scope_b_beside, hb_b, tree_b, fx_b], alloc);
+        let mut expected_page_b = Vec::from_iter_in([page_b, scope_b, scope_b_beside, hb_b, tree_b, fx_b, deps_key], alloc);
         expected_page_b.sort_unstable();
         assert_eq!(beside_of(&lent, scope_b, alloc), expected_scope_b);
         assert_eq!(beside_of(&lent, page_b, alloc), expected_page_b);

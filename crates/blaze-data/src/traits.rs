@@ -1,7 +1,6 @@
 //! [`ToValue`] and [`FromValue`], written by hand for the standard shapes.
 //!
-//! A struct implements them as reflection will (docs/plan/design/std.md, `bstd::data`), and
-//! as [`fields!`](crate::fields) writes them for a plain struct. Reading is strict by default:
+//! Pair [`Cursor::fields`] with [`Value::record`] for a struct. Reading is strict by default:
 //! [`Cursor::fields`] refuses every key the closure did not take, after it returns, so a reader
 //! cannot leave the check out; [`Cursor::fields_allowing_extra`] is the opt-out, visible at the
 //! call and handing the extra keys back. No kind is read as another (`1` is no `true`, `"1"` no
@@ -17,10 +16,10 @@
 //! }
 //! impl<A: Allocator + Clone> ToValue<A> for Run<A> {
 //!     fn to_value(&self, alloc: A) -> Value<A> {
-//!         let mut map = Map::new_in(alloc.clone());
-//!         map.insert(String::from_str_in("suite", alloc.clone()), self.suite.to_value(alloc.clone()));
-//!         map.insert(String::from_str_in("ids", alloc.clone()), self.ids.to_value(alloc));
-//!         Value::Map(map)
+//!         Value::record(alloc)
+//!             .field("suite", &self.suite)
+//!             .opt_field("ids", &self.ids)
+//!             .build()
 //!     }
 //! }
 //! ```
@@ -29,7 +28,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, Vec};
+use blaze_own::{String, Vec, blaze_int::Cast};
 
 use crate::{Cursor, Int, Kind, Map, Shape, ShapeError, Value};
 
@@ -67,71 +66,131 @@ impl<A: Allocator + Clone> ToValue<A> for Int {
     }
 }
 
-macro_rules! unsigned {
-    ($($t:ty),*) => {$(
-        impl<A: Allocator + Clone> ToValue<A> for $t {
-            fn to_value(&self, _alloc: A) -> Value<A> {
-                Value::Int(Int::from_u64(u64::from(*self)))
-            }
+fn read_integer<A: Allocator + Clone, N, T: TryFrom<N>>(
+    c: &Cursor<'_, '_, A>,
+    extract: fn(Int) -> Option<N>,
+    ty: &'static str,
+) -> Result<T, ShapeError<A>> {
+    let n = c.value().as_int().ok_or_else(|| c.expected(Kind::Int))?;
+    if let Some(raw) = extract(n) {
+        if let Ok(value) = T::try_from(raw) {
+            return Ok(value);
         }
-
-        impl<A: Allocator + Clone> FromValue<A> for $t {
-            fn from_value(c: &Cursor<'_, '_, A>) -> Result<$t, ShapeError<A>> {
-                let n = c.value().as_int().ok_or_else(|| c.expected(Kind::Int))?;
-                n.as_u64()
-                    .and_then(|n| <$t>::try_from(n).ok())
-                    .ok_or_else(|| c.error(Shape::OutOfRange { ty: stringify!($t) }))
-            }
-        }
-    )*};
+    }
+    Err(c.error(Shape::OutOfRange { ty }))
 }
 
-macro_rules! signed {
-    ($($t:ty),*) => {$(
-        impl<A: Allocator + Clone> ToValue<A> for $t {
-            fn to_value(&self, _alloc: A) -> Value<A> {
-                Value::Int(Int::from_i64(i64::from(*self)))
-            }
-        }
-
-        impl<A: Allocator + Clone> FromValue<A> for $t {
-            fn from_value(c: &Cursor<'_, '_, A>) -> Result<$t, ShapeError<A>> {
-                let n = c.value().as_int().ok_or_else(|| c.expected(Kind::Int))?;
-                n.as_i64()
-                    .and_then(|n| <$t>::try_from(n).ok())
-                    .ok_or_else(|| c.error(Shape::OutOfRange { ty: stringify!($t) }))
-            }
-        }
-    )*};
+impl<A: Allocator + Clone> ToValue<A> for u8 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_u64(u64::from(*self)))
+    }
 }
 
-unsigned!(u8, u16, u32, u64);
-signed!(i8, i16, i32, i64);
+impl<A: Allocator + Clone> FromValue<A> for u8 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<u8, ShapeError<A>> {
+        read_integer(c, Int::as_u64, "u8")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for u16 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_u64(u64::from(*self)))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for u16 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<u16, ShapeError<A>> {
+        read_integer(c, Int::as_u64, "u16")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for u32 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_u64(u64::from(*self)))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for u32 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<u32, ShapeError<A>> {
+        read_integer(c, Int::as_u64, "u32")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for u64 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_u64(*self))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for u64 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<u64, ShapeError<A>> {
+        read_integer(c, Int::as_u64, "u64")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for i8 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_i64(i64::from(*self)))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for i8 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<i8, ShapeError<A>> {
+        read_integer(c, Int::as_i64, "i8")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for i16 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_i64(i64::from(*self)))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for i16 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<i16, ShapeError<A>> {
+        read_integer(c, Int::as_i64, "i16")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for i32 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_i64(i64::from(*self)))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for i32 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<i32, ShapeError<A>> {
+        read_integer(c, Int::as_i64, "i32")
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for i64 {
+    fn to_value(&self, _alloc: A) -> Value<A> {
+        Value::Int(Int::from_i64(*self))
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for i64 {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<i64, ShapeError<A>> {
+        read_integer(c, Int::as_i64, "i64")
+    }
+}
 
 impl<A: Allocator + Clone> ToValue<A> for usize {
     fn to_value(&self, _alloc: A) -> Value<A> {
-        match u64::try_from(*self) {
-            Ok(n) => Value::Int(Int::from_u64(n)),
-            Err(_) => unreachable!("blaze's targets have 64-bit or smaller `usize`"),
-        }
+        Value::Int(Int::from_u64(Cast::<usize, u64>::widen(*self)))
     }
 }
 
 impl<A: Allocator + Clone> FromValue<A> for usize {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<usize, ShapeError<A>> {
-        let n = c.value().as_int().ok_or_else(|| c.expected(Kind::Int))?;
-        n.as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| c.error(Shape::OutOfRange { ty: "usize" }))
+        read_integer(c, Int::as_u64, "usize")
     }
 }
 
 impl<A: Allocator + Clone> ToValue<A> for isize {
     fn to_value(&self, _alloc: A) -> Value<A> {
-        match i64::try_from(*self) {
-            Ok(n) => Value::Int(Int::from_i64(n)),
-            Err(_) => unreachable!("blaze's targets have 64-bit or smaller `isize`"),
-        }
+        Value::Int(Int::from_i64(Cast::<isize, i64>::widen(*self)))
     }
 }
 
@@ -178,11 +237,7 @@ impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for Option<T> {
 
 impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for [T] {
     fn to_value(&self, alloc: A) -> Value<A> {
-        let mut list = Vec::with_capacity_in(self.len(), alloc.clone());
-        for item in self {
-            list.push(item.to_value(alloc.clone()));
-        }
-        Value::List(list)
+        Value::array_from(self.iter().map(|item| item.to_value(alloc.clone())), alloc.clone())
     }
 }
 
@@ -228,7 +283,8 @@ impl<A: Allocator + Clone> FromValue<A> for f64 {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<f64, ShapeError<A>> {
         match c.value() {
             Value::Float(f) => Ok(*f),
-            _ => Err(c.expected(Kind::Float)),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Text(_)
+            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => Err(c.expected(Kind::Float)),
         }
     }
 }
@@ -251,7 +307,7 @@ impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for Option<T> {
 
 impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for Vec<T, A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Vec<T, A>, ShapeError<A>> {
-        let mut out = Vec::with_capacity_in(c.list()?.len(), c.alloc().clone());
+        let mut out = Vec::with_capacity_in(c.list()?.len().min(crate::map::INITIAL_ITEMS), c.alloc().clone());
         c.each(|item| {
             out.push(item.get()?);
             Ok::<(), ShapeError<A>>(())

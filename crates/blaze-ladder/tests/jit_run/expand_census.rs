@@ -1,6 +1,6 @@
 //! The expansion lane's census: every fn body of the toolchain's `core`, `alloc` and `bstd`
 //! (free fns and members of impls and traits), lowered as front2's `body::lower_at` lowers it
-//! (blaze-zir's `lower_body_expanding` with `ByName` over `Scoped` names and a host that
+//! (blaze-zir's `lower_body_expanding` with `ByName` over `ScopedBy` names and a host that
 //! refuses every read, front2's `NoHost`), and each macro call that does not expand tallied by
 //! its path as written and its typed cause (`by_name::NotExpanded`), largest first. Lowering
 //! only: no check. A measurement, not a test of a property: it asserts nothing but that the
@@ -10,6 +10,7 @@
 //! file the table is written to). It needs the installed toolchain under
 //! `$HOME/.blaze/toolchain`, as tests/front2_census.rs does.
 
+use crate::test_assert::Must;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -17,9 +18,10 @@ use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, M
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::heads::CrateCfg;
+use blaze_ladder::front2::scoped::ScopedBy;
 use blaze_ladder::refusal::SourceFile;
 use blaze_zir::body::by_name::{ByName, NotExpanded};
-use blaze_scope::body_macros::{Prepares, Scoped};
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::resolve::Names;
 use blaze_surface::ItemDetail;
@@ -33,13 +35,16 @@ const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
 const EXAMPLES: usize = 2;
 
 /// front2's host (body.rs `NoHost`): every read refused, by what it asked.
-struct NoHost;
+struct NoHost(Option<blaze_expand::BlazeEdition>);
 
 fn refused(ask: HostAsk) -> HostError {
     HostError { ask, why: HostWhy::Refused }
 }
 
 impl ExpandCx for NoHost {
+    fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
+        self.0
+    }
     fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
         Err(refused(HostAsk::Env))
     }
@@ -92,18 +97,18 @@ fn expand_census() {
     let start = Instant::now();
     let want = std::env::var("EXPAND_CENSUS_CRATES").unwrap_or_else(|_| "core,alloc,bstd".to_string());
     let out_path = std::env::var("EXPAND_CENSUS_OUT").ok();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names: Names<'_> = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut out = format!("expand census: names resolved in {:?}\n", start.elapsed());
@@ -170,9 +175,11 @@ fn expand_census() {
                 continue;
             }
             cb += 1;
-            let scoped = Scoped { names: &names, module: *module, prepared: Some(&prepared) };
-            let mut expand = ByName::with_names(&scoped, NoHost, Alloc::global());
-            if blaze_zir::body::lower_body_expanding(text, ed, &mut CrateCfg { atoms, cfg_version: false }, &mut blaze_zir::body::NoModule, &mut expand, Alloc::global()).is_err() {
+            // ZIR's cfg host does not forward the edition. Use front2's resolver
+            // so the census applies the calling crate's policy before preparation.
+            let scoped = ScopedBy { names: &names, module: *module, prepared: Some(prepared), blocks: None };
+            let mut expand = ByName::with_names(&scoped, NoHost(cn.implicit.std.blaze_edition()), Alloc::global());
+            if blaze_zir::body::lower_body_expanding(text, ed, &mut CrateCfg::atoms_only(atoms), &mut blaze_zir::body::NoModule, &mut expand, Alloc::global()).is_err() {
                 continue;
             }
             let mut seen: Vec<String> = Vec::new();

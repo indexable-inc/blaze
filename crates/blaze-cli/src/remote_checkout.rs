@@ -34,7 +34,7 @@ use blaze_own::cap::String as CapString;
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_text::adapt::Shown;
 use bstd::cx::Cx;
-use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, ReadWrite, Unsynced};
+use bstd::fs::{Content, Dir, Durable, Fs, FsError, FsKind, ReadWrite, RemoveAllOpts, Unsynced, WalkError, WalkLimits};
 use bstd::mem::Frame;
 use bstd::out::Out;
 use bstd::path::{Path, PathError};
@@ -58,9 +58,6 @@ pub(crate) const COMPLETE_SENTINEL: &str = ".blaze-remote-complete";
 #[cfg(feature = "fetch")]
 const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
 
-
-/// Maximum directory depth walked when cleaning up a failed or raced staging directory (rule 18).
-const STAGE_REMOVE_DEPTH_MOST: u32 = 64;
 
 /// Slack added past the HTTP driver's per-request deadline when waiting on the reply channel so
 /// the driver's own timeout fires first while the asker's wait remains strictly bounded (rule 18).
@@ -93,6 +90,18 @@ pub enum RemoteCheckoutError {
     },
     /// A filesystem operation on the remote checkout cache or staging directory failed.
     Fs { path: Covariant<'static, CapString>, error: FsError },
+    /// Publication failed and the competing checkout could not be inspected.
+    Publish {
+        path: Covariant<'static, CapString>,
+        rename: FsError,
+        probe: Covariant<'static, CapString>,
+    },
+    /// A failed checkout or lost publication race left a staging directory behind.
+    Cleanup {
+        path: Covariant<'static, CapString>,
+        cause: Covariant<'static, CapString>,
+        error: WalkError<core::convert::Infallible>,
+    },
     /// A relative path inside the remote checkout cache or tarball was invalid.
     Path { raw: Covariant<'static, CapString>, error: PathError },
 }
@@ -120,6 +129,12 @@ impl fmt::Display for RemoteCheckoutError {
             }
             RemoteCheckoutError::Fs { path, error } => {
                 write!(f, "remote checkout: filesystem error at `{}`: {error} (remote_checkout.rs)", path.as_str())
+            }
+            RemoteCheckoutError::Publish { path, rename, probe } => {
+                write!(f, "cannot publish checkout `{}`: {rename}; checking competing checkout failed: {}", path.as_str(), probe.as_str())
+            }
+            RemoteCheckoutError::Cleanup { path, cause, error } => {
+                write!(f, "{}; failed to remove staging directory `{}`: {error}", cause.as_str(), path.as_str())
             }
             RemoteCheckoutError::Path { raw, error } => {
                 write!(f, "remote checkout: invalid path `{}`: {error} (remote_checkout.rs)", raw.as_str())
@@ -182,9 +197,10 @@ fn read_ref(
     if bytes.len() != 60 || ref_digest(selector, &bytes[..28]).0 != bytes[28..] {
         return Err("invalid GitHub ref record, use --refresh to resolve again");
     }
-    let stamp = u64::from_le_bytes(bytes[..8].try_into().expect("eight-byte timestamp"));
-    let fresh = now.checked_sub(stamp).is_some_and(|ns| ns < REF_TTL_NS);
-    Ok((offline || fresh).then(|| blaze_git::Oid(bytes[8..28].try_into().expect("20-byte object id"))))
+    let stamp = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| "invalid GitHub ref timestamp")?);
+    let fresh = now.checked_sub(stamp).map_or(false, |ns| ns < REF_TTL_NS);
+    let oid = bytes[8..28].try_into().map_err(|_| "invalid GitHub ref object id")?;
+    Ok((offline || fresh).then_some(blaze_git::Oid(oid)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -299,7 +315,10 @@ fn publish_ref(
     let lock = dir.lock_exclusive(cx, &make_path(lock_leaf.as_str(), alloc)?).map_err(fs_error)?;
     let replace = match lock.read_bounded(cx, &path, 60, false, alloc).map_err(fs_error)? {
         BoundedRead::Whole(record) if read_ref(id, record.as_slice(), git.now, true).is_ok() => {
-            let current = u64::from_le_bytes(record[..8].try_into().expect("validated ref timestamp"));
+            let current = u64::from_le_bytes(record[..8].try_into().map_err(|_| RemoteCheckoutError::Resolve {
+                raw: owned_str(leaf.as_str(), alloc),
+                why: owned_str("invalid GitHub ref timestamp", alloc),
+            })?);
             git.refresh || current < git.now
         }
         // A successful online resolution also repairs damaged records on --refresh.
@@ -382,7 +401,10 @@ pub(crate) fn prepare_inner<'f>(
     let mut http = HttpClient::new(cert_file, cert_dir, heap);
     let sha = resolve_commit(cx, &checkouts_dir, raw, spec, git, &mut http, alloc, &|| {})?;
     let hex_bytes = sha.hex();
-    let sha_hex = core::str::from_utf8(&hex_bytes).expect("ASCII Git object id");
+    let sha_hex = core::str::from_utf8(&hex_bytes).map_err(|_| RemoteCheckoutError::Resolve {
+        raw: owned_str(raw, alloc),
+        why: owned_str("invalid Git object id encoding", alloc),
+    })?;
     // Never mix a legacy tarball's files or completion sentinel with PACK inputs.
     let tree = fetch_github_pack_v2_into_source_tree(
         cx, &checkouts_dir, &mut http, spec, sha, git.offline, heap,
@@ -473,8 +495,8 @@ pub(crate) fn resolve_pack_link(
         } else if !pending.is_empty() {
             // Git records directories implicitly in these two leaf maps.
             let prefix = format!("{resolved}/");
-            let dir = files.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix))
-                || links.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
+            let dir = files.range(prefix.clone()..).next().map_or(false, |(key, _)| key.starts_with(&prefix))
+                || links.range(prefix.clone()..).next().map_or(false, |(key, _)| key.starts_with(&prefix));
             if !dir || files.contains_key(&resolved) {
                 return Err(invalid("target traverses a missing directory or file"));
             }
@@ -528,7 +550,11 @@ fn fetch_github_pack_v2_into_source_tree(
             })?;
         // Another importer may have filled or repaired this slot while we verified
         // the PACK. Never replace a valid snapshot, even during concurrent repair.
-        let encoded = tree.encode_verified();
+        let encoded = tree.encode_verified().map_err(|why| RemoteCheckoutError::Unpack {
+            sha: format_owned(format_args!("{commit_oid}"), alloc),
+            url: owned_str(origin, alloc),
+            why: owned_str(why, alloc),
+        })?;
         let lock_leaf = format_owned(format_args!("{}.lock", record.as_str()), alloc);
         let lock = checkouts_dir.lock_exclusive(cx, &make_path(lock_leaf.as_str(), alloc)?)
             .map_err(record_error)?;
@@ -622,18 +648,7 @@ fn fetch_github_pack_v2_into_source_tree(
     Ok(tree)
 }
 
-/// Returns `true` only for explicit loopback plain-HTTP overrides (`http://127.0.0.1...`,
-/// `http://[::1]...`, `http://localhost...`) used in local E2E tests.
-pub(crate) fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let local = |host: &str| host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost");
-    local(authority) || authority.rsplit_once(':').is_some_and(|(host, port)| {
-        local(host) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
-    })
-}
+pub(crate) use blaze_cli_prebuilt::is_loopback_http;
 
 /// Resolves `crate:<name>[@version]` via the crates.io sparse index, verifies the `.crate`
 /// tarball SHA-256 against the index checksum before unpacking (Rule 74), and unpacks into
@@ -679,7 +694,7 @@ fn prepare_crate_checkout<'f>(
 
     let custom_base = crates_index_override.map(str::trim).filter(|s| !s.is_empty());
     let index_base = custom_base.unwrap_or(CRATES_IO_SPARSE_BASE);
-    let allow_loopback = custom_base.is_some_and(is_loopback_http);
+    let allow_loopback = custom_base.map_or(false, is_loopback_http);
     let index_https_only = !allow_loopback;
 
     let index_url = sparse_index_url_in(index_base, spec.name, alloc).map_err(|resolve_err| {
@@ -876,9 +891,11 @@ fn map_resolve_error(
                 alloc,
             ),
         },
-        other => RemoteCheckoutError::Resolve {
+        RemoteResolveError::GitProtocol(_) | RemoteResolveError::RefNotFound
+        | RemoteResolveError::EmptyTarball | RemoteResolveError::UnexpectedEvent
+        | RemoteResolveError::Alloc(_) => RemoteCheckoutError::Resolve {
             raw: owned_str(raw, alloc),
-            why: format_owned(format_args!("{other}"), alloc),
+            why: format_owned(format_args!("{err}"), alloc),
         },
     }
 }
@@ -917,7 +934,7 @@ fn open_located<'f>(
         home: Some(owned_str(home, alloc)),
         why: format_owned(format_args!("opening `{checkout_rel}`: {home_err}"), alloc),
     })?;
-    let abs_at = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), checkout_rel);
+    let abs_at = blaze_own::text::format(frame, core::format_args!("{}/{}", home.trim_end_matches('/'), checkout_rel));
     let at = crate::work::held_str(abs_at.as_str(), frame);
     Ok(Located { root, at, member: "", manifest: None, source_tree: None })
 }
@@ -944,13 +961,36 @@ fn materialize_tarball(
     let stage_leaf = stage_leaf_name(sha_hex, pid, seq, alloc);
     let stage_leaf_path = make_path(stage_leaf.0.as_str(), alloc)?;
     let stage_rel = stage_rel_dir(sha_hex, pid, seq, alloc);
+    let sentinel_path = make_path(COMPLETE_SENTINEL, alloc)?;
+    let final_leaf_path = make_path(sha_hex, alloc)?;
 
     checkouts_dir
         .make_dir(cx, &stage_leaf_path, Durable::No)
         .map_err(|error| RemoteCheckoutError::Fs { path: owned_str(stage_rel.0.as_str(), alloc), error })?;
 
+    let discard = |result: Result<(), RemoteCheckoutError>| {
+        // Each archive path byte can create at most one entry. Include the stage root
+        // and completion sentinel, and permit the full path depth accepted by unpack.
+        let entries = UnpackLimits::REAL.most_inflated + 2;
+        let limits = WalkLimits {
+            folders: u32::try_from(entries).unwrap_or(u32::MAX),
+            entries,
+            depth: u32::from(UnpackLimits::REAL.pack.most_path),
+        };
+        match checkouts_dir.remove_dir_all_unsynced(cx, &stage_leaf_path, RemoveAllOpts { limits, frame }, Unsynced::No) {
+            Ok(_) => result,
+            Err(error) => Err(RemoteCheckoutError::Cleanup {
+                path: owned_str(stage_rel.0.as_str(), alloc),
+                cause: match result {
+                    Ok(()) => owned_str("another checkout was published first", alloc),
+                    Err(cause) => format_owned(format_args!("{cause}"), alloc),
+                },
+                error,
+            }),
+        }
+    };
     let stage_dir = checkouts_dir.subdir(&stage_leaf_path);
-    let abs_stage = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str());
+    let abs_stage = blaze_own::text::format(frame, core::format_args!("{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str()));
 
     let unpack_res = unpack_tarball_into_stage(
         cx,
@@ -963,12 +1003,10 @@ fn materialize_tarball(
         frame,
     );
     if let Err(err) = unpack_res {
-        let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
-        return Err(err);
+        return discard(Err(err));
     }
 
     // Write the completion sentinel LAST inside the stage directory before atomic publication.
-    let sentinel_path = make_path(COMPLETE_SENTINEL, alloc)?;
     let sentinel_body = format_scratch(alloc, format_args!("{sha_hex}\n"));
     if let Err(error) = stage_dir.publish_unsynced(
         cx,
@@ -976,31 +1014,29 @@ fn materialize_tarball(
         Content::bytes(sentinel_body.0.as_bytes()),
         Unsynced::No,
     ) {
-        let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
         let full = format_covariant(alloc, format_args!("{}/{COMPLETE_SENTINEL}", stage_rel.0.as_str()));
-        return Err(RemoteCheckoutError::Fs { path: full, error });
+        return discard(Err(RemoteCheckoutError::Fs { path: full, error }));
     }
 
     // Atomically publish `<stage_leaf>` -> `<sha_hex>` inside `<home>/.blaze/remote-checkouts`.
-    let final_leaf_path = make_path(sha_hex, alloc)?;
     match checkouts_dir.rename_replacing_unsynced(cx, &stage_leaf_path, &final_leaf_path, Unsynced::No) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
             // If another concurrent `blaze` process won the race and published `<sha_hex>`
             // (producing EEXIST/ENOTEMPTY on directory rename), discard our stage dir and use the
             // published checkout.
-            let complete = has_complete_crate_checkout(cx, checkouts_dir, sha_hex, alloc);
-            remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0).map_err(|error| {
-                RemoteCheckoutError::Fs { path: owned_str(stage_rel.0.as_str(), alloc), error }
-            })?;
-            if complete? {
-                Ok(())
-            } else {
-                Err(RemoteCheckoutError::Fs {
+            discard(match has_complete_crate_checkout(cx, checkouts_dir, sha_hex, alloc) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(RemoteCheckoutError::Fs {
                     path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"), alloc),
                     error: rename_err,
-                })
-            }
+                }),
+                Err(error) => Err(RemoteCheckoutError::Publish {
+                    path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"), alloc),
+                    rename: rename_err,
+                    probe: format_owned(format_args!("{error}"), alloc),
+                }),
+            })
         }
     }
 }
@@ -1049,36 +1085,6 @@ fn ensure_dir_chain(
             return Ok(());
         }
         start = end + 1;
-    }
-}
-
-/// Recursively removes `path` (a staging directory beneath `parent`), bounded to
-/// [`STAGE_REMOVE_DEPTH_MOST`] levels and never following symbolic links.
-fn remove_dir_tree(cx: &Cx, parent: &Dir<ReadWrite>, path: &Path, depth: u32) -> Result<(), FsError> {
-    if depth > STAGE_REMOVE_DEPTH_MOST {
-        return Ok(());
-    }
-    let Some(entries) = parent.entries(cx, path)? else {
-        return Ok(());
-    };
-    for i in 0..entries.len() {
-        let Ok(child) = entries.path(i) else {
-            continue;
-        };
-        match entries.kind(i) {
-            EntryKind::File | EntryKind::Link => {
-                parent.remove(cx, &child, Durable::No)?;
-            }
-            EntryKind::Dir => {
-                remove_dir_tree(cx, parent, &child, depth + 1)?;
-            }
-            EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {}
-        }
-    }
-    match parent.remove_dir(cx, path, Durable::No) {
-        Ok(()) => Ok(()),
-        Err(err) if matches!(err.kind, FsKind::NotFound) => Ok(()),
-        Err(err) => Err(err),
     }
 }
 
@@ -1416,7 +1422,7 @@ impl<'a> HttpClient<'a> {
         https_only: bool,
     ) -> Result<HttpReply, RemoteCheckoutError> {
         use blaze_http::driver::Fetched;
-        use blaze_http::{Kind, Request, Step, mailbox};
+        use blaze_http::{Request, mailbox};
 
         let within = Duration::from_nanos(FetchLimits::REAL.ask_ns);
         let key = self.next_key;
@@ -1453,14 +1459,7 @@ impl<'a> HttpClient<'a> {
             Ok(Some((got_key, fetched))) if got_key == key => match fetched {
                 Fetched::Answered { status, body, .. } => Ok(HttpReply::Response { status, body }),
                 Fetched::Failed(err) => {
-                    let net = match &err.kind {
-                        Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
-                        Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,
-                        Kind::Io { .. } => NetFailure::Reset,
-                        Kind::NoAnswer { .. } | Kind::Stalled { .. } => NetFailure::Timeout,
-                        Kind::TooBig { said, .. } => NetFailure::TooBig { said: *said },
-                        _ => NetFailure::Refused,
-                    };
+                    let net = crate::fetch::http_failure(&err.kind);
                     Ok(HttpReply::TransportError {
                         net,
                         detail: format_owned(format_args!("{err}"), self.alloc),
@@ -1515,14 +1514,22 @@ mod tests {
     use bstd::mem::{TASK_FRAME, Tag};
     use bstd::test::BUDGET;
 
-    use super::*;
+    #[cfg(feature = "fetch")]
+    use super::Duration;
+    use super::{
+        COMPLETE_SENTINEL, CliError, Content, Durable, Frame, GitRequest, HttpClient, Path,
+        REF_TTL_NS, REMOTE_CHECKOUTS, RemoteCheckoutError, RemoteResolveError, Unsynced,
+        checkout_rel_dir, ensure_dir_chain, fetch_github_pack_v2_into_source_tree, format_owned,
+        has_cached_source, make_path, map_resolve_error, owned_str, pack_leaf, parse_remote_spec,
+        prepare_inner, publish_ref, read_ref, ref_record, stage_rel_dir, tree_leaf,
+    };
 
     const SHA_40: &str = "0123456789abcdef0123456789abcdef01234567";
     const TEST_HOME: &str = "/h";
 
     #[test]
     fn ref_ttl_expires_without_sliding_and_offline_accepts_stale() {
-        let sha = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("oid");
+        let sha = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).unwrap_or_else(|| panic!("oid"));
         let id = blaze_ids::ContentId([1; 32]);
         let record = ref_record(id, 1, sha);
         assert_eq!(read_ref(id, &record, REF_TTL_NS, false), Ok(Some(sha)));
@@ -1537,101 +1544,101 @@ mod tests {
     fn only_explicit_refresh_replaces_a_future_ref() {
         let alloc = blaze_own::testing::heap().alloc();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let dir = io.need_fs().expect("fs").root();
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let dir = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
         let id = blaze_ids::ContentId([1; 32]);
         let newest = blaze_git::Oid([2; 20]);
         let request = GitRequest { now: 1, ..GitRequest::default() };
-        let path = Path::new(&std::format!("ref-{id:x}")).expect("path");
-        publish_ref(&cx, &dir, id, GitRequest { now: 2, ..request }, newest, alloc).expect("newer response");
-        publish_ref(&cx, &dir, id, request, blaze_git::Oid([1; 20]), alloc).expect("late response");
-        let record = dir.map_read(&cx, &path).expect("record");
+        let path = Path::new(&std::format!("ref-{id:x}")).unwrap_or_else(|e| panic!("path: {e:?}"));
+        publish_ref(&cx, &dir, id, GitRequest { now: 2, ..request }, newest, alloc).unwrap_or_else(|e| panic!("newer response: {e:?}"));
+        publish_ref(&cx, &dir, id, request, blaze_git::Oid([1; 20]), alloc).unwrap_or_else(|e| panic!("late response: {e:?}"));
+        let record = dir.map_read(&cx, &path).unwrap_or_else(|e| panic!("record: {e:?}"));
         assert_eq!(read_ref(id, record.bytes(), 2, false), Ok(Some(newest)));
         let refreshed = blaze_git::Oid([3; 20]);
-        publish_ref(&cx, &dir, id, GitRequest { refresh: true, ..request }, refreshed, alloc).expect("refresh");
-        let record = dir.map_read(&cx, &path).expect("refreshed record");
+        publish_ref(&cx, &dir, id, GitRequest { refresh: true, ..request }, refreshed, alloc).unwrap_or_else(|e| panic!("refresh: {e:?}"));
+        let record = dir.map_read(&cx, &path).unwrap_or_else(|e| panic!("refreshed record: {e:?}"));
         assert_eq!(read_ref(id, record.bytes(), 1, false), Ok(Some(refreshed)));
     }
 
     #[test]
     fn offline_pack_requires_requested_commit_and_survives_atomic_replacement() {
         use blaze_git::ObjectKind;
-        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
-        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store_planted};
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut store = MemStore::new(alloc);
-        let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").expect("blob");
-        let mut scratch = blaze_own::Vec::new_in(alloc);
+        let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").unwrap_or_else(|e| panic!("blob: {e:?}"));
+        let mut scratch = with alloc = alloc { crate::guarded::Scratch::new() };
         let entries = [TreeBuildEntry { mode: 0o100755, name: b"main.rs", oid: blob }];
-        encode_tree(&entries, alloc, &mut scratch).expect("tree");
-        let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
+        with alloc = alloc { encode_tree_into(&entries, &mut scratch) }.unwrap_or_else(|e| panic!("tree: {e:?}"));
+        let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).unwrap_or_else(|e| panic!("root: {e:?}"));
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
-        encode_commit(root, &[], author, author, "demo", &mut scratch);
-        let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
-        let mut pack = blaze_own::Vec::new_in(alloc);
-        write_pack_from_store(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
+        with alloc = alloc { encode_commit_into(root, &[], author, author, "demo", &mut scratch); }
+        let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).unwrap_or_else(|e| panic!("commit: {e:?}"));
+        let mut pack = with alloc = alloc { crate::guarded::Scratch::new() };
+        write_pack_from_store_planted(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack, blaze_own::planted::NoPlant).unwrap_or_else(|e| panic!("pack: {e:?}"));
 
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let dir = io.need_fs().expect("fs").root();
-        let spec = parse_remote_spec("github:acme/demo").expect("spec");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let dir = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
+        let spec = parse_remote_spec("github:acme/demo").unwrap_or_else(|e| panic!("spec: {e:?}"));
         let load = |oid| {
             let mut http = HttpClient::new(None, None, heap);
             fetch_github_pack_v2_into_source_tree(&cx, &dir, &mut http, spec, oid, true, heap)
         };
-        let path = |oid| make_path(pack_leaf(oid, alloc).as_str(), alloc).expect("path");
-        assert!(!has_cached_source(&cx, &dir, sha, alloc).expect("probe"));
+        let path = |oid| make_path(pack_leaf(oid, alloc).as_str(), alloc).unwrap_or_else(|e| panic!("path: {e:?}"));
+        assert!(!has_cached_source(&cx, &dir, sha, alloc).unwrap_or_else(|e| panic!("probe: {e:?}")));
         assert!(matches!(load(sha), Err(RemoteCheckoutError::Resolve { .. })));
-        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).expect("publish");
-        assert!(has_cached_source(&cx, &dir, sha, alloc).expect("hit"));
-        drop(load(sha).expect("verify and persist"));
-        dir.remove(&cx, &path(sha), Durable::No).expect("evict pack");
-        assert!(has_cached_source(&cx, &dir, sha, alloc).expect("tree alone"));
-        let tree = load(sha).expect("warm offline hit without a PACK");
+        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).unwrap_or_else(|e| panic!("publish: {e:?}"));
+        assert!(has_cached_source(&cx, &dir, sha, alloc).unwrap_or_else(|e| panic!("hit: {e:?}")));
+        drop(load(sha).unwrap_or_else(|e| panic!("verify and persist: {e:?}")));
+        dir.remove(&cx, &path(sha), Durable::No).unwrap_or_else(|e| panic!("evict pack: {e:?}"));
+        assert!(has_cached_source(&cx, &dir, sha, alloc).unwrap_or_else(|e| panic!("tree alone: {e:?}")));
+        let tree = load(sha).unwrap_or_else(|e| panic!("warm offline hit without a PACK: {e:?}"));
         assert_eq!(tree.base_file_count(), 1);
         let anchor = std::format!("{REMOTE_CHECKOUTS}/pack-{sha}");
-        ensure_dir_chain(&cx, &dir, &anchor, alloc).expect("anchor");
-        let checkout = dir.subdir(&Path::new(&anchor).expect("path"));
-        assert!(checkout.own_entries(&cx).expect("virtual").is_empty());
-        let residue = Path::new(".main.rs.0123456789abcdef.123.bstd-new").expect("temporary path");
-        checkout.publish_synced(&cx, &residue, Content::bytes(b"partial")).expect("interrupted write");
-        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("physical inputs");
-        assert!(checkout.stat(&cx, &residue).expect("check residue").is_none());
-        let source = Path::new("main.rs").expect("path");
+        ensure_dir_chain(&cx, &dir, &anchor, alloc).unwrap_or_else(|e| panic!("anchor: {e:?}"));
+        let checkout = dir.subdir(&Path::new(&anchor).unwrap_or_else(|e| panic!("path: {e:?}")));
+        assert!(checkout.own_entries(&cx).unwrap_or_else(|e| panic!("virtual: {e:?}")).is_empty());
+        let residue = Path::new(".main.rs.0123456789abcdef.123.bstd-new").unwrap_or_else(|e| panic!("temporary path: {e:?}"));
+        checkout.publish_synced(&cx, &residue, Content::bytes(b"partial")).unwrap_or_else(|e| panic!("interrupted write: {e:?}"));
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).unwrap_or_else(|e| panic!("physical inputs: {e:?}"));
+        assert!(checkout.stat(&cx, &residue).unwrap_or_else(|e| panic!("check residue: {e:?}")).is_none());
+        let source = Path::new("main.rs").unwrap_or_else(|e| panic!("path: {e:?}"));
         #[cfg(unix)]
-        assert_eq!(checkout.look(&cx, &source).expect("script mode").mode & 0o111, 0o111);
-        assert_eq!(checkout.map_read(&cx, &source).expect("projected").bytes(), b"fn main() {}");
-        crate::print::ensure_checkout_ignore(&cx, &checkout).expect("engine state between runs");
-        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("verify existing");
-        checkout.remove(&cx, &source, Durable::No).expect("simulate missing unsynced file");
-        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("repopulate lost input");
-        assert_eq!(checkout.map_read(&cx, &source).expect("restored").bytes(), b"fn main() {}");
-        checkout.publish_unsynced(&cx, &source, Content::bytes(b"fn evil() {}"), Unsynced::No).expect("alter");
+        assert_eq!(checkout.look(&cx, &source).unwrap_or_else(|e| panic!("script mode: {e:?}")).mode & 0o111, 0o111);
+        assert_eq!(checkout.map_read(&cx, &source).unwrap_or_else(|e| panic!("projected: {e:?}")).bytes(), b"fn main() {}");
+        crate::print::ensure_checkout_ignore(&cx, &checkout).unwrap_or_else(|e| panic!("engine state between runs: {e:?}"));
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).unwrap_or_else(|e| panic!("verify existing: {e:?}"));
+        checkout.remove(&cx, &source, Durable::No).unwrap_or_else(|e| panic!("simulate missing unsynced file: {e:?}"));
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).unwrap_or_else(|e| panic!("repopulate lost input: {e:?}"));
+        assert_eq!(checkout.map_read(&cx, &source).unwrap_or_else(|e| panic!("restored: {e:?}")).bytes(), b"fn main() {}");
+        checkout.publish_unsynced(&cx, &source, Content::bytes(b"fn evil() {}"), Unsynced::No).unwrap_or_else(|e| panic!("alter: {e:?}"));
         match tree.prepare_native_inputs(&cx, &checkout, cx.frame()) {
             Err(CliError::Changed { paths }) => assert!(paths.ends_with("main.rs"), "{paths}"),
             Err(other) => panic!("unexpected checkout refusal: {other}"),
             Ok(()) => panic!("accepted a changed native input"),
         }
 
-        let other = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("other commit");
-        dir.publish_synced(&cx, &path(other), Content::bytes(pack.as_slice())).expect("wrong pack");
+        let other = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).unwrap_or_else(|| panic!("other commit"));
+        dir.publish_synced(&cx, &path(other), Content::bytes(pack.as_slice())).unwrap_or_else(|e| panic!("wrong pack: {e:?}"));
         assert!(matches!(load(other), Err(RemoteCheckoutError::Unpack { .. })));
-        let record = make_path(tree_leaf(sha, alloc).as_str(), alloc).expect("tree path");
-        let original = dir.map_read(&cx, &record).expect("original tree");
-        dir.publish_synced(&cx, &record, Content::bytes(b"truncated")).expect("damage tree");
-        let damaged = dir.map_read(&cx, &record).expect("reader before repair");
+        let record = make_path(tree_leaf(sha, alloc).as_str(), alloc).unwrap_or_else(|e| panic!("tree path: {e:?}"));
+        let original = dir.map_read(&cx, &record).unwrap_or_else(|e| panic!("original tree: {e:?}"));
+        dir.publish_synced(&cx, &record, Content::bytes(b"truncated")).unwrap_or_else(|e| panic!("damage tree: {e:?}"));
+        let damaged = dir.map_read(&cx, &record).unwrap_or_else(|e| panic!("reader before repair: {e:?}"));
         assert!(matches!(load(sha), Err(RemoteCheckoutError::Resolve { .. })));
-        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).expect("restore pack");
-        drop(load(sha).expect("repair tree"));
+        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).unwrap_or_else(|e| panic!("restore pack: {e:?}"));
+        drop(load(sha).unwrap_or_else(|e| panic!("repair tree: {e:?}")));
         assert_eq!(damaged.bytes(), b"truncated");
-        assert_eq!(dir.map_read(&cx, &record).expect("repaired snapshot").bytes(), original.bytes());
-        let reader = dir.map_read(&cx, &path(sha)).expect("first reader");
-        dir.publish_synced(&cx, &path(sha), Content::bytes(b"truncated")).expect("replace");
+        assert_eq!(dir.map_read(&cx, &record).unwrap_or_else(|e| panic!("repaired snapshot: {e:?}")).bytes(), original.bytes());
+        let reader = dir.map_read(&cx, &path(sha)).unwrap_or_else(|e| panic!("first reader: {e:?}"));
+        dir.publish_synced(&cx, &path(sha), Content::bytes(b"truncated")).unwrap_or_else(|e| panic!("replace: {e:?}"));
         assert_eq!(reader.bytes(), pack.as_slice());
-        assert_eq!(load(sha).expect("repaired tree").base_file_count(), 1);
-        dir.remove(&cx, &record, Durable::No).expect("evict tree");
+        assert_eq!(load(sha).unwrap_or_else(|e| panic!("repaired tree: {e:?}")).base_file_count(), 1);
+        dir.remove(&cx, &record, Durable::No).unwrap_or_else(|e| panic!("evict tree: {e:?}"));
         assert!(matches!(load(sha), Err(RemoteCheckoutError::Unpack { .. })));
     }
 
@@ -1639,9 +1646,9 @@ mod tests {
     fn offline_crate_resolution_stops_before_home_or_registry_access() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("sim fs");
-        let err = io.need_err().expect("sim err");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("sim fs: {e:?}"));
+        let err = io.need_err().unwrap_or_else(|e| panic!("sim err: {e:?}"));
         for raw in ["crate:demo", "crate:demo@1.2.3"] {
             let git = GitRequest { offline: true, ..GitRequest::default() };
             let result = prepare_inner(&cx, &fs, None, None, None, None, git, raw, &err, heap, cx.frame());
@@ -1721,12 +1728,12 @@ mod tests {
         assert!(s.as_str().contains("corrupt gzip trailer"), "{s}");
 
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
         let fs_err_inner = io
             .need_fs()
-            .expect("sim fs")
+            .unwrap_or_else(|e| panic!("sim fs: {e:?}"))
             .root()
-            .open_read(&cx, &Path::new("missing/file.rs").expect("valid path"))
+            .open_read(&cx, &Path::new("missing/file.rs").unwrap_or_else(|e| panic!("valid path: {e:?}")))
             .expect_err("missing file must error");
         let sample_path = std::format!("{}/0123/Cargo.toml", blaze_paths::home::REMOTE_CHECKOUTS);
         let fs_err = RemoteCheckoutError::Fs {
@@ -1748,30 +1755,30 @@ mod tests {
     fn legacy_github_sentinel_cannot_replace_verified_pack() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("sim fs");
-        let err = io.need_err().expect("sim err");
-        let frame = Frame::new(Tag::Other).expect("frame");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("sim fs: {e:?}"));
+        let err = io.need_err().unwrap_or_else(|e| panic!("sim err: {e:?}"));
+        let frame = Frame::new(Tag::Other).unwrap_or_else(|e| panic!("frame: {e:?}"));
 
         // Pre-populate `<home>/.blaze/remote-checkouts/<SHA_40>/Cargo.toml` and sentinel.
         let checkouts = fs
-            .home(&cx, TEST_HOME, &Path::new(REMOTE_CHECKOUTS).expect("checkouts path"))
-            .expect("open sim checkouts dir");
-        let sha_dir = checkouts.subdir(&Path::new(SHA_40).expect("sha path"));
+            .home(&cx, TEST_HOME, &Path::new(REMOTE_CHECKOUTS).unwrap_or_else(|e| panic!("checkouts path: {e:?}")))
+            .unwrap_or_else(|e| panic!("open sim checkouts dir: {e:?}"));
+        let sha_dir = checkouts.subdir(&Path::new(SHA_40).unwrap_or_else(|e| panic!("sha path: {e:?}")));
         let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         sha_dir
-            .publish_unsynced(&cx, &Path::new("Cargo.toml").expect("manifest"), Content::bytes(manifest), Unsynced::No)
-            .expect("write manifest");
+            .publish_unsynced(&cx, &Path::new("Cargo.toml").unwrap_or_else(|e| panic!("manifest: {e:?}")), Content::bytes(manifest), Unsynced::No)
+            .unwrap_or_else(|e| panic!("write manifest: {e:?}"));
         sha_dir
             .publish_unsynced(
                 &cx,
-                &Path::new(COMPLETE_SENTINEL).expect("sentinel"),
+                &Path::new(COMPLETE_SENTINEL).unwrap_or_else(|e| panic!("sentinel: {e:?}")),
                 Content::bytes(SHA_40.as_bytes()),
                 Unsynced::No,
             )
-            .expect("write sentinel");
+            .unwrap_or_else(|e| panic!("write sentinel: {e:?}"));
 
-        let spec_raw = bstd::mem::format_in!(&frame, "github:acme/demo@{SHA_40}");
+        let spec_raw = blaze_own::text::format(&frame, core::format_args!("github:acme/demo@{SHA_40}"));
         let located = prepare_inner(
             &cx,
             &fs,
@@ -1897,7 +1904,7 @@ mod tests {
                 let chunk = remaining.min(65_535);
                 let is_final = pos + chunk == tar.len();
                 gz.push(if is_final { 0x01 } else { 0x00 });
-                let len16 = u16::try_from(chunk).expect("chunk <= 65535");
+                let len16 = u16::try_from(chunk).unwrap_or_else(|e| panic!("chunk <= 65535: {e:?}"));
                 gz.extend_from_slice(&len16.to_le_bytes());
                 gz.extend_from_slice(&(!len16).to_le_bytes());
                 gz.extend_from_slice(&tar[pos..pos + chunk]);
@@ -1907,7 +1914,7 @@ mod tests {
                 }
             }
             gz.extend_from_slice(&crc32_ieee(&tar).to_le_bytes());
-            gz.extend_from_slice(&u32::try_from(tar.len()).expect("tar len u32").to_le_bytes());
+            gz.extend_from_slice(&u32::try_from(tar.len()).unwrap_or_else(|e| panic!("tar len u32: {e:?}")).to_le_bytes());
             gz
         }
 
@@ -1923,8 +1930,8 @@ mod tests {
         let mut hex_buf = [0u8; 64];
         let sha_hex = blaze_hex::encode_array_str::<32, 64>(&sha256, &mut hex_buf).to_owned();
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("addr").port();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind loopback: {e:?}"));
+        let port = listener.local_addr().unwrap_or_else(|e| panic!("addr: {e:?}")).port();
         let base_url = std::format!("http://127.0.0.1:{port}");
         let index_body = std::format!(
             "{{\"name\":\"mini-cli\",\"vers\":\"1.2.3\",\"deps\":[],\"cksum\":\"{sha_hex}\",\"features\":{{}},\"yanked\":false}}\n"
@@ -1976,17 +1983,17 @@ mod tests {
 
         let home_dir = std::path::PathBuf::from(std::format!("/tmp/blaze-e2e-crate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home_dir);
-        std::fs::create_dir_all(&home_dir).expect("create crate e2e home");
-        let home_str = home_dir.to_str().expect("utf8 home");
+        std::fs::create_dir_all(&home_dir).unwrap_or_else(|e| panic!("create crate e2e home: {e:?}"));
+        let home_str = home_dir.to_str().unwrap_or_else(|| panic!("utf8 home"));
 
         let heap = blaze_own::testing::heap();
-        let io = bstd::test::native(home_dir.as_path()).expect("native io");
+        let io = bstd::test::native(home_dir.as_path()).unwrap_or_else(|e| panic!("native io: {e:?}"));
         let cx = io
             .cx(Duration::from_secs(180), TASK_FRAME)
-            .expect("native cx");
-        let fs = io.need_fs().expect("native fs");
-        let err = io.need_err().expect("native err");
-        let frame = Frame::new(Tag::Other).expect("frame");
+            .unwrap_or_else(|e| panic!("native cx: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("native fs: {e:?}"));
+        let err = io.need_err().unwrap_or_else(|e| panic!("native err: {e:?}"));
+        let frame = Frame::new(Tag::Other).unwrap_or_else(|e| panic!("frame: {e:?}"));
 
         // 1st run: resolves latest 1.2.3 from sparse index, downloads .crate, verifies SHA-256,
         // unpacks into `<home>/.blaze/remote-checkouts/crate-mini-cli-1.2.3-<sha>`, writes sentinel!
@@ -2003,21 +2010,21 @@ mod tests {
             heap,
             &frame,
         )
-        .expect("crate:mini-cli loopback checkout must succeed");
+        .unwrap_or_else(|e| panic!("crate:mini-cli loopback checkout must succeed: {e:?}"));
         assert_eq!(dl_hits.load(Ordering::Relaxed), 1);
         assert!(located.at.contains(&std::format!("crate-mini-cli-1.2.3-{sha_hex}")), "{}", located.at);
 
         let mut got_manifest = Bytes::new_in(&frame, "read unpacked Cargo.toml");
         located
             .root
-            .read_all(&cx, &Path::new("Cargo.toml").expect("p"), &mut got_manifest)
-            .expect("read Cargo.toml");
+            .read_all(&cx, &Path::new("Cargo.toml").unwrap_or_else(|e| panic!("p: {e:?}")), &mut got_manifest)
+            .unwrap_or_else(|e| panic!("read Cargo.toml: {e:?}"));
         assert_eq!(got_manifest.as_slice(), manifest);
         assert!(
             located
                 .root
-                .stat(&cx, &Path::new(COMPLETE_SENTINEL).expect("sentinel"))
-                .expect("stat sentinel")
+                .stat(&cx, &Path::new(COMPLETE_SENTINEL).unwrap_or_else(|e| panic!("sentinel: {e:?}")))
+                .unwrap_or_else(|e| panic!("stat sentinel: {e:?}"))
                 .is_some(),
             "complete sentinel must exist for fail-closed remote sandbox"
         );
@@ -2036,7 +2043,7 @@ mod tests {
             heap,
             &frame,
         )
-        .expect("2nd run hits CAS without re-downloading");
+        .unwrap_or_else(|e| panic!("2nd run hits CAS without re-downloading: {e:?}"));
         assert_eq!(dl_hits.load(Ordering::Relaxed), 1, "2nd run must not re-download .crate");
 
         stop.store(true, Ordering::Release);

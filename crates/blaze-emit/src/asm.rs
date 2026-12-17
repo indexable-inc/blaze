@@ -24,14 +24,13 @@
 //! [`Assembler::finish`] resolves local branches within this template. Only labels and
 //! their uses need scratch space. Each statement fits in [`STATEMENT_MOST`] bytes.
 
-use alloc::vec::Vec;
 mod table;
 
 use core::{alloc::Allocator, ops::Range};
 
-use blaze_own::{Alloc, cap, replace_linear};
+use blaze_own::{Alloc, Int, cap};
 
-use crate::{ScratchVecGuard, guard_scratch};
+use crate::{Code, ScratchVecGuard, guard_scratch};
 
 use crate::{
     Via,
@@ -93,18 +92,16 @@ impl AsmToken {
     pub(crate) fn of(text: &[u8]) -> AsmToken {
         let mut bytes = [0u8; TOKEN_MOST];
         let len = text.len().min(TOKEN_MOST);
-        bytes[..len].copy_from_slice(&text[..len]);
-        AsmToken { bytes, len: len as u8, cut: text.len() > TOKEN_MOST }
+        for (dst, &src) in bytes.iter_mut().zip(text) {
+            *dst = src;
+        }
+        AsmToken { bytes, len: len.truncate_to(), cut: text.len() > TOKEN_MOST }
     }
 
     /// The kept bytes as text (a token cut inside a character shows up to its last whole one).
     pub fn text(&self) -> &str {
-        let kept = &self.bytes[..self.len as usize];
-        match core::str::from_utf8(kept) {
-            Ok(it) => it,
-            // `valid_up_to` is a character boundary of `kept`.
-            Err(e) => core::str::from_utf8(&kept[..e.valid_up_to()]).unwrap_or(""),
-        }
+        let kept = self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes);
+        kept.utf8_chunks().next().map_or("", |chunk| chunk.valid())
     }
 
     /// Whether the token was longer than what is kept.
@@ -156,18 +153,23 @@ impl Local {
 
     /// Compare decimal numbers without an integer-size limit. Zero has an empty key.
     fn number<'a>(&self, spellings: &'a [u8]) -> &'a [u8] {
-        let digits = &spellings[self.token.start..self.token.end - 1];
-        &digits[digits.iter().position(|&d| d != b'0').unwrap_or(digits.len())..]
+        let Some((_, mut digits)) = spellings.get(self.token.clone()).and_then(|s| s.split_last()) else {
+            return &[];
+        };
+        while let [b'0', rest @ ..] = digits {
+            digits = rest;
+        }
+        digits
     }
 
     fn error(&self, spellings: &[u8], why: &'static str) -> AsmError {
-        AsmError { line: self.line, why, token: AsmToken::of(&spellings[self.token.clone()]) }
+        AsmError { line: self.line, why, token: AsmToken::of(spellings.get(self.token.clone()).unwrap_or_default()) }
     }
 }
 
 /// The template reader of one `asm!` block.
 pub(crate) struct Assembler<'out, 'syms, 's, A: Allocator> {
-    code: &'out mut Vec<u8, A>,
+    out: &'out mut Code<A>,
     syms: &'syms [SymTarget],
     sym_sites: ScratchVecGuard<'s, SymSite>,
     spellings: ScratchVecGuard<'s, u8>,
@@ -187,9 +189,9 @@ pub(crate) struct Assembler<'out, 'syms, 's, A: Allocator> {
 }
 
 impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
-    pub(crate) fn new(dialect: Dialect, code: &'out mut Vec<u8, A>, syms: &'syms [SymTarget], scratch: Alloc<'s>) -> Self {
+    pub(crate) fn new(dialect: Dialect, out: &'out mut Code<A>, syms: &'syms [SymTarget], scratch: Alloc<'s>) -> Self {
         Assembler {
-            code,
+            out,
             syms,
             sym_sites: guard_scratch(cap::Vec::new(), scratch),
             spellings: guard_scratch(cap::Vec::new(), scratch),
@@ -215,7 +217,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
     }
 
     /// Sort D definitions once, then find each branch's nearest definition in O(log D).
-    pub(crate) fn finish(mut self) -> Result<cap::Vec<SymSite>, AsmError> {
+    pub(crate) fn finish(mut self) -> Result<ScratchVecGuard<'s, SymSite>, AsmError> {
         if self.slash {
             self.slash = false;
             self.push(b'/')?;
@@ -224,32 +226,37 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
             return Err(AsmError { line: self.line, why: "an unterminated `/*` comment", token: AsmToken::of(b"/*") });
         }
         self.end_statement()?;
-        let names = &self.spellings.0;
-        self.definitions.0.sort_unstable_by(|a, b| {
+        let names = self.spellings.as_slice();
+        self.definitions.as_mut_slice().sort_unstable_by(|a, b| {
             (a.number(names), a.at, a.token.start).cmp(&(b.number(names), b.at, b.token.start))
         });
-        for pair in self.definitions.0.windows(2) {
-            if pair[0].at == pair[1].at && pair[0].number(names) == pair[1].number(names) {
-                return Err(pair[1].error(names, "a local label defined twice at the same instruction address"));
+        for (first, second) in self.definitions.as_slice().iter().zip(self.definitions.as_slice().iter().skip(1)) {
+            if first.at == second.at && first.number(names) == second.number(names) {
+                return Err(second.error(names, "a local label defined twice at the same instruction address"));
             }
         }
-        for (branch, field, word) in self.branches.0.iter() {
+        for (branch, field, word) in self.branches.as_slice().iter() {
             let number = branch.number(names);
             // A definition immediately before a branch is at its PC and is backward.
-            let next = self.definitions.0.partition_point(|d| (d.number(names), d.at) <= (number, branch.at));
-            let target = if names[branch.token.end - 1] == b'f' {
-                self.definitions.0.get(next)
+            let next = self.definitions.as_slice().partition_point(|d| (d.number(names), d.at) <= (number, branch.at));
+            let target = if names.get(branch.token.clone()).and_then(|s| s.last()) == Some(&b'f') {
+                self.definitions.as_slice().get(next)
             } else {
-                next.checked_sub(1).and_then(|i| self.definitions.0.get(i))
+                next.checked_sub(1).and_then(|i| self.definitions.as_slice().get(i))
             };
             let target = target.filter(|d| d.number(names) == number)
                 .ok_or_else(|| branch.error(names, "no local label in the requested direction"))?;
-            let bytes = target.at as i64 - branch.at as i64;
+            let delta = target.at.widen_to::<i128>() - branch.at.widen_to::<i128>();
+            let Ok(bytes) = i64::try_from(delta) else {
+                return Err(branch.error(names, "local label displacement exceeds signed 64 bits"));
+            };
             let patched = field.patch(*word, bytes)
                 .ok_or_else(|| branch.error(names, "local label outside this branch's displacement range"))?;
-            self.code[branch.at..branch.at + 4].copy_from_slice(&patched.to_le_bytes());
+            let dst = self.out.bytes.get_mut(branch.at..).and_then(|s| s.first_chunk_mut::<4>())
+                .ok_or_else(|| branch.error(names, "local branch patch outside the code buffer"))?;
+            *dst = patched.to_le_bytes();
         }
-        Ok(replace_linear(&mut self.sym_sites.0, cap::Vec::new()))
+        Ok(self.sym_sites)
     }
 
     fn byte(&mut self, byte: u8) -> Result<(), AsmError> {
@@ -270,7 +277,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                 // A comment spanning lines leaves the statement it began in open, as LLVM's
                 // lexer does (the comment is one token of trivia); the line count still moves.
                 if byte == b'\n' {
-                    self.line += 1;
+                    self.line = self.line.saturating_add(1);
                 }
                 Ok(())
             }
@@ -283,6 +290,13 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                             return Ok(());
                         }
                         b'*' => {
+                            // A comment separates tokens. Dropping it outright
+                            // would read `#1/**/2` as the immediate `#12`.
+                            if self.len < STATEMENT_MOST
+                                && self.statement.get(..self.len).and_then(|s| s.last()).is_some_and(|b| !b.is_ascii_whitespace())
+                            {
+                                self.push(b' ')?;
+                            }
                             self.lex = Lex::BlockComment { star: false };
                             return Ok(());
                         }
@@ -297,11 +311,11 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                     b'\n' => self.newline(),
                     b':' => {
                         self.push(byte)?;
-                        let token = trim(&self.statement[..self.len]);
-                        let digits = &token[..token.len() - 1];
+                        let token = trim(self.statement.get(..self.len).unwrap_or(&self.statement));
+                        let digits = token.strip_suffix(b":").unwrap_or_default();
                         if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
                             with alloc = self.scratch {
-                                self.definitions.0.push(Local::new(&mut self.spellings.0, token, self.code.len(), self.statement_line));
+                                self.definitions.0.push(Local::new(&mut self.spellings.0, token, self.out.bytes.len(), self.statement_line));
                             };
                             self.len = 0;
                         }
@@ -326,28 +340,29 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
 
     /// Whether the statement so far is only blanks.
     fn blank(&self) -> bool {
-        self.statement[..self.len].iter().all(|it| it.is_ascii_whitespace())
+        self.statement.iter().take(self.len).all(u8::is_ascii_whitespace)
     }
 
     fn push(&mut self, byte: u8) -> Result<(), AsmError> {
-        if self.len == STATEMENT_MOST {
+        let blank = self.blank();
+        let Some(slot) = self.statement.get_mut(self.len) else {
             return Err(AsmError {
                 line: self.statement_line,
                 why: "a statement longer than the assembler's 256-byte statement buffer",
-                token: AsmToken::of(&self.statement[..self.len]),
+                token: AsmToken::of(&self.statement),
             });
-        }
-        if self.len == 0 || self.blank() {
+        };
+        if blank {
             self.statement_line = self.line;
         }
-        self.statement[self.len] = byte;
+        *slot = byte;
         self.len += 1;
         Ok(())
     }
 
     fn newline(&mut self) -> Result<(), AsmError> {
         self.end_statement()?;
-        self.line += 1;
+        self.line = self.line.saturating_add(1);
         Ok(())
     }
 
@@ -356,42 +371,43 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
         let len = core::mem::replace(&mut self.len, 0);
         let line = self.statement_line;
         self.statement_line = self.line;
-        let text = trim(&self.statement[..len]);
+        let text = trim(self.statement.get(..len).unwrap_or(&self.statement));
         if text.is_empty() {
             return Ok(());
         }
         let instruction = table::assemble(text).map_err(|(why, token)| AsmError { line, why, token: AsmToken::of(token) })?;
         match instruction {
-            table::Instruction::Word(word) => self.code.extend_from_slice(&word.to_le_bytes()),
+            table::Instruction::Word(word) => self.out.bytes.extend_from_slice(&word.to_le_bytes()),
             table::Instruction::Branch { word, field, target } => {
                 with alloc = self.scratch {
-                    let local = Local::new(&mut self.spellings.0, target, self.code.len(), line);
+                    let local = Local::new(&mut self.spellings.0, target, self.out.bytes.len(), line);
                     self.branches.0.push((local, field, word));
                 };
-                self.code.extend_from_slice(&word.to_le_bytes());
+                self.out.bytes.extend_from_slice(&word.to_le_bytes());
             }
             table::Instruction::SymCall { sym, link } => {
-                let Some(&target) = usize::try_from(sym).ok().and_then(|i| self.syms.get(i)) else {
+                let Some(&target) = self.syms.get(blaze_own::blaze_int::idx(sym)) else {
                     return Err(AsmError { line, why: "a `sym` operand index out of range", token: AsmToken::of(text) });
                 };
-                let at = u32::try_from(self.code.len())
-                    .map_err(|_| AsmError { line, why: "assembly past 4 GiB", token: AsmToken::of(text) })?;
+                let Ok(at) = u32::try_from(self.out.bytes.len()) else {
+                    return Err(AsmError { line, why: "assembly past 4 GiB", token: AsmToken::of(text) });
+                };
                 with alloc = self.scratch {
                     self.sym_sites.0.push(SymSite { at, sym, link });
                 };
                 let branch_word = if link { enc::blr(X16) } else { enc::br(X16) };
                 match target {
                     SymTarget::Record { .. } => {
-                        self.code.extend_from_slice(&enc::adrp(X16, 0).to_le_bytes());
-                        self.code.extend_from_slice(&enc::ldr(Size::X, X16, X16, 0).to_le_bytes());
-                        self.code.extend_from_slice(&branch_word.to_le_bytes());
+                        self.out.bytes.extend_from_slice(&enc::adrp(X16, 0).to_le_bytes());
+                        self.out.bytes.extend_from_slice(&enc::ldr(Size::X, X16, X16, 0).to_le_bytes());
+                        self.out.bytes.extend_from_slice(&branch_word.to_le_bytes());
                     }
                     SymTarget::Literal { via, .. } => {
-                        self.code.extend_from_slice(&enc::ldr_lit(X16, 0).to_le_bytes());
+                        self.out.bytes.extend_from_slice(&enc::ldr_lit(X16, 0).to_le_bytes());
                         if via == Via::Slot {
-                            self.code.extend_from_slice(&enc::ldr(Size::X, X16, X16, 0).to_le_bytes());
+                            self.out.bytes.extend_from_slice(&enc::ldr(Size::X, X16, X16, 0).to_le_bytes());
                         }
-                        self.code.extend_from_slice(&branch_word.to_le_bytes());
+                        self.out.bytes.extend_from_slice(&branch_word.to_le_bytes());
                     }
                 }
             }
@@ -404,5 +420,5 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
 pub(crate) fn trim(text: &[u8]) -> &[u8] {
     let start = text.iter().position(|it| !it.is_ascii_whitespace()).unwrap_or(text.len());
     let end = text.iter().rposition(|it| !it.is_ascii_whitespace()).map_or(start, |it| it + 1);
-    &text[start..end]
+    text.get(start..end).unwrap_or_default()
 }

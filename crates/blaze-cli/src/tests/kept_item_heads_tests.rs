@@ -21,7 +21,7 @@
 //! A child of signature_grain_tests.rs (main.rs's module list is not this lane's): its helpers
 //! are main.rs's tests'.
 
-use super::super::*;
+use super::super::{Io, Limits, MANIFEST, SimWorld, check, write};
 use super::{made_pair, unnamed};
 
 /// The crate root: the two modules and the derive `Copy` declaring the helper `show`, as

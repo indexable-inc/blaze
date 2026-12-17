@@ -136,15 +136,13 @@ impl<const N: usize> SlotStr<N> {
     }
 
     /// Decodes a `u16` little-endian length + `N` bytes, rejecting lengths `> N` or invalid UTF-8.
-    fn read_wire(src: &[u8]) -> Option<Self> {
-        let (len_bytes, rest) = src.split_at_checked(2)?;
-        let len_arr: [u8; 2] = len_bytes.try_into().ok()?;
-        let len = u16::from_le_bytes(len_arr);
+    fn read_wire(mut src: &[u8]) -> Option<Self> {
+        let len = u16::from_le_bytes(take_bytes(&mut src)?);
         let len_usize = usize::from(len);
         if len_usize > N {
             return None;
         }
-        let payload = rest.get(..N)?;
+        let payload = src.get(..N)?;
         let valid_slice = payload.get(..len_usize)?;
         core::str::from_utf8(valid_slice).ok()?;
         let mut bytes = [0u8; N];
@@ -163,7 +161,7 @@ impl<const N: usize> Default for SlotStr<N> {
 
 impl<const N: usize> fmt::Display for SlotStr<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        crate::encode::fitting(f, self.as_str(), usize::MAX).map(drop)
     }
 }
 
@@ -357,7 +355,10 @@ impl LiveSlot {
 }
 
 fn take_slice<'a>(cursor: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-    let (head, tail) = cursor.split_at_checked(n)?;
+    if n > cursor.len() {
+        return None;
+    }
+    let (head, tail) = cursor.split_at(n);
     *cursor = tail;
     Some(head)
 }

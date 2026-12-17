@@ -65,7 +65,8 @@ impl<T: ?Sized + Unsize<U>, U: ?Sized, A: Allocator> CoerceUnsized<Weak<U, A>> f
 ///
 /// # Safety
 ///
-/// The block at `ptr` is live.
+/// The block at `ptr` must keep both initialized count cells available for
+/// shared access on this thread throughout `'a`, even after the value is gone.
 unsafe fn counts<'a, T: ?Sized>(ptr: NonNull<Inner<T>>) -> (&'a Cell<usize>, &'a Cell<usize>) {
     let raw = ptr.as_ptr();
     // SAFETY: the block is live (the caller's promise); its counts are cells, shared by the
@@ -170,21 +171,25 @@ impl<T, A: Allocator> Rc<T, A> {
         } else if this.weak().get() != 1 {
             // The only owner, with `Weak`s: the value moves to a new block, and the old one is
             // left to the `Weak`s with a strong count of 0.
-            let alloc = this.alloc.clone();
+            // Allocator callbacks can reenter through a Weak. Block upgrades until the move
+            // commits, restoring the owner if cloning or allocating unwinds.
+            this.strong().set(0);
+            let mut owner = DropGuard::new(&mut *this, |rc| rc.strong().set(1));
+            let alloc = owner.alloc.clone();
             let layout = Layout::new::<Inner<T>>();
             let Ok(block) = alloc.allocate(layout) else {
                 fail(AllocFailure::Refused { what: type_name::<T>(), layout });
             };
             let block = block.cast::<Inner<T>>();
-            this.strong().set(0);
             // SAFETY: this is the only owner and its count is now 0, so the value moves out of
             // the old block once; the new block is fresh, of `Inner<T>`'s layout.
             unsafe {
-                let value = ptr::read(&(*this.ptr.as_ptr()).value);
+                let value = ptr::read(&(*owner.ptr.as_ptr()).value);
                 block.as_ptr().write(Inner { strong: Cell::new(1), weak: Cell::new(1), value });
             }
-            let old = Weak { ptr: this.ptr, alloc };
-            this.ptr = block;
+            let old = Weak { ptr: owner.ptr, alloc };
+            owner.ptr = block;
+            DropGuard::dismiss(owner);
             drop(old);
         }
         // SAFETY: this owner is now the only one of either kind.
@@ -268,7 +273,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
 
     #[inline]
     fn weak(&self) -> &Cell<usize> {
-        // SAFETY: as `strong`.
+        // SAFETY: this strong owner keeps both count cells live for the borrow.
         unsafe { counts(self.ptr) }.1
     }
 
@@ -341,7 +346,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
 unsafe fn value_block<T: ?Sized>(value: *const T) -> NonNull<Inner<T>> {
     // SAFETY: the metadata is valid (the caller's promise); only the alignment is read.
     let align = unsafe { Layout::for_value_raw(value) }.align();
-    let offset = Layout::new::<Inner<()>>().size().next_multiple_of(align);
+    let offset = crate::arc::header_offset(Layout::new::<Inner<()>>().size(), align);
     // SAFETY: the block begins `offset` bytes before its value, in one allocation.
     let block = unsafe { value.byte_sub(offset) } as *mut Inner<T>;
     // SAFETY: inside a block, so not null.
@@ -356,7 +361,9 @@ impl<T: ?Sized, A: AllocatorClone> Clone for Rc<T, A> {
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `T` it owns and reads nothing else of it.
+// SAFETY: `PhantomData<Inner<T>>` records ownership of `T` for dropck. Under
+// `may_dangle`, only the last strong owner touches the value, solely to run
+// its drop glue. The implicit weak count keeps storage live through that call.
 unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Rc<T, A> {
     fn drop(&mut self) {
         let strong = self.strong().get() - 1;
@@ -381,7 +388,8 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
 
     #[inline]
     fn weak(&self) -> &Cell<usize> {
-        // SAFETY: as `strong`.
+        // SAFETY: this weak reference keeps both cells live for the borrow,
+        // even after the last strong owner has dropped the value.
         unsafe { counts(self.ptr) }.1
     }
 
@@ -392,7 +400,11 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
         if self.strong().get() == 0 {
             return None;
         }
+        // Cloning the allocator may reenter and drop the last owner. Check again before raising.
         let alloc = self.alloc.clone();
+        if self.strong().get() == 0 {
+            return None;
+        }
         raise(self.strong(), type_name::<T>());
         Some(Rc { ptr: self.ptr, alloc, _owns: PhantomData })
     }

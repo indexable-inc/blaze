@@ -75,6 +75,8 @@ static const char *mb_ts_prim_name(MbPrimKind p) {
         case MB_PRIM_I64:   return "i64";
         case MB_PRIM_I128:  return "i128";
         case MB_PRIM_ISIZE: return "isize";
+        case MB_PRIM_F32:   return "f32";
+        case MB_PRIM_F64:   return "f64";
         case MB_PRIM_CHAR:  return "char";
         case MB_PRIM_STR:   return "str";
         case MB_PRIM_NEVER: return "!";
@@ -84,9 +86,18 @@ static const char *mb_ts_prim_name(MbPrimKind p) {
     }
 }
 
+/* Registry copies retain the count, so a missing nonempty array cannot be copied. */
+static bool mb_ts_has_array(const void *src, size_t count, const char *where) {
+    if (count != 0u && src == NULL) {
+        (void)fprintf(stderr, "mblaze trait_solver fatal: missing array (%s)\n", where);
+        exit(1);
+    }
+    return count != 0u;
+}
+
 static MbTyId *mb_ts_dup_ty_ids(MbArena *arena, const MbTyId *src, size_t count) {
     MbTyId *dst;
-    if (count == 0u || src == NULL) {
+    if (!mb_ts_has_array(src, count, __func__)) {
         return NULL;
     }
     dst = (MbTyId *)mb_arena_alloc_array(arena, count, sizeof(MbTyId), 4u);
@@ -97,7 +108,7 @@ static MbTyId *mb_ts_dup_ty_ids(MbArena *arena, const MbTyId *src, size_t count)
 static MbTsGenericParam *mb_ts_dup_generics(MbArena *arena, const MbTsGenericParam *src, size_t count) {
     MbTsGenericParam *dst;
     size_t i;
-    if (count == 0u || src == NULL) {
+    if (!mb_ts_has_array(src, count, __func__)) {
         return NULL;
     }
     dst = (MbTsGenericParam *)mb_arena_alloc_array(arena, count, sizeof(MbTsGenericParam), 8u);
@@ -121,7 +132,7 @@ static MbTsTraitRef mb_ts_dup_trait_ref(MbArena *arena, const MbTsTraitRef *src)
 static MbTsWherePred *mb_ts_dup_where_preds(MbArena *arena, const MbTsWherePred *src, size_t count) {
     MbTsWherePred *dst;
     size_t i;
-    if (count == 0u || src == NULL) {
+    if (!mb_ts_has_array(src, count, __func__)) {
         return NULL;
     }
     dst = (MbTsWherePred *)mb_arena_alloc_array(arena, count, sizeof(MbTsWherePred), 8u);
@@ -142,7 +153,7 @@ static MbTsWherePred *mb_ts_dup_where_preds(MbArena *arena, const MbTsWherePred 
 static MbTsAssocBinding *mb_ts_dup_assocs(MbArena *arena, const MbTsAssocBinding *src, size_t count) {
     MbTsAssocBinding *dst;
     size_t i;
-    if (count == 0u || src == NULL) {
+    if (!mb_ts_has_array(src, count, __func__)) {
         return NULL;
     }
     dst = (MbTsAssocBinding *)mb_arena_alloc_array(arena, count, sizeof(MbTsAssocBinding), 8u);
@@ -156,7 +167,7 @@ static MbTsAssocBinding *mb_ts_dup_assocs(MbArena *arena, const MbTsAssocBinding
 static MbTsMethodSig *mb_ts_dup_methods(MbArena *arena, const MbTsMethodSig *src, size_t count) {
     MbTsMethodSig *dst;
     size_t i;
-    if (count == 0u || src == NULL) {
+    if (!mb_ts_has_array(src, count, __func__)) {
         return NULL;
     }
     dst = (MbTsMethodSig *)mb_arena_alloc_array(arena, count, sizeof(MbTsMethodSig), 8u);
@@ -171,6 +182,7 @@ static MbTsMethodSig *mb_ts_dup_methods(MbArena *arena, const MbTsMethodSig *src
         dst[i].where_preds = mb_ts_dup_where_preds(arena, src[i].where_preds, src[i].where_count);
         dst[i].where_count = src[i].where_count;
         dst[i].ast_fn_idx = src[i].ast_fn_idx;
+        dst[i].is_default = src[i].is_default;
     }
     return dst;
 }
@@ -205,6 +217,8 @@ void mb_ts_free(MbTraitSolver *s) {
     free(s->trait_index);
     free(s->inherent_impls);
     free(s->trait_impls);
+    free(s->impl_index);
+    free(s->impl_next);
     mb_ts_clear_method_index(&s->inherent_methods);
     mb_ts_clear_method_index(&s->trait_methods);
     free(s->assumptions);
@@ -216,6 +230,8 @@ void mb_ts_set_max_depth(MbTraitSolver *s, uint32_t max_depth) {
     if (s == NULL) {
         return;
     }
+    /* Recursive walks allow twice this depth and increment once more. */
+    if (max_depth > UINT32_MAX / 2u) { max_depth = UINT32_MAX / 2u; }
     s->max_depth = (max_depth > 0u) ? max_depth : 1u;
 }
 
@@ -364,6 +380,7 @@ MbTyId mb_ts_ty_array(MbTraitSolver *s, MbTyId elem, MbTyId len) {
 MbTyId mb_ts_ty_tuple(MbTraitSolver *s, const MbTyId *elems, size_t elem_count) {
     MbTsType t;
     memset(&t, 0, sizeof(t));
+    if (elem_count != 0u && elems == NULL) { return MB_TY_ID_NONE; }
     t.kind = MB_TS_TY_TUPLE;
     t.args = mb_ts_dup_ty_ids(s->arena, elems, elem_count);
     t.arg_count = elem_count;
@@ -376,6 +393,7 @@ MbTyId mb_ts_ty_tuple(MbTraitSolver *s, const MbTyId *elems, size_t elem_count) 
 MbTyId mb_ts_ty_adt(MbTraitSolver *s, MbStr name, const MbTyId *args, size_t arg_count) {
     MbTsType t;
     memset(&t, 0, sizeof(t));
+    if (arg_count != 0u && args == NULL) { return MB_TY_ID_NONE; }
     t.kind = MB_TS_TY_ADT;
     t.name = mb_arena_copy_str(s->arena, name);
     t.args = mb_ts_dup_ty_ids(s->arena, args, arg_count);
@@ -389,6 +407,7 @@ MbTyId mb_ts_ty_adt(MbTraitSolver *s, MbStr name, const MbTyId *args, size_t arg
 MbTyId mb_ts_ty_fn_ptr(MbTraitSolver *s, const MbTyId *params, size_t param_count, MbTyId ret) {
     MbTsType t;
     memset(&t, 0, sizeof(t));
+    if (param_count != 0u && params == NULL) { return MB_TY_ID_NONE; }
     t.kind = MB_TS_TY_FN_PTR;
     t.args = mb_ts_dup_ty_ids(s->arena, params, param_count);
     t.arg_count = param_count;
@@ -408,6 +427,7 @@ MbTyId mb_ts_ty_proj(
 ) {
     MbTsType t;
     memset(&t, 0, sizeof(t));
+    if (trait_arg_count != 0u && trait_args == NULL) { return MB_TY_ID_NONE; }
     t.kind = MB_TS_TY_PROJ;
     t.inner = self_ty;
     t.name = mb_arena_copy_str(s->arena, trait_name);
@@ -747,55 +767,56 @@ bool mb_ts_type_eq(MbTraitSolver *s, MbTyId a, MbTyId b) {
  * Occurs Check & Unification
  * ========================================================================= */
 
-static bool mb_ts_occurs_inner(MbTraitSolver *s, MbTyVar target_root, MbTyId ty, uint32_t depth) {
+/* Only an exhausted walk permits binding. A truncated walk could hide the
+ * target and create an infinite type in subsequent AST conversion. */
+static MbUnifyStatus mb_ts_occurs_inner(MbTraitSolver *s, MbTyVar target_root, MbTyId ty, uint32_t depth) {
     const MbTsType *t;
+    MbUnifyStatus status;
     size_t i;
 
-    if (ty == MB_TY_ID_NONE || depth > s->max_depth * 2u) {
-        return false;
+    if (depth > s->max_depth * 2u) {
+        return MB_UNIFY_ERR_OVERFLOW;
     }
     ty = mb_ts_resolve_shallow(s, ty);
     t = mb_ts_get_type(s, ty);
     if (t == NULL) {
-        return false;
+        return MB_UNIFY_ERR_MISMATCH;
     }
 
     switch (t->kind) {
-        case MB_TS_TY_VAR:
-            return mb_ts_find_var(s, t->var) == target_root;
+        case MB_TS_TY_VAR: {
+            /* MB_TY_VAR_NONE asks whether any inference variable remains. */
+            MbTyVar root = mb_ts_find_var(s, t->var);
+            if (root == MB_TY_VAR_NONE) { return MB_UNIFY_ERR_MISMATCH; }
+            return target_root == MB_TY_VAR_NONE || root == target_root
+                ? MB_UNIFY_ERR_OCCURS : MB_UNIFY_OK;
+        }
         case MB_TS_TY_PRIM:
         case MB_TS_TY_PARAM:
         case MB_TS_TY_CONST_VAL:
         case MB_TS_TY_CONST_PARAM:
-            return false;
+            return MB_UNIFY_OK;
         case MB_TS_TY_REF:
         case MB_TS_TY_RAW_PTR:
         case MB_TS_TY_SLICE:
-            return mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u);
         case MB_TS_TY_ARRAY:
-            return mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u)
-                || mb_ts_occurs_inner(s, target_root, t->array_len, depth + 1u);
-        case MB_TS_TY_TUPLE:
-        case MB_TS_TY_ADT:
-            for (i = 0u; i < t->arg_count; i += 1u) {
-                if (mb_ts_occurs_inner(s, target_root, t->args[i], depth + 1u)) {
-                    return true;
-                }
-            }
-            return false;
         case MB_TS_TY_FN_PTR:
         case MB_TS_TY_PROJ:
-            if (mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u)) {
-                return true;
+            status = mb_ts_occurs_inner(s, target_root, t->inner, depth + 1u);
+            if (status != MB_UNIFY_OK) { return status; }
+            if (t->kind == MB_TS_TY_ARRAY) {
+                return mb_ts_occurs_inner(s, target_root, t->array_len, depth + 1u);
             }
-            for (i = 0u; i < t->arg_count; i += 1u) {
-                if (mb_ts_occurs_inner(s, target_root, t->args[i], depth + 1u)) {
-                    return true;
-                }
-            }
-            return false;
+            break;
+        case MB_TS_TY_TUPLE:
+        case MB_TS_TY_ADT:
+            break;
     }
-    return false;
+    for (i = 0u; i < t->arg_count; i += 1u) {
+        status = mb_ts_occurs_inner(s, target_root, t->args[i], depth + 1u);
+        if (status != MB_UNIFY_OK) { return status; }
+    }
+    return MB_UNIFY_OK;
 }
 
 static bool mb_ts_is_const_type(const MbTsType *t) {
@@ -825,9 +846,8 @@ static MbUnifyStatus mb_ts_bind_var(MbTraitSolver *s, MbTyVar var_id, MbTyId tar
         }
     }
 
-    if (mb_ts_occurs_inner(s, root, target_ty, 0u)) {
-        return MB_UNIFY_ERR_OCCURS;
-    }
+    MbUnifyStatus status = mb_ts_occurs_inner(s, root, target_ty, 0u);
+    if (status != MB_UNIFY_OK) { return status; }
     mb_ts_record_undo(s, root);
     s->vars[root].bound_ty = target_ty;
     return MB_UNIFY_OK;
@@ -889,11 +909,11 @@ static MbUnifyStatus mb_ts_unify_inner(MbTraitSolver *s, MbTyId a, MbTyId b, uin
     }
     a = mb_ts_resolve_shallow(s, a);
     b = mb_ts_resolve_shallow(s, b);
+    if (mb_ts_get_type(s, a) == NULL || mb_ts_get_type(s, b) == NULL) {
+        return MB_UNIFY_ERR_MISMATCH;
+    }
     if (a == b) {
         return MB_UNIFY_OK;
-    }
-    if (a == MB_TY_ID_NONE || b == MB_TY_ID_NONE) {
-        return MB_UNIFY_ERR_MISMATCH;
     }
 
     /* Try normalizing associated type projections before structural matching */
@@ -903,6 +923,7 @@ static MbUnifyStatus mb_ts_unify_inner(MbTraitSolver *s, MbTyId a, MbTyId b, uin
         MbSolveStatus ps = mb_project_assoc(s, pa.inner, pa.name, pa.args, pa.arg_count, pa.assoc_name, &pr);
         if (ps == MB_SOLVE_OK) {
             a = mb_ts_resolve_shallow(s, pr.resolved_ty);
+            if (mb_ts_get_type(s, a) == NULL) { return MB_UNIFY_ERR_MISMATCH; }
         } else if (ps == MB_SOLVE_CYCLE) {
             return MB_UNIFY_ERR_CYCLE;
         } else if (ps == MB_SOLVE_OVERFLOW) {
@@ -915,6 +936,7 @@ static MbUnifyStatus mb_ts_unify_inner(MbTraitSolver *s, MbTyId a, MbTyId b, uin
         MbSolveStatus ps = mb_project_assoc(s, pb.inner, pb.name, pb.args, pb.arg_count, pb.assoc_name, &pr);
         if (ps == MB_SOLVE_OK) {
             b = mb_ts_resolve_shallow(s, pr.resolved_ty);
+            if (mb_ts_get_type(s, b) == NULL) { return MB_UNIFY_ERR_MISMATCH; }
         } else if (ps == MB_SOLVE_CYCLE) {
             return MB_UNIFY_ERR_CYCLE;
         } else if (ps == MB_SOLVE_OVERFLOW) {
@@ -1305,7 +1327,7 @@ size_t mb_ts_add_trait(MbTraitSolver *s, const MbTsTraitDef *def) {
     copy.name = mb_arena_copy_str(s->arena, def->name);
     copy.trait_param_count = def->trait_param_count;
     copy.supertrait_count = def->supertrait_count;
-    if (def->supertrait_count > 0u && def->supertraits != NULL) {
+    if (mb_ts_has_array(def->supertraits, def->supertrait_count, "supertraits")) {
         copy.supertraits = (MbTsTraitRef *)mb_arena_alloc_array(
             s->arena, def->supertrait_count, sizeof(MbTsTraitRef), 8u
         );
@@ -1314,7 +1336,7 @@ size_t mb_ts_add_trait(MbTraitSolver *s, const MbTsTraitDef *def) {
         }
     }
     copy.assoc_count = def->assoc_count;
-    if (def->assoc_count > 0u && def->assoc_names != NULL) {
+    if (mb_ts_has_array(def->assoc_names, def->assoc_count, "associated names")) {
         copy.assoc_names = (MbStr *)mb_arena_alloc_array(s->arena, def->assoc_count, sizeof(MbStr), 8u);
         for (i = 0u; i < def->assoc_count; i += 1u) {
             copy.assoc_names[i] = mb_arena_copy_str(s->arena, def->assoc_names[i]);
@@ -1341,6 +1363,7 @@ int32_t mb_ts_add_inherent_impl(MbTraitSolver *s, const MbTsInherentImpl *impl) 
     int32_t id;
 
     memset(&copy, 0, sizeof(copy));
+    if (s->inherent_impl_count > INT32_MAX) { mb_ts_oom("impl id overflow"); }
     id = (int32_t)s->inherent_impl_count;
     copy.impl_id = id;
     copy.generics = mb_ts_dup_generics(s->arena, impl->generics, impl->generic_count);
@@ -1389,12 +1412,131 @@ static int mb_ts_impl_priority(const MbTsTraitImpl *a, bool a_default,
     return a->specificity > b->specificity ? 1 : -1;
 }
 
+/* One-based links survive trait_impls reallocations. All self types, including
+ * blanket impls, participate in the same chain for a given trait and arity. */
+typedef struct MbTsImplSlot {
+    size_t head;
+    size_t tail;
+} MbTsImplSlot;
+
+static MbTsImplSlot *mb_ts_probe_impls(MbTraitSolver *s, MbStr name, size_t arity) {
+    size_t mask = s->impl_index_cap - 1u;
+    size_t pos = ((size_t)mb_ts_name_hash(name) ^ arity) & mask;
+    for (;;) {
+        MbTsImplSlot *slot = &s->impl_index[pos];
+        if (slot->head == 0u) { return slot; }
+        const MbTsTraitImpl *first = &s->trait_impls[slot->head - 1u];
+        if (first->trait_arg_count == arity && mb_str_eq(first->trait_name, name)) {
+            return slot;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void mb_ts_index_impl(MbTraitSolver *s) {
+    size_t count = s->trait_impl_count;
+    const MbTsTraitImpl *impl = &s->trait_impls[count - 1u];
+    if (count > s->impl_index_cap / 2u) {
+        size_t old_cap = s->impl_index_cap;
+        MbTsImplSlot *old = s->impl_index;
+        if (old_cap > SIZE_MAX / 2u / sizeof(*old)) { mb_ts_oom("impl index"); }
+        s->impl_index_cap = old_cap == 0u ? 16u : old_cap * 2u;
+        s->impl_index = calloc(s->impl_index_cap, sizeof(*old));
+        if (s->impl_index == NULL) { mb_ts_oom("impl index"); }
+        size_t *links = realloc(s->impl_next, (s->impl_index_cap / 2u) * sizeof(*links));
+        if (links == NULL) { mb_ts_oom("impl links"); }
+        s->impl_next = links;
+        for (size_t i = 0u; i < old_cap; i += 1u) {
+            if (old[i].head != 0u) {
+                const MbTsTraitImpl *first = &s->trait_impls[old[i].head - 1u];
+                *mb_ts_probe_impls(s, first->trait_name, first->trait_arg_count) = old[i];
+            }
+        }
+        free(old);
+    }
+    MbTsImplSlot *slot = mb_ts_probe_impls(s, impl->trait_name, impl->trait_arg_count);
+    s->impl_next[count - 1u] = 0u;
+    if (slot->tail == 0u) {
+        slot->head = count;
+    } else {
+        s->impl_next[slot->tail - 1u] = count;
+    }
+    slot->tail = count;
+}
+
+static size_t mb_ts_impl_head(MbTraitSolver *s, MbStr name, size_t arity) {
+    return s->impl_index_cap == 0u ? 0u : mb_ts_probe_impls(s, name, arity)->head;
+}
+
+typedef struct MbTsProbeBinding {
+    MbTyVar var;
+    MbTyId ty;
+    size_t seen;
+} MbTsProbeBinding;
+
+typedef struct MbTsImplRanking {
+    size_t matches;
+    size_t binding_count;
+    MbTsProbeBinding *bindings;
+    bool uncertain;
+} MbTsImplRanking;
+
+/* Compare only bindings of caller variables. Probe-local roots are reused
+ * after rollback, so only fully resolved types can witness agreement. */
+static void mb_ts_rank_impl(MbTraitSolver *s, MbTsSnapshot snap, size_t idx,
+                            MbTsImplRanking *rank, size_t *winner, size_t *count) {
+    size_t bindings = 0u;
+    rank->matches += 1u;
+    for (size_t i = snap.undo_len; !rank->uncertain && i < s->undo_len; i += 1u) {
+        MbTyVar var = s->undo[i].var;
+        if ((size_t)var >= snap.var_count) { continue; }
+        MbTyVar root = mb_ts_find_var(s, var);
+        MbTyId ty = s->vars[root].bound_ty;
+        if (mb_ts_occurs_inner(s, MB_TY_VAR_NONE, ty, 0u) != MB_UNIFY_OK) {
+            rank->uncertain = true;
+            break;
+        }
+        size_t k = 0u;
+        while (k < rank->binding_count && rank->bindings[k].var != var) { k += 1u; }
+        if (k == rank->binding_count && rank->matches == 1u) {
+            if (k == 0u) {
+                rank->bindings = mb_arena_alloc_array(
+                    s->arena, s->undo_len - i, sizeof(MbTsProbeBinding), 8u
+                );
+            }
+            rank->bindings[k] = (MbTsProbeBinding){ var, mb_ts_deep_resolve(s, ty), 0u };
+            rank->binding_count += 1u;
+        } else if (k == rank->binding_count || !mb_ts_type_eq(s, rank->bindings[k].ty, ty)) {
+            rank->uncertain = true;
+            break;
+        }
+        if (rank->bindings[k].seen != rank->matches) {
+            rank->bindings[k].seen = rank->matches;
+            bindings += 1u;
+        }
+    }
+    if (bindings != rank->binding_count) { rank->uncertain = true; }
+    if (rank->uncertain && rank->matches > 1u) {
+        *count = rank->matches;
+        return;
+    }
+    int priority = *count == 0u ? 1 :
+        mb_ts_impl_priority(&s->trait_impls[idx], false, &s->trait_impls[*winner], false);
+    if (priority > 0) {
+        *count = 1u;
+        *winner = idx;
+    } else if (priority == 0) {
+        *count += 1u;
+    }
+}
+
 int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     MbTsTraitImpl copy;
     const MbTsType *target;
     int32_t id;
 
     memset(&copy, 0, sizeof(copy));
+    if (s->trait_impl_count > INT32_MAX) { mb_ts_oom("impl id overflow"); }
     id = (int32_t)s->trait_impl_count;
     copy.impl_id = id;
     copy.generics = mb_ts_dup_generics(s->arena, impl->generics, impl->generic_count);
@@ -1423,6 +1565,7 @@ int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     );
     s->trait_impls[s->trait_impl_count] = copy;
     s->trait_impl_count += 1u;
+    mb_ts_index_impl(s);
     mb_ts_clear_method_index(&s->trait_methods);
     return id;
 }
@@ -1812,6 +1955,7 @@ static MbTsSubstEntry *mb_ts_build_trait_subst(
     size_t trait_arg_count,
     size_t *out_count
 ) {
+    if (trait_arg_count >= UINT32_MAX) { mb_ts_oom("trait substitution"); }
     size_t total = 1u + trait_arg_count;
     MbTsSubstEntry *entries = (MbTsSubstEntry *)mb_arena_alloc_array(
         s->arena, total, sizeof(MbTsSubstEntry), 8u
@@ -1985,6 +2129,7 @@ MbSolveStatus mb_solve_obligation(
 ) {
     MbTsObligationResult res;
     MbTsTraitRef norm_goal;
+    MbTsImplRanking rank = {0};
     MbSolveStatus st;
     size_t i;
     size_t match_count = 0u;
@@ -1999,7 +2144,8 @@ MbSolveStatus mb_solve_obligation(
     memset(&res, 0, sizeof(res));
     res.matched_impl_id = -1;
 
-    if (s == NULL || obligation == NULL) {
+    if (s == NULL || obligation == NULL ||
+        (obligation->trait_arg_count != 0u && obligation->trait_args == NULL)) {
         res.status = MB_SOLVE_NO_IMPL;
         if (out_res != NULL) {
             *out_res = res;
@@ -2087,28 +2233,20 @@ MbSolveStatus mb_solve_obligation(
         return MB_SOLVE_AMBIGUOUS;
     }
 
-    /* 2. Probe all registered trait impls (speculative snapshot + rollback for ambiguity) */
-    for (i = 0u; i < s->trait_impl_count; i += 1u) {
+    /* 2. Probe matching impls with speculative rollback for ambiguity. */
+    for (size_t link = mb_ts_impl_head(s, norm_goal.trait_name, norm_goal.trait_arg_count);
+         link != 0u; link = s->impl_next[link - 1u]) {
         MbTsSnapshot snap;
         MbSolveStatus cs;
-        if (!mb_str_eq(s->trait_impls[i].trait_name, norm_goal.trait_name)
-            || s->trait_impls[i].trait_arg_count != norm_goal.trait_arg_count) {
-            continue;
-        }
+        i = link - 1u;
         snap = mb_ts_snapshot(s);
         cs = mb_ts_try_trait_impl_for_goal(s, &s->trait_impls[i], &norm_goal);
+        if (cs == MB_SOLVE_OK) {
+            mb_ts_rank_impl(s, snap, i, &rank, &winning_impl_idx, &match_count);
+        }
         mb_ts_rollback(s, snap);
 
-        if (cs == MB_SOLVE_OK) {
-            int priority = match_count == 0u ? 1 :
-                mb_ts_impl_priority(&s->trait_impls[i], false, &s->trait_impls[winning_impl_idx], false);
-            if (priority > 0) {
-                match_count = 1u;
-                winning_impl_idx = i;
-            } else if (priority == 0) {
-                match_count += 1u;
-            }
-        } else if (cs == MB_SOLVE_AMBIGUOUS) {
+        if (cs == MB_SOLVE_AMBIGUOUS) {
             ambiguous_count += 1u;
         } else if (cs == MB_SOLVE_CYCLE) {
             hit_cycle = true;
@@ -2322,6 +2460,7 @@ MbSolveStatus mb_project_assoc(
 ) {
     MbTsProjResult res;
     MbTyId norm_self;
+    MbTsImplRanking rank = {0};
     MbTyId *norm_args = NULL;
     MbSolveStatus st;
     size_t i;
@@ -2330,14 +2469,15 @@ MbSolveStatus mb_project_assoc(
     bool hit_cycle = false;
     bool hit_overflow = false;
     bool hit_super_missing = false;
-    size_t winning_idx = 0u;
-    bool winner_is_assumption = false;
+    size_t winning_impl_idx = 0u;
+    size_t winning_assumption_idx = 0u;
+    size_t assumption_matches = 0u;
 
     memset(&res, 0, sizeof(res));
     res.resolved_ty = MB_TY_ID_NONE;
     res.matched_impl_id = -1;
 
-    if (s == NULL) {
+    if (s == NULL || (trait_arg_count != 0u && trait_args == NULL)) {
         res.status = MB_SOLVE_NO_IMPL;
         if (out_res != NULL) {
             *out_res = res;
@@ -2409,27 +2549,21 @@ MbSolveStatus mb_project_assoc(
         }
         mb_ts_rollback(s, snap);
         if (ok) {
-            int priority = match_count == 0u ? 1 :
-                mb_ts_impl_priority(&s->trait_impls[i], false, &s->trait_impls[winning_idx], false);
-            if (priority > 0) {
-                match_count = 1u;
-                winning_idx = i;
-            } else if (priority == 0) {
-                match_count += 1u;
-            }
-            winner_is_assumption = true;
+            assumption_matches += 1u;
+            winning_assumption_idx = i;
         }
     }
 
-    if (match_count == 1u && winner_is_assumption) {
+    if (assumption_matches == 1u) {
         MbTyId norm_eq;
-        MbTsType pt_copy = *mb_ts_get_type(s, mb_ts_resolve_shallow(s, s->assumptions[winning_idx].proj_ty));
+        const MbTsWherePred *pred = &s->assumptions[winning_assumption_idx];
+        MbTsType pt_copy = *mb_ts_get_type(s, mb_ts_resolve_shallow(s, pred->proj_ty));
         size_t k;
         (void)mb_ts_unify(s, pt_copy.inner, norm_self);
         for (k = 0u; k < trait_arg_count; k += 1u) {
             (void)mb_ts_unify(s, pt_copy.args[k], norm_args[k]);
         }
-        st = mb_ts_normalize(s, s->assumptions[winning_idx].eq_ty, &norm_eq);
+        st = mb_ts_normalize(s, pred->eq_ty, &norm_eq);
         mb_ts_pop_active_goal(s);
         res.status = st;
         res.resolved_ty = (st == MB_SOLVE_OK) ? mb_ts_deep_resolve(s, norm_eq) : MB_TY_ID_NONE;
@@ -2439,10 +2573,10 @@ MbSolveStatus mb_project_assoc(
         }
         return st;
     }
-    if (match_count > 1u) {
+    if (assumption_matches > 1u) {
         mb_ts_pop_active_goal(s);
         res.status = MB_SOLVE_AMBIGUOUS;
-        res.candidate_count = match_count;
+        res.candidate_count = assumption_matches;
         if (out_res != NULL) {
             *out_res = res;
         }
@@ -2450,24 +2584,22 @@ MbSolveStatus mb_project_assoc(
     }
 
     /* 2. Probe all matching trait impls */
-    for (i = 0u; i < s->trait_impl_count; i += 1u) {
+    for (size_t link = mb_ts_impl_head(s, trait_name, trait_arg_count);
+         link != 0u; link = s->impl_next[link - 1u]) {
         MbTsSnapshot snap;
         MbTyId raw_assoc = MB_TY_ID_NONE;
         MbSolveStatus cs;
-        if (!mb_str_eq(s->trait_impls[i].trait_name, trait_name)
-            || s->trait_impls[i].trait_arg_count != trait_arg_count) {
-            continue;
-        }
+        i = link - 1u;
         snap = mb_ts_snapshot(s);
         cs = mb_ts_try_project_via_impl(
             s, &s->trait_impls[i], norm_self, norm_args, trait_arg_count, assoc_name, &raw_assoc
         );
+        if (cs == MB_SOLVE_OK) {
+            mb_ts_rank_impl(s, snap, i, &rank, &winning_impl_idx, &match_count);
+        }
         mb_ts_rollback(s, snap);
 
-        if (cs == MB_SOLVE_OK) {
-            match_count += 1u;
-            winning_idx = i;
-        } else if (cs == MB_SOLVE_AMBIGUOUS) {
+        if (cs == MB_SOLVE_AMBIGUOUS) {
             ambiguous_count += 1u;
         } else if (cs == MB_SOLVE_CYCLE) {
             hit_cycle = true;
@@ -2490,7 +2622,7 @@ MbSolveStatus mb_project_assoc(
     }
 
     if (match_count == 1u) {
-        const MbTsTraitImpl *winner = &s->trait_impls[winning_idx];
+        const MbTsTraitImpl *winner = &s->trait_impls[winning_impl_idx];
         MbTsSnapshot snap = mb_ts_snapshot(s);
         MbTyId raw_assoc = MB_TY_ID_NONE;
         MbTyId norm_assoc = MB_TY_ID_NONE;
@@ -2600,6 +2732,7 @@ static MbTsSubstEntry *mb_ts_combine_subst(
     size_t inner_count,
     size_t *out_total
 ) {
+    if (inner_count > SIZE_MAX - outer_count) { mb_ts_oom("combined substitution"); }
     size_t total = outer_count + inner_count;
     MbTsSubstEntry *comb;
     size_t i;
@@ -2642,7 +2775,8 @@ static MbMethodStatus mb_ts_finalize_method_call(
     MbSolveStatus ws;
     MbUnifyStatus us;
 
-    if (arg_count != method->param_count) {
+    if (arg_count != method->param_count || (arg_count != 0u && arg_tys == NULL) ||
+        (explicit_type_arg_count != 0u && explicit_type_args == NULL)) {
         res->status = MB_METHOD_ERR_ARG_COUNT;
         return MB_METHOD_ERR_ARG_COUNT;
     }
@@ -2961,7 +3095,8 @@ MbMethodStatus mb_resolve_method_call(
     res.matched_recv_ty = MB_TY_ID_NONE;
     res.ret_ty = MB_TY_ID_NONE;
 
-    if (s == NULL || query == NULL) {
+    if (s == NULL || query == NULL ||
+        (!query->all_traits_in_scope && query->in_scope_trait_count != 0u && query->in_scope_traits == NULL)) {
         res.status = MB_METHOD_ERR_NOT_FOUND;
         if (out_res != NULL) {
             *out_res = res;
@@ -3456,7 +3591,9 @@ MbTyId mb_ts_from_ast_type(
     size_t scope_param_count
 ) {
     size_t i;
-    if (s == NULL || ast_ty == NULL) {
+    if (s == NULL || ast_ty == NULL || (scope_param_count != 0u && scope_params == NULL) ||
+        (ast_ty->type_arg_count != 0u && ast_ty->type_args == NULL) ||
+        (ast_ty->projection_trait_arg_count != 0u && ast_ty->projection_trait_args == NULL)) {
         return MB_TY_ID_NONE;
     }
 
@@ -3618,15 +3755,13 @@ MbType *mb_ts_to_ast_type(MbTraitSolver *s, MbArena *arena, MbTyId ty) {
             return out;
         }
 
-        case MB_TS_TY_CONST_VAL: {
-            MbStrBuf sb;
-            mb_strbuf_init(&sb);
-            mb_strbuf_push_u64(&sb, t->const_u64);
-            out->kind = MB_TY_NAMED;
-            out->name = mb_arena_copy_str(arena, mb_strbuf_as_str(&sb));
-            mb_strbuf_free(&sb);
+        case MB_TS_TY_CONST_VAL:
+            /* Preserve the parser's literal representation through projection. */
+            out->kind = MB_TY_CONST_VAL;
+            out->prim = t->prim;
+            out->const_is_bool = t->prim == MB_PRIM_BOOL;
+            out->array_len = t->const_u64;
             return out;
-        }
 
         case MB_TS_TY_CONST_PARAM:
             out->kind = MB_TY_TYPE_PARAM;

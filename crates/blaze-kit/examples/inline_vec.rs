@@ -3,6 +3,7 @@
 //!
 //!     cargo run --release -p blaze-kit --example inline_vec
 
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
 #[expect(dead_code, reason = "the examples share the helper, each using part of it")]

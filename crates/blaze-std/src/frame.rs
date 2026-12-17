@@ -20,6 +20,7 @@
 //! - Vectorized columnar physical executor ([`execute`]) returning [`ExecResult`] with causal
 //!   [`ExecStats`] (`columns_scanned`, `rows_scanned`, `rows_entering_join`, `fused_passes`, ...).
 
+use crate::int::Int;
 use core::cmp::Ordering;
 use core::fmt::{self, Write as _};
 
@@ -262,19 +263,13 @@ impl FrameError {
     }
 }
 
-macro_rules! frame_drop {
-    ($ty:ident) => {
-        impl<'a> DropWith<Alloc<'a>> for $ty {
-            #[inline]
-            #[blaze::consumes]
-            fn drop_with(self, cx: Alloc<'a>) {
-                with alloc = cx { self.free() }
-            }
-        }
-    };
+impl<'a> DropWith<Alloc<'a>> for FrameError {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
 }
-
-frame_drop!(FrameError);
 
 impl fmt::Debug for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -353,7 +348,7 @@ impl ColumnData {
 
     #[must_use]
     pub fn from_str_slice(vals: &[&str]) -> Self using alloc: Alloc<'_> {
-        let total_bytes: usize = vals.iter().map(|s| s.len()).sum();
+        let total_bytes = vals.iter().fold(0usize, |total, s| total.saturating_add(s.len()));
         let mut offsets = Vec::with_capacity(vals.len() + 1);
         let mut data = Vec::with_capacity(total_bytes);
         offsets.push(0u32);
@@ -367,6 +362,12 @@ impl ColumnData {
         Self::Str { offsets, data }
     }
 
+    fn str_bytes<'a>(offsets: &[u32], data: &'a [u8], row: usize) -> Option<&'a [u8]> {
+        let start = usize::try_from(*offsets.get(row)?).ok()?;
+        let end = usize::try_from(*offsets.get(row.checked_add(1)?)?).ok()?;
+        data.get(start..end)
+    }
+
     #[must_use]
     pub fn get(&self, row: usize) -> Option<ScalarRef<'_>> {
         match self {
@@ -374,9 +375,7 @@ impl ColumnData {
             Self::Float64(v) => v.as_slice().get(row).copied().map(ScalarRef::Float64),
             Self::Bool(v) => v.as_slice().get(row).copied().map(ScalarRef::Bool),
             Self::Str { offsets, data } => {
-                let start = usize::try_from(*offsets.as_slice().get(row)?).ok()?;
-                let end = usize::try_from(*offsets.as_slice().get(row + 1)?).ok()?;
-                let slice = data.as_slice().get(start..end)?;
+                let slice = Self::str_bytes(offsets.as_slice(), data.as_slice(), row)?;
                 let s = core::str::from_utf8(slice).ok()?;
                 Some(ScalarRef::Str(s))
             }
@@ -405,19 +404,13 @@ impl ColumnData {
             Self::Float64(v) => Self::Float64(gather_values(v.as_slice(), indices, 0.0)),
             Self::Bool(v) => Self::Bool(gather_values(v.as_slice(), indices, false)),
             Self::Str { offsets, data } => {
-                let offs = offsets.as_slice();
-                let bytes = data.as_slice();
                 let mut out_offs = Vec::with_capacity(indices.len() + 1);
                 let mut out_data = Vec::new();
                 out_offs.push(0u32);
                 for &idx in indices {
-                    if let (Some(&s), Some(&e)) = (offs.get(idx), offs.get(idx + 1)) {
-                        let start = usize::try_from(s).unwrap_or(0);
-                        let end = usize::try_from(e).unwrap_or(start);
-                        if let Some(seg) = bytes.get(start..end) {
-                            for &b in seg {
-                                out_data.push(b);
-                            }
+                    if let Some(seg) = Self::str_bytes(offsets.as_slice(), data.as_slice(), idx) {
+                        for &b in seg {
+                            out_data.push(b);
                         }
                     }
                     let end = u32::try_from(out_data.len()).unwrap_or(u32::MAX);
@@ -438,8 +431,12 @@ impl ColumnData {
             Self::Float64(v) => Self::from_f64_slice(&v.as_slice()[..take]),
             Self::Bool(v) => Self::from_bool_slice(&v.as_slice()[..take]),
             Self::Str { offsets, data } => {
+                let Some(&end) = offsets.as_slice().get(take) else {
+                    // An empty offset vector lacks even the zero-row sentinel.
+                    return Self::from_str_slice(&[]);
+                };
                 let out_offs = Vec::from_slice(&offsets.as_slice()[..=take]);
-                let byte_end = usize::try_from(offsets.as_slice()[take]).unwrap_or(0).min(data.len());
+                let byte_end = usize::try_from(end).unwrap_or(0).min(data.len());
                 let out_data = Vec::from_slice(&data.as_slice()[..byte_end]);
                 Self::Str { offsets: out_offs, data: out_data }
             }
@@ -462,7 +459,13 @@ impl ColumnData {
     }
 }
 
-frame_drop!(ColumnData);
+impl<'a> DropWith<Alloc<'a>> for ColumnData {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Named columnar series inside a [`DataFrame`].
 #[blaze::linear]
@@ -487,7 +490,13 @@ impl Column {
     }
 }
 
-frame_drop!(Column);
+impl<'a> DropWith<Alloc<'a>> for Column {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Columnar SoA DataFrame with zero row-object heap allocations and zero stored allocators.
 #[blaze::linear]
@@ -666,7 +675,13 @@ impl DataFrame {
     }
 }
 
-frame_drop!(DataFrame);
+impl<'a> DropWith<Alloc<'a>> for DataFrame {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Typed Expression & Relational LogicalPlan IR
@@ -750,7 +765,13 @@ impl ExprNode {
     }
 }
 
-frame_drop!(ExprNode);
+impl<'a> DropWith<Alloc<'a>> for ExprNode {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// One aggregate column specification in [`PlanOp::GroupAgg`].
 #[blaze::linear]
@@ -775,7 +796,13 @@ impl AggSpec {
     }
 }
 
-frame_drop!(AggSpec);
+impl<'a> DropWith<Alloc<'a>> for AggSpec {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Relational operator node in [`LogicalPlan`].
 /// Structurally linear through its [`Vec`]/[`String`]/[`AggSpec`] payloads
@@ -879,7 +906,13 @@ impl PlanOp {
     }
 }
 
-frame_drop!(PlanOp);
+impl<'a> DropWith<Alloc<'a>> for PlanOp {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Arena-backed relational logical query plan (zero recursive heap pointers, zero stored allocator).
 #[blaze::linear]
@@ -1362,7 +1395,13 @@ impl LogicalPlan {
     }
 }
 
-frame_drop!(LogicalPlan);
+impl<'a> DropWith<Alloc<'a>> for LogicalPlan {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 4-Pass Relational Query Optimizer
@@ -1424,7 +1463,13 @@ impl OptimizedPlan {
     }
 }
 
-frame_drop!(OptimizedPlan);
+impl<'a> DropWith<Alloc<'a>> for OptimizedPlan {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Optimize a [`LogicalPlan`] through all 4 relational passes:
 /// 1. Constant folding & pure filter fusion
@@ -1672,17 +1717,17 @@ fn fold_and_fuse(
                 return plan.push_node(PlanOp::Empty { schema });
             }
             // Fuse stacked Pure Filter(Filter(inner, p1), p2) into Filter(inner, p1 && p2).
-            if let Some(PlanOp::Filter { input: grand, pred: inner_pred }) = plan.node(child)
-                && inner_pred.purity == Purity::Pure
-            {
-                let grand_id = *grand;
-                let inner_expr = inner_pred.expr;
-                let fused = plan.and(inner_expr, folded_expr);
-                let fused = const_fold_expr(plan, fused, stats);
-                stats.fused_passes += 1;
-                return plan.push_node(
-                    PlanOp::Filter { input: grand_id, pred: PurePred::pure(fused) },
-                );
+            if let Some(PlanOp::Filter { input: grand, pred: inner_pred }) = plan.node(child) {
+                if inner_pred.purity == Purity::Pure {
+                    let grand_id = *grand;
+                    let inner_expr = inner_pred.expr;
+                    let fused = plan.and(inner_expr, folded_expr);
+                    let fused = const_fold_expr(plan, fused, stats);
+                    stats.fused_passes += 1;
+                    return plan.push_node(
+                        PlanOp::Filter { input: grand_id, pred: PurePred::pure(fused) },
+                    );
+                }
             }
             plan.push_node(
                 PlanOp::Filter { input: child, pred: PurePred::pure(folded_expr) },
@@ -1972,11 +2017,7 @@ fn combine_conjuncts(plan: &mut LogicalPlan, items: &[ExprId]) -> ExprId using a
 fn collect_expr_cols(plan: &LogicalPlan, id: ExprId, out: &mut Vec<usize>) using alloc: Alloc<'_> {
     let Some(e) = plan.expr(id) else { return };
     match e {
-        ExprNode::Col(c) => {
-            if !out.iter().any(|&x| x == *c) {
-                out.push(*c);
-            }
-        }
+        ExprNode::Col(c) => out.push(*c),
         ExprNode::Cmp { lhs, rhs, .. }
         | ExprNode::And(lhs, rhs)
         | ExprNode::Or(lhs, rhs)
@@ -2226,7 +2267,7 @@ fn order_join_build_sides(plan: &mut LogicalPlan, id: PlanId, stats: &mut OptSta
             if chosen != prev {
                 stats.join_build_swaps += 1;
             }
-            if let Some(PlanOp::HashJoin { build_side, .. }) = plan.nodes.get_mut(id.0) {
+            if let Some(PlanOp::HashJoin { build_side, .. }) = plan.nodes.get_mut_at(id.0) {
                 *build_side = chosen;
             }
             est_l.min(est_r)
@@ -2235,6 +2276,12 @@ fn order_join_build_sides(plan: &mut LogicalPlan, id: PlanId, stats: &mut OptSta
 }
 
 // --- Optimizer Pass 4: Projection Pushdown + Physical Column Index Remapping ---
+
+// Required columns form a set. Physical order is the source column order.
+fn canonical_columns(cols: &mut Vec<usize>) {
+    cols.as_mut_slice().sort_unstable();
+    cols.dedup();
+}
 
 fn push_projections(
     plan: &mut LogicalPlan,
@@ -2260,17 +2307,14 @@ fn push_projections(
             let mut kept = Vec::with_capacity(required_out.len());
             if let Some(existing) = projected_cols {
                 for &c in required_out {
-                    if let Some(&src_col) = existing.as_slice().get(c)
-                        && src_col < total_cols
-                        && !kept.iter().any(|&x| x == src_col)
-                    {
+                    if let Some(src_col) = existing.as_slice().get(c).copied().filter(|&src| src < total_cols) {
                         kept.push(src_col);
                     }
                 }
-                kept.as_mut_slice().sort_unstable();
+                canonical_columns(&mut kept);
                 let mut remap = Vec::with_capacity(existing.len());
                 for &orig_src in existing.iter() {
-                    let new_pos = kept.iter().position(|&x| x == orig_src);
+                    let new_pos = kept.as_slice().binary_search(&orig_src).ok();
                     remap.push(new_pos);
                 }
                 let pruned = existing.len().saturating_sub(kept.len());
@@ -2288,11 +2332,11 @@ fn push_projections(
                 return (new_id, remap);
             }
             for &c in required_out {
-                if c < total_cols && !kept.iter().any(|&x| x == c) {
+                if c < total_cols {
                     kept.push(c);
                 }
             }
-            kept.as_mut_slice().sort_unstable();
+            canonical_columns(&mut kept);
             let pruned = total_cols.saturating_sub(kept.len());
             stats.projections_pruned += pruned;
 
@@ -2315,12 +2359,9 @@ fn push_projections(
         }
         PlanOp::Filter { input, pred } => {
             let mut req = Vec::with_capacity(required_out.len());
-            for &c in required_out {
-                if !req.iter().any(|&x| x == c) {
-                    req.push(c);
-                }
-            }
+            req.extend_from_slice(required_out);
             collect_expr_cols(plan, pred.expr, &mut req);
+            canonical_columns(&mut req);
             let (new_child, remap) = push_projections(plan, input, req.as_slice(), stats);
             req.free();
             let new_expr = remap_expr_via_option(plan, pred.expr, remap.as_slice());
@@ -2334,14 +2375,9 @@ fn push_projections(
         }
         PlanOp::Sort { input, col, desc } => {
             let mut req = Vec::with_capacity(required_out.len() + 1);
-            for &c in required_out {
-                if !req.iter().any(|&x| x == c) {
-                    req.push(c);
-                }
-            }
-            if !req.iter().any(|&x| x == col) {
-                req.push(col);
-            }
+            req.extend_from_slice(required_out);
+            req.push(col);
+            canonical_columns(&mut req);
             let (new_child, remap) = push_projections(plan, input, req.as_slice(), stats);
             req.free();
             let new_col = remap.as_slice().get(col).copied().flatten().unwrap_or(usize::MAX);
@@ -2355,29 +2391,26 @@ fn push_projections(
         }
         PlanOp::Project { input, cols } => {
             let mut child_req = Vec::with_capacity(cols.len());
+            let mut my_remap = Vec::with_capacity(cols.len());
+            my_remap.resize(cols.len(), None);
             for &out_idx in required_out {
-                if let Some(&src_col) = cols.as_slice().get(out_idx)
-                    && !child_req.iter().any(|&x| x == src_col)
-                {
+                if let Some(&src_col) = cols.as_slice().get(out_idx) {
+                    my_remap.as_mut_slice()[out_idx] = Some(0);
                     child_req.push(src_col);
                 }
             }
+            canonical_columns(&mut child_req);
             let (new_child, child_remap) =
                 push_projections(plan, input, child_req.as_slice(), stats);
             child_req.free();
 
             let out_len = cols.len();
             let mut new_cols = Vec::with_capacity(out_len);
-            let mut my_remap = Vec::with_capacity(out_len);
-            let mut compact_pos = 0usize;
-            for (out_idx, &old_src) in cols.iter().enumerate() {
-                if required_out.contains(&out_idx) {
+            for (slot, &old_src) in crate::iter::zip_exact_mut_left(my_remap.as_mut_slice(), cols.as_slice()) {
+                if slot.is_some() {
                     let mapped = child_remap.as_slice().get(old_src).copied().flatten().unwrap_or(usize::MAX);
+                    *slot = Some(new_cols.len());
                     new_cols.push(mapped);
-                    my_remap.push(Some(compact_pos));
-                    compact_pos += 1;
-                } else {
-                    my_remap.push(None);
                 }
             }
             cols.free();
@@ -2388,16 +2421,11 @@ fn push_projections(
         }
         PlanOp::GroupAgg { input, keys, aggs } => {
             let mut child_req = Vec::with_capacity(keys.len() + aggs.len());
-            for &k in keys.iter() {
-                if !child_req.iter().any(|&x| x == k) {
-                    child_req.push(k);
-                }
-            }
+            child_req.extend_from_slice(keys.as_slice());
             for a in aggs.iter() {
-                if !child_req.iter().any(|&x| x == a.col) {
-                    child_req.push(a.col);
-                }
+                child_req.push(a.col);
             }
+            canonical_columns(&mut child_req);
             let (new_child, child_remap) =
                 push_projections(plan, input, child_req.as_slice(), stats);
             child_req.free();
@@ -2430,22 +2458,19 @@ fn push_projections(
         }
         PlanOp::HashJoin { left, right, left_key, right_key, build_side } => {
             let old_left_w = plan.output_width(left);
-            let mut req_l = Vec::new();
-            let mut req_r = Vec::new();
+            let mut req_l = Vec::with_capacity(required_out.len() + 1);
+            let mut req_r = Vec::with_capacity(required_out.len() + 1);
             req_l.push(left_key);
             req_r.push(right_key);
             for &c in required_out {
                 if c < old_left_w {
-                    if !req_l.iter().any(|&x| x == c) {
-                        req_l.push(c);
-                    }
+                    req_l.push(c);
                 } else {
-                    let rc = c - old_left_w;
-                    if !req_r.iter().any(|&x| x == rc) {
-                        req_r.push(rc);
-                    }
+                    req_r.push(c - old_left_w);
                 }
             }
+            canonical_columns(&mut req_l);
+            canonical_columns(&mut req_r);
             let (new_l, remap_l) = push_projections(plan, left, req_l.as_slice(), stats);
             let (new_r, remap_r) = push_projections(plan, right, req_r.as_slice(), stats);
             req_l.free();
@@ -2510,7 +2535,13 @@ impl ExecResult {
     }
 }
 
-frame_drop!(ExecResult);
+impl<'a> DropWith<Alloc<'a>> for ExecResult {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
+    }
+}
 
 /// Execute an [`OptimizedPlan`] over named source [`DataFrame`]s.
 pub fn execute(
@@ -2563,17 +2594,16 @@ fn exec_node(
                 return Err(FrameError { message: msg });
             };
             let mut columns = Vec::new();
+            stats.rows_scanned = stats.rows_scanned.saturating_add(df.row_count());
             match projected_cols {
                 None => {
-                    stats.columns_scanned += df.col_count();
-                    stats.rows_scanned += df.row_count();
+                    stats.columns_scanned = stats.columns_scanned.saturating_add(df.col_count());
                     for c in df.columns() {
                         columns.push(c.clone_in());
                     }
                 }
                 Some(cols) => {
-                    stats.columns_scanned += cols.len();
-                    stats.rows_scanned += df.row_count();
+                    stats.columns_scanned = stats.columns_scanned.saturating_add(cols.len());
                     for &c_idx in cols.iter() {
                         let Some(col) = df.column(c_idx) else {
                             columns.drop_with_alloc_elems(alloc);
@@ -2641,7 +2671,10 @@ fn exec_node(
                 child.free();
                 return Err(FrameError::new_in("sort column index out of bounds"));
             };
-            let mut perm = Vec::with_capacity(child.row_count());
+            let Ok(mut perm) = Vec::try_with_capacity(child.row_count()) else {
+                child.free();
+                return Err(FrameError::new_in("cannot allocate sort permutation"));
+            };
             for i in 0..child.row_count() {
                 perm.push(i);
             }
@@ -2652,7 +2685,7 @@ fn exec_node(
                 let primary = if *desc { ord.reverse() } else { ord };
                 match primary {
                     Ordering::Equal => a.cmp(&b),
-                    other => other,
+                    Ordering::Less | Ordering::Greater => primary,
                 }
             });
             let out = child.gather_rows_in(perm.as_slice());
@@ -2669,7 +2702,9 @@ fn exec_node(
                     return Err(e);
                 }
             };
-            stats.rows_entering_join += lhs.row_count() + rhs.row_count();
+            stats.rows_entering_join = stats.rows_entering_join
+                .saturating_add(lhs.row_count())
+                .saturating_add(rhs.row_count());
             let res = exec_hash_join(&lhs, &rhs, *left_key, *right_key, *build_side);
             lhs.free();
             rhs.free();
@@ -2682,6 +2717,18 @@ fn exec_node(
             res
         }
     }
+}
+
+// A null column can describe usize::MAX rows without allocating row storage.
+fn hash_heads(rows: usize) -> Result<Vec<usize>, FrameError> using alloc: Alloc<'_> {
+    let cap = rows.checked_mul(2)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(|| FrameError::new_in("hash table capacity overflow"))?
+        .max(8);
+    let mut heads = Vec::try_with_capacity(cap)
+        .map_err(|_| FrameError::new_in("cannot allocate hash table buckets"))?;
+    heads.resize(cap, 0usize);
+    Ok(heads)
 }
 
 /// Vectorized open-addressed hash join building on `build_side` and probing with the opposite side.
@@ -2705,14 +2752,21 @@ fn exec_hash_join(
     };
 
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-
     if build_rows > 0 && probe_rows > 0 {
-        let cap = (build_rows.saturating_mul(2)).next_power_of_two().max(8);
-        let mask = cap - 1;
         // Bucket head index (+1, 0 = empty) and per-row intrusive next pointer (+1, 0 = end).
-        let mut heads = Vec::with_capacity(cap);
-        heads.resize(cap, 0usize);
-        let mut next = Vec::with_capacity(build_rows);
+        let mut heads = match hash_heads(build_rows) {
+            Ok(heads) => heads,
+            Err(error) => {
+                pairs.free();
+                return Err(error);
+            }
+        };
+        let mask = heads.len() - 1;
+        let Ok(mut next) = Vec::try_with_capacity(build_rows) else {
+            heads.free();
+            pairs.free();
+            return Err(FrameError::new_in("cannot allocate join row links"));
+        };
         next.resize(build_rows, 0usize);
 
         // Build hash table in reverse so bucket chains preserve original row order.
@@ -2721,7 +2775,7 @@ fn exec_hash_join(
             if matches!(k, ScalarRef::Null) {
                 continue;
             }
-            let bucket = usize::try_from(k.hash_u64() & (mask as u64)).unwrap_or(0);
+            let bucket = k.hash_u64().truncate_to::<usize>() & mask;
             next.as_mut_slice()[row] = heads[bucket];
             heads.as_mut_slice()[bucket] = row + 1;
         }
@@ -2732,7 +2786,7 @@ fn exec_hash_join(
             if matches!(pk, ScalarRef::Null) {
                 continue;
             }
-            let bucket = usize::try_from(pk.hash_u64() & (mask as u64)).unwrap_or(0);
+            let bucket = pk.hash_u64().truncate_to::<usize>() & mask;
             let mut cur = heads[bucket];
             while cur != 0 {
                 let b_row = cur - 1;
@@ -2804,15 +2858,15 @@ fn exec_group_agg(
         }
     }
 
+    let mut heads = hash_heads(input.row_count())?;
+    let mask = heads.len() - 1;
+    // Row -> group_id mapping.
+    let Ok(mut row_group) = Vec::try_with_capacity(input.row_count()) else {
+        heads.free();
+        return Err(FrameError::new_in("cannot allocate group row indices"));
+    };
     // Representative row index for each distinct group (preserving first-seen order).
     let mut group_rep = Vec::new();
-    // Row -> group_id mapping.
-    let mut row_group = Vec::with_capacity(input.row_count());
-
-    let cap = (input.row_count().saturating_mul(2)).next_power_of_two().max(8);
-    let mask = cap - 1;
-    let mut heads = Vec::with_capacity(cap);
-    heads.resize(cap, 0usize);
     let mut next_group = Vec::new();
 
     for row in 0..input.row_count() {
@@ -2821,7 +2875,7 @@ fn exec_group_agg(
             let v = input.get(k, row).unwrap_or(ScalarRef::Null);
             h = h.u64_le(v.hash_u64());
         }
-        let bucket = usize::try_from(h.get() & (mask as u64)).unwrap_or(0);
+        let bucket = h.get().truncate_to::<usize>() & mask;
         let mut cur = heads[bucket];
         let mut found: Option<usize> = None;
         while cur != 0 {
@@ -2862,7 +2916,12 @@ fn exec_group_agg(
 
     // Emit key columns by gathering representative rows.
     for &k in keys {
-        let col = input.column(k).expect("validated key col");
+        let Some(col) = input.column(k) else {
+            out_cols.drop_with_alloc_elems(alloc);
+            group_rep.free();
+            row_group.free();
+            return Err(FrameError::new_in("group_agg key column out of bounds"));
+        };
         out_cols.push(
             Column {
                 name: String::from_str(col.name.as_str()),
@@ -2873,7 +2932,12 @@ fn exec_group_agg(
 
     // Compute each aggregate in a single columnar pass.
     for spec in aggs {
-        let src = input.column(spec.col).expect("validated agg col");
+        let Some(src) = input.column(spec.col) else {
+            out_cols.drop_with_alloc_elems(alloc);
+            group_rep.free();
+            row_group.free();
+            return Err(FrameError::new_in("group_agg aggregate column out of bounds"));
+        };
         let data = match spec.op {
             AggOp::Count => {
                 let mut counts = Vec::with_capacity(num_groups);
@@ -3048,16 +3112,18 @@ fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
     if b.is_nan() {
         return Ordering::Less;
     }
-    if b < (i64::MIN as f64) {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if b < -LIMIT {
         return Ordering::Greater;
     }
-    if b >= 9_223_372_036_854_775_808.0_f64 {
+    if b >= LIMIT {
         return Ordering::Less;
     }
     let b_trunc = b as i64;
     match a.cmp(&b_trunc) {
         Ordering::Equal => (0.0_f64).total_cmp(&(b - (b_trunc as f64))),
-        other => other,
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
     }
 }
 
@@ -3189,10 +3255,10 @@ mod tests {
         let mut c6 = Vec::with_capacity(rows);
         let mut flags = Vec::with_capacity(rows);
         for i in 0..rows {
-            let v = i as i64;
+            let v = i64::try_from(i).expect("fixture row");
             ids.push(v % 16);
             scores.push(v);
-            c2.push((v * 3) as f64);
+            c2.push(f64::from(i32::try_from(v * 3).expect("fixture value")));
             c3.push(v + 100);
             c4.push(v + 200);
             c5.push(v + 300);

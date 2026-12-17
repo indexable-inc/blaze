@@ -176,7 +176,7 @@ pub(crate) fn run(
     let checkout = crate::checkout::checkout(None, frame)?;
     let located = crate::run_package::locate(cx, fs, &checkout, frame)?;
     let root = located.root;
-    let producers = crate::producers::table(host.build_id()?.as_bytes());
+    let producers = crate::producers::table(host.build_id()?.as_bytes()).map_err(|what| CliError::Text { what })?;
     let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
     let setup = phases.now();
     let max_store_bytes = crate::gc::budget_from_env(env)?;
@@ -280,7 +280,7 @@ impl<'d, 'a> Dry<'d, 'a> {
             let hit = if leaf.flags & (sweep::AT_MOD_RS | sweep::AT_BL) == 0 {
                 slot == path
             } else {
-                sweep::real_path(slot, leaf.flags, self.frame).as_slice() == path.as_bytes()
+                sweep::real_path(slot, leaf.flags, self.frame) == path
             };
             if hit {
                 return Some((slot, leaf.flags, leaf.id));
@@ -331,15 +331,14 @@ impl<'d, 'a> Dry<'d, 'a> {
         let made = work::outline_file(cx, self.root, &job, frame, alloc)?;
         let source = crate::engine_tasks::edition_source(id, edition);
         let outline_source = crate::engine_tasks::outline_source(source, flags, external);
-        let mut real = SVec::new_in(alloc);
-        real.extend_from_slice(&sweep::real_path(slot, flags, frame));
+        let real = Outlined::path_in(slot, flags, alloc);
         let outlined = [Outlined { name: file, path: real, source, outline_source, edition, made }];
         let tasks = Tasks { outlined: &outlined };
         let overlay = Overlay::new_in(Answer::new_in(alloc), Gen(0), blaze_engine::Plant::None, alloc)?;
         let task = Task { planned: Planned { name: file, phase: Phase::new(Stage::Outlines, 0), source: outline_source, file }, key: Key::default() };
         let mut buffer = Buffer::new_in(alloc);
         tasks.work(cx, View::from_overlay(&overlay), &task, &mut buffer, alloc);
-        let done = buffer.done.pop().expect("the Outlines task writes one result");
+        let done = buffer.done.pop().ok_or(CliError::Text { what: "the dry run outline task produced no result" })?;
         let outline_step = Step::across(before, stored.pages_read_line(), phases.since(t));
         phases.mark_in("engine-dry: 1. the file outlined", frame);
 
@@ -481,9 +480,9 @@ impl<'d, 'a> Dry<'d, 'a> {
                 Woken::Reader => "by a read",
             };
             if let Some(part) = parts.iter().find(|part| part.name == name) {
-                let at = (part.place as usize).min(source.len());
+                let at = usize::try_from(part.place).map_err(|_| CliError::Text { what: "outline location exceeds usize" })?;
+                let rest = source.get(at..).ok_or(CliError::Text { what: "outline location is past the edited file" })?;
                 let line_no = source[..at].iter().filter(|&&b| b == b'\n').count() + 1;
-                let rest = &source[at..];
                 let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()).min(80);
                 let first = core::str::from_utf8(&rest[..end]).unwrap_or("(not UTF-8)");
                 line(text, format_args!("  {} {how}: {path}:{line_no} `{}`", name.kind.name(), first.trim()));
@@ -592,12 +591,15 @@ struct ByKind<'f> {
 
 impl<'f> ByKind<'f> {
     fn of(names: impl Iterator<Item = Name>, frame: &'f Frame) -> ByKind<'f> {
-        let mut counts: Vec<(Kind, usize), &'f Frame> = Vec::new_in(frame);
+        let mut counts: Vec<(Kind, usize), &'f Frame> = Vec::with_capacity_in(Kind::ALL.len(), frame);
+        let mut slots = [usize::MAX; Kind::ALL.len()];
         for name in names {
-            match counts.iter_mut().find(|(kind, _)| *kind == name.kind) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((name.kind, 1)),
+            let slot = &mut slots[name.kind.index()];
+            if *slot == usize::MAX {
+                *slot = counts.len();
+                counts.push((name.kind, 0));
             }
+            counts[*slot].1 += 1;
         }
         ByKind { counts }
     }

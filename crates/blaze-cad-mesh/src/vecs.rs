@@ -5,48 +5,139 @@
 
 #![blaze::sans_io]
 
-use blaze_int::Int;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 
+use crate::{item, slot};
 use crate::geom::{P3, plus_zeros, point_order};
 
-pub(crate) type V<'a, T> = Vec<T, Alloc<'a>>;
+/// Tie an owned result to the capability that supplied its backing storage.
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>> + 'a>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(value, move |v: T| v.drop_with(alloc))
+}
 
-/// `x` pushed, or the refusal.
-#[inline(always)]
-pub(crate) fn push<T>(v: &mut V<'_, T>, x: T) -> Result<(), AllocFailure> {
-    if v.len() == v.capacity() {
-        v.try_reserve(1)?;
+/// Scope guard for scratch storage. Keep the capability paired with its buffer
+/// through moves and early returns. Only the slice can be borrowed mutably, so
+/// callers cannot swap out the allocation independently of its owner.
+#[derive(Debug)]
+pub(crate) struct V<'a, T> {
+    data: cap::Vec<T>,
+    alloc: Alloc<'a>,
+}
+
+impl<T> Drop for V<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.data, cap::Vec::new()).drop_with(self.alloc);
     }
-    v.push(x);
-    Ok(())
+}
+
+impl<'a, T> V<'a, T> {
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.data.as_mut_slice()
+    }
+
+    pub(crate) fn into_vec(mut self) -> cap::Vec<T> {
+        replace_linear(&mut self.data, cap::Vec::new())
+    }
+
+    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+        Self { data: cap::Vec::new(), alloc }
+    }
+
+    pub(crate) fn try_with_capacity_in(len: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        with alloc = alloc {
+            Ok(Self { data: cap::Vec::try_with_capacity(len)?, alloc })
+        }
+    }
+
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.data.try_reserve(additional) }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.data.as_slice()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        self.data.pop()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.data.truncate(len);
+    }
+}
+
+impl<T: Copy> V<'_, T> {
+    pub(crate) fn dedup(&mut self) where T: PartialEq {
+        self.data.dedup();
+    }
+
+    pub(crate) fn dedup_by_key<K: PartialEq>(&mut self, key: impl Fn(&T) -> K) {
+        let mut last = None;
+        self.data.retain_mut(|item| {
+            let next = key(item);
+            if last.as_ref() == Some(&next) {
+                return false;
+            }
+            last = Some(next);
+            true
+        });
+    }
+}
+
+/// A single fallible append to a capability column.
+#[inline]
+pub(crate) fn append<T>(alloc: Alloc<'_>, v: &mut cap::Vec<T>, x: T) -> Result<(), AllocFailure> {
+    with alloc = alloc { v.try_push(x).map_err(|refused| refused.why) }
+}
+
+#[inline]
+pub(crate) fn push<T>(v: &mut V<'_, T>, x: T) -> Result<(), AllocFailure> {
+    append(v.alloc, &mut v.data, x)
 }
 
 /// `len` copies of `value`.
 pub(crate) fn filled<T: Copy>(len: usize, value: T, alloc: Alloc<'_>) -> Result<V<'_, T>, AllocFailure> {
-    let mut v = Vec::try_with_capacity_in(len, alloc)?;
-    v.resize(len, value);
-    Ok(v)
+    // Scratch columns are indexed by 32-bit mesh ids, plus at most one end marker.
+    if len > at(u32::MAX).saturating_add(1) {
+        return Err(AllocFailure::CapacityOverflow { what: "mesh scratch column", len, additional: 0 });
+    }
+    with alloc = alloc {
+        Ok(V { data: cap::Vec::try_from_elem(value, len)?, alloc })
+    }
 }
 
-/// A copy of `src`.
-pub(crate) fn copied<'a, T: Copy>(src: &[T], alloc: Alloc<'a>) -> Result<V<'a, T>, AllocFailure> {
-    let mut v = Vec::try_with_capacity_in(src.len(), alloc)?;
-    v.extend_from_slice(src);
-    Ok(v)
+pub(crate) fn scratch_copy<'a, T: Copy>(src: &[T], alloc: Alloc<'a>) -> Result<V<'a, T>, AllocFailure> {
+    with alloc = alloc {
+        Ok(V { data: cap::Vec::try_from_slice(src)?, alloc })
+    }
 }
 
 /// `src` appended.
 #[inline]
 pub(crate) fn extend<T: Copy>(v: &mut V<'_, T>, src: &[T]) -> Result<(), AllocFailure> {
-    v.try_extend_from_slice(src)
+    with alloc = v.alloc { v.data.try_extend_from_slice(src) }
 }
 
 /// `0, 1, .., len - 1`.
 pub(crate) fn counting(len: u32, alloc: Alloc<'_>) -> Result<V<'_, u32>, AllocFailure> {
-    let mut v = Vec::try_with_capacity_in(blaze_int::idx(len), alloc)?;
+    let mut v = V::try_with_capacity_in(blaze_int::idx(len), alloc)?;
     for i in 0..len {
-        v.push(i);
+        push(&mut v, i)?;
     }
     Ok(v)
 }
@@ -56,7 +147,7 @@ pub(crate) fn counting(len: u32, alloc: Alloc<'_>) -> Result<V<'_, u32>, AllocFa
 pub(crate) fn len32(len: usize) -> u32 {
     // A `MeshView` refuses any column longer than `u32::MAX`, and every slice counted here is
     // one of a view's or no longer than one.
-    len.narrow_or_stop::<u32>()
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 #[inline]
@@ -64,32 +155,82 @@ pub(crate) fn at(i: u32) -> usize {
     blaze_int::idx(i)
 }
 
+/// Preorder bounds trees have nonempty leaves. A leaf always skips to the
+/// next node, so a branch can use the impossible first ID offset MAX and
+/// store its skip target in place of the leaf end. Its ID range is empty.
+#[derive(Clone, Copy)]
+pub(crate) struct TreeSpan {
+    first: u32,
+    end_or_after: u32,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TreeSpan>() == 8);
+
+impl TreeSpan {
+    pub(crate) fn leaf(ids: core::ops::Range<u32>) -> Self {
+        Self { first: ids.start, end_or_after: ids.end }
+    }
+
+    pub(crate) fn branch(after: u32) -> Self {
+        Self { first: u32::MAX, end_or_after: after }
+    }
+
+    pub(crate) fn ids(self) -> core::ops::Range<u32> {
+        self.first..self.end_or_after
+    }
+
+    pub(crate) fn after(self, cursor: usize) -> usize {
+        if self.first == u32::MAX { at(self.end_or_after) } else { cursor + 1 }
+    }
+}
+
+/// Gather three entries from a column in triangle order.
+#[inline]
+pub(crate) fn rows3<T: Copy>(column: &[T], [a, b, c]: [u32; 3]) -> Result<[T; 3], AllocFailure> {
+    Ok([item(column, at(a))?, item(column, at(b))?, item(column, at(c))?])
+}
+
 /// The vertices grouped by position: `of_vertex[v]` is `v`'s spot, the spots numbered in the
 /// order of their positions (`geom::point_order`, negative zero as positive), so the numbering is
 /// a function of the positions alone. `first[s]` is the least vertex at spot `s`.
-pub(crate) struct Spots<'s> {
-    pub(crate) of_vertex: V<'s, u32>,
-    pub(crate) first: V<'s, u32>,
+#[blaze::linear]
+pub struct Spots {
+    pub of_vertex: cap::Vec<u32>,
+    pub first: cap::Vec<u32>,
 }
 
-impl Spots<'_> {
+impl DropWith<Alloc<'_>> for Spots {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.of_vertex.drop_with(alloc);
+        self.first.drop_with(alloc);
+    }
+}
+
+impl Spots {
     #[inline]
     pub(crate) fn count(&self) -> u32 {
         len32(self.first.len())
     }
 }
 
-pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots<'s>, AllocFailure> {
-    let n = len32(positions.len());
+pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots, AllocFailure> {
+    let Ok(n) = u32::try_from(positions.len()) else {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "mesh spot indices", len: positions.len(), additional: 0,
+        });
+    };
     let mut order = counting(n, scratch)?;
-    order.sort_unstable_by(|&a, &b| {
-        point_order(plus_zeros(positions[at(a)]), plus_zeros(positions[at(b)])).then(a.cmp(&b))
+    order.as_mut_slice().sort_unstable_by(|&a, &b| {
+        let point = |i| plus_zeros(positions.get(at(i)).copied().unwrap_or_default());
+        point_order(point(a), point(b)).then(a.cmp(&b))
     });
     let mut of_vertex = filled(at(n), 0u32, scratch)?;
-    let mut first: V<'s, u32> = Vec::new_in(scratch);
+    let mut first = V::new_in(scratch);
     let mut last: Option<P3> = None;
-    for &v in order.iter() {
-        let p = plus_zeros(positions[at(v)]);
+    for &v in order.as_slice().iter() {
+        let p = plus_zeros(item(positions, at(v))?);
         let same = match last {
             Some(q) => point_order(p, q).is_eq(),
             None => false,
@@ -98,9 +239,9 @@ pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots<'s
             push(&mut first, v)?;
             last = Some(p);
         }
-        of_vertex[at(v)] = len32(first.len()) - 1;
+        *slot(of_vertex.as_mut_slice(), at(v))? = len32(first.len()).saturating_sub(1);
     }
-    Ok(Spots { of_vertex, first })
+    Ok(Spots { of_vertex: of_vertex.into_vec(), first: first.into_vec() })
 }
 
 /// One side of an edge: triangle `tri`'s edge from its corner `slot` to corner `slot + 1`, between
@@ -118,11 +259,11 @@ pub(crate) struct Half {
 /// Every half-edge of `triangles` over `spot`, sorted by edge then triangle; a triangle side whose
 /// two ends are one spot is left out (the verifier names such a triangle before it asks).
 pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s>) -> Result<V<'s, Half>, AllocFailure> {
-    let mut out: V<'s, Half> = Vec::try_with_capacity_in(triangles.len() * 3, scratch)?;
+    // Three corners per triangle fit in usize because the slice holds 12 bytes per triangle.
+    let mut out: V<'s, Half> = V::try_with_capacity_in(triangles.len() * 3, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
-        for slot in 0..3u8 {
-            let a = spot[at(tri[usize::from(slot)])];
-            let b = spot[at(tri[usize::from((slot + 1) % 3)])];
+        let [x, y, z] = rows3(spot, *tri)?;
+        for (slot, a, b) in [(0u8, x, y), (1, y, z), (2, z, x)] {
             if a == b {
                 continue;
             }
@@ -130,7 +271,7 @@ pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s
             push(&mut out, Half { lo, hi, tri: len32(t), slot, forward })?;
         }
     }
-    out.sort_unstable();
+    out.as_mut_slice().sort_unstable();
     Ok(out)
 }
 
@@ -138,11 +279,9 @@ pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s
 pub(crate) fn edge_runs(halves: &[Half]) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut start = 0;
     core::iter::from_fn(move || {
-        if start >= halves.len() {
-            return None;
-        }
+        let first = halves.get(start)?;
         let mut end = start + 1;
-        while end < halves.len() && halves[end].lo == halves[start].lo && halves[end].hi == halves[start].hi {
+        while halves.get(end).is_some_and(|h| h.lo == first.lo && h.hi == first.hi) {
             end += 1;
         }
         let run = (start, end);
@@ -164,9 +303,15 @@ impl<'s> Dsu<'s> {
 
     /// `x`'s root, halving the path on the way (iterative: no recursion).
     pub(crate) fn find(&mut self, mut x: u32) -> u32 {
-        while self.parent[at(x)] != x {
-            let up = self.parent[at(self.parent[at(x)])];
-            self.parent[at(x)] = up;
+        // Every non-root parent is strictly smaller, so even without halving at most x hops remain.
+        for _ in 0..x {
+            let Some(&parent) = self.parent.as_slice().get(at(x)) else { break };
+            if parent == x {
+                break;
+            }
+            let Some(&up) = self.parent.as_slice().get(at(parent)) else { break };
+            let Some(entry) = self.parent.as_mut_slice().get_mut(at(x)) else { break };
+            *entry = up;
             x = up;
         }
         x
@@ -174,10 +319,8 @@ impl<'s> Dsu<'s> {
 
     pub(crate) fn union(&mut self, a: u32, b: u32) {
         let (ra, rb) = (self.find(a), self.find(b));
-        if ra < rb {
-            self.parent[at(rb)] = ra;
-        } else if rb < ra {
-            self.parent[at(ra)] = rb;
+        if let Some(entry) = self.parent.as_mut_slice().get_mut(at(ra.max(rb))) {
+            *entry = ra.min(rb);
         }
     }
 }
@@ -192,26 +335,34 @@ pub(crate) struct Adjacency<'s> {
 impl Adjacency<'_> {
     #[inline]
     pub(crate) fn of(&self, v: u32) -> &[u32] {
-        &self.tris[at(self.start[at(v)])..at(self.start[at(v) + 1])]
+        let Some([lo, hi, ..]) = self.start.as_slice().get(at(v)..) else { return &[] };
+        self.tris.as_slice().get(at(*lo)..at(*hi)).unwrap_or_default()
     }
 }
 
 pub(crate) fn adjacency<'s>(triangles: &[[u32; 3]], vertices: u32, scratch: Alloc<'s>) -> Result<Adjacency<'s>, AllocFailure> {
-    let mut start = filled(at(vertices) + 1, 0u32, scratch)?;
-    for tri in triangles {
-        for &v in tri {
-            start[at(v) + 1] += 1;
-        }
+    let rows = at(vertices).checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+        what: "mesh adjacency rows", len: at(vertices), additional: 1,
+    })?;
+    if triangles.len() > at(u32::MAX / 3) {
+        return Err(AllocFailure::CapacityOverflow { what: "mesh adjacency corners", len: triangles.len(), additional: 0 });
     }
-    for v in 0..at(vertices) {
-        start[v + 1] += start[v];
+    let mut start = filled(rows, 0u32, scratch)?;
+    for &v in triangles.iter().flatten() {
+        *slot(start.as_mut_slice(), at(v).saturating_add(1))? += 1;
     }
-    let mut fill = copied(&start, scratch)?;
-    let mut tris = filled(triangles.len() * 3, 0u32, scratch)?;
+    let mut total = 0u32;
+    for entry in start.as_mut_slice().iter_mut() {
+        total += *entry;
+        *entry = total;
+    }
+    let mut fill = scratch_copy(start.as_slice(), scratch)?;
+    let mut tris = filled(at(total), 0u32, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
         for &v in tri {
-            tris[at(fill[at(v)])] = len32(t);
-            fill[at(v)] += 1;
+            let next = slot(fill.as_mut_slice(), at(v))?;
+            *slot(tris.as_mut_slice(), at(*next))? = len32(t);
+            *next += 1;
         }
     }
     Ok(Adjacency { start, tris })

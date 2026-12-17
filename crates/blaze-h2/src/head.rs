@@ -73,45 +73,57 @@ impl<'a> Fields<'a> {
 
     /// Appends a field.
     pub fn push(&mut self, name: &[u8], value: &[u8], sensitive: bool) -> Result<(), AllocFailure> {
+        let len = self.bytes.as_slice().len();
+        let additional = name.len().saturating_add(value.len());
+        let overflow = || AllocFailure::CapacityOverflow { what: "HTTP/2 field bytes", len, additional };
+        let boundary = len.checked_add(name.len()).ok_or_else(overflow)?;
+        let end = boundary.checked_add(value.len()).ok_or_else(overflow)?;
+        let name_end = crate::wire_len("HTTP/2 field name end", boundary)?;
+        let value_end = crate::wire_len("HTTP/2 field value end", end)?;
         with alloc = self.bytes.alloc() {
-            self.bytes.try_reserve(name.len() + value.len())?;
-            self.spans.try_reserve(1)?;
-            self.bytes.try_extend_from_slice(name)?;
-            let name_end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
-            self.bytes.try_extend_from_slice(value)?;
-            let value_end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
-            self.spans.try_push(Span { name_end, value_end, sensitive }).map_err(|refused| refused.why)
+            self.bytes.vec_mut().try_reserve(additional)?;
+            self.spans.vec_mut().try_reserve(1)?;
+            self.bytes.vec_mut().try_extend_from_slice(name)?;
+            self.bytes.vec_mut().try_extend_from_slice(value)?;
+            self.spans.vec_mut().try_push(Span { name_end, value_end, sensitive }).map_err(|refused| refused.why)
         }
     }
 
     /// Empties the list, keeping its buffers.
     pub fn clear(&mut self) {
-        self.bytes.clear();
-        self.spans.clear();
+        self.bytes.vec_mut().clear();
+        self.spans.vec_mut().clear();
     }
 
     /// How many fields.
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.spans.as_slice().len()
+    }
+
+    /// RFC 9113 field section size, without walking the decoded list again.
+    pub(crate) fn list_size(&self) -> u64 {
+        let bytes = self.spans.as_slice().last().map_or(0, |span| u64::from(span.value_end));
+        let count = u64::try_from(self.len()).unwrap_or(u64::MAX);
+        bytes.saturating_add(count.saturating_mul(32))
     }
 
     /// Whether it holds no field.
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.as_slice().is_empty()
     }
 
     /// The field at `i`, in the order it came.
     pub fn get(&self, i: usize) -> Option<Field<'_>> {
         let span = *self.spans.as_slice().get(i)?;
-        let start = match i {
-            0 => 0,
-            _ => self.spans.as_slice()[i - 1].value_end,
+        let start = match i.checked_sub(1) {
+            None => 0,
+            Some(previous) => self.spans.as_slice().get(previous)?.value_end,
         };
         let bytes = self.bytes.as_slice();
-        let start = usize::try_from(start).ok()?;
-        let name_end = usize::try_from(span.name_end).ok()?;
-        let value_end = usize::try_from(span.value_end).ok()?;
-        Some(Field { name: &bytes[start..name_end], value: &bytes[name_end..value_end], sensitive: span.sensitive })
+        let Ok(start) = usize::try_from(start) else { return None };
+        let Ok(name_end) = usize::try_from(span.name_end) else { return None };
+        let Ok(value_end) = usize::try_from(span.value_end) else { return None };
+        Some(Field { name: bytes.get(start..name_end)?, value: bytes.get(name_end..value_end)?, sensitive: span.sensitive })
     }
 
     /// The fields in the order they came.
@@ -149,7 +161,7 @@ pub enum HeadWhy {
     NameUpperCase,
     /// A byte no field name may hold (control, space, colon past the first byte, 0x7f and up).
     NameByte { byte: u8 },
-    /// NUL, CR or LF in a field value.
+    /// An ASCII control other than internal HTAB in a field value.
     ValueByte { byte: u8 },
     /// A field value that starts or ends with SP or HTAB.
     ValueEdgeSpace,
@@ -158,7 +170,11 @@ pub enum HeadWhy {
     ConnectionSpecific,
     /// `te` with a value other than `trailers`.
     TeNotTrailers,
-    /// A pseudo-header this context does not define (`:protocol` among them).
+    /// A repeated singleton field, including an `etag` repeated in trailers.
+    RepeatedField,
+    /// A field forbidden in trailers by RFC 9110 section 6.5.1.
+    ForbiddenTrailer,
+    /// An undefined pseudo-header or an invalid scheme or request target.
     PseudoUnknown,
     /// A pseudo-header after a regular field.
     PseudoAfterRegular,
@@ -174,12 +190,15 @@ pub enum HeadWhy {
     PathEmpty,
     /// A `:method` that is no token.
     Method,
-    /// A `:status` that is not three digits, or 101 (section 8.6: HTTP/2 has no protocol
+    /// A `:status` outside 100..=599, or 101 (section 8.6: HTTP/2 has no protocol
     /// switch).
     Status,
     /// `:authority` and `host` that differ (section 8.3.1).
     AuthorityHost,
-    /// A `content-length` that is no number, or two that differ.
+    AuthorityEncoding(core::str::Utf8Error),
+    InvalidIpv6,
+    PortOverflow { port: u64 },
+    /// An invalid, repeated or forbidden `content-length`.
     ContentLength,
     /// A HEADERS after the final response's that does not end the stream (trailers end it,
     /// section 8.1).
@@ -198,7 +217,9 @@ impl fmt::Display for HeadWhy {
             HeadWhy::ValueEdgeSpace => f.write_str("a field value with space at an end (RFC 9113 section 8.2.1)"),
             HeadWhy::ConnectionSpecific => f.write_str("a connection-specific field (RFC 9113 section 8.2.2)"),
             HeadWhy::TeNotTrailers => f.write_str("`te` other than `trailers` (RFC 9113 section 8.2.2)"),
-            HeadWhy::PseudoUnknown => f.write_str("a pseudo-header not defined here (RFC 9113 section 8.3)"),
+            HeadWhy::RepeatedField => f.write_str("a repeated singleton field"),
+            HeadWhy::ForbiddenTrailer => f.write_str("a field forbidden in trailers"),
+            HeadWhy::PseudoUnknown => f.write_str("an invalid pseudo-header or request target (RFC 9113 section 8.3)"),
             HeadWhy::PseudoAfterRegular => f.write_str("a pseudo-header after a regular field (RFC 9113 section 8.3)"),
             HeadWhy::PseudoTwice { which } => write!(f, "{which:?} twice (RFC 9113 section 8.3)"),
             HeadWhy::PseudoMissing { which } => write!(f, "no {which:?} (RFC 9113 section 8.3)"),
@@ -206,9 +227,12 @@ impl fmt::Display for HeadWhy {
             HeadWhy::ConnectWithPath => f.write_str("a CONNECT with :scheme or :path (RFC 9113 section 8.5)"),
             HeadWhy::PathEmpty => f.write_str("an empty :path (RFC 9113 section 8.3.1)"),
             HeadWhy::Method => f.write_str("a :method that is no token (RFC 9113 section 8.3.1)"),
-            HeadWhy::Status => f.write_str("a :status that is not three digits, or 101 (RFC 9113 sections 8.3.2, 8.6)"),
-            HeadWhy::AuthorityHost => f.write_str(":authority and host differ (RFC 9113 section 8.3.1)"),
-            HeadWhy::ContentLength => f.write_str("a content-length that is no number (RFC 9113 section 8.1.1)"),
+            HeadWhy::Status => f.write_str("an invalid HTTP/2 :status (RFC 9113 sections 8.3.2, 8.6)"),
+            HeadWhy::AuthorityHost => f.write_str("invalid or inconsistent :authority or host (RFC 9113 section 8.3.1)"),
+            HeadWhy::AuthorityEncoding(error) => write!(f, "invalid IPv6 literal encoding: {error}"),
+            HeadWhy::InvalidIpv6 => f.write_str("invalid IPv6 address syntax in authority"),
+            HeadWhy::PortOverflow { port } => write!(f, "authority port {port} exceeds 65535"),
+            HeadWhy::ContentLength => f.write_str("an invalid, repeated or forbidden content-length (RFC 9113 section 8.1.1)"),
             HeadWhy::TrailersNotEnd => f.write_str("trailers that do not end the stream (RFC 9113 section 8.1)"),
             HeadWhy::InformationalEnd => f.write_str("a 1xx response that ends the stream (RFC 9113 section 8.1)"),
         }
@@ -252,9 +276,35 @@ pub struct ResponseHead<'h> {
     pub fields: &'h [Field<'h>],
 }
 
+#[blaze::pure]
+fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[blaze::pure]
+fn strip_prefix_bytes(bytes: &[u8], prefix: u8) -> Option<&[u8]> {
+    let [first, rest @ ..] = bytes else { return None };
+    (*first == prefix).then_some(rest)
+}
+
+#[blaze::pure]
+fn contains_byte(bytes: &[u8], byte: u8) -> bool {
+    bytes.iter().any(|&candidate| candidate == byte)
+}
+
 /// Whether `byte` is a token character (RFC 9110 section 5.6.2).
 fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    byte.is_ascii_alphanumeric() || contains_byte(b"!#$%&'*+-.^_`|~", byte)
 }
 
 /// The checks of section 8.2.1 on a regular field's name, and section 8.2.2's refusals.
@@ -266,23 +316,35 @@ pub fn check_regular(name: &[u8], value: &[u8]) -> Result<(), HeadWhy> {
         if byte.is_ascii_uppercase() {
             return Err(HeadWhy::NameUpperCase);
         }
-        if byte <= 0x20 || byte >= 0x7f || byte == b':' {
+        if !is_tchar(byte) {
             return Err(HeadWhy::NameByte { byte });
         }
     }
     check_value(value)?;
     match name {
-        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" => {
+        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade" | b"http2-settings" => {
             Err(HeadWhy::ConnectionSpecific)
         }
-        b"te" if value != b"trailers" => Err(HeadWhy::TeNotTrailers),
-        _ => Ok(()),
+        // TE is a list (RFC 9110 section 10.1.4). Each member on each
+        // request field line must be trailers (RFC 9113 section 8.2.2).
+        b"te" => {
+            let mut members = value.split(|&b| b == b',')
+                .map(<[u8]>::trim_ascii)
+                .filter(|item| !item.is_empty())
+                .peekable();
+            if members.peek().is_none() || !members.all(|item| item.eq_ignore_ascii_case(b"trailers")) {
+                return Err(HeadWhy::TeNotTrailers);
+            }
+            Ok(())
+        }
+        _regular_name => Ok(()),
     }
 }
 
 /// The checks of section 8.2.1 on a field's value.
 pub fn check_value(value: &[u8]) -> Result<(), HeadWhy> {
-    if let Some(&byte) = value.iter().find(|&&b| b == 0 || b == b'\r' || b == b'\n') {
+    let invalid = value.iter().find(|&&b| b.is_ascii_control() && b != b'\t');
+    if let Some(&byte) = invalid {
         return Err(HeadWhy::ValueByte { byte });
     }
     let edge = |b: Option<&u8>| matches!(b, Some(b' ' | b'\t'));
@@ -292,14 +354,19 @@ pub fn check_value(value: &[u8]) -> Result<(), HeadWhy> {
     Ok(())
 }
 
-/// A three-digit status, not 101.
+#[blaze::pure]
+fn valid_status(status: u16) -> bool {
+    (100..=599).contains(&status) && status != 101
+}
+
+/// HTTP status code, excluding protocol switch.
 pub fn parse_status(value: &[u8]) -> Option<u16> {
     let [a, b, c] = *value else { return None };
     if !(a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit()) || a == b'0' {
         return None;
     }
     let status = u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
-    (status != 101).then_some(status)
+    valid_status(status).then_some(status)
 }
 
 /// A `content-length` value: decimal digits only.
@@ -314,6 +381,24 @@ fn parse_length(value: &[u8]) -> Option<u64> {
     Some(n)
 }
 
+/// Request methods that change response framing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Head,
+    Connect,
+    Other,
+}
+
+impl Method {
+    pub(crate) fn framing(method: &[u8]) -> Self {
+        match method {
+            b"HEAD" => Self::Head,
+            b"CONNECT" => Self::Connect,
+            _other_method => Self::Other,
+        }
+    }
+}
+
 /// What a received head says that the stream needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Checked {
@@ -321,51 +406,89 @@ pub struct Checked {
     pub content_length: Option<u64>,
     /// For a response, its status; for a request, 0.
     pub status: u16,
-    /// For a request: whether its method is HEAD (its response has no body).
-    pub head_method: bool,
+    /// Request framing, or `Other` for a response.
+    pub method: Method,
 }
 
-/// The regular fields' checks and the `content-length`, from field index `from` on.
-fn check_regulars(fields: &Fields<'_>, from: usize) -> Result<Option<u64>, HeadWhy> {
-    let mut length = None;
-    for field in fields.iter().skip(from) {
-        if field.name.first() == Some(&b':') {
-            return Err(HeadWhy::PseudoAfterRegular);
+#[derive(Clone, Copy)]
+enum Host<'a> {
+    Name(&'a [u8]),
+    V6(core::net::Ipv6Addr),
+}
+
+#[derive(Clone, Copy)]
+struct Authority<'a> {
+    host: Host<'a>,
+    port: Option<u16>,
+}
+
+impl Authority<'_> {
+    #[blaze::pure]
+    fn agrees(self, other: Authority<'_>, default_port: Option<u16>) -> bool {
+        if self.port.or(default_port) != other.port.or(default_port) {
+            return false;
         }
-        check_regular(field.name, field.value)?;
-        if field.name == b"content-length" {
-            let n = parse_length(field.value).ok_or(HeadWhy::ContentLength)?;
-            if length.is_some_and(|before| before != n) {
-                return Err(HeadWhy::ContentLength);
+        match (self.host, other.host) {
+            (Host::Name(a), Host::Name(b)) => eq_ignore_ascii_case_bytes(a, b),
+            (Host::V6(a), Host::V6(b)) => a == b,
+            (Host::Name(_), Host::V6(_)) | (Host::V6(_), Host::Name(_)) => false,
+        }
+    }
+}
+
+#[blaze::pure]
+fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, HeadWhy> {
+    check_value(authority)?;
+    let invalid = HeadWhy::AuthorityHost;
+    let (host, suffix) = if let Some(rest) = strip_prefix_bytes(authority, b'[') {
+        let end = rest.iter().position(|&b| b == b']').ok_or(invalid)?;
+        let literal = core::str::from_utf8(rest.get(..end).ok_or(invalid)?).map_err(HeadWhy::AuthorityEncoding)?;
+        let Ok(addr) = literal.parse::<core::net::Ipv6Addr>() else { return Err(HeadWhy::InvalidIpv6) };
+        let suffix = strip_prefix_bytes(rest.get(end..).ok_or(invalid)?, b']').ok_or(invalid)?;
+        (Host::V6(addr), suffix)
+    } else {
+        let end = authority.iter().position(|&b| b == b':').unwrap_or(authority.len());
+        let name = authority.get(..end).ok_or(invalid)?;
+        if name.is_empty() || !name.iter().all(|&b| b.is_ascii_alphanumeric() || contains_byte(b"-._~", b)) {
+            return Err(invalid);
+        }
+        (Host::Name(name), authority.get(end..).ok_or(invalid)?)
+    };
+    if suffix.is_empty() && !connect {
+        return Ok(Authority { host, port: None });
+    }
+    let port = strip_prefix_bytes(suffix, b':').ok_or(invalid)?;
+    let port = parse_length(port).ok_or(invalid)?;
+    let Ok(number) = u16::try_from(port) else { return Err(HeadWhy::PortOverflow { port }) };
+    if connect && number == 0 {
+        return Err(invalid);
+    }
+    Ok(Authority { host, port: Some(number) })
+}
+
+/// RFC 3986 path and query characters, including complete percent triplets.
+#[blaze::pure]
+fn valid_path(bytes: &[u8]) -> bool {
+    let mut iter = bytes.iter();
+    while let Some(&byte) = iter.next() {
+        if byte == b'%' {
+            if !iter.next().is_some_and(u8::is_ascii_hexdigit) || !iter.next().is_some_and(u8::is_ascii_hexdigit) {
+                return false;
             }
-            length = Some(n);
+        } else if !byte.is_ascii_alphanumeric() && !contains_byte(b"-._~!$&'()*+,;=:@/?", byte) {
+            return false;
         }
     }
-    Ok(length)
+    true
 }
 
-/// Checks a received request's head (section 8.3.1).
-pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
-    let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
-    let mut pseudo = 0;
-    for field in fields.iter() {
-        if field.name.first() != Some(&b':') {
-            break;
-        }
-        pseudo += 1;
-        check_value(field.value)?;
-        let (slot, which) = match field.name {
-            b":method" => (&mut method, Pseudo::Method),
-            b":scheme" => (&mut scheme, Pseudo::Scheme),
-            b":authority" => (&mut authority, Pseudo::Authority),
-            b":path" => (&mut path, Pseudo::Path),
-            _ => return Err(HeadWhy::PseudoUnknown),
-        };
-        if slot.replace(field.value).is_some() {
-            return Err(HeadWhy::PseudoTwice { which });
-        }
-    }
-    let method = method.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Method })?;
+#[blaze::pure]
+fn check_target<'a>(
+    method: &[u8],
+    scheme: Option<&[u8]>,
+    authority: Option<&'a [u8]>,
+    path: Option<&[u8]>,
+) -> Result<Section<'a>, HeadWhy> {
     if method.is_empty() || !method.iter().all(|&b| is_tchar(b)) {
         return Err(HeadWhy::Method);
     }
@@ -373,32 +496,162 @@ pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
         if scheme.is_some() || path.is_some() {
             return Err(HeadWhy::ConnectWithPath);
         }
-        authority.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Authority })?;
+        let authority = authority.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Authority })?;
+        let authority = check_authority(authority, true)?;
+        return Ok(Section::Request { authority: Some(authority), default_port: None });
+    }
+    let scheme = scheme.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Scheme })?;
+    check_value(scheme)?;
+    if !scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        || !scheme.iter().all(|&b| b.is_ascii_alphanumeric() || contains_byte(b"+-.", b))
+    {
+        return Err(HeadWhy::PseudoUnknown);
+    }
+    let path = path.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Path })?;
+    check_value(path)?;
+    // RFC 9113 section 8.3.1 permits other schemes, including URIs without
+    // an authority and with a rootless path (for example urn:example:thing).
+    let default_port = if eq_ignore_ascii_case_bytes(scheme, b"http") {
+        Some(80)
+    } else if eq_ignore_ascii_case_bytes(scheme, b"https") {
+        Some(443)
     } else {
-        scheme.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Scheme })?;
-        let path = path.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Path })?;
-        if path.is_empty() {
-            return Err(HeadWhy::PathEmpty);
+        None
+    };
+    let http = default_port.is_some();
+    let authority = match authority {
+        Some(value) if !http && value.is_empty() => Some(Authority { host: Host::Name(value), port: None }),
+        Some(value) => Some(check_authority(value, false)?),
+        None => None,
+    };
+    let section = Section::Request { authority, default_port };
+    if http && path.is_empty() {
+        return Err(HeadWhy::PathEmpty);
+    }
+    if path == b"*" {
+        return if method == b"OPTIONS" { Ok(section) } else { Err(HeadWhy::PseudoUnknown) };
+    }
+    if !http && authority.is_none() && matches!(path, [b'/', b'/', ..]) {
+        return Err(HeadWhy::PseudoUnknown);
+    }
+    let needs_slash = http || (authority.is_some() && !path.is_empty() && path.first() != Some(&b'?'));
+    if (needs_slash && path.first() != Some(&b'/')) || !valid_path(path) {
+        return Err(HeadWhy::PseudoUnknown);
+    }
+    Ok(section)
+}
+
+enum Section<'a> {
+    Request { authority: Option<Authority<'a>>, default_port: Option<u16> },
+    Response(u16),
+    Trailers,
+    Regular,
+}
+
+#[blaze::pure]
+fn outgoing_fault(index: Option<usize>, why: HeadWhy) -> HeadFault {
+    HeadFault { index: index.map(|i| u16::try_from(i).unwrap_or(u16::MAX)), why }
+}
+
+fn check_regulars<'a, E>(
+    fields: impl Iterator<Item = Field<'a>>,
+    section: Section<'_>,
+    report: impl Fn(Option<usize>, HeadWhy) -> E,
+) -> Result<Option<u64>, E> {
+    let mut length = None;
+    let mut host = None;
+    const SINGLETONS: [&[u8]; 8] = [
+        b"range", b"content-range", b"etag", b"location", b"content-type",
+        b"content-location", b"authorization", b"proxy-authorization",
+    ];
+    let mut seen = [false; SINGLETONS.len()];
+    for (i, field) in fields.enumerate() {
+        let fault = |why| report(Some(i), why);
+        if field.name.first() == Some(&b':') {
+            return Err(fault(match section {
+                Section::Trailers => HeadWhy::PseudoInTrailers,
+                Section::Regular => HeadWhy::PseudoUnknown,
+                Section::Request { .. } | Section::Response(_) => HeadWhy::PseudoAfterRegular,
+            }));
+        }
+        check_regular(field.name, field.value).map_err(fault)?;
+        let mut singletons = SINGLETONS.iter().zip(seen.iter_mut());
+        if let Some(present) = singletons.find_map(|(&name, flag)| (name == field.name).then_some(flag)) {
+            if matches!(section, Section::Trailers) && field.name != b"etag" {
+                return Err(fault(HeadWhy::ForbiddenTrailer));
+            }
+            if *present {
+                return Err(fault(HeadWhy::RepeatedField));
+            }
+            *present = true;
+        }
+        match field.name {
+            b"content-encoding" | b"trailer" | b"expect" | b"if-match" | b"if-none-match"
+            | b"if-modified-since" | b"if-unmodified-since" | b"if-range"
+                if matches!(section, Section::Trailers) =>
+            {
+                return Err(fault(HeadWhy::ForbiddenTrailer));
+            }
+            b"te" if matches!(section, Section::Response(_) | Section::Trailers) => {
+                return Err(fault(HeadWhy::ConnectionSpecific));
+            }
+            b"host" => {
+                if matches!(section, Section::Trailers) || host.replace(field.value).is_some() {
+                    return Err(fault(HeadWhy::AuthorityHost));
+                }
+                let parsed = check_authority(field.value, false).map_err(fault)?;
+                if let Section::Request { authority: Some(authority), default_port } = section {
+                    if !authority.agrees(parsed, default_port) {
+                        return Err(fault(HeadWhy::AuthorityHost));
+                    }
+                }
+            }
+            b"content-length" => {
+                if matches!(section, Section::Trailers | Section::Response(100..=199 | 204)) {
+                    return Err(fault(HeadWhy::ContentLength));
+                }
+                let n = parse_length(field.value).ok_or_else(|| fault(HeadWhy::ContentLength))?;
+                if length.is_some() || (matches!(section, Section::Response(205)) && n != 0) {
+                    return Err(fault(HeadWhy::ContentLength));
+                }
+                length = Some(n);
+            }
+            _other_field => {}
         }
     }
-    let content_length = check_regulars(fields, pseudo)?;
-    if let (Some(authority), Some(host)) = (authority, fields.value(b"host"))
-        && authority != host
-    {
-        return Err(HeadWhy::AuthorityHost);
+    if matches!(section, Section::Request { authority: None, default_port: Some(_) }) && host.is_none() {
+        return Err(report(None, HeadWhy::PseudoMissing { which: Pseudo::Authority }));
     }
-    Ok(Checked { content_length, status: 0, head_method: method == b"HEAD" })
+    Ok(length)
+}
+
+/// Checks a received request's head (section 8.3.1).
+pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
+    let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
+    let mut fields = fields.iter().peekable();
+    while let Some(field) = fields.next_if(|field| field.name.first() == Some(&b':')) {
+        let (slot, which) = match field.name {
+            b":method" => (&mut method, Pseudo::Method),
+            b":scheme" => (&mut scheme, Pseudo::Scheme),
+            b":authority" => (&mut authority, Pseudo::Authority),
+            b":path" => (&mut path, Pseudo::Path),
+            _unknown_pseudo => return Err(HeadWhy::PseudoUnknown),
+        };
+        if slot.replace(field.value).is_some() {
+            return Err(HeadWhy::PseudoTwice { which });
+        }
+    }
+    let method = method.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Method })?;
+    let section = check_target(method, scheme, authority, path)?;
+    let content_length = check_regulars(fields, section, |_, why| why)?;
+    Ok(Checked { content_length, status: 0, method: Method::framing(method) })
 }
 
 /// Checks a received response's head (section 8.3.2).
 pub fn check_response(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     let mut status = None;
-    let mut pseudo = 0;
-    for field in fields.iter() {
-        if field.name.first() != Some(&b':') {
-            break;
-        }
-        pseudo += 1;
+    let mut fields = fields.iter().peekable();
+    while let Some(field) = fields.next_if(|field| field.name.first() == Some(&b':')) {
         if field.name != b":status" {
             return Err(HeadWhy::PseudoUnknown);
         }
@@ -408,74 +661,37 @@ pub fn check_response(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     }
     let status = status.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Status })?;
     let status = parse_status(status).ok_or(HeadWhy::Status)?;
-    let content_length = check_regulars(fields, pseudo)?;
-    Ok(Checked { content_length, status, head_method: false })
+    let content_length = check_regulars(fields, Section::Response(status), |_, why| why)?;
+    Ok(Checked { content_length, status, method: Method::Other })
 }
 
 /// Checks received trailers (section 8.1: no pseudo-header).
 pub fn check_trailers(fields: &Fields<'_>) -> Result<(), HeadWhy> {
-    for field in fields.iter() {
-        if field.name.first() == Some(&b':') {
-            return Err(HeadWhy::PseudoInTrailers);
-        }
-        check_regular(field.name, field.value)?;
-    }
-    Ok(())
+    check_regulars(fields.iter(), Section::Trailers, |_, why| why).map(|_| ())
 }
 
-/// Checks a request head we are about to send.
-pub fn check_outgoing_request(head: &RequestHead<'_>) -> Result<(), HeadFault> {
-    let fault = |why| HeadFault { index: None, why };
-    if head.method.is_empty() || !head.method.iter().all(|&b| is_tchar(b)) {
-        return Err(fault(HeadWhy::Method));
-    }
-    if head.method == b"CONNECT" {
-        if head.scheme.is_some() || head.path.is_some() {
-            return Err(fault(HeadWhy::ConnectWithPath));
-        }
-        if head.authority.is_none() {
-            return Err(fault(HeadWhy::PseudoMissing { which: Pseudo::Authority }));
-        }
-    } else {
-        let scheme = head.scheme.ok_or(fault(HeadWhy::PseudoMissing { which: Pseudo::Scheme }))?;
-        check_value(scheme).map_err(fault)?;
-        let path = head.path.ok_or(fault(HeadWhy::PseudoMissing { which: Pseudo::Path }))?;
-        if path.is_empty() {
-            return Err(fault(HeadWhy::PathEmpty));
-        }
-        check_value(path).map_err(fault)?;
-    }
-    if let Some(authority) = head.authority {
-        check_value(authority).map_err(fault)?;
-    }
-    check_outgoing_fields(head.fields)?;
-    if let Some(authority) = head.authority
-        && let Some(host) = head.fields.iter().find(|f| f.name == b"host")
-        && host.value != authority
-    {
-        return Err(fault(HeadWhy::AuthorityHost));
-    }
-    Ok(())
+/// Checks an outgoing request and returns its declared content length.
+pub fn check_outgoing_request(head: &RequestHead<'_>) -> Result<Option<u64>, HeadFault> {
+    let section = check_target(head.method, head.scheme, head.authority, head.path)
+        .map_err(|why| HeadFault { index: None, why })?;
+    check_regulars(head.fields.iter().copied(), section, outgoing_fault)
 }
 
-/// Checks a response head we are about to send.
-pub fn check_outgoing_response(head: &ResponseHead<'_>) -> Result<(), HeadFault> {
-    if !(100..=999).contains(&head.status) || head.status == 101 {
+/// Checks an outgoing response and returns its declared content length.
+pub fn check_outgoing_response(head: &ResponseHead<'_>) -> Result<Option<u64>, HeadFault> {
+    if !valid_status(head.status) {
         return Err(HeadFault { index: None, why: HeadWhy::Status });
     }
-    check_outgoing_fields(head.fields)
+    check_regulars(head.fields.iter().copied(), Section::Response(head.status), outgoing_fault)
 }
 
-/// Checks regular fields we are about to send (also trailers).
+pub(crate) fn check_outgoing_trailers(fields: &[Field<'_>]) -> Result<(), HeadFault> {
+    check_regulars(fields.iter().copied(), Section::Trailers, outgoing_fault).map(|_| ())
+}
+
+/// Checks regular fields independently of message context.
 pub fn check_outgoing_fields(fields: &[Field<'_>]) -> Result<(), HeadFault> {
-    for (i, field) in fields.iter().enumerate() {
-        let index = Some(u16::try_from(i).unwrap_or(u16::MAX));
-        if field.name.first() == Some(&b':') {
-            return Err(HeadFault { index, why: HeadWhy::PseudoUnknown });
-        }
-        check_regular(field.name, field.value).map_err(|why| HeadFault { index, why })?;
-    }
-    Ok(())
+    check_regulars(fields.iter().copied(), Section::Regular, outgoing_fault).map(|_| ())
 }
 
 /// The three ASCII digits of `status` (100 to 999).

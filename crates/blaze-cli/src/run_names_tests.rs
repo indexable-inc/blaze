@@ -269,13 +269,12 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
 #[test]
 fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
     use blaze_manifest::lock::LockId;
-    use blaze_unit_graph::{CfgAtom, ExtraUnit, Text, Unit, UnitKind};
+    use blaze_unit_graph::{CfgAtom, ExtraUnit, Text, Unit, UnitKind, scratch};
 
     let alloc = blaze_own::testing::heap().alloc();
-    // Unit and ExtraUnit own these values in the unit graph's allocator-backed field types.
     let txt = |s: &str| Text::from_str_in(s, alloc);
     let mk_unit = |kind: UnitKind<'static>, for_host: bool, crate_name: &str, root: &str, has_test: bool| -> Unit<'static> {
-        let mut cfg = blaze_own::Vec::new_in(alloc);
+        let mut cfg = scratch(alloc);
         if has_test {
             cfg.push(CfgAtom::flag("test", alloc));
         }
@@ -289,9 +288,9 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
             edition: edition::PackageEdition::of_manifest("2024").expect("2024 edition"),
             crate_name: txt(crate_name),
             root: txt(root),
-            features: blaze_own::Vec::new_in(alloc),
+            features: scratch(alloc),
             cfg,
-            deps: blaze_own::Vec::new_in(alloc),
+            deps: scratch(alloc),
             build_script: None,
             links: None,
         }
@@ -308,7 +307,7 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
         mk_unit(UnitKind::Test { bin: Some(txt("app")) }, false, "app", "src/main.rs", true),
         // 4: IntegrationTest (tests/it.rs, test=true, test_or_bench=true)
         mk_unit(
-            UnitKind::IntegrationTest(ExtraUnit { name: txt("it"), harness: true, test: true, required_features: blaze_own::Vec::new_in(alloc) }),
+            UnitKind::IntegrationTest(ExtraUnit { name: txt("it"), harness: true, test: true, required_features: scratch(alloc) }),
             false,
             "it",
             "tests/it.rs",

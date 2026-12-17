@@ -54,7 +54,7 @@ fn lines(text: &str, line: Option<u32>) -> String {
     let mut out = String::from("<pre class=code>"); // alloc: the page, built once an open
     for (i, l) in text.lines().enumerate() {
         let n = i + 1;
-        let cited = if line == Some(n as u32) { " class=cited id=cite" } else { "" };
+        let cited = if line.is_some_and(|v| usize::try_from(v) == Ok(n)) { " class=cited id=cite" } else { "" };
         let _ = write!(out, "<div{cited}><span class=n>{n}</span>{}</div>", escape(l));
     }
     out.push_str("</pre>");
@@ -64,7 +64,10 @@ fn lines(text: &str, line: Option<u32>) -> String {
 /// A markdown file as a document: each top-level block its own element, the one `line` falls in marked.
 fn markdown(text: &str, line: Option<u32>) -> String {
     // The byte each line starts at, to find the block a line is in.
-    let at = line.and_then(|n| text.split_inclusive('\n').take(n.saturating_sub(1) as usize).map(str::len).sum::<usize>().into());
+    let at = line.map(|n| {
+        let before = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
+        text.split_inclusive('\n').take(before).map(str::len).sum::<usize>()
+    });
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut out = String::from("<article>"); // alloc: the page, built once an open
     let (mut depth, mut block, mut from) = (0usize, Vec::new(), 0usize);
@@ -75,11 +78,9 @@ fn markdown(text: &str, line: Option<u32>) -> String {
         }
         depth += usize::from(opens);
         // A raw HTML comment (a generated file's banner) is shown as nothing.
-        let ev = match ev {
-            Event::Html(h) | Event::InlineHtml(h) if h.trim_start().starts_with("<!--") => continue,
-            // A list is one block; its items are cited one by one below.
-            ev => ev,
-        };
+        if matches!(&ev, Event::Html(h) | Event::InlineHtml(h) if h.trim_start().starts_with("<!--")) {
+            continue;
+        }
         block.push((ev, range.clone()));
         depth -= usize::from(closes);
         if depth == 0 {
@@ -97,7 +98,7 @@ fn markdown(text: &str, line: Option<u32>) -> String {
             let mut inner = String::new();
             match item.flatten() {
                 Some(item) => {
-                    let mut marked = Vec::with_capacity(block.len() + 2); // alloc: one block's events
+                    let mut marked = Vec::with_capacity(block.len().min(1024)); // alloc: one block's events
                     for (e, r) in block.drain(..) {
                         let (open, close) = (matches!(e, Event::Start(Tag::Item)) && r == item, matches!(e, Event::End(TagEnd::Item)) && r == item);
                         if open {

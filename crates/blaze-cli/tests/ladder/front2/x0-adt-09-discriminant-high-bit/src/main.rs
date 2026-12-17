@@ -20,7 +20,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::size_of;
 
 #[repr(usize)]
 enum A {

@@ -1,17 +1,61 @@
 //! Compact, deterministic human- and LLM-readable AST explanation (`explain_ast`).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
-use blaze_own::{SharedAlloc, String as OwnString};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 
 use crate::ast::QueryExpr;
 use crate::range::{NumRange, RangeFilter};
 
-/// Renders a compact, deterministic, human- and LLM-readable explanation of `expr`.
-pub fn explain_ast<'a>(expr: &QueryExpr<'_>, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = write_explain_ast(expr, &mut out);
-    out
+#[derive(Debug)]
+pub enum ExplainError {
+    Allocation(AllocFailure),
+    Format(fmt::Error),
+    Limit(crate::ParseError),
+}
+
+// Diagnostics must also be safe for a directly constructed, invalid tree.
+impl fmt::Debug for QueryExpr<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.validate() {
+            Ok(()) => write_inner(self, out),
+            Err(error) => out.debug_tuple("InvalidQueryExpr").field(&error).finish(),
+        }
+    }
+}
+
+/// Renders a complete explanation, preserving any string allocation refusal.
+pub fn explain_ast<'a>(
+    expr: &QueryExpr<'_>,
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnString<SharedAlloc<'a>>, ExplainError> {
+    expr.validate().map_err(ExplainError::Limit)?;
+    render_in(alloc, |sink| write_inner(expr, sink))
+}
+
+pub(crate) fn render_in<'a>(
+    alloc: SharedAlloc<'a>,
+    write: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
+) -> Result<OwnString<SharedAlloc<'a>>, ExplainError> {
+    struct Sink<'a> {
+        text: OwnString<SharedAlloc<'a>>,
+        failure: Option<AllocFailure>,
+    }
+    impl fmt::Write for Sink<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.text.try_push_str(text).map_err(|err| {
+                self.failure = Some(err);
+                fmt::Error
+            })
+        }
+    }
+    let mut sink = Sink { text: OwnString::new_in(alloc), failure: None };
+    let result = write(&mut sink);
+    if let Some(err) = sink.failure {
+        return Err(ExplainError::Allocation(err));
+    }
+    result.map_err(ExplainError::Format)?;
+    Ok(sink.text)
 }
 
 /// Writes the compact explanation of `expr` into any [`fmt::Write`] sink without allocating.
@@ -19,12 +63,17 @@ pub fn write_explain_ast<W: fmt::Write + ?Sized>(
     expr: &QueryExpr<'_>,
     out: &mut W,
 ) -> fmt::Result {
+    expr.validate().map_err(|_| fmt::Error)?;
+    write_inner(expr, out)
+}
+
+fn write_inner<W: fmt::Write + ?Sized>(expr: &QueryExpr<'_>, out: &mut W) -> fmt::Result {
     match expr {
         QueryExpr::And(items) => {
             out.write_str("(AND")?;
             for item in items.iter() {
                 out.write_char(' ')?;
-                write_explain_ast(item, out)?;
+                write_inner(item, out)?;
             }
             out.write_char(')')
         }
@@ -32,24 +81,24 @@ pub fn write_explain_ast<W: fmt::Write + ?Sized>(
             out.write_str("(OR")?;
             for item in items.iter() {
                 out.write_char(' ')?;
-                write_explain_ast(item, out)?;
+                write_inner(item, out)?;
             }
             out.write_char(')')
         }
         QueryExpr::Not(inner) => {
             out.write_str("(NOT ")?;
-            write_explain_ast(inner, out)?;
+            write_inner(inner, out)?;
             out.write_char(')')
         }
-        QueryExpr::Term { lower, fuzzy_max_dist, boost, .. } => {
-            out.write_str(lower.as_str())?;
+        QueryExpr::Term { raw, fuzzy_max_dist, boost, .. } => {
+            out.write_str(raw.as_str())?;
             if *fuzzy_max_dist > 0 {
                 write!(out, "~{fuzzy_max_dist}")?;
             }
             write_boost(*boost, out)
         }
-        QueryExpr::Phrase { raw_lower, max_slop, boost, .. } => {
-            write_quoted(raw_lower.as_str(), out)?;
+        QueryExpr::Phrase { raw, max_slop, boost, .. } => {
+            write_quoted(raw.as_str(), out)?;
             if *max_slop > 0 {
                 write!(out, "~{max_slop}")?;
             }
@@ -73,7 +122,7 @@ pub fn write_explain_ast<W: fmt::Write + ?Sized>(
         QueryExpr::Field { field, inner } => {
             out.write_str(field.as_str())?;
             out.write_char(':')?;
-            write_explain_ast(inner, out)
+            write_inner(inner, out)
         }
         QueryExpr::Range(filter) => write_range_filter(*filter, out),
         QueryExpr::SimilarTo { path } => {

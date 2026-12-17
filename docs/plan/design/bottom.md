@@ -185,7 +185,7 @@ nothing is designed around it or traded against these. What each clause asks:
 
 | Record | K (before the work) | R (validity) | Holds | Crate, state |
 |---|---|---|---|---|
-| `FileItems` | the file's bytes, edition, outline version | none | items in order: kind, name, disambiguator, content and signature hashes, item-relative ranges of signature, body and attributes; `mod`/`use`/macro-call entries. No tree | surface; built (from blaze-file-items' `Outline`) |
+| `FileItems` | the file's bytes, edition, outline version | none | items in order: kind, name, disambiguator, content and signature hashes, item-relative ranges of signature, body and attributes; `mod`/`use`/macro-call entries. No tree | surface; built (from `blaze_zir::file_items::Outline`) |
 | `ModuleDecls` | the module's place in its file's text, the file's content, the edition | the cfg outcomes it read | names the module declares, by namespace; an item under an attribute macro is not a name until it expands | surface; built |
 | `ModuleFile` | the `mod` item | negative reads of `foo.rs` and `foo/mod.rs` | which file, relative to the crate root | surface; built |
 | `TextualEntry` | the module | the parent's entry, earlier `#[macro_use]` siblings | the `macro_rules!` scope at the `mod` line | surface; built |
@@ -340,8 +340,8 @@ Sources: the Rust Reference's expansion-time name resolution (`names.resolution.
   derives that make up most calls in real workspaces (serde's, thiserror's, clap's, the std
   ones) are builtins in blaze-expand, used only when the macro crate's content digest is one
   the builtin was written against, so the result is the macro's own; (2) every other proc
-  macro runs in the vendored Wasmtime (`vendor/wasmtime`, kept: no interpreter of our own is
-  planned until a profile shows the runner is where the time goes); (3) an expansion is a
+  macro needs a sandboxed runner (the native compiler lives in
+  `crates/blaze-cli/src/native_module_compile.rs`); (3) an expansion is a
   record keyed by its input, so a call runs once and is shared; (4) a proc macro that
   compile-time reflection replaces is an advice finding naming the reflection form
   (rule 56), an error only in blaze's own crates. A workspace's dependencies still need
@@ -535,10 +535,10 @@ The exceptions, each dated 2026-11-15:
 
 | Exception | What it is | How it ends |
 |---|---|---|
-| The trait solver (`vendor/rustc_next_trait_solver`, `rustc_type_ir` and their small dependencies: arrayvec, bitflags, derive-where, ena, indexmap, ra-ap-rustc_index, rustc-hash, smallvec, thin-vec, tracing) | a fork of the Rust project's solver | becomes ours by stripping its dependencies and marking it `ours = true`; it is NOT rewritten from a blank page |
-| Wasmtime (`vendor/wasmtime`) | the in-process runner of wasm64 proc-macro and build-script modules (rule 10) | stays vendored (Andrew, 2026-11-15 20:20: vendoring is fine for the hard ones); replaced only if a profile names it |
+| The trait solver | The reference was rustc’s next-generation solver | `crates/blaze-solve` implements the rules in Blaze |
+| Wasmtime | The proposed runner for wasm64 proc macros and build scripts | The vendored runner was removed |
 | Proc-macro modules from a bootstrap builder (2026-11-16, D52; rule 1's named interim exception — **retired in Wave 3**) | the interim `proc_macro_modules` builder compiled proc-macro crates for `wasm32-wasip1` with rustc; deleted once blaze's own native comptime self-compilation (`crates/blaze-cli/src/macros.rs`, `native_module_compile.rs`) took over | retired |
-| zstd (`vendor/zstd-sys`, C) | compression of stored records | stays vendored; first measure whether records should be compressed at all |
+| zstd | Compression of stored records | `crates/blaze-zstd` replaces the C dependency |
 | LLVM | the optimizing backend | the Rust bindings go (declared `extern "C"` from LLVM's headers); LLVM stays a C++ library until blaze's own backend is the top tier |
 | What third-party.md marks hard | TLS and signatures, zstd, the profile's file format, tree-sitter, Cargo's formats | the option third-party.md names for each |
 | `ring` for signing (2026-11-16) | blaze-remote's Ed25519 signer (builder and anchor seeds) and SigV4's SHA-256 and HMAC, linked only under its `sign` feature (and `bucket`); verification is blaze-ed25519 in every shape, and the `blaze` binary links no `ring` (remote-read.md, "Ed25519, written here") | signing stays on `ring`: code holding a secret needs constant time, and blaze writes no signer; SigV4 moves to `crates/blaze-sha256` |

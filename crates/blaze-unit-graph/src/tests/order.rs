@@ -10,14 +10,14 @@ fn tied_extern_names_encode_in_final_unit_order() {
     ];
     let options = opts(Resolver::V2);
     let encode = |world: &[super::P]| {
-        let graph = solve(world, &options).expect("resolve tied aliases");
-        let app = graph.units.iter().find(|unit| unit.name.as_str() == "app").expect("app unit");
+        let graph = crate::must_ok(solve(world, &options), "resolve tied aliases");
+        let app = crate::must_some(graph.units.iter().find(|unit| unit.name.as_str() == "app"), "app unit");
         assert_eq!(app.deps.len(), 2);
         assert_eq!(app.deps[0].name, app.deps[1].name);
         assert!(app.deps[0].unit < app.deps[1].unit);
-        record::encode(&graph, &options.target, &mac(), a()).expect("encode tied aliases")
+        crate::must_ok(record::encode(&graph, &options.target, &mac(), a()), "encode tied aliases")
     };
     let first = encode(&world);
-    world[0].deps.reverse();
+    world[0].deps.as_mut_slice().reverse();
     assert_eq!(first.as_slice(), encode(&world).as_slice());
 }

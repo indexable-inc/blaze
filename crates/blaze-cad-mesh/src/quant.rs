@@ -13,7 +13,9 @@
 //! scale's own rounding (relative `2^-24`) times the largest `q`, then the product's and the sum's
 //! roundings (each at most `2^-24` times a value below `extent + M`, together `2^-23 · (extent +
 //! M)`, written as `2^-22` to spare), and the `f64` arithmetic of the encoder. An axis of zero extent stores `q = 0`, `scale = 0`,
-//! and is exact.
+//! and is exact. For subnormal scale rounding, add 65536 times the smallest positive f32
+//! (an absolute allowance for the scale, multiply and add). If the step rounds to zero,
+//! the entire extent is below this allowance and every code on that axis is zero.
 //!
 //! NORMALS, octahedral (Q. Meyer, J. Süßmuth, G. Sußner, M. Stamminger and G. Greiner, "On
 //! floating-point normal vectors", EGSR 2010; Z. H. Cigolle et al., "A survey of efficient
@@ -32,14 +34,14 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
-use crate::geom::{Aabb, D3, P3, narrow, round_even, trunc, unit, wide};
+use crate::geom::{Aabb, D3, P3, narrow, narrow_f32, round_even, trunc, trunc_i64, unit, wide};
 use crate::ids::VertexId;
 use crate::measure::bounds;
 use crate::mesh::MeshView;
 use crate::plant::QuantPlant;
-use crate::vecs::{len32, push};
+use crate::vecs::{V, len32, push};
 
 /// The 16-bit octahedral round trip's bound on the distance between unit vectors.
 pub const OCT16_BOUND: f64 = 2.1214 / 32767.0 + 1e-6;
@@ -58,19 +60,27 @@ impl Dequantize {
     #[inline]
     pub fn apply(&self, q: [u16; 3]) -> P3 {
         let mut p = [0.0f32; 3];
-        for a in 0..3 {
-            p[a] = self.offset[a] + f32::from(q[a]) * self.scale[a];
+        for ((out, code), (offset, scale)) in p.iter_mut().zip(q).zip(self.offset.into_iter().zip(self.scale)) {
+            *out = offset + f32::from(code) * scale;
         }
         p
     }
 }
 
 #[derive(Debug)]
-pub struct QuantizedPositions<'a> {
-    pub values: Vec<[u16; 3], Alloc<'a>>,
+#[blaze::linear]
+pub struct QuantizedPositions {
+    pub values: Vec<[u16; 3]>,
     pub dequantize: Dequantize,
     /// The round trip's bound per axis (module documentation).
     pub bound: D3,
+}
+
+impl DropWith<Alloc<'_>> for QuantizedPositions {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.values.drop_with(alloc);
+    }
 }
 
 /// The box the 16-bit grid spans.
@@ -93,6 +103,10 @@ pub struct QuantOpts<'a> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum QuantError {
     NonFinite { vertex: VertexId, at: P3 },
+    /// Invalid shared bounds even when there are no positions to check.
+    InvalidBox { within: Aabb },
+    /// The f32 decode would overflow on the grid.
+    DecodeOverflow { axis: usize },
     /// A position outside the box handed in as [`Within::Box`], or a box that is empty or not
     /// finite.
     OutsideBox { vertex: VertexId, at: P3, within: Aabb },
@@ -101,7 +115,7 @@ pub enum QuantError {
     Alloc(AllocFailure),
 }
 
-pub fn quantize_positions<'a>(view: &MeshView<'_>, opts: QuantOpts<'a>) -> Result<QuantizedPositions<'a>, QuantError> {
+pub fn quantize_positions<'a>(view: &MeshView<'_>, opts: QuantOpts<'a>) -> Result<QuantizedPositions, QuantError> {
     quantize_positions_planted(view, opts, NoPlant)
 }
 
@@ -110,7 +124,7 @@ pub fn quantize_positions_planted<'a>(
     view: &MeshView<'_>,
     opts: QuantOpts<'a>,
     plant: impl Planted<QuantPlant>,
-) -> Result<QuantizedPositions<'a>, QuantError> {
+) -> Result<QuantizedPositions, QuantError> {
     for (v, p) in view.positions().iter().enumerate() {
         if !p.iter().all(|x| x.is_finite()) {
             return Err(QuantError::NonFinite { vertex: VertexId(len32(v)), at: *p });
@@ -119,9 +133,12 @@ pub fn quantize_positions_planted<'a>(
     let b = match opts.within {
         Within::OwnBounds => bounds(view),
         Within::Box(given) => {
-            let finite = given.min.iter().chain(given.max.iter()).all(|x| x.is_finite());
+            let valid = given.min.iter().zip(given.max).all(|(&lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi);
+            if !valid && view.positions().is_empty() {
+                return Err(QuantError::InvalidBox { within: given });
+            }
             for (v, &p) in view.positions().iter().enumerate() {
-                if !finite || given.is_empty() || !given.contains(p) {
+                if !valid || !given.contains(p) {
                     return Err(QuantError::OutsideBox { vertex: VertexId(len32(v)), at: p, within: given });
                 }
             }
@@ -132,30 +149,42 @@ pub fn quantize_positions_planted<'a>(
     let (min, max) = if b.is_empty() { ([0.0; 3], [0.0; 3]) } else { (wide(b.min), wide(b.max)) };
     let mut scale = [0.0f32; 3];
     let mut bound = [0.0f64; 3];
-    for a in 0..3 {
-        if extent[a] > 0.0 {
-            let step = extent[a] / 65535.0;
-            scale[a] = step as f32;
-            let m = min[a].abs().max(max[a].abs());
+    let axes = min.into_iter().zip(max).zip(extent).zip(b.min);
+    for (a, ((((lo, hi), span), offset), (factor, error))) in axes.zip(scale.iter_mut().zip(&mut bound)).enumerate() {
+        if span > 0.0 {
+            let step = span / 65535.0;
+            *factor = narrow_f32(step);
+            // The decoder is monotone on each axis, so the last code bounds every result.
+            if !(offset + 65535.0 * *factor).is_finite() {
+                return Err(QuantError::DecodeOverflow { axis: a });
+            }
+            let m = lo.abs().max(hi.abs());
             let ulp24 = 1.0 / 16_777_216.0;
-            bound[a] = step * 0.5 + 65535.0 * ulp24 * step + 4.0 * ulp24 * (extent[a] + m) + (extent[a] + m) / 1_099_511_627_776.0;
+            *error = step * 0.5 + 65535.0 * ulp24 * step + 4.0 * ulp24 * (span + m) + (span + m) / 1_099_511_627_776.0;
+            *error += 65536.0 * f64::from(f32::from_bits(1));
         }
     }
     let toward_zero = plant.has(QuantPlant::TowardZero);
-    let mut values = Vec::try_with_capacity_in(view.positions().len(), opts.alloc)?;
+    let mut values = V::try_with_capacity_in(view.positions().len(), opts.alloc)?;
     for p in view.positions() {
         let mut q = [0u16; 3];
-        for a in 0..3 {
-            if extent[a] > 0.0 {
-                let t = (f64::from(p[a]) - min[a]) / extent[a] * 65535.0;
+        let axes = p.iter().zip(min).zip(extent).zip(scale);
+        for (axis, ((((&x, lo), span), factor), code)) in axes.zip(&mut q).enumerate() {
+            // glTF replaces zero scales by one to keep its node invertible.
+            // Only zero codes preserve the decoded position under that substitution.
+            if factor > 0.0 {
+                let t = (f64::from(x) - lo) / span * 65535.0;
                 let r = if toward_zero { trunc(t) } else { round_even(t) };
                 // Clamped to the range first, so the conversion is exact.
-                q[a] = r.clamp(0.0, 65535.0) as u16;
+                let Ok(rounded) = u16::try_from(trunc_i64(r.clamp(0.0, 65535.0))) else {
+                    return Err(QuantError::DecodeOverflow { axis });
+                };
+                *code = rounded;
             }
         }
         push(&mut values, q)?;
     }
-    Ok(QuantizedPositions { values, dequantize: Dequantize { offset: if b.is_empty() { [0.0; 3] } else { b.min }, scale }, bound })
+    Ok(QuantizedPositions { values: values.into_vec(), dequantize: Dequantize { offset: if b.is_empty() { [0.0; 3] } else { b.min }, scale }, bound })
 }
 
 /// How many bits each octahedral component has.
@@ -166,9 +195,20 @@ pub enum OctBits {
 }
 
 #[derive(Debug)]
-pub enum OctNormals<'a> {
-    Eight(Vec<[i8; 2], Alloc<'a>>),
-    Sixteen(Vec<[i16; 2], Alloc<'a>>),
+#[blaze::linear]
+pub enum OctNormals {
+    Eight(Vec<[i8; 2]>),
+    Sixteen(Vec<[i16; 2]>),
+}
+
+impl DropWith<Alloc<'_>> for OctNormals {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::Eight(values) => values.drop_with(alloc),
+            Self::Sixteen(values) => values.drop_with(alloc),
+        }
+    }
 }
 
 #[blaze::args]
@@ -180,9 +220,10 @@ pub struct QuantNormalsOpts<'a> {
 
 /// The square point of a unit vector (module documentation).
 fn oct_square(n: D3) -> [f64; 2] {
-    let l1 = n[0].abs() + n[1].abs() + n[2].abs();
-    let (x, y) = (n[0] / l1, n[1] / l1);
-    if n[2] >= 0.0 {
+    let [x, y, z] = n;
+    let l1 = x.abs() + y.abs() + z.abs();
+    let (x, y) = (x / l1, y / l1);
+    if z >= 0.0 {
         [x, y]
     } else {
         [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y)]
@@ -191,14 +232,11 @@ fn oct_square(n: D3) -> [f64; 2] {
 
 /// The unit vector of a square point.
 fn oct_sphere(p: [f64; 2]) -> P3 {
-    let (x, y) = (p[0], p[1]);
+    let [x, y] = p;
     let z = 1.0 - x.abs() - y.abs();
     let u = if z >= 0.0 { [x, y, z] } else { [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y), z] };
     // `|u|₁ = 1`, so `|u|` is at least `1/sqrt(3)` and the unit vector exists.
-    match unit(u) {
-        Some(n) => narrow(n),
-        None => [0.0, 0.0, 1.0],
-    }
+    narrow(crate::geom::scale(u, 1.0 / crate::geom::length(u)))
 }
 
 /// `+1` for zero and above, `-1` below (the fold's sign: zero goes up).
@@ -214,43 +252,45 @@ fn snorm(x: f64, m: f64) -> f64 {
 pub fn encode_oct16(n: P3) -> Option<[i16; 2]> {
     let p = oct_square(unit(wide(n))?);
     // Each `snorm` is an integer in `-32767..=32767`.
-    Some([snorm(p[0], 32767.0) as i16, snorm(p[1], 32767.0) as i16])
+    let [Ok(x), Ok(y)] = p.map(|v| i16::try_from(trunc_i64(snorm(v, 32767.0)))) else { return None };
+    Some([x, y])
 }
 
 pub fn decode_oct16(q: [i16; 2]) -> P3 {
-    oct_sphere([(f64::from(q[0]) / 32767.0).max(-1.0), (f64::from(q[1]) / 32767.0).max(-1.0)])
+    oct_sphere(q.map(|v| (f64::from(v) / 32767.0).max(-1.0)))
 }
 
 /// `n`'s 8-bit octahedral code, or `None` for a vector of no direction.
 pub fn encode_oct8(n: P3) -> Option<[i8; 2]> {
     let p = oct_square(unit(wide(n))?);
     // Each `snorm` is an integer in `-127..=127`.
-    Some([snorm(p[0], 127.0) as i8, snorm(p[1], 127.0) as i8])
+    let [Ok(x), Ok(y)] = p.map(|v| i8::try_from(trunc_i64(snorm(v, 127.0)))) else { return None };
+    Some([x, y])
 }
 
 pub fn decode_oct8(q: [i8; 2]) -> P3 {
-    oct_sphere([(f64::from(q[0]) / 127.0).max(-1.0), (f64::from(q[1]) / 127.0).max(-1.0)])
+    oct_sphere(q.map(|v| (f64::from(v) / 127.0).max(-1.0)))
 }
 
 /// Every vertex normal, octahedral.
-pub fn quantize_normals<'a>(view: &MeshView<'_>, opts: QuantNormalsOpts<'a>) -> Result<OctNormals<'a>, QuantError> {
+pub fn quantize_normals<'a>(view: &MeshView<'_>, opts: QuantNormalsOpts<'a>) -> Result<OctNormals, QuantError> {
     let normals = view.normals();
     match opts.bits {
         OctBits::Sixteen => {
-            let mut out = Vec::try_with_capacity_in(normals.len(), opts.alloc)?;
+            let mut out = V::try_with_capacity_in(normals.len(), opts.alloc)?;
             for (v, &n) in normals.iter().enumerate() {
                 let q = encode_oct16(n).ok_or(QuantError::ZeroNormal { vertex: VertexId(len32(v)) })?;
                 push(&mut out, q)?;
             }
-            Ok(OctNormals::Sixteen(out))
+            Ok(OctNormals::Sixteen(out.into_vec()))
         }
         OctBits::Eight => {
-            let mut out = Vec::try_with_capacity_in(normals.len(), opts.alloc)?;
+            let mut out = V::try_with_capacity_in(normals.len(), opts.alloc)?;
             for (v, &n) in normals.iter().enumerate() {
                 let q = encode_oct8(n).ok_or(QuantError::ZeroNormal { vertex: VertexId(len32(v)) })?;
                 push(&mut out, q)?;
             }
-            Ok(OctNormals::Eight(out))
+            Ok(OctNormals::Eight(out.into_vec()))
         }
     }
 }

@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::guard_bytes;
+use common::{guard, guard_bytes};
 use blaze_export::native_so::write;
 use blaze_native::Platform;
 use blaze_native::descriptor::{self, Descriptor, DescriptorError, MAGIC};
@@ -36,59 +36,60 @@ fn put32(bytes: &mut [u8], at: u64, value: u32) {
 /// One `ret` at 0x10000; Data at 0x20000: the BNL2 descriptor (two words, no inits, no pointer
 /// rows), the names table right after it (rows {16, 2} and {18, 3} from `name_at` 0x20030, then
 /// "abcde"); the two word cells at 0x20048. No Got, so Data starts the page after the text.
-fn image(descriptor: &Descriptor) -> Image<'static> {
-    let a = alloc();
-    let mut regions = blaze_own::Vec::new_in(a);
-    let rows: [(Region, u64, u64, u8); 12] = [
-        (Region::Text, 0x1_0000, 4, 2),
-        (Region::Const, 0x1_0004, 0, 0),
-        (Region::EhFrame, 0x1_0004, 0, 3),
-        (Region::UnwindInfo, 0x1_0004, 0, 2),
-        (Region::Got, 0x2_0000, 0, 3),
-        (Region::Data, 0x2_0000, 0x48, 3),
-        (Region::Words, 0x2_0048, 0x10, 3),
-        (Region::Inits, 0x2_0058, 0, 3),
-        (Region::ThreadVars, 0x2_0058, 0, 3),
-        (Region::ThreadData, 0x2_0058, 0, 3),
-        (Region::ThreadZero, 0x2_0058, 0, 3),
-        (Region::Zero, 0x2_0058, 0, 3),
-    ];
-    for (region, at, len, align_log2) in rows {
-        regions.push(Placed { region, at, len, align_log2 });
-    }
-    let mut bytes = blaze_own::Vec::new_in(a);
-    bytes.resize((0x2_0058 - START) as usize, 0);
-    put32(&mut bytes, 0x1_0000, RET);
-    let d = (DATA - START) as usize;
-    bytes[d..d + 48].copy_from_slice(&descriptor.to_bytes());
-    put32(&mut bytes, 0x2_0030, 16);
-    put32(&mut bytes, 0x2_0034, 2);
-    put32(&mut bytes, 0x2_0038, 18);
-    put32(&mut bytes, 0x2_003C, 3);
-    let n = (0x2_0040 - START) as usize;
-    bytes[n..n + 5].copy_from_slice(b"abcde");
-    let mut exports = blaze_own::Vec::new_in(a);
-    exports.push((b"__blaze_native_v1".as_slice(), DATA));
-    let mut words = blaze_own::Vec::new_in(a);
-    words.push(b"ab".as_slice());
-    words.push(b"cde".as_slice());
-    Image {
-        platform: Platform::LinuxArm64,
-        regions,
-        bytes,
-        file_start: START,
-        end: 0x2_0058,
-        fixups: blaze_own::Vec::new_in(a),
-        tls: blaze_own::Vec::new_in(a),
-        imports: blaze_own::Vec::new_in(a),
-        exports,
-        words,
-        inits: 0,
-        descriptor_at: DATA,
-        libraries: blaze_own::Vec::new_in(a),
-        unwind: blaze_own::Vec::new_in(a),
-        frames: blaze_own::Vec::new_in(a),
-        eh_pointers: blaze_own::Vec::new_in(a),
+fn image(descriptor: &Descriptor) -> common::TestGuard<Image<'static>> {
+    with alloc = alloc() {
+        let mut regions = cap::Vec::new();
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, 0x1_0000, 4, 2),
+            (Region::Const, 0x1_0004, 0, 0),
+            (Region::EhFrame, 0x1_0004, 0, 3),
+            (Region::UnwindInfo, 0x1_0004, 0, 2),
+            (Region::Got, 0x2_0000, 0, 3),
+            (Region::Data, 0x2_0000, 0x48, 3),
+            (Region::Words, 0x2_0048, 0x10, 3),
+            (Region::Inits, 0x2_0058, 0, 3),
+            (Region::ThreadVars, 0x2_0058, 0, 3),
+            (Region::ThreadData, 0x2_0058, 0, 3),
+            (Region::ThreadZero, 0x2_0058, 0, 3),
+            (Region::Zero, 0x2_0058, 0, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
+        }
+        let mut bytes = cap::Vec::new();
+        bytes.resize((0x2_0058 - START) as usize, 0);
+        put32(&mut bytes, 0x1_0000, RET);
+        let d = (DATA - START) as usize;
+        bytes[d..d + 48].copy_from_slice(&descriptor.to_bytes());
+        put32(&mut bytes, 0x2_0030, 16);
+        put32(&mut bytes, 0x2_0034, 2);
+        put32(&mut bytes, 0x2_0038, 18);
+        put32(&mut bytes, 0x2_003C, 3);
+        let n = (0x2_0040 - START) as usize;
+        bytes[n..n + 5].copy_from_slice(b"abcde");
+        let mut exports = cap::Vec::new();
+        exports.push((b"__blaze_native_v1".as_slice(), DATA));
+        let mut words = cap::Vec::new();
+        words.push(b"ab".as_slice());
+        words.push(b"cde".as_slice());
+        guard(Image {
+            platform: Platform::LinuxArm64,
+            regions,
+            bytes,
+            file_start: START,
+            end: 0x2_0058,
+            fixups: cap::Vec::new(),
+            tls: cap::Vec::new(),
+            imports: cap::Vec::new(),
+            exports,
+            words,
+            inits: 0,
+            descriptor_at: DATA,
+            libraries: cap::Vec::new(),
+            unwind: cap::Vec::new(),
+            frames: cap::Vec::new(),
+            eh_pointers: cap::Vec::new(),
+        })
     }
 }
 

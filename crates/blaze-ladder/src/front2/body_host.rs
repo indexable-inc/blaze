@@ -25,21 +25,22 @@
 //!   path; each answer is recorded by the expander in the call's read list (`ReadKind::File`,
 //!   `ReadKind::ModulePath`), which joins the body's (`ByName::reads`). A plain `line!()`,
 //!   `column!()` or `file!()` never asks: it is a hole the expansion keeps, filled where the
-//!   item's place is known (rule 71). `line!()`/`column!()` in eager input are refused by name
-//!   ([`HostAsk::Place`]): `ExpandCx::place` is not told which call asks, so no item-relative
-//!   position can be answered (the change wanted is in the lane's report).
+//!   item's place is known (rule 71). Eager positions use the written call or the
+//!   included file's original token offsets, before ZIR inserts spaces.
 //!
 //! Every answer is a function of the crate, the body's file and the question: no machine path,
 //! no ambient environment (rule 75).
 
-use core::cell::LazyCell;
+use core::cell::{Cell, OnceCell};
 
+pub use blaze_consteval::code_id::{CrateInputs, HashedEnvironment};
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
-use blaze_id::ItemKey as LibKey;
+use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 use blaze_scope::resolve::{At, SourceTexts};
+use blaze_zir::body::{BodyCall, BodyOut, CallInput, Expand, Expansion};
 
 use super::heads::CrateCfg;
 use super::source::{FilePaths, NamesSource};
@@ -61,6 +62,9 @@ pub trait BodySources {
     /// The variable `name` of the crate's environment: `Ok(None)` when it is unset; refused
     /// when the source has no environment for the crate or cargo sets it to a value not known.
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError>;
+    /// Cover even environment names supplied by a deferred macro expansion.
+    /// A point lookup alone cannot certify the complete environment.
+    fn code_environment(&self, krate: usize, inputs: &mut CrateInputs) -> Option<HashedEnvironment>;
     /// The crate's package folder with its trailing `/` (`/package/N/`): an include's bound.
     fn folder(&self, krate: usize) -> Option<&str>;
     /// The root the crate sees (D96: `/package`, `/workspace/<dir>`): an absolute include path
@@ -113,6 +117,11 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
         env.get(name).map_err(|_| refused(HostAsk::Env))
     }
 
+    fn code_environment(&self, krate: usize, inputs: &mut CrateInputs) -> Option<HashedEnvironment> {
+        let env = self.0.crate_env(krate)?;
+        Some(inputs.environment_inventory(env.vars(), env.unknown()))
+    }
+
     fn folder(&self, krate: usize) -> Option<&str> {
         self.0.crate_env(krate).map(|env| env.read_folder())
     }
@@ -147,9 +156,35 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
     }
 }
 
+/// #4006 keeps an include's expansion for hygiene and a separate physical
+/// location for its source. Check only the held slice, as RecordHost does.
+pub(super) fn included_body<'n, S: NamesSource<'n>>(names: S, krate: usize, item: LibKey) -> Option<blaze_scope::task::Loc> {
+    let solved = names.solved()?.crates().get(krate)?;
+    let index = solved.bodies.binary_search_by_key(&item, |body| body.src.key).ok()?;
+    let src = solved.bodies.get(index)?.src;
+    src.included_dir?;
+    let file = solved.files.get(blaze_own::blaze_int::idx(src.loc.file))?;
+    let start = blaze_own::blaze_int::idx(src.loc.offset);
+    let end = start.checked_add(src.text.len())?;
+    (file.path == src.written && file.text.get(start..end) == Some(src.text)).then_some(src.loc)
+}
+
+/// Signatures, bodies and expanded types share the enclosing item's syntax.
+pub(super) fn item_extensions<'n, S: NamesSource<'n>>(names: S, krate: usize, item: LibKey) -> parser::Extensions {
+    let extensions = names.blaze_extensions(krate);
+    if body_file(names, krate, item).is_some_and(|f| parser::is_bl_file(f.package.as_str())) {
+        extensions.with(parser::Extensions::ALL_BLAZE)
+    } else {
+        extensions
+    }
+}
+
 /// The file the body of `item` is written in (the outermost call's file for a body a macro
 /// wrote): where its includes are placed from (here, and super::body_left's D111 filing).
 pub(super) fn body_file<'h, S: NamesSource<'h>>(names: S, krate: usize, item: LibKey) -> Option<FilePaths<'h>> {
+    if let Some(loc) = included_body(names, krate, item) {
+        return names.file_paths(krate, loc.file);
+    }
     let place = match names.place_of(item) {
         Some(place) => place,
         // A MEMBER (body.rs `body_at` places a method's body at its member row) is no item
@@ -175,6 +210,11 @@ pub(super) fn body_file<'h, S: NamesSource<'h>>(names: S, krate: usize, item: Li
     // expansion's origins (`NamesSource::call_text`), which solved names and records both
     // serve. An expansion's call is no item row, so its `place_of` answers nothing over records.
     for _ in 0..super::expansion_origin::MOST_LEVELS {
+        // A macro invoked inside an included file inherits that file. Its
+        // origin column can still point through the include to another file.
+        if let Some(src) = names.solved().and_then(|s| s.crates().get(krate)).and_then(|c| c.tables.calls.get(&call)) {
+            return names.file_paths(krate, src.loc.file);
+        }
         match names.call_text(krate, call)? {
             At::File(file) => return names.file_paths(krate, file),
             At::Expansion(parent) => call = parent,
@@ -233,6 +273,10 @@ impl<'h> Placed<'h> {
     /// `line!`). `None`: no place in crate `krate` (an item of another crate, a call whose
     /// origins are not kept): `line!()` refused by name.
     fn of<S: NamesSource<'h>>(names: S, krate: usize, at: BodyAt<'h>, alloc: Alloc<'_>) -> Option<Placed<'h>> {
+        if let Some(loc) = included_body(names, krate, at.lib) {
+            let text = names.file_text(krate, loc.file)?;
+            return Some(Placed { text, start: loc.offset.checked_add(at.off)?, sub: at.sub, fixed: at.fixed, edits: at.edits });
+        }
         let (in_crate, text, start, by_call) = crate::front2::program::lazy::body_place(names, at.lib, alloc).ok()?;
         if in_crate != krate {
             return None;
@@ -244,20 +288,148 @@ impl<'h> Placed<'h> {
     }
 }
 
+/// Script paths are already stable names. Package files have a separate
+/// display name, which can be unavailable without a crate environment.
+#[derive(Clone, Copy)]
+enum IncludeOrigin<'a> {
+    Script,
+    Package(Option<&'a str>),
+}
+
+/// The physical source of a token expansion. Ordinary macro descendants
+/// inherit the invoking site, siblings select their own expansion parent.
+#[derive(Clone, Copy)]
+struct IncludedSite<'a> {
+    path: &'a str,
+    origin: IncludeOrigin<'a>,
+    text: &'a str,
+    byte: Option<u32>,
+}
+
+pub(super) struct IncludeFiles<'a> {
+    bump: blaze_own::Bump<'a>,
+    current: Cell<Option<IncludedSite<'a>>>,
+    supplied: Cell<Option<IncludedSite<'a>>>,
+}
+
+impl<'a> IncludeFiles<'a> {
+    pub(super) fn new(bump: blaze_own::Bump<'a>) -> Self {
+        Self { bump, current: Cell::new(None), supplied: Cell::new(None) }
+    }
+
+    pub(super) fn track<'s, E: Expand>(&'s self, inner: &'s mut E, sites: &'s mut blaze_hash::cap::Map<u32, (&'a str, u32)>) -> impl Expand + 's {
+        Tracking { files: self, inner, sites, origins: blaze_scope::GuardedVec::new_in(self.bump.alloc()) }
+    }
+}
+
+struct Tracking<'s, 'a, E> {
+    files: &'s IncludeFiles<'a>,
+    inner: &'s mut E,
+    sites: &'s mut blaze_hash::cap::Map<u32, (&'a str, u32)>,
+    // Only expansions inside an include have rows. A direct include maps
+    // ZIR's space-separated words back to the original lexer positions.
+    origins: blaze_scope::GuardedVec<'a, (u32, IncludedSite<'a>, &'a [(u32, u32)])>,
+}
+
+impl<E: Expand> Expand for Tracking<'_, '_, E> {
+    fn begin_body(&mut self) {
+        self.inner.begin_body();
+        self.sites.clear();
+        self.origins = blaze_scope::GuardedVec::new_in(self.files.bump.alloc());
+        self.files.current.set(None);
+        self.files.supplied.set(None);
+    }
+
+    fn expand_body<'out>(&mut self, call: BodyCall<'_>, cfg: &mut dyn blaze_zir::body::Cfg, out: &mut BodyOut<'out>) -> Expansion using alloc: Alloc<'out> {
+        let parent = match call.input {
+            CallInput::Text(_) => None,
+            CallInput::Expanded { expansion, .. } => self.origins.binary_search_by_key(&expansion, |row| row.0).ok()
+                .and_then(|i| self.origins.as_slice().get(i)).map(|&(_, mut site, words)| {
+                    if !words.is_empty() {
+                        site.byte = call.expansions.holding(call.range.start).and_then(|(_, offset)| {
+                            words.binary_search_by_key(&offset, |w| w.0).ok().and_then(|j| words.get(j)).map(|w| w.1)
+                        });
+                    }
+                    site
+                }),
+        };
+        if let Some(site) = parent {
+            with alloc = self.files.bump.alloc() {
+                self.sites.insert(call.range.start, (site.path, site.byte.unwrap_or(0)));
+            }
+        }
+        self.files.current.set(parent);
+        let result = self.inner.expand_body(call, cfg, out);
+        self.files.current.set(None);
+        let supplied = self.files.supplied.take();
+        if matches!(result, Expansion::Expanded) {
+            let index = call.expansions.len();
+            if let Some(site) = supplied {
+                use blaze_expand::origin_column::{InputShape, input_places};
+                let bump = self.files.bump;
+                let mut words = blaze_scope::GuardedVec::new_in(alloc);
+                if let Ok(places) = input_places(site.text, InputShape::Whole, call.edition, alloc) {
+                    let mut spaces = 0u32;
+                    for word in out.words.words.iter() {
+                        spaces += u32::from(word.space_before);
+                        if let Some(&(byte, _)) = places.get(blaze_own::blaze_int::idx(word.token)) {
+                            if let Some(offset) = word.text.0.checked_add(spaces) {
+                                words.push((offset, byte));
+                            }
+                        }
+                    }
+                }
+                self.origins.push((index, site, bump.alloc_slice_copy(&words)));
+            } else if let Some(site) = parent {
+                self.origins.push((index, site, &[]));
+            }
+        }
+        result
+    }
+}
+
+/// Cache a successful lookup or a refusal. Refuse recursive access while
+/// the outer call owns the initializer.
+struct Lookup<T, F> {
+    init: Cell<Option<F>>,
+    answer: OnceCell<Option<T>>,
+}
+
+impl<T: Copy, F: FnOnce() -> Option<T>> Lookup<T, F> {
+    fn new(init: F) -> Self {
+        Self { init: Cell::new(Some(init)), answer: OnceCell::new() }
+    }
+
+    fn get(&self) -> Option<T> {
+        if let Some(answer) = self.answer.get() {
+            return *answer;
+        }
+        let init = self.init.take()?;
+        *self.answer.get_or_init(init)
+    }
+}
+
 /// The expansion host of one body: see the module's doc.
-pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Placed<'h>>> {
+pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Placed<'h>>, L = fn(CrateItemKey) -> bool> {
+    includes: Option<&'h IncludeFiles<'h>>,
     sources: Option<&'h dyn BodySources>,
     krate: usize,
     /// Only includes and file-place queries depend on the items record's file row.
-    file: LazyCell<Option<FilePaths<'h>>, F>,
+    file: Lookup<FilePaths<'h>, F>,
     /// [`Placed`], read at the first `line!()`/`column!()` a call asks.
-    placed: LazyCell<Option<Placed<'h>>, G>,
+    placed: Lookup<Placed<'h>, G>,
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
-    shown_file: core::cell::OnceCell<Option<Covariant<'h, String>>>,
+    shown_file: OnceCell<Option<Covariant<'h, String>>>,
     module_path: Option<&'h str>,
-    atoms: &'h [(&'h str, Option<&'h str>)],
-    cfg_version: bool,
+    blaze_edition: Option<edition::BlazeEdition>,
+    library_macros: L,
+    cfg: CrateCfg<'h>,
     alloc: Alloc<'h>,
+}
+
+pub(super) fn library_macros<'n>(names: impl NamesSource<'n>, key: CrateItemKey) -> bool {
+    // crate_of indexes by prefix. Confirm the full key before trusting the slot.
+    names.crate_of(LibKey(key.0)).is_some_and(|i| names.crate_key(i) == Some(key) && names.library_macros(i))
 }
 
 impl<'h> BodyHost<'h> {
@@ -265,16 +437,18 @@ impl<'h> BodyHost<'h> {
     /// the crate at `krate`; `sources` is the run's ([`super::heads::Store::sources`]): `None`
     /// refuses every env read, include and proc macro by name.
     pub fn of<S: NamesSource<'h>>(names: S, sources: Option<&'h dyn BodySources>, krate: usize, item: LibKey, module: LibKey, alloc: Alloc<'h>) -> impl ExpandCx {
-        Self::of_body(names, sources, krate, item, Some(BodyAt { lib: item, off: 0, sub: 0, fixed: false, edits: &[] }), module, alloc)
+        Self::of_body(names, sources, krate, item, Some(BodyAt { lib: item, off: 0, sub: 0, fixed: false, edits: &[] }), module, None, alloc)
     }
 
     /// [`Self::of`] for a body the lowering placed ([`BodyAt`]: a local item's is its
     /// enclosing item's): `file!()` and the includes are `at.lib`'s file, `line!()`/`column!()`
     /// count from its place. `None`: a text with no place in a file (an anonymous constant's
     /// rendering): `file!()` is `item`'s, `line!()` refused by name.
-    pub(super) fn of_body<S: NamesSource<'h>>(names: S, sources: Option<&'h dyn BodySources>, krate: usize, item: LibKey, at: Option<BodyAt<'h>>, module: LibKey, alloc: Alloc<'h>) -> impl ExpandCx {
+    pub(super) fn of_body<'n: 'h, S: NamesSource<'n>>(names: S, sources: Option<&'h dyn BodySources>, krate: usize, item: LibKey, at: Option<BodyAt<'n>>, module: LibKey, includes: Option<&'h IncludeFiles<'h>>, alloc: Alloc<'h>) -> impl ExpandCx {
         let file_of = at.map_or(item, |at| at.lib);
-        Self::from_file_lookup(names, sources, krate, module, alloc, move || body_file(names, krate, file_of), move || at.and_then(|at| Placed::of(names, krate, at, alloc)))
+        let mut host = Self::from_file_lookup(names, sources, krate, module, alloc, move || body_file(names, krate, file_of), move || at.and_then(|at| Placed::of(names, krate, at, alloc)));
+        host.includes = includes;
+        host
     }
 
     /// The host of a body whose item was written by a macro. The body stage supplies the
@@ -287,23 +461,28 @@ impl<'h> BodyHost<'h> {
             krate,
             module,
             alloc,
-            move || body_file(names, krate, item).or_else(|| names.place_of(item).and_then(|place| matches!(place.at, At::Expansion(_)).then_some(file))),
+            move || match names.place_of(item) {
+                Some(place) if place.krate == krate && matches!(place.at, At::Expansion(_)) => Some(file),
+                Some(_) | None => body_file(names, krate, item),
+            },
             move || Placed::of(names, krate, BodyAt { lib: item, off: 0, sub: 0, fixed: false, edits: &[] }, alloc),
         )
     }
 
-    fn from_file_lookup<S: NamesSource<'h>, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>>(
+    fn from_file_lookup<'n: 'h, S: NamesSource<'n>, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>>(
         names: S, sources: Option<&'h dyn BodySources>, krate: usize, module: LibKey, alloc: Alloc<'h>, file: F, placed: G,
-    ) -> BodyHost<'h, F, G> {
+    ) -> BodyHost<'h, F, G, impl Fn(CrateItemKey) -> bool> {
         BodyHost {
+            includes: None,
             sources,
             krate,
-            file: LazyCell::new(file),
-            placed: LazyCell::new(placed),
-            shown_file: core::cell::OnceCell::new(),
+            file: Lookup::new(file),
+            placed: Lookup::new(placed),
+            shown_file: OnceCell::new(),
             module_path: names.module_path(module),
-            atoms: names.cfg_atoms(krate).unwrap_or(&[]),
-            cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false),
+            blaze_edition: names.blaze_edition(krate),
+            library_macros: move |key| library_macros(names, key),
+            cfg: CrateCfg::of(names, krate, names.cfg_atoms(krate).unwrap_or(&[])),
             alloc,
         }
     }
@@ -314,40 +493,90 @@ impl<'h> BodyHost<'h> {
     }
 }
 
-impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>> ExpandCx for BodyHost<'h, F, G> {
+impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>, L: Fn(CrateItemKey) -> bool> ExpandCx for BodyHost<'h, F, G, L> {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let sources = self.sources.ok_or(refused(HostAsk::Env))?;
         let value = sources.env(self.krate, name)?;
         if value.is_none()
             && name == "STD_ENV_ARCH"
             && sources.env(self.krate, "CARGO_CRATE_NAME").ok().flatten() == Some("std")
-            && let Some(arch) = self.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten())
         {
-            return Ok(Some(arch));
+            if let Some(arch) = self.cfg.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()) {
+                return Ok(Some(arch));
+            }
         }
         Ok(value)
     }
 
     /// The crate's cfg atoms: a predicate is true exactly when the crate is compiled with it.
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        blaze_zir::body::cfg_outcome(predicate, &mut CrateCfg::with_version(self.atoms, self.cfg_version), self.alloc)
+        blaze_zir::body::cfg_outcome(predicate, &mut { self.cfg }, self.alloc)
     }
 
     fn cfg_version_enabled(&self) -> bool {
-        self.cfg_version
+        self.cfg.cfg_version
     }
 
-    fn include(&self, written: &str, _how: IncludeAs) -> Result<Included<'_>, HostError> {
+    fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
+        self.blaze_edition
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        (self.library_macros)(krate)
+    }
+
+    fn include(&self, written: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
         let sources = self.sources.ok_or(refused(HostAsk::Include))?;
-        if let Some(file) = sources.script_file(self.krate, written) {
-            return Ok(file?.map_or(Included::Missing, Included::Bytes));
+        let supply = |path: &str, package: Option<&str>, bytes: Option<&'h [u8]>| {
+            if let (IncludeAs::Tokens, Some(files), Some(bytes)) = (how, self.includes, bytes) {
+                // Leave malformed UTF-8 to the builtin's IncludeFailure diagnostic.
+                if let Ok(text) = core::str::from_utf8(bytes) {
+                    let origin = match package {
+                        None => IncludeOrigin::Script,
+                        Some(package) => {
+                            let relative = blaze_scope::package_path::PackagePath::of(path, package, files.bump);
+                            let shown = sources.shown_file(self.krate, relative.as_str(), self.alloc);
+                            IncludeOrigin::Package(shown.map(|s| &*files.bump.alloc_str(s.as_str())))
+                        }
+                    };
+                    files.supplied.set(Some(IncludedSite {
+                        path: files.bump.alloc_str(path),
+                        origin,
+                        text: text.strip_prefix('\u{feff}').unwrap_or(text),
+                        byte: None,
+                    }));
+                }
+            }
+            bytes.map_or(Included::Missing, Included::Bytes)
+        };
+        let current = self.includes.and_then(|files| files.current.get());
+        if let Some(site) = current.filter(|s| matches!(s.origin, IncludeOrigin::Script) && !written.starts_with('/')) {
+            // Normalize relative to the generated file. Only the joined record
+            // can serve the result, so leaving OUT_DIR cannot reach package data.
+            let Some(path) = blaze_scope::included::included_file("/", None, site.path, written, self.alloc) else {
+                return Ok(Included::Outside);
+            };
+            return match sources.script_file(self.krate, &path) {
+                Some(file) => Ok(supply(&path, None, file?)),
+                None => Ok(Included::Outside),
+            };
         }
-        let file = (*self.file).ok_or(refused(HostAsk::Include))?;
+        if let Some(file) = sources.script_file(self.krate, written) {
+            return Ok(supply(written, None, file?));
+        }
         let package = sources.folder(self.krate).ok_or(refused(HostAsk::Include))?;
-        let from = file.package.in_package(package, self.alloc).ok_or(refused(HostAsk::Include))?;
+        let root;
+        let from = match current {
+            Some(site) => site.path,
+            None => {
+                let file = self.file.get().ok_or(refused(HostAsk::Include))?;
+                root = file.package.in_package(package, self.alloc).ok_or(refused(HostAsk::Include))?;
+                root.as_str()
+            }
+        };
         // The one place an include's path is made, the item host's too (D96 (4): an absolute
         // path under the root the crate sees is its package's).
-        let Some(path) = blaze_scope::included::included_file(package, sources.seen(self.krate), &from, written, self.alloc) else {
+        let Some(path) = blaze_scope::included::included_file(package, sources.seen(self.krate), from, written, self.alloc) else {
             return Ok(Included::Outside);
         };
         // Every kind is a read of the file's bytes, listed with the calling file (the body's
@@ -356,15 +585,21 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
         // text, as blaze-scope's item host reads a body's `include!` (resolve.rs
         // `Host::include`). Read as a module text it was in no read list, and an edit of the
         // file left the body's check standing.
-        let bytes = sources.read_data(self.krate, &from, &path);
-        Ok(bytes.map_or(Included::Missing, Included::Bytes))
+        let bytes = sources.read_data(self.krate, from, &path);
+        Ok(supply(&path, Some(package), bytes))
     }
 
     fn place(&self, what: PlaceOf) -> Result<Place<'_>, HostError> {
         match what {
             // D96 (4): the item host's answer, byte-equal (one read, one answer in both layers).
             PlaceOf::File => {
-                let file = (*self.file).ok_or(refused(HostAsk::Place))?;
+                if let Some(site) = self.includes.and_then(|files| files.current.get()) {
+                    return match site.origin {
+                        IncludeOrigin::Script => Ok(Place::Text(site.path)),
+                        IncludeOrigin::Package(shown) => shown.map(Place::Text).ok_or(refused(HostAsk::Place)),
+                    };
+                }
+                let file = self.file.get().ok_or(refused(HostAsk::Place))?;
                 let shown = self.shown_file.get_or_init(|| {
                     self.sources?.shown_file(self.krate, file.shown, self.alloc)
                 });
@@ -389,7 +624,11 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
     fn place_of_call(&self, what: PlaceOf, call: u32) -> Result<Place<'_>, HostError> {
         match what {
             PlaceOf::Line | PlaceOf::Column => {
-                let Placed { text, start, sub, fixed, edits } = (*self.placed).ok_or(refused(HostAsk::Place))?;
+                if let Some(site) = self.includes.and_then(|files| files.current.get()) {
+                    let byte = site.byte.ok_or(refused(HostAsk::Place))?;
+                    return what.counted(site.text, blaze_own::blaze_int::idx(byte)).map(Place::Number).ok_or(refused(HostAsk::Place));
+                }
+                let Placed { text, start, sub, fixed, edits } = self.placed.get().ok_or(refused(HostAsk::Place))?;
                 let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
                 let at = if fixed {
                     start
@@ -398,7 +637,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
                     let rel = super::anon::orig_offset(edits, rel).ok_or(unreadable)?;
                     start.checked_add(rel).ok_or(unreadable)?
                 };
-                what.counted(text, at as usize).map(Place::Number).ok_or(unreadable)
+                what.counted(text, blaze_own::blaze_int::idx(at)).map(Place::Number).ok_or(unreadable)
             }
             PlaceOf::File | PlaceOf::ModulePath => self.place(what),
         }
@@ -414,7 +653,7 @@ mod tests {
     use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced};
     use blaze_own::Alloc;
 
-    use super::{BodyHost, BodySources, FilePaths, LazyCell, Placed};
+    use super::{BodyHost, BodySources, FilePaths, Lookup, OnceCell, Placed};
 
     /// One crate (index 0) of package `/package/3/`: `CARGO_PKG_NAME` is `tempo-node`,
     /// `CARGO_PKG_AUTHORS` is cargo's but not known, and one file besides the body's.
@@ -433,6 +672,12 @@ mod tests {
                 (0, "CARGO_PKG_AUTHORS") => Err(HostError { ask: HostAsk::Env, why: HostWhy::Refused }),
                 _ => Ok(None),
             }
+        }
+        fn code_environment(&self, krate: usize, inputs: &mut super::CrateInputs) -> Option<super::HashedEnvironment> {
+            (krate == 0).then(|| inputs.environment_inventory(
+                [("CARGO_PKG_NAME", "tempo-node")].into_iter(),
+                ["CARGO_PKG_AUTHORS"].into_iter(),
+            ))
         }
         fn folder(&self, krate: usize) -> Option<&str> {
             (krate == 0).then_some("/package/3/")
@@ -471,15 +716,81 @@ mod tests {
     /// [`host`] whose body is placed by `placed` ([`super::Placed::of`]'s answer).
     fn host_with(sources: Option<&'static dyn BodySources>, placed: fn() -> Option<Placed<'static>>) -> BodyHost<'static> {
         BodyHost {
+            includes: None,
             sources,
             krate: 0,
-            file: LazyCell::new(|| Some(FilePaths { package: blaze_scope::package_path::PackagePath::new("src/lib.rs").unwrap(), shown: "src/lib.rs" })),
-            placed: LazyCell::new(placed),
-            shown_file: core::cell::OnceCell::new(),
+            file: Lookup::new(|| Some(FilePaths { package: crate::must_ok(blaze_scope::package_path::PackagePath::new("src/lib.rs"), "package path"), shown: "src/lib.rs" })),
+            placed: Lookup::new(placed),
+            shown_file: OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
-            atoms: &[("unix", None)],
-            cfg_version: false,
+            blaze_edition: None,
+            library_macros: |_| false,
+            cfg: super::CrateCfg::atoms_only(&[("unix", None)]),
             alloc: blaze_own::testing::heap().alloc(),
+        }
+    }
+
+    #[test]
+    fn body_host_applies_the_callers_edition_to_rust_macros() {
+        use blaze_expand::{
+            BlazeEdition, Call, CallSite, DefAt, DefSite, Edition, ExpandError, Expanded,
+            Export, ForbiddenMacroKind, LocalInner, TokenStream, expand, lex,
+        };
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+
+        struct Caller;
+        impl<'a> SourceTexts<'a> for Caller {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                (krate == 0 && path == "/caller/lib.rs").then_some("#![no_core]\npub fn f() {}")
+            }
+        }
+
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "caller frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let site = CallSite::root(Edition::E2024);
+        let at = DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([1; 32])), module: None },
+            edition: site.edition,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        };
+        let def = MacroDefinition::rules(crate::must_ok(lex("() => { 7 }", site.edition, alloc), "rules"), at);
+        let args = TokenStream::new_in(alloc);
+        let call = Call::fn_like(&args, site);
+        for (manifest, expected) in [
+            ("2024", None),
+            ("blaze-2026.11", Some(BlazeEdition::Blaze2026_11)),
+            ("blaze-2027", Some(BlazeEdition::Blaze2027)),
+        ] {
+            let package = crate::must_ok(edition::PackageEdition::of_manifest(manifest), "edition");
+            let input = CrateInput {
+                name: "caller",
+                key: CrateItemKey(ContentId::of("caller", manifest.as_bytes())),
+                root: "/caller/lib.rs",
+                shown_from: "/caller/",
+                edition: Edition::E2024,
+                implicit: blaze_unit_graph::implicit(package, &blaze_unit_graph::UnitKind::Lib),
+                features: &[], deps: &[], cfg: &[], script: None,
+            };
+            let names = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &Caller, &Serial, bump), "resolve caller");
+            let (item, module, _) = crate::must_some(names.items(0)
+                .find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f")), "caller function");
+            let host = BodyHost::of(&names, None, 0, item, module, alloc);
+            assert_eq!(host.blaze_edition(), expected);
+            let result = expand(&def, &call, &host, alloc);
+            match expected {
+                Some(edition) => assert_eq!(result.err(), Some(ExpandError::MacrosForbiddenInBlazeEdition {
+                    edition, kind: ForbiddenMacroKind::MacroRules,
+                })),
+                None => assert!(matches!(result, Ok(Expanded::Expansion(out))
+                    if !out.tokens.is_empty() && out.diagnostics.is_empty())),
+            }
         }
     }
 

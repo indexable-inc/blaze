@@ -20,7 +20,9 @@
 //! renamed over the old, the directory synced): a crash leaves each file old or new, never a part.
 
 use blaze_drive::Name;
+use bstd::int::Cast;
 use blaze_own::{Alloc, Vec};
+use blaze_run::guarded::GuardedVec;
 use blaze_report::frame::words::{Area, HelpKind};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, ReadWrite};
@@ -48,11 +50,12 @@ impl Id {
     /// The id of a finding: `about` its file (or, for one of no file, what it is about), `chain`
     /// its item's chain in the file, `item` the item's text, `code` the rule's name, and its range
     /// relative to the item's start.
-    pub(crate) fn of(about: &[u8], chain: u64, item: &[u8], code: &str, (start, end): (u32, u32)) -> Id {
+    pub(crate) fn of(about: &[u8], chain: u64, item: &[u8], code: &str, (start, end): (u32, u32)) -> Result<Id, CliError> {
+        let len = |size| u32::try_from(size).map_err(|_| CliError::Text { what: "finding id component exceeds 32-bit length" });
         let mut h = blaze_ids::Hasher::new(ID_DOMAIN);
-        h.update(&(about.len() as u32).to_le_bytes()).update(about).update(&chain.to_le_bytes());
-        h.update(&(item.len() as u32).to_le_bytes()).update(item);
-        h.update(&(code.len() as u32).to_le_bytes()).update(code.as_bytes());
+        h.update(&len(about.len())?.to_le_bytes()).update(about).update(&chain.to_le_bytes());
+        h.update(&len(item.len())?.to_le_bytes()).update(item);
+        h.update(&len(code.len())?.to_le_bytes()).update(code.as_bytes());
         h.update(&start.to_le_bytes()).update(&end.to_le_bytes());
         let digest = h.finish();
         let mut n = 0u128;
@@ -60,11 +63,12 @@ impl Id {
             n = n << 8 | u128::from(byte);
         }
         let mut full = [0u8; FULL];
+        let radix = Cast::<usize, u128>::widen(ALPHABET.len());
         for c in full.iter_mut() {
-            *c = ALPHABET[(n % ALPHABET.len() as u128) as usize];
-            n /= ALPHABET.len() as u128;
+            *c = ALPHABET[Cast::<u128, usize>::truncate(n % radix)];
+            n /= radix;
         }
-        Id { full, shown: SHORT as u8 }
+        Ok(Id { full, shown: Cast::<usize, u8>::truncate(SHORT) })
     }
 
     /// The id of a finding never drawn: one only counted under its cause (print.rs
@@ -80,7 +84,7 @@ impl Id {
 
     /// The id as shown.
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.full[..usize::from(self.shown)]).unwrap_or("")
+        core::str::from_utf8(&self.full).unwrap_or("").get(..usize::from(self.shown)).unwrap_or("")
     }
 
     /// The whole id and its shown length: what a stored file section keeps (engine_lines.rs BER2).
@@ -107,7 +111,7 @@ impl Id {
     pub(crate) fn of_text(text: &str) -> Id {
         let mut full = [b'2'; FULL];
         full[..text.len()].copy_from_slice(text.as_bytes());
-        Id { full, shown: SHORT as u8 }
+        Id { full, shown: Cast::<usize, u8>::truncate(SHORT) }
     }
 }
 
@@ -121,27 +125,26 @@ impl core::fmt::Display for Id {
 /// shares with another finding's id. Findings with the same whole id are one finding printed
 /// twice (one per configuration): they share their length.
 pub(crate) fn lengths(listed: &mut [Listed<'_>], frame: &Frame) {
-    let mut order: Vec<usize, &Frame> = Vec::with_capacity_in(listed.len(), frame);
-    order.extend((0..listed.len()).filter(|&at| listed[at].id.is_shown()));
-    order.sort_unstable_by(|&a, &b| listed[a].id.full.cmp(&listed[b].id.full));
-    for pair in order.windows(2) {
-        let (a, b) = (listed[pair[0]].id.full, listed[pair[1]].id.full);
-        if a == b {
-            continue;
+    let mut order: GuardedVec<'_, &mut Id> = GuardedVec::with_capacity_in(listed.len(), frame.arena().alloc());
+    order.extend(listed.iter_mut().map(|row| &mut row.id).filter(|id| id.is_shown()));
+    order.sort_unstable_by_key(|id| id.full);
+    // Both neighbours constrain the whole run of identical ids.
+    let mut rest = order.as_mut_slice();
+    let mut left = Cast::<usize, u8>::truncate(SHORT);
+    while let Some((first, tail)) = rest.split_first_mut() {
+        let n = tail.iter().take_while(|id| first.same(id)).count();
+        let (same, later) = tail.split_at_mut(n);
+        let right = later.first().map_or(Cast::<usize, u8>::truncate(SHORT), |next| {
+            let shared = first.full.iter().zip(next.full.iter()).take_while(|(x, y)| x == y).count();
+            u8::try_from(shared + 1).unwrap_or(Cast::<usize, u8>::truncate(FULL))
+        });
+        let shown = same.iter().fold(first.shown.max(left).max(right), |len, id| len.max(id.shown));
+        first.shown = shown;
+        for id in same {
+            id.shown = shown;
         }
-        let shared = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        let need = (shared + 1).max(SHORT) as u8;
-        for &at in pair {
-            listed[at].id.shown = listed[at].id.shown.max(need);
-        }
-    }
-    // Duplicates take the longest of their run.
-    for pair in order.windows(2) {
-        if listed[pair[0]].id.same(&listed[pair[1]].id) {
-            let shown = listed[pair[0]].id.shown.max(listed[pair[1]].id.shown);
-            listed[pair[0]].id.shown = shown;
-            listed[pair[1]].id.shown = shown;
-        }
+        left = right;
+        rest = later;
     }
 }
 
@@ -159,7 +162,7 @@ pub(crate) struct Change<'f> {
 
 impl Change<'_> {
     pub(crate) fn args(&self) -> &[&str] {
-        &self.args[..usize::from(self.given)]
+        &self.args[..usize::from(self.given).min(self.args.len())]
     }
 }
 
@@ -222,11 +225,13 @@ pub(crate) fn item_in(outline: Option<&blaze_zir::file_items::Outline<'_>>, text
             return (item.range.start, item.range.end, crate::work::item_chain(outline, item, text));
         }
     }
-    let bytes = text.as_bytes();
-    let at = (at as usize).min(bytes.len());
+    // Only offsets representable in a finding can delimit its line. The listing
+    // rejects larger files before placing a finding.
+    let bytes = &text.as_bytes()[..text.len().min(bstd::int::idx(u32::MAX))];
+    let at = bstd::int::idx(at).min(bytes.len());
     let start = bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let end = bytes[at..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| at + i + 1);
-    (start as u32, end as u32, 0)
+    (Cast::<usize, u32>::saturate(start), Cast::<usize, u32>::saturate(end), 0)
 }
 
 /// Why `--fix` wrote nothing: each names what it is about (rule 19).
@@ -303,61 +308,74 @@ impl Writer for InPlace {
 
 /// What `--fix` applied: the findings fixed, in file order.
 pub(crate) struct Applied<'f> {
-    pub fixed: Vec<Id, &'f Frame>,
+    pub fixed: GuardedVec<'f, Id>,
     pub files: u32,
 }
 
-/// The findings `selectors` choose: indices into `listed`, each with a fix, or the refusal.
-fn choose<'s, 'a>(listed: &[Listed<'_>], selectors: &[&'s str], frame: &'a Frame) -> Result<Vec<usize, &'a Frame>, Refusal<'s>> {
-    let mut chosen: Vec<usize, &'a Frame> = Vec::new_in(frame);
+/// The findings `selectors` choose, each with a fix, or the refusal.
+fn choose<'s, 'a, 'l, 'f>(listed: &'l [Listed<'f>], selectors: &[&'s str], frame: &'a Frame) -> Result<GuardedVec<'a, &'l Listed<'f>>, Refusal<'s>> {
+    let mut chosen: GuardedVec<'a, &'l Listed<'f>> = GuardedVec::new_in(frame.arena().alloc());
+    // Each finding contributes at most three labels, and each ID can match at
+    // most FULL distinct prefixes. Visit a selector's matching range just once.
+    let mut labels = GuardedVec::with_capacity_in(listed.len().saturating_mul(3), frame.arena().alloc());
+    let mut by_id = GuardedVec::with_capacity_in(listed.len(), frame.arena().alloc());
+    for (at, finding) in listed.iter().enumerate() {
+        labels.push(("all", at));
+        labels.push((finding.code(), at));
+        if let Some(path) = finding.path {
+            labels.push((path, at));
+        }
+        by_id.push((at, finding));
+    }
+    labels.sort_unstable();
+    labels.dedup();
+    by_id.sort_unstable_by_key(|&(at, finding)| (finding.id.full, at));
+    by_id.dedup_by(|a, b| a.1.id.full == b.1.id.full);
+    let mut seen = blaze_own::BTreeSet::new_in(frame);
     for &selector in selectors {
-        let by_code = listed.iter().any(|l| l.code() == selector);
-        let by_path = listed.iter().any(|l| l.path == Some(selector));
-        let before = chosen.len();
-        if selector == "all" || by_code || by_path {
-            let mut first_without = None;
-            for (at, l) in listed.iter().enumerate() {
-                let hit = selector == "all" || l.code() == selector || l.path == Some(selector);
-                match (hit, l.fix.is_some()) {
-                    (true, true) => chosen.push(at),
-                    (true, false) => first_without = first_without.or(Some(at)),
-                    _ => {}
+        if !seen.insert(selector) {
+            continue;
+        }
+        let start = labels.partition_point(|(label, _)| *label < selector);
+        let end = labels.partition_point(|(label, _)| *label <= selector);
+        if start < end {
+            let before = chosen.len();
+            let selected = labels.get(start..end).ok_or(Refusal::NoMatch { selector })?;
+            for &(_, at) in selected {
+                let finding = listed.get(at).ok_or(Refusal::NoMatch { selector })?;
+                if finding.fix.is_some() {
+                    chosen.push(finding);
                 }
             }
             if chosen.len() == before {
-                return Err(match first_without {
-                    Some(at) => Refusal::NoFix { id: listed[at].id, code: listed[at].code() },
-                    None => Refusal::NoMatch { selector },
-                });
+                let finding = selected.first().and_then(|row| listed.get(row.1)).ok_or(Refusal::NoMatch { selector })?;
+                return Err(Refusal::NoFix { id: finding.id, code: finding.code() });
             }
             continue;
         }
-        // An id, or a prefix of one: every finding whose id it begins must be one finding.
-        let mut ids: [Option<Id>; 4] = [None; 4];
-        let mut count = 0usize;
-        let mut first = None;
-        for (at, l) in listed.iter().enumerate() {
-            if !l.id.starts(selector) || ids.iter().flatten().any(|id| id.same(&l.id)) {
-                continue;
-            }
-            if count < ids.len() {
-                ids[count] = Some(l.id);
-            }
-            count += 1;
-            first = first.or(Some(at));
-        }
-        let Some(first) = first else { return Err(Refusal::NoMatch { selector }) };
+
+        let at = by_id.partition_point(|row| row.1.id.full.as_slice() < selector.as_bytes());
+        let tail = by_id.get_mut(at..).ok_or(Refusal::NoMatch { selector })?;
+        let count = tail.partition_point(|row| row.1.id.starts(selector));
+        let matches = tail.get_mut(..count).ok_or(Refusal::NoMatch { selector })?;
         if count > 1 {
+            // Ambiguous IDs are shown in the original order of the findings.
+            matches.sort_unstable_by_key(|row| row.0);
+            let mut ids = [None; 4];
+            for (slot, row) in ids.iter_mut().zip(matches.iter()) {
+                *slot = Some(row.1.id);
+            }
             return Err(Refusal::Ambiguous { selector, ids, count });
         }
-        if listed[first].fix.is_none() {
-            return Err(Refusal::NoFix { id: listed[first].id, code: listed[first].code() });
+        let &(_, first) = matches.first().ok_or(Refusal::NoMatch { selector })?;
+        if first.fix.is_none() {
+            return Err(Refusal::NoFix { id: first.id, code: first.code() });
         }
         chosen.push(first);
     }
     // One finding once (a selector may name it twice; one printed per configuration is one).
-    chosen.sort_unstable_by(|&a, &b| (listed[a].path, listed[a].start, listed[a].id.full).cmp(&(listed[b].path, listed[b].start, listed[b].id.full)));
-    chosen.dedup_by(|a, b| listed[*a].id.same(&listed[*b].id));
+    chosen.sort_unstable_by_key(|row| (row.path, row.start, row.id.full));
+    chosen.dedup_by(|a, b| a.id.same(&b.id));
     Ok(chosen)
 }
 
@@ -369,9 +387,8 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
         Err(refusal) => return Ok(Err(refusal)),
     };
     // By file, then by the fix's range: two that overlap are neighbours.
-    chosen.sort_unstable_by_key(|&at| (listed[at].path, listed[at].fix.map(|c| (c.start, c.end))));
-    for pair in chosen.windows(2) {
-        let (a, b) = (&listed[pair[0]], &listed[pair[1]]);
+    chosen.sort_unstable_by_key(|row| (row.path, row.fix.map(|c| (c.start, c.end))));
+    for (a, b) in chosen.iter().zip(chosen.iter().skip(1)) {
         let (Some(x), Some(y)) = (a.fix, b.fix) else { continue };
         // Two insertions at one point overlap too: their order would be a guess.
         if a.path == b.path && (y.start < x.end || (x.start == y.start && x.end == y.end)) {
@@ -380,44 +397,51 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
     }
     // Each file as it is now must be the text the ids were made from: read once, here, and
     // kept for the write below (a finding holds its file's digest, never its text).
-    let mut texts: Vec<&[u8], &Frame> = Vec::new_in(frame);
-    let mut start = 0;
-    while start < chosen.len() {
-        let path = listed[chosen[start]].path;
-        let end = start + chosen[start..].iter().take_while(|&&at| listed[at].path == path).count();
-        let Some(path) = path else { return Ok(Err(Refusal::NoFix { id: listed[chosen[start]].id, code: listed[chosen[start]].code() })) };
+    let mut texts: GuardedVec<'_, &[u8]> = GuardedVec::new_in(frame.arena().alloc());
+    let groups = || crate::adjacent_runs(chosen.as_slice(), |a, b| a.path == b.path);
+    for group in groups() {
+        let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
+        let Some(path) = first.path else { return Ok(Err(Refusal::NoFix { id: first.id, code: first.code() })) };
         let mut now = Bytes::new_in(frame, "a file to fix");
         root.read_all(cx, &Path::new(path)?, &mut now)?;
-        if text_id(now.as_slice()) != listed[chosen[start]].read {
-            return Ok(Err(Refusal::Changed { id: listed[chosen[start]].id }));
+        let read = text_id(now.as_slice());
+        let source = core::str::from_utf8(now.as_slice());
+        for finding in group {
+            if finding.read != read {
+                return Ok(Err(Refusal::Changed { id: finding.id }));
+            }
+            let Some(change) = finding.fix else {
+                return Ok(Err(Refusal::NoFix { id: finding.id, code: finding.code() }));
+            };
+            let text = source.map_err(|_| CliError::Text { what: "a file to fix is not UTF-8" })?;
+            if text.get(bstd::int::idx(change.start)..bstd::int::idx(change.end)).is_none() {
+                return Err(CliError::Text { what: "a fix's range is outside its file or splits a UTF-8 character" });
+            }
         }
         texts.push(frame.alloc_slice_copy(now.as_slice()));
-        start = end;
     }
-    let mut fixed = Vec::with_capacity_in(chosen.len(), frame);
-    let mut files = 0;
-    let mut start = 0;
-    while start < chosen.len() {
-        let first = &listed[chosen[start]];
-        let end = start + chosen[start..].iter().take_while(|&&at| listed[at].path == first.path).count();
-        let text = texts[files as usize];
-        let mut bytes: Vec<u8, &Frame> = Vec::with_capacity_in(text.len(), frame);
+    let mut fixed = GuardedVec::with_capacity_in(chosen.len(), frame.arena().alloc());
+    let files = u32::try_from(texts.len()).map_err(|_| CliError::Text { what: "too many files to fix" })?;
+    let mut texts = texts.iter().copied();
+    for group in groups() {
+        let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
+        let text = texts.next().ok_or(CliError::Text { what: "missing validated file for a fix" })?;
+        let mut bytes: GuardedVec<'_, u8> = GuardedVec::with_capacity_in(text.len(), frame.arena().alloc());
         let mut from = 0usize;
-        for &at in chosen[start..end].iter() {
-            let Some(change) = listed[at].fix else { continue };
+        for finding in group {
+            let Some(change) = finding.fix else { return Ok(Err(Refusal::NoFix { id: finding.id, code: finding.code() })) };
             // A fix's range is in the text its digest names, which `text` is.
-            let (Some(kept), true) = (text.get(from..change.start as usize), change.end as usize <= text.len()) else {
+            let (Some(kept), true) = (text.get(from..bstd::int::idx(change.start)), bstd::int::idx(change.end) <= text.len()) else {
                 return Err(CliError::Text { what: "a fix's range is outside its file" });
             };
             bytes.extend_from_slice(kept);
             bytes.extend_from_slice(change.insert.as_bytes());
-            from = change.end as usize;
-            fixed.push(listed[at].id);
+            from = bstd::int::idx(change.end);
+            fixed.push(finding.id);
         }
-        bytes.extend_from_slice(&text[from..]);
-        writer.replace(cx, root, &Path::new(first.path.unwrap_or(""))?, &bytes)?;
-        files += 1;
-        start = end;
+        bytes.extend_from_slice(text.get(from..).ok_or(CliError::Text { what: "a fix's range is outside its file" })?);
+        let path = first.path.ok_or(CliError::Text { what: "missing validated path for a fix" })?;
+        writer.replace(cx, root, &Path::new(path)?, &bytes)?;
     }
     Ok(Ok(Applied { fixed, files }))
 }
@@ -438,38 +462,41 @@ pub(crate) fn checker_findings<'f>(
     type_words: &dyn Fn(blaze_typeck::PTy) -> &'f str,
     alloc: Alloc<'_>,
     into: &mut Vec<Listed<'f>, &'f Frame>,
-) -> Result<(), blaze_typeck::suggest::PickError> {
-    use blaze_typeck::suggest::{Pick, Rules, pick};
-    let item_text = text.get(item as usize..item_end as usize).unwrap_or(&[]);
-    let words_of = |r: blaze_typeck::Range| -> &'f str {
-        let bytes = text.get((item + r.start) as usize..(item + r.end) as usize).unwrap_or(&[]);
-        core::str::from_utf8(bytes).unwrap_or("")
-    };
+) -> Result<(), CliError> {
+    use blaze_typeck::suggest::{Pick, PickError, Rules, pick};
+    let invalid = || CliError::Text { what: "checker suggestion lies outside its item" };
+    let item_text = text.get(bstd::int::idx(item)..bstd::int::idx(item_end)).ok_or_else(invalid)?;
     /// The item's text as `pick` reads names from it.
     struct ItemText<'t>(&'t [u8]);
     impl blaze_typeck::suggest::NameText for ItemText<'_> {
         fn bytes(&self, r: blaze_typeck::Range) -> Option<&[u8]> {
-            self.0.get(r.start as usize..r.end as usize)
+            self.0.get(bstd::int::idx(r.start)..bstd::int::idx(r.end))
         }
     }
     let names = ItemText(item_text);
     for hole in suggests.holes.iter() {
-        let picked = pick(suggests, hole, &names, Rules::All, alloc)?;
+        let picked = pick(suggests, hole, &names, Rules::All, alloc)
+            .map_err(|PickError::NotInText(_)| invalid())?;
+        let written = item_text.get(bstd::int::idx(hole.at.start)..bstd::int::idx(hole.at.end)).ok_or_else(invalid)?;
+        let start = item.checked_add(hole.at.start).ok_or_else(invalid)?;
+        let end = item.checked_add(hole.at.end).ok_or_else(invalid)?;
         // `pick` trimmed the candidate to its name: `fix.from` is the bytes it inserts.
         let why = match picked {
             Pick::Unused(c) => Some((HelpKind::NeverUsed, Some(c.ty))),
             Pick::Spelled(_) => Some((HelpKind::SpelledAlike, None)),
             Pick::Nothing | Pick::Tied(..) => None,
         };
-        let fix = picked.fix(hole).zip(why).map(|(fix, (reason, ty))| {
-            let name = words_of(fix.from);
+        let fix = if let Some((fix, (reason, ty))) = picked.fix(hole).zip(why) {
+            let bytes = item_text.get(bstd::int::idx(fix.from.start)..bstd::int::idx(fix.from.end)).ok_or_else(invalid)?;
+            let name = core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "checker suggestion splits a UTF-8 character" })?;
             let (args, given) = match ty {
                 Some(ty) => ([name, type_words(ty)], 2),
                 None => ([name, ""], 1),
             };
-            Change { start: item + fix.at.start, end: item + fix.at.end, insert: name, reason, args, given }
-        });
-        let written = &text[(item + hole.at.start) as usize..(item + hole.at.end) as usize];
+            Some(Change { start, end, insert: name, reason, args, given })
+        } else {
+            None
+        };
         let code = "E0425";
         into.push(Listed {
             path: Some(path),
@@ -479,9 +506,9 @@ pub(crate) fn checker_findings<'f>(
             rule: 425,
             words: written,
             item,
-            start: item + hole.at.start,
-            end: item + hole.at.end,
-            id: Id::of(path.as_bytes(), chain, item_text, code, (hole.at.start, hole.at.end)),
+            start,
+            end,
+            id: Id::of(path.as_bytes(), chain, item_text, code, (hole.at.start, hole.at.end))?,
             fix,
         });
     }

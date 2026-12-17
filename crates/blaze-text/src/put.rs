@@ -1,6 +1,5 @@
 //! [`Put`] writes text to an owned [`String<A>`], a capability sink ([`TextSink`]),
-//! a borrowed [`blaze_own::FrameSink`] or [`blaze_own::UnmanagedSink`], or a fixed stack
-//! buffer ([`FixedString<N>`]).
+//! or a fixed stack buffer ([`FixedString<N>`]).
 //! [`Count`] measures the output so a buffer can be sized exactly before it is filled.
 
 use core::alloc::Allocator;
@@ -22,17 +21,25 @@ pub trait Put {
     #[inline]
     fn put_byte(&mut self, byte: u8) {
         assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
-        let one = [byte];
-        match core::str::from_utf8(&one) {
-            Ok(text) => self.put_str(text),
-            Err(_) => unreachable!("an ASCII byte is UTF-8"),
-        }
+        self.put_str(char::from(byte).encode_utf8(&mut [0; 4]));
     }
 
     /// Room for `additional` more bytes, where the sink has a notion of room; a hint.
     #[inline]
     fn reserve(&mut self, additional: usize) {
         let _ = additional;
+    }
+
+    /// Active reflection frames. Forward this through sink adapters to bound recursive debug output.
+    #[doc(hidden)]
+    fn debug_depth(&self) -> usize {
+        0
+    }
+
+    /// Accept a measured run without replaying it. Return false without side effects to request the text.
+    #[doc(hidden)]
+    fn put_count(&mut self, _count: Count, _newlines: usize, _ends_line: bool) -> bool {
+        false
     }
 
     /// Whether debug forms written here take `{:#?}`'s multi-line layout: false for a plain
@@ -46,6 +53,14 @@ pub trait Put {
 }
 
 impl<P: Put + ?Sized> Put for &mut P {
+    fn put_count(&mut self, count: Count, newlines: usize, ends_line: bool) -> bool {
+        (**self).put_count(count, newlines, ends_line)
+    }
+
+    fn debug_depth(&self) -> usize {
+        (**self).debug_depth()
+    }
+
     #[inline]
     fn pretty(&self) -> bool {
         (**self).pretty()
@@ -87,45 +102,6 @@ impl<A: Allocator> Put for String<A> {
     }
 }
 
-/// A string lent with its arena. If growth fails, the panic names the refusing arena.
-impl Put for blaze_own::FrameSink<'_, '_> {
-    #[inline]
-    fn put_str(&mut self, text: &str) {
-        self.push_str(text);
-    }
-
-    #[inline]
-    fn put_byte(&mut self, byte: u8) {
-        assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
-        // One ASCII byte is one character of one byte.
-        self.push_str(char::from(byte).encode_utf8(&mut [0; 4]));
-    }
-
-    #[inline]
-    fn reserve(&mut self, additional: usize) {
-        blaze_own::FrameSink::reserve(self, additional);
-    }
-}
-
-/// A string lent with its branded allocator for the duration of the write.
-impl<A: core::alloc::Allocator, I: blaze_own::LenIdx> Put for blaze_own::UnmanagedSink<'_, '_, A, I> {
-    #[inline]
-    fn put_str(&mut self, text: &str) {
-        self.push_str(text);
-    }
-
-    #[inline]
-    fn put_byte(&mut self, byte: u8) {
-        assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
-        self.push_str(char::from(byte).encode_utf8(&mut [0; 4]));
-    }
-
-    #[inline]
-    fn reserve(&mut self, additional: usize) {
-        blaze_own::UnmanagedSink::reserve(self, additional);
-    }
-}
-
 /// Up to `N` bytes on the stack. A write that does not fit is refused whole, and every later
 /// write too (the refusal is sticky until `clear`), so the text is never a silently cut one;
 /// `FixedString::text` gives it, or the `Overflow` with the bytes all writes wanted.
@@ -133,11 +109,14 @@ impl<const N: usize> Put for FixedString<N> {
     #[inline]
     fn put_str(&mut self, text: &str) {
         // The refusal and the count are kept inside; `text()` reports them.
-        let _ = self.try_push_str(text);
+        if self.try_push_str(text).is_err() {
+            debug_assert!(self.is_refused());
+        }
     }
 }
 
 /// Counts what would be written: bytes (to size a buffer) and characters (to pad a column).
+/// Both counts saturate independently at `usize::MAX`, beyond any allocatable string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Count {
     pub bytes: usize,
@@ -151,17 +130,23 @@ impl Count {
 }
 
 impl Put for Count {
-    #[inline]
-    fn put_str(&mut self, text: &str) {
-        self.bytes += text.len();
-        // A character starts at every byte that is not a continuation byte.
-        self.chars += text.bytes().filter(|&b| b & 0xC0 != 0x80).count();
+    fn put_count(&mut self, count: Count, _: usize, _: bool) -> bool {
+        self.bytes = self.bytes.saturating_add(count.bytes);
+        self.chars = self.chars.saturating_add(count.chars);
+        true
     }
 
     #[inline]
-    fn put_byte(&mut self, _byte: u8) {
-        self.bytes += 1;
-        self.chars += 1;
+    fn put_str(&mut self, text: &str) {
+        self.bytes = self.bytes.saturating_add(text.len());
+        self.chars = self.chars.saturating_add(text.chars().count());
+    }
+
+    #[inline]
+    fn put_byte(&mut self, byte: u8) {
+        assert!(byte.is_ascii(), "Put::put_byte requires ASCII");
+        self.bytes = self.bytes.saturating_add(1);
+        self.chars = self.chars.saturating_add(1);
     }
 }
 
@@ -249,10 +234,12 @@ fn arena_text<'a>(
     write: impl for<'o, 's, 'b> FnOnce(&'o mut TextSink<'s, 'b>) -> &'o mut TextSink<'s, 'b>,
 ) -> &'a str {
     let text = with alloc = arena.alloc() { write_cap(capacity, write) };
-    let result = core::ptr::from_ref(text.as_str());
+    let result: *const str = text.as_str();
     text.drop_in_bump();
-    // SAFETY: all writes went through Put into this arena's UTF-8 buffer. Consuming the
-    // owner without deallocating leaves the bytes immutable and live for the arena borrow.
+    // SAFETY: TextSink can only append valid UTF-8 in this arena. Its scoped borrow
+    // cannot escape. drop_in_bump consumes the handle without touching the u8 buffer,
+    // so the original str pointer retains its provenance and length for 'a. An empty
+    // string can also use its original aligned dangling pointer for zero bytes.
     unsafe { &*result }
 }
 

@@ -583,7 +583,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
         let ws_cas = blaze_cas::Key(ws_ptr.0);
         let other_cas = blaze_cas::Key(other_ptr.0);
         lent.root_for(ws_root.as_str(), &[ws_cas], ROOT_LIFE_NS).expect("pin ws root");
-        let ws_answer = bstd::mem::format_in!(frame, "{}.answer", ws_root.as_str());
+        let ws_answer = blaze_own::text::format(frame, core::format_args!("{}.answer", ws_root.as_str()));
         lent.root_for(ws_answer.as_str(), &[ws_cas], ROOT_LIFE_NS).expect("pin ws answer");
         lent.root_for(ws_scoped.as_str(), &[ws_cas], ROOT_LIFE_NS).expect("pin ws scoped");
         lent.root_for(other_root.as_str(), &[other_cas], ROOT_LIFE_NS).expect("pin other root");
@@ -635,7 +635,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
         let facts = crate::store::Facts { boot: Some(1), nonce: 12 };
         let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("reopen store");
         assert!(!lent.has_root(ws_root.as_str()), "ws whole root must be unrooted");
-        let ws_answer = bstd::mem::format_in!(frame, "{}.answer", ws_root.as_str());
+        let ws_answer = blaze_own::text::format(frame, core::format_args!("{}.answer", ws_root.as_str()));
         assert!(!lent.has_root(ws_answer.as_str()), "ws answer root must be unrooted");
         assert!(!lent.has_root(ws_scoped.as_str()), "ws scoped root must be unrooted");
         assert!(lent.has_root(other_root.as_str()), "other checkout's root must stay intact");
@@ -662,7 +662,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
         .script(|h| blaze_own::String::from_str_in(core::str::from_utf8(&h.out[before2..]).expect("utf8"), frame))
         .expect("sim");
     expect_ok(again);
-    assert_eq!(said2.as_str(), bstd::mem::format_in!(frame, "{NOTHING}\n").as_str());
+    assert_eq!(said2.as_str(), blaze_own::text::format(frame, core::format_args!("{NOTHING}\n")).as_str());
 }
 
 /// Legacy pre-flatten checkouts hold `<checkout>/.blaze/v2/{profile.txt, start.txt}` beside

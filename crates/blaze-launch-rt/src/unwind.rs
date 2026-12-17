@@ -15,13 +15,14 @@
 
 use blaze_launch::record::Unwind;
 
+// SAFETY: libSystem and libgcc_s expose both frame hooks with this C ABI.
 unsafe extern "C" {
     fn __register_frame(entry: *const u8);
     fn __deregister_frame(entry: *const u8);
 }
 
 /// Clears `out` and writes the entry of a function at `start`, `len` bytes long
-/// (`blaze_launch::frame::entry`, where the bytes are made and their layout is said). Gives
+/// (`blaze_launch::frame::write_entry`, where the bytes are made and their layout is said). Gives
 /// the FDE's offset in `out`.
 pub fn entry(
     unwind: &Unwind<'_>,
@@ -29,22 +30,25 @@ pub fn entry(
     len: u64,
     personality: Option<u64>,
     lsda: Option<u64>,
-    out: &mut Vec<u8>,
-) -> Result<usize, String> {
-    blaze_launch::frame::entry(unwind, start, len, personality, lsda, out).map(|made| made.fde)
+    out: &mut impl blaze_launch::sink::Bytes,
+) -> Result<usize, blaze_launch::frame::FrameError> {
+    blaze_launch::frame::write_entry(unwind, start, len, personality, lsda, out).map(|made| made.fde)
 }
 
 /// What [`register`] takes of an entry at `at` whose FDE is `fde` bytes in.
 fn handle(at: usize, fde: usize) -> *const u8 {
     // Apple's libunwind is told of one FDE; the ELF unwinders of a run of entries.
+    let base = core::ptr::with_exposed_provenance::<u8>(at);
     #[cfg(target_os = "macos")]
-    let entry = at + fde;
+    {
+        // The registration contract places the FDE inside this live allocation.
+        base.wrapping_add(fde)
+    }
     #[cfg(not(target_os = "macos"))]
-    let entry = {
+    {
         let _ = fde;
-        at
-    };
-    entry as *const u8
+        base
+    }
 }
 
 /// Tells the unwinder of the entry at address `at` ([`entry`]'s bytes, copied there), whose
@@ -55,6 +59,9 @@ fn handle(at: usize, fde: usize) -> *const u8 {
 /// `at` is the address of the bytes [`entry`] wrote, in memory that stays as it is until
 /// [`deregister`] is called for the same entry; the function it describes is placed at the
 /// address the entry says.
+// SAFETY: Supply a previously unregistered, aligned, readable entry with exposed
+// provenance and the exact FDE offset. Its CFI, personality and LSDA must match
+// the live code and remain valid through deregistration.
 pub unsafe fn register(at: usize, fde: usize) {
     // SAFETY: the caller's contract: a whole, ended run of entries that outlives its
     // registration.
@@ -67,7 +74,21 @@ pub unsafe fn register(at: usize, fde: usize) {
 ///
 /// `at` and `fde` are those of an entry [`register`] was called with, once, and no thread
 /// is, or will be, in the function it describes.
+// SAFETY: Use the original registration addresses exactly once, while still
+// mapped and after all executions and stack walks have finished.
 pub unsafe fn deregister(at: usize, fde: usize) {
     // SAFETY: the caller's contract: registered, and deregistered once.
     unsafe { __deregister_frame(handle(at, fde)) }
+}
+
+#[cfg(test)]
+pub(crate) fn code_area() -> blaze_own::LinearGuard<crate::sys::Code, fn(crate::sys::Code)> {
+    use crate::sys::Code;
+    fn release(area: Code) {
+        // SAFETY: all test calls have returned or unwound and the later-declared run guards
+        // have deregistered the entries before this mapping is released.
+        unsafe { area.release() };
+    }
+    let page = crate::sys::page().expect("page size");
+    blaze_own::LinearGuard::new(Code::map(page).expect("a code area"), release)
 }

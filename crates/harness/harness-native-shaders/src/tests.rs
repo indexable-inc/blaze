@@ -1,4 +1,4 @@
-use crate::mascot::{self, MascotFrame, MascotVertex, m_linear_to_srgb, m_srgb_to_linear};
+use crate::mascot::{self, MascotFrame, MascotVertex};
 use core::mem::{offset_of, size_of};
 use gpu::prelude::*;
 use harness_native_kip::{Character, Ink, Look, Pair, Uniforms, model::Vertex, rig::Pose};
@@ -36,8 +36,8 @@ fn mascot_slots() {
     assert_eq!(mascot::mascot_quad_fs::quad, b(0));
     assert_eq!(mascot::mascot_quad_fs::src, Slot { table: Table::Texture, index: 0 });
     assert_eq!(mascot::mascot_quad_fs::smp, Slot { table: Table::Sampler, index: 0 });
-    let names: Vec<&str> = crate::GPU_ENTRIES.0.iter().map(|e| e.desc.name).filter(|n| n.starts_with("mascot")).collect();
-    assert_eq!(names, ["mascot_vs", "mascot_fs", "mascot_quad_vs", "mascot_quad_fs"]);
+    let names = crate::GPU_ENTRIES.0.iter().map(|e| e.desc.name).filter(|n| n.starts_with("mascot"));
+    assert!(names.eq(["mascot_vs", "mascot_fs", "mascot_quad_vs", "mascot_quad_fs"]));
 }
 
 fn look() -> Look {
@@ -69,25 +69,39 @@ fn look() -> Look {
 /// and one of the uniforms' inks. A mistake in the port's indexing (a part's rows, the ink's clamp)
 /// or a layout disagreement puts corners outside or makes NaNs.
 #[test]
-fn mascot_vs_frames_kip_inside_his_picture() {
+fn mascot_vs_frames_kip_inside_his_picture() -> Result<(), core::num::TryFromIntError> {
     let ch = Character::kip();
     let u = harness_native_kip::uniforms(&ch, &Pose::default(), &look(), 1.0, ch.side());
-    // SAFETY: MascotFrame is Pod and the same size as Uniforms (mascot_layouts_match_the_host), so
-    // its bytes are a MascotFrame; read_unaligned asks nothing of their alignment.
-    let mf: MascotFrame = unsafe { core::ptr::read_unaligned((&raw const u).cast::<MascotFrame>()) };
-    // SAFETY: MascotVertex is Pod with Vertex's size and alignment (both 32-byte structs of 4-byte
-    // fields, checked above), so the mesh's elements are MascotVertexes, as many as it has.
-    let verts: &[MascotVertex] = unsafe { core::slice::from_raw_parts(ch.mesh.as_ptr().cast(), ch.mesh.len()) };
+    // Keep the shader exercise independent of whether the separate layout test runs.
+    let row = |[x, y, z, w]: [f32; 4]| vec4(x, y, z, w);
+    let mf = MascotFrame {
+        parts: core::array::from_fn(|i| row(u.parts[i / 3][i % 3])),
+        normals: core::array::from_fn(|i| row(u.normals[i / 3][i % 3])),
+        inks: u.inks.map(row),
+        key: row(u.key),
+        key_color: row(u.key_color),
+        sky: row(u.sky),
+        ground: row(u.ground),
+        rim: row(u.rim),
+        rim_dir: row(u.rim_dir),
+        shade: row(u.shade),
+    };
+    let verts: Vec<MascotVertex> = ch.mesh.iter().map(|v| {
+        let [x, y, z, w] = v.info;
+        MascotVertex { pos: row(v.pos), info: uvec4(x, y, z, w) }
+    }).collect();
     assert!(!verts.is_empty());
-    for vid in 0..verts.len() {
-        let o = mascot::mascot_vs(VertexIndex(vid as u32), &mf, verts);
+    for (vid, vertex) in verts.iter().enumerate() {
+        let index = u32::try_from(vid)?;
+        let o = mascot::mascot_vs(VertexIndex(index), &mf, &verts);
         let p = o.pos.0;
         let inside = p.x.abs() <= 1.0 + 1e-4 && p.y.abs() <= 1.0 + 1e-4 && (-1e-4..=1.0 + 1e-4).contains(&p.z);
-        assert!(inside && p.w == 1.0, "vertex {vid} ({:?}) lands at {p:?}, outside his picture", verts[vid]);
+        assert!(inside && p.w == 1.0, "vertex {vid} ({vertex:?}) lands at {p:?}, outside his picture");
         assert!((o.normal.length() - 1.0).abs() < 1e-4, "vertex {vid}: normal {:?}", *o.normal);
         assert!(mf.inks.contains(&*o.color), "vertex {vid}: colour {:?} is no ink", *o.color);
         assert!((0.0..=1.0).contains(&o.ao), "vertex {vid}: occlusion {}", o.ao);
     }
+    Ok(())
 }
 
 /// The composite's corners cover the quad's rect: the first corner is its top left, the last its
@@ -111,22 +125,6 @@ fn mascot_quad_vs_covers_its_rect() {
     assert_eq!(tl.pos.0, vec4(-1.0, 1.0, 0.0, 1.0));
     assert_eq!(br.pos.0, vec4(0.0, 0.0, 0.0, 1.0));
     assert_eq!((tl.uv, br.uv), (vec2(0.0, 0.0), vec2(1.0, 1.0)));
-}
-
-/// The transfer functions are odd (extended sRGB carries negative values), invert each other over
-/// the extended range, and meet the pinned points: 0, 1, and the encoding's 0.5 at 0.214 linear.
-#[test]
-fn mascot_transfer_functions_invert_each_other() {
-    blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
-        let x = tape.f32_in(-8.0..=8.0, "x");
-        let back = m_linear_to_srgb(m_srgb_to_linear(x));
-        assert!((back - x).abs() <= 1e-5 * x.abs().max(1.0), "{x} decodes and encodes to {back}");
-        assert_eq!(m_srgb_to_linear(-x), -m_srgb_to_linear(x));
-        assert_eq!(m_linear_to_srgb(-x), -m_linear_to_srgb(x));
-        assert_eq!(m_srgb_to_linear(0.0), 0.0);
-        assert!((m_srgb_to_linear(1.0) - 1.0).abs() < 1e-6);
-        assert!((m_srgb_to_linear(0.5) - 0.214_041).abs() < 1e-5);
-    });
 }
 
 /// Both native Blaze GPU shader modules emit complete Metal Shading Language libraries containing

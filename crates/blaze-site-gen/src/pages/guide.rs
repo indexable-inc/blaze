@@ -1,11 +1,11 @@
 //! Project setup, diagnostics and worktree reuse on the homepage.
 
-use blaze_own::{Alloc, String as OwnString};
+use crate::RenderBuffer;
 
 use crate::html::write_href;
 use crate::schema::Served;
 
-pub(super) fn write_why<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
+pub(super) fn write_why<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     out.push_str(r#"<div class="guide">
 <section id="why" class="guide-step guide-why" aria-labelledby="guide-rust">
   <div class="guide-copy">
@@ -66,7 +66,7 @@ pub(super) fn write_why<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
 "#);
 }
 
-pub(super) fn write_guide<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
+pub(super) fn write_guide<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     out.push_str(r#"<div class="guide">
 <section id="disk" class="guide-step" aria-labelledby="guide-cache">
   <div class="guide-copy">
@@ -141,7 +141,7 @@ pub(super) fn write_guide<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
 "#);
 }
 
-pub(super) fn write_setup<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
+pub(super) fn write_setup<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     out.push_str(r#"<div class="guide">
 <section id="drop-in" class="guide-step" aria-labelledby="guide-project">
   <div class="guide-copy" id="views">

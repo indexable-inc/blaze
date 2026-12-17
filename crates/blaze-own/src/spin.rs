@@ -107,8 +107,7 @@ impl<Y: Yield> Backoff<'_, Y> {
     }
 }
 
-/// A pointer to the cell's value. Under the model checker the access is recorded as a write
-/// (the guard may write through it), so a second holder is a data race it reports.
+/// Record exclusive access as a write under the model checker.
 #[inline]
 fn cell_ptr<T>(cell: &UnsafeCell<T>) -> *mut T {
     #[cfg(blaze_check)]
@@ -118,6 +117,19 @@ fn cell_ptr<T>(cell: &UnsafeCell<T>) -> *mut T {
     #[cfg(not(blaze_check))]
     {
         cell.get()
+    }
+}
+
+/// Shared access to a published value may overlap with other readers.
+#[inline]
+fn cell_ptr_const<T>(cell: &UnsafeCell<T>) -> *const T {
+    #[cfg(blaze_check)]
+    {
+        cell.with(|ptr| ptr)
+    }
+    #[cfg(not(blaze_check))]
+    {
+        cell.get().cast_const()
     }
 }
 
@@ -161,16 +173,14 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
     #[blaze::nonblocking]
     pub const fn new(opts: SpinMutexOpts<T, Y>) -> SpinMutex<T, Y> {
         // A const fn may not run a generic destructor, and the const checker counts a
-        // destructured parameter as one that may still drop (E0493): each field is read out
-        // once and the options are then forgotten whole.
+        // destructured parameter as one that may still drop (E0493). Suppress drop *before*
+        // moving fields out: moving the options to forget afterwards could retag a moved &mut.
         let (name, rounds) = (opts.name, opts.rounds);
-        // SAFETY: `opts` is owned here and forgotten below without being used again, so each
-        // of these two fields is read exactly once and never dropped in place.
-        // (Two statements: a tuple of the two would itself be a generic temporary.)
-        let value = unsafe { core::ptr::read(&opts.value) };
-        // SAFETY: as above.
-        let yielder = unsafe { core::ptr::read(&opts.yielder) };
-        core::mem::forget(opts);
+        let opts = MaybeUninit::new(opts);
+        // SAFETY: the initialized field moves out once. MaybeUninit never drops the contents.
+        let value = unsafe { (&raw const (*opts.as_ptr()).value).read() };
+        // SAFETY: moving value left the disjoint yielder intact. It too moves out once.
+        let yielder = unsafe { (&raw const (*opts.as_ptr()).yielder).read() };
         SpinMutex { held: AtomicBool::new(false), name, rounds, yielder, value: UnsafeCell::new(value) }
     }
 
@@ -249,9 +259,8 @@ impl<T, Y: Yield> Deref for SpinGuard<'_, T, Y> {
 
     #[inline]
     fn deref(&self) -> &T {
-        // SAFETY: this guard is the one holder (`held` taken by it), so no other reference to the
-        // value is live while it is.
-        unsafe { &*cell_ptr(&self.lock.value) }
+        // SAFETY: the one guard is shared for this borrow, so no writer can access the value.
+        unsafe { &*cell_ptr_const(&self.lock.value) }
     }
 }
 
@@ -329,10 +338,9 @@ impl<T, Y: Yield> OnceCell<T, Y> {
     pub const fn new(opts: OnceCellOpts<Y>) -> OnceCell<T, Y> {
         // As in `SpinMutex::new`: no destructor of a generic type runs in a const fn (E0493).
         let (name, rounds) = (opts.name, opts.rounds);
-        // SAFETY: `opts` is owned here and forgotten below without being used again, so its
-        // yielder is read exactly once and never dropped in place.
-        let yielder = unsafe { core::ptr::read(&opts.yielder) };
-        core::mem::forget(opts);
+        let opts = MaybeUninit::new(opts);
+        // SAFETY: the initialized yielder moves out once. MaybeUninit never drops the contents.
+        let yielder = unsafe { (&raw const (*opts.as_ptr()).yielder).read() };
         OnceCell {
             state: AtomicU8::new(EMPTY),
             name,
@@ -358,7 +366,7 @@ impl<T, Y: Yield> OnceCell<T, Y> {
         // Acquire: the value's bytes, written before the release store of DONE, are seen.
         (self.state.load(Ordering::Acquire) == DONE).then(|| {
             // SAFETY: DONE means the value was written and is never written again.
-            unsafe { (*cell_ptr(&self.value)).assume_init_ref() }
+            unsafe { (*cell_ptr_const(&self.value)).assume_init_ref() }
         })
     }
 
@@ -382,7 +390,7 @@ impl<T, Y: Yield> OnceCell<T, Y> {
                 Ok(()) => return self.make_claimed(make),
                 Err(DONE) => {
                     // SAFETY: DONE, seen by the claim's acquire: written, never written again.
-                    return Ok(unsafe { (*cell_ptr(&self.value)).assume_init_ref() });
+                    return Ok(unsafe { (*cell_ptr_const(&self.value)).assume_init_ref() });
                 }
                 Err(_) => {
                     // Relaxed: only a hint of when to look again; the claim's load acquires.
@@ -417,11 +425,11 @@ impl<T, Y: Yield> OnceCell<T, Y> {
         match made {
             Ok(value) => {
                 // SAFETY: MAKING is held by this asker alone, so no one reads or writes the slot.
-                let slot = unsafe { &mut *cell_ptr(&self.value) };
-                let value: &T = slot.write(value);
+                unsafe { cell_ptr(&self.value).cast::<T>().write(value) };
                 // Release: the value's bytes are seen by every acquire of DONE.
                 self.state.store(DONE, Ordering::Release);
-                Ok(value)
+                // SAFETY: the initialized slot is now shared forever. Borrow it as readers do.
+                Ok(unsafe { (*cell_ptr_const(&self.value)).assume_init_ref() })
             }
             Err(error) => {
                 self.state.store(EMPTY, Ordering::Release);
@@ -436,7 +444,7 @@ impl<T, Y: Yield> OnceCell<T, Y> {
         // So that `drop` does not drop it again.
         *self.state.get_mut() = EMPTY;
         // SAFETY: DONE meant the value was written; it is read out once, the state now EMPTY.
-        made.then(|| unsafe { (*cell_ptr(&self.value)).assume_init_read() })
+        made.then(|| unsafe { (*cell_ptr_const(&self.value)).assume_init_read() })
     }
 }
 
@@ -466,6 +474,32 @@ mod tests {
         fn yield_now(&self) {
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn constructors_preserve_exclusive_references() {
+        struct Borrowed<'a>(&'a mut u32);
+        impl Yield for Borrowed<'_> {
+            fn yield_now(&self) {}
+        }
+
+        let (mut value, mut first, mut second) = (0, 0, 0);
+        let mut lock = SpinMutex::new(SpinMutexOpts {
+            name: "test.spin.borrow",
+            value: &mut value,
+            yielder: Borrowed(&mut first),
+            ..
+        });
+        **lock.get_mut() = 1;
+        *lock.yielder.0 = 2;
+        let cell = OnceCell::<(), _>::new(OnceCellOpts {
+            name: "test.once.borrow",
+            yielder: Borrowed(&mut second),
+            ..
+        });
+        *cell.yielder.0 = 3;
+        drop(cell);
+        assert_eq!((value, first, second), (1, 2, 3));
     }
 
     /// A `static` of each, made as a constant.
@@ -566,6 +600,26 @@ mod tests {
         assert!(cell.get_or_try_init(|| Ok::<u32, (u32, &str)>(5)).ok().copied() == Some(5));
         assert_eq!(cell.into_inner(), Some(5));
         assert_eq!(TABLE[1].get(), None);
+    }
+
+    #[test]
+    fn initializing_reference_survives_shared_reads() {
+        let cell = OnceCell::new(OnceCellOpts { name: "test.once.readers", yielder: OsYield, .. });
+        let Ok(first) = cell.get_or_try_init(|| Ok::<u32, ()>(42)) else {
+            panic!("initialization failed");
+        };
+        let second = cell.get().expect("published");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let Ok(third) = cell.get_or_try_init(|| Ok::<u32, ()>(99)) else {
+                    panic!("published value unavailable");
+                };
+                assert!(core::ptr::eq(first, third));
+                assert_eq!(*third, 42);
+            });
+        });
+        assert!(core::ptr::eq(first, second));
+        assert_eq!((*first, *second), (42, 42));
     }
 
     /// A made value is dropped once, by the cell's drop or by `into_inner`'s owner.

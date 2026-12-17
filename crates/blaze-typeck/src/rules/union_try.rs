@@ -19,7 +19,7 @@
 //!    [`UnionPat::Variant`] / [`UnionPat::Residual`], and verifying exhaustiveness and arm
 //!    reachability via [`check_match_exhaustiveness`].
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_ty::type_set::erase_regions;
 use blaze_ty::union_ty::{
     MatchArm, MatchArmKind, MatchExhaustiveness, NarrowResult, TryWidenPlan, UnionError, UnionTy,
@@ -35,6 +35,8 @@ use crate::ids::{ExprId, PatId};
 pub enum UnionTryError {
     /// Underlying structural union error (`NotSubset`, `RefCannotWiden`, `UnknownMember`, ...).
     Union(UnionError),
+    Allocation(crate::AllocationCause),
+    TagOverflow(blaze_own::blaze_int::Narrowed),
     /// Enclosing return error type is not a structural union.
     TargetNotUnion { target: Ty },
 }
@@ -87,13 +89,14 @@ pub fn check_union_try_sites<'a>(
     cx: &mut TyCx<'_>,
     sites: &[(ExprId, Ty, Ty)],
     dst_union: &UnionTy<'_>,
-    alloc: Alloc<'a>,
-) -> Result<Vec<UnionTryDecision<'a>, Alloc<'a>>, UnionTryError> {
-    let mut decisions = Vec::with_capacity_in(sites.len(), alloc);
+) -> Result<Vec<UnionTryDecision<'a>>, UnionTryError> using alloc: Alloc<'a> {
+    let mut decisions = crate::scratch_vec(alloc);
     for &(expr, ok_ty, src_err) in sites {
-        decisions.push(check_union_try_operator(cx, expr, ok_ty, src_err, dst_union, alloc)?);
+        let decision = check_union_try_operator(cx, expr, ok_ty, src_err, dst_union, alloc)?;
+        decisions.try_push(decision)
+            .map_err(|r| UnionTryError::Allocation(r.why.into()))?;
     }
-    Ok(decisions)
+    Ok(LinearGuard::dismiss(decisions))
 }
 
 /// One arm passed to [`check_union_match_narrowing`].
@@ -124,13 +127,20 @@ pub struct UnionMatchArmDecision<'a> {
 
 /// Complete flow-sensitive narrowing and exhaustiveness outcome for a `match` over a [`UnionTy`].
 #[derive(Debug)]
+#[blaze::linear]
 pub struct UnionMatchDecision<'a> {
     /// Per-arm flow-sensitive narrowing decisions in source order.
-    pub arms: Vec<UnionMatchArmDecision<'a>, Alloc<'a>>,
+    pub arms: Vec<UnionMatchArmDecision<'a>>,
     /// Exhaustiveness and dead-arm verdict computed by [`check_match_exhaustiveness`].
     pub exhaustiveness: MatchExhaustiveness<Alloc<'a>>,
     /// Uncovered residual state after the final arm (`NarrowResult::Empty` iff exhaustive).
     pub final_remaining: NarrowResult<'a>,
+}
+
+impl DropWith<Alloc<'_>> for UnionMatchDecision<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.arms.drop_with(alloc);
+    }
 }
 
 /// Checks a `match` expression over a structural [`UnionTy`] with flow-sensitive arm narrowing.
@@ -146,66 +156,62 @@ pub fn check_union_match_narrowing<'a>(
     cx: &mut TyCx<'_>,
     scrutinee: &UnionTy<'_>,
     arms: &[UnionMatchArmInput],
-    alloc: Alloc<'a>,
-) -> Result<UnionMatchDecision<'a>, UnionTryError> {
+) -> Result<UnionMatchDecision<'a>, UnionTryError> using alloc: Alloc<'a> {
     let scratch = cx.tys.allocator();
 
-    let mut raw_arms: Vec<MatchArm, Alloc<'_>> = Vec::with_capacity_in(arms.len(), scratch);
-    for input in arms {
-        raw_arms.push(input.arm);
-    }
+    let mut raw_arms = crate::scratch_vec::<MatchArm>(scratch);
+    with alloc = scratch { raw_arms.try_extend_from_iter(arms.iter().map(|input| input.arm)) }
+        .map_err(|cause| UnionTryError::Allocation(cause.into()))?;
     let exhaustiveness = check_match_exhaustiveness(cx, scrutinee, &raw_arms, alloc)?;
 
     let member_count = scrutinee.len();
-    let mut keep: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(member_count, scratch);
-    keep.resize(member_count, true);
+    let mut keep = crate::scratch_vec::<bool>(scratch);
+    with alloc = scratch { keep.try_resize(member_count, true) }
+        .map_err(|cause| UnionTryError::Allocation(cause.into()))?;
     let mut remaining_count = member_count;
 
-    let mut arm_decisions: Vec<UnionMatchArmDecision<'a>, Alloc<'a>> =
-        Vec::with_capacity_in(arms.len(), alloc);
+    let mut arm_decisions = crate::scratch_vec(alloc);
 
     for input in arms {
-        match input.arm.kind {
+        let decision = match input.arm.kind {
             MatchArmKind::Member(ty) => {
                 let key = erase_regions(cx, ty, scratch);
                 let Some(tag_u16) = scrutinee.tag_of_key(key) else {
                     return Err(UnionError::UnknownMember { key }.into());
                 };
                 let pos = usize::from(tag_u16);
-                let is_live = keep.get(pos).copied().unwrap_or(false);
-                if !is_live {
+                let live = keep.get_mut(pos).ok_or(UnionError::UnknownMember { key })?;
+                if !*live {
                     let remaining_after = scrutinee.narrow_keep_mask(&keep, alloc);
-                    arm_decisions.push(UnionMatchArmDecision {
+                    UnionMatchArmDecision {
                         pat: input.pat,
                         union_pat: None,
                         bound_ty: NarrowResult::Empty,
                         remaining_after,
-                    });
+                    }
                 } else {
-                    let member_ty = scrutinee.members().get(pos).map_or(ty, |m| m.ty);
+                    let member_ty = scrutinee.members().get(pos).ok_or(UnionError::UnknownMember { key })?.ty;
                     if !input.arm.guarded {
-                        if let Some(slot) = keep.get_mut(pos) {
-                            *slot = false;
-                        }
+                        *live = false;
                         remaining_count = remaining_count.saturating_sub(1);
                     }
                     let remaining_after = scrutinee.narrow_keep_mask(&keep, alloc);
-                    arm_decisions.push(UnionMatchArmDecision {
+                    UnionMatchArmDecision {
                         pat: input.pat,
                         union_pat: Some(UnionPat::Variant(u32::from(tag_u16))),
                         bound_ty: NarrowResult::Single(member_ty),
                         remaining_after,
-                    });
+                    }
                 }
             }
             MatchArmKind::CatchAll => match remaining_count {
                 0 => {
-                    arm_decisions.push(UnionMatchArmDecision {
+                    UnionMatchArmDecision {
                         pat: input.pat,
                         union_pat: None,
                         bound_ty: NarrowResult::Empty,
                         remaining_after: NarrowResult::Empty,
-                    });
+                    }
                 }
                 1 => {
                     let mut sole: Option<(usize, Ty)> = None;
@@ -217,8 +223,9 @@ pub fn check_union_match_narrowing<'a>(
                     }
                     let (union_pat, bound_ty) = match sole {
                         Some((sole_idx, sole_ty)) => {
-                            let tag = u32::try_from(sole_idx).unwrap_or(u32::MAX);
-                            (Some(UnionPat::Variant(tag)), NarrowResult::Single(sole_ty))
+                            let tag = blaze_own::blaze_int::Cast::<usize, u16>::narrow(sole_idx)
+                                .map_err(UnionTryError::TagOverflow)?;
+                            (Some(UnionPat::Variant(u32::from(tag))), NarrowResult::Single(sole_ty))
                         }
                         None => (None, NarrowResult::Empty),
                     };
@@ -229,12 +236,12 @@ pub fn check_union_match_narrowing<'a>(
                         remaining_count = 0;
                     }
                     let remaining_after = scrutinee.narrow_keep_mask(&keep, alloc);
-                    arm_decisions.push(UnionMatchArmDecision {
+                    UnionMatchArmDecision {
                         pat: input.pat,
                         union_pat,
                         bound_ty,
                         remaining_after,
-                    });
+                    }
                 }
                 _ => {
                     let bound_ty = scrutinee.narrow_keep_mask(&keep, alloc);
@@ -245,19 +252,25 @@ pub fn check_union_match_narrowing<'a>(
                         remaining_count = 0;
                     }
                     let remaining_after = scrutinee.narrow_keep_mask(&keep, alloc);
-                    arm_decisions.push(UnionMatchArmDecision {
+                    UnionMatchArmDecision {
                         pat: input.pat,
                         union_pat: Some(UnionPat::Residual),
                         bound_ty,
                         remaining_after,
-                    });
+                    }
                 }
             },
-        }
+        };
+        arm_decisions.try_push(decision)
+            .map_err(|r| UnionTryError::Allocation(r.why.into()))?;
     }
 
     let final_remaining = scrutinee.narrow_keep_mask(&keep, alloc);
-    Ok(UnionMatchDecision { arms: arm_decisions, exhaustiveness, final_remaining })
+    Ok(UnionMatchDecision {
+        arms: LinearGuard::dismiss(arm_decisions),
+        exhaustiveness,
+        final_remaining,
+    })
 }
 
 #[cfg(test)]
@@ -300,9 +313,11 @@ mod tests {
             (ExprId(4), u32_ty, app_err_ty),
         ];
 
-        let Ok(decisions) = check_union_try_sites(&mut cx, &sites, &app_err, alloc) else {
+        let result = with alloc = alloc { check_union_try_sites(&mut cx, &sites, &app_err) };
+        let Ok(decisions) = result else {
             panic!("expected chained `?` widening to succeed");
         };
+        let decisions = crate::zir::Guarded::new(decisions, alloc);
         assert_eq!(decisions.len(), 5);
 
         // 1. IoErr -> InjectMember { target_tag: 0 } + AdjustKind::UnionInject { variant: 0 }
@@ -403,9 +418,11 @@ mod tests {
             UnionMatchArmInput { pat: PatId(1), arm: MatchArm::member(parse_err) },
             UnionMatchArmInput { pat: PatId(2), arm: MatchArm::catch_all() },
         ];
-        let Ok(dec) = check_union_match_narrowing(&mut cx, &u3, &arms, alloc) else {
+        let result = with alloc = alloc { check_union_match_narrowing(&mut cx, &u3, &arms) };
+        let Ok(dec) = result else {
             panic!("expected exhaustive narrowing to succeed");
         };
+        let dec = crate::zir::Guarded::new(dec, alloc);
         assert_eq!(dec.exhaustiveness, MatchExhaustiveness::Exhaustive);
         assert!(matches!(dec.final_remaining, NarrowResult::Empty));
         assert_eq!(dec.arms.len(), 3);
@@ -433,9 +450,11 @@ mod tests {
             UnionMatchArmInput { pat: PatId(10), arm: MatchArm::member(io_err) },
             UnionMatchArmInput { pat: PatId(11), arm: MatchArm::catch_all() },
         ];
-        let Ok(fwd_dec) = check_union_match_narrowing(&mut cx, &u3, &arms_forward, alloc) else {
+        let result = with alloc = alloc { check_union_match_narrowing(&mut cx, &u3, &arms_forward) };
+        let Ok(fwd_dec) = result else {
             panic!("expected residual narrowing to succeed");
         };
+        let fwd_dec = crate::zir::Guarded::new(fwd_dec, alloc);
         assert_eq!(fwd_dec.exhaustiveness, MatchExhaustiveness::Exhaustive);
         assert_eq!(fwd_dec.arms[1].union_pat, Some(UnionPat::Residual));
         let NarrowResult::Union(ref residual_union) = fwd_dec.arms[1].bound_ty else {
@@ -463,9 +482,11 @@ mod tests {
             UnionMatchArmInput { pat: PatId(20), arm: MatchArm::guarded_member(io_err) },
             UnionMatchArmInput { pat: PatId(21), arm: MatchArm::member(parse_err) },
         ];
-        let Ok(inc_dec) = check_union_match_narrowing(&mut cx, &u3, &arms_incomplete, alloc) else {
+        let result = with alloc = alloc { check_union_match_narrowing(&mut cx, &u3, &arms_incomplete) };
+        let Ok(inc_dec) = result else {
             panic!("expected non-exhaustive analysis result");
         };
+        let inc_dec = crate::zir::Guarded::new(inc_dec, alloc);
         let MatchExhaustiveness::MissingMembers(ref missing) = inc_dec.exhaustiveness else {
             panic!("expected MissingMembers");
         };

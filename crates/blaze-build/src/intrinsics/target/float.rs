@@ -52,7 +52,7 @@ pub enum FloatFn {
     Fma,
 }
 
-/// Every function, in the order of [`NAMES`]' rows.
+/// Every function, in declaration order.
 pub const FNS: [FloatFn; 15] = [
     FloatFn::Roundeven,
     FloatFn::Nearbyint,
@@ -82,41 +82,8 @@ pub enum Shape {
     V2F64,
 }
 
-/// Every shape, in the order of [`NAMES`]' columns.
+/// Every shape, in declaration order.
 pub const SHAPES: [Shape; 6] = [Shape::F32, Shape::F64, Shape::V2F32, Shape::V4F32, Shape::V1F64, Shape::V2F64];
-
-/// One row of link names: `llvm.<fn>.<shape>` for every shape, in [`SHAPES`]' order.
-macro_rules! row {
-    ($f:literal) => {
-        [
-            concat!("llvm.", $f, ".f32"),
-            concat!("llvm.", $f, ".f64"),
-            concat!("llvm.", $f, ".v2f32"),
-            concat!("llvm.", $f, ".v4f32"),
-            concat!("llvm.", $f, ".v1f64"),
-            concat!("llvm.", $f, ".v2f64"),
-        ]
-    };
-}
-
-/// The link names: row by [`FNS`], column by [`SHAPES`] (one home for the spelling).
-const NAMES: [[&str; 6]; 15] = [
-    row!("roundeven"),
-    row!("nearbyint"),
-    row!("rint"),
-    row!("fabs"),
-    row!("sqrt"),
-    row!("floor"),
-    row!("ceil"),
-    row!("trunc"),
-    row!("round"),
-    row!("minnum"),
-    row!("maxnum"),
-    row!("minimum"),
-    row!("maximum"),
-    row!("copysign"),
-    row!("fma"),
-];
 
 /// A call of a generic float intrinsic: the function at a shape.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,13 +117,9 @@ impl FloatFn {
         match self {
             FloatFn::Minnum | FloatFn::Maxnum | FloatFn::Minimum | FloatFn::Maximum | FloatFn::Copysign => 2,
             FloatFn::Fma => 3,
-            _ => 1,
+            FloatFn::Roundeven | FloatFn::Nearbyint | FloatFn::Rint | FloatFn::Fabs | FloatFn::Sqrt
+            | FloatFn::Floor | FloatFn::Ceil | FloatFn::Trunc | FloatFn::Round => 1,
         }
-    }
-
-    fn row(self) -> usize {
-        // `FNS` holds every function once.
-        FNS.iter().position(|&f| f == self).expect("every function is in `FNS`")
     }
 }
 
@@ -187,26 +150,91 @@ impl Shape {
             Shape::V1F64 => Some(1),
         }
     }
-
-    fn column(self) -> usize {
-        // `SHAPES` holds every shape once.
-        SHAPES.iter().position(|&s| s == self).expect("every shape is in `SHAPES`")
-    }
 }
 
 impl FloatCall {
     /// The `link_name` the library declares it by.
     pub fn link_name(self) -> &'static str {
-        NAMES[self.func.row()][self.shape.column()]
+        let &[name_f32, name_f64, name_v2f32, name_v4f32, name_v1f64, name_v2f64] = match self.func {
+            FloatFn::Roundeven => &[
+                "llvm.roundeven.f32", "llvm.roundeven.f64", "llvm.roundeven.v2f32",
+                "llvm.roundeven.v4f32", "llvm.roundeven.v1f64", "llvm.roundeven.v2f64",
+            ],
+            FloatFn::Nearbyint => &[
+                "llvm.nearbyint.f32", "llvm.nearbyint.f64", "llvm.nearbyint.v2f32",
+                "llvm.nearbyint.v4f32", "llvm.nearbyint.v1f64", "llvm.nearbyint.v2f64",
+            ],
+            FloatFn::Rint => &[
+                "llvm.rint.f32", "llvm.rint.f64", "llvm.rint.v2f32",
+                "llvm.rint.v4f32", "llvm.rint.v1f64", "llvm.rint.v2f64",
+            ],
+            FloatFn::Fabs => &[
+                "llvm.fabs.f32", "llvm.fabs.f64", "llvm.fabs.v2f32",
+                "llvm.fabs.v4f32", "llvm.fabs.v1f64", "llvm.fabs.v2f64",
+            ],
+            FloatFn::Sqrt => &[
+                "llvm.sqrt.f32", "llvm.sqrt.f64", "llvm.sqrt.v2f32",
+                "llvm.sqrt.v4f32", "llvm.sqrt.v1f64", "llvm.sqrt.v2f64",
+            ],
+            FloatFn::Floor => &[
+                "llvm.floor.f32", "llvm.floor.f64", "llvm.floor.v2f32",
+                "llvm.floor.v4f32", "llvm.floor.v1f64", "llvm.floor.v2f64",
+            ],
+            FloatFn::Ceil => &[
+                "llvm.ceil.f32", "llvm.ceil.f64", "llvm.ceil.v2f32",
+                "llvm.ceil.v4f32", "llvm.ceil.v1f64", "llvm.ceil.v2f64",
+            ],
+            FloatFn::Trunc => &[
+                "llvm.trunc.f32", "llvm.trunc.f64", "llvm.trunc.v2f32",
+                "llvm.trunc.v4f32", "llvm.trunc.v1f64", "llvm.trunc.v2f64",
+            ],
+            FloatFn::Round => &[
+                "llvm.round.f32", "llvm.round.f64", "llvm.round.v2f32",
+                "llvm.round.v4f32", "llvm.round.v1f64", "llvm.round.v2f64",
+            ],
+            FloatFn::Minnum => &[
+                "llvm.minnum.f32", "llvm.minnum.f64", "llvm.minnum.v2f32",
+                "llvm.minnum.v4f32", "llvm.minnum.v1f64", "llvm.minnum.v2f64",
+            ],
+            FloatFn::Maxnum => &[
+                "llvm.maxnum.f32", "llvm.maxnum.f64", "llvm.maxnum.v2f32",
+                "llvm.maxnum.v4f32", "llvm.maxnum.v1f64", "llvm.maxnum.v2f64",
+            ],
+            FloatFn::Minimum => &[
+                "llvm.minimum.f32", "llvm.minimum.f64", "llvm.minimum.v2f32",
+                "llvm.minimum.v4f32", "llvm.minimum.v1f64", "llvm.minimum.v2f64",
+            ],
+            FloatFn::Maximum => &[
+                "llvm.maximum.f32", "llvm.maximum.f64", "llvm.maximum.v2f32",
+                "llvm.maximum.v4f32", "llvm.maximum.v1f64", "llvm.maximum.v2f64",
+            ],
+            FloatFn::Copysign => &[
+                "llvm.copysign.f32", "llvm.copysign.f64", "llvm.copysign.v2f32",
+                "llvm.copysign.v4f32", "llvm.copysign.v1f64", "llvm.copysign.v2f64",
+            ],
+            FloatFn::Fma => &[
+                "llvm.fma.f32", "llvm.fma.f64", "llvm.fma.v2f32",
+                "llvm.fma.v4f32", "llvm.fma.v1f64", "llvm.fma.v2f64",
+            ],
+        };
+        match self.shape {
+            Shape::F32 => name_f32,
+            Shape::F64 => name_f64,
+            Shape::V2F32 => name_v2f32,
+            Shape::V4F32 => name_v4f32,
+            Shape::V1F64 => name_v1f64,
+            Shape::V2F64 => name_v2f64,
+        }
     }
 }
 
 /// The generic float intrinsic whose link name is exactly `link_name`, if any.
 pub fn named(link_name: &str) -> Option<FloatCall> {
-    for (r, row) in NAMES.iter().enumerate() {
-        for (c, name) in row.iter().enumerate() {
-            if *name == link_name {
-                return Some(FloatCall { func: FNS[r], shape: SHAPES[c] });
+    for func in FNS {
+        for shape in SHAPES {
+            let call = FloatCall { func, shape };
+            if call.link_name() == link_name {
+                return Some(call);
             }
         }
     }

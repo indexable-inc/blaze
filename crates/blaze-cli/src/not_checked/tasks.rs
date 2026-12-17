@@ -10,7 +10,7 @@
 //! main.rs `close` prints one line a cause and kind ([`lines`]) and fails the command.
 
 use blaze_drive::Kind;
-use blaze_own::Vec;
+use blaze_run::guarded::GuardedVec;
 use bstd::mem::Frame;
 
 use crate::CliError;
@@ -28,7 +28,7 @@ pub(crate) struct NotRun<'f> {
 /// long as the list, `'f`) and pushed onto `into` with its task's `kind`: nothing is copied (the
 /// tempo check kept 14,489 copies of one cause). Words with more than the one argument are a
 /// typed refusal naming the rule (rule 3): never counted under some other cause.
-pub(crate) fn keep<'f>(into: &mut Vec<NotRun<'f>, &'f Frame>, kind: Kind, words: &'f [u8]) -> Result<(), CliError> {
+pub(crate) fn keep<'f>(into: &mut GuardedVec<'f, NotRun<'f>>, kind: Kind, words: &'f [u8]) -> Result<(), CliError> {
     let refused = CliError::Text { what: "a not-run finding whose words are not its one cause (blaze-cli work.rs `not_run_record`)" };
     if words.contains(&0x1f) {
         return Err(refused);
@@ -43,18 +43,14 @@ pub(crate) fn keep<'f>(into: &mut Vec<NotRun<'f>, &'f Frame>, kind: Kind, words:
 /// it as a note): "not checked because <cause> failed: N <kind> task(s)". Returns how many
 /// tasks were not run.
 pub(crate) fn lines(tasks: &[NotRun<'_>], frame: &Frame, each: &mut dyn FnMut(&str) -> Result<(), CliError>) -> Result<usize, CliError> {
-    let mut sorted: Vec<NotRun<'_>, &Frame> = Vec::with_capacity_in(tasks.len(), frame);
-    sorted.extend(tasks.iter().copied());
+    let mut sorted = GuardedVec::from_slice_in(tasks, blaze_own::Alloc::of(frame));
     sorted.sort_unstable();
     let text = |_: core::fmt::Error| CliError::Text { what: "a not-run line's words" };
-    let mut at = 0usize;
-    while at < sorted.len() {
-        let first = sorted[at];
-        let end = sorted[at..].iter().position(|t| *t != first).map_or(sorted.len(), |n| at + n);
+    for group in crate::adjacent_runs(sorted.as_slice(), |a, b| a == b) {
+        let Some(first) = group.first() else { continue };
         let mut words = bstd::mem::String::new_in(frame);
-        core::fmt::write(&mut words, format_args!("not checked because {} failed: {} {} task(s)", first.cause, end - at, first.kind)).map_err(text)?;
+        core::fmt::write(&mut words, format_args!("not checked because {} failed: {} {} task(s)", first.cause, group.len(), first.kind)).map_err(text)?;
         each(words.as_str())?;
-        at = end;
     }
     Ok(sorted.len())
 }
@@ -68,18 +64,17 @@ mod tests {
     /// its exact count, never a line a task. Prints "test ... ok". Control: print one line a
     /// task in `lines` (`end = at + 1`): five lines come out and the assertion fails.
     #[test]
-    fn one_cause_is_one_line_with_its_count() {
-        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame");
-        let mut kept: blaze_own::Vec<NotRun<'_>, &bstd::mem::Frame> = blaze_own::Vec::new_in(&frame);
+    fn one_cause_is_one_line_with_its_count() -> Result<(), std::boxed::Box<dyn core::error::Error>> {
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)?;
+        let mut kept: super::GuardedVec<'_, NotRun<'_>> = super::GuardedVec::new_in(frame.arena().alloc());
         for cause in ["the crates' inputs", "the crates' inputs", "a lock", "the crates' inputs"] {
-            keep(&mut kept, Kind::BodyCheck, cause.as_bytes()).expect("one cause");
+            keep(&mut kept, Kind::BodyCheck, cause.as_bytes())?;
         }
         let mut out = std::vec::Vec::new();
         let n = lines(&kept, &frame, &mut |line| {
             out.push(std::string::String::from(line));
             Ok(())
-        })
-        .expect("lines");
+        })?;
         let body = Kind::BodyCheck.name();
         assert_eq!(n, 4);
         assert_eq!(
@@ -92,5 +87,6 @@ mod tests {
             Err(other) => panic!("words of another form were refused otherwise: {other}"),
             Ok(()) => panic!("words of another form were counted"),
         }
+        Ok(())
     }
 }

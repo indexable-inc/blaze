@@ -56,7 +56,7 @@
 // Not yet `blaze::std_use`: `extern crate alloc`, `Kept`/`KEPT`, `image::Image`, and the wire/
 // record/frame/place tables stay on `alloc` until callers in `blaze-launch-rt` and `blaze-cli`
 // port to explicit allocators.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -77,6 +77,12 @@ pub mod wire;
 mod tests;
 
 use core::fmt;
+
+pub(crate) use blaze_own::blaze_int::idx as index;
+
+pub(crate) const fn wide(value: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(value)
+}
 
 pub use launch::{Bind, Committed, Config, Edit, Launch, LaunchPlant, Placed, Target, Write};
 
@@ -120,9 +126,25 @@ pub enum Tier {
 pub struct CodeId(pub [u8; 32]);
 
 pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
-pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr = c"BLAZE_LAUNCH_IMAGE";
+pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr = {
+    let name = core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE\0");
+    assert!(name.is_ok(), "invalid launch image variable");
+    match name {
+        Ok(name) => name,
+        // The const assertion rejects malformed literals before this arm.
+        Err(_) => loop {},
+    }
+};
 pub const WARM_BOOT_IMAGE_DIGEST_ENV: &str = "BLAZE_LAUNCH_IMAGE_DIGEST";
-pub const WARM_BOOT_IMAGE_DIGEST_ENV_C: &core::ffi::CStr = c"BLAZE_LAUNCH_IMAGE_DIGEST";
+pub const WARM_BOOT_IMAGE_DIGEST_ENV_C: &core::ffi::CStr = {
+    let name = core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE_DIGEST\0");
+    assert!(name.is_ok(), "invalid launch image digest variable");
+    match name {
+        Ok(name) => name,
+        // The const assertion rejects malformed literals before this arm.
+        Err(_) => loop {},
+    }
+};
 /// The maximum byte length of a BZEX01 image, embedded or on disk.
 pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;
 /// A bundled BZEX01 image enters through C `main(argc, argv)`.
@@ -145,14 +167,11 @@ pub const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
 pub const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
 /// Combined 32-byte initial unpatched stub slot header (`STUB_SLOT_MAGIC || STUB_SLOT_UNPATCHED`).
 pub const STUB_SLOT_UNPATCHED_HEADER: [u8; 32] = {
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 16 {
-        out[i] = STUB_SLOT_MAGIC[i];
-        out[16 + i] = STUB_SLOT_UNPATCHED[i];
-        i += 1;
-    }
-    out
+    let mut header = [0u8; 32];
+    let (magic, state) = header.split_at_mut(STUB_SLOT_MAGIC.len());
+    magic.copy_from_slice(STUB_SLOT_MAGIC);
+    state.copy_from_slice(STUB_SLOT_UNPATCHED);
+    header
 };
 
 /// Bytes of the code area, by offset from where the driver mapped it.
@@ -163,8 +182,9 @@ pub struct Range {
 }
 
 impl Range {
+    /// Exclusive end, saturating at `u64::MAX` for an unrepresentable range.
     pub fn end(&self) -> u64 {
-        self.at + self.len
+        self.at.saturating_add(self.len)
     }
 
     /// Whether a thread with `frame` is in this range. A program counter is in `[at, end)`. A
@@ -172,9 +192,10 @@ impl Range {
     /// and it is the end itself when the call is the range's last instruction (a call that
     /// does not return), where the next range may begin.
     pub fn holds(&self, frame: Frame) -> bool {
+        let Some(end) = self.at.checked_add(self.len) else { return false };
         match frame.kind {
-            FrameKind::Pc => frame.at >= self.at && frame.at < self.end(),
-            FrameKind::Return => frame.at > self.at && frame.at <= self.end(),
+            FrameKind::Pc => frame.at >= self.at && frame.at < end,
+            FrameKind::Return => frame.at > self.at && frame.at <= end,
         }
     }
 }

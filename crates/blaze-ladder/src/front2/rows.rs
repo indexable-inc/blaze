@@ -38,8 +38,23 @@ use std::alloc::Global;
 use blaze_hash::cap::Map;
 use blaze_own::{DropWith, Erased, LinearGuard, SharedSegs};
 
-/// The most rows one table holds (rule 18): a table past it stops naming it.
+/// Maximum number of published rows, including replacements.
 const MOST_ROWS: usize = 1 << 22;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowsError {
+    Full { max: usize },
+    ReentrantInsert,
+}
+
+impl core::fmt::Display for RowsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Full { max } => write!(f, "a heads store's table is past its {max} rows (front2 rows.rs `MOST_ROWS`)"),
+            Self::ReentrantInsert => f.write_str("a heads store's table was filed while another insert into it was filing (front2 rows.rs)"),
+        }
+    }
+}
 
 type RowIndex<K, A> = LinearGuard<(Map<K, u32>, A), fn((Map<K, u32>, A))>;
 
@@ -67,7 +82,7 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     }
 
     fn row(&self, i: u32) -> Option<&(K, V)> {
-        self.rows.get(i as usize)
+        self.rows.get(usize::try_from(i).ok()?)
     }
 
     /// The live row of `k`.
@@ -82,34 +97,36 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
 
     /// Files `v` as `k`'s row: a new row, so every reference to the row it replaces (returned)
     /// still reads what it read.
-    pub fn insert(&self, k: K, v: V) -> Option<&V> {
+    pub fn insert(&self, k: K, v: V) -> Result<Option<&V>, RowsError> {
+        // Acquire the index before publishing, including during a reentrant hash callback.
+        let mut index = self.at.try_borrow_mut().map_err(|_| RowsError::ReentrantInsert)?;
         let filed = self.rows.len();
-        if filed >= MOST_ROWS {
-            panic!("a heads store's table is past its {MOST_ROWS} rows (front2 rows.rs `MOST_ROWS`)");
-        }
-        // The one appender: every insert takes it and drops it before returning, and the table
-        // is not `Sync`, so another is never out here.
-        let Some(mut appender) = self.rows.appender() else {
-            panic!("a heads store's table was filed while another insert into it was filing (front2 rows.rs)");
+        let i = match u32::try_from(filed) {
+            Ok(i) if filed < MOST_ROWS => i,
+            Ok(_) | Err(_) => return Err(RowsError::Full { max: MOST_ROWS }),
         };
-        let i = appender.push((k, v));
+        let mut appender = self.rows.appender().ok_or(RowsError::ReentrantInsert)?;
+        appender.push((k, v));
         drop(appender);
-        // `i` is `filed`, below `MOST_ROWS` (2^22), so it fits.
-        let i = i as u32;
-        let mut index = self.at.borrow_mut();
         let (at, storage) = &mut **index;
         let erased = Erased::new(&*storage);
-        let old = with alloc = erased.handle() { at.insert(k, i) }?;
-        self.row(old).map(|(_, v)| v)
+        let old = with alloc = erased.handle() { at.insert(k, i) };
+        Ok(old.and_then(|old| self.row(old)).map(|(_, v)| v))
     }
 
-    /// Files `v` as `k`'s row unless `k` has one already, which stays (a map's
-    /// `entry(k).or_insert(v)`); returns the live row.
-    pub fn insert_absent(&self, k: K, v: V) -> Option<&V> {
-        if !self.contains_key(&k) {
-            self.insert(k, v);
+    /// File only a missing key and return its live row.
+    pub fn insert_absent(&self, k: K, v: V) -> Result<Option<&V>, RowsError> {
+        let current = self.live_index(&k)?;
+        if let Some(i) = current {
+            return Ok(self.row(i).map(|(_, v)| v));
         }
-        self.get(&k)
+        self.insert(k, v)?;
+        Ok(self.get(&k))
+    }
+
+    fn live_index(&self, k: &K) -> Result<Option<u32>, RowsError> {
+        let index = self.at.try_borrow().map_err(|_| RowsError::ReentrantInsert)?;
+        Ok(index.0.get(k).copied())
     }
 
     /// Takes `k` out of the index: its row stays where it is (an answer may hold it), and is
@@ -121,10 +138,10 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
 
     /// Temporarily overrides `k`'s live row with `v`, returning the previous row index so
     /// [`Self::restore_override`] can restore `k` to its original row without copying it.
-    pub fn push_override(&self, k: K, v: V) -> Option<u32> {
-        let prev = self.at.borrow().0.get(&k).copied();
-        let _ = self.insert(k, v);
-        prev
+    pub fn push_override(&self, k: K, v: V) -> Result<Option<u32>, RowsError> {
+        let prev = self.live_index(&k)?;
+        self.insert(k, v)?;
+        Ok(prev)
     }
 
     /// Restores `k`'s live index to `prev` (removing `k` if `prev` is `None`).
@@ -155,7 +172,11 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// The live rows, in the order filed; rows filed while iterating are not seen.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
         let filed = self.rows.len();
-        (0..filed).filter_map(move |i| self.rows.get(i).map(|row| (i, row))).filter(move |(i, (k, _))| self.at.borrow().0.get(k) == Some(&(*i as u32))).map(|(_, (k, v))| (k, v))
+        (0..filed).filter_map(move |i| {
+            let (k, v) = self.rows.get(i)?;
+            let &live = self.at.borrow().0.get(k)?;
+            (usize::try_from(live) == Ok(i)).then_some((k, v))
+        })
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
@@ -181,19 +202,6 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     }
 }
 
-/// `rows[&k]`, as a map's: the caller has checked `k` is filed; a key that is not stops naming it.
-impl<K: Copy + Eq + Hash + core::fmt::Debug, V, A: Allocator + Copy> core::ops::Index<&K> for Rows<K, V, A> {
-    type Output = V;
-
-    #[track_caller]
-    fn index(&self, k: &K) -> &V {
-        match self.get(k) {
-            Some(v) => v,
-            None => panic!("no row is filed for {k:?}"),
-        }
-    }
-}
-
 impl<K: Copy + Eq + Hash + core::fmt::Debug, V: core::fmt::Debug, A: Allocator + Copy> core::fmt::Debug for Rows<K, V, A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
@@ -208,7 +216,7 @@ const FIRST_ROOM: usize = 64;
 
 /// The most buffers one column is ever grown through: each growth at least doubles the room
 /// from [`FIRST_ROOM`] (2^6) to at most [`MOST_ENTRIES`] (2^26), so 21 are ever used.
-const BUFFERS: usize = 32;
+const BUFFERS: usize = 21;
 
 /// A type table's column (blaze-typeck `Stable`, the `&self` form of `PortableTys`), in the
 /// allocator it was made with: contiguous (the type table reads it as one slice), and nothing it
@@ -221,9 +229,9 @@ const BUFFERS: usize = 32;
 /// per doubling; a column that interns nothing allocates nothing. Past [`MOST_ENTRIES`], or
 /// memory that cannot be had, is `Full`.
 pub struct StableColumn<T: Copy, A: Allocator> {
-    /// Each buffer ever grown to, oldest first, with its room: the last holds every entry,
+    /// Each buffer ever grown to, oldest first, with its original layout: the last holds every entry,
     /// each older one a prefix of them. `count` of them are set.
-    bufs: RefCell<[(*mut T, usize); BUFFERS]>,
+    bufs: RefCell<[(NonNull<T>, Layout); BUFFERS]>,
     count: Cell<usize>,
     /// Entries written: the first `len` of the last buffer.
     len: Cell<usize>,
@@ -233,14 +241,23 @@ pub struct StableColumn<T: Copy, A: Allocator> {
 impl<T: Copy, A: Allocator> StableColumn<T, A> {
     /// An empty column in `alloc`: nothing is allocated until an entry is.
     pub fn new_in(alloc: A) -> StableColumn<T, A> {
-        StableColumn { bufs: RefCell::new([(core::ptr::null_mut(), 0); BUFFERS]), count: Cell::new(0), len: Cell::new(0), alloc }
+        let empty = (NonNull::<T>::dangling(), Layout::new::<[T; 0]>());
+        StableColumn { bufs: RefCell::new([empty; BUFFERS]), count: Cell::new(0), len: Cell::new(0), alloc }
     }
 
     /// The live buffer and its room; `(null, 0)` before the first entry.
     fn live(&self) -> (*mut T, usize) {
         match self.count.get() {
             0 => (core::ptr::null_mut(), 0),
-            n => self.bufs.borrow()[n - 1],
+            n => {
+                let Some(&(at, layout)) = self.bufs.borrow().get(n - 1) else {
+                    return (core::ptr::null_mut(), 0);
+                };
+                // One zero-sized allocation can hold the entire bounded column.
+                let width = core::mem::size_of::<T>();
+                let room = if width == 0 { MOST_ENTRIES } else { layout.size() / width };
+                (at.as_ptr(), room)
+            }
         }
     }
 }
@@ -256,21 +273,34 @@ impl<T: Copy, A: Allocator> blaze_typeck::Stable<T> for StableColumn<T, A> {
         let (mut at, room) = self.live();
         if end > room {
             let count = self.count.get();
-            if count == BUFFERS {
+            if count >= BUFFERS || (len > 0 && at.is_null()) {
                 return Err(blaze_typeck::Full);
             }
             let grown = room.saturating_mul(2).max(end).max(FIRST_ROOM).min(MOST_ENTRIES);
             let layout = Layout::array::<T>(grown).map_err(|_| blaze_typeck::Full)?;
-            let made = self.alloc.allocate(layout).map_err(|_| blaze_typeck::Full)?.cast::<T>().as_ptr();
+            let made = self.alloc.allocate(layout).map_err(|_| blaze_typeck::Full)?.cast::<T>();
+            if self.len.get() != len {
+                // SAFETY: a reentrant extend published a newer prefix. This
+                // allocation has never been published and still belongs to us.
+                unsafe { self.alloc.deallocate(made.cast::<u8>(), layout) };
+                return Err(blaze_typeck::Full);
+            }
             if len > 0 {
                 // SAFETY: `at` is the live buffer, whose first `len` entries are written
                 // (below, on earlier extends); `made` is a fresh allocation of `grown >= end >
                 // len` entries, so the two do not overlap and both are aligned for `T`.
-                unsafe { core::ptr::copy_nonoverlapping(at, made, len) };
+                unsafe { core::ptr::copy_nonoverlapping(at, made.as_ptr(), len) };
             }
-            self.bufs.borrow_mut()[count] = (made, grown);
+            let mut bufs = self.bufs.borrow_mut();
+            let Some(slot) = bufs.get_mut(count) else {
+                drop(bufs);
+                // SAFETY: this fresh buffer was never published.
+                unsafe { self.alloc.deallocate(made.cast::<u8>(), layout) };
+                return Err(blaze_typeck::Full);
+            };
+            *slot = (made, layout);
             self.count.set(count + 1);
-            at = made;
+            at = made.as_ptr();
         }
         // SAFETY: the live buffer `at` has room for `end` entries; slots `len..end` are past
         // every slice handed out of it (each ends at the `len` of its time, at most this one)
@@ -288,65 +318,39 @@ impl<T: Copy, A: Allocator> blaze_typeck::Stable<T> for StableColumn<T, A> {
         }
         // SAFETY: the first `len` entries of the live buffer are written and never written
         // again (a growth copies them into a new buffer and leaves these as they are), and a
-        // buffer is freed only when the column drops (`&mut self`), so they outlive `&self`.
+        // buffer is freed only on clear or drop (`&mut self`), so they outlive `&self`.
         unsafe { core::slice::from_raw_parts(at, self.len.get()) }
     }
 
     fn clear(&mut self) {
+        // Keep only a small live buffer. Move it outside the suffix to release.
         let count = self.count.get();
-        let Some(last_idx) = count.checked_sub(1) else {
-            return;
-        };
-        let bufs = self.bufs.get_mut();
-        if let Some(prefix) = bufs.get(..last_idx) {
-            for &(at, room) in prefix {
-                let (Some(at), Ok(layout)) = (NonNull::new(at), Layout::array::<T>(room)) else { continue };
-                // SAFETY: allocated by `self.alloc` in `extend` with `room` entries of `T`,
-                // freed once here; `&mut self`: no slice of it is left. `T: Copy`.
-                unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
-            }
+        let keep = count != 0 && self.live().1 <= 2048;
+        if keep {
+            self.bufs.get_mut().swap(0, count - 1);
         }
-        let Some((last_at, last_room)) = bufs.get(last_idx).copied() else {
-            self.count.set(0);
-            self.len.set(0);
-            return;
-        };
-        if last_room <= 2048 {
-            if let Some(first) = bufs.first_mut() {
-                *first = (last_at, last_room);
-            }
-            if let Some(rest) = bufs.get_mut(1..count) {
-                for slot in rest {
-                    *slot = (core::ptr::null_mut(), 0);
-                }
-            }
-            self.count.set(1);
-        } else {
-            if let (Some(at), Ok(layout)) = (NonNull::new(last_at), Layout::array::<T>(last_room)) {
-                // SAFETY: allocated by `self.alloc` in `extend` with `last_room` entries of `T`.
-                unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
-            }
-            if let Some(used) = bufs.get_mut(..count) {
-                for slot in used {
-                    *slot = (core::ptr::null_mut(), 0);
-                }
-            }
-            self.count.set(0);
-        }
+        self.release_suffix(usize::from(keep));
+    }
+}
+
+impl<T: Copy, A: Allocator> StableColumn<T, A> {
+    fn release_suffix(&mut self, keep: usize) {
+        // Retire the suffix before invoking the allocator. Even on unwind a
+        // subsequent clear or drop must never free a block a second time.
+        let count = self.count.replace(keep);
         self.len.set(0);
+        for &(at, layout) in self.bufs.get_mut().iter().take(count).skip(keep) {
+            // SAFETY: each retired slot is an allocation from extend with its
+            // original layout and allocator. The exclusive borrow rules out
+            // outstanding views, and T: Copy needs no destructor.
+            unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
+        }
     }
 }
 
 impl<T: Copy, A: Allocator> Drop for StableColumn<T, A> {
     fn drop(&mut self) {
-        let count = self.count.get();
-        for &(at, room) in &self.bufs.get_mut()[..count] {
-            let (Some(at), Ok(layout)) = (NonNull::new(at), Layout::array::<T>(room)) else { continue };
-            // SAFETY: allocated by `self.alloc` in `extend` with exactly this layout (`room`
-            // entries of `T`), freed once here; `&mut self`: no slice of it is left. The
-            // entries are `Copy`, so nothing is dropped.
-            unsafe { self.alloc.deallocate(at.cast::<u8>(), layout) };
-        }
+        self.release_suffix(0);
     }
 }
 
@@ -370,7 +374,28 @@ mod tests {
     use blaze_typeck::{CheckError, List, Malformed, OwnTys, PNode, PTy, PTys, PortableTys};
     use crate::guarded::{Covariant, guard};
 
-    use super::*;
+    use super::{Global, Rows, RowsError, StableColumn, stable_tys};
+
+    #[test]
+    fn clear_reuses_only_the_small_live_column_buffer() {
+        use blaze_typeck::Stable;
+
+        let mut column = StableColumn::new_in(Global);
+        assert_eq!(column.extend(&[1u8; 64]), Ok(0));
+        assert_eq!(column.extend(&[2; 64]), Ok(64));
+        let live = column.as_slice().as_ptr();
+        column.clear();
+        assert!(column.as_slice().is_empty());
+        assert_eq!(column.extend(&[3]), Ok(0));
+        assert_eq!(column.as_slice().as_ptr(), live);
+        assert_eq!(column.as_slice(), &[3]);
+        assert_eq!(column.extend(&[4; 2048]), Ok(1));
+        column.clear();
+        assert_eq!(column.count.get(), 0);
+        column.clear();
+        assert_eq!(column.extend(&[5]), Ok(0));
+        assert_eq!(column.as_slice(), &[5]);
+    }
 
     /// A type table over stable columns interns as one over owned columns does (equal ids,
     /// equal tables), through `&self`, while a view taken first still reads what it read; the
@@ -379,21 +404,21 @@ mod tests {
     #[test]
     fn a_stable_type_table_interns_alike_through_a_shared_borrow() {
         let g = blaze_own::testing::heap().alloc();
-        let stable = stable_tys(g).expect("the stable table");
+        let stable = crate::must_ok(stable_tys(g), "the stable table");
         let mut owned = PortableTys::new_in(g);
         let unit = PNode::Tuple(blaze_typeck::List::EMPTY);
-        let first = stable.intern_shared(unit).expect("interned");
-        assert_eq!(owned.intern(unit).expect("interned"), first);
+        let first = crate::must_ok(stable.intern_shared(unit), "interned");
+        assert_eq!(crate::must_ok(owned.intern(unit), "interned"), first);
         let held = stable.view();
         let held_len = held.len();
         let mut last = first;
         for i in 0..50_000u32 {
-            let list = stable.intern_list_shared(&[last, first]).expect("a list");
-            assert_eq!(owned.intern_list(&[last, first]).expect("a list"), list);
+            let list = crate::must_ok(stable.intern_list_shared(&[last, first]), "a list");
+            assert_eq!(crate::must_ok(owned.intern_list(&[last, first]), "a list"), list);
             let n = PNode::Tuple(list);
-            last = stable.intern_shared(n).expect("interned");
-            assert_eq!(owned.intern(n).expect("interned"), last);
-            assert_eq!(stable.intern_shared(n).expect("again"), last, "hash-consed at {i}");
+            last = crate::must_ok(stable.intern_shared(n), "interned");
+            assert_eq!(crate::must_ok(owned.intern(n), "interned"), last);
+            assert_eq!(crate::must_ok(stable.intern_shared(n), "again"), last, "hash-consed at {i}");
         }
         assert!(stable == owned, "equal tables");
         // The view taken before 100,000 interns: its length and node as they were.
@@ -414,28 +439,28 @@ mod tests {
     #[test]
     fn a_view_taken_before_an_import_reads_it() {
         let g = blaze_own::testing::heap().alloc();
-        let stable = stable_tys(g).expect("the stable table");
+        let stable = crate::must_ok(stable_tys(g), "the stable table");
         let mut owned = PortableTys::new_in(g);
         let unit = PNode::Tuple(List::EMPTY);
-        let first = stable.intern_shared(unit).expect("interned");
-        assert_eq!(owned.intern(unit).expect("interned"), first);
+        let first = crate::must_ok(stable.intern_shared(unit), "interned");
+        assert_eq!(crate::must_ok(owned.intern(unit), "interned"), first);
         let old = stable.view();
         let old_len = old.len();
         let seeded = OwnTys::in_base(g);
-        let body_view = seeded.view(&stable).expect("a seeded body's view");
+        let body_view = crate::must_ok(seeded.view(&stable), "a seeded body's view");
         let mut made = guard(Vec::new(), g);
         let mut last = first;
         for _ in 0..1_000u32 {
-            let list = stable.intern_list_shared(&[last, first]).expect("a list");
-            let t = stable.intern_shared(PNode::Tuple(list)).expect("interned");
-            assert_eq!(owned.intern_list(&[last, first]).expect("a list"), list);
-            assert_eq!(owned.intern(PNode::Tuple(list)).expect("interned"), t);
+            let list = crate::must_ok(stable.intern_list_shared(&[last, first]), "a list");
+            let t = crate::must_ok(stable.intern_shared(PNode::Tuple(list)), "interned");
+            assert_eq!(crate::must_ok(owned.intern_list(&[last, first]), "a list"), list);
+            assert_eq!(crate::must_ok(owned.intern(PNode::Tuple(list)), "interned"), t);
             with alloc = g { made.0.push((t, list)) };
             last = t;
         }
         // (b) Dense and unique: the k-th type made is `PTy(k + 1)`, after `()`.
         for (k, &(t, _)) in made.0.iter().enumerate() {
-            assert_eq!(t.0 as usize, k + 1, "ids dense and unique");
+            assert_eq!(usize::try_from(t.0), Ok(k + 1), "ids dense and unique");
         }
         let fresh = stable.view();
         let owned_view = owned.view();
@@ -467,6 +492,18 @@ mod tests {
         assert!(matches!(snapshot.list(made.0[0].1), Err(CheckError::Malformed(Malformed::List { .. }))), "a late list past a snapshot is refused");
     }
 
+    #[test]
+    fn reentrant_insert_preserves_live_row() {
+        let rows = Rows::new_in(blaze_own::testing::heap().alloc());
+        assert_eq!(rows.insert(1, 10), Ok(None));
+        let appender = crate::must_some(rows.rows.appender(), "exclusive appender");
+        assert_eq!(rows.push_override(1, 20), Err(RowsError::ReentrantInsert));
+        assert_eq!(rows.insert_absent(2, 30), Err(RowsError::ReentrantInsert));
+        drop(appender);
+        assert_eq!(rows.get(&1), Some(&10));
+        assert_eq!(rows.len(), 1);
+    }
+
     /// A row read before many more are filed (past the first commit, and past the index map's
     /// growth), replaced and removed, is still at its address with its value: the property the
     /// on-the-spot head rests on. The control: the same through a `Vec` moves the row.
@@ -475,26 +512,27 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let rows = Rows::new_in(g);
         with alloc = g {
-            rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc));
+            crate::must_ok(rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc)), "file row");
         }
-        let held = rows.get(&1).expect("filed");
-        let at = held as *const _ as usize;
-        let data = held.as_ptr() as usize;
+        let held = crate::must_some(rows.get(&1), "filed");
+        let at = core::ptr::from_ref(held);
+        let data = held.as_ptr();
         for k in 2..100_000u64 {
             with alloc = g {
-                rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc));
+                crate::must_ok(rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc)), "file row");
             }
         }
         let replaced = with alloc = g {
             rows.insert(1, Covariant::new(Vec::from_slice(&[1u64]), alloc))
-        }.expect("the old row");
-        assert_eq!(replaced as *const _ as usize, at);
+        };
+        let replaced = crate::must_some(crate::must_ok(replaced, "replace row"), "the old row");
+        assert_eq!(core::ptr::from_ref(replaced), at);
         assert_eq!(rows.get(&1).map(|v| &v[..]), Some(&[1u64][..]));
         assert!(rows.remove(&5).is_some());
         assert!(!rows.contains_key(&5));
         // The reference taken first reads its row unchanged, at the same address.
-        assert_eq!(held as *const _ as usize, at);
-        assert_eq!(held.as_ptr() as usize, data);
+        assert_eq!(core::ptr::from_ref(held), at);
+        assert_eq!(held.as_ptr(), data);
         assert_eq!(&held[..], &[7, 8, 9]);
         assert_eq!(rows.len(), 99_998);
         // Live rows only, in the order filed: the replaced row of 1 and the removed 5 are not.
@@ -506,9 +544,9 @@ mod tests {
         with alloc = g {
             let mut v = guard(Vec::with_capacity(1), alloc);
             v.0.push(0u64);
-            let before = v.0.as_ptr() as usize;
+            let before = v.0.as_ptr();
             v.0.extend_from_iter(1..100_000u64);
-            assert_ne!(v.0.as_ptr() as usize, before);
+            assert_ne!(v.0.as_ptr(), before);
         }
     }
 }

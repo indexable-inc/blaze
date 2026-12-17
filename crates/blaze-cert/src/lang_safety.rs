@@ -125,12 +125,9 @@ impl TransitionSystem for BorrowRegionMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let slot_state = state[0];
-        let shared_count = state[1];
-        let mut_active = state[2];
-        let slot_region = state[3];
-        let max_ref_region = state[4];
-        let ub_flag = state[5];
+        let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let zero = b.bv_const(0, 8);
         let c0 = b.cmp(BvCmp::Eq, slot_state, zero);
@@ -143,12 +140,9 @@ impl TransitionSystem for BorrowRegionMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let slot_state = state[0];
-        let shared_count = state[1];
-        let mut_active = state[2];
-        let slot_region = state[3];
-        let max_ref_region = state[4];
-        let ub_flag = state[5];
+        let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -210,22 +204,17 @@ impl TransitionSystem for BorrowRegionMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let slot_state = state[0];
-        let shared_count = state[1];
-        let mut_active = state[2];
-        let slot_region = state[3];
-        let max_ref_region = state[4];
-        let ub_flag = state[5];
+        let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
-        let op = event[0];
-        let target_region = event[1];
+        let &[op, target_region] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_slot_state = next_state[0];
-        let n_shared_count = next_state[1];
-        let n_mut_active = next_state[2];
-        let n_slot_region = next_state[3];
-        let n_max_ref_region = next_state[4];
-        let n_ub_flag = next_state[5];
+        let &[n_slot_state, n_shared_count, n_mut_active, n_slot_region, n_max_ref_region, n_ub_flag] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -452,10 +441,9 @@ impl TransitionSystem for LinearResourceMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let st = state[0];
-        let count = state[1];
-        let leaked = state[2];
-        let dbl = state[3];
+        let &[st, count, leaked, dbl] = state else {
+            return b.invalid_pred();
+        };
         let zero = b.bv_const(0, 8);
         let c0 = b.cmp(BvCmp::Eq, st, zero);
         let c1 = b.cmp(BvCmp::Eq, count, zero);
@@ -465,10 +453,9 @@ impl TransitionSystem for LinearResourceMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let st = state[0];
-        let count = state[1];
-        let leaked = state[2];
-        let dbl = state[3];
+        let &[st, count, leaked, dbl] = state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -496,16 +483,16 @@ impl TransitionSystem for LinearResourceMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let st = state[0];
-        let count = state[1];
-        let leaked = state[2];
-        let dbl = state[3];
-        let op = event[0];
+        let &[st, count, leaked, dbl] = state else {
+            return b.invalid_pred();
+        };
+        let &[op] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_st = next_state[0];
-        let n_count = next_state[1];
-        let n_leaked = next_state[2];
-        let n_dbl = next_state[3];
+        let &[n_st, n_count, n_leaked, n_dbl] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -2245,7 +2232,7 @@ pub fn verify_planted_secret_timing_control<'a>() -> LangPropertyReport<'a> usin
                 counterexample: Some(ce_str),
             }
         }
-        other => failed_report(
+        other @ (BvVerdict::Proved(_) | BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. }) => failed_report(
             name,
             LangPropertyKind::PlantedSoundnessControl,
             format_scratch(alloc, format_args!("expected Refuted for planted secret timing leak, got {other:?}")),
@@ -2387,7 +2374,7 @@ pub fn prove_incremental_key_soundness<'a>() -> LangPropertyReport<'a> using all
                 counterexample: Some(ce_str),
             }
         }
-        other => failed_report(
+        other @ (BvVerdict::Proved(_) | BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. }) => failed_report(
             name,
             LangPropertyKind::IncrementalKeySoundness,
             format_scratch(alloc, format_args!("expected missing-cfg key to be refuted with TwoValues, got {other:?}")),
@@ -2404,15 +2391,15 @@ pub fn prove_incremental_key_soundness<'a>() -> LangPropertyReport<'a> using all
 /// controls, returning a structured [`LangPropertyReport`] for each item.
 pub fn verify_language_safety_suite<'a>() -> Guarded<'a, Vec<LangPropertyReport<'a>>> using alloc: Alloc<'a> {
     let mut reports = guard(Vec::with_capacity(9), alloc);
-    reports.0.push(prove_memory_and_borrow_safety());
-    reports.0.push(prove_linear_resource_safety());
-    reports.0.push(prove_effect_and_capability_soundness());
-    reports.0.push(prove_core_blaze_type_soundness_cic());
-    reports.0.push(prove_constant_time_non_interference());
-    reports.0.push(prove_incremental_key_soundness());
-    reports.0.push(verify_planted_mut_aliasing_control());
-    reports.0.push(verify_planted_linear_leak_control());
-    reports.0.push(verify_planted_secret_timing_control());
+    reports.get_mut().push(prove_memory_and_borrow_safety());
+    reports.get_mut().push(prove_linear_resource_safety());
+    reports.get_mut().push(prove_effect_and_capability_soundness());
+    reports.get_mut().push(prove_core_blaze_type_soundness_cic());
+    reports.get_mut().push(prove_constant_time_non_interference());
+    reports.get_mut().push(prove_incremental_key_soundness());
+    reports.get_mut().push(verify_planted_mut_aliasing_control());
+    reports.get_mut().push(verify_planted_linear_leak_control());
+    reports.get_mut().push(verify_planted_secret_timing_control());
     reports
 }
 
@@ -2489,17 +2476,17 @@ mod tests {
         let v_pres = env
             .verify_theorem(handles.preservation, &[])
             .expect("CoreBlaze.preservation must check with 0 axioms");
-        assert!(v_pres.used_axioms.0.is_empty());
+        assert!(v_pres.used_axioms.is_empty());
 
         let v_prog = env
             .verify_theorem(handles.progress, &[])
             .expect("CoreBlaze.progress must check with 0 axioms");
-        assert!(v_prog.used_axioms.0.is_empty());
+        assert!(v_prog.used_axioms.is_empty());
 
         let v_sound = env
             .verify_theorem(handles.type_soundness, &[])
             .expect("CoreBlaze.type_soundness must check with 0 axioms");
-        assert!(v_sound.used_axioms.0.is_empty());
+        assert!(v_sound.used_axioms.is_empty());
 
         // Round-trip the self-contained `.export` certificate into a fresh zero-trust KernelEnv.
         let export = env
@@ -2524,16 +2511,16 @@ mod tests {
         let fp = fresh_env
             .verify_theorem(pres_id, &[])
             .expect("fresh KernelEnv must verify CoreBlaze.preservation with 0 axioms");
-        assert!(fp.used_axioms.0.is_empty());
+        assert!(fp.used_axioms.is_empty());
 
         let fg = fresh_env
             .verify_theorem(prog_id, &[])
             .expect("fresh KernelEnv must verify CoreBlaze.progress with 0 axioms");
-        assert!(fg.used_axioms.0.is_empty());
+        assert!(fg.used_axioms.is_empty());
 
         let fs = fresh_env
             .verify_theorem(sound_id, &[])
             .expect("fresh KernelEnv must verify CoreBlaze.type_soundness with 0 axioms");
-        assert!(fs.used_axioms.0.is_empty());
+        assert!(fs.used_axioms.is_empty());
     }
 }

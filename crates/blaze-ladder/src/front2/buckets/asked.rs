@@ -31,7 +31,12 @@
 use blaze_id::ContentId;
 use blaze_scope::items_record::buckets::{BucketKey, Head, NOT_FILED, NotFiled};
 
-use super::*;
+use super::{
+    AdmitError, BucketIndex, CapVec, Covariant, Filed, Global, HashMap, Home, Homes,
+    ImplQuestionError, ImplRow, IntTy, ItemKey, Keys, LibKey, Map, Mutbl, NamesSource,
+    OwnedVec, PathSelf, PrimShape, Shape, ShapeHead, TableOnlyShape, TablesReadError,
+    UintTy, Vec, arbitrary_widths, classify_shape_head, prim_shape,
+};
 
 /// The domain of a bucket key's 64-bit name in a [`BucketRead`].
 const KEY_DOMAIN: &str = "blaze-ladder front2 bucket key 1";
@@ -161,9 +166,7 @@ fn first8(id: ContentId) -> u64 {
 }
 
 fn first16(id: ContentId) -> u128 {
-    let mut first = [0u8; 16];
-    first.copy_from_slice(&id.0[..16]);
-    u128::from_be_bytes(first)
+    id.fingerprint().0.swap_bytes()
 }
 
 fn push_prim_head(
@@ -269,8 +272,8 @@ impl BucketIndex {
             } else {
                 match names.incoherent_crates() {
                     Some((crates, digest)) => {
-                        for krate in 0..self.crate_state.len() {
-                            self.crate_state[krate].incoherent = crates.contains(&krate);
+                        for (krate, state) in self.crate_state.iter_mut().enumerate() {
+                            state.incoherent = crates.contains(&krate);
                         }
                         let answer = first8(digest);
                         self.indexed.incoherent = Some(answer);
@@ -314,7 +317,7 @@ impl BucketIndex {
         let mut filed = 0usize;
         for krate in 0..self.lazy_filed.len() {
             // A crate filed whole (`Buckets::admit`, before this was called) holds every impl.
-            if self.lazy_filed[krate] || !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
+            if *self.lazy_filed.as_slice().get(krate).ok_or(TablesReadError::NoCrateKey { krate })? || !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
                 continue;
             }
             // A proc-macro unit the program reaches answers none of its questions; the
@@ -407,7 +410,23 @@ impl BucketIndex {
             Covariant::new(CapVec::with_capacity(rows.len()), alloc)
         };
         for (row, why) in rows.iter() {
-            self.indexed.not_filed[*why as usize] += 1;
+            // Match the order of blaze_scope's NOT_FILED labels.
+            let index = match why {
+                NotFiled::HeaderUnread => 0,
+                NotFiled::TraitNotPath => 1,
+                NotFiled::TraitNotRead => 2,
+                NotFiled::TraitNotFound => 3,
+                NotFiled::TraitNotTrait => 4,
+                NotFiled::SelfOther => 5,
+                NotFiled::SelfNotPath => 6,
+                NotFiled::SelfNotRead => 7,
+                NotFiled::SelfAlias => 8,
+                NotFiled::SelfKindNotHeld => 9,
+                NotFiled::RefusedCall => 10,
+            };
+            if let Some(count) = self.indexed.not_filed.get_mut(index) {
+                *count = count.saturating_add(1);
+            }
             with alloc = self.indexed.alloc { plain.push(*row); }
         }
         let mut aliases = self.alias_shapes.take();
@@ -433,15 +452,15 @@ impl BucketIndex {
 
     /// What the answered trait question read, sorted: each (crate, bucket) with its digest
     /// (module docs). Empty before the question is asked, and where no bucket index is read.
-    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> {
-        let mut out: blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(self.indexed.alloc);
+    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> OwnedVec<'static, BucketRead> {
+        let mut out: OwnedVec<'static, BucketRead> = OwnedVec::new_in(self.indexed.alloc);
         self.with_trait_reads(trait_, shape, |own, shared| {
             let extra = shared.map_or(0, |(u, t)| u.len() + t.len());
-            out.reserve(own.len() + extra);
-            out.extend_from_slice(own);
+            out.reserve_in(own.len() + extra);
+            out.extend_from_slice_in(own);
             if let Some((unread, trait_filter)) = shared {
-                out.extend_from_slice(unread);
-                out.extend_from_slice(trait_filter);
+                out.extend_from_slice_in(unread);
+                out.extend_from_slice_in(trait_filter);
                 out.sort_unstable();
                 out.dedup();
             }
@@ -488,8 +507,8 @@ impl BucketIndex {
     }
 
     /// The crates asked by bucket, by index, sorted (what [`Self::crates_asked`] counts).
-    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.indexed.alloc);
+    pub fn crates_asked_sorted(&self) -> OwnedVec<'static, usize> {
+        let mut out = OwnedVec::new_in(self.indexed.alloc);
         out.extend(self.indexed.unfiled.keys().copied());
         out.sort_unstable();
         out
@@ -499,8 +518,8 @@ impl BucketIndex {
     /// them: (class, count), in [`NotFiled`]'s order.
     pub fn not_filed(&self) -> [(&'static str, u32); NOT_FILED.len()] {
         let mut out = [("", 0u32); NOT_FILED.len()];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = (NOT_FILED[i], self.indexed.not_filed[i]);
+        for (slot, pair) in out.iter_mut().zip(NOT_FILED.into_iter().zip(self.indexed.not_filed)) {
+            *slot = pair;
         }
         out
     }

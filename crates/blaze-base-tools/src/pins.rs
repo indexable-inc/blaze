@@ -34,7 +34,7 @@ use core::fmt;
 use blaze_data::Int;
 use blaze_json::{Event, Limits, Reader, Str, StreamError, Writer};
 use blaze_own::cap::{BTreeSet, Vec};
-use blaze_own::{Alloc, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, FixedVec, LinearGuard};
 
 use crate::guard;
 
@@ -143,14 +143,17 @@ pub struct Row<'t, 'a> {
 
 impl<'t> Row<'t, '_> {
     /// Every program of every group, sorted (each is once: the reader refuses a second).
-    pub fn programs(&self) -> Vec<&'t str> using alloc: Alloc<'_> {
-        let count = self.groups.iter().map(|group| group.programs.len()).sum();
-        let mut out = guard(Vec::<&str>::with_capacity(count), alloc);
+    pub fn programs(&self) -> Result<Vec<&'t str>, AllocFailure> using alloc: Alloc<'_> {
+        // Public rows can be constructed without the reader's program limit.
+        let capacity = self.groups.iter().fold(0usize, |count, group| {
+            count.saturating_add(group.programs.len()).min(MOST_PROGRAMS)
+        });
+        let mut out = guard(Vec::<&str>::try_with_capacity(capacity)?, alloc);
         for group in self.groups.iter() {
-            out.extend_from_slice(group.programs.as_slice());
+            out.try_extend_from_slice(group.programs.as_slice())?;
         }
         out.sort_unstable();
-        LinearGuard::dismiss(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -160,8 +163,8 @@ pub struct PinsFile<'t, 'a> {
     /// As written, escapes and all.
     pub comment: Str<'t>,
     pub release: Pinned<&'t str>,
-    /// In the file's order.
-    pub rows: blaze_own::Vec<Row<'t, 'a>, Alloc<'a>>,
+    /// In file order, with at most one row for each platform.
+    pub rows: FixedVec<Row<'t, 'a>, { Platform::ALL.len() }>,
 }
 
 /// Why the file was refused: where in it, what was found there, and what was wrong.
@@ -177,6 +180,8 @@ pub struct PinsError<'t> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PinsWhy {
+    /// A program or group, or the index of names, could not grow.
+    Memory(AllocFailure),
     /// The text is no JSON.
     Json(blaze_json::What),
     /// `form` is not [`FORM`].
@@ -198,7 +203,7 @@ pub enum PinsWhy {
     /// More than [`MOST_PROGRAMS`] programs in a row.
     TooMany,
     /// A digest neither `PENDING` nor 64 lower-case hex digits.
-    Digest,
+    Digest(blaze_hex::DecodeError),
     /// `digest` and `size` not both pending or both pinned.
     HalfPinned,
 }
@@ -206,8 +211,9 @@ pub enum PinsWhy {
 impl fmt::Display for PinsError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{PATH}:{}:{}: ", self.line, self.column)?;
-        let found = self.found;
+        let found = self.found.escape_debug();
         match self.why {
+            PinsWhy::Memory(why) => write!(f, "could not store `{found}`: {why}")?,
             PinsWhy::Json(what) => write!(f, "{what}")?,
             PinsWhy::Form => write!(f, "`form` is not {FORM}")?,
             PinsWhy::Shape(wanted) => write!(f, "{wanted} was wanted")?,
@@ -218,7 +224,7 @@ impl fmt::Display for PinsError<'_> {
             PinsWhy::BadName => write!(f, "`{found}` is not of a name's form")?,
             PinsWhy::TwoPrograms => write!(f, "`{found}` is listed twice in one platform's programs")?,
             PinsWhy::TooMany => write!(f, "more than {MOST_PROGRAMS} programs in one platform")?,
-            PinsWhy::Digest => write!(f, "`{found}` is neither {PENDING} nor 64 lower-case hex digits")?,
+            PinsWhy::Digest(why) => write!(f, "`{found}` is neither {PENDING} nor 64 lower-case hex digits: {why}")?,
             PinsWhy::HalfPinned => write!(f, "`digest` and `size` must be both {PENDING} or both pinned")?,
         }
         f.write_str(" (D192)")
@@ -308,7 +314,7 @@ fn put(w: &mut Writer<'_, Alloc<'_>, Alloc<'_>>, events: &[Event<'_>]) -> Result
 
 /// A program's, group's or archive's name: `[A-Za-z0-9._+-]`, not `.` or `..`, at most
 /// [`MOST_NAME`] bytes. A group's is lower-case words (`[a-z_]`).
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MOST_NAME
         && name != "."
@@ -321,8 +327,48 @@ fn group_ok(name: &str) -> bool {
 }
 
 /// An answer: printable ASCII, a line of `etc/answers`.
-fn answer_ok(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MOST_NAME && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+pub(crate) fn answer_ok(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MOST_NAME && !text.ends_with(' ') && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+fn release_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if !answer_ok(url) || url.contains([' ', '\\']) {
+        return false;
+    }
+    for escape in rest.split('%').skip(1) {
+        if !escape.as_bytes().get(..2).map_or(false, |digits| digits.iter().all(u8::is_ascii_hexdigit)) {
+            return false;
+        }
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let server = match authority.split_once('@') {
+        None => authority,
+        Some((user, host)) if !user.is_empty() && !host.contains('@') && !user.contains(['[', ']']) => host,
+        Some(_) => return false,
+    };
+    let tail = if let Some(literal) = server.strip_prefix('[') {
+        let Some((ip, tail)) = literal.split_once(']') else { return false };
+        if ip.parse::<core::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        tail
+    } else {
+        let host = server.split(':').next().unwrap_or("");
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+        let Some(tail) = server.strip_prefix(host) else { return false };
+        tail
+    };
+    match tail.strip_prefix(':') {
+        None => tail.is_empty(),
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()) && matches!(port.parse::<u16>(), Ok(1..=u16::MAX)),
+    }
 }
 
 fn error_at<'t>(text: &'t str, at: usize, found: &'t str, why: PinsWhy) -> PinsError<'t> {
@@ -375,10 +421,8 @@ impl<'t, 'a> Parse<'t, 'a> {
     }
 
     fn want_map(&mut self) -> Result<(), PinsError<'t>> {
-        match self.next()? {
-            Event::StartMap => Ok(()),
-            _ => Err(self.shape("an object")),
-        }
+        let Event::StartMap = self.next()? else { return Err(self.shape("an object")) };
+        Ok(())
     }
 
     /// The next key of the open map, or `None` at its end. Keys are written without escapes.
@@ -386,7 +430,8 @@ impl<'t, 'a> Parse<'t, 'a> {
         match self.next()? {
             Event::Key(key) => key.as_plain().map(Some).ok_or_else(|| self.shape("a key without escapes")),
             Event::EndMap => Ok(None),
-            _ => Err(self.shape("a key")),
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_)
+            | Event::StartList | Event::EndList | Event::StartMap => Err(self.shape("a key")),
         }
     }
 
@@ -399,22 +444,20 @@ impl<'t, 'a> Parse<'t, 'a> {
                 None => Ok(None),
             };
         };
-        let Some(slot) = seen.keys.iter().position(|have| *have == key) else {
+        let Some((slot, known)) = seen.keys.iter().copied().enumerate().find(|(_, have)| *have == key) else {
             return Err(self.error(key, PinsWhy::UnknownKey));
         };
         if seen.bits & (1 << slot) != 0 {
             return Err(self.error(key, PinsWhy::TwoKeys));
         }
         seen.bits |= 1 << slot;
-        Ok(Some(seen.keys[slot]))
+        Ok(Some(known))
     }
 
     /// A string written without escapes.
     fn plain(&mut self, wanted: &'static str) -> Result<&'t str, PinsError<'t>> {
-        match self.next()? {
-            Event::Text(text) => text.as_plain().ok_or_else(|| self.shape(wanted)),
-            _ => Err(self.shape(wanted)),
-        }
+        let Event::Text(text) = self.next()? else { return Err(self.shape(wanted)) };
+        text.as_plain().ok_or_else(|| self.shape(wanted))
     }
 
     fn file(&mut self) -> Result<PinsFile<'t, 'a>, PinsError<'t>> using alloc: Alloc<'a> {
@@ -422,23 +465,23 @@ impl<'t, 'a> Parse<'t, 'a> {
         let mut seen = Seen::of(&["comment", "form", "release", "platforms"]);
         let mut comment = Str::plain("");
         let mut release = Pinned::Pending;
-        // Build directly in the public representation read by blaze-proc-macro.
-        let mut rows = blaze_own::Vec::new_in(alloc);
+        let mut rows = FixedVec::new();
         while let Some(key) = self.schema_key(&mut seen)? {
             match key {
-                "comment" => match self.next()? {
-                    Event::Text(text) => comment = text,
-                    _ => return Err(self.shape("a string")),
-                },
-                "form" => match self.next()? {
-                    Event::Int(n) if n.as_u64() == Some(FORM) => {}
-                    _ => return Err(self.error("", PinsWhy::Form)),
-                },
+                "comment" => {
+                    let Event::Text(text) = self.next()? else { return Err(self.shape("a string")) };
+                    comment = text;
+                }
+                "form" => {
+                    if !matches!(self.next()?, Event::Int(n) if n.as_u64() == Some(FORM)) {
+                        return Err(self.error("", PinsWhy::Form));
+                    }
+                }
                 "release" => {
                     let url = self.plain("a URL or PENDING")?;
                     release = match url {
                         PENDING => Pinned::Pending,
-                        url if url.starts_with("https://") && answer_ok(url) => Pinned::Is(url),
+                        url if release_ok(url) => Pinned::Is(url),
                         _ => return Err(self.error(url, PinsWhy::Shape("an https URL or PENDING"))),
                     };
                 }
@@ -452,7 +495,9 @@ impl<'t, 'a> Parse<'t, 'a> {
                             return Err(self.error(triple, PinsWhy::TwoKeys));
                         }
                         let row = self.row(platform)?;
-                        rows.push(row);
+                        rows.push(row).map_err(|full| {
+                            self.error(full.value.platform.triple(), PinsWhy::Shape("at most one row per platform"))
+                        })?;
                     }
                 }
             }
@@ -480,7 +525,8 @@ impl<'t, 'a> Parse<'t, 'a> {
                     digest_at = self.at;
                     digest = match text {
                         PENDING => Pinned::Pending,
-                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes()).ok().ok_or_else(|| self.error(hex, PinsWhy::Digest))?),
+                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes())
+                            .map_err(|why| self.error(hex, PinsWhy::Digest(why)))?),
                     };
                 }
                 "size" => {
@@ -488,9 +534,10 @@ impl<'t, 'a> Parse<'t, 'a> {
                         Event::Text(text) if text.as_plain() == Some(PENDING) => Pinned::Pending,
                         Event::Int(n) => match n.as_u64() {
                             Some(bytes) if bytes > 0 => Pinned::Is(bytes),
-                            _ => return Err(self.shape("a size of at least one byte")),
+                            Some(_) | None => return Err(self.shape("a size of at least one byte")),
                         },
-                        _ => return Err(self.shape("a size in bytes or PENDING")),
+                        Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) | Event::Key(_)
+                        | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => return Err(self.shape("a size in bytes or PENDING")),
                     };
                 }
                 "programs" => self.groups(&mut groups)?,
@@ -512,32 +559,30 @@ impl<'t, 'a> Parse<'t, 'a> {
             if !group_ok(name) {
                 return Err(self.error(name, PinsWhy::BadName));
             }
-            if !group_names.insert(name) {
+            if !group_names.try_insert(name).map_err(|e| self.error(name, PinsWhy::Memory(e.why)))? {
                 return Err(self.error(name, PinsWhy::TwoKeys));
             }
-            match self.next()? {
-                Event::StartList => {}
-                _ => return Err(self.shape("a list of program names")),
-            }
+            let Event::StartList = self.next()? else { return Err(self.shape("a list of program names")) };
             let mut programs = blaze_own::Vec::new_in(alloc);
             loop {
                 let program = match self.next()? {
                     Event::EndList => break,
                     Event::Text(text) => text.as_plain().ok_or_else(|| self.shape("a program name without escapes"))?,
-                    _ => return Err(self.shape("a program name")),
+                    Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
+                    | Event::StartList | Event::StartMap | Event::EndMap => return Err(self.shape("a program name")),
                 };
                 if !name_ok(program) {
                     return Err(self.error(program, PinsWhy::BadName));
                 }
-                if !program_names.insert(program) {
+                if !program_names.try_insert(program).map_err(|e| self.error(program, PinsWhy::Memory(e.why)))? {
                     return Err(self.error(program, PinsWhy::TwoPrograms));
                 }
                 if program_names.len() > MOST_PROGRAMS {
                     return Err(self.error(program, PinsWhy::TooMany));
                 }
-                programs.push(program);
+                programs.try_push(program).map_err(|e| self.error(program, PinsWhy::Memory(e.why)))?;
             }
-            groups.push(Group { name, programs });
+            groups.try_push(Group { name, programs }).map_err(|e| self.error(name, PinsWhy::Memory(e.why)))?;
         }
         Ok(())
     }

@@ -22,15 +22,62 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use core::simd::{Simd, num::{SimdFloat, SimdInt, SimdUint}};
+
+#[inline]
+fn idx(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+#[inline]
+fn wide(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+// One lane uses the same rounding and saturation as the packet evaluator.
+// In particular, convert fixed-point integers in one step to avoid double rounding.
+#[inline]
+fn i64_f64(value: i64) -> f64 {
+    let [result] = Simd::from_array([value]).cast::<f64>().to_array();
+    result
+}
+
+#[inline]
+fn u64_f64(value: u64) -> f64 {
+    let [result] = Simd::from_array([value]).cast::<f64>().to_array();
+    result
+}
+
+#[inline]
+fn trunc_i64(value: f64) -> i64 {
+    let [result] = Simd::from_array([value]).cast::<i64>().to_array();
+    result
+}
+
+#[inline]
+fn trunc_u64(value: f64) -> u64 {
+    let [result] = Simd::from_array([value]).cast::<u64>().to_array();
+    result
+}
+
+// Only used by the tape precision-loss plant.
+fn narrow(value: f64) -> f32 {
+    let [result] = Simd::from_array([value]).cast::<f32>().to_array();
+    result
+}
+
+/// An owner releases a group of columns with one allocator, including on early return.
+type Buffers<T> = LinearGuard<T, fn(T)>;
 
 /// Work buffers never own linear elements. The guard covers early exits from field walks.
-fn work_vec<'a, T: Copy>(capacity: usize) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>
+fn work_vec<'a, T: Copy + 'a>(capacity: usize) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a>, blaze_own::AllocFailure>
 using alloc: Alloc<'a> {
-    LinearGuard::new(Vec::with_capacity(capacity), move |v: Vec<T>| v.drop_with(alloc))
+    // Bound the initial reservation in bytes, including for elements wider
+    // than grid samples and for callers that raise Limits.
+    const MAX_BYTES: usize = 1 << 30;
+    let capacity = capacity.min(MAX_BYTES / core::mem::size_of::<T>().max(1));
+    Ok(LinearGuard::new(Vec::try_with_capacity(capacity)?, move |v: Vec<T>| v.drop_with(alloc)))
 }
 
 mod error;
@@ -54,7 +101,7 @@ mod tests;
 pub use error::{CadError, CompileError, DecodeError, EvalError, InspectError, Name, NodeKind, Value};
 pub use eval::{
     Choice, Choices, Lanes, Points, Scratch, eval_box, eval_box_with, eval_grad, eval_grad_with, eval_grads, eval_grads_with, eval_point,
-    eval_points, eval_points_with, simplify, simplify_with,
+    eval_points, eval_points_with, simplify, simplify_with, try_eval_point, try_eval_grad,
 };
 pub use inspect::{
     Bounds, BoundsOpts, Class, DistanceOpts, DistanceStopOpts, Gap, Hit, RayOpts, bounds, classify, distance_between,

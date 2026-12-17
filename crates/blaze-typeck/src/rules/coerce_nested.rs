@@ -21,8 +21,7 @@
 //! which is the step that refused `Pin<Box<{async block}>>` to
 //! `Pin<Box<dyn Future<Output = u8> + Send>>` (tempo's `BoxFuture` bodies).
 
-use blaze_own::{Alloc, Vec};
-
+use crate::error::{Stop, table_alloc};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
@@ -36,26 +35,66 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether the target's arguments `lb` reach a `dyn` or a slice through ADT arguments,
     /// `&`/`&mut` and raw pointers: `Box<dyn Tr>` (one level), `Pin<Box<dyn Tr>>`,
     /// `Pin<&mut dyn Tr>`, a user `Wrap<Rc<[u8]>>`. A work list, no recursion.
-    pub(crate) fn target_reaches_unsized(&mut self, lb: TyList) -> bool {
-        let mut work: Vec<Ty, Alloc<'a>> = self.list(lb);
-        let mut seen = 0u32;
+    pub(crate) fn target_reaches_unsized(&mut self, lb: TyList) -> Result<bool, Stop> {
+        // Charge before enqueueing. A wide argument list must not allocate and
+        // copy its entire contents before the walk gets to inspect its budget.
+        let mut remaining = MAX_WALK;
+        let mut work = crate::scratch_vec::<Ty>(self.alloc);
+        let n = self.ty.list_len(lb);
+        if n > remaining {
+            return Ok(true);
+        }
+        remaining -= n;
+        for i in 0..n {
+            with alloc = self.alloc { work.try_push(self.ty.list_get(lb, i)) }.map_err(|r| table_alloc(r.why))?;
+        }
         while let Some(t) = work.pop() {
-            seen += 1;
-            if seen > MAX_WALK {
-                return true;
+            let view = self.view(t);
+            if matches!(view, TyView::Dynamic(_) | TyView::Slice(_)) {
+                return Ok(true);
             }
-            match self.view(t) {
-                TyView::Dynamic(_) | TyView::Slice(_) => return true,
-                TyView::Adt(_, args) => {
-                    let args = self.list(args);
-                    for &a in args.iter() {
-                        work.push(a);
-                    }
+            if let TyView::Adt(_, args) = view {
+                let n = self.ty.list_len(args);
+                if n > remaining {
+                    return Ok(true);
                 }
-                TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) => work.push(pointee),
-                _ => {}
+                remaining -= n;
+                for i in 0..n {
+                    with alloc = self.alloc { work.try_push(self.ty.list_get(args, i)) }.map_err(|r| table_alloc(r.why))?;
+                }
+            } else if let TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) = view {
+                if remaining == 0 {
+                    return Ok(true);
+                }
+                remaining -= 1;
+                with alloc = self.alloc { work.try_push(pointee) }.map_err(|r| table_alloc(r.why))?;
             }
         }
-        false
+        Ok(false)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unsizing_filter_defers_to_the_solver_past_its_budget() {
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::ItemKey;
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let world = Fx::new();
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let reads = Reads::new_in(&world, alloc);
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let wide = [m.common.u8_; crate::u32_to_usize(MAX_WALK) + 1];
+    let exact = m.mk_list(&wide[1..]).unwrap();
+    assert_eq!(m.target_reaches_unsized(exact), Ok(false));
+    let over = m.mk_list(&wide).unwrap();
+    assert_eq!(m.target_reaches_unsized(over), Ok(true));
+    let nested = m.mk(TyView::Adt(ItemKey(43), exact)).unwrap();
+    let outer = m.mk_list(&[nested]).unwrap();
+    assert_eq!(m.target_reaches_unsized(outer), Ok(true));
 }

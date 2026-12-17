@@ -44,6 +44,7 @@
 
 use core::time::Duration;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_own::Vec;
 use bstd::clock::{Clock, Instant};
 use bstd::cx::Cx;
@@ -99,7 +100,7 @@ impl<'a> HelperStart<'a> {
     pub(crate) fn detached(host: &bstd::host::Host, exe: Option<&'a str>, root: Option<&'a str>, home: Option<&'a str>) -> HelperStart<'a> {
         match (host.spawner(), exe, root) {
             (Ok(spawner), Some(exe), Some(root)) => HelperStart::Detached { spawner, exe, root, home },
-            _ => HelperStart::None,
+            (Err(_), _, _) | (Ok(_), None, _) | (Ok(_), Some(_), None) => HelperStart::None,
         }
     }
 
@@ -110,7 +111,8 @@ impl<'a> HelperStart<'a> {
             Outcome::Answered { answer: AskAnswer::CannotVouch { why, .. }, .. } => {
                 matches!(why, since::CannotVouch::Dead(_) | since::CannotVouch::NoHelper)
             }
-            _ => false,
+            Outcome::NotAsked { start: false, .. } | Outcome::NotPrivate(_) | Outcome::TooLong(_)
+            | Outcome::Answered { answer: AskAnswer::Vouched { .. }, .. } => false,
         };
         if !wanted {
             return StartedHelper::NotWanted;
@@ -164,7 +166,7 @@ impl Me {
     /// (engine_script_reads.rs `Served::at_edge`, `root_text`; `None` in a simulated world),
     /// with `HOME` as the program's start read it (`None`: no home, no socket to fit).
     pub(crate) fn of(build: &bstd::host::BuildId, root: Option<&str>, home: Option<&str>, frame: &Frame) -> Me {
-        let version = Version::of(build.as_bytes()).expect("a build id is 1 to 32 bytes, as a helper's version");
+        let version = *build;
         let checkout = checkout_key(root, frame);
         Me { version, checkout, socket_path: helper::socket_path(&checkout), socket: SocketFits::of(home) }
     }
@@ -246,7 +248,7 @@ pub(crate) fn checkout_key(root: Option<&str>, _frame: &Frame) -> CheckoutKey {
 /// (the checkout unit's): else none is asked from (an ask from no place is refused `NoPlace`
 /// and issues one).
 fn paired_place(stored: Stored<'_>) -> Option<Place> {
-    let checkout = stored.units().any(|(at, name, _)| at == crate::journal_sweep::Where::Checkout as u8 && name.is_empty());
+    let checkout = stored.units().any(|(at, name, _)| at == crate::journal_sweep::Where::Checkout.byte() && name.is_empty());
     checkout.then(|| stored.helper_place()).flatten().and_then(|bytes| Place::decode(&bytes))
 }
 
@@ -376,8 +378,8 @@ impl ChangedSince for Asked<'_> {
                 // direct batched stat sweep beats a 26–160 ms FSEvents stream) and the helper
                 // already flushed its stream to a valid `(place, cursor)` pair, save that pair
                 // directly without opening a redundant OS journal stream.
-                if (!stored.has_checkout_cursor() || skip_replay)
-                    && let (Some(place), Some(cursor)) = (place, Cursor::decode(journal.as_bytes()))
+                if let (true, Some(place), Some(cursor)) =
+                    (!stored.has_checkout_cursor() || skip_replay, place, Cursor::decode(journal.as_bytes()))
                 {
                     taken.refused_with_helper_place(cursor, place.encode());
                 } else if skip_replay {
@@ -423,7 +425,8 @@ impl ChangedSince for Both<'_> {
         // replay's names from `taken`.
         let vouched = match asked.outcome {
             Outcome::Answered { answer: AskAnswer::Vouched { .. }, names } => Some(names),
-            _ => None,
+            Outcome::NotAsked { .. } | Outcome::NotPrivate(_) | Outcome::TooLong(_)
+            | Outcome::Answered { answer: AskAnswer::CannotVouch { .. }, .. } => None,
         };
         let (differ_counts, said) = {
             let differs = vouched.zip(taken.replayed_names()).map(|(names, replayed)| differ(names, replayed, frame));
@@ -506,17 +509,18 @@ fn ask<'f>(cx: &Cx, home: &Dir<ReadWrite>, clock: &Clock, me: Me, since: Option<
     let conn = match Local::beneath(home).connect(&cx, &socket) {
         Ok(conn) => conn,
         Err(error) => {
-            let (why, detail) = match &error.kind {
-                NetKind::Stopped(_) => (NotAsked::Deadline { at: AskStep::Connect }, Detail::Net(error)),
-                _ => match home.stat(&cx, &socket) {
+            let (why, detail) = if matches!(error.kind, NetKind::Stopped(_)) {
+                (NotAsked::Deadline { at: AskStep::Connect }, Detail::Net(error))
+            } else {
+                match home.stat(&cx, &socket) {
                     Ok(None) => (NotAsked::NoSocket, Detail::None),
                     Ok(Some(_)) => (NotAsked::Stale, Detail::Net(error)),
                     Err(stat) => (NotAsked::Broken { at: AskStep::Connect }, Detail::Fs(stat)),
-                },
+                }
             };
             let outcome = match asking.connected(Err(why)) {
                 AskNext::Replay { why, start } => Outcome::NotAsked { why, start },
-                _ => Outcome::NotAsked { why, start: true },
+                AskNext::Connect | AskNext::Read | AskNext::Send(_) | AskNext::Answered(_) => Outcome::NotAsked { why, start: true },
             };
             return Ok(AskedOnce { outcome, detail, hangup: None, ns: took(clock) });
         }
@@ -567,10 +571,9 @@ fn converse<'f>(cx: &Cx, conn: &Conn, asking: &mut Asking, clock: &Clock, born: 
                 Ok(body) => {
                     // The names borrow the body: kept in the request's frame.
                     let body: &'f [u8] = frame.alloc_slice_copy(body);
-                    let mut told = Vec::new_in(frame);
-                    match helper::decode_answer(body, &mut told) {
-                        Ok(answer) => {
-                            names = told.into_bump_slice();
+                    match helper::decode_answer(body, frame) {
+                        Ok((answer, told)) => {
+                            names = told;
                             asking.answered(answer)
                         }
                         Err(error) => {
@@ -582,7 +585,11 @@ fn converse<'f>(cx: &Cx, conn: &Conn, asking: &mut Asking, clock: &Clock, born: 
             },
             AskNext::Send(ask) => {
                 let mut out = Vec::new_in(frame);
-                ask.encode(&mut out);
+                if let Err(error) = ask.encode(&mut out) {
+                    next = asking.broke();
+                    detail = Detail::Wire(error);
+                    continue;
+                }
                 match conn.send_all(cx, &out) {
                     Ok(()) => AskNext::Read,
                     Err(error) => {
@@ -602,7 +609,7 @@ fn converse<'f>(cx: &Cx, conn: &Conn, asking: &mut Asking, clock: &Clock, born: 
     // More steps than an ask has: the driver's own bug, said as a broken ask (rule 18).
     match asking.broke() {
         AskNext::Replay { why, start } => (Outcome::NotAsked { why, start }, detail),
-        _ => (Outcome::NotAsked { why: NotAsked::Broken { at: AskStep::Answer }, start: false }, detail),
+        AskNext::Connect | AskNext::Read | AskNext::Send(_) | AskNext::Answered(_) => (Outcome::NotAsked { why: NotAsked::Broken { at: AskStep::Answer }, start: false }, detail),
     }
 }
 
@@ -633,9 +640,11 @@ pub(crate) fn read_frame<'b>(cx: &Cx, conn: &Conn, buf: &'b mut Bytes<'_>) -> Re
     let mut want = 4;
     let mut whole = false;
     loop {
-        if !whole && let Some(len) = helper::frame_len(buf.as_slice()) {
-            want = 4 + len.map_err(ReadFail::Wire)?;
-            whole = true;
+        if !whole {
+            if let Some(len) = helper::frame_len(buf.as_slice()) {
+                want = 4 + len.map_err(ReadFail::Wire)?;
+                whole = true;
+            }
         }
         if whole && buf.len() >= want {
             break;
@@ -653,7 +662,7 @@ pub(crate) fn read_frame<'b>(cx: &Cx, conn: &Conn, buf: &'b mut Bytes<'_>) -> Re
     if buf.len() != want {
         return Err(ReadFail::HungUp);
     }
-    Ok(&buf.as_slice()[4..want])
+    buf.as_slice().get(4..want).ok_or(ReadFail::HungUp)
 }
 
 /// Where the helper's names and the replay's differ (`Both`), each side's names that no name of
@@ -661,8 +670,8 @@ pub(crate) fn read_frame<'b>(cx: &Cx, conn: &Conn, buf: &'b mut Bytes<'_>) -> Re
 /// both: the checkout's own entry (`""`) and blaze's cookie and socket folders, which each
 /// side writes for itself.
 pub(crate) struct Differ<'a, 'f> {
-    pub(crate) only_helper: Vec<&'a str, &'f Frame>,
-    pub(crate) only_replay: Vec<&'a str, &'f Frame>,
+    pub(crate) only_helper: GuardedVec<'f, &'a str>,
+    pub(crate) only_replay: GuardedVec<'f, &'a str>,
 }
 
 /// Names of blaze's own traffic, compared by neither side: the replay's and the helper's cookies
@@ -697,18 +706,19 @@ pub(crate) fn differ_planted<'a, 'f>(helper: &[&'a str], replay: impl Iterator<I
         DifferPlant::None => covered(sorted, path),
         DifferPlant::NamesOnly => sorted.binary_search(&path).is_ok(),
     };
-    let mut theirs: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
-    theirs.extend(helper.iter().copied().filter(|name| compared(name)));
+    let scratch = blaze_own::Alloc::of(frame);
+    let mut theirs = GuardedVec::new_in(scratch);
+    theirs.extend_from_iter(helper.iter().copied().filter(|name| compared(name)));
     theirs.sort_unstable();
     theirs.dedup();
-    let mut ours: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
-    ours.extend(replay.filter(|name| compared(name)));
+    let mut ours = GuardedVec::new_in(scratch);
+    ours.extend_from_iter(replay.filter(|name| compared(name)));
     ours.sort_unstable();
     ours.dedup();
-    let mut only_helper = Vec::new_in(frame);
-    only_helper.extend(theirs.iter().copied().filter(|name| !is_covered(&ours, name)));
-    let mut only_replay = Vec::new_in(frame);
-    only_replay.extend(ours.iter().copied().filter(|name| !is_covered(&theirs, name)));
+    let mut only_helper = GuardedVec::new_in(scratch);
+    only_helper.extend_from_iter(theirs.iter().copied().filter(|name| !is_covered(&ours, name)));
+    let mut only_replay = GuardedVec::new_in(scratch);
+    only_replay.extend_from_iter(ours.iter().copied().filter(|name| !is_covered(&theirs, name)));
     Differ { only_helper, only_replay }
 }
 
@@ -789,7 +799,10 @@ mod tests;
 
 #[cfg(test)]
 mod replay_policy_tests {
-    use super::*;
+    use super::{
+        Asked, ChangedSince, FALLBACK_DIRECT_SWEEP_LEAVES, Frame, HelperStart, Me, Path, ReplayPolicy,
+        SMALL_CHECKOUT_LEAVES, Stored, Taken, Vec,
+    };
 
     #[test]
     fn small_checkouts_skip_fallback_replay_while_large_and_simulated_keep_it() {

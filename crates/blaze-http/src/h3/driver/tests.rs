@@ -9,16 +9,16 @@ use core::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
-// Third-party boundary: quinn-proto counts from an `Instant`.
 use std::time::Instant;
 
 use blaze_core::{
     Driver as _,
     sim::{Datagrams, Faults, Sim},
 };
-use blaze_own::{BTreeMap, Vec, format_in};
+use blaze_own::BTreeMap;
 
 use super::{Loop, Plant, TAGS};
+use crate::Scratch;
 use crate::h3::{
     ClientConfig, Endpoint, Event, ServerConfig, SessionId, StreamRef, Transport,
     tests::{Shared, Why, alloc, identity, pinned, shown, why},
@@ -44,14 +44,17 @@ fn server_at() -> SocketAddr {
 }
 
 /// The body the server answers stream `i` with: `len` bytes drawn from both.
-fn body(len: usize, i: usize) -> Vec<u8, Shared> {
-    Vec::from_iter_in((0..len).map(|at| (at.wrapping_mul(31) ^ i ^ len) as u8), alloc())
+fn body(len: usize, i: usize) -> Scratch<'static, u8> {
+    Scratch::from_iter_in((0..len).map(|at| {
+        let [byte, ..] = (at.wrapping_mul(31) ^ i ^ len).to_le_bytes();
+        byte
+    }), alloc())
 }
 
 /// What one of the client's streams saw.
 #[derive(Debug)]
 struct Seen {
-    body: Vec<u8, Shared>,
+    body: Scratch<'static, u8>,
     /// How many times it ended: finished, reset, or its session closed.
     ends: u32,
     finished: bool,
@@ -63,7 +66,7 @@ struct Seen {
 impl Seen {
     /// Nothing seen yet.
     fn new() -> Seen {
-        Seen { body: Vec::new_in(alloc()), ends: 0, finished: false, ended_at: None, after_end: false }
+        Seen { body: Scratch::new(alloc()), ends: 0, finished: false, ended_at: None, after_end: false }
     }
 
     fn end(&mut self, now: Duration, finished: bool) {
@@ -75,9 +78,9 @@ impl Seen {
 
 /// The server's side: each stream's request as it comes, answered once it is finished.
 struct Served {
-    asked: BTreeMap<StreamRef, Vec<u8, Shared>, Shared>,
+    asked: BTreeMap<StreamRef, Scratch<'static, u8>, Shared>,
     /// Each stream's index, with the body sent on it.
-    sent: BTreeMap<usize, Vec<u8, Shared>, Shared>,
+    sent: BTreeMap<usize, Scratch<'static, u8>, Shared>,
 }
 
 impl Served {
@@ -91,35 +94,51 @@ impl Served {
             match event {
                 Event::SessionRequest { session, .. } => endpoint.accept(session).map_err(shown)?,
                 Event::StreamOpened { stream, .. } => {
-                    self.asked.insert(stream, Vec::new_in(alloc()));
+                    self.asked.insert(stream, Scratch::new(alloc()));
                 }
                 Event::StreamData { stream, bytes } => {
                     endpoint.consumed(stream, bytes.len());
                     match self.asked.get_mut(&stream) {
-                        Some(asked) => asked.extend_from_slice(&bytes),
+                        Some(asked) => asked.extend_from_slice(bytes.as_slice()),
                         None => {
                             self.asked.insert(stream, bytes);
                         }
                     }
                 }
                 Event::StreamFinished { stream } => {
-                    let asked = self.asked.remove(&stream).unwrap_or_else(|| Vec::new_in(alloc()));
-                    let asked = core::str::from_utf8(&asked).map_err(shown)?;
+                    let asked = self.asked.remove(&stream).unwrap_or_else(|| Scratch::new(alloc()));
+                    let asked = core::str::from_utf8(asked.as_slice()).map_err(shown)?;
                     let Some((len, i)) = asked.split_once('/') else {
                         return Err(why(format_args!("the server was asked {asked:?}")));
                     };
-                    let (len, i): (usize, usize) =
-                        (len.parse().map_err(|_| shown(asked))?, i.parse().map_err(|_| shown(asked))?);
+                    let parse = |part: &str| part.parse::<usize>().map_err(|error| {
+                        why(format_args!("invalid {part:?} in {asked:?}: {error}"))
+                    });
+                    let (len, i) = (parse(len)?, parse(i)?);
                     let answer = body(len, i);
                     if !answer.is_empty() {
-                        endpoint.send(stream, &answer).map_err(shown)?;
+                        endpoint.send(stream, answer.as_slice()).map_err(shown)?;
                     }
                     endpoint.finish(stream).map_err(shown)?;
                     if self.sent.insert(i, answer).is_some() {
                         return Err(why(format_args!("the server was asked for stream {i} twice")));
                     }
                 }
-                _ => {}
+                Event::SessionOpened { .. }
+                | Event::SessionClosed { .. }
+                | Event::StreamReset { .. }
+                | Event::StreamStopped { .. }
+                | Event::StreamSent { .. }
+                | Event::StreamAcked { .. }
+                | Event::StreamsAvailable { .. }
+                | Event::Datagram { .. }
+                | Event::Refused { .. }
+                | Event::ConnectionClosed { .. }
+                | Event::Request { .. }
+                | Event::ResponseHead { .. }
+                | Event::ResponseData { .. }
+                | Event::RequestEnded { .. }
+                | Event::Ticket { .. } => {}
             }
         }
         Ok(())
@@ -130,21 +149,22 @@ impl Served {
 struct Asker {
     session: SessionId,
     /// Streams still to open, by index.
-    to_open: Vec<usize, Shared>,
+    to_open: core::ops::Range<usize>,
     streams: BTreeMap<StreamRef, usize, Shared>,
     seen: BTreeMap<usize, Seen, Shared>,
 }
 
 impl Asker {
     fn open(&mut self, endpoint: &mut Endpoint<'static>) -> Result<(), Why> {
-        while let Some(&i) = self.to_open.last() {
+        while let Some(i) = self.to_open.clone().next() {
             let Some(stream) = endpoint.open(self.session, crate::h3::Direction::Bi).map_err(shown)? else {
                 return Ok(());
             };
-            self.to_open.pop();
+            self.to_open.start += 1;
             self.streams.insert(stream, i);
             self.seen.insert(i, Seen::new());
-            endpoint.send(stream, format_in!(alloc(), "{}/{i}", LENGTHS[i]).as_bytes()).map_err(shown)?;
+            let request = blaze_own::text::format(alloc(), core::format_args!("{}/{i}", LENGTHS[i]));
+            endpoint.send(stream, request.as_bytes()).map_err(shown)?;
             endpoint.finish(stream).map_err(shown)?;
         }
         Ok(())
@@ -166,7 +186,7 @@ impl Asker {
                 Event::StreamData { stream, bytes } => {
                     endpoint.consumed(stream, bytes.len());
                     if let Some(seen) = self.seen(stream) {
-                        seen.body.extend_from_slice(&bytes);
+                        seen.body.extend_from_slice(bytes.as_slice());
                     }
                 }
                 Event::StreamFinished { stream } => {
@@ -184,13 +204,27 @@ impl Asker {
                     for seen in self.seen.values_mut().filter(|it| it.ends == 0) {
                         seen.end(now, false);
                     }
-                    for i in self.to_open.drain(..) {
+                    for i in self.to_open.by_ref().rev() {
                         self.seen.entry(i).or_insert_with(Seen::new).end(now, false);
                     }
                 }
                 // The page's own sends need no acknowledgement for the oracle.
-                Event::StreamAcked { .. } => {}
-                _ => {}
+                Event::StreamAcked { .. }
+                | Event::SessionRequest { .. }
+                | Event::SessionOpened { .. }
+                | Event::SessionClosed { .. }
+                | Event::StreamsAvailable { .. }
+                | Event::StreamOpened { .. }
+                | Event::StreamStopped { .. }
+                | Event::StreamSent { .. }
+                | Event::Datagram { .. }
+                | Event::Refused { .. }
+                | Event::ConnectionClosed { .. }
+                | Event::Request { .. }
+                | Event::ResponseHead { .. }
+                | Event::ResponseData { .. }
+                | Event::RequestEnded { .. }
+                | Event::Ticket { .. } => {}
             }
         }
         Ok(())
@@ -224,7 +258,7 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
     let mut served = Served::new();
     let mut asker = Asker {
         session,
-        to_open: Vec::from_iter_in((0..LENGTHS.len()).rev(), alloc),
+        to_open: 0..LENGTHS.len(),
         streams: BTreeMap::new_in(alloc),
         seen: BTreeMap::new_in(alloc),
     };
@@ -285,7 +319,7 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
         }
         match served.sent.get(&i) {
             Some(sent) if *sent == seen.body => {}
-            sent => {
+            sent @ (Some(_) | None) => {
                 return Err(why(format_args!(
                     "seed {seed}: stream {i} ({len} bytes asked) finished with {} bytes; the server sent {:?}",
                     seen.body.len(),
@@ -297,14 +331,40 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
     Ok(())
 }
 
+#[test]
+fn tags_wrap_within_the_loops_range_and_skip_live_effects() {
+    let (_, pin) = identity();
+    let config = ClientConfig { trust: pinned(pin), transport: Transport::default() };
+    let endpoint = crate::must_ok(Endpoint::new(Instant::now(), None, Some(config), alloc()), "client endpoint");
+    let mut driver = Loop::new(endpoint, u64::MAX, server_at(), alloc());
+    // The bind still owns u64::MAX.
+    driver.next = TAGS - 1;
+    let last = driver.tag(super::Op::Send);
+    assert!(driver.owns(last));
+    assert!(!driver.owns(super::Tag(TAGS - 1)));
+    let next = driver.tag(super::Op::Recv);
+    assert_eq!(next.0, 0);
+    assert!(driver.owns(next));
+}
+
+#[test]
+fn oversized_datagrams_do_not_extend_the_batch() {
+    let mut batch = super::Batch::new();
+    assert!(!super::pack(&mut batch, server_at(), b"one"));
+    let oversized = Scratch::from_iter_in((0..=super::RUN_MOST).map(|_| 0u8), alloc());
+    assert!(!super::pack(&mut batch, server_at(), oversized.as_slice()));
+    assert_eq!(batch.datagrams(), 1);
+    assert_eq!(batch.bytes.as_slice(), b"one");
+}
+
 /// The invariant: every stream the client opens ends exactly once, within its bound on the
 /// virtual clock, finished with exactly the bytes the server sent on it, whether the network
 /// is clean or loses, duplicates and reorders datagrams.
 #[test]
 fn every_stream_ends_once_by_its_bound_with_the_servers_bytes() {
     for seed in 0..SEEDS {
-        run(seed, net(0, 0), Plant::None).unwrap();
-        run(seed, net(16, 8), Plant::None).unwrap();
+        crate::must_ok(run(seed, net(0, 0), Plant::None), "clean network");
+        crate::must_ok(run(seed, net(16, 8), Plant::None), "lossy network");
     }
 }
 
@@ -313,8 +373,11 @@ fn every_stream_ends_once_by_its_bound_with_the_servers_bytes() {
 /// unfinished.
 #[test]
 fn the_oracle_catches_a_dropped_completion() {
-    let caught = (0..SEEDS).filter(|seed| run(*seed, net(0, 0), Plant::DropCompletion { nth: 1 + (*seed as u32 % 3) }).is_err()).count();
-    assert_eq!(caught as u64, SEEDS, "a dropped receive completion went unseen");
+    let caught = (0..SEEDS).filter(|seed| {
+        let nth = 1 + crate::must_ok(u32::try_from(*seed % 3), "remainder fits u32");
+        run(*seed, net(0, 0), Plant::DropCompletion { nth }).is_err()
+    }).count();
+    assert_eq!(u64::try_from(caught), Ok(SEEDS), "a dropped receive completion went unseen");
 }
 
 /// Control: with the client's deadline never armed, a lost packet is never sent again (QUIC's

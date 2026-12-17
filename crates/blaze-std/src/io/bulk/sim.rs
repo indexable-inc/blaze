@@ -7,11 +7,13 @@
 
 #![blaze::sans_io]
 
+use crate::int::Int;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
 use blaze_rng::SplitMix64;
+use blaze_sys::bulk_io::{ReadAction, ReadProgress};
 
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
@@ -111,14 +113,14 @@ impl SimFile {
                     0 => 0,
                     1 => {
                         let len = pending.bytes.len();
-                        if len <= 1 { 0 } else { (rng.next_u64() as usize) % len }
+                        if len <= 1 { 0 } else { rng.next_u64().truncate_to::<usize>() % len }
                     }
                     _ => {
                         let sectors = pending.bytes.len() / SIM_SECTOR_BYTES;
                         if sectors == 0 {
                             0
                         } else {
-                            ((rng.next_u64() as usize) % sectors).saturating_mul(SIM_SECTOR_BYTES)
+                            (rng.next_u64().truncate_to::<usize>() % sectors).saturating_mul(SIM_SECTOR_BYTES)
                         }
                     }
                 };
@@ -397,7 +399,7 @@ impl SimBulkIo {
             return remaining;
         }
         let max_step = limit.min(remaining);
-        1 + ((self.rng.next_u64() as usize) % max_step)
+        1 + (self.rng.next_u64().truncate_to::<usize>() % max_step)
     }
 
     fn read_one(
@@ -418,69 +420,57 @@ impl SimBulkIo {
             return Err(BulkError::Os { op: BulkOp::Open, errno: Errno::NoEnt });
         };
 
-        let target_len = file_bytes.len().min(req.max_bytes);
-        let minimum = req.expected_len.unwrap_or(target_len).min(req.max_bytes);
-        let mut transferred = 0usize;
-        let mut retries = 0usize;
-
-        while transferred < target_len {
-            if let Some(_errno) = self.should_inject_eintr() {
-                if retries >= MAX_SHORT_IO_RETRIES {
-                    return Err(BulkError::ShortIoExhausted {
+        let mut progress = ReadProgress::new(req.max_bytes, req.expected_len, usize::MAX);
+        loop {
+            match progress.next_action() {
+                ReadAction::Read { offset, len } => {
+                    if let Some(errno) = self.should_inject_eintr() {
+                        let before = self.stats.short_io_retries;
+                        progress.on_read(Err(errno), &mut self.stats);
+                        if self.stats.short_io_retries > before {
+                            self.eintr_retries = self.eintr_retries.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    let avail = file_bytes.len().saturating_sub(offset).min(len);
+                    if avail == 0 {
+                        progress.on_read(Ok(0), &mut self.stats);
+                        continue;
+                    }
+                    let step = self.step_len(avail, self.faults.short_read_cap);
+                    let end = offset.saturating_add(step);
+                    let src = file_bytes.get(offset..end).ok_or(BulkError::InvalidArg {
                         op: BulkOp::ReadFixed,
-                        offset: 0,
-                        transferred,
-                        expected: minimum,
-                    });
+                        what: "simulated read exceeds file length",
+                    })?;
+                    pool.write_slot(req.slot_index, offset, src)?;
+                    if step < avail && self.plant == SimBulkPlant::SkipShortReadRetry {
+                        self.stats.fixed_reads = self.stats.fixed_reads.saturating_add(1);
+                        return Ok(BatchReadOutcome { bytes_read: end, truncated: false });
+                    }
+                    let before = self.stats.short_io_retries;
+                    progress.on_read(Ok(step), &mut self.stats);
+                    if self.stats.short_io_retries > before {
+                        self.short_read_retries = self.short_read_retries.saturating_add(1);
+                    }
                 }
-                retries = retries.saturating_add(1);
-                self.eintr_retries = self.eintr_retries.saturating_add(1);
-                self.stats.short_io_retries = self.stats.short_io_retries.saturating_add(1);
-                continue;
-            }
-            let remaining = target_len.saturating_sub(transferred);
-            let step = self.step_len(remaining, self.faults.short_read_cap);
-            let src_end = transferred.saturating_add(step);
-            if let Some(src) = file_bytes.get(transferred..src_end) {
-                pool.write_slot(req.slot_index, transferred, src)?;
-            }
-            transferred = src_end;
-            if transferred < target_len {
-                if self.plant == SimBulkPlant::SkipShortReadRetry {
-                    // Planted bug: stop after the first partial read without retrying!
-                    break;
+                ReadAction::ProbeCap { offset } => {
+                    if let Some(errno) = self.should_inject_eintr() {
+                        let before = self.stats.short_io_retries;
+                        progress.on_probe(Err(errno), &mut self.stats);
+                        if self.stats.short_io_retries > before {
+                            self.eintr_retries = self.eintr_retries.saturating_add(1);
+                        }
+                    } else {
+                        let more =
+                            usize::try_from(offset).map_or(false, |off| off < file_bytes.len());
+                        progress.on_probe(Ok(if more { 1 } else { 0 }), &mut self.stats);
+                    }
                 }
-                if retries >= MAX_SHORT_IO_RETRIES {
-                    return Err(BulkError::ShortIoExhausted {
-                        op: BulkOp::ReadFixed,
-                        offset: 0,
-                        transferred,
-                        expected: minimum,
-                    });
-                }
-                retries = retries.saturating_add(1);
-                self.short_read_retries = self.short_read_retries.saturating_add(1);
-                self.stats.short_io_retries = self.stats.short_io_retries.saturating_add(1);
+                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Error(err) => return Err(err),
             }
         }
-
-        if self.plant != SimBulkPlant::SkipShortReadRetry
-            && req.expected_len.is_some()
-            && transferred < minimum
-        {
-            return Err(BulkError::ShortIoExhausted {
-                op: BulkOp::ReadFixed,
-                offset: 0,
-                transferred,
-                expected: minimum,
-            });
-        }
-
-        self.stats.fixed_reads = self.stats.fixed_reads.saturating_add(1);
-        Ok(BatchReadOutcome {
-            bytes_read: transferred,
-            truncated: file_bytes.len() > req.max_bytes,
-        })
     }
 
     fn write_slice_with_faults(
@@ -553,7 +543,7 @@ impl SimBulkIo {
         if self.faults.shuffle_parallel_writes && count > 1 {
             let mut i = count.saturating_sub(1);
             while i > 0 {
-                let j = (self.rng.next_u64() as usize) % (i.saturating_add(1));
+                let j = self.rng.next_u64().truncate_to::<usize>() % i.saturating_add(1);
                 order.swap(i, j);
                 i = i.saturating_sub(1);
             }
@@ -630,7 +620,7 @@ impl SliceWriter for SimSliceWriter<'_> {
     ) -> Result<u64, BulkError> {
         let total = if self.io.plant == SimBulkPlant::SkipOverlapCheck {
             slices.iter().try_fold(0u64, |acc, s| {
-                acc.checked_add(s.bytes.len() as u64).ok_or(BulkError::InvalidArg {
+                acc.checked_add(s.bytes.len().widen_to::<u64>()).ok_or(BulkError::InvalidArg {
                     op: BulkOp::WriteFixed,
                     what: "total write length overflow",
                 })
@@ -663,7 +653,7 @@ impl SliceWriter for SimSliceWriter<'_> {
                 if end > slot.len() {
                     return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
                 }
-                sum = sum.saturating_add(slice.len as u64);
+                sum = sum.saturating_add(slice.len.widen_to::<u64>());
             }
             sum
         } else {

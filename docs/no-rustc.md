@@ -34,9 +34,10 @@ A blaze extension is not a rustc run: code that opts into one need not build und
 
 1. **The standard library is compiled by blaze**, from `library/`, kept in the store per target
    and profile like any other crate. No rlib of a sysroot is read or linked.
-2. **Proc macros and pure-Rust build scripts are compiled by blaze and run by blaze**, as wasm64
-   (memory64) modules in-process under Wasmtime, sandboxed (`crates/blaze-proc-macro`). Native
-   tools and C-linking build scripts go to the hypervisor micro-VM sandbox, not built yet.
+2. **Blaze compiles and runs procedural macros for Rust editions 2015–2024.**
+   The [confinement policy](plan/design/proc-macros.md) assigns pure Rust to Tier 1 SFI
+   and native tools or FFI to Tier 2 (`hvbox` on macOS). The [Blaze edition](plan/design/edition.md)
+   bans `macro_rules!` and procedural macros from `blaze-2026.11` onward.
 3. **Build scripts are run by blaze.** `RUSTC` is answered by blaze while they run
    (`crates/blaze-build-script`), so their probes are answered by blaze, from the recorded
    toolchain answers in `pins/answers/rustc.json` (read by `crates/blaze-pins`).
@@ -72,9 +73,8 @@ below still finds is the list after it.
 for places that start rustc, rustdoc, cargo or rustup or read which one to start, and holds them
 at **hard zero** (no ratchet file exists; any place fails). Zero places remain under `crates/`:
 `crates/blaze-bstd-convert/src/tests.rs` and `crates/blaze-std/tests/refusals.rs` now invoke `blaze`,
-and `crates/blaze-proc-macro` holds none (its host proc-macro route `native_bridge.rs` is deleted,
-a native build script is granted no rustc, and a proc-macro crate with no wasm64 module is refused
-by name, step J).
+and `crates/blaze-proc-macro` loads native modules through its own host. A missing
+module fails by name without calling rustc (step J).
 
 Outside `crates/`, which the counter does not read, cargo or rustc still run in:
 

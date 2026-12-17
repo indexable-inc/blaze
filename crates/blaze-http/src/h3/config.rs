@@ -15,16 +15,17 @@
 #![blaze::sans_io]
 
 use core::{fmt, time::Duration};
-use std::sync::Arc as StdArc;
+use std::sync::{Arc as StdArc, OnceLock};
 
-use blaze_own::{Arc, Box as OwnBox, FixedVec, SharedAlloc, String, Vec, format_in};
-use blaze_quic::TransportConfig;
+use blaze_own::{Arc, FixedVec, SharedAlloc, String, Vec};
+use blaze_quic::{SessionTicket, TransportConfig};
 use blaze_tls::{
     CertVerifier, MAX_SERIALIZED_TICKET_LEN, OwnedPublicKey, QuicTicketData, ServerName,
     TlsClientConfig, TlsServerConfig, X509Error, parse_certificate, verify_server_chain,
 };
 
 use super::{Error, Step};
+use crate::Scratch;
 use crate::roots::RootCertStore;
 
 /// The ALPN of HTTP/3.
@@ -107,8 +108,8 @@ pub struct Ticket<'a> {
     pub issued_unix_s: u64,
     /// How long after `issued_unix_s` the server takes it.
     pub lifetime_s: u32,
-    /// The ticket, its secret and the server's transport parameters in `blaze-tls`'s native
-    /// `QuicTicketData` layout. Secret: whoever has them can resume as this client.
+    /// Opaque resumption state including the PSK. Storage must protect both confidentiality
+    /// and integrity. The context digest avoids accidental reuse across trust policies.
     pub bytes: Vec<u8, SharedAlloc<'a>>,
 }
 
@@ -125,13 +126,14 @@ impl fmt::Debug for Ticket<'_> {
 
 /// One server's kept tickets.
 struct Kept<'a> {
-    server: String<SharedAlloc<'a>>,
-    values: FixedVec<OwnBox<QuicTicketData, SharedAlloc<'a>>, MOST_TICKETS_PER_SERVER>,
+    server: Scratch<'a, u8>,
+    values: FixedVec<SessionTicket<'a>, MOST_TICKETS_PER_SERVER>,
 }
 
 /// The client's TLS 1.3 tickets, by server name, held directly in the endpoint's allocator.
 pub(crate) struct Tickets<'a> {
     by_server: FixedVec<Kept<'a>, MOST_TICKET_SERVERS>,
+    trust: [u8; 32],
 }
 
 impl fmt::Debug for Tickets<'_> {
@@ -141,35 +143,61 @@ impl fmt::Debug for Tickets<'_> {
 }
 
 /// Pushes `value` onto `into`, dropping the oldest entry when full.
-fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> usize {
+fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> Option<&mut T> {
     if into.is_full() {
+        into.first()?;
         into.remove_shift(0);
     }
     if into.push(value).is_err() {
-        panic!("h3's ticket store: a table refused a push after its oldest entry was dropped");
+        return None;
     }
-    into.len() - 1
+    into.as_mut_slice().last_mut()
 }
 
 impl<'a> Tickets<'a> {
-    fn new() -> Self {
-        Self { by_server: FixedVec::new() }
+    fn new(trust: &Trust) -> Self {
+        // A resumed handshake skips certificate verification. A change of trust
+        // policy must force a fresh handshake before application data can flow.
+        let mut hash = blaze_sha256::Sha256::new();
+        match trust {
+            Trust::Pinned(pins) => {
+                hash.update(b"h3 pins");
+                for pin in pins.iter() {
+                    hash.update(pin);
+                }
+            }
+            Trust::Roots(roots) => {
+                hash.update(b"h3 roots");
+                for root in roots.certificate_hashes() {
+                    hash.update(root);
+                }
+            }
+        }
+        Self { by_server: FixedVec::new(), trust: hash.finish() }
+    }
+
+    fn context(&self, server_name: &str) -> [u8; 32] {
+        blaze_sha256::Sha256::new().update(&self.trust).update(server_name.as_bytes()).finish()
     }
 
     fn keep(
         &mut self,
         server_name: &str,
-        value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
+        value: SessionTicket<'a>,
         alloc: SharedAlloc<'a>,
-    ) {
-        let at = match self.by_server.iter().position(|it| it.server.as_str() == server_name) {
-            Some(at) => at,
-            None => push_evicting(
-                &mut self.by_server,
-                Kept { server: String::from_str_in(server_name, alloc), values: FixedVec::new() },
-            ),
-        };
-        push_evicting(&mut self.by_server[at].values, value);
+    ) -> Result<(), Error<'a>> {
+        let at = self.by_server.iter().position(|it| it.server.as_slice() == server_name.as_bytes());
+        let kept = match at {
+            Some(at) => self.by_server.as_mut_slice().get_mut(at),
+            None => {
+                let server = Scratch::try_from_slice_in(server_name.as_bytes(), alloc)
+                    .map_err(|why| config_error(alloc, format_args!("cannot keep ticket name: {why:?}")))?;
+                push_evicting(&mut self.by_server, Kept { server, values: FixedVec::new() })
+            }
+        }.ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket server")))?;
+        push_evicting(&mut kept.values, value)
+            .ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket")))?;
+        Ok(())
     }
 
     /// Keep a freshly received `QuicTicketData` from `server_name` and serialize it into a
@@ -177,19 +205,32 @@ impl<'a> Tickets<'a> {
     pub(crate) fn record_fresh(
         &mut self,
         server_name: &str,
-        value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
+        value: SessionTicket<'a>,
         alloc: SharedAlloc<'a>,
-    ) -> Option<Ticket<'a>> {
+    ) -> Result<Ticket<'a>, Error<'a>> {
+        ServerName::try_from_str(server_name).map_err(|why|
+            config_error(alloc, format_args!("invalid ticket server name: {why}")))?;
         let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
-        let n = value.encode(&mut raw)?;
+        let n = value.data().encode(&mut raw).ok_or_else(||
+            config_error(alloc, format_args!("cannot encode HTTP/3 ticket")))?;
+        let encoded = raw.get(..n).ok_or_else(||
+            config_error(alloc, format_args!("invalid encoded ticket size {n}")))?;
+        let context = self.context(server_name);
+        let size = b"H3T1".len().checked_add(context.len()).and_then(|n| n.checked_add(encoded.len()))
+            .ok_or_else(|| config_error(alloc, format_args!("HTTP/3 ticket size overflow")))?;
+        let allocation = |why| config_error(alloc, format_args!("cannot serialize HTTP/3 ticket: {why:?}"));
+        let mut bytes = Vec::try_with_capacity_in(size, alloc).map_err(allocation)?;
+        bytes.try_extend_from_slice(b"H3T1").map_err(allocation)?;
+        bytes.try_extend_from_slice(&context).map_err(allocation)?;
+        bytes.try_extend_from_slice(encoded).map_err(allocation)?;
         let ticket = Ticket {
-            server_name: String::from_str_in(server_name, alloc),
-            issued_unix_s: value.issued_unix_s,
-            lifetime_s: value.lifetime_s,
-            bytes: Vec::from_slice_in(&raw[..n], alloc),
+            server_name: String::try_from_str_in(server_name, alloc).map_err(allocation)?,
+            issued_unix_s: value.data().issued_unix_s,
+            lifetime_s: value.data().lifetime_s,
+            bytes,
         };
-        self.keep(server_name, value, alloc);
-        Some(ticket)
+        self.keep(server_name, value, alloc)?;
+        Ok(ticket)
     }
 
     /// Decode a persisted [`Ticket`] and keep it for future connections to its server.
@@ -198,12 +239,25 @@ impl<'a> Tickets<'a> {
             return Err(config_error(
                 alloc,
                 format_args!(
-                    "the ticket kept for {} is not a valid TLS server name",
-                    ticket.server_name
+                    "the ticket's {}-byte TLS server name is invalid",
+                    ticket.server_name.len()
                 ),
             ));
         }
-        let value = QuicTicketData::decode(ticket.bytes.as_slice()).ok_or_else(|| {
+        let bytes = ticket.bytes.as_slice();
+        let (context, raw): (&[u8], &[u8]) = match bytes.strip_prefix(b"H3T1") {
+            Some(rest) => {
+                let (Some(context), Some(raw)) = (rest.get(..32), rest.get(32..)) else {
+                    return Err(config_error(alloc, format_args!("truncated HTTP/3 ticket context")));
+                };
+                (context, raw)
+            }
+            None => (&[], bytes),
+        };
+        if raw.len() > MAX_SERIALIZED_TICKET_LEN {
+            return Err(config_error(alloc, format_args!("oversized HTTP/3 ticket")));
+        }
+        let value = QuicTicketData::decode(raw).ok_or_else(|| {
             config_error(
                 alloc,
                 format_args!(
@@ -212,15 +266,31 @@ impl<'a> Tickets<'a> {
                 ),
             )
         })?;
-        self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc);
+        if value.alpn() != ALPN
+            || value.issued_unix_s != ticket.issued_unix_s
+            || value.lifetime_s != ticket.lifetime_s
+        {
+            return Err(config_error(
+                alloc,
+                format_args!("ticket for {} has inconsistent times or a non-h3 ALPN", ticket.server_name),
+            ));
+        }
+        // Legacy tickets have no context. Treat them and tickets for a
+        // different server or policy as expired, even for a 0-RTT request.
+        if context == self.context(ticket.server_name.as_str()).as_slice() {
+            let boxed = SessionTicket::try_new(value, alloc).map_err(|why|
+                config_error(alloc, format_args!("cannot allocate HTTP/3 ticket: {why:?}")))?;
+            self.keep(ticket.server_name.as_str(), boxed, alloc)?;
+        }
         Ok(())
     }
 
     /// Take the newest ticket for `server_name` (single-use per RFC 8446).
-    pub(crate) fn take(&mut self, server_name: &str) -> Option<OwnBox<QuicTicketData, SharedAlloc<'a>>> {
-        let at = self.by_server.iter().position(|it| it.server.as_str() == server_name)?;
-        let value = self.by_server[at].values.pop();
-        if self.by_server[at].values.is_empty() {
+    pub(crate) fn take(&mut self, server_name: &str) -> Option<SessionTicket<'a>> {
+        let at = self.by_server.iter().position(|it| it.server.as_slice() == server_name.as_bytes())?;
+        let kept = self.by_server.as_mut_slice().get_mut(at)?;
+        let value = kept.values.pop();
+        if kept.values.is_empty() {
             self.by_server.remove_shift(at);
         }
         value
@@ -231,11 +301,32 @@ impl<'a> Tickets<'a> {
 pub(crate) struct Client<'a> {
     pub(crate) quic: blaze_quic::ClientConfig<'a>,
     pub(crate) tickets: Tickets<'a>,
+    pinned: Option<PinCheck<'a>>,
+}
+
+pub(super) type PinCheck<'a> = Arc<PinnedVerifier, SharedAlloc<'a>>;
+
+impl<'a> Client<'a> {
+    /// TLS can only return X509Error. Give each pinned connection its own
+    /// verifier so concurrent handshakes never share a refusal.
+    pub(super) fn connection(&self) -> Result<(blaze_quic::ClientConfig<'a>, Option<PinCheck<'a>>), Error<'a>> {
+        let mut config = self.quic.clone();
+        let pinned = if let Some(template) = &self.pinned {
+            let alloc = *Arc::allocator(template);
+            let check = Arc::try_new_in(PinnedVerifier::new(&template.pins), alloc).map_err(|err|
+                config_error(alloc, format_args!("cannot allocate connection verifier: {:?}", err.why)))?;
+            config.verifier = check.clone();
+            Some(check)
+        } else {
+            None
+        };
+        Ok((config, pinned))
+    }
 }
 
 /// A config error, its words in `alloc`.
-fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a> {
-    Error { peer: None, step: Step::Config, why: format_in!(alloc, "{why}") }
+pub(super) fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a> {
+    super::endpoint::error(alloc, None, Step::Config, why)
 }
 
 /// `blaze-quic`'s transport config of `limits`.
@@ -257,9 +348,11 @@ pub fn server_tls<'a>(
     let mut tls = TlsServerConfig::new(&identity.cert_der, &identity.key_der).map_err(|why| {
         config_error(alloc, format_args!("blaze-tls did not take the certificate and key: {why}"))
     })?;
-    let _ = tls.alpn.push(ALPN);
-    let ticket_key = crate::roots::os_random_32().map_err(|()| {
-        config_error(alloc, format_args!("OS random for server ticket key failed"))
+    if !tls.alpn.push(ALPN) {
+        return Err(config_error(alloc, format_args!("server TLS refused the h3 ALPN")));
+    }
+    let ticket_key = crate::roots::os_random::<32>().map_err(|why| {
+        config_error(alloc, format_args!("OS random for server ticket key failed: {why}"))
     })?;
     tls.ticket_key = ticket_key;
     tls.accept_early_data = true;
@@ -282,19 +375,42 @@ pub(crate) fn client<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<Client<'a>, Error<'a>> {
     let mut tls = TlsClientConfig::new();
-    let _ = tls.alpn.push(ALPN);
+    if !tls.alpn.push(ALPN) {
+        return Err(config_error(alloc, format_args!("client TLS refused the h3 ALPN")));
+    }
+    let mut pinned = None;
     let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'a>> = match &config.trust {
-        Trust::Pinned(pins) => Arc::new_in(PinnedVerifier { pins: pins.clone() }, alloc),
-        Trust::Roots(roots) => Arc::new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc),
+        Trust::Pinned(pins) => {
+            let template = Arc::try_new_in(PinnedVerifier::new(pins), alloc).map_err(|err|
+                config_error(alloc, format_args!("cannot allocate pin verifier: {:?}", err.why)))?;
+            pinned = Some(template.clone());
+            template
+        }
+        Trust::Roots(roots) => {
+            let verifier = Arc::try_new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc)
+                .map_err(|err| config_error(alloc, format_args!("cannot allocate root verifier: {:?}", err.why)))?;
+            verifier
+        }
     };
     let tp = transport(&config.transport, alloc)?;
     let quic = blaze_quic::ClientConfig::new(tls, verifier, tp);
-    Ok(Client { quic, tickets: Tickets::new() })
+    Ok(Client { quic, tickets: Tickets::new(&config.trust), pinned })
 }
 
 /// `serverCertificateHashes` verifier implementing [`blaze_tls::CertVerifier`].
-struct PinnedVerifier {
+pub(super) struct PinnedVerifier {
     pins: FixedVec<[u8; 32], MOST_PINS>,
+    refusal: OnceLock<PinRefused>,
+}
+
+impl PinnedVerifier {
+    fn new(pins: &FixedVec<[u8; 32], MOST_PINS>) -> Self {
+        Self { pins: pins.clone(), refusal: OnceLock::new() }
+    }
+
+    pub(super) fn refusal(&self) -> Option<&PinRefused> {
+        self.refusal.get()
+    }
 }
 
 impl CertVerifier for PinnedVerifier {
@@ -305,19 +421,21 @@ impl CertVerifier for PinnedVerifier {
         _server_name: &ServerName,
         now_unix_secs: u64,
     ) -> Result<OwnedPublicKey, X509Error> {
-        check_pinned(leaf_der, &self.pins, now_unix_secs).map_err(|why| match why {
-            PinRefused::NotPinned { .. } => X509Error::UnknownIssuer,
-            PinRefused::NotDer(_) => X509Error::InvalidDerLength,
-            PinRefused::NotP256 => X509Error::UnsupportedPublicKey,
-            PinRefused::ValidTooLong { .. } => X509Error::InvalidValidityTime,
-            PinRefused::NotValidNow { not_before_s, not_after_s, now_s } => {
-                if now_s < not_before_s {
-                    X509Error::NotYetValid { now: now_s, not_before: not_before_s }
-                } else {
-                    X509Error::Expired { now: now_s, not_after: not_after_s }
+        if let Err(why) = check_pinned(leaf_der, &self.pins, now_unix_secs) {
+            return Err(match *self.refusal.get_or_init(|| why) {
+                PinRefused::NotPinned { .. } => X509Error::UnknownIssuer,
+                PinRefused::NotDer(_) => X509Error::InvalidDerLength,
+                PinRefused::NotP256 => X509Error::UnsupportedPublicKey,
+                PinRefused::ValidTooLong { .. } => X509Error::InvalidValidityTime,
+                PinRefused::NotValidNow { not_before_s, not_after_s, now_s } => {
+                    if now_s < not_before_s {
+                        X509Error::NotYetValid { now: now_s, not_before: not_before_s }
+                    } else {
+                        X509Error::Expired { now: now_s, not_after: not_after_s }
+                    }
                 }
-            }
-        })?;
+            });
+        }
         let parsed = parse_certificate(leaf_der)?;
         OwnedPublicKey::from_borrowed(parsed.public_key)
     }
@@ -394,7 +512,8 @@ pub fn check_pinned(der: &[u8], pins: &[[u8; 32]], now_s: u64) -> Result<(), Pin
     if !facts.p256 {
         return Err(PinRefused::NotP256);
     }
-    let valid_s = facts.not_after_s.saturating_sub(facts.not_before_s);
+    let valid_s = facts.not_after_s.checked_sub(facts.not_before_s)
+        .ok_or(PinRefused::NotDer(DerWhy::TimeRange))?;
     if valid_s > MOST_VALID.as_secs() {
         return Err(PinRefused::ValidTooLong { valid_s });
     }
@@ -506,15 +625,23 @@ mod der {
             (usize::from(first), rest)
         } else {
             let n = usize::from(first & 0x7f);
-            if n == 0 || n > 4 || rest.len() < n {
+            if !(1..=4).contains(&n) {
                 return Err(DerWhy::LengthForm);
             }
-            (rest[..n].iter().fold(0usize, |acc, it| (acc << 8) | usize::from(*it)), &rest[n..])
+            let encoded = rest.get(..n).ok_or(DerWhy::LengthForm)?;
+            let tail = rest.get(n..).ok_or(DerWhy::LengthForm)?;
+            let lead = *encoded.first().ok_or(DerWhy::LengthForm)?;
+            if lead == 0 || (n == 1 && lead < 128) {
+                return Err(DerWhy::LengthForm);
+            }
+            let len = encoded.iter().try_fold(0usize, |acc, byte| {
+                acc.checked_mul(256)?.checked_add(usize::from(*byte))
+            }).ok_or(DerWhy::LengthForm)?;
+            (len, tail)
         };
-        if rest.len() < len {
-            return Err(DerWhy::PastParent);
-        }
-        Ok((tag, &rest[..len], &rest[len..]))
+        let contents = rest.get(..len).ok_or(DerWhy::PastParent)?;
+        let tail = rest.get(len..).ok_or(DerWhy::PastParent)?;
+        Ok((tag, contents, tail))
     }
 
     fn expect(bytes: &[u8], tag: u8, part: DerPart) -> Result<(&[u8], &[u8]), DerWhy> {
@@ -526,7 +653,10 @@ mod der {
     }
 
     pub(super) fn read(cert: &[u8]) -> Result<Facts, DerWhy> {
-        let (cert, _) = expect(cert, SEQUENCE, DerPart::Certificate)?;
+        let (cert, trailing) = expect(cert, SEQUENCE, DerPart::Certificate)?;
+        if !trailing.is_empty() {
+            return Err(DerWhy::NotA(DerPart::Certificate));
+        }
         let (tbs, _) = expect(cert, SEQUENCE, DerPart::TbsCertificate)?;
         let mut rest = tbs;
         if rest.first() == Some(&VERSION) {
@@ -538,7 +668,10 @@ mod der {
         }
         let (validity, rest) = expect(rest, SEQUENCE, DerPart::Validity)?;
         let (before_tag, before, validity) = element(validity)?;
-        let (after_tag, after, _) = element(validity)?;
+        let (after_tag, after, trailing) = element(validity)?;
+        if !trailing.is_empty() {
+            return Err(DerWhy::NotA(DerPart::Validity));
+        }
         let not_before_s = time(before_tag, before)?;
         let not_after_s = time(after_tag, after)?;
         // The subject, then the subject's public key info.
@@ -546,65 +679,90 @@ mod der {
         let (spki, _) = expect(rest, SEQUENCE, DerPart::SubjectPublicKeyInfo)?;
         let (algorithm, _) = expect(spki, SEQUENCE, DerPart::KeyAlgorithm)?;
         let (oid, params) = expect(algorithm, OID, DerPart::KeyAlgorithmOid)?;
-        let p256 =
-            oid == EC_PUBLIC_KEY && matches!(element(params), Ok((OID, curve, _)) if curve == P256);
+        let p256 = if oid == EC_PUBLIC_KEY {
+            let (curve, trailing) = expect(params, OID, DerPart::KeyAlgorithmOid)?;
+            curve == P256 && trailing.is_empty()
+        } else {
+            false
+        };
         Ok(Facts { not_before_s, not_after_s, p256 })
     }
 
     /// A UTCTime or GeneralizedTime, `Z` only, as Unix seconds.
     fn time(tag: u8, text: &[u8]) -> Result<u64, DerWhy> {
-        let digits = |range: core::ops::Range<usize>| -> Result<u64, DerWhy> {
-            let part = text.get(range).ok_or(DerWhy::TimeCut)?;
+        let digits = |part: &[u8]| -> Result<u64, DerWhy> {
             part.iter().try_fold(0u64, |acc, it| {
-                if it.is_ascii_digit() {
-                    Ok(acc * 10 + u64::from(it - b'0'))
-                } else {
-                    Err(DerWhy::TimeNonDigit)
-                }
+                let digit = it.checked_sub(b'0').filter(|d| *d < 10).ok_or(DerWhy::TimeNonDigit)?;
+                acc.checked_mul(10)
+                    .and_then(|n| n.checked_add(u64::from(digit)))
+                    .ok_or(DerWhy::TimeRange)
             })
         };
-        let (year, at) = match tag {
-            UTC_TIME => {
-                let yy = digits(0..2)?;
-                (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2)
-            }
-            GENERALIZED_TIME => (digits(0..4)?, 4),
+        let width = match tag {
+            UTC_TIME => 2,
+            GENERALIZED_TIME => 4,
             _ => return Err(DerWhy::TimeKind),
         };
-        if text.len() != at + 11 || text[at + 10] != b'Z' {
+        let prefix = text.get(..width).ok_or(DerWhy::TimeCut)?;
+        let rest = text.get(width..).ok_or(DerWhy::TimeCut)?;
+        let year = digits(prefix)?;
+        let year = if tag == UTC_TIME {
+            year.checked_add(if year < 50 { 2000 } else { 1900 }).ok_or(DerWhy::TimeRange)?
+        } else {
+            year
+        };
+        if rest.len() != 11 || rest.last() != Some(&b'Z') {
             return Err(DerWhy::TimeForm);
         }
-        let (month, day) = (digits(at..at + 2)?, digits(at + 2..at + 4)?);
-        let (hour, minute, second) =
-            (digits(at + 4..at + 6)?, digits(at + 6..at + 8)?, digits(at + 8..at + 10)?);
-        if !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-            || hour > 23
-            || minute > 59
-            || second > 60
-        {
+        let mut fields = rest.chunks_exact(2);
+        let mut field = || digits(fields.next().ok_or(DerWhy::TimeCut)?);
+        let (month, day) = (field()?, field()?);
+        let (hour, minute, second) = (field()?, field()?, field()?);
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return Err(DerWhy::TimeRange),
+        };
+        if !(1..=days).contains(&day) || hour > 23 || minute > 59 || second > 59 {
             return Err(DerWhy::TimeRange);
         }
         if year < 1970 {
             return Err(DerWhy::TimeBefore1970);
         }
-        Ok(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+        days_from_civil(year, month, day)
+            .and_then(|n| n.checked_mul(24)?.checked_add(hour))
+            .and_then(|n| n.checked_mul(60)?.checked_add(minute))
+            .and_then(|n| n.checked_mul(60)?.checked_add(second))
+            .ok_or(DerWhy::TimeRange)
     }
 
     /// Days from 1970-01-01 to the date, for years from 1970 (Howard Hinnant's algorithm).
-    fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
-        let y = if month <= 2 { year - 1 } else { year };
-        let era = y / 400;
-        let yoe = y - era * 400;
-        let mp = (month + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+    fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
+        let y = if month <= 2 { year.checked_sub(1)? } else { year };
+        let era = y.checked_div(400)?;
+        let yoe = y % 400;
+        let mp = month.checked_add(9)? % 12;
+        let month_start = mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?;
+        let doy = month_start.checked_add(day)?.checked_sub(1)?;
+        let doe = yoe.checked_mul(365)?
+            .checked_add(yoe.checked_div(4)?)?
+            .checked_sub(yoe.checked_div(100)?)?
+            .checked_add(doy)?;
+        era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
     }
 
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use super::{DerWhy, GENERALIZED_TIME, SEQUENCE, UTC_TIME, element, time};
+
+        #[test]
+        fn lengths_use_the_shortest_der_form() {
+            assert_eq!(element(&[SEQUENCE, 0x81, 0]), Err(DerWhy::LengthForm));
+            assert_eq!(element(&[SEQUENCE, 0x82, 0, 128]), Err(DerWhy::LengthForm));
+        }
 
         #[test]
         fn times_read_as_unix_seconds() {
@@ -614,6 +772,9 @@ mod der {
             assert_eq!(time(GENERALIZED_TIME, b"20000229000000Z"), Ok(951_782_400));
             assert_eq!(time(UTC_TIME, b"261031180000+0100"), Err(DerWhy::TimeForm));
             assert_eq!(time(UTC_TIME, b"261331180000Z"), Err(DerWhy::TimeRange));
+            assert_eq!(time(UTC_TIME, b"260229000000Z"), Err(DerWhy::TimeRange));
+            assert_eq!(time(UTC_TIME, b"260431000000Z"), Err(DerWhy::TimeRange));
+            assert_eq!(time(GENERALIZED_TIME, b"21000229000000Z"), Err(DerWhy::TimeRange));
         }
     }
 }

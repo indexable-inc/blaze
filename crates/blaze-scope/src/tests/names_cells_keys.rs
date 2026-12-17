@@ -12,7 +12,7 @@ use core::cell::RefCell;
 use blaze_id::{ContentId, ItemKey};
 use blaze_mem::{Frame, Tag};
 use crate::guarded::GuardedVec;
-use blaze_own::Erased;
+use blaze_own::{Erased, Int};
 use blaze_surface::Namespace;
 
 use super::names_cells::{BEFORE, Side, family};
@@ -63,6 +63,7 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
     let twin = Twin { log: &log, direct: RefCell::new(GuardedVec::new_in(g)) };
     let logged = Logged { world: &world, log: &twin };
     let mut walks = 0u64;
+    let mut misses = 0u64;
     for krate in 0..before.keys.len() {
         let mut modules: GuardedVec<'_, ItemKey> = GuardedVec::new_in(g);
         modules.extend(before.record(krate).modules());
@@ -70,20 +71,22 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
             for (kind, segments) in family() {
                 for ns in [Namespace::Types, Namespace::Values] {
                     walks += 1;
-                    let _ = path(&logged, module, ns, Written { kind, segments: &segments }, g);
+                    if path(&logged, module, ns, Written { kind, segments: &segments }, g).is_err() {
+                        misses += 1;
+                    }
                 }
             }
         }
     }
     let mut direct = twin.direct.into_inner();
-    let lookups = direct.iter().filter(|c| matches!(c, NameCell::Binding { .. })).count() as u64;
+    let lookups = direct.iter().filter(|c| matches!(c, NameCell::Binding { .. })).count().widen_to::<u64>();
     direct.sort_unstable();
     direct.dedup();
-    let distinct = direct.iter().filter(|c| matches!(c, NameCell::Binding { .. })).count() as u64;
+    let distinct = direct.iter().filter(|c| matches!(c, NameCell::Binding { .. })).count().widen_to::<u64>();
     let derived = log.binding_keys_derived();
     std::println!(
-        "NAMES KEYS: {walks} walks, lookups {lookups}, distinct {distinct}, keys derived {derived} (floor {distinct}, ratio {:.2})",
-        derived as f64 / distinct.max(1) as f64
+        "NAMES KEYS: {walks} walks ({misses} misses), lookups {lookups}, distinct {distinct}, keys derived {derived} (floor {distinct}, ratio {:.2})",
+        super::count_f64(derived) / super::count_f64(distinct.max(1))
     );
     assert_eq!(log.binding_reads(), lookups, "every lookup reached the log");
     assert!(lookups > distinct, "the fixture repeats no read: lookups {lookups}, distinct {distinct}");
@@ -122,10 +125,10 @@ fn the_memo_keys_each_read_once_and_equal() {
             }
         }
     }
-    let m = (modules.len() * 3 * names.len()) as u64;
+    let m = (modules.len() * 3 * names.len()).widen_to::<u64>();
     std::println!("NAMES KEYS memo: lookups {n}, distinct {m}, keys derived {} (floor {m})", memo.derived());
     assert_eq!(memo.derived(), m);
     assert_eq!(fresh, m);
     assert_eq!(memo.asked(), n);
-    assert_eq!(memo.len() as u64, m);
+    assert_eq!(memo.len().widen_to::<u64>(), m);
 }

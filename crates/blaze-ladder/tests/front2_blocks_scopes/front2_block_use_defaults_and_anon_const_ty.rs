@@ -16,14 +16,13 @@
 
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::Front2;
-use blaze_ladder::front2::body::{BodyError, lower_fn};
+use blaze_ladder::front2::body::lower_fn;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body, eval_len};
 use blaze_ladder::front2::consts::Consts;
-use blaze_ladder::front2::heads::{HeadError, Store};
+use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::locals::LocalKind;
 use blaze_ladder::front2::spell::Spelling;
-use blaze_ladder::front2::types::Why;
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
@@ -134,7 +133,7 @@ fn check_items(text: &str, items: &[&str]) -> Vec<(String, String)> {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let mut front = Front2::new(&names, &frame, &files, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
@@ -153,10 +152,8 @@ fn check_items(text: &str, items: &[&str]) -> Vec<(String, String)> {
             let mut lens = 0;
             let res = loop {
                 match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                    Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. })
-                    | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. })
-                        if lens < MOST_LENS =>
-                    {
+                    Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                        let c = crate::must_some(error.need_const(), "matched a missing constant");
                         lens += 1;
                         let mut records = Records {
                             names: &names,

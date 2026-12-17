@@ -9,7 +9,8 @@
 //! unmatched line here (ghostty's `parseInt … catch unreachable` is undefined behaviour), and
 //! bytes are matched as bytes (oniguruma's `.` over invalid UTF-8 is unspecified).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 /// A tmux pane id (`%N`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -101,7 +102,8 @@ enum State {
 /// The control-mode line parser (control.zig:19 `Parser`).
 pub struct ControlParser<'a> {
     state: State,
-    buf: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    buf: Vec<u8>,
     max_bytes: usize,
 }
 
@@ -123,10 +125,17 @@ pub(crate) enum Parsed {
 #[derive(Clone, Copy)]
 pub(crate) struct Span(usize, usize);
 
+impl Drop for ControlParser<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> ControlParser<'a> {
-    /// A parser in the idle state whose buffer may hold `max_bytes` (ghostty: 1 MiB).
+    /// A parser in the idle state whose buffer may hold `max_bytes`, capped at 1 MiB.
     pub fn new_in(max_bytes: usize, alloc: Alloc<'a>) -> ControlParser<'a> {
-        ControlParser { state: State::Idle, buf: Vec::new_in(alloc), max_bytes }
+        let max_bytes = max_bytes.min(super::DcsOpts::MAX_BYTES);
+        ControlParser { state: State::Idle, alloc, buf: Vec::new(), max_bytes }
     }
 
     /// Back to idle with an empty buffer, its capacity kept (a new `DCS 1000 p`).
@@ -173,11 +182,10 @@ impl<'a> ControlParser<'a> {
             State::Block => {
                 if byte == b'\n' {
                     let line_at = self.buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-                    if let Some(guard) = block_terminator(&self.buf[line_at..]) {
-                        let mut end = line_at;
-                        while end > 0 && matches!(self.buf[end - 1], b'\r' | b'\n') {
-                            end -= 1;
-                        }
+                    if let Some(guard) = self.buf.get(line_at..).and_then(block_terminator) {
+                        let end = self.buf.iter().take(line_at)
+                            .rposition(|&b| b != b'\r' && b != b'\n')
+                            .map_or(0, |i| i + 1);
                         // The buffer is kept: the notification is a view of it.
                         self.state = State::Idle;
                         return Ok(Some(Event::Block(guard, end)));
@@ -185,7 +193,10 @@ impl<'a> ControlParser<'a> {
                 }
             }
         }
-        if self.buf.try_push(byte).is_err() {
+        if (with alloc = self.alloc { self.buf.try_push(byte) }).is_err() {
+            // A refused '%' leaves no line for finish_notification. A later
+            // refusal would splice the remaining bytes onto a partial record.
+            self.broken();
             return Err(Refusal::Alloc);
         }
         Ok(None)
@@ -193,18 +204,14 @@ impl<'a> ControlParser<'a> {
 
     fn broken(&mut self) {
         self.state = State::Broken;
-        let alloc = *self.buf.allocator();
-        self.buf = Vec::new_in(alloc);
+        replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
     }
 
     /// A `%` line is complete (control.zig:186 `parseNotification`).
     fn finish_notification(&mut self) -> Option<Event> {
-        let mut len = self.buf.len();
-        if self.buf[len - 1] == b'\r' {
-            len -= 1;
-        }
-        let line = &self.buf[..len];
-        let cmd = &line[..line.iter().position(|&b| b == b' ').unwrap_or(line.len())];
+        let line = self.buf.as_slice();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let cmd = line.split(|&b| b == b' ').next()?;
         if cmd == b"%begin" {
             self.state = State::Block;
             self.buf.clear();
@@ -219,47 +226,59 @@ impl<'a> ControlParser<'a> {
             | Some(
                 Parsed::SessionsChanged | Parsed::WindowAdd(_) | Parsed::WindowPaneChanged(..),
             ) => self.buf.clear(),
-            Some(_) => {}
+            Some(
+                Parsed::Output(..)
+                | Parsed::SessionChanged(..)
+                | Parsed::LayoutChange(..)
+                | Parsed::WindowRenamed(..)
+                | Parsed::ClientDetached(_)
+                | Parsed::ClientSessionChanged(..),
+            ) => {}
         }
         parsed.map(Event::Line)
     }
 
     /// The notification an [`Event`] from the last [`ControlParser::step`] stands for.
     pub(crate) fn view(&self, ev: Event) -> Notification<&[u8]> {
-        let b = &self.buf[..];
-        let s = |sp: Span| &b[sp.0..sp.1];
+        // A stale event may refer to spans outside the current buffer.
+        self.try_view(ev).unwrap_or(Notification::Exit)
+    }
+
+    fn try_view(&self, ev: Event) -> Option<Notification<&[u8]>> {
+        let b = self.buf.as_slice();
+        let s = |sp: Span| b.get(sp.0..sp.1);
         let parsed = match ev {
-            Event::Exit => return Notification::Exit,
-            Event::Block(Guard::End, end) => return Notification::BlockEnd(&b[..end]),
-            Event::Block(Guard::Err, end) => return Notification::BlockErr(&b[..end]),
+            Event::Exit => return Some(Notification::Exit),
+            Event::Block(Guard::End, end) => return Some(Notification::BlockEnd(b.get(..end)?)),
+            Event::Block(Guard::Err, end) => return Some(Notification::BlockErr(b.get(..end)?)),
             Event::Line(p) => p,
         };
-        match parsed {
-            Parsed::Output(id, data) => Notification::Output { pane: PaneId(id), data: s(data) },
+        Some(match parsed {
+            Parsed::Output(id, data) => Notification::Output { pane: PaneId(id), data: s(data)? },
             Parsed::SessionChanged(id, name) => {
-                Notification::SessionChanged { session: SessionId(id), name: s(name) }
+                Notification::SessionChanged { session: SessionId(id), name: s(name)? }
             }
             Parsed::SessionsChanged => Notification::SessionsChanged,
             Parsed::LayoutChange(id, l, v, f) => Notification::LayoutChange {
                 window: WindowId(id),
-                layout: s(l),
-                visible_layout: s(v),
-                raw_flags: s(f),
+                layout: s(l)?,
+                visible_layout: s(v)?,
+                raw_flags: s(f)?,
             },
             Parsed::WindowAdd(id) => Notification::WindowAdd { window: WindowId(id) },
             Parsed::WindowRenamed(id, name) => {
-                Notification::WindowRenamed { window: WindowId(id), name: s(name) }
+                Notification::WindowRenamed { window: WindowId(id), name: s(name)? }
             }
             Parsed::WindowPaneChanged(w, p) => {
                 Notification::WindowPaneChanged { window: WindowId(w), pane: PaneId(p) }
             }
-            Parsed::ClientDetached(c) => Notification::ClientDetached { client: s(c) },
+            Parsed::ClientDetached(c) => Notification::ClientDetached { client: s(c)? },
             Parsed::ClientSessionChanged(c, id, name) => Notification::ClientSessionChanged {
-                client: s(c),
+                client: s(c)?,
                 session: SessionId(id),
-                name: s(name),
+                name: s(name)?,
             },
-        }
+        })
     }
 }
 
@@ -302,12 +321,12 @@ fn block_terminator(line: &[u8]) -> Option<Guard> {
 /// negative value overflows, `-0` is 0), digits with single or repeated `_` between them but not
 /// first or last.
 fn zig_parse_usize(s: &[u8]) -> Option<u64> {
-    let (neg, digits) = match s.first()? {
-        b'+' => (false, &s[1..]),
-        b'-' => (true, &s[1..]),
+    let (neg, digits) = match s {
+        [b'+', tail @ ..] => (false, tail),
+        [b'-', tail @ ..] => (true, tail),
         _ => (false, s),
     };
-    if digits.is_empty() || digits[0] == b'_' || digits[digits.len() - 1] == b'_' {
+    if *digits.first()? == b'_' || *digits.last()? == b'_' {
         return None;
     }
     let mut v: u64 = 0;
@@ -334,7 +353,7 @@ fn digits(s: &[u8]) -> Option<(u64, usize)> {
         return None;
     }
     let mut v: u64 = 0;
-    for &c in &s[..n] {
+    for &c in s.get(..n)? {
         v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
     }
     Some((v, n))
@@ -371,11 +390,11 @@ fn parse_line(cmd: &[u8], line: &[u8]) -> Option<Parsed> {
         b"%layout-change" => {
             let (id, at) = id_after(line, 0, b"%layout-change @")?;
             let at = expect_space(line, at)?;
-            let r = &line[at..];
+            let r = line.get(at..)?;
             // Greedy: group 4 is after the last space; group 3 runs from the space before it
             // that leaves groups 2 and 3 both non-empty and group 2 longest.
             let last = r.iter().rposition(|&b| b == b' ')?;
-            let mid = (1..last.checked_sub(1)?).rev().find(|&i| r[i] == b' ')?;
+            let mid = (1..last.checked_sub(1)?).rev().find(|&i| r.get(i) == Some(&b' '))?;
             Some(Parsed::LayoutChange(
                 id,
                 Span(at, at + mid),

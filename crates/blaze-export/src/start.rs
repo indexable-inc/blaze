@@ -46,22 +46,23 @@ const X0: Reg = Reg::new(0);
 const X1: Reg = Reg::new(1);
 const X2: Reg = Reg::new(2);
 const X3: Reg = Reg::new(3);
-const fn pair_instruction(word: Option<u32>) -> u32 {
+
+const fn pair_instruction(word: Option<u32>, magnitude: u64) -> Result<u32, ExportError> {
     match word {
-        Some(word) => word,
-        None => panic!("invalid immediate in a built-in ARM64 load/store pair"),
+        Some(word) => Ok(word),
+        None => Err(ExportError::TooLarge { what: "ARM64 load/store pair offset", len: magnitude }),
     }
 }
 
-const STP_FP_LR_32: u32 = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32));
-const STP_FP_LR_48: u32 = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48));
-const LDP_FP_LR_32: u32 = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32));
-const LDP_FP_LR_48: u32 = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48));
-const STP_X0_X1_SP_16: u32 = pair_instruction(a64::stp(X0, X1, Reg::SP, 16));
-const STP_X2_X3_SP_32: u32 = pair_instruction(a64::stp(X2, X3, Reg::SP, 32));
-const LDP_X0_X1_SP_16: u32 = pair_instruction(a64::ldp(X0, X1, Reg::SP, 16));
-const LDP_X1_X2_SP_16: u32 = pair_instruction(a64::ldp(X1, X2, Reg::SP, 16));
-const LDP_X2_X3_SP_32: u32 = pair_instruction(a64::ldp(X2, X3, Reg::SP, 32));
+const STP_FP_LR_32: Result<u32, ExportError> = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32), 32);
+const STP_FP_LR_48: Result<u32, ExportError> = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48), 48);
+const LDP_FP_LR_32: Result<u32, ExportError> = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32), 32);
+const LDP_FP_LR_48: Result<u32, ExportError> = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48), 48);
+const STP_X0_X1_SP_16: Result<u32, ExportError> = pair_instruction(a64::stp(X0, X1, Reg::SP, 16), 16);
+const STP_X2_X3_SP_32: Result<u32, ExportError> = pair_instruction(a64::stp(X2, X3, Reg::SP, 32), 32);
+const LDP_X0_X1_SP_16: Result<u32, ExportError> = pair_instruction(a64::ldp(X0, X1, Reg::SP, 16), 16);
+const LDP_X1_X2_SP_16: Result<u32, ExportError> = pair_instruction(a64::ldp(X1, X2, Reg::SP, 16), 16);
+const LDP_X2_X3_SP_32: Result<u32, ExportError> = pair_instruction(a64::ldp(X2, X3, Reg::SP, 32), 32);
 const MOV_W0_0: u32 = a64::movz_w(X0, 0, 0); // mov w0, #0
 const MOV_X1_0: u32 = a64::movz(X1, 0, 0); // mov x1, #0
 const MOV_W3_0: u32 = a64::movz_w(X3, 0, 0); // mov w3, #0
@@ -125,11 +126,21 @@ impl Start {
         free_records(self.records, alloc);
     }
 
-    /// The made records as `bzcode10` [`RecordView`]s to place, read in place.
+    /// Read the valid prefix of the made records. If the public record bytes have
+    /// been modified, use [`Self::try_views`] to diagnose the first invalid record.
     pub fn views(&self) -> impl Iterator<Item = (Symbol, RecordView<'_>)> {
-        self.records.iter().map(|(symbol, bytes)| match read(bytes) {
-            Ok(view) => (*symbol, view),
-            Err(error) => unreachable!("start record {symbol} failed to decode immediately after encoding: {error}"),
+        self.try_views().map_while(|result| match result {
+            Ok(pair) => Some(pair),
+            Err(_) => None,
+        }).fuse()
+    }
+
+    /// Decode each record in place, retaining its symbol on a format error.
+    pub fn try_views(&self) -> impl Iterator<Item = Result<(Symbol, RecordView<'_>), ExportError>> {
+        self.records.iter().map(|(symbol, bytes)| {
+            read(bytes)
+                .map(|view| (*symbol, view))
+                .map_err(|error| ExportError::Record { symbol: *symbol, error })
         })
     }
 }
@@ -151,7 +162,7 @@ fn static_target(symbol: Symbol) -> Target {
     Target { space: Space::Static, symbol }
 }
 
-fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> {
+fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> using alloc: Alloc<'_> {
     let idx = match e.targets.iter().position(|t| *t == target) {
         Some(i) => i,
         None => {
@@ -163,7 +174,7 @@ fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> 
     u32::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "start target index", len: crate::par::usize_to_u64(idx) })
 }
 
-fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> {
+fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> using alloc: Alloc<'_> {
     let sym = Symbol::of_name(name);
     let target = Target { space: Space::Outside, symbol: sym };
     let idx = match e.targets.iter().position(|t| *t == target) {
@@ -325,25 +336,25 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
         (Entry::CMain { .. }, None) => Ok(None),
         (Entry::CMain { main }, Some(init)) => {
             let code = [
-                STP_FP_LR_48,    // 0
+                STP_FP_LR_48?,    // 0
                 MOV_FP_SP,       // 4
-                STP_X0_X1_SP_16, // 8
-                STP_X2_X3_SP_32, // 12
+                STP_X0_X1_SP_16?, // 8
+                STP_X2_X3_SP_32?, // 12
                 ADRP_X16,        // 16: init
                 LDR_X16,         // 20
                 BLR_X16,         // 24
-                LDP_X0_X1_SP_16, // 28
-                LDP_X2_X3_SP_32, // 32
+                LDP_X0_X1_SP_16?, // 28
+                LDP_X2_X3_SP_32?, // 32
                 ADRP_X16,        // 36: main
                 LDR_X16,         // 40
                 BLR_X16,         // 44
-                LDP_FP_LR_48,    // 48
+                LDP_FP_LR_48?,    // 48
                 RET,             // 52
             ];
             let sites = [(16, func(init)), (36, func(main))];
             made_a64(symbol, &code, &sites, None).map(Some)
         }
-        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code = [STP_FP_LR, MOV_FP_SP, ADRP_X16, LDR_X16, BLR_X16, MOV_W0_0, LDP_FP_LR, RET];
             made_a64(symbol, &code, &[(8, func(main))], None).map(Some)
@@ -374,13 +385,13 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
         }
         (Entry::LangStart { lang_start, main }, Some(init)) => {
             let code = [
-                STP_FP_LR_32,    // 0
+                STP_FP_LR_32?,    // 0
                 MOV_FP_SP,       // 4
-                STP_X0_X1_SP_16, // 8
+                STP_X0_X1_SP_16?, // 8
                 ADRP_X16,        // 12: init
                 LDR_X16,         // 16
                 BLR_X16,         // 20
-                LDP_X1_X2_SP_16, // 24: x1 = argc (w1 valid), x2 = argv
+                LDP_X1_X2_SP_16?, // 24: x1 = argc (w1 valid), x2 = argv
                 SXTW_X1_W1,      // 28: sign-extend C `int argc` to `isize`
                 ADRP_X0,         // 32: main
                 LDR_X0,          // 36
@@ -388,7 +399,7 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
                 ADRP_X16,        // 44: lang_start
                 LDR_X16,         // 48
                 BLR_X16,         // 52
-                LDP_FP_LR_32,    // 56
+                LDP_FP_LR_32?,    // 56
                 RET,             // 60
             ];
             let sites = [(12, func(init)), (32, func(main)), (44, func(lang_start))];
@@ -423,7 +434,7 @@ fn wrapper_x64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
             ];
             made_x64(symbol, &code, &relocs, None).map(Some)
         }
-        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code: [u8; 13] = [
                 0x55, // push rbp
@@ -516,7 +527,7 @@ fn wrapper_win64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<O
             ];
             made_x64(symbol, &code, &relocs, None).map(Some)
         }
-        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code: [u8; 16] = [
                 0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
@@ -596,7 +607,7 @@ pub fn main_of(entry: Entry) -> Symbol {
 ///    `.init_array` entries, calls `c_main(argc, argv, envp)`, and exits via Linux `exit_group`
 ///    syscall (`x8 = 94`, `svc #0`).
 fn static_pie_start_a64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
-    let insts: [u32; 50] = [
+    let insts: [u32; STATIC_PIE_DESC_OFF_A64 / 4] = [
         0x1000_0009, // 0x00: adr x9, #0 (runtime _start address)
         MOV_X29_0,   // 0x04: mov x29, #0
         MOV_X30_0,   // 0x08: mov x30, #0
@@ -652,7 +663,6 @@ fn static_pie_start_a64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, Expor
     for inst in insts {
         e.code.extend_from_slice(&inst.to_le_bytes());
     }
-    debug_assert_eq!(e.code.len(), STATIC_PIE_DESC_OFF_A64);
     for word in STATIC_PIE_DESC_MAGIC {
         e.code.extend_from_slice(&word.to_le_bytes());
     }
@@ -777,7 +787,7 @@ pub fn start_with_mode(
         None => main_of(entry),
     };
     let entry = match (platform, elf_mode) {
-        (Platform::MacosArm64, _) => c_main,
+        (Platform::MacosArm64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => c_main,
         (Platform::LinuxArm64, ElfLinkMode::DynamicGlibc) => {
             let start_sym = start_symbol("_start");
             let code = [
@@ -825,7 +835,7 @@ pub fn start_with_mode(
             records.push((start_sym, bytes));
             start_sym
         }
-        (Platform::WindowsX86_64, _) => {
+        (Platform::WindowsX86_64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => {
             let start_sym = start_symbol("_start_win64");
             let code: [u8; 23] = [
                 0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28 (16-byte align + 32-byte Win64 shadow space)
@@ -845,7 +855,7 @@ pub fn start_with_mode(
             records.push((start_sym, bytes));
             start_sym
         }
-        (Platform::WindowsArm64, _) => {
+        (Platform::WindowsArm64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => {
             let start_sym = start_symbol("_start_win_arm64");
             let code = [
                 STP_FP_LR, // 0

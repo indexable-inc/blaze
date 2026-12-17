@@ -26,6 +26,7 @@ impl HasText {
     /// class of bug the two traits exist to rule out, and its result is keyed by records it
     /// never read. Nothing memory-unsafe follows; `unsafe` marks the call sites a review and the
     /// lints look for, as blaze-id's `Portable` does.
+    // SAFETY: the caller alone can attest that the task has opened this crate's files.
     pub unsafe fn assume(krate: CrateItemKey) -> HasText {
         HasText { krate }
     }

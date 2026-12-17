@@ -440,12 +440,12 @@ fn live(
         let finished = conn.finish(&cx.until(driver.clock.after(CONN_WAIT)));
         let took = driver.clock.now().since(began).map_or(0, as_ns);
         let Answered { said, death } = answered?;
-        let flush_ms = driver.last_flush_ns as f64 / 1e6;
+        let flush_ms = crate::metric(driver.last_flush_ns) / 1e6;
         let overlay = OverlayStatus { driver, current: death.is_none() };
         out.line_with(cx, |line| {
             line.str("journal helper: ask ").int(id.0).str(": ").put_display(&said);
             match &finished {
-                Ok(()) => line.str("; ").float_fixed(took as f64 / 1e6, 2)
+                Ok(()) => line.str("; ").float_fixed(crate::metric(took) / 1e6, 2)
                     .str(" ms (its flush ").float_fixed(flush_ms, 2).str(" ms); "),
                 Err(error) => line.str("; its hang-up failed: ").put_display(error).str("; "),
             }
@@ -481,6 +481,7 @@ enum ConnFault {
     Hello(NetError),
     Ask(ReadFail),
     AskForm(helper::WireError),
+    Encode(helper::WireError),
 }
 
 impl fmt::Display for Said {
@@ -488,6 +489,7 @@ impl fmt::Display for Said {
         let kind = |vouched: bool| if vouched { "vouched" } else { "did not vouch" };
         match self {
             Said::Answered { vouched, names } => write!(f, "{}, {names} name(s)", kind(*vouched)),
+            Said::Failed(ConnFault::Encode(error)) => write!(f, "cannot encode outgoing frame: {error}"),
             Said::Failed(ConnFault::Hello(error)) => write!(f, "its hello not sent: {error}"),
             Said::Failed(ConnFault::Ask(error)) => write!(f, "its ask not read: {error}"),
             Said::Failed(ConnFault::AskForm(error)) => write!(f, "its ask did not parse: {error}"),
@@ -637,7 +639,7 @@ impl<'h, 'd> Driver<'h, 'd> {
             return Ok(step);
         }
         let journal = JournalAt::of(&self.held.cursor().to_bytes())
-            .expect("a cursor's bytes fit a journal place (the const assert above)");
+            .ok_or(CliError::Text { what: "journal cursor exceeds the helper wire limit" })?;
         let placed = core.flushed(journal).map_err(HelperError::Core)?;
         Ok(Step { flush: step.flush || placed.flush, exit: placed.exit })
     }
@@ -654,8 +656,7 @@ impl<'h, 'd> Driver<'h, 'd> {
                 // FSEvents can name a directory rename without naming its children. The
                 // previous tree detects a removed/replaced directory; the look detects a
                 // new one. Neither is a single-file edit we can safely reconcile here.
-                if kind == EntryKind::Dir
-                    || matches!(tree.stat(name), Lookup::Hit(Some(meta)) if meta.dir)
+                if matches!(tree.stat(name), Lookup::Hit(Some(meta)) if meta.dir)
                 {
                     return Err(HelperError::SourceSubtree { path: Arc::from(name) }.into());
                 }
@@ -666,7 +667,7 @@ impl<'h, 'd> Driver<'h, 'd> {
                     EntryKind::Gone | EntryKind::Link | EntryKind::Other => {
                         delete_source_file(tree, &path)?
                     }
-                    EntryKind::Dir => unreachable!("directory changes stopped above"),
+                    EntryKind::Dir => return Err(HelperError::SourceSubtree { path: Arc::from(name) }.into()),
                 }
             }
             Ok(())
@@ -674,7 +675,7 @@ impl<'h, 'd> Driver<'h, 'd> {
         let mut items = 0;
         self.last_delta_files = tree.drain_deltas(|file| items += file.items.len());
         self.last_delta_items = items;
-        self.overlay_delta_hits += self.last_delta_files as u64;
+        self.overlay_delta_hits += bstd::int::Cast::<usize, u64>::widen(self.last_delta_files);
         self.last_lthash = tree.workspace_lthash();
         Ok(())
     }
@@ -716,7 +717,9 @@ impl<'h, 'd> Driver<'h, 'd> {
         let cx = cx.span("journal helper: one ask (hello, the ask read, a flush, the answer)");
         let net = cx.until(self.clock.after(CONN_WAIT));
         let mut bytes = Vec::new_in(frame);
-        core.hello().encode(&mut bytes);
+        if let Err(error) = core.hello().encode(&mut bytes) {
+            return Ok(Answered { said: Said::Failed(ConnFault::Encode(error)), death: None });
+        }
         if let Err(error) = conn.send_all(&net, &bytes) {
             return Ok(Answered { said: Said::Failed(ConnFault::Hello(error)), death: None });
         }
@@ -748,10 +751,10 @@ impl<'h, 'd> Driver<'h, 'd> {
         let Some(answer) = answer else {
             return Err(HelperError::Loop { asks: self.asks }.into());
         };
-        let mut names: Vec<&str, &Frame> = Vec::new_in(frame);
+        let mut names = blaze_build_script::guarded::GuardedVec::new_in(blaze_own::Alloc::of(frame));
         let vouched = match answer {
             Answer::Vouched { since, .. } => {
-                names.extend(core.names_since(since));
+                names.extend_from_iter(core.names_since(since));
                 names.sort_unstable();
                 names.dedup();
                 true
@@ -759,7 +762,9 @@ impl<'h, 'd> Driver<'h, 'd> {
             Answer::CannotVouch { .. } => false,
         };
         bytes.clear();
-        helper::encode_answer(&mut bytes, answer, core.journal(), &names);
+        if let Err(error) = helper::encode_answer(&mut bytes, answer, core.journal(), &names) {
+            return Ok(Answered { said: Said::Failed(ConnFault::Encode(error)), death });
+        }
         let said = match conn.send_all(&net, &bytes) {
             Ok(()) => Said::Answered { vouched, names: names.len() },
             Err(error) => Said::Unsent { vouched, error },
@@ -907,7 +912,7 @@ pub(crate) fn look_at<E>(
     let read = read();
     let looked = match &read {
         Ok(Some(id)) if *id == own => Looked::Moved(now),
-        _ => Looked::Replaced,
+        Ok(_) | Err(_) => Looked::Replaced,
     };
     (looked, Some(read))
 }

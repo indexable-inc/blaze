@@ -88,11 +88,18 @@ fn report_join(cx: &Cx, what: &'static str, err: &TaskError) {
 /// additional failures that cannot be returned through this single result.
 fn join_workers(tasks: &mut Scratch<'_, Task<'_, ()>>, ending: &Cx) -> Result<(), TaskError> {
     let mut joined = Ok(());
-    while let Some(task) = tasks.pop() {
+    while let Some(task) = tasks.last() {
         // Child panics are TaskErrors. Isolate failures in the join itself
         // too, so one failed wait cannot skip later tasks or unwind Drop.
         let name = task.name();
-        let outcome = match bstd::task::isolate(ending, |cx| task.join(cx)) {
+        // Borrow the queue across isolate. Only its callback owns a linear task.
+        let outcome = match bstd::task::isolate(ending, |cx| {
+            let Some(task) = tasks.pop() else {
+                cx.event("code_pool: worker already removed before join");
+                return Ok(());
+            };
+            task.join(cx)
+        }) {
             Ok(result) => result,
             Err(panic) => Err(TaskError { scope: ending.name(), task: name, why: panic.into_why() }),
         };
@@ -241,11 +248,13 @@ impl BatchWalkDriver {
         let inbox_cap = NonZeroUsize::new(per_worker.saturating_mul(2)).unwrap_or(NonZeroUsize::MIN);
         let done_cap = NonZeroUsize::new(max_workers.saturating_mul(per_worker).max(16))
             .unwrap_or(NonZeroUsize::MIN);
-        let mut inboxes: Vec<PoolQueue<CompileRequest<S::Grant>>, SharedAlloc<'static>> =
-            Vec::with_capacity_in(max_workers, shared);
-        for _ in 0..max_workers {
-            inboxes.push(pool_queue("blaze code_pool: walk worker inbox", inbox_cap, shared));
-        }
+        let inboxes = with alloc = shared.local() {
+            let mut inboxes: Scratch<'_, PoolQueue<CompileRequest<S::Grant>>> = Scratch::with_capacity(max_workers);
+            for _ in 0..max_workers {
+                inboxes.push(pool_queue("blaze code_pool: walk worker inbox", inbox_cap, shared));
+            }
+            inboxes
+        };
         let done_ch =
             pool_queue::<WorkerDone<S::PendingBatch>>("blaze code_pool: walk done", done_cap, shared);
         let procs_relay = WorkerProcsRelay::new(max_workers, shared);
@@ -475,9 +484,20 @@ impl BatchWalkDriver {
 // ---------------------------------------------------------------------------
 // Adapter 2: `TieredJitDriver` (`JitScheduler` + affinity — `own_process`)
 // ---------------------------------------------------------------------------
+/// Match JitConfig::effective_reserve so the wave never spills into the
+/// scheduler's bounded, evicting speculative queue.
+pub(super) fn demand_reserve(config: JitConfig) -> usize {
+    if config.compile_workers < 2 {
+        return 0;
+    }
+    bstd::int::idx(config.reserve_demand_workers.clamp(1, config.compile_workers - 1))
+}
+
 /// Typed coordinator-side failure of [`TieredJitPool`].
 #[derive(Debug)]
 pub(crate) enum TieredJitError {
+    WorkerStartup(TaskError),
+    StartupStopped(bstd::Stopped),
     NoCompileWorkers { wanted: usize, scope_workers: u32 },
     InsufficientCompileWorkers { wanted: usize, spawned: usize, scope_workers: u32 },
     InvalidCompileWorker { worker: u32, spawned: usize },
@@ -490,6 +510,8 @@ pub(crate) enum TieredJitError {
 impl fmt::Display for TieredJitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TieredJitError::WorkerStartup(err) => write!(f, "code_pool JIT worker startup failed: {err}"),
+            TieredJitError::StartupStopped(err) => write!(f, "code_pool JIT startup stopped: {err}"),
             TieredJitError::NoCompileWorkers { wanted, scope_workers } => write!(
                 f,
                 "code_pool tiered JIT pool spawned 0 Tier-0 workers (wanted {wanted}, scope workers {scope_workers})"
@@ -520,6 +542,23 @@ impl fmt::Display for TieredJitError {
 }
 
 impl core::error::Error for TieredJitError {}
+
+/// A failed scratch reservation cancels the scope but returns an Ok task.
+/// Join newest first to recover that task's error before sibling cancellations.
+fn check_jit_start(
+    scope: &Scope<'_>,
+    clock: PoolClock<'_>,
+    tasks: &mut Scratch<'_, Task<'_, ()>>,
+    close: impl FnOnce(),
+) -> Result<(), TieredJitError> {
+    if let Err(stopped) = scope.cx().check() {
+        close();
+        let ending = scope.cx().until(clock.deadline_after(WALK_END_WAIT));
+        join_workers(tasks, &ending).map_err(TieredJitError::WorkerStartup)?;
+        return Err(TieredJitError::StartupStopped(stopped));
+    }
+    Ok(())
+}
 
 /// Both pools share the run budget. Each outstanding compile and the sole
 /// optimizer hold one active slot through receipt, including queued replies.
@@ -579,11 +618,12 @@ impl TierAdmission {
         self.compiling.set(self.compiling.get() + 1);
     }
 
-    fn compile_finished(&self) {
+    fn compile_finished(&self) -> bool {
         let pending = self.compiling.get();
-        assert!(pending > 0, "code_pool: unmatched Tier-0 completion");
-        self.compiling.set(pending - 1);
+        let Some(left) = pending.checked_sub(1) else { return false };
+        self.compiling.set(left);
         self.budget.active.fetch_sub(1, Ordering::Release);
+        true
     }
 
     fn dispatch_opt(
@@ -612,12 +652,13 @@ impl TierAdmission {
         Ok(true)
     }
 
-    fn opt_finished(&self) {
-        assert!(self.optimizing.take().is_some(), "code_pool: unmatched Tier-1 completion");
+    fn opt_finished(&self) -> bool {
+        self.optimizing.take().is_some()
     }
 
     /// Only a short slice timeout is retryable. A cancelled or expired
     /// parent would stop every subsequent receive immediately.
+    #[cfg(test)]
     fn recv_slice<'t>(
         &self,
         done: &PoolQueue<TierUpOutcome<'t>>,
@@ -761,7 +802,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         if self.compile_spawned == 0 {
             return Err(TieredJitError::NoCompileWorkers { wanted: 1, scope_workers: 0 });
         }
-        let slot = worker.0 as usize;
+        let slot = bstd::int::idx(worker.0);
         if slot >= self.compile_spawned {
             return Err(TieredJitError::InvalidCompileWorker {
                 worker: worker.0,
@@ -784,7 +825,9 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     /// Non-blockingly receives one completed Tier-0 `(JitWorkerId, CompileOutcome<B>)`.
     pub(crate) fn try_recv_compile(&self) -> Option<(JitWorkerId, CompileOutcome<B>)> {
         self.channels.compile_done.try_recv().ok().map(|done| {
-            self.admission.compile_finished();
+            if !self.admission.compile_finished() {
+                self.cx.event("code_pool: unmatched Tier-0 completion");
+            }
             (JitWorkerId(u32::try_from(done.worker).unwrap_or(0)), done.outcome)
         })
     }
@@ -799,7 +842,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         if self.tier_up_spawned == 0 {
             return Ok(false);
         }
-        let slot = worker.0 as usize;
+        let slot = bstd::int::idx(worker.0);
         let Some(ch) = self.channels.tier_up_inboxes.get(slot) else {
             return Err(TieredJitError::InvalidTierUpWorker {
                 worker: worker.0,
@@ -825,27 +868,10 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     /// Non-blockingly receives one completed Tier-1 [`TierUpOutcome`].
     pub(crate) fn try_recv_tier_up(&self) -> Option<TierUpOutcome<'t>> {
         let outcome = self.channels.tier_up_done.try_recv().ok()?;
-        self.admission.opt_finished();
+        if !self.admission.opt_finished() {
+            self.cx.event("code_pool: unmatched Tier-1 completion");
+        }
         Some(outcome)
-    }
-
-    /// Closes all worker *inboxes* (`compile_inboxes` + `tier_up_inboxes`) while keeping
-    /// `tier_up_done` open so already-dispatched Tier-1 opt jobs finish and can be drained
-    /// within a bounded post-exit budget (Rule 18).
-    pub(crate) fn close_inboxes(&self) {
-        for ch in self.channels.compile_inboxes.iter() {
-            ch.close();
-        }
-        for ch in self.channels.tier_up_inboxes.iter() {
-            ch.close();
-        }
-    }
-
-    /// Waits up to `wait` for one completed Tier-1 [`TierUpOutcome`] (Rule 18 bounded).
-    /// Returns `Ok(Some(outcome))` on completion, `Ok(None)` if the slice elapsed, or `Err(())`
-    /// if the channel closed or the parent stopped.
-    pub(crate) fn recv_tier_up_slice(&self, wait: Duration) -> Result<Option<TierUpOutcome<'t>>, ()> {
-        self.admission.recv_slice(&self.channels.tier_up_done, self.cx, self.clock, wait)
     }
 
     /// Cooperatively stops all workers (`stop = true`, closes worker inboxes and `procs_relay`)
@@ -944,7 +970,9 @@ impl TieredJitDriver {
 
         let mut compile_inboxes = Vec::with_capacity_in(compile_want, shared);
         for _ in 0..compile_want {
-            compile_inboxes.push(pool_queue("blaze code_pool: Tier-0 inbox", inbox_cap, shared));
+            // One outstanding ticket per scheduler slot. Keep every other
+            // speculative job promotable on the coordinator until handoff.
+            compile_inboxes.push(pool_queue("blaze code_pool: Tier-0 inbox", NonZeroUsize::MIN, shared));
         }
         let mut tier_up_inboxes = Vec::with_capacity_in(tier_up_want, shared);
         for _ in 0..tier_up_want {
@@ -976,7 +1004,10 @@ impl TieredJitDriver {
         for w in 0..compile_want {
             let chans = Arc::clone(&channels);
             match scope.must_overlap("blaze code_pool: Tier-0 JIT worker", WORKER_SCRATCH, move |wcx| {
-                let inbox = &chans.compile_inboxes[w];
+                let Some(inbox) = chans.compile_inboxes.get(w) else {
+                    chans.close();
+                    return Err("code_pool: missing Tier-0 worker inbox");
+                };
                 run_walk_worker_loop(
                     w,
                     w,
@@ -996,10 +1027,11 @@ impl TieredJitDriver {
                     collect_sizes,
                     true,
                     heap,
-                )
+                ).map_err(|never| match never {})
             }) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
+                    check_jit_start(scope, clock, &mut tasks, || channels.close())?;
                     compile_spawned += 1;
                 }
                 Err(_) => break,
@@ -1023,7 +1055,10 @@ impl TieredJitDriver {
                 "blaze code_pool: Tier-1 opt worker",
                 WORKER_SCRATCH,
                 move |wcx| {
-                    let inbox = &chans.tier_up_inboxes[tw];
+                    let Some(inbox) = chans.tier_up_inboxes.get(tw) else {
+                        chans.close();
+                        return Err("code_pool: missing Tier-1 worker inbox");
+                    };
                     run_tier_up_worker_loop(
                         worker_id,
                         relay_slot,
@@ -1041,11 +1076,12 @@ impl TieredJitDriver {
                         blzlir_cache,
                         machine,
                         heap,
-                    )
+                    ).map_err(|never| match never {})
                 },
             ) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
+                    check_jit_start(scope, clock, &mut tasks, || channels.close())?;
                     tier_up_spawned += 1;
                 }
                 Err(_) => break,
@@ -1087,10 +1123,7 @@ impl CachedLirChannels<'_> {
     }
 
     fn close(&self) {
-        self.stop.store(true, Ordering::Release);
-        for ch in self.inboxes.iter() {
-            ch.close();
-        }
+        self.request_stop();
         self.done.close();
     }
 
@@ -1138,7 +1171,7 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
         if self.spawned == 0 {
             return Ok(false);
         }
-        let slot = worker.0 as usize;
+        let slot = bstd::int::idx(worker.0);
         if slot >= self.spawned {
             return Err(TieredJitError::InvalidTierUpWorker {
                 worker: worker.0,
@@ -1169,16 +1202,18 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
 
     pub(crate) fn try_recv_tier_up(&self) -> Option<TierUpOutcome<'t>> {
         let outcome = self.channels.done.try_recv().ok()?;
-        self.admission.opt_finished();
+        if !self.admission.opt_finished() {
+            self.cx.event("code_pool: unmatched cached Tier-1 completion");
+        }
         Some(outcome)
     }
 
-    pub(crate) fn close_inboxes(&self) {
-        for ch in self.channels.inboxes.iter() {
-            ch.close();
-        }
+    /// Wake idle workers and cancel active ones, leaving completed replies drainable.
+    pub(crate) fn request_stop(&self) {
+        self.channels.request_stop();
     }
 
+    #[cfg(test)]
     pub(crate) fn recv_tier_up_slice(&self, wait: Duration) -> Result<Option<TierUpOutcome<'t>>, ()> {
         self.admission.recv_slice(&self.channels.done, self.cx, self.clock, wait)
     }
@@ -1188,7 +1223,7 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
         end_wait: Duration,
         mut on_tier_up: impl FnMut(TierUpOutcome<'t>),
     ) -> Result<(), TaskError> {
-        self.channels.request_stop();
+        self.request_stop();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
         let joined = join_workers(&mut self.tasks, &ending);
         while let Some(done) = self.try_recv_tier_up() {
@@ -1248,7 +1283,10 @@ impl CachedLirTierDriver {
                 "blaze code_pool: cached-LIR Tier-1 worker",
                 WORKER_SCRATCH,
                 move |wcx| {
-                    let inbox = &chans.inboxes[tw];
+                    let Some(inbox) = chans.inboxes.get(tw) else {
+                        chans.close();
+                        return Err("code_pool: missing cached Tier-1 worker inbox");
+                    };
                     run_cached_lir_worker_loop(
                         worker_id,
                         wcx,
@@ -1259,11 +1297,12 @@ impl CachedLirTierDriver {
                         tier_arena,
                         blzlir_cache,
                         machine,
-                    )
+                    ).map_err(|never| match never {})
                 },
             ) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
+                    check_jit_start(scope, clock, &mut tasks, || channels.close())?;
                     spawned += 1;
                 }
                 Err(_) => break,
@@ -1378,6 +1417,38 @@ impl MultiSuiteChannels {
     }
 }
 
+/// The relay creates live children. Claim that first incarnation directly, without
+/// sending an artificial exit for every possible child at startup.
+#[derive(Clone, Copy)]
+enum SuiteSlot {
+    Fresh,
+    Live(Option<EngineCodeKey>),
+    Exited,
+}
+
+impl SuiteSlot {
+    fn claim(&mut self, child: Child, reopen: impl FnOnce() -> Result<(), RelayError>) -> Result<(), RelayError> {
+        match self {
+            Self::Fresh => {}
+            Self::Live(_) => return Err(RelayError::ChildAlreadyLive(child)),
+            Self::Exited => reopen()?,
+        }
+        *self = Self::Live(None);
+        Ok(())
+    }
+
+    fn exit(&mut self, child: Child, notify: impl FnOnce() -> Result<(), RelayError>) -> Result<(), RelayError> {
+        match self {
+            Self::Fresh | Self::Exited => Err(RelayError::ExitedChild(child)),
+            Self::Live(_) => {
+                notify()?;
+                *self = Self::Exited;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Live multi-suite code worker pool uniting `test_drive` test children and `test_bins`
 /// `CARGO_BIN_EXE_*` helper binary suites over a single [`PoolRelay`] and worker set.
 ///
@@ -1388,10 +1459,12 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
     hand_wait: Duration,
     procs: Procs<'n>,
     worker_count: usize,
+    busy: Cell<usize>,
+    asks_above_reserve: Cell<usize>,
     channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
     relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal, SuiteMade>>,
     entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
-    child_key: RefCell<Scratch<'static, Option<EngineCodeKey>>>,
+    children: RefCell<Scratch<'static, SuiteSlot>>,
     fault: Cell<Option<RelayError>>,
     tasks: Scratch<'static, Task<'s, ()>>,
 }
@@ -1409,6 +1482,13 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         self.worker_count
     }
 
+    /// Consult actual dispatches, including test and binary demands. Limiting
+    /// speculative children alone would still let them queue behind busy workers.
+    /// Always reserve a worker for demand, even when only one worker started.
+    pub(crate) fn can_prefetch(&self) -> bool {
+        self.worker_count.saturating_sub(self.busy.get()) > 1 && self.asks_above_reserve.get() != 0
+    }
+
     #[inline]
     fn now_time(&self) -> Time {
         Time(self.clock.now_ns())
@@ -1417,7 +1497,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     /// Non-blockingly pumps worker proc-macro runner asks, completed entries, relay deadlines, and
     /// queued dispatches. Returns `true` if at least one finished entry was drained.
     pub(crate) fn pump(&self) -> Result<bool, MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
         self.channels
@@ -1430,6 +1510,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         let mut drained = false;
         while let Ok((worker, result)) = self.channels.done.try_recv() {
             drained = true;
+            self.busy.set(self.busy.get() - 1);
             match result {
                 Ok(made) => relay.made(now, worker, made),
                 Err(why) => relay.refused(now, worker, why),
@@ -1442,6 +1523,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
                 *slot = job.suite;
             }
             self.give_job(worker, job)?;
+            self.busy.set(self.busy.get() + 1);
         }
         Ok(drained)
     }
@@ -1482,18 +1564,25 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         key: Option<CodeKey>,
         job: SuiteRequest,
     ) -> Result<(), MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
         let engine_key = key.map(|k| EngineCodeKey(k.0));
         let suite = job.suite;
-        self.relay
-            .borrow_mut()
-            .ask(self.now_time(), child, engine_key, Affinity(suite.0), job)
-            .map_err(MultiSuiteError::Relay)?;
-        if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
-            *slot = engine_key;
+        {
+            let mut children = self.children.borrow_mut();
+            let slot = children.get_mut(child.0).ok_or(MultiSuiteError::Relay(RelayError::UnknownChild(child)))?;
+            let SuiteSlot::Live(pending) = slot else {
+                return Err(MultiSuiteError::Relay(RelayError::ExitedChild(child)));
+            };
+            self.relay
+                .borrow_mut()
+                .ask(self.now_time(), child, engine_key, Affinity(suite.0), job)
+                .map_err(MultiSuiteError::Relay)?;
+            *pending = engine_key;
         }
+        // Even a join or an immediate cache hit consumes a relay demand.
+        self.asks_above_reserve.set(self.asks_above_reserve.get().saturating_sub(1));
         if let Some(ek) = engine_key {
             self.entry_suite.borrow_mut().entry(ek).or_insert(suite);
         }
@@ -1507,24 +1596,25 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         child: Child,
         with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal, SuiteMade>) -> R,
     ) -> Result<Option<R>, MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
-        let producer = self
-            .child_key
-            .borrow()
-            .get(child.0)
-            .copied()
-            .flatten()
-            .and_then(|key| self.entry_suite.borrow().get(&key).copied());
+        let producer = match self.children.borrow().get(child.0) {
+            Some(SuiteSlot::Live(Some(key))) => self.entry_suite.borrow().get(key).copied(),
+            Some(SuiteSlot::Live(None)) => None,
+            Some(SuiteSlot::Fresh | SuiteSlot::Exited) => {
+                return Err(MultiSuiteError::Relay(RelayError::ExitedChild(child)));
+            }
+            None => return Err(MultiSuiteError::Relay(RelayError::UnknownChild(child))),
+        };
         let answered = self
             .relay
             .borrow_mut()
             .answer(child, |reply| with(producer, reply))
             .map_err(MultiSuiteError::Relay)?;
         if answered.is_some() {
-            if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
-                *slot = None;
+            if let Some(SuiteSlot::Live(pending)) = self.children.borrow_mut().get_mut(child.0) {
+                *pending = None;
             }
         }
         Ok(answered)
@@ -1537,24 +1627,26 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     /// owns `child`, while allowing sequential reuse of bounded slots (such as `test_bins`'s
     /// `MAX_CONNS` helper-binary peers) once the prior guard has dropped.
     pub(crate) fn asker(&self, child: Child) -> Result<SuiteAsker<'_, 's, 'n>, MultiSuiteError> {
-        if let Some(fault) = self.fault.take() {
+        if let Some(fault) = self.fault.get() {
             return Err(MultiSuiteError::Relay(fault));
         }
-        self.relay
+        self.children
             .borrow_mut()
-            .reopen(self.now_time(), child)
+            .get_mut(child.0)
+            .ok_or(MultiSuiteError::Relay(RelayError::UnknownChild(child)))?
+            .claim(child, || self.relay.borrow_mut().reopen(self.now_time(), child))
             .map_err(MultiSuiteError::Relay)?;
         Ok(SuiteAsker { pool: self, child })
     }
 
     /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
-    /// of unconsumed replies drained.
-    pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {
+    /// of unconsumed replies drained together with any final guard's exit failure.
+    pub(crate) fn shutdown(mut self, end_wait: Duration) -> (Result<usize, TaskError>, Option<RelayError>) {
         self.channels.close();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
         let joined = join_workers(&mut self.tasks, &ending);
         let dropped = self.channels.drain();
-        joined.map(|()| dropped)
+        (joined.map(|()| dropped), self.fault.get())
     }
 }
 
@@ -1567,10 +1659,15 @@ pub(crate) struct SuiteAsker<'r, 's, 'n> {
 
 impl Drop for SuiteAsker<'_, '_, '_> {
     fn drop(&mut self) {
-        if let Some(slot) = self.pool.child_key.borrow_mut().get_mut(self.child.0) {
-            *slot = None;
-        }
-        if let Err(fault) = self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child) {
+        // Only asker() constructs a guard, and the slot array never changes length.
+        let result = self.pool.children.borrow_mut().get_mut(self.child.0)
+            .ok_or(RelayError::UnknownChild(self.child))
+            .and_then(|slot| slot.exit(self.child, || {
+                self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child)
+            }));
+        if let Err(fault) = result {
+            // Relay::exited may already have withdrawn the ask before its pool step
+            // fails. Keep the first fault sticky so no caller reuses a partial exit.
             if self.pool.fault.get().is_none() {
                 self.pool.fault.set(Some(fault));
             }
@@ -1614,7 +1711,10 @@ impl MultiSuiteDriver {
                 "blaze code_pool: multi-suite worker",
                 WORKER_SCRATCH,
                 move |wcx| {
-                    let inbox = &chans.inboxes[w];
+                    let Some(inbox) = chans.inboxes.get(w) else {
+                        chans.close();
+                        return Err("code_pool: missing multi-suite worker inbox");
+                    };
                     run_suite_worker_loop(
                         Worker(w),
                         wcx,
@@ -1628,7 +1728,7 @@ impl MultiSuiteDriver {
                         inbox,
                         &chans.done,
                         heap,
-                    )
+                    ).map_err(|never| match never {})
                 },
             ) {
                 Ok(task) => with alloc = heap.alloc() { tasks.push(task) },
@@ -1642,26 +1742,21 @@ impl MultiSuiteDriver {
             return Err(MultiSuiteError::NoWorkers { have: scope.workers() });
         }
 
+        // The relay counts speculative asks against its lifetime demand limit.
+        // When speculation is possible, share the first half, then reserve the
+        // entire original budget for demand.
+        let asks = if worker_count > 1 { config.most_asks.saturating_mul(2) } else { config.most_asks };
         let opts = code_relay::Options {
             alloc: shared,
             hash_seed: config.hash_seed,
             children: config.children,
             workers: worker_count,
-            asks: config.most_asks,
+            asks,
             deadline: Time(u64::MAX),
             code_wait: u64::try_from(config.code_wait.as_nanos()).unwrap_or(u64::MAX),
             most_bytes: config.most_kept,
         };
-        let start_time = Time(clock.now_ns());
-        // Every child slot starts idle (`End::Exited`) and is explicitly opened via `SuiteAsker`
-        // (`Relay::reopen`) on spawn and closed via `Relay::exited` on drop. Both one-shot test
-        // rows and bounded reused `test_bins` helper-binary slots share this one checked lifecycle.
-        let relay = match PoolRelay::new(start_time, opts).and_then(|mut relay| {
-            for c in 0..config.children {
-                relay.exited(start_time, Child(c))?;
-            }
-            Ok(relay)
-        }) {
+        let relay = match PoolRelay::new(Time(clock.now_ns()), opts) {
             Ok(relay) => relay,
             Err(err) => {
                 channels.close();
@@ -1672,10 +1767,10 @@ impl MultiSuiteDriver {
                 return Err(MultiSuiteError::Relay(err));
             }
         };
-        let child_key = with alloc = heap.alloc() {
-            let mut keys = Scratch::with_capacity(config.children);
-            keys.resize(config.children, None);
-            keys
+        let children = with alloc = heap.alloc() {
+            let mut slots = Scratch::with_capacity(config.children);
+            slots.resize(config.children, SuiteSlot::Fresh);
+            slots
         };
 
         Ok(MultiSuitePool {
@@ -1684,10 +1779,12 @@ impl MultiSuiteDriver {
             hand_wait,
             procs,
             worker_count,
+            busy: Cell::new(0),
+            asks_above_reserve: Cell::new(asks - config.most_asks),
             channels,
             relay: RefCell::new(relay),
             entry_suite: RefCell::new(SMap::new_in(shared)),
-            child_key: RefCell::new(child_key),
+            children: RefCell::new(children),
             fault: Cell::new(None),
             tasks,
         })
@@ -1702,7 +1799,97 @@ mod tests {
     use blaze_run::{Nanos, ThreadId};
     use blaze_typeck::ItemKey;
 
-    use super::*;
+    use super::{
+        Affinity, Arc, Arena, AtomicBool, CachePadded, CachedLirChannels, CachedLirTierDriver,
+        CachedLirWork, Child, CompileRequest, Cx, Duration, JitConfig, JitWorkerId,
+        MAX_WORKERS, NonZeroUsize, Ordering, PoolClock, PoolRelay, Procs, RecvError, RelayError,
+        SharedLazyFrontHandle, SuiteSlot, TierAdmission, TierUpWorkerId, TieredJitDriver,
+        TieredJitError, Time, Vec, WALK_END_WAIT, WakePipe, WorkerSource, code_relay, pool_queue,
+        run_cached_lir_worker_loop,
+    };
+
+    #[test]
+    fn multi_suite_claims_fresh_slots_and_exits_each_incarnation_once() {
+        const COUNT: usize = 128;
+        let now = Time(0);
+        let mut relay = PoolRelay::<(), ()>::new(now, code_relay::Options {
+            alloc: heap().shared(),
+            hash_seed: 1,
+            children: COUNT,
+            workers: 1,
+            asks: COUNT,
+            deadline: Time(100),
+            code_wait: 10,
+            most_bytes: 1024,
+        }).expect("suite relay");
+        let mut slots = [SuiteSlot::Fresh; COUNT];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let child = Child(index);
+            slot.claim(child, || panic!("fresh child reopened")).expect("first claim");
+            assert_eq!(
+                slot.claim(child, || panic!("duplicate claim reached relay")),
+                Err(RelayError::ChildAlreadyLive(child)),
+            );
+        }
+        for (index, slot) in slots.iter_mut().enumerate().rev() {
+            let child = Child(index);
+            slot.exit(child, || relay.exited(now, child)).expect("real exit");
+            assert_eq!(
+                slot.exit(child, || panic!("duplicate exit reached relay")),
+                Err(RelayError::ExitedChild(child)),
+            );
+        }
+        assert!(relay.next_wait().is_none());
+        let child = Child(COUNT / 2);
+        let slot = &mut slots[child.0];
+        slot.claim(child, || relay.reopen(now, child)).expect("reuse");
+        assert!(relay.next_wait().is_some());
+        relay.ask(now, child, None, Affinity(0), ()).expect("private ask");
+        let (worker, _, ()) = relay.job().expect("dispatched ask");
+        assert!(relay.asking(child));
+        slot.exit(child, || relay.exited(now, child)).expect("reused child exit");
+        assert!(!relay.asking(child));
+        slot.claim(child, || relay.reopen(now, child)).expect("reuse before reply");
+        relay.refused(now, worker, ()).expect("old worker reply");
+        assert!(!relay.ready(child));
+        slot.exit(child, || relay.exited(now, child)).expect("last exit");
+        assert!(relay.next_wait().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_exit_cancels_queued_cached_lir_without_closing_replies() {
+        let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("test world");
+        io.with_test_workers(core::num::NonZeroU32::MIN, |cx| {
+            let shared = heap().shared();
+            let arena = Arena::new(bstd::mem::Tag::Other);
+            let mut inboxes = Vec::new_in(shared);
+            inboxes.push(pool_queue("cached ticket", NonZeroUsize::MIN, shared));
+            let channels = CachedLirChannels {
+                inboxes,
+                done: pool_queue("cached reply", NonZeroUsize::MIN, shared),
+                wake: Arc::new_in(WakePipe::new().expect("wake pipe"), shared),
+                stop: CachePadded::new(AtomicBool::new(false)),
+            };
+            let jobs = &channels.inboxes[0];
+            let job = CachedLirWork {
+                slot: blaze_launch::Slot(7), symbol: [1; 32], base_key: [2; 32], blzlir_bytes: &[],
+            };
+            assert!(jobs.try_send(job).is_ok());
+            channels.request_stop();
+            assert!(channels.stop.load(Ordering::Acquire));
+            let machine = crate::own_process::portable_opt_machine(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true,
+            });
+            run_cached_lir_worker_loop(
+                TierUpWorkerId(0), cx, jobs, &channels.done, None, &channels.stop, &arena, None, machine,
+            ).expect("retire queued ticket");
+            let reply = channels.done.try_recv().expect("cancellation reply");
+            assert_eq!(reply.slot, blaze_launch::Slot(7));
+            assert!(reply.cancelled && reply.compiled.is_none());
+            assert!(matches!(channels.done.try_recv(), Err(RecvError::Empty { .. })));
+        });
+    }
 
     #[test]
     fn eager_split_moves_spare_workers_to_demand_and_queues_hot_jobs_first() {
@@ -1989,7 +2176,7 @@ mod tests {
                 cx,
                 &scope,
                 pool_clock,
-                tier_up_want as usize,
+                bstd::int::idx(tier_up_want),
                 &tier_arena,
                 Some(&cache),
                 machine,
@@ -1997,7 +2184,7 @@ mod tests {
                 heap,
             )
             .expect("start cached lir pool");
-            assert_eq!(cached.workers(), tier_up_want as usize);
+            assert_eq!(cached.workers(), bstd::int::idx(tier_up_want));
 
             // Out-of-range Tier-1 worker MUST error loudly instead of silently wrapping with `%`.
             let bad_tier = cached.dispatch(
@@ -2013,7 +2200,7 @@ mod tests {
                 matches!(
                     bad_tier,
                     Err(TieredJitError::InvalidTierUpWorker { worker, spawned })
-                        if worker == tier_up_want && spawned == tier_up_want as usize
+                        if worker == tier_up_want && spawned == bstd::int::idx(tier_up_want)
                 ),
                 "expected InvalidTierUpWorker, got {bad_tier:?}"
             );
@@ -2041,7 +2228,7 @@ mod tests {
             .expect("start tiered jit pool");
             assert_eq!(
                 pool.compile_workers(),
-                sched_cfg.compile_workers as usize,
+                bstd::int::idx(sched_cfg.compile_workers),
                 "Tier-0 worker count must match JitScheduler exactly even after CachedLirTierPool started"
             );
 
@@ -2063,7 +2250,7 @@ mod tests {
                 matches!(
                     bad_compile,
                     Err(TieredJitError::InvalidCompileWorker { worker, spawned })
-                        if worker == compile_want && spawned == compile_want as usize
+                        if worker == compile_want && spawned == bstd::int::idx(compile_want)
                 ),
                 "expected InvalidCompileWorker, got {bad_compile:?}"
             );

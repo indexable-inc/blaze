@@ -22,12 +22,15 @@ use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ops::Range;
 #[cfg(target_os = "macos")]
-use core::sync::atomic::{AtomicI32, AtomicPtr};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::AtomicI32;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use blaze_launch::{Frame, FrameKind, Slot, Thread};
 use blaze_own::SharedAlloc;
+use blaze_own::blaze_int::Cast;
 use blaze_queue::SegQueue;
 
 use blaze_core::wait::{Clock, Deadline, Monotonic, Waited};
@@ -44,7 +47,7 @@ pub enum Told {
     Began { thread: Thread, epoch: u64 },
     Ended { thread: Thread },
     /// A thread's stack as it was after the thread loaded `epoch`.
-    Report { thread: Thread, epoch: u64, frames: Vec<Frame>, complete: bool },
+    Report { thread: Thread, epoch: u64, frames: SharedBuffer<Frame>, complete: bool },
 }
 
 /// What the control thread's queue holds.
@@ -55,7 +58,7 @@ pub enum Event {
     /// is answered once, through `Waiters::answer` (stub_wait.rs).
     Need { slot: Slot, thread: Thread, row: u32 },
     /// One frame's item from the daemon.
-    Frame(Vec<u8>),
+    Frame(Box<[u8]>),
     /// The daemon's socket ended, and why.
     Closed(String),
     /// Main returned and requests a synchronous flush of hot counters & real call-count heat
@@ -65,9 +68,43 @@ pub enum Event {
     Stop,
 }
 
+type Storage<T> = (blaze_own::cap::Vec<T>, SharedAlloc<'static>);
+
+/// An owning guard for a capability vector crossing the control-thread queue.
+/// The shared provider outlives producers, consumers and queued messages.
+pub struct SharedBuffer<T>(blaze_own::LinearGuard<Storage<T>, fn(Storage<T>)>);
+
+impl<T> SharedBuffer<T> {
+    pub(crate) fn new(alloc: SharedAlloc<'static>) -> Self {
+        fn release<T>(#[blaze::consumes] (items, alloc): Storage<T>) {
+            with alloc = alloc.local() { items.free() };
+        }
+        Self(blaze_own::LinearGuard::new((blaze_own::cap::Vec::new(), alloc), release::<T>))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.0.0.as_slice()
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut blaze_own::cap::Vec<T> {
+        &mut self.0.0
+    }
+
+    pub(crate) fn alloc(&self) -> blaze_own::Alloc<'static> {
+        self.0.1.local()
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for SharedBuffer<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
 
 /// The words, the epoch and the queue of one launcher.
 pub struct Shared {
+    /// Readers pin the driver's code and slot mapping through the final Arc drop.
+    pub(crate) deferred_code: std::sync::Mutex<Option<crate::drive::DeferredCode>>,
     /// The address of slot 0's word, in the launcher's mapping: word `n` is 8 bytes times `n`
     /// further. Stored only by the control thread (`sys::Code::store`), and only for a
     /// declared slot; the word of a slot not yet declared is zero.
@@ -87,7 +124,7 @@ pub struct Shared {
     /// Bundle-only cold slots in slot order, written during loading before the resolver
     /// context is installed. Parent-driven stubs instead ask the control thread for code.
     #[cfg(unix)]
-    bundle_cold: Option<blaze_own::Vec<(Slot, [u8; 32]), SharedAlloc<'static>>>,
+    bundle_cold: Option<SharedBuffer<(Slot, [u8; 32])>>,
     /// The address of slot 0's entry thunk.
     thunks: usize,
     /// What threads say to the control thread, in the order they said it. A queue, not a
@@ -97,6 +134,7 @@ pub struct Shared {
     /// Its segments are made in the allocator [`Shared::new`] was handed: one that crosses
     /// threads and lives for the process, as the `Shared` does.
     queue: SegQueue<Event, SharedAlloc<'static>>,
+    report_alloc: SharedAlloc<'static>,
     /// The control thread's bell: a counter each [`Shared::ring`] adds one to and wakes
     /// (`blaze_core::wait::wake_shared`), which the control thread sleeps on in
     /// [`Shared::wait`]. One word for the queue and the waiters' ring alike, so a stub (which
@@ -107,6 +145,7 @@ pub struct Shared {
     pub(crate) waiters: Waiters,
     /// The process the launcher was made in: a forked child of it has these words and no
     /// control thread.
+    #[cfg(unix)]
     pid: u32,
     /// Darwin argument cells shared by the guest's accessors and lazy initializers.
     #[cfg(target_os = "macos")]
@@ -115,16 +154,14 @@ pub struct Shared {
     guest_argv: AtomicPtr<*const c_char>,
     /// Pending lazy native library initializers published by the control thread and run once
     /// by the waking mutator thread in [`resolve`] before entering the newly bound foreign code.
-    native_inits_base: AtomicU64,
-    native_inits_at: AtomicU64,
-    native_inits_count: AtomicU32,
+    native_inits: OnceLock<crate::native_lib::Loaded>,
+    native_init_state: AtomicU64,
     /// Generation counter incremented + woken by the control thread after completing [`Event::Flush`].
     flush_done: AtomicU64,
     /// Set once teardown begins so the control thread and socket reader stop accepting new work
     /// immediately (before `_dl_fini` tears down `libgcc_s` unwind btrees on Linux).
     stopping: AtomicBool,
     /// Generation counter incremented + woken when the control thread finishes exiting.
-    #[cfg(any(unix, test))]
     stopped: AtomicU64,
     /// `true` while [`ExitQuiesceGuard`] is armed for this launcher on Linux.
     #[cfg(target_os = "linux")]
@@ -138,16 +175,56 @@ pub struct Shared {
 #[thread_local]
 static CURRENT: Cell<u64> = Cell::new(0);
 
-/// Sentinel value stored in [`CURRENT`] while the calling thread is running a launcher control
-/// loop. Checked by the Linux `atexit` quiesce hook so an `exit()` invoked from the control
-/// thread itself never waits on itself.
-#[cfg(any(unix, test))]
+// The low bits are also visible to wait_word's 32-bit kernel comparison.
+// Running carries the owner in the same CAS, so even a reentrant signal
+// handler can never observe a running initializer without an owner.
+const INIT_PENDING: u64 = 0;
+const INIT_RUNNING: u64 = 1;
+const INIT_DONE: u64 = 2;
+const INIT_FAILED: u64 = 3;
+
+struct NativeInitGuard<'a> {
+    state: &'a AtomicU64,
+    outcome: u64,
+}
+
+impl Drop for NativeInitGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.outcome, Ordering::Release);
+        stub_wait::wake_word(self.state);
+    }
+}
+
+/// Sentinel value stored in [`CURRENT`] while running a launcher control loop.
 const CONTROL_THREAD_ID: u64 = u64::MAX;
+
+/// An exit on a control thread must still quiesce the other launches.
+#[cfg(any(target_os = "linux", test))]
+#[thread_local]
+static CONTROL: Cell<*const Shared> = Cell::new(core::ptr::null());
+
+/// Load a live, 8-aligned slot or body word through the read-only execution view.
+/// AtomicUsize::from_ptr requires write access even for a load.
+// SAFETY: callers guarantee the mapping and alignment and only atomic stores race this load.
+#[inline]
+pub(crate) unsafe fn load_run_word(word: usize) -> usize {
+    let target: usize;
+    // SAFETY: the caller provides a live aligned word. Both instructions load one
+    // atomic word matching Code::store. x86 MOV is acquire under TSO. The default
+    // asm memory clobber keeps subsequent accesses after the load on both targets.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("ldar {}, [{}]", out(reg) target, in(reg) word, options(nostack, preserves_flags));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {}, qword ptr [{}]", out(reg) target, in(reg) word, options(nostack, preserves_flags));
+    }
+    target
+}
 
 impl Shared {
     /// `table` is the address of `slots` words, `stubs` that of the stub region's head and
-    /// `thunks` that of slot 0's entry thunk, all in a `sys::Code` mapping (which is never
-    /// unmapped); `area` is the code area's addresses.
+    /// `thunks` that of slot 0's entry thunk, all in a `sys::Code` mapping kept live
+    /// until every user has quiesced; `area` is the code area's addresses.
     /// `waiters` are the rows a stub waits in (`Waiters::reserve`); `alloc` is what the queue's
     /// segments are made in.
     pub(crate) fn new(
@@ -160,6 +237,7 @@ impl Shared {
         alloc: SharedAlloc<'static>,
     ) -> Shared {
         Shared {
+            deferred_code: std::sync::Mutex::new(None),
             table,
             slots,
             epoch: AtomicU64::new(0),
@@ -171,22 +249,19 @@ impl Shared {
             bundle_cold: None,
             thunks,
             queue: SegQueue::new_in(alloc),
+            report_alloc: alloc,
             bell: AtomicU64::new(0),
             waiters,
             #[cfg(unix)]
             pid: blaze_sys::posix::thread::getpid().cast_unsigned(),
-            #[cfg(windows)]
-            pid: blaze_sys::windows::threading::get_current_process_id(),
             #[cfg(target_os = "macos")]
             guest_argc: AtomicI32::new(0),
             #[cfg(target_os = "macos")]
             guest_argv: AtomicPtr::new(core::ptr::null_mut()),
-            native_inits_base: AtomicU64::new(0),
-            native_inits_at: AtomicU64::new(0),
-            native_inits_count: AtomicU32::new(0),
+            native_inits: OnceLock::new(),
+            native_init_state: AtomicU64::new(INIT_PENDING),
             flush_done: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
-            #[cfg(any(unix, test))]
             stopped: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             quiesce_armed: AtomicBool::new(false),
@@ -195,20 +270,25 @@ impl Shared {
 
     #[cfg(unix)]
     pub(crate) fn for_bundle(mut self, alloc: SharedAlloc<'static>) -> Self {
-        self.bundle_cold = Some(blaze_own::Vec::new_in(alloc));
+        self.bundle_cold = Some(SharedBuffer::new(alloc));
         self
     }
 
     #[cfg(unix)]
     pub(crate) fn add_bundle_cold(&mut self, slot: Slot, symbol: [u8; 32]) -> Result<(), RunModeError> {
         let cold = self.bundle_cold.as_mut().ok_or(RunModeError::BootImage { why: "missing bundle resolver context" })?;
-        cold.push((slot, symbol));
-        Ok(())
+        with alloc = cold.alloc() { cold.get_mut().try_push((slot, symbol)) }
+            .map_err(|failure| RunModeError::BootImage {
+                why: match failure.why {
+                    blaze_own::AllocFailure::CapacityOverflow { .. } => "bundle cold symbol table capacity overflow",
+                    blaze_own::AllocFailure::Refused { .. } => "allocator refused the bundle cold symbol table",
+                },
+            })
     }
 
     #[cfg(unix)]
     pub(crate) fn bundle_cold_symbol(&self, slot: Slot) -> Option<&[u8; 32]> {
-        let cold = self.bundle_cold.as_ref()?;
+        let cold = self.bundle_cold.as_ref()?.as_slice();
         let index = cold.binary_search_by_key(&slot.0, |(slot, _)| slot.0).ok()?;
         cold.get(index).map(|(_, symbol)| symbol)
     }
@@ -224,44 +304,102 @@ impl Shared {
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
     /// runs it once before executing the newly bound foreign function.
-    pub(crate) fn publish_lazy_inits(&self, loaded: crate::native_lib::Loaded) {
+    pub(crate) fn publish_lazy_inits(
+        &self,
+        loaded: crate::native_lib::Loaded,
+    ) -> Result<(), crate::native_lib::NativeError> {
         if loaded.inits == 0 {
+            return Ok(());
+        }
+        // The launch protocol names one native library. Never mix a previous
+        // list's count with a new address or lose the loader's record identity.
+        self.native_inits.set(loaded).map_err(|duplicate| crate::native_lib::NativeError::Twice {
+            record: duplicate.record,
+        })
+    }
+
+    /// Only the initializer itself may resolve another stub before completion.
+    /// Use the aligned TLS cell's address as a live thread identity since its
+    /// contents can be zero on multiple unregistered threads.
+    fn ensure_native_inits(&self, slot: Slot, loaded: crate::native_lib::Loaded) {
+        let state = &self.native_init_state;
+        if state.load(Ordering::Acquire) == INIT_DONE {
             return;
         }
-        self.native_inits_base.store(loaded.base, Ordering::Relaxed);
-        self.native_inits_at.store(loaded.inits_at, Ordering::Relaxed);
-        self.native_inits_count.store(loaded.inits, Ordering::Release);
+        let owner = crate::wide(CURRENT.as_ptr().addr()) | INIT_RUNNING;
+        let mut observed = match state.compare_exchange(INIT_PENDING, owner, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Unwinding publishes failure too. Never retry a partially run list.
+                let mut guard = NativeInitGuard { state, outcome: INIT_FAILED };
+                #[cfg(target_os = "macos")]
+                let result = {
+                    let argv = self.guest_argv.load(Ordering::Acquire);
+                    crate::native_lib::run_inits_with(loaded, self.guest_argc.load(Ordering::Relaxed), argv)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let result = crate::native_lib::run_inits(loaded);
+                if result.is_err() {
+                    drop(guard);
+                    stop(slot, "a lazily loaded native library initializer failed");
+                }
+                guard.outcome = INIT_DONE;
+                return;
+            }
+            Err(value) => value,
+        };
+        if observed == owner || observed == INIT_DONE {
+            return;
+        }
+        let clock = Monotonic::new();
+        let deadline = Deadline::after(clock.now(), stub_wait::STUB_BOUND);
+        while observed != INIT_DONE {
+            if observed == INIT_FAILED {
+                stop(slot, "a lazily loaded native library initializer failed");
+            }
+            match stub_wait::wait_word("lazy native initializers", state, observed, deadline, &clock) {
+                Ok(Waited::Ready(())) => {}
+                Ok(Waited::Deadline) => {
+                    if state.load(Ordering::Acquire) == observed {
+                        stop(slot, "timed out waiting for lazy native initializers");
+                    }
+                }
+                Err(why) => {
+                    let mut line = stub_wait::Line::new();
+                    line.text("blaze: kernel wait for lazy native initializers failed at slot ")
+                        .number(u64::from(slot.0));
+                    if let Some(code) = why.raw_os_error() {
+                        line.text(" with OS error ").number(u64::from(code.cast_unsigned()));
+                    }
+                    line.text("\n").stop()
+                }
+            }
+            observed = state.load(Ordering::Acquire);
+        }
     }
 
     /// The address of `slot`'s word, which is the slot's for the life of the process: what
     /// a call's instructions name. `None` past the table's end.
     pub fn word(&self, slot: Slot) -> Option<usize> {
-        (slot.0 < self.slots).then(|| self.table + slot.0 as usize * 8)
+        (slot.0 < self.slots).then(|| self.table + Cast::<u32, usize>::widen(slot.0) * 8)
     }
 
     /// What a call of `slot` loads from its word: the address it jumps to. Zero for a slot
     /// not yet declared, which nothing calls. `None` past the table's end.
     pub fn target(&self, slot: Slot) -> Option<usize> {
-        let word = self.word(slot)? as *mut usize;
-        // SAFETY: `word` is one of the table's words (`Shared::word`): in a mapping that is
-        // never unmapped, so valid for any lifetime; aligned for a `usize` (the mapping is
-        // page aligned and a word is 8 bytes); and only ever touched atomically, by this
-        // load, by the loads of machine code and by the control thread's
-        // `sys::Code::store`. This thread only loads: it could not store (the page is not
-        // writable at this address, or not on this thread).
-        let word = unsafe { AtomicUsize::from_ptr(word) };
-        Some(word.load(Ordering::Acquire))
+        let word = self.word(slot)?;
+        // SAFETY: word() selects a live, 8-aligned slot updated only by Code::store.
+        Some(unsafe { load_run_word(word) })
     }
 
     /// The address of `slot`'s entry thunk: the function's address, as a `fn` pointer holds
     /// it. Code is there once the slot is declared. `None` past the table's end.
     pub fn thunk(&self, slot: Slot) -> Option<usize> {
-        (slot.0 < self.slots).then(|| self.thunks + slot.0 as usize * arch::THUNK)
+        (slot.0 < self.slots).then(|| self.thunks + Cast::<u32, usize>::widen(slot.0) * arch::THUNK)
     }
 
     /// The address of `slot`'s stub.
     pub(crate) fn stub(&self, slot: Slot) -> usize {
-        self.stubs + arch::STUB_HEAD + slot.0 as usize * arch::STUB
+        self.stubs + arch::STUB_HEAD + Cast::<u32, usize>::widen(slot.0) * arch::STUB
     }
 
     /// Only exact stub entry addresses identify slots. `word` checks the table bound.
@@ -335,7 +473,7 @@ impl Shared {
             let waited = stub_wait::wait_word(
                 "the launcher's control thread: its next event (table::Shared::wait)",
                 &self.bell,
-                rung as u32,
+                rung,
                 deadline,
                 &clock,
             );
@@ -348,7 +486,6 @@ impl Shared {
     /// Waits up to `timeout` for the next event, returning `None` if `timeout` elapses with no
     /// event queued (used by the zero-socket 1-process control loop in place of a socket reader
     /// thread's periodic tick).
-    #[cfg(unix)]
     pub(crate) fn wait_timeout(&self, timeout: core::time::Duration) -> Option<Event> {
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), timeout);
@@ -360,7 +497,7 @@ impl Shared {
             match stub_wait::wait_word(
                 "the launcher's in-process control thread: its next event (table::Shared::wait_timeout)",
                 &self.bell,
-                rung as u32,
+                rung,
                 deadline,
                 &clock,
             ) {
@@ -378,7 +515,6 @@ impl Shared {
     }
 
     /// Whether [`Shared::stop`] has been requested for this launcher.
-    #[cfg(any(unix, test))]
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
@@ -386,17 +522,20 @@ impl Shared {
     /// Marks the calling thread as this launcher's control thread and returns an RAII guard that
     /// signals [`Shared::mark_stopped`] as the very last step of control-thread teardown.
     ///
-    /// Callers must ensure `self` stays alive until the returned [`ControlExitGuard`] drops
-    /// (guaranteed by `NativeMemory::new` / `Driver::new` leaking an `Arc<Shared>` count for the
-    /// process lifetime, and by scoped borrows in unit tests).
-    #[cfg(any(unix, test))]
-    pub(crate) fn enter_control_thread(&self) -> ControlExitGuard {
+    /// The guard owns a count so it may drop after the control loop's local Arc.
+    pub(crate) fn enter_control_thread(self: &Arc<Self>) -> ControlExitGuard {
         CURRENT.set(CONTROL_THREAD_ID);
-        ControlExitGuard { shared: core::ptr::from_ref(self) }
+        #[cfg(any(target_os = "linux", test))]
+        CONTROL.set(Arc::as_ptr(self));
+        ControlExitGuard {
+            shared: Arc::clone(self),
+            #[cfg(target_os = "linux")]
+            slot: CONTROLS.claim(self),
+            here: PhantomData,
+        }
     }
 
     /// Signals completion of control-thread teardown (called by [`ControlExitGuard::drop`]).
-    #[cfg(any(unix, test))]
     pub(crate) fn mark_stopped(&self) {
         self.stopped.fetch_add(1, Ordering::Release);
         stub_wait::wake_word(&self.stopped);
@@ -408,7 +547,7 @@ impl Shared {
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), timeout);
         while word.load(Ordering::Acquire) == before {
-            match stub_wait::wait_word(what, word, before as u32, deadline, &clock) {
+            match stub_wait::wait_word(what, word, before, deadline, &clock) {
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => return word.load(Ordering::Acquire) != before,
                 Err(err) => {
@@ -421,18 +560,24 @@ impl Shared {
         true
     }
 
-    /// Requests control-thread shutdown and waits up to `timeout` (Rule 18 bounded) for the
-    /// control thread (and its socket reader) to finish exiting. Returns `true` if teardown
-    /// completed before the deadline.
+    /// Request shutdown of another control thread. A control exiting on
+    /// its own stack cannot join itself.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn stop_and_wait(&self, timeout: core::time::Duration) -> bool {
-        if CURRENT.get() == CONTROL_THREAD_ID {
+    fn request_control_stop(&self) {
+        if core::ptr::eq(CONTROL.get(), self) {
             self.stopping.store(true, Ordering::Release);
+        } else {
+            self.stop();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn wait_for_stop(&self, timeout: core::time::Duration) -> bool {
+        if core::ptr::eq(CONTROL.get(), self) {
             return true;
         }
-        self.stop();
         self.wait_until_changed(
-            "run mode: quiesce control thread before exit (table::Shared::stop_and_wait)",
+            "run mode: quiesce control thread before exit (table::Shared::wait_for_stop)",
             &self.stopped,
             0,
             timeout,
@@ -483,26 +628,71 @@ impl Shared {
         let epoch = self.epoch();
         let thread = Thread(self.threads.fetch_add(1, Ordering::Relaxed) + 1);
         self.send(Event::Thread(Told::Began { thread, epoch }));
-        Birth { shared: Some(Arc::clone(self)), thread }
+        Birth { shared: Arc::clone(self), thread }
     }
 }
 
 /// RAII guard held as the outermost local of a launcher control thread: clears
-/// [`CONTROL_THREAD_ID`] from [`CURRENT`] and wakes [`Shared::stop_and_wait`] only after every
+/// [`CONTROL_THREAD_ID`] from [`CURRENT`] and wakes teardown waiters only after every
 /// control-thread resource (including the socket reader and unwind writer) has been torn down.
-#[cfg(any(unix, test))]
 pub(crate) struct ControlExitGuard {
-    shared: *const Shared,
+    shared: Arc<Shared>,
+    #[cfg(target_os = "linux")]
+    slot: &'static ControlSlot,
+    here: PhantomData<*const ()>,
 }
 
-#[cfg(any(unix, test))]
 impl Drop for ControlExitGuard {
     fn drop(&mut self) {
         CURRENT.set(0);
-        // SAFETY: `enter_control_thread`'s caller keeps `Shared` alive until this guard drops
-        // (leaked process-lifetime `Arc<Shared>` in `NativeMemory::new` / `Driver::new`, or
-        // scoped stack borrow in unit tests).
-        unsafe { (*self.shared).mark_stopped() };
+        #[cfg(any(target_os = "linux", test))]
+        CONTROL.set(core::ptr::null());
+        self.shared.mark_stopped();
+        #[cfg(target_os = "linux")]
+        if let Ok(raw) = self.slot.shared.compare_exchange(
+            Arc::as_ptr(&self.shared).cast_mut(),
+            core::ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            // SAFETY: the successful removal takes back claim's one Arc count.
+            // If exit took it first, this guard still pins the allocation, so
+            // a different launch reusing this slot cannot compare equal.
+            drop(unsafe { Arc::from_raw(raw) });
+        }
+    }
+}
+
+/// One reusable link per concurrent control thread. The exit hook can take
+/// ownership without locking, even while another run is starting or finishing.
+#[cfg(target_os = "linux")]
+struct ControlSlot {
+    shared: AtomicPtr<Shared>,
+    exiting: OnceLock<Arc<Shared>>,
+    next: OnceLock<Box<ControlSlot>>,
+}
+
+#[cfg(target_os = "linux")]
+static CONTROLS: ControlSlot = ControlSlot::EMPTY;
+
+#[cfg(target_os = "linux")]
+impl ControlSlot {
+    const EMPTY: Self = Self {
+        shared: AtomicPtr::new(core::ptr::null_mut()),
+        exiting: OnceLock::new(),
+        next: OnceLock::new(),
+    };
+
+    fn claim(&'static self, shared: &Arc<Shared>) -> &'static Self {
+        let raw = Arc::into_raw(Arc::clone(shared)).cast_mut();
+        let mut slot = self;
+        while slot.shared
+            .compare_exchange(core::ptr::null_mut(), raw, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            slot = slot.next.get_or_init(|| Box::new(Self::EMPTY));
+        }
+        slot
     }
 }
 
@@ -521,37 +711,62 @@ const EXIT_QUIESCE_BOUND: core::time::Duration = core::time::Duration::from_secs
 /// `btree_destroy()`).
 pub fn register_exit_quiesce() {
     #[cfg(target_os = "linux")]
-    if crate::threads::claim_exit_quiesce_registration() {
-        // SAFETY: `quiesce_control_before_dl_fini` is a valid C-ABI function living for the
-        // process; `dso_handle = NULL` ensures it runs only on process `exit()`, never on a
-        // guest `__cxa_finalize(&GUEST_DSO_HANDLE)`.
-        let rc = unsafe {
-            crate::libc_interpose::__cxa_atexit(
-                Some(quiesce_control_before_dl_fini),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            crate::threads::unclaim_exit_quiesce_registration();
-        }
+    {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            // SAFETY: the callback has process lifetime. A null dso_handle
+            // excludes it from guest-specific __cxa_finalize calls.
+            let rc = unsafe {
+                crate::libc_interpose::__cxa_atexit(
+                    Some(quiesce_control_before_dl_fini),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                stub_wait::Line::new().text("blaze: __cxa_atexit refused the control teardown hook\n").stop();
+            }
+        });
     }
 }
 
 /// Runs inside glibc `exit(status)` after all guest `atexit` handlers and strictly before
 /// `_dl_fini()` invokes `libgcc_s`'s `.fini_array` (`release_registered_frames`).
 #[cfg(target_os = "linux")]
+// SAFETY: registered with __cxa_atexit for process shutdown before loader
+// teardown. The opaque argument is ignored and may be null.
 unsafe extern "C" fn quiesce_control_before_dl_fini(_arg: *mut c_void) {
-    if CURRENT.get() == CONTROL_THREAD_ID {
-        return;
+    let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
+    let clock = Monotonic::new();
+    let deadline = Deadline::after(clock.now(), EXIT_QUIESCE_BOUND);
+    // Wake all controls before waiting so one slow launch cannot consume
+    // the entire process-wide bound before its peers even see Stop.
+    let mut next = Some(&CONTROLS);
+    while let Some(slot) = next {
+        let raw = slot.shared.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            // SAFETY: the swap took claim's Arc count before control teardown
+            // could reclaim it. Retain it through process exit so the hook
+            // never runs a last-owner destructor during loader shutdown.
+            let shared = unsafe { &*raw };
+            if shared.pid == pid && shared.quiesce_armed.swap(false, Ordering::AcqRel) {
+                // SAFETY: this process registers a single exit callback.
+                // Only this callback owns the count taken by the swap.
+                let shared = slot.exiting.get_or_init(|| unsafe { Arc::from_raw(raw) });
+                shared.request_control_stop();
+            }
+        }
+        next = slot.next.get().map(Box::as_ref);
     }
-    let Some(shared) = crate::threads::adopted_shared() else {
-        return;
-    };
-    if !shared.quiesce_armed.swap(false, Ordering::AcqRel) {
-        return;
+    let mut next = Some(&CONTROLS);
+    while let Some(slot) = next {
+        if let Some(shared) = slot.exiting.get() {
+            if shared.pid == pid {
+                shared.wait_for_stop(deadline.left(clock.now()));
+            }
+        }
+        next = slot.next.get().map(Box::as_ref);
     }
-    shared.stop_and_wait(EXIT_QUIESCE_BOUND);
 }
 
 /// RAII guard keeping [`Shared::quiesce_armed`] armed across `exit(status)` and disarming it
@@ -573,37 +788,30 @@ impl Drop for ExitQuiesceGuard<'_> {
 
 /// A thread announced and not yet running. Dropped unused, it says the thread ended.
 pub struct Birth {
-    /// `None` once the thread began.
-    shared: Option<Arc<Shared>>,
+    shared: Arc<Shared>,
     thread: Thread,
 }
 
 impl Birth {
     /// Called on the new thread, first thing.
-    pub fn begin(mut self) -> Mutator {
+    pub fn begin(self) -> Mutator {
         let thread = self.thread;
         CURRENT.set(thread.0);
-        match self.shared.take() {
-            Some(shared) => Mutator { shared, thread, clear: Cell::new(None), here: PhantomData },
-            // `shared` is `Some` from `Shared::birth` until this call, which consumes `self`.
-            None => unreachable!("a birth begins once"),
-        }
+        Mutator { birth: self, clear: Cell::new(None), here: PhantomData }
     }
 }
 
 impl Drop for Birth {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() {
-            shared.send(Event::Thread(Told::Ended { thread: self.thread }));
-        }
+        self.shared.send(Event::Thread(Told::Ended { thread: self.thread }));
     }
 }
 
 /// A running program thread's side of the launcher. Not `Send`: a report is of the stack of
 /// the thread that makes it.
 pub struct Mutator {
-    shared: Arc<Shared>,
-    thread: Thread,
+    // Keep the announcement alive until after CURRENT is cleared.
+    birth: Birth,
     /// The epoch of the last report that was complete and had no frame in the area: until the
     /// epoch moves, another report could clear nothing more.
     clear: Cell<Option<u64>>,
@@ -612,34 +820,34 @@ pub struct Mutator {
 
 impl Mutator {
     pub fn thread(&self) -> Thread {
-        self.thread
+        self.birth.thread
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
-        &self.shared
+        &self.birth.shared
     }
 
     /// A safepoint: when a batch waits, loads the epoch, walks this thread's stack and
     /// reports the frames in the code area. One load and a branch when nothing waits.
     pub fn safepoint(&self) {
-        if self.shared.waiting.load(Ordering::Relaxed) == 0 {
+        if self.birth.shared.waiting.load(Ordering::Relaxed) == 0 {
             return;
         }
         // The epoch first, the walk after: the report is of a stack as it was once every
         // store that unlinked what the epoch stamps was done.
-        let epoch = self.shared.epoch();
+        let epoch = self.birth.shared.epoch();
         if self.clear.get() == Some(epoch) {
             return;
         }
         // alloc: the frames found in the area, handed to the control thread; few, and only
         // while a batch waits.
-        let mut frames = Vec::new();
-        let complete = walk(&self.shared.area, &mut frames);
-        if complete && frames.is_empty() {
+        let mut frames = SharedBuffer::new(self.birth.shared.report_alloc);
+        let complete = with alloc = frames.alloc() { walk(&self.birth.shared.area, frames.get_mut()) };
+        if complete && frames.as_slice().is_empty() {
             self.clear.set(Some(epoch));
         }
-        let thread = self.thread;
-        self.shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
+        let thread = self.birth.thread;
+        self.birth.shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
     }
 }
 
@@ -648,12 +856,29 @@ impl Drop for Mutator {
         // This may run in a destructor of the dying thread, after its thread-locals are
         // gone: nothing here may need one (`sys::Handoff`).
         CURRENT.set(0);
-        self.shared.send(Event::Thread(Told::Ended { thread: self.thread }));
     }
 }
 
 /// The most frames a walk follows before it gives up (and so holds everything).
 const DEEPEST: usize = 1 << 16;
+
+#[cfg(unix)]
+use crate::sample::read_word;
+
+#[cfg(windows)]
+fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
+    use blaze_sys::windows::{diagnostics::ReadProcessMemory, threading::get_current_process};
+
+    let mut bytes = [0u8; N];
+    let mut copied = 0;
+    let source = core::ptr::without_provenance::<c_void>(usize::try_from(at).ok()?);
+    // SAFETY: the OS validates the source address. Both output buffers
+    // are live, exclusive and correctly sized for this synchronous copy.
+    let success = unsafe {
+        ReadProcessMemory(get_current_process(), source, bytes.as_mut_ptr().cast(), N, &mut copied)
+    };
+    (success.is_true() && copied == N).then_some(bytes)
+}
 
 /// Walks the calling thread's stack by its frame records and pushes each return address that
 /// lies in `area`, as an offset in it. Gives whether the walk reached the stack's outermost
@@ -664,7 +889,7 @@ const DEEPEST: usize = 1 << 16;
 /// chain, so the walk uses the ABI's `.pdata` unwind tables via `RtlCaptureContext` +
 /// `RtlLookupFunctionEntry` + `RtlVirtualUnwind`.
 #[inline(never)]
-pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
+pub(crate) fn walk(area: &Range<usize>, frames: &mut blaze_own::cap::Vec<Frame>) -> bool using alloc: blaze_own::Alloc<'_> {
     let Ok((low, high)) = sys::stack() else {
         return false;
     };
@@ -700,7 +925,10 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
                 let Ok(at) = u64::try_from(rip_usize - area.start) else {
                     return false;
                 };
-                frames.push(Frame { at, kind: FrameKind::Return });
+                // Losing even one frame must keep the batch pinned.
+                if frames.try_push(Frame { at, kind: FrameKind::Return }).is_err() {
+                    return false;
+                }
             }
             let mut image_base: u64 = 0;
             // SAFETY: `image_base` and `history` are valid writable stack outputs.
@@ -714,9 +942,10 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
                 if !aligned || rsp_usize < low || rsp_usize > high.saturating_sub(size_of::<usize>()) {
                     return false;
                 }
-                // SAFETY: `rsp_usize` is 8-byte aligned inside this thread's live stack `[low, high)`.
-                let ret = unsafe { core::ptr::with_exposed_provenance::<u64>(rsp_usize).read_volatile() };
-                ctx.0.Rip = ret;
+                let Some(ret) = read_word(rsp) else {
+                    return false;
+                };
+                ctx.0.Rip = u64::from_ne_bytes(ret);
                 ctx.0.Rsp = rsp.saturating_add(8);
             } else {
                 let mut handler_data: *mut c_void = core::ptr::null_mut();
@@ -764,18 +993,25 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
             if !aligned || record < low || record > high.saturating_sub(16) {
                 return false;
             }
-            let at = record as *const usize;
-            // SAFETY: `record..record + 16` is inside this thread's own stack (`low..high`,
-            // checked above) and aligned for a `usize`; a live thread's stack is mapped and
-            // readable for its whole length. Read volatile: other frames own these bytes.
-            let next = unsafe { at.read_volatile() };
-            // SAFETY: as above, for the record's second word.
-            let returns = unsafe { at.add(1).read_volatile() };
+            // A stack reservation may contain guard pages, and an omitted
+            // frame pointer can be arbitrary. Only a complete OS copy may
+            // supply a record; failure must never look like a zero caller.
+            let Some(pair) = read_word::<16>(crate::wide(record)) else {
+                return false;
+            };
+            let [caller, saved_pc] = pair.as_chunks::<8>().0 else {
+                return false;
+            };
+            let next = usize::from_ne_bytes(*caller);
+            let returns = usize::from_ne_bytes(*saved_pc);
             if area.start < returns && returns <= area.end {
                 let Ok(at) = u64::try_from(returns - area.start) else {
                     return false;
                 };
-                frames.push(Frame { at, kind: FrameKind::Return });
+                // Losing even one frame must keep the batch pinned.
+                if frames.try_push(Frame { at, kind: FrameKind::Return }).is_err() {
+                    return false;
+                }
             }
             // A caller's record is above its callee's: anything else is not a chain of records.
             if next != 0 && next <= record {
@@ -839,15 +1075,18 @@ impl Drop for ErrnoGuard {
 
 /// Resolves a stub through `arch::resolver`. Returns the slot's word after parent-driven
 /// publication, or ends the process with a diagnostic when the code is unavailable.
-pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const usize {
-    // SAFETY: the stub region's head holds a pointer to a Sync Shared. The parent-driven
-    // launcher retains an Arc count for the process. A bundle owns its Arc until process exit.
+///
+/// # Safety
+/// SAFETY: the resolver trampoline must pass its live Arc-backed Shared context.
+pub(crate) unsafe extern "C" fn resolve(stub: usize, context: *const c_void) -> *const usize {
+    // SAFETY: the trampoline forwards the stub head's context. Its owning Arc
+    // remains live through this call as required by the entry contract.
     let shared = unsafe { &*context.cast::<Shared>() };
     let (slot, word) = match shared.stub_word(stub) {
         Ok(pair) => pair,
         Err(why) => stub_wait::Line::new()
             .text("blaze: invalid resolver stub address ")
-            .number(stub as u64)
+            .number(crate::wide(stub))
             .text(": ")
             .text(why)
             .text("\n")
@@ -880,7 +1119,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
             serve a fork yet): the child stops\n";
         // A forked child of a threaded process may hold any lock another thread held at the
         // fork, so it says this with one `write` and ends with `_exit`, as a signal handler
-        // would.
+        // would. A failed diagnostic cannot delay the mandatory child exit.
         let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, WHY);
         blaze_sys::posix::signal::exit_now(127)
     }
@@ -889,11 +1128,26 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // or takes a lock but the safepoint's report: a stub can fire inside a signal handler
     // (THREADS.md D6, stub_wait.rs).
     let thread = Thread(CURRENT.get());
+    // A signal can call another unresolved stub. If it interrupts Ring::push
+    // between reserving the tail and publishing the cell, the control thread
+    // cannot reach that nested request until the handler itself returns.
+    // Defer delivery only through publication, never across the wait.
+    #[cfg(unix)]
+    use blaze_sys::posix::signal::{SIG_BLOCK, SIG_SETMASK, full_set, set_mask};
+    #[cfg(unix)]
+    let before = match set_mask(SIG_BLOCK, &full_set()) {
+        Ok(mask) => mask,
+        Err(_) => stop(slot, "could not block signals while publishing the stub request"),
+    };
     let row = match shared.waiters.claim(slot.0, thread.0) {
         Ok(row) => row,
         Err(full) => full.stop(),
     };
     shared.ring();
+    #[cfg(unix)]
+    if set_mask(SIG_SETMASK, &before).is_err() {
+        stop(slot, "could not restore the signal mask after publishing the stub request");
+    }
     // The wait: this thread, for the control thread's answer about `slot`, to the stub bound
     // (rule 18): the control thread answers every row it pops, with code, a refusal or why
     // none can come; past the bound the process stops, naming the slot.
@@ -910,37 +1164,19 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
             // this stub, run its C initializers once here on the mutator thread before entering
             // the newly bound function (the control thread is free to serve any Rust word stubs
             // the initializers call).
-            if shared.native_inits_count.load(Ordering::Acquire) != 0 {
-                let inits = shared.native_inits_count.swap(0, Ordering::AcqRel);
-                if inits > 0 {
-                    let loaded = crate::native_lib::Loaded {
-                        record: blaze_launch::wire::RecordId([0; 32]),
-                        base: shared.native_inits_base.load(Ordering::Relaxed),
-                        inits_at: shared.native_inits_at.load(Ordering::Relaxed),
-                        inits,
-                    };
-                    #[cfg(target_os = "macos")]
-                    let result = {
-                        let argv = shared.guest_argv.load(Ordering::Acquire);
-                        crate::native_lib::run_inits_with(loaded, shared.guest_argc.load(Ordering::Relaxed), argv)
-                    };
-                    #[cfg(not(target_os = "macos"))]
-                    let result = crate::native_lib::run_inits(loaded);
-                    if result.is_err() {
-                        stop(slot, "a lazily loaded native library initializer failed");
-                    }
-                }
+            if let Some(&loaded) = shared.native_inits.get() {
+                shared.ensure_native_inits(slot, loaded);
             }
             // The resolver's exit is a safepoint (launcher.md, section 1): a thread that
             // began as a mutator reports its stack here while a batch waits.
             if thread.0 != 0 && shared.waiting.load(Ordering::Relaxed) != 0 {
                 let epoch = shared.epoch();
                 // alloc: the frames found in the area; few, and only while a batch waits.
-                let mut frames = Vec::new();
-                let complete = walk(&shared.area, &mut frames);
+                let mut frames = SharedBuffer::new(shared.report_alloc);
+                let complete = with alloc = frames.alloc() { walk(&shared.area, frames.get_mut()) };
                 shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
             }
-            word as *const usize
+            core::ptr::with_exposed_provenance(word)
         }
         // The control thread said why (`stub_wait::say_no_code`) before it answered.
         Answer::Refused | Answer::Lost => stub_wait::stop_said(),
@@ -1004,21 +1240,22 @@ mod tests {
     #[test]
     fn stop_and_wait_wakes_on_control_exit_guard_and_avoids_self_deadlock() {
         let heap = blaze_own::testing::heap();
-        let shared = test_shared(heap.shared());
+        let shared = Arc::new(test_shared(heap.shared()));
         crate::stub_wait::tests::in_scope(|scope| {
             let control = scope.spawn(|| {
                 let _guard = shared.enter_control_thread();
-                // Calling `stop_and_wait` from the control thread itself must not self-deadlock.
-                assert!(shared.stop_and_wait(Duration::from_millis(50)));
+                shared.request_control_stop();
+                assert!(shared.wait_for_stop(Duration::from_millis(50)));
                 assert!(shared.is_stopping());
                 loop {
                     match shared.wait() {
                         Event::Stop => break,
-                        _ => {}
+                        Event::Thread(_) | Event::Need { .. } | Event::Frame(_) | Event::Closed(_) | Event::Flush => {}
                     }
                 }
             });
-            assert!(shared.stop_and_wait(Duration::from_secs(2)));
+            shared.request_control_stop();
+            assert!(shared.wait_for_stop(Duration::from_secs(2)));
             control.join().expect("control thread exits cleanly");
         });
     }
@@ -1027,7 +1264,8 @@ mod tests {
     fn stop_and_wait_is_bounded_when_control_never_exits() {
         let heap = blaze_own::testing::heap();
         let shared = test_shared(heap.shared());
-        assert!(!shared.stop_and_wait(Duration::from_millis(5)));
+        shared.request_control_stop();
+        assert!(!shared.wait_for_stop(Duration::from_millis(5)));
         assert!(shared.is_stopping());
     }
 
@@ -1049,6 +1287,8 @@ mod tests {
             word: AtomicU64,
         }
 
+        // SAFETY: the key must hold a pointer to a live, aligned DtorProbe
+        // whose lifetime includes the entire destructor callback.
         unsafe extern "C" fn guest_tls_dtor(raw: *mut c_void) {
             // SAFETY: `raw` points to `DtorProbe` on the parent stack, outliving `thread::scope`.
             let probe = unsafe { &*raw.cast::<DtorProbe>() };
@@ -1069,7 +1309,6 @@ mod tests {
             wait_ok: AtomicBool::new(false),
             word: AtomicU64::new(1),
         };
-        let probe_addr = core::ptr::from_ref(&probe) as usize;
 
         #[cfg(target_os = "macos")]
         let key = thread::key_create(Some(guest_tls_dtor)).expect("key_create");
@@ -1083,14 +1322,17 @@ mod tests {
 
         std::thread::scope(|scope| {
             let shared_ref = &shared;
+            let probe_ref = &probe;
             let handle = scope.spawn(move || {
                 let adopted = crate::threads::adopt_scoped(shared_ref).expect("adopt_scoped");
+                let probe_addr = core::ptr::from_ref(probe_ref).cast::<c_void>();
                 #[cfg(target_os = "macos")]
-                // SAFETY: `key` is live and `probe_addr` outlives `scope`.
-                unsafe { thread::set_specific(key, probe_addr as *const c_void) }.expect("set_specific");
+                // SAFETY: the key stays live until join and the parent owns the
+                // probe through the child's TLS destructor and thread exit.
+                unsafe { thread::set_specific(key, probe_addr) }.expect("set_specific");
                 #[cfg(not(target_os = "macos"))]
-                // SAFETY: `key` is live and `probe_addr` outlives `scope`.
-                assert_eq!(unsafe { thread::pthread_setspecific(key, probe_addr as *const c_void) }, 0);
+                // SAFETY: the key and the shared probe both outlive the child.
+                assert_eq!(unsafe { thread::pthread_setspecific(key, probe_addr) }, 0);
                 adopted.defer_until_thread_exit();
             });
             handle.join().expect("entry thread joins cleanly");

@@ -15,8 +15,12 @@
 //! NOT RUN by the writer (a write-only lane, uncompiled).
 
 
+use core::fmt::Write as _;
+
+use bstd::int::Int as _;
+
 use super::engine_check_tests::{engine_from, profile};
-use super::*;
+use super::{BUDGET, Io, Limits, SimWorld, TASK_FRAME, write};
 
 /// How many small fns crate `a` holds: each resolves three paths and matches on an enum.
 const FNS: usize = 400;
@@ -82,7 +86,7 @@ fn engine_body_frames_do_not_grow_by_the_bodies_checked() {
     let past = &line[at..];
     let later_grew = number_after(past, "past each stretch's first body");
     let later = number_after(past, "bytes over");
-    assert!(bodies >= FNS as u64, "every fn of `a` was checked in a stretch ({bodies} of {FNS}): {line}\n{}", super::engine_check_tests::entries(&checked));
+    assert!(bodies >= FNS.widen_to::<u64>(), "every fn of `a` was checked in a stretch ({bodies} of {FNS}): {line}\n{}", super::engine_check_tests::entries(&checked));
     assert!(later >= LATER_AT_LEAST, "at least {LATER_AT_LEAST} bodies past their stretch's first: {line}");
     assert!(later_grew <= LATER_GREW_FLOOR, "the bodies past their stretch's first left {later_grew} bytes in its frame over {later} bodies (at most {LATER_GREW_FLOOR}): a question copies into the stretch's frame per body: {line}");
     assert!(most > 0, "CONTROL: `l`'s local item's rows are kept in its stretch's frame, so some body grew a frame: {line}");

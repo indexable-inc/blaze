@@ -7,7 +7,7 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_text::{Put, Writes};
 
-use super::{Caps, Colour, Form};
+use super::{Caps, Colour, Form, frame_size, index_of};
 use crate::frame::lex::Class;
 
 /// How a cell is underlined.
@@ -109,16 +109,14 @@ pub(crate) struct Cell<'t> {
     pub(crate) class: Class,
     pub(crate) diff: Diff,
     pub(crate) ink: Ink,
-    /// Which mark of the frame inked it last (an index), for placing that mark's label.
-    pub(crate) mark: u32,
 }
 
 impl Cell<'_> {
     pub(crate) fn text(&self) -> &str {
         match &self.show {
             Show::Str(s) => s,
-            Show::Spaces(n) => &"        "[..usize::from(*n).min(8)],
-            Show::Esc(bytes, len) => core::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("?"),
+            Show::Spaces(n) => "        ".get(..usize::from(*n)).unwrap_or("        "),
+            Show::Esc(bytes, len) => escape_text(bytes, *len),
         }
     }
 
@@ -166,6 +164,22 @@ pub(crate) fn needs_escape(c: char) -> bool {
     )
 }
 
+/// Keep edit text reversible even when it contains literal escape sequences.
+pub(crate) fn escape_edit(text: &str, mut write: impl FnMut(char)) {
+    for c in text.chars() {
+        if c == '`' {
+            write('\\');
+            write(c);
+        } else if needs_escape(c) || c == '\\' {
+            for escaped in c.escape_default() {
+                write(escaped);
+            }
+        } else {
+            write(c);
+        }
+    }
+}
+
 /// The stand-in for `c` and its width: a control picture (`␛`) where the terminal draws
 /// Unicode, caret notation (`^[`) where not, and `\u{202e}` for the rest.
 pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
@@ -175,31 +189,34 @@ pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
         if unicode {
             let picture = if cp == 0x7f { '\u{2421}' } else { char::from_u32(0x2400 + cp).unwrap_or('?') };
             let len = picture.encode_utf8(&mut buf).len();
-            return (buf, len as u8, 1);
+            return (buf, u8::try_from(len).unwrap_or(u8::MAX), 1);
         }
-        buf[0] = b'^';
-        buf[1] = if cp == 0x7f { b'?' } else { (cp as u8) + 0x40 };
-        return (buf, 2, 2);
+        let code = if cp == 0x7f { b'?' } else { u8::try_from(cp + 0x40).unwrap_or(b'?') };
+        return ([b'^', code, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2, 2);
     }
     // `\u{` hex `}`: at most 10 bytes.
-    buf[..3].copy_from_slice(b"\\u{");
-    let mut len = 3;
-    let digits = (32 - cp.leading_zeros()).div_ceil(4).max(1);
-    for at in (0..digits).rev() {
-        buf[len] = blaze_hex::digit(((cp >> (at * 4)) & 0xf) as u8);
-        len += 1;
+    let bits = 32 - cp.leading_zeros();
+    let digits = (bits / 4 + if bits % 4 != 0 { 1 } else { 0 }).max(1);
+    let hex = (0..digits).rev().map(|at| blaze_hex::digit(u8::try_from((cp >> (at * 4)) & 0xf).unwrap_or(0)));
+    let bytes = b"\\u{".iter().copied().chain(hex).chain(core::iter::once(b'}'));
+    for (slot, byte) in buf.iter_mut().zip(bytes) {
+        *slot = byte;
     }
-    buf[len] = b'}';
-    len += 1;
-    (buf, len as u8, len as u32)
+    let len = 4 + digits;
+    (buf, u8::try_from(len).unwrap_or(u8::MAX), len)
+}
+
+fn escape_text(bytes: &[u8; 12], len: u8) -> &str {
+    match bytes.get(..usize::from(len)) {
+        Some(text) => core::str::from_utf8(text).unwrap_or("?"),
+        None => "?",
+    }
 }
 
 /// `\xNN` for a byte that is not UTF-8.
 pub(crate) fn escape_byte(byte: u8) -> ([u8; 12], u8, u32) {
-    let mut buf = [0u8; 12];
-    buf[..2].copy_from_slice(b"\\x");
-    buf[2..4].copy_from_slice(&blaze_hex::byte_upper(byte));
-    (buf, 4, 4)
+    let [high, low] = blaze_hex::byte_upper(byte);
+    ([b'\\', b'x', high, low, 0, 0, 0, 0, 0, 0, 0, 0], 4, 4)
 }
 
 /// Cells for `bytes` (source text starting at file byte `base`, or a message when `base` is
@@ -216,56 +233,45 @@ pub(crate) fn push_cells<'t>(
     unicode: bool,
     plant: Plant,
 ) -> u32 using alloc: Alloc<'_> {
-    let at_byte = |offset: usize| if base == u32::MAX { u32::MAX } else { base + offset as u32 };
+    let at_byte = |offset: usize| base.saturating_add(frame_size(offset));
     let push = |cells: &mut Vec<Cell<'t>>, col: &mut u32, byte: u32, show: Show<'t>, width: u32, class: Class| {
-        cells.push(Cell { byte, col: *col, width, show, class, diff, ink: Ink::None, mark: u32::MAX });
-        *col += match plant {
+        cells.push(Cell { byte, col: *col, width, show, class, diff, ink: Ink::None });
+        *col = col.saturating_add(match plant {
             Plant::WideOffByOne if width == 2 => 1,
-            _ => width,
-        };
+            Plant::Clean | Plant::LoudNames | Plant::WideOffByOne => width,
+        });
     };
-    let mut done = 0;
-    while done < bytes.len() {
-        let (valid, bad) = match core::str::from_utf8(&bytes[done..]) {
-            Ok(text) => (text, 0),
-            Err(error) => {
-                let valid = core::str::from_utf8(&bytes[done..done + error.valid_up_to()]).unwrap_or("");
-                (valid, error.error_len().unwrap_or(bytes.len() - done - error.valid_up_to()))
-            }
-        };
-        let mut offset = done;
-        for cluster in blaze_unicode::graphemes(valid) {
+    let mut offset = 0;
+    for chunk in bytes.utf8_chunks() {
+        for cluster in blaze_unicode::graphemes(chunk.valid()) {
             let byte = at_byte(offset);
             let class = class_of(byte);
             if cluster.chars().any(|c| c == '\t' || needs_escape(c)) {
                 // Split: each character its own cell, so a control inside a cluster is seen.
-                let mut inner = offset;
-                for c in cluster.chars() {
-                    let byte = at_byte(inner);
+                for (inner, c) in cluster.char_indices() {
+                    let byte = at_byte(offset + inner);
                     if c == '\t' {
                         let width = TAB - col % TAB;
-                        push(cells, &mut col, byte, Show::Spaces(width as u8), width, class);
+                        push(cells, &mut col, byte, Show::Spaces(u8::try_from(width).unwrap_or(u8::MAX)), width, class);
                     } else if needs_escape(c) {
                         let (buf, len, width) = escape(c, unicode);
                         push(cells, &mut col, byte, Show::Esc(buf, len), width, Class::Escape);
                     } else {
-                        let text = &valid[inner - done..inner - done + c.len_utf8()];
-                        let width = blaze_unicode::str_width(text) as u32;
+                        let Some(text) = cluster.get(inner..inner + c.len_utf8()) else { return col };
+                        let width = frame_size(blaze_unicode::str_width(text));
                         push(cells, &mut col, byte, Show::Str(text), width, class);
                     }
-                    inner += c.len_utf8();
                 }
             } else {
-                let width = blaze_unicode::str_width(cluster) as u32;
+                let width = frame_size(blaze_unicode::str_width(cluster));
                 push(cells, &mut col, byte, Show::Str(cluster), width, class);
             }
             offset += cluster.len();
         }
-        done += valid.len();
-        for _ in 0..bad {
-            let (buf, len, width) = escape_byte(bytes[done]);
-            push(cells, &mut col, at_byte(done), Show::Esc(buf, len), width, Class::Escape);
-            done += 1;
+        for &byte in chunk.invalid() {
+            let (buf, len, width) = escape_byte(byte);
+            push(cells, &mut col, at_byte(offset), Show::Esc(buf, len), width, Class::Escape);
+            offset += 1;
         }
     }
     col
@@ -273,18 +279,18 @@ pub(crate) fn push_cells<'t>(
 
 /// The width `text` takes once drawn safely: what [`push_cells`] would make of it.
 pub(crate) fn safe_width(text: &str, unicode: bool) -> u32 {
-    let mut width = 0;
+    let mut width = 0u32;
     for cluster in blaze_unicode::graphemes(text) {
         if cluster.chars().any(needs_escape) || cluster.contains('\t') {
             for c in cluster.chars() {
-                width += match c {
+                width = width.saturating_add(match c {
                     '\t' => 1,
                     c if needs_escape(c) => escape(c, unicode).2,
-                    c => blaze_unicode::char_width(c).unwrap_or(1) as u32,
-                };
+                    c => frame_size(blaze_unicode::char_width(c).unwrap_or(1)),
+                });
             }
         } else {
-            width += blaze_unicode::str_width(cluster) as u32;
+            width = width.saturating_add(frame_size(blaze_unicode::str_width(cluster)));
         }
     }
     width
@@ -331,7 +337,8 @@ impl<'a> Buffer<'a> {
         fn release(#[blaze::consumes] (text, alloc): (String, Alloc<'_>)) {
             text.drop_with(alloc);
         }
-        Self { inner: LinearGuard::new((String::new(), alloc), release as for<'b> fn((String, Alloc<'b>))) }
+        let release: for<'b> fn((String, Alloc<'b>)) = release;
+        Self { inner: LinearGuard::new((String::new(), alloc), release) }
     }
 
     pub(crate) fn from_str_in(text: &str, alloc: Alloc<'a>) -> Self {
@@ -375,14 +382,6 @@ impl core::fmt::Debug for Buffer<'_> {
     }
 }
 
-impl core::ops::Deref for Buffer<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
 impl core::fmt::Display for Buffer<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.as_str())
@@ -401,10 +400,10 @@ impl<'a> Output<'a> for Buffer<'a> {
     }
 
     fn trim_space(&mut self) -> bool {
-        if !self.ends_with(' ') {
+        if !self.as_str().ends_with(' ') {
             return false;
         }
-        let end = self.len() - 1;
+        let end = self.as_str().len() - 1;
         self.inner.0.truncate(end);
         true
     }
@@ -417,6 +416,12 @@ pub(crate) struct Pen<'o, 'a> {
     pub(crate) caps: Caps,
     pub(crate) cols: u32,
     now: Style,
+}
+
+#[derive(Clone, Copy)]
+enum SpanWrite {
+    Safe,
+    Decorated,
 }
 
 impl<'o, 'a> Pen<'o, 'a> {
@@ -475,7 +480,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     pub(crate) fn put(&mut self, style: Style, text: &str, width: u32) {
         self.style(style);
         self.out.str(text);
-        self.cols += width;
+        self.cols = self.cols.saturating_add(width);
     }
 
     /// `text` from anywhere (a path, a label, a name): each control a stand-in.
@@ -484,20 +489,20 @@ impl<'o, 'a> Pen<'o, 'a> {
         for cluster in blaze_unicode::graphemes(text) {
             if !cluster.contains('\t') && !cluster.chars().any(needs_escape) {
                 self.out.str(cluster);
-                self.cols += blaze_unicode::str_width(cluster) as u32;
+                self.cols = self.cols.saturating_add(frame_size(blaze_unicode::str_width(cluster)));
                 continue;
             }
             for c in cluster.chars() {
                 if c == '\t' {
                     self.out.char(' ');
-                    self.cols += 1;
+                    self.cols = self.cols.saturating_add(1);
                 } else if needs_escape(c) {
                     let (buf, len, width) = escape(c, self.caps.unicode);
-                    self.out.str(core::str::from_utf8(&buf[..usize::from(len)]).unwrap_or("?"));
-                    self.cols += width;
+                    self.out.str(escape_text(&buf, len));
+                    self.cols = self.cols.saturating_add(width);
                 } else {
                     self.out.char(c);
-                    self.cols += blaze_unicode::char_width(c).unwrap_or(1) as u32;
+                    self.cols = self.cols.saturating_add(frame_size(blaze_unicode::char_width(c).unwrap_or(1)));
                 }
             }
         }
@@ -519,10 +524,14 @@ impl<'o, 'a> Pen<'o, 'a> {
     /// code span is drawn in `code` style; without colour, backticks are preserved verbatim.
     /// An unpaired trailing backtick is always drawn literally in `plain` style.
     pub(crate) fn inline_rich(&mut self, text: &str, plain: Style, code: Style) {
-        self.spans(text, plain, code, Self::safe);
+        self.spans(text, plain, code, SpanWrite::Safe);
     }
 
-    fn spans(&mut self, mut text: &str, plain: Style, code: Style, write: fn(&mut Self, Style, &str)) {
+    fn spans(&mut self, mut text: &str, plain: Style, code: Style, mode: SpanWrite) {
+        let write = |pen: &mut Self, style: Style, span: &str| match mode {
+            SpanWrite::Safe => pen.safe(style, span),
+            SpanWrite::Decorated => pen.decorated(style, span),
+        };
         while self.colour() {
             let Some((before, after)) = text.split_once('`') else { break };
             let Some((token, rest)) = after.split_once('`') else { break };
@@ -555,22 +564,22 @@ impl<'o, 'a> Pen<'o, 'a> {
         let mut rendered = Buffer::new(alloc);
         Pen::new(&mut rendered, self.caps).inline_rich(text, plain, code);
         let width = usize::from(self.caps.width.max(1));
-        let indent = (self.cols + padding) as usize;
+        let indent = index_of(self.cols.saturating_add(padding));
         let room = width.saturating_sub(indent);
-        let rest = word_room(&rendered, room, width);
+        let rest = word_room(rendered.as_str(), room, width);
         let mut first = true;
         let first_room = if self.cols == 0 { rest } else { room };
-        styled_rows(&rendered, first_room, rest, |line, cols| {
+        styled_rows(rendered.as_str(), first_room, rest, |line, cols| {
             if !first {
                 self.end();
             }
             if self.cols == 0 {
-                self.spaces(indent.min(width - cols) as u32);
+                self.spaces(frame_size(indent.min(width.saturating_sub(cols))));
             } else if !line.is_empty() {
                 self.spaces(padding);
             }
             first = false;
-            self.put(Style::PLAIN, line, cols as u32);
+            self.put(Style::PLAIN, line, frame_size(cols));
         });
     }
 
@@ -578,7 +587,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     /// controls. Reset after the field so its style cannot reach the border or the next field.
     pub(crate) fn field(&mut self, text: &str, style: Style, code: Option<Style>) {
         if let Some(code) = code {
-            self.spans(text, style, code, Self::decorated);
+            self.spans(text, style, code, SpanWrite::Decorated);
         } else {
             self.decorated(style, text);
         }
@@ -587,11 +596,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     fn decorated(&mut self, style: Style, text: &str) {
         for part in chunks(text) {
             if part.starts_with('\x1b') {
-                if self.colour()
-                    && part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m')).is_some_and(|params| {
-                        params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
-                    })
-                {
+                if self.colour() && is_sgr(part) {
                     self.style(style);
                     self.out.str(part);
                 }
@@ -615,8 +620,8 @@ impl<'o, 'a> Pen<'o, 'a> {
         if now.under != Under::None || now.inverse || now.strike {
             self.style(Style::PLAIN);
         }
-        self.out.repeat(' ', n as usize);
-        self.cols += n;
+        self.out.repeat(' ', index_of(n));
+        self.cols = self.cols.saturating_add(n);
     }
 
     /// The end of the line: styles reset, a line feed.
@@ -627,9 +632,24 @@ impl<'o, 'a> Pen<'o, 'a> {
     }
 }
 
+/// Percent-encode one OSC 8 component byte. Template punctuation and path
+/// punctuation have different meanings, but controls must never pass through.
+pub(crate) fn encoded(byte: u8, keep: &[u8], mut emit: impl FnMut(char)) {
+    if byte.is_ascii_alphanumeric() || keep.contains(&byte) {
+        emit(char::from(byte));
+    } else {
+        let [high, low] = blaze_hex::byte_upper(byte);
+        emit('%');
+        emit(char::from(high));
+        emit(char::from(low));
+    }
+}
+
+pub(crate) const PATH_PUNCTUATION: &[u8] = b"/-._~:";
+
 /// Split an already-rendered line into text and terminal controls. CSI ends at its final
 /// byte, OSC at the first BEL or ST. An unterminated sequence consumes the rest.
-fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
     core::iter::from_fn(move || {
         if text.is_empty() {
             return None;
@@ -638,10 +658,14 @@ fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
             params.find(|c: char| ('@'..='~').contains(&c)).map_or(text.len(), |at| at + 3)
         } else if let Some(osc) = text.strip_prefix("\x1b]") {
             osc.char_indices()
-                .find_map(|(at, c)| match c {
-                    '\x07' => Some(at + 3),
-                    '\x1b' if osc[at..].starts_with("\x1b\\") => Some(at + 4),
-                    _ => None,
+                .find_map(|(at, c)| {
+                    if c == '\x07' {
+                        Some(at + 3)
+                    } else if c == '\x1b' && osc.get(at..)?.starts_with("\x1b\\") {
+                        Some(at + 4)
+                    } else {
+                        None
+                    }
                 })
                 .unwrap_or(text.len())
         } else if text.starts_with('\x1b') {
@@ -649,9 +673,15 @@ fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
         } else {
             text.find('\x1b').unwrap_or(text.len())
         };
-        let (chunk, rest) = text.split_at(len);
-        text = rest;
+        let chunk = text.get(..len)?;
+        text = text.get(len..)?;
         Some(chunk)
+    })
+}
+
+pub(crate) fn is_sgr(part: &str) -> bool {
+    part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m')).is_some_and(|params| {
+        params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
     })
 }
 
@@ -684,22 +714,29 @@ fn measure(text: &str, width: impl FnOnce(&str) -> usize) -> usize using alloc: 
     result
 }
 
-/// Next row of plain text and the offset to resume at. Preserve spaces within a line
-/// (in particular config indentation), dropping only separators at soft breaks.
-fn row(text: &str, room: usize) -> (usize, usize) {
+#[derive(Clone, Copy)]
+enum Wrap {
+    Words,
+    Verbatim,
+}
+
+/// Next row of plain text and the offset to resume at. Only prose can drop
+/// separators at soft breaks.
+fn row(text: &str, room: usize, wrap: Wrap) -> (usize, usize) {
     let mut width = 0;
     let mut end = 0;
     let mut gap = None;
     let mut space = false;
     for cluster in blaze_unicode::graphemes(text) {
-        let blank = cluster.chars().all(char::is_whitespace);
+        let blank = matches!(wrap, Wrap::Words) && cluster.chars().all(char::is_whitespace);
         if blank && !space {
             gap = Some(end);
         }
         let next = width + blaze_unicode::str_width(cluster);
         if next > room && end > 0 {
-            let cut = gap.unwrap_or(end);
-            let resume = text.len() - text[cut..].trim_start().len();
+            let Some(cut) = gap else { return (end, end) };
+            let Some(tail) = text.get(cut..) else { return (text.len(), text.len()) };
+            let resume = text.len() - tail.trim_start().len();
             return (cut, resume);
         }
         space = blank;
@@ -716,6 +753,25 @@ pub(crate) fn styled_rows(
     text: &str,
     first: usize,
     rest: usize,
+    emit: impl FnMut(&str, usize),
+) using alloc: Alloc<'_> {
+    layout_rows(text, first, rest, Wrap::Words, emit);
+}
+
+/// Every space in an edit is data, including at the edges of a row.
+pub(crate) fn wrap_preserving_spaces(
+    text: &str,
+    room: usize,
+    emit: impl FnMut(&str, usize),
+) using alloc: Alloc<'_> {
+    layout_rows(text, room, room, Wrap::Verbatim, emit);
+}
+
+fn layout_rows(
+    text: &str,
+    first: usize,
+    rest: usize,
+    wrap: Wrap,
     mut emit: impl FnMut(&str, usize),
 ) using alloc: Alloc<'_> {
     let mut plain = String::new();
@@ -736,50 +792,63 @@ pub(crate) fn styled_rows(
     let mut room = first.max(1);
     // A long first prefix can leave less space than the hanging indent. Move the
     // entire first word down when it fits there instead of cutting it at the prefix.
-    if room < rest
-        && plain.split_whitespace().next().is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word)))
+    if (first == 0 && !plain.is_empty())
+        || (room < rest
+            && plain.split_whitespace().next().is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word))))
     {
         emit("", 0);
         room = rest;
     }
-    loop {
-        let (len, advance) = row(&plain[start..], room);
+    'rows: while let Some(tail) = plain.as_str().get(start..) {
+        let (len, advance) = row(tail, room, wrap);
+        let Some(cells) = tail.get(..len) else { break };
         let end = start + len;
         let last = start + advance == plain.len();
         line.clear();
         line.push_str(link);
         line.push_str(&active);
+        // Preserve every control on its original row. Cap only replay, otherwise
+        // an arbitrary SGR history or OSC payload multiplies by the row count.
+        const MAX_STYLE: usize = 256;
+        const MAX_LINK: usize = 4096;
+        let mut replay_style = true;
         let mut at = start;
-        while let Some(&(offset, seq)) = escapes.peek() {
-            if offset >= end && !last {
-                break;
-            }
-            let _ = escapes.next();
+        while let Some((offset, seq)) = escapes.next_if(|&(offset, _)| offset < end || last) {
             let pos = offset.clamp(start, end);
-            line.push_str(&plain[at..pos]);
+            let Some(part) = plain.as_str().get(at..pos) else { break 'rows };
+            line.push_str(part);
             line.push_str(seq);
             at = pos;
             if seq.starts_with("\x1b[") && seq.ends_with('m') {
                 let reset = matches!(seq, "\x1b[m" | "\x1b[0m");
                 if reset || seq.starts_with("\x1b[0;") {
                     active.clear();
+                    replay_style = true;
                 }
-                if !reset {
-                    active.push_str(seq);
+                if !reset && replay_style {
+                    if active.len() + seq.len() <= MAX_STYLE {
+                        active.push_str(seq);
+                    } else {
+                        active.clear();
+                        replay_style = false;
+                    }
                 }
             } else if let Some((_, uri)) = seq.strip_prefix("\x1b]8;").and_then(|payload| payload.split_once(';')) {
                 link = if matches!(uri, "\x07" | "\x1b\\") { "" } else { seq };
             }
         }
-        line.push_str(&plain[at..end]);
-        if !active.is_empty() {
+        let Some(part) = plain.as_str().get(at..end) else { break };
+        line.push_str(part);
+        if !active.is_empty() || !replay_style {
             line.push_str("\x1b[0m");
         }
         if !link.is_empty() {
             line.push_str("\x1b]8;;\x1b\\");
+            if link.len() > MAX_LINK {
+                link = "";
+            }
         }
         if len > 0 || last {
-            let cells = &plain[start..end];
             let cols = blaze_unicode::str_width(cells);
             if cols <= room {
                 emit(&line, cols);
@@ -809,4 +878,25 @@ pub(crate) fn styled_rows(
     active.free();
     controls.free();
     plain.free();
+}
+
+#[test]
+fn wrapping_bounds_control_replay_and_honours_a_full_prefix() {
+    let mut text = "\x1b[31m".repeat(100);
+    text.push_str("\x1b]8;;");
+    text.push_str(&"a".repeat(5000));
+    text.push_str("\x07xy");
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut row = 0usize;
+        styled_rows(&text, 0, 1, |line, cols| {
+            match row {
+                0 => assert_eq!((line, cols), ("", 0)),
+                1 => assert!(line.ends_with("x\x1b[0m\x1b]8;;\x1b\\")),
+                2 => assert_eq!((line, cols), ("y", 1)),
+                3.. => panic!("extra row"),
+            }
+            row += 1;
+        });
+        assert_eq!(row, 3);
+    }
 }

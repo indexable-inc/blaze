@@ -11,23 +11,23 @@
 //! [`rows_touched_by_one_edit`] is the cost claim: one edit to a 2,000-task answer asks for a
 //! twentieth of its rows or fewer.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::test_support::Require;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
-use std::sync::Mutex;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::key::{ABSENT, Key, Name};
 use blaze_id::ContentId;
 use blaze_own::cap;
-use blaze_own::{Alloc, LinearGuard, SharedAlloc, Vec};
+use blaze_own::{Alloc, SharedAlloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{Answer, CellId, EngineError, Gen, Phase, Plant, Planned, Row};
-use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column, search};
+use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
 use crate::overlay::{Fold, Work};
+use crate::pages::bep7::{sat_u64, sat_usize};
 use crate::sim::{Crates, Item, POISON, Pools, World, alloc, edit, first_world, oracle, request};
 
 /// One row as the sorted form keeps it: dense handles, reads in read order with what each saw,
@@ -71,8 +71,8 @@ pub(crate) struct SimLast {
     owed_cells: StdVec<(u32, u64)>,
     /// By task.
     findings: StdVec<u32>,
-    /// The distinct rows asked for.
-    touched_rows: Mutex<BTreeSet<u32>>,
+    /// One flag per dense task handle. Worker views share this oracle.
+    touched_rows: StdVec<AtomicBool>,
     touched_reads: AtomicU64,
     touched_readers: AtomicU64,
 }
@@ -121,8 +121,8 @@ impl SimLast {
         }
         let names: StdVec<Name> = names.into_iter().collect();
         let cells: StdVec<CellId> = cells.into_iter().collect();
-        let task = |name: &Name| names.binary_search(name).map(|at| at as u32).expect("every name is in the dictionary");
-        let cell = |id: &CellId| cells.binary_search(id).map(|at| at as u32).expect("every cell is in the dictionary");
+        let task = |name: &Name| names.binary_search(name).map(|at| u32::try_from(at).require("dictionary index fits u32")).require("every name is in the dictionary");
+        let cell = |id: &CellId| cells.binary_search(id).map(|at| u32::try_from(at).require("dictionary index fits u32")).require("every cell is in the dictionary");
         let rows = answer
             .rows
             .iter()
@@ -156,6 +156,7 @@ impl SimLast {
         let findings = answer.with_findings.iter().map(task).collect();
         SimLast {
             serial: answer.serial.0,
+            touched_rows: names.iter().map(|_| AtomicBool::new(false)).collect(),
             names,
             cells,
             rows,
@@ -165,7 +166,6 @@ impl SimLast {
             owed,
             owed_cells,
             findings,
-            touched_rows: Mutex::new(BTreeSet::new()),
             touched_reads: AtomicU64::new(0),
             touched_readers: AtomicU64::new(0),
         }
@@ -176,14 +176,14 @@ impl SimLast {
         let mut answer = Answer::new_in(alloc);
         answer.serial = Gen(self.serial);
         for (task, row) in self.rows.iter() {
-            let name = self.names[*task as usize];
+            let name = self.names[sat_usize(*task)];
             let mut reads = Vec::with_capacity_in(row.reads.len(), alloc);
             for (cell, seen) in row.reads.iter() {
-                reads.push((self.cells[*cell as usize], *seen));
+                reads.push((self.cells[sat_usize(*cell)], *seen));
             }
             let mut defines = Vec::with_capacity_in(row.defines.len(), alloc);
             for (cell, digest) in row.defines.iter() {
-                defines.push((self.cells[*cell as usize].cell, *digest));
+                defines.push((self.cells[sat_usize(*cell)].cell, *digest));
             }
             let mut by_cell = Vec::with_capacity_in(row.by_cell.len(), alloc);
             by_cell.extend(row.by_cell.iter().copied());
@@ -204,31 +204,31 @@ impl SimLast {
             answer.rows.insert(name, kept);
         }
         for (cell, digest, at) in self.digests.iter() {
-            answer.cells.insert(self.cells[*cell as usize], (*digest, Gen(*at)));
+            answer.cells.insert(self.cells[sat_usize(*cell)], (*digest, Gen(*at)));
         }
         let mut reader_pairs = Vec::with_capacity_in(self.readers.len(), alloc);
         for (cell, reader) in self.readers.iter() {
-            reader_pairs.push((self.cells[*cell as usize], self.names[*reader as usize]));
+            reader_pairs.push((self.cells[sat_usize(*cell)], self.names[sat_usize(*reader)]));
         }
         answer.readers = crate::engine::Readers::from_pairs(reader_pairs, alloc);
         for (file, one) in self.by_file.iter() {
-            answer.by_file.entry(self.names[*file as usize]).or_insert_with(|| Vec::new_in(alloc)).push(self.names[*one as usize]);
+            answer.by_file.entry(self.names[sat_usize(*file)]).or_insert_with(|| Vec::new_in(alloc)).push(self.names[sat_usize(*one)]);
         }
         for planned in self.owed.iter() {
             answer.owed_tasks.insert(planned.name, *planned);
         }
         for (cell, at) in self.owed_cells.iter() {
-            answer.owed_cells.insert(self.cells[*cell as usize], Gen(*at));
+            answer.owed_cells.insert(self.cells[sat_usize(*cell)], Gen(*at));
         }
         for task in self.findings.iter() {
-            answer.with_findings.insert(self.names[*task as usize]);
+            answer.with_findings.insert(self.names[sat_usize(*task)]);
         }
         answer
     }
 
     fn touch(&self, task: u32) {
-        if let Ok(mut rows) = self.touched_rows.lock() {
-            rows.insert(task);
+        if let Some(flag) = self.touched_rows.get(sat_usize(task)) {
+            flag.store(true, Ordering::Relaxed);
         }
     }
 
@@ -237,7 +237,7 @@ impl SimLast {
     }
 
     fn owed_of(&self, task: u32) -> Option<&Planned> {
-        let name = self.names.get(task as usize)?;
+        let name = self.names.get(sat_usize(task))?;
         self.owed.binary_search_by_key(name, |planned| planned.name).ok().map(|at| &self.owed[at])
     }
 
@@ -247,7 +247,7 @@ impl SimLast {
         match self.found_row(task) {
             Some(row) => {
                 let list = of(row);
-                self.touched_reads.fetch_add(list.len() as u64, Ordering::Relaxed);
+                self.touched_reads.fetch_add(sat_u64(list.len()), Ordering::Relaxed);
                 Some(list)
             }
             None => self.owed_of(task).map(|_| &[][..]),
@@ -298,19 +298,19 @@ impl LastAnswer for SimLast {
     }
 
     fn task(&self, name: &Name) -> Option<u32> {
-        self.names.binary_search(name).ok().map(|at| at as u32)
+        self.names.binary_search(name).ok().map(|at| u32::try_from(at).require("dictionary index fits u32"))
     }
 
     fn name(&self, task: u32) -> Option<Name> {
-        self.names.get(task as usize).copied()
+        self.names.get(sat_usize(task)).copied()
     }
 
     fn cell(&self, id: &CellId) -> Option<u32> {
-        self.cells.binary_search(id).ok().map(|at| at as u32)
+        self.cells.binary_search(id).ok().map(|at| u32::try_from(at).require("dictionary index fits u32"))
     }
 
     fn cell_id(&self, cell: u32) -> Option<CellId> {
-        self.cells.get(cell as usize).copied()
+        self.cells.get(sat_usize(cell)).copied()
     }
 
     fn row(&self, task: u32) -> Result<Option<LastRow>, LastError> {
@@ -350,8 +350,8 @@ impl LastAnswer for SimLast {
             source,
             flags: Flags(flags),
             findings: row.findings,
-            reads: row.reads.len() as u32,
-            defines: row.defines.len() as u32,
+            reads: u32::try_from(row.reads.len()).require("row count fits u32"),
+            defines: u32::try_from(row.defines.len()).require("row count fits u32"),
         }))
     }
 
@@ -385,7 +385,7 @@ impl LastAnswer for SimLast {
         let plan = self.owed_of(task).copied().unwrap_or(Planned {
             name, phase: row.phase, file: row.file, source: row.source,
         });
-        self.touched_reads.fetch_add(u64::try_from(row.reads.len()).expect("bounded read count"), Ordering::Relaxed);
+        self.touched_reads.fetch_add(u64::try_from(row.reads.len()).require("bounded read count"), Ordering::Relaxed);
         Ok(BatchReads::Seen(plan, row.reads.iter().copied()))
     }
 
@@ -393,8 +393,8 @@ impl LastAnswer for SimLast {
         self.touch(task);
         Ok(match self.found_row(task) {
             Some(row) => {
-                let (at, compared) = search(row.by_cell.len(), |i| row.reads[row.by_cell[i] as usize].0.cmp(&cell));
-                ReadOf { found: at.map_or(Found::NotRead, |i| Found::Saw(row.reads[row.by_cell[i] as usize].1)), compared }
+                let (at, compared) = search(row.by_cell.len(), |i| row.reads[sat_usize(row.by_cell[i])].0.cmp(&cell));
+                ReadOf { found: at.map_or(Found::NotRead, |i| Found::Saw(row.reads[sat_usize(row.by_cell[i])].1)), compared }
             }
             None => ReadOf { found: Found::NotRead, compared: 0 },
         })
@@ -423,49 +423,45 @@ impl LastAnswer for SimLast {
 
     fn readers(&self, cell: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
         let found = SimLast::range(&self.readers, cell);
-        self.touched_readers.fetch_add(found.len() as u64, Ordering::Relaxed);
-        let mut out = guarded_column(found.len(), alloc);
+        self.touched_readers.fetch_add(sat_u64(found.len()), Ordering::Relaxed);
+        let mut out = cap::Vec::with_capacity(found.len());
         for (_, reader) in found.iter() {
             out.push(*reader);
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn file_tasks(&self, file: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
         let found = SimLast::range(&self.by_file, file);
-        let mut out = guarded_column(found.len(), alloc);
+        let mut out = cap::Vec::with_capacity(found.len());
         for (_, one) in found.iter() {
             out.push(*one);
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn owed(&self) -> Result<cap::Vec<Planned>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(self.owed.len(), alloc);
-        for planned in self.owed.iter() {
-            out.push(*planned);
-        }
-        Ok(LinearGuard::dismiss(out))
+        Ok(cap::Vec::from_slice(&self.owed))
     }
 
     fn owed_cells(&self) -> Result<cap::Vec<(u32, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(self.owed_cells.len(), alloc);
+        let mut out = cap::Vec::with_capacity(self.owed_cells.len());
         for (cell, at) in self.owed_cells.iter() {
             out.push((*cell, Serial(*at)));
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn with_findings(&self) -> Result<cap::Vec<(u32, u32)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(self.findings.len(), alloc);
+        let mut out = cap::Vec::with_capacity(self.findings.len());
         for task in self.findings.iter() {
             out.push((*task, self.found_row(*task).map_or(0, |row| row.findings)));
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn touched(&self) -> Touched {
-        let rows = self.touched_rows.lock().map_or(0, |rows| rows.len() as u64);
+        let rows = sat_u64(self.touched_rows.iter().filter(|flag| flag.load(Ordering::Relaxed)).count());
         Touched { rows, reads: self.touched_reads.load(Ordering::Relaxed), readers: self.touched_readers.load(Ordering::Relaxed), bytes: 0 }
     }
 }
@@ -475,7 +471,7 @@ impl Fold<'static> for SimLast {
 
     fn fold(self, work: Work<'static>) -> Result<Answer<'static>, EngineError> {
         let mut answer = self.to_answer(work.alloc());
-        work.apply_to(&mut answer);
+        work.apply_to(&mut answer)?;
         Ok(answer)
     }
 }
@@ -508,7 +504,7 @@ fn twin(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut mem = Answer::new_in(alloc());
     let mut sim = Answer::new_in(alloc());
     let mut last_plans: BTreeMap<Name, StdVec<Planned>> = BTreeMap::new();
-    for serial in 0..2 + tape.below(9, "requests") as u32 {
+    for serial in 0..2 + u32::try_from(tape.below(9, "requests")).require("fewer than nine requests") {
         if serial > 0 {
             world = edit(tape, &world);
         }
@@ -572,10 +568,16 @@ impl crate::StoredPages for DagPage<'_> {
     }
 
     fn header(&self, name: Name) -> Result<Option<crate::pages::Header>, crate::pages::PagesError> {
-        Ok(match crate::pages::HeaderPages::slot(name) {
-            Some(slot) => self.headers.get(&slot).and_then(|headers| headers.get(name)),
-            None => self.content.as_ref().and_then(|page| crate::pages::Header::from_page(page, name)),
-        })
+        match crate::pages::HeaderPages::slot(name) {
+            Some(slot) => match self.headers.get(&slot) {
+                Some(headers) => headers.try_get(name),
+                None => Ok(None),
+            },
+            None => match self.content.as_ref() {
+                Some(page) => crate::pages::Header::try_from_page(page, name),
+                None => Ok(None),
+            },
+        }
     }
 
     fn finding(&self, _: Name) -> Option<u32> { None }
@@ -595,12 +597,89 @@ const SELECTORS: usize = 5;
 fn dag_cell(of: Name, selector: usize) -> CellId {
     // WHOLE is zero. Fine selectors share their first fifteen bytes.
     let mut bytes = [0; 16];
-    bytes[15] = selector as u8;
+    bytes[15] = selector.to_le_bytes()[0];
     CellId { of, cell: blaze_drive::cells::Cell(bytes) }
 }
 
 fn dag_body(i: usize) -> Name {
-    Name::new(blaze_drive::Kind::BodyCheck, ContentId([i as u8; 32]))
+    Name::new(blaze_drive::Kind::BodyCheck, ContentId([i.to_le_bytes()[0]; 32]))
+}
+
+#[test]
+fn overlay_refuses_duplicate_and_future_debt() {
+    let reader = dag_body(1);
+    let plan = Planned { name: reader, phase: Phase::new(crate::Stage::Bodies, 0), file: Name::file(b"lib.rs"), source: reader.subject };
+    for (duplicate_plan, duplicate_cell, moved) in [(true, false, 1), (false, true, 1), (false, false, 2)] {
+        let mut last = SimLast::of(&Answer::new_in(alloc()));
+        last.serial = 1;
+        last.owed.push(plan);
+        last.cells.push(dag_cell(reader, 0));
+        last.owed_cells.push((0, moved));
+        if duplicate_plan {
+            last.owed.push(Planned { source: ABSENT, ..plan });
+        }
+        if duplicate_cell {
+            last.owed_cells.push((0, 0));
+        }
+        assert!(matches!(
+            crate::Overlay::new_in(last, Gen(2), Plant::None, alloc()),
+            Err(EngineError::Last { error: LastError::Pages(crate::pages::PagesError::Total { .. }) })
+        ));
+    }
+}
+
+#[test]
+fn lazy_cells_reconcile_definitions_and_the_immutable_root_generation() {
+    use crate::pages::{Kept, Sealed, VerifiedPage, encode};
+    let a = alloc();
+    let name = dag_body(1);
+    let id = dag_cell(name, 1);
+    let sparse = dag_cell(name, 2);
+    let digest = ContentId([33; 32]);
+    let other = ContentId([44; 32]);
+    let moved = Gen(0x1234_5678_90ab_cdef);
+    let mut kept = Kept::new_in(a);
+    kept.answer.serial = moved;
+    kept.answer.by_file.insert(Name::file(b"lib.rs"), Vec::from_slice_in(&[name], a));
+    kept.answer.cells.insert(id, (digest, moved));
+    kept.answer.rows.insert(name, Row {
+        key: Key(name.subject), phase: Phase::new(crate::Stage::Bodies, 0), file: Name::file(b"lib.rs"),
+        source: name.subject, out: digest, serial: Gen(2), findings: 0, failed: false, inline: false,
+        defines: Vec::from_slice_in(&[(id.cell, digest), (sparse.cell, other)], a),
+        reads: Vec::new_in(a), by_cell: Vec::new_in(a),
+    });
+    let encoded = encode(&kept, None, a).require("sparse answer");
+    let key = *encoded.pages.first().require("content key");
+    let (_, bytes) = encoded.puts.iter().find(|(k, _)| *k == key).require("content page");
+    let content = VerifiedPage::open(Sealed::hashed(key, bytes).require("sealed"), 0, encoded.bits).require("content");
+    let stored = DagPage { content: Some(content), readers: None, headers: BTreeMap::new() };
+    let current = Answer::from_pages(&stored, moved, a);
+    assert_eq!(current.content(id), digest);
+    assert!(current.content_eq(sparse, &other));
+    assert_eq!(current.moved(sparse), Serial(moved.0));
+    assert_eq!(current.refusal(), None);
+
+    let old = Answer::from_pages(&stored, Gen(1), a);
+    assert!(old.read_of(name, id).is_err());
+    assert!(old.refusal().is_some());
+    let old = Answer::from_pages(&stored, Gen(2), a);
+    assert!(!old.content_eq(id, &digest));
+    assert_eq!(old.moved(id), Serial(u64::MAX));
+    assert!(old.refusal().is_some());
+
+    // CELLS stores a dictionary index immediately before the movement stamp.
+    // Point it at another valid digest and reseal the page.
+    let mut bad = StdVec::from(bytes.as_slice());
+    let at = bad.windows(8).position(|window| window == moved.0.to_le_bytes()).require("movement stamp");
+    let index = bad.get_mut(at - 4..at).require("digest index");
+    let old_index = u32::from_le_bytes((&*index).try_into().require("u32"));
+    index.copy_from_slice(&u32::from(old_index == 0).to_le_bytes());
+    let sealed = Sealed::hashed(blaze_drive::key::content_key(&bad), &bad).require("resealed");
+    let content = VerifiedPage::open(sealed, 0, encoded.bits).require("valid dictionary index");
+    let stored = DagPage { content: Some(content), readers: None, headers: BTreeMap::new() };
+    let wrong = Answer::from_pages(&stored, moved, a);
+    assert!(wrong.has_cell(&id).is_err());
+    assert!(wrong.refusal().is_some());
 }
 
 fn dag_outline_source(revision: u8, values: &[ContentId; SELECTORS]) -> ContentId {
@@ -613,7 +692,7 @@ fn dag_outline_source(revision: u8, values: &[ContentId; SELECTORS]) -> ContentI
 
 fn dag_body_source(revision: u8, selectors: &[usize]) -> ContentId {
     let mut source = StdVec::from([revision]);
-    source.extend(selectors.iter().map(|&s| s as u8));
+    source.extend(selectors.iter().map(|&s| s.to_le_bytes()[0]));
     ContentId::of("DAG body source", &source)
 }
 
@@ -674,12 +753,13 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
     plans.extend(readers.iter().enumerate().map(|(i, selectors)| Planned {
         source: dag_body_source(0, selectors), ..plan(dag_body(i), Stage::Bodies)
     }));
-    let mut values: [ContentId; SELECTORS] = core::array::from_fn(|i| ContentId([10 + i as u8; 32]));
+    let mut values: [ContentId; SELECTORS] = core::array::from_fn(|i| ContentId([10 + i.to_le_bytes()[0]; 32]));
     plans[0].source = dag_outline_source(0, &values);
     let cold = dag_request(Answer::new_in(alloc()), &[(outline, &plans)], outline, scope, &values, &readers)
         .map_err(|e| Broke::Harness(format!("cold DAG: {e}")))?;
     let mut memory = Kept::after(crate::SMap::new_in(alloc()), cold.answer, &cold.causes, crate::SMap::new_in(alloc()));
-    let mut encoded = encode(&memory, None, alloc());
+    let mut encoded = encode(&memory, None, alloc())
+        .map_err(|e| Broke::Harness(format!("cold DAG pages: {e}")))?;
     let mut page_bytes: BTreeMap<Key, StdVec<u8>> = encoded
         .puts
         .iter()
@@ -687,7 +767,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
         .collect();
     let (mut header_keys, writes) = HeaderPages::encode(&memory, None, |_| Ok(None), alloc())
         .map_err(|e| Broke::Harness(format!("cold DAG headers: {e}")))?;
-    let mut header_bytes: BTreeMap<_, _> = writes.into_iter().collect();
+    let mut header_bytes: BTreeMap<_, _> = writes.collect();
     let fine_only = 1 << (1 + tape.index(SELECTORS - 1, "one fine selector"));
     let random = tape.index(1 << SELECTORS, "changed selector mask");
     for (step, mask) in [0, fine_only, random, 1].into_iter().enumerate() {
@@ -698,7 +778,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
                 digest.0[31] ^= 1;
             }
         }
-        plans[0].source = dag_outline_source(1 + step as u8, &values);
+        plans[0].source = dag_outline_source(1 + step.to_le_bytes()[0], &values);
         // A prior edit can replace a body's read list while the names outputs stand.
         // Give that reader a changed source so its new memberships get published.
         if step == 0 {
@@ -731,7 +811,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
             format!("DAG mask {mask:#b}: scope output {:?} -> {:?}, entry {scope_entry:?}", old[0], values[0])
         })?;
         let (next, (next_headers, writes)) = {
-            let bytes = |key: Key| page_bytes.get(&key).expect("every live page and root is in store").as_slice();
+            let bytes = |key: Key| page_bytes.get(&key).require("every live page and root is in store").as_slice();
             // Each record hashed against its key (no store proves them here), then each page and
             // shard walked whole: the simulation reads in verify mode.
             fn sealed(key: Key, bytes: &[u8]) -> Result<Sealed<'_>, Broke> {
@@ -774,12 +854,13 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
                 page_bytes.get(&k).map(|b| Sealed::hashed(k, b))
             })
             .map_err(|e| Broke::Oracle(format!("publish DAG step {step}: {e}")))?;
-            let headers = HeaderPages::encode(&changed, Some(&header_keys), |slot| Ok(stored.headers.get(&slot)), alloc())
+            let (keys, writes) = HeaderPages::encode(&changed, Some(&header_keys), |slot| Ok(stored.headers.get(&slot)), alloc())
                 .map_err(|e| Broke::Oracle(format!("publish DAG headers at step {step}: {e}")))?;
-            (next, headers)
+            (next, (keys, writes.collect::<StdVec<_>>()))
         };
         memory = Kept::after(memory.causes, eager.answer, &eager.causes, memory.records);
-        let expected_root = encode(&memory, None, alloc()).root;
+        let expected_root = encode(&memory, None, alloc())
+            .map_err(|e| Broke::Oracle(format!("encode DAG step {step}: {e}")))?.root;
         oracle(next.root == expected_root, || {
             format!("after DAG step {step}, mask {mask:#b}: in-memory root {expected_root:?}, published {:?}", next.root)
         })?;
@@ -811,7 +892,6 @@ fn control_stale_readers_are_caught() {
 /// One crate of 134 files, seven items each (sig `id % 4`: no derive; body 1: no finding, no
 /// constant; no references): 2,011 tasks. One body edit enters its outline and its body, and asks
 /// the last answer for a twentieth of its rows or fewer.
-/// Expected: "rows touched T of 2011" with T below 100.
 #[test]
 fn rows_touched_by_one_edit() {
     let mut next = 0u32;
@@ -842,9 +922,8 @@ fn rows_touched_by_one_edit() {
         Err(error) => panic!("the edit failed: {error}"),
     };
     let touched = after.touched.rows;
-    println!("rows touched {touched} of {total} (entered {}, reads walked {}, readers {})", after.report.entered, after.touched.reads, after.touched.readers);
     assert_eq!(after.report.entered, 2, "one body edit enters its outline and its body: {:?}", &after.entered[..]);
-    assert!(touched * 20 < total as u64, "rows touched {touched} of {total}: one edit asked for a twentieth of the answer or more");
+    assert!(touched * 20 < sat_u64(total), "rows touched {touched} of {total}: one edit asked for a twentieth of the answer or more");
 }
 
 /// Growing from a tiny `bits = 1` base (like `tool-base`) to a large workspace must re-page
@@ -886,15 +965,15 @@ fn encode_changes_repages_when_growing_from_small_base() {
     let mut small_plans = StdVec::from([plan(outline, Stage::Outlines), plan(scope, Stage::Names)]);
     small_plans[0].source = dag_outline_source(0, &values);
     small_plans.push(Planned { source: dag_body_source(0, &small_readers[0]), ..plan(dag_body(0), Stage::Bodies) });
-    let base_res = dag_request(Answer::new_in(alloc()), &[(outline, &small_plans)], outline, scope, &values, &small_readers).expect("small base");
+    let base_res = dag_request(Answer::new_in(alloc()), &[(outline, &small_plans)], outline, scope, &values, &small_readers).require("small base");
     let base_kept = Kept::after(crate::SMap::new_in(alloc()), base_res.answer, &base_res.causes, crate::SMap::new_in(alloc()));
-    let base_encoded = encode(&base_kept, None, alloc());
+    let base_encoded = encode(&base_kept, None, alloc()).require("encode whole answer");
     assert_eq!(base_encoded.bits, 1, "small base fits on bits=1 (page 0 content, page 1 readers)");
     let mut base_bytes: crate::SMap<'_, Key, crate::SVec<'_, u8>> = crate::SMap::new_in(alloc());
     for (k, v) in base_encoded.puts.iter() {
         base_bytes.insert(*k, crate::SVec::from_slice_in(v, alloc()));
     }
-    let base_root = decode_root(Sealed::hashed(base_encoded.root, &base_bytes[&base_encoded.root]).expect("base root"), alloc()).expect("decode base root");
+    let base_root = decode_root(Sealed::hashed(base_encoded.root, &base_bytes[&base_encoded.root]).require("base root"), alloc()).require("decode base root");
     let base_content_key = base_root.pages[0];
     let base_readers_key = base_root.pages[1];
 
@@ -907,25 +986,24 @@ fn encode_changes_repages_when_growing_from_small_base() {
         big_readers.push(sels);
     }
     let big_files = [(outline, big_plans.as_slice())];
-    let eager = dag_request(base_kept.answer, &big_files, outline, scope, &values, &big_readers).expect("eager big");
+    let eager = dag_request(base_kept.answer, &big_files, outline, scope, &values, &big_readers).require("eager big");
     let repaged = {
         let content = (base_content_key != Key::default()).then(|| {
-            VerifiedPage::open(Sealed::hashed(base_content_key, &base_bytes[&base_content_key]).expect("content page"), 0, 1).expect("open content page")
+            VerifiedPage::open(Sealed::hashed(base_content_key, &base_bytes[&base_content_key]).require("content page"), 0, 1).require("open content page")
         });
         let readers = (base_readers_key != Key::default()).then(|| {
-            VerifiedPage::open(Sealed::hashed(base_readers_key, &base_bytes[&base_readers_key]).expect("readers page"), 1, 1).expect("open readers page")
+            VerifiedPage::open(Sealed::hashed(base_readers_key, &base_bytes[&base_readers_key]).require("readers page"), 1, 1).require("open readers page")
         });
         let stored = SmallBase { content, readers };
-        let paged = dag_request(Answer::from_pages(&stored, base_root.serial, alloc()), &big_files, outline, scope, &values, &big_readers).expect("paged big");
+        let paged = dag_request(Answer::from_pages(&stored, base_root.serial, alloc()), &big_files, outline, scope, &values, &big_readers).require("paged big");
         assert_eq!(&eager.entered[..], &paged.entered[..], "same tasks entered on paged vs in-memory base");
         let paged_kept = Kept::after(crate::SMap::new_in(alloc()), paged.answer, &paged.causes, crate::SMap::new_in(alloc()));
-        encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).expect("repage encode_changes")
+        encode_changes(&paged_kept, &base_root, alloc(), |k| base_bytes.get(&k).map(|b| Sealed::hashed(k, b))).require("repage encode_changes")
     };
     let mem_kept = Kept::after(base_kept.causes, eager.answer, &eager.causes, base_kept.records);
-    let expected = encode(&mem_kept, Some(&base_root), alloc());
+    let expected = encode(&mem_kept, Some(&base_root), alloc()).require("encode whole answer");
 
     assert!(repaged.bits > base_root.bits, "growing from tiny base must increase bits: {} -> {}", base_root.bits, repaged.bits);
     assert_eq!(repaged.bits, expected.bits, "repaged bits match full encode");
     assert_eq!(repaged.root, expected.root, "repaged root is byte-for-byte identical to full encode");
-    println!("repaged {} -> {} bits ({} bytes, {} pages), root matches full encode", base_root.bits, repaged.bits, repaged.bytes, repaged.pages.len());
 }

@@ -18,7 +18,8 @@ pub mod tmux;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 use crate::parser::Dcs;
 use tmux::{ControlParser, Notification};
@@ -40,6 +41,7 @@ pub struct DcsOpts {
     /// (`tmux_control_mode`, on where oniguruma is: the app); off, the hook is ignored.
     pub tmux_control_mode: bool,
     /// The most bytes one request may hold: an XTGETTCAP payload, a tmux line or block.
+    /// May lower, but never raise, [`DcsOpts::MAX_BYTES`].
     pub max_bytes: usize,
 }
 
@@ -108,8 +110,8 @@ impl<'h> Iterator for Keys<'h> {
         let rest = self.rest;
         match rest.iter().position(|&b| b == b';') {
             Some(i) => {
-                self.rest = &rest[i + 1..];
-                Some(&rest[..i])
+                self.rest = rest.get(i + 1..)?;
+                rest.get(..i)
             }
             None => {
                 self.rest = &[];
@@ -145,18 +147,27 @@ enum State {
 pub struct DcsHandler<'a> {
     opts: DcsOpts,
     state: State,
+    alloc: Alloc<'a>,
     /// The XTGETTCAP payload; kept after unhook while the command borrows it.
-    buf: Vec<u8, Alloc<'a>>,
+    buf: Vec<u8>,
     tmux: ControlParser<'a>,
     stats: DcsStats,
 }
 
+impl Drop for DcsHandler<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> DcsHandler<'a> {
     pub fn new_in(opts: DcsOpts, alloc: Alloc<'a>) -> DcsHandler<'a> {
+        let opts = DcsOpts { max_bytes: opts.max_bytes.min(DcsOpts::MAX_BYTES), ..opts };
         DcsHandler {
             opts,
             state: State::Inactive,
-            buf: Vec::new_in(alloc),
+            alloc,
+            buf: Vec::new(),
             tmux: ControlParser::new_in(opts.max_bytes, alloc),
             stats: DcsStats::default(),
         }
@@ -203,14 +214,14 @@ impl<'a> DcsHandler<'a> {
             State::XtGetTcap => {
                 if self.buf.len() >= self.opts.max_bytes {
                     self.refused(Refusal::OverCap { max_bytes: self.opts.max_bytes });
-                } else if self.buf.try_push(byte).is_err() {
+                } else if (with alloc = self.alloc { self.buf.try_push(byte) }).is_err() {
                     self.refused(Refusal::Alloc);
                 }
                 None
             }
             State::Decrqss { data, len } => {
-                if usize::from(*len) < data.len() {
-                    data[usize::from(*len)] = byte;
+                if let Some(slot) = data.get_mut(usize::from(*len)) {
+                    *slot = byte;
                     *len += 1;
                 } else {
                     // A third byte: no setting is that long; dropped, as ghostty's buffer
@@ -233,7 +244,7 @@ impl<'a> DcsHandler<'a> {
                 Some(DcsCommand::XtGetTcap(XtGetTcap { data: &self.buf }))
             }
             State::Decrqss { data, len } => {
-                Some(DcsCommand::Decrqss(match &data[..usize::from(len)] {
+                Some(DcsCommand::Decrqss(match data.get(..usize::from(len))? {
                     b"m" => Decrqss::Sgr,
                     b"r" => Decrqss::Decstbm,
                     b"s" => Decrqss::Decslrm,
@@ -247,8 +258,8 @@ impl<'a> DcsHandler<'a> {
     /// A request dropped: ignore the rest of it (dcs.zig:115).
     fn refused(&mut self, why: Refusal) {
         match why {
-            Refusal::OverCap { .. } => self.stats.over_cap += 1,
-            Refusal::Alloc => self.stats.alloc_refused += 1,
+            Refusal::OverCap { .. } => self.stats.over_cap = self.stats.over_cap.saturating_add(1),
+            Refusal::Alloc => self.stats.alloc_refused = self.stats.alloc_refused.saturating_add(1),
         }
         self.state = State::Ignore;
         self.buf.clear();

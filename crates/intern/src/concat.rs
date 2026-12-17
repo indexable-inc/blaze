@@ -8,30 +8,47 @@ const STACK: usize = 64;
 
 impl Symbol {
     /// [`Symbol::intern`] of `parts` joined, with no heap allocation when they come to at most
-    /// 64 bytes.
-    pub fn intern_concat(parts: &[&str]) -> Symbol {
-        let len = parts.iter().map(|it| it.len()).sum::<usize>();
-        let mut stack = [0u8; STACK];
-        let mut heap;
-        let buf: &mut [u8] = if len <= STACK {
-            &mut stack[..len]
-        } else {
-            // alloc: a name longer than 64 bytes, as the joined copies did
-            heap = vec![0u8; len];
-            &mut heap
-        };
-        let mut at = 0;
-        for part in parts {
-            buf[at..at + part.len()].copy_from_slice(part.as_bytes());
-            at += part.len();
+    /// 64 bytes. Returns `None` if the join exceeds the record limit or temporary
+    /// storage cannot be reserved.
+    pub fn intern_concat(parts: &[&str]) -> Option<Symbol> {
+        // Reject lengths the record cannot represent before allocating the joined text.
+        let len = parts
+            .iter()
+            .try_fold(0usize, |sum, part| sum.checked_add(part.len()))?;
+        if !crate::typed::fits_record(len) {
+            return None;
         }
-        Symbol::intern(core::str::from_utf8(buf).expect("`str`s joined are one"))
+        let mut stack = [0u8; STACK];
+        if let Some(buf) = stack.get_mut(..len) {
+            // The checked sum above equals the flattened byte count.
+            for (to, byte) in buf.iter_mut().zip(parts.iter().flat_map(|part| part.bytes())) {
+                *to = byte;
+            }
+            let Ok(text) = core::str::from_utf8(buf) else { return None };
+            return Some(Symbol::intern(text));
+        }
+        // alloc: a name longer than 64 bytes, as the joined copies did
+        let mut joined = String::new();
+        if joined.try_reserve_exact(len).is_err() {
+            return None;
+        }
+        for part in parts {
+            joined.push_str(part);
+        }
+        Some(Symbol::intern(&joined))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::Symbol;
+
+    #[test]
+    fn oversized_join_is_rejected_before_allocation() {
+        let part = "x".repeat(1 << 16);
+        let parts = vec![part.as_str(); 1 << 16];
+        assert_eq!(Symbol::intern_concat(&parts), None);
+    }
 
     /// The copies this replaced: the parts joined into a growable buffer, then interned.
     fn joined_reference(parts: &[&str]) -> Symbol {
@@ -60,8 +77,9 @@ mod tests {
             &[&long[..60], "::", "four"],
         ];
         for parts in cases {
-            assert_eq!(Symbol::intern_concat(parts), joined_reference(parts), "{parts:?}");
-            assert_eq!(Symbol::intern_concat(parts).as_str(), parts.concat());
+            let joined = Symbol::intern_concat(parts);
+            assert_eq!(joined, Some(joined_reference(parts)), "{parts:?}");
+            assert_eq!(joined.map(|symbol| symbol.as_str()), Some(parts.concat().as_str()));
         }
     }
 }

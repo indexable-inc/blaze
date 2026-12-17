@@ -100,7 +100,7 @@ mod tests {
     use blaze_own::TextHead;
     use blaze_zir::{ItemIdx, ItemKind, extract_impl_receiver_name};
 
-    use super::*;
+    use super::{ItemComptimeForError, ZirSlab, expand_source_item_comptime_fors};
     use crate::front2::inspect::{
         BLAZE_EDITION, InspectError, InspectOpts, RUST_2024, inspect_source,
     };
@@ -119,13 +119,13 @@ trait Copy {}
         let view = slab.view();
         let mut out = std::vec::Vec::new();
         for i in 0..view.item_kind.len() {
-            if view.item_kind[i] != ItemKind::Impl as u8 {
+            if view.item_kind[i] != ItemKind::Impl.byte() {
                 continue;
             }
-            if let Ok(idx_u32) = u32::try_from(i)
-                && let Some(receiver) = extract_impl_receiver_name(view, ItemIdx(idx_u32))
-            {
-                out.push((receiver, view.item_sig_hash[i]));
+            if let Ok(idx_u32) = u32::try_from(i) {
+                if let Some(receiver) = extract_impl_receiver_name(view, ItemIdx(idx_u32)) {
+                    out.push((receiver, view.item_sig_hash[i]));
+                }
             }
         }
         out
@@ -155,12 +155,11 @@ fn check_inline() {
 }
 "#;
 
-        let expanded = expand_source_item_comptime_fors(src, BLAZE_EDITION, alloc)
-            .expect("expand inline list");
+        let expanded = crate::must_ok(expand_source_item_comptime_fors(src, BLAZE_EDITION, alloc), "expand inline list");
         assert!(expanded.is_expanded());
         assert_eq!(expanded.expanded_block_count(), 1);
         assert_eq!(expanded.expanded_item_count(), 3);
-        let slab = expanded.slab().expect("expanded ZirSlab");
+        let slab = crate::must_some(expanded.slab(), "expanded ZirSlab");
         let impls = collect_impl_receivers(slab);
         assert_eq!(impls.len(), 3);
         assert_eq!(impls[0].0, "u8");
@@ -170,15 +169,17 @@ fn check_inline() {
         assert_ne!(impls[1].1, impls[2].1);
 
         // End-to-end through `front2::inspect::inspect_source`: trait solver proves all 3 expanded impls.
-        let out = inspect_source(
-            src,
-            BLAZE_EDITION,
-            Some("check_inline"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("front2 inspect_source must typecheck expanded inline impls");
+        let out = crate::must_ok(
+            inspect_source(
+                src,
+                BLAZE_EDITION,
+                Some("check_inline"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "front2 inspect_source must typecheck expanded inline impls",
+        );
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.items[0].name.as_str(), "check_inline");
     }
@@ -209,11 +210,13 @@ fn check_prims() {
 "#,
         );
 
-        let expanded = expand_source_item_comptime_fors(src.as_str(), BLAZE_EDITION, alloc)
-            .expect("expand PRIM_TYPES");
+        let expanded = crate::must_ok(
+            expand_source_item_comptime_fors(src.as_str(), BLAZE_EDITION, alloc),
+            "expand PRIM_TYPES",
+        );
         assert!(expanded.is_expanded());
         assert_eq!(expanded.expanded_item_count(), 17);
-        let slab = expanded.slab().expect("expanded PRIM_TYPES slab");
+        let slab = crate::must_some(expanded.slab(), "expanded PRIM_TYPES slab");
         let impls = collect_impl_receivers(slab);
         assert_eq!(impls.len(), 17);
         assert_eq!(impls[0].0, "()");
@@ -221,15 +224,17 @@ fn check_prims() {
         assert_eq!(impls[2].0, "char");
         assert_eq!(impls[16].0, "f64");
 
-        let out = inspect_source(
-            src.as_str(),
-            BLAZE_EDITION,
-            Some("check_prims"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("front2 inspect_source must typecheck all 17 PRIM_TYPES impls");
+        let out = crate::must_ok(
+            inspect_source(
+                src.as_str(),
+                BLAZE_EDITION,
+                Some("check_prims"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "front2 inspect_source must typecheck all 17 PRIM_TYPES impls",
+        );
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.items[0].name.as_str(), "check_prims");
 
@@ -244,9 +249,10 @@ comptime for T in NO_SUCH_TYPES {
 }
 fn main() {}
 "#;
-        let err = inspect_source(bad, BLAZE_EDITION, Some("main"), InspectOpts::default(), alloc, alloc)
-            .err()
-            .expect("unknown type list must fail");
+        let err = crate::must_err(
+            inspect_source(bad, BLAZE_EDITION, Some("main"), InspectOpts::default(), alloc, alloc),
+            "unknown type list must fail",
+        );
         assert!(
             matches!(
                 err,
@@ -258,8 +264,7 @@ fn main() {}
 
         // Plain Rust 2024 leaves source untouched (Unchanged).
         let plain = "fn f() -> u8 { 1 }";
-        let plain_res = expand_source_item_comptime_fors(plain, RUST_2024, alloc)
-            .expect("plain Rust succeeds");
+        let plain_res = crate::must_ok(expand_source_item_comptime_fors(plain, RUST_2024, alloc), "plain Rust succeeds");
         assert!(!plain_res.is_expanded());
         assert!(plain_res.expanded_text().is_none());
     }
@@ -307,25 +312,26 @@ fn verify_hygiene() -> u16 {
 }
 "#;
 
-        let expanded = expand_source_item_comptime_fors(src, BLAZE_EDITION, alloc)
-            .expect("expand hygienic file");
+        let expanded = crate::must_ok(expand_source_item_comptime_fors(src, BLAZE_EDITION, alloc), "expand hygienic file");
         assert_eq!(expanded.expanded_block_count(), 1);
-        let text = expanded.expanded_text().expect("expanded text");
+        let text = crate::must_some(expanded.expanded_text(), "expanded text");
         assert!(text.contains("impl ToOwned for u8"), "{text}");
         assert!(text.contains("impl ToOwned for u16"), "{text}");
         assert!(text.contains("Holder { T: h.T }"), "{text}");
         assert!(text.contains("built.T"), "{text}");
         assert!(!text.contains("u8oOwned"), "{text}");
 
-        let out = inspect_source(
-            src,
-            BLAZE_EDITION,
-            Some("verify_hygiene"),
-            InspectOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("hygienic expanded impls must typecheck cleanly in front2");
+        let out = crate::must_ok(
+            inspect_source(
+                src,
+                BLAZE_EDITION,
+                Some("verify_hygiene"),
+                InspectOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "hygienic expanded impls must typecheck cleanly in front2",
+        );
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.items[0].name.as_str(), "verify_hygiene");
     }

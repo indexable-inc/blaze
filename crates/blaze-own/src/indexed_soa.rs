@@ -6,7 +6,7 @@
 //! [`BrandedColMut<'a, 'id, T>`] bound in the same [`with_shared_len`] scope:
 //!
 //! - Lengths are verified **once** up front when binding sibling slices (`bind_slice` /
-//!   `bind_slice_mut` / [`with_soa_cols!`]).
+//!   `bind_slice_mut` / [`BindCol::bind_to`]).
 //! - Every subsequent element load or store (`col[i]`, `col.get(i)`, `col.get_mut(i)`) is **100%
 //!   bounds-check-free** and needs zero `usize::try_from` conversions.
 //! - Mixing an index from one scope with a column from another scope is rejected at compile time
@@ -15,29 +15,26 @@
 //! # Example
 //!
 //! ```
-//! use blaze_own::with_soa_cols;
+//! use blaze_own::{BindCol, LenMismatch, with_shared_len};
 //!
 //! let dom_tin = [1u32, 2, 3, 4];
 //! let dom_tout = [8u32, 7, 6, 5];
 //! let mut idom = [0u32; 4];
 //! let rpo_num = [0u32, 1, 2, 3];
 //!
-//! let sum = with_soa_cols!(
-//!     |len|
-//!     dom_tin = &dom_tin,
-//!     dom_tout = &dom_tout,
-//!     mut idom = &mut idom,
-//!     rpo_num = &rpo_num
-//!     => {
-//!         let mut acc = 0u32;
-//!         for i in len.iter() {
-//!             let v = dom_tin[i].wrapping_add(dom_tout[i]).wrapping_add(rpo_num[i]);
-//!             idom[i] = v;
-//!             acc = acc.wrapping_add(v);
-//!         }
-//!         acc
+//! let sum = with_shared_len(dom_tin.len(), |len| -> Result<_, LenMismatch> {
+//!     let tin = (&dom_tin).bind_to(len)?;
+//!     let tout = (&dom_tout).bind_to(len)?;
+//!     let mut dom = (&mut idom).bind_to(len)?;
+//!     let rpo = (&rpo_num).bind_to(len)?;
+//!     let mut acc = 0u32;
+//!     for i in len.iter() {
+//!         let v = tin[i].wrapping_add(tout[i]).wrapping_add(rpo[i]);
+//!         dom[i] = v;
+//!         acc = acc.wrapping_add(v);
 //!     }
-//! );
+//!     Ok(acc)
+//! });
 //! assert_eq!(sum, Ok(42));
 //! assert_eq!(idom, [9, 10, 11, 12]);
 //! ```
@@ -56,8 +53,8 @@ use core::{
 };
 
 use crate::{
-    FrameBitCol, FrameSoa, FrameVecIdx, LenIdx, Soa, UnmanagedBitCol, cap,
-    UnmanagedVecIdx, Vec,
+    LenIdx, Soa, Vec, cap,
+    bit_col::{bit_count_ones_in, bit_eq, tail_mask},
     blaze_int::Cast,
     soa::{ColumnAt, Columns, col_start_in, starts_in},
 };
@@ -374,10 +371,7 @@ impl<'id> BrandedLen<'id> {
     /// Iterates over every valid [`BrandedIdx<'id>`] in `0..self.len()`.
     #[inline(always)]
     pub const fn iter(&self) -> BrandedRange<'id> {
-        let end = match Cast::<usize, u32>::narrow(self.0) {
-            Ok(n) => n,
-            Err(_) => u32::MAX,
-        };
+        let end = Cast::<usize, u32>::narrow_or_stop(self.0);
         BrandedRange { cur: 0, end, _brand: PhantomData }
     }
 
@@ -395,11 +389,8 @@ impl<'id> BrandedLen<'id> {
     #[inline(always)]
     pub const fn check_usize(&self, raw: usize) -> Option<BrandedIdx<'id>> {
         if raw < self.0 {
-            // `raw < self.0 <= MAX_BRANDED_LEN == u32::MAX as usize`, so narrowing is exact.
-            match Cast::<usize, u32>::narrow(raw) {
-                Ok(idx) => Some(BrandedIdx(idx, PhantomData)),
-                Err(_) => None,
-            }
+            // `raw < self.0 <= MAX_BRANDED_LEN`, so narrowing is exact.
+            Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(raw), PhantomData))
         } else {
             None
         }
@@ -449,7 +440,7 @@ impl<'id> BrandedLen<'id> {
     /// Verifies `soa.len() == self.len()` **once** and returns an allocator-free [`BrandedSoa`]
     /// whose columns all project to [`BrandedCol`] with **zero** further length checks.
     ///
-    /// Works identically with [`cap::Soa`], [`FrameSoa`], and [`Soa`].
+    /// Works identically with [`cap::Soa`] and [`Soa`].
     #[inline]
     pub fn bind_soa<'a, S: SoaView>(
         &self,
@@ -467,7 +458,7 @@ impl<'id> BrandedLen<'id> {
     /// whose columns all project to [`BrandedCol`] / [`BrandedColMut`] with **zero** further
     /// length checks.
     ///
-    /// Works identically with [`cap::Soa`], [`FrameSoa`], and [`Soa`].
+    /// Works identically with [`cap::Soa`] and [`Soa`].
     #[inline]
     pub fn bind_soa_mut<'a, S: SoaViewMut>(
         &self,
@@ -483,8 +474,6 @@ impl<'id> BrandedLen<'id> {
 
     /// Verifies `col.len() == self.len()` **once** and returns a bounds-check-free
     /// [`BrandedBitCol<'a, 'id>`].
-    ///
-    /// Works identically with [`UnmanagedBitCol`] and [`FrameBitCol`].
     #[inline]
     pub fn bind_bit_col<'a, B: BitColView>(
         &self,
@@ -492,17 +481,17 @@ impl<'id> BrandedLen<'id> {
     ) -> Result<BrandedBitCol<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words();
-        if len == self.0 && words.len() >= self.0.div_ceil(64) {
-            Ok(BrandedBitCol { words, len: self.0, _brand: PhantomData })
-        } else {
-            Err(LenMismatch { expected: self.0, actual: len })
+        let needed = crate::raw::groups_for(self.0, 64);
+        let mismatch = LenMismatch { expected: self.0, actual: len };
+        if len != self.0 {
+            return Err(mismatch);
         }
+        let words = words.get(..needed).ok_or(mismatch)?;
+        Ok(BrandedBitCol { words, len: self.0, _brand: PhantomData })
     }
 
     /// Verifies `col.len() == self.len()` **once** and returns an allocator-free bounds-check-free
     /// mutable [`BrandedBitColMut<'a, 'id>`].
-    ///
-    /// Works identically with [`UnmanagedBitCol`] and [`FrameBitCol`].
     #[inline]
     pub fn bind_bit_col_mut<'a, B: BitColViewMut>(
         &self,
@@ -510,11 +499,13 @@ impl<'id> BrandedLen<'id> {
     ) -> Result<BrandedBitColMut<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words_mut();
-        if len == self.0 && words.len() >= self.0.div_ceil(64) {
-            Ok(BrandedBitColMut { words, len: self.0, _brand: PhantomData })
-        } else {
-            Err(LenMismatch { expected: self.0, actual: len })
+        let needed = crate::raw::groups_for(self.0, 64);
+        let mismatch = LenMismatch { expected: self.0, actual: len };
+        if len != self.0 {
+            return Err(mismatch);
         }
+        let words = words.get_mut(..needed).ok_or(mismatch)?;
+        Ok(BrandedBitColMut { words, len: self.0, _brand: PhantomData })
     }
 }
 
@@ -689,10 +680,11 @@ impl<'a, 'id, T> BrandedColMut<'a, 'id, T> {
         let ptr_a = unsafe { base.add(a.as_usize()) };
         // SAFETY: `b.as_usize() < self.0.len()` by invariant brand `'id`.
         let ptr_b = unsafe { base.add(b.as_usize()) };
-        // SAFETY: `a != b` so `ptr_a` and `ptr_b` point to distinct, initialized elements owned
-        // exclusively through `&mut self`.
+        // SAFETY: the exclusive slice owns both initialized elements. Different indices
+        // have disjoint byte ranges, including empty ranges for zero-sized elements.
         let ref_a = unsafe { &mut *ptr_a };
-        // SAFETY: distinct from `ptr_a` (`a != b`) and valid within `self.0`.
+        // SAFETY: index b is in bounds and borrows no bytes held by ref_a, even
+        // when both pointers have the same address for a zero-sized element.
         let ref_b = unsafe { &mut *ptr_b };
         Some((ref_a, ref_b))
     }
@@ -778,6 +770,9 @@ macro_rules! branded_tuple_columns {
             where
                 Self: 'a;
 
+            /// # Safety
+            /// Each input slice must have the fixed length associated with `'id`.
+            /// The wrappers preserve those slices without rechecking their lengths.
             #[inline(always)]
             unsafe fn wrap_slices<'a, 'id>(slices: Self::Slices<'a>) -> Self::Cols<'a, 'id>
             where
@@ -786,6 +781,9 @@ macro_rules! branded_tuple_columns {
                 ($(BrandedCol(slices.$i, PhantomData),)+)
             }
 
+            /// # Safety
+            /// Each input slice must have the fixed length associated with `'id`.
+            /// Each exclusive borrow moves into exactly one wrapper.
             #[inline(always)]
             unsafe fn wrap_slices_mut<'a, 'id>(slices: Self::SlicesMut<'a>) -> Self::ColsMut<'a, 'id>
             where
@@ -810,7 +808,7 @@ branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T
 branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10);
 branded_tuple_columns!(0 T0, 1 T1, 2 T2, 3 T3, 4 T4, 5 T5, 6 T6, 7 T7, 8 T8, 9 T9, 10 T10, 11 T11);
 
-/// Sealed view over any single-slab SoA container ([`cap::Soa`], [`FrameSoa`], [`Soa`]) so
+/// Sealed view over any single-slab SoA container ([`cap::Soa`] or [`Soa`]) so
 /// [`BrandedSoa`], [`BrandedSoaMut`], [`with_soa_branded`], and [`with_soa_branded_mut`] are
 /// completely allocator-free and work identically across every SoA tier.
 pub trait SoaView: sealed_branded::Sealed {
@@ -820,37 +818,38 @@ pub trait SoaView: sealed_branded::Sealed {
     fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize);
 }
 
-/// Mutable sealed view over any single-slab SoA container ([`cap::Soa`], [`FrameSoa`], [`Soa`]).
+/// Mutable sealed view over any single-slab SoA container ([`cap::Soa`] or [`Soa`]).
 pub trait SoaViewMut: SoaView {
     #[doc(hidden)]
-    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize);
+    #[inline(always)]
+    fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
+        self.soa_raw_parts()
+    }
 }
 
-macro_rules! impl_soa_view {
-    ([$($params:tt)*] $table:ty) => {
-        impl<$($params)*> sealed_branded::Sealed for $table {}
-        impl<$($params)*> SoaView for $table {
-            type Columns = C;
+impl<C: Columns, A: Allocator> sealed_branded::Sealed for Soa<C, A> {}
+impl<C: Columns, A: Allocator> SoaView for Soa<C, A> {
+    type Columns = C;
 
-            #[inline(always)]
-            fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-                self.raw_parts()
-            }
-        }
-        impl<$($params)*> SoaViewMut for $table {
-            #[inline(always)]
-            fn soa_raw_parts_mut(&mut self) -> (NonNull<u8>, usize, usize) {
-                self.raw_parts()
-            }
-        }
-    };
+    #[inline(always)]
+    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
 }
+impl<C: Columns, A: Allocator> SoaViewMut for Soa<C, A> {}
 
-impl_soa_view!([C: Columns, A: Allocator] Soa<C, A>);
-impl_soa_view!([C: Columns] cap::Soa<C>);
-impl_soa_view!([C: Columns] FrameSoa<'_, C>);
+impl<C: Columns> sealed_branded::Sealed for cap::Soa<C> {}
+impl<C: Columns> SoaView for cap::Soa<C> {
+    type Columns = C;
 
-/// Sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`]).
+    #[inline(always)]
+    fn soa_raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        self.raw_parts()
+    }
+}
+impl<C: Columns> SoaViewMut for cap::Soa<C> {}
+
+/// Sealed view over [`cap::BitCol`].
 pub trait BitColView: sealed_branded::Sealed {
     #[doc(hidden)]
     fn bit_col_len(&self) -> usize;
@@ -858,41 +857,34 @@ pub trait BitColView: sealed_branded::Sealed {
     fn bit_col_words(&self) -> &[u64];
 }
 
-/// Mutable sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`]).
+/// Mutable sealed view over [`cap::BitCol`].
 pub trait BitColViewMut: BitColView {
     #[doc(hidden)]
     fn bit_col_words_mut(&mut self) -> &mut [u64];
 }
 
-macro_rules! impl_bit_col_view {
-    ($col:ty) => {
-        impl sealed_branded::Sealed for $col {}
-        impl BitColView for $col {
-            #[inline(always)]
-            fn bit_col_len(&self) -> usize {
-                self.len()
-            }
-            #[inline(always)]
-            fn bit_col_words(&self) -> &[u64] {
-                self.words()
-            }
-        }
-        impl BitColViewMut for $col {
-            #[inline(always)]
-            fn bit_col_words_mut(&mut self) -> &mut [u64] {
-                self.words_mut()
-            }
-        }
-    };
-}
+impl sealed_branded::Sealed for cap::BitCol {}
+impl BitColView for cap::BitCol {
+    #[inline(always)]
+    fn bit_col_len(&self) -> usize {
+        self.len()
+    }
 
-impl_bit_col_view!(cap::BitCol);
-impl_bit_col_view!(UnmanagedBitCol<'_>);
-impl_bit_col_view!(FrameBitCol<'_>);
+    #[inline(always)]
+    fn bit_col_words(&self) -> &[u64] {
+        self.words()
+    }
+}
+impl BitColViewMut for cap::BitCol {
+    #[inline(always)]
+    fn bit_col_words_mut(&mut self) -> &mut [u64] {
+        self.words_mut()
+    }
+}
 
 /// Allocator-free borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
-/// Works identically over [`cap::Soa`], [`FrameSoa`], and [`Soa`]. Every column shares
+/// Works identically over [`cap::Soa`] and [`Soa`]. Every column shares
 /// `len('id)` by construction, so [`BrandedSoa::col`] and [`BrandedSoa::columns`] project columns
 /// to [`BrandedCol<'a, 'id, T>`] with **zero** runtime length checks.
 pub struct BrandedSoa<'a, 'id, C: Columns> {
@@ -955,7 +947,7 @@ impl<'a, 'id, C: Columns> BrandedSoa<'a, 'id, C> {
 
 /// Allocator-free mutably borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
-/// Works identically over [`cap::Soa`], [`FrameSoa`], and [`Soa`]. Every column shares
+/// Works identically over [`cap::Soa`] and [`Soa`]. Every column shares
 /// `len('id)` by construction, and length cannot change while borrowed through `BrandedSoaMut`,
 /// so [`BrandedSoaMut::col`], [`BrandedSoaMut::col_mut`], [`BrandedSoaMut::columns`], and
 /// [`BrandedSoaMut::columns_mut`] project to bounds-check-free [`BrandedCol`] / [`BrandedColMut`]
@@ -1090,12 +1082,16 @@ impl<'id> Iterator for BrandedOnesIter<'_, 'id> {
             let &word = self.words.get(self.next_word)?;
             self.current = word;
             self.next_word += 1;
+            // A raw word edit may set padding. Exclude it from both indices and size_hint.
+            if self.next_word == self.words.len() {
+                self.current &= tail_mask(self.len);
+            }
         }
         let tz = Cast::<u32, usize>::widen(self.current.trailing_zeros());
         self.current &= self.current - 1;
         let idx = ((self.next_word - 1) << 6) | tz;
         if idx < self.len {
-            Cast::<usize, u32>::narrow(idx).ok().map(|raw| BrandedIdx(raw, PhantomData))
+            Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(idx), PhantomData))
         } else {
             None
         }
@@ -1133,7 +1129,7 @@ impl Clone for BrandedBitCol<'_, '_> {
 impl PartialEq for BrandedBitCol<'_, '_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.words == other.words
+        self.len == other.len && bit_eq(self.words, other.words, self.len)
     }
 }
 
@@ -1173,7 +1169,7 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
         let i = idx.as_usize();
         let word_idx = i >> 6;
         // SAFETY: `'id` is invariant, so `idx` and `self` share fixed length `L == self.len`.
-        // `BrandedIdx<'id>` proves `i < L`, so `word_idx = i >> 6 < L.div_ceil(64) <= self.words.len()`
+        // `BrandedIdx<'id>` proves `i < L`, so `word_idx = i >> 6 < groups_for(L, 64) <= self.words.len()`
         // (verified once in `BrandedLen::bind_bit_col`).
         let word = unsafe { *self.words.get_unchecked(word_idx) };
         ((word >> (i & 63)) & 1) != 0
@@ -1182,11 +1178,7 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
     /// Counts set (`true`) bits at 64 rows per instruction via `u64::count_ones`.
     #[inline]
     pub fn count_ones(&self) -> usize {
-        let mut total = 0usize;
-        for &w in self.words {
-            total += Cast::<u32, usize>::widen(w.count_ones());
-        }
-        total
+        bit_count_ones_in(self.words, self.len)
     }
 
     /// Counts clear (`false`) bits at 64 rows per instruction.
@@ -1211,7 +1203,6 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
 /// Allocator-free mutable bit-packed boolean column whose length is statically proven equal to
 /// `len('id)`.
 ///
-/// Works identically over [`UnmanagedBitCol`] and [`FrameBitCol`].
 /// [`BrandedBitColMut::get`] and [`BrandedBitColMut::set`] perform **zero** runtime bounds checks.
 pub struct BrandedBitColMut<'a, 'id> {
     words: &'a mut [u64],
@@ -1222,7 +1213,7 @@ pub struct BrandedBitColMut<'a, 'id> {
 impl PartialEq for BrandedBitColMut<'_, '_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.words == other.words
+        self.as_ref_col() == other.as_ref_col()
     }
 }
 
@@ -1269,7 +1260,7 @@ impl<'a, 'id> BrandedBitColMut<'a, 'id> {
         let word_idx = i >> 6;
         // SAFETY: `'id` is invariant and `BrandedBitColMut` never changes length. `BrandedIdx<'id>`
         // proves `i < self.len`, and `bind_bit_col_mut` verified
-        // `self.words.len() >= self.len.div_ceil(64)`, so `word_idx < self.words.len()`.
+        // `self.words.len() >= groups_for(self.len, 64)`, so `word_idx < self.words.len()`.
         let word = unsafe { *self.words.get_unchecked(word_idx) };
         ((word >> (i & 63)) & 1) != 0
     }
@@ -1281,7 +1272,7 @@ impl<'a, 'id> BrandedBitColMut<'a, 'id> {
         let word_idx = i >> 6;
         let mask = 1u64 << (i & 63);
         // SAFETY: `'id` proves `i < self.len`, and `bind_bit_col_mut` verified
-        // `self.words.len() >= self.len.div_ceil(64)`, so `word_idx < self.words.len()`.
+        // `self.words.len() >= groups_for(self.len, 64)`, so `word_idx < self.words.len()`.
         let word = unsafe { self.words.get_unchecked_mut(word_idx) };
         if val {
             *word |= mask;
@@ -1341,7 +1332,7 @@ pub fn with_shared_len<R>(len: usize, f: impl for<'id> FnOnce(BrandedLen<'id>) -
     }
 }
 
-/// Enters a length-branded scope directly over any SoA table ([`cap::Soa`], [`FrameSoa`], or
+/// Enters a length-branded scope directly over any SoA table ([`cap::Soa`] or
 /// [`Soa`]), giving both [`BrandedLen<'id>`] and [`BrandedSoa<'_, 'id, S::Columns>`] with zero
 /// length-mismatch checks on any column projection.
 #[inline]
@@ -1357,8 +1348,8 @@ pub fn with_soa_branded<S: SoaView, R>(
     })
 }
 
-/// Enters a length-branded scope directly over any mutable SoA table ([`cap::Soa`],
-/// [`FrameSoa`], or [`Soa`]), giving both [`BrandedLen<'id>`] and
+/// Enters a length-branded scope directly over any mutable SoA table ([`cap::Soa`] or
+/// [`Soa`]), giving both [`BrandedLen<'id>`] and
 /// [`BrandedSoaMut<'_, 'id, S::Columns>`] with zero length-mismatch checks on any column
 /// projection or simultaneous [`BrandedSoaMut::columns_mut`] borrow.
 #[inline]
@@ -1375,9 +1366,8 @@ pub fn with_soa_branded_mut<S: SoaViewMut, R>(
     })
 }
 
-/// Uniform binding adapter used by [`with_soa_cols!`] to bind immutable slices, mutable slices,
-/// [`Vec`], [`cap::VecIdx`], arrays, [`cap::Soa`], [`Soa`], [`cap::BitCol`],
-/// [`UnmanagedBitCol`]/[`FrameBitCol`], and [`soa!`]-generated tables without recursive macro dispatch.
+/// Binds shared and mutable references to slices, arrays, vectors, SoA tables
+/// (including [`crate::soa!`]-generated tables) and [`cap::BitCol`] to a shared length.
 pub trait BindCol<'id>: Sized {
     /// The resulting branded column handle (`BrandedCol`, `BrandedColMut`, `BrandedSoa`,
     /// `BrandedSoaMut`, `BrandedBitCol`, or `BrandedBitColMut`).
@@ -1445,11 +1435,7 @@ impl_bind_col!(['a, 'id, T, I: LenIdx] cap::VecIdx<T, I> =>
     BrandedCol<'a, 'id, T>, bind_slice;
     BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
 );
-impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] FrameVecIdx<'f, T, I> =>
-    BrandedCol<'a, 'id, T>, bind_slice;
-    BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
-);
-impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] UnmanagedVecIdx<'f, T, I> =>
+impl_bind_col!(['a, 'f, 'id, T, I: LenIdx] cap::BrandedVecIdx<'f, T, I> =>
     BrandedCol<'a, 'id, T>, bind_slice;
     BrandedColMut<'a, 'id, T>, bind_slice_mut; as_slice, as_mut_slice
 );
@@ -1461,70 +1447,10 @@ impl_bind_col!(['a, 'id, C: Columns] cap::Soa<C> =>
     BrandedSoa<'a, 'id, C>, bind_soa;
     BrandedSoaMut<'a, 'id, C>, bind_soa_mut
 );
-impl_bind_col!(['a, 'frame, 'id, C: Columns] FrameSoa<'frame, C> =>
-    BrandedSoa<'a, 'id, C>, bind_soa;
-    BrandedSoaMut<'a, 'id, C>, bind_soa_mut
-);
 impl_bind_col!(['a, 'id] cap::BitCol =>
     BrandedBitCol<'a, 'id>, bind_bit_col;
     BrandedBitColMut<'a, 'id>, bind_bit_col_mut
 );
-impl_bind_col!(['a, 'alloc, 'id] UnmanagedBitCol<'alloc> =>
-    BrandedBitCol<'a, 'id>, bind_bit_col;
-    BrandedBitColMut<'a, 'id>, bind_bit_col_mut
-);
-impl_bind_col!(['a, 'frame, 'id] FrameBitCol<'frame> =>
-    BrandedBitCol<'a, 'id>, bind_bit_col;
-    BrandedBitColMut<'a, 'id>, bind_bit_col_mut
-);
-
-/// Binds multiple parallel columns (e.g. `dom_tin`, `dom_tout`, `idom`, `rpo_num`) under **one**
-/// shared-length brand so `for i in len.iter()` indexes every column with **zero** bounds checks
-/// and **zero** `usize::try_from` conversions.
-///
-/// Returns `Result<T, LenMismatch>`: if any column's length disagrees with the shared length, the
-/// body is not entered and the exact mismatch is returned.
-///
-/// Two forms are supported:
-/// - Explicit length: `with_soa_cols!(len = n; a = &xs, mut b = &mut ys => { ... })`
-/// - Inferred length (taken from the first column): `with_soa_cols!(|len| a = &xs, mut b = &mut ys => { ... })`
-#[macro_export]
-macro_rules! with_soa_cols {
-    (
-        $len:ident = $len_expr:expr;
-        $( $col:pat_param = $expr:expr ),+ $(,)?
-        => $body:expr
-    ) => {{
-        $crate::indexed_soa::with_shared_len(
-            $len_expr,
-            |$len| -> ::core::result::Result<_, $crate::indexed_soa::LenMismatch> {
-                $(
-                    let $col = $crate::indexed_soa::BindCol::bind_to($expr, $len)?;
-                )+
-                ::core::result::Result::Ok($body)
-            },
-        )
-    }};
-    (
-        |$len:ident|
-        $first_col:pat_param = $first_expr:expr
-        $(, $col:pat_param = $expr:expr )* $(,)?
-        => $body:expr
-    ) => {{
-        let __blaze_first_col = $first_expr;
-        let __blaze_shared_len = $crate::indexed_soa::BindCol::col_len(&__blaze_first_col);
-        $crate::indexed_soa::with_shared_len(
-            __blaze_shared_len,
-            |$len| -> ::core::result::Result<_, $crate::indexed_soa::LenMismatch> {
-                let $first_col = $crate::indexed_soa::BindCol::bind_to(__blaze_first_col, $len)?;
-                $(
-                    let $col = $crate::indexed_soa::BindCol::bind_to($expr, $len)?;
-                )*
-                ::core::result::Result::Ok($body)
-            },
-        )
-    }};
-}
 
 #[cfg(test)]
 mod tests {
@@ -1557,23 +1483,16 @@ mod tests {
             );
         });
 
-        // Macro form also rejects any mismatched sibling column before entering body.
-        let mut body_ran = false;
-        let mismatch = with_soa_cols!(
-            |len|
-            col_a = &a,
-            col_b = &b
-            => {
-                body_ran = true;
-                len.len()
-            }
-        );
+        let mismatch = with_shared_len((&a).col_len(), |len| -> Result<_, LenMismatch> {
+            let _first = (&a).bind_to(len)?;
+            let _second = (&b).bind_to(len)?;
+            Ok(len.len())
+        });
         assert_eq!(mismatch, Err(LenMismatch { expected: 4, actual: 3 }));
-        assert!(!body_ran);
     }
 
     #[test]
-    fn zero_panic_full_traversal_and_mutation_with_soa_cols_macro() {
+    fn full_traversal_and_mutation_with_bound_vectors() {
         let arena = Inline::<1024>::new();
         let mut dom_tin = Vec::with_capacity_in(6, &arena);
         let mut dom_tout = Vec::with_capacity_in(6, &arena);
@@ -1587,40 +1506,36 @@ mod tests {
             rpo_num.push(k + 1);
         }
 
-        // Explicit-length form with mixed immutable and mutable `blaze_own::Vec` columns.
-        let total = with_soa_cols!(
-            len = dom_tin.len();
-            tin = &dom_tin,
-            tout = &dom_tout,
-            mut dom = &mut idom,
-            rpo = &rpo_num
-            => {
-                let mut sum = 0u32;
-                for i in len.iter() {
-                    let v = tin[i] + tout[i] + rpo[i];
-                    dom[i] = v;
-                    sum += v;
-                }
-                // Reverse traversal and direct `check` / `first` / `last` access.
-                let mut rev_count = 0usize;
-                for i in len.iter().rev() {
-                    let _ = dom[i];
-                    rev_count += 1;
-                }
-                assert_eq!(rev_count, 6);
-                assert_eq!(len.check(6), None);
-                assert_eq!(len.check_usize(6), None);
-                if let (Some(first), Some(last)) = (len.first(), len.last()) {
-                    assert_eq!(first.raw(), 0);
-                    assert_eq!(last.raw(), 5);
-                    if let Some((a_mut, b_mut)) = dom.get_disjoint_mut(first, last) {
-                        core::mem::swap(a_mut, b_mut);
-                    }
-                    assert!(dom.get_disjoint_mut(first, first).is_none());
-                }
-                sum
+        let total = with_shared_len(dom_tin.len(), |len| -> Result<_, LenMismatch> {
+            let tin = (&dom_tin).bind_to(len)?;
+            let tout = (&dom_tout).bind_to(len)?;
+            let mut dom = (&mut idom).bind_to(len)?;
+            let rpo = (&rpo_num).bind_to(len)?;
+            let mut sum = 0u32;
+            for i in len.iter() {
+                let v = tin[i] + tout[i] + rpo[i];
+                dom[i] = v;
+                sum += v;
             }
-        );
+            // Reverse traversal and direct `check` / `first` / `last` access.
+            let mut rev_count = 0usize;
+            for i in len.iter().rev() {
+                let _ = dom[i];
+                rev_count += 1;
+            }
+            assert_eq!(rev_count, 6);
+            assert_eq!(len.check(6), None);
+            assert_eq!(len.check_usize(6), None);
+            if let (Some(first), Some(last)) = (len.first(), len.last()) {
+                assert_eq!(first.raw(), 0);
+                assert_eq!(last.raw(), 5);
+                if let Some((a_mut, b_mut)) = dom.get_disjoint_mut(first, last) {
+                    core::mem::swap(a_mut, b_mut);
+                }
+                assert!(dom.get_disjoint_mut(first, first).is_none());
+            }
+            Ok(sum)
+        });
 
         // Before swap: [101, 113, 125, 137, 149, 161]; sum = 786.
         // After swapping index 0 and index 5: [161, 113, 125, 137, 149, 101].
@@ -1683,6 +1598,9 @@ mod tests {
             let too_big = MAX_BRANDED_LEN + 1;
             let res = try_with_shared_len(too_big, |len| len.len());
             assert_eq!(res, Err(LenOverflow { len: too_big, max: MAX_BRANDED_LEN }));
+
+            let oversized = &[(); MAX_BRANDED_LEN + 1][..];
+            assert_eq!(try_with_shared_len(oversized.col_len(), |len| len.len()), res);
         }
         let ok = try_with_shared_len(3, |len| len.len());
         assert_eq!(ok, Ok(3));
@@ -1751,20 +1669,15 @@ mod tests {
         assert_eq!(soa.column::<1>(), &[20, 30, 40, 50, 60]);
         assert_eq!(soa.column::<2>(), &[101, 102, 103, 104, 105]);
 
-        // `with_soa_cols!` binds `&mut Soa` directly and `columns()` projects immutable tuples.
-        let check = with_soa_cols!(
-            |len|
-            mut s = &mut soa
-            => {
-                let (c0, c1, c2) = s.columns();
-                let mut sum = 0u64;
-                for i in len.iter() {
-                    sum += u64::from(c0[i]) + c1[i] + u64::from(c2[i]);
-                }
-                sum
+        let check = with_soa_branded_mut(&mut soa, |len, s| {
+            let (c0, c1, c2) = s.columns();
+            let mut sum = 0u64;
+            for i in len.iter() {
+                sum += u64::from(c0[i]) + c1[i] + u64::from(c2[i]);
             }
-        );
-        assert_eq!(check, Ok(30 + 200 + 515));
+            sum
+        });
+        assert_eq!(check, 30 + 200 + 515);
     }
 
     #[test]
@@ -1773,66 +1686,65 @@ mod tests {
             let inline = Inline::<2048>::new();
             let erased = crate::Erased::new(&inline);
             let arena = crate::Arena::of_frame(&erased);
-            let mut flags = FrameBitCol::from_elem_in(&arena, false, n);
+            let mut flags = with alloc = arena.alloc() { cap::BitCol::from_elem(false, n) };
             let mut vals = Vec::from_elem_in(0u32, n, &inline);
 
-            let set_count = with_soa_cols!(
-                |len|
-                mut bits = &mut flags,
-                mut vs = &mut vals
-                => {
-                    for i in len.iter() {
-                        let is_even = (i.raw() & 1) == 0;
-                        bits.set(i, is_even);
-                        if bits.get(i) {
-                            vs[i] = i.raw() + 1;
-                        }
+            let set_count = with_shared_len(n, |len| -> Result<_, LenMismatch> {
+                let mut bits = (&mut flags).bind_to(len)?;
+                let mut vs = (&mut vals).bind_to(len)?;
+                for i in len.iter() {
+                    let is_even = (i.raw() & 1) == 0;
+                    bits.set(i, is_even);
+                    if bits.get(i) {
+                        vs[i] = i.raw() + 1;
                     }
-                    let ro = bits.as_ref_col();
-                    assert_eq!(ro.count_ones(), n.div_ceil(2));
-                    assert_eq!(ro.count_zeros(), n / 2);
-
-                    let mut visited = 0usize;
-                    for i in bits.iter_ones() {
-                        assert_eq!(i.raw() & 1, 0);
-                        assert_eq!(vs[i], i.raw() + 1);
-                        visited += 1;
-                    }
-                    visited
                 }
-            );
-            assert_eq!(set_count, Ok(n.div_ceil(2)));
+                let ro = bits.as_ref_col();
+                assert_eq!(ro.count_ones(), n - n / 2);
+                assert_eq!(ro.count_zeros(), n / 2);
 
-            // Immutable `&FrameBitCol` binding via `with_soa_cols!`.
-            let read_back = with_soa_cols!(
-                |len|
-                bits = &flags,
-                vs = &vals
-                => {
-                    let mut sum = 0u64;
-                    for i in bits.iter_ones() {
-                        assert!(bits.get(i));
-                        sum += u64::from(vs[i]);
-                    }
-                    for i in len.iter() {
-                        assert_eq!(bits.get(i), (i.raw() & 1) == 0);
-                    }
-                    sum
+                let mut visited = 0usize;
+                for i in bits.iter_ones() {
+                    assert_eq!(i.raw() & 1, 0);
+                    assert_eq!(vs[i], i.raw() + 1);
+                    visited += 1;
                 }
-            );
+                Ok(visited)
+            });
+            assert_eq!(set_count, Ok(n - n / 2));
+
+            let read_back = with_shared_len(n, |len| -> Result<_, LenMismatch> {
+                let bits = (&flags).bind_to(len)?;
+                let vs = (&vals).bind_to(len)?;
+                let mut sum = 0u64;
+                for i in bits.iter_ones() {
+                    assert!(bits.get(i));
+                    sum += u64::from(vs[i]);
+                }
+                for i in len.iter() {
+                    assert_eq!(bits.get(i), (i.raw() & 1) == 0);
+                }
+                Ok(sum)
+            });
             let expected_sum: u64 = (0..n).filter(|i| i % 2 == 0).map(|i| (i as u64) + 1).sum();
             assert_eq!(read_back, Ok(expected_sum));
+            crate::DropWith::drop_with(flags, arena);
         }
 
-        // Length mismatch rejects `&FrameBitCol` and `&mut FrameBitCol`.
+        // Length mismatch rejects `&cap::BitCol` and `&mut cap::BitCol`.
         let inline = Inline::<256>::new();
         let erased = crate::Erased::new(&inline);
         let arena = crate::Arena::of_frame(&erased);
-        let mut short_bits = FrameBitCol::from_elem_in(&arena, true, 3);
+        let mut short_bits = with alloc = arena.alloc() { cap::BitCol::from_elem(true, 3) };
         let vals = [1u32, 2, 3, 4];
-        let mismatch_ro = with_soa_cols!(|len| _v = &vals, _b = &short_bits => len.len());
+        let mismatch_ro = with_shared_len(vals.len(), |len| {
+            (&short_bits).bind_to(len).map(|bits| bits.len())
+        });
         assert_eq!(mismatch_ro, Err(LenMismatch { expected: 4, actual: 3 }));
-        let mismatch_rw = with_soa_cols!(|len| _v = &vals, mut _b = &mut short_bits => len.len());
+        let mismatch_rw = with_shared_len(vals.len(), |len| {
+            (&mut short_bits).bind_to(len).map(|bits| bits.len())
+        });
         assert_eq!(mismatch_rw, Err(LenMismatch { expected: 4, actual: 3 }));
+        crate::DropWith::drop_with(short_bits, arena);
     }
 }

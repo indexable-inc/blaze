@@ -22,7 +22,10 @@
 
 use blaze_surface::ItemFlags;
 use blaze_surface::tool_attrs::TOOLS;
-use parser::SyntaxKind::{self, *};
+use parser::SyntaxKind::{
+    self, BANG, COLON, COLON2, COMMA, CRATE_KW, EXTERN_KW, FN_KW, IDENT, L_BRACK, L_CURLY, L_PAREN,
+    MUT_KW, POUND, R_BRACK, R_CURLY, R_PAREN, SELF_KW, STATIC_KW, STRING, SUPER_KW, UNSAFE_KW,
+};
 
 /// The attributes that make code foreign.
 #[inline]
@@ -173,6 +176,10 @@ enum After {
 enum Head {
     /// A name may come next.
     Expect,
+    /// The lexer may deliver a leading `::` as two separate colons.
+    FirstColon,
+    /// Only the compiler-owned namespace can be inert after a leading `::`.
+    Absolute,
     /// `unsafe`: its `(` holds the name.
     Unsafe,
     /// A name, decided by the token after it: `::` makes it a path, `(` after `cfg_attr`
@@ -196,44 +203,71 @@ impl InAttr {
     fn token(&mut self, kind: SyntaxKind, text: &str) -> ItemFlags {
         let mut flags = ItemFlags::NONE;
         let mut opens_cfg_attr = false;
+        if self.head == Head::FirstColon && kind == COLON {
+            self.head = Head::Absolute;
+            return flags;
+        }
+        if matches!(self.head, Head::FirstColon | Head::Absolute) {
+            if self.head == Head::Absolute && kind == IDENT
+                && text.strip_prefix("r#").unwrap_or(text) == blaze_surface::tool_attrs::BLAZE
+            {
+                self.head = name(text);
+                return flags;
+            }
+            flags |= ItemFlags::MACRO_CALL;
+            self.head = Head::Done;
+        }
         if let Head::Name { flags: named, tool, cfg_attr } = self.head {
             self.head = Head::Done;
-            match kind {
-                // A path: a tool's attribute is inert, any other a macro's.
-                COLON if !tool => flags |= ItemFlags::MACRO_CALL,
-                COLON => {}
-                L_PAREN if cfg_attr => opens_cfg_attr = true,
-                _ => flags |= named,
+            if matches!(kind, COLON | COLON2) {
+                if !tool {
+                    flags |= ItemFlags::MACRO_CALL;
+                }
+            } else if kind == L_PAREN && cfg_attr {
+                opens_cfg_attr = true;
+            } else {
+                flags |= named;
             }
         }
-        match kind {
-            L_PAREN | L_BRACK | L_CURLY => {
-                self.depth += 1;
-                if opens_cfg_attr {
-                    match 1u64.checked_shl(self.depth) {
-                        Some(bit) => self.heads |= bit,
-                        // A `cfg_attr` inside 64 brackets: its arguments are read as a macro's,
-                        // the safe side, and no name in them is looked for.
-                        None => flags |= ItemFlags::MACRO_CALL,
-                    }
-                }
-                if self.head == Head::Unsafe && kind == L_PAREN {
-                    self.head = Head::Expect;
+        if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+            self.depth = self.depth.saturating_add(1);
+            if opens_cfg_attr {
+                match 1u64.checked_shl(self.depth) {
+                    Some(bit) => self.heads |= bit,
+                    // A `cfg_attr` inside 64 brackets: its arguments are read as a macro's,
+                    // the safe side, and no name in them is looked for.
+                    None => flags |= ItemFlags::MACRO_CALL,
                 }
             }
-            R_PAREN | R_BRACK | R_CURLY => {
-                if let Some(bit) = 1u64.checked_shl(self.depth) {
-                    self.heads &= !bit;
-                }
-                self.depth -= 1;
-            }
-            COMMA if 1u64.checked_shl(self.depth).is_some_and(|bit| self.heads & bit != 0) => {
+            if self.head == Head::Unsafe && kind == L_PAREN {
                 self.head = Head::Expect;
             }
-            IDENT if self.head == Head::Expect => self.head = name(text),
-            UNSAFE_KW if self.head == Head::Expect => self.head = Head::Unsafe,
-            _ if matches!(self.head, Head::Expect | Head::Unsafe) => self.head = Head::Done,
-            _ => {}
+        } else if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+            if let Some(bit) = 1u64.checked_shl(self.depth) {
+                self.heads &= !bit;
+            }
+            self.depth = self.depth.saturating_sub(1);
+        } else if kind == COMMA
+            && 1u64.checked_shl(self.depth).is_some_and(|bit| self.heads & bit != 0)
+        {
+            self.head = Head::Expect;
+        } else if self.head == Head::Expect {
+            self.head = if kind == IDENT {
+                name(text)
+            } else if kind == UNSAFE_KW {
+                Head::Unsafe
+            } else if kind == COLON {
+                Head::FirstColon
+            } else if kind == COLON2 {
+                Head::Absolute
+            } else {
+                if matches!(kind, CRATE_KW | SELF_KW | SUPER_KW) {
+                    flags |= ItemFlags::MACRO_CALL;
+                }
+                Head::Done
+            };
+        } else if self.head == Head::Unsafe {
+            self.head = Head::Done;
         }
         flags
     }
@@ -282,10 +316,7 @@ impl Scan {
         {
             return ItemFlags::NONE;
         }
-        let text = match kind {
-            IDENT | STRING => text(),
-            _ => "",
-        };
+        let text = if matches!(kind, IDENT | STRING) { text() } else { "" };
         self.read(kind, text)
     }
 
@@ -297,53 +328,64 @@ impl Scan {
                 self.attr = None;
             }
         }
-        let next = match (self.after, kind) {
-            (After::Bang { asm }, L_PAREN | L_BRACK | L_CURLY) => {
-                flags |= if asm { ItemFlags::ASM } else { ItemFlags::MACRO_CALL };
+        let next = match self.after {
+            After::Bang { asm } => {
+                if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+                    flags |= if asm { ItemFlags::ASM } else { ItemFlags::MACRO_CALL };
+                }
                 None
             }
-            (After::Name { asm }, BANG) => Some(After::Bang { asm }),
-            (After::Extern { .. }, STRING) => {
-                Some(After::Extern { rust: Some(text == "\"Rust\"") })
+            After::Name { asm } => (kind == BANG).then_some(After::Bang { asm }),
+            After::Extern { rust } => {
+                if kind == STRING {
+                    Some(After::Extern { rust: Some(text == "\"Rust\"") })
+                } else if kind == FN_KW {
+                    Some(After::ExternFn { foreign: rust != Some(true) })
+                } else {
+                    if kind == L_CURLY {
+                        flags |= ItemFlags::FOREIGN;
+                    }
+                    None
+                }
             }
-            (After::Extern { .. }, L_CURLY) => {
-                flags |= ItemFlags::FOREIGN;
+            After::ExternFn { foreign } => {
+                if foreign && kind == IDENT {
+                    flags |= ItemFlags::FOREIGN;
+                }
                 None
             }
-            (After::Extern { rust }, FN_KW) => {
-                Some(After::ExternFn { foreign: rust != Some(true) })
-            }
-            (After::ExternFn { foreign: true }, IDENT) => {
-                flags |= ItemFlags::FOREIGN;
+            After::Static => {
+                if kind == MUT_KW && self.attr.is_none() {
+                    flags |= ItemFlags::UNSAFE;
+                }
                 None
             }
-            (After::Static, MUT_KW) if self.attr.is_none() => {
-                flags |= ItemFlags::UNSAFE;
-                None
+            After::Pound => {
+                if kind == L_BRACK && self.attr.is_none() {
+                    self.attr = Some(InAttr { depth: 1, heads: 0, head: Head::Expect });
+                }
+                (kind == BANG).then_some(After::Pound)
             }
-            (After::Pound, BANG) => Some(After::Pound),
-            // A `#[` inside an attribute's tokens is no attribute of the entry's.
-            (After::Pound, L_BRACK) if self.attr.is_none() => {
-                self.attr = Some(InAttr { depth: 1, heads: 0, head: Head::Expect });
-                None
-            }
-            _ => None,
+            After::Nothing => None,
         };
-        self.after = next.unwrap_or(match kind {
-            IDENT => After::Name {
+        self.after = next.unwrap_or(if kind == IDENT {
+            After::Name {
                 // Each name of [`is_asm`] starts with one of these bytes: most identifiers are
                 // told apart by their first.
                 asm: matches!(text.as_bytes().first(), Some(b'a' | b'g' | b'n' | b'r'))
                     && is_asm(text.strip_prefix("r#").unwrap_or(text)),
-            },
-            UNSAFE_KW => {
-                flags |= ItemFlags::UNSAFE;
-                After::Nothing
             }
-            EXTERN_KW => After::Extern { rust: None },
-            STATIC_KW if self.attr.is_none() => After::Static,
-            POUND => After::Pound,
-            _ => After::Nothing,
+        } else if kind == UNSAFE_KW {
+            flags |= ItemFlags::UNSAFE;
+            After::Nothing
+        } else if kind == EXTERN_KW {
+            After::Extern { rust: None }
+        } else if kind == STATIC_KW && self.attr.is_none() {
+            After::Static
+        } else if kind == POUND {
+            After::Pound
+        } else {
+            After::Nothing
         });
         flags
     }

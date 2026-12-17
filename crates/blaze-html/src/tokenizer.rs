@@ -2,7 +2,7 @@
 //! DOCTYPE handling, and raw-text element scanning (`<script>`, `<style>`, `<textarea>`, `<title>`).
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// One raw attribute slice parsed from a start tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,10 +56,28 @@ impl<'src> Tokenizer<'src> {
 
     /// Advance and return the next token, allocating attribute lists in `alloc`.
     pub fn next_token(&mut self, max_attrs: usize) -> Option<Token<'src>> using alloc: Alloc<'_> {
+        match self.next_with(max_attrs, |attrs, attr| {
+            attrs.push(attr);
+            Ok::<(), core::convert::Infallible>(())
+        }) {
+            Ok(token) => token,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn try_next_token(&mut self, max_attrs: usize) -> Result<Option<Token<'src>>, AllocFailure> using alloc: Alloc<'_> {
+        self.next_with(max_attrs, |attrs, attr| attrs.try_push(attr).map_err(|e| e.why))
+    }
+
+    fn next_with<E>(
+        &mut self,
+        max_attrs: usize,
+        push: impl FnMut(&mut Vec<RawAttr<'src>>, RawAttr<'src>) -> Result<(), E>,
+    ) -> Result<Option<Token<'src>>, E> using alloc: Alloc<'_> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
         if self.pos >= len {
-            return None;
+            return Ok(None);
         }
 
         // Inside `<script>`, `<style>`, `<textarea>`, `<title>`: scan verbatim until matching `</tag>`.
@@ -69,13 +87,13 @@ impl<'src> Tokenizer<'src> {
                 self.raw_text_end = None;
                 if found > start {
                     self.pos = found;
-                    return self.src.get(start..found).map(Token::Text);
+                    return Ok(self.src.get(start..found).map(Token::Text));
                 }
                 // Fall through immediately to parse the closing `</tag>`.
             } else {
                 self.raw_text_end = None;
                 self.pos = len;
-                return self.src.get(start..len).map(Token::Text);
+                return Ok(self.src.get(start..len).map(Token::Text));
             }
         }
 
@@ -84,17 +102,17 @@ impl<'src> Tokenizer<'src> {
             while self.pos < len && bytes.get(self.pos).copied() != Some(b'<') {
                 self.pos = self.pos.saturating_add(1);
             }
-            return self.src.get(start..self.pos).map(Token::Text);
+            return Ok(self.src.get(start..self.pos).map(Token::Text));
         }
 
         // Starts with `<`.
         let next_b = bytes.get(self.pos.saturating_add(1)).copied();
-        match next_b {
+        Ok(match next_b {
             Some(b'!') => Some(self.scan_bang()),
             Some(b'?') => Some(self.scan_processing_instruction()),
             Some(b'/') => Some(self.scan_end_tag()),
-            Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs)),
-            _ => {
+            Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs, push)?),
+            Some(_) | None => {
                 // Lone `<` (e.g. `a < b` in prose): emit `<` plus text until the next `<`.
                 let start = self.pos;
                 self.pos = self.pos.saturating_add(1);
@@ -103,7 +121,7 @@ impl<'src> Tokenizer<'src> {
                 }
                 self.src.get(start..self.pos).map(Token::Text)
             }
-        }
+        })
     }
 
     fn scan_bang(&mut self) -> Token<'src> {
@@ -136,7 +154,7 @@ impl<'src> Tokenizer<'src> {
         self.pos = if end < self.src.len() { end.saturating_add(1) } else { end };
         let inner = self.src.get(start..end).unwrap_or("").trim();
         if inner.len() >= 7
-            && inner.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("doctype"))
+            && inner.get(..7).map_or(false, |p| p.eq_ignore_ascii_case("doctype"))
         {
             Token::Doctype(inner)
         } else {
@@ -158,7 +176,7 @@ impl<'src> Tokenizer<'src> {
         self.pos = self.pos.saturating_add(2); // skip `</`
         self.skip_ws();
         let name_start = self.pos;
-        while self.pos < len && bytes.get(self.pos).copied().is_some_and(is_tag_name_byte) {
+        while self.pos < len && bytes.get(self.pos).copied().map_or(false, is_tag_name_byte) {
             self.pos = self.pos.saturating_add(1);
         }
         let name = self.src.get(name_start..self.pos).unwrap_or("");
@@ -171,16 +189,20 @@ impl<'src> Tokenizer<'src> {
         Token::EndTag { name }
     }
 
-    fn scan_start_tag(&mut self, max_attrs: usize) -> Token<'src> using alloc: Alloc<'_> {
+    fn scan_start_tag<E>(
+        &mut self,
+        max_attrs: usize,
+        mut push: impl FnMut(&mut Vec<RawAttr<'src>>, RawAttr<'src>) -> Result<(), E>,
+    ) -> Result<Token<'src>, E> using alloc: Alloc<'_> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
         self.pos = self.pos.saturating_add(1); // skip `<`
         let name_start = self.pos;
-        while self.pos < len && bytes.get(self.pos).copied().is_some_and(is_tag_name_byte) {
+        while self.pos < len && bytes.get(self.pos).copied().map_or(false, is_tag_name_byte) {
             self.pos = self.pos.saturating_add(1);
         }
         let name = self.src.get(name_start..self.pos).unwrap_or("");
-        let mut attrs = Vec::new();
+        let mut attrs = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         let mut self_closing = false;
 
         loop {
@@ -205,7 +227,7 @@ impl<'src> Tokenizer<'src> {
             // Attribute name.
             let a_start = self.pos;
             while self.pos < len
-                && bytes.get(self.pos).copied().is_some_and(is_attr_name_byte)
+                && bytes.get(self.pos).copied().map_or(false, is_attr_name_byte)
             {
                 self.pos = self.pos.saturating_add(1);
             }
@@ -233,10 +255,10 @@ impl<'src> Tokenizer<'src> {
                         }
                         val
                     }
-                    _ => {
+                    Some(_) | None => {
                         let v_start = self.pos;
                         while self.pos < len
-                            && bytes.get(self.pos).copied().is_some_and(|c| {
+                            && bytes.get(self.pos).copied().map_or(false, |c| {
                                 !c.is_ascii_whitespace() && c != b'>'
                             })
                         {
@@ -250,28 +272,28 @@ impl<'src> Tokenizer<'src> {
             };
 
             if attrs.len() < max_attrs {
-                attrs.push(RawAttr { name: attr_name, value: attr_val });
+                push(&mut attrs, RawAttr { name: attr_name, value: attr_val })?;
             }
         }
 
         if !self_closing {
-            if name.eq_ignore_ascii_case("script") {
-                self.raw_text_end = Some("script");
-            } else if name.eq_ignore_ascii_case("style") {
-                self.raw_text_end = Some("style");
-            } else if name.eq_ignore_ascii_case("textarea") {
-                self.raw_text_end = Some("textarea");
-            } else if name.eq_ignore_ascii_case("title") {
-                self.raw_text_end = Some("title");
-            }
+            self.enter_text_mode(name);
         }
 
-        Token::StartTag { name, attrs, self_closing }
+        Ok(Token::StartTag { name, attrs: LinearGuard::dismiss(attrs), self_closing })
+    }
+
+    // The HTML tree builder also calls this when it ignores a self-closing flag.
+    // Standalone XML/SVG consumers still see an empty element for `<style/>`.
+    pub(crate) fn enter_text_mode(&mut self, name: &str) {
+        self.raw_text_end = ["script", "style", "textarea", "title"]
+            .into_iter()
+            .find(|tag| name.eq_ignore_ascii_case(tag));
     }
 
     fn skip_ws(&mut self) {
         let bytes = self.src.as_bytes();
-        while bytes.get(self.pos).copied().is_some_and(|b| b.is_ascii_whitespace()) {
+        while bytes.get(self.pos).copied().map_or(false, |b| b.is_ascii_whitespace()) {
             self.pos = self.pos.saturating_add(1);
         }
     }
@@ -296,12 +318,11 @@ fn find_closing_raw_tag(src: &str, from: usize, tag: &str) -> Option<usize> {
         {
             let name_start = i.saturating_add(2);
             let name_end = name_start.saturating_add(tlen);
-            if let Some(slice) = src.get(name_start..name_end)
-                && slice.eq_ignore_ascii_case(tag)
+            if src.get(name_start..name_end).map_or(false, |slice| slice.eq_ignore_ascii_case(tag))
                 && bytes
                     .get(name_end)
                     .copied()
-                    .is_some_and(|b| b == b'>' || b.is_ascii_whitespace() || b == b'/')
+                    .map_or(false, |b| b == b'>' || b.is_ascii_whitespace() || b == b'/')
             {
                 return Some(i);
             }

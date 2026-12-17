@@ -40,7 +40,7 @@ fn tool_rpc_releases_partial_and_complete_frames() {
     args.push(astr("-c"));
     args.push(astr("/package/main.c"));
     let mut frame = GuardedVec::new_in(heap());
-    GuestRpcMsg::SpawnTool(SpawnToolRpc {
+    let mut msg = GuestRpcMsg::SpawnTool(SpawnToolRpc {
         call_id: RpcCallId(1),
         step_key: cid(2),
         program: astr("/tools/bin/cc"),
@@ -48,23 +48,37 @@ fn tool_rpc_releases_partial_and_complete_frames() {
         args,
         cwd: astr("/package"),
         stdin: GuardedVec::from_slice_in(b"input", heap()),
-    })
-    .encode(&mut frame);
+    });
+    msg.encode(&mut frame).expect("encode guest RPC");
 
     let counting = blaze_own::testing::Counting::new(heap());
     let erased = blaze_own::Erased::new(&counting);
     with alloc = erased.handle() {
         // The argument list and cwd are live when the last input byte is missing.
-        assert!(GuestRpcMsg::decode(&frame[..frame.len() - 1]).is_err());
+        assert!(GuestRpcMsg::decode(&frame.as_slice()[..frame.len() - 1]).is_err());
         assert!(counting.allocations() > 0);
         counting.assert_empty();
-        let decoded = GuestRpcMsg::decode(&frame).expect("complete tool request");
+        let decoded = GuestRpcMsg::decode(frame.as_slice()).expect("complete tool request");
         assert!(counting.live() > 0);
         drop(decoded);
         counting.assert_empty();
         // Trailing bytes reject a fully constructed message.
         frame.push(0);
-        assert!(matches!(GuestRpcMsg::decode(&frame), Err(crate::Malformed::Trailing(1))));
+        assert!(matches!(GuestRpcMsg::decode(frame.as_slice()), Err(crate::Malformed::Trailing(1))));
+        counting.assert_empty();
+
+        // Empty strings fit the byte budget even when the argument count is excessive.
+        if let GuestRpcMsg::SpawnTool(req) = &mut msg {
+            while req.args.len() <= crate::linux_sentry::MAX_EXEC_ARGS {
+                req.args.push(astr(""));
+            }
+        }
+        frame.clear();
+        msg.encode(&mut frame).expect("encode guest RPC");
+        assert!(matches!(
+            GuestRpcMsg::decode(frame.as_slice()),
+            Err(crate::Malformed::NotCanonical { field: "args" })
+        ));
         counting.assert_empty();
     }
 }
@@ -176,7 +190,7 @@ fn run_guest_workload(
     }));
 
     // 6. Capture ReadLog & output digests from the trap sequence before RPC resets.
-    let read_log_digest = with alloc = alloc { sentry.read_log().digest() };
+    let read_log_digest = with alloc = alloc { sentry.read_log().digest().expect("read log digest") };
     let output_digest = sentry.output_digest(alloc);
 
     // 7. Persistent pooled worker RPCs (`MacroExpandRpc` + `SpawnToolRpc`) over `RpcRing`.
@@ -193,7 +207,7 @@ fn run_guest_workload(
         cfg_digest: cid(0xCC01),
     });
     let mut encoded_req = GuardedVec::new_in(alloc);
-    macro_req.encode(&mut encoded_req);
+    macro_req.encode(&mut encoded_req).expect("encode guest RPC");
     ring.try_push_frame(encoded_req.as_slice()).expect("push macro rpc");
     let popped_len = ring
         .try_pop_frame(&mut scratch)
@@ -202,7 +216,7 @@ fn run_guest_workload(
     let decoded_req = with alloc = alloc { GuestRpcMsg::decode(&scratch[..popped_len]) }.expect("decode macro rpc");
     let macro_reply = sentry.handle_rpc(&decoded_req);
     let mut macro_reply_bytes = GuardedVec::new_in(alloc);
-    macro_reply.encode(&mut macro_reply_bytes);
+    macro_reply.encode(&mut macro_reply_bytes).expect("encode guest RPC");
 
     let mut tool_args = GuardedVec::new_in(alloc);
     tool_args.push(astr("-c"));
@@ -217,7 +231,7 @@ fn run_guest_workload(
         stdin: GuardedVec::from_slice_in(tool_stdin, alloc),
     });
     encoded_req.clear();
-    tool_req.encode(&mut encoded_req);
+    tool_req.encode(&mut encoded_req).expect("encode guest RPC");
     ring.try_push_frame(encoded_req.as_slice()).expect("push tool rpc");
     let popped_len = ring
         .try_pop_frame(&mut scratch)
@@ -226,7 +240,7 @@ fn run_guest_workload(
     let decoded_req = with alloc = alloc { GuestRpcMsg::decode(&scratch[..popped_len]) }.expect("decode tool rpc");
     let tool_reply = sentry.handle_rpc(&decoded_req);
     let mut tool_reply_bytes = GuardedVec::new_in(alloc);
-    tool_reply.encode(&mut tool_reply_bytes);
+    tool_reply.encode(&mut tool_reply_bytes).expect("encode guest RPC");
 
     WorkloadTranscript {
         trap_replies: replies,
@@ -301,8 +315,8 @@ fn sentry_256_seed_host_variation_determinism_dst() {
                 host_origin_path: "/srv/linux-epyc-128/ci/checkout-77",
             });
         }
-        tape.shuffle(&mut mounts_a, "host_a_mount_order");
-        tape.shuffle(&mut mounts_b, "host_b_mount_order");
+        tape.shuffle(mounts_a.as_mut_slice(), "host_a_mount_order");
+        tape.shuffle(mounts_b.as_mut_slice(), "host_b_mount_order");
 
         let raw_names: [(&str, VirtualNodeKind); 4] = [
             ("zeta.rs", VirtualNodeKind::File),
@@ -326,9 +340,9 @@ fn sentry_256_seed_host_variation_determinism_dst() {
                 host_mtime_ns: tape.int::<u64>("raw_b_mtime"),
             });
         }
-        tape.shuffle(&mut raw_a, "raw_a_order");
-        tape.shuffle(&mut raw_b, "raw_b_order");
-        if raw_a[0].name != raw_b[0].name {
+        tape.shuffle(raw_a.as_mut_slice(), "raw_a_order");
+        tape.shuffle(raw_b.as_mut_slice(), "raw_b_order");
+        if raw_a.get(0).expect("first entry").name != raw_b.get(0).expect("first entry").name {
             tape.reached("dir-order-differed-across-hosts");
         }
 
@@ -359,15 +373,15 @@ fn sentry_256_seed_host_variation_determinism_dst() {
         // Verify key invariants on the replies themselves:
         // - First clock trap is SOURCE_DATE_EPOCH = 0, second is +VIRTUAL_NS_PER_STEP.
         assert_eq!(
-            tx_a.trap_replies[0],
+            tx_a.trap_replies.as_slice()[0],
             TrapReply::Time { sec: SOURCE_DATE_EPOCH_SECS, nsec: 0 }
         );
         assert_eq!(
-            tx_a.trap_replies[1],
+            tx_a.trap_replies.as_slice()[1],
             TrapReply::Time { sec: SOURCE_DATE_EPOCH_SECS, nsec: VIRTUAL_NS_PER_STEP }
         );
         assert_eq!(
-            tx_a.trap_replies[2],
+            tx_a.trap_replies.as_slice()[2],
             TrapReply::Counter {
                 cntvct: 2 * VIRTUAL_COUNTER_TICKS_PER_STEP,
                 cntfrq: VIRTUAL_COUNTER_FREQ_HZ,
@@ -376,19 +390,17 @@ fn sentry_256_seed_host_variation_determinism_dst() {
 
         // - Verify ReadDirRaw returned lexicographically sorted entries with synthetic inodes
         //   `1..=4` and `mtime_ns == 0`.
-        let raw_reply = &tx_a.trap_replies[tx_a.raw_readdir_idx];
-        match raw_reply {
-            TrapReply::DirEntries(entries) => {
-                assert_eq!(entries.len(), 4);
-                let expected_names = ["alpha.rs", "beta.rs", "mod_dir", "zeta.rs"];
-                for (idx, (entry, expected)) in entries.iter().zip(expected_names.iter()).enumerate() {
-                    assert_eq!(entry.name.as_str(), *expected);
-                    let expected_ino = u64::try_from(idx).unwrap() + 1;
-                    assert_eq!(entry.inode, VirtualInode(expected_ino));
-                    assert_eq!(entry.mtime_ns, GUEST_FIXED_MTIME_NS);
-                }
-            }
-            other => panic!("expected DirEntries for ReadDirRaw, got {other:?}"),
+        let raw_reply = &tx_a.trap_replies.as_slice()[tx_a.raw_readdir_idx];
+        let TrapReply::DirEntries(entries) = raw_reply else {
+            panic!("expected DirEntries for ReadDirRaw, got {raw_reply:?}");
+        };
+        assert_eq!(entries.len(), 4);
+        let expected_names = ["alpha.rs", "beta.rs", "mod_dir", "zeta.rs"];
+        for (idx, (entry, expected)) in entries.iter().zip(expected_names.iter()).enumerate() {
+            assert_eq!(entry.name.as_str(), *expected);
+            let expected_ino = u64::try_from(idx).unwrap() + 1;
+            assert_eq!(entry.inode, VirtualInode(expected_ino));
+            assert_eq!(entry.mtime_ns, GUEST_FIXED_MTIME_NS);
         }
     });
 }
@@ -576,6 +588,17 @@ fn hypervisor_memory_policy_enforces_sptm_and_kvm_invariants() {
     };
 
     let mac_proof = macos.verify_region(ok_req).expect("anonymous private RW backing is allowed");
+    let backend = HypervisorBackendKind::LinuxKvm;
+    let tiny = crate::Machine { page: 1, ..MACHINE_V1 };
+    assert_eq!(
+        HypervisorMemoryPolicy::new(backend, tiny).verify_region(ok_req),
+        Err(MemoryPolicyError::InvalidPageSize { page_size: 1 }),
+    );
+    let partial = crate::Machine { memory: MACHINE_V1.memory - 1, ..MACHINE_V1 };
+    assert_eq!(
+        HypervisorMemoryPolicy::new(backend, partial).verify_region(ok_req),
+        Err(MemoryPolicyError::InvalidMachine),
+    );
     assert_eq!(mac_proof.backing(), GuestRamBacking::AnonymousPrivate);
     assert_eq!(mac_proof.backend(), HypervisorBackendKind::MacOsHypervisorFramework);
     assert_eq!(
@@ -659,6 +682,16 @@ fn hypervisor_memory_policy_enforces_sptm_and_kvm_invariants() {
         Err(MemoryPolicyError::AddressOverflow {
             addr: u64::MAX - 16383,
             size: 32768,
+        })
+    );
+    assert_eq!(
+        macos.verify_region(GuestRegionRequest {
+            backing_offset: u64::MAX - 16383,
+            ..ok_req
+        }),
+        Err(MemoryPolicyError::AddressOverflow {
+            addr: u64::MAX - 16383,
+            size: ok_req.size_bytes,
         })
     );
     assert_eq!(
@@ -748,7 +781,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
         };
 
         encode_buf.clear();
-        msg.encode(&mut encode_buf);
+        msg.encode(&mut encode_buf).expect("encode guest RPC");
         ring.try_push_frame(encode_buf.as_slice()).expect("ring push");
         let n = ring
             .try_pop_frame(&mut decode_scratch)
@@ -765,7 +798,7 @@ fn pooled_vm_1024_invocations_over_rpc_ring_with_clean_ephemeral_reset() {
         );
 
         let mut reply_bytes = GuardedVec::new_in(alloc);
-        reply.encode(&mut reply_bytes);
+        reply.encode(&mut reply_bytes).expect("encode guest RPC");
         if i == 7 {
             reply_at_7 = Some(reply_bytes);
         } else if i == 999 {
@@ -870,13 +903,31 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
         data: b"OBJECT-BYTES",
     });
 
+    // Refuse the final payload after allocating the output table and its path.
+    let failures = blaze_own::testing::FailAt::at(blaze_own::testing::Counting::new(heap()), 2);
+    let owner = blaze_own::Erased::new(&failures);
+    with alloc = owner.handle() {
+        if let Ok(rows) = sentry.collect_written() {
+            rows.drop_with_alloc_elems(owner.handle());
+            panic!("expected refused file payload");
+        }
+        failures.inner().assert_empty();
+        // The sorted references and result table precede the owned path.
+        failures.fail_at(failures.seen() + 2);
+        if let Ok(rows) = sentry.read_log().canonical_entries() {
+            rows.drop_with_alloc_elems(owner.handle());
+            panic!("expected refused read path");
+        }
+        failures.inner().assert_empty();
+    }
+
     let answer = with alloc = alloc {
         SpawnAnswer::new(
             Status::Code(0),
             list([]),
             list([]),
-            sentry.collect_written(),
-            sentry.read_log().canonical_entries(),
+            sentry.collect_written().expect("written files"),
+            sentry.read_log().canonical_entries().expect("read log entries"),
         )
     }
     .expect("canonical SpawnAnswer from Sentry outputs and ReadLog");
@@ -885,4 +936,72 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
     assert_eq!(answer.seen.len(), 1);
     assert_eq!(answer.seen[0].path(), "/package/main.c");
     answer.drop_with(alloc);
+}
+
+#[test]
+fn descriptor_writes_advance_without_truncating_the_tail() {
+    let mut sentry = DeterministicSentry::new(SentryOpts {
+        step_key: cid(71),
+        personality: Personality::Linux,
+        machine: MACHINE_V1,
+        cwd: "/package",
+        env: &[],
+        host_mounts: &[],
+        alloc: heap(),
+    }).expect("sentry");
+    let path = "/out/result";
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::WriteFile { path, data: b"abcdef" }),
+        TrapReply::WrittenBytes { bytes_written: 6, .. }
+    ));
+    assert_eq!(
+        sentry.handle_trap(TrapEvent::WriteFile { path: "/out/result/sub/file", data: b"x" }),
+        TrapReply::Errno(SentryErrno::ENOTDIR)
+    );
+    assert_eq!(
+        sentry.handle_trap(TrapEvent::Stat { path: "/out/result/sub" }),
+        TrapReply::Errno(SentryErrno::ENOENT)
+    );
+    let TrapReply::Opened { fd, size: 6, .. } = sentry.handle_trap(TrapEvent::OpenAt {
+        path,
+        mode: OpenMode::WriteCreate,
+    }) else {
+        panic!("open writer");
+    };
+    for data in [b"12", b"34"] {
+        assert!(matches!(
+            sentry.handle_trap(TrapEvent::WriteFd { fd, data }),
+            TrapReply::WrittenBytes { bytes_written: 2, .. }
+        ));
+    }
+    let TrapReply::Opened { content: Some(bytes), .. } = sentry.handle_trap(TrapEvent::OpenAt {
+        path,
+        mode: OpenMode::ReadOnly,
+    }) else {
+        panic!("read result");
+    };
+    assert_eq!(bytes.as_slice(), b"1234ef");
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::OpenAt { path, mode: OpenMode::WriteTruncate }),
+        TrapReply::Opened { size: 0, .. }
+    ));
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::WriteFd { fd, data: b"" }),
+        TrapReply::WrittenBytes { bytes_written: 0, .. }
+    ));
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::Stat { path }),
+        TrapReply::Stat(crate::sentry::VirtualStat { size: 0, .. })
+    ));
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::WriteFd { fd, data: b"5" }),
+        TrapReply::WrittenBytes { bytes_written: 1, .. }
+    ));
+    let TrapReply::Opened { content: Some(bytes), .. } = sentry.handle_trap(TrapEvent::OpenAt {
+        path,
+        mode: OpenMode::ReadOnly,
+    }) else {
+        panic!("read sparse result");
+    };
+    assert_eq!(bytes.as_slice(), &[0, 0, 0, 0, b'5']);
 }

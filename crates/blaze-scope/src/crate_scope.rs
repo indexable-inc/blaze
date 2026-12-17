@@ -24,7 +24,7 @@ use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::producer::{Expander, ProducerId};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, Heap4};
 use blaze_surface::{BindingState, BuildError, Def, DefKind, Edition, GlobEdge, Namespace, RecordBytes, ScopeBuilder, Unresolved, Visibility};
 
 use crate::asked::{Asked, Question, ReadListError, Stale};
@@ -311,14 +311,14 @@ pub fn unmet_reaches<'a>(deps: &[&[u8]], alloc: Alloc<'a>) -> Result<GuardedVec<
     for (at, bytes) in deps.iter().enumerate() {
         let (krate, keys) = crate::scope_record::peek_reaches(bytes).map_err(|error| CrateScopeError::Record { at, error })?;
         heads.push(keys);
-        held.push(krate.prefix());
+        held.push(krate);
     }
-    held.sort_unstable();
+    let slots = crate::resolve::crate_slots(held.len(), |i| held[i], alloc).map_err(CrateScopeError::Names)?;
     let mut need = GuardedVec::new_in(alloc);
     for keys in heads.iter() {
         for key in keys.iter() {
             let key = CrateItemKey(ContentId(*key));
-            if held.binary_search(&key.prefix()).is_err() {
+            if !has_crate(&slots, key, |i| held[i])? {
                 need.push(key);
             }
         }
@@ -326,6 +326,20 @@ pub fn unmet_reaches<'a>(deps: &[&[u8]], alloc: Alloc<'a>) -> Result<GuardedVec<
     need.sort_unstable();
     need.dedup();
     Ok(need)
+}
+
+/// A reach names a full crate key. A slot routed by prefix must agree with it.
+fn has_crate<'a>(
+    slots: &HashMap<[u8; 8], usize, Alloc<'a>>,
+    second: CrateItemKey,
+    key: impl Fn(usize) -> CrateItemKey,
+) -> Result<bool, CrateScopeError<'a>> {
+    let Some(&at) = slots.get(&second.prefix()) else { return Ok(false) };
+    let first = key(at);
+    if first != second {
+        return Err(CrateScopeError::Names(NamesError::CratePrefix { first, second }));
+    }
+    Ok(true)
 }
 
 /// A `CrateScope` exports record (its bytes 16-aligned and living as long as `alloc`'s values)
@@ -497,7 +511,7 @@ fn may_shadow<'a>(
                     return false;
                 }
                 return match crate::attr_values::glob_binding(names, built, g.source, ns, name, *variants.allocator(), scratch) {
-                    Ok(binding) => binding.is_some_and(|b| b.vis == Visibility::Public || g.vis != Visibility::Public),
+                    Ok(binding) => binding.map_or(false, |b| b.vis == Visibility::Public || g.vis != Visibility::Public),
                     Err(_) => true,
                 };
             }
@@ -528,11 +542,11 @@ fn may_shadow<'a>(
             return true;
         }
         let lookup = built.lookup_tracked_in(key, ns, name, scratch);
-        built.ask(|| match lookup {
-            crate::resolve::DepLookup::Direct(b) => Question::direct_name(key, ns, name, b),
-            crate::resolve::DepLookup::Walked(b) => Question::lookup(key, ns, name, b, *variants.allocator()),
-        });
-        lookup.binding().is_some_and(|b| b.vis == Visibility::Public)
+        built.ask(|| lookup.question(key, ns, name));
+        match lookup.binding() {
+            Ok(found) => found.map_or(false, |b| b.vis == Visibility::Public),
+            Err(_) => true,
+        }
     })
 }
 
@@ -543,7 +557,7 @@ pub(crate) fn dep_may_shadow(built: &Built<'_, '_>, key: ItemKey, ns: Namespace,
     if let Some(s) = dep.scope(key) {
         return !s.globs().is_empty() || s.get(ns, name).is_some();
     }
-    dep.enum_of(key).is_none_or(|v| v.find(name).is_some_and(|hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
+    dep.enum_of(key).map_or(true, |v| v.find(name).map_or(false, |hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
 }
 
 /// A glob source must be readable for lookup, but its own public bindings can
@@ -558,14 +572,15 @@ fn public_targets<'a, 'b>(
     let mut traits = GuardedVec::new_in(alloc);
     let mut modules = guard(Vec::new(), alloc);
     let mut sources = guard(Vec::new(), alloc);
-    let mut seen = HashSet::new_in(alloc);
+    // A module enters the outer worklist once. Stamp each source with that
+    // module instead of clearing the largest glob walk's entire table per leaf.
+    let mut seen = HashMap::new_in(alloc);
     public.insert(names.root);
     modules.0.push(names.root);
     while let Some(module) = modules.0.pop() {
-        seen.clear();
         sources.0.push(module);
         while let Some(source) = sources.0.pop() {
-            if !seen.insert(source) {
+            if seen.insert(source, module) == Some(module) {
                 continue;
             }
             let Some(done) = names.done.get(&source) else { continue };
@@ -779,7 +794,7 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
             inputs.0.push((m, Some(&exports.0), inner.as_ref().map(|scope| &scope.0)));
         } else {
             // Only the full walk includes unvisited modules, wholly in the inner record.
-            let scope = &names.done.get(&m).expect("module from names.done").scope.0;
+            let scope = &names.done.get(&m).ok_or(BuildError::Unknown { table: "inner modules", key: m.0 })?.scope.0;
             private.reach.add_scope(scope, own, built);
             inputs.0.push((m, None, Some(scope)));
         }
@@ -950,7 +965,7 @@ pub fn resolve_crate<'a, S: SourceTexts<'a>, P: Par>(
 /// before it (tests/per_crate.rs, `records_equal_across_workers_and_orders`).
 pub struct Ready<'r> {
     pub workers: usize,
-    /// By crate index: which ready crate a free worker takes first.
+    /// By crate index: which ready crate a free worker takes first. Missing ranks use zero.
     pub rank: Option<&'r [u32]>,
     /// The longest a free worker waits for a crate to become ready (rule 18): past it the
     /// call stops with [`CrateScopeError::Stalled`].
@@ -1127,7 +1142,8 @@ struct Queue<'a> {
     out: GuardedVec<'a, Option<Solved<'a>>>,
     /// By crate index: how many of the crates it waits on are not done.
     blocked: GuardedVec<'a, u32>,
-    ready: GuardedVec<'a, usize>,
+    /// (requested rank, graph position). Positions are unique, including ties.
+    ready: Heap4<(u32, usize), Alloc<'a>>,
     in_flight: usize,
     left: usize,
     needs: usize,
@@ -1137,7 +1153,7 @@ struct Queue<'a> {
 
 impl<'a> Queue<'a> {
     fn fail(&mut self, pos: usize, at: usize, error: CrateScopeError<'a>) {
-        if self.failed.as_ref().is_none_or(|(p, _, _)| pos < *p) {
+        if self.failed.as_ref().map_or(true, |(p, _, _)| pos < *p) {
             self.failed = Some((pos, at, error));
         }
     }
@@ -1219,14 +1235,23 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     let mut dependents: GuardedVec<'a, GuardedVec<'a, usize>> = GuardedVec::from_iter_in(crates.iter().map(|_| GuardedVec::new_in(alloc)), alloc);
     let mut blocked: GuardedVec<'a, u32> = GuardedVec::from_iter_in(crates.iter().map(|_| 0), alloc);
     let mut on = GuardedVec::new_in(alloc);
-    for at in 0..n {
+    for (at, count) in blocked.iter_mut().enumerate() {
         waits_on(at, &mut on);
-        blocked[at] = on.len() as u32;
+        // Distinct graph nodes, bounded by MAX_GRAPH_CRATES (also for local IDs below).
+        *count = u32::try_from(on.len()).map_err(|_| (at, CrateScopeError::Names(
+            NamesError::Graph(crate::graph::GraphError::TooMany { crates: on.len() }),
+        )))?;
         for &d in on.iter() {
             dependents[d].push(at);
         }
     }
-    let ready_now: GuardedVec<'a, usize> = GuardedVec::from_iter_in((0..n).filter(|&at| blocked[at] == 0), alloc);
+    let rank_of = |at: usize| (ready.rank.and_then(|r| r.get(at)).copied().unwrap_or(0), pos[at]);
+    let mut ready_now = Heap4::with_capacity_in(n, alloc);
+    for (at, &count) in blocked.iter().enumerate() {
+        if count == 0 {
+            ready_now.push(rank_of(at));
+        }
+    }
     let queue = Lock::new("names.ready_queue", Queue {
         records: GuardedVec::from_iter_in(crates.iter().map(|_| None), alloc),
         digests: GuardedVec::from_iter_in(crates.iter().map(|_| None), alloc),
@@ -1240,24 +1265,24 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     });
     let woken = Signal::new("names.ready_queue.woken");
     let prepares = Prepares::new_in(bump);
-    let rank_of = |at: usize| (ready.rank.map_or(0, |r| r[at]), pos[at]);
     let worker = |w: usize| {
         loop {
             // Take the best ready crate, or wait for one.
             let at = {
                 let mut q = locked(&queue);
                 let idle = |q: &mut Queue<'a>| q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0;
-                let timed_out = woken.wait_while_for(&mut q, idle, ready.wait);
+                let wait = if cfg!(feature = "parallel") { ready.wait } else { Duration::ZERO };
+                let timed_out = woken.wait_while_for(&mut q, idle, wait);
                 if q.failed.is_some() || q.left == 0 {
                     return;
                 }
                 if timed_out && q.ready.is_empty() {
                     let at = graph.order().iter().map(|id| id.index()).find(|&at| q.out[at].is_none()).unwrap_or(0);
-                    Queue::fail(&mut q, 0, at, CrateScopeError::Stalled { krate: crates[at].name, waited: ready.wait });
+                    Queue::fail(&mut q, 0, at, CrateScopeError::Stalled { krate: crates[at].name, waited: wait });
                     woken.notify_all();
                     return;
                 }
-                let Some(i) = (0..q.ready.len()).min_by_key(|&i| rank_of(q.ready[i])) else {
+                let Some((_, position)) = q.ready.pop() else {
                     // Nothing ready and nothing running: every crate left waits on one that
                     // failed (which ends the call) or the waits are wrong.
                     let at = graph.order().iter().map(|id| id.index()).find(|&at| q.out[at].is_none()).unwrap_or(0);
@@ -1265,21 +1290,26 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     woken.notify_all();
                     return;
                 };
-                let at = q.ready.remove_swap(i);
                 q.in_flight += 1;
-                at
+                graph.order()[position].index()
             };
             ready.hooks.began(at, w);
             let input = &crates[at];
+            // Optional record writers have different error types. Keep each worker's
+            // diagnostic in the solve frame so it survives the queue handoff.
+            let write_error = |table: &str, error: &dyn core::fmt::Debug| {
+                let why = blaze_own::text::format(bump, format_args!("writing {table}: {error:?}")).into_bump_str();
+                CrateScopeError::Names(NamesError::OutlineWorker { krate: input.name, path: input.root, why })
+            };
             // Local order: the direct dependencies, then the sysroot crates before it, then
             // each crate a `Need` names.
             let mut local: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
-            let place = |global: usize, local: &mut GuardedVec<'a, usize>| match local.iter().position(|g| *g == global) {
-                Some(p) => p,
-                None => {
+            let mut positions = HashMap::new_in(alloc);
+            let mut place = |global: usize, local: &mut GuardedVec<'a, usize>| {
+                *positions.entry(global).or_insert_with(|| {
                     local.push(global);
                     local.len() - 1
-                }
+                })
             };
             let own_deps: &'a [(&'a str, usize)] = blaze_own::Arena::of(bump).put_iter(
                 input.deps.iter().map(|&(name, index)| (name, place(index, &mut local))),
@@ -1306,18 +1336,26 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                         }
                         Ok(None) => {
                             let (r, i) = (crate::resolve::aligned(record, bump), crate::resolve::aligned(inner, bump));
-                            Ok(Some(Solved::Found { record: &r[..record.len()], inner: &i[..inner.len()] }))
+                            Ok(Some(Solved::Found { record: r, inner: i }))
                         }
                     }
                 }
             };
             let mut tries = 0;
-            let result = match found { Err(e) => Err(e), Ok(Some(found)) => Ok(found), Ok(None) => loop {
+            let result = match found { Err(e) => Err(e), Ok(Some(found)) => Ok(found), Ok(None) => 'attempt: loop {
                 tries += 1;
                 par.stage(crate::task::Stage::Try);
                 let me = local.len();
-                let ids = mapped.map(|p| p.map(|p| CrateId(p as u32)));
-                let own = |s: Option<CrateId>| s.filter(|s| s.index() == at).map(|_| CrateId(me as u32));
+                let mut ids = [None; 5];
+                let too_many = || CrateScopeError::Names(NamesError::Graph(crate::graph::GraphError::TooMany { crates: me }));
+                let Ok(me_id) = u32::try_from(me) else { break Err(too_many()) };
+                for (id, index) in ids.iter_mut().zip(mapped) {
+                    if let Some(index) = index {
+                        let Ok(local_id) = u32::try_from(index) else { break 'attempt Err(too_many()) };
+                        *id = Some(CrateId(local_id));
+                    }
+                }
+                let own = |s: Option<CrateId>| s.filter(|s| s.index() == at).map(|_| CrateId(me_id));
                 let all = sysroot.all();
                 let local_sysroot = Sysroot {
                     core: ids[0].or(own(all[0])),
@@ -1358,18 +1396,27 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                 // solve finished.
                 let keeper = kept.and_then(|k| k.keeps_expansions().map(|expander| (k, expander)));
                 let kept_expansions = match keeper {
-                    Some((k, expander)) => crate::expansions::KeptExpansions::open_planted(expander, k.expansions(at), k.expansions_planted(), alloc)
-                        .unwrap_or_else(|e| panic!("the kept expansions of `{}` did not open: {e}", input.name)),
+                    Some((k, expander)) => match crate::expansions::KeptExpansions::open_planted(expander, k.expansions(at), k.expansions_planted(), alloc) {
+                        Ok(set) => set,
+                        Err(error) => break Err(CrateScopeError::Names(NamesError::SourceUnread {
+                            krate: input.name,
+                            error: crate::resolve::Unread { path: "kept expansions", why: blaze_own::Arena::of(bump).put(error) },
+                        })),
+                    },
                     None => crate::expansions::KeptExpansions::none(alloc),
                 };
                 match resolve_crate_decoded(&local_input, &deps, local_sysroot, sources, at, par, leak_private, prepares, &kept_expansions, ResolveOpts::default(), bump) {
                     Ok(done) => {
-                        if let Some((k, _)) = keeper {
+                        let expansions = if keeper.is_some() {
                             par.stage(crate::task::Stage::ExpansionsRecord);
-                            let set = kept_expansions.record(alloc).unwrap_or_else(|e| panic!("the kept expansions of `{}` did not write: {e}", input.name));
-                            k.expansions_made(at, &set);
-                        }
-                        break Ok(done);
+                            match kept_expansions.record(alloc) {
+                                Ok(set) => Some(set),
+                                Err(error) => break Err(write_error("kept expansions", &error)),
+                            }
+                        } else {
+                            None
+                        };
+                        break Ok((done, expansions));
                     }
                     Err(CrateScopeError::Need(keys)) if tries <= n => {
                         locked(&queue).needs += 1;
@@ -1389,7 +1436,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     Err(e) => break Err(e),
                 }
             }
-            .map(|done| {
+            .and_then(|(done, expansions)| {
                 // Its read list: each crate whose exports record it was handed (all written),
                 // and each question it asked of them.
                 if let Some(k) = kept {
@@ -1400,20 +1447,38 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     }
                     par.stage(crate::task::Stage::ReadList);
                     let read = crate::asked::encode(input.key, &handed, &done.asked, alloc);
-                    k.made(at, &done.record, &done.inner, &read);
-                    if k.keeps_names() {
+                    if read.is_empty() {
+                        return Err(CrateScopeError::Write { krate: input.name, error: BuildError::TooLarge { table: "read list" } });
+                    }
+                    let names = if k.keeps_names() {
                         par.stage(crate::task::Stage::NamesRecord);
-                        let names = crate::names_record::encode(blaze_own::Arena::of(bump), done.names).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
+                        Some(done.names.frozen().encode_names(blaze_own::Arena::of(bump))
+                            .map_err(|error| write_error("names record", &error))?)
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "records")]
+                    let items = if k.keeps_items() {
+                        par.stage(crate::task::Stage::ItemsRecord);
+                        Some(done.names.frozen().encode_items(true, &crate::items_record::SerialItemsPar, alloc)
+                            .map_err(|error| write_error("items record", &error))?)
+                    } else {
+                        None
+                    };
+                    // Publish only after all requested records have encoded successfully.
+                    if let Some(set) = expansions {
+                        k.expansions_made(at, &set);
+                    }
+                    k.made(at, &done.record, &done.inner, &read);
+                    if let Some(names) = names {
                         k.names(at, &names);
                     }
                     #[cfg(feature = "records")]
-                    if k.keeps_items() {
-                        par.stage(crate::task::Stage::ItemsRecord);
-                        let items = crate::items_record::encode(done.names, alloc).unwrap_or_else(|e| panic!("the items record of `{}` did not write: {e:?}", input.name));
+                    if let Some(items) = items {
                         k.items(at, &items);
                     }
                 }
-                Solved::Solved(done)
+                Ok(Solved::Solved(done))
             }) };
             // The crate's exports record, checked once here (rule 74), outside the lock, and
             // handed to every crate that reads it in this call as it is: never once per reader.
@@ -1442,7 +1507,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                         for &d in dependents[at].iter() {
                             q.blocked[d] -= 1;
                             if q.blocked[d] == 0 {
-                                q.ready.push(d);
+                                q.ready.push(rank_of(d));
                             }
                         }
                     }
@@ -1605,15 +1670,12 @@ pub fn resolve_members<'a, S: SourceTexts<'a>, P: Par>(
     let prepares = Prepares::new_in(bump);
     let par = OfMembers { par, members };
     let kept = crate::expansions::KeptExpansions::none(alloc);
-    let members_of = |mut names: CrateNames<'a>, _: &Built<'_, 'a>| {
+    let members_of = |names: CrateNames<'a>, _: &Built<'_, 'a>| {
+        // As in the full solve, the bump owns the tables. Dropping them here would
+        // walk the whole crate for a one-group solve. Only the groups move out.
+        let names = bump.alloc_val(names);
         let groups = core::mem::replace(&mut names.groups, GuardedVec::new_in(alloc));
-        // In `alloc`: it outlives `names`.
-        let tree: &'a [u8] = names.tree_record;
-        // The rest lives in `alloc`, which frees it whole (as a crate solve's names are leaked
-        // there): walking every module's tables to drop them is the cost of the crate, not of
-        // the members (2.7 ms of a 2,000-module crate's one-group solve, 2026-11-17).
-        core::mem::forget(names);
-        Ok(crate::cells::Solved { groups, tree })
+        Ok(crate::cells::Solved { groups, tree: names.tree_record })
     };
     let (solved, _) = with_names(input, &decoded, sysroot, sources, source, &par, prepares, &kept, ResolveOpts::default(), bump, members_of)?;
     Ok(solved)
@@ -1827,6 +1889,9 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
             match crate::body_scope::body_scope_scratch(&tree, &body_deps, input, source, *held, sources, prepares, &hook, bump) {
                 Ok(scope) => scopes.push(scope),
                 Err(refusal) => {
+                    if u32::try_from(held.src.text.len()).is_err() {
+                        return Err(CrateScopeError::Write { krate: input.name, error: BuildError::TooLarge { table: "body text" } });
+                    }
                     let nested = with alloc = alloc { blaze_zir::nested::scan(held.src.text) };
                     refused_blocks.extend(crate::blocks::block_modules(c.key, held.src.key, &nested, alloc).iter().flatten().copied());
                     if !nested.head_calls.is_empty() {
@@ -1845,7 +1910,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
     let bodies_rows = crate::body_scope::bodies_impl_table(bodies, &scopes, alloc).map_err(|error| DifferentialError::Rows { krate: input.name, error })?;
     let diff = crate::body_scope::impl_diff(&modules.rows, &bodies_rows, alloc);
     let under_refused = |module: ItemKey| {
-        refused_blocks.binary_search(&module).is_ok() || modules.chain(module).is_some_and(|chain| chain.iter().any(|m| refused_blocks.binary_search(m).is_ok()))
+        refused_blocks.binary_search(&module).is_ok() || modules.chain(module).map_or(false, |chain| chain.iter().any(|m| refused_blocks.binary_search(m).is_ok()))
     };
     let only_modules_refused = diff.only_modules.iter().filter(|r| under_refused(r.module)).count();
     let mut headers = crate::body_scope::ImplHeaders::of(bodies, &scopes, alloc);
@@ -1854,7 +1919,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
         krate: input.name,
         held: bodies.bodies.len(),
         solved: scopes.len(),
-        modules_made: scopes.iter().map(|s| s.solved.made_outside).sum(),
+        modules_made: scopes.iter().fold(0usize, |n, s| n.saturating_add(s.solved.made_outside)),
         refused,
         modules_rows: modules.rows.len(),
         bodies_rows: bodies_rows.len(),
@@ -1882,10 +1947,11 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
 ) -> Result<(R, GuardedVec<'a, Question<'a>>), CrateScopeError<'a>> {
     let alloc = bump.alloc();
     let mut slots: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(deps.len() + 1, alloc);
-    let mut by_prefix = HashMap::new_in(alloc);
+    let key = |i: usize| deps[i].key();
+    let by_prefix = crate::resolve::crate_slots(deps.len(), key, alloc).map_err(CrateScopeError::Names)?;
+    has_crate(&by_prefix, input.key, key)?;
     let mut graph_crates = GuardedVec::with_capacity_in(deps.len() + 1, alloc);
-    for (at, &d) in deps.iter().enumerate() {
-        by_prefix.insert(d.key().prefix(), at);
+    for &d in deps {
         slots.push(Some(d));
         graph_crates.push(GraphCrate {
             name: d.name(),
@@ -1898,7 +1964,11 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
     }
     let mut need = GuardedVec::new_in(alloc);
     for d in slots.iter().flatten() {
-        need.extend(d.reaches().iter().filter(|k| !by_prefix.contains_key(&k.prefix())));
+        for reached in d.reaches().iter() {
+            if !has_crate(&by_prefix, reached, key)? {
+                need.push(reached);
+            }
+        }
     }
     if !need.is_empty() {
         need.sort_unstable();
@@ -1943,7 +2013,54 @@ mod skip_inner_tests {
     use blaze_own::Erased;
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
+    #[test]
+    fn different_crates_with_the_same_item_prefix_are_refused() {
+        let alloc = Alloc::global();
+        let first = CrateItemKey(ContentId([1; 32]));
+        let mut other = [1; 32];
+        other[8] = 2;
+        let second = CrateItemKey(ContentId(other));
+        let a = error_record(first, "a", Edition::E2021, alloc).expect("first record");
+        let b = error_record(second, "b", Edition::E2021, alloc).expect("second record");
+        assert!(matches!(
+            unmet_reaches(&[&a, &b], alloc),
+            Err(CrateScopeError::Names(NamesError::CratePrefix { first: x, second: y })) if x == first && y == second
+        ));
+        assert!(unmet_reaches(&[&a, &a], alloc).expect("same crate twice").is_empty());
+    }
+
     struct MapSources<'a>(&'a [(&'a str, &'a str)]);
+
+    #[test]
+    fn corrupt_kept_expansions_are_refused_even_with_a_short_rank_list() {
+        struct Broken;
+        impl Kept for Broken {
+            fn find(&self, _: usize) -> Option<(&[u8], &[u8], &[u8])> {
+                None
+            }
+            fn keeps_expansions(&self) -> Option<ProducerId<Expander>> {
+                Some(blaze_ids::producer::Producers::for_tests(b"corrupt").get::<Expander>())
+            }
+            fn expansions(&self, _: usize) -> Option<&[u8]> {
+                Some(b"cut")
+            }
+            fn made(&self, _: usize, _: &[u8], _: &[u8], _: &[u8]) {
+                panic!("refused solve was published");
+            }
+        }
+        let input = CrateInput {
+            key: CrateItemKey(ContentId([1; 32])), name: "broken", edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/lib.rs", shown_from: "/", features: &[], cfg: &[], deps: &[],
+            #[cfg(feature = "build-script")]
+            script: None,
+        };
+        let ready = Ready { rank: Some(&[]), ..Ready::serial(Duration::from_secs(1)) };
+        let frame = Frame::new(Tag::Nameres).expect("frame");
+        let erased = Erased::new(&frame);
+        let result = resolve_kept(&[input], Sysroot::default(), &MapSources(&[]), &Serial, &ready, &Broken, erased.bump());
+        assert!(matches!(result, Err((0, CrateScopeError::Names(NamesError::SourceUnread { krate: "broken", .. })))));
+    }
 
     impl<'a> SourceTexts<'a> for MapSources<'a> {
         fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {

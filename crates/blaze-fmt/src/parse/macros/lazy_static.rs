@@ -3,8 +3,8 @@
 use crate::ast;
 use crate::ast::token;
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{FollowedByType, PErr, Parser, exp};
-use crate::span::symbol;
+use crate::parse::stream::{Exp, FollowedByType, PErr, Parser};
+use crate::span::{kw, symbol};
 
 use crate::rewrite::RewriteContext;
 
@@ -15,23 +15,30 @@ pub(crate) fn parse_lazy_static(
     let mut result = vec![];
     let mut parser = Parser::new(context.psess, ts);
     while parser.token.kind != token::Eof {
-        // Parse a `lazy_static!` item.
-        // FIXME: These `eat_*` calls should be required to avoid
-        // silently formatting malformed lazy-statics.
         let vis = parser
             .parse_visibility(FollowedByType::No)
             .map_err(PErr::cancel)
             .ok()?;
-        let _ = parser.eat_keyword(exp!(Static));
-        let _ = parser.eat_keyword(exp!(Ref));
+        if !parser.eat_keyword(Exp::Kw(kw::Static)) || !parser.eat_keyword(Exp::Kw(kw::Ref)) {
+            return None;
+        }
         let id = parser.parse_ident().map_err(PErr::cancel).ok()?;
-        let _ = parser.eat(exp!(Colon));
+        // The rewriter prints the identifier via Display, which guesses rawness.
+        if context.snippet_provider.span_to_snippet(id.span)? != id.to_string()
+            || !parser.eat(Exp::Tok(token::Colon))
+        {
+            return None;
+        }
         let ty = parser.parse_ty().map_err(PErr::cancel).ok()?;
-        let _ = parser.eat(exp!(Eq));
+        if !parser.eat(Exp::Tok(token::Eq)) {
+            return None;
+        }
         let expr = parser.parse_expr().map_err(PErr::cancel).ok()?;
-        let _ = parser.eat(exp!(Semi));
+        if !parser.eat(Exp::Tok(token::Semi)) {
+            return None;
+        }
         result.push((vis, id, ty, expr));
     }
 
-    Some(result)
+    (!result.is_empty()).then_some(result)
 }

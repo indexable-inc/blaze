@@ -3,21 +3,25 @@
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use blaze_sys::posix::io::OpenFlags;
+use blaze_sys::posix::io::{OpenFlags, PollEvents, PollFd, poll};
+use blaze_sys::{Errno, Fd, Timespec};
+use bstd::cx::{CancelSource, CancelToken};
 use bstd::out::{Out, OutSink, Stream};
 use bstd::term::{Size, Tty};
-use bstd::workers::{Limits, Workers, WorkersSetup};
 
-use super::protocol::{ClientMsg, DaemonStatus, Frame, OutputStream, ProtocolError, ServerMsg, handshake};
-use super::watch::{DirtySnapshot, DirtyWatchSet, OsWatcher};
-use super::{Endpoint, REFUSED, Request, client, eligible, invalid, owned, receive, secure_socket, send, verify_dir, verify_peer};
+use super::protocol::{ClientMsg, DaemonStatus, Frame, OutputStream, ProtocolError, ServerMsg, bytes as wire_bytes, handshake, text};
+use super::watch::{Coverage, DirtyWatchSet, OsWatcher};
+use super::{
+    Endpoint, REFUSED, Request, Route, Target, client, invalid, owned, receive, route, secure_socket, send, verify_dir, verify_peer,
+};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -105,11 +109,11 @@ impl Bound<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct DiagnosticFailed;
+pub(super) struct DiagnosticFailed;
 
 impl bstd::error::Why for DiagnosticFailed {
     fn id(self) -> &'static str {
-        "blazed-cleanup: stderr closed during socket cleanup, stale recovery runs at next bind"
+        "blazed: stderr closed while reporting a transport failure, preserve the command status"
     }
 }
 
@@ -124,33 +128,35 @@ impl Drop for Bound<'_> {
     }
 }
 
-/// Disposable worker cells and a pinned store directory. The command owns
+/// A pinned store directory and disposable watch coverage. The command owns
 /// its CAS snapshot and GC lease. Neither borrowed UnitGraph views nor
 /// unchecked filesystem answers may escape that lifetime.
 struct DaemonWarmState {
     store: File,
-    workers: Option<Workers>,
-    dirty: DirtyWatchSet,
-    watcher: OsWatcher,
+    coverage: Arc<Mutex<Coverage>>,
     started: Instant,
     requests: u64,
     idle: Duration,
+    command_error: Option<io::Error>,
 }
 
 impl DaemonWarmState {
-    fn new(endpoint: &Endpoint, idle: Duration) -> io::Result<Self> {
+    fn new(os: &'static bstd::entry::Os, endpoint: &Endpoint, idle: Duration) -> io::Result<Self> {
         let flags = OpenFlags::DIRECTORY.with(OpenFlags::NO_FOLLOW);
         let store = OpenOptions::new().read(true)
             .custom_flags(i32::try_from(flags.bits()).map_err(io::Error::other)?)
             .open(&endpoint.store)?;
         Ok(Self {
-            store, workers: None, dirty: DirtyWatchSet::default(), watcher: OsWatcher::new(),
-            started: Instant::now(), requests: 0, idle,
+            store,
+            coverage: Arc::new(Mutex::new(Coverage { dirty: DirtyWatchSet::default(), watcher: OsWatcher::new(os) })),
+            started: Instant::now(), requests: 0, idle, command_error: None,
         })
     }
 
-    fn prepare(&mut self, endpoint: &Endpoint, cwd: &Path, argv: &[String]) -> io::Result<(PathBuf, Workers)> {
-        if !eligible(argv) || argv.iter().any(|arg| arg.contains('\0')) || !cwd.is_absolute()
+    fn prepare(&self, endpoint: &Endpoint, cwd: &Path, argv: &[String]) -> io::Result<(PathBuf, Route)> {
+        let words = argv.get(1..).ok_or_else(|| io::Error::other(Refused))?;
+        let selected = route(words)?.ok_or_else(|| io::Error::other(Refused))?;
+        if argv.iter().any(|arg| arg.contains('\0')) || !cwd.is_absolute()
             || identity(&self.store.metadata()?) != identity(&endpoint.store.symlink_metadata()?)
         {
             return Err(io::Error::other(Refused));
@@ -159,60 +165,134 @@ impl DaemonWarmState {
         if !cwd.metadata()?.is_dir() {
             return Err(io::Error::other(Refused));
         }
-        // Consume only the previous generation. Events during registration
-        // or execution belong to the next request, even on command failure.
-        self.watcher.poll_root(&mut self.dirty, &cwd);
-        match self.dirty.take_dirty(&cwd) {
-            DirtySnapshot::Clean { .. } => {}
-            DirtySnapshot::Dirty { .. } | DirtySnapshot::FullRescan { .. } => self.workers = None,
-        }
-        if let Err(error) = self.watcher.register(&mut self.dirty, &cwd) {
-            writeln!(io::stderr().lock(), "blazed: {}: {error}, verifying without watch hints", cwd.display())?;
-        }
-        if let Some(workers) = &self.workers {
-            return Ok((cwd, workers.clone()));
-        }
-        let workers = Workers::bare(WorkersSetup { limits: Limits::BARE, seed: None, models: 0 })
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        self.workers = Some(workers.clone());
-        Ok((cwd, workers))
+        Ok((cwd, selected))
     }
 
-    fn status(&self, endpoint: &Endpoint) -> DaemonStatus {
-        let (watched_roots, dirty_paths, full_rescan_roots) = self.dirty.counts();
+    fn status(&self, endpoint: &Endpoint) -> io::Result<DaemonStatus> {
+        let mut coverage = self.coverage.lock().map_err(|_| io::Error::other("blazed watch poisoned"))?;
+        let Coverage { watcher, dirty } = &mut *coverage;
+        watcher.poll(dirty);
+        let (watched_roots, dirty_paths, full_rescan_roots) = dirty.counts();
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        DaemonStatus {
+        Ok(DaemonStatus {
             pid: std::process::id(),
-            build_id: endpoint.build_id.clone(),
-            store_id: endpoint.store_id.clone(),
+            build_id: text(&endpoint.build_id),
+            store_id: text(&endpoint.store_id),
             uptime_ms: millis(self.started.elapsed()),
             requests_served: self.requests,
             watched_roots, dirty_paths, full_rescan_roots,
             idle_timeout_ms: millis(self.idle),
-        }
+        })
     }
 }
 
 // The two bstd sinks may be used on different compiler threads. Serialize a
 // whole frame, including partial writes, and latch failure for both sinks.
 #[derive(Clone)]
-pub(super) struct Output(Arc<Mutex<Option<UnixStream>>>);
+pub(super) struct Output {
+    socket: Arc<Mutex<Option<UnixStream>>>,
+    cancel: CancelSource,
+}
 
 impl Output {
-    // Close both sinks under the frame lock before sending a terminal
-    // response. Never append an error frame to a partially written chunk.
-    fn finish(&self) -> io::Result<()> {
-        let mut guard = self.0.lock().map_err(|_| io::Error::other("blazed output poisoned"))?;
-        drop(guard.take().ok_or(io::ErrorKind::BrokenPipe)?);
+    pub(super) fn token(&self) -> CancelToken {
+        self.cancel.token()
+    }
+
+    // After the rights marker stdin travels on its own descriptor. EOF
+    // (including an explicit half-close) cancels, and any further payload
+    // is a protocol violation. Never contend for the writer's frame lock.
+    fn probe(&self, mut peer: &UnixStream) -> io::Result<bool> {
+        if self.cancel.is_cancelled() {
+            self.cancel.cancel();
+            return Ok(true);
+        }
+        let result = match peer.read(&mut [0]) {
+            Ok(0) => Ok(true),
+            Ok(_) => Err(invalid(ProtocolError::UnexpectedMessage)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        self.cancel.cancel();
+        result
+    }
+
+    pub(super) fn during(
+        socket: &UnixStream,
+        process: bstd::procs::CancelToken,
+        run: impl FnOnce(&Output) -> ServerMsg,
+    ) -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        socket.set_nonblocking(true)?;
+        let output = Self {
+            socket: Arc::new(Mutex::new(Some(socket.try_clone()?))),
+            cancel: CancelSource::new(),
+        };
+        if process.is_cancelled() || output.probe(socket)? {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let running = AtomicBool::new(true);
+        super::monitored(|| {
+            if process.is_cancelled() {
+                output.cancel.cancel();
+                return Ok(true);
+            }
+            let result = output.probe(socket);
+            if output.cancel.is_cancelled() && running.load(Ordering::Acquire)
+                && process != bstd::procs::CancelToken::NONE
+            {
+                // Some compiler loops observe only CommandInterrupt. The serial
+                // daemon retires this generation after cancellation. Relay TERM
+                // through its installed handler for foreground guests as well.
+                process.cancel(bstd::procs::By::Terminate);
+                use blaze_sys::posix::signal;
+                signal::raise_signal(signal::SIGTERM).map_err(io::Error::other)?;
+            }
+            result
+        }, || {
+            let reply = run(&output);
+            running.store(false, Ordering::Release);
+            // Seal both sinks before the last frame. A failed chunk leaves
+            // no socket here, so a partial frame can never acquire a suffix.
+            let mut writer = output.socket.lock().map_err(|_| io::Error::other("blazed output poisoned"))?
+                .take().ok_or(io::ErrorKind::BrokenPipe)?;
+            output.send_frame(&mut writer, &Frame::Server(reply), None)
+        })
+    }
+
+    fn send_frame(&self, socket: &mut UnixStream, frame: &Frame, cx: Option<&bstd::Cx>) -> io::Result<()> {
+        let bytes = super::encode_frame(frame).map_err(invalid)?;
+        let mut left = bytes.as_slice();
+        let mut ready = [PollFd::new(Fd::new(socket.as_raw_fd()), PollEvents::OUT)];
+        while !left.is_empty() {
+            if self.cancel.is_cancelled() || cx.map_or(false, |cx| cx.cancelled()) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            match socket.write(left) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => left = left.get(n..).ok_or(io::ErrorKind::InvalidData)?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Wake periodically for cancellation even if a half-closed
+                    // peer is still holding its read end open without draining.
+                    match poll(&mut ready, Some(Timespec::from_duration(Duration::from_millis(20)))) {
+                        Ok(_) | Err(Errno::Intr) => {}
+                        Err(e) => return Err(io::Error::other(e)),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
     }
 
-    pub(super) fn write(&self, stream: OutputStream, bytes: &[u8]) -> io::Result<()> {
-        let mut guard = self.0.lock().map_err(|_| io::Error::other("blazed output poisoned"))?;
+    pub(super) fn write(&self, stream: OutputStream, bytes: &[u8], cx: Option<&bstd::Cx>) -> io::Result<()> {
+        let mut guard = self.socket.lock().map_err(|_| io::Error::other("blazed output poisoned"))?;
         let socket = guard.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         for chunk in bytes.chunks(32 * 1024) {
-            let frame = Frame::Server(ServerMsg::StreamChunk { stream, data: chunk.to_vec() });
-            if let Err(e) = send(socket, &frame) {
+            let frame = Frame::Server(ServerMsg::StreamChunk { stream, data: wire_bytes(chunk) });
+            if let Err(e) = self.send_frame(socket, &frame, cx) {
+                self.cancel.cancel();
                 *guard = None;
                 return Err(e);
             }
@@ -226,16 +306,22 @@ impl Output {
         } else {
             Tty::NotTerminal
         };
-        let sink = |stream, channel| Out::with_sink_in(stream, tty, Sink(self.clone(), channel), heap.shared());
-        (sink(Stream::Out, OutputStream::Stdout), sink(Stream::Err, OutputStream::Stderr))
+        let sink = |stream, channel, terminal| {
+            let mode = if terminal { tty } else { Tty::NotTerminal };
+            Out::with_sink_in(stream, mode, Sink(self.clone(), channel), heap.shared())
+        };
+        (
+            sink(Stream::Out, OutputStream::Stdout, io::stdout().is_terminal()),
+            sink(Stream::Err, OutputStream::Stderr, io::stderr().is_terminal()),
+        )
     }
 }
 
 struct Sink(Output, OutputStream);
 
 impl OutSink for Sink {
-    fn write_chunk(&self, _: &bstd::Cx, bytes: &[u8]) -> Result<(), &'static str> {
-        self.0.write(self.1, bytes).map_err(|_| "blazed client output failed")
+    fn write_chunk(&self, cx: &bstd::Cx, bytes: &[u8]) -> Result<(), &'static str> {
+        self.0.write(self.1, bytes, Some(cx)).map_err(|_| "blazed client output failed")
     }
 }
 
@@ -247,43 +333,62 @@ fn request(socket: &mut UnixStream) -> io::Result<ClientMsg> {
 }
 
 fn handle(
+    cancel: bstd::procs::CancelToken,
     socket: &mut UnixStream,
     endpoint: &Endpoint,
     state: &mut DaemonWarmState,
-    run: &mut impl FnMut(&Request, &Output) -> io::Result<i32>,
+    run: &mut impl FnMut(Request, &Output, [OwnedFd; 3]) -> io::Result<i32>,
 ) -> io::Result<bool> {
     verify_peer(socket)?;
     let reply = handshake(&request(socket)?, &endpoint.build_id, &endpoint.store_id, std::process::id()).map_err(invalid)?;
     let accepted = matches!(reply, ServerMsg::HelloAck { .. });
     send(socket, &Frame::Server(reply))?;
     let msg = request(socket)?;
-    // Explicit start can retire an incompatible instance. A rejection
+    // A client can retire an incompatible instance. A rejection
     // never grants permission to run a command or inspect its state.
-    if !accepted && msg != ClientMsg::Shutdown {
+    if !accepted && !matches!(msg, ClientMsg::Shutdown) {
         return Err(invalid(ProtocolError::HandshakeMismatch));
     }
     let reply = match msg {
         ClientMsg::Shutdown => return Ok(true),
-        ClientMsg::Status => {
-            state.watcher.poll(&mut state.dirty);
-            ServerMsg::StatusReply(state.status(endpoint))
-        }
+        ClientMsg::Status => ServerMsg::StatusReply(state.status(endpoint)?),
         ClientMsg::RunRequest { cwd, argv, env_subset, tty_cols, color } => {
-            let output = Output(Arc::new(Mutex::new(Some(socket.try_clone()?))));
-            let result = state.prepare(endpoint, Path::new(&cwd), &argv).and_then(|(cwd, workers)| {
-                let input = Request { cwd, argv, env_subset, tty_cols, color, workers };
-                run(&input, &output)
-            });
-            output.finish()?;
-            match result {
-                Ok(code) => {
-                    state.requests = state.requests.saturating_add(1);
-                    ServerMsg::Exit { code }
+            // Drain the commit marker even on refusal. Closing with unread
+            // rights can reset the stream before the client sees REFUSED.
+            socket.set_read_timeout(Some(TIMEOUT))?;
+            let descriptors = super::protocol::receive_stdio(socket)?;
+            Output::during(socket, cancel, |output| {
+                let argv: Vec<String> = argv.into_iter().map(|arg| arg.as_str().to_owned()).collect();
+                let result = state.prepare(endpoint, Path::new(cwd.as_str()), &argv)
+                    .map_err(|_| io::Error::other(Refused))
+                    .and_then(|(cwd, selected)| {
+                        let coverage = match &selected.target {
+                            Target::Workspace => Some(state.coverage.clone()),
+                            Target::Remote => None,
+                        };
+                        let env_subset = env_subset.into_iter()
+                            .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
+                            .collect();
+                        let request = Request { route: selected, cwd, argv, env_subset, tty_cols, color, coverage };
+                        run(request, output, descriptors)
+                    });
+                match result {
+                    Ok(code) => {
+                        state.requests = state.requests.saturating_add(1);
+                        ServerMsg::Exit { code }
+                    }
+                    Err(e) if e.get_ref().map_or(false, |source| source.is::<Refused>()) =>
+                        ServerMsg::Error { message: text(REFUSED) },
+                    Err(e) => {
+                        // A failed command may have left process-wide cwd or stdio attached.
+                        // Retire this generation even if sending the reply also fails.
+                        let message = format!("blazed command failed: {e}");
+                        state.command_error = Some(e);
+                        ServerMsg::Error { message: text(&message) }
+                    }
                 }
-                Err(e) if e.get_ref().is_some_and(|source| source.is::<Refused>()) =>
-                    ServerMsg::Error { message: REFUSED.into() },
-                Err(e) => ServerMsg::Error { message: format!("blazed command failed: {e}") },
-            }
+            })?;
+            return Ok(false);
         }
         ClientMsg::Hello { .. } | ClientMsg::StdinChunk { .. } | ClientMsg::StdinEof =>
             return Err(invalid(ProtocolError::UnexpectedMessage)),
@@ -293,24 +398,27 @@ fn handle(
 }
 
 pub(super) fn serve(
+    os: &'static bstd::entry::Os,
+    cancel: bstd::procs::CancelToken,
     endpoint: &Endpoint,
     idle: Duration,
-    mut run: impl FnMut(&Request, &Output) -> io::Result<i32>,
+    mut run: impl FnMut(Request, &Output, [OwnedFd; 3]) -> io::Result<i32>,
 ) -> io::Result<()> {
-    let mut state = DaemonWarmState::new(endpoint, idle)?;
+    let mut state = DaemonWarmState::new(os, endpoint, idle)?;
     let mut bound = Bound::bind(endpoint)?;
-    let cancel = bstd::procs::CancelToken::active();
     let mut last = Instant::now();
     while !cancel.is_cancelled() && last.elapsed() < idle {
-        state.watcher.poll(&mut state.dirty);
         match bound.listener.accept() {
             Ok((mut socket, _)) => {
                 socket.set_nonblocking(false)?;
                 // No mutable state crosses an unwind: discard the whole
                 // resident generation and let Bound release the endpoint.
                 let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle(&mut socket, endpoint, &mut state, &mut run)
+                    handle(cancel, &mut socket, endpoint, &mut state, &mut run)
                 })).map_err(|_| io::Error::other("blazed request panicked, discarding warm state"))?;
+                if let Some(error) = state.command_error.take() {
+                    return Err(error);
+                }
                 match handled {
                     Ok(true) => {
                         // An acknowledged stop permits immediate restart.

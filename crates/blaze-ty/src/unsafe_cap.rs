@@ -366,7 +366,7 @@ impl fmt::Display for WxPerm {
 pub enum SafetyPredicate {
     /// `0 <= idx < len`: index `idx` is strictly within the container's symbolic length `len`.
     InBounds { idx: SafetyPlace, len: SymLen },
-    /// `ptr as usize % align == 0`: raw pointer `ptr` is aligned to `align` bytes (power of two).
+    /// `ptr.addr() % align == 0`: raw pointer `ptr` is aligned to `align` bytes (power of two).
     Aligned { ptr: SafetyPlace, align: u32 },
     /// `!ptr.is_null()`: raw pointer `ptr` is non-null.
     NonNull { ptr: SafetyPlace },
@@ -480,7 +480,8 @@ impl Ord for DischargeTier {
                     Ordering::Equal
                 }
             }
-            ord => ord,
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
         }
     }
 }
@@ -545,15 +546,21 @@ impl<A: Allocator> SafetyContract<A> {
         obligations: &[SafetyPredicate],
         alloc: A,
     ) -> Self {
-        let mut vec = Vec::with_capacity_in(obligations.len(), alloc);
-        vec.extend_from_slice(obligations);
-        Self { required_caps, obligations: vec }
+        let mut contract = Self {
+            required_caps,
+            obligations: Vec::with_capacity_in(obligations.len(), alloc),
+        };
+        for &predicate in obligations {
+            contract.push_obligation(predicate);
+        }
+        contract
     }
 
-    /// Appends a [`SafetyPredicate`] precondition to this contract.
+    /// Include the hazard until the discharge pass proves it can be elided.
     #[inline]
     pub fn push_obligation(&mut self, predicate: SafetyPredicate) {
         self.obligations.push(predicate);
+        self.required_caps = self.required_caps.union(predicate.required_cap());
     }
 
     /// Borrowed slice of all structured preconditions in this contract.
@@ -602,13 +609,21 @@ impl ContractVerdict {
     /// Returns `true` iff every obligation was statically discharged at compile time.
     #[inline]
     pub const fn is_discharged_statically(self) -> bool {
-        matches!(self, ContractVerdict::DischargedStatically { .. })
+        match self {
+            ContractVerdict::DischargedStatically { tier } => tier.is_static(),
+            ContractVerdict::NeedsRuntimeAssert { .. }
+            | ContractVerdict::CapabilityDenied { .. } => false,
+        }
     }
 
     /// Returns `true` iff the contract fell back to a debug/DST runtime assertion.
     #[inline]
     pub const fn needs_runtime_assert(self) -> bool {
-        matches!(self, ContractVerdict::NeedsRuntimeAssert { .. })
+        match self {
+            ContractVerdict::DischargedStatically { tier } => !tier.is_static(),
+            ContractVerdict::NeedsRuntimeAssert { .. } => true,
+            ContractVerdict::CapabilityDenied { .. } => false,
+        }
     }
 
     /// Returns `true` iff capability checking refused the operation.
@@ -621,6 +636,9 @@ impl ContractVerdict {
 impl fmt::Display for ContractVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            ContractVerdict::DischargedStatically { tier: DischargeTier::RuntimeAssert } => {
+                f.write_str("invalid static discharge: runtime assertion required")
+            }
             ContractVerdict::DischargedStatically { tier } => {
                 write!(f, "discharged statically via {tier}")
             }
@@ -648,6 +666,28 @@ mod tests {
         CapParseError, CapabilityDeniedError, ContractVerdict, DischargeTier, SafetyContract,
         SafetyPlace, SafetyPredicate, UnsafeCapError, UnsafeCapSet, WxPerm,
     };
+
+    #[test]
+    fn obligations_cannot_omit_their_hazards_from_declared_caps() {
+        let h = heap();
+        let mut contract = SafetyContract::with_obligations_in(
+            UnsafeCapSet::FFI,
+            &[SafetyPredicate::Initialized { place: SafetyPlace(1) }],
+            h.alloc(),
+        );
+        assert_eq!(contract.missing_caps(UnsafeCapSet::FFI), UnsafeCapSet::INIT);
+        contract.push_obligation(SafetyPredicate::NonNull { ptr: SafetyPlace(2) });
+        let granted = UnsafeCapSet::FFI.union(UnsafeCapSet::INIT);
+        assert_eq!(contract.missing_caps(granted), UnsafeCapSet::RAW_PTR);
+        assert!(contract.check_capabilities(granted).is_err());
+    }
+
+    #[test]
+    fn runtime_tier_cannot_certify_static_discharge() {
+        let verdict = ContractVerdict::DischargedStatically { tier: DischargeTier::RuntimeAssert };
+        assert!(!verdict.is_discharged_statically());
+        assert!(verdict.needs_runtime_assert());
+    }
 
     #[test]
     fn least_privilege_bounds_denies_ffi_transmute_asm_and_other_caps() {

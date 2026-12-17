@@ -10,7 +10,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn check(m1: i8, big: i32, max: u64, b: u8, wide: i64) -> i32 {
     if m1 as u8 != 255 {

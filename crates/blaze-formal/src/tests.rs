@@ -13,7 +13,7 @@ use core::mem;
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 use blaze_text::{Put, Show, Shown, Writes};
 
@@ -53,7 +53,7 @@ enum FormalBroken {
     /// Rely-Guarantee accepted a program whose thread `guarantee_i` violated peer `rely_j`.
     RgAcceptedBrokenInterference,
     /// Unexpected internal error during simulation.
-    InternalError,
+    InternalError(crate::FormalError),
 }
 
 impl Show for FormalBroken {
@@ -77,8 +77,9 @@ impl Show for FormalBroken {
             FormalBroken::RgAcceptedBrokenInterference => {
                 out.str("Rely-Guarantee accepted broken guarantee <= rely interference");
             }
-            FormalBroken::InternalError => {
-                out.str("unexpected internal error");
+            FormalBroken::InternalError(cause) => {
+                out.str("unexpected octagon error: ");
+                cause.show(out);
             }
         }
     }
@@ -99,6 +100,146 @@ blaze_sim::plants! {
 // ================================================================================================
 
 #[test]
+fn octagon_extreme_bounds_transfers_and_witnesses() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        match Octagon::top(u16::MAX, alloc) {
+            Ok(oct) => {
+                oct.drop_with(alloc);
+                panic!("oversized dense DBM accepted");
+            }
+            Err(err) => assert_eq!(err, crate::FormalError::LimitExceeded { limit: 1 << 20 }),
+        }
+        let Ok(bottom) = Octagon::bottom(u16::MAX, alloc) else { panic!("sparse bottom") };
+        bottom.drop_with(alloc);
+        let x = VarId(0);
+        let y = VarId(1);
+        let Ok(oct) = Octagon::top(2, alloc) else { panic!("top") };
+        let mut oct = LinearGuard::new(oct, |o| o.drop_with(alloc));
+        assert_eq!(oct.entry(usize::MAX, 1), crate::Bound::PosInf);
+        assert_eq!(oct.entails(OctConstraint::Upper { var: x, bound: i64::MAX - 1 }), Ok(false));
+        assert_eq!(oct.entails(OctConstraint::Lower { var: x, bound: i64::MIN + 1 }), Ok(false));
+        let diff = OctConstraint::Diff { lhs: x, rhs: y, bound: i64::MIN };
+        assert_eq!(diff.negate(), Some(OctConstraint::Diff { lhs: y, rhs: x, bound: i64::MAX }));
+        let offset = OctConstraint::EqOffset { lhs: x, rhs: y, offset: i64::MIN };
+        assert_eq!(oct.add_constraint(offset), Ok(()));
+        oct.close();
+        assert_eq!(oct.entails(offset), Ok(true));
+        assert!(!oct.contains_point(&[i64::MIN, 1]));
+        let Ok(Some(point)) = oct.sample_point(alloc) else {
+            panic!("expected representable point");
+        };
+        assert!(offset.holds_on(point.as_slice()));
+        point.drop_with(Erased::new(alloc.alloc()).handle());
+
+        assert_eq!(oct.assign(OctAssign::Const { dst: x, value: i64::MIN }), Ok(()));
+        let op = OctAssign::NegAddConst { dst: y, src: x, delta: i64::MIN };
+        let mut vals = [i64::MIN, 1];
+        assert!(op.eval_concrete(&mut vals));
+        assert_eq!(vals, [i64::MIN, 0]);
+        assert_eq!(oct.assign(op), Ok(()));
+        assert!(oct.contains_point(&vals));
+        assert_eq!(oct.interval(y), Ok((Some(0), Some(0))));
+        assert!(oct.prove_bounds_check(x, 0, y).is_err());
+        assert_eq!(oct.assign(OctAssign::NegAddConst { dst: x, src: x, delta: i64::MIN }), Ok(()));
+        assert_eq!(oct.assign(OctAssign::AddConst { dst: x, src: x, delta: 7 }), Ok(()));
+        assert!(oct.is_closed());
+        assert!(oct.contains_point(&[7, 0]));
+        assert_eq!(oct.entails(OctConstraint::EqOffset { lhs: x, rhs: y, offset: 7 }), Ok(true));
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn octagon_wrapped_length_cannot_authorize_bounds_elision() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        let idx = VarId(0);
+        let len = VarId(1);
+        for (value, op) in [
+            (i64::MAX, OctAssign::AddConst { dst: len, src: len, delta: 1 }),
+            (i64::MIN, OctAssign::NegAddConst { dst: len, src: len, delta: 0 }),
+        ] {
+            let Ok(oct) = Octagon::top(2, alloc) else { panic!("top") };
+            let mut oct = LinearGuard::new(oct, |o| o.drop_with(alloc));
+            assert_eq!(oct.assign(OctAssign::Const { dst: idx, value: 0 }), Ok(()));
+            assert_eq!(oct.assign(OctAssign::Const { dst: len, value }), Ok(()));
+            assert_eq!(oct.assign(op), Ok(()));
+            // Both produce 2^63 over integers, but i64::MIN on a wrapping machine.
+            assert_eq!(oct.entails(OctConstraint::Lower { var: len, bound: 1 }), Ok(true));
+            let refused = Err(BoundsProofError::AssignmentMayWrap);
+            assert_eq!(oct.prove_bounds_check(idx, 1, len), refused);
+            assert_eq!(oct.add_constraint(OctConstraint::Upper { var: len, bound: 0 }), Ok(()));
+            oct.close();
+            assert!(oct.is_bottom());
+            assert_eq!(oct.prove_bounds_check(idx, 1, len), refused);
+
+            let Ok(safe) = Octagon::abstract_points(2, &[&[0, 1]], alloc) else { panic!("safe") };
+            let safe = LinearGuard::new(safe, |o| o.drop_with(alloc));
+            assert!(safe.prove_bounds_check(idx, 1, len).is_ok());
+            let Ok(joined) = oct.join(&safe, alloc) else { panic!("join") };
+            let joined = LinearGuard::new(joined, |o| o.drop_with(alloc));
+            assert_eq!(joined.prove_bounds_check(idx, 1, len), refused);
+            assert_eq!(joined.leq(&safe), Ok(false));
+            assert_ne!(joined.state_digest(), safe.state_digest());
+        }
+
+        // A lower bound alone cannot exclude MAX + 1. A strict relational
+        // upper bound is sufficient even if neither endpoint is constant.
+        let Ok(oct) = Octagon::top(3, alloc) else { panic!("top") };
+        let mut oct = LinearGuard::new(oct, |o| o.drop_with(alloc));
+        assert_eq!(oct.add_constraint(OctConstraint::Lower { var: idx, bound: 0 }), Ok(()));
+        let op = OctAssign::AddConst { dst: len, src: idx, delta: 1 };
+        let Ok(possible) = oct.clone_in(alloc) else { panic!("clone") };
+        let mut possible = LinearGuard::new(possible, |o| o.drop_with(alloc));
+        assert_eq!(possible.assign(op), Ok(()));
+        assert_eq!(possible.prove_bounds_check(idx, 1, len), Err(BoundsProofError::AssignmentMayWrap));
+        assert_eq!(
+            oct.add_constraint(OctConstraint::Diff { lhs: idx, rhs: VarId(2), bound: -1 }),
+            Ok(())
+        );
+        assert_eq!(oct.assign(op), Ok(()));
+        assert!(oct.prove_bounds_check(idx, 1, len).is_ok());
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn octagon_negative_odd_closure_join_and_narrowing() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        let x = VarId(0);
+        let Ok(left) = Octagon::top(1, alloc) else { panic!("top") };
+        let mut left = LinearGuard::new(left, |o| o.drop_with(alloc));
+        assert_eq!(
+            left.add_constraint(OctConstraint::SumUpper { lhs: x, rhs: x, bound: -3 }),
+            Ok(())
+        );
+        assert!(!left.is_tightly_strengthened());
+        left.close();
+        assert_eq!(left.interval(x), Ok((None, Some(-2))));
+        let Ok(right) = left.clone_in(alloc) else { panic!("clone") };
+        let mut right = LinearGuard::new(right, |o| o.drop_with(alloc));
+        assert_eq!(right.add_constraint(OctConstraint::Upper { var: x, bound: -4 }), Ok(()));
+        right.close();
+        let Ok(narrowed) = left.narrow(&right, alloc) else { panic!("narrow") };
+        let narrowed = LinearGuard::new(narrowed, |o| o.drop_with(alloc));
+        assert!(narrowed.contains_point(&[-2]));
+
+        assert_eq!(
+            left.add_constraint(OctConstraint::SumLower { lhs: x, rhs: x, bound: 3 }),
+            Ok(())
+        );
+        let Ok(joined) = left.join(&right, alloc) else { panic!("join") };
+        let joined = LinearGuard::new(joined, |o| o.drop_with(alloc));
+        assert_eq!(joined.leq(&right), Ok(true));
+        left.close();
+        assert!(left.is_bottom());
+    });
+    counting.assert_empty();
+}
+
+#[test]
 fn octagon_relational_bounds_check_elision_and_strengthening() {
     #[cfg(target_pointer_width = "64")]
     {
@@ -107,23 +248,27 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
     }
 
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let idx = VarId(0);
         let len = VarId(1);
 
         // Relational invariant `0 <= i` and `i + 4 <= n` (`n` completely unbounded — impossible
         // for interval analysis to prove!).
-        let mut oct = LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
-        oct.add_constraint(OctConstraint::Lower { var: idx, bound: 0 }).expect("idx >= 0");
-        oct.add_constraint(OctConstraint::Diff { lhs: idx, rhs: len, bound: -4 })
-            .expect("idx - len <= -4");
+        let Ok(oct) = Octagon::top(2, alloc) else { panic!("top") };
+        let mut oct = LinearGuard::new(oct, |o| o.drop_with(alloc));
+        assert_eq!(oct.add_constraint(OctConstraint::Lower { var: idx, bound: 0 }), Ok(()));
+        assert_eq!(
+            oct.add_constraint(OctConstraint::Diff { lhs: idx, rhs: len, bound: -4 }),
+            Ok(())
+        );
         oct.close();
         assert!(!oct.is_bottom());
         assert!(oct.is_tightly_strengthened());
 
         // Proves `0 <= i && i + 4 <= n`!
-        let proof = oct.prove_bounds_check(idx, 4, len).expect("must prove i + 4 <= n");
+        let Ok(proof) = oct.prove_bounds_check(idx, 4, len) else {
+            panic!("must prove i + 4 <= n");
+        };
         assert_eq!(proof.idx(), idx);
         assert_eq!(proof.width(), 4);
         assert_eq!(proof.len(), len);
@@ -131,40 +276,47 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
         assert_ne!(proof.digest(), crate::ProofDigest::ZERO);
 
         // Refuses `i + 5 <= n` (off-by-one caught!).
-        let err = oct.prove_bounds_check(idx, 5, len).expect_err("must refuse i + 5 <= n");
-        assert!(matches!(err, BoundsProofError::UpperBoundNotProved { width: 5, .. }));
+        assert!(matches!(
+            oct.prove_bounds_check(idx, 5, len),
+            Err(BoundsProofError::UpperBoundNotProved { width: 5, .. })
+        ));
 
         // Strengthening test: `0 <= idx <= 3` and `len >= 4` has no direct relational edge,
         // so ONLY tight strengthening deduces `idx - len <= -1` (proving `idx + 1 <= len`)!
-        let mut strengthened =
-            LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
-        strengthened
-            .add_constraint(OctConstraint::Lower { var: idx, bound: 0 })
-            .expect("lower");
-        strengthened
-            .add_constraint(OctConstraint::Upper { var: idx, bound: 3 })
-            .expect("upper");
-        strengthened
-            .add_constraint(OctConstraint::Lower { var: len, bound: 4 })
-            .expect("len >= 4");
+        let Ok(strengthened) = Octagon::top(2, alloc) else { panic!("top") };
+        let mut strengthened = LinearGuard::new(strengthened, |o| o.drop_with(alloc));
+        assert_eq!(
+            strengthened.add_constraint(OctConstraint::Lower { var: idx, bound: 0 }),
+            Ok(())
+        );
+        assert_eq!(
+            strengthened.add_constraint(OctConstraint::Upper { var: idx, bound: 3 }),
+            Ok(())
+        );
+        assert_eq!(
+            strengthened.add_constraint(OctConstraint::Lower { var: len, bound: 4 }),
+            Ok(())
+        );
         strengthened.close();
         assert!(strengthened.is_tightly_strengthened());
-        let p2 = strengthened
-            .prove_bounds_check(idx, 1, len)
-            .expect("strengthening must prove idx + 1 <= len");
+        let Ok(p2) = strengthened.prove_bounds_check(idx, 1, len) else {
+            panic!("strengthening must prove idx + 1 <= len");
+        };
         assert_eq!(p2.width(), 1);
 
         // Integer parity tightening: `v0 + v1 <= 1`, `v0 - v1 <= 0` => `2*v0 <= 1` => `v0 <= 0`!
-        let mut parity =
-            LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
-        parity
-            .add_constraint(OctConstraint::SumUpper { lhs: idx, rhs: len, bound: 1 })
-            .expect("sum");
-        parity
-            .add_constraint(OctConstraint::Diff { lhs: idx, rhs: len, bound: 0 })
-            .expect("diff");
+        let Ok(parity) = Octagon::top(2, alloc) else { panic!("top") };
+        let mut parity = LinearGuard::new(parity, |o| o.drop_with(alloc));
+        assert_eq!(
+            parity.add_constraint(OctConstraint::SumUpper { lhs: idx, rhs: len, bound: 1 }),
+            Ok(())
+        );
+        assert_eq!(
+            parity.add_constraint(OctConstraint::Diff { lhs: idx, rhs: len, bound: 0 }),
+            Ok(())
+        );
         parity.close();
-        assert!(parity.entails(OctConstraint::Upper { var: idx, bound: 0 }).expect("entails"));
+        assert_eq!(parity.entails(OctConstraint::Upper { var: idx, bound: 0 }), Ok(true));
     });
     counting.assert_empty();
 }
@@ -172,85 +324,83 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
 #[test]
 fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let i = VarId(0);
         let n = VarId(1);
 
         // Loop: `i = 0; assume(n >= 0); while i < n { i = i + 1; }`
         // Using threshold widening `nabla_T` with threshold 0 preserves `i - n <= 0` (`i <= n`)
         // in finitely many iterations, and narrowing recovers `0 <= i <= n`!
-        let mut inv = LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
-        inv.add_constraint(OctConstraint::EqConst { var: i, value: 0 }).expect("i == 0");
-        inv.add_constraint(OctConstraint::Lower { var: n, bound: 0 }).expect("n >= 0");
+        let Ok(inv) = Octagon::top(2, alloc) else { panic!("top") };
+        let mut inv = LinearGuard::new(inv, |o| o.drop_with(alloc));
+        assert_eq!(inv.add_constraint(OctConstraint::EqConst { var: i, value: 0 }), Ok(()));
+        assert_eq!(inv.add_constraint(OctConstraint::Lower { var: n, bound: 0 }), Ok(()));
         inv.close();
 
         let thresholds = [0i64, 1i64];
         let mut iter = 0u32;
         while iter < 16 {
-            let mut body = LinearGuard::new(inv.clone_in(&alloc).expect("clone"), |o| {
-                o.drop_with(&alloc);
-            });
+            let Ok(body) = inv.clone_in(alloc) else { panic!("clone") };
+            let mut body = LinearGuard::new(body, |o| o.drop_with(alloc));
             // Guard: `i < n`, i.e., `i - n <= -1`.
-            body.add_constraint(OctConstraint::Diff { lhs: i, rhs: n, bound: -1 })
-                .expect("guard");
+            assert_eq!(
+                body.add_constraint(OctConstraint::Diff { lhs: i, rhs: n, bound: -1 }),
+                Ok(())
+            );
             body.close();
             // Inside loop body, bounds check `0 <= i && i + 1 <= n` is provably elided!
             assert!(body.prove_bounds_check(i, 1, n).is_ok());
 
             // Step: `i = i + 1`.
-            body.assign(OctAssign::AddConst { dst: i, src: i, delta: 1 }).expect("inc");
+            assert_eq!(body.assign(OctAssign::AddConst { dst: i, src: i, delta: 1 }), Ok(()));
 
-            let joined =
-                LinearGuard::new(inv.join(&body, &alloc).expect("join"), |o| o.drop_with(&alloc));
-            if joined.leq(&inv).expect("leq") {
+            let Ok(joined) = inv.join(&body, alloc) else { panic!("join") };
+            let joined = LinearGuard::new(joined, |o| o.drop_with(alloc));
+            let Ok(stable) = joined.leq(&inv) else { panic!("leq") };
+            if stable {
                 break;
             }
-            let widened = inv.widen_thresholds(&joined, &thresholds, &alloc).expect("widen");
+            let Ok(widened) = inv.widen_thresholds(&joined, &thresholds, alloc) else {
+                panic!("widen");
+            };
             let old = replace_linear(&mut *inv, widened);
-            old.drop_with(&alloc);
+            old.drop_with(alloc);
             iter += 1;
         }
         assert!(iter < 16, "widening must converge in finitely many steps");
         inv.close();
 
         // One narrowing step to recover any tightened constraints.
-        let mut body_after =
-            LinearGuard::new(inv.clone_in(&alloc).expect("clone"), |o| o.drop_with(&alloc));
-        body_after
-            .add_constraint(OctConstraint::Diff { lhs: i, rhs: n, bound: -1 })
-            .expect("guard");
+        let Ok(body_after) = inv.clone_in(alloc) else { panic!("clone") };
+        let mut body_after = LinearGuard::new(body_after, |o| o.drop_with(alloc));
+        assert_eq!(
+            body_after.add_constraint(OctConstraint::Diff { lhs: i, rhs: n, bound: -1 }),
+            Ok(())
+        );
         body_after.close();
-        body_after
-            .assign(OctAssign::AddConst { dst: i, src: i, delta: 1 })
-            .expect("inc");
-        let mut init_copy =
-            LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
-        init_copy.add_constraint(OctConstraint::EqConst { var: i, value: 0 }).expect("i=0");
-        init_copy.add_constraint(OctConstraint::Lower { var: n, bound: 0 }).expect("n>=0");
+        assert_eq!(body_after.assign(OctAssign::AddConst { dst: i, src: i, delta: 1 }), Ok(()));
+        let Ok(init_copy) = Octagon::top(2, alloc) else { panic!("top") };
+        let mut init_copy = LinearGuard::new(init_copy, |o| o.drop_with(alloc));
+        assert_eq!(init_copy.add_constraint(OctConstraint::EqConst { var: i, value: 0 }), Ok(()));
+        assert_eq!(init_copy.add_constraint(OctConstraint::Lower { var: n, bound: 0 }), Ok(()));
         init_copy.close();
-        let next_f = LinearGuard::new(init_copy.join(&body_after, &alloc).expect("join"), |o| {
-            o.drop_with(&alloc);
-        });
-        let narrowed = LinearGuard::new(inv.narrow(&next_f, &alloc).expect("narrow"), |o| {
-            o.drop_with(&alloc);
-        });
+        let Ok(next_f) = init_copy.join(&body_after, alloc) else { panic!("join") };
+        let next_f = LinearGuard::new(next_f, |o| o.drop_with(alloc));
+        let Ok(narrowed) = inv.narrow(&next_f, alloc) else { panic!("narrow") };
+        let narrowed = LinearGuard::new(narrowed, |o| o.drop_with(alloc));
 
         // Final loop invariant entails `0 <= i` and `i <= n`!
-        assert!(narrowed.entails(OctConstraint::Lower { var: i, bound: 0 }).expect("0 <= i"));
-        assert!(
-            narrowed
-                .entails(OctConstraint::Diff { lhs: i, rhs: n, bound: 0 })
-                .expect("i <= n")
-        );
+        assert_eq!(narrowed.entails(OctConstraint::Lower { var: i, bound: 0 }), Ok(true));
+        assert_eq!(narrowed.entails(OctConstraint::Diff { lhs: i, rhs: n, bound: 0 }), Ok(true));
 
         // Negation transfer `v0 = -v0 + 10`: from `v0 == 3` yields `v0 == 7`.
-        let mut neg_oct =
-            LinearGuard::new(Octagon::top(1, &alloc).expect("top"), |o| o.drop_with(&alloc));
-        neg_oct.assign(OctAssign::Const { dst: VarId(0), value: 3 }).expect("const");
-        neg_oct
-            .assign(OctAssign::NegAddConst { dst: VarId(0), src: VarId(0), delta: 10 })
-            .expect("neg");
+        let Ok(neg_oct) = Octagon::top(1, alloc) else { panic!("top") };
+        let mut neg_oct = LinearGuard::new(neg_oct, |o| o.drop_with(alloc));
+        assert_eq!(neg_oct.assign(OctAssign::Const { dst: VarId(0), value: 3 }), Ok(()));
+        assert_eq!(
+            neg_oct.assign(OctAssign::NegAddConst { dst: VarId(0), src: VarId(0), delta: 10 }),
+            Ok(())
+        );
         assert!(neg_oct.contains_point(&[7]));
         assert!(!neg_oct.contains_point(&[6]));
     });
@@ -260,6 +410,52 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
 // ================================================================================================
 // 2. Size-Change Termination (SCT) Unit Tests
 // ================================================================================================
+
+#[test]
+fn sct_closure_requires_full_frontier_and_dense_work_budget() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let weak = CallArc {
+            src_param: ParamIdx(0),
+            dst_param: ParamIdx(0),
+            edge: ParamEdge::WeakDown,
+        };
+        let strict = CallArc { edge: ParamEdge::StrictDown, ..weak };
+        let calls = [
+            CallSpec { from: FuncId(1), to: FuncId(0), arcs: &[strict, weak] },
+            CallSpec { from: FuncId(0), to: FuncId(1), arcs: &[weak] },
+            CallSpec { from: FuncId(1), to: FuncId(0), arcs: &[strict] },
+        ];
+        let mut program = SctProgram { arities: &[1, 1], calls: &calls, max_closure_graphs: 0 };
+        // Two direct graphs, two strict self-cycles and the strict version of 0 -> 1.
+        for limit in [0, 1, 2, 3, 4] {
+            program.max_closure_graphs = limit;
+            assert_eq!(
+                verify_termination(&program),
+                Err(SctFailure::ClosureLimitExceeded { limit })
+            );
+        }
+        program.max_closure_graphs = 5;
+        let Ok(proof) = verify_termination(&program) else {
+            panic!("mixed strict and weak closure");
+        };
+        assert_eq!(proof.closure_size(), 5);
+        assert_eq!(proof.idempotent_cycles_checked(), 2);
+
+        let empty_loop = [CallSpec { from: FuncId(0), to: FuncId(0), arcs: &[] }];
+        let nullary = SctProgram { arities: &[0], calls: &empty_loop, max_closure_graphs: 1 };
+        assert_eq!(
+            verify_termination(&nullary),
+            Err(SctFailure::NonTerminatingCycle { func: FuncId(0) })
+        );
+        let huge = SctProgram { arities: &[u16::MAX], ..nullary };
+        assert_eq!(verify_termination(&huge), Err(SctFailure::SizeOverflow));
+        let cubic = SctProgram { arities: &[512], ..nullary };
+        assert_eq!(verify_termination(&cubic), Err(SctFailure::SizeOverflow));
+    }
+    counting.assert_empty();
+}
 
 #[test]
 fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
@@ -298,7 +494,9 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             calls: &ack_calls,
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
-        let ack_proof = verify_termination(&ack_prog).expect("Ackermann terminates");
+        let Ok(ack_proof) = verify_termination(&ack_prog) else {
+            panic!("Ackermann terminates");
+        };
         assert_eq!(ack_proof.func_count(), 1);
         assert!(ack_proof.idempotent_cycles_checked() >= 2);
 
@@ -317,8 +515,9 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             calls: &mutual_calls,
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
-        let mutual_proof =
-            verify_termination(&mutual_prog).expect("mutual even/odd terminates");
+        let Ok(mutual_proof) = verify_termination(&mutual_prog) else {
+            panic!("mutual even/odd terminates");
+        };
         assert_eq!(mutual_proof.func_count(), 2);
 
         // (c) Parameter-swapping terminating loop `f(x, y) -> f(y, x - 1)`:
@@ -395,6 +594,103 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
 // ================================================================================================
 
 #[test]
+fn tv_ub_requires_the_entire_path_and_preserves_guard_implication() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        // Both return zero. Only the target executes assume(0) on !a && b.
+        let ops = [IrOp::Param(0), IrOp::Param(1), IrOp::Const(0), IrOp::AssumeNonZero(ValId(2))];
+        let branch = |v: u16, t: u16| Terminator::Branch {
+            cond: ValId(v), then_bb: BlockId(t), else_bb: BlockId(3),
+        };
+        let ret = Terminator::Return(ValId(2));
+        let blocks = [
+            IrBlock { inst_start: 0, inst_len: 3, term: branch(0, 1) },
+            IrBlock { inst_start: 3, inst_len: 0, term: branch(1, 2) },
+            IrBlock { inst_start: 3, inst_len: 1, term: ret },
+            IrBlock { inst_start: 3, inst_len: 0, term: ret },
+        ];
+        let src = FuncIr { param_count: 2, insts: &ops, blocks: &blocks, entry: BlockId(0) };
+        let mut hoisted = blocks;
+        hoisted[0].term = branch(1, 2);
+        let dst = FuncIr { blocks: &hoisted, ..src };
+        assert_eq!(eval_ir(&src, &[0, 1]), EvalOutcome::Value(0));
+        assert_eq!(eval_ir(&dst, &[0, 1]), EvalOutcome::Ub);
+        assert_eq!(validate_transform(&src, &dst), Err(TvRejection::IntroducedUb));
+        let Ok(narrowed) = validate_transform(&dst, &src) else {
+            panic!("stronger guard removes UB");
+        };
+        let Ok(unchanged) = validate_transform(&dst, &dst) else {
+            panic!("identity");
+        };
+        assert_ne!(narrowed.after_digest(), unchanged.after_digest());
+        assert_ne!(narrowed.proof_digest(), unchanged.proof_digest());
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn tv_rejects_redefinition_bad_dead_edges_and_exhausted_walks() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let ops = [IrOp::Const(0)];
+        let ret = IrBlock { inst_start: 0, inst_len: 1, term: Terminator::Return(ValId(0)) };
+        let duplicate = [IrBlock { term: Terminator::Jump(BlockId(1)), ..ret }, ret];
+        let ir = FuncIr { param_count: 0, insts: &ops, blocks: &duplicate, entry: BlockId(0) };
+        assert_eq!(validate_transform(&ir, &ir), Err(TvRejection::InvalidIr));
+        assert_eq!(eval_ir(&ir, &[]), EvalOutcome::Invalid);
+        let dead_edge = [IrBlock {
+            term: Terminator::Branch { cond: ValId(0), then_bb: BlockId(2), else_bb: BlockId(1) },
+            ..ret
+        }, IrBlock { inst_len: 0, ..ret }];
+        let malformed = FuncIr { blocks: &dead_edge, ..ir };
+        assert_eq!(validate_transform(&malformed, &malformed), Err(TvRejection::InvalidIr));
+        assert_eq!(eval_ir(&malformed, &[]), EvalOutcome::Invalid);
+
+        let cycle = [IrBlock { inst_start: 0, inst_len: 0, term: Terminator::Jump(BlockId(0)) }];
+        let looping = FuncIr { blocks: &cycle, ..ir };
+        assert_eq!(validate_transform(&looping, &looping), Err(TvRejection::DepthExceeded));
+        assert_eq!(eval_ir(&looping, &[]), EvalOutcome::Invalid);
+
+        // Twenty independent branches fit the depth bound but have 2^20 paths.
+        // Each layer's two blocks both branch into the next pair.
+        let mut params = [IrOp::Const(0); 20];
+        let mut layers = [IrBlock { inst_len: 0, ..ret }; 41];
+        for (i, op) in (0u16..20).zip(params.iter_mut()) {
+            *op = IrOp::Param(i);
+        }
+        for (i, block) in (0u16..39).zip(layers.iter_mut()) {
+            let layer = (i + 1) / 2;
+            block.term = Terminator::Branch {
+                cond: ValId(layer),
+                then_bb: BlockId(2 * layer + 1),
+                else_bb: BlockId(2 * layer + 2),
+            };
+        }
+        layers[0].inst_len = 20;
+        let wide = FuncIr { param_count: 20, insts: &params, blocks: &layers, entry: BlockId(0) };
+        assert_eq!(validate_transform(&wide, &wide), Err(TvRejection::DepthExceeded));
+
+        // One block can still exhaust the recursive linear normalizer.
+        // Each distinct parameter adds a level to the canonical sum.
+        let mut sum = [IrOp::Const(0); 67];
+        for (i, op) in (0u16..67).zip(sum.iter_mut()) {
+            *op = if i < 34 {
+                IrOp::Param(i)
+            } else {
+                let prev = if i == 34 { 0 } else { i - 1 };
+                IrOp::Add(ValId(prev), ValId(i - 33))
+            };
+        }
+        let block = [IrBlock { inst_start: 0, inst_len: 67, term: Terminator::Return(ValId(66)) }];
+        let deep = FuncIr { param_count: 34, insts: &sum, blocks: &block, entry: BlockId(0) };
+        assert_eq!(validate_transform(&deep, &deep), Err(TvRejection::DepthExceeded));
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -439,7 +735,9 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
             entry: BlockId(0),
         };
 
-        let proof = validate_transform(&before, &after).expect("valid strength reduction");
+        let Ok(proof) = validate_transform(&before, &after) else {
+            panic!("valid strength reduction");
+        };
         assert_eq!(proof.before_digest(), digest_ir(&before));
         assert_eq!(proof.after_digest(), digest_ir(&after));
 
@@ -540,6 +838,22 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
         assert_eq!(eval_ir(&licm_src, &[10, 0]), EvalOutcome::Value(0));
         assert_eq!(eval_ir(&licm_bad, &[10, 0]), EvalOutcome::Ub);
 
+        // Even an unused result must preserve signed division and shift safety.
+        let zero = [IrOp::Const(0)];
+        let total = FuncIr { param_count: 0, insts: &zero, ..db_after };
+        let block = [IrBlock { inst_start: 0, inst_len: 4, term: Terminator::Return(ValId(0)) }];
+        for (rhs, op) in [
+            (-1, IrOp::SDiv(ValId(1), ValId(2))),
+            (0, IrOp::SDiv(ValId(1), ValId(2))),
+            (-1, IrOp::Shl(ValId(1), ValId(2))),
+            (64, IrOp::AShr(ValId(1), ValId(2))),
+        ] {
+            let ops = [IrOp::Const(0), IrOp::Const(i64::MIN), IrOp::Const(rhs), op];
+            let target = FuncIr { insts: &ops, blocks: &block, ..total };
+            assert_eq!(eval_ir(&target, &[]), EvalOutcome::Ub);
+            assert_eq!(validate_transform(&total, &target), Err(TvRejection::IntroducedUb));
+        }
+
         // (e) Value mismatch rewrite (`x * 3` -> `x << 2`) MUST be caught!
         let mul3_insts = [IrOp::Param(0), IrOp::Const(3), IrOp::Mul(ValId(0), ValId(1))];
         let shl2_insts = [IrOp::Param(0), IrOp::Const(2), IrOp::Shl(ValId(0), ValId(1))];
@@ -588,7 +902,9 @@ fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
             bad: &bad_safe,
             config: CegarConfig::DEFAULT,
         };
-        let outcome = verify_cegar(&safe_sys).expect("CEGAR must converge");
+        let Ok(outcome) = verify_cegar(&safe_sys) else {
+            panic!("CEGAR must converge");
+        };
         match outcome {
             CegarOutcome::Safe(proof) => {
                 assert!(proof.refinement_iterations() >= 1, "must refine from empty predicates");
@@ -617,13 +933,145 @@ fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
             bad: &bad_unsafe,
             config: CegarConfig::DEFAULT,
         };
-        let u_outcome = verify_cegar(&unsafe_sys).expect("CEGAR must find witness");
+        let Ok(u_outcome) = verify_cegar(&unsafe_sys) else {
+            panic!("CEGAR must find witness");
+        };
         match u_outcome {
             CegarOutcome::Safe(_) => panic!("unsafe system falsely proved safe"),
             CegarOutcome::Unsafe(cex) => {
                 let cex = LinearGuard::new(cex, |witness| witness.drop_with(handle));
                 assert_eq!(cex.transition_trace.as_slice(), &[0, 0, 0]);
                 assert_eq!(cex.final_state.as_slice(), &[3]);
+            }
+        }
+        // Truncating the third edge must never turn the witness into a proof.
+        for (config, expected) in [
+            (
+                CegarConfig { max_trace_len: 2, ..CegarConfig::DEFAULT },
+                crate::CegarError::Domain(crate::FormalError::LimitExceeded { limit: 2 }),
+            ),
+            (
+                CegarConfig { max_abstract_states: 0, ..CegarConfig::DEFAULT },
+                crate::CegarError::StateLimitExceeded { limit: 0 },
+            ),
+            (
+                CegarConfig { max_refinements: 0, ..CegarConfig::DEFAULT },
+                crate::CegarError::RefinementLimitExceeded { iterations: 0 },
+            ),
+        ] {
+            match verify_cegar(&CegarSystem { config, ..unsafe_sys }) {
+                Err(err) => assert_eq!(err, expected),
+                Ok(result) => {
+                    result.drop_with(handle);
+                    panic!("CEGAR ignored exhausted budget");
+                }
+            }
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn cegar_binds_transitions_and_validates_unreachable_operands() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let x = VarId(0);
+        let init = [OctConstraint::EqConst { var: x, value: 0 }];
+        let bad = [OctConstraint::Lower { var: x, bound: 2 }];
+        let mut first = crate::ProofDigest::ZERO;
+        for value in [0, 1] {
+            let updates = [OctAssign::Const { dst: x, value }];
+            let transitions = [CegarTransition { guard: &[], updates: &updates }];
+            let system = CegarSystem {
+                var_count: 1,
+                init: &init,
+                transitions: &transitions,
+                bad: &bad,
+                config: CegarConfig { max_trace_len: 0, ..CegarConfig::DEFAULT },
+            };
+            // Both loops close at the initial cube x <= 1 with no new node.
+            let Ok(outcome) = verify_cegar(&system) else { panic!("inductive boundary") };
+            match outcome {
+                CegarOutcome::Safe(proof) => {
+                    if value == 0 {
+                        first = proof.digest();
+                    } else {
+                        assert_ne!(first, proof.digest());
+                    }
+                }
+                CegarOutcome::Unsafe(cex) => {
+                    cex.drop_with(handle);
+                    panic!("unexpected counterexample");
+                }
+            }
+        }
+
+        // With only x <= 1 tracked, the increment reaches an unknown cube
+        // and the assignment reaches x >= 2, exceeding the two-state cap.
+        // The queued cube's spurious hit must not reset this limit.
+        let y = VarId(1);
+        let start = [init[0], OctConstraint::EqConst { var: y, value: 0 }];
+        let disabled = [OctConstraint::Lower { var: y, bound: 1 }];
+        let increment = [OctAssign::AddConst { dst: x, src: x, delta: 1 }];
+        let assign = [OctAssign::Const { dst: x, value: 2 }];
+        let choices = [
+            CegarTransition { guard: &disabled, updates: &increment },
+            CegarTransition { guard: &disabled, updates: &assign },
+        ];
+        let capped = CegarSystem {
+            var_count: 2,
+            init: &start,
+            transitions: &choices,
+            bad: &bad,
+            config: CegarConfig { max_abstract_states: 2, ..CegarConfig::DEFAULT },
+        };
+        match verify_cegar(&capped) {
+            Err(err) => assert_eq!(err, crate::CegarError::StateLimitExceeded { limit: 2 }),
+            Ok(result) => {
+                result.drop_with(handle);
+                panic!("spurious witness masked a truncated frontier");
+            }
+        }
+
+        let invalid = [OctAssign::Unknown { dst: VarId(1) }];
+        let transitions = [CegarTransition { guard: &bad, updates: &invalid }];
+        let system = CegarSystem {
+            var_count: 1,
+            init: &init,
+            transitions: &transitions,
+            bad: &bad,
+            config: CegarConfig::DEFAULT,
+        };
+        match verify_cegar(&system) {
+            Err(err) => assert_eq!(
+                err,
+                crate::CegarError::Domain(crate::FormalError::VarOutOfRange { var: 1, count: 1 })
+            ),
+            Ok(result) => {
+                result.drop_with(handle);
+                panic!("invalid dead update escaped validation");
+            }
+        }
+
+        // x <= -1 + i64::MIN has an integer solution but no encodable witness.
+        let too_small = [
+            OctConstraint::Upper { var: VarId(1), bound: -1 },
+            OctConstraint::Diff { lhs: x, rhs: VarId(1), bound: i64::MIN },
+        ];
+        let wide = CegarSystem {
+            var_count: 2,
+            init: &too_small,
+            transitions: &[],
+            bad: &[],
+            config: CegarConfig::DEFAULT,
+        };
+        match verify_cegar(&wide) {
+            Err(err) => assert_eq!(err, crate::CegarError::Domain(crate::FormalError::SizeOverflow)),
+            Ok(result) => {
+                result.drop_with(handle);
+                panic!("unrepresentable counterexample misclassified");
             }
         }
     }
@@ -635,10 +1083,97 @@ fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
 // ================================================================================================
 
 #[test]
+fn rely_guarantee_preserves_extreme_bounds_and_validates_disabled_steps() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        let x = VarId(0);
+        let havoc = [RgStep { guard: &[], updates: &[OctAssign::Unknown { dst: x }] }];
+        for obligation in [
+            RelationConstraint::MonotonicInc { var: x, min_delta: i64::MIN },
+            RelationConstraint::MonotonicDec { var: x, min_delta: i64::MIN },
+            RelationConstraint::Post(OctConstraint::Upper { var: x, bound: i64::MAX }),
+        ] {
+            let threads = [ThreadSpec {
+                pre: &[], post: &[], rely: &[], guarantee: &[obligation], steps: &havoc,
+            }];
+            let program = ConcurrentProgram { var_count: 1, init: &[], threads: &threads };
+            assert_eq!(
+                verify_rely_guarantee(&program, alloc),
+                Err(RgError::StepViolatesGuarantee { thread: 0, step: 0 })
+            );
+        }
+
+        let disabled = [RgStep {
+            guard: &[OctConstraint::Diff { lhs: x, rhs: x, bound: -1 }],
+            updates: &[OctAssign::Unknown { dst: VarId(1) }],
+        }];
+        let threads = [ThreadSpec {
+            pre: &[], post: &[], rely: &[], guarantee: &[], steps: &disabled,
+        }];
+        let program = ConcurrentProgram { var_count: 1, init: &[], threads: &threads };
+        assert_eq!(
+            verify_rely_guarantee(&program, alloc),
+            Err(RgError::Domain(crate::FormalError::VarOutOfRange { var: 1, count: 1 }))
+        );
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn rely_guarantee_seal_binds_initial_state_and_updates() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        let seal = |initial: i64, value: i64| {
+            let x = VarId(0);
+            let init = [OctConstraint::EqConst { var: x, value: initial }];
+            let steps = [RgStep { guard: &[], updates: &[OctAssign::Const { dst: x, value }] }];
+            let threads = [ThreadSpec {
+                pre: &[], post: &[], rely: &[], guarantee: &[], steps: &steps,
+            }];
+            let program = ConcurrentProgram { var_count: 1, init: &init, threads: &threads };
+            let Ok(proof) = verify_rely_guarantee(&program, alloc) else {
+                panic!("unconstrained thread");
+            };
+            proof.digest()
+        };
+        assert_ne!(seal(0, 1), seal(1, 1));
+        assert_ne!(seal(0, 1), seal(0, 2));
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn rely_guarantee_requires_stabilization_before_minting() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        // Each interference step erases one more upper bound, starting with x0.
+        let guard: [OctConstraint; 33] = core::array::from_fn(|i| {
+            let Ok(j) = u16::try_from(i) else { panic!("small index") };
+            OctConstraint::Upper { var: VarId(j), bound: 0 }
+        });
+        let rely: [RelationConstraint; 32] = core::array::from_fn(|i| {
+            let Ok(j) = u16::try_from(i) else { panic!("small index") };
+            RelationConstraint::PostMinusPre {
+                post_var: VarId(j + 1), pre_var: VarId(j), bound: 0,
+            }
+        });
+        let steps = [RgStep { guard: &guard, updates: &[] }];
+        let threads = [ThreadSpec {
+            pre: &[], post: &[], rely: &rely, guarantee: &[], steps: &steps,
+        }];
+        let program = ConcurrentProgram { var_count: 33, init: &[], threads: &threads };
+        assert_eq!(
+            verify_rely_guarantee(&program, alloc),
+            Err(RgError::Domain(crate::FormalError::LimitExceeded { limit: 32 }))
+        );
+    });
+    counting.assert_empty();
+}
+
+#[test]
 fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let c0 = VarId(0);
         let c1 = VarId(1);
 
@@ -700,7 +1235,9 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
             },
         ];
         let ok_prog = ConcurrentProgram { var_count: 2, init: &init, threads: &ok_threads };
-        let proof = verify_rely_guarantee(&ok_prog, &alloc).expect("valid compositional RG proof");
+        let Ok(proof) = verify_rely_guarantee(&ok_prog, alloc) else {
+            panic!("valid compositional RG proof");
+        };
         assert_eq!(proof.thread_count(), 2);
         assert_eq!(proof.steps_verified(), 2);
         assert_ne!(proof.digest(), crate::ProofDigest::ZERO);
@@ -731,7 +1268,7 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
         ];
         let bad_prog = ConcurrentProgram { var_count: 2, init: &init, threads: &bad_threads };
         assert_eq!(
-            verify_rely_guarantee(&bad_prog, &alloc),
+            verify_rely_guarantee(&bad_prog, alloc),
             Err(RgError::GuaranteeNotInRely { from_thread: 1, to_thread: 0 })
         );
 
@@ -755,7 +1292,7 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
         ];
         let viol_prog = ConcurrentProgram { var_count: 2, init: &init, threads: &viol_threads };
         assert_eq!(
-            verify_rely_guarantee(&viol_prog, &alloc),
+            verify_rely_guarantee(&viol_prog, alloc),
             Err(RgError::StepViolatesGuarantee { thread: 0, step: 0 })
         );
     });
@@ -765,6 +1302,80 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
 // ================================================================================================
 // 6. Stuttering Simulation Unit Tests
 // ================================================================================================
+
+#[test]
+fn stutter_catchup_must_preserve_choices_and_report_a_failing_edge() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let a = StateId(0);
+        let b = StateId(1);
+        let c = StateId(2);
+        let initial = [a];
+        let edges = [(a, b), (a, c)];
+        let implementation = Lts {
+            state_count: 3,
+            initial: &initial,
+            labels: &[ObsLabel(0), ObsLabel(1), ObsLabel(2)],
+            edges: &edges,
+        };
+        // The silent step to state 3 commits to c, losing the choice of b.
+        // The first edge to b is matched directly and cannot witness the refusal.
+        let split = [(a, b), (a, StateId(3)), (StateId(3), c)];
+        let spec = Lts {
+            state_count: 4,
+            initial: &initial,
+            labels: &[ObsLabel(0), ObsLabel(1), ObsLabel(2), ObsLabel(0)],
+            edges: &split,
+        };
+        let Ok(outcome) = verify_stuttering_simulation(&implementation, &spec) else {
+            panic!("split");
+        };
+        match outcome {
+            StutterOutcome::Refuted(cex) => assert_eq!(cex.witness_succ, Some(c)),
+            StutterOutcome::Refines(_) => panic!("silent prefix lost a branch"),
+        }
+        let restored = [(a, b), (a, StateId(3)), (StateId(3), c), (StateId(3), b)];
+        let complete = Lts { edges: &restored, ..spec };
+        assert!(matches!(
+            verify_stuttering_simulation(&implementation, &complete),
+            Ok(StutterOutcome::Refines(_))
+        ));
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn stutter_rejects_unmatched_cycles_and_exhausted_products() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let cycle = Lts {
+            state_count: 2,
+            initial: &[StateId(0)],
+            labels: &[ObsLabel(0), ObsLabel(0)],
+            edges: &[(StateId(0), StateId(1)), (StateId(1), StateId(0))],
+        };
+        let finite = Lts { edges: &[(StateId(0), StateId(1))], ..cycle };
+        assert!(matches!(
+            verify_stuttering_simulation(&cycle, &finite),
+            Ok(StutterOutcome::Refuted(_))
+        ));
+        assert!(matches!(
+            verify_stuttering_simulation(&cycle, &cycle),
+            Ok(StutterOutcome::Refines(_))
+        ));
+        let labels = [ObsLabel(0); 8193];
+        let large = Lts { state_count: 8193, labels: &labels, ..cycle };
+        assert!(matches!(
+            verify_stuttering_simulation(&large, &large),
+            Err(crate::StutterError::Domain(crate::FormalError::LimitExceeded { .. }))
+        ));
+    }
+    counting.assert_empty();
+}
 
 #[test]
 fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
@@ -800,7 +1411,9 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             labels: &vec_labels,
             edges: &vec_edges,
         };
-        let res = verify_stuttering_simulation(&vec_impl, &spec).expect("check");
+        let Ok(res) = verify_stuttering_simulation(&vec_impl, &spec) else {
+            panic!("check");
+        };
         match res {
             StutterOutcome::Refines(proof) => {
                 assert!(proof.relation_size() >= 2);
@@ -831,7 +1444,10 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             labels: &prep_labels,
             edges: &prep_edges,
         };
-        match verify_stuttering_simulation(&prep_impl, &short_spec).expect("prep") {
+        let Ok(outcome) = verify_stuttering_simulation(&prep_impl, &short_spec) else {
+            panic!("prep");
+        };
+        match outcome {
             StutterOutcome::Refines(proof) => {
                 assert_eq!(proof.max_stutter_rank(), 2);
             }
@@ -847,7 +1463,10 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             labels: &live_labels,
             edges: &live_edges,
         };
-        match verify_stuttering_simulation(&live_impl, &short_spec).expect("livelock") {
+        let Ok(outcome) = verify_stuttering_simulation(&live_impl, &short_spec) else {
+            panic!("livelock");
+        };
+        match outcome {
             StutterOutcome::Refines(_) => panic!("silent livelock must be refused"),
             StutterOutcome::Refuted(cex) => {
                 assert_eq!(cex.impl_state, StateId(0));
@@ -865,8 +1484,8 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             edges: &bad_edges,
         };
         assert!(matches!(
-            verify_stuttering_simulation(&bad_impl, &spec).expect("wrong output"),
-            StutterOutcome::Refuted(_)
+            verify_stuttering_simulation(&bad_impl, &spec),
+            Ok(StutterOutcome::Refuted(_))
         ));
     }
     counting.assert_empty();
@@ -881,8 +1500,8 @@ fn run_octagon_soundness_oracle(
     plant: impl Planted<FormalPlant>,
 ) -> Result<(), Broken<Shown<FormalBroken>>> {
     let counting = Counting::new(TestHeap);
-    let verdict = with_brand(|brand| -> Result<(), Broken<Shown<FormalBroken>>> {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let verdict = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broken<Shown<FormalBroken>>> {
+        let octagon_error = |cause| Broken::Oracle(Shown(FormalBroken::InternalError(cause)));
         let v0 = VarId(0);
         let v1 = VarId(1);
         let v2 = VarId(2);
@@ -901,24 +1520,24 @@ fn run_octagon_soundness_oracle(
         let mut concrete = p0;
 
         let mut oct = LinearGuard::new(
-            Octagon::abstract_points(3, &[&p0[..], &p1[..]], &alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-            |o| o.drop_with(&alloc),
+            Octagon::abstract_points(3, &[&p0[..], &p1[..]], alloc)
+                .map_err(octagon_error)?,
+            |o| o.drop_with(alloc),
         );
         // Also test unary-bound strengthening directly (so `SkipOctagonStrengthening` always trips!).
         let mut unary = LinearGuard::new(
-            Octagon::top(2, &alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-            |o| o.drop_with(&alloc),
+            Octagon::top(2, alloc)
+                .map_err(octagon_error)?,
+            |o| o.drop_with(alloc),
         );
         let a_hi = tape.int_in(0i64..=10, "a_hi");
         let b_lo = a_hi + tape.int_in(1i64..=10, "b_gap");
         unary
             .add_constraint(OctConstraint::Upper { var: v0, bound: a_hi })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         unary
             .add_constraint(OctConstraint::Lower { var: v1, bound: b_lo })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         unary.close_planted(plant);
         if !unary.is_tightly_strengthened() {
             return Err(Broken::Oracle(Shown(FormalBroken::OctagonNotTightlyClosed)));
@@ -945,7 +1564,7 @@ fn run_octagon_soundness_oracle(
             };
 
             if op.eval_concrete(&mut concrete) {
-                oct.assign(op).map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                oct.assign(op).map_err(octagon_error)?;
                 oct.close_planted(plant);
                 if !oct.is_tightly_strengthened() {
                     return Err(Broken::Oracle(Shown(FormalBroken::OctagonNotTightlyClosed)));
@@ -970,45 +1589,45 @@ fn run_octagon_soundness_oracle(
         // Widened fixpoint soundness over a concrete bounded loop `v0 = 0; while v0 < lim { v0 += 1 }`.
         let lim = tape.int_in(1i64..=12, "loop_lim");
         let mut loop_oct = LinearGuard::new(
-            Octagon::top(2, &alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-            |o| o.drop_with(&alloc),
+            Octagon::top(2, alloc)
+                .map_err(octagon_error)?,
+            |o| o.drop_with(alloc),
         );
         loop_oct
             .add_constraint(OctConstraint::EqConst { var: v0, value: 0 })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         loop_oct
             .add_constraint(OctConstraint::EqConst { var: v1, value: lim })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         loop_oct.close_planted(plant);
 
         let mut w_iter = 0u8;
         while w_iter < 12 {
             let mut body = LinearGuard::new(
                 loop_oct
-                    .clone_in(&alloc)
-                    .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-                |o| o.drop_with(&alloc),
+                    .clone_in(alloc)
+                    .map_err(octagon_error)?,
+                |o| o.drop_with(alloc),
             );
             body.add_constraint(OctConstraint::Diff { lhs: v0, rhs: v1, bound: -1 })
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                .map_err(octagon_error)?;
             body.close_planted(plant);
             body.assign(OctAssign::AddConst { dst: v0, src: v0, delta: 1 })
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                .map_err(octagon_error)?;
             let joined = LinearGuard::new(
                 loop_oct
-                    .join(&body, &alloc)
-                    .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-                |o| o.drop_with(&alloc),
+                    .join(&body, alloc)
+                    .map_err(octagon_error)?,
+                |o| o.drop_with(alloc),
             );
-            if joined.leq(&loop_oct).map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))? {
+            if joined.leq(&loop_oct).map_err(octagon_error)? {
                 break;
             }
             let widened = loop_oct
-                .widen_thresholds(&joined, &[0, 1], &alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                .widen_thresholds(&joined, &[0, 1], alloc)
+                .map_err(octagon_error)?;
             let old = replace_linear(&mut *loop_oct, widened);
-            old.drop_with(&alloc);
+            old.drop_with(alloc);
             w_iter += 1;
         }
         loop_oct.close_planted(plant);
@@ -1181,8 +1800,7 @@ fn run_all_controls_oracle(
     run_sct_soundness_oracle(tape, plant)?;
 
     let counting = Counting::new(TestHeap);
-    let rest = with_brand(|brand| -> Result<(), Broken<Shown<FormalBroken>>> {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let rest = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broken<Shown<FormalBroken>>> {
 
         // 3. Translation Validation UB-refinement control:
         //    `Add(a, b)` -> `AddNsw(a, b)` is UNSOUND on `(i64::MAX, k)` (`k >= 1`)!
@@ -1217,7 +1835,7 @@ fn run_all_controls_oracle(
             ThreadSpec { pre: &p0, post: &p0, rely: &r1, guarantee: &g1, steps: &[] },
         ];
         let prog = ConcurrentProgram { var_count: 1, init: &init, threads: &threads };
-        if verify_rely_guarantee_planted(&prog, &alloc, plant).is_ok() {
+        if verify_rely_guarantee_planted(&prog, alloc, plant).is_ok() {
             return Err(Broken::Oracle(Shown(FormalBroken::RgAcceptedBrokenInterference)));
         }
 

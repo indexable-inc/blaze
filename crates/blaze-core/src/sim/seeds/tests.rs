@@ -17,8 +17,27 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::*;
+use super::{
+    Broke, Capped, Counts, Duration, Effect, Ended, Failed, Fault, Fnv1a64, Given, GivenError,
+    LINE_MOST, Name, Plan, Replay, Run, Seeds, Sim, Trace, World, fmt, one, run,
+};
 use crate::{Done, Driver, FileName, Tag, sim::Faults, wait::Deadline};
+
+#[test]
+fn capped_hash_ignores_formatter_boundaries() {
+    fn render(parts: &[&str]) -> (String, usize, u64) {
+        let mut text = String::new();
+        let mut line = Capped { out: &mut text, room: 2, more: 0, hash: Fnv1a64::new() };
+        for part in parts {
+            crate::ok(fmt::Write::write_str(&mut line, part));
+        }
+        let (more, hash) = (line.more, line.hash.get());
+        (text, more, hash)
+    }
+    let whole = render(&["aλ0123456789"]);
+    assert_eq!(whole, render(&["a", "λ01", "", "234567", "89"]));
+    assert_eq!(whole, (String::from("a"), 12, blaze_hash::fnv1a_64("λ0123456789".as_bytes())));
+}
 
 const RECORD: usize = 8;
 
@@ -78,7 +97,7 @@ impl Machine {
 }
 
 fn name(raw: &str) -> FileName {
-    FileName::new(raw).expect("a test's file name")
+    crate::some(FileName::new(raw))
 }
 
 /// One start of the ledger: recovery, then [`BATCH`] more records.
@@ -94,24 +113,24 @@ fn ledger(machine: &mut Machine) -> Result<(), Stop> {
     // Recovery. The oracle: every record the commit counts is in the log, whole.
     let committed = match read(machine, &commit)?.as_slice() {
         [] => 0,
-        bytes => u64::from_le_bytes(bytes.try_into().expect("the commit record is whole or not there")),
+        bytes => u64::from_le_bytes(crate::ok(bytes.try_into())),
     };
     let held = read(machine, &log)?;
     for record in 0..committed {
-        let at = record as usize * RECORD;
+        let at = crate::ok(usize::try_from(record)) * RECORD;
         assert!(
-            held.get(at..at + RECORD) == Some(&[record as u8 + 1; RECORD]),
+            held.get(at..at + RECORD) == Some(&[record.to_le_bytes()[0] + 1; RECORD]),
             "record {record} of the {committed} committed is lost or torn: the log holds {} bytes",
             held.len()
         );
     }
-    let kept = committed * RECORD as u64;
-    if held.len() as u64 > kept {
+    let kept = committed * crate::wide_len(RECORD);
+    if crate::wide_len(held.len()) > kept {
         // clone: the effect's name, a refcount.
         machine.call(|tag| Effect::Truncate { file: log.clone(), len: kept, tag })?;
     }
     for record in committed..committed + BATCH {
-        let bytes = vec![record as u8 + 1; RECORD];
+        let bytes = vec![record.to_le_bytes()[0] + 1; RECORD];
         // clone: the effect's name, a refcount.
         machine.call(|tag| Effect::Append { file: log.clone(), bytes, tag })?;
         // clone: the effects' names, refcounts.
@@ -177,7 +196,7 @@ fn boot(plant: Plant) -> impl FnMut(u64) -> Ledger {
 fn caught(plant: Plant, seeds: Seeds) -> (Failed, Run) {
     match run(seeds, Given::NOTHING, NAME, boot(plant)) {
         Err(failed) => {
-            let broke = failed.broke().expect("a seed broke").clone(); // clone: a test's copy
+            let broke = crate::some(failed.broke()).clone(); // clone: a test's copy
             (failed, broke)
         }
         Ok(passed) => panic!(
@@ -229,13 +248,13 @@ fn the_printed_seed_replays_to_the_same_failure() {
     for plant in [Plant::CommitBeforeSync, Plant::FailedSyncIgnored] {
         let (failed, broke) = caught(plant, Seeds::DEFAULT);
         let printed = failed.to_string();
-        let line = printed.lines().last().expect("the replay line");
+        let line = crate::some(printed.lines().last());
         let given = line
             .strip_prefix("replay: BLAZE_SIM_SEED=")
             .and_then(|rest| rest.split_once(' '))
             .unwrap_or_else(|| panic!("no replay line: {line}"));
         assert_eq!(given.1, "blaze test -p blaze-core sim::seeds::tests::ledger -- --exact");
-        let given = Given::read(Some(given.0), None).expect("a seed");
+        let given = crate::ok(Given::read(Some(given.0), None));
         assert_eq!(given.seed, Some(broke.plan.seed));
         let replayed = match run(Seeds::DEFAULT, given, NAME, boot(plant)) {
             Err(Failed::Seed { at: 1, of: 1, run, replay: Replay::Same, .. }) => *run,
@@ -354,14 +373,14 @@ fn a_run_that_tests_nothing_and_one_that_never_ends_well_fail_by_name() {
     assert!(idle.to_string().contains("asked the simulation for nothing in any of its 256 seeds"), "{idle}");
 
     let gave_up = run(Seeds::DEFAULT, Given::NOTHING, NAME, fixed(Ended::GaveUp("no room".to_owned()))).unwrap_err();
-    let broke = gave_up.broke().expect("a seed broke");
+    let broke = crate::some(gave_up.broke());
     let why = &broke.verdict.as_ref().unwrap_err().why;
     assert_eq!(why, "with no fault left to blame, the program gave up: no room");
     // Bounded: at most `restarts_most` starts under faults, and the one after they heal.
     assert!(broke.starts <= Seeds::DEFAULT.restarts_most + 1, "{gave_up}");
 
     let panicked = run(Seeds::DEFAULT, Given::NOTHING, NAME, fixed(Ended::Panicked("boom".to_owned()))).unwrap_err();
-    let broke = panicked.broke().expect("a seed broke");
+    let broke = crate::some(panicked.broke());
     assert_eq!(broke.verdict, Err(Broke { start: 1, why: "panicked: boom".to_owned() }));
 }
 

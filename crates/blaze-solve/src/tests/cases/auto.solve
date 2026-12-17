@@ -44,9 +44,44 @@ enum Mixed { u8 | Rc<u8> }
 goal Mixed: Send => no
 
 case auto_raw_ptr_pointee = structural_traits.rs::instantiate_constituent_tys_for_auto_trait
-# core's `impl<T: ?Sized> !Send for *const T` is not in this world: the structural rule
-# looks through the pointer to Rc<u8>, which is !Send.
+# No core pointer impls in this world. A Send pointee cannot make a raw pointer Send.
+struct Raw<T>(*const T)
 goal *const Rc<u8>: Send => no
+goal *const u8: Send => no
+goal *mut u8: Sync => no
+goal Raw<u8>: Send => no
+goal Raw<u8>: Sync => no
+
+case auto_shared_send_requires_sync = trait_goals.rs::consider_auto_trait_candidate
+struct Shared<T>(&'static T)
+struct Local
+impl !Send for Local
+goal &'static Cell<u8>: Send => no
+goal Shared<Cell<u8>>: Send => no
+goal &'static mut Cell<u8>: Send => yes
+goal Shared<Local>: Send => yes
+goal &'static mut Local: Send => no
+
+case auto_unpin_handles = trait_goals.rs::consider_auto_trait_candidate
+struct Pinned
+impl !Unpin for Pinned
+struct Handles<T>(*mut T, &'static T, PhantomData<T>)
+goal Pinned: Unpin => no
+goal *mut Pinned: Unpin => yes
+goal &'static Pinned: Unpin => yes
+goal &'static mut Pinned: Unpin => yes
+# PhantomData models ownership of its argument for Unpin.
+goal PhantomData<Pinned>: Unpin => no
+goal Handles<Pinned>: Unpin => no
+goal Handles<u8>: Unpin => yes
+
+case auto_negative_impl_through_phantom_cycle = trait_goals.rs::consider_auto_trait_candidate
+auto trait Freeze
+struct UnsafeCell<T>(T)
+impl<T> !Freeze for UnsafeCell<T>
+struct Link<T>(Option<Box<Link<T>>>, PhantomData<T>)
+goal Link<UnsafeCell<u8>>: Freeze => no
+goal Link<u8>: Freeze => yes
 
 case auto_fn_def_yes = structural_traits.rs::instantiate_constituent_tys_for_auto_trait
 goal fn#foo: Send => yes
@@ -95,6 +130,15 @@ goal Cell<Rc<u8>>: Send => no
 
 case auto_explicit_negative_cell_sync_no = trait_goals.rs::disqualify_auto_trait_candidate_due_to_possible_impl
 goal Cell<u8>: Sync => no
+
+case auto_projected_negative_impl_through_opaque = structural.rs::step_auto_in
+# The prelude's impl<T> !Send for Rc<T> must survive both normalization and hiding.
+opaque HiddenRc: Clone = <Vec<Rc<u8>> as Iterator>::Item
+opaque HiddenString: Clone = <Vec<String> as Iterator>::Item
+goal <Vec<Rc<u8>> as Iterator>::Item: Send => no
+goal opaque#HiddenRc: Send => no
+goal <Vec<String> as Iterator>::Item: Send => yes
+goal opaque#HiddenString: Send => yes
 
 case auto_local_negative_impl_no = trait_goals.rs::disqualify_auto_trait_candidate_due_to_possible_impl
 auto trait Marker

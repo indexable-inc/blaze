@@ -16,7 +16,7 @@
 
 use super::engine_answer_rows_tests::with_store;
 use super::engine_check_tests::engine_from;
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, engine_check, write};
 
 use blaze_drive::{Kind, Name};
 use blaze_engine::Stage;
@@ -154,7 +154,8 @@ fn stored_facts(io: &Io) -> std::vec::Vec<(Name, std::vec::Vec<u8>)> {
             };
             let payload = match blaze_drive::record::open(held.bytes) {
                 Ok(blaze_drive::record::Stored::Whole(view)) => view.payload.to_vec(),
-                _ => panic!("{name:?}: its facts record is no whole drive record"),
+                Ok(blaze_drive::record::Stored::Shape(_)) => panic!("{name:?}: its facts record is no whole drive record"),
+                Err(e) => panic!("{name:?}: cannot open its facts record: {e:?}"),
             };
             found.push((*name, payload));
         }
@@ -165,7 +166,7 @@ fn stored_facts(io: &Io) -> std::vec::Vec<(Name, std::vec::Vec<u8>)> {
 /// The Bodies stage's entered tasks and puts of a request.
 fn bodies_counts(checked: &engine_check::Checked) -> (usize, usize) {
     let stage = Stage::Bodies.index();
-    (checked.stages[stage].entered as usize, checked.records.lines[stage].puts as usize)
+    (bstd::int::idx(checked.stages[stage].entered), usize::try_from(checked.records.lines[stage].puts).expect("fixture index fits usize"))
 }
 
 /// Expected: (b) after a fresh check, a record a body, `Clean` for `good` and `Errors { errors:

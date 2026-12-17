@@ -44,6 +44,8 @@ pub(crate) enum ReadAllLent {
 }
 
 use super::{Backend, Ends, Io, Reach, World, change, touch};
+#[cfg(target_os = "linux")]
+use crate::rt::retry_intr;
 use crate::{Stopped, cx::Cx};
 
 /// Where a world's clock is read.
@@ -116,6 +118,8 @@ pub(super) struct PollWake {
     pub(super) poll_waiters: AtomicU32,
     /// Whether a thread is currently inside `driver.poll`.
     pub(super) polling: AtomicBool,
+    /// A queued poller might already have a completion behind the world lock.
+    pub(super) buffered: AtomicBool,
     /// Current poller's deadline in nanoseconds (`u64::MAX` for `Deadline::NEVER`).
     pub(super) poll_until_ns: AtomicU64,
     /// Earliest deadline (nanos) of any waiting poller, reset when a poller enters `driver.poll`.
@@ -135,6 +139,7 @@ impl PollWake {
             urgent_waiters: AtomicU32::new(0),
             poll_waiters: AtomicU32::new(0),
             polling: AtomicBool::new(false),
+            buffered: AtomicBool::new(false),
             poll_until_ns: AtomicU64::new(u64::MAX),
             min_waiter_ns: AtomicU64::new(u64::MAX),
             acquires: AtomicU64::new(0),
@@ -144,9 +149,9 @@ impl PollWake {
 
     #[inline]
     pub(super) fn note_acquire(&self) {
-        self.acquires.fetch_add(1, Ordering::Release);
+        self.acquires.fetch_add(1, Ordering::SeqCst);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if self.handoff_waiters.load(Ordering::Acquire) > 0 {
+        if self.handoff_waiters.load(Ordering::SeqCst) > 0 {
             blaze_core::wait::wake_shared(&self.acquires);
         }
     }
@@ -719,7 +724,10 @@ impl Io {
         let ns = u64::try_from(self.now().saturating_sub(began).as_nanos()).unwrap_or(u64::MAX);
         cx.on_worker(|w| w.meter().call_took(kind, ns));
         Some(Ok(match read {
-            LentRead::Read { len } => ReadAllLent::Read(len as usize),
+            LentRead::Read { len } => match usize::try_from(len) {
+                Ok(len) => ReadAllLent::Read(len),
+                Err(_) => return Some(Err(Stopped::OutOfMemory { arena, asked: usize::MAX })),
+            },
             LentRead::NoRoom { len } => {
                 let asked = usize::try_from(len).unwrap_or(usize::MAX);
                 return Some(Err(Stopped::OutOfMemory { arena, asked }));
@@ -777,12 +785,8 @@ fn linux_statx_at(dir: blaze_sys::Fd, leaf_with_nul: &[u8]) -> blaze_core::Stamp
         return blaze_core::Stamp::UNKNOWN;
     };
     let flags = linux::AtFlags::NO_FOLLOW | linux::AtFlags::from_bits(LINUX_AT_STATX_DONT_SYNC);
-    let stat = match linux::statx(
-        dir,
-        blaze_sys::Path::new(leaf),
-        flags,
-        linux::StatxMask::from_bits(LINUX_STATX_STAMP),
-    ) {
+    let mask = linux::StatxMask::from_bits(LINUX_STATX_STAMP);
+    let stat = match retry_intr(|| linux::statx(dir, blaze_sys::Path::new(leaf), flags, mask)) {
         Ok(stat) => stat,
         Err(errno) => return linux_stamp_of_errno(errno),
     };
@@ -818,14 +822,11 @@ fn linux_stamp_into(root: blaze_sys::Fd, names: &blaze_core::Names, mut put: imp
     for at in 0..count {
         let name = names.with_nul(at);
         let (up, leaf) = match name.iter().rposition(|&b| b == b'/') {
-            Some(slash) => match name.split_at_checked(slash) {
-                Some((head, tail)) => match tail.get(1..) {
-                    Some(rest) => (head, rest),
-                    None => (head, tail),
-                },
-                None => (&[][..], name),
-            },
-            None => (&[][..], name),
+            Some(slash) if slash < name.len() => {
+                let (head, tail) = name.split_at(slash);
+                (head, tail.get(1..).unwrap_or(tail))
+            }
+            Some(_) | None => (&[][..], name),
         };
         let same_parent = has_parent && parent_buf.get(..parent_len) == Some(up);
         if !same_parent {
@@ -833,20 +834,21 @@ fn linux_stamp_into(root: blaze_sys::Fd, names: &blaze_core::Names, mut put: imp
             if up.is_empty() {
                 parent_len = 0;
                 dir = Ok(None);
-            } else if let Some((head, tail)) = parent_buf.split_at_mut_checked(up.len())
-                && let Some((nul, _)) = tail.split_first_mut()
+            } else if let Some((nul, head)) = parent_buf.get_mut(..=up.len()).and_then(|buf| buf.split_last_mut())
             {
                 head.copy_from_slice(up);
                 *nul = 0;
                 parent_len = up.len();
                 let opened = match parent_buf.get(..=up.len()) {
                     Some(slice) => match core::ffi::CStr::from_bytes_with_nul(slice) {
-                        Ok(cstr) => linux::openat(
-                            root,
-                            blaze_sys::Path::new(cstr),
-                            linux::OpenFlags::PATH | linux::OpenFlags::DIRECTORY | linux::OpenFlags::CLOSE_ON_EXEC,
-                            0,
-                        )
+                        Ok(cstr) => retry_intr(|| {
+                            linux::openat(
+                                root,
+                                blaze_sys::Path::new(cstr),
+                                linux::OpenFlags::PATH | linux::OpenFlags::DIRECTORY | linux::OpenFlags::CLOSE_ON_EXEC,
+                                0,
+                            )
+                        })
                         .map(Some)
                         .map_err(linux_stamp_of_errno),
                         Err(_) => Err(blaze_core::Stamp::UNKNOWN),
@@ -877,14 +879,7 @@ fn linux_stat(root: blaze_sys::Fd, file: &FileName, follow: bool) -> Done {
     let op = if follow { blaze_core::EffectKind::Stat } else { blaze_core::EffectKind::Lstat };
     let raw = file.as_str().as_bytes();
     let mut stack = [0u8; 4096];
-    let Some((head, tail)) = stack.split_at_mut_checked(raw.len()) else {
-        return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
-            op,
-            code: Some(blaze_core::OsCode(i32::from(blaze_sys::Errno::NameTooLong.raw()))),
-            path: Some(file.share()),
-        }));
-    };
-    let Some((nul, _)) = tail.split_first_mut() else {
+    let Some((nul, head)) = stack.get_mut(..=raw.len()).and_then(|buf| buf.split_last_mut()) else {
         return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
             op,
             code: Some(blaze_core::OsCode(i32::from(blaze_sys::Errno::NameTooLong.raw()))),
@@ -912,12 +907,8 @@ fn linux_stat(root: blaze_sys::Fd, file: &FileName, follow: bool) -> Done {
     } else {
         linux::AtFlags::NO_FOLLOW | linux::AtFlags::from_bits(LINUX_AT_STATX_DONT_SYNC)
     };
-    let stat = match linux::statx(
-        root,
-        blaze_sys::Path::new(cstr),
-        flags,
-        linux::StatxMask::from_bits(LINUX_STATX_STAMP),
-    ) {
+    let mask = linux::StatxMask::from_bits(LINUX_STATX_STAMP);
+    let stat = match retry_intr(|| linux::statx(root, blaze_sys::Path::new(cstr), flags, mask)) {
         Ok(stat) => stat,
         Err(blaze_sys::Errno::NoEnt) => return Done::Stat(None),
         Err(errno) => {
@@ -931,7 +922,7 @@ fn linux_stat(root: blaze_sys::Fd, file: &FileName, follow: bool) -> Done {
     let time = |t: &linux::StatxTime, bit: u32| -> u64 {
         match (stat.mask & bit != 0, u64::try_from(t.sec)) {
             (true, Ok(seconds)) => seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(t.nsec)),
-            _ => 0,
+            (false, _) | (true, Err(_)) => 0,
         }
     };
     let modified_ns = time(&stat.mtime, LINUX_STATX_MTIME);

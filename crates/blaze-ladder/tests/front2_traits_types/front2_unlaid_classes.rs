@@ -12,6 +12,7 @@
 //! `$HOME/.blaze/toolchain`, as tests/front2_region_rules.rs does.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::head_record::Unlaid;
@@ -52,7 +53,7 @@ enum Got {
 }
 
 fn toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -61,14 +62,14 @@ fn toolchain() -> Toolchain {
 fn heads(text: &'static str, asks: &[Ask]) -> Vec<Got> {
     let tc = toolchain();
     let files = [("/krate/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "krate", dir: "/krate/", root: "/krate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let g = Alloc::global();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, g);
     let impls: Vec<_> = names.items(0).map(|(k, _, _)| k).filter(|&k| names.item_text(k).is_some_and(|t| t.impl_header.is_some())).collect();
@@ -130,14 +131,14 @@ fn heads(text: &'static str, asks: &[Ask]) -> Vec<Got> {
             Some(f) => {
                 let hr = f.regions();
                 Got::Laid(match ask {
-                    Ask::HeaderOf(_) => hr.impl_header.as_ref().expect("an impl header column").0.as_slice().to_vec(),
+                    Ask::HeaderOf(_) => hr.impl_header.as_ref().must("an impl header column").0.as_slice().to_vec(),
                     Ask::AssocOf(_, a) => {
                         let name = blaze_typeck::Name::of(a);
                         let found = hr.impl_assoc.iter().find(|e| e.0 == name).unwrap_or_else(|| panic!("{ask:?}: no column for `{a}`"));
                         found.1.as_slice().to_vec()
                     }
                     Ask::Free(_) | Ask::TraitFn(..) | Ask::ImplFn(_) | Ask::ImplConst(_) => {
-                        hr.sig.as_ref().expect("a signature column").as_slice().to_vec()
+                        hr.sig.as_ref().must("a signature column").as_slice().to_vec()
                     }
                 })
             }
@@ -161,7 +162,7 @@ fn refused(why: NotLaidWhy, part: SigPart) -> Got {
 /// The class a reader prints first (borrows.rs `BorrowRefused::RegionsUnread`), as text.
 fn class(u: Unlaid) -> String {
     let mut s = String::new();
-    u.class(&mut s).expect("a class is written");
+    u.class(&mut s).must("a class is written");
     s
 }
 
@@ -434,14 +435,14 @@ fn main() {}
 ";
     let tc = toolchain();
     let files = [("/krate/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "krate", dir: "/krate/", root: "/krate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let g = Alloc::global();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, g);
     let impls: Vec<_> = names.items(0).map(|(k, _, _)| k).filter(|&k| names.item_text(k).is_some_and(|t| t.impl_header.is_some())).collect();
@@ -452,9 +453,9 @@ fn main() {}
         let got = store.ensure(&names, &mut front.keys, Want::Impl(k)).map_err(|e| format!("{e:?}"));
         if text.contains("Plain for") { trait_impl = Some(got) } else { inherent = Some(got) }
     }
-    let trait_impl = trait_impl.expect("the trait impl was asked");
+    let trait_impl = trait_impl.must("the trait impl was asked");
     assert!(trait_impl.is_ok(), "the trait impl has a head: {trait_impl:?}");
-    let inherent = inherent.expect("the inherent impl was asked");
+    let inherent = inherent.must("the inherent impl was asked");
     let Err(why) = inherent else { panic!("NEGATIVE: the inherent impl's `Self::Value` was read through a trait") };
     assert!(why.contains("names no associated type of the impl"), "the refusal names the cause: {why}");
 }

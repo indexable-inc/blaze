@@ -22,6 +22,7 @@
 //! NOT YET RUN by its writer (2026-11-21): written with the fix; compiled and run by the
 //! coordinator.
 
+use crate::test_assert::MustErr;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
 
@@ -76,7 +77,7 @@ impl S {
 }
 ");
     println!("MACRO MEMBER SHOWN: {got:?}");
-    let why = got.expect_err("a constant that needs itself has no value (E0391)");
+    let why = got.must_err("a constant that needs itself has no value (E0391)");
     names_the_member(&why);
 }
 
@@ -89,6 +90,6 @@ impl S {
 }
 ");
     println!("HAND MEMBER SHOWN: {got:?}");
-    let why = got.expect_err("a constant that needs itself has no value (E0391)");
+    let why = got.must_err("a constant that needs itself has no value (E0391)");
     names_the_member(&why);
 }

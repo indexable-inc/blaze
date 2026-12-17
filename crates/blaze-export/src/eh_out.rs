@@ -57,32 +57,26 @@ use blaze_code::eh::{
     CFA_OFFSET, CFA_OFFSET_EXTENDED, CODE_ALIGN, DATA_ALIGN, OMIT,
 };
 use blaze_code::record::Symbol;
-use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, UnwindError, reg};
+use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, reg};
 use blaze_leb128::len_u64 as uleb_len;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_unwind::{self as native_unwind, Row};
 
 #[cfg(feature = "native")]
 use blaze_native::image::Region as NativeRegion;
 use crate::input::Image;
-#[cfg(feature = "native")]
-use blaze_native::unwind::{self as native_unwind, Row};
-#[cfg(not(feature = "native"))]
-use crate::unwind_info::{self as native_unwind, Row};
 
-use crate::bytes::{sleb, u64_of, uleb, up, usize_of};
-use crate::error::ExportError;
+use crate::bytes::{sleb, uleb};
+use crate::error::{ExportError, u64_of, up, usize_of};
 use crate::input::Platform;
 use crate::layout::{Laid, Member};
 #[cfg(feature = "native")]
 use crate::native_merge::MergeError;
+use crate::par::{ExportRunner, SequentialExportRunner, resize_zero, usize_to_u64};
 
-#[cfg(feature = "native")]
-fn unwind_index_error(error: blaze_native::unwind::UnwindInfoError) -> ExportError {
+fn unwind_index_error(error: blaze_unwind::UnwindInfoError) -> ExportError {
     ExportError::NativeUnwind { error }
 }
-#[cfg(not(feature = "native"))]
-fn unwind_index_error(error: ExportError) -> ExportError { error }
-use crate::par::{ExportRunner, SequentialExportRunner, resize_zero};
 
 /// `DW_EH_PE_pcrel | DW_EH_PE_sdata4`.
 pub const PCREL_SDATA4: u8 = 0x1b;
@@ -97,14 +91,21 @@ pub const COMPACT_DWARF: u32 = 0x0300_0000;
 /// `UNWIND_ARM64_DWARF_SECTION_OFFSET`.
 const DWARF_OFFSET: u32 = 0x00ff_ffff;
 /// `UNWIND_ARM64_MODE_MASK`.
+#[cfg(feature = "native")]
 const MODE_MASK: u32 = 0x0f00_0000;
 /// The page a native image's stand-in place is rounded to while the room is measured.
 #[cfg(feature = "native")]
 const NATIVE_PAGE: u64 = 0x4000;
 /// The alignment of the first table (`eh_frame`'s entries are 8-byte multiples) after the code.
-const TABLES_ALIGN: u64 = 8;
+const TABLES_ALIGN: u64 = 2 * TABLE_ALIGN;
 /// The alignment of `except_tab` and of the index after the table before each.
 const TABLE_ALIGN: u64 = 4;
+
+fn table_end(start: u64, length: u64, align: u64) -> Result<u64, ExportError> {
+    let end = start.checked_add(length)
+        .ok_or(ExportError::TooLarge { what: "unwind table address", len: u64::MAX })?;
+    up(end, align)
+}
 /// What the real sections can take past [`eh_room`]'s measure: only the start's 8-alignment
 /// after the code (up to 7 bytes). The measure and the real tables both start 8-aligned, so the
 /// two 4-alignments inside them ([`TABLE_ALIGN`] divides [`TABLES_ALIGN`]) fall alike and are
@@ -114,7 +115,6 @@ const TABLE_ALIGN: u64 = 4;
 /// the Rust rows reach each other in `__unwind_info` (one entry each, no gap entries between
 /// them). [`eh_sections`] refuses tables past the measure by type ([`ExportError::EhRoom`]).
 const ROOM_SLACK: u64 = TABLES_ALIGN - 1;
-const _: () = assert!(TABLES_ALIGN % TABLE_ALIGN == 0, "the measure's 4-alignments match the real ones only on an 8-aligned start");
 
 /// The tables of one exported file, each at its image offset in the code segment, in this
 /// order: `eh_frame`, `except_tab`, then `unwind_info` (Mach-O) or `eh_frame_hdr` (ELF). The
@@ -148,13 +148,14 @@ impl EhSections {
         self.eh_frame_hdr.free();
     }
 
-    /// The image offset past the last table.
+    /// The image offset past the last table. Constructors reject overflow; a manually
+    /// assembled out-of-range table reports the largest possible extent.
     pub fn end(&self) -> u64 {
         let ends = [
-            self.eh_frame_at + self.eh_frame.len() as u64,
-            self.except_tab_at + self.except_tab.len() as u64,
-            self.unwind_info_at + self.unwind_info.len() as u64,
-            self.eh_frame_hdr_at + self.eh_frame_hdr.len() as u64,
+            self.eh_frame_at.saturating_add(usize_to_u64(self.eh_frame.len())),
+            self.except_tab_at.saturating_add(usize_to_u64(self.except_tab.len())),
+            self.unwind_info_at.saturating_add(usize_to_u64(self.unwind_info.len())),
+            self.eh_frame_hdr_at.saturating_add(usize_to_u64(self.eh_frame_hdr.len())),
         ];
         let mut end = 0;
         for e in ends {
@@ -169,7 +170,7 @@ impl EhSections {
 /// `eh_pointers`), the image placed at `shift` (image address + `shift` = image offset here).
 /// [`tables`] copies the image's eh_frame after the Rust FDEs (one `__eh_frame`), re-encodes each
 /// of its pc-relative fields, and writes one `__unwind_info` over both row lists with
-/// blaze-native's writer (one builder, rule 30); the image's personality is named by its GOT
+/// the `blaze-unwind` writer (one builder, rule 30); the image's personality is named by its GOT
 /// cell in the personality array.
 pub struct Outside<'o, 'n> {
     pub image: &'o Image<'n>,
@@ -178,6 +179,66 @@ pub struct Outside<'o, 'n> {
 
 #[cfg(feature = "native")]
 impl Outside<'_, '_> {
+    fn fde_offset(base: u64, bytes: &[u8], frame: &blaze_native::image::Frame) -> Result<u64, ExportError> {
+        let invalid = ExportError::Native(MergeError::Shape { what: "invalid native FDE extent", at: frame.at });
+        let offset = frame.at.checked_sub(base).ok_or(invalid)?;
+        let start = usize_of(offset, "native FDE offset")?;
+        let len = usize_of(u64::from(frame.len), "native FDE length")?;
+        // At least the length, CIE pointer, initial location and range. The
+        // metadata includes the length word, while the encoded value does not.
+        let fde = bytes.get(start..).and_then(|tail| tail.get(..len)).ok_or(invalid)?;
+        if len < 16 || crate::bytes::rd_u32(fde, 0) != Some(frame.len - 4) {
+            return Err(invalid);
+        }
+        // The backward distance is measured from the pointer, four bytes
+        // after the FDE starts. The whole referenced CIE must precede it.
+        let back = crate::bytes::rd_u32(fde, 4).ok_or(invalid)?;
+        let cie_at = offset.checked_add(4).and_then(|at| at.checked_sub(u64::from(back))).ok_or(invalid)?;
+        let prefix = bytes.get(usize_of(cie_at, "native CIE offset")?..start).ok_or(invalid)?;
+        let body_len = crate::bytes::rd_u32(prefix, 0).ok_or(invalid)?;
+        let end = usize_of(u64::from(body_len.checked_add(4).ok_or(invalid)?), "native CIE length")?;
+        let cie = prefix.get(..end).ok_or(invalid)?;
+        if crate::bytes::rd_u32(cie, 4) != Some(0) {
+            return Err(invalid);
+        }
+        Ok(offset)
+    }
+
+    fn append_rows(&self, native_at: usize, rows: &mut Vec<Row>) -> Result<(), ExportError> using alloc: Alloc<'_> {
+        let moved = u64_of(native_at, "native FDE offset")?;
+        let (base, bytes) = self.eh_frame()?;
+        let shift = |at: u64| at.checked_add(self.shift)
+            .ok_or(ExportError::TooLarge { what: "native unwind address", len: u64::MAX });
+        for r in self.image.unwind.iter() {
+            let mut encoding = r.encoding;
+            if encoding & MODE_MASK == COMPACT_DWARF {
+                let offset = u64::from(encoding & DWARF_OFFSET);
+                let at = table_end(base, offset, 1)?;
+                let invalid = ExportError::Native(MergeError::Shape { what: "compact unwind offset names no native FDE", at });
+                let Ok(index) = self.image.frames.binary_search_by_key(&at, |frame| frame.at) else {
+                    return Err(invalid);
+                };
+                let frame = self.image.frames.get(index).ok_or(invalid)?;
+                if frame.start != r.start {
+                    return Err(invalid);
+                }
+                let fde = table_end(moved, Self::fde_offset(base, bytes, frame)?, 1)?;
+                if fde > u64::from(DWARF_OFFSET) {
+                    return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: fde });
+                }
+                encoding = (encoding & !DWARF_OFFSET) | u32_of(fde, "native FDE offset")?;
+            }
+            rows.push(Row {
+                start: shift(r.start)?,
+                length: r.length,
+                encoding,
+                personality: r.personality.map(shift).transpose()?,
+                lsda: r.lsda.map(shift).transpose()?,
+            });
+        }
+        Ok(())
+    }
+
     /// The image's merged eh_frame: its image address and bytes.
     fn eh_frame(&self) -> Result<(u64, &[u8]), ExportError> {
         let missing = ExportError::Native(MergeError::NoRegion { region: NativeRegion::EhFrame });
@@ -196,22 +257,30 @@ impl Outside<'_, '_> {
         let map = |x: u64| {
             let moved = match x.checked_sub(was) {
                 Some(offset) if offset < len => now.checked_add(offset),
-                _ => x.checked_add(self.shift),
+                Some(_) | None => x.checked_add(self.shift),
             };
             moved.ok_or(ExportError::Native(MergeError::Shape { what: "native eh_frame address overflow", at: x }))
         };
+        let mut previous_end = 0;
         for p in self.image.eh_pointers.iter() {
             let invalid = ExportError::Native(MergeError::Shape { what: "invalid native eh_frame pointer field", at: p.at });
             let offset = usize_of(p.at.checked_sub(was).ok_or(invalid)?, "native eh_frame pointer offset")?;
+            if offset < previous_end {
+                return Err(invalid);
+            }
             let field = dst.get_mut(offset..).and_then(|tail| tail.get_mut(..usize::from(p.width))).ok_or(invalid)?;
-            let value = map(p.to)?.wrapping_sub(map(p.minus)?);
+            previous_end = offset + field.len();
+            let to = map(p.to)?;
+            let minus = map(p.minus)?;
             match p.width {
                 4 => {
-                    let v = i32::try_from(value.cast_signed())
-                        .map_err(|cause| ExportError::Integer { cause, what: "a native eh_frame pointer past 32 bits once moved", len: value })?;
-                    field.copy_from_slice(&v.to_le_bytes());
+                    field.copy_from_slice(&rel32(to, minus, "a native eh_frame pointer past 32 bits once moved")?);
                 }
-                8 => field.copy_from_slice(&value.to_le_bytes()),
+                8 => {
+                    let value = i64::try_from(i128::from(to) - i128::from(minus))
+                        .map_err(|cause| ExportError::Integer { cause, what: "native eh_frame pointer", len: to.abs_diff(minus) })?;
+                    field.copy_from_slice(&value.to_le_bytes());
+                }
                 _ => return Err(invalid),
             }
         }
@@ -235,9 +304,9 @@ const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
 
 /// Callee-saved System V AMD64 DWARF register numbers pushed by `frame` in prologue order.
 fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
-    (0..5u8)
-        .filter(move |&k| frame.x_pairs & (1u8 << k) != 0)
-        .map(|k| X64_SAVED[usize::from(k)])
+    X64_SAVED.into_iter().enumerate()
+        .filter(move |&(k, _)| frame.x_pairs & (1u8 << k) != 0)
+        .map(|(_, reg)| reg)
 }
 
 /// Validated unwind metadata for one `bzcode10` member (ARM64 4-byte or x86-64 1-byte granularity).
@@ -255,14 +324,6 @@ impl<'r> MemberUnwind<'r> {
 
     fn code_len(&self) -> u32 {
         self.code_len
-    }
-
-    fn rows(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn row(&self, i: usize) -> UnwindRow {
-        self.rows[i]
     }
 
     fn lands(&self) -> bool {
@@ -311,11 +372,13 @@ fn u32_of(value: u64, what: &'static str) -> Result<u32, ExportError> {
 /// Ends the CIE or FDE that began at `start`: `DW_CFA_nop` to a multiple of 8 bytes, then its
 /// length, which counts what follows the length field (as blaze-code eh.rs `finish`).
 fn finish(f: &mut Vec<u8>, start: usize) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    let invalid = ExportError::IncompleteWorker { what: "eh_frame entry header" };
+    let body_start = start.checked_add(4).filter(|&end| end <= f.len()).ok_or(invalid)?;
     while (f.len() - start) % 8 != 0 {
         f.push(CFA_NOP);
     }
-    let len = u32_of((f.len() - start - 4) as u64, "an eh_frame entry's length")?;
-    f[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    let len = u32_of(u64_of(f.len() - body_start, "eh_frame length")?, "an eh_frame entry's length")?;
+    crate::bytes::put32(f, start, len).ok_or(invalid)?;
     Ok(())
 }
 
@@ -395,13 +458,13 @@ fn measure_tables(
                 if personality_at.is_none() {
                     return Err(ExportError::NoPersonality { symbol: c.symbol });
                 }
-                except_len = up(except_len, 4);
+                except_len = up(except_len, 4)?;
                 let offset = except_len;
                 let lsda_len = lsda_table_len(&c.unwind);
                 scratch_lsda.clear();
                 scratch_lsda.resize(lsda_len, 0);
                 write_lsda_into_slice(&c.unwind, scratch_lsda.as_mut_slice());
-                except_len += u64::try_from(scratch_lsda.len()).unwrap_or(u64::MAX);
+                except_len += u64_of(scratch_lsda.len(), "LSDA length")?;
                 landing += 1;
                 Some(offset)
             }
@@ -419,18 +482,18 @@ fn measure_tables(
             scratch_patches.clear();
             cie(&mut scratch_cie, platform, None, &mut scratch_patches)?;
             let off = eh_frame_len;
-            eh_frame_len += scratch_cie.len() as u64;
+            eh_frame_len += u64_of(scratch_cie.len(), "CIE length")?;
             Some(off)
         }
     };
     let landing_cie = match (landing, personality_at) {
-        (0, _) | (_, None) => plain_cie,
+        (0, Some(_)) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
             cie(&mut scratch_cie, platform, Some(routine), &mut scratch_patches)?;
             let off = eh_frame_len;
-            eh_frame_len += scratch_cie.len() as u64;
+            eh_frame_len += u64_of(scratch_cie.len(), "CIE length")?;
             Some(off)
         }
     };
@@ -459,8 +522,8 @@ fn measure_tables(
         let mut pw = SliceWriter::new(scratch_prog.as_mut_slice());
         write_frame_program(frame, platform, &mut pw);
         let aug_len: u64 = if given[k].lsda.is_some() { 1 + 4 } else { 1 };
-        let raw_len = 4 + 4 + 4 + 4 + aug_len + u64::try_from(scratch_prog.len()).unwrap_or(u64::MAX);
-        let fde_len = up(raw_len, 8);
+        let raw_len = 4 + 4 + 4 + 4 + aug_len + u64_of(scratch_prog.len(), "frame program length")?;
+        let fde_len = up(raw_len, 8)?;
         let _ = u32_of(fde_len - 4, "an eh_frame entry's length")?;
         given[k].fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
         eh_frame_len += fde_len;
@@ -470,14 +533,15 @@ fn measure_tables(
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
-        eh_frame_len += bytes.len() as u64;
-        functions += o.image.frames.len() as u32;
+        eh_frame_len += u64_of(bytes.len(), "native eh_frame length")?;
+        functions = functions.checked_add(u32_of(u64_of(o.image.frames.len(), "native FDE count")?, "native FDE count")?)
+            .ok_or(ExportError::TooLarge { what: "combined FDE count", len: u64::MAX })?;
     }
     eh_frame_len += 4;
 
     let eh_frame_at = at;
-    let except_tab_at = up(eh_frame_at + eh_frame_len, TABLE_ALIGN);
-    let index_at = up(except_tab_at + except_len, TABLE_ALIGN);
+    let except_tab_at = table_end(eh_frame_at, eh_frame_len, TABLE_ALIGN)?;
+    let index_at = table_end(except_tab_at, except_len, TABLE_ALIGN)?;
 
     let index_len: u64 = match platform {
         Platform::MacosArm64 => {
@@ -496,35 +560,16 @@ fn measure_tables(
             }
             #[cfg(feature = "native")]
             if let Some(o) = outside {
-                let moved = u32_of(native_at as u64, "the native FDEs' offset in eh_frame")?;
-                for r in o.image.unwind.iter() {
-                    let mut enc = r.encoding;
-                    if enc & MODE_MASK == COMPACT_DWARF {
-                        let fde = (enc & DWARF_OFFSET) + moved;
-                        if fde & !DWARF_OFFSET != 0 {
-                            return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) });
-                        }
-                        enc = (enc & !DWARF_OFFSET) | fde;
-                    }
-                    rows.push(Row {
-                        start: r.start + o.shift,
-                        length: r.length,
-                        encoding: enc,
-                        personality: r.personality.map(|cell| cell + o.shift),
-                        lsda: r.lsda.map(|lsda| lsda + o.shift),
-                    });
-                }
+                o.append_rows(native_at, &mut rows)?;
             }
-            native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
+            u64_of(native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)?, "unwind index length")?
         }
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_unwind::header_size(functions),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 
-    let end = (eh_frame_at + eh_frame_len)
-        .max(except_tab_at + except_len)
-        .max(index_at + index_len);
-    Ok(end)
+    // The aligned index starts after both preceding tables.
+    table_end(index_at, index_len, 1)
 }
 
 /// Zero-allocation slice writer for parallel worker encoding directly into pre-sized section buffers.
@@ -543,13 +588,13 @@ impl<'a> SliceWriter<'a> {
         if let Some(slot) = self.buf.get_mut(self.pos) {
             *slot = byte;
         }
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
     }
 
     #[inline]
     fn extend(&mut self, bytes: &[u8]) {
         let end = self.pos.saturating_add(bytes.len());
-        if let Some(dst) = self.buf.get_mut(self.pos..end) {
+        if let Some(dst) = self.buf.get_mut(self.pos..).and_then(|tail| tail.get_mut(..bytes.len())) {
             dst.copy_from_slice(bytes);
         }
         self.pos = end;
@@ -558,7 +603,7 @@ impl<'a> SliceWriter<'a> {
     #[inline]
     fn uleb(&mut self, value: u64) {
         let (bytes, len) = blaze_leb128::encode_u64(value);
-        for &byte in &bytes[..len] {
+        for &byte in bytes.iter().take(len) {
             self.push(byte);
         }
     }
@@ -566,14 +611,14 @@ impl<'a> SliceWriter<'a> {
     #[inline]
     fn sleb(&mut self, value: i64) {
         let (bytes, len) = blaze_leb128::encode_i64(value);
-        for &byte in &bytes[..len] {
+        for &byte in bytes.iter().take(len) {
             self.push(byte);
         }
     }
 }
 
 fn action_entries(unwind: &MemberUnwind<'_>) -> (u64, u64) {
-    let has = |want: Action| (0..unwind.rows()).any(|i| unwind.row(i).action == want);
+    let has = |want: Action| unwind.rows.iter().any(|row| row.action == want);
     let catch = if has(Action::Catch) { 1 } else { 0 };
     let terminate = if has(Action::Terminate) { 1 + 2 * catch } else { 0 };
     (catch, terminate)
@@ -584,8 +629,8 @@ fn lsda_table_len(unwind: &MemberUnwind<'_>) -> usize {
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
     let mut table = 0usize;
-    for i in 0..unwind.rows() {
-        let entry = match unwind.row(i).action {
+    for row in unwind.rows {
+        let entry = match row.action {
             Action::Catch => catch,
             Action::Terminate => terminate,
             Action::Continue | Action::Cleanup => 0,
@@ -594,10 +639,10 @@ fn lsda_table_len(unwind: &MemberUnwind<'_>) -> usize {
     }
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     let types = if typed { 4 } else { 0 };
-    let table_u64 = u64::try_from(table).unwrap_or(u64::MAX);
+    let table_u64 = usize_to_u64(table);
     let ttype_hdr = if typed {
         let ttype_off = 1usize + uleb_len(table_u64) + table + actions + types;
-        1 + uleb_len(u64::try_from(ttype_off).unwrap_or(u64::MAX))
+        1 + uleb_len(usize_to_u64(ttype_off))
     } else {
         1
     };
@@ -606,13 +651,13 @@ fn lsda_table_len(unwind: &MemberUnwind<'_>) -> usize {
 }
 
 /// Writes `blaze_code::eh::lsda_table(unwind, ..)` directly into a pre-sized `&mut [u8]` slice.
-fn write_lsda_into_slice(unwind: &MemberUnwind<'_>, out: &mut [u8]) {
+fn write_lsda_into_slice(unwind: &MemberUnwind<'_>, out: &mut [u8]) -> usize {
     let mut w = SliceWriter::new(out);
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
     let mut table = 0usize;
-    for i in 0..unwind.rows() {
-        let entry = match unwind.row(i).action {
+    for row in unwind.rows {
+        let entry = match row.action {
             Action::Catch => catch,
             Action::Terminate => terminate,
             Action::Continue | Action::Cleanup => 0,
@@ -621,19 +666,18 @@ fn write_lsda_into_slice(unwind: &MemberUnwind<'_>, out: &mut [u8]) {
     }
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     let types = if typed { 4 } else { 0 };
-    let table_u64 = u64::try_from(table).unwrap_or(u64::MAX);
+    let table_u64 = usize_to_u64(table);
     w.push(OMIT);
     if typed {
         w.push(UDATA4);
         let ttype_off = 1usize + uleb_len(table_u64) + table + actions + types;
-        w.uleb(u64::try_from(ttype_off).unwrap_or(u64::MAX));
+        w.uleb(usize_to_u64(ttype_off));
     } else {
         w.push(OMIT);
     }
     w.push(UDATA4);
     w.uleb(table_u64);
-    for i in 0..unwind.rows() {
-        let row = unwind.row(i);
+    for row in unwind.rows {
         let (lpad, entry) = match row.action {
             Action::Continue => (0, 0),
             Action::Cleanup => (row.landing, 0),
@@ -657,6 +701,7 @@ fn write_lsda_into_slice(unwind: &MemberUnwind<'_>, out: &mut [u8]) {
         w.extend(&[0; 4]);
         w.push(0);
     }
+    w.pos
 }
 
 #[inline]
@@ -688,7 +733,7 @@ fn frame_program_len(frame: Frame, platform: Platform) -> usize {
     }
     let mut len = 10usize;
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
-        let k_u64 = u64::try_from(k).unwrap_or(0);
+        let k_u64 = usize_to_u64(k);
         let below = 16 + 16 * (k_u64 + 1);
         len += 1 + cfa_offset_len(at_lower, below / 8) + cfa_offset_len(at_higher, (below - 8) / 8);
     }
@@ -713,7 +758,7 @@ fn write_frame_program(frame: Frame, platform: Platform, w: &mut SliceWriter<'_>
         w.uleb(u64::from(X64_DWARF_RBP));
         for (k, reg_num) in x64_pushes(frame).enumerate() {
             w.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
-            write_cfa_offset(w, reg_num, 3 + u64::try_from(k).unwrap_or(0));
+            write_cfa_offset(w, reg_num, 3 + usize_to_u64(k));
         }
         return;
     }
@@ -726,7 +771,7 @@ fn write_frame_program(frame: Frame, platform: Platform, w: &mut SliceWriter<'_>
     w.push(CFA_DEF_CFA_REGISTER);
     w.uleb(u64::from(reg::FP));
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
-        let k_u64 = u64::try_from(k).unwrap_or(0);
+        let k_u64 = usize_to_u64(k);
         let below = 16 + 16 * (k_u64 + 1);
         w.push(CFA_ADVANCE_LOC | 1);
         write_cfa_offset(w, at_lower, below / 8);
@@ -734,17 +779,26 @@ fn write_frame_program(frame: Frame, platform: Platform, w: &mut SliceWriter<'_>
     }
 }
 
+fn fde_size(frame: Frame, platform: Platform, lands: bool) -> Option<usize> {
+    if platform == Platform::MacosArm64 && !lands {
+        return Some(0);
+    }
+    let header = if lands { 21usize } else { 17usize };
+    let raw = header.checked_add(frame_program_len(frame, platform))?;
+    raw.checked_add(7).map(|n| n & !7)
+}
+
 #[derive(Clone, Copy, Default)]
 struct FnEhMeta {
     has_frame: bool,
     lands: bool,
-    lsda_len: u32,
-    fde_len: u32,
+    lsda_len: usize,
+    fde_len: Option<usize>,
 }
 
 /// Parallel version of [`tables`]: measures LSDA & FDE lengths in parallel, computes exact
 /// section offsets deterministically, writes all LSDAs and FDEs (including final pc-relative
-/// pointers) directly into disjoint slices via `runner.map_splits_mut`, and builds `__unwind_info`
+/// pointers) directly into disjoint slices via `runner.try_map_splits_mut`, and builds `__unwind_info`
 /// / `.eh_frame_hdr` rows in parallel. Byte-for-byte identical to [`tables`] (Rule 25).
 fn tables_par<R: ExportRunner>(
     covered: &[Covered<'_>],
@@ -755,11 +809,18 @@ fn tables_par<R: ExportRunner>(
     runner: &R,
 ) -> Result<EhSections, ExportError> using alloc: Alloc<'_> {
     let n = covered.len();
-    let mut meta = LinearGuard::new(Vec::with_capacity(n), |v: Vec<FnEhMeta>| v.free());
-    meta.resize(n, FnEhMeta::default());
-    runner.for_each_chunk_mut(meta.as_mut_slice(), 256, |start, chunk| {
+    u32_of(u64_of(n, "covered function count")?, "covered function count")?;
+    for c in covered {
+        table_end(c.at, u64::from(c.unwind.code_len()), 1)?;
+    }
+    let mut meta = LinearGuard::new(
+        Vec::try_from_elem(FnEhMeta::default(), n)
+            .map_err(|cause| ExportError::Allocation { what: "EH metadata", cause })?,
+        |v: Vec<FnEhMeta>| v.free(),
+    );
+    runner.try_for_each_chunk_mut(meta.as_mut_slice(), 256, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
-            let Some(&c) = covered.get(start + i) else {
+            let Some(&c) = covered.get(start.saturating_add(i)) else {
                 continue;
             };
             let Some(frame) = c.unwind.frame() else {
@@ -767,39 +828,38 @@ fn tables_par<R: ExportRunner>(
             };
             let lands = c.unwind.lands();
             let lsda_len = if lands {
-                u32::try_from(lsda_table_len(&c.unwind)).unwrap_or(u32::MAX)
+                lsda_table_len(&c.unwind)
             } else {
                 0
             };
-            let emit_fde = platform != Platform::MacosArm64 || lands;
-            let fde_len = if emit_fde {
-                let aug_len = if lands { 5usize } else { 1usize };
-                let raw = 16usize + aug_len + frame_program_len(frame, platform);
-                let aligned = (raw + 7) & !7;
-                u32::try_from(aligned).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
+            let fde_len = fde_size(frame, platform, lands);
             *slot = FnEhMeta { has_frame: true, lands, lsda_len, fde_len };
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "EH frame metadata", error })?;
 
     // Pass 1 (sequential prefix sum): check personality, compute `given[k].lsda` & `except_tab` splits.
-    let mut given = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Given>| v.free());
+    let mut given = LinearGuard::new(
+        Vec::try_with_capacity(n)
+            .map_err(|cause| ExportError::Allocation { what: "EH offsets", cause })?,
+        |v: Vec<Given>| v.free(),
+    );
     let mut lsda_indices = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.free());
     let mut lsda_splits = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.free());
     lsda_splits.push(0);
     let mut except_len = 0usize;
     let mut landing = 0u32;
     for (k, (&c, &m)) in covered.iter().zip(meta.iter()).enumerate() {
+        if m.has_frame != c.unwind.frame().is_some() {
+            return Err(ExportError::IncompleteWorker { what: "EH frame metadata" });
+        }
         let lsda = if m.lands {
             if personality_at.is_none() {
                 return Err(ExportError::NoPersonality { symbol: c.symbol });
             }
-            let padded = except_len.checked_next_multiple_of(4)
+            let padded = except_len.checked_add(3).map(|n| n & !3)
                 .ok_or(ExportError::TooLarge { what: "except_tab offset", len: u64::MAX })?;
             let offset = u64_of(padded, "except_tab offset")?;
-            let len = usize_of(u64::from(m.lsda_len), "an LSDA's length")?;
+            let len = m.lsda_len;
             let end = padded.checked_add(len).ok_or(ExportError::TooLarge { what: "except_tab length", len: u64::MAX })?;
             lsda_indices.push(k);
             // Each split covers `[prev_end .. end]`; the worker writes at `padded - prev_end .. end - prev_end`
@@ -815,30 +875,37 @@ fn tables_par<R: ExportRunner>(
     }
 
     // Pass 2 (parallel): write every landing function's LSDA directly into its disjoint slice of `except`.
-    let mut except = LinearGuard::new(Vec::with_capacity(except_len), |v: Vec<u8>| v.free());
-    resize_zero(&mut except, except_len);
+    let mut except = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
+    except.try_reserve_exact(except_len).map_err(|cause| ExportError::Allocation { what: "except_tab", cause })?;
+    resize_zero(&mut except, except_len)?;
     if !lsda_indices.is_empty() {
-        let mut lsda_done = LinearGuard::new(Vec::with_capacity(lsda_indices.len()), |v: Vec<Option<()>>| v.free());
-        lsda_done.resize(lsda_indices.len(), None);
+        let mut lsda_done = LinearGuard::new(
+            Vec::try_from_elem(None, lsda_indices.len())
+                .map_err(|cause| ExportError::Allocation { what: "LSDA results", cause })?,
+            |v: Vec<Option<bool>>| v.free(),
+        );
         let lsda_idx_slice = lsda_indices.as_slice();
         let lsda_splits_slice = lsda_splits.as_slice();
         let given_slice = given.as_slice();
-        runner.map_splits_mut(
+        runner.try_map_splits_mut(
             except.as_mut_slice(),
             lsda_splits_slice,
             lsda_done.as_mut_slice(),
             |part_idx, slice| {
-                let Some(&k) = lsda_idx_slice.get(part_idx) else { return };
-                let Some(&prev_end) = lsda_splits_slice.get(part_idx) else { return };
-                let Some(g) = given_slice.get(k) else { return };
-                let Some(c) = covered.get(k) else { return };
-                let lsda_off = usize::try_from(g.lsda.unwrap_or(0)).unwrap_or(0);
-                let pad_lead = lsda_off.saturating_sub(prev_end);
-                if let Some(dst) = slice.get_mut(pad_lead..) {
-                    write_lsda_into_slice(&c.unwind, dst);
-                }
+                let Some(&k) = lsda_idx_slice.get(part_idx) else { return false };
+                let Some(&prev_end) = lsda_splits_slice.get(part_idx) else { return false };
+                let Some(g) = given_slice.get(k) else { return false };
+                let Some(c) = covered.get(k) else { return false };
+                let Some(offset) = g.lsda else { return false };
+                let Ok(lsda_off) = usize::try_from(offset) else { return false };
+                let Some(pad_lead) = lsda_off.checked_sub(prev_end) else { return false };
+                let Some(dst) = slice.get_mut(pad_lead..) else { return false };
+                write_lsda_into_slice(&c.unwind, dst) == dst.len()
             },
-        );
+        ).map_err(|error| ExportError::Runner { what: "LSDA encoding", error })?;
+        if lsda_done.iter().any(|&done| done != Some(true)) {
+            return Err(ExportError::IncompleteWorker { what: "LSDA encoding" });
+        }
     }
 
     // Pass 3 (sequential prefix sum): write CIEs and compute exact FDE offsets & splits.
@@ -853,7 +920,7 @@ fn tables_par<R: ExportRunner>(
         }
     };
     let landing_cie = match (landing, personality_at) {
-        (0, _) | (_, None) => plain_cie,
+        (0, Some(_)) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = cie_bytes.len();
             cie(&mut cie_bytes, platform, Some(routine), &mut cie_patches)?;
@@ -863,7 +930,7 @@ fn tables_par<R: ExportRunner>(
 
     let cie_len = cie_bytes.len();
     let mut fde_cursor = cie_len;
-    let mut fde_entries = LinearGuard::new(Vec::new(), |v: Vec<(usize, usize, usize)>| v.free()); // (k, cie_at, fde_start)
+    let mut fde_entries = LinearGuard::new(Vec::new(), |v: Vec<(usize, u32, usize)>| v.free()); // (k, CIE back reference, fde_start)
     let mut fde_splits = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.free());
     fde_splits.push(0);
     let mut functions = 0u32;
@@ -881,12 +948,14 @@ fn tables_par<R: ExportRunner>(
         }) else {
             continue;
         };
-        let fde_len = usize_of(u64::from(m.fde_len), "an eh_frame entry's length")?;
+        let fde_len = m.fde_len.ok_or(ExportError::TooLarge { what: "FDE length", len: u64::MAX })?;
         let start = fde_cursor;
-        let _ = u32_of(u64::try_from(start + 4 - cie_at).unwrap_or(u64::MAX), "an FDE's CIE pointer")?;
-        let _ = u32_of(u64::try_from(fde_len.saturating_sub(4)).unwrap_or(u64::MAX), "an eh_frame entry's length")?;
-        g.fde = Some(u32_of(u64::try_from(start).unwrap_or(u64::MAX), "an FDE's offset in eh_frame")?);
-        fde_entries.push((k, cie_at, start));
+        let back = start.checked_add(4).and_then(|at| at.checked_sub(cie_at))
+            .ok_or(ExportError::TooLarge { what: "FDE back reference", len: u64::MAX })?;
+        let back = u32_of(u64_of(back, "FDE back reference")?, "an FDE's CIE pointer")?;
+        let _ = u32_of(usize_to_u64(fde_len.saturating_sub(4)), "an eh_frame entry's length")?;
+        g.fde = Some(u32_of(usize_to_u64(start), "an FDE's offset in eh_frame")?);
+        fde_entries.push((k, back, start));
         fde_cursor = start.checked_add(fde_len).ok_or(ExportError::TooLarge { what: "eh_frame length", len: u64::MAX })?;
         fde_splits.push(fde_cursor - cie_len);
     }
@@ -898,7 +967,8 @@ fn tables_par<R: ExportRunner>(
     let native_bytes = match outside {
         Some(o) => {
             let (_, bytes) = o.eh_frame()?;
-            functions += u32::try_from(o.image.frames.len()).map_err(|cause| ExportError::Integer { cause, what: "native FDE count", len: crate::par::usize_to_u64(o.image.frames.len()) })?;
+            functions = functions.checked_add(u32_of(u64_of(o.image.frames.len(), "native FDE count")?, "native FDE count")?)
+                .ok_or(ExportError::TooLarge { what: "combined FDE count", len: u64::MAX })?;
             bytes
         }
         None => &[],
@@ -909,8 +979,8 @@ fn tables_par<R: ExportRunner>(
         .ok_or(ExportError::TooLarge { what: "eh_frame total length", len: u64::MAX })?;
 
     let eh_frame_at = at;
-    let except_tab_at = up(eh_frame_at + u64::try_from(eh_frame_len).unwrap_or(u64::MAX), TABLE_ALIGN);
-    let index_at = up(except_tab_at + u64::try_from(except.len()).unwrap_or(u64::MAX), TABLE_ALIGN);
+    let except_tab_at = table_end(eh_frame_at, usize_to_u64(eh_frame_len), TABLE_ALIGN)?;
+    let index_at = table_end(except_tab_at, usize_to_u64(except.len()), TABLE_ALIGN)?;
 
     // Patch CIE pc-relative fields (0 or 1 entry).
     for &(field, to) in cie_patches.iter() {
@@ -918,74 +988,80 @@ fn tables_par<R: ExportRunner>(
             PatchTo::Image(image) => image,
             PatchTo::Lsda(lsda) => except_tab_at + lsda,
         };
-        let field_u64 = u64::try_from(field).unwrap_or(u64::MAX);
+        let field_u64 = usize_to_u64(field);
         let bytes = rel32(target, eh_frame_at + field_u64, "a pc-relative pointer in eh_frame")?;
-        if let Some(dst) = cie_bytes.get_mut(field..field + 4) {
-            dst.copy_from_slice(&bytes);
-        }
+        crate::bytes::put32(&mut cie_bytes, field, u32::from_le_bytes(bytes))
+            .ok_or(ExportError::IncompleteWorker { what: "CIE pointer" })?;
     }
 
     // Pass 4 (parallel): allocate final `eh_frame` once and write every FDE directly into its disjoint slice.
-    let mut f = LinearGuard::new(Vec::with_capacity(eh_frame_len), |v: Vec<u8>| v.free());
-    resize_zero(&mut f, eh_frame_len);
-    if let Some(dst) = f.get_mut(..cie_len) {
-        dst.copy_from_slice(cie_bytes.as_slice());
-    }
+    let mut f = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
+    f.try_reserve_exact(eh_frame_len).map_err(|cause| ExportError::Allocation { what: "eh_frame", cause })?;
+    resize_zero(&mut f, eh_frame_len)?;
+    f.get_mut(..cie_len).ok_or(ExportError::IncompleteWorker { what: "CIE prefix" })?
+        .copy_from_slice(cie_bytes.as_slice());
 
     if !fde_entries.is_empty() {
-        let mut fde_results = LinearGuard::new(Vec::with_capacity(fde_entries.len()), |v: Vec<Option<Result<(), ExportError>>>| v.free());
-        fde_results.resize(fde_entries.len(), None);
+        let mut fde_results = LinearGuard::new(
+            Vec::try_from_elem(None, fde_entries.len())
+                .map_err(|cause| ExportError::Allocation { what: "FDE results", cause })?,
+            |v: Vec<Option<Result<(), ExportError>>>| v.free(),
+        );
         let fde_entries_slice = fde_entries.as_slice();
         let fde_splits_slice = fde_splits.as_slice();
         let given_slice = given.as_slice();
         if let Some(fde_region) = f.get_mut(cie_len..cie_len + fdes_total) {
-            runner.map_splits_mut(
+            runner.try_map_splits_mut(
                 fde_region,
                 fde_splits_slice,
                 fde_results.as_mut_slice(),
                 |part_idx, slice| {
-                    let Some(&(k, cie_at, fde_start)) = fde_entries_slice.get(part_idx) else {
-                        return Ok(());
+                    let Some(&(k, back, fde_start)) = fde_entries_slice.get(part_idx) else {
+                        return Err(ExportError::IncompleteWorker { what: "FDE encoding" });
                     };
                     let Some(&c) = covered.get(k) else {
-                        return Ok(());
+                        return Err(ExportError::IncompleteWorker { what: "FDE encoding" });
                     };
                     let Some(frame) = c.unwind.frame() else {
-                        return Ok(());
+                        return Err(ExportError::IncompleteWorker { what: "FDE encoding" });
                     };
                     let slice_len = slice.len();
+                    if fde_splits_slice.get(part_idx + 1).and_then(|end| end.checked_sub(fde_start - cie_len)) != Some(slice_len) {
+                        return Err(ExportError::IncompleteWorker { what: "FDE split length" });
+                    }
                     let mut w = SliceWriter::new(slice);
                     let fde_body_len = u32_of(
-                        u64::try_from(slice_len.saturating_sub(4)).unwrap_or(u64::MAX),
+                        usize_to_u64(slice_len.saturating_sub(4)),
                         "an eh_frame entry's length",
-                    )?;
-                    let back = u32_of(
-                        u64::try_from(fde_start + 4 - cie_at).unwrap_or(u64::MAX),
-                        "an FDE's CIE pointer",
                     )?;
                     w.extend(&fde_body_len.to_le_bytes());
                     w.extend(&back.to_le_bytes());
-                    let pc_field = eh_frame_at + u64::try_from(fde_start + 8).unwrap_or(u64::MAX);
+                    let pc_field = eh_frame_at + usize_to_u64(fde_start + 8);
                     w.extend(&rel32(c.at, pc_field, "a pc-relative pointer in eh_frame")?);
                     w.extend(&c.unwind.code_len().to_le_bytes());
                     match given_slice.get(k).and_then(|g| g.lsda) {
                         Some(lsda) => {
                             w.uleb(4);
-                            let lsda_field = eh_frame_at + u64::try_from(fde_start + w.pos).unwrap_or(u64::MAX);
+                            let lsda_field = eh_frame_at + usize_to_u64(fde_start + w.pos);
                             w.extend(&rel32(except_tab_at + lsda, lsda_field, "a pc-relative pointer in eh_frame")?);
                         }
                         None => w.uleb(0),
                     }
                     write_frame_program(frame, platform, &mut w);
+                    if w.pos > slice_len {
+                        return Err(ExportError::Remeasured {
+                            what: "FDE", measured: u64_of(slice_len, "FDE length")?, written: u64_of(w.pos, "FDE length")?,
+                        });
+                    }
                     while w.pos < slice_len {
                         w.push(CFA_NOP);
                     }
                     Ok(())
                 },
-            );
+            ).map_err(|error| ExportError::Runner { what: "FDE encoding", error })?;
         }
-        for res in fde_results.iter().copied().flatten() {
-            res?;
+        for res in fde_results.iter().copied() {
+            res.ok_or(ExportError::IncompleteWorker { what: "FDE encoding" })??;
         }
     }
 
@@ -993,7 +1069,8 @@ fn tables_par<R: ExportRunner>(
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, bytes) = o.eh_frame()?;
-        let dst = &mut f[native_at..native_at + bytes.len()];
+        let dst = f.get_mut(native_at..).and_then(|tail| tail.get_mut(..bytes.len()))
+            .ok_or(ExportError::IncompleteWorker { what: "native eh_frame tail" })?;
         dst.copy_from_slice(bytes);
         o.relocate_eh_frame(was, eh_frame_at, native_at, dst)?;
     }
@@ -1005,6 +1082,7 @@ fn tables_par<R: ExportRunner>(
         Platform::LinuxArm64 | Platform::LinuxX86_64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
         Platform::WindowsX86_64 | Platform::WindowsArm64 => {}
     }
+    table_end(index_at, u64_of(unwind_info.len().max(eh_frame_hdr.len()), "unwind index length")?, 1)?;
     Ok(EhSections {
         platform,
         eh_frame_at,
@@ -1020,22 +1098,12 @@ fn tables_par<R: ExportRunner>(
     })
 }
 
-/// Adapts the native image writer's stored-allocator output at its API boundary.
+/// Reserve the measured index once and emit directly into the export buffer.
 fn append_unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
     let len = native_unwind::unwind_info_len(rows).map_err(unwind_index_error)?;
     out.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
-    #[cfg(feature = "native")]
-    {
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        bytes.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
-        native_unwind::unwind_info(rows, &mut bytes).map_err(unwind_index_error)?;
-        out.extend_from_slice(&bytes);
-        Ok(())
-    }
-    #[cfg(not(feature = "native"))]
-    {
-        native_unwind::unwind_info(rows, out)
-    }
+    native_unwind::write_unwind_info(rows, |word| out.extend_from_slice(&word.to_le_bytes()))
+        .map_err(unwind_index_error)
 }
 
 /// Parallel row-building variant of [`write_unwind_info`].
@@ -1053,14 +1121,14 @@ fn write_unwind_info_par<R: ExportRunner>(
     let native_rows = outside.map_or(0, |o| o.image.unwind.len());
     #[cfg(not(feature = "native"))]
     let native_rows = 0;
-    let mut rust_rows = LinearGuard::new(Vec::with_capacity(covered.len()), |v: Vec<Result<Row, ExportError>>| v.free());
-    rust_rows.resize(
-        covered.len(),
-        Ok(Row { start: 0, length: 0, encoding: 0, personality: None, lsda: None }),
+    let mut rust_rows = LinearGuard::new(
+        Vec::try_from_elem(Err(ExportError::IncompleteWorker { what: "compact unwind row" }), covered.len())
+            .map_err(|cause| ExportError::Allocation { what: "compact unwind results", cause })?,
+        |v: Vec<Result<Row, ExportError>>| v.free(),
     );
-    runner.for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
+    runner.try_for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
-            let k = start + i;
+            let k = start.saturating_add(i);
             let Some(c) = covered.get(k) else { continue };
             let Some(&g) = given.get(k) else { continue };
             let end = match covered.get(k + 1) {
@@ -1077,31 +1145,20 @@ fn write_unwind_info_par<R: ExportRunner>(
                 })
             });
         }
-    });
-    let mut rows = LinearGuard::new(Vec::with_capacity(covered.len() + native_rows), |v: Vec<Row>| v.free());
+    }).map_err(|error| ExportError::Runner { what: "compact unwind row", error })?;
+    let row_count = covered.len().checked_add(native_rows)
+        .ok_or(ExportError::TooLarge { what: "compact unwind row count", len: u64::MAX })?;
+    let mut rows = LinearGuard::new(
+        Vec::try_with_capacity(row_count)
+            .map_err(|cause| ExportError::Allocation { what: "compact unwind rows", cause })?,
+        |v: Vec<Row>| v.free(),
+    );
     for r in rust_rows.iter().copied() {
         rows.push(r?);
     }
     #[cfg(feature = "native")]
     if let Some(o) = outside {
-        let moved = u32_of(u64::try_from(native_at).unwrap_or(u64::MAX), "the native FDEs' offset in eh_frame")?;
-        for r in o.image.unwind.iter() {
-            let mut enc = r.encoding;
-            if enc & MODE_MASK == COMPACT_DWARF {
-                let fde = (enc & DWARF_OFFSET) + moved;
-                if fde & !DWARF_OFFSET != 0 {
-                    return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) });
-                }
-                enc = (enc & !DWARF_OFFSET) | fde;
-            }
-            rows.push(Row {
-                start: r.start + o.shift,
-                length: r.length,
-                encoding: enc,
-                personality: r.personality.map(|cell| cell + o.shift),
-                lsda: r.lsda.map(|lsda| lsda + o.shift),
-            });
-        }
+        o.append_rows(native_at, &mut rows)?;
     }
     append_unwind_info(&rows, out)
 }
@@ -1127,8 +1184,8 @@ fn tables(
                 if personality_at.is_none() {
                     return Err(ExportError::NoPersonality { symbol: c.symbol });
                 }
-                crate::bytes::pad(&mut except, 4);
-                let offset = u64::try_from(except.len()).unwrap_or(u64::MAX);
+                crate::bytes::pad(&mut except, 4).ok_or(ExportError::TooLarge { what: "except_tab padding", len: u64::MAX })?;
+                let offset = u64_of(except.len(), "except_tab offset")?;
                 let lsda_len = lsda_table_len(&c.unwind);
                 let base = except.len();
                 except.resize(base + lsda_len, 0);
@@ -1156,7 +1213,7 @@ fn tables(
         }
     };
     let landing_cie = match (landing, personality_at) {
-        (0, _) | (_, None) => plain_cie,
+        (0, Some(_)) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             let offset = f.len();
             cie(&mut f, platform, Some(routine), &mut patches)?;
@@ -1180,7 +1237,7 @@ fn tables(
         };
         let start = f.len();
         f.extend_from_slice(&[0; 4]);
-        let back = u32_of((f.len() - cie_at) as u64, "an FDE's CIE pointer")?;
+        let back = u32_of(u64_of(f.len() - cie_at, "FDE back reference")?, "an FDE's CIE pointer")?;
         f.extend_from_slice(&back.to_le_bytes());
         patches.push((f.len(), PatchTo::Image(c.at)));
         f.extend_from_slice(&[0; 4]);
@@ -1199,7 +1256,7 @@ fn tables(
         let mut pw = SliceWriter::new(&mut f[prog_base..prog_base + prog_len]);
         write_frame_program(frame, platform, &mut pw);
         finish(&mut f, start)?;
-        given[k].fde = Some(u32_of(start as u64, "an FDE's offset in eh_frame")?);
+        given[k].fde = Some(u32_of(u64_of(start, "FDE offset")?, "an FDE's offset in eh_frame")?);
     }
     // The native image's CIEs and FDEs, after Rust's, before the one terminator.
     let native_at = f.len();
@@ -1208,19 +1265,20 @@ fn tables(
         let (was, bytes) = o.eh_frame()?;
         f.extend_from_slice(bytes);
         o.relocate_eh_frame(was, at, native_at, &mut f[native_at..])?;
-        functions += o.image.frames.len() as u32;
+        functions = functions.checked_add(u32_of(u64_of(o.image.frames.len(), "native FDE count")?, "native FDE count")?)
+            .ok_or(ExportError::TooLarge { what: "combined FDE count", len: u64::MAX })?;
     }
     f.extend_from_slice(&[0; 4]);
 
     let eh_frame_at = at;
-    let except_tab_at = up(eh_frame_at + f.len() as u64, TABLE_ALIGN);
-    let index_at = up(except_tab_at + except.len() as u64, TABLE_ALIGN);
+    let except_tab_at = table_end(eh_frame_at, u64_of(f.len(), "eh_frame length")?, TABLE_ALIGN)?;
+    let index_at = table_end(except_tab_at, u64_of(except.len(), "except_tab length")?, TABLE_ALIGN)?;
     for &(field, to) in patches.iter() {
         let target = match to {
             PatchTo::Image(image) => image,
             PatchTo::Lsda(lsda) => except_tab_at + lsda,
         };
-        let bytes = rel32(target, eh_frame_at + field as u64, "a pc-relative pointer in eh_frame")?;
+        let bytes = rel32(target, eh_frame_at + u64_of(field, "eh_frame field offset")?, "a pc-relative pointer in eh_frame")?;
         f[field..field + 4].copy_from_slice(&bytes);
     }
 
@@ -1261,7 +1319,7 @@ fn encoding(c: &Covered<'_>, given: Given) -> Result<u32, ExportError> {
     }
 }
 
-/// Mach-O's one `__unwind_info`, by blaze-native's writer (the one builder of the format, rule
+/// Mach-O's one `__unwind_info`, by the `blaze-unwind` writer (the one builder of the format, rule
 /// 30): a row per placed Rust function, reaching the next one's start (so the padding between
 /// two needs no entry of its own), then the native image's rows moved by its `shift`, their
 /// DWARF-mode offsets moved by where its FDEs sit in the one eh_frame (`native_at`), their
@@ -1291,26 +1349,54 @@ fn write_unwind_info(
     }
     #[cfg(feature = "native")]
     if let Some(o) = outside {
-        let moved = u32_of(native_at as u64, "the native FDEs' offset in eh_frame")?;
-        for r in o.image.unwind.iter() {
-            let mut encoding = r.encoding;
-            if encoding & MODE_MASK == COMPACT_DWARF {
-                let fde = (encoding & DWARF_OFFSET) + moved;
-                if fde & !DWARF_OFFSET != 0 {
-                    return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) });
-                }
-                encoding = (encoding & !DWARF_OFFSET) | fde;
-            }
-            rows.push(Row {
-                start: r.start + o.shift,
-                length: r.length,
-                encoding,
-                personality: r.personality.map(|cell| cell + o.shift),
-                lsda: r.lsda.map(|lsda| lsda + o.shift),
-            });
-        }
+        o.append_rows(native_at, &mut rows)?;
     }
     append_unwind_info(&rows, out)
+}
+
+// The header is already serialized. Heap-sort its eight-byte rows in place
+// without casting the byte buffer or allocating another table.
+#[cfg(feature = "native")]
+fn sort_eh_rows(rows: &mut [u8]) -> Option<()> {
+    fn row(rows: &mut [u8], index: usize) -> Option<&mut [u8; 8]> {
+        rows.get_mut(index.checked_mul(8)?..)?.get_mut(..8)?.try_into().ok()
+    }
+    fn key(rows: &mut [u8], index: usize) -> Option<(i32, i32)> {
+        let [a, b, c, d, e, f, g, h] = *row(rows, index)?;
+        Some((i32::from_le_bytes([a, b, c, d]), i32::from_le_bytes([e, f, g, h])))
+    }
+    fn swap(rows: &mut [u8], a: usize, b: usize) -> Option<()> {
+        let left = *row(rows, a)?;
+        let right = core::mem::replace(row(rows, b)?, left);
+        *row(rows, a)? = right;
+        Some(())
+    }
+    fn sift(rows: &mut [u8], mut root: usize, len: usize) -> Option<()> {
+        while root < len / 2 {
+            let mut child = 2 * root + 1;
+            if child + 1 < len && key(rows, child)? < key(rows, child + 1)? {
+                child += 1;
+            }
+            if key(rows, root)? >= key(rows, child)? {
+                break;
+            }
+            swap(rows, root, child)?;
+            root = child;
+        }
+        Some(())
+    }
+    if rows.len() % 8 != 0 {
+        return None;
+    }
+    let count = rows.len() / 8;
+    for root in (0..count / 2).rev() {
+        sift(rows, root, count)?;
+    }
+    for end in (1..count).rev() {
+        swap(rows, 0, end)?;
+        sift(rows, 0, end)?;
+    }
+    Some(())
 }
 
 /// ELF's `.eh_frame_hdr` at image offset `hdr_at`, for the `functions` FDEs of `eh_frame` at
@@ -1328,42 +1414,43 @@ fn write_eh_frame_hdr(
 ) -> Result<(), ExportError> using alloc: Alloc<'_> {
     #[cfg(not(feature = "native"))]
     let _ = (outside, native_at);
+    let size = native_unwind::header_size(functions);
+    table_end(hdr_at, size, 1)?;
+    let size = usize_of(size, "eh_frame_hdr length")?;
+    out.try_reserve_exact(size).map_err(|cause| ExportError::Allocation { what: "eh_frame_hdr", cause })?;
     out.push(1);
     out.push(PCREL_SDATA4);
     out.push(UDATA4);
     out.push(DATAREL_SDATA4);
-    out.extend_from_slice(&rel32(eh_frame_at, hdr_at + 4, "eh_frame_hdr's eh_frame_ptr")?);
+    out.extend_from_slice(&rel32(eh_frame_at, table_end(hdr_at, 4, 1)?, "eh_frame_hdr's eh_frame_ptr")?);
     out.extend_from_slice(&functions.to_le_bytes());
     #[cfg(feature = "native")]
     let table_start = out.len();
     for (k, c) in covered.iter().enumerate() {
-        let Some(fde) = given[k].fde else {
+        let entry = given.get(k).ok_or(ExportError::IncompleteWorker { what: "eh_frame_hdr entry" })?;
+        let Some(fde) = entry.fde else {
             continue;
         };
         out.extend_from_slice(&rel32(c.at, hdr_at, "an initial location in eh_frame_hdr")?);
-        out.extend_from_slice(&rel32(eh_frame_at + u64::from(fde), hdr_at, "an FDE address in eh_frame_hdr")?);
+        let fde_at = table_end(eh_frame_at, u64::from(fde), 1)?;
+        out.extend_from_slice(&rel32(fde_at, hdr_at, "an FDE address in eh_frame_hdr")?);
     }
     #[cfg(feature = "native")]
     if let Some(o) = outside {
-        let (was, _) = o.eh_frame()?;
+        let (was, bytes) = o.eh_frame()?;
         let native_off = u64_of(native_at, "native eh_frame offset")?;
-        let native_base = eh_frame_at + native_off;
+        let native_base = table_end(eh_frame_at, native_off, 1)?;
         for frame in o.image.frames.iter() {
-            let fde_off = frame.at.checked_sub(was).ok_or(ExportError::Native(MergeError::NoRegion { region: NativeRegion::EhFrame }))?;
-            let fde_at = native_base + fde_off;
-            let initial = frame.start + o.shift;
+            let fde_off = Outside::fde_offset(was, bytes, frame)?;
+            let fde_at = table_end(native_base, fde_off, 1)?;
+            let initial = frame.start.checked_add(o.shift)
+                .ok_or(ExportError::TooLarge { what: "native FDE initial location", len: u64::MAX })?;
+            table_end(initial, u64::from(frame.range), 1)?;
             out.extend_from_slice(&rel32(initial, hdr_at, "a native initial location in eh_frame_hdr")?);
             out.extend_from_slice(&rel32(fde_at, hdr_at, "a native FDE address in eh_frame_hdr")?);
         }
-        if let Some(slice) = out.get_mut(table_start..) {
-            let (table, _) = slice.as_chunks_mut::<8>();
-            table.sort_unstable_by_key(|pair| {
-                (
-                    i32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]),
-                    i32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]),
-                )
-            });
-        }
+        out.get_mut(table_start..).and_then(sort_eh_rows)
+            .ok_or(ExportError::IncompleteWorker { what: "eh_frame_hdr rows" })?;
     }
     Ok(())
 }
@@ -1371,13 +1458,19 @@ fn write_eh_frame_hdr(
 /// Flattens every member's `bzcode10` unwind rows into one contiguous slice plus per-member
 /// start offsets (`offsets.len() == members.len() + 1`), enabling lock-free parallel
 /// [`unwind::of_rows`] construction with zero per-worker allocation.
-fn collect_unwind_rows(members: &[Member<'_>]) -> (Vec<UnwindRow>, Vec<usize>) using alloc: Alloc<'_> {
+fn collect_unwind_rows(members: &[Member<'_>]) -> Result<(Vec<UnwindRow>, Vec<usize>), ExportError> using alloc: Alloc<'_> {
     let mut total = 0usize;
     for m in members {
-        total = total.saturating_add(m.record.unwind_rows());
+        total = total.checked_add(m.record.unwind_rows())
+            .ok_or(ExportError::TooLarge { what: "unwind row count", len: u64::MAX })?;
     }
-    let mut rows = LinearGuard::new(Vec::with_capacity(total), |v: Vec<UnwindRow>| v.free());
-    let mut offsets = LinearGuard::new(Vec::with_capacity(members.len().saturating_add(1)), |v: Vec<usize>| v.free());
+    let mut rows = LinearGuard::new(Vec::new(), |v: Vec<UnwindRow>| v.free());
+    rows.try_reserve_exact(total).map_err(|cause| ExportError::Allocation { what: "unwind rows", cause })?;
+    let mut offsets = LinearGuard::new(
+        Vec::try_with_capacity(members.len().saturating_add(1))
+            .map_err(|cause| ExportError::Allocation { what: "unwind member offsets", cause })?,
+        |v: Vec<usize>| v.free(),
+    );
     offsets.push(0);
     for m in members {
         let r = m.record;
@@ -1386,7 +1479,16 @@ fn collect_unwind_rows(members: &[Member<'_>]) -> (Vec<UnwindRow>, Vec<usize>) u
         }
         offsets.push(rows.len());
     }
-    (LinearGuard::dismiss(rows), LinearGuard::dismiss(offsets))
+    Ok((LinearGuard::dismiss(rows), LinearGuard::dismiss(offsets)))
+}
+
+/// The two offsets are consecutive entries in the prefix sum from collect_unwind_rows.
+fn member_rows<'a>(rows: &'a [UnwindRow], offsets: &[usize], index: usize) -> Result<&'a [UnwindRow], ExportError> {
+    let invalid = ExportError::IncompleteWorker { what: "unwind member row range" };
+    let mut bounds = offsets.get(index..).ok_or(invalid)?.iter();
+    let start = *bounds.next().ok_or(invalid)?;
+    let end = *bounds.next().ok_or(invalid)?;
+    rows.get(start..end).ok_or(invalid)
 }
 
 /// Validates and builds one member's [`MemberUnwind`] from its `bzcode10` frame and materialized rows.
@@ -1394,58 +1496,19 @@ fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) 
     let code_len = u32::try_from(m.record.code().len())
         .map_err(|cause| ExportError::Integer { cause, what: "a function's code length", len: crate::par::usize_to_u64(m.record.code().len()) })?;
     let frame = m.record.unwind_frame();
-    if platform.is_x86_64() {
-        let Some(fr) = frame else {
-            if !rows.is_empty() {
-                let pads = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-                return Err(ExportError::UnwindRows { symbol: m.symbol, error: UnwindError::PadsWithoutFrame { pads } });
-            }
-            return Ok(MemberUnwind { frame: None, rows, code_len });
-        };
-        let prologue = 4 + u32::from(fr.x_pairs & 1) + 2 * (fr.x_pairs >> 1).count_ones();
-        let mut end = 0u64;
-        for row in rows {
-            if row.len == 0 {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadShape { start: row.start, len: row.len },
-                });
-            }
-            if row.start < prologue {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadInPrologue { start: row.start, prologue },
-                });
-            }
-            let past = u64::from(row.start) + u64::from(row.len);
-            if past > u64::from(code_len) {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadOutside { start: row.start, len: row.len, code: code_len },
-                });
-            }
-            if u64::from(row.start) < end {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadsOverlap { start: row.start },
-                });
-            }
-            end = past;
-            let landing_ok = match row.action {
-                Action::Continue => row.landing == 0,
-                _ => row.landing >= prologue && row.landing < code_len,
-            };
-            if !landing_ok {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action },
-                });
-            }
-        }
-        return Ok(MemberUnwind { frame, rows, code_len });
+    // DW_EH_PE_sdata4 also governs the FDE's address_range field.
+    if frame.is_some() && !platform.is_windows() && (platform != Platform::MacosArm64 || rows.iter().any(|row| row.action != Action::Continue)) {
+        i32::try_from(code_len).map_err(|cause| ExportError::Integer { cause, what: "FDE address range", len: u64::from(code_len) })?;
     }
-    unwind::of_rows(frame, rows, code_len)
-        .map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })?;
+    match platform {
+        Platform::LinuxX86_64 => unwind::of_rows_x86_64(frame, rows, code_len),
+        Platform::WindowsX86_64 => {
+            // Win64 uses d_pairs for extra saves. Only validate the shared GPR prologue here.
+            let gprs = frame.map(|fr| Frame { d_pairs: 0, ..fr });
+            unwind::of_rows_x86_64(gprs, rows, code_len)
+        }
+        Platform::LinuxArm64 | Platform::MacosArm64 | Platform::WindowsArm64 => unwind::of_rows(frame, rows, code_len),
+    }.map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })?;
     Ok(MemberUnwind { frame, rows, code_len })
 }
 
@@ -1463,8 +1526,8 @@ struct RoomMemberMeta {
     code_len: u32,
     frame: Option<Frame>,
     lands: bool,
-    lsda_len: u32,
-    fde_len: u32,
+    lsda_len: usize,
+    fde_len: Option<usize>,
 }
 
 /// [`eh_room`] with the program's native image (native_merge.rs): its eh_frame bytes and rows
@@ -1490,61 +1553,61 @@ pub fn eh_room_with_par<R: ExportRunner>(
         return Ok(0);
     }
     let n = functions.len();
-    let (rows_buf, row_offsets) = collect_unwind_rows(functions);
+    u32_of(u64_of(n, "function count")?, "function count")?;
+    let (rows_buf, row_offsets) = collect_unwind_rows(functions)?;
     let rows_buf = LinearGuard::new(rows_buf, |v| v.free());
     let row_offsets = LinearGuard::new(row_offsets, |v| v.free());
     let rows_slice = rows_buf.as_slice();
     let offsets_slice = row_offsets.as_slice();
-    let mut raw_meta = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Option<Result<RoomMemberMeta, ExportError>>>| v.free());
-    raw_meta.resize(n, None);
-    runner.for_each_chunk_mut(raw_meta.as_mut_slice(), 256, |start, chunk| {
+    let mut raw_meta = LinearGuard::new(
+        Vec::try_from_elem(None, n)
+            .map_err(|cause| ExportError::Allocation { what: "EH room results", cause })?,
+        |v: Vec<Option<Result<RoomMemberMeta, ExportError>>>| v.free(),
+    );
+    runner.try_for_each_chunk_mut(raw_meta.as_mut_slice(), 256, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
-            let idx = start + i;
+            let idx = start.saturating_add(i);
             let Some(f) = functions.get(idx) else {
                 continue;
             };
-            let from = offsets_slice.get(idx).copied().unwrap_or(0);
-            let to = offsets_slice.get(idx + 1).copied().unwrap_or(from);
-            let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
-            *slot = Some(member_unwind(f, fn_rows, platform).map(|unwind| {
+            let unwind = member_rows(rows_slice, offsets_slice, idx)
+                .and_then(|rows| member_unwind(f, rows, platform));
+            *slot = Some(unwind.map(|unwind| {
                 let frame = unwind.frame();
                 let lands = frame.is_some() && unwind.lands();
                 let lsda_len = if lands {
-                    u32::try_from(lsda_table_len(&unwind)).unwrap_or(u32::MAX)
+                    lsda_table_len(&unwind)
                 } else {
                     0
                 };
-                let fde_len = match frame {
-                    Some(fr) if platform != Platform::MacosArm64 || lands => {
-                        let aug_len = if lands { 5usize } else { 1usize };
-                        let raw = 16usize + aug_len + frame_program_len(fr, platform);
-                        let aligned = (raw + 7) & !7;
-                        u32::try_from(aligned).unwrap_or(u32::MAX)
-                    }
-                    _ => 0,
-                };
+                let fde_len = frame.and_then(|fr| fde_size(fr, platform, lands));
                 RoomMemberMeta { code_len: unwind.code_len(), frame, lands, lsda_len, fde_len }
             }));
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "EH member metadata", error })?;
 
     // Deterministic fold pass 1: unwrap `unwind::read` errors in exact member order and compute
     // each member's stand-in address `at`.
-    let mut meta = LinearGuard::new(Vec::with_capacity(n), |v: Vec<RoomMemberMeta>| v.free());
-    let mut member_at = LinearGuard::new(Vec::with_capacity(n), |v: Vec<u64>| v.free());
+    let mut meta = LinearGuard::new(
+        Vec::try_with_capacity(n)
+            .map_err(|cause| ExportError::Allocation { what: "EH metadata", cause })?,
+        |v: Vec<RoomMemberMeta>| v.free(),
+    );
+    let mut member_at = LinearGuard::new(
+        Vec::try_with_capacity(n)
+            .map_err(|cause| ExportError::Allocation { what: "EH member addresses", cause })?,
+        |v: Vec<u64>| v.free(),
+    );
     let mut at = 0u64;
     for slot in raw_meta.iter().copied() {
-        let Some(res) = slot else {
-            continue;
-        };
-        let m = res?;
-        at = up(at, 16);
+        let m = slot.ok_or(ExportError::IncompleteWorker { what: "EH room metadata" })??;
+        at = table_end(at, 0, 16)?;
         member_at.push(at);
-        at += u64::from(m.code_len);
+        at = table_end(at, u64::from(m.code_len), 1)?;
         meta.push(m);
     }
 
-    let base = up(at, TABLES_ALIGN);
+    let base = table_end(at, 0, TABLES_ALIGN)?;
     let personality_at = personality.map(|_| 0u64);
     #[cfg(feature = "native")]
     let page = match platform {
@@ -1553,7 +1616,10 @@ pub fn eh_room_with_par<R: ExportRunner>(
         Platform::LinuxX86_64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => crate::elf::PAGE_X86_64,
     };
     #[cfg(feature = "native")]
-    let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
+    let standin = match natives {
+        Some(image) => Some(Outside { image, shift: table_end(base, page, page)? }),
+        None => None,
+    };
     #[cfg(feature = "native")]
     let outside = standin.as_ref();
     #[cfg(not(feature = "native"))]
@@ -1565,11 +1631,12 @@ pub fn eh_room_with_par<R: ExportRunner>(
     for (k, m) in meta.iter().enumerate() {
         if m.lands {
             if personality_at.is_none() {
-                let sym = functions.get(k).map_or(Symbol([0; 32]), |f| f.symbol);
+                let sym = functions.get(k).ok_or(ExportError::IncompleteWorker { what: "EH member symbol" })?.symbol;
                 return Err(ExportError::NoPersonality { symbol: sym });
             }
-            except_len = up(except_len, 4);
-            except_len += u64::from(m.lsda_len);
+            let len = u64_of(m.lsda_len, "LSDA length")?;
+            except_len = crate::error::aligned(except_len, TABLE_ALIGN).and_then(|at| at.checked_add(len))
+                .ok_or(ExportError::TooLarge { what: "except_tab length", len: u64::MAX })?;
             landing += 1;
         }
     }
@@ -1585,23 +1652,27 @@ pub fn eh_room_with_par<R: ExportRunner>(
             scratch_patches.clear();
             cie(&mut scratch_cie, platform, None, &mut scratch_patches)?;
             let off = eh_frame_len;
-            eh_frame_len += scratch_cie.len() as u64;
+            eh_frame_len += usize_to_u64(scratch_cie.len());
             Some(off)
         }
     };
     let landing_cie = match (landing, personality_at) {
-        (0, _) | (_, None) => plain_cie,
+        (0, Some(_)) | (_, None) => plain_cie,
         (_, Some(routine)) => {
             scratch_cie.clear();
             scratch_patches.clear();
             cie(&mut scratch_cie, platform, Some(routine), &mut scratch_patches)?;
             let off = eh_frame_len;
-            eh_frame_len += scratch_cie.len() as u64;
+            eh_frame_len += usize_to_u64(scratch_cie.len());
             Some(off)
         }
     };
 
-    let mut fde_offs = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Option<u32>>| v.free());
+    let mut fde_offs = LinearGuard::new(
+        Vec::try_with_capacity(n)
+            .map_err(|cause| ExportError::Allocation { what: "FDE offsets", cause })?,
+        |v: Vec<Option<u32>>| v.free(),
+    );
     let mut fn_count = 0u32;
     for m in meta.iter() {
         let mut fde = None;
@@ -1613,7 +1684,8 @@ pub fn eh_room_with_par<R: ExportRunner>(
                 if let Some(cie_at) = cie {
                     let start = eh_frame_len;
                     let _ = u32_of((start + 4) - cie_at, "an FDE's CIE pointer")?;
-                    let fde_len = u64::from(m.fde_len);
+                    let size = m.fde_len.ok_or(ExportError::TooLarge { what: "FDE length", len: u64::MAX })?;
+                    let fde_len = u64_of(size, "FDE length")?;
                     let _ = u32_of(fde_len.saturating_sub(4), "an eh_frame entry's length")?;
                     fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
                     eh_frame_len += fde_len;
@@ -1628,14 +1700,15 @@ pub fn eh_room_with_par<R: ExportRunner>(
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
-        eh_frame_len += bytes.len() as u64;
-        fn_count += u32::try_from(o.image.frames.len()).map_err(|cause| ExportError::Integer { cause, what: "native FDE count", len: crate::par::usize_to_u64(o.image.frames.len()) })?;
+        eh_frame_len += usize_to_u64(bytes.len());
+        fn_count = fn_count.checked_add(u32_of(u64_of(o.image.frames.len(), "native FDE count")?, "native FDE count")?)
+            .ok_or(ExportError::TooLarge { what: "combined FDE count", len: u64::MAX })?;
     }
     eh_frame_len += 4;
 
     let eh_frame_at = base;
-    let except_tab_at = up(eh_frame_at + eh_frame_len, TABLE_ALIGN);
-    let index_at = up(except_tab_at + except_len, TABLE_ALIGN);
+    let except_tab_at = table_end(eh_frame_at, eh_frame_len, TABLE_ALIGN)?;
+    let index_at = table_end(except_tab_at, except_len, TABLE_ALIGN)?;
 
     let index_len: u64 = match platform {
         Platform::MacosArm64 => {
@@ -1643,17 +1716,17 @@ pub fn eh_room_with_par<R: ExportRunner>(
             let native_rows = outside.map_or(0, |o| o.image.unwind.len());
             #[cfg(not(feature = "native"))]
             let native_rows = 0;
-            let mut rust_rows = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Result<Row, ExportError>>| v.free());
-            rust_rows.resize(
-                n,
-                Ok(Row { start: 0, length: 0, encoding: 0, personality: None, lsda: None }),
+            let mut rust_rows = LinearGuard::new(
+                Vec::try_from_elem(Err(ExportError::IncompleteWorker { what: "compact unwind row" }), n)
+                    .map_err(|cause| ExportError::Allocation { what: "compact unwind results", cause })?,
+                |v: Vec<Result<Row, ExportError>>| v.free(),
             );
             let meta_slice = meta.as_slice();
             let member_at_slice = member_at.as_slice();
             let fde_offs_slice = fde_offs.as_slice();
-            runner.for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
+            runner.try_for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
                 for (i, slot) in chunk.iter_mut().enumerate() {
-                    let k = start + i;
+                    let k = start.saturating_add(i);
                     let Some(&m) = meta_slice.get(k) else { continue };
                     let Some(&cur_at) = member_at_slice.get(k) else { continue };
                     let end = match member_at_slice.get(k + 1) {
@@ -1682,42 +1755,29 @@ pub fn eh_room_with_par<R: ExportRunner>(
                         })
                     });
                 }
-            });
-            let mut rows = LinearGuard::new(Vec::with_capacity(n + native_rows), |v: Vec<Row>| v.free());
+            }).map_err(|error| ExportError::Runner { what: "compact unwind measurement", error })?;
+            let row_count = n.checked_add(native_rows)
+                .ok_or(ExportError::TooLarge { what: "compact unwind row count", len: u64::MAX })?;
+            let mut rows = LinearGuard::new(
+                Vec::try_with_capacity(row_count)
+                    .map_err(|cause| ExportError::Allocation { what: "compact unwind rows", cause })?,
+                |v: Vec<Row>| v.free(),
+            );
             for r in rust_rows.iter().copied() {
                 rows.push(r?);
             }
             #[cfg(feature = "native")]
             if let Some(o) = outside {
-                let moved = u32_of(u64::try_from(native_at).unwrap_or(u64::MAX), "the native FDEs' offset in eh_frame")?;
-                for r in o.image.unwind.iter() {
-                    let mut enc = r.encoding;
-                    if enc & MODE_MASK == COMPACT_DWARF {
-                        let fde = (enc & DWARF_OFFSET) + moved;
-                        if fde & !DWARF_OFFSET != 0 {
-                            return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) });
-                        }
-                        enc = (enc & !DWARF_OFFSET) | fde;
-                    }
-                    rows.push(Row {
-                        start: r.start + o.shift,
-                        length: r.length,
-                        encoding: enc,
-                        personality: r.personality.map(|cell| cell + o.shift),
-                        lsda: r.lsda.map(|lsda| lsda + o.shift),
-                    });
-                }
+                o.append_rows(native_at, &mut rows)?;
             }
-            native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
+            usize_to_u64(native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)?)
         }
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(fn_count),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_unwind::header_size(fn_count),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
     };
 
-    let measured_end = (eh_frame_at + eh_frame_len)
-        .max(except_tab_at + except_len)
-        .max(index_at + index_len);
-    Ok(measured_end - base + ROOM_SLACK)
+    let measured_end = table_end(index_at, index_len, 1)?;
+    table_end(measured_end - base, ROOM_SLACK, 1)
 }
 
 /// The tables written for `laid` at their place after the code, refused unless they end within
@@ -1728,7 +1788,7 @@ fn within_room(laid: &Laid<'_, '_>, tables: EhSections) -> Result<EhSections, Ex
     let tables = LinearGuard::new(tables, |v| v.free());
     let need = tables.end() - laid.text_end();
     if need > laid.tables_room || tables.end() > laid.const_at {
-        return Err(ExportError::EhRoom { need, room: laid.tables_room.min(laid.const_at - laid.text_end()) });
+        return Err(ExportError::EhRoom { need, room: laid.tables_room.min(laid.const_at.saturating_sub(laid.text_end())) });
     }
     Ok(LinearGuard::dismiss(tables))
 }
@@ -1780,44 +1840,54 @@ pub fn eh_sections_with_par<R: ExportRunner>(
             }
         }
     };
-    let (rows_buf, row_offsets) = collect_unwind_rows(functions);
+    let (rows_buf, row_offsets) = collect_unwind_rows(functions)?;
     let rows_buf = LinearGuard::new(rows_buf, |v| v.free());
     let row_offsets = LinearGuard::new(row_offsets, |v| v.free());
     let rows_slice = rows_buf.as_slice();
     let offsets_slice = row_offsets.as_slice();
-    let mut active_placed = LinearGuard::new(Vec::with_capacity(laid.placed.len()), |v: Vec<usize>| v.free());
+    let mut active_placed = LinearGuard::new(
+        Vec::try_with_capacity(laid.placed.len())
+            .map_err(|cause| ExportError::Allocation { what: "active placements", cause })?,
+        |v: Vec<usize>| v.free(),
+    );
     for (idx, p) in laid.placed.iter().enumerate() {
         if !p.folded {
             active_placed.push(idx);
         }
     }
-    let mut covered_slots = LinearGuard::new(Vec::with_capacity(active_placed.len()), |v: Vec<Option<Result<Covered<'_>, ExportError>>>| v.free());
-    covered_slots.resize(active_placed.len(), None);
+    let mut covered_slots = LinearGuard::new(
+        Vec::try_from_elem(None, active_placed.len())
+            .map_err(|cause| ExportError::Allocation { what: "covered function results", cause })?,
+        |v: Vec<Option<Result<Covered<'_>, ExportError>>>| v.free(),
+    );
     if laid.placed_member.len() == laid.placed.len() {
         let active_slice = active_placed.as_slice();
         let placed_slice = laid.placed.as_slice();
         let member_idx_slice = laid.placed_member.as_slice();
-        runner.for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
+        runner.try_for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
-                let Some(&p_idx) = active_slice.get(start + i) else { continue };
+                let Some(&p_idx) = active_slice.get(start.saturating_add(i)) else { continue };
                 let Some(p) = placed_slice.get(p_idx) else { continue };
                 let m_idx = member_idx_slice
                     .get(p_idx)
                     .and_then(|&v| usize::try_from(v).ok())
                     .unwrap_or(usize::MAX);
                 *slot = Some(match functions.get(m_idx) {
-                    Some(func) => {
-                        let from = offsets_slice.get(m_idx).copied().unwrap_or(0);
-                        let to = offsets_slice.get(m_idx + 1).copied().unwrap_or(from);
-                        let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
-                        member_unwind(func, fn_rows, platform).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
+                    Some(func) if func.symbol == p.symbol => {
+                        member_rows(rows_slice, offsets_slice, m_idx)
+                            .and_then(|rows| member_unwind(func, rows, platform))
+                            .map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
                     }
-                    None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
+                    Some(_) | None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
                 });
             }
-        });
+        }).map_err(|error| ExportError::Runner { what: "covered function", error })?;
     } else {
-        let mut by_symbol = LinearGuard::new(Vec::with_capacity(functions.len()), |v: Vec<u32>| v.free());
+        let mut by_symbol = LinearGuard::new(
+            Vec::try_with_capacity(functions.len())
+                .map_err(|cause| ExportError::Allocation { what: "EH member index", cause })?,
+            |v: Vec<u32>| v.free(),
+        );
         for i in 0..functions.len() {
             let idx = u32::try_from(i).map_err(|cause| ExportError::Integer { cause, what: "function member count", len: crate::par::usize_to_u64(i) })?;
             by_symbol.push(idx);
@@ -1830,9 +1900,9 @@ pub fn eh_sections_with_par<R: ExportRunner>(
         let active_slice = active_placed.as_slice();
         let placed_slice = laid.placed.as_slice();
         let by_sym_slice = by_symbol.as_slice();
-        runner.for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
+        runner.try_for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
-                let Some(&p_idx) = active_slice.get(start + i) else { continue };
+                let Some(&p_idx) = active_slice.get(start.saturating_add(i)) else { continue };
                 let Some(p) = placed_slice.get(p_idx) else { continue };
                 let res = match by_sym_slice.binary_search_by(|&m_i| {
                     let sym = usize::try_from(m_i).ok().and_then(|u| functions.get(u)).map(|m| m.symbol);
@@ -1842,10 +1912,9 @@ pub fn eh_sections_with_par<R: ExportRunner>(
                         let m_idx = by_sym_slice.get(k).and_then(|&v| usize::try_from(v).ok()).unwrap_or(usize::MAX);
                         match functions.get(m_idx) {
                             Some(func) => {
-                                let from = offsets_slice.get(m_idx).copied().unwrap_or(0);
-                                let to = offsets_slice.get(m_idx + 1).copied().unwrap_or(from);
-                                let fn_rows = rows_slice.get(from..to).unwrap_or(&[]);
-                                member_unwind(func, fn_rows, platform).map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
+                                member_rows(rows_slice, offsets_slice, m_idx)
+                                    .and_then(|rows| member_unwind(func, rows, platform))
+                                    .map(|unwind| Covered { symbol: p.symbol, at: p.at, unwind })
                             }
                             None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
                         }
@@ -1854,18 +1923,21 @@ pub fn eh_sections_with_par<R: ExportRunner>(
                 };
                 *slot = Some(res);
             }
-        });
+        }).map_err(|error| ExportError::Runner { what: "covered function", error })?;
     }
-    let mut covered = LinearGuard::new(Vec::with_capacity(active_placed.len()), |v: Vec<Covered<'_>>| v.free());
+    let mut covered = LinearGuard::new(
+        Vec::try_with_capacity(active_placed.len())
+            .map_err(|cause| ExportError::Allocation { what: "covered functions", cause })?,
+        |v: Vec<Covered<'_>>| v.free(),
+    );
     for slot in covered_slots.iter().copied() {
-        if let Some(res) = slot {
-            covered.push(res?);
-        }
+        covered.push(slot.ok_or(ExportError::IncompleteWorker { what: "covered function" })??);
     }
-    if !covered.is_sorted_by_key(|c| c.at) {
-        covered.sort_unstable_by_key(|c| c.at);
+    let key = |c: &Covered<'_>| (c.at, c.symbol);
+    if covered.iter().zip(covered.iter().skip(1)).any(|(a, b)| key(a) > key(b)) {
+        covered.sort_unstable_by_key(key);
     }
-    let at = up(laid.text_end(), TABLES_ALIGN);
+    let at = table_end(laid.text_at, laid.text_len_bytes(), TABLES_ALIGN)?;
     within_room(laid, tables_par(&covered, personality_at, at, platform, outside, runner)?)
 }
 
@@ -1909,6 +1981,41 @@ mod par_tests {
         encoded(&seal(r).unwrap(), alloc).into_vec()
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_fde_extent_includes_the_length_word() {
+        let frame = blaze_native::image::Frame { at: 0x1008, len: 16, start: 0, range: 4 };
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&4u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&12u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(Outside::fde_offset(0x1000, &bytes, &frame), Ok(8));
+        assert!(Outside::fde_offset(0x1000, &bytes[..23], &frame).is_err());
+        for (field, word) in [(12, 0u32), (12, 13), (4, 1), (0, 3), (0, 5), (0, u32::MAX)] {
+            let mut bad = bytes;
+            bad[field..field + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(Outside::fde_offset(0x1000, &bad, &frame).is_err());
+        }
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Outside::fde_offset(0x1000, &bytes, &frame).is_err());
+    }
+
+    #[test]
+    fn sysv_rejects_win64_only_saved_registers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut r = Emitted::new_in(alloc);
+            r.is_x86_64 = true;
+            r.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0xc3]);
+            r.unwind_frame = Some(Frame { x_pairs: 0, d_pairs: 1 });
+            let bytes = LinearGuard::new(encode_v2(r), |v| v.free());
+            let m = Member { symbol: Symbol::of_name("frame"), record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) };
+            assert!(matches!(member_unwind(&m, &[], Platform::LinuxX86_64),
+                Err(ExportError::UnwindRows { error: unwind::UnwindError::FrameBits { .. }, .. })));
+            assert!(member_unwind(&m, &[], Platform::WindowsX86_64).is_ok());
+        }
+    }
+
     #[test]
     fn eh_sections_with_par_is_byte_identical_to_serial_tables_across_platforms_and_workers() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -1942,7 +2049,7 @@ mod par_tests {
                         main_sym
                     } else {
                         name_buf.clear();
-                        let _ = write!(name_buf, "fn_{idx}");
+                        assert_eq!(write!(name_buf, "fn_{idx}"), Ok(()));
                         Symbol::of_name(name_buf.as_str())
                     };
                     let mut r = Emitted::new_in(alloc);
@@ -1950,7 +2057,7 @@ mod par_tests {
                     r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp x29, x30, [sp, #-16]!
                     r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov x29, sp
                     name_buf.clear();
-                    let _ = write!(name_buf, "fn_{}", (idx + 1) % num_fns);
+                    assert_eq!(write!(name_buf, "fn_{}", (idx + 1) % num_fns), Ok(()));
                     let next_sym = Symbol::of_name(name_buf.as_str());
                     let target = u32::try_from(r.targets.len()).unwrap();
                     r.targets.push(Target { space: Space::Func, symbol: if idx + 1 == num_fns { main_sym } else { next_sym } });
@@ -1973,11 +2080,11 @@ mod par_tests {
 
                     match idx % 5 {
                         0 => {
-                            r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                            r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: if platform.is_x86_64() { 0 } else { 0b0011 } });
                             r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
                         }
                         1 => {
-                            r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                            r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: if platform.is_x86_64() { 0 } else { 0b1111 } });
                             r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
                             r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
                         }
@@ -2011,7 +2118,7 @@ mod par_tests {
 
                 // Reference output directly from serial `tables(...)`.
                 let personality_at = laid.placed.iter().find(|p| p.symbol == personality_sym).map(|p| p.at);
-                let (rows_buf, row_offsets) = collect_unwind_rows(&members);
+                let (rows_buf, row_offsets) = collect_unwind_rows(&members).unwrap();
                 let rows_buf = LinearGuard::new(rows_buf, |v| v.free());
                 let row_offsets = LinearGuard::new(row_offsets, |v| v.free());
                 let mut covered = LinearGuard::new(Vec::new(), |v: Vec<Covered<'_>>| v.free());
@@ -2022,8 +2129,8 @@ mod par_tests {
                         covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
                     }
                 }
-                covered.sort_unstable_by_key(|c| c.at);
-                let at = up(laid.text_end(), TABLES_ALIGN);
+                covered.sort_unstable_by_key(|c| (c.at, c.symbol));
+                let at = up(laid.text_end(), TABLES_ALIGN).unwrap();
                 let ref_eh = LinearGuard::new(tables(&covered, personality_at, at, platform, None).unwrap(), |v| v.free());
 
                 for workers in [1usize, 2, 4, 8] {
@@ -2068,7 +2175,7 @@ mod par_tests {
             let alloc = blaze_own::testing::heap().alloc();
             with alloc = alloc {
                 let n = self.chunks.max(1).min(out.len());
-                let step = out.len().div_ceil(n);
+                let step = out.len() / n + usize::from(out.len() % n != 0);
                 let mut rest = out;
                 let mut start = 0usize;
                 let mut parts = LinearGuard::new(Vec::with_capacity(n), |v: Vec<(usize, &mut [T])>| v.free());
@@ -2100,6 +2207,23 @@ mod par_tests {
     }
 
     #[test]
+    fn empty_elf_index_cannot_wrap_the_address_space() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let platform = Platform::LinuxArm64;
+            let span = measure_tables(&[], None, 0, platform, None).unwrap();
+            // The CIE and terminator fit. Only the final header crosses 2^64.
+            let base = u64::MAX - (span - 1);
+            assert_eq!(measure_tables(&[], None, base - 8, platform, None).unwrap(), u64::MAX - 7);
+            assert!(matches!(measure_tables(&[], None, base, platform, None), Err(ExportError::TooLarge { .. })));
+            let mut out = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
+            let hdr = u64::MAX - (native_unwind::header_size(0) - 1);
+            assert!(write_eh_frame_hdr(&[], &[], None, 0, base, hdr, 0, &mut out).is_err());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
     fn eh_room_with_par_matches_serial_measure_tables_across_platforms_workers_and_shuffles() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -2124,7 +2248,7 @@ mod par_tests {
                     main_sym
                 } else {
                     name_buf.clear();
-                    let _ = write!(name_buf, "room_fn_{idx}");
+                    assert_eq!(write!(name_buf, "room_fn_{idx}"), Ok(()));
                     Symbol::of_name(name_buf.as_str())
                 };
                 let mut r = Emitted::new_in(alloc);
@@ -2139,11 +2263,11 @@ mod par_tests {
                 r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
                 match idx % 5 {
                     0 => {
-                        r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                        r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0 });
                         r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
                     }
                     1 => {
-                        r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                        r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0 });
                         r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
                         r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
                     }
@@ -2166,18 +2290,18 @@ mod par_tests {
 
             for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
                 // Exact serial `measure_tables` oracle.
-                let (rows_buf, row_offsets) = collect_unwind_rows(&members);
+                let (rows_buf, row_offsets) = collect_unwind_rows(&members).unwrap();
                 let rows_buf = LinearGuard::new(rows_buf, |v| v.free());
                 let row_offsets = LinearGuard::new(row_offsets, |v| v.free());
                 let mut covered = LinearGuard::new(Vec::with_capacity(members.len()), |v: Vec<Covered<'_>>| v.free());
                 let mut at = 0u64;
                 for (idx, f) in members.iter().enumerate() {
                     let unwind = member_unwind(f, &rows_buf[row_offsets[idx]..row_offsets[idx + 1]], platform).unwrap();
-                    at = up(at, 16);
+                    at = up(at, 16).unwrap();
                     covered.push(Covered { symbol: f.symbol, at, unwind });
                     at += u64::from(unwind.code_len());
                 }
-                let base = up(at, TABLES_ALIGN);
+                let base = up(at, TABLES_ALIGN).unwrap();
                 let oracle_room = measure_tables(&covered, Some(0), base, platform, None).unwrap() - base + ROOM_SLACK;
                 let seq_room = eh_room_with(&members, Some(personality_sym), platform, None).unwrap();
                 assert_eq!(seq_room, oracle_room, "{platform:?} sequential eh_room_with must match measure_tables oracle");

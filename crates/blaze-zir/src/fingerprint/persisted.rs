@@ -3,7 +3,7 @@
 use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::FileItemsView;
 
-use super::{CutoffRow, EarlyCutoffStats, ItemIdentityKey, join_cutoff};
+use super::{CutoffRow, EarlyCutoffStats, INITIAL_ROWS, ItemIdentityKey, join_cutoff};
 use crate::scratch::{Guarded, guard};
 use crate::{ItemIdx, file_items::file_chain};
 
@@ -20,9 +20,9 @@ pub fn verify_file_items_cutoff(
 }
 
 fn cutoff_rows<'a>(file: FileItemsView<'_>) -> Guarded<'a, Vec<CutoffRow>> using alloc: Alloc<'a> {
-    let mut rows = guard(Vec::<CutoffRow>::with_capacity(file.len()), alloc);
-    for (index, entry) in file.items().enumerate() {
-        let index = index as u32;
+    let mut rows = guard(Vec::<CutoffRow>::with_capacity(file.len().min(INITIAL_ROWS)), alloc);
+    // FileItemsView stores a u32 row count.
+    for (index, entry) in (0u32..u32::MAX).zip(file.items()) {
         rows.push(CutoffRow {
             identity: ItemIdentityKey(file_chain(file, entry).0),
             idx: ItemIdx(index),

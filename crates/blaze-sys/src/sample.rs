@@ -19,6 +19,7 @@ use core::{
 
 /// The return addresses a sample keeps past its `pc`: 16 frames, 128 bytes.
 pub const FRAMES: usize = 16;
+const _: () = assert!(FRAMES < (1usize << u8::BITS));
 
 /// The samples a ring keeps.
 pub const RING: usize = 1024;
@@ -63,7 +64,7 @@ pub enum Stop {
     /// The room taken ([`FRAMES`] for a sample, the slice's length for
     /// `crate::backtrace::capture`): truncated, its deepest callers dropped.
     Depth,
-    /// The next record is not wholly inside the stack.
+    /// The next record is outside the stack or could not be read in full.
     Bounds,
     /// The next record is not [`ALIGN`]-aligned.
     Unaligned,
@@ -117,22 +118,34 @@ pub struct Walked {
 pub fn walk<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
     fp: u64,
     stack: Stack,
+    mut read: R,
+    plant: SamplePlant,
+) -> Walked {
+    walk_records(fp, stack, |at| Some((read(at), read(at.wrapping_add(8)))), plant)
+}
+
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn walk_records<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64, u64)>>(
+    fp: u64,
+    stack: Stack,
     read: R,
     plant: SamplePlant,
 ) -> Walked {
     let mut frames = [0u64; FRAMES];
-    let (depth, stop) = walk_with(fp, stack, read, plant, FRAMES, |at, ret| {
+    let (depth, stop) = walk_with_records(fp, stack, read, plant, FRAMES, |at, ret| {
         if let Some(slot) = frames.get_mut(at) {
             *slot = ret;
         }
     });
-    Walked { frames, depth: depth as u8, stop }
+    Walked { frames, depth: u8::try_from(depth).unwrap_or(u8::MAX), stop }
 }
 
 /// [`walk`] into a room of `room` frames the caller holds: `put(index, return_address)` for
 /// each frame, nearest caller first, `index` below `room`; the frames put and why the walk
 /// stopped ([`Stop::Depth`] once `room` are taken). The one walk: [`walk`] is this into
-/// [`FRAMES`], and `crate::backtrace::capture` is this into the caller's slice. The same
+/// [`FRAMES`], and `crate::backtrace::capture` uses the same core with a fallible record read. The same
 /// contract on `read`: it is asked only for `at` and `at + 8` of a record with
 /// [`Stack::holds_record`] (unless `plant` is [`SamplePlant::WalkUnbounded`]).
 #[inline]
@@ -140,6 +153,25 @@ pub fn walk<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
 #[blaze::nopanic]
 pub fn walk_with<
     #[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64,
+    #[blaze::noalloc] #[blaze::nopanic] P: FnMut(usize, u64),
+>(
+    fp: u64,
+    stack: Stack,
+    mut read: R,
+    plant: SamplePlant,
+    room: usize,
+    put: P,
+) -> (usize, Stop) {
+    walk_with_records(fp, stack, |at| Some((read(at), read(at.wrapping_add(8)))), plant, room, put)
+}
+
+/// Read the two words together. A rejected or partial kernel copy ends the walk
+/// before the corresponding return address can be emitted.
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn walk_with_records<
+    #[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64, u64)>,
     #[blaze::noalloc] #[blaze::nopanic] P: FnMut(usize, u64),
 >(
     fp: u64,
@@ -166,8 +198,10 @@ pub fn walk_with<
         if (at & (ALIGN - 1)) != 0 {
             break Stop::Unaligned;
         }
-        let next = read(at);
-        let ret = read(at.wrapping_add(8)) & ADDRESS;
+        let Some((next, ret)) = read(at) else {
+            break Stop::Bounds;
+        };
+        let ret = ret & ADDRESS;
         if ret == 0 {
             break Stop::Ended;
         }
@@ -220,7 +254,7 @@ impl Sample {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn frames(&self) -> &[u64] {
-        let depth = (self.depth as usize).min(FRAMES);
+        let depth = usize::from(self.depth).min(FRAMES);
         self.frames.get(..depth).unwrap_or(&self.frames)
     }
 }
@@ -273,10 +307,10 @@ impl Ring {
         let mut kept = 0usize;
         let mut at = 0usize;
         while at < self.len {
-            if let Some(&src) = self.samples.get(at)
-                && let Some(dst) = self.samples.get_mut(kept)
-            {
-                *dst = src;
+            if let Some(&src) = self.samples.get(at) {
+                if let Some(dst) = self.samples.get_mut(kept) {
+                    *dst = src;
+                }
             }
             kept = kept.wrapping_add(1);
             at = at.wrapping_add(2);
@@ -293,7 +327,7 @@ impl Ring {
     }
 
     pub fn samples(&self) -> &[Sample] {
-        &self.samples[..self.len]
+        self.samples.get(..self.len).unwrap_or(&self.samples)
     }
 
     /// The ticks each kept sample stands for.
@@ -329,6 +363,22 @@ pub fn take<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
     top: u64,
     span: u64,
     tick: u64,
+    mut read: R,
+    plant: SamplePlant,
+) {
+    take_records(ring, parked, regs, top, span, tick, |at| Some((read(at), read(at.wrapping_add(8)))), plant);
+}
+
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn take_records<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64, u64)>>(
+    ring: &mut Ring,
+    parked: bool,
+    regs: Regs,
+    top: u64,
+    span: u64,
+    tick: u64,
     read: R,
     plant: SamplePlant,
 ) {
@@ -336,7 +386,7 @@ pub fn take<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
         ring.parked_tick();
         return;
     }
-    let walked = walk(regs.fp, Stack { low: regs.sp, high: top }, read, plant);
+    let walked = walk_records(regs.fp, Stack { low: regs.sp, high: top }, read, plant);
     ring.offer(Sample { pc: regs.pc & ADDRESS, frames: walked.frames, depth: walked.depth, stop: walked.stop, span, tick });
 }
 
@@ -361,6 +411,8 @@ pub struct Slot {
     top: AtomicU64,
     thread: AtomicU32,
     pub(crate) timer: AtomicI32,
+    #[cfg(target_os = "linux")]
+    pub(crate) timer_token: AtomicU64,
     writing: AtomicBool,
     closed: AtomicBool,
     drained: AtomicBool,
@@ -394,6 +446,8 @@ impl Slot {
             top: AtomicU64::new(0),
             thread: AtomicU32::new(0),
             timer: AtomicI32::new(-1),
+            #[cfg(target_os = "linux")]
+            timer_token: AtomicU64::new(0),
             writing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             drained: AtomicBool::new(false),
@@ -536,9 +590,10 @@ mod tests {
 
     impl Fake<'_> {
         fn read(&self, at: u64) -> u64 {
-            match at.checked_sub(self.base).map(|off| off / 8).and_then(|i| self.words.get(i as usize)) {
+            let index = at.checked_sub(self.base).and_then(|off| usize::try_from(off / 8).ok());
+            match index.and_then(|i| self.words.get(i)) {
                 Some(word) if at % 8 == 0 => *word,
-                _ => {
+                Some(_) | None => {
                     self.outside.set(self.outside.get().wrapping_add(1));
                     0
                 }
@@ -546,11 +601,19 @@ mod tests {
         }
 
         fn stack(&self) -> Stack {
-            Stack { low: self.base, high: self.base + 8 * self.words.len() as u64 }
+            Stack { low: self.base, high: self.base + 8 * crate::usize_to_u64(self.words.len()) }
         }
     }
 
     const BASE: u64 = 0x1000;
+
+    #[test]
+    fn an_unreadable_record_cannot_publish_a_partial_frame() {
+        let stack = Stack { low: BASE, high: BASE + 32 };
+        let read = |at| if at == BASE { Some((BASE + 16, 42)) } else { None };
+        let walked = super::walk_records(BASE, stack, read, SamplePlant::None);
+        assert_eq!((walked.depth, walked.frames[0], walked.frames[1], walked.stop), (1, 42, 0, Stop::Bounds));
+    }
 
     #[test]
     fn a_chain_ends_at_zero() {
@@ -599,7 +662,7 @@ mod tests {
     fn a_ring_halves_and_stays_uniform() {
         let mut slot = Slot::new();
         let ring: &mut Ring = slot.ring_mut();
-        let n = 5 * super::RING as u64;
+        let n = 5 * crate::usize_to_u64(super::RING);
         for tick in 0..n {
             super::take(ring, false, super::Regs { pc: tick, fp: 0, sp: 0 }, 0, 0, tick, |_| 0, SamplePlant::None);
         }
@@ -607,7 +670,7 @@ mod tests {
         let stride = ring.stride();
         assert!(stride.is_power_of_two() && ring.samples().len() <= super::RING);
         for (k, sample) in ring.samples().iter().enumerate() {
-            assert_eq!(sample.tick, k as u64 * stride, "kept sample {k} is not on the stride");
+            assert_eq!(sample.tick, crate::usize_to_u64(k) * stride, "kept sample {k} is not on the stride");
         }
     }
 

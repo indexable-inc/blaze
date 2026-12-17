@@ -34,7 +34,7 @@ fn run<P: Planted<CollectPlant>>(script: &Script, stdout: Collect, stderr: Colle
     for steps in 1..=1_000 {
         match core.next() {
             Step::Read(stream) => {
-                let at = stream as usize;
+                let at = stream.at();
                 let got = match script.chunks[at].get(next[at]) {
                     Some(&len) => {
                         next[at] += 1;

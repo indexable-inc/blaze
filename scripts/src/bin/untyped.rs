@@ -7,7 +7,7 @@
 //!     blaze run -q -p scripts --bin untyped -- '{"command": "write"}'
 //!     blaze run -q -p scripts --bin untyped -- selftest
 //!
-//! Why (2026-11-15): `blaze::untyped_error` (crates/blaze-lints/src/blaze/untyped_error.rs) is
+//! Why (2026-11-15): `blaze::untyped_error` (crates/blaze-lint/src/engine.rs, `untyped_errors`) is
 //! the rule, but blaze cannot yet check its own crates, so its baseline says `unmeasured` and
 //! nothing held the count: `Result<_, String>` kept spreading, and an error `String` also
 //! cannot take an allocator, which blocks the allocator work. This holds the count from the
@@ -18,6 +18,8 @@
 //! Test code, the text scanner primitives, file/crate helpers and `added_lines` are
 //! `blaze_script::ratchet`'s; `signature_end`, `bin_root`, `build_script` and the five-column
 //! list are this script's own.
+
+#![forbid(unsafe_code)]
 
 /// What the usage error prints.
 const DOC: &str = r#"untyped: the function signatures whose error is untyped only go down, per crate (AGENTS.md errors-name-the-thing, rule 19).
@@ -108,20 +110,27 @@ A crate is the nearest directory above the file, under crates/, that holds a Car
 by its path under crates/ (`blaze-cargo`, `harness/harness-native`).
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
-    git,
     input::{self, Fields, Input, InputError},
     ratchet::{self, CrateScope, FileTests, Hit, Moves, Tests, comment_end, ident_len, quote_end, string_end, word_end},
     read_text,
 };
+
+#[path = "thirdparty/base_list.rs"]
+mod base_list;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 const SCRIPT: &str = "untyped";
 /// The list, from the root.
@@ -230,7 +239,7 @@ impl Kind {
     const fn instead(self) -> &'static str {
         match self {
             Kind::Alias => INSTEAD_ALIAS,
-            _ => INSTEAD,
+            Kind::String | Kind::Str | Kind::Boxed | Kind::Anyhow => INSTEAD,
         }
     }
 
@@ -249,7 +258,7 @@ type Site = Hit<Kind>;
 fn tally(sites: &[Site]) -> Row {
     let mut row = [0; 5];
     for it in sites {
-        row[it.what.column()] += 1;
+        *row.get_mut(it.what.column()).unwrap_or_else(|| fail(SCRIPT, "invalid tally column")) += 1;
     }
     row
 }
@@ -321,6 +330,11 @@ enum Block {
     Other,
 }
 
+/// Only ASCII delimiters and whole tokens may delimit a source span.
+fn span(text: &str, start: usize, end: usize) -> &str {
+    text.get(start..end).unwrap_or_else(|| fail(SCRIPT, &format!("invalid source span {start}..{end} in {} bytes", text.len())))
+}
+
 /// The function signatures and type aliases of `text` that hold an untyped error, each as the
 /// line (from 1) of its `fn` or `type` and its kind, in text order (a signature in each column
 /// it holds, in column order), test code included: [`scan_file`] takes it out. Comments,
@@ -339,11 +353,10 @@ fn untyped_items(text: &str, bin_root: bool) -> Vec<(usize, Kind)> {
     let mut counted = 0;
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => span(text, at, bytes.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
@@ -363,31 +376,30 @@ fn untyped_items(text: &str, bin_root: bool) -> Vec<(usize, Kind)> {
                 let end = word_end(text, at);
                 // In a binary's `main` module: outside every inline `mod`.
                 let main_module = bin_root && !blocks.contains(&Block::Module);
-                match &text[at..end] {
+                match span(text, at, end) {
                     "impl" => header = Some(Block::Impl),
-                    "for" if header == Some(Block::Impl) && !text[end..].trim_start().starts_with('<') => {
+                    "for" if header == Some(Block::Impl) && !span(text, end, text.len()).trim_start().starts_with('<') => {
                         header = Some(Block::TraitImpl);
                     }
                     "mod" => header = Some(Block::Module),
                     "fn" if blocks.last() != Some(&Block::TraitImpl) && !main_module => {
-                        let rest = text[end..].trim_start();
+                        let rest = span(text, end, text.len()).trim_start();
                         let rest = rest.strip_prefix("r#").unwrap_or(rest);
                         let named = rest.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-                        if named && let Some(close) = signature_end(text, end) {
-                            let found = untyped_errors(&text[end..close]);
+                        if let Some(close) = signature_end(text, end).filter(|_| named) {
+                            let found = untyped_errors(span(text, end, close));
                             if found.contains(&true) {
-                                line += text[counted..at].matches('\n').count();
+                                line += span(text, counted, at).matches('\n').count();
                                 counted = at;
-                                out.extend(ERRORS.iter().filter(|kind| found[kind.column()]).map(|kind| (line, *kind)));
+                                out.extend(ERRORS.into_iter().zip(found).filter_map(|(kind, yes)| yes.then_some((line, kind))));
                             }
                         }
                     }
                     "type" if !main_module => {
-                        if let Some(close) = signature_end(text, end)
-                            && let Some(eq) = alias_eq(&text[end..close])
-                            && untyped_errors(&text[end + eq + 1..close]).contains(&true)
-                        {
-                            line += text[counted..at].matches('\n').count();
+                        if signature_end(text, end).is_some_and(|close| {
+                            alias_eq(span(text, end, close)).is_some_and(|eq| untyped_errors(span(text, end + eq + 1, close)).contains(&true))
+                        }) {
+                            line += span(text, counted, at).matches('\n').count();
                             counted = at;
                             out.push((line, Kind::Alias));
                         }
@@ -397,7 +409,7 @@ fn untyped_items(text: &str, bin_root: bool) -> Vec<(usize, Kind)> {
                 end
             }
             // A number's digits and suffix (`1u8`, `0x1F`): never the start of a word.
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + ident_len(span(text, at, bytes.len()).as_bytes()),
             _ => at + 1,
         };
     }
@@ -413,24 +425,23 @@ fn untyped_errors(signature: &str) -> [bool; 4] {
     let mut found = [false; 4];
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
         at = match byte {
-            b'/' if next == Some(b'/') => signature[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => span(signature, at, bytes.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(signature, at),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = word_end(signature, at);
-                let after = signature[end..].trim_start();
-                match &signature[at..end] {
+                let after = span(signature, end, signature.len()).trim_start();
+                match span(signature, at, end) {
                     "anyhow" => {
                         if let Some(rest) = after.strip_prefix("::") {
                             let rest = rest.trim_start();
                             let len = ident_len(rest.as_bytes());
-                            let then = rest[len..].trim_start();
-                            let anyhow = match &rest[..len] {
+                            let then = span(rest, len, rest.len()).trim_start();
+                            let anyhow = match span(rest, 0, len) {
                                 "Error" => true,
                                 // `anyhow::Result<T, E>` with its own error is that error's,
                                 // which the `Result` word after reads.
@@ -438,23 +449,23 @@ fn untyped_errors(signature: &str) -> [bool; 4] {
                                 _ => false,
                             };
                             if anyhow {
-                                found[Kind::Anyhow.column()] = true;
+                                *found.get_mut(Kind::Anyhow.column()).unwrap_or_else(|| fail(SCRIPT, "invalid signature error column")) = true;
                             }
                         }
                     }
                     "Result" if after.starts_with('<') => {
-                        if let Some(args) = type_args(after)
-                            && args.len() >= 2
-                            && let Some(kind) = args.last().copied().and_then(error_kind)
+                        if let Some(kind) = type_args(after)
+                            .filter(|args| args.len() >= 2)
+                            .and_then(|args| args.last().copied().and_then(error_kind))
                         {
-                            found[kind.column()] = true;
+                            *found.get_mut(kind.column()).unwrap_or_else(|| fail(SCRIPT, "invalid signature error column")) = true;
                         }
                     }
                     _ => {}
                 }
                 end
             }
-            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            b'0'..=b'9' => at + ident_len(span(signature, at, bytes.len()).as_bytes()),
             _ => at + 1,
         };
     }
@@ -469,7 +480,7 @@ fn error_kind(error: &str) -> Option<Kind> {
     if let Some(rest) = error.strip_prefix('&') {
         let rest = rest.trim_start();
         let rest = match rest.strip_prefix('\'') {
-            Some(lifetime) => &lifetime[ident_len(lifetime.as_bytes())..],
+            Some(lifetime) => lifetime.get(ident_len(lifetime.as_bytes())..)?,
             None => rest,
         };
         let rest = rest.trim_start();
@@ -477,7 +488,7 @@ fn error_kind(error: &str) -> Option<Kind> {
         return (rest.trim() == "str").then_some(Kind::Str);
     }
     let (path, args) = match error.find('<') {
-        Some(at) => (&error[..at], Some(&error[at..])),
+        Some(at) => (error.get(..at)?, Some(error.get(at..)?)),
         None => (error, None),
     };
     match last_segment(path) {
@@ -510,11 +521,11 @@ fn type_args(text: &str) -> Option<Vec<&str>> {
     for (at, &byte) in bytes.iter().enumerate() {
         match byte {
             b'<' | b'(' | b'[' => depth += 1,
-            b'>' if at > 0 && bytes[at - 1] == b'-' => {}
+            b'>' if at > 0 && bytes.get(at - 1) == Some(&b'-') => {}
             b'>' | b')' | b']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    let tail = text[from..at].trim();
+                    let tail = text.get(from..at)?.trim();
                     if !tail.is_empty() {
                         args.push(tail);
                     }
@@ -522,7 +533,7 @@ fn type_args(text: &str) -> Option<Vec<&str>> {
                 }
             }
             b',' if depth == 1 => {
-                args.push(text[from..at].trim());
+                args.push(text.get(from..at)?.trim());
                 from = at + 1;
             }
             _ => {}
@@ -540,7 +551,7 @@ fn alias_eq(item: &str) -> Option<usize> {
     for (at, &byte) in bytes.iter().enumerate() {
         match byte {
             b'<' | b'(' | b'[' | b'{' => depth += 1,
-            b'>' if at > 0 && bytes[at - 1] == b'-' => {}
+            b'>' if at > 0 && bytes.get(at - 1) == Some(&b'-') => {}
             b'>' | b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
             b'=' if depth == 0 && !matches!(bytes.get(at + 1), Some(b'=' | b'>')) => return Some(at),
             _ => {}
@@ -558,11 +569,10 @@ fn signature_end(text: &str, from: usize) -> Option<usize> {
     let mut depth: usize = 0;
     let mut at = from;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        let byte = bytes[at];
+    while let Some(&byte) = bytes.get(at) {
         let next = bytes.get(at + 1).copied();
         at = match byte {
-            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'/') => span(text, at, bytes.len()).find('\n').map_or(bytes.len(), |n| at + n),
             b'/' if next == Some(b'*') => comment_end(bytes, at),
             b'"' => string_end(bytes, at + 1),
             b'\'' => quote_end(text, at),
@@ -571,7 +581,7 @@ fn signature_end(text: &str, from: usize) -> Option<usize> {
                 depth += 1;
                 at + 1
             }
-            b'>' if at > 0 && bytes[at - 1] == b'-' => at + 1,
+            b'>' if at > 0 && bytes.get(at - 1) == Some(&b'-') => at + 1,
             b')' | b']' | b'>' | b'}' => {
                 depth = depth.checked_sub(1)?;
                 at + 1
@@ -657,19 +667,10 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
 /// What `base` says: its rows (none when it has no list, before the ratchet began), and the lines
 /// added since it under crates/.
 fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, ratchet::Since), BaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| BaseError::Ratchet(ratchet::BaseError::NoCommit { base: base.to_owned(), why }))?;
-    let failed = |what: &'static str| move |why: String| BaseError::Ratchet(ratchet::BaseError::Git { base: base.to_owned(), what, why });
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
-    let rows = if listed.trim().is_empty() {
-        None
-    } else {
-        let spec = format!("{base}:{LIST}");
-        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    let rows = if let Some(text) = base_list::read(root, base, LIST).map_err(BaseError::Ratchet)? {
         Some(parse_rows(&text).map_err(|error| BaseError::List { base: base.to_owned(), error })?)
+    } else {
+        None
     };
     Ok((rows, ratchet::since(root, base).map_err(BaseError::Ratchet)?))
 }
@@ -687,12 +688,10 @@ fn problems(
     let mut out = Vec::new();
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let row = rows.get(krate).copied();
         let now_row = tally(sites);
-        for kind in KINDS {
-            let now = now_row[kind.column()];
-            let held = row.map_or(0, |it| it[kind.column()]);
+        for ((kind, now), held) in KINDS.into_iter().zip(now_row).zip(row.unwrap_or_default()) {
             let what = kind.what();
             let column = kind.name();
             if now > held {
@@ -732,8 +731,7 @@ fn problems(
         for krate in &crates {
             let n = rows.get(krate).copied().unwrap_or([0; 5]);
             let was = base.get(krate).copied().unwrap_or([0; 5]);
-            for kind in KINDS {
-                let (now, then) = (n[kind.column()], was[kind.column()]);
+            for ((kind, now), then) in KINDS.into_iter().zip(n).zip(was) {
                 out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
@@ -764,9 +762,7 @@ fn summary(counts: &BTreeMap<String, Vec<Site>>) -> String {
 }
 
 fn main_with(tests: &Tests, it: &Args) {
-    // `Path(root).resolve()`.
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
@@ -780,7 +776,7 @@ fn main_with(tests: &Tests, it: &Args) {
     }
     let text = render(&counts);
     if it.command == "write" {
-        if let Err(e) = std::fs::write(root.join(LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{LIST} is not written: {e}"));
         }
         println!("{SCRIPT}: wrote {LIST}: {}", summary(&counts));
@@ -790,7 +786,7 @@ fn main_with(tests: &Tests, it: &Args) {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, since, moves) = match &it.base {
+    let (base_rows, since, moves) = match &base {
         Some(base) => {
             let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
             let moves = match rows {
@@ -963,7 +959,7 @@ fn selftest(tests: &Tests) {
     expect(errors("f() /* -> Result<(), String> */ -> u8") == [false; 4], "a comment holds no type");
     let item = " Result<T, E = Error> = std::result::Result<T, E>";
     expect(
-        alias_eq(item).is_some_and(|eq| item[eq + 1..].trim() == "std::result::Result<T, E>"),
+        alias_eq(item).and_then(|eq| item.get(eq + 1..)).is_some_and(|rhs| rhs.trim() == "std::result::Result<T, E>"),
         "a default's `=` is no alias's",
     );
     expect(alias_eq(" Error").is_none(), "a declaration has no `=`");
@@ -1053,13 +1049,12 @@ fn selftest(tests: &Tests) {
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([38]))]);
     let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
-        said.len() == 1
-            && said[0].contains("`a` has 10 function signatures whose error is a `String`")
-            && said[0].contains("over its row's `string` 9")
-            && said[0].contains("new: crates/a/src/lib.rs:38)")
-            && said[0].contains("an enum (or a struct)")
-            && said[0].contains("`Unreadable`")
-            && said[0].contains("errors-name-the-thing"),
+        matches!(said.as_slice(), [message] if message.contains("`a` has 10 function signatures whose error is a `String`")
+            && message.contains("over its row's `string` 9")
+            && message.contains("new: crates/a/src/lib.rs:38)")
+            && message.contains("an enum (or a struct)")
+            && message.contains("`Unreadable`")
+            && message.contains("errors-name-the-thing")),
         &format!("one signature added is caught and named: {said:?}"),
     );
     // Planted: an alias added; the column and its own advice are named.
@@ -1067,7 +1062,7 @@ fn selftest(tests: &Tests) {
     fewer_aliases.insert("a".to_owned(), [10, 2, 1, 2, 1]);
     let said = problems(&counts, &fewer_aliases, None, None, &Moves::none());
     expect(
-        said.len() == 1 && said[0].contains("`a` has 2 type aliases") && said[0].contains("make it the alias's error"),
+        matches!(said.as_slice(), [message] if message.contains("`a` has 2 type aliases") && message.contains("make it the alias's error")),
         &format!("one alias added is caught: {said:?}"),
     );
     // Planted: one site removed. Its column must come down; a crate with none left goes.
@@ -1075,19 +1070,19 @@ fn selftest(tests: &Tests) {
     more.insert("b/c".to_owned(), [0, 0, 2, 0, 0]);
     let said = problems(&counts, &more, None, None, &Moves::none());
     expect(
-        said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower its `boxed` to 1"),
+        matches!(said.as_slice(), [message] if message.contains("`b/c`") && message.contains("lower its `boxed` to 1")),
         &format!("one site removed is caught: {said:?}"),
     );
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [1, 0, 0, 0, 0]);
     let said = problems(&counts, &gone, None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`old`") && said[0].contains("remove the row"), &format!("a crate gone: {said:?}"));
+    expect(matches!(said.as_slice(), [message] if message.contains("`old`") && message.contains("remove the row")), &format!("a crate gone: {said:?}"));
     // Planted: a crate with no row is held to 0; a row raised above the base's is caught even
     // where the tree matches it.
     let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [10, 2, 1, 2, 2])]), None, None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
+    expect(matches!(said.as_slice(), [message] if message.contains("`b/c` has 1") && message.contains("held")), &format!("a new crate starts at 0: {said:?}"));
     let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
-    expect(said.len() == 1 && said[0].contains("the row `a`'s `string` is 10 and was 9 at the base"), &format!("a row raised: {said:?}"));
+    expect(matches!(said.as_slice(), [message] if message.contains("the row `a`'s `string` is 10 and was 9 at the base")), &format!("a row raised: {said:?}"));
     // Files moved whole between crates: `x` had 5 `string`s at the base, 3 of them in m.rs,
     // which moves to `y`; a new file `n.rs` in the new crate `z` holds 2.
     let hits = |path: &str, n: usize| -> Vec<Site> { (1..=n).map(|line| Site { path: path.to_owned(), line, what: Kind::String }).collect() };
@@ -1149,15 +1144,19 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{FIXTURE, FIXTURE_SITES, Kind, Moves, SCRIPT, Site, Tests, problems, scan_file, selftest, untyped_items};
 
     /// Every pattern compiles with the regex features the lock builds, so a missing feature fails
     /// `blaze test`, not the script's first run.

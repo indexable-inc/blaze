@@ -71,7 +71,7 @@ pub(super) fn implied_self_size<H: Heads>(heads: &H, key: LibKey, supers: &[(Lib
         let next = match heads.trait_supers(t).ok_or(Why::Need(t))? {
             [] => return Ok(meta),
             [(s, _)] => *s,
-            _ => return Err(Why::Unsupported(MANY_SIZED_SUPERS, Range::new(0, 0))),
+            [_, _, ..] => return Err(Why::Unsupported(MANY_SIZED_SUPERS, Range::new(0, 0))),
         };
         if depth == 0 {
             meta = Some(next);

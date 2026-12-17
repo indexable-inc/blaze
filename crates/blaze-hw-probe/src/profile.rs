@@ -57,7 +57,8 @@ impl MemLevel {
     /// Byte span of one full bank cycle (`bank_count * word_bytes`).
     #[inline]
     pub const fn bank_span_bytes(&self) -> u32 {
-        (self.bank_count as u32).saturating_mul(self.word_bytes as u32)
+        let [lo, hi] = self.bank_count.to_le_bytes();
+        u32::from_le_bytes([lo, hi, 0, 0]) * u32::from_le_bytes([self.word_bytes, 0, 0, 0])
     }
 }
 
@@ -70,11 +71,17 @@ pub struct MatrixUnit {
     pub peak_tflops: u32,
 }
 
+// Widen before scaling so the full u32 range fits even in const evaluation.
+const fn tera_to_giga(tera: u32) -> u64 {
+    let [a, b, c, d] = tera.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) * 1_000
+}
+
 impl MatrixUnit {
     /// Peak matrix-unit throughput expressed in GFLOP/s (`peak_tflops * 1000`).
     #[inline]
     pub const fn peak_gflops(&self) -> u64 {
-        (self.peak_tflops as u64).saturating_mul(1_000)
+        tera_to_giga(self.peak_tflops)
     }
 }
 
@@ -93,13 +100,13 @@ impl NeuralAccelerator {
     /// Peak FP16/BF16 throughput expressed in GFLOP/s (`peak_fp16_tflops * 1000`).
     #[inline]
     pub const fn peak_fp16_gflops(&self) -> u64 {
-        (self.peak_fp16_tflops as u64).saturating_mul(1_000)
+        tera_to_giga(self.peak_fp16_tflops)
     }
 
     /// Peak INT8 throughput expressed in GOP/s (`peak_int8_tops * 1000`).
     #[inline]
     pub const fn peak_int8_gops(&self) -> u64 {
-        (self.peak_int8_tops as u64).saturating_mul(1_000)
+        tera_to_giga(self.peak_int8_tops)
     }
 }
 
@@ -141,21 +148,31 @@ impl HardwareProfile {
         } else {
             MAX_MEM_LEVELS
         };
-        if idx >= limit {
-            return Err(ProfileFullError { max_levels: limit });
-        }
-        self.levels[idx] = Some(level);
+        let slot = self.levels.get_mut(idx).filter(|_| idx < limit)
+            .ok_or(ProfileFullError { max_levels: limit })?;
+        *slot = Some(level);
         self.level_count += 1;
         Ok(())
     }
 
     /// Attaches a dedicated per-core GPU [`NeuralAccelerator`] capability to this profile.
+    ///
+    /// Leaves a full profile unchanged. Use [`Self::try_set_neural_accelerator`]
+    /// to detect a full profile.
     #[inline]
     pub fn set_neural_accelerator(&mut self, na: NeuralAccelerator) {
-        if usize::from(self.level_count) >= MAX_MEM_LEVELS {
-            self.level_count = (MAX_MEM_LEVELS - 1) as u8;
+        if let Err(ProfileFullError { .. }) = self.try_set_neural_accelerator(na) {
+            return;
         }
-        self.levels[MAX_MEM_LEVELS - 1] = Some(MemLevel {
+    }
+
+    /// Reserve the metadata slot without evicting a measured memory level.
+    pub fn try_set_neural_accelerator(&mut self, na: NeuralAccelerator) -> Result<(), ProfileFullError> {
+        if usize::from(self.level_count) >= MAX_MEM_LEVELS {
+            return Err(ProfileFullError { max_levels: MAX_MEM_LEVELS });
+        }
+        let slot = self.levels.last_mut().ok_or(ProfileFullError { max_levels: MAX_MEM_LEVELS })?;
+        *slot = Some(MemLevel {
             kind: MemKind::NeuralAccelerator,
             capacity_bytes: (u64::from(na.preferred_tile_m) << 32) | u64::from(na.preferred_tile_n),
             bandwidth_gb_s: na.peak_fp16_tflops,
@@ -164,9 +181,10 @@ impl HardwareProfile {
             word_bytes: 0,
             coalescing_bytes: 0,
         });
+        Ok(())
     }
 
-    /// Builder helper returning `self` with `na` attached.
+    /// Returns `self` with `na` attached if there is room.
     #[inline]
     pub fn with_neural_accelerator(mut self, na: NeuralAccelerator) -> Self {
         self.set_neural_accelerator(na);
@@ -176,28 +194,28 @@ impl HardwareProfile {
     /// Returns the attached per-core GPU [`NeuralAccelerator`], if present.
     #[inline]
     pub const fn neural_accelerator(&self) -> Option<NeuralAccelerator> {
-        match self.levels[MAX_MEM_LEVELS - 1] {
-            Some(MemLevel {
-                kind: MemKind::NeuralAccelerator,
-                capacity_bytes,
-                bandwidth_gb_s,
-                latency_ns,
-                ..
-            }) => Some(NeuralAccelerator {
-                peak_fp16_tflops: bandwidth_gb_s,
-                peak_int8_tops: latency_ns,
-                preferred_tile_m: (capacity_bytes >> 32) as u32,
-                preferred_tile_n: capacity_bytes as u32,
-            }),
-            Some(_) | None => None,
-        }
+        let Some(&Some(MemLevel {
+            kind: MemKind::NeuralAccelerator,
+            capacity_bytes,
+            bandwidth_gb_s,
+            latency_ns,
+            ..
+        })) = self.levels.last() else {
+            return None;
+        };
+        let [n0, n1, n2, n3, m0, m1, m2, m3] = capacity_bytes.to_le_bytes();
+        Some(NeuralAccelerator {
+            peak_fp16_tflops: bandwidth_gb_s,
+            peak_int8_tops: latency_ns,
+            preferred_tile_m: u32::from_le_bytes([m0, m1, m2, m3]),
+            preferred_tile_n: u32::from_le_bytes([n0, n1, n2, n3]),
+        })
     }
 
     /// Iterates over populated memory levels in hierarchy order.
     pub fn iter_levels(&self) -> impl Iterator<Item = &MemLevel> {
-        let count = usize::from(self.level_count).min(MAX_MEM_LEVELS);
-        self.levels[..count]
-            .iter()
+        self.levels.iter()
+            .take(usize::from(self.level_count))
             .filter_map(Option::as_ref)
             .filter(|lvl| lvl.kind != MemKind::NeuralAccelerator)
     }
@@ -265,7 +283,7 @@ impl HardwareProfile {
             Some(lvl) if lvl.bandwidth_gb_s > 0 => u64::from(lvl.bandwidth_gb_s),
             Some(_) | None => return 0,
         };
-        let ridge = peak_gflops.div_ceil(bw_gb_s);
-        if ridge > u64::from(u32::MAX) { u32::MAX } else { ridge as u32 }
+        let ridge = crate::ceil_div(peak_gflops, bw_gb_s);
+        u32::try_from(ridge).unwrap_or(u32::MAX)
     }
 }

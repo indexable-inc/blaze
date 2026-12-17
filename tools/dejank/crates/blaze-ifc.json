@@ -1,0 +1,84 @@
+{
+  "crate": "blaze-ifc",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P0",
+      "summary": "Harden taint sanitization and sink bounds, generation-stamped zeroizing compartments, tenant tail zeroization, constant-time revocation, and PQC policy enforcement",
+      "mechanism": "Rejected SQL backslashes, HTML ASCII control bytes, empty jail roots, and non-atomic SQL/shell sink capacity overflow in taint.rs; generation-stamped CompartmentOffset/CompartmentSlot/CompartmentSlice handles with volatile zeroization and Drop in compartment.rs; added residual tail zeroization and runtime defense-in-depth tenant checks in tenant.rs; implemented branchless constant-time Choice revocation scan and nonce-length N domain separation in linear_proofs.rs; enforced direct policy flags in pqc_policy.rs.",
+      "files": [
+        "crates/blaze-ifc/src/compartment.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs",
+        "crates/blaze-ifc/src/pqc_policy.rs",
+        "crates/blaze-ifc/src/taint.rs",
+        "crates/blaze-ifc/src/tenant.rs"
+      ]
+    },
+    {
+      "lane": "H198",
+      "summary": "Tighten compartment isolation, typed sink validation, tenant checks, proof consumption and PQC suite selection.",
+      "mechanism": "Restrict raw guest reads, reject incompatible memory layouts and wipe call scratch on exit. Validate path components and HTML contexts, check SQL counters and enforce tenant identity and storage bounds. Mark proof and nonce consumption as linear, reject backdated authorization and separate signature strength ranking from hash-based policy requirements. The trusted adapter must isolate relative handles and meter execution. Callers must authenticate tenant scopes, bind credentials to the intended authority and resources, and use one nonce generator per key with key rotation before counter restart. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-ifc/src/compartment.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs",
+        "crates/blaze-ifc/src/pqc_policy.rs",
+        "crates/blaze-ifc/src/taint.rs",
+        "crates/blaze-ifc/src/tenant.rs"
+      ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked response slicing and invariant tenant-brand proofs in tenant.rs.",
+      "mechanism": "Replaced unchecked response slicing and redundant runtime assertions in tenant.rs with checked slicing and invariant tenant-brand proofs. Zero Stage-0 traps found. Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-ifc/src/tenant.rs"
+      ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Audited container, cast and macro usage without source changes.",
+      "mechanism": "Found no legacy vectors, numeric or pointer casts or allow attributes. Kept impl_pod_int! for the per-integer Pod implementations and retained the public domain error mappings. Static review only. No builds, checks or tests ran.",
+      "files": []
+    },
+    {
+      "lane": "H441",
+      "summary": "Made seal_once fallible and removed the integer Pod macro.",
+      "mechanism": "Propagated AesGcmAuthError from CascadedAead::try_seal_in_place and updated all three local callers. Kept the eight sealed integer codecs with shared checked array conversions. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-ifc/src/compartment.rs",
+        "crates/blaze-ifc/src/lib.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs"
+      ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Removed the unused Untrusted::map_tainted callback that exposed raw inputs before validation.",
+      "mechanism": "Added a compile-fail callback example and tests for inverted ranges, role elevation and signed role changes. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-ifc/src/taint.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] information-flow control, taint, compartment, tenant, linear-proof, and PQC policy crate with zero `as` casts; clean after H35 (#3910) and H76 cross-crate tuple audit (#3932)."
+  },
+  "conclusions": [
+    "Taint sanitizers, generation-stamped zeroizing compartment handles, tenant tail zeroization, constant-time revocation scans, nonce-length domain separation, and PQC policy flags are enforced fail-closed (#3910).",
+    "Cross-crate tuple audit in H76 (#3932) confirmed clean crate boundaries with zero P0/P1 mismatches and zero BrandedAlloc::new usage.",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
+    "H240 static audit of all six source files found no signature mismatches against origin/main in blaze-blake3 hashing and XOF, blaze-pqc constant-time operations, AEAD and X-Wing, or blaze-sfi-verify policies, proof tokens and constants. No listed Stage-0 methods, let-chains, precise captures or allow attributes were present. No source changes, builds or tests.",
+    "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran.",
+    "H312 safe-by-default audit hardened tenant.rs with zero Stage-0 traps (static review only).",
+    "H373 found no migration needed and retained the integer codec generator.",
+    "H441 found no remaining edition blockers in the no_std sources. No outside seal_once callers or public stored Vec APIs were found."
+  ]
+}

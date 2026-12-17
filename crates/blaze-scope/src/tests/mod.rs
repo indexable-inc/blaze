@@ -2,14 +2,14 @@
 //! the names records' one writer, over a whole world, crate by crate, given a tape its items
 //! pushed in a drawn order), the rule tests, and the records' tests.
 
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::String;
 use std::vec::Vec;
 use std::{format, vec};
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{Alloc, Bump, BumpAlloc, Erased, cap::Vec as CapVec};
+use blaze_own::{Alloc, Bump, Erased, cap::Vec as CapVec};
 use crate::guarded::{Guarded, guard};
 use blaze_sim::Tape;
 use blaze_surface::SurfaceError;
@@ -36,6 +36,7 @@ mod blocks;
 mod block_cfg;
 mod crate_cfg_off;
 mod macro_blocks;
+mod macro_edition;
 mod macro_gen_dollar_crate;
 mod entry;
 mod extern_crate_shadow;
@@ -98,6 +99,7 @@ mod names_groups_lazy_deps;
 mod names_groups_lazy_textual;
 mod name_rules;
 mod oracle;
+
 /// The reference solver's seam a solver core is compared through (oracle.rs).
 pub(crate) use oracle::{B, Imp, reference_imports, reference_world};
 mod per_crate;
@@ -120,58 +122,44 @@ mod statement_origins;
 mod tests_record;
 mod waits_on;
 
+/// Convert test counters for reporting without losing the upper half of a large count.
+pub(crate) fn count_f64(count: u64) -> f64 {
+    use blaze_own::Int;
+
+    let high = (count >> 32).truncate_to::<u32>();
+    f64::from(high) * 4_294_967_296.0 + f64::from(count.truncate_to::<u32>())
+}
+
 pub(crate) type N = &'static str;
 
-/// A thread-safe bump arena backed by a `blaze_mem::Frame`, for tests (including multi-threaded
-/// tests like `per_crate::records_equal_across_workers_and_orders`). Reclaimed in bulk when dropped.
-pub(crate) struct SyncFrame(std::sync::Mutex<blaze_mem::Frame>);
+/// Test arenas for both serial and scoped parallel resolution.
+pub(crate) struct SyncFrame;
 
 impl SyncFrame {
-    pub(crate) fn new() -> Erased<SyncFrame> {
-        Erased::new(SyncFrame(std::sync::Mutex::new(blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("test frame"))))
+    pub(crate) fn new() -> Erased<blaze_mem::SharedBump> {
+        Erased::new(blaze_mem::SharedBump::new(128 << 20, blaze_mem::Tag::Nameres).expect("test shared bump"))
     }
 
-    /// A `'static` bump arena for test fixtures that must return `'static` references.
+    /// A process-lifetime bump arena for fixtures that return static references.
     pub(crate) fn leaked() -> Bump<'static> {
-        let erased: &'static Erased<SyncFrame> = std::boxed::Box::leak(std::boxed::Box::new(SyncFrame::new()));
-        erased.bump()
+        blaze_own::testing::bump()
     }
 }
 
-// SAFETY: every call locks the inner `blaze_mem::Frame` and delegates to its `Allocator` impl.
-unsafe impl core::alloc::Allocator for SyncFrame {
-    fn allocate(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        self.0.lock().expect("test frame lock").allocate(layout)
-    }
-
-    fn allocate_zeroed(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        self.0.lock().expect("test frame lock").allocate_zeroed(layout)
-    }
-
-    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
-        // SAFETY: caller's contract passed through to the inner `Frame`.
-        unsafe { self.0.lock().expect("test frame lock").deallocate(ptr, layout) }
-    }
-
-    unsafe fn grow(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: caller's contract passed through to the inner `Frame`.
-        unsafe { self.0.lock().expect("test frame lock").grow(ptr, old, new) }
-    }
-
-    unsafe fn grow_zeroed(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: caller's contract passed through to the inner `Frame`.
-        unsafe { self.0.lock().expect("test frame lock").grow_zeroed(ptr, old, new) }
-    }
-
-    unsafe fn shrink(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        // SAFETY: caller's contract passed through to the inner `Frame`.
-        unsafe { self.0.lock().expect("test frame lock").shrink(ptr, old, new) }
-    }
+/// Collect the marked roots in the fixture's rendered expansions.
+fn expansion_roots(krate: &crate::resolve::CrateNames<'_>) -> Vec<CrateItemKey> {
+    krate.expansions.values()
+        .filter_map(|e| e.made)
+        .filter_map(|made| match made.column {
+            Ok(col) => Some(col),
+            Err(crate::crate_roots::RootsLost::NoOrigins {
+                error: crate::expansion_origins::OriginsError::Rewritten { .. } | crate::expansion_origins::OriginsError::Unplaced { .. },
+            }) => None,
+            Err(error) => panic!("expansion origins: {error}"),
+        })
+        .flat_map(|col| (0..col.len()).filter_map(move |i| col.row(i).mark.map(|m| m.site.krate)))
+        .collect()
 }
-
-// SAFETY: every allocation comes from the inner `blaze_mem::Frame`, which implements `BumpAlloc`
-// and reclaims all allocations in bulk on drop.
-unsafe impl BumpAlloc for SyncFrame {}
 
 /// A scope error as the machine makes it in the tests.
 pub(crate) type Error = ScopeError<N, Path<N>>;
@@ -233,6 +221,7 @@ pub(crate) fn path(text: &'static str) -> Path<N> {
 /// The records of a few crates, written by the tests.
 pub(crate) struct World {
     pub(crate) modules: BTreeMap<ItemKey, ModuleInfo<N>>,
+    blocks: BTreeSet<ItemKey>,
     /// The module text of each module, and the expansion of each call.
     pub(crate) decls: BTreeMap<ItemKey, Guarded<'static, DeclsBuilder<N>>>,
     pub(crate) roots: BTreeMap<CrateItemKey, Guarded<'static, CrateRootBuilder<N>>>,
@@ -259,6 +248,7 @@ impl World {
     pub(crate) fn new() -> World {
         World {
             modules: BTreeMap::new(),
+            blocks: BTreeSet::new(),
             decls: BTreeMap::new(),
             roots: BTreeMap::new(),
             owner: BTreeMap::new(),
@@ -341,6 +331,12 @@ impl World {
     /// `mod name;` written at `at` (a module, or a call whose expansion it is in).
     pub(crate) fn module(&mut self, at: ItemKey, name: N, vis: V) -> ItemKey {
         self.module_with(at, name, vis, false, false)
+    }
+
+    pub(crate) fn block(&mut self, at: ItemKey, name: N) -> ItemKey {
+        let module = self.module(at, name, V::Priv);
+        self.blocks.insert(module);
+        module
     }
 
     pub(crate) fn module_with(
@@ -455,6 +451,11 @@ impl World {
 impl ScopeFacts for World {
     type Name = N;
 
+    fn module_with_origin(&self, module: ItemKey) -> Result<(ModuleInfo<N>, crate::blocks::ModuleOrigin), SurfaceError> {
+        let origin = if self.blocks.contains(&module) { crate::blocks::ModuleOrigin::AnonBlock } else { crate::blocks::ModuleOrigin::Named };
+        Ok((ScopeFacts::module(self, module)?, origin))
+    }
+
     fn module(&self, module: ItemKey) -> Result<ModuleInfo<N>, SurfaceError> {
         self.modules.get(&module).copied().ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
     }
@@ -568,8 +569,8 @@ pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Re
                 let rb = &b.by[m];
                 let bytes = |r: &Resolved<'static, N>| r.scope.0.write(Alloc::global()).map(|b| b.to_vec());
                 let (wa, wb) = (bytes(ra), bytes(rb));
-                if wa.is_err() != wb.is_err() || wa.as_ref().ok() != wb.as_ref().ok() || ra.scope.0 != rb.scope.0 {
-                    return Err(format!("the runs differ on the scope of {m:x}: {}", scope_diff(&ra.scope.0, &rb.scope.0)));
+                if wa != wb || ra.scope.0 != rb.scope.0 {
+                    return Err(format!("the runs differ on the scope of {m:x} (write errors {:?}, {:?}): {}", wa.err(), wb.err(), scope_diff(&ra.scope.0, &rb.scope.0)));
                 }
             }
             Ok(())

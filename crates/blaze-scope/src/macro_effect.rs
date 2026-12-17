@@ -110,7 +110,7 @@ impl<'k> Effects<'k> {
             self.known.insert(def, persisted);
             return persisted;
         }
-        let mut open = guard(Vec::new(), scratch);
+        let mut open = guard(Vec::<ItemKey>::new(), scratch);
         // Every definition a cycle cut is on the walk from `def`, so `def`'s answer is whole.
         let (effect, _) = with alloc = scratch { self.step(names, def, mac, &mut open.0) };
         self.known.insert(def, effect);
@@ -217,7 +217,11 @@ impl<'a> EffectNames<'a> for CrateEffectNames<'_, 'a> {
 
     fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<ItemKey> {
         if module.crate_prefix() != self.names.key.prefix() {
-            let binding = crate::attr_values::dep_lookup(self.built?, module, ns, name, self.alloc)?;
+            // A failed read is recorded separately and forces ANY in Effects::walk.
+            let binding = match crate::attr_values::dep_lookup(self.built?, module, ns, name, self.alloc) {
+                Ok(found) => found?,
+                Err(_) => return None,
+            };
             return (binding.state == BindingState::Determined).then_some(binding.def.key);
         }
         let scope = &self.names.done.get(&module)?.scope.0;
@@ -300,8 +304,11 @@ fn emit_effects<'a>(
     let view = CrateEffectNames { names, built, alloc };
     let mut effects = Effects::new_in(alloc);
     for &def in keys.iter() {
-        let &src = names.tables.macros.get(&def).expect("effect key from the local macro table");
-        let eff = effects.of(&view, def, src, alloc);
+        // A missing source has the same conservative effect as in walk.
+        let eff = match names.tables.macros.get(&def) {
+            Some(&src) => effects.of(&view, def, src, alloc),
+            None => MacroEffect::ANY,
+        };
         emit((def, eff));
     }
 }

@@ -2,33 +2,95 @@
 
 use crate::Span;
 use crate::engine::{K, NO_MATCH_POS};
-use crate::wave1::Tokens;
+use crate::wave1::{CheckSpec, Tokens, check_spec};
 use super::Anchor;
 
-syntax_checks! {
-    DeprecatedSemver => "clippy::deprecated_semver" @ Anchor::Punct(b'#'),
-    InlineFnWithoutBody => "clippy::inline_fn_without_body" @ Anchor::Punct(b'#'),
-    UselessAttribute => "clippy::useless_attribute" @ Anchor::Punct(b'#'),
-    DeprecatedCfgAttr => "clippy::deprecated_cfg_attr" @ Anchor::Punct(b'#'),
-    DeprecatedClippyCfgAttr => "clippy::deprecated_clippy_cfg_attr" @ Anchor::Punct(b'#'),
-    UnnecessaryClippyCfg => "clippy::unnecessary_clippy_cfg" @ Anchor::Punct(b'#'),
-    BlanketRestriction => "clippy::blanket_clippy_restriction_lints" @ Anchor::Punct(b'#'),
-    DuplicatedAttributes => "clippy::duplicated_attributes" @ Anchor::Punct(b'#'),
-    EmptyLineAfterOuterAttr => "clippy::empty_line_after_outer_attr" @ Anchor::Punct(b'#'),
-    ReprPackedWithoutAbi => "clippy::repr_packed_without_abi" @ Anchor::Punct(b'#'),
-    NonMinimalCfg => "clippy::non_minimal_cfg" @ Anchor::Punct(b'#'),
-    IgnoreWithoutReason => "clippy::ignore_without_reason" @ Anchor::Punct(b'#'),
-    ShouldPanicWithoutExpect => "clippy::should_panic_without_expect" @ Anchor::Punct(b'#'),
-    FormatInFormatArgs => "clippy::format_in_format_args" @ Anchor::Punct(b'!'),
-    PrintlnEmptyString => "clippy::println_empty_string" @ Anchor::Punct(b'!'),
-    WritelnEmptyString => "clippy::writeln_empty_string" @ Anchor::Punct(b'!'),
-    PrintLiteral => "clippy::print_literal" @ Anchor::Punct(b'!'),
-    WriteLiteral => "clippy::write_literal" @ Anchor::Punct(b'!'),
-    PrintWithNewline => "clippy::print_with_newline" @ Anchor::Punct(b'!'),
-    WriteWithNewline => "clippy::write_with_newline" @ Anchor::Punct(b'!'),
-    UselessFormat => "clippy::useless_format" @ Anchor::Punct(b'!'),
-    AssertionsOnConstants => "clippy::assertions_on_constants" @ Anchor::Punct(b'!'),
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    DeprecatedSemver,
+    InlineFnWithoutBody,
+    UselessAttribute,
+    DeprecatedCfgAttr,
+    DeprecatedClippyCfgAttr,
+    UnnecessaryClippyCfg,
+    BlanketRestriction,
+    DuplicatedAttributes,
+    EmptyLineAfterOuterAttr,
+    ReprPackedWithoutAbi,
+    NonMinimalCfg,
+    IgnoreWithoutReason,
+    ShouldPanicWithoutExpect,
+    FormatInFormatArgs,
+    PrintlnEmptyString,
+    WritelnEmptyString,
+    PrintLiteral,
+    WriteLiteral,
+    PrintWithNewline,
+    WriteWithNewline,
+    UselessFormat,
+    AssertionsOnConstants,
 }
+
+const SPECS: [CheckSpec<Check>; 22] = [
+    check_spec(Check::DeprecatedSemver, "clippy::deprecated_semver", Anchor::Punct(b'#')),
+    check_spec(Check::InlineFnWithoutBody, "clippy::inline_fn_without_body", Anchor::Punct(b'#')),
+    check_spec(Check::UselessAttribute, "clippy::useless_attribute", Anchor::Punct(b'#')),
+    check_spec(Check::DeprecatedCfgAttr, "clippy::deprecated_cfg_attr", Anchor::Punct(b'#')),
+    check_spec(
+        Check::DeprecatedClippyCfgAttr,
+        "clippy::deprecated_clippy_cfg_attr",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::UnnecessaryClippyCfg, "clippy::unnecessary_clippy_cfg", Anchor::Punct(b'#')),
+    check_spec(
+        Check::BlanketRestriction,
+        "clippy::blanket_clippy_restriction_lints",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::DuplicatedAttributes, "clippy::duplicated_attributes", Anchor::Punct(b'#')),
+    check_spec(
+        Check::EmptyLineAfterOuterAttr,
+        "clippy::empty_line_after_outer_attr",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::ReprPackedWithoutAbi, "clippy::repr_packed_without_abi", Anchor::Punct(b'#')),
+    check_spec(Check::NonMinimalCfg, "clippy::non_minimal_cfg", Anchor::Punct(b'#')),
+    check_spec(Check::IgnoreWithoutReason, "clippy::ignore_without_reason", Anchor::Punct(b'#')),
+    check_spec(
+        Check::ShouldPanicWithoutExpect,
+        "clippy::should_panic_without_expect",
+        Anchor::Punct(b'#'),
+    ),
+    check_spec(Check::FormatInFormatArgs, "clippy::format_in_format_args", Anchor::Punct(b'!')),
+    check_spec(Check::PrintlnEmptyString, "clippy::println_empty_string", Anchor::Punct(b'!')),
+    check_spec(Check::WritelnEmptyString, "clippy::writeln_empty_string", Anchor::Punct(b'!')),
+    check_spec(Check::PrintLiteral, "clippy::print_literal", Anchor::Punct(b'!')),
+    check_spec(Check::WriteLiteral, "clippy::write_literal", Anchor::Punct(b'!')),
+    check_spec(Check::PrintWithNewline, "clippy::print_with_newline", Anchor::Punct(b'!')),
+    check_spec(Check::WriteWithNewline, "clippy::write_with_newline", Anchor::Punct(b'!')),
+    check_spec(Check::UselessFormat, "clippy::useless_format", Anchor::Punct(b'!')),
+    check_spec(
+        Check::AssertionsOnConstants,
+        "clippy::assertions_on_constants",
+        Anchor::Punct(b'!'),
+    ),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 pub(super) fn check(
     check: Check,
@@ -37,17 +99,10 @@ pub(super) fn check(
     _in_use: bool,
     _function_end: Option<usize>,
 ) -> Option<Span> {
-    match check {
-        Check::FormatInFormatArgs
-        | Check::PrintlnEmptyString
-        | Check::WritelnEmptyString
-        | Check::PrintLiteral
-        | Check::WriteLiteral
-        | Check::PrintWithNewline
-        | Check::WriteWithNewline
-        | Check::UselessFormat
-        | Check::AssertionsOnConstants => check_macro(check, v, i),
-        _ => check_attribute(check, v, i),
+    if v.is(i, "!") {
+        check_macro(check, v, i)
+    } else {
+        check_attribute(check, v, i)
     }
 }
 
@@ -134,7 +189,9 @@ fn check_attribute(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
         }
         Check::IgnoreWithoutReason => bare && v.is(name, "ignore"),
         Check::ShouldPanicWithoutExpect => bare && v.is(name, "should_panic"),
-        _ => false,
+        Check::FormatInFormatArgs | Check::PrintlnEmptyString | Check::WritelnEmptyString
+        | Check::PrintLiteral | Check::WriteLiteral | Check::PrintWithNewline
+        | Check::WriteWithNewline | Check::UselessFormat | Check::AssertionsOnConstants => false,
     };
     matched.then(|| v.span(i, end))
 }
@@ -146,8 +203,8 @@ fn clippy_path(v: Tokens<'_>, start: usize) -> bool {
 fn previous_attribute_open(v: Tokens<'_>, start: usize) -> Option<usize> {
     let close = start.checked_sub(1)?;
     let open = *v.links.get(close)?;
-    (v.is(close, "]") && open != NO_MATCH_POS && (open as usize) < close)
-        .then_some(open as usize)
+    (v.is(close, "]") && open != NO_MATCH_POS && crate::index(open) < close)
+        .then_some(crate::index(open))
 }
 
 fn required_trait_method(v: Tokens<'_>, attr: usize, attr_end: usize) -> bool {
@@ -181,11 +238,13 @@ fn simple_return_without_body(v: Tokens<'_>, start: usize) -> bool {
 fn next_item_after_blank_line(v: Tokens<'_>, end: usize) -> bool {
     if !matches!(v.at(end + 1), "fn" | "struct" | "enum" | "trait" | "mod" | "pub"
         | "union" | "const" | "static" | "type" | "use" | "impl" | "extern")
+        && !(v.is(end + 1, "comptime") && v.is(end + 2, "fn"))
+        && !(v.is(end + 1, "machine") && v.ident(end + 2))
     {
         return false;
     }
-    let gap = &v.text.as_bytes()[v.toks[end].end as usize..v.toks[end + 1].start as usize];
-    matches!(gap, b"\n\n" | b"\r\n\r\n")
+    let gap = v.text.get(crate::index(v.toks[end].end)..crate::index(v.toks[end + 1].start));
+    matches!(gap, Some("\n\n" | "\r\n\r\n"))
 }
 
 fn proven_invalid_version(literal: &str) -> bool {
@@ -236,10 +295,7 @@ fn check_macro(check: Check, v: Tokens<'_>, bang: usize) -> Option<Span> {
             name == "writeln" && format != arg && end == format + 1 && v.is(format, "\"\"")
         }
         Check::PrintLiteral | Check::WriteLiteral => {
-            let target = match check {
-                Check::PrintLiteral => printing,
-                _ => writing && format != arg,
-            };
+            let target = if matches!(check, Check::PrintLiteral) { printing } else { writing && format != arg };
             target && v.is(format, "\"{}\"") && v.is(format + 1, ",")
                 && v.is_kind(format + 2, K::Lit) && end == format + 3
                 && v.at(format + 2).starts_with('"')
@@ -260,7 +316,11 @@ fn check_macro(check: Check, v: Tokens<'_>, bang: usize) -> Option<Span> {
             end == arg + 1 && (name == "assert" && matches!(v.at(arg), "true" | "false")
                 || name == "debug_assert" && v.is(arg, "true"))
         }
-        _ => false,
+        Check::DeprecatedSemver | Check::InlineFnWithoutBody | Check::UselessAttribute
+        | Check::DeprecatedCfgAttr | Check::DeprecatedClippyCfgAttr | Check::UnnecessaryClippyCfg
+        | Check::BlanketRestriction | Check::DuplicatedAttributes | Check::EmptyLineAfterOuterAttr
+        | Check::ReprPackedWithoutAbi | Check::NonMinimalCfg | Check::IgnoreWithoutReason
+        | Check::ShouldPanicWithoutExpect => false,
     };
     matched.then(|| v.span(root, end))
 }

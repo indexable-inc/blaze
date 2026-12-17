@@ -6,7 +6,9 @@
 //! Expected line (`lanecheck.sh blaze-run test steps`):
 //! `test sim::steps::a_timed_out_test_prints_the_step_it_was_in ... ok`.
 
+use crate::test_support::must_ok;
 use crate::Nanos;
+use crate::guarded::GuardedVec;
 use crate::report::Style;
 use crate::report::steps::{
     Blocked, On, OpenSpan, Peer, Process, StepTrace, Steps, StepsError, Thread, timed_out,
@@ -17,7 +19,7 @@ use crate::TestId;
 
 fn render(trace: &StepTrace<'_>) -> String {
     let mut out = String::new();
-    timed_out(&mut out, Style::text(80, false), trace).expect("a String takes every write");
+    must_ok(timed_out(&mut out, Style::text(80, false), trace), "a String takes every write");
     out
 }
 
@@ -67,7 +69,7 @@ fn a_timed_out_test_prints_the_step_it_was_in() {
         test: TestId(key(7)),
         path: "tests::place_order",
         deadline: Nanos(60_000_000_000),
-        steps: Steps::new(&entered, Some(1)).expect("step 1 was entered"),
+        steps: must_ok(Steps::new(&entered, Some(1)), "step 1 was entered"),
         own: Process { name: "shop-tests", pid: 400, threads: &test_threads, output: b"" },
         launched: &launched,
     };
@@ -87,7 +89,7 @@ fn a_timed_out_test_prints_the_step_it_was_in() {
         test: TestId(key(8)),
         path: "m::t",
         deadline: Nanos(250_000_000),
-        steps: Steps::new(&[], None).expect("no step is inside nothing"),
+        steps: must_ok(Steps::new(&[], None), "no step is inside nothing"),
         own: Process { name: "m-tests", pid: 401, threads: &[], output: b"" },
         launched: &[],
     };
@@ -104,7 +106,7 @@ fn a_timed_out_test_prints_the_step_it_was_in() {
     }
     let chatty = StepTrace { own: Process { output: long.as_bytes(), ..empty.own }, ..empty };
     let text = render(&chatty);
-    let shown: Vec<&str> = text.lines().filter(|line| line.contains("m-tests: \"line ")).collect();
+    let shown: GuardedVec<'static, &str> = text.lines().filter(|line| line.contains("m-tests: \"line ")).collect();
     assert_eq!(shown.len(), 20, "{text}");
     assert_eq!(shown[0], "  output m-tests: \"line 6\"");
     assert_eq!(shown[19], "         m-tests: \"line 25\"");

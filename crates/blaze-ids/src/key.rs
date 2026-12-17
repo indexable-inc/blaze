@@ -32,7 +32,7 @@ use blaze_int::Int;
 #[cfg(feature = "roots")]
 use blaze_roots::RelPath;
 
-use crate::producer::{Producer, ProducerId, Row};
+use crate::producer::{Producer, ProducerId};
 use crate::{ContentId, Domain, Fingerprint, b3, hashed};
 
 /// Every form's tag byte (the spec's table, in the same order). A tag is never reused.
@@ -147,21 +147,21 @@ impl PartWriter<'_> {
     }
 
     fn seq_head(&mut self, count: usize) {
-        let mut head = [0u8; 9];
-        head[0] = tag::SEQ;
-        head[1..].copy_from_slice(&count.widen_to::<u64>().to_le_bytes());
-        self.feed(&head);
+        self.scalar(tag::SEQ, count.widen_to::<u64>().to_le_bytes());
     }
 
     /// A tag and a fixed-width little-endian body of at most 16 bytes, fed as one write.
     fn scalar<const N: usize>(&mut self, tag: u8, body: [u8; N]) {
         // The widest body is a u128's: the split below is in bounds for every `N` that builds.
-        const { assert!(N <= 16) };
-        let mut b = [0u8; 17];
-        b[0] = tag;
-        for (to, from) in b.iter_mut().skip(1).zip(body) {
-            *to = from;
+        struct Width<const SIZE: usize>;
+        impl<const SIZE: usize> Width<SIZE> {
+            const CHECK: () = assert!(SIZE <= 16);
         }
+        let () = Width::<N>::CHECK;
+        let mut b = [0u8; 17];
+        let [kind, payload @ ..] = &mut b;
+        *kind = tag;
+        payload.split_at_mut(N).0.copy_from_slice(&body);
         let (written, _) = b.split_at(1 + N);
         self.feed(written);
     }
@@ -169,8 +169,9 @@ impl PartWriter<'_> {
     /// A tag, the length as u64 LE, the bytes: one write when it fits a block.
     fn framed(&mut self, tag: u8, bytes: &[u8]) {
         let mut b = [0u8; 64];
-        b[0] = tag;
-        b[1..9].copy_from_slice(&bytes.len().widen_to::<u64>().to_le_bytes());
+        let [kind, payload @ ..] = &mut b;
+        *kind = tag;
+        payload.split_at_mut(8).0.copy_from_slice(&bytes.len().widen_to::<u64>().to_le_bytes());
         let total = 9 + bytes.len();
         match b.get_mut(9..total) {
             Some(room) => {
@@ -180,7 +181,7 @@ impl PartWriter<'_> {
                 self.feed(written);
             }
             None => {
-                self.feed(&b[..9]);
+                self.feed(b.split_at(9).0);
                 self.feed(bytes);
             }
         }
@@ -189,8 +190,9 @@ impl PartWriter<'_> {
     /// A tag and a 32-byte id.
     fn id32(&mut self, tag: u8, id: &[u8; 32]) {
         let mut b = [0u8; 33];
-        b[0] = tag;
-        b[1..].copy_from_slice(id);
+        let [kind, body @ ..] = &mut b;
+        *kind = tag;
+        *body = *id;
         self.feed(&b);
     }
 
@@ -230,35 +232,47 @@ impl Field {
 /// A digest under one domain, fed by fields only.
 pub struct KeyWriter {
     hasher: b3::Hasher,
+    // Set before writing the header. A stopped or unwound walk must never publish a prefix.
+    pending: Option<Field>,
 }
 
 impl KeyWriter {
     pub fn new(domain: &'static Domain) -> KeyWriter {
-        KeyWriter { hasher: b3::Hasher::new_from_context_key(domain.key()) }
+        KeyWriter { hasher: b3::Hasher::new_from_context_key(domain.key()), pending: None }
     }
 
     /// Field `field`, holding `part`.
     pub fn field<P: KeyPart + ?Sized>(&mut self, field: Field, part: &P) -> &mut KeyWriter {
         let mut w = self.start(field);
         part.put(&mut w);
+        self.pending = None;
         self
     }
 
     /// Field `field`, holding one part that `f` writes: for a value whose walk can stop (a type
-    /// by its structure), the stop returned and the key left unfinished.
+    /// by its structure), the stop returned and the key left unfinished. Discard the writer
+    /// on error. Further fields and `finish` panic because the hash may contain a partial part.
     pub fn field_with<E>(&mut self, field: Field, f: impl FnOnce(&mut PartWriter<'_>) -> Result<(), E>) -> Result<&mut KeyWriter, E> {
         let mut w = self.start(field);
         f(&mut w)?;
+        self.pending = None;
         Ok(self)
     }
 
     fn start(&mut self, field: Field) -> PartWriter<'_> {
+        if let Some(Field(id)) = self.pending {
+            panic!("cannot extend a key with unfinished field {id}");
+        }
+        self.pending = Some(field);
         let mut w = PartWriter { feed: Feed::Hash(&mut self.hasher) };
         w.feed(&field.0.to_le_bytes());
         w
     }
 
     pub fn finish(&self) -> ContentId {
+        if let Some(Field(id)) = self.pending {
+            panic!("cannot finish a key with unfinished field {id}");
+        }
         hashed(0, 1);
         ContentId(self.hasher.finalize())
     }
@@ -543,19 +557,64 @@ impl KeyPart for bool {
     }
 }
 
-macro_rules! fixed_width {
-    ($($ty:ty => $tag:ident,)*) => {$(
-        impl KeyPart for $ty {
-            fn put(&self, w: &mut PartWriter<'_>) {
-                w.scalar(tag::$tag, self.to_le_bytes());
-            }
-        }
-    )*};
+impl KeyPart for u8 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U8, self.to_le_bytes());
+    }
 }
 
-fixed_width! {
-    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128,
-    i8 => I8, i16 => I16, i32 => I32, i64 => I64, i128 => I128,
+impl KeyPart for u16 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U16, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for u32 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U32, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for u64 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U64, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for u128 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U128, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i8 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I8, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i16 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I16, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i32 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I32, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i64 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I64, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i128 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I128, self.to_le_bytes());
+    }
 }
 
 impl KeyPart for char {
@@ -613,30 +672,14 @@ impl KeyPart for Fingerprint {
     }
 }
 
-/// A row's byte in a producer id's part: its `repr(u8)` value, spelled out.
-const fn row_byte(row: Row) -> u8 {
-    match row {
-        Row::Expander => 0,
-        Row::Lowering => 1,
-        Row::BodyChecker => 2,
-        Row::Names => 3,
-        Row::CodeBuilder => 4,
-        Row::Whole => 5,
-        Row::FileItems => 6,
-        Row::Heads => 7,
-        Row::Units => 8,
-        Row::Scripts => 9,
-        Row::Lint => 10,
-        Row::Native => 11,
-    }
-}
-
 impl<P: Producer> KeyPart for ProducerId<P> {
     fn put(&self, w: &mut PartWriter<'_>) {
         let mut b = [0u8; 34];
-        b[0] = tag::PRODUCER;
-        b[1] = row_byte(P::ROW);
-        b[2..].copy_from_slice(&self.id().0);
+        let [tag_byte, row, body @ ..] = &mut b;
+        *tag_byte = tag::PRODUCER;
+        // Row indices are the u8 tags of the producer table.
+        *row = P::ROW.index().narrow_or_stop::<u8>();
+        *body = self.id().0;
         w.feed(&b);
     }
 }
@@ -653,28 +696,98 @@ impl<T: KeyPart> KeyPart for Option<T> {
     }
 }
 
-macro_rules! tuples {
-    ($(($arity:literal $(, $t:ident $i:tt)*))*) => {$(
-        impl<$($t: KeyPart),*> KeyPart for ($($t,)*) {
-            #[allow(unused_variables)]
-            fn put(&self, w: &mut PartWriter<'_>) {
-                w.feed(&[tag::TUPLE, $arity]);
-                $(self.$i.put(w);)*
-            }
-        }
-    )*};
+impl KeyPart for () {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 0]);
+    }
 }
 
-tuples! {
-    (0)
-    (1, A 0)
-    (2, A 0, B 1)
-    (3, A 0, B 1, C 2)
-    (4, A 0, B 1, C 2, D 3)
-    (5, A 0, B 1, C 2, D 3, E 4)
-    (6, A 0, B 1, C 2, D 3, E 4, F 5)
-    (7, A 0, B 1, C 2, D 3, E 4, F 5, G 6)
-    (8, A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+impl<A: KeyPart> KeyPart for (A,) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 1]);
+        self.0.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart> KeyPart for (A, B) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 2]);
+        self.0.put(w);
+        self.1.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart> KeyPart for (A, B, C) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 3]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart> KeyPart for (A, B, C, D) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 4]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart> KeyPart for (A, B, C, D, E) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 5]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart> KeyPart for (A, B, C, D, E, F) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 6]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+        self.5.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart>
+    KeyPart for (A, B, C, D, E, F, G)
+{
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 7]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+        self.5.put(w);
+        self.6.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart, H: KeyPart>
+    KeyPart for (A, B, C, D, E, F, G, H)
+{
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 8]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+        self.5.put(w);
+        self.6.put(w);
+        self.7.put(w);
+    }
 }
 
 #[cfg(test)]
@@ -747,23 +860,23 @@ mod tests {
         golden(&(), &[0x40, 0], "unit");
         golden(&(1u8, true), &[0x40, 2, 0x02, 1, 0x01, 1], "pair");
         golden(&Seq(&[1u8, 2]), &[0x41, 2, 0, 0, 0, 0, 0, 0, 0, 0x02, 1, 0x02, 2], "seq");
-        let ord = Ordinal::<Variants>::new(3).ok();
-        golden(&ord, &[0x31, 0x24, 7, 0, 3, 0, 0, 0], "ordinal");
+        let Ok(ord) = Ordinal::<Variants>::new(3) else { panic!("3 is a valid ordinal") };
+        golden(&Some(ord), &[0x31, 0x24, 7, 0, 3, 0, 0, 0], "ordinal");
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
         tape.part(&Variant(9));
-        let ok = tape.bytes().ok() == Some(&[0x50, 9, 0, 0x40, 0][..]);
+        let ok = tape.bytes() == Ok(&[0x50, 9, 0, 0x40, 0][..]);
         assert!(ok, "variant");
         let mut kinded = [0u8; 256];
         let mut tape = Tape::new(&mut kinded);
         tape.part(&Item(5));
-        let ok = tape.bytes().ok() == Some(&[0x22, 2, 0, 0x06, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
+        let ok = tape.bytes() == Ok(&[0x22, 2, 0, 0x06, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
         assert!(ok, "kinded");
         // A field: its id u16 LE, then its part.
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
         tape.field(Field::new(0x0102), &1u8);
-        assert!(tape.bytes().ok() == Some(&[0x02, 0x01, 0x02, 1][..]), "field");
+        assert!(tape.bytes() == Ok(&[0x02, 0x01, 0x02, 1][..]), "field");
         std::println!("key parts: every form's golden bytes hold");
     }
 
@@ -784,8 +897,8 @@ mod tests {
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
         tape.field(F, &long);
-        let want = tape.bytes().ok().map(|b| ContentId::of_domain(&TEST_DOMAIN, b));
-        assert!(Some(KeyWriter::new(&TEST_DOMAIN).field(F, &long).finish()) == want, "a long part");
+        let want = tape.bytes().map(|b| ContentId::of_domain(&TEST_DOMAIN, b));
+        assert!(Ok(KeyWriter::new(&TEST_DOMAIN).field(F, &long).finish()) == want, "a long part");
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -854,8 +967,8 @@ mod tests {
     #[test]
     fn ordinal_refuses_the_sentinel() {
         assert!(Ordinal::<Variants>::new(u32::MAX).err() == Some(OrdinalAtMax));
-        assert!(Ordinal::<Variants>::new(u32::MAX - 1).map(Ordinal::get).ok() == Some(u32::MAX - 1));
-        assert!(Ordinal::<Variants>::new(0).map(Ordinal::get).ok() == Some(0));
+        assert!(Ordinal::<Variants>::new(u32::MAX - 1).map(Ordinal::get) == Ok(u32::MAX - 1));
+        assert!(Ordinal::<Variants>::new(0).map(Ordinal::get) == Ok(0));
         assert!(core::mem::size_of::<Option<Ordinal<Variants>>>() == 4, "none takes the niche");
     }
 

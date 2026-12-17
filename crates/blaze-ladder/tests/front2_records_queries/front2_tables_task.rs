@@ -7,6 +7,7 @@
 //! return, and two type errors (E0308).
 
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 
 use blaze_drive::key::{ABSENT, Key, Kind, Name};
@@ -222,7 +223,7 @@ fn kept() -> &'static Kept {
 
 fn kept_with_app(app: &'static str) -> &'static Kept {
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).must("crate index"))), ..Sysroot::default() };
     let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts(app), &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"))));
     let g = a();
     let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), keys: Vec::new(), crate_names: Vec::new() };
@@ -240,7 +241,7 @@ fn kept_with_app(app: &'static str) -> &'static Kept {
 /// One worker's reader over the shared bytes (`Records` opens lazily: never shared).
 fn reader(kept: &'static Kept) -> &'static Records<'static> {
     let g = a();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(kept.crate_names.clone()), g)));
     Box::leak(Box::new(Records::new(Vec::leak(kept.keys.clone()), kept, log, frame, g)))
 }
@@ -259,7 +260,7 @@ fn impl_tables(records: &'static Records<'static>) -> &'static TableSet<'static>
 
 /// The program's bodies, by their item keys (a member by its own key), in key order.
 fn bodies(records: &'static Records<'static>) -> Vec<(ItemKey, BodyRef<'static>)> {
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the listing's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the listing's frame")));
     let world = ProjectWorld::from_records(records, frame, LANG, a()).unwrap_or_else(|e| panic!("the world did not start: {e}"));
     let mut out = Vec::new();
     for (body, _) in world.bodies(a()).iter() {
@@ -311,7 +312,7 @@ fn run(records: &'static Records<'static>, impls: Option<&'static TableSet<'stat
 }
 
 fn body_frame(plant: Option<NameCell>) -> BodyFrame<'static> {
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the body's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the body's frame")));
     BodyFrame { frame, alloc: a(), plant_drop: plant, cost: None, needs: blaze_ladder::front2::heads::NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None }
 }
 
@@ -332,7 +333,7 @@ fn the_task_answers_as_todays_path() {
     let records = reader(kept);
     let list = bodies(records);
     assert!(list.len() >= 8, "the program's bodies: {list:?}");
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("today's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("today's frame")));
     let mut today = ProjectWorld::from_records(records, frame, LANG, a()).unwrap_or_else(|e| panic!("the world did not start: {e}"));
     let tables = impl_tables(reader(kept));
     let make = MapMake { edited: Vec::new() };
@@ -340,8 +341,8 @@ fn the_task_answers_as_todays_path() {
     let mut entries = 0usize;
     for (key, body) in list.iter() {
         let (verdict, borrows) = today.check_borrows(*body, a());
-        let want = verdict_bytes(&verdict, &borrows, Facts::Digest, a()).expect("today's bytes");
-        let want_left = verdict_bytes(&verdict, &borrows, Facts::Left, a()).expect("today's bytes");
+        let want = verdict_bytes(&verdict, &borrows, Facts::Digest, a()).must("today's bytes");
+        let want_left = verdict_bytes(&verdict, &borrows, Facts::Left, a()).must("today's bytes");
         let got = run(records, None, *key, &body_frame(None), &make);
         entries += 1;
         let label = NamesSource::name_of(records, *key).unwrap_or("?");
@@ -397,7 +398,7 @@ fn order_and_workers_give_equal_bytes() {
             })
             .collect();
         for h in handles {
-            eight.extend(h.join().expect("a worker panicked"));
+            eight.extend(h.join().must("a worker panicked"));
         }
     });
     eight.sort();
@@ -424,9 +425,9 @@ fn several_runs_read_one_shelf() {
         assert!(NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)), "crate {krate} has impl rows");
         let done = impl_tables_task(records, krate, &rows, a());
         assert!(done.failed.is_none(), "crate {krate}'s tables task failed: {:?}", done.failed);
-        let key = NamesSource::crate_key(records, krate).expect("the crate's key");
+        let key = NamesSource::crate_key(records, krate).must("the crate's key");
         assert_eq!(done.name, impl_tables_name(key), "the task's name is its crate's");
-        let tables = done.records.expect("the task's records");
+        let tables = done.records.must("the task's records");
         shelf.put_framed(key, &framed(&tables, std::alloc::Global)).unwrap_or_else(|e| panic!("crate {krate}'s framed tables: {e}"));
         assert!(shelf.holds(key));
         assert_eq!(shelf.put(key, &tables), Err(ShelvedTwice { krate: key }), "a crate put twice is refused");
@@ -453,7 +454,7 @@ fn several_runs_read_one_shelf() {
             })
             .collect();
         for h in handles {
-            eight.extend(h.join().expect("a worker panicked"));
+            eight.extend(h.join().must("a worker panicked"));
         }
     });
     eight.sort();
@@ -496,15 +497,15 @@ fn a_paged_shelf_answers_as_the_whole_one() {
         let mut rows = Vec::new();
         assert!(NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)), "crate {krate} has impl rows");
         let done = impl_tables_task(records, krate, &rows, a());
-        let tables = done.records.expect("the task's records");
-        let key = NamesSource::crate_key(records, krate).expect("the crate's key");
+        let tables = done.records.must("the task's records");
+        let key = NamesSource::crate_key(records, krate).must("the crate's key");
         let bytes: &'static [u8] = aligned(&framed(&tables, std::alloc::Global), blaze_own::testing::bump());
         check_framed(key, bytes).unwrap_or_else(|e| panic!("crate {krate}'s framed tables: {e}"));
         // THE CAUSE'S CONTROL (rule 23): the same bytes one byte off an aligned address are
         // refused by name, never handed on to be read in place (where every record's reader
         // refuses its address: blaze-format-core `header`, and the paged answers part).
         let mut shifted: Vec<u8> = vec![0; bytes.len() + 16];
-        let off = (1..16).find(|k| !(shifted.as_ptr().addr() + k).is_multiple_of(16)).expect("an unaligned offset");
+        let off = if shifted.as_ptr().align_offset(16) == 1 { 2 } else { 1 };
         shifted[off..off + bytes.len()].copy_from_slice(bytes);
         assert_eq!(check_framed(key, &shifted[off..off + bytes.len()]), Err(ShelfError::Unaligned { krate: key }), "crate {krate}'s tables off an aligned address are refused by their address");
         whole.put_framed(key, bytes).unwrap_or_else(|e| panic!("crate {krate}'s framed tables: {e}"));
@@ -533,7 +534,7 @@ fn a_paged_shelf_answers_as_the_whole_one() {
     }
     let nothing: &'static Framed = Box::leak(Box::new(Framed { by_key: Vec::new(), asks: std::sync::atomic::AtomicUsize::new(0) }));
     let bare: &'static TableSet<'static> = Box::leak(Box::new(TableSet::paged(empty, nothing, a())));
-    let core_key = NamesSource::crate_key(records, CORE_AT).expect("the crate's key");
+    let core_key = NamesSource::crate_key(records, CORE_AT).must("the crate's key");
     assert!(bare.directory(core_key).is_err() && bare.no_impls_of(core_key).is_err(), "CONTROL: a crate no source holds has no tables");
     assert!(lent.directory(core_key).is_ok(), "the whole shelf holds it");
 }
@@ -548,11 +549,11 @@ fn an_edit_dirties_the_body_and_a_dropped_read_is_caught() {
     let records = reader(kept);
     let tables = impl_tables(records);
     let segments = ["Tri"];
-    let tri = NamesSource::walk(records,NamesSource::root_module(records, APP_AT).expect("app's root"), Namespace::Types, Written { kind: PathKind::Plain, segments: &segments[..] }).unwrap_or_else(|e| panic!("`Tri`: {e:?}"));
-    let tri = tri.whole(1).expect("`Tri` names an item").key;
+    let tri = NamesSource::walk(records,NamesSource::root_module(records, APP_AT).must("app's root"), Namespace::Types, Written { kind: PathKind::Plain, segments: &segments[..] }).unwrap_or_else(|e| panic!("`Tri`: {e:?}"));
+    let tri = tri.whole(1).must("`Tri` names an item").key;
     let segments = ["wrong_one"];
-    let body = NamesSource::walk(records, NamesSource::root_module(records, APP_AT).expect("app's root"), Namespace::Values, Written { kind: PathKind::Plain, segments: &segments[..] }).unwrap_or_else(|e| panic!("`wrong_one`: {e:?}"));
-    let body = body.whole(1).expect("`wrong_one` names a fn").key;
+    let body = NamesSource::walk(records, NamesSource::root_module(records, APP_AT).must("app's root"), Namespace::Values, Written { kind: PathKind::Plain, segments: &segments[..] }).unwrap_or_else(|e| panic!("`wrong_one`: {e:?}"));
+    let body = body.whole(1).must("`wrong_one` names a fn").key;
     let cell = NameCell::Item { key: tri };
 
     let before = run(records, Some(tables), body, &body_frame(None), &MapMake { edited: Vec::new() });
@@ -587,14 +588,14 @@ fn side_revision(source: &'static str) -> (AppImpls, CellId, BodyOut<'static>) {
 
     let records = reader(kept_with_app(source));
     let tables = impl_tables(records);
-    let root = NamesSource::root_module(records, APP_AT).expect("app's root");
+    let root = NamesSource::root_module(records, APP_AT).must("app's root");
     let item = |ns, name: &str| {
         let segments = [name];
         NamesSource::walk(records, root, ns, Written { kind: PathKind::Plain, segments: &segments })
-            .expect("a fixture path").whole(1).expect("a fixture item").key
+            .must("a fixture path").whole(1).must("a fixture item").key
     };
-    let app = tables.of(NamesSource::crate_key(records, APP_AT).expect("app's key")).expect("app's impls");
-    let shape = SelfShape::new(Shape::Def(item(Namespace::Types, "Tri"))).expect("nominal self type");
+    let app = tables.of(NamesSource::crate_key(records, APP_AT).must("app's key")).must("app's impls");
+    let shape = SelfShape::new(Shape::Def(item(Namespace::Types, "Tri"))).must("nominal self type");
     let bucket = BucketKey::Trait { trait_: item(Namespace::Types, "Shape"), shape };
     let read = CellId { of: impl_tables_name(app.krate), cell: Cell(bucket_cell(bucket.hash())) };
     let make = AppImpls(app);
@@ -647,8 +648,8 @@ pub fn side(t: &Tri) -> u32 { t.sides() }
     let (new_defs, edited_exact, after) = side_revision(edited);
     assert_eq!(before.done.name, after.done.name, "the edit preserves the body");
     assert_eq!(exact, edited_exact);
-    assert_eq!(NoImplsOfView::read(&old_defs.0.records.no_impls_of).expect("original filter").unread(), (0, 0));
-    assert_eq!(NoImplsOfView::read(&new_defs.0.records.no_impls_of).expect("edited filter").unread(), (1, 0));
+    assert_eq!(NoImplsOfView::read(&old_defs.0.records.no_impls_of).must("original filter").unread(), (0, 0));
+    assert_eq!(NoImplsOfView::read(&new_defs.0.records.no_impls_of).must("edited filter").unread(), (1, 0));
     assert!(!before.done.failed && before.said.iter().any(|s| matches!(s.what, SaidWhat::Type { code: "E0599" })), "Tri has no sides method: {:?}", before.said);
     // The gap is said by its words (said.rs `gap_words`: the gap's `Display`, rule 19), never by
     // its `Debug` name: "(unread as written)" is what `Gap::UnreadImpl` alone prints
@@ -666,7 +667,7 @@ pub fn side(t: &Tri) -> u32 { t.sides() }
     // Discover the changed dependency from the two real read lists, without teaching the
     // fixture the writer's cell name. The old named-trait-only scheme fails above.
     let mut changed = before.done.reads.iter().filter(|(id, saw)| *saw == ABSENT && after.done.reads.contains(&(*id, TRAIT_HELD)));
-    let &(guard, _) = changed.next().expect("the crate's missing unread-impl flag became present");
+    let &(guard, _) = changed.next().must("the crate's missing unread-impl flag became present");
     assert_eq!(guard.of, exact.of);
     assert_eq!(changed.next(), None);
     before.done.reads.retain(|(id, _)| *id != guard);
@@ -686,7 +687,7 @@ fn a_fact_reads_the_cell_that_holds_it() {
     let kept = kept();
     let records = reader(kept);
     let tables = impl_tables(records);
-    let root = NamesSource::root_module(records, APP_AT).expect("app's root");
+    let root = NamesSource::root_module(records, APP_AT).must("app's root");
     let item = |ns: Namespace, name: &str| -> ItemKey {
         let segments = [name];
         let found = NamesSource::walk(records, root, ns, Written { kind: PathKind::Plain, segments: &segments[..] }).unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
@@ -720,7 +721,7 @@ fn the_result_carries_the_verdicts_lines() {
     let kept = kept();
     let records = reader(kept);
     let tables = impl_tables(records);
-    let root = NamesSource::root_module(records, APP_AT).expect("app's root");
+    let root = NamesSource::root_module(records, APP_AT).must("app's root");
     let item = |name: &str| -> ItemKey {
         let segments = [name];
         let found = NamesSource::walk(records, root, Namespace::Values, Written { kind: PathKind::Plain, segments: &segments[..] }).unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
@@ -728,8 +729,8 @@ fn the_result_carries_the_verdicts_lines() {
     };
     let wrong = run(records, Some(tables), item("wrong_one"), &body_frame(None), &MapMake { edited: Vec::new() });
     assert!(wrong.done.findings > 0, "`wrong_one` has findings");
-    assert_eq!(wrong.said.len(), wrong.done.findings as usize, "one line a finding: {:?}", wrong.said);
-    let first = wrong.said.first().expect("a line");
+    assert_eq!(wrong.said.len(), usize::try_from(wrong.done.findings).must("wrong.done.findings fits usize"), "one line a finding: {:?}", wrong.said);
+    let first = wrong.said.first().must("a line");
     assert!(matches!(first.what, SaidWhat::Type { .. }) && first.end > first.start && !first.words.is_empty(), "a type error with its range and words: {first:?}");
     let clean = run(records, Some(tables), item("go"), &body_frame(None), &MapMake { edited: Vec::new() });
     assert!(clean.said.is_empty(), "a clean body says nothing: {:?}", clean.said);
@@ -754,7 +755,7 @@ fn every_head_the_check_touches_is_read() {
         // `core` head the store holds is made as a NEED of another head (the `Sized` chain a
         // trait's head needs), which no check reads; whether a head's cell covers its needs is
         // the head's own read list (tables/head.rs), not the body's.
-        let krate = u128::from(u64::from_be_bytes(key.0.0[..8].try_into().expect("8 bytes")));
+        let krate = u128::from(u64::from_be_bytes(key.0.0[..8].try_into().must("8 bytes")));
         let lost: Vec<_> = out.held.iter().filter(|(h, k)| k >> 64 == krate && !out.reads.contains(h)).map(|(_, k)| format!("{k:032x}")).collect();
         if !lost.is_empty() {
             missing.push(format!("body {key:x} ({body:?}): held, not read {lost:?}; its verdict {}", String::from_utf8_lossy(&out.bytes)));
@@ -767,5 +768,5 @@ fn every_head_the_check_touches_is_read() {
 /// Whether a result's row is not today's under `edit`: a read whose digest moved.
 fn dirtied(out: &BodyOut<'_>, edit: &dyn Make<'static>) -> bool {
     let mut made = SVec::new_in(blaze_own::testing::heap().shared());
-    out.done.reads.iter().any(|(id, saw)| edit.make(id, &mut made).expect("a digest") != *saw)
+    out.done.reads.iter().any(|(id, saw)| edit.make(id, &mut made).must("a digest") != *saw)
 }

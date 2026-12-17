@@ -1,6 +1,6 @@
 use core::ops::Range;
 
-use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
+use rustc_lexer::{FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 
 // The bootstrap compiler handles a char prefix as one byte. Match all three.
 const BOM: &str = "\u{feff}";
@@ -22,84 +22,95 @@ enum Pending {
 /// each range independently can change the result. For grammar-checked cuts,
 /// use [`crate::TopEntryPoint::parse_chunked`] on the full token stream.
 ///
-/// # Panics
-///
-/// Panics if `source` is 4 GiB or larger.
-pub fn split_top_level_chunks(source: &str, target_chunk_bytes: usize) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    scan(source, target_chunk_bytes, |range| ranges.push(range));
-    ranges
-}
+/// A source too large for the lexer's u32 offsets stays in one range.
+pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
+    use TokenKind::*;
 
-fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
-    // The cursor uses u32 byte lengths, just like LexedStr.
-    assert!(source.len() <= u32::MAX as usize, "a text of 4 GiB or more");
     if source.is_empty() {
         return;
     }
-    if source.len() <= target {
+    if source.len() <= target || u32::try_from(source.len()).is_err() {
         emit(0..source.len());
         return;
     }
     let text = source.strip_prefix(BOM).unwrap_or(source);
-    let text = &text[crate::frontmatter::strip_shebang(text).unwrap_or(0)..];
+    let Some(text) = text.get(crate::lexed_str::script_prefix(text).1..) else {
+        emit(0..source.len());
+        return;
+    };
     let mut offset = source.len() - text.len();
     let mut start = 0;
     let mut depth = [0usize; 3];
 
     let mut pending = Pending::None;
-    for token in tokenize(text, FrontmatterAllowed::Yes) {
+    for token in tokenize(text, FrontmatterAllowed::No) {
         let at = offset;
-        offset += token.len as usize;
-        let kind = &token.kind;
+        let Ok(len) = usize::try_from(token.len) else { break };
+        let Some(end) = at.checked_add(len) else { break };
+        let Some(lexeme) = source.get(at..end) else { break };
+        offset = end;
+        let kind = token.kind;
         match kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => {
-                continue;
+            Whitespace | LineComment { .. } | BlockComment { .. } => continue,
+            // Only the edition-aware lexer understands Blaze regex quoting.
+            UnknownPrefix if lexeme == "re" => break,
+            // Re-lexing the name after '#' can expose a literal prefix.
+            ForcedKeywordIdent | RawLifetime
+                if matches!(source.as_bytes().get(offset), Some(b'#' | b'"' | b'\'')) => break,
+            // Before 2021 the quote opens an ordinary string. An interior
+            // quote or escape can change its end. A suffix after a closing
+            // hash can itself start a new literal in those editions.
+            Literal { kind: LiteralKind::RawCStr { n_hashes }, suffix_start } => {
+                let Some(hashes) = n_hashes else { break };
+                let hashes = usize::from(hashes);
+                let Ok(end) = usize::try_from(suffix_start) else { break };
+                let Some(close) = end.checked_sub(1 + hashes) else { break };
+                let Some(body) = lexeme.as_bytes().get(3 + hashes..close) else { break };
+                if (hashes != 0 && end != len) || body.iter().any(|&b| matches!(b, b'"' | b'\\')) {
+                    break;
+                }
             }
-            // Only the edition-aware lexer understands Blaze interpolation and
-            // regex quoting. Leave that suffix whole instead of guessing.
-            TokenKind::UnknownPrefix if matches!(&source[at..offset], "f" | "re") => break,
             // A guarded prefix can consume the opening quote as punctuation.
             // The remaining literal contents are unsafe to scan for cuts.
-            TokenKind::GuardedStrPrefix => break,
-            _ => {}
+            GuardedStrPrefix | Eof => break,
+            OpenParen => depth[0] += 1,
+            OpenBracket => depth[1] += 1,
+            OpenBrace => depth[2] += 1,
+            CloseParen if depth[0] != 0 => depth[0] -= 1,
+            CloseBracket if depth[1] != 0 => depth[1] -= 1,
+            CloseBrace if depth[2] != 0 => depth[2] -= 1,
+            CloseParen | CloseBracket | CloseBrace => break,
+            Frontmatter { .. } | Ident | InvalidIdent | RawIdent | ForcedKeywordIdent
+            | UnknownPrefix | UnknownPrefixLifetime | RawLifetime | Literal { .. } | Lifetime { .. }
+            | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon | Dollar | Eq | Bang
+            | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret | Percent | Unknown => {}
         }
 
-        pending = match (pending, kind) {
-            (Pending::End(end), TokenKind::Pound) => Pending::Pound(end),
-            (Pending::End(end), TokenKind::Ident) if !item_keyword(&source[at..offset]) => {
+        let mut cut = |end| {
+            emit(start..end);
+            start = end;
+            Pending::None
+        };
+        pending = match pending {
+            Pending::End(end) if kind == Pound => Pending::Pound(end),
+            Pending::End(end) if kind == Ident && !item_keyword(lexeme) => {
                 // A macro name may precede '!', but "for !" in an impl
                 // and "where !" in a predicate continue the same item.
-                if crate::SyntaxKind::from_keyword(&source[at..offset], crate::Edition::CURRENT).is_some() {
+                if crate::SyntaxKind::from_keyword(lexeme, crate::Edition::CURRENT).is_some() {
                     Pending::None
                 } else {
                     Pending::Name(end)
                 }
             }
-            (Pending::End(end), TokenKind::RawIdent) => Pending::Name(end),
-            (Pending::End(end), TokenKind::Ident)
-            | (Pending::Pound(end), TokenKind::OpenBracket)
-            | (Pending::Name(end), TokenKind::Bang) => {
-                emit(start..end);
-                start = end;
-                Pending::None
-            }
-            _ => Pending::None,
+            Pending::End(end) if kind == RawIdent => Pending::Name(end),
+            Pending::End(end) if kind == Ident => cut(end),
+            Pending::Pound(end) if kind == OpenBracket => cut(end),
+            Pending::Name(end) if kind == Bang => cut(end),
+            Pending::None | Pending::End(_) | Pending::Pound(_) | Pending::Name(_) => Pending::None,
         };
 
-        match kind {
-            TokenKind::OpenParen => depth[0] += 1,
-            TokenKind::OpenBracket => depth[1] += 1,
-            TokenKind::OpenBrace => depth[2] += 1,
-            TokenKind::CloseParen if depth[0] != 0 => depth[0] -= 1,
-            TokenKind::CloseBracket if depth[1] != 0 => depth[1] -= 1,
-            TokenKind::CloseBrace if depth[2] != 0 => depth[2] -= 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => break,
-            TokenKind::Semi => {}
-            _ => continue,
-        }
-        if depth == [0; 3]
-            && matches!(kind, TokenKind::Semi | TokenKind::CloseBrace)
+        if matches!(kind, Semi | CloseBrace)
+            && depth == [0; 3]
             && offset - start >= target
         {
             pending = Pending::End(offset);
@@ -124,14 +135,20 @@ fn item_keyword(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn ranges(source: &str, target: usize) -> Vec<Range<usize>> {
+        let mut chunks = Vec::new();
+        split_top_level_chunks(source, target, |range| chunks.push(range));
+        chunks
+    }
+
     fn check(items: &[&str]) {
         let source = items.concat();
-        let chunks = split_top_level_chunks(&source, 1);
+        let chunks = ranges(&source, 1);
         let actual: Vec<_> = chunks.into_iter().map(|range| &source[range]).collect();
         assert_eq!(actual, items);
         blaze_alloc_count::assert_at_most(0, "scanning borrowed item ranges", || {
             let mut count = 0;
-            scan(&source, 1, |_| count += 1);
+            split_top_level_chunks(&source, 1, |_| count += 1);
             assert_eq!(count, items.len());
         });
     }
@@ -150,6 +167,8 @@ mod tests {
         ]);
         check(&["#! /* comment */ [cfg(x)] fn f() {}", " fn g() {}"]);
         check(&["# /* c */ ![cfg(x)] fn f() {}", " # /* c */ [test] fn g() {}"]);
+        check(&["---cargo\r\n}; fn fake() {}\r\n---\r\nfn f() {}", " fn g() {}"]);
+        check(&["---bad!\nfn f() {}", "\nfn g() {}\n---\n"]);
     }
 
     #[test]
@@ -171,6 +190,28 @@ mod tests {
             &many,
             "struct Real;",
         ]);
+    }
+
+    #[test]
+    fn ordinary_string_after_f_allows_later_cuts() {
+        check(&[
+            r#"const S: &str = f"}; fn fake() {";"#,
+            " fn real() {}",
+            " struct Tail;",
+        ]);
+    }
+
+    #[test]
+    fn edition_sensitive_prefixes_keep_ambiguous_suffixes_whole() {
+        for tail in [
+            r###" const A: T = re#"a"; fn fake() {}"#; struct Real;"###,
+            r###" const A: T = cr"abc\"; fn fake() {}"; struct Real;"###,
+            r###" const A: T = cr#"a"; fn fake() {}"#; struct Real;"###,
+            r###" const A: T = k#f"{ "; fn fake() {}" }"; struct Real;"###,
+            r###" const A: T = 'r#r"abc\"; fn fake() {}"; struct Real;"###,
+        ] {
+            check(&["struct First;", tail]);
+        }
     }
 
     #[test]
@@ -198,12 +239,12 @@ mod tests {
             "fn g() { /* never closed }; fn fake() {}",
         ]);
         let text = "mod a;mod b;mod c;";
-        assert_eq!(split_top_level_chunks(text, 7), [0..12, 12..18]);
-        let whole = split_top_level_chunks(text, text.len());
+        assert_eq!(ranges(text, 7), [0..12, 12..18]);
+        let whole = ranges(text, text.len());
         assert_eq!(whole.len(), 1);
         assert_eq!(whole[0], 0..text.len());
         let repeated = "fn a(){}".repeat(16);
-        assert_eq!(split_top_level_chunks(&repeated, 64), [0..64, 64..128]);
-        assert!(split_top_level_chunks("", 0).is_empty());
+        assert_eq!(ranges(&repeated, 64), [0..64, 64..128]);
+        assert!(ranges("", 0).is_empty());
     }
 }

@@ -39,7 +39,10 @@
 //! class is closed by the type (a result key takes a `ProducerId<P>`, decision D105), not here.
 
 use super::heap::{RatchetCounts, RatchetSite, report_problems, report_problems_ok};
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Path, SCRIPT, TempDir, TreeError, Walked, comment_end, crate_of, expect, fail, failed, ident_len, quote_end,
+    source_span, string_end, walk, word_end,
+};
 
 /// What ambient.rs's `DOC` says of the producer-string gate, appended to it in the usage error.
 pub(super) const PRODUCERS_DOC: &str = r#"
@@ -141,12 +144,12 @@ fn tokens(text: &str) -> Vec<(usize, Tok<'_>)> {
     // The line of byte `counted`, kept up to date as `at` moves on.
     let (mut line, mut counted, mut at) = (1, 0, 0);
     // Bounded: every turn moves `at` forward, to the end of the text at most.
-    while at < bytes.len() {
-        line += bytes[counted..at].iter().filter(|b| **b == b'\n').count();
+    while let Some(&byte) = bytes.get(at) {
+        line += source_span(text, counted, at).as_bytes().iter().filter(|b| **b == b'\n').count();
         counted = at;
         let next = bytes.get(at + 1).copied();
-        let (tok, end) = match bytes[at] {
-            b'/' if next == Some(b'/') => (None, text[at..].find('\n').map_or(bytes.len(), |n| at + n)),
+        let (tok, end) = match byte {
+            b'/' if next == Some(b'/') => (None, source_span(text, at, text.len()).find('\n').map_or(bytes.len(), |n| at + n)),
             b'/' if next == Some(b'*') => (None, comment_end(bytes, at)),
             b'"' => {
                 let end = string_end(bytes, at + 1);
@@ -154,25 +157,25 @@ fn tokens(text: &str) -> Vec<(usize, Tok<'_>)> {
             }
             b'\'' => (None, quote_end(text, at)),
             b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
-                let stop = at + ident_len(&bytes[at..]);
+                let stop = at + ident_len(source_span(text, at, text.len()).as_bytes());
                 let end = word_end(text, at).max(stop);
                 if end == stop {
-                    (Some(Tok::Word(&text[at..end])), end)
+                    (Some(Tok::Word(source_span(text, at, end))), end)
                 } else {
                     // A prefixed literal (`b"`, `r#"`, ...), a byte character (`b'x'`) or a raw
                     // identifier (`r#type`).
-                    let hashes = bytes[stop..end].iter().take_while(|b| **b == b'#').count();
+                    let hashes = source_span(text, stop, end).as_bytes().iter().take_while(|b| **b == b'#').count();
                     let open = stop + hashes;
                     match bytes.get(open) {
                         Some(b'"') => (Some(Tok::Str(inner(text, open + 1, end, hashes))), end),
                         Some(b'\'') => (None, end),
-                        _ => (Some(Tok::Word(&text[open..end])), end),
+                        Some(_) | None => (Some(Tok::Word(source_span(text, open, end))), end),
                     }
                 }
             }
             b if b.is_ascii_whitespace() => (None, at + 1),
             b if b.is_ascii() => (Some(Tok::Punct(b)), at + 1),
-            _ => (None, at + text[at..].chars().next().map_or(1, char::len_utf8)),
+            _ => (None, at + source_span(text, at, text.len()).chars().next().map_or(1, char::len_utf8)),
         };
         if let Some(tok) = tok {
             out.push((line, tok));
@@ -252,27 +255,27 @@ pub(super) fn producer_uses(text: &str) -> Vec<(usize, ProducerUse)> {
     for at in 0..toks.len() {
         let Some((name, open)) = call_at(&toks, at) else { continue };
         hashes = true;
-        match tok(open + 1) {
-            Some(Tok::Str(text)) => {
+        match toks.get(open + 1).copied() {
+            Some((line, Tok::Str(text))) => {
                 let why = if name == "producer" { Some(Why::Callee) } else { by_text(text) };
                 if let Some(why) = why {
-                    out.push((toks[open + 1].0, ProducerUse { why, text: text.to_owned() }));
+                    out.push((line, ProducerUse { why, text: text.to_owned() }));
                 }
             }
-            Some(Tok::Word(_)) => {
+            Some((_, Tok::Word(_))) => {
                 // A path to a constant (`DOMAIN`, `Self::DOMAIN`, `key::DOMAIN`) ended by `,` or `)`.
                 let mut end = open + 1;
                 // Bounded: `end` moves forward over the path's tokens, to the end at most.
                 while matches!(tok(end), Some(Tok::Word(_) | Tok::Punct(b':'))) {
                     end += 1;
                 }
-                if let (Some(Tok::Word(last)), Some(Tok::Punct(b',' | b')'))) = (tok(end - 1), tok(end))
-                    && constant_cased(last)
-                {
-                    domains.insert(last);
+                if let (Some(Tok::Word(last)), Some(Tok::Punct(b',' | b')'))) = (tok(end - 1), tok(end)) {
+                    if constant_cased(last) {
+                        domains.insert(last);
+                    }
                 }
             }
-            _ => {}
+            Some((_, Tok::Punct(_))) | None => {}
         }
     }
     // The string constants: `const|static [mut] NAME: <type> = "<text>"`.
@@ -287,13 +290,16 @@ pub(super) fn producer_uses(text: &str) -> Vec<(usize, ProducerUse)> {
         }
         // The type runs to the `=` (a type holds none); a `;` first is a declaration alone.
         let Some(eq) = (named + 2..toks.len()).find(|i| matches!(tok(*i), Some(Tok::Punct(b'=' | b';')))) else { continue };
-        let Some(Tok::Str(text)) = (tok(eq) == Some(Tok::Punct(b'='))).then(|| tok(eq + 1)).flatten() else { continue };
+        if tok(eq) != Some(Tok::Punct(b'=')) {
+            continue;
+        }
+        let Some((line, Tok::Str(text))) = toks.get(eq + 1).copied() else { continue };
         let code = hashes && has_word(name, &CODE_WORDS);
         if !(code || domains.contains(name) || has_word(name, &["DOMAIN"])) {
             continue;
         }
         if let Some(why) = by_text(text).or(code.then_some(Why::Named)) {
-            out.push((toks[eq + 1].0, ProducerUse { why, text: text.to_owned() }));
+            out.push((line, ProducerUse { why, text: text.to_owned() }));
         }
     }
     out.sort();
@@ -359,7 +365,7 @@ fn producer_problems(counts: &ProducerCounts) -> Vec<String> {
 
 pub(super) fn main_with(command: &str, _base: Option<&str>, root: &Path) {
     let counts = count_producers(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let in_tests: usize = counts.values().map(|(_, inside)| inside.len()).sum();
+    let in_tests = counts.values().map(|(_, inside)| inside.len()).fold(0usize, usize::saturating_add);
     if command == "producers-sites" {
         for (krate, (outside, _)) in &counts {
             for it in outside {

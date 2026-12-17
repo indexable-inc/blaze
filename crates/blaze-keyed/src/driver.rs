@@ -58,17 +58,16 @@
 //!   items the def map reaches (a maker row per body-bearing definition). A keyed item the
 //!   surface does not name is text the def map does not reach: an item only an unused
 //!   `macro_rules!` arm holds, say. It gets no body task, and that silence is no error: an own
-//!   item of an asked unit whose lookups all missed is held to run only once its unit's maker
-//!   rows are known (from the surface record as it settles, or read once a request when the
-//!   surface was kept; [`SlotState::Naming`] meanwhile; its lookups are never delayed), and one
+//!   item of an asked unit is examined once its unit's maker rows are known (from the
+//!   surface record as it settles, or read once a request when the surface was kept;
+//!   [`SlotState::Naming`] meanwhile), and one
 //!   whose text id no row names settles with no task,
 //!   no record and no read, filed with the [`record::SILENT`] address (cost: one binary search
 //!   per item that would run, and per unit whose surface was kept and an item would run, one read of
 //!   that surface a request). Nothing here compares a
 //!   module path (blaze-unitkey's `{k}`-suffixed paths of a module included twice are its own
-//!   business): items are joined by text id alone. Not yet handled: a flip of the def map that
-//!   names an item whose key and file did not move (or stops naming one) is not re-examined
-//!   until they do; a plan that reads such a body fails by name.
+//!   business): items are joined by text id alone. When the surface result moves, the
+//!   old entries tell us which items became named or silent despite unchanged body keys.
 //! - A unit files only what moved: the records its runs made (at their addresses), the shape
 //!   nodes their walks ended at, the chunks of the files whose entries moved, the manifest root,
 //!   and its mark; a unit whose manifest stands files its mark alone. The certificate is filed
@@ -138,7 +137,7 @@ use blaze_ids::ContentId;
 use crate::{
     Plant,
     exec::{Executor, LOCAL_TASKS},
-    front::FileItems,
+    front::{FileItems, table_route},
     kind::{
         Body, Certificate, CodeRecord, Key, Kind, Layout, Mark, MarkInputs, Namespace, PlanRecord, ProgramManifest, Shape, SpanTable, Steps,
         Surface, Tag, UnitChunk, UnitManifest,
@@ -237,7 +236,9 @@ pub fn certificate_of(plan: &Plan<'_>) -> Key<Certificate> {
     hasher.id(&plan.certificate.id());
     for (index, unit) in plan.units.iter().enumerate() {
         if unit.bodies == Bodies::NotAsked {
-            hasher.update(&(index as u32).to_le_bytes());
+            // The wire key uses the low four bytes. Driver::build rejects larger plans.
+            let [a, b, c, d, ..] = index.to_le_bytes();
+            hasher.update(&[a, b, c, d]);
         }
     }
     Key::from_id(hasher.finish())
@@ -648,7 +649,8 @@ impl Work {
             | Work::PutManifest(u)
             | Work::PutMark(u)
             | Work::UnderMark(u) => Some(u),
-            _ => None,
+            Work::CertShape | Work::CertAnswers | Work::CertValue | Work::Reads | Work::FileRead | Work::FilePut
+            | Work::GetMakers(_) | Work::Program(_) => None,
         }
     }
 }
@@ -824,9 +826,14 @@ struct Last<A: Allocator> {
     makers: Vec<ContentId, A>,
 }
 
+fn posting_row<'a>(offsets: &[u32], postings: &'a [u32], row: usize) -> Option<&'a [u32]> {
+    let [start, end, ..] = offsets.get(row..)? else { return None };
+    postings.get(crate::index(*start)..crate::index(*end))
+}
+
 impl<A: Allocator> Last<A> {
-    fn readers(&self, row: usize) -> &[u32] {
-        &self.readers[self.reader_at[row] as usize..self.reader_at[row + 1] as usize]
+    fn readers(&self, row: usize) -> Option<&[u32]> {
+        posting_row(&self.reader_at, &self.readers, row)
     }
 
     fn row(&self, id: &ContentId) -> Option<usize> {
@@ -848,18 +855,21 @@ impl<A: Allocator + Copy> OldChunk<A> {
         self.entries.binary_search_by(|entry| entry.item.cmp(&item.0)).ok()
     }
 
-    fn shape_of(&self, at: usize, alloc: A) -> Vec<ContentId, A> {
-        let entry = &self.entries[at];
-        let ords = &self.shapes[entry.shape_at as usize..(entry.shape_at + entry.shape_len) as usize];
+    fn shape_of(&self, at: usize, alloc: A) -> Option<Vec<ContentId, A>> {
+        let entry = self.entries.get(at)?;
+        let end = entry.shape_at.checked_add(entry.shape_len)?;
+        let ords = self.shapes.get(crate::index(entry.shape_at)..crate::index(end))?;
         let mut ids = Vec::with_capacity_in(ords.len(), alloc);
-        ids.extend(ords.iter().map(|&ord| self.dictionary[ord as usize]));
-        ids
+        for &ord in ords {
+            ids.push(*self.dictionary.get(crate::index(ord))?);
+        }
+        Some(ids)
     }
 
-    fn readers_of(&self, id: &ContentId) -> &[u32] {
+    fn readers_of(&self, id: &ContentId) -> Option<&[u32]> {
         match self.dictionary.binary_search(id) {
-            Ok(k) => &self.postings[self.posting_at[k] as usize..self.posting_at[k + 1] as usize],
-            Err(_) => &[],
+            Ok(k) => posting_row(&self.posting_at, &self.postings, k),
+            Err(_) => Some(&[]),
         }
     }
 }
@@ -962,6 +972,43 @@ enum Phase {
     Done(Outcome),
 }
 
+impl Phase {
+    fn step(&self) -> Step<'_> {
+        match self {
+            Phase::Done(outcome) => Step::Exit(outcome),
+            Phase::Start | Phase::Certifying | Phase::Building | Phase::Filing => Step::Wait("the answers of the effects asked"),
+        }
+    }
+
+    fn finish(&mut self, memo: &mut impl Memo, outcome: Outcome) {
+        if !matches!(self, Phase::Done(_)) {
+            *self = Phase::Done(outcome);
+            memo.end_request();
+        }
+    }
+
+    fn fail<A: Allocator>(
+        &mut self,
+        memo: &mut impl Memo,
+        failures: &mut Vec<((u32, u32), Failure), A>,
+        ran: Ran,
+        why: Failure,
+    ) {
+        if !matches!(self, Phase::Done(_)) {
+            failures.sort_by_key(|(at, _)| *at);
+            failures.insert(0, ((NO_UNIT, SURFACE), why.clone()));
+            self.finish(memo, Outcome::Failed { ran, why });
+        }
+    }
+}
+
+impl<A: Allocator> Unit<'_, A> {
+    /// Reads see the merged answers once the request has demanded a maker.
+    fn made_for(&self, demanded: &[Fact]) -> &[Fact] {
+        if demanded.is_empty() { &self.made } else { &self.answer }
+    }
+}
+
 /// The driver's placement rule, whatever the executor: a key task, and every task while fewer
 /// than [`LOCAL_TASKS`] are queued or running (the edit loop), run locally; a round trip costs
 /// more than the task. Only a cold fan-out goes remote, in batches.
@@ -981,14 +1028,14 @@ fn layout_of(tag: Tag) -> Layout {
         t if t == CodeRecord::TAG => CodeRecord::LAYOUT,
         t if t == ProgramManifest::TAG => ProgramManifest::LAYOUT,
         t if t == SpanTable::TAG => SpanTable::LAYOUT,
-        _ => UnitManifest::LAYOUT,
+        Tag(_) => UnitManifest::LAYOUT,
     }
 }
 
 fn slot_tag(slot: u32) -> Tag {
     match slot {
         SURFACE => Surface::TAG,
-        _ => Body::TAG,
+        1.. => Body::TAG,
     }
 }
 
@@ -1000,37 +1047,62 @@ fn memo_get<M: Memo>(memo: &M, arena: Arena, tag: Tag, key: ContentId) -> Option
         t if t == Shape::TAG => memo.get::<Shape>(arena, &Key::from_id(key)),
         t if t == Body::TAG => memo.get::<Body>(arena, &Key::from_id(key)),
         t if t == Surface::TAG => memo.get::<Surface>(arena, &Key::from_id(key)),
-        _ => None,
+        Tag(_) => None,
     };
     found.map(Aligned::copy_from)
 }
 
-fn memo_keep<M: Memo>(memo: &mut M, arena: Arena, holds: AnyHolds<'_>, bytes: &[u8]) {
-    if let Some(holds) = holds.get::<Mark>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<UnitManifest>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<UnitChunk>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<Body>() {
-        memo.keep(arena, &holds, bytes);
-    } else if let Some(holds) = holds.get::<Surface>() {
-        memo.keep(arena, &holds, bytes);
+fn memo_keep<'s, M: Memo, K: Kind>(memo: &mut M, arena: Arena, hit: proof::Hit<'s, '_, K>) -> AnyHolds<'s> {
+    memo.keep(arena, &hit);
+    hit.holds().into()
+}
+
+/// Reject invalid output before it can enter the store or resident memo.
+fn validate_rows(u: u32, owner: Owner, s: u32, item: StableId, facts: &[Fact]) -> Result<(), Failure> {
+    let may_make = |fact: &Fact| {
+        match table_route(&fact.id) {
+            Ok(Route::Asker) => s == SURFACE,
+            Ok(Route::Surface(table)) => s == SURFACE && table == owner,
+            Ok(Route::Made(table)) => s != SURFACE && table == owner,
+            Ok(Route::Outside) | Err(_) => false,
+        }
+    };
+    if let Some(fact) = facts.iter().find(|fact| !may_make(fact)) {
+        let id = fact.id;
+        return Err(Failure::NotMade { unit: u, item, kind: id.0[10], id });
+    }
+    Ok(())
+}
+
+/// A surface runs before its own table exists. Neither task can replay
+/// the driver's private MIR and span-file reads.
+fn slot_readable(slot: u32, id: &ContentId) -> bool {
+    match table_route(id) {
+        Ok(Route::Asker) => slot != SURFACE,
+        Ok(Route::Outside | Route::Surface(_) | Route::Made(_)) => true,
+        Err(_) => false,
     }
 }
 
 /// The checked record a slot found or made: its address and root.
 fn read_slot(slot: u32, key: ContentId, bytes: &[u8]) -> Result<(ContentId, &Traced), RecordError> {
-    match slot {
+    let (address, root) = match slot {
         SURFACE => record::check_read::<Surface>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
-        _ => record::check_read::<Body>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
+        1.. => record::check_read::<Body>(bytes, Key::from_id(key)).map(|(at, root)| (at.id(), root)),
+    }?;
+    let reads = root.reads.follow(bytes).map_err(RecordError::Format)?;
+    if let Some(at) = reads.iter().position(|read| !slot_readable(slot, &read.id)) {
+        return Err(malformed(at, "unit read"));
     }
+    Ok((address, root))
 }
 
-fn holds_slot<'s>(snap: Snapshot<'s>, slot: u32, address: ContentId, bytes: &[u8]) -> Result<AnyHolds<'s>, RecordError> {
+fn keep_slot<'s, M: Memo>(
+    memo: &mut M, arena: Arena, snap: Snapshot<'s>, slot: u32, address: ContentId, bytes: &[u8],
+) -> Result<AnyHolds<'s>, RecordError> {
     match slot {
-        SURFACE => proof::hit::<Surface>(snap, Key::from_id(address), bytes).map(|hit| hit.holds().into()),
-        _ => proof::hit::<Body>(snap, Key::from_id(address), bytes).map(|hit| hit.holds().into()),
+        SURFACE => Ok(memo_keep(memo, arena, proof::hit::<Surface>(snap, Key::from_id(address), bytes)?)),
+        1.. => Ok(memo_keep(memo, arena, proof::hit::<Body>(snap, Key::from_id(address), bytes)?)),
     }
 }
 
@@ -1068,20 +1140,13 @@ pub fn first_difference(found: &[u8], made: &[u8]) -> First {
                 None => First::Payload,
             }
         }
-        _ => First::Payload,
+        (None, _) | (Some(_), None) => First::Payload,
     }
 }
 
-/// The record a put work files. Each `Put*` work (and `FilePut`) is pushed only after the
-/// field it reads is set, so `None` is the driver's own bug: filing an empty record at the key
-/// would put wrong bytes in the store silently, so it stops here by name (a panic fails this
-/// request's job alone).
-#[track_caller]
-fn put_bytes<'b>(bytes: Option<&'b [u8]>, what: &'static str) -> &'b [u8] {
-    match bytes {
-        Some(bytes) => bytes,
-        None => panic!("invariant: a put of {what} is queued only once its record is made, and this one holds none"),
-    }
+/// Never turn a missing record into an empty put at a valid key.
+fn put_bytes<'b>(bytes: Option<&'b [u8]>, what: &'static str) -> Result<&'b [u8], Failure> {
+    bytes.ok_or(Failure::Misused(what))
 }
 
 fn copy_in<T: Copy, A: Allocator>(from: &[T], alloc: A) -> Vec<T, A> {
@@ -1138,6 +1203,8 @@ pub struct Driver<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker =
     demand_epoch: u64,
     /// What waits for a unit's maker rows to be read ([`MakerRows::Asked`]): (unit, waiter).
     loading: Vec<(u32, Waiter), A>,
+    // Drain after the caller has parked. A maker can already have failed when asked.
+    failed_waiters: Vec<(Waiter, Failure), A>,
     dependents: Vec<Vec<u32, A>, A>,
     ready: VecDeque<Work, A>,
     runs: VecDeque<Work, A>,
@@ -1150,7 +1217,6 @@ pub struct Driver<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker =
     complete: u32,
     ran: Ran,
     asks: Asks,
-    ended: bool,
     alloc: A,
     certificate: Key<Certificate>,
     namespace: Namespace,
@@ -1194,7 +1260,7 @@ pub fn certificate_with(plan: &Plan<'_>, programs: &[ProgramPlan]) -> Key<Certif
     if programs.is_empty() {
         return base;
     }
-    let mut hasher = blaze_ids::Hasher::new("blaze-keyed certificate, programs");
+    let mut hasher = blaze_ids::Hasher::new("blaze-keyed certificate, programs 2");
     hasher.id(&base.id());
     for program in programs {
         hasher.id(&program.program).id(&program.settings);
@@ -1219,6 +1285,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         certificate_lookup: Option<CertificateLookup<'s>>,
         alloc: A,
     ) -> Result<Self, PlanError> {
+        if u32::try_from(plan.units.len()).is_err() || u32::try_from(programs.len()).is_err() {
+            return Err(PlanError::CertificateLookup { what: "too many units or programs for certificate indices" });
+        }
         let certificate = certificate_with(&plan, programs);
         let lookup = match certificate_lookup {
             None => Lookup::new(snap, certificate),
@@ -1237,20 +1306,23 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             dependents.push(Vec::new_in(alloc));
         }
         let mut owners = Vec::with_capacity_in(count, alloc);
-        for (index, unit) in plan.units.iter().enumerate() {
+        for (unit, id) in plan.units.iter().zip(0u32..) {
             if !unit.owner.is_crate() {
-                return Err(PlanError::Owner { unit: index as u32 });
+                return Err(PlanError::Owner { unit: id });
             }
-            owners.push((unit.owner, index as u32));
+            let Ok(waiting) = u32::try_from(unit.deps.len()) else {
+                return Err(PlanError::CertificateLookup { what: "too many dependencies for a unit's wait count" });
+            };
+            owners.push((unit.owner, id, unit.bodies == Bodies::NotAsked));
             for &dep in unit.deps {
-                if dep as usize >= index {
-                    return Err(PlanError::DepOrder { unit: index as u32, dep });
+                if dep >= id {
+                    return Err(PlanError::DepOrder { unit: id, dep });
                 }
-                dependents[dep as usize].push(index as u32);
+                dependents.get_mut(crate::index(dep)).ok_or(PlanError::DepOrder { unit: id, dep })?.push(id);
             }
             units.push(Unit {
                 state: UnitState::Waiting,
-                waiting: unit.deps.len() as u32,
+                waiting,
                 deps: copy_in(unit.deps, alloc),
                 owner: unit.owner,
                 namespace: unit.namespace,
@@ -1299,11 +1371,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             });
         }
         owners.sort_unstable();
-        if let Some(pair) = owners.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(PlanError::Owner { unit: pair[1].1.max(pair[0].1) });
+        if let Some((_, duplicate)) = record::adjacent(&owners).find(|(a, b)| a.0 == b.0) {
+            return Err(PlanError::Owner { unit: duplicate.1 });
         }
         let mut unasked = Vec::new_in(alloc);
-        unasked.extend(owners.iter().copied().filter(|&(_, index)| plan.units[index as usize].bodies == Bodies::NotAsked));
+        unasked.extend(owners.into_iter().filter_map(|(owner, id, skip)| skip.then_some((owner, id))));
         let mut manifests = Vec::with_capacity_in(count, alloc);
         manifests.resize(count, Key::from_id(ZERO));
         Ok(Driver {
@@ -1323,6 +1395,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             demanded: Vec::new_in(alloc),
             demand_epoch: 0,
             loading: Vec::new_in(alloc),
+            failed_waiters: Vec::new_in(alloc),
             dependents,
             ready: VecDeque::new_in(alloc),
             runs: VecDeque::new_in(alloc),
@@ -1333,7 +1406,6 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             complete: 0,
             ran: Ran::default(),
             asks: Asks::default(),
-            ended: false,
             alloc,
             certificate,
             namespace: plan.namespace,
@@ -1374,17 +1446,20 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     /// Unit `unit`'s manifest root, once its mark is held or filed: proved by the mark.
     pub fn manifest(&self, unit: u32) -> Option<Holds<'s, UnitManifest>> {
-        let unit = self.units.get(unit as usize)?;
-        Some(Holds::named_by(&unit.mark_holds?, unit.manifest?))
+        let unit = self.units.get(crate::index(unit))?;
+        if unit.state != UnitState::Complete {
+            return None;
+        }
+        Holds::named_by(&unit.mark_holds?, unit.manifest?)
     }
 
     /// Unit `unit`'s universe digest, once settled.
     pub fn universe(&self, unit: u32) -> Option<ContentId> {
-        self.units.get(unit as usize).and_then(|unit| unit.universe)
+        self.units.get(crate::index(unit)).filter(|unit| unit.state == UnitState::Complete).and_then(|unit| unit.universe)
     }
 
-    /// Every failure of the request, in the order of what failed (units by index, then their
-    /// items, then programs): the outcome's `why` is the first. Empty unless it failed.
+    /// A fatal driver error first, then task failures by unit, item and program.
+    /// The first cause is the failed outcome's `why`.
     pub fn failures(&self) -> impl Iterator<Item = &Failure> + '_ {
         self.failures.iter().map(|(_, why)| why)
     }
@@ -1403,20 +1478,20 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// surface, named by its mark when the mark held): what a later stage (blaze-program, an
     /// action's reader) takes instead of checking again.
     pub fn proofs(&self, unit: u32) -> impl Iterator<Item = (StableId, AnyHolds<'s>)> + '_ {
-        let named = self.units.get(unit as usize).and_then(|unit| {
+        let complete = self.units.get(crate::index(unit)).filter(|unit| unit.state == UnitState::Complete);
+        let named = complete.and_then(|unit| {
             let mark = unit.mark_holds?;
             let surface = unit.own_universe.iter().find(|table| table.owner == unit.owner)?.surface?;
-            unit.slots
-                .first()
-                .is_none_or(|slot| slot.holds.is_none())
-                .then(|| (SURFACE_ITEM, AnyHolds::from(Holds::named_by(&mark, surface))))
+            if unit.bodies == Bodies::NotAsked || unit.slots.first().map_or(true, |slot| slot.holds.is_none()) {
+                Some((SURFACE_ITEM, AnyHolds::from(Holds::named_by(&mark, surface)?)))
+            } else {
+                None
+            }
         });
         // A unit not asked proves its surface alone: a demanded maker is this request's, not
         // the unit's.
         named.into_iter().chain(
-            self.units
-                .get(unit as usize)
-                .into_iter()
+            complete.into_iter()
                 .filter(|unit| unit.bodies == Bodies::Asked)
                 .flat_map(|unit| unit.slots.iter().filter_map(|slot| slot.holds.map(|holds| (slot.item, holds)))),
         )
@@ -1424,12 +1499,114 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     /// The next thing to do.
     pub fn next(&mut self) -> Step<'_> {
-        match self.plan_next() {
-            Some((work, ticket)) => Step::Do(self.effect(work, ticket)),
-            None => match &self.phase {
-                Phase::Done(outcome) => Step::Exit(outcome),
-                _ => Step::Wait("the answers of the effects asked"),
-            },
+        let Some((work, ticket)) = self.plan_next() else { return self.phase.step() };
+        if let Some((unit, tag, key)) = self.get_of(work) {
+            return Step::Do(Effect::Get { ticket, unit, tag, key, layout: layout_of(tag) });
+        }
+        // Borrow only the work's inputs. An invalid effect can still close the request
+        // and preserve the failure without borrowing the whole driver for the returned step.
+        let unit_at = |u| self.units.get(crate::index(u)).ok_or(Failure::Misused("work for an unknown unit"));
+        let effect = || -> Result<Effect<'_>, Failure> {
+            let cert_get = |key: Key<Certificate>| Effect::Get {
+                ticket,
+                unit: NO_UNIT,
+                tag: Certificate::TAG,
+                key: key.id(),
+                layout: Certificate::LAYOUT,
+            };
+            Ok(match work {
+                Work::CertShape | Work::CertValue => match self.lookup.want() {
+                    Want::ReadShape(at) | Want::ReadValue(at) => cert_get(at),
+                    Want::Answers | Want::PutShape(_) | Want::PutValue(_) | Want::Done => return Err(Failure::Misused("certificate lookup with no requested key")),
+                },
+                Work::CertAnswers => Effect::Outside {
+                    ticket,
+                    tag: Certificate::TAG,
+                    key: self.certificate.id(),
+                    shape: self.cert_shape.as_deref().unwrap_or(&[]),
+                },
+                Work::Reads => Effect::Reads { ticket },
+                Work::FileRead | Work::FilePut => {
+                    let want = self.filer.as_ref().map_or(Want::Done, |filer| filer.want());
+                    let (at, bytes): (Key<Certificate>, Option<&[u8]>) = match want {
+                        Want::ReadShape(at) => return Ok(cert_get(at)),
+                        Want::PutShape(at) => (at, self.cert_shape_record.as_deref()),
+                        Want::PutValue(at) => (at, self.cert_value.as_deref()),
+                        Want::Answers | Want::ReadValue(_) | Want::Done => return Err(Failure::Misused("filing work with no certificate to file")),
+                    };
+                    Effect::Put { ticket, tag: Certificate::TAG, key: at.id(), namespace: self.namespace, bytes: put_bytes(bytes, "missing certificate record")? }
+                }
+                Work::Key(unit) => {
+                    Effect::Run { ticket, task: Task::Key { unit }, remote: false, universe: &[], made: &[], bytes: &[], plans: &[], bodies: &[] }
+                }
+                Work::Program(step) => Self::program_effect(&self.progs, &self.demanded, step, ticket)?,
+                Work::Rows(u) => {
+                    let unit = unit_at(u)?;
+                    Effect::Answer { ticket, unit: u, asks: &unit.asked_ids, universe: &unit.own_universe, made: unit.made_for(&self.demanded) }
+                }
+                Work::Probe(u, s) => {
+                    let unit = unit_at(u)?;
+                    let (universe, made): (&[TableRef], &[Fact]) = match s {
+                        SURFACE => (&unit.deps_universe, &self.demanded),
+                        1.. => (&unit.own_universe, unit.made_for(&self.demanded)),
+                    };
+                    let slot = unit.slots.get(crate::index(s)).ok_or(Failure::Misused("probe for an unknown slot"))?;
+                    Effect::Answer { ticket, unit: u, asks: &slot.probe, universe, made }
+                }
+                Work::Run(u, s) => {
+                    let unit = unit_at(u)?;
+                    let slot = unit.slots.get(crate::index(s)).ok_or(Failure::Misused("work for an unknown slot"))?;
+                    let (task, universe, now): (Task, &[TableRef], &[Fact]) = match s {
+                        SURFACE => (Task::Surface { unit: u, key: Key::from_id(slot.key) }, &unit.deps_universe, &self.demanded),
+                        1.. => (Task::Body { unit: u, item: slot.item, key: Key::from_id(slot.key), steps: slot.steps }, &unit.own_universe, unit.made_for(&self.demanded)),
+                    };
+                    // A run reads the made facts its wave started with ([`Unit::wave`]); unheld (the
+                    // plant), what is there now.
+                    let made = match planted(Plant::RunBeforeLookups) {
+                        true => now,
+                        false => &unit.wave[..],
+                    };
+                    let mut queued = self.running;
+                    add_count(&mut queued, self.runs.len())?;
+                    Effect::Run { ticket, task, remote: X::REMOTE && !stays_local(&task, queued), universe, made, bytes: &[], plans: &[], bodies: &[] }
+                }
+                Work::PutRecord(u, s) => {
+                    let unit = unit_at(u)?;
+                    let slot = unit.slots.get(crate::index(s)).ok_or(Failure::Misused("work for an unknown slot"))?;
+                    let bytes = put_bytes(slot.bytes.as_deref(), "missing slot's record")?;
+                    Effect::Put { ticket, tag: slot_tag(s), key: slot.address, namespace: unit.namespace, bytes }
+                }
+                Work::PutNode(u, s) => {
+                    let unit = unit_at(u)?;
+                    let slot = unit.slots.get(crate::index(s)).ok_or(Failure::Misused("work for an unknown slot"))?;
+                    let key = slot.node.ok_or(Failure::Misused("a shape put without a node"))?.id();
+                    Effect::Put { ticket, tag: Shape::TAG, key, namespace: unit.namespace, bytes: put_bytes(slot.node_bytes.as_deref(), "missing slot's shape")? }
+                }
+                Work::PutChunk(u, f) => {
+                    let unit = unit_at(u)?;
+                    let (key, bytes) = unit.chunk_out.get(crate::index(f)).ok_or(Failure::Misused("put for an unknown chunk"))?;
+                    Effect::Put { ticket, tag: UnitChunk::TAG, key: key.id(), namespace: unit.namespace, bytes: put_bytes(bytes.as_deref(), "missing unit chunk")? }
+                }
+                Work::PutManifest(u) => {
+                    let unit = unit_at(u)?;
+                    let key = unit.manifest.ok_or(Failure::Misused("a manifest put without a key"))?.id();
+                    Effect::Put { ticket, tag: UnitManifest::TAG, key, namespace: unit.namespace, bytes: put_bytes(unit.manifest_out.as_deref(), "missing unit manifest")? }
+                }
+                Work::PutMark(u) => {
+                    let unit = unit_at(u)?;
+                    Effect::Put { ticket, tag: Mark::TAG, key: unit.mark.id(), namespace: unit.namespace, bytes: put_bytes(unit.mark_out.as_deref(), "missing unit's mark")? }
+                }
+                // Every get was answered above.
+                Work::GetMark(_) | Work::GetLast(_) | Work::GetChunk(..) | Work::GetAddress(..)
+                | Work::GetNode(..) | Work::UnderMark(_) | Work::GetMakers(_) => return Err(Failure::Misused("a get with no requested key")),
+            })
+        };
+        match effect() {
+            Ok(effect) => Step::Do(effect),
+            Err(why) => {
+                self.phase.fail(self.memo, &mut self.failures, self.ran, why);
+                self.phase.step()
+            }
         }
     }
 
@@ -1441,19 +1618,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     fn finish(&mut self, outcome: Outcome) {
-        if matches!(self.phase, Phase::Done(_)) {
-            return;
-        }
-        self.phase = Phase::Done(outcome);
-        if !self.ended {
-            self.ended = true;
-            self.memo.end_request();
-        }
+        self.phase.finish(self.memo, outcome);
     }
 
     fn fail(&mut self, why: Failure) {
-        let ran = self.ran;
-        self.finish(Outcome::Failed { ran, why });
+        self.phase.fail(self.memo, &mut self.failures, self.ran, why);
     }
 
     fn done(&self) -> bool {
@@ -1468,36 +1637,39 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 self.phase = Phase::Certifying;
                 self.cert_step();
             }
-            _ => {}
+            Phase::Certifying | Phase::Building | Phase::Filing => {}
         }
         loop {
             if self.done() {
                 return None;
             }
+            if let Some((waiter, why)) = self.failed_waiters.pop() {
+                self.fail_waiter(waiter, why);
+                continue;
+            }
             if let Some(work) = self.ready.pop_front() {
                 if self.begin(work) {
                     self.sync_answer(work);
-                    return Some((work, self.ticket(work)));
+                    return (!self.done()).then(|| (work, self.ticket(work)));
                 }
                 continue;
             }
             if self.running < self.workers || planted(Plant::OverCommitsPool) {
                 if let Some(work) = self.runs.pop_front() {
                     self.running += 1;
-                    match work {
-                        Work::Key(_) => self.ran.keyed += 1,
-                        Work::Program(step) => self.counted(step),
-                        Work::Run(_, slot) => {
-                            self.ran.checks.records_run += 1;
-                            match slot {
-                                SURFACE => self.ran.surfaces += 1,
-                                _ => self.ran.bodies += 1,
-                            }
+                    if let Work::Key(_) = work {
+                        self.ran.keyed += 1;
+                    } else if let Work::Program(step) = work {
+                        self.counted(step);
+                    } else if let Work::Run(_, slot) = work {
+                        self.ran.checks.records_run += 1;
+                        match slot {
+                            SURFACE => self.ran.surfaces += 1,
+                            1.. => self.ran.bodies += 1,
                         }
-                        _ => {}
                     }
                     self.sync_answer(work);
-                    return Some((work, self.ticket(work)));
+                    return (!self.done()).then(|| (work, self.ticket(work)));
                 }
             }
             if self.quiet() {
@@ -1515,31 +1687,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         None
     }
 
-    /// The made facts unit `u`'s answers and body tasks see: its own made table, merged with the
-    /// demanded facts once any maker was demanded ([`Driver::sync_answer`] ran for the work
-    /// before its effect is built).
-    fn made_for(&self, u: u32) -> &[Fact] {
-        let unit = &self.units[u as usize];
-        match self.demanded.is_empty() {
-            true => &unit.made[..],
-            false => &unit.answer[..],
-        }
-    }
-
     /// Merges unit `u`'s made table with the demanded facts, for `work`'s effect, when either
     /// moved since the last merge. Floor of a task's answers: none while nothing is demanded;
     /// else one merge per unit each time the demanded table grows or its own made table is
     /// refreshed, `O(made + demanded)`.
     fn sync_answer(&mut self, work: Work) {
-        let u = match work {
-            Work::Rows(u) | Work::Probe(u, _) | Work::Run(u, _) => u,
-            _ => return,
-        };
+        let (Work::Rows(u) | Work::Probe(u, _) | Work::Run(u, _)) = work else { return };
         if self.demanded.is_empty() {
             return;
         }
         let epoch = self.demand_epoch;
-        let unit = &mut self.units[u as usize];
+        let Some(unit) = self.units.get_mut(crate::index(u)) else {
+            return self.fail(Failure::Misused("work for an unknown unit"));
+        };
         if unit.answer_epoch == epoch {
             return;
         }
@@ -1572,19 +1732,22 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     /// What a get work reads: its unit, kind and key.
     fn get_of(&self, work: Work) -> Option<(u32, Tag, ContentId)> {
-        let unit = |u: u32| &self.units[u as usize];
+        let unit = |u: u32| self.units.get(crate::index(u));
         Some(match work {
-            Work::GetMark(u) => (u, Mark::TAG, unit(u).mark.id()),
-            Work::GetLast(u) => (u, UnitManifest::TAG, unit(u).plan_last?.id()),
-            Work::GetChunk(u, o) => (u, UnitChunk::TAG, unit(u).last.as_ref()?.files.get(o as usize)?.chunk),
-            Work::GetAddress(u, s) => (u, slot_tag(s), unit(u).slots[s as usize].asked),
-            Work::GetNode(u, s) => (u, Shape::TAG, unit(u).slots[s as usize].node?.id()),
+            Work::GetMark(u) => (u, Mark::TAG, unit(u)?.mark.id()),
+            Work::GetLast(u) => (u, UnitManifest::TAG, unit(u)?.plan_last?.id()),
+            Work::GetChunk(u, o) => (u, UnitChunk::TAG, unit(u)?.last.as_ref()?.files.get(crate::index(o))?.chunk),
+            Work::GetAddress(u, s) => (u, slot_tag(s), unit(u)?.slots.get(crate::index(s))?.asked),
+            Work::GetNode(u, s) => (u, Shape::TAG, unit(u)?.slots.get(crate::index(s))?.node?.id()),
             Work::UnderMark(u) | Work::GetMakers(u) => {
-                let surface = unit(u).own_universe.iter().find(|table| table.owner == unit(u).owner)?.surface?;
+                let unit = unit(u)?;
+                let surface = unit.own_universe.iter().find(|table| table.owner == unit.owner)?.surface?;
                 (u, Surface::TAG, surface.id())
             }
             Work::Program(step) => return self.program_get(step),
-            _ => return None,
+            Work::CertShape | Work::CertAnswers | Work::CertValue | Work::Reads | Work::FileRead | Work::FilePut
+            | Work::Key(_) | Work::Rows(_) | Work::Probe(..) | Work::Run(..) | Work::PutRecord(..)
+            | Work::PutNode(..) | Work::PutChunk(..) | Work::PutManifest(_) | Work::PutMark(_) => return None,
         })
     }
 
@@ -1609,109 +1772,13 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Some(bytes) => {
                 self.asks.memo_hits += 1;
                 self.got(work, Some(&bytes));
-                match work {
-                    Work::Program(_) => self.program_progress(),
-                    _ if !self.done() => self.progress(unit),
-                    _ => {}
+                if let Work::Program(_) = work {
+                    self.program_progress();
+                } else {
+                    self.progress(unit);
                 }
                 false
             }
-        }
-    }
-
-    fn effect(&self, work: Work, ticket: Ticket) -> Effect<'_> {
-        let cert_get = |key: Key<Certificate>| Effect::Get {
-            ticket,
-            unit: NO_UNIT,
-            tag: Certificate::TAG,
-            key: key.id(),
-            layout: Certificate::LAYOUT,
-        };
-        if let Some((unit, tag, key)) = self.get_of(work) {
-            return Effect::Get { ticket, unit, tag, key, layout: layout_of(tag) };
-        }
-        match work {
-            Work::CertShape | Work::CertValue => match self.lookup.want() {
-                Want::ReadShape(at) | Want::ReadValue(at) => cert_get(at),
-                _ => cert_get(Key::from_id(ZERO)),
-            },
-            Work::CertAnswers => Effect::Outside {
-                ticket,
-                tag: Certificate::TAG,
-                key: self.certificate.id(),
-                shape: self.cert_shape.as_deref().unwrap_or(&[]),
-            },
-            Work::Reads => Effect::Reads { ticket },
-            Work::FileRead | Work::FilePut => {
-                let want = self.filer.as_ref().map_or(Want::Done, |filer| filer.want());
-                let (at, bytes): (Key<Certificate>, Option<&[u8]>) = match want {
-                    Want::ReadShape(at) => return cert_get(at),
-                    Want::PutShape(at) => (at, self.cert_shape_record.as_deref()),
-                    Want::PutValue(at) => (at, self.cert_value.as_deref()),
-                    _ => return cert_get(Key::from_id(ZERO)),
-                };
-                Effect::Put { ticket, tag: Certificate::TAG, key: at.id(), namespace: self.namespace, bytes: put_bytes(bytes, "a certificate record") }
-            }
-            Work::Key(unit) => {
-                Effect::Run { ticket, task: Task::Key { unit }, remote: false, universe: &[], made: &[], bytes: &[], plans: &[], bodies: &[] }
-            }
-            Work::Program(step) => self.program_effect(step, ticket),
-            Work::Rows(u) => {
-                let unit = &self.units[u as usize];
-                Effect::Answer { ticket, unit: u, asks: &unit.asked_ids, universe: &unit.own_universe, made: self.made_for(u) }
-            }
-            Work::Probe(u, s) => {
-                let unit = &self.units[u as usize];
-                let (universe, made): (&[TableRef], &[Fact]) = match s {
-                    SURFACE => (&unit.deps_universe, &self.demanded),
-                    _ => (&unit.own_universe, self.made_for(u)),
-                };
-                Effect::Answer { ticket, unit: u, asks: &unit.slots[s as usize].probe, universe, made }
-            }
-            Work::Run(u, s) => {
-                let unit = &self.units[u as usize];
-                let slot = &unit.slots[s as usize];
-                let (task, universe, now): (Task, &[TableRef], &[Fact]) = match s {
-                    SURFACE => (Task::Surface { unit: u, key: Key::from_id(slot.key) }, &unit.deps_universe, &self.demanded),
-                    _ => (Task::Body { unit: u, item: slot.item, key: Key::from_id(slot.key), steps: slot.steps }, &unit.own_universe, self.made_for(u)),
-                };
-                // A run reads the made facts its wave started with ([`Unit::wave`]); unheld (the
-                // plant), what is there now.
-                let made = match planted(Plant::RunBeforeLookups) {
-                    true => now,
-                    false => &unit.wave[..],
-                };
-                let queued = self.runs.len() as u32 + self.running;
-                Effect::Run { ticket, task, remote: X::REMOTE && !stays_local(&task, queued), universe, made, bytes: &[], plans: &[], bodies: &[] }
-            }
-            Work::PutRecord(u, s) => {
-                let unit = &self.units[u as usize];
-                let slot = &unit.slots[s as usize];
-                let bytes = put_bytes(slot.bytes.as_deref(), "a slot's record");
-                Effect::Put { ticket, tag: slot_tag(s), key: slot.address, namespace: unit.namespace, bytes }
-            }
-            Work::PutNode(u, s) => {
-                let unit = &self.units[u as usize];
-                let slot = &unit.slots[s as usize];
-                let key = slot.node.map_or(ZERO, |node| node.id());
-                Effect::Put { ticket, tag: Shape::TAG, key, namespace: unit.namespace, bytes: put_bytes(slot.node_bytes.as_deref(), "a slot's shape") }
-            }
-            Work::PutChunk(u, f) => {
-                let unit = &self.units[u as usize];
-                let (key, bytes) = &unit.chunk_out[f as usize];
-                Effect::Put { ticket, tag: UnitChunk::TAG, key: key.id(), namespace: unit.namespace, bytes: put_bytes(bytes.as_deref(), "a unit chunk") }
-            }
-            Work::PutManifest(u) => {
-                let unit = &self.units[u as usize];
-                let key = unit.manifest.map_or(ZERO, |key| key.id());
-                Effect::Put { ticket, tag: UnitManifest::TAG, key, namespace: unit.namespace, bytes: put_bytes(unit.manifest_out.as_deref(), "a unit manifest") }
-            }
-            Work::PutMark(u) => {
-                let unit = &self.units[u as usize];
-                Effect::Put { ticket, tag: Mark::TAG, key: unit.mark.id(), namespace: unit.namespace, bytes: put_bytes(unit.mark_out.as_deref(), "a unit's mark") }
-            }
-            // Every get was answered above.
-            _ => cert_get(Key::from_id(ZERO)),
         }
     }
 
@@ -1797,11 +1864,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             }
             (Work::PutRecord(u, s) | Work::PutNode(u, s), Input::Put { put, .. }) => self.slot_put(u, s, work, put),
             (Work::PutChunk(u, _) | Work::PutManifest(u) | Work::PutMark(u), Input::Put { put, .. }) => self.unit_put(u, work, put),
-            _ => self.fail(Failure::Misused("an answer of another form than its effect")),
+            (
+                Work::CertShape | Work::CertAnswers | Work::CertValue | Work::Reads | Work::FileRead | Work::FilePut
+                | Work::Key(_) | Work::Rows(_) | Work::Probe(..) | Work::Run(..) | Work::PutRecord(..)
+                | Work::PutNode(..) | Work::PutChunk(..) | Work::PutManifest(_) | Work::PutMark(_)
+                | Work::GetMark(_) | Work::GetLast(_) | Work::GetChunk(..) | Work::GetAddress(..)
+                | Work::GetNode(..) | Work::UnderMark(_) | Work::GetMakers(_),
+                Input::Got { .. } | Input::Answers { .. } | Input::Ran { .. } | Input::Put { .. }
+                | Input::Reads { .. } | Input::Linked { .. } | Input::Imaged { .. } | Input::Placed { .. },
+            ) => {
+                self.fail(Failure::Misused("an answer of another form than its effect"));
+            }
         }
-        if let Some(u) = work.unit()
-            && !self.done()
-        {
+        if let Some(u) = work.unit() {
             self.progress(u);
         }
     }
@@ -1815,7 +1890,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Work::GetNode(u, s) => self.got_node(u, s, record),
             Work::GetMakers(u) => self.got_makers(u, record),
             Work::Program(step) => self.program_got(step, record),
-            _ => {}
+            Work::CertShape | Work::CertAnswers | Work::CertValue | Work::Reads | Work::FileRead | Work::FilePut
+            | Work::Key(_) | Work::Rows(_) | Work::Probe(..) | Work::Run(..) | Work::PutRecord(..)
+            | Work::PutNode(..) | Work::PutChunk(..) | Work::PutManifest(_) | Work::PutMark(_)
+            | Work::UnderMark(_) => {}
         }
     }
 
@@ -1827,20 +1905,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Want::ReadShape(_) => self.ready.push_back(Work::CertShape),
             Want::ReadValue(_) => self.ready.push_back(Work::CertValue),
             Want::Answers => self.ready.push_back(Work::CertAnswers),
-            _ => match self.lookup.found() {
-                Some(Found::Hit(holds)) if M::AUDIT => {
+            Want::Done | Want::PutShape(_) | Want::PutValue(_) => match self.lookup.found() {
+                Some(Found::Hit(_)) if M::AUDIT => {
                     self.ran.checks.audits += 1;
                     self.audit_cert = self.lookup.hit_bytes().map(Aligned::copy_from);
-                    let _ = holds;
                     self.cert_shape = None;
                     self.start();
                 }
                 Some(Found::Hit(holds)) => {
-                    self.certified = Some(holds.certified());
                     let checks = self.ran.checks;
                     if let Err(why) = self.certified_kept() {
                         return self.fail(why);
                     }
+                    self.certified = Some(holds.certified());
                     // The plant: a certified answer places nothing, so a path a killed request
                     // left unplaced, or one deleted or overwritten, stays so.
                     match planted(Plant::CertifiedNotPlaced) {
@@ -1848,7 +1925,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                         false => self.answer(Outcome::Certified { checks }),
                     }
                 }
-                _ => {
+                Some(Found::Miss) | None => {
                     self.cert_shape = None;
                     self.start();
                 }
@@ -1858,10 +1935,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     fn start(&mut self) {
         self.phase = Phase::Building;
-        for unit in 0..self.units.len() {
-            if self.units[unit].waiting == 0 {
-                self.units[unit].state = UnitState::Keying;
-                self.runs.push_back(Work::Key(unit as u32));
+        for (unit, id) in self.units.iter_mut().zip(0u32..) {
+            if unit.waiting == 0 {
+                unit.state = UnitState::Keying;
+                self.runs.push_back(Work::Key(id));
             }
         }
         if self.units.is_empty() {
@@ -1876,11 +1953,20 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Ok(settled) => settled,
             Err(raced) => return self.fail(Failure::Raced { at: raced.at }),
         };
-        let mut payload = Vec::with_capacity_in(self.manifests.len() * 32, self.alloc);
+        let Some(capacity) = self.manifests.len().checked_add(crate::index(self.progs.len())).and_then(|n| n.checked_mul(32)) else {
+            return self.fail(Failure::Misused("certificate payload length overflow"));
+        };
+        let mut payload = Vec::new_in(self.alloc);
+        if payload.try_reserve_exact(capacity).is_err() {
+            return self.fail(Failure::Misused("certificate payload does not fit in memory"));
+        }
         self.manifests.iter().for_each(|key| payload.extend_from_slice(&key.id().0));
         // Then each program's kept manifest, in plan order: the next request's `last`.
         for p in 0..self.progs.len() {
-            payload.extend_from_slice(&self.progs.kept_key(p).map_or(ZERO, |key| key.id()).0);
+            let Some(key) = self.progs.kept_key(p) else {
+                return self.fail(Failure::Misused("a certificate would name an unfinished program"));
+            };
+            payload.extend_from_slice(&key.id().0);
         }
         let value = outside::write_value(&settled.address, &[], &payload, self.alloc);
         if let Some(found) = self.audit_cert.take() {
@@ -1910,7 +1996,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 let ran = self.ran;
                 self.answer(Outcome::Built { ran, filed: Filed::Full });
             }
-            why => self.fail(Failure::Outside(why)),
+            why @ (OutsideError::Record { .. } | OutsideError::TwoValues { .. } | OutsideError::Misused(_)) => {
+                self.fail(Failure::Outside(why));
+            }
         }
     }
 
@@ -1924,7 +2012,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 self.ready.push_back(Work::FilePut);
             }
             Want::PutValue(_) => self.ready.push_back(Work::FilePut),
-            _ => {
+            Want::Done | Want::Answers | Want::ReadValue(_) => {
                 let ran = self.ran;
                 self.answer(Outcome::Built { ran, filed: Filed::Certificate });
             }
@@ -1951,10 +2039,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// A program's path is placed: the answer is given after the last.
     pub(super) fn placed(&mut self) {
         self.places_out = self.places_out.saturating_sub(1);
-        if self.places_out == 0
-            && let Some(outcome) = self.placing.take()
-        {
-            self.finish(outcome);
+        if self.places_out == 0 {
+            if let Some(outcome) = self.placing.take() {
+                self.finish(outcome);
+            }
         }
     }
 
@@ -1962,23 +2050,27 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// units' manifest roots, 32 bytes each in plan order): what a certified answer places.
     fn certified_kept(&mut self) -> Result<(), Failure> {
         let units = self.units.len();
-        let count = self.progs.len() as usize;
+        let count = crate::index(self.progs.len());
         let key = self.certificate.id();
         let bad = |what| Failure::Record { tag: Certificate::TAG, key, why: malformed(0, what) };
         let bytes = self.lookup.hit_bytes().ok_or(bad("a certificate found with no value held"))?;
-        let root = blaze_format::open::<Traced>(bytes).map_err(|_| bad("a certificate's value that does not open"))?;
-        let payload = root.payload.follow(bytes).map_err(|_| bad("a certificate's value whose payload is out of its bounds"))?;
-        if payload.len() != 32 * (units + count) {
+        let format = |error| Failure::Record { tag: Certificate::TAG, key, why: RecordError::Format(error) };
+        let root = blaze_format::open::<Traced>(bytes).map_err(format)?;
+        let payload = root.payload.follow(bytes).map_err(format)?;
+        if units.checked_add(count).and_then(|n| n.checked_mul(32)) != Some(payload.len()) {
             return Err(bad("a certificate naming another number of manifests than the plan has units and programs"));
         }
         let mut keys = Vec::with_capacity_in(count, self.alloc);
-        for chunk in payload[32 * units..].chunks_exact(32) {
+        for chunk in payload.chunks_exact(32).skip(units) {
             let mut id = [0u8; 32];
             id.copy_from_slice(chunk);
-            keys.push((id != ZERO.0).then_some(Key::from_id(ContentId(id))));
+            if id == ZERO.0 {
+                return Err(bad("a certificate missing a program manifest"));
+            }
+            keys.push(Some(Key::from_id(ContentId(id))));
         }
-        for (p, key) in keys.into_iter().enumerate() {
-            self.progs.certified(p as u32, key);
+        for (key, p) in keys.into_iter().zip(0u32..) {
+            self.progs.certified(p, key);
         }
         Ok(())
     }
@@ -1997,10 +2089,17 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let alloc = self.alloc;
         // Its files as span tables read them, from every file (a span table of an owner of a
         // unit not asked reads its files too): taken before a unit not asked drops its files.
+        if items.len() >= crate::index(u32::MAX) || files.len() > crate::index(u32::MAX) {
+            return self.fail(Failure::Misused("too many items or files for the unit's indices"));
+        }
         if names.len() != files.len() {
             return self.fail(Failure::Misused("a key task whose printed names are not one per file"));
         }
-        let owner = self.units[u as usize].owner;
+        // Build accepts only dependencies preceding this unit in plan order.
+        let Some((prior, [unit, ..])) = self.units.split_at_mut_checked(crate::index(u)) else {
+            return self.fail(Failure::Misused("key task for an unknown unit"));
+        };
+        let owner = unit.owner;
         let mut span_files = Vec::with_capacity_in(files.len(), alloc);
         for (file, name) in files.iter().zip(names) {
             if *name != ZERO {
@@ -2012,20 +2111,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         // printed alike, which the front's key task refuses by name before it gets here.
         span_files.sort_unstable();
         span_files.dedup();
-        if span_files.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        if record::adjacent(&span_files).any(|(a, b)| a.id == b.id) {
             return self.fail(Failure::Misused("a key task that gave two files one printed name"));
         }
-        self.units[u as usize].span_files = span_files;
+        unit.span_files = span_files;
         // A unit whose bodies are not asked holds no body slot and files no entry: its items are
         // kept by text id for demand only, and its manifest is filed under a key that says so.
-        let bodies = self.units[u as usize].bodies;
+        let bodies = unit.bodies;
         let manifest = manifest_of(manifest, bodies);
         if bodies == Bodies::NotAsked {
-            let unit = &mut self.units[u as usize];
             unit.text_items.clear();
             unit.text_items.extend_from_slice(items);
             unit.text_items.sort_unstable_by_key(|(item, _)| *item);
-            if unit.text_items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            if record::adjacent(&unit.text_items).any(|(a, b)| a.0 == b.0) {
                 return self.fail(Failure::Misused("a key task that gave two items of one text id"));
             }
         }
@@ -2037,47 +2135,57 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         // The files' ranges cover the items in order, each once.
         let mut next = 0u32;
         for file in files {
-            if file.at != next || file.at.checked_add(file.len).is_none_or(|end| end as usize > items.len()) {
+            if file.at != next || file.at.checked_add(file.len).map_or(true, |end| crate::index(end) > items.len()) {
                 return self.fail(Failure::Misused("a key task whose files do not cover its items in order"));
             }
             next = file.at + file.len;
+            let Some(group) = items.get(crate::index(file.at)..crate::index(next)) else {
+                return self.fail(Failure::Misused("a key task with an invalid item range"));
+            };
+            if record::adjacent(group).any(|(a, b)| a.0 >= b.0) {
+                return self.fail(Failure::Misused("a key task whose file items are not in stable-id order"));
+            }
         }
-        if next as usize != items.len() {
+        if crate::index(next) != items.len() {
             return self.fail(Failure::Misused("a key task whose files do not cover its items in order"));
         }
+        let mut closure = Vec::new_in(alloc);
         let view = {
-            let deps = &self.units[u as usize].deps;
-            let mut uds = Vec::with_capacity_in(deps.len(), alloc);
-            for &dep in deps.iter() {
-                match self.units[dep as usize].universe {
+            let mut uds = Vec::with_capacity_in(unit.deps.len() + 1, alloc);
+            uds.push(owner_key(owner));
+            for &dep in &unit.deps {
+                let Some(dependency) = prior.get(crate::index(dep)) else {
+                    return self.fail(Failure::Misused("unknown unit dependency"));
+                };
+                match dependency.universe {
                     Some(ud) => uds.push(ud),
                     None => return self.fail(Failure::Misused("a unit keyed before a dependency settled")),
                 }
+                closure.extend_from_slice(&dependency.closure);
             }
             record::view(&uds)
         };
-        let mut closure = Vec::new_in(alloc);
-        for &dep in self.units[u as usize].deps.iter() {
-            closure.extend_from_slice(&self.units[dep as usize].closure);
-        }
         closure.sort_by_key(|table: &TableRef| table.unit);
         closure.dedup_by_key(|table| table.unit);
         closure.sort_by_key(|table| table.owner);
-        let unit = &mut self.units[u as usize];
         unit.text = manifest;
         unit.surface_key = surface;
         unit.files = copy_in(files, alloc);
         unit.slots.clear();
         unit.slots.push(new_slot(SURFACE_ITEM, surface.id(), u32::MAX, alloc));
-        for (f, file) in files.iter().enumerate() {
-            for &(item, key) in &items[file.at as usize..(file.at + file.len) as usize] {
-                unit.slots.push(new_slot(item, key.id(), f as u32, alloc));
+        // The checked counts above fit the slot and file ordinals.
+        for (file, f) in files.iter().zip(0u32..) {
+            let Some(group) = items.get(crate::index(file.at)..crate::index(file.at + file.len)) else {
+                return self.fail(Failure::Misused("a key task with an invalid file range"));
+            };
+            for &(item, key) in group {
+                unit.slots.push(new_slot(item, key.id(), f, alloc));
             }
         }
         unit.index.clear();
-        unit.index.extend(items.iter().enumerate().map(|(at, (item, _))| (*item, at as u32 + 1)));
+        unit.index.extend(items.iter().zip(1u32..).map(|((item, _), at)| (*item, at)));
         unit.index.sort_unstable_by_key(|(item, _)| *item);
-        if unit.index.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        if record::adjacent(&unit.index).any(|(a, b)| a.0 == b.0) {
             return self.fail(Failure::Misused("a key task that gave one item twice"));
         }
         let mut own = copy_in(&closure, alloc);
@@ -2094,20 +2202,20 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Some(bytes) = record else {
             return self.miss(u);
         };
-        let key = self.units[u as usize].mark;
+        let key = self.units[crate::index(u)].mark;
         let hit = match proof::hit::<Mark>(self.snap, key, bytes) {
             Ok(hit) => hit,
             Err(why) => return self.fail(Failure::Record { tag: Mark::TAG, key: key.id(), why }),
         };
         let (holds, root) = (hit.holds(), *hit.root());
-        memo_keep(&mut *self.memo, u, holds.into(), bytes);
+        self.memo.keep(u, &hit);
         if M::AUDIT {
             self.ran.checks.audits += 1;
-            self.units[u as usize].audit_mark = Some(Aligned::copy_from(bytes));
+            self.units[crate::index(u)].audit_mark = Some(Aligned::copy_from(bytes));
             return self.miss(u);
         }
         self.ran.marked += 1;
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         unit.marked = true;
         unit.mark_holds = Some(holds);
         unit.manifest = Some(Key::from_id(root.manifest));
@@ -2122,19 +2230,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// No mark: from the last manifest, or (none, or under audit, which redoes every unit from
     /// scratch so its manifest and mark are compared whole) every item by its key alone.
     fn miss(&mut self, u: u32) {
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         match unit.plan_last {
             Some(_) if !M::AUDIT => {
                 unit.state = UnitState::Last;
                 self.ready.push_back(Work::GetLast(u));
             }
-            _ => self.cold(u),
+            Some(_) | None => self.cold(u),
         }
     }
 
     /// No last manifest: every item is examined, by its key's shape trie alone.
     fn cold(&mut self, u: u32) {
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         unit.last = None;
         unit.state = UnitState::Surface;
         self.examine(u, SURFACE);
@@ -2144,18 +2252,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Some(bytes) = record else {
             return self.cold(u);
         };
-        let Some(address) = self.units[u as usize].plan_last else {
+        let Some(address) = self.units[crate::index(u)].plan_last else {
             return self.fail(Failure::Misused("a last manifest read for a unit with none"));
         };
-        let last = match read_last(address, bytes, self.alloc) {
+        let hit = match proof::hit(self.snap, address, bytes) {
+            Ok(hit) => hit,
+            Err(why) => return self.fail(Failure::Record { tag: UnitManifest::TAG, key: address.id(), why }),
+        };
+        let last = match read_last(&hit, self.alloc) {
             Ok(last) => last,
             Err(why) => return self.fail(Failure::Record { tag: UnitManifest::TAG, key: address.id(), why }),
         };
-        if let Ok(hit) = proof::hit::<UnitManifest>(self.snap, address, bytes) {
-            memo_keep(&mut *self.memo, u, hit.holds().into(), bytes);
-        }
         let alloc = self.alloc;
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         let rows = last.dictionary.len();
         unit.now = Vec::with_capacity_in(rows, alloc);
         unit.now.extend(last.dictionary.iter().map(|row| row.digest));
@@ -2167,26 +2276,28 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         }
         unit.asked_rows.clear();
         unit.asked_ids.clear();
-        for (row, fact) in last.dictionary.iter().enumerate() {
-            let other = match record::route(&fact.id) {
+        // read_last checked that the dictionary length fits in u32.
+        for (row, fact) in (0..u32::MAX).zip(last.dictionary.iter()) {
+            let other = match table_route(&fact.id) {
                 Ok(Route::Outside) => true,
                 Ok(Route::Surface(owner) | Route::Made(owner)) => owner != unit.owner,
                 Ok(Route::Asker) => false,
                 Err(_) => {
-                    let why = RecordError::Malformed { at: row as u32, what: "dictionary" };
+                    let why = RecordError::Malformed { at: row, what: "dictionary" };
                     return self.fail(Failure::Record { tag: UnitManifest::TAG, key: address.id(), why });
                 }
             };
             if other {
-                unit.asked_rows.push(row as u32);
+                unit.asked_rows.push(row);
                 unit.asked_ids.push(fact.id);
             }
         }
+        self.memo.keep(u, &hit);
         unit.last = Some(last);
         // The made table starts as the last manifest's, before any item asks of it: a fact a
         // kept body makes is answered by its row, not as absent.
         self.refresh_made(u);
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         match unit.asked_ids.is_empty() {
             true => self.after_deps(u),
             false => {
@@ -2198,16 +2309,22 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     fn rows_answered(&mut self, u: u32, now: &[ContentId]) {
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         if now.len() != unit.asked_rows.len() {
             return self.fail(Failure::Misused("rows answered with another number of facts than asked"));
         }
         self.ran.checks.read_lists += 1;
-        self.ran.checks.facts_compared += now.len() as u32;
-        for (at, &row) in unit.asked_rows.iter().enumerate() {
-            if unit.now[row as usize] != now[at] {
-                unit.now[row as usize] = now[at];
-                unit.changed[row as usize] = true;
+        if let Err(why) = add_count(&mut self.ran.checks.facts_compared, now.len()) {
+            return self.fail(why);
+        }
+        for (&row, &answer) in unit.asked_rows.iter().zip(now) {
+            let row = crate::index(row);
+            let (Some(value), Some(changed)) = (unit.now.get_mut(row), unit.changed.get_mut(row)) else {
+                return self.fail(Failure::Misused("an answer outside the last dictionary"));
+            };
+            if *value != answer {
+                *value = answer;
+                *changed = true;
             }
         }
         match unit.row_ask {
@@ -2219,14 +2336,20 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// The dependency rows answered: the surface stands, or is examined.
     fn after_deps(&mut self, u: u32) {
         let alloc = self.alloc;
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         let Some(last) = unit.last.as_ref() else {
             return self.fail(Failure::Misused("a dictionary answered with no last manifest"));
         };
-        let moved = unit.surface_key.id() != last.surface_key
-            || last.surface_shape.iter().any(|&row| unit.changed[row as usize]);
+        let mut moved = unit.surface_key.id() != last.surface_key;
         let mut shape = Vec::with_capacity_in(last.surface_shape.len(), alloc);
-        shape.extend(last.surface_shape.iter().map(|&row| last.dictionary[row as usize].id));
+        for &row in &last.surface_shape {
+            let row = crate::index(row);
+            let (Some(fact), Some(&changed)) = (last.dictionary.get(row), unit.changed.get(row)) else {
+                return self.fail(Failure::Misused("a surface row outside the last dictionary"));
+            };
+            moved |= changed;
+            shape.push(fact.id);
+        }
         shape.sort_unstable();
         let (address, result) = (last.surface, last.surface_result);
         unit.state = UnitState::Surface;
@@ -2234,7 +2357,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             false => {
                 unit.surface_kept = true;
                 unit.surface_result = result;
-                let slot = &mut unit.slots[SURFACE as usize];
+                let slot = &mut unit.slots[crate::index(SURFACE)];
                 slot.state = SlotState::Settled;
                 slot.address = address;
                 slot.result = result;
@@ -2242,7 +2365,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 self.after_surface(u);
             }
             true => {
-                unit.slots[SURFACE as usize].old = Some(OldEntry { address, shape });
+                unit.slots[crate::index(SURFACE)].old = Some(OldEntry { address, shape });
                 self.examine(u, SURFACE);
             }
         }
@@ -2250,9 +2373,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     /// The surface settled: the unit's own rows are answered if its result moved.
     fn after_surface(&mut self, u: u32) {
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         let (address, result) = {
-            let slot = &unit.slots[SURFACE as usize];
+            let slot = &unit.slots[crate::index(SURFACE)];
             (slot.address, slot.result)
         };
         unit.surface_result = result;
@@ -2261,7 +2384,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             // Cold: every body is examined.
             unit.state = UnitState::Items;
             let mut all = Vec::with_capacity_in(unit.slots.len(), self.alloc);
-            all.extend(1..unit.slots.len() as u32);
+            let Ok(end) = u32::try_from(unit.slots.len()) else {
+                return self.fail(Failure::Misused("too many slots for a cold unit"));
+            };
+            all.extend(1..end);
             return self.examine_all(u, &all);
         };
         if unit.surface_kept || result == last.surface_result {
@@ -2269,14 +2395,15 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         }
         unit.asked_rows.clear();
         unit.asked_ids.clear();
-        for (row, fact) in last.dictionary.iter().enumerate() {
+        // read_last checked that the dictionary length fits in u32.
+        for (row, fact) in (0..u32::MAX).zip(last.dictionary.iter()) {
             let own = match record::route(&fact.id) {
                 Ok(Route::Asker) => true,
                 Ok(Route::Surface(owner)) => owner == unit.owner,
-                _ => false,
+                Ok(Route::Made(_) | Route::Outside) | Err(_) => false,
             };
             if own {
-                unit.asked_rows.push(row as u32);
+                unit.asked_rows.push(row);
                 unit.asked_ids.push(fact.id);
             }
         }
@@ -2293,7 +2420,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// Every row but the made ones answered: which chunks are read, and which facts walked.
     fn after_own(&mut self, u: u32) {
         let alloc = self.alloc;
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         unit.state = UnitState::Chunks;
         let Some(last) = unit.last.as_ref() else {
             return self.fail(Failure::Misused("rows answered with no last manifest"));
@@ -2302,36 +2429,46 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         used.resize(last.files.len(), false);
         unit.old_of = Vec::with_capacity_in(unit.files.len(), alloc);
         for file in unit.files.iter() {
-            let old = last.files.iter().enumerate().position(|(o, chunk)| !used[o] && chunk.file == file.image.id());
-            if let Some(o) = old {
-                used[o] = true;
-            }
-            unit.old_of.push(old.map(|o| o as u32));
+            let old = (0..u32::MAX).zip(last.files.iter().zip(&mut used))
+                .find(|(_, (chunk, taken))| !**taken && chunk.file == file.image.id());
+            unit.old_of.push(old.map(|(o, (_, taken))| {
+                *taken = true;
+                o
+            }));
         }
         if unit.files.len() == last.files.len() {
-            for f in 0..unit.files.len() {
-                if unit.old_of[f].is_none() && !used[f] {
-                    used[f] = true;
-                    unit.old_of[f] = Some(f as u32);
+            for (f, (old, taken)) in (0..u32::MAX).zip(unit.old_of.iter_mut().zip(used)) {
+                if old.is_none() && !taken {
+                    *old = Some(f);
                 }
             }
         }
         // A file whose image or item keys moved: its old chunk tells which items did.
-        for f in 0..unit.files.len() {
-            let Some(o) = unit.old_of[f] else { continue };
-            let file = unit.files[f];
-            let items = &unit.slots[1 + file.at as usize..1 + (file.at + file.len) as usize];
-            if last.files[o as usize].file != file.image.id() || last.files[o as usize].keys != slot_keys(items) {
+        for (file, &old) in unit.files.iter().zip(&unit.old_of) {
+            let Some(o) = old else { continue };
+            let Some(previous) = last.files.get(crate::index(o)) else {
+                return self.fail(Failure::Misused("a file outside the last manifest"));
+            };
+            let Some(items) = file_slots(file).and_then(|range| unit.slots.get(range)) else {
+                return self.fail(Failure::Misused("file items outside their unit"));
+            };
+            if last.surface_result != unit.surface_result
+                || previous.file != file.image.id()
+                || previous.keys != slot_keys(items)
+            {
                 want(&mut unit.chunks, o);
             }
         }
-        for row in 0..last.dictionary.len() {
-            if !unit.changed[row] {
+        for (row, (fact, &changed)) in last.dictionary.iter().zip(&unit.changed).enumerate() {
+            if !changed {
                 continue;
             }
-            unit.walks.push(last.dictionary[row].id);
-            for &chunk in last.readers(row) {
-                if (chunk as usize) < last.files.len() {
+            unit.walks.push(fact.id);
+            let Some(readers) = last.readers(row) else {
+                return self.fail(Failure::Misused("a missing manifest posting list"));
+            };
+            for &chunk in readers {
+                if crate::index(chunk) < last.files.len() {
                     want(&mut unit.chunks, chunk);
                 }
             }
@@ -2340,34 +2477,40 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     fn request_chunks(&mut self, u: u32) {
-        let unit = &mut self.units[u as usize];
-        for (o, chunk) in unit.chunks.iter_mut().enumerate() {
+        let unit = &mut self.units[crate::index(u)];
+        for (o, chunk) in (0..u32::MAX).zip(unit.chunks.iter_mut()) {
             if let ChunkState::Wanted = chunk {
                 *chunk = ChunkState::Asked;
-                self.ready.push_back(Work::GetChunk(u, o as u32));
+                self.ready.push_back(Work::GetChunk(u, o));
             }
         }
     }
 
     fn got_chunk(&mut self, u: u32, o: u32, record: Option<&[u8]>) {
         let alloc = self.alloc;
-        let Some(address) = self.units[u as usize].last.as_ref().and_then(|last| last.files.get(o as usize)).map(|file| file.chunk)
+        let Some(address) = self.units[crate::index(u)].last.as_ref().and_then(|last| last.files.get(crate::index(o))).map(|file| file.chunk)
         else {
             return self.fail(Failure::Misused("a chunk read of a unit with no such old file"));
         };
         let state = match record {
             None => ChunkState::Gone,
-            Some(bytes) => match read_chunk(Key::from_id(address), bytes, alloc) {
-                Ok(chunk) => {
-                    if let Ok(hit) = proof::hit::<UnitChunk>(self.snap, Key::from_id(address), bytes) {
-                        memo_keep(&mut *self.memo, u, hit.holds().into(), bytes);
-                    }
-                    ChunkState::Held(chunk)
-                }
-                Err(why) => return self.fail(Failure::Record { tag: UnitChunk::TAG, key: address, why }),
+            Some(bytes) => {
+                let hit = match proof::hit::<UnitChunk>(self.snap, Key::from_id(address), bytes) {
+                    Ok(hit) => hit,
+                    Err(why) => return self.fail(Failure::Record { tag: UnitChunk::TAG, key: address, why }),
+                };
+                let chunk = match read_chunk(&hit, alloc) {
+                    Ok(chunk) => chunk,
+                    Err(why) => return self.fail(Failure::Record { tag: UnitChunk::TAG, key: address, why }),
+                };
+                self.memo.keep(u, &hit);
+                ChunkState::Held(chunk)
             },
         };
-        self.units[u as usize].chunks[o as usize] = state;
+        let Some(chunk) = self.units[crate::index(u)].chunks.get_mut(crate::index(o)) else {
+            return self.fail(Failure::Misused("a chunk read outside the last manifest"));
+        };
+        *chunk = state;
     }
 
     /// The first time every chunk asked is held: each file's items whose key moved, or whose
@@ -2376,30 +2519,43 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let alloc = self.alloc;
         let mut examine = Vec::new_in(alloc);
         {
-            let unit = &mut self.units[u as usize];
+            let unit = &mut self.units[crate::index(u)];
             unit.state = UnitState::Items;
-            for f in 0..unit.files.len() {
-                let file = unit.files[f];
-                let range = 1 + file.at as usize..1 + (file.at + file.len) as usize;
-                let chunk = match unit.old_of[f] {
+            for (file, &old) in unit.files.iter().zip(&unit.old_of) {
+                let Some(range) = file_slots(file) else {
+                    return self.fail(Failure::Misused("file items outside their unit"));
+                };
+                let chunk = match old {
                     None => None,
-                    Some(o) => match &unit.chunks[o as usize] {
-                        ChunkState::Held(chunk) => Some(chunk),
-                        ChunkState::Gone => None,
+                    Some(o) => match unit.chunks.get(crate::index(o)) {
+                        Some(ChunkState::Held(chunk)) => Some(chunk),
+                        Some(ChunkState::Gone) => None,
                         // Unread: the file's image and keys are equal; nothing in it moved.
-                        _ => continue,
+                        Some(ChunkState::Unread | ChunkState::Asked | ChunkState::Wanted) => continue,
+                        None => return self.fail(Failure::Misused("a chunk outside the last manifest")),
                     },
                 };
-                for s in range {
-                    let slot = &mut unit.slots[s];
+                for at in range {
+                    let (Some(slot), Ok(s)) = (unit.slots.get_mut(at), u32::try_from(at)) else {
+                        return self.fail(Failure::Misused("file items outside their unit"));
+                    };
                     match chunk.and_then(|chunk| chunk.entry(&slot.item).map(|at| (chunk, at))) {
                         Some((chunk, at)) => {
-                            if chunk.entries[at].key != slot.key {
-                                slot.old = Some(OldEntry { address: chunk.entries[at].address, shape: chunk.shape_of(at, alloc) });
-                                examine.push(s as u32);
+                            let Some(entry) = chunk.entries.get(at) else {
+                                return self.fail(Failure::Misused("a missing item in a held chunk"));
+                            };
+                            let was_named = entry.address != record::SILENT;
+                            let flipped = matches!(unit.maker_rows, MakerRows::Read(_))
+                                && was_named != unit.named.binary_search(&slot.item).is_ok();
+                            if flipped || entry.key != slot.key {
+                                let Some(shape) = chunk.shape_of(at, alloc) else {
+                                    return self.fail(Failure::Misused("a shape outside its chunk"));
+                                };
+                                slot.old = Some(OldEntry { address: entry.address, shape });
+                                examine.push(s);
                             }
                         }
-                        None => examine.push(s as u32),
+                        None => examine.push(s),
                     }
                 }
             }
@@ -2413,20 +2569,35 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let alloc = self.alloc;
         let mut examine = Vec::new_in(alloc);
         {
-            let unit = &mut self.units[u as usize];
+            let unit = &mut self.units[crate::index(u)];
             let Some(last) = unit.last.as_ref() else { return };
             let walks = core::mem::replace(&mut unit.walks, Vec::new_in(alloc));
             for id in walks.iter() {
                 let Some(row) = last.row(id) else { continue };
-                for &c in last.readers(row) {
-                    let Some(ChunkState::Held(chunk)) = unit.chunks.get(c as usize) else { continue };
-                    for &e in chunk.readers_of(id) {
-                        let entry = &chunk.entries[e as usize];
+                let Some(readers) = last.readers(row) else {
+                    return self.fail(Failure::Misused("a missing manifest posting list"));
+                };
+                for &c in readers {
+                    let Some(ChunkState::Held(chunk)) = unit.chunks.get(crate::index(c)) else { continue };
+                    let Some(entries) = chunk.readers_of(id) else {
+                        return self.fail(Failure::Misused("a missing chunk posting list"));
+                    };
+                    for &e in entries {
+                        let Some(entry) = chunk.entries.get(crate::index(e)) else {
+                            return self.fail(Failure::Misused("a posting outside its chunk"));
+                        };
                         let Ok(at) = unit.index.binary_search_by(|(item, _)| item.0.cmp(&entry.item)) else { continue };
-                        let s = unit.index[at].1;
-                        let slot = &mut unit.slots[s as usize];
+                        let Some(&(_, s)) = unit.index.get(at) else {
+                            return self.fail(Failure::Misused("a missing item in the unit index"));
+                        };
+                        let Some(slot) = unit.slots.get_mut(crate::index(s)) else {
+                            return self.fail(Failure::Misused("a reader outside its unit"));
+                        };
                         if slot.state == SlotState::Kept && !slot.examined {
-                            slot.old = Some(OldEntry { address: entry.address, shape: chunk.shape_of(e as usize, alloc) });
+                            let Some(shape) = chunk.shape_of(crate::index(e), alloc) else {
+                                return self.fail(Failure::Misused("a shape outside its chunk"));
+                            };
+                            slot.old = Some(OldEntry { address: entry.address, shape });
                             examine.push(s);
                         }
                     }
@@ -2446,7 +2617,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// examined (and waits for it) whichever comes first in the list.
     fn examine_all(&mut self, u: u32, list: &[u32]) {
         for &s in list {
-            let slot = &mut self.units[u as usize].slots[s as usize];
+            let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
             if slot.examined && slot.state != SlotState::Settled && slot.state != SlotState::Kept {
                 continue;
             }
@@ -2471,8 +2642,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// is released lowest first ([`Driver::progress`]); the readers that saw another digest are
     /// redone at quiesce.
     fn waits_on_maker(&self, u: u32, s: u32, parked: bool) -> bool {
-        let unit = &self.units[u as usize];
-        let slot = &unit.slots[s as usize];
+        let unit = &self.units[crate::index(u)];
+        let slot = &unit.slots[crate::index(s)];
         // A demanded maker of a unit not asked waits on other makers of its unit through the
         // demand gate ([`Driver::gate`]), not here.
         if s == SURFACE || slot.released || unit.bodies == Bodies::NotAsked || planted(Plant::MakerAfterReader) {
@@ -2483,7 +2654,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             (false, Some(old)) => &old.shape,
             (false, None) => return false,
         };
-        let unsettled = |m: u32| m != s && unit.slots[m as usize].examined && unit.slots[m as usize].state != SlotState::Settled;
+        let unsettled = |m: usize, slot: &Slot<'_, A>| {
+            m != crate::index(s) && slot.examined && slot.state != SlotState::Settled
+        };
         shape.iter().any(|id| {
             if record::route(id) != Ok(Route::Made(unit.owner)) {
                 return false;
@@ -2492,32 +2665,43 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 Ok(at) => {
                     let maker = unit.makers[at];
                     let Ok(found) = unit.index.binary_search_by(|(item, _)| item.0.cmp(&maker)) else { return false };
-                    unsettled(unit.index[found].1)
+                    let m = crate::index(unit.index[found].1);
+                    unit.slots.get(m).is_some_and(|slot| unsettled(m, slot))
                 }
-                Err(_) => (1..unit.slots.len() as u32).any(&unsettled),
+                Err(_) => unit.slots.iter().enumerate().skip(1).any(|(m, slot)| unsettled(m, slot)),
             }
         })
     }
 
     fn try_start(&mut self, u: u32, s: u32) {
-        if s != SURFACE && self.units[u as usize].state < UnitState::Items {
+        if s != SURFACE && self.units[crate::index(u)].state < UnitState::Items {
             return;
         }
-        if self.units[u as usize].slots[s as usize].state != SlotState::Waiting {
+        if self.units[crate::index(u)].slots[crate::index(s)].state != SlotState::Waiting {
             return;
         }
-        if self.units[u as usize].slots[s as usize].parked {
+        // A cached record only proves what a named body read. Its existence cannot
+        // establish whether the current surface still names that body.
+        let own = s != SURFACE && crate::index(s) <= self.units[crate::index(u)].index.len();
+        if own && self.units[crate::index(u)].bodies == Bodies::Asked && !planted(Plant::AsksUnnamedBodies) {
+            match self.named(u, s) {
+                Some(true) => {}
+                Some(false) => return self.settle_silent(u, s),
+                None => return,
+            }
+        }
+        if self.units[crate::index(u)].slots[crate::index(s)].parked {
             if self.waits_on_maker(u, s, true) {
                 return;
             }
-            self.units[u as usize].slots[s as usize].parked = false;
+            self.units[crate::index(u)].slots[crate::index(s)].parked = false;
             return self.ask_probe(u, s);
         }
         if self.waits_on_maker(u, s, false) {
             return;
         }
         let alloc = self.alloc;
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         match slot.old.as_ref() {
             Some(old) if planted(Plant::CacheHitNoReplay) => {
                 slot.asked = old.address;
@@ -2536,31 +2720,30 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     /// Whether unit `u`'s surface names slot `s`'s item (a maker row whose digest is its text
     /// id); `None` while the unit's maker rows are read, the slot waiting
-    /// ([`SlotState::Naming`]) and run again ([`Driver::run`]) when they come. Floor: one
+    /// ([`SlotState::Naming`]) and resumed ([`Driver::try_start`]) when they come. Floor: one
     /// binary search.
     fn named(&mut self, u: u32, s: u32) -> Option<bool> {
-        let unit = &mut self.units[u as usize];
+        let unit = self.units.get_mut(crate::index(u))?;
+        let slot = unit.slots.get_mut(crate::index(s))?;
         if matches!(unit.maker_rows, MakerRows::Unread) {
             unit.maker_rows = MakerRows::Asked;
             self.ready.push_back(Work::GetMakers(u));
         }
-        let unit = &mut self.units[u as usize];
         if !matches!(unit.maker_rows, MakerRows::Read(_)) {
-            unit.slots[s as usize].state = SlotState::Naming;
+            slot.state = SlotState::Naming;
             if !self.loading.contains(&(u, Waiter::Naming(u, s))) {
                 self.loading.push((u, Waiter::Naming(u, s)));
             }
             return None;
         }
-        let item = unit.slots[s as usize].item;
+        let item = slot.item;
         Some(unit.named.binary_search(&item).is_ok())
     }
 
     /// Slot `s` of unit `u` is silent ([`record::SILENT`]): settled with no task, no record, no
-    /// read and nothing made; its entry is filed with the silent address. Then, as a settle
-    /// does, the items waiting on a maker may start.
+    /// read and nothing made; its entry is filed with the silent address.
     fn settle_silent(&mut self, u: u32, s: u32) {
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         slot.state = SlotState::Settled;
         slot.settles += 1;
         slot.address = record::SILENT;
@@ -2570,19 +2753,15 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         slot.holds = None;
         slot.old = None;
         self.refresh_made(u);
-        for w in 1..self.units[u as usize].slots.len() as u32 {
-            if self.units[u as usize].slots[w as usize].state == SlotState::Waiting {
-                self.try_start(u, w);
-            }
-        }
     }
 
     fn walk_from_root(&mut self, u: u32, s: u32) {
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         slot.depth = 0;
-        slot.node = Some(match s {
-            SURFACE => record::shape_root::<Surface>(Key::from_id(slot.key)),
-            _ => record::shape_root::<Body>(Key::from_id(slot.key)),
+        slot.node = Some(if s == SURFACE {
+            record::shape_root::<Surface>(Key::from_id(slot.key))
+        } else {
+            record::shape_root::<Body>(Key::from_id(slot.key))
         });
         slot.state = SlotState::Walking;
         self.ready.push_back(Work::GetNode(u, s));
@@ -2592,7 +2771,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// every maker of a made fact of it settled: until then the slot is parked.
     fn probe(&mut self, u: u32, s: u32) {
         if self.waits_on_maker(u, s, true) {
-            let slot = &mut self.units[u as usize].slots[s as usize];
+            let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
             slot.parked = true;
             slot.state = SlotState::Waiting;
             return;
@@ -2603,12 +2782,12 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     fn ask_probe(&mut self, u: u32, s: u32) {
         // A fact of the shape a unit not asked makes is answered once its maker settled.
         if !self.unasked.is_empty() && !planted(Plant::DemandAnsweredAbsent) {
-            let reads = self.unasked_reads(u, s, self.units[u as usize].slots[s as usize].probe.iter().copied());
+            let reads = self.unasked_reads(u, s, self.units[crate::index(u)].slots[crate::index(s)].probe.iter().copied());
             if !reads.is_empty() {
                 match self.gate(Waiter::Probe(u, s), &reads) {
                     Err(why) => return self.fail(why),
                     Ok(false) => {
-                        self.units[u as usize].slots[s as usize].state = SlotState::Demanding;
+                        self.units[crate::index(u)].slots[crate::index(s)].state = SlotState::Demanding;
                         return;
                     }
                     Ok(true) => {}
@@ -2618,7 +2797,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if self.done() {
             return;
         }
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         match slot.probe.is_empty() {
             true => self.probed(u, s, &[]),
             false => {
@@ -2630,26 +2809,29 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     fn probed(&mut self, u: u32, s: u32, now: &[ContentId]) {
         let alloc = self.alloc;
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         if now.len() != slot.probe.len() {
             return self.fail(Failure::Misused("a shape answered with another number of facts than it asks"));
         }
         if !now.is_empty() {
             self.ran.checks.read_lists += 1;
-            self.ran.checks.facts_compared += now.len() as u32;
+            if let Err(why) = add_count(&mut self.ran.checks.facts_compared, now.len()) {
+                return self.fail(why);
+            }
         }
         let mut facts = Vec::with_capacity_in(now.len(), alloc);
         facts.extend(slot.probe.iter().zip(now).map(|(id, digest)| Fact { id: *id, digest: *digest }));
-        slot.asked = match s {
-            SURFACE => record::address::<Surface>(Key::from_id(slot.key), &facts).id(),
-            _ => record::address::<Body>(Key::from_id(slot.key), &facts).id(),
+        slot.asked = if s == SURFACE {
+            record::address::<Surface>(Key::from_id(slot.key), &facts).id()
+        } else {
+            record::address::<Body>(Key::from_id(slot.key), &facts).id()
         };
         slot.state = SlotState::Getting;
         self.ready.push_back(Work::GetAddress(u, s));
     }
 
     fn got_address(&mut self, u: u32, s: u32, record: Option<&[u8]>) {
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         let (key, asked) = (slot.key, slot.asked);
         let Some(bytes) = record else {
             return match slot.probing {
@@ -2661,33 +2843,41 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                         slot.node = None;
                         return self.run(u, s);
                     }
-                    slot.node = Some(match s {
-                        SURFACE => record::shape_next::<Surface>(Key::from_id(asked)),
-                        _ => record::shape_next::<Body>(Key::from_id(asked)),
+                    slot.node = Some(if s == SURFACE {
+                        record::shape_next::<Surface>(Key::from_id(asked))
+                    } else {
+                        record::shape_next::<Body>(Key::from_id(asked))
                     });
                     slot.state = SlotState::Walking;
                     self.ready.push_back(Work::GetNode(u, s));
                 }
             };
         };
-        let address = match read_slot(s, key, bytes) {
-            Ok((address, _)) => address,
+        let (address, root) = match read_slot(s, key, bytes) {
+            Ok(read) => read,
             Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: asked, why }),
         };
         if address != asked {
             let why = RecordError::Address { found: address, wanted: asked };
             return self.fail(Failure::Record { tag: slot_tag(s), key: asked, why });
         }
-        match holds_slot(self.snap, s, address, bytes) {
+        let facts = match root.facts.follow(bytes) {
+            Ok(facts) => facts,
+            Err(error) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why: RecordError::Format(error) }),
+        };
+        let unit = &self.units[crate::index(u)];
+        if let Err(why) = validate_rows(u, unit.owner, s, unit.slots[crate::index(s)].item, facts) {
+            return self.fail(why);
+        }
+        match keep_slot(self.memo, u, self.snap, s, address, bytes) {
             Ok(holds) => {
-                memo_keep(&mut *self.memo, u, holds, bytes);
-                self.units[u as usize].slots[s as usize].holds = Some(holds);
+                self.units[crate::index(u)].slots[crate::index(s)].holds = Some(holds);
             }
             Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why }),
         }
         if M::AUDIT {
             self.ran.checks.audits += 1;
-            self.units[u as usize].slots[s as usize].audit = Some(Aligned::copy_from(bytes));
+            self.units[crate::index(u)].slots[crate::index(s)].audit = Some(Aligned::copy_from(bytes));
             return self.run(u, s);
         }
         self.ran.found += 1;
@@ -2696,7 +2886,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     fn got_node(&mut self, u: u32, s: u32, record: Option<&[u8]>) {
         let alloc = self.alloc;
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         let Some(node) = slot.node else {
             return self.fail(Failure::Misused("a shape node read with no node asked"));
         };
@@ -2709,6 +2899,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         if let Err(why) = record::sorted_ids(ids) {
             return self.fail(Failure::Record { tag: Shape::TAG, key: node.id(), why });
+        }
+        if let Some(at) = ids.iter().position(|id| !slot_readable(s, id)) {
+            return self.fail(Failure::Record { tag: Shape::TAG, key: node.id(), why: malformed(at, "unit shape") });
         }
         if slot.depth > 0 {
             self.ran.walked += 1;
@@ -2724,25 +2917,12 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// ([`Driver::start_wave`]). A lookup still out may settle a maker of a fact this item
     /// reads, or demand one; a run answered before it would read a provisional row or
     /// `absent`, and whether it did would depend on the order the store answers in.
-    ///
-    /// An own item of an asked unit runs only if its surface names it; a silent one settles
-    /// with no task (a demanded maker, past the own items, is named by its maker row). The
-    /// question is asked here, where a run would start, and not before its lookups: a lookup
-    /// is never delayed by it, and a record found was made for a named item.
     fn run(&mut self, u: u32, s: u32) {
-        let own = s != SURFACE && s as usize <= self.units[u as usize].index.len();
-        if own && self.units[u as usize].bodies == Bodies::Asked && !planted(Plant::AsksUnnamedBodies) {
-            match self.named(u, s) {
-                Some(true) => {}
-                Some(false) => return self.settle_silent(u, s),
-                None => return,
-            }
-        }
         if planted(Plant::RunBeforeLookups) {
-            self.units[u as usize].slots[s as usize].state = SlotState::Running;
+            self.units[crate::index(u)].slots[crate::index(s)].state = SlotState::Running;
             return self.runs.push_back(Work::Run(u, s));
         }
-        self.units[u as usize].slots[s as usize].state = SlotState::Held;
+        self.units[crate::index(u)].slots[crate::index(s)].state = SlotState::Held;
         self.held.push((u, s));
     }
 
@@ -2798,7 +2978,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 self.freeze(u, s);
                 frozen = (u, s == SURFACE);
             }
-            let slot = &mut self.units[u as usize].slots[s as usize];
+            let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
             if slot.state == SlotState::Held {
                 slot.state = SlotState::Running;
                 self.runs.push_back(Work::Run(u, s));
@@ -2814,20 +2994,21 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// name rather than answer one of them from the other's table.
     fn freeze(&mut self, u: u32, s: u32) {
         self.sync_answer(Work::Run(u, s));
-        let mut wave = core::mem::replace(&mut self.units[u as usize].wave, Vec::new_in(self.alloc));
+        let mut wave = core::mem::replace(&mut self.units[crate::index(u)].wave, Vec::new_in(self.alloc));
         wave.clear();
-        let now: &[Fact] = match s {
-            SURFACE => &self.demanded,
-            _ => self.made_for(u),
+        let now: &[Fact] = if s == SURFACE {
+            &self.demanded
+        } else {
+            self.units[crate::index(u)].made_for(&self.demanded)
         };
         wave.extend_from_slice(now);
-        self.units[u as usize].wave = wave;
+        self.units[crate::index(u)].wave = wave;
     }
 
     fn ran_slot(&mut self, u: u32, s: u32, record: &[u8]) {
-        let snap = self.snap;
         let alloc = self.alloc;
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let owner = self.units[crate::index(u)].owner;
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         let (key, asked) = (slot.key, slot.asked);
         let (address, root) = match read_slot(s, key, record) {
             Ok(read) => read,
@@ -2845,16 +3026,18 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Ok(reads) => reads,
             Err(error) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why: RecordError::Format(error) }),
         };
-        let holds = match holds_slot(snap, s, address, record) {
-            Ok(holds) => holds,
-            Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why }),
+        let facts = match root.facts.follow(record) {
+            Ok(facts) => facts,
+            Err(error) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why: RecordError::Format(error) }),
         };
+        if let Err(why) = validate_rows(u, owner, s, slot.item, facts) {
+            return self.fail(why);
+        }
         // The shape is filed at the node the walk ended at, unless it is the shape of the node
         // whose address missed (its record was gone; it is filed again now). The node goes
         // first: a record in the store is reachable from its key's root (a kill between the
         // two leaves a node whose address misses, which a walk passes).
         let same = slot.probing == Probing::Node && slot.probe.len() == reads.len() && slot.probe.iter().zip(reads).all(|(id, read)| *id == read.id);
-        slot.holds = Some(holds);
         slot.asked = address;
         slot.address = address;
         slot.bytes = Some(Aligned::copy_from(record));
@@ -2871,7 +3054,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     fn slot_put(&mut self, u: u32, s: u32, work: Work, put: Result<Put, StoreFault>) {
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         match (work, put) {
             (_, Err(fault)) => return self.fail(Failure::Store(fault)),
             (Work::PutNode(..), Ok(put)) => {
@@ -2886,16 +3069,16 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 let address = slot.address;
                 return self.fail(Failure::TwoValues { tag: slot_tag(s), key: address });
             }
-            (_, Ok(_)) => {
-                if let (Some(holds), Some(bytes)) = (slot.holds, slot.bytes.as_deref()) {
-                    memo_keep(&mut *self.memo, u, holds, bytes);
-                }
-            }
+            (_, Ok(Put::Written | Put::Same)) => {}
         }
         let Some(bytes) = slot.bytes.take() else {
             return self.fail(Failure::Misused("a record put with no bytes held"));
         };
         let address = slot.address;
+        match keep_slot(self.memo, u, self.snap, s, address, &bytes) {
+            Ok(holds) => slot.holds = Some(holds),
+            Err(why) => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why }),
+        }
         self.settle(u, s, address, &bytes);
     }
 
@@ -2908,24 +3091,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         let (reads, facts, result) = match (root.reads.follow(bytes), root.facts.follow(bytes), record::result_digest(root, bytes)) {
             (Ok(reads), Ok(facts), Ok(result)) => (reads, facts, result),
-            _ => return self.fail(Failure::Record { tag: slot_tag(s), key: address, why: RecordError::Malformed { at: 0, what: "root" } }),
+            (Err(_), _, _) | (_, Err(_), _) | (_, _, Err(_)) => {
+                return self.fail(Failure::Record { tag: slot_tag(s), key: address, why: RecordError::Malformed { at: 0, what: "root" } });
+            }
         };
-        let unit = &self.units[u as usize];
-        let owner = unit.owner;
-        // What a record may make: a body only facts of a made kind its own unit owns (the ids
-        // its readers ask of this unit's made table), a surface only rows that are no made
-        // fact. Anything else is a fact no table would ever answer from this record: refused by
-        // name, never dropped (a dropped row is a reader answered `absent` against what was
-        // made). Floor: one route per fact, which the filter below did anyway.
-        let may_make = |fact: &Fact| match (s, record::route(&fact.id)) {
-            (SURFACE, Ok(Route::Made(_))) | (SURFACE, Err(_)) => false,
-            (SURFACE, Ok(_)) => true,
-            (_, route) => route == Ok(Route::Made(owner)),
-        };
-        if let Some(fact) = facts.iter().find(|fact| !may_make(fact)) {
-            let (item, id) = (unit.slots[s as usize].item, fact.id);
-            return self.fail(Failure::NotMade { unit: u, item, kind: id.0[10], id });
-        }
         // A read of a fact a unit not asked makes: the record waits for its maker, and is
         // redone if it read another answer than the maker gave. Floor: one binary search per
         // read routed to a made table, in the units not asked (none in a request that asks
@@ -2936,7 +3105,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 match self.gate(Waiter::Settle(u, s), &demanded) {
                     Err(why) => return self.fail(why),
                     Ok(false) => {
-                        let slot = &mut self.units[u as usize].slots[s as usize];
+                        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
                         slot.gated = Some((address, Aligned::copy_from(bytes)));
                         slot.state = SlotState::Demanding;
                         return;
@@ -2953,8 +3122,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 }
             }
         }
-        let unit = &mut self.units[u as usize];
-        let slot = &mut unit.slots[s as usize];
+        let unit = &mut self.units[crate::index(u)];
+        let slot = &mut unit.slots[crate::index(s)];
         slot.state = SlotState::Settled;
         slot.settles += 1;
         slot.address = address;
@@ -2968,20 +3137,23 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             // The surface's maker rows are in hand: its bodies need no read to learn which items
             // it names. A kept surface's are read when a body would run ([`Driver::named`]). A
             // unit not asked keeps reading them when a maker is first demanded of it, as before.
-            let unit = &self.units[u as usize];
+            let unit = &self.units[crate::index(u)];
             if unit.bodies == Bodies::Asked && matches!(unit.maker_rows, MakerRows::Unread) {
                 self.keep_makers(u, facts);
             }
             return self.after_surface(u);
         }
         // A slot past the unit's own items is a demanded maker ([`Driver::demand`]).
-        if s as usize > self.units[u as usize].index.len() {
+        if crate::index(s) > self.units[crate::index(u)].index.len() {
             return self.settled_demand(u, s, facts);
         }
         self.refresh_made(u);
         // Items waiting for this maker may start.
-        for w in 1..self.units[u as usize].slots.len() as u32 {
-            if self.units[u as usize].slots[w as usize].state == SlotState::Waiting {
+        let Ok(end) = u32::try_from(self.units[crate::index(u)].slots.len()) else {
+            return self.fail(Failure::Misused("too many slots for a settled unit"));
+        };
+        for w in 1..end {
+            if self.units[crate::index(u)].slots[crate::index(w)].state == SlotState::Waiting {
                 self.try_start(u, w);
             }
         }
@@ -2996,12 +3168,12 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// made fact answered by a body that no longer runs (the stale rows of unit 1 after its
     /// bodies went from asked to not asked).
     fn refresh_made(&mut self, u: u32) {
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         let mut rows: Vec<(Fact, ContentId), A> = Vec::new_in(self.alloc);
         if let Some(last) = unit.last.as_ref() {
             for (fact, maker) in last.made.iter().zip(last.makers.iter()) {
                 let pending = match unit.index.binary_search_by(|(item, _)| item.0.cmp(maker)) {
-                    Ok(at) => unit.slots[unit.index[at].1 as usize].settles == 0,
+                    Ok(at) => unit.slots[crate::index(unit.index[at].1)].settles == 0,
                     Err(_) => planted(Plant::DemandedRowsFiled),
                 };
                 if pending {
@@ -3014,7 +3186,14 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 rows.extend(slot.made.iter().map(|fact| (*fact, slot.item.0)));
             }
         }
-        rows.sort_unstable_by_key(|(fact, _)| fact.id);
+        rows.sort_unstable_by_key(|(fact, maker)| (fact.id, *maker));
+        // Temporary overlap is possible when a fact changes makers. Once every
+        // slot has settled, there must be a unique maker to invalidate on edits.
+        if unit.state == UnitState::Items && unit.slots.iter().all(|slot| matches!(slot.state, SlotState::Settled | SlotState::Kept)) {
+            if let Some((first, _)) = record::adjacent(&rows).find(|(a, b)| a.0.id == b.0.id) {
+                return self.fail(Failure::TwoDigests { unit: u, id: first.0.id });
+            }
+        }
         rows.dedup_by_key(|(fact, _)| fact.id);
         unit.made.clear();
         unit.makers.clear();
@@ -3033,10 +3212,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     fn unasked_reads(&self, u: u32, s: u32, ids: impl Iterator<Item = ContentId>) -> Vec<(u32, ContentId), A> {
         let mut out = Vec::new_in(self.alloc);
         for id in ids {
-            if let Ok(Route::Made(owner)) = record::route(&id)
-                && let Ok(at) = self.unasked.binary_search_by_key(&owner, |&(owner, _)| owner)
-                && !(s == SURFACE && self.unasked[at].1 == u)
-            {
+            let Ok(Route::Made(owner)) = record::route(&id) else { continue };
+            let Ok(at) = self.unasked.binary_search_by_key(&owner, |&(owner, _)| owner) else { continue };
+            let visible = self.units[crate::index(u)].own_universe.binary_search_by_key(&owner, |table| table.owner).is_ok();
+            if visible && (s != SURFACE || self.unasked[at].1 != u) {
                 out.push((self.unasked[at].1, id));
             }
         }
@@ -3069,7 +3248,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Some(row) = record::maker_row_of(&id) else {
             return Err(Failure::Misused("a fact routed to a made table whose kind no body makes"));
         };
-        let unit = &mut self.units[d as usize];
+        let unit = self.units.get_mut(crate::index(d)).ok_or(Failure::Misused("a demand outside the plan"))?;
         if unit.state != UnitState::Complete {
             return Err(Failure::Misused("a made fact demanded of a unit not filed yet"));
         }
@@ -3086,16 +3265,18 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Ok(at) = rows.binary_search_by(|fact| fact.id.cmp(&row)) else {
             return Ok(true);
         };
-        let text = StableId(rows[at].digest);
+        let text = StableId(rows.get(at).ok_or(Failure::Misused("a missing maker row"))?.digest);
         let Ok(at) = unit.text_items.binary_search_by(|(item, _)| item.cmp(&text)) else {
             return Err(Failure::MakerNotKeyed { unit: d, item: text });
         };
-        let (item, key) = unit.text_items[at];
+        let &(item, key) = unit.text_items.get(at).ok_or(Failure::MakerNotKeyed { unit: d, item: text })?;
         let by = |demand: &Demand<A>| (demand.unit, demand.item);
         if let Err(at) = self.demands.binary_search_by_key(&(d, item), by) {
             let alloc = self.alloc;
-            let unit = &mut self.units[d as usize];
-            let s = unit.slots.len() as u32;
+            let s = ordinal(unit.slots.len())?;
+            if s == u32::MAX {
+                return Err(Failure::Misused("too many demanded slots"));
+            }
             // A unit not asked is checked by no request: its body is made for its MIR and the
             // facts it makes alone, under the key that says so.
             let mut slot = new_slot(item, Steps::Mir.key(key, item).id(), u32::MAX, alloc);
@@ -3112,20 +3293,31 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Ok(k) = self.demands.binary_search_by_key(&(d, item), by) else {
             return Err(Failure::Misused("a demand lost as it was made"));
         };
-        let slot = self.demands[k].slot;
-        if self.units[d as usize].slots[slot as usize].state == SlotState::Settled {
+        let demand = self.demands.get(k).ok_or(Failure::Misused("a demand lost as it was made"))?;
+        let slot = demand.slot;
+        let state = self.units.get(crate::index(d)).and_then(|unit| unit.slots.get(crate::index(slot)))
+            .ok_or(Failure::Misused("a demand outside its unit"))?.state;
+        if state == SlotState::Settled {
             return Ok(true);
         }
-        if let Some(at) = waiter.slot()
-            && self.reaches(k, at)
-        {
+        if state == SlotState::Failed {
+            let Some((_, why)) = self.failures.iter().find(|(at, _)| *at == (d, slot)) else {
+                return Err(Failure::Misused("a failed demand without a cause"));
+            };
+            self.failed_waiters.push((waiter, why.clone()));
+            return Ok(false);
+        }
+        if let Some(at) = waiter.slot().filter(|&at| self.reaches(k, at)) {
             let mut items = Vec::with_capacity_in(2, Global);
             items.push(item);
-            items.push(self.units[at.0 as usize].slots[at.1 as usize].item);
+            let waiting = self.units.get(crate::index(at.0)).and_then(|unit| unit.slots.get(crate::index(at.1)))
+                .ok_or(Failure::Misused("a waiter outside its unit"))?;
+            items.push(waiting.item);
             return Err(Failure::MadeCycle { unit: d, items });
         }
-        if !self.demands[k].waiters.contains(&waiter) {
-            self.demands[k].waiters.push(waiter);
+        let demand = self.demands.get_mut(k).ok_or(Failure::Misused("a demand lost as it was made"))?;
+        if !demand.waiters.contains(&waiter) {
+            demand.waiters.push(waiter);
         }
         Ok(false)
     }
@@ -3159,15 +3351,17 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// A demanded maker (slot `s` of unit `u`, not asked) settled with `facts`: they join the
     /// request's demanded table, and what waited on it is resumed.
     fn settled_demand(&mut self, u: u32, s: u32, facts: &[Fact]) {
-        let item = self.units[u as usize].slots[s as usize].item;
+        let item = self.units[crate::index(u)].slots[crate::index(s)].item;
         let by = |demand: &Demand<A>| (demand.unit, demand.item);
         let Ok(k) = self.demands.binary_search_by_key(&(u, item), by) else {
             return self.fail(Failure::Misused("a body of a unit not asked settled with no demand of it"));
         };
         if !facts.is_empty() {
+            if let Some(fact) = facts.iter().find(|fact| self.demanded.binary_search_by_key(&fact.id, |row| row.id).is_ok()) {
+                return self.fail(Failure::TwoDigests { unit: u, id: fact.id });
+            }
             self.demanded.extend_from_slice(facts);
             self.demanded.sort_unstable_by_key(|fact| fact.id);
-            self.demanded.dedup_by_key(|fact| fact.id);
             self.demand_epoch += 1;
         }
         let waiters = core::mem::replace(&mut self.demands[k].waiters, Vec::new_in(self.alloc));
@@ -3186,26 +3380,27 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             }
             match waiter {
                 Waiter::Rows(r) => {
-                    if self.units[r as usize].rows_gated {
+                    if self.units[crate::index(r)].rows_gated {
                         self.ask_rows(r);
                     }
                 }
                 Waiter::Probe(r, w) => {
-                    if self.units[r as usize].slots[w as usize].state == SlotState::Demanding
-                        && self.units[r as usize].slots[w as usize].gated.is_none()
+                    if self.units[crate::index(r)].slots[crate::index(w)].state == SlotState::Demanding
+                        && self.units[crate::index(r)].slots[crate::index(w)].gated.is_none()
                     {
                         self.ask_probe(r, w);
                     }
                 }
                 Waiter::Settle(r, w) => {
-                    if let Some((address, bytes)) = self.units[r as usize].slots[w as usize].gated.take() {
+                    if let Some((address, bytes)) = self.units[crate::index(r)].slots[crate::index(w)].gated.take() {
                         self.settle(r, w, address, &bytes);
                     }
                 }
                 Waiter::Plan(p, i) => self.plan_resumed(p, i),
                 Waiter::Naming(r, w) => {
-                    if self.units[r as usize].slots[w as usize].state == SlotState::Naming {
-                        self.run(r, w);
+                    if self.units[crate::index(r)].slots[crate::index(w)].state == SlotState::Naming {
+                        self.units[crate::index(r)].slots[crate::index(w)].state = SlotState::Waiting;
+                        self.try_start(r, w);
                     }
                 }
             }
@@ -3231,7 +3426,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         named.extend(rows.iter().map(|row: &Fact| StableId(row.digest)));
         named.sort_unstable();
         named.dedup();
-        let unit = &mut self.units[d as usize];
+        let unit = &mut self.units[crate::index(d)];
         unit.maker_rows = MakerRows::Read(rows);
         unit.named = named;
     }
@@ -3245,17 +3440,22 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let Some((_, _, address)) = self.get_of(Work::GetMakers(d)) else {
             return self.fail(Failure::Misused("maker rows read of a unit with no surface"));
         };
-        let at: Key<Surface> = Key::from_id(address);
         let Some(bytes) = record else {
             let what = "the surface record of a unit, which its table names, read for its maker rows: the store does not hold it";
             return self.fail(Failure::Store(StoreFault { what }));
         };
-        let facts = match record::open::<Surface>(bytes, &at).and_then(|root| root.facts.follow(bytes).map_err(RecordError::Format)) {
+        let surface = self.units[crate::index(d)].surface_key;
+        let facts = match read_slot(SURFACE, surface.id(), bytes).and_then(|(at, root)| {
+            if at != address {
+                return Err(RecordError::Address { found: at, wanted: address });
+            }
+            root.facts.follow(bytes).map_err(RecordError::Format)
+        }) {
             Ok(facts) => facts,
             Err(why) => return self.fail(Failure::Record { tag: Surface::TAG, key: address, why }),
         };
-        if let Err(why) = record::sorted(facts) {
-            return self.fail(Failure::Record { tag: Surface::TAG, key: address, why });
+        if let Err(why) = validate_rows(d, self.units[crate::index(d)].owner, SURFACE, SURFACE_ITEM, facts) {
+            return self.fail(why);
         }
         self.keep_makers(d, facts);
         let mut waiters = Vec::new_in(alloc);
@@ -3272,7 +3472,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// before the maker settled): examined again from its shape, answered now.
     fn redo_demanded(&mut self, u: u32, s: u32, address: ContentId, reads: &[Fact]) {
         let alloc = self.alloc;
-        let slot = &mut self.units[u as usize].slots[s as usize];
+        let slot = &mut self.units[crate::index(u)].slots[crate::index(s)];
         if slot.redos >= SETTLES_MOST {
             let mut items = Vec::with_capacity_in(1, Global);
             items.push(slot.item);
@@ -3295,12 +3495,12 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     fn ask_rows(&mut self, u: u32) {
         if !self.unasked.is_empty() && !planted(Plant::DemandAnsweredAbsent) {
             // The rows are no slot's: `u32::MAX` is none.
-            let reads = self.unasked_reads(u, u32::MAX, self.units[u as usize].asked_ids.iter().copied());
+            let reads = self.unasked_reads(u, u32::MAX, self.units[crate::index(u)].asked_ids.iter().copied());
             if !reads.is_empty() {
                 match self.gate(Waiter::Rows(u), &reads) {
                     Err(why) => return self.fail(why),
                     Ok(false) => {
-                        self.units[u as usize].rows_gated = true;
+                        self.units[crate::index(u)].rows_gated = true;
                         return;
                     }
                     Ok(true) => {}
@@ -3310,7 +3510,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if self.done() {
             return;
         }
-        self.units[u as usize].rows_gated = false;
+        self.units[crate::index(u)].rows_gated = false;
         self.ready.push_back(Work::Rows(u));
     }
 
@@ -3320,9 +3520,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if self.done() {
             return;
         }
-        let state = self.units[u as usize].state;
+        let state = self.units[crate::index(u)].state;
         if state == UnitState::Chunks || state == UnitState::Items {
-            let asked = self.units[u as usize].chunks.iter().any(|chunk| matches!(chunk, ChunkState::Asked | ChunkState::Wanted));
+            let asked = self.units[crate::index(u)].chunks.iter().any(|chunk| matches!(chunk, ChunkState::Asked | ChunkState::Wanted));
             if asked {
                 return;
             }
@@ -3336,7 +3536,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         if self.done() {
             return;
         }
-        let unit = &self.units[u as usize];
+        let unit = &self.units[crate::index(u)];
         let busy = unit.slots.iter().any(|slot| {
             matches!(
                 slot.state,
@@ -3355,8 +3555,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         }
         if let Some(w) = unit.slots.iter().position(|slot| slot.state == SlotState::Waiting) {
             // Every waiting item waits for a maker that waits too: the lowest goes first.
-            self.units[u as usize].slots[w].released = true;
-            return self.try_start(u, w as u32);
+            let Ok(s) = u32::try_from(w) else {
+                return self.fail(Failure::Misused("a waiting slot exceeds the unit index"));
+            };
+            self.units[crate::index(u)].slots[w].released = true;
+            return self.try_start(u, s);
         }
         self.quiesce(u);
     }
@@ -3366,50 +3569,59 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     fn quiesce(&mut self, u: u32) {
         // A body of the unit failed, and nothing of it is out: the unit files nothing, and what
         // depends on it is blocked; the failure is already recorded.
-        if self.units[u as usize].slots.iter().any(|slot| slot.state == SlotState::Failed) {
+        if self.units[crate::index(u)].slots.iter().any(|slot| slot.state == SlotState::Failed) {
             return self.block(u);
         }
         self.refresh_made(u);
+        if self.done() {
+            return;
+        }
         let alloc = self.alloc;
         // The rows of the unit's own made facts, now, against the last manifest's.
         {
-            let unit = &mut self.units[u as usize];
+            let unit = &mut self.units[crate::index(u)];
             if let Some(last) = unit.last.as_ref() {
-                for row in 0..last.dictionary.len() {
-                    let id = last.dictionary[row].id;
+                for (row, fact) in last.dictionary.iter().enumerate() {
+                    let id = fact.id;
                     if record::route(&id) != Ok(Route::Made(unit.owner)) {
                         continue;
                     }
                     let now = made_answer(&unit.made, &id);
-                    if now == unit.now[row] {
+                    let (Some(digest), Some(changed)) = (unit.now.get_mut(row), unit.changed.get_mut(row)) else {
+                        return self.fail(Failure::Misused("a made row outside the last dictionary"));
+                    };
+                    if now == *digest {
                         continue;
                     }
-                    unit.now[row] = now;
-                    unit.changed[row] = true;
+                    *digest = now;
+                    *changed = true;
                     unit.walks.push(id);
-                    for &chunk in last.readers(row) {
-                        if (chunk as usize) < last.files.len() {
+                    let Some(readers) = last.readers(row) else {
+                        return self.fail(Failure::Misused("a missing manifest posting list"));
+                    };
+                    for &chunk in readers {
+                        if crate::index(chunk) < last.files.len() {
                             want(&mut unit.chunks, chunk);
                         }
                     }
                 }
             }
         }
-        if !self.units[u as usize].walks.is_empty() {
+        if !self.units[crate::index(u)].walks.is_empty() {
             self.request_chunks(u);
-            if self.units[u as usize].chunks.iter().any(|chunk| matches!(chunk, ChunkState::Asked)) {
+            if self.units[crate::index(u)].chunks.iter().any(|chunk| matches!(chunk, ChunkState::Asked)) {
                 return;
             }
             self.walk(u);
-            if self.units[u as usize].slots.iter().any(|slot| slot.state != SlotState::Settled && slot.state != SlotState::Kept) {
-                return;
+            if self.units[crate::index(u)].slots.iter().any(|slot| slot.state != SlotState::Settled && slot.state != SlotState::Kept) {
+                return self.release_parked(u);
             }
         }
         // Readers examined in this request against the made table now.
         if !planted(Plant::MakerAfterReader) {
             let mut redo = Vec::new_in(alloc);
             {
-                let unit = &self.units[u as usize];
+                let unit = &self.units[crate::index(u)];
                 for (s, slot) in unit.slots.iter().enumerate().skip(1) {
                     if slot.state != SlotState::Settled || !slot.examined {
                         continue;
@@ -3418,65 +3630,100 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                         record::route(&read.id) == Ok(Route::Made(unit.owner)) && read.digest != made_answer(&unit.made, &read.id)
                     });
                     if stale {
-                        redo.push(s as u32);
+                        let Ok(s) = u32::try_from(s) else {
+                            return self.fail(Failure::Misused("a stale slot exceeds the unit index"));
+                        };
+                        redo.push(s);
                     }
                 }
             }
             if !redo.is_empty() {
-                let unit = &mut self.units[u as usize];
-                if redo.iter().any(|&s| unit.slots[s as usize].settles >= SETTLES_MOST) {
+                let unit = &mut self.units[crate::index(u)];
+                if redo.iter().any(|&s| unit.slots[crate::index(s)].settles >= SETTLES_MOST) {
                     let mut items = Vec::with_capacity_in(redo.len(), Global);
-                    items.extend(redo.iter().map(|&s| unit.slots[s as usize].item));
+                    items.extend(redo.iter().map(|&s| unit.slots[crate::index(s)].item));
                     return self.fail(Failure::MadeCycle { unit: u, items });
                 }
-                self.ran.redone += redo.len() as u32;
+                if let Err(why) = add_count(&mut self.ran.redone, redo.len()) {
+                    return self.fail(why);
+                }
                 for &s in redo.iter() {
-                    let slot = &mut unit.slots[s as usize];
+                    let slot = &mut unit.slots[crate::index(s)];
                     let mut shape = Vec::with_capacity_in(slot.reads.len(), alloc);
                     shape.extend(slot.reads.iter().map(|read| read.id));
                     slot.old = Some(OldEntry { address: slot.address, shape });
                     slot.holds = None;
                 }
-                return self.examine_all(u, &redo);
+                self.examine_all(u, &redo);
+                // All redone slots can park on each other. No new answer would
+                // then drive progress to release the first waiter.
+                return self.release_parked(u);
             }
         }
         // The old chunks of every file to rebuild.
         {
-            let unit = &mut self.units[u as usize];
-            for f in 0..unit.files.len() {
-                let Some(o) = unit.old_of.get(f).copied().flatten() else { continue };
-                let file = unit.files[f];
-                let examined = unit.slots[1 + file.at as usize..1 + (file.at + file.len) as usize].iter().any(|slot| slot.examined);
-                if examined && matches!(unit.chunks[o as usize], ChunkState::Unread) {
-                    unit.chunks[o as usize] = ChunkState::Wanted;
+            let unit = &mut self.units[crate::index(u)];
+            for (file, &old) in unit.files.iter().zip(&unit.old_of) {
+                let Some(o) = old else { continue };
+                let Some(items) = file_slots(file).and_then(|range| unit.slots.get(range)) else {
+                    return self.fail(Failure::Misused("file items outside their unit"));
+                };
+                if items.iter().any(|slot| slot.examined) {
+                    want(&mut unit.chunks, o);
                 }
             }
         }
         self.request_chunks(u);
-        if self.units[u as usize].chunks.iter().any(|chunk| matches!(chunk, ChunkState::Asked)) {
+        if self.units[crate::index(u)].chunks.iter().any(|chunk| matches!(chunk, ChunkState::Asked)) {
             return;
         }
         // A file whose old chunk is not in the store: its items are found by address instead.
         let mut gone = Vec::new_in(alloc);
         {
-            let unit = &self.units[u as usize];
-            for f in 0..unit.files.len() {
-                let Some(o) = unit.old_of.get(f).copied().flatten() else { continue };
-                if !matches!(unit.chunks[o as usize], ChunkState::Gone) {
+            let unit = &self.units[crate::index(u)];
+            for (file, &old) in unit.files.iter().zip(&unit.old_of) {
+                let Some(o) = old else { continue };
+                if !matches!(unit.chunks.get(crate::index(o)), Some(ChunkState::Gone)) {
                     continue;
                 }
-                let file = unit.files[f];
-                for s in 1 + file.at..1 + file.at + file.len {
-                    if !unit.slots[s as usize].examined {
+                let Some(range) = file_slots(file) else {
+                    return self.fail(Failure::Misused("file items outside their unit"));
+                };
+                for at in range {
+                    let (Some(slot), Ok(s)) = (unit.slots.get(at), u32::try_from(at)) else {
+                        return self.fail(Failure::Misused("file items outside their unit"));
+                    };
+                    if !slot.examined {
                         gone.push(s);
                     }
                 }
             }
         }
         if !gone.is_empty() {
-            return self.examine_all(u, &gone);
+            self.examine_all(u, &gone);
+            // Silent items settle synchronously. If all did, no later effect
+            // will call progress to file the replacement chunk.
+            if self.done() {
+                return;
+            }
+            if gone.iter().any(|&s| self.units[crate::index(u)].slots[crate::index(s)].state != SlotState::Settled) {
+                return self.release_parked(u);
+            }
         }
         self.write(u);
+    }
+
+    fn release_parked(&mut self, u: u32) {
+        let slots = &self.units[crate::index(u)].slots;
+        if slots.iter().all(|slot| matches!(slot.state, SlotState::Waiting | SlotState::Settled | SlotState::Kept)) {
+            if let Some(w) = slots.iter().position(|slot| slot.state == SlotState::Waiting) {
+                let Ok(s) = u32::try_from(w) else {
+                    return self.fail(Failure::Misused("a waiting slot exceeds the unit index"));
+                };
+                self.units[crate::index(u)].slots[w].released = true;
+                self.try_start(u, s);
+            }
+        }
     }
 
     // ---- filing a unit ----
@@ -3484,12 +3731,14 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     fn write(&mut self, u: u32) {
         let alloc = self.alloc;
         let deps_uds = {
-            let deps = &self.units[u as usize].deps;
-            let mut uds = Vec::with_capacity_in(deps.len(), alloc);
-            uds.extend(deps.iter().map(|&dep| self.units[dep as usize].universe.unwrap_or(ZERO)));
+            let deps = &self.units[crate::index(u)].deps;
+            let mut uds = Vec::with_capacity_in(deps.len() + 1, alloc);
+            // Even an empty table answers differently from a missing owner.
+            uds.push(owner_key(self.units[crate::index(u)].owner));
+            uds.extend(deps.iter().map(|&dep| self.units[crate::index(dep)].universe.unwrap_or(ZERO)));
             uds
         };
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         unit.state = UnitState::Writing;
         let examined = unit.slots.iter().any(|slot| slot.examined);
         let stands = match unit.last.as_ref() {
@@ -3506,9 +3755,11 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             match build_manifest(u, unit, alloc) {
                 Ok((key, bytes)) => {
                     self.ran.manifests += 1;
-                    self.ran.chunks += unit.chunk_out.iter().filter(|(_, bytes)| bytes.is_some()).count() as u32;
+                    if let Err(why) = add_count(&mut self.ran.chunks, unit.chunk_out.iter().filter(|(_, bytes)| bytes.is_some()).count()) {
+                        return self.fail(why);
+                    }
                     unit.manifest_out = Some(Aligned::copy_from(&bytes));
-                    let slot = &unit.slots[SURFACE as usize];
+                    let slot = &unit.slots[crate::index(SURFACE)];
                     (key, slot.address, slot.result, record::table_digest(&unit.made))
                 }
                 Err(why) => return self.fail(why),
@@ -3526,14 +3777,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let universe = record::universe(surface_result, made_digest, &deps_uds);
         let mark = unit.mark;
         let mark_bytes = record::write_mark(&mark, manifest.id(), surface, universe, alloc);
-        if let Some(found) = unit.audit_mark.take()
-            && *found != mark_bytes[..]
-        {
+        if unit.audit_mark.take().is_some_and(|found| *found != mark_bytes[..]) {
             return self.fail(Failure::Audit { tag: Mark::TAG, address: mark.id(), first: First::Payload });
-        }
-        match proof::hit::<Mark>(self.snap, mark, &mark_bytes) {
-            Ok(hit) => unit.mark_holds = Some(hit.holds()),
-            Err(why) => return self.fail(Failure::Record { tag: Mark::TAG, key: mark.id(), why }),
         }
         unit.manifest = Some(manifest);
         unit.universe = Some(universe);
@@ -3548,14 +3793,14 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// is in the store (all at once under the planted bug).
     fn file_unit(&mut self, u: u32) {
         let early = planted(Plant::ManifestBeforeRecords);
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         loop {
             match unit.filing {
                 Filing::Chunks => {
-                    for (f, (_, bytes)) in unit.chunk_out.iter().enumerate() {
+                    for (f, (_, bytes)) in (0..u32::MAX).zip(unit.chunk_out.iter()) {
                         if bytes.is_some() {
                             unit.puts += 1;
-                            self.ready.push_back(Work::PutChunk(u, f as u32));
+                            self.ready.push_back(Work::PutChunk(u, f));
                         }
                     }
                     unit.filing = Filing::Root;
@@ -3587,11 +3832,16 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     fn unit_put(&mut self, u: u32, work: Work, put: Result<Put, StoreFault>) {
         let (tag, key) = {
-            let unit = &self.units[u as usize];
-            match work {
-                Work::PutChunk(_, f) => (UnitChunk::TAG, unit.chunk_out[f as usize].0.id()),
-                Work::PutManifest(_) => (UnitManifest::TAG, unit.manifest.map_or(ZERO, |key| key.id())),
-                _ => (Mark::TAG, unit.mark.id()),
+            let unit = &self.units[crate::index(u)];
+            if let Work::PutChunk(_, f) = work {
+                let Some((key, _)) = unit.chunk_out.get(crate::index(f)) else {
+                    return self.fail(Failure::Misused("a chunk put outside its unit"));
+                };
+                (UnitChunk::TAG, key.id())
+            } else if let Work::PutManifest(_) = work {
+                (UnitManifest::TAG, unit.manifest.map_or(ZERO, |key| key.id()))
+            } else {
+                (Mark::TAG, unit.mark.id())
             }
         };
         match put {
@@ -3599,12 +3849,21 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Ok(Put::Other) => return self.fail(Failure::TwoValues { tag, key }),
             Ok(_) => {}
         }
-        let unit = &mut self.units[u as usize];
-        unit.puts -= 1;
+        let unit = &mut self.units[crate::index(u)];
+        let Some(remaining) = unit.puts.checked_sub(1) else {
+            return self.fail(Failure::Misused("a put answer with no outstanding put"));
+        };
+        unit.puts = remaining;
         if work == Work::PutMark(u) {
-            if let (Some(holds), Some(bytes)) = (unit.mark_holds, unit.mark_out.take()) {
-                memo_keep(&mut *self.memo, u, holds.into(), &bytes);
-            }
+            let Some(bytes) = unit.mark_out.take() else {
+                return self.fail(Failure::Misused("a mark put with no bytes held"));
+            };
+            let hit = match proof::hit(self.snap, unit.mark, &bytes) {
+                Ok(hit) => hit,
+                Err(why) => return self.fail(Failure::Record { tag, key, why }),
+            };
+            self.memo.keep(u, &hit);
+            unit.mark_holds = Some(hit.holds());
             return self.unit_complete(u);
         }
         if unit.puts == 0 {
@@ -3614,7 +3873,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     fn unit_complete(&mut self, u: u32) {
         let alloc = self.alloc;
-        let unit = &mut self.units[u as usize];
+        let unit = &mut self.units[crate::index(u)];
         if unit.state == UnitState::Complete {
             return;
         }
@@ -3624,7 +3883,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         let surface = unit.own_universe.iter().find(|table| table.owner == unit.owner).and_then(|table| table.surface);
         // A unit not asked is read with no manifest: its made facts are the demanded ones each
-        // effect carries ([`Driver::made_for`]), never its manifest's empty table.
+        // effect carries ([`Unit::made_for`]), never its manifest's empty table.
         let manifest_ref = match unit.bodies {
             Bodies::Asked => Some(manifest),
             Bodies::NotAsked => None,
@@ -3634,15 +3893,23 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         closure.push(own);
         closure.sort_by_key(|table| table.owner);
         unit.closure = closure;
-        self.manifests[u as usize] = manifest;
+        let (Some(output), Some(dependents)) = (self.manifests.get_mut(crate::index(u)), self.dependents.get(crate::index(u))) else {
+            return self.fail(Failure::Misused("a completed unit outside the plan"));
+        };
+        *output = manifest;
         self.complete += 1;
-        for at in 0..self.dependents[u as usize].len() {
-            let dependent = self.dependents[u as usize][at] as usize;
-            self.units[dependent].waiting -= 1;
+        for &dependent in dependents {
+            let Some(next) = self.units.get_mut(crate::index(dependent)) else {
+                return self.fail(Failure::Misused("a dependent outside the plan"));
+            };
+            let Some(waiting) = next.waiting.checked_sub(1) else {
+                return self.fail(Failure::Misused("a dependent with no outstanding dependency"));
+            };
+            next.waiting = waiting;
             // A dependent blocked by another failed dependency is never keyed.
-            if self.units[dependent].waiting == 0 && self.units[dependent].state == UnitState::Waiting {
-                self.units[dependent].state = UnitState::Keying;
-                self.runs.push_back(Work::Key(dependent as u32));
+            if waiting == 0 && next.state == UnitState::Waiting {
+                next.state = UnitState::Keying;
+                self.runs.push_back(Work::Key(dependent));
             }
         }
         self.units_ended();
@@ -3651,7 +3918,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// When every unit is complete or failed: the programs, or, with none, the certificate's
     /// filing; with a failure, the request's end, carrying every failure.
     fn units_ended(&mut self) {
-        if (self.complete + self.failed_units) as usize != self.units.len() {
+        if crate::index(self.complete + self.failed_units) != self.units.len() {
             return;
         }
         if !self.failures.is_empty() {
@@ -3669,7 +3936,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// marks; nothing certifies the request.
     fn end_failed(&mut self) {
         self.failures.sort_by_key(|(at, _)| *at);
-        let why = self.failures[0].1.clone();
+        let Some((_, why)) = self.failures.first() else {
+            return self.fail(Failure::Misused("a failed request without a cause"));
+        };
+        let why = why.clone();
         let ran = self.ran;
         self.finish(Outcome::Failed { ran, why });
     }
@@ -3698,13 +3968,13 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let mut stack = Vec::new_in(self.alloc);
         stack.push(u);
         while let Some(f) = stack.pop() {
-            let unit = &mut self.units[f as usize];
+            let unit = &mut self.units[crate::index(f)];
             if unit.state == UnitState::Failed || unit.state == UnitState::Complete {
                 continue;
             }
             unit.state = UnitState::Failed;
             self.failed_units += 1;
-            stack.extend(self.dependents[f as usize].iter().copied());
+            stack.extend(self.dependents[crate::index(f)].iter().copied());
         }
         self.units_ended();
     }
@@ -3713,31 +3983,43 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     /// unit when the unit quiesces, its other items going on; a demanded maker fails what
     /// waited on it.
     fn slot_failed(&mut self, u: u32, s: u32, why: Failure) {
+        self.units[crate::index(u)].slots[crate::index(s)].state = SlotState::Failed;
         if s == SURFACE {
             return self.unit_failed(u, s, why);
         }
-        self.units[u as usize].slots[s as usize].state = SlotState::Failed;
-        if s as usize <= self.units[u as usize].index.len() {
+        if crate::index(s) <= self.units[crate::index(u)].index.len() {
             return self.failed_at((u, s), why);
         }
-        let item = self.units[u as usize].slots[s as usize].item;
+        let item = self.units[crate::index(u)].slots[crate::index(s)].item;
         let by = |demand: &Demand<A>| (demand.unit, demand.item);
         let Ok(k) = self.demands.binary_search_by_key(&(u, item), by) else {
             return self.fail(Failure::Misused("a demanded maker failed with no demand of it"));
         };
         self.failed_at((u, s), why.clone());
-        let waiters = core::mem::replace(&mut self.demands[k].waiters, Vec::new_in(self.alloc));
-        for waiter in waiters {
-            if self.done() {
-                return;
+        for waiter in self.demands[k].waiters.drain(..) {
+            self.failed_waiters.push((waiter, why.clone()));
+        }
+    }
+
+    fn fail_waiter(&mut self, waiter: Waiter, why: Failure) {
+        match waiter {
+            Waiter::Rows(r) => {
+                if self.units[crate::index(r)].rows_gated {
+                    self.units[crate::index(r)].rows_gated = false;
+                    self.unit_failed(r, SURFACE, why);
+                }
             }
-            match waiter {
-                Waiter::Rows(r) => self.unit_failed(r, SURFACE, why.clone()),
-                Waiter::Probe(r, w) | Waiter::Settle(r, w) | Waiter::Naming(r, w) => {
-                    self.units[r as usize].slots[w as usize].state = SlotState::Failed;
+            Waiter::Probe(r, w) | Waiter::Settle(r, w) | Waiter::Naming(r, w) => {
+                let slot = &mut self.units[crate::index(r)].slots[crate::index(w)];
+                if slot.state != SlotState::Failed {
+                    slot.gated = None;
+                    self.slot_failed(r, w, why);
                     self.progress(r);
                 }
-                Waiter::Plan(p, i) => self.plan_failed(p, i, why.clone()),
+            }
+            Waiter::Plan(p, i) => {
+                self.plan_failed(p, i, why);
+                self.program_progress();
             }
         }
     }
@@ -3774,7 +4056,7 @@ fn new_slot<'s, A: Allocator + Copy>(item: StableId, key: ContentId, file: u32, 
 }
 
 fn want<A: Allocator>(chunks: &mut [ChunkState<A>], o: u32) {
-    if let Some(chunk @ ChunkState::Unread) = chunks.get_mut(o as usize) {
+    if let Some(chunk @ ChunkState::Unread) = chunks.get_mut(crate::index(o)) {
         *chunk = ChunkState::Wanted;
     }
 }
@@ -3794,23 +4076,51 @@ fn made_answer(made: &[Fact], id: &ContentId) -> ContentId {
     }
 }
 
+/// The stable table identity. Other files' edits cannot change a chunk's identity.
+fn owner_key(owner: Owner) -> ContentId {
+    ContentId::of("blaze-keyed table owner", &owner.0)
+}
+
+/// Slot zero belongs to the surface and is absent from file offsets.
+fn file_slots(file: &FileItems) -> Option<core::ops::Range<usize>> {
+    let start = file.at.checked_add(1)?;
+    Some(crate::index(start)..crate::index(start.checked_add(file.len)?))
+}
+
 /// The keys digest of a file's slots, as [`record::keys_digest`] of its items.
 fn slot_keys<A: Allocator>(slots: &[Slot<'_, A>]) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new("blaze-keyed file keys");
-    hasher.update(&(slots.len() as u64).to_le_bytes());
+    hasher.update(&crate::wide(slots.len()).to_le_bytes());
     for slot in slots {
         hasher.id(&slot.item.0).id(&slot.key);
     }
     hasher.finish()
 }
 
+fn ordinal(value: usize) -> Result<u32, Failure> {
+    match u32::try_from(value) {
+        Ok(index) => Ok(index),
+        Err(_) => Err(Failure::Misused("an index exceeds the record format")),
+    }
+}
+
+fn add_count(total: &mut u32, amount: usize) -> Result<(), Failure> {
+    let overflow = || Failure::Misused("a driver count exceeds u32");
+    let Ok(n) = u32::try_from(amount) else { return Err(overflow()) };
+    *total = total.checked_add(n).ok_or_else(overflow)?;
+    Ok(())
+}
+
 fn malformed(at: usize, what: &'static str) -> RecordError {
-    RecordError::Malformed { at: at as u32, what }
+    // Report the first unrepresentable boundary for oversized input.
+    RecordError::Malformed { at: u32::try_from(at).unwrap_or(u32::MAX), what }
 }
 
 /// The last manifest's root, checked and copied out: every index in its bounds.
-fn read_last<A: Allocator + Copy>(address: Key<UnitManifest>, bytes: &[u8], alloc: A) -> Result<Last<A>, RecordError> {
-    let root: &ManifestRoot = record::open::<UnitManifest>(bytes, &address)?;
+fn read_last<A: Allocator + Copy>(hit: &proof::Hit<'_, '_, UnitManifest>, alloc: A) -> Result<Last<A>, RecordError> {
+    let root: &ManifestRoot = hit.root();
+    let bytes = hit.bytes();
+    let address = hit.holds().key();
     let follow = |error| RecordError::Format(error);
     let files = root.files.follow(bytes).map_err(follow)?;
     let dictionary = root.dictionary.follow(bytes).map_err(follow)?;
@@ -3821,20 +4131,41 @@ fn read_last<A: Allocator + Copy>(address: Key<UnitManifest>, bytes: &[u8], allo
     let makers = root.makers.follow(bytes).map_err(follow)?;
     record::sorted(dictionary)?;
     record::sorted(made)?;
-    if reader_at.len() != dictionary.len() + 1 {
+    if let Some(at) = files.iter().position(|file| file.pad != 0) {
+        return Err(malformed(at, "file padding"));
+    }
+    if files.len() > crate::index(u32::MAX) || dictionary.len() > crate::index(u32::MAX) || Some(reader_at.len()) != dictionary.len().checked_add(1) {
         return Err(malformed(reader_at.len(), "reader_at"));
     }
-    if let Some(at) = reader_at.windows(2).position(|pair| pair[0] > pair[1]) {
+    if let Some(at) = record::adjacent(reader_at).position(|(a, b)| a > b) {
         return Err(malformed(at, "reader_at"));
     }
-    if reader_at.last().is_some_and(|&end| end as usize > readers.len()) {
+    if reader_at.first() != Some(&0) || reader_at.last().map_or(true, |&end| crate::index(end) != readers.len()) {
         return Err(malformed(dictionary.len(), "reader_at"));
     }
-    if let Some(at) = readers.iter().position(|&chunk| chunk as usize > files.len()) {
+    if let Some(at) = readers.iter().position(|&chunk| crate::index(chunk) > files.len()) {
         return Err(malformed(at, "readers"));
     }
-    if let Some(at) = surface_shape.iter().position(|&row| row as usize >= dictionary.len()) {
+    if let Some(at) = surface_shape.iter().position(|&row| crate::index(row) >= dictionary.len()) {
         return Err(malformed(at, "surface_shape"));
+    }
+    // A surface read and its reverse posting must agree. Otherwise a moved
+    // dependency can be missed even though every ordinal is in bounds.
+    let mut surface_rows = surface_shape.iter().copied();
+    for row in 0..dictionary.len() {
+        let chunks = posting_row(reader_at, readers, row).ok_or_else(|| malformed(row, "readers"))?;
+        if chunks.is_empty() || record::adjacent(chunks).any(|(a, b)| a >= b) {
+            return Err(malformed(row, "readers"));
+        }
+        if chunks.last().copied().map(crate::index) == Some(files.len()) {
+            let fact = dictionary.get(row).ok_or_else(|| malformed(row, "dictionary"))?;
+            if surface_rows.next().map(crate::index) != Some(row) || !slot_readable(SURFACE, &fact.id) {
+                return Err(malformed(row, "surface posting"));
+            }
+        }
+    }
+    if surface_rows.next().is_some() {
+        return Err(malformed(surface_shape.len(), "surface posting"));
     }
     if makers.len() != made.len() {
         return Err(malformed(makers.len(), "makers"));
@@ -3856,8 +4187,9 @@ fn read_last<A: Allocator + Copy>(address: Key<UnitManifest>, bytes: &[u8], allo
 }
 
 /// An old chunk, checked and copied out.
-fn read_chunk<A: Allocator + Copy>(address: Key<UnitChunk>, bytes: &[u8], alloc: A) -> Result<OldChunk<A>, RecordError> {
-    let root: &ChunkRoot = record::open::<UnitChunk>(bytes, &address)?;
+fn read_chunk<A: Allocator + Copy>(hit: &proof::Hit<'_, '_, UnitChunk>, alloc: A) -> Result<OldChunk<A>, RecordError> {
+    let root: &ChunkRoot = hit.root();
+    let bytes = hit.bytes();
     let follow = |error| RecordError::Format(error);
     let entries = root.entries.follow(bytes).map_err(follow)?;
     let shapes = root.shapes.follow(bytes).map_err(follow)?;
@@ -3865,23 +4197,65 @@ fn read_chunk<A: Allocator + Copy>(address: Key<UnitChunk>, bytes: &[u8], alloc:
     let postings = root.postings.follow(bytes).map_err(follow)?;
     let posting_at = root.posting_at.follow(bytes).map_err(follow)?;
     record::sorted_ids(dictionary)?;
-    if let Some(at) = entries.windows(2).position(|pair| pair[0].item >= pair[1].item) {
-        return Err(RecordError::Unsorted { at: at as u32 + 1 });
+    if let Some(at) = dictionary.iter().position(|id| table_route(id).is_err()) {
+        return Err(malformed(at, "chunk dictionary"));
     }
-    if let Some(at) = entries.iter().position(|entry| entry.shape_at as usize + entry.shape_len as usize > shapes.len()) {
+    if let Some(at) = record::adjacent(entries).position(|(a, b)| a.item >= b.item) {
+        let Ok(at) = u32::try_from(at + 1) else { return Err(malformed(at, "entries")) };
+        return Err(RecordError::Unsorted { at });
+    }
+    if let Some(at) = entries.iter().position(|entry| {
+        entry.tag != Body::TAG.0 || entry.pad != 0 || entry.pad2 != 0
+            || (entry.address == record::SILENT && (entry.result != record::SILENT || entry.shape_len != 0))
+            || entry.shape_at.checked_add(entry.shape_len).map_or(true, |end| crate::index(end) > shapes.len())
+    }) {
         return Err(malformed(at, "entries"));
     }
-    if let Some(at) = shapes.iter().position(|&ord| ord as usize >= dictionary.len()) {
+    if let Some(at) = shapes.iter().position(|&ord| crate::index(ord) >= dictionary.len()) {
         return Err(malformed(at, "shapes"));
     }
-    if posting_at.len() != dictionary.len() + 1 || posting_at.windows(2).any(|pair| pair[0] > pair[1]) {
+    if Some(posting_at.len()) != dictionary.len().checked_add(1) || record::adjacent(posting_at).any(|(a, b)| a > b) {
         return Err(malformed(posting_at.len(), "posting_at"));
     }
-    if posting_at.last().is_some_and(|&end| end as usize > postings.len()) {
+    if posting_at.first() != Some(&0) || posting_at.last().map_or(true, |&end| crate::index(end) != postings.len()) {
         return Err(malformed(dictionary.len(), "posting_at"));
     }
-    if let Some(at) = postings.iter().position(|&entry| entry as usize >= entries.len()) {
+    if let Some(at) = postings.iter().position(|&entry| crate::index(entry) >= entries.len()) {
         return Err(malformed(at, "postings"));
+    }
+    // The inverted index must cover every read. With strictly increasing
+    // ordinals per entry and readers per row, containment plus equal counts
+    // proves equality without rebuilding the index.
+    let mut next = 0usize;
+    for (at, entry) in entries.iter().enumerate() {
+        if crate::index(entry.shape_at) != next {
+            return Err(malformed(at, "shape_at"));
+        }
+        let end = next.checked_add(crate::index(entry.shape_len)).ok_or_else(|| malformed(at, "shape_len"))?;
+        let shape = shapes.get(next..end).ok_or_else(|| malformed(at, "shape_len"))?;
+        if record::adjacent(shape).any(|(a, b)| a >= b) {
+            return Err(malformed(at, "shape order"));
+        }
+        next = end;
+    }
+    if next != shapes.len() || postings.len() != shapes.len() {
+        return Err(malformed(next, "posting coverage"));
+    }
+    for row in 0..dictionary.len() {
+        let readers = posting_row(posting_at, postings, row).ok_or_else(|| malformed(row, "postings"))?;
+        let Ok(ord) = u32::try_from(row) else { return Err(malformed(row, "posting_at")) };
+        if record::adjacent(readers).any(|(a, b)| a >= b) {
+            return Err(malformed(row, "posting order"));
+        }
+        for &reader in readers {
+            let entry = entries.get(crate::index(reader)).ok_or_else(|| malformed(row, "postings"))?;
+            let start = crate::index(entry.shape_at);
+            let end = start.checked_add(crate::index(entry.shape_len)).ok_or_else(|| malformed(row, "shape_len"))?;
+            let shape = shapes.get(start..end).ok_or_else(|| malformed(row, "shape_len"))?;
+            if shape.binary_search(&ord).is_err() {
+                return Err(malformed(row, "posting mismatch"));
+            }
+        }
     }
     Ok(OldChunk {
         entries: copy_in(entries, alloc),
@@ -3900,9 +4274,12 @@ struct NewEntry<A: Allocator> {
 
 /// A chunk of `entries`: its dictionary of every id the entries' shapes ask, their shapes as
 /// ordinals, and the postings. Floor: one sort of the ids, one pass.
-fn build_chunk<A: Allocator + Copy>(unit: ContentId, file: ContentId, entries: &mut [NewEntry<A>], alloc: A) -> (Key<UnitChunk>, Vec<u8, A>) {
+fn build_chunk<A: Allocator + Copy>(unit: ContentId, file: ContentId, entries: &mut [NewEntry<A>], alloc: A) -> Result<(Key<UnitChunk>, Vec<u8, A>), Failure> {
     let mut dictionary = Vec::new_in(alloc);
     for entry in entries.iter() {
+        if entry.shape.len() > crate::index(u32::MAX) - dictionary.len() {
+            return Err(Failure::Misused("a chunk's shapes exceed its offset range"));
+        }
         dictionary.extend_from_slice(&entry.shape);
     }
     dictionary.sort_unstable();
@@ -3914,43 +4291,44 @@ fn build_chunk<A: Allocator + Copy>(unit: ContentId, file: ContentId, entries: &
     let mut rows = Vec::with_capacity_in(entries.len(), alloc);
     let mut readers: Vec<(u32, u32), A> = Vec::new_in(alloc);
     for (e, entry) in entries.iter_mut().enumerate() {
-        let at = shapes.len() as u32;
+        let at = ordinal(shapes.len())?;
         for id in entry.shape.iter() {
             if let Ok(ord) = dictionary.binary_search(id) {
-                shapes.push(ord as u32);
-                readers.push((ord as u32, e as u32));
+                let ord = ordinal(ord)?;
+                shapes.push(ord);
+                readers.push((ord, ordinal(e)?));
             }
         }
         entry.entry.shape_at = at;
-        entry.entry.shape_len = shapes.len() as u32 - at;
+        entry.entry.shape_len = ordinal(shapes.len())? - at;
         rows.push(entry.entry);
     }
     readers.sort_unstable();
     let mut postings = Vec::with_capacity_in(readers.len(), alloc);
     let mut posting_at = Vec::with_capacity_in(dictionary.len() + 1, alloc);
-    let mut next = 0;
-    for k in 0..dictionary.len() as u32 {
-        posting_at.push(postings.len() as u32);
-        while next < readers.len() && readers[next].0 == k {
-            postings.push(readers[next].1);
-            next += 1;
+    let mut readers = readers.into_iter().peekable();
+    for k in 0..ordinal(dictionary.len())? {
+        posting_at.push(ordinal(postings.len())?);
+        while let Some((_, reader)) = readers.next_if(|&(ord, _)| ord == k) {
+            postings.push(reader);
         }
     }
-    posting_at.push(postings.len() as u32);
-    record::write_chunk(&ChunkParts { unit, file, entries: &rows, shapes: &shapes, dictionary: &dictionary, postings: &postings, posting_at: &posting_at }, alloc)
+    posting_at.push(ordinal(postings.len())?);
+    let parts = ChunkParts { unit, file, entries: &rows, shapes: &shapes, dictionary: &dictionary, postings: &postings, posting_at: &posting_at };
+    record::write_chunk(&parts, alloc).map_err(|why| Failure::Record { tag: UnitChunk::TAG, key: file, why })
 }
 
 /// The digest now of fact `id` as a kept item read it: its row of the last dictionary.
 fn kept_digest<A: Allocator>(unit: &Unit<'_, A>, id: &ContentId) -> Option<ContentId> {
     let last = unit.last.as_ref()?;
-    last.row(id).map(|row| unit.now[row])
+    unit.now.get(last.row(id)?).copied()
 }
 
 /// The unit's chunks (each reused when nothing in its file moved, else rebuilt) and its root:
 /// `unit.chunk_out` is filled, and the root's address and bytes returned.
 fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A) -> Result<(Key<UnitManifest>, Vec<u8, A>), Failure> {
     let n = unit.files.len();
-    let unit_id = unit.text.id();
+    let unit_id = owner_key(unit.owner);
     let mut files = Vec::with_capacity_in(n, alloc);
     // (id, digest, reader): every fact a record of the unit read, by the chunk that holds it.
     let mut rows: Vec<(ContentId, ContentId, u32), A> = Vec::new_in(alloc);
@@ -3958,29 +4336,31 @@ fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A)
     let mut reused: Vec<Option<u32>, A> = Vec::with_capacity_in(old_files, alloc);
     reused.resize(old_files, None);
     unit.chunk_out.clear();
-    for f in 0..n {
-        let file = unit.files[f];
-        let slots = &unit.slots[1 + file.at as usize..1 + (file.at + file.len) as usize];
+    let surface_reader = ordinal(n)?;
+    for (f, file) in unit.files.iter().enumerate() {
+        let reader = ordinal(f)?;
+        let slots = file_slots(file).and_then(|range| unit.slots.get(range))
+            .ok_or(Failure::Misused("file items outside their unit"))?;
         let keys = slot_keys(slots);
         let examined = slots.iter().any(|slot| slot.examined);
         let old = unit.old_of.get(f).copied().flatten();
         if let (Some(o), Some(last), false) = (old, unit.last.as_ref(), examined) {
-            let chunk = last.files[o as usize];
+            let chunk = last.files.get(crate::index(o)).ok_or(Failure::Misused("a file outside the last manifest"))?;
             if chunk.file == file.image.id() && chunk.keys == keys {
-                reused[o as usize] = Some(f as u32);
+                *reused.get_mut(crate::index(o)).ok_or(Failure::Misused("a reused file outside the last manifest"))? = Some(reader);
                 files.push(FileChunk { file: file.image.id(), chunk: chunk.chunk, keys, items: file.len, pad: 0 });
                 unit.chunk_out.push((Key::from_id(chunk.chunk), None));
                 continue;
             }
         }
         let held = match old {
-            Some(o) => match &unit.chunks[o as usize] {
+            Some(o) => match unit.chunks.get(crate::index(o)).ok_or(Failure::Misused("a chunk outside the last manifest"))? {
                 ChunkState::Held(chunk) => Some(chunk),
-                _ => None,
+                ChunkState::Unread | ChunkState::Asked | ChunkState::Wanted | ChunkState::Gone => None,
             },
             None => None,
         };
-        let mut entries = Vec::with_capacity_in(file.len as usize, alloc);
+        let mut entries = Vec::with_capacity_in(crate::index(file.len), alloc);
         for slot in slots {
             let entry = |address, result| Entry {
                 item: slot.item.0,
@@ -3997,7 +4377,7 @@ fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A)
                 let mut shape = Vec::with_capacity_in(slot.reads.len(), alloc);
                 shape.extend(slot.reads.iter().map(|read| read.id));
                 for read in slot.reads.iter() {
-                    rows.push((read.id, read.digest, f as u32));
+                    rows.push((read.id, read.digest, reader));
                 }
                 entries.push(NewEntry { entry: entry(slot.address, slot.result), shape });
                 continue;
@@ -4005,81 +4385,88 @@ fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A)
             let Some((chunk, at)) = held.and_then(|chunk| chunk.entry(&slot.item).map(|at| (chunk, at))) else {
                 return Err(Failure::Misused("an item kept with no entry of its last chunk held"));
             };
-            let shape = chunk.shape_of(at, alloc);
+            let shape = chunk.shape_of(at, alloc).ok_or(Failure::Misused("a shape outside its chunk"))?;
             for id in shape.iter() {
                 let Some(digest) = kept_digest(unit, id) else {
                     return Err(Failure::Misused("a kept item's fact is not in its last dictionary"));
                 };
-                rows.push((*id, digest, f as u32));
+                rows.push((*id, digest, reader));
             }
-            let old = chunk.entries[at];
+            let old = chunk.entries.get(at).ok_or(Failure::Misused("a kept entry outside its chunk"))?;
             entries.push(NewEntry { entry: entry(old.address, old.result), shape });
         }
-        let (address, bytes) = build_chunk(unit_id, file.image.id(), &mut entries, alloc);
+        let (address, bytes) = build_chunk(unit_id, file.image.id(), &mut entries, alloc)?;
         files.push(FileChunk { file: file.image.id(), chunk: address.id(), keys, items: file.len, pad: 0 });
         unit.chunk_out.push((address, Some(Aligned::copy_from(&bytes))));
     }
     // The rows of reused chunks, as the last dictionary has them now.
     if let Some(last) = unit.last.as_ref() {
-        for row in 0..last.dictionary.len() {
-            for &c in last.readers(row) {
-                if let Some(Some(f)) = reused.get(c as usize) {
-                    rows.push((last.dictionary[row].id, unit.now[row], *f));
+        for (row, fact) in last.dictionary.iter().enumerate() {
+            for &c in last.readers(row).ok_or(Failure::Misused("a missing manifest posting list"))? {
+                if let Some(Some(f)) = reused.get(crate::index(c)) {
+                    let &digest = unit.now.get(row).ok_or(Failure::Misused("a missing digest for a reused chunk"))?;
+                    rows.push((fact.id, digest, *f));
                 }
             }
         }
     }
     // The surface's shape.
-    let surface = &unit.slots[SURFACE as usize];
+    let surface = unit.slots.get(crate::index(SURFACE)).ok_or(Failure::Misused("a manifest with no surface"))?;
     match (unit.surface_kept, unit.last.as_ref()) {
         (true, Some(last)) => {
             for &row in last.surface_shape.iter() {
-                rows.push((last.dictionary[row as usize].id, unit.now[row as usize], n as u32));
+                let row = crate::index(row);
+                let fact = last.dictionary.get(row).ok_or(Failure::Misused("a surface row outside its dictionary"))?;
+                let &digest = unit.now.get(row).ok_or(Failure::Misused("a missing digest for a kept surface"))?;
+                rows.push((fact.id, digest, surface_reader));
             }
         }
-        _ => {
+        (false, _) | (true, None) => {
             for read in surface.reads.iter() {
-                rows.push((read.id, read.digest, n as u32));
+                rows.push((read.id, read.digest, surface_reader));
             }
         }
     }
     rows.sort_unstable();
     rows.dedup();
+    if rows.len() > crate::index(u32::MAX) {
+        return Err(Failure::Misused("a manifest's readers exceed its offset range"));
+    }
     let mut dictionary = Vec::new_in(alloc);
     let mut readers = Vec::with_capacity_in(rows.len(), alloc);
     let mut reader_at = Vec::new_in(alloc);
-    for (at, &(id, digest, reader)) in rows.iter().enumerate() {
+    for &(id, digest, reader) in &rows {
         match dictionary.last().map(|fact: &Fact| (fact.id, fact.digest)) {
             Some((last, seen)) if last == id => {
                 if seen != digest {
                     return Err(Failure::TwoDigests { unit: u, id });
                 }
-                if rows[at - 1].2 != reader {
+                if readers.last() != Some(&reader) {
                     readers.push(reader);
                 }
             }
-            _ => {
-                reader_at.push(readers.len() as u32);
+            Some(_) | None => {
+                reader_at.push(ordinal(readers.len())?);
                 dictionary.push(Fact { id, digest });
                 readers.push(reader);
             }
         }
     }
-    reader_at.push(readers.len() as u32);
+    reader_at.push(ordinal(readers.len())?);
     let mut surface_shape = Vec::new_in(alloc);
     match (unit.surface_kept, unit.last.as_ref()) {
         (true, Some(last)) => {
             for &row in last.surface_shape.iter() {
-                let id = last.dictionary[row as usize].id;
+                let id = last.dictionary.get(crate::index(row)).ok_or(Failure::Misused("a surface row outside its dictionary"))?.id;
                 if let Ok(at) = dictionary.binary_search_by(|fact: &Fact| fact.id.cmp(&id)) {
-                    surface_shape.push(at as u32);
+                    surface_shape.push(ordinal(at)?);
                 }
             }
         }
-        _ => {
+        (false, _) | (true, None) => {
             for read in surface.reads.iter() {
                 if let Ok(at) = dictionary.binary_search_by(|fact: &Fact| fact.id.cmp(&read.id)) {
-                    surface_shape.push(at as u32);
+                    surface_shape.push(ordinal(at)?);
                 }
             }
         }
@@ -4098,23 +4485,213 @@ fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A)
         made: &unit.made,
         makers: &unit.makers,
     };
-    Ok(record::write_manifest(&parts, alloc))
+    record::write_manifest(&parts, alloc).map_err(|why| Failure::Record { tag: UnitManifest::TAG, key: unit.text.id(), why })
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use crate::{exec::Local, memo::RecordsOnly};
+
+    fn plan(bodies: Bodies, owner: u8) -> UnitPlan<'static> {
+        UnitPlan { deps: &[], last: None, namespace: Namespace::LOCAL, owner: Owner([owner; 8]), bodies }
+    }
+
+    #[test]
+    fn unfiled_mark_cannot_prove_a_manifest_or_surface() {
+        proof::scope(|snap| {
+            let mut memo = RecordsOnly;
+            let units = [plan(Bodies::Asked, 1)];
+            let request = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
+            driver.keyed(0, Key::from_id(ZERO), Key::from_id(ZERO), &[], &[], &[]);
+            driver.write(0);
+            driver.unit_put(0, Work::PutManifest(0), Ok(Put::Written));
+            assert!(driver.units[0].mark_holds.is_none());
+            assert!(driver.manifest(0).is_none());
+            assert!(driver.universe(0).is_none());
+            assert_eq!(driver.proofs(0).count(), 0);
+            let fault = StoreFault { what: "mark put failed" };
+            driver.unit_put(0, Work::PutMark(0), Err(fault));
+            assert_eq!(driver.failures().next(), Some(&Failure::Store(fault)));
+            assert!(driver.universe(0).is_none());
+        });
+    }
+
+    #[test]
+    fn unasked_units_prove_their_new_surface_after_filing() {
+        proof::scope(|snap| {
+            let mut memo = RecordsOnly;
+            let units = [plan(Bodies::NotAsked, 1)];
+            let request = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
+            let key = Key::<Surface>::from_id(ZERO);
+            driver.keyed(0, Key::from_id(ZERO), key, &[], &[], &[]);
+            let (address, bytes) = record::write_read(key, &[], &[], &[], Global);
+            let bytes = Aligned::copy_from(&bytes);
+            let slot = &mut driver.units[0].slots[0];
+            slot.holds = Some(proof::hit(snap, address, &bytes).unwrap().holds().into());
+            slot.address = address.id();
+            driver.write(0);
+            driver.unit_put(0, Work::PutManifest(0), Ok(Put::Written));
+            driver.unit_put(0, Work::PutMark(0), Ok(Put::Written));
+            assert!(driver.universe(0).is_some());
+            let mut proofs = driver.proofs(0);
+            let (item, proof) = proofs.next().unwrap();
+            assert_eq!(item, SURFACE_ITEM);
+            assert_eq!(proof.get::<Surface>().unwrap().key(), address);
+            assert!(proofs.next().is_none());
+        });
+    }
+
+    #[test]
+    fn empty_tables_from_different_owners_have_distinct_views() {
+        proof::scope(|snap| {
+            let mut memo = RecordsOnly;
+            let units = [plan(Bodies::Asked, 1), plan(Bodies::Asked, 2)];
+            let request = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
+            for u in 0..2 {
+                driver.keyed(u, Key::from_id(ZERO), Key::from_id(ZERO), &[], &[], &[]);
+                driver.write(u);
+            }
+            assert_ne!(driver.units[0].mark, driver.units[1].mark);
+            assert_ne!(driver.units[0].universe, driver.units[1].universe);
+        });
+    }
+
+    #[test]
+    fn unit_records_must_have_replayable_reads() {
+        let mir = record::mir_id(&StableId(ContentId([1; 32])));
+        let file = record::span_file_id(Owner([1; 8]), &ZERO);
+        for id in [mir, file, ZERO, record::seen_id()] {
+            let reads = [Fact { id, digest: ZERO }];
+            let (_, bytes) = record::write_read::<Surface, _>(Key::from_id(ZERO), &reads, &[], &[], Global);
+            assert!(matches!(read_slot(SURFACE, ZERO, &Aligned::copy_from(&bytes)), Err(RecordError::Malformed { .. })));
+            let (_, bytes) = record::write_read::<Body, _>(Key::from_id(ZERO), &reads, &[], &[], Global);
+            assert_eq!(read_slot(1, ZERO, &Aligned::copy_from(&bytes)).is_ok(), id == record::seen_id());
+        }
+    }
+
+    #[test]
+    fn a_surface_cannot_publish_another_units_rows() {
+        proof::scope(|snap| {
+            let mut memo = RecordsOnly;
+            let units = [plan(Bodies::Asked, 1)];
+            let request = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
+            let surface = Key::from_id(ZERO);
+            driver.keyed(0, Key::from_id(ZERO), surface, &[], &[], &[]);
+            let id = record::maker_row(&StableId(ContentId([2; 32])));
+            let (_, bytes) = record::write_read(surface, &[], &[Fact { id, digest: ZERO }], &[], Global);
+            driver.ran_slot(0, SURFACE, &Aligned::copy_from(&bytes));
+            assert!(matches!(driver.next(), Step::Exit(Outcome::Failed { why: Failure::NotMade { .. }, .. })));
+        });
+    }
+
+    #[test]
+    fn failed_demand_reaches_a_surface_through_another_demand() {
+        proof::scope(|snap| {
+            let mut memo = RecordsOnly;
+            let units = [plan(Bodies::NotAsked, 1), plan(Bodies::Asked, 2)];
+            let request = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
+            driver.phase = Phase::Building;
+            driver.complete = 1;
+            driver.units[0].state = UnitState::Complete;
+            driver.units[1].state = UnitState::Surface;
+            for unit in &mut driver.units {
+                unit.slots.push(new_slot(SURFACE_ITEM, ZERO, u32::MAX, Global));
+            }
+            for (slot, waiter) in [(1, Waiter::Probe(0, 2)), (2, Waiter::Settle(1, SURFACE))] {
+                let item = StableId(ContentId([u8::try_from(slot).expect("test slot fits one byte"); 32]));
+                driver.units[0].slots.push(new_slot(item, ZERO, u32::MAX, Global));
+                let mut waiters = Vec::new_in(Global);
+                waiters.push(waiter);
+                driver.demands.push(Demand { unit: 0, item, slot, waiters });
+            }
+            driver.units[0].slots[2].state = SlotState::Demanding;
+            driver.units[1].slots[0].state = SlotState::Demanding;
+            let why = Failure::Task { tag: Body::TAG, unit: 0, failed: TaskFailed::Refused { what: "maker failed" } };
+            driver.slot_failed(0, 1, why.clone());
+            assert!(matches!(driver.next(), Step::Exit(Outcome::Failed { why: cause, .. }) if cause == &why));
+        });
+    }
+
+    #[test]
+    fn a_manifest_cannot_hide_a_surface_read() {
+        let parts = ManifestParts {
+            key: Key::from_id(ZERO), surface_key: ZERO, surface: ZERO, surface_result: ZERO,
+            files: &[], dictionary: &[Fact { id: record::late_id(1, b"ENV"), digest: ZERO }],
+            readers: &[0], reader_at: &[0, 1], surface_shape: &[], made: &[], makers: &[],
+        };
+        let (key, bytes) = record::write_manifest(&parts, Global).expect("encode test manifest");
+        proof::scope(|snap| {
+            let bytes = Aligned::copy_from(&bytes);
+            let hit = proof::hit(snap, key, &bytes).unwrap();
+            assert!(matches!(read_last(&hit, Global), Err(RecordError::Malformed { .. })));
+        });
+    }
+
+    #[test]
+    fn a_chunk_cannot_hide_a_reader_or_wrap_its_shape() {
+        let mut entry = Entry {
+            item: ZERO, key: ZERO, address: ContentId([1; 32]), result: ContentId([2; 32]),
+            shape_at: 0, shape_len: 1, tag: Body::TAG.0, pad: 0, pad2: 0,
+        };
+        for start in [0, u32::MAX] {
+            entry.shape_at = start;
+            let (key, bytes) = record::write_chunk(&ChunkParts {
+                unit: ZERO, file: ZERO, entries: &[entry], shapes: &[0], dictionary: &[record::seen_id()], postings: &[], posting_at: &[0, 0],
+            }, Global).expect("encode test chunk");
+            proof::scope(|snap| {
+                let bytes = Aligned::copy_from(&bytes);
+                let hit = proof::hit(snap, key, &bytes).unwrap();
+                assert!(matches!(read_chunk(&hit, Global), Err(RecordError::Malformed { .. })));
+            });
+        }
+    }
+
+    #[test]
+    fn conflicting_makers_cannot_publish_an_arbitrary_digest() {
+        proof::scope(|snap| {
+            let mut memo = RecordsOnly;
+            let units = [plan(Bodies::Asked, 1)];
+            let request = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::new(snap, &mut memo, Local { workers: 1 }, request, None, Global).unwrap();
+            driver.phase = Phase::Building;
+            let unit = &mut driver.units[0];
+            unit.state = UnitState::Items;
+            for i in 0..3 {
+                let digest = ContentId([i; 32]);
+                let mut slot = new_slot(StableId(digest), ZERO, 0, Global);
+                slot.settles = 1;
+                slot.state = SlotState::Settled;
+                if i != 0 {
+                    slot.made.push(Fact { id: ZERO, digest });
+                }
+                unit.slots.push(slot);
+            }
+            driver.refresh_made(0);
+            assert!(matches!(driver.next(), Step::Exit(Outcome::Failed { why: Failure::TwoDigests { unit: 0, .. }, .. })));
+        });
+    }
 }
 
 #[cfg(test)]
 mod put_bytes_tests {
-    use super::put_bytes;
+    use super::{Failure, put_bytes};
 
     /// A put with no record held stops by name; before, it filed an empty record at the key.
     #[test]
-    #[should_panic(expected = "invariant: a put of a unit manifest is queued only once its record is made")]
     fn a_put_with_no_record_held_stops_not_files_empty_bytes() {
-        let _ = put_bytes(None, "a unit manifest");
+        assert_eq!(put_bytes(None, "missing unit manifest"), Err(Failure::Misused("missing unit manifest")));
     }
 
     /// The cause removed: a held record is filed as it is, unchanged.
     #[test]
     fn a_put_with_its_record_held_files_those_bytes() {
-        assert_eq!(put_bytes(Some(&[1, 2, 3][..]), "a unit manifest"), &[1, 2, 3]);
+        let bytes: &[u8] = &[1, 2, 3];
+        assert_eq!(put_bytes(Some(bytes), "missing unit manifest"), Ok(bytes));
     }
 }

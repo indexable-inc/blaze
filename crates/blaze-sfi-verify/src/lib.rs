@@ -1,4 +1,4 @@
-//! Zero-TCB Lean-4-verified AArch64 SFI binary verifier (`blaze-sfi-verify`).
+//! AArch64 SFI binary verifier mirroring the Lean executable specifications.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` binary checker with:
 //! - zero external dependencies,
@@ -7,9 +7,11 @@
 //! - zero `as` casts,
 //! - Rule-74 private-field proof token [`VerifiedAarch64Blob`] constructible only by the verifier.
 //!
-//! Mirrors `lean/BlazeAarch64/BinaryVerifier.lean` (`verifyAarch64Blob` and master soundness
-//! theorem `verifyAarch64Blob_sound`) bit-for-bit over constants generated directly from
-//! `lean/BlazeAarch64/ExportConstants.lean` ([`constants_gen`]).
+//! `Basic`, `Slh` and `Strict` match the addressing rules of
+//! `lean/BlazeAarch64/BinaryVerifier.lean` bit-for-bit. They admit no extended
+//! register forms or LDUR/STUR. No policy permits LDUR/STUR on SP.
+//! `Uxtw4GiB` and narrow `AndMaskPht` accesses are tenant-only extensions for
+//! `blaze-emit`, outside Lean's soundness theorem. Metering has a separate specification.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -34,14 +36,13 @@ use constants_gen::{
     AARCH64_MSR_SSBS_0, AARCH64_MSR_SSBS_1, AARCH64_NOP, AARCH64_RET_BITS, AARCH64_RET_MASK,
     AARCH64_SB, AARCH64_STR_IMM64_BITS, AARCH64_STR_IMM64_MASK, AARCH64_STR_REG64_BITS,
     AARCH64_STR_REG64_MASK, AARCH64_SUBS_IMM_BITS, AARCH64_SUBS_IMM_MASK, AARCH64_SVC_BITS,
-    AARCH64_SVC_MASK, FUEL_REG, HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, LR_REG, SLICE_BASE_REG,
-    SLICE_LEN_REG, SLICE_MASK_REG, SP_REG, XZR_REG,
+    AARCH64_SVC_MASK, FUEL_REG, HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, HOSTCALL_TABLE_SLOTS,
+    LR_REG, MAX_SFI_FRAME_BYTES, SLICE_BASE_REG, SLICE_LEN_REG, SLICE_MASK_REG, SP_REG, XZR_REG,
 };
 
 /// Verification hardening policy enforced on raw 32-bit AArch64 machine words.
 ///
-/// Mirrors `BlazeAarch64.VerifyPolicy` in `lean/BlazeAarch64/BinaryVerifier.lean` plus SOTA
-/// low-overhead SFI/Spectre-PHT profiles (`Uxtw4GiB`, `AndMaskPht`).
+/// The first three policies mirror `BlazeAarch64.VerifyPolicy`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SfiVerifyPolicy {
     /// Forbidden-instruction rejection + verified `x23` hostcalls + `x27` fuel-metered loops +
@@ -51,21 +52,11 @@ pub enum SfiVerifyPolicy {
     Slh,
     /// `Slh` + mandatory `MSR SSBS, #0` (`0xD503_403F`) at word 1.
     Strict,
-    /// LFI zero-instruction `uxtw` 4 GiB SFI (ASPLOS '24 / LFI-XL):
-    /// accepts zero-preceding-mask AArch64 register-offset `ldr`/`str`/`ldrb`/`strb`/`ldrh`/`strh`
-    /// with `Rn = x26`, `option = 0b010` (`UXTW`), and `S = 0` (unscaled) — plus non-negative
-    /// `ldur`/`stur [x26, #imm9]` (`0 <= imm9 <= 255`) — guaranteeing every tenant address
-    /// `x26 + zero_extend_32(wN)` stays inside `[x26, x26 + 4 GiB)` with 0 extra mask
-    /// instructions. Loudly rejects any `S = 1` scaled shift, non-`UXTW` extension (`sxtw`,
-    /// `sxtx`, `lsl`), negative `ldur`/`stur` offset, or disallowed base register, while enforcing
-    /// all `Basic` control-flow, hostcall, pinned-ABI, and fuel-metering invariants.
+    /// LFI-style 4 GiB slice. All four integer widths may use `[x26, wN, uxtw]`
+    /// without scaling or a preceding guard, or LDUR/STUR with `[x26, #0..255]`.
     Uxtw4GiB,
-    /// Monocle `and`-mask Spectre-PHT policy (ASIA CCS '25):
-    /// verifies power-of-2 tenant slice accesses `[x26, rm]` guarded directly by data-flow
-    /// `and rm, rn, x25` immediately preceding the load/store — defeating Spectre-PHT without
-    /// requiring the 4-word `cmp/b.hs/csel/csdb` SLH sequence — while refusing unmasked
-    /// loads/stores, forbidding any clobber of `x23..x27`/`x30`, and enforcing all `Basic`
-    /// control-flow, hostcall, and fuel-metering invariants.
+    /// Monocle Spectre-PHT mask. All four integer widths require unscaled
+    /// `[x26, xN]` immediately after `and xN, src, x25`. No LDUR/STUR.
     AndMaskPht,
 }
 
@@ -114,7 +105,7 @@ impl<'a> VerifiedAarch64Blob<'a> {
         self.fuel_check_count
     }
 
-    /// Number of verified SFI-guarded tenant slice memory accesses (`ldr`/`str [x26, xN]`).
+    /// Number of verified tenant accesses, including self-contained UXTW and LDUR/STUR forms.
     #[inline]
     pub const fn tenant_mem_count(&self) -> u32 {
         self.tenant_mem_count
@@ -133,7 +124,7 @@ impl<'a> VerifiedAarch64Blob<'a> {
 pub enum SfiVerifyError {
     /// Machine-code blob is empty (`words.is_empty()`).
     EmptyBlob,
-    /// Machine-code blob exceeds Lean's `4 * words.len() < 2^64` (or `i64`) addressability bound.
+    /// Blob address, proof count or cumulative charge exceeds its machine representation.
     BlobTooLarge { len: usize },
     /// Entry word 0 is not `BTI c` (`0xD503_245F`) under `Slh` or `Strict`.
     MissingEntryBtiC { word: u32 },
@@ -153,21 +144,28 @@ pub enum SfiVerifyError {
     ForbiddenIndirectTransfer { index: usize, word: u32 },
     /// `BLR` is not a verified `x23` hostcall trampoline (`ldr x16, [x23, #imm]` followed by `blr x16`).
     UnverifiedHostcallTrampoline { index: usize, word: u32 },
+    /// Invalid SP assignment or unbalanced stack frame.
+    InvalidSpUpdate { index: usize, word: u32 },
+    /// Stack frame exceeds MAX_SFI_FRAME_BYTES.
+    FrameTooLarge { index: usize, word: u32 },
+    /// Stack memory access exceeds the current frame depth.
+    StackAccessOutOfBounds { index: usize, word: u32 },
+    /// Hostcall slot exceeds the verified table bounds.
+    HostcallSlotOutOfBounds { index: usize, word: u32, slot: u16 },
     /// Non-stack, non-slice, non-verified-hostcall memory base register.
     DisallowedMemoryBase { index: usize, word: u32 },
-    /// Instruction writes an immutable pinned sandbox ABI register (`x23, x24, x25, x26, x30`).
+    /// Instruction writes an immutable pinned sandbox ABI register (`x18, x23, x24, x25, x26, x30`).
     PinnedAbiRegModified { index: usize, word: u32, reg: u8 },
     /// Instruction writes the pinned fuel counter `x27` outside a verified fuel decrement.
     UncheckedFuelRegWrite { index: usize, word: u32 },
-    /// Tenant slice register-offset load/store on `x26` lacks an immediate `and rm, _, x25` or
-    /// 4-word SLH (`cmp rm, x24; b.hs; csel rm, rm, xzr, lo; csdb`) guard, or uses a reserved offset reg.
+    /// Missing guard, forbidden offset register or negative LDUR/STUR displacement.
+    /// For an immediate displacement, `offset_reg` is XZR.
     UnprotectedTenantMemory { index: usize, word: u32, offset_reg: u8 },
-    /// Register-offset tenant slice access uses a disallowed extension or scaled shift (`S = 1`
-    /// or non-`UXTW` under `Uxtw4GiB`; `S = 1` or non-`LSL` under `AndMaskPht`).
+    /// Register-offset width, extension or scale forbidden by this policy.
     InvalidUxtwExtension { index: usize, word: u32, option: u8, scaled: bool },
     /// Relative branch targets an index outside `0..words.len()`.
     BranchOutOfBounds { index: usize, word: u32, target: i64 },
-    /// Relative branch jumps into the interior of a multi-word security, fuel, or hostcall guard.
+    /// Relative branch reenters a framed prologue or enters a guard or epilogue mid-sequence.
     BranchIntoGuardInterior { index: usize, word: u32, target: usize },
     /// Backward branch (`delta <= 0`) is not immediately preceded by a verified `x27` fuel check.
     UnmeteredBackwardBranch { index: usize, word: u32 },
@@ -188,7 +186,7 @@ impl SfiVerifyError {
     pub const fn reason(&self) -> &'static str {
         match *self {
             Self::EmptyBlob => "empty AArch64 code blob",
-            Self::BlobTooLarge { .. } => "AArch64 code blob exceeds addressability bound",
+            Self::BlobTooLarge { .. } => "AArch64 code blob exceeds address or counter bounds",
             Self::MissingEntryBtiC { .. } => "entry word 0 must be BTI c (0xD503_245F)",
             Self::MissingEntryMsrSsbs0 { .. } => "entry word 1 must be MSR SSBS, #0 (0xD503_403F)",
             Self::MissingEntrySb { .. } => "hardened metered entry must end its prefix with SB",
@@ -201,24 +199,28 @@ impl SfiVerifyError {
             Self::UnverifiedHostcallTrampoline { .. } => {
                 "BLR must be x16 immediately preceded by ldr x16, [x23, #imm]"
             }
+            Self::InvalidSpUpdate { .. } => "invalid SP assignment or unbalanced stack frame",
+            Self::FrameTooLarge { .. } => "stack frame exceeds MAX_SFI_FRAME_BYTES",
+            Self::StackAccessOutOfBounds { .. } => "stack memory access exceeds the current frame depth",
+            Self::HostcallSlotOutOfBounds { .. } => "hostcall slot exceeds the verified table bounds",
             Self::DisallowedMemoryBase { .. } => {
                 "memory access must target SP, x26 slice base, or verified x23 hostcall slot"
             }
             Self::PinnedAbiRegModified { .. } => {
-                "modification of immutable pinned ABI register (x23/x24/x25/x26/x30)"
+                "modification of immutable pinned ABI register (x18/x23/x24/x25/x26/x30)"
             }
             Self::UncheckedFuelRegWrite { .. } => {
                 "modification of fuel register x27 outside a verified decrement and trap guard"
             }
             Self::UnprotectedTenantMemory { .. } => {
-                "tenant slice memory access lacks mask (and x25) or SLH (cmp+b.hs+csel+csdb) guard"
+                "tenant slice memory access has a forbidden offset or lacks its required guard"
             }
             Self::InvalidUxtwExtension { .. } => {
-                "tenant register-offset memory access uses forbidden scale (S=1) or extension mode"
+                "tenant register-offset memory access uses an unsupported width, scale or extension"
             }
             Self::BranchOutOfBounds { .. } => "branch target lies outside code blob",
             Self::BranchIntoGuardInterior { .. } => {
-                "branch jumps into interior of security/fuel/hostcall guard"
+                "branch reenters a framed prologue or bypasses a guard or epilogue entry"
             }
             Self::UnmeteredBackwardBranch { .. } => {
                 "backward branch lacks preceding subs x27, x27, #w + b.le brk fuel guard"
@@ -242,6 +244,10 @@ impl SfiVerifyError {
             | Self::UnknownInstruction { index, .. }
             | Self::ForbiddenIndirectTransfer { index, .. }
             | Self::UnverifiedHostcallTrampoline { index, .. }
+            | Self::InvalidSpUpdate { index, .. }
+            | Self::FrameTooLarge { index, .. }
+            | Self::StackAccessOutOfBounds { index, .. }
+            | Self::HostcallSlotOutOfBounds { index, .. }
             | Self::DisallowedMemoryBase { index, .. }
             | Self::PinnedAbiRegModified { index, .. }
             | Self::UncheckedFuelRegWrite { index, .. }
@@ -270,6 +276,10 @@ impl SfiVerifyError {
             | Self::UnknownInstruction { word, .. }
             | Self::ForbiddenIndirectTransfer { word, .. }
             | Self::UnverifiedHostcallTrampoline { word, .. }
+            | Self::InvalidSpUpdate { word, .. }
+            | Self::FrameTooLarge { word, .. }
+            | Self::StackAccessOutOfBounds { word, .. }
+            | Self::HostcallSlotOutOfBounds { word, .. }
             | Self::DisallowedMemoryBase { word, .. }
             | Self::PinnedAbiRegModified { word, .. }
             | Self::UncheckedFuelRegWrite { word, .. }
@@ -294,14 +304,15 @@ impl SfiVerifyError {
 #[inline]
 const fn bits_u8(w: u32, lsb: u32, width: u32) -> u8 {
     let mask = (1u32 << width) - 1;
-    ((w >> lsb) & mask).to_le_bytes()[0]
+    let [low, ..] = ((w >> lsb) & mask).to_le_bytes();
+    low
 }
 
 #[inline]
 const fn bits_u16(w: u32, lsb: u32, width: u32) -> u16 {
     let mask = (1u32 << width) - 1;
-    let b = ((w >> lsb) & mask).to_le_bytes();
-    u16::from_le_bytes([b[0], b[1]])
+    let [lo, hi, ..] = ((w >> lsb) & mask).to_le_bytes();
+    u16::from_le_bytes([lo, hi])
 }
 
 #[inline]
@@ -313,13 +324,13 @@ const fn bits_u32(w: u32, lsb: u32, width: u32) -> u32 {
 #[inline]
 const fn sign_extend_i64(val: u32, width: u32) -> i64 {
     let shift = 64 - width;
-    let b = val.to_le_bytes();
-    let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
-    ((v << shift).cast_signed()) >> shift
+    let [a, b, c, d] = val.to_le_bytes();
+    let v = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
+    i64::from_le_bytes((v << shift).to_le_bytes()) >> shift
 }
 
 // -----------------------------------------------------------------------------
-// Exact Lean-4 `Armv8Isa.decode` Mirror
+// Lean decoder and tenant-slice extensions
 // -----------------------------------------------------------------------------
 
 /// AArch64 condition codes (exact 4-bit Armv8-A encodings).
@@ -328,41 +339,28 @@ const COND_LO: u8 = 0b0011;
 const COND_LE: u8 = 0b1101;
 
 const OUT_OF_FUEL_BRK: u32 = AARCH64_BRK_BITS | (0xfe12 << 5);
+const DIV_ZERO_BRK: u32 = AARCH64_BRK_BITS | (0xff00 << 5);
+const DIV_OVERFLOW_BRK: u32 = AARCH64_BRK_BITS | (0xff01 << 5);
+// The emitter also uses UNREACHABLE for the dedicated SLH bounds trap.
 const SFI_BOUNDS_BRK: u32 = AARCH64_BRK_BITS | (0xff02 << 5);
 
 /// AArch64 register-offset load/store extension `option` field (bits `15:13`).
 const EXT_OPT_UXTW: u8 = 0b010;
 const EXT_OPT_LSL: u8 = 0b011;
-const EXT_OPT_SXTW: u8 = 0b110;
-const EXT_OPT_SXTX: u8 = 0b111;
 
-/// Load/Store Register (register offset, integer GPR `VR=0`, all 4 widths `size=00..11`).
-///
-/// Format: `size[31:30] | 111 | 0 | 00 | opc[23:22] | 1 | Rm[20:16] | option[15:13] | S[12] | 10 | Rn[9:5] | Rt[4:0]`.
-const AARCH64_MEM_REG_EXT_MASK: u32 = 0x3FE0_0C00;
+// Integer transfers only. Bits 31:30 encode width, which does not change
+// the tenant offset rule. Bits 11:10 exclude writeback and unprivileged forms.
+const AARCH64_MEM_OFFSET_MASK: u32 = 0x3FE0_0C00;
 const AARCH64_LDR_REG_EXT_BITS: u32 = 0x3860_0800;
 const AARCH64_STR_REG_EXT_BITS: u32 = 0x3820_0800;
-
-/// Load/Store Register (unscaled signed 9-bit immediate `LDUR`/`STUR`, integer GPR `VR=0`, all 4 widths).
-///
-/// Format: `size[31:30] | 111 | 0 | 00 | opc[23:22] | 0 | imm9[20:12] | 00 | Rn[9:5] | Rt[4:0]`.
-const AARCH64_MEM_UNSCALED_MASK: u32 = 0x3FE0_0C00;
 const AARCH64_LDUR_BITS: u32 = 0x3840_0000;
 const AARCH64_STUR_BITS: u32 = 0x3800_0000;
 
-#[inline]
-const fn is_valid_mem_ext_option(option: u8) -> bool {
-    option == EXT_OPT_UXTW
-        || option == EXT_OPT_LSL
-        || option == EXT_OPT_SXTW
-        || option == EXT_OPT_SXTX
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArmInst {
-    AddImm { rd: u8 },
+    AddImm { rd: u8, rn: u8, imm12: u16, lsl12: bool },
     AddsImm { rd: u8 },
-    SubImm { rd: u8 },
+    SubImm { rd: u8, rn: u8, imm12: u16, lsl12: bool },
     SubsImm { rd: u8, rn: u8, imm12: u16, lsl12: bool },
     Movz { rd: u8 },
     Movk { rd: u8 },
@@ -380,20 +378,20 @@ enum ArmInst {
     Udiv { rd: u8 },
     Sdiv { rd: u8 },
     Csel { rd: u8, rn: u8, rm: u8, cond: u8 },
-    LdrImm64 { rt: u8, rn: u8 },
-    StrImm64 { rn: u8 },
+    LdrImm64 { rt: u8, rn: u8, imm12: u16 },
+    StrImm64 { rn: u8, imm12: u16 },
     LdrReg64 { rt: u8, rn: u8, rm: u8 },
     StrReg64 { rn: u8, rm: u8 },
     LdrRegExt { rt: u8, rn: u8, rm: u8, option: u8, scaled: bool },
     StrRegExt { rn: u8, rm: u8, option: u8, scaled: bool },
     Ldur { rt: u8, rn: u8, imm9: i64 },
     Stur { rn: u8, imm9: i64 },
-    LdrbImm { rt: u8, rn: u8 },
-    StrbImm { rn: u8 },
-    StpPre64 { rn: u8 },
-    LdpPost64 { rt: u8, rt2: u8, rn: u8 },
-    StpOff64 { rn: u8 },
-    LdpOff64 { rt: u8, rt2: u8, rn: u8 },
+    LdrbImm { rt: u8, rn: u8, imm12: u16 },
+    StrbImm { rn: u8, imm12: u16 },
+    StpPre64 { rn: u8, imm7: i64 },
+    LdpPost64 { rt: u8, rt2: u8, rn: u8, imm7: i64 },
+    StpOff64 { rn: u8, imm7: i64 },
+    LdpOff64 { rt: u8, rt2: u8, rn: u8, imm7: i64 },
     B { delta: i64 },
     Bl,
     BCond { cond: u8, delta: i64 },
@@ -410,7 +408,8 @@ enum ArmInst {
     Brk,
 }
 
-/// Exact 1-to-1 mirror of `BlazeAarch64.decode` in `lean/BlazeAarch64/Armv8Isa.lean`.
+/// Decode canonical 64-bit LSL before the broader tenant encodings.
+/// Preserve even unsupported option bits for precise policy errors.
 const fn decode(w: u32) -> Option<ArmInst> {
     if w == AARCH64_NOP {
         Some(ArmInst::Nop)
@@ -450,11 +449,21 @@ const fn decode(w: u32) -> Option<ArmInst> {
     } else if bits_u32(w, 23, 9) == 0b1_1110_0101 {
         Some(ArmInst::Movk { rd: bits_u8(w, 0, 5) })
     } else if bits_u32(w, 23, 9) == 0b1_0010_0010 {
-        Some(ArmInst::AddImm { rd: bits_u8(w, 0, 5) })
+        Some(ArmInst::AddImm {
+            rd: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+            lsl12: bits_u8(w, 22, 1) == 1,
+        })
     } else if bits_u32(w, 23, 9) == 0b1_0110_0010 {
         Some(ArmInst::AddsImm { rd: bits_u8(w, 0, 5) })
     } else if bits_u32(w, 23, 9) == 0b1_1010_0010 {
-        Some(ArmInst::SubImm { rd: bits_u8(w, 0, 5) })
+        Some(ArmInst::SubImm {
+            rd: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+            lsl12: bits_u8(w, 22, 1) == 1,
+        })
     } else if (w & AARCH64_SUBS_IMM_MASK) == AARCH64_SUBS_IMM_BITS {
         Some(ArmInst::SubsImm {
             rd: bits_u8(w, 0, 5),
@@ -504,13 +513,27 @@ const fn decode(w: u32) -> Option<ArmInst> {
             cond: bits_u8(w, 12, 4),
         })
     } else if (w & AARCH64_LDR_IMM64_MASK) == AARCH64_LDR_IMM64_BITS {
-        Some(ArmInst::LdrImm64 { rt: bits_u8(w, 0, 5), rn: bits_u8(w, 5, 5) })
+        Some(ArmInst::LdrImm64 {
+            rt: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+        })
     } else if (w & AARCH64_STR_IMM64_MASK) == AARCH64_STR_IMM64_BITS {
-        Some(ArmInst::StrImm64 { rn: bits_u8(w, 5, 5) })
+        Some(ArmInst::StrImm64 {
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+        })
     } else if bits_u32(w, 22, 10) == 0b00_1110_0101 {
-        Some(ArmInst::LdrbImm { rt: bits_u8(w, 0, 5), rn: bits_u8(w, 5, 5) })
+        Some(ArmInst::LdrbImm {
+            rt: bits_u8(w, 0, 5),
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+        })
     } else if bits_u32(w, 22, 10) == 0b00_1110_0100 {
-        Some(ArmInst::StrbImm { rn: bits_u8(w, 5, 5) })
+        Some(ArmInst::StrbImm {
+            rn: bits_u8(w, 5, 5),
+            imm12: bits_u16(w, 10, 12),
+        })
     } else if (w & AARCH64_LDR_REG64_MASK) == AARCH64_LDR_REG64_BITS {
         Some(ArmInst::LdrReg64 {
             rt: bits_u8(w, 0, 5),
@@ -519,51 +542,50 @@ const fn decode(w: u32) -> Option<ArmInst> {
         })
     } else if (w & AARCH64_STR_REG64_MASK) == AARCH64_STR_REG64_BITS {
         Some(ArmInst::StrReg64 { rn: bits_u8(w, 5, 5), rm: bits_u8(w, 16, 5) })
-    } else if (w & AARCH64_MEM_REG_EXT_MASK) == AARCH64_LDR_REG_EXT_BITS
-        && is_valid_mem_ext_option(bits_u8(w, 13, 3))
-    {
-        Some(ArmInst::LdrRegExt {
-            rt: bits_u8(w, 0, 5),
-            rn: bits_u8(w, 5, 5),
-            rm: bits_u8(w, 16, 5),
-            option: bits_u8(w, 13, 3),
-            scaled: bits_u8(w, 12, 1) == 1,
-        })
-    } else if (w & AARCH64_MEM_REG_EXT_MASK) == AARCH64_STR_REG_EXT_BITS
-        && is_valid_mem_ext_option(bits_u8(w, 13, 3))
-    {
-        Some(ArmInst::StrRegExt {
-            rn: bits_u8(w, 5, 5),
-            rm: bits_u8(w, 16, 5),
-            option: bits_u8(w, 13, 3),
-            scaled: bits_u8(w, 12, 1) == 1,
-        })
-    } else if (w & AARCH64_MEM_UNSCALED_MASK) == AARCH64_LDUR_BITS {
-        Some(ArmInst::Ldur {
-            rt: bits_u8(w, 0, 5),
-            rn: bits_u8(w, 5, 5),
-            imm9: sign_extend_i64(bits_u32(w, 12, 9), 9),
-        })
-    } else if (w & AARCH64_MEM_UNSCALED_MASK) == AARCH64_STUR_BITS {
-        Some(ArmInst::Stur {
-            rn: bits_u8(w, 5, 5),
-            imm9: sign_extend_i64(bits_u32(w, 12, 9), 9),
-        })
+    } else if matches!(
+        w & AARCH64_MEM_OFFSET_MASK,
+        AARCH64_LDR_REG_EXT_BITS | AARCH64_STR_REG_EXT_BITS
+    ) {
+        let rn = bits_u8(w, 5, 5);
+        let rm = bits_u8(w, 16, 5);
+        let option = bits_u8(w, 13, 3);
+        let scaled = bits_u8(w, 12, 1) != 0;
+        if w & AARCH64_MEM_OFFSET_MASK == AARCH64_LDR_REG_EXT_BITS {
+            Some(ArmInst::LdrRegExt { rt: bits_u8(w, 0, 5), rn, rm, option, scaled })
+        } else {
+            Some(ArmInst::StrRegExt { rn, rm, option, scaled })
+        }
+    } else if matches!(w & AARCH64_MEM_OFFSET_MASK, AARCH64_LDUR_BITS | AARCH64_STUR_BITS) {
+        let rn = bits_u8(w, 5, 5);
+        let imm9 = sign_extend_i64(bits_u32(w, 12, 9), 9);
+        if w & AARCH64_MEM_OFFSET_MASK == AARCH64_LDUR_BITS {
+            Some(ArmInst::Ldur { rt: bits_u8(w, 0, 5), rn, imm9 })
+        } else {
+            Some(ArmInst::Stur { rn, imm9 })
+        }
     } else if bits_u32(w, 22, 10) == 0b10_1010_0110 {
-        Some(ArmInst::StpPre64 { rn: bits_u8(w, 5, 5) })
+        Some(ArmInst::StpPre64 {
+            rn: bits_u8(w, 5, 5),
+            imm7: sign_extend_i64(bits_u32(w, 15, 7), 7),
+        })
     } else if bits_u32(w, 22, 10) == 0b10_1010_0011 {
         Some(ArmInst::LdpPost64 {
             rt: bits_u8(w, 0, 5),
             rt2: bits_u8(w, 10, 5),
             rn: bits_u8(w, 5, 5),
+            imm7: sign_extend_i64(bits_u32(w, 15, 7), 7),
         })
     } else if bits_u32(w, 22, 10) == 0b10_1010_0100 {
-        Some(ArmInst::StpOff64 { rn: bits_u8(w, 5, 5) })
+        Some(ArmInst::StpOff64 {
+            rn: bits_u8(w, 5, 5),
+            imm7: sign_extend_i64(bits_u32(w, 15, 7), 7),
+        })
     } else if bits_u32(w, 22, 10) == 0b10_1010_0101 {
         Some(ArmInst::LdpOff64 {
             rt: bits_u8(w, 0, 5),
             rt2: bits_u8(w, 10, 5),
             rn: bits_u8(w, 5, 5),
+            imm7: sign_extend_i64(bits_u32(w, 15, 7), 7),
         })
     } else {
         None
@@ -571,7 +593,7 @@ const fn decode(w: u32) -> Option<ArmInst> {
 }
 
 // -----------------------------------------------------------------------------
-// Exact Lean-4 `BinaryVerifier.lean` Predicates
+// Binary verifier predicates
 // -----------------------------------------------------------------------------
 
 #[inline]
@@ -586,7 +608,8 @@ const fn is_mrs_word(w: u32) -> bool {
 
 #[inline]
 const fn is_pinned_abi_reg(r: u8) -> bool {
-    r == HOSTCALL_TABLE_REG
+    r == 18 // platform register, including shadow call stack ABIs
+        || r == HOSTCALL_TABLE_REG
         || r == SLICE_BASE_REG
         || r == SLICE_MASK_REG
         || r == SLICE_LEN_REG
@@ -601,14 +624,13 @@ const fn is_reserved_reg(r: u8) -> bool {
 #[inline]
 const fn is_hostcall_load_word(w: u32) -> bool {
     (w & AARCH64_HOSTCALL_LDR_MASK) == AARCH64_HOSTCALL_LDR_BITS
+        && bits_u16(w, 10, 12) < HOSTCALL_TABLE_SLOTS
 }
 
 #[inline]
 fn is_hostcall_trampoline_start(words: &[u32], i: usize) -> bool {
-    match (words.get(i), words.get(i.wrapping_add(1))) {
-        (Some(&w0), Some(&w1)) => is_hostcall_load_word(w0) && w1 == AARCH64_HOSTCALL_BLR,
-        _ => false,
-    }
+    words.get(i).is_some_and(|&w| is_hostcall_load_word(w))
+        && words.get(i + 1) == Some(&AARCH64_HOSTCALL_BLR)
 }
 
 #[inline]
@@ -620,61 +642,37 @@ fn is_verified_hostcall_blr_at(words: &[u32], i: usize) -> bool {
 }
 
 #[inline]
-const fn is_stack_only_mem(inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
-    match inst {
-        ArmInst::LdrImm64 { rn, .. }
-        | ArmInst::StrImm64 { rn }
-        | ArmInst::LdrbImm { rn, .. }
-        | ArmInst::StrbImm { rn }
-        | ArmInst::StpPre64 { rn }
-        | ArmInst::LdpPost64 { rn, .. }
-        | ArmInst::StpOff64 { rn }
-        | ArmInst::LdpOff64 { rn, .. } => rn == SP_REG,
-        ArmInst::Ldur { rn, .. } | ArmInst::Stur { rn, .. } => {
-            rn == SP_REG || (matches!(policy, SfiVerifyPolicy::Uxtw4GiB) && rn == SLICE_BASE_REG)
-        }
-        ArmInst::LdrReg64 { rn, .. }
-        | ArmInst::StrReg64 { rn, .. }
-        | ArmInst::LdrRegExt { rn, .. }
-        | ArmInst::StrRegExt { rn, .. } => rn == SLICE_BASE_REG,
-        _ => true,
-    }
-}
-
-#[inline]
 const fn is_hostcall_load_inst(inst: ArmInst) -> bool {
-    matches!(inst, ArmInst::LdrImm64 { rt, rn } if rt == HOSTCALL_SCRATCH_REG && rn == HOSTCALL_TABLE_REG)
-}
-
-#[inline]
-fn is_allowed_mem_at(words: &[u32], i: usize, inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
-    is_stack_only_mem(inst, policy)
-        || (is_hostcall_load_inst(inst) && is_hostcall_trampoline_start(words, i))
+    matches!(inst, ArmInst::LdrImm64 { rt: HOSTCALL_SCRATCH_REG, rn: HOSTCALL_TABLE_REG, imm12 }
+        if imm12 < HOSTCALL_TABLE_SLOTS)
 }
 
 #[inline]
 const fn branch_delta(inst: ArmInst) -> Option<i64> {
-    match inst {
-        ArmInst::B { delta }
+    if let ArmInst::B { delta }
         | ArmInst::BCond { delta, .. }
         | ArmInst::Cbz { delta }
-        | ArmInst::Cbnz { delta } => Some(delta),
-        _ => None,
+        | ArmInst::Cbnz { delta } = inst
+    {
+        Some(delta)
+    } else {
+        None
     }
 }
 
 #[inline]
 const fn fuel_decrement(inst: ArmInst) -> Option<u16> {
-    match inst {
-        ArmInst::SubsImm { rd: FUEL_REG, rn: FUEL_REG, imm12, lsl12: false } if imm12 != 0 => {
-            Some(imm12)
+    if let ArmInst::SubsImm { rd: FUEL_REG, rn: FUEL_REG, imm12, lsl12: false } = inst {
+        if imm12 != 0 {
+            return Some(imm12);
         }
-        _ => None,
     }
+    None
 }
 
 fn branch_target(i: usize, delta: i64) -> Option<i64> {
-    i64::try_from(i).ok()?.checked_add(delta)
+    let Ok(index) = i64::try_from(i) else { return None };
+    index.checked_add(delta)
 }
 
 fn fuel_check_cost(words: &[u32], i: usize, instruction_metered: bool) -> Option<u16> {
@@ -683,7 +681,7 @@ fn fuel_check_cost(words: &[u32], i: usize, instruction_metered: bool) -> Option
     let ArmInst::BCond { cond, delta } = decode(*words.get(next)?)? else {
         return None;
     };
-    let target = usize::try_from(branch_target(next, delta)?).ok()?;
+    let Ok(target) = usize::try_from(branch_target(next, delta)?) else { return None };
     let word = *words.get(target)?;
     if instruction_metered {
         (cond == COND_LO && word == OUT_OF_FUEL_BRK).then_some(cost)
@@ -707,11 +705,12 @@ fn is_backward_branch_at(words: &[u32], i: usize) -> bool {
 
 #[inline]
 const fn tenant_mem_off_reg(inst: ArmInst) -> Option<u8> {
-    match inst {
-        ArmInst::LdrReg64 { rn, rm, .. } | ArmInst::StrReg64 { rn, rm } if rn == SLICE_BASE_REG => {
-            Some(rm)
-        }
-        _ => None,
+    if let ArmInst::LdrReg64 { rn: SLICE_BASE_REG, rm, .. }
+        | ArmInst::StrReg64 { rn: SLICE_BASE_REG, rm } = inst
+    {
+        Some(rm)
+    } else {
+        None
     }
 }
 
@@ -762,98 +761,48 @@ fn is_slh_tenant_mem_at(words: &[u32], idx: usize) -> bool {
     }
 }
 
-#[inline]
-const fn is_guarded_tenant_mem(inst: ArmInst, policy: SfiVerifyPolicy) -> bool {
+fn is_guard_interior(
+    words: &[u32],
+    j: usize,
+    policy: SfiVerifyPolicy,
+    instruction_metered: bool,
+) -> bool {
+    if j.checked_sub(1).is_some_and(|prev| fuel_check_cost(words, prev, instruction_metered).is_some())
+        || (!instruction_metered && is_backward_branch_at(words, j))
+        || is_verified_hostcall_blr_at(words, j)
+    {
+        return true;
+    }
+    let Some(inst) = words.get(j).copied().and_then(decode) else {
+        return false;
+    };
     match policy {
-        // Under `Uxtw4GiB`, `[x26, wN, uxtw]` and non-negative `ldur`/`stur [x26, #imm9]` are
-        // single-instruction self-contained accesses with zero preceding guard words.
+        // Neither UXTW nor immediate offsets depend on a preceding instruction.
         SfiVerifyPolicy::Uxtw4GiB => false,
-        SfiVerifyPolicy::AndMaskPht => match inst {
-            ArmInst::LdrReg64 { rn, .. } | ArmInst::StrReg64 { rn, .. } => rn == SLICE_BASE_REG,
-            ArmInst::LdrRegExt { rn, option, scaled, .. }
-            | ArmInst::StrRegExt { rn, option, scaled, .. } => {
-                rn == SLICE_BASE_REG && option == EXT_OPT_LSL && !scaled
-            }
-            _ => false,
-        },
+        SfiVerifyPolicy::AndMaskPht => {
+            tenant_mem_off_reg(inst).is_some() || matches!(
+                inst,
+                ArmInst::LdrRegExt { rn: SLICE_BASE_REG, option: EXT_OPT_LSL, scaled: false, .. }
+                | ArmInst::StrRegExt { rn: SLICE_BASE_REG, option: EXT_OPT_LSL, scaled: false, .. }
+            )
+        }
         SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
+            // j indexes a u32 slice, so these lookaheads fit usize.
             tenant_mem_off_reg(inst).is_some()
+                || is_slh_tenant_mem_at(words, j + 1)
+                || is_slh_tenant_mem_at(words, j + 2)
+                || is_slh_tenant_mem_at(words, j + 3)
         }
     }
 }
 
-fn is_guard_interior(words: &[u32], j: usize, policy: SfiVerifyPolicy, instruction_metered: bool) -> bool {
-    if let Some(prev) = j.checked_sub(1)
-        && fuel_check_cost(words, prev, instruction_metered).is_some()
-    {
-        return true;
-    }
-    if !instruction_metered && is_backward_branch_at(words, j) {
-        return true;
-    }
-    if is_verified_hostcall_blr_at(words, j) {
-        return true;
-    }
-    if let Some(&w) = words.get(j)
-        && let Some(inst) = decode(w)
-        && is_guarded_tenant_mem(inst, policy)
-    {
-        return true;
-    }
-    if matches!(policy, SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict) {
-        if let Some(j1) = j.checked_add(1)
-            && is_slh_tenant_mem_at(words, j1)
-        {
-            return true;
-        }
-        if let Some(j2) = j.checked_add(2)
-            && is_slh_tenant_mem_at(words, j2)
-        {
-            return true;
-        }
-        if let Some(j3) = j.checked_add(3)
-            && is_slh_tenant_mem_at(words, j3)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Up to 3 architectural GPRs written by `inst` (exact mirror of Lean's `writtenGprs`).
-struct WrittenGprs {
-    regs: [u8; 3],
-    len: usize,
-}
-
-impl WrittenGprs {
-    const fn empty() -> Self {
-        Self { regs: [0; 3], len: 0 }
-    }
-
-    const fn one(r0: u8) -> Self {
-        Self { regs: [r0, 0, 0], len: 1 }
-    }
-
-    const fn two(r0: u8, r1: u8) -> Self {
-        Self { regs: [r0, r1, 0], len: 2 }
-    }
-
-    const fn three(r0: u8, r1: u8, r2: u8) -> Self {
-        Self { regs: [r0, r1, r2], len: 3 }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        self.regs.get(..self.len).unwrap_or(&[])
-    }
-}
-
-const fn written_gprs(inst: ArmInst) -> WrittenGprs {
+/// Lean's writtenGprs, padded with XZR (never pinned or fuel). SP writeback
+/// also encodes as 31 and is checked separately by FrameScan.
+const fn written_gprs(inst: ArmInst) -> [u8; 3] {
     match inst {
-        ArmInst::AddImm { rd }
+        ArmInst::AddImm { rd, .. }
         | ArmInst::AddsImm { rd }
-        | ArmInst::SubImm { rd }
+        | ArmInst::SubImm { rd, .. }
         | ArmInst::SubsImm { rd, .. }
         | ArmInst::Movz { rd }
         | ArmInst::Movk { rd }
@@ -870,28 +819,16 @@ const fn written_gprs(inst: ArmInst) -> WrittenGprs {
         | ArmInst::Madd { rd }
         | ArmInst::Udiv { rd }
         | ArmInst::Sdiv { rd }
-        | ArmInst::Csel { rd, .. } => WrittenGprs::one(rd),
+        | ArmInst::Csel { rd, .. } => [rd, XZR_REG, XZR_REG],
         ArmInst::LdrImm64 { rt, .. }
         | ArmInst::LdrReg64 { rt, .. }
         | ArmInst::LdrRegExt { rt, .. }
         | ArmInst::Ldur { rt, .. }
-        | ArmInst::LdrbImm { rt, .. } => WrittenGprs::one(rt),
-        ArmInst::StpPre64 { rn } => {
-            if rn == SP_REG {
-                WrittenGprs::empty()
-            } else {
-                WrittenGprs::one(rn)
-            }
-        }
-        ArmInst::LdpPost64 { rt, rt2, rn } => {
-            if rn == SP_REG {
-                WrittenGprs::two(rt, rt2)
-            } else {
-                WrittenGprs::three(rt, rt2, rn)
-            }
-        }
-        ArmInst::LdpOff64 { rt, rt2, .. } => WrittenGprs::two(rt, rt2),
-        ArmInst::Bl | ArmInst::Blr { .. } => WrittenGprs::one(LR_REG),
+        | ArmInst::LdrbImm { rt, .. } => [rt, XZR_REG, XZR_REG],
+        ArmInst::StpPre64 { rn, .. } => [rn, XZR_REG, XZR_REG],
+        ArmInst::LdpPost64 { rt, rt2, rn, .. } => [rt, rt2, rn],
+        ArmInst::LdpOff64 { rt, rt2, .. } => [rt, rt2, XZR_REG],
+        ArmInst::Bl | ArmInst::Blr { .. } => [LR_REG, XZR_REG, XZR_REG],
         ArmInst::StrImm64 { .. }
         | ArmInst::StrReg64 { .. }
         | ArmInst::StrRegExt { .. }
@@ -909,22 +846,233 @@ const fn written_gprs(inst: ArmInst) -> WrittenGprs {
         | ArmInst::Sb
         | ArmInst::BtiC
         | ArmInst::MsrSsbs { .. }
-        | ArmInst::Brk => WrittenGprs::empty(),
+        | ArmInst::Brk => [XZR_REG; 3],
     }
+}
+
+/// Positive for allocation, negative for release. The largest shifted imm12 is < 2^24.
+fn depth_change(inst: ArmInst) -> i64 {
+    if let ArmInst::SubImm { rd: SP_REG, rn: SP_REG, imm12, lsl12 }
+        | ArmInst::AddImm { rd: SP_REG, rn: SP_REG, imm12, lsl12 } = inst
+    {
+        let bytes = i64::from(imm12) << if lsl12 { 12 } else { 0 };
+        if matches!(inst, ArmInst::SubImm { .. }) { bytes } else { -bytes }
+    } else if let ArmInst::StpPre64 { rn: SP_REG, imm7 }
+        | ArmInst::LdpPost64 { rn: SP_REG, imm7, .. } = inst
+    {
+        -8 * imm7
+    } else {
+        0
+    }
+}
+
+struct FrameScan {
+    prologue_end: usize,
+    frame_bytes: i64,
+    depth: i64,
+}
+
+impl FrameScan {
+    fn new(words: &[u32]) -> Result<Self, SfiVerifyError> {
+        let mut frame = Self { prologue_end: 0, frame_bytes: 0, depth: 0 };
+        for (index, &word) in words.iter().enumerate() {
+            // This pass only sizes the frame. The ordered scan below reports
+            // every undecodable word with its specific diagnostic.
+            let Some(inst) = decode(word) else { continue };
+            let change = depth_change(inst);
+            if change > 0 && matches!(inst, ArmInst::SubImm { .. } | ArmInst::StpPre64 { .. }) {
+                frame.frame_bytes += change;
+                if frame.frame_bytes > i64::from(MAX_SFI_FRAME_BYTES) {
+                    return Err(SfiVerifyError::FrameTooLarge { index, word });
+                }
+                frame.prologue_end = index + 1;
+            }
+        }
+        Ok(frame)
+    }
+
+    /// At body entries the depth is exactly frame_bytes. Only RET can end a
+    /// release sequence, so the next (non-fallthrough) block starts at full depth.
+    fn check(
+        &mut self,
+        words: &[u32],
+        index: usize,
+        word: u32,
+        inst: ArmInst,
+        instruction_metered: bool,
+    ) -> Result<(), SfiVerifyError> {
+        let invalid = SfiVerifyError::InvalidSpUpdate { index, word };
+        let bad_base = SfiVerifyError::DisallowedMemoryBase { index, word };
+        let prologue = index < self.prologue_end;
+        let change = depth_change(inst);
+        let after = self.depth + change;
+        if after < 0 || after > self.frame_bytes || (prologue && change < 0) {
+            return Err(invalid);
+        }
+        let stack = |rn: u8, offset: i64, size: i64, depth: i64| {
+            if rn != SP_REG {
+                Err(bad_base)
+            } else if offset < 0 || offset + size > depth {
+                Err(SfiVerifyError::StackAccessOutOfBounds { index, word })
+            } else {
+                Ok(())
+            }
+        };
+        match inst {
+            ArmInst::AddImm { rd, rn, .. } | ArmInst::SubImm { rd, rn, .. } => {
+                if rd == SP_REG && rn != SP_REG {
+                    return Err(invalid);
+                }
+            }
+            ArmInst::StpPre64 { rn, imm7 } => {
+                if imm7 >= 0 || !prologue {
+                    return Err(invalid);
+                }
+                stack(rn, 0, 16, after)?;
+            }
+            ArmInst::LdpPost64 { rn, imm7, .. } => {
+                if imm7 <= 0 {
+                    return Err(invalid);
+                }
+                stack(rn, 0, 16, self.depth)?;
+            }
+            ArmInst::StpOff64 { rn, imm7 } | ArmInst::LdpOff64 { rn, imm7, .. } => {
+                stack(rn, imm7 * 8, 16, self.depth)?;
+            }
+            ArmInst::LdrImm64 { rn: HOSTCALL_TABLE_REG, imm12: slot, .. } => {
+                if slot >= HOSTCALL_TABLE_SLOTS {
+                    return Err(SfiVerifyError::HostcallSlotOutOfBounds { index, word, slot });
+                }
+                if !is_hostcall_load_inst(inst) || !is_hostcall_trampoline_start(words, index) {
+                    return Err(bad_base);
+                }
+            }
+            ArmInst::LdrImm64 { rn, imm12, .. } | ArmInst::StrImm64 { rn, imm12 } => {
+                stack(rn, i64::from(imm12) * 8, 8, self.depth)?;
+            }
+            ArmInst::LdrbImm { rn, imm12, .. } | ArmInst::StrbImm { rn, imm12 } => {
+                stack(rn, i64::from(imm12), 1, self.depth)?;
+            }
+            ArmInst::LdrReg64 { rn, .. } | ArmInst::StrReg64 { rn, .. }
+            | ArmInst::LdrRegExt { rn, .. } | ArmInst::StrRegExt { rn, .. }
+            | ArmInst::Ldur { rn, .. } | ArmInst::Stur { rn, .. } => {
+                if rn != SLICE_BASE_REG {
+                    return Err(bad_base);
+                }
+            }
+            ArmInst::Ret { .. } => {
+                if prologue || self.depth != 0 {
+                    return Err(invalid);
+                }
+                self.depth = self.frame_bytes;
+                return Ok(());
+            }
+            ArmInst::B { .. } | ArmInst::BCond { .. } | ArmInst::Cbz { .. }
+            | ArmInst::Cbnz { .. } | ArmInst::Blr { .. } | ArmInst::Brk
+            | ArmInst::Br | ArmInst::Bl => {
+                if prologue {
+                    if index == 0 || fuel_check_cost(words, index - 1, instruction_metered).is_none() {
+                        return Err(invalid);
+                    }
+                } else if self.depth != self.frame_bytes {
+                    return Err(invalid);
+                }
+            }
+            ArmInst::AddsImm { .. } | ArmInst::SubsImm { .. }
+            | ArmInst::Movz { .. } | ArmInst::Movk { .. }
+            | ArmInst::AddReg { .. } | ArmInst::AddsReg { .. }
+            | ArmInst::SubReg { .. } | ArmInst::SubsReg { .. }
+            | ArmInst::AndReg { .. } | ArmInst::OrrReg { .. } | ArmInst::EorReg { .. }
+            | ArmInst::Lslv { .. } | ArmInst::Lsrv { .. } | ArmInst::Asrv { .. }
+            | ArmInst::Madd { .. } | ArmInst::Udiv { .. } | ArmInst::Sdiv { .. }
+            | ArmInst::Csel { .. } | ArmInst::Nop | ArmInst::Csdb | ArmInst::Sb
+            | ArmInst::BtiC | ArmInst::MsrSsbs { .. } => {}
+        }
+        self.depth = after;
+        Ok(())
+    }
+}
+
+/// An epilogue interior begins *after* its first release and includes its RET.
+/// FrameScan already proved that every release sequence ends at a RET.
+fn next_interior(interior: bool, word: u32) -> bool {
+    if word == constants_gen::AARCH64_RET {
+        false
+    } else {
+        interior || decode(word).is_some_and(|inst| depth_change(inst) < 0)
+    }
+}
+
+/// Index targets in windows as wide as the longest signed branch displacement.
+/// Each branch source is inspected for at most three windows. One bit per
+/// checkpoint bounds replay to 511 words even for arbitrarily long epilogues.
+fn check_epilogue_targets(words: &[u32]) -> Result<(), SfiVerifyError> {
+    const REACH: usize = 1 << 25;
+    const CHECKPOINTS: usize = 1 << 16;
+    let too_large = SfiVerifyError::BlobTooLarge { len: words.len() };
+    let mut interior = false;
+    for (number, window) in words.chunks(REACH).enumerate() {
+        let start = number * REACH;
+        let end = start + window.len();
+        // Each window is nonempty, so round up from its last index without overflow.
+        let stride = 1 + (window.len() - 1) / CHECKPOINTS;
+        let mut bits = [0u8; CHECKPOINTS / 8];
+        for (block, chunk) in window.chunks(stride).enumerate() {
+            if interior {
+                *bits.get_mut(block / 8).ok_or(too_large)? |= 1 << (block % 8);
+            }
+            for &word in chunk {
+                interior = next_interior(interior, word);
+            }
+        }
+        let first = start.saturating_sub(REACH);
+        let last = words.len().min(end.saturating_add(REACH));
+        let sources = words.get(first..last).ok_or(too_large)?;
+        for (offset, &word) in sources.iter().enumerate() {
+            let Some(delta) = decode(word).and_then(branch_delta) else { continue };
+            let index = first + offset;
+            let target = checked_target(words, index, word, delta)?;
+            if !(start..end).contains(&target) {
+                continue;
+            }
+            let block = (target - start) / stride;
+            let byte = *bits.get(block / 8).ok_or(too_large)?;
+            let mut inside = byte & (1 << (block % 8)) != 0;
+            for &prev in window.get(block * stride..target - start).ok_or(too_large)? {
+                inside = next_interior(inside, prev);
+            }
+            if inside {
+                return Err(SfiVerifyError::BranchIntoGuardInterior { index, word, target });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_target(words: &[u32], index: usize, word: u32, delta: i64) -> Result<usize, SfiVerifyError> {
+    let target = branch_target(index, delta)
+        .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
+    if let Ok(tgt) = usize::try_from(target) {
+        if tgt < words.len() {
+            return Ok(tgt);
+        }
+    }
+    Err(SfiVerifyError::BranchOutOfBounds { index, word, target })
 }
 
 struct MeteredBlock {
     start: usize,
+    word: u32,
     charged: usize,
     actual: usize,
 }
 
 impl MeteredBlock {
-    fn check_cost(&self, words: &[u32]) -> Result<(), SfiVerifyError> {
+    fn check_cost(&self) -> Result<(), SfiVerifyError> {
         if self.actual != self.charged {
             return Err(SfiVerifyError::WrongFuelCharge {
                 index: self.start,
-                word: words[self.start],
+                word: self.word,
                 charged: self.charged,
                 actual: self.actual,
             });
@@ -943,6 +1091,7 @@ impl MeteredScan {
         &mut self,
         words: &[u32],
         i: usize,
+        word: u32,
         inst: ArmInst,
         cost: Option<u16>,
         target: Option<usize>,
@@ -950,28 +1099,26 @@ impl MeteredScan {
         if i < self.entry {
             return Ok(());
         }
-        let word = words[i];
         if let Some(cost) = cost {
-            if let Some(prev) = i.checked_sub(2)
-                && fuel_check_cost(words, prev, true).is_some()
-                && let Some(block) = &mut self.block
-            {
-                block.charged = block.charged.saturating_add(usize::from(cost));
-                return Ok(());
+            if let Some(block) = &mut self.block {
+                if i.checked_sub(2).is_some_and(|prev| fuel_check_cost(words, prev, true).is_some()) {
+                    block.charged = block.charged.checked_add(usize::from(cost))
+                        .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
+                    return Ok(());
+                }
             }
             if let Some(block) = &self.block {
-                block.check_cost(words)?;
+                block.check_cost()?;
             }
             self.block = Some(MeteredBlock {
                 start: i,
+                word,
                 charged: usize::from(cost),
                 actual: if i == self.entry { self.entry } else { 0 },
             });
             return Ok(());
         }
-        if let Some(prev) = i.checked_sub(1)
-            && fuel_check_cost(words, prev, true).is_some()
-        {
+        if i.checked_sub(1).is_some_and(|prev| fuel_check_cost(words, prev, true).is_some()) {
             return Ok(());
         }
         let Some(block) = &mut self.block else {
@@ -983,15 +1130,16 @@ impl MeteredScan {
         if word == OUT_OF_FUEL_BRK {
             return Err(SfiVerifyError::UnexpectedFuelTrap { index: i, word });
         }
+        // Every tenant transfer, including narrow and immediate forms, costs one instruction.
         block.actual += 1;
         if block.actual > block.charged {
-            return block.check_cost(words);
+            return block.check_cost();
         }
 
         if let Some(target) = target {
             // The SLH branch can only leave the prepaid block by trapping. Its fallthrough
             // consumes the comparison flags, so no fuel guard may intervene before CSEL.
-            if words[target] == SFI_BOUNDS_BRK && is_slh_tenant_mem_at(words, i + 3) {
+            if words.get(target) == Some(&SFI_BOUNDS_BRK) && is_slh_tenant_mem_at(words, i + 3) {
                 return Ok(());
             }
             let continuation = target.checked_sub(2)
@@ -1010,26 +1158,82 @@ impl MeteredScan {
             return Err(SfiVerifyError::MissingFuelCharge { index, word: words.get(index).copied().unwrap_or(0) });
         }
         if target.is_some() || matches!(inst, ArmInst::Ret { .. } | ArmInst::Brk | ArmInst::Blr { .. }) {
-            block.check_cost(words)?;
+            block.check_cost()?;
             self.block = None;
         }
         Ok(())
     }
 }
 
-/// Zero-TCB Lean-4-verified AArch64 binary verifier.
-///
-/// Inspects raw 32-bit AArch64 instruction words directly (trusting zero compiler metadata!) and
-/// returns a Rule-74 proof token [`VerifiedAarch64Blob`] if and only if EVERY Lean-4 invariant
-/// proved in `BlazeAarch64.verifyAarch64Blob_sound` holds:
+/// Mark only failure destinations of verified guards. Conditional branches
+/// reach four windows in either direction, bounding work even for dense traps.
+fn check_trap_targets(words: &[u32], metered: bool) -> Result<(), SfiVerifyError> {
+    const WINDOW: usize = 1 << 16;
+    const REACH: usize = 1 << 18;
+    let limit = SfiVerifyError::BlobTooLarge { len: words.len() };
+    for (number, chunk) in words.chunks(WINDOW).enumerate() {
+        if !chunk.iter().any(|&word| word & AARCH64_BRK_MASK == AARCH64_BRK_BITS) {
+            continue;
+        }
+        let start = number * WINDOW;
+        let end = start + chunk.len();
+        let first = start.saturating_sub(REACH);
+        let last = words.len().min(end.saturating_add(REACH));
+        let mut marked = [0u8; WINDOW / 8];
+        for (offset, &word) in words.get(first..last).ok_or(limit)?.iter().enumerate() {
+            let Some(ArmInst::BCond { delta, .. }) = decode(word) else { continue };
+            let i = first + offset;
+            let target = checked_target(words, i, word, delta)?;
+            if (start..end).contains(&target)
+                && (i.checked_sub(1).is_some_and(|p| fuel_check_cost(words, p, metered).is_some())
+                    || is_slh_tenant_mem_at(words, i + 3))
+            {
+                let bit = target - start;
+                *marked.get_mut(bit / 8).ok_or(limit)? |= 1 << (bit % 8);
+            }
+        }
+        for (bit, &word) in chunk.iter().enumerate() {
+            if word & AARCH64_BRK_MASK != AARCH64_BRK_BITS
+                || *marked.get(bit / 8).ok_or(limit)? & (1 << (bit % 8)) != 0
+            {
+                continue;
+            }
+            let index = start + bit;
+            // misel emits division and unreachable traps as ordinary block terminators.
+            // MeteredScan requires a charge for division. For the shared 0xff02
+            // encoding, only B, RET and BRK can precede an uncharged trap.
+            // Conditional transfers and BLR require a fresh charge on fallthrough
+            // unless the branch itself belongs to a fuel or SLH guard.
+            if matches!(word, DIV_ZERO_BRK | DIV_OVERFLOW_BRK) {
+                continue;
+            }
+            if word == SFI_BOUNDS_BRK {
+                if !metered {
+                    continue;
+                }
+                if let Some(prev) = index.checked_sub(1).and_then(|p| words.get(p)).copied().and_then(decode) {
+                    if !matches!(prev, ArmInst::B { .. } | ArmInst::Ret { .. } | ArmInst::Brk) {
+                        continue;
+                    }
+                }
+            }
+            return Err(SfiVerifyError::UnknownInstruction { index, word });
+        }
+    }
+    Ok(())
+}
+
+/// Refines `BlazeAarch64.verifyAarch64Blob` with platform register preservation,
+/// guard and compiler trap validation and entry/exit SSBS placement. The caller supplies the
+/// initial register and address-space assumptions of `verifyAarch64Blob_sound`.
 /// 1. Entry hardening (`BTI c` under `Slh`/`Strict`, plus `MSR SSBS, #0` under `Strict`).
 /// 2. Zero `SVC`, zero `MRS`, zero unknown instructions, zero `BR`/`BL`/non-`LR` `RET`.
 /// 3. Every `BLR` is a verified `x23` hostcall trampoline (`ldr x16, [x23, #imm]; blr x16`).
-/// 4. Every non-`SP`/non-hostcall memory access targets `x26` with an immediate `and rm, _, x25`
-///    or 4-word Spectre v1 SLH (`cmp rm, x24; b.hs; csel rm, rm, xzr, lo; csdb`) guard.
-/// 5. Immutable pinned ABI registers (`x23, x24, x25, x26, x30`) are never clobbered.
+/// 4. Tenant accesses use x26 and the selected policy's mask, SLH or self-contained offset.
+/// 5. Immutable pinned ABI registers (`x18, x23, x24, x25, x26, x30`) are never clobbered.
 /// 6. Every `x27` fuel write and every backward branch is guarded by `subs x27, x27, #w; b.le brk`.
-/// 7. Zero branches target out-of-bounds or any multi-word guard interior.
+/// 7. Zero branches target out-of-bounds, a framed prologue, or any guard or epilogue interior.
+/// 8. Every SP access fits the current bounded depth and every RET restores the entry SP.
 pub fn verify_aarch64_blob(
     words: &[u32],
     policy: SfiVerifyPolicy,
@@ -1056,9 +1260,7 @@ fn verify_blob(
     policy: SfiVerifyPolicy,
     instruction_metered: bool,
 ) -> Result<VerifiedAarch64Blob<'_>, SfiVerifyError> {
-    if words.is_empty() {
-        return Err(SfiVerifyError::EmptyBlob);
-    }
+    let &w0 = words.first().ok_or(SfiVerifyError::EmptyBlob)?;
     let Ok(len_u64) = u64::try_from(words.len()) else {
         return Err(SfiVerifyError::BlobTooLarge { len: words.len() });
     };
@@ -1070,13 +1272,11 @@ fn verify_blob(
     match policy {
         SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => {}
         SfiVerifyPolicy::Slh => {
-            let w0 = words[0];
             if !matches!(decode(w0), Some(ArmInst::BtiC)) {
                 return Err(SfiVerifyError::MissingEntryBtiC { word: w0 });
             }
         }
         SfiVerifyPolicy::Strict => {
-            let w0 = words[0];
             if !matches!(decode(w0), Some(ArmInst::BtiC)) {
                 return Err(SfiVerifyError::MissingEntryBtiC { word: w0 });
             }
@@ -1110,7 +1310,7 @@ fn verify_blob(
     };
 
     // 2. Per-instruction verification (`checkAllIndices` / `checkInstAt`).
-    let len_i64 = i64::try_from(words.len()).unwrap_or(i64::MAX);
+    let mut frame = FrameScan::new(words)?;
     let mut hostcall_count: u32 = 0;
     let mut fuel_check_count: u32 = 0;
     let mut tenant_mem_count: u32 = 0;
@@ -1122,163 +1322,109 @@ fn verify_blob(
         if is_mrs_word(w) {
             return Err(SfiVerifyError::ForbiddenMrs { index: i, word: w });
         }
-        let Some(inst) = decode(w) else {
+        let inst = decode(w).ok_or(SfiVerifyError::UnknownInstruction { index: i, word: w })?;
+        if let ArmInst::MsrSsbs { val } = inst {
+            let valid = if val {
+                let ret = i + 1 + usize::from(words.get(i + 1) == Some(&AARCH64_SB));
+                words.get(ret) == Some(&constants_gen::AARCH64_RET)
+            } else {
+                i == 1 && w0 == AARCH64_BTI_C
+            };
+            if !valid {
+                return Err(SfiVerifyError::UnknownInstruction { index: i, word: w });
+            }
+        }
+        if matches!(inst, ArmInst::LdpPost64 { rt, rt2, .. } | ArmInst::LdpOff64 { rt, rt2, .. } if rt == rt2) {
             return Err(SfiVerifyError::UnknownInstruction { index: i, word: w });
-        };
+        }
+        if matches!(inst, ArmInst::Ldur { .. } | ArmInst::Stur { .. })
+            && policy != SfiVerifyPolicy::Uxtw4GiB
+        {
+            return Err(SfiVerifyError::UnknownInstruction { index: i, word: w });
+        }
 
         // Indirect/direct transfer check (`isForbiddenInstAt`).
         let verified_hc_blr = is_verified_hostcall_blr_at(words, i);
-        match inst {
-            ArmInst::Br | ArmInst::Bl => {
-                return Err(SfiVerifyError::ForbiddenIndirectTransfer { index: i, word: w });
+        if matches!(inst, ArmInst::Br | ArmInst::Bl)
+            || matches!(inst, ArmInst::Ret { rn } if rn != LR_REG)
+        {
+            return Err(SfiVerifyError::ForbiddenIndirectTransfer { index: i, word: w });
+        }
+        if let ArmInst::Blr { rn } = inst {
+            if rn != HOSTCALL_SCRATCH_REG || !verified_hc_blr {
+                return Err(SfiVerifyError::UnverifiedHostcallTrampoline { index: i, word: w });
             }
-            ArmInst::Ret { rn } if rn != LR_REG => {
-                return Err(SfiVerifyError::ForbiddenIndirectTransfer { index: i, word: w });
-            }
-            ArmInst::Blr { rn } => {
-                if rn != HOSTCALL_SCRATCH_REG || !verified_hc_blr {
-                    return Err(SfiVerifyError::UnverifiedHostcallTrampoline { index: i, word: w });
-                }
-                hostcall_count = hostcall_count.saturating_add(1);
-            }
-            _ => {}
+            hostcall_count = hostcall_count.checked_add(1)
+                .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
         }
 
-        // Memory base check (`isAllowedMemAt`).
-        if !is_allowed_mem_at(words, i, inst, policy) {
-            return Err(SfiVerifyError::DisallowedMemoryBase { index: i, word: w });
-        }
+        frame.check(words, i, w, inst, instruction_metered)?;
 
-        // Pinned ABI register preservation check (`x23, x24, x25, x26, x30`).
+        // Pinned ABI register preservation check (`x18, x23, x24, x25, x26, x30`).
         let writes = written_gprs(inst);
-        if !verified_hc_blr {
-            for &r in writes.as_slice() {
-                if is_pinned_abi_reg(r) {
-                    return Err(SfiVerifyError::PinnedAbiRegModified { index: i, word: w, reg: r });
-                }
+        for &r in &writes {
+            if is_pinned_abi_reg(r) && !verified_hc_blr {
+                return Err(SfiVerifyError::PinnedAbiRegModified { index: i, word: w, reg: r });
             }
         }
 
-        // Fuel register (`x27`) write check.
         let fuel_cost = fuel_check_cost(words, i, instruction_metered);
         if fuel_cost.is_some() {
-            fuel_check_count = fuel_check_count.saturating_add(1);
-        }
-        for &r in writes.as_slice() {
-            if r == FUEL_REG && fuel_cost.is_none() {
-                return Err(SfiVerifyError::UncheckedFuelRegWrite { index: i, word: w });
-            }
+            fuel_check_count = fuel_check_count.checked_add(1)
+                .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
+        } else if writes.contains(&FUEL_REG) {
+            return Err(SfiVerifyError::UncheckedFuelRegWrite { index: i, word: w });
         }
 
-        // Tenant slice memory containment check (`isVerifiedTenantMemAt`, plus `Uxtw4GiB` and `AndMaskPht`).
-        match inst {
-            ArmInst::LdrReg64 { rn: SLICE_BASE_REG, rm, .. }
-            | ArmInst::StrReg64 { rn: SLICE_BASE_REG, rm } => match policy {
-                SfiVerifyPolicy::Uxtw4GiB => {
-                    return Err(SfiVerifyError::InvalidUxtwExtension {
-                        index: i,
-                        word: w,
-                        option: EXT_OPT_LSL,
-                        scaled: false,
-                    });
-                }
-                SfiVerifyPolicy::AndMaskPht => {
-                    if rm == XZR_REG || is_reserved_reg(rm) || !is_mask_guarded_at(words, i, rm) {
-                        return Err(SfiVerifyError::UnprotectedTenantMemory {
-                            index: i,
-                            word: w,
-                            offset_reg: rm,
-                        });
-                    }
-                    tenant_mem_count = tenant_mem_count.saturating_add(1);
-                }
+        // FrameScan established x26. Preserve the distinction between Lean's
+        // canonical 64-bit form and narrow LSL even though both encode option 011.
+        let canonical = tenant_mem_off_reg(inst);
+        let register = if let ArmInst::LdrRegExt { rm, option, scaled, .. }
+            | ArmInst::StrRegExt { rm, option, scaled, .. } = inst
+        {
+            Some((rm, option, scaled))
+        } else {
+            canonical.map(|rm| (rm, EXT_OPT_LSL, false))
+        };
+        if let Some((rm, option, scaled)) = register {
+            let allowed = match policy {
                 SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
-                    if rm == XZR_REG
-                        || is_reserved_reg(rm)
-                        || (!is_mask_guarded_at(words, i, rm) && !is_slh_guarded_at(words, i, rm))
-                    {
-                        return Err(SfiVerifyError::UnprotectedTenantMemory {
-                            index: i,
-                            word: w,
-                            offset_reg: rm,
-                        });
-                    }
-                    tenant_mem_count = tenant_mem_count.saturating_add(1);
+                    canonical.is_some()
                 }
-            },
-            ArmInst::LdrRegExt { rn: SLICE_BASE_REG, rm, option, scaled, .. }
-            | ArmInst::StrRegExt { rn: SLICE_BASE_REG, rm, option, scaled } => match policy {
-                SfiVerifyPolicy::Uxtw4GiB => {
-                    if option != EXT_OPT_UXTW || scaled {
-                        return Err(SfiVerifyError::InvalidUxtwExtension {
-                            index: i,
-                            word: w,
-                            option,
-                            scaled,
-                        });
-                    }
-                    if is_reserved_reg(rm) {
-                        return Err(SfiVerifyError::UnprotectedTenantMemory {
-                            index: i,
-                            word: w,
-                            offset_reg: rm,
-                        });
-                    }
-                    tenant_mem_count = tenant_mem_count.saturating_add(1);
-                }
-                SfiVerifyPolicy::AndMaskPht => {
-                    if option != EXT_OPT_LSL || scaled {
-                        return Err(SfiVerifyError::InvalidUxtwExtension {
-                            index: i,
-                            word: w,
-                            option,
-                            scaled,
-                        });
-                    }
-                    if rm == XZR_REG || is_reserved_reg(rm) || !is_mask_guarded_at(words, i, rm) {
-                        return Err(SfiVerifyError::UnprotectedTenantMemory {
-                            index: i,
-                            word: w,
-                            offset_reg: rm,
-                        });
-                    }
-                    tenant_mem_count = tenant_mem_count.saturating_add(1);
-                }
-                SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
-                    return Err(SfiVerifyError::InvalidUxtwExtension {
-                        index: i,
-                        word: w,
-                        option,
-                        scaled,
-                    });
-                }
-            },
-            ArmInst::Ldur { rn: SLICE_BASE_REG, imm9, .. }
-            | ArmInst::Stur { rn: SLICE_BASE_REG, imm9 } => {
-                if imm9 < 0 {
-                    return Err(SfiVerifyError::UnprotectedTenantMemory {
-                        index: i,
-                        word: w,
-                        offset_reg: XZR_REG,
-                    });
-                }
-                tenant_mem_count = tenant_mem_count.saturating_add(1);
+                SfiVerifyPolicy::Uxtw4GiB => option == EXT_OPT_UXTW,
+                SfiVerifyPolicy::AndMaskPht => option == EXT_OPT_LSL,
+            };
+            if scaled || !allowed {
+                return Err(SfiVerifyError::InvalidUxtwExtension { index: i, word: w, option, scaled });
             }
-            _ => {}
+            let protected = match policy {
+                SfiVerifyPolicy::Uxtw4GiB => true,
+                SfiVerifyPolicy::AndMaskPht => rm != XZR_REG && is_mask_guarded_at(words, i, rm),
+                SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
+                    rm != XZR_REG && (is_mask_guarded_at(words, i, rm) || is_slh_guarded_at(words, i, rm))
+                }
+            };
+            if is_reserved_reg(rm) || !protected {
+                return Err(SfiVerifyError::UnprotectedTenantMemory {
+                    index: i, word: w, offset_reg: rm,
+                });
+            }
+        } else if let ArmInst::Ldur { imm9, .. } | ArmInst::Stur { imm9, .. } = inst {
+            if imm9 < 0 {
+                return Err(SfiVerifyError::UnprotectedTenantMemory {
+                    index: i, word: w, offset_reg: XZR_REG,
+                });
+            }
+        }
+        if register.is_some() || matches!(inst, ArmInst::Ldur { .. } | ArmInst::Stur { .. }) {
+            tenant_mem_count = tenant_mem_count.checked_add(1)
+                .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
         }
 
         // Branch target bounds, guard-interior non-bypass, and backedge fuel metering.
         let target = if let Some(delta) = branch_delta(inst) {
-            let Some(tgt_i64) = branch_target(i, delta) else {
-                return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: i64::MAX });
-            };
-            if tgt_i64 < 0 || tgt_i64 >= len_i64 {
-                return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: tgt_i64 });
-            }
-            let Ok(tgt) = usize::try_from(tgt_i64) else {
-                return Err(SfiVerifyError::BranchOutOfBounds { index: i, word: w, target: tgt_i64 });
-            };
-            if is_guard_interior(words, tgt, policy, instruction_metered) {
+            let tgt = checked_target(words, i, w, delta)?;
+            if tgt < frame.prologue_end || is_guard_interior(words, tgt, policy, instruction_metered) {
                 return Err(SfiVerifyError::BranchIntoGuardInterior { index: i, word: w, target: tgt });
             }
             if !instruction_metered && delta <= 0 {
@@ -1295,13 +1441,24 @@ fn verify_blob(
             None
         };
         if let Some(metering) = &mut metering {
-            metering.check(words, i, inst, fuel_cost, target)?;
+            metering.check(words, i, w, inst, fuel_cost, target)?;
         }
     }
     if let Some(MeteredScan { block: Some(_), .. }) = metering {
         let index = words.len() - 1;
-        return Err(SfiVerifyError::UnterminatedMeteredBlock { index, word: words[index] });
+        let &word = words.last().ok_or(SfiVerifyError::EmptyBlob)?;
+        return Err(SfiVerifyError::UnterminatedMeteredBlock { index, word });
     }
+
+    if frame.depth != frame.frame_bytes {
+        let index = words.len() - 1;
+        let &word = words.last().ok_or(SfiVerifyError::EmptyBlob)?;
+        return Err(SfiVerifyError::InvalidSpUpdate { index, word });
+    }
+    if frame.frame_bytes > 0 {
+        check_epilogue_targets(words)?;
+    }
+    check_trap_targets(words, instruction_metered)?;
 
     Ok(VerifiedAarch64Blob {
         words,
@@ -1315,8 +1472,34 @@ fn verify_blob(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use constants_gen::AARCH64_RET;
+    use super::constants_gen::{
+        self, AARCH64_AND_REG_BITS, AARCH64_BCOND_BITS, AARCH64_BLR_BITS, AARCH64_BL_BITS,
+        AARCH64_BRK_BITS, AARCH64_BR_BITS, AARCH64_BTI_C, AARCH64_CSDB, AARCH64_CSEL_BITS,
+        AARCH64_HOSTCALL_BLR, AARCH64_LDR_IMM64_BITS, AARCH64_LDR_REG64_BITS, AARCH64_MRS_BITS,
+        AARCH64_MSR_SSBS_0, AARCH64_MSR_SSBS_1, AARCH64_NOP, AARCH64_RET, AARCH64_RET_BITS,
+        AARCH64_SB, AARCH64_STR_IMM64_BITS, AARCH64_STR_REG64_BITS, AARCH64_SUBS_IMM_BITS,
+        AARCH64_SVC_BITS, FUEL_REG, HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, LR_REG,
+        SLICE_BASE_REG, SLICE_LEN_REG, SLICE_MASK_REG, SP_REG, XZR_REG,
+    };
+    use super::{
+        AARCH64_LDR_REG_EXT_BITS, AARCH64_LDUR_BITS, AARCH64_STR_REG_EXT_BITS, AARCH64_STUR_BITS,
+        COND_HS, COND_LE, COND_LO, EXT_OPT_LSL, EXT_OPT_UXTW, OUT_OF_FUEL_BRK, SfiVerifyError,
+        SfiVerifyPolicy, bits_u8, bits_u16, branch_target, decode, verify_aarch64_blob,
+        verify_aarch64_metered_blob,
+    };
+
+    #[track_caller]
+    fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("test conversion failed: {error:?}"),
+        }
+    }
+
+    const POLICIES: [SfiVerifyPolicy; 5] = [
+        SfiVerifyPolicy::Basic, SfiVerifyPolicy::Slh, SfiVerifyPolicy::Strict,
+        SfiVerifyPolicy::Uxtw4GiB, SfiVerifyPolicy::AndMaskPht,
+    ];
 
     /// Deterministic SplitMix64 PRNG (zero ambient randomness, zero external deps).
     struct Rng {
@@ -1356,17 +1539,17 @@ mod tests {
     }
 
     fn enc_b_cond(cond: u8, imm19: i32) -> u32 {
-        let bits = imm19.cast_unsigned() & 0x7_FFFF;
+        let bits = u32::from_le_bytes(imm19.to_le_bytes()) & 0x7_FFFF;
         AARCH64_BCOND_BITS | (bits << 5) | u32::from(cond & 15)
     }
 
     fn enc_b(imm26: i32) -> u32 {
-        let bits = imm26.cast_unsigned() & 0x03FF_FFFF;
+        let bits = u32::from_le_bytes(imm26.to_le_bytes()) & 0x03FF_FFFF;
         0x1400_0000 | bits
     }
 
     fn enc_bl(imm26: i32) -> u32 {
-        let bits = imm26.cast_unsigned() & 0x03FF_FFFF;
+        let bits = u32::from_le_bytes(imm26.to_le_bytes()) & 0x03FF_FFFF;
         AARCH64_BL_BITS | bits
     }
 
@@ -1462,7 +1645,7 @@ mod tests {
     }
 
     fn enc_ldur(size: u8, rt: u8, rn: u8, imm9: i32) -> u32 {
-        let bits = imm9.cast_unsigned() & 0x1FF;
+        let bits = u32::from_le_bytes(imm9.to_le_bytes()) & 0x1FF;
         AARCH64_LDUR_BITS
             | (u32::from(size & 3) << 30)
             | (bits << 12)
@@ -1471,7 +1654,7 @@ mod tests {
     }
 
     fn enc_stur(size: u8, rt: u8, rn: u8, imm9: i32) -> u32 {
-        let bits = imm9.cast_unsigned() & 0x1FF;
+        let bits = u32::from_le_bytes(imm9.to_le_bytes()) & 0x1FF;
         AARCH64_STUR_BITS
             | (u32::from(size & 3) << 30)
             | (bits << 12)
@@ -1487,6 +1670,351 @@ mod tests {
         AARCH64_SVC_BITS | (u32::from(imm16) << 5)
     }
 
+    const SUB_SP_16: u32 = 0xD100_43FF;
+    const ADD_SP_16: u32 = 0x9100_43FF;
+    const PUSH_X0_X1: u32 = 0xA9BF_07E0;
+    const POP_X0_X1: u32 = 0xA8C1_07E0;
+
+    fn metered_prefix_len(policy: SfiVerifyPolicy) -> usize {
+        match policy {
+            SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => 0,
+            SfiVerifyPolicy::Slh => 2,
+            SfiVerifyPolicy::Strict => 3,
+        }
+    }
+
+    #[test]
+    fn framed_blocks_enforce_unscaled_policy_and_reject_sp_rebasing() {
+        for policy in POLICIES {
+            let prefix = metered_prefix_len(policy);
+            let mut charged = [
+                AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB,
+                enc_subs_imm(FUEL_REG, FUEL_REG, must_ok(u16::try_from(prefix + 4))),
+                enc_b_cond(COND_LO, 5), SUB_SP_16, enc_ldr_imm64(1, SP_REG, 0),
+                ADD_SP_16, AARCH64_RET, OUT_OF_FUEL_BRK,
+            ];
+            if prefix == 2 {
+                charged[1] = AARCH64_BTI_C;
+            }
+            assert!(verify_aarch64_metered_blob(&charged[3 - prefix..], policy).is_ok());
+            // The frame makes offsets 0 and 8 valid for ordinary SP accesses.
+            // Even there LDUR/STUR must never be admitted as stack operations.
+            for size in 0..=3 {
+                for rn in [SP_REG, SLICE_BASE_REG, 5] {
+                    for offset in [-256, -1, 0, 8, 255] {
+                        for word in [enc_ldur(size, 1, rn, offset), enc_stur(size, 1, rn, offset)] {
+                            let words = [
+                                AARCH64_BTI_C, AARCH64_MSR_SSBS_0, SUB_SP_16, word,
+                                ADD_SP_16, AARCH64_RET,
+                            ];
+                            charged[6] = word;
+                            let plain = verify_aarch64_blob(&words, policy);
+                            let metered = verify_aarch64_metered_blob(&charged[3 - prefix..], policy);
+                            for (result, index) in [(plain, 3), (metered, prefix + 3)] {
+                                let expected = if policy != SfiVerifyPolicy::Uxtw4GiB {
+                                    Err(SfiVerifyError::UnknownInstruction { index, word })
+                                } else if rn != SLICE_BASE_REG {
+                                    Err(SfiVerifyError::DisallowedMemoryBase { index, word })
+                                } else if offset < 0 {
+                                    Err(SfiVerifyError::UnprotectedTenantMemory {
+                                        index, word, offset_reg: XZR_REG,
+                                    })
+                                } else {
+                                    Ok(1)
+                                };
+                                assert!(result.map(|proof| proof.tenant_mem_count()) == expected);
+                            }
+                        }
+                    }
+                }
+            }
+            for update in [0x9100_001F, 0xD100_001F] {
+                for access in [enc_ldr_imm64(1, SP_REG, 0), enc_str_imm64(1, SP_REG, 0)] {
+                    let words = [AARCH64_BTI_C, AARCH64_MSR_SSBS_0, update, access, AARCH64_RET];
+                    assert!(matches!(
+                        verify_aarch64_blob(&words, policy),
+                        Err(SfiVerifyError::InvalidSpUpdate { index: 2, word }) if word == update
+                    ));
+                    charged[5] = update;
+                    charged[6] = access;
+                    assert!(matches!(
+                        verify_aarch64_metered_blob(&charged[3 - prefix..], policy),
+                        Err(SfiVerifyError::InvalidSpUpdate { index, word })
+                            if index == prefix + 2 && word == update
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn charged_backedges_cannot_reenter_a_prologue() {
+        let policy = SfiVerifyPolicy::Basic;
+        for alloc in [SUB_SP_16, PUSH_X0_X1] {
+            let mut words = [
+                alloc, enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LE, 2),
+                enc_b(-3), OUT_OF_FUEL_BRK,
+            ];
+            assert!(verify_aarch64_blob(&words, policy).is_err());
+            words[3] = enc_b(-2);
+            assert!(verify_aarch64_blob(&words, policy).is_ok());
+
+            let mut charged = [
+                enc_subs_imm(FUEL_REG, FUEL_REG, 2), enc_b_cond(COND_LO, 3),
+                alloc, enc_b(-3), OUT_OF_FUEL_BRK,
+            ];
+            assert!(verify_aarch64_metered_blob(&charged, policy).is_err());
+            charged[2] = AARCH64_NOP;
+            assert!(verify_aarch64_metered_blob(&charged, policy).is_ok());
+        }
+    }
+
+    #[test]
+    fn frame_growth_is_bounded_and_returns_restore_sp_atomically() {
+        let policy = SfiVerifyPolicy::Basic;
+        // SUB/ADD sp, sp, #16, lsl #12 is exactly the 64 KiB limit.
+        let full = [0xD140_43FF, 0x9140_43FF, AARCH64_RET];
+        assert!(verify_aarch64_blob(&full, policy).is_ok());
+        assert!(matches!(
+            verify_aarch64_blob(&[0xD140_47FF, 0x9140_47FF, AARCH64_RET], policy),
+            Err(SfiVerifyError::FrameTooLarge { index: 0, .. })
+        ));
+        assert!(verify_aarch64_blob(&[full[0], SUB_SP_16, ADD_SP_16, full[1], AARCH64_RET], policy).is_err());
+        assert!(verify_aarch64_blob(&[ADD_SP_16, AARCH64_RET], policy).is_err());
+        assert!(verify_aarch64_blob(&[SUB_SP_16, AARCH64_RET], policy).is_err());
+        assert!(verify_aarch64_blob(&[SUB_SP_16, ADD_SP_16], policy).is_err());
+        assert!(verify_aarch64_blob(&[SUB_SP_16, ADD_SP_16, enc_b(1), AARCH64_RET], policy).is_err());
+        assert!(verify_aarch64_blob(&[enc_b(2), SUB_SP_16, ADD_SP_16, AARCH64_RET], policy).is_err());
+        let mut exits = [
+            PUSH_X0_X1, SUB_SP_16, enc_b(1), ADD_SP_16, AARCH64_NOP, POP_X0_X1, AARCH64_RET,
+        ];
+        assert!(verify_aarch64_blob(&exits, policy).is_ok());
+        for delta in 2..=4 {
+            exits[2] = enc_b(delta);
+            assert!(matches!(
+                verify_aarch64_blob(&exits, policy),
+                Err(SfiVerifyError::BranchIntoGuardInterior { index: 2, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn epilogue_checkpoints_replay_releases_and_reset_after_ret() {
+        // Just over one word per bit. The second word of a block must account
+        // for the preceding release or RET even when the checkpoint says otherwise.
+        let mut words = [AARCH64_NOP; 65_537];
+        words[0] = SUB_SP_16;
+        words[65_532..].copy_from_slice(&[
+            ADD_SP_16, AARCH64_NOP, AARCH64_RET, ADD_SP_16, AARCH64_RET,
+        ]);
+        for target in [65_532, 65_533, 65_534, 65_535, 65_536] {
+            words[1] = enc_b(target - 1);
+            let result = verify_aarch64_blob(&words, SfiVerifyPolicy::Basic);
+            if target == 65_532 || target == 65_535 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(SfiVerifyError::BranchIntoGuardInterior { index: 1, .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn stack_bounds_cover_entire_access_at_current_depth() {
+        let policy = SfiVerifyPolicy::Basic;
+        for (valid, invalid) in [
+            (enc_ldr_imm64(1, SP_REG, 1), enc_ldr_imm64(1, SP_REG, 2)),
+            (enc_str_imm64(1, SP_REG, 1), enc_str_imm64(1, SP_REG, 2)),
+            (0x3940_3FE1, 0x3940_43E1), // LDRB [sp, #15/16]
+            (0x3900_3FE1, 0x3900_43E1), // STRB
+            (0xA900_07E0, 0xA900_87E0), // STP [sp, #0/8]
+            (0xA940_07E0, 0xA940_87E0), // LDP
+            (0xA900_07E0, 0xA93F_87E0), // STP [sp, #-8]
+            (0xA940_07E0, 0xA97F_87E0), // LDP [sp, #-8]
+        ] {
+            let good = [SUB_SP_16, valid, ADD_SP_16, AARCH64_RET];
+            assert!(verify_aarch64_blob(&good, policy).is_ok());
+            let bad = [SUB_SP_16, invalid, ADD_SP_16, AARCH64_RET];
+            assert!(matches!(
+                verify_aarch64_blob(&bad, policy),
+                Err(SfiVerifyError::StackAccessOutOfBounds { index: 1, .. })
+            ));
+        }
+        let load = enc_ldr_imm64(1, SP_REG, 0);
+        assert!(verify_aarch64_blob(&[load, AARCH64_RET], policy).is_err());
+        assert!(verify_aarch64_blob(&[load, SUB_SP_16, ADD_SP_16, AARCH64_RET], policy).is_err());
+        assert!(verify_aarch64_blob(&[SUB_SP_16, ADD_SP_16, load, AARCH64_RET], policy).is_err());
+        // Pair writeback of eight bytes cannot justify a sixteen-byte access.
+        assert!(verify_aarch64_blob(&[0xA9BF_87E0, 0xA8C0_87E0, AARCH64_RET], policy).is_err());
+    }
+
+    #[test]
+    fn hostcall_slot_is_bounded_even_with_a_valid_blr() {
+        for slot in [64, 65, 4095] {
+            let load = enc_ldr_imm64(HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, slot);
+            let words = [load, AARCH64_HOSTCALL_BLR, AARCH64_RET];
+            assert!(matches!(
+                verify_aarch64_blob(&words, SfiVerifyPolicy::Basic),
+                Err(SfiVerifyError::HostcallSlotOutOfBounds { index: 0, word, slot: actual })
+                    if word == load && actual == slot
+            ));
+        }
+    }
+
+    const SP0: u64 = 0x40_0000;
+    const SLICE: u64 = 0x10_0000;
+    const TABLE: u64 = 0x20_0000;
+
+    /// Independent decoder for the forward-only test programs. Memory starts
+    /// zeroed except for the read-only table. Record one address per transfer,
+    /// including both lanes of a pair, in the order of Lean's memAccessAddrs.
+    /// Model the host as immediately returning to the continuation with LR restored.
+    struct Reference {
+        regs: [u64; 32], // index 31 is SP in address and ADD/SUB operands
+        stores: [(u64, u8); 64],
+        stored: usize,
+        trace: [u64; 32],
+        used: usize,
+        hostcall: Option<u64>,
+    }
+
+    impl Reference {
+        fn transfer(&mut self, addr: u64, rt: usize, load: bool, width: usize) {
+            self.trace[self.used] = addr;
+            self.used += 1;
+            let mut bytes = if rt == 31 { [0; 8] } else { self.regs[rt].to_le_bytes() };
+            if load {
+                bytes = [0; 8];
+            }
+            for (i, byte) in bytes[..width].iter_mut().enumerate() {
+                let a = addr.wrapping_add(must_ok(u64::try_from(i)));
+                if load {
+                    if (TABLE..TABLE + 512).contains(&a) {
+                        let target = 0x80_0000 + (a - TABLE) / 8;
+                        *byte = target.to_le_bytes()[must_ok(usize::try_from(a % 8))];
+                    } else if let Some((_, value)) = self.stores[..self.stored].iter().rev().find(|s| s.0 == a) {
+                        *byte = *value;
+                    }
+                } else {
+                    self.stores[self.stored] = (a, *byte);
+                    self.stored += 1;
+                }
+            }
+            if load && rt != 31 {
+                self.regs[rt] = u64::from_le_bytes(bytes);
+            }
+        }
+
+        fn run(words: &[u32], x0: u64, x4: u64) -> Self {
+            let mut cpu = Self {
+                regs: [0; 32], stores: [(0, 0); 64], stored: 0,
+                trace: [0; 32], used: 0, hostcall: None,
+            };
+            cpu.regs[0] = x0;
+            cpu.regs[4] = x4;
+            cpu.regs[23] = TABLE;
+            cpu.regs[25] = 0xfff;
+            cpu.regs[26] = SLICE;
+            cpu.regs[31] = SP0;
+            let mut pc = 0;
+            while pc < words.len() {
+                let w = words[pc];
+                let rt = usize::from(bits_u8(w, 0, 5));
+                let rn = usize::from(bits_u8(w, 5, 5));
+                let rm = usize::from(bits_u8(w, 16, 5));
+                let base = cpu.regs[rn];
+                let imm = u64::from((w >> 10) & 4095);
+                let load = w & (1 << 22) != 0;
+                if w == AARCH64_RET {
+                    return cpu;
+                } else if w == AARCH64_HOSTCALL_BLR {
+                    cpu.hostcall = Some(cpu.regs[16]);
+                } else if w >> 24 == 0xB4 {
+                    let delta = must_ok(usize::try_from((w >> 5) & 0x7ffff));
+                    assert!((1..0x40000).contains(&delta));
+                    if rt == 31 || cpu.regs[rt] == 0 {
+                        pc += delta;
+                        continue;
+                    }
+                } else if w & 0xBF80_0000 == 0x9100_0000 {
+                    let n = imm << (12 * ((w >> 22) & 1));
+                    cpu.regs[rt] = if w >> 30 == 3 { base.wrapping_sub(n) } else { base.wrapping_add(n) };
+                } else if w & 0xFFE0_FC00 == 0x8A00_0000 {
+                    assert!(rt != 31 && rn != 31 && rm != 31);
+                    cpu.regs[rt] = base & cpu.regs[rm];
+                } else if matches!(w >> 23, 0x1F2 | 0x72) {
+                    let width = if w >> 30 == 3 { 8 } else { 1 };
+                    cpu.transfer(base.wrapping_add(imm * width), rt, load, must_ok(usize::try_from(width)));
+                } else if w & 0xFFA0_FC00 == 0xF820_6800 {
+                    let offset = if rm == 31 { 0 } else { cpu.regs[rm] };
+                    cpu.transfer(base.wrapping_add(offset), rt, load, 8);
+                } else if matches!(w >> 22, 0x2A6 | 0x2A3 | 0x2A4 | 0x2A5) {
+                    let off = i32::from_le_bytes((w << 10).to_le_bytes()) >> 25;
+                    let adjusted = base.wrapping_add_signed(i64::from(off) * 8);
+                    let addr = if w >> 22 == 0x2A3 { base } else { adjusted };
+                    cpu.transfer(addr, rt, load, 8);
+                    cpu.transfer(addr.wrapping_add(8), usize::from(bits_u8(w, 10, 5)), load, 8);
+                    if w & (1 << 23) != 0 {
+                        cpu.regs[rn] = adjusted;
+                    }
+                } else {
+                    panic!("unsupported reference instruction");
+                }
+                pc += 1;
+            }
+            panic!("reference execution fell off end");
+        }
+    }
+
+    #[test]
+    fn unverified_sp_redirects_stack_access_to_x0() {
+        for access in [enc_ldr_imm64(1, SP_REG, 0), enc_str_imm64(1, SP_REG, 0)] {
+            let words = [0x9100_001F, access, AARCH64_RET];
+            let cpu = Reference::run(&words, 0xDEAD_0000, 0);
+            assert!(cpu.trace[..cpu.used] == [0xDEAD_0000]);
+            assert!(verify_aarch64_blob(&words, SfiVerifyPolicy::Basic).is_err());
+        }
+    }
+
+    #[test]
+    fn framed_paths_trace_only_stack_slice_and_table_and_restore_sp() {
+        let words = [
+            PUSH_X0_X1, SUB_SP_16,
+            enc_str_imm64(0, SP_REG, 1), enc_ldr_imm64(1, SP_REG, 1),
+            enc_and_reg(2, SLICE_MASK_REG, 1), enc_str_reg64(1, SLICE_BASE_REG, 2),
+            enc_ldr_imm64(HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, 63), AARCH64_HOSTCALL_BLR,
+            0xB400_0084, // cbz x4, +4
+            ADD_SP_16, POP_X0_X1, AARCH64_RET,
+            enc_and_reg(2, 1, SLICE_MASK_REG), enc_ldr_reg64(0, SLICE_BASE_REG, 2),
+            0x3900_3FE1, 0x3940_3FE1, // strb/ldrb w1, [sp, #15]
+            0xA900_07E0, 0xA940_07E0, // stp/ldp x0, x1, [sp]
+            ADD_SP_16, POP_X0_X1, AARCH64_RET,
+        ];
+        for policy in [SfiVerifyPolicy::Basic, SfiVerifyPolicy::AndMaskPht] {
+            assert!(verify_aarch64_blob(&words, policy).is_ok());
+        }
+        for x4 in [0, 1] {
+            let cpu = Reference::run(&words, 0xDEAD_0120, x4);
+            assert!(cpu.regs[31] == SP0 && cpu.regs[0] == 0xDEAD_0120);
+            assert!(cpu.hostcall == Some(0x80_003F));
+            let trace = &cpu.trace[..cpu.used];
+            assert!(trace[..6] == [SP0 - 16, SP0 - 8, SP0 - 24, SP0 - 24, SLICE + 0x120, TABLE + 504]);
+            assert!(trace[trace.len() - 2..] == [SP0 - 16, SP0 - 8]);
+            if x4 == 0 {
+                assert!(trace[6..trace.len() - 2] == [
+                    SLICE + 0x120, SP0 - 17, SP0 - 17,
+                    SP0 - 32, SP0 - 24, SP0 - 32, SP0 - 24,
+                ]);
+            } else {
+                assert!(trace.len() == 8);
+            }
+            for addr in trace {
+                assert!((SP0 - u64::from(constants_gen::MAX_SFI_FRAME_BYTES)..SP0).contains(addr)
+                    || (SLICE..SLICE + 4096).contains(addr)
+                    || (TABLE..TABLE + 8 * u64::from(constants_gen::HOSTCALL_TABLE_SLOTS)).contains(addr));
+            }
+        }
+    }
+
     /// Privileged `MSR SPSel, #0` (`0xD500_40BF`) — MUST NEVER be accepted as `MSR SSBS, #0`!
     const MSR_SPSEL_0: u32 = 0xD500_40BF;
     /// Privileged `MRS x0, CNTVCT_EL0` (`0xD53B_E040`) — raw hardware timer read.
@@ -1494,7 +2022,7 @@ mod tests {
 
     /// Builds a valid 17-word Strict SFI blob exercising EVERY verified feature:
     /// entry `BTI c` + `MSR SSBS, #0` + `SB`, SLH-guarded load, mask-guarded store,
-    /// verified `x23` hostcall trampoline, fuel-metered loop backedge, `MSR SSBS, #1`, `RET`, `BRK`.
+    /// verified `x23` hostcall trampoline, fuel-metered loop backedge, `RET`, `BRK`.
     fn build_valid_strict_blob(rng: &mut Rng) -> [u32; 17] {
         // Pick non-reserved working registers from x0..x15.
         let r_dst = u8::try_from(rng.below(8)).unwrap_or(0);
@@ -1548,12 +2076,12 @@ mod tests {
             let mut words = [AARCH64_NOP; 259];
             let words = &mut words[..payload_len + 3];
             let backedge = payload_len + 1;
-            let cost = u16::try_from(payload_len).unwrap();
+            let cost = must_ok(u16::try_from(payload_len));
             words[0] = enc_subs_imm(FUEL_REG, FUEL_REG, cost);
             words[1] = enc_b_cond(COND_LO, i32::from(cost) + 1);
             words[backedge] = enc_b(-i32::from(cost) - 1);
             words[backedge + 1] = OUT_OF_FUEL_BRK;
-            assert!(verify_aarch64_metered_blob(words, policy).is_ok(), "cost {cost}");
+            assert!(verify_aarch64_metered_blob(words, policy).is_ok());
             words[0] = enc_subs_imm(FUEL_REG, FUEL_REG, cost + 1);
             assert!(matches!(
                 verify_aarch64_metered_blob(words, policy),
@@ -1594,7 +2122,7 @@ mod tests {
         ];
         let proof = match verify_aarch64_blob(&lean_loop, SfiVerifyPolicy::Strict) {
             Ok(p) => p,
-            Err(e) => panic!("Lean tenantVerifiedLoop rejected: {}", e.reason()),
+            Err(_) => panic!("Lean tenantVerifiedLoop rejected"),
         };
         assert!(proof.len() == 14);
         assert!(proof.policy() == SfiVerifyPolicy::Strict);
@@ -1614,7 +2142,7 @@ mod tests {
         ];
         let hc_proof = match verify_aarch64_blob(&lean_hc, SfiVerifyPolicy::Strict) {
             Ok(p) => p,
-            Err(e) => panic!("Lean tenantVerifiedHostcall rejected: {}", e.reason()),
+            Err(_) => panic!("Lean tenantVerifiedHostcall rejected"),
         };
         assert!(hc_proof.hostcall_count() == 1);
         assert!(hc_proof.fuel_check_count() == 0);
@@ -1639,7 +2167,7 @@ mod tests {
             assert!(verify_aarch64_blob(&base, SfiVerifyPolicy::Slh).is_ok());
             let proof = match verify_aarch64_blob(&base, SfiVerifyPolicy::Strict) {
                 Ok(p) => p,
-                Err(e) => panic!("seed failed baseline Strict verify: {}", e.reason()),
+                Err(_) => panic!("seed failed baseline Strict verify"),
             };
             assert!(proof.hostcall_count() == 1);
             assert!(proof.fuel_check_count() == 1);
@@ -1771,7 +2299,7 @@ mod tests {
                 wrong_base[10] = enc_ldr_imm64(HOSTCALL_SCRATCH_REG, SP_REG, 0);
                 assert!(matches!(
                     verify_aarch64_blob(&wrong_base, SfiVerifyPolicy::Strict),
-                    Err(SfiVerifyError::UnverifiedHostcallTrampoline { index: 11, .. })
+                    Err(SfiVerifyError::StackAccessOutOfBounds { index: 10, .. })
                 ));
                 total_attacks_checked += 3;
             }
@@ -1872,6 +2400,166 @@ mod tests {
     }
 
     #[test]
+    fn forbidden_words_in_plain_and_charged_blocks() {
+        for policy in POLICIES {
+            let prefix = metered_prefix_len(policy);
+            let cost = match policy {
+                SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => 3,
+                SfiVerifyPolicy::Slh => 5,
+                SfiVerifyPolicy::Strict => 6,
+            };
+            let mut charged = [
+                AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB,
+                enc_subs_imm(FUEL_REG, FUEL_REG, cost),
+                enc_b_cond(COND_LO, 4), AARCH64_NOP, AARCH64_NOP, AARCH64_RET, OUT_OF_FUEL_BRK,
+            ];
+            if prefix == 2 {
+                charged[1] = AARCH64_BTI_C;
+            }
+            assert!(verify_aarch64_metered_blob(&charged[3 - prefix..], policy).is_ok());
+            for word in [
+                enc_svc(0), 0xd400_0002, 0xd400_0003, // SVC, HVC, SMC
+                enc_brk(0), 0xd440_0000, 0xd69f_03e0, // BRK, HLT, ERET
+                0xd51b_4200, 0xd53b_4200, 0xd508_0000, // MSR, MRS, SYS
+                AARCH64_MSR_SSBS_0, AARCH64_MSR_SSBS_1,
+                enc_br(0), enc_bl(1), enc_ret(0), enc_blr(HOSTCALL_SCRATCH_REG),
+                enc_ldr_reg64(0, SLICE_BASE_REG, 1), enc_str_reg64(0, SLICE_BASE_REG, 1),
+                0xf840_8fe0, 0xf800_87e0, 0xc85f_7c00, 0xf820_0001, // writeback, LDXR, LDADD
+                0x3dc0_0000, 0xfd00_0000, 0x4c40_7000, // vector, FP, LD1
+                enc_add_imm(SP_REG, 0, 0), enc_b(0x01ff_ffff), enc_b(-0x0200_0000),
+            ] {
+                let plain = [AARCH64_BTI_C, AARCH64_MSR_SSBS_0, word, AARCH64_NOP, AARCH64_RET];
+                assert!(verify_aarch64_blob(&plain, policy).is_err(), "{word:08x}");
+                charged[5] = word;
+                assert!(verify_aarch64_metered_blob(&charged[3 - prefix..], policy).is_err(), "{word:08x}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_breakpoint_requires_a_guard_destination() {
+        // A fuel target can use the launcher's zero immediate. An identical
+        // instruction elsewhere has no associated guard.
+        let mut words = [
+            enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LE, 2),
+            enc_b(-2), enc_brk(0), AARCH64_NOP,
+        ];
+        assert!(verify_aarch64_blob(&words, SfiVerifyPolicy::Basic).is_ok());
+        words[4] = enc_brk(0);
+        assert!(matches!(verify_aarch64_blob(&words, SfiVerifyPolicy::Basic),
+            Err(SfiVerifyError::UnknownInstruction { index: 4, .. })));
+    }
+
+    #[test]
+    fn strict_barrier_follows_frame_release() {
+        let strict_exit = [
+            AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB, SUB_SP_16, ADD_SP_16,
+            AARCH64_MSR_SSBS_1, AARCH64_SB, AARCH64_RET,
+        ];
+        assert!(verify_aarch64_blob(&strict_exit, SfiVerifyPolicy::Strict).is_ok());
+    }
+
+    #[test]
+    fn compiler_traps_terminate_plain_and_charged_payloads() {
+        let policy = SfiVerifyPolicy::Basic;
+        for trap in [enc_brk(0xff00), enc_brk(0xff01), enc_brk(0xff02)] {
+            assert!(verify_aarch64_blob(&[trap], policy).is_ok());
+            let charged = [
+                enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LO, 2),
+                trap, OUT_OF_FUEL_BRK,
+            ];
+            assert!(verify_aarch64_metered_blob(&charged, policy).is_ok());
+            for terminal in [AARCH64_RET, enc_b(-2), enc_brk(0xff00)] {
+                let stray = [
+                    enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LO, 3),
+                    terminal, trap, OUT_OF_FUEL_BRK,
+                ];
+                assert!(verify_aarch64_metered_blob(&stray, policy).is_err());
+            }
+        }
+        let bounds = [
+            enc_subs_imm(FUEL_REG, FUEL_REG, 6), enc_b_cond(COND_LO, 8),
+            enc_cmp_reg(1, SLICE_LEN_REG), enc_b_cond(COND_HS, 5),
+            enc_csel(1, 1, XZR_REG, COND_LO), AARCH64_CSDB,
+            enc_ldr_reg64(0, SLICE_BASE_REG, 1), AARCH64_RET, enc_brk(0xff02), OUT_OF_FUEL_BRK,
+        ];
+        assert!(verify_aarch64_metered_blob(&bounds, policy).is_ok());
+    }
+
+    #[test]
+    fn pair_destinations_and_zero_register_aliases() {
+        for reg in [18u8, 23, 24, 25, 26, 27, 30] {
+            for field in [0, 10] {
+                for base in [0xa940_03e0u32, 0xa8c1_03e0] {
+                    let word = base | (u32::from(reg) << field);
+                    let release = if base == 0xa940_03e0 { ADD_SP_16 } else { AARCH64_NOP };
+                    let words = [SUB_SP_16, word, release, AARCH64_RET];
+                    let error = verify_aarch64_blob(&words, SfiVerifyPolicy::Basic).err();
+                    assert!(matches!(error, Some(SfiVerifyError::PinnedAbiRegModified { reg: r, .. }) if r == reg)
+                        || (reg == FUEL_REG && matches!(error, Some(SfiVerifyError::UncheckedFuelRegWrite { .. }))));
+                }
+            }
+        }
+        let duplicate = [SUB_SP_16, 0xa940_03e0, ADD_SP_16, AARCH64_RET];
+        assert!(verify_aarch64_blob(&duplicate, SfiVerifyPolicy::Basic).is_err());
+        for word in [0xb100_041f, 0xf100_041f, 0x8b00_001f, 0xcb00_001f] {
+            assert!(verify_aarch64_blob(&[word, AARCH64_RET], SfiVerifyPolicy::Basic).is_ok());
+        }
+        assert!(branch_target(1, i64::MAX).is_none());
+    }
+
+    #[test]
+    fn slh_hostcall_and_fuel_interiors_reject_direct_entry() {
+        let mut words = build_valid_strict_blob(&mut Rng::new(1));
+        for target in [4, 5, 6, 7, 9, 11, 13, 14] {
+            words[2] = enc_b(target - 2);
+            assert!(matches!(verify_aarch64_blob(&words, SfiVerifyPolicy::Strict),
+                Err(SfiVerifyError::BranchIntoGuardInterior { index: 2, target: t, .. })
+                    if i32::try_from(t) == Ok(target)));
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_unsupported_addressing_and_branch_forms() {
+        for word in [
+            0x5800_0020, // LDR literal
+            0xF840_8FE0, 0xF800_87E0, // single pre/post-index
+            0xA9C1_07E0, 0xA881_07E0, // LDP pre-index, STP post-index
+            0xB940_03E0, 0x7900_03E0, // word load, halfword store
+            0x8B01_0400, 0x8A19_0400, // ADD and AND with LSL #1
+            0x3400_0020, 0x3500_0020, // 32-bit CBZ and CBNZ
+            0x3600_0020, 0x3700_0020, // TBZ and TBNZ
+        ] {
+            assert!(decode(word).is_none());
+            assert!(matches!(
+                verify_aarch64_blob(&[word, AARCH64_RET], SfiVerifyPolicy::Basic),
+                Err(SfiVerifyError::UnknownInstruction { index: 0, word: w }) if w == word
+            ));
+        }
+        for word in [0xB400_0020, 0xB500_0020] {
+            assert!(verify_aarch64_blob(&[word, AARCH64_RET], SfiVerifyPolicy::Basic).is_ok());
+        }
+    }
+
+    #[test]
+    fn metered_hostcall_resumes_at_a_new_charge() {
+        // verifyMeteredAarch64Blob's hostcall example.
+        let mut words = [
+            enc_subs_imm(FUEL_REG, FUEL_REG, 2), enc_b_cond(COND_LO, 6),
+            enc_ldr_imm64(HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, 0), AARCH64_HOSTCALL_BLR,
+            enc_subs_imm(FUEL_REG, FUEL_REG, 1), enc_b_cond(COND_LO, 2),
+            AARCH64_RET, OUT_OF_FUEL_BRK,
+        ];
+        assert!(verify_aarch64_metered_blob(&words, SfiVerifyPolicy::Basic)
+            .is_ok_and(|proof| proof.hostcall_count() == 1 && proof.fuel_check_count() == 2));
+        words[4] = AARCH64_NOP;
+        assert!(matches!(
+            verify_aarch64_metered_blob(&words, SfiVerifyPolicy::Basic),
+            Err(SfiVerifyError::MissingFuelCharge { index: 4, .. })
+        ));
+    }
+
+    #[test]
     fn uxtw_4gib_accepts_zero_instruction_register_offset_and_ldur_all_widths() {
         // Minimal 0-extra-mask `ldr`/`str [x26, w0, uxtw]` (64-bit) + `ret`:
         let minimal = [
@@ -1883,7 +2571,7 @@ mod tests {
         assert!(minimal[1] == 0xF822_4B41);
         let proof = match verify_aarch64_blob(&minimal, SfiVerifyPolicy::Uxtw4GiB) {
             Ok(p) => p,
-            Err(e) => panic!("valid Uxtw4GiB ldr/str rejected: {}", e.reason()),
+            Err(_) => panic!("valid Uxtw4GiB ldr/str rejected"),
         };
         assert!(proof.policy() == SfiVerifyPolicy::Uxtw4GiB);
         assert!(proof.tenant_mem_count() == 2);
@@ -1899,8 +2587,8 @@ mod tests {
             enc_str_reg_ext(2, 3, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 5: str w3, [x26, w0, uxtw]
             enc_ldr_reg_ext(3, 4, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 6: ldr x4, [x26, w0, uxtw]
             enc_str_reg_ext(3, 4, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false), // 7: str x4, [x26, w0, uxtw]
-            enc_ldur(3, 5, SLICE_BASE_REG, 24),                            // 8: ldur x5, [x26, #24]
-            enc_stur(3, 5, SLICE_BASE_REG, 32),                            // 9: stur x5, [x26, #32]
+            enc_ldur(3, 5, SLICE_BASE_REG, 16),
+            enc_stur(3, 5, SLICE_BASE_REG, 24),
             enc_subs_imm(FUEL_REG, FUEL_REG, 1),                           // 10: subs x27, x27, #1
             enc_b_cond(COND_LE, 3),                                        // 11: b.le +3 -> 14 (brk)
             enc_b_cond(0b0001 /* NE */, -12),                              // 12: b.ne -12 -> 0 (ldr uxtw)
@@ -1909,157 +2597,133 @@ mod tests {
         ];
         let full_proof = match verify_aarch64_blob(&all_widths, SfiVerifyPolicy::Uxtw4GiB) {
             Ok(p) => p,
-            Err(e) => panic!("valid all-width Uxtw4GiB loop rejected: {}", e.reason()),
+            Err(_) => panic!("valid all-width Uxtw4GiB loop rejected"),
         };
         assert!(full_proof.tenant_mem_count() == 10);
         assert!(full_proof.fuel_check_count() == 1);
     }
 
     #[test]
-    fn uxtw_4gib_rejects_scaled_sxtw_wrong_base_and_cross_policy_escapes() {
-        // 1. Scaled `ldr x1, [x26, w0, uxtw #3]` (`S = 1`) MUST be rejected loudly:
-        let scaled_ldr = [
-            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, true),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&scaled_ldr, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::InvalidUxtwExtension {
-                index: 0,
-                option: EXT_OPT_UXTW,
-                scaled: true,
-                ..
-            })
-        ));
+    fn register_offset_width_extension_and_scale_follow_policy() {
+        let mask = enc_and_reg(0, 0, SLICE_MASK_REG);
+        for policy in POLICIES {
+            let prefix = metered_prefix_len(policy);
+            let mut charged = [
+                AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB,
+                enc_subs_imm(FUEL_REG, FUEL_REG, must_ok(u16::try_from(prefix + 3))),
+                enc_b_cond(COND_LO, 4), mask, AARCH64_NOP, AARCH64_RET, OUT_OF_FUEL_BRK,
+            ];
+            if prefix == 2 {
+                charged[1] = AARCH64_BTI_C;
+            }
+            for size in 0..=3 {
+                for option in 0..=7 {
+                    for scaled in [false, true] {
+                        let accepted = !scaled && match policy {
+                            SfiVerifyPolicy::Basic | SfiVerifyPolicy::Slh | SfiVerifyPolicy::Strict => {
+                                size == 3 && option == EXT_OPT_LSL
+                            }
+                            SfiVerifyPolicy::AndMaskPht => option == EXT_OPT_LSL,
+                            SfiVerifyPolicy::Uxtw4GiB => option == EXT_OPT_UXTW,
+                        };
+                        for word in [
+                            enc_ldr_reg_ext(size, 1, SLICE_BASE_REG, 0, option, scaled),
+                            enc_str_reg_ext(size, 1, SLICE_BASE_REG, 0, option, scaled),
+                        ] {
+                            let words = [AARCH64_BTI_C, AARCH64_MSR_SSBS_0, mask, word, AARCH64_RET];
+                            charged[6] = word;
+                            let plain = verify_aarch64_blob(&words, policy);
+                            let metered = verify_aarch64_metered_blob(&charged[3 - prefix..], policy);
+                            for (result, index) in [(plain, 3), (metered, prefix + 3)] {
+                                let expected = if accepted {
+                                    Ok(1)
+                                } else {
+                                    Err(SfiVerifyError::InvalidUxtwExtension {
+                                        index, word, option, scaled,
+                                    })
+                                };
+                                assert!(result.map(|proof| proof.tenant_mem_count()) == expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-        // 2. Scaled `str x1, [x26, w0, uxtw #3]` (`S = 1`) MUST be rejected loudly:
-        let scaled_str = [
-            enc_str_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, true),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&scaled_str, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::InvalidUxtwExtension {
-                index: 0,
-                option: EXT_OPT_UXTW,
-                scaled: true,
-                ..
-            })
-        ));
+    #[test]
+    fn mask_is_required_and_cannot_be_skipped_at_any_width() {
+        let policy = SfiVerifyPolicy::AndMaskPht;
+        let mask = enc_and_reg(0, 1, SLICE_MASK_REG);
+        for size in 0..=3 {
+            for word in [
+                enc_ldr_reg_ext(size, 1, SLICE_BASE_REG, 0, EXT_OPT_LSL, false),
+                enc_str_reg_ext(size, 1, SLICE_BASE_REG, 0, EXT_OPT_LSL, false),
+            ] {
+                let unmasked = [mask, AARCH64_NOP, word, AARCH64_RET];
+                assert!(verify_aarch64_blob(&unmasked, policy).err()
+                    == Some(SfiVerifyError::UnprotectedTenantMemory { index: 2, word, offset_reg: 0 }));
+                let bypass = [enc_b(2), mask, word, AARCH64_RET];
+                assert!(verify_aarch64_blob(&bypass, policy).err()
+                    == Some(SfiVerifyError::BranchIntoGuardInterior {
+                        index: 0, word: bypass[0], target: 2,
+                    }));
+                assert!(verify_aarch64_blob(&[enc_b(1), mask, word, AARCH64_RET], policy).is_ok());
+            }
+        }
+    }
 
-        // 3. Sign-extending `ldr/str [x26, w0, sxtw]` (`option = 0b110`) MUST be rejected loudly:
-        let sxtw_ldr = [
-            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_SXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&sxtw_ldr, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::InvalidUxtwExtension {
-                index: 0,
-                option: EXT_OPT_SXTW,
-                scaled: false,
-                ..
-            })
-        ));
-        let sxtw_str = [
-            enc_str_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_SXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&sxtw_str, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::InvalidUxtwExtension {
-                index: 0,
-                option: EXT_OPT_SXTW,
-                scaled: false,
-                ..
-            })
-        ));
-
-        // 4. Sign-extending `sxtx` (`0b111`) and 64-bit `lsl` (`0b011`) MUST be rejected under `Uxtw4GiB`:
-        let sxtx_ldr = [
-            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_SXTX, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&sxtx_ldr, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::InvalidUxtwExtension {
-                index: 0,
-                option: EXT_OPT_SXTX,
-                scaled: false,
-                ..
-            })
-        ));
-        let lsl64_ldr = [enc_ldr_reg64(1, SLICE_BASE_REG, 0), AARCH64_RET];
-        assert!(matches!(
-            verify_aarch64_blob(&lsl64_ldr, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::InvalidUxtwExtension {
-                index: 0,
-                option: EXT_OPT_LSL,
-                scaled: false,
-                ..
-            })
-        ));
-
-        // 5. Wrong base register (`x5` or `sp`) with `uxtw` MUST be rejected as `DisallowedMemoryBase`:
-        let wrong_base = [
-            enc_ldr_reg_ext(3, 1, 5, 0, EXT_OPT_UXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&wrong_base, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::DisallowedMemoryBase { index: 0, .. })
-        ));
-        let sp_base = [
-            enc_str_reg_ext(3, 1, SP_REG, 0, EXT_OPT_UXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&sp_base, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::DisallowedMemoryBase { index: 0, .. })
-        ));
-
-        // 6. Negative `ldur [x26, #-8]` escapes below slice base `x26` and MUST be rejected:
-        let neg_ldur = [enc_ldur(3, 1, SLICE_BASE_REG, -8), AARCH64_RET];
-        assert!(matches!(
-            verify_aarch64_blob(&neg_ldur, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::UnprotectedTenantMemory { index: 0, .. })
-        ));
-
-        // 7. Clobbering pinned `x26` or leaking pinned `x23` as offset MUST be rejected:
-        let clobber_base = [
-            enc_ldr_reg_ext(3, SLICE_BASE_REG, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&clobber_base, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::PinnedAbiRegModified { index: 0, reg: SLICE_BASE_REG, .. })
-        ));
-        let reserved_offset = [
-            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, HOSTCALL_TABLE_REG, EXT_OPT_UXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&reserved_offset, SfiVerifyPolicy::Uxtw4GiB),
-            Err(SfiVerifyError::UnprotectedTenantMemory {
-                index: 0,
-                offset_reg: HOSTCALL_TABLE_REG,
-                ..
-            })
-        ));
-
-        // 8. Cross-policy isolation: unmasked `uxtw` MUST NOT pass under `Basic` or `AndMaskPht`!
-        let valid_uxtw = [
-            enc_ldr_reg_ext(3, 1, SLICE_BASE_REG, 0, EXT_OPT_UXTW, false),
-            AARCH64_RET,
-        ];
-        assert!(matches!(
-            verify_aarch64_blob(&valid_uxtw, SfiVerifyPolicy::Basic),
-            Err(SfiVerifyError::InvalidUxtwExtension { index: 0, option: EXT_OPT_UXTW, .. })
-        ));
-        assert!(matches!(
-            verify_aarch64_blob(&valid_uxtw, SfiVerifyPolicy::AndMaskPht),
-            Err(SfiVerifyError::InvalidUxtwExtension { index: 0, option: EXT_OPT_UXTW, .. })
-        ));
+    #[test]
+    fn tenant_extensions_check_bases_offsets_and_load_destinations() {
+        for (policy, option) in [
+            (SfiVerifyPolicy::Uxtw4GiB, EXT_OPT_UXTW),
+            (SfiVerifyPolicy::AndMaskPht, EXT_OPT_LSL),
+        ] {
+            for size in 0..=3 {
+                for rn in [5, SP_REG] {
+                    for word in [
+                        enc_ldr_reg_ext(size, 1, rn, 0, option, false),
+                        enc_str_reg_ext(size, 1, rn, 0, option, false),
+                    ] {
+                        assert!(verify_aarch64_blob(&[word, AARCH64_RET], policy).err()
+                            == Some(SfiVerifyError::DisallowedMemoryBase { index: 0, word }));
+                    }
+                }
+                for reg in [23, 24, 25, 26, 27, 30, XZR_REG] {
+                    for word in [
+                        enc_ldr_reg_ext(size, 1, SLICE_BASE_REG, reg, option, false),
+                        enc_str_reg_ext(size, 1, SLICE_BASE_REG, reg, option, false),
+                    ] {
+                        let words = [word, AARCH64_RET];
+                        let result = verify_aarch64_blob(&words, policy);
+                        if reg == XZR_REG && option == EXT_OPT_UXTW {
+                            assert!(result.is_ok());
+                        } else {
+                            assert!(result.err() == Some(SfiVerifyError::UnprotectedTenantMemory {
+                                index: 0, word, offset_reg: reg,
+                            }));
+                        }
+                    }
+                    if reg != XZR_REG {
+                        let mask = enc_and_reg(0, 0, SLICE_MASK_REG);
+                        let load = enc_ldr_reg_ext(size, reg, SLICE_BASE_REG, 0, option, false);
+                        let check = |word| {
+                            let expected = if reg == FUEL_REG {
+                                SfiVerifyError::UncheckedFuelRegWrite { index: 1, word }
+                            } else {
+                                SfiVerifyError::PinnedAbiRegModified { index: 1, word, reg }
+                            };
+                            assert!(verify_aarch64_blob(&[mask, word, AARCH64_RET], policy).err()
+                                == Some(expected));
+                        };
+                        check(load);
+                        if option == EXT_OPT_UXTW {
+                            check(enc_ldur(size, reg, SLICE_BASE_REG, 0));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2072,22 +2736,22 @@ mod tests {
         ];
         let proof = match verify_aarch64_blob(&valid_load, SfiVerifyPolicy::AndMaskPht) {
             Ok(p) => p,
-            Err(e) => panic!("valid AndMaskPht load rejected: {}", e.reason()),
+            Err(_) => panic!("valid AndMaskPht load rejected"),
         };
         assert!(proof.policy() == SfiVerifyPolicy::AndMaskPht);
         assert!(proof.tenant_mem_count() == 1);
 
-        // 2. Store + narrow byte load with commutative `and rm, x25, rn`:
-        let valid_store_and_byte = [
+        // 2. Store + load with commutative `and rm, x25, rn`:
+        let valid_store_and_load = [
             enc_and_reg(2, 3, SLICE_MASK_REG),
             enc_str_reg64(1, SLICE_BASE_REG, 2),
             enc_and_reg(4, SLICE_MASK_REG, 5),
-            enc_ldr_reg_ext(0, 6, SLICE_BASE_REG, 4, EXT_OPT_LSL, false),
+            enc_ldr_reg64(6, SLICE_BASE_REG, 4),
             AARCH64_RET,
         ];
-        let proof2 = match verify_aarch64_blob(&valid_store_and_byte, SfiVerifyPolicy::AndMaskPht) {
+        let proof2 = match verify_aarch64_blob(&valid_store_and_load, SfiVerifyPolicy::AndMaskPht) {
             Ok(p) => p,
-            Err(e) => panic!("valid AndMaskPht store+ldrb rejected: {}", e.reason()),
+            Err(_) => panic!("valid AndMaskPht store+ldr rejected"),
         };
         assert!(proof2.tenant_mem_count() == 2);
 

@@ -223,11 +223,10 @@ fn main() {}
 fn closure_signatures_elaborate_supertraits_end_to_end() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN)))
-        .expect("installed toolchain");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME");
+    let toolchain = crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "installed toolchain");
     let files = [("/closure_super/src/main.rs".to_owned(), PROGRAM.to_owned())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate {
         name: "closure_super",
         dir: "/closure_super/",
@@ -236,12 +235,12 @@ fn closure_signatures_elaborate_supertraits_end_to_end() {
         edition,
         panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&user, &toolchain).expect("fixture and toolchain");
+    let inputs = crate::must_ok(Inputs::new(&user, &toolchain), "fixture and toolchain");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names = crate::must_ok(inputs.resolve(&crates, blaze_own::testing::bump()), "resolve");
     let sources = [SourceFile { path: "src/main.rs", text: PROGRAM }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front end");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
+    let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "front end");
     let bodies = world.bodies(alloc);
 
     let find = |name: &str| {

@@ -45,13 +45,22 @@ use super::inode_record::{
 use super::{
     Access, Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, StartView, Usage, Why,
     native::{Confiner, NativePort, run_spec},
-    run_through,
+    retry_intr, run_through,
 };
 use crate::{
     clock::Clock,
     cx::Cx,
     procs::{Run, Spawner, Started, Streams},
 };
+
+fn open_input(path: &CStr, flags: OpenFlags) -> Result<OwnedFd, blaze_sys::Errno> {
+    retry_intr(|| openat(CWD, blaze_sys::Path::new(path), flags, 0))
+}
+
+fn link_target<'a>(path: &CStr, out: &'a mut [u8]) -> Result<&'a [u8], blaze_sys::Errno> {
+    let len = retry_intr(|| readlinkat(CWD, blaze_sys::Path::new(path), out).map(|target| target.len()))?;
+    out.get(..len).ok_or(blaze_sys::Errno::NameTooLong)
+}
 
 /// The loader and the system libraries: read whole (and the loader run: see `prepare`).
 /// `/lib64` holds x86-64's loader (`/lib64/ld-linux-x86-64.so.2`).
@@ -138,16 +147,15 @@ pub(super) fn prepare_with_exec(
     let has_helper_folder = plan.rules().any(|rule| rule.why == Why::HelperFolder);
     let mut name = [0u8; 4096];
     for (at, rule) in plan.rules().enumerate() {
+        let at = u32::try_from(at).map_err(|_| Fault::PlanOver { most: super::plan::MOST_RULES })?;
         let bytes = rule.path.as_bytes();
-        if bytes.len() + 1 > name.len() {
-            return Err(Fault::PathRefused { at: at as u32 });
+        if bytes.len() >= name.len() {
+            return Err(Fault::PathRefused { at });
         }
         name[..bytes.len()].copy_from_slice(bytes);
         name[bytes.len()] = 0;
-        let path = CStr::from_bytes_with_nul(&name[..=bytes.len()]).map_err(|_| Fault::PathRefused { at: at as u32 })?;
-        if rule.why == Why::Program
-            && let Some(efd) = exec_fd
-        {
+        let path = CStr::from_bytes_with_nul(&name[..=bytes.len()]).map_err(|_| Fault::PathRefused { at })?;
+        if let (Why::Program, Some(efd)) = (rule.why, exec_fd) {
             // `efd` is a kernel-sealed anonymous `memfd` executed via `execveat(..., AT_EMPTY_PATH)`:
             // it lives outside any mounted filesystem (so Landlock does not gate `AT_EMPTY_PATH`
             // exec on it and rejects `memfd` in `PathBeneath` with EBADFD). We therefore omit
@@ -160,9 +168,9 @@ pub(super) fn prepare_with_exec(
         // file, as `/etc/ld.so.cache`) is then a file rule: the kernel takes only file rights
         // on a file. The kind is asked of the kernel, never guessed from the spelling.
         let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
-        let (fd, folder) = match openat(CWD, blaze_sys::Path::new(path), flags.with(OpenFlags::DIRECTORY), 0) {
+        let (fd, folder) = match open_input(path, flags.with(OpenFlags::DIRECTORY)) {
             Ok(fd) => (fd, true),
-            Err(blaze_sys::Errno::NotDir) => match openat(CWD, blaze_sys::Path::new(path), flags, 0) {
+            Err(blaze_sys::Errno::NotDir) => match open_input(path, flags) {
                 Ok(fd) => (fd, false),
                 Err(blaze_sys::Errno::NoEnt) if rule.why == Why::System => continue,
                 Err(errno) => return Err(Fault::Host { call: "openat (a plan file, O_PATH)", code: errno.raw() }),
@@ -184,9 +192,9 @@ pub(super) fn prepare_with_exec(
     }
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
     let filter_len = confine::build(Filter { processes }, &mut filter).len();
-    let seconds = budget.cpu.as_secs() + u64::from(budget.cpu.subsec_nanos() > 0);
+    let seconds = budget.cpu.as_secs().saturating_add(u64::from(budget.cpu.subsec_nanos() > 0));
     let limits = [
-        (Resource::Cpu, Rlimit { soft: seconds.max(1), hard: seconds.max(1) + 1 }),
+        (Resource::Cpu, Rlimit { soft: seconds.max(1), hard: seconds.max(1).saturating_add(1) }),
         (Resource::AddressSpace, Rlimit { soft: budget.memory, hard: budget.memory }),
         (Resource::Core, Rlimit { soft: 0, hard: 0 }),
     ];
@@ -277,7 +285,7 @@ fn read_nix_at(
             let Some(dst) = out.get_mut(filled..) else {
                 break;
             };
-            let n = pread(fd, dst, step_off).map_err(|errno| Fault::Host { call, code: errno.raw() })?;
+            let n = retry_intr(|| pread(fd, dst, step_off)).map_err(|errno| Fault::Host { call, code: errno.raw() })?;
             if n == 0 {
                 break;
             }
@@ -512,7 +520,7 @@ fn walk_nix_elf_closure(
 
     let opened_prog = match verified_exec_fd {
         Some(_) => None,
-        None => match openat(CWD, blaze_sys::Path::new(program), OpenFlags::CLOSE_ON_EXEC, 0) {
+        None => match open_input(program, OpenFlags::CLOSE_ON_EXEC) {
             Ok(fd) => Some(fd),
             Err(blaze_sys::Errno::NoEnt) if ruleset.is_none() => return Ok(false),
             Err(errno) if ruleset.is_none() => {
@@ -548,7 +556,7 @@ fn walk_nix_elf_closure(
     // (`/nix/store/<hash>-glibc-.../lib/ld-linux-*.so.*`, where `readlinkat` returns `EINVAL`).
     // Propagate all other filesystem/permission errors on `readlinkat` loudly (rule 3).
     let mut link_buf = [0u8; 512];
-    let interp_kind = match readlinkat(CWD, blaze_sys::Path::new(interp_cstr), &mut link_buf) {
+    let interp_kind = match link_target(interp_cstr, &mut link_buf) {
         Ok(target) => classify_nix_interp(interp_cstr.to_bytes(), Some(target)),
         Err(blaze_sys::Errno::Inval) => classify_nix_interp(interp_cstr.to_bytes(), None),
         Err(errno) => {
@@ -572,7 +580,7 @@ fn walk_nix_elf_closure(
     // Landlock or alter compiler behavior outside the keyed ELF closure. Stream through EOF up to
     // `MAX_PRELOAD_SCAN` bytes so entries past byte 4096 (after long comment headers) are never
     // truncated or misclassified as empty.
-    match openat(CWD, blaze_sys::Path::new(c"/etc/ld.so.preload"), OpenFlags::CLOSE_ON_EXEC, 0) {
+    match open_input(c"/etc/ld.so.preload", OpenFlags::CLOSE_ON_EXEC) {
         Ok(preload_fd) => {
             const MAX_PRELOAD_SCAN: u64 = 64 << 10;
             let mut preload_buf = [0u8; 4096];
@@ -614,7 +622,7 @@ fn walk_nix_elf_closure(
     // On non-Nix FHS Linux, BOTH confinement (`ruleset.is_some()`) and closure hashing
     // (`feed.is_some()`) also load `/etc/ld.so.cache` so custom configured library directories
     // (e.g. `/opt/vendor` or `glibc-hwcaps`) are both hashed AND granted `READ_FILE` in Landlock.
-    if is_nix && let Some(rs) = ruleset {
+    if let (true, Some(rs)) = (is_nix, ruleset) {
         add_nix_loader_rule(rs, interp_cstr)?;
         if is_nix_ld {
             add_nix_loader_rule(rs, NIX_LD_SO)?;
@@ -627,7 +635,7 @@ fn walk_nix_elf_closure(
             feed_nix_file_by_path(reader, record_io, cx, now_sec, NIX_LD_SO, f)?;
         }
         if !is_nix {
-            match openat(CWD, blaze_sys::Path::new(c"/etc/ld.so.cache"), OpenFlags::CLOSE_ON_EXEC, 0) {
+            match open_input(c"/etc/ld.so.cache", OpenFlags::CLOSE_ON_EXEC) {
                 Ok(cache_fd) => {
                     if alloc.is_some() {
                         let raw = read_ld_cache_bounded(reader, cx, cache_fd.fd())?;
@@ -647,7 +655,7 @@ fn walk_nix_elf_closure(
             }
         }
     } else if !is_nix && alloc.is_some() {
-        match openat(CWD, blaze_sys::Path::new(c"/etc/ld.so.cache"), OpenFlags::CLOSE_ON_EXEC, 0) {
+        match open_input(c"/etc/ld.so.cache", OpenFlags::CLOSE_ON_EXEC) {
             Ok(cache_fd) => {
                 ld_cache_raw = Some(read_ld_cache_bounded(None, None, cache_fd.fd())?);
             }
@@ -737,7 +745,7 @@ fn walk_nix_elf_closure(
             let Ok(cur_cstr) = CStr::from_bytes_until_nul(cur_path.get(..=cur_len).unwrap_or(&[0])) else {
                 return Err(Fault::Host { call: "landlock (NixOS ELF invalid queued path)", code: 22 });
             };
-            let opened_cur = openat(CWD, blaze_sys::Path::new(cur_cstr), OpenFlags::CLOSE_ON_EXEC, 0)
+            let opened_cur = open_input(cur_cstr, OpenFlags::CLOSE_ON_EXEC)
                 .map_err(|errno| Fault::Host { call: "openat (nix ELF closure object)", code: errno.raw() })?;
             let Some(summary) = load_or_compute_elf_record(reader, record_io, cx, now_sec, opened_cur.fd(), false)? else {
                 continue;
@@ -811,8 +819,8 @@ fn walk_nix_elf_closure(
                 eff_chain.push(anc_idx)?;
             }
             for &pool_idx in eff_chain.as_slice() {
-                if let Some((src_buf, src_len)) = rpath_pool.get(usize::from(pool_idx))
-                    && let Some(slot) = search_dirs.get_mut(search_count)
+                if let (Some((src_buf, src_len)), Some(slot)) =
+                    (rpath_pool.get(usize::from(pool_idx)), search_dirs.get_mut(search_count))
                 {
                     if let (Some(d), Some(s)) = (slot.0.get_mut(..*src_len), src_buf.get(..*src_len)) {
                         d.copy_from_slice(s);
@@ -932,10 +940,10 @@ fn load_or_compute_elf_record(
         Some(_) => InodeStamp::from_fd(fd)?,
         None => None,
     };
-    if let (Some(io), Some(st)) = (record_io, stamp)
-        && let Some(hit) = lookup_inode_record(io, st, now_sec, need_digest, InodeRecordPlant::None)?
-    {
-        return Ok(Some(hit));
+    if let (Some(io), Some(st)) = (record_io, stamp) {
+        if let Some(hit) = lookup_inode_record(io, st, now_sec, need_digest, InodeRecordPlant::None)? {
+            return Ok(Some(hit));
+        }
     }
     let Some(meta) = parse_elf64_meta(reader, cx, fd)? else {
         return Ok(None);
@@ -989,9 +997,7 @@ fn load_or_compute_elf_record(
                 _ => {}
             }
         }
-        if let Some(strtab_vaddr) = strtab_vaddr
-            && let Some(strtab_file_off) = meta.vaddr_to_offset(strtab_vaddr)
-        {
+        if let Some(strtab_file_off) = strtab_vaddr.and_then(|addr| meta.vaddr_to_offset(addr)) {
             has_dyn = true;
             if let Some(rp_off) = runpath_off {
                 let mut rp_vec = OwnVec::new_in(shared);
@@ -1007,9 +1013,7 @@ fn load_or_compute_elf_record(
                     }
                 }
                 runpath = Some(rp_vec);
-            } else if let Some(rp_off) = rpath_off
-                && let Some(at) = strtab_file_off.checked_add(rp_off)
-            {
+            } else if let Some(at) = rpath_off.and_then(|off| strtab_file_off.checked_add(off)) {
                 let mut rp_buf = [0u8; 2048];
                 let n = read_nix_at(reader, cx, fd, &mut rp_buf, at, "pread (nix ELF DT_RPATH)")?;
                 let raw = rp_buf.get(..n).unwrap_or(&[]);
@@ -1138,7 +1142,7 @@ fn parse_elf64_meta(
     let in_head = ph_total
         .and_then(|tot| usize::try_from(e_phoff).ok().and_then(|off| off.checked_add(tot)))
         .is_some_and(|end| end <= head_n);
-    if in_head && let Ok(base) = usize::try_from(e_phoff) {
+    if let (true, Ok(base)) = (in_head, usize::try_from(e_phoff)) {
         for i in 0..e_phnum {
             let start = base + i * e_phentsize;
             let Some(ph) = head.get(start..start + 56) else {
@@ -1148,9 +1152,7 @@ fn parse_elf64_meta(
         }
         return Ok(Some(meta));
     }
-    if let Some(tot) = ph_total
-        && tot <= 4096
-    {
+    if let Some(tot) = ph_total.filter(|&tot| tot <= 4096) {
         let mut ph_table = [0u8; 4096];
         if let Some(dst) = ph_table.get_mut(..tot) {
             let got = read_nix_at(reader, cx, fd, dst, e_phoff, "pread (nix ELF program header)")?;
@@ -1261,7 +1263,7 @@ pub fn expand_rpath_tokens(
         } else {
             (rest.get(..1).unwrap_or(&[]), 1)
         };
-        if len + chunk.len() + 2 > out.len() {
+        if chunk.len() > out.len().saturating_sub(len).saturating_sub(2) {
             return Ok(0);
         }
         if let Some(dst) = out.get_mut(len..len + chunk.len()) {
@@ -1291,7 +1293,7 @@ fn resolve_symlink_path(path: &[u8], out: &mut [u8; 320]) -> Option<usize> {
     let mut link = [0u8; 320];
     for _ in 0..8 {
         let cstr = CStr::from_bytes_until_nul(out.get(..=cur_len)?).ok()?;
-        let Ok(target) = readlinkat(CWD, blaze_sys::Path::new(cstr), &mut link) else {
+        let Ok(target) = link_target(cstr, &mut link) else {
             break;
         };
         if target.is_empty() {
@@ -1373,10 +1375,7 @@ fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan) -> bo
 
 fn intern_rpath_dir(dir: &[u8], pool: &mut [([u8; 320], usize); 32], pool_len: &mut usize) -> Result<u8, Fault> {
     for idx in 0..*pool_len {
-        if let Some((buf, len)) = pool.get(idx)
-            && *len == dir.len()
-            && buf.get(..*len) == Some(dir)
-        {
+        if pool.get(idx).is_some_and(|(buf, len)| *len == dir.len() && buf.get(..*len) == Some(dir)) {
             return u8::try_from(idx).map_err(|_| Fault::Host { call: "landlock (NixOS ELF RPATH pool index)", code: 7 });
         }
     }
@@ -1486,7 +1485,7 @@ impl HostLdCaps {
 }
 
 fn read_proc_auxv_hwcap() -> Result<u64, Fault> {
-    let fd = openat(CWD, blaze_sys::Path::new(c"/proc/self/auxv"), OpenFlags::CLOSE_ON_EXEC, 0)
+    let fd = open_input(c"/proc/self/auxv", OpenFlags::CLOSE_ON_EXEC)
         .map_err(|errno| Fault::Host { call: "openat (/proc/self/auxv for ld.so.cache hwcap)", code: errno.raw() })?;
     let mut buf = [0u8; 2048];
     let mut filled = 0usize;
@@ -1497,7 +1496,7 @@ fn read_proc_auxv_hwcap() -> Result<u64, Fault> {
         let Some(dst) = buf.get_mut(filled..) else {
             break;
         };
-        let n = pread(fd.fd(), dst, off)
+        let n = retry_intr(|| pread(fd.fd(), dst, off))
             .map_err(|errno| Fault::Host { call: "pread (/proc/self/auxv for ld.so.cache hwcap)", code: errno.raw() })?;
         if n == 0 {
             break;
@@ -1522,7 +1521,7 @@ fn read_proc_auxv_hwcap() -> Result<u64, Fault> {
 
 #[cfg(target_arch = "x86_64")]
 fn read_proc_cpuinfo_x86_64_level() -> Result<u8, Fault> {
-    let fd = openat(CWD, blaze_sys::Path::new(c"/proc/cpuinfo"), OpenFlags::CLOSE_ON_EXEC, 0)
+    let fd = open_input(c"/proc/cpuinfo", OpenFlags::CLOSE_ON_EXEC)
         .map_err(|errno| Fault::Host { call: "openat (/proc/cpuinfo for x86-64 glibc-hwcaps)", code: errno.raw() })?;
     let mut buf = [0u8; 8192];
     let mut filled = 0usize;
@@ -1533,7 +1532,7 @@ fn read_proc_cpuinfo_x86_64_level() -> Result<u8, Fault> {
         let Some(dst) = buf.get_mut(filled..) else {
             break;
         };
-        let n = pread(fd.fd(), dst, off)
+        let n = retry_intr(|| pread(fd.fd(), dst, off))
             .map_err(|errno| Fault::Host { call: "pread (/proc/cpuinfo for x86-64 glibc-hwcaps)", code: errno.raw() })?;
         if n == 0 {
             break;
@@ -1681,7 +1680,7 @@ pub fn parse_ld_so_cache_match(
             .checked_add(7)
             .map(|n| n & !7)
             .ok_or(Fault::Host { call: "ld.so.cache (compat align overflow)", code: 22 })?;
-        if cache_bytes.get(aligned..aligned + NEW_MAGIC.len()) != Some(NEW_MAGIC) {
+        if !cache_bytes.get(aligned..).is_some_and(|rest| rest.starts_with(NEW_MAGIC)) {
             return Err(Fault::Host { call: "ld.so.cache (missing glibc-ld.so.cache1.1 header)", code: 22 });
         }
         aligned
@@ -1794,10 +1793,10 @@ fn enqueue_nix_soname<const N: usize>(
         }
     }
     if is_nix {
-        if is_nix_ld
-            && try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)?
-        {
-            return Ok(());
+        if is_nix_ld {
+                        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+                            return Ok(());
+                        }
         }
         if let Some(dir) = glibc_dir {
             if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
@@ -1809,9 +1808,7 @@ fn enqueue_nix_soname<const N: usize>(
         // select ONLY the single active entry in `/etc/ld.so.cache` matching glibc `ld.so`'s
         // priority order and `host_caps` (`glibc-hwcaps` / `AT_HWCAP`), falling back to standard
         // FHS dirs only when no matching cache entry exists.
-        if let Some(cache_bytes) = ld_cache
-            && !cache_bytes.is_empty()
-        {
+        if let Some(cache_bytes) = ld_cache.filter(|bytes| !bytes.is_empty()) {
             let found = parse_ld_so_cache_match(cache_bytes, soname, host_caps, |resolved_path| {
                 try_grant_and_enqueue_lib(
                     reader,
@@ -1869,10 +1866,10 @@ fn enqueue_nix_soname<const N: usize>(
                     if let Some(tail) = joined.get_mut(fhs_dir.len()..jlen) {
                         tail.copy_from_slice(sub);
                     }
-                    if let Some(prefix) = joined.get(..jlen)
-                        && try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, prefix, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)?
-                    {
-                        return Ok(());
+                    if let Some(prefix) = joined.get(..jlen) {
+                        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, prefix, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1968,7 +1965,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     check_nix_cx(cx)?;
     let mut candidate = [0u8; 320];
     let total = dir_prefix.len().saturating_add(soname.len());
-    if total + 1 > candidate.len() {
+    if total >= candidate.len() {
         return Ok(false);
     }
     if let Some(head) = candidate.get_mut(..dir_prefix.len()) {
@@ -1980,7 +1977,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     let Ok(cstr) = CStr::from_bytes_until_nul(candidate.get(..=total).unwrap_or(&[0])) else {
         return Ok(false);
     };
-    let fd = match openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::CLOSE_ON_EXEC, 0) {
+    let fd = match open_input(cstr, OpenFlags::CLOSE_ON_EXEC) {
         Ok(fd) => fd,
         Err(blaze_sys::Errno::NoEnt) => return Ok(false),
         Err(errno) => return Err(Fault::Host { call: "openat (nix runtime file)", code: errno.raw() }),
@@ -2048,7 +2045,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     let first_seen_path = !queue
         .get(..*q_len)
         .is_some_and(|used| used.iter().any(|(b, l, _)| *l == res_slice.len() && b.get(..*l) == Some(res_slice)));
-    if first_seen_path && let Some(f) = feed.as_deref_mut() {
+    if let (true, Some(f)) = (first_seen_path, feed.as_deref_mut()) {
         if let Some((total_len, sha256)) = record_hit.as_ref().and_then(|rec| rec.digest) {
             feed_framed_digest(res_slice, &sha256, total_len, f);
         } else {
@@ -2068,7 +2065,7 @@ fn feed_nix_file_by_path(
     feed: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Fault> {
     check_nix_cx(cx)?;
-    let fd = openat(CWD, blaze_sys::Path::new(path), OpenFlags::CLOSE_ON_EXEC, 0)
+    let fd = open_input(path, OpenFlags::CLOSE_ON_EXEC)
         .map_err(|errno| Fault::Host { call: "openat (nix runtime loader)", code: errno.raw() })?;
     let mut resolved = [0u8; 320];
     let res_len = readlink_fd_path(fd.fd(), &mut resolved)?;
@@ -2108,7 +2105,7 @@ fn read_ld_cache_bounded(
         let mut off = 0u64;
         loop {
             check_nix_cx(cx)?;
-            let n = pread(fd, &mut buf, off)
+            let n = retry_intr(|| pread(fd, &mut buf, off))
                 .map_err(|errno| Fault::Host { call: "pread (/etc/ld.so.cache)", code: errno.raw() })?;
             if n == 0 {
                 break;
@@ -2148,7 +2145,7 @@ fn stream_fd_sha256(
         let mut offset = 0u64;
         loop {
             check_nix_cx(cx)?;
-            let n = pread(fd, &mut buf, offset)
+            let n = retry_intr(|| pread(fd, &mut buf, offset))
                 .map_err(|errno| Fault::Host { call: "pread (nix runtime closure hash)", code: errno.raw() })?;
             if n == 0 {
                 break;
@@ -2217,7 +2214,7 @@ fn readlink_fd_path(fd: Fd, out: &mut [u8; 320]) -> Result<usize, Fault> {
         return Err(Fault::Host { call: "readlinkat (/proc/self/fd)", code: 22 });
     };
     let cap = out.len();
-    let len = readlinkat(CWD, blaze_sys::Path::new(proc_cstr), out)
+    let len = link_target(proc_cstr, out)
         .map_err(|errno| Fault::Host { call: "readlinkat (/proc/self/fd)", code: errno.raw() })?
         .len();
     if len >= cap {
@@ -2228,7 +2225,7 @@ fn readlink_fd_path(fd: Fd, out: &mut [u8; 320]) -> Result<usize, Fault> {
 
 fn add_nix_loader_rule(ruleset: Fd, path: &CStr) -> Result<(), Fault> {
     let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
-    let fd = match openat(CWD, blaze_sys::Path::new(path), flags, 0) {
+    let fd = match open_input(path, flags) {
         Ok(fd) => fd,
         Err(blaze_sys::Errno::NoEnt) => return Ok(()),
         Err(errno) => return Err(Fault::Host { call: "openat (nix runtime loader, O_PATH)", code: errno.raw() }),
@@ -2422,6 +2419,7 @@ mod nix_closure_tests {
                 (target_flags, 0, b"libz.so.1", b"/opt/custom/libz.so.1"),
                 (other_flags, 0, b"libz.so.1", b"/usr/lib/wrong-arch/libz.so.1"),
             ];
+            let field = |n: usize| u32::try_from(n).expect("test cache fits in u32");
             let str_base = 48 + entries.len() * 24;
             let mut strings = Vec::new();
             let mut offsets = Vec::new();
@@ -2432,16 +2430,16 @@ mod nix_closure_tests {
                 let v_off = str_base + strings.len();
                 strings.extend_from_slice(val);
                 strings.push(0);
-                offsets.push((flags, hwcap, k_off as u32, v_off as u32));
+                offsets.push((flags, hwcap, field(k_off), field(v_off)));
             }
             let mut subdir_offs = [0u32; 3];
             for (slot, name) in subdir_offs.iter_mut().zip([b"x86-64-v2\0".as_slice(), b"x86-64-v3\0", b"x86-64-v4\0"]) {
-                *slot = (str_base + strings.len()) as u32;
+                *slot = field(str_base + strings.len());
                 strings.extend_from_slice(name);
             }
             buf.extend_from_slice(b"glibc-ld.so.cache1.1");
-            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&field(entries.len()).to_le_bytes());
+            buf.extend_from_slice(&field(strings.len()).to_le_bytes());
             buf.resize(base_off + 48, 0);
             for (flags, hwcap, k_off, v_off) in offsets {
                 buf.extend_from_slice(&flags.to_le_bytes());
@@ -2455,7 +2453,7 @@ mod nix_closure_tests {
                 buf.push(0);
             }
             // Per glibc `elf/dl-cache.h`, `extension_offset` and section `offset` are file-relative.
-            let ext_off = buf.len() as u32;
+            let ext_off = field(buf.len());
             buf[base_off + 32..base_off + 36].copy_from_slice(&ext_off.to_le_bytes());
             let data_off = ext_off + 8 + 16;
             buf.extend_from_slice(&0xeaa4_2174u32.to_le_bytes());

@@ -48,7 +48,7 @@ fn conditional_partial_move_flags_the_moved_field() {
     assert_eq!(switches.count(), 2, "one branch on cond and one on the drop flag");
     let drops = (0..view.len()).filter(|&at| {
         view.op(at) == Op::Call
-            && stage.refs[view.reference(view.operands(at).reference()).place as usize].item == DROP_IN_PLACE
+            && stage.refs[crate::u32_to_usize(view.reference(view.operands(at).reference()).place)].item == DROP_IN_PLACE
     });
     assert_eq!(drops.count(), 2, "guarded drop of pair.0 and unconditional drop of pair.1");
 }
@@ -75,7 +75,10 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
 
         let stage = compare(&world, &body, root);
         let view = stage.lir.view();
-        let cleanup = (0..view.blocks()).any(|n| view.block_kind(Block(n as u32)) == BlockKind::Cleanup);
+        let cleanup = (0..view.blocks()).any(|n| {
+            let Ok(index) = u32::try_from(n) else { panic!("fixture fits u32") };
+            view.block_kind(Block(index)) == BlockKind::Cleanup
+        });
         assert_eq!(cleanup, panic == crate::Panic::Unwind);
         if cleanup {
             assert_cold_cleanup(&world, &body, root, view);
@@ -89,7 +92,7 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
                     return None;
                 }
                 let mut args = view.operands(at);
-                if stage.refs[view.reference(args.reference()).place as usize].item != DROP_IN_PLACE {
+                if stage.refs[crate::u32_to_usize(view.reference(args.reference()).place)].item != DROP_IN_PLACE {
                     return None;
                 }
                 let _sig = args.sig();
@@ -97,8 +100,8 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
                 assert_eq!(view.op(addr), Op::SlotAddr);
                 Some(view.operands(addr).slot().0)
             });
-            let b = slots.next().expect("drop b");
-            let a = slots.next().expect("drop a");
+            let Some(b) = slots.next() else { panic!("drop b") };
+            let Some(a) = slots.next() else { panic!("drop a") };
             assert!(b > a);
             assert_eq!(slots.next(), None);
         }

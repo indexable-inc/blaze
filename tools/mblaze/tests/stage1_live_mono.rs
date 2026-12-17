@@ -9,9 +9,41 @@ use alloc::alloc::Global;
 use blaze_code::datum::{Datum, DatumView, Place};
 use blaze_hash::{FixedState, KeyHash, Map, MapOpts, SipKey};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
+use blaze_ids::Domain;
+use blaze_ids::bits::Bits;
+use blaze_ids::key::{Field, KeyWriter};
 use blaze_own::Alloc;
 use blaze_own::cap::{Box as CapBox, String as CapString, Vec as CapVec};
 use blaze_swiss::{Ctrl, DEAD, find, find_or_vacant, live_tag};
+
+/// Instantiate both iterator directions here so the C driver needs no private
+/// slice iterator layout or demand-generated generic symbols.
+pub fn exercise_bits() -> bool {
+    let words = [1u64 | (1u64 << 63), 1u64 << 5, 1u64 << 10];
+    let bits: Bits<&[u64], usize> = Bits::from_words(&words[..]);
+    let mut forward = bits.iter();
+    let mut reverse = bits.iter();
+    let expected = [0usize, 63, 69, 138];
+    for i in 0..4usize {
+        if forward.next() != Some(expected[i]) || reverse.next_back() != Some(expected[3 - i]) {
+            return false;
+        }
+    }
+    bits.words().len() == 3 && forward.next().is_none() && reverse.next_back().is_none()
+}
+
+static KEY_DOMAIN: Domain = Domain::new("blaze v2 key-writer 1");
+
+/// Only a completed field may be followed by another field or a finish.
+pub fn exercise_key_writer() -> bool {
+    let mut a = KeyWriter::new(&KEY_DOMAIN);
+    let mut b = KeyWriter::new(&KEY_DOMAIN);
+    a.field(Field::new(1), "item-a");
+    b.field(Field::new(1), "item-b");
+    a.field(Field::new(2), "shared");
+    b.field(Field::new(2), "shared");
+    a.finish() != b.finish()
+}
 
 #[derive(Clone, Copy)]
 pub struct SipU64(pub SipKey);
@@ -70,7 +102,7 @@ pub fn exercise_swiss_ctrl8_probe(seed: u64) -> u64 {
     let mut i: u64 = 0;
     while i < 40 {
         let k = seed ^ (i.wrapping_mul(0x9e3779b97f4a7c15));
-        let h = blaze_hash::plain::mix(k);
+        let h = blaze_hash::hash_plain(&k);
         let t = live_tag(h);
         match find_or_vacant::<8, usize>(
             h,
@@ -98,7 +130,7 @@ pub fn exercise_swiss_ctrl8_probe(seed: u64) -> u64 {
     while i < 40 {
         if i % 2 == 0 {
             let k = seed ^ (i.wrapping_mul(0x9e3779b97f4a7c15));
-            let h = blaze_hash::plain::mix(k);
+            let h = blaze_hash::hash_plain(&k);
             let t = live_tag(h);
             match find::<8, (usize, usize)>(
                 h,
@@ -124,7 +156,7 @@ pub fn exercise_swiss_ctrl8_probe(seed: u64) -> u64 {
     i = 0;
     while i < 40 {
         let k = seed ^ (i.wrapping_mul(0x9e3779b97f4a7c15));
-        let h = blaze_hash::plain::mix(k);
+        let h = blaze_hash::hash_plain(&k);
         let t = live_tag(h);
         let found = find::<8, usize>(
             h,

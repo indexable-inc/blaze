@@ -3,13 +3,11 @@
 //! and `blaze store --json` -> `blaze_repl::TableValue` conversion.
 
 use core::fmt;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
 
 use blaze_own::cap::{BTreeSet, CompactString, CompactVec, String, Vec};
 use blaze_own::fixed::FixedString;
-use blaze_own::Alloc;
-use blaze_repl::{CellValue, OutputFormat, StoreUsageQuery, TableValue};
+use blaze_own::{Alloc, SharedAlloc};
+use blaze_repl::{CellValue, MAX_SESSION_FRAME_BYTES, OutputFormat, StoreUsageQuery, TableValue};
 use blaze_tool_rt::cli_util::{EnvReadError, format_usage_text};
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_tool_rt::sibling::candidate_paths;
@@ -18,7 +16,7 @@ use bstd::Cx;
 use bstd::clock::{Clock, Instant};
 use bstd::data::Value;
 use bstd::env::Env;
-use bstd::fs::{Dir, EntryKind, Fs, FsError, ReadWrite};
+use bstd::fs::{Dir, EntryKind, FsError, ReadWrite};
 use bstd::glob::Pattern;
 use bstd::io::Missing;
 use bstd::mem::Bytes;
@@ -45,6 +43,12 @@ pub enum CliError {
     Signals(bstd::procs::SignalError),
 }
 
+impl CliError {
+    pub(crate) fn context(what: &'static str, error: impl fmt::Debug) -> Self {
+        Self::UsageText(format_usage_text(&format_args!("{what}: {error:?}")))
+    }
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -64,12 +68,29 @@ impl fmt::Display for CliError {
 
 impl core::error::Error for CliError {}
 
-blaze_own::enum_from!(CliError {
-    Missing(Missing),
-    Path(PathError),
-    Fs(FsError),
-    Out(OutError),
-});
+impl From<Missing> for CliError {
+    fn from(err: Missing) -> Self {
+        Self::Missing(err)
+    }
+}
+
+impl From<PathError> for CliError {
+    fn from(err: PathError) -> Self {
+        Self::Path(err)
+    }
+}
+
+impl From<FsError> for CliError {
+    fn from(err: FsError) -> Self {
+        Self::Fs(err)
+    }
+}
+
+impl From<OutError> for CliError {
+    fn from(err: OutError) -> Self {
+        Self::Out(err)
+    }
+}
 
 pub fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     CliError::UsageText(format_usage_text(&error))
@@ -115,9 +136,9 @@ pub mod store {
     use bstd::Cx;
     use bstd::env::Env;
     use bstd::fs::{Dir, Fs, ReadWrite};
-    use bstd::path::Path;
+    use blaze_tool_rt::home::HomeRoot;
 
-    use crate::host::{CliError, blaze_home, user_home};
+    use crate::host::{CliError, format_usage_text};
 
     pub const HOME_FOLDER: &str = blaze_paths::ROOT;
 
@@ -127,21 +148,11 @@ pub mod store {
 
     impl Home {
         pub fn of_env(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Result<Self, CliError> {
-            if let Some(explicit) = blaze_home(env)? {
-                let trimmed = explicit.trim_end_matches(['/', '\\']);
-                let parts = trimmed.rsplit_once(['/', '\\']).filter(|(_, leaf)| !leaf.is_empty());
-                if let Some((parent, leaf)) = parts {
-                    let base = if parent.is_empty() { "/" } else { parent };
-                    let dir = fs.home(cx, base, &Path::new(leaf)?)?;
-                    return Ok(Self { dir });
-                }
-            }
-            let Some(home) = user_home(env)? else {
-                return Err(CliError::Text {
-                    what: "neither `BLAZE_HOME` nor `HOME` is set; cannot locate Blaze home",
-                });
-            };
-            let dir = fs.home(cx, home, &Path::new(HOME_FOLDER)?)?;
+            let root = HomeRoot::from_env(env)
+                .map_err(|err| CliError::UsageText(format_usage_text(&err)))?
+                .ok_or(CliError::Usage("set BLAZE_HOME or HOME to locate the Blaze home"))?;
+            let dir = root.open_private(cx, fs)
+                .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
             Ok(Self { dir })
         }
 
@@ -151,86 +162,202 @@ pub mod store {
     }
 }
 
-/// Captured output from invoking the sibling core `blaze` binary.
-/// The MCP tool consumes these strings outside the allocator scope of the capture.
-pub struct SiblingBlazeOutput<'a> {
+// Both pipe readers transfer their buffers to the caller through the worker channel.
+type PipeText = blaze_own::String<SharedAlloc<'static>>;
+
+pub struct SiblingBlazeOutput {
     pub exit_code: i32,
-    pub stdout: Guarded<'a, String>,
-    pub stderr: Guarded<'a, String>,
+    pub stdout: PipeText,
+    pub stderr: PipeText,
 }
 
-/// Locates the sibling core `blaze` binary beside `current_exe()` or in `$BLAZE_HOME/bin`.
+fn pipe_error(alloc: SharedAlloc<'static>, args: fmt::Arguments<'_>) -> std::io::Error {
+    #[derive(Debug)]
+    struct Detail(PipeText);
+    impl fmt::Display for Detail {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0.as_str())
+        }
+    }
+    impl core::error::Error for Detail {}
+
+    std::io::Error::other(Detail(blaze_own::text::format(alloc, args)))
+}
+
+/// Locates the sibling core `blaze` binary beside `current_exe()`, in `$BLAZE_HOME/bin`, or on PATH.
 pub fn locate_sibling_blaze<'a>(
+    host: &bstd::host::Host,
     env: Option<&Env>,
 ) -> Result<Guarded<'a, String>, Guarded<'a, String>> using alloc: Alloc<'a> {
-    let exe_owned = std::env::current_exe().ok();
-    let exe_str = exe_owned.as_ref().and_then(|p| p.to_str());
-    let bh = blaze_home(env).ok().flatten();
-    let uh = user_home(env).ok().flatten();
+    let exe = host.exe()
+        .map_err(|e| format_scratch(alloc, format_args!("locating sibling tool: {e}")))?;
+    let bh = blaze_home(env).map_err(|e| format_scratch(alloc, format_args!("reading BLAZE_HOME: {e}")))?;
+    let uh = if bh.is_none() {
+        user_home(env).map_err(|e| format_scratch(alloc, format_args!("reading home: {e}")))?
+    } else {
+        None
+    };
+    let path = blaze_tool_rt::cli_util::env_var(env, "PATH")
+        .map_err(|e| format_scratch(alloc, format_args!("reading PATH: {e}")))?;
+    let mut candidates = candidate_paths(Some(exe.as_ref()), bh, uh, path, "blaze", EXE_SUFFIX, alloc);
+    candidates.take_first(|path| std::path::Path::new(path).is_file())
+        .ok_or_else(|| format_scratch(alloc, format_args!("cannot locate core `blaze` binary{candidates}")))
+}
 
-    let mut candidates = candidate_paths(exe_str, bh, uh, "blaze", EXE_SUFFIX, alloc);
-    let found = candidates.paths.as_slice().iter()
-        .position(|cand| std::path::Path::new(cand.as_str()).is_file());
-    if let Some(index) = found {
-        return Ok(candidates.paths.remove_swap(index));
-    }
+fn read_sibling_pipe(
+    pipe: impl std::io::Read,
+    name: &str,
+    max_bytes: usize,
+    alloc: SharedAlloc<'static>,
+) -> std::io::Result<PipeText> {
+    use std::io::{Error, ErrorKind, Read};
 
-    let mut msg = String::from_str(
-        "cannot locate core `blaze` binary beside sibling tool (searched: ",
-    );
-    for (idx, cand) in candidates.paths.as_slice().iter().enumerate() {
-        if idx > 0 {
-            msg.push_str(", ");
+    let limit = u64::try_from(max_bytes).map_err(Error::other)?;
+    let mut bounded = pipe.take(limit.checked_add(1).ok_or_else(|| Error::other("invalid pipe limit"))?);
+    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let mut chunk = [0; 8192];
+    let mut retries = crate::MAX_INTERRUPTED_READS;
+    loop {
+        let n = match bounded.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted && retries > 0 => {
+                retries -= 1;
+                continue;
+            }
+            Err(e) => return Err(pipe_error(alloc, format_args!("reading {name}: {e}"))),
+        };
+        retries = crate::MAX_INTERRUPTED_READS;
+        if n > max_bytes.saturating_sub(bytes.len()) {
+            return Err(pipe_error(alloc, format_args!("{name} exceeds {max_bytes} bytes")));
         }
-        msg.push_str(cand.as_str());
+        let part = chunk.get(..n).ok_or_else(|| Error::other("invalid pipe read count"))?;
+        bytes.try_extend_from_slice(part).map_err(Error::other)?;
     }
-    msg.push(')');
-    Err(guard(msg, alloc))
+    blaze_own::String::from_utf8(bytes)
+        .map_err(|e| pipe_error(alloc, format_args!("reading {name}: {e}")))
+}
+
+/// Run the core process with bounded UTF-8 output on each pipe.
+/// Drain both outputs while writing stdin and stop on the first pipe error.
+pub fn capture_sibling(
+    exe: &str,
+    argv: &[&str],
+    input: Option<&[u8]>,
+    max_bytes: usize,
+    alloc: SharedAlloc<'static>,
+) -> std::io::Result<(i32, PipeText, PipeText)> {
+    use std::io::{Error, Write};
+    use std::process::{Command, Stdio};
+    use std::thread::Builder;
+
+    enum Pipe {
+        Written,
+        Stdout(PipeText),
+        Stderr(PipeText),
+    }
+
+    fn worker_panic(alloc: SharedAlloc<'static>, payload: std::boxed::Box<dyn core::any::Any + Send>) -> Error {
+        let message = payload.downcast_ref::<&str>().copied()
+            .or_else(|| payload.downcast_ref::<std::string::String>().map(|s| s.as_str()));
+        match message {
+            Some(detail) => pipe_error(alloc, format_args!("sibling pipe worker panicked: {detail}")),
+            None => pipe_error(alloc, format_args!("sibling pipe worker panicked with {:?}", payload.as_ref().type_id())),
+        }
+    }
+
+    // Report panics immediately. Other senders may be blocked on the child,
+    // so waiting for channel disconnect alone can deadlock.
+    fn run_pipe(alloc: SharedAlloc<'static>, work: impl FnOnce() -> std::io::Result<Pipe>) -> std::io::Result<Pipe> {
+        std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|payload| worker_panic(alloc, payload))?
+    }
+
+    let mut child = Command::new(exe)
+        .args(argv)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut out, mut err, mut writer) = (None, None, None);
+        let mut exchange = (|| {
+            let mut stdin = child.stdin.take().ok_or_else(|| Error::other("missing stdin"))?;
+            let stdout = child.stdout.take().ok_or_else(|| Error::other("missing stdout"))?;
+            let stderr = child.stderr.take().ok_or_else(|| Error::other("missing stderr"))?;
+            let out_tx = tx.clone();
+            let err_tx = tx.clone();
+            out = Some(Builder::new().spawn_scoped(scope, move || {
+                out_tx.send(run_pipe(alloc, || read_sibling_pipe(stdout, "stdout", max_bytes, alloc).map(Pipe::Stdout)))
+            })?);
+            err = Some(Builder::new().spawn_scoped(scope, move || {
+                err_tx.send(run_pipe(alloc, || read_sibling_pipe(stderr, "stderr", max_bytes, alloc).map(Pipe::Stderr)))
+            })?);
+            writer = Some(Builder::new().spawn_scoped(scope, move || {
+                tx.send(run_pipe(alloc, || {
+                    let written = stdin.write_all(input.unwrap_or_default());
+                    drop(stdin);
+                    written.map(|()| Pipe::Written)
+                }))
+            })?);
+            let mut output = None;
+            let mut diagnostic = None;
+            for _ in 0..3 {
+                let result = rx.recv().map_err(Error::other)?;
+                match result? {
+                    Pipe::Written => {}
+                    Pipe::Stdout(s) => output = Some(s),
+                    Pipe::Stderr(s) => diagnostic = Some(s),
+                }
+            }
+            Ok::<_, Error>((
+                output.ok_or_else(|| Error::other("missing stdout result"))?,
+                diagnostic.ok_or_else(|| Error::other("missing stderr result"))?,
+            ))
+        })();
+        // Even a partial spawn can leave a blocked reader. Keep rx alive
+        // until every worker has sent its result and been explicitly joined.
+        if let Err(cause) = &exchange {
+            if let Err(kill) = child.kill() {
+                exchange = Err(pipe_error(alloc, format_args!("{cause}; stopping sibling: {kill}")));
+            }
+        }
+        for worker in [out, err, writer].into_iter().flatten() {
+            let joined = worker.join().map_err(|payload| worker_panic(alloc, payload))
+                .and_then(|sent| sent.map_err(Error::other));
+            if let Err(failure) = joined {
+                exchange = Err(match exchange {
+                    Err(cause) => pipe_error(alloc, format_args!("{cause}; {failure}")),
+                    Ok(_) => failure,
+                });
+            }
+        }
+        exchange
+    });
+    let (status, (stdout, stderr)) = match (child.wait(), result) {
+        (Ok(status), result) => (status, result?),
+        (Err(wait), Err(cause)) => return Err(pipe_error(alloc, format_args!("{cause}; reaping sibling: {wait}"))),
+        (Err(wait), Ok(_)) => return Err(wait),
+    };
+    let code = status.code().ok_or_else(|| pipe_error(alloc, format_args!("sibling terminated: {status}")))?;
+    Ok((code, stdout, stderr))
 }
 
 /// Executes the sibling core `blaze` binary with `argv` and optional `stdin_bytes`, returning
 /// its exit status and captured UTF-8 stdout/stderr.
-pub fn run_sibling_blaze_capture<'a>(
+pub fn run_sibling_blaze_capture(
+    host: &bstd::host::Host,
     env: Option<&Env>,
     argv: &[&str],
     stdin_bytes: Option<&[u8]>,
-    alloc: Alloc<'a>,
-) -> Result<SiblingBlazeOutput<'a>, Guarded<'a, String>> {
-    let exe = with alloc = alloc { locate_sibling_blaze(env) }?;
-    let mut cmd = Command::new(exe.as_str());
-    cmd.args(argv);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd.spawn().map_err(|err| {
-        format_scratch(alloc, format_args!("failed to launch core `blaze` at `{}`: {err}", exe.as_str()))
-    })?;
-    if let (Some(input), Some(mut child_stdin)) = (stdin_bytes, child.stdin.take()) {
-        child_stdin.write_all(input).map_err(|err| {
-            format_scratch(alloc, format_args!("failed writing stdin to core `blaze`: {err}"))
-        })?;
-    }
-    let output = child.wait_with_output().map_err(|err| {
-        format_scratch(alloc, format_args!("failed waiting on core `blaze`: {err}"))
-    })?;
-    let exit_code = output.status.code().unwrap_or(1);
-    with alloc = alloc {
-        let capture = |bytes: &[u8]| {
-            let mut text = guard(String::with_capacity(bytes.len()), alloc);
-            for chunk in bytes.utf8_chunks() {
-                text.0.push_str(chunk.valid());
-                if !chunk.invalid().is_empty() {
-                    text.0.push(char::REPLACEMENT_CHARACTER);
-                }
-            }
-            text
-        };
-        Ok(SiblingBlazeOutput { exit_code, stdout: capture(&output.stdout), stderr: capture(&output.stderr) })
-    }
+    shared: SharedAlloc<'static>,
+) -> Result<SiblingBlazeOutput, PipeText> {
+    let exe = with alloc = shared.local() { locate_sibling_blaze(host, env) }
+        .map_err(|msg| PipeText::from_str_in(msg.as_str(), shared))?;
+    let (exit_code, stdout, stderr) =
+        capture_sibling(exe.as_str(), argv, stdin_bytes, MAX_SESSION_FRAME_BYTES, shared)
+            .map_err(|err| blaze_own::text::format(shared, format_args!("running core `blaze` at `{}`: {err}", exe.as_str())))?;
+    Ok(SiblingBlazeOutput { exit_code, stdout, stderr })
 }
 
 /// Converts `blaze store --json` output into a typed [`blaze_repl::TableValue`].
@@ -238,8 +365,24 @@ pub fn parse_store_usage_json_to_table(
     json_text: &str,
     tty_view: Option<&str>,
 ) -> Result<TableValue, CompactString> using alloc: Alloc<'_> {
-    let parsed = bstd::json::read_in(json_text.as_bytes(), bstd::json::Limits::SHIPPED, alloc)
-        .map_err(|_| CompactString::from_str("invalid JSON from `blaze store --json`"))?;
+    let limits = bstd::json::Limits {
+        most_bytes: MAX_SESSION_FRAME_BYTES,
+        most_depth: 8,
+        ..bstd::json::Limits::SHIPPED
+    };
+    let invalid = |err: bstd::json::Error| {
+        CompactString::from_str(format_usage_text(&format_args!(
+            "invalid JSON from `blaze store --json`: {err}"
+        )).as_str())
+    };
+    // Small scalars and unknown fields can cost far more in a Value tree than on the wire.
+    let mut reader = bstd::json::Reader::new_in(json_text.as_bytes(), limits, alloc).map_err(invalid)?;
+    let mut remaining = 65_536usize;
+    while reader.next().map_err(invalid)?.is_some() {
+        remaining = remaining.checked_sub(1)
+            .ok_or_else(|| CompactString::from_str("store report exceeds the JSON event limit"))?;
+    }
+    let parsed = bstd::json::read_in(json_text.as_bytes(), limits, alloc).map_err(invalid)?;
     let Value::Map(ref root) = parsed else {
         return Err(CompactString::from_str(
             "expected JSON object from `blaze store --json`",
@@ -251,35 +394,50 @@ pub fn parse_store_usage_json_to_table(
         ));
     };
 
+    // Validate the complete wire report before constructing any linear table cells.
+    if row_vals.len() > 4096 || tty_view.is_some_and(|text| text.len() > MAX_SESSION_FRAME_BYTES) {
+        return Err(CompactString::from_str("store report exceeds the row or display limit"));
+    }
+    let mut checked = Scratch::new();
+    for item in row_vals.iter() {
+        let Value::Map(ref m) = *item else {
+            return Err(CompactString::from_str("expected an object in `blaze store --json` rows"));
+        };
+        let text = |key: &str| {
+            m.get(key).and_then(Value::as_str).ok_or_else(|| {
+                CompactString::from_str("missing or invalid text field in `blaze store --json` row")
+            })
+        };
+        let number = |key: &str| {
+            m.get(key).and_then(Value::as_i64).filter(|n| *n >= 0).ok_or_else(|| {
+                CompactString::from_str("missing or out-of-range integer in `blaze store --json` row")
+            })
+        };
+        let pct = number("pct")?;
+        if pct > 100 {
+            return Err(CompactString::from_str("invalid percentage in `blaze store --json` row"));
+        }
+        checked.push((
+            text("path")?, text("kind")?, number("bytes")?, text("human")?,
+            pct, number("records")?, number("reclaimable_bytes")?,
+        ));
+    }
+
     let col_names = ["path", "kind", "bytes", "human", "pct", "records", "reclaimable_bytes"];
     let mut columns = CompactVec::with_capacity(col_names.len());
     for c in col_names {
         columns.push(CompactString::from_str(c));
     }
-
-    let mut rows = CompactVec::with_capacity(row_vals.len());
-    for item in row_vals.iter() {
-        let Value::Map(ref m) = *item else {
-            continue;
-        };
-        let get_str = |k: &str| {
-            if let Some(Value::Text(s)) = m.get(k) { s.as_str() } else { "" }
-        };
-        let get_i64 = |k: &str| {
-            if let Some(Value::Int(n)) = m.get(k) {
-                n.as_u64().map_or(0, |v| v.min(i64::MAX as u64) as i64)
-            } else {
-                0
-            }
-        };
+    let mut rows = CompactVec::new();
+    for &(path, kind, bytes, human, pct, records, reclaimable) in checked.iter() {
         let mut row = CompactVec::with_capacity(col_names.len());
-        row.push(CellValue::Text(CompactString::from_str(get_str("path"))));
-        row.push(CellValue::Text(CompactString::from_str(get_str("kind"))));
-        row.push(CellValue::Int(get_i64("bytes")));
-        row.push(CellValue::Text(CompactString::from_str(get_str("human"))));
-        row.push(CellValue::Int(get_i64("pct").min(100)));
-        row.push(CellValue::Int(get_i64("records")));
-        row.push(CellValue::Int(get_i64("reclaimable_bytes")));
+        row.push(CellValue::Text(CompactString::from_str(path)));
+        row.push(CellValue::Text(CompactString::from_str(kind)));
+        row.push(CellValue::Int(bytes));
+        row.push(CellValue::Text(CompactString::from_str(human)));
+        row.push(CellValue::Int(pct));
+        row.push(CellValue::Int(records));
+        row.push(CellValue::Int(reclaimable));
         rows.push(row);
     }
 
@@ -289,6 +447,8 @@ pub fn parse_store_usage_json_to_table(
 
 /// Runs sibling `blaze store --json` for `store.usage(...)` inside `blaze repl` / `blaze eval`.
 pub fn collect_store_usage_via_blaze(
+    shared: SharedAlloc<'static>,
+    host: &bstd::host::Host,
     env: Option<&Env>,
     query: &StoreUsageQuery,
     format: OutputFormat,
@@ -298,10 +458,10 @@ pub fn collect_store_usage_via_blaze(
     let by_s = query.by.as_str();
 
     let json_args = ["store", "--json", "-d", depth_s.0.as_str(), "--top", top_s.0.as_str(), "--by", by_s];
-    let json_out = run_sibling_blaze_capture(env, &json_args, None, alloc)
+    let json_out = run_sibling_blaze_capture(host, env, &json_args, None, shared)
         .map_err(|msg| CompactString::from_str(msg.as_str()))?;
     if json_out.exit_code != 0 {
-        let detail = if !json_out.stderr.is_empty() {
+        let detail = if !json_out.stderr.as_str().trim().is_empty() {
             json_out.stderr.as_str().trim()
         } else {
             "`blaze store --json` failed"
@@ -311,10 +471,16 @@ pub fn collect_store_usage_via_blaze(
 
     let tty_out = if format == OutputFormat::Tty {
         let tty_args = ["store", "-d", depth_s.0.as_str(), "--top", top_s.0.as_str(), "--by", by_s];
-        run_sibling_blaze_capture(env, &tty_args, None, alloc)
-            .ok()
-            .filter(|out| out.exit_code == 0 && !out.stdout.is_empty())
-            .map(|out| out.stdout)
+        let out = run_sibling_blaze_capture(host, env, &tty_args, None, shared)
+            .map_err(|msg| CompactString::from_str(msg.as_str()))?;
+        if out.exit_code != 0 || out.stdout.as_str().trim().is_empty() {
+            return Err(CompactString::from_str(if out.stderr.as_str().trim().is_empty() {
+                "`blaze store` failed to produce a TTY report"
+            } else {
+                out.stderr.as_str().trim()
+            }));
+        }
+        Some(out.stdout)
     } else {
         None
     };
@@ -326,7 +492,10 @@ pub fn collect_store_usage_via_blaze(
 }
 
 pub mod pkg_selector {
-    use super::*;
+    use super::{
+        Alloc, BTreeSet, Bytes, CliError, CompactString, Cx, Dir, Document, EntryKind, Guarded,
+        Limits, Path, Pattern, ReadWrite, Scratch, String, Vec, format_scratch, format_usage_text, guard,
+    };
 
     pub const MAX_WORKSPACE_MEMBERS: usize = 512;
     pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -339,18 +508,39 @@ pub mod pkg_selector {
         read_buf: &mut Bytes<'_>,
         ignore: W,
     ) -> Option<Guarded<'a, CompactString>> using alloc: Alloc<'a> {
-        let path = Path::new(rel_path).ok()?;
-        read_buf.clear();
-        match root.read_range_confined(cx, &path, 0, max_bytes.saturating_add(1), read_buf) {
-            Ok(_) if read_buf.as_slice().len() <= max_bytes => core::str::from_utf8(read_buf.as_slice())
-                .ok()
-                .map(|text| guard(CompactString::from_str(text), alloc)),
-            Ok(_) => None,
+        match try_read_utf8_bounded(cx, root, rel_path, max_bytes, read_buf) {
+            Ok(text) => text,
             Err(err) => {
                 bstd::error::ignored(err, ignore);
                 None
             }
         }
+    }
+
+    pub(crate) fn try_read_utf8_bounded<'a>(
+        cx: &Cx,
+        root: &Dir<ReadWrite>,
+        rel_path: &str,
+        max_bytes: usize,
+        read_buf: &mut Bytes<'_>,
+    ) -> Result<Option<Guarded<'a, CompactString>>, CliError> using alloc: Alloc<'a> {
+        let path = Path::new(rel_path)?;
+        read_buf.clear();
+        let probe = max_bytes.checked_add(1).ok_or(CliError::Usage("invalid file read limit"))?;
+        match root.read_range_confined(cx, &path, 0, probe, read_buf) {
+            Ok(_) => {}
+            Err(err) if err.kind == bstd::fs::FsKind::NotFound => return Ok(None),
+            Err(err) => return Err(CliError::Fs(err)),
+        }
+        if read_buf.as_slice().len() > max_bytes {
+            return Err(CliError::UsageText(format_usage_text(&format_args!(
+                "{rel_path} exceeds the {max_bytes}-byte read limit"
+            ))));
+        }
+        let text = core::str::from_utf8(read_buf.as_slice()).map_err(|err| {
+            CliError::UsageText(format_usage_text(&format_args!("invalid UTF-8 in {rel_path}: {err}")))
+        })?;
+        Ok(Some(guard(CompactString::from_str(text), alloc)))
     }
 
     pub fn discover_workspace_member_dirs(
@@ -360,77 +550,159 @@ pub mod pkg_selector {
     ) -> Result<Vec<String>, CliError> using alloc: Alloc<'_> {
         Document::with_parsed(root_toml, Limits::CARGO, alloc, |doc| {
             let Some(ws) = doc.root().get("workspace") else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
-            let Some(members) = ws.get("members").filter(|item| item.is_array()) else {
-                return Vec::new();
+            let Some(members) = ws.get("members") else {
+                return Ok(Vec::new());
+            };
+            if !members.is_array() {
+                return Err(CliError::Usage("workspace.members must be an array"));
+            }
+
+            // Charge misses, duplicates and exclusions too. Byte lengths bound the
+            // glob matcher's token-by-character table, including its empty row.
+            const MAX_SPECS: usize = 4096;
+            let mut listings_left = MAX_WORKSPACE_MEMBERS;
+            let mut entries_left = 256 * 1024usize;
+            let mut work_left = 128 * 1024 * 1024usize;
+            let bounded_match = |pat: &Pattern<'_, Alloc<'_>>, text: &str, left: &mut usize| {
+                let raw = pat.as_str();
+                let cost = if pat.has_metachars() {
+                    (raw.len() + 1).saturating_mul(text.len() + 1)
+                } else {
+                    raw.len().min(text.len()) + 1
+                };
+                *left = left.checked_sub(cost)
+                    .ok_or(CliError::Usage("workspace pattern matching limit exceeded"))?;
+                Ok::<bool, CliError>(if pat.has_metachars() { pat.matches(text) } else { raw == text })
             };
 
             // Patterns borrow the document only while it is alive.
             let mut exclude_pats = Scratch::new();
-            if let Some(excludes) = ws.get("exclude").filter(|item| item.is_array()) {
-                for raw in excludes.children().filter_map(|item| item.as_str()) {
-                    if let Ok(pat) = Pattern::new_in(raw.trim_matches('/'), alloc) {
-                        exclude_pats.push(pat);
+            if let Some(excludes) = ws.get("exclude") {
+                if !excludes.is_array() {
+                    return Err(CliError::Usage("workspace.exclude must be an array"));
+                }
+                for (i, item) in excludes.children().enumerate() {
+                    if i >= MAX_SPECS {
+                        return Err(CliError::Usage("too many workspace exclusions"));
                     }
+                    let raw = item.as_str().ok_or(CliError::Usage("expected workspace exclusion string"))?;
+                    let clean = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
+                    let pat = Pattern::new_in(clean, alloc)
+                        .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
+                    exclude_pats.push(pat);
                 }
             }
 
-            // Keep the first MAX_WORKSPACE_MEMBERS unique names, then emit them in order.
-            let mut dirs = BTreeSet::<Guarded<'_, String>>::new();
-            for raw in members.children().filter_map(|item| item.as_str()) {
-                if dirs.len() == MAX_WORKSPACE_MEMBERS {
-                    break;
+            // Never fingerprint a truncated workspace as a complete catalog.
+            let mut dirs = guard(BTreeSet::<Guarded<'_, String>>::new(), alloc);
+            let mut add_member = |full, left: &mut usize| -> Result<(), CliError> {
+                for pat in exclude_pats.iter() {
+                    if bounded_match(pat, Guarded::as_str(&full), left)? {
+                        return Ok(());
+                    }
                 }
-                let clean = raw.trim_matches('/');
-                if clean.is_empty() || clean == "." {
+                dirs.0.insert(full);
+                if dirs.0.len() > MAX_WORKSPACE_MEMBERS {
+                    return Err(CliError::Usage("workspace exceeds the REPL catalog member limit"));
+                }
+                Ok(())
+            };
+            for (i, item) in members.children().enumerate() {
+                if i >= MAX_SPECS {
+                    return Err(CliError::Usage("too many workspace member specifications"));
+                }
+                let raw = item.as_str().ok_or(CliError::Usage("expected workspace member string"))?;
+                let clean = raw.trim_end_matches('/');
+                if clean == "." {
                     continue;
                 }
+                let clean = clean.strip_prefix("./").unwrap_or(clean);
+                Path::new(clean)?;
                 if !clean.contains(['*', '?', '[']) {
-                    if !dirs.contains(clean) {
-                        dirs.insert(guard(String::from_str(clean), alloc));
-                    }
+                    add_member(guard(String::from_str(clean), alloc), &mut work_left)?;
                     continue;
                 }
-                // Single-level glob expansion (e.g. `crates/*`).
-                let Some((parent, leaf_pat)) = clean.rsplit_once('/') else { continue };
+                let (parent, leaf_pat) = clean.rsplit_once('/').unwrap_or(("", clean));
                 if parent.contains(['*', '?', '[']) {
-                    continue;
+                    return Err(CliError::Usage("workspace glob must be in the final path component"));
                 }
-                let Ok(pat) = Pattern::new_in(leaf_pat, alloc) else { continue };
-                let Ok(parent_path) = Path::new(parent) else { continue };
-                let Ok(Some(entries)) = root.entries(cx, &parent_path) else { continue };
+                listings_left = listings_left.checked_sub(1)
+                    .ok_or(CliError::Usage("workspace glob listing limit exceeded"))?;
+                let pat = Pattern::new_in(leaf_pat, alloc)
+                    .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
+                let entries = if parent.is_empty() {
+                    root.own_entries(cx)?
+                } else if let Some(entries) = root.entries_confined(cx, &Path::new(parent)?)? {
+                    entries
+                } else {
+                    continue;
+                };
+                entries_left = entries_left.checked_sub(entries.len())
+                    .ok_or(CliError::Usage("workspace directory entry limit exceeded"))?;
                 for idx in 0..entries.len() {
-                    if dirs.len() == MAX_WORKSPACE_MEMBERS {
-                        break;
-                    }
                     if !matches!(entries.kind(idx), EntryKind::Dir) {
                         continue;
                     }
                     let name = entries.name(idx);
-                    if !pat.matches(name) {
+                    if !bounded_match(&pat, name, &mut work_left)? {
                         continue;
                     }
-                    let full = format_scratch(alloc, format_args!("{parent}/{name}"));
-                    if !exclude_pats.iter().any(|p| p.matches(full.as_str())) {
-                        dirs.insert(full);
-                    }
+                    let full = if parent.is_empty() {
+                        guard(String::from_str(name), alloc)
+                    } else {
+                        format_scratch(alloc, format_args!("{parent}/{name}"))
+                    };
+                    add_member(full, &mut work_left)?;
                 }
             }
-            let mut out = Vec::with_capacity(dirs.len());
-            while let Some(dir) = dirs.pop_first() {
+            let mut out = Vec::with_capacity(dirs.0.len().min(MAX_WORKSPACE_MEMBERS));
+            while let Some(dir) = dirs.0.pop_first() {
                 out.push(dir.dismiss().0);
             }
-            dirs.free();
-            out
+            Ok(out)
         })
-        .map_err(|_| CliError::Text { what: "cannot parse workspace `Cargo.toml`" })
+        .map_err(|err| CliError::UsageText(format_usage_text(&format_args!(
+            "cannot parse workspace `Cargo.toml`: {err}"
+        ))))?
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAX_SESSION_FRAME_BYTES, OutputFormat, Vec, guard, parse_store_usage_json_to_table, read_sibling_pipe};
+
+    #[test]
+    fn sibling_pipe_rejects_invalid_utf8_and_excess_bytes() {
+        let shared = blaze_own::testing::heap().shared();
+        assert!(read_sibling_pipe(&b"bad\xfe"[..], "stdout", MAX_SESSION_FRAME_BYTES, shared).is_err());
+        let alloc = blaze_own::testing::heap().alloc();
+        let oversized = with alloc = alloc { guard(Vec::from_elem(b' ', MAX_SESSION_FRAME_BYTES + 1), alloc) };
+        let bytes = oversized.0.as_slice();
+        assert!(read_sibling_pipe(bytes, "stderr", MAX_SESSION_FRAME_BYTES, shared).is_err());
+        assert!(read_sibling_pipe(bytes, "stdout", bytes.len(), shared).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_store_rows_instead_of_returning_partial_data() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for json in [
+                r#"{"rows":[null]}"#,
+                r#"{"rows":[{}]}"#,
+                r#"{"rows":[],"extra":[[[[[[[[0]]]]]]]]}"#,
+                r#"{"rows":[{"pct":101,"path":"x","kind":"file","bytes":1,"human":"1","records":0,"reclaimable_bytes":0}]}"#,
+                r#"{"rows":[{"pct":0,"path":"x","kind":"file","bytes":9223372036854775808,"human":"1","records":0,"reclaimable_bytes":0}]}"#,
+                r#"{"rows":[{"pct":0,"path":"x","kind":"file","bytes":1,"human":"1","records":-1,"reclaimable_bytes":0}]}"#,
+            ] {
+                let parsed = parse_store_usage_json_to_table(json, None)
+                    .map(|table| guard(table, alloc))
+                    .map_err(|msg| guard(msg, alloc));
+                assert!(parsed.is_err(), "accepted malformed store report");
+            }
+        }
+    }
 
     #[test]
     fn parses_store_usage_json_into_seven_column_repl_table() {

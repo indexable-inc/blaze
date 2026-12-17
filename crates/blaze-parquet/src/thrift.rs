@@ -11,7 +11,7 @@
 use core::alloc::Allocator;
 
 use blaze_int::Int;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, Vec, cap};
 
 use crate::ParquetError;
 
@@ -36,31 +36,93 @@ pub(crate) const DEPTH: u32 = 32;
 /// widens to.
 pub(crate) use blaze_kit::codec::zigzag;
 
-/// `value` as LEB128 (blaze-leb128, the one home), panicking on a refused allocation as
-/// `Vec::push` does.
-pub(crate) fn varint<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
-    blaze_leb128::write_u64_in(out, value);
+/// Thrift writes to either the caller's file buffer or a merge's capability buffer.
+pub(crate) trait ByteSink {
+    fn byte_len(&self) -> usize;
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), AllocFailure>;
 }
 
-/// A struct being written: its fields' headers say each id's delta from the last.
-pub(crate) struct Struct<'a, A: Allocator> {
-    out: &'a mut Vec<u8, A>,
+impl<A: Allocator> ByteSink for Vec<u8, A> {
+    fn byte_len(&self) -> usize { self.len() }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        self.try_extend_from_slice(bytes)
+    }
+}
+
+impl ByteSink for (&mut cap::Vec<u8>, Alloc<'_>) {
+    fn byte_len(&self) -> usize { self.0.len() }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        with alloc = self.1 { self.0.try_extend_from_slice(bytes) }
+    }
+}
+
+pub(crate) fn varint(out: &mut impl ByteSink, value: u64) -> Result<(), crate::levels::Refused> {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    let data = bytes.get(..len).ok_or(crate::levels::Refused)?;
+    if out.append_bytes(data).is_err() {
+        return Err(crate::levels::Refused);
+    }
+    Ok(())
+}
+
+/// The first failed write stops all further appends, including nested fields.
+/// The outermost end reports it to the caller.
+pub(crate) struct Struct<'a, S: ByteSink> {
+    out: &'a mut S,
     last: i16,
+    error: Option<ParquetError>,
 }
 
-impl<'a, A: Allocator> Struct<'a, A> {
-    /// A struct written at the end of `out` (a top-level one: a footer, a page header).
-    pub(crate) fn new(out: &'a mut Vec<u8, A>) -> Struct<'a, A> {
-        Struct { out, last: 0 }
+impl<'a, S: ByteSink> Struct<'a, S> {
+    pub(crate) fn new(out: &'a mut S) -> Struct<'a, S> {
+        Struct { out, last: 0, error: None }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        if self.error.is_none() && self.out.append_bytes(bytes).is_err() {
+            self.error = Some(ParquetError::TooLarge { column: crate::column_name(""), what: "Thrift output allocation refused" });
+        }
+    }
+
+    fn byte(&mut self, byte: u8) {
+        self.bytes(&[byte]);
+    }
+
+    fn number(&mut self, value: u64) {
+        if self.error.is_none() && varint(self.out, value).is_err() {
+            self.error = Some(ParquetError::TooLarge { column: crate::column_name(""), what: "Thrift integer allocation refused" });
+        }
+    }
+
+    // Compact sizes use an unsigned varint but must fit the reader's signed i32.
+    fn size(&mut self, len: usize) {
+        if self.error.is_some() {
+            return;
+        }
+        if i32::try_from(len).is_err() {
+            self.error = Some(ParquetError::TooLarge { column: crate::column_name(""), what: "Thrift size past i32" });
+            return;
+        }
+        self.number(len.widen_to::<u64>());
+    }
+
+    fn nested(&mut self, fields: impl FnOnce(&mut Struct<'_, S>)) {
+        let last = self.last;
+        self.last = 0;
+        fields(self);
+        self.byte(0);
+        self.last = last;
     }
 
     fn header(&mut self, id: i16, ty: u8) {
-        let delta = id - self.last;
+        let delta = i32::from(id) - i32::from(self.last);
         if (1..=15).contains(&delta) {
-            self.out.push(delta.cast_unsigned().truncate_to::<u8>() << 4 | ty);
+            self.byte(u32::from_ne_bytes(delta.to_ne_bytes()).truncate_to::<u8>() << 4 | ty);
         } else {
-            self.out.push(ty);
-            varint(self.out, zigzag(i64::from(id)));
+            self.byte(ty);
+            self.number(zigzag(i64::from(id)));
         }
         self.last = id;
     }
@@ -71,36 +133,34 @@ impl<'a, A: Allocator> Struct<'a, A> {
 
     pub(crate) fn i8(&mut self, id: i16, value: i8) {
         self.header(id, BYTE);
-        self.out.push(value.cast_unsigned());
+        self.byte(u8::from_ne_bytes(value.to_ne_bytes()));
     }
 
     pub(crate) fn i16(&mut self, id: i16, value: i16) {
         self.header(id, I16);
-        varint(self.out, zigzag(i64::from(value)));
+        self.number(zigzag(i64::from(value)));
     }
 
     pub(crate) fn i32(&mut self, id: i16, value: i32) {
         self.header(id, I32);
-        varint(self.out, zigzag(i64::from(value)));
+        self.number(zigzag(i64::from(value)));
     }
 
     pub(crate) fn i64(&mut self, id: i16, value: i64) {
         self.header(id, I64);
-        varint(self.out, zigzag(value));
+        self.number(zigzag(value));
     }
 
     pub(crate) fn binary(&mut self, id: i16, value: &[u8]) {
         self.header(id, BINARY);
-        varint(self.out, value.len().widen_to::<u64>());
-        self.out.extend_from_slice(value);
+        self.size(value.len());
+        self.bytes(value);
     }
 
     /// A field of a struct, written by `fields`.
-    pub(crate) fn strukt(&mut self, id: i16, fields: impl FnOnce(&mut Struct<'_, A>)) {
+    pub(crate) fn strukt(&mut self, id: i16, fields: impl FnOnce(&mut Struct<'_, S>)) {
         self.header(id, STRUCT);
-        let mut inner = Struct { out: &mut *self.out, last: 0 };
-        fields(&mut inner);
-        inner.end();
+        self.nested(fields);
     }
 
     /// A field of an empty struct: a union's arm of no value (`STRING`, `LIST`, `NANOS`).
@@ -113,55 +173,67 @@ impl<'a, A: Allocator> Struct<'a, A> {
         &mut self,
         id: i16,
         items: &[T],
-        mut each: impl FnMut(&mut Struct<'_, A>, &T),
+        mut each: impl FnMut(&mut Struct<'_, S>, &T),
     ) {
         self.list_head(id, STRUCT, items.len());
         for item in items {
-            let mut inner = Struct { out: &mut *self.out, last: 0 };
-            each(&mut inner, item);
-            inner.end();
+            if self.error.is_some() {
+                break;
+            }
+            self.nested(|s| each(s, item));
         }
     }
 
     /// A field of a list of `len` structs, each written by `each` alike.
-    pub(crate) fn repeated(&mut self, id: i16, len: usize, mut each: impl FnMut(&mut Struct<'_, A>)) {
+    pub(crate) fn repeated(&mut self, id: i16, len: usize, mut each: impl FnMut(&mut Struct<'_, S>)) {
         self.list_head(id, STRUCT, len);
         for _ in 0..len {
-            let mut inner = Struct { out: &mut *self.out, last: 0 };
-            each(&mut inner);
-            inner.end();
+            if self.error.is_some() {
+                break;
+            }
+            self.nested(&mut each);
         }
     }
 
     pub(crate) fn i32s(&mut self, id: i16, items: impl ExactSizeIterator<Item = i32>) {
         self.list_head(id, I32, items.len());
         for item in items {
-            varint(self.out, zigzag(i64::from(item)));
+            if self.error.is_some() {
+                break;
+            }
+            self.number(zigzag(i64::from(item)));
         }
     }
 
     pub(crate) fn binaries<'b>(&mut self, id: i16, items: impl ExactSizeIterator<Item = &'b [u8]>) {
         self.list_head(id, BINARY, items.len());
         for item in items {
-            varint(self.out, item.len().widen_to::<u64>());
-            self.out.extend_from_slice(item);
+            if self.error.is_some() {
+                break;
+            }
+            self.size(item.len());
+            self.bytes(item);
         }
     }
 
     fn list_head(&mut self, id: i16, ty: u8, len: usize) {
         self.header(id, LIST);
         match u8::try_from(len) {
-            Ok(short @ 0..15) => self.out.push(short << 4 | ty),
-            _ => {
-                self.out.push(0xF0 | ty);
-                varint(self.out, len.widen_to::<u64>());
+            Ok(short @ 0..15) => self.byte(short << 4 | ty),
+            Ok(15..=u8::MAX) | Err(_) => {
+                self.byte(0xF0 | ty);
+                self.size(len);
             }
         }
     }
 
     /// The struct's end (a stop byte).
-    pub(crate) fn end(self) {
-        self.out.push(0);
+    pub(crate) fn end(mut self) -> Result<(), ParquetError> {
+        self.byte(0);
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -170,11 +242,21 @@ pub(crate) struct In<'a> {
     bytes: &'a [u8],
     at: usize,
     depth: u32,
+    metadata_left: usize,
 }
 
 impl<'a> In<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> In<'a> {
-        In { bytes, at: 0, depth: 0 }
+        In { bytes, at: 0, depth: 0, metadata_left: 1 << 30 }
+    }
+
+    // Bound decoded bytes across the entire footer, including lists of tiny
+    // wire records whose in-memory representation can be much larger.
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ParquetError> {
+        self.metadata_left = self.metadata_left.checked_sub(bytes).ok_or_else(|| ParquetError::TooLarge {
+            column: crate::column_name(""), what: "decoded Thrift metadata exceeds 1 GiB",
+        })?;
+        Ok(())
     }
 
     /// How many bytes were read.
@@ -198,9 +280,11 @@ impl<'a> In<'a> {
 
     /// A LEB128 value (blaze-leb128, the one home); an overlong one is named at its first byte.
     pub(crate) fn varint(&mut self) -> Result<u64, ParquetError> {
-        blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|error| match error {
+        blaze_leb128::read_u64_shortest(self.bytes, &mut self.at).map_err(|error| match error {
             blaze_leb128::LebError::Truncated => ParquetError::Truncated { what: "thrift", at: self.bytes.len() },
-            _ => self.bad("a varint past 64 bits"),
+            blaze_leb128::LebError::Overflow => self.bad("a varint past 64 bits"),
+            blaze_leb128::LebError::NotShortest { .. } => self.bad("a nonminimal varint"),
+            blaze_leb128::LebError::PlaceTooSmall { .. } => self.bad("a varint buffer too small"),
         })
     }
 
@@ -209,33 +293,49 @@ impl<'a> In<'a> {
     }
 
     pub(crate) fn i32(&mut self) -> Result<i32, ParquetError> {
-        let value = self.i64()?;
-        i32::try_from(value).map_err(|_| self.bad("an i32 out of range"))
+        let Ok(value) = i32::try_from(self.i64()?) else {
+            return Err(self.bad("an i32 out of range"));
+        };
+        Ok(value)
     }
 
     pub(crate) fn i16(&mut self) -> Result<i16, ParquetError> {
-        let value = self.i64()?;
-        i16::try_from(value).map_err(|_| self.bad("an i16 out of range"))
+        let Ok(value) = i16::try_from(self.i64()?) else {
+            return Err(self.bad("an i16 out of range"));
+        };
+        Ok(value)
     }
 
     pub(crate) fn i8(&mut self) -> Result<i8, ParquetError> {
-        Ok(self.byte()?.cast_signed())
+        Ok(i8::from_ne_bytes(self.byte()?.to_ne_bytes()))
+    }
+
+    // Compact sizes are nonnegative i32s encoded without zigzag.
+    fn size(&mut self) -> Result<usize, ParquetError> {
+        let Ok(len) = i32::try_from(self.varint()?) else {
+            return Err(self.bad("a size past i32"));
+        };
+        let Ok(size) = usize::try_from(len) else {
+            return Err(self.bad("a size past memory"));
+        };
+        Ok(size)
     }
 
     pub(crate) fn binary(&mut self) -> Result<&'a [u8], ParquetError> {
-        let len = self.varint()?;
-        let len = usize::try_from(len).map_err(|_| self.bad("a binary longer than memory"))?;
-        if len > self.left() {
-            return Err(ParquetError::Truncated { what: "a thrift binary", at: self.at });
-        }
-        let out = &self.bytes[self.at..self.at + len];
-        self.at += len;
+        let len = self.size()?;
+        let end = self.at.checked_add(len).ok_or_else(|| self.bad("a binary past memory"))?;
+        let out = self.bytes.get(self.at..end).ok_or(ParquetError::Truncated { what: "a thrift binary", at: self.at })?;
+        self.charge(len)?;
+        self.at = end;
         Ok(out)
     }
 
     pub(crate) fn string(&mut self) -> Result<&'a str, ParquetError> {
         let at = self.at;
-        core::str::from_utf8(self.binary()?).map_err(|_| ParquetError::Thrift { what: "a string not UTF-8", at })
+        let Ok(text) = core::str::from_utf8(self.binary()?) else {
+            return Err(ParquetError::Thrift { what: "a string not UTF-8", at });
+        };
+        Ok(text)
     }
 
     /// The next field's id and type, after `last`'s; `None` at the struct's end.
@@ -245,6 +345,9 @@ impl<'a> In<'a> {
             return Ok(None);
         }
         let ty = byte & 0x0F;
+        if !(TRUE..=STRUCT).contains(&ty) {
+            return Err(self.bad("an unknown thrift field type"));
+        }
         let delta = byte >> 4;
         let id = if delta == 0 {
             self.i16()?
@@ -260,8 +363,11 @@ impl<'a> In<'a> {
     pub(crate) fn list_head(&mut self) -> Result<(u8, usize), ParquetError> {
         let byte = self.byte()?;
         let ty = byte & 0x0F;
+        if !(TRUE..=STRUCT).contains(&ty) {
+            return Err(self.bad("an unknown thrift element type"));
+        }
         let len = match byte >> 4 {
-            15 => usize::try_from(self.varint()?).map_err(|_| self.bad("a list longer than memory"))?,
+            15 => self.size()?,
             short => usize::from(short),
         };
         if len > self.left() {
@@ -281,10 +387,10 @@ impl<'a> In<'a> {
 
     /// Into a nested struct or list: refused past [`DEPTH`].
     pub(crate) fn enter(&mut self) -> Result<(), ParquetError> {
-        self.depth += 1;
-        if self.depth > DEPTH {
+        if self.depth >= DEPTH {
             return Err(self.bad("structs nested too deep"));
         }
+        self.depth += 1;
         Ok(())
     }
 
@@ -297,7 +403,9 @@ impl<'a> In<'a> {
         match ty {
             TRUE | FALSE => Ok(()),
             BYTE => self.byte().map(drop),
-            I16 | I32 | I64 => self.varint().map(drop),
+            I16 => self.i16().map(drop),
+            I32 => self.i32().map(drop),
+            I64 => self.i64().map(drop),
             DOUBLE => {
                 if self.left() < 8 {
                     return Err(ParquetError::Truncated { what: "a thrift double", at: self.at });
@@ -317,12 +425,12 @@ impl<'a> In<'a> {
             }
             MAP => {
                 self.enter()?;
-                let len = usize::try_from(self.varint()?).map_err(|_| self.bad("a map longer than memory"))?;
+                let len = self.size()?;
                 if len > 0 {
-                    if len > self.left() {
+                    let types = self.byte()?;
+                    if len > self.left() / 2 {
                         return Err(ParquetError::Truncated { what: "a thrift map", at: self.at });
                     }
-                    let types = self.byte()?;
                     for _ in 0..len {
                         self.skip_element(types >> 4)?;
                         self.skip_element(types & 0x0F)?;
@@ -331,15 +439,7 @@ impl<'a> In<'a> {
                 self.leave();
                 Ok(())
             }
-            STRUCT => {
-                self.enter()?;
-                let mut last = 0;
-                while let Some((_, ty)) = self.field(&mut last)? {
-                    self.skip(ty)?;
-                }
-                self.leave();
-                Ok(())
-            }
+            STRUCT => self.strukt(|_, _, _| Ok(false)),
             _ => Err(self.bad("an unknown thrift type")),
         }
     }
@@ -347,7 +447,10 @@ impl<'a> In<'a> {
     /// An element of a list: a boolean is a byte of its own there.
     fn skip_element(&mut self, ty: u8) -> Result<(), ParquetError> {
         match ty {
-            TRUE | FALSE => self.byte().map(drop),
+            TRUE | FALSE => {
+                let value = self.byte()?;
+                self.bool_of(value).map(drop)
+            }
             _ => self.skip(ty),
         }
     }
@@ -360,7 +463,18 @@ impl<'a> In<'a> {
     ) -> Result<(), ParquetError> {
         self.enter()?;
         let mut last = 0;
+        // Every field understood by Parquet fits this mask. In particular,
+        // do not allow a second length or count to overwrite a rejected one.
+        let mut seen = 0u64;
         while let Some((id, ty)) = self.field(&mut last)? {
+            if let Ok(shift) = u32::try_from(id) {
+                if let Some(bit) = 1u64.checked_shl(shift) {
+                    if seen & bit != 0 {
+                        return Err(self.bad("duplicate thrift field"));
+                    }
+                    seen |= bit;
+                }
+            }
             if !field(self, id, ty)? {
                 self.skip(ty)?;
             }
@@ -370,7 +484,7 @@ impl<'a> In<'a> {
     }
 
     /// Refused unless `ty` is `want`: a field of a known id and another type.
-    pub(crate) fn expect(&self, ty: u8, want: u8, what: &'static str) -> Result<(), ParquetError> {
+    pub(crate) fn require_type(&self, ty: u8, want: u8, what: &'static str) -> Result<(), ParquetError> {
         if ty == want { Ok(()) } else { Err(self.bad(what)) }
     }
 
@@ -383,7 +497,7 @@ impl<'a> In<'a> {
     ) -> Result<(), ParquetError> {
         self.enter()?;
         let (ty, len) = self.list_head()?;
-        if len > 0 && ty != want {
+        if ty != want {
             return Err(self.bad(what));
         }
         for _ in 0..len {
@@ -391,5 +505,36 @@ impl<'a> In<'a> {
         }
         self.leave();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_varints_reject_padding_and_tenth_byte_overflow() {
+        let invalid: [&[u8]; 3] = [
+            &[0x80, 0],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2],
+            &[0x80; 10],
+        ];
+        for bytes in invalid {
+            let mut input = In::new(bytes);
+            assert!(matches!(input.varint(), Err(ParquetError::Thrift { at: 0, .. })));
+            assert_eq!(input.read(), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_compact_collections_and_duplicate_fields_fail() {
+        assert!(In::new(&[0x0f]).skip(LIST).is_err());
+        assert!(In::new(&[0xf5, 0x80, 0x80, 0x80, 0x80, 8]).skip(LIST).is_err());
+        assert!(In::new(&[0x19; 34]).skip(LIST).is_err());
+        assert!(In::new(&[0x15, 1, 0x05, 2, 0, 0]).strukt(|_, _, _| Ok(false)).is_err());
+        assert!(In::new(&[0x15, 1, 0x05, 2, 0, 0]).skip(STRUCT).is_err());
+        let mut input = In::new(&[1, 42]);
+        input.charge(1 << 30).unwrap();
+        assert!(matches!(input.binary(), Err(ParquetError::TooLarge { .. })));
     }
 }

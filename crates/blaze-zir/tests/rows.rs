@@ -12,6 +12,11 @@ use blaze_zir::file_items::{Bodies, Outline, OutlineScratch, TokenColumns, Token
 
 mod render;
 
+fn byte_offset(text: &str, needle: &str) -> Result<u32, String> {
+    let at = text.find(needle).ok_or_else(|| format!("missing {needle:?} in {text:?}"))?;
+    u32::try_from(at).map_err(|e| format!("offset of {needle:?} exceeds u32: {e}"))
+}
+
 /// The outline, bodies left unparsed.
 fn unparsed(text: &str) -> Outline<'static> {
     OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline(
@@ -88,10 +93,10 @@ fn a_bang_call_named_in_letters_past_ascii_is_a_call() {
 /// is its own whether or not the body around the token is parsed: a text's lexer errors do not
 /// depend on which bodies were read.
 #[test]
-fn a_lexer_error_in_a_body_left_unparsed_is_a_finding() {
+fn a_lexer_error_in_a_body_left_unparsed_is_a_finding() -> Result<(), String> {
     let text = "fn f() { let x = 0b; }\n";
     let outline = unparsed(text);
-    let at = u32::try_from(text.find("0b").expect("the token")).expect("a small text");
+    let at = byte_offset(text, "0b")?;
     let findings = said(&outline);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(
@@ -103,6 +108,7 @@ fn a_lexer_error_in_a_body_left_unparsed_is_a_finding() {
     let full = parsed(text);
     assert_rows_equal(&outline, &full);
     assert_eq!(findings, said(&full));
+    Ok(())
 }
 
 /// The Rust Reference, "Keywords", reserved keywords: `gen` is reserved "beginning in the 2024
@@ -120,10 +126,10 @@ fn a_lexer_error_in_a_body_left_unparsed_is_a_finding() {
 /// lane's oracle (examples/oracle.rs) outlines every file in one edition. In its own edition
 /// such a file has no finding and no such block.
 #[test]
-fn braces_the_grammar_reads_as_no_fn_body_are_read_whole() {
+fn braces_the_grammar_reads_as_no_fn_body_are_read_whole() -> Result<(), String> {
     let text = "impl S {\n    fn f(gen: u8) {\n        a(gen);\n        b();\n    }\n    fn after() {}\n}\n";
     let outline = unparsed(text);
-    let inside = u32::try_from(text.find("a(gen)").expect("the call")).expect("a small text") + 2;
+    let inside = byte_offset(text, "a(gen)")? + 2;
     let findings = said(&outline);
     assert!(
         findings
@@ -135,6 +141,7 @@ fn braces_the_grammar_reads_as_no_fn_body_are_read_whole() {
     let full = parsed(text);
     assert_rows_equal(&outline, &full);
     assert_eq!(findings, said(&full));
+    Ok(())
 }
 
 /// The parser's findings of an outline, in order: the lexer's are the text path's alone.
@@ -148,11 +155,11 @@ fn parser_said(outline: &Outline<'_>) -> Vec<(Range, String)> {
 
 /// `text` written again from its tokens (tests/render), then outlined from the tokens handed
 /// over and from the text written: the two outlines and the text they are of.
-fn both_ways(text: &str) -> (Outline<'static>, Outline<'static>, String) {
+fn both_ways(text: &str) -> Result<(Outline<'static>, Outline<'static>, String), String> {
     let (mut again, mut written) = (String::new(), Vec::new());
     let mut columns = with alloc = blaze_own::testing::heap().alloc() { TokenColumns::new() };
     render::rerender(text, Edition::E2024, &mut again, &mut columns, &mut written)
-        .expect("the lexer's own tokens are taken");
+        .map_err(|e| format!("rendering lexer tokens for {text:?}: {e:?}"))?;
     assert!(
         render::lexes_back(&again, Edition::E2024, &written),
         "the text written lexes to other tokens than those written: {again:?}"
@@ -161,9 +168,9 @@ fn both_ways(text: &str) -> (Outline<'static>, Outline<'static>, String) {
     let from_tokens = with alloc = alloc {
         OutlineScratch::new_in(alloc)
             .outline_tokens(&again, &columns, Edition::E2024)
-            .expect("tokens inside their text")
+            .map_err(|e| format!("outlining rendered tokens for {again:?}: {e:?}"))?
     };
-    (from_tokens, unparsed(&again), again)
+    Ok((from_tokens, unparsed(&again), again))
 }
 
 /// The Rust Reference, "Tokens", punctuation: `>>`, `>=`, `!=`, `::`, `->`, `..=` and the
@@ -180,7 +187,7 @@ fn both_ways(text: &str) -> (Outline<'static>, Outline<'static>, String) {
 /// (`Joiner::gap` never called for handed-over tokens) `1 > = 2` reads as `1 >= 2` and the
 /// findings differ.
 #[test]
-fn the_tokens_handed_over_read_as_their_text() {
+fn the_tokens_handed_over_read_as_their_text() -> Result<(), String> {
     let texts = [
         "const A: bool = 1 > = 2;\nconst B: bool = 1 >= 2;\nconst C: bool = a ! = b;\nconst D: bool = a != b;\n",
         "use a : : b;\nuse c::d;\nmod m { use e ::f; use g:: h; }\n",
@@ -195,7 +202,7 @@ fn the_tokens_handed_over_read_as_their_text() {
         "   // nothing but a comment\n",
     ];
     for text in texts {
-        let (from_tokens, from_text, again) = both_ways(text);
+        let (from_tokens, from_text, again) = both_ways(text)?;
         assert_rows_equal(&from_tokens, &from_text);
         assert_eq!(
             parser_said(&from_tokens),
@@ -209,13 +216,13 @@ fn the_tokens_handed_over_read_as_their_text() {
     }
     // What the first text says, stated and not only compared: two operators written apart are
     // two findings' worth of no operator, and those written together none.
-    let (from_tokens, _, again) = both_ways(texts[0]);
+    let (from_tokens, _, again) = both_ways(texts[0])?;
     let findings = parser_said(&from_tokens);
     // A name and its `:` are written together, so they are in the text written as they were.
     let (b, c, d) = (
-        again.find("B:").expect("B") as u32,
-        again.find("C:").expect("C") as u32,
-        again.find("D:").expect("D") as u32,
+        byte_offset(&again, "B:")?,
+        byte_offset(&again, "C:")?,
+        byte_offset(&again, "D:")?,
     );
     assert!(findings.iter().any(|(range, _)| range.start < b), "`> =` is no `>=`: {findings:?}");
     assert!(
@@ -226,6 +233,7 @@ fn the_tokens_handed_over_read_as_their_text() {
         findings.iter().all(|(range, _)| range.start < b || (range.start >= c && range.start < d)),
         "{findings:?}"
     );
+    Ok(())
 }
 
 /// What tokens are refused, each by its name: a token is bytes of the text, in order, sharing
@@ -234,7 +242,7 @@ fn the_tokens_handed_over_read_as_their_text() {
 ///
 /// Prints "test tokens_that_are_not_a_texts_are_refused_by_name ... ok".
 #[test]
-fn tokens_that_are_not_a_texts_are_refused_by_name() {
+fn tokens_that_are_not_a_texts_are_refused_by_name() -> Result<(), String> {
     let ident = parser::word(
         parser::SyntaxKind::IDENT,
         parser::SyntaxKind::IDENT,
@@ -273,7 +281,7 @@ fn tokens_that_are_not_a_texts_are_refused_by_name() {
     let outline = with alloc = alloc {
         OutlineScratch::new_in(alloc)
             .outline_tokens(text, &columns, Edition::E2024)
-            .expect("the text's tokens")
+            .map_err(|e| format!("outlining tokens for {text:?}: {e:?}"))?
     };
     assert_eq!(named(&outline, text, "é").detail, ItemDetail::Mod { inline: false, path: None });
     assert_rows_equal(&outline, &unparsed(text));
@@ -289,4 +297,5 @@ fn tokens_that_are_not_a_texts_are_refused_by_name() {
         with alloc = alloc { scratch.outline_tokens(text, &columns, Edition::E2024).err() },
         Some(TokensRefused::SplitsChar { token: 1, at: 5 })
     );
+    Ok(())
 }

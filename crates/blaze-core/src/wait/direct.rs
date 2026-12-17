@@ -131,7 +131,7 @@ fn futex_once<S: FutexCalls>(
             Some(code) if code == i32::from(Errno::Again.raw()) => Ok(Once::Ready(())),
             Some(code) if code == i32::from(Errno::Intr.raw()) => Ok(Once::Interrupted),
             Some(code) if code == i32::from(Errno::TimedOut.raw()) => Ok(Once::TimedOut),
-            _ => Err(error),
+            Some(_) | None => Err(error),
         },
     }
 }
@@ -154,7 +154,7 @@ pub(crate) fn word_wait(
 /// one (`all`).
 pub(crate) fn word_wake(word: &AtomicU32, all: bool) {
     let count = match all {
-        true => i32::MAX as u32,
+        true => i32::MAX.unsigned_abs(),
         false => 1,
     };
     // A wake of a live aligned word cannot fail; the count woken is not needed.
@@ -210,10 +210,10 @@ impl<S: ChildCalls> Children for Direct<'_, S> {
 pub(crate) struct Kernel;
 
 /// `CLOCK_MONOTONIC` now.
-fn monotonic() -> io::Result<Duration> {
+pub(super) fn monotonic() -> io::Result<Duration> {
     let now = linux::clock_gettime(linux::ClockId::Monotonic)
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(Duration::new(u64::try_from(now.sec).unwrap_or(0), now.nsec as u32))
+    now.to_duration().ok_or_else(|| io::Error::other("clock_gettime(CLOCK_MONOTONIC): invalid timespec"))
 }
 
 /// One `ppoll` of `fd` for `events`, for up to `left` (no limit for `None`), under
@@ -226,7 +226,10 @@ fn ppoll_one(
     let mut fds = [linux::PollFd::new(Fd::new(fd), linux::PollEvents::from_bits(events))];
     match linux::ppoll(&mut fds, left.map(Timespec::from_duration), Some(linux::SigSet(WAITING_MASK))) {
         Ok(0) => Ok(Once::TimedOut),
-        Ok(_) => Ok(Once::Ready(fds[0].found().bits())),
+        Ok(_) => {
+            let [ready] = fds;
+            Ok(Once::Ready(ready.found().bits()))
+        }
         Err(Errno::Intr) => Ok(Once::Interrupted),
         // The kernel could not allocate for the call this time.
         Err(Errno::Again) => Ok(Once::Spurious),
@@ -294,7 +297,7 @@ pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     // kernel by its address.
     let low = unsafe { core::sync::atomic::AtomicU32::from_ptr(word.as_ptr().cast::<u32>()) };
     // A wake of a live aligned word cannot fail; the count woken is not needed.
-    _ = linux::futex_wake_shared(low, i32::MAX as u32);
+    _ = linux::futex_wake_shared(low, i32::MAX.unsigned_abs());
 }
 
 impl ChildCalls for Kernel {
@@ -394,7 +397,11 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use super::*;
+    use super::{
+        AtomicU32, Children, Clock, Deadline, Direct, Duration, Errno, FutexCalls, Kernel, Waited,
+        c_int, io, linux, poll, sleep_until,
+    };
+    use crate::ok;
     use crate::wait::{
         Monotonic,
         parking::{self, ParkPlant},
@@ -410,12 +417,12 @@ mod tests {
     /// Sleeps `wait` on the direct driver.
     fn nap(wait: Duration) {
         let clock = Monotonic::new();
-        sleep_until("a test's pause", Deadline::after(clock.now(), wait), &clock).unwrap();
+        ok(sleep_until("a test's pause", Deadline::after(clock.now(), wait), &clock));
     }
 
     fn thread(name: &str, run: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
         // alloc: a test's thread.
-        std::thread::Builder::new().name(name.to_owned()).spawn(run).unwrap()
+        ok(std::thread::Builder::new().name(name.to_owned()).spawn(run))
     }
 
     #[test]
@@ -432,9 +439,9 @@ mod tests {
         let deadline = Some(Deadline::after(clock.now(), LONG));
         let (what, plant) = ("a test's park", ParkPlant::None);
         let parked = parking::park(&word, &Direct(&Kernel), what, deadline, &clock, plant);
-        assert_eq!(parked.unwrap(), Waited::Ready(()));
+        assert_eq!(ok(parked), Waited::Ready(()));
         assert!(clock.now() < LONG, "woken by the unpark, not the deadline");
-        waker.join().unwrap();
+        ok(waker.join());
         assert_eq!(word.load(Ordering::SeqCst), parking::EMPTY);
     }
 
@@ -445,7 +452,7 @@ mod tests {
         let clock = Monotonic::new();
         let parked =
             parking::park(&word, &Direct(&Kernel), "a test's park", None, &clock, ParkPlant::None);
-        assert_eq!(parked.unwrap(), Waited::Ready(()));
+        assert_eq!(ok(parked), Waited::Ready(()));
     }
 
     #[test]
@@ -461,7 +468,7 @@ mod tests {
             &clock,
             ParkPlant::None,
         );
-        assert_eq!(parked.unwrap(), Waited::Deadline);
+        assert_eq!(ok(parked), Waited::Deadline);
         let end = clock.now();
         assert!(deadline.passed(end), "it said its deadline passed at {end:?}, before it");
         assert!(end < LONG, "it ended {end:?} in, far past its 40 ms");
@@ -503,9 +510,10 @@ mod tests {
         // A handler that does nothing, so the signal ends the wait and not the process. The
         // one place a blaze thread is signalled: a test of what an interruption does.
         let mut action = linux::signal::SigAction::DEFAULT;
+        let signal = ok(u32::try_from(SIGUSR2));
         action.sa_sigaction = nothing as extern "C" fn(c_int) as usize;
         // SAFETY: nothing is a static one-argument handler, has no effects and needs no alternate stack.
-        unsafe { linux::signal::set_action(SIGUSR2.cast_unsigned(), &action) }.expect("install SIGUSR2 handler");
+        ok(unsafe { linux::signal::set_action(signal, &action) });
         let me = linux::sample::gettid();
         let process = linux::getpid();
         let parked = Arc::new(AtomicU32::new(0));
@@ -517,7 +525,7 @@ mod tests {
                         return;
                     }
                     nap(ms(5));
-                    _ = linux::signal::tgkill(process, me, SIGUSR2.cast_unsigned());
+                    _ = linux::signal::tgkill(process, me, signal);
                 }
             })
         };
@@ -535,8 +543,8 @@ mod tests {
         );
         let end = clock.now();
         parked.store(1, Ordering::SeqCst);
-        signaller.join().unwrap();
-        assert_eq!(ended.unwrap(), Waited::Deadline);
+        ok(signaller.join());
+        assert_eq!(ok(ended), Waited::Deadline);
         assert!(deadline.passed(end), "it said its deadline passed at {end:?}, before it");
         assert!(end < ms(120) + Duration::from_secs(5), "it ended {end:?} in, far past its 120 ms");
         assert!(
@@ -545,13 +553,11 @@ mod tests {
         );
     }
 
-    #[allow(clippy::disallowed_methods, reason = "a test's child, run where the test runs")]
     fn child(script: &str) -> std::process::Child {
-        std::process::Command::new("/bin/sh")
+        ok(std::process::Command::new("/bin/sh")
             .args(["-c", script])
             .stdin(std::process::Stdio::null())
-            .spawn()
-            .unwrap()
+            .spawn())
     }
 
     #[test]
@@ -561,17 +567,17 @@ mod tests {
     )]
     fn a_childs_exit_waited_for_past_a_deadline_leaves_it_to_be_reaped() {
         let mut running = child("exec sleep 600");
-        let pid = i32::try_from(running.id()).unwrap();
+        let pid = ok(i32::try_from(running.id()));
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), ms(50));
         let waited = Direct(&Kernel).exited("a test's child", pid, true, Some(deadline), &clock);
-        assert_eq!(waited.unwrap(), Waited::Deadline);
+        assert_eq!(ok(waited), Waited::Deadline);
         assert!(deadline.passed(clock.now()));
-        running.kill().unwrap();
+        ok(running.kill());
         let deadline = Some(Deadline::after(clock.now(), LONG));
         let (what, plant) = ("a test's child", ReapPlant::None);
         let reaped = reaping::reap(what, &mut Direct(&Kernel), pid, deadline, &clock, plant);
-        match reaped.unwrap() {
+        match ok(reaped) {
             Waited::Ready((status, _)) => {
                 assert!(proc::WIFSIGNALED(status) && proc::WTERMSIG(status) == SIGKILL);
             }
@@ -591,12 +597,12 @@ mod tests {
     )]
     fn a_child_that_exits_is_reaped_with_its_status() {
         let exiting = child("sleep 0.05; exit 7");
-        let pid = i32::try_from(exiting.id()).unwrap();
+        let pid = ok(i32::try_from(exiting.id()));
         let clock = Monotonic::new();
         let deadline = Some(Deadline::after(clock.now(), LONG));
         let (what, plant) = ("a test's child", ReapPlant::None);
         let reaped = reaping::reap(what, &mut Direct(&Kernel), pid, deadline, &clock, plant);
-        match reaped.unwrap() {
+        match ok(reaped) {
             Waited::Ready((status, _)) => {
                 assert!(proc::WIFEXITED(status));
                 assert_eq!(proc::WEXITSTATUS(status), 7);
@@ -607,16 +613,16 @@ mod tests {
 
     #[test]
     fn a_poll_ends_at_its_deadline_and_is_ready_once_written() {
-        let (read, write) = linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC).expect("create test pipe");
+        let (read, write) = ok(crate::raw::retry_intr(|| linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC)));
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), ms(30));
         let events = linux::PollEvents::IN.bits();
         let polled = poll("a test's pipe", read.fd().raw(), events, Some(deadline), &clock);
-        assert_eq!(polled.unwrap(), Waited::Deadline);
+        assert_eq!(ok(polled), Waited::Deadline);
         assert!(deadline.passed(clock.now()));
-        assert_eq!(linux::write(write.fd(), &[1]), Ok(1));
+        assert_eq!(crate::raw::retry_intr(|| linux::write(write.fd(), &[1])), Ok(1));
         let deadline = Some(Deadline::after(clock.now(), LONG));
-        match poll("a test's pipe", read.fd().raw(), events, deadline, &clock).unwrap() {
+        match ok(poll("a test's pipe", read.fd().raw(), events, deadline, &clock)) {
             Waited::Ready(revents) => assert_ne!(revents & events, 0),
             Waited::Deadline => panic!("a written pipe did not poll readable within 60 s"),
         }
@@ -626,7 +632,7 @@ mod tests {
     fn a_sleep_ends_once_its_deadline_has_passed() {
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), ms(25));
-        sleep_until("a test's sleep", deadline, &clock).unwrap();
+        ok(sleep_until("a test's sleep", deadline, &clock));
         let end = clock.now();
         assert!(deadline.passed(end) && end < LONG, "slept until {end:?}");
     }

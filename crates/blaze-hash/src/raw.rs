@@ -47,9 +47,18 @@ type Word = Ctrl<SLOTS>;
 
 /// The values a table of `groups` groups holds before it is made again: seven of every eight
 /// slots, so at least one slot of every eight stays empty and every probe ends.
+/// Only for groups validated by `groups_for`, which bounds even `groups * SLOTS`.
 #[inline]
-pub(crate) const fn limit(groups: usize) -> usize {
-    groups * (SLOTS - 1)
+pub(crate) fn limit(groups: usize) -> usize {
+    match checked_limit(groups) {
+        Some(room) => room,
+        None => fail(AllocFailure::CapacityOverflow { what: WHAT, len: groups, additional: 0 }),
+    }
+}
+
+#[inline]
+fn checked_limit(groups: usize) -> Option<usize> {
+    groups.checked_mul(SLOTS - 1)
 }
 
 /// What a table of values of `T` asks for when it cannot have memory: its name in the message.
@@ -63,22 +72,42 @@ pub(crate) fn fail(failure: AllocFailure) -> ! {
     panic!("blaze_hash: {failure}")
 }
 
+/// Count partial groups without rounding the numerator past usize::MAX.
+#[inline]
+pub(crate) fn groups_needed(count: usize, width: usize) -> usize {
+    count / width + usize::from(count % width != 0)
+}
+
 /// The groups that hold `capacity` values: 0 for none, else a power of two.
 pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
     if capacity == 0 {
         return Ok(0);
     }
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: capacity };
-    capacity.div_ceil(SLOTS - 1).checked_next_power_of_two().ok_or(overflow)
+    groups_needed(capacity, SLOTS - 1).checked_next_power_of_two()
+        .filter(|groups| *groups <= usize::MAX / SLOTS)
+        .ok_or(overflow)
+}
+
+/// LayoutError carries no payload. Preserve the logical request that overflowed,
+/// even if an intermediate control array or a padding calculation failed.
+pub(crate) fn layout_for<T>(
+    layout: Result<T, core::alloc::LayoutError>,
+    overflow: AllocFailure,
+) -> Result<T, AllocFailure> {
+    match layout {
+        Ok(value) => Ok(value),
+        Err(_layout_error) => Err(overflow),
+    }
 }
 
 /// The allocation of `groups` groups of `T`, and the offset of the slots in it.
 pub(crate) fn layout<T>(groups: usize) -> Result<(Layout, usize), AllocFailure> {
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: groups, additional: 0 };
-    let words = Layout::array::<u64>(groups).map_err(|_| overflow)?;
+    let words = layout_for(Layout::array::<u64>(groups), overflow)?;
     let slots = groups.checked_mul(SLOTS).ok_or(overflow)?;
-    let slots = Layout::array::<T>(slots).map_err(|_| overflow)?;
-    words.extend(slots).map_err(|_| overflow)
+    let slots = layout_for(Layout::array::<T>(slots), overflow)?;
+    layout_for(words.extend(slots), overflow)
 }
 
 /// Frees a block made by [`allocate`] for `groups` groups of `T` in `alloc`.
@@ -87,10 +116,13 @@ pub(crate) fn layout<T>(groups: usize) -> Result<(Layout, usize), AllocFailure> 
 ///
 /// When `groups != 0`, `ctrl` must be the start of a live allocation made by [`allocate`] for
 /// `groups` groups of `T` in `alloc`, and every live value in its slots must already have been
-/// dropped or moved out.
+/// dropped, moved out or intentionally abandoned. No access may follow deallocation.
 pub(crate) unsafe fn deallocate<T, A: Allocator>(ctrl: NonNull<u64>, groups: usize, alloc: &A) {
     if groups != 0 {
-        let (layout, _) = layout::<T>(groups).expect("the layout this table was made with");
+        let (layout, _) = match layout::<T>(groups) {
+            Ok(parts) => parts,
+            Err(failure) => fail(failure),
+        };
         // SAFETY: the caller's contract: `ctrl` was made in `alloc` with `layout`.
         unsafe { alloc.deallocate(ctrl.cast(), layout) };
     }
@@ -135,8 +167,11 @@ pub(crate) fn growth_plan(
     }
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: items, additional };
     let wanted = items.checked_add(additional).ok_or(overflow)?;
-    let full = limit(groups);
-    Ok(Some(if wanted <= full / 2 { full } else { wanted.max(full + 1) }))
+    let full = checked_limit(groups).ok_or(overflow)?;
+    if wanted <= full / 2 {
+        return Ok(Some(full));
+    }
+    Ok(Some(wanted.max(full.checked_add(1).ok_or(overflow)?)))
 }
 
 /// Writes `value` of `hash` into the empty slot `at` and tags the slot live. The caller counts
@@ -144,13 +179,14 @@ pub(crate) fn growth_plan(
 ///
 /// # Safety
 ///
-/// `table` was made by [`allocate`] for `T`, `at` is its slot (`at.group < groups`,
+/// `table` is exclusively held, made by [`allocate`] for `T`, `at.ctrl` is the current
+/// control word and `at` is its slot (`at.group < groups`,
 /// `at.slot < SLOTS`), and that slot's tag is [`EMPTY`], so it holds no value to overwrite.
 #[inline]
 pub(crate) unsafe fn fill<T>(table: Parts<T>, at: At<SLOTS>, hash: u64, value: T) {
-    // SAFETY: the caller's contract: slot `at` of the block, empty.
+    // SAFETY: the exclusive, aligned slot is in bounds and empty by contract.
     unsafe { table.slots.as_ptr().add(at.index()).write(value) };
-    // SAFETY: `at.group < groups`, a word of the block.
+    // SAFETY: the exclusive in-bounds word is current, so all other tags are preserved.
     unsafe { *table.ctrl.as_ptr().add(at.group) = at.tagged(live_tag(hash)).0 };
 }
 
@@ -164,14 +200,15 @@ pub(crate) unsafe fn fill<T>(table: Parts<T>, at: At<SLOTS>, hash: u64, value: T
 ///
 /// `from` holds `items` live values (initialized exactly where tagged live); `to` was made by
 /// [`allocate`] for `T` with every word empty and at least `items` of room
-/// (`limit(to.groups) >= items`), and does not overlap `from`.
+/// (`limit(to.groups) >= items`), and does not overlap `from`. Both blocks are exclusively
+/// held. Commit transfers ownership to `to`. On rollback or unwind, discard `to` without
+/// dropping the copies and keep `from` as the sole owner.
 pub(crate) unsafe fn rehash<T>(from: Parts<T>, items: usize, to: Parts<T>, mut hash_of: impl FnMut(&T) -> u64) -> usize {
     let mut live = Live::over(from.ctrl, from.groups, items);
     let mut moved = 0;
     while let Some(index) = live.next_in(from.ctrl, from.groups) {
-        // SAFETY: `index` is live in `from`, so its value is initialized.
-        let value = unsafe { from.slots.as_ptr().add(index) };
-        // SAFETY: as above, readable by reference.
+        let value = from.slots.as_ptr().wrapping_add(index);
+        // SAFETY: the walk selects an aligned initialized source slot, borrowed only for hashing.
         let hash = hash_of(unsafe { &*value });
         let at = vacant(hash, to.groups, |group| {
             // SAFETY: `group < to.groups`, `to`'s words, all written.
@@ -180,7 +217,7 @@ pub(crate) unsafe fn rehash<T>(from: Parts<T>, items: usize, to: Parts<T>, mut h
         // SAFETY: `at` is an empty slot of `to`, which does not overlap `from`; the value is
         // copied, never read from `from` again once the caller takes `to`.
         unsafe { ptr::copy_nonoverlapping(value, to.slots.as_ptr().add(at.index()), 1) };
-        // SAFETY: as above, `at.group < to.groups`.
+        // SAFETY: vacant returned this in-bounds word of the exclusive destination.
         unsafe { *to.ctrl.as_ptr().add(at.group) = at.tagged(live_tag(hash)).0 };
         moved += 1;
     }
@@ -276,7 +313,7 @@ impl<T, A: Allocator> RawTable<T, A> {
     #[inline]
     fn set_word(&mut self, group: usize, word: Word) {
         debug_assert!(group < self.groups);
-        // SAFETY: as `word`, with `&mut self`.
+        // SAFETY: group indexes a control word and the table is exclusively borrowed.
         unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
     }
 
@@ -290,23 +327,23 @@ impl<T, A: Allocator> RawTable<T, A> {
     #[inline]
     fn slot_ptr(&self, index: usize) -> *mut T {
         debug_assert!(index < self.groups * SLOTS);
-        // SAFETY: `index` is below the allocation's `groups * SLOTS` slots.
-        unsafe { self.slots.as_ptr().add(index) }
+        self.slots.as_ptr().wrapping_add(index)
     }
 
     /// The value in slot `index`, which must be live (a [`RawTable::find`] or iteration result
     /// since the last change).
     #[inline]
     pub(crate) fn get(&self, index: usize) -> &T {
-        debug_assert!(self.word(index / SLOTS).live().any());
-        // SAFETY: the caller's index is a live slot, whose value is initialized.
+        debug_assert!(self.word(index / SLOTS).tag_at(index % SLOTS) > DEAD);
+        // SAFETY: a current probe or walk selected this initialized slot, shared via self.
         unsafe { &*self.slot_ptr(index) }
     }
 
     /// [`RawTable::get`] to change.
     #[inline]
     pub(crate) fn get_mut(&mut self, index: usize) -> &mut T {
-        // SAFETY: as `get`, with `&mut self`.
+        debug_assert!(self.word(index / SLOTS).tag_at(index % SLOTS) > DEAD);
+        // SAFETY: the current live index selects an initialized slot exclusive to this borrow.
         unsafe { &mut *self.slot_ptr(index) }
     }
 
@@ -324,7 +361,7 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Whether a group's slots are at most two lines, so a prefetch loads them all before its
     /// word is read; wider groups prefetch only the slot the word's first tag match names.
-    const SLOTS_AHEAD: bool = size_of::<T>() * SLOTS <= 2 * LINE;
+    const SLOTS_AHEAD: bool = mem::size_of::<T>() <= 2 * LINE / SLOTS;
 
     /// Starts loading what a [`RawTable::find`] of `hash` reads first: the home group's word
     /// and, for a group of at most two lines, its slots. A hint: it reads nothing.
@@ -335,8 +372,8 @@ impl<T, A: Allocator> RawTable<T, A> {
         }
         let group = home(hash, self.groups);
         blaze_swiss::prefetch(self.ctrl.as_ptr().wrapping_add(group).cast_const());
-        let bytes = size_of::<T>() * SLOTS;
-        if Self::SLOTS_AHEAD && bytes > 0 {
+        if Self::SLOTS_AHEAD && mem::size_of::<T>() > 0 {
+            let bytes = mem::size_of::<T>() * SLOTS;
             let first = self.slots.as_ptr().wrapping_add(group * SLOTS).cast::<u8>().cast_const();
             let mut offset = 0;
             while offset < bytes {
@@ -412,16 +449,14 @@ impl<T, A: Allocator> RawTable<T, A> {
     /// `hash` returned with no change to the table since: its index.
     #[inline]
     pub(crate) fn insert_at(&mut self, at: At<SLOTS>, hash: u64, value: T) -> usize {
-        debug_assert!(self.growth_left > 0);
-        // Checked, not assumed: a vacancy of another table or from before a change would
-        // write out of bounds or over a value. One compare on a word in cache.
+        // Publishing the cached word must preserve every other slot's current tag.
         assert!(
-            at.group < self.groups && at.slot < SLOTS && self.word(at.group).tag_at(at.slot) == EMPTY,
+            self.growth_left > 0 && at.group < self.groups && at.slot < SLOTS
+                && self.word(at.group) == at.ctrl && at.ctrl.tag_at(at.slot) == EMPTY,
             "blaze_hash: an insert at a slot that is not this table's vacancy"
         );
         let index = at.index();
-        // SAFETY: slot `index` is in the allocation (`group < groups`, `slot < SLOTS`) and its
-        // tag is EMPTY (checked above), so it holds no value to overwrite.
+        // SAFETY: we own the table exclusively and checked bounds, vacancy and word freshness.
         unsafe { fill(self.parts(), at, hash, value) };
         self.items += 1;
         self.growth_left -= 1;
@@ -456,20 +491,42 @@ impl<T, A: Allocator> RawTable<T, A> {
         additional: usize,
         hasher: impl Fn(&T) -> u64,
     ) -> Result<(), AllocFailure> {
+        self.try_reserve_before(additional, &mut (), |_, value| hasher(value), |_, _| Ok(()))
+    }
+
+    /// Reserve companion storage after the last fallible table operation, while the
+    /// old table still owns every slot. The callback must preserve indices and hashes.
+    pub(crate) fn try_reserve_before<C>(
+        &mut self,
+        additional: usize,
+        #[blaze::consumes] context: &mut C,
+        hasher: impl Fn(&C, &T) -> u64,
+        before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
+    ) -> Result<(), AllocFailure> {
         match growth_plan(self.items, self.growth_left, self.groups, additional)? {
-            None => Ok(()),
-            Some(capacity) => self.resize(capacity, hasher),
+            None => before_commit(context, &self.alloc),
+            Some(capacity) => self.resize(capacity, context, hasher, before_commit),
         }
     }
 
     /// Shrinks to the fewest groups that hold `min` and every value held.
     pub(crate) fn shrink_to(&mut self, min: usize, hasher: impl Fn(&T) -> u64) {
+        // A minimum above the current table's limit cannot shrink it, even if
+        // the requested size would overflow when rounded to groups.
+        if min >= limit(self.groups) {
+            return;
+        }
         let groups = match groups_for(min.max(self.items)) {
             Ok(groups) => groups,
             Err(failure) => fail(failure),
         };
         if groups < self.groups {
-            if let Err(failure) = self.resize(min.max(self.items), hasher) {
+            if let Err(failure) = self.resize(
+                min.max(self.items),
+                &mut (),
+                |_, value| hasher(value),
+                |_, _| Ok(()),
+            ) {
                 fail(failure);
             }
         }
@@ -477,40 +534,51 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Makes the table again with room for `capacity` values, moving every value into the new
     /// allocation by its hash.
-    fn resize(&mut self, capacity: usize, hasher: impl Fn(&T) -> u64) -> Result<(), AllocFailure> {
-        debug_assert!(capacity >= self.items);
+    fn resize<C>(
+        &mut self,
+        capacity: usize,
+        #[blaze::consumes] context: &mut C,
+        hasher: impl Fn(&C, &T) -> u64,
+        before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
+    ) -> Result<(), AllocFailure> {
         let groups = groups_for(capacity)?;
+        let growth_left = checked_limit(groups)
+            .and_then(|room| room.checked_sub(self.items))
+            .ok_or(AllocFailure::CapacityOverflow { what: WHAT, len: self.items, additional: 0 })?;
+        // Install the replacement before calling the allocator. A deallocator
+        // can unwind after releasing the block, leaving stale pointers otherwise.
+        let (old_ctrl, old_groups) = (self.ctrl, self.groups);
         if groups == 0 {
-            self.free();
+            before_commit(context, &self.alloc)?;
             self.ctrl = NonNull::dangling();
             self.slots = NonNull::dangling();
             self.groups = 0;
             self.growth_left = 0;
+            // SAFETY: shrinking to zero requires an empty table.
+            unsafe { deallocate::<T, A>(old_ctrl, old_groups, &self.alloc) };
             return Ok(());
         }
         let (ctrl, slots) = allocate::<T, A>(&self.alloc, groups)?;
         // The new table owns no value until the move is done: if `hasher` panics part way,
         // the guard frees only the new allocation and the old table still owns every value.
-        let mut grown = Moving { table: &mut *self, ctrl, groups, items: 0 };
+        let grown = Moving { table: &mut *self, ctrl, groups };
         let (from, held) = (grown.table.parts(), grown.table.items);
         // SAFETY: `from` is the table, `held` live; the fresh block was just made by `allocate`
-        // for `groups` groups (words empty, `limit(groups) >= capacity >= held`), apart from
+        // for `groups` groups (words empty, checked `limit(groups) >= held`), apart from
         // the table's; the table takes it below only once every value moved.
-        grown.items = unsafe { rehash(from, held, Parts { ctrl, slots, groups }, &hasher) };
-        let items = grown.finish();
-        debug_assert_eq!(items, self.items);
-        self.free();
+        let moved = unsafe {
+            rehash(from, held, Parts { ctrl, slots, groups }, |value| hasher(context, value))
+        };
+        debug_assert_eq!(moved, held);
+        before_commit(context, &grown.table.alloc)?;
+        grown.finish();
         self.ctrl = ctrl;
         self.slots = slots;
         self.groups = groups;
-        self.growth_left = limit(groups) - items;
+        self.growth_left = growth_left;
+        // SAFETY: every value from the old allocation now belongs to the replacement.
+        unsafe { deallocate::<T, A>(old_ctrl, old_groups, &self.alloc) };
         Ok(())
-    }
-
-    /// Frees the allocation; the values must already be dropped or moved.
-    fn free(&mut self) {
-        // SAFETY: the table owns the allocation, and its values were dropped or moved.
-        unsafe { deallocate::<T, A>(self.ctrl, self.groups, &self.alloc) };
     }
 
     /// Drops every value and marks every slot empty; the allocation is kept.
@@ -579,6 +647,18 @@ impl<T, A: Allocator> RawTable<T, A> {
     }
 }
 
+impl<A: Allocator + Clone> RawTable<u32, A> {
+    /// Release the index in O(1) and transfer the original allocator to the
+    /// entries iterator. Cloning a handle need not preserve allocator identity.
+    pub(crate) fn take_index_allocator(&mut self) -> A {
+        let empty = self.alloc.clone();
+        // Indices have no drop glue. Shrinking to zero discards all tags.
+        self.items = 0;
+        self.shrink_to(0, |index| u64::from(*index));
+        mem::replace(&mut self.alloc, empty)
+    }
+}
+
 impl<T: Clone, A: Allocator + Clone> Clone for RawTable<T, A> {
     /// The same values in the same slots, so the copy iterates in the same order.
     fn clone(&self) -> Self {
@@ -621,23 +701,29 @@ impl<T: Clone, A: Allocator + Clone> Clone for RawTable<T, A> {
     }
 }
 
-// SAFETY (`may_dangle`, as hashbrown's and std's tables): the drop only drops the `T`s it owns
-// (`marker: PhantomData<T>` tells dropck so) and frees its memory; it reads no borrow a `T`
-// holds, so a table of references may outlive what they point to by its drop, as a caller's
-// set of `&str` borrowed from the map it then returns (the deleted blaze-resolve's `summary.rs`
-// did, 2544cddab3).
+// SAFETY: Drop only runs owned T drop glue and frees storage, never inspecting borrows
+// inside T. PhantomData<T> keeps drop check active when owned values require it.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawTable<T, A> {
     fn drop(&mut self) {
+        let _slab = crate::DropGuard::new((self.ctrl, self.groups), |(ctrl, groups)| {
+            // SAFETY: the table owns this slab until the live walk finishes, even on unwind.
+            unsafe { deallocate::<T, A>(ctrl, groups, &self.alloc) };
+        });
         if mem::needs_drop::<T>() && self.items != 0 {
-            let mut live = self.live();
+            let live = self.live();
             self.items = 0;
-            while let Some(index) = live.next(self) {
-                // SAFETY: `index` was live, and is dropped once.
-                unsafe { self.slot_ptr(index).drop_in_place() };
-            }
+            // SAFETY: the walk now owns every initialized slot in this slab.
+            unsafe { live.drop_remaining(self.parts()) };
         }
-        self.free();
     }
+}
+
+/// Resume a destructive walk on unwind. Advance the cursor before each user destructor.
+#[inline]
+pub(crate) fn finish_on_unwind<C>(cursor: C, drain: impl Fn(&mut C)) {
+    let mut remaining = crate::DropGuard::new(cursor, |mut rest| drain(&mut rest));
+    drain(&mut *remaining);
+    let _ = crate::DropGuard::dismiss(remaining);
 }
 
 /// A new allocation being filled from `table` by [`RawTable::resize`]: dropped before
@@ -646,13 +732,12 @@ struct Moving<'a, T, A: Allocator> {
     table: &'a mut RawTable<T, A>,
     ctrl: NonNull<u64>,
     groups: usize,
-    items: usize,
 }
 
 impl<T, A: Allocator> Moving<'_, T, A> {
-    /// The move is done: the new allocation is the table's to take, with this many values.
-    fn finish(self) -> usize {
-        mem::ManuallyDrop::new(self).items
+    /// The move is done: the new allocation is the table's to take.
+    fn finish(self) {
+        mem::forget(self);
     }
 }
 
@@ -670,12 +755,12 @@ pub(crate) fn allocate<T, A: Allocator>(
     groups: usize,
 ) -> Result<(NonNull<u64>, NonNull<T>), AllocFailure> {
     let (layout, offset) = layout::<T>(groups)?;
-    let block = alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what: WHAT, layout })?;
+    let block = alloc.allocate(layout).map_err(|core::alloc::AllocError| AllocFailure::Refused { what: WHAT, layout })?;
     let ctrl: NonNull<u64> = block.cast();
     // SAFETY: the block holds `groups` words at its start, aligned for `u64` by the layout.
     unsafe { ctrl.as_ptr().write_bytes(0, groups) };
-    // SAFETY: `offset` is within the block, where the layout put the slots.
-    let slots = unsafe { block.cast::<u8>().add(offset) }.cast::<T>();
+    // SAFETY: Layout::extend aligns offset for T inside this block or at its end for ZSTs.
+    let slots = unsafe { NonNull::new_unchecked(block.cast::<u8>().as_ptr().add(offset).cast::<T>()) };
     Ok((ctrl, slots))
 }
 
@@ -738,6 +823,20 @@ impl Live {
         }
     }
 
+    /// # Safety
+    /// This walk exclusively owns the remaining initialized slots of `parts`. Keep the
+    /// allocation and its control words intact until cleanup finishes, including on unwind.
+    #[inline]
+    pub(crate) unsafe fn drop_remaining<T>(self, parts: Parts<T>) {
+        if mem::needs_drop::<T>() {
+            finish_on_unwind(self, |live| {
+                while let Some(index) = live.next_in(parts.ctrl, parts.groups) {
+                    // SAFETY: next_in advanced past this initialized slot before the drop.
+                    unsafe { parts.slots.as_ptr().add(index).drop_in_place() };
+                }
+            });
+        }
+    }
 }
 
 /// The values of a table by reference, in slot order.
@@ -761,9 +860,9 @@ impl<T> Clone for Iter<'_, T> {
     }
 }
 
-// SAFETY: an `Iter` is a `&RawTable` in effect.
+// SAFETY: Iter transfers only shared access to immutable tags and Sync values.
 unsafe impl<T: Sync> Send for Iter<'_, T> {}
-// SAFETY: as above.
+// SAFETY: clones have independent cursors over immutable tags and shared Sync values.
 unsafe impl<T: Sync> Sync for Iter<'_, T> {}
 
 impl<'a, T> Iterator for Iter<'a, T> {
@@ -794,9 +893,9 @@ pub(crate) struct IterMut<'a, T> {
     marker: PhantomData<&'a mut T>,
 }
 
-// SAFETY: an `IterMut` is a `&mut RawTable` in effect.
+// SAFETY: the cursor transfers exclusive access to the remaining Send values, no allocator.
 unsafe impl<T: Send> Send for IterMut<'_, T> {}
-// SAFETY: as above.
+// SAFETY: shared access exposes only shared views of remaining Sync values via rest().
 unsafe impl<T: Sync> Sync for IterMut<'_, T> {}
 
 impl<T> IterMut<'_, T> {
@@ -873,14 +972,12 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
 impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {}
 impl<T, A: Allocator> core::iter::FusedIterator for IntoIter<T, A> {}
 
-// SAFETY (`may_dangle`): as the table's: it drops the `T`s it owns, through the table it
-// holds, and reads nothing they borrow.
+// SAFETY: the owned table tracks T for drop check. Drop runs only remaining T drop glue
+// and never inspects borrows inside T.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
-        while let Some(index) = self.live.next(&self.table) {
-            // SAFETY: `index` was live and not yet taken; dropped once.
-            unsafe { self.table.slot_ptr(index).drop_in_place() };
-        }
+        // SAFETY: only the iterator owns untaken entries. The table field frees the slab.
+        unsafe { self.live.clone().drop_remaining(self.table.parts()) };
     }
 }
 
@@ -894,7 +991,7 @@ pub(crate) struct Drain<'a, T, A: Allocator> {
 // SAFETY: a `Drain` owns the values it has not yet taken and borrows the table mutably, as
 // a `&mut RawTable` would.
 unsafe impl<T: Send, A: Allocator + Send> Send for Drain<'_, T, A> {}
-// SAFETY: as above; `&Drain` reaches no value.
+// SAFETY: rest() shares only remaining Sync values. Advancing or restoring requires &mut.
 unsafe impl<T: Sync, A: Allocator + Sync> Sync for Drain<'_, T, A> {}
 
 impl<T, A: Allocator> Drain<'_, T, A> {
@@ -927,8 +1024,7 @@ impl<T, A: Allocator> core::iter::FusedIterator for Drain<'_, T, A> {}
 
 impl<T, A: Allocator> Drop for Drain<'_, T, A> {
     fn drop(&mut self) {
-        /// Gives the allocation back to the table, every slot empty, however the drops below
-        /// end: a value whose drop panics leaks the rest, and none is dropped twice.
+        /// Restore empty controls only after the remaining entries finish dropping.
         struct GiveBack<'b, T, A: Allocator> {
             table: &'b mut RawTable<T, A>,
             ctrl: NonNull<u64>,
@@ -944,11 +1040,8 @@ impl<T, A: Allocator> Drop for Drain<'_, T, A> {
             }
         }
         let Parts { ctrl, slots, groups } = self.held;
-        let mut live = self.live.clone();
         let _give_back = GiveBack { table: &mut *self.table, ctrl, slots, groups };
-        while let Some(index) = live.next_in(ctrl, groups) {
-            // SAFETY: `index` was live in the held allocation and not yet taken; dropped once.
-            unsafe { slots.as_ptr().add(index).drop_in_place() };
-        }
+        // SAFETY: the drain exclusively owns the held allocation's untaken entries.
+        unsafe { self.live.clone().drop_remaining(Parts { ctrl, slots, groups }) };
     }
 }

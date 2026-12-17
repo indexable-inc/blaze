@@ -22,7 +22,7 @@ use crate::resolve::{CrateInput, Names, aligned, resolve_crates};
 use crate::task::{Par, Serial};
 
 /// The longest a test's free worker waits for a crate to become ready.
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// The fill's waves, each in reverse: another completion order than [`Serial`]'s.
 #[derive(Default)]
@@ -362,7 +362,7 @@ fn a_path_to_another_crate_s_private_name_is_reported_private() {
     for r in all[0].names.done.values() {
         for error in r.scope.0.errors.iter() {
             if let ScopeError::Import { path, segment, why, .. } = error {
-                let at = *segment as usize;
+                let at = blaze_own::blaze_int::idx(*segment);
                 let written = crate::names::Written { kind: path.kind, segments: &path.segments[..at] };
                 let owner = names.item_at(r.scope.0.module, blaze_surface::Namespace::Types, written, g).unwrap_or_else(|e| panic!("the owner of `{:?}`: {e:?}", path.segments));
                 let reported = why_reported(*why, &all[owner.krate].inner, owner.def.key, path.segments[at], g).unwrap_or_else(|e| panic!("the inner record: {e:?}"));
@@ -582,7 +582,7 @@ struct MemKept {
     now: std::sync::Mutex<&'static Texts>,
     kept: std::sync::Mutex<Vec<Option<KeptSolve>>>,
     planted: bool,
-    found: std::sync::atomic::AtomicUsize,
+    found: core::sync::atomic::AtomicUsize,
 }
 
 impl crate::crate_scope::Kept for MemKept {
@@ -590,7 +590,7 @@ impl crate::crate_scope::Kept for MemKept {
         let solve = self.kept.lock().unwrap_or_else(|p| panic!("kept: {p}"))[krate]?;
         let now = *self.now.lock().unwrap_or_else(|p| panic!("now: {p}"));
         (now.0[krate][0].1 == solve.text).then(|| {
-            self.found.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.found.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             (solve.record, solve.inner, solve.read)
         })
     }
@@ -624,7 +624,7 @@ fn kept_solves_are_found_only_when_their_reads_hold_and_equal_a_cold_solve() {
         for (what, edited) in [("body", &TEXTS_BODY), ("private", &TEXTS_PRIV), ("public", &TEXTS_PUB), ("shut made public", &TEXTS_SHUT)] {
             let kept = MemKept { now: std::sync::Mutex::new(&TEXTS), kept: std::sync::Mutex::new(vec![None; crates.len()]), planted, found: 0.into() };
             resolve_kept(&crates, Sysroot::default(), &TEXTS, &Serial, &Ready::serial(WAIT), &kept, g).unwrap_or_else(|e| panic!("first run: {e:?}"));
-            assert!(kept.found.load(std::sync::atomic::Ordering::Relaxed) == 0, "nothing is kept before the first run");
+            assert!(kept.found.load(core::sync::atomic::Ordering::Relaxed) == 0, "nothing is kept before the first run");
             *kept.now.lock().unwrap_or_else(|p| panic!("now: {p}")) = edited;
             let (again, _) = resolve_kept(&crates, Sysroot::default(), edited, &Serial, &Ready::serial(WAIT), &kept, g).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             let (cold, _) = resolve_by_records(&crates, Sysroot::default(), edited, &Serial, &Ready::serial(WAIT), g).unwrap_or_else(|e| panic!("{what} cold: {e:?}"));

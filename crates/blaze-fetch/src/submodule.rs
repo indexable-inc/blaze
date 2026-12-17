@@ -15,7 +15,7 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::Oid;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, cap::Vec as CapVec};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::pack::{Mode, PackRefused, PackView};
@@ -29,17 +29,17 @@ pub const MOST_GITMODULES: u64 = 1 << 20;
 /// One submodule of a git commit: its path in the commit's tree, the commit its gitlink pins,
 /// and the URL it is fetched from.
 #[derive(Clone, Debug)]
-pub struct Submodule<'v, 'a> {
+pub struct Submodule<'v> {
     pub path: &'v str,
     pub commit: Oid,
-    pub url: String<Alloc<'a>>,
+    pub url: FixedString<520>,
 }
 
-impl<'a> Submodule<'_, 'a> {
+impl Submodule<'_> {
     /// The unit that fetches it: its commit's record (key `SourceId::Git { commit }`, so a
     /// commit held by the lock or by another submodule is fetched once). It holds no package
     /// of the lock.
-    pub fn unit(&self) -> Unit<'_, 'a> {
+    pub fn unit(&self) -> Unit<'_, '_> {
         Unit::Git { repo: self.url.as_str(), commit: self.commit, packages: 0 }
     }
 }
@@ -53,7 +53,7 @@ pub enum SubmoduleRefused<'v> {
     /// `.gitmodules` is not UTF-8.
     NotUtf8,
     /// A line of `.gitmodules` (1-based) of a form not read here: a continuation, an escape, an
-    /// unclosed quote or section, an `[include]`.
+    /// unclosed quote or section, a repeated path or URL key, an `[include]`.
     Line { line: u32 },
     /// Two entries of `.gitmodules` give one path.
     TwoEntries { path: &'v str },
@@ -79,7 +79,7 @@ impl Show for SubmoduleRefused<'_> {
                 out.str("`.gitmodules` is not UTF-8");
             }
             SubmoduleRefused::Line { line } => {
-                out.str("`.gitmodules` line ").int(*line).str(" is of a form not read (a continuation, an escape, an unclosed quote or section, an include)");
+                out.str("`.gitmodules` line ").int(*line).str(" is of a form not read (a continuation, an escape, an unclosed quote or section, a repeated path or URL key, an include)");
             }
             SubmoduleRefused::TwoEntries { path } => {
                 out.str("`.gitmodules` gives the path `").str(path).str("` twice");
@@ -91,7 +91,7 @@ impl Show for SubmoduleRefused<'_> {
                 out.str("the submodule `").str(path).str("` has a URL that is not an https repository URL (no credentials, query or `..` past the host)");
             }
             SubmoduleRefused::TooMany => {
-                out.str("more than ").int(MOST_SUBMODULES as u64).str(" submodules");
+                out.str("more than ").int(MOST_SUBMODULES).str(" submodules");
             }
         };
     }
@@ -99,31 +99,48 @@ impl Show for SubmoduleRefused<'_> {
 
 /// The submodules of `view`, a git commit's record fetched from `parent` (the superproject's
 /// URL, the lock's or a parent submodule's), sorted by path.
-pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -> Result<Vec<Submodule<'v, 'a>, Alloc<'a>>, SubmoduleRefused<'v>> {
-    let mut out = Vec::new_in(alloc);
+pub fn submodules<'v, 'a>(
+    view: &PackView<'v>, parent: &str, alloc: Alloc<'a>,
+) -> Result<LinearGuard<CapVec<Submodule<'v>>, impl FnOnce(CapVec<Submodule<'v>>) + use<'v, 'a>>, SubmoduleRefused<'v>> {
+    let mut out = LinearGuard::new(CapVec::new(), move |v: CapVec<Submodule<'v>>| v.drop_with(alloc));
     if !view.entries().any(|entry| entry.mode == Mode::Submodule) {
         return Ok(out);
     }
     let Some(file) = view.find_entry(".gitmodules") else { return Ok(out) };
+    if !matches!(file.mode, Mode::File | Mode::Exec) {
+        return Err(SubmoduleRefused::Gitmodules(PackRefused::Form {
+            why: ".gitmodules must be a regular file",
+        }));
+    }
     if file.raw_len > MOST_GITMODULES {
         return Err(SubmoduleRefused::TooLarge { bytes: file.raw_len });
     }
     let bytes = file.read_in(alloc).map_err(SubmoduleRefused::Gitmodules)?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| SubmoduleRefused::NotUtf8)?;
-    let entries = gitmodules(text, alloc)?;
+    // NotUtf8 is the dedicated public refusal for a malformed .gitmodules file.
+    let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+        return Err(SubmoduleRefused::NotUtf8);
+    };
+    let mut entries = gitmodules(text, alloc)?;
+    // Index the declarations once. Only paths with a gitlink participate in resolution.
+    entries.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let entries = entries.as_slice();
     for entry in view.entries().filter(|entry| entry.mode == Mode::Submodule) {
         let path = entry.path;
-        let mut named = entries.iter().filter(|(at, _)| *at == path);
-        let Some((_, written)) = named.next() else { continue };
-        if named.next().is_some() {
+        let first = entries.partition_point(|pair| pair.0 < path);
+        let Some(&(name, written)) = entries.get(first) else { continue };
+        if name != path {
+            continue;
+        }
+        if entries.get(first + 1).is_some_and(|next| next.0 == path) {
             return Err(SubmoduleRefused::TwoEntries { path });
         }
         let commit = Oid(entry.submodule_commit().ok_or(SubmoduleRefused::Row { path })?);
-        let url = resolve_url(parent, written, alloc).ok_or(SubmoduleRefused::Url { path })?;
+        let url = resolve_url(parent, written).ok_or(SubmoduleRefused::Url { path })?;
         if out.len() == MOST_SUBMODULES {
             return Err(SubmoduleRefused::TooMany);
         }
-        out.push(Submodule { path, commit, url });
+        with alloc = alloc { out.try_push(Submodule { path, commit, url }) }
+            .map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))?;
     }
     Ok(out)
 }
@@ -131,14 +148,30 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
 /// `.gitmodules`'s `(path, url)` pairs, one a `[submodule "<name>"]` section that gives both
 /// (git-config's form, the subset `.gitmodules` uses: sections, `key = value`, `#`/`;`
 /// comments, a value in double quotes); a key of another section, or another key, is not read.
-pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t str, &'t str), Alloc<'a>>, SubmoduleRefused<'static>> {
-    /// A submodule section's pair, when it gave both.
-    fn close<'t, 'a>(section: Option<(Option<&'t str>, Option<&'t str>)>, out: &mut Vec<(&'t str, &'t str), Alloc<'a>>) {
+pub fn gitmodules<'t, 'a>(
+    text: &'t str, alloc: Alloc<'a>,
+) -> Result<LinearGuard<CapVec<(&'t str, &'t str)>, impl FnOnce(CapVec<(&'t str, &'t str)>) + use<'t, 'a>>, SubmoduleRefused<'static>> {
+    let mut out = LinearGuard::new(CapVec::new(), move |v: CapVec<(&'t str, &'t str)>| v.drop_with(alloc));
+    read_gitmodules(text, |pair| {
+        with alloc = alloc { out.try_push(pair) }.map_err(|e| SubmoduleRefused::Gitmodules(PackRefused::Alloc(e.why)))
+    })?;
+    Ok(out)
+}
+
+fn read_gitmodules<'t>(
+    text: &'t str,
+    mut emit: impl FnMut((&'t str, &'t str)) -> Result<(), SubmoduleRefused<'static>>,
+) -> Result<(), SubmoduleRefused<'static>> {
+    let mut close = |section: Option<(Option<&'t str>, Option<&'t str>)>| {
         if let Some((Some(path), Some(url))) = section {
-            out.push((path, url));
+            emit((path, url))?;
         }
+        Ok(())
+    };
+    let bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+    if bytes > MOST_GITMODULES {
+        return Err(SubmoduleRefused::TooLarge { bytes });
     }
-    let mut out = Vec::new_in(alloc);
     // In a submodule section: the path and the url it gave so far.
     let mut section: Option<(Option<&'t str>, Option<&'t str>)> = None;
     for (at, raw) in text.split('\n').enumerate() {
@@ -151,10 +184,10 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
         if let Some(head) = raw.strip_prefix('[') {
             let head = uncommented(head).ok_or(bad.clone())?;
             let head = head.strip_suffix(']').ok_or(bad.clone())?.trim();
-            close(section.take(), &mut out);
+            close(section.take())?;
             if let Some(name) = head.strip_prefix("submodule") {
-                let name = name.trim();
-                if !(name.len() >= 2 && name.starts_with('"') && name.ends_with('"')) || name[1..name.len() - 1].contains(['"', '\\']) {
+                let name = name.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(bad.clone())?;
+                if name.contains(['"', '\\']) {
                     return Err(bad);
                 }
                 section = Some((None, None));
@@ -165,15 +198,22 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
         }
         let Some((key, value)) = raw.split_once('=') else { continue };
         let Some((path, url)) = section.as_mut() else { continue };
-        let value = value_of(value).ok_or(bad)?;
-        match key.trim() {
-            key if key.eq_ignore_ascii_case("path") => *path = Some(value),
-            key if key.eq_ignore_ascii_case("url") => *url = Some(value),
-            _ => {}
+        let value = value_of(value).ok_or(bad.clone())?;
+        let slot = match key.trim() {
+            key if key.eq_ignore_ascii_case("path") => {
+                if crate::tree::bad_path(value).is_some() {
+                    return Err(bad);
+                }
+                path
+            }
+            key if key.eq_ignore_ascii_case("url") => url,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return Err(bad);
         }
     }
-    close(section.take(), &mut out);
-    Ok(out)
+    close(section.take())
 }
 
 /// `text` up to a `#` or `;` comment outside double quotes; `None` for an unclosed quote.
@@ -182,7 +222,7 @@ fn uncommented(text: &str) -> Option<&str> {
     for (at, byte) in text.bytes().enumerate() {
         match byte {
             b'"' => quoted = !quoted,
-            b'#' | b';' if !quoted => return Some(text[..at].trim_end()),
+            b'#' | b';' if !quoted => return Some(text.get(..at)?.trim_end()),
             _ => {}
         }
     }
@@ -207,11 +247,15 @@ fn value_of(raw: &str) -> Option<&str> {
 /// a relative one (`./x`, `../x`, git's `resolve_relative_url`) against `parent` with its
 /// trailing `/` dropped, each `../` taking one path part off (never the host). `None` when the
 /// result is not a repository URL [`crate::plan`] takes.
-pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
-    let mut url = String::new_in(alloc);
+pub fn resolve_url(parent: &str, written: &str) -> Option<FixedString<520>> {
+    // repo_url accepts at most 512 bytes after the eight-byte https:// prefix.
+    let mut url = FixedString::new();
     if !(written.starts_with("./") || written.starts_with("../")) {
-        url.push_str(written);
-        return repo_url(&url).then_some(url);
+        if !repo_url(written) {
+            return None;
+        }
+        if url.try_push_str(written).is_err() { return None; }
+        return Some(url);
     }
     let host_end = "https://".len() + parent.strip_prefix("https://")?.find('/')?;
     let mut base = parent.trim_end_matches('/');
@@ -224,14 +268,14 @@ pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<
             if cut < host_end {
                 return None;
             }
-            base = &base[..cut];
+            base = base.get(..cut)?;
             rest = next;
         } else {
             break;
         }
     }
-    url.push_str(base);
-    url.push_str("/");
-    url.push_str(rest);
-    repo_url(&url).then_some(url)
+    if url.try_push_str(base).is_err() || url.try_push_str("/").is_err() || url.try_push_str(rest).is_err() {
+        return None;
+    }
+    repo_url(url.as_str()).then_some(url)
 }

@@ -4,9 +4,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_own::{Alloc, cap::String as CapString};
 use blaze_text::{Put, Show, Writes};
 use harness_native_flecs::prelude::*;
@@ -147,7 +144,7 @@ pub fn first_line(text: &str) -> FirstLine<'_> {
     if !text.contains(['\n', '\r']) {
         return FirstLine { line: text, more: false };
     }
-    let mut lines = text.lines().map(str::trim_end).skip_while(|l| l.trim().is_empty());
+    let mut lines = text.split(['\n', '\r']).map(str::trim_end).skip_while(|l| l.trim().is_empty());
     let line = lines.next().unwrap_or("");
     FirstLine { line, more: lines.any(|l| !l.trim().is_empty()) }
 }
@@ -169,12 +166,7 @@ impl<'a> FirstLine<'a> {
     /// The text as it is shown, in `alloc`.
     #[must_use]
     pub fn text_in(self) -> CapString using alloc: Alloc<'_> {
-        let mut text = CapString::with_capacity(self.line.len() + if self.more { " …".len() } else { 0 });
-        text.push_str(self.line);
-        if self.more {
-            text.push_str(" …");
-        }
-        text
+        blaze_text::frame_text_in(|out| out.show(&self))
     }
 }
 
@@ -446,8 +438,8 @@ pub fn register(world: &World) {
     world.component::<InlineLive>().writable();
     world.component::<InlineHot>().writable();
     world.component::<PageView>().writable();
-    world.component::<InlineState>().add_trait::<flecs::Exclusive>();
-    world.component::<InlineMark>().add_trait::<flecs::Exclusive>();
+    world.component::<InlineState>().add_trait(flecs::TraitKind::Exclusive);
+    world.component::<InlineMark>().add_trait(flecs::TraitKind::Exclusive);
     world.component::<OneLine>().writable();
     world.component::<Icon>().writable();
     world.component::<Mark>().writable();

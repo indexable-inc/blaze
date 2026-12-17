@@ -63,8 +63,10 @@ fn every_order_of_three_is_delivered_by_some_seed_below_64() {
         for answer in ['a', 'b', 'c'] {
             flight.ask(answer);
         }
-        let order: String =
-            (0..3).map(|_| flight.deliver(&tape, Nanos(0)).expect("three are due")).collect();
+        let Some(order) = (0..3).map(|_| flight.deliver(&tape, Nanos(0))).collect::<Option<String>>()
+        else {
+            panic!("three are due");
+        };
         assert!(flight.is_empty());
         orders.insert(order);
     }

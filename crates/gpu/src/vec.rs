@@ -6,7 +6,11 @@
 //! The swizzles the shaders read are methods (`.xy()`, `.zw()`, `.xyz()`); a swizzle written to
 //! is a struct literal, as in WGSL. A conversion between float and integer vectors is a method
 //! named for what it makes (`.as_ivec2()`, `.as_vec2()`), GPU `int2(v)` and `float2(v)`.
+//!
+//! Integer lanes follow WGSL runtime arithmetic. They wrap modulo 2^32, mask shift
+//! counts to five bits and return the dividend for zero or overflowing division.
 
+use crate::math::{to_f32, to_u32};
 use core::ops::{
     Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign, Mul, MulAssign,
     Neg, Not, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
@@ -14,32 +18,37 @@ use core::ops::{
 
 /// Component-wise binary arithmetic operators with `Self` and with a scalar on either side.
 macro_rules! ops {
-    ($v:ident, $s:ty, $($f:ident),+) => {
+    ($v:ident, $s:ident, $($f:ident),+) => {
         ops!(@one $v, $s, Add, add, AddAssign, add_assign, +, $($f),+);
         ops!(@one $v, $s, Sub, sub, SubAssign, sub_assign, -, $($f),+);
         ops!(@one $v, $s, Mul, mul, MulAssign, mul_assign, *, $($f),+);
         ops!(@one $v, $s, Div, div, DivAssign, div_assign, /, $($f),+);
     };
-    (@one $v:ident, $s:ty, $tr:ident, $m:ident, $tra:ident, $ma:ident, $op:tt, $($f:ident),+) => {
+    (@lane f32, $a:expr, $op:tt, $b:expr) => { $a $op $b };
+    (@lane $s:ident, $a:expr, +, $b:expr) => { $a.wrapping_add($b) };
+    (@lane $s:ident, $a:expr, -, $b:expr) => { $a.wrapping_sub($b) };
+    (@lane $s:ident, $a:expr, *, $b:expr) => { $a.wrapping_mul($b) };
+    (@lane $s:ident, $a:expr, /, $b:expr) => { $a.checked_div($b).unwrap_or($a) };
+    (@one $v:ident, $s:ident, $tr:ident, $m:ident, $tra:ident, $ma:ident, $op:tt, $($f:ident),+) => {
         impl $tr for $v {
             type Output = $v;
             #[inline]
             fn $m(self, o: $v) -> $v {
-                $v { $($f: self.$f $op o.$f),+ }
+                $v { $($f: ops!(@lane $s, self.$f, $op, o.$f)),+ }
             }
         }
         impl $tr<$s> for $v {
             type Output = $v;
             #[inline]
             fn $m(self, o: $s) -> $v {
-                $v { $($f: self.$f $op o),+ }
+                $v { $($f: ops!(@lane $s, self.$f, $op, o)),+ }
             }
         }
         impl $tr<$v> for $s {
             type Output = $v;
             #[inline]
             fn $m(self, o: $v) -> $v {
-                $v { $($f: self $op o.$f),+ }
+                $v { $($f: ops!(@lane $s, self, $op, o.$f)),+ }
             }
         }
         impl $tra for $v {
@@ -106,14 +115,14 @@ macro_rules! int_bit_ops {
             type Output = $v;
             #[inline]
             fn $m(self, o: $v) -> $v {
-                $v { $($f: self.$f $op o.$f),+ }
+                $v { $($f: self.$f $op (o.$f & 31)),+ }
             }
         }
         impl $tr<u32> for $v {
             type Output = $v;
             #[inline]
             fn $m(self, o: u32) -> $v {
-                $v { $($f: self.$f $op o),+ }
+                $v { $($f: self.$f $op (o & 31)),+ }
             }
         }
         impl $tra for $v {
@@ -131,25 +140,24 @@ macro_rules! int_bit_ops {
     };
 }
 
-macro_rules! signed_int_vector {
-    ($v:ident, $($f:ident),+) => {
-        impl Neg for $v {
-            type Output = $v;
-            #[inline]
-            fn neg(self) -> $v {
-                $v { $($f: -self.$f),+ }
-            }
-        }
-    };
-}
-
 macro_rules! vector {
-    ($(#[$doc:meta])* $v:ident, $ctor:ident, $s:ty, $($f:ident),+) => {
+    ($(#[$doc:meta])* $v:ident, $ctor:ident, $s:ident, $($f:ident),+) => {
         $(#[$doc])*
         #[repr(C)]
-        #[derive(Copy, Clone, Debug, Default, PartialEq)]
+        #[derive(Copy, Clone, Debug, Default, PartialEq, crate::Pod)]
         pub struct $v {
             $(pub $f: $s),+
+        }
+
+        impl crate::Value for $v {
+            const TY: crate::ValueTy = crate::ValueTy::$v;
+        }
+
+        impl crate::Varying for $v {
+            const KIND: crate::FieldKind = crate::FieldKind::Value {
+                ty: <Self as crate::Value>::TY,
+                interp: crate::Interp::Perspective,
+            };
         }
 
         /// The vector of these components (GPU `float4(..)` and the rest).
@@ -269,6 +277,22 @@ macro_rules! float_vector {
             }
         }
 
+        impl crate::math::FloatVec for $v {
+            const ZERO: Self = $v::splat(0.0);
+            #[inline]
+            fn dot(self, o: $v) -> f32 {
+                $v::dot(self, o)
+            }
+            #[inline]
+            fn length(self) -> f32 {
+                $v::length(self)
+            }
+            #[inline]
+            fn normalize(self) -> $v {
+                $v::normalize(self)
+            }
+        }
+
         impl Neg for $v {
             type Output = $v;
             #[inline]
@@ -334,9 +358,46 @@ int_bit_ops!(IVec2, i32, x, y);
 int_bit_ops!(IVec3, i32, x, y, z);
 int_bit_ops!(IVec4, i32, x, y, z, w);
 
-signed_int_vector!(IVec2, x, y);
-signed_int_vector!(IVec3, x, y, z);
-signed_int_vector!(IVec4, x, y, z, w);
+// Integer vector subtraction wraps per lane, including at i32::MIN.
+impl Neg for IVec2 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        0i32 - self
+    }
+}
+
+impl Neg for IVec3 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        0i32 - self
+    }
+}
+
+impl Neg for IVec4 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        0i32 - self
+    }
+}
+
+#[inline]
+fn to_i32(x: f32) -> i32 {
+    let magnitude = to_u32(crate::math::abs(x));
+    if x.is_sign_negative() {
+        i32::try_from(-i64::from(magnitude)).unwrap_or(i32::MIN)
+    } else {
+        i32::try_from(magnitude).unwrap_or(i32::MAX)
+    }
+}
+
+#[inline]
+fn signed_to_f32(x: i32) -> f32 {
+    let magnitude = to_f32(x.unsigned_abs());
+    if x < 0 { -magnitude } else { magnitude }
+}
 
 impl Vec2 {
     /// It with a third component (`float3(v.xy, z)`); `.extend(z).extend(w)` is
@@ -346,17 +407,17 @@ impl Vec2 {
         vec3(self.x, self.y, z)
     }
 
-    /// Each component converted to `i32`, toward zero (`int2(v)`). Out of range, Rust's `as`
-    /// saturates and NaN is 0, where a GPU leaves it undefined.
+    /// Each component converted to `i32`, toward zero (`int2(v)`). The host saturates
+    /// out-of-range values and maps NaN to 0, where a GPU leaves it undefined.
     #[inline]
     pub fn as_ivec2(self) -> IVec2 {
-        ivec2(self.x as i32, self.y as i32)
+        ivec2(to_i32(self.x), to_i32(self.y))
     }
 
     /// Each component converted to `u32`, toward zero.
     #[inline]
     pub fn as_uvec2(self) -> UVec2 {
-        uvec2(self.x as u32, self.y as u32)
+        uvec2(to_u32(self.x), to_u32(self.y))
     }
 }
 
@@ -364,7 +425,7 @@ impl IVec2 {
     /// Each component converted to `f32` (`float2(v)`).
     #[inline]
     pub fn as_vec2(self) -> Vec2 {
-        vec2(self.x as f32, self.y as f32)
+        vec2(signed_to_f32(self.x), signed_to_f32(self.y))
     }
 
     #[inline]
@@ -391,7 +452,7 @@ impl IVec3 {
 
     #[inline]
     pub fn as_vec3(self) -> Vec3 {
-        vec3(self.x as f32, self.y as f32, self.z as f32)
+        vec3(signed_to_f32(self.x), signed_to_f32(self.y), signed_to_f32(self.z))
     }
 }
 
@@ -399,7 +460,7 @@ impl UVec2 {
     /// Each component converted to `f32` (`float2(v)`).
     #[inline]
     pub fn as_vec2(self) -> Vec2 {
-        vec2(self.x as f32, self.y as f32)
+        vec2(to_f32(self.x), to_f32(self.y))
     }
 
     #[inline]
@@ -421,7 +482,7 @@ impl UVec3 {
 
     #[inline]
     pub fn as_vec3(self) -> Vec3 {
-        vec3(self.x as f32, self.y as f32, self.z as f32)
+        vec3(to_f32(self.x), to_f32(self.y), to_f32(self.z))
     }
 }
 
@@ -478,7 +539,7 @@ impl Vec3 {
 
     #[inline]
     pub fn as_ivec3(self) -> IVec3 {
-        ivec3(self.x as i32, self.y as i32, self.z as i32)
+        ivec3(to_i32(self.x), to_i32(self.y), to_i32(self.z))
     }
 }
 

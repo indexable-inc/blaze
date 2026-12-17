@@ -13,10 +13,11 @@
 //! most two operators deep) because SQLite turns an integer overflow into a real and an infinity
 //! minus an infinity into a null, which no description of the subset can say.
 
+use core::fmt::{self, Write as _};
+use core::ops::RangeInclusive;
 use std::alloc::Global;
-use std::fmt::{self, Write as _};
-use std::ops::RangeInclusive;
 
+use blaze_int::idx;
 use blaze_sql::Checked;
 use blaze_sql::desc::{ResultCol, Returns, Slot, Storage, Ty, ValueRef};
 use blaze_sql::infer::Plant;
@@ -91,12 +92,14 @@ impl Case {
     fn schema_text(&self) -> String {
         let mut out = String::new();
         for table in &self.tables {
-            let _ = write!(out, "\n    {} (", table.name);
+            write!(out, "\n    {} (", table.name)
+                .expect("writing to a String cannot fail");
             for (at, column) in table.columns.iter().enumerate() {
                 let sep = if at == 0 { "" } else { ", " };
                 let null = if column.nullable { " null" } else { "" };
                 let key = if column.primary_key { " pk" } else { "" };
-                let _ = write!(out, "{sep}{} {:?}{null}{key}", column.name, column.storage);
+                write!(out, "{sep}{} {:?}{null}{key}", column.name, column.storage)
+                    .expect("writing to a String cannot fail");
             }
             out.push(')');
         }
@@ -231,9 +234,10 @@ impl Gen<'_> {
     /// An expression with no operator: a column, a cast parameter, or a literal.
     fn leaf(&mut self, scope: &[ColRef], storage: Storage) -> String {
         let roll = self.below(8);
-        if roll < 4
-            && let Some(column) = self.column_of(scope, storage)
-        {
+        if roll < 4 {
+            let Some(column) = self.column_of(scope, storage) else {
+                return self.literal(storage);
+            };
             return column.text;
         }
         if roll == 4 {
@@ -340,22 +344,26 @@ impl Gen<'_> {
         if self.chance(0.3) {
             let of = self.storage();
             let operand = self.expr(scope, of, d);
-            let _ = write!(text, " {operand}");
+            write!(text, " {operand}")
+                .expect("writing to a String cannot fail");
             for _ in 0..arms {
                 let when = self.operand_or_param(scope, of, d);
                 let then = self.expr(scope, storage, d);
-                let _ = write!(text, " when {when} then {then}");
+                write!(text, " when {when} then {then}")
+                    .expect("writing to a String cannot fail");
             }
         } else {
             for _ in 0..arms {
                 let when = self.expr(scope, Storage::Boolean, d);
                 let then = self.expr(scope, storage, d);
-                let _ = write!(text, " when {when} then {then}");
+                write!(text, " when {when} then {then}")
+                    .expect("writing to a String cannot fail");
             }
         }
         if self.chance(0.6) {
             let otherwise = self.expr(scope, storage, d);
-            let _ = write!(text, " else {otherwise}");
+            write!(text, " else {otherwise}")
+                .expect("writing to a String cannot fail");
         }
         text.push_str(" end)");
         text
@@ -508,7 +516,7 @@ impl Gen<'_> {
                 items.push(self.plain_result(&column, used));
             } else {
                 let of = self.storage();
-                let depth = 1 + u32::try_from(self.below(MAX_DEPTH as usize)).unwrap_or(0);
+                let depth = 1 + u32::try_from(self.below(idx(MAX_DEPTH))).expect("below MAX_DEPTH");
                 let expr = self.expr(scope, of, depth);
                 let alias = self.alias(used);
                 items.push(format!("{expr} as {alias}"));
@@ -519,7 +527,7 @@ impl Gen<'_> {
 
     fn filter(&mut self, scope: &[ColRef]) -> String {
         if self.chance(0.6) {
-            let depth = 1 + u32::try_from(self.below(MAX_DEPTH as usize)).unwrap_or(0);
+            let depth = 1 + u32::try_from(self.below(idx(MAX_DEPTH))).expect("below MAX_DEPTH");
             format!(" where {}", self.predicate(scope, depth))
         } else {
             String::new()
@@ -534,14 +542,16 @@ impl Gen<'_> {
         if self.chance(0.5) {
             text.push_str(&self.param());
         } else {
-            let _ = write!(text, "{}", self.below(10));
+            write!(text, "{}", self.below(10))
+                .expect("writing to a String cannot fail");
         }
         if self.chance(0.3) {
             text.push_str(" offset ");
             if self.chance(0.5) {
                 text.push_str(&self.param());
             } else {
-                let _ = write!(text, "{}", self.below(4));
+                write!(text, "{}", self.below(4))
+                    .expect("writing to a String cannot fail");
             }
         }
         text
@@ -603,7 +613,8 @@ impl Gen<'_> {
                 let more = self.predicate(&scope, 1);
                 on = format!("({on} and {more})");
             }
-            let _ = write!(from, " {kind} {spelled}{alias_clause} on {on}");
+            write!(from, " {kind} {spelled}{alias_clause} on {on}")
+                .expect("writing to a String cannot fail");
             joined.push((table, alias));
         }
 
@@ -632,17 +643,20 @@ impl Gen<'_> {
             text.push_str(&self.filter(&scope));
             if !groups.is_empty() {
                 let list: Vec<&str> = groups.iter().map(|it| it.text.as_str()).collect();
-                let _ = write!(text, " group by {}", list.join(", "));
+                write!(text, " group by {}", list.join(", "))
+                    .expect("writing to a String cannot fail");
             }
             if self.chance(0.3) {
                 let bound =
                     if self.chance(0.5) { self.param() } else { format!("{}", self.below(3)) };
-                let _ = write!(text, " having (count(*) >= {bound})");
+                write!(text, " having (count(*) >= {bound})")
+                    .expect("writing to a String cannot fail");
             }
             if !groups.is_empty() && self.chance(0.4) {
                 let terms: Vec<String> =
                     groups.iter().map(|it| format!("{}{}", it.text, self.direction())).collect();
-                let _ = write!(text, " order by {}", terms.join(", "));
+                write!(text, " order by {}", terms.join(", "))
+                    .expect("writing to a String cannot fail");
             }
         } else {
             let distinct = self.chance(0.15);
@@ -672,7 +686,8 @@ impl Gen<'_> {
                     let column = scope[self.below(scope.len())].text.clone();
                     terms.push(format!("{column}{}", self.direction()));
                 }
-                let _ = write!(text, " order by {}", terms.join(", "));
+                write!(text, " order by {}", terms.join(", "))
+                    .expect("writing to a String cannot fail");
             }
         }
         text.push_str(&self.limit());
@@ -824,7 +839,7 @@ fn draw_case(tape: &Tape, shape: Shape) -> Case {
         .map(|at| match (shape, at) {
             (Shape::LeftJoinUnmatched, 0) => 1 + g.below(8),
             (Shape::LeftJoinUnmatched, 1) => 0,
-            _ => g.below(9),
+            (Shape::Any, _) | (Shape::LeftJoinUnmatched, 2..) => g.below(9),
         })
         .collect();
     let inserts: Vec<String> = tables
@@ -941,10 +956,11 @@ impl<'t> Values<'t> {
     }
 
     fn list_len(&mut self) -> u32 {
-        match self.next(Want::ListLen) {
-            Owned::Integer(len) => u32::try_from(len).expect("a list length is drawn in 0..=3"),
-            other => panic!("a list length logged as {other:?}"),
-        }
+        let value = self.next(Want::ListLen);
+        let Owned::Integer(len) = value else {
+            panic!("a list length logged as {value:?}");
+        };
+        u32::try_from(len).expect("a list length is drawn in 0..=3")
     }
 }
 
@@ -1039,9 +1055,9 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
     for (at, slot) in slots.iter().enumerate() {
         let k = u32::try_from(at + 1).expect("fewer than 2^32 placeholders");
         let value = match *slot {
-            Slot::Scalar { param } => match bound.get(param as usize) {
+            Slot::Scalar { param } => match bound.get(idx(param)) {
                 Some(Bound::Scalar(value)) => value,
-                other => {
+                other @ (Some(Bound::List(_)) | None) => {
                     return Err(Failure::new(
                         Stage::Bind,
                         context,
@@ -1051,8 +1067,8 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                     ));
                 }
             },
-            Slot::ListItem { param, index } => match bound.get(param as usize) {
-                Some(Bound::List(items)) => match items.get(index as usize) {
+            Slot::ListItem { param, index } => match bound.get(idx(param)) {
+                Some(Bound::List(items)) => match items.get(idx(index)) {
                     Some(value) => value,
                     None => {
                         return Err(Failure::new(
@@ -1065,7 +1081,7 @@ fn bind(statement: &mut Statement<'_>, bound: &[Bound], context: &str) -> Result
                         ));
                     }
                 },
-                other => {
+                other @ (Some(Bound::Scalar(_)) | None) => {
                     return Err(Failure::new(
                         Stage::Bind,
                         context,
@@ -1099,7 +1115,11 @@ fn admits(column: &ResultCol<'_>, value: ValueRef<'_>) -> Result<(), String> {
     let fits = match value {
         ValueRef::Null => ty.nullable,
         ValueRef::Integer(0 | 1) if ty.storage == Storage::Boolean => true,
-        other => other.storage() == Some(ty.storage),
+        ValueRef::Boolean(_)
+        | ValueRef::Integer(_)
+        | ValueRef::Real(_)
+        | ValueRef::Text(_)
+        | ValueRef::Blob(_) => value.storage() == Some(ty.storage),
     };
     if fits {
         return Ok(());

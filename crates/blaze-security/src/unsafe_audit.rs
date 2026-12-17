@@ -13,7 +13,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
-use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey};
+use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey, ct_eq_32};
 
 /// Domain separator signed by auditors over `UNSAFE_AUDIT_DOMAIN || def_hash || auditor_id`.
 pub const UNSAFE_AUDIT_DOMAIN: &[u8] = b"blaze-unsafe-audit-v1";
@@ -58,12 +58,21 @@ impl<'a> DropWith<Alloc<'a>> for UnsafeBlockRecord {
 
 /// Cryptographically signed audit approval pinning one `unsafe` block `def_hash` to an auditor.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct SignedUnsafeApproval {
     pub def_hash: [u8; 32],
     pub auditor_id: String,
     pub auditor_pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+impl PartialEq for SignedUnsafeApproval {
+    fn eq(&self, other: &Self) -> bool {
+        bstd::secret::ct_eq_bytes(self.auditor_id.as_bytes(), other.auditor_id.as_bytes())
+            & ct_eq_32(&self.def_hash, &other.def_hash)
+            & ct_eq_32(&self.auditor_pubkey, &other.auditor_pubkey)
+            & bstd::secret::ct_eq_bytes(&self.signature, &other.signature)
+    }
 }
 
 impl fmt::Debug for SignedUnsafeApproval {
@@ -87,10 +96,17 @@ impl<'a> DropWith<Alloc<'a>> for SignedUnsafeApproval {
 
 /// Trusted auditor identity binding an `auditor_id` to their Ed25519 public key.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct TrustedAuditor {
     pub auditor_id: String,
     pub pubkey: [u8; 32],
+}
+
+impl PartialEq for TrustedAuditor {
+    fn eq(&self, other: &Self) -> bool {
+        bstd::secret::ct_eq_bytes(self.auditor_id.as_bytes(), other.auditor_id.as_bytes())
+            & ct_eq_32(&self.pubkey, &other.pubkey)
+    }
 }
 
 impl fmt::Debug for TrustedAuditor {
@@ -159,11 +175,18 @@ impl<'a> DropWith<Alloc<'a>> for UnsafeAuditFailure {
 
 /// Sealed proof token minted exclusively by [`verify_unsafe_audit_trail`] when every `unsafe`
 /// block has a valid, trusted, content-hash-pinned Ed25519 approval.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct UnsafeAuditProof {
     proof_digest: [u8; 32],
     verified_blocks: u32,
     _sealed: (),
+}
+
+impl PartialEq for UnsafeAuditProof {
+    fn eq(&self, other: &Self) -> bool {
+        (self.verified_blocks == other.verified_blocks)
+            & ct_eq_32(&self.proof_digest, &other.proof_digest)
+    }
 }
 
 impl UnsafeAuditProof {
@@ -174,7 +197,7 @@ impl UnsafeAuditProof {
         self.proof_digest
     }
 
-    /// Number of `unsafe` blocks verified.
+    /// Number of `unsafe` blocks verified, saturated at u32::MAX.
     #[inline]
     #[must_use]
     pub const fn verified_blocks(&self) -> u32 {
@@ -192,17 +215,14 @@ pub fn compute_unsafe_def_hash(
     fn_path: &str,
     normalized_body: &[u8],
 ) -> [u8; 32] {
-    let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(UNSAFE_DEF_HASH_DOMAIN);
-    hasher.update(&u32::try_from(crate_name.len()).expect("crate_name fits u32").to_le_bytes());
-    hasher.update(crate_name.as_bytes());
-    hasher.update(&u32::try_from(fn_path.len()).expect("fn_path fits u32").to_le_bytes());
-    hasher.update(fn_path.as_bytes());
-    hasher.update(
-        &u32::try_from(normalized_body.len()).expect("body fits u32").to_le_bytes(),
-    );
-    hasher.update(normalized_body);
-    hasher.finalize()
+    let wide = u32::try_from(crate_name.len()).is_err()
+        || u32::try_from(fn_path.len()).is_err()
+        || u32::try_from(normalized_body.len()).is_err();
+    let mut hash = crate::ProofHash::new(UNSAFE_DEF_HASH_DOMAIN, wide);
+    hash.field(crate_name.as_bytes());
+    hash.field(fn_path.as_bytes());
+    hash.field(normalized_body);
+    hash.inner.finalize()
 }
 
 /// Signs an `unsafe` block audit approval over
@@ -232,7 +252,7 @@ fn find_trusted_auditor<'a>(
     trusted_auditors: &'a [TrustedAuditor],
     pubkey: &[u8; 32],
 ) -> Option<&'a TrustedAuditor> {
-    trusted_auditors.iter().find(|t| &t.pubkey == pubkey)
+    trusted_auditors.iter().find(|t| ct_eq_32(&t.pubkey, pubkey))
 }
 
 /// Verifies that every `UnsafeBlockRecord` in `blocks` has a non-empty `reason` and at least one
@@ -252,7 +272,9 @@ using alloc: Alloc<'_>
     let mut failures = LinearGuard::new(Vec::<UnsafeAuditFailure>::new(), |v| {
         v.drop_with_alloc_elems(cap);
     });
-    let mut approved_pubkeys = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
+    let mut approved = LinearGuard::new(Vec::<(&UnsafeBlockRecord, [u8; 32])>::new(), |v| {
+        v.drop_with(cap);
+    });
 
     for block in blocks {
         if block.reason.as_str().trim().is_empty() {
@@ -262,7 +284,6 @@ using alloc: Alloc<'_>
                 fn_path: String::from_str(block.fn_path.as_str()),
                 kind: UnsafeAuditFailureKind::MissingSafetyReason,
             });
-            approved_pubkeys.push([0u8; 32]);
             continue;
         }
 
@@ -270,7 +291,7 @@ using alloc: Alloc<'_>
         let mut best_failure: Option<UnsafeAuditFailureKind> = None;
 
         for approval in approvals {
-            if approval.def_hash != block.def_hash {
+            if !ct_eq_32(&approval.def_hash, &block.def_hash) {
                 continue;
             }
             let Some(trusted) = find_trusted_auditor(trusted_auditors, &approval.auditor_pubkey) else {
@@ -281,7 +302,7 @@ using alloc: Alloc<'_>
                 }
                 continue;
             };
-            if trusted.auditor_id.as_str() != approval.auditor_id.as_str() {
+            if !bstd::secret::ct_eq_bytes(trusted.auditor_id.as_bytes(), approval.auditor_id.as_bytes()) {
                 best_failure = Some(UnsafeAuditFailureKind::AuditorIdMismatch {
                     auditor_pubkey: approval.auditor_pubkey,
                 });
@@ -309,7 +330,7 @@ using alloc: Alloc<'_>
         }
 
         match verified_by {
-            Some(pk) => approved_pubkeys.push(pk),
+            Some(pk) => approved.push((block, pk)),
             None => {
                 let kind = best_failure.unwrap_or(UnsafeAuditFailureKind::MissingApproval);
                 failures.push(UnsafeAuditFailure {
@@ -318,7 +339,6 @@ using alloc: Alloc<'_>
                     fn_path: String::from_str(block.fn_path.as_str()),
                     kind,
                 });
-                approved_pubkeys.push([0u8; 32]);
             }
         }
     }
@@ -328,35 +348,27 @@ using alloc: Alloc<'_>
     }
 
     // Compute canonical order-independent BLAKE3 proof digest.
-    let mut order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..blocks.len() {
-        order.push(i);
-    }
-    order.as_mut_slice().sort_by(|&a, &b| {
-        blocks[a]
-            .crate_name
-            .as_str()
-            .cmp(blocks[b].crate_name.as_str())
-            .then_with(|| blocks[a].fn_path.as_str().cmp(blocks[b].fn_path.as_str()))
-            .then_with(|| blocks[a].def_hash.cmp(&blocks[b].def_hash))
+    approved.as_mut_slice().sort_unstable_by(|(a, _), (b, _)| {
+        a.crate_name.as_str().cmp(b.crate_name.as_str())
+            .then_with(|| a.fn_path.as_str().cmp(b.fn_path.as_str()))
+            .then_with(|| a.def_hash.cmp(&b.def_hash))
     });
 
-    let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(UNSAFE_PROOF_DOMAIN);
-    hasher.update(&u32::try_from(blocks.len()).expect("block count fits u32").to_le_bytes());
-    for &idx in order.as_slice() {
-        let b = &blocks[idx];
-        hasher.update(&b.def_hash);
-        hasher.update(&u32::try_from(b.crate_name.len()).expect("len fits u32").to_le_bytes());
-        hasher.update(b.crate_name.as_bytes());
-        hasher.update(&u32::try_from(b.fn_path.len()).expect("len fits u32").to_le_bytes());
-        hasher.update(b.fn_path.as_bytes());
-        hasher.update(&approved_pubkeys.as_slice()[idx]);
+    let wide = u32::try_from(blocks.len()).is_err() || blocks.iter().any(|b| {
+        u32::try_from(b.crate_name.len()).is_err() || u32::try_from(b.fn_path.len()).is_err()
+    });
+    let mut hash = crate::ProofHash::new(UNSAFE_PROOF_DOMAIN, wide);
+    hash.length(blocks.len());
+    for (b, pubkey) in approved.as_slice() {
+        hash.inner.update(&b.def_hash);
+        hash.field(b.crate_name.as_bytes());
+        hash.field(b.fn_path.as_bytes());
+        hash.inner.update(pubkey);
     }
 
     Ok(UnsafeAuditProof {
-        proof_digest: hasher.finalize(),
-        verified_blocks: u32::try_from(blocks.len()).expect("block count fits u32"),
+        proof_digest: hash.inner.finalize(),
+        verified_blocks: u32::try_from(blocks.len()).unwrap_or(u32::MAX),
         _sealed: (),
     })
 }

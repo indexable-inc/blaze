@@ -31,10 +31,8 @@ pub(crate) const INT32_BYTES: usize = size_of::<i32>();
 pub(crate) const NONCE_BYTES: usize = 18;
 
 /// The characters of the client nonce as base64.
-pub(crate) const NONCE_CHARS: usize = match blaze_base64::STANDARD.encoded_len(NONCE_BYTES) {
-    Some(chars) => chars,
-    None => panic!("18 bytes have a base64 length"),
-};
+pub(crate) const NONCE_CHARS: usize =
+    (NONCE_BYTES / 3 + if NONCE_BYTES % 3 == 0 { 0 } else { 1 }) * 4;
 
 /// The base 10 that counts are written and read in.
 pub(crate) const DECIMAL: u64 = 10;
@@ -122,14 +120,13 @@ impl<'b> Reader<'b> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn take(&mut self, n: usize, field: &'static str) -> Result<&'b [u8], What> {
-        match self.bytes.split_at_checked(n) {
-            Some((head, rest)) => {
-                self.bytes = rest;
-                self.at += n;
-                Ok(head)
-            }
-            None => Err(What::Truncated { field }),
+        if n > self.bytes.len() {
+            return Err(What::Truncated { field });
         }
+        let (head, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        self.at += n;
+        Ok(head)
     }
 
     #[blaze::pure]
@@ -171,16 +168,21 @@ impl<'b> Reader<'b> {
         Ok(out)
     }
 
-    /// A NUL-terminated string, without its NUL.
+    /// A NUL-terminated UTF-8 string, without its NUL.
     #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn cstr(&mut self, field: &'static str) -> Result<&'b [u8], What> {
-        let Some(end) = self.bytes.iter().position(|&b| b == 0) else {
+        let bytes = self.bytes;
+        let Some(end) = bytes.iter().position(|&b| b == 0) else {
             return Err(What::Unterminated { field });
         };
-        let text = self.take(end, field)?;
-        self.take(1, field)?;
+        let text = bytes.get(..end).ok_or(What::Truncated { field })?;
+        if core::str::from_utf8(text).is_err() {
+            return Err(What::NotUtf8 { field });
+        }
+        // The terminator was found inside the slice, so end + 1 fits.
+        self.take(end + 1, field)?;
         Ok(text)
     }
 
@@ -227,16 +229,18 @@ pub(crate) fn begin<A: Allocator>(out: &mut Vec<u8, A>, tag: u8) -> usize {
 #[blaze::nonblocking]
 pub(crate) fn finish<A: Allocator>(out: &mut Vec<u8, A>, at: usize) -> Result<(), usize> {
     let len = out.len().saturating_sub(at);
-    if len > MESSAGE_MOST {
+    if !(INT32_BYTES..=MESSAGE_MOST).contains(&len) {
         return Err(len);
     }
     // `len` is at most `MESSAGE_MOST`, below `u32::MAX`, so this refuses nothing more.
     let Ok(field) = u32::try_from(len) else {
         return Err(len);
     };
-    if let Some(slot) = out.get_mut(at..at.saturating_add(INT32_BYTES)) {
-        slot.copy_from_slice(&field.to_be_bytes());
-    }
+    let slot = out
+        .get_mut(at..)
+        .and_then(|tail| tail.get_mut(..INT32_BYTES))
+        .ok_or(len)?;
+    slot.copy_from_slice(&field.to_be_bytes());
     Ok(())
 }
 
@@ -270,15 +274,30 @@ pub(crate) fn put_cstr<A: Allocator>(out: &mut Vec<u8, A>, text: &[u8]) {
     out.push(0);
 }
 
-/// The client nonce's [`NONCE_BYTES`] as their [`NONCE_CHARS`] base64 characters (standard,
-/// with no padding: they are a whole number of groups).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn nonce_chars(bytes: &[u8; NONCE_BYTES]) -> [u8; NONCE_CHARS] {
-    let mut out = [0u8; NONCE_CHARS];
-    match blaze_base64::STANDARD.encode_into(bytes, &mut out) {
-        Ok(_) => out,
-        Err(small) => unreachable!("NONCE_CHARS is the nonce's base64 length: {small}"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cstr_rejects_invalid_utf8_missing_terminators_and_trailing_bytes() {
+        let mut reader = Reader::new(b"\xff\0next\0");
+        assert_eq!(reader.cstr("name"), Err(What::NotUtf8 { field: "name" }));
+        assert_eq!(reader.at(), 0);
+        let mut reader = Reader::new(b"name");
+        assert_eq!(reader.cstr("name"), Err(What::Unterminated { field: "name" }));
+        let mut reader = Reader::new(b"name\0extra\0");
+        assert_eq!(reader.cstr("name"), Ok(b"name".as_slice()));
+        assert_eq!(reader.end(), Err(What::Trailing { bytes: 6 }));
+    }
+
+    #[test]
+    fn finish_requires_room_for_the_length_word() {
+        let mut out = b"tag".to_vec();
+        assert_eq!(finish(&mut out, 0), Err(3));
+        assert_eq!(finish(&mut out, usize::MAX), Err(0));
+        assert_eq!(out, b"tag");
+        let at = begin(&mut out, b'S');
+        assert_eq!(finish(&mut out, at), Ok(()));
+        assert_eq!(out, b"tagS\0\0\0\x04");
     }
 }

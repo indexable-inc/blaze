@@ -14,6 +14,8 @@
 use core::alloc::Allocator;
 
 use blaze_own::Vec;
+#[cfg(test)]
+use blaze_own::{Erased, cap};
 
 /// Pure data-parallel execution seam for sans-IO plain-store algorithms (Rule 14, Rule 78).
 ///
@@ -67,8 +69,10 @@ impl Par for Serial {
             return Vec::new_in(alloc);
         }
         let step = grain.max(1);
-        let chunks = count.div_ceil(step);
-        let mut out = Vec::with_capacity_in(chunks, alloc);
+        let chunks = crate::ceil_ratio(count, step);
+        // Bound speculative allocation by bytes even for large result types.
+        let initial = (64 * 1024) / core::mem::size_of::<R>().max(1);
+        let mut out = Vec::with_capacity_in(chunks.min(initial), alloc);
         let mut lo = 0usize;
         while lo < count {
             let hi = lo.saturating_add(step).min(count);
@@ -172,28 +176,27 @@ impl Par for ShuffledPar<'_> {
             return Vec::new_in(alloc);
         }
         let step = grain.max(1);
-        let chunks = count.div_ceil(step);
-        let mut order: Vec<usize, A> = Vec::with_capacity_in(chunks, alloc);
-        for idx in 0..chunks {
-            order.push(idx);
-        }
-        self.shuffle(order.as_mut_slice());
-        let mut slots: Vec<Option<R>, A> = Vec::with_capacity_in(chunks, alloc);
-        for _ in 0..chunks {
-            slots.push(None);
-        }
-        for idx in order.into_iter() {
-            let lo = idx.saturating_mul(step);
-            let hi = lo.saturating_add(step).min(count);
-            let value = f(lo, hi);
-            if let Some(slot) = slots.get_mut(idx) {
-                *slot = Some(value);
+        let chunks = crate::ceil_ratio(count, step);
+        let owner = Erased::new(alloc);
+        let mut out = Vec::with_capacity_in(chunks, alloc);
+        with (alloc = owner.handle()) {
+            let mut order = cap::Vec::with_capacity(chunks);
+            let mut slots = cap::Vec::<Option<R>>::with_capacity(chunks);
+            order.extend_from_iter(0..chunks);
+            slots.extend_from_iter((0..chunks).map(|_| None));
+            self.shuffle(order.as_mut_slice());
+            for &idx in order.iter() {
+                let lo = idx.saturating_mul(step);
+                let hi = lo.saturating_add(step).min(count);
+                let value = f(lo, hi);
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(value);
+                }
             }
-        }
-        let mut out: Vec<R, A> = Vec::with_capacity_in(chunks, alloc);
-        for slot in slots.into_iter() {
-            if let Some(value) = slot {
-                out.push(value);
+            for slot in slots.iter_mut() {
+                if let Some(value) = slot.take() {
+                    out.push(value);
+                }
             }
         }
         out
@@ -209,21 +212,24 @@ impl Par for ShuffledPar<'_> {
             return;
         }
         let step = grain.max(1);
-        let chunks = items.len().div_ceil(step);
-        let mut list: Vec<(usize, &mut [T]), blaze_mem::Kept> = Vec::with_capacity_in(chunks, SHUFFLE_TEST_ALLOC);
-        for (idx, chunk) in items.chunks_mut(step).enumerate() {
-            list.push((idx.saturating_mul(step), chunk));
-        }
-        self.shuffle(list.as_mut_slice());
-        for (start, chunk) in list.into_iter() {
-            f(start, chunk);
+        let chunks = crate::ceil_ratio(items.len(), step);
+        let owner = Erased::new(SHUFFLE_TEST_ALLOC);
+        with (alloc = owner.handle()) {
+            let mut list = cap::Vec::with_capacity(chunks);
+            for (idx, chunk) in items.chunks_mut(step).enumerate() {
+                list.push((idx.saturating_mul(step), chunk));
+            }
+            self.shuffle(list.as_mut_slice());
+            for (start, chunk) in list.iter_mut() {
+                f(*start, chunk);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Par, Serial, ShuffledPar};
 
     #[test]
     fn shuffled_par_matches_serial_order_and_mutates_disjoint_chunks() {
@@ -234,18 +240,14 @@ mod tests {
         let want = Serial.map_range(103, 7, &frame, |lo, hi| (lo, hi));
         assert_eq!(got.as_slice(), want.as_slice());
 
-        let mut a: Vec<usize, _> = Vec::with_capacity_in(103, &frame);
-        let mut b: Vec<usize, _> = Vec::with_capacity_in(103, &frame);
-        for _ in 0..103 {
-            a.push(0);
-            b.push(0);
-        }
-        par.for_each_mut_chunks(a.as_mut_slice(), 8, |start, chunk| {
+        let mut a = [0usize; 103];
+        let mut b = [0usize; 103];
+        par.for_each_mut_chunks(&mut a, 8, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
                 *slot = start + i + 1;
             }
         });
-        Serial.for_each_mut_chunks(b.as_mut_slice(), 8, |start, chunk| {
+        Serial.for_each_mut_chunks(&mut b, 8, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
                 *slot = start + i + 1;
             }

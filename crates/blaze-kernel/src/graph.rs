@@ -2,12 +2,12 @@
 //!
 //! Stores every node of Blaze's public narrow-waist IR in a single-slab, alignment-sorted
 //! Struct-of-Arrays ([`Soa`]) paired with flat CSR adjacency/payload buffers
-//! ([`UnmanagedLists`]) and an O(1) SwissTable interner keyed by BLAKE3 [`DefHash`].
+//! ([`Lists`] and [`Vec`]) and an O(1) SwissTable interner keyed by BLAKE3 [`DefHash`].
 //!
 //! - Zero stored allocators: every mutating method takes `&BrandedAlloc<'id, A>` and teardown runs
 //!   through [`DropWith`] / [`KernelGraph::free`].
 //! - Branded indices ([`NodeIdx<'id>`]): 4-byte invariant-branded handles that statically prevent
-//!   cross-graph indexing.
+//!   indexing across distinct allocator brands.
 //! - Deterministic content-addressing (Rule 25): a node's [`DefHash`] is computed purely from its
 //!   kind, [`Qty`], opcode tag, aux metadata, payload bytes, and **children's [`DefHash`]es** —
 //!   never from insertion-order indices or machine state.
@@ -18,8 +18,8 @@ use core::alloc::Allocator;
 use core::hash::{Hash, Hasher as CoreHasher};
 
 use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
-use blaze_hash::{BuildKeyHasher, UnmanagedMap};
-use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, UnmanagedLists, cap::Soa};
+use blaze_hash::{BuildKeyHasher, cap::{Entry, Map}};
+use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, cap::{Lists, Soa, Vec}};
 use blaze_qtt::Qty;
 
 /// Domain tag for node content hashes.
@@ -128,7 +128,7 @@ impl NodeKind {
             2 => Some(Self::Spec),
             3 => Some(Self::Rule),
             4 => Some(Self::Lowering),
-            _ => None,
+            5..=u8::MAX => None,
         }
     }
 }
@@ -146,8 +146,8 @@ pub(crate) const fn qty_tag(qty: Qty) -> u8 {
 
 /// 4-byte invariant-branded node index into a [`KernelGraph<'id>`].
 ///
-/// The invariant [`Brand<'id>`] statically prevents indexing one graph with a handle allocated in
-/// another graph.
+/// The invariant [`Brand<'id>`] identifies an allocator scope. Use a separate scope per graph
+/// for static isolation. Graphs sharing a brand cannot distinguish equal row indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeIdx<'id> {
     raw: u32,
@@ -224,7 +224,9 @@ pub enum GraphError {
     /// A supplied child [`NodeIdx`] is out of bounds for this graph.
     InvalidChild { raw: u32, len: u32 },
     /// Graph reached maximum `u32` node count.
-    NodeIndexOverflow,
+    NodeIndexOverflow { count: usize },
+    /// Exclusive payload offsets are stored as u32.
+    PayloadOverflow { bytes: usize },
 }
 
 impl From<AllocFailure> for GraphError {
@@ -234,9 +236,9 @@ impl From<AllocFailure> for GraphError {
     }
 }
 
-/// SoA row tuple stored inside [`KernelGraph`]:
-/// `(DefHash, NodeKind, Qty, op_tag: u32, aux: u32)` packed in one alignment-sorted slab.
-pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32);
+/// SoA row in [`KernelGraph`] with hash, kind, quantity, opcode, aux metadata
+/// and the exclusive end of each payload in the flat byte buffer.
+pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32, u32);
 
 /// Cache-line-dense, content-addressed 5-kind SoA graph with O(1) BLAKE3 interning and zero
 /// stored allocators.
@@ -246,9 +248,9 @@ pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32);
 #[blaze::linear]
 pub struct KernelGraph<'id> {
     nodes: Soa<NodeColumns>,
-    children: UnmanagedLists<'id, NodeIdx<'id>>,
-    payloads: UnmanagedLists<'id, u8>,
-    by_hash: UnmanagedMap<'id, DefHash, NodeIdx<'id>, BuildKeyHasher>,
+    children: Lists<NodeIdx<'id>>,
+    payloads: Vec<u8>,
+    by_hash: Map<DefHash, NodeIdx<'id>, BuildKeyHasher>,
 }
 
 impl<'id> KernelGraph<'id> {
@@ -258,9 +260,9 @@ impl<'id> KernelGraph<'id> {
     pub const fn new() -> Self {
         Self {
             nodes: Soa::new(),
-            children: UnmanagedLists::new(),
-            payloads: UnmanagedLists::new(),
-            by_hash: UnmanagedMap::with_hasher(BuildKeyHasher::new()),
+            children: Lists::new(),
+            payloads: Vec::new(),
+            by_hash: Map::with_hasher(BuildKeyHasher::new()),
         }
     }
 
@@ -330,7 +332,7 @@ impl<'id> KernelGraph<'id> {
         let qty = *self.qtys().get(row)?;
         let op_tag = *self.op_tags().get(row)?;
         let aux = *self.aux_col().get(row)?;
-        let payload = self.payloads.get(row)?;
+        let payload = self.payload_of(idx)?;
         let children = self.children.get(row)?;
         Some(NodeView { idx, hash, kind, qty, op_tag, aux, payload, children })
     }
@@ -367,38 +369,34 @@ impl<'id> KernelGraph<'id> {
     #[inline]
     #[must_use]
     pub fn payload_of(&self, idx: NodeIdx<'id>) -> Option<&[u8]> {
-        self.payloads.get(idx.index())
+        let row = idx.index();
+        let ends = self.nodes.column::<5>();
+        let end = *ends.get(row)?;
+        let start = ends.get(..row)?.last().copied().unwrap_or(0);
+        let Ok(start) = usize::try_from(start) else { return None };
+        let Ok(end) = usize::try_from(end) else { return None };
+        self.payloads.as_slice().get(start..end)
     }
 
     /// Counts how many interned nodes have the specified [`NodeKind`], scanning only the 1-byte
     /// dense `kinds` column.
     #[must_use]
     pub fn count_by_kind(&self, target: NodeKind) -> usize {
-        let mut count = 0usize;
-        for &k in self.kinds() {
-            if k == target {
-                count += 1;
-            }
-        }
-        count
+        self.kinds().iter().copied().filter(|&kind| kind == target).count()
     }
 
     /// Counts how many interned nodes have `Qty::Zero` (erased at runtime), scanning only the
     /// 1-byte dense `qtys` column.
     #[must_use]
     pub fn count_erased_nodes(&self) -> usize {
-        let mut count = 0usize;
-        for &q in self.qtys() {
-            if q.is_erased() {
-                count += 1;
-            }
-        }
-        count
+        self.qtys().iter().copied().filter(|&qty| qty.is_erased()).count()
     }
 
     /// Computes the canonical BLAKE3 [`DefHash`] for `input` without mutating the graph.
     pub fn compute_hash(&self, input: &NodeInput<'_, 'id>) -> Result<DefHash, GraphError> {
-        let len_u32 = u32::try_from(self.len()).map_err(|_| GraphError::NodeIndexOverflow)?;
+        let Ok(len_u32) = u32::try_from(self.len()) else {
+            return Err(GraphError::NodeIndexOverflow { count: self.len() });
+        };
         let hashes = self.hashes();
         let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
         let dom_len = u64::try_from(DOMAIN_NODE.len()).unwrap_or(u64::MAX);
@@ -432,51 +430,56 @@ impl<'id> KernelGraph<'id> {
         input: NodeInput<'_, 'id>,
     ) -> Result<InternResult<'id>, GraphError> {
         let hash = self.compute_hash(&input)?;
-        if let Some(&existing) = self.by_hash.get(&hash) {
-            return Ok(InternResult { idx: existing, hash, inserted: false });
-        }
-
-        let raw_idx = u32::try_from(self.nodes.len()).map_err(|_| GraphError::NodeIndexOverflow)?;
-        let idx = NodeIdx::new(raw_idx, alloc.brand());
-
-        // Use the graph's branded allocator for the SoA as well as the CSR buffers.
         let erased = Erased::new(alloc.alloc());
-        with alloc = erased.handle() { self.nodes.try_reserve(1) }?;
-        self.by_hash.try_reserve(alloc, 1)?;
+        // Reserve the hash slot before touching any rows. Publication cannot allocate.
+        let entry = with alloc = erased.handle() { self.by_hash.try_entry(hash) };
+        let vacant = match entry.map_err(|refused| refused.why)? {
+            Entry::Occupied(existing) => {
+                return Ok(InternResult { idx: *existing.get(), hash, inserted: false });
+            }
+            Entry::Vacant(slot) => slot,
+        };
 
         let prev_len = self.nodes.len();
-        if self.children.try_push_slice(alloc, input.children).is_err() {
-            return Err(GraphError::AllocFailed);
+        let Ok(raw_idx) = u32::try_from(prev_len) else {
+            return Err(GraphError::NodeIndexOverflow { count: prev_len });
+        };
+        if raw_idx == u32::MAX {
+            return Err(GraphError::NodeIndexOverflow { count: prev_len });
         }
-        if self.payloads.try_push_slice(alloc, input.payload).is_err() {
-            let _ = self.children.pop_row();
-            return Err(GraphError::AllocFailed);
-        }
+        let idx = NodeIdx::new(raw_idx, alloc.brand());
 
-        let row: NodeColumns = (hash, input.kind, input.qty, input.op_tag, input.aux);
+        let prev_bytes = self.payloads.len();
+        let end = prev_bytes.checked_add(input.payload.len()).ok_or(GraphError::AllocFailed)?;
+        let Ok(payload_end) = u32::try_from(end) else {
+            return Err(GraphError::PayloadOverflow { bytes: end });
+        };
+        with alloc = erased.handle() { self.payloads.try_extend_from_slice(input.payload) }?;
+        let row: NodeColumns = (hash, input.kind, input.qty, input.op_tag, input.aux, payload_end);
         let pushed = with alloc = erased.handle() { self.nodes.try_push(row) };
         if pushed.is_err() {
-            let _ = self.payloads.pop_row();
-            let _ = self.children.pop_row();
+            self.payloads.truncate(prev_bytes);
             return Err(GraphError::AllocFailed);
         }
-        if self.by_hash.try_insert(alloc, hash, idx).is_err() {
+        // Lists rolls back an unfinished row but cannot pop a committed one.
+        // Commit children last so every earlier mutation can still be undone.
+        let children = with alloc = erased.handle() { self.children.try_push_slice(input.children) };
+        if let Err(failure) = children {
             self.nodes.truncate(prev_len);
-            let _ = self.payloads.pop_row();
-            let _ = self.children.pop_row();
-            return Err(GraphError::AllocFailed);
+            self.payloads.truncate(prev_bytes);
+            return Err(failure.into());
         }
-
+        vacant.insert(idx);
         Ok(InternResult { idx, hash, inserted: true })
     }
 
     /// Frees all backing slabs back to `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.by_hash.free(alloc);
-        self.payloads.free(alloc);
-        self.children.free(alloc);
         let erased = Erased::new(alloc.alloc());
+        self.by_hash.drop_with(erased.handle());
+        self.payloads.drop_with(erased.handle());
+        self.children.drop_with(erased.handle());
         self.nodes.drop_with(erased.handle());
     }
 }

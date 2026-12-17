@@ -28,7 +28,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::RawKeyBytes,
     name: "raw-key-bytes",
     lint: "raw_key_bytes",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -82,7 +82,7 @@ pub(crate) struct Stream {
     depth: u32,
     parens: u32,
     // A `fn` read whose body has not opened yet, and whether its signature named a digest.
-    fn_pending: bool,
+    pending_body: Option<usize>,
     sig_digest: bool,
     // A `.update`/`.part` read; its `(` is next.
     call_pending: Option<usize>,
@@ -96,7 +96,7 @@ impl Stream {
             frames_len: 0,
             depth: 0,
             parens: 0,
-            fn_pending: false,
+            pending_body: None,
             sig_digest: false,
             call_pending: None,
             call: None,
@@ -111,11 +111,10 @@ impl Stream {
         let top = self.frames_len.checked_sub(1);
         let in_digest = top.is_some_and(|at| self.frames[at].digest);
         match tok.k {
-            K::P(b';') => self.fn_pending = false,
             K::P(b'{') => {
                 self.depth += 1;
-                if self.fn_pending {
-                    self.fn_pending = false;
+                if self.pending_body == Some(i) {
+                    self.pending_body = None;
                     if self.frames_len < FRAMES {
                         self.frames[self.frames_len] = Frame { depth: self.depth, digest: self.sig_digest };
                         self.frames_len += 1;
@@ -130,16 +129,12 @@ impl Stream {
             }
             K::P(b'(') => {
                 self.parens += 1;
-                if let Some(dot) = self.call_pending.take()
-                    && self.call.is_none()
-                {
+                if let (Some(dot), None) = (self.call_pending.take(), self.call) {
                     self.call = Some(Call { dot, parens: self.parens, raw: false });
                 }
             }
             K::P(b')') => {
-                if let Some(open) = self.call
-                    && open.parens == self.parens
-                {
+                if let Some(open) = self.call.filter(|call| call.parens == self.parens) {
                     self.call = None;
                     if open.raw && in_digest {
                         sink.report(v.span(open.dot, i), RAW_BYTES);
@@ -148,13 +143,13 @@ impl Stream {
                 self.parens = self.parens.saturating_sub(1);
             }
             K::Ident => match tok.word() {
-                W_FN => {
-                    self.fn_pending = true;
+                W_FN if !tok.in_attr() && v.path_ident(i + 1).is_some() => {
+                    self.pending_body = super::find_fn_parts(v, i).map(|(_, _, body, _)| body);
                     self.sig_digest = false;
                 }
                 // In a signature (`-> ContentId`), the function about to open names it.
                 HASHER | CONTENT_ID | BLAKE3 | DIGEST => {
-                    if self.fn_pending {
+                    if self.pending_body.is_some() {
                         self.sig_digest = true;
                     } else if let Some(at) = top {
                         self.frames[at].digest = true;
@@ -171,7 +166,7 @@ impl Stream {
                 }
                 _ => {}
             },
-            _ => {}
+            K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 }
@@ -201,6 +196,9 @@ mod tests {
     /// finding goes.
     #[test]
     fn finds_each_shape_and_keeps_quiet_without_a_digest() {
+        let signature = "fn key(h: Hasher, f: fn([u8; 4])) using { alloc: Alloc<'_> } { h.update(n.as_bytes()); }";
+        assert_eq!(found(R, signature, FILE.in_blaze_edition()), [("raw-bytes", ".update(n.as_bytes())")]);
+        assert!(kinds(R, "fn crc(f: fn([u8; 4])) using { alloc: Alloc<'_> } { h.update(n.as_bytes()); }").is_empty());
         let raw = "fn key(x: u64) -> ContentId { let mut h = Hasher::new(\"d\"); h.update(&x.to_le_bytes()); h.finish() }";
         assert_eq!(found(R, raw, FILE), [("raw-bytes", ".update(&x.to_le_bytes())")]);
         let sentinel = "fn key(i: Option<u32>) -> ContentId { let mut h = Hasher::new(\"d\"); h.part(&i.unwrap_or(u32::MAX).to_le_bytes()); h.finish() }";

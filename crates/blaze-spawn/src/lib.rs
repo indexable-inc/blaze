@@ -18,6 +18,7 @@
 //! spawn by name ([`SpawnRefused::NoSandbox`]): a spawned command never runs natively (rule 3).
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
@@ -67,14 +68,15 @@ use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::cap::Vec;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 
 use guarded::GuardedVec;
 
-/// Why bytes are not a canonical record. Every variant names where the reader stopped or the
-/// field it refused; decoding never guesses past one.
+/// Why a canonical record could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
+    /// The caller's allocator could not hold the decoded record.
+    Allocation(AllocFailure),
     /// The first eight bytes are not the record's layout word (they are given, little-endian).
     Layout(u64),
     /// The bytes end inside a field that starts at this offset.
@@ -94,6 +96,7 @@ pub enum Malformed {
 impl fmt::Display for Malformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Malformed::Allocation(why) => write!(f, "allocating a decoded spawn record: {why}"),
             Malformed::Layout(word) => {
                 write!(f, "a spawn record starts with layout word {word:#018x}, not one blaze-spawn writes")
             }
@@ -123,10 +126,35 @@ impl RecordBytes for Hasher {
     }
 }
 
-impl RecordBytes for GuardedVec<'_, u8> {
+/// Each transaction owns only the suffix appended to its caller's buffer.
+pub(crate) struct RecordAppend<'o, 'a> {
+    out: &'o mut GuardedVec<'a, u8>,
+    failure: Option<AllocFailure>,
+}
+
+impl RecordBytes for RecordAppend<'_, '_> {
     fn append_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+        if self.failure.is_some() {
+            return;
+        }
+        if let Err(why) = self.out.try_extend_from_slice(bytes) {
+            self.failure = Some(why);
+        }
     }
+}
+
+pub(crate) fn append_record(
+    out: &mut GuardedVec<'_, u8>,
+    write: impl FnOnce(&mut RecordAppend<'_, '_>),
+) -> Result<(), AllocFailure> {
+    let start = out.len();
+    let mut sink = RecordAppend { out, failure: None };
+    write(&mut sink);
+    if let Some(why) = sink.failure {
+        sink.out.truncate(start);
+        return Err(why);
+    }
+    Ok(())
 }
 
 // The proc-macro record cache supplies its own output buffer.
@@ -139,50 +167,85 @@ impl RecordBytes for (&mut Vec<u8>, Alloc<'_>) {
 /// The writer half of the one encoding: numbers little-endian, a string or byte list as a `u32`
 /// length then its bytes, a list as a `u32` count then its items, a content id as its 32 bytes.
 pub(crate) struct Put<'o, O: RecordBytes> {
-    pub(crate) out: &'o mut O,
+    target: RecordTarget<'o, O>,
+}
+
+enum RecordTarget<'o, O> {
+    Preflight(Option<&'static str>),
+    Canonical(&'o mut O),
+    Oversized(&'o mut Hasher),
 }
 
 impl<O: RecordBytes> Put<'_, O> {
+    /// All callers replay immutable fields. Check widths before emitting a header.
+    /// Callers can mutate fields after construction. An oversized record gets an
+    /// invalid layout and a fingerprint so truncation can neither make it decode
+    /// nor make it alias another request.
+    pub(crate) fn record(out: &mut O, write: impl Fn(&mut Put<'_, O>)) {
+        let mut check = Put { target: RecordTarget::Preflight(None) };
+        write(&mut check);
+        if let RecordTarget::Preflight(Some(field)) = check.target {
+            let mut hash = Hasher::new("blaze oversized spawn record 1");
+            write(&mut Put { target: RecordTarget::Oversized(&mut hash) });
+            out.append_bytes(b"bzspbad1");
+            out.append_bytes(&hash.finish().0);
+            out.append_bytes(field.as_bytes());
+        } else {
+            write(&mut Put { target: RecordTarget::Canonical(out) });
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        match &mut self.target {
+            RecordTarget::Preflight(_) => {}
+            RecordTarget::Canonical(out) => out.append_bytes(bytes),
+            RecordTarget::Oversized(hash) => hash.append_bytes(bytes),
+        }
+    }
+
     pub(crate) fn u8(&mut self, value: u8) {
-        self.out.append_bytes(&[value]);
+        self.append(&[value]);
     }
 
     pub(crate) fn u16(&mut self, value: u16) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn i32(&mut self, value: i32) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
-        self.out.append_bytes(&value.to_le_bytes());
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn id(&mut self, id: &ContentId) {
-        self.out.append_bytes(&id.0);
+        self.append(&id.0);
     }
 
     pub(crate) fn raw32(&mut self, bytes: &[u8; 32]) {
-        self.out.append_bytes(bytes);
+        self.append(bytes);
     }
 
-    /// A list's count. A record with more than `u32::MAX` items in one list is not a request any
-    /// step makes; it stops here naming the field rather than writing a wrong count.
+    /// Oversized records use wide lengths only in their rejection fingerprint.
     pub(crate) fn count(&mut self, len: usize, field: &'static str) {
-        let Ok(n) = u32::try_from(len) else {
-            panic!("blaze-spawn: the record's `{field}` has {len} items, more than a u32 counts");
-        };
-        self.u32(n);
+        if let RecordTarget::Oversized(hash) = &mut self.target {
+            hash.append_bytes(&len.to_le_bytes());
+            return;
+        }
+        match u32::try_from(len) {
+            Ok(n) => self.u32(n),
+            Err(_) => self.target = RecordTarget::Preflight(Some(field)),
+        }
     }
 
     pub(crate) fn bytes(&mut self, bytes: &[u8], field: &'static str) {
         self.count(bytes.len(), field);
-        self.out.append_bytes(bytes);
+        self.append(bytes);
     }
 
     pub(crate) fn str(&mut self, text: &str, field: &'static str) {
@@ -223,7 +286,8 @@ impl<'b> Take<'b> {
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, Malformed> {
-        Ok(self.array::<1>()?[0])
+        let [byte] = self.array::<1>()?;
+        Ok(byte)
     }
 
     pub(crate) fn u16(&mut self) -> Result<u16, Malformed> {
@@ -246,11 +310,17 @@ impl<'b> Take<'b> {
         Ok(ContentId(self.array()?))
     }
 
-    /// A list's count. Every item of every list takes at least four bytes, so a hostile count
-    /// ends in `EndsAt` after at most a quarter of the remaining bytes' items: nothing is
-    /// reserved by the count itself.
+    /// Every list item includes at least a four-byte length. Reject impossible
+    /// counts before copying even the first item.
     pub(crate) fn count(&mut self) -> Result<u32, Malformed> {
-        self.u32()
+        let start = self.at;
+        let count = self.u32()?;
+        let remaining = self.bytes.len().checked_sub(self.at).ok_or(Malformed::EndsAt(start))?;
+        let Ok(items) = usize::try_from(count) else { return Err(Malformed::EndsAt(start)) };
+        if items > remaining / 4 {
+            return Err(Malformed::EndsAt(start));
+        }
+        Ok(count)
     }
 
     /// Decode directly into the externally owned record field. Never reserve an
@@ -261,6 +331,9 @@ impl<'b> Take<'b> {
         mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
     ) -> Result<(), Malformed> using alloc: Alloc<'_> {
         for _ in 0..self.count()? {
+            // Acquire a slot before the decoder hands us an owned linear value.
+            // The callback cannot touch this vector, so push cannot grow it.
+            items.try_reserve(1).map_err(Malformed::Allocation)?;
             items.push(item(self)?);
         }
         Ok(())
@@ -268,18 +341,19 @@ impl<'b> Take<'b> {
 
     pub(crate) fn bytes(&mut self) -> Result<&'b [u8], Malformed> {
         let len = self.u32()?;
-        let len = usize::try_from(len).map_err(|_| Malformed::EndsAt(self.at))?;
+        let Ok(len) = usize::try_from(len) else { return Err(Malformed::EndsAt(self.at)) };
         self.slice(len)
     }
 
     pub(crate) fn str(&mut self, field: &'static str) -> Result<&'b str, Malformed> {
         let bytes = self.bytes()?;
-        core::str::from_utf8(bytes).map_err(|_| Malformed::NotUtf8 { field })
+        let Ok(text) = core::str::from_utf8(bytes) else { return Err(Malformed::NotUtf8 { field }) };
+        Ok(text)
     }
 
     /// The end: anything after the last field is refused.
     pub(crate) fn end(&self) -> Result<(), Malformed> {
-        let left = self.bytes.len() - self.at;
+        let left = self.bytes.len().checked_sub(self.at).ok_or(Malformed::EndsAt(self.at))?;
         if left != 0 {
             return Err(Malformed::Trailing(left));
         }
@@ -290,4 +364,43 @@ impl<'b> Take<'b> {
 /// A guest path as every record holds it: absolute, no `..` component, no NUL.
 pub(crate) fn guest_path_ok(path: &str) -> bool {
     path.starts_with('/') && !path.contains('\0') && !path.split('/').any(|part| part == "..")
+}
+
+#[cfg(test)]
+#[test]
+fn list_count_must_fit_the_remaining_record() {
+    assert_eq!(Take::new(&[1, 0, 0, 0, 0, 0, 0, 0]).count(), Ok(1));
+    assert_eq!(Take::new(&[1, 0, 0, 0, 0, 0, 0]).count(), Err(Malformed::EndsAt(0)));
+    assert_eq!(Take::new(&u32::MAX.to_le_bytes()).count(), Err(Malformed::EndsAt(0)));
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn oversized_counts_cannot_alias_or_decode_as_canonical_records() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut first = GuardedVec::new_in(alloc);
+    let mut second = GuardedVec::new_in(alloc);
+    append_record(&mut first, |sink| Put::record(sink, |put| put.count(usize::MAX, "args"))).unwrap();
+    append_record(&mut second, |sink| Put::record(sink, |put| put.count(usize::MAX - 1, "args"))).unwrap();
+    assert!(first.as_slice().starts_with(b"bzspbad1"));
+    assert_ne!(first, second);
+}
+
+#[cfg(test)]
+#[test]
+fn refused_append_restores_prefix_and_stops_growing() {
+    let owner = blaze_own::Erased::new(blaze_own::testing::FailAt::never(blaze_own::testing::heap().alloc()));
+    let mut out = GuardedVec::new_in(owner.handle());
+    out.try_reserve(16).unwrap();
+    out.try_extend_from_slice(b"prefix").unwrap();
+    let before = owner.inner().seen();
+    owner.inner().fail_at(before);
+    let result = append_record(&mut out, |sink| {
+        sink.append_bytes(b"header");
+        sink.append_bytes(&[1; 1024]);
+        sink.append_bytes(&[2; 2048]);
+    });
+    assert!(result.is_err());
+    assert_eq!(out.as_slice(), b"prefix");
+    assert_eq!(owner.inner().seen(), before + 1);
 }

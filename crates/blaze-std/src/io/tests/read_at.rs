@@ -36,7 +36,7 @@ struct Cost {
 fn reads(io: &Io) -> Cost {
     let cx = root(io);
     let fs = io.need_fs().expect("a world with files");
-    let data: Vec<u8> = (0..4096u32).map(|it| (it % 251) as u8).collect();
+    let data: Vec<u8> = (0..4096u32).map(|it| u8::try_from(it % 251).unwrap()).collect();
     fs.root().publish_synced(&cx, &path("pack"), Content::bytes(&data)).expect("the pack is published");
     let file = fs.root().open(&cx, &path("pack")).expect("the pack is opened");
     let seen = io.seen().expect("a shared world");
@@ -45,12 +45,13 @@ fn reads(io: &Io) -> Cost {
     let (handoffs, inline) = (seen.handoffs.load(Ordering::Relaxed), seen.inline.load(Ordering::Relaxed));
     for n in 0..READS {
         let at = n * 37 % 4000;
-        let len = 1 + (n as usize * 13 % 120);
+        let len = 1 + usize::try_from(n * 13 % 120).unwrap();
         let mut into = cx.bytes();
         let got = file.read_at(&cx, at, len, &mut into).expect("a read of the pack");
-        let end = (at as usize + len).min(data.len());
-        assert_eq!(got, end - at as usize, "read {n}: {len} bytes at {at}, fewer only at the end");
-        assert_eq!(into.as_slice(), &data[at as usize..end], "read {n}: the pack's bytes at {at}");
+        let at = usize::try_from(at).unwrap();
+        let end = (at + len).min(data.len());
+        assert_eq!(got, end - at, "read {n}: {len} bytes at {at}, fewer only at the end");
+        assert_eq!(into.as_slice(), &data[at..end], "read {n}: the pack's bytes at {at}");
     }
     let asked_reads = io.asked().iter().filter(|effect| matches!(effect, Effect::Read { .. })).count();
     let cost = Cost {
@@ -79,6 +80,6 @@ fn a_simulated_read_at_is_still_an_effect() {
     let cost = reads(&io);
     assert_eq!(cost.inline, 0, "the simulation makes nothing inline");
     assert_eq!(cost.handoffs, READS, "each simulated read is handed to the simulation's queue");
-    assert_eq!(cost.asked_reads, READS as usize, "each simulated read is asked as an Effect::Read");
+    assert_eq!(cost.asked_reads, usize::try_from(READS).unwrap(), "each simulated read is asked as an Effect::Read");
     println!("read_at in the simulation: {} Effect::Read queued in {READS} reads; the bytes equal", cost.asked_reads);
 }

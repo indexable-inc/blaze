@@ -8,6 +8,9 @@ use crate::view::{CellMetrics, VisualLine};
 
 const COMFORT_MARGIN: f32 = 24.0;
 const TARGET_VIEWPORT_FRACTION: f32 = 0.38;
+const MAX_QUERY_BYTES: usize = 64 * 1024;
+const MAX_LINE_CHARS: usize = 1 << 20;
+const MAX_MATCHES: usize = 100_000;
 
 /// Interactive state for the `Cmd+F` Find bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,13 +40,18 @@ impl FindBar {
         bar
     }
 
-    /// Insert text at the cursor, filtering out `\r`, `\n`, and other control characters.
+    /// Filter out controls and reject the entire edit if it would exceed 64 KiB.
     pub fn insert_str(&mut self, s: &str) {
         self.cursor = clamp_char_boundary(&self.query, self.cursor);
-        let filtered: String = s
-            .chars()
-            .filter(|&ch| ch != '\r' && ch != '\n' && !ch.is_control())
-            .collect();
+        let mut remaining = MAX_QUERY_BYTES.saturating_sub(self.query.len());
+        let mut filtered = String::new();
+        for ch in s.chars().filter(|ch| !ch.is_control()) {
+            let Some(left) = remaining.checked_sub(ch.len_utf8()) else {
+                return;
+            };
+            remaining = left;
+            filtered.push(ch);
+        }
         if filtered.is_empty() {
             return;
         }
@@ -117,7 +125,7 @@ impl FindBar {
             self.current = 0;
             return;
         }
-        self.current = (self.current + 1) % self.total_matches;
+        self.current = self.current.saturating_add(1) % self.total_matches;
     }
 
     /// Move to the previous match, wrapping from `0` to `total_matches - 1`.
@@ -167,14 +175,16 @@ pub struct FindMatch {
     pub line_idx: usize,
 }
 
-/// Find all non-overlapping matches of `query` across `lines`.
+/// Return the first 100,000 non-overlapping matches in display order.
+/// Reject queries over 64 KiB and skip whole lines over 1,048,576 source
+/// characters so neither the needle nor Unicode expansions are truncated.
 pub fn find_matches_in_lines(
     lines: &[VisualLine],
     m: CellMetrics,
     query: &str,
     case_sensitive: bool,
 ) -> Vec<FindMatch> {
-    if query.is_empty() || !(m.cw > 0.0 && m.ch > 0.0) {
+    if query.is_empty() || query.len() > MAX_QUERY_BYTES || !(m.cw > 0.0 && m.ch > 0.0) {
         return Vec::new();
     }
 
@@ -188,19 +198,22 @@ pub fn find_matches_in_lines(
         }
         let mut hay: Vec<char> = Vec::new();
         for (line_idx, line) in lines.iter().enumerate() {
-            if line.chars.len() < nlen {
+            if line.chars.len() < nlen || line.chars.len() > MAX_LINE_CHARS {
                 continue;
             }
             hay.clear();
             hay.extend(line.chars.iter().map(|&(_, ch)| ch));
 
             let mut pos = 0;
-            while pos + nlen <= hay.len() {
-                if hay[pos..pos + nlen] == needle[..] {
-                    let start = pos;
+            while let Some(window) = hay.get(pos..pos + nlen) {
+                if window == needle.as_slice() {
                     let end = pos + nlen;
-                    let x = line.chars[start].0;
-                    let end_x = line.chars[end - 1].0 + m.cw;
+                    let (Some(&(x, _)), Some(&(last_x, _))) =
+                        (line.chars.get(pos), line.chars.get(end - 1))
+                    else {
+                        break;
+                    };
+                    let end_x = last_x + m.cw;
                     let w = (end_x - x).max(m.cw);
                     matches.push(FindMatch {
                         x,
@@ -209,6 +222,9 @@ pub fn find_matches_in_lines(
                         h: m.ch,
                         line_idx,
                     });
+                    if matches.len() == MAX_MATCHES {
+                        return matches;
+                    }
                     pos = end;
                 } else {
                     pos += 1;
@@ -227,7 +243,7 @@ pub fn find_matches_in_lines(
         let mut hay_chars: Vec<char> = Vec::new();
         let mut hay_orig: Vec<usize> = Vec::new();
         for (line_idx, line) in lines.iter().enumerate() {
-            if line.chars.is_empty() {
+            if line.chars.is_empty() || line.chars.len() > MAX_LINE_CHARS {
                 continue;
             }
             hay_chars.clear();
@@ -238,17 +254,20 @@ pub fn find_matches_in_lines(
                     hay_orig.push(orig_idx);
                 }
             }
-            if hay_chars.len() < nlen {
-                continue;
-            }
-
             let mut pos = 0;
-            while pos + nlen <= hay_chars.len() {
-                if hay_chars[pos..pos + nlen] == needle[..] {
-                    let start = hay_orig[pos];
-                    let end = hay_orig[pos + nlen - 1] + 1;
-                    let x = line.chars[start].0;
-                    let end_x = line.chars[end - 1].0 + m.cw;
+            while let Some(window) = hay_chars.get(pos..pos + nlen) {
+                if window == needle.as_slice() {
+                    let (Some(&start), Some(&last)) =
+                        (hay_orig.get(pos), hay_orig.get(pos + nlen - 1))
+                    else {
+                        break;
+                    };
+                    let (Some(&(x, _)), Some(&(last_x, _))) =
+                        (line.chars.get(start), line.chars.get(last))
+                    else {
+                        break;
+                    };
+                    let end_x = last_x + m.cw;
                     let w = (end_x - x).max(m.cw);
                     matches.push(FindMatch {
                         x,
@@ -257,8 +276,11 @@ pub fn find_matches_in_lines(
                         h: m.ch,
                         line_idx,
                     });
+                    if matches.len() == MAX_MATCHES {
+                        return matches;
+                    }
                     pos += nlen;
-                    while pos < hay_orig.len() && hay_orig[pos] < end {
+                    while hay_orig.get(pos) == Some(&last) {
                         pos += 1;
                     }
                 } else {
@@ -288,38 +310,29 @@ fn is_word_char(ch: char) -> bool {
 }
 
 fn word_left_boundary(s: &str, cursor: usize) -> usize {
-    let mut i = clamp_char_boundary(s, cursor);
-    // 1. Skip any whitespace immediately left of cursor.
-    while i > 0 {
-        let p = prev_char_boundary(s, i);
-        let ch = s[p..i].chars().next().unwrap_or(' ');
-        if !ch.is_whitespace() {
-            break;
-        }
-        i = p;
-    }
-    if i == 0 {
+    let Some(prefix) = s.get(..clamp_char_boundary(s, cursor)) else {
         return 0;
-    }
-    // 2. Delete either a contiguous word-char run or a contiguous punctuation run.
-    let p = prev_char_boundary(s, i);
-    let first = s[p..i].chars().next().unwrap_or(' ');
+    };
+    let mut chars = prefix.char_indices().rev();
+    // Skip trailing whitespace, then delete a word or punctuation run.
+    let Some((mut start, first)) = chars.find(|(_, ch)| !ch.is_whitespace()) else {
+        return 0;
+    };
     let target_is_word = is_word_char(first);
-    i = p;
-    while i > 0 {
-        let prev = prev_char_boundary(s, i);
-        let ch = s[prev..i].chars().next().unwrap_or(' ');
+    for (idx, ch) in chars {
         if ch.is_whitespace() || is_word_char(ch) != target_is_word {
             break;
         }
-        i = prev;
+        start = idx;
     }
-    i
+    start
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CellMetrics, FindBar, FindMatch, VisualLine, find_matches_in_lines, scroll_delta_for_match,
+    };
 
     fn metrics(cw: f32, ch: f32) -> CellMetrics {
         CellMetrics {
@@ -333,7 +346,7 @@ mod tests {
         let chars = text
             .chars()
             .enumerate()
-            .map(|(i, ch)| (start_x + i as f32 * cw, ch))
+            .map(|(i, ch)| (start_x + crate::count_f32(i) * cw, ch))
             .collect();
         VisualLine { y, chars }
     }

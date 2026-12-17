@@ -27,30 +27,174 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+
+// Bound generated mesh columns and solver passes before growing scratch storage.
+const MAX_ELEMENTS: usize = 1 << 22;
+const MAX_ITERATIONS: usize = 4096;
+
+/// Failure to allocate working storage or to validate cloth geometry and its inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClothError {
+    Allocation(AllocFailure),
+    Invalid(&'static str),
+}
+
+impl From<AllocFailure> for ClothError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+/// TryFromIntError carries only the fact of overflow. Keep the field-specific diagnostic.
+#[inline]
+fn checked_int<T, E>(value: impl TryInto<T, Error = core::num::TryFromIntError>, overflow: E) -> Result<T, E> {
+    match value.try_into() {
+        Ok(n) => Ok(n),
+        Err(_) => Err(overflow),
+    }
+}
+
+/// Keep a single teardown grant for a group of output columns.
+type Storage<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+fn owned<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Storage<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] pair: (T, Alloc<'_>)) {
+        let (value, grant) = pair;
+        value.drop_with(grant);
+    }
+    LinearGuard::new((value, alloc), release)
+}
+
+/// Keep the grant live for cleanup even when a fallible operation returns early.
+/// Nested scratch columns each release their own elements and backing storage.
+struct Scratch<'a, T>(Storage<'a, cap::Vec<T>>);
+
+impl<'a, T> Scratch<'a, T> {
+    fn new(grant: Alloc<'a>) -> Self {
+        Self(owned(cap::Vec::new(), grant))
+    }
+
+    /// Transfer the completed column to its caller without copying its backing storage.
+    fn into_vec(self) -> cap::Vec<T> {
+        LinearGuard::dismiss(self.0).0
+    }
+
+    /// Export a completed column while keeping its original teardown grant.
+    fn into_guarded(self) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>> {
+        let (values, grant) = LinearGuard::dismiss(self.0);
+        LinearGuard::new(values, move |values| values.drop_with(grant))
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.0.0.as_slice()
+    }
+
+    fn clear(&mut self) {
+        self.0.0.clear();
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.0.0.truncate(len);
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.0.0.pop()
+    }
+
+    fn dedup(&mut self)
+    where
+        T: Copy + PartialEq,
+    {
+        self.0.0.dedup();
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        let (values, grant) = &mut *self.0;
+        with alloc = *grant { values.try_reserve_exact(additional) }
+    }
+
+    fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), AllocFailure>
+    where
+        T: Clone,
+    {
+        let (values, grant) = &mut *self.0;
+        with alloc = *grant { values.try_extend_from_slice(src) }
+    }
+
+    fn len(&self) -> usize {
+        self.0.0.len()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.0.as_mut_slice()
+    }
+}
+
+/// Append one item using the column's original grant. A refused item drops here.
+#[inline]
+fn push_in<T>(v: &mut cap::Vec<T>, value: T, alloc: Alloc<'_>) -> Result<(), AllocFailure> {
+    with alloc = alloc { v.try_push(value).map_err(|refused| refused.why) }
+}
 
 #[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
+fn push<T>(v: &mut Scratch<'_, T>, x: T) -> Result<(), AllocFailure> {
+    let (values, grant) = &mut *v.0;
+    push_in(values, x, *grant)
+}
+
+#[inline]
+fn at<T: Copy>(column: &[T], index: usize) -> Result<T, ClothError> {
+    column.get(index).copied().ok_or(ClothError::Invalid("cloth column index out of bounds"))
+}
+
+#[inline]
+fn at_mut<T>(column: &mut [T], index: usize) -> Result<&mut T, ClothError> {
+    column.get_mut(index).ok_or(ClothError::Invalid("cloth column index out of bounds"))
+}
+
+#[inline]
+fn narrow_f32(value: f64) -> f32 {
+    let [rounded, _, _] = blaze_cad_mesh::geom::narrow([value, 0.0, 0.0]);
+    rounded
+}
+
+/// Truncate the binary significand toward zero. Saturate overflow and map NaN to zero.
+#[inline]
+fn trunc_i64(value: f64) -> i64 {
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 1023 || value.is_nan() {
+        return 0;
+    }
+    if exponent >= 1086 {
+        return if value.is_sign_negative() { i64::MIN } else { i64::MAX };
+    }
+    // The leading bit moves from bit 52 to bit 0..=62.
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let magnitude = if exponent < 1075 { mantissa >> (1075 - exponent) } else { mantissa << (exponent - 1075) };
+    let whole = i64::try_from(magnitude).unwrap_or(i64::MAX);
+    if value.is_sign_negative() { -whole } else { whole }
 }
 
 /// Byte sink shared by the SVG and glTF writers. Preserve the first allocation error.
 struct BytePut<'a> {
-    buf: Vec<u8, Alloc<'a>>,
+    buf: Scratch<'a, u8>,
     failed: Option<AllocFailure>,
 }
 
 impl<'a> BytePut<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
-        Self { buf: Vec::new_in(alloc), failed: None }
+        Self { buf: Scratch::new(alloc), failed: None }
     }
+
     fn push_str(&mut self, s: &str) {
         if self.failed.is_some() {
             return;
         }
         for &b in s.as_bytes() {
-            if let Err(e) = self.buf.try_push(b) {
-                self.failed = Some(e.why);
+            if let Err(e) = push(&mut self.buf, b) {
+                self.failed = Some(e);
                 return;
             }
         }
@@ -108,7 +252,7 @@ pub use mesh2d::{
     ClothMesh, InternalStitch, Mesh2DError, PanelSlice, build_cloth_mesh, recompute_normals, sample_panel_frame,
 };
 pub use pattern::{
-    Curve2D, ElasticSpec, HardwareKind, HardwareMount, InternalSeamSpec, PanelSpec, PatternSet, PinSpec,
+    Curve2D, ElasticSpec, HardwareKind, HardwareMount, InternalSeamSpec, PanelEdge, PanelSpec, PatternSet, PinSpec,
     SeamEaseFinding, SeamSpec, Side, SubEdge, SurfacePatchSpec, Wrap3D, export_pattern_svg, seam_ease_check,
 };
 pub use pose_sweep::{

@@ -219,9 +219,9 @@ pub(crate) fn display<F: Float, P: Put + ?Sized>(x: F, out: &mut P) {
             if e10 >= 0 {
                 text.back_all(digits);
                 out.put_str(text.as_str());
-                zeros(e10.cast_unsigned(), out);
+                zeros(u32::from_ne_bytes(e10.to_ne_bytes()), out);
             } else if point > 0 {
-                let point = idx(point.cast_unsigned());
+                let point = idx(u32::from_ne_bytes(point.to_ne_bytes()));
                 text.back_all(&digits[..point]);
                 text.back(b'.');
                 text.back_all(&digits[point..]);
@@ -339,7 +339,7 @@ fn lay_out(digits: &[u8], e10: i32, scientific: bool, text: &mut Ascii<64>) {
         }
         text.back_all(b".0");
     } else if point > 0 {
-        let point = idx(point.cast_unsigned());
+        let point = idx(u32::from_ne_bytes(point.to_ne_bytes()));
         text.back_all(&digits[..point]);
         text.back(b'.');
         text.back_all(&digits[point..]);

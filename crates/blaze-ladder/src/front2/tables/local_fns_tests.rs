@@ -52,7 +52,7 @@ fn run(records: Src, frame: &'static blaze_mem::Frame, coverage: Coverage) -> Bo
 
 fn type_errors(out: &BodyOut<'_>, paths: &[Option<&str>]) {
     assert!(!out.done.failed, "checking stopped: {:?}", out.said);
-    assert_eq!(out.done.findings as usize, paths.len(), "{:?}", out.said);
+    assert_eq!(blaze_own::blaze_int::idx(out.done.findings), paths.len(), "{:?}", out.said);
     assert_eq!(out.said.len(), paths.len(), "{:?}", out.said);
     for (line, path) in out.said.iter().zip(paths) {
         assert!(matches!(line.what, SaidWhat::Type { code: "E0308" }), "{line:?}");
@@ -79,7 +79,7 @@ fn a_local_return_type_changes_the_enclosing_verdict() {
 #[test]
 fn a_root_without_local_fns_keeps_its_bytes() {
     let (records, _, frame) = world_of(PLAIN);
-    let mut world = ProjectWorld::from_records(records, frame, &[CORE_AT], a()).expect("outer's world");
+    let mut world = crate::must_ok(ProjectWorld::from_records(records, frame, &[CORE_AT], a()), "outer's world");
     let (verdict, borrows) = world.check_borrows(BodyRef::Free(function(records, "outer").key()), a());
     // The stored single-body format and hash domain, independent of the task's encoder.
     let old = std::format!("diagnostics {:?}\nfindings {:?}\ngaps {:?}\nrefused {:?}\nborrows {:?}\nreads {:?}\n", verdict.diagnostics, verdict.findings, verdict.gaps, verdict.refused, borrows, verdict.reads);
@@ -118,7 +118,7 @@ fn local_errors_follow_their_declaring_fn_in_either_order() {
                 "1u8"
             };
             use core::fmt::Write as _;
-            write!(app, "fn {name}() -> u16 {{ {literal} }}").unwrap();
+            crate::must_ok(write!(app, "fn {name}() -> u16 {{ {literal} }}"), "write fixture function");
         }
         app.push('}');
         let (records, _, frame) = world_of(app.leak());

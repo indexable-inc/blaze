@@ -38,7 +38,7 @@ be proved, not just reviewed.
   opt-in, and Rust's own behavior is unchanged.
 - **Sanitizers from our code generator.** LIR's code generator emits AddressSanitizer,
   ThreadSanitizer, MemorySanitizer and SanitizerCoverage instrumentation. This turns today's
-  refusal of `-Zsanitizer` (`docs/support.md`) into support, which is superset-of-rust: rustc's sanitizer flags work under blaze.
+  refusal of `-Zsanitizer` into support, which is superset-of-rust: rustc's sanitizer flags work under blaze.
 - **Model checking of concurrency.** Every lock-free structure is tested under blaze-check
   ([model-checker.md](model-checker.md)), a loom-style scheduler (built). It explores the
   interleavings and memory orderings (relaxed, acquire, release) up to a bound, against a

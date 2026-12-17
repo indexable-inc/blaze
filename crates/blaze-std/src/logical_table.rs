@@ -6,7 +6,7 @@
 //! | type | layout contract | reach for it when |
 //! |---|---|---|
 //! | [`Table<T>`] | **layout-free** (`#[blaze::layout_free]`): `blaze-whole-opt` may materialize each site as AoS, SoA, hybrid hot/cold split, or bit-packed columns from PGO telemetry | default for in-memory entity/record collections that index by [`RowId<T>`] and scan rows or projected fields |
-//! | [`crate::soa::Soa<T>`] | **forced SoA** (`#[blaze::soa_columns]`): comptime-reflected columnar storage for any plain `struct T` without requiring `#[repr(soa)]` on `T` | explicit SIMD/GPU/cache-line columnar hot loops |
+//! | [`crate::soa::Soa<T>`] | **forced SoA** stores [`crate::soa::SoaRow`] fields in one slab of contiguous columns with packed booleans | explicit SIMD/GPU/cache-line columnar hot loops |
 //! | [`crate::cap::Vec<T>`] | **forced AoS**: guaranteed contiguous `&[T]` / `&mut [T]` slice | FFI, wire/disk buffers (`#[repr(wire)]` / `#[repr(C)]`), or APIs requiring `&[T]` |
 //!
 //! Because [`Table<T>`] intentionally omits a raw `&[T]` slice escape hatch and accesses fields
@@ -43,7 +43,7 @@ use crate::reflect::type_schema_hash;
 // 1. Branded 4-byte `RowId<T>`
 // ---------------------------------------------------------------------------
 
-/// Branded 4-byte row handle indexing exclusively into a [`Table<T>`].
+/// Four-byte row index branded by the row type of a [`Table<T>`] or [`crate::soa::Soa<T>`].
 ///
 /// Remains `Copy`, `Eq`, `Ord`, `Hash`, and `Debug` regardless of whether `T` implements those
 /// traits, and statically prevents indexing a `Table<U>` with a `RowId<T>`.
@@ -221,14 +221,14 @@ pub const fn choose_layout_from_pgo(
         return TableLayoutChoice::AoS;
     }
 
-    let max_t = max_traffic as u128;
+    let max_t = crate::int::Cast::<u64, u128>::widen(max_traffic);
     let mut hot_count = 0usize;
     let mut cold_count = 0usize;
     let mut hot_traffic = 0u128;
     let mut total_u128 = 0u128;
     let mut j = 0usize;
     while j < fields.len() {
-        let t = fields[j].traffic() as u128;
+        let t = crate::int::Cast::<u64, u128>::widen(fields[j].traffic());
         total_u128 += t;
         if t > 0 && t * 5 >= max_t {
             hot_count += 1;
@@ -296,191 +296,120 @@ pub struct Table<T> {
 
 const _: () = assert!(size_of::<Table<u64>>() == 3 * size_of::<usize>());
 
-// Table and Soa carry different layout contracts, but share the same logical
-// row storage. Keep their layout annotations and distinct index APIs local.
-macro_rules! row_storage {
-    ($container:ident) => {
-        impl<T> $container<T> {
-            /// Deterministic 32-byte structural schema hash of row type `T` for PGO layout keying.
-            #[blaze::max_complexity(O(1))]
-            #[inline(always)]
-            #[must_use]
-            pub const fn row_schema_hash() -> [u8; 32]
-            where
-                T: 'static,
-            {
-                type_schema_hash::<T>()
-            }
+impl<T> Table<T> {
+    /// Deterministic 32-byte structural schema hash of row type `T` for PGO layout keying.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub const fn row_schema_hash() -> [u8; 32]
+    where
+        T: 'static,
+    {
+        type_schema_hash::<T>()
+    }
 
-            /// Creates an empty container with zero allocation.
-            #[blaze::max_complexity(O(1))]
-            #[inline(always)]
-            #[must_use]
-            pub const fn new() -> Self {
-                Self { rows: CapVec::new() }
-            }
+    /// Creates an empty container with zero allocation.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub const fn new() -> Self { Self { rows: CapVec::new() } }
 
-            /// Number of rows currently stored in this container.
-            #[blaze::max_complexity(O(1))]
-            #[inline(always)]
-            #[must_use]
-            pub fn len(&self) -> usize {
-                self.rows.len()
-            }
+    /// Number of rows currently stored in this container.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub fn len(&self) -> usize { self.rows.len() }
 
-            /// Returns `true` when this container contains zero rows.
-            #[blaze::max_complexity(O(1))]
-            #[inline(always)]
-            #[must_use]
-            pub fn is_empty(&self) -> bool {
-                self.rows.is_empty()
-            }
+    /// Returns `true` when this container contains zero rows.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
 
-            /// Currently reserved row capacity.
-            #[blaze::max_complexity(O(1))]
-            #[inline(always)]
-            #[must_use]
-            pub fn capacity(&self) -> usize {
-                self.rows.capacity()
-            }
+    /// Currently reserved row capacity.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize { self.rows.capacity() }
 
-            /// Drops all rows without freeing reserved backing storage.
-            #[blaze::max_complexity(O(N))]
-            #[inline]
-            pub fn clear(&mut self) {
-                self.rows.clear();
-            }
+    /// Drops all rows without freeing reserved backing storage.
+    #[blaze::max_complexity(O(N))]
+    #[inline]
+    pub fn clear(&mut self) { self.rows.clear(); }
 
-            /// Iterates every valid [`RowId<T>`] in dense order `0..self.len()`.
-            #[blaze::max_complexity(O(1))]
-            #[inline]
-            pub fn ids(&self) -> RowIdIter<T> {
-                RowIdIter::new(self.rows.len())
-            }
+    /// Iterates every valid [`RowId<T>`] in dense order `0..self.len()`.
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    pub fn ids(&self) -> RowIdIter<T> { RowIdIter::new(self.rows.len()) }
 
-            /// Projects a single shared field column across all rows via a closure (`|r| &r.field`).
-            ///
-            /// `blaze-whole-opt` recognizes field-only projections to promote this column into a dense SoA
-            /// or hot slab stream.
-            #[blaze::max_complexity(O(1))]
-            #[inline]
-            pub fn project<'a, F, V: 'a>(&'a self, field: F) -> FieldProj<'a, T, V, F>
-            where
-                F: Fn(&'a T) -> &'a V,
-            {
-                FieldProj::new(self.rows.as_slice(), field)
-            }
+    /// Project one shared column across all rows (`|r| &r.field`).
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    pub fn project<'a, F, V: 'a>(&'a self, field: F) -> FieldProj<'a, T, V, F>
+    where
+        F: Fn(&'a T) -> &'a V,
+    {
+        FieldProj { iter: self.rows.as_slice().iter(), field, _val: PhantomData }
+    }
 
-            /// Projects a single mutable field column across all rows via a closure (`|r| &mut r.field`).
-            #[blaze::max_complexity(O(1))]
-            #[inline]
-            pub fn project_mut<'a, F, V: 'a>(&'a mut self, field: F) -> FieldProjMut<'a, T, V, F>
-            where
-                F: Fn(&'a mut T) -> &'a mut V,
-            {
-                FieldProjMut::new(self.rows.as_mut_slice(), field)
-            }
+    /// Projects a single mutable field column across all rows via a closure (`|r| &mut r.field`).
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    pub fn project_mut<'a, F, V: 'a>(&'a mut self, field: F) -> FieldProjMut<'a, T, V, F>
+    where
+        F: Fn(&'a mut T) -> &'a mut V,
+    {
+        FieldProjMut { iter: self.rows.as_mut_slice().iter_mut(), field, _val: PhantomData }
+    }
 
-            /// Drops every row without deallocating backing storage (0-instruction elision for bump arenas
-            /// when `!needs_drop::<T>()`).
-            #[inline]
-            pub fn drop_in_bump(self) {
-                self.rows.drop_in_bump();
-            }
-        }
-
-        impl<T> Default for $container<T> {
-            #[inline(always)]
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl<T: PartialEq> PartialEq for $container<T> {
-            #[inline]
-            fn eq(&self, other: &Self) -> bool {
-                self.rows.as_slice() == other.rows.as_slice()
-            }
-        }
-
-        impl<T: Eq> Eq for $container<T> {}
-
-        impl<T: fmt::Debug> fmt::Debug for $container<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_list().entries(self.rows.as_slice().iter()).finish()
-            }
-        }
-
-        impl<T> Index<RowId<T>> for $container<T> {
-            type Output = T;
-
-            #[inline]
-            fn index(&self, id: RowId<T>) -> &T {
-                &self.rows.as_slice()[id.index()]
-            }
-        }
-
-        impl<T> IndexMut<RowId<T>> for $container<T> {
-            #[inline]
-            fn index_mut(&mut self, id: RowId<T>) -> &mut T {
-                &mut self.rows.as_mut_slice()[id.index()]
-            }
-        }
-
-        impl<'a, T> DropWith<Alloc<'a>> for $container<T> {
-            #[inline]
-            fn drop_with(self, alloc: Alloc<'a>) {
-                self.rows.drop_with(alloc);
-            }
-        }
-
-        impl<'a, T> DropWith<Bump<'a>> for $container<T> {
-            #[inline]
-            fn drop_with(self, bump: Bump<'a>) {
-                self.rows.drop_with(bump);
-            }
-        }
-
-        impl<'a, T> DropWith<Arena<'a>> for $container<T> {
-            #[inline]
-            fn drop_with(self, arena: Arena<'a>) {
-                self.rows.drop_with(arena);
-            }
-        }
-    };
+    /// Drop every row without reclaiming bump storage.
+    #[inline]
+    pub fn drop_in_bump(self) { self.rows.drop_in_bump(); }
 }
 
-pub(crate) use row_storage;
-
-row_storage!(Table);
-
-#[inline]
-pub(crate) fn try_push_row<T>(
-    rows: &mut CapVec<T>,
-    row: T,
-) -> Result<RowId<T>, TablePushError<T>> using alloc: Alloc<'_> {
-    let Some(raw) = u32::try_from(rows.len()).ok().filter(|&r| r < u32::MAX) else {
-        return Err(TablePushError::IndexOverflow { value: row });
-    };
-    if let Err(refused) = rows.try_push(row) {
-        return Err(TablePushError::Alloc { value: refused.value, why: refused.why });
-    }
-    Ok(RowId::from_raw(raw))
+impl<T> Default for Table<T> {
+    #[inline(always)]
+    fn default() -> Self { Self::new() }
 }
 
-#[inline]
-pub(crate) fn copy_column<T, V: Copy>(
-    rows: &[T],
-    lens: FieldLens<T, V>,
-) -> Result<CapVec<V>, AllocFailure> using alloc: Alloc<'_> {
-    let mut out = CapVec::try_with_capacity(rows.len())?;
-    for row in rows {
-        if let Err(refused) = out.try_push(*lens.get(row)) {
-            out.free();
-            return Err(refused.why);
-        }
+impl<T: PartialEq> PartialEq for Table<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.rows.as_slice() == other.rows.as_slice() }
+}
+
+impl<T: Eq> Eq for Table<T> {}
+
+impl<T: fmt::Debug> fmt::Debug for Table<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.rows.as_slice().iter()).finish()
     }
-    Ok(out)
+}
+
+impl<T> Index<RowId<T>> for Table<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, id: RowId<T>) -> &T { &self.rows.as_slice()[id.index()] }
+}
+
+impl<T> IndexMut<RowId<T>> for Table<T> {
+    #[inline]
+    fn index_mut(&mut self, id: RowId<T>) -> &mut T { &mut self.rows.as_mut_slice()[id.index()] }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for Table<T> {
+    #[inline]
+    fn drop_with(self, alloc: Alloc<'a>) { self.rows.drop_with(alloc); }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for Table<T> {
+    #[inline]
+    fn drop_with(self, bump: Bump<'a>) { self.rows.drop_with(bump); }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for Table<T> {
+    #[inline]
+    fn drop_with(self, arena: Arena<'a>) { self.rows.drop_with(arena); }
 }
 
 impl<T> Table<T> {
@@ -516,7 +445,14 @@ impl<T> Table<T> {
     /// Valid row indices span `0..u32::MAX` so [`Table::ids`] covers every pushed row exactly.
     #[inline]
     pub fn try_push(&mut self, row: T) -> Result<RowId<T>, TablePushError<T>> using alloc: Alloc<'_> {
-        try_push_row(&mut self.rows, row)
+        let raw = match u32::try_from(self.rows.len()) {
+            Ok(index) if index < u32::MAX => index,
+            Ok(_) | Err(_) => return Err(TablePushError::IndexOverflow { value: row }),
+        };
+        if let Err(refused) = self.rows.try_push(row) {
+            return Err(TablePushError::Alloc { value: refused.value, why: refused.why });
+        }
+        Ok(RowId::from_raw(raw))
     }
 
     /// Appends `row` and returns its branded [`RowId<T>`].
@@ -689,7 +625,14 @@ impl<T> Table<T> {
         &self,
         lens: FieldLens<T, V>,
     ) -> Result<CapVec<V>, AllocFailure> using alloc: Alloc<'_> {
-        copy_column(self.rows.as_slice(), lens)
+        let mut out = CapVec::try_with_capacity(self.rows.len())?;
+        for row in self.rows.as_slice() {
+            if let Err(refused) = out.try_push(*lens.get(row)) {
+                out.free();
+                return Err(refused.why);
+            }
+        }
+        Ok(out)
     }
 
     /// Drops every row and deallocates the table's backing storage through `using alloc`.
@@ -790,105 +733,145 @@ pub struct LensProjMut<'a, T, V> {
     lens: FieldLens<T, V>,
 }
 
-// The shared and exclusive iterators differ only in the reference kind,
-// slice iteration method, and lens accessor.
-macro_rules! table_iterators {
-    (
-        $rows:ident, $entries:ident, $field:ident, $lens:ident,
-        $iter:ident, $get:ident $(, $m:ident)?
-    ) => {
-        impl<'a, T> Iterator for $rows<'a, T> {
-            type Item = &'a $($m)? T;
+impl<'a, T> Iterator for TableRows<'a, T> {
+    type Item = &'a T;
 
-            #[inline]
-            fn next(&mut self) -> Option<&'a $($m)? T> {
-                self.iter.next()
-            }
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> { self.iter.next() }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.iter.size_hint()
-            }
-        }
-
-        impl<T> ExactSizeIterator for $rows<'_, T> {}
-        impl<T> FusedIterator for $rows<'_, T> {}
-
-        impl<'a, T> Iterator for $entries<'a, T> {
-            type Item = (RowId<T>, &'a $($m)? T);
-
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                let row = self.iter.next()?;
-                let id = RowId::from_raw(self.next);
-                self.next = self.next.saturating_add(1);
-                Some((id, row))
-            }
-
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.iter.size_hint()
-            }
-        }
-
-        impl<T> ExactSizeIterator for $entries<'_, T> {}
-        impl<T> FusedIterator for $entries<'_, T> {}
-
-        impl<'a, T, V, F> $field<'a, T, V, F> {
-            #[inline]
-            pub(crate) fn new(slice: &'a $($m)? [T], field: F) -> Self {
-                Self { iter: slice.$iter(), field, _val: PhantomData }
-            }
-        }
-
-        impl<'a, T, V: 'a, F> Iterator for $field<'a, T, V, F>
-        where
-            F: Fn(&'a $($m)? T) -> &'a $($m)? V,
-        {
-            type Item = &'a $($m)? V;
-
-            #[inline]
-            fn next(&mut self) -> Option<&'a $($m)? V> {
-                self.iter.next().map(|row| (self.field)(row))
-            }
-
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.iter.size_hint()
-            }
-        }
-
-        impl<'a, T, V: 'a, F> ExactSizeIterator for $field<'a, T, V, F> where F: Fn(&'a $($m)? T) -> &'a $($m)? V {}
-        impl<'a, T, V: 'a, F> FusedIterator for $field<'a, T, V, F> where F: Fn(&'a $($m)? T) -> &'a $($m)? V {}
-
-        impl<'a, T, V> $lens<'a, T, V> {
-            #[inline]
-            pub(crate) fn new(slice: &'a $($m)? [T], lens: FieldLens<T, V>) -> Self {
-                Self { iter: slice.$iter(), lens }
-            }
-        }
-
-        impl<'a, T, V: 'a> Iterator for $lens<'a, T, V> {
-            type Item = &'a $($m)? V;
-
-            #[inline]
-            fn next(&mut self) -> Option<&'a $($m)? V> {
-                self.iter.next().map(|row| self.lens.$get(row))
-            }
-
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.iter.size_hint()
-            }
-        }
-
-        impl<'a, T, V: 'a> ExactSizeIterator for $lens<'a, T, V> {}
-        impl<'a, T, V: 'a> FusedIterator for $lens<'a, T, V> {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
 }
 
-table_iterators!(TableRows, TableEntries, FieldProj, LensProj, iter, get);
-table_iterators!(TableRowsMut, TableEntriesMut, FieldProjMut, LensProjMut, iter_mut, get_mut, mut);
+impl<T> ExactSizeIterator for TableRows<'_, T> {}
+impl<T> FusedIterator for TableRows<'_, T> {}
+
+impl<'a, T> Iterator for TableEntries<'a, T> {
+    type Item = (RowId<T>, &'a T);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let row = self.iter.next()?;
+        let id = RowId::from_raw(self.next);
+        self.next = self.next.saturating_add(1);
+        Some((id, row))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<T> ExactSizeIterator for TableEntries<'_, T> {}
+impl<T> FusedIterator for TableEntries<'_, T> {}
+
+impl<'a, T, V: 'a, F> Iterator for FieldProj<'a, T, V, F>
+where
+    F: Fn(&'a T) -> &'a V,
+{
+    type Item = &'a V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next().map(&self.field)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<'a, T, V: 'a, F> ExactSizeIterator for FieldProj<'a, T, V, F>
+where
+    F: Fn(&'a T) -> &'a V,
+{}
+impl<'a, T, V: 'a, F> FusedIterator for FieldProj<'a, T, V, F>
+where
+    F: Fn(&'a T) -> &'a V,
+{}
+
+impl<'a, T, V: 'a> Iterator for LensProj<'a, T, V> {
+    type Item = &'a V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next().map(|row| self.lens.get(row))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<'a, T, V: 'a> ExactSizeIterator for LensProj<'a, T, V> {}
+impl<'a, T, V: 'a> FusedIterator for LensProj<'a, T, V> {}
+
+impl<'a, T> Iterator for TableRowsMut<'a, T> {
+    type Item = &'a mut T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> { self.iter.next() }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<T> ExactSizeIterator for TableRowsMut<'_, T> {}
+impl<T> FusedIterator for TableRowsMut<'_, T> {}
+
+impl<'a, T> Iterator for TableEntriesMut<'a, T> {
+    type Item = (RowId<T>, &'a mut T);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let row = self.iter.next()?;
+        let id = RowId::from_raw(self.next);
+        self.next = self.next.saturating_add(1);
+        Some((id, row))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<T> ExactSizeIterator for TableEntriesMut<'_, T> {}
+impl<T> FusedIterator for TableEntriesMut<'_, T> {}
+
+impl<'a, T, V: 'a, F> Iterator for FieldProjMut<'a, T, V, F>
+where
+    F: Fn(&'a mut T) -> &'a mut V,
+{
+    type Item = &'a mut V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next().map(&self.field)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<'a, T, V: 'a, F> ExactSizeIterator for FieldProjMut<'a, T, V, F>
+where
+    F: Fn(&'a mut T) -> &'a mut V,
+{}
+impl<'a, T, V: 'a, F> FusedIterator for FieldProjMut<'a, T, V, F>
+where
+    F: Fn(&'a mut T) -> &'a mut V,
+{}
+
+impl<'a, T, V: 'a> Iterator for LensProjMut<'a, T, V> {
+    type Item = &'a mut V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next().map(|row| self.lens.get_mut(row))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<'a, T, V: 'a> ExactSizeIterator for LensProjMut<'a, T, V> {}
+impl<'a, T, V: 'a> FusedIterator for LensProjMut<'a, T, V> {}
 
 #[cfg(test)]
 mod tests {

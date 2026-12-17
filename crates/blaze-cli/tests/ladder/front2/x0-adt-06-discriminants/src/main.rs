@@ -13,7 +13,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 enum F {
     X,

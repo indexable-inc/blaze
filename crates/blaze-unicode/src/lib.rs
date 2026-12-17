@@ -2,8 +2,8 @@
 //! lexer's identifiers, Rust's rule), `Emoji` (the lexer's recovery of an identifier with an
 //! emoji), the general categories `Po` (the formatter's string breaks) and `Nd` (`\d` of
 //! blaze-script's matcher), display width (diagnostics, the screen, the formatter), legacy
-//! grapheme clusters (the formatter's string breaks) and canonical decomposition, NFD (case- and
-//! normalization-insensitive path names in blaze-fetch).
+//! grapheme clusters (the formatter's string breaks), NFD for path names and canonical
+//! composition for proc-macro identifiers.
 //!
 //! The tables are generated data (`src/tables.rs`): sorted lists of disjoint inclusive code point
 //! ranges, read by binary search after an ASCII fast path. The generator is
@@ -22,8 +22,9 @@
 
 // The tests' `String`, `Vec` and `format!`.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
+mod composition;
 mod grapheme;
 mod nfd;
 mod tables;
@@ -33,7 +34,7 @@ mod width;
 mod tests;
 
 pub use grapheme::{Graphemes, graphemes};
-pub use nfd::{Nfd, combining_class, eq_canonical, nfd, nfd_chars};
+pub use nfd::{Nfd, combining_class, compose_nfd, eq_canonical, nfd, nfd_chars};
 pub use width::{char_width, str_width};
 
 /// The Unicode version of the identifier and emoji tables, the lexer's: rustc's pinned
@@ -45,7 +46,7 @@ fn in_set(set: &[(u32, u32)], c: char) -> bool {
     let cp = u32::from(c);
     // The first range whose last code point is at or past `cp`.
     let at = set.partition_point(|&(_, last)| last < cp);
-    set.get(at).is_some_and(|&(first, _)| first <= cp)
+    matches!(set.get(at), Some(&(first, _)) if first <= cp)
 }
 
 /// The value of `c` in `table`, a sorted list of disjoint inclusive ranges with a value each,
@@ -55,7 +56,7 @@ fn value_in(table: &[(u32, u32, u8)], c: char, default: u8) -> u8 {
     let at = table.partition_point(|&(_, last, _)| last < cp);
     match table.get(at) {
         Some(&(first, _, value)) if first <= cp => value,
-        _ => default,
+        Some(_) | None => default,
     }
 }
 

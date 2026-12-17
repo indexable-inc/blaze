@@ -15,11 +15,12 @@
 //! Two slots of [`Limits::super_bytes`] at 0 and at `super_bytes`, then data from the first
 //! [`Limits::align`] past them. A slot holds a generation, the live extents (each file's name,
 //! place, capacity, length and change time), the folders, and a digest of the slot
-//! (`ContentId` over every byte before it). Generation `g` is written to slot `g % 2`, so the
-//! slot of `g - 1` stands while `g` is written: a torn write of `g` is read as `g - 1`. A slot
-//! all zeros is generation 0, empty (a new device); a slot whose digest fails is not read. An
-//! open reads both and takes the newest whole one; neither whole is refused by name
-//! ([`BottomError::NoHead`]), never read as empty.
+//! (`ContentId` over every byte before it). Each flip targets the inactive slot
+//! (`durable_slot ^ 1`), never derived from `generation % 2`, so the last confirmed durable slot
+//! always stands even after a failed flip: a torn write of a flip is read as the prior durable
+//! generation. A slot all zeros is generation 0, empty (a new device); a slot whose digest fails
+//! is not read. An open reads both and takes the newest whole one; neither whole is refused by
+//! name ([`BottomError::NoHead`]), never read as empty.
 //!
 //! # The free map
 //!
@@ -98,7 +99,8 @@ use blaze_core::{
     wait::Deadline,
 };
 use blaze_ids::ContentId;
-use blaze_own::Share;
+use blaze_int::Int;
+use blaze_own::{Alloc, BTreeSet, DropWith, Erased, Share, cap, replace_linear};
 
 /// The store's driver: [`OverDir`] or [`OverBlock`], over the driver beneath.
 pub trait Bottom: Driver + Sized {
@@ -196,7 +198,7 @@ impl Limits {
     }
 
     fn data_start(&self) -> DeviceAt {
-        DeviceAt((2 * u64::from(self.super_bytes)).next_multiple_of(self.align))
+        DeviceAt(crate::round_up_u64(2 * u64::from(self.super_bytes), self.align))
     }
 
     fn device_end(&self) -> DeviceAt {
@@ -256,7 +258,7 @@ impl fmt::Display for BottomError {
             BottomError::TableFull { device, bytes, super_bytes } => {
                 write!(f, "{device}: the table's {bytes} bytes do not fit a superblock of {super_bytes} (Limits::super_bytes)")
             }
-            BottomError::Files { device, file, most } => write!(f, "{device}: {file} would be file {} of at most {most} (Limits::files)", most + 1),
+            BottomError::Files { device, file, most } => write!(f, "{device}: {file} would be file {} of at most {most} (Limits::files)", u64::from(*most) + 1),
             BottomError::Inner { device, what, why } => write!(f, "{device}: {what}: {why}"),
             BottomError::Stalled { device, what } => write!(f, "{device}: {what}: no completion for {STALL:?}"),
         }
@@ -285,8 +287,7 @@ const MAGIC: [u8; 8] = *b"BLZBOTM1";
 const DIGEST: usize = 32;
 const DIGEST_DOMAIN: &str = "blaze-cas bottom superblock";
 
-/// A generation of the table: how many flips made it, 0 a new device's empty table. Its slot
-/// is its parity, so the slot of the one before stands while it is written.
+/// A generation of the table: how many flips made it, 0 a new device's empty table.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct Generation(pub u64);
 
@@ -294,12 +295,7 @@ impl Generation {
     pub const EMPTY: Generation = Generation(0);
 
     pub fn next(self) -> Generation {
-        Generation(self.0 + 1)
-    }
-
-    /// The slot it is written to: 0 or 1.
-    fn slot(self) -> u64 {
-        self.0 % 2
+        Generation(self.0.saturating_add(1))
     }
 }
 
@@ -381,8 +377,8 @@ enum Change {
 /// What a move does to the bytes it read before they are written to the new run.
 #[derive(Debug)]
 enum Edit {
-    At { at: u64, bytes: Vec<u8> },
-    Len(u64),
+    At { at: usize, bytes: Vec<u8> },
+    Len(usize),
 }
 
 #[derive(Debug)]
@@ -392,7 +388,7 @@ enum Then {
     /// A write for `file` landed: the table changes, then `done` (after a flip, if `flip`).
     Landed { file: FileName, change: Change, done: Done, flip: bool },
     /// `file`'s bytes read to move them whole to `to`, `edit` applied.
-    Moving { file: FileName, to: Run, edit: Edit, done: Done, flip: bool },
+    Moving { file: FileName, to: Run, expected: u64, edit: Edit, done: Done, flip: bool },
     /// The flip in flight's step.
     Flip,
 }
@@ -405,18 +401,28 @@ struct Op {
     then: Then,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 enum Stage {
     Queued,
-    SyncData,
+    /// Waiting on the data sync; holds the superblock snapshot encoded before `Effect::Sync` was
+    /// emitted so concurrent write completions cannot slip unsynced extents into this slot.
+    SyncData { slot: Vec<u8> },
     Slot,
     SyncSlot,
 }
 
-struct Flip<A: Allocator + Copy> {
+struct Flip {
     generation: Generation,
+    slot_index: u8,
     stage: Stage,
-    waiters: Vec<(Tag, Done), A>,
+    waiters: cap::Vec<(Tag, Done)>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Flip {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.waiters.drop_with(alloc);
+    }
 }
 
 /// The most an [`OverBlock`] held at once ([`OverBlock::high_water`]).
@@ -428,30 +434,75 @@ pub struct HighWater {
     pub generation: Generation,
 }
 
+/// One allocator owns the table and its in-flight edits. Keeping this owner separate
+/// lets a close or power cut move out the driver and still release queued waiters.
+struct BlockRows<A: Allocator> {
+    alloc: A,
+    /// The table, sorted by name.
+    files: cap::Vec<Placed>,
+    /// The folders, sorted.
+    dirs: cap::Vec<FileName>,
+    /// Runs taken by a write in flight that has not landed.
+    reserved: cap::Vec<Run>,
+    dropped: cap::Vec<Dropped>,
+    /// The plant's stored map and the one read at open when it is trusted.
+    stale_free: cap::Vec<Run>,
+    trusted_free: Option<cap::Vec<Run>>,
+    ops: cap::Vec<Op>,
+    flips: cap::Vec<Flip>,
+}
+
+impl<A: Allocator> BlockRows<A> {
+    fn new(alloc: A, #[blaze::consumes] trusted_free: Option<cap::Vec<Run>>) -> Self {
+        Self {
+            alloc,
+            files: cap::Vec::new(),
+            dirs: cap::Vec::new(),
+            reserved: cap::Vec::new(),
+            dropped: cap::Vec::new(),
+            stale_free: cap::Vec::new(),
+            trusted_free,
+            ops: cap::Vec::new(),
+            flips: cap::Vec::new(),
+        }
+    }
+
+    fn submit_op(&mut self, op: Op) {
+        let owner = Erased::new(&self.alloc);
+        with (alloc = owner.handle()) { self.ops.push(op); }
+    }
+}
+
+impl<A: Allocator> Drop for BlockRows<A> {
+    fn drop(&mut self) {
+        let owner = Erased::new(&self.alloc);
+        let alloc = owner.handle();
+        replace_linear(&mut self.files, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.dirs, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.reserved, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.dropped, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.stale_free, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.trusted_free, None).drop_with(alloc);
+        replace_linear(&mut self.ops, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.flips, cap::Vec::new()).drop_with_alloc_elems(alloc);
+    }
+}
+
 /// The store's files as extents of one device file (the module's docs).
 pub struct OverBlock<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> {
     inner: D,
-    alloc: A,
+    rows: BlockRows<A>,
     plant: P,
     limits: Limits,
     device: FileName,
-    /// The table, sorted by name.
-    files: Vec<Placed, A>,
-    /// The folders, sorted.
-    dirs: Vec<FileName, A>,
-    /// Runs taken by a write in flight that has not landed.
-    reserved: Vec<Run, A>,
-    dropped: Vec<Dropped, A>,
-    /// The newest durable generation, and the next a flip takes.
+    /// The newest durable generation, the slot holding it (`0` or `1`), and the next generation a
+    /// flip takes. Flips always target `durable_slot ^ 1` so a failed flip can never cause the
+    /// next flip to overwrite the last confirmed durable superblock.
     durable: Generation,
+    durable_slot: u8,
     next: Generation,
-    /// The plant's stored map: written by each flip (the map as of the flip before), and the
-    /// one read at open when it is trusted.
-    stale_free: Vec<Run, A>,
-    trusted_free: Option<Vec<Run, A>>,
-    ops: Vec<Op, A>,
-    flips: Vec<Flip<A>, A>,
-    busy: Vec<FileName, A>,
+    busy: BTreeSet<FileName, A>,
+    parked_names: BTreeSet<FileName, A>,
     /// blaze-core's own queues ([`Driver::submit`], [`Driver::poll`]), as `Driven`'s are.
     parked: Vec<Effect>,
     out: Vec<Effect>,
@@ -469,22 +520,26 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     /// The bottom over `device` (a file of `inner`'s, made at `limits.device_bytes` if it is
     /// not there), its lock taken, its head read; what it keeps in `alloc`.
     pub fn open(inner: D, device: FileName, limits: Limits, alloc: A, plant: P) -> Result<OverBlock<D, A, P>, BottomError> {
+        // Both slots must fit one read, and a file may be moved in one buffer.
+        let slots = 2 * u64::from(limits.super_bytes);
+        if limits.super_bytes < 64 || limits.align == 0 || slots > (usize::MAX >> 1).widen_to::<u64>()
+            || crate::ceil_ratio_u64(slots, limits.align).checked_mul(limits.align).map_or(true, |at| at > limits.device_bytes)
+        {
+            return Err(BottomError::Inner {
+                device, what: "validating the device layout", why: IoError(format!("invalid limits {limits:?}")),
+            });
+        }
         let mut it = OverBlock {
             inner,
             plant,
             limits,
             device,
-            files: Vec::new_in(alloc),
-            dirs: Vec::new_in(alloc),
-            reserved: Vec::new_in(alloc),
-            dropped: Vec::new_in(alloc),
+            rows: BlockRows::new(alloc, None),
             durable: Generation::EMPTY,
+            durable_slot: 0,
             next: Generation::EMPTY.next(),
-            stale_free: Vec::new_in(alloc),
-            trusted_free: None,
-            ops: Vec::new_in(alloc),
-            flips: Vec::new_in(alloc),
-            busy: Vec::new_in(alloc),
+            busy: BTreeSet::new_in(alloc),
+            parked_names: BTreeSet::new_in(alloc),
             parked: Vec::new(),
             out: Vec::new(),
             done: Vec::new(),
@@ -493,7 +548,6 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             tags: 0,
             lock: Tag(OWN),
             high: HighWater::default(),
-            alloc,
         };
         // clone: a name, a refcount.
         let device = it.device.share();
@@ -504,35 +558,41 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Done::Contended => return Err(BottomError::Held { device }),
             other => return Err(it.inner_error("taking the device's lock", &other)),
         }
-        let both = 2 * it.limits.super_bytes as usize;
+        let both = 2 * it.limits.super_bytes.widen_to::<usize>();
         let tag = it.tag();
         let slots = match it.own(|file, tag| Effect::Read { file, at: 0, len: both, tag }, tag, "reading the superblocks")? {
             Done::Read(bytes) => bytes,
             other => return Err(it.inner_error("reading the superblocks", &other)),
         };
+        let owner = Erased::new(alloc);
         if slots.len() < both {
             if slots.iter().any(|b| *b != 0) {
-                return Err(BottomError::Short { device, len: slots.len() as u64 });
+                return Err(BottomError::Short { device, len: slots.len().widen_to::<u64>() });
             }
             it.make()?;
-            it.stale_free = it.free_runs();
+            if it.plant.has(BottomPlant::FreeMapTrusted) {
+                with (alloc = owner.handle()) { it.snapshot_free().free(); }
+            }
             return Ok(it);
         }
-        let half = it.limits.super_bytes as usize;
-        let read = [it.decode(&slots[..half]), it.decode(&slots[half..])];
+        let half = it.limits.super_bytes.widen_to::<usize>();
+        let read = [
+            slots.get(..half).and_then(|s| with (alloc = owner.handle()) { it.decode(s) }),
+            slots.get(half..).and_then(|s| with (alloc = owner.handle()) { it.decode(s) }),
+        ];
         let newest = match read {
-            [Some(a), Some(b)] => Some(if a.generation >= b.generation { a } else { b }),
-            [Some(a), None] | [None, Some(a)] => Some(a),
+            [Some(a), Some(b)] => Some(if a.generation >= b.generation { (0u8, a) } else { (1u8, b) }),
+            [Some(a), None] => Some((0u8, a)),
+            [None, Some(b)] => Some((1u8, b)),
             [None, None] => None,
         };
-        let Some(head) = newest else { return Err(BottomError::NoHead { device }) };
+        let Some((durable_slot, head)) = newest else { return Err(BottomError::NoHead { device }) };
         it.durable = head.generation;
+        it.durable_slot = durable_slot;
         it.next = head.generation.next();
-        it.files = head.files;
-        it.dirs = head.dirs;
+        it.rows = head.rows;
         if it.plant.has(BottomPlant::FreeMapTrusted) {
-            it.trusted_free = Some(head.free);
-            it.stale_free = it.free_runs();
+            with (alloc = owner.handle()) { it.snapshot_free().free(); }
         }
         it.mark();
         Ok(it)
@@ -546,7 +606,8 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     /// The newest generation a flip has started (its slot may be on the device after a cut).
     pub fn started(&self) -> Generation {
         // `next` is past the durable one from the open on: never generation 0.
-        Generation(self.next.0 - 1)
+        // A reopened device may already have reached the saturated generation.
+        self.durable.max(Generation(self.next.0 - 1))
     }
 
     pub fn high_water(&self) -> HighWater {
@@ -572,16 +633,16 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     /// A new device: its length set, synced, and its name made durable.
     fn make(&mut self) -> Result<(), BottomError> {
         let len = self.limits.device_bytes;
-        self.expect(|file, tag| Effect::Truncate { file, len, tag }, "making the device", |d| matches!(d, Done::Truncated))?;
-        self.expect(|file, tag| Effect::Sync { file, tag }, "syncing the new device", |d| matches!(d, Done::Synced))?;
+        self.require_done(|file, tag| Effect::Truncate { file, len, tag }, "making the device", |d| matches!(d, Done::Truncated))?;
+        self.require_done(|file, tag| Effect::Sync { file, tag }, "syncing the new device", |d| matches!(d, Done::Synced))?;
         let dir = match self.device.as_str().rsplit_once('/').and_then(|(parent, _)| FileName::new(parent)) {
             Some(parent) => DirName::Named(parent),
             None => DirName::Root,
         };
-        self.expect(|_, tag| Effect::SyncDir { dir, tag }, "syncing the new device's name", |d| matches!(d, Done::Synced))
+        self.require_done(|_, tag| Effect::SyncDir { dir, tag }, "syncing the new device's name", |d| matches!(d, Done::Synced))
     }
 
-    fn expect(&mut self, make: impl FnOnce(FileName, Tag) -> Effect, what: &'static str, ok: impl Fn(&Done) -> bool) -> Result<(), BottomError> {
+    fn require_done(&mut self, make: impl FnOnce(FileName, Tag) -> Effect, what: &'static str, ok: impl Fn(&Done) -> bool) -> Result<(), BottomError> {
         let tag = self.tag();
         let done = self.own(make, tag, what)?;
         if ok(&done) { Ok(()) } else { Err(self.inner_error(what, &done)) }
@@ -626,25 +687,27 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     // ---- the table ----
 
     fn find(&self, name: &FileName) -> Result<usize, usize> {
-        self.files.binary_search_by(|it| it.name.as_str().cmp(name.as_str()))
+        self.rows.files.binary_search_by(|it| it.name.as_str().cmp(name.as_str()))
     }
 
     /// Where `name` is in the table, when it is there: [`Self::find`] where only presence
     /// matters (the binary search's `Err` is an insertion point, not an error).
     fn at(&self, name: &FileName) -> Option<usize> {
-        self.files.binary_search_by(|it| it.name.as_str().cmp(name.as_str())).ok()
+        let Ok(at) = self.find(name) else { return None };
+        Some(at)
     }
 
     fn placed(&self, name: &FileName) -> Option<&Placed> {
-        self.at(name).map(|at| &self.files[at])
+        self.at(name).and_then(|at| self.rows.files.get(at))
     }
 
     fn add_dirs(&mut self, name: &FileName) {
         let spelled = name.as_str();
         for (at, _) in spelled.match_indices('/') {
-            let Some(dir) = FileName::new(&spelled[..at]) else { continue };
-            if let Err(slot) = self.dirs.binary_search_by(|it| it.as_str().cmp(dir.as_str())) {
-                self.dirs.insert(slot, dir);
+            let Some(dir) = spelled.get(..at).and_then(FileName::new) else { continue };
+            if let Err(slot) = self.rows.dirs.binary_search_by(|it| it.as_str().cmp(dir.as_str())) {
+                let owner = Erased::new(self.rows.alloc);
+                with (alloc = owner.handle()) { self.rows.dirs.insert_shift(slot, dir); }
             }
         }
     }
@@ -654,55 +717,70 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             return;
         }
         // The first generation that does not name it is the next a flip takes.
-        self.dropped.push(Dropped { run, after: if mapped { None } else { Some(self.next) } });
+        let owner = Erased::new(self.rows.alloc);
+        with (alloc = owner.handle()) {
+            self.rows.dropped.push(Dropped { run, after: if mapped { None } else { Some(self.next) } });
+        }
     }
 
     /// The file's entry set to `run`, `len` long; the run it had dropped.
-    fn place(&mut self, file: FileName, run: Run, len: u64) {
-        self.reserved.retain(|it| *it != run);
+    fn place(&mut self, file: FileName, run: Run, len: u64) -> Result<(), IoError> {
+        self.rows.reserved.retain_mut(|it| *it != run);
         let modified_ns = self.inner.wall_ns();
         match self.find(&file) {
             Ok(at) => {
-                let old = core::mem::replace(&mut self.files[at], Placed { name: file, run, len, modified_ns, mapped: false });
+                let slot = self.rows.files.get_mut(at).ok_or_else(|| IoError(format!("{file}: missing placement slot {at}")))?;
+                let old = core::mem::replace(slot, Placed { name: file, run, len, modified_ns, mapped: false });
                 self.drop_run(old.run, old.mapped);
             }
             Err(at) => {
                 self.add_dirs(&file);
-                self.files.insert(at, Placed { name: file, run, len, modified_ns, mapped: false });
+                let owner = Erased::new(self.rows.alloc);
+                with (alloc = owner.handle()) {
+                    self.rows.files.insert_shift(at, Placed { name: file, run, len, modified_ns, mapped: false });
+                }
             }
         }
         self.mark();
+        Ok(())
     }
 
     fn mark(&mut self) {
-        self.high.files = self.high.files.max(self.files.len() as u32);
-        let end = self.files.iter().map(|it| it.run.end()).chain(self.reserved.iter().map(|it| it.end())).max();
+        self.high.files = self.high.files.max(self.rows.files.len().saturate::<u32>());
+        let end = self.rows.files.iter().map(|it| it.run.end()).chain(self.rows.reserved.iter().map(|it| it.end())).max();
         self.high.end = self.high.end.max(end.map_or(0, DeviceAt::get));
         self.high.generation = self.high.generation.max(self.started());
     }
 
     /// A free run of at least `bytes` for `file`, reserved.
     fn alloc(&mut self, file: &FileName, bytes: u64) -> Result<Run, BottomError> {
-        let cap = bytes.max(self.limits.extent_floor).next_multiple_of(self.limits.align);
-        if self.placed(file).is_none() && self.files.len() as u32 >= self.limits.files {
-            // clone: names, refcounts.
-            return Err(BottomError::Files { device: self.device.share(), file: file.share(), most: self.limits.files });
+        let units = crate::ceil_ratio_u64(bytes.max(self.limits.extent_floor).max(1), self.limits.align);
+        let Some(cap) = units.checked_mul(self.limits.align) else {
+            return Err(BottomError::Full { device: self.device.share(), file: file.share(), bytes });
+        };
+        let remaining = self.limits.files.widen_to::<usize>().saturating_sub(self.rows.files.len());
+        if self.placed(file).is_none() && self.rows.reserved.len() >= remaining {
+            // Pending creates need table slots too. Moves and replacements already have one.
+            let creates = self.rows.ops.iter().filter(|op| {
+                matches!(&op.then, Then::Landed { file, change: Change::Placed { .. }, .. } if self.placed(file).is_none())
+            }).count();
+            if creates >= remaining {
+                return Err(BottomError::Files { device: self.device.share(), file: file.share(), most: self.limits.files });
+            }
         }
-        let found = match &mut self.trusted_free {
+        let found = match &mut self.rows.trusted_free {
             // The plant: the stored map trusted, nothing checked against the table.
-            Some(free) => match free.iter().position(|it| it.cap >= cap) {
-                Some(at) => {
-                    let run = Run { at: free[at].at, cap };
-                    free[at] = Run { at: run.end(), cap: free[at].cap - cap };
-                    Some(run)
-                }
-                None => None,
-            },
+            Some(free) => free.iter_mut().find(|it| it.cap >= cap).map(|slot| {
+                let run = Run { at: slot.at, cap };
+                *slot = Run { at: run.end(), cap: slot.cap - cap };
+                run
+            }),
             None => self.first_fit(cap),
         };
         match found {
             Some(run) => {
-                self.reserved.push(run);
+                let owner = Erased::new(self.rows.alloc);
+                with (alloc = owner.handle()) { self.rows.reserved.push(run); }
                 self.mark();
                 Ok(run)
             }
@@ -712,15 +790,15 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     /// Every run no live, reserved or dropped extent covers, in order.
-    fn free_runs(&self) -> Vec<Run, A> {
-        let mut used = Vec::with_capacity_in(self.files.len() + self.reserved.len() + self.dropped.len(), self.alloc);
-        used.extend(self.files.iter().map(|it| it.run));
-        used.extend(self.reserved.iter().copied());
-        used.extend(self.dropped.iter().map(|it| it.run));
+    fn free_runs(&self) -> cap::Vec<Run> using alloc: Alloc<'_> {
+        let mut used = cap::Vec::with_capacity(self.rows.files.len() + self.rows.reserved.len() + self.rows.dropped.len());
+        used.extend_from_iter(self.rows.files.iter().map(|it| it.run));
+        used.extend_from_slice(&self.rows.reserved);
+        used.extend_from_iter(self.rows.dropped.iter().map(|it| it.run));
         used.sort_unstable_by_key(|it| it.at);
-        let mut free = Vec::new_in(self.alloc);
+        let mut free = cap::Vec::new();
         let mut at = self.limits.data_start();
-        for run in used {
+        for &run in used.iter() {
             if run.at > at {
                 free.push(Run { at, cap: run.at.since(at) });
             }
@@ -734,50 +812,70 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn first_fit(&self, cap: u64) -> Option<Run> {
-        self.free_runs().into_iter().find(|it| it.cap >= cap).map(|it| Run { at: it.at, cap })
+        let owner = Erased::new(self.rows.alloc);
+        with (alloc = owner.handle()) {
+            let free = self.free_runs();
+            free.iter().find(|it| it.cap >= cap).map(|it| Run { at: it.at, cap })
+        }
+    }
+
+    /// The plant writes the preceding snapshot, retaining this one for the next flip.
+    fn snapshot_free(&mut self) -> cap::Vec<Run> using alloc: Alloc<'_> {
+        let now = self.free_runs();
+        replace_linear(&mut self.rows.stale_free, now)
     }
 
     // ---- the superblock ----
 
-    fn slot_at(&self, generation: Generation) -> u64 {
-        generation.slot() * u64::from(self.limits.super_bytes)
+    fn slot_at(&self, slot_index: u8) -> u64 {
+        u64::from(slot_index) * u64::from(self.limits.super_bytes)
     }
 
     /// The table as `generation`'s slot.
-    fn encode(&mut self, generation: Generation) -> Result<Vec<u8>, BottomError> {
-        let size = self.limits.super_bytes as usize;
+    fn encode(&mut self, generation: Generation) -> Result<Vec<u8>, BottomError> using alloc: Alloc<'_> {
+        let size = self.limits.super_bytes.widen_to::<usize>();
+        let free = match self.plant.has(BottomPlant::FreeMapTrusted) {
+            true => self.snapshot_free(),
+            false => cap::Vec::new(),
+        };
+        // Bound the complete table before any append can grow past the slot.
+        // The header and each file's fixed fields are 32 bytes, each free run 16.
+        let fixed = 32usize.saturating_add(self.rows.files.len().saturating_mul(32))
+            .saturating_add(free.len().saturating_mul(16));
+        let bytes = self.rows.files.iter().map(|it| &it.name).chain(self.rows.dirs.iter())
+            .fold(fixed, |n, name| n.saturating_add(2).saturating_add(name.as_str().len()));
+        self.high.table_bytes = self.high.table_bytes.max(bytes.widen_to::<u64>());
+        if bytes > size - DIGEST {
+            return Err(BottomError::TableFull { device: self.device.share(), bytes: bytes.widen_to::<u64>(), super_bytes: self.limits.super_bytes });
+        }
         // Effect::WriteAt's bytes are blaze-core's process-heap vector.
-        let mut slot = Vec::with_capacity(size);
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(size).map_err(|why| BottomError::Inner {
+            device: self.device.share(), what: "allocating the superblock", why: IoError(format!("{size} bytes: {why}")),
+        })?;
         slot.extend_from_slice(&MAGIC);
         slot.extend_from_slice(&generation.0.to_le_bytes());
-        let free = match self.plant.has(BottomPlant::FreeMapTrusted) {
-            true => {
-                let now = self.free_runs();
-                core::mem::replace(&mut self.stale_free, now)
-            }
-            false => Vec::new_in(self.alloc),
-        };
-        for n in [self.files.len(), self.dirs.len(), free.len(), 0] {
-            slot.extend_from_slice(&(n as u32).to_le_bytes());
+        for n in [self.rows.files.len(), self.rows.dirs.len(), free.len(), 0] {
+            let count = u32::try_from(n).map_err(|why| BottomError::Inner {
+                device: self.device.share(), what: "encoding superblock row count",
+                why: IoError(format!("{n} rows: {why}")),
+            })?;
+            slot.extend_from_slice(&count.to_le_bytes());
         }
-        for it in &self.files {
-            put_name(&mut slot, &it.name);
+        for it in self.rows.files.iter() {
+            put_name(&mut slot, &it.name, &self.device)?;
             for n in [it.run.at.get(), it.run.cap, it.len, it.modified_ns] {
                 slot.extend_from_slice(&n.to_le_bytes());
             }
         }
-        for dir in &self.dirs {
-            put_name(&mut slot, dir);
+        for dir in self.rows.dirs.iter() {
+            put_name(&mut slot, dir, &self.device)?;
         }
-        for run in &free {
+        for run in free.iter() {
             slot.extend_from_slice(&run.at.get().to_le_bytes());
             slot.extend_from_slice(&run.cap.to_le_bytes());
         }
-        self.high.table_bytes = self.high.table_bytes.max(slot.len() as u64);
-        if slot.len() + DIGEST > size {
-            // clone: a name, a refcount.
-            return Err(BottomError::TableFull { device: self.device.share(), bytes: slot.len() as u64, super_bytes: self.limits.super_bytes });
-        }
+        debug_assert_eq!(slot.len(), bytes);
         slot.resize(size - DIGEST, 0);
         let digest = ContentId::of(DIGEST_DOMAIN, &slot);
         slot.extend_from_slice(&digest.0);
@@ -785,36 +883,75 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     /// A slot read back: `None` when it is not whole.
-    fn decode(&self, slot: &[u8]) -> Option<Head<A>> {
+    fn decode(&self, slot: &[u8]) -> Option<Head<A>> using alloc: Alloc<'_> {
+        let trusted = self.plant.has(BottomPlant::FreeMapTrusted);
         if slot.iter().all(|b| *b == 0) {
-            return Some(Head { generation: Generation::EMPTY, files: Vec::new_in(self.alloc), dirs: Vec::new_in(self.alloc), free: Vec::new_in(self.alloc) });
+            let rows = BlockRows::new(self.rows.alloc, trusted.then(cap::Vec::new));
+            return Some(Head { generation: Generation::EMPTY, rows });
         }
         let body = slot.len().checked_sub(DIGEST)?;
-        if ContentId::of(DIGEST_DOMAIN, &slot[..body]).0[..] != slot[body..] || slot[..8] != MAGIC {
+        let payload = slot.get(..body)?;
+        if body < 32 || ContentId::of(DIGEST_DOMAIN, payload).0.as_slice() != slot.get(body..)? || !payload.starts_with(&MAGIC) {
             return None;
         }
-        let mut r = Reader { bytes: &slot[..body], at: 8 };
+        let mut r = Reader { bytes: payload, at: 8 };
         let generation = Generation(r.u64()?);
         let (files, dirs, free) = (r.u32()?, r.u32()?, r.u32()?);
-        r.u32()?;
-        let mut head = Head {
-            generation,
-            files: Vec::with_capacity_in(files as usize, self.alloc),
-            dirs: Vec::with_capacity_in(dirs as usize, self.alloc),
-            free: Vec::with_capacity_in(free as usize, self.alloc),
-        };
+        // Even a correctly digested slot must prove its counts before allocating.
+        let minimum = u64::from(files) * 35 + u64::from(dirs) * 3 + u64::from(free) * 16;
+        if r.u32()? != 0 || minimum > (body - r.at).widen_to::<u64>() || generation == Generation::EMPTY {
+            return None;
+        }
+        // The decoded rows can be wider than their wire representation.
+        if core::alloc::Layout::array::<Placed>(files.widen_to::<usize>()).is_err()
+            || core::alloc::Layout::array::<FileName>(dirs.widen_to::<usize>()).is_err()
+        {
+            return None;
+        }
+        let mut runs = cap::Vec::with_capacity(files.widen_to::<usize>());
+        let trusted_free = if trusted { Some(cap::Vec::with_capacity(free.widen_to::<usize>())) } else { None };
+        let mut rows = BlockRows::new(self.rows.alloc, trusted_free);
+        rows.files.reserve_exact(files.widen_to::<usize>());
+        rows.dirs.reserve_exact(dirs.widen_to::<usize>());
         for _ in 0..files {
             let name = r.name()?;
             let (at, cap, len, modified_ns) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-            head.files.push(Placed { name, run: Run { at: DeviceAt(at), cap }, len, modified_ns, mapped: false });
+            if len > cap || len > (usize::MAX >> 1).widen_to::<u64>() || cap == 0 || at < self.limits.data_start().get()
+                || at % self.limits.align != 0 || cap % self.limits.align != 0
+                || at.checked_add(cap)? > self.limits.device_bytes
+                || rows.files.last().is_some_and(|prev| prev.name.as_str() >= name.as_str())
+            {
+                return None;
+            }
+            let run = Run { at: DeviceAt(at), cap };
+            runs.push(run);
+            rows.files.push(Placed { name, run, len, modified_ns, mapped: false });
+        }
+        runs.sort_unstable_by_key(|run| run.at);
+        if runs.iter().zip(runs.iter().skip(1)).any(|(a, b)| a.end() > b.at) {
+            return None;
         }
         for _ in 0..dirs {
-            head.dirs.push(r.name()?);
+            let name = r.name()?;
+            if rows.dirs.last().is_some_and(|prev| prev.as_str() >= name.as_str()) {
+                return None;
+            }
+            rows.dirs.push(name);
         }
         for _ in 0..free {
-            head.free.push(Run { at: DeviceAt(r.u64()?), cap: r.u64()? });
+            let (at, cap) = (r.u64()?, r.u64()?);
+            // Even a stale free map must describe addressable device ranges.
+            if at < self.limits.data_start().get() || at.checked_add(cap)? > self.limits.device_bytes {
+                return None;
+            }
+            if let Some(stored) = &mut rows.trusted_free {
+                stored.push(Run { at: DeviceAt(at), cap });
+            }
         }
-        Some(head)
+        if r.bytes.get(r.at..)?.iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        Some(Head { generation, rows })
     }
 
     // ---- effects ----
@@ -834,16 +971,39 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             | Effect::Remove { file, .. }
             | Effect::Map { file, .. } => [Some(file), None],
             Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => [Some(from), Some(to)],
-            _ => [None, None],
+            Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+            | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. }
+            | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Clone { .. }
+            | Effect::CopyData { .. } | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. }
+            | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+            | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+            | Effect::Flush { .. } | Effect::Timer { .. } | Effect::MapWrite { .. } | Effect::Spawn { .. }
+            | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. }
+            | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. }
+            | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. }
+            | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. }
+            | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. }
+            | Effect::Ancestors { .. } | Effect::Above { .. } | Effect::Allocate { .. } | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. } | Effect::TruncateExisting { .. }
+            | Effect::SyncExisting { .. } => [None, None],
         }
     }
 
     fn is_busy(&self, effect: &Effect) -> bool {
-        Self::names(effect).into_iter().flatten().any(|name| self.busy.iter().any(|it| it == name))
+        // A parked rename blocks both names, including the one not busy yet.
+        Self::names(effect).into_iter().flatten().any(|name| {
+            self.busy.contains(name) || self.parked_names.contains(name)
+        })
     }
 
     fn start(&mut self, effect: Effect) {
+        if let Some(name) = Self::names(&effect).into_iter().flatten().find(|name| name.as_str().len() > usize::from(u16::MAX)) {
+            return self.answer(effect.tag(), Done::Failed(IoError(format!("{name}: name exceeds superblock length field"))));
+        }
         if self.is_busy(&effect) {
+            for name in Self::names(&effect).into_iter().flatten() {
+                self.parked_names.insert(name.share());
+            }
             self.parked.push(effect);
             return;
         }
@@ -852,7 +1012,10 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Effect::ReadAll { file, tag } => match self.placed(&file) {
                 None => self.answer(tag, Done::Read(Vec::new())),
                 Some(p) => {
-                    let (at, len) = (p.run.within(0), p.len as usize);
+                    let Ok(len) = usize::try_from(p.len) else {
+                        return self.answer(tag, Done::Failed(IoError(format!("{file}: read exceeds addressable size"))));
+                    };
+                    let at = p.run.within(0);
                     self.inner_op(tag, Some(file), Then::Same, |device, own| Effect::Read { file: device, at: at.get(), len, tag: own });
                 }
             },
@@ -860,21 +1023,20 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 None => self.answer(tag, Done::Read(Vec::new())),
                 Some(p) if at >= p.len => self.answer(tag, Done::Read(Vec::new())),
                 Some(p) => {
-                    let (from, len) = (p.run.within(at), len.min((p.len - at) as usize));
+                    let (from, len) = (p.run.within(at), len.min((p.len - at).saturate::<usize>()));
                     self.inner_op(tag, Some(file), Then::Same, |device, own| Effect::Read { file: device, at: from.get(), len, tag: own });
                 }
             },
             Effect::Map { file, extent, tag } => {
-                let Ok(n) = self.find(&file) else {
+                let Some(p) = self.at(&file).and_then(|n| self.rows.files.get_mut(n)) else {
                     // alloc: an error's message.
                     return self.answer(tag, Done::Failed(IoError(format!("{file}: no such file to map (OverBlock, D182)"))));
                 };
-                let p = &mut self.files[n];
                 let (at, len) = match extent {
                     Extent::Whole => (0, p.len),
                     Extent::Range { at, len } => (at, len),
                 };
-                if at.checked_add(len).is_none_or(|end| end > p.len) {
+                if at.checked_add(len).map_or(true, |end| end > p.len) {
                     let have = p.len;
                     // alloc: an error's message.
                     let why = format!("{file}: a mapping of {len} bytes at {at} runs past the file's end at {have}: a range is mapped only inside the file");
@@ -900,16 +1062,16 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Effect::Remove { file, tag } => {
                 match self.at(&file) {
                     Some(at) => {
-                        let old = self.files.remove(at);
+                        let old = self.rows.files.remove_shift(at);
                         self.drop_run(old.run, old.mapped);
                     }
                     None => {
                         // A folder with nothing under it goes; one with files stays, as a
                         // file system refuses to remove it (the store removes files).
                         let prefix = file.as_str();
-                        let under = self.files.iter().any(|it| it.name.as_str().strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')));
+                        let under = self.rows.files.iter().any(|it| it.name.as_str().strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')));
                         if !under {
-                            self.dirs.retain(|it| it != &file);
+                            self.rows.dirs.retain_mut(|it| it != &file);
                         }
                     }
                 }
@@ -936,20 +1098,22 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let own = self.tag();
         if let Some(file) = &file {
             // clone: a name, a refcount.
-            self.busy.push(file.share());
+            self.busy.insert(file.share());
         }
         // clone: a name, a refcount.
         self.out.push(make(self.device.share(), own));
-        self.ops.push(Op { own: own.0, outer, file, then });
+        self.rows.submit_op(Op { own: own.0, outer, file, then });
     }
 
     fn write_at(&mut self, file: FileName, at: u64, bytes: Vec<u8>, done: Done, tag: Tag) {
-        let need = at + bytes.len() as u64;
+        let (Ok(offset), Some(need)) = (usize::try_from(at), at.checked_add(bytes.len().widen_to::<u64>()).filter(|n| *n <= (usize::MAX >> 1).widen_to::<u64>())) else {
+            return self.answer(tag, Done::Failed(IoError(format!("{file}: write of {} bytes at {at} exceeds addressable size", bytes.len()))));
+        };
         let found = self.placed(&file).map(|p| (p.run, p.len));
         match found {
             None => match self.alloc(&file, need) {
                 Ok(run) => {
-                    let mut whole = vec![0u8; at as usize];
+                    let mut whole = vec![0u8; offset];
                     whole.extend_from_slice(&bytes);
                     let change = Change::Placed { run, len: need };
                     // clone: a name, a refcount.
@@ -959,12 +1123,15 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 }
                 Err(why) => self.refuse(tag, why),
             },
-            Some((run, len)) if need <= run.cap => {
+            Some((run, len)) if need <= run.cap && !self.placed(&file).is_some_and(|p| p.mapped) => {
                 // Past the end: the gap written zeros, so a reused run shows none of its last
                 // file's bytes.
                 let (from, bytes) = match at > len {
                     true => {
-                        let mut padded = vec![0u8; (at - len) as usize];
+                        let Ok(gap) = usize::try_from(at - len) else {
+                            return self.answer(tag, Done::Failed(IoError(format!("{file}: write gap exceeds addressable size"))));
+                        };
+                        let mut padded = vec![0u8; gap];
                         padded.extend_from_slice(&bytes);
                         (len, padded)
                     }
@@ -976,46 +1143,53 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                     Effect::WriteAt { file: device, at: run.within(from).get(), bytes, tag: own }
                 });
             }
-            Some(had) => self.move_file(file, had, Edit::At { at, bytes }, done, tag),
+            Some(had) => self.move_file(file, had, Edit::At { at: offset, bytes }, done, tag),
         }
     }
 
     fn truncate(&mut self, file: FileName, len: u64, tag: Tag) {
+        let (Ok(size), true) = (usize::try_from(len), len <= (usize::MAX >> 1).widen_to::<u64>()) else {
+            return self.answer(tag, Done::Failed(IoError(format!("{file}: length {len} exceeds addressable size"))));
+        };
         let found = self.placed(&file).map(|p| (p.run, p.len));
         match found {
             None => match self.alloc(&file, len) {
                 Ok(run) if len == 0 => {
-                    self.place(file, run, 0);
+                    if let Err(why) = self.place(file, run, 0) { return self.answer(tag, Done::Failed(why)); }
                     self.answer(tag, Done::Truncated);
                 }
                 Ok(run) => {
                     let change = Change::Placed { run, len };
                     // clone: a name, a refcount.
                     self.inner_op(tag, Some(file.share()), Then::Landed { file, change, done: Done::Truncated, flip: false }, |device, own| {
-                        Effect::WriteAt { file: device, at: run.within(0).get(), bytes: vec![0u8; len as usize], tag: own }
+                        Effect::WriteAt { file: device, at: run.within(0).get(), bytes: vec![0u8; size], tag: own }
                     });
                 }
                 Err(why) => self.refuse(tag, why),
             },
             Some((_, had)) if len <= had => {
-                if let Some(at) = self.at(&file) {
-                    self.files[at].len = len;
-                }
+                let Some(p) = self.at(&file).and_then(|at| self.rows.files.get_mut(at)) else {
+                    return self.answer(tag, Done::Failed(IoError(format!("{file}: no placement to truncate"))));
+                };
+                p.len = len;
                 self.answer(tag, Done::Truncated);
             }
-            Some((run, had)) if len <= run.cap => {
+            Some((run, had)) if len <= run.cap && !self.placed(&file).is_some_and(|p| p.mapped) => {
+                let Ok(gap) = usize::try_from(len - had) else {
+                    return self.answer(tag, Done::Failed(IoError(format!("{file}: growth exceeds addressable size"))));
+                };
                 let change = Change::Grew { len };
                 // clone: a name, a refcount.
                 self.inner_op(tag, Some(file.share()), Then::Landed { file, change, done: Done::Truncated, flip: false }, |device, own| {
-                    Effect::WriteAt { file: device, at: run.within(had).get(), bytes: vec![0u8; (len - had) as usize], tag: own }
+                    Effect::WriteAt { file: device, at: run.within(had).get(), bytes: vec![0u8; gap], tag: own }
                 });
             }
-            Some(had) => self.move_file(file, had, Edit::Len(len), Done::Truncated, tag),
+            Some(had) => self.move_file(file, had, Edit::Len(size), Done::Truncated, tag),
         }
     }
 
     fn write_whole(&mut self, file: FileName, bytes: Vec<u8>, durable: bool, tag: Tag) {
-        let len = bytes.len() as u64;
+        let len = bytes.len().widen_to::<u64>();
         match self.alloc(&file, len) {
             Ok(run) => {
                 let change = Change::Placed { run, len };
@@ -1028,18 +1202,29 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         }
     }
 
-    /// `file` (at `run`, `len` long) moved whole to a new run of twice its capacity (or what
-    /// `edit` needs, if more), `edit` applied.
+    /// Copy the file and apply the edit. Prefer doubled capacity on growth, but
+    /// do not require spare space when only the resulting contents fit.
     fn move_file(&mut self, file: FileName, (run, len): (Run, u64), edit: Edit, done: Done, tag: Tag) {
-        let need = match &edit {
-            Edit::At { at, bytes } => at + bytes.len() as u64,
-            Edit::Len(len) => *len,
+        let Ok(read_len) = usize::try_from(len) else {
+            return self.answer(tag, Done::Failed(IoError(format!("{file}: move exceeds addressable size"))));
         };
-        match self.alloc(&file, need.max(2 * run.cap)) {
+        // write_at checked the complete range before passing the edit here.
+        let need = match &edit {
+            Edit::At { at, bytes } => *at + bytes.len(),
+            Edit::Len(len) => *len,
+        }.widen_to::<u64>();
+        // A mapped extent is immutable even across shrink and regrowth.
+        let capacity = if need <= run.cap { run.cap } else { need.max(run.cap.saturating_mul(2)) };
+        let minimum = len.max(need);
+        let allocation = match self.alloc(&file, capacity) {
+            Err(BottomError::Full { .. }) if capacity > minimum => self.alloc(&file, minimum),
+            result => result,
+        };
+        match allocation {
             Ok(to) => {
                 // clone: a name, a refcount.
-                self.inner_op(tag, Some(file.share()), Then::Moving { file, to, edit, done, flip: false }, |device, own| {
-                    Effect::Read { file: device, at: run.within(0).get(), len: len as usize, tag: own }
+                self.inner_op(tag, Some(file.share()), Then::Moving { file, to, expected: len, edit, done, flip: false }, |device, own| {
+                    Effect::Read { file: device, at: run.within(0).get(), len: read_len, tag: own }
                 });
             }
             Err(why) => self.refuse(tag, why),
@@ -1051,16 +1236,17 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             // alloc: an error's message.
             return self.answer(tag, Done::Failed(IoError(format!("{from}: no such file to rename to {to} (OverBlock, D182)"))));
         };
-        let mut moved = self.files.remove(at);
+        let mut moved = self.rows.files.remove_shift(at);
         if let Some(over) = self.at(&to) {
-            let old = self.files.remove(over);
+            let old = self.rows.files.remove_shift(over);
             self.drop_run(old.run, old.mapped);
         }
         self.add_dirs(&to);
         moved.name = to;
         moved.modified_ns = self.inner.wall_ns();
         if let Err(slot) = self.find(&moved.name) {
-            self.files.insert(slot, moved);
+            let owner = Erased::new(self.rows.alloc);
+            with (alloc = owner.handle()) { self.rows.files.insert_shift(slot, moved); }
         }
         match durable {
             true => self.flip(tag, Done::Renamed),
@@ -1074,19 +1260,19 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             None => true,
             Some(prefix) => name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/')),
         };
-        if let Some(prefix) = prefix
-            && !self.dirs.iter().any(|it| it.as_str() == prefix)
-        {
-            // alloc: an error's message.
-            return self.answer(tag, Done::Failed(IoError(format!("{prefix}: no such folder to list (OverBlock, D182)"))));
+        if let Some(prefix) = prefix {
+            if !self.rows.dirs.iter().any(|it| it.as_str() == prefix) {
+                // alloc: an error's message.
+                return self.answer(tag, Done::Failed(IoError(format!("{prefix}: no such folder to list (OverBlock, D182)"))));
+            }
         }
         // Done::Listed's vector is blaze-core's process-heap one.
         let mut listed: Vec<(FileName, Meta)> = Vec::new();
-        for it in self.dirs.iter().filter(|it| under(it.as_str())) {
+        for it in self.rows.dirs.iter().filter(|it| under(it.as_str())) {
             // clone: a name, a refcount.
             listed.push((it.share(), Meta { len: 0, dir: true, modified_ns: 0, changed_ns: 0, ino: 0, dev: 0 }));
         }
-        for it in self.files.iter().filter(|it| under(it.name.as_str())) {
+        for it in self.rows.files.iter().filter(|it| under(it.name.as_str())) {
             let ino = it.run.at.get() / self.limits.align + 1;
             let meta = Meta { len: it.len, dir: false, modified_ns: it.modified_ns, changed_ns: it.modified_ns, ino, dev: 0 };
             // clone: a name, a refcount.
@@ -1104,39 +1290,65 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     /// `done` for `tag` once a flip that starts after now is durable.
     fn flip(&mut self, tag: Tag, done: Done) {
-        if let Some(last) = self.flips.last_mut()
-            && last.stage == Stage::Queued
-        {
-            last.waiters.push((tag, done));
-            return;
+        let owner = Erased::new(self.rows.alloc);
+        with (alloc = owner.handle()) {
+            if let Some(last) = self.rows.flips.last_mut().filter(|last| matches!(last.stage, Stage::Queued)) {
+                last.waiters.push((tag, done));
+                return;
+            }
+            self.rows.flips.reserve(1);
+            let mut waiters = cap::Vec::new();
+            waiters.push((tag, done));
+            // Its generation and target slot are chosen when it starts, not now.
+            self.rows.flips.push(Flip { generation: Generation::EMPTY, slot_index: 0, stage: Stage::Queued, waiters });
         }
-        let mut waiters = Vec::new_in(self.alloc);
-        waiters.push((tag, done));
-        // Its generation is the next one free when it starts, not now.
-        self.flips.push(Flip { generation: Generation::EMPTY, stage: Stage::Queued, waiters });
-        if self.flips.len() == 1 {
+        if self.rows.flips.len() == 1 {
             self.start_flip();
         }
     }
 
     fn start_flip(&mut self) {
-        let Some(flip) = self.flips.first_mut() else { return };
-        flip.generation = self.next;
-        flip.stage = Stage::SyncData;
+        if self.rows.flips.is_empty() {
+            return;
+        }
+        let generation = self.next;
+        if generation.0 == u64::MAX {
+            return self.end_flip(Err(IoError(format!("{}: superblock generation exhausted", self.device))));
+        }
+        let slot_index = self.durable_slot ^ 1;
+        // Snapshot and encode the live table BEFORE emitting `Effect::Sync`: any write that lands
+        // while `SyncData` is in flight is not covered by this sync and must wait for the next
+        // flip instead of slipping into this superblock.
+        let owner = Erased::new(self.rows.alloc);
+        let encoded = with (alloc = owner.handle()) { self.encode(generation) };
+        let slot = match encoded {
+            Ok(slot) => slot,
+            // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
+            // after its words were read.
+            Err(why) => {
+                self.end_flip(Err(why.into_io()));
+                return;
+            }
+        };
+        let Some(flip) = self.rows.flips.first_mut() else { return };
+        flip.generation = generation;
+        flip.slot_index = slot_index;
+        flip.stage = Stage::SyncData { slot };
         self.next = self.next.next();
         self.mark();
         let own = self.tag();
         // clone: a name, a refcount.
         self.out.push(Effect::Sync { file: self.device.share(), tag: own });
-        self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
+        self.rows.submit_op(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
     }
 
     fn flip_step(&mut self, done: Done) {
-        let Some(flip) = self.flips.first() else { return };
-        let (generation, stage) = (flip.generation, flip.stage);
-        let ok = match (stage, &done) {
-            (Stage::SyncData | Stage::SyncSlot, Done::Synced) | (Stage::Slot, Done::Written) => true,
-            _ => false,
+        let Some(flip) = self.rows.flips.first_mut() else { return };
+        let (generation, slot_index) = (flip.generation, flip.slot_index);
+        let ok = match &flip.stage {
+            Stage::SyncData { .. } | Stage::SyncSlot => matches!(done, Done::Synced),
+            Stage::Slot => matches!(done, Done::Written),
+            Stage::Queued => false,
         };
         if !ok {
             let why = match done {
@@ -1146,28 +1358,24 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             };
             return self.end_flip(Err(why));
         }
+        let stage = core::mem::replace(&mut flip.stage, Stage::Queued);
         match stage {
-            Stage::SyncData => match self.encode(generation) {
-                Ok(slot) => {
-                    let (at, bytes) = match self.plant.has(BottomPlant::BothSlotsInOneStep) {
-                        true => {
-                            // clone: the plant's second copy of the slot.
-                            let mut both = slot.clone();
-                            both.extend_from_slice(&slot);
-                            (0, both)
-                        }
-                        false => (self.slot_at(generation), slot),
-                    };
-                    self.set_stage(Stage::Slot);
-                    let own = self.tag();
-                    // clone: a name, a refcount.
-                    self.out.push(Effect::WriteAt { file: self.device.share(), at, bytes, tag: own });
-                    self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
-                }
-                // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
-                // after its words were read.
-                Err(why) => self.end_flip(Err(why.into_io())),
-            },
+            Stage::SyncData { slot } => {
+                let (at, bytes) = match self.plant.has(BottomPlant::BothSlotsInOneStep) {
+                    true => {
+                        // clone: the plant's second copy of the slot.
+                        let mut both = slot.clone();
+                        both.extend_from_slice(&slot);
+                        (0, both)
+                    }
+                    false => (self.slot_at(slot_index), slot),
+                };
+                self.set_stage(Stage::Slot);
+                let own = self.tag();
+                // clone: a name, a refcount.
+                self.out.push(Effect::WriteAt { file: self.device.share(), at, bytes, tag: own });
+                self.rows.submit_op(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
+            }
             // Under the plant too: its one write held both slots, and one sync follows it.
             Stage::Slot => {
                 self.set_stage(Stage::SyncSlot);
@@ -1175,8 +1383,9 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             }
             Stage::SyncSlot => {
                 self.durable = generation;
+                self.durable_slot = slot_index;
                 let durable = self.durable;
-                self.dropped.retain(|it| it.after.is_none_or(|after| after > durable));
+                self.rows.dropped.retain_mut(|it| it.after.map_or(true, |after| after > durable));
                 self.end_flip(Ok(()));
             }
             Stage::Queued => {}
@@ -1184,7 +1393,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn set_stage(&mut self, stage: Stage) {
-        if let Some(flip) = self.flips.first_mut() {
+        if let Some(flip) = self.rows.flips.first_mut() {
             flip.stage = stage;
         }
     }
@@ -1193,19 +1402,24 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         let own = self.tag();
         // clone: a name, a refcount.
         self.out.push(Effect::Sync { file: self.device.share(), tag: own });
-        self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
+        self.rows.submit_op(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
     }
 
     fn end_flip(&mut self, how: Result<(), IoError>) {
-        let flip = self.flips.remove(0);
-        for (tag, done) in flip.waiters {
-            let done = match &how {
-                Ok(()) => done,
-                Err(why) => Done::Failed(why.clone()),
-            };
-            self.ready.push(Completion { tag, done });
+        let owner = Erased::new(self.rows.alloc);
+        with (alloc = owner.handle()) {
+            let mut flip = self.rows.flips.remove_shift(0);
+            // Pop in submission order.
+            flip.waiters.reverse();
+            while let Some((tag, done)) = flip.waiters.pop() {
+                let done = match &how {
+                    Ok(()) => done,
+                    Err(why) => Done::Failed(why.clone()),
+                };
+                self.ready.push(Completion { tag, done });
+            }
         }
-        if !self.flips.is_empty() {
+        if !self.rows.flips.is_empty() {
             self.start_flip();
         }
     }
@@ -1218,16 +1432,14 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             self.ready.push(completion);
             return;
         }
-        let Some(at) = self.ops.iter().position(|it| it.own == completion.tag.0) else {
+        let Some(at) = self.rows.ops.iter().position(|it| it.own == completion.tag.0) else {
             // The open's own (none in flight after it) or a stray: nothing waits on it.
             return;
         };
-        let op = self.ops.swap_remove(at);
+        let op = self.rows.ops.remove_swap(at);
         let done = completion.done;
         if let Some(file) = &op.file {
-            if let Some(at) = self.busy.iter().position(|it| it == file) {
-                self.busy.swap_remove(at);
-            }
+            self.busy.remove(file);
         }
         match op.then {
             Then::Same => self.ready.push(Completion { tag: op.outer, done }),
@@ -1235,14 +1447,18 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Then::Landed { file, change, done: then, flip } => match done {
                 Done::Written => {
                     match change {
-                        Change::Placed { run, len } => self.place(file, run, len),
+                        Change::Placed { run, len } => {
+                            if let Err(why) = self.place(file, run, len) {
+                                return self.answer(op.outer, Done::Failed(why));
+                            }
+                        }
                         Change::Grew { len } => {
                             let modified_ns = self.inner.wall_ns();
-                            if let Some(at) = self.at(&file) {
-                                let p = &mut self.files[at];
-                                p.len = p.len.max(len);
-                                p.modified_ns = modified_ns;
-                            }
+                            let Some(p) = self.at(&file).and_then(|at| self.rows.files.get_mut(at)) else {
+                                return self.answer(op.outer, Done::Failed(IoError(format!("{file}: no placement to grow"))));
+                            };
+                            p.len = p.len.max(len);
+                            p.modified_ns = modified_ns;
                         }
                     }
                     match flip {
@@ -1252,25 +1468,33 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 }
                 failed => {
                     if let Change::Placed { run, .. } = change {
-                        self.reserved.retain(|it| *it != run);
+                        self.rows.reserved.retain_mut(|it| *it != run);
                     }
                     self.ready.push(Completion { tag: op.outer, done: failed });
                 }
             },
-            Then::Moving { file, to, edit, done: then, flip } => match done {
+            Then::Moving { file, to, expected, edit, done: then, flip } => match done {
                 Done::Read(mut bytes) => {
+                    if bytes.len().widen_to::<u64>() != expected {
+                        self.rows.reserved.retain_mut(|it| *it != to);
+                        return self.answer(op.outer, Done::Failed(IoError(format!("{file}: moving {expected} bytes read {}", bytes.len()))));
+                    }
                     let len = match edit {
                         Edit::At { at, bytes: new } => {
-                            let end = at as usize + new.len();
+                            let end = at + new.len();
                             if bytes.len() < end {
                                 bytes.resize(end, 0);
                             }
-                            bytes[at as usize..end].copy_from_slice(&new);
-                            bytes.len() as u64
+                            let Some(dest) = bytes.get_mut(at..end) else {
+                                self.rows.reserved.retain_mut(|it| *it != to);
+                                return self.answer(op.outer, Done::Failed(IoError(format!("{file}: invalid move range {at}..{end}"))));
+                            };
+                            dest.copy_from_slice(&new);
+                            bytes.len().widen_to::<u64>()
                         }
                         Edit::Len(len) => {
-                            bytes.resize(len as usize, 0);
-                            len
+                            bytes.resize(len, 0);
+                            len.widen_to::<u64>()
                         }
                     };
                     let change = Change::Placed { run: to, len };
@@ -1280,7 +1504,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                     });
                 }
                 failed => {
-                    self.reserved.retain(|it| *it != to);
+                    self.rows.reserved.retain_mut(|it| *it != to);
                     self.ready.push(Completion { tag: op.outer, done: failed });
                 }
             },
@@ -1293,6 +1517,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             return;
         }
         let parked = core::mem::take(&mut self.parked);
+        self.parked_names.clear();
         for effect in parked {
             self.start(effect);
         }
@@ -1369,9 +1594,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> Bottom for OverBlo
 
 struct Head<A: Allocator + Copy> {
     generation: Generation,
-    files: Vec<Placed, A>,
-    dirs: Vec<FileName, A>,
-    free: Vec<Run, A>,
+    rows: BlockRows<A>,
 }
 
 struct Reader<'b> {
@@ -1388,24 +1611,28 @@ impl Reader<'_> {
     }
 
     fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(*self.take(8)?.first_chunk::<8>()?))
+        Some(u64::from_le_bytes(*crate::prefix::<8>(self.take(8)?)?))
     }
 
     fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(*self.take(4)?.first_chunk::<4>()?))
+        Some(u32::from_le_bytes(*crate::prefix::<4>(self.take(4)?)?))
     }
 
     fn name(&mut self) -> Option<FileName> {
-        let len = u16::from_le_bytes(*self.take(2)?.first_chunk::<2>()?) as usize;
+        let len = usize::from(u16::from_le_bytes(*crate::prefix::<2>(self.take(2)?)?));
         // A slot's digest passed, so a name that is not UTF-8 is a slot OverBlock did not
         // write: `decode` reads it as no head (its `None`), as every other malformed field.
         FileName::new(super::utf8(self.take(len)?)?)
     }
 }
 
-fn put_name(slot: &mut Vec<u8>, name: &FileName) {
+fn put_name(slot: &mut Vec<u8>, name: &FileName, device: &FileName) -> Result<(), BottomError> {
     let spelled = name.as_str().as_bytes();
-    // A name is a path under the driver's root: far under 64 KiB.
-    slot.extend_from_slice(&(spelled.len() as u16).to_le_bytes());
+    let len = u16::try_from(spelled.len()).map_err(|why| BottomError::Inner {
+        device: device.share(), what: "encoding superblock name",
+        why: IoError(format!("{name}: {} bytes exceed superblock length field: {why}", spelled.len())),
+    })?;
+    slot.extend_from_slice(&len.to_le_bytes());
     slot.extend_from_slice(spelled);
+    Ok(())
 }

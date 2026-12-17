@@ -227,7 +227,7 @@ fn split_top_args_and_string_value_handle_raw_strings_and_char_literals() {
 
     let g = blaze_own::testing::heap().alloc();
 
-    // 1. `SplitTop` keeps raw strings (`r##"..."##`, `br#"..."#`, `cr##"..."##`), char/byte literals
+    // 1. `SplitTop` keeps raw strings (`r##"..."##`, `br#"..."#`, raw C strings), char/byte literals
     //    (without misreading lifetimes), and `=>`/`<` inside parens intact.
     let raw_cfg = r###"feature = "arrow", doc = r##"
 let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
@@ -242,13 +242,13 @@ other => { panic!("expected DecodeResult::Data, got: {other:?}") }
     assert!(parts[1].ends_with(r###""##"###), "parts[1]={:?}", parts[1]);
     assert_eq!(parts[2], "allow(dead_code)");
 
-    let byte_c_raw = r####"all(), doc = br#"a "b, c" d"#, doc = cr##"e "f, g" h"##, attr(',', '"', '\'', b',', for<'a> fn(&'a u8)), other(a < b, c => d), allow(unused)"####;
+    let byte_c_raw = "all(), doc = br#\"a \"b, c\" d\"#, doc = cr##\"e \"f, g\" h\"##, attr(',', '\"', '\\'', b',', for<'a> fn(&'a u8)), other(a < b, c => d), allow(unused)";
     let mut bparts = crate::guarded::GuardedVec::new_in(g);
     bparts.extend(SplitTop::new(byte_c_raw).map(str::trim));
     assert_eq!(bparts.len(), 6, "br#/cr#/char literals/lifetimes/=> must split cleanly: {bparts:?}");
     assert_eq!(bparts[0], "all()");
     assert_eq!(bparts[1], r###"doc = br#"a "b, c" d"#"###);
-    assert_eq!(bparts[2], r####"doc = cr##"e "f, g" h"##"####);
+    assert_eq!(bparts[2], "doc = cr##\"e \"f, g\" h\"##");
     assert_eq!(bparts[3], r#"attr(',', '"', '\'', b',', for<'a> fn(&'a u8))"#);
     assert_eq!(bparts[4], "other(a < b, c => d)");
     assert_eq!(bparts[5], "allow(unused)");

@@ -5,7 +5,7 @@
 //! and deterministic IEEE-754 quantization.
 
 use bstd::audio::Pcm;
-use blaze_own::{Alloc, DropWith, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::{
     TtsError,
@@ -99,6 +99,24 @@ impl<'a> DropWith<Alloc<'a>> for WavBuffer {
     }
 }
 
+/// Both directions require a nonzero frame size and a representable byte rate.
+struct FrameLayout {
+    block_align: u16,
+    byte_rate: u32,
+}
+
+impl FrameLayout {
+    fn try_new(pcm: Pcm, format: WavFormat) -> Option<Self> {
+        if pcm.rate == 0 || pcm.channels == 0 || pcm.channels > 8 {
+            return None;
+        }
+        // One to eight channels of two or four bytes each.
+        let block_align = pcm.channels * (format.bits_per_sample() / 8);
+        let byte_rate = pcm.rate.checked_mul(u32::from(block_align))?;
+        Some(Self { block_align, byte_rate })
+    }
+}
+
 /// Parsed RIFF/WAVE header fields for deterministic verification.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WavHeader {
@@ -119,12 +137,12 @@ impl WavHeader {
                 reason: "buffer shorter than 44-byte RIFF/WAVE header",
             });
         }
-        if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WAVE".as_slice()) {
             return Err(TtsError::InvalidWavHeader {
                 reason: "missing RIFF or WAVE magic",
             });
         }
-        if &bytes[12..16] != b"fmt " || &bytes[36..40] != b"data" {
+        if bytes.get(12..16) != Some(b"fmt ".as_slice()) || bytes.get(36..40) != Some(b"data".as_slice()) {
             return Err(TtsError::InvalidWavHeader {
                 reason: "missing fmt or data chunk tag",
             });
@@ -158,6 +176,20 @@ impl WavHeader {
                 reason: "bits_per_sample mismatches format tag",
             });
         }
+        let pcm = Pcm { rate, channels };
+        let layout = FrameLayout::try_new(pcm, format).ok_or(TtsError::InvalidWavHeader {
+            reason: "invalid rate, channel count or byte rate overflow",
+        })?;
+        if block_align != layout.block_align || byte_rate != layout.byte_rate {
+            return Err(TtsError::InvalidWavHeader {
+                reason: "block alignment or byte rate mismatches audio format",
+            });
+        }
+        if data_bytes % u32::from(layout.block_align) != 0 {
+            return Err(TtsError::InvalidWavHeader {
+                reason: "data chunk ends in a partial audio frame",
+            });
+        }
         let expected_riff = data_bytes.checked_add(36).ok_or(TtsError::InvalidWavHeader {
             reason: "RIFF chunk size overflow",
         })?;
@@ -166,13 +198,7 @@ impl WavHeader {
                 reason: "RIFF chunk size does not equal 36 + data_bytes",
             });
         }
-        let expected_total = usize::try_from(data_bytes)
-            .ok()
-            .and_then(|d| d.checked_add(WAV_HEADER_BYTES))
-            .ok_or(TtsError::InvalidWavHeader {
-                reason: "WAV total size overflow",
-            })?;
-        if bytes.len() != expected_total {
+        if usize::try_from(data_bytes) != Ok(bytes.len() - WAV_HEADER_BYTES) {
             return Err(TtsError::InvalidWavHeader {
                 reason: "buffer length does not match 44 + data_bytes",
             });
@@ -180,7 +206,7 @@ impl WavHeader {
 
         Ok(Self {
             format,
-            pcm: Pcm { rate, channels },
+            pcm,
             byte_rate,
             block_align,
             bits_per_sample,
@@ -191,40 +217,29 @@ impl WavHeader {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, TtsError> {
-    let slice = bytes
-        .get(off..off + 2)
-        .ok_or(TtsError::InvalidWavHeader {
-            reason: "truncated u16 header field",
-        })?;
-    let arr: [u8; 2] = slice.try_into().map_err(|_| TtsError::InvalidWavHeader {
-        reason: "invalid u16 header slice",
-    })?;
-    Ok(u16::from_le_bytes(arr))
+    let Some(&[a, b, ..]) = bytes.get(off..) else {
+        return Err(TtsError::InvalidWavHeader { reason: "truncated u16 header field" });
+    };
+    Ok(u16::from_le_bytes([a, b]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, TtsError> {
-    let slice = bytes
-        .get(off..off + 4)
-        .ok_or(TtsError::InvalidWavHeader {
-            reason: "truncated u32 header field",
-        })?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| TtsError::InvalidWavHeader {
-        reason: "invalid u32 header slice",
-    })?;
-    Ok(u32::from_le_bytes(arr))
+    let Some(&[a, b, c, d, ..]) = bytes.get(off..) else {
+        return Err(TtsError::InvalidWavHeader { reason: "truncated u32 header field" });
+    };
+    Ok(u32::from_le_bytes([a, b, c, d]))
 }
 
 /// Deterministically encodes interleaved `f32` audio samples (`[-1.0, 1.0]`) into a RIFF/WAVE
-/// buffer using explicit `alloc`.
+/// buffer using explicit `alloc`. Non-finite and subnormal samples encode as silence.
 pub fn encode_wav(
     samples: &[f32],
     opts: WavEncodeOpts,
 ) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
     let rate = opts.pcm.rate;
     let channels = opts.pcm.channels;
-    if rate == 0 || channels == 0 || channels > 8 {
-        return Err(TtsError::InvalidAudioFormat { rate, channels });
-    }
+    let FrameLayout { block_align, byte_rate } = FrameLayout::try_new(opts.pcm, opts.format)
+        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
     let ch_usize = usize::from(channels);
     if samples.len() % ch_usize != 0 {
         return Err(TtsError::InvalidAudioFormat { rate, channels });
@@ -241,55 +256,47 @@ pub fn encode_wav(
         .checked_add(36)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
 
-    let bps_u16 = u16::try_from(bytes_per_sample)
-        .map_err(|_| TtsError::InvalidAudioFormat { rate, channels })?;
-    let block_align = channels
-        .checked_mul(bps_u16)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let byte_rate = rate
-        .checked_mul(u32::from(block_align))
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-
     let total_bytes = WAV_HEADER_BYTES
         .checked_add(data_bytes_usize)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let mut out = Vec::with_capacity(total_bytes);
+    let out = Vec::try_with_capacity(total_bytes).map_err(TtsError::Allocation)?;
+    let mut out = LinearGuard::new(out, |v| v.drop_with(alloc));
+    let mut append = |bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(TtsError::Allocation);
 
     // RIFF header (12 bytes)
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_chunk_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
+    append(b"RIFF")?;
+    append(&riff_chunk_size.to_le_bytes())?;
+    append(b"WAVE")?;
 
     // fmt subchunk (24 bytes)
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&opts.format.format_tag().to_le_bytes());
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&opts.format.bits_per_sample().to_le_bytes());
+    append(b"fmt ")?;
+    append(&16u32.to_le_bytes())?;
+    append(&opts.format.format_tag().to_le_bytes())?;
+    append(&channels.to_le_bytes())?;
+    append(&rate.to_le_bytes())?;
+    append(&byte_rate.to_le_bytes())?;
+    append(&block_align.to_le_bytes())?;
+    append(&opts.format.bits_per_sample().to_le_bytes())?;
 
     // data subchunk header (8 bytes)
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
+    append(b"data")?;
+    append(&data_bytes.to_le_bytes())?;
 
     // Deterministic sample payload
     match opts.format {
         WavFormat::Pcm16 => {
             for &s in samples {
                 let q = f32_to_i16_pcm(s);
-                out.extend_from_slice(&q.to_le_bytes());
+                append(&q.to_le_bytes())?;
             }
         }
         WavFormat::Float32 => {
             for &s in samples {
                 let clean = f32_clamp(f32_sanitize(s), -1.0, 1.0);
-                let canon = if clean == 0.0 { 0.0_f32 } else { clean };
-                out.extend_from_slice(&canon.to_le_bytes());
+                append(&clean.to_le_bytes())?;
             }
         }
     }
 
-    Ok(WavBuffer { bytes: out })
+    Ok(WavBuffer { bytes: LinearGuard::dismiss(out) })
 }

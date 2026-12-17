@@ -47,7 +47,7 @@ use blaze_lir::{Builder, Flags, Full, Func, Ty, VerifyError, View};
 use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
-use super::*;
+use super::{BUDGET, Content, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, lang_shelf, stdout, write};
 
 use crate::engine_run_answer::EngineAnswer;
 use crate::run_ids::{Answer, BodyScratch, Checked as Verdict, NotRunnable};
@@ -154,7 +154,7 @@ pub(super) fn groups(noted: &[Noted]) -> std::vec::Vec<(std::string::String, usi
     for one in grouped {
         match out.last_mut() {
             Some((of, count)) if *of == one.of => *count += 1,
-            _ => out.push((one.of.clone(), 1)),
+            Some(_) | None => out.push((one.of.clone(), 1)),
         }
     }
     out
@@ -442,7 +442,13 @@ impl Ran {
     pub(super) fn refused(&self) -> &Refused {
         match &self.exit {
             Exit::Refused(why) => why,
-            _ => panic!("a run that should have been refused at a call\n{}", self.said()),
+            Exit::Code(_)
+            | Exit::OutOfFuel
+            | Exit::Trapped(_)
+            | Exit::Undefined { .. }
+            | Exit::NotAStatus { .. }
+            | Exit::Unsupported(_)
+            | Exit::NotRun(_) => panic!("a run that should have been refused at a call\n{}", self.said()),
         }
     }
 }
@@ -595,7 +601,10 @@ fn exit_of<A: Allocator>(outcome: Outcome<A>) -> Exit {
     match outcome {
         Outcome::Returned(values) => match values[..] {
             [] => Exit::Code(0),
-            [Val::Int(bits)] => Exit::Code(bits as u32 as i32),
+            [Val::Int(bits)] => {
+                let [a, b, c, d, ..] = bits.to_le_bytes();
+                Exit::Code(i32::from_le_bytes([a, b, c, d]))
+            }
             _ => Exit::NotAStatus { values: values.len() },
         },
         Outcome::Trapped(trap) => Exit::Trapped(trap),
@@ -617,7 +626,13 @@ fn least_fuel(once: &dyn Fn(u64) -> Exit, ceiling: u64) -> u64 {
         let mid = lo + (hi - lo) / 2;
         match once(mid) {
             Exit::OutOfFuel => lo = mid,
-            _ => hi = mid,
+            Exit::Code(_)
+            | Exit::Trapped(_)
+            | Exit::Undefined { .. }
+            | Exit::NotAStatus { .. }
+            | Exit::Refused(_)
+            | Exit::Unsupported(_)
+            | Exit::NotRun(_) => hi = mid,
         }
     }
     hi
@@ -641,7 +656,13 @@ pub(super) fn run_lir<A: Allocator + Clone, S: LirSource<A>>(source: &mut S, run
     let first = once(run.fuel);
     let used = match first {
         Exit::OutOfFuel => run.fuel,
-        _ => {
+        Exit::Code(_)
+        | Exit::Trapped(_)
+        | Exit::Undefined { .. }
+        | Exit::NotAStatus { .. }
+        | Exit::Refused(_)
+        | Exit::Unsupported(_)
+        | Exit::NotRun(_) => {
             let used = least_fuel(&once, run.fuel);
             let again = once(used);
             assert_eq!(again, first, "the run at its least fuel {used} ended otherwise than at its fuel {}", run.fuel);

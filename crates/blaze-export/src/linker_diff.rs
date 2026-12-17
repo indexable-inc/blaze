@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
+use crate::par::usize_to_u64;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use core::fmt;
@@ -20,6 +21,7 @@ pub enum BinaryFormat {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiffError {
+    Allocation { field: &'static str, cause: blaze_own::AllocFailure },
     Integer { field: &'static str, cause: core::num::TryFromIntError },
     Encoding { field: &'static str, cause: core::str::Utf8Error },
     ExportTrieLeb(blaze_leb128::LebError),
@@ -31,6 +33,7 @@ pub enum DiffError {
 impl fmt::Display for DiffError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation { field, cause } => write!(out, "allocating {field}: {cause}"),
             Self::Integer { field, cause } => write!(out, "malformed {field}: {cause}"),
             Self::Encoding { field, cause } => write!(out, "malformed {field}: {cause}"),
             Self::ExportTrieLeb(cause) => write!(out, "malformed Mach-O export trie ULEB128: {cause}"),
@@ -139,7 +142,7 @@ impl BinaryImage {
         self.sections.iter().any(|section| {
             let full = section.name.as_str();
             full == name || (self.format == BinaryFormat::MachO64
-                && full.rsplit_once(',').is_some_and(|(_, tail)| tail == name))
+                && full.rsplit_once(',').map_or(false, |(_, tail)| tail == name))
         })
     }
 
@@ -158,7 +161,7 @@ impl BinaryImage {
     pub fn enclosing_symbol_for_vaddr(&self, vaddr: u64) -> Option<&str> {
         self.symbols.iter().filter(|symbol| {
             symbol.kind != SymbolKind::Imported && !symbol.name.is_empty()
-                && vaddr.checked_sub(symbol.addr).is_some_and(|delta| delta < symbol.size.max(1))
+                && vaddr.checked_sub(symbol.addr).map_or(false, |delta| delta < symbol.size.max(1))
         }).max_by_key(|symbol| (symbol.addr, symbol.kind == SymbolKind::Exported))
             .map(|symbol| symbol.name.as_str())
     }
@@ -223,7 +226,9 @@ impl DropWith<Alloc<'_>> for DiffItem {
                 left_symbol.drop_with(alloc);
                 right_symbol.drop_with(alloc);
             }
-            _ => {}
+            Self::FormatMismatch | Self::MachineMismatch { .. } | Self::EntryMismatch { .. }
+            | Self::RelocAdded { .. } | Self::RelocRemoved { .. } | Self::UuidOrBuildIdMismatch
+            | Self::CodeSignatureMismatch | Self::FileContentMismatch { .. } => {}
         }
     }
 }
@@ -263,7 +268,7 @@ impl DiffReport {
                     let side = match (left_invalid, right_invalid) {
                         (true, true) => "both files",
                         (true, false) => "the left file",
-                        _ => "the right file",
+                        (false, true) | (false, false) => "the right file",
                     };
                     writeln!(out, "section {} is out of bounds in {side}", section.as_str())
                 }
@@ -305,7 +310,7 @@ pub fn parse_binary(bytes: &[u8], alloc: Alloc<'_>) -> Result<BinaryImage, DiffE
     let format = match bytes.get(..4) {
         Some(b"\xcf\xfa\xed\xfe") => BinaryFormat::MachO64,
         Some(b"\x7fELF") => BinaryFormat::Elf64,
-        _ => return Err(DiffError::UnknownFormat),
+        Some(_) | None => return Err(DiffError::UnknownFormat),
     };
     let mut image = LinearGuard::new(BinaryImage {
         format,
@@ -364,11 +369,16 @@ pub fn diff_images(
         if left.entry != right.entry {
             items.push(DiffItem::EntryMismatch { left: left.entry, right: right.entry });
         }
-        for name in left.dylibs.iter().filter(|name| !right.dylibs.contains(name)) {
-            items.push(DiffItem::DylibRemoved(String::from_str(name.as_str())));
-        }
-        for name in right.dylibs.iter().filter(|name| !left.dylibs.contains(name)) {
-            items.push(DiffItem::DylibAdded(String::from_str(name.as_str())));
+        for (source, other, added) in [(left, right, false), (right, left, true)] {
+            let mut names = blaze_hash::cap::Set::<&str>::with_capacity(other.dylibs.len());
+            for name in other.dylibs.iter() {
+                names.insert(name.as_str());
+            }
+            for name in source.dylibs.iter().filter(|name| !names.contains(&name.as_str())) {
+                let name = String::from_str(name.as_str());
+                items.push(if added { DiffItem::DylibAdded(name) } else { DiffItem::DylibRemoved(name) });
+            }
+            names.free();
         }
         diff_sections(left, left_bytes, right, right_bytes, &mut items);
         diff_symbols(&left.symbols, &right.symbols, &mut items);
@@ -385,7 +395,7 @@ pub fn diff_images(
         }
         if items.is_empty() && left_bytes != right_bytes {
             items.push(DiffItem::FileContentMismatch {
-                first_diff_offset: first_diff(left_bytes, right_bytes) as u64,
+                first_diff_offset: usize_to_u64(first_diff(left_bytes, right_bytes)),
             });
         }
     }
@@ -417,36 +427,40 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
     value: impl Fn(&'a T) -> V,
     mut compare: impl FnMut(Pair<'a, T>),
 ) using alloc: Alloc<'_> {
+    // Each existing row contributes exactly one key. Retain its original
+    // position as the tie-breaker and its reference for the merge.
     let mut left_keys = LinearGuard::new(Vec::with_capacity(left.len()), move |v| v.drop_with(alloc));
     let mut right_keys = LinearGuard::new(Vec::with_capacity(right.len()), move |v| v.drop_with(alloc));
     for (index, item) in left.iter().enumerate() {
-        left_keys.push((key(item), value(item), index));
+        left_keys.push(((key(item), value(item), index), item));
     }
     for (index, item) in right.iter().enumerate() {
-        right_keys.push((key(item), value(item), index));
+        right_keys.push(((key(item), value(item), index), item));
     }
-    left_keys.as_mut_slice().sort_unstable();
-    right_keys.as_mut_slice().sort_unstable();
-    let mut left_sorted = left_keys.as_slice();
-    let mut right_sorted = right_keys.as_slice();
+    left_keys.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    right_keys.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut left_sorted = left_keys.iter().map(|((k, _, _), row)| (*k, *row));
+    let mut right_sorted = right_keys.iter().map(|((k, _, _), row)| (*k, *row));
+    let mut l = left_sorted.next();
+    let mut r = right_sorted.next();
     loop {
-        let pair = match (left_sorted.split_first(), right_sorted.split_first()) {
-            (Some(((a, _, i), next_left)), Some(((b, _, j), next_right))) if a == b => {
-                left_sorted = next_left;
-                right_sorted = next_right;
-                Pair::Both(&left[*i], &right[*j])
+        let pair = match (l, r) {
+            (Some((a, left)), Some((b, right))) if a == b => {
+                l = left_sorted.next();
+                r = right_sorted.next();
+                Pair::Both(left, right)
             }
-            (Some(((a, _, i), next_left)), Some(((b, _, _), _))) if a < b => {
-                left_sorted = next_left;
-                Pair::Left(&left[*i])
+            (Some((a, left)), Some((b, _))) if a < b => {
+                l = left_sorted.next();
+                Pair::Left(left)
             }
-            (Some(((_, _, i), next_left)), None) => {
-                left_sorted = next_left;
-                Pair::Left(&left[*i])
+            (Some((_, left)), None) => {
+                l = left_sorted.next();
+                Pair::Left(left)
             }
-            (_, Some(((_, _, j), next_right))) => {
-                right_sorted = next_right;
-                Pair::Right(&right[*j])
+            (Some(_) | None, Some((_, right))) => {
+                r = right_sorted.next();
+                Pair::Right(right)
             }
             (None, None) => break,
         };
@@ -454,10 +468,57 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
     }
 }
 
+// Sweep in enclosing_symbol_for_vaddr priority order. A later start shadows
+// earlier symbols until it ends, even when their ranges overlap.
+fn symbol_spans<'a>(symbols: &'a [SymbolInfo]) -> Vec<(u64, u64, &'a SymbolInfo)> using alloc: Alloc<'_> {
+    let mut starts = Vec::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        if symbol.kind != SymbolKind::Imported && !symbol.name.is_empty() {
+            starts.push(((symbol.addr, symbol.kind == SymbolKind::Exported, index), symbol));
+        }
+    }
+    starts.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
+    let mut spans = Vec::new();
+    let mut stack = Vec::<(u64, &SymbolInfo)>::new();
+    let mut cursor = 0;
+    for &((start, _, _), symbol) in starts.iter() {
+        while let Some(&(last, owner)) = stack.last() {
+            if cursor < start && cursor <= last {
+                let end = last.min(start - 1);
+                spans.push((cursor, end, owner));
+                cursor = end + 1;
+            }
+            if last >= start {
+                break;
+            }
+            stack.pop();
+        }
+        cursor = start;
+        stack.push((start.saturating_add(symbol.size.saturating_sub(1)), symbol));
+    }
+    while let Some((last, owner)) = stack.pop() {
+        if cursor <= last {
+            spans.push((cursor, last, owner));
+            let Some(next) = last.checked_add(1) else { break };
+            cursor = next;
+        }
+    }
+    starts.free();
+    stack.free();
+    spans
+}
+
 fn diff_sections(
     left: &BinaryImage, left_bytes: &[u8], right: &BinaryImage, right_bytes: &[u8],
     items: &mut Vec<DiffItem>,
 ) using alloc: Alloc<'_> {
+    let mut left_spans = None;
+    let mut right_spans = None;
+    fn lookup<'a>(spans: &[(u64, u64, &'a SymbolInfo)], addr: u64) -> Option<&'a str> {
+        let at = spans.partition_point(|&(_, end, _)| end < addr);
+        let &(start, _, owner) = spans.get(at)?;
+        (start <= addr).then(|| owner.name.as_str())
+    }
     compare_by_key(&left.sections, &right.sections, |section| section.name.as_str(), |_| (), |pair| {
         let (a, b) = match pair {
             Pair::Both(a, b) => (a, b),
@@ -486,8 +547,11 @@ fn diff_sections(
         };
         if a.content_blake3 != b.content_blake3 && a_bytes != b_bytes {
             let offset = first_diff(a_bytes, b_bytes);
-            let left_symbol = || a.vaddr.checked_add(offset as u64).and_then(|addr| left.enclosing_symbol_for_vaddr(addr));
-            let right_symbol = || b.vaddr.checked_add(offset as u64).and_then(|addr| right.enclosing_symbol_for_vaddr(addr));
+            let first_diff_offset = usize_to_u64(offset);
+            let l = left_spans.get_or_insert_with(|| symbol_spans(&left.symbols));
+            let r = right_spans.get_or_insert_with(|| symbol_spans(&right.symbols));
+            let left_symbol = || a.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(l, addr));
+            let right_symbol = || b.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(r, addr));
             let symbol = if offset >= a_bytes.len() {
                 right_symbol().or_else(left_symbol)
             } else {
@@ -495,13 +559,15 @@ fn diff_sections(
             };
             items.push(DiffItem::SectionContentMismatch {
                 section: String::from_str(name),
-                first_diff_offset: offset as u64,
+                first_diff_offset,
                 left_byte: a_bytes.get(offset).copied(),
                 right_byte: b_bytes.get(offset).copied(),
                 symbol: symbol.map(|name| String::from_str(name)),
             });
         }
     });
+    if let Some(spans) = left_spans { spans.free(); }
+    if let Some(spans) = right_spans { spans.free(); }
 }
 
 fn diff_symbols(left: &[SymbolInfo], right: &[SymbolInfo], items: &mut Vec<DiffItem>) using alloc: Alloc<'_> {
@@ -541,6 +607,38 @@ fn diff_relocs(left: &[RelocInfo], right: &[RelocInfo], items: &mut Vec<DiffItem
     });
 }
 
+// One long string-table suffix can be referenced by every symbol or relocation.
+// Allow sharing, but bound the total expanded bytes before copying them.
+struct NameBudget(usize);
+
+impl NameBudget {
+    fn new(file: &[u8]) -> Self {
+        Self(file.len().saturating_mul(16))
+    }
+
+    fn charge(&mut self, len: usize) -> Result<(), DiffError> {
+        self.0 = self.0.checked_sub(len).ok_or(DiffError::Unsupported("expanded name bytes"))?;
+        Ok(())
+    }
+
+    // Dense pointer tables can bind the same mangled import every eight bytes.
+    // Keep this allowance local so short names cannot subsidize a long suffix.
+    fn charge_relocation(&mut self, len: usize) -> Result<(), DiffError> {
+        self.charge(len.saturating_sub(256))
+    }
+}
+
+// Nonempty half-open intervals, sorted separately for file and VM space.
+fn disjoint(spans: &mut [(bool, u64, u64)], field: &'static str) -> Result<(), DiffError> {
+    spans.sort_unstable();
+    if spans.iter().zip(spans.iter().skip(1)).any(|(prev, next)| {
+        prev.0 == next.0 && prev.2 > next.1
+    }) {
+        return Err(DiffError::Malformed(field));
+    }
+    Ok(())
+}
+
 fn range<'a>(bytes: &'a [u8], offset: u64, len: u64, field: &'static str) -> Result<&'a [u8], DiffError> {
     let start = usize::try_from(offset).map_err(|cause| DiffError::Integer { field, cause })?;
     let end = offset.checked_add(len).ok_or(DiffError::Malformed(field))?;
@@ -555,14 +653,15 @@ fn tail<'a>(bytes: &'a [u8], offset: u64, field: &'static str) -> Result<&'a [u8
 
 fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
     let end = bytes.iter().position(|&b| b == 0).ok_or(DiffError::Malformed("string terminator"))?;
-    core::str::from_utf8(&bytes[..end])
+    let name = bytes.get(..end).ok_or(DiffError::Malformed("string bounds"))?;
+    core::str::from_utf8(name)
         .map_err(|cause| DiffError::Encoding { field: "string encoding", cause })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary};
-    use crate::plant::{self, Plant};
+    use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary, usize_to_u64};
+    use crate::plant::{NoPlant, Plant, Planted};
     use crate::tests::{functions, program, tiny};
     use crate::{Data, DataPlace, DataWord, Platform};
     use blaze_code::record::{Space, Symbol, Target};
@@ -574,11 +673,15 @@ mod tests {
     ];
 
     fn fixture(platform: Platform) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
+        fixture_with_plant(platform, NoPlant)
+    }
+
+    fn fixture_with_plant(platform: Platform, plant: impl Planted<Plant>) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
         fn release(#[blaze::consumes] bytes: Vec<u8>) {
             bytes.drop_with(blaze_own::testing::heap().alloc());
         }
         let (main, second) = tiny();
-        let functions = functions(&main, &second);
+        let functions = functions(main.as_slice(), second.as_slice());
         let words = [DataWord {
             at: 0,
             target: Some(Target { space: Space::Func, symbol: Symbol::of_name("main") }),
@@ -598,10 +701,7 @@ mod tests {
         let release_bytes: fn(Vec<u8>) = release;
         let mut bytes = LinearGuard::new(Vec::new(), release_bytes);
         with alloc = blaze_own::testing::heap().alloc() {
-            crate::export::export_records_par_vec(
-                &input, &[], None, platform, crate::ElfLinkMode::DynamicGlibc, &mut bytes, None,
-                &crate::SequentialExportRunner,
-            ).unwrap();
+            crate::export::export_with_plant(&input, platform, &mut bytes, plant).unwrap();
         }
         bytes
     }
@@ -719,15 +819,16 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for (platform, _, _) in PLATFORMS {
             let clean = fixture(platform);
-            let corrupt = plant::with(Plant::CorruptRelocAddend, || fixture(platform));
+            let corrupt = fixture_with_plant(platform, Plant::CorruptRelocAddend);
             let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
             let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
             assert!(!diff.identical);
-            let mut changes = diff.items.iter().filter_map(|item| match item {
-                DiffItem::RelocChanged { offset, left_kind, right_kind, left_addend, right_addend, .. } => {
+            let mut changes = diff.items.iter().filter_map(|item| {
+                if let DiffItem::RelocChanged { offset, left_kind, right_kind, left_addend, right_addend, .. } = item {
                     Some((*offset, *left_kind, *right_kind, *left_addend, *right_addend))
+                } else {
+                    None
                 }
-                _ => None,
             });
             let (offset, left_kind, right_kind, left_addend, right_addend) = changes.next().unwrap();
             assert!(changes.next().is_none());
@@ -746,7 +847,7 @@ mod tests {
     fn the_oracle_catches_signing_before_the_last_fixup() {
         let alloc = blaze_own::testing::heap().alloc();
         let clean = fixture(Platform::MacosArm64);
-        let corrupt = plant::with(Plant::SignBeforeLastFixup, || fixture(Platform::MacosArm64));
+        let corrupt = fixture_with_plant(Platform::MacosArm64, Plant::SignBeforeLastFixup);
         let image = LinearGuard::new(parse_binary(&corrupt, alloc).unwrap(), move |image| image.drop_with(alloc));
         assert!(image.integrity.code_signature_present);
         assert!(!image.integrity.code_signature_valid);
@@ -757,21 +858,132 @@ mod tests {
     }
 
     #[test]
-    fn malformed_signature_blob_is_reported_as_invalid() {
+    fn elf_load_extents_and_alignment_are_checked_before_hashing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = [0u8; 176];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[32] = 64;
+        bytes[54] = 56;
+        bytes[56] = 2;
+        for row in [64, 120] {
+            bytes[row] = 1;
+            bytes[row + 40] = 8;
+        }
+        let parse = |file: &[u8]| parse_binary(file, alloc).map(|image| image.drop_with(alloc));
+        assert_eq!(parse(&bytes), Err(super::DiffError::Malformed("overlapping ELF loads")));
+        bytes[120 + 16] = 8;
+        assert_eq!(parse(&bytes), Ok(())); // touching ranges, p_align == 0
+        bytes[120 + 48] = 3;
+        assert_eq!(parse(&bytes), Err(super::DiffError::Malformed("ELF load alignment or size")));
+    }
+
+    #[test]
+    fn dense_elf_relocations_can_share_a_long_import_within_budget() {
+        use crate::bytes::set64;
+        let alloc = blaze_own::testing::heap().alloc();
+        // Four section headers, two symbols, strings, then 128 RELA entries.
+        const SYMBOLS: usize = 64 + 4 * 64;
+        const STRINGS: usize = SYMBOLS + 48;
+        const RELA: usize = STRINGS + 1024;
+        let mut bytes = [0u8; RELA + 128 * 24];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[16] = 1;
+        bytes[40] = 64;
+        bytes[58] = 64;
+        bytes[60] = 4;
+        for (row, kind, offset, size, link) in [
+            (128, 2, SYMBOLS, 48, 2),
+            (192, 3, STRINGS, 1024, 0),
+            (256, 4, RELA, 128 * 24, 1),
+        ] {
+            bytes[row + 4] = kind;
+            set64(&mut bytes, row + 24, usize_to_u64(offset));
+            set64(&mut bytes, row + 32, size);
+            bytes[row + 40] = link;
+            if link != 0 {
+                bytes[row + 56] = 24;
+            }
+        }
+        bytes[SYMBOLS + 24] = 1;
+        for (i, row) in bytes[RELA..].chunks_exact_mut(24).enumerate() {
+            set64(row, 0, usize_to_u64(i) * 8);
+            row[12] = 1;
+        }
+        let parse = |file: &[u8]| parse_binary(file, alloc).map(|image| {
+            let count = image.relocs.len();
+            image.drop_with(alloc);
+            count
+        });
+        bytes[STRINGS + 1..STRINGS + 601].fill(b'a');
+        assert_eq!(parse(&bytes), Ok(128));
+        bytes[STRINGS + 601..RELA - 1].fill(b'a');
+        assert_eq!(parse(&bytes), Err(super::DiffError::Unsupported("expanded name bytes")));
+    }
+
+    #[test]
+    fn repeated_macho_symbol_names_have_a_bounded_expansion() -> Result<(), core::num::TryFromIntError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        const STRINGS: usize = 56 + 64 * 16;
+        let mut bytes = [0u8; STRINGS + 1024];
+        bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+        bytes[16] = 1;
+        bytes[20] = 24;
+        bytes[32] = 2;
+        bytes[36] = 24;
+        bytes[40] = 56;
+        bytes[44] = 64;
+        bytes[48..52].copy_from_slice(&u32::try_from(STRINGS)?.to_le_bytes());
+        bytes[52..56].copy_from_slice(&1024u32.to_le_bytes());
+        for row in bytes[56..STRINGS].chunks_exact_mut(16) {
+            row[0] = 1;
+        }
+        bytes[STRINGS + 1..STRINGS + 1023].fill(b'a');
+        let result = parse_binary(&bytes, alloc).map(|image| image.drop_with(alloc));
+        assert_eq!(result, Err(super::DiffError::Unsupported("expanded name bytes")));
+        Ok(())
+    }
+
+    #[test]
+    fn defined_macho_symbol_requires_an_existing_section() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // One LC_SYMTAB, one N_SECT symbol named "a", and no segment commands.
+        let mut bytes = [0u8; 75];
+        bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+        bytes[16] = 1;
+        bytes[20] = 24;
+        bytes[32] = 2;
+        bytes[36] = 24;
+        bytes[40] = 56;
+        bytes[44] = 1;
+        bytes[48] = 72;
+        bytes[52] = 3;
+        bytes[56] = 1;
+        bytes[60] = 0x0e;
+        bytes[61] = 1;
+        bytes[73] = b'a';
+        let result = parse_binary(&bytes, alloc).map(|image| image.drop_with(alloc));
+        assert_eq!(result, Err(super::DiffError::Malformed("Mach-O symbol section")));
+    }
+
+    #[test]
+    fn malformed_signature_blob_is_reported_as_invalid() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut bytes = fixture(Platform::MacosArm64);
         let count = crate::bytes::get32(&bytes, 16);
         let mut command = 32;
         for _ in 0..count {
             if crate::bytes::get32(&bytes, command) == 0x1d {
-                let signature = crate::bytes::get32(&bytes, command + 8) as usize;
-                bytes[signature + 4..signature + 8].fill(0xff);
-                let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
-                assert!(image.integrity.code_signature_present);
-                assert!(!image.integrity.code_signature_valid);
-                return;
+                let signature = usize::try_from(crate::bytes::get32(&bytes, command + 8))?;
+                for field in [4, crate::sign::BLOB_HEADER + 56] {
+                    bytes[signature + field] ^= 1;
+                    let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+                    assert!(image.integrity.code_signature_present);
+                    assert!(!image.integrity.code_signature_valid);
+                    bytes[signature + field] ^= 1;
+                }
+                return Ok(());
             }
-            command += crate::bytes::get32(&bytes, command + 4) as usize;
+            command += usize::try_from(crate::bytes::get32(&bytes, command + 4))?;
         }
         panic!("export has no code signature command");
     }

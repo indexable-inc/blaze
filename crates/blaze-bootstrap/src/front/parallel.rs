@@ -95,11 +95,11 @@ impl Job {
         }
         let args = view.list(instance.args).ok()?;
         if let Some(which) = fn_trait_of_item(world, item) {
-            if args.len() < 2 { return None; }
-            if let Some(cl) = closure_of(view, args[0]) {
+            let [receiver, _, ..] = args else { return None };
+            if let Some(cl) = closure_of(view, *receiver) {
                 return Some(Self::Closure(cl, which));
             }
-            if matches!(view.node(args[0]), Ok(PNode::FnDef(..) | PNode::FnPtr(..))) {
+            if matches!(view.node(*receiver), Ok(PNode::FnDef(..) | PNode::FnPtr(..))) {
                 return Some(Self::FnShim(which));
             }
             return None;
@@ -107,7 +107,7 @@ impl Job {
         if let Some(&(_, index)) = world.ctor_fns.get(&item) {
             return Some(Self::Constructor(index));
         }
-        if Some(item) == clone_fn && args.len() == 1 && matches!(view.node(args[0]),
+        if Some(item) == clone_fn && args.len() == 1 && matches!(view.node(*args.first()?),
             Ok(PNode::Tuple(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..)))
         {
             return Some(Self::CloneGlue);
@@ -126,7 +126,10 @@ impl Job {
 impl<'a> FrozenBodies<'_, 'a> {
     pub fn lower_slot(&self, slot: &mut BodySlot<'_>, arena: &mut HeapArena, edge: &mut HeapArena) {
         arena.reset();
-        let constants = &self.constants[slot.index];
+        let Some(constants) = self.constants.get(slot.index) else {
+            slot.outcome = Some(Outcome::NeedCoordinator);
+            return;
+        };
         slot.outcome = Some(match lower(self, slot, constants, arena.bump(), edge) {
             Some(outcome) => outcome,
             None => Outcome::NeedCoordinator,
@@ -181,15 +184,17 @@ fn lower<'s, 'a>(
             adts.finish(built)
         }
         Job::FnShim(which) => {
+            let receiver = *args.first()?;
+            let tuple = *args.get(1)?;
             let mut params = empty;
             let mut sig: Option<FnSig<'_>> = None;
-            if let PNode::FnDef(target, list) = before.node(args[0]).ok()? {
+            if let PNode::FnDef(target, list) = before.node(receiver).ok()? {
                 params = before.list(list).ok()?;
                 sig = world.fn_sig_view(target);
             }
             let mut subst = Subst { args: params, ground: &mut ground, scratch };
             let adts = BodyBuildAdts::new(world, item, None, constants, bump);
-            let built = build_fn_shim(args[0], args[1], which, sig.as_ref(), &mut subst, &adts, scratch).ok()?;
+            let built = build_fn_shim(receiver, tuple, which, sig.as_ref(), &mut subst, &adts, scratch).ok()?;
             adts.finish(built)
         }
         Job::Constructor(index) => {
@@ -278,9 +283,9 @@ impl<'a> Batch<'a> {
             if ready.len() < 2 { return None; }
             let arena = HeapArena::new();
             let mut constants = Buffer::new_in(arena.alloc());
-            world.freeze_heads();
-            for offset in 0..ready.len().min(self.arenas.len()) {
-                let (_, instance) = ready[offset];
+            cursor.checked_add(ready.len())?;
+            world.freeze_heads()?;
+            for (offset, &(_, instance)) in ready.iter().take(self.arenas.len()).enumerate() {
                 let Some(job) = Job::prepare(world, instance, ground.view(), drop_fn, clone_fn) else { break };
                 if matches!(job, Job::Ordinary) && pointer_candidate(world, instance, candidates).is_some() {
                     break;
@@ -304,12 +309,13 @@ impl<'a> Batch<'a> {
                     Some(_) | None => Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None }),
                 };
                 let index = self.slots.len();
+                let Some(output_arena) = self.arenas.get(index) else { break };
+                let output = output_arena.alloc();
                 constants.push(map);
-                let output = self.arenas[index].alloc();
                 self.slots.push(BodySlot { output, index, row: cursor + offset, job, instance, outcome: None });
             }
             if self.slots.len() < 2 {
-                world.thaw_heads();
+                world.thaw_heads()?;
                 self.invalidate();
                 return None;
             }
@@ -317,12 +323,15 @@ impl<'a> Batch<'a> {
             self.revision = world.lowering_revision;
             let input = FrozenBodies { world, ground, constants: &constants, known };
             runner.run(&input, self.slots.as_mut_slice());
-            world.thaw_heads();
+            world.thaw_heads()?;
             self.slots.reverse();
         }
         let slot = self.pop_at(cursor)?;
-        assert!(slot.instance == ready[0].1);
-        match slot.outcome.expect("bootstrap worker skipped a body") {
+        if slot.instance != ready.first()?.1 {
+            self.invalidate();
+            return None;
+        }
+        match slot.outcome? {
             Outcome::Built(mut built, delta, keys) => {
                 delta.commit(ground, &mut built.refs, &mut built.vtables)?;
                 Some((slot.job, built, keys))
@@ -376,8 +385,9 @@ fn node_list(node: &mut PNode) -> Option<&mut List> {
 
 impl<'a> Delta<'a> {
     fn note(&mut self, list: List) -> Option<()> {
-        if list.len != 0 && list.start as usize >= self.base_lists {
-            let slot = self.lists.get_mut(list.start as usize - self.base_lists)?;
+        let start = crate::index(list.start);
+        if list.len != 0 && start >= self.base_lists {
+            let slot = self.lists.get_mut(start - self.base_lists)?;
             if slot.len != 0 && *slot != list { return None; }
             *slot = list;
         }
@@ -393,7 +403,7 @@ impl<'a> Delta<'a> {
         let after = ground.view();
         let base_nodes = before.len();
         let base_lists = before.lists_len();
-        let count = after.lists_len() - base_lists;
+        let count = after.lists_len().checked_sub(base_lists)?;
         let mut delta = Self {
             base_nodes, base_lists, alloc,
             nodes: Vec::new(),
@@ -402,7 +412,7 @@ impl<'a> Delta<'a> {
             schemas: Vec::new(),
             names: Vec::new(),
         };
-        delta.nodes.reserve_exact(after.len() - base_nodes);
+        delta.nodes.reserve_exact(after.len().checked_sub(base_nodes)?);
         delta.entries.reserve_exact(count);
         delta.lists.reserve_exact(count);
         if after.record_schemas_len() != before.record_schemas_len() {
@@ -422,7 +432,7 @@ impl<'a> Delta<'a> {
             }
         }
         for i in base_nodes..after.len() {
-            let ty = PTy(i as u32);
+            let ty = PTy(u32::try_from(i).ok()?);
             let mut node = after.node(ty).ok()?;
             if let Some(list) = node_list(&mut node) {
                 delta.note(*list)?;
@@ -437,32 +447,37 @@ impl<'a> Delta<'a> {
         // start beyond the snapshot and can never be mistaken for real rows.
         let mut i = 0;
         while i < count {
-            if delta.lists[i].len == 0 {
+            let list = delta.lists.get_mut(i)?;
+            if list.len == 0 {
                 for len in 1..=(count - i).min(32) {
-                    let row = ground.intern_list(&delta.entries[i..i + len]).ok()?;
-                    if row.start as usize == base_lists + i {
-                        delta.lists[i] = row;
+                    let row = ground.intern_list(delta.entries.get(i..i + len)?).ok()?;
+                    if crate::index(row.start) == base_lists + i {
+                        *list = row;
                         break;
                     }
                 }
-                if delta.lists[i].len == 0 { return None; }
+                if list.len == 0 { return None; }
             } else {
                 // A subrange is not an interned key. Reject it even when its
                 // offset happens to be the start of a longer row.
-                let row = delta.lists[i];
-                let entries = delta.entries.get(i..i + row.len as usize)?;
+                let row = *list;
+                let end = i.checked_add(crate::index(row.len))?;
+                let entries = delta.entries.get(i..end)?;
                 if ground.intern_list(entries).ok()? != row { return None; }
             }
-            let end = i + delta.lists[i].len as usize;
-            if delta.lists[i + 1..end].iter().any(|row| row.len != 0) { return None; }
+            let end = i.checked_add(crate::index(list.len))?;
+            if delta.lists.get(i + 1..end)?.iter().any(|row| row.len != 0) { return None; }
             i = end;
         }
         Some(delta)
     }
 
-    fn list(&self, list: List) -> List {
-        if list.len == 0 || (list.start as usize) < self.base_lists { return list; }
-        self.lists[list.start as usize - self.base_lists]
+    fn list(&self, list: List) -> Option<List> {
+        let start = crate::index(list.start);
+        if list.len == 0 || start < self.base_lists { return Some(list); }
+        let row = *self.lists.get(start - self.base_lists)?;
+        if row.len != list.len { return None; }
+        Some(row)
     }
 
     fn commit(
@@ -478,7 +493,7 @@ impl<'a> Delta<'a> {
         // before publishing anything. Only the serial walk can diagnose
         // exhaustion at the exact operation that exceeds a table limit.
         let view = ground.view();
-        let limit = u32::MAX as usize;
+        let limit = crate::index(u32::MAX);
         if view.len().checked_add(self.nodes.len())? > limit
             || view.lists_len().checked_add(self.entries.len())? > limit
             || view.record_schemas_len().checked_add(self.schemas.len())? > limit
@@ -489,40 +504,41 @@ impl<'a> Delta<'a> {
         }
         let mut start = 0;
         for &(schema, end) in self.schemas.iter() {
-            ground.register_record_schema(schema, &self.names[start..end]).ok()?;
+            ground.register_record_schema(schema, self.names.get(start..end)?).ok()?;
             start = end;
         }
         let mut mapped = Buffer::with_capacity_in(self.nodes.len(), self.alloc);
-        let mut at = 0;
+        let mut at = 0usize;
         let mut cursor = 0;
         // Lists and nodes have separate number spaces. Consume each list
         // as soon as its children are available, keeping both orders intact.
         loop {
             while at < self.entries.len() {
-                let end = at + self.lists[at].len as usize;
+                let end = at.checked_add(crate::index(self.lists.get(at)?.len))?;
+                if end <= at || end > self.entries.len() { return None; }
                 while cursor < end {
-                    let ty = self.entries[cursor];
-                    if ty.0 as usize >= self.base_nodes + mapped.len() { break; }
-                    self.entries[cursor] = remap(ty, self.base_nodes, &mapped);
+                    let ty = self.entries.get_mut(cursor)?;
+                    let Some(mapped_ty) = remap(*ty, self.base_nodes, &mapped) else { break };
+                    *ty = mapped_ty;
                     cursor += 1;
                 }
                 if cursor < end { break; }
-                self.lists[at] = ground.intern_list(&self.entries[at..end]).ok()?;
+                *self.lists.get_mut(at)? = ground.intern_list(self.entries.get(at..end)?).ok()?;
                 at = end;
             }
             if mapped.len() == self.nodes.len() { break; }
-            let (mut node, tag) = self.nodes[mapped.len()];
+            let (mut node, tag) = *self.nodes.get(mapped.len())?;
             if let Some(list) = node_list(&mut node) {
-                *list = self.list(*list);
+                *list = self.list(*list)?;
             }
             match &mut node {
                 PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t)
                 | PNode::ConstValue { ty: t, .. } | PNode::Pat(t, _) | PNode::ExProj { term: t, .. } => {
-                    *t = remap(*t, self.base_nodes, &mapped);
+                    *t = remap(*t, self.base_nodes, &mapped)?;
                 }
                 PNode::Future(_, a, b) | PNode::Array(a, b) => {
-                    *a = remap(*a, self.base_nodes, &mapped);
-                    *b = remap(*b, self.base_nodes, &mapped);
+                    *a = remap(*a, self.base_nodes, &mapped)?;
+                    *b = remap(*b, self.base_nodes, &mapped)?;
                 }
                 PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..)
                 | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Opaque(..)
@@ -539,23 +555,24 @@ impl<'a> Delta<'a> {
             };
             mapped.push(canonical);
         }
-        assert!(at == self.entries.len());
+        if at != self.entries.len() { return None; }
         // Verified LIR uses reference places, scalar types and byte offsets.
         // Statics/TLS and traps carry item keys. Only these two directories
         // refer to the ground table. A pending coroutine never returns Built.
         for callee in refs.iter_mut() {
-            callee.args = self.list(callee.args);
+            callee.args = self.list(callee.args)?;
         }
         for table in vtables.iter_mut() {
-            table.args = self.list(table.args);
-            table.concrete = remap(table.concrete, self.base_nodes, &mapped);
+            table.args = self.list(table.args)?;
+            table.concrete = remap(table.concrete, self.base_nodes, &mapped)?;
         }
         Some(())
     }
 }
 
-fn remap(ty: PTy, base: usize, mapped: &[PTy]) -> PTy {
-    if (ty.0 as usize) < base { ty } else { mapped[ty.0 as usize - base] }
+fn remap(ty: PTy, base: usize, mapped: &[PTy]) -> Option<PTy> {
+    let index = crate::index(ty.0);
+    if index < base { Some(ty) } else { mapped.get(index - base).copied() }
 }
 
 #[cfg(test)]

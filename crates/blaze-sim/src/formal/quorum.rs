@@ -13,7 +13,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
+use blaze_own::{Alloc, DropWith, cap::CompactVec};
 
 /// Maximum number of replica nodes representable in one [`NodeSet`] (`u128` bitmask).
 pub const MAX_NODES: u8 = 128;
@@ -31,7 +31,6 @@ impl NodeSet {
     pub const EMPTY: NodeSet = NodeSet(0);
 
     /// Wraps a raw 128-bit mask where bit `i` represents `NodeId(i)`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -41,7 +40,6 @@ impl NodeSet {
     }
 
     /// Underlying 128-bit mask.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -51,7 +49,6 @@ impl NodeSet {
     }
 
     /// Singleton set `{node}`, rejecting `node.0 >= MAX_NODES`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -64,7 +61,6 @@ impl NodeSet {
     }
 
     /// Set `{0, 1, ..., n - 1}` for `n <= MAX_NODES`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -80,7 +76,6 @@ impl NodeSet {
     }
 
     /// Builds a [`NodeSet`] from a slice of [`NodeId`]s.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -98,7 +93,6 @@ impl NodeSet {
     }
 
     /// Inserts `node` into this set.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -110,7 +104,6 @@ impl NodeSet {
     }
 
     /// Returns whether `node` belongs to this set.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -123,7 +116,6 @@ impl NodeSet {
     }
 
     /// Set union `self ∪ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -133,7 +125,6 @@ impl NodeSet {
     }
 
     /// Set intersection `self ∩ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -143,7 +134,6 @@ impl NodeSet {
     }
 
     /// Set difference `self \ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -153,7 +143,6 @@ impl NodeSet {
     }
 
     /// Cardinality `|self|`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -163,7 +152,6 @@ impl NodeSet {
     }
 
     /// Whether `self` is empty.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -173,7 +161,6 @@ impl NodeSet {
     }
 
     /// Whether `self ⊆ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -212,7 +199,6 @@ pub struct QuorumProof {
 
 impl QuorumProof {
     /// Number of nodes in the verified universe.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -222,7 +208,6 @@ impl QuorumProof {
     }
 
     /// Number of read quorums verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -232,7 +217,6 @@ impl QuorumProof {
     }
 
     /// Number of write quorums verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -242,7 +226,6 @@ impl QuorumProof {
     }
 
     /// Minimum `|w1 ∩ w2|` across all write-quorum pairs (`>= 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -252,7 +235,6 @@ impl QuorumProof {
     }
 
     /// Minimum `|w ∩ r|` across all write-read quorum pairs (`>= 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -288,7 +270,6 @@ pub struct ByzantineQuorumProof {
 
 impl ByzantineQuorumProof {
     /// Maximum tolerated Byzantine faults `f`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -298,7 +279,6 @@ impl ByzantineQuorumProof {
     }
 
     /// Minimum write-write intersection size (`>= f + 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -308,7 +288,6 @@ impl ByzantineQuorumProof {
     }
 
     /// Minimum write-read intersection size (`>= f + 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -353,7 +332,6 @@ pub struct QuorumSystem {
 
 impl QuorumSystem {
     /// Creates an empty quorum system over `nodes` with zero allocations.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -372,19 +350,16 @@ impl QuorumSystem {
         read: &[NodeSet],
         write: &[NodeSet],
     ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
-        let r_vec = LinearGuard::new(
-            CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        let w_vec = LinearGuard::new(
-            CompactVec::try_from_slice(write).map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        Ok(QuorumSystem {
-            nodes,
-            read_quorums: LinearGuard::dismiss(r_vec),
-            write_quorums: LinearGuard::dismiss(w_vec),
-        })
+        let read_quorums =
+            CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?;
+        let write_quorums = match CompactVec::try_from_slice(write) {
+            Ok(quorums) => quorums,
+            Err(_) => {
+                read_quorums.drop_with(alloc);
+                return Err(QuorumError::AllocFailure);
+            }
+        };
+        Ok(QuorumSystem { nodes, read_quorums, write_quorums })
     }
 
     /// Builds a threshold read/write quorum system over `n` nodes where read quorums are all
@@ -402,21 +377,35 @@ impl QuorumSystem {
         if w == 0 || w > n {
             return Err(QuorumError::InvalidThreshold { n, threshold: w });
         }
-        let mut read_quorums = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        generate_k_subsets(n, r, max_quorums, &mut read_quorums)?;
-        let mut write_quorums = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        generate_k_subsets(n, w, max_quorums, &mut write_quorums)?;
-        Ok(QuorumSystem {
-            nodes,
-            read_quorums: LinearGuard::dismiss(read_quorums),
-            write_quorums: LinearGuard::dismiss(write_quorums),
-        })
+        // Check both sides before allocating either. Even usize::MAX cannot
+        // bound C(128, 64) tightly enough to prevent exhausting the heap.
+        let exceeded = QuorumError::QuorumLimitExceeded { limit: max_quorums };
+        for k in [r, w] {
+            let mut count = 1u128;
+            for i in 1..=k.min(n - k) {
+                // Counts increase up to n/2. Even after division by i <= 64,
+                // an overflowing numerator would exceed any usize cap.
+                count = count.checked_mul(u128::from(n - i + 1)).ok_or(exceeded)?
+                    / u128::from(i);
+            }
+            if usize::try_from(count).map_err(|_| exceeded)? > max_quorums {
+                return Err(exceeded);
+            }
+            // CompactVec indexes with u32.
+            if count > u128::from(u32::MAX) {
+                return Err(QuorumError::AllocFailure);
+            }
+        }
+        let mut system = QuorumSystem::new(nodes);
+        if let Err(err) = generate_k_subsets(n, r, &mut system.read_quorums) {
+            system.drop_with(alloc);
+            return Err(err);
+        }
+        if let Err(err) = generate_k_subsets(n, w, &mut system.write_quorums) {
+            system.drop_with(alloc);
+            return Err(err);
+        }
+        Ok(system)
     }
 
     /// Builds a strict majority quorum system (`r = w = floor(n/2) + 1`) over `n` nodes.
@@ -443,26 +432,24 @@ impl QuorumSystem {
     ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         let total = match rows.checked_mul(cols) {
             Some(t) if rows > 0 && cols > 0 && t <= MAX_NODES => t,
-            _ => return Err(QuorumError::InvalidGrid { rows, cols }),
+            Some(_) | None => return Err(QuorumError::InvalidGrid { rows, cols }),
         };
         let nodes = NodeSet::all_first(total)?;
-        let mut read_quorums = LinearGuard::new(
-            CompactVec::try_with_capacity(usize::from(cols))
-                .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
-        let mut write_quorums = LinearGuard::new(
-            CompactVec::try_with_capacity(usize::from(total))
-                .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
-        );
+        let mut system = QuorumSystem::new(nodes);
+        if system.read_quorums.try_reserve_exact(usize::from(cols)).is_err()
+            || system.write_quorums.try_reserve_exact(usize::from(total)).is_err()
+        {
+            system.drop_with(alloc);
+            return Err(QuorumError::AllocFailure);
+        }
 
         let mut c = 0u8;
         while c < cols {
             let col_mask = grid_col_mask(rows, cols, c);
-            read_quorums
-                .try_push(col_mask)
-                .map_err(|_| QuorumError::AllocFailure)?;
+            if system.read_quorums.try_push(col_mask).is_err() {
+                system.drop_with(alloc);
+                return Err(QuorumError::AllocFailure);
+            }
             c += 1;
         }
 
@@ -472,19 +459,16 @@ impl QuorumSystem {
             let mut c2 = 0u8;
             while c2 < cols {
                 let col_mask = grid_col_mask(rows, cols, c2);
-                write_quorums
-                    .try_push(row_mask.union(col_mask))
-                    .map_err(|_| QuorumError::AllocFailure)?;
+                if system.write_quorums.try_push(row_mask.union(col_mask)).is_err() {
+                    system.drop_with(alloc);
+                    return Err(QuorumError::AllocFailure);
+                }
                 c2 += 1;
             }
             r += 1;
         }
 
-        Ok(QuorumSystem {
-            nodes,
-            read_quorums: LinearGuard::dismiss(read_quorums),
-            write_quorums: LinearGuard::dismiss(write_quorums),
-        })
+        Ok(system)
     }
 
     /// Builds a Malkhi-Reiter Byzantine dissemination quorum system of size `q = n - f` over `n`
@@ -522,7 +506,6 @@ impl QuorumSystem {
     }
 
     /// Declared node universe.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -555,9 +538,7 @@ impl QuorumSystem {
             return Err(QuorumViolation::EmptyQuorumSet { is_write: false });
         }
 
-        let mut i = 0usize;
-        while i < writes.len() {
-            let w = writes[i];
+        for (i, &w) in writes.iter().enumerate() {
             if w.is_empty() {
                 return Err(QuorumViolation::EmptyQuorum { is_write: true, index: i });
             }
@@ -565,12 +546,9 @@ impl QuorumSystem {
             if !unknown.is_empty() {
                 return Err(QuorumViolation::UnknownNodes { is_write: true, index: i, unknown });
             }
-            i += 1;
         }
 
-        let mut j = 0usize;
-        while j < reads.len() {
-            let r = reads[j];
+        for (j, &r) in reads.iter().enumerate() {
             if r.is_empty() {
                 return Err(QuorumViolation::EmptyQuorum { is_write: false, index: j });
             }
@@ -578,16 +556,11 @@ impl QuorumSystem {
             if !unknown.is_empty() {
                 return Err(QuorumViolation::UnknownNodes { is_write: false, index: j, unknown });
             }
-            j += 1;
         }
 
         let mut min_ww = u32::MAX;
-        let mut wi = 0usize;
-        while wi < writes.len() {
-            let w1 = writes[wi];
-            let mut wj = wi;
-            while wj < writes.len() {
-                let w2 = writes[wj];
+        for (wi, &w1) in writes.iter().enumerate() {
+            for (wj, &w2) in writes.iter().enumerate().skip(wi) {
                 let overlap = w1.intersect(w2).len();
                 if overlap == 0 {
                     return Err(QuorumViolation::DisjointWriteWrite {
@@ -600,18 +573,12 @@ impl QuorumSystem {
                 if overlap < min_ww {
                     min_ww = overlap;
                 }
-                wj += 1;
             }
-            wi += 1;
         }
 
         let mut min_wr = u32::MAX;
-        let mut wi2 = 0usize;
-        while wi2 < writes.len() {
-            let w = writes[wi2];
-            let mut ri = 0usize;
-            while ri < reads.len() {
-                let r = reads[ri];
+        for (wi2, &w) in writes.iter().enumerate() {
+            for (ri, &r) in reads.iter().enumerate() {
                 let overlap = w.intersect(r).len();
                 if overlap == 0 {
                     return Err(QuorumViolation::DisjointWriteRead {
@@ -624,9 +591,7 @@ impl QuorumSystem {
                 if overlap < min_wr {
                     min_wr = overlap;
                 }
-                ri += 1;
             }
-            wi2 += 1;
         }
 
         Ok(QuorumProof {
@@ -652,14 +617,10 @@ impl QuorumSystem {
         let writes = self.write_quorums.as_slice();
         let reads = self.read_quorums.as_slice();
 
-        let mut wi = 0usize;
-        while wi < writes.len() {
-            let w1 = writes[wi];
-            let mut wj = wi;
-            while wj < writes.len() {
-                let w2 = writes[wj];
+        for (wi, &w1) in writes.iter().enumerate() {
+            for (wj, &w2) in writes.iter().enumerate().skip(wi) {
                 let overlap = w1.intersect(w2).len();
-                if overlap < required {
+                if overlap <= max_byzantine {
                     return Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
                         w1_index: wi,
                         w2_index: wj,
@@ -669,19 +630,13 @@ impl QuorumSystem {
                         required,
                     });
                 }
-                wj += 1;
             }
-            wi += 1;
         }
 
-        let mut wi2 = 0usize;
-        while wi2 < writes.len() {
-            let w = writes[wi2];
-            let mut ri = 0usize;
-            while ri < reads.len() {
-                let r = reads[ri];
+        for (wi2, &w) in writes.iter().enumerate() {
+            for (ri, &r) in reads.iter().enumerate() {
                 let overlap = w.intersect(r).len();
-                if overlap < required {
+                if overlap <= max_byzantine {
                     return Err(ByzantineQuorumViolation::InsufficientWriteReadOverlap {
                         w_index: wi2,
                         r_index: ri,
@@ -691,9 +646,7 @@ impl QuorumSystem {
                         required,
                     });
                 }
-                ri += 1;
             }
-            wi2 += 1;
         }
 
         Ok(ByzantineQuorumProof {
@@ -708,12 +661,11 @@ impl<'a> DropWith<Alloc<'a>> for QuorumSystem {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let QuorumSystem { nodes: _, read_quorums, write_quorums } = self;
-        let _w_guard = LinearGuard::new(write_quorums, move |v| v.drop_with(alloc));
         read_quorums.drop_with(alloc);
+        write_quorums.drop_with(alloc);
     }
 }
 
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -728,7 +680,6 @@ fn grid_row_mask(cols: u8, row: u8) -> NodeSet {
     NodeSet(bits)
 }
 
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -742,57 +693,38 @@ fn grid_col_mask(rows: u8, cols: u8, col: u8) -> NodeSet {
     NodeSet(bits)
 }
 
-/// Generates all `k`-element subsets of `0..n` iteratively (zero recursion), refusing cleanly if
-/// the subset count would exceed `max_quorums`.
+/// Generates the preflighted `k`-element subsets of `0..n` iteratively.
 fn generate_k_subsets(
     n: u8,
     k: u8,
-    max_quorums: usize,
     out: &mut CompactVec<NodeSet>,
 ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
-    if max_quorums == 0 {
-        return Err(QuorumError::QuorumLimitExceeded { limit: 0 });
-    }
-    let k_usize = usize::from(k);
-    let mut combo = [0u8; 128];
-    let mut i = 0u8;
-    while i < k {
-        combo[usize::from(i)] = i;
-        i += 1;
+    let mut storage = [0u8; 128];
+    let combo = storage.get_mut(..usize::from(k))
+        .ok_or(QuorumError::InvalidThreshold { n, threshold: k })?;
+    for (slot, node) in combo.iter_mut().zip(0..k) {
+        *slot = node;
     }
 
     loop {
-        if out.len() >= max_quorums {
-            return Err(QuorumError::QuorumLimitExceeded { limit: max_quorums });
-        }
         let mut bits = 0u128;
-        let mut j = 0usize;
-        while j < k_usize {
-            bits |= 1u128 << combo[j];
-            j += 1;
+        for &node in combo.iter() {
+            bits |= 1u128 << node;
         }
         out.try_push(NodeSet(bits))
             .map_err(|_| QuorumError::AllocFailure)?;
 
-        // Advance lexicographically to the next `k`-combination of `0..n`.
-        let mut pos = k_usize;
-        let mut found = false;
-        while pos > 0 {
-            pos -= 1;
-            let limit = n - (k - u8::try_from(pos).unwrap_or(k));
-            if combo[pos] < limit {
-                combo[pos] += 1;
-                let mut fill = pos + 1;
-                while fill < k_usize {
-                    combo[fill] = combo[fill - 1] + 1;
-                    fill += 1;
-                }
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        // Advance the rightmost movable node, then pack its suffix consecutively.
+        let Some((pos, (node, _))) = combo.iter().copied()
+            .zip(n - k..n)
+            .enumerate()
+            .rev()
+            .find(|(_, (node, limit))| node < limit)
+        else {
             break;
+        };
+        for (slot, next) in combo.iter_mut().skip(pos).zip(node + 1..n) {
+            *slot = next;
         }
     }
     Ok(())
@@ -833,7 +765,6 @@ impl AssumptionMask {
     );
 
     /// Union `self | other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -843,7 +774,6 @@ impl AssumptionMask {
     }
 
     /// Intersection `self & other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -853,7 +783,6 @@ impl AssumptionMask {
     }
 
     /// Whether `self` contains all bits of `other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -863,7 +792,6 @@ impl AssumptionMask {
     }
 
     /// Whether no assumption bits are set.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -873,7 +801,6 @@ impl AssumptionMask {
     }
 
     /// Underlying bitmask value.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -895,7 +822,6 @@ pub struct GstBound {
 
 impl GstBound {
     /// Constructs a validated [`GstBound`], returning `None` if `max_message_delay_ticks == 0`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -955,7 +881,6 @@ pub struct FlpPartitionProof {
 
 impl FlpPartitionProof {
     /// Number of purely asynchronous safety claims verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -965,7 +890,6 @@ impl FlpPartitionProof {
     }
 
     /// Number of FLP-honest liveness claims verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -975,7 +899,6 @@ impl FlpPartitionProof {
     }
 
     /// Largest declared `gst_ticks` across partial-synchrony liveness claims (`0` if none).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -985,7 +908,6 @@ impl FlpPartitionProof {
     }
 
     /// Largest declared post-GST delay bound `Δ` across partial-synchrony liveness claims (`0` if none).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -996,7 +918,6 @@ impl FlpPartitionProof {
 }
 
 /// Verifies the FLP safety/liveness partition across a protocol's safety and liveness claims.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -1063,7 +984,6 @@ pub struct AsyncSafetyWitness {
 
 impl AsyncSafetyWitness {
     /// Constructs a safety witness from a verified [`QuorumProof`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1073,7 +993,6 @@ impl AsyncSafetyWitness {
     }
 
     /// Underlying verified quorum intersection proof.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1094,8 +1013,9 @@ pub struct PartialSyncLivenessWitness {
 }
 
 impl PartialSyncLivenessWitness {
-    /// Constructs a liveness witness from verified proofs and a non-zero `GstBound`.
-    #[blaze::pure]
+    /// The witness covers the entire partition, so use its latest stabilization
+    /// tick and largest post-stabilization delay. A zero maximum delay means
+    /// no claim declared partial synchrony.
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1105,14 +1025,16 @@ impl PartialSyncLivenessWitness {
         flp: FlpPartitionProof,
         gst: GstBound,
     ) -> Option<PartialSyncLivenessWitness> {
-        if gst.max_message_delay_ticks == 0 {
+        if flp.max_delta_ticks == 0
+            || gst.gst_ticks != flp.max_gst_ticks
+            || gst.max_message_delay_ticks != flp.max_delta_ticks
+        {
             return None;
         }
         Some(PartialSyncLivenessWitness { quorum, flp, gst })
     }
 
     /// Verified quorum intersection proof.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1122,7 +1044,6 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Verified FLP partition proof.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1132,7 +1053,6 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Declared partial-synchrony GST bound.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1142,12 +1062,53 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Returns whether virtual tick `now_ticks` is past GST (`now_ticks >= gst_ticks`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     #[inline]
     pub const fn stabilized_at(self, now_ticks: u64) -> bool {
         now_ticks >= self.gst.gst_ticks
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn threshold_preflights_both_tables_and_witness_uses_verified_bounds() {
+    use blaze_own::{Erased, testing::{FailAt, TestHeap}};
+
+    let heap = FailAt::at(TestHeap, 0);
+    let erased = Erased::new(&heap);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        // A large but representable read side must not be materialized before
+        // discovering that the write side cannot fit.
+        match QuorumSystem::read_write_threshold(128, 5, 64, usize::MAX) {
+            Err(err) => assert!(err == QuorumError::QuorumLimitExceeded { limit: usize::MAX }),
+            Ok(system) => {
+                system.drop_with(alloc);
+                panic!("oversized write quorum table accepted");
+            }
+        }
+        assert_eq!(heap.seen(), 0);
+        heap.fail_at(usize::MAX);
+        let system = QuorumSystem::read_write_threshold(128, 128, 128, 1)
+            .unwrap_or_else(|_| panic!("one full quorum fits"));
+        let intersection = system.verify_intersection();
+        system.drop_with(alloc);
+        let quorum = intersection.unwrap_or_else(|_| panic!("full overlap"));
+        let gst = GstBound { gst_ticks: 100, max_message_delay_ticks: 10 };
+        let claim = LivenessClaim {
+            id: 1,
+            assumptions: AssumptionMask::GST_PARTIAL_SYNCHRONY,
+            gst: Some(gst),
+        };
+        let proof = verify_flp_partition(&[], &[claim]).unwrap_or_else(|_| panic!("valid GST"));
+        let empty = verify_flp_partition(&[], &[]).unwrap_or_else(|_| panic!("empty partition"));
+        assert!(PartialSyncLivenessWitness::new(quorum, empty, gst).is_none());
+        assert!(PartialSyncLivenessWitness::new(quorum, proof, gst).is_some());
+        let early = GstBound { gst_ticks: 0, ..gst };
+        let short = GstBound { max_message_delay_ticks: 1, ..gst };
+        assert!(PartialSyncLivenessWitness::new(quorum, proof, early).is_none());
+        assert!(PartialSyncLivenessWitness::new(quorum, proof, short).is_none());
     }
 }

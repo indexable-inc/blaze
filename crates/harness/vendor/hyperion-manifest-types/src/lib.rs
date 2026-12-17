@@ -7,7 +7,7 @@
 //! `repr(C)` data and `'static` pointers into the image's `.rodata`; the recipes are the same `Layout::RECIPE` trees the layout hash is made of
 //! (host and module share one rustc, enforced by `BUILD_ID`, so the host may read them directly).
 use hyperion_layout::layout::Recipe;
-use core::ffi::c_char;
+use core::ffi::{CStr, c_char};
 
 /// "HYPEMAN1".
 pub const MANIFEST_MAGIC: u64 = 0x314E_414D_4550_5948;
@@ -53,7 +53,10 @@ pub struct ManifestComp {
     /// The layout tree (for the mismatch message).
     pub recipe: *const Recipe,
 }
+// SAFETY: shared access copies only metadata and opaque addresses. Dereferencing
+// a recipe or name separately requires a live, compatible image.
 unsafe impl Sync for ManifestComp {}
+// SAFETY: the only pointer is a raw name with no safe dereferencing method.
 unsafe impl Sync for ManifestData {}
 
 /// Schema 3 (docs/module-contract.md has the offsets). Size 88.
@@ -65,7 +68,8 @@ pub struct Manifest {
     pub size: u32,
     pub name: *const c_char,
     pub version: u32,
-    /// `hyperion_abi::ABI_VERSION` the module was built against.
+    /// Module ABI contract. Hyperion uses `hyperion_abi::ABI_VERSION`, while
+    /// harness-native versions its Rust world representation independently.
     pub contract: u32,
     /// Length in bytes of the `HostApi` table the image calls into.
     pub host_need: u32,
@@ -80,9 +84,11 @@ pub struct Manifest {
     pub _pad2: u32,
     pub local: *const ManifestComp,
 }
+// SAFETY: sharing the header grants no access to the pointed-to tables. No
+// safe method follows a pointer or obtains a reference into the loaded image.
 unsafe impl Sync for Manifest {}
-unsafe impl Sync for ManifestDep {}
 
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<Manifest>() == 88);
     assert!(size_of::<ManifestDep>() == 16);
@@ -90,6 +96,10 @@ const _: () = {
     assert!(size_of::<ManifestComp>() == 32);
 };
 
+/// # Safety
+/// Keep the image mapped for the call and all reads. Validate the schema,
+/// header size, build and pointer/count pairs before borrowing the tables.
+/// Never retain even nested static references across unload.
 pub type ManifestFn = unsafe extern "C" fn() -> *const Manifest;
 
 /// One line per field, e.g. `{ x: f32 @0, y: f32 @4 } size 8 align 4`: what the mismatch message prints for the module's side.
@@ -113,12 +123,27 @@ pub fn describe(r: &Recipe) -> String {
 pub fn members(r: &Recipe) -> Vec<(String, usize, usize)> {
     match r {
         Recipe::Struct { fields, .. } => fields.iter().map(|f| (f.name.to_string(), f.offset, f.ty.size())).collect(),
-        _ => vec![],
+        Recipe::Prim { .. } | Recipe::Array { .. } | Recipe::Enum { .. } | Recipe::Opaque { .. } => vec![],
     }
+}
+
+/// Checked conversion for manifest sizes and counts in static initializers.
+/// Stage 0 cannot call `u32::try_from` in a const context.
+pub const fn manifest_u32(value: usize) -> u32 {
+    assert!(value <= 0xffff_ffff, "manifest field exceeds u32");
+    let bytes = value.to_le_bytes();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 /// Build the `ManifestComp` row of a module-private component under its world name (`LocalComponent::NAME`, NUL terminated by the caller's
 /// `concat!(.., "\0")`; `hyperion_module!` does it).
 pub const fn local<T: hyperion_api_layouts::LocalComponent>(name_nul: &'static str) -> ManifestComp {
-    ManifestComp { name: name_nul.as_ptr() as *const c_char, size: size_of::<T>() as u32, align: align_of::<T>() as u32, hash: T::HASH, recipe: T::RECIPE as *const Recipe }
+    assert!(CStr::from_bytes_with_nul(name_nul.as_bytes()).is_ok(), "manifest name must have exactly one trailing NUL");
+    ManifestComp {
+        name: name_nul.as_ptr().cast(),
+        size: manifest_u32(size_of::<T>()),
+        align: manifest_u32(align_of::<T>()),
+        hash: T::HASH,
+        recipe: core::ptr::from_ref(T::RECIPE),
+    }
 }

@@ -88,7 +88,7 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
     /// Appends one expected `(request, answer)` step; records overflow cleanly if full.
     #[inline]
     pub fn expect_answer(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, answer: Ans) {
-        if self.steps.push(Some(Expect::answer(request, answer))).is_err() {
+        if self.try_expect_answer(request, answer).is_err() {
             self.overflowed = self.overflowed.saturating_add(1);
         }
     }
@@ -100,10 +100,9 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
         #[blaze::consumes] request: Req,
         answer: Ans,
     ) -> Result<(), Expect<Req, Ans>> {
-        if self.steps.is_full() {
-            return Err(Expect::answer(request, answer));
+        if let Err(Some(step)) = self.steps.try_push(Some(Expect::answer(request, answer))) {
+            return Err(step);
         }
-        let _ = self.steps.push(Some(Expect::answer(request, answer)));
         Ok(())
     }
 
@@ -111,7 +110,7 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
     /// full.
     #[inline]
     pub fn expect_stop(#[blaze::consumes] &mut self, #[blaze::consumes] request: Req, stopped: Stopped) {
-        if self.steps.push(Some(Expect::stop(request, stopped))).is_err() {
+        if self.try_expect_stop(request, stopped).is_err() {
             self.overflowed = self.overflowed.saturating_add(1);
         }
     }
@@ -123,10 +122,9 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
         #[blaze::consumes] request: Req,
         stopped: Stopped,
     ) -> Result<(), Expect<Req, Ans>> {
-        if self.steps.is_full() {
-            return Err(Expect::stop(request, stopped));
+        if let Err(Some(step)) = self.steps.try_push(Some(Expect::stop(request, stopped))) {
+            return Err(step);
         }
-        let _ = self.steps.push(Some(Expect::stop(request, stopped)));
         Ok(())
     }
 
@@ -202,6 +200,15 @@ where
 {
     type Error = ScriptError<Req>;
 
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        // A script can span runs, so only explicit finish checks the suffix.
+        // Overflow invalidates even runs that never reached perform.
+        if self.overflowed != 0 {
+            return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
+        }
+        Ok(())
+    }
+
     fn perform<Out>(
         &mut self,
         request: Req,
@@ -214,14 +221,17 @@ where
         let Some(expect) = self.steps.get_mut(step).and_then(Option::take) else {
             return Err(ScriptError::UnexpectedRequest { step, actual: request });
         };
-        self.cursor += 1;
         if expect.request != request {
+            // The error owns both requests. Leave this slot empty and the cursor
+            // here so a failed final match cannot pass finish() or resume replay.
             return Err(ScriptError::Mismatch { step, expected: expect.request, actual: request });
         }
         let perf = match expect.outcome {
             Perform::Answered(ans) => Perform::Answered(ans.into()),
             Perform::Stopped(s) => Perform::Stopped(s),
         };
+        // Conversion can unwind. Commit only once the outcome is ready to deliver.
+        self.cursor += 1;
         Ok(deliver(perf))
     }
 }

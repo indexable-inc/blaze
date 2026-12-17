@@ -1,6 +1,6 @@
 //! The paint pass's host half, shared by every host of a flecs UI world (the harness app, harness-video): measure the
 //! words layout asks about ([`Painter::typeset`]), then turn each node the draw pass painted
-//! (`harness_native_ui_draw::painted`) into panels and glyphs of a [`Draw`] from the node's own look and content
+//! (`harness_native_ui_draw::painted_in`) into panels and glyphs of a [`Draw`] from the node's own look and content
 //! components ([`Painter::node`]). What only one host draws (the app's terminals, its sparkline, its tree's fades) stays in
 //! that host, which handles those nodes itself and hands the rest here.
 use std::collections::HashMap;
@@ -28,10 +28,20 @@ use crate::select;
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SurfaceInst};
 use crate::markdown::InlineMath;
 use crate::math::Item;
+use crate::numeric::{to_f32, to_u32, to_usize};
 use crate::text::{AtlasGlyph, Face, Fonts, Glyph, GlyphCache, Layout, Run, SUBPX, Shaped, Style, TypeLook};
 
 /// The atlas uploader a frame is drawn with: `(x, y, w, h, bytes)` into the glyph atlas.
 pub type Upload<'a> = dyn FnMut(u32, u32, u32, u32, &[u8]) + 'a;
+
+/// Geometry and frame state shared by animated pictures.
+pub struct PicturePaint {
+    pub rect: [f32; 4],
+    pub alpha: f32,
+    pub dark: bool,
+    pub sc: f32,
+    pub time: f32,
+}
 
 /// A picture decoded for drawing as pixel art: its frames, each `w` by `h` straight RGBA8.
 struct Sheet {
@@ -57,7 +67,7 @@ pub struct Painter {
     alloc: Alloc<'static>,
     /// The brand marks a `Mark` node draws (icons.rs): where each is in the renderer's outline buffers, and its optical
     /// centre.
-    icons: crate::icons::Marks<'static>,
+    icons: Result<crate::icons::Marks<'static>, crate::icons::MarkError>,
     /// The file-icon drawings a `ui.Art` or a file chip draws (drawing.rs), read once.
     drawings: crate::drawing::Drawings<'static>,
     /// The inline components' vocabulary inline markdown reads tags and component links by ([`PainterOpts::forms`]).
@@ -207,8 +217,9 @@ pub fn snap_rect(rect: [f32; 4], sc: f32) -> [f32; 4] {
         let b = if len > 0.0 { b.max(a + 1.0) } else { b };
         (a / sc, (b - a) / sc)
     };
-    let (x, w) = side(rect[0], rect[2]);
-    let (y, h) = side(rect[1], rect[3]);
+    let [x, y, w, h] = rect;
+    let (x, w) = side(x, w);
+    let (y, h) = side(y, h);
     [x, y, w, h]
 }
 
@@ -221,6 +232,7 @@ pub fn panel_from(
     rect: [f32; 4],
     alpha: f32,
 ) -> PanelInst {
+    let [_, _, w, h] = rect;
     PanelInst {
         rect,
         fill_d: fill,
@@ -228,7 +240,7 @@ pub fn panel_from(
         edge_d: edge,
         edge_l: edge,
         // No corner rounder than half the short side (a pill: a large radius on a thin bar, a scroller's knob).
-        shape: [shape.radius.min(rect[2].min(rect[3]) * 0.5), shape.n, shape.border, shape.feather],
+        shape: [shape.radius.min(w.min(h) * 0.5), shape.n, shape.border, shape.feather],
         fx: [0.0; 4],
         fx2: [0.0, alpha, 0.0, 0.0],
         lens: [0.0; 4],
@@ -239,7 +251,6 @@ pub fn panel_from(
 }
 
 /// A layout's first `limit` glyphs at `(ox, oy)` in `ink`, snapped to the device pixel grid with den's subpixel steps.
-#[allow(clippy::too_many_arguments)]
 pub fn emit_layout(
     d: &mut Draw,
     fonts: &Fonts,
@@ -262,7 +273,6 @@ pub fn emit_layout(
 /// one still moving is drawn where it is. `grow` grows the glyphs of a UTF-16 range (a copied selection, under its pulse)
 /// as their plate grows. Where the pen stands after the last one drawn (x, its line's top and height), in points, if any
 /// was.
-#[allow(clippy::too_many_arguments)]
 pub fn emit_glyphs(
     d: &mut Draw,
     fonts: &Fonts,
@@ -274,7 +284,7 @@ pub fn emit_glyphs(
     grow: Option<(usize, usize, select::Grow)>,
     look: &mut dyn FnMut(usize, &Glyph) -> Option<([f32; 4], f32, f32)>,
 ) -> Option<(f32, f32, f32)> {
-    let asz = cache.size as f32;
+    let asz = to_f32(cache.size);
     let mut n = 0usize;
     let mut pen = None;
     for line in &lay.lines {
@@ -290,25 +300,25 @@ pub fn emit_glyphs(
             let base_px = if dy == 0.0 { base.round() } else { base + dy * sc };
             let xp = (ox + g.x) * sc;
             let ix = xp.floor();
-            let sub = (((xp - ix) * SUBPX as f32).floor() as u32).min(SUBPX - 1);
+            let sub = to_u32(((xp - ix) * to_f32(SUBPX)).floor()).min(SUBPX - 1);
             let Some(e) = cache.get(fonts, g.font, g.id, sc, sub, upload) else { continue };
             if e.w == 0 {
                 continue;
             }
-            let mut col = ink;
-            col[3] *= alpha;
-            let rect = [(ix + e.left as f32) / sc, (base_px - e.top as f32) / sc, e.w as f32 / sc, e.h as f32 / sc];
+            let [r, g_ink, b, a] = ink;
+            let col = [r, g_ink, b, a * alpha];
+            let rect = [(ix + to_f32(e.left)) / sc, (base_px - to_f32(e.top)) / sc, to_f32(e.w) / sc, to_f32(e.h) / sc];
             let rect = match grow {
                 Some((lo, hi, gr)) if (lo..hi).contains(&g.idx) => gr.rect(rect),
-                _ => rect,
+                Some(_) | None => rect,
             };
             d.glyph(GlyphInst {
                 rect,
                 uv: [
-                    e.x as f32 / asz,
-                    e.y as f32 / asz,
-                    (e.x + e.w) as f32 / asz,
-                    (e.y + e.h) as f32 / asz,
+                    to_f32(e.x) / asz,
+                    to_f32(e.y) / asz,
+                    to_f32(e.x.saturating_add(e.w)) / asz,
+                    to_f32(e.y.saturating_add(e.h)) / asz,
                 ],
                 col_d: col,
                 col_l: col,
@@ -331,15 +341,14 @@ pub struct PainterOpts {
 }
 
 impl Painter {
-    /// # Panics
-    /// When a vendored brand mark does not load (icons.rs; its test holds that every one does).
+    /// A mark loading error is reported when a node first requests a mark.
     #[must_use]
     pub fn new(opts: PainterOpts) -> Self {
         let PainterOpts { look, forms, alloc } = opts;
         Self {
             alloc,
             forms,
-            icons: crate::icons::Marks::new(alloc, alloc).unwrap_or_else(|e| panic!("{e}")),
+            icons: crate::icons::Marks::new(alloc, alloc),
             drawings: crate::drawing::Drawings::new(alloc),
             formulas: crate::math::Formulas::new(alloc),
             fonts: Fonts::new(look),
@@ -434,7 +443,8 @@ impl Painter {
     /// the layouts, so a table measuring every cell of its columns each frame neither shapes again nor drops layouts.
     pub fn width(&mut self, text: &str, style: &TextStyle, md: bool) -> f32 {
         // The face's say: the role (code, tabular), medium weight, markdown.
-        let face = style.role.clamp(0, 63) as u8 | u8::from(style.weight == 500) << 6 | u8::from(md) << 7;
+        let role = u8::try_from(style.role.clamp(0, 63)).unwrap_or_default();
+        let face = role | u8::from(style.weight == 500) << 6 | u8::from(md) << 7;
         let key = (text.to_owned(), style.size.to_bits(), style.bold != 0, face);
         if let Some(&w) = self.widths.get(&key) {
             return w;
@@ -497,7 +507,7 @@ impl Painter {
 
     /// Measure every text node layout asked about and hand the sizes back; how many changed (layout runs again while any do).
     pub fn typeset(&mut self, world: WorldRef<'_>) -> usize {
-        let math = math_look(world);
+        let math = scene_component::<MathLook>(world.try_lookup("ui::formula"), "ui::formula");
         if math != self.math {
             // Every formula's hole is another size: shape and break the words again.
             self.math = math;
@@ -533,8 +543,8 @@ impl Painter {
         world.new_query::<&Kip>().each_entity(|e, k| {
             let Some([w, h]) = crate::kips::measure(e, k) else { return };
             let now = e.try_cloned::<&Intrinsic>();
-            if now.is_none_or(|i| (i.w - w).abs() > 0.01 || (i.h - h).abs() > 0.01) {
-                changed.push((*e.id(), Intrinsic { w, h, at: w, base: 0.0, last: 0.0 }));
+            if now.map_or(true, |i| (i.w - w).abs() > 0.01 || (i.h - h).abs() > 0.01) {
+                changed.push((e.id().0, Intrinsic { w, h, at: w, base: 0.0, last: 0.0 }));
             }
         });
         for (id, i) in &changed {
@@ -569,7 +579,6 @@ impl Painter {
     /// Draw node `e` as the draw pass painted it (`p`, at `laid`, with `held` its pressed state): a plate, words, a vector
     /// mark or a pixel-art picture, then the transition's scale and the clip it sits in. Err names the node and what this
     /// painter cannot draw of it.
-    #[allow(clippy::too_many_arguments)]
     pub fn node(
         &mut self,
         d: &mut Draw,
@@ -605,6 +614,7 @@ impl Painter {
                     });
                 let grid = |r: [f32; 4]| if rest { snap_rect(r, sc) } else { r };
                 let rect = grid(rect);
+                let [x, y, w, h] = rect;
                 let fill = e.try_cloned::<&Fill>().unwrap_or_default();
                 let edge = e.try_cloned::<&Edge>().unwrap_or_default();
                 let mut shape = e.try_cloned::<&Shape>().unwrap_or_default();
@@ -616,9 +626,10 @@ impl Painter {
                 let mut panel = panel_from(rgba(fc), rgba(ec), shape, rect, p.alpha);
                 if let Some(l) = e.try_cloned::<&Lift>() {
                     panel.fx = [l.blur, l.alpha, 0.0, 0.0];
-                    panel.fx2[0] = l.dy;
+                    panel.fx2 = [l.dy, p.alpha, 0.0, 0.0];
                 }
-                if fc.a > 0.0 || ec.a > 0.0 || panel.fx[1] > 0.0 {
+                let [_, shadow_alpha, _, _] = panel.fx;
+                if fc.a > 0.0 || ec.a > 0.0 || shadow_alpha > 0.0 {
                     d.panel(panel);
                 }
                 let wash = |c: Rgba, r: [f32; 4], radius: f32, a: f32| {
@@ -633,18 +644,13 @@ impl Painter {
                 let hover = e
                     .try_cloned::<&HoverLook>()
                     .zip(e.try_cloned::<&HoverAmt>().map(|h| h.spring.x.clamp(0.0, 1.0)));
-                if let Some((l, h)) = hover.filter(|(_, h)| *h > 0.004) {
-                    let r = grid([
-                        rect[0] - l.pad,
-                        rect[1] - l.pad,
-                        rect[2] + 2.0 * l.pad,
-                        rect[3] + 2.0 * l.pad,
-                    ]);
+                if let Some((l, hover_alpha)) = hover.filter(|(_, h)| *h > 0.004) {
+                    let r = grid([x - l.pad, y - l.pad, w + 2.0 * l.pad, h + 2.0 * l.pad]);
                     d.panel(wash(
                         if dark { l.dark } else { l.light },
                         r,
                         if l.radius < 0.0 { shape.radius + l.pad } else { l.radius },
-                        h,
+                        hover_alpha,
                     ));
                 }
                 if let Some(l) = e.try_cloned::<&PressLook>().filter(|_| held) {
@@ -654,7 +660,7 @@ impl Painter {
                 // light crossing it (its words catch that light as they are drawn: `copied_row`).
                 if let Some(f) = e.try_cloned::<&CopyFlash>().filter(|f| f.whole && f.live()) {
                     let look = select::Look::of(e.world());
-                    let plate = [select::Plate::of(rect[0], rect[1], rect[2], rect[3])];
+                    let plate = [select::Plate::of(x, y, w, h)];
                     let pulse = select::Pulse::of(&plate, &look, Some(f), dark);
                     select::emit(d, &plate, &look, look.colour(dark), &pulse, p.alpha * look.shown(f), sc);
                 }
@@ -715,12 +721,12 @@ impl Painter {
                 let shown_md = match (md, shown_md) {
                     (Some(_), Some(m)) => Some(m),
                     (Some(_), None) => Some(crate::markdown::inline(text.s.as_str(), &self.forms, &mut self.formulas)),
-                    _ => None,
+                    (None, _) => None,
                 };
                 let link_ink = md.map(|m| if dark { m.link_dark } else { m.link_light }).filter(|c| c.a > 0.0).map(rgba);
                 let links: Vec<(usize, usize)> = match (&shown_md, link_ink) {
                     (Some(m), Some(_)) => m.links.iter().map(|l| (l.0, l.1)).collect(),
-                    _ => Vec::new(),
+                    (None, _) | (Some(_), None) => Vec::new(),
                 };
                 // Inline code's glyphs in the code ink, bold's in the strong ink (each the text's own when unset).
                 let pick = |dark_c: Rgba, light_c: Rgba| {
@@ -742,7 +748,8 @@ impl Painter {
                             .filter_map(|r| match r.face {
                                 Face::InlineCode => inline_code_ink.map(|c| (r.start, r.end, c)),
                                 Face::Bold | Face::BoldItalic => strong_ink.map(|c| (r.start, r.end, c)),
-                                _ => None,
+                                Face::Medium | Face::Tabular | Face::Italic | Face::Code | Face::CodeWeight(_)
+                                | Face::CodeItalic | Face::InlineRef | Face::Heading(_) | Face::Named(_) => None,
                             })
                             .chain(m.tags.iter().filter_map(|t| t.meta.zip(meta_ink).map(|((a, b), c)| (a, b, c))))
                             .collect()
@@ -752,7 +759,7 @@ impl Painter {
                 // their room, so nothing moves as they arrive.
                 let total: usize = lay.lines.iter().map(|l| l.glyphs.len()).sum();
                 let cut = e.try_cloned::<&Pose>().map_or(0.0, |p| p.cut.clamp(0.0, 1.0));
-                let limit = ((total as f32) * (1.0 - cut)).round() as usize;
+                let limit = to_usize((to_f32(total) * (1.0 - cut)).round());
                 let time = e.world().try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
                 let inks = match e.try_cloned::<&Highlight>() {
                     Some(h) => {
@@ -779,7 +786,7 @@ impl Painter {
                             spans
                                 .iter()
                                 .find(|s| (s.start..s.end).contains(&g.idx))
-                                .map(|s| tokens[s.name].1)
+                                .and_then(|s| tokens.get(s.name).map(|token| token.1))
                         })
                         .or_else(|| link_ink.filter(|_| links.iter().any(|l| (l.0..l.1).contains(&g.idx))))
                         .or_else(|| faced.iter().find(|f| (f.0..f.1).contains(&g.idx)).map(|f| f.2))
@@ -790,7 +797,10 @@ impl Painter {
                         None => (a, dy),
                     };
                     let hot = arrive.map_or([0.0; 4], |m| rgba(m.hot));
-                    let col = core::array::from_fn(|k| col[k] + (hot[k] - col[k]) * heat);
+                    let mut col = col;
+                    for (c, target) in col.iter_mut().zip(hot) {
+                        *c += (target - *c) * heat;
+                    }
                     Some((col, p.alpha * a, dy))
                 };
                 // The selection, under the words: one joined shape over the rows it covers, pulsing after a copy, the
@@ -798,10 +808,11 @@ impl Painter {
                 let mut grow = None;
                 let mut lit = None;
                 if let Some(t) = edit.filter(|t| t.anchor != t.caret) {
-                    let (lo, hi) = (t.anchor.min(t.caret) as usize, t.anchor.max(t.caret) as usize);
+                    let lo = usize::try_from(t.anchor.min(t.caret)).map_err(|error| format!("selection start exceeds address space: {error}"))?;
+                    let hi = usize::try_from(t.anchor.max(t.caret)).map_err(|error| format!("selection end exceeds address space: {error}"))?;
                     let plates: Vec<select::Plate> = spans_of(&lay, lo, hi)
                         .into_iter()
-                        .map(|r| select::Plate::of(laid.x + r[0], laid.y + r[1], r[2], r[3]))
+                        .map(|[x, y, w, h]| select::Plate::of(laid.x + x, laid.y + y, w, h))
                         .collect();
                     let look = select::Look::of(e.world());
                     let pulse = select::Pulse::of(&plates, &look, e.try_cloned::<&CopyFlash>(), dark);
@@ -810,8 +821,8 @@ impl Painter {
                     lit = Some((pulse, plates));
                 }
                 // Words in a copied row (a table's) grow with its plate and catch its light.
-                let row = copied_row(e).map(|(r, f)| {
-                    let plate = [select::Plate::of(r[0], r[1], r[2], r[3])];
+                let row = copied_row(e).map(|([x, y, w, h], f)| {
+                    let plate = [select::Plate::of(x, y, w, h)];
                     select::Pulse::of(&plate, &select::Look::of(e.world()), Some(f), dark)
                 });
                 let first_glyph = d.glyphs.len();
@@ -827,8 +838,10 @@ impl Painter {
                     });
                     for (r, f, shape) in marks {
                         let ink = rgba(if dark { f.dark } else { f.light });
-                        for s in spans_of(&lay, r.from as usize, r.to as usize) {
-                            d.panel(panel_from(ink, [0.0; 4], shape, [laid.x + s[0], laid.y + s[1], s[2], s[3]], p.alpha));
+                        let lo = usize::try_from(r.from).map_err(|error| format!("text range start exceeds address space: {error}"))?;
+                        let hi = usize::try_from(r.to).map_err(|error| format!("text range end exceeds address space: {error}"))?;
+                        for [x, y, w, h] in spans_of(&lay, lo, hi) {
+                            d.panel(panel_from(ink, [0.0; 4], shape, [laid.x + x, laid.y + y, w, h], p.alpha));
                         }
                     }
                 }
@@ -850,26 +863,27 @@ impl Painter {
                         let (before, after) = crate::markdown::chip_room(&units, lo, hi, size);
                         let rects = spans_of(&lay, lo, hi);
                         let last = rects.len().saturating_sub(1);
-                        for (k, r) in rects.into_iter().enumerate() {
-                            let x0 = r[0] + if k == 0 { before * 0.5 } else { 0.0 } - inset;
-                            let x1 = r[0] + r[2] - if k == last { after * 0.5 } else { 0.0 } + inset;
-                            let rect = [laid.x + x0, laid.y + r[1] + 1.0, x1 - x0, r[3] - 2.0];
+                        for (k, [x, y, w, h]) in rects.into_iter().enumerate() {
+                            let x0 = x + if k == 0 { before * 0.5 } else { 0.0 } - inset;
+                            let x1 = x + w - if k == last { after * 0.5 } else { 0.0 } + inset;
+                            let rect = [laid.x + x0, laid.y + y + 1.0, x1 - x0, h - 2.0];
                             d.panel(panel_from(fill, [0.0; 4], shape, rect, p.alpha));
                         }
                     };
-                    for &(lo, hi) in shown_md.as_ref().map_or(&[][..], |m| m.code.as_slice()) {
+                    for &(lo, hi) in shown_md.as_ref().map(|m| m.code.as_slice()).unwrap_or_default() {
                         plate(d, lo, hi, chip, code_shape);
                     }
-                    let tags = shown_md.as_ref().map_or(&[][..], |m| m.tags.as_slice());
+                    let tags = shown_md.as_ref().map(|m| m.tags.as_slice()).unwrap_or_default();
                     if !tags.is_empty() {
                         let w = e.world();
                         let (_, ref_shape) = crate::inline::look(w, dark);
                         let hot = e.try_cloned::<&harness_native_ui_text_api::InlineHot>();
                         let rest = crate::inline::rest(w, dark);
                         for (n, t) in tags.iter().enumerate() {
-                            let here = hot.filter(|h| h.tag as usize == n);
+                            let here = hot.filter(|h| usize::try_from(h.tag) == Ok(n));
                             let fill = here.map_or(rest, |h| crate::inline::hot(w, h.pressed, dark));
-                            if fill[3] > 0.0 && !t.tag.plain {
+                            let [_, _, _, fill_alpha] = fill;
+                            if fill_alpha > 0.0 && !t.tag.plain {
                                 plate(d, t.start, t.end, fill, ref_shape);
                             }
                             if t.tag.plain && here.is_none() {
@@ -880,11 +894,11 @@ impl Painter {
                                 let px = 1.0 / sc.max(1.0);
                                 let (dot, step) = ((1.5 * sc).round().max(1.0) * px, (4.0 * sc).round().max(2.0) * px);
                                 let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
-                                for r in spans_of(&lay, label_lo, label_hi) {
-                                    let y = ((laid.y + r[1] + r[3] - 3.0) * sc).round() / sc;
+                                for [left, top, width, height] in spans_of(&lay, label_lo, label_hi) {
+                                    let y = ((laid.y + top + height - 3.0) * sc).round() / sc;
                                     let mut x = 0.0;
-                                    while x + dot <= r[2] {
-                                        d.panel(panel_from(under, [0.0; 4], flat, [laid.x + r[0] + x, y, dot, px], p.alpha));
+                                    while x + dot <= width {
+                                        d.panel(panel_from(under, [0.0; 4], flat, [laid.x + left + x, y, dot, px], p.alpha));
                                         x += step;
                                     }
                                 }
@@ -894,9 +908,9 @@ impl Painter {
                                 // and its mark.
                                 let (label_lo, label_hi) = t.label();
                                 let under = crate::inline::underline(w, dark);
-                                for r in spans_of(&lay, label_lo, label_hi) {
-                                    let y = laid.y + r[1] + r[3] - 3.0;
-                                    let rect = [laid.x + r[0], (y * sc).round() / sc, r[2], 1.0 / sc.max(1.0)];
+                                for [left, top, width, height] in spans_of(&lay, label_lo, label_hi) {
+                                    let y = laid.y + top + height - 3.0;
+                                    let rect = [laid.x + left, (y * sc).round() / sc, width, 1.0 / sc.max(1.0)];
                                     let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
                                     d.panel(panel_from(under, [0.0; 4], flat, rect, p.alpha));
                                 }
@@ -917,7 +931,7 @@ impl Painter {
                 );
                 // Formulas, over their holes: each in the ink, fade and arrival of the words it stands in (the hole's own
                 // glyph's, as `look` gives it: a link's, bold's, a heading's), not drawn while its hole is cut (words typed on).
-                let formulas = shown_md.as_ref().map_or(&[][..], |m| m.math.as_slice());
+                let formulas = shown_md.as_ref().map(|m| m.math.as_slice()).unwrap_or_default();
                 if !formulas.is_empty() {
                     let size = set_of(&style).size;
                     let stroke = self.math.stroke;
@@ -925,7 +939,7 @@ impl Painter {
                     let mut stood: Vec<Option<(usize, Glyph)>> = vec![None; formulas.len()];
                     for g in lay.lines.iter().flat_map(|l| &l.glyphs) {
                         if let Ok(k) = formulas.binary_search_by_key(&g.idx, |f| f.at) {
-                            stood[k] = Some((n, *g));
+                            *stood.get_mut(k).ok_or("formula position outside glyph table")? = Some((n, *g));
                         }
                         n += 1;
                     }
@@ -939,11 +953,12 @@ impl Painter {
                         emit_math(d, &mut self.fonts, &mut self.cache, f, em, &lay, (laid.x, laid.y + dy), col, alpha, stroke, sc, upload);
                     }
                 }
+                let new_glyphs = d.glyphs.get_mut(first_glyph..).ok_or("glyph list shortened during paint")?;
                 if let Some((pulse, plates)) = &lit {
-                    pulse.light_glyphs(&mut d.glyphs[first_glyph..], plates);
+                    pulse.light_glyphs(new_glyphs, plates);
                 }
                 if let Some(pulse) = &row {
-                    for g in &mut d.glyphs[first_glyph..] {
+                    for g in new_glyphs.iter_mut() {
                         if let Some(gr) = pulse.grow {
                             g.rect = gr.rect(g.rect);
                         }
@@ -957,12 +972,14 @@ impl Painter {
                     let span = lay.lines.iter().map(|l| l.width).fold(0.0, f32::max);
                     let lift = rgba(if dark { s.dark } else { s.light });
                     let t = time + s.offset(e.id().0);
-                    for g in &mut d.glyphs[first_glyph..] {
+                    for g in new_glyphs.iter_mut() {
                         // Colour glyphs (emoji) keep their own colours.
-                        if g.kind[0] > 0.5 {
+                        let [colour, ..] = g.kind;
+                        if colour > 0.5 {
                             continue;
                         }
-                        let k = s.lit(t, span, g.rect[0] + g.rect[2] * 0.5 - laid.x, still);
+                        let [left, _, width, _] = g.rect;
+                        let k = s.lit(t, span, left + width * 0.5 - laid.x, still);
                         if k <= 0.0 {
                             continue;
                         }
@@ -978,15 +995,18 @@ impl Painter {
                     let size = set_of(&style).size;
                     let units: Vec<u16> = shown_md.as_ref().map_or_else(Vec::new, |m| m.text.encode_utf16().collect());
                     // Struck-through words: a hairline over the glyphs of each line they cover, `ui.strike`'s look.
-                    let struck = shown_md.as_ref().map_or(&[][..], |m| m.strike.as_slice());
+                    let struck = shown_md.as_ref().map(|m| m.strike.as_slice()).unwrap_or_default();
                     if !struck.is_empty() {
-                        let look = strike_look(e.world());
+                        let look = e.world().try_lookup("ui::strike")
+                            .and_then(|style| style.try_cloned::<&StrikeLook>())
+                            .ok_or_else(|| format!("{}: ui::strike has no StrikeLook", e.path()))?;
                         let thick = (look.w * sc).round().max(1.0) / sc;
                         let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
-                        let line_ink = [ink[0], ink[1], ink[2], ink[3] * look.alpha];
+                        let [r, g, b, a] = ink;
+                        let line_ink = [r, g, b, a * look.alpha];
                         for &(lo, hi) in struck {
                             let ((x0, l0), (x1, l1)) = (lay.caret(lo), lay.caret(hi));
-                            for (li, l) in lay.lines.iter().enumerate().take(l1 + 1).skip(l0) {
+                            for (li, l) in lay.lines.iter().enumerate().take(l1.saturating_add(1)).skip(l0) {
                                 let a = if li == l0 { x0 } else { 0.0 };
                                 let b = if li == l1 { x1 } else { l.width };
                                 let y = laid.y + l.baseline - size * look.rise - thick * 0.5;
@@ -1000,7 +1020,7 @@ impl Painter {
                     // Inline components, over their plates (drawn under the words, above): the icon drawn in its hole in its
                     // ink (the look's, quiet, or its live state's: a merged pull request's purple), or its live picture
                     // there (a link's favicon); the mark in its own ink.
-                    let tags = shown_md.as_ref().map_or(&[][..], |m| m.tags.as_slice());
+                    let tags = shown_md.as_ref().map(|m| m.tags.as_slice()).unwrap_or_default();
                     if !tags.is_empty() {
                         let w = e.world();
                         let icon_style = TextStyle {
@@ -1012,7 +1032,7 @@ impl Painter {
                         for t in tags {
                             let (before, _) = crate::markdown::chip_room(&units, t.start, t.end, size);
                             // The hole is REF_ICON_EM wide: the icon at its start, the rest the gap before the label.
-                            let Some(hole) = spans_of(&lay, t.start, t.start + 1).into_iter().next() else { continue };
+                            let Some([left, top, _, height]) = spans_of(&lay, t.start, t.start.saturating_add(1)).into_iter().next() else { continue };
                             // A cited phrase has no icon.
                             if t.tag.plain {
                                 continue;
@@ -1021,28 +1041,31 @@ impl Painter {
                                 // Its live picture (a favicon), square, the icon's size, where the icon goes.
                                 let s = icon_style.size;
                                 let sheet = self.photo(&pic, 1000).map_err(|err| format!("{}: {}'s picture: {err}", e.path(), t.tag.name))?;
-                                let rect = [laid.x + hole[0] + before * 0.5, laid.y + hole[1] + (hole[3] - s) * 0.5, s, s];
+                                let rect = [laid.x + left + before * 0.5, laid.y + top + (height - s) * 0.5, s, s];
                                 let hdr = sheet.peak.map_or([0.0; 4], |peak| [1.0, peak, 0.0, 0.0]);
-                                let size = [sheet.w as f32, sheet.h as f32, p.alpha, 1.0];
-                                d.image(ImageInst { rect, size, clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr }, sheet.frames[0].clone());
+                                let size = [to_f32(sheet.w), to_f32(sheet.h), p.alpha, 1.0];
+                                let pixels = sheet.frames.first().ok_or_else(|| format!("{pic}: empty inline picture"))?;
+                                d.image(ImageInst { rect, size, clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr }, pixels.clone());
                             } else {
                                 match crate::inline::icon(w, &t.tag, dark) {
                                     crate::inline::ChipIcon::Glyph(glyph, icon_ink) => {
                                         let icon = self.layout(&glyph, &icon_style, 1.0e5);
                                         let gw = icon.lines.iter().map(|l| l.width).fold(0.0, f32::max);
                                         let gh = icon.lines.first().map_or(icon_style.line, |l| l.height);
-                                        let x = laid.x + hole[0] + before * 0.5 + (icon_style.size - gw) * 0.5;
-                                        let y = laid.y + hole[1] + (hole[3] - gh) * 0.5;
+                                        let x = laid.x + left + before * 0.5 + (icon_style.size - gw) * 0.5;
+                                        let y = laid.y + top + (height - gh) * 0.5;
                                         emit_layout(d, &self.fonts, &mut self.cache, &icon, (x, y), icon_ink, p.alpha, sc, usize::MAX, upload);
                                     }
                                     crate::inline::ChipIcon::Drawing(name) => {
                                         // A file kind's drawing in its own colours, centred where the glyph would be. The
                                         // path pass is not scaled after (below), so a transition's scale is folded in here.
-                                        let art = self.drawings.get(name, dark).ok_or_else(|| format!("{}: file icon {name:?} is not one of drawing.rs's", e.path()))?;
+                                        let art = self.drawings.lookup(name, dark)
+                                            .map_err(|err| format!("{}: {err}", e.path()))?
+                                            .ok_or_else(|| format!("{}: file icon {name:?} is not one of drawing.rs's", e.path()))?;
                                         let k = if p.scale > 0.0 { p.scale } else { 1.0 };
                                         let s = size * crate::markdown::REF_DRAWING_EM;
-                                        let cx = hole[0] + before * 0.5 + icon_style.size * 0.5;
-                                        let cy = hole[1] + hole[3] * 0.5;
+                                        let cx = left + before * 0.5 + icon_style.size * 0.5;
+                                        let cy = top + height * 0.5;
                                         let rect = [laid.x + (cx - s * 0.5) * k, laid.y + (cy - s * 0.5) * k, s * k, s * k];
                                         art.emit(d, rect, p.alpha, sc, self.alloc).map_err(|err| format!("{}: file icon {name:?}: {err}", e.path()))?;
                                     }
@@ -1051,12 +1074,12 @@ impl Painter {
                             // The mark's hole is MARK_EM wide: the gap after the label, then the mark at its end. Nothing
                             // while its live state has none (unknown, or not asked yet).
                             let (Some(at), Some((mglyph, mink))) = (t.mark(), crate::inline::mark(w, &t.tag, dark)) else { continue };
-                            let Some(mhole) = spans_of(&lay, at, at + 1).into_iter().next() else { continue };
+                            let Some([left, top, width, height]) = spans_of(&lay, at, at.saturating_add(1)).into_iter().next() else { continue };
                             let mlay = self.layout(&mglyph, &mark_style, 1.0e5);
                             let mw = mlay.lines.iter().map(|l| l.width).fold(0.0, f32::max);
                             let mh = mlay.lines.first().map_or(mark_style.line, |l| l.height);
-                            let x = laid.x + mhole[0] + mhole[2] - mw;
-                            let y = laid.y + mhole[1] + (mhole[3] - mh) * 0.5;
+                            let x = laid.x + left + width - mw;
+                            let y = laid.y + top + (height - mh) * 0.5;
                             emit_layout(d, &self.fonts, &mut self.cache, &mlay, (x, y), mink, p.alpha, sc, usize::MAX, upload);
                         }
                     }
@@ -1116,7 +1139,8 @@ impl Painter {
             PaintKind::Mark => {
                 // A ui.Icon: its vector mark (icons.rs) drawn from its outline, optically sized in its box.
                 let Some(name) = e.try_cloned::<&Mark>() else { return Ok(at) };
-                let Some(&mark) = self.icons.mark(name.name.as_str()) else {
+                let icons = self.icons.as_ref().map_err(|err| format!("{}: {err}", e.path()))?;
+                let Some(&mark) = icons.mark(name.name.as_str()) else {
                     return Err(format!(
                         "{}: Mark {:?} is not one of the marks icons.rs has",
                         e.path(),
@@ -1130,7 +1154,8 @@ impl Painter {
                     laid.y + (laid.h - side) * 0.5,
                     side,
                 );
-                let col = [ink[0], ink[1], ink[2], ink[3] * p.alpha];
+                let [red, green, blue, a] = ink;
+                let col = [red, green, blue, a * p.alpha];
                 d.glyph(GlyphInst {
                     rect: r,
                     uv,
@@ -1148,10 +1173,12 @@ impl Painter {
                 // path pass is not scaled after (below): a transition's scale is folded into where it goes.
                 // No name yet (a ui.Art the host has not filled) draws nothing, as an empty glyph does.
                 let Some(name) = e.try_cloned::<&Drawing>().filter(|d| !d.name.as_str().is_empty()) else { return Ok(at) };
-                let art = self.drawings.get(name.name.as_str(), dark).ok_or_else(|| {
-                    let names: Vec<&str> = crate::drawing::names().collect(); // alloc: the error's list
-                    format!("{}: Drawing {:?} is not one of drawing.rs's ({})", e.path(), name.name.as_str(), names.join(", "))
-                })?;
+                let art = self.drawings.lookup(name.name.as_str(), dark)
+                    .map_err(|err| format!("{}: {err}", e.path()))?
+                    .ok_or_else(|| {
+                        let names: Vec<&str> = crate::drawing::names().collect(); // alloc: the error's list
+                        format!("{}: Drawing {:?} is not one of drawing.rs's ({})", e.path(), name.name.as_str(), names.join(", "))
+                    })?;
                 let k = if p.scale > 0.0 { p.scale } else { 1.0 };
                 let side = laid.w.min(laid.h) * k;
                 let (cx, cy) = (laid.x + laid.w * 0.5 * k, laid.y + laid.h * 0.5 * k);
@@ -1170,69 +1197,51 @@ impl Painter {
         // A transition's scale: what this node drew, scaled about its corner.
         if (p.scale - 1.0).abs() > 1e-4 && p.scale > 0.0 {
             let (ox, oy, k) = (laid.x, laid.y, p.scale);
-            for panel in &mut d.panels[at.panels..] {
-                panel.rect = [
-                    ox + (panel.rect[0] - ox) * k,
-                    oy + (panel.rect[1] - oy) * k,
-                    panel.rect[2] * k,
-                    panel.rect[3] * k,
-                ];
+            let scale = |[x, y, w, h]: [f32; 4]| [ox + (x - ox) * k, oy + (y - oy) * k, w * k, h * k];
+            for panel in d.panels.iter_mut().skip(at.panels) {
+                panel.rect = scale(panel.rect);
             }
-            for g in &mut d.glyphs[at.glyphs..] {
-                g.rect = [
-                    ox + (g.rect[0] - ox) * k,
-                    oy + (g.rect[1] - oy) * k,
-                    g.rect[2] * k,
-                    g.rect[3] * k,
-                ];
+            for g in d.glyphs.iter_mut().skip(at.glyphs) {
+                g.rect = scale(g.rect);
             }
-            for m in &mut d.images[at.images..] {
-                m.rect = [
-                    ox + (m.rect[0] - ox) * k,
-                    oy + (m.rect[1] - oy) * k,
-                    m.rect[2] * k,
-                    m.rect[3] * k,
-                ];
+            for m in d.images.iter_mut().skip(at.images) {
+                m.rect = scale(m.rect);
             }
-            for m in &mut d.surfaces[at.surfaces..] {
-                m.rect = [
-                    ox + (m.rect[0] - ox) * k,
-                    oy + (m.rect[1] - oy) * k,
-                    m.rect[2] * k,
-                    m.rect[3] * k,
-                ];
-                m.shape[0] *= k;
+            for m in d.surfaces.iter_mut().skip(at.surfaces) {
+                m.rect = scale(m.rect);
+                let [radius, ..] = &mut m.shape;
+                *radius *= k;
             }
         }
         // The clip it sits in, both ways: a scroll cuts its content at its top and foot and at its sides (a table that
         // scrolls sideways). A far edge of 0 reads as none in the shader, so a clip with nothing left in it keeps a sliver.
         if p.clipped {
             let far = |at: f32, len: f32| (at + len.max(0.0)).max(f32::MIN_POSITIVE);
-            let band = [p.clip_y, far(p.clip_y, p.clip_h)];
-            let across = [p.clip_x, far(p.clip_x, p.clip_w)];
-            for panel in &mut d.panels[at.panels..] {
-                panel.clip[..2].copy_from_slice(&band);
-                panel.clipx[..2].copy_from_slice(&across);
+            let bottom = far(p.clip_y, p.clip_h);
+            let right = far(p.clip_x, p.clip_w);
+            let clip = |[y0, y1, ..]: &mut [f32; 4], [x0, x1, ..]: &mut [f32; 4]| {
+                *y0 = p.clip_y;
+                *y1 = bottom;
+                *x0 = p.clip_x;
+                *x1 = right;
+            };
+            for panel in d.panels.iter_mut().skip(at.panels) {
+                clip(&mut panel.clip, &mut panel.clipx);
             }
-            for glyph in &mut d.glyphs[at.glyphs..] {
-                glyph.clip[..2].copy_from_slice(&band);
-                glyph.clipx[..2].copy_from_slice(&across);
+            for glyph in d.glyphs.iter_mut().skip(at.glyphs) {
+                clip(&mut glyph.clip, &mut glyph.clipx);
             }
-            for m in &mut d.images[at.images..] {
-                m.clip[..2].copy_from_slice(&band);
-                m.clipx[..2].copy_from_slice(&across);
+            for m in d.images.iter_mut().skip(at.images) {
+                clip(&mut m.clip, &mut m.clipx);
             }
-            for m in &mut d.surfaces[at.surfaces..] {
-                m.clip[..2].copy_from_slice(&band);
-                m.clipx[..2].copy_from_slice(&across);
+            for m in d.surfaces.iter_mut().skip(at.surfaces) {
+                clip(&mut m.clip, &mut m.clipx);
             }
-            for l in &mut d.lines[at.lines..] {
-                l.clip[..2].copy_from_slice(&band);
-                l.clipx[..2].copy_from_slice(&across);
+            for l in d.lines.iter_mut().skip(at.lines) {
+                clip(&mut l.clip, &mut l.clipx);
             }
-            for f in &mut d.paths[at.paths..] {
-                f.clip[..2].copy_from_slice(&band);
-                f.clipx[..2].copy_from_slice(&across);
+            for f in d.paths.iter_mut().skip(at.paths) {
+                clip(&mut f.clip, &mut f.clipx);
             }
         }
         Ok(at)
@@ -1242,7 +1251,6 @@ impl Painter {
     /// `Fill` (none when that is clear) and stroked in its `Stroke`, then its `VectorText` at its point. Strokes and fills
     /// are cut to device-pixel accuracy; a transition's scale is folded into the mapping (the caller scales only panels,
     /// glyphs and images).
-    #[allow(clippy::too_many_arguments)]
     fn vector(
         &mut self,
         d: &mut Draw,
@@ -1265,7 +1273,7 @@ impl Painter {
         } else {
             let parsed = crate::vector::segments(v.d.as_str(), self.alloc)
                 .map_err(|err| format!("{}: Vector path data: {err}", e.path()))?;
-            let segs: Rc<[crate::vector::Seg]> = Rc::from(&parsed[..]);
+            let segs: Rc<[crate::vector::Seg]> = Rc::from(parsed.as_slice());
             if self.paths.len() > 4096 {
                 self.paths.clear();
             }
@@ -1283,16 +1291,16 @@ impl Painter {
                     e.path()
                 ));
             }
-            if let Some(ink) = fill.filter(|c| c[3] > 0.0) {
-                if let Some(inst) = PathInst::fill(&rings, v.even_odd, (ink, ink), p.alpha, &mut d.edges) {
+            if let Some(ink) = fill.filter(|[_, _, _, a]| *a > 0.0) {
+                if let Some(inst) = PathInst::fill(rings.as_slice(), v.even_odd, (ink, ink), p.alpha, &mut d.edges) {
                     d.path(inst);
                 }
             }
-            if let Some(ink) = stroke.filter(|c| c[3] > 0.0) {
+            if let Some(ink) = stroke.filter(|[_, _, _, a]| *a > 0.0) {
                 let w = if v.stroke_w > 0.0 { v.stroke_w } else { 1.0 };
                 let w = if v.stroke_fixed { w * p.scale.max(0.0) } else { w * map.unit };
                 for r in rings.iter() {
-                    LineInst::stroke(&r.pts, r.closed, w, (ink, ink), p.alpha, |l| d.line(l));
+                    LineInst::stroke(r.pts.as_slice(), r.closed, w, (ink, ink), p.alpha, |l| d.line(l));
                 }
             }
         }
@@ -1327,7 +1335,6 @@ impl Painter {
     /// A picture, drawn as pixel art: one texture whose texels are fetched, never filtered, so each is a crisp block with no
     /// seam between neighbours at any size, offset or scale. A `Picture` is a PNG (`Pixelated`; with `Frames`, a sheet of
     /// frames stacked downwards, played from the `Clock` and looped); a `BlazeMark` is drawn live.
-    #[allow(clippy::too_many_arguments)]
     /// The photo at absolute path `handle` (a PNG or JPEG) as a sheet, cut to the shape `milli` (width over height, in
     /// thousandths) about its middle, decoded once per path and shape.
     fn photo(&mut self, handle: &str, milli: u32) -> Result<Rc<Sheet>, String> {
@@ -1335,7 +1342,7 @@ impl Painter {
         if let Some(s) = self.sheets.get(&key) {
             return Ok(s.clone());
         }
-        let ph = crate::photo::decode(std::path::Path::new(handle), Some(milli as f32 / 1000.0), true)?;
+        let ph = crate::photo::decode(std::path::Path::new(handle), Some(to_f32(milli) / 1000.0), true)?;
         let s = Rc::new(Sheet { w: ph.w, h: ph.h, frames: vec![ph.rgba], peak: ph.peak });
         self.sheets.insert(key, s.clone()); // alloc: the sheet cache, kept with the painter
         Ok(s)
@@ -1370,12 +1377,13 @@ impl Painter {
         }
         let path = e.path();
         let time = e.world().try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
+        let paint = PicturePaint { rect, alpha, dark, sc, time };
         if let Some(k) = e.try_cloned::<&Kip>() {
             let laid = e.try_cloned::<&Laid>().map_or(rect, |l| [l.x, l.y, l.w, l.h]);
-            return self.kips.paint(d, e, &k, rect, laid, alpha, dark, sc, time);
+            return self.kips.paint(d, e, &k, laid, paint);
         }
         if let Some(s) = e.try_cloned::<&Lantern>() {
-            self.lanterns.paint(d, e.id().0, s.on, s.lit, rect, alpha, dark, sc, time);
+            self.lanterns.paint(d, e.id().0, s.on, s.lit, paint);
             return Ok(());
         }
         if let Some(b) = e.try_cloned::<&PixelBlock>() {
@@ -1396,33 +1404,37 @@ impl Painter {
                     "{path}: Picture {handle:?} without Pixelated: a photo is an absolute path, pixel art is Pixelated"
                 ));
             }
-            let rest = e.try_cloned::<&Laid>().map_or([rect[2], rect[3]], |l| [l.w, l.h]);
-            if rest[0] <= 0.0 || rest[1] <= 0.0 {
+            let [_, _, w, h] = rect;
+            let [w, h] = e.try_cloned::<&Laid>().map_or([w, h], |l| [l.w, l.h]);
+            if w <= 0.0 || h <= 0.0 {
                 return Ok(());
             }
             // The shape to a thousandth, so a box that wobbles by a fraction of a point decodes once.
-            let milli = (rest[0] / rest[1] * 1000.0).round().max(1.0) as u32;
+            let milli = to_u32((w / h * 1000.0).round().max(1.0));
             let sheet = self.photo(handle, milli).map_err(|err| format!("{path}: {err}"))?;
             // An HDR photo is drawn in its own range, tone-mapped to the display's headroom from its brightest.
             let hdr = sheet.peak.map_or([0.0; 4], |peak| [1.0, peak, 0.0, 0.0]);
-            let img = ImageInst { rect, size: [sheet.w as f32, sheet.h as f32, alpha, 1.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr };
-            d.image(img, sheet.frames[0].clone());
+            let img = ImageInst { rect, size: [to_f32(sheet.w), to_f32(sheet.h), alpha, 1.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr };
+            let pixels = sheet.frames.first().ok_or_else(|| format!("{path}: empty photo"))?;
+            d.image(img, pixels.clone());
             return Ok(());
         }
         let frames = e.try_cloned::<&Frames>().unwrap_or(Frames { count: 1, fps: 0.0 });
         let sheet = self
-            .sheet(pic.handle.as_str(), frames.count.max(1))
+            .sheet(pic.handle.as_str(), frames.count)
             .map_err(|err| format!("{path}: {err}"))?;
-        let frame = ((time * frames.fps).floor().max(0.0) as usize) % sheet.frames.len();
+        let frame = to_usize((time * frames.fps).floor().max(0.0))
+            .checked_rem(sheet.frames.len())
+            .and_then(|i| sheet.frames.get(i))
+            .ok_or_else(|| format!("{path}: empty animation"))?;
         let img =
-            ImageInst { rect, size: [sheet.w as f32, sheet.h as f32, alpha, 0.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] };
-        d.image(img, sheet.frames[frame].clone());
+            ImageInst { rect, size: [to_f32(sheet.w), to_f32(sheet.h), alpha, 0.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] };
+        d.image(img, frame.clone());
         Ok(())
     }
 
     /// A `BlazeMark` at frame time `time`: its cells as big as the node's width allows on whole device pixels, centred, with
     /// room above it up to the top of the view for the letters to fall through, shaken as they land.
-    #[allow(clippy::too_many_arguments)]
     fn blaze(
         &mut self,
         d: &mut Draw,
@@ -1443,19 +1455,29 @@ impl Painter {
         // Drawn at its laid size, cells on whole device pixels, then scaled with the node as a whole (its Pose or a
         // transition), so it grows and shrinks smoothly and is exactly crisp at rest.
         let (cw, ch) = mark.cells();
-        let px = ((rest[2] / cw as f32) * sc).floor().max(1.0);
+        let [left, top, width, height] = rest;
+        let px = ((width / to_f32(cw)) * sc).floor().max(1.0);
         let cell = px / sc;
-        let lead = (rest[1] / cell).ceil().max(0.0) as u32;
+        let lead = to_u32((top / cell).ceil().max(0.0));
+        // Blaze allocates two full RGBA planes, including the rows above the mark.
+        let w = to_usize((to_f32(cw) * px).round());
+        let h = to_usize(((to_f32(ch) + to_f32(lead)) * px).round());
+        if !crate::gpu::TEXTURE_EDGE.contains(&w) || !crate::gpu::TEXTURE_EDGE.contains(&h)
+            || w.checked_mul(h).map_or(true, |n| n > crate::gpu::MAX_FRAME_PIXELS)
+        {
+            return Err(format!("BlazeMark {id}: invalid texture size {w}x{h}"));
+        }
         let t = time - m.start;
         let img = mark.render(t, px, lead);
         let (kx, ky) = knock(t);
-        let w = cw as f32 * cell;
-        let x = ((rest[0] + (rest[2] - w) * 0.5 + kx * cell) * sc).round() / sc;
-        let y = ((rest[1] + (rest[3] - ch as f32 * cell) * 0.5 - lead as f32 * cell + ky * cell) * sc).round() / sc;
-        let k = if rest[2] > 0.0 { rect[2] / rest[2] } else { 1.0 };
-        let place = |r: [f32; 4]| [rect[0] + (r[0] - rest[0]) * k, rect[1] + (r[1] - rest[1]) * k, r[2] * k, r[3] * k];
-        let size = [img.w as f32, img.h as f32, alpha, 0.0];
-        let at = place([x, y, img.w as f32 / sc, img.h as f32 / sc]);
+        let w = to_f32(cw) * cell;
+        let x = ((left + (width - w) * 0.5 + kx * cell) * sc).round() / sc;
+        let y = ((top + (height - to_f32(ch) * cell) * 0.5 - to_f32(lead) * cell + ky * cell) * sc).round() / sc;
+        let [rx, ry, rw, _] = rect;
+        let k = if width > 0.0 { rw / width } else { 1.0 };
+        let place = |[x, y, w, h]: [f32; 4]| [rx + (x - left) * k, ry + (y - top) * k, w * k, h * k];
+        let size = [to_f32(img.w), to_f32(img.h), alpha, 0.0];
+        let at = place([x, y, to_f32(img.w) / sc, to_f32(img.h) / sc]);
         d.image(ImageInst { rect: at, size, clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] }, img.rgba.into());
         // Past white: the hot pixels again, as light over the picture, lifting them by heat up to `glow` whites. A scene
         // that sets its glow (a video's HDR10 master) gets that; otherwise the fire burns up to the display's headroom this
@@ -1470,7 +1492,11 @@ impl Painter {
 
     /// A picture by handle, a PNG under `media` of `count` frames stacked downwards, decoded and cut up once.
     fn sheet(&mut self, handle: &str, count: u32) -> Result<Rc<Sheet>, String> {
-        if let Some(s) = self.sheets.get(handle) {
+        if count == 0 || count > 65_536 {
+            return Err(format!("Picture {handle:?}: expected 1 to 65536 frames, got {count}"));
+        }
+        let key = format!("sheet:{count}:{handle}");
+        if let Some(s) = self.sheets.get(&key) {
             return Ok(s.clone());
         }
         let Some(media) = &self.media else {
@@ -1485,23 +1511,46 @@ impl Painter {
         );
         let mut reader =
             dec.read_info().map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
+        // PNG decoder limits exclude the caller's output and expanded RGBA sheets.
+        let header = reader.info();
+        let (header_width, header_height) = (header.width, header.height);
+        let pixels = u64::from(header_width) * u64::from(header_height);
+        if pixels > 16 * 1024 * 1024 {
+            return Err(format!("Picture {handle:?}: {pixels} pixels in {count} frames exceeds the sheet budget"));
+        }
         let mut buf = vec![0; reader.output_buffer_size()];
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
+        if info.width == 0 || info.height == 0 || info.width > header_width || info.height > header_height {
+            return Err(format!("Picture {handle:?}: invalid frame dimensions {} by {}", info.width, info.height));
+        }
+        let data = buf.get(..info.buffer_size())
+            .ok_or_else(|| format!("Picture {handle:?}: truncated PNG output"))?;
         let rgba = match info.color_type {
-            png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-            png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
-                .chunks_exact(2)
-                .flat_map(|c| [c[0], c[0], c[0], c[1]])
-                .collect(),
-            other => {
+            png::ColorType::Rgba => data.to_vec(),
+            png::ColorType::GrayscaleAlpha => {
+                let mut rgba = Vec::new();
+                for pair in data.chunks(2) {
+                    let &[gray, alpha] = pair else {
+                        return Err(format!("Picture {handle:?}: truncated grayscale pixel"));
+                    };
+                    rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+                }
+                rgba
+            }
+            other @ (png::ColorType::Grayscale | png::ColorType::Rgb | png::ColorType::Indexed) => {
                 return Err(format!(
                     "Picture {handle:?}: {}: {other:?} pixels after expanding to 8-bit with alpha",
                     path.display()
                 ));
             }
         };
+        // The frame fits the bounded header. Verify whole pixels before splitting into nonempty rows.
+        let expected = u64::from(info.width) * u64::from(info.height) * 4;
+        if usize::try_from(expected) != Ok(rgba.len()) {
+            return Err(format!("Picture {handle:?}: RGBA size disagrees with PNG dimensions"));
+        }
         if info.height % count != 0 {
             return Err(format!(
                 "Picture {handle:?}: {} pixels tall, not a whole number of its {count} Frames",
@@ -1509,28 +1558,28 @@ impl Painter {
             ));
         }
         let h = info.height / count;
-        let per = (info.width * h * 4) as usize;
+        let count = usize::try_from(count).map_err(|error| format!("frame count exceeds address space: {error}"))?;
+        let per = rgba.len() / count;
         let frames = rgba.chunks_exact(per).map(Rc::from).collect();
         let sheet = Rc::new(Sheet { w: info.width, h, frames, peak: None });
-        self.sheets.insert(handle.to_owned(), sheet.clone());
+        self.sheets.insert(key, sheet.clone());
         Ok(sheet)
     }
 }
 
-/// `ui.formula`'s look (prims.flecs): LaTeX math's sizes and strokes. The scene is compiled in, so one without it is a bug:
-/// this panics naming it.
-fn math_look(w: WorldRef<'_>) -> MathLook {
-    w.try_lookup("ui::formula")
-        .unwrap_or_else(|| panic!("the scene has no ui::formula (prims.flecs)"))
-        .try_cloned::<&MathLook>()
-        .unwrap_or_else(|| panic!("ui::formula has no MathLook"))
+/// Infallible lookups used by hosts with partially loaded scenes. Missing styles draw
+/// with their zeroed component (no ink or animation), with the missing part named.
+pub(crate) fn scene_component<T: ComponentId>(e: Option<EntityView<'_>>, path: &str) -> T {
+    e.and_then(|entity| entity.try_cloned::<&T>()).unwrap_or_else(|| {
+        eprintln!("harness-native: missing {} at {path}", core::any::type_name::<T>());
+        T::default()
+    })
 }
 
 /// Formula `f` of words laid out in `lay` with their origin at `(ox, oy)`, drawn over its hole at `em` points to its em, in
 /// `ink` (a `\color` it chose wins) at `alpha`: its glyphs from the bundled KaTeX fonts through the atlas, on the quarter-
 /// pixel grid text is placed on; its rules as plates, at least a device pixel thick and on the pixel grid while thin; its
 /// outlines (radicals, tall brackets, stretchy arrows) rasterised into the atlas, strokes `stroke` ems wide.
-#[allow(clippy::too_many_arguments)]
 fn emit_math(
     d: &mut Draw,
     fonts: &mut Fonts,
@@ -1549,19 +1598,25 @@ fn emit_math(
     let Some(row) = lay.lines.get(line) else { return };
     let set = &f.set;
     let (x0, top) = (ox + left, oy + row.baseline - set.height * em);
-    let asz = cache.size as f32;
+    let asz = to_f32(cache.size);
     let own = |c: Option<[f32; 4]>| c.unwrap_or(ink);
     // The pixel an origin at `x` points falls in, and the quarter of it: as text is placed.
     let across = |x: f32| {
         let xp = x * sc;
         let ix = xp.floor();
-        (ix, (((xp - ix) * SUBPX as f32).floor() as u32).min(SUBPX - 1))
+        (ix, to_u32(((xp - ix) * to_f32(SUBPX)).floor()).min(SUBPX - 1))
     };
     let put = |d: &mut Draw, e: AtlasGlyph, ix: f32, base: f32, c: [f32; 4]| {
-        let col = [c[0], c[1], c[2], c[3] * alpha];
+        let [r, g, b, a] = c;
+        let col = [r, g, b, a * alpha];
         d.glyph(GlyphInst {
-            rect: [(ix + e.left as f32) / sc, (base - e.top as f32) / sc, e.w as f32 / sc, e.h as f32 / sc],
-            uv: [e.x as f32 / asz, e.y as f32 / asz, (e.x + e.w) as f32 / asz, (e.y + e.h) as f32 / asz],
+            rect: [(ix + to_f32(e.left)) / sc, (base - to_f32(e.top)) / sc, to_f32(e.w) / sc, to_f32(e.h) / sc],
+            uv: [
+                to_f32(e.x) / asz,
+                to_f32(e.y) / asz,
+                to_f32(e.x.saturating_add(e.w)) / asz,
+                to_f32(e.y.saturating_add(e.h)) / asz,
+            ],
             col_d: col,
             col_l: col,
             anim: [-1.0e9, 30.0, 0.0, 1.0],
@@ -1575,12 +1630,12 @@ fn emit_math(
     let marks = set.items.iter().filter(|i| !matches!(i, Item::Rule { .. }));
     for item in rules.chain(marks) {
         match item {
-            Item::Glyph { font, ch, at, em: k, ink: c } => {
+            Item::Glyph { font, ch, at: [x, y], em: k, ink: c } => {
                 // A character the bundled font lacks (CJK or emoji in `\text{}`) draws nothing, as RaTeX's own fonts do.
                 let Some(id) = fonts.math_font(*font) else { continue };
                 let Some(glyph) = fonts.math_glyph(id, *ch) else { continue };
-                let (ix, sub) = across(x0 + at[0] * em);
-                let base = ((top + at[1] * em) * sc).round();
+                let (ix, sub) = across(x0 + x * em);
+                let base = ((top + y * em) * sc).round();
                 let Some(e) = cache.get(fonts, id, glyph, em * k * sc, sub, upload) else { continue };
                 if e.w > 0 {
                     put(d, e, ix, base, own(*c));
@@ -1603,25 +1658,16 @@ fn emit_math(
                 let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
                 d.panel(panel_from(own(*c), [0.0; 4], flat, rect, alpha));
             }
-            Item::Path { at, segs, fill, ink: c, key } => {
-                let (ix, sub) = across(x0 + at[0] * em);
-                let base = ((top + at[1] * em) * sc).round();
-                let Some(e) = cache.outline(*key, segs, *fill, stroke, em * sc, sub, upload) else { continue };
+            Item::Path { at: [x, y], segs, fill, ink: c, key } => {
+                let (ix, sub) = across(x0 + x * em);
+                let base = ((top + y * em) * sc).round();
+                let Some(e) = cache.outline(*key, segs.as_slice(), *fill, stroke, em * sc, sub, upload) else { continue };
                 if e.w > 0 {
                     put(d, e, ix, base, own(*c));
                 }
             }
         }
     }
-}
-
-/// `ui.strike`'s look (prims.flecs): struck-through words' hairline. The scene is compiled in, so one without it is a bug:
-/// this panics naming it.
-fn strike_look(w: WorldRef<'_>) -> StrikeLook {
-    w.try_lookup("ui::strike")
-        .unwrap_or_else(|| panic!("the scene has no ui::strike (prims.flecs)"))
-        .try_cloned::<&StrikeLook>()
-        .unwrap_or_else(|| panic!("ui::strike has no StrikeLook"))
 }
 
 /// The rects (x, y from the layout's origin, w, h) of UTF-16 units `lo..hi` of `lay`, one per line they cover.
@@ -1632,8 +1678,7 @@ pub fn spans_of(lay: &Layout, lo: usize, hi: usize) -> Vec<[f32; 4]> {
     }
     let (x0, l0) = lay.caret(lo);
     let (x1, l1) = lay.caret(hi);
-    for li in l0..=l1.min(lay.lines.len() - 1) {
-        let l = &lay.lines[li];
+    for (li, l) in lay.lines.iter().enumerate().take(l1.saturating_add(1)).skip(l0) {
         let a = if li == l0 { x0 } else { 0.0 };
         let b = if li == l1 { x1 } else { l.width };
         if b > a {
@@ -1646,28 +1691,28 @@ pub fn spans_of(lay: &Layout, lo: usize, hi: usize) -> Vec<[f32; 4]> {
 /// A `TextEdit`'s marked text's underline and caret over its words' layout (its selection is drawn under the words). The
 /// caret is den's (caret.rs, `ui.caret`'s look): a bar centred on the caret's place, swept when it jumps, its blink the
 /// shader's from when it last moved (`TextEdit::since`), node `node`'s glide kept in `carets`.
-#[allow(clippy::too_many_arguments)]
 fn emit_edit(
     d: &mut Draw, carets: &mut crate::caret::Carets, (node, look): (u64, &harness_native_ui_look_api::CaretLook), lay: &Layout,
     t: &TextEdit, laid: Laid, style: &TextStyle, dark: bool, sc: f32, alpha: f32, time: f32,
 ) {
     let square = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
     let snap = |v: f32| (v * sc).round() / sc;
-    let (lo, hi) = (t.anchor.min(t.caret) as usize, t.anchor.max(t.caret) as usize);
     let ink = rgba(if dark { t.caret_dark } else { t.caret_light });
     if t.mark_hi > t.mark_lo {
-        for r in spans_of(lay, t.mark_lo as usize, t.mark_hi as usize) {
-            let y = snap(laid.y + r[1] + r[3] - 2.0);
-            d.panel(panel_from(ink, [0.0; 4], square, [laid.x + r[0], y, r[2], 1.0], alpha));
+        let lo = usize::try_from(t.mark_lo).unwrap_or(usize::MAX);
+        let hi = usize::try_from(t.mark_hi).unwrap_or(usize::MAX);
+        for [left, top, width, height] in spans_of(lay, lo, hi) {
+            let y = snap(laid.y + top + height - 2.0);
+            d.panel(panel_from(ink, [0.0; 4], square, [laid.x + left, y, width, 1.0], alpha));
         }
     }
-    if t.focused && lo == hi {
+    if t.focused && t.anchor == t.caret {
         let set = set_of(style);
         let (x, top, line) = if lay.lines.is_empty() {
             (0.0, 0.0, set.line)
         } else {
-            let (x, li) = lay.caret(t.caret as usize);
-            let l = &lay.lines[li];
+            let (x, li) = lay.caret(usize::try_from(t.caret).unwrap_or(usize::MAX));
+            let Some(l) = lay.lines.get(li) else { return };
             (x, l.top, l.height)
         };
         // Whole device pixels wide (3 on a Retina display at 1.5 points) and on the pixel grid at rest: crisp, never a
@@ -1754,15 +1799,17 @@ impl VectorMap {
         // Into the box, then about the node's corner by the transition's scale.
         let tx = lx + (ox - vx * sx - lx) * k;
         let ty = ly + (oy - vy * sy - ly) * k;
-        let det = (m[0] * m[3] - m[1] * m[2]).abs();
-        let unit = ((sx * sy).abs().sqrt() * det.sqrt() * k) as f32;
+        let [a, b, c, d, ..] = m;
+        let det = (a * d - b * c).abs();
+        let unit = to_f32((sx * sy).abs().sqrt() * det.sqrt() * k);
         Self { m, sx: sx * k, sy: sy * k, tx, ty, unit }
     }
 
     fn at(&self, p: [f64; 2]) -> [f32; 2] {
-        let m = &self.m;
-        let (ux, uy) = (m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]);
-        [(self.tx + ux * self.sx) as f32, (self.ty + uy * self.sy) as f32]
+        let [a, b, c, d, e, f] = self.m;
+        let [x, y] = p;
+        let (ux, uy) = (a * x + c * y + e, b * x + d * y + f);
+        [to_f32(self.tx + ux * self.sx), to_f32(self.ty + uy * self.sy)]
     }
 }
 

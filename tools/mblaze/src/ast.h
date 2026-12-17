@@ -167,7 +167,7 @@ typedef struct MbVariantDecl {
     MbVariantKind kind;
     MbSpan span;
     MbExpr *discriminant;
-    int64_t discriminant_value;
+    uint64_t discriminant_value; /* Signed discriminants use two's complement bits. */
     MbType **tuple_tys;
     size_t tuple_count;
     MbFieldDecl *fields;
@@ -211,9 +211,14 @@ struct MbPat {
     bool is_const_pattern;  /* Structural value expanded by the resolver */
     MbStr struct_const_name; /* Compare primitive fields against the emitted constant. */
     uint64_t int_val;
+    uint64_t int_val_hi;
+    MbStr range_start_suffix;
+    MbStr range_end_suffix;
     uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
+    uint64_t range_end_val_hi;
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
-    bool range_end_path;    /* path_segs denotes the upper, not lower, bound */
+    MbStr *range_end_segs;  /* Independent of the lower bound in path_segs. */
+    size_t range_end_seg_count;
     bool range_inclusive;   /* MB_PAT_RANGE: `..=` vs `..` */
     bool range_is_char;     /* MB_PAT_RANGE: char bounds */
     bool range_no_start;    /* MB_PAT_RANGE: `..=hi` / `..hi` */
@@ -240,6 +245,9 @@ struct MbPat {
     struct MbDropWith *resolved_drop_with;
     MbType *resolved_pat_ty;
     MbStr resolved_c_name;
+    MbStr resolved_range_start;
+    MbStr resolved_range_end;
+    MbStr const_enum_owner;
 };
 
 /* A nested pattern can itself contain `..` without being the rest element. */
@@ -317,8 +325,11 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_CAST_MUT,
     MB_RT_PTR_ADDR,
     MB_RT_PTR_WITH_ADDR,
+    MB_RT_PTR_IS_ALIGNED,
     MB_RT_PTR_READ_UNALIGNED,
     MB_RT_PTR_WRITE_UNALIGNED,
+    MB_RT_PTR_READ_VOLATILE,
+    MB_RT_PTR_WRITE_VOLATILE,
     MB_RT_PTR_NULL,
     MB_RT_PTR_NULL_MUT,
     MB_RT_PTR_FROM_ADDR,
@@ -329,6 +340,7 @@ typedef enum MbRtMethodKind {
     MB_RT_RANGE_START_BOUND,
     MB_RT_RANGE_END_BOUND,
     MB_RT_SLICE_SORT_BY_KEY,
+    MB_RT_SLICE_IS_SORTED,
     MB_RT_SLICE_IS_SORTED_BY_KEY,
     MB_RT_FLATTEN_MAX_BY_KEY,
     MB_RT_RANGE_MIN_BY_KEY,
@@ -339,6 +351,7 @@ typedef enum MbRtMethodKind {
     MB_RT_REFLECT_FIELDS,
     MB_RT_REFLECT_FIELD,
     MB_RT_REFLECT_OFFSET,
+    MB_RT_REFLECT_FIELD_NAME,
     MB_RT_REFLECT_FIELD_ID,
     MB_RT_MEM_SWAP,
     MB_RT_MEM_TRANSMUTE,
@@ -384,6 +397,7 @@ typedef enum MbRtMethodKind {
     MB_RT_SIMD_FROM_NE_BYTES,
     MB_RT_SIMD_FROM_LE_BYTES,
     MB_RT_SIMD_TO_ARRAY,
+    MB_RT_SIMD_EXTRACT,
     MB_RT_SIMD_AS_ARRAY,
     MB_RT_SIMD_TO_NE_BYTES,
     MB_RT_SIMD_ROTATE_LEFT,
@@ -399,6 +413,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_STRIP_PREFIX,
     MB_RT_STR_STRIP_SUFFIX,
     MB_RT_STR_GET_RANGE,
+    MB_RT_STR_MAKE_ASCII_LOWERCASE,
     MB_RT_STR_PATTERN_ITER,
     MB_RT_STR_IS_ASCII,
     MB_RT_STR_AS_BYTES,
@@ -418,6 +433,8 @@ typedef enum MbRtMethodKind {
     MB_RT_CHAR_IS_ASCII,
     MB_RT_CHAR_IS_ASCII_ALPHA,
     MB_RT_CHAR_IS_ALPHA,
+    MB_RT_CHAR_IS_CASED,
+    MB_RT_CHAR_IS_CASE_IGNORABLE,
     MB_RT_CHAR_IS_ALNUM,
     MB_RT_CHAR_IS_ASCII_ALNUM,
     MB_RT_CHAR_IS_ASCII_DIGIT,
@@ -441,6 +458,8 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_DIV,
     MB_RT_INT_WRAPPING_REM,
     MB_RT_INT_WRAPPING_ADD_SIGNED,
+    MB_RT_INT_CHECKED_ADD_SIGNED,
+    MB_RT_INT_SATURATING_ADD_SIGNED,
     MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF,
     MB_RT_INT_WRAPPING_NEG,
     MB_RT_INT_CHECKED_NEG,
@@ -531,10 +550,16 @@ typedef enum MbRtMethodKind {
     MB_RT_MAYBEUNINIT_WRITE,
     MB_RT_MAYBEUNINIT_ASSUME_INIT,
     MB_RT_MAYBEUNINIT_ASSUME_INIT_DROP,
+    MB_RT_SLICE_ASSUME_INIT,
+    MB_RT_SLICE_ASSUME_INIT_DROP,
+    MB_RT_DYN_METADATA_ALIGN,
+    MB_RT_DYN_METADATA_SIZE,
     MB_RT_MAYBEUNINIT_AS_PTR,
     MB_RT_MAYBEUNINIT_AS_MUT_PTR,
     MB_RT_ATOMIC_NEW,
     MB_RT_ATOMIC_FROM_PTR,
+    MB_RT_ATOMIC_FENCE,
+    MB_RT_ATOMIC_COMPILER_FENCE,
     MB_RT_ATOMIC_LOAD,
     MB_RT_ATOMIC_STORE,
     MB_RT_ATOMIC_FETCH_ADD,
@@ -545,6 +570,7 @@ typedef enum MbRtMethodKind {
     MB_RT_ATOMIC_FETCH_XOR,
     MB_RT_ATOMIC_CAS,
     MB_RT_ATOMIC_CAS_WEAK,
+    MB_RT_ATOMIC_TRY_UPDATE,
     MB_RT_ATOMIC_GET_MUT,
     MB_RT_ATOMIC_INTO_INNER,
     MB_RT_STRING_AS_STR,
@@ -578,7 +604,7 @@ typedef enum MbRtMethodKind {
     MB_RT_FLOAT_ROUND,
     MB_RT_FLOAT_TO_BITS,
     MB_RT_FLOAT_FROM_BITS,
-    MB_RT_OPT_UNWRAP_OR_DEFAULT,
+    MB_RT_UNWRAP_OR_DEFAULT,
     MB_RT_INT_NEXT_POW2,
     MB_RT_ITER_RPOSITION,
     MB_RT_SLICE_SPLIT_FIRST_CHUNK,
@@ -654,6 +680,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_SPLIT,
     MB_RT_STR_RSPLIT,
     MB_RT_STR_SPLIT_INCLUSIVE,
+    MB_RT_STR_SPLIT_TERMINATOR,
     MB_RT_STR_SPLIT_NEXT,
     MB_RT_EQ_IGNORE_ASCII_CASE,
     MB_RT_NONZERO_NEW,
@@ -678,6 +705,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_SHL,
     MB_RT_INT_WRAPPING_SHR,
     MB_RT_INT_UNSIGNED_ABS,
+    MB_RT_INT_ABS,
     MB_RT_SIMD_SWIZZLE_DYN,
     MB_RT_SIMD_SATURATING_SUB,
     MB_RT_SIMD_EQ,
@@ -696,6 +724,7 @@ typedef enum MbRtMethodKind {
     MB_RT_SIMD_MASK_TO_SIMD,
     MB_RT_SIMD_DEINTERLEAVE,
     MB_RT_HINT_SPIN_LOOP,
+    MB_RT_HINT_BLACK_BOX,
     MB_RT_HINT_PREFETCH_READ,
     MB_RT_NONNULL_AS_REF,
     MB_RT_NONNULL_CAST,
@@ -763,6 +792,8 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_CHECKED_SUB_UNSIGNED,
     MB_RT_FLOAT_IS_INFINITE,
     MB_RT_STR_IS_CHAR_BOUNDARY,
+    MB_RT_STR_FLOOR_CHAR_BOUNDARY,
+    MB_RT_STR_CEIL_CHAR_BOUNDARY,
     MB_RT_CHAR_EQ_IGNORE_ASCII_CASE,
     MB_RT_SLICE_STRIP_PREFIX,
     MB_RT_SLICE_TRIM_ASCII,
@@ -820,6 +851,9 @@ typedef enum MbRtMethodKind {
     MB_RT_RES_UNWRAP_OR_ELSE,
     MB_RT_CHAR_ENCODE_UTF8,
     MB_RT_CHAR_ESCAPE_DEBUG,
+    MB_RT_CHAR_ESCAPE_DEFAULT,
+    MB_RT_CHAR_ESCAPE_UNICODE,
+    MB_RT_CHAR_TO_LOWERCASE,
     MB_RT_NONNULL_SLICE_FROM_RAW_PARTS,
     MB_RT_NONNULL_WITHOUT_PROVENANCE,
     MB_RT_LAYOUT_FROM_SIZE_ALIGN_CHECKED,
@@ -847,6 +881,9 @@ typedef enum MbRtMethodKind {
     MB_RT_RANGE_QUERY,
     MB_RT_ARRAY_EACH_REF,
     MB_RT_OPT_AND,
+    MB_RT_RES_AND,
+    MB_RT_RES_OR,
+    MB_RT_RES_TRANSPOSE,
     MB_RT_OPT_AS_SLICE,
     MB_RT_RES_AS_REF,
     MB_RT_RES_AND_THEN,
@@ -875,6 +912,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_CHECKED_ILOG2,
     MB_RT_INT_ILOG2,
     MB_RT_INT_FROM_STR_RADIX,
+    MB_RT_PARSE_INT_KIND,
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -970,6 +1008,7 @@ struct MbExpr {
 
     /* Literals / names / paths */
     uint64_t int_val;
+    uint64_t int_val_hi;
     MbPrimKind int_suffix;
     bool bool_val;
     uint32_t char_val;
@@ -1017,6 +1056,7 @@ struct MbExpr {
     size_t stmt_count;
     MbExpr *tail;
     bool is_const_block;
+    bool is_pipe_block; /* A synthesized call still requires statement and arm separators. */
     MbExpr *cond;
     MbStr label;          /* optional `'lbl` for labeled loop/while/for/block/break/continue */
     MbPat *let_pat;       /* non-NULL for `if let Pat = scrut` and `while let Pat = scrut` */
@@ -1038,6 +1078,7 @@ struct MbExpr {
     /* Populated by resolve.c */
     MbType *resolved_ty;
     MbStr resolved_ident_c_name; /* non-empty if ident resolves to module-prefixed const/static */
+    MbStr const_enum_owner;
     int32_t resolved_fn_idx;
     int32_t resolved_alt_fn_idx;
     struct MbExpr *element_clone_plan;
@@ -1211,9 +1252,11 @@ struct MbItem {
     size_t field_count;
     bool is_tuple_struct;
     uint32_t repr_align; /* Minimum alignment requested by repr(align(N)), zero if absent. */
-    uint8_t repr_tag_bytes; /* Explicit width of a fieldless unsigned enum. */
+    bool repr_c; /* Independent of the tag width in repr(C, integer). */
+    MbPrimKind repr_tag_prim; /* Integer or C repr, MB_PRIM_NONE for default layout. */
     bool is_unit_struct;
     bool is_phantom_data; /* Built-in marker has size zero even in aggregate layouts. */
+    MbType *atomic_storage; /* Private scalar representation of a runtime atomic. */
     bool borrows_captures; /* Non-move closure fields do not own the captured storage. */
     bool is_dst_struct;
     bool is_union;
@@ -1266,8 +1309,9 @@ struct MbItem {
     MbItem **assoc_consts;
     size_t assoc_const_count;
 
-    /* Mod */
+    /* Module source, retained on resolved functions and initializers for diagnostics. */
     const char *mod_filename;
+    /* Mod */
     MbItem **mod_items;
     size_t mod_item_count;
     bool is_extern_crate;
@@ -1277,6 +1321,30 @@ struct MbItem {
     MbUseEntry *use_entries;
     size_t use_entry_count;
 };
+
+/* Only primitive-only repr places the tag inside each variant struct. */
+static inline bool mb_enum_tag_in_variant(const MbItem *en) {
+    return !en->repr_c && en->repr_tag_prim != MB_PRIM_NONE;
+}
+
+/* For default layout the C backend stores dense variant indices. */
+static inline MbPrimKind mb_enum_tag_prim(const MbItem *en) {
+    return en->repr_tag_prim == MB_PRIM_NONE ? MB_PRIM_U32 : en->repr_tag_prim;
+}
+
+static inline MbPrimKind mb_enum_discriminant_prim(const MbItem *en) {
+    return en->repr_tag_prim == MB_PRIM_NONE ? MB_PRIM_ISIZE : en->repr_tag_prim;
+}
+
+static inline bool mb_enum_unsigned_repr(const MbItem *en) {
+    MbPrimKind p = en->repr_tag_prim;
+    return p == MB_PRIM_U8 || p == MB_PRIM_U16 || p == MB_PRIM_U32 ||
+           p == MB_PRIM_U64 || p == MB_PRIM_USIZE;
+}
+
+static inline int64_t mb_i64_from_bits(uint64_t bits) {
+    return bits <= (uint64_t)INT64_MAX ? (int64_t)bits : -1 - (int64_t)~bits;
+}
 
 static inline bool mb_fn_has_definition(const MbItem *fn) {
     return fn->body != NULL || fn->comptime_erased != NULL;

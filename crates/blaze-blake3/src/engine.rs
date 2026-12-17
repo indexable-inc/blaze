@@ -83,7 +83,7 @@ impl Pair {
 /// the feature, or by [`Isa::detected`] after CPUID said so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Isa {
-    pub(crate) kind: IsaKind,
+    kind: IsaKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,15 +102,20 @@ impl Isa {
     /// The target's baseline vectors, on every CPU of the target.
     pub const BASELINE: Isa = Isa { kind: IsaKind::Baseline };
 
+    // Dispatch may inspect the proof but cannot construct it from an IsaKind.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const fn kind(self) -> IsaKind {
+        self.kind
+    }
+
     /// AVX2's 256-bit vectors.
     ///
     /// # Safety
     ///
-    /// The CPU this value is used on has AVX2 and the OS saves its registers (for example,
-    /// `is_x86_feature_detected!("avx2")` said so): every function given this value may run
-    /// AVX2 instructions.
+    /// Every CPU that uses this value or its copies must support AVX2 and its
+    /// prerequisites (including AVX and SSE4.2), with OS support for XMM/YMM state.
     #[cfg(target_arch = "x86_64")]
-    #[allow(unsafe_code, reason = "a constructor whose contract is the CPU's AVX2")]
+    #[expect(unsafe_code, reason = "a constructor whose contract is the CPU's AVX2")]
     pub const unsafe fn avx2_unchecked() -> Isa {
         Isa { kind: IsaKind::Avx2 }
     }
@@ -119,10 +124,11 @@ impl Isa {
     ///
     /// # Safety
     ///
-    /// The CPU this value is used on has AVX-512F and AVX2 and the OS saves their registers:
-    /// every function given this value may run AVX-512F and AVX2 instructions.
+    /// Every CPU that uses this value or its copies must support AVX-512F and its
+    /// prerequisites (including AVX2, FMA and F16C), with OS support for XMM,
+    /// YMM, ZMM and opmask state.
     #[cfg(target_arch = "x86_64")]
-    #[allow(unsafe_code, reason = "a constructor whose contract is the CPU's AVX-512F")]
+    #[expect(unsafe_code, reason = "a constructor whose contract is the CPU's AVX-512F")]
     pub const unsafe fn avx512_unchecked() -> Isa {
         Isa { kind: IsaKind::Avx512 }
     }

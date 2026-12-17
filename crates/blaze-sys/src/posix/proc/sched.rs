@@ -12,13 +12,13 @@ use crate::posix::types::id_t;
 /// The kind of id `getpriority` and `setpriority` take: glibc's `__priority_which_t`
 /// (`unsigned int`), macOS's `int`.
 #[cfg(target_os = "linux")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type priority_which_t = core::ffi::c_uint;
 
 /// The kind of id `getpriority` and `setpriority` take: glibc's `__priority_which_t`
 /// (`unsigned int`), macOS's `int`.
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type priority_which_t = c_int;
 
 /// `PRIO_PROCESS` (sys/resource.h): the id is a process's (0, this one; on Linux, the calling
@@ -36,6 +36,8 @@ pub const PRIO_PROCESS: priority_which_t = 0;
 pub use crate::linux::task::{PriorityOf, Sysinfo, getpriority, setpriority, sysinfo};
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin priorities use integer IDs. getloadavg requires writable doubles
+// for the requested count and reports the number actually filled.
 unsafe extern "C" {
     /// `int getpriority(int which, id_t who)` (sys/resource.h): the nice value, -20 to 19.
     /// -1 is a value too: clear `errno` first to tell it from an error.

@@ -175,7 +175,7 @@ impl OptEvidence {
     const fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::Declared, Self::Declared) => Self::Declared,
-            _ => Self::Unknown,
+            (Self::Unknown, _) | (Self::Declared, Self::Unknown) => Self::Unknown,
         }
     }
 
@@ -509,7 +509,7 @@ impl ProgramSchema {
             ) {
                 (Some(false), _, _) | (_, Some(false), _) | (_, _, Some(false)) => Some(false),
                 (Some(true), Some(true), Some(true)) => Some(true),
-                _ => None,
+                (None, _, _) | (_, None, _) | (_, _, None) => None,
             },
         }
     }
@@ -1280,12 +1280,12 @@ pub fn render_plain_table(headers: &[&str], rows: &[Vec<String>]) -> String {
             out.push_str("  ");
         }
         out.push_str(header);
-        if i + 1 < headers.len()
-            && let Some(&w) = widths.get(i)
-        {
-            let pad = w.saturating_sub(header.chars().count());
-            for _ in 0..pad {
-                out.push(' ');
+        if i + 1 < headers.len() {
+            if let Some(&w) = widths.get(i) {
+                let pad = w.saturating_sub(header.chars().count());
+                for _ in 0..pad {
+                    out.push(' ');
+                }
             }
         }
     }
@@ -1307,12 +1307,12 @@ pub fn render_plain_table(headers: &[&str], rows: &[Vec<String>]) -> String {
                 out.push_str("  ");
             }
             out.push_str(cell.as_str());
-            if i + 1 < headers.len()
-                && let Some(&w) = widths.get(i)
-            {
-                let pad = w.saturating_sub(cell.chars().count());
-                for _ in 0..pad {
-                    out.push(' ');
+            if i + 1 < headers.len() {
+                if let Some(&w) = widths.get(i) {
+                    let pad = w.saturating_sub(cell.chars().count());
+                    for _ in 0..pad {
+                        out.push(' ');
+                    }
                 }
             }
         }

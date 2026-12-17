@@ -56,3 +56,13 @@ pub use pkt::{Lines, Pkt, PktWhy};
 pub use protocol::{check_advertisement, fetch as fetch_request, fetched_pack, find_ref, ls_refs};
 #[cfg(feature = "fetch")]
 pub use tree::{File, Limits as TreeLimits, Mode, TreeError, TreeWhy, files, walk_with};
+
+/// Release scratch storage with its growth allocator on every exit, including parse errors.
+#[cfg(feature = "fetch")]
+pub(crate) fn scratch<'a, T>(
+    alloc: blaze_own::Alloc<'a>,
+) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+
+    LinearGuard::new(Vec::new(), move |values: Vec<T>| values.drop_with(alloc))
+}

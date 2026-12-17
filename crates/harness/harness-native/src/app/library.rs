@@ -346,8 +346,10 @@ impl App {
         {
             let now = self.now_ns();
             let mut scroll = self.library.scroll.borrow_mut();
-            for (i, name) in ["results", "preview"].into_iter().enumerate() {
-                if let Some(area) = body.part(name) { moving |= scroll[i].step_at(now, area.entity(), if i == 0 { line } else { None }, points_per_pixel); }
+            for (state, (name, selected)) in scroll.iter_mut().zip([("results", line), ("preview", None)]) {
+                if let Some(area) = body.part(name) {
+                    moving |= state.step_at(now, area.entity(), selected, points_per_pixel);
+                }
             }
         }
         if moving { self.poke(); }
@@ -365,7 +367,9 @@ impl App {
             })
         }).is_some_and(|(i, area)| {
             let k = if ev.precise { 1.0 / z } else { 1.0 };
-            self.library.scroll.borrow_mut()[i].wheel_at(self.now_ns(), area.entity(), [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum)
+            self.library.scroll.borrow_mut().get_mut(i).is_some_and(|state| {
+                state.wheel_at(self.now_ns(), area.entity(), [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum)
+            })
         });
         if took { self.poke(); }
         true
@@ -394,7 +398,9 @@ impl App {
         let entries = self.library_entries();
         let at = self.library_selected(&entries, self.palette.as_ref().map_or(0, |p| p.at));
         if let Some(p) = self.palette.as_mut() {
-            p.at = (at as i64 + by).clamp(0, entries.len().saturating_sub(1) as i64) as usize;
+            let distance = usize::try_from(by.unsigned_abs()).unwrap_or(usize::MAX);
+            let next = if by < 0 { at.saturating_sub(distance) } else { at.saturating_add(distance) };
+            p.at = next.min(entries.len().saturating_sub(1));
         }
         self.library.highlight.get_mut().take();
     }
@@ -434,7 +440,7 @@ impl App {
                 return;
             }
             let cwd = e.try_cloned::<&model::Cwd>().map(|c| c.s.as_str().to_owned()).unwrap_or_default();
-            local.push((model::when(e), priority, (key, PalGlyph::Kind(model::kind_name(e).to_owned()), name, format!("{} · {} · {id}", capitalised(model::kind_name(e)), folder_of(self.config.home(), &cwd)), Do::Select(*e.id()))));
+            local.push((model::when(e), priority, (key, PalGlyph::Kind(model::kind_name(e).to_owned()), name, format!("{} · {} · {id}", capitalised(model::kind_name(e)), folder_of(self.config.home(), &cwd)), Do::Select(e.id().0))));
         });
         local.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.0.cmp(&b.2.0)));
         for (updated, priority, row) in local {
@@ -448,7 +454,7 @@ impl App {
         let mut found = None;
         self.world.new_query::<&model::Object>().each_entity(|e, o| {
             if o.id == sid {
-                found = Some(*e.id());
+                found = Some(e.id().0);
             }
         });
         found
@@ -468,12 +474,12 @@ impl App {
         *self.library.highlight.borrow_mut() = key;
         let note = match (&self.library.error, self.library.progress, entries.is_empty()) {
             (Some(e), _, _) => format!("Needs attention · {}", e.lines().next().unwrap_or(e).chars().take(100).collect::<String>()),
-            _ if self.library.opening => "Opening chat…".to_owned(),
-            _ if self.library.searching || self.library.query.trim() != query.trim() => "Searching…".to_owned(),
-            (_, Some((done, total)), _) => format!("Indexing · {done} / {total}"),
-            (_, None, true) => "No matching chats".to_owned(),
-            _ if query.is_empty() => "Recent chats".to_owned(),
-            _ => format!("{} matches", entries.len()),
+            (None, _, _) if self.library.opening => "Opening chat…".to_owned(),
+            (None, _, _) if self.library.searching || self.library.query.trim() != query.trim() => "Searching…".to_owned(),
+            (None, Some((done, total)), _) => format!("Indexing · {done} / {total}"),
+            (None, None, true) => "No matching chats".to_owned(),
+            (None, None, false) if query.is_empty() => "Recent chats".to_owned(),
+            (None, None, false) => format!("{} matches", entries.len()),
         };
         if let Some(label) = card.part("footer").and_then(|f| f.part("status")) {
             label.text(&note);
@@ -502,7 +508,8 @@ impl App {
         if let Some(preview) = body.part("preview") {
             if changed {
                 preview.set(harness_native_ui_layout_api::ScrollState::default());
-                self.library.scroll.borrow_mut()[1] = Default::default();
+                let [_, preview] = &mut *self.library.scroll.borrow_mut();
+                *preview = Default::default();
             }
             if let Some(content) = preview.part("content") {
                 let hit = selected.and_then(|row| self.library.hits.iter().find(|h| h.session.key.as_str() == row.0));

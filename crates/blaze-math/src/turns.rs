@@ -12,6 +12,8 @@
 //! blaze-units holds angles as whole numbers of a fixed fraction of a turn (D184), and the CAD
 //! kernel builds its rotation matrices from this.
 
+use core::simd::{Simd, num::SimdInt};
+
 use crate::fns::{kcos, ksin};
 
 /// A number of parts per turn that a quarter divides: positive, a multiple of 4, at most 2^52.
@@ -68,8 +70,9 @@ pub fn sin_cos_turns(n: i64, unit: TurnUnit) -> (f64, f64) {
     } else if q % 3 == 0 && 3 * r == -q {
         (-0.5, SQRT3_HALF)
     } else {
-        // Both are below 2^52, so both conversions are exact.
-        let theta = r as f64 * (TAU / p as f64);
+        // |r| <= p / 8 and p <= 2^52, so both conversions are exact.
+        let [r, p] = Simd::from_array([r, p]).cast::<f64>().to_array();
+        let theta = r * (TAU / p);
         (ksin(theta, 0.0), kcos(theta, 0.0))
     };
     let (s, c) = match k & 3 {

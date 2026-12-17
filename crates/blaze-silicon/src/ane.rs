@@ -7,6 +7,8 @@
 //! No silent CPU fallback: every failure returns a typed [`SiliconError`].
 
 #[cfg(target_os = "macos")]
+use bstd::safety::{Align, ScopeGuard, WireSlice};
+#[cfg(target_os = "macos")]
 use core::ffi::{CStr, c_char, c_void};
 
 use crate::error::{ErrorMsg, SiliconError};
@@ -14,7 +16,7 @@ use crate::error::{ErrorMsg, SiliconError};
 use crate::fp16;
 #[cfg(target_os = "macos")]
 use crate::objc::{
-    self, AutoreleasePool, EEXIST, EINTR, IOSurfaceRef, Id, RTLD_NOW_GLOBAL, array_add_object, cls,
+    self, AutoreleasePool, EEXIST, EINTR, IOSurfaceRef, Id, array_add_object, cls,
     copy_ns_string, dict_set_object, error_description, last_errno, msg0, msg1, msg2, msg3, msg4,
     msg7, ns_data_from_bytes, ns_empty_dict, ns_mutable_array, ns_mutable_dict, ns_number_i32,
     ns_number_usize, ns_string_from_str, posix_open_create_trunc, release, retain, sel,
@@ -66,6 +68,7 @@ pub struct AneProgram {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
 struct PathBuf1024 {
     buf: [u8; 1024],
     len: usize,
@@ -77,20 +80,41 @@ impl PathBuf1024 {
         Self { buf: [0u8; 1024], len: 0 }
     }
 
+    fn staging_dir(tmp: &CStr, hex_id: &str) -> Result<Self, SiliconError> {
+        if !tmp.to_bytes().starts_with(b"/")
+            || matches!(hex_id, "" | "." | "..")
+            || hex_id.contains('/')
+            || hex_id.as_bytes().contains(&0)
+        {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+                "invalid ANE temporary directory or model identifier",
+            )));
+        }
+        let mut dir = Self::new();
+        dir.push_bytes(tmp.to_bytes())?;
+        if !dir.ends_with_slash() {
+            dir.push_bytes(b"/")?;
+        }
+        dir.push_bytes(hex_id.as_bytes())?;
+        Ok(dir)
+    }
+
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), SiliconError> {
-        if self.len.saturating_add(bytes.len()) >= self.buf.len() {
+        // Append only. Reserve the final zero byte of the freshly initialized buffer.
+        let end = self.len.saturating_add(bytes.len());
+        let Some(dst) = self.buf.split_last_mut().and_then(|(_, path)| path.get_mut(self.len..end))
+        else {
             return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
                 "ANE temporary MIL path exceeds 1023 bytes",
             )));
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-        self.buf[self.len] = 0;
+        };
+        dst.copy_from_slice(bytes);
+        self.len = end;
         Ok(())
     }
 
     fn ends_with_slash(&self) -> bool {
-        self.len > 0 && self.buf[self.len - 1] == b'/'
+        self.buf.get(..self.len).is_some_and(|path| path.ends_with(b"/"))
     }
 
     fn as_c_ptr(&self) -> *const c_char {
@@ -98,12 +122,25 @@ impl PathBuf1024 {
     }
 }
 
+// Foundation collection helpers skip nil. Reject partial requests before insertion.
+#[cfg(target_os = "macos")]
+fn require_objects(
+    objects: &[Id],
+    error: fn(ErrorMsg) -> SiliconError,
+    label: &str,
+) -> Result<(), SiliconError> {
+    if objects.iter().any(|obj| obj.is_null()) {
+        return Err(error(ErrorMsg::from_str_trunc(label)));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn ensure_ane_framework() -> Result<(), SiliconError> {
-    // SAFETY: `ANE_FRAMEWORK_PATH` is a valid NUL-terminated static path; `dlopen` is idempotent.
-    let handle = unsafe { objc::dlopen(ANE_FRAMEWORK_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+    static ANE: objc::Framework = objc::Framework::new(ANE_FRAMEWORK_PATH);
+    let handle = ANE.load();
     if handle.is_null() {
-        let mut msg = ErrorMsg::from_str_trunc("failed to dlopen AppleNeuralEngine.framework: ");
+        let mut msg = ErrorMsg::from_str_trunc("AppleNeuralEngine.framework loader error: ");
         // SAFETY: `dlerror` returns a thread-local NUL-terminated error string or null.
         let err_ptr = unsafe { objc::dlerror() };
         if !err_ptr.is_null() {
@@ -122,8 +159,8 @@ impl AneDeviceInfo {
     /// Loads `AppleNeuralEngine.framework` and queries `_ANEDeviceInfo`.
     #[cfg(target_os = "macos")]
     pub fn query() -> Result<Self, SiliconError> {
-        ensure_ane_framework()?;
         let _pool = AutoreleasePool::new();
+        ensure_ane_framework()?;
         let info_cls = cls(c"_ANEDeviceInfo");
         if info_cls.is_null() {
             return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
@@ -131,8 +168,8 @@ impl AneDeviceInfo {
             )));
         }
 
-        // SAFETY: `_ANEDeviceInfo` responds to `+hasANE` returning `BOOL` (`u8`).
-        let has_ane_u8: u8 = unsafe { msg0(info_cls, sel(c"hasANE")) };
+        // SAFETY: `_ANEDeviceInfo` responds to `+hasANE` returning `BOOL`.
+        let has_ane: objc::Bool = unsafe { msg0(info_cls, sel(c"hasANE")) };
         // SAFETY: `_ANEDeviceInfo` responds to `+numANEs` returning `unsigned int` (`u32`).
         let num_anes: u32 = unsafe { msg0(info_cls, sel(c"numANEs")) };
         // SAFETY: `_ANEDeviceInfo` responds to `+numANECores` returning `unsigned int` (`u32`).
@@ -151,7 +188,7 @@ impl AneDeviceInfo {
         unsafe { copy_ns_string(arch_ns, &mut arch_type) };
 
         Ok(Self {
-            has_ane: has_ane_u8 != 0,
+            has_ane: has_ane != objc::NO,
             num_anes,
             num_ane_cores,
             sub_type,
@@ -198,12 +235,12 @@ impl IoSurfaceBuf {
 
     #[cfg(target_os = "macos")]
     fn create_surface(raw_bytes: usize, logical_elems: usize) -> Result<Self, SiliconError> {
-        let Some(alloc_bytes) = raw_bytes.max(64).checked_next_multiple_of(64) else {
+        let Some(alloc_bytes) = Align::new(64).and_then(|a| a.checked_up(raw_bytes.max(a.get()))) else {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "IOSurface allocation size overflow after 64-byte alignment",
             )));
         };
-        if alloc_bytes > isize::MAX as usize {
+        if isize::try_from(alloc_bytes).is_err() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "IOSurface is too large for a Rust slice",
             )));
@@ -227,18 +264,23 @@ impl IoSurfaceBuf {
         let v_bytes = ns_number_usize(alloc_bytes);
         let v_one = ns_number_i32(1);
         let v_zero = ns_number_i32(0);
+        require_objects(
+            &[k_width, k_height, k_bpe, k_bpr, k_alloc, k_fmt, v_bytes, v_one, v_zero],
+            SiliconError::IoSurfaceFailed,
+            "failed to allocate IOSurface property keys or values",
+        )?;
 
         // SAFETY: `props` is a valid `NSMutableDictionary` and keys/values are valid Foundation objects.
         unsafe { dict_set_object(props, k_width, v_bytes) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_height, v_one) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_bpe, v_one) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_bpr, v_bytes) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_alloc, v_bytes) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_fmt, v_zero) };
 
         // SAFETY: `props` is a toll-free bridged `CFDictionaryRef`; `IOSurfaceCreate` returns an
@@ -250,17 +292,61 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        // SAFETY: `surface` is a valid non-null `IOSurfaceRef`.
-        let actual_alloc = unsafe { objc::IOSurfaceGetAllocSize(surface) };
-        if actual_alloc < alloc_bytes {
-            // SAFETY: `surface` is owned (+1) and must be released on failure.
-            unsafe { objc::CFRelease(surface.cast_const()) };
+        let surface = ScopeGuard::new(surface, |owned| {
+            // SAFETY: the guard owns the +1 reference until transfer to IoSurfaceBuf.
+            unsafe { objc::CFRelease(owned.cast_const()) };
+        });
+        // SAFETY: `surface` holds a valid non-null `IOSurfaceRef`.
+        let actual_alloc = unsafe { objc::IOSurfaceGetAllocSize(*surface) };
+        if actual_alloc < alloc_bytes || isize::try_from(actual_alloc).is_err() {
             return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurface alloc size {actual_alloc} smaller than requested {alloc_bytes}"
+                "invalid IOSurface extent {actual_alloc} for request of {alloc_bytes} bytes"
             ))));
         }
 
-        Ok(Self { surface, alloc_bytes: actual_alloc, logical_elems })
+        let buf = Self { surface: surface.defuse(), alloc_bytes: actual_alloc, logical_elems };
+        buf.with_mapping(0, |base| {
+            // SAFETY: the fresh surface is exclusively owned and locked for writing.
+            // The nonplanar base spans the checked allocation, including padding.
+            unsafe { base.write_bytes(0, actual_alloc) };
+        })?;
+        Ok(buf)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_mapping(&self, options: u32, access: impl FnOnce(*mut u8)) -> Result<(), SiliconError> {
+        // SAFETY: self owns a live surface and callers use either write or read-only mode.
+        let rc = unsafe { objc::IOSurfaceLock(self.surface, options, core::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceLock(options={options}) failed with kern_return_t={rc}"
+            ))));
+        }
+        let mut unlock_status = 0;
+        let lock = ScopeGuard::new(self, |buf| {
+            // SAFETY: the guard borrows the live surface and pairs the successful
+            // lock with one unlock using the same options, including on unwind.
+            unlock_status = unsafe {
+                objc::IOSurfaceUnlock(buf.surface, options, core::ptr::null_mut())
+            };
+        });
+        // SAFETY: the surface is locked for the entire callback. Check for nil before access.
+        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
+        if !base.is_null() {
+            access(base.cast::<u8>());
+        }
+        drop(lock);
+        if unlock_status != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceUnlock(options={options}) failed with kern_return_t={unlock_status}"
+            ))));
+        }
+        if base.is_null() {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "IOSurfaceGetBaseAddress returned null while locked",
+            )));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -297,39 +383,14 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        // SAFETY: `self.surface` is a valid `IOSurfaceRef`; option `0` locks for CPU write.
-        let lock_rc = unsafe { objc::IOSurfaceLock(self.surface, 0, core::ptr::null_mut()) };
-        if lock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceLock(write) failed with kern_return_t={lock_rc}"
-            ))));
-        }
-
-        // SAFETY: `self.surface` is locked; `IOSurfaceGetBaseAddress` returns its mapped CPU base.
-        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
-        if base.is_null() {
-            // SAFETY: Balance the earlier `IOSurfaceLock(..., 0, null)`.
-            let _ = unsafe { objc::IOSurfaceUnlock(self.surface, 0, core::ptr::null_mut()) };
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
-                "IOSurfaceGetBaseAddress returned null while locked for write",
-            )));
-        }
-
-        // SAFETY: `base` is non-null, locked for exclusive CPU write via `&mut self`, and valid
-        // for `byte_len` bytes within the logical FP16 length and slice size limit.
-        let dst = unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>(), byte_len) };
-        for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
-            chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
-        }
-
-        // SAFETY: Balance the earlier `IOSurfaceLock(..., 0, null)`.
-        let unlock_rc = unsafe { objc::IOSurfaceUnlock(self.surface, 0, core::ptr::null_mut()) };
-        if unlock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceUnlock(write) failed with kern_return_t={unlock_rc}"
-            ))));
-        }
-        Ok(())
+        self.with_mapping(0, |base| {
+            // SAFETY: &mut self excludes other access. The initialized non-null mapping
+            // stays write-locked, and byte_len is bounded by the validated logical size.
+            let dst = unsafe { core::slice::from_raw_parts_mut(base, byte_len) };
+            for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
+                chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
+            }
+        })
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -355,50 +416,16 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        // SAFETY: `self.surface` is a valid `IOSurfaceRef`; option `1` locks read-only.
-        let lock_rc = unsafe {
-            objc::IOSurfaceLock(self.surface, K_IOSURFACE_LOCK_READ_ONLY, core::ptr::null_mut())
-        };
-        if lock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceLock(read) failed with kern_return_t={lock_rc}"
-            ))));
-        }
-
-        // SAFETY: `self.surface` is locked read-only; returns mapped CPU base address.
-        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
-        if base.is_null() {
-            // SAFETY: Balance the earlier read-only `IOSurfaceLock`.
-            let _ = unsafe {
-                objc::IOSurfaceUnlock(
-                    self.surface,
-                    K_IOSURFACE_LOCK_READ_ONLY,
-                    core::ptr::null_mut(),
-                )
-            };
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
-                "IOSurfaceGetBaseAddress returned null while locked for read",
-            )));
-        }
-
-        // SAFETY: `base` is non-null, locked read-only, and valid for `byte_len` bytes within the
-        // logical FP16 length and slice size limit.
-        let src = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), byte_len) };
-        for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
-            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-            *dst = fp16::f16_to_f32(bits);
-        }
-
-        // SAFETY: Balance the earlier read-only `IOSurfaceLock`.
-        let unlock_rc = unsafe {
-            objc::IOSurfaceUnlock(self.surface, K_IOSURFACE_LOCK_READ_ONLY, core::ptr::null_mut())
-        };
-        if unlock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceUnlock(read) failed with kern_return_t={unlock_rc}"
-            ))));
-        }
-        Ok(())
+        self.with_mapping(K_IOSURFACE_LOCK_READ_ONLY, |base| {
+            // SAFETY: the initialized non-null mapping stays read-locked throughout
+            // the borrow, and byte_len is bounded by the validated logical size.
+            let src = unsafe { core::slice::from_raw_parts(base, byte_len) };
+            for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
+                if let &[lo, hi] = chunk {
+                    *dst = fp16::f16_to_f32(u16::from_le_bytes([lo, hi]));
+                }
+            }
+        })
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -424,20 +451,25 @@ pub const ANE_WEIGHT_BLOB_HEADER_BYTES: usize = 128;
 /// Builds the 128-byte CoreML `BLOBFILE` header for a single contiguous IEEE-754 FP16 weight
 /// payload of `data_bytes` bytes (offset `64` in MIL `BLOBFILE(..., offset=uint64(64))`).
 pub fn build_fp16_weight_blob_header(data_bytes: usize) -> Result<[u8; ANE_WEIGHT_BLOB_HEADER_BYTES], SiliconError> {
-    if data_bytes == 0 || !data_bytes.is_multiple_of(2) || data_bytes > u32::MAX as usize {
+    let data_bytes = u32::try_from(data_bytes).map_err(|err| {
+        SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+            "ANE weight payload exceeds u32 ({data_bytes} bytes): {err}"
+        )))
+    })?;
+    if data_bytes == 0 || data_bytes % 2 != 0 {
         return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
             "ANE FP16 weight blob payload must be non-empty, even-sized, and <= u32::MAX bytes",
         )));
     }
+    // Two 64-byte records. The second holds magic, FP16 type, size and data offset.
+    let words: [u32; ANE_WEIGHT_BLOB_HEADER_BYTES / 4] = [
+        1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xDEAD_BEEF, 2, data_bytes, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     let mut hdr = [0u8; ANE_WEIGHT_BLOB_HEADER_BYTES];
-    // CoreML BLOBFILE storage header (bytes 0..64): count = 1, version = 2.
-    hdr[0] = 1;
-    hdr[4] = 2;
-    // Chunk header (bytes 64..128): magic = 0xDEADBEEF, data_type = 2 (FP16), size, offset = 128.
-    hdr[64..68].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
-    hdr[68..72].copy_from_slice(&2u32.to_le_bytes());
-    hdr[72..76].copy_from_slice(&(data_bytes as u32).to_le_bytes());
-    hdr[80..84].copy_from_slice(&(ANE_WEIGHT_BLOB_HEADER_BYTES as u32).to_le_bytes());
+    for (dst, word) in hdr.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
     Ok(hdr)
 }
 
@@ -452,9 +484,11 @@ fn write_all_posix_file(path: &PathBuf1024, bytes: &[u8], label: &str) -> Result
         ))));
     }
 
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let rem = &bytes[written..];
+    let mut rem = bytes;
+    let write_error = loop {
+        if rem.is_empty() {
+            break None;
+        }
         // SAFETY: `fd` is an open writable descriptor and `rem.as_ptr()` is valid for `rem.len()` bytes.
         let n = unsafe { objc::write(fd, rem.as_ptr().cast::<c_void>(), rem.len()) };
         if n < 0 {
@@ -462,31 +496,38 @@ fn write_all_posix_file(path: &PathBuf1024, bytes: &[u8], label: &str) -> Result
             if err == EINTR {
                 continue;
             }
-            // SAFETY: `fd` is open and must be closed before returning error.
-            let _ = unsafe { objc::close(fd) };
-            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+            break Some(ErrorMsg::from_fmt(format_args!(
                 "write({label}) failed (errno={err})"
-            ))));
+            )));
         }
-        if n == 0 {
-            // SAFETY: `fd` is open and must be closed before returning error.
-            let _ = unsafe { objc::close(fd) };
-            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
-                "write({label}) returned 0 bytes written"
-            ))));
-        }
-        written += n as usize;
-    }
+        let Some(tail) = usize::try_from(n)
+            .map_or(None, |len| rem.get(len..))
+            .filter(|tail| tail.len() < rem.len())
+        else {
+            break Some(ErrorMsg::from_fmt(format_args!(
+                "write({label}) returned invalid count {n}"
+            )));
+        };
+        rem = tail;
+    };
 
     // SAFETY: `fd` is open and no longer referenced after `close`.
     let close_rc = unsafe { objc::close(fd) };
     if close_rc < 0 {
         let err = last_errno();
+        if let Some(cause) = write_error {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
+                "{cause}; close({label}) failed (errno={err})"
+            ))));
+        }
         return Err(SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!(
             "close({label}) failed (errno={err})"
         ))));
     }
-    Ok(())
+    match write_error {
+        Some(cause) => Err(SiliconError::AneIoFailed(cause)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -497,21 +538,28 @@ fn stage_mil_files(
 ) -> Result<(), SiliconError> {
     // SAFETY: `NSTemporaryDirectory` returns an autoreleased `NSString*` in the active pool.
     let tmp_ns: Id = unsafe { objc::NSTemporaryDirectory() };
-    let mut tmp_dir = ErrorMsg::new();
-    // SAFETY: `tmp_ns` is null or a valid `NSString*`.
-    unsafe { copy_ns_string(tmp_ns, &mut tmp_dir) };
-    if tmp_dir.is_empty() {
+    // Never route a path passed to O_TRUNC through a truncating diagnostic buffer.
+    require_objects(&[tmp_ns], SiliconError::AneIoFailed, "NSTemporaryDirectory returned nil")?;
+    // SAFETY: NSString returns a pool-scoped C string.
+    let tmp: *const c_char = unsafe { msg0(tmp_ns, sel(c"fileSystemRepresentation")) };
+    if tmp.is_null() {
         return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
-            "NSTemporaryDirectory returned empty path",
+            "NSTemporaryDirectory has no filesystem representation",
         )));
     }
-
-    let mut base_dir = PathBuf1024::new();
-    base_dir.push_bytes(tmp_dir.as_str().as_bytes())?;
-    if !base_dir.ends_with_slash() {
-        base_dir.push_bytes(b"/")?;
+    // SAFETY: the non-null C string is live through the copy in staging_dir.
+    let base_dir = PathBuf1024::staging_dir(unsafe { CStr::from_ptr(tmp) }, hex_id)?;
+    // Check the longest path before creating directories or truncating model.mil.
+    let suffix_len = if weight_blob.is_some() {
+        b"/weights/weight.bin".len()
+    } else {
+        b"/model.mil".len()
+    };
+    if base_dir.len + suffix_len >= base_dir.buf.len() {
+        return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+            "ANE temporary MIL path exceeds 1023 bytes",
+        )));
     }
-    base_dir.push_bytes(hex_id.as_bytes())?;
 
     // SAFETY: `base_dir.as_c_ptr()` is a valid NUL-terminated directory path.
     let mk_rc = unsafe { objc::mkdir(base_dir.as_c_ptr(), 0o755) };
@@ -524,14 +572,12 @@ fn stage_mil_files(
         }
     }
 
-    let mut mil_path = PathBuf1024::new();
-    mil_path.push_bytes(&base_dir.buf[..base_dir.len])?;
+    let mut mil_path = base_dir.clone();
     mil_path.push_bytes(b"/model.mil")?;
     write_all_posix_file(&mil_path, mil_source.as_bytes(), "model.mil")?;
 
     if let Some(blob) = weight_blob {
-        let mut weights_dir = PathBuf1024::new();
-        weights_dir.push_bytes(&base_dir.buf[..base_dir.len])?;
+        let mut weights_dir = base_dir;
         weights_dir.push_bytes(b"/weights")?;
         // SAFETY: `weights_dir.as_c_ptr()` is a valid NUL-terminated directory path.
         let mk_w_rc = unsafe { objc::mkdir(weights_dir.as_c_ptr(), 0o755) };
@@ -565,9 +611,14 @@ impl AneProgram {
         mil_source: &str,
         weight_blob: &[u8],
     ) -> Result<Self, SiliconError> {
-        if weight_blob.len() <= ANE_WEIGHT_BLOB_HEADER_BYTES {
+        let mut blob = WireSlice::new(weight_blob);
+        let header = blob.take_bytes(ANE_WEIGHT_BLOB_HEADER_BYTES).ok_or_else(|| {
+            SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("truncated ANE FP16 weight blob header"))
+        })?;
+        let expected = build_fp16_weight_blob_header(blob.remaining())?;
+        if header != expected.as_slice() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "AneProgram::compile_mil_with_weights requires weight_blob larger than 128-byte header",
+                "ANE FP16 weight blob header does not match its payload",
             )));
         }
         Self::compile_mil_inner(mil_source, Some(weight_blob))
@@ -614,11 +665,16 @@ impl AneProgram {
             let k_data = ns_string_from_str("data");
             let k_path = ns_string_from_str("@model_path/weights/weight.bin");
             let v_zero = ns_number_i32(0);
+            require_objects(
+                &[k_offset, k_data, k_path, v_zero],
+                SiliconError::AneCompileFailed,
+                "failed to allocate ANE weight descriptor keys or values",
+            )?;
             // SAFETY: `entry` and `outer` are valid `NSMutableDictionary` objects with Foundation keys/values.
             unsafe { dict_set_object(entry, k_offset, v_zero) };
-            // SAFETY: `entry` is a valid `NSMutableDictionary`.
+            // SAFETY: the live mutable dictionary receives a checked NSString key and NSData.
             unsafe { dict_set_object(entry, k_data, blob_data) };
-            // SAFETY: `outer` is a valid `NSMutableDictionary`.
+            // SAFETY: both dictionaries and the NSString path key are live and non-null.
             unsafe { dict_set_object(outer, k_path, entry) };
             outer
         } else {
@@ -659,20 +715,24 @@ impl AneProgram {
         let mut hex_id = ErrorMsg::new();
         // SAFETY: `model` responds to `-hexStringIdentifier` returning an `NSString*`.
         let hex_ns: Id = unsafe { msg0(model, sel(c"hexStringIdentifier")) };
-        // SAFETY: `hex_ns` is null or a valid `NSString*`.
+        require_objects(&[hex_ns], SiliconError::AneCompileFailed, "nil ANE model identifier")?;
+        // SAFETY: `hex_ns` is a checked NSString within the active pool.
         unsafe { copy_ns_string(hex_ns, &mut hex_id) };
-        if hex_id.is_empty() {
+        // SAFETY: NSString length counts UTF-16 units, one per ASCII hex digit.
+        let hex_len: usize = unsafe { msg0(hex_ns, sel(c"length")) };
+        if hex_id.is_empty() || !hex_id.as_str().is_ascii() || hex_id.len() != hex_len {
             return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
-                "_ANEInMemoryModel::hexStringIdentifier returned empty string",
+                "_ANEInMemoryModel::hexStringIdentifier invalid or truncated",
             )));
         }
 
         stage_mil_files(hex_id.as_str(), mil_source, weight_blob)?;
 
         let empty_opts = ns_empty_dict();
+        require_objects(&[empty_opts], SiliconError::AneCompileFailed, "nil ANE compile options")?;
         let mut err_obj: Id = core::ptr::null_mut();
-        // SAFETY: `model` responds to `-compileWithQoS:options:error:` returning `BOOL` (`u8`).
-        let compile_ok: u8 = unsafe {
+        // SAFETY: `model` responds to `-compileWithQoS:options:error:` returning `BOOL`.
+        let compile_ok: objc::Bool = unsafe {
             msg3(
                 model,
                 sel(c"compileWithQoS:options:error:"),
@@ -681,7 +741,7 @@ impl AneProgram {
                 &raw mut err_obj,
             )
         };
-        if compile_ok == 0 {
+        if compile_ok == objc::NO {
             // SAFETY: `err_obj` is null or an autoreleased `NSError*`.
             let msg = unsafe { error_description(err_obj, "ANE compileWithQoS failed") };
             return Err(SiliconError::AneCompileFailed(msg));
@@ -689,10 +749,10 @@ impl AneProgram {
 
         let mut load_err: Id = core::ptr::null_mut();
         // SAFETY: `model` is compiled; `-loadWithQoS:options:error:` loads it onto ANE hardware.
-        let load_ok: u8 = unsafe {
+        let load_ok: objc::Bool = unsafe {
             msg3(model, sel(c"loadWithQoS:options:error:"), ANE_QOS, empty_opts, &raw mut load_err)
         };
-        if load_ok == 0 {
+        if load_ok == objc::NO {
             // SAFETY: `load_err` is null or an autoreleased `NSError*`.
             let msg = unsafe { error_description(load_err, "ANE loadWithQoS failed") };
             return Err(SiliconError::AneLoadFailed(msg));
@@ -784,7 +844,8 @@ impl AneProgram {
             }
             // SAFETY: `in_arr` is a valid `NSMutableArray` and `obj` is non-null.
             unsafe { array_add_object(in_arr, obj) };
-            let idx_num = ns_number_i32(i as i32);
+            let idx_num = ns_number_usize(i);
+            require_objects(&[idx_num], SiliconError::AneEvalFailed, "nil ANE input index")?;
             // SAFETY: `in_idx` is a valid `NSMutableArray` and `idx_num` is an `NSNumber*`.
             unsafe { array_add_object(in_idx, idx_num) };
         }
@@ -799,13 +860,16 @@ impl AneProgram {
             }
             // SAFETY: `out_arr` is a valid `NSMutableArray` and `obj` is non-null.
             unsafe { array_add_object(out_arr, obj) };
-            let idx_num = ns_number_i32(i as i32);
+            let idx_num = ns_number_usize(i);
+            require_objects(&[idx_num], SiliconError::AneEvalFailed, "nil ANE output index")?;
             // SAFETY: `out_idx` is a valid `NSMutableArray` and `idx_num` is an `NSNumber*`.
             unsafe { array_add_object(out_idx, idx_num) };
         }
 
         let proc_idx = ns_number_i32(0);
-        // SAFETY: `_ANERequest` responds to the 7-argument factory selector with exact arm64 ABI.
+        require_objects(&[proc_idx], SiliconError::AneEvalFailed, "nil ANE procedure index")?;
+        // SAFETY: the checked class factory takes four live NSArray objects, two optional
+        // object pointers (nil), and an NSNumber procedure index. It returns a +0 request.
         let req: Id = unsafe {
             msg7(
                 req_cls,
@@ -826,10 +890,12 @@ impl AneProgram {
         }
 
         let empty_opts = ns_empty_dict();
+        require_objects(&[empty_opts], SiliconError::AneEvalFailed, "nil ANE evaluate options")?;
         let mut err_obj: Id = core::ptr::null_mut();
         let start_ns = objc::monotonic_ns();
-        // SAFETY: `self.model` is loaded; `-evaluateWithQoS:options:request:error:` executes on ANE.
-        let eval_ok: u8 = unsafe {
+        // SAFETY: the loaded model takes a u32 QoS, live options and request, and writable
+        // NSError**. The caller holds the surfaces through the synchronous BOOL return.
+        let eval_ok: objc::Bool = unsafe {
             msg4(
                 self.model,
                 sel(c"evaluateWithQoS:options:request:error:"),
@@ -840,7 +906,7 @@ impl AneProgram {
             )
         };
         let elapsed_ns = objc::monotonic_ns().saturating_sub(start_ns);
-        if eval_ok == 0 {
+        if eval_ok == objc::NO {
             // SAFETY: `err_obj` is null or an autoreleased `NSError*`.
             let msg = unsafe { error_description(err_obj, "ANE evaluateWithQoS failed") };
             return Err(SiliconError::AneEvalFailed(msg));
@@ -866,12 +932,65 @@ impl Drop for AneProgram {
     fn drop(&mut self) {
         let _pool = AutoreleasePool::new();
         let mut err_obj: Id = core::ptr::null_mut();
-        // SAFETY: `self.model` is a loaded retained `_ANEInMemoryModel`; unload before release.
-        let _ok: u8 =
-            unsafe { msg2(self.model, sel(c"unloadWithQoS:error:"), ANE_QOS, &raw mut err_obj) };
+        // SAFETY: the retained model takes QoS and a writable NSError** before release.
+        let _ok: objc::Bool = unsafe {
+            msg2(self.model, sel(c"unloadWithQoS:error:"), ANE_QOS, &raw mut err_obj)
+        };
         // SAFETY: `self.model` was retained (+1) in `compile_mil`.
         unsafe { release(self.model) };
         // SAFETY: `self.descriptor` was retained (+1) in `compile_mil`.
         unsafe { release(self.descriptor) };
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_path_preserves_long_directory_and_rejects_overflow() -> Result<(), SiliconError> {
+        let mut bytes = [b'a'; 1024];
+        bytes[0] = b'/';
+        bytes[600] = 0;
+        let path_error = |err| SiliconError::AneIoFailed(ErrorMsg::from_fmt(format_args!("{err}")));
+        let tmp = CStr::from_bytes_with_nul(&bytes[..601]).map_err(path_error)?;
+        let dir = PathBuf1024::staging_dir(tmp, "fe")?;
+        assert_eq!(&dir.buf[..600], &bytes[..600]);
+        assert_eq!(&dir.buf[600..=dir.len], b"/fe\0");
+        assert!(PathBuf1024::staging_dir(tmp, "../other").is_err());
+        bytes[600] = b'a';
+        bytes[1023] = 0;
+        let full = CStr::from_bytes_with_nul(&bytes).map_err(path_error)?;
+        assert!(PathBuf1024::staging_dir(full, "fe").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nil_collection_member_fails_the_request() {
+        let _pool = AutoreleasePool::new();
+        let index = ns_number_usize(0);
+        assert!(require_objects(&[index], SiliconError::AneEvalFailed, "index").is_ok());
+        assert!(matches!(
+            require_objects(&[index, core::ptr::null_mut()], SiliconError::AneEvalFailed, "index"),
+            Err(SiliconError::AneEvalFailed(msg)) if msg.as_str() == "index"
+        ));
+    }
+
+    #[test]
+    fn malformed_fp16_blob_rejected_before_device_query() -> Result<(), SiliconError> {
+        let mut blob = [0u8; ANE_WEIGHT_BLOB_HEADER_BYTES + 4];
+        blob[..ANE_WEIGHT_BLOB_HEADER_BYTES].copy_from_slice(&build_fp16_weight_blob_header(4)?);
+        for len in [0, 128, 129, 130] {
+            assert!(matches!(
+                AneProgram::compile_mil_with_weights("model", &blob[..len]),
+                Err(SiliconError::InvalidArgument(_))
+            ));
+        }
+        blob[80] = 0;
+        assert!(matches!(
+            AneProgram::compile_mil_with_weights("model", &blob),
+            Err(SiliconError::InvalidArgument(_))
+        ));
+        Ok(())
     }
 }

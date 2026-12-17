@@ -31,12 +31,14 @@
 use core::alloc::Allocator;
 
 use crate::lower_lir::{CoroutinePlan, CoroutineRegionPlan, StageBError};
+use blaze_typeck::coroutine_id::CLOSURE_BASE;
 use blaze_typeck::typed_body::Local;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::coroutine::{CoroutineError, StateLayout};
 use blaze_lir::func::{Conv, RefKind, SlotKind};
 use blaze_lir::{BlockKind, Builder, Flags, Op, Ty};
-use blaze_own::{Alloc, Erased, Vec};
+use blaze_own::{Alloc, AllocFailure, Erased};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
     BodyView, Checked, Expr, ExprId, FnSig, ItemKey, List, PNode, PTy, PTys, PortableTys,
@@ -46,35 +48,97 @@ use crate::abi::{self, Pass};
 use crate::body_lower::{ReadyCoroutine, lower_ready_coroutine};
 use crate::body_layout::{CoroutineSlotMap, DirectStage, build_from_stage_b};
 use crate::coroutine_state::{StatePlan, StatePlant, UNNAMED_ACROSS};
-use crate::guarded::guard;
+use crate::guarded::{guard, scratch as scratch_vec};
 use crate::layout::{LayoutCx, LayoutError, Layouts};
 use crate::{
     Adts, AirCoroutine, AsyncItems, BuildError, Built, BuiltCoroutine, Instance, Subst,
     build_do_machine_body, niche_of,
 };
 
-/// The async blocks of `body` with their ORDINALS: a block's position among its owner body's
-/// `async` blocks in expression order (closure.rs `closures_in` is its sibling); the
-/// expression id is local to the body. The checker names a hidden coroutine by the
-/// SAME rule (`blaze_typeck::coroutine_id::async_ordinal`, `PNode::Coroutine`); this loop is
-/// kept, and tests/coroutine_id_agree.rs asserts the two agree.
-pub fn coroutines_in<'b>(body: &'b BodyView<'_>) -> impl Iterator<Item = (u32, ExprId)> + 'b {
-    // An `ExprId` is a `u32`, so every index of `exprs` fits one.
-    let mut async_n = 0u32;
-    let mut closure_n = 0u32;
-    body.exprs.iter().enumerate().filter_map(move |(i, x)| match x {
-        Expr::AsyncBlock { .. } => {
-            let o = async_n;
-            async_n += 1;
-            Some((o, ExprId(i as u32)))
+/// blaze-typeck writes a witness for every checked Expr::AsyncBlock and a
+/// closure row for every closure. Erasure remaps both columns. Trust that
+/// coverage and validate only the recorded ids, so empty columns cost O(1).
+fn valid_coroutine_columns(exprs: &[Expr], checked: &Checked<'_>) -> bool {
+    let witnesses = &checked.coroutine_witnesses;
+    let closures = checked.closures.column::<0>();
+    witnesses.iter().zip(witnesses.iter().skip(1)).all(|(a, b)| a.0 < b.0)
+        && witnesses.iter().all(|row| {
+            matches!(
+                exprs.get(row.0.ix()),
+                Some(Expr::AsyncBlock { .. } | Expr::Closure { is_async: true, .. })
+            )
+        })
+        && closures.iter().zip(closures.iter().skip(1)).all(|(a, b)| a < b)
+        && closures.iter().all(|e| matches!(exprs.get(e.ix()), Some(Expr::Closure { .. })))
+}
+
+/// Async closures take their ordinal from the closure column even when
+/// writeback also emitted a witness for them.
+fn witnessed_blocks<'b>(
+    exprs: &'b [Expr],
+    checked: &'b Checked<'_>,
+) -> impl Iterator<Item = ExprId> + 'b {
+    checked.coroutine_witnesses.iter()
+        .map(|row| row.0)
+        .filter(move |e| matches!(exprs.get(e.ix()), Some(Expr::AsyncBlock { .. })))
+}
+
+/// Merge block witnesses and all closure rows in expression order. Recover
+/// from invalid kinds, indices or ordering by scanning the runtime body.
+pub fn coroutines_in<'b>(
+    exec: &'b blaze_typeck::CheckedExecBody<'_>,
+) -> impl Iterator<Item = (u32, ExprId)> + 'b {
+    let exprs = exec.body().exprs;
+    let checked = exec.checked();
+    let indexed = valid_coroutine_columns(exprs, checked);
+    let mut blocks = witnessed_blocks(exprs, checked).peekable();
+    let mut closures = checked.closures.column::<0>().iter().copied().peekable();
+    let mut scan = (0u32..).zip(exprs).filter_map(|(i, node)| {
+        matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. }).then_some(ExprId(i))
+    });
+    let ids = core::iter::from_fn(move || {
+        if !indexed {
+            return scan.next();
         }
-        Expr::Closure { is_async, .. } => {
-            let o = closure_n;
-            closure_n += 1;
-            is_async.then_some((blaze_typeck::coroutine_id::CLOSURE_BASE + o, ExprId(i as u32)))
+        match (blocks.peek(), closures.peek()) {
+            (Some(b), Some(c)) if b < c => blocks.next(),
+            (Some(_), None) => blocks.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => closures.next(),
+            (None, None) => None,
         }
-        _ => None,
+    });
+    let mut block = 0u32;
+    let mut closure = 0u32;
+    ids.filter_map(move |e| {
+        if let Expr::Closure { is_async, .. } = exprs.get(e.ix())? {
+            let row = closure;
+            closure = closure.checked_add(1)?;
+            return is_async.then_some((CLOSURE_BASE.checked_add(row)?, e));
+        }
+        let ordinal = block;
+        block = block.checked_add(1)?;
+        (ordinal < CLOSURE_BASE).then_some((ordinal, e))
     })
+}
+
+/// Resolve exactly the identities enumerated for this runtime body.
+pub(crate) fn coroutine_expr(
+    exec: &blaze_typeck::CheckedExecBody<'_>,
+    ordinal: u32,
+) -> Option<ExprId> {
+    let exprs = exec.body().exprs;
+    let checked = exec.checked();
+    if !valid_coroutine_columns(exprs, checked) {
+        return coroutines_in(exec).find_map(|(o, e)| (o == ordinal).then_some(e));
+    }
+    if let Some(row) = ordinal.checked_sub(CLOSURE_BASE) {
+        let Ok(row) = usize::try_from(row) else { return None };
+        let &e = checked.closures.column::<0>().get(row)?;
+        return matches!(exprs.get(e.ix()), Some(Expr::Closure { is_async: true, .. }))
+            .then_some(e);
+    }
+    let Ok(index) = usize::try_from(ordinal) else { return None };
+    witnessed_blocks(exprs, checked).nth(index)
 }
 
 /// A coroutine's identity, read from its ground type: what names its state, its `Future::poll`
@@ -85,7 +149,7 @@ pub struct CoroutineOf {
     pub owner: ItemKey,
     /// The owner's instance: its ground generic arguments.
     pub owner_args: List,
-    /// Its position among the owner body's async blocks ([`coroutines_in`]).
+    /// Its block ordinal or `CLOSURE_BASE` plus its closure ordinal ([`coroutines_in`]).
     pub ordinal: u32,
 }
 
@@ -100,18 +164,14 @@ pub fn identity(
     owner_args: List,
 ) -> Result<PTy, BuildError> {
     out.intern(PNode::Coroutine { owner, ordinal, args: owner_args })
-        .map_err(|_| BuildError::Malformed { what: "the ground table is full" })
+        .map_err(BuildError::Erasure)
 }
 
 /// Ground type `ty` as a coroutine, or `None`: another type. (A future still named by its
 /// expression never reaches a ground table: `ground` refuses it.)
 pub fn coroutine_of(ground: PTys<'_>, ty: PTy) -> Option<CoroutineOf> {
-    match ground.node(ty).ok()? {
-        PNode::Coroutine { owner, ordinal, args } => {
-            Some(CoroutineOf { owner, owner_args: args, ordinal })
-        }
-        _ => None,
-    }
+    let PNode::Coroutine { owner, ordinal, args } = ground.get(ty).copied()? else { return None };
+    Some(CoroutineOf { owner, owner_args: args, ordinal })
 }
 
 pub(crate) enum Stage {
@@ -121,8 +181,7 @@ pub(crate) enum Stage {
 }
 
 pub(crate) fn build_ready<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     expr: ExprId,
     ordinal: u32,
     subst: &mut Subst<'_, '_>,
@@ -131,24 +190,24 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     alloc: A,
     stage: Stage,
 ) -> Result<BuiltCoroutine<A>, BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     let Some(Expr::AsyncBlock { body: root, .. }) = body.exprs.get(expr.ix()).copied() else {
         return Err(BuildError::Unsupported { expr, what: "an async closure frame in AIR" });
     };
     let items = adts
         .async_items()
         .ok_or(BuildError::NoLangFn { expr: Some(expr), name: "Poll and Pin" })?;
-    let output = checked
-        .expr_ty
-        .get(expr.ix())
-        .and_then(|&ty| match checked.types.view().node(ty).ok()? {
-            PNode::Future(_, output, _) => Some(output),
-            _ => None,
-        })
-        .ok_or(BuildError::Unsupported {
+    let ty = checked.expr_ty.get(expr.ix()).ok_or(BuildError::Malformed {
+        what: "an async block missing its checked type",
+    })?;
+    let PNode::Future(_, output, _) = checked.types.view().node(*ty).map_err(BuildError::Erasure)? else {
+        return Err(BuildError::Unsupported {
             expr,
             what: "an AIR coroutine without its checked future output type",
-        })?;
-    let owner_args = subst.ground.intern_list(subst.args).map_err(|_| full_ground())?;
+        });
+    };
+    let owner_args = subst.ground.intern_list(subst.args).map_err(BuildError::Erasure)?;
     let coro_ty = identity(subst.ground, body.owner, ordinal, owner_args)?;
     let ReadyCoroutine {
         air,
@@ -162,8 +221,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         local_exprs,
         upvar_identities,
     } = lower_ready_coroutine(
-        body,
-        checked,
+        exec,
         expr,
         root,
         output,
@@ -173,9 +231,11 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         adts,
         alloc,
     )?;
-    let _ = core::any::type_name::<A>();
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
+    let local_identities = scratch_vec(local_identities, scratch);
+    let local_exprs = scratch_vec(local_exprs, scratch);
+    let upvar_identities = scratch_vec(upvar_identities, scratch);
     let mut air = guard(air, scratch);
     let direct = DirectStage::verify(&mut air.0, None, scratch, alloc)?;
     let air_view = direct.body.view();
@@ -189,21 +249,25 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         })?;
         let prefix_align = env_layout.align;
 
-        let mut local_offsets: Vec<Option<u32>, A> = Vec::new_in(alloc);
-        let mut flag_offsets: Vec<Option<u32>, A> = Vec::new_in(alloc);
-        let mut rest_bases: Vec<Option<u32>, A> = Vec::new_in(alloc);
+        let mut local_offsets = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
+        let mut flag_offsets = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
+        let mut rest_bases = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
         if let Some(plan) = planned {
-            local_offsets.resize(air_view.locals.len(), None);
-            flag_offsets.resize(air_view.places.len(), None);
-            rest_bases.resize(air_view.places.len(), None);
+            with alloc = scratch {
+                local_offsets.resize(air_view.locals.len(), None);
+                flag_offsets.resize(air_view.places.len(), None);
+                rest_bases.resize(air_view.places.len(), None);
+            }
             // local_gate creates one root per local. All projections have a parent.
             let root_places = &direct.air.facts.root_places;
-            let mut used_offsets: Vec<u32, A> = Vec::new_in(alloc);
+            let mut used_offsets = scratch_vec(CapVec::<u32>::new(), scratch);
             for (i, local) in air_view.locals.iter().enumerate() {
                 let Some(id) = local_identities.get(i).copied().flatten() else {
                     continue;
                 };
-                let pty = direct.air.ground_types[local.ty.index()];
+                let pty = *direct.air.ground_types.get(local.ty.index()).ok_or(BuildError::Malformed {
+                    what: "a coroutine local without a ground type",
+                })?;
                 let lid = layouts.of(pty, &mut cx).map_err(crate::shims::layout_error)?;
                 let layout = layouts.get(lid);
                 let Ok(size) = u32::try_from(layout.size) else {
@@ -227,34 +291,44 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                                 .get(Identity::Temp(e, role))
                                 .filter(|&row| fits(row, &used_offsets))
                         }),
-                    other => plan.names.get(other).filter(|&row| fits(row, &used_offsets)),
+                    Identity::Return | Identity::Arg(_) | Identity::Binding(_)
+                    | Identity::Temp(_, Role::Borrow | Role::Result | Role::Awaitee | Role::Pin) => {
+                        plan.names.get(id).filter(|&row| fits(row, &used_offsets))
+                    }
                 };
                 if let Some(row) = matched {
                     if size > 0 {
-                        local_offsets[i] = Some(row.offset);
-                        used_offsets.push(row.offset);
+                        *local_offsets.get_mut(i).ok_or(BuildError::Malformed {
+                            what: "a coroutine local outside its offset table",
+                        })? = Some(row.offset);
+                        with alloc = scratch { used_offsets.push(row.offset); }
                     }
-                    if let Some(root) = root_places[i] {
-                        flag_offsets[root.index()] = row.flag;
-                        rest_bases[root.index()] = row.rest;
+                    let bad = || BuildError::Malformed { what: "a coroutine root outside the place table" };
+                    if let Some(root) = *root_places.get(i).ok_or_else(bad)? {
+                        *flag_offsets.get_mut(root.index()).ok_or_else(bad)? = row.flag;
+                        *rest_bases.get_mut(root.index()).ok_or_else(bad)? = row.rest;
                     }
                 }
             }
             for &(place, id) in upvar_identities.iter() {
                 if let Some(row) = plan.names.get(id) {
+                    let bad = || BuildError::Malformed { what: "a coroutine upvar outside the place table" };
                     if let Some(flag) = row.flag {
-                        flag_offsets[place.index()] = Some(flag);
+                        *flag_offsets.get_mut(place.index()).ok_or_else(bad)? = Some(flag);
                     }
                     if let Some(rest) = row.rest {
-                        rest_bases[place.index()] = Some(rest);
+                        *rest_bases.get_mut(place.index()).ok_or_else(bad)? = Some(rest);
                     }
                 }
             }
             for (pid, place) in air_view.places.iter().enumerate() {
-                if rest_bases[pid].is_none()
-                    && let Some(parent) = place.parent
-                {
-                    rest_bases[pid] = rest_bases[parent.index()];
+                if let Some(parent) = place.parent {
+                    let bad = || BuildError::Malformed { what: "a coroutine place outside the rest-base table" };
+                    let inherited = *rest_bases.get(parent.index()).ok_or_else(bad)?;
+                    let slot = rest_bases.get_mut(pid).ok_or_else(bad)?;
+                    if slot.is_none() {
+                        *slot = inherited;
+                    }
                 }
             }
         }
@@ -285,7 +359,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         flag_offsets: &flag_offsets,
         rest_bases: &rest_bases,
     });
-    let mut slot_locals: std::vec::Vec<(u32, Local), A> = std::vec::Vec::new_in(alloc);
+    let mut slot_locals = scratch_vec(CapVec::<(u32, Local)>::new(), scratch);
     let coroutine = AirCoroutine { ty: state_pointer, plan };
     let result = match stage {
         Stage::Direct => direct.build(
@@ -297,7 +371,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
             let (air, _) = blaze_own::LinearGuard::dismiss(air);
             let owned = guard(air.into_owned(scratch)?, scratch);
             crate::body_layout::build_owned_coroutine(
-                &owned.0, subst, adts, coroutine, slot_map, &mut slot_locals, alloc,
+                &owned.0, subst, adts, coroutine, slot_map, &mut slot_locals, scratch, alloc,
             )
         }
     };
@@ -321,7 +395,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         .ok_or(BuildError::Malformed { what: "Stage B returned no coroutine state layout" })?;
     let state = StateShape::of(state_layout);
     let niche = niche_of(state_layout);
-    if planned.is_some_and(|plan| (plan.laid.shape, plan.laid.niche) != (state, niche)) {
+    if matches!(planned, Some(plan) if (plan.laid.shape, plan.laid.niche) != (state, niche)) {
         return Err(BuildError::Unsupported {
             expr,
             what: "an AIR coroutine whose split state differs from its pre-laid state",
@@ -342,12 +416,8 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     Ok(BuiltCoroutine {
         poll, resume, drop, state, niche,
         #[cfg(all(test, target_arch = "aarch64"))]
-        slot_locals,
+        slot_locals: slot_locals.as_slice().to_vec_in(alloc).into_boxed_slice(),
     })
-}
-
-fn full_ground() -> BuildError {
-    BuildError::Malformed { what: "the coroutine's ground type table is full" }
 }
 
 fn build_poll_entry<A: Allocator + Copy>(
@@ -361,9 +431,9 @@ fn build_poll_entry<A: Allocator + Copy>(
     let receiver = subst
         .ground
         .intern(PNode::Ref(blaze_typeck::Mutbl::Mut, coroutine))
-        .map_err(|_| full_ground())?;
-    let args = subst.ground.intern_list(&[receiver]).map_err(|_| full_ground())?;
-    let pin = subst.ground.intern(PNode::Adt(items.pin, args)).map_err(|_| full_ground())?;
+        .map_err(BuildError::Erasure)?;
+    let args = subst.ground.intern_list(&[receiver]).map_err(BuildError::Erasure)?;
+    let pin = subst.ground.intern(PNode::Adt(items.pin, args)).map_err(BuildError::Erasure)?;
     let mut layouts = Layouts::new_in(alloc);
     let mut cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
     let pin_id = layouts.of(pin, &mut cx).map_err(crate::shims::layout_error)?;
@@ -381,9 +451,9 @@ fn build_poll_entry<A: Allocator + Copy>(
             BuildError::UnsupportedSig { what: "a Pin receiver without its state pointer field" },
         )?;
     let context = Pass::Scalar { ty: Ty::PTR, ext: blaze_lir::func::Ext::None, agg: false };
-    let (params, returns) = abi::sig_of_in(&[pin_pass, context], poll_pass, alloc);
+    let (params, returns) = abi::sig_scratch(&[pin_pass, context], &[], poll_pass, cx.scratch);
     let mut builder = Builder::new_in(u32::from(layouts.ptr_bytes()) * 8, alloc);
-    let sig = builder.sig(Conv::C, Variadic::No, &params, &returns);
+    let sig = builder.sig(Conv::C, Variadic::No, &params.0, &returns.0);
     builder.set_signature(sig);
     let entry = builder.create_block(BlockKind::Normal);
     builder.begin(entry);
@@ -402,7 +472,7 @@ fn build_poll_entry<A: Allocator + Copy>(
     let state = match pin_pass {
         Pass::Scalar { ty: Ty::PTR, .. } if offset == 0 => receiver,
         Pass::Ref => builder.load(Ty::PTR, Flags::NONE, receiver, offset, MemAttrs::default()),
-        _ => {
+        Pass::Scalar { .. } | Pass::Ignore | Pass::Wide { .. } | Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
             return Err(BuildError::UnsupportedSig {
                 what: "a Pin receiver outside the thin Rust poll ABI",
             });
@@ -428,22 +498,22 @@ fn build_poll_entry<A: Allocator + Copy>(
             let meta = builder.load(metadata, Flags::NONE, result, ptr_bytes, MemAttrs::default());
             builder.ret(&[data, meta]);
         }
-        _ => {
+        Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
             return Err(BuildError::UnsupportedSig {
                 what: "a Poll result outside the scalar, wide, and indirect Rust ABI",
             });
         }
     }
-    let args = cx.ground.intern_list(&[coroutine]).map_err(|_| full_ground())?;
-    let mut refs = std::vec::Vec::new_in(alloc);
+    let args = cx.ground.intern_list(&[coroutine]).map_err(BuildError::Erasure)?;
+    let mut refs = alloc::vec::Vec::new_in(alloc);
     refs.push(Instance { item: items.resume, args });
     Ok(Built {
         func: builder.finish_verified().map_err(BuildError::Lir)?,
         refs,
-        statics: std::vec::Vec::new_in(alloc),
-        thread_locals: std::vec::Vec::new_in(alloc),
-        vtables: std::vec::Vec::new_in(alloc),
-        traps: std::vec::Vec::new_in(alloc),
+        statics: alloc::vec::Vec::new_in(alloc),
+        thread_locals: alloc::vec::Vec::new_in(alloc),
+        vtables: alloc::vec::Vec::new_in(alloc),
+        traps: alloc::vec::Vec::new_in(alloc),
         copy_insts: 0,
     })
 }
@@ -497,56 +567,61 @@ impl StateShape {
 /// closure's captures are in). The Reference, "Async blocks": "Async blocks capture variables
 /// from their environment using the same capture modes as closures."
 pub fn coroutine_facts(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     ordinal: u32,
     generics: u32,
     out: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<(PTy, PTy), BuildError> {
-    let full = |_| BuildError::Malformed { what: "a coroutine's facts table is full" };
-    let e =
-        coroutines_in(body).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(BuildError::Malformed {
-            what: "a coroutine ordinal past its owner body's async blocks",
-        })?;
-    let mut params: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(generics as usize, scratch);
+    let body = &exec.body();
+    let checked = exec.checked();
+    let e = coroutine_expr(exec, ordinal).ok_or(BuildError::Malformed {
+        what: "a coroutine ordinal missing from its owner body",
+    })?;
+    let count = usize::try_from(generics).map_err(|_| BuildError::Malformed {
+        what: "a coroutine generic count outside the address space",
+    })?;
+    let mut params = scratch_vec(CapVec::<PTy>::new(), scratch);
+    with alloc = scratch { params.try_reserve_exact(count) }.map_err(|cause| BuildError::Malformed {
+        what: match cause {
+            AllocFailure::CapacityOverflow { .. } => "a coroutine generic table exceeding host capacity",
+            AllocFailure::Refused { .. } => "allocation refused for the coroutine generic table",
+        },
+    })?;
     for i in 0..generics {
-        params.push(out.intern(PNode::Param(i)).map_err(full)?);
+        with alloc = scratch { params.push(out.intern(PNode::Param(i)).map_err(BuildError::Erasure)?); }
     }
     let from = checked.types.view();
-    if matches!(body.exprs.get(e.ix()), Some(Expr::Closure { is_async: true, .. })) {
-        let row = checked
-            .closures
-            .column::<0>()
-            .iter()
-            .position(|&c| c == e)
-            .ok_or(BuildError::Malformed { what: "an async closure without a closure row" })?;
+    if let Some(row) = ordinal.checked_sub(CLOSURE_BASE) {
+        // Expression-order recovery can restore an identity, but a misplaced
+        // signature must never be attributed to another closure.
+        let row = usize::try_from(row).map_err(|_| BuildError::Malformed {
+            what: "an async closure row outside the address space",
+        })?;
+        if checked.closures.column::<0>().get(row) != Some(&e) {
+            return Err(BuildError::Malformed { what: "an async closure without its closure row" });
+        }
         let sig = *checked
             .closures
             .column::<2>()
             .get(row)
             .ok_or(BuildError::Malformed { what: "an async closure without a signature" })?;
-        let Ok(PNode::FnPtr(sig_l, _)) = from.node(sig) else {
+        let PNode::FnPtr(sig_l, _) = from.node(sig).map_err(BuildError::Erasure)? else {
             return Err(BuildError::Malformed {
                 what: "an async closure whose signature is not a fn pointer",
             });
         };
-        let all = from.list(sig_l).map_err(|_| BuildError::Malformed {
-            what: "an async closure signature list past the table",
-        })?;
+        let all = from.list(sig_l).map_err(BuildError::Erasure)?;
         let (&ret, inputs) = all
             .split_last()
             .ok_or(BuildError::Malformed { what: "an async closure signature with no output" })?;
-        let out_ty = match from.node(ret) {
-            Ok(PNode::Future(_, out, _)) => out,
-            _ => ret,
-        };
+        let out_ty = if let PNode::Future(_, out, _) = from.node(ret).map_err(BuildError::Erasure)? { out } else { ret };
         let output = crate::copy_written(from, out_ty, &params, body, out, scratch)?;
         let cap_env = crate::layout::environment(body, checked, e, &params, out, scratch)?;
         let env = if inputs.is_empty() {
             cap_env
         } else {
-            let Ok(PNode::Tuple(cap_list)) = out.view().node(cap_env) else {
+            let PNode::Tuple(cap_list) = out.view().node(cap_env).map_err(BuildError::Erasure)? else {
                 return Err(BuildError::Malformed {
                     what: "a closure environment that is not a tuple",
                 });
@@ -554,15 +629,23 @@ pub fn coroutine_facts(
             let cap_elems = out
                 .view()
                 .list(cap_list)
-                .map_err(|_| BuildError::Malformed { what: "a capture list past the table" })?;
-            let mut fields: Vec<PTy, Alloc<'_>> =
-                Vec::with_capacity_in(cap_elems.len() + inputs.len(), scratch);
-            fields.extend_from_slice(cap_elems);
+                .map_err(BuildError::Erasure)?;
+            let count = cap_elems.len().checked_add(inputs.len()).ok_or(BuildError::Malformed {
+                what: "a coroutine environment field count outside the address space",
+            })?;
+            let mut fields = scratch_vec(CapVec::<PTy>::new(), scratch);
+            with alloc = scratch { fields.try_reserve_exact(count) }.map_err(|cause| BuildError::Malformed {
+                what: match cause {
+                    AllocFailure::CapacityOverflow { .. } => "a coroutine environment exceeding host capacity",
+                    AllocFailure::Refused { .. } => "allocation refused for the coroutine environment",
+                },
+            })?;
+            with alloc = scratch { fields.extend_from_slice(cap_elems); }
             for &inp in inputs {
-                fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?);
+                with alloc = scratch { fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?); }
             }
-            let list = out.intern_list(&fields).map_err(full)?;
-            out.intern(PNode::Tuple(list)).map_err(full)?
+            let list = out.intern_list(&fields).map_err(BuildError::Erasure)?;
+            out.intern(PNode::Tuple(list)).map_err(BuildError::Erasure)?
         };
         return Ok((env, output));
     }
@@ -570,7 +653,7 @@ pub fn coroutine_facts(
         .expr_ty
         .get(e.ix())
         .ok_or(BuildError::Malformed { what: "an async block without a type" })?;
-    let Ok(PNode::Future(_, output, _)) = from.node(t) else {
+    let PNode::Future(_, output, _) = from.node(t).map_err(BuildError::Erasure)? else {
         return Err(BuildError::Malformed { what: "an async block whose type is not a future" });
     };
     // As written (`copy_written`): an output or an upvar of `impl Trait`, projection or

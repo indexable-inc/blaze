@@ -36,7 +36,7 @@ use core::panic::{AssertUnwindSafe, Location};
 // The one way to keep a side's panic as its answer: `core` has no unwinding catch.
 use std::panic::catch_unwind;
 
-use crate::check::{check, search};
+use crate::check::{check_declared, given_is_declared, search};
 use crate::search::{Broke, Config, Verdict};
 use crate::tape::Tape;
 
@@ -186,7 +186,8 @@ impl Display for Refused {
 
 impl core::error::Error for Refused {}
 
-/// What every case of a run came to.
+/// What every case of a run came to. Counters saturate at `u32::MAX` since one case can
+/// contribute several pairs, and a failed run can include extra shrink and replay cases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tally {
     /// Cases entered, discarded ones among them.
@@ -229,7 +230,10 @@ impl Tally {
 
     /// Cases the draw discarded: entered and none of equal, approved or differing.
     pub fn discarded(&self) -> u32 {
-        self.entered - self.equal - self.approved - self.differed
+        self.entered
+            .saturating_sub(self.equal)
+            .saturating_sub(self.approved)
+            .saturating_sub(self.differed)
     }
 }
 
@@ -246,8 +250,8 @@ pub struct Summary {
 }
 
 impl Summary {
-    fn new(tally: Tally, declared: u32, passed: bool) -> Summary {
-        let judged = passed && tally.entered == declared;
+    fn new(tally: Tally, declared: u32, passed_declared_run: bool) -> Summary {
+        let judged = passed_declared_run && tally.entered == declared;
         Summary { tally, declared, judged }
     }
 
@@ -279,7 +283,9 @@ impl Display for Summary {
         if tally.panicked_alike > 0 {
             write!(f, "; {} pairs agreed by both panicking", tally.panicked_alike)?;
         }
-        if !self.judged {
+        if !self.judged && tally.entered == self.declared {
+            f.write_str("; approvals not judged: no passing run of the declared seeds")?;
+        } else if !self.judged {
             write!(
                 f,
                 "; approvals not judged: {} cases ran, not the {} declared",
@@ -310,11 +316,12 @@ pub fn compare<I: Debug, O: Debug + PartialEq>(
 ) -> Result<Compared, Refused> {
     let (first, others) = shape(sides, judge)?;
     let declared = config.cases;
+    let declared_run = given_is_declared(&config.given, declared);
     let mut tally = Tally::new(judge.approved);
     let verdict =
         search(config, |tape| one_case(tape, &mut draw, first, others, judge, &mut tally));
     let passed = matches!(verdict, Verdict::Passed(_));
-    Ok(Compared { verdict, summary: Summary::new(tally, declared, passed) })
+    Ok(Compared { verdict, summary: Summary::new(tally, declared, passed && declared_run) })
 }
 
 /// `differ_all` of two sides: `a` is the first, the one `b` is compared to.
@@ -325,14 +332,14 @@ pub fn differ<I: Debug, O: Debug + PartialEq>(
     a: Side<'_, I, O>,
     b: Side<'_, I, O>,
     judge: Differ<'_, I, O>,
-) {
-    differ_all(config, draw, &[a, b], judge);
+) -> Result<(), String> {
+    differ_all(config, draw, &[a, b], judge)
 }
 
 /// Compares `sides` as `compare` does, inside a `check`: what the person gave in the
-/// environment (a seed, a count, a tape) is read, a difference no approval allows panics with
+/// environment (a seed, a count, a tape) is read, a difference no approval allows returns
 /// the check's report (the least tape, its input, every compared answer, the line that replays
-/// it); a pass prints its line and then the summary's, and panics naming each approved
+/// it); a pass prints its line and then the summary's, and returns a report naming each approved
 /// difference that matched none of the declared cases.
 #[track_caller]
 pub fn differ_all<I: Debug, O: Debug + PartialEq>(
@@ -340,26 +347,26 @@ pub fn differ_all<I: Debug, O: Debug + PartialEq>(
     mut draw: impl FnMut(&Tape) -> I,
     sides: &[Side<'_, I, O>],
     judge: Differ<'_, I, O>,
-) {
+) -> Result<(), String> {
     let at = Location::caller();
-    let (first, others) = match shape(sides, &judge) {
-        Ok(shape) => shape,
-        Err(refused) => panic!("blaze-sim: differ at {}:{}: {refused}", at.file(), at.line()),
-    };
+    let (first, others) = shape(sides, &judge)
+        .map_err(|refused| format!("blaze-sim: differ at {}:{}: {refused}", at.file(), at.line()))?;
     let declared = config.cases;
     let mut tally = Tally::new(judge.approved);
-    // `check` returns only on a pass; anything else panicked with its report.
-    check(config, |tape| one_case(tape, &mut draw, first, others, &judge, &mut tally));
-    let summary = Summary::new(tally, declared, true);
+    // A replay can have exactly as many cases as the declared run.
+    let declared_run =
+        check_declared(config, |tape| one_case(tape, &mut draw, first, others, &judge, &mut tally))?;
+    let summary = Summary::new(tally, declared, declared_run);
     say_summary(at, &summary);
     if summary.stale().next().is_some() {
-        panic!(
+        return Err(format!(
             "blaze-sim: differ at {}:{}: approved differences that matched none of the {declared} declared cases: {}; delete each, or draw the inputs it is for",
             at.file(),
             at.line(),
             Stale(&summary)
-        );
+        ));
     }
+    Ok(())
 }
 
 /// A summary's stale approvals, quoted and joined by commas: `"a", "b"`.
@@ -415,7 +422,7 @@ fn one_case<I: Debug, O: Debug + PartialEq>(
     tally: &mut Tally,
 ) -> Result<(), Broke> {
     // Counted before the draw: a case the draw discards was entered too.
-    tally.entered += 1;
+    tally.entered = tally.entered.saturating_add(1);
     let input = draw(tape);
     let first_answer = answer(first, &input, judge.normalize);
     let mut any_approved = false;
@@ -424,10 +431,11 @@ fn one_case<I: Debug, O: Debug + PartialEq>(
         match (&first_answer, &other_answer) {
             (Answer::Returned(one), Answer::Returned(two)) if one == two => continue,
             (Answer::Panicked { .. }, Answer::Panicked { .. }) => {
-                tally.panicked_alike += 1;
+                tally.panicked_alike = tally.panicked_alike.saturating_add(1);
                 continue;
             }
-            (Answer::Returned(_) | Answer::Panicked { .. }, _) => {}
+            (Answer::Returned(_), Answer::Returned(_) | Answer::Panicked { .. })
+            | (Answer::Panicked { .. }, Answer::Returned(_)) => {}
         }
         let pair = Pair {
             input: &input,
@@ -439,19 +447,20 @@ fn one_case<I: Debug, O: Debug + PartialEq>(
         let allowed = judge.approved.iter().position(|entry| (entry.applies)(&pair));
         match allowed.and_then(|index| tally.fired.get_mut(index)) {
             Some((_, count)) => {
-                *count += 1;
+                // Wrapping to zero here would classify a live approval as stale.
+                *count = count.saturating_add(1);
                 any_approved = true;
             }
             None => {
-                tally.differed += 1;
+                tally.differed = tally.differed.saturating_add(1);
                 return Err(difference(&pair));
             }
         }
     }
     if any_approved {
-        tally.approved += 1;
+        tally.approved = tally.approved.saturating_add(1);
     } else {
-        tally.equal += 1;
+        tally.equal = tally.equal.saturating_add(1);
     }
     Ok(())
 }
@@ -467,7 +476,7 @@ fn answer<I, O>(side: &Side<'_, I, O>, input: &I, normalize: fn(O) -> O) -> Answ
 /// The answer of a side that panicked with `payload`: its text.
 fn panicked<O>(payload: &(dyn Any + Send)) -> Answer<O> {
     let message = match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
-        (Some(text), _) => (*text).to_owned(),
+        (Some(text), Some(_) | None) => (*text).to_owned(),
         (None, Some(text)) => text.clone(),
         (None, None) => "a panic whose payload is not text".to_owned(),
     };
@@ -491,3 +500,45 @@ fn difference<I: Debug, O: Debug>(pair: &Pair<'_, I, O>) -> Broke {
 
 /// The difference print's label of the input.
 const INPUT: &str = "input";
+
+#[cfg(test)]
+#[test]
+fn a_live_approval_cannot_wrap_back_to_stale() {
+    let approved = [Approved::new("differs", |_: &Pair<'_, u64, u64>| true)];
+    let judge = Differ::plain().approved(&approved);
+    let mut tally = Tally::new(&approved);
+    tally.fired[0].1 = u32::MAX;
+    let result = one_case(
+        &Tape::seeded(0),
+        &mut |tape| tape.below(10, "x"),
+        &Side::new("a", &|_: &u64| 1),
+        &[Side::new("b", &|_: &u64| 2)],
+        &judge,
+        &mut tally,
+    );
+    assert!(result.is_ok());
+    assert_eq!(Summary::new(tally, 1, true).stale().count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_single_case_replay_cannot_certify_stale_approvals() {
+    let approved = [Approved::new("only on another input", |_: &Pair<'_, u64, u64>| false)];
+    let id = |x: &u64| *x;
+    for given in [
+        crate::Given { tape: Some(vec![0]), ..crate::Given::NOTHING },
+        crate::Given { seed: Some(42), ..crate::Given::NOTHING },
+    ] {
+        let Ok(run) = compare(
+            Config::cases(1).given(given),
+            |tape| tape.below(10, "x"),
+            &[Side::new("a", &id), Side::new("b", &id)],
+            &Differ::plain().approved(&approved),
+        ) else {
+            panic!("two sides");
+        };
+        assert!(matches!(run.verdict, Verdict::Passed(_)));
+        assert!(!run.summary.judged);
+        assert_eq!(run.summary.stale().count(), 0);
+    }
+}

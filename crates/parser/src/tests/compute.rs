@@ -303,3 +303,15 @@ fn ocean_step<const W: usize, const H: usize>(
         assert_eq!(none_tree, blaze_tree, "plain Rust tree changed for: {plain}");
     }
 }
+
+#[test]
+fn with_assignment_calls_require_a_following_block_to_be_bindings() {
+    for ext in [Extensions::NONE, Extensions::BLAZE_2027] {
+        let tree = clean_with(
+            "fn f() { with(x = 1); with(a = with(b = 1)); with(c = with(d = 1)) { work(); } }",
+            ext,
+        );
+        assert_eq!(tree.iter().filter(|it| *it == "CALL_EXPR").count(), 5, "{tree:?}");
+        assert_eq!(tree.iter().filter(|it| *it == "WITH_EXPR").count(), 1, "{tree:?}");
+    }
+}

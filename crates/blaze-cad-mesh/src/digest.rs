@@ -18,8 +18,9 @@
 use blaze_blake3::{Hasher, context_key};
 use blaze_own::{Alloc, AllocFailure};
 
+use crate::item;
 use crate::mesh::MeshView;
-use crate::vecs::{V, at, push};
+use crate::vecs::{V, push, rows3};
 
 /// A mesh's content digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -46,16 +47,18 @@ impl Feed {
         Feed { hasher: Hasher::new_from_context_key(key), buf: [0; 256], len: 0 }
     }
 
+    fn flush(&mut self) {
+        self.hasher.update(self.buf.get(..self.len).unwrap_or(&self.buf));
+        self.len = 0;
+    }
+
     fn bytes(&mut self, bytes: &[u8]) {
-        if self.len + bytes.len() > self.buf.len() {
-            self.hasher.update(&self.buf[..self.len]);
-            self.len = 0;
-        }
-        if bytes.len() > self.buf.len() {
-            self.hasher.update(bytes);
-        } else {
-            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        if let Some(dst) = self.buf.get_mut(self.len..self.len.saturating_add(bytes.len())) {
+            dst.copy_from_slice(bytes);
             self.len += bytes.len();
+        } else {
+            self.flush();
+            self.hasher.update(bytes);
         }
     }
 
@@ -74,8 +77,7 @@ impl Feed {
     }
 
     fn finish(mut self) -> [u8; 32] {
-        self.hasher.update(&self.buf[..self.len]);
-        self.len = 0;
+        self.flush();
         self.hasher.finalize()
     }
 }
@@ -110,10 +112,8 @@ impl MeshDigest {
             f.bytes(colour);
         }
         f.u64(count(c.triangles.len()));
-        for tri in c.triangles {
-            f.u32(tri[0]);
-            f.u32(tri[1]);
-            f.u32(tri[2]);
+        for &vertex in c.triangles.iter().flatten() {
+            f.u32(vertex);
         }
         f.u64(count(c.parts.len()));
         for part in c.parts {
@@ -137,56 +137,49 @@ impl MeshDigest {
     pub fn of_unordered(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<MeshDigest, AllocFailure> {
         let corner_key = context_key(CORNER);
         let tri_key = context_key(TRIANGLE);
-        let mut vertex_hash: V<'_, [u8; 32]> = blaze_own::Vec::try_with_capacity_in(view.positions().len(), scratch)?;
-        for v in 0..view.positions().len() {
+        let mut vertex_hash: V<'_, [u8; 32]> = V::try_with_capacity_in(view.positions().len(), scratch)?;
+        for (v, (position, normal)) in view.positions().iter().zip(view.normals()).enumerate() {
             let mut f = Feed::keyed(&corner_key);
-            f.f32s(&view.positions()[v]);
-            f.f32s(&view.normals()[v]);
+            f.f32s(position);
+            f.f32s(normal);
             if let Some(t) = view.tangents() {
-                f.f32s(&t[v]);
+                f.f32s(&item(t, v)?);
             }
             if let Some(uv) = view.uvs() {
-                f.f32s(&uv[v]);
+                f.f32s(&item(uv, v)?);
             }
             if let Some(colour) = view.colours() {
-                f.bytes(&colour[v]);
+                f.bytes(&item(colour, v)?);
             }
             push(&mut vertex_hash, f.finish())?;
         }
-        let mut tris: V<'_, [u8; 32]> = blaze_own::Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
-        for (t, tri) in view.triangles().iter().enumerate() {
-            let h = [vertex_hash[at(tri[0])], vertex_hash[at(tri[1])], vertex_hash[at(tri[2])]];
-            let first = if h[0] <= h[1] && h[0] <= h[2] {
-                0
-            } else if h[1] <= h[2] {
-                1
-            } else {
-                2
-            };
+        let mut tris: V<'_, [u8; 32]> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
+        for ((tri, part), role) in view.triangles().iter().zip(view.parts()).zip(view.roles()) {
+            let h = rows3(vertex_hash.as_slice(), *tri)?;
             let mut f = Feed::keyed(&tri_key);
-            for k in 0..3 {
-                f.bytes(&h[(first + k) % 3]);
+            for corner in crate::weld::least_first(h) {
+                f.bytes(&corner);
             }
-            f.u32(view.parts()[t].0);
-            f.u32(view.roles()[t].0);
+            f.u32(part.0);
+            f.u32(role.0);
             push(&mut tris, f.finish())?;
         }
-        tris.sort_unstable();
-        let mut creases: V<'_, [[u8; 32]; 2]> = blaze_own::Vec::try_with_capacity_in(view.creases().len(), scratch)?;
+        tris.as_mut_slice().sort_unstable();
+        let mut creases: V<'_, [[u8; 32]; 2]> = V::try_with_capacity_in(view.creases().len(), scratch)?;
         for edge in view.creases() {
-            let (a, b) = (vertex_hash[edge.lo().index()], vertex_hash[edge.hi().index()]);
+            let a = item(vertex_hash.as_slice(), edge.lo().index())?;
+            let b = item(vertex_hash.as_slice(), edge.hi().index())?;
             push(&mut creases, if a <= b { [a, b] } else { [b, a] })?;
         }
-        creases.sort_unstable();
+        creases.as_mut_slice().sort_unstable();
         let mut f = Feed::new(UNORDERED);
         f.u64(count(tris.len()));
-        for h in tris.iter() {
+        for h in tris.as_slice().iter() {
             f.bytes(h);
         }
         f.u64(count(creases.len()));
-        for pair in creases.iter() {
-            f.bytes(&pair[0]);
-            f.bytes(&pair[1]);
+        for hash in creases.as_slice().iter().flatten() {
+            f.bytes(hash);
         }
         Ok(MeshDigest(f.finish()))
     }

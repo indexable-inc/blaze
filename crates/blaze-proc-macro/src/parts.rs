@@ -7,26 +7,10 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-macro_rules! parts {
-    ($($(#[$doc:meta])* $part:ident),+ $(,)?) => {
-        /// One part of a call. The order is the order a call passes them in.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        #[repr(u8)]
-        pub enum Part { $($(#[$doc])* $part),+ }
-
-        impl Part {
-            /// Every part, in order.
-            pub const ALL: [Part; 16] = [$(Part::$part),+];
-
-            /// The part's name, as a profile prints it.
-            pub const fn name(self) -> &'static str {
-                match self { $(Part::$part => stringify!($part)),+ }
-            }
-        }
-    };
-}
-
-parts! {
+/// One part of a call. The order is the order a call passes them in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Part {
     /// The call's key hashed from its tokens (`record::base_key`).
     Key,
     /// The kept answer looked for: the lookup, its reads' check and the decode.
@@ -59,6 +43,73 @@ parts! {
     Produce,
     /// The answer kept.
     Keep,
+}
+
+impl Part {
+    /// Every part, in order.
+    pub const ALL: [Part; 16] = [
+        Self::Key,
+        Self::Find,
+        Self::Load,
+        Self::Serve,
+        Self::Setup,
+        Self::Instantiate,
+        Self::Initialize,
+        Self::Exports,
+        Self::Input,
+        Self::Guest,
+        Self::Bridge,
+        Self::Free,
+        Self::Outcome,
+        Self::Reads,
+        Self::Produce,
+        Self::Keep,
+    ];
+
+    fn counter(self, counters: &[AtomicU64; 16]) -> &AtomicU64 {
+        let [key, find, load, serve, setup, instantiate, initialize, exports,
+            input, guest, bridge, free, outcome, reads, produce, keep] = counters;
+        match self {
+            Self::Key => key,
+            Self::Find => find,
+            Self::Load => load,
+            Self::Serve => serve,
+            Self::Setup => setup,
+            Self::Instantiate => instantiate,
+            Self::Initialize => initialize,
+            Self::Exports => exports,
+            Self::Input => input,
+            Self::Guest => guest,
+            Self::Bridge => bridge,
+            Self::Free => free,
+            Self::Outcome => outcome,
+            Self::Reads => reads,
+            Self::Produce => produce,
+            Self::Keep => keep,
+        }
+    }
+
+    /// The part's name, as a profile prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Key => "Key",
+            Self::Find => "Find",
+            Self::Load => "Load",
+            Self::Serve => "Serve",
+            Self::Setup => "Setup",
+            Self::Instantiate => "Instantiate",
+            Self::Initialize => "Initialize",
+            Self::Exports => "Exports",
+            Self::Input => "Input",
+            Self::Guest => "Guest",
+            Self::Bridge => "Bridge",
+            Self::Free => "Free",
+            Self::Outcome => "Outcome",
+            Self::Reads => "Reads",
+            Self::Produce => "Produce",
+            Self::Keep => "Keep",
+        }
+    }
 }
 
 /// A monotonic clock: nanoseconds since any fixed instant of the process.
@@ -115,21 +166,25 @@ impl Parts {
     /// `nanos` more in `part`, entered once.
     #[inline]
     pub fn add(&self, part: Part, nanos: u64) {
-        self.entered[part as usize].fetch_add(1, Ordering::Relaxed);
+        part.counter(&self.entered).fetch_add(1, Ordering::Relaxed);
         if nanos != 0 {
-            self.nanos[part as usize].fetch_add(nanos, Ordering::Relaxed);
+            part.counter(&self.nanos).fetch_add(nanos, Ordering::Relaxed);
         }
     }
 
     /// `nanos` more in `part`, entered `entered` times: the bridge's requests of one call.
     pub fn add_many(&self, part: Part, nanos: u64, entered: u64) {
-        self.entered[part as usize].fetch_add(entered, Ordering::Relaxed);
-        self.nanos[part as usize].fetch_add(nanos, Ordering::Relaxed);
+        part.counter(&self.entered).fetch_add(entered, Ordering::Relaxed);
+        part.counter(&self.nanos).fetch_add(nanos, Ordering::Relaxed);
     }
 
     /// Every part's sum so far, in [`Part::ALL`]'s order.
     pub fn rows(&self) -> [Row; 16] {
-        Part::ALL.map(|part| Row { part, entered: self.entered[part as usize].load(Ordering::Relaxed), nanos: self.nanos[part as usize].load(Ordering::Relaxed) })
+        Part::ALL.map(|part| Row {
+            part,
+            entered: part.counter(&self.entered).load(Ordering::Relaxed),
+            nanos: part.counter(&self.nanos).load(Ordering::Relaxed),
+        })
     }
 }
 

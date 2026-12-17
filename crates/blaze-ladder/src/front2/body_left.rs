@@ -14,8 +14,6 @@
 //! body's attribute or derive (the lowering gives no range), is placed at the body's item; a
 //! body with no file (its text is a macro's expansion) is placed at the crate: never dropped.
 
-use core::cell::LazyCell;
-
 use blaze_expand::Reads;
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::call_reads::CallReads;
@@ -37,8 +35,15 @@ pub struct BodyPlace<'p> {
 
 /// The place of the body of `item` (crate `krate`) whose text is `len` bytes long. `None`:
 /// the item's text is a macro's expansion, or the names give it no file.
-pub fn body_place<'n, S: NamesSource<'n>>(names: S, krate: usize, item: LibKey, len: usize) -> Option<BodyPlace<'n>> {
-    let solved = names.solved()?;
+/// Records hold only the package-relative path. Use the include host's path
+/// in the reader's tree, keeping the original solve path even without an environment.
+pub fn body_place<'p, 'n: 'p, S: NamesSource<'n>>(
+    names: S, krate: usize, item: LibKey, len: usize, calling: impl FnOnce() -> Option<&'p str>,
+) -> Option<BodyPlace<'p>> {
+    if let Some(loc) = super::body_host::included_body(names, krate, item) {
+        let from = names.solved()?.crates().get(krate)?.files.get(blaze_own::blaze_int::idx(loc.file))?.path;
+        return Some(BodyPlace { from, start: loc.offset, len: u32::try_from(len).ok()? });
+    }
     let place = names.place_of(item)?;
     if place.krate != krate {
         return None;
@@ -48,7 +53,10 @@ pub fn body_place<'n, S: NamesSource<'n>>(names: S, krate: usize, item: LibKey, 
     if at != place.at {
         return None;
     }
-    let from = solved.krate(krate).files.get(file as usize)?.path;
+    let from = match names.solved() {
+        Some(solved) => solved.krate(krate).files.get(blaze_own::blaze_int::idx(file))?.path,
+        None => calling()?,
+    };
     Some(BodyPlace { from, start, len: u32::try_from(len).ok()? })
 }
 
@@ -60,7 +68,7 @@ pub fn file_body_left_reads(sources: &dyn BodySources, krate: usize, body: Optio
         let (from, at) = match body {
             Some(b) => match c.at {
                 Some(range) if range.start < b.len => (b.from, b.start + range.start),
-                _ => (b.from, b.start),
+                Some(_) | None => (b.from, b.start),
             },
             None => ("", 0),
         };
@@ -79,35 +87,30 @@ pub fn file_body_left_reads(sources: &dyn BodySources, krate: usize, body: Optio
 /// cx.rs `Recorder::include`: the body host answers `Included::Bytes` or `Missing`); a path the
 /// placing refuses was the expansion's `Outside` error, no read to tell. Returns how many.
 ///
-/// `calling` is asked at the first include read alone, as the body host asks its own file
-/// (body_host.rs `BodyHost::file`, a `LazyCell`): over records the file's row is read through
-/// the crate's items section WHOLE (body_host.rs `body_file`, tables view.rs `file_paths`),
-/// which any item added to the crate moves. Asked of every body, it entered every body of a
-/// crate on any item edit (blaze-cli engine_edit_rows_tests R6, run t82 2026-11-21: Bodies
-/// "read moved" CrateScope 8 + 6 after a private fn was added). So a body with no include
-/// reads here nothing its host did not; one with an include reads what its host already read.
+/// `calling` shares a lazy file lookup with [`body_place`]. Bodies without file reads
+/// must not acquire a dependency on the crate's file paths (engine_edit_rows_tests R6).
 /// `None`: the body has no file, and its host refused every include (`HostAsk::Include`):
 /// nothing to tell.
-pub fn file_body_left_includes<P: core::ops::Deref<Target = str>>(
-    sources: &dyn BodySources, krate: usize, body: Option<BodyPlace<'_>>, calling: impl FnOnce() -> Option<P>, calls: &[CallReads<'_>], reads: &Reads<'_>,
+pub fn file_body_left_includes<'p>(
+    sources: &dyn BodySources, krate: usize, body: Option<BodyPlace<'_>>, calling: impl Fn() -> Option<&'p str>,
+    included: &blaze_hash::cap::Map<u32, (&str, u32)>, calls: &[CallReads<'_>], reads: &Reads<'_>,
     alloc: Alloc<'_>,
 ) -> u32 {
     use blaze_expand::ReadKind;
     let Some(package) = sources.folder(krate) else { return 0 };
     let seen = sources.seen(krate);
-    let calling = LazyCell::new(calling);
     let list = reads.list();
     let mut filed = 0u32;
     for c in calls {
         let (from, at) = match body {
             Some(b) => match c.at {
                 Some(range) if range.start < b.len => (b.from, b.start + range.start),
-                _ => (b.from, b.start),
+                Some(_) | None => (b.from, b.start),
             },
             None => ("", 0),
         };
         let span = c.reads.start.min(list.len())..c.reads.end.min(list.len());
-        for read in &list[span] {
+        for read in list.get(span).unwrap_or_default() {
             match read.kind {
                 ReadKind::IncludeStr | ReadKind::IncludeBytes => {}
                 ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath | ReadKind::ProcMacro | ReadKind::CrateFeature => continue,
@@ -115,7 +118,16 @@ pub fn file_body_left_includes<P: core::ops::Deref<Target = str>>(
             if !matches!(read.answer, blaze_expand::ReadAnswer::Digest(_)) {
                 continue;
             }
-            let Some(calling) = calling.as_deref() else { return filed };
+            // An include in a token expansion is relative to that expansion's
+            // physical file, even when its caller is in another package.
+            let nested = c.at.and_then(|range| included.get(&range.start).copied());
+            let (from, at, calling) = match nested {
+                Some((path, byte)) => (path, byte, path),
+                None => {
+                    let Some(path) = calling() else { return filed };
+                    (from, at, path)
+                }
+            };
             let Some(place) = blaze_scope::include_place::include_place(package, seen, calling, reads.subject(read), alloc) else { continue };
             if place.outside_package {
                 sources.left_package(krate, blaze_scope::include_place::LeftPackage { from, at, call: c.path.as_str(), shape: c.shape, path: &place.path });

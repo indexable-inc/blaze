@@ -74,7 +74,52 @@ fn lane_total(input: Option<usize>, calls: &mut usize) -> usize {
     total
 }
 
+fn read_chunks(input: &[u8]) -> Result<(u16, u32), ()> {
+    let (head, tail) = input.split_first_chunk().ok_or(())?;
+    let head = u16::from_le_bytes(*head);
+    let last = tail.last_chunk().ok_or(())?;
+    Ok((head, u32::from_be_bytes(*last)))
+}
+
 fn main() {
+    let (low, high) = read_chunks(&[1u8, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(low, 0x0201u16);
+    assert_eq!(high, 0x03040506u32);
+    let mut bytes = [b'A', b':', b'B', b':'];
+    bytes.make_ascii_lowercase();
+    assert!(bytes[1..].is_ascii());
+    assert_eq!(*bytes.first_mut().unwrap(), b'a');
+    let (first, tail) = bytes.split_first_mut().unwrap();
+    *first = b'c';
+    assert_eq!(tail[1], b'b');
+    bytes.rotate_left(1);
+    let mut fields = bytes.splitn(2, |&b| b == b':');
+    assert_eq!(fields.next().unwrap().len(), 0usize);
+    assert_eq!(fields.next().unwrap(), b"b:c");
+    assert!(fields.next().is_none());
+    assert!(bytes.splitn(0, |&b| b == b':').next().is_none());
+    let mut runs = 0usize;
+    for field in bytes.splitn(1, |&b| b == b':') {
+        runs += field.len();
+    }
+    assert_eq!(runs, 4usize);
+    let empty: &[u8] = &[];
+    assert_eq!(empty.splitn(2, |_| false).count(), 1usize);
+    assert!(bytes.splitn(2, |&b| b == b':').any(|field| field.len() == 3));
+    let borrowed = [&bytes, &bytes];
+    for arr in borrowed.iter() {
+        assert_eq!(arr.chunks_exact(2).len(), 2usize);
+        assert_eq!(arr.windows(3).count(), 2usize);
+    }
+    let mut kept = Vec::new();
+    kept.push(1u8);
+    kept.push(2u8);
+    kept.retain_mut(|item| {
+        *item += 1;
+        *item > 2
+    });
+    assert_eq!(kept.len(), 1usize);
+    assert_eq!(kept.pop().unwrap(), 3u8);
     let mut calls = 0usize;
     assert_eq!(lane_total(Some(12), &mut calls), 24usize);
     assert_eq!(calls, 1usize);
@@ -104,6 +149,27 @@ fn main() {
         assert_eq!(scratch[0], 0usize);
         scratch[0] += 1;
     }
+    // Each slice element is a whole C array, including its last byte.
+    let mut rows = [[1u8; 65], [2u8; 65], [3u8; 65]];
+    let blocks: &mut [[u8; 65]] = &mut rows[..];
+    blocks.swap(0, 2);
+    blocks.swap(1, 1);
+    assert_eq!(blocks[0][64], 3u8);
+    assert_eq!(blocks[1][0], 2u8);
+    assert_eq!(blocks[2][64], 1u8);
+    blocks.reverse();
+    assert_eq!(blocks[0][64], 1u8);
+    blocks.rotate_left(1);
+    assert_eq!(blocks[2][64], 1u8);
+    blocks.fill([7u8; 65]);
+    assert_eq!(blocks[0][0], 7u8);
+    assert_eq!(blocks[2][64], 7u8);
+    let mut pairs = [[0u8; 8], [1u8; 8]];
+    pairs[..].swap(0, 1);
+    assert_eq!(pairs[0][7], 1u8);
+    pairs.fill([4u8; 8]);
+    assert_eq!(pairs[1][7], 4u8);
+
     let bytes: &[u8] = b"abyz";
     let [.., y, z] = bytes else { panic!("missing suffix") };
     assert_eq!(*y, b'y');
@@ -124,7 +190,28 @@ fn main() {
     assert_eq!(remainder.len(), 2usize);
     assert_eq!(remainder[0], b'a');
     let mut values: Vec<u8> = Vec::new();
+    let refused: Result<(), alloc::collections::TryReserveError> = values.try_reserve_exact(usize::MAX);
+    assert!(refused.is_err());
+    assert_eq!(values.capacity(), 0usize);
+    assert!(values.try_reserve_exact(1usize).is_ok());
+    assert!(values.capacity() >= 1usize);
     values.push(42u8);
+    values.push(43u8);
+    assert_eq!(values.pop().unwrap(), 43u8);
+    let additional = values.capacity();
+    assert!(values.try_reserve_exact(additional).is_ok());
+    let grown = values.capacity();
+    assert!(grown >= 1usize + additional);
+    assert!(values.try_reserve_exact(usize::MAX).is_err());
+    assert_eq!(values.capacity(), grown);
+    values.reserve_exact(grown);
+    assert!(values.capacity() > grown);
+    let before = values.capacity();
+    assert!(values.try_reserve(before).is_ok());
+    assert!(values.capacity() > before);
+    let next = values.capacity();
+    values.reserve(next);
+    assert!(values.capacity() > next);
     // A slice place binds a copied index, while a borrowed slice binds a reference.
     if let [only] = values[..] {
         assert_eq!(bytes[only as usize - 40], b'y');

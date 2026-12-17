@@ -9,7 +9,10 @@
 //! The crates are `#![no_core]` and declare `include_str!` as core does, so the names step
 //! expands the calls (statement calls in a body, where tempo's are).
 
-use super::*;
+use super::{
+    BUDGET, Checked, Checkout, Content, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, View, check, check_in,
+    engine_check_tests, fix, stdout, write, write_in,
+};
 
 /// A member at `crates/a` whose body reads `text` (statement calls), beside `other-dir/file.txt`
 /// at the workspace root and `crates/a/assets/own.json` in its package.

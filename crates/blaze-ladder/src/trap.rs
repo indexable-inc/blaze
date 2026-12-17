@@ -201,7 +201,7 @@ pub struct Walk {
 
 impl Walk {
     pub fn returns(&self) -> &[usize] {
-        &self.returns[..self.count]
+        self.returns.split_at(self.count.min(self.returns.len())).0
     }
 
     pub fn end(&self) -> WalkEnd {
@@ -227,7 +227,7 @@ pub fn walk(fp: usize, stack: Bounds, code: Bounds, read: &mut impl FnMut(usize)
         }
         let top = match fp.checked_add(16) {
             Some(top) if fp >= stack.lo && top <= stack.hi => top,
-            _ => {
+            Some(_) | None => {
                 out.end = WalkEnd::Outside { fp };
                 return out;
             }
@@ -246,11 +246,11 @@ pub fn walk(fp: usize, stack: Bounds, code: Bounds, read: &mut impl FnMut(usize)
             out.end = WalkEnd::Entered;
             return out;
         }
-        if out.count == MOST_CALLERS {
+        let Some(slot) = out.returns.get_mut(out.count) else {
             out.end = WalkEnd::Cap;
             return out;
-        }
-        out.returns[out.count] = back;
+        };
+        *slot = back;
         out.count += 1;
         above = top;
         fp = next;
@@ -276,7 +276,7 @@ pub struct Callers {
 
 impl Callers {
     pub fn frames(&self) -> &[Located] {
-        &self.frames[..self.count]
+        self.frames.split_at(self.count.min(self.frames.len())).0
     }
 
     pub fn end(&self) -> WalkEnd {
@@ -287,7 +287,9 @@ impl Callers {
     pub fn new(located: &[Located], end: WalkEnd) -> Callers {
         let mut frames = [Located::NoBody { area_offset: 0 }; MOST_CALLERS];
         let count = located.len().min(MOST_CALLERS);
-        frames[..count].copy_from_slice(&located[..count]);
+        for (frame, &location) in frames.iter_mut().zip(located) {
+            *frame = location;
+        }
         Callers { frames, count, end }
     }
 }
@@ -331,7 +333,7 @@ impl core::fmt::Display for TrapError {
     }
 }
 
-impl core::error::Error for TrapError {}
+impl std::error::Error for TrapError {}
 
 /// One run's watch: what the handler needs to take a trap on the run's thread, and where it
 /// leaves what it caught. Lives on the stack of `Placed::call` for the run.
@@ -351,13 +353,24 @@ pub struct Watch {
 /// it is disarmed or dropped.
 pub struct Armed<'w> {
     watch: &'w Watch,
-    index: usize,
+    slot: &'static WatchSlot,
 }
 
-static THREADS: [AtomicUsize; MOST_RUNS] = [const { AtomicUsize::new(0) }; MOST_RUNS];
-static WATCHES: [AtomicPtr<Watch>; MOST_RUNS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MOST_RUNS];
-static CODE_LO: [AtomicUsize; MOST_RUNS] = [const { AtomicUsize::new(0) }; MOST_RUNS];
-static CODE_HI: [AtomicUsize; MOST_RUNS] = [const { AtomicUsize::new(0) }; MOST_RUNS];
+struct WatchSlot {
+    thread: AtomicUsize,
+    watch: AtomicPtr<Watch>,
+    lo: AtomicUsize,
+    hi: AtomicUsize,
+}
+
+static WATCHES: [WatchSlot; MOST_RUNS] = [const {
+    WatchSlot {
+        thread: AtomicUsize::new(0),
+        watch: AtomicPtr::new(core::ptr::null_mut()),
+        lo: AtomicUsize::new(0),
+        hi: AtomicUsize::new(0),
+    }
+}; MOST_RUNS];
 
 impl Watch {
     /// A watch for a run on THIS thread of the code at `code`, leaving through `jump` (stub.rs
@@ -371,14 +384,22 @@ impl Watch {
             #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
             stack,
             #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
-            jump: jump as usize,
+            jump: jump.expose_provenance(),
             caught: UnsafeCell::new(None),
         })
     }
 
     /// Installs the handler (once per process) and puts this watch in the table for this
     /// thread.
-    pub fn arm(&self) -> Result<Armed<'_>, TrapError> {
+    ///
+    /// # Safety
+    /// Arm on the thread that constructed this watch. The code range must
+    /// be readable executable memory and may trap on this thread only under
+    /// the active `enter` that initialized this watch's jump buffer. Keep
+    /// the mapping and buffer live, and drop or disarm the guard before
+    /// moving or dropping the watch. Forgetting the guard would leave a
+    /// dangling pointer in the signal handler's table.
+    pub unsafe fn arm(&self) -> Result<Armed<'_>, TrapError> {
         if !cfg!(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))) {
             return Err(TrapError::NotThisSystem);
         }
@@ -386,13 +407,13 @@ impl Watch {
         // SAFETY: `pthread_self` has no precondition.
         let me = thread_token();
         let mine = (self as *const Watch).cast_mut();
-        for index in 0..MOST_RUNS {
-            if WATCHES[index].compare_exchange(core::ptr::null_mut(), mine, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                CODE_LO[index].store(self.code.lo, Ordering::Release);
-                CODE_HI[index].store(self.code.hi, Ordering::Release);
+        for slot in &WATCHES {
+            if slot.watch.compare_exchange(core::ptr::null_mut(), mine, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                slot.lo.store(self.code.lo, Ordering::Release);
+                slot.hi.store(self.code.hi, Ordering::Release);
                 // Last: the handler finds the watch by its thread.
-                THREADS[index].store(me, Ordering::Release);
-                return Ok(Armed { watch: self, index });
+                slot.thread.store(me, Ordering::Release);
+                return Ok(Armed { watch: self, slot });
             }
         }
         Err(TrapError::TooManyRuns { most: MOST_RUNS })
@@ -402,7 +423,7 @@ impl Watch {
     /// handler on the run's own thread.
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
     fn catch(&self, regs: &Regs) -> Option<Caught> {
-        if !self.code.holds(regs.pc) || regs.pc % 4 != 0 {
+        if regs.pc < self.code.lo || self.code.hi.checked_sub(regs.pc)? < 4 || regs.pc % 4 != 0 {
             return None;
         }
         // SAFETY: `pc` is 4-aligned inside the placed code, which the launcher maps readable
@@ -432,11 +453,11 @@ impl Armed<'_> {
 
 impl Drop for Armed<'_> {
     fn drop(&mut self) {
-        THREADS[self.index].store(0, Ordering::Release);
-        CODE_HI[self.index].store(0, Ordering::Release);
-        CODE_LO[self.index].store(0, Ordering::Release);
+        self.slot.thread.store(0, Ordering::Release);
+        self.slot.hi.store(0, Ordering::Release);
+        self.slot.lo.store(0, Ordering::Release);
         // Last: the entry is free for another run.
-        WATCHES[self.index].store(core::ptr::null_mut(), Ordering::Release);
+        self.slot.watch.store(core::ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -446,7 +467,7 @@ pub fn locate(driver: &blaze_launch_rt::Driver, caught: &Caught) -> Result<(Trap
     let base = driver.base();
     let at = |address: usize, kind: FrameKind| -> Located {
         let Some(offset) = address.checked_sub(base) else { return Located::NoBody { area_offset: 0 } };
-        let offset = offset as u64;
+        let offset = blaze_own::Int::widen_to::<u64>(offset);
         match driver.placed(Frame { at: offset, kind }) {
             Some(body) => Located::Body { slot: body.slot.0, offset: offset - body.range.at },
             None => Located::NoBody { area_offset: offset },
@@ -462,7 +483,7 @@ pub fn locate(driver: &blaze_launch_rt::Driver, caught: &Caught) -> Result<(Trap
         *frame = match at(back, FrameKind::Return) {
             // The call is the instruction before the return address.
             Located::Body { slot, offset } => Located::Body { slot, offset: offset.saturating_sub(4) },
-            no => no,
+            no @ Located::NoBody { .. } => no,
         };
     }
     let callers = Callers { frames, count: returns.len(), end: caught.walk.end() };
@@ -561,7 +582,7 @@ impl core::fmt::Debug for Trap {
 /// `slot`'s path, or the slot by number when `paths` has none for it (a placement with more
 /// slots than the build named: said as such, never guessed).
 fn name_slot(out: &mut String, paths: &[Box<str>], slot: u32) using alloc: Alloc<'_> {
-    match paths.get(slot as usize) {
+    match paths.get(blaze_own::blaze_int::idx(slot)) {
         Some(path) => out.push_str(path),
         None => {
             format_into(out, format_args!("slot {slot}, which the build gave no path"));
@@ -596,14 +617,13 @@ struct Regs {
     sp: usize,
 }
 
-/// The action SIGTRAP had before this module's: written once, before the handler is installed,
-/// and read only by the handler after.
+/// The previous SIGTRAP action, saved before installing the handler.
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 struct Previous(UnsafeCell<core::mem::MaybeUninit<blaze_sys::posix::signal::sigaction>>);
 
-// SAFETY: written by the one thread that wins `INSTALLED` before the handler that reads it can
-// run (the handler is installed after the write); never written again.
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+// SAFETY: `INSTALLED` serializes writers. Only failed installs can retry,
+// so once the handler can read the saved action it is never overwritten.
 unsafe impl Sync for Previous {}
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
@@ -637,10 +657,9 @@ fn install() -> Result<(), TrapError> {
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 fn install_now() -> Result<(), TrapError> {
-    // SAFETY: `sigaction` with a null new action only reads the current one into `previous`,
-    // a valid out-parameter; all-zero `sigaction` and `sigset_t` are valid C values, every
-    // field used is set below; `PREVIOUS` is written here only, by the thread that won
-    // `INSTALLED`, before the handler that reads it is installed.
+    // SAFETY: this thread owns the installation slot and saves PREVIOUS before
+    // the handler can read it. on_trap has the three-argument SA_SIGINFO ABI
+    // and remains callable for the life of the process.
     unsafe {
         let previous = match blaze_sys::posix::signal::get_action(blaze_sys::posix::signal::SIGTRAP) {
             Ok(previous) => previous,
@@ -648,7 +667,7 @@ fn install_now() -> Result<(), TrapError> {
         };
         (*PREVIOUS.0.get()).write(previous);
         let mut action = blaze_sys::posix::signal::sigaction::DEFAULT;
-        action.sa_sigaction = on_trap as usize;
+        action.sa_sigaction = (on_trap as *const ()).expose_provenance();
         action.sa_flags = blaze_sys::posix::signal::SA_SIGINFO | blaze_sys::posix::signal::SA_ONSTACK;
         action.sa_mask = blaze_sys::posix::signal::SIGSET_EMPTY;
         if let Err(error) = blaze_sys::posix::signal::set_action(blaze_sys::posix::signal::SIGTRAP, &action) {
@@ -666,11 +685,12 @@ fn install_now() -> Result<(), TrapError> {
 fn thread_token() -> usize {
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::thread::pthread_self() as usize
+        blaze_sys::posix::thread::pthread_self().addr()
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::posix::thread::thread_id() as usize
+        // Linux gettid always returns a positive pid_t (i32), which fits a native word.
+        blaze_own::blaze_int::idx(blaze_sys::linux::sample::gettid().unsigned_abs())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -689,14 +709,25 @@ unsafe fn regs(context: *mut c_void) -> Regs {
     // SAFETY: the caller's contract; on macOS `uc_mcontext` points at the thread state the
     // kernel saved for this signal (`__darwin_mcontext64`), valid as long as the context.
     let ss = unsafe { &(*(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext).__ss };
-    Regs { pc: ss.__pc as usize, fp: ss.__fp as usize, sp: ss.__sp as usize }
+    Regs {
+        pc: blaze_own::Int::truncate_to::<usize>(ss.__pc),
+        fp: blaze_own::Int::truncate_to::<usize>(ss.__fp),
+        sp: blaze_own::Int::truncate_to::<usize>(ss.__sp),
+    }
 }
 
+/// # Safety
+/// `context` must be the live ucontext passed to the current SA_SIGINFO handler.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 unsafe fn regs(context: *mut c_void) -> Regs {
     // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
     let mc = unsafe { &(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext };
-    Regs { pc: mc.pc as usize, fp: mc.regs[29] as usize, sp: mc.sp as usize }
+    let [.., fp, _] = &mc.regs;
+    Regs {
+        pc: blaze_own::Int::truncate_to::<usize>(mc.pc),
+        fp: blaze_own::Int::truncate_to::<usize>(*fp),
+        sp: blaze_own::Int::truncate_to::<usize>(mc.sp),
+    }
 }
 
 /// Makes the interrupted thread resume at `pc` with `x0` and `x1` set, when the handler returns.
@@ -708,18 +739,23 @@ unsafe fn regs(context: *mut c_void) -> Regs {
 unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; sigreturn loads the thread state from this context.
     let ss = unsafe { &mut (*(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext).__ss };
-    ss.__x[0] = x0 as u64;
-    ss.__x[1] = x1 as u64;
-    ss.__pc = pc as u64;
+    let [arg0, arg1, ..] = &mut ss.__x;
+    *arg0 = blaze_own::Int::widen_to::<u64>(x0);
+    *arg1 = blaze_own::Int::widen_to::<u64>(x1);
+    ss.__pc = blaze_own::Int::widen_to::<u64>(pc);
 }
 
+/// # Safety
+/// The handler must have exclusive access to the context described by [`regs`].
+/// `pc` must accept `x0` and `x1` with all other registers unchanged.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; rt_sigreturn loads the registers from this context.
     let mc = unsafe { &mut (*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext };
-    mc.regs[0] = x0 as u64;
-    mc.regs[1] = x1 as u64;
-    mc.pc = pc as u64;
+    let [arg0, arg1, ..] = &mut mc.regs;
+    *arg0 = blaze_own::Int::widen_to::<u64>(x0);
+    *arg1 = blaze_own::Int::widen_to::<u64>(x1);
+    mc.pc = blaze_own::Int::widen_to::<u64>(pc);
 }
 
 /// The SIGTRAP handler (the module doc says what it may do and why).
@@ -729,11 +765,11 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
     let regs = unsafe { regs(context) };
     // SAFETY: `pthread_self` reads the thread register (module doc).
     let me = thread_token();
-    for index in 0..MOST_RUNS {
-        if THREADS[index].load(Ordering::Acquire) != me {
+    for slot in &WATCHES {
+        if slot.thread.load(Ordering::Acquire) != me {
             continue;
         }
-        let watch = WATCHES[index].load(Ordering::Acquire);
+        let watch = slot.watch.load(Ordering::Acquire);
         if watch.is_null() {
             break;
         }
@@ -749,23 +785,23 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
             unsafe {
                 watch.caught.get().write_volatile(Some(caught));
                 core::sync::atomic::compiler_fence(Ordering::SeqCst);
-                resume_at(context, crate::stub::leave as usize, watch.jump, 0);
+                resume_at(context, (crate::stub::leave as *const ()).expose_provenance(), watch.jump, 0);
             }
             return;
         }
         break;
     }
     // Another thread of some run's program: it cannot be returned to its runner.
-    for index in 0..MOST_RUNS {
-        let (lo, hi) = (CODE_LO[index].load(Ordering::Acquire), CODE_HI[index].load(Ordering::Acquire));
-        if lo == 0 || !(Bounds { lo, hi }).holds(regs.pc) || regs.pc % 4 != 0 {
+    for slot in &WATCHES {
+        let (lo, hi) = (slot.lo.load(Ordering::Acquire), slot.hi.load(Ordering::Acquire));
+        if lo == 0 || regs.pc < lo || hi.saturating_sub(regs.pc) < 4 || regs.pc % 4 != 0 {
             continue;
         }
         // SAFETY: the thread was executing this word, inside a run's placed code (readable,
         // as `Watch::catch` says).
         let word = unsafe { (regs.pc as *const u32).read_volatile() };
         if let Some(brk) = brk_code(word) {
-            say_other_thread(TrapCode::of(brk), (regs.pc - lo) as u64);
+            say_other_thread(TrapCode::of(brk), blaze_own::Int::widen_to::<u64>(regs.pc - lo));
             // SAFETY: the process's end, as stub.rs `stopped` ends it from another thread:
             // other threads may hold any lock, so nothing is flushed or unwound.
             blaze_sys::posix::signal::exit_now(c_int::from(PROGRAM_TRAPPED))
@@ -810,21 +846,23 @@ fn say_other_thread(code: TrapCode, area_offset: u64) {
 /// `value` in lowercase hexadecimal, no prefix, in `out`'s tail.
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 fn hex(value: u64, out: &mut [u8; 16]) -> &[u8] {
-    let mut at = out.len();
     let mut rest = value;
-    loop {
-        at -= 1;
-        out[at] = b"0123456789abcdef"[(rest & 0xf) as usize];
+    let mut start = 0;
+    for (at, byte) in out.iter_mut().enumerate().rev() {
+        let digit = blaze_own::Int::truncate_to::<u8>(rest & 0xf);
+        *byte = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
         rest >>= 4;
         if rest == 0 {
-            return &out[at..];
+            start = at;
+            break;
         }
     }
+    out.split_at(start).1
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Bounds, Callers, Located, Trap, TrapCode, WalkEnd, brk_code, walk};
 
     /// A thread's stack in miniature: 16 words, 16-byte aligned.
     #[repr(C, align(16))]
@@ -841,7 +879,7 @@ mod tests {
     #[test]
     fn a_frame_pointer_outside_the_stack_is_refused_not_read() {
         let mut stack = Stack([0; 16]);
-        let lo = stack.0.as_ptr() as usize;
+        let lo = stack.0.as_ptr().addr();
         let hi = lo + 16 * 8;
         let code = Bounds { lo: 0x1000, hi: 0x2000 };
         // Records at words 0, 4 and 8 (bytes 0, 32, 64): (previous fp, return address).

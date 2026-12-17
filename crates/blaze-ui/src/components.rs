@@ -11,7 +11,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, Relation, World};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString, cap::Vec};
 
 use crate::error::UiError;
 use crate::shaders::{GlyphInst, RectInst};
@@ -229,9 +229,25 @@ pub struct ShapedGlyph {
 /// Pre-shaped vector text run stored directly as an ECS component (measured by `LayoutEngine` and
 /// rendered by the Rust GPU Slug fragment shader).
 pub struct ShapedText<A: Allocator + Copy> {
-    pub glyphs: OwnVec<ShapedGlyph, A>,
+    pub(crate) alloc: A,
+    pub(crate) glyphs: Vec<ShapedGlyph>,
     pub size: f32,
     pub adv_em: f32,
+}
+
+impl<A: Allocator + Copy> Drop for ShapedText<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.glyphs.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy> ShapedText<A> {
+    pub fn glyphs(&self) -> &[ShapedGlyph] {
+        self.glyphs.as_slice()
+    }
 }
 
 /// Boolean toggle / checkbox state component.
@@ -258,7 +274,7 @@ impl SliderState {
     #[inline]
     pub fn normalized(self) -> f32 {
         let span = self.max - self.min;
-        if span <= 1e-6 {
+        if !span.is_finite() || span <= 1e-6 || !self.value.is_finite() {
             0.0
         } else {
             ((self.value - self.min) / span).clamp(0.0, 1.0)
@@ -267,16 +283,40 @@ impl SliderState {
 
     #[inline]
     pub fn set_normalized(&mut self, t: f32) -> bool {
+        let span = self.max - self.min;
+        if !span.is_finite() || span < 0.0 || !t.is_finite() || !self.step.is_finite() {
+            return false;
+        }
         let clamped = t.clamp(0.0, 1.0);
-        let mut v = self.min + (self.max - self.min) * clamped;
+        // Subtracting unlike magnitudes can round away the upper endpoint.
+        let mut v = if clamped == 1.0 {
+            self.max
+        } else {
+            (self.min + span * clamped).clamp(self.min, self.max)
+        };
         if self.step > 0.0 {
             let steps = gpu::math::round((v - self.min) / self.step);
+            if !steps.is_finite() {
+                return false;
+            }
             v = (self.min + steps * self.step).clamp(self.min, self.max);
         }
-        let changed = (v - self.value).abs() > 1e-5;
+        if !v.is_finite() {
+            return false;
+        }
+        let changed = !self.value.is_finite() || (v - self.value).abs() > 1e-5;
         self.value = v;
         changed
     }
+}
+
+#[test]
+fn slider_endpoint_survives_an_extreme_span() {
+    let mut slider = SliderState::new(0.0, -f32::MAX, 1.0, 0.0, 0);
+    assert!(slider.set_normalized(1.0));
+    assert_eq!(slider.value, 1.0);
+    assert!(!slider.set_normalized(f32::NAN));
+    assert_eq!(slider.value, 1.0);
 }
 
 /// Single-line editable text input component.
@@ -302,21 +342,55 @@ pub struct TreeRowState {
 /// sparklines) to stream directly into the same WebGPU SDF/glyph draw calls with the owning
 /// entity's rounded GPU clip rect automatically applied!
 pub struct CanvasBatch<A: Allocator + Copy> {
+    alloc: A,
     /// Local-space (relative to entity's `content_rect` top-left) or screen-space SDF primitives.
-    pub rects: OwnVec<RectInst, A>,
+    rects: Vec<RectInst>,
     /// Local-space or screen-space glyphs.
-    pub glyphs: OwnVec<GlyphInst, A>,
+    glyphs: Vec<GlyphInst>,
     /// When `true`, coordinates in `rects` / `glyphs` are translated by `content_rect.xy`.
     pub local_space: bool,
+}
+
+impl<A: Allocator + Copy> Drop for CanvasBatch<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.rects.clear_and_free();
+            self.glyphs.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy> CanvasBatch<A> {
+    pub fn rects(&self) -> &[RectInst] {
+        self.rects.as_slice()
+    }
+
+    pub fn glyphs(&self) -> &[GlyphInst] {
+        self.glyphs.as_slice()
+    }
 }
 
 impl<A: Allocator + Copy> CanvasBatch<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
-            rects: OwnVec::new_in(alloc),
-            glyphs: OwnVec::new_in(alloc),
+            alloc,
+            rects: Vec::new(),
+            glyphs: Vec::new(),
             local_space: true,
         }
+    }
+
+    pub fn replace(&mut self, rects: &[RectInst], glyphs: &[GlyphInst]) -> Result<(), UiError> {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.rects.try_reserve(rects.len().saturating_sub(self.rects.len()))?;
+            self.glyphs.try_reserve(glyphs.len().saturating_sub(self.glyphs.len()))?;
+            self.clear();
+            self.rects.try_extend_from_slice(rects)?;
+            self.glyphs.try_extend_from_slice(glyphs)?;
+        }
+        Ok(())
     }
 
     pub fn clear(&mut self) {
@@ -326,9 +400,10 @@ impl<A: Allocator + Copy> CanvasBatch<A> {
 }
 
 /// Register all canonical `blaze-ui` components, relations, and tags in `world`.
-pub fn register_ui_schema<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
-) -> Result<(), UiError> {
+pub fn register_ui_schema<'a, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
+) -> Result<(), UiError>
+using alloc: Alloc<'a> {
     let _ = world.register_copy::<LayoutStyle>()?;
     let _ = world.register_copy::<PaintStyle>()?;
     let _ = world.register_copy::<ChildOrder>()?;

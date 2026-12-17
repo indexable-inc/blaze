@@ -68,11 +68,12 @@
 //!
 //! Every walk is a work list with a bound; nothing recurses.
 
+use crate::guarded::OwnedVec;
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::machine::sig;
 use blaze_zir::body::{TextAt, ZirBodyView, form as lf, head};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_surface::Range;
 use blaze_typeck as tc;
@@ -89,7 +90,7 @@ use crate::guarded::Covariant;
 
 /// The allocator the records are kept in: the store's.
 type Mem = Alloc<'static>;
-type List<T> = Vec<T, Mem>;
+type List<T> = OwnedVec<'static, T>;
 
 /// What stands at one origin position.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -398,7 +399,7 @@ fn is_self_path(v: &ZirBodyView<'_>, p: tc::PathIdx) -> Result<bool, LifeRefusal
     let segs = v.segments(v.path(p)?)?;
     match segs {
         [one] => Ok(lf::Segment::decode(*one)?.kind == lf::SegKind::SelfTy),
-        _ => Ok(false),
+        [] | [_, _, ..] => Ok(false),
     }
 }
 
@@ -539,7 +540,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 }
                 PNode::Opaque(_, _) | PNode::Alias { .. } | PNode::Dynamic(_) => n += 1,
                 PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => return Err(LifeRefusal::TypeNode),
-                _ => {}
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
+                | PNode::OutRef(_) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Param(_) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(_) | PNode::Foreign(_) => {}
             }
         }
         Ok(n)
@@ -640,7 +644,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
             for &row in v.rows(bounds)? {
                 if let lf::Bound::Lifetime(b) = lf::Bound::decode(row)? {
                     let b = self.written(v, b)?.ok_or(LifeRefusal::UnknownLifetime { at })?;
-                    out.push((a, b));
+                    out.push_in((a, b));
                 }
             }
         }
@@ -690,13 +694,14 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     lf::GenericArg::Lifetime(nm) if is_last && bound.contains(&v.name(nm)?) => {
                         last_bound_lts = last_bound_lts.saturating_add(1);
                     }
-                    _ => return Ok(false),
+                    lf::GenericArg::Lifetime(_) | lf::GenericArg::AssocType { .. }
+                    | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => return Ok(false),
                 }
             }
-            if s.parenthesized
-                && let Some(ret) = s.ty
-            {
-                with alloc = self.alloc { todo.push(ret); }
+            if s.parenthesized {
+                if let Some(ret) = s.ty {
+                    with alloc = self.alloc { todo.push(ret); }
+                }
             }
         }
         let Some(first) = texts.first().copied() else { return Ok(false) };
@@ -724,7 +729,8 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 self.quiet_omitted_defaults(found.key, written_pos_args, alias_depth)
             }
             Kind::TraitAlias => self.quiet_trait_alias(found.key, last_bound_lts, written_pos_args, alias_depth),
-            _ => Ok(false),
+            Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::TypeAlias | Kind::Variant { .. }
+            | Kind::Macro | Kind::WideInt { .. } | Kind::Other(_) => Ok(false),
         }
     }
 
@@ -762,10 +768,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push(def_ty); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push(def_ty); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -825,10 +831,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push(def_ty); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push(def_ty); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -900,7 +906,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     }
                 }
                 lf::Bound::Lifetime(_) if lifetime_ok => {}
-                _ => return Ok(false),
+                lf::Bound::Lifetime(_) | lf::Bound::Use(_) => return Ok(false),
             }
         }
         Ok(true)
@@ -990,7 +996,8 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 }
                 // A reference with an unbound/elided lifetime, a fn pointer, or a macro call: a
                 // lifetime is or may be written.
-                _ => return Ok(false),
+                lf::TypeRef::Ref { .. } | lf::TypeRef::OutRef { .. } | lf::TypeRef::FnPtr { .. } | lf::TypeRef::For { .. }
+                | lf::TypeRef::Macro(_) | lf::TypeRef::Record(_) | lf::TypeRef::Error => return Ok(false),
             }
         }
         Ok(true)
@@ -1018,12 +1025,12 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// `Self`'s `n` positions from `base`: the impl's self type's regions.
     fn copy_self(&self, base: u32, n: u32, at: Range, regions: &mut List<Region>) -> Result<(), LifeRefusal> {
         let own = self.self_regions.as_ref().ok_or(LifeRefusal::SelfRegions { at })?;
-        if own.len() as u32 != n {
+        if own.len() != usize::try_from(n).map_err(|_| LifeRefusal::Bound)? {
             return Err(LifeRefusal::SelfRegions { at });
         }
-        for (k, &r) in own.iter().enumerate() {
-            regions[base as usize + k] = r;
-        }
+        let start = usize::try_from(base).map_err(|_| LifeRefusal::Bound)?;
+        let end = start.checked_add(own.len()).ok_or(LifeRefusal::Bound)?;
+        regions.get_mut(start..end).ok_or(LifeRefusal::SelfRegions { at })?.copy_from_slice(own.as_slice());
         Ok(())
     }
 
@@ -1044,9 +1051,11 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
         }
         let found = self.resolve_path(v, p, abs, &texts, at)?;
         match found.kind {
-            Kind::Struct | Kind::Enum | Kind::Union if found.consumed as usize == texts.len() && checker_of(found.key) == k => {}
+            Kind::Struct | Kind::Enum | Kind::Union if usize::try_from(found.consumed).map_err(|_| LifeRefusal::Bound)? == texts.len() && checker_of(found.key) == k => {}
             Kind::TypeAlias => return Err(LifeRefusal::Alias { at }),
-            _ => return Err(unaligned),
+            Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Struct | Kind::Enum | Kind::Union
+            | Kind::Trait | Kind::TraitAlias | Kind::Variant { .. } | Kind::Macro | Kind::Builtin(_)
+            | Kind::WideInt { .. } | Kind::Other(_) => return Err(unaligned),
         }
         let Some((last, before)) = segs.split_last() else { return Err(unaligned) };
         if before.iter().any(|s| s.has_args) {
@@ -1068,16 +1077,16 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     lf::GenericArg::Const(_) => with alloc = self.alloc {
                         args.push(None);
                     },
-                    _ => return Err(unaligned),
+                    lf::GenericArg::AssocType { .. } | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => return Err(unaligned),
                 }
             }
         }
-        if !lifetimes.is_empty() && lifetimes.len() as u32 != declared {
+        if !lifetimes.is_empty() && lifetimes.len() != usize::try_from(declared).map_err(|_| LifeRefusal::Bound)? {
             return Err(LifeRefusal::LifetimeArgs { at });
         }
         let mut per = Covariant::new(CapVec::<Region>::new(), self.alloc);
         for i in 0..declared {
-            let r = match lifetimes.as_slice().get(i as usize).copied().flatten() {
+            let r = match lifetimes.as_slice().get(usize::try_from(i).map_err(|_| LifeRefusal::Bound)?).copied().flatten() {
                 Some(r) => r,
                 None => self.elided(mode, at)?,
             };
@@ -1090,7 +1099,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
         match GRAIN {
             Grain::PerParam => {
                 for &r in per.iter() {
-                    regions[off as usize] = r;
+                    *regions.get_mut(usize::try_from(off).map_err(|_| LifeRefusal::Bound)?).ok_or(unaligned)? = r;
                     off += 1;
                 }
             }
@@ -1099,7 +1108,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     if per.iter().any(|r| *r != one) {
                         return Err(LifeRefusal::TwoLifetimesOneOrigin { at });
                     }
-                    regions[off as usize] = one;
+                    *regions.get_mut(usize::try_from(off).map_err(|_| LifeRefusal::Bound)?).ok_or(unaligned)? = one;
                     off += 1;
                 }
             }
@@ -1170,18 +1179,20 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 return Ok(AdtParamBound::Ambiguous);
             }
             for &row in av.rows(av.list(head::WHERE))? {
-                if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
-                    && let lf::TypeRef::Path(sp) = av.ty(ty)?
-                {
-                    let segs = av.segments(av.path(sp)?)?;
-                    if let [one] = segs {
-                        let seg = lf::Segment::decode(*one)?;
-                        if seg.kind == lf::SegKind::Ident
-                            && !seg.has_args
-                            && let Some(nm) = seg.name
-                            && av.name(nm)? == param_hash
-                        {
-                            with alloc = alloc { bound_lists.push(bounds); }
+                if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)? {
+                    if let lf::TypeRef::Path(sp) = av.ty(ty)? {
+                        let segs = av.segments(av.path(sp)?)?;
+                        if let [one] = segs {
+                            let seg = lf::Segment::decode(*one)?;
+                            if seg.kind == lf::SegKind::Ident
+                                && !seg.has_args
+                            {
+                                if let Some(nm) = seg.name {
+                                    if av.name(nm)? == param_hash {
+                                        with alloc = alloc { bound_lists.push(bounds); }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1217,9 +1228,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 Ok(AdtParamBound::Ambiguous)
             } else if found_bounds.is_empty() {
                 Ok(AdtParamBound::None)
-            } else if found_bounds.len() == 1
-                && let Some(&one) = found_bounds.first()
-            {
+            } else if let &[one] = found_bounds.as_slice() {
                 Ok(AdtParamBound::Unique(one))
             } else {
                 Ok(AdtParamBound::Ambiguous)
@@ -1255,16 +1264,16 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
             };
             let at = site(v, t)?;
             let written = v.ty(t)?;
-            if let lf::TypeRef::Path(path) = written
-                && is_self_path(v, path)?
-            {
-                self.copy_self(p.base, n, at, regions)?;
-                continue;
+            if let lf::TypeRef::Path(path) = written {
+                if is_self_path(v, path)? {
+                    self.copy_self(p.base, n, at, regions)?;
+                    continue;
+                }
             }
             let node = self.node(p.ty)?;
             if matches!(node, PNode::Opaque(_, _) | PNode::Alias { .. }) {
                 self.hidden += 1;
-                regions[p.base as usize] = Region::Hidden(self.hidden - 1);
+                *regions.get_mut(usize::try_from(p.base).map_err(|_| LifeRefusal::Bound)?).ok_or(LifeRefusal::Unaligned { at })? = Region::Hidden(self.hidden - 1);
                 self.left_unread(v, p.syn, mode)?;
                 continue;
             }
@@ -1306,9 +1315,9 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         return Err(unaligned);
                     }
                     let mut off = p.base;
-                    for (j, &e) in elems.iter().enumerate() {
+                    for (&id, &e) in ids.iter().zip(elems.iter()) {
                         with alloc = self.alloc {
-                            work.push(Pair { syn: Syn::Ty(lf::TypeId(ids[j])), ty: e, base: off, ctx: Ctx::Other });
+                            work.push(Pair { syn: Syn::Ty(lf::TypeId(id)), ty: e, base: off, ctx: Ctx::Other });
                         }
                         off += self.count(e)?;
                     }
@@ -1329,7 +1338,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         None => match p.ctx {
                             Ctx::Ref(r) | Ctx::Adt(AdtParamBound::Unique(r)) => r,
                             Ctx::Adt(AdtParamBound::None) if plain => Region::Static,
-                            _ => return Err(LifeRefusal::ObjectDefault { at }),
+                            Ctx::Adt(AdtParamBound::None | AdtParamBound::Ambiguous) | Ctx::Other => return Err(LifeRefusal::ObjectDefault { at }),
                         },
                     };
                     if mode == Elide::Input && !plain {
@@ -1369,7 +1378,9 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     match found.kind {
                         Kind::Trait | Kind::TraitAlias if usize::try_from(found.consumed).ok() == Some(texts.len()) => {}
                         Kind::TypeAlias => return Err(LifeRefusal::Alias { at }),
-                        _ => return Err(unaligned),
+                        Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Struct | Kind::Enum | Kind::Union
+                        | Kind::Trait | Kind::TraitAlias | Kind::Variant { .. } | Kind::Macro | Kind::Builtin(_)
+                        | Kind::WideInt { .. } | Kind::Other(_) => return Err(unaligned),
                     }
                     let mut todo = Covariant::new(CapVec::<lf::TypeId>::new(), self.alloc);
                     let plain = self.quiet_path_bound(v, path, &bound, &mut todo, 0)? && self.quiet_all_bound(v, &bound, todo, 0)?;
@@ -1389,7 +1400,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     let slot = regions.get_mut(idx).ok_or(unaligned)?;
                     *slot = r;
                 }
-                _ => return Err(unaligned),
+                (lf::TypeRef::Path(_) | lf::TypeRef::Ref { .. } | lf::TypeRef::OutRef { .. } | lf::TypeRef::Ptr { .. }
+                | lf::TypeRef::Tuple(_) | lf::TypeRef::Array { .. } | lf::TypeRef::Slice(_) | lf::TypeRef::FnPtr { .. }
+                | lf::TypeRef::Dyn(_) | lf::TypeRef::Impl(_) | lf::TypeRef::Never | lf::TypeRef::Infer | lf::TypeRef::Macro(_)
+                | lf::TypeRef::For { .. } | lf::TypeRef::Pat { .. } | lf::TypeRef::Record(_) | lf::TypeRef::Union(_) | lf::TypeRef::Error, _) => return Err(unaligned),
             }
         }
         Ok(())
@@ -1397,9 +1411,9 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
 
     /// Reserves `ty`'s positions at the end of `regions`; where they start.
     fn reserve(&mut self, ty: PTy, regions: &mut List<Region>) -> Result<(u32, u32), LifeRefusal> {
-        let base = regions.len() as u32;
+        let base = u32::try_from(regions.len()).map_err(|_| LifeRefusal::Bound)?;
         let n = self.count(ty)?;
-        regions.resize((base + n) as usize, HOLE);
+        regions.resize_in(usize::try_from(base.checked_add(n).ok_or(LifeRefusal::Bound)?).map_err(|_| LifeRefusal::Bound)?, HOLE);
         Ok((base, n))
     }
 }
@@ -1437,31 +1451,33 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
         let (_, _, segs, pat) = super::types::path_texts_of(v, path, true).map_err(|_| LifeRefusal::Form)?;
         let mut root_args = Covariant::new(CapVec::<Option<Region>>::new(), alloc);
         let parenthesized = segs.last().is_some_and(|s| s.parenthesized);
-        if let Some(last) = segs.last()
-            && last.has_args
-            && !last.parenthesized
-        {
-            for &row in v.rows(last.args)? {
-                if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(row)? {
-                    if bound.contains(&v.name(nm)?) {
-                        with alloc = alloc { root_args.push(None); }
-                    } else {
-                        let r = self.site_region(v, Some(nm), mode, pat)?;
-                        with alloc = alloc { root_args.push(Some(r)); }
+        if let Some(last) = segs.last() {
+            if last.has_args
+                && !last.parenthesized
+            {
+                for &row in v.rows(last.args)? {
+                    if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(row)? {
+                        if bound.contains(&v.name(nm)?) {
+                            with alloc = alloc { root_args.push(None); }
+                        } else {
+                            let r = self.site_region(v, Some(nm), mode, pat)?;
+                            with alloc = alloc { root_args.push(Some(r)); }
+                        }
                     }
                 }
             }
         }
         if root_args.is_empty()
             && !parenthesized
-            && let Ok(declared) = self.lifetimes_of(found_key)
         {
-            for _ in 0..declared {
-                let r = self.elided(mode, at)?;
-                if mode == Elide::Input {
-                    self.record_used(r);
+            if let Ok(declared) = self.lifetimes_of(found_key) {
+                for _ in 0..declared {
+                    let r = self.elided(mode, at)?;
+                    if mode == Elide::Input {
+                        self.record_used(r);
+                    }
+                    with alloc = alloc { root_args.push(Some(r)); }
                 }
-                with alloc = alloc { root_args.push(Some(r)); }
             }
         }
         Ok(root_args)
@@ -1543,11 +1559,12 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 let mut bound_lists = Covariant::new(CapVec::<tc::List>::new(), alloc);
                 with alloc = alloc { bound_lists.push(tv.list(head::BOUNDS)); }
                 for &row in tv.rows(tv.list(head::WHERE))? {
-                    if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
-                        && let lf::TypeRef::Path(sp) = tv.ty(ty)?
-                        && is_self_path(tv, sp)?
-                    {
-                        with alloc = alloc { bound_lists.push(bounds); }
+                    if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)? {
+                        if let lf::TypeRef::Path(sp) = tv.ty(ty)? {
+                            if is_self_path(tv, sp)? {
+                                with alloc = alloc { bound_lists.push(bounds); }
+                            }
+                        }
                     }
                 }
                 for bl in bound_lists.iter().copied() {
@@ -1581,13 +1598,14 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                                     return Ok(());
                                 };
                                 let mut sub_args = Covariant::new(CapVec::<Option<Region>>::new(), alloc);
-                                if let Some(blast) = bsegs.last()
-                                    && blast.has_args
-                                    && !blast.parenthesized
-                                {
-                                    for &arow in tv.rows(blast.args)? {
-                                        if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(arow)? {
-                                            with alloc = alloc { sub_args.push(resolve_lt(nm, &sub_bound)?); }
+                                if let Some(blast) = bsegs.last() {
+                                    if blast.has_args
+                                        && !blast.parenthesized
+                                    {
+                                        for &arow in tv.rows(blast.args)? {
+                                            if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(arow)? {
+                                                with alloc = alloc { sub_args.push(resolve_lt(nm, &sub_bound)?); }
+                                            }
                                         }
                                     }
                                 }
@@ -1652,9 +1670,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
             Ok(TraitObjDefault::Unknown)
         } else if found_bounds.is_empty() {
             Ok(TraitObjDefault::Resolved(Region::Static))
-        } else if found_bounds.len() == 1
-            && let Some(&one) = found_bounds.first()
-        {
+        } else if let &[one] = found_bounds.as_slice() {
             Ok(TraitObjDefault::Resolved(one))
         } else {
             Ok(TraitObjDefault::Unknown)
@@ -1716,7 +1732,8 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lf::GenericArg::Type(t) => with alloc = self.alloc {
                             todo.push((t, true));
                         },
-                        _ => return Ok(false),
+                        lf::GenericArg::Const(_) | lf::GenericArg::Lifetime(_) | lf::GenericArg::AssocType { .. }
+                        | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => return Ok(false),
                     }
                 }
                 if let Some(ret) = s.ty {
@@ -1751,7 +1768,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                             with alloc = self.alloc { last_lts.push(opt_r); }
                         }
                     }
-                    _ => return Ok(false),
+                    lf::GenericArg::AssocType { .. } | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => return Ok(false),
                 }
             }
         }
@@ -1771,7 +1788,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
             Kind::Builtin(_) => Ok(true),
             Kind::Struct | Kind::Enum | Kind::Union | Kind::Trait => {
                 let Ok(declared) = self.lifetimes_of(found.key) else { return Ok(false) };
-                let mut lt_vals = Covariant::new(with alloc = self.alloc { CapVec::<Option<Region>>::with_capacity(usize::try_from(declared).unwrap_or(0)) }, self.alloc);
+                let mut lt_vals = Covariant::new(with alloc = self.alloc { CapVec::<Option<Region>>::with_capacity(usize::try_from(declared.min(MOST)).map_err(|_| LifeRefusal::Bound)?) }, self.alloc);
                 if eff_lts.is_empty() {
                     for _ in 0..declared {
                         if elide_bound {
@@ -1790,7 +1807,8 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 self.record_omitted_defaults_inputs(found.key, written_pos_args, &lt_vals, elide_bound, at, depth)
             }
             Kind::TraitAlias => self.record_trait_alias_inputs(found.key, eff_lts, written_pos_args, elide_bound, at, depth),
-            _ => Ok(false),
+            Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::TypeAlias | Kind::Variant { .. }
+            | Kind::Macro | Kind::WideInt { .. } | Kind::Other(_) => Ok(false),
         }
     }
 
@@ -1836,10 +1854,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -1956,10 +1974,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -2148,7 +2166,8 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         work.push(RecordInputWork::Ty(inner, elide_bound));
                     }
                 }
-                _ => return Ok(false),
+                lf::TypeRef::OutRef { .. } | lf::TypeRef::FnPtr { .. } | lf::TypeRef::For { .. } | lf::TypeRef::Macro(_)
+                | lf::TypeRef::Record(_) | lf::TypeRef::InRegion { .. } | lf::TypeRef::Refined { .. } | lf::TypeRef::Error => return Ok(false),
             }
         }
         Ok(true)
@@ -2217,7 +2236,12 @@ fn receiver_has_single_ref<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>, mu
                 let Some(&first) = list.first() else { return Ok(false) };
                 ty = first;
             }
-            _ => return Ok(false),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
+            | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(_) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+            | PNode::ExAuto(_) | PNode::Foreign(_) => return Ok(false),
         }
     }
     Ok(false)
@@ -2234,7 +2258,7 @@ fn read_fn<'n, S: NamesSource<'n>>(
     receiver_self: Option<ReceiverSelf>,
 ) -> Result<FnLife, LifeRefusal> {
     let alloc = r.alloc;
-    let mut bounds: List<(Region, Region)> = Vec::new_in(alloc);
+    let mut bounds: List<(Region, Region)> = OwnedVec::new_in(alloc);
     let mut container_named = 0u32;
     if let Some(c) = container {
         with alloc = alloc { r.scope.extend_from_slice(&c.names); }
@@ -2243,35 +2267,38 @@ fn read_fn<'n, S: NamesSource<'n>>(
         let mut own = Covariant::new(CapVec::<Region>::new(), alloc);
         with alloc = alloc { own.extend_from_slice(&c.self_regions); }
         r.self_regions = Some(own);
-        bounds.extend_from_slice(&c.bounds);
+        bounds.extend_from_slice_in(&c.bounds);
     }
     r.declare(v)?;
     r.declare_params(v)?;
     r.declared_bounds(v, &mut bounds)?;
-    let mut regions: List<Region> = Vec::new_in(alloc);
-    let mut ends: List<u32> = Vec::new_in(alloc);
+    let mut regions: List<Region> = OwnedVec::new_in(alloc);
+    let mut ends: List<u32> = OwnedVec::new_in(alloc);
     let list = v.list(head::PARAMS);
     let rows = v.rows(list)?;
     // Skip the trailing `...` parameter of a C-variadic fn: `inputs` holds only the fixed ones.
     let fixed_len = match rows.last().and_then(|&row| lf::Param::decode(row).ok()) {
         Some(p) if p.variadic => rows.len() - 1,
-        _ => rows.len(),
+        Some(_) | None => rows.len(),
     };
     if fixed_len != inputs.len() {
-        return Err(LifeRefusal::ParamCount { text: fixed_len as u32, head: inputs.len() as u32 });
+        return Err(LifeRefusal::ParamCount {
+            text: u32::try_from(fixed_len).map_err(|_| LifeRefusal::Bound)?,
+            head: u32::try_from(inputs.len()).map_err(|_| LifeRefusal::Bound)?,
+        });
     }
     // The receiver's reference, when it is `&self`, `&mut self`, `self: &Self` or `self: &mut Self`.
     let mut receiver: Option<Region> = None;
-    for (j, &row) in rows.iter().take(fixed_len).enumerate() {
+    for (j, (&row, &ty)) in rows.iter().zip(inputs.iter()).enumerate() {
         let prm = lf::Param::decode(row)?;
-        let ty = inputs[j];
-        let at = v.site(v.row_range(list.start + j as u32)?)?;
+        let offset = u32::try_from(j).map_err(|_| LifeRefusal::Bound)?;
+        let at = v.site(v.row_range(list.start.checked_add(offset).ok_or(LifeRefusal::Bound)?)?)?;
         let (base, _) = r.reserve(ty, &mut regions)?;
         match prm.self_kind {
             lf::SelfKind::Ref(_) => {
                 let PNode::Ref(_, inner) = r.node(ty)? else { return Err(LifeRefusal::Unaligned { at }) };
                 let region = r.site_region(v, prm.lifetime, Elide::Input, at)?;
-                regions[base as usize] = region;
+                *regions.get_mut(usize::try_from(base).map_err(|_| LifeRefusal::Bound)?).ok_or(LifeRefusal::Unaligned { at })? = region;
                 if j == 0 {
                     receiver = Some(region);
                 }
@@ -2280,36 +2307,37 @@ fn read_fn<'n, S: NamesSource<'n>>(
             lf::SelfKind::Value => r.line_up(v, Pair { syn: Syn::SelfTy, ty, base, ctx: Ctx::Other }, Elide::Input, &mut regions)?,
             lf::SelfKind::No | lf::SelfKind::Typed => {
                 let t = prm.ty.ok_or(LifeRefusal::Unaligned { at })?;
-                let by_ref = match (j, prm.self_kind, receiver_self) {
-                    (0, lf::SelfKind::Typed, Some(rs)) => receiver_has_single_ref(r, ty, rs)?,
-                    _ => false,
+                let by_ref = if let (0, lf::SelfKind::Typed, Some(rs)) = (j, prm.self_kind, receiver_self) {
+                    receiver_has_single_ref(r, ty, rs)?
+                } else {
+                    false
                 };
                 r.line_up(v, Pair { syn: Syn::Ty(t), ty, base, ctx: Ctx::Other }, Elide::Input, &mut regions)?;
                 if by_ref {
-                    receiver = regions.get(base as usize).copied();
+                    receiver = regions.as_slice().get(usize::try_from(base).map_err(|_| LifeRefusal::Bound)?).copied();
                 }
             }
         }
-        ends.push(regions.len() as u32);
+        ends.push_in(u32::try_from(regions.len()).map_err(|_| LifeRefusal::Bound)?);
     }
     // The Reference, "Lifetime elision": the receiver's reference first, else the one lifetime
     // the parameters use.
     let decided = match receiver {
         Some(region) => Some(region),
         None if r.outside => None,
-        None => match (r.used.first(), r.used.len()) {
-            (Some(&one), 1) => Some(one),
-            _ => None,
+        None => match r.used.as_slice() {
+            [one] => Some(*one),
+            [] | [_, _, ..] => None,
         },
     };
     let (base, n) = r.reserve(output, &mut regions)?;
-    if v.head[head::FLAGS] & sig::ASYNC != 0 {
+    if *v.head.get(head::FLAGS).ok_or(LifeRefusal::Form)? & sig::ASYNC != 0 {
         // The head's output is the fn's opaque future: one position, which says no lifetime.
         if n != 1 {
             return Err(LifeRefusal::Unaligned { at: Range::new(0, 0) });
         }
         r.hidden += 1;
-        regions[base as usize] = Region::Hidden(r.hidden - 1);
+        *regions.get_mut(usize::try_from(base).map_err(|_| LifeRefusal::Bound)?).ok_or(LifeRefusal::Form)? = Region::Hidden(r.hidden - 1);
     } else {
         match v.head_opt(head::TY) {
             Some(t) => r.line_up(v, Pair { syn: Syn::Ty(lf::TypeId(t)), ty: output, base, ctx: Ctx::Other }, Elide::Output(decided), &mut regions)?,
@@ -2327,18 +2355,18 @@ fn read_container<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyV
     let alloc = r.alloc;
     let lifetimes = r.declare(v)?;
     r.declare_params(v)?;
-    let mut bounds: List<(Region, Region)> = Vec::new_in(alloc);
+    let mut bounds: List<(Region, Region)> = OwnedVec::new_in(alloc);
     r.declared_bounds(v, &mut bounds)?;
-    let mut self_regions: List<Region> = Vec::new_in(alloc);
+    let mut self_regions: List<Region> = OwnedVec::new_in(alloc);
     if let Some(ty) = self_ty {
         let (base, _) = r.reserve(ty, &mut self_regions)?;
-        let t = lf::TypeId(v.head[head::SELF_TY]);
+        let t = lf::TypeId(*v.head.get(head::SELF_TY).ok_or(LifeRefusal::Form)?);
         r.line_up(v, Pair { syn: Syn::Ty(t), ty, base, ctx: Ctx::Other }, Elide::Header, &mut self_regions)?;
         filled(&self_regions)?;
     }
     // The declared names only: an elided lifetime of the header has none.
-    let mut names: List<(u64, u32)> = Vec::new_in(alloc);
-    names.extend_from_slice(&r.scope);
+    let mut names: List<(u64, u32)> = OwnedVec::new_in(alloc);
+    names.extend_from_slice_in(&r.scope);
     Ok(ContainerLife { lifetimes, elided: r.named - lifetimes, self_regions, bounds, names })
 }
 
@@ -2348,7 +2376,7 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'
     let alloc = r.alloc;
     // Per parameter: used in a covariant position, in a contravariant one, in an invariant one.
     let mut seen = Covariant::new(CapVec::<(bool, bool, bool)>::new(), alloc);
-    with alloc = alloc { seen.resize(n as usize, (false, false, false)); }
+    with alloc = alloc { seen.resize(usize::try_from(n).map_err(|_| LifeRefusal::Bound)?, (false, false, false)); }
     let mut plain = true;
     // The names a `for<..>` binder of a field's fn pointer binds (lane B15): a lifetime bound
     // there is the pointer's, no parameter of the ADT (the Reference, "Function pointer types",
@@ -2377,15 +2405,17 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'
         match v.ty(t)? {
             lf::TypeRef::Never => {}
             lf::TypeRef::Ref { mutbl, lifetime, inner, .. } => {
-                if let Some(name) = lifetime
-                    && !bound.contains(&v.name(name)?)
-                    && let Some(Region::Named(i)) = r.written(v, name)?
-                    && let Some(s) = seen.as_mut_slice().get_mut(i as usize)
-                {
-                    match at {
-                        Variance::Co => s.0 = true,
-                        Variance::Contra => s.1 = true,
-                        Variance::In => s.2 = true,
+                if let Some(name) = lifetime {
+                    if !bound.contains(&v.name(name)?) {
+                        if let Some(Region::Named(i)) = r.written(v, name)? {
+                            if let Some(s) = seen.as_mut_slice().get_mut(usize::try_from(i).map_err(|_| LifeRefusal::Bound)?) {
+                                match at {
+                                    Variance::Co => s.0 = true,
+                                    Variance::Contra => s.1 = true,
+                                    Variance::In => s.2 = true,
+                                }
+                            }
+                        }
                     }
                 }
                 with alloc = alloc { todo.push((inner, under(at, of_mut(mutbl)))); }
@@ -2429,7 +2459,7 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'
                         lf::GenericParam::Lifetime { name, .. } => with alloc = alloc {
                             bound.push(v.name(name)?);
                         },
-                        _ => plain = false,
+                        lf::GenericParam::Type { .. } | lf::GenericParam::Const { .. } => plain = false,
                     }
                 }
                 with alloc = alloc { todo.push((inner, at)); }
@@ -2437,29 +2467,32 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'
             lf::TypeRef::Path(p) => {
                 // One name with no arguments that is a type parameter or a built-in type.
                 let quiet = match path_texts(v, p) {
-                    Ok((false, texts, segs, _)) if texts.len() == 1 && !segs[0].has_args && segs[0].kind == lf::SegKind::Ident => {
-                        r.params.iter().any(|n| *n == Name::of(texts[0]))
+                    Ok((false, texts, segs, _)) if texts.len() == 1 && segs.first().is_some_and(|s| !s.has_args && s.kind == lf::SegKind::Ident) => {
+                        let first = texts.first().copied().ok_or(LifeRefusal::Form)?;
+                        r.params.iter().any(|n| *n == Name::of(first))
                             || matches!((Paths { names: r.names }).path(r.module, false, &texts, Ns::Type), Ok(found) if matches!(found.kind, Kind::Builtin(_)))
                     }
-                    _ => false,
+                    Ok(_) | Err(_) => false,
                 };
                 if !quiet {
                     plain = false;
                 }
             }
-            _ => plain = false,
+            lf::TypeRef::OutRef { .. } | lf::TypeRef::Dyn(_) | lf::TypeRef::Impl(_) | lf::TypeRef::Infer
+            | lf::TypeRef::Macro(_) | lf::TypeRef::Pat { .. } | lf::TypeRef::Record(_) | lf::TypeRef::Union(_)
+            | lf::TypeRef::InRegion { .. } | lf::TypeRef::Refined { .. } | lf::TypeRef::Error => plain = false,
         }
     }
-    let mut out: List<LifeVariance> = Vec::new_in(alloc);
+    let mut out: List<LifeVariance> = OwnedVec::new_in(alloc);
     for &(co, contra, inv) in seen.iter() {
-        out.push(match (plain, co, contra, inv) {
+        out.push_in(match (plain, co, contra, inv) {
             (true, true, false, false) => LifeVariance { variance: Variance::Co, computed: true },
             (true, false, true, false) => LifeVariance { variance: Variance::Contra, computed: true },
             // Used at two variances, or at an invariant one: invariant.
             (true, true, true, _) | (true, _, _, true) => LifeVariance { variance: Variance::In, computed: true },
             // Not plain, or a parameter no field uses (an error of the Reference's "Generic
             // parameters"; nothing to compute from): the sound over-approximation.
-            _ => LifeVariance { variance: Variance::In, computed: false },
+            (false, ..) | (true, false, false, false) => LifeVariance { variance: Variance::In, computed: false },
         });
     }
     Ok(out)
@@ -2471,7 +2504,7 @@ fn read_adt<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'_
     let alloc = r.alloc;
     let lifetimes = r.declare(v)?;
     r.declare_params(v)?;
-    let mut bounds: List<(Region, Region)> = Vec::new_in(alloc);
+    let mut bounds: List<(Region, Region)> = OwnedVec::new_in(alloc);
     r.declared_bounds(v, &mut bounds)?;
     // `Self` in a field is the ADT over its own parameters.
     let mut own = Covariant::new(CapVec::<Region>::new(), alloc);
@@ -2498,14 +2531,17 @@ fn read_adt<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'_
         }
     }
     if written.len() != field_tys.len() {
-        return Err(LifeRefusal::FieldCount { text: written.len() as u32, head: field_tys.len() as u32 });
+        return Err(LifeRefusal::FieldCount {
+            text: u32::try_from(written.len()).map_err(|_| LifeRefusal::Bound)?,
+            head: u32::try_from(field_tys.len()).map_err(|_| LifeRefusal::Bound)?,
+        });
     }
-    let mut fields: List<Region> = Vec::new_in(alloc);
-    let mut field_ends: List<u32> = Vec::new_in(alloc);
-    for (j, &ty) in field_tys.iter().enumerate() {
+    let mut fields: List<Region> = OwnedVec::new_in(alloc);
+    let mut field_ends: List<u32> = OwnedVec::new_in(alloc);
+    for (&syn, &ty) in written.iter().zip(field_tys.iter()) {
         let (base, _) = r.reserve(ty, &mut fields)?;
-        r.line_up(v, Pair { syn: Syn::Ty(written[j]), ty, base, ctx: Ctx::Other }, Elide::Field, &mut fields)?;
-        field_ends.push(fields.len() as u32);
+        r.line_up(v, Pair { syn: Syn::Ty(syn), ty, base, ctx: Ctx::Other }, Elide::Field, &mut fields)?;
+        field_ends.push_in(u32::try_from(fields.len()).map_err(|_| LifeRefusal::Bound)?);
     }
     filled(&fields)?;
     let variances = variances(r, v, &written, lifetimes)?;
@@ -2516,10 +2552,7 @@ impl<'n> Store<'n> {
     /// The lifetime part of the fn `key`, whose head is made (`Store::fns`); made on first
     /// asking and kept, a refusal too.
     pub fn fn_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: ItemKey) -> Result<&FnLife, LifeRefusal> {
-        if !self.lives.fns.contains_key(&key) {
-            let made = self.make_fn_life(names, keys, key);
-            self.lives.fns.insert(key, made);
-        }
+        self.ensure_fn_life(names, keys, key).map_err(|_| LifeRefusal::Bound)?;
         match self.lives.fns.get(&key) {
             Some(Ok(life)) => Ok(life),
             Some(Err(why)) => Err(*why),
@@ -2527,26 +2560,36 @@ impl<'n> Store<'n> {
         }
     }
 
+    fn ensure_fn_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: ItemKey) -> Result<(), super::rows::RowsError> {
+        if !self.lives.fns.contains_key(&key) {
+            let made = self.make_fn_life(names, keys, key);
+            self.lives.fns.insert(key, made)?;
+        }
+        Ok(())
+    }
+
     /// The lifetime part of the impl or trait `lib`, whose head is made.
     pub fn container_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey) -> Result<&ContainerLife, LifeRefusal> {
-        let ck = checker_of(lib);
-        if !self.lives.containers.contains_key(&ck) {
-            let made = self.make_container_life(names, keys, lib);
-            self.lives.containers.insert(ck, made);
-        }
-        match self.lives.containers.get(&ck) {
+        self.ensure_container_life(names, keys, lib).map_err(|_| LifeRefusal::Bound)?;
+        match self.lives.containers.get(&checker_of(lib)) {
             Some(Ok(life)) => Ok(life),
             Some(Err(why)) => Err(*why),
             None => Err(LifeRefusal::NoHead),
         }
     }
 
+    fn ensure_container_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey) -> Result<(), super::rows::RowsError> {
+        let ck = checker_of(lib);
+        if !self.lives.containers.contains_key(&ck) {
+            let made = self.make_container_life(names, keys, lib);
+            self.lives.containers.insert(ck, made)?;
+        }
+        Ok(())
+    }
+
     /// The lifetime part of the struct, enum or union `lib`, whose row is made (`Want::Adt`).
     pub fn adt_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey) -> Result<&AdtLife, LifeRefusal> {
-        if !self.lives.adts.contains_key(&lib) {
-            let made = self.make_adt_life(names, keys, lib);
-            self.lives.adts.insert(lib, made);
-        }
+        self.ensure_adt_life(names, keys, lib).map_err(|_| LifeRefusal::Bound)?;
         match self.lives.adts.get(&lib) {
             Some(Ok(life)) => Ok(life),
             Some(Err(why)) => Err(*why),
@@ -2554,18 +2597,26 @@ impl<'n> Store<'n> {
         }
     }
 
+    fn ensure_adt_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey) -> Result<(), super::rows::RowsError> {
+        if !self.lives.adts.contains_key(&lib) {
+            let made = self.make_adt_life(names, keys, lib);
+            self.lives.adts.insert(lib, made)?;
+        }
+        Ok(())
+    }
+
     /// The lifetime part of the impl or trait `lib`, whose head is made, computed directly from
     /// an already-lowered `ZirBodyView` so callers like `Store::impl_` and `Store::trait_members` do not
     /// re-lex and re-lower the item text a second time.
-    pub(super) fn container_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) {
+    pub(super) fn container_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), super::rows::RowsError> {
         let ck = checker_of(lib);
         if self.lives.containers.contains_key(&ck) {
-            return;
+            return Ok(());
         }
         let self_ty = match self.impls.get(&ck) {
             Some(i) => Some(i.self_ty),
             None if self.maps.traits.contains_key(&lib) => None,
-            None => return,
+            None => return Ok(()),
         };
         let Store { tys, lives, locals, .. } = self;
         let Lives { counts, alloc, .. } = lives;
@@ -2576,18 +2627,19 @@ impl<'n> Store<'n> {
         };
         let mut r = Reader::new(names, keys, locals, tys.view(), counts, module, marks, *alloc);
         let made = read_container(&mut r, v, self_ty);
-        self.lives.containers.insert(ck, made);
+        self.lives.containers.insert(ck, made)?;
+        Ok(())
     }
 
     /// The lifetime part of the struct, enum or union `lib`, computed directly from an
     /// already-lowered `ZirBodyView` so `Store::adt` does not re-lex and re-lower the item text.
-    pub(super) fn adt_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) {
+    pub(super) fn adt_life_from_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), super::rows::RowsError> {
         if self.lives.adts.contains_key(&lib) {
-            return;
+            return Ok(());
         }
         let Store { tys, adts, lives, locals, .. } = self;
         let Lives { counts, alloc, .. } = lives;
-        let Some(row) = adts.get(&checker_of(lib)) else { return };
+        let Some(row) = adts.get(&checker_of(lib)) else { return Ok(()) };
         let mut field_tys = Covariant::new(with alloc = *alloc { CapVec::<PTy>::with_capacity(row.fields.len()) }, *alloc);
         for f in row.fields.iter() {
             with alloc = *alloc { field_tys.push(f.ty); }
@@ -2599,63 +2651,51 @@ impl<'n> Store<'n> {
         };
         let mut r = Reader::new(names, keys, locals, tys.view(), counts, module, marks, *alloc);
         let made = read_adt(&mut r, v, &field_tys, row.kind == tc::AdtKind::Enum);
-        self.lives.adts.insert(lib, made);
+        self.lives.adts.insert(lib, made)?;
+        Ok(())
     }
 
     /// The lifetime parts actually encoded in head records (form 22: ADTs, traits, and impls;
     /// fn records carry `HeadRegions` instead of form-10 `FnLife`, so computing `FnLife` during
     /// export/digesting would lower every fn a second time and discard the result).
-    pub fn make_record_lives<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, heads: &[HeadAt]) {
-        for at in heads.iter().copied() {
-            match at {
-                HeadAt::Adt(lib) => {
-                    let _ = self.adt_life(names, keys, lib);
-                }
-                HeadAt::Trait(lib) => {
-                    let _ = self.container_life(names, keys, lib);
-                }
-                HeadAt::Impl(k) => match keys.library_in(names, k) {
-                    Some(lib) => {
-                        let _ = self.container_life(names, keys, lib);
-                    }
-                    None => {
-                        self.lives.containers.insert(k, Err(LifeRefusal::NoHead));
-                    }
-                },
-                HeadAt::Fn(_) | HeadAt::Ctor(_) | HeadAt::Alias(_) | HeadAt::TraitAlias(_) | HeadAt::Opaque(_) => {}
-            }
-        }
+    pub fn make_record_lives<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, heads: &[HeadAt]) -> Result<(), super::rows::RowsError> {
+        self.cache_lives(names, keys, heads, false)
     }
 
     /// Every lifetime part the heads at `heads` have, made now (a refusal is made too): a fn's,
     /// an ADT's, a trait's and an impl's, so a head record of them holds its part
     /// ([`Store::lives_of`]). An impl whose library key the key map cannot tell is refused
     /// (`NoHead`), by name in its record.
-    pub fn make_lives<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, heads: &[HeadAt]) {
+    pub fn make_lives<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, heads: &[HeadAt]) -> Result<(), super::rows::RowsError> {
+        self.cache_lives(names, keys, heads, true)
+    }
+
+    fn cache_lives<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, heads: &[HeadAt], include_fns: bool) -> Result<(), super::rows::RowsError> {
         for at in heads.iter().copied() {
             match at {
                 HeadAt::Fn(k) => {
-                    let _ = self.fn_life(names, keys, k);
+                    if include_fns { self.ensure_fn_life(names, keys, k)?; }
                 }
                 HeadAt::Adt(lib) => {
-                    let _ = self.adt_life(names, keys, lib);
+                    self.ensure_adt_life(names, keys, lib)?;
                 }
                 HeadAt::Trait(lib) => {
-                    let _ = self.container_life(names, keys, lib);
+                    self.ensure_container_life(names, keys, lib)?;
                 }
                 HeadAt::Impl(k) => {
                     match keys.library_in(names, k) {
                         Some(lib) => {
-                            let _ = self.container_life(names, keys, lib);
+                            self.ensure_container_life(names, keys, lib)?;
                         }
                         None => {
-                            self.lives.containers.insert(k, Err(LifeRefusal::NoHead));
+                            self.lives.containers.insert(k, Err(LifeRefusal::NoHead))?;
                         }
                     }
                 }
                 HeadAt::Ctor(_) | HeadAt::Alias(_) | HeadAt::TraitAlias(_) | HeadAt::Opaque(_) => {}
             }
         }
+        Ok(())
     }
 
     /// The lifetime part made for the head at `at`, read without making it: `None` when it was
@@ -2673,18 +2713,21 @@ impl<'n> Store<'n> {
 
     /// Files fn `key`'s lifetime part read from a head record (heads.rs `Store::file_heads`):
     /// kept as if made here. One already made here is the same item's from the same text.
-    pub fn file_fn_life(&self, key: ItemKey, life: Result<FnLife, LifeRefusal>) {
-        self.lives.fns.insert_absent(key, life);
+    pub fn file_fn_life(&self, key: ItemKey, life: Result<FnLife, LifeRefusal>) -> Result<(), super::rows::RowsError> {
+        self.lives.fns.insert_absent(key, life)?;
+        Ok(())
     }
 
     /// [`Store::file_fn_life`] for the ADT `lib`.
-    pub fn file_adt_life(&self, lib: LibKey, life: Result<AdtLife, LifeRefusal>) {
-        self.lives.adts.insert_absent(lib, life);
+    pub fn file_adt_life(&self, lib: LibKey, life: Result<AdtLife, LifeRefusal>) -> Result<(), super::rows::RowsError> {
+        self.lives.adts.insert_absent(lib, life)?;
+        Ok(())
     }
 
     /// [`Store::file_fn_life`] for the trait or impl whose checker key is `key`.
-    pub fn file_container_life(&self, key: ItemKey, life: Result<ContainerLife, LifeRefusal>) {
-        self.lives.containers.insert_absent(key, life);
+    pub fn file_container_life(&self, key: ItemKey, life: Result<ContainerLife, LifeRefusal>) -> Result<(), super::rows::RowsError> {
+        self.lives.containers.insert_absent(key, life)?;
+        Ok(())
     }
 
     fn make_fn_life<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: ItemKey) -> Result<FnLife, LifeRefusal> {
@@ -2724,14 +2767,14 @@ impl<'n> Store<'n> {
                 Some(super::keys::Origin::Member { name, .. }) => {
                     super::item_site::head_marks(names, lib, name, blaze_surface::ItemKind::Function, h.text).ok().flatten()
                 }
-                _ => super::item_site::item_marks(names, lib, h.text).ok().flatten(),
+                Some(super::keys::Origin::Item(_)) | None => super::item_site::item_marks(names, lib, h.text).ok().flatten(),
             }
         } else {
             super::item_site::item_marks(names, lib, h.text).ok().flatten()
         };
         let context = match receiver_self {
             Some(ReceiverSelf::Trait) => blaze_zir::body::ItemContext::Trait,
-            _ => blaze_zir::body::ItemContext::TopLevel,
+            Some(ReceiverSelf::Impl(_)) | None => blaze_zir::body::ItemContext::TopLevel,
         };
         super::heads::with_lowered_in_context(names, lib, h.text, context, |v| {
             let mut r = Reader::new(names, keys, locals, tys.view(), counts, h.module, marks, *alloc);
@@ -2739,7 +2782,7 @@ impl<'n> Store<'n> {
             for &(name, _) in h.params.iter() {
                 with alloc = *alloc { r.params.push(name); }
             }
-            read_fn(&mut r, v, &h.inputs[..], h_output, container, receiver_self)
+            read_fn(&mut r, v, h.inputs.as_slice(), h_output, container, receiver_self)
         })
         .map_err(|_| LifeRefusal::Text)?
     }

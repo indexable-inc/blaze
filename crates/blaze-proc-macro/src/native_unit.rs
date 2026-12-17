@@ -36,7 +36,7 @@ use bstd::{
 use crate::{
     guarded::{Guarded, Scratch, format_scratch, guard, join_parts},
     native_facts,
-    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, remove, run_script, walk_tree},
+    native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, list_files, listed_workspace_with_dirs, remove, run_script, walk_tree},
     record::subdir_for_abs,
     script::ScriptRun,
     script_sandbox::{
@@ -62,28 +62,11 @@ pub use blaze_build_script::toolchain::MACOS_MIN;
 /// [`NativeSetting`] (made once by [`crate::native_setting::command_native_setting`]) or is
 /// refused by name ([`NativeUnitError::NoNativeSetting`]); it is never tried as wasm (rule 3).
 pub fn placed(graph: &UnitGraph<'_>, script: UnitId, mode: Mode, alloc: Alloc<'_>) -> Runner {
-    toolchain::placement(native::closure(graph, script, alloc), mode, graph.units[script.index()].name.as_str())
-}
-
-/// Returns the name of a host tool that `script` requires to run natively on `host` but that
-/// `pins/clang.json`'s `host_tools` row for `host` does not grant:
-/// - a script whose closure contains `cmake` requires a granted `cmake` tool;
-/// - any package for which another target row in `pins/clang.json`'s `host_tools` declares a
-///   `needed_by` tool (e.g. `sha3-asm` -> `perl`, `tikv-jemalloc-sys` -> `hostname`/`make`/`nm`/
-///   `sh`/`uname`, or any future `needed_by` entry) requires every such tool to be granted on
-///   `host` (Rule 30: table-driven single source of truth).
-pub fn missing_native_host_tool(graph: &UnitGraph<'_>, script: UnitId, host: &str, alloc: Alloc<'_>) -> Option<&'static str> {
-    let unit = graph.units.get(script.index())?;
-    let pkg = unit.name.as_str();
-    let table = host_tools::host_tools(CLANG_JSON, host, alloc).ok()?;
-    let tools = host_tools::granted(&table, pkg, alloc);
-    if native::closure_has_crate(graph, script, "cmake", alloc) && !tools.iter().any(|tool| tool.name == "cmake") {
-        return Some("cmake");
+    let closure = native::closure(graph, script, alloc);
+    match graph.units.get(script.index()) {
+        Some(unit) => toolchain::placement(closure, mode, unit.name.as_str()),
+        None => closure.runner,
     }
-    if let Ok(Some(missing)) = host_tools::missing_for_target(CLANG_JSON, host, pkg, alloc) {
-        return Some(missing);
-    }
-    None
 }
 
 /// Places every build script on [`Runner::Native`] (preserving [`placed`]'s `because` unit),
@@ -201,8 +184,8 @@ pub enum NativeUnitError {
     /// The script requires a host tool (e.g. `cmake` or `perl`) that `pins/clang.json`'s
     /// `host_tools` table does not grant for this host (D71).
     MissingHostTool { package: String, tool: &'static str },
-    /// The shelf's folder is not named by a SHA-256.
-    Shelf { shelf: String },
+    /// The required shelf is absent, or its folder is not named by a SHA-256.
+    Shelf { shelf: String, error: Option<blaze_hex::DecodeError> },
     /// The package's or the run's folder could not be made or read.
     Files { package: String, folder: String, why: String },
     /// The run itself: refused, failed, or its outputs.
@@ -266,7 +249,8 @@ impl core::fmt::Display for NativeUnitError {
                 f.write_str(tool)?;
                 f.write_str("`, which is not granted in `host_tools` for this host (D71)")
             }
-            NativeUnitError::Shelf { shelf } => write!(f, "{shelf}: the C toolchain's shelf folder is not named by its SHA-256 (D69)"),
+            NativeUnitError::Shelf { shelf, error: Some(error) } => write!(f, "{shelf}: invalid C toolchain shelf SHA-256: {error}"),
+            NativeUnitError::Shelf { error: None, .. } => f.write_str("the native build script requires a C toolchain shelf"),
             NativeUnitError::Files { package, folder, why } => write!(f, "{folder} (the native build script of {package}): {why}"),
             NativeUnitError::Run(error) => write!(f, "{error}"),
             NativeUnitError::Traced(error) => write!(f, "{error}"),
@@ -282,27 +266,6 @@ impl core::fmt::Display for NativeUnitError {
 }
 
 impl core::error::Error for NativeUnitError {}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
-}
-
-fn hex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
 
 /// The `Version` of an `SDKSettings.json`'s text as written: its top-level key's string, read
 /// by the SDK's one home (blaze-apple-sdk), so the run key and the linker hold one identity.
@@ -387,20 +350,35 @@ pub const COMPTIME_TRACED_MARKER_FILE: &str = "comptime-traced";
 /// FD 4 `run_traced`).
 pub fn module_has_comptime_transport(module_dir: &str) -> bool {
     let dir = Path::new(module_dir);
-    dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file()
-        || dir.join(COMPTIME_TRACED_MARKER_FILE).is_file()
+    [crate::comptime_script::INPROC_SCRIPT_LIB_FILE, COMPTIME_TRACED_MARKER_FILE]
+        .iter().any(|name| symlink_metadata(dir.join(name)).map_or(false, |meta| meta.is_file()))
 }
 
 /// Reads `<module_dir>/safety` into a [`PublishedSafetyKind`]. Missing files return
 /// [`PublishedSafetyKind::Unknown`] (fail-closed to hermetic native OS confinement); other I/O
 /// errors are returned explicitly (Rule 3).
 pub fn read_published_safety(module_dir: &str) -> Result<PublishedSafetyKind, NativeUnitError> {
+    Ok(published_safety(module_dir)?.0)
+}
+
+// A legacy marker still describes the published classification, but cannot admit a
+// dynamically loaded library without the current producer's closure proof.
+fn published_safety(module_dir: &str) -> Result<(PublishedSafetyKind, bool), NativeUnitError> {
+    use std::io::Read as _;
     let path = Path::new(module_dir).join(SAFETY_MARKER_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(parse_published_safety(&text)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PublishedSafetyKind::Unknown),
-        Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
-    }
+    let failed = |why: String| NativeUnitError::Read { path: path.display().to_string(), why };
+    let (file, meta) = match crate::include_reads::open_artifact(&path) {
+        Ok((file, meta)) if meta.len() <= 1024 => (file, meta),
+        Ok(_) => return Err(failed("expected a regular safety marker of at most 1024 bytes".to_owned())),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((PublishedSafetyKind::Unknown, false)),
+        Err(err) => return Err(failed(err.to_string())),
+    };
+    let mut input = file.take(meta.len() + 1);
+    let mut text = String::new();
+    input.read_to_string(&mut text).map_err(|err| failed(err.to_string()))?;
+    crate::include_reads::verify_unchanged(&input, &meta).map_err(|err| failed(err.to_string()))?;
+    let kind = parse_published_safety(&text);
+    Ok((kind, kind == PublishedSafetyKind::VerifiedSafe && text.trim() != VERIFIED_SAFE_MARKER))
 }
 
 /// Returns `true` when `<module_dir>/safety` exists and contains `"verified-safe"` (with or
@@ -437,8 +415,7 @@ pub fn script_can_skip_clang_shelf(
     graph: &UnitGraph<'_>,
     script: UnitId,
     host: &str,
-    files_digest: Option<&str>,
-    producer: Option<&str>,
+    inputs: crate::script_unit::NativeInputs<'_>,
     alloc: Alloc<'_>,
 ) -> bool {
     let Some(unit) = graph.units.get(script.index()) else {
@@ -457,20 +434,16 @@ pub fn script_can_skip_clang_shelf(
     if !host_tools::granted(&table, unit.name.as_str(), alloc).is_empty() {
         return false;
     }
-    let mut features = GuardedVec::with_capacity_in(unit.features.len(), alloc);
-    for f in unit.features.iter() {
-        features.push(f.as_str());
-    }
-    let module_dir = match crate::script_unit::module_of_native_files(
+    let features = with alloc = alloc { crate::module::sorted_unit_features(unit) };
+    let module_dir = match crate::script_unit::module_of_native_inputs(
         store,
         unit.name.as_str(),
         unit.version.as_str(),
         features.as_slice(),
         host,
-        files_digest,
-        producer,
+        inputs,
     ) {
-        Ok(Some(dir)) => dir,
+        Ok(Some((dir, _))) => dir,
         Ok(None) => return false,
         Err(err) => {
             bstd::error::ignored(err, UnitIgnore::SkipShelfProbe);
@@ -495,10 +468,19 @@ pub fn script_can_skip_clang_shelf(
 /// - `MemUnsafeOnly` + `comptime-traced` -> [`BuildScriptExecTier::TracedConfinedChild`] (NEVER in-process)
 /// - `NativeFfi` or no comptime transport -> [`BuildScriptExecTier::HermeticNative`]
 pub fn select_build_script_tier(module_dir: &str) -> Result<BuildScriptExecTier, NativeUnitError> {
-    let safety = read_published_safety(module_dir)?;
+    let (safety, has_proof) = published_safety(module_dir)?;
     let dir = Path::new(module_dir);
-    let has_inproc_lib = dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file();
-    let has_comptime_traced = dir.join(COMPTIME_TRACED_MARKER_FILE).is_file();
+    let artifact = |name: &str| {
+        let path = dir.join(name);
+        match symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(NativeUnitError::Read { path: path.display().to_string(), why: "expected a regular transport artifact".to_owned() }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(NativeUnitError::Read { path: path.display().to_string(), why: err.to_string() }),
+        }
+    };
+    let has_inproc_lib = has_proof && artifact(crate::comptime_script::INPROC_SCRIPT_LIB_FILE)?;
+    let has_comptime_traced = artifact(COMPTIME_TRACED_MARKER_FILE)?;
     Ok(match safety {
         PublishedSafetyKind::VerifiedSafe => {
             if has_inproc_lib {
@@ -520,23 +502,24 @@ pub fn select_build_script_tier(module_dir: &str) -> Result<BuildScriptExecTier,
     })
 }
 
-/// A file's bytes through an already-open `bstd` `(io, root)` handle.
-fn read_file_on(
+/// Consume the frame's bytes in place before the read context expires.
+fn read_file_on<R>(
     io: &bstd::io::Io,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     folder: &str,
     name: &str,
-) -> Result<std::vec::Vec<u8>, NativeUnitError> {
+    consume: impl FnOnce(&[u8]) -> R,
+) -> Result<R, NativeUnitError> {
     let failed = |why: String| NativeUnitError::Read { path: format!("{folder}/{name}"), why };
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| failed(e.to_string()))?;
     let mut bytes = Bytes::new_in(cx.frame(), "a native build script's input");
-    let path = bstd::path::Path::new(name).map_err(|_| failed("not a relative path".to_owned()))?;
-    root.read_all(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
-    Ok(bytes.as_slice().to_vec())
+    let path = bstd::path::Path::new(name).map_err(|e| failed(e.to_string()))?;
+    root.read_all_confined(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
+    Ok(consume(bytes.as_slice()))
 }
 
 #[derive(Clone, Copy)]
-enum UnitIgnore {
+pub(crate) enum UnitIgnore {
     WorkCleanup,
     CertifyFallback,
     SkipShelfProbe,
@@ -553,10 +536,15 @@ impl bstd::error::Why for UnitIgnore {
 }
 
 /// A file's bytes through the caller's reusable filesystem-root capability.
-fn read_file(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, name: &str) -> Result<std::vec::Vec<u8>, NativeUnitError> {
+fn read_file<R>(
+    fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    folder: &str,
+    name: &str,
+    consume: impl FnOnce(&[u8]) -> R,
+) -> Result<R, NativeUnitError> {
     let failed = |why: String| NativeUnitError::Read { path: format!("{folder}/{name}"), why };
     let root = subdir_for_abs(fs_root, folder).map_err(|e| failed(crate::record::home_why_str(&e.why).to_owned()))?;
-    read_file_on(fs_root.world(), &root, folder, name)
+    read_file_on(fs_root.world(), &root, folder, name, consume)
 }
 
 /// Deadline for staging or cleaning a native build-script work tree (`fresh_folder`,
@@ -588,7 +576,14 @@ fn remove_tree_under_on(
         }
     };
     let sub_dir = root.subdir(&rel_path);
-    if let Some((dirs, files)) = walk_tree(&sub_dir, alloc) {
+    let walked = match walk_tree(&sub_dir, alloc) {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::WorkCleanup);
+            None
+        }
+    };
+    if let Some((dirs, files)) = walked {
         for file in files.iter() {
             let sub = format_scratch(alloc, format_args!("{rel}/{}", file.0.as_str()));
             match bstd::path::Path::new(sub.0.as_str()) {
@@ -706,11 +701,11 @@ static NEXT_PRIVATE_CFG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic:
 
 /// Ensures `path` exists as a private mode-`0700` leaf directory (creating missing ancestor
 /// directories first, never calling `remove_dir_all` on an existing path).
-fn ensure_private_parent_dir(path: &str) -> Result<(), ()> {
+fn ensure_private_parent_dir(path: &str) -> std::io::Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         let mut parents = DirBuilder::new();
         parents.recursive(true);
-        parents.create(parent).map_err(|_| ())?;
+        parents.create(parent)?;
     }
     let mut leaf = DirBuilder::new();
     leaf.recursive(false);
@@ -719,7 +714,7 @@ fn ensure_private_parent_dir(path: &str) -> Result<(), ()> {
     match leaf.create(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => Err(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -735,14 +730,24 @@ fn create_private_cfg_dir_in<'a>(
 ) -> Result<(Guarded<'a, CapString>, Guarded<'a, CapString>), Guarded<'a, CapString>> using alloc: Alloc<'a> {
     #[cfg(not(unix))]
     let _ = expected_uid;
+    let mut last_error = None;
     for &(base, create_leaf) in candidates {
         if base.is_empty() || !base.starts_with('/') || base.bytes().any(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        if create_leaf && ensure_private_parent_dir(base).is_err() {
-            continue;
+        if create_leaf {
+            if let Err(error) = ensure_private_parent_dir(base) {
+                last_error = Some((base, error));
+                continue;
+            }
         }
-        let Ok(meta) = symlink_metadata(base) else { continue };
+        let meta = match symlink_metadata(base) {
+            Ok(meta) => meta,
+            Err(error) => {
+                last_error = Some((base, error));
+                continue;
+            }
+        };
         if !meta.is_dir() {
             continue;
         }
@@ -765,13 +770,18 @@ fn create_private_cfg_dir_in<'a>(
             match builder.create(full.0.as_str()) {
                 Ok(()) => return Ok((guard(CapString::from_str(base), alloc), rel)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
+                Err(error) => {
+                    last_error = Some((base, error));
+                    break;
+                }
             }
         }
     }
-    Err(guard(CapString::from_str(
-        "no whitespace-free private user-owned directory ($XDG_RUNTIME_DIR or $HOME/.blaze/cfg-tmp) is available for Linux clang.cfg staging",
-    ), alloc))
+    let reason = "no whitespace-free private user-owned directory ($XDG_RUNTIME_DIR or $HOME/.blaze/cfg-tmp) is available for Linux clang.cfg staging";
+    Err(match last_error {
+        Some((base, error)) => format_scratch(alloc, format_args!("{reason}. Last I/O failure under {base}: {error}")),
+        None => guard(CapString::from_str(reason), alloc),
+    })
 }
 
 /// Atomically creates a private mode-`0700` whitespace-free directory under `$XDG_RUNTIME_DIR` or
@@ -810,7 +820,6 @@ pub(crate) fn create_private_cfg_dir<'a>(
 /// stages directly under `work`; when `work` contains whitespace (e.g. `/home/Build User/.blaze`),
 /// atomically creates a private mode-`0700` directory under `$XDG_RUNTIME_DIR` or
 /// `$HOME/.blaze/cfg-tmp` (never shared `/tmp`) cleaned up on drop via `work_guard`.
-#[allow(clippy::too_many_arguments)]
 fn stage_linux_clang_cfg<'a>(
     native: &NativeSetting<'_>,
     target: &str,
@@ -902,12 +911,15 @@ fn stage_linux_clang_cfg<'a>(
     let io = native.fs_root.world();
     let stage_root = subdir_for_abs(native.fs_root, stage_base.0.as_str())
         .map_err(|e| failed(crate::record::home_why_str(&e.why)))?;
-    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped"))?;
-    let path = bstd::path::Path::new(cfg_rel_file.0.as_str()).map_err(|_| failed("clang.cfg: not a relative path"))?;
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(&e.to_string()))?;
+    let path = bstd::path::Path::new(cfg_rel_file.0.as_str()).map_err(|e| failed(&e.to_string()))?;
     let file = stage_root.create(&cx, &path).map_err(|e| failed(format_scratch(alloc, format_args!("clang.cfg: {e}")).0.as_str()))?;
     if let Err(e) = file.write_at(&cx, 0, cfg_text.as_bytes(), Durable::No) {
-        let _ = file.close(&cx, Durable::No);
-        return Err(failed(format_scratch(alloc, format_args!("clang.cfg: {e}")).0.as_str()));
+        let why = match file.close(&cx, Durable::No) {
+            Ok(_) => format_scratch(alloc, format_args!("write clang.cfg: {e}")),
+            Err(close) => format_scratch(alloc, format_args!("write clang.cfg: {e}. Close also failed: {close}")),
+        };
+        return Err(failed(why.0.as_str()));
     }
     file.close(&cx, Durable::No).map_err(|e| failed(format_scratch(alloc, format_args!("clang.cfg: {e}")).0.as_str()))?;
     Ok(cfg_path)
@@ -926,16 +938,25 @@ fn fresh_folder_on(
 ) -> Result<String, NativeUnitError> {
     let folder = format!("{work}/{rel}");
     let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: folder.clone(), why };
-    if Path::new(&folder).exists() {
-        remove_tree_under_on(io, root, rel, alloc);
+    bstd::path::Path::new(rel).map_err(|e| failed(e.to_string()))?;
+    match symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() => {
+            remove_tree_under_on(io, root, rel, alloc);
+            if Path::new(&folder).try_exists().map_err(|e| failed(e.to_string()))? {
+                return Err(failed("previous work folder could not be removed".to_owned()));
+            }
+        }
+        Ok(_) => return Err(failed("work folder is not a direct directory".to_owned())),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e.to_string())),
     }
-    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(e.to_string()))?;
     let marker = ".blaze-made";
-    let made: [(String, std::vec::Vec<u8>); 1] = [(marker.to_owned(), std::vec::Vec::new())];
-    let all = if files.is_empty() { &made[..] } else { files };
+    let made: Option<(&str, &[u8])> = files.is_empty().then_some((marker, &[]));
+    let all = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).chain(made);
     for (name, bytes) in all {
         let under = format!("{rel}/{name}");
-        let path = bstd::path::Path::new(&under).map_err(|_| failed(format!("{name}: not a relative path")))?;
+        let path = bstd::path::Path::new(&under).map_err(|e| failed(e.to_string()))?;
         let file = root.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
         // A failed write closes the file before its error is told: the handle is linear, and
         // `?` on the write left it open, dropped.
@@ -950,12 +971,13 @@ fn fresh_folder_on(
         if bytes.starts_with(b"#!") {
             use std::os::unix::fs::PermissionsExt as _;
             let full = format!("{work}/{under}");
-            let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755));
+            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| failed(format!("{name}: {e}")))?;
         }
     }
     if files.is_empty() {
         let under_marker = format!("{rel}/{marker}");
-        let marker_path = bstd::path::Path::new(&under_marker).map_err(|_| failed(format!("{marker}: not a relative path")))?;
+        let marker_path = bstd::path::Path::new(&under_marker).map_err(|e| failed(e.to_string()))?;
         root.remove(&cx, &marker_path, Durable::No).map_err(|e| failed(e.to_string()))?;
     }
     Ok(folder)
@@ -982,33 +1004,102 @@ fn cached_mem_pkg_folder(
     alloc: Alloc<'_>,
 ) -> Result<String, NativeUnitError> {
     let mut h = blaze_ids::Hasher::new("blaze-proc-macro native pkg-cache 1");
-    h.update(&(files.len() as u64).to_le_bytes());
+    h.update(&crate::wire_len(files.len()).to_le_bytes());
     for (name, bytes) in files {
-        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(&crate::wire_len(name.len()).to_le_bytes());
         h.update(name.as_bytes());
-        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(&crate::wire_len(bytes.len()).to_le_bytes());
         h.update(bytes);
     }
     let digest = h.finish();
-    let cache_hex = hex(&digest.0);
+    let cache_hex = blaze_hex::Hex(&digest.0);
     let final_rel = format_scratch(alloc, format_args!("pkg-cache/{cache_hex}"));
     let final_dir = format!("{work}/{}", final_rel.0.as_str());
-    if Path::new(&final_dir).is_dir() {
+    let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: final_dir.clone(), why };
+    let present = || match symlink_metadata(&final_dir) {
+        Ok(meta) if meta.is_dir() => {
+            let real = std::fs::canonicalize(&final_dir).map_err(|e| failed(e.to_string()))?;
+            if real != Path::new(&final_dir) {
+                return Err(failed("cached package path was redirected".to_owned()));
+            }
+            // Recheck the complete published tree, including empty directories.
+            let path = bstd::path::Path::new(final_rel.0.as_str()).map_err(|e| failed(e.to_string()))?;
+            let dir = root.subdir(&path);
+            let entries = list_files(&dir, &final_dir, true, alloc, |_| true).map_err(|e| failed(e.to_string()))?;
+            let mut expected = std::collections::BTreeMap::new();
+            for (name, bytes) in files {
+                for (end, _) in name.match_indices('/') {
+                    let parent = name.get(..end).ok_or_else(|| failed(format!("invalid cached path: {name}")))?;
+                    expected.entry(parent).or_insert(None);
+                }
+                expected.insert(name.as_str(), Some(bytes.as_slice()));
+            }
+            if expected.len() != entries.len() {
+                return Err(failed("cached package entry count changed".to_owned()));
+            }
+            let matches_file = |name: &str, bytes: &[u8]| -> Result<bool, NativeUnitError> {
+                let path = bstd::path::Path::new(name).map_err(|e| failed(e.to_string()))?;
+                let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(e.to_string()))?;
+                let mut chunk = Bytes::new_in(cx.frame(), "cached package bytes");
+                let mut at = 0usize;
+                loop {
+                    chunk.clear();
+                    let n = dir.read_range_confined(&cx, &path, crate::wire_len(at), 64 << 10, &mut chunk)
+                        .map_err(|e| failed(format!("{name}: {e}")))?;
+                    if n != chunk.as_slice().len() {
+                        return Err(failed(format!("{name}: inconsistent cached read length at {at}")));
+                    }
+                    if n == 0 {
+                        return Ok(at == bytes.len());
+                    }
+                    let end = at.checked_add(n).ok_or_else(|| failed(format!("{name}: cached read offset overflow")))?;
+                    if bytes.get(at..end) != Some(chunk.as_slice()) {
+                        return Ok(false);
+                    }
+                    at = end;
+                }
+            };
+            for entry in entries {
+                let valid = match expected.get(entry.name.as_str()).copied() {
+                    Some(None) => entry.kind == bstd::fs::EntryKind::Dir,
+                    Some(Some(bytes)) => entry.kind == bstd::fs::EntryKind::File
+                        && entry.len == crate::wire_len(bytes.len())
+                        && (!cfg!(unix) || entry.executable == bytes.starts_with(b"#!"))
+                        && matches_file(&entry.name, bytes)?,
+                    None => false,
+                };
+                if !valid {
+                    return Err(failed(format!("cached package entry changed: {}", entry.name)));
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(failed("cached package is not a direct directory".to_owned())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(failed(err.to_string())),
+    };
+    if present()? {
         return Ok(final_dir);
     }
     let stage_rel = format_scratch(alloc, format_args!("pkg-cache/.stage-{run_key}"));
     let _ = fresh_folder_on(io, root, work, stage_rel.0.as_str(), files, package, alloc)?;
-    let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: final_dir.clone(), why };
-    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
-    let from = bstd::path::Path::new(stage_rel.0.as_str()).map_err(|_| failed("stage rel invalid".to_owned()))?;
-    let to = bstd::path::Path::new(final_rel.0.as_str()).map_err(|_| failed("final rel invalid".to_owned()))?;
-    if root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No).is_err() {
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(e.to_string()))?;
+    let from = bstd::path::Path::new(stage_rel.0.as_str()).map_err(|e| failed(e.to_string()))?;
+    let to = bstd::path::Path::new(final_rel.0.as_str()).map_err(|e| failed(e.to_string()))?;
+    if let Err(error) = root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No) {
         remove_tree_under_on(io, root, stage_rel.0.as_str(), alloc);
-        if !Path::new(&final_dir).is_dir() {
-            return Err(failed("could not publish cached package tree".to_owned()));
+        if !present()? {
+            return Err(failed(format!("could not publish cached package tree: {error}")));
         }
     }
     Ok(final_dir)
+}
+
+fn graph_unit<'g, 'u>(graph: &'g UnitGraph<'u>, id: UnitId) -> Result<&'g blaze_unit_graph::Unit<'u>, NativeUnitError> {
+    graph.units.get(id.index()).ok_or_else(|| NativeUnitError::Read {
+        path: "native build-script unit graph".to_owned(),
+        why: format!("missing unit {}", id.index()),
+    })
 }
 
 /// `script`'s outputs, run native and confined. `serves` is the unit it serves (its cfg is the
@@ -1016,7 +1107,6 @@ fn cached_mem_pkg_folder(
 /// error when no setting is given).
 /// `producers` are the runs of its `links` dependencies, each with its `links` (brief N8):
 /// `deps`' paths are resolved against them, laid read-only for the run.
-#[allow(clippy::too_many_arguments)]
 pub fn native_outputs<'a>(
     setting: &crate::script_unit::Setting<'_>,
     graph: &UnitGraph<'_>,
@@ -1029,7 +1119,7 @@ pub fn native_outputs<'a>(
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, NativeUnitError> {
-    let placement = NativePlacement { script, serves, because, target_cfg: &graph.units[serves.index()].cfg };
+    let placement = NativePlacement { script, serves, because, target_cfg: graph_unit(graph, serves)?.cfg.as_slice() };
     with alloc = alloc { native_outputs_in(setting, graph, placement, tree, root, deps, producers) }
 }
 
@@ -1039,6 +1129,56 @@ pub(crate) struct NativePlacement<'s, 'u> {
     pub(crate) serves: UnitId,
     pub(crate) because: UnitId,
     pub(crate) target_cfg: &'s [blaze_unit_graph::CfgAtom<'u>],
+}
+
+/// The pure tier has no native store, SDK, binary, or try-compile capability.
+/// Only the pinned version and replayable git questions are supported.
+pub struct SourceInputs<'s> {
+    pub target: &'s str,
+    pub host: &'s str,
+    pub c_mode: CMode,
+    pub spawn: &'s crate::spawn_route::SpawnSetting,
+    pub deadline: Duration,
+}
+
+pub fn source_outputs<'a>(
+    inputs: SourceInputs<'_>, graph: &UnitGraph<'_>, script: UnitId,
+    side_cfg: Option<&[blaze_unit_graph::CfgAtom<'_>]>,
+    tree: &Tree, root: &crate::script_sandbox::ScriptRoot, alloc: Alloc<'a>,
+) -> crate::patches::inproc_eval::InprocOutcome<ScriptRun<'a>> {
+    use crate::patches::inproc_eval::{BailReason, InprocOutcome};
+    let Some(unit) = graph.units.get(script.index()) else { return InprocOutcome::Bail(BailReason::Unsupported) };
+    let Some(serves) = crate::script_unit::served(graph, script) else { return InprocOutcome::Bail(BailReason::Unsupported) };
+    let Some(served) = graph.units.get(serves.index()) else { return InprocOutcome::Bail(BailReason::Unsupported) };
+    // No metadata or dependency mounts are available here. Reject even an
+    // unresolved edge instead of constructing a partial environment.
+    if !unit.deps.is_empty() || unit.links.is_some() || served.links.is_some()
+        || served.deps.iter().any(|dep| graph.units.get(dep.unit.index()).map_or(true, |dep| dep.links.is_some()))
+    {
+        return InprocOutcome::Bail(BailReason::BuildDependencies);
+    }
+    let target_cfg = side_cfg.unwrap_or(served.cfg.as_slice());
+    let name = unit.name.as_str();
+    let version = unit.version.as_str();
+    let features = with alloc = alloc { crate::module::sorted_unit_features(unit) };
+    let given = Given {
+        package: PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: None },
+        seen: root.seen(), features: unit.features.as_slice(), target_cfg, target: inputs.target, host: inputs.host, deps: &[],
+    };
+    let env = blaze_build_script::env(&given, alloc);
+    crate::script::source_run(
+        unit, served, target_cfg, features.as_slice(), false,
+        crate::comptime_script::TracedScript {
+            key: ContentId::of("blaze build script source 1", blaze_pins::RUST_TXT.as_bytes()),
+            package: &format!("{name} {version}"),
+            program: unit.root.as_str(), tree, root, env: &env,
+            deps: &dep_mount::DepViews::none(),
+            target: inputs.target, host: inputs.host, c_mode: inputs.c_mode,
+            pins: inputs.spawn.pins.as_ref(), table: &[], probes: None,
+            limits: RunLimits::STANDARD, deadline: inputs.deadline, fuel: blaze_comptime::Fuel::SCRIPT,
+        },
+        alloc,
+    )
 }
 
 pub(crate) fn native_outputs_in<'a>(
@@ -1051,21 +1191,41 @@ pub(crate) fn native_outputs_in<'a>(
     producers: &[(&str, &DepProducer)],
 ) -> Result<ScriptRun<'a>, NativeUnitError> using alloc: Alloc<'a> {
     let NativePlacement { script, serves, because, target_cfg } = placement;
-    let unit = &graph.units[script.index()];
+    let unit = graph_unit(graph, script)?;
     let (name, version) = (unit.name.as_str(), unit.version.as_str());
     let pkg = || format!("{name} {version}");
     let Some(native) = setting.native else {
-        let because = &graph.units[because.index()];
+        let because = graph_unit(graph, because)?;
         return Err(NativeUnitError::NoNativeSetting { package: pkg(), because: format!("{} {}", because.name.as_str(), because.version.as_str()) });
     };
-    if let Some(missing) = missing_native_host_tool(graph, script, setting.host, alloc) {
+    // Use the same grants for the preflight, the run key and execution. A malformed
+    // pin table cannot establish that all required tools were granted.
+    let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
+    let table = host_tools::host_tools(CLANG_JSON, setting.host, alloc).map_err(|e| pin(e.to_string()))?;
+    let tools = host_tools::granted(&table, name, alloc);
+    if native::closure_has_crate(graph, script, "cmake", alloc) && !tools.iter().any(|tool| tool.name == "cmake") {
+        return Err(NativeUnitError::MissingHostTool { package: pkg(), tool: "cmake" });
+    }
+    if let Some(missing) = host_tools::missing_for_target(CLANG_JSON, setting.host, name, alloc).map_err(|e| pin(e.to_string()))? {
         return Err(NativeUnitError::MissingHostTool { package: pkg(), tool: missing });
     }
 
-    let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-
-    // The script's features and the selected side's cfg feed every execution tier.
-    let serves_unit = &graph.units[serves.index()];
+    // Producer-bound calls already admitted a native module, including after
+    // a source refusal. Never reinterpret the checkout on that path.
+    if setting.producer.is_none() && deps.is_empty() && producers.is_empty() && unit.deps.is_empty()
+        && crate::script_unit::served(graph, script) == Some(serves)
+    {
+        let inputs = SourceInputs {
+            host: setting.host, target: setting.target, c_mode: setting.c_mode,
+            spawn: &setting.spawn_setting, deadline: native.deadline,
+        };
+        if let crate::patches::inproc_eval::InprocOutcome::Done(run) =
+            source_outputs(inputs, graph, script, Some(target_cfg), &tree, &root, alloc)
+        {
+            return Ok(run);
+        }
+    }
+    let features = crate::module::sorted_unit_features(unit);
     let facts = PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: unit.links.as_ref().map(|l| l.as_str()) };
     // Brief N8: the key holds each `links` value in the record's form (the wasm sight: a
     // function of the producers' records alone) and what the producers serve (`views.key`
@@ -1077,43 +1237,11 @@ pub(crate) fn native_outputs_in<'a>(
     for (dep, value) in deps.iter().zip(viewed.values.iter()) {
         keyed.push(DepMetadata { links: dep.links, key: dep.key, value: value.as_str() });
     }
-    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg, target: setting.target, host: setting.host, deps: &keyed };
+    let given = Given { package: facts, seen: root.seen(), features: unit.features.as_slice(), target_cfg, target: setting.target, host: setting.host, deps: &keyed };
     let env = blaze_build_script::env(&given, alloc);
 
-    // The engine can already have built the module. Direct callers can answer
-    // even on a cold module store. Never substitute source for a build dependency.
     let pkg_label = pkg();
-    let attempt = crate::script::source_run(
-        unit, serves_unit, target_cfg, &features,
-        // The lock digest also includes ordinary and dev dependencies.
-        // source_run checks the resolved build-script unit's own edges.
-        !deps.is_empty() || !producers.is_empty(),
-        crate::comptime_script::TracedScript {
-            key: ContentId::of("blaze build script source 1", blaze_pins::RUST_TXT.as_bytes()),
-            package: &pkg_label,
-            program: unit.root.as_str(),
-            tree: &tree,
-            root: &root,
-            env: &env,
-            deps: &viewed.views,
-            target: setting.target,
-            host: setting.host,
-            c_mode: setting.c_mode,
-            pins: setting.spawn_setting.pins.as_ref(),
-            table: &setting.table,
-            probes: setting.probes.as_ref(),
-            limits: RunLimits::STANDARD,
-            deadline: native.deadline,
-            fuel: blaze_comptime::Fuel::SCRIPT,
-        },
-        alloc,
-    );
-    match attempt {
-        crate::patches::inproc_eval::InprocOutcome::Done(run) => return Ok(run),
-        crate::patches::inproc_eval::InprocOutcome::Bail(_reason) => {}
-    }
-
-    let module = crate::script_unit::module_of_native_files(setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
+    let module = crate::script_unit::module_for_setting(setting, name, version, features.as_slice()).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
         package: pkg(),
         features: features.iter().map(|f| (*f).to_owned()).collect(),
         store: setting.store.display().to_string(),
@@ -1122,12 +1250,23 @@ pub(crate) fn native_outputs_in<'a>(
     let module = std::fs::canonicalize(&module).map_err(|e| NativeUnitError::Read { path: module.display().to_string(), why: e.to_string() })?;
     let module = module.to_str().ok_or_else(|| NativeUnitError::Read { path: module.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
     let program = format!("{module}/script.bin");
-    let module_digest = blaze_sha256::digest(&read_file(native.fs_root, &module, "script.bin")?);
+    let module_digest = read_file(native.fs_root, &module, "script.bin", blaze_sha256::digest)?;
+    if setting.producer.is_some() {
+        let matches = read_file(native.fs_root, &module, "bin-sha256", |bytes| {
+            core::str::from_utf8(bytes).map(|sha| blaze_hex::is_encoding(sha.trim(), &module_digest))
+        })?.map_err(|error| NativeUnitError::Read { path: format!("{module}/bin-sha256"), why: error.to_string() })?;
+        if !matches {
+            return Err(NativeUnitError::Read {
+                path: program,
+                why: "the native build script no longer matches bin-sha256".to_owned(),
+            });
+        }
+    }
 
     // D71: the host tools the table grants this package, each at its real path, by digest.
-    let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
-    let table = host_tools::host_tools(CLANG_JSON, setting.host, alloc).map_err(|e| pin(e.to_string()))?;
-    let tools = host_tools::granted(&table, name, alloc);
+    if setting.target != setting.host && !matches!(native.sysroot, Sysroot::Pinned { .. }) {
+        return Err(pin(format!("cross target {} requires a pinned sysroot, got host {}", setting.target, setting.host)));
+    }
     // Every granted program is keyed at its real path: the tool under its name, then each
     // program it starts under `<tool>+<path>` (sorted after the tool's own name, in the table's
     // sorted order); a shelf row's program (nm-row: nm, the shelf's llvm-nm) under the shelf.
@@ -1150,7 +1289,7 @@ pub(crate) fn native_outputs_in<'a>(
             return Err(NativeUnitError::ToolNotReal { package: pkg(), tool: tool.name.to_owned(), path: program.to_owned(), real: real.display().to_string() });
         }
         let (dir, file) = program.rsplit_once('/').unwrap_or(("/", program));
-        let digest = blaze_sha256::digest(&read_file(native.fs_root, if dir.is_empty() { "/" } else { dir }, file)?);
+        let digest = read_file(native.fs_root, if dir.is_empty() { "/" } else { dir }, file, blaze_sha256::digest)?;
         tool_keys.push(HostToolKey::of(tool, name.0.as_str(), digest));
     }
 
@@ -1161,7 +1300,8 @@ pub(crate) fn native_outputs_in<'a>(
                 .map_err(|e| NativeUnitError::Read { path: native.sdk.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
             let sdk_io = native.fs_root.world();
             let text = |file: &str| -> Result<String, NativeUnitError> {
-                String::from_utf8(read_file_on(sdk_io, &sdk_root, native.sdk, file)?).map_err(|_| NativeUnitError::Read { path: format!("{}/{file}", native.sdk), why: "it is not UTF-8".to_owned() })
+                read_file_on(sdk_io, &sdk_root, native.sdk, file, |bytes| core::str::from_utf8(bytes).map(str::to_owned))?
+                    .map_err(|e| NativeUnitError::Read { path: format!("{}/{file}", native.sdk), why: e.to_string() })
             };
             let (settings, built) = (text(blaze_apple_sdk::SETTINGS)?, text(blaze_apple_sdk::SYSTEM_VERSION)?);
             let (_, id) = blaze_apple_sdk::identity_of(&settings, &built).map_err(|why| NativeUnitError::Read { path: native.sdk.to_owned(), why: format!("{why}, which a native script's key holds (D69)") })?;
@@ -1185,14 +1325,15 @@ pub(crate) fn native_outputs_in<'a>(
             || !script_closure_is_pure_rust(graph, script, alloc)
             || !module_is_verified_safe(&module)?
         {
-            return Err(NativeUnitError::Shelf { shelf: native.shelf.to_owned() });
+            return Err(NativeUnitError::Shelf { shelf: native.shelf.to_owned(), error: None });
         }
         toolchain::clang_pin(CLANG_JSON, setting.host)
             .map_err(|e| pin(e.to_string()))?
             .sha256
     } else {
-        hex32(native.shelf.rsplit('/').next().unwrap_or(""))
-            .ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?
+        let digest = native.shelf.rsplit('/').next().unwrap_or("");
+        blaze_hex::decode_array::<32>(digest.as_bytes())
+            .map_err(|error| NativeUnitError::Shelf { shelf: native.shelf.to_owned(), error: Some(error) })?
     };
     let parts = NativeKeyParts { compiler, target: setting.target, sysroot: sysroot_key.0.as_str(), host_tools: &tool_keys };
     let probe_table = Table { rows: setting.table.as_slice() };
@@ -1204,11 +1345,31 @@ pub(crate) fn native_outputs_in<'a>(
         }
         None => probe_table.id(),
     };
+    // A traced script can execute a different artifact and observe a different C mode.
+    // Key the exact choice used below, including the bytes of the in-process library.
+    let tier = select_build_script_tier(&module)?;
+    let mut execution = blaze_ids::Hasher::new("blaze native script execution 1");
+    execution.id(&answers);
+    let c_mode = match tier {
+        BuildScriptExecTier::InProcVerifiedSafe => {
+            let digest = read_file(native.fs_root, &module, crate::comptime_script::INPROC_SCRIPT_LIB_FILE, blaze_sha256::digest)?;
+            execution.part(b"inproc").part(&digest);
+            setting.c_mode
+        }
+        BuildScriptExecTier::TracedConfinedChild => {
+            execution.part(b"traced");
+            setting.c_mode
+        }
+        BuildScriptExecTier::HermeticNative => {
+            execution.part(b"native");
+            CMode::Built
+        }
+    };
     let inputs = KeyInputs {
         module: module_digest,
         env: &env,
-        answers,
-        c_mode: CMode::Built,
+        answers: execution.finish(),
+        c_mode,
         limits: RunLimits::STANDARD,
         runner: runner_key(Runner::Native { because }, &parts),
     };
@@ -1221,7 +1382,7 @@ pub(crate) fn native_outputs_in<'a>(
     // - `InProcVerifiedSafe`: fast in-process traced execution (`comptime_script::run_traced_inproc`)
     // - `TracedConfinedChild`: OS-confined zero-ambient-FS FD-4 child (`comptime_script::run_traced`)
     // - `HermeticNative`: OS-confined `OUT_DIR`-only write jail (`native_script::run_script`)
-    match select_build_script_tier(&module)? {
+    match tier {
         tier @ (BuildScriptExecTier::InProcVerifiedSafe | BuildScriptExecTier::TracedConfinedChild) => {
             let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
             let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
@@ -1259,7 +1420,7 @@ pub(crate) fn native_outputs_in<'a>(
     // unique `run_key` (`<key_hex>-<cmd_id>-<seq>`) from the command's jobserver so concurrent
     // runs of the same build-script key (same command or separate processes) never collide on
     // `pkg/`, `out/`, `facts/`, or `deps/`.
-    let key_hex = hex(&base.0);
+    let key_hex = blaze_hex::Hex(&base.0);
     let (cmd_id, run_seq) = native.jobs.next_run_id();
     let run_key = format_scratch(alloc, format_args!("{key_hex}-{cmd_id}-{run_seq}"));
     let work_root = subdir_for_abs(native.fs_root, native.work).map_err(|e| NativeUnitError::Files {
@@ -1280,9 +1441,16 @@ pub(crate) fn native_outputs_in<'a>(
         // entirely when confined certification proves a smaller exact read set.
         Tree::Dir(dir) => {
             let ws_real = dir.path().to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: dir.path().display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            let seen_str = root.seen().to_string();
-            let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
-            let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
+            let rel = root.seen().folder();
+            let requested = dir.path().join(rel);
+            let pkg_path = std::fs::canonicalize(&requested).map_err(|e| NativeUnitError::Files {
+                package: pkg(), folder: requested.display().to_string(), why: e.to_string(),
+            })?;
+            if !pkg_path.starts_with(dir.path()) {
+                return Err(NativeUnitError::Files {
+                    package: pkg(), folder: requested.display().to_string(), why: "package resolves outside its workspace".to_owned(),
+                });
+            }
             let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
             (pkg_real, Some(ws_real), None)
         }
@@ -1505,11 +1673,16 @@ pub(crate) fn native_outputs_in<'a>(
         // trees need a coarse read for each name when certification cannot narrow the set.
         let ws_dir = subdir_for_abs(native.fs_root, ws_real)
             .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
-        let entries = listed_under(&ws_dir, ws_real)
+        let entries = listed_workspace_with_dirs(&ws_dir, ws_real, &tree, alloc)
             .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: e.to_string() })?;
-        reads.reserve(entries.len());
+        // File digests alone cannot invalidate a negative lookup when a new name appears.
+        reads.reserve(entries.len() + 1);
+        let root_listing = TreeRead::Listing.answer(&tree, "")
+            .map_err(|e| NativeUnitError::Files { package: pkg(), folder: ws_real.to_owned(), why: e.0 })?;
+        reads.push(Read { subject: "dir:".to_owned(), digest: root_listing });
         for entry in entries {
-            let subject = format!("file:{}", entry.name);
+            let kind = if entry.kind == bstd::fs::EntryKind::Dir { "dir" } else { "file" };
+            let subject = format!("{kind}:{}", entry.name);
             let digest = match answer_now(&tree, &subject) {
                 Ok(digest) => digest,
                 Err(e) => return Err(NativeUnitError::Files { package: pkg(), folder: package_dir, why: e.0 }),
@@ -1579,7 +1752,10 @@ fn resolve_rerun_path<'a>(raw: &str, ws_real: &str, pkg_rel: &str, out_dir: &str
         return RerunTarget::Escape;
     }
     if raw.starts_with('/') {
-        if strip_dir_prefix(raw, out_dir).is_some() {
+        if let Some(rest) = strip_dir_prefix(raw, out_dir) {
+            if rest.split('/').any(|part| part == "..") {
+                return RerunTarget::Escape;
+            }
             return RerunTarget::OutDir;
         }
         if let Some(rest) = strip_dir_prefix(raw, ws_real) {
@@ -1614,7 +1790,7 @@ fn join_rel<'a>(base: &str, sub: &str) -> GuardedString<'a> using alloc: Alloc<'
     }
 }
 
-fn cleanup_cert_dir(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, dir: &str) {
+fn cleanup_cert_dir(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, dir: &str, alloc: Alloc<'_>) {
     let sub = match subdir_for_abs(fs_root, dir) {
         Ok(sub) => sub,
         Err(err) => {
@@ -1622,7 +1798,7 @@ fn cleanup_cert_dir(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, dir: &str) {
             return;
         }
     };
-    let entries = match listed_under(&sub, dir) {
+    let entries = match list_files(&sub, dir, false, alloc, |_| true) {
         Ok(entries) => entries,
         Err(err) => {
             bstd::error::ignored(err, UnitIgnore::WorkCleanup);
@@ -1668,6 +1844,18 @@ pub fn certify_member_reads<'a>(
 
 type ReadSpec<'a> = (&'static str, GuardedString<'a>, Option<ContentId>);
 
+/// A failed observation disqualifies the narrow read set. Record the reason at its call site.
+#[track_caller]
+fn certification_observation<T, E>(result: Result<T, E>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            bstd::error::ignored(error, UnitIgnore::CertifyFallback);
+            None
+        }
+    }
+}
+
 fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec<'a, ReadSpec<'a>>> using alloc: Alloc<'a> {
     if input.ran.headers_read != 0 || !input.run.host_tools.is_empty() || !input.ran.outputs.errors.is_empty() {
         return None;
@@ -1703,7 +1891,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
     cert_guard.push_dir(cert_out_rel.0.as_str());
     let cert_facts = match input.shim {
         Some(shim) => {
-            let f = native_facts::prepare_with_probes(
+            let f = certification_observation(native_facts::prepare_with_probes(
                 shim,
                 input.work,
                 cert_key.0.as_str(),
@@ -1711,8 +1899,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 input.host,
                 input.table,
                 alloc,
-            )
-            .ok()?;
+            ))?;
             cert_guard.push_dir(format_scratch(alloc, format_args!("facts/{}", cert_key.0.as_str())).0.as_str());
             cert_guard.push_file(format_scratch(alloc, format_args!("facts/{}.lock", cert_key.0.as_str())).0.as_str());
             Some(f)
@@ -1723,19 +1910,19 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
     let certify = |run: &NativeScript<'_>| {
         let cert_rpc = match (&cert_facts, input.probes) {
             (Some(cf), Some(probes)) => {
-                Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
+                Some(certification_observation(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline))?)
             }
-            _ => None,
+            (None, None) | (None, Some(_)) | (Some(_), None) => None,
         };
         let cert_res = run_script(run, alloc);
         let cert_rpc_report = match cert_rpc {
-            Some(server) => Some(server.finish().ok()?),
+            Some(server) => Some(certification_observation(server.finish())?),
             None => None,
         };
-        cleanup_cert_dir(fs_root, &cert_out_dir);
-        let cert = cert_res.ok()?;
+        cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
+        let cert = certification_observation(cert_res)?;
         if let Some(ref cf) = cert_facts {
-            let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
+            let cert_asked = certification_observation(native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc))?;
             if !cert_asked.refused.is_empty()
                 || cert_asked.reads != input.asked.reads
                 || cert_asked.probes != input.asked.probes
@@ -1743,7 +1930,9 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 return None;
             }
         }
-        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs {
+        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs
+            || cert.rerun_if_changed.as_slice() != input.ran.rerun_if_changed.as_slice()
+        {
             return None;
         }
         Some(())
@@ -1755,7 +1944,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
             match resolve_rerun_path(raw.as_str(), input.ws_real, pkg_rel, input.out_dir) {
                 RerunTarget::OutDir => {}
                 RerunTarget::WorkspaceRoot | RerunTarget::Escape => {
-                    cleanup_cert_dir(fs_root, &cert_out_dir);
+                    cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                     return None;
                 }
                 RerunTarget::WorkspaceRel(rel) => candidates.push(rel),
@@ -1768,11 +1957,16 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
         let mut granted_dir_rels = Scratch::new();
         let mut specs: GuardedVec<'a, ReadSpec<'a>> = GuardedVec::new();
 
-        for same_path in candidates.chunk_by(|a, b| a.0.as_str() == b.0.as_str()) {
-            let rel_str = same_path[0].0.as_str();
+        let mut previous = None;
+        for rel_str in candidates.iter().map(|candidate| candidate.0.as_str()) {
+            if previous == Some(rel_str) {
+                continue;
+            }
+            previous = Some(rel_str);
             match TreeRead::File.answer(input.tree, rel_str) {
-                Err(_) => {
-                    cleanup_cert_dir(fs_root, &cert_out_dir);
+                Err(error) => {
+                    bstd::error::ignored(error, UnitIgnore::CertifyFallback);
+                    cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                     return None;
                 }
                 Ok(None) => {
@@ -1780,10 +1974,10 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 }
                 Ok(Some(digest)) if digest == NOT_A_FILE => {
                     if !input.tree.is_direct(rel_str) {
-                        cleanup_cert_dir(fs_root, &cert_out_dir);
+                        cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                         return None;
                     }
-                    let listing = TreeRead::Listing.answer(input.tree, rel_str).ok()?;
+                    let listing = certification_observation(TreeRead::Listing.answer(input.tree, rel_str))?;
                     specs.push(("dir:", GuardedString::from_str(rel_str), listing));
                     let full_dir = format_scratch(alloc, format_args!("{}/{rel_str}", input.ws_real));
                     let sub_cap = match subdir_for_abs(fs_root, full_dir.0.as_str()) {
@@ -1793,23 +1987,23 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                             return None;
                         }
                     };
-                    let (sub_dirs, sub_files) = walk_tree(&sub_cap, alloc)?;
+                    let (sub_dirs, sub_files) = certification_observation(walk_tree(&sub_cap, alloc))?;
                     for sub in sub_dirs.iter() {
                         let sub_rel = join_rel(rel_str, sub.0.as_str());
                         if !input.tree.is_direct(sub_rel.as_str()) {
-                            cleanup_cert_dir(fs_root, &cert_out_dir);
+                            cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                             return None;
                         }
-                        let sub_listing = TreeRead::Listing.answer(input.tree, sub_rel.as_str()).ok()?;
+                        let sub_listing = certification_observation(TreeRead::Listing.answer(input.tree, sub_rel.as_str()))?;
                         specs.push(("dir:", sub_rel, sub_listing));
                     }
                     for file in sub_files.iter() {
                         let file_rel = join_rel(rel_str, file.0.as_str());
                         if !input.tree.is_direct(file_rel.as_str()) {
-                            cleanup_cert_dir(fs_root, &cert_out_dir);
+                            cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                             return None;
                         }
-                        let file_digest = TreeRead::File.answer(input.tree, file_rel.as_str()).ok()?;
+                        let file_digest = certification_observation(TreeRead::File.answer(input.tree, file_rel.as_str()))?;
                         specs.push(("file:", file_rel, file_digest));
                     }
                     granted_dirs.push(full_dir);
@@ -1817,7 +2011,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 }
                 Ok(Some(digest)) => {
                     if !input.tree.is_direct(rel_str) {
-                        cleanup_cert_dir(fs_root, &cert_out_dir);
+                        cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                         return None;
                     }
                     confined_files.push(guard(CapString::from_str(rel_str), alloc));
@@ -1846,7 +2040,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 }
             }
             if !anchored {
-                cleanup_cert_dir(fs_root, &cert_out_dir);
+                cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
                 return None;
             }
         }
@@ -1887,7 +2081,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
             ..*input.run
         };
         certify(&cert_run)?;
-        let pkg_listing = TreeRead::Listing.answer(input.tree, pkg_rel).ok()?;
+        let pkg_listing = certification_observation(TreeRead::Listing.answer(input.tree, pkg_rel))?;
         let pkg_cap = match subdir_for_abs(fs_root, input.pkg_real) {
             Ok(dir) => dir,
             Err(err) => {
@@ -1895,15 +2089,15 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
                 return None;
             }
         };
-        let (sub_dirs, sub_files) = walk_tree(&pkg_cap, alloc)?;
-        let mut out = GuardedVec::with_capacity(1 + sub_dirs.len() + sub_files.len());
+        let (sub_dirs, sub_files) = certification_observation(walk_tree(&pkg_cap, alloc))?;
+        let mut out = GuardedVec::with_capacity((1 + sub_dirs.len() + sub_files.len()).min(4096));
         out.push(("dir:", GuardedString::from_str(pkg_rel), pkg_listing));
         for sub in sub_dirs.iter() {
             let sub_rel = join_rel(pkg_rel, sub.0.as_str());
             if !input.tree.is_direct(sub_rel.as_str()) {
                 return None;
             }
-            let listing = TreeRead::Listing.answer(input.tree, sub_rel.as_str()).ok()?;
+            let listing = certification_observation(TreeRead::Listing.answer(input.tree, sub_rel.as_str()))?;
             out.push(("dir:", sub_rel, listing));
         }
         for file in sub_files.iter() {
@@ -1911,18 +2105,19 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
             if !input.tree.is_direct(file_rel.as_str()) {
                 return None;
             }
-            let digest = TreeRead::File.answer(input.tree, file_rel.as_str()).ok()?;
+            let digest = certification_observation(TreeRead::File.answer(input.tree, file_rel.as_str()))?;
             out.push(("file:", file_rel, digest));
         }
         return Some(out);
     }
 
-    cleanup_cert_dir(fs_root, &cert_out_dir);
+    cleanup_cert_dir(fs_root, &cert_out_dir, alloc);
     None
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::TestValue as _;
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
@@ -1938,7 +2133,29 @@ pub(crate) mod tests {
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
-    use crate::guarded::graph_column;
+    use blaze_unit_graph::scratch as graph_column;
+
+    #[test]
+    fn cached_package_rechecks_nested_bytes_and_empty_directories() {
+        let work = std::env::temp_dir().join(format!("blaze-pkg-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).required("work");
+        let work = work.canonicalize().required("canonical work");
+        let (io, fs_root) = crate::record::native_fs_root_for_test(&work).required("fs root");
+        let name = work.to_str().required("utf8");
+        let root = crate::record::subdir_for_abs(&fs_root, name).required("work root");
+        let files = [("sub/.input".to_owned(), b"abc".to_vec())];
+        let cached = || super::cached_mem_pkg_folder(&io, &root, name, "run", "pkg", &files, blaze_own::testing::heap().alloc());
+        let folder = cached().required("publish");
+        assert_eq!(cached().required("hit"), folder);
+        let nested = std::path::Path::new(&folder).join("sub/.input");
+        std::fs::write(&nested, b"xyz").required("mutate");
+        assert!(cached().is_err());
+        std::fs::write(&nested, b"abc").required("restore");
+        std::fs::create_dir(std::path::Path::new(&folder).join(".extra")).required("empty dir");
+        assert!(cached().is_err());
+        std::fs::remove_dir_all(work).required("cleanup");
+    }
 
     pub(crate) fn unit_text(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())
@@ -1953,7 +2170,7 @@ pub(crate) mod tests {
             kind,
             for_host: true,
             feature_side: blaze_unit_graph::HostFeatureSide::Target,
-            edition: PackageEdition::of_manifest("2021").expect("an edition"),
+            edition: PackageEdition::of_manifest("2021").required("an edition"),
             crate_name: unit_text(name),
             root: unit_text("build.rs"),
             features: graph_column(alloc),
@@ -2067,11 +2284,42 @@ pub(crate) mod tests {
         assert!(matches!(resolved("/repo/mainnet-network-identity.json"), super::RerunTarget::WorkspaceRel(path) if path.0.as_str() == "mainnet-network-identity.json"));
         assert!(matches!(resolved("/workspace/crates/chainspec/build.rs"), super::RerunTarget::WorkspaceRel(path) if path.0.as_str() == "crates/chainspec/build.rs"));
         assert!(matches!(resolved("/work/out/abc/gen.rs"), super::RerunTarget::OutDir));
+        assert!(matches!(resolved("/work/out/abc/../input.rs"), super::RerunTarget::Escape));
         assert!(matches!(resolved("/repo"), super::RerunTarget::WorkspaceRoot));
         assert!(matches!(resolved("../.."), super::RerunTarget::WorkspaceRoot));
         assert!(matches!(resolved("../../../outside.txt"), super::RerunTarget::Escape));
         assert!(matches!(resolved("/etc/passwd"), super::RerunTarget::Escape));
         assert!(matches!(resolved(""), super::RerunTarget::Escape));
+    }
+
+    #[test]
+    fn archive_only_scripts_cannot_be_replaced_by_an_interpretable_source() {
+        use crate::patches::inproc_eval::{BailReason, InprocOutcome};
+        let alloc = blaze_own::testing::heap().alloc();
+        let tree = crate::script_sandbox::mem_tree([
+            ("build.rs", b"fn main() {}".as_slice()),
+            ("extra.rs", b"".as_slice()),
+        ], "", None);
+        let spawn = crate::spawn_route::SpawnSetting::off();
+        let host = "aarch64-apple-darwin";
+        for (name, version) in [
+            ("crossbeam-deque", "0.8.8"), ("crossbeam-epoch", "0.9.21"),
+            ("zmij", "1.0.23"), ("encoding_rs", "0.8.44"),
+        ] {
+            let mut build = unit(name, UnitKind::BuildScript, &[], None);
+            let mut served = unit(name, UnitKind::Lib, &[], Some(0));
+            build.version = unit_text(version);
+            served.version = unit_text(version);
+            let graph = unit_graph(Resolver::V2, [build, served]);
+            let inputs = super::SourceInputs {
+                host, target: host, c_mode: CMode::Deferred, spawn: &spawn,
+                deadline: crate::native_setting::NATIVE_RUN_DEADLINE,
+            };
+            let result = super::source_outputs(
+                inputs, &graph, UnitId(0), None, &tree, &crate::script_sandbox::ScriptRoot::package(), alloc,
+            );
+            assert!(matches!(result, InprocOutcome::Bail(BailReason::Unsupported)), "{name}");
+        }
     }
 
     #[test]
@@ -2095,14 +2343,14 @@ pub(crate) mod tests {
         let store = std::env::temp_dir().join(format!("blaze-nu-missing-{}", std::process::id()));
         let work = store.join("work");
         let _ = std::fs::remove_dir_all(&store);
-        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&work).required("work");
         let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
-            work: work.to_str().expect("utf8"),
-            workers: core::num::NonZeroU32::new(1).expect("nz"),
+            work: work.to_str().required("utf8"),
+            workers: core::num::NonZeroU32::new(1).required("nz"),
             id: std::process::id(),
         })
-        .expect("jobserver");
-        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work).expect("fs root");
+        .required("jobserver");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work).required("fs root");
         let make_setting = |host: &'static str, sysroot| crate::script_unit::Setting {
             store: store.as_path(),
             target: host,
@@ -2123,7 +2371,7 @@ pub(crate) mod tests {
                 sdk_extra_reads: super::Rpaths(""),
                 sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
                 sysroot,
-                work: work.to_str().expect("utf8"),
+                work: work.to_str().required("utf8"),
                 deadline: core::time::Duration::from_secs(60),
                 jobs: &jobs,
                 shim: None,
@@ -2163,31 +2411,35 @@ pub(crate) mod tests {
 
         // A supported script needs no module. Refusal must still require the
         // binary even when the script already emitted a valid instruction.
-        let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("runtime");
+        let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).required("runtime");
         let side_cfg = [CfgAtom::pair("target_os", "linux", alloc)];
-        let run_source = |source: &str| {
+        let run_source = |setting: &crate::script_unit::Setting<'_>, source: &str| {
             let tree = crate::script_sandbox::mem_tree([("build.rs", source.as_bytes())], "", None);
             crate::script_unit::outputs_given(
-                &runtime, &linux_setting, &graph, UnitId(8), Some(&side_cfg), tree,
+                &runtime, setting, &graph, UnitId(8), Some(&side_cfg), tree,
                 crate::script_sandbox::ScriptRoot::package(), &[], alloc,
             )
         };
         // Only the selected side has target_os. Dropping side_cfg would bail
         // at unwrap() and incorrectly require a compiled module.
-        let run = run_source(r#"fn main() {
+        let run = run_source(&linux_setting, r#"fn main() {
             let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
             println!("cargo:rustc-env=SOURCE={os}");
-        }"#).expect("source run");
+        }"#).required("source run");
         assert_eq!(run.outputs.env.len(), 1);
         assert_eq!(run.outputs.env[0].0.as_str(), "SOURCE");
         assert_eq!(run.outputs.env[0].1.as_str(), "linux");
-        let refused = run_source(r#"fn main() {
+        let refused = run_source(&linux_setting, r#"fn main() {
             println!("cargo:rustc-env=SOURCE=yes");
             let out = std::env::var_os("OUT_DIR");
         }"#);
         assert!(matches!(refused, Err(crate::script_unit::UnitScriptError::Native(super::NativeUnitError::NoModule { .. }))));
+        let mut admitted = make_setting(LINUX, blaze_build_script::toolchain::Sysroot::LinuxHost);
+        admitted.producer = Some("0000000000000000000000000000000000000000000000000000000000000000");
+        let refused = run_source(&admitted, "fn main() {}");
+        assert!(matches!(refused, Err(crate::script_unit::UnitScriptError::Native(super::NativeUnitError::NoModule { .. }))));
 
-        jobs.end().expect("end jobs");
+        jobs.end().required("end jobs");
         let _ = std::fs::remove_dir_all(&store);
     }
 
@@ -2198,20 +2450,20 @@ pub(crate) mod tests {
         let work = base.join(blaze_paths::home::NATIVE_WORK).join("check");
         let shelf = base.join(blaze_paths::home::TOOLCHAIN).join("clang/deadbeef");
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&work).expect("work with spaces");
-        std::fs::create_dir_all(shelf.join("bin")).expect("shelf bin");
-        std::fs::write(shelf.join("bin/lld"), b"").expect("shelf lld");
+        std::fs::create_dir_all(&work).required("work with spaces");
+        std::fs::create_dir_all(shelf.join("bin")).required("shelf bin");
+        std::fs::write(shelf.join("bin/lld"), b"").required("shelf lld");
         let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
-            work: work.to_str().expect("utf8"),
-            workers: core::num::NonZeroU32::new(1).expect("nz"),
+            work: work.to_str().required("utf8"),
+            workers: core::num::NonZeroU32::new(1).required("nz"),
             id: std::process::id(),
         })
-        .expect("jobserver");
-        let work_canon = work.canonicalize().expect("canon work");
-        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work_canon).expect("fs root");
-        let work_root = crate::record::subdir_for_abs(&fs_root, work_canon.to_str().expect("utf8")).expect("work root");
+        .required("jobserver");
+        let work_canon = work.canonicalize().required("canon work");
+        let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work_canon).required("fs root");
+        let work_root = crate::record::subdir_for_abs(&fs_root, work_canon.to_str().required("utf8")).required("work root");
         let native = super::NativeSetting {
-            shelf: shelf.to_str().expect("utf8"),
+            shelf: shelf.to_str().required("utf8"),
             sdk: "/usr",
             sdk_extra: None,
             sdk_lib: Some("/usr/lib/aarch64-linux-gnu"),
@@ -2221,7 +2473,7 @@ pub(crate) mod tests {
             sdk_extra_reads: super::Rpaths(""),
             sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
             sysroot: blaze_build_script::toolchain::Sysroot::LinuxHost,
-            work: work_canon.to_str().expect("utf8"),
+            work: work_canon.to_str().required("utf8"),
             deadline: core::time::Duration::from_secs(60),
             jobs: &jobs,
             shim: None,
@@ -2248,10 +2500,10 @@ pub(crate) mod tests {
                 "staged clang.cfg path for CCC_OVERRIDE_OPTIONS must be whitespace-free: {}",
                 cfg_path.0.as_str()
             );
-            let cfg_text = std::fs::read_to_string(cfg_path.0.as_str()).expect("read staged clang.cfg");
+            let cfg_text = std::fs::read_to_string(cfg_path.0.as_str()).required("read staged clang.cfg");
             assert!(cfg_text.contains(native.shelf), "quoted shelf path with spaces must be preserved in clang.cfg: {cfg_text}");
             assert!(cfg_text.contains("\"--gcc-install-dir=/usr/lib/gcc/aarch64-linux-gnu/13\"\n"), "gcc_lib_dir must be written: {cfg_text}");
-            staged_dir_path = std::path::Path::new(cfg_path.0.as_str()).parent().expect("parent").to_path_buf();
+            staged_dir_path = std::path::Path::new(cfg_path.0.as_str()).parent().required("parent").to_path_buf();
             assert_ne!(
                 staged_dir_path.parent(),
                 Some(std::path::Path::new("/tmp")),
@@ -2260,13 +2512,13 @@ pub(crate) mod tests {
             );
             #[cfg(unix)]
             {
-                let mode = std::fs::symlink_metadata(&staged_dir_path).expect("staged dir meta").mode() & 0o777;
+                let mode = std::fs::symlink_metadata(&staged_dir_path).required("staged dir meta").mode() & 0o777;
                 assert_eq!(mode, 0o700, "fallback clang.cfg staging dir must be mode 0700, got {mode:#o}");
             }
             assert!(staged_dir_path.join("ld.lld").exists(), "ld.lld symlink staged beside clang.cfg");
         }
         assert!(!staged_dir_path.exists(), "RunWorkGuard drop must remove external clang.cfg staging dir");
-        jobs.end().expect("end jobs");
+        jobs.end().required("end jobs");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2278,15 +2530,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let shared_dir = root.join("world-writable");
         let private_dir = root.join("private-0700");
-        std::fs::create_dir_all(&shared_dir).expect("shared dir");
-        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).expect("0755");
+        std::fs::create_dir_all(&shared_dir).required("shared dir");
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).required("0755");
         let mut b = std::fs::DirBuilder::new();
         b.recursive(false).mode(0o700);
-        b.create(&private_dir).expect("private 0700 dir");
+        b.create(&private_dir).required("private 0700 dir");
 
-        let shared_s = shared_dir.to_str().expect("utf8");
-        let private_s = private_dir.to_str().expect("utf8");
-        let my_uid = std::fs::symlink_metadata(&private_dir).expect("private meta").uid();
+        let shared_s = shared_dir.to_str().required("utf8");
+        let private_s = private_dir.to_str().required("utf8");
+        let my_uid = std::fs::symlink_metadata(&private_dir).required("private meta").uid();
 
         // 1. Non-private (0o755) parent and whitespace parent are skipped; private 0o700 owned by
         //    `my_uid` succeeds.
@@ -2298,27 +2550,27 @@ pub(crate) mod tests {
             )
         })
         .ok()
-        .expect("private 0700 parent must succeed");
+        .required("private 0700 parent must succeed");
         assert_eq!(base.0.as_str(), private_s);
         let created = private_dir.join(rel.0.as_str());
-        assert_eq!(std::fs::symlink_metadata(&created).expect("meta").mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(&created).required("meta").mode() & 0o777, 0o700);
 
         // 2. Subsequent call creates a distinct atomic dir without touching the earlier one.
-        std::fs::write(created.join("sentinel"), b"keep").expect("sentinel");
-        let (base2, rel2) = (with alloc = alloc { super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", my_uid) }).ok().expect("second dir");
+        std::fs::write(created.join("sentinel"), b"keep").required("sentinel");
+        let (base2, rel2) = (with alloc = alloc { super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", my_uid) }).ok().required("second dir");
         assert_eq!(base2.0.as_str(), private_s);
         assert_ne!(rel.0.as_str(), rel2.0.as_str());
-        assert_eq!(std::fs::read(created.join("sentinel")).expect("sentinel intact"), b"keep");
+        assert_eq!(std::fs::read(created.join("sentinel")).required("sentinel intact"), b"keep");
 
         // 3. A mode-0700 parent owned by a different uid is refused loudly.
         let wrong_uid = my_uid.wrapping_add(1);
         let uid_err = (with alloc = alloc { super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", wrong_uid) }).err()
-            .expect("mode-0700 directory owned by another uid must be refused");
+            .required("mode-0700 directory owned by another uid must be refused");
         assert!(uid_err.0.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", uid_err.0.as_str());
 
         // 4. When only shared/world-writable or whitespace paths are offered, refuses loudly.
         let err = (with alloc = alloc { super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", my_uid) }).err()
-            .expect("must refuse when no private whitespace-free parent exists");
+            .required("must refuse when no private whitespace-free parent exists");
         assert!(err.0.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.0.as_str());
         let _ = std::fs::remove_dir_all(&root);
     }

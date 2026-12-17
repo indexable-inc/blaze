@@ -31,7 +31,10 @@
 //! The lines are the test's own format strings, moved: one phrase of `REACHABLE:`, the test's
 //! `his main`, is the caller's [`Ask::label`], and the test passes exactly `his main`.
 
-use super::*;
+use super::{
+    Alloc, Body, BuildOrder, CheckFail, Checked, Consts, First, Front2, Front2Program, LibKey, Names,
+    Prepares, Reached, Records, SourceFile, Spelling, Start, Starts, Store, check_body, reach_all,
+};
 
 use crate::front2::body::lower_fn;
 
@@ -245,7 +248,7 @@ fn write_cut(out: &mut dyn fmt::Write, what: &dyn fmt::Display, alloc: Alloc<'_>
 fn classes_of<'a, 's, T: Copy>(
     examples: impl Iterator<Item = (&'s str, T)>,
     alloc: Alloc<'a>,
-) -> Covariant<'a, Vec<(&'s str, usize, T)>> {
+) -> Result<Covariant<'a, Vec<(&'s str, usize, T)>>, fmt::Error> {
     let mut by_class = Covariant::new(Map::new(), alloc);
     let mut classes = Covariant::new(Vec::new(), alloc);
     with alloc = alloc {
@@ -254,11 +257,11 @@ fn classes_of<'a, 's, T: Copy>(
             if at == classes.len() {
                 classes.push((class, 1usize, example));
             } else {
-                classes[at].1 += 1;
+                classes.as_mut_slice().get_mut(at).ok_or(fmt::Error)?.1 += 1;
             }
         }
     }
-    classes
+    Ok(classes)
 }
 
 /// The walk of `world` from `ask`'s roots, its report written to `out` (module docs), `hooks`'
@@ -334,13 +337,15 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
     };
     let mut checked = with alloc = alloc { Covariant::new(Vec::with_capacity(walked.len()), alloc) };
     for (&i, scope) in walked.iter().zip(scopes.iter()) {
-        with alloc = alloc { checked.push(check_body(&mut records, &mains[i], scope)); }
+        let body = mains.as_slice().get(i).ok_or(fmt::Error)?;
+        with alloc = alloc { checked.push(check_body(&mut records, body, scope)); }
     }
     for (&i, c) in walked.iter().zip(checked.iter()) {
         match c {
             Ok(_) => counts.roots_checked += 1,
             Err(e) => {
-                write!(out, "ROOT NOT CHECKED (walked on from its calls by name): {}: ", shown(mains[i].item))?;
+                let body = mains.as_slice().get(i).ok_or(fmt::Error)?;
+                write!(out, "ROOT NOT CHECKED (walked on from its calls by name): {}: ", shown(body.item))?;
                 write_cut(out, e, alloc)?;
                 out.write_str("\n")?;
             }
@@ -359,15 +364,15 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
             .zip(checked.iter_mut())
             .zip(scopes.iter())
             .map(|((&i, c), scope)| {
-                let body = &mains[i];
+                let body = mains.as_slice().get(i).ok_or(fmt::Error)?;
                 let first = match (c, read) {
                     (Ok(done), RootRead::Callees) => First::Checked(done),
                     (Ok(done), RootRead::Whole) => First::CheckedBody(body, done),
-                    (Err(_), _) => First::Unchecked(body),
+                    (Err(_), RootRead::Callees | RootRead::Whole) => First::Unchecked(body),
                 };
-                Start { owner: body.owner, first, scope }
+                Ok(Start { owner: body.owner, first, scope })
             })
-            .collect();
+            .collect::<Result<_, fmt::Error>>()?;
         reach_all(&mut records, prepared, starts, &[], crate::front2::reach::Within::ALL)
     };
     let ok = census.fns.iter().filter(|(_, r)| matches!(r, Reached::Checked)).count();
@@ -394,7 +399,7 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
         } else {
             None
         }
-    }), alloc);
+    }), alloc)?;
     // A stable order with no buffer of the sort's own: each class's first place breaks a tie.
     let mut order = with alloc = alloc { Covariant::new(Vec::with_capacity(causes.len()), alloc) };
     for (at, c) in causes.iter().enumerate() {
@@ -402,7 +407,7 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
     }
     order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     for &(_, at) in order.iter() {
-        let (class, n, (k, detail)) = causes[at];
+        let &(class, n, (k, detail)) = causes.as_slice().get(at).ok_or(fmt::Error)?;
         write!(out, "  {n} x {class}; the first: ")?;
         match records.keys.library_in(records.names, k) {
             Some(l) => write!(out, "{}: {detail}\n", shown(l))?,
@@ -420,7 +425,8 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
         BuildFrom::Roots => {
             let mut from = with alloc = alloc { Covariant::new(Vec::with_capacity(walked.len()), alloc) };
             for &i in walked.iter() {
-                with alloc = alloc { from.push(mains[i].item); }
+                let body = mains.as_slice().get(i).ok_or(fmt::Error)?;
+                with alloc = alloc { from.push(body.item); }
             }
             Front2Program::make_from(names, world.survey_frame, world.sources, Some(&mut left_out), Starts::Tests(&from), world.body_sources, alloc).map(|made| made.program)
         }
@@ -444,7 +450,7 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
                         left_out.len()
                     )?;
                     counts.builds = Some(BuildCounts { built: survey.built, tried: survey.tried, no_instance: survey.no_instance.len(), left_out: left_out.len() });
-                    let mut classes = classes_of(refused.iter().map(|(f, class)| (&**class, &**f)), alloc);
+                    let mut classes = classes_of(refused.iter().map(|(f, class)| (&**class, &**f)), alloc)?;
                     // By count, then the class's text: no two classes are equal.
                     classes.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
                     for (class, n, first) in classes.iter() {

@@ -19,7 +19,7 @@ use core::iter::Peekable;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, Tokens, tokenize};
 use edition::BlazeEdition;
 
-use crate::{FileMarks, Level, Levels, Rule, RuleSet, Scope, TestBits};
+use crate::{FileMarks, Level, Levels, Rule, RuleMask, RuleSet, Scope, TestBits};
 
 /// The level an inner lint attribute sets (Rust's lint levels; `#![expect(..)]` reads as
 /// `allow`: whether the expectation was met is not checked here).
@@ -37,37 +37,43 @@ pub enum LevelSet {
 /// to lower (Rust's E0453); the `forbid` stands for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct LintLevels {
-    allow: u128,
-    warn: u128,
-    deny: u128,
-    forbid: u128,
-    refused: u128,
+    allow: RuleMask,
+    warn: RuleMask,
+    deny: RuleMask,
+    forbid: RuleMask,
+    refused: RuleMask,
 }
 
 impl LintLevels {
     /// No level set.
-    pub const NONE: LintLevels = LintLevels { allow: 0, warn: 0, deny: 0, forbid: 0, refused: 0 };
+    pub const NONE: LintLevels = LintLevels {
+        allow: RuleMask::EMPTY,
+        warn: RuleMask::EMPTY,
+        deny: RuleMask::EMPTY,
+        forbid: RuleMask::EMPTY,
+        refused: RuleMask::EMPTY,
+    };
 
     /// `self` with `level` set for the rules of `bits`: each leaves the mask it was in. A rule
     /// `self` forbids keeps `forbid`, and an attempt to lower it is kept in `refused`.
-    pub const fn set(self, bits: u128, level: LevelSet) -> LintLevels {
+    pub const fn set(self, bits: RuleMask, level: LevelSet) -> LintLevels {
         let lowered = match level {
-            LevelSet::Forbid => 0,
-            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits & self.forbid,
+            LevelSet::Forbid => RuleMask::EMPTY,
+            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits.intersect(self.forbid),
         };
-        let bits = bits & !lowered;
+        let bits = bits.without(lowered);
         let mut out = LintLevels {
-            allow: self.allow & !bits,
-            warn: self.warn & !bits,
-            deny: self.deny & !bits,
-            forbid: self.forbid & !bits,
-            refused: self.refused | lowered,
+            allow: self.allow.without(bits),
+            warn: self.warn.without(bits),
+            deny: self.deny.without(bits),
+            forbid: self.forbid.without(bits),
+            refused: self.refused.union(lowered),
         };
         match level {
-            LevelSet::Allow => out.allow |= bits,
-            LevelSet::Warn => out.warn |= bits,
-            LevelSet::Deny => out.deny |= bits,
-            LevelSet::Forbid => out.forbid |= bits,
+            LevelSet::Allow => out.allow = out.allow.union(bits),
+            LevelSet::Warn => out.warn = out.warn.union(bits),
+            LevelSet::Deny => out.deny = out.deny.union(bits),
+            LevelSet::Forbid => out.forbid = out.forbid.union(bits),
         }
         out
     }
@@ -76,19 +82,18 @@ impl LintLevels {
     /// root's): `inner`'s set over `self`'s, each rule's inner level winning but over a `forbid`.
     pub const fn under(self, inner: LintLevels) -> LintLevels {
         let out = self.set(inner.allow, LevelSet::Allow).set(inner.warn, LevelSet::Warn).set(inner.deny, LevelSet::Deny).set(inner.forbid, LevelSet::Forbid);
-        LintLevels { refused: out.refused | inner.refused, ..out }
+        LintLevels { refused: out.refused.union(inner.refused), ..out }
     }
 
     /// The level set for `rule`, if any attribute names it.
     pub const fn of(&self, rule: Rule) -> Option<LevelSet> {
-        let bit = rule.bit();
-        if self.forbid & bit != 0 {
+        if self.forbid.contains(rule) {
             Some(LevelSet::Forbid)
-        } else if self.deny & bit != 0 {
+        } else if self.deny.contains(rule) {
             Some(LevelSet::Deny)
-        } else if self.warn & bit != 0 {
+        } else if self.warn.contains(rule) {
             Some(LevelSet::Warn)
-        } else if self.allow & bit != 0 {
+        } else if self.allow.contains(rule) {
             Some(LevelSet::Allow)
         } else {
             None
@@ -97,7 +102,7 @@ impl LintLevels {
 
     /// Whether a `forbid` of `rule` refused an attribute that tried to lower it (E0453).
     pub const fn refused(&self, rule: Rule) -> bool {
-        self.refused & rule.bit() != 0
+        self.refused.contains(rule)
     }
 
     /// The canonical bytes of the levels, for a key: the five masks in a fixed order.
@@ -105,20 +110,26 @@ impl LintLevels {
         let masks = [self.allow, self.warn, self.deny, self.forbid, self.refused];
         let mut out = [0u8; LintLevels::KEY_BYTES];
         let mut mask = 0;
-        // Bounded: one turn per mask, sixteen per mask's bytes.
+        // Each mask is encoded low word first, little endian within each word.
+        let mut at = 0;
         while mask < masks.len() {
-            let bytes = masks[mask].to_le_bytes();
-            let mut at = 0;
-            while at < bytes.len() {
-                out[mask * 16 + at] = bytes[at];
-                at += 1;
+            let mut word = 0;
+            while word < masks[mask].0.len() {
+                let bytes = masks[mask].0[word].to_le_bytes();
+                let mut byte = 0;
+                while byte < bytes.len() {
+                    out[at] = bytes[byte];
+                    byte += 1;
+                    at += 1;
+                }
+                word += 1;
             }
             mask += 1;
         }
         out
     }
 
-    pub const KEY_BYTES: usize = 5 * 16;
+    pub const KEY_BYTES: usize = 5 * (RuleMask::BITS / 8);
 }
 
 /// What a module file is under ([`RootMarks::inherited`] of the file that declares it: its crate
@@ -159,8 +170,8 @@ impl CrateMarks {
 pub struct MarksKey(pub [u8; MarksKey::BYTES]);
 
 impl MarksKey {
-    /// The levels ([`LintLevels::key`]), eight flags in one byte, the file marks (two bytes).
-    pub const BYTES: usize = LintLevels::KEY_BYTES + 1 + 2;
+    /// The levels ([`LintLevels::key`]), eight flags in one byte, the file marks (four bytes).
+    pub const BYTES: usize = LintLevels::KEY_BYTES + 1 + 4;
 }
 
 /// The marks of one file's top: what its inner attributes say.
@@ -214,6 +225,19 @@ impl RootMarks {
     /// are passed over; the first token that does not start an inner attribute ends the read.
     /// An attribute this does not know (`#![feature(..)]`, `#![cfg_attr(..)]`) marks nothing.
     pub fn read(text: &str) -> RootMarks {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // A script's shebang is outside the token stream. Distinguish it from #![..]
+        // even when whitespace or a comment separates the bang from the bracket.
+        let text = if let Some(rest) = text.strip_prefix("#!") {
+            let mut tokens = Sig { text: rest, pos: 0, tokens: tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) };
+            if matches!(tokens.next(), Some((TokenKind::OpenBracket, _))) {
+                text
+            } else {
+                text.split_once('\n').map_or("", |(_, tail)| tail)
+            }
+        } else {
+            text
+        };
         let mut marks = RootMarks::NONE;
         let mut sig = Sig { text, pos: 0, tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) }.peekable();
         // Bounded: each turn reads one inner attribute of the text, or ends the loop.
@@ -258,7 +282,10 @@ impl RootMarks {
     /// are equal. The rules they add ([`RootMarks::rules`]) and the levels they give
     /// ([`RootMarks::levels`]) are a function of it, so a key that has it covers them.
     pub const fn key(&self) -> MarksKey {
-        const _: () = assert!(Rule::COUNT < 128, "LintLevels holds a rule's bit in a u128 mask");
+        const fn flag(value: bool) -> u8 {
+            if value { 1 } else { 0 }
+        }
+
         let mut out = [0u8; MarksKey::BYTES];
         let levels = self.levels.key();
         let mut at = 0;
@@ -267,17 +294,19 @@ impl RootMarks {
             out[at] = levels[at];
             at += 1;
         }
-        out[LintLevels::KEY_BYTES] = (self.uniq as u8)
-            | (self.no_std as u8) << 1
-            | (self.sans_io as u8) << 2
-            | (self.driver as u8) << 3
-            | (self.trust_unsafe as u8) << 4
-            | (self.declared_test as u8) << 5
-            | (self.constant_time as u8) << 6
-            | (self.blaze_edition as u8) << 7;
+        out[LintLevels::KEY_BYTES] = flag(self.uniq)
+            | flag(self.no_std) << 1
+            | flag(self.sans_io) << 2
+            | flag(self.driver) << 3
+            | flag(self.trust_unsafe) << 4
+            | flag(self.declared_test) << 5
+            | flag(self.constant_time) << 6
+            | flag(self.blaze_edition) << 7;
         let file_marks = self.file_marks.0.to_le_bytes();
         out[LintLevels::KEY_BYTES + 1] = file_marks[0];
         out[LintLevels::KEY_BYTES + 2] = file_marks[1];
+        out[LintLevels::KEY_BYTES + 3] = file_marks[2];
+        out[LintLevels::KEY_BYTES + 4] = file_marks[3];
         MarksKey(out)
     }
 
@@ -299,18 +328,18 @@ impl RootMarks {
         if self.constant_time { scope.in_constant_time() } else { scope }
     }
 
-    /// `base` and the rules the marks ask for: each rule whose lint is warned, denied or
+    /// `base` and the token rules the marks ask for: each untyped rule whose lint is warned, denied or
     /// forbidden, `sans-io-core` in a core, `mut-ref` when `uniq` is set, and `constant-time` in
-    /// a constant-time crate/mod. An `allow` takes no rule out: it still runs and its findings
-    /// print at [`Level::Off`] ([`RootMarks::levels`]), so the set is the same function of the
-    /// marks whatever they allow.
+    /// a constant-time crate/mod. Allowed rules normally still run at [`Level::Off`]. When a
+    /// file lowers the macro policy, the mandatory edition gates own its definitions instead.
     pub const fn rules(&self, base: RuleSet) -> RuleSet {
         let mut rules = base;
         let mut at = 0;
         // Bounded: one turn per rule.
         while at < Rule::ALL.len() {
-            if matches!(self.levels.of(Rule::ALL[at]), Some(LevelSet::Warn | LevelSet::Deny | LevelSet::Forbid)) {
-                rules = rules.with(Rule::ALL[at]);
+            let rule = Rule::ALL[at];
+            if matches!(self.levels.of(rule), Some(LevelSet::Warn | LevelSet::Deny | LevelSet::Forbid)) && !rule.typed() {
+                rules = rules.with(rule);
             }
             at += 1;
         }
@@ -323,7 +352,28 @@ impl RootMarks {
         if self.constant_time {
             rules = rules.with(Rule::ConstantTime);
         }
-        rules.with_edition(self.blaze_edition)
+        let mut rules = rules.with_edition(self.blaze_edition);
+        if rules.macro_policy(self.blaze_edition)
+            && matches!(self.levels.of(Rule::NoMacrosInBlazeEdition), Some(LevelSet::Allow | LevelSet::Warn))
+        {
+            rules.enabled = rules.enabled.without(Rule::NoMacrosInBlazeEdition.bit());
+        }
+        // Inherited allows have no tokens in the child file. Remove them before
+        // choosing between overlapping diagnostics or emitting automatic fixes.
+        const SUPPRESSIBLE: RuleMask = RuleSet::only(&[
+            Rule::LegacyVecInBlazeEdition,
+            Rule::GlobImport,
+            Rule::LegacyEffectAttr,
+            Rule::ReversedSyntaxSugar,
+            Rule::AmbiguousPositionalArgs,
+            Rule::UncheckedIntArith,
+            Rule::LegacyContainerWrapper,
+            Rule::AsyncAwaitInEdition,
+            Rule::LegacyProofSyntax,
+            Rule::AdHocConstOrSafePrefix,
+        ]).enabled;
+        rules.enabled = rules.enabled.without(self.levels.allow.intersect(SUPPRESSIBLE));
+        rules
     }
 
     /// `base` with each level the marks set: a denied or forbidden rule an error, a warned one
@@ -336,21 +386,17 @@ impl RootMarks {
             let rule = Rule::ALL[at];
             if rule.is_blaze_edition_gate() {
                 levels[at] = if self.blaze_edition { Level::Error } else { Level::Off };
-            } else if matches!(rule, Rule::BlazeEditionAsCast) {
-                if !self.blaze_edition {
-                    levels[at] = Level::Off;
-                } else {
-                    levels[at] = match self.levels.of(rule) {
-                        Some(LevelSet::Allow) => Level::Off,
-                        Some(LevelSet::Warn) => Level::Advice,
-                        Some(LevelSet::Deny | LevelSet::Forbid) | None => Level::Error,
-                    };
-                }
+            } else if RuleSet::SAFETY_MASK.contains(rule) && !self.blaze_edition {
+                levels[at] = Level::Off;
             } else {
                 match self.levels.of(rule) {
                     Some(LevelSet::Deny | LevelSet::Forbid) => levels[at] = Level::Error,
                     Some(LevelSet::Warn) => levels[at] = Level::Advice,
                     Some(LevelSet::Allow) => levels[at] = Level::Off,
+                    None if self.blaze_edition && (
+                        RuleSet::EDITION_DEFAULTS.contains(rule)
+                        || (matches!(rule, Rule::WildcardEnumMatch) && BlazeEdition::LATEST.denies_finite_enum_wildcards())
+                    ) => levels[at] = Level::Error,
                     None => {}
                 }
             }
@@ -371,6 +417,9 @@ impl RootMarks {
         };
         match head {
             "no_std" if peek_is(sig, TokenKind::CloseBracket) => self.no_std = true,
+            "allow_unsafe" if peek_is(sig, TokenKind::CloseBracket) => {
+                self.levels = self.levels.set(Rule::ForbidUnsafeByDefault.bit(), LevelSet::Allow);
+            }
             "blaze" => match blaze_path(sig) {
                 Some("sans_io") if peek_is(sig, TokenKind::CloseBracket) => self.sans_io = true,
                 Some("driver") if peek_is(sig, TokenKind::CloseBracket) => self.driver = true,
@@ -379,7 +428,7 @@ impl RootMarks {
                 Some("edition") if edition_mark(sig) => self.blaze_edition = true,
                 Some("edition") => {}
                 Some("trust") if peek_is(sig, TokenKind::OpenParen) => {
-                    if trust_unsafe(sig) {
+                    if trust_unsafe(sig) && peek_is(sig, TokenKind::CloseBracket) {
                         self.trust_unsafe = true;
                     }
                 }
@@ -405,7 +454,7 @@ impl RootMarks {
                     "deny" => LevelSet::Deny,
                     _ => LevelSet::Forbid,
                 };
-                self.levels = self.levels.set(lint_list(sig), level);
+                self.levels = self.levels.set(lint_list(sig, head), level);
             }
             _ => {}
         }
@@ -434,6 +483,16 @@ impl OwnHeads {
         let bit = |name: &str| crate::engine::IO_MODULES.iter().position(|m| *m == name).map_or(0, |at| 1u8 << at);
         // Bounded: each turn takes one token of the text (a `use` reads to its `;`).
         while let Some((kind, word)) = sig.next() {
+            // Tokens in attribute payloads never declare module bindings.
+            if kind == TokenKind::Pound {
+                if peek_is(&mut sig, TokenKind::Bang) {
+                    let _bang = sig.next();
+                }
+                if peek_is(&mut sig, TokenKind::OpenBracket) {
+                    let _bracket = sig.next();
+                    close(&mut sig, 1);
+                }
+            }
             if kind != TokenKind::Ident {
                 continue;
             }
@@ -451,31 +510,41 @@ impl OwnHeads {
     }
 }
 
-/// The rest of a `use` up to its `;`: the IO module names it imports as leaves (a name before
-/// `,`, `}`, `;` or `as`), when its root is not `std`.
+/// A grouped import may mix roots. Remember the depth where each root starts,
+/// so a sibling of `std::fs` cannot make it a crate import. Only the local name
+/// after `as` is bound.
 fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
     let mut bits = 0u8;
-    let mut root: Option<bool> = None;
+    let mut root: Option<(usize, bool)> = None;
+    let mut depth = 0usize;
     let mut last: Option<&str> = None;
-    // Bounded: each turn takes one token of the text, to the `use`'s `;` at most.
-    while let Some((kind, word)) = sig.next() {
-        let leaf_end = matches!(kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi)
-            || (kind == TokenKind::Ident && word == "as");
-        if leaf_end && let Some(name) = last.take() {
-            bits |= bit(name);
-        }
-        match kind {
-            TokenKind::Semi => break,
-            TokenKind::Ident if word != "as" => {
-                if root.is_none() {
-                    root = Some(word == "std");
+    for (kind, word) in sig {
+        if matches!(kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi) {
+            if let Some((start, std)) = root {
+                if !std {
+                    if let Some(name) = last {
+                        bits |= bit(name);
+                    }
                 }
-                last = Some(word);
+                if start >= depth {
+                    root = None;
+                }
             }
-            _ => last = None,
+            if kind == TokenKind::Semi {
+                break;
+            }
         }
+        if kind == TokenKind::Ident && word != "as" {
+            if root.is_none() {
+                root = Some((depth, word == "std"));
+            }
+            last = Some(word);
+        } else {
+            last = None;
+        }
+        depth = depth_of(kind, depth);
     }
-    if root == Some(true) { 0 } else { bits }
+    bits
 }
 
 /// The significant tokens of a text: whitespace and comments passed over, each with its text.
@@ -493,12 +562,14 @@ impl<'t> Iterator for Sig<'t> {
         loop {
             let token = self.tokens.next()?;
             let start = self.pos;
-            self.pos = start + token.len as usize;
-            match token.kind {
-                TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-                TokenKind::Eof => return None,
-                kind => return Some((kind, self.text.get(start..self.pos).unwrap_or(""))),
+            self.pos = start.checked_add(crate::index(token.len))?;
+            if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+                continue;
             }
+            if token.kind == TokenKind::Eof {
+                return None;
+            }
+            return Some((token.kind, self.text.get(start..self.pos)?));
         }
     }
 }
@@ -513,10 +584,12 @@ fn peek_is(sig: &mut Peekable<Sig<'_>>, kind: TokenKind) -> bool {
 
 /// `depth` after `kind`: one deeper for an opening bracket, one shallower for a closing one.
 fn depth_of(kind: TokenKind, depth: usize) -> usize {
-    match kind {
-        TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace => depth + 1,
-        TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace => depth.saturating_sub(1),
-        _ => depth,
+    if matches!(kind, TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace) {
+        depth + 1
+    } else if matches!(kind, TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace) {
+        depth.saturating_sub(1)
+    } else {
+        depth
     }
 }
 
@@ -548,13 +621,13 @@ fn blaze_path<'t>(sig: &mut Peekable<Sig<'t>>) -> Option<&'t str> {
 /// `= "<why>" ]` after a file mark's name: a string literal that says something, then the
 /// attribute's `]` (left for the caller).
 fn mark_reason(sig: &mut Peekable<Sig<'_>>) -> bool {
-    if !next_is(sig, TokenKind::Eq) {
+    if !peek_is(sig, TokenKind::Eq) {
         return false;
     }
-    match sig.next() {
-        Some((TokenKind::Literal { .. }, value)) => crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket),
-        _ => false,
-    }
+    sig.next();
+    let Some(&(TokenKind::Literal { .. }, value)) = sig.peek() else { return false };
+    sig.next();
+    crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket)
 }
 
 /// The quoted version in a Blaze edition attribute. Leave the closing bracket to the caller.
@@ -575,25 +648,44 @@ fn edition_mark(sig: &mut Peekable<Sig<'_>>) -> bool {
 /// `(blaze::a, blaze::b, other, reason = "..")` after a lint level (`allow`, `expect`, `warn`,
 /// `deny`, `forbid`): the rules of the `blaze::` lints named, as bits; the list read up to and
 /// with its `)`.
-fn lint_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
-    let mut bits = 0;
-    let mut depth = 0usize;
-    // Bounded: each turn takes one token of the text.
+fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> RuleMask {
+    sig.next(); // The caller checked the opening parenthesis.
+    let mut bits = RuleMask::EMPTY;
+    let mut depth = 1usize;
+    let mut at_start = true;
+    let mut direct = false;
+    let mut documented = false;
     while let Some((kind, word)) = sig.next() {
         depth = depth_of(kind, depth);
         if depth == 0 {
-            return bits;
+            // As for local attributes, only a documented direct expect may suppress this rule.
+            if head == "allow" || (head == "expect" && !(direct && documented)) {
+                bits = bits.without(Rule::PreferExpectOverAllow.bit());
+            }
+            return if kind == TokenKind::CloseParen && peek_is(sig, TokenKind::CloseBracket) { bits } else { RuleMask::EMPTY };
         }
-        if depth == 1
-            && kind == TokenKind::Ident
-            && word == "blaze"
-            && let Some(name) = blaze_path(sig)
-            && let Some(rule) = Rule::from_lint(name)
+        if at_start && kind == TokenKind::Ident && word == "blaze" {
+            if let Some(name) = blaze_path(sig) {
+                if matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _))) {
+                    bits = bits.union(Rule::lint_bits(name));
+                    direct |= Rule::PreferExpectOverAllow.lint() == Some(name);
+                }
+            }
+        } else if at_start && kind == TokenKind::Ident && word == "unsafe_code"
+            && matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _)))
         {
-            bits |= rule.bit();
+            bits = bits.union(Rule::ForbidUnsafeByDefault.bit());
+        } else if at_start && kind == TokenKind::Ident && word == "reason" && peek_is(sig, TokenKind::Eq) {
+            sig.next();
+            if let Some(&(TokenKind::Literal { .. }, value)) = sig.peek() {
+                sig.next();
+                documented = crate::engine::says_something(value)
+                    && matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _)));
+            }
         }
+        at_start = depth == 1 && kind == TokenKind::Comma;
     }
-    bits
+    RuleMask::EMPTY
 }
 
 /// `(unsafe, reason = "..")` after `blaze::trust`: consumes from `(` through its matching `)`,
@@ -601,48 +693,91 @@ fn lint_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
 /// and well-formed.
 fn trust_unsafe(sig: &mut Peekable<Sig<'_>>) -> bool {
     let Some((TokenKind::OpenParen, _)) = sig.next() else { return false };
-    let mut depth = 1usize;
     let mut has_unsafe = false;
     let mut has_reason = false;
-    let mut bad = false;
-    // Bounded: each turn consumes one token of the text until the matching `)`.
-    while depth > 0 {
-        let Some((kind, word)) = sig.next() else { return false };
-        if depth == 1 && kind == TokenKind::CloseParen {
-            return !bad && has_unsafe && has_reason;
+    // Parse exactly the same two arguments as the engine's item-level trust.
+    // On an error leave the iterator past the group so later marks still apply.
+    while let Some(&(kind, word)) = sig.peek() {
+        if kind == TokenKind::CloseParen {
+            sig.next();
+            return has_unsafe && has_reason;
         }
-        if depth == 1 && kind == TokenKind::Ident {
-            if word == "unsafe" {
-                if matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _))) {
-                    has_unsafe = true;
-                } else {
-                    bad = true;
-                }
-                continue;
+        if kind == TokenKind::Ident && word == "unsafe" && !has_unsafe {
+            sig.next();
+            has_unsafe = true;
+        } else if kind == TokenKind::Ident && word == "reason" && !has_reason {
+            sig.next();
+            if !peek_is(sig, TokenKind::Eq) {
+                break;
             }
-            if word == "reason" {
-                if peek_is(sig, TokenKind::Eq) {
-                    sig.next();
-                    if matches!(sig.peek(), Some(&(TokenKind::Literal { .. }, _))) {
-                        if let Some((_, val)) = sig.next() {
-                            if crate::engine::says_something(val)
-                                && matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _)))
-                            {
-                                has_reason = true;
-                            } else {
-                                bad = true;
-                            }
-                        }
-                    } else {
-                        bad = true;
-                    }
-                } else {
-                    bad = true;
-                }
-                continue;
+            sig.next();
+            let Some(&(TokenKind::Literal { .. }, val)) = sig.peek() else { break };
+            if !crate::engine::says_something(val) {
+                break;
             }
+            sig.next();
+            has_reason = true;
+        } else {
+            break;
         }
-        depth = depth_of(kind, depth);
+        if peek_is(sig, TokenKind::Comma) {
+            sig.next();
+        } else if !peek_is(sig, TokenKind::CloseParen) {
+            break;
+        }
     }
+    close(sig, 1);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LevelSet, OwnHeads, RootMarks, Rule};
+
+    #[test]
+    fn only_direct_unsafe_opt_ins_are_inherited_and_forbid_stands() {
+        let rule = Rule::ForbidUnsafeByDefault;
+        for attr in ["#![allow_unsafe(extra)]", "#![allow(other::unsafe_code)]", "#![cfg_attr(test, allow_unsafe)]"] {
+            assert_eq!(RootMarks::read(attr).levels.of(rule), None);
+        }
+        let root = RootMarks::read("#![forbid(unsafe_code)]").inherited();
+        for attr in ["#![allow_unsafe]", "#![allow(dead_code, unsafe_code)]"] {
+            let local = RootMarks::read(attr);
+            assert_eq!(local.inherited().under(RootMarks::NONE).levels.of(rule), Some(LevelSet::Allow));
+            let child = root.under(local);
+            assert_eq!(child.levels.of(rule), Some(LevelSet::Forbid));
+            assert!(child.levels.refused(rule));
+        }
+    }
+
+    #[test]
+    fn malformed_trust_never_grants_crate_wide_exemption() {
+        for attr in [
+            r#"#![blaze::trust(unsafe, unsafe, reason = "ffi")]"#,
+            r#"#![blaze::trust(extra, unsafe, reason = "ffi")]"#,
+            r#"#![blaze::trust(unsafe, reason = "ffi") junk]"#,
+            r#"#![blaze::trust(unsafe, reason = "ffi", reason = "again")]"#,
+        ] {
+            assert!(!RootMarks::read(attr).trust_unsafe);
+        }
+        assert!(RootMarks::read(r#"#![blaze::trust(reason = "ffi", unsafe,)]"#).trust_unsafe);
+    }
+
+    #[test]
+    fn leading_script_and_bad_mark_do_not_hide_later_denies() {
+        let src = "\u{feff}#!/usr/bin/env script\n#![blaze::spelling_table]\n#![deny(blaze::workspace_unsafe)]";
+        assert!(RootMarks::read(src).denies(Rule::WorkspaceUnsafe));
+        assert!(!RootMarks::read("#![deny(other::blaze::workspace_unsafe)]").denies(Rule::WorkspaceUnsafe));
+    }
+
+    #[test]
+    fn imports_only_bind_their_local_name_and_keep_distinct_roots() {
+        assert_eq!(
+            OwnHeads::read("#![tool(use crate::io;)] #[blaze::reflect] #[tool(mod fs)] mod net;"),
+            OwnHeads::read("mod net;"),
+        );
+        assert_eq!(OwnHeads::read("use crate::fs as local_fs;"), OwnHeads::NONE);
+        assert_eq!(OwnHeads::read("use {crate::x, std::{fs, io}, core::net};"), OwnHeads::read("use core::net;"));
+        assert_eq!(OwnHeads::read("use {std::fs, crate::local as io};"), OwnHeads::read("mod io;"));
+    }
 }

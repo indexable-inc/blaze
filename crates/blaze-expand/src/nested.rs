@@ -22,12 +22,19 @@ pub fn find_calls<'a>(
 ) -> Result<GuardedVec<'a, NestedCall>, StreamError> {
     with alloc = alloc {
         let mut found = GuardedVec::empty();
-        visit_calls(stream, |call| found.push(call));
+        visit_calls(stream, |call| {
+            found.try_reserve(1, crate::Table::Tokens)?;
+            found.push(call);
+            Ok(())
+        })?;
         Ok(found)
     }
 }
 
-pub(crate) fn visit_calls(stream: &TokenStream<'_>, mut emit: impl FnMut(NestedCall)) {
+pub(crate) fn visit_calls(
+    stream: &TokenStream<'_>,
+    mut emit: impl FnMut(NestedCall) -> Result<(), StreamError>,
+) -> Result<(), StreamError> {
     let tokens = stream.tokens();
     let mut at = 0;
     // Earliest viable start of the path ending here. Keep it only across a segment
@@ -39,7 +46,7 @@ pub(crate) fn visit_calls(stream: &TokenStream<'_>, mut emit: impl FnMut(NestedC
             at += 2;
         }
         if let Some((call, next)) = definition_at(stream, at) {
-            emit(call);
+            emit(call)?;
             at = next;
         } else if let Some(is_name) = segment(stream, at) {
             at += 1;
@@ -55,7 +62,7 @@ pub(crate) fn visit_calls(stream: &TokenStream<'_>, mut emit: impl FnMut(NestedC
                         args: Range { start: index(at + 1), end: index(close + 1) },
                         params: None,
                         scope: PathScope::AsWritten,
-                    });
+                    })?;
                     at = close + 1;
                 }
             }
@@ -64,6 +71,7 @@ pub(crate) fn visit_calls(stream: &TokenStream<'_>, mut emit: impl FnMut(NestedC
         }
         start = at;
     }
+    Ok(())
 }
 
 /// `macro_rules ! name group` or `macro name (params)? {body}` at `at`.
@@ -227,8 +235,8 @@ mod tests {
             source.push_str("b::");
         }
         source.push_str("r#match!(hidden!())");
-        let stream = lex(source.as_str(), Edition::E2024, alloc).expect("path tokens");
-        let calls = find_calls(&stream, alloc).expect("balanced paths");
+        let stream = crate::ok(lex(source.as_str(), Edition::E2024, alloc));
+        let calls = crate::ok(find_calls(&stream, alloc));
         assert_eq!(calls.len(), 1);
         let start = 3 * 16_384 + 2;
         let end = start + 2 + 3 * 16_384 + 1;
@@ -239,13 +247,12 @@ mod tests {
     #[test]
     fn keywords_restart_paths_and_definitions_skip_their_bodies() {
         let alloc = blaze_own::testing::heap().alloc();
-        let stream = lex(
+        let stream = crate::ok(lex(
             "a::if::self::r#type!{} super!() a:::b![] c::macro_rules! m { hidden!() }",
             Edition::E2024,
             alloc,
-        )
-        .expect("path tokens");
-        let calls = find_calls(&stream, alloc).expect("balanced paths");
+        ));
+        let calls = crate::ok(find_calls(&stream, alloc));
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].path, Range { start: 4, end: 10 });
         assert_eq!(calls[1].path, Range { start: 19, end: 22 });

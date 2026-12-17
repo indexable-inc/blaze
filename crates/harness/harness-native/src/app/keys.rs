@@ -88,7 +88,8 @@ const HANDLERS: &[(&str, Handler)] = &[
     ("NextObject", |a, _, _| a.step_object(1)),
     ("SelectIndex", |a, act, _| {
         let n = a.world.entity_from_id(act).try_cloned::<&keys::SelectN>().map_or(0, |s| s.n);
-        if let Some(e) = usize::try_from(n - 1).ok().and_then(|i| a.objects().get(i).copied()) {
+        let Some(i) = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)) else { return };
+        if let Some(e) = a.objects().and_then(|rows| rows.as_slice().get(i).map(|&(id, _)| id)) {
             a.select(Some(e));
         }
     }),
@@ -192,7 +193,8 @@ impl App {
                 );
                 self.run_keys(None)?;
             }
-            r => r?,
+            Err(e) => return Err(e),
+            Ok(()) => {}
         }
         self.keymap = Keymap::read(self.world.world_ref());
         self.keys_gen += 1;
@@ -236,7 +238,7 @@ impl App {
     /// while it has the keyboard, else the tree (while it has it) over the terminal.
     fn active_contexts(&self) -> Vec<u64> {
         let w = self.world.world_ref();
-        let id = |p: &str| w.try_lookup(p).map(|e| *e.id());
+        let id = |p: &str| w.try_lookup(p).map(|e| e.id().0);
         let names: &[&str] = if self.picking() {
             &[keys::PICKER]
         } else if self.palette.is_some() {

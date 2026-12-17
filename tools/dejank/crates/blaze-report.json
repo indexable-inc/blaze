@@ -1,0 +1,188 @@
+{
+  "crate": "blaze-report",
+  "lane": "H460",
+  "zero_as_cast": true,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs Report and Text own Rust String and Vec values. src/data.rs Report::to_value uses allocator-bearing blaze_own::Vec for Value::List.",
+    "src/lib.rs Report::flat_into, src/render.rs render_into and src/ui.rs visible_width and wrap_words use std::alloc::Global. src/render.rs safe and src/ui.rs decorated and Theme::cell use std::borrow::Cow.",
+    "src/frame/mod.rs Counts::of uses std::collections::BTreeSet. src/frame/tests.rs golden relies on std environment, filesystem, I/O and process APIs."
+  ],
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3895,
+  "fixed": [
+    {
+      "lane": "H556",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove 67 expect calls, three unwrap calls, two glob imports and one redundant guard.",
+      "mechanism": "Share fixture lookups, propagate filesystem errors and compare CBOR key iterators directly. Save Rust and TOML classification results and free each Classes instance before assertions.",
+      "files": [
+        "crates/blaze-report/src/finding_tests.rs",
+        "crates/blaze-report/src/frame/lex.rs",
+        "crates/blaze-report/src/frame/spec.rs",
+        "crates/blaze-report/src/frame/tests.rs",
+        "crates/blaze-report/src/palette.rs",
+        "crates/blaze-report/src/query_tests.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/tests/prints.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
+    },
+    {
+      "lane": "H514",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Replace the final message macro with typed spans, expose witness chains, and distinguish alternative fixes from edits applied together.",
+      "mechanism": "Check byte lengths and per-path conflicts during construction and decoding. Validate the primary edit and borrowed patches together before writing, resolve sorted offsets in one forward scan, and emit patches in caller order. Namespace agent facts, number alternatives in agent and flat output, and use one fallible API per patch operation. Omit absent witnesses and empty patch lists to preserve legacy report bytes.",
+      "files": [
+        "crates/blaze-report/src/data.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/say.rs",
+        "crates/blaze-report/src/script.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/src/witness.rs",
+        "crates/blaze-report/tests/backticks.rs",
+        "crates/blaze-report/tests/backticks.txt"
+      ]
+    },
+    {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Reject stale machine-view ranges and source-less fixes, and keep CRLF boundaries consistent in diagnostic previews.",
+      "mechanism": "Validate agent and JSON locations before writing. Reject multiline help insertions and edits inside CRLF. Omit CRLF from displayed help and preview rows while preserving isolated carriage returns and source byte offsets.",
+      "files": [
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/frame/tests.rs"
+      ]
+    },
+    {
+      "lane": "H460",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove frame buffer auto-deref and numeric casts from report tests",
+      "mechanism": "Read frame text with Buffer::as_str, compare CauseKind wire tags directly, use frame offset conversions and checked tape draws, and compare display widths in usize. Preserve diagnostic source strings that demonstrate casts.",
+      "files": [
+        "crates/blaze-report/src/finding_tests.rs",
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/lex.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/frame/spec.rs",
+        "crates/blaze-report/src/frame/tests.rs",
+        "crates/blaze-report/src/frame/text.rs"
+      ]
+    },
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Fix UTF-8 boundary slicing panics, column/width/total overflows, quadratic span/label/lex/ANSI-replay rendering, CRLF preview offset drift, JSON/control escaping, zero-width terminal layout, and deep cause recursion",
+      "mechanism": "Eliminated O(N^2) span/label/edit/file/lexer/ANSI-replay paths in frame/{mod,draw,lex,text}.rs and hardened UTF-8 char/grapheme boundary slicing, column/width/total arithmetic, CRLF preview offset tracking, JSON/control escaping, zero-width terminal layout, and iterative depth-bounded cause traversal/decoding across lib.rs, render.rs, data.rs, ui.rs, terminal.rs, and frame/plain.rs.",
+      "files": [
+        "crates/blaze-report/src/data.rs",
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/lex.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/frame/tests.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/frame/words.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/terminal.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
+    },
+    {
+      "lane": "H201",
+      "severity": "P2",
+      "summary": "Validate RunRecord framing and stage golden file updates",
+      "mechanism": "Require exactly one record with four zero reserved bytes. Check text boundaries with Stage-0-compatible operations and sync staged golden files before rename.",
+      "files": [
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/tests.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H282",
+      "severity": "P1",
+      "summary": "Keep diagnostic rendering compatible with Stage-0",
+      "mechanism": "Use map_or for absent values, quotient and remainder for escape widths, bounded repetition for spaces and a remainder for digit grouping.",
+      "files": [
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/lex.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Remove panic paths and Stage-0 grouping calls from reports",
+      "mechanism": "Use checked access, bounded reservations, saturating widths and fixed-buffer number formatting. Emit escaped JSON on writer failure and group adjacent findings and atoms without chunk_by. Six-rule static audit only. No builds or tests.",
+      "files": [
+        "crates/blaze-report/src/data.rs",
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/query.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H388",
+      "severity": "P2",
+      "summary": "Guard report traversal storage and retain diagnostic error context",
+      "mechanism": "Use cap::Vec with LinearGuard for traversal and CBOR test keys. Keep the list storage required by blaze_data::Value. Replace production casts and ignored writes, and retain UTF-8 errors or exact failing offsets.",
+      "files": [
+        "crates/blaze-report/src/data.rs",
+        "crates/blaze-report/src/finding.rs",
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/lex.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/text.rs",
+        "crates/blaze-report/src/lib.rs",
+        "crates/blaze-report/src/query.rs",
+        "crates/blaze-report/src/render.rs",
+        "crates/blaze-report/src/terminal.rs",
+        "crates/blaze-report/src/tests.rs",
+        "crates/blaze-report/src/ui.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906). H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
+  },
+  "conclusions": [
+    "H460 static audit and edits only. No local builds, checks or tests ran. No #4292 caller mismatch found for the private traversal changes or the new UTF-8 error variants.",
+    "Diagnostic frame rendering, lexing, ANSI replay, UTF-8/grapheme slicing, CRLF previews, JSON/control escaping, zero-width terminals, and cause-chain decoding are linear and overflow/panic safe (#3895).",
+    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
+  ]
+}

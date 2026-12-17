@@ -209,14 +209,14 @@ fn plan(tape: &Tape) -> Vec<Call> {
     let mut calls = Vec::new();
     while tape.more(12, "another call") {
         let call = match tape.below(5, "an entry") {
-            0 => Call::Write { stream: tape.below(4, "a stream") as u32, at: place(tape), len: place(tape) },
-            1 => Call::Clock { which: tape.below(4, "a clock") as u32 },
+            0 => Call::Write { stream: u32::try_from(tape.below(4, "a stream")).expect("below four"), at: place(tape), len: place(tape) },
+            1 => Call::Clock { which: u32::try_from(tape.below(4, "a clock")).expect("below four") },
             2 => Call::Arg { index: tape.one_of(&[0, 1, u64::MAX], "an index").to_owned() },
             3 => Call::Grant { at: place(tape), len: place(tape) },
             _ => Call::Effect {
                 at: place(tape),
                 len: place(tape),
-                bytes: [tape.below(256, "a byte") as u8, tape.below(256, "a byte") as u8, tape.below(256, "a byte") as u8],
+                bytes: core::array::from_fn(|_| u8::try_from(tape.below(256, "a byte")).expect("byte")),
             },
         };
         calls.push(call);
@@ -226,7 +226,7 @@ fn plan(tape: &Tape) -> Vec<Call> {
 
 /// The exchange's byte at `at`, as the test fills it.
 fn pattern(at: usize) -> u8 {
-    (at % 251) as u8
+    u8::try_from(at % 251).expect("remainder below 251")
 }
 
 /// `call` made through `table`.

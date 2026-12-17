@@ -1,0 +1,91 @@
+{
+  "crate": "blaze-preview",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Fix full-width numeric truncation, silent JSONL/CSV record loss, quoted CSV/TSV framing, and UTF-8/line-count truncation reporting",
+      "mechanism": "Preserved full-width integers without zeroing out-of-range values, fell back to source previews for malformed JSONL/object arrays/delimited records instead of dropping them silently, properly parsed quoted CSV/TSV separators/newlines/escaped quotes and flagged partial records, fixed UTF-8 truncation and u32 line-number truncation reporting, and removed let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-preview/src/highlight.rs",
+        "crates/blaze-preview/src/lib.rs",
+        "crates/blaze-preview/src/markdown.rs",
+        "crates/blaze-preview/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Bound initial allocations for Markdown and table previews",
+      "mechanism": "Cap initial vector reservations at 256 elements and string reservations at 4096 bytes. Grow incrementally as input is decoded.",
+      "files": [
+        "crates/blaze-preview/src/lib.rs",
+        "crates/blaze-preview/src/markdown.rs"
+      ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P1",
+      "summary": "Apply the HTML URL policy to Markdown previews",
+      "mechanism": "Use blaze_html::safe_href for Markdown links, decoded inline HTML links and image sources. Keep labels when removing rejected links and use # for rejected image sources. Add regression assertions for both paths.",
+      "files": [
+        "crates/blaze-preview/src/markdown.rs",
+        "crates/blaze-preview/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Align TOML preview with native blaze-toml API without unavailable data feature",
+      "mechanism": "Replaced unavailable blaze-toml data-feature calls in lib.rs with direct blaze-toml AST traversal using bounded version/path display cells before allocation and added JSON/TOML parity and Unicode truncation regression tests in tests.rs.",
+      "files": [
+        "crates/blaze-preview/src/lib.rs",
+        "crates/blaze-preview/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate remaining expect calls and width-dependent casts in preview",
+      "mechanism": "Replaced 5 .expect() calls and 2 width-dependent casts across highlight.rs and lib.rs with checked/fallible conversions and safe control flow.",
+      "files": [
+        "crates/blaze-preview/src/highlight.rs",
+        "crates/blaze-preview/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove test-only Rust std, numeric casts and the opaque Deref return.",
+      "mechanism": "Use guarded cap::String and fixed buffers, checked lengths, typed tape draws and a concrete LinearGuard.",
+      "files": ["crates/blaze-preview/src/tests.rs"]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live file-preview crate consumed by blaze-shell."
+  },
+  "conclusions": [
+    "H442 static audit of #4274 found no external callers of the four newly fallible parsers or highlight_code. Both blaze-shell consumers still use build_preview returning PreviewDoc. No builds or tests ran.",
+    "All 4 source files audited and cleared of P0/P1 defects; Stage-0 let-chains and finite-enum wildcards removed (#3914).",
+    "H202 static review only. Markdown processing is iterative. Standalone and embedded HTML use HtmlLimits::SHIPPED. Added URL policy assertions without running them.",
+    "H221 applied a common 8 KiB destination limit and URL checks in markdown.rs to Markdown and HTML links and images. Reject whitespace, parent path segments, path entities, malformed percent escapes, encoded controls and encoded path delimiters. Preserve labels, query separators and quoted image titles. Added regression cases in tests.rs.",
+    "H221 static review of production sources and the manifest only. No compilation or tests ran. blaze_data::Map iterates in insertion order, so table and field selection preserves source order. Markdown processing is iterative and HTML rendering uses HtmlLimits::SHIPPED. Preview produces structured GPU data and performs no filesystem resolution or browser markup emission. No listed Stage-0 traps or finite-enum wildcard arms remain.",
+    "H249 (#4127) aligned TOML preview with upstream blaze-toml without the unavailable data feature, bounded version/path allocations, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production blaze_own::Vec or `as` casts. Preview tables, Markdown blocks and highlighted lines already use cap::Vec.",
+    "H382 static review only. No source changes, compilation or tests. The four skipped chars.next() values are Options. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 made highlighting, Markdown, HTML lowering, summaries and table growth fallible. Guards release partial rows, spans, block and line prefixes, and scratch on unwind. The blaze-shell build_preview API reports truncation with complete prefixes or an allocation diagnostic. External blaze_json::read_in still lacks an allocation error. Replaced newer predicate helpers and added refusal regressions. Static review only."
+  ]
+}

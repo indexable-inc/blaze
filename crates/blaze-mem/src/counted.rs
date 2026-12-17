@@ -64,12 +64,14 @@ fn freed(bytes: usize) {
 
 /// Folds when the bytes held since the last fold moved by [`BATCH`].
 #[inline(always)]
-fn moved() {
+// A stuck hook registration can panic. The non-unwinding ABI stops that panic
+// (or a TLS access failure) before it can escape a GlobalAlloc method.
+extern "C" fn moved() {
     let (allocated, freed) = blaze_meter::heap_totals();
     LOCAL.with(|local| {
         let into = allocated.wrapping_sub(local.allocated.get());
         let out = freed.wrapping_sub(local.freed.get());
-        let moved = (into as i64).wrapping_sub(out as i64);
+        let moved = i64::from_ne_bytes(into.wrapping_sub(out).to_ne_bytes());
         if moved >= BATCH || moved <= -BATCH {
             fold(local, (allocated, freed), (into, out), moved);
         }
@@ -122,16 +124,15 @@ mod zones {
         // SAFETY: a null zone asks for every zone's sum (malloc.h); `stats` is a live, writable
         // `malloc_statistics_t` of the C layout (`repr(C)`, the header's four fields in order).
         unsafe { malloc_zone_statistics(core::ptr::null_mut(), &mut stats) };
-        stats.size_allocated as u64
+        crate::tag::as_u64(stats.size_allocated)
     }
 }
 
-// SAFETY: every call goes to `System` with the caller's own arguments, so `System`'s guarantees
-// hold; the counting beside it touches only this thread's `const` thread-locals (this file's and
-// blaze-meter's `#[thread_local]` cells), which have no destructor and so register nothing, and
-// relaxed atomics (`tag::heap_moved`,
-// `tag::heap_churned`, `tag::heap_committed_by`'s once-cell store of a `fn` pointer, which
-// allocates nothing). Nothing here allocates, so no call reenters the allocator.
+// SAFETY: System receives unchanged arguments and its result passes through unchanged.
+// Meter updates are bounded, wrapping additions to destructor-free native TLS. The
+// non-unwinding moved() uses const TLS and relaxed statistics counters, which publish
+// no user memory. The macOS hook is a function pointer published by the once-cell
+// without allocation. No accounting step dereferences a user block.
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller upholds `alloc`'s contract for `layout`.

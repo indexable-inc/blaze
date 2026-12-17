@@ -22,9 +22,9 @@
 //! reader's row is of serial 1: each reader is stale for each owed cell it reads. The scope runs
 //! class 0, so its owed cells, and only those, have every reader made again and settle.
 
+use crate::test_support::Require;
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
@@ -37,6 +37,7 @@ use blaze_sim::Broke;
 use crate::engine::{Buffer, CellId, Done, Edit, Engine, EngineError, Finished, Phase, Plant, Planned, SVec, Scope, Stage, Task, Tools, View, drive};
 use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guard_column, guarded_column, search};
 use crate::overlay::{Fold, Work};
+use crate::pages::bep7::sat_usize;
 use crate::sim::{Pools, alloc, oracle};
 
 /// The cell every definer defines.
@@ -130,20 +131,20 @@ impl ScaleLast {
         let mut by_name: StdVec<(Name, u32)> = names.iter().copied().zip(0u32..).collect();
         by_name.sort_unstable();
         let keys = names.iter().zip(0u32..).map(|(name, t)| tools.key(*name, &subject(95, t))).collect();
-        let ids: StdVec<CellId> = (0..shape.cells()).map(|c| CellId { of: names[(shape.rows + c) as usize], cell: HELD }).collect();
+        let ids: StdVec<CellId> = (0..shape.cells()).map(|c| CellId { of: names[sat_usize(shape.rows + c)], cell: HELD }).collect();
         let mut by_id: StdVec<(CellId, u32)> = ids.iter().copied().zip(0u32..).collect();
         by_id.sort_unstable();
-        let stride = shape.reads() as usize;
-        let mut reads: StdVec<u16> = StdVec::with_capacity(shape.rows as usize * stride);
-        let mut sorted: StdVec<u16> = StdVec::with_capacity(shape.rows as usize * stride);
+        let stride = sat_usize(shape.reads());
+        let mut reads: StdVec<u16> = StdVec::with_capacity(sat_usize(shape.rows) * stride);
+        let mut sorted: StdVec<u16> = StdVec::with_capacity(sat_usize(shape.rows) * stride);
         let mut one: StdVec<u16> = StdVec::with_capacity(stride);
         for r in 0..shape.rows {
             one.clear();
             for k in 0..shape.quiet_reads {
-                one.push((shape.owed_cells + (r + 37 * k) % shape.quiet_cells) as u16);
+                one.push(u16::try_from(shape.owed_cells + (r + 37 * k) % shape.quiet_cells).require("shape fits u16"));
             }
             for j in (0..shape.owed_reads()).rev() {
-                one.push((r % shape.classes + shape.classes * j) as u16);
+                one.push(u16::try_from(r % shape.classes + shape.classes * j).require("shape fits u16"));
             }
             reads.extend_from_slice(&one);
             one.sort_unstable();
@@ -162,13 +163,13 @@ impl ScaleLast {
     }
 
     fn row_reads(&self, r: u32) -> &[u16] {
-        let stride = self.shape.reads() as usize;
-        &self.reads[r as usize * stride..(r as usize + 1) * stride]
+        let stride = sat_usize(self.shape.reads());
+        &self.reads[sat_usize(r) * stride..(sat_usize(r) + 1) * stride]
     }
 
     fn row_sorted(&self, r: u32) -> &[u16] {
-        let stride = self.shape.reads() as usize;
-        &self.sorted[r as usize * stride..(r as usize + 1) * stride]
+        let stride = sat_usize(self.shape.reads());
+        &self.sorted[sat_usize(r) * stride..(sat_usize(r) + 1) * stride]
     }
 
     fn source(t: u32) -> ContentId {
@@ -211,7 +212,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
     }
 
     fn name(&self, task: u32) -> Option<Name> {
-        self.names.get(task as usize).copied()
+        self.names.get(sat_usize(task)).copied()
     }
 
     fn cell(&self, id: &CellId) -> Option<u32> {
@@ -219,7 +220,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
     }
 
     fn cell_id(&self, cell: u32) -> Option<CellId> {
-        self.ids.get(cell as usize).copied()
+        self.ids.get(sat_usize(cell)).copied()
     }
 
     fn row(&self, task: u32) -> Result<Option<LastRow>, LastError> {
@@ -228,7 +229,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
             return Ok(None);
         }
         Ok(Some(LastRow {
-            key: self.keys[task as usize],
+            key: self.keys[sat_usize(task)],
             out: subject(96, task),
             serial: Serial(if reader { 1 } else { 2 }),
             phase: Phase::new(if reader { Stage::Bodies } else { Stage::Heads }, 0),
@@ -296,7 +297,11 @@ impl<'s> LastAnswer for &'s ScaleLast {
         let mut out = guarded_column(0, alloc);
         match cell < self.shape.owed_cells {
             true => out.extend_from_iter((0..self.shape.readers_of_owed()).map(|i| cell % self.shape.classes + self.shape.classes * i)),
-            false => out.extend_from_iter((0..self.shape.rows).filter(|r| self.row_sorted(*r).binary_search(&(cell as u16)).is_ok())),
+            false => {
+                let [lo, hi, ..] = cell.to_le_bytes();
+                let cell = u16::from_le_bytes([lo, hi]);
+                out.extend_from_iter((0..self.shape.rows).filter(|r| self.row_sorted(*r).binary_search(&cell).is_ok()));
+            }
         }
         Ok(LinearGuard::dismiss(out))
     }
@@ -310,9 +315,11 @@ impl<'s> LastAnswer for &'s ScaleLast {
     }
 
     fn owed_cells(&self) -> Result<cap::Vec<(u32, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        out.extend_from_iter((0..self.shape.owed_cells).map(|cell| (cell, Serial(2))));
-        Ok(LinearGuard::dismiss(out))
+        let mut out = cap::Vec::with_capacity(sat_usize(self.shape.owed_cells));
+        for cell in 0..self.shape.owed_cells {
+            out.push((cell, Serial(2)));
+        }
+        Ok(out)
     }
 
     fn with_findings(&self) -> Result<cap::Vec<(u32, u32)>, LastError> using alloc: Alloc<'_> {
@@ -356,7 +363,7 @@ impl Scope for ClassZero {
 fn scale_work(last: &ScaleLast, view: View<'_, 'static, &ScaleLast>, task: &Task, buffer: &mut Buffer<'static>) {
     let a = alloc();
     let r = handle_of(task.planned.name);
-    let mut reads: SVec<'static, (CellId, ContentId)> = Vec::with_capacity_in(last.shape.reads() as usize, a);
+    let mut reads: SVec<'static, (CellId, ContentId)> = Vec::with_capacity_in(sat_usize(last.shape.reads()), a);
     for cell in last.row_reads(r).iter() {
         let id = last.ids[usize::from(*cell)];
         reads.push((id, view.cell(&id)));
@@ -384,7 +391,7 @@ fn judge(last: &ScaleLast, finished: &Finished<'static, Work<'static>>, bounded:
         let readers = guard_column(readers, cap);
         let every = readers.iter().all(|r| scope.runs_reader(*r));
         want_settled += u32::from(every);
-        let owed = finished.answer.owed_cells.contains_key(&last.ids[cell as usize]);
+        let owed = finished.answer.owed_cells.contains_key(&last.ids[sat_usize(cell)]);
         oracle(owed != every, || format!("owed cell {cell}: owed at the end {owed}, every reader ran {every}"))?;
     }
     let settle = finished.report.settle;
@@ -406,21 +413,10 @@ fn judge(last: &ScaleLast, finished: &Finished<'static, Work<'static>>, bounded:
 fn run(shape: Shape, plant: Plant, bounded: bool) -> Result<(), Broke> {
     let last = ScaleLast::new(shape);
     let finished = scale_request(&last, plant).map_err(|error| Broke::Harness(format!("the request failed: {error}")))?;
-    let settle = finished.report.settle;
-    println!(
-        "{shape:?} {plant:?}: owed cells {}, settled {}, saw calls {}, reads compared {} ({} a call, rounded down), entered {}",
-        settle.owed,
-        settle.settled,
-        settle.saw_calls,
-        settle.compared,
-        settle.compared / settle.saw_calls.max(1),
-        finished.report.entered
-    );
     judge(&last, &finished, bounded)
 }
 
-/// Expected: "... saw calls 4400000, reads compared C (... a call)" with C at most 9 a call,
-/// and the cells of class 0 (200) settled.
+/// Expect 4,400,000 saw calls, at most 9 comparisons per call and all 200 class 0 cells settled.
 #[test]
 fn finish_and_readers_of_search_at_scale() {
     if let Err(broke) = run(Shape::TEMPO, Plant::None, true) {
@@ -432,8 +428,9 @@ fn finish_and_readers_of_search_at_scale() {
 #[test]
 fn control_a_linear_saw_breaks_the_bound() {
     match run(Shape::TEMPO, Plant::LinearSaw, true) {
-        Err(Broke::Oracle(why)) if why.contains("reads compared") => println!("plant LinearSaw caught: {why}"),
-        other => panic!("the linear walk was not caught by the reads-compared bound: {other:?}"),
+        Err(Broke::Oracle(why)) if why.contains("reads compared") => {}
+        Ok(()) => panic!("the linear walk passed the reads-compared bound"),
+        Err(error) => panic!("the linear walk failed for another reason: {error:?}"),
     }
 }
 
@@ -445,7 +442,8 @@ fn control_stale_kept_on_take_is_caught() {
         panic!("the clean small run broke: {broke:?}");
     }
     match run(Shape::SMALL, Plant::StaleKeptOnTake, true) {
-        Err(Broke::Oracle(why)) => println!("plant StaleKeptOnTake caught: {why}"),
-        other => panic!("a taken row's stale reads kept in the counts were not caught: {other:?}"),
+        Err(Broke::Oracle(_)) => {}
+        Ok(()) => panic!("a taken row's stale reads kept in the counts were not caught"),
+        Err(Broke::Harness(why)) => panic!("stale count harness failed: {why}"),
     }
 }

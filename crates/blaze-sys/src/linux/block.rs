@@ -22,8 +22,8 @@
 //! without the flag in its place (rule no-fallback): the facts of a kernel that old say one
 //! block, so no caller asks.
 
-use super::fs::{arg, owned};
-use super::{OwnedFd, nr, raw};
+use super::fs::arg;
+use super::{nr, raw};
 use crate::{Errno, Fd, Path};
 
 /// `BLKSSZGET` (linux/fs.h, `_IO(0x12, 104)`): the logical block, an `int`.
@@ -49,8 +49,15 @@ pub const RWF_ATOMIC: u32 = 0x0000_0040;
 pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
     let mut size: i32 = 0;
     // SAFETY: BLKSSZGET writes one `int` through the pointer given, a live `i32` here.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKSSZGET, core::ptr::from_mut(&mut size) as usize) })?;
-    Ok(size as u32)
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKSSZGET,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
+    u32::try_from(size).map_err(raw::overflow)
 }
 
 /// The physical block of the block device `fd`, in bytes.
@@ -59,7 +66,14 @@ pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
 pub fn block_physical(fd: Fd) -> Result<u32, Errno> {
     let mut size: u32 = 0;
     // SAFETY: BLKPBSZGET writes one `unsigned int` through the pointer given, a live `u32`.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKPBSZGET, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKPBSZGET,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
     Ok(size)
 }
 
@@ -70,7 +84,14 @@ pub fn block_size(fd: Fd) -> Result<u64, Errno> {
     let mut size: u64 = 0;
     // SAFETY: BLKGETSIZE64 writes one `u64` (a `size_t` on the 64-bit targets blaze-sys
     // builds for) through the pointer given, a live `u64`.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKGETSIZE64, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKGETSIZE64,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
     Ok(size)
 }
 
@@ -82,7 +103,14 @@ pub fn block_size(fd: Fd) -> Result<u64, Errno> {
 pub fn block_discard(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
     let range: [u64; 2] = [at, len];
     // SAFETY: BLKDISCARD reads two `u64`s through the pointer given, a live array of two.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKDISCARD, range.as_ptr() as usize) }).map(|_| ())
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            BLKDISCARD,
+            range.as_ptr().expose_provenance(),
+        )
+    }).map(|_| ())
 }
 
 /// The atomic write bounds `statx` reports of the file `fd` (`STATX_WRITE_ATOMIC`, 6.11):
@@ -115,7 +143,11 @@ struct Iovec {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize, Errno> {
-    let one = Iovec { base: bytes.as_ptr() as usize, len: bytes.len() };
+    // pwritev2 treats -1 as a request to use and advance the file position.
+    if i64::try_from(at).is_err() {
+        return Err(Errno::Inval);
+    }
+    let one = Iovec { base: bytes.as_ptr().expose_provenance(), len: bytes.len() };
     // SAFETY: one live `iovec` naming `bytes`, which the kernel only reads; it keeps neither.
     // The offset is passed as the low and high halves the 64-bit ABI reads as one register
     // (`pos_l`, `pos_h`: the high half is ignored on a 64-bit kernel).
@@ -123,11 +155,11 @@ pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize
         raw::syscall6(
             nr::PWRITEV2,
             arg(fd),
-            core::ptr::from_ref(&one) as usize,
+            core::ptr::addr_of!(one).expose_provenance(),
             1,
-            at as usize,
+            raw::word(at),
             0,
-            flags as usize,
+            raw::unsigned(flags),
         )
     })
 }
@@ -176,11 +208,11 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     let mut put = |bytes: &[u8], path: &mut [u8; SYSFS_PATH]| {
         // Bounded by the type: every part fits (`SYSFS_PATH`'s sum, with the NUL).
         for &byte in bytes {
-            if at.saturating_add(1) < SYSFS_PATH
-                && let Some(slot) = path.get_mut(at)
-            {
-                *slot = byte;
-                at = at.saturating_add(1);
+            if at.saturating_add(1) < SYSFS_PATH {
+                if let Some(slot) = path.get_mut(at) {
+                    *slot = byte;
+                    at = at.saturating_add(1);
+                }
             }
         }
     };
@@ -195,8 +227,9 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     let Some(text) = at.checked_add(1).and_then(|end| path.get(..end)).and_then(Path::from_bytes_with_nul) else {
         return Err(Errno::NameTooLong);
     };
-    let fd: OwnedFd = owned(open_read(text))?;
-    let n = super::read(fd.fd(), into)?;
+    let flags = super::OpenFlags::READ.with(super::OpenFlags::CLOSE_ON_EXEC);
+    let fd = super::retry_intr(|| super::openat(super::CWD, text, flags, 0))?;
+    let n = super::retry_intr(|| super::read(fd.fd(), into))?;
     let mut line = n;
     let mut i = 0usize;
     while i < n {
@@ -209,17 +242,6 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
     Ok(line)
 }
 
-/// `openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC)`, the kernel's raw result for [`owned`].
-/// Whole paths from the process's root: sysfs is not beneath any grant's folder, and only
-/// these fixed names under `/sys/dev/block` are opened.
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn open_read(path: Path<'_>) -> usize {
-    let flags = super::OpenFlags::READ.with(super::OpenFlags::CLOSE_ON_EXEC);
-    // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    unsafe { raw::syscall4(nr::OPENAT, arg(super::CWD), path.as_ptr() as usize, flags.bits() as usize, 0) }
-}
-
 /// `n` in decimal, in `into`'s last bytes: the slice of them.
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -228,7 +250,8 @@ fn decimal(mut n: u32, into: &mut [u8; 10]) -> &[u8] {
     loop {
         at = at.saturating_sub(1);
         if let Some(slot) = into.get_mut(at) {
-            *slot = b'0'.wrapping_add((n % 10) as u8);
+            let [digit, ..] = (n % 10).to_le_bytes();
+            *slot = b'0'.wrapping_add(digit);
         }
         n /= 10;
         if n == 0 || at == 0 {

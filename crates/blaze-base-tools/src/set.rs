@@ -13,12 +13,12 @@
 use core::fmt;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::{
     guard,
     machine::{FromMachine, MachineOs, SdkId},
-    pins::{self, Answers, PinsError, PinsFile, Pinned, Platform, Row},
+    pins::{self, Answers, PinsError, PinsFile, PinsWhy, Pinned, Platform, Row},
     sandbox::{GUEST_BIN, HostRoot},
 };
 
@@ -52,6 +52,8 @@ impl<'a> DropWith<Alloc<'a>> for BaseSet<'_> {
 /// Why there is no set to run with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BaseSetError<'t> {
+    /// Collecting the row's programs exhausted storage.
+    Memory(AllocFailure),
     /// The pin file is not of its schema.
     Pins(PinsError<'t>),
     /// The file has no row for the platform.
@@ -66,6 +68,7 @@ impl fmt::Display for BaseSetError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let path = pins::PATH;
         match self {
+            BaseSetError::Memory(why) => write!(f, "collecting programs from {path}: {why}"),
             BaseSetError::Pins(error) => fmt::Display::fmt(error, f),
             BaseSetError::NoRow { platform } => write!(f, "{path} has no base tool set for {platform} (D192)"),
             BaseSetError::NotBuilt { platform } => write!(f, "the base tool set for {platform} is not built yet: {path}"),
@@ -105,11 +108,12 @@ pub struct NotInSet<'n> {
 impl fmt::Display for NotInSet<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let NotInSet { name, at, platform } = self;
+        let name = name.escape_debug();
         write!(
             f,
             "sh: {name}: command not found (package `{}`, step `{}`: the base tool set for {platform} has no `{name}`, {}; D192)",
-            at.package,
-            at.step,
+            at.package.escape_debug(),
+            at.step.escape_debug(),
             pins::PATH
         )
     }
@@ -147,25 +151,49 @@ impl fmt::Display for WrongMachine<'_> {
 
 impl core::error::Error for WrongMachine<'_> {}
 
-fn concat(parts: &[&str]) -> String using alloc: Alloc<'_> {
-    let mut out = guard(String::from_str(""), alloc);
-    out.reserve(parts.iter().map(|part| part.len()).sum());
+fn concat(parts: &[&str]) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = guard(String::new(), alloc);
     for part in parts {
-        out.push_str(part);
+        out.try_push_str(part)?;
     }
-    LinearGuard::dismiss(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 impl<'t> BaseSet<'t> {
     /// The set of `row`, held in `alloc`: refused by name while its digest is `PENDING`.
     pub fn from_row(row: &Row<'t, '_>) -> Result<Self, BaseSetError<'t>> using alloc: Alloc<'_> {
         let platform = row.platform;
-        let (Pinned::Is(digest), Pinned::Is(size)) = (row.digest, row.size) else {
-            return Err(BaseSetError::NotBuilt { platform });
+        // Rows are publicly constructible and mutable after parsing. Validate path
+        // components before they reach Program or an archive consumer.
+        let invalid = |found: &'t str, why| BaseSetError::Pins(PinsError { line: 1, column: 1, found, why });
+        let (digest, size) = match (row.digest, row.size) {
+            (Pinned::Pending, Pinned::Pending) => return Err(BaseSetError::NotBuilt { platform }),
+            (Pinned::Pending, Pinned::Is(_)) | (Pinned::Is(_), Pinned::Pending) => return Err(invalid("", PinsWhy::HalfPinned)),
+            (Pinned::Is(_), Pinned::Is(0)) => return Err(invalid("", PinsWhy::Shape("a size of at least one byte"))),
+            (Pinned::Is(digest), Pinned::Is(size)) => (digest, size),
         };
-        let programs = guard(row.programs(), alloc);
-        if let Some(pair) = programs.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(BaseSetError::TwoPrograms { platform, program: pair[0] });
+        if !pins::name_ok(row.archive) {
+            return Err(invalid(row.archive, PinsWhy::BadName));
+        }
+        let mut remaining = pins::MOST_PROGRAMS;
+        for group in row.groups.iter() {
+            for &program in group.programs.iter() {
+                if !pins::name_ok(program) {
+                    return Err(invalid(program, PinsWhy::BadName));
+                }
+                remaining = remaining.checked_sub(1).ok_or_else(|| invalid(program, PinsWhy::TooMany))?;
+            }
+        }
+        for (_, value) in row.answers.lines() {
+            if !pins::answer_ok(value) {
+                return Err(invalid(value, PinsWhy::BadName));
+            }
+        }
+        let programs = guard(row.programs().map_err(BaseSetError::Memory)?, alloc);
+        for (&program, &next) in programs.iter().zip(programs.iter().skip(1)) {
+            if program == next {
+                return Err(BaseSetError::TwoPrograms { platform, program });
+            }
         }
         Ok(BaseSet {
             platform,
@@ -186,8 +214,8 @@ impl<'t> BaseSet<'t> {
     /// The program named `name`, if the set holds it. Crate-private: a step reaches a program
     /// only through [`StepTools::program`], which marks the set used.
     fn lookup(&self, name: &str) -> Option<&'t str> {
-        let at = self.programs.binary_search_by(|have| str::cmp(have, name)).ok()?;
-        Some(self.programs[at])
+        let Ok(at) = self.programs.binary_search_by(|have| str::cmp(have, name)) else { return None };
+        self.programs.get(at).copied()
     }
 
     pub fn platform(&self) -> Platform {
@@ -226,7 +254,7 @@ impl<'t> BaseSet<'t> {
 
     /// The set's folder's name on the toolchain shelf: `base-tools-<digest>`, so two sets never
     /// share one and the name says which bytes are in it.
-    pub fn folder_name(&self) -> String using alloc: Alloc<'_> {
+    pub fn folder_name(&self) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
         concat(&["base-tools-", blaze_hex::encode_array_str(&self.digest.0, &mut [0; 64])])
     }
 
@@ -235,7 +263,7 @@ impl<'t> BaseSet<'t> {
         let platform = self.platform;
         match (platform.is_apple(), os) {
             (true, MachineOs::Apple(_)) | (false, MachineOs::Linux) => Ok(StepTools { set: self, os, ran: false, sdk: None }),
-            _ => Err(WrongMachine::Kind { platform }),
+            (true, MachineOs::Linux) | (false, MachineOs::Apple(_)) => Err(WrongMachine::Kind { platform }),
         }
     }
 }
@@ -261,12 +289,12 @@ impl<'s> Program<'s> {
 
     /// Its path as the step's key and records spell it: `/tools/bin/<name>`, the same on every
     /// machine (rule 25).
-    pub fn guest_path(&self) -> String using alloc: Alloc<'_> {
+    pub fn guest_path(&self) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
         concat(&[GUEST_BIN, "/", self.name])
     }
 
     /// Its path on this machine, which the sandbox starts: `<root>/bin/<name>`.
-    pub fn host_path(&self, root: &HostRoot<'_>) -> String using alloc: Alloc<'_> {
+    pub fn host_path(&self, root: &HostRoot<'_>) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
         concat(&[root.path(), "/bin/", self.name])
     }
 }
@@ -308,7 +336,7 @@ impl<'s> StepTools<'s, '_> {
         }
         match self.sdk {
             Some(first) if first != sdk => Err(WrongMachine::TwoSdks { first, second: sdk }),
-            _ => {
+            Some(_) | None => {
                 self.sdk = Some(sdk);
                 Ok(())
             }
@@ -320,10 +348,11 @@ impl<'s> StepTools<'s, '_> {
     pub fn finish(self) -> ToolsPart {
         let StepTools { set, os, ran, sdk } = self;
         // In tag order (FromMachine::tag): the SDK, then the system libraries.
-        let mut machine: [Option<FromMachine<'_>>; 2] = [sdk.map(FromMachine::AppleSdk), None];
-        if let (true, MachineOs::Apple(build)) = (ran, os) {
-            machine[1] = Some(FromMachine::SystemLibraries(build));
-        }
+        let libraries = match (ran, os) {
+            (true, MachineOs::Apple(build)) => Some(FromMachine::SystemLibraries(build)),
+            (false, MachineOs::Apple(_)) | (true, MachineOs::Linux) | (false, MachineOs::Linux) => None,
+        };
+        let machine = [sdk.map(FromMachine::AppleSdk), libraries];
         if !ran && sdk.is_none() {
             return ToolsPart { id: None };
         }

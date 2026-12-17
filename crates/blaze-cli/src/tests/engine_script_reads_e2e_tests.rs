@@ -6,7 +6,7 @@
 //! while `in.txt` holds `one` (`ByBytes`). Its record is made by the one maker of a script's
 //! record (scripts.rs `outputs_record`). `pkg`'s `f` exists under that cfg; `app`'s `g` calls it.
 
-use super::*;
+use super::{Cx, Io, Limits, SimWorld, engine_check, stdout, write};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -72,7 +72,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
         }
         let pooled = |did: crate::scripts::Ran, checkout| crate::scripts::PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept: None };
         let Some((stage_plant, _)) = kept else {
-            let mut words = blaze_own::Vec::new_in(std::alloc::Global);
+            let mut words = std::vec::Vec::new();
             words.extend_from_slice(b"the double read the checkout on a path that keeps no reads");
             return pooled(crate::scripts::Ran::Failed { what: "a member's build script read a checkout file the drive cannot name yet", words, hole: true }, reads::ReadList::new_in(blaze_own::testing::heap().shared()));
         };
@@ -278,7 +278,11 @@ fn the_real_reads_decide_in_every_cargo_case() {
 }
 
 mod parallel {
-    use super::*;
+    use super::super::{BUDGET, CliError, Frame, Path, Phases, TASK_FRAME, View, print};
+    use super::{
+        AtomicU32, Cx, Double, Io, Limits, NoStamps, Ordering, Plant, Prints, ReadKind,
+        ReadsPlant, SimWorld, engine_check, engine_from, reads, stdout, write,
+    };
     use blaze_build_script::env::{DepMetadata, Given, PackageFacts, env};
     use blaze_core::lock::Lock;
     use blaze_drive::{Kind, Name};
@@ -409,8 +413,14 @@ mod parallel {
     }
 
     fn times(events: &[Event], task: Name) -> (u64, u64) {
-        let mut starts = events.iter().filter_map(|event| match *event { Event::Start(n, t) if n == task => Some(t), _ => None });
-        let mut ends = events.iter().filter_map(|event| match *event { Event::End(n, t) if n == task => Some(t), _ => None });
+        let mut starts = events.iter().filter_map(|event| match *event {
+            Event::Start(n, t) => (n == task).then_some(t),
+            Event::Enter(..) | Event::End(..) => None,
+        });
+        let mut ends = events.iter().filter_map(|event| match *event {
+            Event::End(n, t) => (n == task).then_some(t),
+            Event::Enter(..) | Event::Start(..) => None,
+        });
         let (Some(start), Some(end)) = (starts.next(), ends.next()) else { panic!("missing start or end for {task}") };
         assert_eq!((starts.next(), ends.next()), (None, None), "{task} must start and finish exactly once");
         (start, end)
@@ -670,8 +680,8 @@ mod parallel {
                     "seed {seed}: pkg task {reader} entered before its cfg existed");
             }
             deliveries.insert(clock.events.iter().filter_map(|event| match *event {
-                Event::End(task, _) if task.kind == Kind::CrateScope => Some(task),
-                _ => None,
+                Event::End(task, _) => (task.kind == Kind::CrateScope).then_some(task),
+                Event::Enter(..) | Event::Start(..) => None,
             }).collect::<std::vec::Vec<_>>());
         }
         assert!(deliveries.len() > 1, "the 100 seeds must actually change the order completed results arrive");
@@ -721,7 +731,7 @@ mod parallel {
         let mut phases = [scripts, first, last];
         let accounts = times.finish(&mut phases, core::num::NonZeroU32::MIN);
         let mut text = std::string::String::new();
-        crate::engine_times::write(&phases, &accounts, core::num::NonZeroU32::MIN, &|_, _| false, &mut text);
+        crate::engine_times::write(&phases, &accounts, core::num::NonZeroU32::MIN, &|_, _| false, &mut text).expect("format phase times");
         let wall = |name: &str| {
             text.lines().find(|line| line.trim_start().starts_with(name)).unwrap().split_whitespace().nth(2).unwrap().parse::<f64>().unwrap()
         };
@@ -916,7 +926,7 @@ mod parallel {
 /// ([`CoveragePlant::Dropped`]): the next command has no previous answer, says so
 /// (`NoPrevious`), and the oracle refuses it.
 mod status_after {
-    use super::*;
+    use super::{AtomicU32, Cx, Io, Limits, Ordering, SimWorld, engine_from, reads, stdout, write};
 
     use core::sync::atomic::AtomicU8;
 
@@ -963,7 +973,7 @@ mod status_after {
                 .collect();
             let mut checkout = reads::cells_of(core::iter::empty(), plant).expect("no read has a cell");
             reads::collect_reads(recorded.into_iter(), plant, view, &mut checkout).expect("a status read has a cell");
-            let mut cells: blaze_own::Vec<(blaze_drive::Name, blaze_ids::ContentId), &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(checkout.len(), frame);
+            let mut cells = blaze_run::guarded::GuardedVec::with_capacity_in(checkout.len(), frame.arena().alloc());
             for read in checkout.iter() {
                 cells.push((read.name(), read.answer));
             }
@@ -1086,7 +1096,8 @@ mod status_after {
 /// emit two conflicting `Made` records into `blaze-engine` (`EngineError::TwoValues`).
 /// Conversely, two scripts observing the same digest for that newly-made `Given` cell succeed.
 mod same_wave_given_conflict {
-    use super::*;
+    use super::super::{BUDGET, Path, Phases, TASK_FRAME, View, print};
+    use super::{AtomicU32, Cx, Io, Limits, Ordering, SimWorld, engine_check, reads, write};
 
     struct SharedCellRunner {
         call: AtomicU32,

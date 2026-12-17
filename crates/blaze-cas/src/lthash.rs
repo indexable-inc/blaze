@@ -56,7 +56,8 @@ impl LtHash {
 
     pub fn from_bytes(bytes: &[u8; BYTES]) -> Self {
         let mut out = Self::zero();
-        out.0.iter_mut().zip(bytes.chunks_exact(2)).for_each(|(lane, pair)| *lane = u16::from_le_bytes([pair[0], pair[1]]));
+        let pairs: &[[u8; 2]; BYTES / 2] = blaze_own::pod::cast_ref(bytes);
+        out.0.iter_mut().zip(pairs).for_each(|(lane, pair)| *lane = u16::from_le_bytes(*pair));
         out
     }
 }

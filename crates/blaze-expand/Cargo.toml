@@ -29,6 +29,8 @@ blaze-leb128.workspace = true
 # The schema's words (`Edition`, `CallShape`, `Range`, `MacroKind` and the builtin and proc
 # macro names) and the `MacroDef` record a `MacroDefinition` is written to and read from.
 blaze-surface.workspace = true
+# Canonical identifier comparison without rewriting source spellings.
+blaze-unicode.workspace = true
 # `TokensBuilder`, `Tokens`: an expansion's tokens as its token record (drive.md D122), written
 # beside its columns and opened where it is.
 blaze-tokens.workspace = true
@@ -44,7 +46,7 @@ parser = { path = "../parser", default-features = false }
 # `tokenize`: a literal token's kind, quotes and suffix; `is_ident`: whether the text
 # `${concat(..)}` makes is an identifier.
 rustc_lexer.workspace = true
-# `cfg_version_holds`: RFC 2523 `#[cfg(version("..."))]` against the pinned rustc release.
+# `RUSTC_RELEASE_TRIPLE`: RFC 2523 `#[cfg(version("..."))]` against the pinned rustc release.
 blaze-pins = { workspace = true, optional = true }
 
 [dev-dependencies]

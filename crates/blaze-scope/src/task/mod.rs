@@ -9,6 +9,7 @@ mod exports;
 mod fill;
 mod host_target;
 mod lower;
+pub(crate) use lower::{lower_with_copies, skip_attr_trivia};
 #[cfg(test)]
 mod tool_attr_spaced;
 

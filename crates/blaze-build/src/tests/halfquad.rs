@@ -24,7 +24,7 @@ fn built_unemitted(world: &TestWorld, body: &BodyBuf, owner: ItemKey, root: Expr
         Err(error) => panic!("the check failed: {error:?}"),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = world.sig(owner).expect("a signature for the owner");
+    let Some(sig) = world.sig(owner) else { panic!("a signature for the owner") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world, body }, Global).unwrap_or_else(|error| panic!("the build failed: {error}"));
@@ -94,7 +94,9 @@ fn f16_f128_lits_and_abi() {
     let (ch, cq, cq4) = (class(h), class(q), class(q4));
     assert_eq!((ch, cq, cq4), (Class::Float { size: 2 }, Class::Float { size: 16 }, Class::Hfa { count: 4, size: 16 }));
     let mut locs = Vec::new_in(Global);
-    assign(&[ch, cq, cq4], None, Platform::Apple, &mut locs).expect("assigns");
+    if let Err(err) = assign(&[ch, cq, cq4], None, Platform::Apple, &mut locs) {
+        panic!("assigns: {err:?}");
+    }
     let fpr = |first, count| ArgLoc::Direct { at: Place::Fpr { first, count }, ext: Ext::None };
     // h0, q1, then the HFA in v2..v6.
     assert_eq!(locs.as_slice(), &[fpr(0, 1), fpr(1, 1), fpr(2, 4)]);
@@ -129,7 +131,7 @@ fn f16_f128_lits_and_abi() {
         b.params.0.push(x);
     }
     let xe = b.local(x);
-    let f128_ty = b.types.intern(F128).expect("a type interns");
+    let Ok(f128_ty) = b.types.intern(F128) else { panic!("a type interns") };
     let cast = b.e(Expr::Cast { operand: xe, ty: f128_ty });
     let widened = built_unemitted(&w, &b, MAIN, cast);
     let text = blaze_lir::print(widened.func.view());

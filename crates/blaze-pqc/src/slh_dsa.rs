@@ -32,8 +32,7 @@ const D: usize = 7;
 const HP: usize = 9;
 const A: usize = 12;
 const K_FORS: usize = 14;
-const WOTS_LEN1: usize = 32;
-const WOTS_LEN: usize = 35;
+const WOTS_LEN: usize = 2 * N + 3;
 const M_BYTES: usize = 30;
 
 const XMSS_LEAVES: u32 = 1 << HP; // 512
@@ -205,16 +204,14 @@ fn hash_t_l<const L: usize>(pk_seed: &[u8; N], adrs: &Adrs, blocks: &[[u8; N]; L
 // WOTS+ (FIPS 205 Algorithms 4–8)
 // ---------------------------------------------------------------------------
 
-fn chain(x: [u8; N], start: u32, steps: u32, pk_seed: &[u8; N], adrs: &mut Adrs) -> [u8; N] {
-    let mut tmp = x;
+fn chain(x: &mut [u8; N], start: u32, steps: u32, pk_seed: &[u8; N], adrs: &mut Adrs) {
     let mut j = start;
     let end = start + steps;
     while j < end {
         adrs.set_hash_address(j);
-        tmp = hash_f(pk_seed, adrs, &tmp);
+        *x = hash_f(pk_seed, adrs, x);
         j += 1;
     }
-    tmp
 }
 
 /// Convert 16-byte message digest into 35 base-16 digits (32 message nibbles + 3 checksum nibbles).
@@ -233,9 +230,10 @@ fn wots_digits(msg: &[u8; N]) -> [u32; WOTS_LEN] {
         csum += (15 - hi) + (15 - lo);
     }
     // Checksum <= 32 * 15 = 480 < 2^12; FIPS 205 shifts left by 4 and takes 3 MSB nibbles.
-    digits[WOTS_LEN1] = (csum >> 8) & 0x0f;
-    digits[WOTS_LEN1 + 1] = (csum >> 4) & 0x0f;
-    digits[WOTS_LEN1 + 2] = csum & 0x0f;
+    let [.., high, middle, low] = &mut digits;
+    *high = (csum >> 8) & 0x0f;
+    *middle = (csum >> 4) & 0x0f;
+    *low = csum & 0x0f;
     digits
 }
 
@@ -252,7 +250,8 @@ fn wots_pk_gen(sk_seed: &[u8; N], pk_seed: &[u8; N], adrs: &mut Adrs) -> [u8; N]
         sk_adrs.set_chain_address(chain_idx);
         let mut sk = hash_f(pk_seed, &sk_adrs, sk_seed);
         adrs.set_chain_address(chain_idx);
-        *slot = chain(sk, 0, 15, pk_seed, adrs);
+        chain(&mut sk, 0, 15, pk_seed, adrs);
+        *slot = sk;
         zeroize_bytes(&mut sk);
     }
 
@@ -275,11 +274,11 @@ fn wots_sign(msg: &[u8; N], sk_seed: &[u8; N], pk_seed: &[u8; N], adrs: &mut Adr
         sk_adrs.set_chain_address(chain_idx);
         let mut sk = hash_f(pk_seed, &sk_adrs, sk_seed);
         adrs.set_chain_address(chain_idx);
-        let sig_i = chain(sk, 0, d, pk_seed, adrs);
-        zeroize_bytes(&mut sk);
+        chain(&mut sk, 0, d, pk_seed, adrs);
         if let Some(dst) = out.get_mut(i * N..(i + 1) * N) {
-            dst.copy_from_slice(&sig_i);
+            dst.copy_from_slice(&sk);
         }
+        zeroize_bytes(&mut sk);
     }
 }
 
@@ -292,11 +291,10 @@ fn wots_pk_from_sig(sig: &[u8], msg: &[u8; N], pk_seed: &[u8; N], adrs: &mut Adr
     for (i, (&d, slot)) in digits.iter().zip(tmp.iter_mut()).enumerate() {
         let chain_idx = u32::try_from(i).unwrap_or(0);
         adrs.set_chain_address(chain_idx);
-        let mut sig_i = [0u8; N];
         if let Some(src) = sig.get(i * N..(i + 1) * N) {
-            sig_i.copy_from_slice(src);
+            slot.copy_from_slice(src);
         }
-        *slot = chain(sig_i, d, 15 - d, pk_seed, adrs);
+        chain(slot, d, 15 - d, pk_seed, adrs);
     }
 
     let mut pk_adrs = *adrs;
@@ -333,7 +331,8 @@ fn xmss_treehash(
 
         if let Some(target) = target_leaf {
             if node_idx == (target ^ 1) {
-                auth_buf[0] = node;
+                let [first, ..] = &mut auth_buf;
+                *first = node;
             }
         }
 
@@ -376,7 +375,8 @@ fn xmss_treehash(
         }
     }
 
-    stack_nodes[0]
+    let [root, ..] = stack_nodes;
+    root
 }
 
 /// FIPS 205 Algorithm 10 (`xmss_sign`) + returns the XMSS tree root for the next hypertree layer.
@@ -516,7 +516,8 @@ fn fors_sign_and_pk(
             let mut node_idx = global_leaf;
 
             if local_leaf == (target_local ^ 1) {
-                auth_buf[0] = node;
+                let [first, ..] = &mut auth_buf;
+                *first = node;
             }
 
             while sp > 0 && stack_heights.get(sp - 1).copied() == Some(height) {
@@ -560,7 +561,8 @@ fn fors_sign_and_pk(
                 dst.copy_from_slice(auth_node);
             }
         }
-        *root_slot = stack_nodes[0];
+        let [root, ..] = stack_nodes;
+        *root_slot = root;
     }
 
     let mut pk_adrs = fors_adrs;
@@ -625,7 +627,7 @@ fn split_digest(digest: &[u8; M_BYTES]) -> ([u8; 21], u64, u32) {
 }
 
 #[inline]
-const fn low_9_bits(x: u64) -> u32 {
+fn low_9_bits(x: u64) -> u32 {
     let [b0, b1, ..] = x.to_le_bytes();
     u32::from(u16::from_le_bytes([b0, b1])) & LEAF_MASK_9
 }
@@ -635,21 +637,39 @@ const fn low_9_bits(x: u64) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// FIPS 205 `SLH-DSA-SHAKE-128s` public key (`32` bytes: `PK.seed || PK.root`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct SlhDsaShake128sPublicKey {
     bytes: [u8; SLH_DSA_SHAKE_128S_PK_LEN],
 }
 
+impl PartialEq for SlhDsaShake128sPublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
+}
+
 impl SlhDsaShake128sPublicKey {
-    wire_codec!(SLH_DSA_SHAKE_128S_PK_LEN, SlhDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            SlhDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SLH_DSA_SHAKE_128S_PK_LEN] {
+        &self.bytes
+    }
 
     fn parts(&self) -> ([u8; N], [u8; N]) {
         let mut pk_seed = [0u8; N];
         let mut pk_root = [0u8; N];
-        if let Some((a, b)) = self.bytes.split_at_checked(N) {
-            pk_seed.copy_from_slice(a);
-            pk_root.copy_from_slice(b);
-        }
+        let (a, b) = self.bytes.split_at(N);
+        pk_seed.copy_from_slice(a);
+        pk_root.copy_from_slice(b);
         (pk_seed, pk_root)
     }
 
@@ -710,7 +730,20 @@ pub struct SlhDsaShake128sSecretKey {
 }
 
 impl SlhDsaShake128sSecretKey {
-    wire_codec!(SLH_DSA_SHAKE_128S_SK_LEN, SlhDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            SlhDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SLH_DSA_SHAKE_128S_SK_LEN] {
+        &self.bytes
+    }
 
     /// Extract the embedded 32-byte public key.
     #[must_use]
@@ -730,10 +763,14 @@ impl SlhDsaShake128sSecretKey {
         &self,
         msg: &[u8],
         ctx: &[u8],
-        opt_rand: Option<[u8; N]>,
+        mut opt_rand: Option<[u8; N]>,
     ) -> Result<SlhDsaShake128sSignature, SlhDsaError> {
-        let ctx_len =
-            u8::try_from(ctx.len()).map_err(|_| SlhDsaError::ContextTooLong { len: ctx.len() })?;
+        let ctx_len = u8::try_from(ctx.len()).map_err(|_| {
+            if let Some(rand) = opt_rand.as_mut() {
+                zeroize_bytes(rand);
+            }
+            SlhDsaError::ContextTooLong { len: ctx.len() }
+        })?;
 
         let mut sk_seed = [0u8; N];
         let mut sk_prf = [0u8; N];
@@ -752,9 +789,11 @@ impl SlhDsaShake128sSecretKey {
             pk_root.copy_from_slice(s);
         }
 
-        let mut addrnd = opt_rand.unwrap_or(pk_seed);
-        let r = prf_msg(&sk_prf, &addrnd, ctx_len, ctx, msg);
-        zeroize_bytes(&mut addrnd);
+        let r = prf_msg(&sk_prf, opt_rand.as_ref().unwrap_or(&pk_seed), ctx_len, ctx, msg);
+        zeroize_bytes(&mut sk_prf);
+        if let Some(rand) = opt_rand.as_mut() {
+            zeroize_bytes(rand);
+        }
         let digest = h_msg(&r, &pk_seed, &pk_root, ctx_len, ctx, msg);
         let (md, mut idx_tree, mut idx_leaf) = split_digest(&digest);
 
@@ -788,13 +827,22 @@ impl SlhDsaShake128sSecretKey {
         }
 
         zeroize_bytes(&mut sk_seed);
-        zeroize_bytes(&mut sk_prf);
 
         Ok(SlhDsaShake128sSignature { bytes: sig })
     }
 }
 
-redacted_debug!(SlhDsaShake128sSecretKey, wipe bytes);
+impl core::fmt::Debug for SlhDsaShake128sSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SlhDsaShake128sSecretKey([REDACTED])")
+    }
+}
+
+impl Drop for SlhDsaShake128sSecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
 
 /// FIPS 205 `SLH-DSA-SHAKE-128s` signature (`7856` bytes).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -803,7 +851,20 @@ pub struct SlhDsaShake128sSignature {
 }
 
 impl SlhDsaShake128sSignature {
-    wire_codec!(SLH_DSA_SHAKE_128S_SIG_LEN, SlhDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            SlhDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SLH_DSA_SHAKE_128S_SIG_LEN] {
+        &self.bytes
+    }
 }
 
 /// FIPS 205 `SLH-DSA-SHAKE-128s` key pair.
@@ -818,21 +879,23 @@ impl SlhDsaShake128sKeyPair {
     #[must_use]
     pub fn generate(mut seed: [u8; SLH_DSA_SHAKE_128S_SEED_LEN]) -> Self {
         let mut sk_seed = [0u8; N];
-        let mut sk_prf = [0u8; N];
         let mut pk_seed = [0u8; N];
         if let Some(s) = seed.get(0..N) {
             sk_seed.copy_from_slice(s);
         }
-        if let Some(s) = seed.get(N..2 * N) {
-            sk_prf.copy_from_slice(s);
-        }
         if let Some(s) = seed.get(2 * N..3 * N) {
             pk_seed.copy_from_slice(s);
         }
+        let mut sk = SlhDsaShake128sSecretKey { bytes: [0u8; SLH_DSA_SHAKE_128S_SK_LEN] };
+        if let Some(dst) = sk.bytes.get_mut(..SLH_DSA_SHAKE_128S_SEED_LEN) {
+            dst.copy_from_slice(&seed);
+        }
+        zeroize_bytes(&mut seed);
 
         let mut top_adrs = Adrs::new();
         top_adrs.set_layer_address(u32::try_from(D - 1).unwrap_or(0));
         let pk_root = xmss_treehash(&sk_seed, &pk_seed, top_adrs, None, None);
+        zeroize_bytes(&mut sk_seed);
 
         let mut pk_bytes = [0u8; SLH_DSA_SHAKE_128S_PK_LEN];
         if let Some(s) = pk_bytes.get_mut(0..N) {
@@ -842,25 +905,11 @@ impl SlhDsaShake128sKeyPair {
             s.copy_from_slice(&pk_root);
         }
 
-        let mut sk_bytes = [0u8; SLH_DSA_SHAKE_128S_SK_LEN];
-        if let Some(s) = sk_bytes.get_mut(0..N) {
-            s.copy_from_slice(&sk_seed);
-        }
-        if let Some(s) = sk_bytes.get_mut(N..2 * N) {
-            s.copy_from_slice(&sk_prf);
-        }
-        if let Some(s) = sk_bytes.get_mut(2 * N..4 * N) {
-            s.copy_from_slice(&pk_bytes);
+        if let Some(dst) = sk.bytes.get_mut(SLH_DSA_SHAKE_128S_SEED_LEN..) {
+            dst.copy_from_slice(&pk_root);
         }
 
-        zeroize_bytes(&mut seed);
-        zeroize_bytes(&mut sk_seed);
-        zeroize_bytes(&mut sk_prf);
-
-        Self {
-            pk: SlhDsaShake128sPublicKey { bytes: pk_bytes },
-            sk: SlhDsaShake128sSecretKey { bytes: sk_bytes },
-        }
+        Self { pk: SlhDsaShake128sPublicKey { bytes: pk_bytes }, sk }
     }
 
     /// Borrow the 32-byte public key.
@@ -878,11 +927,22 @@ impl SlhDsaShake128sKeyPair {
     }
 }
 
-keypair_debug!(SlhDsaShake128sKeyPair, pk, sk);
+impl core::fmt::Debug for SlhDsaShake128sKeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlhDsaShake128sKeyPair")
+            .field("pk", &self.pk)
+            .field("sk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        N, SLH_DSA_SHAKE_128S_SEED_LEN, SLH_DSA_SHAKE_128S_SIG_LEN, SlhDsaError,
+        SlhDsaShake128sKeyPair, SlhDsaShake128sPublicKey, SlhDsaShake128sSecretKey,
+        SlhDsaShake128sSignature,
+    };
 
     #[test]
     fn slh_dsa_shake_128s_round_trip_and_tamper_rejection() {
@@ -891,20 +951,20 @@ mod tests {
             *slot = u8::try_from(i).unwrap_or(0).wrapping_mul(7).wrapping_add(3);
         }
         let kp = SlhDsaShake128sKeyPair::generate(seed);
-        let pk = SlhDsaShake128sPublicKey::from_bytes(kp.public_key().as_bytes()).expect("pk");
-        let sk = SlhDsaShake128sSecretKey::from_bytes(kp.secret_key().as_bytes()).expect("sk");
+        let pk = crate::ok(SlhDsaShake128sPublicKey::from_bytes(kp.public_key().as_bytes()), "pk");
+        let sk = crate::ok(SlhDsaShake128sSecretKey::from_bytes(kp.secret_key().as_bytes()), "sk");
         assert_eq!(sk.public_key(), pk);
 
         let msg = b"blaze post-quantum hash-based signature test";
         let ctx = b"blaze-ctx-v1";
-        let sig = sk.sign(msg, ctx, None).expect("sign");
-        let sig_rt = SlhDsaShake128sSignature::from_bytes(sig.as_bytes()).expect("sig");
+        let sig = crate::ok(sk.sign(msg, ctx, None), "sign");
+        let sig_rt = crate::ok(SlhDsaShake128sSignature::from_bytes(sig.as_bytes()), "sig");
 
         // Valid verification succeeds.
         assert_eq!(pk.verify(msg, ctx, &sig_rt), Ok(()));
 
         // Hedged (randomized) signing produces a different signature that also verifies.
-        let sig_hedged = sk.sign(msg, ctx, Some([0x5au8; 16])).expect("hedged sign");
+        let sig_hedged = crate::ok(sk.sign(msg, ctx, Some([0x5au8; 16])), "hedged sign");
         assert_ne!(sig_hedged.as_bytes(), sig.as_bytes());
         assert_eq!(pk.verify(msg, ctx, &sig_hedged), Ok(()));
 
@@ -923,6 +983,10 @@ mod tests {
         // Context > 255 bytes is rejected.
         let long_ctx = [0x41u8; 256];
         assert_eq!(
+            sk.sign(msg, &long_ctx, Some([0x55; N])).err(),
+            Some(SlhDsaError::ContextTooLong { len: 256 })
+        );
+        assert_eq!(
             sk.sign(msg, &long_ctx, None).err(),
             Some(SlhDsaError::ContextTooLong { len: 256 })
         );
@@ -935,14 +999,14 @@ mod tests {
         for pos in [0usize, 16, 1000, 3000, SLH_DSA_SHAKE_128S_SIG_LEN - 1] {
             let mut tampered = *sig_rt.as_bytes();
             tampered[pos] ^= 0x01;
-            let bad_sig = SlhDsaShake128sSignature::from_bytes(&tampered).expect("len");
+            let bad_sig = crate::ok(SlhDsaShake128sSignature::from_bytes(&tampered), "len");
             assert_eq!(pk.verify(msg, ctx, &bad_sig), Err(SlhDsaError::VerificationFailed));
         }
 
         // Wrong public key fails.
         let mut wrong_pk_bytes = *pk.as_bytes();
         wrong_pk_bytes[31] ^= 0x01;
-        let wrong_pk = SlhDsaShake128sPublicKey::from_bytes(&wrong_pk_bytes).expect("wrong pk");
+        let wrong_pk = crate::ok(SlhDsaShake128sPublicKey::from_bytes(&wrong_pk_bytes), "wrong pk");
         assert_eq!(wrong_pk.verify(msg, ctx, &sig_rt), Err(SlhDsaError::VerificationFailed));
     }
 }

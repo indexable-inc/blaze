@@ -21,21 +21,125 @@ pub enum UnitsPlant {
 
 impl Plants for UnitsPlant {}
 
-/// The largest magnitude held, as f64 (just under 2^63).
-const MOST: f64 = 9.223_372_036_854_775e18;
+/// Absolute value of a finite operand as an exact binary significand and exponent.
+fn binary(x: f64) -> (u128, i32) {
+    let bits = x.to_bits();
+    let [hi, lo, ..] = bits.to_be_bytes();
+    let exponent = i32::from((u16::from_be_bytes([hi, lo]) >> 4) & 2047);
+    let fraction = u128::from(bits & ((1u64 << 52) - 1));
+    if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u128 << 52), exponent - 1075)
+    }
+}
 
-/// `x * per` rounded to the nearest whole number, halves away from zero.
-///
-/// # Panics
-///
-/// When `x` is NaN or infinite or the result is beyond the range of `i64`, naming `what`: a
-/// quantity outside its range is a bug at the call, never a wrapped or clamped value.
-pub(crate) fn to_grid(x: f64, per: f64, what: &'static str, plant: impl Planted<UnitsPlant>) -> i64 {
-    let v = x * per;
-    assert!(v.is_finite() && v.abs() < MOST, "blaze-units: {what} of {x} is outside the range held");
-    let r = if plant.has(UnitsPlant::Truncates) { core::f64::math::trunc(v) } else { core::f64::math::round(v) };
-    // In range and integral, so the conversion is exact.
-    r as i64
+fn endpoint(negative: bool) -> i64 {
+    if negative { i64::MIN } else { i64::MAX }
+}
+
+/// Apply the sign after rounding to retain the extra negative endpoint.
+fn signed_grid(magnitude: u128, negative: bool) -> i64 {
+    match i64::try_from(magnitude) {
+        Ok(value) => if negative { -value } else { value },
+        Err(_) => endpoint(negative),
+    }
+}
+
+/// An integer grid count times an exact binary scale. The product needs at most
+/// 64 + 53 bits, so even a half step beside a large odd count survives until rounding.
+pub(super) fn to_grid(x: f64, count: i64, plant: impl Planted<UnitsPlant>) -> i64 {
+    if x.is_nan() || count == 0 {
+        return 0;
+    }
+    let negative = (count < 0) != x.is_sign_negative();
+    if x.is_infinite() {
+        return endpoint(negative);
+    }
+    let (sig, exp) = binary(x);
+    let product = sig * u128::from(count.unsigned_abs());
+    if product == 0 || exp <= -128 {
+        return 0;
+    }
+    let magnitude = if exp >= 0 {
+        if exp.unsigned_abs() > product.leading_zeros() {
+            return endpoint(negative);
+        }
+        product << exp
+    } else {
+        let half = if plant.has(UnitsPlant::Truncates) { 0 } else { 1u128 << (-exp - 1) };
+        (product + half) >> -exp
+    };
+    signed_grid(magnitude, negative)
+}
+
+/// Divide a grid count or binary significand by a scale.
+/// The numerator has at most 64 bits and the divisor at most 53 before shifting.
+fn grid_quotient(n: u128, exp: i32, negative: bool, divisor: f64) -> i64 {
+    if n == 0 || !divisor.is_finite() {
+        return 0;
+    }
+    let negative = negative != divisor.is_sign_negative();
+    let (d, divisor_exp) = binary(divisor);
+    if d == 0 {
+        return endpoint(negative);
+    }
+    let shift = exp - divisor_exp;
+    if shift < 0 && shift.unsigned_abs() > d.leading_zeros() {
+        // A denominator beyond u128 is more than twice any input numerator.
+        return 0;
+    }
+    // A numerator beyond u128 divided by a 53-bit significand cannot fit i64.
+    if shift >= 0 && shift.unsigned_abs() > n.leading_zeros() {
+        return endpoint(negative);
+    }
+    let (num, den) = if shift >= 0 { (n << shift, d) } else { (n, d << -shift) };
+    let magnitude = num / den + u128::from(num % den >= den / 2 + den % 2);
+    signed_grid(magnitude, negative)
+}
+
+/// Divide by an integral unit with a single round to nearest, ties to even.
+#[blaze::pure]
+pub(super) fn from_grid(count: i64, unit: i64) -> f64 {
+    let value = ratio(count.unsigned_abs(), unit.unsigned_abs());
+    if (count < 0) != (unit < 0) { -value } else { value }
+}
+
+/// Round the ratio once, even when casting either operand would lose low bits.
+#[blaze::pure]
+pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
+    if magnitude == 0 || divisor == 0 || (magnitude <= 1u64 << 53 && divisor <= 1u64 << 53) {
+        // Each half converts exactly. The sum is exact through 2^53, and
+        // larger operands here only occur opposite a zero.
+        let float = |value: u64| {
+            let [a, b, c, d, e, f, g, h] = value.to_be_bytes();
+            let hi = u32::from_be_bytes([a, b, c, d]);
+            let lo = u32::from_be_bytes([e, f, g, h]);
+            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+        };
+        return float(magnitude) / float(divisor);
+    }
+    // Align the top bits 52 places apart. The quotient is in (2^51, 2^53),
+    // so one more shift may be needed. The numerator uses at most 64 + 53 bits.
+    let target = magnitude.leading_zeros() + 52;
+    let leading = divisor.leading_zeros();
+    let mut up = target.saturating_sub(leading);
+    let down = leading.saturating_sub(target);
+    let mut n = u128::from(magnitude) << up;
+    let d = u128::from(divisor) << down;
+    if n < d << 52 {
+        n <<= 1;
+        up += 1;
+    }
+    let q = n / d;
+    let twice = (n % d) * 2;
+    let rounded = q + u128::from(twice > d || (twice == d && q & 1 != 0));
+    // The rounded significand is in [2^52, 2^53]. Add it to the biased
+    // exponent minus one so the implicit bit and any carry adjust the exponent.
+    let [a, b, c, d, e, f, g, h, ..] = rounded.to_le_bytes();
+    let significand = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let exponent = 1022 + down - up;
+    f64::from_bits((u64::from(exponent) << 52) + significand)
 }
 
 /// A length: a whole number of nanometres (see the crate's doc for why).
@@ -55,35 +159,23 @@ impl<K: Kind> Length<K> {
     }
 
     /// `x` micrometres, rounded to the nearest nanometre.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not finite or beyond +-9.2 * 10^12 micrometres.
     pub fn um(x: f64) -> Length<K> {
-        Length::nm(to_grid(x, 1e3, "Length::um", NoPlant))
+        Length::nm(to_grid(x, 1_000, NoPlant))
     }
 
     /// `x` millimetres, rounded to the nearest nanometre.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not finite or beyond +-9.2 * 10^12 millimetres.
     pub fn mm(x: f64) -> Length<K> {
-        Length::nm(to_grid(x, 1e6, "Length::mm", NoPlant))
+        Length::nm(to_grid(x, 1_000_000, NoPlant))
     }
 
     /// `x` metres, rounded to the nearest nanometre.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not finite or beyond +-9.2 * 10^9 metres.
     pub fn m(x: f64) -> Length<K> {
-        Length::nm(to_grid(x, 1e9, "Length::m", NoPlant))
+        Length::nm(to_grid(x, 1_000_000_000, NoPlant))
     }
 
     /// `x` millimetres through the plant seam, for the controls.
     pub fn mm_with(x: f64, plant: impl Planted<UnitsPlant>) -> Length<K> {
-        Length::nm(to_grid(x, 1e6, "Length::mm", plant))
+        Length::nm(to_grid(x, 1_000_000, plant))
     }
 
     /// The whole nanometres: the value a key holds.
@@ -93,27 +185,23 @@ impl<K: Kind> Length<K> {
 
     /// In micrometres: the nanometres as f64 divided by 10^3 (one rounding).
     pub fn as_um(self) -> f64 {
-        self.nm as f64 / 1e3
+        from_grid(self.nm, 1_000)
     }
 
     /// In millimetres: the nanometres as f64 divided by 10^6 (one rounding).
     pub fn as_mm(self) -> f64 {
-        self.nm as f64 / 1e6
+        from_grid(self.nm, 1_000_000)
     }
 
     /// In metres: the nanometres as f64 divided by 10^9 (one rounding): THE conversion the
     /// interpreters use, so one length is one f64 everywhere.
     pub fn as_m(self) -> f64 {
-        self.nm as f64 / 1e9
+        from_grid(self.nm, 1_000_000_000)
     }
 
-    /// The magnitude.
-    ///
-    /// # Panics
-    ///
-    /// At `i64::MIN` nanometres, which has none.
+    /// The magnitude, saturating at the positive grid endpoint.
     pub fn abs(self) -> Length<K> {
-        Length::nm(self.nm.checked_abs().expect("blaze-units: |Length| beyond the range held"))
+        Length::nm(self.nm.saturating_abs())
     }
 
     /// Whether this is above zero.
@@ -134,31 +222,25 @@ impl<K: Kind> Length<K> {
 
 impl<K: Kind> Add for Length<K> {
     type Output = Length<K>;
-    /// # Panics
-    ///
-    /// Beyond the range held.
+    /// Saturates at the grid endpoints.
     fn add(self, o: Length<K>) -> Length<K> {
-        Length::nm(self.nm.checked_add(o.nm).expect("blaze-units: Length + Length beyond the range held"))
+        Length::nm(self.nm.saturating_add(o.nm))
     }
 }
 
 impl<K: Kind> Sub for Length<K> {
     type Output = Length<K>;
-    /// # Panics
-    ///
-    /// Beyond the range held.
+    /// Saturates at the grid endpoints.
     fn sub(self, o: Length<K>) -> Length<K> {
-        Length::nm(self.nm.checked_sub(o.nm).expect("blaze-units: Length - Length beyond the range held"))
+        Length::nm(self.nm.saturating_sub(o.nm))
     }
 }
 
 impl<K: Kind> Neg for Length<K> {
     type Output = Length<K>;
-    /// # Panics
-    ///
-    /// At `i64::MIN` nanometres.
+    /// Saturates at the grid endpoints.
     fn neg(self) -> Length<K> {
-        Length::nm(self.nm.checked_neg().expect("blaze-units: -Length beyond the range held"))
+        Length::nm(self.nm.saturating_neg())
     }
 }
 
@@ -166,7 +248,7 @@ impl<K: Kind> Mul<f64> for Length<K> {
     type Output = Length<K>;
     /// The length scaled by a plain number, rounded to the nearest nanometre.
     fn mul(self, k: f64) -> Length<K> {
-        Length::nm(to_grid(self.nm as f64, k, "Length * f64", NoPlant))
+        Length::nm(to_grid(k, self.nm, NoPlant))
     }
 }
 
@@ -174,7 +256,7 @@ impl<K: Kind> Div<f64> for Length<K> {
     type Output = Length<K>;
     /// The length divided by a plain number, rounded to the nearest nanometre.
     fn div(self, k: f64) -> Length<K> {
-        Length::nm(to_grid(self.nm as f64 / k, 1.0, "Length / f64", NoPlant))
+        Length::nm(grid_quotient(u128::from(self.nm.unsigned_abs()), 0, self.nm < 0, k))
     }
 }
 
@@ -182,7 +264,7 @@ impl<K: Kind> Div for Length<K> {
     type Output = f64;
     /// The ratio of two lengths of one kind: a plain number.
     fn div(self, o: Length<K>) -> f64 {
-        self.nm as f64 / o.nm as f64
+        from_grid(self.nm, o.nm)
     }
 }
 
@@ -220,32 +302,24 @@ impl<K: Kind> Angle<K> {
 
     /// `x` degrees, rounded to the nearest micro-arcsecond: `30.0`, `22.5` and `0.25` land on
     /// the grid exactly, and any value with up to six decimals lands within half a unit.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not finite or beyond +-2.5 * 10^9 degrees.
     pub fn degrees(x: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(x, 3_600_000_000.0, "Angle::degrees", NoPlant))
+        Angle::microarcsec(to_grid(x, 3_600_000_000, NoPlant))
     }
 
     /// `x` turns, rounded to the nearest micro-arcsecond.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not finite or beyond the range held.
     pub fn turns(x: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(x, 1_296_000_000_000.0, "Angle::turns", NoPlant))
+        Angle::microarcsec(to_grid(x, MICROARCSEC_PER_TURN, NoPlant))
     }
 
     /// `x` radians, rounded to the nearest micro-arcsecond (a radian is not a whole number of
     /// them, so `radians(pi/2)` is a quarter turn only to within half a unit: write a quarter
     /// turn as `degrees(90.0)` or `turns(0.25)`).
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not finite or beyond the range held.
     pub fn radians(x: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(x / RAD_PER_UNIT, 1.0, "Angle::radians", NoPlant))
+        if !x.is_finite() {
+            return Angle::microarcsec(if x.is_nan() { 0 } else { endpoint(x.is_sign_negative()) });
+        }
+        let (sig, exp) = binary(x);
+        Angle::microarcsec(grid_quotient(sig, exp, x.is_sign_negative(), RAD_PER_UNIT))
     }
 
     /// The whole micro-arcseconds: the value a key holds, and what blaze-math's
@@ -256,17 +330,17 @@ impl<K: Kind> Angle<K> {
 
     /// In degrees (one rounding).
     pub fn as_degrees(self) -> f64 {
-        self.units as f64 / 3_600_000_000.0
+        from_grid(self.units, 3_600_000_000)
     }
 
     /// In turns (one rounding).
     pub fn as_turns(self) -> f64 {
-        self.units as f64 / 1_296_000_000_000.0
+        from_grid(self.units, MICROARCSEC_PER_TURN)
     }
 
     /// In radians (two roundings: the integer to f64 is exact below 2^53, then one product).
     pub fn as_radians(self) -> f64 {
-        self.units as f64 * RAD_PER_UNIT
+        from_grid(self.units, 1) * RAD_PER_UNIT
     }
 
     /// The same angle as a plain one.
@@ -277,31 +351,25 @@ impl<K: Kind> Angle<K> {
 
 impl<K: Kind> Add for Angle<K> {
     type Output = Angle<K>;
-    /// # Panics
-    ///
-    /// Beyond the range held.
+    /// Saturates at the grid endpoints.
     fn add(self, o: Angle<K>) -> Angle<K> {
-        Angle::microarcsec(self.units.checked_add(o.units).expect("blaze-units: Angle + Angle beyond the range held"))
+        Angle::microarcsec(self.units.saturating_add(o.units))
     }
 }
 
 impl<K: Kind> Sub for Angle<K> {
     type Output = Angle<K>;
-    /// # Panics
-    ///
-    /// Beyond the range held.
+    /// Saturates at the grid endpoints.
     fn sub(self, o: Angle<K>) -> Angle<K> {
-        Angle::microarcsec(self.units.checked_sub(o.units).expect("blaze-units: Angle - Angle beyond the range held"))
+        Angle::microarcsec(self.units.saturating_sub(o.units))
     }
 }
 
 impl<K: Kind> Neg for Angle<K> {
     type Output = Angle<K>;
-    /// # Panics
-    ///
-    /// At `i64::MIN`.
+    /// Saturates at the grid endpoints.
     fn neg(self) -> Angle<K> {
-        Angle::microarcsec(self.units.checked_neg().expect("blaze-units: -Angle beyond the range held"))
+        Angle::microarcsec(self.units.saturating_neg())
     }
 }
 
@@ -309,7 +377,7 @@ impl<K: Kind> Mul<f64> for Angle<K> {
     type Output = Angle<K>;
     /// The angle scaled by a plain number, rounded to the nearest micro-arcsecond.
     fn mul(self, k: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(self.units as f64, k, "Angle * f64", NoPlant))
+        Angle::microarcsec(to_grid(k, self.units, NoPlant))
     }
 }
 
@@ -317,6 +385,6 @@ impl<K: Kind> Div for Angle<K> {
     type Output = f64;
     /// The ratio of two angles of one kind.
     fn div(self, o: Angle<K>) -> f64 {
-        self.units as f64 / o.units as f64
+        from_grid(self.units, o.units)
     }
 }

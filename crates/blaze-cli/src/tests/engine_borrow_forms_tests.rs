@@ -11,7 +11,10 @@
 //! one control keeps the plain core and shows the missing `copy` is still a refusal by name.
 //! A child of main.rs's tests, beside engine_check_tests.rs, whose helpers it uses.
 
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, MANIFEST, Path, SHELF_CFG, SimWorld, TASK_FRAME, graph, stdout,
+    toolchain, write,
+};
 use super::engine_check_tests::{engine_opts, error_lines, opts};
 
 /// clap's `Cmd` match, the derive's `(a, Self::V { x })` against `(&u8, &Self)`, and a variant
@@ -350,7 +353,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
                         out.push(' ');
                     }
                     let text = stream.text_at(i);
-                    let split = text.len().saturating_sub(suffix_len as usize);
+                    let split = text.len().saturating_sub(usize::try_from(suffix_len).expect("fixture index fits usize"));
                     let (inside, suffix) = text.split_at(split);
                     match kind {
                         LitKind::Str => {
@@ -365,7 +368,9 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
                             out.push('\'');
                             out.push_str(suffix);
                         }
-                        _ => out.push_str(text),
+                        LitKind::Byte | LitKind::Integer | LitKind::Float | LitKind::StrRaw(_)
+                        | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr | LitKind::CStrRaw(_)
+                        | LitKind::Err | LitKind::DocStrRaw(_) => out.push_str(text),
                     }
                     prev_joint = false;
                 }

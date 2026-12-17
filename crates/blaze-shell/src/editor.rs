@@ -9,6 +9,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use blaze_cli_spec::blaze_app::{BLAZE_APP, CompleteTarget, resolve_blaze_target};
+use blaze_cli_spec::remote::visit_command_words;
 use blaze_own::{Alloc, Share};
 use blaze_sh::builtins::{BUILTIN_SPECS, find_spec};
 use blaze_sh::lex::{HighlightSpan, highlight, is_incomplete};
@@ -18,6 +20,7 @@ use blaze_vim::{
     TextBuffer, VimMachine, VimOpts,
 };
 
+use crate::prompt::{read_limited, read_text_limited};
 use crate::svg_icons::icon_name_for_file;
 
 struct StdStringBuf<'a>(&'a mut String);
@@ -37,6 +40,13 @@ impl TextBuffer for StdStringBuf<'_> {
 
 const MAX_UNDO_DEPTH: usize = 256;
 const MAX_PATH_BINS: usize = 4096;
+const MAX_DIRECTORY_ENTRIES: usize = 16_384;
+const MAX_ABBREVIATION_BYTES: u64 = 1024 * 1024;
+const MAX_SSH_BYTES: u64 = crate::usize_to_u64(blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes);
+const MAX_PREVIEW_FIELDS: usize = 1024;
+const MAX_PREVIEW_COPY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INITIAL_TEXT_BYTES: usize = 64 * 1024;
+const MAX_MATCH_BYTES: usize = 64 * 1024;
 
 /// Kind of completion candidate (controls icon/badge and insertion spacing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +89,7 @@ pub fn is_external_command_in_path(name: &str) -> bool {
                     continue;
                 }
                 let Ok(rd) = fs::read_dir(dir) else { continue };
-                for entry in rd.flatten() {
+                for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                     if out.len() >= MAX_PATH_BINS {
                         break;
                     }
@@ -189,17 +199,16 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
     }
     let mtime = fs::metadata(cwd).ok().and_then(|m| m.modified().ok());
     CACHE.with(|cell| {
-        if let Some(hit) = cell.borrow().as_ref()
-            && hit.cwd == cwd
-            && hit.mtime == mtime
-        {
-            return hit.entries.clone();
+        if let Ok(cache) = cell.try_borrow() {
+            if let Some(hit) = cache.as_ref().filter(|hit| hit.cwd == cwd && hit.mtime == mtime) {
+                return hit.entries.clone();
+            }
         }
         let mut entries = Vec::new();
         if let Ok(rd) = fs::read_dir(cwd) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.is_empty() || name.starts_with('.') || !is_bare_data_file(&name) {
+            for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                if name.starts_with('.') || !is_bare_data_file(&name) || !is_bare_shell_word(&name) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
@@ -220,11 +229,13 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        *cell.borrow_mut() = Some(Cache {
-            cwd: cwd.to_owned(),
-            mtime,
-            entries: entries.clone(),
-        });
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            *cache = Some(Cache {
+                cwd: cwd.to_owned(),
+                mtime,
+                entries: entries.clone(),
+            });
+        }
         entries
     })
 }
@@ -251,11 +262,11 @@ pub fn is_known_command_prefix(
     if KEYWORDS.iter().any(|(k, _)| k.starts_with(&clean_lower)) {
         return true;
     }
-    if let Some(dir) = cwd
-        && cached_cwd_data_files(dir)
+    if cwd.is_some_and(|dir| {
+        cached_cwd_data_files(dir)
             .iter()
             .any(|f| f.name.to_ascii_lowercase().starts_with(&clean_lower))
-    {
+    }) {
         return true;
     }
     if let Ok(path_var) = std::env::var("PATH") {
@@ -269,7 +280,7 @@ pub fn is_known_command_prefix(
                     continue;
                 }
                 let Ok(rd) = fs::read_dir(dir) else { continue };
-                for entry in rd.flatten() {
+                for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                     if out.len() >= MAX_PATH_BINS {
                         break;
                     }
@@ -287,9 +298,7 @@ pub fn is_known_command_prefix(
             out
         });
         let idx = bins.partition_point(|b| b.as_str() < clean_lower.as_str());
-        if let Some(cand) = bins.get(idx)
-            && cand.starts_with(&clean_lower)
-        {
+        if bins.get(idx).is_some_and(|cand| cand.starts_with(&clean_lower)) {
             return true;
         }
     }
@@ -524,7 +533,7 @@ pub const HISTORY_VISIBLE_ROWS: usize = 12;
 fn scroll_rows(scroll: &mut usize, len: usize, visible: usize, delta: isize) -> bool {
     let prev = *scroll;
     *scroll = if delta > 0 {
-        prev.saturating_add(delta as usize).min(len.saturating_sub(visible))
+        prev.saturating_add(delta.unsigned_abs()).min(len.saturating_sub(visible))
     } else {
         prev.saturating_sub(delta.unsigned_abs())
     };
@@ -534,8 +543,8 @@ fn scroll_rows(scroll: &mut usize, len: usize, visible: usize, delta: isize) -> 
 fn reveal_row(scroll: &mut usize, selected: usize, visible: usize) {
     if selected < *scroll {
         *scroll = selected;
-    } else if selected >= *scroll + visible {
-        *scroll = selected + 1 - visible;
+    } else if selected >= scroll.saturating_add(visible) {
+        *scroll = selected.saturating_sub(visible.saturating_sub(1));
     }
 }
 
@@ -581,7 +590,7 @@ impl CommandPalette {
         if self.matches.is_empty() {
             return;
         }
-        self.selected = (self.selected + 1) % self.matches.len();
+        self.selected = self.selected.saturating_add(1) % self.matches.len();
         self.keep_selected_visible();
     }
 
@@ -648,6 +657,8 @@ pub struct Editor {
     pub completion_selected: usize,
     pub completion_scroll: usize,
     pub completion_replace_start: usize,
+    /// The exact replacement text. Its byte length also pins the original cursor.
+    completion_prefix: String,
     /// When the user explicitly presses `Esc` to dismiss auto-opened completions on a token,
     /// remember that token's start offset so we don't immediately re-open until they move on.
     completions_suppressed_token_start: Option<usize>,
@@ -793,6 +804,7 @@ impl Editor {
             completion_selected: 0,
             completion_scroll: 0,
             completion_replace_start: 0,
+            completion_prefix: String::new(),
             completions_suppressed_token_start: None,
             auto_popup: false,
             auto_dot_pos: None,
@@ -877,21 +889,23 @@ impl Editor {
     /// over external `eza` wrappers unless explicitly overridden in `~/.config/blaze-shell/`.
     pub fn load_user_abbreviations(&mut self, home: &str) {
         let home_p = PathBuf::from(home);
-        let nu_paths = [
-            home_p.join("Library/Application Support/nushell/abbreviations.nuon"),
-            home_p.join(".config/nushell/abbreviations.nuon"),
-        ];
-        for path in &nu_paths {
-            if let Ok(raw) = fs::read_to_string(path) {
-                for (k, v) in parse_nuon_abbreviations(&raw) {
-                    self.abbreviations.entry(k).or_insert(v);
+        // These entries can expand on Enter. Never read them relative to the launch directory.
+        if home_p.is_absolute() {
+            for path in [
+                home_p.join("Library/Application Support/nushell/abbreviations.nuon"),
+                home_p.join(".config/nushell/abbreviations.nuon"),
+            ] {
+                if let Ok(raw) = read_text_limited(path, MAX_ABBREVIATION_BYTES) {
+                    for (k, v) in parse_nuon_abbreviations(&raw) {
+                        self.abbreviations.entry(k).or_insert(v);
+                    }
                 }
             }
-        }
-        let blaze_path = home_p.join(".config/blaze-shell/abbreviations.nuon");
-        if let Ok(raw) = fs::read_to_string(&blaze_path) {
-            for (k, v) in parse_nuon_abbreviations(&raw) {
-                self.abbreviations.insert(k, v);
+            let blaze_path = home_p.join(".config/blaze-shell/abbreviations.nuon");
+            if let Ok(raw) = read_text_limited(&blaze_path, MAX_ABBREVIATION_BYTES) {
+                for (k, v) in parse_nuon_abbreviations(&raw) {
+                    self.abbreviations.insert(k, v);
+                }
             }
         }
         // User `[abbreviations]` in `~/.config/blaze-shell/config.toml` take top priority.
@@ -909,13 +923,16 @@ impl Editor {
             return false;
         }
         self.clamp_cursor();
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
+        if is_inside_comment_or_quotes(before) {
+            return false;
+        }
         let token_start = token_start_offset(before);
-        let token = &before[token_start..];
+        let token = before.get(token_start..).unwrap_or_default();
         if token.is_empty() {
             return false;
         }
-        let prev_non_ws = before[..token_start].trim_end();
+        let prev_non_ws = before.get(..token_start).unwrap_or_default().trim_end();
         let at_cmd_pos = prev_non_ws.is_empty()
             || prev_non_ws.ends_with('|')
             || prev_non_ws.ends_with(';')
@@ -981,14 +998,14 @@ impl Editor {
     pub fn selection_range(&self) -> Option<(usize, usize)> {
         if let Some(vis) = self.vim.visual_selection(&self.text) {
             if !vis.is_empty() {
-                return Some((vis.start, vis.end));
+                let start = clamp_char_boundary(&self.text, vis.start);
+                let end = clamp_char_boundary(&self.text, vis.end);
+                return (start < end).then_some((start, end));
             }
         }
-        let a = self.selection_anchor?;
-        if a == self.cursor {
-            return None;
-        }
-        Some(if a < self.cursor { (a, self.cursor) } else { (self.cursor, a) })
+        let a = clamp_char_boundary(&self.text, self.selection_anchor?);
+        let b = clamp_char_boundary(&self.text, self.cursor);
+        (a != b).then_some((a.min(b), a.max(b)))
     }
 
     pub fn selected_text(&self) -> Option<&str> {
@@ -1007,7 +1024,7 @@ impl Editor {
     /// `Cmd+X`: cut active selection (or entire line if nothing selected) and return cut text.
     pub fn cut_selection(&mut self) -> Option<String> {
         if let Some((s, e)) = self.selection_range() {
-            let cut = self.text[s..e].to_owned();
+            let cut = self.text.get(s..e)?.to_owned();
             self.push_undo(EditOp::Other);
             self.text.drain(s..e);
             self.cursor = s;
@@ -1068,8 +1085,8 @@ impl Editor {
             return;
         }
         let has_sel = self.selection_range().is_some();
-        let is_single_word_char =
-            !has_sel && s.chars().count() == 1 && !s.chars().next().unwrap().is_whitespace();
+        let is_single_word_char = !has_sel
+            && s.chars().next().is_some_and(|ch| ch.len_utf8() == s.len() && !ch.is_whitespace());
         let op = if is_single_word_char { EditOp::InsertWord } else { EditOp::Other };
         self.push_undo(op);
         self.delete_selection_raw();
@@ -1108,9 +1125,7 @@ impl Editor {
         };
 
         // 1. Wrap active selection when typing an opening bracket or quote.
-        if let Some((a, b)) = self.selection_range()
-            && let Some(close) = pair_close(ch)
-        {
+        if let (Some((a, b)), Some(close)) = (self.selection_range(), pair_close(ch)) {
             self.push_undo(EditOp::Other);
             let mut open_buf = [0u8; 4];
             let mut close_buf = [0u8; 4];
@@ -1126,8 +1141,8 @@ impl Editor {
         }
 
         self.clamp_cursor();
-        let next_ch = self.text[self.cursor..].chars().next();
-        let prev_ch = self.text[..self.cursor].chars().next_back();
+        let next_ch = self.text.get(self.cursor..).unwrap_or_default().chars().next();
+        let prev_ch = self.text.get(..self.cursor).unwrap_or_default().chars().next_back();
 
         // 1b. Smart auto-dot handling right after Tab-drilling into a container (`Cargo.lock.package.`):
         //     - Typing `.` reflexively overtypes the auto-dot instead of producing `..`.
@@ -1155,12 +1170,12 @@ impl Editor {
 
         // 3. Auto-pair opening brackets and balanced quotes when followed by boundary/delimiter.
         if let Some(close) = pair_close(ch) {
-            let next_ok = next_ch.is_none_or(|c| {
+            let next_ok = next_ch.map_or(true, |c| {
                 c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | '|' | ':')
             });
             let is_quote = ch == '"' || ch == '\'';
             let prev_ok = !is_quote
-                || prev_ch.is_none_or(|c| {
+                || prev_ch.map_or(true, |c| {
                     c.is_whitespace() || matches!(c, '(' | '[' | '{' | '=' | ',' | ':' | '|')
                 });
             let quote_balanced = !is_quote || self.text.chars().filter(|&c| c == ch).count() % 2 == 0;
@@ -1188,9 +1203,8 @@ impl Editor {
             return false;
         }
         self.clamp_cursor();
-        if let Some(ch) = self.text[self.cursor..].chars().next()
-            && matches!(ch, '}' | ')' | ']' | '"' | '\'')
-        {
+        let next = self.text.get(self.cursor..).unwrap_or_default().chars().next();
+        if let Some(ch) = next.filter(|&ch| matches!(ch, '}' | ')' | ']' | '"' | '\'')) {
             self.cursor += ch.len_utf8();
             self.last_edit_op = EditOp::Other;
             return true;
@@ -1200,23 +1214,24 @@ impl Editor {
 
     /// Insert a drag-and-dropped file/folder/value token with automatic shell quoting and spacing.
     pub fn insert_dropped_token(&mut self, raw_token: &str) {
-        let trimmed = raw_token.trim();
-        if trimmed.is_empty() {
+        self.clamp_cursor();
+        let start = self.selection_range().map_or(self.cursor, |(s, _)| s);
+        if raw_token.is_empty() || is_inside_comment_or_quotes(self.text.get(..start).unwrap_or_default()) {
             return;
         }
-        let quoted = shell_quote_if_needed(trimmed);
+        let quoted = shell_quote_if_needed(raw_token);
         self.push_undo(EditOp::Other);
         self.delete_selection_raw();
         self.clamp_cursor();
 
         let needs_leading_space = self.cursor > 0
-            && !self.text[..self.cursor]
+            && !self.text.get(..self.cursor).unwrap_or_default()
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '='));
-        let needs_trailing_space = !self.text[self.cursor..].starts_with(' ');
+        let needs_trailing_space = !self.text.get(self.cursor..).unwrap_or_default().starts_with(' ');
 
-        let mut ins = String::with_capacity(quoted.len() + 2);
+        let mut ins = String::with_capacity(quoted.len().saturating_add(2).min(MAX_INITIAL_TEXT_BYTES));
         if needs_leading_space {
             ins.push(' ');
         }
@@ -1244,8 +1259,8 @@ impl Editor {
         }
         self.push_undo(EditOp::DeleteBack);
         let prev = prev_char_boundary(&self.text, self.cursor);
-        let prev_ch = self.text[prev..self.cursor].chars().next();
-        let next_ch = self.text[self.cursor..].chars().next();
+        let prev_ch = self.text.get(prev..self.cursor).unwrap_or_default().chars().next();
+        let next_ch = self.text.get(self.cursor..).unwrap_or_default().chars().next();
         let delete_end = if matches!(
             (prev_ch, next_ch),
             (Some('{'), Some('}'))
@@ -1353,7 +1368,7 @@ impl Editor {
         } else {
             self.selection_anchor = None;
         }
-        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |p| p + 1);
+        let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
         self.cursor = line_start;
     }
 
@@ -1370,7 +1385,7 @@ impl Editor {
         } else {
             self.selection_anchor = None;
         }
-        let line_end = self.text[self.cursor..]
+        let line_end = self.text.get(self.cursor..).unwrap_or_default()
             .find('\n')
             .map_or(self.text.len(), |rel| self.cursor + rel);
         self.cursor = line_end;
@@ -1409,7 +1424,7 @@ impl Editor {
         let mut e = self.cursor;
         while s > 0 {
             let p = prev_char_boundary(&self.text, s);
-            let ch = self.text[p..s].chars().next().unwrap_or(' ');
+            let ch = self.text.get(p..s).unwrap_or_default().chars().next().unwrap_or(' ');
             if ch.is_whitespace() || is_word_sep(ch) {
                 break;
             }
@@ -1417,7 +1432,7 @@ impl Editor {
         }
         while e < self.text.len() {
             let n = next_char_boundary(&self.text, e);
-            let ch = self.text[e..n].chars().next().unwrap_or(' ');
+            let ch = self.text.get(e..n).unwrap_or_default().chars().next().unwrap_or(' ');
             if ch.is_whitespace() || is_word_sep(ch) {
                 break;
             }
@@ -1444,11 +1459,11 @@ impl Editor {
             return;
         }
         self.clamp_cursor();
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         if let Some(cur_nl) = before.rfind('\n') {
-            let col_chars = before[cur_nl + 1..].chars().count();
-            let prev_start = before[..cur_nl].rfind('\n').map_or(0, |p| p + 1);
-            let prev_line = &self.text[prev_start..cur_nl];
+            let col_chars = before.get(cur_nl + 1..).unwrap_or_default().chars().count();
+            let prev_start = before.get(..cur_nl).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
+            let prev_line = self.text.get(prev_start..cur_nl).unwrap_or_default();
             let offset = nth_char_byte_offset(prev_line, col_chars);
             self.cursor = prev_start + offset;
             self.selection_anchor = None;
@@ -1462,20 +1477,20 @@ impl Editor {
     pub fn move_down(&mut self) {
         self.last_edit_op = EditOp::Other;
         if !self.completions.is_empty() {
-            self.completion_selected = (self.completion_selected + 1) % self.completions.len();
+            self.completion_selected = self.completion_selected.saturating_add(1) % self.completions.len();
             self.sync_completion_scroll();
             self.sync_ghost_to_selected_completion();
             return;
         }
         self.clamp_cursor();
-        if let Some(rel_nl) = self.text[self.cursor..].find('\n') {
-            let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |p| p + 1);
-            let col_chars = self.text[line_start..self.cursor].chars().count();
+        if let Some(rel_nl) = self.text.get(self.cursor..).unwrap_or_default().find('\n') {
+            let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
+            let col_chars = self.text.get(line_start..self.cursor).unwrap_or_default().chars().count();
             let next_start = self.cursor + rel_nl + 1;
-            let next_end = self.text[next_start..]
+            let next_end = self.text.get(next_start..).unwrap_or_default()
                 .find('\n')
                 .map_or(self.text.len(), |r| next_start + r);
-            let next_line = &self.text[next_start..next_end];
+            let next_line = self.text.get(next_start..next_end).unwrap_or_default();
             let offset = nth_char_byte_offset(next_line, col_chars);
             self.cursor = next_start + offset;
             self.selection_anchor = None;
@@ -1487,7 +1502,7 @@ impl Editor {
     /// `Ctrl+K`: kill from cursor to end of current line.
     pub fn kill_to_end(&mut self) {
         self.clamp_cursor();
-        let end = self.text[self.cursor..]
+        let end = self.text.get(self.cursor..).unwrap_or_default()
             .find('\n')
             .map_or(self.text.len(), |r| self.cursor + r);
         if self.cursor == end && end >= self.text.len() {
@@ -1523,7 +1538,7 @@ impl Editor {
             self.selection_anchor = None;
             return;
         }
-        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |p| p + 1);
+        let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
         self.push_undo(EditOp::Other);
         if self.cursor > line_start {
             self.text.drain(line_start..self.cursor);
@@ -1623,8 +1638,7 @@ impl Editor {
         }
         // Replace placeholder entry pushed by `take_submitted` if it matches.
         if let Some(last) = self.history_entries.last_mut()
-            && last.command == trimmed
-            && last.timestamp_ns == 0
+            .filter(|last| last.command == trimmed && last.timestamp_ns == 0)
         {
             *last = entry.clone();
         } else {
@@ -1636,7 +1650,10 @@ impl Editor {
             self.history_entries.drain(0..drop_n);
         }
         if let Some(path) = &self.history_file {
-            append_history_jsonl(path, &entry);
+            if let Err(error) = append_history_jsonl(path, &entry) {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: cannot append history to {path:?}: {error}");
+            }
         }
     }
 
@@ -1645,9 +1662,12 @@ impl Editor {
     pub fn load_persistent_history(&mut self, home: &str) {
         let dir = PathBuf::from(home).join(".local/share/blaze-shell");
         let path = dir.join("history.jsonl");
-        let _ = fs::create_dir_all(&dir);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "blaze-shell: cannot create history directory {dir:?}: {error}");
+        }
         self.zoxide.load(home);
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(raw) = crate::agent_probe::read_file_tail(&path, 16 * 1024 * 1024) {
             for line in raw.lines().rev().take(4000).collect::<Vec<_>>().into_iter().rev() {
                 if let Some(mut entry) = parse_history_jsonl_line(line) {
                     if entry.host.is_empty() {
@@ -1683,8 +1703,9 @@ impl Editor {
             Some(0) => 0,
             Some(i) => i - 1,
         };
+        let Some(entry) = self.history.get(next_pos) else { return };
         self.history_pos = Some(next_pos);
-        self.text = self.history[next_pos].clone();
+        self.text = entry.clone();
         self.cursor = self.text.len();
         self.selection_anchor = None;
         self.dismiss_completions();
@@ -1695,10 +1716,10 @@ impl Editor {
         let Some(pos) = self.history_pos else {
             return;
         };
-        if pos + 1 < self.history.len() {
-            let next = pos + 1;
+        let next = pos.saturating_add(1);
+        if let Some(entry) = self.history.get(next) {
             self.history_pos = Some(next);
-            self.text = self.history[next].clone();
+            self.text = entry.clone();
         } else {
             self.history_pos = None;
             self.text = core::mem::take(&mut self.history_draft);
@@ -1739,15 +1760,15 @@ impl Editor {
     }
 
     pub fn highlight_spans(&self) -> Vec<HighlightSpan> {
-        highlight(&self.text, Alloc::global()).iter().cloned().collect()
+        highlight(&self.text, Alloc::global()).as_slice().to_vec()
     }
 
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let c = clamp_char_boundary(&self.text, self.cursor);
-        let before = &self.text[..c];
+        let before = self.text.get(..c).unwrap_or_default();
         let line = before.bytes().filter(|&b| b == b'\n').count();
         let line_start = before.rfind('\n').map_or(0, |p| p + 1);
-        let col = before[line_start..].chars().count();
+        let col = before.get(line_start..).unwrap_or_default().chars().count();
         (line, col)
     }
 
@@ -1781,8 +1802,9 @@ impl Editor {
             return false;
         }
         let end = word_right_boundary(&suffix, 0).max(next_char_boundary(&suffix, 0));
-        let piece = &suffix[..end];
-        let rest = &suffix[end..];
+        let (Some(piece), Some(rest)) = (suffix.get(..end), suffix.get(end..)) else {
+            return false;
+        };
         self.push_undo(EditOp::Other);
         self.clamp_cursor();
         self.text.insert_str(self.cursor, piece);
@@ -1862,11 +1884,9 @@ impl Editor {
     }
 
     fn move_reverse_search(&mut self, older: bool) {
-        if let Some(rs) = &mut self.reverse_search
-            && !rs.results.is_empty()
-        {
+        if let Some(rs) = self.reverse_search.as_mut().filter(|rs| !rs.results.is_empty()) {
             rs.selected = if older {
-                if rs.selected + 1 < rs.results.len() { rs.selected + 1 } else { 0 }
+                if rs.selected < rs.results.len() - 1 { rs.selected + 1 } else { 0 }
             } else {
                 rs.selected.checked_sub(1).unwrap_or(rs.results.len() - 1)
             };
@@ -1914,7 +1934,15 @@ impl Editor {
     // IntelliJ-style live autocomplete + Fish ghost autosuggestion
     // -------------------------------------------------------------------------
 
+    fn set_completions(&mut self, start: usize, items: Vec<CompletionItem>) {
+        self.completion_replace_start = start;
+        self.completion_prefix.clear();
+        self.completion_prefix.push_str(self.text.get(start..self.cursor).unwrap_or_default());
+        self.completions = items;
+    }
+
     pub fn dismiss_completions(&mut self) {
+        self.completion_prefix.clear();
         self.completions.clear();
         self.completion_selected = 0;
         self.completion_scroll = 0;
@@ -1924,7 +1952,7 @@ impl Editor {
     /// until the user moves to a different token or presses `Tab`.
     pub fn suppress_completions(&mut self) {
         self.clamp_cursor();
-        let tok_start = token_start_offset(&self.text[..self.cursor]);
+        let tok_start = token_start_offset(self.text.get(..self.cursor).unwrap_or_default());
         self.completions_suppressed_token_start = Some(tok_start);
         self.dismiss_completions();
     }
@@ -1943,11 +1971,10 @@ impl Editor {
             return;
         }
         let start = clamp_char_boundary(&self.text, self.completion_replace_start).min(self.cursor);
-        let prefix = &self.text[start..self.cursor];
+        let prefix = self.text.get(start..self.cursor).unwrap_or_default();
         // Require EXACT case match so typing `Car` never synthesizes bogus hybrid ghost text
         // like `Car` + `go-rm` = `Cargo-rm` when a lowercase binary is highlighted.
-        if sel.insert.len() > prefix.len() && sel.insert.starts_with(prefix) {
-            let suffix = &sel.insert[prefix.len()..];
+        if let Some(suffix) = sel.insert.strip_prefix(prefix).filter(|s| !s.is_empty()) {
             // Preserve a richer full-command ghost (e.g. `git log --oneline -n 20` or
             // `ls crates/blaze-sh/src | sort-by size -r`) when it already starts with the
             // selected token followed by whitespace or `/`.
@@ -1956,7 +1983,7 @@ impl Editor {
                     && (suffix.ends_with('/')
                         || g.as_bytes()
                             .get(suffix.len())
-                            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/'))
+                            .map_or(true, |b| b.is_ascii_whitespace() || *b == b'/'))
             });
             if !keep_richer_ghost {
                 self.ghost = Some(suffix.to_owned());
@@ -1982,7 +2009,8 @@ impl Editor {
             return false;
         }
 
-        let prev_non_ws = before[..token_start].trim_end();
+        let Some(prior) = before.get(..token_start) else { return false };
+        let prev_non_ws = prior.trim_end();
         let at_expr_start = prev_non_ws.is_empty()
             || prev_non_ws.ends_with('|')
             || prev_non_ws.ends_with(';')
@@ -2010,29 +2038,11 @@ impl Editor {
             return false;
         }
 
-        let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-        let stage_raw = &before[stage_start..];
-        let stage_trimmed = stage_raw.trim_start();
-        if stage_trimmed.is_empty() {
-            return false;
-        }
-        let trailing_space = stage_raw.ends_with(char::is_whitespace);
-        let words: Vec<&str> = stage_trimmed.split_whitespace().collect();
-        if words.is_empty() {
-            return false;
-        }
-
-        // First token (command / bare data file / variable): auto-open by default as soon as >= 1 char is typed!
-        if words.len() == 1 && !trailing_space {
+        let words = completed_words(prior);
+        let Some((&first, done_words)) = words.split_first() else {
             return !prefix.is_empty();
-        }
-
-        let cmd_base = words[0].trim_start_matches('^').rsplit('/').next().unwrap_or(words[0]);
-        let done_words = if trailing_space {
-            &words[1..]
-        } else {
-            &words[1..words.len() - 1]
         };
+        let cmd_base = first.trim_start_matches('^').rsplit('/').next().unwrap_or(first);
         let has_done_sub = done_words.iter().any(|w| !w.starts_with('-'));
 
         // Keep exact unique leaf subcommands (`git add`, `bgit wt add `) quiet so the 1-line
@@ -2042,12 +2052,9 @@ impl Editor {
             if active.subcommands.is_empty() {
                 return !prefix.is_empty();
             }
-            if !prefix.is_empty()
-                && let Some(exact) = active
-                    .subcommands
-                    .iter()
-                    .find(|s| !s.hidden && (s.name == prefix || s.aliases.contains(&prefix)))
-            {
+            if let Some(exact) = active.subcommands.iter().find(|s| {
+                !prefix.is_empty() && !s.hidden && (s.name == prefix || s.aliases.contains(&prefix))
+            }) {
                 let matching_count = active
                     .subcommands
                     .iter()
@@ -2078,28 +2085,28 @@ impl Editor {
         }
 
         if cmd_base == "blaze" {
-            if has_done_sub {
-                return !prefix.is_empty();
-            }
-            let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
-            if !prefix.is_empty()
-                && blaze_cli_spec::blaze_app::find_subcommand(prefix).is_some()
-                && app
-                    .subcommands
-                    .iter()
-                    .filter(|c| !c.hidden && c.name.starts_with(prefix))
-                    .count()
-                    <= 1
-            {
+            let Some(target) = blaze_target(words, prefix) else {
                 return false;
-            }
-            return true;
+            };
+            return match target {
+                CompleteTarget::SubcommandOrFlag { command, .. } => {
+                    !command.subcommands.iter().any(|sub| {
+                        !sub.hidden && (sub.name == prefix || sub.aliases.contains(&prefix))
+                            && sub.spec.subcommands.is_empty()
+                    })
+                }
+                CompleteTarget::OptValue { opt, .. } => !prefix.is_empty() || !opt.possible_values.is_empty(),
+                CompleteTarget::FlagName { .. } => true,
+                CompleteTarget::Positional { .. } => !prefix.is_empty(),
+            };
         }
 
-        if !has_done_sub
-            && let Some(cli) = blaze_cli_spec::manual::manual_spec_in(cmd_base, None, Alloc::global())
-            && !cli.subcommands.is_empty()
-        {
+        let manual = if has_done_sub {
+            None
+        } else {
+            blaze_cli_spec::manual::manual_spec_in(cmd_base, None, Alloc::global())
+        };
+        if let Some(cli) = manual.filter(|cli| !cli.subcommands.is_empty()) {
             if !prefix.is_empty()
                 && cli.subcommands.iter().any(|s| s.name.as_str() == prefix)
                 && cli
@@ -2148,12 +2155,12 @@ impl Editor {
                 }
                 let Ok(rd) = fs::read_dir(dir) else { continue };
                 let short_dir = crate::prompt::abbreviate_home(dir, &home);
-                for entry in rd.flatten() {
+                for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
                     if bins.len() >= MAX_PATH_BINS {
                         break;
                     }
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.is_empty() || name.starts_with('.') || seen.contains(&name) {
+                    let Ok(name) = entry.file_name().into_string() else { continue };
+                    if name.starts_with('.') || !is_bare_shell_word(&name) || seen.contains(&name) {
                         continue;
                     }
                     let is_exec = entry
@@ -2204,8 +2211,8 @@ impl Editor {
         let at_eol = self.cursor == self.text.len() && !self.text.contains('\n');
         if at_eol {
             for hist in self.history.iter().rev() {
-                if hist.len() > self.text.len() && hist.starts_with(&self.text) {
-                    self.ghost = Some(hist[self.text.len()..].to_owned());
+                if let Some(rest) = hist.strip_prefix(self.text.as_str()).filter(|s| !s.is_empty()) {
+                    self.ghost = Some(rest.to_owned());
                     break;
                 }
             }
@@ -2214,10 +2221,10 @@ impl Editor {
             }
         }
 
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         let token_start = token_start_offset(before);
-        let prefix = before[token_start..].to_owned();
-        let prev_non_ws = before[..token_start].trim_end();
+        let prefix = before.get(token_start..).unwrap_or_default().to_owned();
+        let prev_non_ws = before.get(..token_start).unwrap_or_default().trim_end();
 
         // Moving to a new token clears any previous `Esc` suppression.
         if self.completions_suppressed_token_start.is_some_and(|s| s != token_start) {
@@ -2261,7 +2268,7 @@ impl Editor {
         };
         let items = self.compute_completions(state, recent_cols, token_start, &prefix);
         // Hide popup if the only candidate is already typed verbatim.
-        if items.len() == 1 && items[0].kind != CompletionKind::Hint && items[0].insert == prefix {
+        if matches!(items.as_slice(), [item] if item.kind != CompletionKind::Hint && item.insert == prefix) {
             self.dismiss_completions();
             return;
         }
@@ -2275,8 +2282,7 @@ impl Editor {
                 .as_deref()
                 .and_then(|lbl| items.iter().position(|it| it.label == lbl))
                 .unwrap_or(0);
-            self.completion_replace_start = token_start;
-            self.completions = items;
+            self.set_completions(token_start, items);
             self.completion_selected = new_sel;
             self.sync_completion_scroll();
             self.sync_ghost_to_selected_completion();
@@ -2299,27 +2305,26 @@ impl Editor {
             if self.completions.len() == 1 {
                 self.apply_selected_completion();
             } else {
-                self.completion_selected = (self.completion_selected + 1) % self.completions.len();
+                self.completion_selected = self.completion_selected.saturating_add(1) % self.completions.len();
                 self.sync_completion_scroll();
                 self.sync_ghost_to_selected_completion();
             }
             return;
         }
         self.clamp_cursor();
-        let before = &self.text[..self.cursor];
+        let before = self.text.get(..self.cursor).unwrap_or_default();
         let token_start = token_start_offset(before);
-        let prefix = before[token_start..].to_owned();
+        let prefix = before.get(token_start..).unwrap_or_default().to_owned();
         let items = self.compute_completions(state, recent_cols, token_start, &prefix);
         if items.is_empty() {
             self.dismiss_completions();
             return;
         }
-        self.completion_replace_start = token_start;
-        self.completions = items;
+        self.set_completions(token_start, items);
         self.completion_selected = 0;
         self.completion_scroll = 0;
 
-        if self.completions.len() == 1 && self.completions[0].kind != CompletionKind::Hint {
+        if matches!(self.completions.as_slice(), [item] if item.kind != CompletionKind::Hint) {
             self.apply_selected_completion();
             return;
         }
@@ -2334,9 +2339,11 @@ impl Editor {
             .filter(|(_, it)| it.fs_meta.as_ref().is_some_and(|f| f.is_direct_child))
             .map(|(i, _)| i)
             .collect();
-        if !prefix.is_empty() && direct_children.len() == 1 {
-            self.apply_completion(direct_children[0]);
-            return;
+        if !prefix.is_empty() {
+            if let [child] = direct_children.as_slice() {
+                self.apply_completion(*child);
+                return;
+            }
         }
 
         // First-Tab longest-common-prefix completion (classic Fish/Zsh/Nushell ergonomics):
@@ -2347,7 +2354,7 @@ impl Editor {
         let lcp = if !direct_children.is_empty() && !prefix.is_empty() {
             let local_items: Vec<CompletionItem> = direct_children
                 .iter()
-                .map(|&i| self.completions[i].clone())
+                .filter_map(|&i| self.completions.get(i).cloned())
                 .collect();
             let local_lcp = longest_common_prefix(&local_items);
             if local_lcp.len() > prefix.len() {
@@ -2359,6 +2366,7 @@ impl Editor {
             longest_common_prefix(&self.completions)
         };
         if lcp.len() > prefix.len()
+            && !is_inside_comment_or_quotes(&lcp)
             && lcp
                 .get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
@@ -2377,15 +2385,14 @@ impl Editor {
             if is_exact_candidate {
                 self.dismiss_completions();
             } else {
-                let new_before = &self.text[..self.cursor];
+                let new_before = self.text.get(..self.cursor).unwrap_or_default();
                 let new_tok_start = token_start_offset(new_before);
-                let new_prefix = new_before[new_tok_start..].to_owned();
+                let new_prefix = new_before.get(new_tok_start..).unwrap_or_default().to_owned();
                 let narrowed = self.compute_completions(state, recent_cols, new_tok_start, &new_prefix);
                 if narrowed.is_empty() {
                     self.dismiss_completions();
                 } else {
-                    self.completion_replace_start = new_tok_start;
-                    self.completions = narrowed;
+                    self.set_completions(new_tok_start, narrowed);
                     self.completion_selected = 0;
                     self.completion_scroll = 0;
                     self.sync_ghost_to_selected_completion();
@@ -2409,14 +2416,14 @@ impl Editor {
 
         // 1. Learned Markov bigram: what command most often followed our last executed command?
         if let Some(prev) = self.history.last() {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for pair in self.history.windows(2) {
-                if pair[0] == *prev && pair[1].len() > cur.len() && pair[1].starts_with(cur) {
-                    *counts.entry(pair[1].as_str()).or_insert(0) += 1;
+            let mut counts = BTreeMap::<&str, usize>::new();
+            for (previous, next) in self.history.iter().zip(self.history.iter().skip(1)) {
+                if previous == prev && next.len() > cur.len() && next.starts_with(cur) {
+                    *counts.entry(next.as_str()).or_insert(0) += 1;
                 }
             }
-            if let Some((best, _)) = counts.into_iter().max_by_key(|&(_, n)| n) {
-                return Some(best[cur.len()..].to_owned());
+            if let Some((best, _)) = counts.into_iter().max_by_key(|&(name, n)| (n, core::cmp::Reverse(name))) {
+                return best.strip_prefix(cur).map(str::to_owned);
             }
         }
 
@@ -2424,8 +2431,8 @@ impl Editor {
         if let Some(rest) = cur.strip_prefix("ssh ") {
             let home = state.get_env("HOME").unwrap_or("");
             for (alias, _, _) in collect_ssh_hosts(home) {
-                if alias.len() > rest.len() && alias.starts_with(rest) {
-                    return Some(alias[rest.len()..].to_owned());
+                if alias.len() > rest.len() && alias.starts_with(rest) && is_bare_shell_word(&alias) {
+                    return alias.strip_prefix(rest).map(str::to_owned);
                 }
             }
         }
@@ -2434,7 +2441,7 @@ impl Editor {
         if let Some(rest) = cur.strip_prefix("cd ") {
             let now_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
             if let Some(top) = self.zoxide.query(rest, &self.local_host, now_ns, 1).into_iter().next() {
                 let target = if top.is_local {
@@ -2442,8 +2449,8 @@ impl Editor {
                 } else {
                     format!("{}:{}", top.host, top.path)
                 };
-                if target.len() > rest.len() && target.starts_with(rest) {
-                    return Some(target[rest.len()..].to_owned());
+                if target.len() > rest.len() && target.starts_with(rest) && is_bare_shell_word(&target) {
+                    return target.strip_prefix(rest).map(str::to_owned);
                 }
             }
         }
@@ -2471,7 +2478,7 @@ impl Editor {
         ];
         for &cand in PRIORS {
             if cand.len() > cur.len() && cand.starts_with(cur) {
-                return Some(cand[cur.len()..].to_owned());
+                return cand.strip_prefix(cur).map(str::to_owned);
             }
         }
         None
@@ -2484,13 +2491,47 @@ impl Editor {
         token_start: usize,
         prefix: &str,
     ) -> Vec<CompletionItem> {
-        let before = &self.text[..self.cursor];
-        let prev_non_ws = before[..token_start].trim_end();
-        let at_cmd_pos = prev_non_ws.is_empty()
-            || prev_non_ws.ends_with('|')
-            || prev_non_ws.ends_with(';')
-            || prev_non_ws.ends_with('\n');
-
+        if prefix.len() > MAX_MATCH_BYTES {
+            return Vec::new();
+        }
+        let Some(before) = self.text.get(..self.cursor) else { return Vec::new() };
+        let Some(prior) = before.get(..token_start) else { return Vec::new() };
+        if is_inside_comment_or_quotes(before) || is_inside_comment_or_quotes(prior) {
+            return Vec::new();
+        }
+        let prev_non_ws = prior.trim_end();
+        let stage_words = completed_words(prior);
+        let at_cmd_pos = stage_words.is_empty();
+        let cmd0 = stage_words.first().copied().unwrap_or("");
+        let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
+        let target = if cmd_base == "blaze" {
+            let Some(target) = blaze_target(stage_words.clone(), prefix) else {
+                return Vec::new();
+            };
+            Some(target)
+        } else {
+            if prefix.starts_with('-') && stage_words.contains(&"--") {
+                return Vec::new();
+            }
+            None
+        };
+        if let Some(CompleteTarget::OptValue { opt, prefix: query, inline_flag, .. }) = target {
+            if !opt.possible_values.is_empty() {
+                return opt.possible_values.iter()
+                    .filter(|value| !value.hidden && value.name.starts_with(query))
+                    .map(|value| {
+                        let label = format!("{}{}", inline_flag.unwrap_or(""), value.name);
+                        CompletionKind::Keyword.matched(
+                            label, opt.value_name.to_owned(), value.help.to_owned(),
+                            (0..prefix.chars().count()).collect(),
+                        )
+                    })
+                    .collect();
+            }
+            if inline_flag.is_some() || prefix.starts_with('-') {
+                return Vec::new();
+            }
+        }
         let at_expr_start = at_cmd_pos || prev_non_ws.ends_with('(');
         let mut scored: Vec<(i32, CompletionItem)> = Vec::new();
 
@@ -2499,22 +2540,22 @@ impl Editor {
             && !prefix.starts_with("./")
             && !prefix.starts_with("..")
         {
-            if prev_non_ws.ends_with('|') {
-                let before_pipe = &prev_non_ws[..prev_non_ws.len() - 1];
+            let leaf = prefix.strip_prefix('.').unwrap_or_default();
+            if let Some(before_pipe) = prev_non_ws.strip_suffix('|') {
                 if before_pipe.trim().is_empty() {
                     if let Some(slot) = state.get_var("_") {
-                        collect_value_path_completions(&slot.value, "", &prefix[1..], false, &mut scored);
+                        collect_value_path_completions(&slot.value, "", leaf, false, &mut scored);
                     }
                 } else if let Some(piped_val) = resolve_piped_value_for_dot(before_pipe, state) {
-                    collect_value_path_completions(&piped_val, "", &prefix[1..], false, &mut scored);
+                    collect_value_path_completions(&piped_val, "", leaf, false, &mut scored);
                 } else {
-                    collect_piped_command_schema_dot_completions(before_pipe, &prefix[1..], &mut scored);
+                    collect_piped_command_schema_dot_completions(before_pipe, leaf, &mut scored);
                 }
             } else if let Some(slot) = state.get_var("_") {
-                collect_value_path_completions(&slot.value, "", &prefix[1..], false, &mut scored);
+                collect_value_path_completions(&slot.value, "", leaf, false, &mut scored);
             }
-        } else if at_expr_start
-            && let Some((file_part, rest_after_dot)) = split_data_file_dot_prefix(prefix)
+        } else if let Some((file_part, rest_after_dot)) = at_expr_start
+            .then(|| split_data_file_dot_prefix(prefix)).flatten()
         {
             let abs = resolve_preview_path(state.cwd.as_ref(), file_part, state.get_env("HOME"));
             if let Some(parsed) = load_cached_open_preview(&abs) {
@@ -2555,14 +2596,14 @@ impl Editor {
                 });
                 if !var_prefix.is_empty() && var_matches == 1 {
                     if var_prefix == "env" {
-                        exact_container = Some(clone_value_global(&Value::Record(state.env_record())));
-                    } else if let Some(slot) = state.get_var(var_prefix)
-                        && matches!(
+                        exact_container = clone_value_global(&Value::Record(state.env_record()));
+                    } else if let Some(slot) = state.get_var(var_prefix) {
+                        if matches!(
                             slot.value,
                             Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_)
-                        )
-                    {
-                        exact_container = Some(clone_value_global(&slot.value));
+                        ) {
+                            exact_container = clone_value_global(&slot.value);
+                        }
                     }
                 }
                 if let Some(val) = exact_container {
@@ -2615,11 +2656,6 @@ impl Editor {
                 }
             }
         } else if prefix.starts_with('-') {
-            let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-            let stage_prefix = before[stage_start..token_start].trim();
-            let stage_words: Vec<&str> = stage_prefix.split_whitespace().collect();
-            let cmd0 = stage_words.first().copied().unwrap_or("");
-            let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
             let subcmd = stage_words
                 .get(1)
                 .copied()
@@ -2627,15 +2663,14 @@ impl Editor {
             let mut seen_flags: HashSet<String> = HashSet::new();
 
             // 1. Native `blaze-sh` builtin flags, curated `git`/`blaze` flags, and `bgit` `bstd::cli` flags/opts.
-            if cmd_base == "git"
-                && let Some(sub) = subcmd
-                && let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == sub)
+            if let Some(meta) = subcmd.filter(|_| cmd_base == "git")
+                .and_then(|sub| GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == sub))
             {
                 for (idx, &(tok, _short, desc)) in meta.flags.iter().enumerate() {
                     if let Some((score, idxs)) = fuzzy_match_score(tok, prefix)
-                        && seen_flags.insert(tok.to_owned())
+                        .filter(|_| seen_flags.insert(tok.to_owned()))
                     {
-                        let rank = (meta.flags.len().saturating_sub(idx)).min(16) as i32;
+                        let rank = i32::try_from(meta.flags.len().saturating_sub(idx)).unwrap_or(16).min(16);
                         scored.push((
                             score + 65 + rank,
                             CompletionKind::Flag.matched(tok.to_owned(), String::new(), desc.to_owned(), idxs),
@@ -2643,36 +2678,52 @@ impl Editor {
                     }
                 }
             }
-            if cmd_base == "blaze" {
-                let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
-                if let Some(sub) = subcmd
-                    && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub)
-                {
-                    let cmd = entry.spec;
-                    let flags = cmd.flags.iter().chain(app.flags.iter())
-                        .filter(|f| !f.hidden).map(|f| (f.long, f.short, f.help));
-                    let opts = cmd.opts.iter().chain(app.opts.iter())
-                        .filter(|o| !o.hidden).map(|o| (o.long, o.short, o.help));
-                    for (long, short, help) in flags.chain(opts) {
-                        let tok = format!("--{long}");
+            if let Some(CompleteTarget::FlagName { command, .. }) = target {
+                let flags = command.flags.iter().filter(|f| !f.hidden).map(|f| (f.long, f.short, f.help));
+                let opts = command.opts.iter().filter(|o| !o.hidden).map(|o| (o.long, o.short, o.help));
+                let mut offer = |long: Option<&str>, short: Option<char>, help: &str| {
+                    let mut add = |tok: String, detail: String| {
                         if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
-                            && seen_flags.insert(tok.clone())
+                            .filter(|_| seen_flags.insert(tok.clone()))
                         {
-                            let detail = short.map(|c| format!("-{c}")).unwrap_or_default();
                             scored.push((score + 65, CompletionKind::Flag.matched(tok, detail, help.to_owned(), idxs)));
                         }
+                    };
+                    if let Some(c) = short {
+                        if !prefix.starts_with("--") {
+                            add(format!("-{c}"), long.map(|name| format!("--{name}")).unwrap_or_default());
+                        }
+                    }
+                    if let Some(name) = long {
+                        add(format!("--{name}"), short.map(|c| format!("-{c}")).unwrap_or_default());
+                    }
+                };
+                for (long, short, help) in flags.chain(opts) {
+                    offer(Some(long), short, help);
+                }
+                // The parser checks each spelling independently, including hidden declarations.
+                for (name, ch, help, enabled) in [
+                    ("help", 'h', "Print help", true),
+                    ("version", 'V', "Print version", command.version.is_some()),
+                ] {
+                    if enabled {
+                        let has_long = command.flags.iter().any(|f| f.long == name)
+                            || command.opts.iter().any(|o| o.long == name);
+                        let has_short = command.flags.iter().any(|f| f.short == Some(ch))
+                            || command.opts.iter().any(|o| o.short == Some(ch));
+                        offer((!has_long).then_some(name), (!has_short).then_some(ch), help);
                     }
                 }
             }
             if cmd_base == "bgit" {
-                let spec = resolve_bgit_spec(&stage_words[1..]);
+                let spec = resolve_bgit_spec(stage_words.get(1..).unwrap_or_default());
                 for f in spec.flags {
                     if f.hidden {
                         continue;
                     }
                     let long_tok = format!("--{}", f.long);
                     if let Some((score, idxs)) = fuzzy_match_score(&long_tok, prefix)
-                        && seen_flags.insert(long_tok.clone())
+                        .filter(|_| seen_flags.insert(long_tok.clone()))
                     {
                         scored.push((
                             score + 60,
@@ -2686,7 +2737,7 @@ impl Editor {
                     }
                     let long_tok = format!("--{}", o.long);
                     if let Some((score, idxs)) = fuzzy_match_score(&long_tok, prefix)
-                        && seen_flags.insert(long_tok.clone())
+                        .filter(|_| seen_flags.insert(long_tok.clone()))
                     {
                         scored.push((
                             score + 60,
@@ -2710,6 +2761,9 @@ impl Editor {
             if matches!(cmd_base, "sort" | "sort-by") && !prefix.starts_with("--") {
                 let col_query = prefix.trim_start_matches('-');
                 for (col_name, col_ty) in infer_pipeline_columns(before, state, recent_cols) {
+                    if !is_bare_shell_word(&col_name) {
+                        continue;
+                    }
                     if let Some((score, mut idxs)) = fuzzy_match_score(&col_name, col_query) {
                         for i in &mut idxs {
                             *i += 1; // offset past `-`
@@ -2732,7 +2786,7 @@ impl Editor {
             if let Some(spec) = find_spec(cmd_base) {
                 for &flag in spec.flags {
                     if let Some((score, idxs)) = fuzzy_match_score(flag, prefix)
-                        && seen_flags.insert(flag.to_owned())
+                        .filter(|_| seen_flags.insert(flag.to_owned()))
                     {
                         scored.push((
                             score + 40,
@@ -2754,7 +2808,7 @@ impl Editor {
                 for entry in ov.flags.iter() {
                     let flag = entry.name.as_str();
                     if let Some((score, idxs)) = fuzzy_match_score(flag, prefix)
-                        && seen_flags.insert(flag.to_owned())
+                        .filter(|_| seen_flags.insert(flag.to_owned()))
                     {
                         scored.push((
                             score + 60,
@@ -2781,16 +2835,17 @@ impl Editor {
                 .unwrap_or_default();
             let home_opt = (!home.is_empty()).then_some(home);
             let mut spec_sources = Vec::new();
-            if let Some(sub) = subcmd
-                && let Some(sub_spec) =
-                    crate::cli_spec_driver::lookup_nonblocking(cmd_base, Some(sub), &path_env, home_opt)
-            {
-                spec_sources.push((55i32, sub_spec));
-            }
-            if let Some(top_spec) =
-                crate::cli_spec_driver::lookup_nonblocking(cmd_base, None, &path_env, home_opt)
-            {
-                spec_sources.push((35i32, top_spec));
+            // The built-in schema is authoritative at every depth. Probing
+            // the root or a parent would reintroduce flags rejected here.
+            if target.is_none() {
+                if let Some(sub) = subcmd {
+                    if let Some(spec) = crate::cli_spec_driver::lookup_nonblocking(cmd_base, Some(sub), &path_env, home_opt) {
+                        spec_sources.push((55i32, spec));
+                    }
+                }
+                if let Some(spec) = crate::cli_spec_driver::lookup_nonblocking(cmd_base, None, &path_env, home_opt) {
+                    spec_sources.push((35i32, spec));
+                }
             }
 
             for (boost, spec) in spec_sources {
@@ -2800,9 +2855,11 @@ impl Editor {
                     let short_s = f.short.as_ref().map(|s| s.as_str());
                     let long_s = f.long.as_ref().map(|s| s.as_str());
 
-                    if let Some(long) = long_s
-                        && let Some((score, idxs)) = fuzzy_match_score(long, prefix)
-                        && seen_flags.insert(long.to_owned())
+                    if let Some((long, (score, idxs))) = long_s.and_then(|long| {
+                        fuzzy_match_score(long, prefix)
+                            .filter(|_| seen_flags.insert(long.to_owned()))
+                            .map(|hit| (long, hit))
+                    })
                     {
                         let detail = match (short_s, hint) {
                             (Some(s), Some(h)) => format!("{s}  {h}"),
@@ -2822,10 +2879,13 @@ impl Editor {
                     }
 
                     // Also match short flags when user typed `-` (not `--`).
-                    if !prefix.starts_with("--")
-                        && let Some(short) = short_s
-                        && let Some((score, idxs)) = fuzzy_match_score(short, prefix)
-                        && seen_flags.insert(short.to_owned())
+                    if let Some((short, (score, idxs))) = short_s
+                        .filter(|_| !prefix.starts_with("--"))
+                        .and_then(|short| {
+                            fuzzy_match_score(short, prefix)
+                                .filter(|_| seen_flags.insert(short.to_owned()))
+                                .map(|hit| (short, hit))
+                        })
                     {
                         let detail = match (long_s, hint) {
                             (Some(l), _) => l.to_owned(),
@@ -2861,7 +2921,7 @@ impl Editor {
                     for f in cached_cwd_data_files(state.cwd.as_ref()) {
                         if let Some((score, idxs)) = fuzzy_match_score(&f.name, prefix) {
                             let sz = crate::view::format_value_cell(&blaze_sh::Value::Size(Bytes(
-                                f.size_bytes.min(i64::MAX as u64) as i64,
+                                i64::try_from(f.size_bytes).unwrap_or(i64::MAX),
                             )));
                             let doc = if f.sniff_label.is_empty() || f.sniff_label == "Plain text" {
                                 format!("data · {sz}")
@@ -2972,17 +3032,14 @@ impl Editor {
                 if !prefix.is_empty() {
                     self.ensure_path_bins();
                     if let Some(bins) = &self.path_bins {
-                        let mut ext_matches: Vec<(i32, usize, Vec<usize>)> = Vec::new();
-                        for (idx, (bin, _)) in bins.iter().enumerate() {
+                        let mut ext_matches = Vec::new();
+                        for (bin, dir) in bins.iter() {
                             if let Some((score, idxs)) = fuzzy_match_score(bin, prefix) {
-                                ext_matches.push((score, idx, idxs));
+                                ext_matches.push((score, bin, dir, idxs));
                             }
                         }
-                        ext_matches.sort_by(|a, b| {
-                            b.0.cmp(&a.0).then_with(|| bins[a.1].0.cmp(&bins[b.1].0))
-                        });
-                        for (score, idx, idxs) in ext_matches.into_iter().take(24) {
-                            let (bin, dir) = &bins[idx];
+                        ext_matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+                        for (score, bin, dir, idxs) in ext_matches.into_iter().take(24) {
                             scored.push((
                                 score,
                                 CompletionKind::External.matched(bin.clone(), "bin".to_owned(), dir.clone(), idxs),
@@ -2993,11 +3050,6 @@ impl Editor {
             }
         } else {
             // Smart command-aware argument completions (`ssh`, `git`, `blaze`, `cd`, table columns).
-            let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-            let stage_prefix = before[stage_start..token_start].trim();
-            let stage_words: Vec<&str> = stage_prefix.split_whitespace().collect();
-            let cmd0 = stage_words.first().copied().unwrap_or("");
-            let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
             let subcmd = stage_words.get(1).copied();
 
             let mut handled_specialized = false;
@@ -3028,7 +3080,7 @@ impl Editor {
                             score + 70,
                             CompletionItem {
                                 label,
-                                insert,
+                                insert: shell_quote_if_needed(&insert),
                                 detail,
                                 doc,
                                 kind: CompletionKind::External,
@@ -3050,7 +3102,7 @@ impl Editor {
                         if let Some((score, idxs)) = fuzzy_match_score(sub, prefix) {
                             // Preserve curated frequency ordering (`status`, `diff`, `log`, `switch`, …)
                             // on prefix ties so `status` always ranks above `stash` on `git s`/`git st`.
-                            let rank = (GIT_SUBCOMMANDS.len() - idx) as i32;
+                            let rank = i32::try_from(GIT_SUBCOMMANDS.len() - idx).unwrap_or(0);
                             let tie_boost = if prefix.is_empty() { rank } else { rank.min(18) };
                             scored.push((
                                 score + 65 + tie_boost,
@@ -3074,7 +3126,7 @@ impl Editor {
                     }
                 }
             } else if cmd_base == "bgit" {
-                let active_spec = resolve_bgit_spec(&stage_words[1..]);
+                let active_spec = resolve_bgit_spec(stage_words.get(1..).unwrap_or_default());
                 if !active_spec.subcommands.is_empty() {
                     let total_subs = active_spec.subcommands.len();
                     for (idx, sub) in active_spec.subcommands.iter().enumerate() {
@@ -3082,7 +3134,7 @@ impl Editor {
                             continue;
                         }
                         if let Some((score, idxs)) = fuzzy_match_score(sub.name, prefix) {
-                            let rank = (total_subs.saturating_sub(idx)).min(16) as i32;
+                            let rank = i32::try_from(total_subs.saturating_sub(idx)).unwrap_or(16).min(16);
                             scored.push((
                                 score + 70 + rank,
                                 CompletionKind::Subcommand.matched(
@@ -3098,29 +3150,17 @@ impl Editor {
                 } else if matches!(active_spec.name, "merge" | "merge-base" | "log" | "add") {
                     collect_branch_completions(state.cwd.as_ref(), prefix, &mut scored);
                 }
-            } else if cmd_base == "blaze" && subcmd.is_none() {
-                let total_cmds = blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.len();
-                for (idx, cmd) in blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.iter().enumerate() {
-                    if cmd.hidden {
-                        continue;
-                    }
-                    if let Some((score, idxs)) = fuzzy_match_score(cmd.name, prefix) {
-                        let rank = (total_cmds.saturating_sub(idx)).min(16) as i32;
-                        scored.push((
-                            score + 65 + rank,
-                            CompletionItem {
-                                label: cmd.name.to_owned(),
-                                insert: cmd.name.to_owned(),
-                                detail: "blaze".to_owned(),
-                                doc: cmd.about.to_owned(),
-                                kind: CompletionKind::Subcommand,
-                                icon: Some("rust_dark"),
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                preview: None,
-                            },
-                        ));
+            } else if let Some(CompleteTarget::SubcommandOrFlag { command, .. }) = target {
+                for (idx, cmd) in command.subcommands.iter().enumerate().filter(|(_, c)| !c.hidden) {
+                    for name in core::iter::once(cmd.name).chain(cmd.aliases.iter().copied()) {
+                        if let Some((score, idxs)) = fuzzy_match_score(name, prefix) {
+                            let rank = i32::try_from(command.subcommands.len() - idx).unwrap_or(16).min(16);
+                            let mut item = CompletionKind::Subcommand.matched(
+                                name.to_owned(), "blaze".to_owned(), cmd.about.to_owned(), idxs,
+                            );
+                            item.icon = Some("rust_dark");
+                            scored.push((score + 65 + rank, item));
+                        }
                     }
                 }
                 handled_specialized = true;
@@ -3143,7 +3183,7 @@ impl Editor {
                     for entry in ov.subcommands.iter() {
                         let sub = entry.name.as_str();
                         if let Some((score, idxs)) = fuzzy_match_score(sub, prefix)
-                            && seen_subs.insert(sub.to_owned())
+                            .filter(|_| seen_subs.insert(sub.to_owned()))
                         {
                             scored.push((
                                 score + 70,
@@ -3166,7 +3206,7 @@ impl Editor {
                     for s in spec.subcommands.iter() {
                         let sub = s.name.as_str();
                         if let Some((score, idxs)) = fuzzy_match_score(sub, prefix)
-                            && seen_subs.insert(sub.to_owned())
+                            .filter(|_| seen_subs.insert(sub.to_owned()))
                         {
                             scored.push((
                                 score + 62,
@@ -3189,15 +3229,14 @@ impl Editor {
                 for (col_name, col_ty) in cols {
                     if let Some((score, idxs)) = fuzzy_match_score(&col_name, prefix) {
                         added_col = true;
-                        scored.push((
-                            score + 55,
-                            CompletionKind::Column.matched(
-                                col_name.clone(),
-                                format!("col · {col_ty}"),
-                                format!("column `{col_name}` · {col_ty}"),
-                                idxs,
-                            ),
-                        ));
+                        let mut item = CompletionKind::Column.matched(
+                            col_name.clone(),
+                            format!("col · {col_ty}"),
+                            format!("column `{col_name}` · {col_ty}"),
+                            idxs,
+                        );
+                        item.insert = shell_quote_if_needed(&col_name);
+                        scored.push((score + 55, item));
                     }
                 }
                 if added_col {
@@ -3206,12 +3245,12 @@ impl Editor {
             }
             // Remote sans-IO repository & package search (`git clone`, `gh repo clone`, `cargo add`,
             // `bun add`, `npm install`, `brew install`) with live Retina GitHub org/owner avatars!
-            if !handled_specialized
-                && let Some(rctx) = blaze_cli_spec::remote::detect_remote_context(
-                    before,
-                    blaze_own::Alloc::global(),
-                )
-            {
+            let remote = if handled_specialized {
+                None
+            } else {
+                blaze_cli_spec::remote::detect_remote_context(before, blaze_own::Alloc::global())
+            };
+            if let Some(rctx) = remote {
                 handled_specialized = true;
                 let provider_tag = match rctx.provider {
                     blaze_cli_spec::remote::RemoteProvider::GitHubRepo { .. } => "GitHub",
@@ -3267,6 +3306,9 @@ impl Editor {
                             ));
                         } else {
                             for (rank, sug) in suggestions.into_iter().enumerate() {
+                                let Some(insert) = remote_insert(before, token_start, &rctx, sug.insert) else {
+                                    return Vec::new();
+                                };
                                 let (kind, icon) = match sug.provider {
                                     blaze_cli_spec::remote::RemoteProvider::GitHubRepo { .. } => {
                                         (CompletionKind::RemoteRepo, None)
@@ -3285,10 +3327,10 @@ impl Editor {
                                     .map(|(_, idxs)| idxs)
                                     .unwrap_or_default();
                                 scored.push((
-                                    2000 - rank as i32,
+                                    2000 - i32::try_from(rank).unwrap_or(i32::MAX),
                                     CompletionItem {
                                         label: sug.label,
-                                        insert: sug.insert,
+                                        insert,
                                         detail: sug.detail,
                                         doc: sug.doc,
                                         kind,
@@ -3311,7 +3353,7 @@ impl Editor {
                     let home = state.get_env("HOME").unwrap_or("");
                     let now_ns = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as i64)
+                        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                         .unwrap_or(0);
                     let anchored_prefix: Option<String> = if prefix.starts_with('/') {
                         Some(prefix.to_owned())
@@ -3323,7 +3365,7 @@ impl Editor {
                         None
                     };
                     let (prefix_dir_part, prefix_leaf) = match prefix.rfind('/') {
-                        Some(idx) => (&prefix[..=idx], &prefix[idx + 1..]),
+                        Some(idx) => (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default()),
                         None => ("", prefix),
                     };
                     let resolved_dir_prefix: Option<String> = if prefix_dir_part.starts_with('/') {
@@ -3334,13 +3376,13 @@ impl Editor {
                         None
                     };
                     for zm in self.zoxide.query(prefix, &self.local_host, now_ns, 20) {
-                        if let Some(anchor) = anchored_prefix.as_deref()
-                            && (!zm.is_local
+                        if anchored_prefix.as_deref().is_some_and(|anchor| {
+                            !zm.is_local
                                 || !zm
                                     .path
                                     .get(..anchor.len())
-                                    .is_some_and(|p| p.eq_ignore_ascii_case(anchor)))
-                        {
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(anchor))
+                        }) {
                             continue;
                         }
                         let short = crate::prompt::abbreviate_home(&zm.path, home);
@@ -3350,13 +3392,13 @@ impl Editor {
                             } else {
                                 format!("{}/", zm.path.trim_end_matches('/'))
                             };
-                            let (disp_label, mq) = if let Some(dp) = resolved_dir_prefix.as_deref()
-                                && dir_insert.len() > dp.len()
+                            let (disp_label, mq) = if let Some(dp) = resolved_dir_prefix.as_deref().filter(|dp| {
+                                dir_insert.len() > dp.len()
                                 && dir_insert
                                     .get(..dp.len())
                                     .is_some_and(|p| p.eq_ignore_ascii_case(dp))
-                            {
-                                (dir_insert[dp.len()..].to_owned(), prefix_leaf)
+                            }) {
+                                (dir_insert.get(dp.len()..).unwrap_or_default().to_owned(), prefix_leaf)
                             } else {
                                 (
                                     if short == "/" {
@@ -3371,7 +3413,7 @@ impl Editor {
                                 .ok()
                                 .and_then(|m| m.modified().ok())
                                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
                             (
                                 disp_label,
                                 mq,
@@ -3398,11 +3440,17 @@ impl Editor {
                         let match_indices = fuzzy_match_score(&label, match_query)
                             .map(|(_, idxs)| idxs)
                             .unwrap_or_default();
+                        // Keep distant directories below direct children (score >= 60).
+                        let rank = if zm.score.is_nan() || zm.score < 220.0 {
+                            10
+                        } else if zm.score >= 900.0 {
+                            45
+                        } else {
+                            // Finite score in [220, 900). Truncate before dividing into buckets.
+                            i32::try_from(crate::pixel_count(zm.score) / 20).unwrap_or(45)
+                        };
                         scored.push((
-                            // Rank distant zoxide directories strictly below direct local children
-                            // (which score >= 60 even on long fuzzy names) so `cd rg` inside a
-                            // folder containing `ripgrep/` always prioritizes the local folder!
-                            ((zm.score as i32) / 20).clamp(10, 45),
+                            rank,
                             CompletionItem {
                                 label,
                                 insert,
@@ -3425,9 +3473,9 @@ impl Editor {
         // Boost candidates by recent command history frequency for the same command prefix,
         // AND ensure any item matching our Fish ghost prediction ranks #1 so ghost text and
         // the highlighted popup row NEVER disagree!
-        let before_tok = &self.text[..token_start.min(self.cursor)];
+        let before_tok = self.text.get(..token_start.min(self.cursor)).unwrap_or_default();
         let ghost_predicted_tok: Option<String> = self.ghost.as_deref().and_then(|g| {
-            let mut full = String::with_capacity(prefix.len() + g.len());
+            let mut full = String::with_capacity(prefix.len().saturating_add(g.len()).min(MAX_INITIAL_TEXT_BYTES));
             full.push_str(prefix);
             full.push_str(g);
             full.split_whitespace().next().map(str::to_owned)
@@ -3436,12 +3484,12 @@ impl Editor {
         if !before_tok.is_empty() && !self.history.is_empty() {
             let total_hist = self.history.len();
             let start_idx = total_hist.saturating_sub(256);
-            for (offset, cmd) in self.history[start_idx..].iter().enumerate() {
-                if let Some(rest) = cmd.strip_prefix(before_tok)
-                    && let Some(tok) = rest.split_whitespace().next()
-                    && !tok.is_empty()
+            for (offset, cmd) in self.history.iter().skip(start_idx).enumerate() {
+                if let Some(tok) = cmd.strip_prefix(before_tok)
+                    .and_then(|rest| rest.split_whitespace().next())
                 {
-                    let recency = 1 + (offset as i32 * 4) / (total_hist - start_idx).max(1) as i32;
+                    let weight = offset.saturating_mul(4) / (total_hist - start_idx).max(1);
+                    let recency = 1 + i32::try_from(weight).unwrap_or(4);
                     let entry = hist_boosts.entry(tok.to_owned()).or_insert(0);
                     *entry = (*entry + recency).min(45);
                 }
@@ -3451,9 +3499,8 @@ impl Editor {
             if let Some(&hb) = hist_boosts.get(&item.insert) {
                 *score += hb;
             }
-            if let Some(gt) = ghost_predicted_tok.as_deref()
-                && item.kind != CompletionKind::Hint
-                && item.insert == gt
+            if item.kind != CompletionKind::Hint
+                && ghost_predicted_tok.as_deref() == Some(item.insert.as_str())
             {
                 *score += 120;
             }
@@ -3468,6 +3515,14 @@ impl Editor {
         let mut seen_inserts: HashSet<String> = HashSet::new();
         let mut items: Vec<CompletionItem> = Vec::new();
         for (_, item) in scored {
+            // Help text and user overrides supply names, never shell expressions.
+            let name = item.insert.trim_end_matches(' ');
+            if matches!(item.kind, CompletionKind::Flag | CompletionKind::Subcommand)
+                && name != "--"
+                && !is_bare_shell_word(name.trim_start_matches('-').trim_end_matches('='))
+            {
+                continue;
+            }
             let dup_insert = matches!(item.kind, CompletionKind::Dir | CompletionKind::File)
                 && !item.insert.is_empty()
                 && !seen_inserts.insert(item.insert.clone());
@@ -3492,9 +3547,17 @@ impl Editor {
         if item.kind == CompletionKind::Hint {
             return false;
         }
+        // A rendered row may outlive the token it was computed for.
+        let start = self.completion_replace_start;
+        if self.text.get(start..self.cursor) != Some(self.completion_prefix.as_str())
+            || self.text.get(..self.cursor).map(token_start_offset) != Some(start)
+            || is_inside_comment_or_quotes(self.text.get(..start).unwrap_or_default())
+            || is_inside_comment_or_quotes(self.text.get(..self.cursor).unwrap_or_default())
+        {
+            self.dismiss_completions();
+            return false;
+        }
         self.push_undo(EditOp::Other);
-        self.clamp_cursor();
-        let start = clamp_char_boundary(&self.text, self.completion_replace_start).min(self.cursor);
         let mut insert = item.insert;
         let is_cell_path_insert = insert.starts_with('.')
             || insert.ends_with('.')
@@ -3512,7 +3575,7 @@ impl Editor {
                     | CompletionKind::Column
             )
         {
-            let needs_space = !self.text[self.cursor..].starts_with(' ');
+            let needs_space = !self.text.get(self.cursor..).unwrap_or_default().starts_with(' ');
             if needs_space {
                 insert.push(' ');
             }
@@ -3532,15 +3595,14 @@ fn collect_branch_completions(cwd: &str, prefix: &str, scored: &mut Vec<(i32, Co
     let branches = crate::prompt::read_local_branches_for_cwd(cwd, 32);
     for br in branches {
         if let Some((score, idxs)) = fuzzy_match_score(&br, prefix) {
-            scored.push((
-                score + 60,
-                CompletionKind::Keyword.matched(
-                    br.clone(),
-                    "branch".to_owned(),
-                    format!("local git branch `{br}`"),
-                    idxs,
-                ),
-            ));
+            let mut item = CompletionKind::Keyword.matched(
+                br.clone(),
+                "branch".to_owned(),
+                format!("local git branch `{br}`"),
+                idxs,
+            );
+            item.insert = shell_quote_if_needed(&br);
+            scored.push((score + 60, item));
         }
     }
 }
@@ -3553,22 +3615,18 @@ fn longest_common_prefix(items: &[CompletionItem]) -> String {
     let Some(first) = iter.next() else {
         return String::new();
     };
-    let mut prefix: Vec<char> = first.insert.chars().collect();
+    let mut prefix = first.insert.as_str();
     for item in iter {
-        let mut common = 0usize;
-        for (a, b) in prefix.iter().zip(item.insert.chars()) {
-            if *a == b {
-                common += 1;
-            } else {
-                break;
-            }
-        }
-        prefix.truncate(common);
+        let common = prefix.chars().zip(item.insert.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        prefix = prefix.get(..common).unwrap_or_default();
         if prefix.is_empty() {
             break;
         }
     }
-    prefix.into_iter().collect()
+    prefix.to_owned()
 }
 
 /// Fuzzy + prefix subsequence matcher returning `(score, matched_char_indices)`.
@@ -3576,6 +3634,10 @@ fn longest_common_prefix(items: &[CompletionItem]) -> String {
 pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize>)> {
     if query.is_empty() {
         return Some((100, Vec::new()));
+    }
+    // Limit the two character arrays and the returned highlight indices.
+    if candidate.len() > MAX_MATCH_BYTES || query.len() > MAX_MATCH_BYTES {
+        return None;
     }
     let cand_chars: Vec<char> = candidate.chars().collect();
     let query_chars: Vec<char> = query.chars().collect();
@@ -3593,32 +3655,30 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
             return Some((340, (0..query_chars.len()).collect()));
         }
         let case_bonus = if candidate.starts_with(query) { 60 } else { 15 };
-        let len_penalty = (cand_chars.len() - query_chars.len()).min(40) as i32;
+        let len_penalty = i32::try_from(cand_chars.len() - query_chars.len()).unwrap_or(40).min(40);
         return Some((200 + case_bonus - len_penalty, (0..query_chars.len()).collect()));
     }
 
     // Subsequence match preferring word boundaries and consecutive runs.
-    let mut indices = Vec::with_capacity(query_chars.len());
-    let mut score = 80i32;
+    let mut indices = Vec::with_capacity(query_chars.len().min(MAX_MATCH_BYTES));
+    let mut score = 80i64;
     let mut qi = 0usize;
     let mut prev_match: Option<usize> = None;
 
     for (ci, &ch) in cand_chars.iter().enumerate() {
-        if qi >= query_chars.len() {
-            break;
-        }
-        if ch.eq_ignore_ascii_case(&query_chars[qi]) {
+        let Some(&target) = query_chars.get(qi) else { break };
+        if ch.eq_ignore_ascii_case(&target) {
             indices.push(ci);
             if prev_match == Some(ci.saturating_sub(1)) {
                 score += 18;
             }
-            let is_boundary = ci == 0
-                || matches!(cand_chars[ci - 1], '-' | '_' | '/' | '.' | ' ')
-                || (ch.is_uppercase() && cand_chars[ci - 1].is_lowercase());
+            let is_boundary = ci == 0 || cand_chars.get(ci - 1).is_some_and(|&prev| {
+                matches!(prev, '-' | '_' | '/' | '.' | ' ') || (ch.is_uppercase() && prev.is_lowercase())
+            });
             if is_boundary {
                 score += 22;
             }
-            if ch == query_chars[qi] {
+            if ch == target {
                 score += 4;
             }
             prev_match = Some(ci);
@@ -3627,8 +3687,10 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
     }
 
     if qi == query_chars.len() {
-        let len_penalty = (cand_chars.len() - query_chars.len()).min(50) as i32;
-        Some((score - len_penalty, indices))
+        let len_penalty = i64::try_from(cand_chars.len() - query_chars.len()).unwrap_or(50).min(50);
+        // Very long pasted queries can exceed i32. Leave room for ranking bonuses.
+        let ranked = (score - len_penalty).min(i64::from(i32::MAX - 512));
+        Some((i32::try_from(ranked).unwrap_or(i32::MAX - 512), indices))
     } else {
         None
     }
@@ -3650,10 +3712,15 @@ pub fn parse_nuon_abbreviations(src: &str) -> Vec<(String, String)> {
             continue;
         };
         let after_colon = after_colon.trim_start();
-        let Some((val, _)) = parse_quoted_str(after_colon) else {
+        let Some((val, tail)) = parse_quoted_str(after_colon) else {
             continue;
         };
-        if !key.is_empty() && !val.is_empty() {
+        let tail = tail.trim_start();
+        let tail = tail.strip_prefix(',').unwrap_or(tail).trim_start();
+        if (tail.is_empty() || tail.starts_with('#'))
+            && !key.is_empty() && !val.is_empty()
+            && blaze_shell_config::single_line(&key) && blaze_shell_config::single_line(&val)
+        {
             out.push((key, val));
         }
     }
@@ -3674,13 +3741,14 @@ fn parse_quoted_str(s: &str) -> Option<(String, &str)> {
                 'n' => buf.push('\n'),
                 't' => buf.push('\t'),
                 'r' => buf.push('\r'),
-                other => buf.push(other),
+                '\\' | '"' | '\'' => buf.push(ch),
+                _ => return None,
             }
             escaped = false;
         } else if ch == '\\' && open == '"' {
             escaped = true;
         } else if ch == open {
-            return Some((buf, &s[idx + ch.len_utf8()..]));
+            return Some((buf, s.get(idx + ch.len_utf8()..)?));
         } else {
             buf.push(ch);
         }
@@ -3688,23 +3756,79 @@ fn parse_quoted_str(s: &str) -> Option<(String, &str)> {
     None
 }
 
+fn is_bare_shell_word(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-')
+        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '~' | '+'))
+}
+
+/// Encode one blaze-sh string. An unescaped opening parenthesis starts interpolation.
+pub fn shell_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(2).min(MAX_INITIAL_TEXT_BYTES));
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' | '\\' | '(' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Shell-quote a token when it contains whitespace or shell metacharacters.
 pub fn shell_quote_if_needed(s: &str) -> String {
-    let needs_quote = s.is_empty()
-        || s.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '|' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '$')
-        });
-    if !needs_quote {
-        return s.to_owned();
+    // A syntactically bare argument can still parse as a scalar or range.
+    if is_bare_shell_word(s)
+        && !matches!(s, "true" | "false" | "null" | "nothing")
+        && !s.strip_prefix("..").unwrap_or(s).starts_with(|ch: char| ch.is_ascii_digit())
+        && !s.starts_with("..-")
+    {
+        s.to_owned()
+    } else {
+        shell_literal(s)
     }
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+}
+
+/// The popup replaces the whole token, while the provider replaces only
+/// the query suffix (for example, after `github:`).
+fn remote_insert(
+    before: &str,
+    token_start: usize,
+    context: &blaze_cli_spec::remote::RemoteContext<'_>,
+    mut insert: String,
+) -> Option<String> {
+    insert.insert_str(0, before.get(token_start..context.replace_start)?);
+    Some(shell_quote_if_needed(&insert))
+}
+
+/// Share quote, escape and pipeline boundaries with remote CLI completion.
+/// Keep an explicitly empty argument, which may satisfy a pending option.
+fn completed_words(before: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    visit_command_words(before, |_, raw| {
+        words.push(blaze_cli_spec::explain::strip_outer_quotes(raw));
+    });
+    words
+}
+
+fn blaze_target<'a>(mut words: Vec<&'a str>, prefix: &'a str) -> Option<CompleteTarget<'a>> {
+    words.push(prefix);
+    resolve_blaze_target(&mut words)
 }
 
 fn token_start_offset(before: &str) -> usize {
     before
-        .rfind(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '(' | '[' | '{'))
-        .map_or(0, |p| p + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| matches!(c, ' ' | '\t' | '\r' | '\n' | '|' | ';' | '(' | '[' | '{'))
+        .map_or(0, |(p, c)| p + c.len_utf8())
 }
 
 fn expects_column_arg(before_cursor: &str) -> bool {
@@ -3715,10 +3839,15 @@ fn expects_column_arg(before_cursor: &str) -> bool {
 }
 
 fn is_inside_comment_or_quotes(before: &str) -> bool {
+    let mut in_comment = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     for ch in before.chars() {
+        if in_comment {
+            in_comment = ch != '\n';
+            continue;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -3738,13 +3867,13 @@ fn is_inside_comment_or_quotes(before: &str) -> bool {
             continue;
         }
         match ch {
-            '#' => return true,
+            '#' => in_comment = true,
             '\'' => in_single = true,
             '"' => in_double = true,
             _ => {}
         }
     }
-    in_single || in_double
+    in_single || in_double || in_comment
 }
 
 fn is_pure_number_token(s: &str) -> bool {
@@ -3766,18 +3895,18 @@ fn infer_pipeline_columns(
 ) -> Vec<(String, String)> {
     // 1. Live upstream structured value resolution (`Cargo.lock.package | sort `,
     //    `open Cargo.lock | .package | where `, `| sort ` continuing from `$_`)!
-    if let Some(pipe_idx) = before_cursor.rfind('|') {
-        let upstream = &before_cursor[..pipe_idx];
+    if let Some((upstream, _)) = before_cursor.rsplit_once('|') {
         let live_val = if upstream.trim().is_empty() {
-            state.get_var("_").map(|s| clone_value_global(&s.value))
+            state.get_var("_").and_then(|s| clone_value_global(&s.value))
         } else {
             resolve_piped_value_for_dot(upstream, state)
         };
         if let Some(val) = live_val {
             match &val {
                 Value::Table(t) => {
-                    let mut cols = Vec::with_capacity(t.ncols());
-                    for ci in 0..t.ncols() {
+                    let count = t.ncols().min(MAX_PREVIEW_FIELDS);
+                    let mut cols = Vec::with_capacity(count);
+                    for ci in 0..count {
                         if let Some(name) = t.columns.get(ci) {
                             let ty = (0..t.nrows().min(16))
                                 .find_map(|ri| {
@@ -3795,14 +3924,17 @@ fn infer_pipeline_columns(
                 }
                 Value::Record(r) => {
                     let mut cols = Vec::new();
-                    for (k, v) in r.iter() {
+                    for (k, v) in r.iter().take(MAX_PREVIEW_FIELDS) {
                         cols.push((k.to_owned(), v.type_name().to_owned()));
                     }
                     if !cols.is_empty() {
                         return cols;
                     }
                 }
-                _ => {}
+                Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+                | Value::CellPath(_) | Value::Error(_) | Value::List(_) | Value::Output(_) => {}
             }
         }
         let first_cmd = upstream
@@ -3903,7 +4035,7 @@ fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
             score += 6;
         }
         // Mild recency preference so recent commands float near the bottom/top cleanly.
-        let recency_bonus = 40i32.saturating_sub((rev_rank / 4) as i32).max(0);
+        let recency_bonus = 40 - i32::try_from(rev_rank / 4).unwrap_or(40).min(40);
         scored.push((
             score + recency_bonus,
             rev_rank,
@@ -3924,40 +4056,25 @@ fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
     rs.matched_text = rs.results.get(rs.selected).map(|m| m.entry.command.clone());
 }
 
-fn append_history_jsonl(path: &Path, e: &HistoryEntry) {
+fn append_history_jsonl(path: &Path, e: &HistoryEntry) -> std::io::Result<()> {
+    use crate::term_server::json_quote;
     use std::io::Write as _;
-    let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) else {
-        return;
-    };
-    let esc = |s: &str| {
-        let mut out = String::with_capacity(s.len());
-        for ch in s.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c => out.push(c),
-            }
-        }
-        out
-    };
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
     let branch_json = match &e.git_branch {
-        Some(b) => format!("\"{}\"", esc(b)),
+        Some(b) => json_quote(b),
         None => "null".to_owned(),
     };
-    let _ = writeln!(
-        f,
-        "{{\"cmd\":\"{}\",\"host\":\"{}\",\"cwd\":\"{}\",\"branch\":{},\"dur\":{},\"exit\":{},\"ts\":{}}}",
-        esc(&e.command),
-        esc(&e.host),
-        esc(&e.cwd),
+    let line = format!(
+        "{{\"cmd\":{},\"host\":{},\"cwd\":{},\"branch\":{},\"dur\":{},\"exit\":{},\"ts\":{}}}\n",
+        json_quote(&e.command),
+        json_quote(&e.host),
+        json_quote(&e.cwd),
         branch_json,
         e.duration_ms,
         e.exit_code,
         e.timestamp_ns,
     );
+    f.write_all(line.as_bytes())
 }
 
 fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
@@ -3979,10 +4096,17 @@ fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
             ("host", blaze_data::Value::Text(s)) => host = s.as_str().to_owned(),
             ("cwd", blaze_data::Value::Text(s)) => cwd = s.as_str().to_owned(),
             ("branch", blaze_data::Value::Text(s)) => git_branch = Some(s.as_str().to_owned()),
-            ("dur", blaze_data::Value::Int(n)) => duration_ms = n.as_i64().unwrap_or(0).max(0) as u64,
-            ("exit", blaze_data::Value::Int(n)) => exit_code = n.as_i64().unwrap_or(0) as i32,
-            ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64().unwrap_or(0),
-            _ => {}
+            ("branch", blaze_data::Value::Null) => git_branch = None,
+            ("dur", blaze_data::Value::Int(n)) => duration_ms = n.as_u64()?,
+            ("exit", blaze_data::Value::Int(n)) => exit_code = i32::try_from(n.as_i64()?).ok()?,
+            ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64()?,
+            (key, blaze_data::Value::Null | blaze_data::Value::Bool(_) | blaze_data::Value::Int(_)
+                | blaze_data::Value::Float(_) | blaze_data::Value::Text(_) | blaze_data::Value::Bytes(_)
+                | blaze_data::Value::List(_) | blaze_data::Value::Map(_)) => {
+                if matches!(key, "cmd" | "host" | "cwd" | "branch" | "dur" | "exit" | "ts") {
+                    return None;
+                }
+            }
         }
     }
     if cmd.is_empty() {
@@ -4004,7 +4128,7 @@ fn active_stage_command(before_cursor: &str) -> Option<&str> {
     let stage_start = before_cursor
         .rfind(['|', ';', '\n'])
         .map_or(0, |p| p + 1);
-    before_cursor[stage_start..].split_whitespace().next()
+    before_cursor.get(stage_start..)?.split_whitespace().next()
 }
 
 const GIT_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -4280,14 +4404,16 @@ impl Editor {
     /// Replace `[replace_start..cursor]` with `insert` (appending a trailing space when inserting a
     /// subcommand or flag) when the user clicks an item in the zero-Tab live hint strip.
     pub fn apply_live_hint(&mut self, replace_start: usize, insert: &str) {
-        let start = replace_start.min(self.cursor).min(self.text.len());
-        let end = self.cursor.min(self.text.len());
+        // A click can refer to a hint rendered before the last edit.
+        if self.text.get(replace_start..self.cursor).is_none() {
+            return;
+        }
         let mut replacement = insert.to_owned();
         if !replacement.ends_with(' ') && !replacement.ends_with('=') && !replacement.ends_with('/') {
             replacement.push(' ');
         }
-        self.text.replace_range(start..end, &replacement);
-        self.cursor = start + replacement.len();
+        self.text.replace_range(replace_start..self.cursor, &replacement);
+        self.cursor = replace_start + replacement.len();
         self.selection_anchor = None;
         self.completions.clear();
         self.ghost = None;
@@ -4303,34 +4429,16 @@ impl Editor {
         {
             return None;
         }
-        let cursor = self.cursor.min(self.text.len());
-        let before = &self.text[..cursor];
-        let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-        let stage_raw = &before[stage_start..];
-        let stage_trimmed = stage_raw.trim_start();
-        if stage_trimmed.is_empty() {
+        let cursor = clamp_char_boundary(&self.text, self.cursor);
+        let before = self.text.get(..cursor)?;
+        if is_inside_comment_or_quotes(before) {
             return None;
         }
-
-        let trailing_space = stage_raw.ends_with(char::is_whitespace);
-        let words: Vec<&str> = stage_trimmed.split_whitespace().collect();
-        if words.is_empty() {
-            return None;
-        }
-
-        // Only show live hints once a command word is followed by whitespace (at least 1 arg slot).
-        if words.len() == 1 && !trailing_space {
-            return None;
-        }
-
-        let cmd_base = words[0].trim_start_matches('^').rsplit('/').next().unwrap_or(words[0]);
-        let (done_words, cur_prefix, replace_start) = if trailing_space {
-            (&words[1..], "", cursor)
-        } else {
-            let last = *words.last().unwrap_or(&"");
-            let rstart = cursor.saturating_sub(last.len());
-            (&words[1..words.len() - 1], last, rstart)
-        };
+        let replace_start = token_start_offset(before);
+        let words = completed_words(before.get(..replace_start)?);
+        let (&first, done_words) = words.split_first()?;
+        let cmd_base = first.trim_start_matches('^').rsplit('/').next().unwrap_or(first);
+        let cur_prefix = before.get(replace_start..)?;
         let typing_flag = cur_prefix.starts_with('-');
 
         // 1. `bgit` — driven directly from `bgit::cli_spec()` (supports nested `worktree add/list/sync/...`!).
@@ -4340,12 +4448,10 @@ impl Editor {
             }
             let active = resolve_bgit_spec(done_words);
             if !active.subcommands.is_empty() {
-                if !cur_prefix.is_empty()
-                    && let Some(exact) = active
-                        .subcommands
-                        .iter()
-                        .find(|s| !s.hidden && (s.name == cur_prefix || s.aliases.contains(&cur_prefix)))
-                {
+                if let Some(exact) = active.subcommands.iter().find(|s| {
+                    !cur_prefix.is_empty() && !s.hidden
+                        && (s.name == cur_prefix || s.aliases.contains(&cur_prefix))
+                }) {
                     let matching_count = active
                         .subcommands
                         .iter()
@@ -4382,8 +4488,8 @@ impl Editor {
                 }
                 return None;
             }
-            if !cur_prefix.is_empty()
-                && let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == cur_prefix)
+            if let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter()
+                .find(|m| !cur_prefix.is_empty() && m.name == cur_prefix)
             {
                 let matching_count = GIT_SUBCOMMANDS
                     .iter()
@@ -4411,7 +4517,6 @@ impl Editor {
             if typing_flag {
                 return None;
             }
-            let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
             let preview_flags = |spec: &blaze_cli_spec::blaze_app::CommandSpec<'_>| -> Vec<(String, String)> {
                 spec.flags
                     .iter()
@@ -4426,47 +4531,36 @@ impl Editor {
                     .take(4)
                     .collect()
             };
-            let sub = done_words.iter().copied().find(|w| !w.starts_with('-'));
-            if let Some(sub_name) = sub
-                && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub_name)
-            {
-                let cmd = entry.spec;
-                let sig = if cmd.usage_args.is_empty() {
-                    format!("blaze {}", entry.name)
-                } else {
-                    format!("blaze {} {}", entry.name, cmd.usage_args)
-                };
-                return Some(LiveHint::Signature {
-                    anchor_byte: replace_start,
-                    signature: sig,
-                    about: entry.about.to_owned(),
-                    flags: preview_flags(cmd),
-                });
-            }
-            if !cur_prefix.is_empty()
-                && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(cur_prefix)
-            {
-                let n_match = app
-                    .subcommands
-                    .iter()
-                    .filter(|c| !c.hidden && c.name.starts_with(cur_prefix))
-                    .count();
-                if n_match <= 1 {
-                    let cmd = entry.spec;
-                    let sig = if cmd.usage_args.is_empty() {
-                        format!("blaze {}", entry.name)
-                    } else {
-                        format!("blaze {} {}", entry.name, cmd.usage_args)
-                    };
-                    return Some(LiveHint::Signature {
-                        anchor_byte: replace_start,
-                        signature: sig,
-                        about: entry.about.to_owned(),
-                        flags: preview_flags(cmd),
-                    });
+            let cmd = match blaze_target(words, cur_prefix)? {
+                CompleteTarget::SubcommandOrFlag { command, .. } => {
+                    command.subcommands.iter()
+                        .find(|s| !s.hidden && (s.name == cur_prefix || s.aliases.contains(&cur_prefix)))?
+                        .spec
                 }
+                CompleteTarget::Positional { command, .. } => command,
+                CompleteTarget::FlagName { .. } | CompleteTarget::OptValue { .. } => return None,
+            };
+            if cmd.name == BLAZE_APP.name {
+                return None;
             }
-            return None;
+            let mut signature = String::from("blaze ");
+            if let Some(parent) = BLAZE_APP.subcommands.iter().find(|parent| {
+                parent.spec.subcommands.iter().any(|child| child.spec == cmd)
+            }) {
+                signature.push_str(parent.name);
+                signature.push(' ');
+            }
+            signature.push_str(cmd.name);
+            if !cmd.usage_args.is_empty() {
+                signature.push(' ');
+                signature.push_str(cmd.usage_args);
+            }
+            return Some(LiveHint::Signature {
+                anchor_byte: replace_start,
+                signature,
+                about: cmd.about.to_owned(),
+                flags: preview_flags(cmd),
+            });
         }
 
         // 4. Native `blaze-sh` builtins (`ls`, `where`, `sort-by`, `select`, `ps`, `rg`, …).
@@ -4514,9 +4608,8 @@ impl Editor {
                 }
                 return None;
             }
-            if !cli.subcommands.is_empty()
-                && !cur_prefix.is_empty()
-                && let Some(sc) = cli.subcommands.iter().find(|s| s.name.as_str() == cur_prefix)
+            if let Some(sc) = cli.subcommands.iter()
+                .find(|s| !cur_prefix.is_empty() && s.name.as_str() == cur_prefix)
             {
                 let n_match = cli
                     .subcommands
@@ -4598,18 +4691,20 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     let alloc = Alloc::global();
     let mut seen: HashSet<String> = HashSet::new();
 
-    if let Ok(root_text) = fs::read_to_string(ssh_dir.join("config")) {
+    if let Ok(root_text) = read_text_limited(ssh_dir.join("config"), MAX_SSH_BYTES) {
         let mut loader =
             blaze_ssh::ConfigLoader::new(&root_text, blaze_ssh::ConfigLimits::SHIPPED, alloc);
+        // Count attempted opens, including failed or oversized includes.
+        let mut remaining = usize::from(blaze_ssh::ConfigLimits::SHIPPED.max_files).saturating_sub(1);
         for depth in 2..=blaze_ssh::ConfigLimits::SHIPPED.max_include_depth {
             match loader.poll() {
                 blaze_ssh::LoadStep::NeedInclude(pat) => {
-                    let texts = read_ssh_include_pattern(&ssh_dir, home, pat.as_str());
+                    let texts = read_ssh_include_pattern(&ssh_dir, home, pat.as_str(), &mut remaining);
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
                     loader.feed_files(&refs, depth);
                 }
                 blaze_ssh::LoadStep::Done(cfg) => {
-                    for h in cfg.list_hosts(128, alloc).iter() {
+                    for h in cfg.list_hosts(128, alloc).as_slice() {
                         let alias = h.alias.as_str().to_owned();
                         if !seen.insert(alias.clone()) {
                             continue;
@@ -4624,7 +4719,7 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
                             }
                             (None, Some(hn), _) => hn.as_str().to_owned(),
                             (Some(u), None, _) => format!("{}@{alias}", u.as_str()),
-                            _ => "ssh host".to_owned(),
+                            (None, None, _) => "ssh host".to_owned(),
                         };
                         let doc = if let Some(pj) = &h.proxy_jump {
                             format!("~/.ssh/config · {target} (via {})", pj.as_str())
@@ -4639,8 +4734,8 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
         }
     }
 
-    if let Ok(kh_text) = fs::read_to_string(ssh_dir.join("known_hosts")) {
-        for kh in blaze_ssh::parse_known_hosts(&kh_text, 128, alloc).iter() {
+    if let Ok(kh_text) = read_text_limited(ssh_dir.join("known_hosts"), MAX_SSH_BYTES) {
+        for kh in blaze_ssh::parse_known_hosts(&kh_text, 128, alloc).as_slice() {
             let host = kh.host.as_str().to_owned();
             if seen.insert(host.clone()) {
                 let detail = match kh.port {
@@ -4654,17 +4749,24 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     out
 }
 
-fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<String> {
-    let expanded = if let Some(rest) = raw_pat.strip_prefix("~/") {
-        PathBuf::from(home).join(rest)
-    } else if raw_pat.starts_with('/') {
-        PathBuf::from(raw_pat)
+fn read_ssh_include_pattern(
+    ssh_dir: &Path,
+    home: &str,
+    raw_pat: &str,
+    remaining: &mut usize,
+) -> Vec<String> {
+    if *remaining == 0 {
+        return Vec::new();
+    }
+    let expanded = if raw_pat.starts_with("~/") {
+        crate::host::resolve_path(raw_pat, home, home)
     } else {
         ssh_dir.join(raw_pat)
     };
     let s = expanded.to_string_lossy();
     if !s.contains('*') && !s.contains('?') {
-        return fs::read_to_string(&expanded).into_iter().collect();
+        *remaining -= 1;
+        return read_text_limited(&expanded, MAX_SSH_BYTES).into_iter().collect();
     }
     let Some(parent) = expanded.parent() else {
         return Vec::new();
@@ -4676,6 +4778,7 @@ fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<St
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = rd
+        .take(MAX_DIRECTORY_ENTRIES)
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -4687,10 +4790,12 @@ fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str) -> Vec<St
         })
         .collect();
     paths.sort();
+    let count = paths.len().min(32).min(*remaining);
+    *remaining -= count;
     paths
         .into_iter()
-        .take(32)
-        .filter_map(|p| fs::read_to_string(p).ok())
+        .take(count)
+        .filter_map(|p| read_text_limited(p, MAX_SSH_BYTES).ok())
         .collect()
 }
 
@@ -4701,7 +4806,7 @@ fn collect_path_completions(
     out: &mut Vec<(i32, CompletionItem)>,
 ) {
     let (dir_part, file_prefix) = match prefix.rfind('/') {
-        Some(idx) => (&prefix[..=idx], &prefix[idx + 1..]),
+        Some(idx) => (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default()),
         None => ("", prefix),
     };
     let search_dir = if dir_part.is_empty() {
@@ -4715,8 +4820,8 @@ fn collect_path_completions(
         return;
     };
     let show_hidden = file_prefix.starts_with('.');
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
         if !show_hidden && name.starts_with('.') {
             continue;
         }
@@ -4732,7 +4837,7 @@ fn collect_path_completions(
             .as_ref()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
         let size_bytes = if is_dir { None } else { meta.as_ref().map(|m| m.len()) };
         let full_fs_path = entry.path().to_string_lossy().into_owned();
         let kind_str = if is_dir { Some("dir") } else { Some("file") };
@@ -4748,7 +4853,7 @@ fn collect_path_completions(
             "dir".to_owned()
         } else if let Some(sz) = size_bytes {
             crate::view::format_value_cell(&blaze_sh::Value::Size(Bytes(
-                sz.min(i64::MAX as u64) as i64,
+                i64::try_from(sz).unwrap_or(i64::MAX),
             )))
         } else {
             "file".to_owned()
@@ -4786,10 +4891,12 @@ fn collect_path_completions(
     // Lower-priority recursive git-tracked subfolder completion when inside a git repo:
     // surfaces nested files like `src/main.rs` (e.g. `vim .r` or `vim main`) cleanly beneath
     // direct `cwd` matches without scanning ignored build artifacts (`target/`, `node_modules/`).
-    if !file_prefix.is_empty()
-        && !dir_part.starts_with('/')
-        && let Some(subpaths) = crate::prompt::git_tracked_subpaths(&search_dir, dirs_only, 8192)
-    {
+    let tracked = if !file_prefix.is_empty() && !dir_part.starts_with('/') {
+        crate::prompt::git_tracked_subpaths(&search_dir, dirs_only, 8192)
+    } else {
+        None
+    };
+    if let Some(subpaths) = tracked {
         let mut sub_hits: Vec<(i32, CompletionItem)> = Vec::new();
         for rel in subpaths {
             let trimmed = rel.trim_end_matches('/');
@@ -4797,12 +4904,9 @@ fn collect_path_completions(
             if !show_hidden && trimmed.split('/').any(|seg| seg.starts_with('.')) {
                 continue;
             }
-            let (leaf_byte_off, leaf) = match trimmed.rfind('/') {
-                Some(i) => (i + 1, &trimmed[i + 1..]),
-                None => (0, trimmed),
-            };
+            let (parent_hint, leaf) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
             let matched = if let Some((sc, mut leaf_idxs)) = fuzzy_match_score(leaf, file_prefix) {
-                let char_off = rel[..leaf_byte_off].chars().count();
+                let char_off = trimmed.chars().count().saturating_sub(leaf.chars().count());
                 for ix in &mut leaf_idxs {
                     *ix += char_off;
                 }
@@ -4813,18 +4917,13 @@ fn collect_path_completions(
             let Some((raw_score, idxs)) = matched else {
                 continue;
             };
-            let depth = trimmed.bytes().filter(|&b| b == b'/').count() as i32;
+            let depth = i32::try_from(trimmed.bytes().filter(|&b| b == b'/').count()).unwrap_or(i32::MAX);
             // Rank strictly below direct `cwd` matches; shallower subfolders outrank deeper ones.
-            let adj_score = raw_score - 95 - depth * 15;
+            let adj_score = (raw_score - 95).saturating_sub(depth.saturating_mul(15));
             let kind_str = if is_dir { Some("dir") } else { Some("file") };
             let icon = Some(icon_name_for_file(leaf, kind_str));
             let raw_insert = format!("{dir_part}{rel}");
             let insert = shell_quote_if_needed(&raw_insert);
-            let parent_hint = if leaf_byte_off > 0 {
-                &trimmed[..leaf_byte_off - 1]
-            } else {
-                ""
-            };
             let detail = if is_dir {
                 "git dir".to_owned()
             } else if parent_hint.is_empty() {
@@ -4862,7 +4961,7 @@ fn collect_path_completions(
                 .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
             let size_bytes = if item.kind == CompletionKind::Dir {
                 None
             } else {
@@ -4881,12 +4980,12 @@ fn collect_path_completions(
 
 fn word_left_boundary(s: &str, cursor: usize) -> usize {
     let i = clamp_char_boundary(s, cursor);
-    i - word_span(s[..i].chars().rev())
+    i - word_span(s.get(..i).unwrap_or_default().chars().rev())
 }
 
 fn word_right_boundary(s: &str, cursor: usize) -> usize {
     let i = clamp_char_boundary(s, cursor);
-    i + word_span(s[i..].chars())
+    i + word_span(s.get(i..).unwrap_or_default().chars())
 }
 
 /// Count bytes in either direction. Consume only one slash so repeated
@@ -4926,11 +5025,12 @@ pub(crate) fn prev_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 pub(crate) fn next_char_boundary(s: &str, idx: usize) -> usize {
+    round_up_char_boundary(s, idx.saturating_add(1))
+}
+
+pub(crate) fn round_up_char_boundary(s: &str, idx: usize) -> usize {
     let len = s.len();
-    if idx >= len {
-        return len;
-    }
-    let mut i = idx + 1;
+    let mut i = idx.min(len);
     while i < len && !s.is_char_boundary(i) {
         i += 1;
     }
@@ -4949,39 +5049,27 @@ fn resolve_piped_value_for_dot(
     state: &EngineState<'_>,
 ) -> Option<Value<'static>> {
     let stmt_start = before_pipe.rfind([';', '\n']).map_or(0, |p| p + 1);
-    let stages: Vec<&str> = before_pipe[stmt_start..]
+    let mut stages = before_pipe.get(stmt_start..)?
         .split('|')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let first = *stages.first()?;
-
-    let mut cur = resolve_stage0_value(first, state)?;
-    for &stage in &stages[1..] {
+        .filter(|s| !s.is_empty());
+    let mut cur = resolve_stage0_value(stages.next()?, state)?;
+    for stage in stages {
         if let Some(rest) = stage.strip_prefix('.') {
             cur = walk_dot_steps(&cur, rest)?;
         } else {
             let mut parts = stage.split_whitespace();
             let head = parts.next().unwrap_or("");
             match head {
-                "first" => {
+                "first" | "last" => {
+                    let index = |len: usize| if head == "first" { Some(0) } else { len.checked_sub(1) };
                     cur = match &cur {
-                        Value::Table(t) => t.row_record(0).map(Value::Record)?,
-                        Value::List(l) => l.get(0).map(Share::share)?,
-                        _ => return None,
-                    };
-                }
-                "last" => {
-                    cur = match &cur {
-                        Value::Table(t) => {
-                            let idx = t.nrows().checked_sub(1)?;
-                            t.row_record(idx).map(Value::Record)?
-                        }
-                        Value::List(l) => {
-                            let idx = l.len().checked_sub(1)?;
-                            l.get(idx).map(Share::share)?
-                        }
-                        _ => return None,
+                        Value::Table(t) => t.row_record(index(t.nrows())?).map(Value::Record)?,
+                        Value::List(l) => l.get(index(l.len())?).map(Share::share)?,
+                        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+                        | Value::CellPath(_) | Value::Error(_) | Value::Record(_) | Value::Output(_) => return None,
                     };
                 }
                 "get" => {
@@ -5003,14 +5091,13 @@ fn resolve_piped_value_for_dot(
 
 fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'static>> {
     if stage == "." {
-        return state.get_var("_").map(|s| clone_value_global(&s.value));
+        return state.get_var("_").and_then(|s| clone_value_global(&s.value));
     }
     if let Some(rest) = stage.strip_prefix('.')
-        && !stage.starts_with("./")
-        && !stage.starts_with("..")
+        .filter(|rest| !rest.starts_with('/') && !rest.starts_with('.'))
     {
         let root = state.get_var("_")?;
-        let owned = clone_value_global(&root.value);
+        let owned = clone_value_global(&root.value)?;
         return walk_dot_steps(&owned, rest);
     }
     if let Some(var_rest) = stage.strip_prefix('$') {
@@ -5023,7 +5110,7 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
         } else {
             state.get_var(var_name)?.value.share()
         };
-        let owned = clone_value_global(&base);
+        let owned = clone_value_global(&base)?;
         return match dot_steps {
             Some(steps) => walk_dot_steps(&owned, steps),
             None => Some(owned),
@@ -5066,9 +5153,19 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
     None
 }
 
-fn clone_value_global(val: &Value<'_>) -> Value<'static> {
+fn clone_value_global(val: &Value<'_>) -> Option<Value<'static>> {
+    let mut remaining = MAX_PREVIEW_COPY_BYTES;
+    copy_preview_value(val, 64, &mut remaining)
+}
+
+// Charge every occurrence, including shared subtrees. An incomplete copy
+// must not produce a completion for a different value.
+fn copy_preview_value(val: &Value<'_>, depth: usize, remaining: &mut usize) -> Option<Value<'static>> {
+    const SLOT: usize = 128;
+    let child = depth.checked_sub(1)?;
+    *remaining = remaining.checked_sub(SLOT)?;
     let alloc = Alloc::global();
-    match val {
+    Some(match val {
         Value::Nothing => Value::Nothing,
         Value::Bool(b) => Value::Bool(*b),
         Value::Int(n) => Value::Int(*n),
@@ -5076,41 +5173,56 @@ fn clone_value_global(val: &Value<'_>) -> Value<'static> {
         Value::Size(b) => Value::Size(*b),
         Value::Duration(d) => Value::Duration(*d),
         Value::Date(d) => Value::Date(*d),
-        Value::String(s) => Value::string(s.as_ref(), alloc),
-        Value::Binary(b) => Value::binary(b.as_ref(), alloc),
+        Value::String(s) => {
+            *remaining = remaining.checked_sub(s.len())?;
+            Value::string(s.as_ref(), alloc)
+        }
+        Value::Binary(b) => {
+            *remaining = remaining.checked_sub(b.len())?;
+            Value::binary(b.as_ref(), alloc)
+        }
         Value::Record(r) => {
+            if r.len() > MAX_PREVIEW_FIELDS {
+                return None;
+            }
             let mut out = blaze_sh::Record::new(alloc);
             for (k, v) in r.iter() {
-                out.insert(blaze_own::Rc::from_str_in(k, alloc), clone_value_global(v));
+                *remaining = remaining.checked_sub(k.len())?;
+                out.insert(blaze_own::Rc::from_str_in(k, alloc), copy_preview_value(v, child, remaining)?);
             }
             Value::Record(out)
         }
         Value::List(items) => {
             let mut out = blaze_sh::PVec::new(alloc);
             for it in items.iter().take(256) {
-                out.push(clone_value_global(it));
+                out.push(copy_preview_value(it, child, remaining)?);
             }
             Value::List(out)
         }
         Value::Table(t) => {
+            if t.ncols() > MAX_PREVIEW_FIELDS {
+                return None;
+            }
             let mut cols = blaze_sh::PVec::new(alloc);
-            for ci in 0..t.ncols() {
-                cols.push(blaze_own::Rc::from_str_in(t.columns.get(ci).unwrap().as_ref(), alloc));
+            for name in t.columns.iter() {
+                *remaining = remaining.checked_sub(SLOT)?.checked_sub(name.len())?;
+                cols.push(blaze_own::Rc::from_str_in(name.as_ref(), alloc));
             }
             let mut out = blaze_sh::Table::new(cols, alloc);
             let limit = t.nrows().min(128);
             for ri in 0..limit {
-                let mut row_vals = Vec::with_capacity(t.ncols());
+                let mut row_vals = Vec::with_capacity(t.ncols().min(MAX_PREVIEW_FIELDS));
                 for ci in 0..t.ncols() {
-                    let cell = t.cell(ri, ci).map(clone_value_global).unwrap_or(Value::Nothing);
+                    let cell = copy_preview_value(t.cell(ri, ci)?, child, remaining)?;
                     row_vals.push(cell);
                 }
                 out.push_row_values(&row_vals);
             }
             Value::Table(out)
         }
-        _ => Value::Nothing,
-    }
+        Value::Path { .. } | Value::Range(_) | Value::Output(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => Value::Nothing,
+    })
 }
 
 fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>> {
@@ -5135,9 +5247,9 @@ fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>>
                 if let Ok(idx) = clean.parse::<usize>() {
                     items.get(idx).map(Share::share)
                 } else {
-                    items.iter().find_map(|it| match it {
-                        Value::Record(r) => r.get(clean).map(Share::share),
-                        _ => None,
+                    items.iter().find_map(|it| {
+                        let Value::Record(r) = it else { return None };
+                        r.get(clean).map(Share::share)
                     })
                 }
             }
@@ -5149,7 +5261,10 @@ fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>>
                 "events" | "chunks" | "streams" => Some(Value::Table(o.events_table(Alloc::global()))),
                 _ => None,
             },
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) => None,
         };
         cur = next?;
     }
@@ -5161,7 +5276,7 @@ fn split_data_file_dot_prefix(tok: &str) -> Option<(&str, &str)> {
     for &ext in EXTS {
         if let Some(pos) = tok.find(ext) {
             let file_end = pos + ext.len() - 1;
-            return Some((&tok[..file_end], &tok[file_end + 1..]));
+            return Some((tok.get(..file_end)?, tok.get(file_end + 1..)?));
         }
     }
     None
@@ -5175,17 +5290,7 @@ fn is_bare_data_file(tok: &str) -> bool {
 }
 
 fn resolve_preview_path(cwd: &str, raw: &str, home: Option<&str>) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(h) = home
-    {
-        return PathBuf::from(h).join(rest);
-    }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(cwd).join(p)
-    }
+    crate::host::resolve_path(raw, cwd, home.unwrap_or_default())
 }
 
 fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
@@ -5211,11 +5316,11 @@ fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
     }
 
     CACHE.with(|cell| {
-        let mut entries = cell.borrow_mut();
+        let Ok(mut entries) = cell.try_borrow_mut() else { return None };
         if let Some((_, cached)) = entries.iter().find(|(k, _)| *k == key) {
             return cached.as_ref().map(Share::share);
         }
-        let bytes = fs::read(abs).ok()?;
+        let bytes = read_limited(abs, MAX_PREVIEW_BYTES).ok()?;
         let parsed = blaze_sh::builtins::parse_open_preview(&key.0, &bytes, Alloc::global());
         if entries.len() >= 16 {
             entries.remove(0);
@@ -5265,7 +5370,7 @@ fn collect_piped_command_schema_dot_completions(
     for (idx, &(name, ty, doc)) in cols.iter().enumerate() {
         if let Some((score, idxs)) = fuzzy_match_score(name, leaf_prefix) {
             scored.push((
-                score + 80 + (cols.len() - idx) as i32,
+                score + 80 + i32::try_from(cols.len() - idx).unwrap_or(0),
                 CompletionItem {
                     label: name.to_owned(),
                     insert: format!(".{name}"),
@@ -5294,15 +5399,12 @@ fn collect_value_path_completions(
     label_leading_dot: bool,
     scored: &mut Vec<(i32, CompletionItem)>,
 ) {
-    let parts: Vec<&str> = rest_after_first_dot.split('.').collect();
-    let (done_segs, leaf_prefix) = match parts.split_last() {
-        Some((last, init)) => (init, *last),
-        None => (&[][..], ""),
-    };
+    let mut done_segs = rest_after_first_dot.split('.');
+    let leaf_prefix = done_segs.next_back().unwrap_or("");
 
     let mut cur = root.share();
     let mut built_prefix = String::from(base_prefix);
-    for &seg in done_segs {
+    for seg in done_segs {
         if seg.is_empty() {
             return;
         }
@@ -5323,9 +5425,9 @@ fn collect_value_path_completions(
                     items.get(idx).map(Share::share)
                 } else {
                     // Record-list projection: inspect first matching record for nested completion
-                    items.iter().find_map(|it| match it {
-                        Value::Record(r) => r.get(clean_seg).map(Share::share),
-                        _ => None,
+                    items.iter().find_map(|it| {
+                        let Value::Record(r) = it else { return None };
+                        r.get(clean_seg).map(Share::share)
                     })
                 }
             }
@@ -5337,7 +5439,10 @@ fn collect_value_path_completions(
                 "events" | "chunks" | "streams" => Some(Value::Table(o.events_table(Alloc::global()))),
                 _ => None,
             },
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) => None,
         };
         let Some(nval) = next else {
             return;
@@ -5381,15 +5486,17 @@ fn collect_value_path_completions(
                 format!("exit {} · {} B stdout", o.exit_code, o.stdout_len()),
                 is_container,
             ),
-            other => {
-                let s = other.to_display_string(Alloc::global());
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+                let s = v.to_display_string(Alloc::global());
                 let mut preview = s.as_str().to_owned();
                 if preview.chars().count() > 52 {
                     let cut = preview.char_indices().nth(51).map(|(i, _)| i).unwrap_or(preview.len());
                     preview.truncate(cut);
                     preview.push('…');
                 }
-                (other.type_name().to_owned(), preview, false)
+                (v.type_name().to_owned(), preview, false)
             }
         }
     };
@@ -5402,10 +5509,15 @@ fn collect_value_path_completions(
                       is_container: bool,
                       preview: Option<CompletionPreview>| {
         if let Some((score, mut idxs)) = fuzzy_match_score(key, leaf_prefix) {
-            let mut insert = String::with_capacity(built_prefix.len() + key.len() + 2);
+            let capacity = built_prefix.len().saturating_add(key.len()).saturating_add(2);
+            let mut insert = String::with_capacity(capacity.min(MAX_INITIAL_TEXT_BYTES));
             insert.push_str(&built_prefix);
             insert.push('.');
-            insert.push_str(key);
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                insert.push_str(key);
+            } else {
+                insert.push_str(&shell_literal(key));
+            }
             if is_container {
                 insert.push('.');
             }
@@ -5445,7 +5557,10 @@ fn collect_value_path_completions(
                 .col_index(leaf_prefix)
                 .and_then(|ci| t.cols.get(ci))
                 .map(|c| Value::List(c.share())),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) | Value::List(_) | Value::Output(_) => None,
         };
         if let Some(Value::List(items)) = exact_col_val {
             let has_nested_or_null = items
@@ -5453,7 +5568,8 @@ fn collect_value_path_completions(
                 .take(64)
                 .any(|v| matches!(v, Value::List(_) | Value::Nothing));
             if has_nested_or_null {
-                let mut flat_insert = String::with_capacity(built_prefix.len() + leaf_prefix.len() + 3);
+                let capacity = built_prefix.len().saturating_add(leaf_prefix.len()).saturating_add(3);
+                let mut flat_insert = String::with_capacity(capacity.min(MAX_INITIAL_TEXT_BYTES));
                 flat_insert.push_str(&built_prefix);
                 flat_insert.push('.');
                 flat_insert.push_str(leaf_prefix);
@@ -5461,6 +5577,7 @@ fn collect_value_path_completions(
 
                 let alloc = Alloc::global();
                 let mut flat_list = blaze_sh::PVec::new(alloc);
+                let mut remaining = MAX_PREVIEW_COPY_BYTES;
                 for it in items.iter() {
                     if flat_list.len() >= 256 {
                         break;
@@ -5473,11 +5590,22 @@ fn collect_value_path_completions(
                                     break;
                                 }
                                 if !matches!(sub, Value::Nothing) {
-                                    flat_list.push(clone_value_global(sub));
+                                    let Some(value) = copy_preview_value(sub, 64, &mut remaining) else {
+                                        return;
+                                    };
+                                    flat_list.push(value);
                                 }
                             }
                         }
-                        other => flat_list.push(clone_value_global(other)),
+                        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+                        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_)
+                        | Value::Error(_) | Value::Record(_) | Value::Table(_) | Value::Output(_) => {
+                            let Some(value) = copy_preview_value(it, 64, &mut remaining) else {
+                                return;
+                            };
+                            flat_list.push(value);
+                        }
                     }
                 }
                 let flat_preview = build_value_preview(
@@ -5507,17 +5635,17 @@ fn collect_value_path_completions(
     match &cur {
         Value::Record(r) => {
             let total = r.len();
-            for (idx, (k, v)) in r.iter().enumerate() {
+            for (idx, (k, v)) in r.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                 let (detail, doc, is_cont) = preview_val(v);
-                let rank = (total.saturating_sub(idx)).min(24) as i32;
+                let rank = i32::try_from(total.saturating_sub(idx)).unwrap_or(24).min(24);
                 let pv = Some(build_value_preview(v, None));
                 push_field(scored, rank, k, detail, doc, is_cont, pv);
             }
         }
         Value::Table(t) => {
             let ncols = t.ncols();
-            for ci in 0..ncols {
-                let cname = t.columns.get(ci).unwrap().as_ref();
+            for (ci, name) in t.columns.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
+                let cname = name.as_ref();
                 let col_list = t.cols.get(ci).map(|c| Value::List(c.share()));
                 let first_non_null = (0..t.nrows().min(64)).find_map(|ri| {
                     t.cell(ri, ci).filter(|v| !matches!(v, Value::Nothing))
@@ -5537,8 +5665,11 @@ fn collect_value_path_completions(
                 } else {
                     format!("e.g. {sample}")
                 };
-                let rank = (ncols.saturating_sub(ci)).min(24) as i32 + 4;
+                let rank = i32::try_from(ncols.saturating_sub(ci)).unwrap_or(24).min(24) + 4;
                 push_field(scored, rank, cname, col_type, doc, false, col_preview);
+            }
+            if ncols > MAX_PREVIEW_FIELDS {
+                return;
             }
             for ri in 0..t.nrows().min(4) {
                 let idx_s = ri.to_string();
@@ -5556,9 +5687,9 @@ fn collect_value_path_completions(
             // If list of records, suggest record keys first!
             if let Some(Value::Record(first_rec)) = items.iter().find(|it| matches!(it, Value::Record(_))) {
                 let total = first_rec.len();
-                for (idx, (k, v)) in first_rec.iter().enumerate() {
+                for (idx, (k, v)) in first_rec.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                     let (detail, doc, _) = preview_val(v);
-                    let rank = (total.saturating_sub(idx)).min(24) as i32 + 6;
+                    let rank = i32::try_from(total.saturating_sub(idx)).unwrap_or(24).min(24) + 6;
                     let pv = Some(build_value_preview(v, None));
                     push_field(scored, rank, k, detail, doc, false, pv);
                 }
@@ -5589,14 +5720,28 @@ fn collect_value_path_completions(
             .enumerate()
             {
                 let pv = Some(build_value_preview(&val, None));
-                push_field(scored, (10 - idx as i32).max(0), name, detail.to_owned(), doc, false, pv);
+                let rank = i32::try_from(10usize.saturating_sub(idx)).unwrap_or(0);
+                push_field(scored, rank, name, detail.to_owned(), doc, false, pv);
             }
         }
-        _ => {}
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => {}
     }
 }
 
 fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
+    // A single counter bounds recursion and branching across the entire label.
+    let mut remaining = 64;
+    format_preview_part(v, max_chars, &mut remaining)
+}
+
+fn format_preview_part(v: &Value<'_>, max_chars: usize, remaining: &mut usize) -> String {
+    let Some(left) = remaining.checked_sub(1) else {
+        return "…".to_owned();
+    };
+    *remaining = left;
     match v {
         Value::Nothing => "—".to_owned(),
         Value::List(items) => {
@@ -5605,7 +5750,7 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&format_preview_scalar(it, 20));
+                out.push_str(&format_preview_part(it, 20, remaining));
                 if out.chars().count() >= max_chars.saturating_sub(4) {
                     if i + 1 < items.len() {
                         out.push_str(", …");
@@ -5627,7 +5772,7 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
                 }
                 out.push_str(k);
                 out.push_str(": ");
-                out.push_str(&format_preview_scalar(val, 16));
+                out.push_str(&format_preview_part(val, 16, remaining));
             }
             if r.len() > 3 {
                 out.push_str(&format!(", +{}", r.len() - 3));
@@ -5636,8 +5781,10 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
             truncate_preview_str(&out, max_chars)
         }
         Value::Table(t) => format!("table[{} × {}]", t.nrows(), t.ncols()),
-        other => {
-            let s = other.to_display_string(Alloc::global());
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) | Value::Output(_) => {
+            let s = v.to_display_string(Alloc::global());
             let single_line = s.as_str().replace('\n', " ↵ ");
             truncate_preview_str(&single_line, max_chars)
         }
@@ -5650,7 +5797,7 @@ fn truncate_preview_str(s: &str, max_chars: usize) -> String {
     }
     let keep = max_chars.saturating_sub(1);
     let cut = s.char_indices().nth(keep).map(|(i, _)| i).unwrap_or(s.len());
-    let mut out = s[..cut].to_owned();
+    let mut out = s.get(..cut).unwrap_or_default().to_owned();
     out.push('…');
     out
 }
@@ -5661,8 +5808,9 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
     match val {
         Value::Table(t) => {
             let show_cols = t.ncols().min(3);
-            let table_headers: Vec<String> = (0..show_cols)
-                .map(|ci| t.columns.get(ci).unwrap().as_ref().to_owned())
+            let table_headers: Vec<String> = t.columns.iter()
+                .take(show_cols)
+                .map(|name| name.as_ref().to_owned())
                 .collect();
             let show_rows = t.nrows().min(MAX_PREVIEW_ROWS - 1);
             let mut rows = Vec::with_capacity(show_rows);
@@ -5757,7 +5905,7 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 match elem_ty {
                     None => elem_ty = Some(ty),
                     Some(prev) if prev != ty => mixed_ty = true,
-                    _ => {}
+                    Some(_) => {}
                 }
                 if uniq.len() <= 200 {
                     uniq.insert(format_preview_scalar(it, 32));
@@ -5866,9 +6014,11 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 footer: footer_hint.unwrap_or("").to_owned(),
             }
         }
-        other => {
-            let is_null = matches!(other, Value::Nothing);
-            let txt = format_preview_scalar(other, 140);
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+            let is_null = matches!(val, Value::Nothing);
+            let txt = format_preview_scalar(val, 140);
             let mut rows = Vec::new();
             let mut rem = txt.as_str();
             for _ in 0..4 {
@@ -5878,13 +6028,13 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 let cut = rem.char_indices().nth(38).map(|(i, _)| i).unwrap_or(rem.len());
                 rows.push(PreviewRow {
                     key: String::new(),
-                    cells: vec![rem[..cut].to_owned()],
+                    cells: vec![rem.get(..cut).unwrap_or_default().to_owned()],
                     is_null,
                 });
-                rem = &rem[cut..];
+                rem = rem.get(cut..).unwrap_or_default();
             }
             CompletionPreview {
-                type_tag: other.type_name().to_owned(),
+                type_tag: val.type_name().to_owned(),
                 meta: String::new(),
                 table_headers: Vec::new(),
                 rows,
@@ -5896,7 +6046,221 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CompletionKind, Editor, LiveHint, collect_path_completions, completed_words,
+        is_known_command_prefix, parse_history_jsonl_line, parse_nuon_abbreviations,
+        remote_insert, shell_quote_if_needed, token_start_offset,
+    };
+    use blaze_own::Alloc;
+    use blaze_sh::lex::HighlightSpan;
+    use blaze_sh::{EngineState, Value};
+    use std::fs;
+
+    #[test]
+    fn history_rejects_invalid_fields_and_keeps_unsigned_durations() {
+        for bad in [
+            r#"{"cmd":"x","dur":-1}"#,
+            r#"{"cmd":"x","ts":9223372036854775808}"#,
+            r#"{"cmd":"x","exit":"1"}"#,
+            r#"{"cmd":"x","cwd":false}"#,
+        ] {
+            assert!(parse_history_jsonl_line(bad).is_none());
+        }
+        let Some(entry) = parse_history_jsonl_line(
+            r#"{"cmd":"x","dur":18446744073709551615,"branch":null,"future":true}"#,
+        ) else { panic!("valid history entry rejected") };
+        assert_eq!(entry.duration_ms, u64::MAX);
+    }
+
+    #[test]
+    fn inserted_text_lexes_as_one_literal() {
+        for raw in [
+            "", " (echo hi) ", "\\(\"雪\")", "a#b", "x>y", "$env.X", "a\n\t\r\0b",
+            "001", "1..3", "..7", "..-1", "1kb", "true", "false", "null", "nothing",
+        ] {
+            let src = shell_quote_if_needed(raw);
+            let Ok(tokens) = blaze_sh::lex::tokenize(&src, blaze_own::testing::heap().alloc()) else {
+                panic!("failed to tokenize quoted text {src:?}");
+            };
+            assert_eq!(tokens.as_slice().len(), 2);
+            assert!(matches!(
+                tokens.as_slice().first().map(|token| &token.kind),
+                Some(blaze_sh::lex::TokKind::Str(s)) if s.as_ref() == raw
+            ));
+        }
+    }
+
+    #[test]
+    fn editor_respects_quoted_text_and_comment_boundaries() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("echo \"foo | l".to_owned());
+        assert!(!ed.try_expand_abbreviation());
+        ed.insert_dropped_token("a | b");
+        assert_eq!(ed.text, "echo \"foo | l");
+        ed.set_text_initial("# \"ignored\nopen ".to_owned());
+        ed.insert_dropped_token(" x ");
+        assert_eq!(ed.text, "# \"ignored\nopen \" x \" ");
+    }
+
+    #[test]
+    fn abbreviation_parser_rejects_partial_values() {
+        let src = "\"a\": \"echo\" trailing\n\"b\": \"a\\q\"\n\"c\": \"ls\", # note";
+        assert_eq!(parse_nuon_abbreviations(src), vec![("c".to_owned(), "ls".to_owned())]);
+        for src in ["\"a\": \"ls\\nexit\"", "\"a\\t\": \"ls\"", "'a': 'ls\u{2028}exit'"] {
+            assert!(parse_nuon_abbreviations(src).is_empty());
+        }
+    }
+
+    #[test]
+    fn completion_token_matches_shell_whitespace() {
+        for before in ["echo\u{a0}雪", "echo\u{3000}雪"] {
+            assert_eq!(token_start_offset(before), 0);
+            assert_eq!(completed_words(before), vec![before]);
+        }
+        for before in ["echo 雪", "echo\t雪", "echo\n雪", "echo\r雪"] {
+            assert_eq!(&before[token_start_offset(before)..], "雪");
+        }
+    }
+
+    #[test]
+    fn blaze_double_dash_as_an_option_value_keeps_flags_and_hints() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        for (line, enabled) in [("blaze run --bin -- ", true), ("blaze run '--' ", false)] {
+            ed.set_text_initial(format!("{line}github:rip"));
+            assert_eq!(ed.live_inline_hint().is_some(), enabled);
+            ed.set_text_initial(format!("{line}--sta"));
+            let items = ed.compute_completions(&state, &[], line.len(), "--sta");
+            assert_eq!(items.iter().any(|item| item.insert == "--stack-protector"), enabled);
+        }
+    }
+
+    #[test]
+    fn newline_starts_a_command_and_stale_popup_cannot_replace_it() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        ed.set_text_initial("echo 雪\n  ech".to_owned());
+        ed.path_bins = Some(Vec::new());
+        let start = token_start_offset(&ed.text);
+        let items = ed.compute_completions(&state, &[], start, "ech");
+        let Some(index) = items.iter().position(|item| item.insert == "echo") else {
+            panic!("missing echo completion");
+        };
+        ed.set_completions(start, items);
+        ed.cursor = "echo ".len() + 1;
+        assert!(!ed.apply_completion(index));
+        assert_eq!(ed.text, "echo 雪\n  ech");
+        assert!(ed.completions.is_empty());
+    }
+
+    #[test]
+    fn stale_completion_rejects_cursor_motion_and_same_length_edits() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        ed.set_text_initial("git st".to_owned());
+        ed.refresh_assist(&state, &[], true);
+        assert_eq!(ed.completions[0].insert, "status");
+        ed.cursor -= 1;
+        assert!(!ed.apply_selected_completion());
+        assert_eq!(ed.text, "git st");
+        assert!(ed.completions.is_empty());
+
+        ed.cursor = ed.text.len();
+        ed.refresh_assist(&state, &[], true);
+        assert_eq!(ed.completions[0].insert, "status");
+        ed.text.replace_range(4..6, "co");
+        assert!(!ed.apply_selected_completion());
+        assert_eq!(ed.text, "git co");
+        assert!(ed.completions.is_empty());
+    }
+
+    #[test]
+    fn blaze_completion_keeps_the_remote_trigger_and_unicode_prefix() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("echo 雪 | blaze run github:org/to".to_owned());
+        let Some(ctx) = blaze_cli_spec::remote::detect_remote_context(&ed.text, Alloc::global()) else {
+            panic!("missing remote context");
+        };
+        let start = token_start_offset(&ed.text);
+        let Some(insert) = remote_insert(&ed.text, start, &ctx, "org/tool".to_owned()) else {
+            panic!("invalid remote insertion range");
+        };
+        let item = CompletionKind::RemoteRepo.matched(
+            insert, String::new(), String::new(), Vec::new(),
+        );
+        ed.set_completions(start, vec![item]);
+        assert!(ed.apply_selected_completion());
+        assert_eq!(ed.text, "echo 雪 | blaze run github:org/tool");
+    }
+
+    #[test]
+    fn blaze_targets_follow_options_aliases_nested_commands_and_passthrough() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        ed.auto_popup = true;
+        for (line, expected) in [
+            ("blaze -p '雪 | 空' engine-ch", "engine-check"),
+            ("blaze -p '' profile ", "gc"),
+            ("blaze profile gc --keep", "--keep-ancestors"),
+            ("blaze build --stack-protector ", "none"),
+            ("blaze build --stack-protector=n", "--stack-protector=none"),
+        ] {
+            ed.set_text_initial(line.to_owned());
+            ed.refresh_assist(&state, &[], false);
+            assert!(ed.completions.iter().any(|item| item.insert == expected), "{line}");
+            if line.contains("--stack-protector") {
+                assert_eq!(ed.completions.len(), 1, "{line}");
+            }
+        }
+        assert!(ed.apply_selected_completion());
+        assert_eq!(ed.text, "blaze build --stack-protector=none ");
+        for line in ["blaze build --stack-protector=st", "blaze build --stack-protector=a"] {
+            ed.set_text_initial(line.to_owned());
+            ed.refresh_assist(&state, &[], false);
+            assert!(ed.completions.is_empty(), "{line}");
+        }
+        ed.set_text_initial("blaze run -- --sta".to_owned());
+        ed.refresh_assist(&state, &[], false);
+        assert!(ed.completions.is_empty());
+    }
+
+    #[test]
+    fn blaze_implicit_flags_follow_the_active_command() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        for command in ["blaze", "blaze profile gc"] {
+            for flag in ["--help", "-h", "--version", "-V"] {
+                ed.set_text_initial(format!("{command} {flag}"));
+                let items = ed.compute_completions(&state, &[], command.len() + 1, flag);
+                let expected = command == "blaze" || matches!(flag, "--help" | "-h");
+                assert_eq!(items.iter().any(|item| item.insert == flag), expected, "{command} {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_hint_clamps_utf8_and_uses_the_active_command() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("blaze -p '雪 | 空' profile gc 字".to_owned());
+        ed.cursor -= 1;
+        let Some(LiveHint::Signature { signature, anchor_byte, flags, .. }) = ed.live_inline_hint() else {
+            panic!("missing inline signature");
+        };
+        assert_eq!(anchor_byte, "blaze -p '雪 | 空' profile gc ".len());
+        assert!(signature.starts_with("blaze profile gc "));
+        assert!(flags.iter().any(|(flag, _)| flag == "--dry-run"));
+    }
+
+    #[test]
+    fn stale_hint_cannot_split_a_new_character() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("git 雪".to_owned());
+        ed.apply_live_hint(5, "status");
+        assert_eq!(ed.text, "git 雪");
+        assert_eq!(ed.cursor, "git 雪".len());
+        ed.apply_live_hint(4, "status");
+        assert_eq!(ed.text, "git status ");
+    }
 
     #[test]
     fn kill_to_line_start_single_line_and_undo() {
@@ -5962,6 +6326,20 @@ mod tests {
     }
 
     #[test]
+    fn tab_out_only_crosses_a_closing_delimiter_without_selection() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("(x)y".to_owned());
+        ed.cursor = 2;
+        ed.selection_anchor = Some(1);
+        assert!(!ed.tab_out());
+        assert_eq!(ed.cursor, 2);
+        ed.selection_anchor = None;
+        assert!(ed.tab_out());
+        assert!(!ed.tab_out());
+        assert_eq!(ed.cursor, 3);
+    }
+
+    #[test]
     fn kill_to_line_start_deletes_active_selection() {
         let mut ed = Editor::new();
         ed.set_text_initial("hello cruel world".to_owned());
@@ -5977,24 +6355,27 @@ mod tests {
     }
 
     #[test]
-    fn tab_completion_auto_completes_common_dir_prefix_and_populates_fs_meta() {
+    fn tab_completion_auto_completes_common_dir_prefix_and_populates_fs_meta() -> std::io::Result<()> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
         let root = std::env::temp_dir().join(format!("blaze-tab-lcp-{}-{nanos}", std::process::id()));
         let vol = root.join("Volumes");
         let proj = vol.join("Projects");
         let blaze_a = proj.join("blaze");
         let blaze_b = proj.join("blaze-shell-1124");
         let sample_file = proj.join("notes.txt");
-        fs::create_dir_all(&blaze_a).unwrap();
-        fs::create_dir_all(&blaze_b).unwrap();
-        fs::write(&sample_file, "hello world").unwrap();
+        fs::create_dir_all(&blaze_a)?;
+        fs::create_dir_all(&blaze_b)?;
+        fs::write(&sample_file, "hello world")?;
 
         let state = EngineState::new(&root.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         let mut ed = Editor::new();
         // Seed zoxide with multiple descendants under `<root>/Volumes/Projects/...` + an unrelated path.
-        let now = nanos as i64;
+        let now = i64::try_from(nanos).map_err(std::io::Error::other)?;
         ed.zoxide.record_visit(&ed.local_host, &proj.to_string_lossy(), now);
         ed.zoxide.record_visit(&ed.local_host, &blaze_a.to_string_lossy(), now);
         ed.zoxide.record_visit(&ed.local_host, &blaze_b.to_string_lossy(), now);
@@ -6022,8 +6403,12 @@ mod tests {
         // 4. File completions carry mtime_ns and exact size_bytes for heatmap + size bars.
         let mut file_hits = Vec::new();
         collect_path_completions(&proj.to_string_lossy(), "not", false, &mut file_hits);
-        let note = file_hits.iter().find(|(_, it)| it.label == "notes.txt").expect("notes.txt found");
-        let meta = note.1.fs_meta.as_ref().expect("fs_meta populated");
+        let Some(note) = file_hits.iter().find(|(_, it)| it.label == "notes.txt") else {
+            panic!("missing notes.txt completion");
+        };
+        let Some(meta) = note.1.fs_meta.as_ref() else {
+            panic!("missing file metadata");
+        };
         assert_eq!(meta.size_bytes, Some(11));
         assert!(meta.mtime_ns.is_some());
 
@@ -6031,9 +6416,9 @@ mod tests {
         // `ruff/`, `tokio/`) must beat distant zoxide `/Volumes/Projects/andrewgazelka/rgb` and
         // expand immediately on first Tab!
         let big = root.join("big-repos");
-        fs::create_dir_all(big.join("ripgrep")).unwrap();
-        fs::create_dir_all(big.join("ruff")).unwrap();
-        fs::create_dir_all(big.join("tokio")).unwrap();
+        fs::create_dir_all(big.join("ripgrep"))?;
+        fs::create_dir_all(big.join("ruff"))?;
+        fs::create_dir_all(big.join("tokio"))?;
         let big_state = EngineState::new(&big.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         ed.zoxide.record_visit(&ed.local_host, "/Volumes/Projects/andrewgazelka/rgb", now);
         ed.set_text_initial("cd rg".to_owned());
@@ -6041,7 +6426,7 @@ mod tests {
         assert_eq!(ed.text, "cd ripgrep/");
         assert!(ed.completions.is_empty());
 
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root)
     }
 
     #[test]
@@ -6085,8 +6470,9 @@ mod tests {
         ed.set_text_initial("git add".to_owned());
         ed.refresh_assist(&state, &[], false);
         assert!(ed.completions.is_empty());
-        match ed.live_inline_hint().expect("git add signature") {
-            LiveHint::Signature { signature, about, flags, .. } => {
+        match ed.live_inline_hint() {
+            None => panic!("missing git add signature"),
+            Some(LiveHint::Signature { signature, about, flags, .. }) => {
                 assert!(signature.starts_with("git add"));
                 assert!(about.contains("Stage"));
                 assert!(flags.iter().any(|(f, _)| f == "-A"));
@@ -6110,8 +6496,9 @@ mod tests {
         ed.set_text_initial("bgit wt add ".to_owned());
         ed.refresh_assist(&state, &[], false);
         assert!(ed.completions.is_empty());
-        match ed.live_inline_hint().expect("bgit wt add signature") {
-            LiveHint::Signature { signature, about, flags, .. } => {
+        match ed.live_inline_hint() {
+            None => panic!("missing bgit wt add signature"),
+            Some(LiveHint::Signature { signature, about, flags, .. }) => {
                 assert!(signature.contains("add"));
                 assert!(about.contains("worktree"));
                 assert!(flags.iter().any(|(f, _)| f == "--vfs"));
@@ -6129,7 +6516,7 @@ mod tests {
     }
 
     #[test]
-    fn dot_subject_and_var_path_completions_drill_into_previous_output() {
+    fn dot_subject_and_var_path_completions_drill_into_previous_output() -> std::io::Result<()> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut state = EngineState::new("/tmp", &[], alloc);
         let mut pkg = blaze_sh::Record::new(alloc);
@@ -6156,7 +6543,9 @@ mod tests {
         // 2. Refreshing after `.package.` immediately shows `name`, `version`, `edition` with live previews!
         ed.refresh_assist(&state, &[], false);
         assert_eq!(ed.completions.len(), 3);
-        let ver = ed.completions.iter().find(|c| c.label == "version").expect("version field");
+        let Some(ver) = ed.completions.iter().find(|c| c.label == "version") else {
+            panic!("missing version field");
+        };
         assert_eq!(ver.insert, ".package.version");
         assert_eq!(ver.doc, "0.1.0");
 
@@ -6170,13 +6559,12 @@ mod tests {
         // 4. Piped `open Cargo.lock | .pack` parses the file on-the-fly (cached by mtime)
         // and auto-completes `.package.` -> `name`, `version`, `source`!
         let tmp_dir = std::env::temp_dir().join(format!("blaze-pipe-dot-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)?;
         let lock_path = tmp_dir.join("Cargo.lock");
         fs::write(
             &lock_path,
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-        )
-        .unwrap();
+        )?;
         let tmp_state = EngineState::new(&tmp_dir.to_string_lossy(), &[], alloc);
         ed.set_text_initial("open Cargo.lock | .pack".to_owned());
         ed.refresh_assist(&tmp_state, &[], false);
@@ -6214,24 +6602,22 @@ mod tests {
         assert_eq!(ed.completions[0].label, "package");
         assert_eq!(ed.completions[0].insert, ".package.");
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::remove_dir_all(&tmp_dir)
     }
 
     #[test]
-    fn default_auto_open_ranks_data_files_exact_case_and_never_flashes_red() {
+    fn default_auto_open_ranks_data_files_exact_case_and_never_flashes_red() -> std::io::Result<()> {
         let alloc = blaze_own::testing::heap().alloc();
         let tmp_dir = std::env::temp_dir().join(format!("blaze-ac-overhaul-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)?;
         fs::write(
             tmp_dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\n",
-        )
-        .unwrap();
+        )?;
         fs::write(
             tmp_dir.join("Cargo.toml"),
             "[package]\nname = \"hello\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        )?;
         let tmp_cwd = tmp_dir.to_string_lossy().into_owned();
         let state = EngineState::new(&tmp_cwd, &[], alloc);
         let mut ed = Editor::new();
@@ -6260,11 +6646,14 @@ mod tests {
         // 2. Lexer highlights bare `Cargo.lock.package` as String + Punct + Var (never Command/red!).
         let spans = blaze_sh::lex::highlight("Cargo.lock.package", alloc);
         assert!(
-            spans.iter().all(|s| s.kind != blaze_sh::lex::HighlightKind::Command),
+            spans.as_slice().iter().all(|s| s.kind != blaze_sh::lex::HighlightKind::Command),
             "bare data file must never highlight as Command, got {:?}",
             spans.as_slice()
         );
-        assert_eq!(spans[0].kind, blaze_sh::lex::HighlightKind::String);
+        assert!(matches!(
+            spans.as_slice().first(),
+            Some(HighlightSpan { kind: blaze_sh::lex::HighlightKind::String, .. })
+        ));
 
         // 3. `Cargo.lock.package | sort ` and `sort -` auto-open live table columns!
         ed.set_text_initial("Cargo.lock.package | sort ".to_owned());
@@ -6285,8 +6674,7 @@ mod tests {
         fs::write(
             tmp_dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\ndependencies = [\"cfg-if\"]\n",
-        )
-        .unwrap();
+        )?;
         ed.set_text_initial("Cargo.lock".to_owned());
         ed.refresh_assist(&state, &[], false);
         assert!(
@@ -6294,8 +6682,12 @@ mod tests {
             "bare `Cargo.lock` must immediately offer `.package` drill-down, got {:?}",
             ed.completions.iter().map(|c| (&c.label, &c.insert)).collect::<Vec<_>>()
         );
-        let pkg_idx = ed.completions.iter().position(|c| c.label == ".package").unwrap();
-        let pkg_pv = ed.completions[pkg_idx].preview.as_ref().expect(".package must carry live table preview");
+        let Some(pkg_idx) = ed.completions.iter().position(|c| c.label == ".package") else {
+            panic!("missing .package completion");
+        };
+        let Some(pkg_pv) = ed.completions[pkg_idx].preview.as_ref() else {
+            panic!(".package must carry live table preview");
+        };
         assert!(pkg_pv.type_tag.starts_with("table["), "got {}", pkg_pv.type_tag);
         assert!(!pkg_pv.table_headers.is_empty());
         assert!(!pkg_pv.rows.is_empty());
@@ -6309,8 +6701,12 @@ mod tests {
         // Next refresh immediately shows `name`, `version`, `dependencies` with live previews!
         ed.refresh_assist(&state, &[], false);
         assert!(ed.completions.iter().any(|c| c.label == "dependencies"));
-        let dep_idx = ed.completions.iter().position(|c| c.label == "dependencies").unwrap();
-        let dep_pv = ed.completions[dep_idx].preview.as_ref().expect("dependencies must carry list preview");
+        let Some(dep_idx) = ed.completions.iter().position(|c| c.label == "dependencies") else {
+            panic!("missing dependencies completion");
+        };
+        let Some(dep_pv) = ed.completions[dep_idx].preview.as_ref() else {
+            panic!("dependencies must carry list preview");
+        };
         assert!(dep_pv.type_tag.starts_with("list<"), "got {}", dep_pv.type_tag);
         assert!(ed.completions[dep_idx].doc.contains("cfg-if"), "expected non-null sample, got {}", ed.completions[dep_idx].doc);
 
@@ -6320,7 +6716,9 @@ mod tests {
         ed.refresh_assist(&state, &[], false);
         assert_eq!(ed.completions[0].label, "[]");
         assert_eq!(ed.completions[0].insert, "Cargo.lock.package.dependencies[]");
-        let flat_pv = ed.completions[0].preview.as_ref().expect("[] must carry flattened list preview");
+        let Some(flat_pv) = ed.completions[0].preview.as_ref() else {
+            panic!("[] must carry flattened list preview");
+        };
         assert_eq!(flat_pv.rows[0].cells[0], "cfg-if");
         assert!(ed.apply_selected_completion());
         assert_eq!(ed.text, "Cargo.lock.package.dependencies[]");
@@ -6328,7 +6726,9 @@ mod tests {
         // Auto-dot strips cleanly if user hits Space, `[`, or Enter directly on `Cargo.lock.package.`!
         ed.set_text_initial("Cargo.lock".to_owned());
         ed.refresh_assist(&state, &[], false);
-        let pkg_idx = ed.completions.iter().position(|c| c.label == ".package").unwrap();
+        let Some(pkg_idx) = ed.completions.iter().position(|c| c.label == ".package") else {
+            panic!("missing .package completion");
+        };
         assert!(ed.apply_completion(pkg_idx));
         assert_eq!(ed.text, "Cargo.lock.package.");
         ed.insert_typed(" ");
@@ -6336,10 +6736,12 @@ mod tests {
 
         ed.set_text_initial("Cargo.lock".to_owned());
         ed.refresh_assist(&state, &[], false);
-        let pkg_idx = ed.completions.iter().position(|c| c.label == ".package").unwrap();
+        let Some(pkg_idx) = ed.completions.iter().position(|c| c.label == ".package") else {
+            panic!("missing .package completion");
+        };
         assert!(ed.apply_completion(pkg_idx));
         assert_eq!(ed.take_submitted(), "Cargo.lock.package");
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::remove_dir_all(&tmp_dir)
     }
 }

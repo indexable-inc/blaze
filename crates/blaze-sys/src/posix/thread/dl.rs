@@ -15,6 +15,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::CStr;
 use core::ffi::{c_char, c_int, c_void};
+use core::mem::{align_of, size_of};
 #[cfg(target_os = "macos")]
 use core::ptr::NonNull;
 
@@ -55,6 +56,8 @@ const _: () = {
 ///
 /// replaces libc::RTLD_DEFAULT
 #[cfg(target_os = "macos")]
+// Stage-0 emits integer casts in pointer constants, but only lowers
+// without_provenance_mut at runtime. This lookup sentinel is never dereferenced.
 pub const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
 /// `RTLD_DEFAULT` (dlfcn.h, glibc): the handle that searches every image in load order. Null (0)
@@ -143,6 +146,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "linux")]
+// SAFETY: glibc dlfcn.h and link.h use the pointer and integer layouts checked above.
+// Callers keep images, strings and callbacks live and bound callback reads by the supplied size.
 unsafe extern "C" {
     /// `dlsym` (dlfcn.h, glibc): the address of `symbol` in `handle` (or [`RTLD_DEFAULT`]); null
     /// where there is none. Declaration only (never called from blaze-sys itself, so
@@ -206,35 +211,45 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 mod macos_dl {
-    use super::*;
+    use super::{CStr, Dl_info, NonNull, c_char, c_int, c_void};
 
-    flag_set! {
-        /// `dlopen`'s mode (dlfcn.h, macOS): when symbols are bound and who else sees them.
-        RtldFlags: c_int {
-            /// `RTLD_LAZY`: functions bound at their first call.
-            ///
-            /// replaces libc::RTLD_LAZY
-            LAZY = 0x1;
-            /// `RTLD_NOW`: everything bound before `dlopen` returns; a missing symbol fails it.
-            ///
-            /// replaces libc::RTLD_NOW
-            NOW = 0x2;
-            /// `RTLD_LOCAL`: the image's symbols are not used to bind later images.
-            ///
-            /// replaces libc::RTLD_LOCAL
-            LOCAL = 0x4;
-            /// `RTLD_GLOBAL`: they are.
-            ///
-            /// replaces libc::RTLD_GLOBAL
-            GLOBAL = 0x8;
-            /// `RTLD_NOLOAD`: nothing loaded; the handle of an image already loaded, or null
-            /// (a test for whether it is).
-            ///
-            /// replaces libc::RTLD_NOLOAD
-            NOLOAD = 0x10;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum RtldFlagsDomain {}
+
+    impl crate::flags::Domain for RtldFlagsDomain {
+        const NAME: &'static str = "RtldFlags";
     }
 
+    /// `dlopen`'s mode (dlfcn.h, macOS): when symbols are bound and who else sees them.
+    pub type RtldFlags = crate::flags::Flags<c_int, RtldFlagsDomain>;
+
+    impl RtldFlags {
+        /// `RTLD_LAZY`: functions bound at their first call.
+        ///
+        /// replaces libc::RTLD_LAZY
+        pub const LAZY: Self = Self::from_bits(0x1);
+        /// `RTLD_NOW`: everything bound before `dlopen` returns; a missing symbol fails it.
+        ///
+        /// replaces libc::RTLD_NOW
+        pub const NOW: Self = Self::from_bits(0x2);
+        /// `RTLD_LOCAL`: the image's symbols are not used to bind later images.
+        ///
+        /// replaces libc::RTLD_LOCAL
+        pub const LOCAL: Self = Self::from_bits(0x4);
+        /// `RTLD_GLOBAL`: they are.
+        ///
+        /// replaces libc::RTLD_GLOBAL
+        pub const GLOBAL: Self = Self::from_bits(0x8);
+        /// `RTLD_NOLOAD`: nothing loaded; the handle of an image already loaded, or null
+        /// (a test for whether it is).
+        ///
+        /// replaces libc::RTLD_NOLOAD
+        pub const NOLOAD: Self = Self::from_bits(0x10);
+    }
+
+    // SAFETY: Darwin dlfcn.h uses pointer handles and the checked Dl_info layout. Callers
+    // must trust initializers and finalizers and keep handles live through all symbol uses.
     unsafe extern "C" {
         /// `dlopen` (dlfcn.h): the image at `path` loaded (or the one already loaded counted
         /// again) with `mode` ([`RtldFlags::bits`]); null on failure, with [`dlerror`] saying why.
@@ -268,30 +283,30 @@ mod macos_dl {
         pub fn dladdr(address: *const c_void, info: *mut Dl_info) -> c_int;
     }
 
-    /// `dlsym` (dlfcn.h): the address of `symbol` in `handle` (or [`RTLD_DEFAULT`]); null where
+    /// `dlsym` (dlfcn.h): the address of `symbol` in `handle` (or [`super::RTLD_DEFAULT`]); null where
     /// there is none. macos.rs's declaration, which its table of calls found at first use binds
     /// with.
     ///
     /// # Safety
     ///
-    /// `handle` is [`RTLD_DEFAULT`], `RTLD_NEXT` or a live handle from [`dlopen`], and `symbol` a
+    /// `handle` is [`super::RTLD_DEFAULT`], `RTLD_NEXT` or a live handle from [`dlopen`], and `symbol` a
     /// live NUL-terminated string.
     ///
     /// replaces libc::dlsym
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
-        // SAFETY: the caller's contract.
+        // SAFETY: the caller supplies a live handle or dyld sentinel and a readable NUL-terminated name.
         unsafe { crate::macos::ffi::dlsym(handle, symbol) }
     }
 
-    /// The address of `name` in the image `handle` ([`RTLD_DEFAULT`]: any), `None` where it is
+    /// The address of `name` in the image `handle` ([`super::RTLD_DEFAULT`]: any), `None` where it is
     /// not there: `dlsym`. Used for symbols a newer system has (`getattrlistbulk`,
     /// `__unw_add_find_dynamic_unwind_sections`) and a native library's descriptor.
     ///
     /// # Safety
     ///
-    /// `handle` is [`RTLD_DEFAULT`] or a live handle from [`dlopen`].
+    /// `handle` is [`super::RTLD_DEFAULT`] or a live handle from [`dlopen`].
     ///
     /// replaces libc::dlsym (the typed form)
     #[blaze::noalloc]
@@ -304,6 +319,8 @@ mod macos_dl {
     /// What image and exported symbol `address` is in: `dladdr`, `None` where it is in no image.
     /// Used by the symbolizers and a native library's own path.
     ///
+    /// Returned pointers are borrowed. Keep the image loaded while using them.
+    ///
     /// replaces libc::dladdr (the typed form)
     #[blaze::noalloc]
     #[blaze::nopanic]
@@ -311,7 +328,7 @@ mod macos_dl {
         let mut info = Dl_info::ZERO;
         // SAFETY: `dladdr` reads only the loader's tables (never `address` itself) and writes one
         // `Dl_info` into the live local given; the strings it points to are the loader's.
-        let found = unsafe { dladdr(address, &raw mut info) };
+        let found = unsafe { dladdr(address, core::ptr::addr_of_mut!(info)) };
         if found == 0 { None } else { Some(info) }
     }
 
@@ -319,7 +336,8 @@ mod macos_dl {
     // dyld's image list.
     // -----------------------------------------------------------------------------------------
 
-    #[allow(clashing_extern_declarations, reason = "blaze-sys's own typed signatures; macos_sample.rs declares `_dyld_get_image_vmaddr_slide` with the same types")]
+    // SAFETY: dyld.h takes u32 indices and returns borrowed pointers or an intptr_t slide.
+    // The argument-free count is safe, but no query pins an image against unloading.
     unsafe extern "C" {
         /// `_dyld_image_count` (mach-o/dyld.h): how many images are loaded now; image 0 is the
         /// executable. Another thread may load or unload one between calls.
@@ -358,4 +376,8 @@ mod macos_dl {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_dl::*;
+pub use macos_dl::{
+    RtldFlags, RtldFlagsDomain, _dyld_get_image_header, _dyld_get_image_name,
+    _dyld_get_image_vmaddr_slide, _dyld_image_count, address_info, dladdr, dlclose, dlerror,
+    dlopen, dlsym, symbol,
+};

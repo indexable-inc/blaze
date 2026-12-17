@@ -4,6 +4,8 @@
 //! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
 //! Their growing operations take `using alloc: Alloc<'_>`. A [`Provide`] implementation
 //! supplies the capability and [`DropWith`] releases storage through the same allocator.
+//! For statically checked allocator identity, pass the capability from [`BrandedAlloc::scope`]
+//! to [`cap::BrandedVecIdx`] and [`cap::BrandedBox`] for growth and teardown.
 //!
 //! The lower-level [`Vec`], [`String`] and [`Box`] store an explicit allocator and
 //! require it at construction. Keep these out of new `#![blaze::sans_io]` ADTs.
@@ -22,14 +24,15 @@
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
-//! | [`UnmanagedBitCol`], [`FrameBitCol`], [`UnmanagedSmallTagCol`], [`FrameSmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | zero-stored-allocator bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
+//! | [`cap::BitCol`], [`cap::SmallTagCol`] | packed booleans and small integer tags |
+//! | [`ArchetypeHandle`] | packed variant tag and row index |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
-//! | [`Arena`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | borrowed arena storage and its output adapters |
+//! | [`Arena`] | borrowed arena storage |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -94,14 +97,13 @@
 // The fast paths of `spec`: one block copy or one byte search where a generic method would go
 // element by element.
 #![feature(min_specialization, trusted_len, trivial_clone)]
-#![allow(internal_features, reason = "`min_specialization`, within the subset std itself uses (`spec`)")]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 // Rule 83's defaulted tunables in an options struct.
 #![feature(default_field_values)]
 #![register_tool(blaze)]
-// Below bstd: core and this crate only. The `std` bridges below each have a named allow.
-#![deny(blaze::std_use)]
+// The ambient lint reads crate attributes. Outside tests, no_std keeps std scoped to mod host.
+#![expect(blaze::std_use, reason = "the std feature bridges std::alloc::Global, OsStr, and Path in mod host")]
 #![blaze::trust(
     unsafe,
     reason = "the owning types themselves: a buffer's allocation and its initialized prefix (`RawBuf`, `soa::RawSoa`), a box's block, a counted block's header and value; each block names the invariant it relies on"
@@ -111,11 +113,14 @@
 #[cfg(test)]
 extern crate std;
 
-// Shipped code sees `std` only in the bridge of the `std` feature, and only inside the
-// modules that are it, each with its own `extern crate std` under its named allow (as
-// blaze-data's `std_types`): `alloc_ref::global` (`Heap`, `Alloc::global()`) and
-// `text::std_paths` (`AsRef<OsStr>`/`AsRef<Path>` for `String`), and the heap-backed
-// bump arena. The root names `std` for tests alone.
+#[cfg(any(test, feature = "std"))]
+mod host {
+    extern crate std;
+
+    pub(super) use self::std::alloc::Global;
+    #[cfg(feature = "std")]
+    pub(super) use self::std::{ffi::OsStr, path::Path};
+}
 
 // `macro_use`: the crate's own code names `vec_in!` and `soa!` by textual scope; a path
 // (`crate::vec_in!`) to an exported macro is refused in a crate whose root carries a tool
@@ -125,12 +130,10 @@ mod macros;
 
 pub mod alloc_ref;
 pub mod arc;
-#[macro_use]
 pub mod archetypal;
-#[macro_use]
 pub mod indexed_soa;
 pub mod arena_ptr;
-pub mod bit_col;
+mod bit_col;
 pub mod boxed;
 pub mod brand;
 pub mod btree;
@@ -145,12 +148,6 @@ mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
-pub mod frame_box;
-pub mod frame_bytes;
-pub mod frame_deque;
-pub mod frame_flat;
-pub mod frame_sorted;
-pub mod indexed_string;
 pub mod indexed_vec;
 pub mod ghost;
 pub mod heap4;
@@ -182,7 +179,6 @@ pub mod spin;
 pub mod sorted_slice;
 pub mod spec;
 #[cfg(any(test, feature = "std"))]
-#[allow(blaze::std_use, reason = "the std feature's heap-backed bump arena")]
 mod heap_arena;
 #[cfg(feature = "std")]
 pub use heap_arena::{HeapArena, HeapArenaOpts};
@@ -190,9 +186,7 @@ pub use heap_arena::{HeapArena, HeapArenaOpts};
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod text;
-pub mod texts;
 pub mod thin_arc;
-pub mod unmanaged_lists;
 pub mod raw_soa;
 pub mod vec;
 pub mod xxhash;
@@ -202,9 +196,8 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    AArc, ABTreeMap, ABTreeSet, ABox, ADeque, ARc, AThinArc, AThinArcSlice, AThinStr,
-    Alloc, BBox, Bump, BumpAlloc, Erased, ExtendTop, Extension, Headed, Header, Provide,
-    SharedAlloc, with_alloc,
+    ABTreeMap, ABTreeSet, ABox, ARc, Alloc, Bump, BumpAlloc, Erased,
+    ExtendTop, Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
 pub use alloc_ref::Heap;
@@ -214,31 +207,19 @@ pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
-pub use bit_col::{
-    FrameBitCol, FrameSmallTagCol, OnesIter, UnmanagedBitCol, UnmanagedSmallTagCol,
-};
-pub use buckets::{
-    BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets,
-    UnmanagedBucketWriter, UnmanagedBuckets,
-};
+pub use buckets::{BucketBuilder, BucketCounts, BucketsIter};
 pub use boxed::{Box, CallOnce};
 pub use brand::{
     Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
     take_option, with_brand,
 };
-pub use frame_box::FrameBox;
-pub use frame_deque::FrameDeque;
-pub use frame_flat::{FrameLists, FrameTexts};
-pub use frame_sorted::{FrameSortedEntry, FrameSortedMap, FrameSortedSet, OccupiedFrameSortedEntry, VacantFrameSortedEntry};
-pub use frame_bytes::FrameBytes;
-pub use indexed_string::{FrameSink, FrameStringIdx, UnmanagedSink, UnmanagedStringIdx};
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
     SeqOp, SliceWriter, common_prefix_len,
 };
 pub use cache_padded::{CACHE_LINE_BYTES, CachePadded};
-pub use indexed_vec::{FrameVecIdx, LenIdx, UnmanagedVecIdx};
+pub use indexed_vec::LenIdx;
 pub use lz77::{
     FseSeqEncTables, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, count_seq_symbols_fast,
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,
@@ -267,13 +248,11 @@ pub use pod::{
 pub use pow2_table::{FixedTable, Pow2Array, SlackSlice, low_u32, top_bits};
 pub use raw::RawBuf;
 pub use rc::Rc;
-pub use soa::Soa;
+pub use soa::{Soa, SoaSlab};
 pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, SpinMutexOpts, Stuck, Yield};
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
-pub use unmanaged_lists::{UnmanagedLists, UnmanagedOpenRow};
-pub use raw_soa::FrameSoa;
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};
 

@@ -7,8 +7,7 @@
 //! huge pages a read costs one DRAM access and no page walk; on 4 KiB pages it is 262144
 //! pages, and nearly every read walks. The target is the bound within 10%: at most 0.1 walks
 //! per read on huge pages. The last line is the verdict, and the exit status is 1 when a huge
-//! mode is off the bound, 2 when this machine has no counter for page walks (a VM without a
-//! virtual PMU, or `perf_event_paranoid` above 2), so the bound is unmeasured.
+//! mode is off the bound, 2 when no huge mode yielded a walk count or a counter failed.
 //!
 //! Run on the first build: `blaze bench -p blaze-mem --bench huge` (Linux; 1 GiB free, and for
 //! the reserved mode `sysctl vm.nr_hugepages=600`).
@@ -21,13 +20,15 @@ const BYTES: usize = 1 << 30;
 const LINE: usize = 64;
 const LINES: usize = BYTES / LINE;
 /// Reads timed per mode: 8 Mi, about a second on base pages.
-const HOPS: usize = 1 << 23;
+const HOPS: u32 = 1 << 23;
 /// Walks per read a huge mode may have: the bound (0) within 10% of a read.
+#[cfg(target_os = "linux")]
 const TARGET_WALKS: f64 = 0.1;
 
 /// One cycle through every line (Sattolo's shuffle): line `i` holds the line read after it.
 fn cycle() -> Vec<u32> {
-    let mut next: Vec<u32> = (0..LINES as u32).collect();
+    let Ok(lines) = u32::try_from(LINES) else { panic!("cycle must fit u32 indices") };
+    let mut next: Vec<u32> = (0..lines).collect();
     let mut rng = blaze_rng::SplitMix64::new(0x6875_6765);
     for i in (1..LINES).rev() {
         next.swap(i, rng.index(i));
@@ -44,6 +45,7 @@ mod walks {
         OwnedFd, PerfAttrFlags, PerfEventAttr, PerfOpenFlags, perf_event_open,
     };
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const PERF_TYPE_RAW: u32 = 4;
     const IOC_ENABLE: u32 = 0x2400;
     const IOC_DISABLE: u32 = 0x2401;
@@ -58,8 +60,7 @@ mod walks {
     #[cfg(target_arch = "x86_64")]
     fn event() -> Option<(u32, u64, &'static str)> {
         const PERF_TYPE_HW_CACHE: u32 = 3;
-        // SAFETY: `cpuid` leaf 0 exists on every x86-64 core and only reads registers.
-        let id = unsafe { std::arch::x86_64::__cpuid(0) };
+        let id = std::arch::x86_64::__cpuid(0);
         if [id.ebx, id.edx, id.ecx] == [0x6874_7541, 0x6974_6E65, 0x444D_4163] {
             // "AuthenticAMD": Zen's PMCx045 with every "L2 TLB miss" unit (bits 4 to 7).
             return Some((PERF_TYPE_RAW, 0xF045, "ls_l1_d_tlb_miss.all_l2_miss"));
@@ -101,71 +102,88 @@ mod walks {
         }
 
         /// The walks while `f` runs.
-        pub fn count(&self, f: impl FnOnce()) -> u64 {
+        pub fn count(&self, f: impl FnOnce()) -> Result<u64, String> {
             let fd = self.fd.fd();
-            // SAFETY: `fd` is this counter's; the ioctls read no argument memory.
+            // SAFETY: self owns this live perf descriptor throughout both calls. RESET and
+            // ENABLE take a scalar zero (this event only), never a user memory address.
             unsafe {
-                let _ = blaze_sys::posix::io::ioctl(
+                blaze_sys::posix::io::ioctl(
                     fd,
                     core::ffi::c_ulong::from(IOC_RESET),
                     core::ptr::null_mut(),
-                );
-                let _ = blaze_sys::posix::io::ioctl(
+                )
+                .map_err(|error| format!("reset page walk counter: {error}"))?;
+                blaze_sys::posix::io::ioctl(
                     fd,
                     core::ffi::c_ulong::from(IOC_ENABLE),
                     core::ptr::null_mut(),
-                );
+                )
+                .map_err(|error| format!("enable page walk counter: {error}"))?;
             }
             f();
-            let mut count = 0u64;
-            // SAFETY: as above; the ioctl takes no argument memory.
+            // SAFETY: self still owns the live perf descriptor. DISABLE takes the same
+            // scalar zero as ENABLE and accesses no user memory.
             unsafe {
-                let _ = blaze_sys::posix::io::ioctl(
+                blaze_sys::posix::io::ioctl(
                     fd,
                     core::ffi::c_ulong::from(IOC_DISABLE),
                     core::ptr::null_mut(),
-                );
+                )
+                .map_err(|error| format!("disable page walk counter: {error}"))?;
             }
-            // SAFETY: `count` is a live eight-byte integer and the kernel writes exactly those bytes.
-            let buf = unsafe { core::slice::from_raw_parts_mut((&raw mut count).cast::<u8>(), 8) };
-            let _ = blaze_sys::posix::io::read(fd, buf);
-            count
+            let mut buf = [0u8; 8];
+            let bytes = blaze_sys::posix::io::read(fd, &mut buf)
+                .map_err(|error| format!("read page walk counter: {error}"))?;
+            if bytes != buf.len() {
+                return Err(format!("page walk counter returned {bytes} bytes, expected 8"));
+            }
+            Ok(u64::from_ne_bytes(buf))
         }
     }
 }
 
-/// The region of `pages` with the cycle written in, or why it cannot be made.
-fn made(pages: Pages, next: &[u32]) -> Result<Region, String> {
+/// Keep the region private so only initialized cycles can be chased.
+fn made(pages: Pages, next: &[u32]) -> Result<impl Fn(u32), String> {
+    if next.len() != LINES {
+        return Err(format!("cycle has {} lines, expected {LINES}", next.len()));
+    }
     let region =
         Region::reserve_pages(BYTES, pages, Tag::Other).map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
     if pages == Pages::Base {
         // So a machine with transparent huge pages `always` still measures base pages.
-        // SAFETY: the region's whole reservation, holding nothing yet; advice only.
+        // SAFETY: this fresh, page-aligned reservation is live and exclusively owned.
+        // NoHugePage changes only the page policy and discards no data.
         unsafe {
             blaze_sys::posix::io::madvise(
                 region.base(),
                 region.reserved(),
                 blaze_sys::posix::io::Advice::NoHugePage,
             )
-        };
+        }
+        .map_err(|error| format!("disable transparent huge pages: {error}"))?;
     }
     region.ensure(BYTES).map_err(|error| error.to_string())?;
     for (line, &to) in next.iter().enumerate() {
-        // SAFETY: `[0, BYTES)` is committed, and line `line` starts inside it, 4-aligned.
+        if usize::try_from(to).map_err(|err| format!("cycle line {line}: {err}"))? >= LINES {
+            return Err(format!("cycle line {line} points outside the region to {to}"));
+        }
+        // SAFETY: the fresh region is exclusively owned and committed through BYTES.
+        // line < LINES, so the offset is at most BYTES - 64 and the page-aligned
+        // base plus that multiple of 64 fits an aligned u32.
         unsafe { region.at(line * LINE).cast::<u32>().as_ptr().write(to) };
     }
-    Ok(region)
-}
-
-/// `hops` reads along the cycle from line 0.
-fn chase(region: &Region, hops: usize) -> u32 {
-    let mut at = 0u32;
-    for _ in 0..hops {
-        // SAFETY: every line index in the cycle is below `LINES`, inside the committed bytes.
-        at = unsafe { region.at(at as usize * LINE).cast::<u32>().as_ptr().read_volatile() };
-    }
-    black_box(at)
+    Ok(move |hops: u32| {
+        let mut at = 0u32;
+        for _ in 0..hops {
+            let Ok(index) = usize::try_from(at) else { panic!("invalid cycle index {at}") };
+            // SAFETY: zero and every stored successor are below LINES. Each step
+            // reads one aligned u32 initialized above, and the closure owns the
+            // committed region for its lifetime with no further writes.
+            at = unsafe { region.at(index * LINE).cast::<u32>().as_ptr().read_volatile() };
+        }
+        black_box(at);
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -177,45 +195,60 @@ fn main() {
         Err(why) => println!("no page walk counter ({why}): timing only"),
     }
     let mut off = Vec::new();
+    let mut measured_huge = false;
+    let mut counter_failed = false;
     for pages in [Pages::Base, Pages::Transparent, Pages::Reserved] {
-        let region = match made(pages, &next) {
-            Ok(region) => region,
+        let chase = match made(pages, &next) {
+            Ok(chase) => chase,
             Err(why) => {
                 println!("{pages:?}: not measured: {why}");
                 continue;
             }
         };
-        chase(&region, HOPS / 8);
+        chase(HOPS / 8);
         let start = Instant::now();
         let walked = match &walks {
-            Ok(walks) => Some(walks.count(|| _ = chase(&region, HOPS))),
+            Ok(walks) => match walks.count(|| chase(HOPS)) {
+                Ok(count) => Some(count),
+                Err(why) => {
+                    println!("{pages:?}: not measured: {why}");
+                    counter_failed = true;
+                    continue;
+                }
+            },
             Err(_) => {
-                chase(&region, HOPS);
+                chase(HOPS);
                 None
             }
         };
-        let ns = start.elapsed().as_nanos() as f64 / HOPS as f64;
+        let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(HOPS);
         match walked {
             Some(walked) => {
-                let per = walked as f64 / HOPS as f64;
+                let [a, b, c, d, e, f, g, h] = walked.to_le_bytes();
+                let low = u32::from_le_bytes([a, b, c, d]);
+                let high = u32::from_le_bytes([e, f, g, h]);
+                let walks = f64::from(high) * (f64::from(u32::MAX) + 1.0) + f64::from(low);
+                let per = walks / f64::from(HOPS);
                 println!("{pages:?}: {ns:.1} ns and {per:.3} page walks per read");
-                if pages.is_huge() && per > TARGET_WALKS {
-                    off.push(format!("{pages:?} at {per:.3} walks per read"));
+                if pages.is_huge() {
+                    measured_huge = true;
+                    if per > TARGET_WALKS {
+                        off.push(format!("{pages:?} at {per:.3} walks per read"));
+                    }
                 }
             }
             None => println!("{pages:?}: {ns:.1} ns per read"),
         }
     }
-    if walks.is_err() {
-        println!("verdict: unmeasured: no page walk counter on this machine");
-        std::process::exit(2);
-    }
-    if off.is_empty() {
-        println!("verdict: within the bound ({TARGET_WALKS} walks per read on huge pages)");
-    } else {
+    if !off.is_empty() {
         println!("verdict: off the bound ({TARGET_WALKS} walks per read): {}", off.join(", "));
         std::process::exit(1);
     }
+    if counter_failed || !measured_huge {
+        println!("verdict: unmeasured: incomplete page walk measurements");
+        std::process::exit(2);
+    }
+    println!("verdict: within the bound ({TARGET_WALKS} walks per read on huge pages)");
 }
 
 /// Elsewhere only base pages exist for anonymous memory (`blaze_mem::huge`): the reads are
@@ -223,11 +256,17 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {
     let next = cycle();
-    let region = made(Pages::Base, &next).unwrap_or_else(|why| panic!("{why}"));
-    chase(&region, HOPS / 8);
+    let chase = match made(Pages::Base, &next) {
+        Ok(chase) => chase,
+        Err(why) => {
+            println!("verdict: unmeasured: Base: {why}");
+            std::process::exit(2);
+        }
+    };
+    chase(HOPS / 8);
     let start = Instant::now();
-    chase(&region, HOPS);
-    let ns = start.elapsed().as_nanos() as f64 / HOPS as f64;
+    chase(HOPS);
+    let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(HOPS);
     println!("Base: {ns:.1} ns per read");
     println!(
         "verdict: unmeasured: {} has no huge pages for anonymous memory",

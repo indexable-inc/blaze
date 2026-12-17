@@ -27,7 +27,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{PointeeSized, Sized};
 
 #[lang = "deref"]
 pub trait Deref: PointeeSized {

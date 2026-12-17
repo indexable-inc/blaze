@@ -25,14 +25,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 #[cfg(unix)]
 use std::{
-    io::{self, Read as _, Write as _},
+    io,
     os::{
         fd::AsRawFd as _,
-        unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _},
     },
 };
 use std::{
     fs::write as write_file,
+    io::{Read as _, Write as _},
     path::Path,
     sync::Arc,
 };
@@ -56,7 +57,7 @@ use blaze_build_script::{
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_fact_shim::{REPLY_V1, pkg_config};
 #[cfg(unix)]
-use blaze_fact_shim::{format_rustc_subject, make_fifo_path, open_fifo_rw_nonblock, read_file_capped, reply_digest};
+use blaze_fact_shim::{format_rustc_subject, make_fifo_path, open_fifo_rw_nonblock, reply_digest};
 pub use blaze_fact_shim::{load_rpc_ready, rpc_ask_rustc_probe, shim_main};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -70,6 +71,8 @@ use blaze_sys::{
 
 #[cfg(unix)]
 const MAX_RPC_DOORBELL_BUF: usize = 64 * 1024;
+// Even a two-byte log entry grows into an owned read and possibly a refusal.
+const MAX_FACT_LOG_ENTRIES: usize = 65_536;
 #[cfg(unix)]
 const RPC_POLL_SLICE: Duration = Duration::from_millis(250);
 
@@ -101,7 +104,7 @@ pub fn pins_digest(pins: Option<&FactPins>, alloc: Alloc<'_>) -> ContentId {
 
 /// The exact image copied for a run, or the image the command would deploy today.
 pub fn image_digest(path: &Path) -> std::io::Result<ContentId> {
-    Ok(file_answer(&std::fs::read(path)?))
+    Ok(file_answer(&crate::include_reads::read_artifact(path)?))
 }
 
 /// Why the fact shim cannot be placed, prepared or read; each names the path.
@@ -115,7 +118,7 @@ pub enum NativeFactsError {
     Log { path: std::string::String, error: fact_shim::ShimError },
     /// A logged subject is not a fact's (the log was written by something else).
     NotAFact { path: std::string::String, subject: std::string::String },
-    /// A versioned entry does not contain an answered pkg-config subject and a full digest.
+    /// An answered probe or pkg-config entry has malformed receipt fields.
     Receipt { path: std::string::String, subject: std::string::String },
 }
 
@@ -128,7 +131,7 @@ impl core::fmt::Display for NativeFactsError {
             NativeFactsError::Files { path, why } => write!(f, "{path}: {why} (the native run's fact shim folder, D112)"),
             NativeFactsError::Log { path, error } => write!(f, "{path}: {error}"),
             NativeFactsError::NotAFact { path, subject } => write!(f, "{path}: logged question {subject:?} is not a pinned fact's subject (D112)"),
-            NativeFactsError::Receipt { path, subject } => write!(f, "{path}: malformed pkg-config reply receipt {subject:?}"),
+            NativeFactsError::Receipt { path, subject } => write!(f, "{path}: malformed fact reply receipt {subject:?}"),
         }
     }
 }
@@ -144,19 +147,29 @@ fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
 /// placed file's real path. Called once per command at its edge so concurrent or upgraded `blaze`
 /// commands never overwrite one another's shim image mid-run.
 pub fn place_shim(work: &str, from: &str) -> Result<std::string::String, NativeFactsError> {
-    let bytes = std::fs::read(Path::new(from)).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
+    let bytes = crate::include_reads::read_artifact(Path::new(from)).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
     let digest = file_answer(&bytes);
     let mut hex_place = [0u8; 2 * 32];
     let hex = blaze_hex::encode_array_str(&digest.0, &mut hex_place);
     let folder = format!("{work}/{SHIM_IN_WORK}/{hex}");
-    std::fs::create_dir_all(&folder).map_err(files(&folder))?;
+    let root = crate::include_reads::open_root(Path::new(work)).map_err(files(work))?;
+    let shims = crate::include_reads::ensure_child(&root, SHIM_IN_WORK).map_err(files(&folder))?;
+    let dir = crate::include_reads::ensure_child(&shims, hex).map_err(files(&folder))?;
     let path = format!("{folder}/{SHIM_NAME}");
-    if std::fs::read(Path::new(&path)).ok().as_deref() != Some(&bytes[..]) {
-        let side = format!("{path}.new.{:p}", bytes.as_ptr());
-        write_file(&side, &bytes).map_err(files(&side))?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o755)).map_err(files(&side))?;
-        std::fs::rename(&side, &path).map_err(files(&path))?;
+    let current = match crate::include_reads::open_relative(&dir, SHIM_NAME).map_err(files(&path))? {
+        Some(file) => {
+            let metadata = file.metadata().map_err(files(&path))?;
+            crate::include_reads::read_bytes(file, &metadata).map_err(files(&path))? == bytes
+        }
+        None => false,
+    };
+    if !current {
+        crate::include_reads::stage_file(&dir, std::convert::identity, |temp| {
+            temp.write_all(&bytes)?;
+            #[cfg(unix)]
+            temp.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            Ok((Some(SHIM_NAME.to_owned()), ()))
+        }).map_err(files(&path))?;
     }
     placed_shim(work, Some(hex))
 }
@@ -167,7 +180,18 @@ pub fn placed_shim(work: &str, digest_hex: Option<&str>) -> Result<std::string::
     let mid = if digest_hex.is_some() { "/" } else { "" };
     let hex = digest_hex.unwrap_or("");
     let path = format!("{work}/{SHIM_IN_WORK}{mid}{hex}/{SHIM_NAME}");
-    let real = std::fs::canonicalize(&path).map_err(|e| NativeFactsError::NoShim { path: path.clone(), why: e.to_string() })?;
+    if digest_hex.is_some() && (hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(NativeFactsError::NoShim { path, why: "invalid fact shim digest".to_owned() });
+    }
+    let failed = |e: std::io::Error| NativeFactsError::NoShim { path: path.clone(), why: e.to_string() };
+    let real = std::fs::canonicalize(&path).map_err(failed)?;
+    let root = std::fs::canonicalize(work).map_err(failed)?;
+    if real != root.join(SHIM_IN_WORK).join(hex).join(SHIM_NAME) {
+        return Err(NativeFactsError::NoShim { path, why: "redirected fact shim".to_owned() });
+    }
+    if digest_hex.is_some() && !blaze_hex::is_encoding(hex, &image_digest(&real).map_err(failed)?.0) {
+        return Err(NativeFactsError::NoShim { path, why: "fact shim does not match its digest".to_owned() });
+    }
     real.to_str().map(str::to_owned).ok_or(NativeFactsError::NoShim { path, why: "its real path is not UTF-8".to_owned() })
 }
 
@@ -184,7 +208,7 @@ pub struct ShimRun {
     pub log_dir: std::string::String,
     /// Each `bin/<program>` link: granted execute as well as the shim it resolves to, so the
     /// grant holds whether the sandbox checks the path started or the resolved one.
-    pub links: std::vec::Vec<std::string::String>,
+    pub links: [std::string::String; PROGRAMS.len()],
     _lease: Arc<std::fs::File>,
 }
 
@@ -206,6 +230,9 @@ pub fn prepare_with_probes(
     table: &Table<'_>,
     alloc: Alloc<'_>,
 ) -> Result<ShimRun, NativeFactsError> {
+    if key_hex.is_empty() || !key_hex.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err(NativeFactsError::Files { path: key_hex.to_owned(), why: "invalid fact run directory name".to_owned() });
+    }
     let parent = with alloc = alloc { join_parts(&[work, "/facts"]) };
     std::fs::create_dir_all(parent.0.as_str()).map_err(files(parent.0.as_str()))?;
     // The child sees this folder on PATH. Keep it stable for a given run key, and hold the
@@ -225,19 +252,35 @@ pub fn prepare_with_probes(
     let snapshot = format_scratch(alloc, format_args!("{folder}/{SHIM_NAME}"));
     // Copy before granting execute. Upgrading the deployed path, even in place, cannot
     // replace the image the run uses. The script may write only to log/ and OUT_DIR.
-    std::fs::copy(shim, snapshot.0.as_str()).map_err(files(shim))?;
+    let (image, meta) = crate::include_reads::open_artifact(Path::new(shim)).map_err(files(shim))?;
+    let mut image = image.take(meta.len().saturating_add(1));
+    let mut output = std::fs::File::create_new(snapshot.0.as_str()).map_err(files(snapshot.0.as_str()))?;
+    std::io::copy(&mut image, &mut output).map_err(files(snapshot.0.as_str()))?;
+    crate::include_reads::verify_unchanged(&image, &meta).map_err(files(shim))?;
+    output.set_permissions(meta.permissions()).map_err(files(snapshot.0.as_str()))?;
+    drop(output);
+    // The deployed path can be modified between command setup and this run.
+    let deployed = Path::new(shim);
+    if let Some(folder) = deployed.parent() {
+        if folder.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(SHIM_IN_WORK)) {
+            let digest = image_digest(Path::new(snapshot.0.as_str())).map_err(files(snapshot.0.as_str()))?;
+            if !folder.file_name().and_then(|name| name.to_str()).map_or(false, |hex| blaze_hex::is_encoding(hex, &digest.0)) {
+                return Err(NativeFactsError::NoShim { path: shim.to_owned(), why: "copied fact shim does not match its digest".to_owned() });
+            }
+        }
+    }
     let bin = format!("{folder}/{BIN_DIR}");
     let log_dir = format!("{folder}/{LOG_DIR}");
     std::fs::create_dir_all(&bin).map_err(files(&bin))?;
     std::fs::create_dir_all(&log_dir).map_err(files(&log_dir))?;
     let log = format_scratch(alloc, format_args!("{log_dir}/{LOG_FILE}"));
     std::fs::File::create_new(log.0.as_str()).map_err(files(log.0.as_str()))?;
-    for program in PROGRAMS {
-        let link = format!("{bin}/{program}");
+    let links = PROGRAMS.map(|program| format!("{bin}/{program}"));
+    for link in &links {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(snapshot.0.as_str(), &link).map_err(files(&link))?;
+        std::os::unix::fs::symlink(snapshot.0.as_str(), link).map_err(files(link))?;
         #[cfg(not(unix))]
-        std::fs::hard_link(snapshot.0.as_str(), &link).map_err(files(&link))?;
+        std::fs::hard_link(snapshot.0.as_str(), link).map_err(files(link))?;
     }
     let mut text = GuardedString::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
@@ -248,7 +291,6 @@ pub fn prepare_with_probes(
     fact_shim::encode_probes(host, table, &mut probes_bytes);
     let probes_path = with alloc = alloc { join_parts(&[folder.as_str(), "/", PROBES_FILE]) };
     write_file(probes_path.0.as_str(), probes_bytes.as_slice()).map_err(files(probes_path.0.as_str()))?;
-    let links = PROGRAMS.iter().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
     Ok(ShimRun { shim: snapshot.0.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
 }
 
@@ -298,30 +340,44 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
     h.part(folder.as_bytes()).id(checker_id);
     let digest = h.finish();
     let mut token = [0u8; RPC_TOKEN_LEN];
-    token.copy_from_slice(&digest.0[..RPC_TOKEN_LEN]);
+    for (dest, byte) in token.iter_mut().zip(digest.0) {
+        *dest = byte;
+    }
     token
 }
 
-#[cfg(unix)]
-fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<'_>, alloc: Alloc<'_>) {
-    let mut encoded = GuardedVec::new_in(alloc);
-    if fact_shim::encode_probe_rpc_response(resp, &mut encoded).is_err() {
-        return;
+// Both files are child-writable. Open nonblocking before checking the descriptor
+// so a FIFO cannot strand the parent in open() or a subsequent join().
+fn read_child_file(path: &str, cap: usize) -> std::io::Result<std::vec::Vec<u8>> {
+    let (file, meta) = crate::include_reads::open_artifact(Path::new(path))?;
+    if meta.len() > crate::wire_len(cap) {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
     }
-    let res_tmp = format!("{rpc_dir}/a-{id}.res.tmp");
-    let res_path = format!("{rpc_dir}/a-{id}.res");
-    if std::fs::write(&res_tmp, encoded.as_slice()).is_ok() {
-        let _ = std::fs::rename(&res_tmp, &res_path);
-    }
-    let reply_fifo = format!("{rpc_dir}/r-{id}.fifo");
-    let nonblock = OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).custom_flags(nonblock).open(&reply_fifo) {
-        let _ = f.write(&[b'!']);
-    }
+    crate::include_reads::read_bytes(file, &meta)
 }
 
 #[cfg(unix)]
-fn refuse_rpc(rpc_dir: &str, id: &str, stderr: &str, alloc: Alloc<'_>) {
+fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<'_>, alloc: Alloc<'_>) -> Result<(), NativeFactsError> {
+    let mut encoded = GuardedVec::new_in(alloc);
+    let res_tmp = format!("{rpc_dir}/a-{id}.res.tmp");
+    let res_path = format!("{rpc_dir}/a-{id}.res");
+    fact_shim::encode_probe_rpc_response(resp, &mut encoded)
+        .map_err(|error| NativeFactsError::Files { path: res_path.clone(), why: error.to_string() })?;
+    let mut file = std::fs::File::create_new(&res_tmp).map_err(files(&res_tmp))?;
+    file.write_all(encoded.as_slice()).map_err(files(&res_tmp))?;
+    std::fs::rename(&res_tmp, &res_path).map_err(files(&res_path))?;
+    let reply_fifo = format!("{rpc_dir}/r-{id}.fifo");
+    let flags = core::ffi::c_int::try_from(OpenFlags::NONBLOCK.with(OpenFlags::NO_FOLLOW).bits())
+        .map_err(|e| NativeFactsError::Files { path: reply_fifo.clone(), why: e.to_string() })?;
+    let mut f = std::fs::OpenOptions::new().write(true).custom_flags(flags).open(&reply_fifo).map_err(files(&reply_fifo))?;
+    if !f.metadata().map_err(files(&reply_fifo))?.file_type().is_fifo() {
+        return Err(NativeFactsError::Files { path: reply_fifo, why: "expected a probe reply FIFO".to_owned() });
+    }
+    f.write_all(b"!").map_err(files(&reply_fifo))
+}
+
+#[cfg(unix)]
+fn refuse_rpc(rpc_dir: &str, id: &str, stderr: &str, alloc: Alloc<'_>) -> Result<(), NativeFactsError> {
     let resp = ProbeRpcResponse {
         answered: false,
         code: REFUSED_CODE,
@@ -330,7 +386,7 @@ fn refuse_rpc(rpc_dir: &str, id: &str, stderr: &str, alloc: Alloc<'_>) {
         stdout: b"",
         stderr: stderr.as_bytes(),
     };
-    write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
+    write_rpc_response_and_wake(rpc_dir, id, &resp, alloc)
 }
 
 #[cfg(unix)]
@@ -341,33 +397,32 @@ fn handle_one_probe_rpc(
     host: &str,
     probes: &ScriptProbes,
     report: &mut ProbeRpcReport,
-) {
+    refusal_alloc: Alloc<'_>,
+) -> Result<(), NativeFactsError> {
     let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Other) else {
         let err_msg = format!("{SHIM_NAME}: probe RPC failed: unable to reserve scratch frame\n");
         report.refused.push(ProbeRpcRefusal {
             subject: "rustc\n<probe-rpc>".to_owned(),
             why: "unable to reserve scratch frame".to_owned(),
         });
-        refuse_rpc(rpc_dir, id, &err_msg, Heap::process().alloc());
-        return;
+        return refuse_rpc(rpc_dir, id, &err_msg, refusal_alloc);
     };
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let mut refuse_request = |why: std::string::String| {
         let stderr = format!("{SHIM_NAME}: probe RPC refused (rule 3): {why}\n");
         report.refused.push(ProbeRpcRefusal { subject: "rustc\n<probe-rpc>".to_owned(), why });
-        refuse_rpc(rpc_dir, id, &stderr, alloc);
+        refuse_rpc(rpc_dir, id, &stderr, alloc)
     };
     let req_path = format!("{rpc_dir}/q-{id}.req");
-    let raw = match read_file_capped(Path::new(&req_path), MAX_RPC_REQ_BYTES, alloc) {
-        Ok(bytes) => {
-            let _ = std::fs::remove_file(&req_path);
-            bytes
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&req_path);
-            return refuse_request(format!("reading probe RPC request `{req_path}`: {e}"));
-        }
+    let read = read_child_file(&req_path, MAX_RPC_REQ_BYTES);
+    let raw = match (read, std::fs::remove_file(&req_path)) {
+        (Ok(bytes), Ok(())) => bytes,
+        (Ok(_), Err(e)) => return refuse_request(format!("removing probe RPC request `{req_path}`: {e}")),
+        (Err(e), Ok(())) => return refuse_request(format!("reading probe RPC request `{req_path}`: {e}")),
+        (Err(read), Err(remove)) => return refuse_request(format!(
+            "reading probe RPC request `{req_path}`: {read}; removing request: {remove}"
+        )),
     };
     let req = match fact_shim::decode_probe_rpc_request(raw.as_slice(), alloc) {
         Ok(req) if &req.token == expected_token => req,
@@ -398,14 +453,14 @@ fn handle_one_probe_rpc(
                 stdout: &reply.stdout,
                 stderr: &reply.stderr,
             };
-            write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
+            write_rpc_response_and_wake(rpc_dir, id, &resp, alloc)
         }
         Err(err) => {
             let subject = format_rustc_subject(req.args.as_slice());
             let why = err.to_string();
             let stderr = format!("{SHIM_NAME}: `{}` refused (rule 3): {why}\n", subject.replace('\n', " "));
             report.refused.push(ProbeRpcRefusal { subject, why });
-            refuse_rpc(rpc_dir, id, &stderr, alloc);
+            refuse_rpc(rpc_dir, id, &stderr, alloc)
         }
     }
 }
@@ -429,28 +484,38 @@ impl ProbeRpcServer {
         let req_wake = open_fifo_rw_nonblock(&req_fifo_path).map_err(files(&req_fifo_path))?;
 
         let token = rpc_token_for(&run.folder, &probes.id().0);
-        let timeout_ms = u64::try_from(deadline.as_millis().max(1)).unwrap_or(u64::MAX);
+        let timeout_ms = u64::try_from(deadline.as_millis().max(1)).map_err(|e| NativeFactsError::Files {
+            path: req_fifo_path.clone(),
+            why: format!("probe RPC timeout {deadline:?} exceeds the wire format: {e}"),
+        })?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
         let host_owned = host.to_owned();
         let rpc_dir_thread = rpc_dir.clone();
         let server_budget = deadline.saturating_add(Duration::from_secs(5));
 
+        let heap = Heap::process();
         let handle = std::thread::Builder::new()
             .name("blaze-probe-rpc".to_owned())
             .spawn(move || -> Result<ProbeRpcReport, NativeFactsError> {
                 let clock = Monotonic::new();
                 let abs_deadline = Deadline::after(clock.now(), server_budget);
+                let check_deadline = || {
+                    if abs_deadline.passed(clock.now()) {
+                        return Err(NativeFactsError::Files {
+                            path: rpc_dir_thread.clone(), why: "probe RPC deadline exceeded".to_owned(),
+                        });
+                    }
+                    Ok(())
+                };
                 let mut report = ProbeRpcReport::default();
-                let mut pending: std::vec::Vec<u8> = std::vec::Vec::new();
+                let mut pending = GuardedVec::new_in(heap.alloc());
                 let mut read_buf = [0u8; 4096];
                 let mut req_file = req_read;
                 let mut handled = 0usize;
 
                 'outer: loop {
-                    if abs_deadline.passed(clock.now()) {
-                        break 'outer;
-                    }
+                    check_deadline()?;
                     let slice = Deadline::at(abs_deadline.get().min(clock.now().saturating_add(RPC_POLL_SLICE)));
                     let mut fds = [PollFd::new(Fd::new(req_file.as_raw_fd()), PollEvents::IN)];
                     match readable("native build-script probe RPC doorbell", &mut fds, Some(slice), &clock) {
@@ -461,12 +526,7 @@ impl ProbeRpcServer {
                             continue;
                         }
                         Ok(Waited::Ready(_)) => {}
-                        Err(_) => {
-                            if shutdown_thread.load(Ordering::Acquire) {
-                                break 'outer;
-                            }
-                            continue;
-                        }
+                        Err(error) => return Err(NativeFactsError::Files { path: rpc_dir_thread.clone(), why: error.to_string() }),
                     }
                     loop {
                         match req_file.read(&mut read_buf) {
@@ -479,29 +539,38 @@ impl ProbeRpcServer {
                                     });
                                     break 'outer;
                                 }
-                                pending.extend_from_slice(&read_buf[..n]);
+                                let chunk = read_buf.get(..n).ok_or_else(|| NativeFactsError::Files {
+                                    path: rpc_dir_thread.clone(), why: "invalid probe FIFO read length".to_owned(),
+                                })?;
+                                pending.extend_from_slice(chunk);
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(_) => break 'outer,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => check_deadline()?,
+                            Err(error) => return Err(files(&rpc_dir_thread)(error)),
                         }
                     }
+                    let mut remaining = pending.as_slice();
                     loop {
-                        match fact_shim::decode_rpc_doorbell(&pending) {
+                        match fact_shim::decode_rpc_doorbell(remaining) {
                             Ok(None) => break,
                             Ok(Some((RpcDoorbell::Quit, consumed))) => {
-                                pending.drain(..consumed);
+                                if !shutdown_thread.load(Ordering::Acquire) || consumed != remaining.len() {
+                                    return Err(NativeFactsError::Files { path: rpc_dir_thread.clone(), why: "unexpected probe shutdown frame".to_owned() });
+                                }
+                                pending.clear();
                                 break 'outer;
                             }
                             Ok(Some((RpcDoorbell::Probe { token: msg_token, id }, consumed))) => {
-                                let id_owned = id.to_owned();
-                                pending.drain(..consumed);
+                                check_deadline()?;
+                                remaining = remaining.get(consumed..).ok_or_else(|| NativeFactsError::Files {
+                                    path: rpc_dir_thread.clone(), why: "invalid probe doorbell length".to_owned(),
+                                })?;
                                 if msg_token != token {
                                     report.refused.push(ProbeRpcRefusal {
                                         subject: "rustc\n<probe-rpc>".to_owned(),
                                         why: "probe RPC doorbell token mismatch".to_owned(),
                                     });
-                                    continue;
+                                    break 'outer;
                                 }
                                 handled = handled.saturating_add(1);
                                 if handled > MAX_PROBE_RPCS {
@@ -511,17 +580,18 @@ impl ProbeRpcServer {
                                         subject: "rustc\n<probe-rpc>".to_owned(),
                                         why,
                                     });
-                                    refuse_rpc(&rpc_dir_thread, &id_owned, &stderr, Heap::process().alloc());
-                                    continue;
+                                    refuse_rpc(&rpc_dir_thread, id, &stderr, heap.alloc())?;
+                                    break 'outer;
                                 }
                                 handle_one_probe_rpc(
                                     &rpc_dir_thread,
-                                    &id_owned,
+                                    id,
                                     &token,
                                     &host_owned,
                                     &probes,
                                     &mut report,
-                                );
+                                    heap.alloc(),
+                                )?;
                             }
                             Err(e) => {
                                 report.refused.push(ProbeRpcRefusal {
@@ -532,16 +602,24 @@ impl ProbeRpcServer {
                             }
                         }
                     }
+                    let keep = remaining.len();
+                    let consumed = pending.len() - keep;
+                    pending.copy_within(consumed.., 0);
+                    pending.truncate(keep);
                     if shutdown_thread.load(Ordering::Acquire) {
                         break 'outer;
                     }
+                }
+                if !pending.is_empty() && report.refused.is_empty() {
+                    return Err(NativeFactsError::Files { path: rpc_dir_thread, why: "truncated probe doorbell".to_owned() });
                 }
                 Ok(report)
             })
             .map_err(files(&req_fifo_path))?;
 
+        // Own the join handle before the first fallible publication step.
+        let server = ProbeRpcServer { req_fifo_path, req_wake, shutdown, handle: Some(handle) };
         // Publish `rpc/ready` ONLY after `req.fifo` is open `O_RDWR` and the server thread is running.
-        let heap = Heap::process();
         let mut ready_bytes = GuardedVec::new_in(heap.alloc());
         fact_shim::encode_rpc_ready(&RpcReady { token, timeout_ms }, &mut ready_bytes);
         let ready_tmp = format!("{rpc_dir}/{RPC_READY_FILE}.tmp");
@@ -550,36 +628,51 @@ impl ProbeRpcServer {
         std::fs::set_permissions(&ready_tmp, std::fs::Permissions::from_mode(0o600)).map_err(files(&ready_tmp))?;
         std::fs::rename(&ready_tmp, &ready_path).map_err(files(&ready_path))?;
 
-        Ok(ProbeRpcServer { req_fifo_path, req_wake, shutdown, handle: Some(handle) })
+        Ok(server)
     }
 
-    fn signal_shutdown(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let _ = self.req_wake.write(&[DOORBELL_QUIT]);
-    }
-
-    /// Signals the server thread to stop, joins it, and returns its authoritative probe ledger.
-    pub fn finish(mut self) -> Result<ProbeRpcReport, NativeFactsError> {
-        self.signal_shutdown();
+    fn stop_and_join(&mut self) -> Result<ProbeRpcReport, NativeFactsError> {
         let Some(handle) = self.handle.take() else {
             return Ok(ProbeRpcReport::default());
         };
-        match handle.join() {
+        self.shutdown.store(true, Ordering::Release);
+        // A full nonblocking FIFO is already readable. Even after a failed wake,
+        // join the server, which also observes shutdown on its next poll slice.
+        let wake = match self.req_wake.write_all(&[DOORBELL_QUIT]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result,
+        };
+        let joined = match handle.join() {
             Ok(res) => res,
             Err(_) => Err(NativeFactsError::Files {
                 path: self.req_fifo_path.clone(),
                 why: "probe RPC server thread panicked".to_owned(),
             }),
+        };
+        match (wake, joined) {
+            (Ok(()), result) => result,
+            (Err(wake), Ok(_)) => Err(files(&self.req_fifo_path)(wake)),
+            (Err(wake), Err(server)) => Err(NativeFactsError::Files {
+                path: self.req_fifo_path.clone(),
+                why: format!("probe shutdown wake failed: {wake}; server failed: {server}"),
+            }),
         }
+    }
+
+    /// Signals the server thread to stop, joins it, and returns its authoritative probe ledger.
+    pub fn finish(mut self) -> Result<ProbeRpcReport, NativeFactsError> {
+        self.stop_and_join()
     }
 }
 
 #[cfg(unix)]
 impl Drop for ProbeRpcServer {
     fn drop(&mut self) {
-        self.signal_shutdown();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Err(error) = self.stop_and_join() {
+            if writeln!(io::stderr(), "probe RPC teardown failed: {error}").is_err() {
+                // Drop cannot return a second error if stderr has also closed.
+                return;
+            }
         }
     }
 }
@@ -619,8 +712,10 @@ fn receipt(text: &str) -> Option<(&str, ContentId)> {
     if !pkg_config(subject) {
         return None;
     }
-    let digest = blaze_hex::decode_array::<32>(hex.as_bytes()).ok()?;
-    Some((subject, ContentId(digest)))
+    match blaze_hex::decode_lower_array::<32>(hex.as_bytes()) {
+        Ok(digest) => Some((subject, ContentId(digest))),
+        Err(_) => None,
+    }
 }
 
 /// The questions `run`'s shim logged, as reads (without dynamic parent probe RPC).
@@ -641,14 +736,26 @@ pub fn reads_with_rpc(
     let path = format!("{}/{LOG_FILE}", run.log_dir);
     // prepare() creates an empty log even when no probe runs. A missing log is a failed
     // observation; interpreting it as an empty list would certify a run on missing evidence.
-    let log = std::fs::read(Path::new(&path)).map_err(files(&path))?;
+    let log = read_child_file(&path, fact_shim::MAX_RPC_REQ_BYTES).map_err(files(&path))?;
+    if log.iter().filter(|&&byte| byte == 0).nth(MAX_FACT_LOG_ENTRIES).is_some() {
+        return Err(NativeFactsError::Files { path, why: format!("fact log exceeds {MAX_FACT_LOG_ENTRIES} entries") });
+    }
     let entries = fact_shim::log_entries(&log, alloc).map_err(|error| NativeFactsError::Log { path: path.clone(), error })?;
     let mut asked = Asked::default();
     let mut saw_image = false;
     for &(answered, logged) in entries.iter() {
-        if answered && logged.starts_with(RUSTC_PROBE_PREFIX) {
-            // Answered `rustc` try-compile / `--print` probes are keyed in `KeyInputs::answers`
-            // (`Table::id()` + `ProbeChecker::id()`); witness the shim image.
+        if let Some(fields) = logged.strip_prefix(RUSTC_PROBE_PREFIX) {
+            // Pinned probes write a key alone. RPC and --print replies append
+            // one digest. The parent report remains authoritative for RPC.
+            let (key, digest) = match fields.split_once('\n') {
+                Some((key, digest)) => (key, Some(digest)),
+                None => (fields, None),
+            };
+            if !answered || blaze_hex::decode_lower_array::<32>(key.as_bytes()).is_err()
+                || digest.is_some_and(|hex| blaze_hex::decode_lower_array::<32>(hex.as_bytes()).is_err())
+            {
+                return Err(NativeFactsError::Receipt { path, subject: logged.to_owned() });
+            }
             saw_image = true;
             continue;
         }
@@ -699,6 +806,7 @@ pub fn reads_with_rpc(
 
 #[cfg(test)]
 mod rustc_probe_tests {
+    use crate::TestValue as _;
     use super::{IMAGE_SUBJECT, LOG_FILE, PROBES_FILE, prepare_with_probes, reads};
     use blaze_build_script::{
         fact_shim::{self, Reply},
@@ -707,32 +815,60 @@ mod rustc_probe_tests {
     };
     use blaze_ids::ContentId;
 
+    #[cfg(unix)]
+    #[test]
+    fn placed_shim_rejects_mutation_and_redirection() {
+        let root = std::env::temp_dir().join(format!("blaze-fact-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).required("work");
+        let root = root.canonicalize().required("real work");
+        let source = root.join("shim");
+        std::fs::write(&source, b"abc").required("image");
+        let work = root.to_str().required("utf8");
+        let from = source.to_str().required("utf8");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).required("decoy");
+        let linked = root.join(super::SHIM_IN_WORK);
+        std::os::unix::fs::symlink(&outside, &linked).required("redirected folder");
+        assert!(super::place_shim(work, from).is_err());
+        std::fs::remove_dir(&outside).required("no digest folder created through the link");
+        std::fs::remove_file(linked).required("remove redirection");
+        let path = super::place_shim(work, from).required("publish");
+        let digest = format!("{}", blaze_hex::Hex(&super::file_answer(b"abc").0));
+        std::fs::write(&path, b"xyz").required("mutate");
+        assert!(super::placed_shim(work, Some(&digest)).is_err());
+        std::fs::remove_file(&path).required("remove");
+        std::os::unix::fs::symlink(&source, &path).required("link");
+        assert!(super::place_shim(work, from).is_err());
+        std::fs::remove_dir_all(root).required("cleanup");
+    }
+
     #[test]
     fn prepare_with_probes_writes_table_and_reads_accepts_rustc_probe_entries() {
         let alloc = blaze_own::testing::heap().alloc();
         let root = std::env::temp_dir().join(format!("blaze-nf-probes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::create_dir_all(&root).required("temp dir");
         let fake_shim = root.join("blaze-fact-shim");
-        std::fs::write(&fake_shim, b"#!/bin/sh\n").expect("fake shim");
+        std::fs::write(&fake_shim, b"#!/bin/sh\n").required("fake shim");
         let work = root.join("work");
-        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&work).required("work");
 
         let rows = [Row { key: ContentId([0xab; 32]), accepted: true }];
         let table = Table { rows: &rows };
         let run = prepare_with_probes(
-            fake_shim.to_str().expect("utf8"),
-            work.to_str().expect("utf8"),
+            fake_shim.to_str().required("utf8"),
+            work.to_str().required("utf8"),
             "k1",
             None,
             "aarch64-unknown-linux-gnu",
             &table,
             alloc,
         )
-        .expect("prepare_with_probes");
+        .required("prepare_with_probes");
 
-        let encoded = std::fs::read(format!("{}/{PROBES_FILE}", run.folder)).expect("read probes");
-        let (host, decoded) = with alloc = alloc { fact_shim::decode_probes(&encoded).expect("decode probes") };
+        let encoded = std::fs::read(format!("{}/{PROBES_FILE}", run.folder)).required("read probes");
+        let (host, decoded) = with alloc = alloc { fact_shim::decode_probes(&encoded).required("decode probes") };
         assert_eq!(host, "aarch64-unknown-linux-gnu");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].key, ContentId([0xab; 32]));
@@ -746,26 +882,35 @@ mod rustc_probe_tests {
             stdout: GuardedString::new_in(alloc),
             stderr: GuardedString::new_in(alloc),
             answered: true,
-            subject: GuardedString::from_str_in("rustc-probe\nababababababababababababababababababababababababababababababab", alloc),
+            subject: GuardedString::from_str_in(&format!("rustc-probe\n{:x}", rows[0].key), alloc),
         };
         fact_shim::log_entry(&reply, &mut entry);
-        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).expect("write log");
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).required("write log");
 
-        let asked = reads(&run, None, alloc).expect("reads accepts rustc-probe");
+        let asked = reads(&run, None, alloc).required("reads accepts rustc-probe");
         assert!(asked.refused.is_empty());
         assert_eq!(asked.reads.len(), 1);
         assert_eq!(asked.reads[0].subject, IMAGE_SUBJECT);
         assert!(asked.reads[0].digest.is_some());
 
+        let key = rows[0].key;
+        let log = format!("{}/{LOG_FILE}", run.log_dir);
+        std::fs::write(&log, format!("arustc-probe\n{key:x}\n{key:x}\0")).required("write complete receipt");
+        reads(&run, None, alloc).required("key and digest");
+        for fields in [format!("{key:x}\n"), format!("{key:x}\n{key:x}\nextra"), "ab".to_owned()] {
+            std::fs::write(&log, format!("arustc-probe\n{fields}\0")).required("write malformed receipt");
+            assert!(matches!(reads(&run, None, alloc), Err(super::NativeFactsError::Receipt { .. })));
+        }
+
         // File-backed `rustc` probe snippets enforce the exact same 4 MiB bound as stdin probes.
         let ok_file = root.join("probe.rs");
-        std::fs::write(&ok_file, b"#![no_std]\n").expect("write ok probe");
-        let ok_bytes = blaze_fact_shim::read_file_bounded(&ok_file, alloc).expect("small probe file allowed");
+        std::fs::write(&ok_file, b"#![no_std]\n").required("write ok probe");
+        let ok_bytes = blaze_fact_shim::read_file_bounded(&ok_file, alloc).required("small probe file allowed");
         assert_eq!(ok_bytes.as_slice(), b"#![no_std]\n");
 
         let huge_file = root.join("huge.rs");
-        let f = std::fs::File::create(&huge_file).expect("create huge probe");
-        f.set_len(blaze_fact_shim::MAX_PROBE_SNIPPET_BYTES + 1).expect("set_len huge probe");
+        let f = std::fs::File::create(&huge_file).required("create huge probe");
+        f.set_len(blaze_fact_shim::MAX_PROBE_SNIPPET_BYTES + 1).required("set_len huge probe");
         drop(f);
         let err = blaze_fact_shim::read_file_bounded(&huge_file, alloc).expect_err("over-4MiB probe file must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -780,8 +925,8 @@ mod rustc_probe_tests {
         );
         assert_eq!((refused_meta.code, refused_meta.answered), (fact_shim::REFUSED_CODE, false));
         fact_shim::log_entry(&refused_meta, &mut meta_log);
-        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), meta_log.as_slice()).expect("write refused meta log");
-        let asked_refused = reads(&run, None, alloc).expect("reads parses refused cargo metadata");
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), meta_log.as_slice()).required("write refused meta log");
+        let asked_refused = reads(&run, None, alloc).required("reads parses refused cargo metadata");
         assert_eq!(asked_refused.refused, ["cargo metadata --all-features --format-version 1"]);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -845,22 +990,22 @@ mod rustc_probe_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let root = std::env::temp_dir().join(format!("blaze-nf-rpc-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::create_dir_all(&root).required("temp dir");
         let fake_shim = root.join("blaze-fact-shim");
-        std::fs::write(&fake_shim, b"#!/bin/sh\n").expect("fake shim");
+        std::fs::write(&fake_shim, b"#!/bin/sh\n").required("fake shim");
         let work = root.join("work");
-        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&work).required("work");
 
         let run = prepare_with_probes(
-            fake_shim.to_str().expect("utf8"),
-            work.to_str().expect("utf8"),
+            fake_shim.to_str().required("utf8"),
+            work.to_str().required("utf8"),
             "anyhow-rpc",
             None,
             HOST,
             &Table::EMPTY,
             alloc,
         )
-        .expect("prepare_with_probes");
+        .required("prepare_with_probes");
 
         let checker = Arc::new(MockChecker { id: CheckerId(ContentId([0x33; 32])), calls: AtomicU32::new(0) });
         let store = Arc::new(MemProbeStore::default());
@@ -869,9 +1014,9 @@ mod rustc_probe_tests {
             records: Arc::clone(&store) as _,
         };
 
-        let server = ProbeRpcServer::start(&run, HOST, probes, Duration::from_secs(30)).expect("start rpc server");
+        let server = ProbeRpcServer::start(&run, HOST, probes, Duration::from_secs(30)).required("start rpc server");
         let folder = Path::new(&run.folder);
-        let ready = load_rpc_ready(folder).expect("load ready").expect("ready present");
+        let ready = load_rpc_ready(folder).required("load ready").required("ready present");
 
         let anyhow_args = [
             "--cfg=anyhow_build_probe",
@@ -914,16 +1059,16 @@ mod rustc_probe_tests {
         for reply in [&r1, &r2, &r3, &r4] {
             fact_shim::log_entry(reply, &mut log_bytes);
         }
-        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), log_bytes.as_slice()).expect("write log");
+        std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), log_bytes.as_slice()).required("write log");
 
-        let report = server.finish().expect("finish rpc server");
+        let report = server.finish().required("finish rpc server");
         assert!(report.refused.is_empty(), "unexpected refusals: {:?}", report.refused);
         assert_eq!(report.answered.len(), 4);
         assert_eq!(report.answered.iter().map(|p| p.code).collect::<std::vec::Vec<_>>(), [0, 0, 1, 0]);
         assert_eq!(report.answered[0].key, report.answered[1].key);
         assert_eq!(report.answered[0].digest, report.answered[1].digest);
 
-        let asked = reads_with_rpc(&run, None, Some(&report), alloc).expect("reads_with_rpc");
+        let asked = reads_with_rpc(&run, None, Some(&report), alloc).required("reads_with_rpc");
         assert!(asked.refused.is_empty());
         assert_eq!(asked.probes.len(), 4);
         assert_eq!(asked.reads.len(), 1);
@@ -932,28 +1077,28 @@ mod rustc_probe_tests {
 
         // 6. Control: Unknown probe refuses with exit 127 and produces refused + digest: None.
         let run2 = prepare_with_probes(
-            fake_shim.to_str().expect("utf8"),
-            work.to_str().expect("utf8"),
+            fake_shim.to_str().required("utf8"),
+            work.to_str().required("utf8"),
             "anyhow-rpc-unk",
             None,
             HOST,
             &Table::EMPTY,
             alloc,
         )
-        .expect("prepare_with_probes unk");
+        .required("prepare_with_probes unk");
         let probes2 = ScriptProbes {
             checker: Arc::clone(&checker) as _,
             records: Arc::clone(&store) as _,
         };
-        let server2 = ProbeRpcServer::start(&run2, HOST, probes2, Duration::from_secs(30)).expect("start server2");
+        let server2 = ProbeRpcServer::start(&run2, HOST, probes2, Duration::from_secs(30)).required("start server2");
         let folder2 = Path::new(&run2.folder);
-        let ready2 = load_rpc_ready(folder2).expect("load ready2").expect("ready2");
+        let ready2 = load_rpc_ready(folder2).required("load ready2").required("ready2");
         let r_unk = rpc_ask_rustc_probe(folder2, &ready2, &anyhow_args, UNKNOWN, alloc);
         assert_eq!((r_unk.code, r_unk.answered), (fact_shim::REFUSED_CODE, false));
-        let report2 = server2.finish().expect("finish server2");
+        let report2 = server2.finish().required("finish server2");
         assert_eq!(report2.refused.len(), 1);
         // Even with empty log file (tampered child), parent ledger still records refusal + digest: None!
-        let asked2 = reads_with_rpc(&run2, None, Some(&report2), alloc).expect("reads_with_rpc unk");
+        let asked2 = reads_with_rpc(&run2, None, Some(&report2), alloc).required("reads_with_rpc unk");
         assert!(!asked2.refused.is_empty());
         assert!(asked2.reads.iter().any(|r| r.subject.starts_with("rustc\n--cfg=anyhow_build_probe") && r.digest.is_none()));
 

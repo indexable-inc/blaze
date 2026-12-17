@@ -12,7 +12,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::shared::InsertCapped;
-use blaze_own::Vec;
+use crate::guarded::SharedVec;
 use blaze_solve::{Certainty, Def};
 use blaze_solve::assembly::Via;
 use blaze_solve::facts::{Question, Read};
@@ -35,14 +35,18 @@ pub fn share_opts_same_scope() -> ShareOpts {
 /// Whether `d` (first 16 bytes of a `blaze_id::ItemKey`, big-endian) carries [`blaze_id::ItemKey::INNER`],
 /// marking an item declared inside a body (front2 locals.rs).
 fn is_inner_def(d: Def) -> bool {
-    d.0.to_be_bytes()[8] & blaze_id::ItemKey::INNER != 0
+    let [_, _, _, _, _, _, _, _, flags, ..] = d.0.to_be_bytes();
+    flags & blaze_id::ItemKey::INNER != 0
 }
 
 fn shape_is_body_local(shape: Shape) -> bool {
     match shape {
         Shape::Closure(_) | Shape::Coroutine(_) => true,
         Shape::Adt(d) | Shape::Foreign(d) | Shape::FnDef(d) | Shape::Dynamic(d) => is_inner_def(d),
-        _ => false,
+        Shape::Pat | Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_)
+        | Shape::Str | Shape::Never | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_)
+        | Shape::Ref(_) | Shape::OutRef | Shape::Ptr(_) | Shape::Array | Shape::Slice
+        | Shape::FnPtr(_) | Shape::AnyInt | Shape::AnyFloat | Shape::Blanket => false,
     }
 }
 
@@ -77,13 +81,13 @@ pub struct GoalTableOpts {
 }
 
 /// One shared goal, owned.
-struct Row<A: Allocator> {
-    words: Vec<u32, A>,
+struct Row<A: Allocator + Copy> {
+    words: SharedVec<u32, A>,
     ans: Option<(Certainty, Via)>,
-    ans_words: Vec<u32, A>,
+    ans_words: SharedVec<u32, A>,
     required_depth: u32,
     overflow: bool,
-    reads: Vec<Read, A>,
+    reads: SharedVec<Read, A>,
     reads_digest: u64,
 }
 
@@ -91,7 +95,7 @@ struct Row<A: Allocator> {
 /// (internally 256 cache-line-isolated shards) in the allocator its maker hands it
 /// (`SharedAlloc<'static>` in `engine_bodies.rs`; a test's `blaze_own::testing::heap().shared()`)
 /// and dropped when `Bodies` ends (rule 70).
-pub struct GoalTable<A: Allocator + Clone> {
+pub struct GoalTable<A: Allocator + Copy> {
     opts: GoalTableOpts,
     rows: blaze_core::SharedMap<u128, Row<A>, A>,
     alloc: A,
@@ -153,14 +157,9 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
         if rows.is_at_cap(&key.digest, most) {
             return Err(ShareRefused::Full { most });
         }
-        let mut words = Vec::with_capacity_in(key.words.len(), self.alloc);
-        words.extend_from_slice(key.words);
-        let mut ans_words = Vec::with_capacity_in(goal.ans.map_or(0, |a| a.words.len()), self.alloc);
-        if let Some(a) = goal.ans {
-            ans_words.extend_from_slice(a.words);
-        }
-        let mut reads = Vec::with_capacity_in(goal.reads.len(), self.alloc);
-        reads.extend_from_slice(goal.reads);
+        let words = SharedVec::from_slice_in(key.words, self.alloc);
+        let ans_words = SharedVec::from_slice_in(goal.ans.map_or(&[][..], |a| a.words), self.alloc);
+        let reads = SharedVec::from_slice_in(goal.reads, self.alloc);
         let row = Row {
             words,
             ans: goal.ans.map(|a| (a.certainty, a.via)),

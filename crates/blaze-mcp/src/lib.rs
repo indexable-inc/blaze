@@ -8,10 +8,10 @@
 //! 1. **`blaze_eval`**: persistent JIT-compiled Rust/bstd REPL session (`blaze-repl`) with live
 //!    in-memory variables across turns and typed `blaze-api` access.
 //! 2. **`blaze_rpc`**: strict typed [`blaze_api::Request`] execution (`check`, `build`, `run`,
-//!    `test`, `why`) decoded directly through [`blaze_api::decode_request_json`].
+//!    `test`, `why`) decoded directly through [`blaze_data::FromValue`].
 //!
 //! Framing is strictly bounded (`MAX_MESSAGE_BYTES = 4 MiB`, Rule 18). All responses are emitted
-//! as single-line deterministic compact JSON with sorted keys ([`WriteOptions::COMPACT`]).
+//! as single-line deterministic compact JSON with sorted keys ([`blaze_json::WriteOptions::COMPACT`]).
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -25,17 +25,14 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem;
 
-use blaze_api::{DiagnosticSeverity, Request, Response, decode_request_json};
+use blaze_api::{DiagnosticSeverity, Request, Response};
 use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
-    Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
+    Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in, write_into,
 };
 use blaze_own::cap::{CompactString, CompactVec, String};
-use blaze_own::{
-    Alloc, FixedString, DropWith, String as DataString, Vec as DataVec, format_in,
-};
+use blaze_own::{Alloc, DropWith, FixedString, String as DataString, Vec as DataVec};
 use blaze_repl::{EvalDiagnostic, EvalResponse, ReplEdition};
 
 #[cfg(test)]
@@ -69,15 +66,6 @@ pub enum RequestId {
 }
 
 impl RequestId {
-    /// Clone this identifier into `alloc`.
-    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        match self {
-            Self::Int(n) => Self::Int(*n),
-            Self::Text(s) => Self::Text(CompactString::from_str(s.as_str())),
-            Self::Null => Self::Null,
-        }
-    }
-
     /// Consume and free any owned string buffer in `alloc`.
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
@@ -101,7 +89,9 @@ impl PartialEq for RequestId {
             (Self::Int(a), RequestId::Int(b)) => a == b,
             (Self::Text(a), RequestId::Text(b)) => a.as_str() == b.as_str(),
             (Self::Null, RequestId::Null) => true,
-            _ => false,
+            (Self::Int(_), Self::Text(_) | Self::Null)
+            | (Self::Text(_), Self::Int(_) | Self::Null)
+            | (Self::Null, Self::Int(_) | Self::Text(_)) => false,
         }
     }
 }
@@ -129,9 +119,7 @@ impl<B: Allocator + Clone> ToValue<B> for RequestId {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(mem::size_of::<RequestId>() == 24);
-};
+const _: () = assert!(core::mem::size_of::<RequestId>() == 24);
 
 /// Action returned by [`McpCore::step`] for the thin stdio driver.
 #[blaze::linear]
@@ -202,11 +190,18 @@ impl fmt::Debug for Step<'_> {
     }
 }
 
+// Initialization and the first valid eval may arrive in either order.
+const INITIALIZED: u8 = 1;
+const EVAL_STARTED: u8 = 2;
+
 /// Sans-IO MCP JSON-RPC 2.0 protocol state machine (zero stored allocator).
 pub struct McpCore {
     server_version: &'static str,
-    initialized: bool,
+    flags: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<McpCore>() == 24);
 
 impl Default for McpCore {
     fn default() -> Self {
@@ -217,38 +212,44 @@ impl Default for McpCore {
 impl McpCore {
     /// Create a new MCP protocol core using the crate's version.
     pub const fn new() -> Self {
-        Self { server_version: DEFAULT_SERVER_VERSION, initialized: false }
+        Self::with_version(DEFAULT_SERVER_VERSION)
     }
 
     /// Create a new MCP protocol core reporting a custom `server_version`.
     pub const fn with_version(server_version: &'static str) -> Self {
-        Self { server_version, initialized: false }
+        Self { server_version, flags: 0 }
     }
 
     /// Whether the client has completed MCP initialization (`initialize` or `notifications/initialized`).
     pub const fn is_initialized(&self) -> bool {
-        self.initialized
+        self.flags & INITIALIZED != 0
     }
 
-    /// Process one newline-delimited JSON-RPC 2.0 frame (trailing `\r`/`\n` stripped).
+    /// Process one newline-delimited JSON-RPC 2.0 frame (optional LF or CRLF).
     pub fn step<'a>(&mut self, line: &[u8]) -> Step<'a> using alloc: Alloc<'a> {
         let frame = strip_line_ending(line);
 
         if frame.len() > MAX_MESSAGE_BYTES {
-            let msg = format_in!(
+            let msg = blaze_own::text::format(
                 alloc,
-                "frame exceeds MAX_MESSAGE_BYTES ({} > {MAX_MESSAGE_BYTES})",
-                frame.len()
+                core::format_args!(
+                    "frame exceeds MAX_MESSAGE_BYTES ({} > {MAX_MESSAGE_BYTES})",
+                    frame.len()
+                ),
             );
-            return Step::Reply(encode_null_error_in(ERR_INVALID_REQUEST, msg.as_str()));
+            return Step::Reply(encode_error_message(None, ERR_INVALID_REQUEST, msg));
+        }
+
+        if frame.contains(&b'\n') || frame.contains(&b'\r') {
+            return Step::Reply(encode_null_error_in(ERR_PARSE, "unexpected line break in frame"));
         }
 
         let limits = JsonLimits { most_bytes: MAX_MESSAGE_BYTES, ..JsonLimits::SHIPPED };
         let value = match read_in(frame, limits, alloc) {
             Ok(v) => v,
             Err(err) => {
-                let msg = format_in!(alloc, "parse error: {err}");
-                return Step::Reply(encode_null_error_in(ERR_PARSE, msg.as_str()));
+                let msg = blaze_own::text::format(alloc, core::format_args!("parse error: {err}"));
+                return Step::Reply(encode_error_message(None, ERR_PARSE, msg));
             }
         };
 
@@ -263,9 +264,17 @@ impl McpCore {
         let id: Option<RequestId> = match map.get("id") {
             None => None,
             Some(Value::Int(n)) => Some(RequestId::Int(*n)),
-            Some(Value::Text(s)) => Some(RequestId::Text(CompactString::from_str(s.as_str()))),
+            Some(Value::Text(s)) => {
+                if s.as_str().contains('\0') {
+                    return Step::Reply(encode_null_error_in(
+                        ERR_INVALID_REQUEST,
+                        "invalid request: `id` contains NUL",
+                    ));
+                }
+                Some(RequestId::Text(CompactString::from_str(s.as_str())))
+            }
             Some(Value::Null) => Some(RequestId::Null),
-            Some(_) => {
+            Some(Value::Bool(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
                 return Step::Reply(encode_null_error_in(
                     ERR_INVALID_REQUEST,
                     "invalid request: `id` must be an integer, string, or null",
@@ -276,104 +285,124 @@ impl McpCore {
         // Reject unknown top-level envelope keys strictly.
         for (k, _) in map.iter() {
             if !matches!(k, "jsonrpc" | "id" | "method" | "params") {
-                let msg = format_in!(
+                let msg = blaze_own::text::format(
                     alloc,
-                    "invalid request: unexpected envelope field `{k}`"
+                    core::format_args!("invalid request: unexpected envelope field `{k}`"),
                 );
-                let reply = match &id {
-                    Some(req_id) => encode_error_in(req_id, ERR_INVALID_REQUEST, msg.as_str()),
-                    None => encode_null_error_in(ERR_INVALID_REQUEST, msg.as_str()),
-                };
+                let reply = encode_error_message(id.as_ref(), ERR_INVALID_REQUEST, msg);
                 id.drop_with(alloc);
                 return Step::Reply(reply);
             }
         }
 
         // Validate `"jsonrpc": "2.0"`.
-        match map.get("jsonrpc") {
-            Some(Value::Text(v)) if v.as_str() == "2.0" => {}
-            _ => {
-                let reply = match &id {
-                    Some(req_id) => encode_error_in(
-                        req_id,
-                        ERR_INVALID_REQUEST,
-                        "invalid request: `jsonrpc` must be \"2.0\"",
-                    ),
-                    None => encode_null_error_in(
-                        ERR_INVALID_REQUEST,
-                        "invalid request: `jsonrpc` must be \"2.0\"",
-                    ),
-                };
-                id.drop_with(alloc);
-                return Step::Reply(reply);
-            }
+        if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            let reply = encode_error_message(
+                id.as_ref(),
+                ERR_INVALID_REQUEST,
+                DataString::from_str_in("invalid request: `jsonrpc` must be \"2.0\"", alloc),
+            );
+            id.drop_with(alloc);
+            return Step::Reply(reply);
         }
 
         // Validate `"method": <string>`.
-        let method = match map.get("method") {
-            Some(Value::Text(m)) => m.as_str(),
-            _ => {
-                let reply = match &id {
-                    Some(req_id) => encode_error_in(
-                        req_id,
-                        ERR_INVALID_REQUEST,
-                        "invalid request: missing string `method`",
-                    ),
-                    None => encode_null_error_in(
-                        ERR_INVALID_REQUEST,
-                        "invalid request: missing string `method`",
-                    ),
-                };
-                id.drop_with(alloc);
-                return Step::Reply(reply);
-            }
+        let Some(method) = map.get("method").and_then(Value::as_str) else {
+            let reply = encode_error_message(
+                id.as_ref(),
+                ERR_INVALID_REQUEST,
+                DataString::from_str_in("invalid request: missing string `method`", alloc),
+            );
+            id.drop_with(alloc);
+            return Step::Reply(reply);
         };
 
         let params = map.get("params");
+        let protocol_string = |value: &Value<Alloc<'a>>| {
+            value.as_str().is_some_and(|s| !s.chars().any(char::is_control))
+        };
+        let valid_meta = match params.and_then(Value::as_map).and_then(|p| p.get("_meta")) {
+            None => true,
+            Some(meta) => meta.as_map().is_some_and(|fields| match fields.get("progressToken") {
+                None | Some(Value::Int(_) | Value::Float(_)) => true,
+                Some(token) => protocol_string(token),
+            }),
+        };
+
+        let only_meta = || match params {
+            None => true,
+            Some(p) => p.as_map().is_some_and(|m| m.iter().all(|(k, _)| k == "_meta")),
+        };
 
         // Notifications have no `id` and MUST NEVER receive a reply per JSON-RPC 2.0.
         let Some(req_id) = id else {
-            if method == "notifications/initialized" || method == "initialize" {
-                self.initialized = true;
+            if method == "notifications/initialized" && only_meta() && valid_meta {
+                self.flags |= INITIALIZED;
             }
             return Step::NoReply;
         };
 
+        if method.chars().any(char::is_control) {
+            let reply = encode_error_in(
+                &req_id,
+                ERR_INVALID_REQUEST,
+                "invalid request: `method` contains a control character",
+            );
+            req_id.free();
+            return Step::Reply(reply);
+        }
+
+        // MCP metadata belongs to the request, never to the tool's argument schema.
+        if !valid_meta && matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+            let reply = encode_error_in(
+                &req_id,
+                ERR_INVALID_PARAMS,
+                "invalid params: `_meta` requires an object with optional number or control-free string progressToken",
+            );
+            req_id.free();
+            return Step::Reply(reply);
+        }
+
         match method {
             "initialize" => {
                 if let Some(p) = params {
-                    if !matches!(p, Value::Map(_)) {
+                    let valid = p.as_map().is_some_and(|fields| {
+                        fields.iter().all(|(key, value)| match key {
+                            "protocolVersion" => protocol_string(value),
+                            "capabilities" => value.as_map().is_some(),
+                            "clientInfo" => value.as_map().is_some_and(|info| {
+                                info.get("name").map_or(true, protocol_string)
+                                    && info.get("version").map_or(true, protocol_string)
+                            }),
+                            "_meta" => valid_meta,
+                            _ => false,
+                        })
+                    });
+                    if !valid {
                         let reply = encode_error_in(
                             &req_id,
                             ERR_INVALID_PARAMS,
-                            "invalid params: `initialize` params must be an object",
+                            "invalid params: initialize accepts only protocolVersion, capabilities, clientInfo and _meta with valid types",
                         );
                         req_id.free();
                         return Step::Reply(reply);
                     }
                 }
-                self.initialized = true;
+                self.flags |= INITIALIZED;
                 let res = build_initialize_result(self.server_version, alloc);
                 let reply = encode_result_in(&req_id, &res);
                 req_id.free();
                 Step::Reply(reply)
             }
-            "notifications/initialized" => {
-                self.initialized = true;
-                req_id.free();
-                Step::NoReply
-            }
             "ping" => {
-                if let Some(p) = params {
-                    if !matches!(p, Value::Map(_)) {
-                        let reply = encode_error_in(
-                            &req_id,
-                            ERR_INVALID_PARAMS,
-                            "invalid params: `ping` params must be an object",
-                        );
-                        req_id.free();
-                        return Step::Reply(reply);
-                    }
+                if !only_meta() {
+                    let reply = encode_error_in(
+                        &req_id,
+                        ERR_INVALID_PARAMS,
+                        "invalid params: `ping` params must be an object containing only optional _meta",
+                    );
+                    req_id.free();
+                    return Step::Reply(reply);
                 }
                 let empty = Value::Map(Map::new_in(alloc));
                 let reply = encode_result_in(&req_id, &empty);
@@ -383,14 +412,23 @@ impl McpCore {
             "tools/list" => {
                 if let Some(p) = params {
                     if let Value::Map(pm) = p {
-                        for (k, _) in pm.iter() {
-                            if k != "cursor" {
-                                let msg = format_in!(
+                        for (k, value) in pm.iter() {
+                            if !matches!(k, "cursor" | "_meta") {
+                                let msg = blaze_own::text::format(
                                     alloc,
-                                    "invalid params: unexpected field `{k}` in tools/list"
+                                    core::format_args!("invalid params: unexpected field `{k}` in tools/list"),
                                 );
                                 let reply =
-                                    encode_error_in(&req_id, ERR_INVALID_PARAMS, msg.as_str());
+                                    encode_error_message(Some(&req_id), ERR_INVALID_PARAMS, msg);
+                                req_id.free();
+                                return Step::Reply(reply);
+                            }
+                            if k == "cursor" && !protocol_string(value) {
+                                let reply = encode_error_in(
+                                    &req_id,
+                                    ERR_INVALID_PARAMS,
+                                    "invalid params: `tools/list` cursor must be a string without control characters",
+                                );
                                 req_id.free();
                                 return Step::Reply(reply);
                             }
@@ -412,8 +450,8 @@ impl McpCore {
             }
             "tools/call" => self.handle_tools_call(req_id, params),
             other => {
-                let msg = format_in!(alloc, "method not found: `{other}`");
-                let reply = encode_error_in(&req_id, ERR_METHOD_NOT_FOUND, msg.as_str());
+                let msg = blaze_own::text::format(alloc, core::format_args!("method not found: `{other}`"));
+                let reply = encode_error_message(Some(&req_id), ERR_METHOD_NOT_FOUND, msg);
                 req_id.free();
                 Step::Reply(reply)
             }
@@ -421,7 +459,7 @@ impl McpCore {
     }
 
     fn handle_tools_call<'a>(
-        &self,
+        &mut self,
         id: RequestId,
         params: Option<&Value<Alloc<'a>>>,
     ) -> Step<'a> using alloc: Alloc<'a> {
@@ -436,28 +474,25 @@ impl McpCore {
         };
 
         for (k, _) in pm.iter() {
-            if !matches!(k, "name" | "arguments") {
-                let msg = format_in!(
+            if !matches!(k, "name" | "arguments" | "_meta") {
+                let msg = blaze_own::text::format(
                     alloc,
-                    "invalid params: unexpected field `{k}` in tools/call"
+                    core::format_args!("invalid params: unexpected field `{k}` in tools/call"),
                 );
-                let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+                let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
                 id.free();
                 return Step::Reply(reply);
             }
         }
 
-        let tool_name = match pm.get("name") {
-            Some(Value::Text(s)) => s.as_str(),
-            _ => {
-                let reply = encode_error_in(
-                    &id,
-                    ERR_INVALID_PARAMS,
-                    "invalid params: `tools/call` requires string field `name`",
-                );
-                id.free();
-                return Step::Reply(reply);
-            }
+        let Some(tool_name) = pm.get("name").and_then(Value::as_str) else {
+            let reply = encode_error_in(
+                &id,
+                ERR_INVALID_PARAMS,
+                "invalid params: `tools/call` requires string field `name`",
+            );
+            id.free();
+            return Step::Reply(reply);
         };
 
         let Some(args_val) = pm.get("arguments") else {
@@ -471,14 +506,14 @@ impl McpCore {
         };
 
         match tool_name {
-            "blaze_eval" => decode_eval_tool_call(id, args_val),
+            "blaze_eval" => decode_eval_tool_call(id, args_val, &mut self.flags),
             "blaze_rpc" => decode_rpc_tool_call(id, args_val),
             other => {
-                let msg = format_in!(
+                let msg = blaze_own::text::format(
                     alloc,
-                    "unknown tool `{other}` (expected `blaze_eval` or `blaze_rpc`)"
+                    core::format_args!("unknown tool `{other}` (expected `blaze_eval` or `blaze_rpc`)"),
                 );
-                let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+                let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
                 id.free();
                 Step::Reply(reply)
             }
@@ -489,10 +524,11 @@ impl McpCore {
 fn decode_eval_tool_call<'a>(
     id: RequestId,
     args_val: &Value<Alloc<'a>>,
+    flags: &mut u8,
 ) -> Step<'a> using alloc: Alloc<'a> {
     let cursor = Cursor::root(args_val, alloc);
-    let parsed: Result<(DataString<Alloc<'a>>, bool, Option<ReplEdition>), _> = cursor.fields(|f| {
-        let code: DataString<Alloc<'a>> = f.take("code")?;
+    let parsed = cursor.fields(|f| {
+        let code = f.cursor("code")?.text()?;
         let reset = match f.cursor_opt("reset")? {
             Some(c) => c.bool()?,
             None => false,
@@ -505,15 +541,21 @@ fn decode_eval_tool_call<'a>(
     });
 
     match parsed {
-        Ok((code, reset, edition)) => Step::CallEval {
-            id,
-            code: CompactString::from_str(code.as_str()),
-            reset,
-            edition,
-        },
+        Ok((code, reset, edition)) => {
+            if let Err(reason) = blaze_repl::validate_session_code(code) {
+                let reply = encode_error_in(&id, ERR_INVALID_PARAMS, reason);
+                id.free();
+                return Step::Reply(reply);
+            }
+            // After the first valid eval the driver owns the edition, including :edition changes.
+            let first = *flags & EVAL_STARTED == 0;
+            *flags |= EVAL_STARTED;
+            let edition = edition.or(first.then_some(ReplEdition::Blaze2026_11));
+            Step::CallEval { id, code: CompactString::from_str(code), reset, edition }
+        }
         Err(err) => {
-            let msg = format_in!(alloc, "invalid `blaze_eval` arguments: {err}");
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+            let msg = blaze_own::text::format(alloc, core::format_args!("invalid `blaze_eval` arguments: {err}"));
+            let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             Step::Reply(reply)
         }
@@ -536,11 +578,11 @@ fn decode_rpc_tool_call<'a>(
 
     for (k, _) in args_map.iter() {
         if k != "request" {
-            let msg = format_in!(
+            let msg = blaze_own::text::format(
                 alloc,
-                "invalid `blaze_rpc` arguments: unexpected field `{k}` (only `request` is allowed)"
+                core::format_args!("invalid `blaze_rpc` arguments: unexpected field `{k}` (only `request` is allowed)"),
             );
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+            let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             return Step::Reply(reply);
         }
@@ -556,21 +598,11 @@ fn decode_rpc_tool_call<'a>(
         return Step::Reply(reply);
     };
 
-    let req_json = match to_string_in(req_val, JsonWriteOptions::COMPACT, alloc) {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = format_in!(alloc, "invalid `blaze_rpc` request value: {err}");
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
-            id.free();
-            return Step::Reply(reply);
-        }
-    };
-
-    match decode_request_json(req_json.as_str(), alloc) {
+    match Cursor::root(req_val, alloc).get::<Request<Alloc<'a>>>() {
         Ok(request) => Step::CallRpc { id, request },
         Err(err) => {
-            let msg = format_in!(alloc, "invalid `blaze_rpc` request: {err}");
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
+            let msg = blaze_own::text::format(alloc, core::format_args!("invalid `blaze_rpc` request: {err}"));
+            let reply = encode_error_message(Some(&id), ERR_INVALID_PARAMS, msg);
             id.free();
             Step::Reply(reply)
         }
@@ -586,14 +618,7 @@ pub fn encode_result_in<A: Allocator>(
     id: &RequestId,
     result: &Value<A>,
 ) -> String using alloc: Alloc<'_> {
-    let mut env = Map::new_in(alloc);
-    insert_str(&mut env, "jsonrpc", "2.0", &alloc);
-    env.insert(DataString::from_str_in("id", alloc), id.to_value(alloc));
-    env.insert(
-        DataString::from_str_in("result", alloc),
-        clone_value_in(result, alloc),
-    );
-    encode_map_compact(env)
+    encode_result_body(id, result, None)
 }
 
 /// Encode an MCP `tools/call` result envelope containing both human-readable `content` text and
@@ -604,31 +629,48 @@ pub fn encode_tool_result_in<A: Allocator>(
     structured: &Value<A>,
     is_error: bool,
 ) -> String using alloc: Alloc<'_> {
-    let mut item = Map::new_in(alloc);
-    insert_str(&mut item, "type", "text", &alloc);
-    insert_str(&mut item, "text", text, &alloc);
+    encode_result_body(id, structured, Some((text, is_error)))
+}
 
-    let mut content = DataVec::with_capacity_in(1, alloc);
-    content.push(Value::Map(item));
-
-    let mut result = Map::new_in(alloc);
-    result.insert(DataString::from_str_in("content", alloc), Value::List(content));
-    result.insert(DataString::from_str_in("isError", alloc), Value::Bool(is_error));
-    result.insert(
-        DataString::from_str_in("structuredContent", alloc),
-        clone_value_in(structured, alloc),
-    );
-
-    encode_result_in(id, &Value::Map(result))
+// Write borrowed values with blaze-json's iterative walker. Never recursively clone a
+// caller's tree, and discard the entire partial envelope if a leaf has no JSON form.
+fn encode_result_body<A: Allocator>(
+    id: &RequestId,
+    body: &Value<A>,
+    tool: Option<(&str, bool)>,
+) -> String using alloc: Alloc<'_> {
+    let mut out = DataString::from_str_in(r#"{"id":"#, alloc);
+    if let Err(err) = write_into(&id.to_value(alloc), &mut out, JsonWriteOptions::COMPACT) {
+        let msg = blaze_own::text::format(alloc, core::format_args!("cannot encode request ID: {err}"));
+        return encode_error_message(None, ERR_INTERNAL, msg);
+    }
+    out.push_str(r#","jsonrpc":"2.0","result":"#);
+    if let Some((text, is_error)) = tool {
+        out.push_str(r#"{"content":[{"text":"#);
+        let message = Value::Text(DataString::from_str_in(text, alloc));
+        if let Err(err) = write_into(&message, &mut out, JsonWriteOptions::COMPACT) {
+            let msg = blaze_own::text::format(alloc, core::format_args!("cannot encode tool text: {err}"));
+            return encode_error_message(Some(id), ERR_INTERNAL, msg);
+        }
+        out.push_str(r#","type":"text"}],"isError":"#);
+        out.push_str(if is_error { "true" } else { "false" });
+        out.push_str(r#","structuredContent":"#);
+    }
+    if let Err(err) = write_into(body, &mut out, JsonWriteOptions::COMPACT) {
+        let msg = blaze_own::text::format(alloc, core::format_args!("cannot encode result: {err}"));
+        return encode_error_message(Some(id), ERR_INTERNAL, msg);
+    }
+    if tool.is_some() {
+        out.push('}');
+    }
+    out.push('}');
+    String::from_str(out.as_str())
 }
 
 /// Encode a JSON-RPC 2.0 error response with `id: null` (linear-safe helper avoiding an
 /// unconsumed temporary [`RequestId::Null`]).
 pub fn encode_null_error_in(code: i64, message: &str) -> String using alloc: Alloc<'_> {
-    let null_id = RequestId::Null;
-    let out = encode_error_in(&null_id, code, message);
-    null_id.free();
-    out
+    encode_error_message(None, code, DataString::from_str_in(message, alloc))
 }
 
 /// Encode a JSON-RPC 2.0 error response (`{"error":{"code":...,"message":...},"id":...,"jsonrpc":"2.0"}`).
@@ -637,13 +679,22 @@ pub fn encode_error_in(
     code: i64,
     message: &str,
 ) -> String using alloc: Alloc<'_> {
+    encode_error_message(Some(id), code, DataString::from_str_in(message, alloc))
+}
+
+fn encode_error_message<'a>(
+    id: Option<&RequestId>,
+    code: i64,
+    message: DataString<Alloc<'a>>,
+) -> String using alloc: Alloc<'a> {
     let mut err_obj = Map::new_in(alloc);
     err_obj.insert(DataString::from_str_in("code", alloc), Value::Int(Int::from_i64(code)));
-    insert_str(&mut err_obj, "message", message, &alloc);
+    err_obj.insert(DataString::from_str_in("message", alloc), Value::Text(message));
 
     let mut env = Map::new_in(alloc);
     insert_str(&mut env, "jsonrpc", "2.0", &alloc);
-    env.insert(DataString::from_str_in("id", alloc), id.to_value(alloc));
+    let id = id.map_or(Value::Null, |id| id.to_value(alloc));
+    env.insert(DataString::from_str_in("id", alloc), id);
     env.insert(DataString::from_str_in("error", alloc), Value::Map(err_obj));
 
     encode_map_compact(env)
@@ -705,7 +756,12 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     let mut edition_prop = Map::new_in(alloc.clone());
     insert_str(&mut edition_prop, "type", "string", &alloc);
     edition_prop.insert(DataString::from_str_in("enum", alloc.clone()), Value::List(ed_enum));
-    insert_str(&mut edition_prop, "description", "Optional REPL edition override.", &alloc);
+    insert_str(
+        &mut edition_prop,
+        "description",
+        "New sessions default to blaze-2026.11. Omit to keep the current edition or select 2024 for standard Rust.",
+        &alloc,
+    );
 
     let mut props = Map::new_in(alloc.clone());
     props.insert(DataString::from_str_in("code", alloc.clone()), Value::Map(code_prop));
@@ -726,7 +782,7 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut tool,
         "description",
-        "Primary typed Blaze workflow interface: evaluate relational pipelines over workspace `crates` (`rdeps`/`deps`/`changed`/`fixpoint`/`reachable_from`/`sccs`/`inspect`) with single-batch `BuildSpec` actions (`jit|precompiled|bundle|standalone`) and persistent JIT Rust/bstd variables, returning compact `blaze-tab` output for relational tables and typed values/diagnostics for Rust expressions.",
+        "Evaluate persistent Rust/bstd snippets or workspace `crates` pipelines (`rdeps`, `deps`, `changed`, `fixpoint`, `reachable_from`, `sccs`, `inspect`) with `BuildSpec` actions. The default blaze-2026.11 edition supports pipes (`x |> f(_, 2)`) and postfix matching (`x.match { Some(v) => v, None => 0 }`). Returns `blaze-tab` tables or typed values and diagnostics.",
         &alloc,
     );
     tool.insert(DataString::from_str_in("inputSchema", alloc), Value::Map(schema));
@@ -739,7 +795,7 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut req_prop,
         "description",
-        "Canonical blaze_api::Request JSON object (cmd: check|build|run|test|why), validated directly by blaze_api::decode_request_json.",
+        "Canonical blaze_api::Request JSON object (cmd: check|build|run|test|why), validated with the canonical Request decoder.",
         &alloc,
     );
 
@@ -771,12 +827,10 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn strip_line_ending(mut bytes: &[u8]) -> &[u8] {
+fn strip_line_ending(bytes: &[u8]) -> &[u8] {
+    // A capped reader can return a truncated prefix ending in CR. Only LF proves a terminator.
     if let Some(rest) = bytes.strip_suffix(b"\n") {
-        bytes = rest;
-    }
-    if let Some(rest) = bytes.strip_suffix(b"\r") {
-        bytes = rest;
+        return rest.strip_suffix(b"\r").unwrap_or(rest);
     }
     bytes
 }
@@ -792,40 +846,17 @@ fn encode_map_compact(map: Map<Alloc<'_>>) -> String using alloc: Alloc<'_> {
     let val = Value::Map(map);
     match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => String::from_str(text.as_str()),
-        Err(_) => unreachable!("JSON-RPC response contains no Value::Bytes or non-finite floats"),
-    }
-}
-
-fn clone_map_in<A: Allocator, B: Allocator + Clone>(map: &Map<A>, alloc: B) -> Map<B> {
-    let mut out = Map::with_capacity_in(map.len(), alloc.clone());
-    for (k, v) in map.iter() {
-        out.insert(DataString::from_str_in(k, alloc.clone()), clone_value_in(v, alloc.clone()));
-    }
-    out
-}
-
-fn clone_value_in<A: Allocator, B: Allocator + Clone>(val: &Value<A>, alloc: B) -> Value<B> {
-    match val {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(n) => Value::Int(*n),
-        Value::Float(f) => Value::Float(*f),
-        Value::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
-        Value::Bytes(bytes) => {
-            let mut out = DataVec::with_capacity_in(bytes.len(), alloc);
-            for &b in bytes.as_slice() {
-                out.push(b);
-            }
-            Value::Bytes(out)
+        // The error envelope itself failed to encode. Do not re-enter the writer.
+        Err(error) => {
+            let reason = match error.what {
+                blaze_json::Unwritable::Bytes => "raw bytes",
+                blaze_json::Unwritable::NonFinite(_) => "non-finite float",
+            };
+            let mut reply = String::from_str(r#"{"error":{"code":-32603,"message":"cannot encode error response: "#);
+            reply.push_str(reason);
+            reply.push_str(r#""},"id":null,"jsonrpc":"2.0"}"#);
+            reply
         }
-        Value::List(items) => {
-            let mut out = DataVec::with_capacity_in(items.len(), alloc.clone());
-            for item in items.iter() {
-                out.push(clone_value_in(item, alloc.clone()));
-            }
-            Value::List(out)
-        }
-        Value::Map(map) => Value::Map(clone_map_in(map, alloc)),
     }
 }
 
@@ -849,17 +880,49 @@ pub fn resolve_blaze_home_dir(blaze_home: &str) -> &str {
 }
 
 /// Parse compiler/runtime diagnostic lines emitted by `blaze` (e.g. `src/cell_1.rs:10:5: error[E0308]: ...`
-/// or `error: ...`) into [`EvalDiagnostic`] records.
+/// or `error: ...`) into [`EvalDiagnostic`] records. Keep complete lines from at most
+/// [`MAX_MESSAGE_BYTES`] of output and report truncation as a final warning.
 pub fn parse_blaze_diagnostics(text: &str) -> CompactVec<EvalDiagnostic> using alloc: Alloc<'_> {
+    // Match blaze-repl's MAX_SESSION_DIAGNOSTICS, including the truncation warning.
+    const MAX_DIAGNOSTICS: usize = 16_384;
     let mut out = CompactVec::new();
-    for raw_line in text.lines() {
+    let mut truncated = text.len() > MAX_MESSAGE_BYTES;
+    let complete = if truncated {
+        // ASCII LF always starts a UTF-8 character, even if the byte limit splits one.
+        text.as_bytes()
+            .get(..MAX_MESSAGE_BYTES)
+            .and_then(|bytes| bytes.iter().rposition(|&byte| byte == b'\n'))
+            .and_then(|end| text.get(..end))
+            .unwrap_or_default()
+    } else {
+        text
+    };
+    for raw_line in complete.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(diag) = parse_single_diag_line(line) {
+            if out.len() == MAX_DIAGNOSTICS {
+                diag.free();
+                truncated = true;
+                break;
+            }
             out.push(diag);
         }
+    }
+    if truncated {
+        if out.len() == MAX_DIAGNOSTICS {
+            out.pop().drop_with(alloc);
+        }
+        out.push(EvalDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: None,
+            message: CompactString::from_str("diagnostic output truncated at byte or record limit"),
+            file: None,
+            line: None,
+            column: None,
+        });
     }
     out
 }
@@ -870,21 +933,29 @@ fn parse_single_diag_line(line: &str) -> Option<EvalDiagnostic> using alloc: All
     if let Some(diag) = parse_blaze_native_diag_line(line) {
         return Some(diag);
     }
-    // Form 1: `<file>:<line>:<col>: <severity>[<code>]: <message>`
-    if let Some((loc, rest)) = split_file_line_col_prefix(line) {
-        if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
-            return Some(EvalDiagnostic {
-                severity,
-                code: code.map(|c| CompactString::from_str(c)),
-                message: CompactString::from_str(msg),
-                file: Some(CompactString::from_str(loc.0)),
-                line: Some(loc.1),
-                column: Some(loc.2),
-            });
+    // A bare diagnostic may quote a location after a space. With no space,
+    // the severity word itself may be part of a filename.
+    let bare = parse_severity_prefix(line);
+    let spaced = bare.is_some()
+        && line.split_once(':').is_some_and(|(_, rest)| rest.starts_with(char::is_whitespace));
+    if !spaced {
+        for (end, _) in line.match_indices(':').skip(2) {
+            if let Some((file, row, column)) = parse_file_line_col_token(line.get(..end)?) {
+                let rest = line.get(end + 1..)?.trim_start();
+                if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
+                    return Some(EvalDiagnostic {
+                        severity,
+                        code: code.map(|c| CompactString::from_str(c)),
+                        message: CompactString::from_str(msg),
+                        file: Some(CompactString::from_str(file)),
+                        line: Some(row),
+                        column: Some(column),
+                    });
+                }
+            }
         }
     }
-    // Form 2: `<severity>[<code>]: <message>`
-    if let Some((severity, code, msg)) = parse_severity_prefix(line) {
+    if let Some((severity, code, msg)) = bare {
         return Some(EvalDiagnostic {
             severity,
             code: code.map(|c| CompactString::from_str(c)),
@@ -907,8 +978,17 @@ fn parse_blaze_native_diag_line(line: &str) -> Option<EvalDiagnostic> using allo
     let (sev_tok, after_sev) = after_id.split_once("  ")?;
     let (severity, code) = parse_severity_token(sev_tok)?;
     let rest = after_sev.trim_start();
-    if let Some((loc_tok, msg)) = rest.split_once("  ") {
-        if let Some((file, line_no, col_no)) = parse_file_line_col_token(loc_tok) {
+    // Coordinates cannot contain spaces. Check each field once, keeping the
+    // full path prefix even when earlier double spaces were part of the name.
+    let mut start = 0;
+    for (end, _) in rest.match_indices("  ") {
+        let field = rest.get(start..end)?;
+        start = end + 2;
+        if field.matches(':').count() < 2 {
+            continue;
+        }
+        if let Some((file, line_no, col_no)) = parse_file_line_col_token(rest.get(..end)?) {
+            let msg = rest.get(start..)?;
             return Some(EvalDiagnostic {
                 severity,
                 code: code.map(|c| CompactString::from_str(c)),
@@ -952,30 +1032,17 @@ fn parse_severity_token(tok: &str) -> Option<(DiagnosticSeverity, Option<&str>)>
 }
 
 fn parse_file_line_col_token(tok: &str) -> Option<(&str, u32, u32)> {
-    let mut parts = tok.splitn(3, ':');
-    let file = parts.next()?;
-    let line_str = parts.next()?;
+    // Split from the coordinates so a Windows drive or a space stays in the path.
+    let mut parts = tok.rsplitn(3, ':');
     let col_str = parts.next()?;
-    if file.is_empty() || file.contains(' ') {
+    let line_str = parts.next()?;
+    let file = parts.next()?;
+    if file.is_empty() {
         return None;
     }
-    let line_no = line_str.parse::<u32>().ok()?;
-    let col_no = col_str.parse::<u32>().ok()?;
-    Some((file, line_no, col_no))
-}
-
-fn split_file_line_col_prefix(line: &str) -> Option<((&str, u32, u32), &str)> {
-    let mut parts = line.splitn(4, ':');
-    let file = parts.next()?;
-    let line_str = parts.next()?;
-    let col_str = parts.next()?;
-    let rest = parts.next()?.trim_start();
-    if file.is_empty() || file.contains(' ') {
-        return None;
-    }
-    let line_no = line_str.parse::<u32>().ok()?;
-    let col_no = col_str.parse::<u32>().ok()?;
-    Some(((file, line_no, col_no), rest))
+    let Ok(row) = line_str.parse::<u32>() else { return None };
+    let Ok(col) = col_str.parse::<u32>() else { return None };
+    Some((file, row, col))
 }
 
 fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &str)> {
@@ -992,15 +1059,33 @@ fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &
     };
 
     if let Some(after_bracket) = after_sev.strip_prefix('[') {
-        let close = after_bracket.find(']')?;
-        let code = &after_bracket[..close];
-        let rest = after_bracket[close + 1..].strip_prefix(':')?.trim();
+        let (code, after_code) = after_bracket.split_once(']')?;
+        let rest = after_code.strip_prefix(':')?.trim();
         return Some((severity, (!code.is_empty()).then_some(code), rest));
     }
     if let Some(rest) = after_sev.strip_prefix(':') {
         return Some((severity, None, rest.trim()));
     }
     None
+}
+
+fn append_diagnostic(
+    out: &mut String,
+    severity: DiagnosticSeverity,
+    code: Option<&str>,
+    message: &str,
+) using alloc: Alloc<'_> {
+    if !out.is_empty() && !out.as_str().ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(severity.as_str());
+    if let Some(code) = code {
+        out.push('[');
+        out.push_str(code);
+        out.push(']');
+    }
+    out.push_str(": ");
+    out.push_str(message);
 }
 
 /// Format concise human-readable MCP `content[0].text` for an [`EvalResponse`].
@@ -1012,28 +1097,32 @@ pub fn format_eval_summary_in(resp: &EvalResponse) -> String using alloc: Alloc<
             out.push('\n');
         }
     }
-    if let Some(val) = &resp.value {
-        out.push_str(val.as_str());
-    } else if !resp.ok {
-        if !resp.diagnostics.is_empty() {
-            for (idx, d) in resp.diagnostics.iter().enumerate() {
-                if idx > 0 {
-                    out.push('\n');
-                }
-                out.push_str(d.severity.as_str());
-                if let Some(code) = &d.code {
-                    out.push('[');
-                    out.push_str(code.as_str());
-                    out.push(']');
-                }
-                out.push_str(": ");
-                out.push_str(d.message.as_str());
-            }
-        } else if !resp.stderr.is_empty() {
-            out.push_str(resp.stderr.as_str().trim());
-        } else {
-            out.push_str("evaluation failed");
+    if !resp.ok {
+        let mut reported = "".lines();
+        if !resp.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+            let reason = resp.stderr.as_str().trim();
+            out.push_str(if reason.is_empty() { "evaluation failed" } else { reason });
+            // The driver also parses stderr into diagnostics in source order.
+            // Walk the lines once, even for a frame full of warnings.
+            reported = reason.lines();
         }
+        for d in resp.diagnostics.iter() {
+            let code = d.code.as_ref().map(|s| s.as_str());
+            let message = d.message.as_str();
+            let already_shown = reported.any(|line| {
+                let Some(parsed) = parse_single_diag_line(line.trim()) else {
+                    return false;
+                };
+                let same = &parsed == d;
+                parsed.free();
+                same
+            });
+            if !already_shown {
+                append_diagnostic(&mut out, d.severity, code, message);
+            }
+        }
+    } else if let Some(val) = &resp.value {
+        out.push_str(val.as_str());
     } else if out.is_empty() {
         out.push_str("()");
     }
@@ -1043,44 +1132,54 @@ pub fn format_eval_summary_in(resp: &EvalResponse) -> String using alloc: Alloc<
 /// Format concise human-readable MCP `content[0].text` for a [`blaze_api::Response`].
 pub fn format_rpc_summary_in<A: Allocator>(resp: &Response<A>) -> String using alloc: Alloc<'_> {
     let mut out = String::new();
-    match resp {
+    let diagnostics = match resp {
         Response::Ok { exit_code, diagnostics, artifact, stdout, stderr, tab, .. } => {
-            if let Some(t) = tab {
+            // A completed RPC can still be a failed tool invocation. Match the
+            // driver's isError decision even when the child also printed stdout.
+            if *exit_code != 0 {
+                let mut status = FixedString::<{ "failed (exit_code=-2147483648)".len() }>::new();
+                blaze_own::text::format_into(&mut status, core::format_args!("failed (exit_code={exit_code})"));
+                out.push_str(status.as_str());
+                if !diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+                    for field in [stderr, tab, stdout] {
+                        if let Some(text) = field {
+                            if !text.is_empty() {
+                                out.push('\n');
+                                out.push_str(text.as_str());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(t) = tab {
                 out.push_str(t.as_str());
             } else if let Some(s) = stdout {
                 out.push_str(s.as_str());
             } else if let Some(art) = artifact {
                 out.push_str("built artifact: ");
                 out.push_str(art.as_str());
-            } else if !diagnostics.is_empty() {
-                for (idx, d) in diagnostics.iter().enumerate() {
-                    if idx > 0 {
-                        out.push('\n');
-                    }
-                    out.push_str(d.severity.as_str());
-                    out.push_str(": ");
-                    out.push_str(d.message.as_str());
+            } else if diagnostics.is_empty() {
+                if let Some(e) = stderr {
+                    out.push_str(e.as_str().trim());
+                } else {
+                    out.push_str("ok (exit_code=0)");
                 }
-            } else if let Some(e) = stderr {
-                out.push_str(e.as_str().trim());
-            } else {
-                let mut status = FixedString::<32>::new();
-                fmt::write(&mut status, format_args!("ok (exit_code={exit_code})"))
-                    .expect("an i32 and the status prefix fit in 32 bytes");
-                out.push_str(status.as_str());
             }
+            if *exit_code == 0 && !out.is_empty() {
+                return out;
+            }
+            diagnostics
         }
         Response::Err { error, diagnostics } => {
             out.push_str(error.code.as_str());
             out.push_str(": ");
             out.push_str(error.message.as_str());
-            for d in diagnostics.iter() {
-                out.push('\n');
-                out.push_str(d.severity.as_str());
-                out.push_str(": ");
-                out.push_str(d.message.as_str());
-            }
+            diagnostics
         }
+    };
+    for d in diagnostics.iter() {
+        append_diagnostic(
+            &mut out, d.severity, d.code.as_ref().map(|s| s.as_str()), d.message.as_str(),
+        );
     }
     out
 }

@@ -21,7 +21,9 @@ fn retag(effect: Effect, tag: Tag) -> Effect {
     match effect {
         Effect::MapWrite { file, len, .. } => Effect::MapWrite { file, len, tag },
         Effect::Truncate { file, len, .. } => Effect::Truncate { file, len, tag },
+        Effect::TruncateExisting { file, len, .. } => Effect::TruncateExisting { file, len, tag },
         Effect::Sync { file, .. } => Effect::Sync { file, tag },
+        Effect::SyncExisting { file, .. } => Effect::SyncExisting { file, tag },
         Effect::Rename { from, to, .. } => Effect::Rename { from, to, tag },
         Effect::Remove { file, .. } => Effect::Remove { file, tag },
         other => other,
@@ -51,7 +53,7 @@ enum SubmitStop {
 /// settled stop (safe to remove the scratch file) from an unsettled stop (must not race cleanup
 /// against an in-flight effect).
 fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result<Done, SubmitStop> {
-    if matches!(effect, Effect::Sync { .. }) && io.plant() == super::Plant::SyncSkipped {
+    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.plant() == super::Plant::SyncSkipped {
         return Ok(Done::Synced);
     }
     let began = io.now();
@@ -152,10 +154,8 @@ impl Dir<ReadWrite> {
         let key = self.beneath(path);
         cx.stopped_by(self.io.now())
             .map_err(|s| FsError::new(FsOp::Publish, &key, FsKind::Stopped(s)))?;
-        if let Some(quota) = self.quota.as_deref()
-            && let Err(over) = quota.take(room)
-        {
-            return Err(FsError::new(FsOp::Publish, &key, FsKind::OverQuota(over)));
+        if let Some(quota) = self.quota.as_deref() {
+            quota.take(room).map_err(|over| FsError::new(FsOp::Publish, &key, FsKind::OverQuota(over)))?;
         }
         let fresh = self.io.fresh();
         let unique = if self.io.is_sim() {
@@ -413,8 +413,8 @@ mod tests {
             let choice = match tape.int_in(0..=9u64, "choice") {
                 0..=2 => ActorChoice::Step(0),
                 3..=5 => ActorChoice::Step(1),
-                6 => ActorChoice::Start(0, tape.int_in(1..=8192u64, "len 0") as usize, tape.one_in(4, "refuse 0")),
-                7 => ActorChoice::Start(1, tape.int_in(1..=8192u64, "len 1") as usize, tape.one_in(4, "refuse 1")),
+                6 => ActorChoice::Start(0, tape.int_in(1..=8192usize, "len 0"), tape.one_in(4, "refuse 0")),
+                7 => ActorChoice::Start(1, tape.int_in(1..=8192usize, "len 1"), tape.one_in(4, "refuse 1")),
                 _ => ActorChoice::Crash,
             };
             steps.push(choice);
@@ -426,14 +426,14 @@ mod tests {
     fn payload_of(seq: u8, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         let fill = seq.wrapping_mul(37).wrapping_add(1);
-        for i in 0..len {
-            out.push(fill.wrapping_add((i % 251) as u8));
+        for byte in (0u8..251).cycle().take(len) {
+            out.push(fill.wrapping_add(byte));
         }
         out
     }
 
     fn ask_sim(sim: &mut blaze_core::sim::Sim, effect: Effect, plant: Plant) -> Done {
-        if matches!(effect, Effect::Sync { .. }) && plant == Plant::SyncSkipped {
+        if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && plant == Plant::SyncSkipped {
             return Done::Synced;
         }
         let mut effects = alloc::vec![effect];
@@ -596,12 +596,12 @@ mod tests {
                             // has already submitted a concurrent `Rename` may appear after a crash.
                             let mut next_allowed = alloc::vec![Some(actor.payload.clone())];
                             let other_slot = 1 - slot;
-                            if let Some(other) = actors[other_slot].as_ref()
-                                && other.renamed_submitted
-                            {
-                                let cand = Some(other.payload.clone());
-                                if !next_allowed.contains(&cand) {
-                                    next_allowed.push(cand);
+                            if let Some(other) = actors[other_slot].as_ref() {
+                                if other.renamed_submitted {
+                                    let cand = Some(other.payload.clone());
+                                    if !next_allowed.contains(&cand) {
+                                        next_allowed.push(cand);
+                                    }
                                 }
                             }
                             allowed = next_allowed;

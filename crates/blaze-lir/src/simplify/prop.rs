@@ -17,7 +17,7 @@
 //! What is not folded, by rule: an operation that traps on its operands (division by zero,
 //! `sdiv` of `MIN` by -1) stays, so its trap stays; an instruction with any flags stays (a
 //! promise such as `nsw` or `exact` could make the folded value undefined, and the evaluator
-//! models no flag); floats, vectors and pointers are not folded.
+//! models no flag). Scalar floats use the evaluator's bit-level folding rules.
 //!
 //! The output ([`super::dce::rebuild`]): every use reads the value its value stands for; an
 //! instruction with a known integer, not a parameter, is that `iconst` (or `iconst_wide`) in
@@ -25,11 +25,13 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard};
+use crate::GuardedVec;
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
-    dce::{Edit, Incoming, NONE, filled, incoming, rebuild, reachable},
+    dce::{Edit, Incoming, NONE, incoming, rebuild, reachable},
     value_info::{ValFact, ValueInfo, eval_icmp_facts, scalar_int_width, width_mask},
     set_at, to_idx, to_u32,
 };
@@ -39,7 +41,6 @@ use crate::{
         binary, compare, convert, fold_float_binary, fold_float_cmp, fold_float_convert,
         fold_float_unary, iconst_value, mask, overflow, unary, wide_value,
     },
-    verify,
 };
 
 /// A planted wrong rewrite, for the pass's control test (rule 53); [`Plant::None`] in every
@@ -102,41 +103,50 @@ fn propagate_inner<A: Allocator + Copy>(
 ) -> Result<Func<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    if view.blocks() == 0 {
-        return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
-    }
+    // The meet reads one argument per parameter. Prove edge arities and
+    // operand dominance before a fold can erase evidence of malformed IR.
+    crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let len = view.len();
-    let mut jump = filled(len, NONE, &alloc);
-    let reached = reachable(&view, &jump, &alloc);
-    let into = incoming(&view, &reached, &jump, &alloc);
+    let invalid = || SimplifyError::Refused { inst: len, what: "invalid propagation table index or edge count" };
+    let Ok(_) = u32::try_from(len) else { return Err(invalid()) };
+    let Ok(_) = core::alloc::Layout::array::<Alias>(len) else { return Err(invalid()) };
+    let Ok(_) = core::alloc::Layout::array::<Option<u128>>(len) else { return Err(invalid()) };
+    let mut jump = scratch_filled(len, NONE, wave_alloc);
+    let reached = reachable(&view, &jump, wave_alloc);
+    let into = incoming(&view, &reached, &jump, wave_alloc)?;
 
     // Single pass over reached blocks: build CSR def-use edges for values that can ever gain a
-    // fact, record each eligible block parameter's block, and seed the worklist.
-    let mut param_block = filled(len, NONE, &alloc);
-    let mut use_counts = filled(len + 1, 0u32, &alloc);
-    let mut raw_edges = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
-    );
-    let mut call_indirects = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    let mut queue = Queue::new(len, &alloc);
-    let mut in_work = filled(len, false, &alloc);
+    // fact, initialize each eligible block parameter's meet, and seed the worklist.
+    let mut param_index = scratch_filled(len, NONE, wave_alloc);
+    let mut meets = scratch_vec(0, wave_alloc);
+    let offsets = len.checked_add(1).ok_or_else(invalid)?;
+    let mut use_counts = scratch_filled(offsets, 0u32, wave_alloc);
+    let mut raw_edges = scratch_vec(0, wave_alloc);
+    let mut call_indirects = scratch_vec(0, wave_alloc);
+    let mut queue = Queue::new(len, wave_alloc);
+    let mut in_work = scratch_filled(len, false, wave_alloc);
 
-    for b in (0..view.blocks()).filter(|&b| reached[b]) {
-        let block = Block(b as u32);
+    for b in (0..view.blocks()).filter(|&b| at(&reached, b, false)) {
+        let block = Block(to_u32(b));
         let params = view.params(block);
-        if into.targets_only[b] {
+        if at(&into.targets_only, b, false) {
             let edges = into.edges_into(b);
             for (k, param) in (params.start..params.end).enumerate() {
-                param_block[param] = b as u32;
-                let p = param as u32;
+                *param_index.get_mut(param).ok_or_else(invalid)? = to_u32(meets.len());
+                with alloc = wave_alloc { meets.push(ParamMeet {
+                    block: to_u32(b),
+                    matched: 0,
+                    first: NONE,
+                    distinct: false,
+                    #[cfg(test)]
+                    visits: 0,
+                }) };
+                let p = to_u32(param);
                 for &args in edges {
-                    let arg = view.extra[args as usize + k];
+                    let arg = *view.extra.get(to_idx(args).checked_add(k).ok_or_else(invalid)?).ok_or_else(invalid)?;
                     if arg != p {
-                        use_counts[arg as usize + 1] += 1;
+                        let count = use_counts.get_mut(to_idx(arg).saturating_add(1)).ok_or_else(invalid)?;
+                        *count = count.checked_add(1).ok_or_else(invalid)?;
                         with alloc = wave_alloc { raw_edges.push((arg, p)) };
                     }
                 }
@@ -145,15 +155,16 @@ fn propagate_inner<A: Allocator + Copy>(
         }
         for inst in params.end..view.block(block).end {
             if view.op(inst) == Op::CallIndirect {
-                with alloc = wave_alloc { call_indirects.push(inst as u32) };
+                with alloc = wave_alloc { call_indirects.push(to_u32(inst)) };
                 continue;
             }
             let Some((n, deps, seed)) = foldable_deps(&view, inst) else {
                 continue;
             };
-            let u = inst as u32;
-            for &d in &deps[..n as usize] {
-                use_counts[d as usize + 1] += 1;
+            let u = to_u32(inst);
+            for &d in deps.iter().take(usize::from(n)) {
+                let count = use_counts.get_mut(to_idx(d).saturating_add(1)).ok_or_else(invalid)?;
+                *count = count.checked_add(1).ok_or_else(invalid)?;
                 with alloc = wave_alloc { raw_edges.push((d, u)) };
             }
             if seed {
@@ -162,155 +173,132 @@ fn propagate_inner<A: Allocator + Copy>(
         }
     }
 
-    for v in 0..len {
-        use_counts[v + 1] += use_counts[v];
+    let mut total = 0u32;
+    for count in use_counts.iter_mut() {
+        total = total.checked_add(*count).ok_or_else(invalid)?;
+        *count = total;
     }
     let use_start = use_counts;
-    let mut fill = filled(len, 0u32, &alloc);
-    let mut use_list = filled(use_start[len] as usize, 0u32, &alloc);
+    let mut fill = scratch_filled(len, 0u32, wave_alloc);
+    let Ok(_) = core::alloc::Layout::array::<u32>(to_idx(total)) else { return Err(invalid()) };
+    let mut use_list = scratch_filled(to_idx(total), 0u32, wave_alloc);
     for &(def, user) in raw_edges.iter() {
-        let d = def as usize;
-        use_list[(use_start[d] + fill[d]) as usize] = user;
-        fill[d] += 1;
+        let d = to_idx(def);
+        let cursor = fill.get_mut(d).ok_or_else(invalid)?;
+        let slot = use_start.get(d).ok_or_else(invalid)?.checked_add(*cursor).ok_or_else(invalid)?;
+        *use_list.get_mut(to_idx(slot)).ok_or_else(invalid)? = user;
+        *cursor += 1;
     }
 
+    let mut aliases = scratch_vec(len, wave_alloc);
+    for value in 0..len {
+        let id = to_u32(value);
+        let uses = *fill.get(value).ok_or_else(invalid)?;
+        with alloc = wave_alloc { aliases.push(Alias { class: id, next: id, name: id, weight: 1 + u64::from(uses) }) };
+    }
     let mut facts = Facts {
         view,
+        rebound: if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)) } else { 0..0 },
         plant: cfg!(test) && plant == Plant::FoldSubAsAdd,
-        stands: Vec::with_capacity_in(len, alloc),
-        known: filled(len, Known::No, &alloc),
+        aliases,
+        known: scratch_filled(len, Known::No, wave_alloc),
     };
-    for value in 0..len as u32 {
-        facts.stands.push(value);
-    }
-
-    // Intrusive forest of `stands` children: if `facts.stands[x] == r`, `x` sits in `r`'s list.
-    // When `r` gains a fact, every node in `r`'s subtree now resolves to the new fact too, so
-    // its undecided users must be woken.
-    let mut stand_head = filled(len, NONE, &alloc);
-    let mut stand_next = filled(len, NONE, &alloc);
-    let mut relay_stack = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut users = Users {
+        param_index, meets, use_start, use_list, queue, in_work,
+        #[cfg(test)]
+        wake_work: 0,
+    };
 
     let mut any_stands = false;
     let mut any_folded = false;
     let mut any_jump = false;
 
-    with alloc = wave_alloc { drain_worklist(
-        &view,
-        &into,
-        &param_block,
-        &use_start,
-        &use_list,
-        &mut facts,
-        &mut queue,
-        &mut in_work,
-        &mut stand_head,
-        &mut stand_next,
-        &mut relay_stack,
-        &mut any_stands,
-        &mut any_folded,
-    ) };
+    drain_worklist(&view, &into, &mut facts, &mut users, &mut any_stands, &mut any_folded);
 
-    let cfg_alloc = alloc;
-    let folded_value_info = with alloc = wave_alloc { fold_value_info_facts(
+    let folded_value_info = fold_value_info_facts(
         &view,
         &reached,
         &mut facts,
-        &use_start,
-        &use_list,
-        &stand_head,
-        &stand_next,
-        &mut relay_stack,
-        &mut queue,
-        &mut in_work,
+        &mut users,
         &mut any_folded,
         &mut jump,
         &mut any_jump,
-        cfg_alloc,
+        alloc,
         work,
-    ) };
+    );
     if folded_value_info {
-        with alloc = wave_alloc { drain_worklist(
-            &view,
-            &into,
-            &param_block,
-            &use_start,
-            &use_list,
-            &mut facts,
-            &mut queue,
-            &mut in_work,
-            &mut stand_head,
-            &mut stand_next,
-            &mut relay_stack,
-            &mut any_stands,
-            &mut any_folded,
-        ) };
+        drain_worklist(&view, &into, &mut facts, &mut users, &mut any_stands, &mut any_folded);
     }
 
+    #[cfg(test)]
+    {
+        *work += users.wake_work;
+        for meet in users.meets.iter() {
+            *work += meet.visits;
+        }
+    }
     collapse_const_terminators(&view, &reached, &facts, &mut jump, &mut any_jump);
 
-    let mut devirt = filled(len, NONE, &alloc);
+    let mut devirt = scratch_filled(len, NONE, wave_alloc);
     let mut any_devirt = false;
     for &ci in call_indirects.iter() {
-        let inst = ci as usize;
+        let inst = to_idx(ci);
         let callee = view.operands(inst).value().0;
         if let Some(target_ref) = facts.func_ref(callee) {
-            devirt[inst] = target_ref;
+            *devirt.get_mut(inst).ok_or_else(invalid)? = target_ref;
             any_devirt = true;
         }
     }
 
     if !any_stands && !any_folded && !any_devirt && !any_jump {
-        crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
 
-    let mut stands = Vec::with_capacity_in(len, alloc);
-    let mut constant = filled(len, None, &alloc);
+    let mut stands = scratch_vec(len, wave_alloc);
+    let mut constant = scratch_filled(len, None, wave_alloc);
     for value in 0..len {
-        stands.push(facts.resolve(value as u32));
-        if view.op(value) != Op::Param
-            && let Known::Int(it) | Known::Float(it) = at(&facts.known, value, Known::No)
-        {
-            set_at(&mut constant, value, Some(it));
+        with alloc = wave_alloc { stands.push(facts.resolve(to_u32(value))) };
+        if view.op(value) != Op::Param {
+            if let Known::Int(it) | Known::Float(it) = at(&facts.known, value, Known::No) {
+                set_at(&mut constant, value, Some(it));
+            }
         }
     }
     let edit = Edit {
-        block_kept: filled(view.blocks(), true, &alloc),
-        inst_kept: filled(len, true, &alloc),
+        block_kept: scratch_filled(view.blocks(), true, wave_alloc),
+        inst_kept: scratch_filled(len, true, wave_alloc),
         stands,
         constant,
         jump,
         devirt,
-        merge_next: filled(view.blocks(), NONE, &alloc),
-        fma_fuse: filled(len, None, &alloc),
-        flags_and: filled(len, u8::MAX, &alloc),
+        merge_next: scratch_filled(view.blocks(), NONE, wave_alloc),
+        fma_fuse: scratch_filled(len, None, wave_alloc),
+        flags_and: scratch_filled(len, u8::MAX, wave_alloc),
     };
     rebuild(view, &edit, alloc)
 }
 
 /// Fixed-capacity FIFO ring buffer bounded by the value count (`in_work` guarantees at most
 /// `len` entries are queued at once).
-struct Queue<A: Allocator> {
-    buf: Vec<u32, A>,
+struct Queue<'a> {
+    buf: GuardedVec<'a, u32>,
     head: usize,
     tail: usize,
     count: usize,
 }
 
-impl<A: Allocator + Copy> Queue<A> {
-    fn new(len: usize, alloc: &A) -> Self {
-        Self { buf: filled(len.max(1), 0u32, alloc), head: 0, tail: 0, count: 0 }
+impl<'a> Queue<'a> {
+    fn new(len: usize, alloc: Alloc<'a>) -> Self {
+        Self { buf: scratch_filled(len.max(1), 0u32, alloc), head: 0, tail: 0, count: 0 }
     }
 
     #[inline]
     fn push(&mut self, v: u32, in_work: &mut [bool]) {
-        if !in_work[v as usize] {
-            in_work[v as usize] = true;
-            self.buf[self.tail] = v;
+        let Some(flag) = in_work.get_mut(to_idx(v)) else { return };
+        if !*flag {
+            let Some(slot) = self.buf.get_mut(self.tail) else { return };
+            *flag = true;
+            *slot = v;
             self.tail += 1;
             if self.tail == self.buf.len() {
                 self.tail = 0;
@@ -324,30 +312,85 @@ impl<A: Allocator + Copy> Queue<A> {
         if self.count == 0 {
             return None;
         }
-        let v = self.buf[self.head];
+        let v = *self.buf.get(self.head)?;
         self.head += 1;
         if self.head == self.buf.len() {
             self.head = 0;
         }
         self.count -= 1;
-        in_work[v as usize] = false;
+        *in_work.get_mut(to_idx(v))? = false;
         Some(v)
     }
 }
 
 #[inline]
 fn dedup3(c: u32, a: u32, b: u32) -> (u8, [u32; 3]) {
-    let mut out = [c, 0, 0];
-    let mut n = 1u8;
-    if a != c {
-        out[n as usize] = a;
-        n += 1;
+    if a == c && b == c {
+        (1, [c, 0, 0])
+    } else if a == c {
+        (2, [c, b, 0])
+    } else if b == c || b == a {
+        (2, [c, a, 0])
+    } else {
+        (3, [c, a, b])
     }
-    if b != c && b != a {
-        out[n as usize] = b;
-        n += 1;
+}
+
+// Classify once for both dependency discovery and folding. A mismatched result
+// type cannot acquire a fact, even for an otherwise foldable opcode.
+enum Fold {
+    Opaque, Select, Freeze, Bitcast, FuncAddr, Overflow,
+    Iconst, IconstWide, Binary, Unary, Project, Icmp, Fcmp, Convert, FromFloat,
+    Fconst, FconstWide, FloatUnary, FloatBinary, FromInt, FloatConvert,
+}
+
+fn classify(op: Op, ty: Ty) -> Fold {
+    let int = |kind| if ty.is_scalar() && ty.is_int() { kind } else { Fold::Opaque };
+    let float = |kind| if ty.is_scalar() && ty.is_float() { kind } else { Fold::Opaque };
+    let numeric = ty.is_scalar() && (ty.is_int() || ty.is_float());
+    match op {
+        Op::Param | Op::Vconst | Op::Null | Op::Uninit | Op::Frem | Op::Sqrt | Op::Floor | Op::Ceil
+        | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::TlsAddr | Op::AtomicLoad | Op::AtomicStore
+        | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::ReduceFmin | Op::ReduceFmax
+        | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+        | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCallIndirect | Op::AsmBr
+        | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::ReduceAdd | Op::ReduceMul
+        | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::Jump
+        | Op::Br | Op::Switch | Op::Assume | Op::SlotAddr | Op::SlotLive | Op::SlotDead
+        | Op::PtrAdd | Op::Load | Op::Store | Op::Splat | Op::Insert | Op::Extract | Op::Shuffle
+        | Op::Swizzle | Op::Bitmask | Op::Call | Op::Return | Op::Trap | Op::Unreachable
+        | Op::TailCall | Op::DataAddr | Op::PtrAddr | Op::Memcmp | Op::Memcpy | Op::Memmove | Op::Memset => Fold::Opaque,
+        Op::Select => Fold::Select,
+        Op::Freeze => if numeric || ty == Ty::PTR { Fold::Freeze } else { Fold::Opaque },
+        Op::Bitcast => if numeric { Fold::Bitcast } else { Fold::Opaque },
+        Op::FuncAddr => if numeric { Fold::Opaque } else { Fold::FuncAddr },
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+        | Op::UmulOverflow | Op::SmulOverflow => if numeric { Fold::Opaque } else { Fold::Overflow },
+        Op::Iconst => int(Fold::Iconst),
+        Op::IconstWide => int(Fold::IconstWide),
+        Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And
+        | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
+        | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
+        | Op::Umin | Op::Umax | Op::Smin | Op::Smax => int(Fold::Binary),
+        Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => int(Fold::Unary),
+        Op::Project => int(Fold::Project),
+        Op::Icmp => int(Fold::Icmp),
+        Op::Fcmp => int(Fold::Fcmp),
+        Op::Zext | Op::Sext | Op::Trunc => int(Fold::Convert),
+        Op::FptoUi | Op::FptoSi => int(Fold::FromFloat),
+        Op::Fconst => float(Fold::Fconst),
+        Op::FconstWide => float(Fold::FconstWide),
+        Op::Fneg | Op::Fabs => float(Fold::FloatUnary),
+        Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum
+        | Op::Fminimum | Op::Fmaximum | Op::Fcopysign => float(Fold::FloatBinary),
+        Op::UitoFp | Op::SitoFp => float(Fold::FromInt),
+        Op::Fpext | Op::Fptrunc => float(Fold::FloatConvert),
     }
-    (n, out)
 }
 
 /// Value operands `Facts::inst(inst)` reads, if `inst` can ever gain a fact:
@@ -358,157 +401,68 @@ fn foldable_deps(view: &View<'_>, inst: usize) -> Option<(u8, [u32; 3], bool)> {
         return None;
     }
     let op = view.op(inst);
-    let ty = Ty(view.tys[inst]);
-    if !(ty.is_scalar() && ty.is_int()) {
-        if ty.is_scalar() && ty.is_float() {
-            return match op {
-                Op::Fconst | Op::FconstWide => Some((0, [0, 0, 0], true)),
-                Op::Fneg
-                | Op::Fabs
-                | Op::UitoFp
-                | Op::SitoFp
-                | Op::Fpext
-                | Op::Fptrunc
-                | Op::Bitcast
-                | Op::Freeze => {
-                    let mut o = view.operands(inst);
-                    Some((1, [o.value().0, 0, 0], false))
-                }
-                Op::Fadd
-                | Op::Fsub
-                | Op::Fmul
-                | Op::Fdiv
-                | Op::FminNum
-                | Op::FmaxNum
-                | Op::Fminimum
-                | Op::Fmaximum
-                | Op::Fcopysign => {
-                    let mut o = view.operands(inst);
-                    let (a, b) = (o.value().0, o.value().0);
-                    let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
-                    Some((n, deps, false))
-                }
-                Op::Select => {
-                    let mut o = view.operands(inst);
-                    let (c, a, b) = (o.value().0, o.value().0, o.value().0);
-                    let (n, deps) = dedup3(c, a, b);
-                    Some((n, deps, a == b))
-                }
-                _ => None,
-            };
+    let ty = Ty(at(view.tys, inst, 0));
+    match classify(op, ty) {
+        Fold::Opaque => None,
+        Fold::Iconst | Fold::IconstWide | Fold::Fconst | Fold::FconstWide | Fold::FuncAddr => {
+            Some((0, [0, 0, 0], true))
         }
-        return match op {
-            Op::FuncAddr => Some((0, [0, 0, 0], true)),
-            Op::Freeze if ty == Ty::PTR => {
-                let mut o = view.operands(inst);
-                Some((1, [o.value().0, 0, 0], false))
-            }
-            Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow => {
-                let mut o = view.operands(inst);
-                let (a, b) = (o.value().0, o.value().0);
-                let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
-                Some((n, deps, false))
-            }
-            Op::Select => {
-                let mut o = view.operands(inst);
-                let (c, a, b) = (o.value().0, o.value().0, o.value().0);
-                let (n, deps) = dedup3(c, a, b);
-                Some((n, deps, a == b))
-            }
-            _ => None,
-        };
-    }
-    match op {
-        Op::Iconst | Op::IconstWide => Some((0, [0, 0, 0], true)),
-        Op::Sub | Op::And | Op::Or | Op::Xor => {
-            let mut o = view.operands(inst);
-            let (a, b) = (o.value().0, o.value().0);
-            let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
-            Some((n, deps, a == b))
-        }
-        Op::Add | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
-        | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
-        | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
-        | Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
-            let mut o = view.operands(inst);
-            let (a, b) = (o.value().0, o.value().0);
-            let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
-            Some((n, deps, false))
-        }
-        Op::Icmp => {
-            let mut o = view.operands(inst);
-            o.int_cond();
-            let (a, b) = (o.value().0, o.value().0);
-            let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
-            Some((n, deps, false))
-        }
-        Op::Fcmp => {
-            let mut o = view.operands(inst);
-            o.float_cond();
-            let (a, b) = (o.value().0, o.value().0);
-            let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
-            Some((n, deps, false))
-        }
-        Op::Neg
-        | Op::Not
-        | Op::Clz
-        | Op::Ctz
-        | Op::Popcnt
-        | Op::Bswap
-        | Op::Bitrev
-        | Op::Project
-        | Op::Zext
-        | Op::Sext
-        | Op::Trunc
-        | Op::FptoUi
-        | Op::FptoSi
-        | Op::Bitcast
-        | Op::Freeze => {
-            let mut o = view.operands(inst);
-            Some((1, [o.value().0, 0, 0], false))
-        }
-        Op::Select => {
+        Fold::Select => {
             let mut o = view.operands(inst);
             let (c, a, b) = (o.value().0, o.value().0, o.value().0);
             let (n, deps) = dedup3(c, a, b);
             Some((n, deps, a == b))
         }
-        _ => None,
+        Fold::Binary | Fold::FloatBinary | Fold::Overflow | Fold::Icmp | Fold::Fcmp => {
+            let mut o = view.operands(inst);
+            if op == Op::Icmp {
+                o.int_cond();
+            } else if op == Op::Fcmp {
+                o.float_cond();
+            }
+            let (a, b) = (o.value().0, o.value().0);
+            let seed = a == b && matches!(op, Op::Sub | Op::And | Op::Or | Op::Xor);
+            let (n, deps) = if a == b { (1, [a, 0, 0]) } else { (2, [a, b, 0]) };
+            Some((n, deps, seed))
+        }
+        Fold::Unary | Fold::FloatUnary | Fold::Project | Fold::Convert | Fold::FromInt
+        | Fold::FromFloat | Fold::FloatConvert | Fold::Bitcast | Fold::Freeze => {
+            let mut o = view.operands(inst);
+            Some((1, [o.value().0, 0, 0], false))
+        }
     }
+}
+
+/// Undecided members form a ring. Only the physical class head owns the weight
+/// and the SSA name safe to substitute (which need not be the head itself).
+struct Alias {
+    class: u32,
+    next: u32,
+    name: u32,
+    weight: u64,
 }
 
 /// The facts found so far.
-struct Facts<'v, A: Allocator> {
+struct Facts<'v, 'a> {
     view: View<'v>,
+    /// Poll arguments are supplied anew on resume, unlike saved SSA values.
+    rebound: core::ops::Range<usize>,
     /// `Plant::FoldSubAsAdd`, in a test.
     plant: bool,
-    /// Per value: the value it stands for, itself if none; set once, always to a value that
-    /// stands for none, so the chains end.
-    stands: Vec<u32, A>,
-    known: Vec<Known, A>,
+    aliases: GuardedVec<'a, Alias>,
+    known: GuardedVec<'a, Known>,
 }
 
-impl<A: Allocator> Facts<'_, A> {
+impl Facts<'_, '_> {
     fn decided(&self, value: usize) -> bool {
-        self.stands[value] != value as u32 || self.known[value] != Known::No
+        self.resolve(to_u32(value)) != to_u32(value) || at(&self.known, value, Known::No) != Known::No
     }
 
-    /// The value `value` stands for at the end of its chain.
-    fn resolve(&self, mut value: u32) -> u32 {
-        // A chain is acyclic and at most one link per value long.
-        for _ in 0..=self.stands.len() {
-            let next = self.stands[value as usize];
-            if next == value {
-                return value;
-            }
-            value = next;
-        }
-        unreachable!("a chain of `stands` longer than the values: a cycle, which `take` never makes")
+    /// Eager compression during the smaller ring's wake keeps every lookup O(1).
+    fn resolve(&self, value: u32) -> u32 {
+        self.aliases.get(to_idx(value))
+            .and_then(|a| self.aliases.get(to_idx(a.class)))
+            .map_or(value, |a| a.name)
     }
 
     /// The known integer `value` reads, when its type is a scalar integer.
@@ -548,78 +502,54 @@ impl<A: Allocator> Facts<'_, A> {
         }
     }
 
-    /// Records `fact` for `value`; whether it is new.
-    fn take(&mut self, value: usize, fact: Fact) -> bool {
-        match fact {
-            Fact::None => false,
-            Fact::Stands(other) => {
-                let other = self.resolve(other);
-                if other == value as u32 {
-                    return false;
-                }
-                self.stands[value] = other;
-                true
-            }
-            Fact::Known(known) => {
-                self.known[value] = known;
-                true
-            }
-        }
-    }
-
-    /// Block parameter `param`, the `k`th of its block, whose block's edges have their
-    /// arguments at `edges` in `extra`.
-    fn param(&self, param: usize, k: usize, edges: &[u32]) -> Fact {
-        let mut same = None;
-        let mut all_same = true;
-        let mut constant = None;
-        let mut all_constant = true;
-        let mut fconst = None;
-        let mut all_fconst = true;
-        let mut func_ref = None;
-        let mut all_func_ref = true;
-        for &args in edges {
-            let arg = self.resolve(self.view.extra[args as usize + k]);
-            if arg == param as u32 {
-                continue;
-            }
-            match same {
-                None => same = Some(arg),
-                Some(it) if it != arg => all_same = false,
-                Some(_) => {}
-            }
-            match (self.int(arg), constant) {
-                (Some((it, _)), None) => constant = Some(it),
-                (Some((it, _)), Some(was)) if it != was => all_constant = false,
-                (Some(_), Some(_)) => {}
-                (None, _) => all_constant = false,
-            }
-            match (self.float(arg), fconst) {
-                (Some((bits, _)), None) => fconst = Some(bits),
-                (Some((bits, _)), Some(was)) if bits != was => all_fconst = false,
-                (Some(_), Some(_)) => {}
-                (None, _) => all_fconst = false,
-            }
-            match (self.func_ref(arg), func_ref) {
-                (Some(r), None) => func_ref = Some(r),
-                (Some(r), Some(was)) if r != was => all_func_ref = false,
-                (Some(_), Some(_)) => {}
-                (None, _) => all_func_ref = false,
-            }
-        }
+    /// Alias classes only merge and constants never change. A matched prefix
+    /// therefore stays matched, even if its representative becomes a self edge.
+    /// Retry only the first conflicting argument on each wake.
+    fn param(&self, param: usize, meet: &mut ParamMeet, into: &Incoming<'_>) -> Fact {
+        let block = to_idx(meet.block);
+        let Some(&start) = self.view.block_starts.get(block) else { return Fact::None };
+        let Some(k) = param.checked_sub(to_idx(start)) else { return Fact::None };
+        let edges = into.edges_into(block);
         let ty = Ty(at(self.view.tys, param, 0));
-        match (same, all_same, constant, all_constant, fconst, all_fconst, func_ref, all_func_ref) {
-            (Some(value), true, _, _, _, _, _, _) => Fact::Stands(value),
-            (Some(_), false, Some(it), true, _, _, _, _) if ty.is_scalar() && ty.is_int() => {
-                Fact::Known(Known::Int(it))
+        if meet.first != NONE {
+            meet.first = self.resolve(meet.first);
+            if meet.first == to_u32(param) {
+                meet.first = NONE;
             }
-            (Some(_), false, _, _, Some(bits), true, _, _) if ty.is_scalar() && ty.is_float() => {
-                Fact::Known(Known::Float(bits))
+        }
+        for &args in edges.iter().skip(meet.matched) {
+            #[cfg(test)]
+            {
+                meet.visits += 1;
             }
-            (Some(_), false, _, _, _, _, Some(r), true) if ty == Ty::PTR => {
-                Fact::Known(Known::FuncRef(r))
+            let Some(&input) = self.view.extra.get(to_idx(args).saturating_add(k)) else { return Fact::None };
+            let arg = self.resolve(input);
+            if arg != to_u32(param) {
+                if meet.first == NONE {
+                    meet.first = arg;
+                } else if meet.first != arg {
+                    let constant = at(&self.known, to_idx(meet.first), Known::No);
+                    let supported = match constant {
+                        Known::Int(_) => ty.is_scalar() && ty.is_int(),
+                        Known::Float(_) => ty.is_scalar() && ty.is_float(),
+                        Known::FuncRef(_) => ty == Ty::PTR,
+                        Known::No | Known::Pair(..) => false,
+                    };
+                    if !supported || at(&self.known, to_idx(arg), Known::No) != constant {
+                        return Fact::None;
+                    }
+                    // Distinct definitions of the same immutable constant.
+                    meet.distinct = true;
+                }
             }
-            _ => Fact::None,
+            meet.matched += 1;
+        }
+        if meet.first == NONE {
+            Fact::None
+        } else if meet.distinct {
+            Fact::Known(at(&self.known, to_idx(meet.first), Known::No))
+        } else {
+            Fact::Stands(meet.first)
         }
     }
 
@@ -630,95 +560,59 @@ impl<A: Allocator> Facts<'_, A> {
             return Fact::None;
         }
         let op = view.op(inst);
-        let ty = Ty(view.tys[inst]);
-        let Some(width) = (ty.is_scalar() && ty.is_int()).then(|| ty.bits(view.head.ptr_bits)) else {
-            if ty.is_scalar() && ty.is_float() {
-                let mut o = view.operands(inst);
-                let ptr_bits = view.head.ptr_bits;
-                return match op {
-                    Op::Fconst => {
-                        Fact::Known(Known::Float(u128::from(o.imm()) & mask(ty.bits(ptr_bits))))
-                    }
-                    Op::FconstWide => {
-                        Fact::Known(Known::Float(wide_value(o.constant(), ty.bits(ptr_bits))))
-                    }
-                    Op::Fneg | Op::Fabs => self
-                        .float(o.value().0)
-                        .and_then(|(a, _)| fold_float_unary(op, ty, a))
-                        .map_or(Fact::None, |r| Fact::Known(Known::Float(r))),
-                    Op::Fadd
-                    | Op::Fsub
-                    | Op::Fmul
-                    | Op::Fdiv
-                    | Op::FminNum
-                    | Op::FmaxNum
-                    | Op::Fminimum
-                    | Op::Fmaximum
-                    | Op::Fcopysign => match (self.float(o.value().0), self.float(o.value().0)) {
-                        (Some((a, _)), Some((b, _))) => fold_float_binary(op, ty, a, b)
-                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r))),
-                        _ => Fact::None,
-                    },
-                    Op::UitoFp | Op::SitoFp => {
-                        let src = o.value().0;
-                        let from_ty = Ty(at(view.tys, to_idx(src), 0));
-                        self.int(src)
-                            .and_then(|(a, _)| fold_float_convert(op, from_ty, ty, ptr_bits, a))
-                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
-                    }
-                    Op::Fpext | Op::Fptrunc => {
-                        let src = o.value().0;
-                        self.float(src)
-                            .and_then(|(a, from_ty)| fold_float_convert(op, from_ty, ty, ptr_bits, a))
-                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
-                    }
-                    Op::Bitcast => {
-                        let src = o.value().0;
-                        let from_ty = Ty(at(view.tys, to_idx(src), 0));
-                        let src_bits = self
-                            .int(src)
-                            .map(|(v, _)| v)
-                            .or_else(|| self.float(src).map(|(v, _)| v));
-                        src_bits
-                            .and_then(|a| fold_float_convert(op, from_ty, ty, ptr_bits, a))
-                            .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
-                    }
-                    Op::Freeze => match self.float(o.value().0) {
-                        Some((a, _)) => Fact::Known(Known::Float(a)),
-                        None => Fact::None,
-                    },
-                    Op::Select => self.select(inst),
-                    _ => Fact::None,
-                };
-            }
-            return match op {
-                Op::FuncAddr => Fact::Known(Known::FuncRef(view.data[inst])),
-                Op::Freeze if ty == Ty::PTR => match self.func_ref(view.operands(inst).value().0) {
-                    Some(r) => Fact::Known(Known::FuncRef(r)),
-                    None => Fact::None,
-                },
-                Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow => {
-                    let mut o = view.operands(inst);
-                    match (self.int(o.value().0), self.int(o.value().0)) {
-                        (Some((a, width)), Some((b, _))) => {
-                            let (value, flag) = overflow(op, a, b, width);
-                            Fact::Known(Known::Pair(value, flag))
-                        }
-                        _ => Fact::None,
-                    }
-                }
-                Op::Select => self.select(inst),
-                _ => Fact::None,
-            };
-        };
+        let ty = Ty(at(view.tys, inst, 0));
+        let ptr_bits = view.head.ptr_bits;
+        let width = ty.bits(ptr_bits);
         let mut o = view.operands(inst);
-        match op {
-            Op::Iconst => Fact::Known(Known::Int(iconst_value(o.imm(), width))),
-            Op::IconstWide => Fact::Known(Known::Int(wide_value(o.constant(), width))),
-            Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And
-            | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
-            | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
-            | Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+        match classify(op, ty) {
+            Fold::Fconst => {
+                Fact::Known(Known::Float(u128::from(o.imm()) & mask(width)))
+            }
+            Fold::FconstWide => {
+                Fact::Known(Known::Float(wide_value(o.constant(), width)))
+            }
+            Fold::FloatUnary => self
+                .float(o.value().0)
+                .and_then(|(a, _)| fold_float_unary(op, ty, a))
+                .map_or(Fact::None, |r| Fact::Known(Known::Float(r))),
+            Fold::FloatBinary => match (self.float(o.value().0), self.float(o.value().0)) {
+                (Some((a, _)), Some((b, _))) => fold_float_binary(op, ty, a, b)
+                    .map_or(Fact::None, |r| Fact::Known(Known::Float(r))),
+                (None, None) | (None, Some(_)) | (Some(_), None) => Fact::None,
+            },
+            Fold::FromInt => {
+                let src = o.value().0;
+                let from_ty = Ty(at(view.tys, to_idx(src), 0));
+                self.int(src)
+                    .and_then(|(a, _)| fold_float_convert(op, from_ty, ty, ptr_bits, a))
+                    .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
+            }
+            Fold::FloatConvert => {
+                let src = o.value().0;
+                self.float(src)
+                    .and_then(|(a, from_ty)| fold_float_convert(op, from_ty, ty, ptr_bits, a))
+                    .map_or(Fact::None, |r| Fact::Known(Known::Float(r)))
+            }
+            Fold::Freeze if ty.is_float() => match self.float(o.value().0) {
+                Some((a, _)) => Fact::Known(Known::Float(a)),
+                None => Fact::None,
+            },
+            Fold::FuncAddr => view.data.get(inst).map_or(Fact::None, |&id| Fact::Known(Known::FuncRef(id))),
+            Fold::Freeze if ty == Ty::PTR => match self.func_ref(o.value().0) {
+                Some(r) => Fact::Known(Known::FuncRef(r)),
+                None => Fact::None,
+            },
+            Fold::Overflow => {
+                match (self.int(o.value().0), self.int(o.value().0)) {
+                    (Some((a, width)), Some((b, _))) => {
+                        overflow(op, a, b, width).map_or(Fact::None, |(value, flag)| Fact::Known(Known::Pair(value, flag)))
+                    }
+                    (None, None) | (None, Some(_)) | (Some(_), None) => Fact::None,
+                }
+            }
+            Fold::Iconst => Fact::Known(Known::Int(iconst_value(o.imm(), width))),
+            Fold::IconstWide => Fact::Known(Known::Int(wide_value(o.constant(), width))),
+            Fold::Binary => {
                 let (ra, rb) = (self.resolve(o.value().0), self.resolve(o.value().0));
                 let (ka, kb) = (self.int(ra), self.int(rb));
                 if let (Some((a, _)), Some((b, _))) = (ka, kb) {
@@ -736,86 +630,68 @@ impl<A: Allocator> Facts<'_, A> {
                 if self.plant && op == Op::Sub {
                     return Fact::None;
                 }
-                if view.op(ra as usize) == Op::Uninit || view.op(rb as usize) == Op::Uninit {
+                if view.op(to_idx(ra)) == Op::Uninit || view.op(to_idx(rb)) == Op::Uninit {
                     return Fact::None;
                 }
                 // Safe flag-preserving algebraic identities (flags == Flags::NONE checked above).
-                match op {
-                    Op::Add => match (ka, kb) {
-                        (_, Some((0, _))) => Fact::Stands(ra),
-                        (Some((0, _)), _) => Fact::Stands(rb),
-                        _ => Fact::None,
-                    },
-                    Op::Sub => match (ka, kb) {
-                        (_, Some((0, _))) => Fact::Stands(ra),
-                        _ if ra == rb => Fact::Known(Known::Int(0)),
-                        _ => Fact::None,
-                    },
-                    Op::Mul => match (ka, kb) {
-                        (_, Some((1, _))) => Fact::Stands(ra),
-                        (Some((1, _)), _) => Fact::Stands(rb),
-                        (_, Some((0, _))) | (Some((0, _)), _) => Fact::Known(Known::Int(0)),
-                        _ => Fact::None,
-                    },
-                    Op::And => match (ka, kb) {
-                        (_, Some((0, _))) | (Some((0, _)), _) => Fact::Known(Known::Int(0)),
-                        _ if ra == rb => Fact::Stands(ra),
-                        _ => Fact::None,
-                    },
-                    Op::Or => match (ka, kb) {
-                        (_, Some((0, _))) => Fact::Stands(ra),
-                        (Some((0, _)), _) => Fact::Stands(rb),
-                        _ if ra == rb => Fact::Stands(ra),
-                        _ => Fact::None,
-                    },
-                    Op::Xor => match (ka, kb) {
-                        (_, Some((0, _))) => Fact::Stands(ra),
-                        (Some((0, _)), _) => Fact::Stands(rb),
-                        _ if ra == rb => Fact::Known(Known::Int(0)),
-                        _ => Fact::None,
-                    },
-                    _ => Fact::None,
+                let zero_a = matches!(ka, Some((0, _)));
+                let zero_b = matches!(kb, Some((0, _)));
+                if (zero_b && matches!(op, Op::Add | Op::Sub | Op::Or | Op::Xor))
+                    || (op == Op::Mul && matches!(kb, Some((1, _))))
+                    || (ra == rb && matches!(op, Op::And | Op::Or))
+                {
+                    Fact::Stands(ra)
+                } else if (zero_a && matches!(op, Op::Add | Op::Or | Op::Xor))
+                    || (op == Op::Mul && matches!(ka, Some((1, _))))
+                {
+                    Fact::Stands(rb)
+                } else if ((zero_a || zero_b) && matches!(op, Op::Mul | Op::And))
+                    || (ra == rb && matches!(op, Op::Sub | Op::Xor))
+                {
+                    Fact::Known(Known::Int(0))
+                } else {
+                    Fact::None
                 }
             }
-            Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => match self.int(o.value().0) {
-                Some((a, _)) => Fact::Known(Known::Int(unary(op, a, width))),
+            Fold::Unary => match self.int(o.value().0) {
+                Some((a, _)) => unary(op, a, width).map_or(Fact::None, |v| Fact::Known(Known::Int(v))),
                 None => Fact::None,
             },
-            Op::Project => {
+            Fold::Project => {
                 let pair = self.resolve(o.value().0);
-                match (self.known[pair as usize], o.imm()) {
+                match (at(&self.known, to_idx(pair), Known::No), o.imm()) {
                     (Known::Pair(value, _), 0) => Fact::Known(Known::Int(value)),
                     (Known::Pair(_, flag), 1) => Fact::Known(Known::Int(u128::from(flag))),
-                    _ => Fact::None,
+                    (Known::Pair(..), 2..) | (Known::No | Known::Int(_) | Known::Float(_) | Known::FuncRef(_), _) => Fact::None,
                 }
             }
-            Op::Icmp => {
+            Fold::Icmp => {
                 let cond = o.int_cond();
                 match (self.int(o.value().0), self.int(o.value().0)) {
                     (Some((a, from)), Some((b, _))) => Fact::Known(Known::Int(u128::from(compare(cond, a, b, from)))),
-                    _ => Fact::None,
+                    (None, None) | (None, Some(_)) | (Some(_), None) => Fact::None,
                 }
             }
-            Op::Fcmp => {
+            Fold::Fcmp => {
                 let cond = o.float_cond();
                 match (self.float(o.value().0), self.float(o.value().0)) {
                     (Some((a, fty)), Some((b, _))) => fold_float_cmp(cond, fty, a, b)
                         .map_or(Fact::None, |holds| Fact::Known(Known::Int(u128::from(holds)))),
-                    _ => Fact::None,
+                    (None, None) | (None, Some(_)) | (Some(_), None) => Fact::None,
                 }
             }
-            Op::Select => self.select(inst),
-            Op::Zext | Op::Sext | Op::Trunc => match self.int(o.value().0) {
-                Some((a, from)) => Fact::Known(Known::Int(convert(op, a, from, width))),
+            Fold::Select => self.select(inst),
+            Fold::Convert => match self.int(o.value().0) {
+                Some((a, from)) => convert(op, a, from, width).map_or(Fact::None, |v| Fact::Known(Known::Int(v))),
                 None => Fact::None,
             },
-            Op::FptoUi | Op::FptoSi => {
+            Fold::FromFloat => {
                 let src = o.value().0;
                 self.float(src)
                     .and_then(|(a, from_ty)| fold_float_convert(op, from_ty, ty, view.head.ptr_bits, a))
                     .map_or(Fact::None, |r| Fact::Known(Known::Int(r)))
             }
-            Op::Bitcast => {
+            Fold::Bitcast => {
                 let src = o.value().0;
                 let from_ty = Ty(at(view.tys, to_idx(src), 0));
                 let src_bits = self
@@ -823,14 +699,14 @@ impl<A: Allocator> Facts<'_, A> {
                     .map(|(v, _)| v)
                     .or_else(|| self.float(src).map(|(v, _)| v));
                 src_bits
-                    .and_then(|a| fold_float_convert(op, from_ty, ty, view.head.ptr_bits, a))
-                    .map_or(Fact::None, |r| Fact::Known(Known::Int(r)))
+                    .and_then(|a| fold_float_convert(op, from_ty, ty, ptr_bits, a))
+                    .map_or(Fact::None, |r| Fact::Known(if ty.is_float() { Known::Float(r) } else { Known::Int(r) }))
             }
-            Op::Freeze => match self.int(o.value().0) {
+            Fold::Freeze => match self.int(o.value().0) {
                 Some((a, _)) => Fact::Known(Known::Int(a)),
                 None => Fact::None,
             },
-            _ => Fact::None,
+            Fold::Opaque => Fact::None,
         }
     }
 
@@ -876,87 +752,154 @@ impl<A: Allocator> Facts<'_, A> {
 
 #[inline]
 fn at<T: Copy>(slice: &[T], i: usize, default: T) -> T {
-    slice.get(i).copied().unwrap_or(default)
+    match slice.get(i) {
+        Some(&value) => value,
+        None => default,
+    }
 }
 
-fn wake_users<A: Allocator + Copy>(
-    root: u32,
-    facts: &Facts<'_, A>,
-    use_start: &[u32],
-    use_list: &[u32],
-    stand_head: &[u32],
-    stand_next: &[u32],
-    relay_stack: &mut blaze_own::cap::Vec<u32>,
-    queue: &mut Queue<A>,
-    in_work: &mut [bool],
-) using alloc: blaze_own::Alloc<'_>
-{
-    relay_stack.push(root);
-    while let Some(u) = relay_stack.pop() {
-        let us = to_idx(u);
-        let start = to_idx(at(use_start, us, 0));
-        let end = to_idx(at(use_start, us + 1, 0));
-        if let Some(users) = use_list.get(start..end) {
+struct ParamMeet {
+    block: u32,
+    matched: usize,
+    first: u32,
+    distinct: bool,
+    #[cfg(test)]
+    visits: u64,
+}
+
+struct Users<'a> {
+    param_index: GuardedVec<'a, u32>,
+    meets: GuardedVec<'a, ParamMeet>,
+    use_start: GuardedVec<'a, u32>,
+    use_list: GuardedVec<'a, u32>,
+    queue: Queue<'a>,
+    in_work: GuardedVec<'a, bool>,
+    #[cfg(test)]
+    wake_work: u64,
+}
+
+impl Users<'_> {
+    /// Only equality can become newly true when two unknowns merge. Sub, And,
+    /// Or, Xor, Select and parameter meets all read both sides of that equality.
+    /// Uninit can only disable identities. Every other fold needs a known value.
+    fn alias(&mut self, facts: &mut Facts<'_, '_>, value: usize, other: u32) {
+        let Some(from) = facts.aliases.get(value).map(|a| a.class) else { return };
+        let Some(to) = facts.aliases.get(to_idx(other)).map(|a| a.class) else { return };
+        if at(&facts.known, to_idx(other), Known::No) != Known::No {
+            self.wake(facts, from, to);
+            return;
+        }
+        let Some(left) = facts.aliases.get(to_idx(from)) else { return };
+        let Some(right) = facts.aliases.get(to_idx(to)) else { return };
+        let (small, large) = if left.weight <= right.weight {
+            (from, to)
+        } else {
+            // A parameter also compares each input to itself. An input in
+            // 'from' becomes a self edge, even if 'to' has no explicit uses.
+            if at(&self.param_index, to_idx(other), NONE) != NONE {
+                self.queue.push(other, &mut self.in_work);
+            }
+            (to, from)
+        };
+        let s = to_idx(small);
+        let l = to_idx(large);
+        let Some(large_alias) = facts.aliases.get_mut(l) else { return };
+        large_alias.name = other;
+        self.wake(facts, small, large);
+        // Each visited member and use at least doubles its class weight.
+        let Some(small_alias) = facts.aliases.get(s) else { return };
+        let (weight, next) = (small_alias.weight, small_alias.next);
+        let Some(large_alias) = facts.aliases.get_mut(l) else { return };
+        large_alias.weight += weight;
+        let old = core::mem::replace(&mut large_alias.next, next);
+        if let Some(alias) = facts.aliases.get_mut(s) {
+            alias.next = old;
+        }
+    }
+
+    fn publish(&mut self, facts: &mut Facts<'_, '_>, value: usize, known: Known) {
+        let Some(class) = facts.aliases.get(value).map(|a| a.class) else { return };
+        set_at(&mut facts.known, value, known);
+        self.wake(facts, class, class);
+    }
+
+    /// A known destination retires the whole source ring after this final
+    /// wake. Later copies point directly to it without revisiting old users.
+    fn wake(&mut self, facts: &mut Facts<'_, '_>, source: u32, dest: u32) {
+        let Some(name) = facts.aliases.get(to_idx(dest)).map(|a| a.name) else { return };
+        let retire = at(&facts.known, to_idx(name), Known::No) != Known::No;
+        let mut member = source;
+        loop {
+            let i = to_idx(member);
+            let Some(alias) = facts.aliases.get_mut(i) else { return };
+            let next = alias.next;
+            alias.class = dest;
+            if retire {
+                alias.next = member;
+            }
+            let Some(&lo) = self.use_start.get(i) else { return };
+            let Some(&hi) = self.use_start.get(i + 1) else { return };
+            let Some(users) = self.use_list.get(to_idx(lo)..to_idx(hi)) else { return };
+            #[cfg(test)]
+            {
+                self.wake_work += 1 + u64::from(hi - lo);
+            }
             for &user in users {
                 if !facts.decided(to_idx(user)) {
-                    queue.push(user, in_work);
+                    self.queue.push(user, &mut self.in_work);
                 }
             }
-        }
-        let mut child = at(stand_head, us, NONE);
-        while child != NONE {
-            relay_stack.push(child);
-            child = at(stand_next, to_idx(child), NONE);
+            if next == source {
+                break;
+            }
+            member = next;
         }
     }
 }
 
-fn drain_worklist<A: Allocator + Copy>(
+fn drain_worklist(
     view: &View<'_>,
-    into: &Incoming<A>,
-    param_block: &[u32],
-    use_start: &[u32],
-    use_list: &[u32],
-    facts: &mut Facts<'_, A>,
-    queue: &mut Queue<A>,
-    in_work: &mut [bool],
-    stand_head: &mut [u32],
-    stand_next: &mut [u32],
-    relay_stack: &mut blaze_own::cap::Vec<u32>,
+    into: &Incoming<'_>,
+    facts: &mut Facts<'_, '_>,
+    users: &mut Users<'_>,
     any_stands: &mut bool,
     any_folded: &mut bool,
-) using alloc: blaze_own::Alloc<'_>
-{
-    while let Some(v_u32) = queue.pop(in_work) {
+) {
+    while let Some(v_u32) = users.queue.pop(&mut users.in_work) {
         let v = to_idx(v_u32);
         if facts.decided(v) {
             continue;
         }
-        let b = at(param_block, v, NONE);
-        let fact = if b != NONE {
-            let k = v.saturating_sub(to_idx(at(view.block_starts, to_idx(b), 0)));
-            facts.param(v, k, into.edges_into(to_idx(b)))
+        let index = at(&users.param_index, v, NONE);
+        let fact = if index != NONE {
+            users.meets.get_mut(to_idx(index)).map_or(Fact::None, |meet| facts.param(v, meet, into))
         } else {
             facts.inst(v)
         };
-        if !facts.take(v, fact) {
-            continue;
+        match fact {
+            Fact::None => {}
+            Fact::Stands(other) => {
+                let name = facts.resolve(other);
+                // Aliases apply to every use, including saved values read after
+                // suspension. Reject rebound names before any dependent fold.
+                // A select or edge reads Uninit once. Substituting it at
+                // every use would let those reads choose different bits.
+                if name != v_u32 && !facts.rebound.contains(&to_idx(name))
+                    && view.op(to_idx(name)) != Op::Uninit
+                {
+                    users.alias(facts, v, name);
+                    *any_stands = true;
+                }
+            }
+            Fact::Known(known) => {
+                users.publish(facts, v, known);
+                if matches!(known, Known::Int(_) | Known::Float(_))
+                    && !matches!(view.op(v), Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide)
+                {
+                    *any_folded = true;
+                }
+            }
         }
-        let stands_v = at(&facts.stands, v, v_u32);
-        if stands_v != v_u32 {
-            *any_stands = true;
-            let root = to_idx(stands_v);
-            set_at(stand_next, v, at(stand_head, root, NONE));
-            set_at(stand_head, root, v_u32);
-        } else if matches!(at(&facts.known, v, Known::No), Known::Int(_) | Known::Float(_))
-            && !matches!(
-                view.op(v),
-                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide
-            )
-        {
-            *any_folded = true;
-        }
-        wake_users(v_u32, facts, use_start, use_list, stand_head, stand_next, relay_stack, queue, in_work);
     }
 }
 
@@ -1016,34 +959,35 @@ fn exact_const_fact(f: ValFact, width: u32) -> Option<u128> {
 /// Target ordinal for an `Op::Switch` or `Op::Br` terminator at `inst` when its
 /// scrutinee/condition is proved equal to `value`.
 fn terminator_target_for_const(view: &View<'_>, inst: usize, value: u128) -> Option<u32> {
-    match view.op(inst) {
-        Op::Br => Some(if value != 0 { 0 } else { 1 }),
-        Op::Switch => {
-            let mut o = view.operands(inst);
-            let scrutinee = o.value();
-            let width = scalar_int_width(Ty(at(view.tys, to_idx(scrutinee.0), 0)), view.head.ptr_bits);
-            if width == 0 {
-                return None;
-            }
-            o.target();
-            let found = o.cases(scrutinee).position(|(words, _)| wide_value(words, width) == value);
-            let chosen = match found {
-                Some(case) => u32::try_from(case).ok()?.checked_add(1)?,
-                None => 0,
-            };
-            if chosen == NONE { None } else { Some(chosen) }
-        }
-        _ => None,
+    if view.op(inst) == Op::Br {
+        return Some(if value != 0 { 0 } else { 1 });
     }
+    if view.op(inst) != Op::Switch {
+        return None;
+    }
+    let mut o = view.operands(inst);
+    let scrutinee = o.value();
+    let width = scalar_int_width(Ty(at(view.tys, to_idx(scrutinee.0), 0)), view.head.ptr_bits);
+    if width == 0 {
+        return None;
+    }
+    o.target();
+    // A successful lookup sets jump[inst], so the final sweep skips these cases.
+    let found = o.cases(scrutinee).position(|(words, _)| wide_value(words, width) == value);
+    let chosen = match found {
+        Some(case) => to_u32(case).checked_add(1)?,
+        None => 0,
+    };
+    if chosen == NONE { None } else { Some(chosen) }
 }
 
 /// Collapses an `Op::Switch` or `Op::Br` terminator in `block` to an unconditional jump when
 /// its scrutinee/condition is proved constant by `facts` or block-local `vi`.
-fn try_collapse_terminator<A: Allocator>(
+fn try_collapse_terminator(
     view: &View<'_>,
     block: Block,
     inst: usize,
-    facts: &Facts<'_, A>,
+    facts: &Facts<'_, '_>,
     vi: Option<&ValueInfo<'_>>,
     jump: &mut [u32],
     any_jump: &mut bool,
@@ -1067,9 +1011,8 @@ fn try_collapse_terminator<A: Allocator>(
     } else if let Some(vi) = vi {
         let m = width_mask(width);
         let raw_idx = to_idx(raw);
-        if vi.has_dom_analysis()
-            && let Some(c) = exact_const_fact(vi.base_fact(raw_idx), width)
-        {
+        let base = if vi.has_dom_analysis() { exact_const_fact(vi.base_fact(raw_idx), width) } else { None };
+        if let Some(c) = base {
             Some(c)
         } else {
             let f = fact_at_vi(vi, block, raw_idx, work);
@@ -1083,9 +1026,7 @@ fn try_collapse_terminator<A: Allocator>(
     } else {
         None
     };
-    if let Some(c) = const_val
-        && let Some(chosen) = terminator_target_for_const(view, inst, c)
-    {
+    if let Some(chosen) = const_val.and_then(|c| terminator_target_for_const(view, inst, c)) {
         set_at(jump, inst, chosen);
         *any_jump = true;
     }
@@ -1106,10 +1047,10 @@ fn fact_at_vi(vi: &ValueInfo<'_>, block: Block, inst: usize, work: &mut u64) -> 
 
 /// Collapses any reached `Op::Switch` or `Op::Br` terminator whose scrutinee/condition is
 /// proved constant in `facts` (including block parameters folded to a single constant).
-fn collapse_const_terminators<A: Allocator>(
+fn collapse_const_terminators(
     view: &View<'_>,
     reached: &[bool],
-    facts: &Facts<'_, A>,
+    facts: &Facts<'_, '_>,
     jump: &mut [u32],
     any_jump: &mut bool,
 ) {
@@ -1133,21 +1074,14 @@ fn collapse_const_terminators<A: Allocator>(
 fn fold_value_info_facts<A: Allocator + Copy>(
     view: &View<'_>,
     reached: &[bool],
-    facts: &mut Facts<'_, A>,
-    use_start: &[u32],
-    use_list: &[u32],
-    stand_head: &[u32],
-    stand_next: &[u32],
-    relay_stack: &mut blaze_own::cap::Vec<u32>,
-    queue: &mut Queue<A>,
-    in_work: &mut [bool],
+    facts: &mut Facts<'_, '_>,
+    users: &mut Users<'_>,
     any_folded: &mut bool,
     jump: &mut [u32],
     any_jump: &mut bool,
     alloc: A,
     work: &mut u64,
-) -> bool using alloc: blaze_own::Alloc<'_>
-{
+) -> bool {
     let mut has_candidate = false;
     'scan: for b in (0..view.blocks()).filter(|&b| at(reached, b, false)) {
         let block = Block(to_u32(b));
@@ -1185,9 +1119,8 @@ fn fold_value_info_facts<A: Allocator + Copy>(
         return false;
     }
 
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
-    let vi = LinearGuard::new(ValueInfo::analyze(*view, &balloc), |v| v.free(&balloc));
+    BrandedAlloc::scope(alloc, |balloc| {
+    let vi = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
     #[cfg(test)]
     {
         *work = work.saturating_add(vi.analyze_work());
@@ -1205,24 +1138,11 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                     continue;
                 }
                 // Fast O(1) path: `vi.base_fact(inst)` was already evaluated at `block`.
-                if has_dom
-                    && let Some(val) = exact_const_fact(vi.base_fact(inst), 1)
-                {
-                    if facts.take(inst, Fact::Known(Known::Int(val))) {
-                        *any_folded = true;
-                        changed = true;
-                        wake_users(
-                            to_u32(inst),
-                            facts,
-                            use_start,
-                            use_list,
-                            stand_head,
-                            stand_next,
-                            relay_stack,
-                            queue,
-                            in_work,
-                        );
-                    }
+                let base = if has_dom { exact_const_fact(vi.base_fact(inst), 1) } else { None };
+                if let Some(val) = base {
+                    users.publish(facts, inst, Known::Int(val));
+                    *any_folded = true;
+                    changed = true;
                     continue;
                 }
                 let mut o = view.operands(inst);
@@ -1265,22 +1185,10 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                         eval_icmp_facts(cond, width, fl, fr)
                     }
                 };
-                if let Some(val) = folded
-                    && facts.take(inst, Fact::Known(Known::Int(u128::from(val))))
-                {
+                if let Some(val) = folded {
+                    users.publish(facts, inst, Known::Int(u128::from(val)));
                     *any_folded = true;
                     changed = true;
-                    wake_users(
-                        to_u32(inst),
-                        facts,
-                        use_start,
-                        use_list,
-                        stand_head,
-                        stand_next,
-                        relay_stack,
-                        queue,
-                        in_work,
-                    );
                 }
             } else if is_pure_scalar_int_foldable(op) {
                 if view.flags(inst) != Flags::NONE || facts.decided(inst) {
@@ -1293,22 +1201,10 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                 // `inst` is evaluated in its own defining block `block`, so `vi.base_fact(inst)`
                 // already holds the exact block-refined fact in O(1).
                 let f = if has_dom { vi.base_fact(inst) } else { fact_at_vi(&vi, block, inst, work) };
-                if let Some(c) = exact_const_fact(f, width)
-                    && facts.take(inst, Fact::Known(Known::Int(c)))
-                {
+                if let Some(c) = exact_const_fact(f, width) {
+                    users.publish(facts, inst, Known::Int(c));
                     *any_folded = true;
                     changed = true;
-                    wake_users(
-                        to_u32(inst),
-                        facts,
-                        use_start,
-                        use_list,
-                        stand_head,
-                        stand_next,
-                        relay_stack,
-                        queue,
-                        in_work,
-                    );
                 }
             } else if matches!(op, Op::Switch | Op::Br) {
                 try_collapse_terminator(view, block, inst, facts, Some(&*vi), jump, any_jump, work);
@@ -1324,11 +1220,219 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::propagate_counted;
+    use crate::simplify::must_ok;
     use crate::{
-        BlockKind, Flags, Func, IntCond, Op, Ty,
+        Block, BlockKind, Flags, Func, IntCond, Op, Ty, Value,
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn saved_identities_do_not_read_the_next_polls_arguments() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C, Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::I1)],
+            &[Param::of(Ty::I32), Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let resume = b.create_block(BlockKind::Normal);
+        let cancel = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        let x = b.param(Ty::I32);
+        let flag = b.param(Ty::I1);
+        let zero = b.iconst(Ty::I32, 0);
+        let sum = b.binary(Op::Add, Flags::NONE, x, zero);
+        let selected = b.select(Flags::NONE, flag, x, x);
+        b.suspend(0, resume, cancel, &[zero, zero]);
+        b.begin(resume);
+        b.ret(&[sum, selected]);
+        b.begin(cancel);
+        b.cancelled();
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
+        let view = out.view();
+        let results = view.operands(view.terminator(resume)).values();
+        assert_eq!(results.get(0), sum);
+        assert_eq!(results.get(1), selected);
+    }
+
+    #[test]
+    fn staggered_constant_arguments_advance_one_prefix() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let zero = b.iconst(Ty::I32, 0);
+        let mut args = [[zero]; 256];
+        // Each negation publishes zero one worklist step later.
+        for i in 1..args.len() {
+            args[i][0] = b.unary(Op::Neg, Flags::NONE, args[i - 1][0]);
+        }
+        let mut cases: [(u128, (Block, &[Value])); 255] = [(0, (merge, &[])); 255];
+        for (i, case) in cases.iter_mut().enumerate() {
+            *case = (must_ok(u128::try_from(i)), (merge, &args[i + 1]));
+        }
+        // All edges participate in the meet before terminator folding.
+        b.switch(zero, (merge, &args[0]), &cases);
+        b.begin(merge);
+        let p = b.param(Ty::I32);
+        let doubled = b.binary(Op::Add, Flags::NONE, p, p);
+        b.ret(&[doubled]);
+        let input = must_ok(b.finish_checked());
+        let (out, work) = must_ok(propagate_counted(input.view(), TestHeap));
+        let view = out.view();
+        let result = view.operands(view.terminator(merge)).values().get(0);
+        assert_eq!(view.op(result.index()), Op::Iconst);
+        assert_eq!(view.operands(result.index()).imm(), 0);
+        assert!(work < 256 * 16, "repeated parameter prefix scans: {work}");
+    }
+
+    #[test]
+    fn bottom_up_aliases_wake_dependent_when_constant_arrives() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let producer = b.create_block(BlockKind::Normal);
+        let mut next = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.jump((producer, &[]));
+        // Reverse layout seeds the leaf first. Each new parameter absorbs
+        // the previous chain before the producer has supplied its fact.
+        b.begin(next);
+        let leaf = b.param(Ty::I32);
+        let one = b.iconst(Ty::I32, 1);
+        let sum = b.binary(Op::Add, Flags::NONE, leaf, one);
+        b.ret(&[sum]);
+        for _ in 1..512 {
+            let block = b.create_block(BlockKind::Normal);
+            b.begin(block);
+            let x = b.param(Ty::I32);
+            b.jump((next, &[x]));
+            next = block;
+        }
+        b.begin(producer);
+        let n = b.iconst(Ty::I32, 41);
+        b.jump((next, &[n]));
+        let input = must_ok(b.finish_checked());
+        let (out, work) = must_ok(propagate_counted(input.view(), TestHeap));
+        let view = out.view();
+        let result = view.operands(view.terminator(Block(1))).values().get(0);
+        assert_eq!(view.op(result.index()), Op::Iconst);
+        assert_eq!(view.operands(result.index()).imm(), 42);
+        assert!(work < 512 * 16, "repeated alias wakes: {work}");
+    }
+
+    #[test]
+    fn merged_unknown_chains_fold_param_select_and_comparison() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C, Variadic::No,
+            &[Param::of(Ty::I32), Param::of(Ty::I32), Param::of(Ty::I1)],
+            &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let y = b.param(Ty::I32);
+        let flag = b.param(Ty::I1);
+        let one = b.iconst(Ty::I32, 1);
+        // The comparison runs after all initially seeded equal-arm selects.
+        let delayed = b.icmp(IntCond::Eq, one, one);
+        let mut right = b.select(Flags::NONE, delayed, x, y);
+        let mut left = x;
+        for _ in 0..128 {
+            left = b.select(Flags::NONE, flag, left, left);
+            right = b.select(Flags::NONE, flag, right, right);
+        }
+        let same = b.select(Flags::NONE, flag, left, right);
+        b.br(Flags::NONE, flag, (merge, &[left]), (merge, &[right]));
+        b.begin(merge);
+        let joined = b.param(Ty::I32);
+        let equal = b.icmp(IntCond::Eq, joined, same);
+        let result = b.select(Flags::NONE, equal, joined, y);
+        b.ret(&[result]);
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
+        let view = out.view();
+        assert_eq!(view.operands(view.terminator(merge)).values().get(0), x);
+        assert_eq!(view.op(equal.index()), Op::Iconst);
+        assert_eq!(view.operands(equal.index()).imm(), 1);
+        let mut arms = view.operands(result.index());
+        let _condition = arms.value();
+        assert_eq!(arms.value(), x);
+    }
+
+    #[test]
+    fn newly_self_referential_parameter_revisits_its_other_argument() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C, Variadic::No,
+            &[Param::of(Ty::I32), Param::of(Ty::I1)],
+            &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let flag = b.param(Ty::I1);
+        b.jump((header, &[x]));
+        b.begin(header);
+        let p = b.param(Ty::I32);
+        b.br(Flags::NONE, flag, (latch, &[]), (exit, &[]));
+        b.begin(latch);
+        let v = b.select(Flags::NONE, flag, p, p);
+        // The backedge and this use outweigh p's single deduplicated use.
+        // Waking only p's explicit users would miss the new self edge.
+        let _extra = b.binary(Op::Add, Flags::NONE, v, v);
+        b.jump((header, &[v]));
+        b.begin(exit);
+        b.ret(&[p]);
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
+        let view = out.view();
+        assert_eq!(view.operands(view.terminator(exit)).values().get(0), x);
+    }
+
+    #[test]
+    fn parameter_meets_256_distinct_definitions_of_one_constant() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let key = b.param(Ty::I32);
+        let mut args = [[key]; 256];
+        for arg in &mut args {
+            arg[0] = b.iconst(Ty::I32, 7);
+        }
+        let mut cases: [(u128, (Block, &[Value])); 255] = [(0, (merge, &[])); 255];
+        for (i, case) in cases.iter_mut().enumerate() {
+            *case = (must_ok(u128::try_from(i)), (merge, &args[i]));
+        }
+        b.switch(key, (merge, &args[255]), &cases);
+        b.begin(merge);
+        let p = b.param(Ty::I32);
+        let doubled = b.binary(Op::Add, Flags::NONE, p, p);
+        b.ret(&[doubled]);
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
+        let view = out.view();
+        let result = view.operands(view.terminator(merge)).values().get(0);
+        assert_eq!(view.op(result.index()), Op::Iconst);
+        assert_eq!(view.operands(result.index()).imm(), 14);
+    }
 
     fn build_switch_prop_cfg(k: usize) -> Func<TestHeap> {
     let wave_allocator = blaze_own::Erased::new(TestHeap);
@@ -1356,13 +1460,13 @@ mod tests {
             move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
         );
         for (i, &cb) in case_blks.iter().enumerate() {
-            with alloc = wave_alloc { cases.push((u128::try_from(i).unwrap_or(0), (cb, &[][..]))) };
+            with alloc = wave_alloc { cases.push((must_ok(u128::try_from(i)), (cb, &[][..]))) };
         }
         b.switch(scrut, (default_blk, &[]), &cases);
 
         for (i, &cb) in case_blks.iter().enumerate() {
             b.begin(cb);
-            let ci = b.iconst(Ty::I32, u128::try_from(i).unwrap_or(0));
+            let ci = b.iconst(Ty::I32, must_ok(u128::try_from(i)));
             let eq = b.icmp(IntCond::Eq, scrut, ci);
             let picked = b.select(Flags::NONE, eq, c1, c2);
             b.jump((merge, &[picked]));
@@ -1486,7 +1590,7 @@ mod tests {
             work_sw256 <= work_sw64.saturating_mul(6),
             "prop 256-way switch grew superlinearly: work_sw64={work_sw64}, work_sw256={work_sw256}"
         );
-        let sw256_insts = u64::try_from(sw256.view().len()).unwrap_or(1);
+        let sw256_insts = must_ok(u64::try_from(sw256.view().len()));
         assert!(
             work_sw256 <= sw256_insts.saturating_mul(64),
             "prop 256-way switch exceeded linear budget: work_sw256={work_sw256}, insts={sw256_insts}"
@@ -1515,7 +1619,7 @@ mod tests {
             work_d256 <= work_d64.saturating_mul(6),
             "prop deep diamond grew superlinearly: work_d64={work_d64}, work_d256={work_d256}"
         );
-        let d256_insts = u64::try_from(d256.view().len()).unwrap_or(1);
+        let d256_insts = must_ok(u64::try_from(d256.view().len()));
         assert!(
             work_d256 <= d256_insts.saturating_mul(64),
             "prop deep diamond exceeded linear budget: work_d256={work_d256}, insts={d256_insts}"

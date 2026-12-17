@@ -12,7 +12,7 @@
 //! names record and neither `a::Measure`'s head nor anything of `b`.
 
 use super::engine_check_tests::{engine_opts, entries, opts, placed_ids, profile};
-use super::*;
+use super::{Io, Limits, SimWorld, Status, engine_check, write};
 use crate::engine_scope_reads::ScopeReadsAs;
 
 const A_LIB: &str = "pub trait Measure {}\n\npub fn one() -> u8 {\n    1\n}\n";

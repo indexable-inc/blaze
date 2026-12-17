@@ -35,7 +35,7 @@ impl Root {
 }
 
 /// A relative path that stays under its root: not empty, `/`-separated, no empty, `.` or `..`
-/// component, no leading `/`, no `\` and no NUL. Made only by [`RelPath::new`] (rule 76), so a
+/// component, no leading `/` or drive prefix, no `\` and no NUL. Made only by [`RelPath::new`] (rule 76), so a
 /// value of the type is a path that cannot escape its directory.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RelPath<'t>(&'t str);
@@ -44,7 +44,7 @@ pub struct RelPath<'t>(&'t str);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlaceError {
     Empty,
-    /// Starts with `/`: a path of the machine.
+    /// Starts with `/` or a Windows drive prefix, including drive-relative paths.
     Absolute,
     /// A `..` component at `at`: it would leave its root.
     Parent { at: u32 },
@@ -55,6 +55,8 @@ pub enum PlaceError {
     Byte { at: u32 },
     /// Longer than [`RelPath::MOST`].
     TooLong,
+    /// A byte offset cannot be represented in a path diagnostic.
+    OffsetOverflow { at: usize, error: core::num::TryFromIntError },
 }
 
 impl<'t> RelPath<'t> {
@@ -68,18 +70,21 @@ impl<'t> RelPath<'t> {
         if text.len() > RelPath::MOST {
             return Err(PlaceError::TooLong);
         }
-        if text.starts_with('/') {
+        // Joining a drive-relative path (even C:foo) can replace the selected root.
+        if text.starts_with('/')
+            || matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        {
             return Err(PlaceError::Absolute);
         }
-        let position = |at: usize| u32::try_from(at).expect("under RelPath::MOST");
+        let position = |at: usize| u32::try_from(at).map_err(|error| PlaceError::OffsetOverflow { at, error });
         if let Some(at) = text.bytes().position(|b| b == b'\\' || b == 0) {
-            return Err(PlaceError::Byte { at: position(at) });
+            return Err(PlaceError::Byte { at: position(at)? });
         }
         let mut start = 0;
         for part in text.split('/') {
             match part {
-                ".." => return Err(PlaceError::Parent { at: position(start) }),
-                "" | "." => return Err(PlaceError::NotCanonical { at: position(start) }),
+                ".." => return Err(PlaceError::Parent { at: position(start)? }),
+                "" | "." => return Err(PlaceError::NotCanonical { at: position(start)? }),
                 _ => {}
             }
             start += part.len() + 1;
@@ -93,7 +98,7 @@ impl<'t> RelPath<'t> {
 
     /// The folder this path is in, `None` for a path at its root's top.
     pub fn parent(self) -> Option<RelPath<'t>> {
-        self.0.rfind('/').map(|at| RelPath(&self.0[..at]))
+        self.0.rsplit_once('/').map(|(parent, _)| RelPath(parent))
     }
 }
 
@@ -112,8 +117,17 @@ pub struct Dir<'t> {
 }
 
 impl<'t> Dir<'t> {
+    /// Compare a read reply with the exact joined name without allocating.
+    pub fn contains(self, name: RelPath<'_>, place: Place<'_>) -> bool {
+        self.root == place.root && match self.path {
+            None => place.path == name,
+            Some(dir) => place.path.as_str().strip_prefix(dir.as_str())
+                .and_then(|suffix| suffix.strip_prefix('/')) == Some(name.as_str()),
+        }
+    }
+
     /// The path of `name` (an `#include`'s text, itself a [`RelPath`]) in this folder, written
-    /// into `out`. The result is a [`RelPath`] when both are: a join of two adds no `..`.
+    /// into `out`. The caller must check the joined length against [`RelPath::MOST`].
     pub fn join(self, name: RelPath<'_>, out: &mut String) using alloc: Alloc<'_> {
         out.clear();
         if let Some(dir) = self.path {

@@ -26,6 +26,7 @@
 
 #![cfg(target_arch = "aarch64")]
 
+use crate::test_support::must_ok_msg;
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lir::{Flags, FloatCond, Op, Ty};
 
@@ -34,6 +35,8 @@ use crate::tests::{ISA, emitted, one, run, sum_func};
 use crate::{Code, EmitError, Via, emit_with_routines};
 use blaze_launch_rt::exec::Executable;
 
+// SAFETY: these are the AArch64 compiler_builtins C signatures. Binary128 uses q
+// registers, i128 uses a register pair and comparisons return a C int.
 unsafe extern "C" {
     fn __addtf3(a: f128, b: f128) -> f128;
     fn __subtf3(a: f128, b: f128) -> f128;
@@ -65,39 +68,39 @@ const COUNT: usize = SoftFloat::ALL.len();
 /// function that did would be refused naming it, never run unbound).
 fn address(r: SoftFloat) -> Option<u64> {
     let at = match r {
-        SoftFloat::AddTf3 => __addtf3 as usize,
-        SoftFloat::SubTf3 => __subtf3 as usize,
-        SoftFloat::MulTf3 => __multf3 as usize,
-        SoftFloat::DivTf3 => __divtf3 as usize,
-        SoftFloat::FmodF128 => fmodf128 as usize,
-        SoftFloat::ExtendDfTf2 => __extenddftf2 as usize,
-        SoftFloat::TruncTfDf2 => __trunctfdf2 as usize,
-        SoftFloat::FixTfDi => __fixtfdi as usize,
-        SoftFloat::FixTfTi => __fixtfti as usize,
-        SoftFloat::FixUnsTfDi => __fixunstfdi as usize,
-        SoftFloat::FixUnsTfTi => __fixunstfti as usize,
-        SoftFloat::FloatDiTf => __floatditf as usize,
-        SoftFloat::FloatTiTf => __floattitf as usize,
-        SoftFloat::FloatUnDiTf => __floatunditf as usize,
-        SoftFloat::FloatUnTiTf => __floatuntitf as usize,
-        SoftFloat::EqTf2 => __eqtf2 as usize,
-        SoftFloat::LtTf2 => __lttf2 as usize,
-        SoftFloat::LeTf2 => __letf2 as usize,
-        SoftFloat::GtTf2 => __gttf2 as usize,
-        SoftFloat::GeTf2 => __getf2 as usize,
-        SoftFloat::UnordTf2 => __unordtf2 as usize,
+        SoftFloat::AddTf3 => __addtf3 as *const (),
+        SoftFloat::SubTf3 => __subtf3 as *const (),
+        SoftFloat::MulTf3 => __multf3 as *const (),
+        SoftFloat::DivTf3 => __divtf3 as *const (),
+        SoftFloat::FmodF128 => fmodf128 as *const (),
+        SoftFloat::ExtendDfTf2 => __extenddftf2 as *const (),
+        SoftFloat::TruncTfDf2 => __trunctfdf2 as *const (),
+        SoftFloat::FixTfDi => __fixtfdi as *const (),
+        SoftFloat::FixTfTi => __fixtfti as *const (),
+        SoftFloat::FixUnsTfDi => __fixunstfdi as *const (),
+        SoftFloat::FixUnsTfTi => __fixunstfti as *const (),
+        SoftFloat::FloatDiTf => __floatditf as *const (),
+        SoftFloat::FloatTiTf => __floattitf as *const (),
+        SoftFloat::FloatUnDiTf => __floatunditf as *const (),
+        SoftFloat::FloatUnTiTf => __floatuntitf as *const (),
+        SoftFloat::EqTf2 => __eqtf2 as *const (),
+        SoftFloat::LtTf2 => __lttf2 as *const (),
+        SoftFloat::LeTf2 => __letf2 as *const (),
+        SoftFloat::GtTf2 => __gttf2 as *const (),
+        SoftFloat::GeTf2 => __getf2 as *const (),
+        SoftFloat::UnordTf2 => __unordtf2 as *const (),
         SoftFloat::ExtendHfTf2 | SoftFloat::TruncTfHf2 | SoftFloat::ExtendSfTf2 | SoftFloat::TruncTfSf2 => return None,
     };
-    Some(at as u64)
+    Some(crate::tests::addr_u64(at))
 }
 
-/// Every routine [`address`] gives, bound at the place `r as u32` (the caller's reference
+/// Every routine [`address`] gives, bound at the place `r.bit().trailing_zeros()` (the caller's reference
 /// places, as front2/builtins_shim.rs `Bound::bind` appends them), but `without`.
 fn places(without: Option<SoftFloat>) -> RoutinePlaces {
     let mut places = RoutinePlaces::NONE;
     for r in SoftFloat::ALL {
         if Some(r) != without && address(r).is_some() {
-            places.bind(r, r as u32);
+            places.bind(r, r.bit().trailing_zeros());
         }
     }
     places
@@ -107,7 +110,7 @@ fn places(without: Option<SoftFloat>) -> RoutinePlaces {
 /// [`Via::Address`]), in the allocator of a code the shared helper made.
 fn emit_bound<A: core::alloc::Allocator + Clone>(func: blaze_lir::View<'_>, places: &RoutinePlaces, like: &Code<A>) -> (Result<(), EmitError>, Code<A>) {
     let mut out = Code::new_in(like.bytes.allocator().clone());
-    let got = emit_with_routines(blaze_lir::verify(func).expect("the test's function is LIR"), &[Via::Address; COUNT], places, ISA, &mut out).map(|_| ());
+    let got = emit_with_routines(must_ok_msg(blaze_lir::verify(func), "the test's function is LIR"), &[Via::Address; COUNT], places, ISA, &mut out).map(|_| ());
     (got, out)
 }
 
@@ -115,13 +118,13 @@ fn emit_bound<A: core::alloc::Allocator + Clone>(func: blaze_lir::View<'_>, plac
 /// address; with the code's length in bytes. The allocator is the shared helper's (tests.rs),
 /// taken from a code it made, so no line here names one.
 fn placed(func: &blaze_lir::Func<impl core::alloc::Allocator>) -> (Executable, usize) {
-    let base = emitted(sum_func().view(), &[]).expect("the shared sum emits");
+    let base = must_ok_msg(emitted(sum_func().view(), &[]), "the shared sum emits");
     let (got, code) = emit_bound(func.view(), &places(None), &base);
     got.unwrap_or_else(|why| panic!("emits with the routines bound: {why}"));
     let exec = run::place(&code, |fixup| {
         let r = SoftFloat::ALL
             .into_iter()
-            .find(|&r| r as u32 == fixup.place)
+            .find(|&r| r.bit().trailing_zeros() == fixup.place)
             .unwrap_or_else(|| panic!("a literal word of place {}, which names no routine", fixup.place));
         address(r).unwrap_or_else(|| panic!("a call of {} (not declared here)", r.symbol()))
     });
@@ -285,7 +288,7 @@ fn a_quad_third_argument_is_passed_and_returned() {
 /// Prints: `test quad_run_tests::unbound_routines_are_refused_by_name ... ok`
 #[test]
 fn unbound_routines_are_refused_by_name() {
-    let base = emitted(sum_func().view(), &[]).expect("the shared sum emits");
+    let base = must_ok_msg(emitted(sum_func().view(), &[]), "the shared sum emits");
     let add = one(&[Ty::F128, Ty::F128], Ty::F128, |bd, v| bd.binary(Op::Fadd, Flags::NONE, v[0], v[1]));
     let (got, _) = emit_bound(add.view(), &RoutinePlaces::NONE, &base);
     assert_eq!(got, Err(EmitError::Legalize(LegalizeError::NoRoutine(SoftFloat::AddTf3))), "an add with nothing bound");

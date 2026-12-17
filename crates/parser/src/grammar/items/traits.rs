@@ -3,14 +3,14 @@ use super::*;
 // test trait_item
 // trait T { fn new() -> Self; }
 pub(super) fn trait_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.bump(T![trait]);
+    p.bump(TRAIT_KW);
     name_r(p, ITEM_RECOVERY_SET);
 
     // test trait_item_generic_params
     // trait X<U: Debug + Display> {}
     generic_params::opt_generic_param_list(p);
 
-    if p.eat(T![=]) {
+    if p.eat(EQ) {
         // test trait_alias
         // trait Z<U> = T<U>;
         generic_params::bounds_without_colon(p);
@@ -19,12 +19,12 @@ pub(super) fn trait_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
         // trait Z<U> = T<U> where U: Copy;
         // trait Z<U> = where Self: T<U>;
         generic_params::opt_where_clause(p);
-        p.expect(T![;]);
+        p.expect_token(SEMICOLON);
         m.complete(p, TRAIT);
         return;
     }
 
-    if p.at(T![:]) {
+    if p.at(COLON) {
         // test trait_item_bounds
         // trait T: Hash + Clone {}
         generic_params::bounds(p);
@@ -34,7 +34,7 @@ pub(super) fn trait_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     // trait T where Self: Copy {}
     generic_params::opt_where_clause(p);
 
-    if p.at(T!['{']) {
+    if p.at(L_CURLY) {
         trait_item_list(p);
     } else {
         p.error("expected `{`");
@@ -45,46 +45,47 @@ pub(super) fn trait_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 // test impl_item
 // impl S {}
 pub(super) fn impl_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.bump(T![impl]);
-    if p.at(T![<]) && not_a_qualified_path(p) {
+    p.bump(IMPL_KW);
+    if p.at(L_ANGLE) && not_a_qualified_path(p) {
         generic_params::opt_generic_param_list(p);
     }
 
     // test impl_item_const
     // impl const Send for S {}
-    p.eat(T![const]);
+    p.eat(CONST_KW);
 
     // Only a following trait path makes `!` a polarity marker. Leave `! where`
     // and `unsafe fn()` intact for the type parser.
-    let bang = usize::from(p.at(T![unsafe]));
+    let bang = usize::from(p.at(UNSAFE_KW));
     // test impl_item_never_type
     // impl ! {}
-    if p.nth_at(bang, T![!]) && paths::PATH_FIRST.contains(p.nth(bang + 1)) {
-        p.eat(T![unsafe]);
+    if p.nth_at(bang, BANG) && paths::PATH_FIRST.contains(p.nth(bang + 1)) {
+        p.eat(UNSAFE_KW);
         // test impl_item_neg
         // impl !Send for S {}
-        p.bump(T![!]);
+        p.bump(BANG);
     }
     impl_type(p);
-    let is_trait_impl = if p.eat(T![for]) {
+    let is_trait_impl = if p.eat(FOR_KW) {
         impl_type(p);
         true
     } else {
         false
     };
     let mut has_delegate = false;
-    if is_trait_impl && p.at_contextual_kw(T![by]) {
+    if is_trait_impl && p.at_contextual_kw(BY_KW) {
         impl_delegate_clause(p);
         has_delegate = true;
     }
-    generic_params::opt_where_clause(p);
-    if is_trait_impl && !has_delegate && p.at_contextual_kw(T![by]) {
+    let can_delegate = is_trait_impl && !has_delegate;
+    generic_params::opt_where_clause_with_delegation(p, can_delegate);
+    if can_delegate && p.at_contextual_kw(BY_KW) {
         impl_delegate_clause(p);
         has_delegate = true;
     }
-    if p.at(T!['{']) {
+    if p.at(L_CURLY) {
         assoc_items_with_mode(p, false, is_trait_impl);
-    } else if has_delegate && p.eat(T![;]) {
+    } else if has_delegate && p.eat(SEMICOLON) {
         // Full trait delegation with zero explicit overrides: `impl Trait for T by self.inner;`
     } else {
         p.error(if has_delegate { "expected `{` or `;`" } else { "expected `{`" });
@@ -94,11 +95,24 @@ pub(super) fn impl_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 
 /// Parses a contextual trait delegation clause: `by <expr>` on `impl Trait for T by <expr> ...`.
 fn impl_delegate_clause<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at_contextual_kw(T![by]));
+    assert!(p.at_contextual_kw(BY_KW));
     let m = p.start();
-    p.bump_remap(T![by]);
+    p.bump_remap(BY_KW);
     p.in_full(expressions::expr_no_struct);
     m.complete(p, IMPL_DELEGATE);
+}
+
+pub(crate) fn trait_item<S: Sink>(p: &mut Parser<'_, S>, stop_on_r_curly: bool) {
+    if p.blaze_comptime_enabled() && at_trait_law_item(p) {
+        trait_law_item(p);
+    } else {
+        item_or_macro(p, stop_on_r_curly, false, true);
+    }
+}
+
+/// The items of a trait, whose methods may leave parameters unnamed before the 2018 edition.
+pub(crate) fn trait_item_list<S: Sink>(p: &mut Parser<'_, S>) {
+    assoc_items_with_mode(p, true, false);
 }
 
 // test assoc_item_list
@@ -108,31 +122,22 @@ fn impl_delegate_clause<S: Sink>(p: &mut Parser<'_, S>) {
 //     fn foo() {}
 //     fn bar(&self) {}
 // }
-pub(crate) fn assoc_item_list<S: Sink>(p: &mut Parser<'_, S>) {
-    assoc_items_with_mode(p, false, false);
-}
-
-/// The items of a trait, whose methods may leave parameters unnamed before the 2018 edition.
-pub(crate) fn trait_item_list<S: Sink>(p: &mut Parser<'_, S>) {
-    assoc_items_with_mode(p, true, false);
-}
-
 fn assoc_items_with_mode<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool, is_trait_impl: bool) {
-    assert!(p.at(T!['{']));
+    assert!(p.at(L_CURLY));
 
     let m = p.start_list(ASSOC_ITEM_LIST);
-    p.bump(T!['{']);
+    p.bump(L_CURLY);
     // test assoc_item_list_inner_attrs
     // impl S { #![attr] }
     attributes::inner_attrs(p);
 
-    while !p.at(EOF) && !p.at(T!['}']) {
-        if p.at(T!['{']) {
+    while !p.at(EOF) && !p.at(R_CURLY) {
+        if p.at(L_CURLY) {
             error_block(p, "expected an item");
             continue;
         }
-        if is_in_trait && p.blaze_comptime_enabled() && at_trait_law_item(p) {
-            trait_law_item(p);
+        if is_in_trait {
+            trait_item(p, true);
             continue;
         }
         if is_trait_impl
@@ -143,17 +148,16 @@ fn assoc_items_with_mode<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool, is_t
             impl_proof_item(p);
             continue;
         }
-        if !is_in_trait
-            && p.blaze_comptime_enabled()
-            && p.at_contextual_kw(T![comptime])
-            && p.nth_at(1, T![for])
+        if p.blaze_comptime_enabled()
+            && p.at_contextual_kw(COMPTIME_KW)
+            && p.nth_at(1, FOR_KW)
         {
             comptime_for_assoc_item(p);
             continue;
         }
-        item_or_macro(p, true, false, is_in_trait);
+        item_or_macro(p, true, false, false);
     }
-    p.expect(T!['}']);
+    p.expect_token(R_CURLY);
     m.complete(p, ASSOC_ITEM_LIST);
 }
 
@@ -165,7 +169,7 @@ fn assoc_items_with_mode<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool, is_t
 /// trait item starts with two consecutive `IDENT` tokens followed by `(` or `<` (`default`/`pure`/
 /// `comptime` modifiers are followed by `fn`/`type`/`const`, and macro calls by `!` or `::`).
 fn at_trait_law_item<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(IDENT) && p.nth_at(1, IDENT) && matches!(p.nth(2), T!['('] | T![<])
+    p.at(IDENT) && p.nth_at(1, IDENT) && matches!(p.nth(2), L_PAREN | L_ANGLE)
 }
 
 /// Whether the parser is positioned at a Blaze-edition erased impl proof item:
@@ -174,11 +178,11 @@ fn at_trait_law_item<S: Sink>(p: &Parser<'_, S>) -> bool {
 /// Strictly bounded lookahead (`n <= 2`) and strictly gated on `p.blaze_comptime_enabled()`. No
 /// valid Rust impl item starts with `IDENT IDENT =` (not `==` or `=>`).
 fn at_impl_proof_item<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(IDENT)
+    p.at_contextual_kw(PROOF_KW)
         && p.nth_at(1, IDENT)
-        && p.nth_at(2, T![=])
-        && !p.nth_at(2, T![==])
-        && !p.nth_at(2, T![=>])
+        && p.nth_at(2, EQ)
+        && !p.nth_at(2, EQ2)
+        && !p.nth_at(2, FAT_ARROW)
 }
 
 /// Parses an erased `law <ident>([<params>]): <expr>;` specification inside a `trait` block
@@ -197,17 +201,17 @@ fn trait_law_item_here<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump(IDENT);
     name(p);
     generic_params::opt_generic_param_list(p);
-    if p.at(T!['(']) {
+    if p.at(L_PAREN) {
         params::param_list_fn_def(p, false);
     } else {
         p.error("expected `(` for trait law parameter list");
     }
-    p.expect(T![:]);
+    p.expect_token(COLON);
     // Laws are part of the trait's verified specification: parse in full even in outline mode.
     p.in_full(|p| {
         expressions::expr(p);
     });
-    p.expect(T![;]);
+    p.expect_token(SEMICOLON);
     m.complete(p, SPEC_CLAUSE);
 }
 
@@ -229,14 +233,14 @@ fn impl_proof_item_here<S: Sink>(p: &mut Parser<'_, S>) {
     // Contextual `proof` lead identifier (verified as exact `"proof"` during ZIR extraction).
     p.bump(IDENT);
     name(p);
-    p.expect(T![=]);
-    if p.at(IDENT) && p.nth_at(1, T![:]) && !p.nth_at(1, T![::]) {
+    p.expect_token(EQ);
+    if p.at(IDENT) && p.nth_at(1, COLON) && !p.nth_at(1, COLON2) {
         // External proof reference, e.g. `lean:BlazeLir.LawfulTraits.nat_ord_refl`.
         p.bump(IDENT);
-        p.bump(T![:]);
+        p.bump(COLON);
         if p.at(IDENT) {
             p.bump(IDENT);
-            while p.eat(T![.]) {
+            while p.eat(DOT) {
                 if !p.eat(IDENT) {
                     p.error("expected identifier segment in proof reference");
                     break;
@@ -250,7 +254,7 @@ fn impl_proof_item_here<S: Sink>(p: &mut Parser<'_, S>) {
             expressions::expr(p);
         });
     }
-    p.expect(T![;]);
+    p.expect_token(SEMICOLON);
     m.complete(p, SPEC_CLAUSE);
 }
 
@@ -263,20 +267,20 @@ fn comptime_for_assoc_item<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn comptime_for_assoc_item_here<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at_contextual_kw(T![comptime]) && p.nth_at(1, T![for]));
+    assert!(p.at_contextual_kw(COMPTIME_KW) && p.nth_at(1, FOR_KW));
     let m = p.start();
-    p.bump_remap(T![comptime]);
-    p.bump(T![for]);
+    p.bump_remap(COMPTIME_KW);
+    p.bump(FOR_KW);
     if p.at(IDENT) {
         name(p);
-    } else if p.at(T![_]) {
-        p.bump(T![_]);
+    } else if p.at(UNDERSCORE) {
+        p.bump(UNDERSCORE);
     } else {
         p.error("expected loop binding identifier after `comptime for`");
     }
-    p.expect(T![in]);
+    p.expect_token(IN_KW);
     p.in_full(expressions::expr_no_struct);
-    if p.at(T!['{']) {
+    if p.at(L_CURLY) {
         p.with_comptime_for(|p| assoc_items_with_mode(p, false, false));
     } else {
         p.error("expected `{`");
@@ -303,11 +307,11 @@ fn not_a_qualified_path<S: Sink>(p: &Parser<'_, S>) -> bool {
     // we disambiguate it in favor of generics (`impl<T> ::absolute::Path<T> { ... }`)
     // because this is what almost always expected in practice, qualified paths in impls
     // (`impl <Type>::AssocTy { ... }`) aren't even allowed by type checker at the moment.
-    if [T![#], T![>], T![const]].contains(&p.nth(1)) {
+    if [POUND, R_ANGLE, CONST_KW].contains(&p.nth(1)) {
         return true;
     }
     ([LIFETIME_IDENT, IDENT].contains(&p.nth(1)))
-        && ([T![>], T![,], T![:], T![=]].contains(&p.nth(2)))
+        && ([R_ANGLE, COMMA, COLON, EQ].contains(&p.nth(2)))
 }
 
 // test_err impl_type
@@ -316,7 +320,7 @@ fn not_a_qualified_path<S: Sink>(p: &Parser<'_, S>) -> bool {
 // impl impl NotType {}
 // impl Trait2 for impl NotType {}
 pub(crate) fn impl_type<S: Sink>(p: &mut Parser<'_, S>) {
-    if p.at(T![impl]) {
+    if p.at(IMPL_KW) {
         p.error("expected trait or type");
         return;
     }
@@ -363,6 +367,43 @@ mod tests {
             let first_type = tree.iter().find(|node| node.ends_with("_TYPE"));
             assert_eq!(first_type.map(String::as_str), Some(ty), "{src}");
         }
+    }
+
+    #[test]
+    fn reparse_laws_in_traits_and_proofs_with_the_impl_header() {
+        use crate::{Reparser, Step, SyntaxKind::*};
+
+        let Some(list) = Reparser::for_node(ASSOC_ITEM_LIST, Some(L_CURLY), Some(TRAIT)) else {
+            panic!("missing trait item list reparser");
+        };
+        assert!(Reparser::for_node(ASSOC_ITEM_LIST, Some(L_CURLY), Some(IMPL)).is_none());
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        for (entry, src) in [
+            (Reparser::trait_item(), "law ok(): true;"),
+            (list, "{ law ok(): true; }"),
+            (Reparser::top_level_item(), "impl T for S { proof ok = auto; }"),
+        ] {
+            let lexed = LexedStr::new(Edition::Edition2024, src);
+            let input = lexed.to_input(Edition::Edition2024);
+            let output = entry.parse(input.tokens().with_extensions(ext));
+            assert!(!output.iter().any(|s| matches!(s, Step::Error { .. })), "{src}");
+            assert_eq!(
+                output.iter().filter(|s| matches!(s, Step::Enter { kind: SPEC_CLAUSE })).count(),
+                1,
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn misspelled_proof_is_not_a_spec_clause() {
+        let (tree, errors) = parse_with_extensions(
+            "impl T for S { prooff ok = auto; }",
+            Edition::CURRENT,
+            Extensions::ALL_BLAZE,
+        );
+        assert!(!errors.is_empty(), "{tree:?}");
+        assert!(!tree.iter().any(|node| node == "SPEC_CLAUSE"), "{tree:?}");
     }
 
     #[test]

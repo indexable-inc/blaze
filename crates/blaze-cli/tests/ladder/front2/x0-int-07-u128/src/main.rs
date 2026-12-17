@@ -12,7 +12,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::wrapping_add;
 
 fn check(one: u128, m: u64) -> i32 {
     let two64 = one << 64;

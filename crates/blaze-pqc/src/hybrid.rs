@@ -78,20 +78,20 @@ pub(crate) fn join_components<const A: usize, const B: usize, const N: usize>(
 }
 
 /// Expand a 32-byte X-Wing seed via SHAKE256(seed, 96) per spec §5.2.
-fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN]) -> (MlKem768KeyPair, [u8; 32]) {
+fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN], sk_x: &mut [u8; 32]) -> MlKem768KeyPair {
     let mut xof = Shake256::new();
     xof.update(seed);
     let mut reader = xof.finalize_xof();
     let mut d = [0u8; 32];
     let mut z = [0u8; 32];
-    let mut sk_x = [0u8; 32];
     reader.read(&mut d);
     reader.read(&mut z);
-    reader.read(&mut sk_x);
+    reader.read(sk_x);
+    drop(reader);
     let kp_m = MlKem768KeyPair::generate(d, z);
     zeroize_bytes(&mut d);
     zeroize_bytes(&mut z);
-    (kp_m, sk_x)
+    kp_m
 }
 
 /// X-Wing combiner: `SHA3-256(ss_M || ss_X || ct_X || pk_X || XWING_LABEL)`.
@@ -107,7 +107,7 @@ fn xwing_combiner(
     h.update(ct_x);
     h.update(pk_x);
     h.update(&XWING_LABEL);
-    SharedSecret::from_bytes(h.finalize())
+    SharedSecret::take_from(&mut h.finalize())
 }
 
 /// Validated X-Wing hybrid public key (`1216` bytes: `ML-KEM-768 ek || X25519 pk`).
@@ -139,26 +139,28 @@ impl XWingPublicKey {
     /// Encapsulate a fresh hybrid shared secret using explicit 64-byte randomness `rand`
     /// (`rand[0..32]` -> ML-KEM-768 `m`, `rand[32..64]` -> X25519 ephemeral scalar `ek_x`).
     pub fn encapsulate(&self, mut rand: [u8; 64]) -> Result<(XWingCiphertext, SharedSecret), XWingError> {
-        let (ek_slice, pk_x) = self.bytes.split_last_chunk::<32>().ok_or(XWingError::InvalidMlKemKey)?;
+        let (ek_slice, tail) = self.bytes.split_at(MLKEM768_EK_LEN);
+        let Ok(pk_x) = <&[u8; 32]>::try_from(tail) else {
+            zeroize_bytes(&mut rand);
+            return Err(XWingError::InvalidMlKemKey);
+        };
 
         let mut m = [0u8; 32];
         let mut ek_x = [0u8; 32];
-        if let Some((a, b)) = rand.split_at_checked(32) {
-            m.copy_from_slice(a);
-            ek_x.copy_from_slice(b);
-        }
+        let (a, b) = rand.split_at(32);
+        m.copy_from_slice(a);
+        ek_x.copy_from_slice(b);
         zeroize_bytes(&mut rand);
 
-        let (ct_m, ss_m) = encapsulate_768_prevalidated(ek_slice, m);
-        zeroize_bytes(&mut m);
+        let (ct_m, ss_m) = encapsulate_768_prevalidated(ek_slice, &mut m);
 
         let ct_x = x25519_public_key(ek_x);
-        let ss_x_res = x25519_checked(ek_x, *pk_x);
+        let mut ss_x_res = x25519_checked(ek_x, *pk_x);
         zeroize_bytes(&mut ek_x);
-        let mut ss_x = ss_x_res.map_err(|_| XWingError::WeakClassicalShare)?;
+        let ss_x = ss_x_res.as_mut().map_err(|_| XWingError::WeakClassicalShare)?;
 
-        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, &ct_x, pk_x);
-        zeroize_bytes(&mut ss_x);
+        let ss = xwing_combiner(ss_m.as_bytes(), ss_x, &ct_x, pk_x);
+        zeroize_bytes(ss_x);
 
         let ct_bytes = join_components(ct_m.as_bytes(), &ct_x);
         Ok((XWingCiphertext { bytes: ct_bytes }, ss))
@@ -183,27 +185,38 @@ impl XWingSecretKey {
     /// Decapsulate an X-Wing ciphertext, combining ML-KEM-768 implicit rejection with checked
     /// X25519 agreement.
     pub fn decapsulate(&self, ct: &XWingCiphertext) -> Result<SharedSecret, XWingError> {
-        let (kp_m, mut sk_x) = expand_xwing_seed(&self.seed);
-        let pk_x = x25519_public_key(sk_x);
-
-        let (ct_m_slice, ct_x) = ct.bytes.split_last_chunk::<32>().ok_or(
+        let (ct_m_slice, tail) = ct.bytes.split_at(MLKEM768_CT_LEN);
+        let ct_x = <&[u8; 32]>::try_from(tail).map_err(|_|
             XWingError::InvalidLength { expected: XWING_CT_LEN, got: ct.bytes.len() },
         )?;
         let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice).map_err(|_| {
             XWingError::InvalidLength { expected: MLKEM768_CT_LEN, got: ct_m_slice.len() }
         })?;
+        let mut sk_x = [0u8; 32];
+        let kp_m = expand_xwing_seed(&self.seed, &mut sk_x);
+        let pk_x = x25519_public_key(sk_x);
         let ss_m = kp_m.decap_key().decapsulate(&ct_m);
-        let ss_x_res = x25519_checked(sk_x, *ct_x);
+        let mut ss_x_res = x25519_checked(sk_x, *ct_x);
         zeroize_bytes(&mut sk_x);
-        let mut ss_x = ss_x_res.map_err(|_| XWingError::WeakClassicalShare)?;
+        let ss_x = ss_x_res.as_mut().map_err(|_| XWingError::WeakClassicalShare)?;
 
-        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, ct_x, &pk_x);
-        zeroize_bytes(&mut ss_x);
+        let ss = xwing_combiner(ss_m.as_bytes(), ss_x, ct_x, &pk_x);
+        zeroize_bytes(ss_x);
         Ok(ss)
     }
 }
 
-redacted_debug!(XWingSecretKey, wipe seed);
+impl core::fmt::Debug for XWingSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("XWingSecretKey([REDACTED])")
+    }
+}
+
+impl Drop for XWingSecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.seed);
+    }
+}
 
 /// X-Wing ciphertext (`1120` bytes: `ML-KEM-768 ct || X25519 ephemeral pk`).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -212,7 +225,20 @@ pub struct XWingCiphertext {
 }
 
 impl XWingCiphertext {
-    wire_codec!(XWING_CT_LEN, XWingError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, XWingError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            XWingError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; XWING_CT_LEN] {
+        &self.bytes
+    }
 }
 
 /// X-Wing hybrid KEM key pair (`ML-KEM-768 + X25519`).
@@ -224,12 +250,15 @@ pub struct XWingKeyPair {
 impl XWingKeyPair {
     /// Deterministically generate an X-Wing key pair from a 32-byte seed (`SHAKE256(seed, 96)`).
     #[must_use]
-    pub fn generate(seed: [u8; XWING_SEED_LEN]) -> Self {
-        let (kp_m, mut sk_x) = expand_xwing_seed(&seed);
+    pub fn generate(mut seed: [u8; XWING_SEED_LEN]) -> Self {
+        let mut sk_x = [0u8; 32];
+        let kp_m = expand_xwing_seed(&seed, &mut sk_x);
         let pk_x = x25519_public_key(sk_x);
         zeroize_bytes(&mut sk_x);
         let pk_bytes = join_components(kp_m.encap_key().as_bytes(), &pk_x);
-        Self { pk: XWingPublicKey { bytes: pk_bytes }, sk: XWingSecretKey { seed } }
+        let sk = XWingSecretKey { seed };
+        zeroize_bytes(&mut seed);
+        Self { pk: XWingPublicKey { bytes: pk_bytes }, sk }
     }
 
     /// Borrow the 1216-byte X-Wing public key.
@@ -247,7 +276,14 @@ impl XWingKeyPair {
     }
 }
 
-keypair_debug!(XWingKeyPair, pk, sk);
+impl core::fmt::Debug for XWingKeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XWingKeyPair")
+            .field("pk", &self.pk)
+            .field("sk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pre-Shared Key (PSK) defense-in-depth mixer
@@ -274,7 +310,17 @@ impl Psk {
     }
 }
 
-redacted_debug!(Psk, wipe 0);
+impl core::fmt::Debug for Psk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Psk([REDACTED])")
+    }
+}
+
+impl Drop for Psk {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.0);
+    }
+}
 
 /// Mix a 256-bit pre-shared key `psk` and explicit `domain` into `shared_secret`:
 /// `SHA3-256("blaze-psk-mix-v1\0" || le64(domain.len()) || domain || shared_secret || psk)`.
@@ -290,7 +336,7 @@ pub fn mix_psk(shared_secret: &SharedSecret, psk: &Psk, domain: &[u8]) -> Shared
     h.update(domain);
     h.update(shared_secret.as_bytes());
     h.update(psk.as_bytes());
-    SharedSecret::from_bytes(h.finalize())
+    SharedSecret::take_from(&mut h.finalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -374,25 +420,41 @@ impl HybridVerifyingKey {
         ctx: &[u8],
         sig: &HybridSignature,
     ) -> Result<(), HybridSignError> {
-        let digest = hybrid_sign_digest(ctx, msg);
-        blaze_ed25519::verify(&self.ed25519, &digest, &sig.ed25519)
-            .map_err(|_| HybridSignError::Ed25519Invalid)?;
-        self.slh_dsa.verify(&digest, ctx, &sig.slh_dsa)?;
-        Ok(())
+        if ctx.len() > 255 {
+            return Err(SlhDsaError::ContextTooLong { len: ctx.len() }.into());
+        }
+        let mut digest = hybrid_sign_digest(ctx, msg);
+        let result = blaze_ed25519::verify(&self.ed25519, &digest, &sig.ed25519)
+            .map_err(|_| HybridSignError::Ed25519Invalid)
+            .and_then(|()| self.slh_dsa.verify(&digest, ctx, &sig.slh_dsa).map_err(HybridSignError::from));
+        zeroize_bytes(&mut digest);
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        HybridSignError, HybridSignature, HybridVerifyingKey, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+        Psk, SharedSecret, XWING_CT_LEN, XWING_PK_LEN, XWING_SEED_LEN, XWingCiphertext,
+        XWingError, XWingKeyPair, XWingPublicKey, XWingSecretKey, hybrid_sign_digest, mix_psk,
+    };
     use crate::slh_dsa::SlhDsaShake128sKeyPair;
+
+    #[test]
+    fn xwing_rejects_truncated_and_extended_encodings() {
+        assert!(XWingPublicKey::from_bytes(&[0; XWING_PK_LEN - 1]).is_err());
+        assert!(XWingPublicKey::from_bytes(&[0; XWING_PK_LEN + 1]).is_err());
+        assert!(XWingCiphertext::from_bytes(&[0; XWING_CT_LEN - 1]).is_err());
+        assert!(XWingCiphertext::from_bytes(&[0; XWING_CT_LEN + 1]).is_err());
+    }
 
     #[test]
     fn xwing_round_trip_and_tamper_resistance() {
         let seed = [0x42u8; XWING_SEED_LEN];
         let kp = XWingKeyPair::generate(seed);
 
-        let pk = XWingPublicKey::from_bytes(kp.public_key().as_bytes()).expect("valid pk");
+        let pk = crate::ok(XWingPublicKey::from_bytes(kp.public_key().as_bytes()), "valid pk");
         let sk = XWingSecretKey::from_seed(seed);
 
         let mut rand = [0u8; 64];
@@ -400,17 +462,17 @@ mod tests {
             *slot = u8::try_from(i).unwrap_or(0).wrapping_add(1);
         }
 
-        let (ct, ss_enc) = pk.encapsulate(rand).expect("encaps");
-        let ct_rt = XWingCiphertext::from_bytes(ct.as_bytes()).expect("valid ct");
-        let ss_dec = sk.decapsulate(&ct_rt).expect("decaps");
+        let (ct, ss_enc) = crate::ok(pk.encapsulate(rand), "encaps");
+        let ct_rt = crate::ok(XWingCiphertext::from_bytes(ct.as_bytes()), "valid ct");
+        let ss_dec = crate::ok(sk.decapsulate(&ct_rt), "decaps");
         assert_eq!(ss_enc, ss_dec);
-        assert_eq!(kp.secret_key().decapsulate(&ct_rt).expect("kp decaps"), ss_enc);
+        assert_eq!(crate::ok(kp.secret_key().decapsulate(&ct_rt), "kp decaps"), ss_enc);
 
         // Corrupting the ML-KEM half yields a distinct secret (implicit rejection + combiner).
         let mut bad_mlkem_ct = *ct.as_bytes();
         bad_mlkem_ct[0] ^= 0x01;
-        let bad_ct1 = XWingCiphertext::from_bytes(&bad_mlkem_ct).expect("len");
-        let ss_bad1 = sk.decapsulate(&bad_ct1).expect("decaps bad mlkem");
+        let bad_ct1 = crate::ok(XWingCiphertext::from_bytes(&bad_mlkem_ct), "len");
+        let ss_bad1 = crate::ok(sk.decapsulate(&bad_ct1), "decaps bad mlkem");
         assert_ne!(ss_bad1, ss_enc);
 
         // Corrupting the X25519 half to all-zero low-order share is explicitly rejected.
@@ -418,8 +480,13 @@ mod tests {
         for b in &mut bad_x25519_ct[MLKEM768_CT_LEN..XWING_CT_LEN] {
             *b = 0;
         }
-        let bad_ct2 = XWingCiphertext::from_bytes(&bad_x25519_ct).expect("len");
+        let bad_ct2 = crate::ok(XWingCiphertext::from_bytes(&bad_x25519_ct), "len");
         assert_eq!(sk.decapsulate(&bad_ct2).err(), Some(XWingError::WeakClassicalShare));
+
+        let mut weak_pk = *pk.as_bytes();
+        weak_pk[MLKEM768_EK_LEN..].fill(0);
+        let weak = crate::ok(XWingPublicKey::from_bytes(&weak_pk), "valid ML-KEM part");
+        assert_eq!(weak.encapsulate([7; 64]).err(), Some(XWingError::WeakClassicalShare));
 
         // Corrupting embedded ML-KEM ek coefficient >= 3329 is rejected in XWingPublicKey::from_bytes.
         let mut bad_pk = *pk.as_bytes();
@@ -451,7 +518,7 @@ mod tests {
         let ctx = b"blaze-release-v1";
         let msg = b"payload";
         let digest = hybrid_sign_digest(ctx, msg);
-        let slh_sig = slh_kp.secret_key().sign(&digest, ctx, None).expect("slh sign");
+        let slh_sig = crate::ok(slh_kp.secret_key().sign(&digest, ctx, None), "slh sign");
 
         let vk = HybridVerifyingKey {
             ed25519: [0u8; 32],

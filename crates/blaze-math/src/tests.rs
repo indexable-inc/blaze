@@ -11,7 +11,9 @@
 //!   product from two corners are each caught (controls);
 //! - [`sin_cos_turns`] is exact at the quarter, eighth and twelfth turns.
 
-use core::{fmt, simd::Simd};
+use core::fmt;
+use core::simd::Simd;
+use core::simd::num::{SimdFloat, SimdInt};
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -94,6 +96,151 @@ fn the_exact_functions_equal_cores_intrinsics() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn sign_operations_preserve_payloads_and_arithmetic_nan_bits_match() {
+    let xs = [f32::from_bits(0xff80_1234), -0.0, -1.0, 0.0];
+    let lanes = Simd::from_array(xs);
+    let magnitudes = crate::absf_lanes(lanes).to_array().map(f32::to_bits);
+    assert_eq!(magnitudes, xs.map(crate::absf).map(f32::to_bits));
+    assert_eq!(magnitudes[0], 0x7f80_1234);
+    let roots = crate::sqrtf_lanes(lanes).to_array().map(f32::to_bits);
+    assert_eq!(roots, xs.map(crate::sqrtf).map(f32::to_bits));
+    assert_eq!(roots, [0x7fc0_0000, 0x8000_0000, 0x7fc0_0000, 0]);
+    assert_eq!(pow(-0.0_f64, 1.0).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(pow(f64::MAX, 1.0), f64::MAX);
+}
+
+#[test]
+fn arithmetic_quiets_nan_payloads_in_scalar_and_vector_rounding_and_transcendentals() {
+    let xs = [f64::from_bits(0xfff0_0000_0000_1234), f64::from_bits(0x7ff8_0000_0000_1234)];
+    let lanes = Simd::from_array(xs);
+    for values in [
+        xs.map(trunc), xs.map(floor), xs.map(ceil), xs.map(round), xs.map(round_ties_even),
+        xs.map(atan), xs.map(exp), xs.map(exp2),
+        trunc(lanes).to_array(), floor(lanes).to_array(), ceil(lanes).to_array(),
+        round(lanes).to_array(), round_ties_even(lanes).to_array(), atan(lanes).to_array(),
+        exp(lanes).to_array(), exp2(lanes).to_array(),
+    ] {
+        assert_eq!(values.map(f64::to_bits), [0x7ff8_0000_0000_0000; 2]);
+    }
+    for zero in [trunc(-0.25_f64), ceil(-0.25_f64), round(-0.25_f64), round_ties_even(-0.5_f64), atan(-0.0_f64)] {
+        assert_eq!(zero.to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
+#[test]
+fn interval_singletons_and_signed_zero_endpoints() {
+    let tiny = Interval::hull_of(f64::from_bits(1), f64::from_bits(5));
+    assert_eq!(tiny.mid().to_bits(), 3);
+    let wide = Interval::hull_of(-f64::MAX, f64::MAX);
+    assert_eq!(wide.radius(), f64::MAX);
+    assert_eq!(Interval::ENTIRE.radius(), f64::INFINITY);
+    for x in [f64::NEG_INFINITY, f64::INFINITY, -0.0, 0.0] {
+        let point = Interval::point(x);
+        assert_eq!(point.mid().to_bits(), x.to_bits());
+        assert_eq!(point.radius(), 0.0);
+    }
+    let neg = Interval::point(-0.0);
+    let pos = Interval::point(0.0);
+    assert_eq!(neg.abs().lo().to_bits(), 0);
+    assert_eq!(Interval::hull_of(-1.0, 0.0).abs().lo().to_bits(), 0);
+    for hull in [neg.hull(pos), pos.hull(neg)] {
+        assert_eq!(hull.lo().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(hull.hi().to_bits(), 0);
+        assert_eq!(hull.div(neg), Interval::ENTIRE);
+    }
+    let fourth = Interval::hull_of(-3.0, 2.0).pow_const(4.0);
+    assert_eq!(fourth.lo(), 0.0);
+    assert!(fourth.contains(81.0));
+}
+
+#[test]
+fn cbrt_quiets_signaling_nans_and_preserves_other_special_values() {
+    let xs = [f64::from_bits(0xfff0_0000_0000_1234), -0.0, f64::INFINITY, f64::NEG_INFINITY];
+    let expected = [0x7ff8_0000_0000_0000, (-0.0_f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()];
+    assert_eq!(xs.map(cbrt).map(f64::to_bits), expected);
+    assert_eq!(cbrt(Simd::from_array(xs)).to_array().map(f64::to_bits), expected);
+
+    let xs = [f32::from_bits(0xff80_1234), -0.0, f32::INFINITY, f32::NEG_INFINITY];
+    let expected: [u32; 4] = [0x7fc0_0000, 0x8000_0000, 0x7f80_0000, 0xff80_0000];
+    assert_eq!(xs.map(crate::cbrtf).map(f32::to_bits), expected);
+    assert_eq!(crate::cbrtf_lanes(Simd::from_array(xs)).to_array().map(f32::to_bits), expected);
+}
+
+#[test]
+fn odd_powers_widen_asymmetric_endpoints_independently() {
+    let cube = Interval::hull_of(-2.0, 3.0).pow_const(3.0);
+    assert!(cube.lo() > -9.0 && cube.lo() <= -8.0);
+    assert!((27.0..28.0).contains(&cube.hi()));
+}
+
+#[test]
+fn pow_rounds_after_applying_the_exponent_tail() {
+    // The nearest f64 to -1075/3 is slightly greater than the exact quotient.
+    // The high part of y ln 8 alone rounds below the tie at -1075 ln 2.
+    let y = -1075.0_f64 / 3.0;
+    let xs = [8.0, 8.0, 2.0, -2.0];
+    let ys = [y, next_down(y), -1075.0, -1075.0];
+    let expected = [1, 0, 0, (-0.0_f64).to_bits()];
+    for ((x, y), bits) in xs.into_iter().zip(ys).zip(expected) {
+        assert_eq!(pow(x, y).to_bits(), bits);
+    }
+    assert_eq!(pow(Simd::from_array(xs), Simd::from_array(ys)).to_array().map(f64::to_bits), expected);
+}
+
+#[test]
+fn frobenius_preserves_range_and_special_values() {
+    use crate::{Mat3, Vec3};
+
+    let norm = |x: f64| Mat3::diagonal(Vec3::new(0.0, -x, 0.0)).frobenius();
+    for x in [0.0, f64::from_bits(1), 1e-200, 1e200, f64::MAX, f64::INFINITY] {
+        assert_eq!(norm(x), x);
+    }
+    assert!(norm(f64::NAN).is_nan());
+    let scale = f64::from_bits((1023 + 600) << 52);
+    assert_eq!(Mat3::diagonal(Vec3::new(3.0 * scale, 0.0, -4.0 * scale)).frobenius(), 5.0 * scale);
+}
+
+#[test]
+fn extreme_vector_lengths_and_directions() {
+    use crate::{Vec2, Vec3};
+
+    for x in [f64::from_bits(1), 1e-200, 1e200, f64::MAX] {
+        assert_eq!(Vec2::new(-x, 0.0).length(), x);
+        let axis = Vec3::new(-x, -0.0, 0.0);
+        assert_eq!(axis.length(), x);
+        assert_eq!(axis.normalized().map(|v| v.to_array().map(f64::to_bits)), Some([-1.0_f64, -0.0, 0.0].map(f64::to_bits)));
+        assert!(Vec3::splat(x).normalized().is_some_and(|v| (v.length() - 1.0).abs() <= f64::EPSILON));
+    }
+    for x in [-0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(Vec3::new(0.0, x, 0.0).normalized().is_none());
+    }
+}
+
+#[test]
+fn extreme_transforms_and_boxes_keep_conservative_bounds() {
+    use crate::{Aabb3, Affine3, Mat3, Vec3};
+
+    let tiny = Mat3::diagonal(Vec3::new(f64::from_bits(1), 1.0, 1.0));
+    assert!(tiny.inverse().is_none());
+    assert!(Affine3::general(Mat3::IDENTITY, Vec3::splat(f64::INFINITY)).is_err());
+    assert_eq!(Affine3::IDENTITY.apply_box(&Aabb3::ALL), Aabb3::ALL);
+    let point = Vec3::new(f64::INFINITY, f64::NEG_INFINITY, 0.0);
+    let singleton = Aabb3::new(point, point);
+    assert_eq!(singleton.octants(), [singleton; 8]);
+    assert_eq!(singleton.half(), Vec3::ZERO);
+    let extreme = Aabb3::new(
+        Vec3::new(-f64::MAX, f64::MAX * 0.75, f64::from_bits(1)),
+        Vec3::new(f64::MAX, f64::MAX, f64::from_bits(5)),
+    );
+    assert_eq!(extreme.half().x, f64::MAX);
+    assert_eq!(extreme.center(), Vec3::new(0.0, f64::MAX * 0.875, f64::from_bits(3)));
+    let origin = Aabb3::new(Vec3::ZERO, Vec3::ZERO);
+    let far = Vec3::new(1e200, 0.0, 0.0);
+    let lower = origin.gap(&Aabb3::new(far, far));
+    assert!(lower > 0.0 && lower <= far.x);
 }
 
 #[test]
@@ -197,42 +344,65 @@ fn odd_even_and_ordered_on_drawn_inputs() {
     });
 }
 
-macro_rules! lanes_equal_scalar {
-    ($tape:ident, $n:literal, [$($f:ident),*], [$($g:ident),*]) => {{
-        let xs: [f64; $n] = core::array::from_fn(|_| draw($tape));
-        let ys: [f64; $n] = core::array::from_fn(|_| draw($tape));
-        let v = Simd::<f64, $n>::from_array(xs);
-        let w = Simd::<f64, $n>::from_array(ys);
-        $(
-            let lanes = $f::<Simd<f64, $n>>(v).to_array();
-            for i in 0..$n {
-                let s = $f::<f64>(xs[i]);
-                if !same(lanes[i], s) {
-                    return Err(Broken::Oracle(MathBroken::Differs { what: stringify!($f), x: xs[i], got: lanes[i], want: s }));
-                }
+fn lanes_equal_scalar<const N: usize>(tape: &Tape) -> Result<(), Broken<MathBroken>> {
+    use crate::fns::{abs, copysign};
+
+    let xs = core::array::from_fn(|_| draw(tape));
+    let ys = core::array::from_fn(|_| draw(tape));
+    let v = Simd::<f64, N>::from_array(xs);
+    let w = Simd::<f64, N>::from_array(ys);
+    let unary: [(&'static str, Simd<f64, N>, fn(f64) -> f64); 17] = [
+        ("sin", sin(v), sin),
+        ("cos", cos(v), cos),
+        ("tan", tan(v), tan),
+        ("asin", asin(v), asin),
+        ("acos", acos(v), acos),
+        ("atan", atan(v), atan),
+        ("exp", exp(v), exp),
+        ("exp2", exp2(v), exp2),
+        ("ln", ln(v), ln),
+        ("log2", log2(v), log2),
+        ("cbrt", cbrt(v), cbrt),
+        ("sqrt", sqrt(v), sqrt),
+        ("floor", floor(v), floor),
+        ("ceil", ceil(v), ceil),
+        ("round", round(v), round),
+        ("trunc", trunc(v), trunc),
+        ("abs", abs(v), abs),
+    ];
+    for (what, lanes, scalar) in unary {
+        for (x, got) in xs.into_iter().zip(lanes.to_array()) {
+            let want = scalar(x);
+            if !same(got, want) {
+                return Err(Broken::Oracle(MathBroken::Differs { what, x, got, want }));
             }
-        )*
-        $(
-            let lanes = $g::<Simd<f64, $n>>(v, w).to_array();
-            for i in 0..$n {
-                let s = $g::<f64>(xs[i], ys[i]);
-                if !same(lanes[i], s) {
-                    return Err(Broken::Oracle(MathBroken::Differs { what: stringify!($g), x: xs[i], got: lanes[i], want: s }));
-                }
+        }
+    }
+    let binary: [(&'static str, Simd<f64, N>, fn(f64, f64) -> f64); 4] = [
+        ("atan2", atan2(v, w), atan2),
+        ("pow", pow(v, w), pow),
+        ("hypot", hypot(v, w), hypot),
+        ("copysign", copysign(v, w), copysign),
+    ];
+    for (what, lanes, scalar) in binary {
+        for ((x, y), got) in xs.into_iter().zip(ys).zip(lanes.to_array()) {
+            let want = scalar(x, y);
+            if !same(got, want) {
+                return Err(Broken::Oracle(MathBroken::Differs { what, x, got, want }));
             }
-        )*
-    }};
+        }
+    }
+    Ok(())
 }
 
 fn lanes_case(tape: &Tape) -> Result<(), Broken<MathBroken>> {
-    use crate::fns::{abs, copysign};
-    lanes_equal_scalar!(tape, 1, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
-    lanes_equal_scalar!(tape, 2, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
-    lanes_equal_scalar!(tape, 4, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
-    lanes_equal_scalar!(tape, 8, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
+    lanes_equal_scalar::<1>(tape)?;
+    lanes_equal_scalar::<2>(tape)?;
+    lanes_equal_scalar::<4>(tape)?;
+    lanes_equal_scalar::<8>(tape)?;
     // The f32 forms.
-    let xs: [f32; 4] = core::array::from_fn(|_| draw(tape) as f32);
-    let v = Simd::<f32, 4>::from_array(xs);
+    let v = Simd::<f64, 4>::from_array(core::array::from_fn(|_| draw(tape))).cast::<f32>();
+    let xs = v.to_array();
     let pairs: [(&'static str, [f32; 4], fn(f32) -> f32); 4] = [
         ("sinf", crate::sinf_lanes(v).to_array(), crate::sinf),
         ("expf", crate::expf_lanes(v).to_array(), crate::expf),
@@ -330,12 +500,13 @@ fn containment(tape: &Tape, plant: impl Planted<IntervalPlant>) -> Result<(), Br
         if t.coin("full significand") {
             let m = t.int_in((1i64 << 52)..=((1i64 << 53) - 1), "m53");
             let e = t.int_in(-60i32..=8, "e53");
-            let v = m as f64 * crate::exp2(f64::from(e));
+            let [m] = Simd::from_array([m]).cast::<f64>().to_array();
+            let v = m * crate::exp2(f64::from(e));
             if t.coin("negative") { -v } else { v }
         } else {
             let m = t.int_in(-(1i64 << 16)..=(1 << 16), "m");
             let e = t.int_in(-12i32..=12, "e");
-            m as f64 * crate::exp2(f64::from(e))
+            f64::from(i32::try_from(m).unwrap()) * crate::exp2(f64::from(e))
         }
     };
     let ends = |t: &Tape| {

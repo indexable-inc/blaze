@@ -28,6 +28,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_surface::{CallRole, CallShape, CrateRootBuilder, DefKind, Namespace, Path, PathKind, Rename, ScopeBuilder, ScopeError, Unresolved, UseForm, UseSite};
@@ -89,13 +90,13 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             return w;
         }
         // Each pass marks at least one more or ends; there are no more marks than errors.
-        let most = names.done.values().map(|r| r.scope.0.errors.len()).sum::<usize>() + 1;
+        let most = names.done.values().fold(1usize, |n, r| n.saturating_add(r.scope.0.errors.len()));
         for _ in 0..most {
             let mut grew = false;
             for (&module, r) in names.done.iter() {
                 for error in r.scope.0.errors.iter() {
                     let ScopeError::Import { site, path, segment, why } = error else { continue };
-                    let Some(krate) = w.cause(module, path, *segment as usize, *why) else { continue };
+                    let Some(krate) = w.cause(module, path, idx(*segment), *why) else { continue };
                     match w.form(module, *site) {
                         Some(UseForm::Glob) => grew |= keep_least(&mut w.whole, module, krate),
                         Some(UseForm::Named { rename, .. }) => {
@@ -146,7 +147,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             for error in r.scope.0.errors.iter() {
                 let ScopeError::Macro { call, path, segment, why } = error else { continue };
                 let Some(&(fragment, CallShape::Derive, _, item)) = w.call_items.get(call) else { continue };
-                let Some(krate) = w.cause(module, path, *segment as usize, *why) else { continue };
+                let Some(krate) = w.cause(module, path, idx(*segment), *why) else { continue };
                 keep_least(&mut w.waited_derive_items, (fragment, item), krate);
                 // Propagate across multi-stage `Keep` expansions of the same derived item (Rule 18 bound).
                 let mut cur_frag = fragment;
@@ -176,9 +177,9 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
     /// as the resolver gave it.
     pub fn waits_on(&self, module: ItemKey, error: &ScopeError<&'a str, Path<&'a str>>) -> Option<&'c str> {
         match error {
-            ScopeError::Import { path, segment, why, .. } => self.cause(module, path, *segment as usize, *why),
+            ScopeError::Import { path, segment, why, .. } => self.cause(module, path, idx(*segment), *why),
             ScopeError::Macro { call, path, segment, why } => {
-                if let Some(krate) = self.cause(module, path, *segment as usize, *why) {
+                if let Some(krate) = self.cause(module, path, idx(*segment), *why) {
                     return Some(krate);
                 }
                 if *why == Unresolved::NotFound
@@ -216,7 +217,8 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
         // A path written straight into a failed crate (`failed::x`), as the reporter has always
         // counted it.
         if segment > 0 && matches!(path.kind, PathKind::Plain | PathKind::Abs) {
-            if let Some(dep) = self.failed.iter().find(|dep| dep.called == Some(segments[0])) {
+            let first = *segments.first()?;
+            if let Some(dep) = self.failed.iter().find(|dep| dep.called == Some(first)) {
                 return Some(dep.name);
             }
         }
@@ -227,7 +229,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
                 PathKind::Abs | PathKind::Super(_) | PathKind::DollarCrate(_) => return None,
             }
         } else {
-            let prefix = Written { kind: path.kind, segments: &segments[..segment] };
+            let prefix = Written { kind: path.kind, segments: segments.get(..segment)? };
             match names::path(&OneCrate(self.names), module, Namespace::Types, prefix, self.alloc) {
                 Ok(found) if found.consumed == segment => {
                     if let Some(dep) = self.failed_of(found.def.key) {
@@ -287,7 +289,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             None => &self.names.decls.get(&module)?.1.0.uses,
             Some(call) => &self.names.expansions.get(&call)?.decls()?.uses,
         };
-        uses.get(site.index as usize).map(|it| it.leaf)
+        uses.get(idx(site.index)).map(|it| it.leaf)
     }
 }
 
@@ -295,7 +297,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
 fn keep_least<'s, K: Eq + core::hash::Hash>(marks: &mut HashMap<K, &'s str, Alloc<'_>>, key: K, krate: &'s str) -> bool {
     match marks.get(&key) {
         Some(kept) if *kept <= krate => false,
-        _ => {
+        Some(_) | None => {
             marks.insert(key, krate);
             true
         }
@@ -345,7 +347,7 @@ impl<'c, 'a: 'c> World<&'a str> for OneCrate<'c, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.0.chains.get(&module) else { return false };
-        chain.iter().any(|m| self.0.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.0.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {

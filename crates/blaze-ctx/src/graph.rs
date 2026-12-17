@@ -7,7 +7,8 @@
 //! - `applies_to`: `note -> crate | doc`
 //! - `references_doc`: `doc -> doc`
 
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
+use blaze_own::cap::{BTreeMap, BTreeSet};
+use blaze_own::{Alloc, DropWith};
 use blaze_tool_rt::guarded::Scratch;
 
 use crate::Text;
@@ -96,21 +97,20 @@ pub(crate) fn build_edges<'a, 'nodes>(
     crates: &'nodes [CrateNode<'_>],
     docs: &'nodes [DocNode<'_>],
     notes: &'nodes [AgentNoteNode<'_>],
-    alloc: Alloc<'a>,
-) -> Scratch<'a, GraphEdge<'a>> {
+) -> Scratch<'a, GraphEdge<'a>> using alloc: Alloc<'a> {
     // Borrow IDs through deduplication. Only the surviving edges need their own text.
-    let mut crate_ids = ABTreeMap::new_in(alloc);
+    let mut crate_ids = BTreeMap::new();
     for c in crates {
         crate_ids.insert(c.name.as_str(), c.id.as_str());
     }
-    let mut doc_ids = ABTreeMap::new_in(alloc);
+    let mut doc_ids = BTreeMap::new();
     for d in docs {
         doc_ids.insert(d.path.as_str(), d.id.as_str());
     }
 
     // Deduplicate using a sorted set of (from, to, kind).
-    let mut seen = ABTreeSet::new_in(alloc);
-    let mut add = |from: &'nodes str, to: &'nodes str, kind: EdgeKind| {
+    let mut seen = BTreeSet::new();
+    let mut add = |from: &'nodes str, to: &'nodes str, kind: EdgeKind| with alloc = alloc {
         if from != to {
             seen.insert((from, to, kind));
         }
@@ -131,9 +131,7 @@ pub(crate) fn build_edges<'a, 'nodes>(
         }
         // Heuristic naming convention: `crates/blaze-<stem>` <-> `docs/plan/design/<stem>.md`.
         if let Some(stem) = c.name.as_str().strip_prefix("blaze-") {
-            let candidate = with alloc = alloc {
-                Text::formatted(format_args!("docs/plan/design/{stem}.md"))
-            };
+            let candidate = Text::formatted(format_args!("docs/plan/design/{stem}.md"));
             if let Some(&doc_id) = doc_ids.get(candidate.as_str()) {
                 add(c.id.as_str(), doc_id, EdgeKind::DesignedBy);
                 add(doc_id, c.id.as_str(), EdgeKind::ImplementedIn);
@@ -177,26 +175,28 @@ pub(crate) fn build_edges<'a, 'nodes>(
                 if let Some(&crate_id) = crate_ids.get(crate_name) {
                     add(n.id.as_str(), crate_id, EdgeKind::AppliesTo);
                 }
-            } else if p.starts_with("docs/")
-                && let Some(&doc_id) = doc_ids.get(p)
-            {
-                add(n.id.as_str(), doc_id, EdgeKind::AppliesTo);
+            } else if p.starts_with("docs/") {
+                if let Some(&doc_id) = doc_ids.get(p) {
+                    add(n.id.as_str(), doc_id, EdgeKind::AppliesTo);
+                }
             }
         }
     }
 
-    with alloc = alloc {
-        let mut edges = Scratch::with_capacity(seen.len());
-        for (from, to, kind) in seen {
-            edges.push(GraphEdge { from: Text::from_str(from), to: Text::from_str(to), kind });
-        }
-        edges
+    doc_ids.drop_with(alloc);
+    crate_ids.drop_with(alloc);
+    let mut edges = Scratch::with_capacity(seen.len().min(crate::tree::MAX_CACHE_RESERVE));
+    for &(from, to, kind) in seen.iter() {
+        edges.push(GraphEdge { from: Text::from_str(from), to: Text::from_str(to), kind });
     }
+    seen.drop_with(alloc);
+    edges
 }
 
 /// Expands top seed hits by 1 hop across `edges` (both outgoing and incoming links).
 ///
 /// Nodes already present in `seed_ids` are excluded from the returned expansion list.
+/// Non-finite seed scores exclude their IDs but never contribute a path.
 /// When multiple seeds reach the same neighbor, the strongest path wins deterministically.
 pub fn expand_1hop<'a, 'edges>(
     edges: &'edges [GraphEdge<'_>],
@@ -208,22 +208,22 @@ pub fn expand_1hop<'a, 'edges>(
         return with alloc = alloc { Scratch::new() };
     }
 
-    let mut seed_scores = ABTreeMap::new_in(alloc);
+    let mut seed_scores = BTreeMap::<&str, f64>::new();
     for &(id, score) in seeds {
         if let Some(prev) = seed_scores.get_mut(id) {
-            if score > *prev {
+            if score.is_finite() && (!prev.is_finite() || score > *prev) {
                 *prev = score;
             }
         } else {
-            seed_scores.insert(id, score);
+            with alloc = alloc { seed_scores.insert(id, score); }
         }
     }
 
     // Best candidate per non-seed neighbor ID: (score, edge_kind, via).
-    let mut best: ABTreeMap<'a, &'edges str, (f64, EdgeKind, Text<'a>)> = ABTreeMap::new_in(alloc);
+    let mut best = BTreeMap::<&'edges str, (f64, EdgeKind, Text<'a>)>::new();
 
     let mut consider = |neighbor: &'edges str, seed_id: &str, seed_score: f64, kind: EdgeKind, dir_label: &str| {
-        if seed_scores.contains_key(neighbor) {
+        if !seed_score.is_finite() || seed_scores.contains_key(neighbor) {
             return;
         }
         let cand_score = seed_score * kind.expansion_weight();
@@ -233,7 +233,7 @@ pub fn expand_1hop<'a, 'edges>(
                 *entry = (cand_score, kind, via);
             }
         } else {
-            best.insert(neighbor, (cand_score, kind, via));
+            with alloc = alloc { best.insert(neighbor, (cand_score, kind, via)); }
         }
     };
 
@@ -257,10 +257,12 @@ pub fn expand_1hop<'a, 'edges>(
     }
 
     with alloc = alloc {
-        let mut out = Scratch::with_capacity(best.len());
-        for (node_id, (score, edge_kind, via)) in best {
+        let mut out = Scratch::with_capacity(best.len().min(crate::tree::MAX_CACHE_RESERVE));
+        while let Some((node_id, (score, edge_kind, via))) = best.pop_first() {
             out.push(ExpandedNeighbor { node_id: Text::from_str(node_id), score, edge_kind, via });
         }
+        best.drop_with(alloc);
+        seed_scores.drop_with(alloc);
         out.as_mut_slice().sort_unstable_by(|a, b| {
             b.score
                 .total_cmp(&a.score)

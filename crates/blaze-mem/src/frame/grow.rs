@@ -28,7 +28,7 @@
 //! | grows while nothing else is allocated on its frame | `blaze_own::Vec<T, &Frame>` | in place: nothing (one move, at most half a chunk, where it leaves its first chunk for a span) |
 //! | grows while other allocations interleave; read by index, never as one slice | `blaze_own::SharedSegs<T, &Frame>` | a new segment: never a copy, never a hole |
 //! | grows far while others interleave and is read as ONE slice | [`super::table::FrameTable`] ([`Frame::table`]) | its own reservation, pages committed as it grows; `try_push` refuses with a typed [`super::table::TableRefused`] |
-//! | lives past any one frame | [`crate::RegionVec`] | as the table, owned by its holder |
+//! | lives past any one frame | [`crate::AppendVec`] | one writer, stable addresses for readers |
 //! | a `blaze_own::Vec<T, &Frame>` under interleaved allocations | avoid | every doubling abandons the old block: this file counts it |
 
 use core::{cell::Cell, fmt};
@@ -58,10 +58,13 @@ impl Abandoned {
     /// flags a frame for interleaved bump-arena reallocation churn.
     pub const HIGH_WASTE_BPS: u32 = 2_500;
 
-    /// The sum of two counts.
+    /// The sum of two counts, saturating each counter at `u64::MAX`.
     #[must_use]
     pub const fn plus(self, other: Abandoned) -> Abandoned {
-        Abandoned { growths: self.growths + other.growths, bytes: self.bytes + other.bytes }
+        Abandoned {
+            growths: self.growths.saturating_add(other.growths),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
     }
 
     /// Fraction of `peak_bytes` abandoned by non-top growths/shrinks in basis points
@@ -71,9 +74,17 @@ impl Abandoned {
         if peak_bytes == 0 || self.bytes == 0 {
             return 0;
         }
-        let peak = peak_bytes as u128;
-        let bps = (self.bytes as u128).saturating_mul(10_000) / peak;
-        if bps > 10_000 { 10_000 } else { bps as u32 }
+        const fn wide(bytes: u64) -> u128 {
+            let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
+            u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+        }
+        let peak = crate::tag::as_u64(peak_bytes);
+        if self.bytes >= peak {
+            return 10_000;
+        }
+        // The product fits in 78 bits and the quotient is strictly below 10_000.
+        let [lo, hi, ..] = (wide(self.bytes) * 10_000 / wide(peak)).to_le_bytes();
+        u32::from_le_bytes([lo, hi, 0, 0])
     }
 
     /// Whether abandoned reallocation bytes crossed the high-waste threshold (`>= 256 KiB` and
@@ -109,8 +120,9 @@ pub fn abandoned_on_thread() -> Abandoned {
 pub(super) fn report(tag: crate::Tag, abandoned: Abandoned) {
     if abandoned.growths != 0 {
         crate::tag::frame_abandoned(tag, abandoned.growths, abandoned.bytes);
-        // A thread being torn down has no sum left to add to.
-        _ = ON_THREAD.try_with(|it| it.set(it.get().plus(abandoned)));
+        if let Err(_destroyed) = ON_THREAD.try_with(|it| it.set(it.get().plus(abandoned))) {
+            // The tag total above survives teardown of the thread's counter.
+        }
     }
 }
 
@@ -165,8 +177,8 @@ impl Frame {
     #[inline]
     pub(super) fn left_behind(&self, bytes: usize) {
         if bytes != 0 {
-            self.abandons.set(self.abandons.get() + 1);
-            self.abandoned.set(self.abandoned.get() + bytes as u64);
+            self.abandons.set(self.abandons.get().saturating_add(1));
+            self.abandoned.set(self.abandoned.get().saturating_add(crate::tag::as_u64(bytes)));
         }
     }
 
@@ -178,7 +190,7 @@ impl Frame {
     pub(crate) fn holds(&self, ptr: core::ptr::NonNull<u8>, size: usize) -> bool {
         use super::{data, header};
 
-        let at = ptr.addr().get();
+        let at = ptr.as_ptr().addr();
         let Some(end) = at.checked_add(size) else { return false };
         if self.window.0 <= at && end <= self.window.1 {
             return true;
@@ -187,7 +199,7 @@ impl Frame {
         while !block.is_null() {
             let head = header(block);
             let stop = match head.span.as_deref() {
-                Some(region) => region.base().addr().get() + region.committed(),
+                Some(region) => region.base().as_ptr().addr() + region.committed(),
                 None => head.end,
             };
             if data(block).addr() <= at && end <= stop {

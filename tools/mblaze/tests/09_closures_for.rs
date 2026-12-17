@@ -18,7 +18,34 @@ fn sum_slice_val(xs: &[i64]) -> i64 {
     acc
 }
 
+struct TakeFirst;
+
+impl<T> FnOnce<((T, u8),)> for TakeFirst {
+    type Output = T;
+
+    extern "rust-call" fn call_once(self, args: ((T, u8),)) -> T {
+        args.0.0
+    }
+}
+
+fn nested_return() -> bool {
+    let make = |n: u32| Some(n);
+    let wrap = |n: u32| { return make(n); };
+    wrap(4u32).is_some()
+}
+
 fn main() {
+    assert!(nested_return());
+    let fresh = || Vec::new();
+    let mut values = fresh();
+    values.push(420u32);
+    assert!(values.len() == 1);
+    let mut cached: Option<Vec<u32>> = None;
+    let other = cached.get_or_insert_with(|| Vec::new());
+    other.push(421u32);
+    assert!(other.len() == 1);
+    let first = TakeFirst;
+    assert!(first((42u32, 0u8)) == 42u32);
     let scale: i64 = 3;
     let bias: i64 = 2;
     let sq = |x: i64| x * x;

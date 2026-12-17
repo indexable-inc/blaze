@@ -41,7 +41,7 @@ use std::{
 };
 
 use blaze_own::FixedVec;
-use blaze_sys::posix::{proc, thread::{self, RtldFlags}, types::dev_t};
+use blaze_sys::posix::{proc, thread, types::dev_t};
 use crate::lock::{Lock, LockGuard};
 
 use crate::{Completion, Cursor, DirName, Done, FileName, Journaled, Lost, Tag};
@@ -160,6 +160,7 @@ const ROOM: Duration = Duration::from_millis(1);
 /// `FSEventStreamCreateFlags` is `UInt32`, `dev_t` is `__darwin_dev_t`, an `int32_t`); a
 /// mismatch would be UB at every call.
 struct Frameworks {
+    _images: [crate::raw::FrameworkImage; 2],
     /// `kCFTypeArrayCallBacks`: a constant of CoreFoundation's, never written.
     type_array_callbacks: *const CFArrayCallBacks,
     string_create_with_file_system_representation:
@@ -239,8 +240,10 @@ impl Frameworks {
     }
 
     fn load() -> Result<Frameworks, Missing> {
-        let cf = open(CORE_FOUNDATION)?;
-        let cs = open(CORE_SERVICES)?;
+        let foundation = open(CORE_FOUNDATION)?;
+        let services = open(CORE_SERVICES)?;
+        let cf = foundation.handle();
+        let cs = services.handle();
         // SAFETY: each type is the symbol's as the header declares it (the struct's doc).
         unsafe {
             Ok(Frameworks {
@@ -267,19 +270,14 @@ impl Frameworks {
                 stream_release: symbol(cs, CORE_SERVICES, c"FSEventStreamRelease")?,
                 get_current_event_id: symbol(cs, CORE_SERVICES, c"FSEventsGetCurrentEventId")?,
                 copy_uuid_for_device: symbol(cs, CORE_SERVICES, c"FSEventsCopyUUIDForDevice")?,
+                _images: [services, foundation],
             })
         }
     }
 }
 
-/// The framework at `path`, loaded for the life of the process.
-fn open(path: &'static CStr) -> Result<*mut c_void, Missing> {
-    // SAFETY: a NUL-terminated path; the handle is never closed, so what it gives stays valid.
-    let handle = unsafe { thread::dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
-    match handle.is_null() {
-        true => Err(Missing { framework: path, symbol: None }),
-        false => Ok(handle),
-    }
+fn open(path: &'static CStr) -> Result<crate::raw::FrameworkImage, Missing> {
+    crate::raw::FrameworkImage::open(path).ok_or(Missing { framework: path, symbol: None })
 }
 
 /// The symbol `name` of the framework `handle` loaded, as an `F`.
@@ -297,7 +295,7 @@ unsafe fn symbol<F: Copy>(
         assert!(size_of::<F>() == size_of::<*mut c_void>(), "a symbol is one address");
         assert!(align_of::<F>() == align_of::<*mut c_void>(), "a symbol has pointer alignment");
     }
-    // SAFETY: a handle `open` returned, never closed, and a NUL-terminated name.
+    // SAFETY: a live framework handle, and a NUL-terminated name.
     let found = unsafe { thread::dlsym(handle, name.as_ptr()) };
     if found.is_null() {
         return Err(Missing { framework, symbol: Some(name) });
@@ -366,7 +364,7 @@ struct Journal {
 struct Shared<S> {
     tag: Tag,
     /// The watched directory, from the first start on: a named one, or the root itself.
-    dir: Option<DirName>,
+    dir: DirName,
     /// The root with its symlinks resolved, as FSEvents names paths.
     root: PathBuf,
     /// The watched directory with its symlinks resolved, where it is one of its own.
@@ -446,7 +444,7 @@ fn trace<S: Tell>(shared: &Shared<S>, journal: &Journal, flag: u32, path: *const
 }
 
 /// A name in [`Heard::text`]: its start and end.
-type Span = (u32, u32);
+type Span = (usize, usize);
 
 /// The callback's buffers, grown once to their most and reused, so a batch allocates only what
 /// its completion carries (docs/plan/design/memory.md: scratch reused per worker).
@@ -462,12 +460,12 @@ struct Heard {
     text: String,
     names: Vec<Span>,
     /// A journal batch's lost subtrees: the name, why, and the order it was heard in.
-    lost: Vec<(Span, Lost, u32)>,
+    lost: Vec<(Span, Lost, usize)>,
 }
 
 impl Heard {
-    fn str(&self, span: Span) -> &str {
-        &self.text[span.0 as usize..span.1 as usize]
+    fn str(&self, span: Span) -> Option<&str> {
+        self.text.get(span.0..span.1)
     }
 }
 
@@ -478,7 +476,7 @@ fn lock<T>(mutex: &Lock<T>) -> LockGuard<'_, T> {
 /// `dir` in a buffer with room for a cookie's name after it, for [`with_cookie`].
 fn cookie_buffer(dir: &Path) -> PathBuf {
     // alloc: setup, once per watch.
-    let mut buffer = PathBuf::with_capacity(dir.as_os_str().len() + 21);
+    let mut buffer = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(21).min(4096));
     buffer.push(dir);
     buffer
 }
@@ -522,7 +520,7 @@ const COOKIE_AREA: &str = blaze_paths::checkout::FSEVENTS;
 fn cookies(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let number = WATCHES.fetch_add(1, Ordering::Relaxed);
     let area = root.join(COOKIE_AREA); // alloc: setup, once per watch.
-    let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
+    let pid = u32::try_from(blaze_sys::posix::thread::getpid()).map_err(io::Error::other)?;
     let start = match started(pid) {
         Started::At(start) => start,
         Started::NoProcess | Started::Unknown(_) => {
@@ -562,9 +560,9 @@ fn started(pid: u32) -> Started {
         return if errno == 3 { Started::NoProcess } else { Started::Unknown(errno) };
     }
     // sys/resource.h: ri_proc_start_abstime is word 8 following the UUID in rusage_info_v4.
-    const START_ABSTIME: usize = 8;
     // SAFETY: filled by the call that returned 0.
-    Started::At(unsafe { info.assume_init() }.words[START_ABSTIME])
+    let [_, _, _, _, _, _, _, _, start, ..] = unsafe { info.assume_init() }.words;
+    Started::At(start)
 }
 
 /// Whether the folder named `name` in the cookie area is of a process that is dead, asked of
@@ -630,16 +628,20 @@ fn c_string(path: &Path, into: &mut Vec<u8>) -> io::Result<()> {
 /// is on an error): `realpath(3)` into a buffer on the stack, as `std::fs::canonicalize` does
 /// into one it allocates.
 fn realpath(path: &[u8], out: &mut PathBuf) -> io::Result<()> {
-    debug_assert_eq!(path.last(), Some(&0));
-    let mut resolved = [0 as c_char; proc::PATH_MAX as usize];
+    let path = CStr::from_bytes_with_nul(path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // Darwin's realpath has no length argument. Keep the stack buffer tied to its ABI.
+    const { assert!(proc::PATH_MAX == 1024); }
+    let mut resolved = [0u8; 1024];
     // SAFETY: a NUL-terminated path, and a buffer of `PATH_MAX` bytes, the most realpath
     // writes.
-    let got = unsafe { proc::realpath(path.as_ptr().cast(), resolved.as_mut_ptr()) };
+    let got = unsafe { proc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
     if got.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: realpath wrote a NUL-terminated path into `resolved`, alive for this borrow.
-    let bytes = unsafe { CStr::from_ptr(resolved.as_ptr()) }.to_bytes();
+    let bytes = CStr::from_bytes_until_nul(&resolved)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .to_bytes();
     let out = out.as_mut_os_string();
     out.clear();
     out.push(OsStr::from_bytes(bytes));
@@ -667,7 +669,8 @@ fn store_of(fw: &Frameworks, path: &Path) -> io::Result<[u8; 16]> {
         io::Error::new(io::ErrorKind::NotFound, "none of its directories is there")
     })?;
     // `st_dev` is an `int32_t` that `dev()` widened; narrowing gives it back.
-    let device = meta.dev() as dev_t;
+    let [a, b, c, d, ..] = meta.dev().to_le_bytes();
+    let device = dev_t::from_le_bytes([a, b, c, d]);
     // SAFETY: no pointers; the result is a CFUUID retained for the caller, or null.
     let uuid = unsafe { (fw.copy_uuid_for_device)(device) };
     if uuid.is_null() {
@@ -687,7 +690,7 @@ fn store_of(fw: &Frameworks, path: &Path) -> io::Result<[u8; 16]> {
 impl<S: Tell> Shared<S> {
     /// The watched directory's name under the root: `""` for the root itself.
     fn dir(&self) -> &str {
-        dir_text(self.dir.as_ref().expect("a stream runs only once its directory is set"))
+        dir_text(&self.dir)
     }
 
     /// Where under the watched directory a path FSEvents gave is: `None` for one outside it,
@@ -697,7 +700,7 @@ impl<S: Tell> Shared<S> {
     fn name(&self, path: &Path, text: &mut String) -> Option<Option<Span>> {
         let dir = self.dir();
         let start = text.len();
-        let span = |text: &String| (start as u32, text.len() as u32);
+        let span = |text: &String| (start, text.len());
         if let Ok(rest) = path.strip_prefix(&self.real_dir) {
             if rest.as_os_str().is_empty() {
                 text.push_str(dir);
@@ -709,7 +712,7 @@ impl<S: Tell> Shared<S> {
                 text.push('/');
             }
             text.push_str(rest);
-            if !FileName::is_valid(&text[start..]) {
+            if !text.get(start..).is_some_and(FileName::is_valid) {
                 text.truncate(start);
                 return Some(None);
             }
@@ -844,25 +847,9 @@ impl<S: Tell> Watch<S> {
         // alloc: setup, once per watch: room for the paths it names to the system.
         let mut c_path = Vec::with_capacity(256);
         c_string(&cookies, &mut c_path)?;
-        // SAFETY: a NUL-terminated path; the string is released in `Drop`.
-        let cookie_string = unsafe {
-            (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast())
-        };
-        if cookie_string.is_null() {
-            _ = std::fs::remove_dir_all(&cookies);
-            return Err(io::Error::other("CoreFoundation made no string of the cookies' path"));
-        }
-        // SAFETY: a NUL-terminated label; no attributes is a serial queue.
-        let queue = unsafe { dispatch_queue_create(c"blaze-fsevents".as_ptr(), core::ptr::null()) };
-        if queue.is_null() {
-            // SAFETY: made above, released once, not used after.
-            unsafe { (fw.release)(cookie_string) };
-            _ = std::fs::remove_dir_all(&cookies);
-            return Err(io::Error::other("libdispatch made no queue"));
-        }
         let shared = Shared {
             tag: Tag(0),
-            dir: None,
+            dir: DirName::Root,
             // alloc: setup, once per watch: the resolved paths, at the size most have.
             root: PathBuf::with_capacity(256),
             real_dir: PathBuf::with_capacity(256), // alloc: as above.
@@ -890,9 +877,26 @@ impl<S: Tell> Watch<S> {
             #[cfg(test)]
             trace: Lock::new("core.fsevents.trace", Vec::new()),
         };
+        let shared = Owned::new(shared);
+        // SAFETY: a NUL-terminated path; the string is released in `Drop`.
+        let cookie_string = unsafe {
+            (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast())
+        };
+        if cookie_string.is_null() {
+            _ = std::fs::remove_dir_all(&shared.get().cookies);
+            return Err(io::Error::other("CoreFoundation made no string of the cookies' path"));
+        }
+        // SAFETY: a NUL-terminated label; no attributes is a serial queue.
+        let queue = unsafe { dispatch_queue_create(c"blaze-fsevents".as_ptr(), core::ptr::null()) };
+        if queue.is_null() {
+            // SAFETY: made above, released once, not used after.
+            unsafe { (fw.release)(cookie_string) };
+            _ = std::fs::remove_dir_all(&shared.get().cookies);
+            return Err(io::Error::other("libdispatch made no queue"));
+        }
         Ok(Watch {
             fw,
-            shared: Owned::new(shared),
+            shared,
             queue,
             cookie_string,
             stream: core::ptr::null_mut(),
@@ -948,14 +952,12 @@ impl<S: Tell> Watch<S> {
         })?;
         // SAFETY: no arguments; reads the system's last event ID.
         let now = unsafe { (self.fw.get_current_event_id)() };
-        let resumed = match since {
-            Cursor::FsEvents { event, volume: of } if of == volume && event <= now => Some(event),
-            _ => None,
-        };
-        let whole = match (resumed, since) {
-            (Some(_), _) => None,
-            (None, Cursor::None) => Some(None),
-            (None, _) => Some(Some(Lost::Reset)),
+        let (from, whole) = match since {
+            Cursor::FsEvents { event, volume: of } if of == volume && event <= now => (event, None),
+            Cursor::None => (now, Some(None)),
+            Cursor::FsEvents { .. } | Cursor::Usn { .. } | Cursor::Sim { .. } => {
+                (now, Some(Some(Lost::Reset)))
+            }
         };
         let batch = whole.map(|whole| Journaled {
             files: Vec::new(), // alloc: none, an empty vector.
@@ -965,7 +967,6 @@ impl<S: Tell> Watch<S> {
             cursor: Cursor::FsEvents { event: now, volume },
             caught_up: false,
         });
-        let from = resumed.unwrap_or(now);
         let journal =
             Journal { volume, from, last: AtomicU64::new(from), caught_up: AtomicBool::new(false) };
         let before = || {
@@ -979,8 +980,10 @@ impl<S: Tell> Watch<S> {
     /// `root` and the watched directory under it resolved into the shared paths, as FSEvents
     /// names them; a directory that is not there (yet) is watched as the root names it.
     fn locate(&mut self, root: &Path, dir: &DirName) -> io::Result<()> {
-        assert!(!self.is_running(), "a watch runs one stream at a time");
-        // SAFETY: no stream runs, asserted above.
+        if self.is_running() {
+            return Err(io::Error::other("a watch runs one stream at a time"));
+        }
+        // SAFETY: no stream runs, checked above.
         let Shared { root: real_root, real_dir, .. } = unsafe { self.shared.get_mut() };
         let resolved =
             c_string(root, &mut self.c_path).and_then(|()| realpath(&self.c_path, real_root));
@@ -1014,17 +1017,19 @@ impl<S: Tell> Watch<S> {
             // alloc: an error path.
             io::Error::other(format!("watching {}: {why}", shared.real_dir.display()))
         };
-        assert!(!self.is_running(), "a watch runs one stream at a time");
+        if self.is_running() {
+            return Err(io::Error::other("a watch runs one stream at a time"));
+        }
         // A journal's history whole (`CREATE_FULL_HISTORY`'s doc); a live watch has none.
         let history = match mode {
             Mode::Journal(_) => CREATE_FULL_HISTORY,
             Mode::Watch => 0,
         };
         {
-            // SAFETY: no stream runs, asserted above.
+            // SAFETY: no stream runs, checked above.
             let shared = unsafe { self.shared.get_mut() };
             shared.tag = tag;
-            shared.dir = Some(dir);
+            shared.dir = dir;
             shared.mode = mode;
         }
         c_string(&self.shared.get().real_dir, &mut self.c_path)?;
@@ -1056,7 +1061,6 @@ impl<S: Tell> Watch<S> {
         if paths.is_null() {
             return Err(failed(self.shared.get(), "CoreFoundation made no array of the path"));
         }
-        self.shared.get().stopped.store(false, Ordering::Release);
         let context = Context {
             version: 0,
             info: self.shared.as_ptr().cast(),
@@ -1081,11 +1085,12 @@ impl<S: Tell> Watch<S> {
         // SAFETY: the stream holds its own reference to the paths.
         unsafe { (fw.release)(paths) };
         if stream.is_null() {
-            self.shared.get().stopped.store(true, Ordering::Release);
             return Err(failed(self.shared.get(), "FSEventStreamCreate made no stream"));
         }
         // SAFETY: a stream not yet started and the watch's queue, which outlives it.
         unsafe { (fw.stream_set_dispatch_queue)(stream, self.queue) };
+        // The journal's first-batch callback can unwind before the watch owns the stream.
+        let mut pending = PendingStream { fw, stream };
         if let Some(set_exclusions) = fw.stream_set_exclusion_paths {
             let excluded = collect_exclusion_paths(
                 &self.shared.get().real_dir,
@@ -1094,16 +1099,13 @@ impl<S: Tell> Watch<S> {
             self.apply_exclusion_paths(set_exclusions, stream, &excluded);
         }
         before();
+        self.shared.get().stopped.store(false, Ordering::Release);
         // SAFETY: the stream is scheduled on the queue.
         if unsafe { (fw.stream_start)(stream) } == 0 {
-            // SAFETY: the stream did not start, so no callback runs during or after this.
-            unsafe { (fw.stream_invalidate)(stream) };
-            // SAFETY: the stream made above, released once and not used after.
-            unsafe { (fw.stream_release)(stream) };
             self.shared.get().stopped.store(true, Ordering::Release);
             return Err(failed(self.shared.get(), "FSEventStreamStart refused it"));
         }
-        self.stream = stream;
+        self.stream = core::mem::replace(&mut pending.stream, core::ptr::null_mut());
         Ok(())
     }
 
@@ -1118,7 +1120,22 @@ impl<S: Tell> Watch<S> {
         if excluded.is_empty() {
             return;
         }
-        let mut cf_strings: [CFRef; MAX_FSEVENTS_EXCLUSIONS] = [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS];
+        // Path conversion can allocate while earlier strings are still live.
+        struct Strings {
+            fw: &'static Frameworks,
+            values: [CFRef; MAX_FSEVENTS_EXCLUSIONS],
+        }
+        impl Drop for Strings {
+            fn drop(&mut self) {
+                for &value in &self.values {
+                    if !value.is_null() {
+                        // SAFETY: each populated slot owns a single CFString reference.
+                        unsafe { (self.fw.release)(value) };
+                    }
+                }
+            }
+        }
+        let mut strings = Strings { fw: self.fw, values: [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS] };
         let mut count = 0usize;
         for path in excluded.iter().take(MAX_FSEVENTS_EXCLUSIONS) {
             if !path.exists() {
@@ -1127,6 +1144,7 @@ impl<S: Tell> Watch<S> {
             if c_string(path, &mut self.c_path).is_err() {
                 continue;
             }
+            let Some(slot) = strings.values.get_mut(count) else { break };
             // SAFETY: `self.c_path` is NUL-terminated; the returned CFString is released below.
             let s = unsafe {
                 (self.fw.string_create_with_file_system_representation)(
@@ -1135,17 +1153,18 @@ impl<S: Tell> Watch<S> {
                 )
             };
             if !s.is_null() {
-                cf_strings[count] = s;
+                *slot = s;
                 count += 1;
             }
         }
         if count > 0 {
+            let Ok(count) = CFIndex::try_from(count) else { return };
             // SAFETY: `count` valid CFStrings retained by `CFArrayCreate` using `kCFTypeArrayCallBacks`.
             let array = unsafe {
                 (self.fw.array_create)(
                     core::ptr::null(),
-                    cf_strings.as_ptr(),
-                    count as CFIndex,
+                    strings.values.as_ptr(),
+                    count,
                     self.fw.type_array_callbacks,
                 )
             };
@@ -1154,10 +1173,6 @@ impl<S: Tell> Watch<S> {
                 let _ok = unsafe { (set_exclusions)(stream, array) };
                 // SAFETY: `array` was created above; FSEvents retained its own copy of the paths.
                 unsafe { (self.fw.release)(array) };
-            }
-            for &s in &cf_strings[..count] {
-                // SAFETY: each non-null CFString was created above and is released once.
-                unsafe { (self.fw.release)(s) };
             }
         }
     }
@@ -1268,7 +1283,8 @@ fn push_exclusion_if_safe(
         return;
     }
     if !out.iter().any(|existing: &PathBuf| existing == &candidate) {
-        out.push(candidate).expect("comparing the exclusion count reserved one slot");
+        // Exclusions are optional. A full list leaves this path watched.
+        let _ = out.push(candidate);
     }
 }
 
@@ -1284,9 +1300,10 @@ fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf,
         push_exclusion_if_safe(&mut out, cookies, real_dir.join(blaze_paths::home::STORE));
     }
 
-    if out.len() < MAX_FSEVENTS_EXCLUSIONS
-        && let Ok(raw) = std::fs::read_to_string(real_dir.join(".gitignore"))
-    {
+    if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
+        return out;
+    }
+    if let Ok(raw) = std::fs::read_to_string(real_dir.join(".gitignore")) {
         for line in raw.lines() {
             if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
                 break;
@@ -1312,6 +1329,23 @@ fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf,
         }
     }
     out
+}
+
+/// A scheduled stream until startup transfers ownership to the watch.
+struct PendingStream {
+    fw: &'static Frameworks,
+    stream: FSEventStreamRef,
+}
+
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            // SAFETY: the stream never started, so no callback runs during or after this.
+            unsafe { (self.fw.stream_invalidate)(self.stream) };
+            // SAFETY: sole ownership was retained on failed or unwound startup.
+            unsafe { (self.fw.stream_release)(self.stream) };
+        }
+    }
 }
 
 /// What [`end_on_queue`] is handed: the stream to end, and the frameworks to end it with.
@@ -1393,17 +1427,17 @@ fn hear<S: Tell>(shared: &Shared<S>, flags: &[u32], paths: &[*const c_char], ids
 fn sort_names(heard: &mut Heard) {
     let Heard { text, names, .. } = heard;
     let text: &str = text;
-    let at = |span: &Span| &text[span.0 as usize..span.1 as usize];
-    names.sort_unstable_by(|a, b| at(a).cmp(at(b)));
+    let at = |span: &Span| text.get(span.0..span.1);
+    names.sort_unstable_by(|a, b| at(a).cmp(&at(b)));
     names.dedup_by(|a, b| at(a) == at(b));
 }
 
 /// The [`FileName`]s of `heard.names`, in their order; whether one could not be made.
 fn make_names(heard: &Heard) -> (Vec<FileName>, bool) {
-    let mut files = Vec::with_capacity(heard.names.len());
+    let mut files = Vec::with_capacity(heard.names.len().min(4096));
     let mut bad = false;
     for &span in &heard.names {
-        match FileName::new(heard.str(span)) {
+        match heard.str(span).and_then(FileName::new) {
             Some(name) => files.push(name),
             None => bad = true,
         }
@@ -1444,7 +1478,7 @@ fn lose(heard: &mut Heard, name: Span, why: Lost) {
     let seen =
         heard.lost.iter().any(|&(it, was, _)| was == why && heard.str(it) == heard.str(name));
     if !seen {
-        let order = heard.lost.len() as u32;
+        let order = heard.lost.len();
         heard.lost.push((name, why, order));
     }
 }
@@ -1473,7 +1507,7 @@ fn journaled<S: Tell>(
     heard.names.clear();
     heard.lost.clear();
     heard.text.push_str(shared.dir());
-    let dir: Span = (0, heard.text.len() as u32);
+    let dir: Span = (0, heard.text.len());
     let before = journal.last.load(Ordering::Relaxed);
     let was_caught_up = journal.caught_up.load(Ordering::Relaxed);
     let (mut last, mut caught_up) = (before, was_caught_up);
@@ -1541,8 +1575,8 @@ fn journaled<S: Tell>(
     // rule for a named directory and the root.
     let itself = {
         let Heard { text, names, .. } = &mut *heard;
-        let at = |span: &Span| &text[span.0 as usize..span.1 as usize];
-        let own = &text[dir.0 as usize..dir.1 as usize];
+        let at = |span: &Span| text.get(span.0..span.1);
+        let own = text.get(dir.0..dir.1);
         let before = names.len();
         names.retain(|span| at(span) != own);
         names.len() != before
@@ -1551,19 +1585,19 @@ fn journaled<S: Tell>(
     {
         let Heard { text, lost, .. } = &mut *heard;
         let text: &str = text;
-        let at = |span: Span| &text[span.0 as usize..span.1 as usize];
-        lost.sort_unstable_by(|a, b| at(a.0).cmp(at(b.0)).then(a.2.cmp(&b.2)));
+        let at = |span: Span| text.get(span.0..span.1);
+        lost.sort_unstable_by(|a, b| at(a.0).cmp(&at(b.0)).then(a.2.cmp(&b.2)));
     }
     // The watched directory lost (its own name, or a name that was no `FileName` after all):
     // `whole`, the first heard; a name `make_names` could not make: a rescan of all of it.
     let mut whole = None;
     let lost = shared.payload(|| {
-        let mut lost = Vec::with_capacity(heard.lost.len());
+        let mut lost = Vec::with_capacity(heard.lost.len().min(4096));
         let own = heard.str(dir);
         for &(span, why, _) in &heard.lost {
-            match FileName::new(heard.str(span)) {
+            match heard.str(span).and_then(FileName::new) {
                 Some(name) if heard.str(span) != own => lost.push((name, why)),
-                _ => whole = whole.or(Some(why)),
+                Some(_) | None => whole = whole.or(Some(why)),
             }
         }
         lost
@@ -1603,10 +1637,6 @@ fn tell_flushes<S: Tell>(shared: &Shared<S>, heard: &mut Heard) {
 /// back from a cursor: it writes its store on its own schedule, and nothing says when an event
 /// is in it.
 #[cfg(test)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "fseventsd's store has no event that says what it holds"
-)]
 pub(crate) fn fseventsd_keeps(long: Duration) {
     std::thread::sleep(long);
 }
@@ -1615,10 +1645,17 @@ pub(crate) fn fseventsd_keeps(long: Duration) {
 mod tests {
     use std::{
         collections::BTreeSet,
+        path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 
-    use super::*;
+    use super::{
+        COOKIE_AREA, CORE_FOUNDATION, Frameworks, MAX_FSEVENTS_EXCLUSIONS, Started, Traced,
+        Watch, after_place, collect_exclusion_paths, fseventsd_keeps, is_under, open,
+        owner_is_dead, started, sweep_dead, symbol,
+    };
+    use crate::{ok, some};
+    use crate::{Completion, Cursor, DirName, Done, FileName, Journaled, Lost, Tag};
 
     /// The sweep of dead owners' cookie folders against the real kernel: this process's folder
     /// (its pid and its start) is kept; the same pid named with another start (a reused pid's
@@ -1628,7 +1665,7 @@ mod tests {
     fn a_dead_owners_cookie_folder_is_swept_and_a_live_ones_kept() {
         let root = root("sweep");
         let area = root.join(COOKIE_AREA);
-        let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
+        let pid = ok(u32::try_from(blaze_sys::posix::thread::getpid()));
         let Started::At(start) = started(pid) else { panic!("this process has no start") };
         let names = [
             (format!("{pid}-{start}-0"), true),
@@ -1638,7 +1675,7 @@ mod tests {
             ("12-ab-3".to_owned(), true),
         ];
         for (name, _) in &names {
-            std::fs::create_dir_all(area.join(name)).unwrap();
+            ok(std::fs::create_dir_all(area.join(name)));
         }
         for (name, _) in &names {
             assert!(area.join(name).exists(), "the control: {name} made");
@@ -1676,8 +1713,8 @@ mod tests {
     /// The guard removes it when the test ends.
     fn root(what: &str) -> crate::temp::TempDir {
         let root = crate::temp::TempDir::for_test(&format!("blaze-fsevents-{what}-"));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("target")).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        ok(std::fs::create_dir_all(root.join("target")));
         root
     }
 
@@ -1688,7 +1725,7 @@ mod tests {
 
     fn watch(root: &Path) -> (Watch<Sink>, Heard) {
         let (send, heard) = crate::chan::bounded(1024);
-        (Watch::new(send, root).unwrap(), heard)
+        (ok(Watch::new(send, root)), heard)
     }
 
     /// Every symbol the driver finds at first use is in this OS's frameworks (rule 45): a
@@ -1705,7 +1742,7 @@ mod tests {
     fn a_missing_symbol_is_named() {
         let fw = open(CORE_FOUNDATION).unwrap_or_else(|missing| panic!("{}", missing.to_error()));
         // SAFETY: never called: the symbol is not there.
-        let found = unsafe { symbol::<unsafe extern "C" fn()>(fw, CORE_FOUNDATION, c"CFNoSuchFunction") };
+        let found = unsafe { symbol::<unsafe extern "C" fn()>(fw.handle(), CORE_FOUNDATION, c"CFNoSuchFunction") };
         let error = found.map(|_| ()).unwrap_err().to_error().to_string();
         assert!(error.contains("CFNoSuchFunction") && error.contains("CoreFoundation"), "{error}");
     }
@@ -1722,11 +1759,11 @@ mod tests {
     fn hear_written(root: &Path, file: &str, heard: &Heard, tag: Tag) -> BTreeSet<FileName> {
         let mut files = BTreeSet::new();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let wanted = FileName::new(file).unwrap();
+        let wanted = some(FileName::new(file));
         while !files.contains(&wanted) && Instant::now() < deadline {
-            std::fs::write(root.join("target/out"), b"not watched").unwrap();
-            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
-            std::fs::write(root.join(file), b"fn f() {}").unwrap();
+            ok(std::fs::write(root.join("target/out"), b"not watched"));
+            ok(std::fs::create_dir_all(some(root.join(file).parent())));
+            ok(std::fs::write(root.join(file), b"fn f() {}"));
             while let Ok(completion) = heard.recv_timeout(Duration::from_millis(100)) {
                 assert_eq!(completion.tag, tag);
                 let Done::Changed { files: batch, .. } = completion.done else {
@@ -1748,18 +1785,18 @@ mod tests {
     fn a_file_written_under_the_watched_directory_is_heard_and_one_outside_is_not() {
         let root = root("watch");
         let (mut watch, heard) = watch(&root);
-        let dir = FileName::new("src").unwrap();
-        watch.start(&root, DirName::Named(dir.clone()), Tag(4)).unwrap();
+        let dir = some(FileName::new("src"));
+        ok(watch.start(&root, DirName::Named(dir.clone()), Tag(4)));
         let files = hear_written(&root, "src/deep/lib.rs", &heard, Tag(4));
         watch.stop(|tag| panic!("no flush was asked: {tag:?}"));
         assert!(files.iter().all(|it| it.is_under(&dir)), "{files:?}");
         // Nothing is told once it has stopped.
-        std::fs::write(root.join("src/after"), b"late").unwrap();
+        ok(std::fs::write(root.join("src/after"), b"late"));
         while let Ok(completion) = heard.recv_timeout(Duration::from_millis(200)) {
             let Done::Changed { files, .. } = completion.done else { panic!() };
-            assert!(!files.contains(&FileName::new("src/after").unwrap()), "{files:?}");
+            assert!(!files.contains(&some(FileName::new("src/after"))), "{files:?}");
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A watch stopped and started again, on another directory with another tag, hears that
@@ -1767,20 +1804,20 @@ mod tests {
     #[test]
     fn a_watch_started_again_hears_its_new_directory() {
         let root = root("again");
-        std::fs::create_dir_all(root.join("other")).unwrap();
+        ok(std::fs::create_dir_all(root.join("other")));
         let (mut watch, heard) = watch(&root);
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(1)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(1)));
         hear_written(&root, "src/a.rs", &heard, Tag(1));
         watch.stop(|_| {});
         while heard.try_recv().is_ok() {}
-        let other = FileName::new("other").unwrap();
-        watch.start(&root, DirName::Named(other.clone()), Tag(2)).unwrap();
+        let other = some(FileName::new("other"));
+        ok(watch.start(&root, DirName::Named(other.clone()), Tag(2)));
         let files = hear_written(&root, "other/b.rs", &heard, Tag(2));
         assert!(files.iter().all(|it| it.is_under(&other)), "{files:?}");
-        watch.flush(Tag(3)).unwrap();
+        ok(watch.flush(Tag(3)));
         watch.stop(|tag| assert_eq!(tag, Tag(3)));
         assert!(watch.flush(Tag(4)).is_err(), "a flush of a stopped watch");
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The callback reads the watch's `Shared` at an address of its own, so a running watch
@@ -1789,15 +1826,15 @@ mod tests {
     fn a_running_watch_moved_goes_on_hearing() {
         let root = root("moved");
         let (mut watch, heard) = watch(&root);
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(7)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(7)));
         hear_written(&root, "src/before.rs", &heard, Tag(7));
         let mut moved = vec![watch];
         moved.reserve(64);
         hear_written(&root, "src/after.rs", &heard, Tag(7));
-        let mut watch = moved.pop().unwrap();
+        let mut watch = some(moved.pop());
         watch.stop(|_| {});
         drop(watch);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// After a first stream has grown its buffers, a second stream's batches allocate nothing
@@ -1806,22 +1843,22 @@ mod tests {
     fn a_warm_watch_batch_allocates_only_its_payload() {
         let root = root("budget");
         let (mut watch, heard) = watch(&root);
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(1)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(1)));
         hear_written(&root, "src/warm.rs", &heard, Tag(1));
         watch.stop(|_| {});
         watch.take_overhead();
-        watch.start(&root, DirName::Named(FileName::new("src").unwrap()), Tag(1)).unwrap();
+        ok(watch.start(&root, DirName::Named(some(FileName::new("src"))), Tag(1)));
         hear_written(&root, "src/warm.rs", &heard, Tag(1));
         watch.stop(|_| {});
         assert_eq!(watch.take_overhead(), 0, "a warm batch allocates beyond its payload");
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_name_is_under_a_dir_as_file_name_is_under_says() {
-        let dir = FileName::new("src").unwrap();
+        let dir = some(FileName::new("src"));
         for name in ["src", "src/a", "srca", "sr", "src/a/b", "other/src"] {
-            let it = FileName::new(name).unwrap();
+            let it = some(FileName::new(name));
             assert_eq!(is_under(name, dir.as_str()), it.is_under(&dir), "{name:?}");
         }
     }
@@ -1851,7 +1888,7 @@ mod tests {
         tag: Tag,
     ) -> Option<Journaled> {
         let mut first = None;
-        watch.journal(root, DirName::Named(dir.clone()), since, tag, |it| first = Some(it)).unwrap();
+        ok(watch.journal(root, DirName::Named(dir.clone()), since, tag, |it| first = Some(it)));
         first
     }
 
@@ -1866,7 +1903,7 @@ mod tests {
         flush: Tag,
         mut last: Cursor,
     ) -> (BTreeSet<FileName>, Cursor, Vec<u64>) {
-        watch.flush(flush).unwrap();
+        ok(watch.flush(flush));
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut told = BTreeSet::new();
         let mut cursors = Vec::new();
@@ -1964,20 +2001,20 @@ mod tests {
 
     fn resumed_after(what: &str, change: impl FnOnce(&Path)) -> Resumed {
         let root = root(what);
-        std::fs::create_dir_all(root.join("other")).unwrap();
-        let dir = FileName::new("src").unwrap();
+        ok(std::fs::create_dir_all(root.join("other")));
+        let dir = some(FileName::new("src"));
         let (mut watch, heard) = watch(&root);
         let first = journal(&mut watch, &root, &dir, Cursor::None, Tag(1));
         // The first batch comes at once, before any the stream hears.
-        let first = first.expect("the first batch, at once");
+        let Some(first) = first else { panic!("the first batch, at once") };
         assert_eq!((first.files.len(), first.lost.len(), first.caught_up), (0, 0, false));
         let (start, volume) = event(first.cursor);
-        let last = until_caught_up(&heard, Tag(1)).last().unwrap().cursor;
+        let last = some(until_caught_up(&heard, Tag(1)).last()).cursor;
         // The place is taken behind a barrier (`Journal`'s rule): a flush asked after the write
         // is told after the write's event, so the cursor of the batches before it is at or after
         // that event's ID. A cursor read from the last batch heard by some timeout may lag it.
-        let before = FileName::new("src/before.rs").unwrap();
-        std::fs::write(root.join("src/before.rs"), b"fn f() {}").unwrap();
+        let before = some(FileName::new("src/before.rs"));
+        ok(std::fs::write(root.join("src/before.rs"), b"fn f() {}"));
         let (live_told, place, cursors) = flushed(&watch, &heard, Tag(1), Tag(9), last);
         watch.stop(|_| {});
         let live = watch.take_trace();
@@ -2000,7 +2037,7 @@ mod tests {
         watch.stop(|_| {});
         evidence.push_str(&format!("\n  the resumed stream heard:{}\n  its batches: {batches:?}", traced(&watch.take_trace())));
         // The history, told up to and with the batch of HistoryDone, which may hold some of it.
-        let (done, history) = batches.split_last().unwrap();
+        let (done, history) = some(batches.split_last());
         assert!(done.caught_up && history.iter().all(|it| !it.caught_up), "{evidence}");
         assert!(batches.iter().all(|it| it.lost.is_empty() && it.whole.is_none()), "{evidence}");
         assert!(batches.iter().flat_map(|it| &it.files).all(|it| it.is_under(&dir) && *it != dir), "{evidence}");
@@ -2012,15 +2049,13 @@ mod tests {
             assert_eq!(sorted, batch.files, "{evidence}");
         }
         let told = batches.iter().flat_map(|it| it.files.iter().cloned()).collect();
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
         Resumed { told, place, evidence }
     }
 
     // The journal's conformance suite (D167 part c, `conform.rs`): each case one
     // `JournalCase`, run on fseventsd itself (`real_resume`, a `process` test) and on the model
-    // of its store (`model_resume`, under the tape's choices and the planted bugs) by
-    // `journal_suite!`. Before 2026-11-20 the three real cases were tests of their own and the
-    // model drew its writes apart from them.
+    // of its store (`model_resume`, under the tape's choices and the planted bugs).
 
     /// What a case changes while the journal is stopped: a file written, or a folder made.
     #[derive(Clone, Copy, Debug)]
@@ -2081,7 +2116,7 @@ mod tests {
 
     /// Of `told`, the judged names, in order.
     fn judged(told: &BTreeSet<FileName>) -> Vec<&'static str> {
-        JUDGED.into_iter().filter(|it| told.contains(&FileName::new(it).expect("a name"))).collect()
+        JUDGED.into_iter().filter(|it| told.contains(&some(FileName::new(it)))).collect()
     }
 
     /// The case on fseventsd: `resumed_after` writes `src/before.rs` before the place (the one
@@ -2091,8 +2126,8 @@ mod tests {
         let resumed = resumed_after(&format!("journal-{}", case.what), |root| {
             for change in case.changes {
                 match *change {
-                    Change::Write(file) => std::fs::write(root.join(file), file.as_bytes()).unwrap(),
-                    Change::MakeDir(dir) => std::fs::create_dir_all(root.join(dir)).unwrap(),
+                    Change::Write(file) => ok(std::fs::write(root.join(file), file.as_bytes())),
+                    Change::MakeDir(dir) => ok(std::fs::create_dir_all(root.join(dir))),
                 }
             }
         });
@@ -2106,32 +2141,52 @@ mod tests {
         );
     }
 
-    /// Declares each case twice: `<case>::model::kind_simulation` and
-    /// `<case>::fseventsd::kind_process`.
-    macro_rules! journal_suite {
-        ($($case:ident = $value:ident),* $(,)?) => {$(
-            mod $case {
-                blaze_sim::kind_test! {
-                    simulation fn model() {
-                        blaze_sim::check(blaze_sim::Config::cases(500), |tape| {
-                            super::model_resume(tape, &super::$value, super::ResumePlant::None)
-                        });
-                    }
-                }
-
-                blaze_sim::kind_test! {
-                    process fn fseventsd() {
-                        super::real_resume(&super::$value);
-                    }
-                }
-            }
-        )*};
+    fn check_resume(case: &JournalCase<'_>) {
+        blaze_sim::check(blaze_sim::Config::cases(500), |tape| {
+            model_resume(tape, case, ResumePlant::None)
+        });
     }
 
-    journal_suite! {
-        a_journal_resumed_with_nothing_changed_beneath_it_tells_nothing_from_before_its_place = STILL,
-        a_journal_resumes_from_its_cursor_with_what_changed_while_it_was_stopped = MOVED,
-        a_journal_resumed_after_a_sibling_was_made_tells_the_sibling_alone = SIBLING,
+    mod a_journal_resumed_with_nothing_changed_beneath_it_tells_nothing_from_before_its_place {
+        blaze_sim::kind_test! {
+            simulation fn model() {
+                super::check_resume(&super::STILL);
+            }
+        }
+
+        blaze_sim::kind_test! {
+            process fn fseventsd() {
+                super::real_resume(&super::STILL);
+            }
+        }
+    }
+
+    mod a_journal_resumes_from_its_cursor_with_what_changed_while_it_was_stopped {
+        blaze_sim::kind_test! {
+            simulation fn model() {
+                super::check_resume(&super::MOVED);
+            }
+        }
+
+        blaze_sim::kind_test! {
+            process fn fseventsd() {
+                super::real_resume(&super::MOVED);
+            }
+        }
+    }
+
+    mod a_journal_resumed_after_a_sibling_was_made_tells_the_sibling_alone {
+        blaze_sim::kind_test! {
+            simulation fn model() {
+                super::check_resume(&super::SIBLING);
+            }
+        }
+
+        blaze_sim::kind_test! {
+            process fn fseventsd() {
+                super::real_resume(&super::SIBLING);
+            }
+        }
     }
 
     fn event(cursor: Cursor) -> (u64, [u8; 16]) {
@@ -2177,7 +2232,7 @@ mod tests {
         (events, cookie)
     }
 
-    /// The case on [`Journal`]'s rule over a model of fseventsd: the command sees `seen`
+    /// The case on [`super::Journal`]'s rule over a model of fseventsd: the command sees `seen`
     /// written (it read the files after them), asks a flush (the cookie, its own event after
     /// them) and saves the place the batches before `Flushed` reached. A resume from the place
     /// is told, as FullHistory does, every event of the store's chunk that holds the place, from
@@ -2194,12 +2249,12 @@ mod tests {
             ResumePlant::None | ResumePlant::Unfiltered | ResumePlant::CursorLags => events[cookie].0,
         };
         let holding = events.iter().position(|(it, _)| *it > place).unwrap_or(events.len());
-        let chunk = tape.below(holding as u64 + 1, "where the chunk holding the place starts") as usize;
+        let chunk = tape.index(holding + 1, "where the chunk holding the place starts");
         let told: BTreeSet<FileName> = events[chunk..]
             .iter()
             .filter(|(id, _)| plant == ResumePlant::Unfiltered || after_place(place, *id))
             .filter(|(_, name)| name.starts_with("src/"))
-            .map(|(_, name)| FileName::new(name).expect("a name"))
+            .map(|(_, name)| some(FileName::new(name)))
             .collect();
         let told = judged(&told);
         if let Some(file) = told.iter().copied().find(|it| !case.told.contains(it)) {
@@ -2223,10 +2278,10 @@ mod tests {
     /// after it. Run on the model alone (each real run waits on fseventsd's store, seconds),
     /// and on the same runner as the fixed cases.
     fn drawn_resume(tape: &blaze_sim::Tape, plant: ResumePlant) -> Result<(), blaze_sim::Broke> {
-        let writes = 1 + tape.below(12, "writes") as usize;
-        let seen = tape.below(writes as u64 + 1, "writes the command saw before its flush") as usize;
+        let writes = 1 + tape.index(12, "writes");
+        let seen = tape.index(writes + 1, "writes the command saw before its flush");
         let names: Vec<&'static str> =
-            (0..writes).map(|_| JUDGED[tape.below(JUDGED.len() as u64, "the file written") as usize]).collect();
+            (0..writes).map(|_| JUDGED[tape.index(JUDGED.len(), "the file written")]).collect();
         let changes: Vec<Change> = names[seen..].iter().copied().map(Change::Write).collect();
         let told: Vec<&str> =
             JUDGED.into_iter().filter(|it| it.starts_with("src/") && names[seen..].contains(it)).collect();
@@ -2262,10 +2317,10 @@ mod tests {
     #[test]
     fn a_cursor_of_another_store_or_past_now_is_lost_as_reset() {
         let root = root("reset");
-        let dir = FileName::new("src").unwrap();
+        let dir = some(FileName::new("src"));
         let (mut watch, _heard) = watch(&root);
         let first = journal(&mut watch, &root, &dir, Cursor::None, Tag(1));
-        let (now, volume) = event(first.unwrap().cursor);
+        let (now, volume) = event(some(first).cursor);
         watch.stop(|_| {});
         let cursors = [
             Cursor::FsEvents { event: 1, volume: [0xab; 16] },
@@ -2274,35 +2329,34 @@ mod tests {
             Cursor::Sim { journal: 1, next: 0 },
         ];
         for (n, since) in cursors.into_iter().enumerate() {
-            let tag = Tag(10 + n as u64);
+            let tag = Tag(10 + crate::wide_len(n));
             let first = journal(&mut watch, &root, &dir, since, tag);
             watch.stop(|_| {});
-            let first = first.expect("the first batch, at once");
+            let Some(first) = first else { panic!("the first batch, at once") };
             assert_eq!((first.lost.as_slice(), first.whole), (&[][..], Some(Lost::Reset)), "{since:?}");
             assert!(first.files.is_empty() && !first.caught_up);
             let (event, of) = event(first.cursor);
             assert!(event >= now && event < u64::MAX - 1, "{since:?}: {event}");
             assert_eq!(of, volume);
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn exclusion_paths_skip_cookies_respect_limit_and_include_gitignore_dirs() {
         let root = root("exclusions");
-        std::fs::create_dir_all(root.join("node_modules")).unwrap();
-        std::fs::create_dir_all(root.join(".venv")).unwrap();
-        std::fs::create_dir_all(root.join("dist")).unwrap();
-        std::fs::create_dir_all(root.join("extra1")).unwrap();
-        std::fs::create_dir_all(root.join("extra2")).unwrap();
-        std::fs::create_dir_all(root.join("extra3")).unwrap();
+        ok(std::fs::create_dir_all(root.join("node_modules")));
+        ok(std::fs::create_dir_all(root.join(".venv")));
+        ok(std::fs::create_dir_all(root.join("dist")));
+        ok(std::fs::create_dir_all(root.join("extra1")));
+        ok(std::fs::create_dir_all(root.join("extra2")));
+        ok(std::fs::create_dir_all(root.join("extra3")));
         let cookies_in_blaze = root.join(COOKIE_AREA).join("owner");
-        std::fs::create_dir_all(&cookies_in_blaze).unwrap();
-        std::fs::write(
+        ok(std::fs::create_dir_all(&cookies_in_blaze));
+        ok(std::fs::write(
             root.join(".gitignore"),
             "# comment\n!keep/\n*.log\nnode_modules/\n.venv/\ndist/\nextra1/\nextra2/\nextra3/\n",
-        )
-        .unwrap();
+        ));
 
         let excl = collect_exclusion_paths(&root, &cookies_in_blaze);
         assert!(excl.len() <= MAX_FSEVENTS_EXCLUSIONS, "must respect macOS 8-path cap: {excl:?}");
@@ -2323,36 +2377,40 @@ mod tests {
         let excl_outside = collect_exclusion_paths(&root, &cookies_outside);
         assert!(excl_outside.contains(&root.join(".blaze")), "when cookies are outside .blaze, exclude .blaze whole");
 
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     blaze_sim::kind_test! {
         process fn fsevents_exclusion_paths_suppress_target_and_git_events_while_keeping_src_and_cookies() {
             let root = root("excl-live");
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            std::fs::create_dir_all(root.join("target/debug")).unwrap();
-            std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+            ok(std::fs::create_dir_all(root.join("src")));
+            ok(std::fs::create_dir_all(root.join("target/debug")));
+            ok(std::fs::create_dir_all(root.join(".git/objects")));
 
             let (mut watch, heard) = watch(&root);
-            watch.start(&root, DirName::Root, Tag(1)).unwrap();
-            watch.flush(Tag(2)).unwrap();
+            ok(watch.start(&root, DirName::Root, Tag(1)));
+            ok(watch.flush(Tag(2)));
             loop {
-                let c = heard.recv_timeout(Duration::from_secs(5)).expect("initial flush timed out");
+                let c = match heard.recv_timeout(Duration::from_secs(5)) {
+                    Ok(completion) => completion,
+                    Err(error) => panic!("initial flush timed out: {error:?}"),
+                };
                 if c.tag == Tag(2) && matches!(c.done, Done::Flushed) {
                     break;
                 }
             }
 
-            std::fs::write(root.join("target/debug/noise.o"), b"noise").unwrap();
-            std::fs::write(root.join(".git/objects/noise"), b"git-noise").unwrap();
-            std::fs::write(root.join("src/lib.rs"), b"pub fn kept() {}\n").unwrap();
+            ok(std::fs::write(root.join("target/debug/noise.o"), b"noise"));
+            ok(std::fs::write(root.join(".git/objects/noise"), b"git-noise"));
+            ok(std::fs::write(root.join("src/lib.rs"), b"pub fn kept() {}\n"));
 
-            watch.flush(Tag(3)).unwrap();
+            ok(watch.flush(Tag(3)));
             let mut seen = Vec::new();
             loop {
-                let c = heard
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("second flush timed out (cookie suppressed?)");
+                let c = match heard.recv_timeout(Duration::from_secs(5)) {
+                    Ok(completion) => completion,
+                    Err(error) => panic!("second flush timed out (cookie suppressed?): {error:?}"),
+                };
                 if let Done::Changed { files, .. } = c.done {
                     for f in files {
                         seen.push(f.as_str().to_owned());
@@ -2370,7 +2428,7 @@ mod tests {
                 !seen.iter().any(|p| p.starts_with("target/") || p.starts_with(".git/")),
                 "FSEventStreamSetExclusionPaths MUST suppress target/ and .git/ events: {seen:?}"
             );
-            std::fs::remove_dir_all(root).unwrap();
+            ok(std::fs::remove_dir_all(root));
         }
     }
 }

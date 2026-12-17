@@ -23,6 +23,7 @@
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::{BorrowRefused, FactUnread};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -144,17 +145,17 @@ fn main() {}
 fn correct_bodies_read_every_fact() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/fu/src/main.rs".to_owned(), SOURCE.to_owned())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = edition::PackageEdition::of_manifest("2024").must("Rust 2024");
     let user = UserCrate { name: "fu", dir: "/fu/", root: "/fu/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the checker frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
 
     let bodies = world.bodies(alloc);

@@ -1,7 +1,9 @@
 //! The parser's events to the terminal's operations (stream.zig `execute` 1057, `csiDispatch`
 //! 1089, `escDispatch` 2423; stream_terminal.zig for what each does and replies).
 
+use blaze_own::cap::Vec;
 use blaze_own::planted::Planted;
+use blaze_own::{DropWith, LinearGuard, replace_linear, swap_linear};
 
 use super::ops::{EraseDisplay, EraseLine};
 use super::{Effect, Mode, StatusDisplay, Terminal};
@@ -52,14 +54,14 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                     b'A' => Charset::British,
                     _ => Charset::DecSpecial,
                 };
-                let slot = match esc.intermediates {
-                    [b'('] => Slot::G0,
-                    [b')'] => Slot::G1,
-                    [b'*'] => Slot::G2,
-                    [b'+'] => Slot::G3,
+                let [g0, g1, g2, g3] = &mut self.scr().charset.sets;
+                match esc.intermediates {
+                    [b'('] => *g0 = set,
+                    [b')'] => *g1 = set,
+                    [b'*'] => *g2 = set,
+                    [b'+'] => *g3 = set,
                     _ => return self.unsupported(),
-                };
-                self.scr().charset.sets[slot as usize] = set;
+                }
             }
             b'7' if none => self.save_cursor(),
             b'8' if none => self.restore_cursor(),
@@ -111,28 +113,34 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
 
     fn osc_end(&mut self, end: Terminator) {
         if self.osc.overflow {
-            self.stats.strings_truncated += 1;
+            self.stats.strings_truncated = self.stats.strings_truncated.saturating_add(1);
             return;
         }
-        let buf = core::mem::replace(&mut self.osc.bytes, blaze_own::Vec::new_in(self.alloc));
+        let alloc = self.alloc;
+        let mut buf = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        swap_linear(&mut self.osc.bytes, &mut buf);
         self.osc(&buf, end);
-        self.osc.bytes = buf;
+        swap_linear(&mut self.osc.bytes, &mut buf);
         self.osc.bytes.clear();
     }
 
     fn dcs_hook(&mut self, dcs: &Dcs<'_>) {
-        if let Some(DcsCommand::Tmux(n)) = self.dcs.hook(dcs)
-            && !self.effects.tmux(n, &self.opts.caps)
-        {
-            self.stats.effects_dropped += 1;
+        if let Some(DcsCommand::Tmux(n)) = self.dcs.hook(dcs) {
+            if !self.effects.tmux(n, &self.opts.caps) {
+                self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
+            }
         }
     }
 
     fn dcs_put(&mut self, b: u8) {
-        if let Some(DcsCommand::Tmux(n)) = self.dcs.put(b)
-            && !self.effects.tmux(n, &self.opts.caps)
-        {
-            self.stats.effects_dropped += 1;
+        let before = self.dcs.stats();
+        if let Some(DcsCommand::Tmux(n)) = self.dcs.put(b) {
+            if !self.effects.tmux(n, &self.opts.caps) {
+                self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
+            }
+        }
+        if self.dcs.stats() != before {
+            self.stats.strings_truncated = self.stats.strings_truncated.saturating_add(1);
         }
     }
 
@@ -141,16 +149,25 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
             None => {}
             Some(DcsCommand::Tmux(n)) => {
                 if !self.effects.tmux(n, &self.opts.caps) {
-                    self.stats.effects_dropped += 1;
+                    self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
                 }
             }
             Some(DcsCommand::XtGetTcap(req)) => {
-                super::reply_into(
-                    &mut self.replies,
-                    self.opts.caps.replies,
-                    &mut self.stats,
-                    |o| reply::xtgettcap(o, &req),
-                );
+                // A single request can repeat a capability many thousands of times.
+                // Bound expansion to one entry past the cap and roll back the entire reply.
+                let start = self.replies.len();
+                for key in req.keys() {
+                    if let Some((name, cap)) = crate::terminfo::lookup_hex(key) {
+                        let out = reply::Out::terminal(&mut self.replies);
+                        if reply::xtgettcap_cap(out, name, cap).is_err()
+                            || self.replies.len() > self.opts.caps.replies
+                        {
+                            self.replies.truncate(start);
+                            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
+                            break;
+                        }
+                    }
+                }
             }
             Some(DcsCommand::Decrqss(req)) => self.decrqss(req),
         }
@@ -190,10 +207,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let shape = s.cursor.shape;
         let state = reply::DecrqssState {
             style: &style,
-            top: region.top as u32,
-            bottom: region.bottom as u32,
-            left: region.left as u32,
-            right: region.right as u32,
+            top: u32::from(super::clamp_u16(region.top)),
+            bottom: u32::from(super::clamp_u16(region.bottom)),
+            left: u32::from(super::clamp_u16(region.left)),
+            right: u32::from(super::clamp_u16(region.right)),
             left_right_margins: lr,
             cursor_shape: shape,
             cursor_blink: blink,
@@ -455,7 +472,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 }
                 [b'>'] => match params {
                     [f] if *f > 31 => self.unsupported(),
-                    [f] => self.scr().kitty.push(*f as u8),
+                    [f] => {
+                        let [flags, _] = f.to_le_bytes();
+                        self.scr().kitty.push(flags);
+                    }
                     _ => self.scr().kitty.push(0),
                 },
                 [b'<'] => {
@@ -473,7 +493,8 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                         3 => KittySet::Not,
                         _ => return self.unsupported(),
                     };
-                    self.scr().kitty.set(how, flags as u8);
+                    let [flags, _] = flags.to_le_bytes();
+                    self.scr().kitty.set(how, flags);
                 }
                 _ => self.unsupported(),
             },
@@ -521,11 +542,11 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     ([6], false) => {
                         let c = self.scr().cursor;
                         let r = reply::CursorReport {
-                            x: c.x as u32,
-                            y: c.y as u32,
+                            x: u32::from(super::clamp_u16(c.x)),
+                            y: u32::from(super::clamp_u16(c.y)),
                             origin: self.modes.get(Mode::Origin),
-                            left: self.region.left as u32,
-                            top: self.region.top as u32,
+                            left: u32::from(super::clamp_u16(self.region.left)),
+                            top: u32::from(super::clamp_u16(self.region.top)),
                         };
                         self.reply(|o| reply::cursor_position(o, r));
                     }
@@ -571,9 +592,11 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             [16] => self.size_report(reply::SizeReport::Csi16),
             [18] => self.size_report(reply::SizeReport::Csi18),
             [21] => {
-                let title = core::mem::replace(&mut self.title, blaze_own::Vec::new_in(self.alloc));
+                let alloc = self.alloc;
+                let mut title = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+                swap_linear(&mut self.title, &mut title);
                 self.reply(|o| reply::title_report(o, &title));
-                self.title = title;
+                swap_linear(&mut self.title, &mut title);
             }
             [22, 0 | 2] | [22, 0 | 2, _] => self.title_push(),
             [23, 0 | 2] | [23, 0 | 2, _] => self.title_pop(),
@@ -584,26 +607,31 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     /// CSI 22 t: the title onto the stack, the oldest dropped past the cap.
     fn title_push(&mut self) {
         if self.opts.caps.title_stack == 0 {
-            self.stats.titles_evicted += 1;
+            self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
             return;
         }
-        if self.title_stack.len() >= self.opts.caps.title_stack {
-            self.title_stack.remove_shift(0);
-            self.stats.titles_evicted += 1;
-        }
-        let mut t = blaze_own::Vec::new_in(self.alloc);
-        if t.try_reserve(self.title.len()).is_err() || self.title_stack.try_reserve(1).is_err() {
-            self.stats.titles_evicted += 1;
-            return;
-        }
-        t.extend_from_slice(&self.title);
-        self.title_stack.push(t);
+        let alloc = self.alloc;
+        let mut t = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        let full = self.title_stack.len() >= self.opts.caps.title_stack;
+        with alloc = alloc {
+            if t.try_extend_from_slice(&self.title).is_err()
+                || (!full && self.title_stack.try_reserve(1).is_err())
+            {
+                self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
+                return;
+            }
+            if full {
+                self.title_stack.remove_shift(0).drop_with(alloc);
+                self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
+            }
+            self.title_stack.push(LinearGuard::dismiss(t));
+        };
     }
 
     /// CSI 23 t: the title from the stack, if any.
     fn title_pop(&mut self) {
         if let Some(t) = self.title_stack.pop() {
-            self.title = t;
+            replace_linear(&mut self.title, t).drop_with(self.alloc);
             self.effect(Effect::TitleChanged);
         }
     }

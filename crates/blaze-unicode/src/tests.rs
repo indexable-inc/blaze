@@ -1,4 +1,4 @@
-use std::{
+use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
@@ -22,8 +22,11 @@ const VALUED: [(&str, &[(u32, u32, u8)], u8); 3] = [
     ("COMBINING_CLASS", tables::COMBINING_CLASS, 0),
 ];
 
-fn ch(cp: u32) -> Option<char> {
-    char::from_u32(cp)
+fn scalar(cp: u32) -> char {
+    let Some(c) = char::from_u32(cp) else {
+        panic!("invalid Unicode scalar U+{cp:04X}");
+    };
+    c
 }
 
 #[test]
@@ -32,7 +35,10 @@ fn every_table_is_sorted_disjoint_and_holds_no_surrogate() {
         assert!(!set.is_empty(), "{name} is empty");
         for (at, &(first, last)) in set.iter().enumerate() {
             assert!(first <= last && last <= 0x10ffff, "{name}[{at}] is no range");
-            assert!(ch(first).is_some() && ch(last).is_some(), "{name}[{at}] ends on a surrogate");
+            assert!(
+                char::from_u32(first).is_some() && char::from_u32(last).is_some(),
+                "{name}[{at}] ends on a surrogate"
+            );
             if at > 0 {
                 assert!(set[at - 1].1 < first, "{name}[{at}] is not past the one before");
             }
@@ -53,6 +59,11 @@ fn every_table_is_sorted_disjoint_and_holds_no_surrogate() {
         assert!(at == 0 || tables::NFD[at - 1].0 < key, "NFD[{at}] is not sorted");
         assert!(len > 0 && usize::from(start) + usize::from(len) <= tables::NFD_CHARS.len(), "NFD[{at}]");
     }
+    for rows in composition::PAIRS.windows(2) {
+        let (a, b, _) = rows[0];
+        let (x, y, _) = rows[1];
+        assert!((a, b) < (x, y), "composition keys must strictly increase: {rows:?}");
+    }
 }
 
 /// Every range's ends are in its set and the code points just outside are not.
@@ -68,10 +79,10 @@ fn range_ends_are_the_boundaries() {
     for (name, read, set) in reads {
         for &(first, last) in set {
             for inside in [first, last] {
-                assert!(read(ch(inside).expect("checked above")), "{name} U+{inside:04X}");
+                assert!(read(scalar(inside)), "{name} U+{inside:04X}");
             }
             for outside in [first.checked_sub(1), last.checked_add(1)].into_iter().flatten() {
-                if let Some(c) = ch(outside) {
+                if let Some(c) = char::from_u32(outside) {
                     assert!(!read(c), "{name} U+{outside:04X} is past a range's end");
                 }
             }
@@ -193,6 +204,23 @@ fn str_widths() {
     }
 }
 
+#[test]
+fn flags_and_keycaps_on_the_left_of_a_joiner() {
+    for (s, width) in [
+        ("🇺\u{200d}🔬", 3),
+        ("🇺🇸\u{200d}🔬", 2),
+        ("🇺🇸🇫\u{200d}🔬", 5),
+        ("🇺🇸🇫🇷\u{200d}🔬", 4),
+        ("👩\u{200d}🇺🇸\u{200d}🔬", 2),
+        ("🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}\u{200d}🔬", 2),
+        ("🏴\u{e0067}\u{e007f}\u{200d}🔬", 4),
+        ("1\u{fe0f}\u{20e3}\u{200d}🔬", 2),
+        ("❤\u{fe0f}\u{20e3}\u{200d}🔬", 4),
+    ] {
+        assert_eq!(str_width(s), width, "{s:?}");
+    }
+}
+
 fn clusters(s: &str) -> Vec<&str> {
     graphemes(s).collect()
 }
@@ -249,10 +277,10 @@ fn nfd_by_insertion(s: &str, out: &mut String) {
         if (S_BASE..S_BASE + S_COUNT).contains(&cp) {
             let index = cp - S_BASE;
             for part in [0x1100 + index / (21 * 28), 0x1161 + index % (21 * 28) / 28] {
-                out.push(char::from_u32(part).expect("a Hangul jamo"));
+                out.push(scalar(part));
             }
             if index % 28 != 0 {
-                out.push(char::from_u32(0x11a7 + index % 28).expect("a Hangul jamo"));
+                out.push(scalar(0x11a7 + index % 28));
             }
             run = out.len();
             continue;
@@ -262,10 +290,10 @@ fn nfd_by_insertion(s: &str, out: &mut String) {
             Some(&(key, start, len)) if key == cp => {
                 let start = usize::from(start);
                 for &part in &tables::NFD_CHARS[start..start + usize::from(len)] {
-                    put(out, &mut run, char::from_u32(part).expect("a decomposition is characters"));
+                    put(out, &mut run, scalar(part));
                 }
             }
-            _ => put(out, &mut run, c),
+            Some(_) | None => put(out, &mut run, c),
         }
     }
 }
@@ -280,8 +308,30 @@ fn nfd_chars_is_the_insertion_sort() {
         assert_eq!(nfd_of(&s), want, "{s:?}");
         let mut out = String::from("a\u{301}");
         nfd(&s, &mut out);
-        assert_eq!(out, std::format!("a\u{301}{want}"), "{s:?}");
+        assert_eq!(out, alloc::format!("a\u{301}{want}"), "{s:?}");
     });
+}
+
+#[test]
+fn composition_obeys_blocking_exclusions_and_hangul() {
+    let normalized = |s: &str| {
+        let mut parts: Vec<_> = nfd_chars(s).collect();
+        compose_nfd(&mut parts).iter().copied().collect::<String>()
+    };
+    for (source, expected) in [
+        ("", ""), ("A\u{30a}\u{301}", "Ǻ"), ("a\u{305}\u{301}", "a\u{305}\u{301}"),
+        ("é\u{1112}\u{1175}\u{11c2}A\u{30a}!", "é힣Å!"), ("가\u{11a7}", "가\u{11a7}"),
+        ("가\u{11c3}", "가\u{11c3}"), ("ᄀ\u{301}ᅡ", "ᄀ\u{301}ᅡ"),
+        ("ﬁ①", "ﬁ①"),
+        ("a\u{301}\u{327}", "á\u{327}"), ("\u{344}", "\u{308}\u{301}"),
+        ("\u{958}", "\u{915}\u{93c}"), ("가", "가"), ("각", "각"), ("각", "각"),
+    ] {
+        assert_eq!(normalized(source), expected);
+    }
+    for &(a, b, c) in composition::PAIRS {
+        let pair = alloc::format!("{}{}", scalar(a), scalar(b));
+        assert_eq!(normalized(&pair), scalar(c).to_string(), "{pair}");
+    }
 }
 
 #[test]
@@ -306,6 +356,15 @@ fn canonical_decomposition() {
     let mut out = String::from("a\u{301}");
     nfd("\u{316}", &mut out);
     assert_eq!(out, "a\u{301}\u{316}");
+}
+
+#[test]
+fn long_combining_run_keeps_equal_classes_stable_and_stops_at_a_starter() {
+    let marks = "\u{301}\u{316}\u{300}".repeat(1024);
+    let source = alloc::format!("q{marks}é\u{316}");
+    let low = "\u{316}".repeat(1024);
+    let high = "\u{301}\u{300}".repeat(1024);
+    assert_eq!(nfd_of(&source), alloc::format!("q{low}{high}e\u{316}\u{301}"));
 }
 
 /// Characters every rule above reads, for the property tests.

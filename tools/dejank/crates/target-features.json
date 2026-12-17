@@ -1,0 +1,108 @@
+{
+  "crate": "target-features",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4098,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P1",
+      "summary": "Keep cross-architecture features and static CRT linkage out of multiversion dispatch.",
+      "mechanism": "Resolve CPU levels and explicit feature names through the selected architecture table. Exclude crt-static from CPU metadata and reject it as a requested dispatch feature.",
+      "files": [
+        "crates/target-features/src/multiversion.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P1",
+      "summary": "Prevent invalid feature indices and per-clone changes to internal target settings.",
+      "mechanism": "Reject mask slack at BitIndex conversion. Inspect the implication-closed difference from the unit baseline against the selected architecture’s InternalOnly entries for CPU models and feature lists.",
+      "files": [
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4047,
+      "lane": "H185",
+      "severity": "P1",
+      "summary": "Reject invalid feature names and raw bit positions without exposing panicking constructors.",
+      "mechanism": "Restrict named to the crate's constant tables and route runtime lookups through checked from_bit. Keep raw u16 mask storage private. Check CPU and triple lookups, pair duplicate levels with their borrowed names, propagate allocation failures during plan creation and bound dispatch key counts without expect.",
+      "files": [
+        "crates/target-features/src/cpus.rs",
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4070,
+      "lane": "H213",
+      "severity": "P1",
+      "summary": "Keep foreign baseline and implied features out of dispatch plans and recognize extended RISC-V triples.",
+      "mechanism": "Check the closed baseline and every added feature against the selected table. Identify riscv32 and riscv64 independently of ISA suffix. Close only the new level before union with the closed baseline.",
+      "files": [
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Remove unchecked feature table access and the explicit panic on missing constant names.",
+      "mechanism": "Destructure index bytes, construct the lookup, restriction and implication tables together with checked slice walks, and validate names and complete walks at compile time. Check runtime names and implication rows and refuse missing clone restrictions.",
+      "files": [
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs"
+      ]
+    },
+    {
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Remove the allocator and infallible name copies from multiversion plan cloning.",
+      "mechanism": "Level<'a>::name borrows &'a str. Plan<'a>::new(triple: &'a str, arch: TargetArch, unit: &TargetFeatureSet, levels: &[&'a str]) -> Result<Self, Refusal<'a>> keeps levels inline. Removed new_in, the duplicate name list and Refusal::Allocation. Plan::clones returns &[Level<'a>]. The simulation inspects each plan before its generated names expire. Converted the private unit-valued gate symbols to a payload-free Unstable variant and removed the non_upper_case_globals allowance. Replaced unchecked test indexing with iterator and slice operations.",
+      "files": [
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs",
+        "crates/target-features/src/cpus.rs"
+      ]
+    },
+    {
+      "lane": "H496",
+      "severity": "P1",
+      "summary": "Remove 17 panicking Result extractions from tests.",
+      "mechanism": "Check success and refusal results directly or propagate unexpected errors. Removed 1 unwrap, 7 expect, 3 unwrap_err and 6 expect_err calls.",
+      "files": [
+        "crates/target-features/src/cpus.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Keep feature identities, per-architecture implication tables and multiversion masks under one owner. H375 The bounded clone table lives inline in Plan. H464 edition readiness is true by static inspection."
+  },
+  "conclusions": [
+    "H496 static review. No unwrap, expect, unwrap_err, expect_err or unwrap_unchecked calls remain in src, including tests. Edition readiness remains true. No compilation or tests ran.",
+    "H464 static review. Kept explicit Level and UnknownCpu derives for Stage-0 and used FixedVec's reported capacity for the #4296 clone insertion error. Reviewed Plan, Refusal and CPU lookup callers, including blaze-scope/tests/target_facts.rs, with no mismatch found. edition_2026_11_ready = true.",
+    "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions.",
+    "H185 source audit — Only constant table construction uses the private infallible name lookup in production. Static table bounds protect index conversions. The only external crate caller uses cpus::features. No builds or tests were run.",
+    "H213 source audit — Finite monotone implication unions terminate on cycles. Levels are additive, repeated names are idempotent and signed switches are rejected. Last supported level wins. Added regression tests without compiling or running them.",
+    "H237 source audit — Replaced three is_sorted_by calls in CPU table tests with strict adjacent comparisons for Stage-0. Source inspection confirmed strict ordering and valid set indices across 13 targets, 1096 CPU rows and 438 feature sets. Workspace signatures matched. Feature output follows bit order independently of hash iteration. Static review only. No compilation or tests ran.",
+    "H265 after #4098. Replaced one const div_ceil with blaze_ids::bits::words_for, replaced two lint expectations and imported core::mem::size_of for two uses. No mismatch found in BitArray, hashing, perfect hash tables, allocator-backed multiversion plans or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
+    "H298 static review. Feature iteration follows bit indices. CPU tables and multiversion preferences retain declaration order. Test hash sets are compared through ordered sets. No PHF API mismatch or listed Stage-0 trap found. No compilation or tests ran.",
+    "H321 after H298 (#4152). Audited all four production sources. MOST_LEVELS bounds both plan allocations. Keys follow bit and level order. The remaining wildcard matches architecture strings. No partial comparison unwraps or listed Stage-0 traps found. Static inspection only, without compilation or tests.",
+    "H375 static review. Inlined the eight-level plan table with FixedVec and streamed test names. Removed the table macro, unused hard_error metadata, one allow and one lossy mapping. Plan keeps its public API and uses more inline space. No compilation or tests.",
+    "H419 static review. No external multiversion or private sym users found. Ported callers in src/multiversion.rs and src/tests.rs. crates/blaze-scope/tests/target_facts.rs::aarch64_apple_darwin_features_match_table calls the unchanged target_features::cpus::features<'a>(triple: &'a str, cpu: &'a str) -> Result<&'static [&'static str], UnknownCpu<'a>>. No production stored allocator API, ignored Result, macro_rules! or allow remains. Test diagnostics and oracle collections still use the test heap. No builds or tests ran."
+  ]
+}

@@ -171,7 +171,9 @@ impl Changes {
 /// subtrees kept. Once the folder is lost whole (told so, or past [`CHANGES_MOST`] names, the
 /// cap's stated rule, as [`Lost::Dropped`]) nothing beneath it is kept: the caller sweeps it.
 fn take(changes: &mut Changes, batch: blaze_core::Journaled) {
-    let told = batch.files.len().saturating_add(batch.lost.len()) + usize::from(batch.itself) + usize::from(batch.whole.is_some());
+    let told = batch.files.len().saturating_add(batch.lost.len())
+        .saturating_add(usize::from(batch.itself))
+        .saturating_add(usize::from(batch.whole.is_some()));
     changes.events = changes.events.saturating_add(u64::try_from(told).unwrap_or(u64::MAX));
     changes.cursor = batch.cursor;
     changes.itself |= batch.itself;
@@ -514,9 +516,10 @@ impl<P: Rights> HeldChanges<'_, P> {
     /// The stream told `done`, which is no batch: a failure ends it (nothing left to
     /// unwatch); anything else is ended here.
     fn failed(&mut self, done: Done) -> JournalError {
-        match done {
-            Done::Failed(_) => self.open = false,
-            _ => self.end_now(),
+        if let Done::Failed(_) = done {
+            self.open = false;
+        } else {
+            self.end_now();
         }
         JournalError::Failed(unexpected(FsOp::Journal, &self.dir.base, done))
     }

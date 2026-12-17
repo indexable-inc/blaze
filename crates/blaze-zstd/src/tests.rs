@@ -1,6 +1,6 @@
-use core::alloc::Allocator;
+use core::ops::Deref;
 
-use blaze_own::{Vec as OwnVec, format_in, testing::heap};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec as OwnVec, cap, testing::heap, text::format};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::decode::decompress_in_inner;
@@ -22,13 +22,23 @@ const REPEAT_JSON_LINE: &[u8] =
     br#"{"id":1234,"name":"blaze-std","ok":true,"tags":["zstd","lz4","snappy"]}"#;
 const PROSE_LINE: &[u8] = b"The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs! Sphinx of black quartz, judge my vow. How vexingly quick daft zebras jump. 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz\n";
 
-fn repeat_bytes<A: Allocator>(chunk: &[u8], suffix: &[u8], times: usize, alloc: A) -> OwnVec<u8, A> {
-    let mut out = OwnVec::with_capacity_in((chunk.len() + suffix.len()) * times, alloc);
-    for _ in 0..times {
-        out.extend_from_slice(chunk);
-        out.extend_from_slice(suffix);
+fn repeat_bytes<'a>(
+    chunk: &[u8],
+    suffix: &[u8],
+    times: usize,
+    storage: Alloc<'a>,
+) -> impl Deref<Target = cap::Vec<u8>> + 'a {
+    with alloc = storage {
+        let mut out = LinearGuard::new(
+            cap::Vec::with_capacity((chunk.len() + suffix.len()) * times),
+            move |v| v.drop_with(storage),
+        );
+        for _ in 0..times {
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(suffix);
+        }
+        out
     }
-    out
 }
 
 #[test]
@@ -75,30 +85,48 @@ fn skippable_and_concatenated_frames() {
     let h = heap();
     let alloc = h.alloc();
 
-    let f1 = compress_in(b"first frame payload ", CompressOpts::DEFAULT, alloc).expect("c1");
+    let checked = CompressOpts { level: Level::Default, checksum: true };
+    let f1 = compress_in(b"first frame payload ", checked, alloc).expect("c1");
     let f2 = compress_in(b"second frame payload!", CompressOpts::FAST, alloc).expect("c2");
 
-    let mut stream = OwnVec::new_in(alloc);
-    // Leading skippable frame (0x184D2A50, 5 payload bytes)
-    stream.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
-    stream.extend_from_slice(&5u32.to_le_bytes());
-    stream.extend_from_slice(b"META1");
-    stream.extend_from_slice(f1.as_slice());
-    // Interleaved skippable frame (0x184D2A5F, 3 payload bytes)
-    stream.extend_from_slice(&0x184D_2A5Fu32.to_le_bytes());
-    stream.extend_from_slice(&3u32.to_le_bytes());
-    stream.extend_from_slice(b"XYZ");
-    stream.extend_from_slice(f2.as_slice());
+    let mut stream = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc {
+        // Leading skippable frame (0x184D2A50, 5 payload bytes)
+        stream.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        stream.extend_from_slice(&5u32.to_le_bytes());
+        stream.extend_from_slice(b"META1");
+        stream.extend_from_slice(f1.as_slice());
+        // Interleaved skippable frame (0x184D2A5F, 3 payload bytes)
+        stream.extend_from_slice(&0x184D_2A5Fu32.to_le_bytes());
+        stream.extend_from_slice(&3u32.to_le_bytes());
+        stream.extend_from_slice(b"XYZ");
+        stream.extend_from_slice(f2.as_slice());
+    }
 
     assert_eq!(frame_content_size(stream.as_slice()), Ok(Some(20)));
     let decoded = decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc).expect("concat");
     assert_eq!(decoded.as_slice(), b"first frame payload second frame payload!");
 
+    with alloc = alloc { stream.extend_from_slice(f1.as_slice()); }
+    let end = stream.len();
+    with alloc = alloc { stream.extend_from_slice(b"junk"); }
+    assert_eq!(decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc), Err(ZstdError::BadMagic));
+    stream.truncate(end);
+    *stream.last_mut().expect("final frame checksum") ^= 1;
+    assert!(matches!(
+        decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc),
+        Err(ZstdError::ChecksumMismatch { .. })
+    ));
+    stream.truncate(end - 1);
+    assert_eq!(decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc), Err(ZstdError::Truncated));
+
     // Skippable-only stream yields empty output and Ok(Some(0)) content size.
-    let mut skip_only = OwnVec::new_in(alloc);
-    skip_only.extend_from_slice(&0x184D_2A53u32.to_le_bytes());
-    skip_only.extend_from_slice(&2u32.to_le_bytes());
-    skip_only.extend_from_slice(b"hi");
+    let mut skip_only = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc {
+        skip_only.extend_from_slice(&0x184D_2A53u32.to_le_bytes());
+        skip_only.extend_from_slice(&2u32.to_le_bytes());
+        skip_only.extend_from_slice(b"hi");
+    }
     assert_eq!(frame_content_size(skip_only.as_slice()), Ok(Some(0)));
     let empty = decompress_in(skip_only.as_slice(), ZstdLimits::SHIPPED, alloc).expect("skip");
     assert!(empty.is_empty());
@@ -190,7 +218,7 @@ fn bomb_limits_and_header_refusals() {
 
     // Checksum mismatch refusal.
     let mut bad_cksum = blaze_hex::decode_in(SHORT_L3_CHECK_HEX, alloc).expect("hex");
-    if let Some(last) = bad_cksum.last_mut() {
+    if let Some(last) = bad_cksum.as_mut_slice().last_mut() {
         *last ^= 0x01;
     }
     assert!(matches!(
@@ -235,73 +263,264 @@ fn bomb_limits_and_header_refusals() {
     );
 }
 
-fn draw_payload<A: Allocator + Copy>(
+#[test]
+fn four_huffman_streams_require_six_literals() {
+    let mut table = crate::huffman::HuffTable::new_empty();
+    assert_eq!(table.decode_description(&[128, 0x10]), Ok(2));
+    // Two one-bit codes. Four individually valid streams can still be too short.
+    assert_eq!(
+        table.decode_4_streams_into_slice(&[1, 0, 1, 0, 1, 0, 2, 2, 2, 2], &mut [0u8; 4]),
+        Err(ZstdError::CorruptHuffman)
+    );
+    // At six literals the fourth stream holds just its end marker.
+    let mut dst = [1u8; 6];
+    assert_eq!(table.decode_4_streams_into_slice(&[1, 0, 1, 0, 1, 0, 4, 4, 4, 1], &mut dst), Ok(()));
+    assert_eq!(dst, [0; 6]);
+}
+
+#[test]
+fn truncated_or_oversized_sequence_tables_are_refused() {
+    let h = heap();
+    let alloc = h.alloc();
+    // A single raw literal followed by one sequence. Each table is RLE.
+    for [ll, of, ml] in [[36, 0, 0], [1, 32, 0], [1, 0, 53]] {
+        let frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, ll, of, ml, 1,
+        ];
+        assert_eq!(decompress_in(&frame, ZstdLimits::SHIPPED, alloc), Err(ZstdError::CorruptFse));
+    }
+    // The LL distribution ends before the first probability is complete.
+    let short = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x2d, 0, 0, 8, b'x', 1, 0x80, 0];
+    assert_eq!(decompress_in(&short, ZstdLimits::SHIPPED, alloc), Err(ZstdError::CorruptFse));
+}
+
+#[test]
+fn dictionary_frames_share_limits_and_verify_empty_checksum() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut decoder = ZstdDecoder::new_in(alloc);
+    let mut out = OwnVec::new_in(alloc);
+    out.extend_from_slice(b"prefix");
+    // No content size. With zero literals the first repeat code selects offset four.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x3d, 0, 0, 0, 1, 0x54, 0, 0, 0, 1];
+    let empty = blaze_hex::decode_in(EMPTY_L3_CHECK_HEX, alloc).expect("hex");
+    let mut stream = OwnVec::new_in(alloc);
+    stream.extend_from_slice(&frame);
+    stream.extend_from_slice(&frame);
+    stream.extend_from_slice(empty.as_slice());
+    let exact = ZstdLimits { most_output_bytes: 6, most_window_bytes: 1024, most_frames: 3 };
+    let tight = ZstdLimits { most_output_bytes: 5, ..exact };
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", tight, &mut out),
+        Err(ZstdError::OutputTooLarge { limit: 5 })
+    );
+    let small = ZstdLimits { most_window_bytes: 1023, ..exact };
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", small, &mut out),
+        Err(ZstdError::WindowTooLarge { window_bytes: 1024, limit: 1023 })
+    );
+    assert_eq!(out.as_slice(), b"prefix");
+    decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out).expect("exact");
+    assert_eq!(out.as_slice(), b"prefixabcabc");
+    *stream.as_mut_slice().last_mut().expect("checksum") ^= 1;
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out),
+        Err(ZstdError::ChecksumMismatch { expected: 0x50d8_e999, actual: 0x51d8_e999 })
+    );
+    stream.truncate(stream.len() - 1);
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out),
+        Err(ZstdError::Truncated)
+    );
+    assert_eq!(out.as_slice(), b"prefixabcabc");
+}
+
+#[test]
+fn huffman_requires_weight_one_symbols() {
+    let mut table = crate::huffman::HuffTable::new_empty();
+    assert_eq!(table.decode_description(&[128, 0x20]), Err(ZstdError::CorruptHuffman));
+}
+
+#[test]
+fn fse_compressed_mode_requires_multiple_symbols() {
+    let mut table = crate::fse::FseDecTable::new_empty();
+    // Accuracy log 5, symbol 0 occupies all 32 states.
+    assert_eq!(table.decode_header_and_build(&[0xf0, 0x03], 35, 9), Err(ZstdError::CorruptFse));
+}
+
+#[test]
+fn dictionary_offsets_expire_after_the_frame_window() {
+    let h = heap();
+    let alloc = h.alloc();
+    let dict = [b'd'; 2048];
+    // A 1024-byte RLE block fills the window. The last block uses RLE sequence
+    // codes for a three-byte match at offset (1 << 11) + 3 - 3 = 2048.
+    let exact = [
+        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x',
+        0x45, 0, 0, 0, 1, 0x54, 0, 11, 0, 3, 8,
+    ];
+    let out = decompress_with_dict_in(&exact, &dict, ZstdLimits::SHIPPED, alloc)
+        .expect("dictionary at window boundary");
+    assert_eq!(out.as_slice().get(1024..), Some(&b"ddd"[..]));
+
+    // One literal before the match puts its start beyond the window.
+    let beyond = [
+        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x',
+        0x4d, 0, 0, 8, b'y', 1, 0x54, 1, 11, 0, 3, 8,
+    ];
+    assert!(matches!(
+        decompress_with_dict_in(&beyond, &dict, ZstdLimits::SHIPPED, alloc),
+        Err(ZstdError::BadOffset { offset: 2048, .. })
+    ));
+}
+
+#[test]
+fn block_sizes_respect_the_frame_window() {
+    let h = heap();
+    let alloc = h.alloc();
+    // No content size, 1024-byte window, final block of size 1025.
+    for header in [0x09u8, 0x0b, 0x0d] {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, header, 0x20, 0];
+        assert_eq!(
+            decompress_in(&frame, ZstdLimits::SHIPPED, alloc),
+            Err(ZstdError::BlockTooLarge { size: 1025 })
+        );
+    }
+
+    // Four compressed bytes: RLE literals and zero sequences.
+    for (sizes, expected) in [(0x05u8, 1024usize), (0x15, 1025)] {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x25, 0, 0, sizes, 0x40, b'x', 0];
+        let result = decompress_in(&frame, ZstdLimits::SHIPPED, alloc);
+        if expected == 1024 {
+            assert_eq!(result.expect("exact window").as_slice(), &[b'x'; 1024]);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn frame_header_alone_does_not_reserve_output() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut decoder = ZstdDecoder::new_in(alloc);
+    let mut out = OwnVec::new_in(alloc);
+    let before = out.capacity();
+    // Single segment, 8 MiB content size, missing the first block header.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0, 0, 0x80, 0];
+    assert_eq!(
+        decoder.decompress_into(&frame, ZstdLimits::SHIPPED, &mut out),
+        Err(ZstdError::Truncated)
+    );
+    assert_eq!(out.capacity(), before);
+}
+
+#[test]
+fn declared_size_limits_writes_even_with_a_larger_window() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut decoder = ZstdDecoder::new_in(alloc);
+    let mut out = OwnVec::new_in(alloc);
+    out.extend_from_slice(b"prefix");
+    // Window 1024, content size 256, RLE block of 257 bytes.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x40, 0, 0, 0, 0x0b, 8, 0, b'x'];
+    assert!(decoder.decompress_into(&frame, ZstdLimits::SHIPPED, &mut out).is_err());
+    assert_eq!(out.as_slice(), b"prefix");
+}
+
+#[test]
+fn sequence_budget_includes_literals_and_minimum_match() {
+    let h = heap();
+    let alloc = h.alloc();
+    // One literal, one sequence with RLE codes LL=1, OF=0 (repeat 1), ML=0 (length 3).
+    let frame = [
+        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, 1, 0, 0, 1,
+    ];
+    let tight = ZstdLimits { most_output_bytes: 3, ..ZstdLimits::SHIPPED };
+    assert_eq!(decompress_in(&frame, tight, alloc), Err(ZstdError::OutputTooLarge { limit: 3 }));
+    let exact = ZstdLimits { most_output_bytes: 4, ..tight };
+    assert_eq!(decompress_in(&frame, exact, alloc).expect("exact budget").as_slice(), b"xxxx");
+
+    // The RLE codes consume no bits. Only the end marker may remain.
+    for last in [0, 3] {
+        let mut invalid = frame;
+        *invalid.last_mut().expect("sequence bitstream") = last;
+        assert_eq!(decompress_in(&invalid, exact, alloc), Err(ZstdError::CorruptSequences));
+    }
+}
+
+fn draw_payload<'a>(
     tape: &Tape,
     min_len: usize,
     max_len: usize,
-    alloc: A,
-) -> OwnVec<u8, A> {
+    storage: Alloc<'a>,
+) -> impl Deref<Target = cap::Vec<u8>> + 'a {
     let len = tape.int_in(min_len..=max_len, "len");
     let mode = tape.int_in(0u8..=4, "mode");
-    let mut data = OwnVec::with_capacity_in(len, alloc);
-    match mode {
-        0 => {
-            // Pure random bytes
-            for _ in 0..len {
-                data.push(tape.int_in(0u8..=255, "b"));
-            }
-        }
-        1 => {
-            // Constant run (triggers RLE block)
-            let fill = tape.int_in(0u8..=255, "fill");
-            for _ in 0..len {
-                data.push(fill);
-            }
-        }
-        2 => {
-            // Short periodic pattern (triggers overlapping RLE matches)
-            let period = tape.int_in(1usize..=12, "period");
-            let mut pat = [0u8; 12];
-            for slot in pat.iter_mut().take(period) {
-                *slot = tape.int_in(0u8..=255, "p");
-            }
-            for i in 0..len {
-                data.push(pat.get(i % period).copied().unwrap_or(0));
-            }
-        }
-        3 => {
-            // Structured repetitive chunks with small mutations (triggers repeat offsets + literals)
-            let chunk_len = tape.int_in(8usize..=32, "chunk");
-            let mut base = [0u8; 32];
-            for slot in base.iter_mut().take(chunk_len) {
-                *slot = tape.int_in(b'a'..=b'z', "c");
-            }
-            for i in 0..len {
-                let b = if i.is_multiple_of(29) {
-                    tape.int_in(b'0'..=b'9', "mut")
-                } else {
-                    base.get(i % chunk_len).copied().unwrap_or(b'x')
-                };
-                data.push(b);
-            }
-        }
-        _ => {
-            // Mixed incompressible + repetitive segments
-            let mut pos = 0usize;
-            while pos < len {
-                let seg = tape.int_in(1usize..=48, "seg").min(len - pos);
-                if tape.coin("rep_seg") {
-                    let b = tape.int_in(0u8..=255, "rb");
-                    for _ in 0..seg {
-                        data.push(b);
-                    }
-                } else {
-                    for k in 0..seg {
-                        let v = u8::try_from((pos + k * 37) % 251).unwrap_or(0);
-                        data.push(v);
-                    }
+    let mut data = LinearGuard::new(
+        with alloc = storage { cap::Vec::with_capacity(len) },
+        move |v| v.drop_with(storage),
+    );
+    with alloc = storage {
+        match mode {
+            0 => {
+                // Pure random bytes
+                for _ in 0..len {
+                    data.push(tape.int_in(0u8..=255, "b"));
                 }
-                pos += seg;
+            }
+            1 => {
+                // Constant run (triggers RLE block)
+                let fill = tape.int_in(0u8..=255, "fill");
+                for _ in 0..len {
+                    data.push(fill);
+                }
+            }
+            2 => {
+                // Short periodic pattern (triggers overlapping RLE matches)
+                let period = tape.int_in(1usize..=12, "period");
+                let mut pat = [0u8; 12];
+                for slot in pat.iter_mut().take(period) {
+                    *slot = tape.int_in(0u8..=255, "p");
+                }
+                for i in 0..len {
+                    data.push(pat.get(i % period).copied().unwrap_or(0));
+                }
+            }
+            3 => {
+                // Structured repetitive chunks with small mutations (triggers repeat offsets + literals)
+                let chunk_len = tape.int_in(8usize..=32, "chunk");
+                let mut base = [0u8; 32];
+                for slot in base.iter_mut().take(chunk_len) {
+                    *slot = tape.int_in(b'a'..=b'z', "c");
+                }
+                for i in 0..len {
+                    let b = if i % 29 == 0 {
+                        tape.int_in(b'0'..=b'9', "mut")
+                    } else {
+                        base.get(i % chunk_len).copied().unwrap_or(b'x')
+                    };
+                    data.push(b);
+                }
+            }
+            _ => {
+                // Mixed incompressible + repetitive segments
+                let mut pos = 0usize;
+                while pos < len {
+                    let seg = tape.int_in(1usize..=48, "seg").min(len - pos);
+                    if tape.coin("rep_seg") {
+                        let b = tape.int_in(0u8..=255, "rb");
+                        for _ in 0..seg {
+                            data.push(b);
+                        }
+                    } else {
+                        for k in 0..seg {
+                            let v = u8::try_from((pos + k * 37) % 251).unwrap_or(0);
+                            data.push(v);
+                        }
+                    }
+                    pos += seg;
+                }
             }
         }
     }
@@ -320,28 +539,29 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
         let opts = CompressOpts { level, checksum };
 
         let compressed = compress_in(data.as_slice(), opts, alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "compress_in failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("compress_in failed: {e}")))
         })?;
         let expected_fcs = u64::try_from(data.len()).unwrap_or(0);
-        match frame_content_size(compressed.as_slice()) {
-            Ok(Some(fcs)) if fcs == expected_fcs => {}
-            other => {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "frame_content_size mismatch: {other:?}").as_str().into(),
-                ));
-            }
+        let actual = frame_content_size(compressed.as_slice());
+        if actual != Ok(Some(expected_fcs)) {
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("frame_content_size mismatch: {actual:?}"),
+            )));
         }
         let decoded =
             decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "decompress_in failed: {e}").as_str().into())
+                Broke::oracle(format(alloc, format_args!("decompress_in failed: {e}")))
             })?;
         if decoded.as_slice() != data.as_slice() {
             return Err(Broke::Oracle("round-trip payload mismatch".into()));
         }
 
         // Hostile mutated bytes must never panic (only return Ok or typed Err).
-        let mut hostile = OwnVec::new_in(alloc);
-        hostile.extend_from_slice(compressed.as_slice());
+        let mut hostile = LinearGuard::new(
+            with alloc = alloc { cap::Vec::from_slice(compressed.as_slice()) },
+            move |v| v.drop_with(alloc),
+        );
         let muts = tape.int_in(1usize..=8usize, "mutations");
         for _ in 0..muts {
             if !hostile.is_empty() {
@@ -357,8 +577,18 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
             most_window_bytes: 8_192,
             most_frames: 8,
         };
-        drop(decompress_in(hostile.as_slice(), tiny_limits, alloc));
-        let _ = frame_content_size(hostile.as_slice());
+        let header = frame_content_size(hostile.as_slice());
+        if let Ok(output) = decompress_in(hostile.as_slice(), tiny_limits, alloc) {
+            let first = header.map_err(|e| {
+                Broke::oracle(format(alloc, format_args!("decoded frame has invalid header: {e}")))
+            })?;
+            // Later concatenated frames can add output beyond the first declared size.
+            if let Some(size) = first {
+                if !matches!(usize::try_from(size), Ok(n) if n <= output.len()) {
+                    return Err(Broke::Oracle("first frame exceeds decoded output".into()));
+                }
+            }
+        }
 
         Ok(())
     });
@@ -372,7 +602,7 @@ fn the_oracle_catches_skipped_checksum() {
         let data = draw_payload(tape, 1, 512, alloc);
         let opts = CompressOpts { level: Level::Default, checksum: true };
         let mut corrupted = compress_in(data.as_slice(), opts, alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "compress_in failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("compress_in failed: {e}")))
         })?;
 
         // Flip a bit in the trailing 4-byte XXH64 content checksum.
@@ -388,9 +618,10 @@ fn the_oracle_catches_skipped_checksum() {
             Ok(_) => Err(Broke::Oracle(
                 "corrupted content checksum was accepted without ChecksumMismatch".into(),
             )),
-            Err(other) => Err(Broke::Oracle(
-                format_in!(alloc, "expected ChecksumMismatch, got {other}").as_str().into(),
-            )),
+            Err(other) => Err(Broke::oracle(format(
+                alloc,
+                format_args!("expected ChecksumMismatch, got {other}"),
+            ))),
         }
     });
 }
@@ -418,13 +649,19 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
     .as_bytes();
 
     let dict = ZstdDict::try_new_in(dict_bytes, alloc).expect("dict builds");
+    let other = ZstdDict::try_new_in(sample, alloc).expect("alternate dictionary");
     let mut enc = ZstdEncoder::try_new_in(alloc).expect("encoder builds");
     let mut dec = ZstdDecoder::new_in(alloc);
 
     for level in [Level::Fast, Level::Default] {
         let opts = CompressOpts { level, checksum: true };
         let plain = enc.compress(sample, opts).expect("plain compress");
+        let plain_d = dec.decompress(plain.as_slice(), ZstdLimits::SHIPPED).expect("plain decode");
+        assert_eq!(plain_d.as_slice(), sample);
         let with_dict = enc.compress_with_dict(sample, &dict, opts).expect("dict compress");
+        enc.compress_with_dict(sample, &other, opts).expect("switch dictionary");
+        let again = enc.compress_with_dict(sample, &dict, opts).expect("restore dictionary");
+        assert_eq!(again.as_slice(), with_dict.as_slice());
         assert!(
             with_dict.len() < plain.len(),
             "{level:?}: dict compressed {} bytes should beat plain {} bytes",
@@ -440,14 +677,30 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
         let sample2 = b"use core::slice;\n#[inline]\n#[must_use]\npub fn len(s: &[u8]) -> usize { s.len() }\n";
         let with_dict2 = compress_with_dict_in(sample2, &dict, opts, alloc).expect("dict compress 2");
         let mut out2 = OwnVec::new_in(alloc);
+        out2.extend_from_slice(b"prefix");
+        let prefix = out2.len();
         dec.decompress_with_dict_into(with_dict2.as_slice(), dict.bytes(), ZstdLimits::SHIPPED, &mut out2)
             .expect("dict decompress 2");
-        assert_eq!(out2.as_slice(), sample2, "{level:?}: second frame round-trip mismatch");
+        assert_eq!(out2.as_slice().get(..prefix), Some(b"prefix".as_slice()));
+        assert_eq!(
+            out2.as_slice().get(prefix..),
+            Some(sample2.as_slice()),
+            "{level:?}: second frame round-trip mismatch",
+        );
 
         // Wrong dictionary must fail checksum (or offset) verification!
         let wrong_dict = b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
         let bad = decompress_with_dict_in(with_dict.as_slice(), wrong_dict, ZstdLimits::SHIPPED, alloc);
         assert!(bad.is_err(), "{level:?}: wrong dictionary must not match checksum");
+        let bad_append = dec.decompress_with_dict_into(
+            with_dict.as_slice(),
+            wrong_dict,
+            ZstdLimits::SHIPPED,
+            &mut out2,
+        );
+        assert!(bad_append.is_err());
+        assert_eq!(out2.as_slice().get(..prefix), Some(b"prefix".as_slice()));
+        assert_eq!(out2.as_slice().get(prefix..), Some(sample2.as_slice()));
     }
 
     // Empty input and multi-block (> 128 KiB) input with dictionary.

@@ -17,7 +17,8 @@ use core::hash::Hasher as _;
 use blaze_hash::{FixedHasher, FixedState, Map, MapOpts};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Domain, Hasher};
-use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Int};
 use blaze_surface::Namespace;
 
 use crate::guarded::GuardedVec;
@@ -36,10 +37,31 @@ static CELL: Domain = Domain::new(CELL_DOMAIN);
 #[repr(transparent)]
 pub struct CellKey(pub [u8; 16]);
 
+/// The common names-cell message fits one BLAKE3 block. Keep the tree hasher
+/// out of its stack frame, preserving the exact tag, prefix and payload bytes.
+#[inline]
+pub(crate) fn tagged_digest(domain: &Domain, tag: u8, prefix: &[u8], payload: &[u8]) -> ContentId {
+    #[inline(never)]
+    fn stream(domain: &Domain, tag: u8, prefix: &[u8], payload: &[u8]) -> ContentId {
+        Hasher::of(domain).update(&[tag]).update(prefix).update(payload).finish()
+    }
+
+    let mut block = [0u8; 64];
+    if prefix.len() >= block.len() || payload.len() > block.len() - 1 - prefix.len() {
+        return stream(domain, tag, prefix, payload);
+    }
+    let split = 1 + prefix.len();
+    let end = split + payload.len();
+    block[0] = tag;
+    block[1..split].copy_from_slice(prefix);
+    block[split..end].copy_from_slice(payload);
+    ContentId::of_domain(domain, &block[..end])
+}
+
 /// The key of the cell `(ns, name)`: the one function every names kind and the drive's `part`
 /// use.
 pub fn cell_key(ns: Namespace, name: &str) -> CellKey {
-    let id: ContentId = Hasher::of(&CELL).update(&[ns as u8]).part(name.as_bytes()).finish();
+    let id = tagged_digest(&CELL, ns.byte(), &name.len().widen_to::<u64>().to_le_bytes(), name.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&id.0[..16]);
     CellKey(out)
@@ -116,8 +138,8 @@ impl<'a> BindingKeys<'a> {
         let mut at = self.heads.get(&print).copied();
         let mut last: Option<u32> = None;
         while let Some(i) = at {
-            let row = self.rows[i as usize];
-            let (s, e) = (row.at as usize, row.at as usize + row.len as usize);
+            let row = &self.rows[idx(i)];
+            let (s, e) = (idx(row.at), idx(row.at) + idx(row.len));
             if row.module == module && row.ns == ns && &self.names[s..e] == name.as_bytes() {
                 return BindingKey { key: row.key, fresh: false };
             }
@@ -135,7 +157,7 @@ impl<'a> BindingKeys<'a> {
         self.names.extend_from_slice(name.as_bytes());
         self.rows.push(BindingRow { module, ns, at: start, len, key, next: None });
         match last {
-            Some(prev) => self.rows[prev as usize].next = Some(slot),
+            Some(prev) => self.rows[idx(prev)].next = Some(slot),
             None => {
                 self.heads.insert(print, slot);
             }
@@ -169,7 +191,7 @@ impl<'a> BindingKeys<'a> {
 fn fingerprint(module: ItemKey, ns: Namespace, name: &str) -> u64 {
     let mut h = FixedHasher::default();
     h.write(&module.0.0);
-    h.write_u8(ns as u8);
+    h.write_u8(ns.byte());
     h.write(name.as_bytes());
     h.finish()
 }
@@ -196,6 +218,20 @@ pub fn textual_cut_key(child: ItemKey, name: &str) -> CellKey {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tagged_messages_match_streaming_across_the_block_boundary() {
+        // Distinguish the two fields so exchanging them changes the digest.
+        let prefix_bytes = [0x37; 64];
+        let payload_bytes = [0xb5; 65];
+        for prefix_len in [0, 1, 8, 32, 63, 64] {
+            for len in [0, 1, 31, 32, 55, 56, 63, 64, 65] {
+                let (prefix, payload) = (&prefix_bytes[..prefix_len], &payload_bytes[..len]);
+                let expected = Hasher::of(&CELL).update(&[2]).update(prefix).update(payload).finish();
+                assert_eq!(tagged_digest(&CELL, 2, prefix, payload), expected);
+            }
+        }
+    }
+
     /// Expected line: `test cell_key::tests::a_cell_key_is_its_namespace_and_name ... ok`.
     /// The same (namespace, name) gives the same key; another namespace or name another key;
     /// the length prefix keeps names apart that one byte would join.
@@ -215,7 +251,7 @@ mod tests {
     #[test]
     fn the_once_derived_domain_gives_the_same_key() {
         for (ns, name) in [(Namespace::Types, "Vec"), (Namespace::Values, ""), (Namespace::Macros, "println"), (Namespace::Types, "a\u{e9}b")] {
-            let fresh: ContentId = Hasher::new(CELL_DOMAIN).update(&[ns as u8]).part(name.as_bytes()).finish();
+            let fresh: ContentId = Hasher::new(CELL_DOMAIN).update(&[ns.byte()]).part(name.as_bytes()).finish();
             assert_eq!(&cell_key(ns, name).0[..], &fresh.0[..16], "the once-derived domain differs for {name:?}");
         }
     }
@@ -318,36 +354,45 @@ pub enum Section {
     Expansions = 3,
 }
 
+impl Section {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Section::Names => 1,
+            Section::Items => 2,
+            Section::Expansions => 3,
+        }
+    }
+}
+
 impl NameCell {
     /// The cell's key: the first 16 bytes of BLAKE3 in [`KEY_DOMAIN`] over a tag, the key it is
     /// about, and for a binding its name's [`cell_key`].
     pub fn key(self) -> [u8; 16] {
-        let mut h = Hasher::of(&KEYS);
-        match self {
-            NameCell::Binding { module, name } => h.update(&[1]).id(&module.0).update(&name.0),
-            NameCell::Module { module } => h.update(&[2]).id(&module.0),
-            NameCell::Root { krate } => h.update(&[3]).update(&krate),
-            NameCell::Variants { owner } => h.update(&[4]).id(&owner.0),
-            NameCell::Item { key } => h.update(&[5]).id(&key.0),
-            NameCell::Members { owner } => h.update(&[6]).id(&owner.0),
-            NameCell::Expansion { call } => h.update(&[7]).id(&call.0),
-            NameCell::Whole { krate, section } => h.update(&[8, section as u8]).update(&krate),
-            NameCell::MemberOf { member } => h.update(&[9]).id(&member.0),
-            NameCell::VariantOf { variant } => h.update(&[10]).id(&variant.0),
-            NameCell::Beginning { first } => h.update(&[11]).update(&first),
-            NameCell::Lang { krate } => h.update(&[12]).update(&krate),
-            NameCell::Incoherent { krate } => h.update(&[13]).update(&krate),
-            NameCell::Textual { module } => h.update(&[14]).id(&module.0),
-            NameCell::InternalSymbols { krate } => h.update(&[15]).update(&krate),
-            NameCell::Links { krate } => h.update(&[16]).update(&krate),
-            NameCell::ImplRows { krate } => h.update(&[17]).update(&krate),
-            NameCell::Files { krate } => h.update(&[18]).update(&krate),
-            NameCell::Extensions { krate } => h.update(&[19]).update(&krate),
-            NameCell::CfgAtoms { krate } => h.update(&[20]).update(&krate),
-            NameCell::Exports { krate } => h.update(&[21]).update(&krate),
+        let digest = match self {
+            NameCell::Binding { module, name } => tagged_digest(&KEYS, 1, &module.0.0, &name.0),
+            NameCell::Module { module } => tagged_digest(&KEYS, 2, &[], &module.0.0),
+            NameCell::Root { krate } => tagged_digest(&KEYS, 3, &[], &krate),
+            NameCell::Variants { owner } => tagged_digest(&KEYS, 4, &[], &owner.0.0),
+            NameCell::Item { key } => tagged_digest(&KEYS, 5, &[], &key.0.0),
+            NameCell::Members { owner } => tagged_digest(&KEYS, 6, &[], &owner.0.0),
+            NameCell::Expansion { call } => tagged_digest(&KEYS, 7, &[], &call.0.0),
+            NameCell::Whole { krate, section } => tagged_digest(&KEYS, 8, &[section.byte()], &krate),
+            NameCell::MemberOf { member } => tagged_digest(&KEYS, 9, &[], &member.0.0),
+            NameCell::VariantOf { variant } => tagged_digest(&KEYS, 10, &[], &variant.0.0),
+            NameCell::Beginning { first } => tagged_digest(&KEYS, 11, &[], &first),
+            NameCell::Lang { krate } => tagged_digest(&KEYS, 12, &[], &krate),
+            NameCell::Incoherent { krate } => tagged_digest(&KEYS, 13, &[], &krate),
+            NameCell::Textual { module } => tagged_digest(&KEYS, 14, &[], &module.0.0),
+            NameCell::InternalSymbols { krate } => tagged_digest(&KEYS, 15, &[], &krate),
+            NameCell::Links { krate } => tagged_digest(&KEYS, 16, &[], &krate),
+            NameCell::ImplRows { krate } => tagged_digest(&KEYS, 17, &[], &krate),
+            NameCell::Files { krate } => tagged_digest(&KEYS, 18, &[], &krate),
+            NameCell::Extensions { krate } => tagged_digest(&KEYS, 19, &[], &krate),
+            NameCell::CfgAtoms { krate } => tagged_digest(&KEYS, 20, &[], &krate),
+            NameCell::Exports { krate } => tagged_digest(&KEYS, 21, &[], &krate),
         };
         let mut key = [0; 16];
-        key.copy_from_slice(&h.finish().0[..16]);
+        key.copy_from_slice(&digest.0[..16]);
         key
     }
 

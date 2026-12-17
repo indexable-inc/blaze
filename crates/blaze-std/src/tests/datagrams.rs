@@ -24,6 +24,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{Outcome, check, control, root, world};
 use crate::{
+    int::Int,
     Cx, Plant,
     io::Io,
     net::{Addr, Datagrams, HostPort, Net, NetKind},
@@ -91,20 +92,20 @@ struct Plan {
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
     let limit = tape.int_in(0..=400u64, "limit");
-    let len = usize::try_from(tape.int_in(1..=MAX_STEPS as u64, "steps")).unwrap_or(1);
+    let len = tape.int_in(1..=MAX_STEPS, "steps");
     let mut steps = [Step::Recv; MAX_STEPS];
     for slot in &mut steps[..len] {
         *slot = match tape.int_in(0..=5u64, "step") {
             0 | 1 => Step::Send {
                 lens: [
-                    tape.int_in(1..=48u64, "len a") as u8,
-                    tape.int_in(1..=48u64, "len b") as u8,
-                    tape.int_in(1..=48u64, "len c") as u8,
+                    tape.int_in(1..=48u8, "len a"),
+                    tape.int_in(1..=48u8, "len b"),
+                    tape.int_in(1..=48u8, "len c"),
                 ],
-                count: tape.int_in(1..=3u64, "datagrams") as u8,
+                count: tape.int_in(1..=3u8, "datagrams"),
                 to_other: tape.int_in(0..=4u64, "to other") == 0,
             },
-            2 | 3 => Step::PeerSends(tape.int_in(1..=48u64, "peer len") as u8),
+            2 | 3 => Step::PeerSends(tape.int_in(1..=48u8, "peer len")),
             4 => Step::Recv,
             _ => Step::BindElsewhere,
         };
@@ -151,16 +152,16 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
     let mut q_head = 0usize;
     let mut q_tail = 0usize;
     for (index, step) in plan.steps[..plan.len].iter().enumerate() {
-        let index = index as u8;
+        let index = u8::try_from(index).expect("at most MAX_STEPS");
         match *step {
             Step::Send { lens, count, to_other } => {
                 let to = socket(if to_other { OTHER } else { PEER });
                 let mut batch = Batch::new();
                 let mut bytes = 0u64;
-                for &len in &lens[..count as usize] {
+                for &len in &lens[..usize::from(count)] {
                     let mut datagram = [0u8; 48];
                     datagram[0] = index;
-                    batch.push(to, Ecn::Ect0, &datagram[..len as usize]);
+                    batch.push(to, Ecn::Ect0, &datagram[..usize::from(len)]);
                     bytes += u64::from(len);
                 }
                 let fits = used + bytes <= plan.limit;
@@ -186,7 +187,7 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
             }
             Step::PeerSends(len) => {
                 let mut batch = Batch::new();
-                batch.push(socket(MINE), Ecn::NotEct, &[index; 48][..len as usize]);
+                batch.push(socket(MINE), Ecn::NotEct, &[index; 48][..usize::from(len)]);
                 peer.send(cx, batch).map_err(|error| format!("harness: the peer's send: {error}"))?;
                 queued[q_tail] = u64::from(len);
                 q_tail += 1;
@@ -209,7 +210,7 @@ fn steps(plan: &Plan, cx: &Cx, net: &Net, mine: &Datagrams, peer: &Datagrams, ot
                         let matches_queued = came_len <= came.len()
                             && came_len <= q_len
                             && came[..came_len] == queued[q_head..q_head + came_len];
-                        if room == 0 || came_len == 0 || came_len as u64 > room.min(4) || !matches_queued {
+                        if room == 0 || came_len == 0 || came_len.widen_to::<u64>() > room.min(4) || !matches_queued {
                             return Err(format!(
                                 "a receive with {left} of the limit left (room for {room} slots) got {:?}; \
                                  queued {:?}",

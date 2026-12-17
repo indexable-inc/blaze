@@ -1,5 +1,5 @@
 //! `string-dispatch` (`blaze::string_dispatch`): detects `match <expr> { ... }` dispatch tables
-//! with `>= 5` string-literal arms (`string_arms * 4 >= total_arms * 3`), pointing to closed
+//! with `>= 5` string-literal arms (`string_arms >= total_arms - total_arms / 4`), pointing to closed
 //! enum vocabularies (`bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!`).
 //!
 //! Clean exemptions (zero false positives):
@@ -11,7 +11,8 @@
 
 use crate::engine::K;
 use crate::rules::fmt_idiom::string_or_bytes_content;
-use crate::rules::{Kind, Module, Sink, View};
+use crate::rules::scope_track::matching_angle_close;
+use crate::rules::{find_fn_parts, Kind, Module, Sink, View};
 use crate::sequences::{W_FN, W_IMPL, W_MATCH};
 use crate::{Rule, Template, TestBits};
 
@@ -20,7 +21,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::StringDispatch,
     name: "string-dispatch",
     lint: "string_dispatch",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "string-dispatch",
@@ -39,19 +40,13 @@ const MIN_STRING_ARMS: u32 = 5;
 pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) -> Option<usize> {
     match word_id {
         W_IMPL => {
-            if let Some((open, exempt)) = scan_impl_header(view, i + 1)
-                && exempt
-                && let Some(close) = view.closing(open)
-            {
-                return Some(close + 1);
+            if let Some((open, true)) = scan_impl_header(view, i + 1) {
+                return Some(view.closing(open)? + 1);
             }
         }
         W_FN => {
-            if let Some(fn_name) = view.ident(i + 1)
-                && is_exempt_parser_fn_name(fn_name)
-                && let Some(open) = find_body_open(view, i + 2)
-                && let Some(close) = view.closing(open)
-            {
+            if view.ident(i + 1).is_some_and(is_exempt_parser_fn_name) {
+                let (_, _, _, close) = find_fn_parts(view, i)?;
                 return Some(close + 1);
             }
         }
@@ -77,7 +72,7 @@ fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> 
     let mut k = start;
     // Skip optional `impl<...>` generics.
     if view.punct(k, b'<') {
-        k = skip_angle_group(view, k)?;
+        k = matching_angle_close(view, k)? + 1;
     }
     let mut last_trait_ident: Option<&str> = None;
     let mut saw_for = false;
@@ -87,13 +82,13 @@ fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> 
             let exempt = saw_for && matches!(last_trait_ident, Some("FromStr" | "Parse"));
             return Some((k, exempt));
         }
-        if view.punct(k, b';') {
+        if view.punct(k, b';') || view.is_ident(k, "impl") {
             return None;
         }
         if view.punct(k, b'(') || view.punct(k, b'[') {
             k = view.closing(k)?;
         } else if view.punct(k, b'<') {
-            k = skip_angle_group(view, k)?;
+            k = matching_angle_close(view, k)? + 1;
             continue;
         } else if !saw_for {
             if view.is_ident(k, "for") {
@@ -107,72 +102,38 @@ fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> 
     None
 }
 
-/// Skips a balanced `<...>` generic argument/parameter list starting at `open`, returning the
-/// index immediately after the matching `>`.
-fn skip_angle_group(view: &View<'_, '_>, open: usize) -> Option<usize> {
-    let n = view.len();
-    let mut depth = 0usize;
-    let mut k = open;
-    // Bounded: each turn moves `k` forward.
-    while k < n {
-        if view.punct(k, b'<') {
-            depth += 1;
-        } else if view.punct(k, b'>') {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 {
-                return Some(k + 1);
-            }
-        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
-            k = view.closing(k)?;
-        }
-        k += 1;
+/// Return the arm brace and final scrutinee token for prefix, postfix and pipe match.
+pub(super) fn match_head(view: &View<'_, '_>, at: usize) -> Option<(usize, usize)> {
+    if let Some(last) = view.match_receiver_end(at) {
+        return matches!(
+            view.kind(last),
+            Some(K::Ident | K::Raw | K::Lit | K::Int | K::Float | K::P(b')' | b']' | b'}' | b'?'))
+        ).then_some((at + 1, last));
     }
-    None
-}
-
-/// Finds the opening `{` of a `fn` body, returning `None` if `;` ends a signature.
-fn find_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
-    let n = view.len();
-    let mut k = start;
-    // Bounded: each turn moves `k` forward.
-    while k < n {
-        if view.punct(k, b'{') {
-            return Some(k);
-        }
-        if view.punct(k, b';') {
-            return None;
-        }
-        if view.punct(k, b'(') || view.punct(k, b'[') {
-            k = view.closing(k)?;
-        }
-        k += 1;
+    if view.tok(at)?.after_dot() {
+        return None;
     }
-    None
-}
-
-/// Inspects `match <expr> { ... }` with `match` at `at`.
-fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
-    let n = view.len();
     let mut open = at + 1;
-    // Bounded: each turn moves `open` forward (brackets jump to their close).
-    while open < n {
-        if view.punct(open, b'{') {
-            break;
-        }
-        if view.punct(open, b'(') || view.punct(open, b'[') {
-            match view.closing(open) {
-                Some(close) => open = close,
-                None => return,
-            }
-        }
-        if view.punct(open, b';') || view.punct(open, b'}') {
-            return;
+    while open < view.len() {
+        if view.is_ident(open, "match") {
+            // A nested suffix owns its arms. A second prefix starts an independent
+            // search, so malformed runs of keywords never rescan the same tail.
+            view.match_receiver_end(open)?;
+            open = view.closing(open + 1)?;
+        } else if view.punct(open, b'{') {
+            return (open > at + 1).then_some((open, open - 1));
+        } else if view.punct(open, b'(') || view.punct(open, b'[') {
+            open = view.closing(open)?;
+        } else if matches!(view.kind(open), Some(K::P(b';' | b'}' | b']' | b')') | K::Hole)) {
+            return None;
         }
         open += 1;
     }
-    if open >= n || open == at + 1 {
-        return;
-    }
+    None
+}
+
+fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
+    let Some((open, _)) = match_head(view, at) else { return };
     let Some(close) = view.closing(open) else { return };
 
     let mut total_arms = 0u32;
@@ -226,16 +187,17 @@ fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
         arm_start = body;
     }
 
+    // Require at least three quarters without multiplying untrusted counts.
     if string_arms >= MIN_STRING_ARMS
         && word_string_arms >= MIN_STRING_ARMS
-        && string_arms * 4 >= total_arms * 3
+        && string_arms >= total_arms - total_arms / 4
     {
         sink.report(view.span(at, at), STRING_DISPATCH);
     }
 }
 
 /// Finds the first top-level `=>` in `from..to`, skipping balanced brackets.
-fn find_top_level_arrow(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
+pub(super) fn find_top_level_arrow(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn moves `k` forward (brackets jump to their close).
     while k < to {
@@ -277,17 +239,15 @@ fn classify_arm_pattern(view: &View<'_, '_>, from: usize, arrow: usize) -> ArmPa
             k += 1;
             continue;
         }
-        if view.kind(k) == Some(K::Lit)
-            && let Some(content) = string_or_bytes_content(view.str_at(k))
-        {
-            saw_str = true;
-            if content.bytes().any(|b| b.is_ascii_alphanumeric()) {
-                saw_word_char = true;
-            }
-            k += 1;
-            continue;
+        if view.kind(k) != Some(K::Lit) {
+            return ArmPat::Other;
         }
-        return ArmPat::Other;
+        let Some(content) = string_or_bytes_content(view.str_at(k)) else { return ArmPat::Other };
+        saw_str = true;
+        if content.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            saw_word_char = true;
+        }
+        k += 1;
     }
     if !saw_str {
         ArmPat::Other
@@ -304,6 +264,25 @@ mod tests {
     use crate::{RootMarks, Rule, Scope, TestBits};
 
     const R: Rule = Rule::StringDispatch;
+
+    #[test]
+    fn postfix_dispatch_requires_an_immediate_arm_block() {
+        let scope = FILE.in_blaze_edition();
+        let src = r#"fn f(s: &str) { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#;
+        assert_eq!(found(R, src, scope), [("string-dispatch", "match")]);
+        let piped = r#"fn f(s: &str) { s |> match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#;
+        assert_eq!(found(R, piped, scope), [("string-dispatch", "match")]);
+        let nested = r#"fn f(s: &str) { match s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } { _ => 1 } }"#;
+        assert_eq!(found(R, nested, scope), [("string-dispatch", "match")]);
+        for src in [
+            r#"fn parse(s: &str) -> u8 using { alloc: Alloc<'_> } { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#,
+            r#"fn parse(s: &str) { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#,
+            r#"fn f() { s.r#match() { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5 } }"#,
+            r#"fn f() { s.match() { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5 } }"#,
+        ] {
+            assert!(found(R, src, scope).is_empty());
+        }
+    }
 
     #[test]
     fn flags_five_or_more_string_arm_dispatch_tables() {

@@ -11,7 +11,7 @@
 
 use blaze_ids::{ContentId, Hasher, git_oid::Oid};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap, with_brand};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, Int as _, String, Vec, cap};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 /// The record key's domain of a registry crate's files. A change to the record's form
@@ -106,6 +106,7 @@ impl Show for Skip<'_> {
 /// A lock whose text cannot be made into a URL or a key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlanRefused<'l> {
+    PackageIndex { line: u32, name: &'l str, cause: core::num::TryFromIntError },
     Name { line: u32, name: &'l str },
     Version { line: u32, name: &'l str },
     Checksum { line: u32, name: &'l str },
@@ -116,10 +117,11 @@ pub enum PlanRefused<'l> {
 impl Show for PlanRefused<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let (line, name, what) = match *self {
+            PlanRefused::PackageIndex { line, name, .. } => (line, name, "a package index beyond 32 bits"),
             PlanRefused::Name { line, name } => (line, name, "a crate name that is not [A-Za-z0-9_-]{1,64}"),
             PlanRefused::Version { line, name } => (line, name, "a version that is not [0-9A-Za-z.+-]{1,64}"),
             PlanRefused::Checksum { line, name } => (line, name, "a checksum that is not 64 lowercase hex digits"),
-            PlanRefused::Repo { line, name } => (line, name, "a git repository URL with a character, `..`, `@` or `?` refused"),
+            PlanRefused::Repo { line, name } => (line, name, "a git repository URL with an invalid host, port, path or character"),
             PlanRefused::Commit { line, name } => (line, name, "a git commit that is not 40 lowercase hex digits"),
         };
         out.str("Cargo.lock line ").int(line).str(", package ").str(name).str(": ").str(what);
@@ -154,9 +156,8 @@ impl<'id, 'mem> DropWith<&BrandedAlloc<'id, Alloc<'mem>>> for PlannedWithRegistr
 
 /// The plan of `lock`, allowing packages from `crates.io` and git `https://` sources.
 pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>, PlanRefused<'l>> {
-    with_brand(|brand| {
-        let reg_alloc = BrandedAlloc::new(alloc, brand);
-        let PlannedWithRegistries { plan, unit_registries, .. } = plan_with_registries(lock, &[], alloc, &reg_alloc)?;
+    BrandedAlloc::scope(alloc, |reg_alloc| {
+        let PlannedWithRegistries { plan, unit_registries, .. } = plan_with_registries(lock, &[], alloc, reg_alloc)?;
         unit_registries.drop_with(alloc);
         Ok(plan)
     })
@@ -176,73 +177,82 @@ pub fn plan_with_registries<'l, 'a, 'id>(
         url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/')
     }
     let mut units = Vec::new_in(alloc);
-    let registry_alloc = *reg_alloc.alloc();
-    let mut unit_registries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(registry_alloc));
     let mut skipped = Vec::new_in(alloc);
     let mut paths = 0u32;
-    // Git units by commit, to count each commit's packages once: few, so searched in turn.
-    for (at, package) in lock.packages.iter().enumerate() {
-        let name = package.name.as_str();
-        let line = package.line;
-        match &package.source {
-            LockSource::Path => paths += 1,
-            LockSource::Registry { url, sparse } => {
-                let registry_url = if package.source.is_crates_io() {
-                    None
-                } else if *sparse && allowed_sparse_registries.iter().any(|allowed| normalize(allowed) == normalize(url.as_str())) {
-                    Some(url.as_str())
-                } else {
-                    skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
-                    continue;
-                };
-                let hex = match &package.checksum {
-                    Checksum::Sha256(hex) => hex.as_str(),
-                    Checksum::Absent => {
-                        skipped.push(Skip::NoChecksum { name });
+    // Index inputs once. Unit order and the repository chosen for a shared commit
+    // still follow the first occurrence in the lock, independent of index order.
+    let mut git_units = BTreeMap::new_in(alloc);
+    let mut registries = BTreeSet::new_in(alloc);
+    for allowed in allowed_sparse_registries {
+        registries.insert(normalize(allowed));
+    }
+    // Version strings belong to the plan even when the registry storage is separate.
+    let plan_alloc = alloc;
+    with alloc = *reg_alloc.alloc() {
+        let mut unit_registries = cap::Vec::new();
+        for (at, package) in lock.packages.iter().enumerate() {
+            let name = package.name.as_str();
+            let line = package.line;
+            match &package.source {
+                LockSource::Path => paths = paths.saturating_add(1),
+                LockSource::Registry { url, sparse } => {
+                    let registry_url = if package.source.is_crates_io() {
+                        None
+                    } else if *sparse && registries.contains(normalize(url.as_str())) {
+                        Some(url.as_str())
+                    } else {
+                        skipped.push(Skip::OtherRegistry { name, index: url.as_str() });
+                        continue;
+                    };
+                    let hex = match &package.checksum {
+                        Checksum::Sha256(hex) => hex.as_str(),
+                        Checksum::Absent => {
+                            skipped.push(Skip::NoChecksum { name });
+                            continue;
+                        }
+                    };
+                    if !crate_name(name) {
+                        return Err(PlanRefused::Name { line, name });
+                    }
+                    let mut version = String::new_in(plan_alloc);
+                    version.put_display(&package.version);
+                    if !version_text(&version) {
+                        return Err(PlanRefused::Version { line, name });
+                    }
+                    let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
+                    let index = u32::try_from(at).map_err(|cause| PlanRefused::PackageIndex { line, name, cause })?;
+                    units.push(Unit::Crate { package: LockId(index), name, version, sha256 });
+                    unit_registries.push(registry_url);
+                }
+                LockSource::Git { url, commit, .. } => {
+                    let repo = url.as_str();
+                    if !repo.starts_with("https://") {
+                        skipped.push(Skip::GitNotHttps { name, repo });
                         continue;
                     }
-                };
-                if !crate_name(name) {
-                    return Err(PlanRefused::Name { line, name });
-                }
-                let mut version = String::new_in(alloc);
-                version.put_display(&package.version);
-                if !version_text(&version) {
-                    return Err(PlanRefused::Version { line, name });
-                }
-                let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
-                units.push(Unit::Crate { package: LockId(at as u32), name, version, sha256 });
-                with alloc = registry_alloc { unit_registries.push(registry_url); }
-            }
-            LockSource::Git { url, commit, .. } => {
-                let repo = url.as_str();
-                if !repo.starts_with("https://") {
-                    skipped.push(Skip::GitNotHttps { name, repo });
-                    continue;
-                }
-                if !repo_url(repo) {
-                    return Err(PlanRefused::Repo { line, name });
-                }
-                let commit = commit_id(commit.as_str()).ok_or(PlanRefused::Commit { line, name })?;
-                let held = units.iter_mut().find_map(|unit| match unit {
-                    Unit::Git { commit: c, packages, .. } if *c == commit => Some(packages),
-                    _ => None,
-                });
-                match held {
-                    Some(packages) => *packages += 1,
-                    None => {
+                    if !repo_url(repo) {
+                        return Err(PlanRefused::Repo { line, name });
+                    }
+                    let commit = commit_id(commit.as_str()).ok_or(PlanRefused::Commit { line, name })?;
+                    let index = *git_units.get_or_insert_with(&commit, |key| (*key, units.len()));
+                    if index == units.len() {
                         units.push(Unit::Git { repo, commit, packages: 1 });
-                        with alloc = registry_alloc { unit_registries.push(None); }
+                        unit_registries.push(None);
+                    } else {
+                        let Some(Unit::Git { packages, .. }) = units.get_mut(index) else {
+                            return Err(PlanRefused::Commit { line, name });
+                        };
+                        *packages = packages.saturating_add(1);
                     }
                 }
             }
         }
+        Ok(PlannedWithRegistries {
+            plan: Plan { units, skipped, packages: lock.packages.len().saturate::<u32>(), paths },
+            unit_registries,
+            _registry_brand: reg_alloc.brand(),
+        })
     }
-    Ok(PlannedWithRegistries {
-        plan: Plan { units, skipped, packages: lock.packages.len().saturate::<u32>(), paths },
-        unit_registries: LinearGuard::dismiss(unit_registries),
-        _registry_brand: reg_alloc.brand(),
-    })
 }
 
 fn crate_name(name: &str) -> bool {
@@ -258,11 +268,25 @@ fn version_text(version: &str) -> bool {
 /// credentials (`@`), no query and no fragment: one that names a repository and nothing else.
 pub fn repo_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
-    (1..=512).contains(&rest.len())
-        && !rest.starts_with('/')
-        && !rest.contains("..")
-        && !rest.contains("//")
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b':' | b'-'))
+    if !(1..=512).contains(&rest.len())
+        || rest.contains("..")
+        || rest.contains("//")
+        || !rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'/' | b':' | b'-'))
+    {
+        return false;
+    }
+    // A colon is legal in a path, but in the authority it must introduce a port.
+    let authority = rest.split_once('/').map_or(rest, |(host, _)| host);
+    let host = match authority.split_once(':') {
+        None => authority,
+        Some((host, port)) => {
+            if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX)) {
+                return false;
+            }
+            host
+        }
+    };
+    !host.is_empty() && !host.starts_with('.')
 }
 
 fn commit_id(hex: &str) -> Option<Oid> {
@@ -274,17 +298,8 @@ fn commit_id(hex: &str) -> Option<Oid> {
 
 /// 64 lowercase hex digits as 32 bytes.
 pub fn hex32(hex: &[u8]) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
+    match blaze_hex::decode_lower_array::<32>(hex) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
     }
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; 32];
-    for (at, pair) in hex.chunks_exact(2).enumerate() {
-        out[at] = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(out)
 }

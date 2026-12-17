@@ -638,6 +638,7 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
             .ok_or(XmlError::InvalidName { offset: cur })?;
         cur += name_len;
 
+        let mut names = crate::set::BTreeSet::new_in(self.alloc);
         let mut attrs = Vec::<XmlAttr<'a, A>, A>::new_in(self.alloc);
         let empty: bool;
 
@@ -683,7 +684,7 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
                     let attr_name = attr_rest
                         .get(..attr_name_len)
                         .ok_or(XmlError::InvalidName { offset: attr_start })?;
-                    if attrs.as_slice().iter().any(|existing| existing.name == attr_name) {
+                    if !names.try_insert(attr_name).map_err(|r| XmlError::Alloc(r.why))? {
                         return Err(XmlError::DuplicateAttr { offset: attr_start });
                     }
                     cur += attr_name_len;
@@ -882,10 +883,10 @@ fn validate_element_head(name: &str, attrs: &[(&str, &str)], offset: usize) -> R
         if !is_valid_xml_name(key) {
             return Err(XmlError::InvalidName { offset });
         }
-        if let Some(prev) = attrs.get(..idx)
-            && prev.iter().any(|&(seen, _)| seen == key)
-        {
-            return Err(XmlError::DuplicateAttr { offset });
+        if let Some(prev) = attrs.get(..idx) {
+            if prev.iter().any(|&(seen, _)| seen == key) {
+                return Err(XmlError::DuplicateAttr { offset });
+            }
         }
         if !all_valid_xml_chars(val) {
             return Err(XmlError::InvalidAttr { offset });
@@ -914,68 +915,40 @@ fn unescape_xml_in<A: Allocator + Copy>(
     let mut i = 0usize;
     let mut chunk_start = 0usize;
 
-    while let Some(&b) = bytes.get(i) {
-        if b == b'&' {
-            if let Some(chunk) = raw.get(chunk_start..i)
-                && !chunk.is_empty()
-            {
-                if !all_valid_xml_chars(chunk) {
-                    return Err(XmlError::UnexpectedSyntax { offset: base_offset + chunk_start });
-                }
-                out.try_push_str(chunk).map_err(XmlError::Alloc)?;
+    loop {
+        // Only ASCII delimiters end a chunk, so both endpoints are UTF-8 boundaries.
+        while let Some(&b) = bytes.get(i) {
+            if b == b'&' || b == b'\r' || (normalize_attr_ws && (b == b'\n' || b == b'\t')) {
+                break;
             }
-            let tail = raw
-                .get(i..)
-                .ok_or(XmlError::InvalidEntity { offset: base_offset + i })?;
-            let (ch, consumed) = decode_xml_entity(tail, base_offset + i)?;
+            i += 1;
+        }
+        if chunk_start < i {
+            let offset = base_offset + chunk_start;
+            let chunk = raw.get(chunk_start..i).ok_or(XmlError::UnexpectedSyntax { offset })?;
+            if !all_valid_xml_chars(chunk) {
+                return Err(XmlError::UnexpectedSyntax { offset });
+            }
+            out.try_push_str(chunk).map_err(XmlError::Alloc)?;
+        }
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b == b'&' {
+            let offset = base_offset + i;
+            let tail = raw.get(i..).ok_or(XmlError::InvalidEntity { offset })?;
+            let (ch, consumed) = decode_xml_entity(tail, offset)?;
             out.try_push(ch).map_err(XmlError::Alloc)?;
             i += consumed;
-            chunk_start = i;
-            continue;
-        }
-        if b == b'\r' {
-            if let Some(chunk) = raw.get(chunk_start..i)
-                && !chunk.is_empty()
-            {
-                if !all_valid_xml_chars(chunk) {
-                    return Err(XmlError::UnexpectedSyntax { offset: base_offset + chunk_start });
-                }
-                out.try_push_str(chunk).map_err(XmlError::Alloc)?;
-            }
+        } else {
             let replacement = if normalize_attr_ws { ' ' } else { '\n' };
             out.try_push(replacement).map_err(XmlError::Alloc)?;
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-            } else {
+            i += 1;
+            if b == b'\r' && bytes.get(i) == Some(&b'\n') {
                 i += 1;
             }
-            chunk_start = i;
-            continue;
         }
-        if normalize_attr_ws && (b == b'\n' || b == b'\t') {
-            if let Some(chunk) = raw.get(chunk_start..i)
-                && !chunk.is_empty()
-            {
-                if !all_valid_xml_chars(chunk) {
-                    return Err(XmlError::UnexpectedSyntax { offset: base_offset + chunk_start });
-                }
-                out.try_push_str(chunk).map_err(XmlError::Alloc)?;
-            }
-            out.try_push(' ').map_err(XmlError::Alloc)?;
-            i += 1;
-            chunk_start = i;
-            continue;
-        }
-        i += 1;
-    }
-
-    if let Some(tail) = raw.get(chunk_start..)
-        && !tail.is_empty()
-    {
-        if !all_valid_xml_chars(tail) {
-            return Err(XmlError::UnexpectedSyntax { offset: base_offset + chunk_start });
-        }
-        out.try_push_str(tail).map_err(XmlError::Alloc)?;
+        chunk_start = i;
     }
 
     Ok(out)

@@ -67,7 +67,7 @@ fn outcomes(plant: Plant) -> (BTreeSet<Seen>, u64) {
                 let row = waiters.claim_with(slot, u64::from(slot), plant).expect("a free row of two");
                 let clock = Steps(Cell::new(0));
                 match waiters.wait(row, Deadline::at(Duration::from_millis(TRIES)), &clock) {
-                    Ok(Answer::Bound) => match told[row as usize].load(Ordering::Relaxed) == slot + 1 {
+                    Ok(Answer::Bound) => match told[blaze_own::blaze_int::idx(row)].load(Ordering::Relaxed) == slot + 1 {
                         true => Seen::Right,
                         false => Seen::Wrong,
                     },
@@ -80,7 +80,7 @@ fn outcomes(plant: Plant) -> (BTreeSet<Seen>, u64) {
         for _ in 0..TRIES * 2 {
             match waiters.popped() {
                 Some(waiting) => {
-                    told[waiting.row as usize].store(waiting.slot + 1, Ordering::Relaxed);
+                    told[blaze_own::blaze_int::idx(waiting.row)].store(waiting.slot + 1, Ordering::Relaxed);
                     // Release (inside `answer`): the claimer's acquire of its state sees `told`.
                     waiters.answer(waiting.row, Answer::Bound);
                     answered += 1;

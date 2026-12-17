@@ -41,7 +41,7 @@ use super::{
     format,
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 const TAG: Tag = Tag(1);
 const RESURRECT_REACH: &[&str] = &[
@@ -85,7 +85,7 @@ fn key_of(id: u32) -> Key {
 fn payload_of(id: u32, len: usize) -> std::vec::Vec<u8> {
     let mut out = std::vec::Vec::with_capacity(len);
     for i in 0..len {
-        out.push(((id as usize).wrapping_mul(41).wrapping_add(i).wrapping_mul(17) ^ 0x5a) as u8);
+        out.push((blaze_int::idx(id).wrapping_mul(41).wrapping_add(i).wrapping_mul(17) ^ 0x5a).to_le_bytes()[0]);
     }
     out
 }
@@ -272,7 +272,7 @@ fn verify_reader_oracle(
             return Err(broke_r(ResurrectBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
         let bytes = sim.contents(&path);
-        if bytes.len() as u64 != row.file_len() || format::check_segment(&bytes).is_err() {
+        if blaze_int::Cast::<usize, u64>::widen(bytes.len()) != row.file_len() || format::check_segment(&bytes).is_err() {
             return Err(broke_r(ResurrectBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
     }
@@ -341,7 +341,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
                 w.put(k2, Namespace::LOCAL, TAG, &p2).map_err(|e| broke_r(ResurrectBroken::Store { doing: "put k2", why: e.into_store(TAG) }))?;
                 w.release_lease();
                 let c = commit_r(&mut sim, &mut w, "commit seg-X")?;
-                let seg_id = c.expect("seg-X committed");
+                let seg_id = must_some(c, "seg-X committed");
                 let mut w2 = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
                 w2.root_for("r.x", &[k1, k2], ROOT_LIFE_NS).map_err(|why| broke_r(ResurrectBroken::Store { doing: "root r.x", why }))?;
                 w2.release_lease();
@@ -351,7 +351,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
 
             // Age `seg-X` past `WINDOW` so `Liveness::Reached` pruning will sweep it once unrooted.
             let mut last_kg = key_of(1000);
-            for g in 0..(WINDOW as u32 + 2) {
+            for g in 0..(must_ok(u32::try_from(WINDOW), "window fits u32") + 2) {
                 let mut w = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
                 let kg = key_of(1000 + g);
                 last_kg = kg;
@@ -429,7 +429,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
                 let mut batch = Batch::new(Namespace::LOCAL);
                 batch.put(pkey, ptag, &val1).map_err(|e| broke_r(ResurrectBroken::Store { doing: "put p=v1", why: e.into_store(ptag) }))?;
                 let c = commit_batch_r(&mut sim, &mut w, &[&batch], "commit p=v1")?;
-                c.expect("p=v1 committed")
+                must_some(c, "p=v1 committed")
             };
             {
                 let mut w = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
@@ -443,15 +443,23 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             proc_a.set_stream_commits(stream_commits);
 
             // Add enough tier-0 segments so Process B merges and retires `seg-X`, then unlink past `GRACE_NS`.
-            for i in 0..TIER_SEGMENTS_MOST as u32 {
+            for i in 0..blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST) {
                 let mut w = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
                 w.put(key_of(600 + i), Namespace::LOCAL, TAG, &payload_of(600 + i, 64))
                     .map_err(|e| broke_r(ResurrectBroken::Store { doing: "put fill", why: e.into_store(TAG) }))?;
                 commit_r(&mut sim, &mut w, "commit fill")?;
             }
             compact_all_r(&mut sim, d, &mut next_id, boot, durable, liveness, &root)?;
-            sim.advance(Duration::from_nanos(GRACE_NS + 2_000_000_000));
-            compact_all_r(&mut sim, d, &mut next_id, boot, durable, liveness, &root)?;
+            if tape.coin("retired file lost before grace expires") {
+                // A retired row is a cleanup obligation. It can outlive the
+                // bytes, including when the name vanished outside the store.
+                let view = open_r(&mut sim, d, &mut next_id, boot, durable, liveness, Plant::None, &root)?;
+                assert!(view.manifest_for_test().retired.iter().any(|r| !r.log && r.id == seg_x_id));
+                sim.delete(&seg_file(d, seg_x_id));
+            } else {
+                sim.advance(Duration::from_nanos(GRACE_NS + 2_000_000_000));
+                compact_all_r(&mut sim, d, &mut next_id, boot, durable, liveness, &root)?;
+            }
 
             assert!(!sim.exists(&seg_file(d, seg_x_id)), "setup: pointer seg-X must be unlinked before A commits");
 
@@ -482,7 +490,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
         // touching tier-1 `seg_sparse`), advances past `GRACE_NS`, and unlinks `seg_same`!
         // A then finishes `named_copy` and flips: under Plant::None it renames `temp -> seg_same`;
         // under Plant::AlreadyNamedResurrects it unlinks `temp` and resurrects unlinked `seg_same`!
-        _ => {
+        2.. => {
             let liveness = Liveness::Reached;
             let k_same = key_of(950);
             let k_junk = key_of(951);
@@ -502,7 +510,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             let mut w2 = open_r(&mut d4_sim, d4, &mut n4, boot, durable, liveness, Plant::None, &root)?;
             w1.put(k_same, Namespace::LOCAL, TAG, &p_same).map_err(|e| broke_r(ResurrectBroken::Store { doing: "w1c put", why: e.into_store(TAG) }))?;
             w1.release_lease();
-            let seg_same4 = commit_r(&mut d4_sim, &mut w1, "w1c commit")?.expect("seg_same4 committed"); // tier 0, dense!
+            let seg_same4 = must_some(commit_r(&mut d4_sim, &mut w1, "w1c commit")?, "seg_same4 committed"); // tier 0, dense!
 
             // Commit root `"r.same"` in its own dense (>82% live) tier-0 segment BEFORE `seg_sparse4`
             // so BOTH dense tier-0 segments precede `seg_sparse4`, leaving `seg_sparse4` as the sole
@@ -520,11 +528,11 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             w2.put(k_same, Namespace::LOCAL, TAG, &p_same).map_err(|e| broke_r(ResurrectBroken::Store { doing: "w2c put same", why: e.into_store(TAG) }))?;
             w2.put(k_junk, Namespace::LOCAL, TAG, &p_junk_big).map_err(|e| broke_r(ResurrectBroken::Store { doing: "w2c put junk", why: e.into_store(TAG) }))?;
             w2.release_lease();
-            let seg_sparse4 = commit_r(&mut d4_sim, &mut w2, "w2c commit")?.expect("seg_sparse4 committed"); // tier 1, sparse!
+            let seg_sparse4 = must_some(commit_r(&mut d4_sim, &mut w2, "w2c commit")?, "seg_sparse4 committed"); // tier 1, sparse!
             assert_ne!(seg_same4, seg_sparse4);
 
             // Age past `WINDOW` using root-only renewals (zero new segments!).
-            for g in 0..(WINDOW as u32 + 2) {
+            for g in 0..(must_ok(u32::try_from(WINDOW), "window fits u32") + 2) {
                 let mut w = open_r(&mut d4_sim, d4, &mut n4, boot, durable, liveness, Plant::None, &root)?;
                 w.root_for("r.same", &[k_same, k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
                     .map_err(|why| broke_r(ResurrectBroken::Store { doing: "age renew", why }))?;
@@ -573,7 +581,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             // Now B commits `TIER_SEGMENTS_MOST` (`4`) tiny tier-0 segments and merges tier 0 under
             // `small_tiers` (`<= 2048 B`), retiring `seg_same4` WITHOUT touching tier-1 `seg_sparse4`!
             let mut keep_expected = std::vec![(k_same, p_same)];
-            for i in 0..TIER_SEGMENTS_MOST as u32 {
+            for i in 0..blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST) {
                 let mut wt = open_r(&mut d4_sim, d4, &mut n4, boot, durable, liveness, Plant::None, &root)?;
                 let kt = key_of(6000 + i);
                 let pt = payload_of(6000 + i, 64);
@@ -727,7 +735,8 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
     let boot = 1u64;
 
     let (records_data, piece_cap): (std::vec::Vec<(Key, std::vec::Vec<u8>)>, Option<usize>) = if real_over_2mib {
-        let pay_len = (SMALL_SEGMENT_COALESCE_BYTES as usize / 2) + 64 * 1024; // 2 records => > 2.1 MiB!
+        let limit = must_ok(usize::try_from(SMALL_SEGMENT_COALESCE_BYTES), "coalescing limit fits usize");
+        let pay_len = (limit / 2) + 64 * 1024; // 2 records => > 2.1 MiB!
         (
             std::vec![
                 (key_of(7001), payload_of(7001, pay_len)),
@@ -752,8 +761,8 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
         .map(|(k, b)| (RecordRef { key: k.0, tag: TAG }, b.as_slice()))
         .collect();
     let mut expected_bytes = Default::default();
-    let expected_desc = format::seal_segment(Namespace::LOCAL, &refs, &mut expected_bytes).expect("seal_segment");
-    let expected_len = expected_bytes.len() as u64;
+    let expected_desc = must_ok(format::seal_segment(Namespace::LOCAL, &refs, &mut expected_bytes), "seal_segment");
+    let expected_len = blaze_int::Cast::<usize, u64>::widen(expected_bytes.len());
     let expected_id = format::Segment::of(&expected_desc, expected_len).id;
     let canonical = seg_file(d, expected_id);
 
@@ -942,7 +951,7 @@ fn large_write_history(tape: &Tape, lplant: LargeWritePlant) -> LargeWriteResult
                 len: on_disk.len(),
             }));
         }
-        if on_disk.len() as u64 != expected_len {
+        if blaze_int::Cast::<usize, u64>::widen(on_disk.len()) != expected_len {
             return Err(broke_l(LargeWriteBroken::PartialOrZeroCanonicalSegment {
                 step,
                 got_len: on_disk.len(),
@@ -1081,7 +1090,7 @@ fn check_canonical_on_disk(
     step: u32,
 ) -> RematResult<()> {
     let on_disk = sim.contents(canonical);
-    if on_disk.len() as u64 != expected_len {
+    if blaze_int::Cast::<usize, u64>::widen(on_disk.len()) != expected_len {
         return Err(broke_m(RematBroken::PartialOrZeroCanonicalSegment {
             step,
             got_len: on_disk.len(),
@@ -1132,7 +1141,7 @@ fn open_and_check_durable_oracle(
             return Err(broke_m(RematBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
         let bytes = sim.contents(&path);
-        if bytes.len() as u64 != row.file_len() || format::check_segment(&bytes).is_err() {
+        if blaze_int::Cast::<usize, u64>::widen(bytes.len()) != row.file_len() || format::check_segment(&bytes).is_err() {
             return Err(broke_m(RematBroken::MissingSegmentOnDisk { step, id: row.id }));
         }
     }
@@ -1144,9 +1153,7 @@ fn open_and_check_durable_oracle(
             return Err(broke_m(RematBroken::CorruptRecord { step, key: k.0 }));
         }
     }
-    if let Some((rname, extras)) = if_root_present
-        && reader.root_named(rname).is_some()
-    {
+    if let Some((_, extras)) = if_root_present.filter(|&(rname, _)| reader.root_named(rname).is_some()) {
         for (k, want) in extras {
             let Some(got) = reader.get(k) else {
                 return Err(broke_m(RematBroken::MissingRecord { step, key: k.0 }));
@@ -1204,8 +1211,8 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
             (RecordRef { key: k2.0, tag: TAG }, p2.as_slice()),
         ];
         let mut expected_x_bytes = Default::default();
-        let expected_x_desc = format::seal_segment(Namespace::LOCAL, &refs_x, &mut expected_x_bytes).expect("seal seg-X");
-        let expected_x_len = expected_x_bytes.len() as u64;
+        let expected_x_desc = must_ok(format::seal_segment(Namespace::LOCAL, &refs_x, &mut expected_x_bytes), "seal seg-X");
+        let expected_x_len = blaze_int::Cast::<usize, u64>::widen(expected_x_bytes.len());
 
         // Durable setup: commit `seg-X` (`k1, k2`), durable anchor `k_anchor`, and age past `WINDOW`.
         let seg_x_id = {
@@ -1213,7 +1220,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
             w.put(k1, Namespace::LOCAL, TAG, &p1).map_err(|e| broke_m(RematBroken::Store { doing: "put k1", why: e.into_store(TAG) }))?;
             w.put(k2, Namespace::LOCAL, TAG, &p2).map_err(|e| broke_m(RematBroken::Store { doing: "put k2", why: e.into_store(TAG) }))?;
             w.release_lease();
-            let seg_id = map_r(commit_r(&mut sim, &mut w, "commit seg-X"))?.expect("seg-X committed");
+            let seg_id = must_some(map_r(commit_r(&mut sim, &mut w, "commit seg-X"))?, "seg-X committed");
             let mut w2 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
             w2.root_for("r.x", &[k1, k2], ROOT_LIFE_NS).map_err(|why| broke_m(RematBroken::Store { doing: "root r.x", why }))?;
             w2.release_lease();
@@ -1225,7 +1232,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
             map_r(commit_r(&mut sim, &mut w_anchor, "commit root r.anchor"))?;
             seg_id
         };
-        for g in 0..(WINDOW as u32 + 2) {
+        for g in 0..(must_ok(u32::try_from(WINDOW), "window fits u32") + 2) {
             let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
             w.root_for("r.anchor", &[k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
                 .map_err(|why| broke_m(RematBroken::Store { doing: "age renew", why }))?;
@@ -1421,7 +1428,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
             }
 
             // Fault mode 2: complete durable rematerialization commit, then hit immediate power cut.
-            _ => {
+            2.. => {
                 map_r(settle_r(&mut sim, &mut proc_a, &mut a_fx, "remat durable commit"))?;
                 assert!(proc_a.materialize_rounds() > 0, "durable remat commit must enter materialize_already_named");
                 match proc_a.take_committed() {
@@ -1468,8 +1475,8 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
 
         let refs_same = [(RecordRef { key: k_same.0, tag: TAG }, p_same.as_slice())];
         let mut expected_same_bytes = Default::default();
-        let expected_same_desc = format::seal_segment(Namespace::LOCAL, &refs_same, &mut expected_same_bytes).expect("seal seg_same");
-        let expected_same_len = expected_same_bytes.len() as u64;
+        let expected_same_desc = must_ok(format::seal_segment(Namespace::LOCAL, &refs_same, &mut expected_same_bytes), "seal seg_same");
+        let expected_same_len = blaze_int::Cast::<usize, u64>::widen(expected_same_bytes.len());
 
         let d = "plain-unsynced-rename-cut";
         let mut sim = Sim::new(seed ^ 0x55aa_1357, Faults::default());
@@ -1480,7 +1487,7 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         let mut w2 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
         w1.put(k_same, Namespace::LOCAL, TAG, &p_same).map_err(|e| broke_m(RematBroken::Store { doing: "w1 put", why: e.into_store(TAG) }))?;
         w1.release_lease();
-        let seg_same = map_r(commit_r(&mut sim, &mut w1, "w1 durable commit"))?.expect("seg_same committed");
+        let seg_same = must_some(map_r(commit_r(&mut sim, &mut w1, "w1 durable commit"))?, "seg_same committed");
 
         {
             let mut w3 = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
@@ -1493,10 +1500,10 @@ fn remat_and_unsynced_rename_history(tape: &Tape, rplant: RematPlant) -> RematRe
         w2.put(k_same, Namespace::LOCAL, TAG, &p_same).map_err(|e| broke_m(RematBroken::Store { doing: "w2 put same", why: e.into_store(TAG) }))?;
         w2.put(k_junk, Namespace::LOCAL, TAG, &p_junk_big).map_err(|e| broke_m(RematBroken::Store { doing: "w2 put junk", why: e.into_store(TAG) }))?;
         w2.release_lease();
-        let seg_sparse = map_r(commit_r(&mut sim, &mut w2, "w2 durable commit"))?.expect("seg_sparse committed");
+        let seg_sparse = must_some(map_r(commit_r(&mut sim, &mut w2, "w2 durable commit"))?, "seg_sparse committed");
         assert_ne!(seg_same, seg_sparse);
 
-        for g in 0..(WINDOW as u32 + 2) {
+        for g in 0..(must_ok(u32::try_from(WINDOW), "window fits u32") + 2) {
             let mut w = map_r(open_r(&mut sim, d, &mut next_id, boot, true, liveness, Plant::None, &root))?;
             w.root_for("r.same", &[k_same, k_anchor], ROOT_LIFE_NS + u64::from(g + 1) * 1_000_000)
                 .map_err(|why| broke_m(RematBroken::Store { doing: "age renew", why }))?;

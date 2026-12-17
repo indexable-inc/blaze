@@ -25,8 +25,8 @@
 //!   and no thread-local. Spans and events go through [`cx::Cx`] into the recorder its world
 //!   owns ([`trace::Trace`]).
 //! - [`path::Path`] is relative and cannot hold a root or `..`. Names meet authority typed:
-//!   a [`Path`], an [`env::VarName`], a [`net::HostPort`], each checked as it is made, and a
-//!   literal checked as the crate compiles ([`path!`], [`var!`], [`host!`]).
+//!   a [`Path`], an [`env::VarName`], or a [`net::HostPort`], each checked as it is made.
+//!   [`path!`] and [`var!`] check literals at compile time.
 //! - Every wait ends in a typed outcome: what it waited for, or a [`Stopped`].
 //! - A cost or a guarantee the caller should decide is an argument or a type, never a default
 //!   (std.md, "The second rule"): how durable a file change is ([`fs::Durable`], and
@@ -125,7 +125,6 @@
     coerce_unsized,
     const_cmp,
     const_trait_impl,
-    const_type_name,
     contracts,
     core_intrinsics,
     custom_inner_attributes,
@@ -199,6 +198,7 @@ pub mod boot;
 pub mod bridge;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
 pub mod budget;
+pub mod cache;
 /// Pure `#![no_std]` sans-IO CAD stack: implicit SDF/CSG modeling, verified meshing, DFM & 3D
 /// printing (`cad-print`), garment cloth physics (`cad-cloth`), PBR rendering, and GLB/STL/SVG export.
 #[cfg(feature = "cad")]
@@ -227,8 +227,6 @@ pub mod crypto;
 /// Standard 5-field cron schedule parser and next-occurrence iterator over [`time::DateTime`].
 pub mod cron;
 pub mod cx;
-/// Lexical context parameters (`using!` / `with_cx!` / `CxBundle`), zero-TLS explicit threading.
-pub mod context;
 /// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
 /// `Clipboard`, `Notify`.
 pub mod device;
@@ -260,6 +258,8 @@ pub mod reflect;
     reason = "`Flat` is an `unsafe` property trait: its plain blanket impl and its derived one, each with its SAFETY"
 )]
 pub mod flat;
+/// Macro-free formatting to text, byte sinks and output streams.
+pub mod fmt;
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
 pub mod frame;
 pub mod fs;
@@ -287,8 +287,6 @@ pub mod git;
 /// The simulated host behind the capabilities blaze-core has no effect for, and how a call
 /// on one fails.
 pub mod hosted;
-/// Zero-cost guaranteed-inlined visitor control flow (`inline_visit!` / `VisitControl`) and `PureWitness`.
-pub mod inline_visit;
 /// Standard input: `In`, the byte stream a program was started with.
 pub mod input;
 pub mod io;
@@ -315,6 +313,7 @@ pub use blaze_machine as machine;
 /// Bounded, non-recursive CommonMark + GFM Markdown parser with HTML and ANSI terminal renderers.
 pub mod markdown;
 pub mod mem;
+pub mod memo;
 /// Safe `'module` unload capability (`with_loaded_module`, `ModuleScope`, `ModuleRef`, `ModuleFn`),
 /// `OwnedMarker` / `StableBacking` traits, and movable `Pin`-free `SelfCell` / `RelPtr` helpers.
 pub mod module_region;
@@ -336,6 +335,9 @@ pub use crate::otp::{base32, pem};
 pub mod out;
 /// Data parallelism over disjoint chunks: `for_each`, `map_into`, `reduce`.
 pub mod par;
+
+pub(crate) use blaze_core::chunks_for;
+
 /// Safe plain-old-data (`Pod`), `Zeroable`, `CheckedBitPattern`, and `TransparentWrapper`
 /// conversions (`blaze_own::pod`): Blaze's safe replacement for `core::mem::transmute`.
 pub use blaze_own::pod;
@@ -366,29 +368,17 @@ pub mod guest;
 pub mod hosting;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam (run.md).
 pub mod layers;
-/// Compile-time reflection & zero-proc-macro derive bridge (`cfg(blaze)` comptime-first).
+/// Enum metadata for generated reflection code.
 pub mod comptime;
-/// Order-independent, zero-overhead compile-time Type Sets with safe disjoint borrows & `Lacks<T>`.
-pub mod type_set;
-/// Anonymous Union Types (`A | B | C`) with small local tags, by-value widening & narrowing.
-pub mod union_ty;
-/// Zero-cost, `#![forbid(unsafe_code)]` View Types & packed SoA bitflags
-/// (`bstd::views!`, `bstd::define_view!`, `bstd::packed_flags!`, `bstd::soa_bitflags!`,
-/// `ProjectView`, `ProjectViewMut`, `DisjointSplit`).
-pub mod view;
-/// Structural Records (`{ a: T, b: U }`) and named-argument functions with defaults (`bstd::record_fn!`, `bstd::call!`).
-pub mod record_ty;
-/// Zero-cost, `#![forbid(unsafe_code)]` finite const value-set pattern types (`ValueSet`, `FinitePat`, `InSet`, `bstd::define_value_set!`).
-pub mod pat_ty;
-/// First-class extensible `PatternDomain<T>` (`IntIntervalDomain`, `SemverDomain`, `Ipv4CidrDomain`)
-/// for domain refinement subtyping, dead-arm detection, and exhaustive `match` witnesses.
+#[cfg(test)]
+mod pat_ty;
+/// Interval, semantic version and IPv4 CIDR pattern domains.
 pub mod pattern_domain;
-/// Zero-copy shared Prefabs (`LocalShare` + `TypeSet!`) and reactive Templates with retractions.
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
 /// incrementally synced `CachedQuery`, reactive observers, and conflict-free phased `Pipeline`).
+#[cfg(feature = "batteries")]
 pub use blaze_ecs as ecs;
-pub mod prefab;
 /// The native backend's reads of its host's facts.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
@@ -428,6 +418,9 @@ pub(crate) mod rt;
 pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub mod router;
+/// Checked numbers, relative source spans, slice operations, deterministic map traversal,
+/// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
+pub mod safety;
 /// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
 pub mod secret;
 pub mod simd;
@@ -463,8 +456,7 @@ pub mod term;
 /// reflection, no `Debug` bound), and `expect_ok` / `expect_err`: reached through `bstd::test`.
 #[doc(hidden)]
 pub mod test_asserts;
-/// What a test needs that Rust's std gave it (`say!`, `text!`, the test arena's `List`, `Text`,
-/// `Map`, `Set`, fixtures) and the std-to-bstd rewriter's table: reached through `bstd::test`.
+/// Arena-backed text and lists for tests, reached through `bstd::test`.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod test_kit;
@@ -540,14 +532,14 @@ pub mod text {
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`vec::Vec`], [`vec_in!`](vec::vec_in!) | `alloc`'s `Vec<T>` on the global heap | one block; index and push O(1), a push past capacity copies every value once; `remove_shift`, `insert_shift` and `scan_for` say they are linear |
+/// | [`vec::Vec`] | `alloc`'s `Vec<T>` on the global heap | one block; index and push O(1), a push past capacity copies every value once; `remove_shift`, `insert_shift` and `scan_for` say they are linear |
 /// | [`vec::FixedVec`] | a `Vec` that never holds more than `N` | `N` values inline, no allocation; a push past `N` is refused with the value handed back ([`vec::Full`]) |
 /// | [`vec::InlineVec`] | `smallvec`, a `Vec` that is short nearly always | `N` values inline, then one block of the allocator |
 /// | [`vec::SharedSegs`], [`vec::Appender`] | a `Vec` behind a lock that readers read while one thread pushes | doubling segments that never move, read without a lock; one appender at a time |
 /// | [`vec::Packed`] | a `Vec` of an enum whose widest variant sets every element's size | each value its own bytes end to end; iterated, not indexed; a seek starts from a checkpoint every `K` values |
 pub mod vec {
     pub use blaze_kit::InlineVec;
-    pub use blaze_own::{Appender, CollectIn, FixedVec, Full, Pack, Packed, Refused, SharedSegs, Vec, vec_in};
+    pub use blaze_own::{Appender, CollectIn, FixedVec, Full, Pack, Packed, Refused, SharedSegs, Vec};
 }
 
 /// One value in a block (blaze-own): [`boxed::Box`] owns it, [`boxed::Rc`] and [`boxed::Arc`]
@@ -571,30 +563,33 @@ pub mod rows {
     pub use blaze_own::{BucketBuilder, BucketCounts, BucketsIter};
 }
 
-/// Comptime-reflected Structure-of-Arrays ([`soa::Soa<T>`] for **any plain `struct T`** without
-/// `#[repr(soa)]`), alignment-sorted tuple columns ([`soa::TupleSoa`]), bit-packed columns
+/// Single-slab structure of arrays ([`soa::Soa<T>`] for rows implementing [`soa::SoaRow`]),
+/// alignment-sorted tuple columns ([`soa::TupleSoa`]), bit-packed columns
 /// ([`soa::BitCol`], [`soa::SmallTagCol`]), and length-branded zero-bounds-check indexing
-/// ([`soa::BrandedIdx`] / [`soa::with_soa_branded`] / [`soa::with_soa_cols!`]).
+/// ([`soa::BrandedIdx`] / [`soa::with_soa_branded`]).
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 24 B header, 0 stored allocator, comptime-reflected columns (`bool` bit-packed) |
+/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 16 B header on 64-bit, 0 stored allocator, 1 slab of contiguous columns, 1 bit per `bool` |
 /// | [`soa::TupleSoa<C>`] | explicit alignment-sorted single-slab tuple columns | 16 B header, 0 stored allocator, 1 slab |
 /// | [`soa::BrandedIdx`] / [`soa::with_soa_branded`] | repeated bounds checks across parallel columns | 4 B index, length verified once at scope entry |
 pub mod soa {
-    pub use blaze_own::cap::{BitCol, SmallTagCol, Soa as TupleSoa};
+    pub use blaze_own::cap::{BitCol, SmallTagCol, Soa as TupleSoa, SoaSlab};
     pub use blaze_own::soa::{CloneColumns, ColumnAt, Columns, DebugColumns};
     pub use blaze_own::{
         BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
         BrandedColMut, BrandedColumns, BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange,
-        BrandedSoa, BrandedSoaMut, LenMismatch, LenOverflow, SoaView, SoaViewMut, soa,
+        BrandedSoa, BrandedSoaMut, LenMismatch, LenOverflow, SoaView, SoaViewMut,
         try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
-        with_soa_cols,
     };
     #[cfg(blaze)]
-    pub use crate::soa_reflect::{for_each_reflected_field, reflect_fields, soa_column_plan};
     pub use crate::soa_reflect::{
-        Soa, SoaColumnDesc, SoaColumnPlan, SoaColumnStorage, SoaPushError, plan_soa_columns,
+        for_each_reflected_field, reflect_fields, soa_column_plan, verify_soa_row_schema,
+    };
+    pub use crate::soa_reflect::{
+        SOA_BIT_BLOCK, Soa, SoaBitCol, SoaBitColMut, SoaBitField, SoaColumnDesc, SoaColumnPlan,
+        SoaColumnStorage, SoaField, SoaFieldMeta, SoaLayout, SoaPushError, SoaRow, SoaSchema,
+        plan_soa_columns,
     };
 }
 
@@ -638,7 +633,7 @@ pub mod paths {
 /// |---|---|
 /// | ordinary keys | [`map::Map`] on [`hash::FixedState`] (was [`map::HashMap`]) |
 /// | keys that are hashes already | [`map::Map`] on [`hash::BuildKeyHasher`] (was [`map::ByHash`]) |
-/// | values stored once, found by their content | [`map::ContentMap`] (one owner), [`id::Sharded`] (shared, dense indices) |
+/// | values stored once, found by their content | `map::ContentMap` (one owner, `batteries`), [`id::Sharded`] (shared, dense indices) |
 /// | iteration in insertion order, lookup by position | [`map::OrderMap`] on [`hash::FixedState`] (was [`map::IndexMap`]) |
 /// | sorted keys, compact flat sorted map | [`cap::FlatMap`] |
 /// | sorted keys, changed after the build, ranges | [`map::BTreeMap`] |
@@ -654,6 +649,8 @@ pub mod paths {
 /// | [`map::BTreeMap`] | `alloc`'s `BTreeMap`, a sorted `Vec` with inserts after the build | a B-tree of up to 15 entries a node, keys and values in separate columns, a node on a cache line: lookup, insert and remove O(log n), ranges |
 /// | a [`map::HashMap`] keyed by an [`id::Sharded`] id | a `HashMap<String, V>` | the key text stored once, the key a 4-byte id: a hit allocates nothing and compares an integer |
 pub mod map {
+    /// Borrow a hash map's entries in ascending key order.
+    pub use crate::safety::sorted_entries;
     /// Sorted by key, changed after it is built, with ranges: blaze-own's B-tree.
     pub use blaze_own::BTreeMap;
     pub use blaze_own::sorted::NotSorted;
@@ -667,8 +664,8 @@ pub mod map {
     pub use blaze_hash::SharedMapOpts;
     /// The hashers, here too so that a map's whole explicit form is under one path.
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
+    #[cfg(feature = "batteries")]
     pub use blaze_hashcons::{Consed as Content, ContentMap, Mismatch, content_of};
-    pub use blaze_hash::UnmanagedMap;
 }
 
 /// The sets, as [`map`]; a set of dense ids is [`id::TableSet`] or one of [`bits`]. A hash set
@@ -695,7 +692,7 @@ pub mod set {
 }
 
 /// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
-/// layout-free logical [`cap::Table<T>`], reflection-driven [`cap::StructSoa<T>`],
+/// layout-free logical [`cap::Table<T>`], single-slab [`cap::StructSoa<T>`],
 /// `Provide` / `with_alloc` / `LinearGuard`, and zero-alloc `ScratchBuf` / `SliceWriter`
 /// (`docs/plan/design/using-alloc-unification.md`).
 pub mod cap {
@@ -728,15 +725,14 @@ pub mod cap {
 /// arena, bind `with alloc = frame.provide()` and use the unified [`cap`] containers (which elide
 /// `deallocate` automatically via `DropWith<Bump>` / `drop_in_bump`).
 pub mod arena {
-    pub use blaze_own::{Arena, BucketBuilder, BucketCounts, BucketsIter, frame_format};
+    pub use blaze_own::{Arena, BucketBuilder, BucketCounts, BucketsIter};
     /// One chain of writers to arena text (blaze-text put.rs).
     pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
 }
 
 /// Branded allocator handles, contextual [`brand::DropWith`] teardown, and [`brand::LinearGuard`].
 ///
-/// Legacy `Unmanaged*` container duplicates have been retired in favor of the unified zero-stored-allocator
-/// `using alloc: Alloc<'_>` containers in [`cap`], [`rows`], and [`soa`].
+/// Containers take `using alloc: Alloc<'_>` containers in [`cap`], [`rows`], and [`soa`].
 pub mod brand {
     pub use blaze_own::{
         Brand, BrandedAlloc, BrandedBump, BucketBuilder, BucketCounts, BucketsIter, DropWith,
@@ -782,16 +778,14 @@ pub mod id {
 }
 
 /// Explicit zero-cost newtypes, affine spaces (`ByteOffset` vs `ByteLen` + `ByteSpan`,
-/// `TextOffset` vs `TextLen` + `TextSpan`), power-of-two [`newtype::Alignment`], quantities
-/// (`Count`, `Capacity`, `Stride`), opaque wrappers (`Port`, `LineNo`, `ColNo`), Kotlin-style
-/// selective `delegate { ... }` forwarding (`newtype!`), and `TypeSet!`-powered unit/invariant
-/// sets (`Tagged`, `Dim`, `slice_from`).
+/// `TextOffset` vs `TextLen` + `TextSpan`), [`newtype::Alignment`], [`newtype::Port`] and `newtype!`.
 pub mod newtype;
 
 /// Symbolic algebra, DAG differentiation (`diff`, `grad`, `hessian`, `taylor`), bounded e-graph
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission
 /// (`blaze-algebra`; `docs/plan/design/symbolic-algebra.md`).
+#[cfg(any(test, feature = "batteries"))]
 pub mod algebra {
     pub use blaze_algebra::*;
 }
@@ -823,10 +817,17 @@ pub mod phf {
     };
 }
 
-/// Format-neutral structured data model (`Value`, `Map`, `Cursor`, `FromValue`, `ToValue`,
-/// `value!`), shared across [`json`], [`toml`], and [`cbor`] (`blaze-data`).
+/// Format-neutral structured data shared across [`json`], [`toml`], and [`cbor`].
 pub mod data {
-    pub use blaze_data::*;
+    #[cfg(not(blaze_stage0_rustc))]
+    pub use blaze_data::pointer;
+    pub use blaze_data::{
+        At, Build, Cursor, DataPlant, Decoded, Extra, FieldDesc, Fields, FromValue, FromValueLossy,
+        Int, IsolatedList, ItemOutcome, Kind, LossyFields, LossyPlant, Map, Order, ReflectType, Shape,
+        ShapeError, Step, Taken, ToValue, TypeReflect, TypeTag, Value, Visit, Walk, decode_list_isolated,
+        decode_lossy, decode_strict, decode_versioned_str, merge_unknown_into, merge_unknown_into_planted,
+        reflect, write_step,
+    };
 }
 
 /// Strict RFC 8259 JSON streaming pull reader, writer, and `Value` codec (`blaze-json`).
@@ -852,6 +853,7 @@ pub mod tab {
     mod tests {
         use crate::data::{Int, Map, Value};
         use crate::tab::{Limits, read, write_pretty};
+        use crate::test::expect_ok;
         use blaze_own::{String, Vec};
 
         #[test]
@@ -874,13 +876,13 @@ pub mod tab {
             rows.push(Value::Map(row2));
             let doc = Value::List(rows);
 
-            let rendered = write_pretty(&doc, alloc).expect("bstd::tab::write_pretty failed");
+            let rendered = expect_ok(write_pretty(&doc, alloc));
             let text = rendered.as_str();
             assert!(text.starts_with("[["), "expected tabular header:\n{text}");
             assert!(text.contains("src/main.rs"), "expected bare path:\n{text}");
             assert!(text.contains('_'), "expected sparse absent sentinel `_`:\n{text}");
 
-            let parsed = read(text.as_bytes(), Limits::SHIPPED, alloc).expect("bstd::tab::read failed");
+            let parsed = expect_ok(read(text.as_bytes(), Limits::SHIPPED, alloc));
             assert_eq!(parsed, doc);
         }
     }
@@ -916,14 +918,15 @@ pub mod search {
     };
 
     /// Generic, multi-signal, cross-script search engine (`blaze-search`).
+    #[cfg(feature = "batteries")]
     pub mod engine {
         pub use blaze_search::*;
     }
 }
 
-/// Zero-dependency typed bitflags macro and `Flags` trait (`blaze-bitflags`).
+/// Typed flags, iteration and parsing.
 pub mod bitflags {
-    pub use blaze_bitflags::*;
+    pub use blaze_bitflags::{Bits, Flags, iter, parser};
 }
 
 /// Official UCD Unicode tables: `char_width`, `str_width`, `graphemes`, `nfd_chars`, `is_xid_start`,
@@ -939,6 +942,7 @@ pub mod math {
 }
 
 /// Typed quantities (lengths, angles, areas, volumes, masses, `Nanos`, `Bytes`, `Count`; `blaze-units`).
+#[cfg(any(test, feature = "batteries"))]
 pub mod units {
     pub use blaze_units::*;
 }
@@ -949,6 +953,7 @@ pub mod int {
 }
 
 /// Sans-IO RFC 9113 HTTP/2 with RFC 7541 HPACK (`blaze-h2`).
+#[cfg(feature = "batteries")]
 pub mod h2 {
     pub use blaze_h2::*;
 }
@@ -959,6 +964,7 @@ pub mod columns {
 }
 
 /// Zero-dependency Apache Arrow IPC stream and file reader/writer over [`columns`] (`blaze-arrow-ipc`).
+#[cfg(feature = "batteries")]
 pub mod arrow {
     pub use blaze_arrow_ipc::*;
 }
@@ -1005,10 +1011,11 @@ pub mod http {
 /// seed and the line that replays it ([`test::granted`]; docs/plan/design/bstd-sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
-/// shims in [`test::checked`]), and allocation counting ([`test::Counting`], [`test::measure`]).
+/// shims in [`test::checked`]), and allocation counting (`test::Counting`, `test::measure` with `batteries`).
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
 /// (docs/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
+    #[cfg(feature = "batteries")]
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
@@ -1035,9 +1042,8 @@ pub mod test {
     /// The drawn half (D109), with bstd's feature `sim-draws`.
     #[cfg(any(test, feature = "sim-draws"))]
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
-    /// A type of a user's drawn in a test: `bstd::test::AnyIn`, `bstd::test::any_in_by_any!`.
     #[cfg(feature = "sim-draws")]
-    pub use blaze_sim::{Any, AnyIn, any_in_by_any};
+    pub use blaze_sim::{Any, AnyIn};
 
     /// A native world over a test's directory, made with a test's root of real-OS authority
     /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
@@ -1045,19 +1051,11 @@ pub mod test {
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::testing_native::native;
 
-    /// A test's surface on bstd in place of Rust std's (test_kit.rs has the 1:1 table): a line of
-    /// output, a panic as a value with its output suppressed, text and collections in the test
-    /// arena, fixtures. Behind the `testing` feature.
+    /// Capture a panic as a value with its output suppressed.
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
     #[cfg(any(test, feature = "testing"))]
-    pub use crate::test_kit::{Disp, Entry, IntoIter, LINE, List, Map, Pairs, Set, Text, collect, owned, replace};
-    #[cfg(any(test, feature = "testing"))]
-    pub use crate::{
-        __bstd_test_fixture as fixture, __bstd_test_fixture_bytes as fixture_bytes, __bstd_test_list as list,
-        __bstd_test_map as map, __bstd_test_say as say, __bstd_test_say_err as say_err, __bstd_test_set as set,
-        __bstd_test_text as text,
-    };
+    pub use crate::test_kit::{Disp, List, Text, collect};
     /// The test arena the containers live in: never freed, the test process's (test_kit.rs).
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
@@ -1066,7 +1064,7 @@ pub mod test {
     /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
-    /// The parts a `say!`/`text!` takes beyond plain values.
+    /// Formatting helpers for writing values into test text.
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
 
@@ -1078,86 +1076,37 @@ pub mod test {
     }
 }
 
-/// What a crate of the blaze edition has in scope unasked (docs/plan/design/std.md, "The
-/// blaze edition: opting in"): one module an edition, named for it, as Rust's `std::prelude`
-/// has one a Rust edition.
-pub mod prelude {
-    /// The prelude of `edition = "blaze-2026.11"`: `core`'s prelude of Rust 2024, the types
-    /// a `main` names (`Cx`, the entry's `Error`, and every grant: `Out`, `Args`, `Clock`,
-    /// `Dir<ReadOnly>`, `Net`, `Env`, the whole capabilities), and `core`'s macros that Rust's `std` hands on from its
-    /// root. Nothing here reaches the global heap (D120): the collections are blaze-own's
-    /// `Vec` and `Box`, which have no `new()` and are made in an allocator the code was handed
-    /// from `main` down (`Vec::new_in(cx.frame())`, `Box::new_in(value, alloc)`); `Frame` (what
-    /// `cx.frame()` is) and `Alloc` (the one-word handle a function takes) are here so a
-    /// program can name the allocator in a type (`Box<dyn Area + '_, &Frame>`). `Heap` is the
-    /// process's heap, a grant `main` names (`heap: Heap`) for what outlives its tasks and for a
-    /// pinned box (`Box::pin_in(future, heap)`); nothing else hands it out. `String` is
-    /// blaze-own's, made in one, with `format_in!` in place of `format!`; the entry's `Error`
-    /// keeps its words inline. `vec!`, `format!`, `ToString` and `ToOwned`, which reach the
-    /// global heap by themselves, are not here (std.md, "Memory is explicit").
-    pub mod blaze_2026_11 {
-        pub use core::prelude::rust_2024::*;
-        pub use core::{
-            assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, matches, panic, todo,
-            unimplemented, unreachable, write, writeln,
-        };
-
-        pub use crate::{
-            boxed::Box,
-            cx::Cx,
-            entry::Error,
-            mem::{Alloc, Frame, Heap, Provide, String, format_in},
-            reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum},
-            vec::Vec,
-        };
-
-        // Every type a `main` may take as a grant (crate::grant, each `impl Grant for`), so
-        // a program names what it takes without a `use` (D104).
-        pub use crate::{
-            args::Args,
-            audio::Audio,
-            automation::Automation,
-            clock::Clock,
-            code::Code,
-            device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb},
-            env::Env,
-            fs::{Dir, Fs, ReadOnly, ReadWrite},
-            grant::Spec,
-            host::Host,
-            input::In,
-            keys::Keys,
-            locale::Locale,
-            mem::Mem,
-            net::Net,
-            opener::Opener,
-            out::Out,
-            power::Power,
-            rng::Rng,
-            roots::Roots,
-            streams::Streams,
-            term::Term,
-            user::User,
-            window::Window,
-        };
-        #[cfg(feature = "requests")]
-        pub use crate::requests::Http;
-    }
-}
+pub mod prelude;
 
 #[cfg(test)]
 mod tests;
 
-use core::{fmt, time::Duration};
+use core::fmt as core_fmt;
+use core::time::Duration;
 
 pub use crate::{
     clock::Clock,
     cx::Cx,
-    env::VarName,
+    env::{EnvVar, VarName},
     eval::Eval,
+    fmt::{
+        ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
+        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes, print,
+        println, validate_fmt,
+    },
     io::{Io, Missing, Offers},
     net::HostPort,
     path::Path,
     pending::Pending,
+    safety::{
+        Align, CheckedLeb128, Depth, DepthExceeded, FileOffset, FiniteF32, FiniteF64, IntNarrowExt,
+        KeyRuns, LenMismatch, MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize,
+        RelPath, RelPathError, RelSpan, SafeRelPath, SafeRelPathError, SafeUrl, SafeUrlError,
+        SanitizedTermIter,
+        SanitizedTermStr, ScopeGuard, Secret, SliceSafeExt, WireSlice, decode_sleb128,
+        decode_uleb128, eintr_retry, encode_sleb128, encode_uleb128, key_runs, sanitize_term_str,
+        sorted_entries, truncate_utf8,
+    },
     task::{Scope, Task},
 };
 #[cfg(feature = "requests")]
@@ -1182,8 +1131,8 @@ pub enum Stopped {
     Stalled { span: &'static str, polls: u32 },
 }
 
-impl fmt::Display for Stopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl core_fmt::Display for Stopped {
+    fn fmt(&self, f: &mut core_fmt::Formatter<'_>) -> core_fmt::Result {
         match self {
             Stopped::Deadline { span, at } => {
                 write!(f, "{span}: its deadline ({at:?} on the driver's clock) passed first")
@@ -1315,6 +1264,8 @@ mod pod_reexport_tests {
 
     #[test]
     fn bstd_pod_zero_copy_roundtrip_and_checked_errors() {
+        use crate::test::expect_ok;
+
         let mut hdr = FrameHeader { magic: 0x424C_5A32, len: 64, flags: 3 };
         let bytes = as_bytes(&hdr);
         assert_eq!(bytes.len(), 8);
@@ -1325,11 +1276,11 @@ mod pod_reexport_tests {
         assert_eq!(hdr, zeroed::<FrameHeader>());
 
         let mut words = [0x1122_3344_u32, 0x5566_7788_u32];
-        let raw_mut = cast_slice_mut::<u32, u8>(&mut words).expect("u32 -> u8 mut");
+        let raw_mut = expect_ok(cast_slice_mut::<u32, u8>(&mut words));
         assert_eq!(raw_mut.len(), 8);
-        let hdr_mut = from_bytes_mut::<FrameHeader>(raw_mut).expect("aligned bytes -> &mut FrameHeader");
+        let hdr_mut = expect_ok(from_bytes_mut::<FrameHeader>(raw_mut));
         hdr_mut.flags = 0xBEEF;
-        assert_eq!(cast_slice::<u8, u32>(as_bytes(&words)).expect("u8 -> u32").len(), 2);
+        assert_eq!(expect_ok(cast_slice::<u8, u32>(as_bytes(&words))).len(), 2);
 
         // Unaligned byte slice rejected cleanly (zero UB, zero panic).
         let unaligned_src = [0u32; 2];

@@ -1,0 +1,164 @@
+{
+  "crate": "blaze-parquet",
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "lane": "H480",
+      "severity": "P1",
+      "summary": "Bound Thrift metadata and decoded values and reconcile page sizes and offsets with chunk totals",
+      "mechanism": "Reject malformed compact integers and duplicate fields, charge retained metadata against a 1 GiB budget, validate LZ4 output before allocation, and cap hybrid and delta expansion before emitting values. Check PLAIN lengths, page offsets, chunk sizes and row group totals with checked arithmetic.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Removed test-only extern crate alloc. Unit tests use blaze_own buffers on TestHeap, borrowed slices and fixed arrays. Assert empty delta output directly without a cast.",
+      "files": [
+        "crates/blaze-parquet/src/lib.rs",
+        "crates/blaze-parquet/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden Thrift decoding, metadata/page validation, RLE/delta bounds, reservations, and LZ4/compressor rollback in blaze-parquet",
+      "mechanism": "Checked Thrift field-ID/size/nesting/skip bounds, rejected negative metadata/page fields and external chunk.file_path, validated RLE/bit-packing widths/padding and INT32 deltas, bounded initial reservations and fallible level/index buffers, and validated trailing chunk pages plus LZ4/compressor rollback.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lib.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P1",
+      "summary": "Harden Parquet expansion preflight, V2 page count/size validation, trailing PLAIN bytes, recoding size checks, and writer/reader limit parity",
+      "mechanism": "Bounded decoded chunks and dictionaries, preflighted repeated dictionary and delta text expansion, capped expandable page counts, validated DataPageV2 counts and sizes before copying levels, rejected trailing PLAIN bytes and inconsistent uncompressed page sizes during recoding, and aligned writer/reader limits across read, write, meta, concat, and compress.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/lib.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Bound Parquet pre-allocations, index column lookups, and remove enum wildcards",
+      "mechanism": "Switched level and dictionary-index reads to incremental allocation, indexed column name lookups with blaze_kit::Dict, enforced aggregate chunk-byte bounds, and replaced nested finite-enum wildcard matches in read.rs.",
+      "files": [
+        "crates/blaze-parquet/src/read.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Replace Stage-0 unsupported slice operations and signedness casts with bounded reads and equal-width byte conversions.",
+      "files": [
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Verify optional page CRC32 before reading or recompressing, and remove remaining Stage-0 div_ceil and is_none_or calls.",
+      "mechanism": "Check the exact stored body against the signed Thrift checksum bits, rejecting duplicate, malformed, truncated or mismatched checksums. Use quotient and remainder for groups of eight, map_or for validity, and saturating LZ4 room checks. Add inline CRC, maximum length and trailing LZ4 byte cases.",
+      "files": [
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check Parquet buffer access and conversions and bound merge allocation.",
+      "mechanism": "Use checked slices and lookups, validate decimal conversions and cap initial reservations for projections, writes and merges.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Migrate 12 reader and 10 writer buffers to cap::Vec and remove 66 lossy map_err(|_|) calls.",
+      "mechanism": "Guard scratch buffers and release fields explicitly on drop. Retain stored vectors for public metadata, outputs, column transfers, codec sinks and dictionary keys requiring automatic teardown. Static review only. No blaze-std dependency.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] Parquet codec over blaze-columns; Wave-2 hardening complete across H43 (#3925) and H92 (#3947)."
+  },
+  "conclusions": [
+    "H447 static review found no listed edition blocker in src or #4279 caller mismatch. Reviewed File projections, Writer, Concat, LZ4 and metadata ownership. blaze-causal and integration tests use retained signatures. The remaining std imports are in integration targets tests/duckdb.rs:7 (Global, PathBuf, Command) and tests/measure.rs:8 (Global, BTreeMap, Instant). Both also use std filesystem and environment APIs and inherit the package edition.",
+    "Parquet <-> Zstd seam verified clean: output limits, error mapping, and prefix preservation align, and uncompressed page size mismatches are rejected during recoding (#3947, H92).",
+    "Parquet <-> LEB128 seam verified clean with exact integer widths and exhaustive error mapping; no direct blaze-deflate dependency exists; Parquet <-> Arrow IPC share blaze-columns without interface mismatch (#3947, H92).",
+    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected unknown page types and recomputed uncompressed chunk/group metadata during concat recoding, and validated INT32/INT64 DECIMAL precision and scale bounds in read.rs.",
+    "Wave-3 H188 audit bounded level/dictionary pre-allocation, indexed column lookups, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit found matching workspace signatures, strict UTF-8 decoding, bit-preserving doubles with NaN-excluding and signed-zero-aware bounds, wrapping integer deltas and stable schema and dictionary order.",
+    "H260 source review confirmed existing active delta width bounds, checked hybrid run arithmetic and exact LZ4 block consumption. Verbatim chunk copies preserve checksums without parsing pages. No builds or tests were run.",
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit covered checked access, decimal conversion and merge limits.",
+    "H410 static audit. File::read and read_named return cap::Vec<Batch<A>> using alloc. Writer::new is fallible and finish transfers guarded cap bytes. Concat::new borrows inputs, next lends a slice and all transfers guarded cap bytes. lz4::compress now takes cap::Vec with Alloc and returns Result<(), AllocFailure>. No macro_rules!, explicit production panic, unwrap or expect found. No builds or tests run.",
+    "H410 moved schema names, statistics bytes, column encodings, schema elements and creator text into owner-managed cap storage. Metadata copies are fallible. Reader schema, projections, Sink and State, writer buffers and statistics, Thrift serialization, LZ4, levels, delta and merge allocation failures propagate typed errors. Added source coverage for streaming writer parity, named projection and pieced merge parity.",
+    "H410 retained write(...) -> Result<Vec<u8, A>, ParquetError> for crates/blaze-causal/src/parquet.rs:241 and crates/blaze-parquet/tests/duckdb.rs:95,176,183,188,253 and tests/measure.rs:130. File::read_all() -> Result<Vec<Batch<A>, A>, ParquetError> remains for crates/blaze-parquet/tests/duckdb.rs:219,287 and tests/measure.rs:111,133 outside the permitted src tree.",
+    "H410 retained FileMeta.key_value: Vec<KeyValue<A>, A> and KeyValue.key: String<A>, value: Option<String<A>> for crates/blaze-causal/src/parquet.rs:252-257. FileMeta.row_groups: Vec<RowGroup<A>, A>, RowGroup.columns: Vec<ColumnChunk<A>, A>, ColumnChunk.file_path: Option<String<A>> and ColumnMeta.path: Vec<String<A>, A> are read at lines 410-426. crates/blaze-causal/src/tests.rs:480,521-524,566,571 references Options and ParquetError only.",
+    "H410 remaining internal storage follows blaze_columns::Batch::try_new, Values, Name::Owned, Texts::from_parts and Column::list transfers, blaze_columns::enc::bits::pack for delta and levels, blaze_zstd::ZstdEncoder::compress_into and ZstdDecoder::decompress_into for codec scratch, and blaze_kit::Dict::clear for text keys which require ordinary Drop. A whole-tree migration of these sinks is still needed.",
+    "H410 static follow-up. Writer and Concat preserve the first failure so partial groups and moved footer metadata cannot be reused. Thrift rejects binary and list lengths beyond i32 before emitting payloads and stops list traversal on failure. Added source cases for failed stream reuse and oversized lists. No builds or tests run."
+  ]
+}

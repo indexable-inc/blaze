@@ -7,13 +7,15 @@
 //! its crate's records is at this entry" (inline `#[cfg(test)]` items), each with an empty name.
 //! A child of main.rs's tests: its helpers are theirs, and engine_check_tests.rs's.
 
-use super::*;
+use super::{
+    CliError, Io, Limits, MANIFEST, Path, Phases, SimWorld, View, engine_check, engine_store, home, lints, print,
+    stdout, work, write,
+};
 
 use blaze_drive::{Kind, Name};
 use blaze_engine::{CellId, Stage};
 use blaze_ids::ContentId;
-use blaze_own::Vec;
-use std::alloc::Global;
+use std::vec::Vec;
 
 use super::engine_check_tests::{boxed, engine_opts, entries, error_lines, opts, profile, said};
 use crate::engine_body_plan::{BodyClaim, BodyIs, Decision, FileClaim, FileIs, Holders, Unit};
@@ -33,14 +35,13 @@ fn body(at: u8) -> Name {
 
 /// One read a refusal stands on: its unit's whole names cell.
 fn refusal_cells(units: &[Unit], at: u32) -> &'static [CellId] {
-    std::boxed::Box::leak(std::boxed::Box::new([CellId { of: units[at as usize].name, cell: crate::engine_tasks::WHOLE }]))
+    std::boxed::Box::leak(std::boxed::Box::new([CellId { of: units[bstd::int::idx(at)].name, cell: crate::engine_tasks::WHOLE }]))
 }
 
 /// Holders over `units` (crate-list order) from (file 0) claims and (body) claims.
 fn holders(units: &[Unit], files: &[(u32, FileIs)], bodies: &[(u32, BodyIs)]) -> Holders<'static> {
-    let mut list: Vec<Unit, Global> = Vec::new_in(Global);
-    list.extend(units.iter().copied());
-    let mut claims: Vec<FileClaim<'static>, Global> = Vec::new_in(Global);
+    let list = units.to_vec();
+    let mut claims = Vec::with_capacity(files.len());
     for (unit, is) in files.iter() {
         claims.push(FileClaim { file: file(0), unit: *unit, is: *is, reads: refusal_cells(units, *unit) });
     }
@@ -56,10 +57,10 @@ fn file(at: u32) -> Name {
 /// Unit `unit`'s row of body 1 of file `at`: its decision, the units whose not-held cell it
 /// reads, and its refusal's cells.
 fn decide(holders: &Holders<'_>, at: u32, unit: u32) -> (Decision, std::vec::Vec<u32>, std::vec::Vec<CellId>) {
-    let mut passed: Vec<u32, Global> = Vec::new_in(Global);
-    let mut reads: Vec<CellId, Global> = Vec::new_in(Global);
+    let mut passed = Vec::new();
+    let mut reads = Vec::new();
     let decided = holders.decide(body(1), file(at), unit, &mut passed, &mut reads);
-    (decided, passed.iter().copied().collect(), reads.iter().copied().collect())
+    (decided, passed, reads)
 }
 
 /// THE RULE (D191), case by case, each unit's row of one body: a unit whose records hold the

@@ -14,37 +14,38 @@
 //! - Performs bounded multi-round e-graph saturation with fused child-pattern extraction
 //!   (explicit iterative worklists; zero recursion).
 //! - For compact multi-op pure integer sub-DAGs (`<= 6` ops, `<= 3` inputs, `i32`/`i64`),
-//!   computes a machine-independent canonical BLAKE3 digest (domain
-//!   `"blaze v2 mach superopt dag 1"`), queries a persistent content-addressable
+//!   hashes the canonical DAG and cost bound with BLAKE3, queries a persistent content-addressable
 //!   [`SuperoptCache`], and on cache miss runs a bounded cost-ordered + meet-in-the-middle
 //!   enumerative bitvector synthesizer verified against a 64-vector edge-case + SplitMix64
-//!   bitvector oracle plus exact 8-bit/4-bit exhaustive equivalence checking.
+//!   bitvector oracle. Both fresh and cached programs require exact carry-automaton proofs.
 //! - Serializes and deserializes [`SuperoptCache`] with `BSO1` framing, BLAKE3 integrity seal,
 //!   and zero-trust bounds checking (Rule 26 round-trip).
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic (Rule 25), bounded
-//! (Rule 18), explicit allocator (`blaze_own::Vec<T, A>` / `blaze_hash::Map`) only.
+//! (Rule 18), explicit allocation only.
 
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
 use blaze_ids::Hasher as Blake3Hasher;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
-    dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead, filled},
+    dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead},
     at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32,
 };
 use crate::{
+    GuardedVec,
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{binary, compare, iconst_value, sext, unary, wide_value},
     verify,
 };
 
-/// Domain separator for canonical superoptimizer input DAG digests (Rule 25).
-const DAG_HASH_DOMAIN: &str = "blaze v2 mach superopt dag 1";
+/// Version 1 could persist budget exhaustion as a negative result.
+const DAG_HASH_DOMAIN: &str = "blaze v2 mach superopt dag 2";
 /// Domain separator for persistent [`SuperoptCache`] integrity seals.
 const CACHE_SEAL_DOMAIN: &str = "blaze v2 mach superopt cache 1";
 /// Wire format magic bytes for [`SuperoptCache`].
@@ -67,6 +68,78 @@ const ORACLE_VECTORS: usize = 64;
 const INF_COST: u32 = u32::MAX / 4;
 
 type EId = u32;
+
+// The closed vocabulary shared by the machine cost model and rewrites.
+#[derive(Clone, Copy)]
+enum MachineOp {
+    Icmp, Add, Sub, And, Iconst, IconstWide, Mul, Neg, Udiv,
+    Sdiv, Urem, Srem, Or, Xor, Not, Shl, Lshr, Ashr,
+    Rotl, Rotr, Umulhi, Smulhi, Umin, Umax, Smin, Smax, Clz,
+    Ctz, Popcnt, Bswap, Bitrev, Select, Zext,
+    Other,
+}
+
+#[inline]
+const fn machine_op(op: Op) -> MachineOp {
+    match op {
+        Op::Icmp => MachineOp::Icmp,
+        Op::Add => MachineOp::Add,
+        Op::Sub => MachineOp::Sub,
+        Op::And => MachineOp::And,
+        Op::Iconst => MachineOp::Iconst,
+        Op::IconstWide => MachineOp::IconstWide,
+        Op::Mul => MachineOp::Mul,
+        Op::Neg => MachineOp::Neg,
+        Op::Udiv => MachineOp::Udiv,
+        Op::Sdiv => MachineOp::Sdiv,
+        Op::Urem => MachineOp::Urem,
+        Op::Srem => MachineOp::Srem,
+        Op::Or => MachineOp::Or,
+        Op::Xor => MachineOp::Xor,
+        Op::Not => MachineOp::Not,
+        Op::Shl => MachineOp::Shl,
+        Op::Lshr => MachineOp::Lshr,
+        Op::Ashr => MachineOp::Ashr,
+        Op::Rotl => MachineOp::Rotl,
+        Op::Rotr => MachineOp::Rotr,
+        Op::Umulhi => MachineOp::Umulhi,
+        Op::Smulhi => MachineOp::Smulhi,
+        Op::Umin => MachineOp::Umin,
+        Op::Umax => MachineOp::Umax,
+        Op::Smin => MachineOp::Smin,
+        Op::Smax => MachineOp::Smax,
+        Op::Clz => MachineOp::Clz,
+        Op::Ctz => MachineOp::Ctz,
+        Op::Popcnt => MachineOp::Popcnt,
+        Op::Bswap => MachineOp::Bswap,
+        Op::Bitrev => MachineOp::Bitrev,
+        Op::Select => MachineOp::Select,
+        Op::Zext => MachineOp::Zext,
+        Op::Param | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Fcmp | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+        | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze
+        | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
+        | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
+        | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul
+        | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+        | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+        | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
+        | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump
+        | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume
+        | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
+        | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore => MachineOp::Other,
+    }
+}
 
 // ============================================================================
 // Public Types & Options (Rule 83)
@@ -142,46 +215,50 @@ impl AppleM5PortModel {
     /// (`cmp + b.cc`, `adds/subs + b.cc`, `and/tst + cbz/b.cc`).
     #[inline]
     pub const fn macro_op_branch_cost(&self, cond_op: Op) -> u32 {
-        match cond_op {
-            Op::Icmp | Op::Add | Op::Sub | Op::And => self.fused_alu,
-            _ => self.simple_alu + self.simple_alu,
+        match machine_op(cond_op) {
+            MachineOp::Icmp | MachineOp::Add | MachineOp::Sub | MachineOp::And => self.fused_alu,
+            MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Mul | MachineOp::Neg | MachineOp::Udiv | MachineOp::Sdiv | MachineOp::Urem
+            | MachineOp::Srem | MachineOp::Or | MachineOp::Xor | MachineOp::Not | MachineOp::Shl | MachineOp::Lshr | MachineOp::Ashr | MachineOp::Rotl
+            | MachineOp::Rotr | MachineOp::Umulhi | MachineOp::Smulhi | MachineOp::Umin | MachineOp::Umax | MachineOp::Smin | MachineOp::Smax
+            | MachineOp::Clz | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev | MachineOp::Select | MachineOp::Zext
+            | MachineOp::Other => self.simple_alu + self.simple_alu,
         }
     }
 
     /// Base standalone execution cost of a LIR integer op under the M5 port model.
     #[inline]
     pub const fn op_base_cost(&self, op: Op) -> u32 {
-        match op {
-            Op::Add
-            | Op::Sub
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Neg
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotr
-            | Op::Smin
-            | Op::Smax
-            | Op::Umin
-            | Op::Umax
-            | Op::Icmp
-            | Op::Select
-            | Op::Zext
-            | Op::Clz
-            | Op::Ctz
-            | Op::Bswap
-            | Op::Bitrev => self.simple_alu,
+        match machine_op(op) {
+            MachineOp::Add
+            | MachineOp::Sub
+            | MachineOp::And
+            | MachineOp::Or
+            | MachineOp::Xor
+            | MachineOp::Not
+            | MachineOp::Neg
+            | MachineOp::Shl
+            | MachineOp::Lshr
+            | MachineOp::Ashr
+            | MachineOp::Rotr
+            | MachineOp::Smin
+            | MachineOp::Smax
+            | MachineOp::Umin
+            | MachineOp::Umax
+            | MachineOp::Icmp
+            | MachineOp::Select
+            | MachineOp::Zext
+            | MachineOp::Clz
+            | MachineOp::Ctz
+            | MachineOp::Bswap
+            | MachineOp::Bitrev => self.simple_alu,
             // AArch64 has native `ror`, not `rol`; constant `rol` lowers to `ror(W-k)`, variable `rol` needs `neg + ror`.
-            Op::Rotl => self.simple_alu + 20,
-            Op::Popcnt => 200,
-            Op::Mul => self.mul,
-            Op::Umulhi | Op::Smulhi => self.mulhi,
-            Op::Udiv | Op::Sdiv => self.div,
-            Op::Urem | Op::Srem => self.rem,
-            _ => 120,
+            MachineOp::Rotl => self.simple_alu + 20,
+            MachineOp::Popcnt => 200,
+            MachineOp::Mul => self.mul,
+            MachineOp::Umulhi | MachineOp::Smulhi => self.mulhi,
+            MachineOp::Udiv | MachineOp::Sdiv => self.div,
+            MachineOp::Urem | MachineOp::Srem => self.rem,
+            MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Other => 120,
         }
     }
 
@@ -359,7 +436,10 @@ impl SynthOp {
         match self {
             SynthOp::Const => 0,
             SynthOp::Neg | SynthOp::Not | SynthOp::Copy => 1,
-            _ => 2,
+            SynthOp::Add | SynthOp::Sub | SynthOp::Mul | SynthOp::And | SynthOp::Or
+            | SynthOp::Xor | SynthOp::Shl | SynthOp::Lshr | SynthOp::Ashr | SynthOp::Rotr
+            | SynthOp::Smin | SynthOp::Smax | SynthOp::Umin | SynthOp::Umax | SynthOp::Bic
+            | SynthOp::Orn | SynthOp::Eon => 2,
         }
     }
 }
@@ -379,9 +459,15 @@ pub struct SynthInst {
 
 impl SynthInst {
     const NOP: Self = Self { op: SynthOp::Const, a: 0, b: 0, imm: 0 };
+
+    fn valid_operands(self, available: usize) -> bool {
+        let arity = self.op.arity();
+        (arity == 0 || usize::from(self.a) < available)
+            && (arity < 2 || usize::from(self.b) < available)
+    }
 }
 
-/// Verified synthesized replacement program (`1..=MAX_SYNTH_LEN` ops) over `<= 3` canonical inputs.
+/// Candidate replacement program (`1..=MAX_SYNTH_LEN` ops) over `<= 3` canonical inputs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SynthProg {
     pub num_inputs: u8,
@@ -394,15 +480,34 @@ pub struct SynthProg {
 /// Cached outcome for a canonical DAG BLAKE3 digest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CachedRewrite {
-    /// Exhaustively searched within budget; no strictly cheaper program exists.
+    /// Completed the search without finding a verified cheaper program.
     NoImprovement,
-    /// Verified strictly lower-M5-cost equivalent program.
+    /// A cheaper candidate requiring proof against the current DAG before use.
     Better(SynthProg),
+}
+
+/// Encoding can fail before a complete, decoder-compatible cache has been written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CacheEncodeError {
+    /// The allocator rejected scratch or output storage.
+    Allocation(AllocFailure),
+    /// The decoder limits the number of cache entries.
+    TooManyEntries(usize),
+    /// A publicly inserted program cannot be represented in the cache.
+    InvalidEntry,
+}
+
+impl From<AllocFailure> for CacheEncodeError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
 }
 
 /// Errors returned by [`SuperoptCache::decode_bytes`] (zero-trust validation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CacheDecodeError {
+    /// The allocator rejected storage for the bounded entry count.
+    Allocation(AllocFailure),
     /// Input buffer is shorter than the minimum header + BLAKE3 seal (`44` bytes) or truncated mid-entry.
     Truncated,
     /// Header magic does not equal `b"BSO1"`.
@@ -422,6 +527,7 @@ pub enum CacheDecodeError {
 impl fmt::Display for CacheDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CacheDecodeError::Allocation(error) => write!(f, "superopt cache allocation: {error}"),
             CacheDecodeError::Truncated => write!(f, "superopt cache bytes are truncated"),
             CacheDecodeError::BadMagic => write!(f, "superopt cache magic is not BSO1"),
             CacheDecodeError::BadDigest => write!(f, "superopt cache BLAKE3 integrity digest mismatch"),
@@ -440,7 +546,7 @@ impl fmt::Display for CacheDecodeError {
 impl core::error::Error for CacheDecodeError {}
 
 /// Persistent, content-addressed BLAKE3 cache mapping canonical DAG digests (`[u8; 32]`) to
-/// verified synthesized rewrites.
+/// synthesis results. Neither the public insertion API nor the integrity seal proves equivalence.
 #[derive(Debug)]
 pub struct SuperoptCache<A: Allocator> {
     entries: Map<[u8; 32], CachedRewrite, BuildKeyHasher, A>,
@@ -484,50 +590,51 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
 
     /// Deterministically encodes all cache entries into `BSO1` format with a trailing 32-byte
     /// BLAKE3 integrity seal (Rule 25: sorted by digest so output bytes never depend on map order).
-    pub fn encode_bytes(&self, alloc: A) -> Vec<u8, A> {
-        let mut items: Vec<([u8; 32], CachedRewrite), A> =
-            Vec::with_capacity_in(self.entries.len(), alloc);
-        for (&digest, &rewrite) in self.entries.iter() {
-            items.push((digest, rewrite));
+    /// Release the returned bytes with the same allocator.
+    pub fn encode_bytes(&self, scratch: Alloc<'_>) -> Result<Vec<u8>, CacheEncodeError> {
+        let len = self.entries.len();
+        if len > MAX_CACHE_ENTRIES {
+            return Err(CacheEncodeError::TooManyEntries(len));
+        }
+        let mut items = crate::guard_vec(Vec::new(), scratch);
+        with alloc = scratch {
+            items.try_extend_from_iter(self.entries.iter().map(|(&key, &value)| (key, value)))?;
         }
         items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let count = to_u32(items.len());
-        let mut out: Vec<u8, A> = Vec::with_capacity_in(44 + items.len().saturating_mul(48), alloc);
-        out.extend_from_slice(&CACHE_MAGIC);
-        out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-
-        for &(digest, rewrite) in items.as_slice() {
-            out.extend_from_slice(&digest);
-            match rewrite {
-                CachedRewrite::NoImprovement => {
-                    out.push(0);
-                }
-                CachedRewrite::Better(prog) => {
-                    out.push(1);
-                    out.push(prog.num_inputs);
-                    out.push(prog.len);
-                    out.push(prog.bits);
-                    out.extend_from_slice(&prog.cost.to_le_bytes());
-                    let n = usize::from(prog.len).min(MAX_SYNTH_LEN);
-                    for i in 0..n {
-                        if let Some(inst) = prog.insts.get(i) {
-                            out.push(inst.op.to_byte());
-                            out.push(inst.a);
-                            out.push(inst.b);
-                            out.extend_from_slice(&inst.imm.to_le_bytes());
+        let mut out = crate::guard_vec(Vec::new(), scratch);
+        out.try_reserve_exact(44 + len * 48)?;
+        with alloc = scratch {
+            out.try_extend_from_slice(&CACHE_MAGIC)?;
+            out.try_extend_from_slice(&CACHE_VERSION.to_le_bytes())?;
+            out.try_extend_from_slice(&to_u32(len).to_le_bytes())?;
+            for &(digest, rewrite) in items.as_slice() {
+                out.try_extend_from_slice(&digest)?;
+                match rewrite {
+                    CachedRewrite::NoImprovement => out.try_extend_from_slice(&[0])?,
+                    CachedRewrite::Better(prog) => {
+                        let inputs = usize::from(prog.num_inputs);
+                        let insts = prog.insts.get(..usize::from(prog.len)).ok_or(CacheEncodeError::InvalidEntry)?;
+                        if inputs > MAX_DAG_INPUTS || insts.is_empty() || !matches!(prog.bits, 32 | 64) {
+                            return Err(CacheEncodeError::InvalidEntry);
+                        }
+                        out.try_extend_from_slice(&[1, prog.num_inputs, prog.len, prog.bits])?;
+                        out.try_extend_from_slice(&prog.cost.to_le_bytes())?;
+                        for (i, inst) in insts.iter().enumerate() {
+                            if !inst.valid_operands(inputs + i) {
+                                return Err(CacheEncodeError::InvalidEntry);
+                            }
+                            out.try_extend_from_slice(&[inst.op.to_byte(), inst.a, inst.b])?;
+                            out.try_extend_from_slice(&inst.imm.to_le_bytes())?;
                         }
                     }
                 }
             }
+            let mut h = Blake3Hasher::new(CACHE_SEAL_DOMAIN);
+            h.update(out.as_slice());
+            out.try_extend_from_slice(&h.finish().0)?;
         }
-
-        let mut h = Blake3Hasher::new(CACHE_SEAL_DOMAIN);
-        h.update(out.as_slice());
-        let seal = h.finish().0;
-        out.extend_from_slice(&seal);
-        out
+        Ok(out.into_inner())
     }
 
     /// Zero-trust bounds-checked decoder for `BSO1` superoptimizer cache bytes (Rule 26 round-trip).
@@ -559,16 +666,22 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
             return Err(CacheDecodeError::UnsupportedVersion(version));
         }
         let count_u32 = read_u32_le(payload, &mut pos).ok_or(CacheDecodeError::Truncated)?;
-        let count = usize::try_from(count_u32).map_err(|_| CacheDecodeError::TooManyEntries(count_u32))?;
+        let Ok(count) = usize::try_from(count_u32) else {
+            return Err(CacheDecodeError::TooManyEntries(count_u32));
+        };
         if count > MAX_CACHE_ENTRIES {
             return Err(CacheDecodeError::TooManyEntries(count_u32));
         }
 
-        let mut entries = Map::new(MapOpts {
+        // Even a negative entry needs a digest and a one-byte tag.
+        if count > payload.len().saturating_sub(pos) / 33 {
+            return Err(CacheDecodeError::Truncated);
+        }
+        let mut entries = Map::try_new(MapOpts {
             hasher: BuildKeyHasher::default(),
             alloc,
             capacity: Some(count),
-        });
+        }).map_err(CacheDecodeError::Allocation)?;
 
         for _ in 0..count {
             let digest = read_digest(payload, &mut pos).ok_or(CacheDecodeError::Truncated)?;
@@ -593,22 +706,12 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
                         let a = read_u8(payload, &mut pos).ok_or(CacheDecodeError::Truncated)?;
                         let b = read_u8(payload, &mut pos).ok_or(CacheDecodeError::Truncated)?;
                         let imm = read_u64_le(payload, &mut pos).ok_or(CacheDecodeError::Truncated)?;
-                        let avail = num_inputs.saturating_add(u8::try_from(i).unwrap_or(u8::MAX));
-                        match op.arity() {
-                            0 => {}
-                            1 => {
-                                if a >= avail {
-                                    return Err(CacheDecodeError::InvalidEntry);
-                                }
-                            }
-                            _ => {
-                                if a >= avail || b >= avail {
-                                    return Err(CacheDecodeError::InvalidEntry);
-                                }
-                            }
+                        let inst = SynthInst { op, a, b, imm };
+                        if !inst.valid_operands(usize::from(num_inputs) + i) {
+                            return Err(CacheDecodeError::InvalidEntry);
                         }
                         if let Some(slot) = insts.get_mut(i) {
-                            *slot = SynthInst { op, a, b, imm };
+                            *slot = inst;
                         }
                     }
                     CachedRewrite::Better(SynthProg { num_inputs, len, bits, cost, insts })
@@ -699,7 +802,7 @@ fn read_digest(bytes: &[u8], pos: &mut usize) -> Option<[u8; 32]> {
 // Machine-Aware E-Graph (`MachENode`, `UnionFind`, `MachEGraph`)
 // ============================================================================
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum MachENode {
     /// External LIR value (block param, load, call, or value from a dominating block).
     Var(u32),
@@ -719,9 +822,27 @@ enum MachENode {
     Select(EId, EId, EId),
 }
 
+// Normalize either order of a logical right shift paired with a left shift.
+fn opposite_shifts(a: MachENode, b: MachENode) -> Option<(EId, EId, EId, EId)> {
+    match (a, b) {
+        (MachENode::Binary(Op::Lshr, x, k1), MachENode::Binary(Op::Shl, y, k2))
+        | (MachENode::Binary(Op::Shl, y, k2), MachENode::Binary(Op::Lshr, x, k1)) => {
+            Some((x, k1, y, k2))
+        }
+        (
+            MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+            | MachENode::Zext(..) | MachENode::Binary(..) | MachENode::Icmp(..)
+            | MachENode::Select(..),
+            MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+            | MachENode::Zext(..) | MachENode::Binary(..) | MachENode::Icmp(..)
+            | MachENode::Select(..),
+        ) => None,
+    }
+}
+
 impl MachENode {
     #[inline]
-    fn canonicalize(self, uf: &mut UnionFind<impl Allocator>) -> Self {
+    fn canonicalize(self, uf: &mut UnionFind<'_>) -> Self {
         match self {
             MachENode::Var(v) => MachENode::Var(v),
             MachENode::Const(c) => MachENode::Const(c),
@@ -764,19 +885,25 @@ impl MachENode {
     }
 }
 
-pub(super) struct UnionFind<A: Allocator> {
-    parent: Vec<EId, A>,
+pub(super) struct UnionFind<'a> {
+    parent: GuardedVec<'a, EId>,
+    size: GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator> UnionFind<A> {
-    pub(super) fn new(cap: usize, alloc: A) -> Self {
-        Self { parent: Vec::with_capacity_in(cap, alloc) }
+impl<'a> UnionFind<'a> {
+    pub(super) fn new(cap: usize, alloc: Alloc<'a>) -> Self {
+        let cap = cap.min(usize::MAX / 2 / core::mem::size_of::<EId>());
+        Self {
+            parent: scratch_vec(cap, alloc),
+            size: scratch_vec(cap, alloc),
+        }
     }
 
     #[inline]
     pub(super) fn make_set(&mut self) -> EId {
         let id = to_u32(self.parent.len());
         self.parent.push(id);
+        self.size.push(1);
         id
     }
 
@@ -813,36 +940,73 @@ impl<A: Allocator> UnionFind<A> {
         if ra == rb {
             return ra;
         }
-        // Deterministic canonical leader: always pick the smaller class id (Rule 25).
-        let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        // Component weight never shrinks when reindex removes duplicate nodes.
+        let sa = at(&self.size, to_idx(ra));
+        let sb = at(&self.size, to_idx(rb));
+        let (keep, drop) = if sa > sb || (sa == sb && ra < rb) {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
         set_at(&mut self.parent, to_idx(drop), keep);
+        set_at(&mut self.size, to_idx(keep), sa + sb);
         keep
     }
 }
 
-struct MachEClass<A: Allocator> {
-    ty: Ty,
-    bits: u32,
-    nodes: Vec<MachENode, A>,
-    const_val: Option<u64>,
+pub(super) struct EClass<'a, N> {
+    pub(super) ty: Ty,
+    pub(super) bits: u32,
+    pub(super) nodes: GuardedVec<'a, N>,
+    pub(super) const_val: Option<u64>,
 }
 
-struct MachEGraph<A: Allocator> {
-    uf: UnionFind<A>,
-    classes: Vec<MachEClass<A>, A>,
+/// The owner of a stored node is always resolved through union-find.
+/// Rebuild the index after operand classes change. Each distinct typed
+/// node survives once, and every discarded copy implies an exact union.
+pub(super) fn reindex<N: Copy + Eq + core::hash::Hash, A: Allocator>(
+    uf: &mut UnionFind<'_>,
+    classes: &mut [EClass<'_, N>],
+    owners: &mut Map<(Ty, N), EId, FixedState, A>,
+    merges: &mut GuardedVec<'_, (EId, EId)>,
+    canonicalize: impl Fn(N, &mut UnionFind<'_>) -> N,
+) {
+    owners.clear();
+    merges.clear();
+    for (i, class) in classes.iter_mut().enumerate() {
+        let id = to_u32(i);
+        let ty = class.ty;
+        class.nodes.retain_mut(|node| {
+            *node = canonicalize(*node, uf);
+            let key = (ty, *node);
+            if let Some(&first) = owners.get(&key) {
+                if first != id {
+                    merges.push((first, id));
+                }
+                return false;
+            }
+            let _ = owners.insert(key, id);
+            true
+        });
+    }
+}
+
+struct MachEGraph<'a, A: Allocator> {
+    uf: UnionFind<'a>,
+    classes: GuardedVec<'a, EClass<'a, MachENode>>,
+    owners: Map<(Ty, MachENode), EId, FixedState, A>,
     total_nodes: u32,
     max_nodes: u32,
-    alloc: A,
 }
 
-impl<A: Allocator + Copy> MachEGraph<A> {
-    fn new(max_nodes: u32, alloc: A) -> Self {
+impl<'a, A: Allocator + Copy> MachEGraph<'a, A> {
+    fn new(max_nodes: u32, alloc: A, scratch: Alloc<'a>) -> Self {
         Self {
-            uf: UnionFind::new(64, alloc),
-            classes: Vec::with_capacity_in(64, alloc),
+            uf: UnionFind::new(64, scratch),
+            classes: scratch_vec(64, scratch),
+            owners: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
             total_nodes: 0,
             max_nodes,
-            alloc,
         }
     }
 
@@ -865,29 +1029,22 @@ impl<A: Allocator + Copy> MachEGraph<A> {
 
     fn add(&mut self, node: MachENode, ty: Ty, bits: u32) -> Option<EId> {
         let canon = node.canonicalize(&mut self.uf);
-        for id in 0..self.classes.len() {
-            let id_e = to_u32(id);
-            if self.uf.find(id_e) != id_e {
-                continue;
-            }
-            if let Some(cls) = self.classes.get(id)
-                && cls.ty == ty
-                && cls.nodes.scan_for(&canon).is_some()
-            {
-                return Some(id_e);
-            }
+        if let Some(&id) = self.owners.get(&(ty, canon)) {
+            return Some(self.uf.find(id));
         }
         if self.total_nodes >= self.max_nodes {
             return None;
         }
         let id = self.uf.make_set();
-        let mut nodes = Vec::with_capacity_in(4, self.alloc);
+        let mut nodes = scratch_vec(4, self.classes.1);
         nodes.push(canon);
+        let _ = self.owners.insert((ty, canon), id);
         let const_val = match canon {
             MachENode::Const(c) => Some(c & mask_of(bits)),
-            _ => None,
+            MachENode::Var(..) | MachENode::Unary(..) | MachENode::Zext(..)
+            | MachENode::Binary(..) | MachENode::Icmp(..) | MachENode::Select(..) => None,
         };
-        self.classes.push(MachEClass { ty, bits, nodes, const_val });
+        self.classes.push(EClass { ty, bits, nodes, const_val });
         self.total_nodes = self.total_nodes.saturating_add(1);
         Some(id)
     }
@@ -906,76 +1063,38 @@ impl<A: Allocator + Copy> MachEGraph<A> {
         let keep = self.uf.union(ra, rb);
         let drop = if keep == ra { rb } else { ra };
         let drop_const = self.classes.get(to_idx(drop)).and_then(|c| c.const_val);
-        if let Some(kc) = self.classes.get_mut(to_idx(keep))
-            && kc.const_val.is_none()
-        {
-            kc.const_val = drop_const;
+        if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
+            kc.const_val = kc.const_val.or(drop_const);
         }
-        let mut moved: Vec<MachENode, A> = Vec::new_in(self.alloc);
+        let mut moved = scratch_vec(0, self.classes.1);
         if let Some(dc) = self.classes.get_mut(to_idx(drop)) {
             core::mem::swap(&mut moved, &mut dc.nodes);
         }
         if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
-            for n in moved {
-                if kc.nodes.scan_for(&n).is_none() {
-                    kc.nodes.push(n);
-                }
+            // Deduplication can reverse the ordering of the live buffer sizes.
+            if moved.len() > kc.nodes.len() {
+                core::mem::swap(&mut moved, &mut kc.nodes);
             }
+            with alloc = kc.nodes.1 { kc.nodes.extend_from_slice(moved.as_slice()) };
         }
         true
     }
 
     fn rebuild(&mut self) {
+        let mut merges = scratch_vec(0, self.classes.1);
         for _ in 0..64 {
-            let mut merged_any = false;
-            for cid in 0..self.classes.len() {
-                let cid_e = to_u32(cid);
-                if self.uf.find(cid_e) != cid_e {
-                    continue;
-                }
-                let mut i = 0usize;
-                while let Some(old) = self.classes.get(cid).and_then(|c| c.nodes.get(i).copied()) {
-                    let new = old.canonicalize(&mut self.uf);
-                    if new != old {
-                        if let Some(cls) = self.classes.get_mut(cid) {
-                            if cls.nodes.scan_for(&new).is_some() {
-                                let _ = cls.nodes.remove_swap(i);
-                                continue;
-                            }
-                            set_at(&mut cls.nodes, i, new);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            'outer: for i in 0..self.classes.len() {
-                let i_e = to_u32(i);
-                if self.uf.find(i_e) != i_e {
-                    continue;
-                }
-                let Some(ty_i) = self.classes.get(i).map(|c| c.ty) else {
-                    continue;
-                };
-                for j in (i + 1)..self.classes.len() {
-                    let j_e = to_u32(j);
-                    if self.uf.find(j_e) != j_e {
-                        continue;
-                    }
-                    let overlap = match (self.classes.get(i), self.classes.get(j)) {
-                        (Some(ci), Some(cj)) if cj.ty == ty_i => {
-                            ci.nodes.iter().any(|n| cj.nodes.scan_for(n).is_some())
-                        }
-                        _ => false,
-                    };
-                    if overlap {
-                        let _ = self.union(i_e, j_e);
-                        merged_any = true;
-                        break 'outer;
-                    }
-                }
-            }
-            if !merged_any {
+            reindex(
+                &mut self.uf,
+                &mut self.classes,
+                &mut self.owners,
+                &mut merges,
+                MachENode::canonicalize,
+            );
+            if merges.is_empty() {
                 break;
+            }
+            for &(a, b) in merges.as_slice() {
+                self.union(a, b);
             }
         }
     }
@@ -1027,7 +1146,7 @@ fn try_update_choice(cur: &mut Option<BestChoice>, cost: u32, node: MachENode, f
 /// Evaluates the minimum Apple M5 port cost of realizing `node` in e-class `cid`, considering all
 /// AArch64 single-instruction fused patterns available across its child e-classes.
 fn evaluate_m5_node<A: Allocator + Copy>(
-    eg: &MachEGraph<A>,
+    eg: &MachEGraph<'_, A>,
     cid: EId,
     node: MachENode,
     bits: u32,
@@ -1131,22 +1250,24 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                                 } else {
                                     None
                                 };
-                                if let Some(ri) = inc_src
-                                    && ri != cid
-                                {
-                                    let total = cc
-                                        .saturating_add(other_cost)
-                                        .saturating_add(class_cost(best, ri))
-                                        .saturating_add(model.fused_alu);
-                                    try_update_choice(
-                                        &mut out,
-                                        total,
-                                        node,
-                                        FusedPattern::One { slot, node: bn },
-                                    );
+                                if let Some(ri) = inc_src {
+                                    if ri != cid {
+                                        let total = cc
+                                            .saturating_add(other_cost)
+                                            .saturating_add(class_cost(best, ri))
+                                            .saturating_add(model.fused_alu);
+                                        try_update_choice(
+                                            &mut out,
+                                            total,
+                                            node,
+                                            FusedPattern::One { slot, node: bn },
+                                        );
+                                    }
                                 }
                             }
-                            _ => {}
+                            MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+                            | MachENode::Zext(..) | MachENode::Binary(..) | MachENode::Icmp(..)
+                            | MachENode::Select(..) => {}
                         }
                     }
                 }
@@ -1172,8 +1293,8 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                 FusedPattern::None,
             );
 
-            match op {
-                Op::Add => {
+            match machine_op(op) {
+                MachineOp::Add => {
                     // Immediate `add rd, rn, #imm12`: constant folds for free!
                     if const_b.is_some_and(|v| v <= 4095) {
                         try_update_choice(
@@ -1228,13 +1349,16 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                                             );
                                         }
                                     }
-                                    _ => {}
+                                    MachENode::Var(..) | MachENode::Const(..)
+                                    | MachENode::Unary(..) | MachENode::Zext(..)
+                                    | MachENode::Binary(..) | MachENode::Icmp(..)
+                                    | MachENode::Select(..) => {}
                                 }
                             }
                         }
                     }
                 }
-                Op::Sub => {
+                MachineOp::Sub => {
                     if const_b.is_some_and(|v| v <= 4095) {
                         try_update_choice(
                             &mut out,
@@ -1279,12 +1403,14 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                                         );
                                     }
                                 }
-                                _ => {}
+                                MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+                                | MachENode::Zext(..) | MachENode::Binary(..)
+                                | MachENode::Icmp(..) | MachENode::Select(..) => {}
                             }
                         }
                     }
                 }
-                Op::And | Op::Or | Op::Xor => {
+                MachineOp::And | MachineOp::Or | MachineOp::Xor => {
                     // Logical bitmask immediate (`and`/`orr`/`eor rd, rn, #bitmask`): 0 extra const cost!
                     if const_b.is_some_and(|v| AppleM5PortModel::is_bitmask_imm(v, bits)) {
                         try_update_choice(
@@ -1342,7 +1468,10 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                                             );
                                         }
                                     }
-                                    _ => {}
+                                    MachENode::Var(..) | MachENode::Const(..)
+                                    | MachENode::Unary(..) | MachENode::Zext(..)
+                                    | MachENode::Binary(..) | MachENode::Icmp(..)
+                                    | MachENode::Select(..) => {}
                                 }
                             }
                         }
@@ -1350,23 +1479,23 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                     // Fused `ubfx` (`(x >> lsb) & ((1 << width) - 1)`): 100 units single instruction!
                     if op == Op::And {
                         for &(slot, shift_r, mask_val) in &[(0u8, ra, const_b), (1u8, rb, const_a)] {
-                            if mask_val.is_some_and(|m| AppleM5PortModel::is_low_bitmask(m, bits))
-                                && let Some(cls) = eg.classes.get(to_idx(shift_r))
-                            {
-                                for &cn in cls.nodes.as_slice() {
-                                    if let MachENode::Binary(Op::Lshr, sx, sk) = cn {
-                                        let rsx = eg.uf.find_ro(sx);
-                                        if rsx != cid
-                                            && eg.class_const(sk).is_some_and(|k| k < u64::from(bits))
-                                        {
-                                            let total = class_cost(best, rsx)
-                                                .saturating_add(model.fused_alu);
-                                            try_update_choice(
-                                                &mut out,
-                                                total,
-                                                node,
-                                                FusedPattern::One { slot, node: cn },
-                                            );
+                            if mask_val.is_some_and(|m| AppleM5PortModel::is_low_bitmask(m, bits)) {
+                                if let Some(cls) = eg.classes.get(to_idx(shift_r)) {
+                                    for &cn in cls.nodes.as_slice() {
+                                        if let MachENode::Binary(Op::Lshr, sx, sk) = cn {
+                                            let rsx = eg.uf.find_ro(sx);
+                                            if rsx != cid
+                                                && eg.class_const(sk).is_some_and(|k| k < u64::from(bits))
+                                            {
+                                                let total = class_cost(best, rsx)
+                                                    .saturating_add(model.fused_alu);
+                                                try_update_choice(
+                                                    &mut out,
+                                                    total,
+                                                    node,
+                                                    FusedPattern::One { slot, node: cn },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1377,89 +1506,76 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                     // (`(x & !mask) | (y & mask)` for low bitmask `mask`): 100 units single cycle!
                     // Note: `x == y` is intentionally excluded from `extr` so canonical single-op
                     // `Op::Rotr(x, k)` (100) strictly beats `(x >> k) | (x << (W - k))` (200).
-                    if op == Op::Or
-                        && let (Some(cls_a), Some(cls_b)) =
+                    if op == Op::Or {
+                        if let (Some(cls_a), Some(cls_b)) =
                             (eg.classes.get(to_idx(ra)), eg.classes.get(to_idx(rb)))
-                    {
-                        let width_mask = mask_of(bits);
-                        for &an in cls_a.nodes.as_slice() {
-                            for &bn in cls_b.nodes.as_slice() {
-                                let extr_pair = match (an, bn) {
-                                    (
-                                        MachENode::Binary(Op::Lshr, x, k1),
-                                        MachENode::Binary(Op::Shl, y, k2),
-                                    )
-                                    | (
-                                        MachENode::Binary(Op::Shl, y, k2),
-                                        MachENode::Binary(Op::Lshr, x, k1),
-                                    ) => Some((x, k1, y, k2)),
-                                    _ => None,
-                                };
-                                if let Some((x, k1, y, k2)) = extr_pair {
-                                    let rx = eg.uf.find_ro(x);
-                                    let ry = eg.uf.find_ro(y);
-                                    if rx != ry
-                                        && rx != cid
-                                        && ry != cid
-                                        && let (Some(v1), Some(v2)) =
-                                            (eg.class_const(k1), eg.class_const(k2))
-                                        && v1 > 0
-                                        && v2 > 0
-                                        && v1.saturating_add(v2) == u64::from(bits)
-                                    {
-                                        let total = class_cost(best, rx)
-                                            .saturating_add(class_cost(best, ry))
-                                            .saturating_add(model.fused_alu);
-                                        try_update_choice(
-                                            &mut out,
-                                            total,
-                                            node,
-                                            FusedPattern::Two { left: an, right: bn },
-                                        );
+                        {
+                            let width_mask = mask_of(bits);
+                            for &an in child_candidates(cls_a.nodes.as_slice()) {
+                                for &bn in child_candidates(cls_b.nodes.as_slice()) {
+                                    let extr_pair = opposite_shifts(an, bn);
+                                    if let Some((x, k1, y, k2)) = extr_pair {
+                                        let rx = eg.uf.find_ro(x);
+                                        let ry = eg.uf.find_ro(y);
+                                        if rx != ry && rx != cid && ry != cid {
+                                            if let (Some(v1), Some(v2)) =
+                                                (eg.class_const(k1), eg.class_const(k2))
+                                            {
+                                                if v1 > 0 && v2 > 0 && v1.saturating_add(v2) == u64::from(bits) {
+                                                    let total = class_cost(best, rx)
+                                                        .saturating_add(class_cost(best, ry))
+                                                        .saturating_add(model.fused_alu);
+                                                    try_update_choice(
+                                                        &mut out,
+                                                        total,
+                                                        node,
+                                                        FusedPattern::Two { left: an, right: bn },
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                                if let (
-                                    MachENode::Binary(Op::And, x1, x2),
-                                    MachENode::Binary(Op::And, y1, y2),
-                                ) = (an, bn)
-                                {
-                                    let mx = if let Some(c) = eg.class_const(x2) {
-                                        Some((eg.uf.find_ro(x1), c))
-                                    } else if let Some(c) = eg.class_const(x1) {
-                                        Some((eg.uf.find_ro(x2), c))
-                                    } else {
-                                        None
-                                    };
-                                    let my = if let Some(c) = eg.class_const(y2) {
-                                        Some((eg.uf.find_ro(y1), c))
-                                    } else if let Some(c) = eg.class_const(y1) {
-                                        Some((eg.uf.find_ro(y2), c))
-                                    } else {
-                                        None
-                                    };
-                                    if let (Some((rx, cmx)), Some((ry, cmy))) = (mx, my)
-                                        && rx != cid
-                                        && ry != cid
-                                        && (cmx ^ cmy) == width_mask
-                                        && (AppleM5PortModel::is_low_bitmask(cmx, bits)
-                                            || AppleM5PortModel::is_low_bitmask(cmy, bits))
+                                    if let (
+                                        MachENode::Binary(Op::And, x1, x2),
+                                        MachENode::Binary(Op::And, y1, y2),
+                                    ) = (an, bn)
                                     {
-                                        let total = class_cost(best, rx)
-                                            .saturating_add(class_cost(best, ry))
-                                            .saturating_add(model.fused_alu);
-                                        try_update_choice(
-                                            &mut out,
-                                            total,
-                                            node,
-                                            FusedPattern::Two { left: an, right: bn },
-                                        );
+                                        let mx = if let Some(c) = eg.class_const(x2) {
+                                            Some((eg.uf.find_ro(x1), c))
+                                        } else if let Some(c) = eg.class_const(x1) {
+                                            Some((eg.uf.find_ro(x2), c))
+                                        } else {
+                                            None
+                                        };
+                                        let my = if let Some(c) = eg.class_const(y2) {
+                                            Some((eg.uf.find_ro(y1), c))
+                                        } else if let Some(c) = eg.class_const(y1) {
+                                            Some((eg.uf.find_ro(y2), c))
+                                        } else {
+                                            None
+                                        };
+                                        if let (Some((rx, cmx)), Some((ry, cmy))) = (mx, my) {
+                                            if rx != cid && ry != cid && (cmx ^ cmy) == width_mask && (AppleM5PortModel::is_low_bitmask(cmx, bits)
+                                                || AppleM5PortModel::is_low_bitmask(cmy, bits))
+                                            {
+                                                let total = class_cost(best, rx)
+                                                    .saturating_add(class_cost(best, ry))
+                                                    .saturating_add(model.fused_alu);
+                                                try_update_choice(
+                                                    &mut out,
+                                                    total,
+                                                    node,
+                                                    FusedPattern::Two { left: an, right: bn },
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                Op::Shl | Op::Lshr | Op::Ashr | Op::Rotr => {
+                MachineOp::Shl | MachineOp::Lshr | MachineOp::Ashr | MachineOp::Rotr => {
                     // Immediate shift/rotate (`lsl`/`lsr`/`asr`/`ror #k`): shift constant costs 0!
                     if const_b.is_some() {
                         try_update_choice(
@@ -1470,7 +1586,10 @@ fn evaluate_m5_node<A: Allocator + Copy>(
                         );
                     }
                 }
-                _ => {}
+                MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Mul | MachineOp::Neg | MachineOp::Udiv | MachineOp::Sdiv | MachineOp::Urem
+                | MachineOp::Srem | MachineOp::Not | MachineOp::Rotl | MachineOp::Umulhi | MachineOp::Smulhi | MachineOp::Umin | MachineOp::Umax
+                | MachineOp::Smin | MachineOp::Smax | MachineOp::Clz | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev
+                | MachineOp::Icmp | MachineOp::Select | MachineOp::Zext | MachineOp::Other => {}
             }
         }
     }
@@ -1479,14 +1598,14 @@ fn evaluate_m5_node<A: Allocator + Copy>(
 }
 
 /// Computes minimum M5-port-cost [`BestChoice`] for every active e-class via bounded Bellman-Ford.
-fn extract_best<A: Allocator + Copy>(
-    eg: &MachEGraph<A>,
+fn extract_best<'a, A: Allocator + Copy>(
+    eg: &MachEGraph<'_, A>,
     limit_classes: usize,
     model: &AppleM5PortModel,
-    alloc: A,
-) -> Vec<Option<BestChoice>, A> {
+    wave_alloc: Alloc<'a>,
+) -> GuardedVec<'a, Option<BestChoice>> {
     let n = limit_classes.min(eg.classes.len());
-    let mut best: Vec<Option<BestChoice>, A> = filled(n, None, &alloc);
+    let mut best = scratch_filled(n, None, wave_alloc);
 
     for _ in 0..16 {
         let mut changed = false;
@@ -1542,12 +1661,38 @@ const fn udiv_exact_magic(c: u64, bits: u32) -> Option<(u64, u64)> {
     }
 }
 
+/// Limit optional pattern discovery to 16 witnesses per operand (256 pairs).
+/// Every parent still participates in saturation and cost extraction.
+#[inline]
+fn child_candidates(nodes: &[MachENode]) -> &[MachENode] {
+    nodes.get(..16).unwrap_or(nodes)
+}
+
 /// Runs one deterministic round of AArch64-aware equality saturation rules over `eg`.
-fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
-    let wave_allocator = blaze_own::Erased::new(eg.alloc);
-    let wave_alloc = wave_allocator.handle();
-    let mut unions: Vec<(EId, EId), A> = Vec::new_in(eg.alloc);
+fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<'_, A>) -> u32 {
+    if eg.at_budget() {
+        return 0;
+    }
+    let mut unions = scratch_vec(0, eg.classes.1);
     let num_classes = eg.classes.len();
+
+    // Unions are deferred until the round ends. Newly added classes cannot
+    // be children of existing nodes, so share one immutable snapshot.
+    let node_cap = to_idx(eg.total_nodes).min(usize::MAX / 2 / core::mem::size_of::<MachENode>());
+    let mut nodes = scratch_vec(node_cap, eg.classes.1);
+    let offset_cap = num_classes.saturating_add(1).min(usize::MAX / 2 / core::mem::size_of::<usize>());
+    let mut offsets = scratch_vec(offset_cap, eg.classes.1);
+    offsets.push(0usize);
+    for class in eg.classes.as_slice() {
+        with alloc = eg.classes.1 { nodes.extend_from_slice(class.nodes.as_slice()) };
+        offsets.push(nodes.len());
+    }
+    let class_nodes = |id: EId| {
+        offsets.get(to_idx(id)..).and_then(|bounds| {
+            let [lo, hi, ..] = bounds else { return None };
+            nodes.get(*lo..*hi)
+        }).unwrap_or(&[])
+    };
 
     for cid in 0..num_classes {
         if eg.at_budget() {
@@ -1557,18 +1702,12 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
         if eg.uf.find(cid_e) != cid_e {
             continue;
         }
-        let Some((ty, bits, node_len)) = eg.classes.get(cid).map(|c| (c.ty, c.bits, c.nodes.len()))
-        else {
+        let Some((ty, bits)) = eg.classes.get(cid).map(|c| (c.ty, c.bits)) else {
             continue;
         };
         let mask = mask_of(bits);
 
-        let mut snap: Vec<MachENode, A> = Vec::with_capacity_in(node_len, eg.alloc);
-        if let Some(cls) = eg.classes.get(cid) {
-            snap.extend_from_slice(cls.nodes.as_slice());
-        }
-
-        for node in snap {
+        for &node in class_nodes(cid_e) {
             if eg.at_budget() {
                 break;
             }
@@ -1577,34 +1716,30 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                 MachENode::Unary(op, a) => {
                     let ra = eg.uf.find(a);
                     // Constant fold unary op.
-                    if let Some(ca) = eg.class_const(ra) {
-                        let res = trunc_u64(unary(op, u128::from(ca), bits)) & mask;
+                    if let Some(value) = eg.class_const(ra).and_then(|ca| unary(op, u128::from(ca), bits)) {
+                        let res = trunc_u64(value) & mask;
                         if let Some(c_id) = eg.add(MachENode::Const(res), ty, bits) {
                             unions.push((cid_e, c_id));
                         }
                     }
-                    let mut inner: Vec<MachENode, A> = Vec::new_in(eg.alloc);
-                    if let Some(cls) = eg.classes.get(to_idx(ra)) {
-                        inner.extend_from_slice(cls.nodes.as_slice());
-                    }
-                    for in_node in inner {
+                    for &in_node in child_candidates(class_nodes(ra)) {
                         if eg.at_budget() {
                             break;
                         }
-                        match (op, in_node) {
+                        match (machine_op(op), in_node) {
                             // Involutions: `not(not(x)) -> x`, `neg(neg(x)) -> x`.
-                            (Op::Not, MachENode::Unary(Op::Not, x))
-                            | (Op::Neg, MachENode::Unary(Op::Neg, x)) => {
+                            (MachineOp::Not, MachENode::Unary(Op::Not, x))
+                            | (MachineOp::Neg, MachENode::Unary(Op::Neg, x)) => {
                                 unions.push((cid_e, x));
                             }
                             // `neg(sub(a, b)) -> sub(b, a)`.
-                            (Op::Neg, MachENode::Binary(Op::Sub, x, y)) => {
+                            (MachineOp::Neg, MachENode::Binary(Op::Sub, x, y)) => {
                                 if let Some(s) = eg.add(MachENode::Binary(Op::Sub, y, x), ty, bits) {
                                     unions.push((cid_e, s));
                                 }
                             }
                             // `not(icmp(cond, x, y)) -> icmp(invert(cond), x, y)` on `i1`.
-                            (Op::Not, MachENode::Icmp(cond, x, y)) if ty == Ty::I1 => {
+                            (MachineOp::Not, MachENode::Icmp(cond, x, y)) if ty == Ty::I1 => {
                                 if let Some(inv) =
                                     eg.add(MachENode::Icmp(cond.invert(), x, y), ty, bits)
                                 {
@@ -1612,24 +1747,34 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 }
                             }
                             // `not(xor(x, y)) -> xor(x, not(y))` (exposes `eon`!).
-                            (Op::Not, MachENode::Binary(Op::Xor, x, y)) => {
-                                if let Some(ny) = eg.add(MachENode::Unary(Op::Not, y), ty, bits)
-                                    && let Some(e) =
-                                        eg.add(MachENode::Binary(Op::Xor, x, ny), ty, bits)
+                            (MachineOp::Not, MachENode::Binary(Op::Xor, x, y)) => {
+                                if let Some(e) = eg.add(MachENode::Unary(Op::Not, y), ty, bits)
+                                    .and_then(|ny| eg.add(MachENode::Binary(Op::Xor, x, ny), ty, bits))
                                 {
                                     unions.push((cid_e, e));
                                 }
                             }
-                            _ => {}
+                            (
+                                MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Add | MachineOp::Sub | MachineOp::Mul
+                                | MachineOp::Neg | MachineOp::Udiv | MachineOp::Sdiv | MachineOp::Urem | MachineOp::Srem | MachineOp::And
+                                | MachineOp::Or | MachineOp::Xor | MachineOp::Not | MachineOp::Shl | MachineOp::Lshr | MachineOp::Ashr
+                                | MachineOp::Rotl | MachineOp::Rotr | MachineOp::Umulhi | MachineOp::Smulhi | MachineOp::Umin
+                                | MachineOp::Umax | MachineOp::Smin | MachineOp::Smax | MachineOp::Clz | MachineOp::Ctz
+                                | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev | MachineOp::Icmp | MachineOp::Select
+                                | MachineOp::Zext | MachineOp::Other,
+                                MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+                                | MachENode::Zext(..) | MachENode::Binary(..)
+                                | MachENode::Icmp(..) | MachENode::Select(..),
+                            ) => {}
                         }
                     }
                 }
                 MachENode::Zext(a) => {
                     let ra = eg.uf.find(a);
-                    if let Some(ca) = eg.class_const(ra)
-                        && let Some(c_id) = eg.add(MachENode::Const(ca & mask), ty, bits)
-                    {
-                        unions.push((cid_e, c_id));
+                    if let Some(ca) = eg.class_const(ra) {
+                        if let Some(c_id) = eg.add(MachENode::Const(ca & mask), ty, bits) {
+                            unions.push((cid_e, c_id));
+                        }
                     }
                 }
                 MachENode::Icmp(cond, a, b) => {
@@ -1671,45 +1816,30 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                         unions.push((cid_e, rt));
                     } else {
                         // `Select(c, 1, 0) -> Zext(c)`.
-                        if eg.class_const(rt) == Some(1)
-                            && eg.class_const(rf) == Some(0)
-                            && let Some(zx) = eg.add(MachENode::Zext(rc), ty, bits)
-                        {
-                            unions.push((cid_e, zx));
+                        if eg.class_const(rt) == Some(1) && eg.class_const(rf) == Some(0) {
+                            if let Some(zx) = eg.add(MachENode::Zext(rc), ty, bits) {
+                                unions.push((cid_e, zx));
+                            }
                         }
                         // `Select(c, x + 1, x) <-> Add(x, Zext(c))` (lets M5 cost model choose `csinc` vs `add+zext`).
-                        let mut t_nodes = blaze_own::LinearGuard::new(
-                            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                            move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
-                        );
-                        if let Some(cls) = eg.classes.get(to_idx(rt)) {
-                            with alloc = wave_alloc { t_nodes.extend_from_slice(cls.nodes.as_slice()) };
-                        }
-                        for &tn in t_nodes.as_slice() {
+                        for &tn in child_candidates(class_nodes(rt)) {
                             if let MachENode::Binary(Op::Add, x, y) = tn {
                                 let rx = eg.uf.find(x);
                                 let ry = eg.uf.find(y);
                                 let is_inc_rf = (rx == rf && eg.class_const(ry) == Some(1))
                                     || (ry == rf && eg.class_const(rx) == Some(1));
-                                if is_inc_rf
-                                    && let Some(zx) = eg.add(MachENode::Zext(rc), ty, bits)
-                                    && let Some(sum) =
-                                        eg.add(MachENode::Binary(Op::Add, rf, zx), ty, bits)
-                                {
-                                    unions.push((cid_e, sum));
+                                if is_inc_rf {
+                                    if let Some(sum) = eg.add(MachENode::Zext(rc), ty, bits)
+                                        .and_then(|zx| eg.add(MachENode::Binary(Op::Add, rf, zx), ty, bits))
+                                    {
+                                        unions.push((cid_e, sum));
+                                    }
                                 }
                             }
                         }
 
                         // Inspect condition class for `Not(c)` and `Icmp(cond, a, b)` -> `smin`/`smax`/`umin`/`umax`!
-                        let mut c_nodes = blaze_own::LinearGuard::new(
-                            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                            move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
-                        );
-                        if let Some(cls) = eg.classes.get(to_idx(rc)) {
-                            with alloc = wave_alloc { c_nodes.extend_from_slice(cls.nodes.as_slice()) };
-                        }
-                        for &cn in c_nodes.as_slice() {
+                        for &cn in child_candidates(class_nodes(rc)) {
                             if eg.at_budget() {
                                 break;
                             }
@@ -1771,7 +1901,9 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                         }
                                     }
                                 }
-                                _ => {}
+                                MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+                                | MachENode::Zext(..) | MachENode::Binary(..)
+                                | MachENode::Select(..) => {}
                             }
                         }
                     }
@@ -1783,43 +1915,43 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                     let cb = eg.class_const(rb);
 
                     // 1. Exact constant folding via `blaze_lir::arith::binary`.
-                    if let (Some(va), Some(vb)) = (ca, cb)
-                        && let Ok(res) = binary(op, u128::from(va), u128::from(vb), bits)
-                        && let Some(c_id) = eg.add(MachENode::Const(trunc_u64(res) & mask), ty, bits)
-                    {
-                        unions.push((cid_e, c_id));
+                    if let (Some(va), Some(vb)) = (ca, cb) {
+                        if let Ok(res) = binary(op, u128::from(va), u128::from(vb), bits) {
+                            if let Some(c_id) = eg.add(MachENode::Const(trunc_u64(res) & mask), ty, bits) {
+                                unions.push((cid_e, c_id));
+                            }
+                        }
                     }
 
                     // 2. Local algebraic identities & strength reduction.
-                    match op {
-                        Op::Add => {
+                    match machine_op(op) {
+                        MachineOp::Add => {
                             if cb == Some(0) {
                                 unions.push((cid_e, ra));
                             } else if ca == Some(0) {
                                 unions.push((cid_e, rb));
                             } else if ra == rb {
-                                if let Some(one) = eg.add(MachENode::Const(1), ty, bits)
-                                    && let Some(sh) =
-                                        eg.add(MachENode::Binary(Op::Shl, ra, one), ty, bits)
+                                if let Some(sh) = eg.add(MachENode::Const(1), ty, bits)
+                                    .and_then(|one| eg.add(MachENode::Binary(Op::Shl, ra, one), ty, bits))
                                 {
                                     unions.push((cid_e, sh));
                                 }
                             }
                         }
-                        Op::Sub => {
+                        MachineOp::Sub => {
                             if cb == Some(0) {
                                 unions.push((cid_e, ra));
                             } else if ra == rb {
                                 if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
                                 }
-                            } else if ca == Some(0)
-                                && let Some(neg) = eg.add(MachENode::Unary(Op::Neg, rb), ty, bits)
-                            {
-                                unions.push((cid_e, neg));
+                            } else if ca == Some(0) {
+                                if let Some(neg) = eg.add(MachENode::Unary(Op::Neg, rb), ty, bits) {
+                                    unions.push((cid_e, neg));
+                                }
                             }
                         }
-                        Op::Mul => {
+                        MachineOp::Mul => {
                             if ca == Some(0) || cb == Some(0) {
                                 if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
@@ -1845,39 +1977,34 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                         }
                                     } else if c > 1 && c.is_power_of_two() {
                                         let k = c.trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) =
-                                                eg.add(MachENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) =
-                                                eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits)
-                                        {
-                                            unions.push((cid_e, sh));
+                                        if k < bits {
+                                            if let Some(sh) = eg.add(MachENode::Const(u64::from(k)), ty, bits)
+                                                .and_then(|kc| eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits))
+                                            {
+                                                unions.push((cid_e, sh));
+                                            }
                                         }
                                     } else if c > 2 && (c - 1).is_power_of_two() {
                                         // `x * (2^k + 1) -> add(x, shl(x, k))` = ONE M5 `add_lsl` (100 units)!
                                         let k = (c - 1).trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) =
-                                                eg.add(MachENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) =
-                                                eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits)
-                                            && let Some(sum) =
-                                                eg.add(MachENode::Binary(Op::Add, x, sh), ty, bits)
-                                        {
-                                            unions.push((cid_e, sum));
+                                        if k < bits {
+                                            if let Some(sum) = eg.add(MachENode::Const(u64::from(k)), ty, bits)
+                                                .and_then(|kc| eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits))
+                                                .and_then(|sh| eg.add(MachENode::Binary(Op::Add, x, sh), ty, bits))
+                                            {
+                                                unions.push((cid_e, sum));
+                                            }
                                         }
                                     } else if c >= 7 && c < u64::MAX && (c + 1).is_power_of_two() {
                                         // `x * (2^k - 1) -> sub(shl(x, k), x)` (200 units vs `mul` 260)!
                                         let k = (c + 1).trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) =
-                                                eg.add(MachENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) =
-                                                eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits)
-                                            && let Some(diff) =
-                                                eg.add(MachENode::Binary(Op::Sub, sh, x), ty, bits)
-                                        {
-                                            unions.push((cid_e, diff));
+                                        if k < bits {
+                                            if let Some(diff) = eg.add(MachENode::Const(u64::from(k)), ty, bits)
+                                                .and_then(|kc| eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits))
+                                                .and_then(|sh| eg.add(MachENode::Binary(Op::Sub, sh, x), ty, bits))
+                                            {
+                                                unions.push((cid_e, diff));
+                                            }
                                         }
                                     } else if neg_c >= 7
                                         && neg_c < u64::MAX
@@ -1885,15 +2012,13 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                     {
                                         // `x * -(2^k - 1) -> sub(x, shl(x, k))` = ONE M5 `sub_lsl` (100 units)!
                                         let k = (neg_c + 1).trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) =
-                                                eg.add(MachENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) =
-                                                eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits)
-                                            && let Some(diff) =
-                                                eg.add(MachENode::Binary(Op::Sub, x, sh), ty, bits)
-                                        {
-                                            unions.push((cid_e, diff));
+                                        if k < bits {
+                                            if let Some(diff) = eg.add(MachENode::Const(u64::from(k)), ty, bits)
+                                                .and_then(|kc| eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits))
+                                                .and_then(|sh| eg.add(MachENode::Binary(Op::Sub, x, sh), ty, bits))
+                                            {
+                                                unions.push((cid_e, diff));
+                                            }
                                         }
                                     } else if c > 4 && (c & 1) == 0 {
                                         // `x * ((2^k + 1) << m)` e.g. 6, 10, 12, 18, 20, 24, 36 -> `(x + (x << k)) << m`
@@ -1901,92 +2026,81 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                         let odd = c >> m;
                                         if odd > 2 && (odd - 1).is_power_of_two() {
                                             let k = (odd - 1).trailing_zeros();
-                                            if k < bits
-                                                && m < bits
-                                                && let (Some(kc), Some(mc)) = (
+                                            if k < bits && m < bits {
+                                                if let (Some(kc), Some(mc)) = (
                                                     eg.add(MachENode::Const(u64::from(k)), ty, bits),
                                                     eg.add(MachENode::Const(u64::from(m)), ty, bits),
                                                 )
-                                                && let Some(sh1) = eg.add(
-                                                    MachENode::Binary(Op::Shl, x, kc),
-                                                    ty,
-                                                    bits,
-                                                )
-                                                && let Some(sum) = eg.add(
-                                                    MachENode::Binary(Op::Add, x, sh1),
-                                                    ty,
-                                                    bits,
-                                                )
-                                                && let Some(sh2) = eg.add(
-                                                    MachENode::Binary(Op::Shl, sum, mc),
-                                                    ty,
-                                                    bits,
-                                                )
-                                            {
-                                                unions.push((cid_e, sh2));
+                                                {
+                                                    if let Some(sh2) = eg.add(MachENode::Binary(Op::Shl, x, kc), ty, bits)
+                                                        .and_then(|sh1| eg.add(MachENode::Binary(Op::Add, x, sh1), ty, bits))
+                                                        .and_then(|sum| eg.add(MachENode::Binary(Op::Shl, sum, mc), ty, bits))
+                                                    {
+                                                        unions.push((cid_e, sh2));
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                        Op::Udiv => {
+                        MachineOp::Udiv => {
                             if let Some(c) = cb {
                                 if c == 1 {
                                     unions.push((cid_e, ra));
                                 } else if c > 1 && c.is_power_of_two() {
                                     let k = c.trailing_zeros();
-                                    if k < bits
-                                        && let Some(kc) =
-                                            eg.add(MachENode::Const(u64::from(k)), ty, bits)
-                                        && let Some(sh) =
-                                            eg.add(MachENode::Binary(Op::Lshr, ra, kc), ty, bits)
-                                    {
-                                        unions.push((cid_e, sh));
+                                    if k < bits {
+                                        if let Some(sh) = eg.add(MachENode::Const(u64::from(k)), ty, bits)
+                                            .and_then(|kc| eg.add(MachENode::Binary(Op::Lshr, ra, kc), ty, bits))
+                                        {
+                                            unions.push((cid_e, sh));
+                                        }
                                     }
-                                } else if let Some((magic, shift)) = udiv_exact_magic(c, bits)
-                                    && let (Some(mc), Some(sc)) = (
+                                } else if let Some((magic, shift)) = udiv_exact_magic(c, bits) {
+                                    if let (Some(mc), Some(sc)) = (
                                         eg.add(MachENode::Const(magic), ty, bits),
                                         eg.add(MachENode::Const(shift), ty, bits),
                                     )
-                                    && let Some(hi) =
-                                        eg.add(MachENode::Binary(Op::Umulhi, ra, mc), ty, bits)
-                                    && let Some(q) =
-                                        eg.add(MachENode::Binary(Op::Lshr, hi, sc), ty, bits)
-                                {
-                                    unions.push((cid_e, q));
+                                    {
+                                        if let Some(q) = eg.add(MachENode::Binary(Op::Umulhi, ra, mc), ty, bits)
+                                            .and_then(|hi| eg.add(MachENode::Binary(Op::Lshr, hi, sc), ty, bits))
+                                        {
+                                            unions.push((cid_e, q));
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Op::Urem => {
+                        MachineOp::Urem => {
                             if let Some(c) = cb {
                                 if c == 1 {
                                     if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
                                         unions.push((cid_e, z));
                                     }
                                 } else if c > 1 && c.is_power_of_two() {
-                                    if let Some(mc) = eg.add(MachENode::Const(c - 1), ty, bits)
-                                        && let Some(and) =
-                                            eg.add(MachENode::Binary(Op::And, ra, mc), ty, bits)
+                                    if let Some(and) = eg.add(MachENode::Const(c - 1), ty, bits)
+                                        .and_then(|mc| eg.add(MachENode::Binary(Op::And, ra, mc), ty, bits))
                                     {
                                         unions.push((cid_e, and));
                                     }
                                 }
                             }
                         }
-                        Op::Sdiv => {
+                        MachineOp::Sdiv => {
                             if cb == Some(1) {
                                 unions.push((cid_e, ra));
                             }
                         }
-                        Op::Srem => {
-                            if cb == Some(1)
-                                && let Some(z) = eg.add(MachENode::Const(0), ty, bits)
-                            {
-                                unions.push((cid_e, z));
+                        MachineOp::Srem => {
+                            if cb == Some(1) {
+                                if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
+                                    unions.push((cid_e, z));
+                                }
                             }
                         }
-                        Op::And => {
+                        MachineOp::And => {
                             if ca == Some(0) || cb == Some(0) {
                                 if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
@@ -1997,7 +2111,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 unions.push((cid_e, rb));
                             }
                         }
-                        Op::Or => {
+                        MachineOp::Or => {
                             if ca == Some(mask) || cb == Some(mask) {
                                 if let Some(m) = eg.add(MachENode::Const(mask), ty, bits) {
                                     unions.push((cid_e, m));
@@ -2008,7 +2122,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 unions.push((cid_e, rb));
                             }
                         }
-                        Op::Xor => {
+                        MachineOp::Xor => {
                             if ra == rb {
                                 if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
@@ -2022,20 +2136,20 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 if let Some(nt) = eg.add(MachENode::Unary(Op::Not, ra), ty, bits) {
                                     unions.push((cid_e, nt));
                                 }
-                            } else if ca == Some(mask)
-                                && let Some(nt) = eg.add(MachENode::Unary(Op::Not, rb), ty, bits)
-                            {
-                                unions.push((cid_e, nt));
+                            } else if ca == Some(mask) {
+                                if let Some(nt) = eg.add(MachENode::Unary(Op::Not, rb), ty, bits) {
+                                    unions.push((cid_e, nt));
+                                }
                             }
                         }
-                        Op::Shl | Op::Lshr | Op::Ashr | Op::Rotr => {
-                            if let Some(sh) = cb
-                                && (sh % u64::from(bits)) == 0
-                            {
-                                unions.push((cid_e, ra));
+                        MachineOp::Shl | MachineOp::Lshr | MachineOp::Ashr | MachineOp::Rotr => {
+                            if let Some(sh) = cb {
+                                if (sh % u64::from(bits)) == 0 {
+                                    unions.push((cid_e, ra));
+                                }
                             }
                         }
-                        Op::Rotl => {
+                        MachineOp::Rotl => {
                             if let Some(sh) = cb {
                                 let k = sh % u64::from(bits);
                                 if k == 0 {
@@ -2043,71 +2157,51 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 } else {
                                     // AArch64 has native `ror`, not `rol`: `rotl(x, k) -> rotr(x, W - k)`.
                                     let rk = u64::from(bits) - k;
-                                    if let Some(rkc) = eg.add(MachENode::Const(rk), ty, bits)
-                                        && let Some(rr) =
-                                            eg.add(MachENode::Binary(Op::Rotr, ra, rkc), ty, bits)
+                                    if let Some(rr) = eg.add(MachENode::Const(rk), ty, bits)
+                                        .and_then(|rkc| eg.add(MachENode::Binary(Op::Rotr, ra, rkc), ty, bits))
                                     {
                                         unions.push((cid_e, rr));
                                     }
                                 }
                             }
                         }
-                        Op::Smin | Op::Smax | Op::Umin | Op::Umax => {
+                        MachineOp::Smin | MachineOp::Smax | MachineOp::Umin | MachineOp::Umax => {
                             if ra == rb {
                                 unions.push((cid_e, ra));
                             }
                         }
-                        _ => {}
+                        MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Neg | MachineOp::Not | MachineOp::Umulhi
+                        | MachineOp::Smulhi | MachineOp::Clz | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev
+                        | MachineOp::Icmp | MachineOp::Select | MachineOp::Zext | MachineOp::Other => {}
                     }
 
                     // 3. Structural multi-node AArch64 machine rewrites.
-                    let mut a_nodes = blaze_own::LinearGuard::new(
-                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                        move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
-                    );
-                    let mut b_nodes = blaze_own::LinearGuard::new(
-                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                        move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
-                    );
-                    if let Some(cls) = eg.classes.get(to_idx(ra)) {
-                        with alloc = wave_alloc { a_nodes.extend_from_slice(cls.nodes.as_slice()) };
-                    }
-                    if let Some(cls) = eg.classes.get(to_idx(rb)) {
-                        with alloc = wave_alloc { b_nodes.extend_from_slice(cls.nodes.as_slice()) };
-                    }
+                    let a_nodes = child_candidates(class_nodes(ra));
+                    let b_nodes = child_candidates(class_nodes(rb));
 
                     // 3a. Rotate discovery: `(x >> k1) |/^/+ (x << k2)` where `k1 + k2 == bits` -> `Rotr(x, k1)`!
                     if matches!(op, Op::Or | Op::Xor | Op::Add) {
-                        for &an in a_nodes.as_slice() {
+                        for &an in a_nodes {
                             if eg.at_budget() {
                                 break;
                             }
-                            for &bn in b_nodes.as_slice() {
-                                let rot_pair = match (an, bn) {
-                                    (
-                                        MachENode::Binary(Op::Lshr, x1, k1),
-                                        MachENode::Binary(Op::Shl, x2, k2),
-                                    )
-                                    | (
-                                        MachENode::Binary(Op::Shl, x2, k2),
-                                        MachENode::Binary(Op::Lshr, x1, k1),
-                                    ) => Some((x1, k1, x2, k2)),
-                                    _ => None,
-                                };
+                            for &bn in b_nodes {
+                                let rot_pair = opposite_shifts(an, bn);
                                 if let Some((x1, k1, x2, k2)) = rot_pair {
                                     let rx1 = eg.uf.find(x1);
                                     let rx2 = eg.uf.find(x2);
-                                    if rx1 == rx2
-                                        && let (Some(v1), Some(v2)) =
+                                    if rx1 == rx2 {
+                                        if let (Some(v1), Some(v2)) =
                                             (eg.class_const(k1), eg.class_const(k2))
-                                        && v1 > 0
-                                        && v2 > 0
-                                        && v1.saturating_add(v2) == u64::from(bits)
-                                        && let Some(kc) = eg.add(MachENode::Const(v1), ty, bits)
-                                        && let Some(rot) =
-                                            eg.add(MachENode::Binary(Op::Rotr, rx1, kc), ty, bits)
-                                    {
-                                        unions.push((cid_e, rot));
+                                        {
+                                            if v1 > 0 && v2 > 0 && v1.saturating_add(v2) == u64::from(bits) {
+                                                if let Some(rot) = eg.add(MachENode::Const(v1), ty, bits)
+                                                    .and_then(|kc| eg.add(MachENode::Binary(Op::Rotr, rx1, kc), ty, bits))
+                                                {
+                                                    unions.push((cid_e, rot));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2118,39 +2212,34 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                     //     for `Add`, `Xor`, `And`, `Or`, `Mul`.
                     if matches!(op, Op::Add | Op::Xor | Op::And | Op::Or | Op::Mul) {
                         // `(x op c1) op c2 -> x op (c1 op c2)`.
-                        for &(inner_nodes, outer_c) in &[(a_nodes.as_slice(), cb), (b_nodes.as_slice(), ca)] {
+                        for &(inner_nodes, outer_c) in &[(a_nodes, cb), (b_nodes, ca)] {
                             if let Some(c2) = outer_c {
-                                for &in_n in inner_nodes.as_slice() {
+                                for &in_n in inner_nodes {
                                     if eg.at_budget() {
                                         break;
                                     }
-                                    if let MachENode::Binary(iop, x, y) = in_n
-                                        && iop == op
-                                    {
-                                        let rx = eg.uf.find(x);
-                                        let ry = eg.uf.find(y);
-                                        let folded = if let Some(c1) = eg.class_const(ry) {
-                                            Some((rx, c1))
-                                        } else if let Some(c1) = eg.class_const(rx) {
-                                            Some((ry, c1))
-                                        } else {
-                                            None
-                                        };
-                                        if let Some((var_e, c1)) = folded
-                                            && let Ok(c12) =
-                                                binary(op, u128::from(c1), u128::from(c2), bits)
-                                            && let Some(c_id) = eg.add(
-                                                MachENode::Const(trunc_u64(c12) & mask),
-                                                ty,
-                                                bits,
-                                            )
-                                            && let Some(re) = eg.add(
-                                                MachENode::Binary(op, var_e, c_id),
-                                                ty,
-                                                bits,
-                                            )
-                                        {
-                                            unions.push((cid_e, re));
+                                    if let MachENode::Binary(iop, x, y) = in_n {
+                                        if iop == op {
+                                            let rx = eg.uf.find(x);
+                                            let ry = eg.uf.find(y);
+                                            let folded = if let Some(c1) = eg.class_const(ry) {
+                                                Some((rx, c1))
+                                            } else if let Some(c1) = eg.class_const(rx) {
+                                                Some((ry, c1))
+                                            } else {
+                                                None
+                                            };
+                                            if let Some((var_e, c1)) = folded {
+                                                if let Ok(c12) =
+                                                    binary(op, u128::from(c1), u128::from(c2), bits)
+                                                {
+                                                    if let Some(re) = eg.add(MachENode::Const(trunc_u64(c12) & mask), ty, bits)
+                                                        .and_then(|c_id| eg.add(MachENode::Binary(op, var_e, c_id), ty, bits))
+                                                    {
+                                                        unions.push((cid_e, re));
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2160,33 +2249,29 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                         // Reassociate shifted/rotated operand to outer RHS so `add+lsl` / `eor+ror` fuses!
                         // `(a op shift(b, k)) op c -> (a op c) op shift(b, k)`.
                         if matches!(op, Op::Add | Op::Xor | Op::Or | Op::And) {
-                            for &(inner_nodes, other_r) in &[(a_nodes.as_slice(), rb), (b_nodes.as_slice(), ra)] {
-                                for &in_n in inner_nodes.as_slice() {
+                            for &(inner_nodes, other_r) in &[(a_nodes, rb), (b_nodes, ra)] {
+                                for &in_n in inner_nodes {
                                     if eg.at_budget() {
                                         break;
                                     }
-                                    if let MachENode::Binary(iop, x, y) = in_n
-                                        && iop == op
-                                    {
-                                        let rx = eg.uf.find(x);
-                                        let ry = eg.uf.find(y);
-                                        let x_has_shift = has_const_shift_or_rot(eg, rx, op);
-                                        let y_has_shift = has_const_shift_or_rot(eg, ry, op);
-                                        if y_has_shift && !x_has_shift {
-                                            if let Some(ac) =
-                                                eg.add(MachENode::Binary(op, rx, other_r), ty, bits)
-                                                && let Some(re) =
-                                                    eg.add(MachENode::Binary(op, ac, ry), ty, bits)
-                                            {
-                                                unions.push((cid_e, re));
-                                            }
-                                        } else if x_has_shift && !y_has_shift {
-                                            if let Some(ac) =
-                                                eg.add(MachENode::Binary(op, ry, other_r), ty, bits)
-                                                && let Some(re) =
-                                                    eg.add(MachENode::Binary(op, ac, rx), ty, bits)
-                                            {
-                                                unions.push((cid_e, re));
+                                    if let MachENode::Binary(iop, x, y) = in_n {
+                                        if iop == op {
+                                            let rx = eg.uf.find(x);
+                                            let ry = eg.uf.find(y);
+                                            let x_has_shift = has_const_shift_or_rot(eg, rx, op);
+                                            let y_has_shift = has_const_shift_or_rot(eg, ry, op);
+                                            if y_has_shift && !x_has_shift {
+                                                if let Some(re) = eg.add(MachENode::Binary(op, rx, other_r), ty, bits)
+                                                    .and_then(|ac| eg.add(MachENode::Binary(op, ac, ry), ty, bits))
+                                                {
+                                                    unions.push((cid_e, re));
+                                                }
+                                            } else if x_has_shift && !y_has_shift {
+                                                if let Some(re) = eg.add(MachENode::Binary(op, ry, other_r), ty, bits)
+                                                    .and_then(|ac| eg.add(MachENode::Binary(op, ac, rx), ty, bits))
+                                                {
+                                                    unions.push((cid_e, re));
+                                                }
                                             }
                                         }
                                     }
@@ -2196,65 +2281,67 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                     }
 
                     // 3c. Op-specific structural rewrites.
-                    match op {
-                        Op::Add => {
+                    match machine_op(op) {
+                        MachineOp::Add => {
                             // `Add(Not(x), 1) -> Neg(x)`.
                             if cb == Some(1) {
-                                for &an in a_nodes.as_slice() {
-                                    if let MachENode::Unary(Op::Not, x) = an
-                                        && let Some(ng) =
+                                for &an in a_nodes {
+                                    if let MachENode::Unary(Op::Not, x) = an {
+                                        if let Some(ng) =
                                             eg.add(MachENode::Unary(Op::Neg, x), ty, bits)
-                                    {
-                                        unions.push((cid_e, ng));
+                                        {
+                                            unions.push((cid_e, ng));
+                                        }
                                     }
                                 }
                             }
                             if ca == Some(1) {
-                                for &bn in b_nodes.as_slice() {
-                                    if let MachENode::Unary(Op::Not, x) = bn
-                                        && let Some(ng) =
+                                for &bn in b_nodes {
+                                    if let MachENode::Unary(Op::Not, x) = bn {
+                                        if let Some(ng) =
                                             eg.add(MachENode::Unary(Op::Neg, x), ty, bits)
-                                    {
-                                        unions.push((cid_e, ng));
+                                        {
+                                            unions.push((cid_e, ng));
+                                        }
                                     }
                                 }
                             }
                             // `Add(x, Zext(c)) <-> Select(c, x + 1, x)` (exposes AArch64 `csinc`!).
-                            for &(z_nodes, base_r) in &[(b_nodes.as_slice(), ra), (a_nodes.as_slice(), rb)] {
-                                for &zn in z_nodes.as_slice() {
-                                    if let MachENode::Zext(c_i1) = zn
-                                        && eg.class_ty_bits(c_i1) == Some((Ty::I1, 1))
-                                        && let Some(one) = eg.add(MachENode::Const(1), ty, bits)
-                                        && let Some(inc) =
-                                            eg.add(MachENode::Binary(Op::Add, base_r, one), ty, bits)
-                                        && let Some(sel) =
-                                            eg.add(MachENode::Select(c_i1, inc, base_r), ty, bits)
-                                    {
-                                        unions.push((cid_e, sel));
+                            for &(z_nodes, base_r) in &[(b_nodes, ra), (a_nodes, rb)] {
+                                for &zn in z_nodes {
+                                    if let MachENode::Zext(c_i1) = zn {
+                                        if eg.class_ty_bits(c_i1) == Some((Ty::I1, 1)) {
+                                            if let Some(sel) = eg.add(MachENode::Const(1), ty, bits)
+                                                .and_then(|one| eg.add(MachENode::Binary(Op::Add, base_r, one), ty, bits))
+                                                .and_then(|inc| eg.add(MachENode::Select(c_i1, inc, base_r), ty, bits))
+                                            {
+                                                unions.push((cid_e, sel));
+                                            }
+                                        }
                                     }
                                 }
                             }
                             // Cancellation: `(x - y) + y -> x`.
-                            for &an in a_nodes.as_slice() {
-                                if let MachENode::Binary(Op::Sub, x, y) = an
-                                    && eg.uf.find(y) == rb
-                                {
-                                    unions.push((cid_e, x));
+                            for &an in a_nodes {
+                                if let MachENode::Binary(Op::Sub, x, y) = an {
+                                    if eg.uf.find(y) == rb {
+                                        unions.push((cid_e, x));
+                                    }
                                 }
                             }
-                            for &bn in b_nodes.as_slice() {
-                                if let MachENode::Binary(Op::Sub, x, y) = bn
-                                    && eg.uf.find(y) == ra
-                                {
-                                    unions.push((cid_e, x));
+                            for &bn in b_nodes {
+                                if let MachENode::Binary(Op::Sub, x, y) = bn {
+                                    if eg.uf.find(y) == ra {
+                                        unions.push((cid_e, x));
+                                    }
                                 }
                             }
                             // Distributive factoring: `(x * c) + (y * c) -> (x + y) * c`, `(x << k) + (y << k) -> (x + y) << k`.
-                            factor_add_sub(eg, cid_e, Op::Add, a_nodes.as_slice(), b_nodes.as_slice(), ty, bits, &mut unions);
+                            factor_add_sub(eg, cid_e, Op::Add, a_nodes, b_nodes, ty, bits, &mut unions);
                         }
-                        Op::Sub => {
+                        MachineOp::Sub => {
                             // Cancellation: `(x + y) - y -> x`, `x - (x - y) -> y`.
-                            for &an in a_nodes.as_slice() {
+                            for &an in a_nodes {
                                 if let MachENode::Binary(Op::Add, x, y) = an {
                                     if eg.uf.find(y) == rb {
                                         unions.push((cid_e, x));
@@ -2263,106 +2350,106 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                     }
                                 }
                             }
-                            for &bn in b_nodes.as_slice() {
-                                if let MachENode::Binary(Op::Sub, x, y) = bn
-                                    && eg.uf.find(x) == ra
-                                {
-                                    unions.push((cid_e, y));
+                            for &bn in b_nodes {
+                                if let MachENode::Binary(Op::Sub, x, y) = bn {
+                                    if eg.uf.find(x) == ra {
+                                        unions.push((cid_e, y));
+                                    }
                                 }
                             }
-                            factor_add_sub(eg, cid_e, Op::Sub, a_nodes.as_slice(), b_nodes.as_slice(), ty, bits, &mut unions);
+                            factor_add_sub(eg, cid_e, Op::Sub, a_nodes, b_nodes, ty, bits, &mut unions);
                         }
-                        Op::And => {
+                        MachineOp::And => {
                             // De Morgan: `(!x) & (!y) -> !(x | y)`.
-                            for &an in a_nodes.as_slice() {
+                            for &an in a_nodes {
                                 if let MachENode::Unary(Op::Not, x) = an {
                                     let rx = eg.uf.find(x);
-                                    if rx == rb
-                                        && let Some(z) = eg.add(MachENode::Const(0), ty, bits)
-                                    {
-                                        unions.push((cid_e, z));
+                                    if rx == rb {
+                                        if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
+                                            unions.push((cid_e, z));
+                                        }
                                     }
-                                    for &bn in b_nodes.as_slice() {
-                                        if let MachENode::Unary(Op::Not, y) = bn
-                                            && let Some(or_xy) =
-                                                eg.add(MachENode::Binary(Op::Or, x, y), ty, bits)
-                                            && let Some(not_or) =
-                                                eg.add(MachENode::Unary(Op::Not, or_xy), ty, bits)
-                                        {
-                                            unions.push((cid_e, not_or));
+                                    for &bn in b_nodes {
+                                        if let MachENode::Unary(Op::Not, y) = bn {
+                                            if let Some(not_or) = eg.add(MachENode::Binary(Op::Or, x, y), ty, bits)
+                                                .and_then(|or_xy| eg.add(MachENode::Unary(Op::Not, or_xy), ty, bits))
+                                            {
+                                                unions.push((cid_e, not_or));
+                                            }
                                         }
                                     }
                                 }
                             }
-                            for &bn in b_nodes.as_slice() {
-                                if let MachENode::Unary(Op::Not, y) = bn
-                                    && eg.uf.find(y) == ra
-                                    && let Some(z) = eg.add(MachENode::Const(0), ty, bits)
-                                {
-                                    unions.push((cid_e, z));
+                            for &bn in b_nodes {
+                                if let MachENode::Unary(Op::Not, y) = bn {
+                                    if eg.uf.find(y) == ra {
+                                        if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
+                                            unions.push((cid_e, z));
+                                        }
+                                    }
                                 }
                                 // Absorption: `x & (x | y) -> x`.
-                                if let MachENode::Binary(Op::Or, x, y) = bn
-                                    && (eg.uf.find(x) == ra || eg.uf.find(y) == ra)
-                                {
-                                    unions.push((cid_e, ra));
+                                if let MachENode::Binary(Op::Or, x, y) = bn {
+                                    if (eg.uf.find(x) == ra || eg.uf.find(y) == ra) {
+                                        unions.push((cid_e, ra));
+                                    }
                                 }
                             }
-                            for &an in a_nodes.as_slice() {
-                                if let MachENode::Binary(Op::Or, x, y) = an
-                                    && (eg.uf.find(x) == rb || eg.uf.find(y) == rb)
-                                {
-                                    unions.push((cid_e, rb));
+                            for &an in a_nodes {
+                                if let MachENode::Binary(Op::Or, x, y) = an {
+                                    if (eg.uf.find(x) == rb || eg.uf.find(y) == rb) {
+                                        unions.push((cid_e, rb));
+                                    }
                                 }
                             }
                         }
-                        Op::Or => {
+                        MachineOp::Or => {
                             // De Morgan: `(!x) | (!y) -> !(x & y)`.
-                            for &an in a_nodes.as_slice() {
+                            for &an in a_nodes {
                                 if let MachENode::Unary(Op::Not, x) = an {
                                     let rx = eg.uf.find(x);
-                                    if rx == rb
-                                        && let Some(m) = eg.add(MachENode::Const(mask), ty, bits)
-                                    {
-                                        unions.push((cid_e, m));
+                                    if rx == rb {
+                                        if let Some(m) = eg.add(MachENode::Const(mask), ty, bits) {
+                                            unions.push((cid_e, m));
+                                        }
                                     }
-                                    for &bn in b_nodes.as_slice() {
-                                        if let MachENode::Unary(Op::Not, y) = bn
-                                            && let Some(and_xy) =
-                                                eg.add(MachENode::Binary(Op::And, x, y), ty, bits)
-                                            && let Some(not_and) =
-                                                eg.add(MachENode::Unary(Op::Not, and_xy), ty, bits)
-                                        {
-                                            unions.push((cid_e, not_and));
+                                    for &bn in b_nodes {
+                                        if let MachENode::Unary(Op::Not, y) = bn {
+                                            if let Some(not_and) = eg.add(MachENode::Binary(Op::And, x, y), ty, bits)
+                                                .and_then(|and_xy| eg.add(MachENode::Unary(Op::Not, and_xy), ty, bits))
+                                            {
+                                                unions.push((cid_e, not_and));
+                                            }
                                         }
                                     }
                                 }
                             }
-                            for &bn in b_nodes.as_slice() {
-                                if let MachENode::Unary(Op::Not, y) = bn
-                                    && eg.uf.find(y) == ra
-                                    && let Some(m) = eg.add(MachENode::Const(mask), ty, bits)
-                                {
-                                    unions.push((cid_e, m));
+                            for &bn in b_nodes {
+                                if let MachENode::Unary(Op::Not, y) = bn {
+                                    if eg.uf.find(y) == ra {
+                                        if let Some(m) = eg.add(MachENode::Const(mask), ty, bits) {
+                                            unions.push((cid_e, m));
+                                        }
+                                    }
                                 }
                                 // Absorption: `x | (x & y) -> x`.
-                                if let MachENode::Binary(Op::And, x, y) = bn
-                                    && (eg.uf.find(x) == ra || eg.uf.find(y) == ra)
-                                {
-                                    unions.push((cid_e, ra));
+                                if let MachENode::Binary(Op::And, x, y) = bn {
+                                    if (eg.uf.find(x) == ra || eg.uf.find(y) == ra) {
+                                        unions.push((cid_e, ra));
+                                    }
                                 }
                             }
-                            for &an in a_nodes.as_slice() {
-                                if let MachENode::Binary(Op::And, x, y) = an
-                                    && (eg.uf.find(x) == rb || eg.uf.find(y) == rb)
-                                {
-                                    unions.push((cid_e, rb));
+                            for &an in a_nodes {
+                                if let MachENode::Binary(Op::And, x, y) = an {
+                                    if (eg.uf.find(x) == rb || eg.uf.find(y) == rb) {
+                                        unions.push((cid_e, rb));
+                                    }
                                 }
                             }
                         }
-                        Op::Xor => {
+                        MachineOp::Xor => {
                             // Cancellation: `(x ^ y) ^ y -> x`.
-                            for &an in a_nodes.as_slice() {
+                            for &an in a_nodes {
                                 if let MachENode::Binary(Op::Xor, x, y) = an {
                                     if eg.uf.find(y) == rb {
                                         unions.push((cid_e, x));
@@ -2372,22 +2459,23 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 }
                                 // `(!x) ^ (!y) -> x ^ y` and `(!x) ^ x -> all_ones`.
                                 if let MachENode::Unary(Op::Not, x) = an {
-                                    if eg.uf.find(x) == rb
-                                        && let Some(m) = eg.add(MachENode::Const(mask), ty, bits)
-                                    {
-                                        unions.push((cid_e, m));
+                                    if eg.uf.find(x) == rb {
+                                        if let Some(m) = eg.add(MachENode::Const(mask), ty, bits) {
+                                            unions.push((cid_e, m));
+                                        }
                                     }
-                                    for &bn in b_nodes.as_slice() {
-                                        if let MachENode::Unary(Op::Not, y) = bn
-                                            && let Some(xy) =
+                                    for &bn in b_nodes {
+                                        if let MachENode::Unary(Op::Not, y) = bn {
+                                            if let Some(xy) =
                                                 eg.add(MachENode::Binary(Op::Xor, x, y), ty, bits)
-                                        {
-                                            unions.push((cid_e, xy));
+                                            {
+                                                unions.push((cid_e, xy));
+                                            }
                                         }
                                     }
                                 }
                             }
-                            for &bn in b_nodes.as_slice() {
+                            for &bn in b_nodes {
                                 if let MachENode::Binary(Op::Xor, x, y) = bn {
                                     if eg.uf.find(y) == ra {
                                         unions.push((cid_e, x));
@@ -2395,108 +2483,100 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                         unions.push((cid_e, y));
                                     }
                                 }
-                                if let MachENode::Unary(Op::Not, y) = bn
-                                    && eg.uf.find(y) == ra
-                                    && let Some(m) = eg.add(MachENode::Const(mask), ty, bits)
-                                {
-                                    unions.push((cid_e, m));
+                                if let MachENode::Unary(Op::Not, y) = bn {
+                                    if eg.uf.find(y) == ra {
+                                        if let Some(m) = eg.add(MachENode::Const(mask), ty, bits) {
+                                            unions.push((cid_e, m));
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Op::Lshr => {
+                        MachineOp::Lshr => {
                             // `(x << k) >> k -> x & ((1 << (bits - k)) - 1)`.
-                            if let Some(k2) = cb
-                                && k2 > 0
-                                && k2 < u64::from(bits)
-                            {
-                                for &an in a_nodes.as_slice() {
-                                    if let MachENode::Binary(Op::Shl, x, k1) = an
-                                        && eg.class_const(k1) == Some(k2)
-                                    {
-                                        let keep = bits.saturating_sub(trunc_u32(k2));
-                                        let m = mask_of(keep);
-                                        if let Some(mc) = eg.add(MachENode::Const(m), ty, bits)
-                                            && let Some(and) =
-                                                eg.add(MachENode::Binary(Op::And, x, mc), ty, bits)
-                                        {
-                                            unions.push((cid_e, and));
-                                        }
-                                    } else if let MachENode::Binary(Op::Lshr, x, k1) = an
-                                        && let Some(v1) = eg.class_const(k1)
-                                        && v1 < u64::from(bits)
-                                    {
-                                        let sum = v1.saturating_add(k2);
-                                        if sum < u64::from(bits) {
-                                            if let Some(sc) = eg.add(MachENode::Const(sum), ty, bits)
-                                                && let Some(sh) = eg.add(
-                                                    MachENode::Binary(Op::Lshr, x, sc),
-                                                    ty,
-                                                    bits,
-                                                )
-                                            {
-                                                unions.push((cid_e, sh));
+                            if let Some(k2) = cb {
+                                if k2 > 0 && k2 < u64::from(bits) {
+                                    for &an in a_nodes {
+                                        if let MachENode::Binary(Op::Shl, x, k1) = an {
+                                            if eg.class_const(k1) == Some(k2) {
+                                                let keep = bits.saturating_sub(trunc_u32(k2));
+                                                let m = mask_of(keep);
+                                                if let Some(and) = eg.add(MachENode::Const(m), ty, bits)
+                                                    .and_then(|mc| eg.add(MachENode::Binary(Op::And, x, mc), ty, bits))
+                                                {
+                                                    unions.push((cid_e, and));
+                                                }
                                             }
-                                        } else if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
-                                            unions.push((cid_e, z));
+                                        } else if let MachENode::Binary(Op::Lshr, x, k1) = an {
+                                            if let Some(v1) = eg.class_const(k1) {
+                                                if v1 < u64::from(bits) {
+                                                    let sum = v1.saturating_add(k2);
+                                                    if sum < u64::from(bits) {
+                                                        if let Some(sh) = eg.add(MachENode::Const(sum), ty, bits)
+                                                            .and_then(|sc| eg.add(MachENode::Binary(Op::Lshr, x, sc), ty, bits))
+                                                        {
+                                                            unions.push((cid_e, sh));
+                                                        }
+                                                    } else if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
+                                                        unions.push((cid_e, z));
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        Op::Shl => {
+                        MachineOp::Shl => {
                             // `(x << k1) << k2 -> x << (k1 + k2)` (or `0` when `k1 + k2 >= bits`).
-                            if let Some(k2) = cb
-                                && k2 < u64::from(bits)
-                            {
-                                for &an in a_nodes.as_slice() {
-                                    if let MachENode::Binary(Op::Shl, x, k1) = an
-                                        && let Some(v1) = eg.class_const(k1)
-                                        && v1 < u64::from(bits)
-                                    {
-                                        let sum = v1.saturating_add(k2);
-                                        if sum < u64::from(bits) {
-                                            if let Some(sc) = eg.add(MachENode::Const(sum), ty, bits)
-                                                && let Some(sh) = eg.add(
-                                                    MachENode::Binary(Op::Shl, x, sc),
-                                                    ty,
-                                                    bits,
-                                                )
-                                            {
-                                                unions.push((cid_e, sh));
+                            if let Some(k2) = cb {
+                                if k2 < u64::from(bits) {
+                                    for &an in a_nodes {
+                                        if let MachENode::Binary(Op::Shl, x, k1) = an {
+                                            if let Some(v1) = eg.class_const(k1) {
+                                                if v1 < u64::from(bits) {
+                                                    let sum = v1.saturating_add(k2);
+                                                    if sum < u64::from(bits) {
+                                                        if let Some(sh) = eg.add(MachENode::Const(sum), ty, bits)
+                                                            .and_then(|sc| eg.add(MachENode::Binary(Op::Shl, x, sc), ty, bits))
+                                                        {
+                                                            unions.push((cid_e, sh));
+                                                        }
+                                                    } else if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
+                                                        unions.push((cid_e, z));
+                                                    }
+                                                }
                                             }
-                                        } else if let Some(z) = eg.add(MachENode::Const(0), ty, bits) {
-                                            unions.push((cid_e, z));
                                         }
                                     }
                                 }
                             }
                         }
-                        Op::Rotr => {
+                        MachineOp::Rotr => {
                             // `rotr(rotr(x, k1), k2) -> rotr(x, (k1 + k2) % bits)`.
                             if let Some(k2) = cb {
-                                for &an in a_nodes.as_slice() {
-                                    if let MachENode::Binary(Op::Rotr, x, k1) = an
-                                        && let Some(v1) = eg.class_const(k1)
-                                    {
-                                        let comb =
-                                            (v1 % u64::from(bits) + k2 % u64::from(bits)) % u64::from(bits);
-                                        if comb == 0 {
-                                            unions.push((cid_e, x));
-                                        } else if let Some(kc) =
-                                            eg.add(MachENode::Const(comb), ty, bits)
-                                            && let Some(rr) = eg.add(
-                                                MachENode::Binary(Op::Rotr, x, kc),
-                                                ty,
-                                                bits,
-                                            )
-                                        {
-                                            unions.push((cid_e, rr));
+                                for &an in a_nodes {
+                                    if let MachENode::Binary(Op::Rotr, x, k1) = an {
+                                        if let Some(v1) = eg.class_const(k1) {
+                                            let comb =
+                                                (v1 % u64::from(bits) + k2 % u64::from(bits)) % u64::from(bits);
+                                            if comb == 0 {
+                                                unions.push((cid_e, x));
+                                            } else if let Some(rr) = eg.add(MachENode::Const(comb), ty, bits)
+                                                .and_then(|kc| eg.add(MachENode::Binary(Op::Rotr, x, kc), ty, bits))
+                                            {
+                                                unions.push((cid_e, rr));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        _ => {}
+                        MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Mul | MachineOp::Neg | MachineOp::Udiv | MachineOp::Sdiv
+                        | MachineOp::Urem | MachineOp::Srem | MachineOp::Not | MachineOp::Ashr | MachineOp::Rotl | MachineOp::Umulhi
+                        | MachineOp::Smulhi | MachineOp::Umin | MachineOp::Umax | MachineOp::Smin | MachineOp::Smax | MachineOp::Clz
+                        | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev | MachineOp::Icmp | MachineOp::Select
+                        | MachineOp::Zext | MachineOp::Other => {}
                     }
                 }
             }
@@ -2504,7 +2584,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
     }
 
     let mut applied = 0u32;
-    for (a, b) in unions {
+    for &(a, b) in unions.as_slice() {
         if eg.union(a, b) {
             applied = applied.saturating_add(1);
         }
@@ -2516,13 +2596,13 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
 }
 
 #[inline]
-fn has_const_shift_or_rot<A: Allocator + Copy>(eg: &MachEGraph<A>, cid: EId, outer: Op) -> bool {
+fn has_const_shift_or_rot<A: Allocator + Copy>(eg: &MachEGraph<'_, A>, cid: EId, outer: Op) -> bool {
     let root = eg.uf.find_ro(cid);
     let Some(cls) = eg.classes.get(to_idx(root)) else {
         return false;
     };
     let bits = u64::from(cls.bits);
-    for &n in cls.nodes.as_slice() {
+    for &n in child_candidates(cls.nodes.as_slice()) {
         let ok = match n {
             MachENode::Binary(Op::Shl | Op::Lshr | Op::Ashr, _, k) => {
                 eg.class_const(k).is_some_and(|v| v < bits)
@@ -2530,7 +2610,9 @@ fn has_const_shift_or_rot<A: Allocator + Copy>(eg: &MachEGraph<A>, cid: EId, out
             MachENode::Binary(Op::Rotr, _, k) if matches!(outer, Op::And | Op::Or | Op::Xor) => {
                 eg.class_const(k).is_some_and(|v| v < bits)
             }
-            _ => false,
+            MachENode::Var(..) | MachENode::Const(..) | MachENode::Unary(..)
+            | MachENode::Zext(..) | MachENode::Binary(..) | MachENode::Icmp(..)
+            | MachENode::Select(..) => false,
         };
         if ok {
             return true;
@@ -2540,14 +2622,14 @@ fn has_const_shift_or_rot<A: Allocator + Copy>(eg: &MachEGraph<A>, cid: EId, out
 }
 
 fn factor_add_sub<A: Allocator + Copy>(
-    eg: &mut MachEGraph<A>,
+    eg: &mut MachEGraph<'_, A>,
     cid_e: EId,
     op: Op,
     a_nodes: &[MachENode],
     b_nodes: &[MachENode],
     ty: Ty,
     bits: u32,
-    unions: &mut Vec<(EId, EId), A>,
+    unions: &mut GuardedVec<'_, (EId, EId)>,
 ) {
     for &an in a_nodes {
         if eg.at_budget() {
@@ -2567,22 +2649,25 @@ fn factor_add_sub<A: Allocator + Copy>(
                     } else {
                         None
                     };
-                    if let Some((lhs, rhs, factor)) = common
-                        && let Some(comb) = eg.add(MachENode::Binary(op, lhs, rhs), ty, bits)
-                        && let Some(prod) = eg.add(MachENode::Binary(Op::Mul, comb, factor), ty, bits)
-                    {
-                        unions.push((cid_e, prod));
+                    if let Some((lhs, rhs, factor)) = common {
+                        if let Some(prod) = eg.add(MachENode::Binary(op, lhs, rhs), ty, bits)
+                            .and_then(|comb| eg.add(MachENode::Binary(Op::Mul, comb, factor), ty, bits))
+                        {
+                            unions.push((cid_e, prod));
+                        }
                     }
                 }
             }
         } else if let MachENode::Binary(Op::Shl, x, k1) = an {
             for &bn in b_nodes {
-                if let MachENode::Binary(Op::Shl, y, k2) = bn
-                    && k1 == k2
-                    && let Some(comb) = eg.add(MachENode::Binary(op, x, y), ty, bits)
-                    && let Some(sh) = eg.add(MachENode::Binary(Op::Shl, comb, k1), ty, bits)
-                {
-                    unions.push((cid_e, sh));
+                if let MachENode::Binary(Op::Shl, y, k2) = bn {
+                    if k1 == k2 {
+                        if let Some(sh) = eg.add(MachENode::Binary(op, x, y), ty, bits)
+                            .and_then(|comb| eg.add(MachENode::Binary(Op::Shl, comb, k1), ty, bits))
+                        {
+                            unions.push((cid_e, sh));
+                        }
+                    }
                 }
             }
         }
@@ -2610,9 +2695,10 @@ struct CanonicalDag {
 }
 
 impl CanonicalDag {
-    /// Computes the machine-independent canonical BLAKE3 digest of this DAG (Rule 25).
-    fn digest(&self) -> [u8; 32] {
+    /// A completed negative search is specific to its strict cost bound.
+    fn digest(&self, orig_cost: u32) -> [u8; 32] {
         let mut h = Blake3Hasher::new(DAG_HASH_DOMAIN);
+        h.update(&orig_cost.to_le_bytes());
         let bits_b = u8::try_from(self.bits).unwrap_or(64);
         h.update(&[bits_b, self.num_inputs, self.num_nodes]);
         let n = usize::from(self.num_nodes).min(MAX_DAG_OPS);
@@ -2722,7 +2808,7 @@ fn eval_synth_inst(inst: SynthInst, va: u64, vb: u64, orig_bits: u32, eval_bits:
         SynthOp::Ashr => {
             let sh = trunc_u32(b % u64::from(eval_bits));
             let sa = sext(u128::from(a), eval_bits);
-            trunc_u64((sa >> sh).cast_unsigned()) & m
+            trunc_u64(u128::from_le_bytes((sa >> sh).to_le_bytes())) & m
         }
         SynthOp::Rotr => {
             let sh = trunc_u32(b % u64::from(eval_bits));
@@ -2789,12 +2875,17 @@ fn eval_synth_prog(prog: &SynthProg, inputs: &[u64; MAX_DAG_INPUTS], eval_bits: 
 #[inline]
 fn prog_is_carry_automaton_eligible(prog: &SynthProg) -> bool {
     let orig_mask = mask_of(u32::from(prog.bits));
-    let n = usize::from(prog.len).min(MAX_SYNTH_LEN);
+    let n = usize::from(prog.len);
+    if n == 0 || n > MAX_SYNTH_LEN {
+        return false;
+    }
     for i in 0..n {
         let Some(inst) = prog.insts.get(i) else {
             return false;
         };
-        if !inst_in_carry_automaton_fragment(*inst, orig_mask) {
+        if !inst.valid_operands(usize::from(prog.num_inputs) + i)
+            || !inst_in_carry_automaton_fragment(*inst, orig_mask)
+        {
             return false;
         }
     }
@@ -2803,24 +2894,26 @@ fn prog_is_carry_automaton_eligible(prog: &SynthProg) -> bool {
 
 #[inline]
 fn lir_op_to_synth(op: Op) -> Option<SynthOp> {
-    match op {
-        Op::Add => Some(SynthOp::Add),
-        Op::Sub => Some(SynthOp::Sub),
-        Op::Mul => Some(SynthOp::Mul),
-        Op::And => Some(SynthOp::And),
-        Op::Or => Some(SynthOp::Or),
-        Op::Xor => Some(SynthOp::Xor),
-        Op::Shl => Some(SynthOp::Shl),
-        Op::Lshr => Some(SynthOp::Lshr),
-        Op::Ashr => Some(SynthOp::Ashr),
-        Op::Rotr => Some(SynthOp::Rotr),
-        Op::Smin => Some(SynthOp::Smin),
-        Op::Smax => Some(SynthOp::Smax),
-        Op::Umin => Some(SynthOp::Umin),
-        Op::Umax => Some(SynthOp::Umax),
-        Op::Neg => Some(SynthOp::Neg),
-        Op::Not => Some(SynthOp::Not),
-        _ => None,
+    match machine_op(op) {
+        MachineOp::Add => Some(SynthOp::Add),
+        MachineOp::Sub => Some(SynthOp::Sub),
+        MachineOp::Mul => Some(SynthOp::Mul),
+        MachineOp::And => Some(SynthOp::And),
+        MachineOp::Or => Some(SynthOp::Or),
+        MachineOp::Xor => Some(SynthOp::Xor),
+        MachineOp::Shl => Some(SynthOp::Shl),
+        MachineOp::Lshr => Some(SynthOp::Lshr),
+        MachineOp::Ashr => Some(SynthOp::Ashr),
+        MachineOp::Rotr => Some(SynthOp::Rotr),
+        MachineOp::Smin => Some(SynthOp::Smin),
+        MachineOp::Smax => Some(SynthOp::Smax),
+        MachineOp::Umin => Some(SynthOp::Umin),
+        MachineOp::Umax => Some(SynthOp::Umax),
+        MachineOp::Neg => Some(SynthOp::Neg),
+        MachineOp::Not => Some(SynthOp::Not),
+        MachineOp::Iconst | MachineOp::IconstWide | MachineOp::Udiv | MachineOp::Sdiv | MachineOp::Urem | MachineOp::Srem | MachineOp::Rotl
+        | MachineOp::Umulhi | MachineOp::Smulhi | MachineOp::Clz | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev
+        | MachineOp::Icmp | MachineOp::Select | MachineOp::Zext | MachineOp::Other => None,
     }
 }
 
@@ -2833,7 +2926,7 @@ enum Frame {
 /// Iterative post-order extraction of a small canonical pure bitvector DAG rooted at `root_cid`.
 /// Returns `None` if the DAG exceeds `MAX_DAG_OPS` ops or `MAX_DAG_INPUTS` inputs, or is trivial.
 fn extract_canonical_dag<A: Allocator + Copy>(
-    eg: &MachEGraph<A>,
+    eg: &MachEGraph<'_, A>,
     best: &[Option<BestChoice>],
     root_cid: EId,
     alloc: A,
@@ -2948,7 +3041,8 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                         with alloc = wave_alloc { stack.push(Frame::Enter(a)) };
                     }
                     // Treat `Var`, `Select`, `Zext`, or unsupported ops as opaque external leaf inputs.
-                    _ => {
+                    MachENode::Var(..) | MachENode::Unary(..) | MachENode::Zext(..)
+                    | MachENode::Binary(..) | MachENode::Icmp(..) | MachENode::Select(..) => {
                         if num_leaves >= MAX_DAG_INPUTS || visited_len >= MAX_DAG_INPUTS + MAX_DAG_OPS
                         {
                             return None;
@@ -3129,7 +3223,8 @@ const fn step_carry_bit(
             };
             (bit, 0)
         }
-        _ => (0, 0),
+        SynthOp::Mul | SynthOp::Shl | SynthOp::Lshr | SynthOp::Ashr | SynthOp::Rotr
+        | SynthOp::Smin | SynthOp::Smax | SynthOp::Umin | SynthOp::Umax => (0, 0),
     }
 }
 
@@ -3143,7 +3238,10 @@ const fn step_carry_bit(
 /// bit inputs is a **100% mathematically complete proof** of equivalence for every bit width
 /// `W >= 1` and all `2^(W * num_inputs)` concrete inputs!
 fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
-    if !dag.is_carry_automaton_eligible() || !prog_is_carry_automaton_eligible(cand) {
+    if u32::from(cand.bits) != dag.bits
+        || !dag.is_carry_automaton_eligible()
+        || !prog_is_carry_automaton_eligible(cand)
+    {
         return false;
     }
     let ni = usize::from(dag.num_inputs);
@@ -3151,8 +3249,8 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
         return false;
     }
     let d_len = usize::from(dag.num_nodes).min(MAX_DAG_OPS);
-    let c_len = usize::from(cand.len).min(MAX_SYNTH_LEN);
-    if d_len == 0 || c_len == 0 {
+    let c_len = usize::from(cand.len);
+    if d_len == 0 {
         return false;
     }
     let orig_mask = mask_of(dag.bits);
@@ -3190,7 +3288,7 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
         }
     }
 
-    // State encoding: `state = (carry_bits << 1) | (is_bit0 as u16)`, strictly `< 1024`.
+    // State encoding: `state = (carry_bits << 1) | u16::from(is_bit0)`, strictly `< 1024`.
     let mut visited = [false; 1024];
     let mut queue = [0u16; 1024];
     let mut q_head = 0usize;
@@ -3221,7 +3319,7 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
                 let va = at(&d_vals, usize::from(inst.a));
                 let vb = at(&d_vals, usize::from(inst.b));
                 let slot = at(&dag_carry_slot, i);
-                let cin = if slot == u8::MAX { 0 } else { ((carry_bits >> slot) & 1) as u8 };
+                let cin = if slot == u8::MAX { 0 } else { u8::from((carry_bits >> slot) & 1 != 0) };
                 let (out_b, cout) = step_carry_bit(*inst, va, vb, cin, is_bit0, orig_mask);
                 set_at(&mut d_vals, ni + i, out_b);
                 if slot != u8::MAX && cout != 0 {
@@ -3240,7 +3338,7 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
                 let va = at(&c_vals, usize::from(inst.a));
                 let vb = at(&c_vals, usize::from(inst.b));
                 let slot = at(&cand_carry_slot, i);
-                let cin = if slot == u8::MAX { 0 } else { ((carry_bits >> slot) & 1) as u8 };
+                let cin = if slot == u8::MAX { 0 } else { u8::from((carry_bits >> slot) & 1 != 0) };
                 let (out_b, cout) = step_carry_bit(*inst, va, vb, cin, is_bit0, orig_mask);
                 set_at(&mut c_vals, ni + i, out_b);
                 if slot != u8::MAX && cout != 0 {
@@ -3325,12 +3423,13 @@ fn eval_sig_1op(
 ///
 /// Searches strictly lower-M5-cost programs (`cost < orig_cost`) within `budget` evaluations,
 /// accepting a candidate ONLY when it passes 100% of [`verify_candidate_exact`].
+/// `None` means the search was incomplete and must not populate the cache.
 fn synthesize_dag(
     dag: &CanonicalDag,
     orig_cost: u32,
     budget: u32,
     model: &AppleM5PortModel,
-) -> Option<SynthProg> {
+) -> Option<CachedRewrite> {
     if budget == 0 || orig_cost == 0 {
         return None;
     }
@@ -3387,28 +3486,31 @@ fn synthesize_dag(
         if eval_sig_1op(inst, &vecs, bits) == target_sig {
             let cand = make_prog_1(inst, 0);
             if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                return Some(cand);
+                return Some(CachedRewrite::Better(cand));
             }
         }
     }
     for &cval in &[0u64, 1u64, mask] {
         let ccost = model.const_cost(cval);
-        if ccost >= orig_cost || rem == 0 {
+        if ccost >= orig_cost {
             continue;
+        }
+        if rem == 0 {
+            return None;
         }
         rem -= 1;
         let inst = SynthInst { op: SynthOp::Const, a: 0, b: 0, imm: cval };
         if eval_sig_1op(inst, &vecs, bits) == target_sig {
             let cand = make_prog_1(inst, ccost);
             if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                return Some(cand);
+                return Some(CachedRewrite::Better(cand));
             }
         }
     }
 
     // ---- Tier 1: Single-cycle 1-op candidates (cost = 100) + populate MITM table `S_1`. ----
     if model.simple_alu >= orig_cost {
-        return None;
+        return Some(CachedRewrite::NoImprovement);
     }
 
     let mut mitm = [MitmEntry { sig: [0; 4], inst: SynthInst::NOP, cost: INF_COST }; MAX_MITM_STATES];
@@ -3444,7 +3546,7 @@ fn synthesize_dag(
             if sig == target_sig {
                 let cand = make_prog_1(inst, model.simple_alu);
                 if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                    return Some(cand);
+                    return Some(CachedRewrite::Better(cand));
                 }
             }
             push_mitm(&mut mitm, &mut mitm_len, sig, inst, model.simple_alu);
@@ -3476,7 +3578,7 @@ fn synthesize_dag(
                 if sig == target_sig {
                     let cand = make_prog_1(inst, model.simple_alu);
                     if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                        return Some(cand);
+                        return Some(CachedRewrite::Better(cand));
                     }
                 }
                 push_mitm(&mut mitm, &mut mitm_len, sig, inst, model.simple_alu);
@@ -3503,7 +3605,7 @@ fn synthesize_dag(
                 if sig == target_sig {
                     let cand = make_prog_1(inst, model.fused_alu);
                     if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                        return Some(cand);
+                        return Some(CachedRewrite::Better(cand));
                     }
                 }
                 push_mitm(&mut mitm, &mut mitm_len, sig, inst, model.fused_alu);
@@ -3514,7 +3616,7 @@ fn synthesize_dag(
     // ---- Tier 2: 2-op Meet-in-the-Middle synthesis (cost = 200). ----
     let two_op_cost = model.simple_alu.saturating_add(model.simple_alu);
     if two_op_cost >= orig_cost {
-        return None;
+        return Some(CachedRewrite::NoImprovement);
     }
 
     // 2a. Direct MITM inversion for reversible outer ops (`Xor`, `Add`, `Sub`) against `S_1`:
@@ -3563,7 +3665,7 @@ fn synthesize_dag(
                     let i1 = SynthInst { op: outer_op, a, b, imm: 0 };
                     let cand = make_prog_2(entry.inst, i1, two_op_cost);
                     if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                        return Some(cand);
+                        return Some(CachedRewrite::Better(cand));
                     }
                 }
             }
@@ -3585,7 +3687,12 @@ fn synthesize_dag(
                 let s = at(&entry.sig, k);
                 let r = match uop {
                     SynthOp::Not => (!s) & mask,
-                    _ => 0u64.wrapping_sub(s) & mask,
+                    SynthOp::Neg => 0u64.wrapping_sub(s) & mask,
+                    SynthOp::Add | SynthOp::Sub | SynthOp::Mul | SynthOp::And | SynthOp::Or
+                    | SynthOp::Xor | SynthOp::Shl | SynthOp::Lshr | SynthOp::Ashr
+                    | SynthOp::Rotr | SynthOp::Smin | SynthOp::Smax | SynthOp::Umin
+                    | SynthOp::Umax | SynthOp::Bic | SynthOp::Orn | SynthOp::Eon | SynthOp::Copy
+                    | SynthOp::Const => return None,
                 };
                 set_at(&mut sig, k, r);
             }
@@ -3593,7 +3700,7 @@ fn synthesize_dag(
                 let i1 = SynthInst { op: uop, a: ni_u8, b: 0, imm: 0 };
                 let cand = make_prog_2(entry.inst, i1, two_op_cost);
                 if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                    return Some(cand);
+                    return Some(CachedRewrite::Better(cand));
                 }
             }
         }
@@ -3632,7 +3739,7 @@ fn synthesize_dag(
                 if sig == target_sig {
                     let cand = make_prog_2(entry.inst, i1, two_op_cost);
                     if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                        return Some(cand);
+                        return Some(CachedRewrite::Better(cand));
                     }
                 }
             }
@@ -3669,10 +3776,15 @@ fn synthesize_dag(
                         let r = match sop {
                             SynthOp::Shl => s.wrapping_shl(sh_u32) & mask,
                             SynthOp::Lshr => s.wrapping_shr(sh_u32) & mask,
-                            _ => {
+                            SynthOp::Rotr => {
                                 let lsh = bits.saturating_sub(sh_u32);
                                 ((s >> sh_u32) | s.wrapping_shl(lsh)) & mask
                             }
+                            SynthOp::Add | SynthOp::Sub | SynthOp::Mul | SynthOp::And
+                            | SynthOp::Or | SynthOp::Xor | SynthOp::Ashr | SynthOp::Smin
+                            | SynthOp::Smax | SynthOp::Umin | SynthOp::Umax | SynthOp::Neg
+                            | SynthOp::Not | SynthOp::Bic | SynthOp::Orn | SynthOp::Eon
+                            | SynthOp::Copy | SynthOp::Const => return None,
                         };
                         set_at(&mut sig, k, r);
                     }
@@ -3693,7 +3805,7 @@ fn synthesize_dag(
                             insts: [entry.inst, c_inst, s_inst],
                         };
                         if verify_candidate_exact(dag, &cand, &vecs, &targets) {
-                            return Some(cand);
+                            return Some(CachedRewrite::Better(cand));
                         }
                     }
                 }
@@ -3701,13 +3813,13 @@ fn synthesize_dag(
         }
     }
 
-    None
+    Some(CachedRewrite::NoImprovement)
 }
 
 /// Injects a verified [`SynthProg`] into `eg`, binding `v0..` to `leaf_eids`, and returns the root
 /// `EId` of the synthesized expression.
 fn inject_synth_prog<A: Allocator + Copy>(
-    eg: &mut MachEGraph<A>,
+    eg: &mut MachEGraph<'_, A>,
     prog: &SynthProg,
     leaf_eids: &[EId; MAX_DAG_INPUTS],
     ty: Ty,
@@ -3759,10 +3871,12 @@ fn inject_synth_prog<A: Allocator + Copy>(
                 let nb = eg.add(MachENode::Unary(Op::Not, b), ty, bits)?;
                 eg.add(MachENode::Binary(Op::Xor, a, nb), ty, bits)?
             }
-            other => {
+            SynthOp::Add | SynthOp::Sub | SynthOp::Mul | SynthOp::And | SynthOp::Or
+            | SynthOp::Xor | SynthOp::Shl | SynthOp::Lshr | SynthOp::Ashr | SynthOp::Rotr
+            | SynthOp::Smin | SynthOp::Smax | SynthOp::Umin | SynthOp::Umax => {
                 let a = get_val(inst.a, &vals)?;
                 let b = get_val(inst.b, &vals)?;
-                let lir_op = match other {
+                let lir_op = match inst.op {
                     SynthOp::Add => Op::Add,
                     SynthOp::Sub => Op::Sub,
                     SynthOp::Mul => Op::Mul,
@@ -3777,7 +3891,8 @@ fn inject_synth_prog<A: Allocator + Copy>(
                     SynthOp::Smax => Op::Smax,
                     SynthOp::Umin => Op::Umin,
                     SynthOp::Umax => Op::Umax,
-                    _ => return None,
+                    SynthOp::Neg | SynthOp::Not | SynthOp::Bic | SynthOp::Orn | SynthOp::Eon
+                    | SynthOp::Copy | SynthOp::Const => return None,
                 };
                 eg.add(MachENode::Binary(lir_op, a, b), ty, bits)?
             }
@@ -3816,40 +3931,44 @@ fn is_egraph_op(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<u32> {
         return None;
     }
     let bits = is_egraph_scalar_ty(ty, ptr_bits)?;
-    match op {
-        Op::Iconst | Op::IconstWide => Some(bits),
-        Op::Icmp if bits == 1 => Some(1),
-        Op::Select if bits == 32 || bits == 64 => Some(bits),
-        Op::Zext if bits == 32 || bits == 64 => Some(bits),
-        Op::Neg
-        | Op::Not
-        | Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Rotl
-        | Op::Rotr
-        | Op::Smin
-        | Op::Smax
-        | Op::Umin
-        | Op::Umax
-        | Op::Umulhi
-        | Op::Smulhi
-        | Op::Udiv
-        | Op::Urem
-        | Op::Sdiv
-        | Op::Srem
+    match machine_op(op) {
+        MachineOp::Iconst | MachineOp::IconstWide => Some(bits),
+        MachineOp::Icmp if bits == 1 => Some(1),
+        MachineOp::Select if bits == 32 || bits == 64 => Some(bits),
+        MachineOp::Zext if bits == 32 || bits == 64 => Some(bits),
+        MachineOp::Neg
+        | MachineOp::Not
+        | MachineOp::Add
+        | MachineOp::Sub
+        | MachineOp::Mul
+        | MachineOp::And
+        | MachineOp::Or
+        | MachineOp::Xor
+        | MachineOp::Shl
+        | MachineOp::Lshr
+        | MachineOp::Ashr
+        | MachineOp::Rotl
+        | MachineOp::Rotr
+        | MachineOp::Smin
+        | MachineOp::Smax
+        | MachineOp::Umin
+        | MachineOp::Umax
+        | MachineOp::Umulhi
+        | MachineOp::Smulhi
+        | MachineOp::Udiv
+        | MachineOp::Urem
+        | MachineOp::Sdiv
+        | MachineOp::Srem
             if bits == 32 || bits == 64 =>
         {
             Some(bits)
         }
-        Op::Not | Op::And | Op::Or | Op::Xor if bits == 1 => Some(1),
-        _ => None,
+        MachineOp::Not | MachineOp::And | MachineOp::Or | MachineOp::Xor if bits == 1 => Some(1),
+        MachineOp::Add | MachineOp::Sub | MachineOp::Mul | MachineOp::Neg | MachineOp::Udiv | MachineOp::Sdiv | MachineOp::Urem | MachineOp::Srem
+        | MachineOp::And | MachineOp::Or | MachineOp::Xor | MachineOp::Not | MachineOp::Shl | MachineOp::Lshr | MachineOp::Ashr | MachineOp::Rotl
+        | MachineOp::Rotr | MachineOp::Umulhi | MachineOp::Smulhi | MachineOp::Umin | MachineOp::Umax | MachineOp::Smin | MachineOp::Smax
+        | MachineOp::Clz | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev | MachineOp::Icmp | MachineOp::Select
+        | MachineOp::Zext | MachineOp::Other => None,
     }
 }
 
@@ -3877,7 +3996,7 @@ fn push_const<A: Allocator + Copy>(
             func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
-            func.data.push(small.cast_unsigned());
+            func.data.push(u32::from_le_bytes(small.to_le_bytes()));
             func.attrs.push(0);
             func.locs.push(loc);
         }
@@ -3910,7 +4029,7 @@ enum MatFrame {
 /// for e-class `cid` into `func`, memoizing non-inline e-classes in `class_emitted`.
 fn materialize_class<A: Allocator + Copy>(
     cid: EId,
-    eg: &mut MachEGraph<A>,
+    eg: &mut MachEGraph<'_, A>,
     best: &[Option<BestChoice>],
     class_emitted: &mut [u32],
     visiting: &mut [bool],
@@ -3922,12 +4041,12 @@ fn materialize_class<A: Allocator + Copy>(
 ) -> Option<u32> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    let mut frames: Vec<MatFrame, A> = Vec::with_capacity_in(32, alloc);
+    let mut frames = scratch_vec(32, wave_alloc);
     let mut results = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut active: Vec<EId, A> = Vec::with_capacity_in(32, alloc);
+    let mut active = scratch_vec(32, wave_alloc);
 
     let cleanup = |visiting: &mut [bool], active: &[EId]| {
         for &v in active {
@@ -3962,8 +4081,8 @@ fn materialize_class<A: Allocator + Copy>(
                 let push_child = |slot: u8,
                                   child_id: EId,
                                   fused: FusedPattern,
-                                  eg: &MachEGraph<A>,
-                                  frames: &mut Vec<MatFrame, A>| {
+                                  eg: &MachEGraph<'_, A>,
+                                  frames: &mut GuardedVec<'_, MatFrame>| {
                     match fused {
                         FusedPattern::One { slot: fs, node: fnode } if fs == slot => {
                             let cty = eg.class_ty_bits(child_id).map_or(ty, |(t, _)| t);
@@ -3974,7 +4093,7 @@ fn materialize_class<A: Allocator + Copy>(
                             let fnode = if slot == 0 { left } else { right };
                             frames.push(MatFrame::EnterInline { node: fnode, ty: cty });
                         }
-                        _ => frames.push(MatFrame::EnterClass(child_id)),
+                        FusedPattern::None | FusedPattern::One { .. } | FusedPattern::Two { .. } => frames.push(MatFrame::EnterClass(child_id)),
                     }
                 };
                 match choice.node {
@@ -4217,7 +4336,8 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
-    if view.blocks() == 0 {
+    // Hash-consing and extraction require repeated uses of a value to agree.
+    if view.blocks() == 0 || super::aegraph::unstable_values(&view) {
         return Ok(MachEGraphOutput {
             func: view.to_func_in(alloc),
             stats: MachEGraphStats::default(),
@@ -4258,8 +4378,8 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups = Vec::new_in(alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
+    let mut fixups = scratch_vec(0, wave_alloc);
     let mut stats = MachEGraphStats::default();
     let mut any_rewritten = false;
 
@@ -4300,11 +4420,11 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
         stats.blocks_optimized = stats.blocks_optimized.saturating_add(1);
 
         // 1. Build bounded machine-aware E-Graph for all pure scalar integer/cmp/select ops.
-        let mut eg = MachEGraph::new(opts.max_enodes.max(64), alloc);
-        let mut inst_eid: Vec<u32, A> = filled(range.len(), NONE, &alloc);
+        let mut eg = MachEGraph::new(opts.max_enodes.max(64), alloc, wave_alloc);
+        let mut inst_eid = scratch_filled(range.len(), NONE, wave_alloc);
 
         let resolve_operand =
-            |eg: &mut MachEGraph<A>, inst_eid: &[u32], v: u32, expected_ty: Ty, expected_bits: u32| -> Option<EId> {
+            |eg: &mut MachEGraph<'_, A>, inst_eid: &[u32], v: u32, expected_ty: Ty, expected_bits: u32| -> Option<EId> {
                 let vi = to_idx(v);
                 if vi >= range.start && vi < range.end {
                     let eid = inst_eid.get(vi - range.start).copied().unwrap_or(NONE);
@@ -4331,24 +4451,24 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
             };
             let mask = mask_of(bits);
 
-            let node_opt = match op {
-                Op::Iconst => {
+            let node_opt = match machine_op(op) {
+                MachineOp::Iconst => {
                     let v = trunc_u64(iconst_value(at(view.data, inst), bits)) & mask;
                     Some(MachENode::Const(v))
                 }
-                Op::IconstWide => {
+                MachineOp::IconstWide => {
                     let idx = to_idx(at(view.data, inst));
                     let w = to_idx(ty.const_words());
                     let v = trunc_u64(wide_value(view.extra.get(idx..idx + w).unwrap_or(&[]), bits))
                         & mask;
                     Some(MachENode::Const(v))
                 }
-                Op::Neg | Op::Not => {
+                MachineOp::Neg | MachineOp::Not => {
                     let src = at(view.data, inst);
                     resolve_operand(&mut eg, inst_eid.as_slice(), src, ty, bits)
                         .map(|a| MachENode::Unary(op, a))
                 }
-                Op::Zext => {
+                MachineOp::Zext => {
                     let src = at(view.data, inst);
                     let src_ty = Ty(at(view.tys, to_idx(src)));
                     if src_ty == Ty::I1 {
@@ -4358,29 +4478,30 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                         None
                     }
                 }
-                Op::Icmp => {
+                MachineOp::Icmp => {
                     let idx = to_idx(at(view.data, inst));
                     let cond_w = at(view.extra, idx);
                     let lhs = at(view.extra, idx + 1);
                     let rhs = at(view.extra, idx + 2);
                     let op_ty = Ty(at(view.tys, to_idx(lhs)));
                     let op_bits = is_egraph_scalar_ty(op_ty, ptr_bits);
-                    if let (Some(cond), Some(ob)) = (IntCond::from_word(cond_w), op_bits)
-                        && (ob == 32 || ob == 64)
-                        && Ty(at(view.tys, to_idx(rhs))) == op_ty
+                    let valid_bits = op_bits.filter(|&ob| {
+                        (ob == 32 || ob == 64) && Ty(at(view.tys, to_idx(rhs))) == op_ty
+                    });
+                    if let (Some(cond), Some(ob)) = (IntCond::from_word(cond_w), valid_bits)
                     {
                         match (
                             resolve_operand(&mut eg, inst_eid.as_slice(), lhs, op_ty, ob),
                             resolve_operand(&mut eg, inst_eid.as_slice(), rhs, op_ty, ob),
                         ) {
                             (Some(a), Some(bv)) => Some(MachENode::Icmp(cond, a, bv)),
-                            _ => None,
+                            (None, None | Some(_)) | (Some(_), None) => None,
                         }
                     } else {
                         None
                     }
                 }
-                Op::Select => {
+                MachineOp::Select => {
                     let idx = to_idx(at(view.data, inst));
                     let c_v = at(view.extra, idx);
                     let t_v = at(view.extra, idx + 1);
@@ -4392,13 +4513,14 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                             resolve_operand(&mut eg, inst_eid.as_slice(), f_v, ty, bits),
                         ) {
                             (Some(ce), Some(te), Some(fe)) => Some(MachENode::Select(ce, te, fe)),
-                            _ => None,
+                            (None, None | Some(_), None | Some(_))
+                            | (Some(_), None, None | Some(_)) | (Some(_), Some(_), None) => None,
                         }
                     } else {
                         None
                     }
                 }
-                Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem => {
+                MachineOp::Udiv | MachineOp::Urem | MachineOp::Sdiv | MachineOp::Srem => {
                     // Only enter div/rem into the e-graph when the divisor is a proven non-trapping
                     // constant so we NEVER eliminate a potentially trapping division!
                     let idx = to_idx(at(view.data, inst));
@@ -4418,26 +4540,26 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                                 None
                             }
                         }
-                        _ => None,
+                        (None, None | Some(_)) | (Some(_), None) => None,
                     }
                 }
-                Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::And
-                | Op::Or
-                | Op::Xor
-                | Op::Shl
-                | Op::Lshr
-                | Op::Ashr
-                | Op::Rotl
-                | Op::Rotr
-                | Op::Smin
-                | Op::Smax
-                | Op::Umin
-                | Op::Umax
-                | Op::Umulhi
-                | Op::Smulhi => {
+                MachineOp::Add
+                | MachineOp::Sub
+                | MachineOp::Mul
+                | MachineOp::And
+                | MachineOp::Or
+                | MachineOp::Xor
+                | MachineOp::Shl
+                | MachineOp::Lshr
+                | MachineOp::Ashr
+                | MachineOp::Rotl
+                | MachineOp::Rotr
+                | MachineOp::Smin
+                | MachineOp::Smax
+                | MachineOp::Umin
+                | MachineOp::Umax
+                | MachineOp::Umulhi
+                | MachineOp::Smulhi => {
                     let idx = to_idx(at(view.data, inst));
                     let lhs = at(view.extra, idx);
                     let rhs = at(view.extra, idx + 1);
@@ -4446,22 +4568,22 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                         resolve_operand(&mut eg, inst_eid.as_slice(), rhs, ty, bits),
                     ) {
                         (Some(a), Some(bv)) => Some(MachENode::Binary(op, a, bv)),
-                        _ => None,
+                        (None, None | Some(_)) | (Some(_), None) => None,
                     }
                 }
-                _ => None,
+                MachineOp::Clz | MachineOp::Ctz | MachineOp::Popcnt | MachineOp::Bswap | MachineOp::Bitrev | MachineOp::Other => None,
             };
 
-            if let Some(n) = node_opt
-                && let Some(eid) = eg.add(n, ty, bits)
-            {
-                set_at(&mut inst_eid, rel, eid);
+            if let Some(n) = node_opt {
+                if let Some(eid) = eg.add(n, ty, bits) {
+                    set_at(&mut inst_eid, rel, eid);
+                }
             }
         }
 
         // Compute pre-saturation baseline M5 port cost for every initial e-class.
         let pre_classes = eg.classes.len();
-        let orig_best = extract_best(&eg, pre_classes, &model, alloc);
+        let orig_best = extract_best(&eg, pre_classes, &model, wave_alloc);
 
         // 2. Bounded multi-round AArch64-aware equality saturation.
         for _ in 0..opts.max_iters {
@@ -4473,13 +4595,13 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
         }
 
         // 3. Initial M5-port-cost extraction.
-        let mut best = extract_best(&eg, eg.classes.len(), &model, alloc);
+        let mut best = extract_best(&eg, eg.classes.len(), &model, wave_alloc);
 
         // 4. Bounded enumerative / MITM bitvector superoptimizer + persistent BLAKE3 cache lookup
         //    on multi-op pure integer sub-DAGs (`<= 6` ops, `<= 3` inputs, `i32`/`i64`).
         //    Skipped completely when synthesis is disabled and no cache is attached.
         if opts.enable_synth || cache.is_some() {
-            let mut synth_unions: Vec<(EId, EId), A> = Vec::new_in(alloc);
+            let mut synth_unions = scratch_vec(0, wave_alloc);
             let check_classes = eg.classes.len();
             for cid in 0..check_classes {
                 if eg.at_budget() {
@@ -4501,65 +4623,60 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                 let Some(dag) = extract_canonical_dag(&eg, best.as_slice(), cid_e, alloc) else {
                     continue;
                 };
-                let digest = dag.digest();
-
-                let cached = match cache.as_deref() {
-                    Some(c) => c.get(&digest),
-                    None => None,
-                };
-                match cached {
-                    Some(CachedRewrite::NoImprovement) => {
-                        stats.cache_hits = stats.cache_hits.saturating_add(1);
-                    }
-                    Some(CachedRewrite::Better(prog)) => {
-                        stats.cache_hits = stats.cache_hits.saturating_add(1);
-                        if prog.cost < cur_choice.cost
-                            && let Some(new_eid) =
-                                inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits)
-                        {
-                            synth_unions.push((cid_e, new_eid));
+                let digest = dag.digest(cur_choice.cost);
+                // A cache entry is only a hint. Replay the same exact proof as synthesis
+                // against this DAG, even when synthesis itself is disabled.
+                let cached = cache.as_deref().and_then(|c| c.get(&digest)).filter(|entry| {
+                    match entry {
+                        CachedRewrite::NoImprovement => true,
+                        CachedRewrite::Better(prog) => {
+                            prog.cost < cur_choice.cost && prove_carry_automaton_equiv(&dag, prog)
                         }
+                    }
+                });
+                let outcome = match cached {
+                    Some(entry) => {
+                        stats.cache_hits = stats.cache_hits.saturating_add(1);
+                        Some(entry)
                     }
                     None if opts.enable_synth => {
-                        if let Some(prog) =
-                            synthesize_dag(&dag, cur_choice.cost, opts.synth_budget, &model)
-                        {
+                        let result = synthesize_dag(&dag, cur_choice.cost, opts.synth_budget, &model);
+                        if let (Some(c), Some(entry)) = (cache.as_deref_mut(), result) {
+                            c.insert(digest, entry);
+                        }
+                        if let Some(CachedRewrite::Better(_)) = result {
                             stats.synth_wins = stats.synth_wins.saturating_add(1);
                             stats.rewrites_applied = stats.rewrites_applied.saturating_add(1);
-                            if let Some(c) = cache.as_deref_mut() {
-                                c.insert(digest, CachedRewrite::Better(prog));
-                            }
-                            if let Some(new_eid) =
-                                inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits)
-                            {
-                                synth_unions.push((cid_e, new_eid));
-                            }
-                        } else if let Some(c) = cache.as_deref_mut() {
-                            c.insert(digest, CachedRewrite::NoImprovement);
                         }
+                        result
                     }
-                    None => {}
+                    None => None,
+                };
+                if let Some(CachedRewrite::Better(prog)) = outcome {
+                    if let Some(new_eid) = inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits) {
+                        synth_unions.push((cid_e, new_eid));
+                    }
                 }
             }
 
             if !synth_unions.is_empty() {
                 let mut merged = false;
-                for (a, b) in synth_unions {
+                for &(a, b) in synth_unions.as_slice() {
                     if eg.union(a, b) {
                         merged = true;
                     }
                 }
                 if merged {
                     eg.rebuild();
-                    best = extract_best(&eg, eg.classes.len(), &model, alloc);
+                    best = extract_best(&eg, eg.classes.len(), &model, wave_alloc);
                 }
             }
         }
 
         // 5. Materialize strictly lower-M5-cost roots; memoize per e-class so shared DAG nodes emit once.
         let n_classes = eg.classes.len();
-        let mut class_emitted: Vec<u32, A> = filled(n_classes, NONE, &alloc);
-        let mut visiting: Vec<bool, A> = filled(n_classes, false, &alloc);
+        let mut class_emitted = scratch_filled(n_classes, NONE, wave_alloc);
+        let mut visiting = scratch_filled(n_classes, false, wave_alloc);
 
         for inst in range.start..range.end {
             let rel = inst - range.start;
@@ -4573,8 +4690,8 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                     INF_COST
                 };
                 let after = class_cost(best.as_slice(), root);
-                if after < before
-                    && let Some(new_val) = materialize_class(
+                if after < before {
+                    if let Some(new_val) = materialize_class(
                         root,
                         &mut eg,
                         best.as_slice(),
@@ -4586,12 +4703,13 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                         at(view.locs, inst),
                         alloc,
                     )
-                {
-                    set_at(&mut val_map, inst, new_val);
-                    stats.cost_before = stats.cost_before.saturating_add(u64::from(before));
-                    stats.cost_after = stats.cost_after.saturating_add(u64::from(after));
-                    any_rewritten = true;
-                    continue;
+                    {
+                        set_at(&mut val_map, inst, new_val);
+                        stats.cost_before = stats.cost_before.saturating_add(u64::from(before));
+                        stats.cost_after = stats.cost_after.saturating_add(u64::from(after));
+                        any_rewritten = true;
+                        continue;
+                    }
                 }
             }
             let copied = copy_with_source_fixups(&view, inst, &val_map, &mut func, &mut fixups);
@@ -4623,15 +4741,20 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Alloc, CacheDecodeError, CacheEncodeError, CachedRewrite, Flags, GuardedVec, IntCond,
+        MAX_SYNTH_LEN, MachEGraphOpts, Op, SuperoptCache, SynthInst, SynthProg, Ty, View,
+        optimize_mach_egraph, scratch_vec,
+    };
     use crate::{
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv},
+        tests::{must_err, must_ok},
     };
 
-    fn collect_ops(view: View<'_>, alloc: TestHeap) -> Vec<Op, TestHeap> {
-        let mut ops = Vec::with_capacity_in(view.len(), alloc);
+    fn collect_ops<'a>(view: View<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, Op> {
+        let mut ops = scratch_vec(view.len(), alloc);
         for i in 0..view.len() {
             ops.push(view.op(i));
         }
@@ -4669,23 +4792,24 @@ mod tests {
             };
             b.ret(&[sel]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
 
             assert!(
                 out.stats.cost_after < out.stats.cost_before,
                 "expected strict M5 cost drop for {cond:?}: {:?}",
                 out.stats
             );
-            let ops = collect_ops(out.func.view(), alloc);
+            let heap = blaze_own::Erased::new(alloc);
+            let ops = collect_ops(out.func.view(), heap.handle());
             assert!(
                 ops.as_slice().contains(&expect_op),
-                "expected {expect_op:?} in {ops:?}"
+                "expected {expect_op:?} in {:?}", ops.as_slice()
             );
             assert!(
                 !ops.as_slice().contains(&Op::Select),
-                "expected Select eliminated into {expect_op:?}: {ops:?}"
+                "expected Select eliminated into {expect_op:?}: {:?}", ops.as_slice()
             );
 
             for &(x, y) in &[
@@ -4694,13 +4818,13 @@ mod tests {
                 (2, 1),
                 (u64::MAX, 0),
                 (0, u64::MAX),
-                (i64::MIN as u64, i64::MAX as u64),
-                (i64::MAX as u64, i64::MIN as u64),
+                (u64::from_ne_bytes(i64::MIN.to_ne_bytes()), u64::from_ne_bytes(i64::MAX.to_ne_bytes())),
+                (u64::from_ne_bytes(i64::MAX.to_ne_bytes()), u64::from_ne_bytes(i64::MIN.to_ne_bytes())),
                 (42, 42),
             ] {
                 let args = [Val::Int(x.into()), Val::Int(y.into())];
-                let r_before = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r_after = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r_before = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r_after = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r_before, r_after, "min/max diverged on ({x:#x}, {y:#x}) for {cond:?}");
             }
         }
@@ -4725,17 +4849,18 @@ mod tests {
             let rot = b.binary(Op::Or, Flags::NONE, hi, lo);
             b.ret(&[rot]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
             assert!(out.stats.cost_after < out.stats.cost_before, "{:?}", out.stats);
-            let ops = collect_ops(out.func.view(), alloc);
-            assert!(ops.as_slice().contains(&Op::Rotr), "expected Op::Rotr in {ops:?}");
+            let heap = blaze_own::Erased::new(alloc);
+            let ops = collect_ops(out.func.view(), heap.handle());
+            assert!(ops.as_slice().contains(&Op::Rotr), "expected Op::Rotr in {:?}", ops.as_slice());
 
             for &xv in &[0u64, 1, u64::MAX, 0x0123_4567_89AB_CDEF, 0x8000_0000_0000_0001] {
                 let args = [Val::Int(xv.into())];
-                let r0 = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r1 = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r0 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r1 = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r0, r1, "rotr diverged on {xv:#x}");
                 match r1 {
                     Outcome::Returned(vals) => {
@@ -4765,19 +4890,20 @@ mod tests {
             let bic = b.binary(Op::And, Flags::NONE, a, inv);
             b.ret(&[bic]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
             assert!(out.stats.cost_after < out.stats.cost_before, "{:?}", out.stats);
-            let ops = collect_ops(out.func.view(), alloc);
-            assert!(ops.as_slice().contains(&Op::Not), "expected Op::Not (bic) in {ops:?}");
-            assert!(ops.as_slice().contains(&Op::And), "expected Op::And (bic) in {ops:?}");
-            assert!(!ops.as_slice().contains(&Op::Xor), "expected Xor(-1) eliminated: {ops:?}");
+            let heap = blaze_own::Erased::new(alloc);
+            let ops = collect_ops(out.func.view(), heap.handle());
+            assert!(ops.as_slice().contains(&Op::Not), "expected Op::Not (bic) in {:?}", ops.as_slice());
+            assert!(ops.as_slice().contains(&Op::And), "expected Op::And (bic) in {:?}", ops.as_slice());
+            assert!(!ops.as_slice().contains(&Op::Xor), "expected Xor(-1) eliminated: {:?}", ops.as_slice());
 
             for &(av, bval) in &[(0u64, 0u64), (u64::MAX, 0x0F0F), (0xCAFE_BABE, 0xDEAD_BEEF)] {
                 let args = [Val::Int(av.into()), Val::Int(bval.into())];
-                let r0 = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r1 = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r0 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r1 = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r0, r1, "bic diverged on ({av:#x}, {bval:#x})");
             }
         }
@@ -4794,19 +4920,20 @@ mod tests {
             let prod = b.binary(Op::Mul, Flags::NONE, x, nine);
             b.ret(&[prod]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
             assert!(out.stats.cost_after < out.stats.cost_before, "{:?}", out.stats);
-            let ops = collect_ops(out.func.view(), alloc);
-            assert!(!ops.as_slice().contains(&Op::Mul), "expected Mul eliminated: {ops:?}");
-            assert!(ops.as_slice().contains(&Op::Shl), "expected Shl in {ops:?}");
-            assert!(ops.as_slice().contains(&Op::Add), "expected Add in {ops:?}");
+            let heap = blaze_own::Erased::new(alloc);
+            let ops = collect_ops(out.func.view(), heap.handle());
+            assert!(!ops.as_slice().contains(&Op::Mul), "expected Mul eliminated: {:?}", ops.as_slice());
+            assert!(ops.as_slice().contains(&Op::Shl), "expected Shl in {:?}", ops.as_slice());
+            assert!(ops.as_slice().contains(&Op::Add), "expected Add in {:?}", ops.as_slice());
 
             for &xv in &[0u64, 1, 7, 123_456_789, u64::MAX] {
                 let args = [Val::Int(xv.into())];
-                let r0 = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r1 = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r0 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r1 = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r0, r1, "mul9 diverged on {xv}");
             }
         }
@@ -4835,29 +4962,28 @@ mod tests {
             let a = b.binary(Op::And, Flags::NONE, x, y);
             let d = b.binary(Op::Sub, Flags::NONE, o, a);
             b.ret(&[d]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let f1 = build_or_minus_and();
         let out1 =
-            optimize_mach_egraph(f1.view(), MachEGraphOpts::apple_m5(), Some(&mut cache), alloc)
-                .unwrap();
+            must_ok(optimize_mach_egraph(f1.view(), MachEGraphOpts::apple_m5(), Some(&mut cache), alloc));
         assert!(out1.stats.synth_wins >= 1, "expected synthesizer win: {:?}", out1.stats);
         assert_eq!(out1.stats.cache_hits, 0);
         assert!(out1.stats.cost_after < out1.stats.cost_before, "{:?}", out1.stats);
-        let ops1 = collect_ops(out1.func.view(), alloc);
-        assert!(ops1.as_slice().contains(&Op::Xor), "expected synthesized Xor in {ops1:?}");
-        assert!(!ops1.as_slice().contains(&Op::Sub), "expected Sub eliminated: {ops1:?}");
+        let heap = blaze_own::Erased::new(alloc);
+        let ops1 = collect_ops(out1.func.view(), heap.handle());
+        assert!(ops1.as_slice().contains(&Op::Xor), "expected synthesized Xor in {:?}", ops1.as_slice());
+        assert!(!ops1.as_slice().contains(&Op::Sub), "expected Sub eliminated: {:?}", ops1.as_slice());
 
         // Second run with the same cache MUST hit O(1) cache without re-running synthesis!
         let f1_again = build_or_minus_and();
-        let out2 = optimize_mach_egraph(
+        let out2 = must_ok(optimize_mach_egraph(
             f1_again.view(),
             MachEGraphOpts::apple_m5(),
             Some(&mut cache),
             alloc,
-        )
-        .unwrap();
+        ));
         assert!(out2.stats.cache_hits >= 1, "expected O(1) cache hit: {:?}", out2.stats);
         assert_eq!(out2.stats.synth_wins, 0, "should not re-synthesize on cache hit");
 
@@ -4869,9 +4995,9 @@ mod tests {
             (0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF),
         ] {
             let args = [Val::Int(xv.into()), Val::Int(yv.into())];
-            let r0 = eval::run_in(f1.view(), &args, 10_000, alloc).unwrap();
-            let r1 = eval::run_in(out1.func.view(), &args, 10_000, alloc).unwrap();
-            let r2 = eval::run_in(out2.func.view(), &args, 10_000, alloc).unwrap();
+            let r0 = must_ok(eval::run_in(f1.view(), &args, 10_000, alloc));
+            let r1 = must_ok(eval::run_in(out1.func.view(), &args, 10_000, alloc));
+            let r2 = must_ok(eval::run_in(out2.func.view(), &args, 10_000, alloc));
             assert_eq!(r0, r1);
             assert_eq!(r0, r2);
         }
@@ -4893,25 +5019,25 @@ mod tests {
         let o = b.binary(Op::Or, Flags::NONE, x, y);
         let s = b.binary(Op::Add, Flags::NONE, a, o);
         b.ret(&[s]);
-        let f_add = b.finish_checked().unwrap();
+        let f_add = must_ok(b.finish_checked());
 
-        let out_add = optimize_mach_egraph(
+        let out_add = must_ok(optimize_mach_egraph(
             f_add.view(),
             MachEGraphOpts::apple_m5(),
             Some(&mut cache),
             alloc,
-        )
-        .unwrap();
+        ));
         assert!(out_add.stats.synth_wins >= 1, "expected Add synthesis win: {:?}", out_add.stats);
-        let ops_add = collect_ops(out_add.func.view(), alloc);
-        assert!(ops_add.as_slice().contains(&Op::Add), "expected Add in {ops_add:?}");
-        assert!(!ops_add.as_slice().contains(&Op::And), "expected And eliminated: {ops_add:?}");
-        assert!(!ops_add.as_slice().contains(&Op::Or), "expected Or eliminated: {ops_add:?}");
+        let heap = blaze_own::Erased::new(alloc);
+        let ops_add = collect_ops(out_add.func.view(), heap.handle());
+        assert!(ops_add.as_slice().contains(&Op::Add), "expected Add in {:?}", ops_add.as_slice());
+        assert!(!ops_add.as_slice().contains(&Op::And), "expected And eliminated: {:?}", ops_add.as_slice());
+        assert!(!ops_add.as_slice().contains(&Op::Or), "expected Or eliminated: {:?}", ops_add.as_slice());
 
         for &(xv, yv) in &[(0u32, 0u32), (1, u32::MAX), (0x1234_5678, 0x9ABC_DEF0), (u32::MAX, u32::MAX)] {
             let args = [Val::Int(u128::from(xv)), Val::Int(u128::from(yv))];
-            let r0 = eval::run_in(f_add.view(), &args, 10_000, alloc).unwrap();
-            let r1 = eval::run_in(out_add.func.view(), &args, 10_000, alloc).unwrap();
+            let r0 = must_ok(eval::run_in(f_add.view(), &args, 10_000, alloc));
+            let r1 = must_ok(eval::run_in(out_add.func.view(), &args, 10_000, alloc));
             assert_eq!(r0, r1);
         }
     }
@@ -4938,80 +5064,73 @@ mod tests {
         let a = b.binary(Op::And, Flags::NONE, x, y);
         let d = b.binary(Op::Sub, Flags::NONE, o, a);
         b.ret(&[d]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let _ = optimize_mach_egraph(
+        must_ok(optimize_mach_egraph(
             func.view(),
             MachEGraphOpts::apple_m5(),
             Some(&mut cache),
             alloc,
-        )
-        .unwrap();
+        ));
         cache.insert([0x42u8; 32], CachedRewrite::NoImprovement);
         assert!(cache.len() >= 2);
 
         // Encode -> Decode -> Re-encode must be byte-for-byte identical (Rule 26).
-        let bytes1 = cache.encode_bytes(alloc);
-        let mut decoded = SuperoptCache::decode_bytes(bytes1.as_slice(), alloc).unwrap();
+        let heap = blaze_own::Erased::new(alloc);
+        let scratch = heap.handle();
+        let bytes1 = crate::guard_vec(must_ok(cache.encode_bytes(scratch)), scratch);
+        let mut decoded = must_ok(SuperoptCache::decode_bytes(bytes1.as_slice(), alloc));
         assert_eq!(decoded.len(), cache.len());
-        let bytes2 = decoded.encode_bytes(alloc);
+        let bytes2 = crate::guard_vec(must_ok(decoded.encode_bytes(scratch)), scratch);
         assert_eq!(bytes1.as_slice(), bytes2.as_slice(), "cache bytes must round-trip deterministically");
 
         // Decoded cache must serve O(1) cache hit with synthesis disabled.
         let opts_cache_only = MachEGraphOpts { enable_synth: false, ..MachEGraphOpts::apple_m5() };
-        let out = optimize_mach_egraph(func.view(), opts_cache_only, Some(&mut decoded), alloc)
-            .unwrap();
+        let out = must_ok(optimize_mach_egraph(func.view(), opts_cache_only, Some(&mut decoded), alloc));
         assert!(out.stats.cache_hits >= 1, "decoded cache should hit: {:?}", out.stats);
         assert!(out.stats.cost_after < out.stats.cost_before);
 
         // Reject corrupted magic.
-        let wave_allocator_bad_magic = blaze_own::Erased::new(alloc);
-        let wave_alloc_bad_magic = wave_allocator_bad_magic.handle();
-        let mut bad_magic = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc_bad_magic { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
-            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_magic { v.free() },
-        );
-        with alloc = wave_alloc_bad_magic { bad_magic.extend_from_slice(bytes1.as_slice()) };
+        let mut bad_magic = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         bad_magic.as_mut_slice()[0] = b'X';
         assert_eq!(
-            SuperoptCache::decode_bytes(bad_magic.as_slice(), alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(bad_magic.as_slice(), alloc)),
             CacheDecodeError::BadMagic
         );
 
         // Reject corrupted payload (BLAKE3 integrity seal mismatch).
-        let wave_allocator_bad_payload = blaze_own::Erased::new(alloc);
-        let wave_alloc_bad_payload = wave_allocator_bad_payload.handle();
-        let mut bad_payload = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc_bad_payload { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
-            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_payload { v.free() },
-        );
-        with alloc = wave_alloc_bad_payload { bad_payload.extend_from_slice(bytes1.as_slice()) };
+        let mut bad_payload = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         let mid = bad_payload.len() / 2;
         bad_payload.as_mut_slice()[mid] ^= 0x01;
         assert_eq!(
-            SuperoptCache::decode_bytes(bad_payload.as_slice(), alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(bad_payload.as_slice(), alloc)),
             CacheDecodeError::BadDigest
         );
 
         // Reject corrupted digest byte.
-        let wave_allocator_bad_digest = blaze_own::Erased::new(alloc);
-        let wave_alloc_bad_digest = wave_allocator_bad_digest.handle();
-        let mut bad_digest = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc_bad_digest { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
-            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_digest { v.free() },
-        );
-        with alloc = wave_alloc_bad_digest { bad_digest.extend_from_slice(bytes1.as_slice()) };
+        let mut bad_digest = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         let last = bad_digest.len() - 1;
         bad_digest.as_mut_slice()[last] ^= 0x80;
         assert_eq!(
-            SuperoptCache::decode_bytes(bad_digest.as_slice(), alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(bad_digest.as_slice(), alloc)),
             CacheDecodeError::BadDigest
         );
 
         // Reject truncated buffer.
         assert_eq!(
-            SuperoptCache::decode_bytes(&bytes1.as_slice()[..16], alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(&bytes1.as_slice()[..16], alloc)),
             CacheDecodeError::Truncated
         );
+
+        // Public insertion can supply a program longer than the fixed instruction array.
+        cache.insert([0x42; 32], CachedRewrite::Better(SynthProg {
+            num_inputs: 1,
+            len: u8::MAX,
+            bits: 64,
+            cost: 1,
+            insts: [SynthInst::NOP; MAX_SYNTH_LEN],
+        }));
+        let encoded = cache.encode_bytes(scratch).map(|bytes| crate::guard_vec(bytes, scratch));
+        assert!(matches!(encoded, Err(CacheEncodeError::InvalidEntry)));
     }
 }

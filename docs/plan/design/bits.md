@@ -23,7 +23,9 @@ Built on the new layer:
 - The derives treat a bits struct as `packed`, so they copy fields out
   (crates/blaze-expand/src/adt.rs).
 - The lint `blaze::packable` suggests the attribute (crates/blaze-lint-defs/src/lints.rs).
-- The fixture crates/blaze-real/extensions/b_bits.rs (expects accept, size 1).
+
+The historical `b_bits.rs` probe expected acceptance and a size of one byte. It is available
+at `8e7b347210^:crates/blaze-real/extensions/b_bits.rs`, before the 2026-12-05 removal.
 
 Not built:
 

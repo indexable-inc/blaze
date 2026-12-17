@@ -2,6 +2,7 @@
 //! names `__addtf3` and runs with that routine bound. An empty table must produce a
 //! legalization error naming the missing routine.
 
+use crate::test_support::{must_ok, must_ok_msg};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
@@ -14,9 +15,10 @@ use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces};
 
 use super::{POLL_PAGE_ROOM, carve_poll_page, host_arm64};
 use crate::POLL_PAGE;
-use crate::tests::one;
+use crate::tests::{addr_u64, one};
 use crate::{EmitProfile, Isa, Os, RecordEmitError, emit_opt_record_with_profile, emit_record};
 
+// SAFETY: compiler_builtins passes binary128 in q0 and q1, returning q0 on AArch64.
 unsafe extern "C" {
     fn __addtf3(a: f128, b: f128) -> f128;
 }
@@ -33,11 +35,11 @@ struct Quad {
 }
 
 impl Quad {
-    /// Every routine bound at place `r as u32`.
+    /// Bind each routine at its index in the routine mask.
     fn all() -> Quad {
         let mut routines = RoutinePlaces::NONE;
         for r in SoftFloat::ALL {
-            routines.bind(r, r as u32);
+            routines.bind(r, r.bit().trailing_zeros());
         }
         Quad { routines }
     }
@@ -107,7 +109,7 @@ impl Words for Bound {
             return Ok(self.page);
         }
         match is_c(target, SoftFloat::AddTf3.symbol()) {
-            true => Ok(__addtf3 as usize as u64),
+            true => Ok(addr_u64(__addtf3 as *const ())),
             false => Err(ImageError::Unbound { target }),
         }
     }
@@ -121,18 +123,17 @@ fn placed(record: &[u8], name: &str) -> Executable {
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests::routines: the f128 add");
     let mut done: Result<(), PlaceError> = Ok(());
-    let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 16, |code, data| {
+    let exec = must_ok_msg(Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 16, |code, data| {
         let (page, rest) = carve_poll_page(data);
-        let skip = (align - rest.as_ptr() as usize % align) % align;
-        let word_at = skip + relro_len.next_multiple_of(8);
-        rest[word_at..word_at + 8].copy_from_slice(&(__addtf3 as usize as u64).to_le_bytes());
-        let word = rest[word_at..].as_ptr() as u64;
+        let skip = (align - rest.as_ptr().addr() % align) % align;
+        let word_at = super::import_word_offset(skip, relro_len);
+        rest[word_at..word_at + 8].copy_from_slice(&addr_u64(__addtf3 as *const ()).to_le_bytes());
+        let word = addr_u64(rest[word_at..].as_ptr());
         let relro = &mut rest[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = Bound { page, word };
         done = place(&view, symbol, at, &mut words, code, relro);
-    })
-    .expect("the code maps");
+    }), "the code maps");
     done.unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
     exec
 }
@@ -141,7 +142,7 @@ fn placed(record: &[u8], name: &str) -> Executable {
 fn sum_of_one_and_two(exec: &Executable) -> u128 {
     // SAFETY: a placed C function of two quads (q0, q1) returning one (q0), its import word this
     // binary's `__addtf3`; mapped while `exec` lives.
-    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(f128, f128) -> f128>(exec.code_address() as usize) };
+    let f: extern "C" fn(f128, f128) -> f128 = unsafe { exec.as_fn() };
     f(f128::from_bits(ONE), f128::from_bits(TWO)).to_bits()
 }
 
@@ -149,7 +150,7 @@ fn sum_of_one_and_two(exec: &Executable) -> u128 {
 fn both_emitters_use_the_supplied_routine_table() {
     let machine = host_arm64();
     let func = add();
-    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let verified = must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR");
     let names = Quad::all();
     let alloc = Alloc::global();
     let emit_fast = |names: &Quad| {
@@ -161,10 +162,10 @@ fn both_emitters_use_the_supplied_routine_table() {
         let (record, called) = made.unwrap_or_else(|error| panic!("{name} refused the bound f128 add: {error}"));
         assert!(called.iter().eq([SoftFloat::AddTf3]), "{name} calls __addtf3 only: {called:?}");
         let encoded = bytes(record, name);
-        let read_back = read(&encoded).unwrap();
+        let read_back = must_ok(read(encoded.as_slice()));
         assert!((0..read_back.targets()).any(|i| is_c(read_back.target(i), SoftFloat::AddTf3.symbol())),
             "{name} named no __addtf3 target");
-        let got = sum_of_one_and_two(&placed(&encoded, name));
+        let got = sum_of_one_and_two(&placed(encoded.as_slice(), name));
         assert_eq!(got, THREE, "{name}: 1.0 + 2.0 = {got:#034x}");
     }
 

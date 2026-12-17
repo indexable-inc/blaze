@@ -239,7 +239,7 @@ impl TermMouse {
         match b {
             Button::Middle => 1,
             Button::Right => 2,
-            _ => 0,
+            Button::Left | Button::None | Button::WheelUp | Button::WheelDown => 0,
         }
     }
 }
@@ -256,7 +256,7 @@ pub fn register(world: &World) {
     world.component::<PaneFocus>();
     world
         .component::<Back>()
-        .add_trait::<flecs::Exclusive>()
+        .add_trait(flecs::TraitKind::Exclusive)
         .on_delete_target(flecs::Cleanup::Remove);
     world.component::<TermNode>().writable();
     world.component::<TermFocus>();

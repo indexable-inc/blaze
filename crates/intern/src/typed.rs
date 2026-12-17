@@ -75,7 +75,9 @@ impl<T> Ptr<T> {
 /// A store of `T`s, each interned once.
 pub(crate) struct Values<T: ?Sized> {
     store: Store,
-    _of: PhantomData<fn() -> *const T>,
+    // Invariant: a shared store both accepts and returns T. A subtype coercion must
+    // never let another type write through the same erased store.
+    _of: PhantomData<fn() -> *mut T>,
 }
 
 impl<T: ?Sized> Values<T> {
@@ -172,7 +174,8 @@ impl<H, S> Eq for SlicePtr<H, S> {}
 /// A store of header-and-items values, each interned once.
 pub(crate) struct Slices<H, S> {
     store: Store,
-    _of: PhantomData<fn() -> (H, S)>,
+    // Invariant in both types for the same reason as Values.
+    _of: PhantomData<fn() -> *mut (H, S)>,
 }
 
 impl<H, S> Slices<H, S> {
@@ -188,7 +191,7 @@ impl<H, S> Slices<H, S> {
 }
 
 /// `H, S: Sync`: the value is read from whichever thread finds it.
-impl<H: Eq + Sync, S: Eq + Copy + Sync> Slices<H, S> {
+impl<H: Eq + Sync + 'static, S: Eq + Copy + Sync + 'static> Slices<H, S> {
     /// The one copy of `header` and `slice` in the store, under `hash`, written there if it is
     /// not; `header` is dropped when a copy is there already.
     #[inline]
@@ -197,52 +200,38 @@ impl<H: Eq + Sync, S: Eq + Copy + Sync> Slices<H, S> {
             // SAFETY: `at` is a published value of this store (`Store::entry`'s contract), and
             // every value of it is a `Pointee<H, S>` that `intern` wrote whole before publishing.
             let other = unsafe { pointee::<H, S>(at) };
-            other.header.header == header && other.slice == *slice
+            other.header().header == header && other.slice == *slice
         };
         let at = match self.store.entry(hash, same) {
             Entry::Found(at) => at,
-            Entry::Vacant(vacant) => vacant.insert(layout::<H, S>(slice.len()), |to| {
-                // SAFETY: `insert` hands `write` fresh memory of `layout::<H, S>(slice.len())`,
-                // written by no one else.
-                unsafe { write::<H, S>(to, header, slice) }
-            }),
+            Entry::Vacant(vacant) => {
+                // Both structs are repr(C). Compute the tail offset and padded size together
+                // before moving the header. A hit or a panic during lookup drops it normally.
+                let length = slice.len();
+                let (layout, offset) = Layout::new::<HeaderWithLength<H>>()
+                    .extend(Layout::for_value(slice))
+                    .unwrap_or_else(|error| crate::space::capacity_exhausted(error));
+                vacant.insert(layout.pad_to_align(), |to| {
+                    let items = to.as_ptr().wrapping_add(offset).cast::<S>();
+                    let start = to.cast::<HeaderWithLength<H>>();
+                    // SAFETY: insert provides exclusive fresh storage with the header at
+                    // offset zero. This moves it exactly once, before publication.
+                    unsafe { start.write(HeaderWithLength { header, length }) };
+                    // SAFETY: extend reserves an aligned tail for length items, even when
+                    // empty or zero-sized. The allocation is fresh and disjoint, and S: Copy.
+                    unsafe { items.copy_from_nonoverlapping(slice.as_ptr(), length) };
+                })
+            }
         };
         SlicePtr { at, _of: PhantomData }
     }
 }
 
-/// The layout of a `Pointee<H, S>` of `len` items, as `repr(C)` lays it out.
-fn layout<H, S>(len: usize) -> Layout {
-    let (layout, _) = Layout::new::<HeaderWithLength<H>>()
-        .extend(Layout::array::<S>(len).expect("an interned slice's layout"))
-        .expect("an interned slice's layout");
-    layout.pad_to_align()
-}
-
 /// A fat pointer to the `Pointee<H, S>` at `at`, of `len` items.
 fn fat<H, S>(at: NonNull<u8>, len: usize) -> *mut Pointee<H, S> {
+    // Both wide pointers carry the same [S] length. Stage-0's ptr::from_raw_parts
+    // currently drops metadata for non-trait objects, and .cast() requires Sized.
     ptr::slice_from_raw_parts_mut(at.as_ptr().cast::<S>(), len) as *mut Pointee<H, S>
-}
-
-/// Writes `header`, `slice.len()` and `slice`'s items at `to` as one `Pointee<H, S>`.
-///
-/// # Safety
-///
-/// `to` is writable memory of `layout::<H, S>(slice.len())` that nothing else reads or writes
-/// until the value is published.
-unsafe fn write<H, S: Copy>(to: NonNull<u8>, header: H, slice: &[S]) {
-    let fat = fat::<H, S>(to, slice.len());
-    // SAFETY: `fat` points at writable memory of `layout::<H, S>(slice.len())` (the
-    // precondition), so its `header` field is in bounds and aligned (`repr(C)`); this takes the
-    // field's address without reading it.
-    let header_at = unsafe { &raw mut (*fat).header };
-    // SAFETY: `header_at` is in bounds, aligned and not initialized yet; `write` drops nothing.
-    unsafe { header_at.write(HeaderWithLength { header, length: slice.len() }) };
-    // SAFETY: As for `header_at`: the address of the `slice` field, `slice.len()` items long.
-    let items_at = unsafe { &raw mut (*fat).slice }.cast::<S>();
-    // SAFETY: `items_at` has room for `slice.len()` items and is aligned for them, and it is
-    // fresh memory, so it cannot overlap `slice`; `S: Copy`, so copying the bytes is a copy.
-    unsafe { items_at.copy_from_nonoverlapping(slice.as_ptr(), slice.len()) };
 }
 
 /// The `Pointee<H, S>` at `at`.
@@ -252,12 +241,9 @@ unsafe fn write<H, S: Copy>(to: NonNull<u8>, header: H, slice: &[S]) {
 /// `at` points at the start of a published `Pointee<H, S>` of a [`Slices<H, S>`], which lives,
 /// unwritten, for the process.
 unsafe fn pointee<'a, H, S>(at: NonNull<u8>) -> &'a Pointee<H, S> {
-    let header = at.cast::<HeaderWithLength<H>>().as_ptr();
-    // SAFETY: `at` starts a published `Pointee<H, S>` (the precondition), which starts with its
-    // initialized `HeaderWithLength`; this takes the `length` field's address.
-    let length_at = unsafe { &raw const (*header).length };
-    // SAFETY: `length_at` is the initialized `length` of a value never written again.
-    let length = unsafe { length_at.read() };
+    // SAFETY: repr(C) puts the initialized, aligned header first. Keep the original
+    // allocation pointer for the tail, since the header reference only covers the prefix.
+    let length = unsafe { at.cast::<HeaderWithLength<H>>().as_ref() }.length;
     // SAFETY: `length` is the value's own item count, so the fat pointer covers exactly the
     // value, which lives for the process. A wrong length would read past it.
     unsafe { &*fat::<H, S>(at, length) }
@@ -273,8 +259,17 @@ struct Head {
 
 const _: () = assert!(size_of::<Head>() == MAX_ALIGN);
 
-fn record_layout(len: usize) -> Layout {
-    Layout::from_size_align(size_of::<Head>() + len, MAX_ALIGN).expect("an interned value's layout")
+/// Reject overlong names before hashing or joining. The arena limit also
+/// bounds the joined String's allocation below isize::MAX on 32-bit targets.
+pub(crate) fn fits_record(len: usize) -> bool {
+    u32::try_from(len).is_ok() && len <= crate::space::RESERVED - size_of::<Head>()
+}
+
+fn record_layout(bytes: &[u8]) -> Layout {
+    Layout::new::<Head>()
+        .extend(Layout::for_value(bytes))
+        .unwrap_or_else(|error| crate::space::capacity_exhausted(error))
+        .0
 }
 
 /// A value of a [`Records`] store: its ID, order key and bytes, read in place.
@@ -312,7 +307,7 @@ impl Record {
         // SAFETY: `Records::intern` allocates `len` bytes right after the header, in the same
         // allocation, and writes them before publishing it (the invariant); the arena never
         // writes, moves or frees them. A header of another allocation would read its neighbour.
-        unsafe { core::slice::from_raw_parts(after, self.head().len as usize) }
+        unsafe { core::slice::from_raw_parts(after, crate::space::index(self.head().len)) }
     }
 
     /// The record at `at`.
@@ -365,9 +360,11 @@ impl Records {
         let at = match self.store.entry(hash, same) {
             Entry::Found(at) => at,
             Entry::Vacant(vacant) => {
+                let len = u32::try_from(bytes.len())
+                    .unwrap_or_else(|_| crate::space::capacity_exhausted("symbol over 4 GiB"));
+                let layout = record_layout(bytes);
                 let (id, key) = make();
-                let len = u32::try_from(bytes.len()).expect("an interned value of 4 GiB or more");
-                vacant.insert(record_layout(bytes.len()), |to| {
+                vacant.insert(layout, |to| {
                     self.write(to, Head { key, id, len }, bytes)
                 })
             }
@@ -376,11 +373,11 @@ impl Records {
         unsafe { Record::at(at) }
     }
 
-    /// Writes `head` and `bytes` at `to`, fresh memory of `record_layout(bytes.len())`, and sets
+    /// Writes `head` and `bytes` at `to`, fresh memory of `record_layout(bytes)`, and sets
     /// the column's slot for an ID made here.
     fn write(&self, to: NonNull<u8>, head: Head, bytes: &[u8]) {
         let (id, at) = (head.id, to.cast::<Head>());
-        // SAFETY: `to` is fresh memory of `record_layout(len)` that `Vacant::insert` handed us,
+        // SAFETY: `to` is fresh memory of `record_layout(bytes)` that `Vacant::insert` handed us,
         // aligned for a `Head` and with room for it and `len` bytes after it, written by no one
         // else.
         unsafe { at.write(head) };
@@ -390,14 +387,15 @@ impl Records {
         unsafe { after.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         if id >= self.first {
             // Release: a reader that loads the slot sees the header and bytes written above.
-            self.column.ensure((id - self.first) as usize).store(at.as_ptr(), Ordering::Release);
+            let slot = self.column.ensure(crate::space::index(id - self.first));
+            slot.store(at.as_ptr(), Ordering::Release);
         }
     }
 
     /// The record of `id`, an ID made by this process; `None` when it never was.
     #[inline]
     pub(crate) fn get(&self, id: u32) -> Option<Record> {
-        let index = id.checked_sub(self.first)? as usize;
+        let index = crate::space::index(id.checked_sub(self.first)?);
         let at = NonNull::new(self.column.get(index)?.load(Ordering::Acquire))?;
         // SAFETY: only `write` sets a slot, to a header it wrote with its bytes before the store
         // published it, never moved or freed.

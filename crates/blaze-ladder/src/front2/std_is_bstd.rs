@@ -33,7 +33,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     pub(super) fn std_is_bstd(&self, module: LibKey, rest: &[&str], shift: u32, why: tc::MissWhy) -> Fetch<Option<&'static str>> {
         // Only a segment not found after the written `std`: a private item or an ambiguity is
         // found, and its own words say so.
-        if shift != 0 || why != tc::MissWhy::NotFound || rest.len() < 2 || rest[0] != STD {
+        if shift != 0 || why != tc::MissWhy::NotFound || rest.len() < 2 || rest.first().copied() != Some(STD) {
             return Ok(None);
         }
         let not_read = || Gap::Resolve(ResolveError::Path(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } }));
@@ -47,11 +47,11 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // Reference, "Paths", "Path qualifiers", `::`: "in the 2018 edition or later, paths
         // starting with `::` resolve to a crate in the extern prelude"; every blaze edition is
         // 2018 or later). Both resolved on this error's path only.
-        let written = match self.resolver().path(module, false, &rest[..1], Ns::Type) {
+        let written = match self.resolver().path(module, false, &[STD], Ns::Type) {
             Ok(t) => t,
             Err(e) => return self.gap(Gap::Resolve(e)),
         };
-        let prelude = match self.resolver().path(module, true, &rest[..1], Ns::Type) {
+        let prelude = match self.resolver().path(module, true, &[STD], Ns::Type) {
             Ok(t) => t,
             Err(e) => return self.gap(Gap::Resolve(e)),
         };

@@ -26,6 +26,8 @@ use core::fmt;
 use blaze_own::Vec;
 
 use super::{Colour, Packet};
+use crate::int::Cast;
+use crate::safety::IntNarrowExt;
 
 /// How the container is laid out (module docs).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -61,7 +63,9 @@ const TRUN_FIELDS: u32 = 0x0001 | 0x0100 | 0x0200 | 0x0400 | 0x0800;
 /// The identity matrix of `mvhd` and `tkhd` (16.16, with 2.30 for the last column).
 const MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 /// `und`, ISO 639-2's undetermined language, packed as `mdhd` holds it.
-const LANGUAGE_UND: u16 = (((b'u' - 0x60) as u16) << 10) | (((b'n' - 0x60) as u16) << 5) | ((b'd' - 0x60) as u16);
+const LANGUAGE_UND: u16 = (Cast::<u8, u16>::widen(b'u' - 0x60) << 10)
+    | (Cast::<u8, u16>::widen(b'n' - 0x60) << 5)
+    | Cast::<u8, u16>::widen(b'd' - 0x60);
 
 /// One sample, held until it is written.
 #[derive(Clone, Copy, Debug)]
@@ -91,8 +95,6 @@ pub struct Muxer<A: Allocator + Clone> {
     data: Vec<u8, A>,
     /// Bytes ready for the caller.
     out: Vec<u8, A>,
-    /// Bytes the caller has taken.
-    taken: u64,
     /// The first packet's decode and presentation times.
     first: Option<(i64, i64)>,
     last_dts: i64,
@@ -140,7 +142,6 @@ impl<A: Allocator + Clone> Muxer<A> {
             samples: Vec::new_in(alloc.clone()),
             data: Vec::new_in(alloc.clone()),
             out: Vec::new_in(alloc.clone()),
-            taken: 0,
             first: None,
             last_dts: 0,
             count: 0,
@@ -191,9 +192,18 @@ impl<A: Allocator + Clone> Muxer<A> {
             what: "sample size",
             value: i64::try_from(packet.data.len()).unwrap_or(i64::MAX),
         })?;
-        let shown_end = packet.pts.saturating_sub(p0).saturating_add(i64::from(packet.duration));
+        let shown_end = packet.pts.checked_sub(p0)
+            .and_then(|start| start.checked_add(i64::from(packet.duration)))
+            .ok_or(MuxError::Range { sample: n, what: "presentation end", value: packet.pts })?;
+        let count = n.checked_add(1).ok_or(MuxError::TooLarge { kind: *b"stsz", size: n })?;
         if self.layout == Layout::Fragmented && packet.key && !self.samples.is_empty() {
             self.fragment(Some(dt))?;
+        }
+        // All table counts, run lengths and one-based sample indices fit a u32.
+        let held = Cast::<usize, u64>::widen(self.samples.len()) + 1;
+        if held > u64::from(u32::MAX) {
+            let kind = if self.layout == Layout::Fragmented { *b"trun" } else { *b"stsz" };
+            return Err(MuxError::TooLarge { kind, size: held });
         }
         self.samples
             .try_reserve(1)
@@ -206,7 +216,7 @@ impl<A: Allocator + Clone> Muxer<A> {
         self.first = Some((d0, p0));
         self.last_dts = packet.dts;
         self.end = self.end.max(shown_end);
-        self.count += 1;
+        self.count = count;
         Ok(())
     }
 
@@ -216,9 +226,7 @@ impl<A: Allocator + Clone> Muxer<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn bytes(&mut self) -> Vec<u8, A> {
-        let ready = core::mem::replace(&mut self.out, Vec::new_in(self.alloc.clone()));
-        self.taken += ready.len() as u64;
-        ready
+        core::mem::replace(&mut self.out, Vec::new_in(self.alloc.clone()))
     }
 
     /// The rest of the bytes: the whole file (progressive) or the last fragment.
@@ -239,7 +247,7 @@ impl<A: Allocator + Clone> Muxer<A> {
     /// Each held sample's duration: the next one's decode time less its own; the last one's is
     /// `next` less its own, or its packet's.
     fn durations(&mut self, next: Option<i64>) -> Result<(), MuxError> {
-        let first = self.count - self.samples.len() as u64;
+        let first = self.count - Cast::<usize, u64>::widen(self.samples.len());
         for i in 0..self.samples.len() {
             let following = match self.samples.get(i + 1) {
                 Some(s) => Some(s.dt),
@@ -248,7 +256,7 @@ impl<A: Allocator + Clone> Muxer<A> {
             if let Some(following) = following {
                 let delta = following - self.samples[i].dt;
                 self.samples[i].duration = u32::try_from(delta).map_err(|_| MuxError::Range {
-                    sample: first + i as u64,
+                    sample: first + Cast::<usize, u64>::widen(i),
                     what: "sample duration",
                     value: delta,
                 })?;
@@ -315,7 +323,7 @@ impl<A: Allocator + Clone> Muxer<A> {
         if wide {
             w.u64(duration)?;
         } else {
-            w.u32(duration as u32)?;
+            w.u32(duration.trunc_u32())?;
         }
         w.zeros(8)?;
         w.u16(0)?; // layer
@@ -416,7 +424,7 @@ impl<A: Allocator + Clone> Muxer<A> {
             while j < held.len() && held[j].duration == held[i].duration {
                 j += 1;
             }
-            w.u32((j - i) as u32)?;
+            w.u32((j - i).trunc_u32())?;
             w.u32(held[i].duration)?;
             runs += 1;
             i = j;
@@ -435,7 +443,7 @@ impl<A: Allocator + Clone> Muxer<A> {
                 while j < held.len() && held[j].offset == held[i].offset {
                     j += 1;
                 }
-                w.u32((j - i) as u32)?;
+                w.u32((j - i).trunc_u32())?;
                 w.u32(held[i].offset)?;
                 runs += 1;
                 i = j;
@@ -446,9 +454,9 @@ impl<A: Allocator + Clone> Muxer<A> {
         // stss: the key frames, when not every sample is one.
         if held.iter().any(|s| !s.key) {
             let stss = w.full(b"stss", 0, 0)?;
-            w.u32(held.iter().filter(|s| s.key).count() as u32)?;
+            w.u32(held.iter().filter(|s| s.key).count().trunc_u32())?;
             for (i, _) in held.iter().enumerate().filter(|(_, s)| s.key) {
-                w.u32(i as u32 + 1)?;
+                w.u32(i.trunc_u32() + 1)?;
             }
             w.close(stss, *b"stss")?;
         }
@@ -459,13 +467,13 @@ impl<A: Allocator + Clone> Muxer<A> {
         } else {
             w.u32(1)?;
             w.u32(1)?;
-            w.u32(held.len() as u32)?;
+            w.u32(held.len().trunc_u32())?;
             w.u32(1)?;
         }
         w.close(stsc, *b"stsc")?;
         let stsz = w.full(b"stsz", 0, 0)?;
         w.u32(0)?;
-        w.u32(held.len() as u32)?;
+        w.u32(held.len().trunc_u32())?;
         for s in held {
             w.u32(s.size)?;
         }
@@ -504,7 +512,7 @@ impl<A: Allocator + Clone> Muxer<A> {
         self.durations(None)?;
         self.ftyp()?;
         let chunk_at = self.moov()?;
-        let data_len = self.data.len() as u64;
+        let data_len = Cast::<usize, u64>::widen(self.data.len());
         let large = data_len + 8 > u64::from(u32::MAX);
         let mut w = Out(&mut self.out);
         if large {
@@ -512,10 +520,11 @@ impl<A: Allocator + Clone> Muxer<A> {
             w.put(b"mdat")?;
             w.u64(data_len + 16)?;
         } else {
-            w.u32((data_len + 8) as u32)?;
+            w.u32((data_len + 8).trunc_u32())?;
             w.put(b"mdat")?;
         }
-        let data_at = self.taken + self.out.len() as u64;
+        // Progressive output starts here in finish(); bytes() could only take empty buffers.
+        let data_at = Cast::<usize, u64>::widen(self.out.len());
         if let Some(at) = chunk_at {
             let offset = u32::try_from(data_at).map_err(|_| MuxError::TooLarge { kind: *b"stco", size: data_at })?;
             Out(&mut self.out).patch(at, offset);
@@ -534,9 +543,10 @@ impl<A: Allocator + Clone> Muxer<A> {
             self.moov()?;
         }
         self.durations(next)?;
-        self.sequence += 1;
+        self.sequence = self.sequence.checked_add(1)
+            .ok_or(MuxError::TooLarge { kind: *b"mfhd", size: u64::from(self.sequence) + 1 })?;
         let base = self.samples.first().map_or(0, |s| s.dt);
-        let large = self.data.len() as u64 + 8 > u64::from(u32::MAX);
+        let large = Cast::<usize, u64>::widen(self.data.len()) + 8 > u64::from(u32::MAX);
         let Muxer { samples, data, out, sequence, .. } = self;
         let mut w = Out(out);
         let moof = w.open(b"moof")?;
@@ -551,7 +561,7 @@ impl<A: Allocator + Clone> Muxer<A> {
         w.u64(u64::try_from(base).unwrap_or(0))?;
         w.close(tfdt, *b"tfdt")?;
         let trun = w.full(b"trun", 0, TRUN_FIELDS)?;
-        w.u32(samples.len() as u32)?;
+        w.u32(samples.len().trunc_u32())?;
         let offset_at = w.here();
         w.u32(0)?;
         for s in samples.iter() {
@@ -565,15 +575,17 @@ impl<A: Allocator + Clone> Muxer<A> {
         w.close(moof, *b"moof")?;
         let moof_len = w.here() - moof;
         let header = if large { 16 } else { 8 };
-        let offset = u32::try_from(moof_len + header).map_err(|_| MuxError::TooLarge { kind: *b"moof", size: moof_len as u64 })?;
-        w.patch(offset_at, offset);
-        let data_len = data.len() as u64;
+        // trun.data_offset is signed even in version zero.
+        let size = Cast::<usize, u64>::widen(moof_len) + header;
+        let offset = i32::try_from(size).map_err(|_| MuxError::TooLarge { kind: *b"moof", size })?;
+        w.patch(offset_at, u32::from_be_bytes(offset.to_be_bytes()));
+        let data_len = Cast::<usize, u64>::widen(data.len());
         if large {
             w.u32(1)?;
             w.put(b"mdat")?;
             w.u64(data_len + 16)?;
         } else {
-            w.u32((data_len + 8) as u32)?;
+            w.u32((data_len + 8).trunc_u32())?;
             w.put(b"mdat")?;
         }
         w.put(&data[..])?;
@@ -634,7 +646,7 @@ impl<A: Allocator> Out<'_, A> {
             self.u32(0)?;
             self.u32(0)?;
             self.u32(timescale)?;
-            self.u32(duration as u32)
+            self.u32(duration.trunc_u32())
         }
     }
 
@@ -659,7 +671,7 @@ impl<A: Allocator> Out<'_, A> {
 
     fn close(&mut self, at: usize, kind: [u8; 4]) -> Result<(), MuxError> {
         let size = self.here() - at;
-        let size = u32::try_from(size).map_err(|_| MuxError::TooLarge { kind, size: size as u64 })?;
+        let size = u32::try_from(size).map_err(|_| MuxError::TooLarge { kind, size: Cast::<usize, u64>::widen(size) })?;
         self.patch(at, size);
         Ok(())
     }

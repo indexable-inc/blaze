@@ -35,12 +35,24 @@ pub enum MacroSelector {
     All,
 }
 
+impl MacroSelector {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Name(name) => &name.0,
+            Self::All => "*",
+        }
+    }
+}
+
 impl fmt::Display for MacroSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Name(name) => name.fmt(f),
-            Self::All => write!(f, "*"),
-        }
+        f.pad(self.as_str())
+    }
+}
+
+impl<'a> blaze_data::ToValue<blaze_own::Alloc<'a>> for MacroSelector {
+    fn to_value(&self, alloc: blaze_own::Alloc<'a>) -> blaze_data::Value<blaze_own::Alloc<'a>> {
+        super::config_type::toml_text(self.as_str(), alloc)
     }
 }
 
@@ -105,11 +117,13 @@ impl str::FromStr for MacroSelectors {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MacroName, MacroSelector, MacroSelectors};
 
     #[test]
     fn selectors_read_from_a_json_list_of_names() {
-        let read: MacroSelectors = r#"["*", "lazy_static"]"#.parse().unwrap();
+        let Ok(read) = r#"["*", "lazy_static"]"#.parse::<MacroSelectors>() else {
+            panic!("invalid MacroSelectors fixture");
+        };
         assert_eq!(
             read,
             MacroSelectors(vec![

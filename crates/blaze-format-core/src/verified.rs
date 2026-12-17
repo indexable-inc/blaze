@@ -1,5 +1,5 @@
 //! [`Verified`]: the proof that [`crate::open`] checked a record with all it reaches, so every
-//! read through it checks nothing again (rule 74, verify-once), and [`Text`], the text a
+//! read through it reuses that validation (rule 74, verify-once), and [`Text`], the text a
 //! buffer's walk checks once.
 //!
 //! # The proof
@@ -49,14 +49,15 @@ use crate::declared::Declared;
 use crate::offset::Unfit;
 use crate::{FormatError, Offset, Part, Record, Rel, SchemaHash, Slice, raw, schema_of};
 
-/// A `T` that [`crate::open`] checked with everything it reaches: reads through it check
-/// nothing. It derefs to the `T`; [`Verified::target`], [`Verified::items`],
+/// A `T` that [`crate::open`] checked with everything it reaches.
+/// It derefs to the `T`; [`Verified::target`], [`Verified::items`],
 /// [`Verified::as_str`], [`Verified::index`] and [`Verified::field`] read what it holds as
-/// proofs in turn, with no bound, alignment or value check and no `Result`. The module's
+/// proofs in turn, without repeating alignment or value checks. The module's
 /// comment states the invariant.
 #[repr(transparent)]
 pub struct Verified<T> {
-    of: PhantomData<fn() -> T>,
+    // Validation is specific to the exact T, even for distinct 'static subtypes.
+    of: PhantomData<fn(T) -> T>,
     /// The checked buffer from its start to the `T`'s end. Named so no record's field is
     /// hidden by it (a field access through the deref finds this first inside this crate).
     checked_bytes: [u8],
@@ -75,9 +76,9 @@ impl<T: Record> Verified<T> {
         const { T::VERIFIED };
         debug_assert!(prefix.len() >= size_of::<T>());
         // SAFETY: `Verified<T>` is `#[repr(transparent)]` over `[u8]` (its other field is a
-        // zero-sized marker), so a pointer to `[u8]` is one to it with the same length; the
-        // reference borrows `prefix`.
-        unsafe { &*(prefix as *const [u8] as *const Verified<T>) }
+        // zero-sized marker), so the references have identical layout and slice metadata.
+        // The result keeps the lifetime of `prefix`, whose contents the caller has verified.
+        unsafe { core::mem::transmute::<&[u8], &Verified<T>>(prefix) }
     }
 
     /// The `T`, borrowed for as long as the buffer is. An associated function, not a method,
@@ -89,7 +90,7 @@ impl<T: Record> Verified<T> {
         // SAFETY: the invariant: the last `size_of::<T>()` bytes are a `T` at an address
         // aligned for it that `T::check` accepted, which `Record`'s contract makes a valid
         // `T`; the pointer is derived from the proof's bytes, which it lies inside.
-        unsafe { &*this.checked_bytes.as_ptr().add(at).cast::<T>() }
+        unsafe { &*this.checked_bytes.as_ptr().wrapping_add(at).cast::<T>() }
     }
 
     /// Where the `T` is, from the buffer's start.
@@ -114,8 +115,7 @@ impl<T: Record> Verified<T> {
     /// `T`.
     #[inline(always)]
     unsafe fn within<U: Record>(&self, end: usize) -> &Verified<U> {
-        // SAFETY: `end` is inside the bytes, the caller says.
-        let prefix = unsafe { self.checked_bytes.get_unchecked(..end) };
+        let (prefix, _) = self.checked_bytes.split_at(end);
         // SAFETY: the prefix starts where this proof's bytes start, the buffer's start (the
         // invariant's first point), and the caller says the `U` ending it holds the rest.
         unsafe { Verified::assume(prefix) }
@@ -152,8 +152,7 @@ impl<T: Record + PartialEq> PartialEq<T> for Verified<T> {
 }
 
 impl<T: Record, O: Offset> Verified<Rel<T, O>> {
-    /// The `T` this points at, `None` for [`Rel::NONE`]: checked by the walk, so read here
-    /// with no check.
+    /// The `T` this points at, checked by the walk, or `None` for [`Rel::NONE`].
     #[inline]
     pub fn target(&self) -> Option<&Verified<T>> {
         let offset = Verified::get(self).offset;
@@ -162,7 +161,10 @@ impl<T: Record, O: Offset> Verified<Rel<T, O>> {
         }
         // The walk checked `HEADER_LEN <= target` and `target + size_of::<T>() <= field`, so
         // neither sum leaves `0..=Verified::at(self)`.
-        let target = (Verified::at(self) as i64 + offset.distance()) as usize;
+        let Ok(distance) = usize::try_from(offset.distance().unsigned_abs()) else {
+            return None;
+        };
+        let target = Verified::at(self).checked_sub(distance)?;
         // SAFETY: the invariant for a `Rel` (the module's comment): a nonzero offset was checked
         // to reach a `T` aligned for it, ending at or before this field and so inside these
         // bytes, which the deep check accepted.
@@ -171,20 +173,24 @@ impl<T: Record, O: Offset> Verified<Rel<T, O>> {
 }
 
 impl<T: Record, O: Offset> Verified<Slice<T, O>> {
-    /// The `T`s this points at, checked by the walk, so read here with no check.
+    /// The `T`s this points at, checked by the walk.
     #[inline]
     pub fn items(&self) -> Items<'_, T> {
         let slice = Verified::get(self);
         if slice.is_empty() {
             return Items { bytes: &[], len: 0, of: PhantomData };
         }
-        let len = O::count(slice.len) as usize;
-        let start = (Verified::at(self) as i64 + slice.offset.distance()) as usize;
+        let len = slice.count();
+        // A nonempty slice points backwards by at most its field position.
+        let Ok(distance) = usize::try_from(slice.offset.distance().unsigned_abs()) else {
+            return Items { bytes: &[], len: 0, of: PhantomData };
+        };
+        let start = Verified::at(self) - distance;
         let end = start + len * size_of::<T>();
-        // SAFETY: the invariant for a `Slice`: `len` `T`s from the target, ending at or before
+        // The invariant for a `Slice`: `len` `T`s from the target, ending at or before
         // this field and so inside these bytes (`end` is in range); `Items` holds them as its
         // last `len * size_of::<T>()` bytes, each aligned and accepted by the deep check.
-        let bytes = unsafe { self.checked_bytes.get_unchecked(..end) };
+        let (bytes, _) = self.checked_bytes.split_at(end);
         Items { bytes, len, of: PhantomData }
     }
 }
@@ -207,16 +213,15 @@ impl<T: Record, const N: usize> Verified<[T; N]> {
 
 impl<R: Declared> Verified<R> {
     /// The field of type `F` at byte `OFFSET` of the record, as a proof: what the
-    /// [`crate::field!`] macro calls, naming the field. `ty` only names `F` and is never
+    /// [`crate::field!`] macro calls, naming the field. `_ty` only names `F` and is never
     /// called; the field is found by `OFFSET`, which reflection checks at compile time is a
     /// field of `R` of type `F`, so no reference of the caller's stands for it.
     /// An associated function, as [`Verified::get`] is.
     #[inline(always)]
     pub fn field<F: Record, const OFFSET: usize>(
         this: &Verified<R>,
-        ty: fn(&R) -> &F,
+        _ty: fn(&R) -> &F,
     ) -> &Verified<F> {
-        let _ = ty;
         const { R::VERIFIED };
         const { FieldAt::<R, F, OFFSET>::FOUND.assert() };
         // SAFETY: reflection found a field of `R` of type `F` at `OFFSET`, so it ends
@@ -243,31 +248,24 @@ enum Found {
 
 impl Found {
     const fn assert(self) {
-        match self {
-            Found::Field => {}
-            Found::NotAStruct => panic!("a field of a record that is not a struct"),
-            Found::NoField => {
-                panic!("no field of the record has this type at this offset: name it by `field!`")
-            }
-        }
+        assert!(matches!(self, Found::Field), "no field of this type at this offset");
     }
 }
 
 impl<S: 'static, F: 'static, const OFFSET: usize> FieldAt<S, F, OFFSET> {
-    const FOUND: Found = match Type::of::<S>().kind {
-        TypeKind::Struct => {
-            let id = type_info::of::<S>();
-            let (count, mut index, mut found) = (id.fields(0), 0, Found::NoField);
-            while index < count {
-                let field = id.field(0, index);
-                if field.offset() == OFFSET && field.type_id() == type_info::of::<F>() {
-                    found = Found::Field;
-                }
-                index += 1;
+    const FOUND: Found = if let TypeKind::Struct = Type::of::<S>().kind {
+        let id = type_info::of::<S>();
+        let (count, mut index, mut found) = (id.fields(0), 0, Found::NoField);
+        while index < count {
+            let field = id.field(0, index);
+            if field.offset() == OFFSET && field.type_id() == type_info::of::<F>() {
+                found = Found::Field;
             }
-            found
+            index += 1;
         }
-        _ => Found::NotAStruct,
+        found
+    } else {
+        Found::NotAStruct
     };
 }
 
@@ -281,7 +279,11 @@ impl<S: 'static, F: 'static, const OFFSET: usize> FieldAt<S, F, OFFSET> {
 #[macro_export]
 macro_rules! field {
     ($verified:expr, $record:ty, $field:ident) => {
-        $crate::Verified::<$record>::field::<_, { ::core::mem::offset_of!($record, $field) }>(
+        $crate::Verified::<$record>::field::<_, {
+            $crate::declared::Reflected::<$record>::offset::<{
+                $crate::declared::Reflected::<$record>::COUNT
+            }>(::core::stringify!($field))
+        }>(
             $verified,
             |record: &$record| &record.$field,
         )
@@ -293,9 +295,14 @@ macro_rules! field {
 pub struct Items<'a, T> {
     /// The checked buffer from its start to the last item's end.
     bytes: &'a [u8],
+    // The prefix includes earlier records, and zero-sized items add no bytes.
     len: usize,
-    of: PhantomData<fn() -> T>,
+    // Keep the element proof invariant in T, just like Verified<T>.
+    of: PhantomData<fn(T) -> T>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(size_of::<Items<'static, u8>>() == 24);
 
 impl<'a, T: Record> Items<'a, T> {
     #[inline(always)]
@@ -321,33 +328,30 @@ impl<'a, T: Record> Items<'a, T> {
         if self.len == 0 {
             return &[];
         }
+        let first = self.bytes.as_ptr().wrapping_add(self.start()).cast::<T>();
         // SAFETY: the invariant for a `Slice`: the last `len * size_of::<T>()` bytes are `len`
         // `T`s, the first aligned for `T` (and so each), each accepted by the deep check and so
         // a valid `T`; the pointer is derived from the proof's bytes, which they lie inside.
-        unsafe {
-            core::slice::from_raw_parts(self.bytes.as_ptr().add(self.start()).cast::<T>(), self.len)
-        }
+        unsafe { core::slice::from_raw_parts(first, self.len) }
     }
 
     /// Item `index` as a proof, `None` past the end.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&'a Verified<T>> {
-        match index < self.len {
-            true => {
-                let end = self.start() + (index + 1) * size_of::<T>();
-                // SAFETY: item `index` ends at `end`, inside the bytes; it is aligned and was
-                // accepted by the deep check (the invariant for a `Slice`), and the prefix
-                // starts at the buffer's start.
-                Some(unsafe { Verified::assume(self.bytes.get_unchecked(..end)) })
-            }
-            false => None,
-        }
+        self.iter().nth(index)
     }
 
     /// Each item as a proof, in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a Verified<T>> + 'a {
-        let items = *self;
-        (0..items.len).map(move |index| items.get(index).expect("an index below the length"))
+        let start = self.start();
+        let bytes = self.bytes;
+        (0..self.len).map(move |index| {
+            let count = index + 1;
+            // The range covers only validated items, including zero-sized ones.
+            let (prefix, _) = bytes.split_at(start + count * size_of::<T>());
+            // SAFETY: the prefix ends after item count - 1 of the checked slice.
+            unsafe { Verified::assume(prefix) }
+        })
     }
 }
 
@@ -387,8 +391,8 @@ impl<O: Offset> Text<O> {
 }
 
 impl Text {
-    /// [`Text::between_as`] for the default `i32` offset: a plain value; panics as
-    /// [`Slice::between`] does.
+    /// [`Text::between_as`] for the default `i32` offset. [`Slice::between`] encodes
+    /// an unrepresentable edge as a forward reference that verification rejects.
     pub fn between(field_at: u64, target_at: u64, len: usize) -> Text {
         Text { bytes: Slice::between(field_at, target_at, len) }
     }
@@ -402,11 +406,13 @@ unsafe impl<O: Offset> Record for Text<O> {
     const SHALLOW_PLAIN: bool = true;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         let text = raw::in_place::<Text<O>>(bytes, buffer)?;
-        <Slice<u8, O> as Record>::check(bytes, buffer)?;
-        match crate::planted::not_utf8() {
-            false => text.as_str(buffer).map(|_| ()),
-            true => Ok(()),
+        let Some(dest) = text.bytes.destination(buffer)? else {
+            return Ok(());
+        };
+        if crate::planted::not_utf8() {
+            return Ok(());
         }
+        crate::check_ctx::check_utf8_range(dest, buffer)
     }
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         raw::in_place::<Text<O>>(bytes, buffer).map(|_| ())
@@ -422,6 +428,9 @@ impl<O: Offset> Verified<Text<O>> {
         let bytes: &Verified<Slice<u8, O>> =
             unsafe { self.within(Verified::at(self) + size_of::<Slice<u8, O>>()) };
         let bytes = bytes.items().as_slice();
+        // Test controls can deliberately skip UTF-8 validation during the walk.
+        #[cfg(test)]
+        assert!(core::str::from_utf8(bytes).is_ok(), "invalid planted UTF-8 proof");
         // SAFETY: the invariant for a `Text`: its deep check accepted the bytes as UTF-8.
         unsafe { core::str::from_utf8_unchecked(bytes) }
     }

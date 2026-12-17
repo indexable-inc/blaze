@@ -43,6 +43,7 @@
 //! handler but a call left unbound fails `0 refused` (`panic_fmt`'s callee has no instance).
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -122,7 +123,7 @@ fn run_refusal(text: &str) -> Option<String> {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the program's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the program's frame");
     match Front2Program::new(&names, &frame, &files, blaze_own::Alloc::global()) {
         Ok(_) => None,
         Err(e) => Some(format!("{e}")),
@@ -148,14 +149,14 @@ fn a_call_of_panic_impl_reaches_and_binds_the_handler() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();
     assert!(left.is_empty(), "front2 tables every fn the walk reaches; left out: {left:?}");
     let rows: Vec<(String, bool, FnKind, String)> = (0..program.fn_count())
         .map(|i| {
-            let f = program.function(i);
+            let f = program.function(i).must("indexed function row");
             (f.path.to_string(), f.body.is_some(), f.kind, f.symbol.to_string())
         })
         .collect();
@@ -181,7 +182,7 @@ fn a_call_of_panic_impl_reaches_and_binds_the_handler() {
 /// and `test a_panic_with_no_handler_is_refused_by_the_rule ... ok`
 #[test]
 fn a_panic_with_no_handler_is_refused_by_the_rule() {
-    let refusal = run_refusal(&[HEAD, NOT_A_HANDLER, PANICS].concat()).expect("a program that panics with no handler is refused");
+    let refusal = run_refusal(&[HEAD, NOT_A_HANDLER, PANICS].concat()).must("a program that panics with no handler is refused");
     println!("NO HANDLER: {refusal}");
     assert!(refusal.contains("no `#[panic_handler]` fn"), "{refusal}");
     assert!(refusal.contains("There must be a single panic_handler function in the dependency graph"), "{refusal}");
@@ -196,7 +197,7 @@ fn a_panic_with_no_handler_is_refused_by_the_rule() {
 /// twice: .. and ..` and `test two_handlers_are_refused_by_name ... ok`
 #[test]
 fn two_handlers_are_refused_by_name() {
-    let refusal = run_refusal(&[HEAD, HANDLER, SECOND_HANDLER, PANICS].concat()).expect("two handlers are refused");
+    let refusal = run_refusal(&[HEAD, HANDLER, SECOND_HANDLER, PANICS].concat()).must("two handlers are refused");
     println!("TWO HANDLERS: {refusal}");
     assert!(refusal.contains("`panic_handler` is declared twice"), "{refusal}");
 }

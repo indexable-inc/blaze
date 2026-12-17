@@ -94,25 +94,25 @@ pub fn leaks(c: bool) -> fn(&u8) -> &'static u8 {
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}: {}", d.code, item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>"), d.text)).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}: {}", d.code, item.get(crate::must_ok(usize::try_from(d.start), "source offset")..crate::must_ok(usize::try_from(d.end), "source offset")).unwrap_or("<out of range>"), d.text)).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 
 #[test]
 fn a_closure_expected_as_a_fn_pointer_through_blocks_and_branches_takes_its_signature() {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/sites/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024");
     let user = UserCrate { name: "sites", dir: "/sites/", root: "/sites/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -127,7 +127,7 @@ fn a_closure_expected_as_a_fn_pointer_through_blocks_and_branches_takes_its_sign
             BodyRef::Free(k) => k,
             BodyRef::Member { container, .. } => container,
         };
-        names.item_text(k).expect("the body's item text").text
+        crate::must_some(names.item_text(k), "the body's item text").text
     };
 
     // Print every verdict first, so one run shows them all, whichever assertion fails.
@@ -139,7 +139,7 @@ fn a_closure_expected_as_a_fn_pointer_through_blocks_and_branches_takes_its_sign
         println!("borrows {n}: types clean {} {line}", types.is_clean());
         verdicts.push((n, types.is_clean(), v.refused.is_none(), v.findings.len(), line));
     }
-    let of = |n: &str| verdicts.iter().find(|row| row.0 == n).expect("checked above");
+    let of = |n: &str| crate::must_some(verdicts.iter().find(|row| row.0 == n), "checked above");
 
     for n in ["CACHE", "direct", "blocky", "branchy", "matchy"] {
         let (_, types, checked, found, line) = of(n);

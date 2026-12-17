@@ -92,7 +92,7 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
     assert_eq!(platforms, Platform::ALL);
     for row in file.rows.iter() {
         assert_eq!((row.digest, row.size), (Pinned::Pending, Pinned::Pending), "{}", row.platform);
-        let programs = guard(with alloc = alloc { row.programs() }, alloc);
+        let programs = guard(with alloc = alloc { row.programs() }.expect("program storage"), alloc);
         assert_eq!(programs.as_slice(), spec_table(row.platform).as_slice(), "{}", row.platform);
         assert_eq!(row.answers.hostname, "localhost");
     }
@@ -102,12 +102,12 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
         answers.as_str(),
         "hostname=localhost\nuname.m=arm64\nuname.n=localhost\nuname.o=Darwin\nuname.p=arm\nuname.r=20.0.0\nuname.s=Darwin\nuname.v=Darwin Kernel Version 20.0.0\n"
     );
-    assert_eq!(guard(with alloc = alloc { mac.programs() }, alloc).len(), 62);
+    assert_eq!(guard(with alloc = alloc { mac.programs() }.expect("program storage"), alloc).len(), 62);
 
     let mut invalid = mac.answers;
     invalid.uname.v = "two\nlines";
     let rejected = guard(with alloc = alloc { answers_file(&invalid) }, alloc);
-    assert_eq!(rejected.as_ref().expect_err("invalid final line").key, "uname.v");
+    assert!(matches!(rejected.as_ref(), Err(crate::BadAnswer::Invalid { key: "uname.v", .. })));
 }
 
 /// A PENDING digest is the named refusal, for the checked-in file and a fake one; a digest
@@ -132,7 +132,7 @@ fn a_pending_set_is_the_named_refusal() {
     let pinned = fake(&FAKE_A);
     let file = PinsFile::parse(&pinned, alloc).unwrap_or_else(|e| panic!("{e}"));
     let set = apple_set(&file);
-    let folder = guard(with alloc = alloc { set.folder_name() }, alloc);
+    let folder = guard(with alloc = alloc { set.folder_name() }.expect("folder name"), alloc);
     assert_eq!(folder.as_str(), ["base-tools-", DIGEST_A].concat());
     // A platform the file has no row for.
     let missing = guard(with alloc = alloc { BaseSet::from_file(&file, Platform::X86_64UnknownLinuxGnu) }, alloc);
@@ -175,6 +175,8 @@ fn a_program_not_in_the_set_says_command_not_found() {
     let set = apple_set(&file);
     let mut tools = set.step(os("26A434")).expect("an Apple machine");
     let missing = tools.program("cmake", AT).expect_err("no cmake in the fake set");
+    let unsafe_name = tools.program("tool\x1b[0m\n", AT).expect_err("invalid name");
+    assert!(!unsafe_name.to_string().chars().any(char::is_control));
     assert_eq!(missing, NotInSet { name: "cmake", at: AT, platform: Platform::Aarch64AppleDarwin });
     assert_eq!(
         missing.to_string(),
@@ -184,9 +186,9 @@ fn a_program_not_in_the_set_says_command_not_found() {
     assert!(tools.program("/bin/sh", AT).is_err(), "a path is not a program of the set");
     let sh = tools.program("sh", AT).expect("sh is in the set");
     assert_eq!(sh.name(), "sh");
-    assert_eq!(guard(with alloc = alloc { sh.guest_path() }, alloc).as_str(), "/tools/bin/sh");
+    assert_eq!(guard(with alloc = alloc { sh.guest_path() }.expect("guest path"), alloc).as_str(), "/tools/bin/sh");
     let root = HostRoot::new("/w/shelf/base-tools-aa").expect("a host folder");
-    assert_eq!(guard(with alloc = alloc { sh.host_path(&root) }, alloc).as_str(), "/w/shelf/base-tools-aa/bin/sh");
+    assert_eq!(guard(with alloc = alloc { sh.host_path(&root) }.expect("host path"), alloc).as_str(), "/w/shelf/base-tools-aa/bin/sh");
     assert!(tools.finish().id().is_some());
 }
 
@@ -198,7 +200,7 @@ fn a_program_not_in_the_set_says_command_not_found() {
 fn the_profile_grants_the_set_and_no_os_tool() {
     let alloc = alloc();
     let root = HostRoot::new("/w/shelf/base-tools-aa").expect("a host folder");
-    let lines = guard(with alloc = alloc { profile_lines(&root) }, alloc);
+    let lines = guard(with alloc = alloc { profile_lines(&root) }.expect("profile rules"), alloc);
     assert_eq!(
         lines.as_str(),
         "(allow process-exec (subpath \"/w/shelf/base-tools-aa\"))\n(allow file-read* (subpath \"/w/shelf/base-tools-aa\"))\n(allow file-read-metadata (literal \"/w\"))\n(allow file-read-metadata (literal \"/w/shelf\"))\n"
@@ -246,6 +248,28 @@ fn the_profile_grants_the_set_and_no_os_tool() {
     }
     assert_eq!(HostRoot::new("/a/\"b"), Err(HostRootError::Unsayable { path: "/a/\"b" }));
     assert_eq!(root.guest_pair(), ("/tools", "/w/shelf/base-tools-aa"));
+    for path in ["/private", "/USR/BIN", "/a:/b"] {
+        assert!(HostRoot::new(path).is_err());
+    }
+    for path in ["/", "/usr", "/PRIVATE/var", "/Bin", "/w/shelf/base-tools-aa/../bin"] {
+        let profile = ["(allow process-exec (subpath \"", path, "\"))"].concat();
+        assert_eq!(os_tool_in_profile(&profile, ProfileAllows { set_root: &root, sdk_root: None }), Err(OsToolGrant { line: 1, path }));
+    }
+}
+
+#[test]
+fn modified_rows_cannot_supply_paths() {
+    let alloc = alloc();
+    let text = fake(&FAKE_A);
+    let mut file = PinsFile::parse(&text, alloc).expect("valid row");
+    let row = &mut file.rows[0];
+    row.archive = "../archive";
+    let rejected = guard(with alloc = alloc { BaseSet::from_row(row) }, alloc);
+    assert!(matches!(rejected.as_ref(), Err(BaseSetError::Pins(error)) if error.why == PinsWhy::BadName));
+    row.archive = FAKE_A.archive;
+    row.groups[0].programs.push("../tool");
+    let rejected = guard(with alloc = alloc { BaseSet::from_row(row) }, alloc);
+    assert!(matches!(rejected.as_ref(), Err(BaseSetError::Pins(error)) if error.why == PinsWhy::BadName));
 }
 
 /// `key_part` is the digest: it moves with the digest and with nothing else of the file (size,
@@ -341,10 +365,11 @@ fn two_orders_of_one_set_are_equal() {
 /// The fixed environment, sorted by name, with `SOURCE_DATE_EPOCH` as passed in.
 #[test]
 fn the_step_environment_is_fixed() {
-    let env = step_env(SourceDateEpoch(1_700_000_000));
+    let env = step_env(SourceDateEpoch(1_700_000_000)).expect("environment fits");
     let pairs: StdVec<(&str, &str)> = env.iter().map(|(name, value)| (*name, value.as_str())).collect();
     assert_eq!(pairs, [("LC_ALL", "C"), ("PATH", "/tools/bin"), ("SOURCE_DATE_EPOCH", "1700000000"), ("TZ", "UTC")]);
-    assert_eq!(step_env(SourceDateEpoch(u64::MAX))[2].1.as_str(), "18446744073709551615");
+    let max_env = step_env(SourceDateEpoch(u64::MAX)).expect("maximum epoch fits");
+    assert_eq!(max_env[2].1.as_str(), "18446744073709551615");
 }
 
 /// What still comes from the machine: each entry's identity bytes are its tag and its fields,
@@ -384,13 +409,29 @@ fn the_reader_refuses_what_is_not_the_schema() {
     assert_eq!(refused(&riscv), Err((PinsWhy::UnknownPlatform, "riscv64gc-unknown-linux-gnu".to_owned())));
     // Another form.
     assert_eq!(refused(&base.replace("\"form\": 1", "\"form\": 2")), Err((PinsWhy::Form, StdString::new())));
+    // A release needs a host and any explicit port must be usable.
+    for url in [
+        "https://", "https:///archive", "https://:443/tools", "https://?archive", "https://bad host/tools",
+        "https://host/a b", "https://[]/a", "https://[not-ip]/a", "https://[::1]extra/a", "https://host]/a",
+        "https://ho%73t/a", "https://.host/a", "https://host..com/a", "https://ho|st/a", "https://host:bogus/a",
+        "https://host:/a", "https://host:0/a", "https://host:+1/a", "https://host:65536/a",
+        "https://bad%zz@host/a", "https://host/%zz",
+    ] {
+        let text = base.replace("https://example.invalid/base-tools", url);
+        assert_eq!(refused(&text), Err((PinsWhy::Shape("an https URL or PENDING"), url.to_owned())));
+    }
+    for url in ["https://[::1]:443/a", "https://example.com:8443/a"] {
+        let text = base.replace("https://example.invalid/base-tools", url);
+        assert_eq!(PinsFile::parse(&text, alloc).unwrap().release, Pinned::Is(url));
+    }
     // A key of no schema, and a missing one.
     assert_eq!(refused(&base.replace("\"archive\"", "\"archives\"")), Err((PinsWhy::UnknownKey, "archives".to_owned())));
     let no_answers = base.replace(", \"answers\": {\"hostname\": \"localhost\", \"uname\": {\"m\": \"arm64\", \"o\": \"Darwin\", \"p\": \"arm\", \"r\": \"20.0.0\", \"s\": \"Darwin\", \"v\": \"Darwin Kernel Version 20.0.0\"}}", "");
     assert_eq!(refused(&no_answers), Err((PinsWhy::Missing("answers"), StdString::new())));
     // A digest of the wrong form.
     let short = fake(&Fake { digest: "abc", ..FAKE_A });
-    assert_eq!(refused(&short), Err((PinsWhy::Digest, "abc".to_owned())));
+    let length = blaze_hex::DecodeError::Length { expected: 64, actual: 3 };
+    assert_eq!(refused(&short), Err((PinsWhy::Digest(length), "abc".to_owned())));
     // A program name with a folder in it.
     let slash = fake(&Fake { shell: r#""sh", "bin/cat""#, ..FAKE_A });
     assert_eq!(refused(&slash), Err((PinsWhy::BadName, "bin/cat".to_owned())));

@@ -6,7 +6,8 @@ use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
 use blaze_own::Alloc;
 
-use super::*;
+use std::io::{self, Write};
+use crate::FileName;
 use crate::rustfmt_diff::{DiffLine, Mismatch};
 
 /// rustfmt's JSON (serde_json's `to_writer` over serde's derive): one line, no blanks, each
@@ -45,7 +46,7 @@ impl ChangedLines {
     fn push(&mut self, line: &str) {
         // Even an empty line contributes a newline. The end is inclusive.
         if !self.text.is_empty() {
-            self.end += 1;
+            self.end = self.end.saturating_add(1);
         }
         self.text.push_str(line);
         self.text.push('\n');
@@ -100,16 +101,14 @@ impl<'a> JsonEmitter<'a> {
     }
 
     pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        let text = match blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc) {
-            Ok(text) => text,
-            Err(error) => unreachable!("a mismatch holds no bytes and no float, so JSON says all of it: {error}"),
-        };
+        let text = blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         output.write_all(text.as_str().as_bytes())?;
         writeln!(output)
     }
 
     pub(super) fn add_misformatted_file(&mut self, filename: &FileName, diff: Vec<Mismatch>) {
-        let mut mismatches = Vec::with_capacity(diff.len());
+        let mut mismatches = Vec::with_capacity(diff.len().min(crate::MAX_INITIAL_CAPACITY));
         for mismatch in diff {
             let mut original = ChangedLines::new(mismatch.line_number_orig);
             let mut expected = ChangedLines::new(mismatch.line_number);

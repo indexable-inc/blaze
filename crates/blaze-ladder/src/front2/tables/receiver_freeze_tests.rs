@@ -11,7 +11,7 @@ use blaze_typeck::dyn_compat::{MemberVerdict, own_verdict};
 
 use super::head::{FrozenHead, freeze, import};
 use super::head_tests::{CORE_AT, a, cells, world_of};
-use crate::front2::head_record::Head;
+use crate::front2::head_record::{Head, HeadAt};
 use crate::front2::heads::{Store, Want};
 use crate::front2::index::Index;
 use crate::front2::receiver::Pointers;
@@ -65,10 +65,11 @@ fn verdict(looked_up: bool) -> Result<(), MemberVerdict> {
         // store hands it, as head_tests.rs `a_frozen_head_imports_as_today_s_head` does (third
         // run, 2026-11-18: with no text the trait's member was `NoText` and no head imported).
         let _ = today.ensure(names, &mut keys, w);
-        let mut text_of = |at: crate::front2::head_record::HeadAt| -> Option<&'static str> {
+        let mut text_of = |at: HeadAt| -> Option<&'static str> {
             match at {
-                crate::front2::head_record::HeadAt::Fn(k) => today.fns.get(&k).map(|head| head.text),
-                _ => None,
+                HeadAt::Fn(k) => today.fns.get(&k).map(|head| head.text),
+                HeadAt::Adt(_) | HeadAt::Ctor(_) | HeadAt::Trait(_) | HeadAt::Impl(_)
+                | HeadAt::Alias(_) | HeadAt::TraitAlias(_) | HeadAt::Opaque(_) => None,
             }
         };
         let heads = match import(&frozen, &mut text_of, &tys.tys, a(), a()) {

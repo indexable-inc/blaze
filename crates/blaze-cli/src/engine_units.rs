@@ -37,7 +37,7 @@
 //! at a time as asked ([`Back`], counted): the members' units rows (their out holds the
 //! toolchain's id, which no sweep row holds), the graph's, and each `Fetch` row (its out: held, or
 //! a lasting refusal). The `MacroModule` parts come from the graph the names world already
-//! decoded (`macros::parts_of`), never a second decode, and nothing is written: no side record,
+//! decoded (`macros::parts_of_subjects`), never a second decode, and nothing is written: no side record,
 //! index or memo holds what the answer's pages hold (the deleted index saved about 7 ms of the
 //! 180 ms read back on tempo, 2026-11-19, so it was a memo of the cheap part). No held fetch is
 //! statted under the proof: its record's one look is the world's map of it (rule 74). The
@@ -61,6 +61,7 @@ use core::fmt;
 use blaze_drive::{Condition, Input, Key, Kind, Locate, Name, Part, Task, TaskFailure};
 use blaze_engine::{Row, SMap, Stage};
 use blaze_ids::ContentId;
+use blaze_run::guarded::GuardedVec;
 use blaze_own::Vec;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
@@ -68,6 +69,7 @@ use bstd::mem::Frame;
 
 use crate::fetch::FetchEnv;
 use crate::graph_payload::PayloadError;
+use crate::guarded::Scratch;
 use crate::names::{Names, NamesError};
 use crate::units::Laid;
 use crate::work::{Did, Made};
@@ -126,8 +128,8 @@ impl<'b, 'a> Back<'b, 'a> {
 
     /// The stored answer's `Fetch` names, sorted (so the first fetch that moved is the same on
     /// every machine, rule 25). Names only: no row is read.
-    fn fetches<'f>(&self, frame: &'f Frame) -> Vec<Name, &'f Frame> {
-        let mut fetches = Vec::new_in(frame);
+    fn fetches<'f>(&self, frame: &'f Frame) -> GuardedVec<'f, Name> {
+        let mut fetches = GuardedVec::new_in(frame.arena().alloc());
         fetches.extend(self.stored.names().iter().copied().filter(|name| name.kind == Kind::Fetch));
         fetches.sort_unstable();
         fetches
@@ -240,9 +242,9 @@ fn sealed<'b>(list: &'b [u8], frame: &'b Frame) -> &'b [u8] {
     let PlanPlant::SealsFlipped { flag } = PLAN_PLANT.with(Cell::get) else { return list };
     let opened = CrateList::open(list).expect("SealsFlipped: the list written opens");
     let row = (0..CrateGraph::len(&opened)).find(|r| opened.member(*r)).expect("SealsFlipped: the world has a member row to plant in");
-    let mut planted = Vec::from_slice_in(list, frame);
+    let planted = frame.alloc_slice_copy(list);
     planted[HEADER_LEN + row * ROW + FLAGS_AT] ^= flag;
-    planted.into_bump_slice()
+    planted
 }
 
 /// The plan's reads of the stored answer, the profile's `plan:` line: the units stage's rows read
@@ -371,7 +373,8 @@ impl fmt::Display for UnitsCause {
         match self {
             UnitsCause::Refused(why) => write!(f, "{why}"),
             UnitsCause::UnitsMoved { name } | UnitsCause::Failed { name } | UnitsCause::SourceGone { name } | UnitsCause::Unfetched { name } => write!(f, "{} ({name:?})", self.phase()),
-            _ => f.write_str(self.phase()),
+            UnitsCause::ReadBack | UnitsCause::NoAnswer | UnitsCause::NoGraph | UnitsCause::NotSwept
+            | UnitsCause::GraphMoved | UnitsCause::World => f.write_str(self.phase()),
         }
     }
 }
@@ -437,7 +440,7 @@ pub(crate) struct Published<'f> {
 
 /// What the stage found: every record, sorted by name, and the names world.
 pub(crate) struct Discovered<'f> {
-    pub(crate) published: Vec<Published<'f>, &'f Frame>,
+    pub(crate) published: Scratch<'f, Published<'f>>,
     /// Absent without a graph, on the ready path, or when the graph task failed.
     /// A failed world publishes the graph's failure and diagnostic instead of a record.
     pub(crate) names: Option<Names<'f>>,
@@ -451,7 +454,7 @@ pub(crate) struct Discovered<'f> {
     /// again on every command until it succeeds (fetch.md, "The rule for a failure outside the
     /// checkout"), so the Units phase puts it on the engine's owed list (engine_check.rs) and
     /// the answer's certificate does not stand while one is.
-    pub(crate) owed: Vec<Name, &'f Frame>,
+    pub(crate) owed: Scratch<'f, Name>,
 }
 
 impl<'f> Discovered<'f> {
@@ -461,12 +464,12 @@ impl<'f> Discovered<'f> {
     /// proof held.
     pub(crate) fn ready(_stood: &Stood, frame: &'f Frame) -> Discovered<'f> {
         Discovered {
-            published: Vec::new_in(frame),
+            published: with alloc = frame.arena().alloc() { Scratch::new() },
             names: None,
             units: Units::default(),
             cause: UnitsCause::ReadBack,
             plan: PlanRows { stood: true, ..PlanRows::default() },
-            owed: Vec::new_in(frame),
+            owed: with alloc = frame.arena().alloc() { Scratch::new() },
         }
     }
 }
@@ -646,9 +649,9 @@ fn held_stands<'f>(
 /// reads) and record key, and each stored fetch that stands with its out.
 struct Standing<'f> {
     graph_out: ContentId,
-    graph_reads: Vec<(Name, ContentId), &'f Frame>,
+    graph_reads: GuardedVec<'f, (Name, ContentId)>,
     graph_record: Key,
-    fetches: Vec<(Name, ContentId), &'f Frame>,
+    fetches: GuardedVec<'f, (Name, ContentId)>,
 }
 
 /// `Ok` when, under the sweep's `proof`, the stored graph stands with every input no sweep row
@@ -674,7 +677,7 @@ fn stood<'f>(
         let Ok(made) = &one.made else { return Ok(Err(UnitsCause::UnitsMoved { name: one.name })) };
         match back.row(one.name)? {
             Some(row) if !row.failed && row.key == tools.key(one.name, &units) && row.out == made.out => {}
-            _ => return Ok(Err(UnitsCause::UnitsMoved { name: one.name })),
+            Some(_) | None => return Ok(Err(UnitsCause::UnitsMoved { name: one.name })),
         }
     }
     let name = Name::unit_graph();
@@ -685,10 +688,10 @@ fn stood<'f>(
         None => return Ok(Err(UnitsCause::GraphMoved)),
     };
     let Some(graph_record) = back.record(name)? else { return Ok(Err(UnitsCause::Refused(BackRefused::NoKey))) };
-    let mut graph_reads = Vec::with_capacity_in(row.reads.len(), frame);
+    let mut graph_reads = GuardedVec::with_capacity_in(row.reads.len(), frame.arena().alloc());
     graph_reads.extend(row.reads.iter().map(|(id, out)| (id.of, *out)));
     let stored_fetches = back.fetches(frame);
-    let mut fetches = Vec::with_capacity_in(stored_fetches.len(), frame);
+    let mut fetches = GuardedVec::with_capacity_in(stored_fetches.len(), frame.arena().alloc());
     for fetch in stored_fetches.iter() {
         let Some(row) = back.row(*fetch)? else {
             return Err(crate::engine_check::EngineCheckError::MissingIndexedRow { name: *fetch }.into());
@@ -717,7 +720,7 @@ fn read_back<'f>(
     standing: Standing<'f>,
     lockfile: &crate::fetch::Lockfile<'f>,
     graph: &crate::graph::Graph<'f>,
-    records: &mut Vec<Published<'f>, &'f Frame>,
+    records: &mut Scratch<'f, Published<'f>>,
     env: &FetchEnv<'_>,
     frame: &'f Frame,
 ) -> Result<Result<Option<Names<'f>>, UnitsCause>, CliError> {
@@ -743,9 +746,8 @@ fn read_back<'f>(
     // discovered in full (D160).
     let names = {
         let _cx = cx.span("names: the crate list read back");
-        let mut held = Vec::with_capacity_in(sections.list.len(), env.heap.alloc());
-        held.extend_from_slice(sections.list);
-        let held: &'static [u8] = held.leak_static();
+        let held = blaze_own::Box::from_slice_in(sections.list, env.heap.alloc());
+        let held: &'static [u8] = blaze_own::Box::leak_static(held);
         let maker = crate::names::Maker::new(key, view.out, lockfile.lock, graph.member_dirs(), frame);
         crate::names::Names::of_list(held, Some(maker), env.heap.alloc())
     };
@@ -763,12 +765,12 @@ fn read_back<'f>(
     }
     // The module lookups' parts, as graph.rs `run` names them from the same bytes, from the
     // list's proc-macro table: the graph section is not decoded.
-    let parts = crate::macros::parts_of_subjects(graph.source, made.list().macros().map(ContentId), frame);
+    let parts = crate::macros::parts_of_subjects(graph.source, made.list().macros().map(ContentId), frame.arena().alloc());
     crate::names::tell_public(store, &made);
     for (fetch, out) in standing.fetches.iter() {
         let mut record = Made::new_in(*fetch, frame);
         record.out = *out;
-        records.push(Published { name: *fetch, source: fetch.subject, wave: 0, made: Ok(record) });
+        with alloc = frame.arena().alloc() { records.push(Published { name: *fetch, source: fetch.subject, wave: 0, made: Ok(record) }); }
     }
     let mut record = Made::new_in(name, frame);
     record.out = view.out;
@@ -777,7 +779,7 @@ fn read_back<'f>(
     record.reads.extend(standing.graph_reads.iter().copied());
     record.parts.extend(parts.iter().map(|(name, source)| Part { name: *name, locate: Locate::Source(*source), place: 0 }));
     record.payload.extend_from_slice(view.payload);
-    records.push(Published { name, source: graph.source, wave: 1, made: Ok(record) });
+    with alloc = frame.arena().alloc() { records.push(Published { name, source: graph.source, wave: 1, made: Ok(record) }); }
     Ok(Ok(Some(made)))
 }
 
@@ -821,12 +823,12 @@ fn pre_adopt_crates_parallel<'f>(
     env: &FetchEnv<'_>,
     workers: core::num::NonZeroU32,
     frame: &'f Frame,
-) -> Result<Vec<PreAdopt, &'f Frame>, CliError> {
+) -> Result<GuardedVec<'f, PreAdopt>, CliError> {
     use bstd::fs::{Content, Durable, FsKind};
     use bstd::mem::Bytes;
     use bstd::path::Path;
 
-    let mut out = Vec::with_capacity_in(pending.len(), frame);
+    let mut out = GuardedVec::with_capacity_in(pending.len(), frame.arena().alloc());
     out.resize(pending.len(), PreAdopt::Fallback);
     if pending.len() < 2 || workers.get() <= 1 {
         return Ok(out);
@@ -839,18 +841,18 @@ fn pre_adopt_crates_parallel<'f>(
         .map_err(|_| CliError::Text { what: "a scratch frame for parallel crate adoption could not be reserved" })?;
 
     // Open cargo's `registry/cache` crates.io folder list once on the coordinator (read-only).
-    let mut cache_folders: Vec<Path, &Frame> = Vec::new_in(&scratch);
+    let erased = blaze_own::Erased::new(&scratch);
+    let alloc = erased.handle();
+    let mut cache_folders = with alloc = alloc { crate::guarded::Scratch::new() };
     let cargo_registry = if let Some(home) = env.cargo_home {
-        if let Ok(reg_path) = Path::new("registry")
-            && let Ok(reg) = env.fs.home(&span, home, &reg_path)
-        {
+        let reg_path = Path::new("registry")?;
+        if let Ok(reg) = env.fs.home(&span, home, &reg_path) {
             let reg = reg.read_only();
-            if let Ok(cache_path) = Path::new("cache")
-                && let Ok(Some(entries)) = reg.entries(&span, &cache_path)
-            {
+            let cache_path = Path::new("cache")?;
+            if let Ok(Some(entries)) = reg.entries(&span, &cache_path) {
                 for (name, _) in entries.iter().filter(|(name, _)| blaze_fetch::local::crates_io_folder(name)) {
                     if let Ok(sub) = Path::new(name) {
-                        cache_folders.push(cache_path.join(&sub));
+                        with alloc = alloc { cache_folders.push(cache_path.join(&sub)); }
                     }
                 }
             }
@@ -874,7 +876,7 @@ fn pre_adopt_crates_parallel<'f>(
         target: Option<CrateTarget<'a>>,
         result: PreAdopt,
     }
-    let mut jobs: Vec<Job<'_>, &Frame> = Vec::with_capacity_in(pending.len(), &scratch);
+    let mut jobs = with alloc = alloc { crate::guarded::Scratch::with_capacity(pending.len()) };
     for &fetch in pending.iter() {
         let target = lockfile.unit(fetch)
             .and_then(|unit| match unit {
@@ -888,7 +890,7 @@ fn pre_adopt_crates_parallel<'f>(
                 }),
                 blaze_fetch::plan::Unit::Git { .. } => None,
             });
-        jobs.push(Job { target, result: PreAdopt::Fallback });
+        with alloc = alloc { jobs.push(Job { target, result: PreAdopt::Fallback }); }
     }
     let cargo_ref = cargo_registry.as_ref();
     let folders_slice = cache_folders.as_slice();
@@ -933,7 +935,7 @@ fn pre_adopt_crates_parallel<'f>(
                     let full = folder.join(&archive_path);
                     let len = match registry.stat(wcx, &full) {
                         Ok(Some(meta)) if !meta.dir => meta.len,
-                        _ => continue,
+                        Ok(Some(_)) | Ok(None) | Err(_) => continue,
                     };
                     let Ok(len) = usize::try_from(len) else { continue };
                     let Ok(read_frame) = Frame::with_reserve(len.max(1 << 16).saturating_add(1 << 16), bstd::mem::Tag::Other) else {
@@ -951,11 +953,11 @@ fn pre_adopt_crates_parallel<'f>(
                         version: blaze_own::String::from_str_in(target.version, local_alloc),
                         sha256: target.sha256,
                     };
-                    if let Ok((record, _)) = blaze_fetch::local::adopt(&unit, bytes.as_slice(), &blaze_fetch::fetch::Limits::REAL.unpack, local_alloc)
-                        && sources_ref.publish(wcx, &rec_path, Content::bytes(record.as_slice()), Durable::No).is_ok()
-                    {
-                        job.result = PreAdopt::Ready(key);
-                        break;
+                    if let Ok((record, _)) = blaze_fetch::local::adopt(&unit, bytes.as_slice(), &blaze_fetch::fetch::Limits::REAL.unpack, local_alloc) {
+                        if sources_ref.publish(wcx, &rec_path, Content::bytes(record.as_slice()), Durable::No).is_ok() {
+                            job.result = PreAdopt::Ready(key);
+                            break;
+                        }
                     }
                 }
             }
@@ -987,19 +989,20 @@ pub(crate) fn discover<'f>(
 ) -> Result<Discovered<'f>, CliError> {
     let cx = cx.span(UNITS_STAGE_SPAN);
     let alloc = env.heap.alloc();
-    let mut records: Vec<Published<'f>, &'f Frame> = Vec::new_in(frame);
+    let initial_records = laid.members.len() + 2; // root, members and unit graph
+    let mut records: Scratch<'f, Published<'f>> = with alloc = frame.arena().alloc() { Scratch::with_capacity(initial_records) };
     let mut counts = Units::default();
     // The tasks owed to the next command ([`owes`]), each pushed where its result is made.
-    let mut owed: Vec<Name, &'f Frame> = Vec::new_in(frame);
+    let mut owed: Scratch<'f, Name> = with alloc = frame.arena().alloc() { Scratch::with_capacity(initial_records) };
     // The units records, the root's and each member's.
     for unit in core::iter::once(&laid.root).chain(laid.members.iter().map(|(_, made)| made)) {
         let name = unit.name;
         let did = crate::units::copy_units(laid, unit, units, frame)?;
         if owes(name, &did) {
-            owed.push(name);
+            with alloc = frame.arena().alloc() { owed.push(name); }
         }
         let made = published(name, did)?;
-        records.push(Published { name, source: units, wave: 0, made });
+        with alloc = frame.arena().alloc() { records.push(Published { name, source: units, wave: 0, made }); }
     }
     let mut names = None;
     let mut cause = UnitsCause::NoGraph;
@@ -1041,8 +1044,14 @@ pub(crate) fn discover<'f>(
         counts.discovered = 1;
         let mut inputs: Vec<Input, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
         let mut failed: Vec<Name, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
+        // A fetch is accepted at most once, across both successes and failures in all waves.
+        let mut requested = blaze_hash::HashSet::new_in(alloc);
         let mut level = 0u32;
-        let mut git_dirs: Vec<(blaze_manifest::lock::LockId, &'f str), &'f Frame> = Vec::new_in(frame);
+        let erased_frame = blaze_own::Erased::new(frame);
+        let frame_alloc = erased_frame.handle();
+        let mut git_dirs: crate::guarded::Scratch<'_, (blaze_manifest::lock::LockId, &'f str)> = with alloc = frame_alloc {
+            crate::guarded::Scratch::new()
+        };
         // Stateful multi-wave discovery in one bump scratch frame: `plan::plan(lock)`, every
         // crate's manifest layout, and every git workspace layout (`reth`) run once instead of
         // once per dependency level, with zero global heap churn for transient parse/layout data.
@@ -1058,7 +1067,7 @@ pub(crate) fn discover<'f>(
                 scratch_alloc,
             ) {
                 Err(error) => {
-                    let words = bstd::mem::format_in!(frame, "the dependency graph: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("the dependency graph: {error}"));
                     let did = Did::FailedSaying(
                         TaskFailure {
                             name,
@@ -1067,7 +1076,7 @@ pub(crate) fn discover<'f>(
                         crate::work::held_str(words.as_str(), frame),
                     );
                     if owes(name, &did) {
-                        owed.push(name);
+                        with alloc = frame.arena().alloc() { owed.push(name); }
                     }
                     published(name, did)?
                 }
@@ -1084,7 +1093,7 @@ pub(crate) fn discover<'f>(
                             did => {
                                 // The graph whose sources were not fetched is owed with them.
                                 if owes(name, &did) {
-                                    owed.push(name);
+                                    with alloc = frame.arena().alloc() { owed.push(name); }
                                 }
                                 break published(name, did)?;
                             }
@@ -1098,15 +1107,12 @@ pub(crate) fn discover<'f>(
                             Standing(ContentId),
                             NeedFetch(UnitsCause),
                         }
-                        let mut states: Vec<(Name, Key, WantState), &Frame> = Vec::with_capacity_in(wants.len(), frame);
-                        let mut pending_fetches: Vec<Name, &Frame> = Vec::new_in(frame);
+                        let (mut states, mut pending_fetches) = with alloc = frame_alloc {
+                            (crate::guarded::Scratch::with_capacity(wants.len()), crate::guarded::Scratch::new())
+                        };
                         for want in wants.iter() {
                             let fetch = want.name;
-                            if fetch.kind != Kind::Fetch
-                                || inputs.iter().any(|input| input.name == fetch)
-                                || failed.contains(&fetch)
-                                || states.iter().any(|(prev, _, _)| *prev == fetch)
-                            {
+                            if fetch.kind != Kind::Fetch || !requested.insert(fetch) {
                                 board.phase_ended(fetch_mark, 0, board.now(&env.clock));
                                 return Err(EngineCheckError::Unseen { task: name, read: fetch }.into());
                             }
@@ -1118,11 +1124,11 @@ pub(crate) fn discover<'f>(
                                 None => Err(UnitsCause::NoAnswer),
                             };
                             match stands {
-                                Ok(out) => states.push((fetch, fetch_key, WantState::Standing(out))),
-                                Err(why) => {
+                                Ok(out) => with alloc = frame_alloc { states.push((fetch, fetch_key, WantState::Standing(out))); },
+                                Err(why) => with alloc = frame_alloc {
                                     pending_fetches.push(fetch);
                                     states.push((fetch, fetch_key, WantState::NeedFetch(why)));
-                                }
+                                },
                             }
                         }
                         let pre_adopted = pre_adopt_crates_parallel(&cx, lockfile, &pending_fetches, env, workers, frame)?;
@@ -1136,6 +1142,8 @@ pub(crate) fn discover<'f>(
                         });
                         lockfile.want_ahead(pending, env);
                         let mut pending_at = 0usize;
+                        with alloc = frame.arena().alloc() { records.reserve(states.len() + 1); }
+                        with alloc = frame.arena().alloc() { owed.reserve(states.len() + 1); }
                         for (fetch, fetch_key, state) in states.into_iter() {
                             let made = match state {
                                 WantState::Standing(out) => {
@@ -1171,7 +1179,7 @@ pub(crate) fn discover<'f>(
                                             shown.end(board.now(&env.clock));
                                             let did = did?;
                                             if owes(fetch, &did) {
-                                                owed.push(fetch);
+                                                with alloc = frame.arena().alloc() { owed.push(fetch); }
                                                 plan.owed_still = plan.owed_still.saturating_add(u32::from(again));
                                             }
                                             published(fetch, did)?
@@ -1183,12 +1191,12 @@ pub(crate) fn discover<'f>(
                                 Ok(record) => inputs.push(Input { name: fetch, at: fetch_key, out: record.out }),
                                 Err(_) => failed.push(fetch),
                             }
-                            records.push(Published { name: fetch, source: fetch.subject, wave: 0, made });
+                            with alloc = frame.arena().alloc() { records.push(Published { name: fetch, source: fetch.subject, wave: 0, made }); }
                         }
                         board.phase_ended(fetch_mark, u64::try_from(wants.len()).unwrap_or(u64::MAX), board.now(&env.clock));
                     };
                     for (id, dir) in session.located_git_dirs() {
-                        git_dirs.push((id, frame.alloc_str(dir)));
+                        with alloc = frame_alloc { git_dirs.push((id, frame.alloc_str(dir))); }
                     }
                     made
                 }
@@ -1219,7 +1227,7 @@ pub(crate) fn discover<'f>(
             }
             Err(failure) => Err(failure),
         };
-        records.push(Published { name, source: graph.source, wave: 1, made });
+        with alloc = frame.arena().alloc() { records.push(Published { name, source: graph.source, wave: 1, made }); }
     }
     records.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     plan.units_read = back.read.get();
@@ -1236,7 +1244,7 @@ pub(crate) fn discover<'f>(
 fn seal_world<'f>(
     mut record: Made<'f>,
     world: Result<Names<'f>, NamesError>,
-    owed: &mut Vec<Name, &'f Frame>,
+    owed: &mut Scratch<'f, Name>,
     frame: &'f Frame,
 ) -> Result<(Made<'f>, Names<'f>), Failure<'f>> {
     let name = record.name;
@@ -1245,23 +1253,24 @@ fn seal_world<'f>(
         Err(error) => {
             match &error {
                 NamesError::List(_) | NamesError::ListFact { .. } | NamesError::ListDiffers(_) => {
-                    let words = bstd::mem::format_in!(frame, "the crate list of the world could not be written: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("the crate list of the world could not be written: {error}"));
                     let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the crate list", rule: "crate_list.rs" } };
                     return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
                 }
                 // World also carries script and dependency file I/O errors as text. Without
                 // a typed distinction, no such failure can certify the next command.
                 NamesError::NoHome | NamesError::Frame | NamesError::Shelf(_) | NamesError::Toolchain(_)
-                | NamesError::Sources(_) | NamesError::SourcesDir(_) | NamesError::World(_) => owed.push(name),
+                | NamesError::Sources(_) | NamesError::SourcesDir(_) | NamesError::World(_) => with alloc = frame.arena().alloc() { owed.push(name) },
                 NamesError::Graph(_) | NamesError::NoLock | NamesError::NoMembers
                 | NamesError::SharedDirectory { .. } | NamesError::PathNotMember { .. } => {}
             }
-            let words = bstd::mem::format_in!(frame, "names not resolved: {error}");
+            let words = blaze_own::text::format(frame, core::format_args!("names not resolved: {error}"));
             let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the names world", rule: "names.rs" } };
             return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
         }
     };
-    record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame));
+    record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame))
+        .map_err(|why| Failure { failure: TaskFailure { name, why }, words: None })?;
     Ok((record, made))
 }
 
@@ -1296,7 +1305,7 @@ pub(crate) fn stored_graph_at<'m>(cx: &Cx, store: &mut dyn crate::store::Store<'
 /// from the stored unit graph: what `blaze why` outlines a member's file under (engine_why.rs),
 /// never an edition chosen for it.
 pub(crate) struct Editions<'f> {
-    roots: Vec<(&'f str, blaze_surface::Edition), &'f Frame>,
+    roots: GuardedVec<'f, (&'f str, blaze_surface::Edition)>,
 }
 
 impl Editions<'_> {
@@ -1322,7 +1331,7 @@ pub(crate) fn stored_editions<'f>(cx: &Cx, store: &mut dyn crate::store::Store<'
         Ok(decoded) => decoded,
         Err(why) => return Ok(Err(BackRefused::Graph { key, why })),
     };
-    let mut roots: Vec<(&'f str, blaze_surface::Edition), &'f Frame> = Vec::new_in(frame);
+    let mut roots: GuardedVec<'f, (&'f str, blaze_surface::Edition)> = GuardedVec::new_in(frame.arena().alloc());
     let list = match sections.crates() {
         Ok(Some(list)) => list,
         Ok(None) => return Ok(Ok(Editions { roots })),
@@ -1337,7 +1346,7 @@ pub(crate) fn stored_editions<'f>(cx: &Cx, store: &mut dyn crate::store::Store<'
         // `/0/a/src/lib.rs`: the checkout's tree, then the file; its folder is the crate's.
         let Some(file) = list.root(r).strip_prefix("/0/") else { continue };
         let folder = match file.rsplit_once('/') {
-            Some((folder, _)) => crate::work::held_str(bstd::mem::format_in!(frame, "{folder}/").as_str(), frame),
+            Some((folder, _)) => crate::work::held_str(blaze_own::text::format(frame, core::format_args!("{folder}/")).as_str(), frame),
             None => "",
         };
         roots.push((folder, crate::units::syntax_of(unit.edition.syntax)));
@@ -1432,12 +1441,15 @@ pub(crate) fn crate_cells<'a>(payload: &[u8], out: ContentId, into: &mut blaze_e
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, Frame, Made, Name, NamesError, PayloadError, Scratch, TaskFailure, crate_cells,
+        seal_world,
+    };
 
     #[test]
     fn failed_world_refuses_the_graph_and_keeps_the_workspace_diagnostic() {
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
-        let mut owed = Vec::new_in(&frame);
+        let mut owed = with alloc = frame.arena().alloc() { Scratch::new() };
         let name = Name::unit_graph();
         let error = seal_world(Made::new_in(name, &frame), Err(NamesError::NoMembers), &mut owed, &frame)
             .err().expect("no record without a world");
@@ -1449,7 +1461,7 @@ mod tests {
     #[test]
     fn missing_home_leaves_the_graph_owed() {
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
-        let mut owed = Vec::new_in(&frame);
+        let mut owed = with alloc = frame.arena().alloc() { Scratch::new() };
         let name = Name::unit_graph();
         assert!(seal_world(Made::new_in(name, &frame), Err(NamesError::NoHome), &mut owed, &frame).is_err());
         assert_eq!(owed.as_slice(), &[name]);

@@ -8,7 +8,7 @@
 //! press Enter, then keep pressing Enter while the message is still in the box. While it is busy,
 //! Enter queues the message (the box clears), so this also covers sends during a turn.
 use crate::daemon::Session;
-use crate::err::{Result, bail};
+use crate::err::{Error, Result};
 use std::time::{Duration, Instant};
 
 pub fn send(s: &Session, text: &str, submit: bool) -> Result<()> {
@@ -41,7 +41,7 @@ fn cursor_confirm(s: &Session, text: &str) -> Result<()> {
             return Ok(());
         }
         if Instant::now() > deadline {
-            bail!("cursor kept the message in its input box for 60s without submitting it");
+            return Err(Error::msg("cursor kept the message in its input box for 60s without submitting it"));
         }
         s.write(b"\r")?;
     }
@@ -51,8 +51,9 @@ fn cursor_confirm(s: &Session, text: &str) -> Result<()> {
 fn cursor_input(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let top = lines.iter().rposition(|l| l.trim_start().starts_with("▄▄▄"))?;
-    let bottom = top + 1 + lines[top + 1..].iter().position(|l| l.trim_start().starts_with("▀▀▀"))?;
-    Some(lines[top + 1..bottom].join(" ").trim().trim_start_matches('→').to_string())
+    let body = lines.get(top + 1..)?;
+    let bottom = body.iter().position(|l| l.trim_start().starts_with("▀▀▀"))?;
+    Some(body.get(..bottom)?.join(" ").trim().trim_start_matches('→').to_string())
 }
 
 fn squash(s: &str) -> String {

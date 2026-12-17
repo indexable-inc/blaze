@@ -2,6 +2,29 @@
 //! the depth is the caller's to count; these are the types it counts with.
 
 use core::fmt;
+use blaze_own::{Alloc, cap::Vec};
+use crate::error::{StreamError, Table};
+
+/// Maximum payload of one expansion table. A small input can repeat one
+/// fragment many times, so a step budget alone cannot bound copied bytes.
+pub(crate) const OUTPUT_BYTES: usize = 1 << 26;
+
+pub(crate) fn check_table<T>(len: usize, additional: usize, table: Table) -> Result<(), StreamError> {
+    let max = OUTPUT_BYTES / core::mem::size_of::<T>().max(1);
+    if len > max || additional > max - len {
+        return Err(StreamError::TooLarge { table });
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve_table<T>(
+    rows: &mut Vec<T>,
+    additional: usize,
+    table: Table,
+) -> Result<(), StreamError> using alloc: Alloc<'_> {
+    check_table::<T>(rows.len(), additional, table)?;
+    rows.try_reserve(additional).map_err(|_| StreamError::TooLarge { table })
+}
 
 /// `#![recursion_limit = "n"]`: how deep calls made by calls may go.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -25,7 +48,7 @@ impl Depth {
     pub fn deeper(self, limit: RecursionLimit) -> Result<Depth, LimitReached> {
         match self.0.checked_add(1) {
             Some(next) if next <= limit.most => Ok(Depth(next)),
-            _ => Err(LimitReached { limit }),
+            Some(_) | None => Err(LimitReached { limit }),
         }
     }
 }

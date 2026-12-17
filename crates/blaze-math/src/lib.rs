@@ -63,9 +63,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod fns;
 mod geom;
 mod interval;

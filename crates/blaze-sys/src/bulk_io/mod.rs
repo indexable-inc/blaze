@@ -205,6 +205,7 @@ pub struct BatchReadReq<'a> {
     pub path: &'a [u8],
     pub slot_index: usize,
     pub max_bytes: usize,
+    /// Minimum required bytes, capped at `max_bytes`. Only a probe determines truncation.
     pub expected_len: Option<usize>,
 }
 
@@ -212,6 +213,166 @@ pub struct BatchReadReq<'a> {
 pub struct BatchReadOutcome {
     pub bytes_read: usize,
     pub truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadAction {
+    /// Read a nonempty window into the slot at the same offset.
+    Read { offset: usize, len: usize },
+    /// Read one byte from the same open file into a separate scratch buffer.
+    ProbeCap { offset: u64 },
+    Complete(BatchReadOutcome),
+    Error(BulkError),
+}
+
+#[derive(Clone, Copy)]
+enum ReadState {
+    Reading,
+    ProbingCap,
+    Done(BatchReadOutcome),
+    Failed(BulkError),
+}
+
+/// Progress of one bounded read. A partial read may be the final bytes of the
+/// file, so charge a short-read retry only when more bytes actually arrive.
+pub struct ReadProgress {
+    state: ReadState,
+    max_bytes: usize,
+    minimum: usize,
+    exhausted_expected: usize,
+    max_step: usize,
+    after_short_read: bool,
+    transferred: usize,
+    retries: usize,
+}
+
+impl ReadProgress {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn new(max_bytes: usize, expected_len: Option<usize>, max_step: usize) -> Self {
+        let minimum = expected_len.unwrap_or(0).min(max_bytes);
+        Self {
+            state: if max_bytes == 0 { ReadState::ProbingCap } else { ReadState::Reading },
+            max_bytes,
+            minimum,
+            exhausted_expected: match expected_len {
+                Some(_) => minimum,
+                None => max_bytes,
+            },
+            max_step: if max_step == 0 { 1 } else { max_step },
+            after_short_read: false,
+            transferred: 0,
+            retries: 0,
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn step_len(&self) -> usize {
+        self.max_bytes.saturating_sub(self.transferred).min(self.max_step)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn next_action(&self) -> ReadAction {
+        match self.state {
+            ReadState::Reading => ReadAction::Read {
+                offset: self.transferred,
+                len: self.step_len(),
+            },
+            ReadState::ProbingCap => ReadAction::ProbeCap { offset: crate::usize_to_u64(self.transferred) },
+            ReadState::Done(outcome) => ReadAction::Complete(outcome),
+            ReadState::Failed(err) => ReadAction::Error(err),
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn on_read(&mut self, result: Result<usize, Errno>, stats: &mut BulkStats) {
+        match self.state {
+            ReadState::Reading => {}
+            ReadState::ProbingCap | ReadState::Done(_) | ReadState::Failed(_) => return,
+        }
+        match result {
+            Ok(0) => {
+                if self.transferred < self.minimum {
+                    self.fail_short(self.minimum);
+                } else {
+                    self.complete(false, stats);
+                }
+            }
+            Ok(n) => {
+                if self.after_short_read && !self.try_retry(stats) {
+                    self.fail_short(self.exhausted_expected);
+                    return;
+                }
+                let step_len = self.step_len();
+                let advanced = n.min(step_len);
+                self.transferred = self.transferred.saturating_add(advanced);
+                if self.transferred >= self.max_bytes {
+                    self.after_short_read = false;
+                    self.state = ReadState::ProbingCap;
+                } else {
+                    self.after_short_read = advanced < step_len;
+                }
+            }
+            Err(Errno::Intr | Errno::Again) => {
+                if !self.try_retry(stats) {
+                    self.fail_short(self.exhausted_expected);
+                }
+            }
+            Err(errno) => {
+                self.state = ReadState::Failed(BulkError::Os { op: BulkOp::ReadFixed, errno });
+            }
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn on_probe(&mut self, result: Result<usize, Errno>, stats: &mut BulkStats) {
+        match self.state {
+            ReadState::ProbingCap => {}
+            ReadState::Reading | ReadState::Done(_) | ReadState::Failed(_) => return,
+        }
+        match result {
+            Ok(n) => self.complete(n != 0, stats),
+            Err(errno) => {
+                if matches!(errno, Errno::Intr | Errno::Again) && self.try_retry(stats) {
+                    return;
+                }
+                self.state = ReadState::Failed(BulkError::Os { op: BulkOp::ReadFixed, errno });
+            }
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn try_retry(&mut self, stats: &mut BulkStats) -> bool {
+        if self.retries >= MAX_SHORT_IO_RETRIES {
+            return false;
+        }
+        self.retries = self.retries.saturating_add(1);
+        stats.short_io_retries = stats.short_io_retries.saturating_add(1);
+        true
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn fail_short(&mut self, expected: usize) {
+        self.state = ReadState::Failed(BulkError::ShortIoExhausted {
+            op: BulkOp::ReadFixed,
+            offset: 0,
+            transferred: self.transferred,
+            expected,
+        });
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn complete(&mut self, truncated: bool, stats: &mut BulkStats) {
+        stats.fixed_reads = stats.fixed_reads.saturating_add(1);
+        self.state = ReadState::Done(BatchReadOutcome { bytes_read: self.transferred, truncated });
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,7 +391,7 @@ pub struct FixedSliceWrite {
 
 #[blaze::noalloc]
 pub fn validate_disjoint_writes(slices: &[DisjointWrite<'_>]) -> Result<u64, BulkError> {
-    validate_write_ranges(slices.iter().map(|slice| (slice.file_offset, slice.bytes.len())))
+    validate_write_ranges(slices, |slice| (slice.file_offset, slice.bytes.len()))
 }
 
 #[blaze::noalloc]
@@ -253,33 +414,77 @@ pub fn validate_disjoint_fixed_writes(
             return Err(BulkError::BufferTooSmall { needed: end, capacity: pool.slot_bytes() });
         }
     }
-    validate_write_ranges(slices.iter().map(|slice| (slice.file_offset, slice.len)))
+    validate_write_ranges(slices, |slice| (slice.file_offset, slice.len))
 }
 
-fn validate_write_ranges(
-    mut ranges: impl Iterator<Item = (u64, usize)> + Clone,
+#[blaze::noalloc]
+fn validate_write_ranges<T, #[blaze::noalloc] F: Fn(&T) -> (u64, usize) + Copy>(
+    slices: &[T],
+    range: F,
 ) -> Result<u64, BulkError> {
-    let overflow = BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
-    let mut total = 0u64;
-    while let Some((first_offset, first_len)) = ranges.next() {
+    let overflow: BulkError =
+        BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" };
+    let mut total: u64 = 0;
+    let mut prev_start: u64 = 0;
+    let mut prev_end: u64 = 0;
+    let mut prev_len: usize = 0;
+    let mut has_prev: bool = false;
+    let mut sorted: bool = true;
+
+    // Single O(N) fast pass: validate every range bound and total byte count, catch immediate
+    // adjacent overlaps in O(1), and prove disjointness in O(N) whenever ranges are sorted.
+    let mut rest = slices;
+    while let Some((slice, tail)) = rest.split_first() {
+        rest = tail;
+        let (offset, len) = range(slice);
+        if len == 0 {
+            continue;
+        }
+        let bytes: u64 = crate::usize_to_u64(len);
+        let end: u64 = offset.checked_add(bytes).ok_or(overflow)?;
+        if end > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
+            return Err(overflow);
+        }
+        total = total.checked_add(bytes).ok_or(overflow)?;
+        if has_prev && offset < prev_end {
+            if prev_start < end {
+                return Err(BulkError::OverlappingWrite {
+                    first_offset: prev_start,
+                    first_len: prev_len,
+                    second_offset: offset,
+                    second_len: len,
+                });
+            }
+            sorted = false;
+        }
+        prev_start = offset;
+        prev_end = end;
+        prev_len = len;
+        has_prev = true;
+    }
+
+    if sorted {
+        return Ok(total);
+    }
+
+    // Slow path for genuinely out-of-order ranges (no heap allocation permitted here): all
+    // individual bounds were already proven <= i64::MAX in the linear pass above.
+    rest = slices;
+    while let Some((first, tail)) = rest.split_first() {
+        rest = tail;
+        let (first_offset, first_len) = range(first);
         if first_len == 0 {
             continue;
         }
-        let first_bytes = u64::try_from(first_len).map_err(|_| overflow)?;
-        let first_end = first_offset.checked_add(first_bytes).ok_or(overflow)?;
-        if first_end > i64::MAX as u64 {
-            return Err(overflow);
-        }
-        total = total.checked_add(first_bytes).ok_or(overflow)?;
-        for (second_offset, second_len) in ranges.clone() {
+        let first_end: u64 = first_offset.wrapping_add(crate::usize_to_u64(first_len));
+        let mut others = tail;
+        while let Some((second, next)) = others.split_first() {
+            others = next;
+            let (second_offset, second_len) = range(second);
             if second_len == 0 || second_offset >= first_end {
                 continue;
             }
-            let second_bytes = u64::try_from(second_len).map_err(|_| overflow)?;
-            let second_end = second_offset.checked_add(second_bytes).ok_or(overflow)?;
-            if second_end > i64::MAX as u64 {
-                return Err(overflow);
-            }
+            let second_end: u64 = second_offset.wrapping_add(crate::usize_to_u64(second_len));
             if first_offset < second_end {
                 return Err(BulkError::OverlappingWrite {
                     first_offset,
@@ -340,10 +545,13 @@ pub trait BulkWriter: SliceWriter {
         bytes: &[u8],
     ) -> Result<usize, BulkError> {
         let written = self.write_disjoint_slices(pool, &[DisjointWrite { file_offset, bytes }])?;
-        usize::try_from(written).map_err(|_| BulkError::InvalidArg {
-            op: BulkOp::WriteFixed,
-            what: "written length exceeds usize",
-        })
+        let Ok(len) = usize::try_from(written) else {
+            return Err(BulkError::InvalidArg {
+                op: BulkOp::WriteFixed,
+                what: "written length exceeds usize",
+            });
+        };
+        Ok(len)
     }
 }
 
@@ -369,15 +577,22 @@ pub trait BulkIo {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
     let expected = dst.len();
-    if offset.checked_add(expected as u64).is_none_or(|end| end > i64::MAX as u64) {
+    if !matches!(offset.checked_add(crate::usize_to_u64(expected)), Some(end) if end <= u64::from_ne_bytes(i64::MAX.to_ne_bytes())) {
         return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
     }
     let mut transferred = 0;
     let mut retries = 0;
     while transferred < expected {
-        let at = offset + transferred as u64;
-        match crate::posix::io::pread(fd, &mut dst[transferred..], at) {
+        let at = offset + crate::usize_to_u64(transferred);
+        let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
+            op: BulkOp::ReadFixed,
+            what: "output read position exceeds buffer",
+        })?;
+        match crate::posix::io::pread(fd, remaining, at) {
             Ok(0) => break,
+            Ok(count) if count > remaining.len() => {
+                return Err(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow });
+            }
             Ok(count) => {
                 transferred += count;
                 if transferred == expected {
@@ -451,7 +666,13 @@ fn unix_path<'a>(
     if path.is_empty() {
         return Err(BulkError::InvalidPath { index });
     }
-    crate::Path::in_buffer(path, buffer).map_err(|_| BulkError::InvalidPath { index })
+    // InvalidPath identifies the failed request in a batch. Only validation
+    // errors belong here, so propagate any other errno with its operation.
+    match crate::Path::in_buffer(path, buffer) {
+        Ok(path) => Ok(path),
+        Err(Errno::Inval | Errno::NameTooLong) => Err(BulkError::InvalidPath { index }),
+        Err(errno) => Err(BulkError::Os { op: BulkOp::Open, errno }),
+    }
 }
 
 #[cfg(any(
@@ -505,12 +726,12 @@ mod host {
             match read_at(buf, offset) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let overflow = BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow };
+                    let chunk = buf.get(..n).ok_or(overflow)?;
+                    offset = offset.checked_add(crate::usize_to_u64(n)).ok_or(overflow)?;
                     retries = 0;
                     stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-                    if let Some(chunk) = buf.get(..n) {
-                        on_chunk(chunk);
-                    }
-                    offset = offset.saturating_add(n as u64);
+                    on_chunk(chunk);
                 }
                 Err(errno) if matches!(errno, Errno::Intr | Errno::Again) => {
                     if retries >= MAX_SHORT_IO_RETRIES {
@@ -523,5 +744,73 @@ mod host {
             }
         }
         Ok(offset)
+    }
+}
+
+#[cfg(test)]
+mod validate_write_ranges_tests {
+    use super::{BulkError, BulkOp, DisjointWrite, validate_disjoint_writes, validate_write_ranges};
+
+    #[test]
+    fn sorted_disjoint_and_touching_ranges_validate_in_linear_pass() {
+        let mut offsets = [0u16; 20_000];
+        for (i, offset) in offsets.iter_mut().enumerate() {
+            *offset = crate::test_support::ok(u16::try_from(i));
+        }
+        let total = validate_write_ranges(&offsets, |&offset| (u64::from(offset), 1));
+        assert_eq!(total, Ok(crate::usize_to_u64(offsets.len())));
+
+        let slices: [DisjointWrite<'_>; 3] = [
+            DisjointWrite { file_offset: 0, bytes: b"abcd" },
+            DisjointWrite { file_offset: 4, bytes: b"" },
+            DisjointWrite { file_offset: 4, bytes: b"ef" },
+        ];
+        assert_eq!(validate_disjoint_writes(&slices), Ok(6));
+    }
+
+    #[test]
+    fn unsorted_disjoint_and_overlapping_and_overflow_ranges_are_verified() {
+        let unsorted_ok: [DisjointWrite<'_>; 3] = [
+            DisjointWrite { file_offset: 100, bytes: b"aaaa" },
+            DisjointWrite { file_offset: 0, bytes: b"bb" },
+            DisjointWrite { file_offset: 50, bytes: b"ccc" },
+        ];
+        assert_eq!(validate_disjoint_writes(&unsorted_ok), Ok(9));
+
+        let sorted_overlap: [DisjointWrite<'_>; 2] = [
+            DisjointWrite { file_offset: 10, bytes: b"abcd" },
+            DisjointWrite { file_offset: 13, bytes: b"xy" },
+        ];
+        assert_eq!(
+            validate_disjoint_writes(&sorted_overlap),
+            Err(BulkError::OverlappingWrite {
+                first_offset: 10,
+                first_len: 4,
+                second_offset: 13,
+                second_len: 2,
+            })
+        );
+
+        let unsorted_overlap: [DisjointWrite<'_>; 3] = [
+            DisjointWrite { file_offset: 100, bytes: b"abcd" },
+            DisjointWrite { file_offset: 0, bytes: b"xy" },
+            DisjointWrite { file_offset: 102, bytes: b"zz" },
+        ];
+        assert_eq!(
+            validate_disjoint_writes(&unsorted_overlap),
+            Err(BulkError::OverlappingWrite {
+                first_offset: 100,
+                first_len: 4,
+                second_offset: 102,
+                second_len: 2,
+            })
+        );
+
+        let overflow: [DisjointWrite<'_>; 1] =
+            [DisjointWrite { file_offset: u64::from_ne_bytes(i64::MAX.to_ne_bytes()), bytes: b"a" }];
+        assert_eq!(
+            validate_disjoint_writes(&overflow),
+            Err(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file range overflows" })
+        );
     }
 }

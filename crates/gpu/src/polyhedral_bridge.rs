@@ -123,7 +123,7 @@ pub struct ProvenTilePlan {
     tiled_axes: [u8; 2],
     swizzle: Swizzle,
     target: TargetModel,
-    bounds_proofs: [Option<AffineBoundsProof>; MAX_BOUNDS_PROOFS as usize],
+    bounds_proofs: [Option<AffineBoundsProof>; crate::usize_from_u8(MAX_BOUNDS_PROOFS)],
     bounds_count: u8,
 }
 
@@ -164,7 +164,7 @@ impl ProvenTilePlan {
         self.target
     }
 
-    pub const fn bounds_proofs(&self) -> &[Option<AffineBoundsProof>; MAX_BOUNDS_PROOFS as usize] {
+    pub const fn bounds_proofs(&self) -> &[Option<AffineBoundsProof>; crate::usize_from_u8(MAX_BOUNDS_PROOFS)] {
         &self.bounds_proofs
     }
 
@@ -206,13 +206,13 @@ pub fn apply_independence_proof_to_nest(
         .loops
         .get_mut(..usize::from(nest.num_loops))
         .ok_or(PolyhedralBridgeError::Rewrite(RewriteError::TooManyLoops))?;
-    if let Some(missing) = active.iter().position(Option::is_none) {
+    if let Some((missing, _)) = (0..nest.num_loops).zip(active.iter()).find(|(_, slot)| slot.is_none()) {
         return Err(PolyhedralBridgeError::Rewrite(RewriteError::InvalidCursor(LoopCursor(
-            missing as u8,
+            missing,
         ))));
     }
-    for (level, axis) in active.iter_mut().flatten().enumerate() {
-        if proof.is_level_independent(level as u8) {
+    for (level, axis) in (0..nest.num_loops).zip(active.iter_mut().flatten()) {
+        if proof.is_level_independent(level) {
             axis.carries_dep = false;
         }
     }
@@ -222,7 +222,14 @@ pub fn apply_independence_proof_to_nest(
 fn schedule_error(error: ScheduleError) -> PolyhedralBridgeError {
     match error {
         ScheduleError::BankConflict(conflict) => PolyhedralBridgeError::BankConflict(conflict),
-        other => PolyhedralBridgeError::Schedule(other),
+        ScheduleError::ZeroTileDim
+        | ScheduleError::SharedMemExceeded { .. }
+        | ScheduleError::AsyncCopyUnsupported
+        | ScheduleError::WarpSpecializationUnsupported
+        | ScheduleError::InvalidPipelineStages
+        | ScheduleError::UnalignedToWarp
+        | ScheduleError::ExceedsMaxThreads { .. }
+        | ScheduleError::BufferTooSmall { .. } => PolyhedralBridgeError::Schedule(error),
     }
 }
 
@@ -236,8 +243,8 @@ fn tile_plan(
     let tile_a_layout = verified_schedule.tile_a_layout();
     let tile_b_layout = verified_schedule.tile_b_layout();
     // Swizzling can extend the backing span beyond the logical element count.
-    let required = (tile_a_layout.span_elems() as u64)
-        .saturating_add(tile_b_layout.span_elems() as u64)
+    let required = crate::u64_from_usize(tile_a_layout.span_elems())
+        .saturating_add(crate::u64_from_usize(tile_b_layout.span_elems()))
         .saturating_mul(u64::from(schedule.elem_bytes))
         .saturating_mul(u64::from(schedule.pipeline_stages));
     if required > u64::from(target.shared_mem_bytes) {
@@ -263,7 +270,7 @@ fn tile_plan(
         tiled_axes,
         swizzle: schedule.swizzle,
         target: *target,
-        bounds_proofs: [None; MAX_BOUNDS_PROOFS as usize],
+        bounds_proofs: [None; crate::usize_from_u8(MAX_BOUNDS_PROOFS)],
         bounds_count: 0,
     })
 }
@@ -307,6 +314,7 @@ pub fn attach_bounds_proofs(
     }
     let expected = plan.tile_proof.depth();
     plan.bounds_proofs.fill(None);
+    plan.bounds_count = 0;
     for (slot, &proof) in plan.bounds_proofs.iter_mut().zip(bounds) {
         if proof.depth() != expected {
             return Err(PolyhedralBridgeError::BoundsDepthMismatch {
@@ -315,8 +323,8 @@ pub fn attach_bounds_proofs(
             });
         }
         *slot = Some(proof);
+        plan.bounds_count += 1;
     }
-    plan.bounds_count = bounds.len() as u8;
     Ok(plan)
 }
 
@@ -343,19 +351,24 @@ pub fn bind_proven_tile_nest(
 }
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::schedule::{LoopAxis, OptGoal};
+    use super::{
+        PolyhedralBridgeError, TileProofKind, attach_bounds_proofs, bind_proven_tile_nest,
+        prove_permutable_tiled_schedule, prove_tiled_schedule,
+    };
+    use alloc::boxed::Box;
+    use crate::layout::{CuteLayout, Swizzle};
+    use crate::schedule::{LoopAxis, LoopCursor, LoopNest, OptGoal, Schedule, ScheduleError, TargetModel};
     use blaze_lir::polyhedral::{
         AffineAccess, AffineExpr, LoopDomain, PolyhedralError, prove_bounds_in_range,
         prove_level_independence, prove_loop_independence, prove_permutable_band,
     };
 
-    fn rectangular_domain(depth: u8, extent: i64) -> LoopDomain {
-        let mut domain = LoopDomain::new(depth, 0).unwrap();
+    fn rectangular_domain(depth: u8, extent: i64) -> Result<LoopDomain, PolyhedralError> {
+        let mut domain = LoopDomain::new(depth, 0)?;
         for axis in 0..usize::from(depth) {
-            domain.add_rect_bound(axis, 0, extent).unwrap();
+            domain.add_rect_bound(axis, 0, extent)?;
         }
-        domain
+        Ok(domain)
     }
 
     fn schedule(swizzle: Swizzle) -> Schedule {
@@ -375,56 +388,64 @@ mod tests {
     }
 
     #[test]
-    fn proven_plan_fuses_attention_with_its_tile_and_swizzle() {
+    fn proven_plan_fuses_attention_with_its_tile_and_swizzle() -> Result<(), Box<dyn core::error::Error>> {
         use crate::mugraph::{MemLevel, MuGraph, MuOp, SuperoptBudget, TensorShape};
         use blaze_own::{DropWith, LinearGuard};
 
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
-        let domain = rectangular_domain(2, 32);
+        let domain = rectangular_domain(2, 32)?;
         let accesses = [AffineAccess::write_2d(0, AffineExpr::var(0), AffineExpr::var(1))];
-        let proof = with alloc = alloc { prove_loop_independence(&domain, &accesses) }.unwrap();
+        let proof = with alloc = alloc { prove_loop_independence(&domain, &accesses) }?;
         let swizzle = Swizzle::xor(5, 0, 5);
         let config = schedule(swizzle);
         let target = TargetModel::NVIDIA_SM90;
-        let plan = prove_tiled_schedule(config, &target, proof, [0, 1]).unwrap();
+        let plan = prove_tiled_schedule(config, &target, proof, [0, 1])?;
         let shape = TensorShape { rows: 32, cols: 32 };
         let layout = CuteLayout::row_major(32, 32);
         let mut graph = LinearGuard::new(MuGraph::new(), move |graph: MuGraph| graph.drop_with(alloc));
         let output = with alloc = alloc {
-            let qk = graph.push_node(MuOp::Input { slot: 0, shape }, MemLevel::Global, layout).unwrap();
-            let v = graph.push_node(MuOp::Input { slot: 1, shape }, MemLevel::Global, layout).unwrap();
-            let lhs = graph.push_node(MuOp::SoftMax { src: qk }, MemLevel::Global, layout).unwrap();
-            graph.push_node(MuOp::MatMul { lhs, rhs: v }, MemLevel::Global, layout).unwrap()
+            let qk = graph.push_node(MuOp::Input { slot: 0, shape }, MemLevel::Global, layout)?;
+            let v = graph.push_node(MuOp::Input { slot: 1, shape }, MemLevel::Global, layout)?;
+            let lhs = graph.push_node(MuOp::SoftMax { src: qk }, MemLevel::Global, layout)?;
+            graph.push_node(MuOp::MatMul { lhs, rhs: v }, MemLevel::Global, layout)?
         };
-        graph.set_output(output).unwrap();
+        graph.set_output(output)?;
         let optimized = with alloc = alloc {
             plan.superoptimize_mugraph(&graph, SuperoptBudget::RELEASE_DEFAULT)
-        }.unwrap();
-        let optimized = LinearGuard::new(optimized, move |v: crate::VerifiedMuGraph| v.drop_with(alloc));
-        assert_eq!(*optimized.target(), target);
-        assert_eq!(optimized.stats().global_mem_roundtrips_saved, 1);
-        assert!(optimized.stats().verified_equivalences > 0);
-        assert_eq!(optimized.stats().rejected_inequivalences, 0);
-        let cert = optimized.cert().unwrap();
+        }?;
+        let actual_target = *optimized.target();
+        let stats = optimized.stats();
+        let cert = optimized.cert();
+        let fused = optimized.graph();
+        let output = fused.output().map(|id| {
+            (fused.ops().get(crate::usize_from_u32(id.0)).copied(), fused.layout(id))
+        });
+        optimized.drop_with(alloc);
+
+        assert_eq!(actual_target, target);
+        assert_eq!(stats.global_mem_roundtrips_saved, 1);
+        assert!(stats.verified_equivalences > 0);
+        assert_eq!(stats.rejected_inequivalences, 0);
+        let cert = cert.ok_or("missing certificate")?;
         assert_eq!(cert.trials, 3);
         assert_eq!(cert.sound_bits(), u16::MAX);
-        let fused = optimized.graph();
-        let output = fused.output().unwrap();
+        let (op, layout) = output.ok_or("missing output")?;
         assert!(matches!(
-            fused.ops()[output.0 as usize],
-            MuOp::OnlineSoftMaxMatMul { tile_k, .. } if tile_k == config.tile_k
+            op,
+            Some(MuOp::OnlineSoftMaxMatMul { tile_k, .. }) if tile_k == config.tile_k
         ));
-        let layout = fused.layout(output).unwrap();
+        let layout = layout.ok_or("missing output layout")?;
         assert_eq!(layout.swizzle, swizzle);
         assert!(layout.check_bank_conflicts(config.elem_bytes, target.bank_config()).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn gemm_tiles_bind_on_all_three_targets() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+    fn gemm_tiles_bind_on_all_three_targets() -> Result<(), Box<dyn core::error::Error>> {
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
-        let domain = rectangular_domain(3, 32);
+        let domain = rectangular_domain(3, 32)?;
         let [m, n, k] = [0, 1, 2].map(AffineExpr::var);
         let accesses = [
             AffineAccess::read_2d(0, m, k),
@@ -432,15 +453,14 @@ mod tests {
             AffineAccess::read_2d(2, m, n),
             AffineAccess::write_2d(2, m, n),
         ];
-        let proof = with alloc = alloc { prove_level_independence(&domain, &accesses, 0b011) }
-            .unwrap();
+        let proof = with alloc = alloc { prove_level_independence(&domain, &accesses, 0b011) }?;
         assert_eq!(
             with alloc = alloc { prove_loop_independence(&domain, &accesses) },
             Err(PolyhedralError::DependenceFound { level: 2 }),
         );
         let mut nest = LoopNest::new();
         for name in ["m", "n", "k"] {
-            nest.push_loop(LoopAxis::seq(name, 32, true)).unwrap();
+            nest.push_loop(LoopAxis::seq(name, 32, true)).map_err(PolyhedralBridgeError::Rewrite)?;
         }
 
         let swizzle = Swizzle::xor(5, 0, 5);
@@ -457,19 +477,20 @@ mod tests {
         ));
         assert_eq!(nest, original);
 
-        nest.apply_independence_proof(&proof).unwrap();
-        assert!(!nest.get(LoopCursor(0)).unwrap().carries_dep);
-        assert!(!nest.get(LoopCursor(1)).unwrap().carries_dep);
-        assert!(nest.get(LoopCursor(2)).unwrap().carries_dep);
+        nest.apply_independence_proof(&proof)?;
+        assert_eq!(
+            [0, 1, 2].map(|axis| nest.get(LoopCursor(axis)).map(|axis| axis.carries_dep)),
+            [Some(false), Some(false), Some(true)],
+        );
 
         let len = AffineExpr::constant(32);
-        let bounds = with alloc = alloc { prove_bounds_in_range(&domain, &m, &len) }.unwrap();
-        let wrong_domain = rectangular_domain(2, 32);
+        let bounds = with alloc = alloc { prove_bounds_in_range(&domain, &m, &len) }?;
+        let wrong_domain = rectangular_domain(2, 32)?;
         let wrong_bounds =
-            with alloc = alloc { prove_bounds_in_range(&wrong_domain, &m, &len) }.unwrap();
+            with alloc = alloc { prove_bounds_in_range(&wrong_domain, &m, &len) }?;
         for target in [TargetModel::NVIDIA_SM90, TargetModel::APPLE_M4, TargetModel::CPU_NEON_SME] {
             let (plan, bound) =
-                bind_proven_tile_nest(&mut nest, &proof, &target, configured, [0, 1]).unwrap();
+                bind_proven_tile_nest(&mut nest, &proof, &target, configured, [0, 1])?;
             assert_eq!(bound.nest(), &nest);
             assert_eq!(plan.verified_schedule(), bound.verified());
             assert_eq!(bound.verified().prove_polyhedral_tile(&target, proof, [0, 1]), Ok(plan));
@@ -495,18 +516,19 @@ mod tests {
                 attach_bounds_proofs(plan, &[bounds; 5]),
                 Err(PolyhedralBridgeError::TooManyBoundsProofs { max: 4, actual: 5 }),
             );
-            let plan = attach_bounds_proofs(plan, &[bounds]).unwrap();
+            let plan = attach_bounds_proofs(plan, &[bounds])?;
             assert_eq!(plan.bounds_count(), 1);
             assert_eq!(plan.bounds_proofs(), &[Some(bounds), None, None, None]);
         }
+        Ok(())
     }
 
     #[test]
-    fn tile_plan_checks_b_layout_and_swizzled_backing_spans() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+    fn tile_plan_checks_b_layout_and_swizzled_backing_spans() -> Result<(), Box<dyn core::error::Error>> {
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
-        let domain = rectangular_domain(2, 32);
-        let proof = with alloc = alloc { prove_loop_independence(&domain, &[]) }.unwrap();
+        let domain = rectangular_domain(2, 32)?;
+        let proof = with alloc = alloc { prove_loop_independence(&domain, &[]) }?;
 
         let nvidia = TargetModel::NVIDIA_SM90;
         let b_conflict = Schedule { tile_m: 1, ..schedule(Swizzle::NONE) };
@@ -531,25 +553,26 @@ mod tests {
         assert_eq!(prove_tiled_schedule(padded, &cpu, proof, [0, 1]), Err(error));
 
         let mut nest = LoopNest::new();
-        nest.push_loop(LoopAxis::seq("m", 32, true)).unwrap();
-        nest.push_loop(LoopAxis::seq("n", 32, true)).unwrap();
+        nest.push_loop(LoopAxis::seq("m", 32, true)).map_err(PolyhedralBridgeError::Rewrite)?;
+        nest.push_loop(LoopAxis::seq("n", 32, true)).map_err(PolyhedralBridgeError::Rewrite)?;
         let original = nest;
         assert_eq!(bind_proven_tile_nest(&mut nest, &proof, &cpu, padded, [0, 1]), Err(error));
         assert_eq!(nest, original);
+        Ok(())
     }
 
     #[test]
-    fn wavefront_tiles_require_permutability_instead_of_independence() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+    fn wavefront_tiles_require_permutability_instead_of_independence() -> Result<(), Box<dyn core::error::Error>> {
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
-        let domain = rectangular_domain(2, 32);
+        let domain = rectangular_domain(2, 32)?;
         let i = AffineExpr::var(0);
         let j = AffineExpr::var(1);
         let one = AffineExpr::constant(1);
         let accesses = [
             AffineAccess::write_2d(0, i, j),
-            AffineAccess::read_2d(0, i.checked_sub(one).unwrap(), j),
-            AffineAccess::read_2d(0, i, j.checked_sub(one).unwrap()),
+            AffineAccess::read_2d(0, i.checked_sub(one).ok_or(PolyhedralError::Overflow)?, j),
+            AffineAccess::read_2d(0, i, j.checked_sub(one).ok_or(PolyhedralError::Overflow)?),
         ];
         let target = &TargetModel::NVIDIA_SM90;
         let schedule = schedule(Swizzle::xor(5, 0, 5));
@@ -558,27 +581,27 @@ mod tests {
             Err(PolyhedralError::DependenceFound { level: 0 }),
         );
         let independence =
-            with alloc = alloc { prove_level_independence(&domain, &accesses, 0) }.unwrap();
+            with alloc = alloc { prove_level_independence(&domain, &accesses, 0) }?;
         assert_eq!(
             prove_tiled_schedule(schedule, target, independence, [0, 1]),
             Err(PolyhedralBridgeError::AxisNotIndependent { axis: 0 }),
         );
-        let band = with alloc = alloc { prove_permutable_band(&domain, &accesses, 0, 1) }
-            .unwrap();
-        let plan = prove_permutable_tiled_schedule(schedule, target, band).unwrap();
+        let band = with alloc = alloc { prove_permutable_band(&domain, &accesses, 0, 1) }?;
+        let plan = prove_permutable_tiled_schedule(schedule, target, band)?;
         assert_eq!(plan.tile_proof(), TileProofKind::Permutable(band));
         assert_eq!(plan.tiled_axes(), [0, 1]);
+        Ok(())
     }
 
     #[test]
-    fn independent_endpoints_cannot_cross_a_dependent_loop() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+    fn independent_endpoints_cannot_cross_a_dependent_loop() -> Result<(), PolyhedralError> {
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
-        let domain = rectangular_domain(3, 32);
+        let domain = rectangular_domain(3, 32)?;
         let [i, j, k] = [0, 1, 2].map(AffineExpr::var);
-        let accesses = [AffineAccess::write_2d(0, i, j.checked_add(k).unwrap())];
+        let accesses = [AffineAccess::write_2d(0, i, j.checked_add(k).ok_or(PolyhedralError::Overflow)?)];
         let endpoints =
-            with alloc = alloc { prove_level_independence(&domain, &accesses, 0b101) }.unwrap();
+            with alloc = alloc { prove_level_independence(&domain, &accesses, 0b101) }?;
         assert_eq!(
             prove_tiled_schedule(
                 schedule(Swizzle::xor(5, 0, 5)),
@@ -588,5 +611,6 @@ mod tests {
             ),
             Err(PolyhedralBridgeError::AxisNotIndependent { axis: 1 }),
         );
+        Ok(())
     }
 }

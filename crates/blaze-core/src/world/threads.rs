@@ -144,7 +144,10 @@ enum Limit {
 /// of the script's readings or a deadline, each a `Duration`'s `as_nanos()`, so its seconds
 /// fit a `u64` and the division loses nothing.
 fn duration(ns: u128) -> Duration {
-    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
+    match (u64::try_from(ns / 1_000_000_000), u32::try_from(ns % 1_000_000_000)) {
+        (Ok(seconds), Ok(nanos)) => Duration::new(seconds, nanos),
+        (Err(_), _) | (_, Err(_)) => reject(format!("world clock outside Duration: {ns} ns")),
+    }
 }
 
 /// How long the scheduler waits for a thread given a step (or starting) to reach its next
@@ -164,19 +167,39 @@ const NOT_SCHEDULED: &str = "a schedule is only run where the atomics are the sc
      build they are std's and no schedule can order them. A proof reads this function (its model \
      is `Blaze.Threads.two`, lean/Blaze/Threads.lean); it does not call it";
 
+/// A schedule cannot be executed in this build or the runner refused a step.
+/// The proof entry points have no error return. Like a stopped worker they
+/// unwind, so no caller can mistake a refusal for an observed execution.
+/// A caller of `catch_unwind` can downcast its payload to this type.
+#[derive(Debug)]
+pub struct ScheduleError(pub String);
+
+#[cold]
+fn reject(message: String) -> ! {
+    // The test harness matches the diagnostic text of expected refusals.
+    #[cfg(not(test))]
+    let message = ScheduleError(message);
+    resume_unwind(Box::new_in(message, Global))
+}
+
 /// A thread of a run: 1 (`first`) or 2 (`second`), as the Lean model numbers them.
 type Who = u8;
 
 /// The place of thread `who` in the run's per-thread arrays.
-fn slot(who: Who) -> usize {
-    usize::from(who - 1)
+fn slot<T>([first, second]: &mut [T; 2], who: Who) -> &mut T {
+    match who {
+        1 => first,
+        2 => second,
+        invalid => reject(format!("invalid scheduler thread {invalid}")),
+    }
 }
 
 /// The name of thread `who`, for messages and the thread's own name.
 fn named(who: Who) -> &'static str {
     match who {
         1 => "thread 1 (`first`)",
-        _ => "thread 2 (`second`)",
+        2 => "thread 2 (`second`)",
+        invalid => reject(format!("invalid scheduler thread {invalid}")),
     }
 }
 
@@ -235,6 +258,10 @@ enum Why {
     /// something wrote it that is not a step of the run.
     Outside { real: u64, newest: u64 },
 }
+
+// The scheduler's world crosses worker threads and is dropped after both join. Its
+// private columns all grow and release through this one process-lifetime provider.
+pub(super) static WORLD_ALLOC: blaze_own::Erased<Global> = blaze_own::Erased::new(Global);
 
 /// The weak world of a run of [`two_weak`], and the word each of its cells is.
 struct Weakly {
@@ -378,7 +405,7 @@ thread_local! {
 fn here() -> Option<Member> {
     ROLE.with_borrow(|role| match role {
         Some(member) if !std::thread::panicking() => Some(member.clone()),
-        _ => None,
+        Some(_) | None => None,
     })
 }
 
@@ -389,7 +416,7 @@ impl Run {
             Memory::Sequential => (script, None),
             Memory::Weak => {
                 let mut world = weak::World::new();
-                world.readings = script;
+                world.install_readings(&script);
                 (Vec::new_in(Global), Some(Weakly { world, words: Vec::new_in(Global) }))
             }
         };
@@ -421,7 +448,7 @@ impl Run {
     /// first.
     fn arrive(&self, who: Who, pending: Pending) -> LockGuard<'_, Baton> {
         let mut baton = self.baton.lock();
-        baton.at[slot(who)] = At::Arrived(pending);
+        *slot(&mut baton.at, who) = At::Arrived(pending);
         if baton.turn == Some(who) {
             baton.turn = None;
         }
@@ -433,11 +460,11 @@ impl Run {
         }
         if baton.turn != Some(who) {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} waited {THREAD_BOUND:?} for its step at an \
                  atomic operation and the scheduler neither gave it nor stopped the run",
                 named(who)
-            );
+            ));
         }
         baton
     }
@@ -470,11 +497,11 @@ impl Member {
         let mut baton = self.run.arrive(who, Pending::Op);
         let Ask::Go(pick) = baton.ask else {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} was asked to look at a wait while it stands \
                  at an operation that is not one",
                 named(who)
-            );
+            ));
         };
         let weakly = baton.weakly.as_mut().map(|weakly| {
             weakly.step(who, word, |world, who, cell| {
@@ -482,9 +509,7 @@ impl Member {
                 match access {
                     Access::Load(order) => world.load(who, pick, cell, order),
                     Access::Store(value, order) => world.store(who, pick, cell, value, order),
-                    Access::Update { change, weak, success, failure } => {
-                        world.update(who, pick, cell, change, weak, success, failure)
-                    }
+                    Access::Update(update) => world.update(who, pick, cell, update),
                 }
             })
         });
@@ -523,7 +548,7 @@ impl Member {
                     Limit::At(deadline) => world.asleep_until(who, 0, cell, expected, Some(deadline)),
                     Limit::Never | Limit::Kernel => world.asleep(who, 0, cell, expected),
                 })?;
-                looked[slot(who)] = Some(asleep);
+                *slot(looked, who) = Some(asleep);
                 Ok(None)
             }
             Ask::Go(pick) => {
@@ -563,7 +588,7 @@ impl Member {
                     let asleep = !baton.woken.contains(&me)
                         && (baton.asleep.contains(&me) || word.load(Ordering::SeqCst) == expected)
                         && !due;
-                    baton.looked[slot(who)] = Some(asleep);
+                    *slot(&mut baton.looked, who) = Some(asleep);
                     continue;
                 }
                 Ask::Go(pick) => pick,
@@ -646,19 +671,18 @@ impl Member {
         let mut baton = self.run.arrive(who, Pending::Op);
         let Ask::Go(pick) = baton.ask else {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} was asked to look at a wait while it stands \
                  at a wake or a reading of the clock",
                 named(who)
-            );
+            ));
         };
         // A run of `two_weak` asks nothing of `World.fits`.
-        if let Some(cell) = cell
-            && baton.weakly.is_none()
-            && !baton.touch(cell, &[])
-        {
-            let cells = baton.used.len();
-            self.run.refuse(baton, Refused { who, cell, why: Why::Unfit { cells } });
+        if let Some(cell) = cell {
+            if baton.weakly.is_none() && !baton.touch(cell, &[]) {
+                let cells = baton.used.len();
+                self.run.refuse(baton, Refused { who, cell, why: Why::Unfit { cells } });
+            }
         }
         match act(&mut baton, pick) {
             Ok(out) => {
@@ -678,12 +702,12 @@ impl Member {
         let mut baton = run.baton.lock();
         let exit = match exit {
             Ok(value) => {
-                baton.at[slot(who)] = At::Returned;
+                *slot(&mut baton.at, who) = At::Returned;
                 Exit::Returned(value)
             }
             Err(payload) if payload.is::<Stopped>() => Exit::Stopped,
             Err(payload) => {
-                baton.at[slot(who)] = At::Panicked;
+                *slot(&mut baton.at, who) = At::Panicked;
                 Exit::Panicked(payload)
             }
         };
@@ -725,10 +749,6 @@ impl Drop for Stopper<'_> {
 }
 
 /// Thread `who` of the run, running `body`.
-#[allow(
-    blaze::implicit_allocator,
-    reason = "a thread's name is std's `String`, which takes no allocator; once per thread of a test's run"
-)]
 fn start<'scope, 'env, T: Send + 'scope>(
     scope: &'scope Scope<'scope, 'env>,
     run: &Arc<Run, Global>,
@@ -738,10 +758,11 @@ fn start<'scope, 'env, T: Send + 'scope>(
     let member = Member { run: Arc::clone(run), who };
     let name = if who == 1 { "threads.two.first" } else { "threads.two.second" };
     Builder::new()
+        // alloc: Builder owns one std String for the thread name.
         .name(String::from(name))
         .spawn_scoped(scope, move || member.top(body))
         .unwrap_or_else(|error| {
-            panic!("blaze_core::world::threads::two: starting {}: {error}", named(who))
+            reject(format!("blaze_core::world::threads::two: starting {}: {error}", named(who)))
         })
 }
 
@@ -753,17 +774,17 @@ fn drive(run: &Run, schedule: &[Step]) -> Standing {
     if let Some(late) = baton.at.iter().position(|at| *at == At::Starting) {
         let who = if late == 0 { 1 } else { 2 };
         drop(baton);
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two: {} did not reach its first atomic operation or \
              return within {SCHEDULER_BOUND:?} of starting: it blocks on something that is not a \
              scheduled operation (a real lock, a channel, a sleep), which this world does not model",
             named(who)
-        );
+        ));
     }
     for (n, step) in schedule.iter().enumerate() {
         let who = if step.second { 2 } else { 1 };
         // A thread that has returned (or panicked) does nothing at its steps.
-        if !matches!(baton.at[slot(who)], At::Arrived(_)) {
+        if !matches!(*slot(&mut baton.at, who), At::Arrived(_)) {
             continue;
         }
         baton.turn = Some(who);
@@ -772,13 +793,13 @@ fn drive(run: &Run, schedule: &[Step]) -> Standing {
         run.signal.wait_while_for(&mut baton, |it| it.turn.is_some(), SCHEDULER_BOUND);
         if baton.turn.is_some() {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} did not reach its next atomic operation or \
                  return within {SCHEDULER_BOUND:?} of step {n} of the schedule: it blocks on \
                  something that is not a scheduled operation (a real lock, a channel, a sleep), \
                  which this world does not model",
                 named(who)
-            );
+            ));
         }
         if let Some(refused) = baton.refused {
             return Standing::Refused(refused);
@@ -786,34 +807,36 @@ fn drive(run: &Run, schedule: &[Step]) -> Standing {
     }
     let mut stood = [Stood::Gone; 2];
     for who in [1, 2] {
-        stood[slot(who)] = match baton.at[slot(who)] {
+        let at = *slot(&mut baton.at, who);
+        *slot(&mut stood, who) = match at {
             At::Returned | At::Panicked => Stood::Gone,
             At::Arrived(Pending::Op) => Stood::Running,
             At::Arrived(Pending::Wait) => {
                 baton.turn = Some(who);
                 baton.ask = Ask::Look;
-                baton.looked[slot(who)] = None;
+                *slot(&mut baton.looked, who) = None;
                 run.signal.notify_all();
                 run.signal.wait_while_for(&mut baton, |it| it.turn.is_some(), SCHEDULER_BOUND);
                 if let Some(refused) = baton.refused {
                     return Standing::Refused(refused);
                 }
-                match baton.looked[slot(who)] {
+                let answer = *slot(&mut baton.looked, who);
+                match answer {
                     Some(true) => Stood::Asleep,
                     Some(false) => Stood::Running,
                     None => {
                         drop(baton);
-                        panic!(
+                        reject(format!(
                             "blaze_core::world::threads::two: {} did not answer whether its \
                              wait is asleep within {SCHEDULER_BOUND:?} of the schedule's end",
                             named(who)
-                        );
+                        ));
                     }
                 }
             }
             At::Starting => {
                 drop(baton);
-                panic!("blaze_core::world::threads::two: {} is starting after it arrived", named(who));
+                reject(format!("blaze_core::world::threads::two: {} is starting after it arrived", named(who)));
             }
         };
     }
@@ -827,10 +850,10 @@ fn ended<T>(exit: Exit<T>, stood: Stood, who: Who) -> Ended<T> {
         (Exit::Panicked(payload), _) => resume_unwind(payload),
         (Exit::Stopped, Stood::Running) => Ended::Running,
         (Exit::Stopped, Stood::Asleep) => Ended::Asleep,
-        (Exit::Stopped, Stood::Gone) => panic!(
+        (Exit::Stopped, Stood::Gone) => reject(format!(
             "blaze_core::world::threads::two: {} was stopped after the scheduler saw it end",
             named(who)
-        ),
+        )),
     }
 }
 
@@ -858,13 +881,13 @@ pub fn two<A: Send, B: Send>(
     #[blaze::consumes] second: impl FnOnce() -> B + Send,
 ) -> (Ended<A>, Ended<B>) {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::two: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::two: {NOT_SCHEDULED}"));
     }
     if ROLE.with_borrow(Option::is_some) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two: called from a thread of a run of `two`: a run \
              inside a run is not modelled (`Blaze.Threads.turn` refuses it)"
-        );
+        ));
     }
     run_threads(Memory::Sequential, schedule, first, second)
 }
@@ -899,25 +922,21 @@ pub fn two_weak<A: Send, B: Send>(
     #[blaze::consumes] second: impl FnOnce() -> B + Send,
 ) -> (Ended<A>, Ended<B>) {
     if cfg!(not(test)) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two_weak: {NOT_SCHEDULED} (in the weak world, \
              `Prog.valueWeak` of lean/Blaze/ThreadsWeak.lean)"
-        );
+        ));
     }
     if ROLE.with_borrow(Option::is_some) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two_weak: called from a thread of a run: a run inside a \
              run is not modelled (`Blaze.Threads.turn` refuses it)"
-        );
+        ));
     }
     run_threads(Memory::Weak, schedule, first, second)
 }
 
 /// The run of [`two`] or [`two_weak`], by `memory`.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the run's two threads borrow the caller's closures: they are scoped, and are the world's, not parallel work for the pool"
-)]
 fn run_threads<A: Send, B: Send>(
     memory: Memory,
     schedule: &[Step],
@@ -949,12 +968,12 @@ fn run_threads<A: Send, B: Send>(
         }
     };
     LEFT.set(left);
-    let stood = match standing {
+    let [first_stood, second_stood] = match standing {
         Standing::Stood(stood) => stood,
         Standing::Refused(refused) => refuse(refused),
     };
-    let first = ended(one, stood[0], 1);
-    let second = ended(other, stood[1], 2);
+    let first = ended(one, first_stood, 1);
+    let second = ended(other, second_stood, 2);
     (first, second)
 }
 
@@ -962,7 +981,7 @@ fn run_threads<A: Send, B: Send>(
 fn refuse(Refused { who, cell, why }: Refused) -> ! {
     let who = named(who);
     match why {
-        Why::Unfit { cells } => panic!(
+        Why::Unfit { cells } => reject(format!(
             "blaze_core::world::threads::two: {who} touched the word at {cell:#x}, after which the \
              run's threads had touched {cells} words and used an ordering weaker than `SeqCst`: \
              this is not a run the world of threads models (its memory is sequentially \
@@ -970,24 +989,24 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
              `World.fits`, docs/plan/design/proofs-for-sans-io.md, section 8); a run with \
              orderings weaker than `SeqCst` over more than one word is stated with `two_weak`, \
              the weak world (lean/Blaze/ThreadsWeak.lean)"
-        ),
-        Why::R1 { read } => panic!(
+        )),
+        Why::R1 { read } => reject(format!(
             "blaze_core::world::threads::two_weak: {who} wrote the word at {cell:#x} with an \
              ordering that does not release, after its relaxed read of the word at {read:#x}: \
              rule R1 of the weak world refuses it (that world has no promises, so a run that \
              could show load buffering is refused, not approximated; lean/Blaze/ThreadsWeak.lean)"
-        ),
-        Why::Lost => panic!(
+        )),
+        Why::Lost => reject(format!(
             "blaze_core::world::threads::two_weak: {who}'s step on the word at {cell:#x} found no \
              cell or message for it in the weak world: a rule of the runner is broken"
-        ),
-        Why::Outside { real, newest } => panic!(
+        )),
+        Why::Outside { real, newest } => reject(format!(
             "blaze_core::world::threads::two_weak: {who} found the word at {cell:#x} holding \
              {real}, but the newest message of its cell in the weak world holds {newest}: it was \
              written by something that is not a step of the run (`get_mut`, or std's operation \
              in a destructor of a thread that unwinds), or it is a new word at the address of one \
              dropped during the run; the weak world follows a word by its address for the whole run"
-        ),
+        )),
     }
 }
 
@@ -1000,14 +1019,14 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
 /// else it panics. A real thread's park is `blaze_core::wait`.
 pub fn wait(word: &crate::atomic::AtomicU32, expected: u32, timed: bool) -> Woke {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::wait: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::wait: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::wait: called on a thread that is not one of a run's: a \
              wait and a wake of the threads world are only run by `two` (a real thread's park is \
              `blaze_core::wait`)"
-        );
+        ));
     };
     member.wait(Word::std(word), expected, if timed { Limit::Kernel } else { Limit::Never })
 }
@@ -1024,14 +1043,14 @@ pub fn wait(word: &crate::atomic::AtomicU32, expected: u32, timed: bool) -> Woke
 /// else it panics. A real thread's deadline wait is `blaze_core::wait`.
 pub fn wait_until(word: &crate::atomic::AtomicU32, expected: u32, deadline: Option<Duration>) -> Woke {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::wait_until: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::wait_until: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::wait_until: called on a thread that is not one of a \
              run's: a wait and a wake of the threads world are only run by `two` (a real \
              thread's park is `blaze_core::wait`)"
-        );
+        ));
     };
     let limit = match deadline {
         Some(deadline) => Limit::At(deadline.as_nanos()),
@@ -1049,17 +1068,17 @@ pub fn wait_until(word: &crate::atomic::AtomicU32, expected: u32, deadline: Opti
 /// any build but blaze-core's tests.
 pub fn clock(readings: &[Duration]) {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::clock: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::clock: {NOT_SCHEDULED}"));
     }
     if ROLE.with_borrow(Option::is_some) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::clock: called on a thread of a run of `two`: the script \
              of the clock's readings is installed by the thread that then calls `two`, before \
              the run"
-        );
+        ));
     }
     // The next reading last, so `now` takes it with `pop`.
-    let mut script = Vec::with_capacity_in(readings.len(), Global);
+    let mut script = Vec::with_capacity_in(readings.len().min(4096), Global);
     script.extend(readings.iter().rev().map(Duration::as_nanos));
     SCRIPT.set(Some(script));
 }
@@ -1072,14 +1091,14 @@ pub fn clock(readings: &[Duration]) {
 /// anywhere else it panics.
 pub fn now() -> Duration {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::now: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::now: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::now: called on a thread that is not one of a run's (or \
              one that unwinds): the world's clock moves only at a step of a run of `two`; after a \
              run, `time` reads where it was left"
-        );
+        ));
     };
     let who = member.who;
     let clock = member.op_with_world(None, |baton, _| {
@@ -1102,7 +1121,7 @@ pub fn now() -> Duration {
 /// any build but blaze-core's tests.
 pub fn time() -> Duration {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::time: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::time: {NOT_SCHEDULED}"));
     }
     let clock = match here() {
         Some(member) => {
@@ -1114,10 +1133,10 @@ pub fn time() -> Duration {
                 })
             })
         }
-        None if ROLE.with_borrow(Option::is_some) => panic!(
+        None if ROLE.with_borrow(Option::is_some) => reject(format!(
             "blaze_core::world::threads::time: called on a thread of a run of `two` while it \
              unwinds: the model has no steps after a thread ends"
-        ),
+        )),
         None => LEFT.get(),
     };
     duration(clock)
@@ -1131,14 +1150,14 @@ pub fn time() -> Duration {
 /// else it panics.
 pub fn wake(word: &crate::atomic::AtomicU32) -> bool {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::wake: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::wake: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::wake: called on a thread that is not one of a run's: a \
              wait and a wake of the threads world are only run by `two` (a real thread's park is \
              `blaze_core::wait`)"
-        );
+        ));
     };
     member.wake(Word::std(word))
 }
@@ -1169,7 +1188,7 @@ enum Access<'a> {
     Store(u64, Ordering),
     /// A read-modify-write (`Op.update`): `change` of what it read is what it writes, or
     /// `None` for nothing; `weak`: a `compare_exchange_weak`.
-    Update { change: &'a dyn Fn(u64) -> Option<u64>, weak: bool, success: Ordering, failure: Ordering },
+    Update(weak::Update<'a>),
 }
 
 /// A value of a scheduled atomic as the weak world holds it: a `u64`, a `bool` 0 or 1.
@@ -1187,10 +1206,10 @@ impl Value for u32 {
 
     fn of_world(value: u64) -> u32 {
         u32::try_from(value).unwrap_or_else(|_| {
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two_weak: a message of a `u32` word holds {value}, \
                  which no operation of a `u32` writes"
-            )
+            ))
         })
     }
 }
@@ -1208,19 +1227,19 @@ impl Value for u64 {
 impl Value for usize {
     fn to_world(self) -> u64 {
         u64::try_from(self).unwrap_or_else(|_| {
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two_weak: a `usize` word holds {self}, which the weak \
                  world's `u64` messages cannot"
-            )
+            ))
         })
     }
 
     fn of_world(value: u64) -> usize {
         usize::try_from(value).unwrap_or_else(|_| {
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two_weak: a message of a `usize` word holds {value}, \
                  which no operation of a `usize` writes"
-            )
+            ))
         })
     }
 }
@@ -1243,27 +1262,61 @@ trait Real {
     fn write(&self, value: u64);
 }
 
-macro_rules! real {
-    ($($atomic:ident: $int:ty),*) => {
-        $(
-            impl Real for core::sync::atomic::$atomic {
-                fn address(&self) -> usize {
-                    self.as_ptr().addr()
-                }
+impl Real for core::sync::atomic::AtomicU32 {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
 
-                fn read(&self) -> u64 {
-                    self.load(Ordering::SeqCst).to_world()
-                }
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
 
-                fn write(&self, value: u64) {
-                    self.store(<$int>::of_world(value), Ordering::SeqCst);
-                }
-            }
-        )*
-    };
+    fn write(&self, value: u64) {
+        self.store(u32::of_world(value), Ordering::SeqCst);
+    }
 }
 
-real!(AtomicU32: u32, AtomicU64: u64, AtomicUsize: usize, AtomicBool: bool);
+impl Real for core::sync::atomic::AtomicU64 {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
+
+    fn write(&self, value: u64) {
+        self.store(u64::of_world(value), Ordering::SeqCst);
+    }
+}
+
+impl Real for core::sync::atomic::AtomicUsize {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
+
+    fn write(&self, value: u64) {
+        self.store(usize::of_world(value), Ordering::SeqCst);
+    }
+}
+
+impl Real for core::sync::atomic::AtomicBool {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
+
+    fn write(&self, value: u64) {
+        self.store(bool::of_world(value), Ordering::SeqCst);
+    }
+}
 
 /// Whether `order` is one a load takes (`Ordering.loads`): a load, and a failed compare,
 /// panic on `Release` and `AcqRel`.
@@ -1297,226 +1350,516 @@ pub mod scheduled {
 
     use super::{Access, Value, here, loads, stores};
 
-    macro_rules! scheduled_atomic {
-        ($(#[$doc:meta])* $vis:vis $name:ident, $int:ident) => {
-            $(#[$doc])*
-            #[repr(transparent)]
-            pub struct $name($vis core::sync::atomic::$name);
-
-            impl $name {
-                pub const fn new(value: $int) -> $name {
-                    $name(core::sync::atomic::$name::new(value))
-                }
-
-                pub const fn as_ptr(&self) -> *mut $int {
-                    self.0.as_ptr()
-                }
-
-                pub fn get_mut(&mut self) -> &mut $int {
-                    self.0.get_mut()
-                }
-
-                pub fn into_inner(self) -> $int {
-                    self.0.into_inner()
-                }
-
-                pub fn load(&self, order: Ordering) -> $int {
-                    match here() {
-                        Some(member) if loads(order) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Load(order),
-                            |_| self.0.load(order),
-                            |got| <$int>::of_world(got.value),
-                        ),
-                        _ => self.0.load(order),
-                    }
-                }
-
-                pub fn store(&self, value: $int, order: Ordering) {
-                    match here() {
-                        Some(member) if stores(order) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Store(value.to_world(), order),
-                            |_| self.0.store(value, order),
-                            |_| (),
-                        ),
-                        _ => self.0.store(value, order),
-                    }
-                }
-
-                pub fn swap(&self, value: $int, order: Ordering) -> $int {
-                    match here() {
-                        Some(member) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Update {
-                                change: &|_| Some(value.to_world()),
-                                weak: false,
-                                success: order,
-                                failure: order,
-                            },
-                            |_| self.0.swap(value, order),
-                            |got| <$int>::of_world(got.value),
-                        ),
-                        None => self.0.swap(value, order),
-                    }
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: $int,
-                    new: $int,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<$int, $int> {
-                    match here() {
-                        Some(member) if loads(failure) => member.op(
-                            &self.0,
-                            &[success, failure],
-                            Access::Update {
-                                change: &|old| (old == current.to_world()).then(|| new.to_world()),
-                                weak: false,
-                                success,
-                                failure,
-                            },
-                            |_| self.0.compare_exchange(current, new, success, failure),
-                            |got| compared(got),
-                        ),
-                        _ => self.0.compare_exchange(current, new, success, failure),
-                    }
-                }
-
-                /// On a run's thread of [`super::two`]: pick 1 fails it without writing, `Err`
-                /// of the value it read; any other pick makes it a strong compare, so no run
-                /// depends on the hardware's own spurious failures. Of [`super::two_weak`]: pick
-                /// 2k reads the message k back and pick 2k+1 fails for nothing having read it.
-                pub fn compare_exchange_weak(
-                    &self,
-                    current: $int,
-                    new: $int,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<$int, $int> {
-                    match here() {
-                        Some(member) if loads(failure) => member.op(
-                            &self.0,
-                            &[success, failure],
-                            Access::Update {
-                                change: &|old| (old == current.to_world()).then(|| new.to_world()),
-                                weak: true,
-                                success,
-                                failure,
-                            },
-                            |pick| {
-                                if pick == 1 {
-                                    Err(self.0.load(failure))
-                                } else {
-                                    self.0.compare_exchange(current, new, success, failure)
-                                }
-                            },
-                            |got| compared(got),
-                        ),
-                        _ => self.0.compare_exchange_weak(current, new, success, failure),
-                    }
-                }
-
-                scheduled_atomic!(@fetch fetch_and, $int, |old, value| old & value);
-                scheduled_atomic!(@fetch fetch_or, $int, |old, value| old | value);
-                scheduled_atomic!(@fetch fetch_xor, $int, |old, value| old ^ value);
-                scheduled_atomic!(@fetch fetch_nand, $int, |old, value| !(old & value));
-                scheduled_atomic!(@extra $int);
+    fn load<T: Value>(word: &dyn super::Real, order: Ordering, read: impl FnOnce() -> T) -> T {
+        match here() {
+            Some(member) if loads(order) => {
+                member.op(word, &[order], Access::Load(order), |_| read(), |got| T::of_world(got.value))
             }
-
-            impl Default for $name {
-                fn default() -> $name {
-                    $name::new(<$int>::default())
-                }
-            }
-
-            impl From<$int> for $name {
-                fn from(value: $int) -> $name {
-                    $name::new(value)
-                }
-            }
-
-            impl fmt::Debug for $name {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    fmt::Debug::fmt(&self.0, f)
-                }
-            }
-        };
-        (@extra bool) => {};
-        (@extra $int:ty) => {
-            scheduled_atomic!(@fetch fetch_add, $int, |old, value| old.wrapping_add(value));
-            scheduled_atomic!(@fetch fetch_sub, $int, |old, value| old.wrapping_sub(value));
-            scheduled_atomic!(@fetch fetch_max, $int, |old, value| old.max(value));
-            scheduled_atomic!(@fetch fetch_min, $int, |old, value| old.min(value));
-        };
-        (@fetch $op:ident, $int:ty, |$old:ident, $value:ident| $new:expr) => {
-            pub fn $op(&self, value: $int, order: Ordering) -> $int {
-                match here() {
-                    Some(member) => member.op(
-                        &self.0,
-                        &[order],
-                        Access::Update {
-                            change: &|old| {
-                                let ($old, $value) = (<$int>::of_world(old), value);
-                                Some(($new).to_world())
-                            },
-                            weak: false,
-                            success: order,
-                            failure: order,
-                        },
-                        |_| self.0.$op(value, order),
-                        |got| <$int>::of_world(got.value),
-                    ),
-                    None => self.0.$op(value, order),
-                }
-            }
-        };
+            Some(_) | None => read(),
+        }
     }
 
-    /// A compare's answer in the weak world: `Ok` of what it read where it wrote, else `Err`.
-    fn compared<T: Value>(got: crate::world::weak::Got) -> Result<T, T> {
-        if got.flag { Ok(T::of_world(got.value)) } else { Err(T::of_world(got.value)) }
+    fn store<T: Value>(word: &dyn super::Real, value: T, order: Ordering, write: impl FnOnce()) {
+        match here() {
+            Some(member) if stores(order) => {
+                member.op(word, &[order], Access::Store(value.to_world(), order), |_| write(), |_| ())
+            }
+            Some(_) | None => write(),
+        }
     }
 
-    scheduled_atomic!(
-        /// `AtomicU32`, scheduled.
-        pub(super) AtomicU32,
-        u32
-    );
-    scheduled_atomic!(
-        /// `AtomicU64`, scheduled.
-        pub(super) AtomicU64,
-        u64
-    );
-    scheduled_atomic!(
-        /// `AtomicUsize`, scheduled.
-        pub(super) AtomicUsize,
-        usize
-    );
+    fn fetch<T: Value>(
+        word: &dyn super::Real,
+        order: Ordering,
+        change: impl Fn(T) -> T,
+        real: impl FnOnce() -> T,
+    ) -> T {
+        match here() {
+            Some(member) => member.op(
+                word,
+                &[order],
+                Access::Update(super::weak::Update {
+                    change: &|old| Some(change(T::of_world(old)).to_world()),
+                    weak: false,
+                    success: order,
+                    failure: order,
+                }),
+                |_| real(),
+                |got| T::of_world(got.value),
+            ),
+            None => real(),
+        }
+    }
 
-    scheduled_atomic!(
-        /// `AtomicBool`, scheduled.
-        AtomicBool,
-        bool
-    );
+    /// A scheduled weak compare fails on pick 1 under `two`, otherwise using a strong
+    /// compare. Under `two_weak`, pick 2k reads k back and pick 2k+1 fails after reading it.
+    fn compare<T: Value>(
+        word: &dyn super::Real,
+        current: T,
+        new: T,
+        [success, failure]: [Ordering; 2],
+        weak: bool,
+        scheduled: impl FnOnce(u8) -> Result<T, T>,
+        real: impl FnOnce() -> Result<T, T>,
+    ) -> Result<T, T> {
+        match here() {
+            Some(member) if loads(failure) => member.op(
+                word,
+                &[success, failure],
+                Access::Update(super::weak::Update {
+                    change: &|old| (old == current.to_world()).then(|| new.to_world()),
+                    weak,
+                    success,
+                    failure,
+                }),
+                scheduled,
+                |got| if got.flag { Ok(T::of_world(got.value)) } else { Err(T::of_world(got.value)) },
+            ),
+            Some(_) | None => real(),
+        }
+    }
+
+    /// `AtomicU32`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicU32(pub(super) core::sync::atomic::AtomicU32);
+
+    impl AtomicU32 {
+        pub const fn new(value: u32) -> Self {
+            Self(core::sync::atomic::AtomicU32::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut u32 {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut u32 {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> u32 {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> u32 {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: u32, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: u32,
+            new: u32,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u32, u32> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: u32,
+            new: u32,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u32, u32> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
+        pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.wrapping_add(value), || self.0.fetch_add(value, order))
+        }
+
+        pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.wrapping_sub(value), || self.0.fetch_sub(value, order))
+        }
+
+        pub fn fetch_max(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.max(value), || self.0.fetch_max(value, order))
+        }
+
+        pub fn fetch_min(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.min(value), || self.0.fetch_min(value, order))
+        }
+    }
+
+    impl From<u32> for AtomicU32 {
+        fn from(value: u32) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicU32 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    /// `AtomicU64`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicU64(pub(super) core::sync::atomic::AtomicU64);
+
+    impl AtomicU64 {
+        pub const fn new(value: u64) -> Self {
+            Self(core::sync::atomic::AtomicU64::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut u64 {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut u64 {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> u64 {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> u64 {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: u64, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u64, u64> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: u64,
+            new: u64,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u64, u64> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
+        pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.wrapping_add(value), || self.0.fetch_add(value, order))
+        }
+
+        pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.wrapping_sub(value), || self.0.fetch_sub(value, order))
+        }
+
+        pub fn fetch_max(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.max(value), || self.0.fetch_max(value, order))
+        }
+
+        pub fn fetch_min(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.min(value), || self.0.fetch_min(value, order))
+        }
+    }
+
+    impl From<u64> for AtomicU64 {
+        fn from(value: u64) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicU64 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    /// `AtomicUsize`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicUsize(pub(super) core::sync::atomic::AtomicUsize);
+
+    impl AtomicUsize {
+        pub const fn new(value: usize) -> Self {
+            Self(core::sync::atomic::AtomicUsize::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut usize {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut usize {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> usize {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> usize {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: usize, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: usize,
+            new: usize,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<usize, usize> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: usize,
+            new: usize,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<usize, usize> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
+        pub fn fetch_add(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.wrapping_add(value), || self.0.fetch_add(value, order))
+        }
+
+        pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.wrapping_sub(value), || self.0.fetch_sub(value, order))
+        }
+
+        pub fn fetch_max(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.max(value), || self.0.fetch_max(value, order))
+        }
+
+        pub fn fetch_min(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.min(value), || self.0.fetch_min(value, order))
+        }
+    }
+
+    impl From<usize> for AtomicUsize {
+        fn from(value: usize) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicUsize {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    /// `AtomicBool`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicBool(core::sync::atomic::AtomicBool);
 
     impl AtomicBool {
+        pub const fn new(value: bool) -> Self {
+            Self(core::sync::atomic::AtomicBool::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut bool {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut bool {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> bool {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> bool {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: bool, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: bool,
+            new: bool,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<bool, bool> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: bool,
+            new: bool,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<bool, bool> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
         pub fn fetch_not(&self, order: Ordering) -> bool {
-            match here() {
-                Some(member) => member.op(
-                    &self.0,
-                    &[order],
-                    Access::Update { change: &|old| Some((!bool::of_world(old)).to_world()), weak: false, success: order, failure: order },
-                    |_| self.0.fetch_not(order),
-                    |got| bool::of_world(got.value),
-                ),
-                None => self.0.fetch_not(order),
-            }
+            fetch(&self.0, order, |old: bool| !old, || self.0.fetch_not(order))
+        }
+    }
+
+    impl From<bool> for AtomicBool {
+        fn from(value: bool) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicBool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
         }
     }
 }

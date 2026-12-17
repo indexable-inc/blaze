@@ -14,7 +14,7 @@
 //! NOT RUN by the writer (a write-only lane, uncompiled).
 
 use super::engine_check_tests::{engine_from, entries, profile, three_crates};
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check};
 use blaze_engine::Stage;
 
 /// The chain checked fresh in a world of `seed`: the command's counts and its profile.

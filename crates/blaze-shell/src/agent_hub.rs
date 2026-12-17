@@ -6,7 +6,6 @@
 //! scrollable, resizable 2-pane Metal fleet inspector with safe kill controls.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use blaze_own::Alloc;
@@ -19,8 +18,8 @@ use crate::agent_probe::{
 use crate::blocks::BlockStore;
 use crate::icons::{Icon, draw_icon};
 use crate::layout::{TOP_BAR_H, layout_top_bar};
-use crate::prompt::{PromptInfo, abbreviate_home};
-use crate::sysmon_view::{format_iec_bytes, format_uptime};
+use crate::prompt::{PromptInfo, abbreviate_home, read_text_limited};
+use crate::sysmon_view::{count_f32, format_iec_bytes, format_uptime, layout_count};
 use crate::theme;
 use crate::ui_widgets::{
     ScrollState, draw_pill_button, draw_scrollbar, draw_section_header, draw_status_pill,
@@ -150,6 +149,14 @@ pub enum AgentHubAction {
     },
 }
 
+// A visible row can be replaced while a draft is open, even without keyboard input.
+struct DraftTarget {
+    id: String,
+    host: String,
+    is_remote: bool,
+    cwd: String,
+}
+
 /// Interactive multi-server Agent Fleet Hub state (`agent` command).
 pub struct AgentHub {
     pub local_host: String,
@@ -162,6 +169,7 @@ pub struct AgentHub {
     pub sidebar_ratio: f32,
     pub composing_new: bool,
     pub new_prompt: String,
+    draft_target: Option<DraftTarget>,
     /// When `false` (default), offline/unreachable SSH servers are hidden behind the `Offline: N` pill.
     pub show_offline: bool,
     pub offline_server_count: usize,
@@ -191,6 +199,7 @@ impl AgentHub {
             sidebar_ratio: 0.36,
             composing_new: false,
             new_prompt: String::new(),
+            draft_target: None,
             show_offline: false,
             offline_server_count: 0,
             online_server_count: 0,
@@ -219,6 +228,7 @@ impl AgentHub {
             sidebar_ratio: 0.36,
             composing_new: false,
             new_prompt: String::new(),
+            draft_target: None,
             show_offline: false,
             offline_server_count: 0,
             online_server_count: 0,
@@ -274,6 +284,17 @@ impl AgentHub {
 
     /// Open the inline `n` task prompt composer for the currently selected agent/server.
     pub fn start_compose_new(&mut self) {
+        if self.composing_new {
+            return;
+        }
+        let Some(a) = self.agents.get(self.selected) else { return };
+        self.draft_target = Some(DraftTarget {
+            id: a.id.clone(),
+            host: a.host.clone(),
+            is_remote: a.is_remote,
+            cwd: a.cwd.clone(),
+        });
+        self.status_msg = None;
         self.confirm_kill = None;
         self.composing_new = true;
         self.new_prompt.clear();
@@ -281,6 +302,9 @@ impl AgentHub {
 
     /// Build the [`AgentHubAction::EnterAgent`] payload for the currently selected record, if any.
     pub fn attach_selected_action(&self) -> Option<AgentHubAction> {
+        if self.composing_new {
+            return None;
+        }
         let a = self.agents.get(self.selected)?;
         Some(AgentHubAction::EnterAgent {
             host: a.host.clone(),
@@ -305,18 +329,18 @@ impl AgentHub {
         let own_pid = std::process::id();
 
         // Index every process's `(ppid, app_bundle_path)` for O(depth) ancestor `.app` resolution.
+        let initial_rows = self.sysmon.rows().len().min(4096);
         let mut pid_ancestry: HashMap<u32, (u32, Option<String>)> =
-            HashMap::with_capacity(self.sysmon.rows().len());
-        let mut pid_row_idx: HashMap<u32, usize> =
-            HashMap::with_capacity(self.sysmon.rows().len());
-        for (i, row) in self.sysmon.rows().iter().enumerate() {
+            HashMap::with_capacity(initial_rows);
+        let mut pid_rows = HashMap::with_capacity(initial_rows);
+        for row in self.sysmon.rows() {
             let bundle = row
                 .app_bundle_path
                 .as_ref()
                 .map(|p| p.as_str().to_owned())
                 .or_else(|| extract_app_bundle_path(row.exe_path.as_str()).map(str::to_owned));
             pid_ancestry.insert(row.pid, (row.ppid, bundle));
-            pid_row_idx.insert(row.pid, i);
+            pid_rows.insert(row.pid, row);
         }
 
         // 1. Seed with in-shell managed agent sessions, enriched with live native telemetry.
@@ -330,10 +354,7 @@ impl AgentHub {
                     "claude".to_owned()
                 };
             }
-            if let Some(pid) = rec.pid
-                && let Some(&ridx) = pid_row_idx.get(&pid)
-            {
-                let row = &self.sysmon.rows()[ridx];
+            if let Some(row) = rec.pid.and_then(|pid| pid_rows.get(&pid).copied()) {
                 rec.cpu_pct = row.cpu_pct;
                 rec.mem_bytes = row.mem_bytes;
                 rec.threads = row.threads;
@@ -346,7 +367,7 @@ impl AgentHub {
                     rec.cwd = row.cwd.as_str().to_owned();
                 }
                 if rec.origin_app_name.is_empty() {
-                    let (app_name, app_icon) = resolve_origin_app(pid, &pid_ancestry);
+                    let (app_name, app_icon) = resolve_origin_app(row.pid, &pid_ancestry);
                     rec.origin_app_name = app_name;
                     rec.origin_app_icon_path = app_icon;
                 }
@@ -501,7 +522,9 @@ impl AgentHub {
         // 4. Discover remote servers from `~/.ssh/config` via sans-IO `blaze-ssh`,
         //    deduplicating aliases that share `(user, hostname, port)` and querying O(1) reachability!
         let ssh_path = PathBuf::from(home).join(".ssh/config");
-        if let Ok(raw) = fs::read_to_string(&ssh_path) {
+        let ssh_limit = u64::try_from(blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes)
+            .unwrap_or(u64::MAX);
+        if let Ok(raw) = read_text_limited(&ssh_path, ssh_limit) {
             let cfg = blaze_ssh::parse_config(&raw, blaze_ssh::ConfigLimits::SHIPPED, alloc);
             struct SshGroup {
                 user: String,
@@ -512,7 +535,7 @@ impl AgentHub {
             let mut groups: Vec<SshGroup> = Vec::new();
             let mut key_to_idx: HashMap<(String, String, u16), usize> = HashMap::new();
 
-            for h in cfg.list_hosts(128, alloc).iter() {
+            for h in cfg.list_hosts(128, alloc).as_slice() {
                 let alias = h.alias.as_str();
                 if alias.is_empty() {
                     continue;
@@ -525,9 +548,9 @@ impl AgentHub {
                     target_hostname.to_ascii_lowercase(),
                     port,
                 );
-                if let Some(&gidx) = key_to_idx.get(&key) {
-                    if !groups[gidx].aliases.iter().any(|a| a == alias) {
-                        groups[gidx].aliases.push(alias.to_owned());
+                if let Some(group) = key_to_idx.get(&key).and_then(|&idx| groups.get_mut(idx)) {
+                    if !group.aliases.iter().any(|a| a == alias) {
+                        group.aliases.push(alias.to_owned());
                     }
                 } else {
                     let gidx = groups.len();
@@ -543,7 +566,7 @@ impl AgentHub {
 
             for group in groups {
                 // Keep the longest / most descriptive alias (e.g. `dev-aws-1` over `da1`) as primary.
-                let primary_idx = group
+                let Some((primary_idx, primary)) = group
                     .aliases
                     .iter()
                     .enumerate()
@@ -553,8 +576,10 @@ impl AgentHub {
                             .then_with(|| a.contains('-').cmp(&b.contains('-')))
                             .then_with(|| b.cmp(a))
                     })
-                    .map_or(0, |(idx, _)| idx);
-                let primary = group.aliases[primary_idx].clone();
+                else {
+                    continue;
+                };
+                let primary = primary.clone();
                 if discovered.iter().any(|a| a.is_remote && a.host == primary) {
                     continue;
                 }
@@ -653,10 +678,11 @@ impl AgentHub {
 
     /// Enter inline kill confirmation for the currently selected local live agent process.
     pub fn begin_kill_selected(&mut self) {
-        if let Some(ag) = self.agents.get(self.selected)
-            && !ag.is_remote
-            && let Some(pid) = ag.pid
-        {
+        if self.composing_new {
+            return;
+        }
+        if let Some(ag) = self.agents.get(self.selected).filter(|a| !a.is_remote) {
+            let Some(pid) = ag.pid else { return };
             let label = if !ag.kind_label.is_empty() && ag.kind_label != "local" {
                 format!("{} · {}", ag.kind_label, ag.name)
             } else {
@@ -718,9 +744,13 @@ impl AgentHub {
         local.sort_by(|a, b| {
             status_rank(a.status)
                 .cmp(&status_rank(b.status))
-                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+                .then_with(|| match (a.cpu_pct.is_finite(), b.cpu_pct.is_finite()) {
+                    (true, true) => b.cpu_pct.total_cmp(&a.cpu_pct),
+                    (a_valid, b_valid) => b_valid.cmp(&a_valid),
+                })
                 .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         // 2. Confirmed online servers sorted by lowest RTT first, then alphabetically.
@@ -728,11 +758,12 @@ impl AgentHub {
             reach_sort_key(a.reachability)
                 .cmp(&reach_sort_key(b.reachability))
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         // 3. Probing & offline servers alphabetically.
-        probing.sort_by(|a, b| a.name.cmp(&b.name));
-        offline.sort_by(|a, b| a.name.cmp(&b.name));
+        probing.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        offline.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
         self.online_server_count = online.len();
         self.probing_server_count = probing.len();
@@ -740,9 +771,7 @@ impl AgentHub {
 
         // Hide unreachable and not-yet-confirmed servers by default so only reachable hosts
         // appear under ONLINE SERVERS (no flashing offline hosts during initial 650ms probes).
-        let extra = if self.show_offline { probing.len() + offline.len() } else { 0 };
-        let mut visible = Vec::with_capacity(local.len() + online.len() + extra);
-        visible.extend(local);
+        let mut visible = local;
         visible.extend(online);
         if self.show_offline {
             visible.extend(probing);
@@ -768,8 +797,7 @@ impl AgentHub {
             self.selected = 0;
             return;
         }
-        let max_idx = (self.agents.len() - 1) as isize;
-        let next = (self.selected as isize + delta).clamp(0, max_idx) as usize;
+        let next = self.selected.saturating_add_signed(delta).min(self.agents.len() - 1);
         if next != self.selected {
             self.selected = next;
             self.confirm_kill = None;
@@ -817,32 +845,44 @@ impl AgentHub {
             match key {
                 "Escape" => {
                     self.composing_new = false;
+                    self.draft_target = None;
+                    self.status_msg = None;
                     self.new_prompt.clear();
                 }
                 "Backspace" => {
                     self.new_prompt.pop();
                 }
                 "Enter" => {
+                    let Some(target) = self.draft_target.take() else {
+                        self.status_msg = Some("No task target. Press Esc to cancel.".to_owned());
+                        return AgentHubAction::Continue;
+                    };
+                    if !self.agents.get(self.selected).is_some_and(|a| {
+                        a.id == target.id && a.host == target.host
+                            && a.is_remote == target.is_remote && a.cwd == target.cwd
+                    }) {
+                        self.status_msg = Some(format!(
+                            "Task paused. Reselect {} in {} or press Esc to cancel.",
+                            target.host, target.cwd
+                        ));
+                        self.draft_target = Some(target);
+                        return AgentHubAction::Continue;
+                    }
                     let prompt_txt = core::mem::take(&mut self.new_prompt);
                     self.composing_new = false;
-                    if let Some(a) = self.agents.get(self.selected) {
-                        return AgentHubAction::EnterAgent {
-                            host: a.host.clone(),
-                            is_remote: a.is_remote,
-                            cwd: a.cwd.clone(),
-                            prompt: if prompt_txt.trim().is_empty() {
-                                None
-                            } else {
-                                Some(prompt_txt)
-                            },
-                            pty_session_idx: None,
-                        };
-                    }
+                    self.status_msg = None;
+                    return AgentHubAction::EnterAgent {
+                        host: target.host,
+                        is_remote: target.is_remote,
+                        cwd: target.cwd,
+                        prompt: if prompt_txt.trim().is_empty() { None } else { Some(prompt_txt) },
+                        pty_session_idx: None,
+                    };
                 }
+                "Up" => self.move_selection(-1),
+                "Down" => self.move_selection(1),
                 _ => {
-                    if let Some(c) = ch
-                        && !c.is_control()
-                    {
+                    if let Some(c) = ch.filter(|c| !c.is_control()) {
                         self.new_prompt.push(c);
                     }
                 }
@@ -858,7 +898,7 @@ impl AgentHub {
                 (_, Some('K')) => {
                     self.confirm_kill_selected(true);
                 }
-                _ => {
+                (_, Some(_) | None) => {
                     self.cancel_kill();
                 }
             }
@@ -917,8 +957,53 @@ impl AgentHub {
                 self.begin_kill_selected();
                 AgentHubAction::Continue
             }
-            _ => AgentHubAction::Continue,
+            Some(_) | None => AgentHubAction::Continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentHub, AgentHubAction, AgentRecord, ServerReachability};
+
+    #[test]
+    fn task_draft_tracks_reordering_and_never_moves_to_a_replacement_row() {
+        let remote = AgentRecord {
+            id: "alpha".to_owned(),
+            host: "alpha".to_owned(),
+            is_remote: true,
+            cwd: "/work".to_owned(),
+            reachability: Some(ServerReachability::Online { rtt_ms: 1 }),
+            ..AgentRecord::default()
+        };
+        let mut hub = AgentHub::from_records("local", vec![remote.clone()]);
+        hub.start_compose_new();
+        hub.new_prompt.push_str("review");
+        hub.all_agents.push(AgentRecord {
+            id: "local".to_owned(),
+            host: "local".to_owned(),
+            ..AgentRecord::default()
+        });
+        hub.rebuild_visible();
+        assert_eq!(hub.selected, 1);
+        hub.all_agents[0].reachability = Some(ServerReachability::Offline);
+        hub.rebuild_visible();
+        assert_eq!(hub.handle_key("Enter", None), AgentHubAction::Continue);
+        assert!(hub.composing_new);
+        assert_eq!(hub.new_prompt, "review");
+        assert!(hub.status_msg.is_some());
+
+        hub.all_agents[0] = remote;
+        hub.rebuild_visible();
+        assert_eq!(hub.attach_selected_action(), None);
+        hub.handle_key("Down", None);
+        assert_eq!(hub.handle_key("Enter", None), AgentHubAction::EnterAgent {
+            host: "alpha".to_owned(),
+            is_remote: true,
+            cwd: "/work".to_owned(),
+            prompt: Some("review".to_owned()),
+            pty_session_idx: None,
+        });
     }
 }
 
@@ -1039,17 +1124,15 @@ fn resolve_origin_app(
     pid: u32,
     ancestry: &HashMap<u32, (u32, Option<String>)>,
 ) -> (String, Option<String>) {
-    let mut visited = [0u32; MAX_ANCESTOR_DEPTH + 1];
-    visited[0] = pid;
-    let mut visited_len = 1usize;
+    let mut visited = [pid; MAX_ANCESTOR_DEPTH];
 
     let mut cur = ancestry.get(&pid).map_or(0, |(ppid, _)| *ppid);
-    for _ in 0..MAX_ANCESTOR_DEPTH {
-        if cur <= 1 || visited[..visited_len].contains(&cur) {
+    for depth in 0..MAX_ANCESTOR_DEPTH {
+        if cur <= 1 || visited.contains(&cur) {
             break;
         }
-        visited[visited_len] = cur;
-        visited_len += 1;
+        let Some(slot) = visited.get_mut(depth) else { break };
+        *slot = cur;
 
         let Some((next_ppid, bundle)) = ancestry.get(&cur) else {
             break;
@@ -1089,13 +1172,14 @@ fn abbreviate_cmd_paths(cmd: &str, home: &str) -> String {
         cmd.to_owned()
     };
     if s.contains("/private/var/folders/") {
-        let parts: Vec<&str> = s.split_whitespace().collect();
-        if let Some(first) = parts.first()
-            && first.starts_with("/private/var/folders/")
-            && let Some(bin) = Path::new(first).file_name().and_then(|n| n.to_str())
+        let mut parts = s.split_whitespace();
+        if let Some(bin) = parts.next()
+            .filter(|first| first.starts_with("/private/var/folders/"))
+            .and_then(|first| Path::new(first).file_name())
+            .and_then(|n| n.to_str())
         {
             let mut rebuilt = bin.to_owned();
-            for a in &parts[1..] {
+            for a in parts {
                 rebuilt.push(' ');
                 rebuilt.push_str(a);
             }
@@ -1106,10 +1190,8 @@ fn abbreviate_cmd_paths(cmd: &str, home: &str) -> String {
 }
 
 fn strip_tailscale_suffix(host: &str) -> &str {
-    if let Some(idx) = host.find(".tail")
-        && host.ends_with(".ts.net")
-    {
-        return &host[..idx];
+    if host.ends_with(".ts.net") {
+        return host.split_once(".tail").map_or(host, |(name, _)| name);
     }
     host
 }
@@ -1167,7 +1249,6 @@ fn kind_chip_palette(kind: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
 
 /// Draw a compact non-interactive rounded chip badge (`claude`, `codex`, `da1`, `12ms`, `offline`).
 /// Returns the chip width in logical pixels.
-#[allow(clippy::too_many_arguments)]
 fn draw_compact_chip(
     scene: &mut Scene,
     x0: f32,
@@ -1184,7 +1265,8 @@ fn draw_compact_chip(
     let h = (text_h + 3.0).max(15.0);
     let w = m.measure_styled(label, TextFace::UiSmall, bold) + 10.0;
     let y0 = y_center - h * 0.5;
-    let bw = if border[3] > 0.0 { 1.0 } else { 0.0 };
+    let [_, _, _, alpha] = border;
+    let bw = if alpha > 0.0 { 1.0 } else { 0.0 };
     scene.round_rect(x0, y0, x0 + w, y0 + h, 4.0, bg, bw, border, clip_id);
     let ty = y0 + (h - text_h) * 0.5;
     scene.ui_small(x0 + 5.0, ty, label, fg, bold, false, clip_id);
@@ -1264,7 +1346,6 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
 // =============================================================================
 
 /// Lay out the unified multi-server `agent` fleet overview in Metal, keeping the top tab bar live!
-#[allow(clippy::too_many_arguments)]
 pub fn layout_agent_hub(
     hub: &mut AgentHub,
     store: &BlockStore,
@@ -1289,7 +1370,6 @@ pub fn layout_agent_hub(
 }
 
 /// Lay out the unified multi-server `agent` fleet overview inside a tiled pane.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_agent_hub_pane(
     hub: &mut AgentHub,
     store: &BlockStore,
@@ -1318,7 +1398,6 @@ enum SidebarEntry {
     OfflineHelper { count: usize },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_agent_hub_inner(
     hub: &mut AgentHub,
     store: &BlockStore,
@@ -1356,7 +1435,7 @@ fn layout_agent_hub_inner(
     let place_pill = |scene: &mut Scene, x: &mut f32, y, clip, label: &str, bold,
                       (fg, bg, border), min_x: Option<f32>, gap: f32, action| {
         let left = *x - pill_button_w(label, bold, m);
-        if min_x.is_none_or(|limit| left > limit) {
+        if min_x.map_or(true, |limit| left > limit) {
             draw_pill_button(scene, left, y, label, fg, bg, border, bold, m, clip, action);
             *x = left - gap;
         }
@@ -1408,7 +1487,7 @@ fn layout_agent_hub_inner(
             hub.online_server_count
         )
     };
-    let max_hdr_chars = ((hdr_rx - 36.0) / (m.cw * 0.88).max(4.0)).floor().max(8.0) as usize;
+    let max_hdr_chars = layout_count((hdr_rx - 36.0) / (m.cw * 0.88).max(4.0)).max(8);
     scene.ui_text(
         34.0,
         hty,
@@ -1562,9 +1641,7 @@ fn layout_agent_hub_inner(
                 let msg = format!(
                     "All {count} SSH servers unreachable · click Offline or press o"
                 );
-                let max_c = ((row_x1 - row_x0 - 16.0) / (m.cw * 0.78).max(4.0))
-                    .floor()
-                    .max(12.0) as usize;
+                let max_c = layout_count((row_x1 - row_x0 - 16.0) / (m.cw * 0.78).max(4.0)).max(12);
                 let ty = sy0 + (helper_h - m.line_h(TextFace::UiSmall)) * 0.5;
                 scene.ui_small(
                     row_x0 + 8.0,
@@ -1645,9 +1722,7 @@ fn layout_agent_hub_inner(
         let mut lx = rx;
         let icon_s = (m.ch * 0.95).clamp(15.0, 20.0);
         let icon_y = cy + (hdr_row_h - icon_s) * 0.5;
-        if !ag.is_remote
-            && let Some(icon_path) = ag.origin_app_icon_path.as_ref()
-        {
+        if let Some(icon_path) = ag.origin_app_icon_path.as_ref().filter(|_| !ag.is_remote) {
             scene.image(lx, icon_y, icon_s, icon_s, icon_path.clone(), title_clip);
             lx += icon_s + 8.0;
         } else if ag.is_remote {
@@ -1695,7 +1770,7 @@ fn layout_agent_hub_inner(
         let (st_label, st_dot, st_fg, st_bg, st_border) = status_pill_spec(&ag);
         let status_est_w = m.measure_styled(&st_label, TextFace::UiSmall, true) + 28.0;
         let title_budget = (tool_x - lx - status_est_w - 10.0).max(48.0);
-        let max_title_chars = (title_budget / (m.cw * 0.92).max(4.0)).floor().max(6.0) as usize;
+        let max_title_chars = layout_count(title_budget / (m.cw * 0.92).max(4.0)).max(6);
         let shown_title = truncate_chars(&ag.name, max_title_chars);
         let title_col = if ag.is_remote {
             if matches!(ag.reachability, Some(ServerReachability::Offline)) {
@@ -1762,7 +1837,7 @@ fn layout_agent_hub_inner(
             );
 
             let prompt_msg = format!("Terminate {kname} (PID {kpid})?");
-            let max_km = ((bx - rx - 14.0) / (m.cw * 0.85).max(4.0)).floor().max(10.0) as usize;
+            let max_km = layout_count((bx - rx - 14.0) / (m.cw * 0.85).max(4.0)).max(10);
             let kty = cy + (banner_h - m.line_h(TextFace::UiSmall)) * 0.5;
             scene.ui_small(
                 rx + 12.0,
@@ -1787,7 +1862,7 @@ fn layout_agent_hub_inner(
                 theme::LINE,
                 right_clip,
             );
-            let max_sc = ((rw - 20.0) / (m.cw * 0.82).max(4.0)).floor().max(12.0) as usize;
+            let max_sc = layout_count((rw - 20.0) / (m.cw * 0.82).max(4.0)).max(12);
             scene.ui_small(
                 rx + 10.0,
                 cy + (strip_h - m.line_h(TextFace::UiSmall)) * 0.5,
@@ -1861,7 +1936,8 @@ fn layout_agent_hub_inner(
             let ity = box_y0 + (box_h - m.ch) * 0.5;
             scene.text(rx + 10.0, ity, "❯", SERVER_ICON_SKY, true, false, right_clip);
             let ptxt = if hub.new_prompt.is_empty() {
-                format!("task for {} (Enter to launch, Esc to cancel)…", ag.host)
+                let host = hub.draft_target.as_ref().map_or(ag.host.as_str(), |t| t.host.as_str());
+                format!("task for {host} (Enter to launch, Esc to cancel)…")
             } else {
                 hub.new_prompt.clone()
             };
@@ -1870,7 +1946,7 @@ fn layout_agent_hub_inner(
             } else {
                 theme::INK_1
             };
-            let max_pc = ((rw - 34.0) / m.cw).floor().max(12.0) as usize;
+            let max_pc = layout_count((rw - 34.0) / m.cw).max(12);
             scene.text(
                 rx + 10.0 + 1.8 * m.cw,
                 ity,
@@ -1905,7 +1981,6 @@ fn layout_agent_hub_inner(
     scene
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_sidebar_agent_row(
     scene: &mut Scene,
     ag: &AgentRecord,
@@ -2040,7 +2115,7 @@ fn draw_sidebar_agent_row(
             SERVER_SKY
         };
         let avail_name_w = (right_cursor - text_left).max(24.0);
-        let max_name_c = (avail_name_w / (m.cw * 0.88).max(4.0)).floor().max(5.0) as usize;
+        let max_name_c = layout_count(avail_name_w / (m.cw * 0.88).max(4.0)).max(5);
         let shown_name = truncate_chars(&ag.name, max_name_c);
         scene.ui_text(text_left, ty1, &shown_name, name_col, true, false, clip_id);
 
@@ -2065,9 +2140,7 @@ fn draw_sidebar_agent_row(
         }
 
         // Subtitle: clean `user@host`
-        let max_sub_c = ((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0))
-            .floor()
-            .max(8.0) as usize;
+        let max_sub_c = layout_count((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0)).max(8);
         scene.ui_small(
             text_left,
             ty2,
@@ -2169,9 +2242,7 @@ fn draw_sidebar_agent_row(
         }
     }
 
-    let max_title_c = ((right_cursor - title_x) / (m.cw * 0.88).max(4.0))
-        .floor()
-        .max(5.0) as usize;
+    let max_title_c = layout_count((right_cursor - title_x) / (m.cw * 0.88).max(4.0)).max(5);
     scene.ui_text(
         title_x,
         ty1,
@@ -2183,9 +2254,7 @@ fn draw_sidebar_agent_row(
     );
 
     // Subtitle: `cwd · uptime · in Ghostty`
-    let max_sub_c = ((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0))
-        .floor()
-        .max(8.0) as usize;
+    let max_sub_c = layout_count((x1 - text_left - 10.0) / (m.cw * 0.78).max(4.0)).max(8);
     scene.ui_small(
         text_left,
         ty2,
@@ -2263,7 +2332,6 @@ fn status_pill_spec(ag: &AgentRecord) -> (String, [f32; 4], [f32; 4], [f32; 4], 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_metadata_card(
     scene: &mut Scene,
     ag: &AgentRecord,
@@ -2379,7 +2447,7 @@ fn draw_metadata_card(
 
     let row_h = (m.line_h(TextFace::UiSmall) + 7.0).max(20.0);
     let pad_y = 9.0;
-    let total_h = pad_y * 2.0 + rows.len() as f32 * row_h;
+    let total_h = pad_y * 2.0 + count_f32(rows.len()) * row_h;
 
     scene.round_rect(x0, y0, x1, y0 + total_h, 8.0, CARD_BG, 1.0, theme::LINE, clip_id);
 
@@ -2403,7 +2471,7 @@ fn draw_metadata_card(
         }
 
         if row.mono {
-            let max_c = (avail_w / m.cw).floor().max(8.0) as usize;
+            let max_c = layout_count(avail_w / m.cw).max(8);
             let shown = if row.key == "Directory" {
                 truncate_middle(&row.val, max_c)
             } else {
@@ -2412,7 +2480,7 @@ fn draw_metadata_card(
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.text(vx, ty, shown, row.val_col, false, false, clip_id);
         } else {
-            let max_c = (avail_w / (m.cw * 0.82).max(4.0)).floor().max(8.0) as usize;
+            let max_c = layout_count(avail_w / (m.cw * 0.82).max(4.0)).max(8);
             let shown = truncate_chars(&row.val, max_c);
             let ty = ry + (row_h - m.line_h(TextFace::UiSmall)) * 0.5;
             scene.ui_small(vx, ty, shown, row.val_col, false, false, clip_id);
@@ -2423,7 +2491,6 @@ fn draw_metadata_card(
     total_h
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_preview_card(
     scene: &mut Scene,
     ag: &AgentRecord,
@@ -2491,37 +2558,38 @@ fn draw_preview_card(
         let mono_lh = m.ch + 2.0;
         let small_lh = m.line_h(TextFace::UiSmall) + 2.0;
 
-        let mut wrapped: Vec<WrappedEntry> = Vec::with_capacity(transcript.len());
+        let mut wrapped: Vec<WrappedEntry> =
+            Vec::with_capacity(transcript.len().min(TRANSCRIPT_TAIL_LIMIT));
         let mut cy = 4.0f32;
         for entry in transcript {
             let (role_label, is_mono, chars_per_line, lh) = match entry.role {
                 PreviewRole::User => (
                     "YOU",
                     false,
-                    (inner_w / (m.cw * 0.88).max(4.0)).floor().max(16.0) as usize,
+                    layout_count(inner_w / (m.cw * 0.88).max(4.0)).max(16),
                     ui_lh,
                 ),
                 PreviewRole::Assistant => (
                     agent_role_lbl,
                     false,
-                    (inner_w / (m.cw * 0.88).max(4.0)).floor().max(16.0) as usize,
+                    layout_count(inner_w / (m.cw * 0.88).max(4.0)).max(16),
                     ui_lh,
                 ),
                 PreviewRole::Tool => (
                     "TOOL",
                     true,
-                    (inner_w / m.cw).floor().max(16.0) as usize,
+                    layout_count(inner_w / m.cw).max(16),
                     mono_lh,
                 ),
                 PreviewRole::Meta => (
                     "INFO",
                     false,
-                    (inner_w / (m.cw * 0.80).max(4.0)).floor().max(16.0) as usize,
+                    layout_count(inner_w / (m.cw * 0.80).max(4.0)).max(16),
                     small_lh,
                 ),
             };
             let lines = wrap_text_lines(&entry.text, chars_per_line);
-            let h = badge_h + 4.0 + lines.len() as f32 * lh + 8.0;
+            let h = badge_h + 4.0 + count_f32(lines.len()) * lh + 8.0;
             wrapped.push(WrappedEntry {
                 y0: cy,
                 y1: cy + h,
@@ -2589,7 +2657,7 @@ fn draw_preview_card(
         }
     } else {
         // Fallback live session context (PTY/in-shell agents, remote servers, or agents with no JSONL yet).
-        let max_c = (inner_w / m.cw).floor().max(16.0) as usize;
+        let max_c = layout_count(inner_w / m.cw).max(16);
         let mut display_lines: Vec<(String, [f32; 4])> = Vec::new();
         for line in &ag.preview_lines {
             for wrapped_l in wrap_text_lines(line, max_c) {
@@ -2623,7 +2691,7 @@ fn draw_preview_card(
         }
 
         let lh = m.ch + 4.0;
-        let content_h = 8.0 + display_lines.len() as f32 * lh;
+        let content_h = 8.0 + count_f32(display_lines.len()) * lh;
         scroll.set_bounds(content_h, vp_h);
         let off_y = scroll.offset_y;
 

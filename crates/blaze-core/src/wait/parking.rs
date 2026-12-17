@@ -96,25 +96,38 @@ pub(crate) fn park<K: Futex, C: Clock>(
         // The only other state is a token that came since the look above: taken.
         if word.compare_exchange(EMPTY, PARKED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             kernel.switch();
-            word.store(EMPTY, Ordering::Relaxed);
+            // Another unpark may have published a second token since the failed
+            // compare. Acquire the release whose token we actually consume.
+            _ = word.swap(EMPTY, Ordering::Acquire);
             return Ok(Waited::Ready(()));
         }
     } else {
         if word.load(Ordering::Acquire) == NOTIFIED {
-            word.store(EMPTY, Ordering::Relaxed);
+            _ = word.swap(EMPTY, Ordering::Acquire);
             return Ok(Waited::Ready(()));
         }
         kernel.switch();
         word.store(PARKED, Ordering::Release);
     }
+    // A clock or kernel implementation can unwind after registration. Remove
+    // our PARKED marker in that case, preserving a concurrent unpark's token.
+    struct Registration<'a>(Option<&'a AtomicU32>);
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            if let Some(word) = self.0 {
+                _ = word.compare_exchange(PARKED, EMPTY, Ordering::Release, Ordering::Relaxed);
+            }
+        }
+    }
+    let mut registration = Registration(Some(word));
     let mut retry = Retry::new(what, deadline, clock.now());
-    loop {
+    let result = loop {
         kernel.switch();
         let waited = match Futex::wait(kernel, what, word, PARKED, deadline, clock) {
             Ok(waited) => waited,
             // Not parked any more, whatever the wait says; a token that came is still one.
             Err(error) => {
-                return match word.swap(EMPTY, Ordering::Acquire) {
+                break match word.swap(EMPTY, Ordering::Acquire) {
                     NOTIFIED => Ok(Waited::Ready(())),
                     _ => Err(error),
                 };
@@ -122,7 +135,7 @@ pub(crate) fn park<K: Futex, C: Clock>(
         };
         kernel.switch();
         if word.compare_exchange(NOTIFIED, EMPTY, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return Ok(Waited::Ready(()));
+            break Ok(Waited::Ready(()));
         }
         let passed = match waited {
             Waited::Deadline => true,
@@ -132,7 +145,7 @@ pub(crate) fn park<K: Futex, C: Clock>(
                 Ok(Next::Deadline) => true,
                 Ok(Next::Again) => false,
                 Err(error) => {
-                    return match word.swap(EMPTY, Ordering::Acquire) {
+                    break match word.swap(EMPTY, Ordering::Acquire) {
                         NOTIFIED => Ok(Waited::Ready(())),
                         _ => Err(error),
                     };
@@ -141,12 +154,14 @@ pub(crate) fn park<K: Futex, C: Clock>(
         };
         if passed {
             kernel.switch();
-            return Ok(match word.swap(EMPTY, Ordering::Acquire) {
+            break Ok(match word.swap(EMPTY, Ordering::Acquire) {
                 NOTIFIED => Waited::Ready(()),
                 _ => Waited::Deadline,
             });
         }
-    }
+    };
+    registration.0 = None;
+    result
 }
 
 /// Leaves a token on `word` and wakes its parker if it is parked.
@@ -429,14 +444,7 @@ fn answers<K: Futex + Sync>(
     token: bool,
     held: bool,
 ) -> bool {
-    let mut unparks = false;
-    let mut at = 0;
-    while at < schedule.len() {
-        if schedule[at].second {
-            unparks = true;
-        }
-        at += 1;
-    }
+    let unparks = schedule.iter().any(|step| step.second);
     let word = AtomicU32::new(match held {
         true => NOTIFIED,
         false => EMPTY,
@@ -485,7 +493,12 @@ mod theorems {
 
     use blaze_sim::{Broke, Config, Tape, check, control};
 
-    use super::*;
+    use super::{
+        AtomicU32, Clock, Deadline, Duration, EMPTY, Ended, Futex, Ordering, PARKED, ParkPlant,
+        Shared, Shown, Step, Still, Timed, WaitError, Waited, Woke, a_park_is_ready_exactly_for_a_token,
+        a_park_keeps_its_deadline, a_park_left_alone_returns_or_sleeps, answers, keeps,
+        no_unpark_is_lost, park, parks, settles, threads, unpark,
+    };
 
     fn ns(n: u64) -> Duration {
         Duration::from_nanos(n)
@@ -542,7 +555,8 @@ mod theorems {
             (Ended::Done(Ok(Waited::Ready(()))), Ended::Done(())) => tape.reached("a park that took the token"),
             (Ended::Done(Ok(Waited::Deadline)), Ended::Done(())) => tape.reached("a park that left at its deadline"),
             (Ended::Asleep, _) => tape.reached("a park asleep when the schedule ended"),
-            _ => {}
+            (Ended::Running | Ended::Done(Err(_)), _)
+            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
         }
         match parks(plant, &schedule, now, deadline) {
             true => Ok(()),
@@ -576,7 +590,8 @@ mod theorems {
                     tape.reached("a park that left at its deadline");
                 }
                 (Ended::Asleep, _) => tape.reached("a park asleep when the schedule ended"),
-                _ => {}
+                (Ended::Running | Ended::Done(Err(_)), _)
+                | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
             }
             match no_unpark_is_lost(schedule.clone(), now, deadline) {
                 true => Ok(()),
@@ -586,6 +601,29 @@ mod theorems {
                 ))),
             }
         });
+    }
+
+    /// A second unpark publishes data after the parker sees the first token but
+    /// before it consumes it. Ask the weak world for the oldest permitted data.
+    #[test]
+    fn taking_coalesced_unparks_acquires_the_last_publication() {
+        let word = AtomicU32::new(EMPTY);
+        let data = AtomicU32::new(0);
+        let (parked, published) = threads::two_weak(
+            &[p(0), u(), p(0), u(), u(), p(0), p(1)],
+            || {
+                let result = park(&word, &Shared, "a park", None, &Still(ns(0)), ParkPlant::None);
+                (result, data.load(Ordering::Relaxed))
+            },
+            || {
+                unpark(&word, &Shared);
+                data.store(1, Ordering::Release);
+                unpark(&word, &Shared);
+            },
+        );
+        assert!(matches!(published, Ended::Done(())));
+        assert!(matches!(parked, Ended::Done((Ok(Waited::Ready(())), 1))));
+        assert_eq!(word.load(Ordering::SeqCst), EMPTY);
     }
 
     /// The planted bug, on the schedule that shows it: the park fails its first compare and
@@ -726,7 +764,7 @@ mod theorems {
             match &parked {
                 Ended::Done(Ok(Waited::Deadline)) => tape.reached("a park that left at its deadline"),
                 Ended::Asleep if deadline.is_some() => tape.reached("a park asleep before its deadline"),
-                _ => {}
+                Ended::Asleep | Ended::Running | Ended::Done(Ok(Waited::Ready(())) | Err(_)) => {}
             }
             let said = |what: &str| {
                 Err(Broke::Oracle(format!(

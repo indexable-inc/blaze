@@ -86,7 +86,7 @@ fn us(n: u64) -> Duration {
 }
 
 fn ns(at: Duration) -> u64 {
-    u64::try_from(at.as_nanos()).expect("a virtual time past 584 years")
+    crate::ok(u64::try_from(at.as_nanos()))
 }
 
 /// An actor's span, as the probe gives it.
@@ -329,13 +329,13 @@ fn run(tape: &Tape, plan: &Plan, plant: Plant, name: &'static str) -> Result<(),
                 )));
             }
             let due = actors.iter().filter(|it| it.ready == Some(at)).count();
-            let pick = picks.next().unwrap_or(0) as usize % due;
-            let (i, _) = actors
+            let pick = crate::ok(usize::try_from(picks.next().unwrap_or(0))) % due;
+            let Some((i, _)) = actors
                 .iter()
                 .enumerate()
                 .filter(|(_, it)| it.ready == Some(at))
                 .nth(pick)
-                .expect("counted as due");
+            else { panic!("counted as due") };
             sim.advance(at.saturating_sub(sim.now()));
             let now = sim.now();
             let actor = &mut actors[i];
@@ -532,14 +532,14 @@ fn the_oracle_catches_a_hot_lock_on_the_turn_loop() {
 /// process's, and other tests' waits are in it.
 fn rows_of(names: &[&str]) -> blaze_own::Vec<WaitRow, TestHeap> {
     let mut waits = blaze_own::Vec::new_in(TestHeap);
-    graph::snapshot_into(&mut waits).expect("room for a test's waits");
+    crate::ok(graph::snapshot_into(&mut waits));
     waits.retain(|row| matches!(row.on, Blocked::Lock { name, .. } if names.contains(&name)));
     waits
 }
 
 /// [`stall::analyze_in`] of `waits` on the test heap.
 fn stalls_of(waits: &[WaitRow], now_ns: u64, threshold_ns: u64) -> blaze_own::Vec<Stall<TestHeap>, TestHeap> {
-    stall::analyze_in(waits, now_ns, threshold_ns, TestHeap).expect("room for a test's analysis")
+    crate::ok(stall::analyze_in(waits, now_ns, threshold_ns, TestHeap))
 }
 
 const CYCLE_A: &str = "dst.graph.cycle.a";
@@ -564,9 +564,9 @@ fn a_cycle_of_two_holders(tape: &Tape) {
     let a = Lock::probed(CYCLE_A, 0u64, probe);
     let b = Lock::probed(CYCLE_B, 0u64, probe);
     probe.act(1, sim.now());
-    let held_a = a.try_lock().expect("a is free");
+    let held_a = crate::some(a.try_lock());
     probe.act(2, sim.now());
-    let held_b = b.try_lock().expect("b is free");
+    let held_b = crate::some(b.try_lock());
     // Actor 1 waits on b, actor 2 on a, in the drawn order, `gap` apart.
     let enqueue = |sim: &mut Sim, actor: u64| {
         probe.act(actor, sim.now());
@@ -653,7 +653,7 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
     let probe = Probed::leaked();
     let lock = Lock::probed(CONVOY, 0u64, probe);
     probe.act(HEAD, sim.now());
-    let held = lock.try_lock().expect("free");
+    let held = crate::some(lock.try_lock());
     let mut queued = Vec::new(); // alloc: a test's waits
     for id in 1..=n {
         sim.advance(us(tape.int_in(0..=gap_most, "gap us")));
@@ -671,7 +671,8 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
     let [Stall::Convoy { head, head_wait, holds, waiters, oldest }] = stalls.as_slice() else {
         panic!("not one convoy: {stalls:?}");
     };
-    assert_eq!((*head, *head_wait, *waiters), (HEAD, None, n as usize), "{stalls:?}");
+    let count = crate::ok(usize::try_from(n));
+    assert_eq!((*head, *head_wait, *waiters), (HEAD, None, count), "{stalls:?}");
     assert!(matches!(holds, Blocked::Lock { name: CONVOY, mode: Mode::Lock, .. }), "{holds:?}");
     assert_eq!(oldest.thread, 1, "{oldest:?}");
     // The head lets go; each waiter takes the lock and lets go in turn, all at `now`.
@@ -686,10 +687,10 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
     }
     assert!(rows_of(&names).is_empty(), "a wait outlived its end");
     let recorded = probe.recorded();
-    assert_eq!(recorded.len(), n as usize, "{recorded:?}");
+    assert_eq!(recorded.len(), count, "{recorded:?}");
     let first_since = recorded[0].start_ns;
     for (k, wait) in recorded.iter().enumerate() {
-        let id = k as u64 + 1;
+        let id = crate::ok(u64::try_from(k)) + 1;
         let behind = match k {
             0 => HEAD,
             _ => id - 1,
@@ -815,13 +816,13 @@ fn a_healthy_run(tape: &Tape) {
     let names = [HEALTHY];
     for round in 0..tape.int_in(0..=8u64, "uncontended rounds") {
         probe.act(1 + round % 3, sim.now());
-        let guard = lock.try_lock().expect("no one holds it");
+        let guard = crate::some(lock.try_lock());
         assert!(rows_of(&names).is_empty(), "an uncontended lock left a row");
         sim.critical_section(us(tape.int_in(0..=100u64, "section us")));
         drop(guard);
     }
     probe.act(HEAD, sim.now());
-    let held = lock.try_lock().expect("free");
+    let held = crate::some(lock.try_lock());
     let mut queued = Vec::new(); // alloc: a test's waits
     for id in 1..=n {
         sim.advance(us(tape.int_in(0..=gap_most, "gap us")));
@@ -842,7 +843,7 @@ fn a_healthy_run(tape: &Tape) {
         }
     }
     assert!(rows_of(&names).is_empty(), "a wait outlived its end");
-    assert_eq!(probe.recorded().len(), n as usize);
+    assert_eq!(probe.recorded().len(), crate::ok(usize::try_from(n)));
 }
 
 // --- Real threads --------------------------------------------------------------------------
@@ -857,15 +858,15 @@ fn a_contended_lock_on_two_threads_records_one_wait_behind_its_holder() {
     let lock: &'static Lock<u64> = Box::leak(Box::new(Lock::probed("dst.threads.state", 0, probe)));
     let line = line!() + 1;
     let held = lock.lock();
-    let waiter = std::thread::Builder::new()
+    let waiter = crate::ok(std::thread::Builder::new()
         .name("dst.lock.waiter".into())
         .spawn(move || *lock.lock() += 1)
-        .expect("spawn the waiter");
+    );
     // The waiter counts as waiting from its wait span's start, before it parks: the holder's
     // release sees it from then.
-    told.recv_timeout(Duration::from_secs(60)).expect("the waiter never began to wait");
+    crate::ok(told.recv_timeout(Duration::from_secs(60)));
     drop(held);
-    waiter.join().expect("the waiter panicked");
+    crate::ok(waiter.join());
     let recorded = probe.recorded();
     let [wait] = recorded.as_slice() else {
         panic!("not one wait: {recorded:?}");
@@ -969,14 +970,14 @@ fn record_names_its_holder(tape: &Tape, plant: LockPlant) -> Result<(), Broken<R
     blaze_meter::set_doing("dst.record.waiter");
     let guard = match queued.take().map(Queued::take) {
         Some(Ok(guard)) => guard,
-        _ => {
+        Some(Err(_)) | None => {
             blaze_meter::set_doing(was);
             return Err(Broken::Harness(format!("{name}: the waiter could not take the lock its holder let go")));
         }
     };
     drop(guard);
     blaze_meter::set_doing(was);
-    let used = blaze_meter::Meter::now().since(&before).expect("one thread's pair");
+    let used = crate::ok(blaze_meter::Meter::now().since(&before));
     tape.note(format_args!("{name}: {:?}", used.locks));
     let Some(row) = used.locks.rows.iter().flatten().find(|row| row.lock == name) else {
         return Err(Broken::Oracle(RecordBroken::NoRow { lock: name }));
@@ -989,7 +990,7 @@ fn record_names_its_holder(tape: &Tape, plant: LockPlant) -> Result<(), Broken<R
         // A stretch's longest hold is the thread's running longest (an earlier case's may be
         // longer): at least this case's hold.
         Some(top) if top.doing == "dst.record.holder" && !top.whole && top.longest_hold_ns >= want_ns => {}
-        _ => return Err(Broken::Oracle(RecordBroken::WrongHolder { lock: name })),
+        Some(_) | None => return Err(Broken::Oracle(RecordBroken::WrongHolder { lock: name })),
     }
     if !used.locks_reconcile() {
         return Err(Broken::Oracle(RecordBroken::Unaccounted { lock: name }));
@@ -1018,7 +1019,7 @@ fn an_uncontended_acquire_records_nothing() {
         drop(read.read());
         *read.write() += 1;
     }
-    let used = blaze_meter::Meter::now().since(&before).expect("one thread's pair");
+    let used = crate::ok(blaze_meter::Meter::now().since(&before));
     assert!(!lock.has_contention_slot(), "an uncontended lock made its contention slot");
     assert!(!read.has_contention_slot(), "an uncontended read lock made its contention slot");
     assert_eq!(used.locks.total(), (0, 0), "{:?}", used.locks);

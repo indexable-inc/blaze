@@ -15,11 +15,13 @@
 
 use std::collections::VecDeque;
 
-use blaze_own::{Alloc, Vec as Own};
+use blaze_own::blaze_int::Cast;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::first_call::{Config, Do, FirstCall, Slip, State, Symbol, Woken};
+use crate::test_support::must_ok;
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
 
 const SYMBOLS: u64 = 3;
@@ -52,12 +54,12 @@ enum Thread {
 }
 
 struct World {
-    words: Vec<Word>,
+    words: GuardedVec<'static, Word>,
     /// The symbol each slot was numbered for.
-    symbols: Vec<u64>,
-    threads: Vec<Thread>,
-    asks: Vec<u32>,
-    publishes: Vec<u32>,
+    symbols: GuardedVec<'static, u64>,
+    threads: GuardedVec<'static, Thread>,
+    asks: GuardedVec<'static, u32>,
+    publishes: GuardedVec<'static, u32>,
     /// Publishes asked for and not yet carried.
     placing: VecDeque<SlotId>,
     /// Asks the parent has not answered, with the symbol asked for.
@@ -76,7 +78,7 @@ impl World {
 
 /// Carries what the machine pushed, in order: the control thread's own effects at once, the
 /// rest queued.
-fn carry(out: &mut Own<Do, Alloc<'_>>, world: &mut World) -> Result<(), Broke> {
+fn carry(out: &mut GuardedVec<'_, Do>, world: &mut World) -> Result<(), Broke> {
     for effect in out.drain(..) {
         match effect {
             Do::Stub { slot } => {
@@ -99,7 +101,7 @@ fn carry(out: &mut Own<Do, Alloc<'_>>, world: &mut World) -> Result<(), Broke> {
                 world.placing.push_back(slot);
             }
             Do::Wake { thread, slot, woken } => {
-                let at = thread.0 as usize;
+                let at = usize::try_from(thread.0).map_err(harness)?;
                 oracle(world.threads[at] == Thread::Waiting(slot), || {
                     format!("thread {at} was woken for slot {} while {:?}", slot.0, world.threads[at])
                 })?;
@@ -117,7 +119,7 @@ fn carry(out: &mut Own<Do, Alloc<'_>>, world: &mut World) -> Result<(), Broke> {
 }
 
 /// A thread's call of `slot` as the program makes it: load the word, jump.
-fn call(world: &mut World, core: &mut FirstCall<'_>, at: usize, slot: SlotId, now: Nanos, out: &mut Own<Do, Alloc<'_>>) -> Result<(), Broke> {
+fn call(world: &mut World, core: &mut FirstCall<'_>, at: usize, slot: SlotId, now: Nanos, out: &mut GuardedVec<'_, Do>) -> Result<(), Broke> {
     let word = world.words[slot.index()];
     match word {
         Word::Unset => oracle(false, || format!("a call jumped through slot {}'s word, never written", slot.0)),
@@ -127,13 +129,13 @@ fn call(world: &mut World, core: &mut FirstCall<'_>, at: usize, slot: SlotId, no
         }
         Word::Stub => {
             world.threads[at] = Thread::Waiting(slot);
-            core.fired(ThreadId(at as u64), slot, now, out).map_err(harness)?;
+            core.fired(ThreadId(Cast::<usize, u64>::widen(at)), slot, now, out).map_err(harness)?;
             carry(out, world)
         }
     }
 }
 
-fn answer(world: &mut World, core: &mut FirstCall<'_>, out: &mut Own<Do, Alloc<'_>>) -> Result<bool, Broke> {
+fn answer(world: &mut World, core: &mut FirstCall<'_>, out: &mut GuardedVec<'_, Do>) -> Result<bool, Broke> {
     let Some((slot, n)) = world.parent.pop_front() else { return Ok(false) };
     let answer = match n == REFUSED {
         true => Err(Why::Panicked),
@@ -144,7 +146,7 @@ fn answer(world: &mut World, core: &mut FirstCall<'_>, out: &mut Own<Do, Alloc<'
     Ok(true)
 }
 
-fn place(world: &mut World, core: &mut FirstCall<'_>, out: &mut Own<Do, Alloc<'_>>) -> Result<bool, Broke> {
+fn place(world: &mut World, core: &mut FirstCall<'_>, out: &mut GuardedVec<'_, Do>) -> Result<bool, Broke> {
     let Some(slot) = world.placing.pop_front() else { return Ok(false) };
     world.words[slot.index()] = Word::Body(record(world.symbols[slot.index()]));
     core.published(slot, out).map_err(harness)?;
@@ -153,16 +155,16 @@ fn place(world: &mut World, core: &mut FirstCall<'_>, out: &mut Own<Do, Alloc<'_
 }
 
 fn run(tape: &Tape, slip: Slip) -> Result<(), Broke> {
-    let config = Config { most_slots: 8, most_waiters: THREADS as u32, ask_bound: BOUND };
+    let config = Config { most_slots: 8, most_waiters: u32::try_from(THREADS).map_err(harness)?, ask_bound: BOUND };
     let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
     core.slip = slip;
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+    let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     let mut world = World {
-        words: Vec::new(),
-        symbols: Vec::new(),
-        threads: vec![Thread::Running; THREADS],
-        asks: Vec::new(),
-        publishes: Vec::new(),
+        words: GuardedVec::default(),
+        symbols: GuardedVec::default(),
+        threads: GuardedVec::from_iter([Thread::Running; THREADS]),
+        asks: GuardedVec::default(),
+        publishes: GuardedVec::default(),
         placing: VecDeque::new(),
         parent: VecDeque::new(),
     };
@@ -185,7 +187,7 @@ fn run(tape: &Tape, slip: Slip) -> Result<(), Broke> {
             0 | 1 => {
                 let at = tape.index(THREADS, "caller");
                 if world.threads[at] == Thread::Running {
-                    let slot = SlotId(tape.below(SYMBOLS, "slot") as u32);
+                    let slot = SlotId(u32::try_from(tape.below(SYMBOLS, "slot")).map_err(harness)?);
                     call(&mut world, &mut core, at, slot, now, &mut out)?;
                 }
             }
@@ -223,7 +225,7 @@ fn run(tape: &Tape, slip: Slip) -> Result<(), Broke> {
     }
     oracle(core.waiting() == 0, || format!("{} threads were left waiting in the machine", core.waiting()))?;
     for n in 0..SYMBOLS {
-        let state = core.state(SlotId(n as u32)).map_err(harness)?;
+        let state = core.state(SlotId(u32::try_from(n).map_err(harness)?)).map_err(harness)?;
         let settled = matches!(state, State::Stub | State::Known(_) | State::Bound(_) | State::Failed(_));
         oracle(settled, || format!("slot {n} is {state:?} after everything was answered"))?;
     }
@@ -241,18 +243,18 @@ fn every_first_call_asks_once_publishes_once_and_wakes_after_the_store() {
 fn two_threads_one_instance_made_once() {
     let config = Config { most_slots: 4, most_waiters: 4, ask_bound: BOUND };
     let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
-    let slot = core.slot_of(symbol(1), &mut out).expect("a slot");
+    let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
+    let slot = must_ok(core.slot_of(symbol(1), &mut out), "a slot");
     assert_eq!(out.as_slice(), &[Do::Stub { slot }]);
     out.clear();
-    core.fired(ThreadId(1), slot, Nanos(0), &mut out).expect("the first fire");
-    core.fired(ThreadId(2), slot, Nanos(1), &mut out).expect("the second fire");
+    must_ok(core.fired(ThreadId(1), slot, Nanos(0), &mut out), "the first fire");
+    must_ok(core.fired(ThreadId(2), slot, Nanos(1), &mut out), "the second fire");
     assert_eq!(out.as_slice(), &[Do::Ask { slot, symbol: symbol(1) }]);
     out.clear();
-    core.answered(slot, Ok(record(1)), &mut out).expect("the answer");
+    must_ok(core.answered(slot, Ok(record(1)), &mut out), "the answer");
     assert_eq!(out.as_slice(), &[Do::Publish { slot, code: record(1) }]);
     out.clear();
-    core.published(slot, &mut out).expect("the publish");
+    must_ok(core.published(slot, &mut out), "the publish");
     assert_eq!(
         out.as_slice(),
         &[
@@ -262,7 +264,7 @@ fn two_threads_one_instance_made_once() {
     );
     out.clear();
     // A third thread loaded the stub before the store: sent back at once, nothing asked.
-    core.fired(ThreadId(3), slot, Nanos(2), &mut out).expect("a late fire");
+    must_ok(core.fired(ThreadId(3), slot, Nanos(2), &mut out), "a late fire");
     assert_eq!(out.as_slice(), &[Do::Wake { thread: ThreadId(3), slot, woken: Woken::Again }]);
 }
 
@@ -274,4 +276,29 @@ fn a_second_ask_for_one_slot_is_caught() {
 #[test]
 fn a_wake_before_the_store_is_caught() {
     control(SimConfig::cases(4000), Slip::None, Slip::WakeBeforeStore, "woke before the store", run);
+}
+
+#[test]
+fn duplicate_fires_share_capacity_and_only_unanswered_slots_expire_in_slot_order() {
+    let config = Config { most_slots: 3, most_waiters: 3, ask_bound: BOUND };
+    let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
+    let mut out = GuardedVec::default();
+    for n in 0..3 {
+        must_ok(core.slot_of(symbol(n), &mut out), "numbered");
+    }
+    for n in [2u32, 1, 0, 0] {
+        must_ok(core.fired(ThreadId(u64::from(n)), SlotId(n), Nanos(2 - u64::from(n)), &mut out), "admitted");
+    }
+    assert_eq!(core.waiting(), 3);
+    must_ok(core.know(symbol(1), record(1), true, &mut out), "offer crossed ask");
+    out.clear();
+    core.tick(Nanos(2).after(BOUND), &mut out);
+    let woken = Woken::Fail(Why::Overran { bound: BOUND });
+    assert_eq!(out.as_slice(), &[
+        Do::Wake { thread: ThreadId(0), slot: SlotId(0), woken },
+        Do::Wake { thread: ThreadId(2), slot: SlotId(2), woken },
+    ]);
+    assert_eq!(core.waiting(), 1);
+    must_ok(core.published(SlotId(1), &mut out), "offered slot still publishing");
+    assert_eq!(core.waiting(), 0);
 }

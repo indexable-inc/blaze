@@ -57,7 +57,9 @@ fn binds(names: &Names<'static>, name: &'static str) -> bool {
 }
 
 fn errors(names: &Names<'static>) -> Vec<std::string::String> {
-    names.krate(0).done.values().flat_map(|done| done.scope.0.errors.iter().map(|e| format!("{e:?}"))).collect()
+    let c = names.krate(0);
+    crate::resolve::by_item_key(&c.done, c.files.allocator()).into_iter()
+        .flat_map(|(_, done)| done.scope.0.errors.iter().map(|e| format!("{e:?}"))).collect()
 }
 
 /// (a) `mod x;` (here with `#[path]`) in a file included by an included file is found from

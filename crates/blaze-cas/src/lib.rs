@@ -16,6 +16,44 @@
 // errors-must-be-handled.md: the proof crate; a new discard is an error here.
 #![deny(blaze::discarded_error)]
 
+// Round unsigned sizes up without overflowing the numerator, including in const layouts.
+const fn ceil_ratio(size: usize, unit: usize) -> usize {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn ceil_ratio_u32(size: u32, unit: u32) -> u32 {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn ceil_ratio_u64(size: u64, unit: u64) -> u64 {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn ceil_ratio_u128(size: u128, unit: u128) -> u128 {
+    size / unit + if size % unit == 0 { 0 } else { 1 }
+}
+
+const fn round_up(size: usize, unit: usize) -> usize {
+    ceil_ratio(size, unit) * unit
+}
+
+const fn round_up_u64(size: u64, unit: u64) -> u64 {
+    ceil_ratio_u64(size, unit) * unit
+}
+
+fn prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
+    Some(blaze_own::pod::must_from_bytes(bytes.get(..N)?))
+}
+
+fn split_prefix<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
+    Some((prefix(bytes)?, bytes.get(N..)?))
+}
+
+fn byte_rows<const N: usize>(bytes: &[u8]) -> (&[[u8; N]], &[u8]) {
+    let (rows, tail) = bytes.split_at(bytes.len() - bytes.len() % N);
+    (blaze_own::pod::must_cast_slice(rows), tail)
+}
+
 pub mod elias_fano;
 pub mod iblt;
 pub mod lthash;
@@ -31,11 +69,47 @@ pub use re_pgm::{RePgm, RePgmView};
 #[cfg(test)]
 mod frontier_tests;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 use core::fmt;
 
 use blaze_core::FileName;
 use blaze_format::SchemaHash;
 use blaze_ids::{ContentId, Hasher};
+use blaze_int::Int;
+
+/// Split byte counters into exact halves so only the final sum rounds to binary64.
+#[cfg(test)]
+fn metric_count(count: u64) -> f64 {
+    let high = (count >> 32).truncate_to::<u32>();
+    let low = count.truncate_to::<u32>();
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
 
 /// What a value was made from, hashed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -52,16 +126,16 @@ fn splitmix64(mut x: u64) -> u64 {
 /// An odd multiply alone preserves bit-63 flips, which cancel in pairwise sums.
 #[inline]
 fn index_words(key: &[u8; 32], seed: u64) -> [u64; 3] {
-    let lanes = key.as_chunks::<8>().0;
+    let &[a, b, c, d]: &[[u8; 8]; 4] = blaze_own::pod::cast_ref(key);
     let lane = |bytes, multiplier, shift: u32| {
         let x = u64::from_le_bytes(bytes);
         let product = (x ^ (x >> 32)).wrapping_mul(multiplier);
         product ^ (product >> shift)
     };
-    let a = lane(lanes[0], 0xa076_1d64_78bd_642f, 29);
-    let b = lane(lanes[1], 0xe703_7ed1_a0b4_28db, 31);
-    let c = lane(lanes[2], 0x8ebc_6af0_9c88_c6e3, 27);
-    let d = lane(lanes[3], 0x5899_65cc_7537_4cc3, 33);
+    let a = lane(a, 0xa076_1d64_78bd_642f, 29);
+    let b = lane(b, 0xe703_7ed1_a0b4_28db, 31);
+    let c = lane(c, 0x8ebc_6af0_9c88_c6e3, 27);
+    let d = lane(d, 0x5899_65cc_7537_4cc3, 33);
     let next = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let last = next.wrapping_add(0x9e37_79b9_7f4a_7c15);
     [
@@ -79,7 +153,7 @@ impl Key {
     /// would be reused for inputs it was not made from.
     pub fn of(schema: SchemaHash, producer: ContentId, inputs: &[ContentId]) -> Key {
         let mut hasher = Hasher::new("blaze v2 store key 1");
-        hasher.id(&schema.0).id(&producer).update(&(inputs.len() as u64).to_le_bytes());
+        hasher.id(&schema.0).id(&producer).update(&inputs.len().widen_to::<u64>().to_le_bytes());
         for input in inputs {
             hasher.id(input);
         }

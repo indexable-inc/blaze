@@ -89,7 +89,7 @@ impl core::error::Error for SurfaceError {}
 /// Why a record builder refused what it was given.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum BuildError {
-    /// `table` would hold more than `u32::MAX` rows or bytes.
+    /// A count or relative offset in `table` exceeds the record format's limits.
     TooLarge { table: &'static str },
     /// A row of `table` names `index`, which is not a row it may name: an item index past the
     /// file's items, or a parent that is not before its child.
@@ -111,7 +111,7 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BuildError::TooLarge { table } => {
-                write!(f, "the table {table} would pass u32::MAX rows or bytes")
+                write!(f, "the table {table} exceeds its record's count or offset limits")
             }
             BuildError::BadIndex { table, index } => {
                 write!(f, "a row of the table {table} names the row {index}, which it may not")

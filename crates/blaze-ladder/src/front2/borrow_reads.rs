@@ -131,7 +131,7 @@ fn region(h: &mut StableHasher, r: Region) {
 }
 
 fn slots(h: &mut StableHasher, rs: &[Region]) {
-    h.u32(rs.len() as u32);
+    h.u32(u32::try_from(rs.len()).unwrap_or(u32::MAX));
     for &r in rs {
         region(h, r);
     }
@@ -176,15 +176,15 @@ pub fn adt_read(adt: u128, answer: AdtAnswer<'_>) -> Read {
                 flag(&mut h, v);
             }
             h.u32(lifetimes);
-            h.u32(variant_lens.len() as u32);
+            h.u32(u32::try_from(variant_lens.len()).unwrap_or(u32::MAX));
             for &len in variant_lens {
                 h.u32(len);
             }
-            h.u32(fields.len() as u32);
+            h.u32(u32::try_from(fields.len()).unwrap_or(u32::MAX));
             for name in fields {
                 h.u64(name.0);
             }
-            h.u32(field_params.len() as u32);
+            h.u32(u32::try_from(field_params.len()).unwrap_or(u32::MAX));
             for &p in field_params {
                 match p {
                     None => h.tag(0),
@@ -194,7 +194,7 @@ pub fn adt_read(adt: u128, answer: AdtAnswer<'_>) -> Read {
                     }
                 }
             }
-            h.u32(field_leads.len() as u32);
+            h.u32(u32::try_from(field_leads.len()).unwrap_or(u32::MAX));
             for &lead in field_leads {
                 let (tag, a, b) = match lead {
                     FieldLead::Param(p) => (0, p, 0),
@@ -207,9 +207,9 @@ pub fn adt_read(adt: u128, answer: AdtAnswer<'_>) -> Read {
                 h.u32(b);
             }
             // Each field's regions, resolved (the row says what was taken, not where it lives).
-            h.u32(field_regions.len() as u32);
+            h.u32(u32::try_from(field_regions.len()).unwrap_or(u32::MAX));
             for &(start, len) in field_regions {
-                match region_list.get(start as usize..start as usize + len as usize) {
+                match region_list.get(blaze_own::blaze_int::idx(start)..).and_then(|tail| tail.get(..blaze_own::blaze_int::idx(len))) {
                     Some(rs) if start != u32::MAX => {
                         h.tag(1);
                         h.u32(len);
@@ -224,7 +224,7 @@ pub fn adt_read(adt: u128, answer: AdtAnswer<'_>) -> Read {
                             h.u32(n);
                         }
                     }
-                    _ => h.tag(0),
+                    Some(_) | None => h.tag(0),
                 }
             }
             match copy_args {
@@ -278,7 +278,7 @@ pub fn adt_read(adt: u128, answer: AdtAnswer<'_>) -> Read {
                 None => h.tag(0),
                 Some(vs) => {
                     h.tag(1);
-                    h.u32(vs.len() as u32);
+                    h.u32(u32::try_from(vs.len()).unwrap_or(u32::MAX));
                     for &v in vs {
                         h.tag(match v {
                             Variance::Co => 0,
@@ -329,7 +329,7 @@ pub fn head_read(item: u128, answer: HeadAnswer<'_>) -> Read {
                         option_bool(&mut h, params.is_late(i).ok());
                     }
                     let bounds = life.bounds();
-                    h.u32(bounds.len() as u32);
+                    h.u32(u32::try_from(bounds.len()).unwrap_or(u32::MAX));
                     for &(a, b) in bounds {
                         region(&mut h, a);
                         region(&mut h, b);
@@ -392,7 +392,7 @@ pub fn impl_read(imp: u128, names: &[tc::Name], regions: &dyn blaze_typeck::borr
             h.tag(1);
             h.u32(p.count());
             let bounds = p.outlives();
-            h.u32(bounds.len() as u32);
+            h.u32(u32::try_from(bounds.len()).unwrap_or(u32::MAX));
             for &(a, b) in bounds {
                 region(&mut h, a);
                 region(&mut h, b);
@@ -404,7 +404,7 @@ pub fn impl_read(imp: u128, names: &[tc::Name], regions: &dyn blaze_typeck::borr
             unread(&mut h, why);
         }
     }
-    h.u32(names.len() as u32);
+    h.u32(u32::try_from(names.len()).unwrap_or(u32::MAX));
     for &n in names {
         h.u64(n.0);
         match regions.impl_assoc(key, n) {
@@ -778,23 +778,20 @@ pub fn file_borrow_reads<'a>(verdict: &mut BodyVerdict<'a>, rows: &[Read], alloc
     let Ok(list) = &mut verdict.facts else { return };
     with alloc = list.rows.get().1 { list.rows.extend_from_slice(rows); }
     list.rows.sort_unstable();
-    let mut kept = 0;
     let mut two: Option<ReadsError> = None;
-    for i in 0..list.rows.len() {
-        let row = list.rows[i];
-        if kept > 0 && list.rows[kept - 1].fact == row.fact {
-            if let (Some(first), Some(second)) = (list.rows[kept - 1].answer, row.answer)
-                && first != second
-                && two.is_none()
-            {
+    let mut previous: Option<Read> = None;
+    list.rows.retain_mut(|row| {
+        let Some(kept) = previous.filter(|kept| kept.fact == row.fact) else {
+            previous = Some(*row);
+            return true;
+        };
+        if let (Some(first), Some(second)) = (kept.answer, row.answer) {
+            if first != second && two.is_none() {
                 two = Some(ReadsError::TwoAnswers { fact: row.fact, first, second });
             }
-            continue;
         }
-        list.rows[kept] = row;
-        kept += 1;
-    }
-    list.rows.truncate(kept);
+        false
+    });
     if let Some(why) = two {
         verdict.facts = Err(why);
         verdict.reads = None;

@@ -113,7 +113,7 @@ fn a_borrowed_call_of_a_fn_item_checks_and_reads_its_attributes() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = super::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let mut front = Front2::new(&names, &frame, &files, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
     let run = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["run"] }, alloc)
@@ -127,7 +127,7 @@ fn a_borrowed_call_of_a_fn_item_checks_and_reads_its_attributes() {
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, run).unwrap_or_else(|e| panic!("run lowers: {e}"));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     let view = body.lowered.view();
-    let spell = Spelling::of(&view).expect("run's spelling");
+    let spell = super::must_ok(Spelling::of(&view), "run's spelling");
     let scope = body.scope(&spell);
     let checked = check_body(&mut records, &body, &scope).unwrap_or_else(|e| panic!("run did not check: {e:?}"));
     assert!(checked.diags.is_empty(), "run checks with no diagnostic: {:?}", checked.diags);

@@ -5,7 +5,8 @@
 
 #![blaze::sans_io]
 
-use crate::Root;
+use blaze_own::{DropWith, cap::Vec, replace_linear};
+
 use crate::tape::Tape;
 
 #[cfg(test)]
@@ -29,22 +30,27 @@ pub(crate) enum Plant {
 }
 
 /// Answers asked for and not yet delivered: what a simulated host keeps between an effect and
-/// its completion. Its answers live in the test root ([`Root`]).
+/// its completion. Its answers live in the test root ([`crate::Root`]).
 pub struct Flight<T> {
     /// Each answer with the time it is due, in the order asked.
-    waiting: blaze_own::Vec<(Nanos, T), Root>,
+    waiting: Vec<(Nanos, T)>,
     #[cfg(test)]
     plant: Plant,
 }
 
+impl<T> Drop for Flight<T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.waiting, Vec::new()).drop_with(crate::root_alloc());
+    }
+}
+
 impl<T> Flight<T> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn new() -> Flight<T> {
         Flight {
-            waiting: blaze_own::Vec::new_in(Root::default()),
+            waiting: Vec::new(),
             #[cfg(test)]
             plant: Plant::None,
         }
@@ -53,21 +59,21 @@ impl<T> Flight<T> {
     /// `new` with a bug planted, for a control.
     #[cfg(test)]
     pub(crate) fn planted(plant: Plant) -> Flight<T> {
-        Flight { waiting: blaze_own::Vec::new_in(Root::default()), plant }
+        Flight { waiting: Vec::new(), plant }
     }
 
     /// Due at once.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ask(&mut self, answer: T) {
         self.ask_at(Nanos(0), answer);
     }
 
     /// Due at `due`: not delivered before it.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "Vec::push uses usize RawParts for the in-memory queue and the test root for growth")]
     pub fn ask_at(&mut self, due: Nanos, answer: T) {
-        self.waiting.push((due, answer));
+        with alloc = crate::root_alloc() {
+            self.waiting.push((due, answer));
+        }
     }
 
     #[blaze::nopanic]
@@ -88,16 +94,16 @@ impl<T> Flight<T> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn earliest(&self) -> Option<Nanos> {
+        let slice = crate::cap_slice(&self.waiting);
         let mut earliest: Option<Nanos> = None;
-        let waiting = self.waiting.as_slice();
-        let mut i = 0;
-        while i < waiting.len() {
-            let due = waiting[i].0;
+        let mut index = 0usize;
+        while index < slice.len() {
+            let due = slice[index].0;
             earliest = Some(match earliest {
-                Some(cur) if cur <= due => cur,
-                _ => due,
+                Some(at) if at <= due => at,
+                Some(_) | None => due,
             });
-            i += 1;
+            index += 1;
         }
         earliest
     }
@@ -115,8 +121,7 @@ impl<T> Flight<T> {
             .iter()
             .enumerate()
             .filter(|&(_, &(at, _))| at <= now)
-            .nth(nth)
-            .expect("`index` answers below the number of answers due");
+            .nth(nth)?;
         #[cfg(test)]
         {
             if self.plant == Plant::SwapRemove {
@@ -128,10 +133,10 @@ impl<T> Flight<T> {
     }
 
     /// A kill: everything in flight is gone. How many were.
-    #[blaze::pure]
+    /// Answers must drop without panicking, allocating, or blocking.
     #[blaze::nopanic(trusted = "Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop")]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "Vec::clear retains usize RawParts storage and requires in-flight answers to drop without allocation")]
+    #[blaze::nonblocking(trusted = "Vec::clear updates usize RawParts in place and requires in-flight answers to drop without blocking")]
     pub fn kill(&mut self) -> usize {
         let gone = self.waiting.len();
         self.waiting.clear();
@@ -140,7 +145,6 @@ impl<T> Flight<T> {
 }
 
 impl<T> Default for Flight<T> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

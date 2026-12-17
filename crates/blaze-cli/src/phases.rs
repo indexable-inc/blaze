@@ -278,7 +278,7 @@ impl Phases {
         let row = self.len.min(MOST - 1);
         self.mark(name);
         let used = frame.used();
-        self.held.phases[row] += used.saturating_sub(self.held.phase_at) as u64;
+        self.held.phases[row] += bstd::int::Cast::<usize, u64>::widen(used.saturating_sub(self.held.phase_at));
         self.held.phase_at = used;
         self.held.seen = (used, frame.reserved());
     }
@@ -318,7 +318,7 @@ impl Phases {
         let ns = self.held.kind_since.and_then(|since| now.since(since)).map_or(0, nanos);
         self.held.kind_since = Some(now);
         let used = frame.used();
-        let bytes = used.saturating_sub(self.held.kind_at) as u64;
+        let bytes = bstd::int::Cast::<usize, u64>::widen(used.saturating_sub(self.held.kind_at));
         self.held.kind_at = used;
         self.held.seen = (used, frame.reserved());
         self.charge(kind, bytes, ns);
@@ -449,12 +449,10 @@ impl Phases {
             )?;
             err.line(cx, format_args!("blaze: {}", tally.lowerings))?;
         }
-        if let Some(top) = self.top_compile.as_ref()
-            && !top.is_empty()
-        {
-            let erased = blaze_own::Erased::new(cx.frame());
-            let mut tables = blaze_own::String::new_in(erased.handle());
-            crate::compile_stats::format_top_fn_tables(&mut tables, top);
+        if let Some(top) = self.top_compile.as_ref().filter(|top| !top.is_empty()) {
+            let mut tables = crate::guarded::guard(blaze_own::cap::String::new(), blaze_own::Alloc::of(cx.frame()));
+            crate::compile_stats::format_top_fn_tables(&mut tables, top)
+                .map_err(|_| crate::CliError::Text { what: "formatting the top functions by compile time" })?;
             for line in tables.as_str().lines() {
                 err.line(cx, format_args!("{line}"))?;
             }
@@ -477,7 +475,7 @@ fn run_cache_stats(tally: &crate::run_parent::RunTally) -> impl fmt::Display + '
             f,
             "opt_hits={} opt_promoted={} opt_preloaded={} opt_cas_replayed={} opt_compiled={} \
              opt_rejected_target={} opt_rejected_dependency={} opt_malformed={} \
-             boot_image_hit={} boot_image={} boot_miss={} boot_omitted={} boot_first_omission={} boot_publish={}",
+             boot_image_hit={} boot_image={} boot_miss={} boot_omitted={} boot_first_omission={} boot_publish={} quotient_hits={}",
             tally.opt_hits,
             tally.opt_promoted,
             tally.opt_preloaded,
@@ -492,7 +490,12 @@ fn run_cache_stats(tally: &crate::run_parent::RunTally) -> impl fmt::Display + '
             tally.boot_omitted,
             tally.boot_first_omission.map_or("none", |reason| reason.as_str()),
             tally.boot_publish.as_str(),
-        )
+            tally.codes.quotient_hits,
+        )?;
+        if tally.codes.wave_resumed_jobs != 0 {
+            write!(f, " wave_resumed_jobs={}", tally.codes.wave_resumed_jobs)?;
+        }
+        Ok(())
     })
 }
 
@@ -505,7 +508,7 @@ pub(crate) struct SwarmStats;
 impl fmt::Display for SwarmStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let flight = crate::single_flight::snapshot_telemetry();
-        let cc = crate::native_cc_cache::snapshot_telemetry();
+        let cc = blaze_cli_core::native_cc_cache::snapshot_telemetry();
         for (name, count) in [
             ("single_flight_waited", flight.single_flight_waited),
             ("single_flight_saved_compiles", flight.single_flight_saved_compiles),
@@ -702,17 +705,13 @@ impl fmt::Display for Phases {
                     lk.aot_full_relink_count,
                 )?;
             }
-            if let Some(snap) = exp.phase_telemetry
-                && snap.has_activity()
-            {
+            if let Some(snap) = exp.phase_telemetry.filter(|snap| snap.has_activity()) {
                 crate::code_pool::format_profile_phase_line(&snap, "phase ticks  ", f)?;
                 writeln!(f)?;
             }
         }
-        if let Some(top) = self.top_compile.as_ref()
-            && !top.is_empty()
-        {
-            crate::compile_stats::format_top_fn_tables(f, top);
+        if let Some(top) = self.top_compile.as_ref().filter(|top| !top.is_empty()) {
+            crate::compile_stats::format_top_fn_tables(f, top)?;
         }
         if let Some(cleanup) = self.cleanup {
             writeln!(f, "{cleanup}")?;
@@ -878,6 +877,7 @@ mod tests {
         codes.found = 5;
         codes.made = 2;
         codes.need_rpcs = 4;
+        codes.quotient_hits = 11;
         codes.make_ns = 12_000_000;
         codes.verify_ns = 3_000_000;
         codes.need_serve_ns = 15_000_000;
@@ -947,7 +947,7 @@ mod tests {
         assert!(profile.lines().any(|line| line == "run          bodies lowered 7, lower_again calls 2, forks 1"), "{profile}");
         let reused = "opt_hits=3 opt_promoted=0 opt_preloaded=3 opt_cas_replayed=0 opt_compiled=0 \
                       opt_rejected_target=0 opt_rejected_dependency=0 opt_malformed=0 \
-                      boot_image_hit=true boot_image=reused boot_miss=none boot_omitted=1 boot_first_omission=missing_vtable boot_publish=unchanged";
+                      boot_image_hit=true boot_image=reused boot_miss=none boot_omitted=1 boot_first_omission=missing_vtable boot_publish=unchanged quotient_hits=11";
         let profile_line = std::format!("run jit      need_rpcs=4 placed=5 found=5 made=2 make_ms=12 verify_ms=3 serve_ms=15 {reused}");
         assert!(profile.lines().any(|line| line == profile_line.as_str()), "{profile}");
         assert!(profile.contains("build phases mode=aot front=10ms walk=50ms (verify=20ms) lto=30ms assemble=5ms link=15ms io=2ms"), "{profile}");
@@ -980,11 +980,13 @@ mod tests {
         tally.opt_rejected_target = 4;
         tally.opt_rejected_dependency = 5;
         tally.opt_malformed = 6;
+        tally.codes.quotient_hits = 0;
+        tally.codes.wave_resumed_jobs = 8;
         assert_eq!(
             std::format!("{}", super::run_cache_stats(tally)),
             "opt_hits=3 opt_promoted=3 opt_preloaded=2 opt_cas_replayed=1 opt_compiled=2 \
              opt_rejected_target=4 opt_rejected_dependency=5 opt_malformed=6 \
-             boot_image_hit=false boot_image=rebuilt boot_miss=missing_manifest boot_omitted=0 boot_first_omission=none boot_publish=published",
+             boot_image_hit=false boot_image=rebuilt boot_miss=missing_manifest boot_omitted=0 boot_first_omission=none boot_publish=published quotient_hits=0 wave_resumed_jobs=8",
         );
     }
 

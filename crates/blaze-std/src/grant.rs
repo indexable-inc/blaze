@@ -442,6 +442,12 @@ impl<'g> Granting<'g> {
         self.given.spec.alloc()
     }
 
+    fn failed(&self, why: &dyn fmt::Display) -> Want {
+        let mut said = String::new_in(self.alloc());
+        blaze_text::PutDisplay::put_display(&mut said, why);
+        Want::Failed(said)
+    }
+
     /// The spec's grant of this parameter's name (of the member's, for a [`Many`]'s member).
     pub fn granted(&self) -> Option<&'g Granted<LaunchAlloc>> {
         self.given.spec.get().grant(self.member.unwrap_or(self.name))
@@ -610,16 +616,11 @@ fn granted_dir(from: &Granting<'_>, wants_write: bool) -> Result<Dir<ReadWrite>,
         return Err(Want::Widens);
     }
     let fs = io.need_fs().map_err(Want::NotOffered)?;
-    let failed = |why: &dyn fmt::Display| {
-        let mut said = String::new_in(from.alloc());
-        blaze_text::PutDisplay::put_display(&mut said, why);
-        Want::Failed(said)
-    };
     if path.as_str() == START_FOLDER {
         return Ok(fs.root());
     }
-    let path = Path::new(path.as_str()).map_err(|why| failed(&why))?;
-    fs.open_dir(from.cx, &path).map_err(|why| failed(&why))
+    let path = Path::new(path.as_str()).map_err(|why| from.failed(&why))?;
+    fs.open_dir(from.cx, &path).map_err(|why| from.failed(&why))
 }
 
 impl Grant for Dir<ReadOnly> {
@@ -646,10 +647,7 @@ impl Grant for crate::net::Net {
         let (scope, io) = from.scope("net")?;
         let Scope::Net { at, listen } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
         let net = io.need_net().map_err(Want::NotOffered)?;
-        let at = match HostPort::parse(at.as_str()) {
-            Ok(at) => Addr::Tcp(at),
-            Err(_) => unreachable!("a spec's endpoint was checked as it was read"),
-        };
+        let at = Addr::Tcp(HostPort::parse(at.as_str()).map_err(|why| from.failed(&why))?);
         Ok(match listen {
             true => net.listen_only(&at),
             false => net.connect_only(&at),
@@ -666,65 +664,198 @@ impl Grant for crate::env::Env {
         let env = io.need_env().map_err(Want::NotOffered)?;
         let mut kept = Vec::with_capacity_in(names.len(), from.alloc());
         for name in names.iter() {
-            match crate::env::VarName::new(name.as_str()) {
-                Ok(name) => kept.push(name),
-                Err(_) => unreachable!("a spec's variable names were checked as it was read"),
-            }
+            kept.push(crate::env::VarName::new(name.as_str()).map_err(|why| from.failed(&why))?);
         }
         Ok(env.only(&kept))
     }
 }
 
-/// The root capabilities a grant hands over whole, each by its name in `Offers::NAMES`.
-macro_rules! whole {
-    ($($ty:path => $name:literal, $need:ident;)*) => {$(
-        impl Grant for $ty {
-            const KIND: Kind = Kind::Whole($name);
-
-            fn grant(from: &Granting<'_>) -> Result<$ty, Want> {
-                // An ordinary start: the person who typed the command runs it with their own
-                // authority, so a whole capability the manifest names is the process's; the
-                // manifest's work there is to drop what `main` did not name (coordinator's
-                // decision 1, 2026-11-16). A spec start gives only what it grants.
-                if from.started() == Started::Ordinary {
-                    return from.process().$need().map_err(Want::NotOffered);
-                }
-                let (scope, io) = from.scope("whole")?;
-                match scope {
-                    Scope::Whole { capability, device: None } if capability.as_str() == $name => io.$need().map_err(Want::NotOffered),
-                    // One device of a capability this type cannot narrow to a device.
-                    Scope::Whole { capability, device: Some(_) } if capability.as_str() == $name => {
-                        Err(Want::WrongKind { given: "device" })
-                    }
-                    _ => Err(Want::WrongKind { given: scope.kind_name() }),
-                }
+impl<'g> Granting<'g> {
+    /// Ordinary starts use process authority. A spec must grant the named capability
+    /// whole, never just one device of it.
+    fn whole(&self, kind: Kind) -> Result<&'g Io, Want> {
+        if self.started() == Started::Ordinary {
+            return Ok(self.process());
+        }
+        let (scope, io) = self.scope("whole")?;
+        if let Scope::Whole { capability, device } = scope {
+            if matches!(kind, Kind::Whole(name) if capability.as_str() == name) {
+                return match device {
+                    None => Ok(io),
+                    Some(_) => Err(Want::WrongKind { given: "device" }),
+                };
             }
         }
-    )*};
+        Err(Want::WrongKind { given: scope.kind_name() })
+    }
 }
 
-whole! {
-    crate::fs::Fs => "fs", need_fs;
-    crate::network::Network => "net", need_network;
-    crate::rng::Rng => "rng", need_rng;
-    crate::host::Host => "host", need_host;
-    crate::streams::Streams => "streams", need_streams;
-    crate::term::Term => "term", need_term;
-    crate::keys::Keys => "keys", need_keys;
-    crate::roots::Roots => "roots", need_roots;
-    crate::locale::Locale => "locale", need_locale;
-    crate::user::User => "user", need_user;
-    crate::code::Code => "code", need_code;
-    crate::window::Window => "windows", need_windows;
-    crate::automation::Automation => "automation", need_automation;
-    crate::opener::Opener => "opener", need_opener;
-    crate::power::Power => "power", need_power;
-    crate::audio::Audio => "audio", need_audio;
-    crate::device::Screen => "screen", need_screen;
-    crate::device::Location => "location", need_location;
-    crate::device::Clipboard => "clipboard", need_clipboard;
-    crate::device::Notify => "notify", need_notify;
-    crate::gpu::Gpu => "gpu", need_gpu;
+impl Grant for crate::fs::Fs {
+    const KIND: Kind = Kind::Whole("fs");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_fs().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::network::Network {
+    const KIND: Kind = Kind::Whole("net");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_network().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::rng::Rng {
+    const KIND: Kind = Kind::Whole("rng");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_rng().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::host::Host {
+    const KIND: Kind = Kind::Whole("host");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_host().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::streams::Streams {
+    const KIND: Kind = Kind::Whole("streams");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_streams().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::term::Term {
+    const KIND: Kind = Kind::Whole("term");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_term().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::keys::Keys {
+    const KIND: Kind = Kind::Whole("keys");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_keys().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::roots::Roots {
+    const KIND: Kind = Kind::Whole("roots");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_roots().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::locale::Locale {
+    const KIND: Kind = Kind::Whole("locale");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_locale().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::user::User {
+    const KIND: Kind = Kind::Whole("user");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_user().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::code::Code {
+    const KIND: Kind = Kind::Whole("code");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_code().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::window::Window {
+    const KIND: Kind = Kind::Whole("windows");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_windows().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::automation::Automation {
+    const KIND: Kind = Kind::Whole("automation");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_automation().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::opener::Opener {
+    const KIND: Kind = Kind::Whole("opener");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_opener().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::power::Power {
+    const KIND: Kind = Kind::Whole("power");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_power().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::audio::Audio {
+    const KIND: Kind = Kind::Whole("audio");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_audio().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::device::Screen {
+    const KIND: Kind = Kind::Whole("screen");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_screen().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::device::Location {
+    const KIND: Kind = Kind::Whole("location");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_location().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::device::Clipboard {
+    const KIND: Kind = Kind::Whole("clipboard");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_clipboard().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::device::Notify {
+    const KIND: Kind = Kind::Whole("notify");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_notify().map_err(Want::NotOffered)
+    }
+}
+
+impl Grant for crate::gpu::Gpu {
+    const KIND: Kind = Kind::Whole("gpu");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_gpu().map_err(Want::NotOffered)
+    }
 }
 
 /// `hermetic: Hermetic` (D177): the one way a program runs another hermetically, a whole
@@ -735,21 +866,7 @@ impl Grant for crate::procs::hermetic::Hermetic {
     const KIND: Kind = Kind::Whole("hermetic");
 
     fn grant(from: &Granting<'_>) -> Result<crate::procs::hermetic::Hermetic, Want> {
-        // As every whole capability (the `whole!` rows): an ordinary start's is the process's;
-        // a spec start's is its grant's provider's, and only when granted whole.
-        let io = match from.started() {
-            Started::Ordinary => from.process(),
-            Started::WithSpec => {
-                let (scope, io) = from.scope("whole")?;
-                match scope {
-                    Scope::Whole { capability, device: None } if capability.as_str() == "hermetic" => io,
-                    Scope::Whole { capability, device: Some(_) } if capability.as_str() == "hermetic" => {
-                        return Err(Want::WrongKind { given: "device" });
-                    }
-                    _ => return Err(Want::WrongKind { given: scope.kind_name() }),
-                }
-            }
-        };
+        let io = from.whole(Self::KIND)?;
         let spawner = io.need_host().and_then(|host| host.spawner()).map_err(Want::NotOffered)?;
         let clock = io.need_clock().map_err(Want::NotOffered)?;
         Ok(crate::procs::hermetic::Hermetic::new(crate::procs::hermetic::HermeticCapOpts { spawner, clock }))
@@ -758,8 +875,12 @@ impl Grant for crate::procs::hermetic::Hermetic {
 
 // Requests, behind bstd's `net` feature.
 #[cfg(feature = "requests")]
-whole! {
-    crate::requests::Http => "http", need_http;
+impl Grant for crate::requests::Http {
+    const KIND: Kind = Kind::Whole("http");
+
+    fn grant(from: &Granting<'_>) -> Result<Self, Want> {
+        from.whole(Self::KIND)?.need_http().map_err(Want::NotOffered)
+    }
 }
 
 /// The launcher's state while it fills `main`'s parameters: the spec, the worlds and the

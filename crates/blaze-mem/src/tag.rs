@@ -30,7 +30,7 @@
 use core::{cell::Cell, fmt};
 // The global allocator's and the daemon's hooks (`heap_committed_by`, `heap_pages_by`,
 // `resident_by`) are set once for the process: blaze-own's spinning once-cell, as `sync::Once`.
-use crate::sync::{Once, once};
+use crate::sync::{Once, once, set_once};
 
 // `core`'s even under `cfg(blaze_check)`: the counters are process-wide statics every test
 // shares, and a model execution restarts a checker atomic from its initial value and writes
@@ -113,7 +113,31 @@ impl Tag {
     ];
 
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Tag::Parse => 0,
+            Tag::Nameres => 1,
+            Tag::Expand => 2,
+            Tag::Infer => 3,
+            Tag::Mir => 4,
+            Tag::Codegen => 5,
+            Tag::Link => 6,
+            Tag::Store => 7,
+            Tag::Vfs => 8,
+            Tag::Usercode => 9,
+            Tag::Diagnostics => 10,
+            Tag::Query => 11,
+            Tag::Plane => 12,
+            Tag::Io => 13,
+            Tag::Intern => 14,
+            Tag::Frames => 15,
+            Tag::Chunks => 16,
+            Tag::Api => 17,
+            Tag::Fuzz => 18,
+            Tag::Profile => 19,
+            Tag::Other => 20,
+            Tag::Solver => 21,
+            Tag::Pool => 22,
+        }
     }
 
     pub const fn name(self) -> &'static str {
@@ -155,9 +179,11 @@ const _: () = assert!(Tag::COUNT <= blaze_meter::TAGS, "raise blaze-meter's TAGS
 
 const _: () = {
     let mut i = 0;
-    while i < Tag::COUNT {
-        assert!(Tag::ALL[i] as usize == i, "Tag::ALL is in discriminant order");
+    let mut tags: &[Tag] = &Tag::ALL;
+    while let [tag, rest @ ..] = tags {
+        assert!(tag.index() == i, "Tag::ALL is in discriminant order");
         i += 1;
+        tags = rest;
     }
 };
 
@@ -337,13 +363,6 @@ pub fn resident_by(read: fn() -> Option<u64>) {
     set_once(&RESIDENT, read);
 }
 
-/// Sets `cell` to `value` unless a first call set it already (the first call wins, as each hook's
-/// doc says). Allocates nothing and takes no lock: a second caller racing the first spins for
-/// the store of one pointer.
-fn set_once<T>(cell: &Once<T>, value: T) {
-    _ = crate::sync::once_value(cell.get_or_try_init(|| Ok::<T, core::convert::Infallible>(value)));
-}
-
 /// The process's footprint now, as the system counts it ([`resident_by`]); `None` where nothing
 /// says how, or the system did not answer. One system call; not for an allocator's path.
 pub fn resident() -> Option<u64> {
@@ -389,11 +408,18 @@ pub fn heap_churned(holder: Option<Tag>, allocated: u64, freed: u64) {
 }
 
 fn line(tag: Tag) -> &'static Line {
-    &LINES[tag.index()]
+    LINES.get(tag.index()).unwrap_or_else(|| crate::sync::abort())
 }
 
-fn as_u64(bytes: usize) -> u64 {
-    bytes as u64
+#[inline]
+pub(crate) const fn as_u64(bytes: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(bytes.to_le_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = bytes.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
 }
 
 /// `tag` holds `bytes` more.
@@ -410,7 +436,7 @@ pub fn add(tag: Tag, bytes: usize) {
 /// what threads have not folded yet (`blocks::Class::fold`), reads 0, never a wrapped count.
 #[inline]
 fn live_of(raw: u64) -> u64 {
-    (raw as i64).max(0) as u64
+    if i64::try_from(raw).is_ok() { raw } else { 0 }
 }
 
 /// `high_water.fetch_max(now)`, with the read-modify-write only when `now` passes what it
@@ -480,8 +506,11 @@ impl Gathered {
     /// `bytes` more handed out to `tag`: what to add to its line now (0 while gathered).
     #[inline]
     pub(crate) fn allocated(&self, tag: Tag, bytes: u64) -> u64 {
-        let gathered = &self.allocated[tag.index()];
-        let sum = gathered.get() + bytes;
+        let gathered = self.allocated.get(tag.index()).unwrap_or_else(|| crate::sync::abort());
+        // Account for an oversized peak directly, leaving prior bytes for the next fold.
+        let Some(sum) = gathered.get().checked_add(bytes) else {
+            return bytes;
+        };
         if sum < FOLD_AT {
             gathered.set(sum);
             return 0;
@@ -493,7 +522,7 @@ impl Gathered {
     /// `bytes` of `tag` freed: what to take off its line now (0 while gathered).
     #[inline]
     pub(crate) fn freed(&self, tag: Tag, bytes: usize) -> usize {
-        let gathered = &self.freed[tag.index()];
+        let gathered = self.freed.get(tag.index()).unwrap_or_else(|| crate::sync::abort());
         let sum = gathered.get() + bytes;
         if sum < FREES_FOLD_AT {
             gathered.set(sum);
@@ -526,7 +555,10 @@ thread_local! {
 /// gathered left: its caller adds straight to the lines.
 #[inline]
 pub(crate) fn gathered<R>(f: impl FnOnce(&Gathered) -> R) -> Option<R> {
-    GATHERED.try_with(f).ok()
+    match GATHERED.try_with(f) {
+        Ok(value) => Some(value),
+        Err(_destroyed) => None,
+    }
 }
 
 /// Adds `bytes` to `tag`'s `allocated` line: what a [`Gathered`] handed back to fold.
@@ -578,10 +610,15 @@ pub fn task_ended(tag: Tag, peak: usize, copied: Copied) {
         let line = line(tag);
         line.grow_copies.fetch_add(copied.copies, Ordering::Relaxed);
         line.grow_copied.fetch_add(copied.bytes, Ordering::Relaxed);
-        _ = COPIED.try_with(|it| {
+        if let Err(_destroyed) = COPIED.try_with(|it| {
             let was = it.get();
-            it.set(Copied { copies: was.copies + copied.copies, bytes: was.bytes + copied.bytes });
-        });
+            it.set(Copied {
+                copies: was.copies.saturating_add(copied.copies),
+                bytes: was.bytes.saturating_add(copied.bytes),
+            });
+        }) {
+            // The tag totals above survive teardown of the thread's counter.
+        }
     }
     // The thread's meter (D169): a task's frame reset, and the most it held, by its tag.
     blaze_meter::frame_reset(tag.index(), as_u64(peak));
@@ -616,14 +653,14 @@ pub(crate) fn decommitted(bytes: usize) {
 /// so [`Snapshot::purged`] excludes them from the resident footprint.
 pub(crate) fn purged_add(bytes: usize) {
     if bytes != 0 {
-        PURGED.now.fetch_add(bytes as i64, Ordering::Relaxed);
+        PURGED.now.fetch_add(i64::from_ne_bytes(as_u64(bytes).to_ne_bytes()), Ordering::Relaxed);
     }
 }
 
 /// Reverses [`purged_add`] when `bytes` of purged memory are reused, decommitted, or released.
 pub(crate) fn purged_sub(bytes: usize) {
     if bytes != 0 {
-        PURGED.now.fetch_sub(bytes as i64, Ordering::Relaxed);
+        PURGED.now.fetch_sub(i64::from_ne_bytes(as_u64(bytes).to_ne_bytes()), Ordering::Relaxed);
     }
 }
 
@@ -760,23 +797,23 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn get(&self, tag: Tag) -> Counters {
-        self.tags[tag.index()]
+        *self.tags.get(tag.index()).unwrap_or_else(|| crate::sync::abort())
     }
 
     /// What every tag holds, summed.
     pub fn live(&self) -> u64 {
-        self.tags.iter().map(|c| c.live).sum()
+        self.tags.iter().map(|c| c.live).fold(0, u64::saturating_add)
     }
 
     /// The live regions of every tag, summed.
     pub fn regions(&self) -> u64 {
-        self.tags.iter().map(|c| c.regions).sum()
+        self.tags.iter().map(|c| c.regions).fold(0, u64::saturating_add)
     }
 
     /// What every tag holds in the global heap, summed; the global heap's total is this and
     /// [`Snapshot::heap_outside`].
     pub fn heap(&self) -> u64 {
-        self.tags.iter().map(|c| c.heap).sum()
+        self.tags.iter().map(|c| c.heap).fold(0, u64::saturating_add)
     }
 
     /// What blaze-mem has committed less what is purged: its part of the process's footprint.
@@ -806,7 +843,7 @@ impl Snapshot {
 /// explicitly tracked purged extents (clamped at 0).
 fn total_purged(chunks_cold: u64, blocks_cold: usize, explicit_purged: i64) -> u64 {
     chunks_cold
-        .saturating_add(blocks_cold as u64)
+        .saturating_add(as_u64(blocks_cold))
         .saturating_add(u64::try_from(explicit_purged).unwrap_or(0))
 }
 
@@ -890,13 +927,13 @@ impl Rate {
             *out = counters.allocated;
         }
         let mut rate = [0; Tag::COUNT];
-        if let Some((then, before)) = self.last
-            && now_ns > then
-        {
-            let elapsed = u128::from(now_ns - then);
-            for ((out, now), before) in rate.iter_mut().zip(allocated).zip(before) {
-                let bytes = u128::from(now.saturating_sub(before));
-                *out = u64::try_from(bytes * 1_000_000_000 / elapsed).unwrap_or(u64::MAX);
+        if let Some((then, before)) = self.last {
+            if now_ns > then {
+                let elapsed = u128::from(now_ns - then);
+                for ((out, now), before) in rate.iter_mut().zip(allocated).zip(before) {
+                    let bytes = u128::from(now.saturating_sub(before));
+                    *out = u64::try_from(bytes * 1_000_000_000 / elapsed).unwrap_or(u64::MAX);
+                }
             }
         }
         self.last = Some((now_ns, allocated));
@@ -951,9 +988,10 @@ mod footprint_tests {
     #[test]
     fn total_purged_sums_chunks_blocks_and_explicit_extents_and_clamps_negative() {
         assert_eq!(total_purged(0, 0, 0), 0);
-        assert_eq!(total_purged(10 * MIB as u64, 4 * MIB, (8 * MIB) as i64), 22 * MIB as u64);
-        assert_eq!(total_purged(10 * MIB as u64, 4 * MIB, -4096), 14 * MIB as u64);
-        assert_eq!(total_purged(u64::MAX, 4 * MIB, (8 * MIB) as i64), u64::MAX);
+        let eight_mib = crate::ok(i64::try_from(8 * MIB));
+        assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, eight_mib), 22 * super::as_u64(MIB));
+        assert_eq!(total_purged(10 * super::as_u64(MIB), 4 * MIB, -4096), 14 * super::as_u64(MIB));
+        assert_eq!(total_purged(u64::MAX, 4 * MIB, eight_mib), u64::MAX);
     }
 
     /// `purged_add` / `purged_sub` and `blocks::cold_bytes` flow into live `Snapshot::purged` and
@@ -968,15 +1006,14 @@ mod footprint_tests {
         purged_sub(0);
 
         purged_add(DELTA);
-        assert!(held(&PURGED.now) >= DELTA as u64);
+        assert!(held(&PURGED.now) >= super::as_u64(DELTA));
 
-        let block = crate::blocks::take(
+        let block = crate::ok(crate::blocks::take(
             crate::blocks::AT_ONCE,
             crate::blocks::MAX_ALIGN,
             crate::blocks::Fill::Any,
             Tag::Other,
-        )
-        .expect("4 MiB block");
+        ));
         let block_len = block.len();
         drop(block);
 
@@ -987,7 +1024,7 @@ mod footprint_tests {
         );
         let snap = live_snapshot();
         assert!(
-            snap.purged >= (DELTA + block_len) as u64,
+            snap.purged >= super::as_u64(DELTA + block_len),
             "Snapshot::purged {} should include explicit {DELTA} + blocks {block_len}",
             snap.purged
         );

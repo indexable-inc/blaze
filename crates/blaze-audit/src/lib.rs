@@ -4,7 +4,7 @@
 //!
 //! - **Is every source pinned by a strong digest?** ([`source`]) A registry package by its
 //!   `Cargo.lock` sha256; a git package by the BLAKE3 of its tree ([`tree`]), recorded in
-//!   `blaze.lock` ([`pins`]), never by its commit alone (SHA-1); a path outside the workspace
+//!   `blaze.lock` ([`pins`]), never by its commit alone (SHA-1 or SHA-256); a path outside the workspace
 //!   only when the workspace names it in `allow-unpinned-paths`. Rule [`WEAK_SOURCE_PIN`],
 //!   deny by default. The build's load calls [`source::require_git`] and its git fetcher
 //!   [`source::verify_git`], so an unpinned or altered git tree is refused before it is built,
@@ -17,13 +17,22 @@
 //! [`audit`] puts them together into one [`report::Report`]: one finding per (package
 //! version, reason), in a fixed order, as text or as JSON under [`report::VERSION`].
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
-
 extern crate alloc;
+
+use blaze_fetch::Digest;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+
+/// Scratch vectors contain ordinary Drop values. Bind teardown to the same allocation
+/// grant used for growth, including when a parser refuses input early.
+fn scratch<'a, T>(alloc: Alloc<'a>) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
+    LinearGuard::new(Vec::new(), move |values: Vec<T>| values.drop_with(alloc))
+}
+
 pub mod advisory;
 pub mod audit;
 pub mod batteries;
@@ -39,6 +48,18 @@ pub mod yanked;
 
 #[cfg(test)]
 mod tests;
+
+/// The algorithm determines the public length. Compare every byte of like digests.
+pub(crate) fn ct_eq_digest(a: &Digest, b: &Digest) -> bool {
+    if a.algo() != b.algo() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&left, &right) in a.bytes().iter().zip(b.bytes()) {
+        diff |= left ^ right;
+    }
+    core::hint::black_box(diff) == 0
+}
 
 pub use crate::audit::{Input, audit};
 pub use crate::batteries::{

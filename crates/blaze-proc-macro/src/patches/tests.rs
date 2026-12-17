@@ -1,3 +1,4 @@
+use crate::TestValue;
 use blaze_expand::{CallPath, Edition, ProcCall, ProcKind, lex};
 use blaze_own::testing::heap;
 use blaze_zir::{Bodies, file_items::OutlineScratch};
@@ -28,7 +29,7 @@ impl MacroCase {
         match (self.kind, unsupported) {
             (ProcKind::Derive, true) => (format!("{} {}", self.exotic, self.item), None),
             (ProcKind::Attr, true) => (self.item.to_owned(), Some(self.exotic)),
-            _ => (self.item.to_owned(), self.args),
+            (ProcKind::Derive | ProcKind::Attr, false) | (ProcKind::FnLike, _) => (self.item.to_owned(), self.args),
         }
     }
 
@@ -117,8 +118,8 @@ fn ecosystem_expansions_route_and_outline() {
     let mut scratch = OutlineScratch::new_in(alloc);
     for case in MACROS {
         let (input, args) = case.input(false);
-        let tokens = lex(&input, Edition::E2021, alloc).expect("item must lex");
-        let args = args.map(|text| lex(text, Edition::E2021, alloc).expect("arguments must lex"));
+        let tokens = lex(&input, Edition::E2021, alloc).required("item must lex");
+        let args = args.map(|text| lex(text, Edition::E2021, alloc).required("arguments must lex"));
         let call = ProcCall {
             kind: case.kind,
             input: &tokens,
@@ -127,7 +128,7 @@ fn ecosystem_expansions_route_and_outline() {
             call_path: CallPath::Written,
         };
         let patched = route(case.krate, case.kind, case.name, &call, Edition::E2021, alloc)
-            .expect("accepted patch must emit and lex");
+            .required("accepted patch must emit and lex");
         let Route::Patch(produced) = patched else {
             panic!("expected expansion for {}::{}", case.krate, case.name);
         };
@@ -152,8 +153,8 @@ fn ecosystem_elision_admits_covered_items_and_declines_exotic_attributes() {
             "{}: {accepted:?}\n{source}", case.krate);
 
         let (input, args) = case.input(true);
-        let tokens = lex(&input, Edition::E2021, alloc).expect("item must lex");
-        let args_tokens = args.map(|text| lex(text, Edition::E2021, alloc).expect("arguments must lex"));
+        let tokens = lex(&input, Edition::E2021, alloc).required("item must lex");
+        let args_tokens = args.map(|text| lex(text, Edition::E2021, alloc).required("arguments must lex"));
         assert_eq!(
             plan_with_attr(case.krate, case.kind, case.name, args_tokens.as_ref(), &tokens).err(),
             Some(Declined::Attribute),
@@ -230,28 +231,45 @@ fn ecosystem_elision_oracle_catches_ignored_unknown_attr() {
 }
 
 #[test]
+fn attribute_wrappers_preserve_source_observing_macros_by_declining() {
+    let alloc = heap().alloc();
+    for (krate, name, input, args) in [
+        ("tokio_macros", "test", "async fn t() { let n = line!(); }", None),
+        ("async_trait", "async_trait", "impl T for U { async fn f() -> u32 { column!() } }", None),
+        ("tracing_attributes", "instrument", "fn f() {}", Some("fields(location = here!())")),
+    ] {
+        let input = lex(input, Edition::E2021, alloc).required("item must lex");
+        let args = args.map(|text| lex(text, Edition::E2021, alloc).required("arguments must lex"));
+        assert_eq!(
+            plan_with_attr(krate, ProcKind::Attr, name, args.as_ref(), &input).err(),
+            Some(Declined::HygieneSensitive),
+        );
+    }
+}
+
+#[test]
 fn malformed_macro_tokens_are_declined() {
     use blaze_expand::{Ctx, Delim, LitKind, TokenStream};
 
     let alloc = heap().alloc();
     let ctx = Ctx::root(Edition::E2021);
     let mut malformed = TokenStream::new_in(alloc);
-    malformed.literal(LitKind::Str, "é", 1, ctx).unwrap();
+    malformed.literal(LitKind::Str, "é", 1, ctx).required("literal token");
     assert_eq!(
         plan_with_attr("paste", ProcKind::FnLike, "paste", None, &malformed).err(),
         Some(Declined::Unparsed),
     );
 
-    let input = lex("async fn entry() {}", Edition::E2021, alloc).unwrap();
+    let input = lex("async fn entry() {}", Edition::E2021, alloc).required("entry must lex");
     let mut args = TokenStream::new_in(alloc);
-    args.open(Delim::Paren, ctx).unwrap();
-    args.close(Delim::Bracket, ctx).unwrap();
+    args.open(Delim::Paren, ctx).required("opening delimiter");
+    args.close(Delim::Bracket, ctx).required("closing delimiter");
     assert_eq!(
         plan_with_attr("tokio_macros", ProcKind::Attr, "main", Some(&args), &input).err(),
         Some(Declined::Attribute),
     );
     for source in ["struct T { #[doc = \"dangling\"] }", "struct T(#[doc = \"dangling\"]);"] {
-        let tokens = lex(source, Edition::E2021, alloc).unwrap();
+        let tokens = lex(source, Edition::E2021, alloc).required("item must lex");
         assert_eq!(
             plan_with_attr("derive_more", ProcKind::Derive, "Constructor", None, &tokens).err(),
             Some(Declined::Unparsed),
@@ -416,7 +434,7 @@ fn build_script_patches_emit_exact_target_and_channel_outputs() {
                     features: case.features,
                     has_custom_env_override: false,
                 };
-                let actual = try_patch_build_script(&input).expect("registry must cover the audited build script");
+                let actual = try_patch_build_script(&input).required("registry must cover the audited build script");
                 let cfgs: Vec<_> = actual.cfgs.iter().map(|(name, value)| (name.as_str(), value.as_deref())).collect();
                 let context = (case.name, case.version, target, is_nightly);
                 assert_eq!(cfgs, expected_cfgs(case.name, target, is_nightly), "{context:?}");
@@ -474,6 +492,12 @@ fn build_script_oracle_catches_emitting_for_unsupported_version() {
 
 #[test]
 fn registry_names_items_and_compatibility_windows() {
+    let names = crate::comptime_patch::SUPPORTED_CRATES;
+    for (at, &name) in names.iter().enumerate() {
+        assert!(!names.iter().take(at).any(|&prior| prior == name), "duplicate catalog name {name}");
+        let entry = registry_entry(PatchKind::ProcMacro, name).required("registered catalog name");
+        assert_eq!(patched_exports(name), patched_exports(entry.crate_name), "{name}");
+    }
     for (name, version) in [
         ("serde_derive", "1.0.229"),
         ("serde_derive", "1.0.219"),
@@ -490,19 +514,19 @@ fn registry_names_items_and_compatibility_windows() {
         ("async_trait", "0.1.92"),
         ("pin_project_internal", "1.1.13"),
     ] {
-        let entry = registry_entry(PatchKind::ProcMacro, name).expect("proc macro must be registered");
+        let entry = registry_entry(PatchKind::ProcMacro, name).required("proc macro must be registered");
         assert!(PATCH_REGISTRY.iter().any(|row| row.kind == entry.kind
             && row.crate_name == entry.crate_name && row.semver.matches(version)), "{name} {version}");
     }
     for case in SCRIPTS {
-        let entry = registry_entry(PatchKind::BuildScript, case.name).expect("build script must be registered");
+        let entry = registry_entry(PatchKind::BuildScript, case.name).required("build script must be registered");
         assert!(PATCH_REGISTRY.iter().any(|row| row.kind == entry.kind
             && row.crate_name == case.name && row.semver.matches(case.version)), "{} {}", case.name, case.version);
     }
     for entry in PATCH_REGISTRY {
         let range = entry.semver;
         assert!(range.min_minor <= range.max_minor, "{}", entry.crate_name);
-        assert!(range.min_minor < range.max_minor || range.max_patch.is_none_or(|max| range.min_patch <= max),
+        assert!(range.min_minor < range.max_minor || range.max_patch.map_or(true, |max| range.min_patch <= max),
             "{}", entry.crate_name);
         let floor = format!("{}.{}.{}", range.major, range.min_minor, range.min_patch);
         assert!(range.matches(&floor), "{} {floor}", entry.crate_name);
@@ -510,8 +534,9 @@ fn registry_names_items_and_compatibility_windows() {
         assert!(!entry.items_or_cfgs.is_empty(), "{}", entry.crate_name);
         assert!(entry.items_or_cfgs.iter().all(|item| !item.is_empty()), "{}", entry.crate_name);
         if entry.kind == PatchKind::ProcMacro {
+            assert!(names.contains(&entry.crate_name), "{}", entry.crate_name);
             let label = format!("{} {floor}", entry.crate_name);
-            let exports = patched_exports(&label).expect("registered release has exports");
+            let exports = patched_exports(&label).required("registered release has exports");
             assert!(exports.iter().map(|export| export.name).eq(entry.items_or_cfgs.iter().copied()), "{label}");
         }
     }
@@ -528,4 +553,103 @@ fn registry_range_orders_minor_and_patch_together() {
     for version in ["1.0.19", "1.2.6", "1.3.0", "2.0.20"] {
         assert!(!range.matches(version), "{version}");
     }
+}
+
+#[test]
+fn multiversion_is_total_and_preserves_input_origins() {
+    use crate::comptime_patch::{patched_module_exports, total_macro_archive};
+    let checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d";
+    assert!(total_macro_archive("multiversion_no_op", "1.0.0", checksum));
+    assert!(!total_macro_archive("multiversion_no_op", "1.0.1", checksum));
+    assert!(!total_macro_archive("multiversion_no_op", "1.0.0", "changed"));
+    let label = "multiversion_no_op 1.0.0";
+    assert!(!super::supports_proc_macro_version("multiversion_no_op", "1.0.0"));
+    let shared = heap().shared();
+    assert!(patched_module_exports("multiversion_no_op", shared).is_none());
+    let exports = patched_module_exports(label, shared).required("synthetic exports");
+    let exports = exports.0.as_slice();
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].name, "multiversion");
+    assert_eq!(exports[0].kind, ProcKind::Attr);
+    assert!(patched_module_exports("multiversion_no_op 1.0.1", shared).is_none());
+    let alloc = heap().alloc();
+    // Consumer spelling cannot prove which package implements the attribute.
+    for source in [
+        "#[multiversion] fn f() {}",
+        "#[multiversion_no_op::multiversion] fn f() {}",
+        "#[crate::multiversion] fn f() {}",
+    ] {
+        assert_eq!(
+            check_sources_elision(label, &[(source, Edition::E2021)], alloc),
+            ElisionVerdict::Required { reason: ElisionDeclined::NotPatchedCrate },
+            "{source}",
+        );
+    }
+    let input = lex("fn example<'a>(x: &'a u8) -> &'a u8 { macro_rules! id { ($e:expr) => { $e } } id!(x) }", Edition::E2021, alloc).required("macro item must lex");
+    let args = lex(r#"targets("x86_64+avx2")"#, Edition::E2021, alloc).required("targets must lex");
+    let call = ProcCall {
+        kind: ProcKind::Attr, input: &input, attr_args: Some(&args),
+        file: Ok("/package/src/mem.rs"), call_path: CallPath::Written,
+    };
+    let Route::Patch(out) = route(label, call.kind, "multiversion", &call, Edition::E2021, alloc).required("identity attribute") else {
+        panic!("identity attribute requested the native module");
+    };
+    assert_eq!(out.tokens, input);
+    assert_eq!(out.origins.len(), input.len());
+    for (at, origin) in out.origins.iter().enumerate() {
+        assert_eq!(*origin, blaze_expand::TokenOrigin::Input(u32::try_from(at).required("input token index")));
+    }
+}
+
+#[test]
+fn ripgrep_recipes_require_complete_archives_and_match_version_boundaries() {
+    use super::build_scripts::{requires_archive, try_patch_digest};
+    for (name, version, hash) in [
+        ("crossbeam-deque", "0.8.8", "c8c35fc536a2e6481549bc13979293cb51244cd9c72d4ed9e35c22a1d70fa9ae"),
+        ("crossbeam-epoch", "0.9.21", "c8c35fc536a2e6481549bc13979293cb51244cd9c72d4ed9e35c22a1d70fa9ae"),
+        ("zmij", "1.0.23", "ad320bc635887879bdbbf1b9322da4a157ec2c5a4243bd7c2cf9b6884a3b2a41"),
+    ] {
+        let mut input = script_input(name, version);
+        let digest = blaze_hex::decode_array::<32>(hash.as_bytes()).required("SHA-256");
+        assert!(requires_archive(name));
+        assert!(try_patch_digest(&input, &digest, |_| None).is_none());
+        let output = try_patch_build_script(&input).required("audited archive");
+        assert_eq!(output.rerun_if_changed, ["build.rs"]);
+        assert!(output.rerun_if_env_changed.is_empty() && output.files.is_empty());
+        assert!(output.cfgs.is_empty());
+        if name == "zmij" {
+            assert_eq!(output.check_cfgs, ["cfg(exhaustive)", r#"cfg(opt_level, values("s"))"#, "cfg(zmij_no_select_unpredictable)"]);
+            input.rustc_minor = 87;
+            assert_eq!(try_patch_build_script(&input).required("audited archive").cfgs[0].0, "zmij_no_select_unpredictable");
+            input.rustc_minor = 88;
+            assert!(try_patch_build_script(&input).required("audited archive").cfgs.is_empty());
+        } else {
+            assert_eq!(output.check_cfgs, ["cfg(crossbeam_sanitize_thread)"]);
+            input.target = "x86_64-unknown-linux-gnutsan";
+            assert!(try_patch_build_script(&input).is_none());
+            input.target = TARGETS[0];
+        }
+        input.has_custom_env_override = true;
+        assert!(try_patch_build_script(&input).is_none());
+    }
+    let mut input = script_input("encoding_rs", "0.8.44");
+    assert!(requires_archive(input.crate_name));
+    for minor in [95, 96, 98, 99, 101] {
+        input.rustc_minor = minor;
+        for nightly in [false, true] {
+            input.is_nightly = nightly;
+            let output = try_patch_build_script(&input).required("audited release");
+            let mut expected = "cargo::rustc-check-cfg=cfg(slow_mm_packus_epi16)\n".to_owned();
+            if (96..99).contains(&minor) {
+                expected.push_str("cargo:rustc-cfg=slow_mm_packus_epi16\n");
+            }
+            assert_eq!(output.to_cargo_instructions(), expected);
+            assert!(output.files.is_empty());
+        }
+    }
+    // Source alone cannot authenticate the rustversion dependency.
+    let hash = b"10340f257415e3adf390f894347b8bf7e0a992098200450b8e3ecd818e6550de";
+    assert!(try_patch_digest(&input, &blaze_hex::decode_array::<32>(hash).required("SHA-256"), |_| None).is_none());
+    input.has_custom_env_override = true;
+    assert!(try_patch_build_script(&input).is_none());
 }

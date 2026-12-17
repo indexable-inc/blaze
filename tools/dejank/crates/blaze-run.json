@@ -1,0 +1,288 @@
+{
+  "crate": "blaze-run",
+  "lane": "H457",
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 5,
+  "last_pr": 4015,
+  "fixed": [
+    {
+      "pr": 3867,
+      "lane": "H11",
+      "severity": "P0",
+      "summary": "Fix OSR queue leak in JIT scheduler",
+      "mechanism": "Released queued OSR entries deterministically across completion and cancellation paths in jit_sched.rs.",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs"
+      ]
+    },
+    {
+      "pr": 3880,
+      "lane": "H15",
+      "severity": "P1",
+      "summary": "Fix OSR leak edge cases and add TierUpStatus::Closing clean shutdown state",
+      "mechanism": "Introduced explicit TierUpStatus::Closing state in jit_sched.rs so scheduler teardown drains/rejects in-flight tier-up work without leaking OSR entries.",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs"
+      ]
+    },
+    {
+      "pr": 3921,
+      "lane": "H62",
+      "severity": "P1",
+      "summary": "Eliminate Plan::done() quadratic cliff (#3891) and superlinear scans, state-machine leaks, and framing/validation bugs across all 50 files",
+      "mechanism": "Made Plan::done() O(1) via outstanding-lookup, running-count, and queue-emptiness tracking plus an active deadline index in plan.rs; indexed waiters, dependencies, retirements, promotions, suite declarations, pending zygote rows, and bounded top-k PGO warmup across parent.rs, first_call.rs, jit_sched.rs, slots.rs, promote.rs, tier.rs, suite.rs, pgo_warmup.rs, and zygote.rs; hardened rollback, exit/deadline/allocation handling, wire length validation, replay board validation, and duplicate ID/overflow checks across parent/declare.rs, serve_loop.rs, wire.rs, child.rs, oscall.rs, viewer.rs, property.rs, and report.rs.",
+      "files": [
+        "crates/blaze-run/src/child.rs",
+        "crates/blaze-run/src/first_call.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/oscall.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/parent/declare.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/property.rs",
+        "crates/blaze-run/src/report.rs",
+        "crates/blaze-run/src/serve_loop.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/suite.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/wire.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
+    },
+    {
+      "pr": 3956,
+      "lane": "H90",
+      "severity": "P1",
+      "summary": "Migrate all 27 BrandedAlloc::new call sites across 8 files to sound generative BrandedAlloc::scope and audit cross-crate runtime seams",
+      "mechanism": "Replaced legacy BrandedAlloc::new + with_brand pairings with generative BrandedAlloc::scope across sim/{declare,heat_tier,parent,promote,registry,slots,toggle}.rs and warm_reuse.rs (preserving distinct generative brands for paired counting allocators), leaving zero BrandedAlloc::new calls across blaze-run, blaze-launch-rt, and blaze-tier; verified wire framing, FirstCall/Promote/Child/Pool/oscall protocol boundaries against blaze-launch-rt.",
+      "files": [
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/registry.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/toggle.rs",
+        "crates/blaze-run/src/warm_reuse.rs"
+      ]
+    },
+    {
+      "lane": "H195",
+      "severity": "P1",
+      "summary": "Prevent a resumed JIT demand from stranding its waiters until timeout.",
+      "mechanism": "After a dependency completes, a re-probe can name the waiting symbol itself without supplying another waiter. The self-dependency branch now transfers the existing waiters to the compile queue when no dependency remains.",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs"
+      ]
+    },
+    {
+      "lane": "H327",
+      "severity": "P1",
+      "summary": "Make JIT timeout and shutdown effects deterministic and check runtime and record access.",
+      "mechanism": "Ordered hash maps keep scheduler effects independent of hash bucket order. Checked ranges, iterators and length conversions protect runtime tables and wire records. Source review covered all 31 production files, including property-sim, and found no dependency signature mismatches. Public signatures are unchanged. No compilation or tests were run.",
+      "files": [
+        "crates/blaze-run/src/child.rs",
+        "crates/blaze-run/src/events.rs",
+        "crates/blaze-run/src/first_call.rs",
+        "crates/blaze-run/src/guarded.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/judge.rs",
+        "crates/blaze-run/src/lib.rs",
+        "crates/blaze-run/src/offer.rs",
+        "crates/blaze-run/src/oscall.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/parent/declare.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/postings.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/property.rs",
+        "crates/blaze-run/src/registry.rs",
+        "crates/blaze-run/src/report.rs",
+        "crates/blaze-run/src/report/steps.rs",
+        "crates/blaze-run/src/result.rs",
+        "crates/blaze-run/src/serve_loop.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/suite.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/warm_reuse.rs",
+        "crates/blaze-run/src/wire.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
+    },
+    {
+      "lane": "H378",
+      "severity": "P1",
+      "summary": "Move runtime containers to allocator capabilities and remove numeric casts.",
+      "mechanism": "Migrated 18 internal fields and locals plus 20 test vectors to capability containers with guarded or owner-managed teardown. Replaced 83 production casts, distinguished allocation overflow from refusal and retained precise wire error offsets.",
+      "files": [
+        "crates/blaze-run/src/events.rs",
+        "crates/blaze-run/src/first_call.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/heat.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/judge.rs",
+        "crates/blaze-run/src/lib.rs",
+        "crates/blaze-run/src/offer.rs",
+        "crates/blaze-run/src/offer_tests.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/parent/declare.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/postings.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/report.rs",
+        "crates/blaze-run/src/result.rs",
+        "crates/blaze-run/src/serve_loop.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs",
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/first_call.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/judge.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/plan.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/registry.rs",
+        "crates/blaze-run/src/sim/report.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/suite.rs",
+        "crates/blaze-run/src/sim/toggle.rs",
+        "crates/blaze-run/src/sim/zygote.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/wire.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
+    },
+    {
+      "lane": "H457",
+      "severity": "P2",
+      "summary": "Make guarded removals fallible and port test storage to capability containers.",
+      "mechanism": "GuardedVec::remove_shift and remove_swap return Option. Removed unused insert_shift, GuardedString's Deref and the release function pointer cast. Replaced standard test vectors, legacy path formatting and Alloc::global() with arrays, guarded capability storage and the test heap.",
+      "files": [
+        "crates/blaze-run/src/guarded.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/offer_tests.rs",
+        "crates/blaze-run/src/oscall.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/result.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs",
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/first_call.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/judge.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/plan.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/property.rs",
+        "crates/blaze-run/src/sim/registry.rs",
+        "crates/blaze-run/src/sim/report.rs",
+        "crates/blaze-run/src/sim/result.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/steps.rs",
+        "crates/blaze-run/src/sim/suite.rs",
+        "crates/blaze-run/src/sim/toggle.rs",
+        "crates/blaze-run/src/sim/zygote.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/warm_reuse.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
+    },
+    {
+      "lane": "H521",
+      "severity": "P1",
+      "summary": "Reduce glob imports from 2 to 0 and panicking extraction calls from 374 to 0 in production and tests.",
+      "mechanism": "Replaced glob imports with explicit names. Removed panicking extraction calls across 23 source files.",
+      "files": [
+        "crates/blaze-run/src/guarded.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/lib.rs",
+        "crates/blaze-run/src/offer_tests.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs",
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/first_call.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/judge.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/plan.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/property.rs",
+        "crates/blaze-run/src/sim/report.rs",
+        "crates/blaze-run/src/sim/result.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/steps.rs",
+        "crates/blaze-run/src/sim/zygote.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/warm_reuse.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "JIT deadline polling scales with outstanding waiters, retirement storage scales with retired bodies x threads, and zygote child lookup scales with pool width",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "GuardedVec still implements Deref and DerefMut at guarded.rs:129,137. The CLI uses slice operations through both traits in crates/blaze-cli/src/code_store.rs:337,341,343,358,362, crates/blaze-cli/src/build/lto.rs:144,176 and crates/blaze-cli/src/not_checked/tasks.rs:46,47.",
+      "files": [
+        "crates/blaze-run/src/guarded.rs"
+      ],
+      "blocked_by": "Port all CLI consumers together. Under crates/blaze-cli/src/ these are not_checked/items.rs:21, not_checked/tasks.rs:13, test_loop.rs:41, test_drive.rs:61, own_process.rs:110,8851,8914, print.rs:9, fix.rs:25, build/walk.rs:27, build/mod.rs:238,1563, build/jit.rs:14,547,551,1654, build/lto.rs:24, pgo_store.rs:37, code_store.rs:40 and tests/test_loop_tests.rs:33."
+    },
+    {
+      "severity": "P2",
+      "summary": "Imported macros remain in production (soa! in parent.rs:299, registry.rs:43, slots.rs:249 and tier.rs:42, record! in events.rs:24) and tests (plants! in jit_sched.rs:2001, pgo_warmup.rs:181, warm_reuse.rs:582 and serve_loop_tests.rs:89). No local macro definitions remain.",
+      "files": [
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/registry.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/events.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/warm_reuse.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs"
+      ],
+      "blocked_by": "Edition migration of generated tables, wire records and simulation fixtures."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "All 50 files audited (#3867, #3880, #3921); sans-IO runtime scheduling, tiering, promotion, wire, and simulation state machines belong together in blaze-run."
+  },
+  "conclusions": [
+    "JIT scheduler OSR queue leak and shutdown teardown (TierUpStatus::Closing) are hardened (#3867, #3880).",
+    "Full 50/50 file audit complete: Plan::done() is O(1) (#3891), quadratic cliffs eliminated, and framing/state-machine invariants enforced across all modules (#3921).",
+    "All 27 BrandedAlloc::new call sites across 8 files migrated to generative BrandedAlloc::scope (0 remaining) and cross-crate wire/protocol/FirstCall/oscall seams with blaze-launch-rt and blaze-tier verified (#3956).",
+    "Miri-grade unsafe audit verified #![forbid(unsafe_code)] across crates/blaze-run/src/**: 0 unsafe blocks/fns/impls (all 3 unsafe keyword matches in jit_sched.rs, pgo_warmup.rs, and zygote.rs are doc comments) (#4015).",
+    "H182 source review covered 31 production files, including property.rs under property-sim. sim and both standalone test modules are cfg(test). The unsafe prohibition and generative allocator scopes remain intact. No production let-chains, precise captures, allow attributes or finite-enum catch-all arms found after edits.",
+    "H182 hardened record sizes, event status decoding and batch offsets, slot words and tables, worker and deadline handling, and frame and ask ranges. No remaining P0/P1 issues identified by manual review. Compilation and tests were excluded.",
+    "H195 source audit traced JIT waiter transfer, publication before wake, epoch retirement, the one-thread fork gate, child setup and reaping. The sans-IO machines delegate ARM64 atomic operations, locks, signal handling and descriptor ownership to the runtime.",
+    "H378 source review found no callers of tapes::encode outside blaze-run in the repository. Its output parameter now takes GuardedVec. No builds or tests ran.",
+    "H457 static audit of #4291 found no definite regression in blaze-run. Production uses no_std and tests use std. No expression casts remain. GuardedVec slice coercions still require a CLI port. No local builds, checks or tests ran.",
+    "H521 production and tests. Glob imports (use ...::*) 2 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 374 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
+  ]
+}

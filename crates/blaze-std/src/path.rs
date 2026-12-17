@@ -7,6 +7,8 @@ use core::fmt;
 
 use blaze_core::FileName;
 
+pub use crate::safety::{RelPath, RelPathError, SafeRelPath, SafeRelPathError};
+
 /// A relative path: `/`-separated parts, each non-empty and none `.` or `..`, with no root, no
 /// `\` and no NUL.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] // clone: a refcount, no allocation
@@ -52,41 +54,116 @@ impl PathWhy {
     }
 }
 
+/// Only the first seven bytes can matter. The caller counts the stem up to the
+/// first dot, omitting spaces immediately before it.
+#[blaze::pure]
+const fn device_stem(part: &[u8], len: usize) -> bool {
+    let [a, b, c, ..] = part else {
+        return false;
+    };
+    let prefix = (a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase());
+    if len == 3 {
+        return matches!(prefix, (b'C', b'O', b'N') | (b'P', b'R', b'N') | (b'A', b'U', b'X') | (b'N', b'U', b'L'));
+    }
+    if matches!(prefix, (b'C', b'O', b'N')) {
+        return matches!(
+            (len, part),
+            (6, [_, _, _, b'I' | b'i', b'N' | b'n', b'$', ..])
+            | (7, [_, _, _, b'O' | b'o', b'U' | b'u', b'T' | b't', b'$', ..])
+        );
+    }
+    // Windows also recognizes the superscript digits ¹, ² and ³.
+    matches!(prefix, (b'C', b'O', b'M') | (b'L', b'P', b'T'))
+        && ((len == 4 && matches!(part, [_, _, _, b'1'..=b'9', ..]))
+            || (len == 5 && matches!(part, [_, _, _, 0xc2, 0xb9 | 0xb2 | 0xb3, ..])))
+}
+
+/// Shared lexical scan for native paths and portable extraction names.
+#[blaze::pure]
+pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -> Result<(), RelPathError> {
+    let mut rest = raw.as_bytes();
+    if rest.is_empty() {
+        return Err(RelPathError::Empty);
+    }
+    if matches!(rest, [b'/', ..]) || (!cfg!(windows) && !portable && matches!(rest, [_, b':', ..])) {
+        return Err(RelPathError::Rooted);
+    }
+    let mut result = Ok(());
+    loop {
+        let part = rest;
+        let mut last = 0;
+        let mut stem = 0;
+        let mut extension = false;
+        while let Some((&byte, tail)) = rest.split_first() {
+            if byte == b'/' {
+                break;
+            }
+            if byte == 0 {
+                return Err(RelPathError::Nul);
+            }
+            if byte == b'\\' {
+                return Err(RelPathError::Backslash);
+            }
+            #[cfg(windows)]
+            if !portable && byte == b':' {
+                return Err(RelPathError::Colon);
+            }
+            rest = tail;
+            if portable {
+                // C1 controls U+0080..=U+009F have a two-byte UTF-8 encoding.
+                if byte < 0x20 || byte == 0x7f || (byte == 0xc2 && matches!(tail, [0x80..=0x9f, ..])) {
+                    return Err(RelPathError::Control);
+                }
+                if byte == b':' {
+                    return Err(RelPathError::Colon);
+                }
+                if byte == b'.' {
+                    extension = true;
+                } else if !extension && byte != b' ' {
+                    stem = part.len() - rest.len();
+                }
+                last = byte;
+            }
+        }
+        // Path reports a forbidden byte anywhere before a malformed part.
+        // Retain the first part error while scanning the remaining bytes.
+        if result.is_ok() {
+            let len = part.len() - rest.len();
+            if len == 0 {
+                result = Err(RelPathError::EmptySegment);
+            } else if len == 1 && matches!(part, [b'.', ..]) {
+                result = Err(RelPathError::CurrentDir);
+            } else if len == 2 && matches!(part, [b'.', b'.', ..]) && !parent {
+                result = Err(RelPathError::ParentDir);
+            } else if portable && (last == b'.' || last == b' ') {
+                return Err(RelPathError::TrailingDotOrSpace);
+            } else if portable && device_stem(part, stem) {
+                return Err(RelPathError::Device);
+            }
+        }
+        if portable && result.is_err() {
+            return result;
+        }
+        match rest.split_first() {
+            Some((_, tail)) => rest = tail,
+            None => return result,
+        }
+    }
+}
+
 /// Why `raw` is no path, if it is not. `parent` lets `..` through, for the test that plants it.
 /// A `const fn`, so [`crate::path!`] checks a literal as the crate compiles by the same rule
 /// [`Path::new`] checks at run time.
 const fn refused(raw: &str, parent: bool) -> Option<PathWhy> {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() {
-        return Some(PathWhy::Empty);
+    match validate_relative(raw, false, parent) {
+        Ok(()) => None,
+        Err(RelPathError::Empty) => Some(PathWhy::Empty),
+        Err(RelPathError::Rooted | RelPathError::Colon) => Some(PathWhy::Rooted),
+        Err(RelPathError::ParentDir) => Some(PathWhy::Parent),
+        Err(RelPathError::EmptySegment | RelPathError::CurrentDir) => Some(PathWhy::NotCanonical),
+        Err(RelPathError::Backslash | RelPathError::Nul | RelPathError::Control
+            | RelPathError::Device | RelPathError::TrailingDotOrSpace) => Some(PathWhy::Forbidden),
     }
-    if bytes[0] == b'/' || (bytes.len() > 1 && bytes[1] == b':') {
-        return Some(PathWhy::Rooted);
-    }
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'\\' || bytes[at] == 0 {
-            return Some(PathWhy::Forbidden);
-        }
-        at += 1;
-    }
-    // Each `/`-separated part, from `start` to the separator (or the end) at `at`.
-    let (mut start, mut at) = (0, 0);
-    while at <= bytes.len() {
-        if at == bytes.len() || bytes[at] == b'/' {
-            let len = at - start;
-            if len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.' {
-                if !parent {
-                    return Some(PathWhy::Parent);
-                }
-            } else if len == 0 || (len == 1 && bytes[start] == b'.') {
-                return Some(PathWhy::NotCanonical);
-            }
-            start = at + 1;
-        }
-        at += 1;
-    }
-    None
 }
 
 /// [`Path::new`]'s check, as a compile-time panic: what [`crate::path!`] evaluates in a
@@ -100,17 +177,69 @@ pub const fn check_literal(raw: &str) {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct CheckedLiteral<'a>(&'a str);
+
+impl<'a> CheckedLiteral<'a> {
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn new(raw: &'a str) -> Self {
+        check_literal(raw);
+        Self(raw)
+    }
+}
+
 /// A [`Path`] from a string literal, checked as the crate compiles: `path!("data/log")`. A bad
 /// literal (`path!("../x")`) is a compile error saying why.
+///
+/// Legacy transition. Use [`RelPath::new`] with [`Path::from_rel`] for portable paths.
+/// Retained temporarily for external callers in `blaze-proc-macro`, `blaze-ctx`, `blaze-cli`,
+/// and `blaze-consteval` until migrated in the cross-crate cleanup pass.
 #[macro_export]
 macro_rules! path {
     ($raw:literal) => {{
-        const _: () = $crate::path::check_literal($raw);
-        $crate::path::Path::new($raw).expect("a path! literal was checked as the crate compiled")
+        const CHECKED: $crate::path::CheckedLiteral<'static> =
+            $crate::path::CheckedLiteral::new($raw);
+        $crate::path::Path::from_checked_literal(CHECKED)
     }};
 }
 
+impl RelPath<'_> {
+    /// Appends this name beneath a trusted relative root. Containment is lexical.
+    /// Extraction must also prevent symlinks in the destination from redirecting opens.
+    pub fn join_under(&self, root: &Path) -> Path {
+        root.joined(self.as_str())
+    }
+}
+
 impl Path {
+    /// Converts a compile-time- or runtime-validated [`RelPath`] into an owned [`Path`]
+    /// without re-running lexical validation.
+    #[blaze::pure(trusted = "blaze_core::FileName::new only allocates an immutable name for a pre-validated relative path")]
+    #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
+    pub fn from_rel(path: RelPath<'_>) -> Path {
+        Self::validated(path.as_str())
+    }
+
+    #[doc(hidden)]
+    #[blaze::pure(trusted = "FileName::new only allocates the validated name")]
+    #[blaze::nonblocking(trusted = "FileName::new never blocks")]
+    pub fn from_checked_literal(raw: CheckedLiteral<'_>) -> Path {
+        Self::validated(raw.0)
+    }
+
+    /// Portable paths and joins of validated components satisfy the driver's lexical rules.
+    #[blaze::pure(trusted = "FileName::new only allocates the validated name")]
+    #[blaze::nonblocking(trusted = "FileName::new never blocks")]
+    fn validated(raw: &str) -> Path {
+        match FileName::new(raw) {
+            Some(name) => Path(name),
+            None => panic!("blaze-core rejected a validated relative path"),
+        }
+    }
+
     #[blaze::pure(trusted = "blaze_core::FileName::new only validates UTF-8 bytes and allocates; never blocks, suspends, or mutates ambient state")]
     #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
     pub fn new(raw: &str) -> Result<Path, PathError> {
@@ -118,8 +247,7 @@ impl Path {
             // alloc: an error's message.
             return Err(PathError { path: raw.to_owned(), why });
         }
-        let name = FileName::new(raw).expect("a path is a name of blaze-core's");
-        Ok(Path(name))
+        Ok(Self::validated(raw))
     }
 
     /// `raw` with `..` let through, for the test that plants [`crate::Plant::LexicalParent`]:
@@ -142,11 +270,17 @@ impl Path {
     }
 
     /// `self` then `more`: two paths beneath a directory make one beneath it.
-    #[blaze::nonblocking(trusted = "formatting into a String and blaze_core::FileName::new never block")]
+    #[blaze::nonblocking]
     pub fn join(&self, more: &Path) -> Path {
+        self.joined(more.as_str())
+    }
+
+    /// Both callers supply a validated, nonempty relative suffix.
+    #[blaze::nonblocking(trusted = "formatting into a String and blaze_core::FileName::new never block")]
+    fn joined(&self, more: &str) -> Path {
         // alloc: once per path joined.
-        let joined = format!("{}/{}", self.as_str(), more.as_str());
-        Path(FileName::new(&joined).expect("two paths joined are a path"))
+        let joined = format!("{}/{more}", self.as_str());
+        Self::validated(&joined)
     }
 
     /// Its `/`-separated parts, in order: each non-empty and none `.` or `..` (what
@@ -216,7 +350,10 @@ impl Path {
     pub fn strip_prefix(&self, base: &Path) -> Option<&str> {
         let text = self.as_str();
         let base_bytes = base.as_str().as_bytes();
-        let (head, tail) = text.as_bytes().split_at_checked(base_bytes.len())?;
+        if base_bytes.len() > text.len() {
+            return None;
+        }
+        let (head, tail) = text.as_bytes().split_at(base_bytes.len());
         if head != base_bytes || tail.first() != Some(&b'/') {
             return None;
         }
@@ -275,6 +412,24 @@ impl fmt::Debug for Path {
     }
 }
 
+impl From<RelPath<'_>> for Path {
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn from(path: RelPath<'_>) -> Self {
+        Self::from_rel(path)
+    }
+}
+
+impl core::str::FromStr for Path {
+    type Err = PathError;
+
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::new(raw)
+    }
+}
+
 impl TryFrom<&str> for Path {
     type Error = PathError;
 
@@ -290,7 +445,7 @@ mod tests {
     use super::Path;
 
     fn path(raw: &str) -> Path {
-        Path::new(raw).expect("a path")
+        crate::test::expect_ok(Path::new(raw))
     }
 
     /// The accessors std's `Path` callers move onto. The law: a path is its parent, a `/`, and

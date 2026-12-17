@@ -51,6 +51,16 @@ const fn routine_index(r: SoftFloat) -> usize {
     }
 }
 
+// Verify both the order and bounds of the indices used by bind and place at compile time.
+const _: () = {
+    assert!(COUNT == 25);
+    let mut remaining: &[SoftFloat] = &SoftFloat::ALL;
+    while let [routine, tail @ ..] = remaining {
+        assert!(routine_index(*routine) == COUNT - remaining.len());
+        remaining = tail;
+    }
+};
+
 /// Where each [`SoftFloat`] routine is among the caller's function references (the place an
 /// `Outside::Func(place)` names through the caller's [`crate::Names`]); an unbound routine has
 /// none. Indexed in the order of [`SoftFloat::ALL`].

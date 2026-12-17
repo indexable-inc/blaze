@@ -2,14 +2,8 @@
 //! trait (core/src/clone.rs, core/src/io/size_hint.rs), a const closure in statement position
 //! (core/src/iter/traits/iterator.rs), and `const impl` / `impl const` headers.
 
-use super::{has_run, parse_lines};
+use super::{clean, has_run, parse_lines};
 use crate::Edition;
-
-fn clean(text: &str) -> Vec<String> {
-    let (tree, errors) = parse_lines(text, Edition::CURRENT);
-    assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
-    tree
-}
 
 #[test]
 fn a_final_method_is_a_fn() {
@@ -57,5 +51,35 @@ fn const_trait_impl_headers_parse() {
     ] {
         let tree = clean(text);
         assert!(tree.iter().any(|it| it == "IMPL"), "{text}: {tree:#?}");
+    }
+}
+
+#[test]
+fn nested_machines_recover_at_the_body_and_resume_parsing() {
+    let text = format!("{}{}fn after() {{}}", "machine M {".repeat(512), "}".repeat(512));
+    let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("recursion limit exceeded"));
+    assert!(tree.iter().any(|node| node == "FN"));
+}
+
+#[test]
+fn unclosed_delimiter_stacks_report_the_innermost_missing_closer_once() {
+    // parse_errors_only also checks that every marker closes and every byte is consumed.
+    for (prefix, opener, leaf) in [
+        ("m!", "(", ""),
+        ("#![cfg(", "all(", "flag"),
+        ("#![", "unsafe(", "foo"),
+        ("#![", "cfg_attr(flag,", "foo"),
+        ("m!", "(", "}"),
+        ("#![cfg(", "all(", "flag]"),
+        ("#![", "unsafe(", "foo]"),
+        ("#![", "cfg_attr(flag,", "foo]"),
+    ] {
+        let text = format!("{prefix}{}{leaf}", opener.repeat(150_001));
+        let errors = super::parse_errors_only(crate::TopEntryPoint::SourceFile, &text);
+        let closers: Vec<_> = errors.iter().map(String::as_str)
+            .filter(|e| e.starts_with("expected R_")).collect();
+        assert_eq!(closers, ["expected R_PAREN"], "{prefix}");
     }
 }

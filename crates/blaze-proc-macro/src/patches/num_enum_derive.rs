@@ -9,16 +9,16 @@ use crate::comptime_patch::{AdtKind, Declined, FieldsShape, ParsedAdt, bytemuck_
 enum Derive {
     Into,
     TryFrom,
-    From { default: Option<usize> },
+    From { default: Option<String> },
 }
 
-pub(crate) struct NumEnumPlan {
-    adt: ParsedAdt,
+pub(crate) struct NumEnumPlan<'a> {
+    adt: ParsedAdt<'a>,
     repr: &'static str,
     derive: Derive,
 }
 
-pub(crate) fn plan_num_enum(stream: &TokenStream<'_>, macro_name: &str) -> Result<NumEnumPlan, Declined> {
+pub(crate) fn plan_num_enum<'a>(stream: &TokenStream<'a>, macro_name: &str) -> Result<NumEnumPlan<'a>, Declined> {
     let adt = parse_adt(stream).ok_or(Declined::Unparsed)?;
     adt.check_attributes()?;
     if adt.kind != AdtKind::Enum || adt.variants.is_empty() {
@@ -33,26 +33,26 @@ pub(crate) fn plan_num_enum(stream: &TokenStream<'_>, macro_name: &str) -> Resul
 
     let repr = bytemuck_repr(&adt.attrs).and_then(|repr| repr.integer).ok_or(Declined::Attribute)?;
     let mut repr_attrs = adt.attrs.iter().filter(|attr| attr.path == "repr");
-    if !repr_attrs.next().is_some_and(|attr| attr.meta_items().is_some_and(|items| items == [repr]))
+    if !repr_attrs.next().map_or(false, |attr| attr.meta_items().map_or(false, |items| items.eq([repr])))
         || repr_attrs.next().is_some()
     {
         return Err(Declined::Attribute);
     }
 
     let mut default = None;
-    for (index, variant) in adt.variants.iter().enumerate() {
-        for attr in &variant.attrs {
+    for variant in adt.variants.iter() {
+        for attr in variant.attrs.iter() {
             let is_default = match attr.path.as_str() {
-                "num_enum" if attr.meta_items().is_some_and(|items| items == ["default"]) => true,
+                "num_enum" if attr.meta_items().map_or(false, |items| items.eq(["default"])) => true,
                 "default" if attr.args.is_none() => true,
                 "num_enum" | "catch_all" | "default" => return Err(Declined::Attribute),
                 _ => false,
             };
-            if is_default && default.replace(index).is_some() {
+            if is_default && default.replace(variant.name.clone()).is_some() {
                 return Err(Declined::Attribute);
             }
         }
-        if variant.fields.iter().flat_map(|field| &field.attrs)
+        if variant.fields.iter().flat_map(|field| field.attrs.iter())
             .any(|attr| matches!(attr.path.as_str(), "num_enum" | "catch_all" | "default"))
         {
             return Err(Declined::Attribute);
@@ -81,7 +81,7 @@ fn exhaustive(repr: &str, variants: usize) -> bool {
     }
 }
 
-pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
+pub(crate) fn emit_num_enum(plan: &NumEnumPlan<'_>) -> String {
     let NumEnumPlan { adt, repr, derive } = plan;
     let name = &adt.name;
     let primitive = format!("::core::primitive::{repr}");
@@ -106,7 +106,7 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
             Derive::TryFrom => {
                 let _ = writeln!(body, "__V{index} => ::core::result::Result::Ok(Self::{variant}),");
             }
-            _ => {
+            Derive::From { .. } | Derive::Into => {
                 let _ = writeln!(body, "__V{index} => Self::{variant},");
             }
         }
@@ -118,9 +118,9 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
                 "_ => ::core::result::Result::Err(::num_enum::TryFromPrimitiveError::<Self>::new(number)),",
             ),
             Derive::From { default: Some(default) } => {
-                let _ = writeln!(body, "_ => Self::{},", adt.variants[*default].name);
+                let _ = writeln!(body, "_ => Self::{default},");
             }
-            _ => {}
+            Derive::From { default: None } | Derive::Into => {}
         }
     }
     body.push('}');
@@ -142,7 +142,7 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
                  }}
              }}"
         ),
-        _ => format!(
+        Derive::From { .. } | Derive::Into => format!(
             "#[automatically_derived] impl ::num_enum::FromPrimitive for {name} {{
                  type Primitive = {primitive};
                  fn from_primitive(number: {primitive}) -> Self {{ {body} }}

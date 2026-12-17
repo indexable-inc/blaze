@@ -1,0 +1,100 @@
+{
+  "crate": "blaze-sha256",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 3936,
+  "fixed": [
+    {
+      "pr": 3912,
+      "lane": "H46",
+      "severity": "P0",
+      "summary": "Enforce pre-mutation SHA-256 bit-length overflow guards and HMAC chaining/buffer/key zeroization",
+      "mechanism": "Added pre-mutation representable message-length guards in streaming SHA-256, cleared HMAC chaining state, buffered bytes, and temporary key material, and added regression tests.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Switch SHA-256 compression backends to typed 64-byte blocks and replace bare #[allow(unsafe_code)] with cfg-matched #[expect(unsafe_code)]",
+      "mechanism": "Typed portable/NEON/SHA-NI compress functions over &[[u8; 64]] using as_chunks/as_chunks_mut to eliminate fallible slice conversions and manual lane/state slicing; replaced all #[allow(unsafe_code)] attributes in lib.rs and tests.rs with justified cfg-matched #[expect(unsafe_code, reason = ...)]; preserved #3912 pre-mutation u64::MAX / 8 overflow guard, HMAC zeroization, and #4020 conditional #![forbid(unsafe_code)]; verified both files clean of Stage-0 traps and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P1",
+      "summary": "Add safe compression-buffer and HMAC state scrubbing while preserving conditional #![forbid(unsafe_code)]",
+      "mechanism": "Scrubbed portable and SHA-NI compression schedule arrays and HMAC buffers via safe fill/reset + black_box + compiler_fence helpers with zero new unsafe blocks and #4020 conditional #![forbid(unsafe_code)] intact; verified pre-mutation 64-bit length overflow guard and zero Stage-0 traps.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Align Stage-0 slice and test code with the H234 compatibility sweep",
+      "mechanism": "Split off the full SHA-256 block prefix and iterate exact blocks and words in portable, NEON, SHA-NI and in-source reference paths. Keep each SIMD access within its 16-byte lane.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Remove unchecked SHA-256 and HMAC accesses and the length assertion",
+      "mechanism": "Use bounded iteration for input, padding, keys and schedule words. Pass exact-width arrays to the NEON and SHA-NI load and store helpers.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove the length cast, std imports and runtime CPU detection",
+      "mechanism": "Use alloc and core in tests and match hardware modules, unsafe lint scopes and test paths to compile-time SHA features. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Exercise HMAC-SHA-256 key normalization at the block boundary",
+      "mechanism": "No integration tests directory. Replaced the reference block conversion unwrap with a contextual expect. Added 63/64/65-byte key checks using the independent digest reference and a 56-byte message. Horde static mode. No local build or tests ran.",
+      "files": [
+        "crates/blaze-sha256/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Dependency-free #![no_std] #![deny(unsafe_code)] (with conditional #![forbid(unsafe_code)]) SHA-256/HMAC-SHA256 primitive (scoped unsafe only for hardware SIMD acceleration); clean after H46 (#3912), H78 (#3936), H143 (#4020), and H187."
+  },
+  "conclusions": [
+    "Pre-mutation bit-length overflow guards and HMAC chaining/buffer/key zeroization are enforced with regression tests (#3912).",
+    "Cross-crate crypto seam verified (#3936): exposes canonical [u8; 32] digests and streaming Sha256 consumed consistently by blaze-tls (key schedule/handshake) and blaze-pqc (HMAC/RSA/multipart hashing).",
+    "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, typed 64-byte compression blocks, cfg-matched #[expect(unsafe_code)], and intact #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
+    "H223 static audit verified pre-mutation length overflow guard, HMAC buffer and portable and SHA-NI schedule array clearing, conditional #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count, blaze-ids, blaze-sim and blaze-hex). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. deny(unsafe_code), conditional forbid(unsafe_code), portable and SHA-NI schedule array clearing and HmacSha256 cleanup are unchanged. The NEON path does not explicitly clear w0 through w3.",
+    "H304 static review of all six production safety rules found no remaining violations. Out-of-domain bit lengths are encoded modulo 2^64. The boundary regression checks that crossing into 2^64 bits consumes the full block and encodes a zero bit count. No compilation or tests run.",
+    "H350 static review found no production as casts. No stored-allocator vectors. Sha256::update converts slice lengths with core TryFrom and retains wrapping length accumulation. All supported pointer widths fit u64. Hardware backend and Miri safety gates are unchanged. No compilation or tests ran.",
+    "H357 static review of 2 source files found no allow attributes, ignored results, production as casts or legacy containers. Replaced 2 AArch64 macros with inline SHA-2 functions. The HMAC test now checks the partial tag before continuing. No compilation or tests ran.",
+    "H384 static review found no map_err calls or macro definitions. No blaze-std dependency for Secret<N>. No builds or tests ran.",
+    "H430 static review: Remove the length cast, std imports and runtime CPU detection. No local compilation or tests ran in Horde mode.",
+    "H470 static review found no production digest or tag comparisons. Callers verify the returned arrays. HMAC state has no Debug or Display and retains black_box and compiler_fence wipes on drop. Added key boundary coverage. No local build or tests ran."
+  ]
+}

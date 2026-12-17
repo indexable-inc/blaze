@@ -63,9 +63,7 @@ use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
-const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
-    Ok(())
-}
+const MAIN: &str = "fn main() {}
 fn local_fn() -> u8 { fn inner() -> u8 { 1 } inner() }
 fn local_fn_before() -> u8 { let x = inner(); fn inner() -> u8 { 1 } x }
 fn local_const() -> u8 { const K: u8 = 2; K }
@@ -208,17 +206,17 @@ const LIBRARY: &[(&str, &[&str])] = &[("core", &["ptr", "read"]), ("core", &["pt
 
 #[test]
 fn items_inside_bodies_through_front2() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
     let user = UserCrate { name: "locs", dir: "/locs/", root: "/locs/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let find = |krate: usize, segments: &[&str]| {
@@ -264,7 +262,7 @@ fn items_inside_bodies_through_front2() {
             }
         };
         let view = body.lowered.view();
-        let spell = Spelling::of(&view).expect("spelling");
+        let spell = crate::must_ok(Spelling::of(&view), "spelling");
         let scope = body.scope(&spell);
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         match (check_body(&mut records, &body, &scope), want) {
@@ -316,17 +314,17 @@ pub fn does_not_leak_later_prelude(x: u32) -> Result<u16, core::num::TryFromIntE
     x.try_into()
 }
 "#;
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs2018/src/lib.rs".to_string(), SRC_2018.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2018").expect("2018 edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2018"), "2018 edition");
     let user = UserCrate { name: "locs2018", dir: "/locs2018/", root: "/locs2018/src/lib.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/lib.rs", text: SRC_2018 }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let prepared = Prepares::new_in(blaze_own::testing::bump());
@@ -341,20 +339,20 @@ pub fn does_not_leak_later_prelude(x: u32) -> Result<u16, core::num::TryFromIntE
 
     // 1. Exported trait (`core::ops::Not`) resolves cleanly across edition boundary.
     let ok_key = find("uses_exported_trait");
-    store.ensure(&names, &mut front.keys, Want::Fn(ok_key)).expect("head");
-    let ok_body = lower_fn(&names, prepared, &mut front.keys, &mut store, ok_key).expect("lower");
+    crate::must_ok(store.ensure(&names, &mut front.keys, Want::Fn(ok_key)), "head");
+    let ok_body = crate::must_ok(lower_fn(&names, prepared, &mut front.keys, &mut store, ok_key), "lower");
     let ok_view = ok_body.lowered.view();
-    let ok_spell = Spelling::of(&ok_view).expect("spelling");
+    let ok_spell = crate::must_ok(Spelling::of(&ok_view), "spelling");
     let ok_scope = ok_body.scope(&ok_spell);
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    check_body(&mut records, &ok_body, &ok_scope).expect("block glob from later edition must check clean");
+    crate::must_ok(check_body(&mut records, &ok_body, &ok_scope), "block glob from later edition must check clean");
 
     // 2. Later-edition prelude trait (`TryInto`) must NOT be leaked by `use core::ops::*;`.
     let no_leak_key = find("does_not_leak_later_prelude");
-    store.ensure(&names, &mut front.keys, Want::Fn(no_leak_key)).expect("head");
-    let no_leak_body = lower_fn(&names, prepared, &mut front.keys, &mut store, no_leak_key).expect("lower");
+    crate::must_ok(store.ensure(&names, &mut front.keys, Want::Fn(no_leak_key)), "head");
+    let no_leak_body = crate::must_ok(lower_fn(&names, prepared, &mut front.keys, &mut store, no_leak_key), "lower");
     let no_leak_view = no_leak_body.lowered.view();
-    let no_leak_spell = Spelling::of(&no_leak_view).expect("spelling");
+    let no_leak_spell = crate::must_ok(Spelling::of(&no_leak_view), "spelling");
     let no_leak_scope = no_leak_body.scope(&no_leak_spell);
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
     match check_body(&mut records, &no_leak_body, &no_leak_scope) {

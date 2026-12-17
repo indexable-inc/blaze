@@ -78,7 +78,7 @@ impl<'r> Steps<'r> {
     pub const fn new(entered: &'r [&'r str], inside: Option<usize>) -> Result<Steps<'r>, StepsError> {
         match inside {
             Some(at) if at >= entered.len() => Err(StepsError::Inside { inside: at, entered: entered.len() }),
-            _ => Ok(Steps { entered, inside }),
+            Some(_) | None => Ok(Steps { entered, inside }),
         }
     }
 
@@ -233,7 +233,8 @@ fn thread_label(out: &mut dyn Write, process: &Process<'_>, own: bool, thread: &
         Ok(thread.name.chars().count() + 2)
     } else {
         write!(out, "{} {}: ", process.name, thread.name)?;
-        Ok(process.name.chars().count() + thread.name.chars().count() + 3)
+        process.name.chars().count().checked_add(thread.name.chars().count())
+            .and_then(|width| width.checked_add(3)).ok_or(fmt::Error)
     }
 }
 
@@ -389,11 +390,9 @@ impl<'o> Iterator for Lines<'o> {
             return None;
         }
         self.count -= 1;
-        let (line, rest) = match self.rest.iter().position(|byte| *byte == b'\n') {
-            Some(at) => (&self.rest[..at], &self.rest[at + 1..]),
-            None => (self.rest, &self.rest[self.rest.len()..]),
-        };
-        self.rest = rest;
+        let mut parts = self.rest.splitn(2, |byte| *byte == b'\n');
+        let line = parts.next()?;
+        self.rest = parts.next().unwrap_or_default();
         Some(line.strip_suffix(b"\r").unwrap_or(line))
     }
 }

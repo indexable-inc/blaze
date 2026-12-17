@@ -55,7 +55,7 @@ use std::{
     io,
     mem::ManuallyDrop,
     os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
         unix::ffi::OsStrExt as _,
     },
     path::{Path, PathBuf},
@@ -70,7 +70,7 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{Handle, Slab, Tag as MemTag, scratch};
-use blaze_radix as radix;
+use blaze_own::LenIdx as _;
 use blaze_sys::{Errno, Fd, linux, posix::types::off_t};
 use std::alloc::Global;
 
@@ -79,8 +79,7 @@ use self::ops::{Cold, Hot, Id, Kind};
 /// (`crate::fanotify`'s floor), readable from a running daemon.
 pub use crate::fanotify::{WatchCounts, watch_counts};
 use crate::{
-    Command, Completion, Confine, Conn, Done, Driver, Effect, FileName, IoError, Names,
-    PSI_TRIGGER, RECV_MOST, Stamp, Tag,
+    Completion, Confine, Conn, Done, Driver, Effect, FileName, IoError, Names, Stamp, Tag,
     handoff::Claims,
     wait::{self, Clock, Deadline, Monotonic},
     wheel::{self, Wheel},
@@ -169,7 +168,8 @@ const ASYNC_CANCEL_ANY: u32 = 1 << 2;
 const TABLE: u32 = 1 << 16;
 /// The provided buffers a connection's receives take from, and the size of each.
 const RECV_BUFFERS: u16 = 64;
-const RECV_BUFFER: usize = 16 << 10;
+const RECV_BUFFER_SHIFT: u32 = 14;
+const RECV_BUFFER: usize = 1 << RECV_BUFFER_SHIFT;
 const RECV_GROUP: u16 = 0;
 /// Bytes received and not yet asked for, past which a connection stops receiving until they
 /// are taken.
@@ -282,7 +282,7 @@ pub(crate) fn apply_planned_sqe(plan: &crate::request::PlannedSqe, sqe: &mut Sqe
     sqe.flags = flags;
 
     if let Some(slot) = plan.fd_slot {
-        sqe.fd = slot.0.cast_signed();
+        sqe.fd = i32::try_from(slot.0).unwrap_or(-1);
     }
     if let Some(idx) = plan.buf_index {
         sqe.buf_index = idx.0;
@@ -328,10 +328,20 @@ const _: () = assert!(size_of::<linux::FileIndexRange>() == 16);
 const _: () = assert!(size_of::<ProvidedBuf>() == 16);
 
 const _: () = assert!(size_of::<linux::Statx>() == 256);
-const _: () = assert!(core::mem::offset_of!(linux::Statx, mode) == 28);
-const _: () = assert!(core::mem::offset_of!(linux::Statx, ino) == 32);
-const _: () = assert!(core::mem::offset_of!(linux::Statx, ctime) == 96);
-const _: () = assert!(core::mem::offset_of!(linux::Statx, mtime) == 112);
+
+#[cfg(test)]
+#[test]
+fn statx_field_offsets() {
+    let stat = core::mem::MaybeUninit::<linux::Statx>::uninit();
+    let base = stat.as_ptr();
+    // SAFETY: each field is inside the allocation. Taking its address reads no bytes.
+    unsafe {
+        assert_eq!(core::ptr::addr_of!((*base).mode).cast::<u8>(), base.cast::<u8>().wrapping_add(28));
+        assert_eq!(core::ptr::addr_of!((*base).ino).cast::<u8>(), base.cast::<u8>().wrapping_add(32));
+        assert_eq!(core::ptr::addr_of!((*base).ctime).cast::<u8>(), base.cast::<u8>().wrapping_add(96));
+        assert_eq!(core::ptr::addr_of!((*base).mtime).cast::<u8>(), base.cast::<u8>().wrapping_add(112));
+    }
+}
 
 /// A name's stamp where its `statx` failed with `-res`: gone where nothing is there, unknown
 /// otherwise, as [`crate::fs::stamps`] has it.
@@ -361,8 +371,8 @@ unsafe fn register(
         return Ok(());
     };
     let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-    Err(match errno {
-        Errno::Inval | Errno::OpNotSupp => io::Error::new(
+    Err(if matches!(errno, Errno::Inval | Errno::OpNotSupp) {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             // alloc: the error of a setup that failed.
             format!(
@@ -370,9 +380,10 @@ unsafe fn register(
                  (Linux {}) refuses it, by lacking it or by refusing what it was given",
                 crate::cgroup::kernel()
             ),
-        ),
+        )
+    } else {
         // alloc: the error of a setup that failed.
-        _ => io::Error::new(error.kind(), format!("io_uring {what}: {error}")),
+        io::Error::new(error.kind(), format!("io_uring {what}: {error}"))
     })
 }
 
@@ -448,7 +459,7 @@ impl Table {
             )
         }?;
         // alloc: setup, once per driver: room for every slot, so a drop never grows it.
-        let closing = RefCell::new(Vec::with_capacity(size as usize));
+        let closing = RefCell::new(Vec::with_capacity(size.to_usize()));
         // alloc: clone: setup, once per driver; `ring` is a reference count.
         Ok(Rc::new(Table {
             ring: ring.clone(),
@@ -464,7 +475,7 @@ impl Table {
         let update = linux::RsrcUpdate2 {
             offset: slot,
             resv: 0,
-            data: fds.as_ptr() as u64,
+            data: kernel_addr(fds.as_ptr()),
             tags: 0,
             nr: 1,
             resv2: 0,
@@ -483,11 +494,11 @@ impl Table {
     /// `fd` put in a slot of the driver's half, if one is free.
     fn install(self: &Rc<Table>, fd: OwnedFd) -> io::Result<Fixed> {
         let slot = self.free.borrow_mut().pop();
-        if let Some(slot) = slot
-            && let Err(error) = self.set(slot, fd.as_raw_fd())
-        {
-            self.free.borrow_mut().push(slot);
-            return Err(error);
+        if let Some(slot) = slot {
+            if let Err(error) = self.set(slot, fd.as_raw_fd()) {
+                self.free.borrow_mut().push(slot);
+                return Err(error);
+            }
         }
         // clone: a reference count.
         Ok(Fixed { fd: Some(fd), slot, table: Rc::clone(self) })
@@ -516,10 +527,9 @@ struct Fixed {
 impl Fixed {
     /// The `fd` and flags of a request on it.
     fn target(&self) -> (RawFd, u8) {
-        match (self.slot, &self.fd) {
-            (Some(slot), _) => (slot as RawFd, SQE_FIXED_FILE),
-            (None, Some(fd)) => (fd.as_raw_fd(), 0),
-            (None, None) => unreachable!("a file of no slot has its descriptor"),
+        match self.slot {
+            Some(slot) => (RawFd::try_from(slot).unwrap_or(-1), SQE_FIXED_FILE),
+            None => (self.fd(), 0),
         }
     }
 
@@ -546,6 +556,11 @@ impl Drop for Fixed {
     }
 }
 
+/// Addresses occupy a full 64-bit field in the Linux ABI, even on 32-bit targets.
+pub(crate) fn kernel_addr<T>(ptr: *const T) -> u64 {
+    crate::wide_len(ptr.expose_provenance())
+}
+
 /// The buffers a connection's multishot receive takes from (`IORING_REGISTER_PBUF_RING`): the
 /// kernel picks one per completion, and each is given back once its bytes are copied out. The
 /// buffers given back during a reap are published to the kernel together, one store of the
@@ -561,11 +576,11 @@ struct Provided {
 
 impl Provided {
     fn new(fd: RawFd) -> io::Result<Provided> {
-        let ring = anonymous(RECV_BUFFERS as usize * size_of::<ProvidedBuf>())?;
-        let buffers = anonymous(RECV_BUFFERS as usize * RECV_BUFFER)?;
+        let ring = anonymous(usize::from(RECV_BUFFERS) * size_of::<ProvidedBuf>())?;
+        let buffers = anonymous(usize::from(RECV_BUFFERS) * RECV_BUFFER)?;
         let check = ReservedCheck::of(fd)?;
         let reg = linux::BufReg {
-            ring_addr: ring.at as u64,
+            ring_addr: kernel_addr(ring.at),
             ring_entries: RECV_BUFFERS.into(),
             bgid: RECV_GROUP,
             flags: 0,
@@ -594,17 +609,13 @@ impl Provided {
     /// The start of buffer `bid`. `bid` comes from a completion's flags, the kernel's word, so
     /// it is checked against the group in every build (one compare per 16 KiB received): a
     /// larger id would hand out memory past `buffers`.
-    fn buffer(&self, bid: u16) -> *mut u8 {
-        assert!(
-            bid < RECV_BUFFERS,
-            "the kernel named provided buffer {bid} of a group of {RECV_BUFFERS}"
-        );
-        self.buffers.at.wrapping_add(bid as usize * RECV_BUFFER)
+    fn buffer(&self, bid: u16) -> Option<*mut u8> {
+        (bid < RECV_BUFFERS).then(|| self.buffers.at.wrapping_add(usize::from(bid) * RECV_BUFFER))
     }
 
     /// The bytes the kernel put in buffer `bid`.
     fn bytes(&self, bid: u16, len: usize) -> &[u8] {
-        let at = self.buffer(bid);
+        let Some(at) = self.buffer(bid) else { return &[] };
         // SAFETY: `at` starts buffer `bid` (checked to be in the group by `buffer`), and at most
         // `RECV_BUFFER` bytes of it are read (`len` is the kernel's count, clamped), all in
         // `buffers`, which the kernel wrote for this completion and does not touch again until
@@ -617,16 +628,15 @@ impl Provided {
     /// past the tail the kernel was shown, which it does not read until then.
     fn give(&mut self, bid: u16) {
         let mask = RECV_BUFFERS - 1;
-        let entry: *mut ProvidedBuf =
-            self.ring.at((self.tail & mask) as u32 * size_of::<ProvidedBuf>() as u32);
-        let addr = self.buffer(bid) as u64;
+        let entry = self.ring.at.cast::<ProvidedBuf>().wrapping_add(usize::from(self.tail & mask));
+        let Some(addr) = self.buffer(bid) else { return };
         // SAFETY: `entry` is slot `tail & mask` of the ring `new` mapped for `RECV_BUFFERS`
         // entries; the kernel does not read it until `publish` stores a tail past it (at most
         // `RECV_BUFFERS` given back between publishes, as every buffer is given back once per
         // completion that names it); if it did, it would read a half-written entry.
-        unsafe { (*entry).addr = addr };
+        unsafe { (*entry).addr = kernel_addr(addr) };
         // SAFETY: as above.
-        unsafe { (*entry).len = RECV_BUFFER as u32 };
+        unsafe { (*entry).len = 1 << RECV_BUFFER_SHIFT };
         // SAFETY: as above.
         unsafe { (*entry).bid = bid };
         self.tail = self.tail.wrapping_add(1);
@@ -639,9 +649,11 @@ impl Provided {
             return;
         }
         self.published = self.tail;
-        // SAFETY: the tail is the `resv` of the first entry, the kernel's to read; the release
-        // publishes the entries `give` wrote before it.
-        unsafe { (*self.ring.at::<AtomicU16>(14)).store(self.tail, Ordering::Release) };
+        // SAFETY: the page-aligned mapping holds at least one 16-byte entry. Its last
+        // aligned u16 is the tail. The release publishes the entries written by `give`.
+        unsafe {
+            (*self.ring.at.wrapping_add(14).cast::<AtomicU16>()).store(self.tail, Ordering::Release)
+        };
     }
 
     /// Buffers given back and not yet shown to the kernel.
@@ -655,7 +667,7 @@ impl Provided {
     fn shown(&self) -> u16 {
         // SAFETY: the tail word at the fixed `resv` offset 14 of the ring `new` mapped, which
         // only `publish` stores.
-        unsafe { (*self.ring.at::<AtomicU16>(14)).load(Ordering::Acquire) }
+        unsafe { (*self.ring.at.wrapping_add(14).cast::<AtomicU16>()).load(Ordering::Acquire) }
     }
 }
 
@@ -724,7 +736,7 @@ impl ReservedCheck {
         match errno {
             Some(code) if code == i32::from(Errno::NoEnt.raw()) => Some(ReservedCheck::Upstream),
             Some(code) if code == i32::from(Errno::Inval.raw()) => Some(ReservedCheck::Inverted),
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -761,15 +773,16 @@ fn pbuf_refused(reg: &linux::BufReg, check: ReservedCheck, error: &io::Error) ->
         // alloc: the error of a setup that failed.
         Some(Errno::Fault) => "the kernel could not read the registration or pin the ring's page".to_owned(),
         // alloc: the error of a setup that failed.
-        _ => format!("an answer io_register_pbuf_ring is not known to give on Linux {kernel}"),
+        Some(_) | None => format!("an answer io_register_pbuf_ring is not known to give on Linux {kernel}"),
     };
+    let [first, second, third] = reg.resv;
     io::Error::new(
         error.kind(),
         // alloc: the error of a setup that failed.
         format!(
             "io_uring a ring of provided buffers (IORING_REGISTER_PBUF_RING of {} entries at \
              {:#x}, group {}, flags {:#x}, reserved words {}, {}, {}{inverted}): {error}: {why}",
-            reg.ring_entries, reg.ring_addr, reg.bgid, reg.flags, reg.resv[0], reg.resv[1], reg.resv[2],
+            reg.ring_entries, reg.ring_addr, reg.bgid, reg.flags, first, second, third,
         ),
     )
 }
@@ -791,24 +804,23 @@ impl Mapping {
                 linux::Prot::READ | linux::Prot::WRITE,
                 linux::MapFlags::SHARED | linux::MapFlags::POPULATE,
                 Some(Fd::new(fd)),
-                offset as u64,
+                u64::try_from(offset).map_err(|_| io::Error::other("negative ring offset"))?,
             )
         }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
         Ok(Mapping { at: at.as_ptr(), len })
     }
 
-    /// The `T` at `offset`, which the kernel's offsets say is one. Checked against the mapping
-    /// in every build (one compare, at setup or once per buffer given back), so a pointer it
-    /// returns is always inside it; reading through one is the caller's `unsafe`.
-    fn at<T>(&self, offset: u32) -> *mut T {
-        assert!(
-            offset as usize + size_of::<T>() <= self.len,
-            "offset {offset} of a {}-byte value is past the {}-byte ring mapping",
-            size_of::<T>(),
-            self.len,
-        );
-        self.at.wrapping_add(offset as usize).cast()
+    /// Validate the kernel's offsets before any typed access to a ring mapping.
+    fn checked_at<T>(&self, offset: u32) -> io::Result<*mut T> {
+        let offset = offset.to_usize();
+        let at = self.at.wrapping_add(offset).cast::<T>();
+        if !at.is_aligned()
+            || self.len.checked_sub(offset).map_or(true, |n| n < size_of::<T>())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring mapping offset"));
+        }
+        Ok(at)
     }
 }
 
@@ -872,9 +884,10 @@ impl Ring {
             let disabled = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled")
                 .ok()
                 .and_then(|it| it.trim().parse().ok());
-            let kind = match code {
-                Errno::NoSys | Errno::Inval => io::ErrorKind::Unsupported,
-                _ => error.kind(),
+            let kind = if matches!(code, Errno::NoSys | Errno::Inval) {
+                io::ErrorKind::Unsupported
+            } else {
+                error.kind()
             };
             let why = setup_refused(errno, &error, disabled, &crate::cgroup::kernel());
             io::Error::new(kind, why)
@@ -897,37 +910,50 @@ impl Ring {
                 ),
             ));
         }
-        let sq_len = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
-        let cq_len = params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<Cqe>();
+        let ring_len = |offset: u32, count: u32, stride: usize| {
+            count.to_usize()
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(offset.to_usize()))
+                .filter(|&n| isize::try_from(n).is_ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "io_uring size overflow"))
+        };
+        if !params.sq_entries.is_power_of_two() || !params.cq_entries.is_power_of_two() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring entry count"));
+        }
+        let sq_len = ring_len(params.sq_off.array, params.sq_entries, size_of::<u32>())?;
+        let cq_len = ring_len(params.cq_off.cqes, params.cq_entries, size_of::<Cqe>())?;
         let rings = Mapping::new(fd.as_raw_fd(), sq_len.max(cq_len), OFF_SQ_RING)?;
-        let sqes =
-            Mapping::new(fd.as_raw_fd(), params.sq_entries as usize * size_of::<Sqe>(), OFF_SQES)?;
+        let sqes_len = ring_len(0, params.sq_entries, size_of::<Sqe>())?;
+        let sqes = Mapping::new(fd.as_raw_fd(), sqes_len, OFF_SQES)?;
         let (sq, cq) = (&params.sq_off, &params.cq_off);
-        let array: *mut u32 = rings.at(sq.array);
+        let array: *mut u32 = rings.checked_at(sq.array)?;
         for index in 0..params.sq_entries {
             // SAFETY: `index < sq_entries` and the kernel's array at `sq.array` has
             // `sq_entries` `u32` slots in `rings`.
-            let slot = unsafe { array.add(index as usize) };
+            let slot = unsafe { array.add(index.to_usize()) };
             // SAFETY: `slot` is in the mapping, aligned (the kernel's offset) and not yet read by
             // the kernel, which waits for the first tail move.
             unsafe { slot.write(index) };
         }
         // SAFETY: the kernel put the submission ring's mask, a `u32` it never changes, at
         // `sq.ring_mask` of `rings`.
-        let sq_mask = unsafe { *rings.at::<u32>(sq.ring_mask) };
+        let sq_mask = unsafe { *rings.checked_at::<u32>(sq.ring_mask)? };
         // SAFETY: as above, the completion ring's mask at `cq.ring_mask`.
-        let cq_mask = unsafe { *rings.at::<u32>(cq.ring_mask) };
+        let cq_mask = unsafe { *rings.checked_at::<u32>(cq.ring_mask)? };
+        if sq_mask != params.sq_entries - 1 || cq_mask != params.cq_entries - 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring ring mask"));
+        }
         Ok(Ring {
-            sq_head: rings.at(sq.head),
-            sq_tail: rings.at(sq.tail),
-            sq_flags: rings.at(sq.flags),
+            sq_head: rings.checked_at::<AtomicU32>(sq.head)?.cast_const(),
+            sq_tail: rings.checked_at::<AtomicU32>(sq.tail)?.cast_const(),
+            sq_flags: rings.checked_at::<AtomicU32>(sq.flags)?.cast_const(),
             sq_mask,
             sq_entries: params.sq_entries,
-            sqes: sqes.at(0),
-            cq_head: rings.at(cq.head),
-            cq_tail: rings.at(cq.tail),
+            sqes: sqes.checked_at(0)?,
+            cq_head: rings.checked_at::<AtomicU32>(cq.head)?.cast_const(),
+            cq_tail: rings.checked_at::<AtomicU32>(cq.tail)?.cast_const(),
             cq_mask,
-            cqes: rings.at(cq.cqes),
+            cqes: rings.checked_at::<Cqe>(cq.cqes)?.cast_const(),
             sq_local: 0,
             sq_shown: 0,
             sq_seen: 0,
@@ -941,27 +967,28 @@ impl Ring {
     /// none (a linked chain is links of requests next to each other). The kernel sees them at
     /// the next [`Ring::publish`].
     fn push(&mut self, sqes: &[Sqe]) -> bool {
-        let wanted = sqes.len() as u32;
-        if self.sq_local.wrapping_sub(self.sq_seen) + wanted > self.sq_entries {
+        let Ok(wanted) = u32::try_from(sqes.len()) else { return false };
+        let Some(limit) = self.sq_entries.checked_sub(wanted) else { return false };
+        if self.sq_local.wrapping_sub(self.sq_seen) > limit {
             // SAFETY: `sq_head` points at the kernel's `AtomicU32` in `rings`, mapped while
             // `self` lives; the kernel moves it, so only atomic loads.
             self.sq_seen = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-            if self.sq_local.wrapping_sub(self.sq_seen) + wanted > self.sq_entries {
+            if self.sq_local.wrapping_sub(self.sq_seen) > limit {
                 return false;
             }
         }
-        for (n, sqe) in sqes.iter().enumerate() {
-            let at = self.sq_local.wrapping_add(n as u32) & self.sq_mask;
+        for (n, sqe) in (0..wanted).zip(sqes) {
+            let at = self.sq_local.wrapping_add(n) & self.sq_mask;
             // SAFETY: `at` is masked by `sq_mask`, so below `sq_entries`, the length of the SQE
             // array.
-            let slot = unsafe { self.sqes.add(at as usize) };
+            let slot = unsafe { self.sqes.add(at.to_usize()) };
             // SAFETY: slots from the kernel's tail on are not the kernel's until `publish`
             // stores a tail past them, and the room check above keeps them behind its head; if
             // it read one early it would see a torn request.
             unsafe { slot.write(*sqe) };
         }
         self.sq_local = self.sq_local.wrapping_add(wanted);
-        self.unsubmitted += wanted;
+        self.unsubmitted = self.unsubmitted.saturating_add(wanted);
         true
     }
 
@@ -1028,7 +1055,7 @@ impl Ring {
     /// ([`CQE_F_MORE`], [`CQE_F_BUFFER`] and the buffer's id, [`CQE_F_NOTIF`]).
     fn cqe(&self, at: u32) -> (u64, i32, u32) {
         // SAFETY: masked by `cq_mask`, so below the completion ring's `cq_entries`.
-        let cqe = unsafe { self.cqes.add((at & self.cq_mask) as usize) };
+        let cqe = unsafe { self.cqes.add((at & self.cq_mask).to_usize()) };
         // SAFETY: entries from the head to the tail `completions` read are posted (its acquire)
         // and the kernel does not reuse one until `consume` stores a head past it; the copy is
         // made before that.
@@ -1070,7 +1097,7 @@ fn setup_refused(errno: i32, error: &io::Error, disabled: Option<u8>, kernel: &s
     let name = match code {
         Some(e @ (Errno::NoSys | Errno::Perm | Errno::Acces | Errno::Inval | Errno::NoMem
             | Errno::MFile | Errno::NFile)) => e.name(),
-        _ => "",
+        Some(_) | None => "",
     };
     let seccomp = "a seccomp policy that refuses io_uring_setup, such as Docker's default profile \
                    (Docker 25 and later) or a systemd unit's SystemCallFilter";
@@ -1121,7 +1148,7 @@ fn setup_refused(errno: i32, error: &io::Error, disabled: Option<u8>, kernel: &s
             "no file descriptor is left for the ring, in this process or the system. \
              Fix: raise the open-file limit (ulimit -n)"
         ),
-        _ => write!(
+        (Some(_) | None, _) => write!(
             out,
             "an answer io_uring_setup is not known to give on Linux {kernel}. \
              Fix: check that the kernel is Linux 6.0 or later, that kernel.io_uring_disabled is 0, \
@@ -1146,6 +1173,8 @@ struct Watching {
     /// A buffer of [`Uring::buffers`].
     buffer: Vec<u8>,
     stopping: bool,
+    /// Membership in `ungrown` belongs to this generation of the watch slot.
+    queued: bool,
     /// Flushes waiting for this read, cancelled for them, to complete: the descriptor is
     /// drained then, while the ring's kernel thread holds no read of it.
     flushes: Vec<Tag>,
@@ -1200,20 +1229,25 @@ enum Wants {
 }
 
 /// The bits of a `user_data` that are its link.
-const LINK_MASK: u64 = 7;
-const _: () = assert!(ops::LINKS as u64 <= LINK_MASK + 1);
+const LINK_BITS: u32 = 3;
+const _: () = assert!(ops::LINKS <= 1 << LINK_BITS);
+
+fn link_of(user_data: u64) -> usize {
+    let [lo, ..] = user_data.to_le_bytes();
+    usize::from(lo & ((1 << LINK_BITS) - 1))
+}
 
 /// The `user_data` of link `link` of the request `id`, a request of no chain its link 0: the
 /// generation in the high half, the slot and the link in the low.
 fn data(id: Id, link: usize) -> u64 {
-    debug_assert!(id.index() < PENDING && (link as u64) <= LINK_MASK);
-    u64::from(id.generation()) << 32 | u64::from(id.index()) << 3 | link as u64
+    debug_assert!(id.index() < PENDING && link < 1 << LINK_BITS);
+    u64::from(id.generation()) << 32 | u64::from(id.index()) << LINK_BITS | crate::wide_len(link)
 }
 
 /// The request and link of a `user_data` [`data`] made; any other names no request.
 fn of_data(user_data: u64) -> (Id, usize) {
-    let index = (user_data as u32) >> 3;
-    (Handle::from_bits(user_data >> 32 << 32 | u64::from(index)), (user_data & LINK_MASK) as usize)
+    let index = (user_data & u64::from(u32::MAX)) >> LINK_BITS;
+    (Handle::from_bits(user_data >> 32 << 32 | index), link_of(user_data))
 }
 
 /// The handle a [`Conn`] is.
@@ -1241,10 +1275,6 @@ struct Offload {
     out: usize,
     /// The request reading `wake`, while there is one.
     reading: Option<Id>,
-    /// What each read of `wake` reads into, never read itself: one for the driver's life, so
-    /// a wait allocates nothing, written by the kernel through the cell's pointer alone. Not
-    /// freed while the kernel may still write into it (see `Drop`).
-    count: ManuallyDrop<Box<UnsafeCell<[u8; 8]>>>,
 }
 
 impl Offload {
@@ -1255,9 +1285,7 @@ impl Offload {
         // SAFETY: into_raw transfers sole ownership of the open eventfd.
         let fd = unsafe { OwnedFd::from_raw_fd(fd.into_raw()) };
         let wake = Arc::new(Wake { fd, parked: AtomicBool::new(false), asked: AtomicBool::new(false) }); // alloc: setup, once per driver.
-        // alloc: setup, once per driver.
-        let count = ManuallyDrop::new(Box::new(UnsafeCell::new([0; 8])));
-        Ok(Offload { sender, receiver, wake, out: 0, reading: None, count })
+        Ok(Offload { sender, receiver, wake, out: 0, reading: None })
     }
 }
 
@@ -1463,7 +1491,7 @@ impl Job {
             root,
             dir: std::sync::OnceLock::new(),
             // One at least, so a sweep of no names still opens the root.
-            claims: Claims::new(names.len().div_ceil(STAMP_CHUNK).max(1)),
+            claims: Claims::new(crate::chunks_for(names.len(), STAMP_CHUNK).max(1)),
             names,
             out: UnsafeCell::new(out),
             base,
@@ -1484,10 +1512,10 @@ impl Job {
             });
             if let Ok(dir) = dir {
                 stamp_names(dir.as_raw_fd(), &self.names, from..to, parent, |at, stamp| {
-                    assert!(
-                        (from..to).contains(&at),
-                        "stamp {at} outside the chunk {from}..{to} claimed"
-                    );
+                    if !(from..to).contains(&at) {
+                        // Leave the claimed stamps unknown on an invalid index.
+                        return;
+                    }
                     let slot = self.base.wrapping_add(at);
                     // SAFETY: `at` is in `from..to` (checked above), below `names.len()`, the
                     // length of `out`'s buffer, and in the chunk this thread alone claimed, so
@@ -1599,7 +1627,9 @@ impl Stampers {
     fn start_first(&mut self, count: usize) -> io::Result<()> {
         while self.started() < count.min(self.inboxes.len()) {
             let me = self.started();
-            let inbox = self.unstarted.next().expect("fewer started than inboxes");
+            // clone: keep the receiver and the started count intact if spawn fails.
+            let inbox = self.unstarted.as_slice().first()
+                .ok_or_else(|| io::Error::other("missing stamper inbox"))?.clone();
             let inboxes = Arc::clone(&self.inboxes);
             std::thread::Builder::new()
                 .name(format!("blaze-stamp-{me}")) // alloc: setup, once per stamper.
@@ -1611,6 +1641,7 @@ impl Stampers {
                         format!("stamper {me} of the io_uring driver: {error}"),
                     )
                 })?;
+            drop(self.unstarted.next());
         }
         Ok(())
     }
@@ -1619,16 +1650,18 @@ impl Stampers {
     /// hands it on only to those below that.
     fn start(&mut self, job: Arc<Job>) -> io::Result<()> {
         self.start_first(job.claims.chunks())?;
-        _ = self.inboxes[0].send(ToStamp::Sweep(job));
-        Ok(())
+        self.inboxes.first().ok_or_else(|| io::Error::other("no sweep stamper"))?
+            .send(ToStamp::Sweep(job))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the sweep stamper exited"))
     }
 
     fn list(&mut self, list: List) -> io::Result<()> {
         let at = self.next;
         self.start_first(at + 1)?;
+        let inbox = self.inboxes.get(at).ok_or_else(|| io::Error::other("no listing stamper"))?;
         self.next = (at + 1) % self.inboxes.len();
-        _ = self.inboxes[at].send(ToStamp::List(list));
-        Ok(())
+        inbox.send(ToStamp::List(list))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the listing stamper exited"))
     }
 }
 
@@ -1637,7 +1670,7 @@ impl Drop for Stampers {
     /// started ones are the first, so a stamper not started has none started after it in the
     /// chain; the end it is sent goes with its inbox's other end, dropped here.
     fn drop(&mut self) {
-        _ = self.inboxes[0].send(ToStamp::End);
+        if let Some(first) = self.inboxes.first() { _ = first.send(ToStamp::End); }
     }
 }
 
@@ -1647,7 +1680,7 @@ fn stamper(
     inboxes: &[crate::chan::Sender<ToStamp>],
 ) {
     // alloc: one buffer per stamper, reused for every directory of every job.
-    let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX as usize);
+    let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX.unsigned_abs().to_usize());
     while let Ok(work) = inbox.recv() {
         let wanted = match &work {
             ToStamp::Sweep(job) => job.claims.chunks(),
@@ -1655,12 +1688,11 @@ fn stamper(
             ToStamp::End => usize::MAX,
         };
         for next in [2 * me + 1, 2 * me + 2] {
-            if next < wanted
-                && let Some(it) = inboxes.get(next)
-            {
+            if let Some(it) = inboxes.get(next).filter(|_| next < wanted) {
                 _ = it.send(match &work {
                     ToStamp::Sweep(job) => ToStamp::Sweep(Arc::clone(job)),
-                    _ => ToStamp::End,
+                    ToStamp::List(_) => break,
+                    ToStamp::End => ToStamp::End,
                 });
             }
         }
@@ -1689,11 +1721,10 @@ fn stamp_names(
     let mut dir: Result<Option<OwnedFd>, Stamp> = Ok(None);
     for at in range {
         let name = names.with_nul(at);
-        let (up, leaf) = match name.iter().rposition(|&it| it == b'/') {
-            Some(slash) => (&name[..slash], &name[slash + 1..]),
-            None => (&name[..0], name),
-        };
-        if parent.is_empty() || parent[..parent.len() - 1] != *up {
+        let mut parts = name.rsplitn(2, |&it| it == b'/');
+        let leaf = parts.next().unwrap_or(name);
+        let up = parts.next().unwrap_or_default();
+        if parent.strip_suffix(&[0]) != Some(up) {
             parent.clear();
             parent.extend_from_slice(up);
             parent.push(0);
@@ -1718,13 +1749,9 @@ fn open_path(dir: RawFd, name: &[u8]) -> Result<OwnedFd, i32> {
 
     debug_assert_eq!(name.last(), Some(&0));
     let name = CStr::from_bytes_until_nul(name).map_err(|_| -i32::from(blaze_sys::Errno::Inval.raw()))?;
-    let fd = blaze_sys::linux::openat(
-        blaze_sys::Fd::new(dir),
-        blaze_sys::Path::new(name),
-        OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC,
-        0,
-    )
-    .map_err(|error| -i32::from(error.raw()))?;
+    let flags = OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
+    let fd = crate::raw::retry_intr(|| linux::openat(Fd::new(dir), blaze_sys::Path::new(name), flags, 0))
+        .map_err(|error| -i32::from(error.raw()))?;
     // SAFETY: into_raw transfers sole ownership of the open directory.
     Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
 }
@@ -1747,7 +1774,7 @@ fn statx_at(dir: RawFd, leaf: &[u8]) -> Stamp {
         return Stamp::UNKNOWN;
     }
     let ns = |t: &linux::StatxTime| {
-        (t.sec as u64).wrapping_mul(1_000_000_000).wrapping_add(u64::from(t.nsec))
+        u64::from_ne_bytes(t.sec.to_ne_bytes()).wrapping_mul(1_000_000_000).wrapping_add(u64::from(t.nsec))
     };
     Stamp {
         ino: stat.ino,
@@ -1797,7 +1824,8 @@ fn wake_ring(wake: &Wake) {
         return;
     }
     let one = 1u64.to_ne_bytes();
-    let _ = blaze_sys::linux::write(blaze_sys::Fd::new(wake.fd.as_raw_fd()), &one);
+    // We consumed the parked bit. No other writer will wake this wait if interrupted.
+    let _ = crate::raw::write(wake.fd.as_fd(), &one);
 }
 
 pub struct Uring {
@@ -1884,11 +1912,10 @@ pub struct Uring {
     started: Vec<Started>,
     /// Grows the walker told, to be merged ([`Uring::put_in_place`]).
     grown: Vec<Grown>,
-    /// How many grows are out on the walker: with `starting`, at most [`STARTS`].
+    /// Grows sent and not yet merged: with `starting`, at most [`STARTS`].
     grows_out: usize,
-    /// Watches with directories to grow and no room on the walker for them yet, by tag and
-    /// [`Watching`] handle's bits: each handed over as a walk ends.
-    ungrown: Vec<(Tag, u64)>,
+    /// Watches waiting for room on the walker, in order of first request.
+    ungrown: VecDeque<(Tag, Handle<Watching>)>,
     /// Made for the first inotify walk.
     walker: Option<Walker>,
     /// A test's hold on the walker, given it as it is made ([`crate::watch::Gate`]).
@@ -1905,6 +1932,11 @@ pub struct Uring {
     /// Made for the first [`Effect::Stamp`].
     stampers: Option<Stampers>,
     offload: Offload,
+    /// What each read of `offload.wake` reads into, never read itself: one for the driver's life, so
+    /// a wait allocates nothing, written by the kernel through the cell's pointer alone. Not
+    /// freed while the kernel may still write into it (see `Drop`).
+    wake_count: ManuallyDrop<Box<UnsafeCell<[u8; 8]>>>,
+
     /// The datagrams, the standard streams, the clock and randomness ([`crate::host`]), told
     /// as work off the ring is ([`HostSink`]).
     host: crate::host::Host,
@@ -1953,10 +1985,20 @@ impl Uring {
         let ring = Ring::new(ENTRIES, COMPLETIONS)?;
         let offload = Offload::new()?;
         let table = Table::new(&ring.fd)?;
-        let provided = ManuallyDrop::new(Provided::new(ring.fd.as_raw_fd())?);
         fn slab<T>(max: u32) -> io::Result<Slab<T>> {
             Slab::new(max, MemTag::Io).map_err(io::Error::other)
         }
+        let kept = slab(KEPT)?;
+        let ops = ops::Ops::new(PENDING).map_err(io::Error::other)?;
+        let paths = ops::Paths::new().map_err(io::Error::other)?;
+        let watchings = slab(WATCHES)?;
+        let listeners = slab(LISTENS)?;
+        let connectings = slab(CONNS)?;
+        let spawns = slab(SPAWNS)?;
+        let conns = slab(CONNS)?;
+        let timers = Wheel::try_new(wheel::MAX_TIMERS).map_err(io::Error::other)?;
+        // Register buffers last. Until then, every partial allocation drops normally.
+        let provided = Provided::new(ring.fd.as_raw_fd())?;
         let root: Arc<Path> = Arc::from(root.into());
         let spawn_dirs = root.join(".blaze-spawn"); // alloc: setup, once per driver.
         Ok(Uring {
@@ -1965,36 +2007,36 @@ impl Uring {
             root,
             ring,
             table,
-            provided,
-            kept: slab(KEPT)?,
+            provided: ManuallyDrop::new(provided),
+            kept,
             names: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             positional: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             batches: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             // alloc: setup, once per driver: an empty table, which nothing reads through.
             descriptors: Arc::new(crate::descriptors::Descriptors::new()),
-            ops: ManuallyDrop::new(ops::Ops::new(PENDING).map_err(io::Error::other)?),
-            paths: ManuallyDrop::new(ops::Paths::new().map_err(io::Error::other)?),
+            ops: ManuallyDrop::new(ops),
+            paths: ManuallyDrop::new(paths),
             // alloc: setup, once per driver: room for as many as the ring holds.
-            waiting: VecDeque::with_capacity(ENTRIES as usize),
+            waiting: VecDeque::with_capacity(ENTRIES.to_usize()),
             // alloc: setup, once per driver: room for as many as the ring holds, grown only
             // past that.
-            on_open: Vec::with_capacity(ENTRIES as usize),
-            slot_waiting: VecDeque::with_capacity(ENTRIES as usize), // alloc: setup, as above.
+            on_open: Vec::with_capacity(ENTRIES.to_usize()),
+            slot_waiting: VecDeque::with_capacity(ENTRIES.to_usize()), // alloc: setup, as above.
             loading: 0,
-            load_waiting: VecDeque::with_capacity(ENTRIES as usize), // alloc: setup, as above.
+            load_waiting: VecDeque::with_capacity(ENTRIES.to_usize()), // alloc: setup, as above.
             closes: 0,
             slots_held: 0,
             zero_copy_sends: 0,
             ready: Vec::new(), // alloc: empty, nothing allocated; reused after.
             watches: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
-            watchings: ManuallyDrop::new(slab(WATCHES)?),
+            watchings: ManuallyDrop::new(watchings),
             listens: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
-            listeners: slab(LISTENS)?,
-            connectings: ManuallyDrop::new(slab(CONNS)?),
-            spawns: slab(SPAWNS)?,
+            listeners,
+            connectings: ManuallyDrop::new(connectings),
+            spawns,
             spawning: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
-            conns: slab(CONNS)?,
-            timers: Wheel::new(),
+            conns,
+            timers,
             confine: None,
             spawn_dirs,
             buffers: Vec::with_capacity(SPARES), // alloc: setup, once per driver.
@@ -2004,7 +2046,7 @@ impl Uring {
             started: Vec::with_capacity_in(STARTS, Global),
             grown: Vec::with_capacity_in(STARTS, Global),
             grows_out: 0,
-            ungrown: Vec::with_capacity_in(STARTS, Global),
+            ungrown: VecDeque::with_capacity(STARTS),
             walker: None,
             #[cfg(test)]
             walk_gate: None,
@@ -2019,6 +2061,7 @@ impl Uring {
                 wake: Arc::clone(&offload.wake),
             })), // alloc: setup, once per driver.
             offload,
+            wake_count: ManuallyDrop::new(Box::new(UnsafeCell::new([0; 8]))), // alloc: setup.
             locks: crate::locks::Locks::new(),
             in_flight: 0,
             waker_given: Cell::new(false),
@@ -2051,20 +2094,21 @@ impl Uring {
 
     /// Forgets the descriptor kept for `name`: the name now is another file.
     fn forget(&mut self, name: &FileName) {
+        self.descriptors.forget(name);
         forget(&mut self.names, &mut self.kept, name);
         forget(&mut self.positional, &mut self.kept, name);
     }
 
     /// The file kept under `name` for what a request `wants`, its open through the ring
     /// started where none is: an append's makes it if missing, with its directories; a
-    /// sync's opens it read-only, and makes it only where its open finds it missing.
+    /// sync opens it read-only, and makes it only where its open finds it missing.
     /// Requests on it wait for the open ([`Uring::prepared`]); where the driver's half of the
     /// table is full, the files kept are let go (each request in flight holds its own until
     /// it ends) to make room.
     fn file(&mut self, name: &FileName, wants: Wants) -> io::Result<Handle<Kept>> {
-        let make = wants != Wants::Read;
+        let make = matches!(wants, Wants::Append | Wants::Flush);
         if let Some(&file) = self.names.get(name) {
-            let kept = self.kept.get_mut(file).expect("named files are kept");
+            let kept = self.kept.get_mut(file).ok_or_else(|| io::Error::other("stale named file"))?;
             // `Kept::read_only`'s invariant: a write never goes through a read-only file.
             if !(wants == Wants::Append && kept.read_only) {
                 kept.make |= make && !kept.open;
@@ -2074,7 +2118,7 @@ impl Uring {
         }
         let fixed = Fixed::unopened(&self.table);
         // Held by its open until it ends.
-        let file = self.kept.insert(Kept {
+        let file = self.kept.try_insert(Kept {
             fixed,
             users: 1,
             named: true,
@@ -2083,7 +2127,7 @@ impl Uring {
             positional: false,
             direct: false,
             read_only: wants != Wants::Append,
-        });
+        }).map_err(io::Error::other)?;
         // clone: the name once per file opened, as the key it is kept under.
         self.names.insert(name.clone(), file);
         if let Err(error) = self.open(file, name, make) {
@@ -2116,7 +2160,7 @@ impl Uring {
         }
         let fixed = Fixed::unopened(&self.table);
         // Held by its open until it ends.
-        let file = self.kept.insert(Kept {
+        let file = self.kept.try_insert(Kept {
             fixed,
             users: 1,
             named: true,
@@ -2125,7 +2169,7 @@ impl Uring {
             positional: true,
             direct,
             read_only: !writes,
-        });
+        }).map_err(io::Error::other)?;
         // clone: the name once per file opened, as the key it is kept under.
         self.positional.insert(name.clone(), file);
         if let Err(error) = self.open(file, name, false) {
@@ -2141,7 +2185,6 @@ impl Uring {
     /// writes from the span's address, with no copy and no buffer of the driver's. Refused before
     /// anything is asked where the span is not one of a registered region's, or, around the page
     /// cache, is not whole blocks.
-    #[allow(clippy::too_many_arguments, reason = "an effect's fields, taken apart once")]
     fn on_memory(
         &mut self,
         tag: Tag,
@@ -2153,17 +2196,28 @@ impl Uring {
         idle: bool,
         part: Option<u32>,
     ) -> io::Result<()> {
-        let what = match (kind, part) {
-            (Kind::ReadInto, None) => "a read into memory of",
-            (Kind::ReadInto, Some(_)) => "a batched read into memory of",
-            _ => "a write from memory to",
+        let what = if kind == Kind::ReadInto {
+            match part {
+                None => "a read into memory of",
+                Some(_) => "a batched read into memory of",
+            }
+        } else {
+            "a write from memory to"
         };
         let span = crate::spans::resolve(span, name, at, cache, what)
             // alloc: an error path.
             .map_err(|why| io::Error::other(why.0))?;
+        let addr = span.addr();
+        let len = u32::try_from(span.len()).map_err(|_| {
+            // alloc: an error path.
+            io::Error::other(format!(
+                "{what} {name}: a span of {} bytes, past the u32 length one io_uring op carries",
+                span.len()
+            ))
+        })?;
         let direct = cache == crate::Cache::Bypassed;
         let file = self.positional_file(name, direct, kind == Kind::WriteFrom)?;
-        let file = self.hold(file);
+        let file = self.hold(file)?;
         let mut hot = Hot::new(tag, kind, file.to_bits());
         if direct {
             hot.flags |= ops::DIRECT;
@@ -2174,17 +2228,11 @@ impl Uring {
         if part.is_some() {
             hot.flags |= ops::PART;
         }
-        let addr = span.addr();
-        let len = u32::try_from(span.len()).map_err(|_| {
-            // alloc: an error path.
-            io::Error::other(format!(
-                "{what} {name}: a span of {} bytes, past the u32 length one io_uring op carries",
-                span.len()
-            ))
-        })?;
         let index = part.unwrap_or(0);
-        let cold =
-            Cold { at, names: [addr as u32, (addr >> 32) as u32, len, index, 0], ..Cold::EMPTY };
+        let [a, b, c, d, e, f, g, h] = addr.to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        let cold = Cold { at, names: [lo, hi, len, index, 0], ..Cold::EMPTY };
         self.start(hot, ops::NO_BYTES, cold);
         Ok(())
     }
@@ -2201,7 +2249,9 @@ impl Uring {
         cache: crate::Cache,
         idle: bool,
     ) -> io::Result<()> {
-        let count = parts.len();
+        let count = u32::try_from(parts.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "more than u32::MAX batched reads")
+        })?;
         if count == 0 {
             self.ready.push(Completion { tag, done: Done::ReadMany(parts) });
             return Ok(());
@@ -2211,13 +2261,13 @@ impl Uring {
             return Err(io::Error::other(format!("a batched read is in flight as {tag:?} already")));
         }
         // alloc: a slot of the table of batches, grown once to the most at once.
-        self.batches.insert(tag, Batch { parts, left: count });
-        for index in 0..count {
+        self.batches.insert(tag, Batch { left: parts.len(), parts });
+        for index32 in 0..count {
             let (file, at, into) = {
-                let part = &self.batches[&tag].parts[index];
+                let part = self.batches.get(&tag).and_then(|batch| batch.parts.get(index32.to_usize()))
+                    .ok_or_else(|| io::Error::other("missing batched read part"))?;
                 (part.file.clone(), part.at, part.into) // clone: a refcount
             };
-            let index32 = u32::try_from(index).expect("a batch of at most u32::MAX parts");
             if let Err(error) =
                 self.on_memory(tag, Kind::ReadInto, &file, at, &into, cache, idle, Some(index32))
             {
@@ -2232,21 +2282,26 @@ impl Uring {
     /// The part `index` of the batch `tag` ended as `done`; the batch is told once its last
     /// part has.
     pub(super) fn read_part_ended(&mut self, tag: Tag, index: u32, done: Done) {
-        let batch = self.batches.get_mut(&tag).expect("a part's batch in flight");
-        let part = &mut batch.parts[index as usize];
-        part.got = match done {
-            Done::ReadInto { len } => crate::Got::Read(len),
-            // alloc: an error path, its file and offset named.
-            Done::Failed(why) if why.0.starts_with(part.file.as_str()) => crate::Got::Failed(why),
-            Done::Failed(why) => crate::Got::Failed(IoError(format!(
-                "{} at {} ({} bytes): {}",
-                part.file, part.at, part.into.len, why.0
-            ))),
-            other => unreachable!("a part of a batched read ends as a read: {other:?}"),
+        let Some(batch) = self.batches.get_mut(&tag) else { return };
+        let Some(part) = batch.parts.get_mut(index.to_usize()) else { return };
+        let Some(left) = batch.left.checked_sub(1) else { return };
+        part.got = if let Done::ReadInto { len } = done {
+            crate::Got::Read(len)
+        } else if let Done::Failed(why) = done {
+            if why.0.starts_with(part.file.as_str()) {
+                crate::Got::Failed(why)
+            } else {
+                crate::Got::Failed(IoError(format!(
+                    "{} at {} ({} bytes): {}",
+                    part.file, part.at, part.into.len, why.0
+                )))
+            }
+        } else {
+            crate::Got::Failed(IoError(format!("invalid batched read result: {done:?}")))
         };
-        batch.left -= 1;
+        batch.left = left;
         if batch.left == 0 {
-            let batch = self.batches.remove(&tag).expect("just seen");
+            let Some(batch) = self.batches.remove(&tag) else { return };
             self.ready.push(Completion { tag, done: Done::ReadMany(batch.parts) });
         }
     }
@@ -2283,9 +2338,10 @@ impl Uring {
     }
 
     /// `file` held by one more request, until [`unkeep`].
-    fn hold(&mut self, file: Handle<Kept>) -> Handle<Kept> {
-        self.kept.get_mut(file).expect("a file just kept").users += 1;
-        file
+    fn hold(&mut self, file: Handle<Kept>) -> io::Result<Handle<Kept>> {
+        let kept = self.kept.get_mut(file).ok_or_else(|| io::Error::other("stale file handle"))?;
+        kept.users = kept.users.checked_add(1).ok_or_else(|| io::Error::other("too many file users"))?;
+        Ok(file)
     }
 
     /// A buffer of [`PIPE`] bytes, kept from one that ended where there is one.
@@ -2309,18 +2365,28 @@ impl Uring {
         self.off_ring_with(tag, move |root| {
             // What the thread waits in is said by file (every-wait-says-what): a write-back
             // of 162 MB is a second of this thread, and was in no span.
-            let (op, file) = match &effect {
-                Effect::WriteBack { file, .. } => ("write back", file.as_str()),
-                Effect::Prewarm { file, .. } => ("prewarm", file.as_str()),
-                Effect::CopyData { from, .. } => ("copy the data of", from.as_str()),
-                Effect::List { dir, .. } => ("list", dir.name().map_or(".", crate::FileName::as_str)),
-                Effect::Private { dir, .. } => ("make private", dir.as_str()),
-                Effect::Allocate { file, .. } => ("allocate", file.as_str()),
-                Effect::Discard { file, .. } => ("discard", file.as_str()),
-                Effect::ReadAdvise { file, .. } => ("read advise", file.as_str()),
-                Effect::Swap { a, .. } => ("swap", a.as_str()),
-                Effect::WriteMany { file, .. } => ("write many", file.as_str()),
-                _ => ("carry out", ""),
+            let (op, file) = if let Effect::WriteBack { file, .. } = &effect {
+                ("write back", file.as_str())
+            } else if let Effect::Prewarm { file, .. } = &effect {
+                ("prewarm", file.as_str())
+            } else if let Effect::CopyData { from, .. } = &effect {
+                ("copy the data of", from.as_str())
+            } else if let Effect::List { dir, .. } = &effect {
+                ("list", dir.name().map_or(".", crate::FileName::as_str))
+            } else if let Effect::Private { dir, .. } = &effect {
+                ("make private", dir.as_str())
+            } else if let Effect::Allocate { file, .. } = &effect {
+                ("allocate", file.as_str())
+            } else if let Effect::Discard { file, .. } = &effect {
+                ("discard", file.as_str())
+            } else if let Effect::ReadAdvise { file, .. } = &effect {
+                ("read advise", file.as_str())
+            } else if let Effect::Swap { a, .. } = &effect {
+                ("swap", a.as_str())
+            } else if let Effect::WriteMany { file, .. } = &effect {
+                ("write many", file.as_str())
+            } else {
+                ("carry out", "")
             };
             // alloc: clone: the file's name for the span, once a call off the ring
             let file = file.to_owned();
@@ -2406,10 +2472,7 @@ impl Uring {
                 self.offload.out -= 1;
                 match walked {
                     Walked::Started(started) => self.started.push(started),
-                    Walked::Grown(grown) => {
-                        self.grows_out -= 1;
-                        self.grown.push(grown);
-                    }
+                    Walked::Grown(grown) => self.grown.push(grown),
                 }
             }
         }
@@ -2440,10 +2503,10 @@ impl Uring {
         })
     }
 
-    /// Each start the walker is done with: put in place (its read in flight, a journal's first
-    /// batch told), ended where it was unwatched meanwhile, or failed naming why. Then what was
+    /// Merge completed grows, then put each finished start in place (its read in flight, a
+    /// journal's first batch told), end it if unwatched meanwhile, or report its failure. What was
     /// held for a start goes, in the order it was asked; what waits for a start still out is
-    /// held again. Then each grow the walker is done with is merged ([`Uring::merge`]).
+    /// held again.
     fn put_in_place(&mut self) {
         if !self.grown.is_empty() {
             let mut grown = core::mem::take(&mut self.grown);
@@ -2458,8 +2521,13 @@ impl Uring {
         let mut started = core::mem::take(&mut self.started);
         for Started { tag, tree } in started.drain(..) {
             let Some(mut start) = self.starting.remove(&tag) else {
-                unreachable!("the start of {tag:?}, which no watch is starting")
+                self.ready.push(Completion {
+                    tag,
+                    done: Done::Failed(IoError(format!("unexpected watch start for {tag:?}"))),
+                });
+                continue;
             };
+            self.drain_ungrown();
             match tree {
                 Ok(tree) if start.stop => {
                     let spare = tree.end();
@@ -2482,7 +2550,7 @@ impl Uring {
         }
         let mut held = core::mem::take(&mut self.held);
         // Counted in flight as they were held; `submit` counts each again.
-        self.in_flight -= held.len();
+        self.in_flight = self.in_flight.saturating_sub(held.len());
         self.submit(&mut held);
         if self.held.is_empty() {
             self.held = held;
@@ -2498,10 +2566,13 @@ impl Uring {
     /// A request of `spawn` ended; once all have, it completes.
     fn part_ended(&mut self, spawn: Handle<Spawning>) {
         let Some(it) = self.spawns.get_mut(spawn) else { return };
-        it.parts -= 1;
+        let Some(parts) = it.parts.checked_sub(1) else { return };
+        it.parts = parts;
         if it.parts == 0 {
-            let it = self.spawns.remove(spawn).expect("in flight");
-            self.spawning.remove(&it.tag);
+            let Some(it) = self.spawns.remove(spawn) else { return };
+            if self.spawning.get(&it.tag) == Some(&spawn) {
+                self.spawning.remove(&it.tag);
+            }
             let tag = it.tag;
             self.ready.push(Completion { tag, done: it.end() });
         }
@@ -2518,7 +2589,7 @@ impl Uring {
 
     fn kill(&mut self, tag: Tag) {
         let Some(&handle) = self.spawning.get(&tag) else { return };
-        let spawn = self.spawns.get(handle).expect("a spawn in flight");
+        let Some(spawn) = self.spawns.get(handle) else { return };
         if spawn.exited {
             return;
         }
@@ -2531,13 +2602,14 @@ impl Uring {
     /// is TCP's; `None` for one that names nothing or is hung up, which nothing more uses.
     fn use_conn(&mut self, conn: Conn) -> Option<bool> {
         let connection = self.conns.get_mut(conn_of(conn)).filter(|it| !it.hung)?;
-        connection.users += 1;
+        connection.users = connection.users.checked_add(1)?;
         Some(connection.tcp)
     }
 
     fn release(&mut self, conn: Conn) {
         let Some(connection) = self.conns.get_mut(conn_of(conn)) else { return };
-        connection.users -= 1;
+        let Some(users) = connection.users.checked_sub(1) else { return };
+        connection.users = users;
         if connection.hung && connection.users == 0 {
             self.conns.remove(conn_of(conn));
         }
@@ -2557,7 +2629,8 @@ impl Uring {
 
 /// SIGKILL to the process of `pidfd`; one that has exited already is left as it is.
 fn kill(pidfd: RawFd) -> io::Result<()> {
-    match linux::pidfd_send_signal(Fd::new(pidfd), blaze_sys::posix::signal::SIGKILL as u32) {
+    let signal = u32::try_from(blaze_sys::posix::signal::SIGKILL).map_err(io::Error::other)?;
+    match linux::pidfd_send_signal(Fd::new(pidfd), signal) {
         Ok(()) | Err(Errno::Srch) => Ok(()),
         Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
     }
@@ -2626,7 +2699,7 @@ fn forget(
     name: &FileName,
 ) {
     let Some(file) = names.remove(name) else { return };
-    let it = kept.get_mut(file).expect("named files are kept");
+    let Some(it) = kept.get_mut(file) else { return };
     it.named = false;
     if it.users == 0 {
         kept.remove(file);
@@ -2636,7 +2709,8 @@ fn forget(
 /// A request that held `file` ended.
 fn unkeep(kept: &mut Slab<Kept>, file: Handle<Kept>) {
     let Some(it) = kept.get_mut(file) else { return };
-    it.users -= 1;
+    let Some(users) = it.users.checked_sub(1) else { return };
+    it.users = users;
     if it.users == 0 && !it.named {
         kept.remove(file);
     }
@@ -2656,43 +2730,39 @@ fn with_c<R>(path: &Path, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<
     scratch::with_bytes(|bytes| {
         bytes.extend_from_slice(path.as_os_str().as_bytes());
         bytes.push(0);
-        let c = CStr::from_bytes_with_nul(&bytes[..])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+        let c = CStr::from_bytes_with_nul(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         f(c)
     })
 }
 
-/// `path` opened with `flags`, made `0o644` where they make it.
-fn open_c(path: &CStr, flags: core::ffi::c_int) -> io::Result<OwnedFd> {
-    let fd = blaze_sys::linux::openat(
-        blaze_sys::linux::CWD,
-        blaze_sys::Path::new(path),
-        blaze_sys::linux::OpenFlags::from_bits(flags as u32),
-        0o644,
-    )
-    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    // SAFETY: into_raw transfers sole ownership of the open descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
-}
-
 /// The directory `dir`, opened on a stamper's thread for calls relative to it.
 fn open_dir(dir: &Path) -> io::Result<OwnedFd> {
-    use blaze_sys::linux::OpenFlags;
-    let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    with_c(dir, |dir| open_c(dir, flags.bits() as i32))
+    with_c(dir, crate::raw::open_dir)
 }
 
 /// How many names the file open as `fd` has: 0 once it was removed.
 fn links_of(fd: RawFd) -> io::Result<u64> {
     let stat = blaze_sys::linux::task::fstat(blaze_sys::Fd::new(fd))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(stat.st_nlink as u64)
+    Ok(u64::from(stat.st_nlink))
 }
 
-fn size_of_file(fd: RawFd) -> io::Result<u64> {
+/// Reserve exactly the requested read size, as the ring reads up to the spare capacity.
+fn read_buffer(len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // alloc: the read's result, handed to its asker.
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+fn whole_file_buffer(fd: RawFd) -> io::Result<Vec<u8>> {
     let stat = blaze_sys::linux::task::fstat(blaze_sys::Fd::new(fd))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(stat.st_size as u64)
+    let len = usize::try_from(stat.st_size).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "file size outside the addressable range")
+    })?;
+    read_buffer(len)
 }
 
 /// A socket made for a connect, the connect's options set on it before it connects
@@ -2729,38 +2799,33 @@ impl Driver for Uring {
                 continue;
             }
             let tag = effect.tag();
-            match effect {
-                Effect::Unwatch { .. } => {
-                    match self.watches.get(&tag).copied() {
-                        Some(id) => self.stop(id),
-                        None => match self.starting.get_mut(&tag) {
-                            // Ended once its walk is done: the walker holds its tables till then.
-                            Some(starting) => starting.stop = true,
-                            None => self.refuse(tag, format!("nothing is watched as {tag:?}")),
-                        },
-                    }
-                    continue;
+            if let Effect::Unwatch { .. } = &effect {
+                match self.watches.get(&tag).copied() {
+                    Some(id) => self.stop(id),
+                    None => match self.starting.get_mut(&tag) {
+                        // Ended once its walk is done: the walker holds its tables till then.
+                        Some(starting) => starting.stop = true,
+                        None => self.refuse(tag, format!("nothing is watched as {tag:?}")),
+                    },
                 }
-                Effect::Unlisten { .. } => {
-                    match self.listens.get(&tag).copied() {
-                        Some(id) => self.stop(id),
-                        None => self.refuse(tag, format!("nothing is listened on as {tag:?}")), // alloc: an error.
-                    }
-                    continue;
+                continue;
+            } else if let Effect::Unlisten { .. } = &effect {
+                match self.listens.get(&tag).copied() {
+                    Some(id) => self.stop(id),
+                    None => self.refuse(tag, format!("nothing is listened on as {tag:?}")), // alloc: an error.
                 }
-                Effect::Kill { .. } => {
-                    self.kill(tag);
-                    continue;
-                }
-                // The host's, told as work off the ring is: the ring reads its wake until the
-                // completion is in.
-                effect if crate::host::Host::takes(&effect) => {
-                    self.in_flight += 1;
-                    self.offloaded(tag);
-                    self.host.submit(effect);
-                    continue;
-                }
-                _ => {}
+                continue;
+            } else if let Effect::Kill { .. } = &effect {
+                self.kill(tag);
+                continue;
+            }
+            // The host's, told as work off the ring is: the ring reads its wake until the
+            // completion is in.
+            if crate::host::Host::takes(&effect) {
+                self.in_flight += 1;
+                self.offloaded(tag);
+                self.host.submit(effect);
+                continue;
             }
             self.in_flight += 1;
             let started = match effect {
@@ -2867,13 +2932,13 @@ impl Driver for Uring {
                 Effect::Journal { dir: crate::DirName::Root, .. } => {
                     Ok(Some(crate::journal::root_not_journaled("io_uring")))
                 }
-                // No name to stamp: answered here, with no stamper woken for it.
-                Effect::Stamp { files, .. } if files.is_empty() => {
-                    Ok(Some(Done::Stamped(Vec::new())))
-                }
-                Effect::Stamp { files, .. } => {
-                    crate::journal::stamp_rows(&files).and_then(|()| self.sweep(tag, files)).map(|()| None)
-                }
+                Effect::Stamp { files, .. } => crate::journal::stamp_rows(&files).and_then(|()| {
+                    if files.is_empty() {
+                        Ok(Some(Done::Stamped(Vec::new())))
+                    } else {
+                        self.sweep(tag, files).map(|()| None)
+                    }
+                }),
                 Effect::Entries { dir, .. } => self.list(tag, dir).map(|()| None),
                 Effect::Flush { watch, .. } => self.flush(watch, tag).map(|()| None),
                 Effect::Unwatch { .. }
@@ -2888,31 +2953,33 @@ impl Driver for Uring {
                 | Effect::WriteOut { .. }
                 | Effect::Now { .. }
                 | Effect::Random { .. }
-                | Effect::Roots { .. } => unreachable!("taken above"),
+                | Effect::Roots { .. } => Err(io::Error::other("misrouted io_uring effect")),
                 // Of a file kept for appending, through its descriptor, after what was asked
                 // of it before; of any other, the file at its name now, opened for the read
                 // alone. Its buffer is the file's size, once it is open (a missing file's,
                 // empty).
                 Effect::ReadAll { file, .. } => match self.names.contains_key(&file) {
-                    true => self.file(&file, Wants::Read).map(|file| {
-                        let file = self.hold(file);
+                    true => self.file(&file, Wants::Read).and_then(|file| {
+                        let file = self.hold(file)?;
                         let mut hot = Hot::new(tag, Kind::Read, file.to_bits());
                         hot.flags |= ops::WHOLE;
                         self.start(hot, ops::NO_BYTES, Cold::EMPTY);
-                        None
+                        Ok(None)
                     }),
                     false => self.load(tag, &file, 0, None).map(|()| None),
                 },
-                Effect::Read { file, at, len, .. } => match self.names.contains_key(&file) {
-                    true => self.file(&file, Wants::Read).map(|file| {
-                        let file = self.hold(file);
-                        let hot = Hot::new(tag, Kind::Read, file.to_bits());
-                        // alloc: the read's result, handed to its asker.
-                        self.start(hot, Vec::with_capacity(len), Cold { at, ..Cold::EMPTY });
-                        None
-                    }),
-                    false => self.load(tag, &file, at, Some(len)).map(|()| None),
-                },
+                Effect::Read { file, at, len, .. } => flight::positional(at, len).and_then(|()| {
+                    match self.names.contains_key(&file) {
+                        true => self.file(&file, Wants::Read).and_then(|file| {
+                            let bytes = read_buffer(len)?;
+                            let file = self.hold(file)?;
+                            let hot = Hot::new(tag, Kind::Read, file.to_bits());
+                            self.start(hot, bytes, Cold { at, ..Cold::EMPTY });
+                            Ok(None)
+                        }),
+                        false => self.load(tag, &file, at, Some(len)).map(|()| None),
+                    }
+                }),
                 Effect::ReadInto { file, at, into, cache, priority, .. } => {
                     let idle = priority == crate::Priority::Idle;
                     self.on_memory(tag, Kind::ReadInto, &file, at, &into, cache, idle, None)
@@ -2926,27 +2993,34 @@ impl Driver for Uring {
                     .on_memory(tag, Kind::WriteFrom, &file, at, &from, cache, false, None)
                     .map(|()| None),
                 // An empty one too, so it answers once the file it makes is there.
-                Effect::Append { file, bytes, .. } => self.file(&file, Wants::Append).map(|file| {
-                    let file = self.hold(file);
+                Effect::Append { file, bytes, .. } => self.file(&file, Wants::Append).and_then(|file| {
+                    let file = self.hold(file)?;
                     self.start(Hot::new(tag, Kind::Append, file.to_bits()), bytes, Cold::EMPTY);
-                    None
+                    Ok(None)
                 }),
-                Effect::Sync { file, .. } => self.file(&file, Wants::Flush).map(|file| {
-                    let file = self.hold(file);
+                // Resolve the current name without sharing an open that can create it
+                // or waiting for a fixed-file slot held by a connection.
+                Effect::SyncExisting { file, tag } => {
+                    self.forget(&file);
+                    let effect = Effect::SyncExisting { file, tag };
+                    crate::threads::run(&self.root, &self.descriptors, effect).map(Some)
+                }
+                Effect::Sync { file, .. } => self.file(&file, Wants::Flush).and_then(|file| {
+                    let file = self.hold(file)?;
                     self.start(
                         Hot::new(tag, Kind::Sync, file.to_bits()),
                         ops::NO_BYTES,
                         Cold::EMPTY,
                     );
-                    None
+                    Ok(None)
                 }),
                 // The same request with `IORING_FSYNC_DATASYNC`: Linux's cheapest ordering.
-                Effect::Barrier { file, .. } => self.file(&file, Wants::Flush).map(|file| {
-                    let file = self.hold(file);
+                Effect::Barrier { file, .. } => self.file(&file, Wants::Flush).and_then(|file| {
+                    let file = self.hold(file)?;
                     let mut hot = Hot::new(tag, Kind::Sync, file.to_bits());
                     hot.flags |= ops::DATA;
                     self.start(hot, ops::NO_BYTES, Cold::EMPTY);
-                    None
+                    Ok(None)
                 }),
                 // No io_uring op cuts a file below Linux 6.9 (`IORING_OP_FTRUNCATE`): one open
                 // and `ftruncate` of the name here, as a mode is set. Never through a kept
@@ -2959,16 +3033,21 @@ impl Driver for Uring {
                     under(&self.root, &file, |path| crate::fs::truncate(path, len))
                         .map(|()| Some(Done::Truncated))
                 }
-                Effect::Timer { after, .. } => {
-                    self.timers.insert(now.saturating_add(wheel::ticks(after)), tag);
-                    Ok(None)
+                Effect::TruncateExisting { file, len, .. } => {
+                    self.forget(&file);
+                    under(&self.root, &file, |path| crate::fs::truncate_existing(path, len))
+                        .map(|()| Some(Done::Truncated))
                 }
+                Effect::Timer { after, .. } => self.timers
+                    .try_insert(now.saturating_add(wheel::ticks(after)), tag)
+                    .map(|_| None)
+                    .map_err(io::Error::other),
                 Effect::Map { file, extent, .. } => self.map(tag, &file, extent).map(|()| None),
                 Effect::Spawn { command, .. } => self.spawn(tag, command).map(|()| None),
                 Effect::Listen { at: address, options, .. } => crate::net::listen(&self.root, &address, &options)
                     .and_then(|listener| {
                         let unix = listener.is_unix();
-                        let listener = self.listeners.insert(listener);
+                        let listener = self.listeners.try_insert(listener).map_err(io::Error::other)?;
                         let mut hot = Hot::new(tag, Kind::Accept, listener.to_bits());
                         if unix {
                             hot.flags |= ops::UNIX_PEER;
@@ -2981,11 +3060,11 @@ impl Driver for Uring {
                     .and_then(|address| {
                         let socket = connect_socket(&self.table, address.domain, &options)?;
                         let tcp = address.domain != blaze_sys::posix::net::AF_UNIX;
-                        let connecting = self.connectings.insert(Connecting {
+                        let connecting = self.connectings.try_insert(Connecting {
                             socket: Some(socket),
                             at: address,
                             tcp,
-                        });
+                        }).map_err(io::Error::other)?;
                         self.start(
                             Hot::new(tag, Kind::Connect, connecting.to_bits()),
                             ops::NO_BYTES,
@@ -3082,8 +3161,7 @@ impl Driver for Uring {
         }
         // A watch or a journal goes on after a change, a listen after an accept, and a watch of
         // memory pressure after an event.
-        let ended = out[before..]
-            .iter()
+        let ended = out.iter().skip(before)
             .filter(|it| {
                 !matches!(
                     it.done,
@@ -3094,7 +3172,7 @@ impl Driver for Uring {
                 )
             })
             .count();
-        self.in_flight -= ended;
+        self.in_flight = self.in_flight.saturating_sub(ended);
         out.len() - before
     }
 
@@ -3121,19 +3199,43 @@ impl Driver for Uring {
     fn waker(&self) -> Option<crate::Waker> {
         self.waker_given.set(true);
         // clone: a handle to the ring's wake, once per waker asked for
-        Some(crate::Waker::new(Arc::clone(&self.offload.wake) as Arc<dyn crate::Wake>))
+        Some(crate::Waker::new(self.offload.wake.clone()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use blaze_sys::{Errno, linux::OpenFlags, posix::signal};
+    use std::{
+        alloc::Global,
+        collections::BTreeMap,
+        io,
+        os::fd::AsRawFd as _,
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::Ordering},
+        time::{Duration, Instant},
+    };
 
-    use super::*;
+    use blaze_hash::{FixedState, Map, MapOpts};
+    use blaze_mem::Handle;
+    use blaze_own::LenIdx as _;
+    use blaze_sys::{Errno, Fd, linux::{self, OpenFlags}, posix::signal};
+
+    use super::{
+        COMPLETIONS, CQE_F_BUFFER, ENTRIES, Grown, LETTING_GO, NOBODY, OP_OPENAT, OP_WRITE,
+        PENDING, ProvidedBuf, RECV_BUFFER, RECV_BUFFERS, ReservedCheck, Ring, SQE_ASYNC,
+        SQ_NEED_WAKEUP, SQ_THREAD_IDLE_MS, STAMP_CHUNK, STARTS, Sqe, Stampers, Started, Starting,
+        Uring, Walker, Walking, Watching, ZERO_COPY_LEAST, anonymous, data, files, kernel_addr,
+        of_data, open_dir,
+        ops::{self, Cold, Hot, Id, Kind},
+        stamp_names, statx_at,
+    };
     use crate::{
-        Address, Confined, Cursor, FileName, Journaled, Lost, Sandbox, Traced, Untraceable,
-        run_until_idle, threads::Threads,
+        Address, Command, Completion, Confine, Confined, Conn, Cursor, Done, Driver, Effect,
+        FileName, IoError, Journaled, Lost, Names, Sandbox, Stamp, Tag, Traced, Untraceable,
+        run_until_idle,
+        ok, some,
+        threads::Threads,
+        wait::{self, Clock, Deadline, Monotonic},
     };
 
     #[expect(
@@ -3152,20 +3254,20 @@ mod tests {
     /// handed out, one byte further is refused, never a pointer past the mapping.
     #[test]
     fn a_ring_offset_past_its_mapping_is_refused() {
-        let map = anonymous(4096).unwrap();
-        let last: *mut u32 = map.at(4092);
-        assert_eq!(last.addr() - map.at.addr(), 4092);
-        let past = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| map.at::<u32>(4093)));
-        assert!(past.is_err(), "a u32 at 4093 of 4096 bytes was handed out");
+        let map = ok(anonymous(4096));
+        let last: *mut u32 = ok(map.checked_at(4092));
+        assert_eq!(last.cast::<u8>(), map.at.wrapping_add(4092));
+        assert!(map.checked_at::<u32>(4096).is_err());
+        assert!(map.checked_at::<u32>(1).is_err());
     }
     #[test]
     fn as_threads_do() {
-        let file = FileName::new("vfs/journal").unwrap();
+        let file = some(FileName::new("vfs/journal"));
         fn script(driver: &mut impl Driver, file: &FileName) -> Vec<Done> {
             let mut effects =
                 vec![Effect::Append { file: file.clone(), bytes: b"one".to_vec(), tag: Tag(1) }];
             let mut seen = Vec::new();
-            run_until_idle(driver, &mut effects, |done, effects| {
+            ok(run_until_idle(driver, &mut effects, |done, effects| {
                 seen.push(done.done.clone());
                 match done.tag {
                     Tag(1) => effects.push(Effect::Sync { file: file.clone(), tag: Tag(2) }),
@@ -3183,22 +3285,22 @@ mod tests {
                     }
                     Tag(5) => effects.push(Effect::ReadAll { file: file.clone(), tag: Tag(6) }),
                     Tag(6) => effects.push(Effect::ReadAll {
-                        file: FileName::new("missing").unwrap(),
+                        file: some(FileName::new("missing")),
                         tag: Tag(7),
                     }),
                     Tag(7) => effects.push(Effect::Read {
-                        file: FileName::new("missing").unwrap(),
+                        file: some(FileName::new("missing")),
                         at: 0,
                         len: 1,
                         tag: Tag(8),
                     }),
-                    _ => {}
+                    Tag(_) => {}
                 }
-            }).expect("the effects end");
+            }));
             seen
         }
         let (ours, theirs) = (dir("uring"), dir("uring-threads"));
-        let ring = script(&mut Uring::new(&ours).unwrap(), &file);
+        let ring = script(&mut ok(Uring::new(&ours)), &file);
         let threads = script(&mut Threads::new(&theirs, 2), &file);
         assert_eq!(&ring[..7], &threads[..7]);
         assert_eq!(
@@ -3215,7 +3317,7 @@ mod tests {
         );
         assert!(matches!((&ring[7], &threads[7]), (Done::Failed(_), Done::Failed(_))));
         for it in [ours, theirs] {
-            std::fs::remove_dir_all(it).unwrap();
+            ok(std::fs::remove_dir_all(it));
         }
     }
 
@@ -3227,16 +3329,16 @@ mod tests {
     /// "opening .../run/stdout: No such file or directory".
     #[test]
     fn a_cut_after_its_directory_was_removed_makes_the_file_again() {
-        let file = FileName::new("build/run/stdout").unwrap();
+        let file = some(FileName::new("build/run/stdout"));
         fn script(driver: &mut impl Driver, root: &Path, file: &FileName) -> Vec<Done> {
             let mut seen = Vec::new();
             for round in 0..2u64 {
                 if round == 1 {
-                    std::fs::remove_dir_all(root.join("build")).unwrap();
+                    ok(std::fs::remove_dir_all(root.join("build")));
                 }
                 let mut effects =
                     vec![Effect::Truncate { file: file.clone(), len: 0, tag: Tag(10 * round + 1) }];
-                run_until_idle(driver, &mut effects, |done, effects| {
+                ok(run_until_idle(driver, &mut effects, |done, effects| {
                     if done.tag.0 % 10 == 1 {
                         let bytes = format!("round {round}").into_bytes();
                         effects.push(Effect::WriteAt {
@@ -3247,19 +3349,19 @@ mod tests {
                         });
                     }
                     seen.push(done.done);
-                }).expect("the effects end");
+                }));
             }
             seen
         }
         let (ours, theirs) = (dir("uring-cut-removed"), dir("uring-threads-cut-removed"));
-        let ring = script(&mut Uring::new(&ours).unwrap(), &ours, &file);
+        let ring = script(&mut ok(Uring::new(&ours)), &ours, &file);
         let threads = script(&mut Threads::new(&theirs, 2), &theirs, &file);
         let wanted = [Done::Truncated, Done::Written, Done::Truncated, Done::Written];
         assert_eq!(ring, wanted);
         assert_eq!(threads, wanted);
         for it in [ours, theirs] {
-            assert_eq!(std::fs::read(it.join(file.as_str())).unwrap(), b"round 1");
-            std::fs::remove_dir_all(it).unwrap();
+            assert_eq!(ok(std::fs::read(it.join(file.as_str()))), b"round 1");
+            ok(std::fs::remove_dir_all(it));
         }
     }
 
@@ -3269,16 +3371,15 @@ mod tests {
     #[test]
     fn a_sync_of_a_kept_file_removed_under_it_fails_naming_it() {
         let root = dir("uring-sync-removed");
-        let file = FileName::new("state/journal").unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        let file = some(FileName::new("state/journal"));
+        let mut driver = ok(Uring::new(&root));
         let mut seen = BTreeMap::new();
         let mut effects =
             vec![Effect::Append { file: file.clone(), bytes: b"one".to_vec(), tag: Tag(1) }];
-        run_until_idle(&mut driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done))
-        .expect("the effects end");
-        std::fs::remove_dir_all(root.join("state")).unwrap();
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done)));
+        ok(std::fs::remove_dir_all(root.join("state")));
         let mut effects = vec![Effect::Sync { file: file.clone(), tag: Tag(2) }];
-        run_until_idle(&mut driver, &mut effects, |done, effects| {
+        ok(run_until_idle(&mut driver, &mut effects, |done, effects| {
             if done.tag == Tag(2) {
                 effects.push(Effect::Append {
                     file: file.clone(),
@@ -3287,7 +3388,7 @@ mod tests {
                 });
             }
             _ = seen.insert(done.tag.0, done.done);
-        }).expect("the effects end");
+        }));
         assert_eq!(seen[&1], Done::Appended);
         let path = root.join("state/journal").display().to_string();
         assert!(
@@ -3296,8 +3397,8 @@ mod tests {
             seen[&2]
         );
         assert_eq!(seen[&3], Done::Appended);
-        assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ok(std::fs::read(&path)), b"two");
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// More requests than the ring holds, all in flight at once, each to its own file, with
@@ -3305,11 +3406,11 @@ mod tests {
     #[test]
     fn more_than_the_ring_holds() {
         let root = dir("uring-many");
-        let mut driver = Uring::new(&root).unwrap();
-        let count = ENTRIES as u64 * 4;
+        let mut driver = ok(Uring::new(&root));
+        let count = u64::from(ENTRIES) * 4;
         let mut effects: Vec<Effect> = (0..count)
             .map(|n| Effect::Append {
-                file: FileName::new(&format!("f/{}", n % 64)).unwrap(),
+                file: some(FileName::new(&format!("f/{}", n % 64))),
                 bytes: n.to_le_bytes().to_vec(),
                 tag: Tag(n),
             })
@@ -3320,24 +3421,24 @@ mod tests {
         }));
         let mut appended = 0;
         let mut fired = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| match done.done {
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| match done.done {
             Done::Appended => appended += 1,
             Done::Fired => fired.push(done.tag.0 - count),
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert_eq!((appended, fired), (count, vec![2, 1, 0]));
         let mut total = 0;
         for n in 0..64 {
-            total += std::fs::read(root.join(format!("f/{n}"))).unwrap().len();
+            total += ok(std::fs::read(root.join(format!("f/{n}")))).len();
         }
-        assert_eq!(total as u64, count * 8);
+        assert_eq!(crate::wide_len(total), count * 8);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     #[test]
     fn a_wait_ends_at_its_time() {
-        let mut driver = Uring::new(dir("uring-wait")).unwrap();
+        let mut driver = ok(Uring::new(dir("uring-wait")));
         let mut effects = vec![Effect::Timer { after: Duration::from_secs(60), tag: Tag(1) }];
         driver.submit(&mut effects);
         let began = Instant::now();
@@ -3356,7 +3457,7 @@ mod tests {
     /// kernel without PSI or that lets this user arm none, fails at once naming the file.
     #[test]
     fn a_memory_pressure_watch_stays_until_unwatched() {
-        let mut driver = Uring::new(dir("uring-pressure")).unwrap();
+        let mut driver = ok(Uring::new(dir("uring-pressure")));
         driver.submit(&mut vec![Effect::Pressure { tag: Tag(1) }]);
         let mut out = Vec::new();
         driver.poll(&mut out, Deadline::after(driver.now(), Duration::from_millis(20)));
@@ -3453,19 +3554,19 @@ mod tests {
             Effect::Timer { after: Duration::from_millis(50), tag: Tag(7) },
         ];
         let mut seen = BTreeMap::new();
-        run_until_idle(driver, &mut effects, |done, effects| {
+        ok(run_until_idle(driver, &mut effects, |done, effects| {
             if done.tag == Tag(7) {
                 effects.push(Effect::Kill { tag: Tag(3) });
             }
             seen.insert(done.tag.0, done.done);
-        }).expect("the effects end");
+        }));
         assert_eq!(driver.in_flight(), 0);
         seen
     }
 
     #[test]
     fn processes_end_as_on_threads() {
-        let ring = processes(&mut Uring::new(dir("uring-spawn")).unwrap());
+        let ring = processes(&mut ok(Uring::new(dir("uring-spawn"))));
         let exited = |tag: u64| match &ring[&tag] {
             Done::Exited(exit) => exit.clone(),
             other => panic!("{tag}: {other:?}"),
@@ -3501,23 +3602,23 @@ mod tests {
     struct Fake;
 
     fn fake_trace() -> Traced {
-        Traced {
-            files: vec![("/etc/hostname".into(), Some([7; 32])), ("/missing".into(), None)],
-            dirs: vec![("/usr".into(), [1; 32])],
-            env: vec![("HOME".into(), None)],
-            untraceable: vec![Untraceable::Clock],
-        }
+        ok(Traced::try_new(
+            [("/etc/hostname".into(), Some([7; 32])), ("/missing".into(), None)],
+            [("/usr".into(), [1; 32])],
+            [("HOME".into(), None)],
+            [Untraceable::Clock],
+        ))
     }
 
     impl Confine for Fake {
         fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir(), "{}", scratch.display());
-            Ok(Confined {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), format!("echo confined {}", command.args.len()).into()],
-                env: Vec::new(),
-                dir: "/".into(),
-            })
+            Confined::try_new(
+                "/bin/sh".into(),
+                ["-c".into(), format!("echo confined {}", command.args.len()).into()],
+                [],
+                "/".into(),
+            )
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
@@ -3530,7 +3631,7 @@ mod tests {
     #[test]
     fn a_confined_spawn_is_traced() {
         let root = dir("uring-confined");
-        let mut driver = Uring::new(&root).unwrap().confined(Arc::new(Fake));
+        let mut driver = ok(Uring::new(&root)).confined(Arc::new(Fake));
         let sandbox = Sandbox::On {
             read: vec!["/usr".into()],
             write: Vec::new(),
@@ -3543,15 +3644,14 @@ mod tests {
             tag: Tag(1),
         }];
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done)));
         let [Done::Exited(exit)] = &seen[..] else { panic!("{seen:?}") };
         assert_eq!(exit.stdout, b"confined 2\n");
         assert_eq!(exit.traced, Some(fake_trace()));
-        let left: Vec<_> = std::fs::read_dir(root.join(".blaze-spawn")).unwrap().collect();
+        let left: Vec<_> = ok(std::fs::read_dir(root.join(".blaze-spawn"))).collect();
         assert!(left.is_empty(), "{left:?}");
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A connection to the listen `Tag(1)`, submitted already, at `at`: a ping and a pong, each
@@ -3561,7 +3661,7 @@ mod tests {
         let mut seen: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         let (mut server, mut client, mut pinged) = (None, None, false);
         let mut effects = vec![Effect::Timer { after: Duration::from_millis(20), tag: Tag(2) }];
-        run_until_idle(driver, &mut effects, |done, effects| {
+        ok(run_until_idle(driver, &mut effects, |done, effects| {
             let tag = done.tag.0;
             let shown = match &done.done {
                 Done::Accepted { conn } => {
@@ -3626,7 +3726,7 @@ mod tests {
                 }
                 _ => {}
             }
-        }).expect("the effects end");
+        }));
         assert_eq!(driver.in_flight(), 0);
         seen
     }
@@ -3652,9 +3752,9 @@ mod tests {
 
     #[test]
     fn a_unix_socket_round_trip_as_on_threads() {
-        let at = Address::Unix(FileName::new("run/api.sock").unwrap());
+        let at = Address::Unix(some(FileName::new("run/api.sock")));
         let root = dir("uring-unix");
-        let mut ring = Uring::new(&root).unwrap();
+        let mut ring = ok(Uring::new(&root));
         ring.submit(&mut vec![Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
         assert_eq!(ring.in_flight(), 1);
         assert_eq!(ring.local_addr(Tag(1)), None);
@@ -3685,9 +3785,9 @@ mod tests {
         }
         fn foreign(planted: bool) -> Foreign {
             let root = dir(if planted { "uring-peer-planted" } else { "uring-peer" });
-            let mut ring = Uring::new(&root).unwrap();
+            let mut ring = ok(Uring::new(&root));
             ring.peers_unchecked = planted;
-            let at = Address::Unix(FileName::new("p.sock").unwrap());
+            let at = Address::Unix(some(FileName::new("p.sock")));
             ring.submit(&mut vec![Effect::Listen { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
             let own = blaze_sys::posix::thread::geteuid();
             let told = |ring: &mut Uring, uid: u32| {
@@ -3697,9 +3797,9 @@ mod tests {
             };
             told(&mut ring, own.wrapping_add(1));
             let socket = root.join("p.sock");
-            let mut peer = UnixStream::connect(&socket).unwrap();
-            peer.write_all(b"x").unwrap();
-            peer.set_nonblocking(true).unwrap();
+            let mut peer = ok(UnixStream::connect(&socket));
+            ok(peer.write_all(b"x"));
+            ok(peer.set_nonblocking(true));
             let mut out = Vec::new();
             let mut answer = [0u8; 1];
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -3721,12 +3821,12 @@ mod tests {
                 // The listen went on: a connection of its own user is accepted.
                 assert!(out.is_empty(), "a refused connection was told: {out:?}");
                 told(&mut ring, own);
-                let _ours = UnixStream::connect(&socket).unwrap();
+                let _ours = ok(UnixStream::connect(&socket));
                 poll_until(&mut ring, &mut out, |out| !out.is_empty());
                 assert!(matches!(&out[..], [Completion { tag: Tag(1), done: Done::Accepted { .. } }]), "{out:?}");
             }
             drop(ring);
-            std::fs::remove_dir_all(&root).unwrap();
+            ok(std::fs::remove_dir_all(&root));
             seen
         }
         assert_eq!(foreign(false), Foreign::ClosedUnread);
@@ -3735,11 +3835,11 @@ mod tests {
 
     #[test]
     fn a_tcp_round_trip() {
-        let mut ring = Uring::new(dir("uring-tcp")).unwrap();
-        let any = Address::Tcp("127.0.0.1:0".parse().unwrap());
+        let mut ring = ok(Uring::new(dir("uring-tcp")));
+        let any = Address::Tcp(ok("127.0.0.1:0".parse()));
         ring.submit(&mut vec![Effect::Listen { at: any, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }]);
         assert_eq!(ring.in_flight(), 1);
-        let at = ring.local_addr(Tag(1)).expect("listening");
+        let at = some(ring.local_addr(Tag(1)));
         assert_ne!(at.port(), 0);
         assert_eq!(round_trip(&mut ring, &Address::Tcp(at)), round_tripped());
         assert_eq!(ring.local_addr(Tag(1)), None);
@@ -3749,8 +3849,7 @@ mod tests {
         let (refusing, _held) = held_refusing_port();
         let mut effects = vec![Effect::Connect { at: Address::Tcp(refusing), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) }];
         let mut seen = Vec::new();
-        run_until_idle(&mut ring, &mut effects, |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut ring, &mut effects, |done, _| seen.push(done.done)));
         assert!(matches!(&seen[..], [Done::Failed(_)]), "{seen:?}");
     }
 
@@ -3772,18 +3871,18 @@ mod tests {
     ///   never handed out. A socket bound and never listening would not do here: xnu finds it,
     ///   sees `TCPS_CLOSED` and drops the SYN with no reset, so the connect hangs to its timeout.
     fn held_refusing_port() -> (core::net::SocketAddr, (std::net::TcpListener, std::net::TcpStream)) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = listener.local_addr().unwrap();
+        let listener = ok(std::net::TcpListener::bind("127.0.0.1:0"));
+        let to = ok(listener.local_addr());
         // A loopback connect to a listener completes in the kernel at once; the bound says so.
-        let client = std::net::TcpStream::connect_timeout(&to, Duration::from_secs(10)).unwrap();
-        (client.local_addr().unwrap(), (listener, client))
+        let client = ok(std::net::TcpStream::connect_timeout(&to, Duration::from_secs(10)));
+        (ok(client.local_addr()), (listener, client))
     }
 
     fn maps(driver: &mut impl Driver, root: &Path) -> BTreeMap<u64, String> {
-        std::fs::create_dir_all(root.join("store")).unwrap();
-        std::fs::write(root.join("store/pack"), b"packed").unwrap();
-        std::fs::write(root.join("store/empty"), b"").unwrap();
-        let name = |it: &str| FileName::new(it).unwrap();
+        ok(std::fs::create_dir_all(root.join("store")));
+        ok(std::fs::write(root.join("store/pack"), b"packed"));
+        ok(std::fs::write(root.join("store/empty"), b""));
+        let name = |it: &str| some(FileName::new(it));
         let whole = crate::Extent::Whole;
         let mut effects = vec![
             Effect::Map { file: name("store/pack"), extent: whole, tag: Tag(1) },
@@ -3802,16 +3901,16 @@ mod tests {
             },
         ];
         let mut seen = BTreeMap::new();
-        run_until_idle(driver, &mut effects, |done, _| {
+        ok(run_until_idle(driver, &mut effects, |done, _| {
             _ = seen.insert(done.tag.0, shown(&done.done))
-        }).expect("the effects end");
+        }));
         seen
     }
 
     #[test]
     fn a_mapping_is_the_file_as_on_threads() {
         let root = dir("uring-map");
-        let ours = maps(&mut Uring::new(&root).unwrap(), &root);
+        let ours = maps(&mut ok(Uring::new(&root)), &root);
         assert_eq!(
             ours,
             BTreeMap::from([
@@ -3833,11 +3932,11 @@ mod tests {
         let root = dir("uring-list");
         for file in ["tree/a", "tree/b/c", "tree/b/d/e"] {
             let path = root.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, file).unwrap();
+            ok(std::fs::create_dir_all(some(path.parent())));
+            ok(std::fs::write(path, file));
         }
-        let mut driver = Uring::new(&root).unwrap();
-        let name = |it: &str| FileName::new(it).unwrap();
+        let mut driver = ok(Uring::new(&root));
+        let name = |it: &str| some(FileName::new(it));
         let mut effects: Vec<Effect> =
             (0..16).map(|n| Effect::List { dir: name("tree").into(), tag: Tag(n) }).collect();
         effects.push(Effect::List { dir: name("missing").into(), tag: Tag(16) });
@@ -3866,7 +3965,7 @@ mod tests {
         assert_eq!(seen, expected);
         assert_eq!(driver.in_flight(), 1);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Dropping the driver with a process, a listen and a receive in flight kills the process
@@ -3874,8 +3973,8 @@ mod tests {
     #[test]
     fn a_driver_dropped_with_work_in_flight() {
         let root = dir("uring-drop");
-        let mut ring = Uring::new(&root).unwrap();
-        let at = Address::Unix(FileName::new("api.sock").unwrap());
+        let mut ring = ok(Uring::new(&root));
+        let at = Address::Unix(some(FileName::new("api.sock")));
         ring.submit(&mut vec![
             Effect::Spawn { command: sh("exec sleep 60", b""), tag: Tag(1) },
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -3887,19 +3986,18 @@ mod tests {
         let mut client = None;
         while client.is_none() && Instant::now() < deadline {
             ring.poll(&mut out, Deadline::after(ring.now(), Duration::from_millis(50)));
-            client = out.iter().find_map(|it| match it.done {
-                Done::Connected { conn } => Some(conn),
-                _ => None,
+            client = out.iter().find_map(|it| {
+                if let Done::Connected { conn } = it.done { Some(conn) } else { None }
             });
         }
-        let client = client.expect("connected");
+        let client = some(client);
         ring.submit(&mut vec![Effect::Recv {
             conn: client,
             most: 16,
             into: Vec::new(),
             tag: Tag(5),
         }]);
-        let pid = ring.spawns.get(ring.spawning[&Tag(1)]).expect("in flight").pid;
+        let pid = some(ring.spawns.get(ring.spawning[&Tag(1)])).pid;
         let began = Instant::now();
         drop(ring);
         assert!(began.elapsed() < LETTING_GO, "{:?}", began.elapsed());
@@ -3913,20 +4011,19 @@ mod tests {
     #[test]
     fn kept_files_are_registered() {
         let root = dir("uring-fixed");
-        let mut driver = Uring::new(&root).unwrap();
-        let name = |it: &str| FileName::new(it).unwrap();
+        let mut driver = ok(Uring::new(&root));
+        let name = |it: &str| some(FileName::new(it));
         let mut effects = vec![
             Effect::Append { file: name("a"), bytes: b"one".to_vec(), tag: Tag(1) },
             Effect::Append { file: name("b"), bytes: b"two".to_vec(), tag: Tag(2) },
         ];
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done)));
         assert_eq!(seen, [Done::Appended, Done::Appended]);
         let slot = |driver: &Uring, it: &str| {
-            driver.kept.get(driver.names[&name(it)]).expect("kept").fixed.slot
+            some(driver.kept.get(driver.names[&name(it)])).fixed.slot
         };
-        let (a, b) = (slot(&driver, "a").expect("a slot"), slot(&driver, "b").expect("a slot"));
+        let (a, b) = (some(slot(&driver, "a")), some(slot(&driver, "b")));
         assert!(a != b && a < driver.table.ours && b < driver.table.ours, "{a} {b}");
         let free = driver.table.free.borrow().len();
         let mut effects = vec![
@@ -3935,8 +4032,7 @@ mod tests {
         ];
         // Independent SQEs (Read on "a", Remove on "b") may complete in either order on io_uring.
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| seen.push((done.tag, done.done)))
-            .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push((done.tag, done.done))));
         seen.sort_by_key(|(tag, _)| *tag);
         assert_eq!(seen, [(Tag(3), Done::Read(b"one".to_vec())), (Tag(4), Done::Removed)]);
         // The slot is emptied through the ring, a close no effect waits for.
@@ -3946,7 +4042,7 @@ mod tests {
         }
         assert_eq!((driver.table.free.borrow().len(), driver.closes), (free + 1, 0));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The kernel's submission thread sleeps once idle; a request written after is still
@@ -3954,8 +4050,8 @@ mod tests {
     #[test]
     fn a_sleeping_submission_thread_is_woken() {
         let root = dir("uring-sqpoll");
-        let mut driver = Uring::new(&root).unwrap();
-        let file = FileName::new("log").unwrap();
+        let mut driver = ok(Uring::new(&root));
+        let file = some(FileName::new("log"));
         for n in 0..3u8 {
             blaze_spin::SpinWait::within(
                 "the submission thread to sleep, past its idle time",
@@ -3966,14 +4062,13 @@ mod tests {
             let mut effects =
                 vec![Effect::Append { file: file.clone(), bytes: vec![n], tag: Tag(n.into()) }];
             let mut seen = Vec::new();
-            run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done))
-            .expect("the effects end");
+            ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done)));
             assert_eq!(seen, [Done::Appended]);
             assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
         }
-        assert_eq!(std::fs::read(root.join("log")).unwrap(), [0, 1, 2]);
+        assert_eq!(ok(std::fs::read(root.join("log"))), [0, 1, 2]);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The invariant: a [`crate::Waker`]'s wake ends the poll under way while the ring's thread
@@ -3995,9 +4090,9 @@ mod tests {
         /// How long the waking thread lets the parked thread get into `io_uring_enter`.
         const SETTLE: Duration = Duration::from_millis(100);
         let root = dir("uring-wake");
-        std::fs::create_dir_all(&root).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
-        let waker = driver.waker().expect("the ring driver has a waker");
+        ok(std::fs::create_dir_all(&root));
+        let mut driver = ok(Uring::new(&root));
+        let waker = some(driver.waker());
         for timer_in_flight in [false, true] {
             if timer_in_flight {
                 let mut effects = vec![Effect::Timer { after: BOUND * 2, tag: Tag(1) }];
@@ -4011,19 +4106,18 @@ mod tests {
                     parked.parked.load(Ordering::SeqCst)
                 });
                 let clock = Monotonic::new();
-                wait::sleep_until(
+                ok(wait::sleep_until(
                     "the parked ring's thread to enter the kernel",
                     Deadline::after(clock.now(), SETTLE),
                     &clock,
-                )
-                .unwrap();
+                ));
                 waker.wake();
             });
             let began = Instant::now();
             let mut out = Vec::new();
             driver.poll(&mut out, Deadline::after(driver.now(), BOUND));
             let waited = began.elapsed();
-            waking.join().expect("the waking thread saw the ring's thread park, and woke it");
+            ok(waking.join());
             assert!(out.is_empty(), "a wake completes nothing: {out:?}");
             assert!(
                 waited >= SETTLE && waited < BOUND / 2,
@@ -4031,7 +4125,7 @@ mod tests {
             );
         }
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The invariant: a write at an offset goes through the page cache whatever its size and
@@ -4044,21 +4138,21 @@ mod tests {
     fn a_write_at_an_offset_goes_through_the_page_cache() {
         const RUN: usize = 8 << 20;
         let root = dir("uring-buffered-runs");
-        std::fs::create_dir_all(root.join("build")).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
-        let image = FileName::new("build/image").unwrap();
+        ok(std::fs::create_dir_all(root.join("build")));
+        let mut driver = ok(Uring::new(&root));
+        let image = some(FileName::new("build/image"));
         let count = 3;
-        let bytes = |n: usize| -> Vec<u8> { (0..RUN).map(|at| (at * 31 + n * 7) as u8).collect() };
-        std::fs::write(root.join("build/image"), b"").unwrap();
+        let bytes = |n: usize| -> Vec<u8> { (0..RUN).map(|at| (at * 31 + n * 7).to_le_bytes()[0]).collect() };
+        ok(std::fs::write(root.join("build/image"), b""));
         let mut effects: Vec<Effect> = (0..count)
             .map(|n| Effect::WriteAt {
                 file: image.clone(),
-                at: (n * RUN) as u64,
+                at: crate::wide_len(n * RUN),
                 bytes: bytes(n),
-                tag: Tag(n as u64),
+                tag: Tag(crate::wide_len(n)),
             })
             .collect();
-        let odd = (count * RUN) as u64 + 7;
+        let odd = crate::wide_len(count * RUN) + 7;
         effects.push(Effect::WriteAt {
             file: image.clone(),
             at: odd,
@@ -4073,20 +4167,19 @@ mod tests {
         assert_eq!(writes.len(), count + 1);
         for id in writes {
             let mut sqes = [Sqe::default(); ops::LINKS];
-            let n = driver.path_sqes(id, &mut sqes);
+            let n = some(driver.path_sqes(id, &mut sqes));
             assert_eq!(around_the_cache(&sqes[..n]), None);
         }
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done)));
         assert_eq!(seen, vec![Done::Written; count + 1]);
-        let file = std::fs::read(root.join("build/image")).unwrap();
+        let file = ok(std::fs::read(root.join("build/image")));
         for n in 0..count {
             assert!(file[n * RUN..(n + 1) * RUN] == bytes(n), "run {n}");
         }
-        assert!(file[odd as usize..].iter().all(|&it| it == 9));
+        assert!(file[ok(usize::try_from(odd))..].iter().all(|&it| it == 9));
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Which of a request's `sqes` goes around the page cache, and how: an open with
@@ -4125,10 +4218,10 @@ mod tests {
     #[test]
     fn one_receive_takes_many_messages_through_few_buffers() {
         let root = dir("uring-multishot");
-        let mut ring = Uring::new(&root).unwrap();
-        let at = Address::Unix(FileName::new("s.sock").unwrap());
-        let message = |n: usize| -> Vec<u8> { (0..4096).map(|at| (at + n) as u8).collect() };
-        let messages = 4 * RECV_BUFFERS as usize * RECV_BUFFER / 4096;
+        let mut ring = ok(Uring::new(&root));
+        let at = Address::Unix(some(FileName::new("s.sock")));
+        let message = |n: usize| -> Vec<u8> { (0..4096).map(|at| (at + n).to_le_bytes()[0]).collect() };
+        let messages = 4 * usize::from(RECV_BUFFERS) * RECV_BUFFER / 4096;
         let mut effects = vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -4136,7 +4229,7 @@ mod tests {
         let (mut server, mut client) = (None, None);
         let (mut sent, mut got) = (0, Vec::new());
         let mut tag = 10;
-        run_until_idle(&mut ring, &mut effects, |done, effects| {
+        ok(run_until_idle(&mut ring, &mut effects, |done, effects| {
             let mut next = || {
                 tag += 1;
                 Tag(tag)
@@ -4180,14 +4273,14 @@ mod tests {
                     effects.push(Effect::Unlisten { tag: Tag(1) });
                 }
             }
-        }).expect("the effects end");
+        }));
         assert_eq!(sent, messages);
         let wanted: Vec<u8> = (0..messages).flat_map(message).collect();
         assert!(got == wanted, "{} bytes of {}", got.len(), wanted.len());
         assert_eq!(ring.in_flight(), 0);
         assert!(ring.conns.is_empty());
         drop(ring);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A whole file's write is one linked chain: written, synced, renamed over the old and the
@@ -4196,20 +4289,20 @@ mod tests {
     #[test]
     fn a_linked_write_whose_rename_fails_leaves_the_old() {
         let root = dir("uring-linked");
-        std::fs::create_dir_all(root.join("out/blocked")).unwrap();
-        std::fs::write(root.join("out/blocked/kept"), b"old").unwrap();
-        std::fs::write(root.join("out/file"), b"old").unwrap();
-        let mut driver = Uring::new(&root).unwrap();
-        let name = |it: &str| FileName::new(it).unwrap();
+        ok(std::fs::create_dir_all(root.join("out/blocked")));
+        ok(std::fs::write(root.join("out/blocked/kept"), b"old"));
+        ok(std::fs::write(root.join("out/file"), b"old"));
+        let mut driver = ok(Uring::new(&root));
+        let name = |it: &str| some(FileName::new(it));
         let mut effects = vec![
             Effect::Write { file: name("out/blocked"), bytes: b"new".to_vec(), tag: Tag(1) },
             Effect::Write { file: name("out/file"), bytes: vec![5; 3 << 20], tag: Tag(2) },
             Effect::Write { file: name("out/fresh"), bytes: Vec::new(), tag: Tag(3) },
         ];
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| {
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| {
             _ = seen.insert(done.tag.0, shown(&done.done))
-        }).expect("the effects end");
+        }));
         assert_eq!(
             seen,
             BTreeMap::from([
@@ -4218,12 +4311,11 @@ mod tests {
                 (3, "Written".to_owned())
             ])
         );
-        assert_eq!(std::fs::read(root.join("out/blocked/kept")).unwrap(), b"old");
-        assert_eq!(std::fs::read(root.join("out/file")).unwrap(), vec![5; 3 << 20]);
-        assert_eq!(std::fs::read(root.join("out/fresh")).unwrap(), b"");
-        let mut left: Vec<String> = std::fs::read_dir(root.join("out"))
-            .unwrap()
-            .map(|it| it.unwrap().file_name().to_string_lossy().into_owned())
+        assert_eq!(ok(std::fs::read(root.join("out/blocked/kept"))), b"old");
+        assert_eq!(ok(std::fs::read(root.join("out/file"))), vec![5; 3 << 20]);
+        assert_eq!(ok(std::fs::read(root.join("out/fresh"))), b"");
+        let mut left: Vec<String> = ok(std::fs::read_dir(root.join("out")))
+            .map(|it| ok(it).file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
         assert_eq!(left, ["blocked", "file", "fresh"]);
@@ -4232,14 +4324,14 @@ mod tests {
             Effect::Rename { from: name("out/missing"), to: name("out/other"), tag: Tag(5) },
         ];
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| {
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| {
             _ = seen.insert(done.tag.0, shown(&done.done))
-        }).expect("the effects end");
+        }));
         assert_eq!(seen, BTreeMap::from([(4, "Renamed".to_owned()), (5, "failed".to_owned())]));
-        assert_eq!(std::fs::read(root.join("moved/file")).unwrap().len(), 3 << 20);
+        assert_eq!(ok(std::fs::read(root.join("moved/file"))).len(), 3 << 20);
         assert!(!root.join("out/file").exists());
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// `files` files of 8 bytes in directories of 100 under `src`, one of them executable; a
@@ -4252,20 +4344,20 @@ mod tests {
         let mut names = Names::default();
         for n in 0..files {
             if n % 100 == 0 {
-                std::fs::create_dir_all(root.join(format!("src/d{}", n / 100))).unwrap();
+                ok(std::fs::create_dir_all(root.join(format!("src/d{}", n / 100))));
             }
             let name = format!("src/d{}/f{n}.rs", n / 100);
-            std::fs::write(root.join(&name), (n as u64).to_le_bytes()).unwrap();
+            ok(std::fs::write(root.join(&name), crate::wide_len(n).to_le_bytes()));
             assert!(names.push_str(&name));
         }
-        std::os::unix::fs::symlink("d0/f0.rs", root.join("src/link")).unwrap();
-        std::os::unix::fs::symlink("nowhere", root.join("src/dangling")).unwrap();
-        std::os::unix::fs::symlink("d0", root.join("src/via")).unwrap();
-        crate::fs::set_mode(&root.join("src/d0/f1.rs"), 0o755).unwrap();
-        std::fs::write(root.join("top.rs"), b"top").unwrap();
-        std::fs::create_dir_all(root.join("src/sealed")).unwrap();
-        std::fs::write(root.join("src/sealed/inside.rs"), b"in").unwrap();
-        crate::fs::set_mode(&root.join("src/sealed"), 0o111).unwrap();
+        ok(std::os::unix::fs::symlink("d0/f0.rs", root.join("src/link")));
+        ok(std::os::unix::fs::symlink("nowhere", root.join("src/dangling")));
+        ok(std::os::unix::fs::symlink("d0", root.join("src/via")));
+        ok(crate::fs::set_mode(&root.join("src/d0/f1.rs"), 0o755));
+        ok(std::fs::write(root.join("top.rs"), b"top"));
+        ok(std::fs::create_dir_all(root.join("src/sealed")));
+        ok(std::fs::write(root.join("src/sealed/inside.rs"), b"in"));
+        ok(crate::fs::set_mode(&root.join("src/sealed"), 0o111));
         let others = [
             "src",
             "src/d0",
@@ -4288,8 +4380,8 @@ mod tests {
 
     /// Removes what [`sweep_tree`] made.
     fn unsweep(root: &Path) {
-        crate::fs::set_mode(&root.join("src/sealed"), 0o755).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        ok(crate::fs::set_mode(&root.join("src/sealed"), 0o755));
+        ok(std::fs::remove_dir_all(root));
     }
 
     const GONE: [&str; 5] = [
@@ -4309,12 +4401,11 @@ mod tests {
         let root = dir("uring-stamp");
         let names = sweep_tree(&root, 10_000);
         assert!(names.len() > 8 * STAMP_CHUNK);
-        let reference = crate::fs::stamps(&root, &names).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        let reference = ok(crate::fs::stamps(&root, &names));
+        let mut driver = ok(Uring::new(&root));
         let mut effects = vec![Effect::Stamp { files: names.clone(), tag: Tag(1) }];
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done)));
         let [Completion { tag: Tag(1), done: Done::Stamped(stamps) }] = &seen[..] else {
             panic!("{seen:?}")
         };
@@ -4322,7 +4413,7 @@ mod tests {
         for (at, (ours, theirs)) in stamps.iter().zip(&reference).enumerate() {
             assert_eq!(ours, theirs, "{}", names.get(at));
         }
-        let of = |name: &str| stamps[names.iter().position(|it| it == name).expect("stamped")];
+        let of = |name: &str| stamps[some(names.iter().position(|it| it == name))];
         assert_eq!(stamps.iter().filter(|it| it.is_file()).count(), 10_000 + OTHER_FILES);
         assert!(stamps.iter().all(|it| !it.is_unknown()));
         assert!(of("src").is_dir() && of("src/d0").is_dir() && of("src/sealed").is_dir());
@@ -4361,12 +4452,11 @@ mod tests {
             Arc::new(names)
         };
         let started = |driver: &Uring| driver.stampers.as_ref().map_or(0, Stampers::started);
-        let mut driver = Uring::new(&root).unwrap();
+        let mut driver = ok(Uring::new(&root));
         let ask = |driver: &mut Uring, effect: Effect| {
             let mut effects = vec![effect];
             let mut seen = Vec::new();
-            run_until_idle(driver, &mut effects, |done, _| seen.push(done))
-                .expect("the effects end");
+            ok(run_until_idle(driver, &mut effects, |done, _| seen.push(done)));
             let [Completion { done: Done::Stamped(_) | Done::Entries(_), .. }] = &seen[..] else {
                 panic!("{seen:?}")
             };
@@ -4376,16 +4466,16 @@ mod tests {
         assert_eq!(started(&driver), 0, "a sweep of no names, answered on the ring");
         ask(&mut driver, Effect::Stamp { files: first(1), tag: Tag(2) });
         assert_eq!(started(&driver), 1, "a sweep of one name");
-        let src = || FileName::new("src/d0").unwrap().into();
+        let src = || some(FileName::new("src/d0")).into();
         ask(&mut driver, Effect::Entries { dir: src(), tag: Tag(3) });
         assert_eq!(started(&driver), 1, "a listing, on stamper 0");
         ask(&mut driver, Effect::Entries { dir: src(), tag: Tag(4) });
         assert_eq!(started(&driver), 2.min(cores), "a second listing, on stamper 1");
         ask(&mut driver, Effect::Stamp { files: first(3 * STAMP_CHUNK), tag: Tag(5) });
         assert_eq!(started(&driver), 3.min(cores), "a sweep of three chunks");
-        assert!(tree.len().div_ceil(STAMP_CHUNK) >= 64, "chunks for 64 cores");
+        assert!(crate::chunks_for(tree.len(), STAMP_CHUNK) >= 64, "chunks for 64 cores");
         ask(&mut driver, Effect::Stamp { files: Arc::clone(&tree), tag: Tag(6) });
-        assert_eq!(started(&driver), tree.len().div_ceil(STAMP_CHUNK).min(cores), "every chunk");
+        assert_eq!(started(&driver), crate::chunks_for(tree.len(), STAMP_CHUNK).min(cores), "every chunk");
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
         unsweep(&root);
@@ -4399,8 +4489,8 @@ mod tests {
     fn a_sweep_allocates_per_sweep_not_per_name() {
         let root = dir("uring-stamp-alloc");
         let names = sweep_tree(&root, 2_000);
-        let fd = open_dir(&root).unwrap();
-        let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX as usize);
+        let fd = ok(open_dir(&root));
+        let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX.unsigned_abs().to_usize());
         let mut stamps = vec![Stamp::UNKNOWN; names.len()];
         blaze_alloc_count::assert_at_most(0, "stamp_names", || {
             stamp_names(fd.as_raw_fd(), &names, 0..names.len(), &mut parent, |at, stamp| {
@@ -4408,7 +4498,7 @@ mod tests {
             });
         });
         assert!(stamps.iter().all(|it| !it.is_unknown()));
-        let mut driver = Uring::new(&root).unwrap();
+        let mut driver = ok(Uring::new(&root));
         for round in 0..3 {
             let mut effects = Vec::with_capacity(1);
             effects.push(Effect::Stamp { files: names.clone(), tag: Tag(round) });
@@ -4420,26 +4510,26 @@ mod tests {
                 }),
             }
             let mut seen = 0;
-            run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
+            ok(run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
                 assert!(matches!(done.done, Done::Stamped(_)), "{done:?}");
                 seen += 1;
-            }).expect("the effects end");
+            }));
             assert_eq!(seen, 1);
         }
         for round in 0..3 {
             let mut effects = Vec::with_capacity(1);
             effects.push(Effect::Entries {
-                dir: FileName::new("src/d0").unwrap().into(),
+                dir: some(FileName::new("src/d0")).into(),
                 tag: Tag(10 + round),
             });
             blaze_alloc_count::assert_at_most(1, "submitting a listing", || {
                 driver.submit(&mut effects)
             });
             let mut seen = 0;
-            run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
+            ok(run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
                 assert!(matches!(done.done, Done::Entries(_)), "{done:?}");
                 seen += 1;
-            }).expect("the effects end");
+            }));
             assert_eq!(seen, 1);
         }
         drop(driver);
@@ -4457,14 +4547,16 @@ mod tests {
         for at in (0..names.len()).rev() {
             assert!(reversed.push_str(names.get(at)));
         }
-        let reference = crate::fs::stamps(&root, &names).unwrap();
-        let src: crate::DirName = FileName::new("src").unwrap().into();
-        let entries = crate::fs::entries(&root.join("src"), &src).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        let reference = ok(crate::fs::stamps(&root, &names));
+        let src: crate::DirName = some(FileName::new("src")).into();
+        let entries = ok(crate::fs::entries(&root.join("src"), &src));
+        let mut invalid = Names::default();
+        invalid.push_checked("../outside");
+        let mut driver = ok(Uring::new(&root));
         let mut effects = vec![
             Effect::Stamp { files: names.clone(), tag: Tag(1) },
             Effect::Append {
-                file: FileName::new("log").unwrap(),
+                file: some(FileName::new("log")),
                 bytes: b"x".to_vec(),
                 tag: Tag(2),
             },
@@ -4472,15 +4564,16 @@ mod tests {
             Effect::Stamp { files: Arc::default(), tag: Tag(4) },
             Effect::Timer { after: Duration::from_millis(1), tag: Tag(5) },
             Effect::Entries { dir: src, tag: Tag(6) },
-            Effect::Entries { dir: FileName::new("src/missing").unwrap().into(), tag: Tag(7) },
+            Effect::Entries { dir: some(FileName::new("src/missing")).into(), tag: Tag(7) },
+            Effect::Stamp { files: Arc::new(invalid), tag: Tag(8) },
         ];
         driver.submit(&mut effects);
-        assert_eq!(driver.in_flight(), 7);
+        assert_eq!(driver.in_flight(), 8);
         assert_eq!(driver.offload.out, 4, "two sweeps and two listings off the ring");
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
+        ok(run_until_idle(&mut driver, &mut Vec::new(), |done, _| {
             _ = seen.insert(done.tag.0, done.done)
-        }).expect("the effects end");
+        }));
         assert!(seen[&1] == Done::Stamped(reference.clone()), "the first sweep");
         let mut backwards = reference;
         backwards.reverse();
@@ -4490,15 +4583,15 @@ mod tests {
         assert_eq!(seen[&5], Done::Fired);
         assert_eq!(seen[&6], Done::Entries(Box::new(entries)));
         assert!(matches!(&seen[&7], Done::Failed(_)), "{:?}", seen[&7]);
+        assert!(matches!(&seen[&8], Done::Failed(IoError(why)) if why.contains("invalid stamp name")));
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
 
         let nowhere = dir("uring-stamp-no-root");
-        let mut driver = Uring::new(&nowhere).unwrap();
+        let mut driver = ok(Uring::new(&nowhere));
         let mut effects = vec![Effect::Stamp { files: names, tag: Tag(1) }];
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| seen.push(done.done)));
         let [Done::Failed(why)] = &seen[..] else { panic!("{seen:?}") };
         assert!(why.0.contains(&*nowhere.to_string_lossy()), "{why}");
         unsweep(&root);
@@ -4513,16 +4606,16 @@ mod tests {
     fn a_sweep_of_100k_names_is_within_the_restart_budget() {
         let root = dir("uring-stamp-bench");
         let names = sweep_tree(&root, 100_000);
-        let mut driver = Uring::new(&root).unwrap();
+        let mut driver = ok(Uring::new(&root));
         let mut best = Duration::MAX;
         for round in 0..6 {
             let began = Instant::now();
             let mut effects = vec![Effect::Stamp { files: names.clone(), tag: Tag(round) }];
             let mut stamped = 0;
-            run_until_idle(&mut driver, &mut effects, |done, _| match done.done {
+            ok(run_until_idle(&mut driver, &mut effects, |done, _| match done.done {
                 Done::Stamped(stamps) => stamped = stamps.len(),
                 other => panic!("{other:?}"),
-            }).expect("the effects end");
+            }));
             assert_eq!(stamped, names.len());
             // The first warms the caches, as a daemon's earlier life has.
             if round > 0 {
@@ -4530,9 +4623,9 @@ mod tests {
             }
         }
         let began = Instant::now();
-        crate::fs::stamps(&root, &names).unwrap();
+        ok(crate::fs::stamps(&root, &names));
         let threads = began.elapsed();
-        let dir = open_dir(&root).unwrap();
+        let dir = ok(open_dir(&root));
         let mut one = Duration::MAX;
         for _ in 0..3 {
             let began = Instant::now();
@@ -4542,7 +4635,7 @@ mod tests {
             one = one.min(began.elapsed());
         }
         let cores = std::thread::available_parallelism().map_or(1, |it| it.get());
-        let light = one / cores as u32;
+        let light = one / ok(u32::try_from(cores));
         eprintln!(
             "100 000 names: the stampers {best:?}, the speed of light {light:?} ({one:?} on one \
              core of {cores}), the reference on threads {threads:?}"
@@ -4564,9 +4657,9 @@ mod tests {
     fn a_look_under_a_starting_watch_waits_for_its_walk() {
         fn in_place_at_stat(holds_nothing: bool) -> bool {
             let root = dir(&format!("uring-starting-{holds_nothing}"));
-            std::fs::create_dir_all(root.join("src/deep")).unwrap();
-            let src = FileName::new("src").unwrap();
-            let mut driver = Uring::new(&root).unwrap();
+            ok(std::fs::create_dir_all(root.join("src/deep")));
+            let src = some(FileName::new("src"));
+            let mut driver = ok(Uring::new(&root));
             let (open, gate) = crate::chan::unbounded();
             driver.walk_gate = Some(gate);
             crate::watch::FANOTIFY_REFUSED.set(true);
@@ -4584,7 +4677,7 @@ mod tests {
             // through. A stat not held is answered with the gate shut, so before the walk.
             let held = driver.held.iter().any(|it| it.tag() == Tag(2));
             if held {
-                open.send(()).unwrap();
+                ok(open.send(()));
             }
             let (mut out, mut at_stat) = (Vec::new(), None);
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -4605,21 +4698,153 @@ mod tests {
             drop(open);
             crate::watch::HOLDS_NOTHING.set(false);
             let mut ended = false;
-            run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(1) }], |it, _| {
+            ok(run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(1) }], |it, _| {
                 match (it.tag.0, it.done) {
                     (1, Done::Unwatched) => ended = true,
                     (1, Done::Changed { .. }) => {}
                     other => panic!("{other:?}"),
                 }
-            })
-            .expect("the effects end");
+            }));
             assert!(ended && driver.in_flight() == 0);
             drop(driver);
-            std::fs::remove_dir_all(root).unwrap();
-            at_stat.expect("polled until the stat came")
+            ok(std::fs::remove_dir_all(root));
+            some(at_stat)
         }
         assert!(in_place_at_stat(false), "the stat was answered before the watch was in place");
         assert!(!in_place_at_stat(true), "the control was not caught");
+    }
+
+    /// Keep the walker under the test's control. Starts occupy their slots until the test
+    /// supplies a result. No worker thread can complete a grow incidentally.
+    fn controlled_walker(root: &Path, starts: usize) -> (Uring, crate::chan::Receiver<Walking>) {
+        ok(std::fs::create_dir_all(root));
+        let mut driver = ok(Uring::new(root));
+        let (inbox, jobs) = crate::chan::bounded(STARTS);
+        let (_told, done) = crate::chan::bounded(STARTS);
+        driver.walker = Some(Walker { inbox, done });
+        for n in 0..starts {
+            driver.starting.insert(
+                Tag(crate::wide_len(n)),
+                Starting {
+                    dir: some(FileName::new("starting")),
+                    first: None,
+                    flushes: Vec::new(),
+                    stop: false,
+                },
+            );
+        }
+        (driver, jobs)
+    }
+
+    fn pending_watch(driver: &mut Uring, name: &str) -> Handle<Watching> {
+        let dir = some(FileName::new(name));
+        let path = driver.root.join(name);
+        ok(std::fs::create_dir(&path));
+        crate::watch::FANOTIFY_REFUSED.set(true);
+        let tree = crate::watch::Tree::reusing(None, &driver.root, &dir, true);
+        crate::watch::FANOTIFY_REFUSED.set(false);
+        let mut tree = ok(tree);
+        ok(std::fs::create_dir(path.join("new")));
+        let mut buffer = driver.buffer();
+        ok(tree.drain(&mut buffer, |_| {}));
+        assert!(tree.pending());
+        driver.watchings.insert(Watching {
+            tree,
+            buffer,
+            stopping: false,
+            queued: false,
+            flushes: Vec::new(),
+            journal: None,
+        })
+    }
+
+    #[test]
+    fn a_watch_tag_is_reserved_from_start_to_end() {
+        fn reject_duplicates(driver: &mut Uring, tag: Tag) {
+            let other = some(FileName::new("other"));
+            let error = driver.watch(tag, other, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(driver.pressure(tag).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+
+        let root = dir("uring-duplicate-watch");
+        let (mut driver, jobs) = controlled_walker(&root, 0);
+        let tag = Tag(1);
+        ok(std::fs::create_dir(root.join("src")));
+        crate::watch::FANOTIFY_REFUSED.set(true);
+        let start = driver.watch(tag, some(FileName::new("src")), None);
+        crate::watch::FANOTIFY_REFUSED.set(false);
+        ok(start);
+        reject_duplicates(&mut driver, tag);
+        assert_eq!(some(driver.starting.get(&tag)).dir.as_str(), "src");
+        let Ok(Walking::Start(original, walk)) = jobs.try_recv() else {
+            panic!("expected the original watch's start")
+        };
+        assert_eq!(original, tag);
+        driver.started.push(Started { tag, tree: walk.run(&root) });
+        driver.put_in_place();
+        let id = *some(driver.watches.get(&tag));
+        reject_duplicates(&mut driver, tag);
+        assert_eq!(driver.watches.get(&tag), Some(&id));
+        assert!(jobs.try_recv().is_err());
+        drop(driver);
+        ok(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn a_start_releases_its_slot_to_growth_without_a_grow_completion() {
+        let root = dir("uring-start-to-grow");
+        let (mut driver, jobs) = controlled_walker(&root, STARTS);
+        let watch = pending_watch(&mut driver, "src");
+        driver.grow(Tag(100), watch);
+        assert_eq!(driver.ungrown.len(), 1);
+        assert_eq!(driver.grows_out, 0);
+        driver.started.push(Started { tag: Tag(0), tree: Err(io::Error::other("start failed")) });
+        driver.put_in_place();
+        assert!(driver.ungrown.is_empty());
+        assert_eq!(driver.grows_out, 1);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Walking::Grow(Tag(100), bits, _)) if bits == watch.to_bits()
+        ));
+        drop(driver);
+        ok(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn queued_growth_is_fifo_and_unique_per_watch_generation() {
+        let root = dir("uring-grow-fifo");
+        let (mut driver, jobs) = controlled_walker(&root, STARTS);
+        let old = pending_watch(&mut driver, "old");
+        driver.grow(Tag(100), old);
+        drop(some(driver.watchings.remove(old)));
+        let next = pending_watch(&mut driver, "next");
+        assert_eq!(old.index(), next.index());
+        assert_ne!(old.generation(), next.generation());
+        let first = pending_watch(&mut driver, "first");
+        driver.grow(Tag(101), first);
+        driver.grow(Tag(100), next);
+        driver.grow(Tag(101), first);
+        assert_eq!(driver.ungrown.len(), 3);
+        // Popping the stale entry and the first live entry must leave the tail in place.
+        let tail: *const (Tag, Handle<Watching>) = some(driver.ungrown.back());
+        driver.started.push(Started { tag: Tag(0), tree: Err(io::Error::other("start failed")) });
+        driver.put_in_place();
+        assert_eq!(driver.ungrown.len(), 1);
+        assert_eq!(some(driver.ungrown.front()) as *const _, tail);
+        let Ok(Walking::Grow(tag, watching, grow)) = jobs.try_recv() else {
+            panic!("the oldest live watch did not grow")
+        };
+        assert_eq!((tag, watching), (Tag(101), first.to_bits()));
+        driver.merge(Grown { tag, watching, grown: grow.refused(io::Error::other("walk failed")) });
+        assert!(driver.ungrown.is_empty());
+        assert_eq!(driver.grows_out, 1);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Walking::Grow(Tag(100), bits, _)) if bits == next.to_bits()
+        ));
+        drop(driver);
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// The invariant (`crate::watch`, "A directory made in"): under inotify a directory made
@@ -4662,43 +4887,42 @@ mod tests {
         }
         fn heard_it(drops_found: bool) -> bool {
             let root = dir(&format!("uring-grow-{drops_found}"));
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            let file = FileName::new("src/new/deeper/lib.rs").unwrap();
-            let mut driver = Uring::new(&root).unwrap();
+            ok(std::fs::create_dir_all(root.join("src")));
+            let file = some(FileName::new("src/new/deeper/lib.rs"));
+            let mut driver = ok(Uring::new(&root));
             let (open, gate) = crate::chan::unbounded();
             driver.walk_gate = Some(gate);
             crate::watch::FANOTIFY_REFUSED.set(true);
             crate::watch::GROW_DROPS_FOUND.set(drops_found);
-            driver.submit(&mut vec![Effect::Watch { dir: FileName::new("src").unwrap(), tag: Tag(1) }]);
+            driver.submit(&mut vec![Effect::Watch { dir: some(FileName::new("src")), tag: Tag(1) }]);
             crate::watch::FANOTIFY_REFUSED.set(false);
             // The start's walk through; the watch is in place once a flush after it is answered.
-            open.send(()).unwrap();
+            ok(open.send(()));
             let mut heard = Vec::new();
             flush(&mut driver, Tag(2), &mut heard);
-            std::fs::create_dir(root.join("src/new")).unwrap();
-            let new = FileName::new("src/new").unwrap();
+            ok(std::fs::create_dir(root.join("src/new")));
+            let new = some(FileName::new("src/new"));
             poll_heard(&mut driver, &mut heard, |_, heard| heard.contains(&new));
             assert_eq!(driver.grows_out, 1, "the new directory's grow is out, at the gate");
             // Made while `src/new` has no watch: the grow waits at the gate.
-            std::fs::create_dir(root.join("src/new/deeper")).unwrap();
-            std::fs::write(root.join(file.as_str()), b"fn f() {}").unwrap();
-            open.send(()).unwrap();
+            ok(std::fs::create_dir(root.join("src/new/deeper")));
+            ok(std::fs::write(root.join(file.as_str()), b"fn f() {}"));
+            ok(open.send(()));
             flush(&mut driver, Tag(3), &mut heard);
             let told = heard.contains(&file);
             crate::watch::GROW_DROPS_FOUND.set(false);
             drop(open);
             let mut ended = false;
-            run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(1) }], |it, _| {
+            ok(run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(1) }], |it, _| {
                 match (it.tag.0, it.done) {
                     (1, Done::Unwatched) => ended = true,
                     (1, Done::Changed { .. }) => {}
                     other => panic!("{other:?}"),
                 }
-            })
-            .expect("the effects end");
+            }));
             assert!(ended && driver.in_flight() == 0);
             drop(driver);
-            std::fs::remove_dir_all(root).unwrap();
+            ok(std::fs::remove_dir_all(root));
             told
         }
         assert!(
@@ -4715,9 +4939,9 @@ mod tests {
     fn a_journal_tells_what_is_lost_then_what_is_written() {
         for (since, lost) in [(Cursor::Sim { journal: 1, next: 9 }, true), (Cursor::None, false)] {
             let root = dir("uring-journal");
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            let src = FileName::new("src").unwrap();
-            let mut driver = Uring::new(&root).unwrap();
+            ok(std::fs::create_dir_all(root.join("src")));
+            let src = some(FileName::new("src"));
+            let mut driver = ok(Uring::new(&root));
             driver.submit(&mut vec![Effect::Journal { dir: crate::DirName::Named(src.clone()), since, tag: Tag(7) }]);
             let mut done = Vec::new();
             driver.poll(&mut done, Deadline::after(driver.now(), Duration::from_secs(5)));
@@ -4731,8 +4955,8 @@ mod tests {
             }
             assert!(done.is_empty(), "{done:?}");
             assert_eq!(driver.in_flight(), 1);
-            let written = FileName::new("src/new.rs").unwrap();
-            std::fs::write(root.join(written.as_str()), b"fn f() {}").unwrap();
+            let written = some(FileName::new("src/new.rs"));
+            ok(std::fs::write(root.join(written.as_str()), b"fn f() {}"));
             driver.submit(&mut vec![Effect::Flush { watch: Tag(7), tag: Tag(8) }]);
             let (mut heard, mut flushed) = (Vec::new(), false);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -4754,7 +4978,7 @@ mod tests {
             }
             assert!(flushed, "the flush never came; heard {heard:?}");
             let mut ended = false;
-            run_until_idle(
+            ok(run_until_idle(
                 &mut driver,
                 &mut vec![Effect::Unwatch { tag: Tag(7) }],
                 |it, _| match (it.tag.0, it.done) {
@@ -4762,11 +4986,11 @@ mod tests {
                     (7, Done::Unwatched) => ended = true,
                     other => panic!("{other:?}"),
                 },
-            ).expect("the effects end");
+            ));
             assert!(ended);
             assert_eq!(driver.in_flight(), 0);
             drop(driver);
-            std::fs::remove_dir_all(root).unwrap();
+            ok(std::fs::remove_dir_all(root));
         }
     }
 
@@ -4780,11 +5004,11 @@ mod tests {
         type Model = (Tag, u64, u64, Vec<u8>, u64);
         let shown = |ops: &ops::Ops, id: Id| -> Option<Model> {
             let hot = ops.get(id)?;
-            Some((hot.tag, hot.of, hot.done, ops.buf(id).clone(), ops.cold(id).at))
+            Some((hot.tag, hot.of, hot.done, ops.buf(id)?.clone(), ops.cold(id)?.at))
         };
         for seed in 0..64 {
             let mut rng = crate::sim::Rng::new(seed);
-            let mut ours = ops::Ops::new(PENDING).unwrap();
+            let mut ours = ok(ops::Ops::new(PENDING));
             let mut theirs: Map<u64, Model, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             let (mut live, mut ended): (Vec<(u64, Id)>, Vec<Id>) = (Vec::new(), Vec::new());
             for next in 0..2_000u64 {
@@ -4808,29 +5032,29 @@ mod tests {
                     }
                     // A completion of a request in flight, by its `user_data`: its progress moves.
                     0 | 1 => {
-                        let (key, id) = live[rng.below(live.len() as u64) as usize];
-                        let link = rng.below(4) as usize;
+                        let (key, id) = live[rng.index(live.len())];
+                        let link = rng.index(4);
                         let (found, at) = of_data(data(id, link));
                         assert_eq!((found, at), (id, link));
                         let got = rng.below(100);
-                        ours.get_mut(found).expect("in flight").done += got;
-                        ours.buf_mut(found).push(got as u8);
-                        let model = theirs.get_mut(&key).expect("in flight");
+                        some(ours.get_mut(found)).done += got;
+                        some(ours.buf_mut(found)).push(ok(u8::try_from(got)));
+                        let model = some(theirs.get_mut(&key));
                         model.2 += got;
-                        model.3.push(got as u8);
+                        model.3.push(ok(u8::try_from(got)));
                     }
                     _ => {
-                        let (key, id) = live.swap_remove(rng.below(live.len() as u64) as usize);
-                        let (hot, buf, cold) = ours.remove(id).expect("in flight");
-                        let model = theirs.remove(&key).expect("in flight");
+                        let (key, id) = live.swap_remove(rng.index(live.len()));
+                        let (hot, buf, cold) = some(ours.remove(id));
+                        let model = some(theirs.remove(&key));
                         assert_eq!((hot.tag, hot.of, hot.done, buf, cold.at), model);
                         ended.push(id);
                     }
                 }
                 assert_eq!(ours.len(), theirs.len());
                 if !ended.is_empty() {
-                    let id = ended[rng.below(ended.len() as u64) as usize];
-                    let link = rng.below(4) as usize;
+                    let id = ended[rng.index(ended.len())];
+                    let link = rng.index(4);
                     assert!(ours.get(of_data(data(id, link)).0).is_none(), "{id:?} ended");
                 }
                 assert!(ours.get(of_data(NOBODY).0).is_none());
@@ -4859,18 +5083,18 @@ mod tests {
     #[test]
     fn a_sync_of_a_sealed_file_succeeds_on_uring_driver() {
         let root = dir("uring-sync-sealed");
-        std::fs::create_dir_all(&root).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        ok(std::fs::create_dir_all(&root));
+        let mut driver = ok(Uring::new(&root));
         crate::fs::assert_syncs_a_sealed_file(&mut driver, &root);
-        let plain = FileName::new("sealed/plain").unwrap();
-        let kept = driver.names.get(&plain).copied().expect("the append's file is named");
-        assert!(!driver.kept.get(kept).expect("kept").read_only, "the append's file is kept");
+        let plain = some(FileName::new("sealed/plain"));
+        let kept = some(driver.names.get(&plain).copied());
+        assert!(!some(driver.kept.get(kept)).read_only, "the append's file is kept");
         drop(driver);
         let threads = dir("uring-sync-sealed-threads");
-        std::fs::create_dir_all(&threads).unwrap();
+        ok(std::fs::create_dir_all(&threads));
         crate::fs::assert_syncs_a_sealed_file(&mut Threads::new(&threads, 2), &threads);
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(threads).unwrap();
+        ok(std::fs::remove_dir_all(root));
+        ok(std::fs::remove_dir_all(threads));
     }
 
     /// A completion that comes after its request ended, once the request's slot holds another
@@ -4879,24 +5103,23 @@ mod tests {
     #[test]
     fn a_completion_of_an_ended_request_is_stale() {
         let root = dir("uring-stale");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("file"), b"bytes").unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        ok(std::fs::write(root.join("file"), b"bytes"));
+        let mut driver = ok(Uring::new(&root));
         // A watch's read in flight as it is submitted, whatever watches it.
         driver.walks_here = true;
-        let file = FileName::new("file").unwrap();
+        let file = some(FileName::new("file"));
         // Kept open from here, so each request on it is its own alone.
-        run_until_idle(
+        ok(run_until_idle(
             &mut driver,
             &mut vec![Effect::Sync { file: file.clone(), tag: Tag(0) }],
             |_, _| {},
-        ).expect("the effects end");
+        ));
         driver.submit(&mut vec![Effect::Sync { file: file.clone(), tag: Tag(1) }]);
         let ids = requests(&driver);
         let [synced] = ids[..] else { panic!("{ids:?}") };
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut Vec::new(), |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut Vec::new(), |done, _| seen.push(done.done)));
         assert_eq!(seen, [Done::Synced]);
         driver.submit(&mut vec![Effect::Read { file: file.clone(), at: 0, len: 5, tag: Tag(2) }]);
         let ids = requests(&driver);
@@ -4908,18 +5131,17 @@ mod tests {
         assert!(driver.ready.is_empty(), "{:?}", driver.ready);
         assert!(driver.ops.contains(read));
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut Vec::new(), |done, _| seen.push(done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut Vec::new(), |done, _| seen.push(done.done)));
         assert_eq!(seen, [Done::Read(b"bytes".to_vec())]);
 
-        let src = FileName::new("src").unwrap();
+        let src = some(FileName::new("src"));
         driver.submit(&mut vec![Effect::Watch { dir: src.clone(), tag: Tag(3) }]);
         let watched = driver.watches[&Tag(3)];
         let mut seen = Vec::new();
-        run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(3) }], |done, _| {
+        ok(run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(3) }], |done, _| {
             seen.push(done.done)
-        }).expect("the effects end");
-        let (last, rest) = seen.split_last().expect("unwatched");
+        }));
+        let (last, rest) = some(seen.split_last());
         assert_eq!(last, &Done::Unwatched);
         assert!(rest.iter().all(|it| matches!(it, Done::Changed { .. })), "{seen:?}");
         // The two slots let go (the read's and its cancel's), both taken again.
@@ -4928,20 +5150,20 @@ mod tests {
             Effect::Sync { file, tag: Tag(5) },
         ]);
         let reused = requests(&driver).into_iter().find(|it| it.index() == watched.index());
-        let reused = reused.expect("the watch's read's slot is taken again");
+        let reused = some(reused);
         assert_ne!(reused, watched);
         driver.completed(data(watched, 0), 16, 0);
         driver.completed(data(watched, 0), -i32::from(Errno::Canceled.raw()), 0);
         assert!(driver.ready.is_empty(), "{:?}", driver.ready);
         assert!(driver.ops.contains(reused) && driver.watches.contains_key(&Tag(4)));
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(4) }], |done, _| {
+        ok(run_until_idle(&mut driver, &mut vec![Effect::Unwatch { tag: Tag(4) }], |done, _| {
             _ = seen.insert(done.tag.0, done.done)
-        }).expect("the effects end");
+        }));
         assert_eq!((seen.get(&4), seen.get(&5)), (Some(&Done::Unwatched), Some(&Done::Synced)));
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Polls `driver` into `out` until `enough` says it holds what is waited for, or ten
@@ -4965,10 +5187,10 @@ mod tests {
     #[test]
     fn a_warm_cycle_allocates_the_read_alone() {
         let root = dir("uring-warm-file");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("cached"), b"cached bytes").unwrap();
-        let mut driver = Uring::new(&root).unwrap();
-        let file = FileName::new("cached").unwrap();
+        ok(std::fs::create_dir_all(&root));
+        ok(std::fs::write(root.join("cached"), b"cached bytes"));
+        let mut driver = ok(Uring::new(&root));
+        let file = some(FileName::new("cached"));
         let mut out = Vec::with_capacity(16);
         for round in 0..2 * WARM {
             let mut effects = Vec::with_capacity(4);
@@ -5003,13 +5225,13 @@ mod tests {
         }
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm timer armed and fired allocates nothing.
     #[test]
     fn a_warm_timer_allocates_nothing() {
-        let mut driver = Uring::new(dir("uring-warm-timer")).unwrap();
+        let mut driver = ok(Uring::new(dir("uring-warm-timer")));
         let mut out = Vec::with_capacity(4);
         for round in 0..2 * WARM {
             let mut effects = Vec::with_capacity(1);
@@ -5036,15 +5258,15 @@ mod tests {
     #[test]
     fn a_warm_watch_allocates_its_changes_alone() {
         let root = dir("uring-warm-watch");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        ok(std::fs::create_dir_all(root.join("src")));
+        let mut driver = ok(Uring::new(&root));
         // In place as it is submitted, so the file written right after is heard.
         driver.walks_here = true;
-        let src = FileName::new("src").unwrap();
+        let src = some(FileName::new("src"));
         let mut out = Vec::with_capacity(64);
         for round in 0..2 * WARM {
             let tag = Tag(round);
-            let written = FileName::new(&format!("src/f{round}.rs")).unwrap();
+            let written = some(FileName::new(&format!("src/f{round}.rs")));
             let path = root.join(written.as_str());
             let (mut watch, mut unwatch) = (Vec::with_capacity(1), Vec::with_capacity(1));
             watch.push(Effect::Watch { dir: src.clone(), tag });
@@ -5055,7 +5277,7 @@ mod tests {
             };
             let unwatched = |out: &[Completion]| out.iter().any(|it| it.done == Done::Unwatched);
             let ((), added) = blaze_alloc_count::measure(|| driver.submit(&mut watch));
-            std::fs::write(&path, b"fn f() {}").unwrap();
+            ok(std::fs::write(&path, b"fn f() {}"));
             let ((), told) =
                 blaze_alloc_count::measure(|| poll_until(&mut driver, &mut out, heard));
             let ((), removed) = blaze_alloc_count::measure(|| {
@@ -5066,9 +5288,13 @@ mod tests {
             assert!(out.iter().all(|it| it.tag == tag), "{out:?}");
             let payload: u64 = out
                 .iter()
-                .map(|it| match &it.done {
-                    Done::Changed { files, .. } if !files.is_empty() => 1 + files.len() as u64,
-                    _ => 0,
+                .map(|it| {
+                    if let Done::Changed { files, .. } = &it.done {
+                        if !files.is_empty() {
+                            return 1 + crate::wide_len(files.len());
+                        }
+                    }
+                    0
                 })
                 .sum();
             let used = added.allocations + told.allocations + removed.allocations;
@@ -5085,7 +5311,7 @@ mod tests {
         }
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm send on a connection and a receive of it on the other side, each handed the
@@ -5093,8 +5319,8 @@ mod tests {
     #[test]
     fn a_warm_send_and_receive_into_buffers_handed_back_allocate_nothing() {
         let root = dir("uring-warm-conn");
-        let mut ring = Uring::new(&root).unwrap();
-        let at = Address::Unix(FileName::new("s.sock").unwrap());
+        let mut ring = ok(Uring::new(&root));
+        let at = Address::Unix(some(FileName::new("s.sock")));
         ring.submit(&mut vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -5112,7 +5338,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let (server, client) = (server.expect("accepted"), client.expect("connected"));
+        let (server, client) = (some(server), some(client));
         let (mut sending, mut receiving) = (Vec::with_capacity(64), Vec::with_capacity(64));
         let mut effects = Vec::with_capacity(8);
         for round in 0..2 * WARM {
@@ -5136,12 +5362,11 @@ mod tests {
                 while (!read || !sent) && Instant::now() < deadline {
                     ring.poll(&mut out, Deadline::after(ring.now(), Duration::from_millis(50)));
                     for it in &mut out[seen..] {
-                        match &mut it.done {
-                            Done::Sent(bytes) => {
-                                sent = true;
-                                sending = core::mem::take(bytes);
-                            }
-                            Done::Read(bytes) if bytes.len() < 4 => {
+                        if let Done::Sent(bytes) = &mut it.done {
+                            sent = true;
+                            sending = core::mem::take(bytes);
+                        } else if let Done::Read(bytes) = &mut it.done {
+                            if bytes.len() < 4 {
                                 let into = core::mem::take(bytes);
                                 effects.push(Effect::Recv {
                                     conn: server,
@@ -5149,12 +5374,10 @@ mod tests {
                                     into,
                                     tag: it.tag,
                                 });
-                            }
-                            Done::Read(bytes) => {
+                            } else {
                                 read = true;
                                 receiving = core::mem::take(bytes);
                             }
-                            _ => {}
                         }
                     }
                     seen = out.len();
@@ -5195,7 +5418,7 @@ mod tests {
             Effect::Hangup { conn: server, tag: Tag(4) },
             Effect::Unlisten { tag: Tag(1) },
         ];
-        run_until_idle(&mut ring, &mut effects, |_, _| {}).expect("the effects end");
+        ok(run_until_idle(&mut ring, &mut effects, |_, _| {}));
         assert_eq!(ring.in_flight(), 0);
         assert!(ring.conns.is_empty());
         drop(ring);
@@ -5255,13 +5478,14 @@ mod tests {
             // call trapped; the register written is the one the call returns in.
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                (*context).uc_mcontext.gregs[blaze_sys::posix::signal::REG_RAX as usize] =
-                    -i64::from(blaze_sys::Errno::Perm.raw())
+                use blaze_own::LenIdx as _;
+                let reg = blaze_sys::posix::signal::REG_RAX.unsigned_abs().to_usize();
+                (*context).uc_mcontext.gregs[reg] = -i64::from(blaze_sys::Errno::Perm.raw())
             };
             // SAFETY: as above.
             #[cfg(target_arch = "aarch64")]
             unsafe {
-                (*context).uc_mcontext.regs[0] = (-i64::from(blaze_sys::Errno::Perm.raw())) as u64
+                (*context).uc_mcontext.regs[0] = u64::from_ne_bytes((-i64::from(blaze_sys::Errno::Perm.raw())).to_ne_bytes())
             };
         }
 
@@ -5280,7 +5504,7 @@ mod tests {
                 };
                 // SAFETY: the three-argument handler lives for the process's lifetime and
                 // touches only a lock-free atomic and its own signal context.
-                assert!(unsafe { set_action(SIGSYS as u32, &action) }.is_ok());
+                assert!(unsafe { set_action(SIGSYS.unsigned_abs(), &action) }.is_ok());
             });
             const LD_W_ABS: u16 = 0x20;
             const JEQ_K: u16 = 0x15;
@@ -5295,7 +5519,7 @@ mod tests {
                 insn(LD_W_ABS, 0, 0, 0), // the call
             ];
             for &call in CALLS {
-                program.extend([insn(JEQ_K, 0, 1, call as u32), insn(RET_K, 0, 0, TRAP)]);
+                program.extend([insn(JEQ_K, 0, 1, crate::ok(u32::try_from(call))), insn(RET_K, 0, 0, TRAP)]);
             }
             program.push(insn(RET_K, 0, 0, ALLOW));
             assert!(linux::prctl(linux::Prctl::NoNewPrivs).is_ok());
@@ -5314,13 +5538,13 @@ mod tests {
     #[test]
     fn warm_writes_and_renames_allocate_nothing() {
         let root = dir("uring-warm-writes");
-        std::fs::create_dir_all(root.join("d")).unwrap();
-        std::fs::write(root.join("d/block"), [0u8; 64]).unwrap();
+        ok(std::fs::create_dir_all(root.join("d")));
+        ok(std::fs::write(root.join("d/block"), [0u8; 64]));
         // On a thread of its own: the filter that counts calls on names stays with it.
         let ours = root.clone();
-        std::thread::spawn(move || {
-            let mut driver = Uring::new(&ours).unwrap();
-            let name = |it: &str| FileName::new(it).unwrap();
+        ok(std::thread::spawn(move || {
+            let mut driver = ok(Uring::new(&ours));
+            let name = |it: &str| some(FileName::new(it));
             let (log, block, whole, moved) =
                 (name("d/log"), name("d/block"), name("d/whole"), name("d/moved"));
             let mut out = Vec::with_capacity(16);
@@ -5374,17 +5598,16 @@ mod tests {
             assert_eq!((driver.paths.held(), driver.slots_held), ([0, 0], 0));
             assert_eq!(driver.in_flight(), 0);
         })
-        .join()
-        .unwrap();
+        .join());
         let last = 2 * WARM - 1;
-        assert_eq!(std::fs::read(root.join("d/moved")).unwrap(), last.to_le_bytes());
+        assert_eq!(ok(std::fs::read(root.join("d/moved"))), last.to_le_bytes());
         assert_eq!(
-            std::fs::read(root.join("d/block")).unwrap()[8 * last as usize..][..8],
+            ok(std::fs::read(root.join("d/block")))[8 * ok(usize::try_from(last))..][..8],
             last.to_le_bytes()
         );
-        assert_eq!(std::fs::read(root.join("d/log")).unwrap().len(), 5 * 2 * WARM as usize);
+        assert_eq!(ok(std::fs::read(root.join("d/log"))).len(), 5 * 2 * ok(usize::try_from(WARM)));
         assert!(!root.join("d/whole").exists());
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// An open through the ring that fails ends its request failed, the error naming the path
@@ -5394,11 +5617,11 @@ mod tests {
     #[test]
     fn a_failed_open_fails_its_chain_naming_the_path() {
         let root = dir("uring-open-fails");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("plain"), b"x").unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        ok(std::fs::create_dir_all(&root));
+        ok(std::fs::write(root.join("plain"), b"x"));
+        let mut driver = ok(Uring::new(&root));
         let free = driver.table.free.borrow().len();
-        let name = |it: &str| FileName::new(it).unwrap();
+        let name = |it: &str| some(FileName::new(it));
         let mut effects = vec![
             Effect::WriteAt { file: name("missing"), at: 0, bytes: b"a".to_vec(), tag: Tag(1) },
             Effect::Write { file: name("plain/under"), bytes: b"b".to_vec(), tag: Tag(2) },
@@ -5406,8 +5629,7 @@ mod tests {
             Effect::Read { file: name("plain/under"), at: 0, len: 1, tag: Tag(4) },
         ];
         let mut seen = BTreeMap::new();
-        run_until_idle(&mut driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done))
-        .expect("the effects end");
+        ok(run_until_idle(&mut driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done)));
         let opened = |tag: u64, path: PathBuf| match &seen[&tag] {
             Done::Failed(IoError(why)) => {
                 let path = path.display().to_string();
@@ -5435,14 +5657,13 @@ mod tests {
         assert_eq!(driver.paths.held(), [0, 0]);
         drop(driver);
         assert!(!root.join("missing").exists());
-        assert_eq!(std::fs::read(root.join("plain")).unwrap(), b"x");
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ok(std::fs::read(root.join("plain"))), b"x");
+        ok(std::fs::remove_dir_all(root));
     }
 
     fn read_all(driver: &mut Uring, mut effects: Vec<Effect>) -> BTreeMap<u64, Done> {
         let mut seen = BTreeMap::new();
-        run_until_idle(driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done))
-        .expect("the effects end");
+        ok(run_until_idle(driver, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done)));
         seen
     }
 
@@ -5452,12 +5673,12 @@ mod tests {
     #[test]
     fn a_read_is_of_the_file_at_its_name_now() {
         let root = dir("uring-read-now");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("src.rs"), b"old").unwrap();
-        std::fs::write(root.join("empty"), b"").unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        ok(std::fs::create_dir_all(&root));
+        ok(std::fs::write(root.join("src.rs"), b"old"));
+        ok(std::fs::write(root.join("empty"), b""));
+        let mut driver = ok(Uring::new(&root));
         let free = driver.table.free.borrow().len();
-        let name = |it: &str| FileName::new(it).unwrap();
+        let name = |it: &str| some(FileName::new(it));
         let seen = read_all(
             &mut driver,
             vec![
@@ -5477,8 +5698,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(reads(&seen), [&b"old"[..], b"ld", b"", b"", b""]);
-        std::fs::write(root.join("new"), b"new contents").unwrap();
-        std::fs::rename(root.join("new"), root.join("src.rs")).unwrap();
+        ok(std::fs::write(root.join("new"), b"new contents"));
+        ok(std::fs::rename(root.join("new"), root.join("src.rs")));
         let seen = read_all(
             &mut driver,
             vec![
@@ -5487,13 +5708,13 @@ mod tests {
             ],
         );
         assert_eq!(reads(&seen), [&b"new contents"[..], b"contents"]);
-        assert_eq!(reads(&seen)[0], std::fs::read(root.join("src.rs")).unwrap());
+        assert_eq!(reads(&seen)[0], ok(std::fs::read(root.join("src.rs"))));
         assert!(driver.kept.is_empty() && driver.names.is_empty());
         assert_eq!((driver.loading, driver.load_waiting.len()), (0, 0));
         assert_eq!((driver.table.free.borrow().len(), driver.slots_held), (free, 0));
         assert_eq!(driver.paths.held(), [0, 0]);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Reads of more files than may be open at once hold at most [`Uring::loads_most`]
@@ -5502,47 +5723,46 @@ mod tests {
     #[test]
     fn reads_of_many_files_hold_few_descriptors() {
         let root = dir("uring-many-reads");
-        std::fs::create_dir_all(root.join("f")).unwrap();
-        let mut driver = Uring::new(&root).unwrap();
+        ok(std::fs::create_dir_all(root.join("f")));
+        let mut driver = ok(Uring::new(&root));
         let most = driver.loads_most();
         let count = 2 * most + 5;
         for n in 0..count {
-            std::fs::write(root.join(format!("f/{n}")), n.to_string().repeat(n % 7)).unwrap();
+            ok(std::fs::write(root.join(format!("f/{n}")), n.to_string().repeat(n % 7)));
         }
         let mut effects: Vec<Effect> = (0..count)
             .map(|n| Effect::ReadAll {
-                file: FileName::new(&format!("f/{n}")).unwrap(),
-                tag: Tag(n as u64),
+                file: some(FileName::new(&format!("f/{n}"))),
+                tag: Tag(crate::wide_len(n)),
             })
             .collect();
         driver.submit(&mut effects);
         assert_eq!((driver.loading, driver.load_waiting.len()), (most, count - most));
-        let open = (driver.ops.iter())
+        let open = some((driver.ops.iter())
             .find(|(id, hot)| hot.kind == Kind::Load && !driver.load_waiting.contains(id))
-            .map(|(id, _)| id)
-            .expect("an admitted read");
+            .map(|(id, _)| id));
         let mut sqes = [Sqe::default(); ops::LINKS];
-        driver.path_sqes(open, &mut sqes);
+        some(driver.path_sqes(open, &mut sqes));
         assert_eq!(sqes[0].flags & SQE_ASYNC != 0, most >= files::SPREAD_LEAST);
         let (mut out, mut seen) = (Vec::new(), BTreeMap::new());
         let deadline = Instant::now() + Duration::from_secs(30);
         while driver.in_flight() > 0 && Instant::now() < deadline {
             driver.poll(&mut out, Deadline::after(driver.now(), Duration::from_millis(50)));
             assert!(driver.loading <= most, "{} reads open of {most}", driver.loading);
-            seen.extend(out.drain(..).map(|it| (it.tag.0 as usize, it.done)));
+            seen.extend(out.drain(..).map(|it| (ok(usize::try_from(it.tag.0)), it.done)));
         }
         assert_eq!(seen.len(), count);
         for (n, done) in seen {
             assert_eq!(
                 done,
-                Done::Read(std::fs::read(root.join(format!("f/{n}"))).unwrap()),
+                Done::Read(ok(std::fs::read(root.join(format!("f/{n}"))))),
                 "f/{n}"
             );
         }
         assert_eq!((driver.loading, driver.load_waiting.len()), (0, 0));
         assert_eq!(driver.paths.held(), [0, 0]);
         drop(driver);
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A warm read of a file no request keeps allocates its result alone and calls nothing on
@@ -5551,12 +5771,12 @@ mod tests {
     #[test]
     fn warm_reads_allocate_their_bytes_alone() {
         let root = dir("uring-warm-reads");
-        std::fs::create_dir_all(root.join("d")).unwrap();
-        std::fs::write(root.join("d/src.rs"), b"fn main() {}\n").unwrap();
+        ok(std::fs::create_dir_all(root.join("d")));
+        ok(std::fs::write(root.join("d/src.rs"), b"fn main() {}\n"));
         let ours = root.clone();
-        std::thread::spawn(move || {
-            let mut driver = Uring::new(&ours).unwrap();
-            let file = FileName::new("d/src.rs").unwrap();
+        ok(std::thread::spawn(move || {
+            let mut driver = ok(Uring::new(&ours));
+            let file = some(FileName::new("d/src.rs"));
             let mut out = Vec::with_capacity(16);
             for round in 0..2 * WARM {
                 if round == WARM {
@@ -5595,9 +5815,8 @@ mod tests {
             assert!(driver.kept.is_empty());
             assert_eq!((driver.paths.held(), driver.loading), ([0, 0], 0));
         })
-        .join()
-        .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        .join());
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A timed poll ends by its deadline while signals keep coming, as the profile's sampler
@@ -5613,13 +5832,13 @@ mod tests {
             signal::{SigAction, set_action, tgkill},
         };
         extern "C" fn nothing(_: core::ffi::c_int) {}
-        let signal = blaze_sys::posix::signal::sigrtmin() + 5;
+        let signal = ok(u32::try_from(blaze_sys::posix::signal::sigrtmin() + 5));
         let action = SigAction { sa_sigaction: nothing as usize, ..SigAction::DEFAULT };
         // SAFETY: this process-lifetime handler takes one argument and does nothing.
-        assert!(unsafe { set_action(signal as u32, &action) }.is_ok());
+        assert!(unsafe { set_action(signal, &action) }.is_ok());
         let root = dir("uring-eintr");
-        let mut ring = Uring::new(&root).unwrap();
-        let at = Address::Unix(FileName::new("s.sock").unwrap());
+        let mut ring = ok(Uring::new(&root));
+        let at = Address::Unix(some(FileName::new("s.sock")));
         ring.submit(&mut vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -5639,7 +5858,7 @@ mod tests {
             let stop = stop.clone();
             move || {
                 while !stop.load(core::sync::atomic::Ordering::Relaxed) {
-                    let _ = tgkill(process, me, signal as u32);
+                    let _ = tgkill(process, me, signal);
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -5649,7 +5868,7 @@ mod tests {
         ring.poll(&mut out, Deadline::after(ring.now(), Duration::from_millis(50)));
         let took = started.elapsed();
         stop.store(true, core::sync::atomic::Ordering::Relaxed);
-        storm.join().unwrap();
+        ok(storm.join());
         assert!(out.is_empty(), "nothing was sent, and the poll ended with {out:?}");
         assert!(took < Duration::from_secs(2), "a 50 ms poll under signals every 5 ms took {took:?}");
     }
@@ -5660,16 +5879,16 @@ mod tests {
     /// and a set word on any other.
     #[test]
     fn the_reserved_check_is_the_kernels() {
-        let ring = Ring::new(ENTRIES, COMPLETIONS).unwrap();
+        let ring = ok(Ring::new(ENTRIES, COMPLETIONS));
         let fd = ring.fd.as_raw_fd();
-        let check = ReservedCheck::of(fd).unwrap();
+        let check = ok(ReservedCheck::of(fd));
         let other = match check {
             ReservedCheck::Upstream => ReservedCheck::Inverted,
             ReservedCheck::Inverted => ReservedCheck::Upstream,
         };
-        let map = anonymous(RECV_BUFFERS as usize * size_of::<ProvidedBuf>()).unwrap();
+        let map = ok(anonymous(usize::from(RECV_BUFFERS) * size_of::<ProvidedBuf>()));
         let reg = |bgid: u16, check: ReservedCheck| linux::BufReg {
-            ring_addr: map.at as u64,
+            ring_addr: kernel_addr(map.at),
             ring_entries: RECV_BUFFERS.into(),
             bgid,
             flags: 0,
@@ -5694,9 +5913,9 @@ mod tests {
     #[test]
     fn provided_buffers_go_back_once_per_pass() {
         let root = dir("uring-provided");
-        let mut ring = Uring::new(&root).unwrap();
+        let mut ring = ok(Uring::new(&root));
         assert_eq!((ring.provided.unpublished(), ring.provided.shown()), (0, RECV_BUFFERS));
-        let at = Address::Unix(FileName::new("s.sock").unwrap());
+        let at = Address::Unix(some(FileName::new("s.sock")));
         ring.submit(&mut vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -5720,7 +5939,7 @@ mod tests {
             ring.submit_ring();
             let clock = Monotonic::since(ring.start);
             let until = Deadline::after(clock.now(), Duration::from_millis(50));
-            ring.ring.enter(Some(until), &clock).unwrap();
+            ok(ring.ring.enter(Some(until), &clock));
             let shown = ring.provided.shown();
             let (first, tail) = ring.ring.completions();
             let (mut head, mut given) = (first, 0);
@@ -5728,7 +5947,7 @@ mod tests {
                 let (user_data, res, flags) = ring.ring.cqe(head);
                 head = head.wrapping_add(1);
                 if flags & CQE_F_BUFFER != 0 && res > 0 {
-                    received += res as usize;
+                    received += ok(usize::try_from(res));
                     given += 1;
                 }
                 ring.completed(user_data, res, flags);
@@ -5749,7 +5968,7 @@ mod tests {
             Effect::Hangup { conn: server, tag: Tag(6) },
             Effect::Unlisten { tag: Tag(1) },
         ];
-        run_until_idle(&mut ring, &mut effects, |_, _| {}).expect("the effects end");
+        ok(run_until_idle(&mut ring, &mut effects, |_, _| {}));
         assert_eq!(ring.in_flight(), 0);
         drop(ring);
         _ = std::fs::remove_dir_all(root);
@@ -5760,13 +5979,13 @@ mod tests {
     /// A small one copies.
     #[test]
     fn a_large_tcp_send_goes_from_the_askers_pages() {
-        let mut ring = Uring::new(dir("uring-zero-copy")).unwrap();
+        let mut ring = ok(Uring::new(dir("uring-zero-copy")));
         ring.submit(&mut vec![Effect::Listen {
-            at: Address::Tcp("127.0.0.1:0".parse().unwrap()),
+            at: Address::Tcp(ok("127.0.0.1:0".parse())),
             options: crate::sockopt::Tcp::DEFAULT,
             tag: Tag(1),
         }]);
-        let at = ring.local_addr(Tag(1)).expect("listening");
+        let at = some(ring.local_addr(Tag(1)));
         ring.submit(&mut vec![Effect::Connect { at: Address::Tcp(at), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) }]);
         let mut out = Vec::new();
         poll_until(&mut ring, &mut out, |out| out.len() == 2);
@@ -5795,7 +6014,7 @@ mod tests {
                 .clamp(ZERO_COPY_LEAST, 128 << 10)
         };
         let recv_most = (large_len / 4).clamp(8 << 10, 64 << 10);
-        let large: Vec<u8> = (0..large_len).map(|at: usize| (at * 13) as u8).collect();
+        let large: Vec<u8> = (0..large_len).map(|at: usize| (at * 13).to_le_bytes()[0]).collect();
         let whole = large.len() + 4;
         // The small send only once the large one ended: sends in flight together may interleave.
         let mut effects = vec![
@@ -5803,7 +6022,7 @@ mod tests {
             Effect::Recv { conn: server, most: recv_most, into: Vec::new(), tag: Tag(10) },
         ];
         let (mut got, mut sent, mut next) = (Vec::new(), Vec::new(), 11);
-        run_until_idle(&mut ring, &mut effects, |done, effects| match done.done {
+        ok(run_until_idle(&mut ring, &mut effects, |done, effects| match done.done {
             Done::Sent(bytes) => {
                 sent.push((done.tag, bytes.len(), bytes.capacity()));
                 if done.tag == Tag(3) {
@@ -5833,7 +6052,7 @@ mod tests {
             }
             Done::HungUp | Done::Unlistened => {}
             other => panic!("{other:?}"),
-        }).expect("the effects end");
+        }));
         assert_eq!(got.len(), whole);
         assert!(got[..large.len()] == large[..] && got[large.len()..] == b"tail"[..]);
         assert_eq!(
@@ -5893,8 +6112,8 @@ mod tests {
         ];
         for (errno, disabled, failed, cause, fix) in cases {
             let text = says(errno, disabled);
-            let (head, rest) = text.split_once(" Likely cause: ").expect("a cause");
-            let (because, how) = rest.split_once(" Fix: ").expect("a fix");
+            let (head, rest) = some(text.split_once(" Likely cause: "));
+            let (because, how) = some(rest.split_once(" Fix: "));
             assert!(head.contains(failed), "{text}");
             assert!(because.contains(cause), "{text}");
             assert!(how.contains(fix), "{text}");
@@ -5916,7 +6135,7 @@ mod tests {
 
         let h = heap();
         let mut fs = InMemoryDirectFs::new(h.alloc());
-        let path = FileName::new("sqe-plan.bin").unwrap();
+        let path = some(FileName::new("sqe-plan.bin"));
 
         with_brand(|brand| {
             let mut handler = DirectFsHandler::new(&mut fs, TaskId(701), brand, h.alloc());
@@ -5928,30 +6147,27 @@ mod tests {
             let stat_sqe = super::sqe_from_plan(&plan_stat(&stat_req));
             assert_eq!(stat_sqe.opcode, super::OP_STATX);
             assert_eq!(stat_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(stat_sqe.fd, dir_slot.0 as i32);
+            assert_eq!(stat_sqe.fd, ok(i32::try_from(dir_slot.0)));
             assert_eq!(stat_sqe.buf_index, 0);
             assert_eq!(stat_sqe.off, 0);
             assert_eq!(stat_sqe.len, 0);
             assert_eq!(
-                handler
-                    .perform(stat_req, |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    })
-                    .unwrap(),
+                ok(handler
+                    .perform(stat_req, |p| {
+                        let Perform::Answered(res) = p else { unreachable!() };
+                        res
+                    })),
                 Ok(None)
             );
 
-            let file = handler
+            let file = ok(ok(handler
                 .perform(
                     root.open_write(OpenOpts { path: path.clone(), create: true, truncate: true }),
-                    |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
+                    |p| {
+                        let Perform::Answered(res) = p else { unreachable!() };
+                        res
                     },
-                )
-                .unwrap()
-                .unwrap();
+                )));
             let file_slot = file.fixed_file_slot();
 
             // 2. `plan_write_from` (unregistered buffer -> `IORING_OP_WRITE`).
@@ -5962,17 +6178,15 @@ mod tests {
             let write_sqe = super::sqe_from_plan(&plan_write_from(&write_req));
             assert_eq!(write_sqe.opcode, super::OP_WRITE);
             assert_eq!(write_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(write_sqe.fd, file_slot.0 as i32);
+            assert_eq!(write_sqe.fd, ok(i32::try_from(file_slot.0)));
             assert_eq!(write_sqe.buf_index, 0);
             assert_eq!(write_sqe.off, 16);
             assert_eq!(write_sqe.len, 11);
-            let written = handler
-                .perform(write_req, |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap()
-                .unwrap();
+            let written = ok(ok(handler
+                .perform(write_req, |p| {
+                    let Perform::Answered(res) = p else { unreachable!() };
+                    res
+                })));
             written.release();
 
             // 3. `plan_read_into` (registered fixed buffer -> `IORING_OP_READ_FIXED`).
@@ -5984,17 +6198,15 @@ mod tests {
             let read_sqe = super::sqe_from_plan(&plan_read_into(&read_req));
             assert_eq!(read_sqe.opcode, super::OP_READ_FIXED);
             assert_eq!(read_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(read_sqe.fd, file_slot.0 as i32);
+            assert_eq!(read_sqe.fd, ok(i32::try_from(file_slot.0)));
             assert_eq!(read_sqe.buf_index, 7);
             assert_eq!(read_sqe.off, 16);
             assert_eq!(read_sqe.len, 64);
-            let filled = handler
-                .perform(read_req, |p| match p {
-                    Perform::Answered(res) => res,
-                    _ => unreachable!(),
-                })
-                .unwrap()
-                .unwrap();
+            let filled = ok(ok(handler
+                .perform(read_req, |p| {
+                    let Perform::Answered(res) = p else { unreachable!() };
+                    res
+                })));
             assert_eq!(filled.buf.as_slice(), b"hello-uring");
             filled.buf.release();
 
@@ -6014,25 +6226,24 @@ mod tests {
 
             assert_eq!(chain_write_sqe.opcode, super::OP_WRITE_FIXED);
             assert_eq!(chain_write_sqe.flags, super::SQE_FIXED_FILE | super::SQE_IO_LINK);
-            assert_eq!(chain_write_sqe.fd, file_slot.0 as i32);
+            assert_eq!(chain_write_sqe.fd, ok(i32::try_from(file_slot.0)));
             assert_eq!(chain_write_sqe.buf_index, 3);
             assert_eq!(chain_write_sqe.off, 0);
             assert_eq!(chain_write_sqe.len, 16);
 
             assert_eq!(chain_flush_sqe.opcode, super::OP_FSYNC);
             assert_eq!(chain_flush_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(chain_flush_sqe.fd, file_slot.0 as i32);
+            assert_eq!(chain_flush_sqe.fd, ok(i32::try_from(file_slot.0)));
             assert_eq!(chain_flush_sqe.buf_index, 0);
             assert_eq!(chain_flush_sqe.off, 0);
             assert_eq!(chain_flush_sqe.len, 0);
             assert_eq!(chain_flush_sqe.user_data, 0xDEAD_BEEF);
 
-            let flushed_file = match handler
-                .perform(chain_req, |p| match p {
-                    Perform::Answered(out) => out,
-                    _ => unreachable!(),
-                })
-                .unwrap()
+            let flushed_file = match ok(handler
+                .perform(chain_req, |p| {
+                    let Perform::Answered(out) = p else { unreachable!() };
+                    out
+                }))
             {
                 ChainOutcome::Both(Ok(buf), Ok((f, _proof))) => {
                     buf.release();
@@ -6041,12 +6252,11 @@ mod tests {
                 other => panic!("expected ChainOutcome::Both(Ok, Ok), got {other:?}"),
             };
             assert_eq!(
-                handler
-                    .perform(flushed_file.close(), |p| match p {
-                        Perform::Answered(res) => res,
-                        _ => unreachable!(),
-                    })
-                    .unwrap(),
+                ok(handler
+                    .perform(flushed_file.close(), |p| {
+                        let Perform::Answered(res) = p else { unreachable!() };
+                        res
+                    })),
                 Ok(())
             );
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));

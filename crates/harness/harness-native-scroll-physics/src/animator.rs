@@ -31,7 +31,6 @@
 //! - AppKit's internal ~0.3 ms skew between `trackingBeganDate` and the display-link reference
 //!   timestamp is not modelled (both use the `now` passed to the Began/first event).
 
-#![allow(clippy::float_cmp)]
 
 use blaze_math::{ceil, floor, sqrt};
 
@@ -402,28 +401,14 @@ fn stretch_of_clip_bounds(
     } else {
         (constrained.y, clip.y)
     };
-    // NSIntersectionRect: empty (zero rect) unless both spans overlap with positive length.
+    // AppKit recovers each axis separately when the full intersection is empty.
     fn span(a0: f64, a1: f64, b0: f64, b1: f64) -> Option<(f64, f64)> {
         let lo = a0.max(b0);
         let hi = a1.min(b1);
         if hi <= lo { None } else { Some((lo, hi - lo)) }
     }
-    let both = match (
-        span(p.x, p.x + clip.x, ex, ex + ew),
-        span(p.y, p.y + clip.y, ey, ey + eh),
-    ) {
-        (Some(x), Some(y)) => Some((x, y)),
-        _ => None,
-    };
-    let ((ix, iw), (iy, ih)) = match both {
-        Some(v) => v,
-        None => {
-            // Zero intersection: intersect each axis against the full other axis (+168..+256).
-            let x = span(p.x, p.x + clip.x, ex, ex + ew).unwrap_or((0.0, 0.0));
-            let y = span(p.y, p.y + clip.y, ey, ey + eh).unwrap_or((0.0, 0.0));
-            (x, y)
-        }
-    };
+    let (ix, iw) = span(p.x, p.x + clip.x, ex, ex + ew).unwrap_or((0.0, 0.0));
+    let (iy, ih) = span(p.y, p.y + clip.y, ey, ey + eh).unwrap_or((0.0, 0.0));
     if p.x == ix && p.y == iy && clip.x == iw && clip.y == ih {
         return Vec2::ZERO;
     }
@@ -772,7 +757,6 @@ pub enum State {
 /// `animatorEventString.eventNames`. `MouseExited` comes from the cursor-exit check this port
 /// does not model; it is kept so the transition table matches AppKit's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 enum Event {
     GestureMayBegin = 0,
     GestureChanged = 1,
@@ -1050,9 +1034,9 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 self.start_tracking_discrete(now)
             }
             (State::Idle, GestureMayBegin) => self.state = State::MayBegin, // _trackMayBegin
-            (State::Idle, _) => {}
+            (State::Idle, GestureEnded | Cancel | MouseExited | AnimationComplete) => {}
             (State::MayBegin, GestureEnded | Cancel | MouseExited) => self.reset(), // _cancelTrackingGestureScroll
-            (State::MayBegin, _) => {}
+            (State::MayBegin, GestureMayBegin | AnimationComplete) => {}
 
             (State::PhysicalGesture, GestureEnded | MouseExited) => {
                 // Flush what is still queued (AppKit passes the NSDate-based time; unused in
@@ -1078,7 +1062,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 self.rubberband.reset();
                 self.start_momentum_animation(now);
             }
-            (State::PhysicalGesture, _) => {}
+            (State::PhysicalGesture, GestureMayBegin | GestureChanged | Discrete | AnimationComplete) => {}
 
             (State::PhysicalDiscrete, GestureChanged) => {
                 self.discrete_deadline = None; // _cancelTrackingDiscreteScroll
@@ -1092,7 +1076,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
             (State::PhysicalDiscrete, Discrete) => {
                 self.discrete_deadline = Some(now + DISCRETE_SCROLL_TIMEOUT)
             }
-            (State::PhysicalDiscrete, _) => {}
+            (State::PhysicalDiscrete, GestureMayBegin | Cancel | MouseExited | AnimationComplete) => {}
 
             (State::Animating, GestureMayBegin) => {
                 self.momentum = None; // _stopAnimating
@@ -1112,7 +1096,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 }
             }
             (State::Animating, AnimationComplete) => self.end_tracking_gesture(),
-            (State::Animating, _) => {}
+            (State::Animating, GestureEnded | Discrete | MouseExited) => {}
 
             (State::Paused, GestureEnded | Cancel | MouseExited) => {
                 self.has_notified_of_slow_velocity = false;
@@ -1125,7 +1109,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 self.continue_consumption();
                 self.state = State::PhysicalGesture;
             }
-            (State::Paused, _) => {}
+            (State::Paused, GestureMayBegin | Discrete | AnimationComplete) => {}
         }
     }
 
@@ -1315,13 +1299,15 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
         let unchanged = self.last_known_content_frame == frame
             && !((self.last_known_scroll_offset.x - offset.x).abs() > tol.x)
             && !((self.last_known_scroll_offset.y - offset.y).abs() > tol.y);
-        if !unchanged {
+        let Some(calc) = self.momentum.as_ref() else {
+            // No remaining coast. Complete through the normal tracking teardown.
+            return (Vec2::ZERO, Vec2::ZERO, true, 0.0);
+        };
+        let calc: &M = if unchanged {
+            calc
+        } else {
             // Content or offset changed under the animation: restart the calculator from the
             // current offset with the speed it had at the last frame (+704..+1508).
-            let calc = self
-                .momentum
-                .as_ref()
-                .expect("animating without calculator");
             let iv = calc.initial_velocity();
             let n = iv.x * iv.x + iv.y * iv.y;
             let dir = if n > 0.0 {
@@ -1333,16 +1319,12 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 self.last_known_momentum_timestamp - self.momentum_start_timestamp,
             );
             let new_calc = self.make_momentum(offset, Vec2::new(dir.x * speed, dir.y * speed));
-            self.momentum = Some(new_calc);
             self.last_known_scroll_offset = offset;
             self.last_known_content_frame = frame;
             self.momentum_start_timestamp = self.last_known_momentum_timestamp;
-        }
+            self.momentum.insert(new_calc)
+        };
         let dt = t - self.momentum_start_timestamp;
-        let calc = self
-            .momentum
-            .as_ref()
-            .expect("animating without calculator");
         let pos = calc.position_after_duration(dt);
         let speed = calc.velocity_after_duration(dt);
         let dest = calc.destination_origin();

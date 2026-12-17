@@ -11,12 +11,14 @@
 //! (e) a record without the trees' folders is refused by name; the trees' section round-trips,
 //!     `open` refuses a malformed one, and `built` drops it and stores the tree's files.
 
+use crate::tests::Required;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 
 use crate::c_tasks::{self, CStore, CompilerKind, GuestRoots, Refused, StoreFailed, Toolchain};
 use crate::c_tasks_tree::{TreeError, TreeExit, TreeInputs, TreeJob, TreeRan, TreeRunner, last_lines, run_tree};
 use crate::guarded::{GuardedString, GuardedVec, Scratch, guard};
+use crate::instr::SearchKind;
 use crate::key::HostToolKey;
 use crate::c_tasks_tests::request;
 use crate::outputs::{CState, CTree, FileLimits, FileMode, OutFileRef, Outputs, OutputsRef, RecordError, Snap, StoredFile, snap_digest};
@@ -33,16 +35,40 @@ fn roots() -> GuestRoots<'static> {
 struct Shape {
     cc: &'static str,
     configure: &'static str,
+    library: &'static str,
+    search: SearchKind,
+    directory: &'static str,
     /// The sandbox kept each tree's folder and environment.
     trees: bool,
 }
 
-const BASE: Shape = Shape { cc: "cc", configure: "#!/bin/sh\necho configured\n", trees: true };
+const BASE: Shape = Shape {
+    cc: "cc",
+    configure: "#!/bin/sh\necho configured\n",
+    library: "static=jemalloc_pic",
+    search: SearchKind::Native,
+    directory: OUT,
+    trees: true,
+};
+
+#[test]
+fn deferred_configure_shells_require_tree_context() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for program in ["sh", "bash", "/bin/bash"] {
+        let script = "/out/build/configure";
+        assert!(crate::probe::is_deferred_tool(program, &[script]));
+        assert!(c_tasks::is_tree(program));
+        let text = [program, script].join("\0");
+        assert!(matches!(c_tasks::read(3, 0, &text, &roots(), alloc), Ok(c_tasks::Request::Tree { request: 3 })));
+    }
+}
 
 /// tikv-jemalloc-sys's record as `check` leaves it: three tree requests in `OUT_DIR/build`, one
 /// state holding the copied `configure`, and the script's own copy of it as an inline file.
 fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
+    outputs.link_libs.push(GuardedString::from_str_in(shape.library, alloc));
+    outputs.link_search.push((shape.search, GuardedString::from_str_in(shape.directory, alloc)));
     let (configure, prefix, cwd) = with alloc = alloc {
         let mut configure = guard(blaze_own::cap::String::from_str(OUT), alloc);
         configure.0.push_str("/build/configure");
@@ -59,7 +85,7 @@ fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
             let mut env = GuardedVec::new_in(alloc);
             env.push((GuardedString::from_str_in("CC", alloc), GuardedString::from_str_in(shape.cc, alloc)));
             env.push((GuardedString::from_str_in("CFLAGS", alloc), GuardedString::from_str_in("-O2 -isysroot /sdk", alloc)));
-            outputs.c_trees.push(CTree { request: at as u32, cwd: GuardedString::from_str_in(cwd.0.as_str(), alloc), env });
+            outputs.c_trees.push(CTree { request: u32::try_from(at).required("request index"), cwd: GuardedString::from_str_in(cwd.0.as_str(), alloc), env });
         }
     }
     let digest = snap_digest(shape.configure.as_bytes());
@@ -68,8 +94,8 @@ fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
     entries.push((GuardedString::from_str_in("build", alloc), Snap::Folder));
     entries.push((GuardedString::from_str_in("build/configure", alloc), Snap::Held(digest)));
     outputs.c_states.push(CState { entries });
-    outputs.add_file("build/configure", shape.configure.as_bytes(), FileLimits::DEFAULT, alloc).expect("the script's copy");
-    outputs.add_file("build/lib/libjemalloc_pic.a", b"a placeholder the script never wrote", FileLimits::DEFAULT, alloc).expect("a stale file");
+    outputs.add_file("build/configure", shape.configure.as_bytes(), FileLimits::DEFAULT, alloc).required("the script's copy");
+    outputs.add_file("build/lib/libjemalloc_pic.a", b"a placeholder the script never wrote", FileLimits::DEFAULT, alloc).required("a stale file");
     let mut bytes = GuardedVec::new_in(alloc);
     outputs.encode_into(&mut bytes);
     bytes
@@ -88,7 +114,9 @@ impl TreeRunner for Fake {
         if let Some((request, exit)) = self.fails {
             return Ok(TreeRan::Failed { request, exit, last_lines: with alloc = alloc { last_lines(b"checking for cc... cc\nmake: *** [lib/libjemalloc.a] Error 2\n", 1) } });
         }
-        let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|_| Refused { words: GuardedString::from_str_in("the state", alloc) })?;
+        let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|error| Refused {
+            words: GuardedString::from_str_in(&format!("the state: {error}"), alloc),
+        })?;
         let archive = with alloc = alloc {
             let mut archive = Scratch::new();
             for step in job.steps.iter() {
@@ -108,7 +136,7 @@ impl TreeRunner for Fake {
         let mut files = GuardedVec::new_in(alloc);
         // Unsorted on purpose: `run_tree` sorts.
         files.push(StoredFile { name: GuardedString::from_str_in("include/jemalloc/jemalloc.h", alloc), len: 3, mode: FileMode::Plain, sha256: [5; 32] });
-        files.push(StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: archive.len() as u64, mode: FileMode::Plain, sha256: ContentId::of("fake tree", &archive).0 });
+        files.push(StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: crate::wire_len(archive.len()), mode: FileMode::Plain, sha256: ContentId::of("fake tree", &archive).0 });
         Ok(TreeRan::Made { files, left_out: 1 })
     }
 }
@@ -198,8 +226,8 @@ fn ask_in_area(
     store: &mut Store,
 ) -> Result<(ContentId, std::vec::Vec<(std::string::String, [u8; 32])>, bool), std::string::String> {
     let alloc = blaze_own::testing::heap().alloc();
-    let outputs = OutputsRef::open(record).expect("the record opens");
-    let plan = c_tasks::plan(&outputs, &roots(), &[], alloc).expect("the plan");
+    let outputs = OutputsRef::open(record).required("the record opens");
+    let plan = c_tasks::plan(&outputs, &roots(), &[], alloc).required("the plan");
     assert_eq!(plan.trees.as_slice(), [0, 1, 2], "the three requests are the tree");
     let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler: [beyond.compiler; 32], sdk: b"26.1 25B78", target: "aarch64-apple-darwin" };
     let tools = [
@@ -238,9 +266,12 @@ fn a_changed_input_reruns_the_tree() {
     let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
     let mut runner = Fake { ran: 0, fails: None };
     let (key, _, _) = ask(&base, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
-    let cases: [(&str, GuardedVec<'_, u8>, Beyond); 5] = [
+    let cases = [
         ("a step's environment", record(Shape { cc: "clang", ..BASE }, alloc), SAME),
         ("the state's bytes", record(Shape { configure: "#!/bin/sh\necho other\n", ..BASE }, alloc), SAME),
+        ("a demanded file", record(Shape { library: "static:+verbatim=config.log", ..BASE }, alloc), SAME),
+        ("a search kind", record(Shape { search: SearchKind::Crate, ..BASE }, alloc), SAME),
+        ("a search path", record(Shape { directory: "/package", ..BASE }, alloc), SAME),
         ("a tool's digest", record(BASE, alloc), Beyond { make: 9, ..SAME }),
         ("the compiler", record(BASE, alloc), Beyond { compiler: 8, ..SAME }),
         ("the OS build", record(BASE, alloc), Beyond { os_build: "25C56", ..SAME }),
@@ -249,12 +280,28 @@ fn a_changed_input_reruns_the_tree() {
         let (moved, _, ran) = ask(bytes, *beyond, &mut runner, &mut store).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_ne!(moved, key, "{what} moves the key");
         assert!(ran, "{what} reruns the tree");
-        assert_eq!(runner.ran, at as u32 + 2, "{what}: one run more");
+        assert_eq!(runner.ran, u32::try_from(at).required("request index") + 2, "{what}: one run more");
     }
     // Control: the same inputs again run nothing.
     let (again, _, ran) = ask(&base, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((again, ran), (key, false));
-    assert_eq!(runner.ran, 6);
+    assert_eq!(usize::try_from(runner.ran).required("run count"), cases.len() + 1);
+}
+
+#[test]
+fn tree_state_keys_final_files_by_the_same_content_as_held_files() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let bytes = record(BASE, alloc);
+    let held = OutputsRef::open(&bytes).required("opens");
+    let mut outputs = held.to_owned(alloc);
+    outputs.c_states[0].entries[1].1 = Snap::Final;
+    let mut encoded = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut encoded);
+    let replaced = OutputsRef::open(&encoded).required("opens");
+    assert_eq!(
+        crate::c_tasks_tree::state_digest(&held, 0).required("held state"),
+        crate::c_tasks_tree::state_digest(&replaced, 0).required("final state"),
+    );
 }
 
 /// (c) A failing step: the crate, its command as recorded, its exit and its last lines; nothing
@@ -307,7 +354,7 @@ fn a_tree_without_its_folder_is_refused_by_name() {
 fn the_trees_section_round_trips_and_built_drops_it() {
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = record(BASE, alloc);
-    let opened = OutputsRef::open(&bytes).expect("opens");
+    let opened = OutputsRef::open(&bytes).required("opens");
     let trees: std::vec::Vec<_> = opened.c_trees().map(|t| (t.request, t.cwd.to_owned(), t.var("CC").map(str::to_owned))).collect();
     let cwd = format!("{OUT}/build");
     assert_eq!(trees, [(0, cwd.clone(), Some("cc".to_owned())), (1, cwd.clone(), Some("cc".to_owned())), (2, cwd, Some("cc".to_owned()))]);
@@ -316,7 +363,7 @@ fn the_trees_section_round_trips_and_built_drops_it() {
     assert_eq!(again.as_slice(), bytes.as_slice(), "to_owned and encode give the same bytes");
 
     let broken = |edit: &dyn Fn(&mut Outputs<'static>)| {
-        let mut outputs = OutputsRef::open(&bytes).expect("opens").to_owned(alloc);
+        let mut outputs = OutputsRef::open(&bytes).required("opens").to_owned(alloc);
         edit(&mut outputs);
         let mut out = GuardedVec::new_in(alloc);
         outputs.encode_into(&mut out);
@@ -328,10 +375,10 @@ fn the_trees_section_round_trips_and_built_drops_it() {
     assert!(matches!(broken(&|o| o.c_trees.swap(0, 1)), Some(RecordError::CInput { .. })), "requests out of order");
 
     let tree = [StoredFile { name: GuardedString::from_str_in("build/lib/libjemalloc_pic.a", alloc), len: 9, mode: FileMode::Plain, sha256: [4; 32] }];
-    let built = c_tasks::built(&opened, &[], &tree, alloc).expect("built");
+    let built = c_tasks::built(&opened, &[], &tree, alloc).required("built");
     let mut out = GuardedVec::new_in(alloc);
     built.encode_into(&mut out);
-    let reopened = OutputsRef::open(&out).expect("the built record opens");
+    let reopened = OutputsRef::open(&out).required("the built record opens");
     assert_eq!(reopened.c_trees().count(), 0);
     assert_eq!(reopened.c_requests().count(), 0);
     match reopened.file("build/lib/libjemalloc_pic.a") {
@@ -367,8 +414,8 @@ fn a_file_holding_a_host_folder_is_named_unless_a_log_or_a_depfile() {
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = record(BASE, alloc);
     let run = |file: &'static str, store: &mut Store| -> Result<u32, std::string::String> {
-        let outputs = OutputsRef::open(&bytes).expect("the record opens");
-        let plan = c_tasks::plan(&outputs, &roots(), &[], alloc).expect("the plan");
+        let outputs = OutputsRef::open(&bytes).required("the record opens");
+        let plan = c_tasks::plan(&outputs, &roots(), &[], alloc).required("the plan");
         let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler: [7; 32], sdk: b"26.1 25B78", target: "aarch64-apple-darwin" };
         let inputs = TreeInputs { toolchain: &toolchain, tools: &[], os_build: "25B78", sources: &[], runner: "fake 1" };
         run_tree(PACKAGE, &outputs, &roots(), &plan.trees, &inputs, &mut Leaky { file }, &AlwaysPresentArea, store, alloc).map(|done| done.left_out).map_err(|error| error.to_string())
@@ -376,6 +423,8 @@ fn a_file_holding_a_host_folder_is_named_unless_a_log_or_a_depfile() {
     for file in ["config.log", "src/arena.d"] {
         let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
         assert_eq!(run(file, &mut store), Ok(1), "twin: {file} is let go and counted");
+        assert_eq!(run(file, &mut store), Ok(1), "a hit preserves the count for {file}");
+        assert_eq!(store.puts, 1);
     }
     let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
     let error = run("bin/jemalloc-config", &mut store).expect_err("control: an installed file holding the folder is refused");
@@ -383,6 +432,18 @@ fn a_file_holding_a_host_folder_is_named_unless_a_log_or_a_depfile() {
     assert_eq!(store.puts, 0, "nothing recorded");
     assert!(!crate::c_tasks_tree::left_out_holding_a_host_folder("lib/libjemalloc.a"), "an archive is never let go");
     assert!(!crate::c_tasks_tree::left_out_holding_a_host_folder("src/arena.d/x.h"), "a folder named like a depfile is not one");
+}
+
+#[test]
+fn a_tree_file_name_cannot_contain_nul() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut files = [StoredFile {
+        name: GuardedString::from_str_in("lib/x\0.a", alloc),
+        len: 1,
+        mode: FileMode::Plain,
+        sha256: [1; 32],
+    }];
+    assert_eq!(crate::c_tasks_tree::check_files(&mut files), Err("lib/x\0.a"));
 }
 
 /// A tree error's words name what the coordinator reads first.
@@ -402,6 +463,8 @@ fn evicted_tree_files_trigger_rerun() {
     let (mut runner, mut store) = (Fake { ran: 0, fails: None }, Store { held: std::vec::Vec::new(), puts: 0 });
     let first = ask(&bytes, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
     assert!(first.2 && runner.ran == 1);
-    let evicted = ask_in_area(&bytes, SAME, &mut runner, &EmptyArea, &mut store).unwrap_or_else(|e| panic!("{e}"));
-    assert!(evicted.2 && runner.ran == 2, "evicted tree blob forces rerun");
+    let error = ask_in_area(&bytes, SAME, &mut runner, &EmptyArea, &mut store).expect_err("rerun did not restore the files");
+    assert_eq!(runner.ran, 2, "evicted tree blob forces rerun");
+    assert!(error.contains("build/lib/libjemalloc_pic.a"), "{error}");
+    assert_eq!(store.puts, 1, "never republish a tree with missing files");
 }

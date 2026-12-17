@@ -6,7 +6,7 @@
 use blaze_own::cap::String as CapString;
 use blaze_own::{Alloc, Arena, Bump, DropWith, ParseIn};
 
-use super::{FromHexAscii, IntSyntax, ParseError, parse_int, quoted_span};
+use super::{FromHexAscii, ParseError, digit_value, quoted_span};
 
 /// A quoted string's text: borrowed from the input when it had no escape, else owned with zero
 /// stored allocator (`blaze_own::cap::String`).
@@ -85,17 +85,19 @@ impl<'a> DropWith<Arena<'a>> for Unquoted<'_> {
 fn unescape_into(body: &str, first: usize, out: &mut CapString) -> Result<(), ParseIn<ParseError>>
 using alloc: Alloc<'_>
 {
-    out.try_push_str(&body[1..first]).map_err(ParseIn::Refused)?;
+    let bad = |at: usize| ParseIn::Invalid(ParseError { at, expected: "an escape (`\\n \\r \\t \\\\ \\0 \\\" \\' \\xNN \\u{N}`)" });
+    let prefix = body.get(1..first).ok_or_else(|| bad(first))?;
+    out.try_push_str(prefix).map_err(ParseIn::Refused)?;
     let mut i = first;
     let bytes = body.as_bytes();
     while i < body.len() {
-        if bytes[i] != b'\\' {
-            let next = body[i..].find('\\').map_or(body.len(), |at| i + at);
-            out.try_push_str(&body[i..next]).map_err(ParseIn::Refused)?;
-            i = next;
+        if bytes.get(i) != Some(&b'\\') {
+            let tail = body.get(i..).ok_or_else(|| bad(i))?;
+            let run = tail.split_once('\\').map_or(tail, |(run, _)| run);
+            out.try_push_str(run).map_err(ParseIn::Refused)?;
+            i += run.len();
             continue;
         }
-        let bad = |at: usize| ParseIn::Invalid(ParseError { at, expected: "an escape (`\\n \\r \\t \\\\ \\0 \\\" \\' \\xNN \\u{N}`)" });
         let simple = match bytes.get(i + 1) {
             Some(b'n') => Some('\n'),
             Some(b'r') => Some('\r'),
@@ -104,7 +106,7 @@ using alloc: Alloc<'_>
             Some(b'0') => Some('\0'),
             Some(b'"') => Some('"'),
             Some(b'\'') => Some('\''),
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some(c) = simple {
             out.try_push(c).map_err(ParseIn::Refused)?;
@@ -119,20 +121,33 @@ using alloc: Alloc<'_>
                 i += 4;
             }
             Some(b'u') if bytes.get(i + 2) == Some(&b'{') => {
-                let close = body[i + 3..].find('}').ok_or_else(|| bad(i))?;
-                let hex = &body[i + 3..i + 3 + close];
-                if hex.is_empty() || hex.len() > 6 {
+                let (hex, tail) = body.get(i + 3..).and_then(|s| s.split_once('}')).ok_or_else(|| bad(i))?;
+                if hex.is_empty() {
                     return Err(bad(i));
                 }
-                let (code, rest) = parse_int::<u32>(hex, IntSyntax::HEX).map_err(|_| bad(i))?;
-                let c = match rest.is_empty() {
-                    true => char::from_u32(code).ok_or_else(|| bad(i))?,
-                    false => return Err(bad(i)),
-                };
+                // Rust permits underscores after the first digit. Only the
+                // six hex digits count toward the 24-bit accumulator bound.
+                let mut code = 0u32;
+                let mut digits = 0;
+                for (offset, byte) in hex.bytes().enumerate() {
+                    if byte == b'_' && digits != 0 {
+                        continue;
+                    }
+                    let digit = digit_value(byte, 16).ok_or_else(|| {
+                        let expected = if offset == 0 { "a digit" } else { "a hexadecimal digit" };
+                        ParseIn::Invalid(ParseError { at: i + 3 + offset, expected })
+                    })?;
+                    if digits == 6 {
+                        return Err(bad(i));
+                    }
+                    code = (code << 4) | u32::from(digit);
+                    digits += 1;
+                }
+                let c = char::from_u32(code).ok_or_else(|| bad(i))?;
                 out.try_push(c).map_err(ParseIn::Refused)?;
-                i += 4 + close;
+                i = body.len() - tail.len();
             }
-            _ => return Err(bad(i)),
+            Some(_) | None => return Err(bad(i)),
         }
     }
     Ok(())

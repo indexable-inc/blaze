@@ -10,6 +10,7 @@
 //! absolute paths, so the old `--root <dir>` flag is that grant now).
 
 #![feature(macro_attr)]
+#![forbid(unsafe_code)]
 
 use core::fmt;
 
@@ -28,14 +29,26 @@ use bstd::{
     fs::{Content, Dir, Durable, EntryKind, FsError, Meta, ReadWrite, WalkError, WalkLimits},
     mem::{Bytes, Frame, Heap, Mem},
     out::{Out, OutError},
-    path::{Path, PathError},
+    path::{Path, PathError, RelPath},
 };
 
-const INDEX_REL_PATH: &str = ".blaze/ctx-index.cbor";
+const INDEX_PATH: RelPath<'static> = RelPath::new(".blaze/ctx-index.cbor");
+const INDEX_REL_PATH: &str = INDEX_PATH.as_str();
+const DOCS_DIR: RelPath<'static> = RelPath::new("docs");
+const KB_FACTS: RelPath<'static> = RelPath::new("agents/kb/facts.jsonl");
+const KB_DEAD_ENDS: RelPath<'static> = RelPath::new("agents/kb/dead_ends.jsonl");
+const KB_BASELINES: RelPath<'static> = RelPath::new("agents/kb/baselines.jsonl");
+const CRATES_DIR: RelPath<'static> = RelPath::new("crates");
+const CARGO_TOML: RelPath<'static> = RelPath::new("Cargo.toml");
+const LIB_RS: RelPath<'static> = RelPath::new("src/lib.rs");
+const MAIN_RS: RelPath<'static> = RelPath::new("src/main.rs");
 
 /// The most bytes of the repository's files (and of the cache read back) one run holds at
 /// once, in its own arena: every crate's manifest and entry file, every doc and agent note.
-const REPO_BYTES: usize = 4 << 30;
+const REPO_BYTES: usize = match 1usize.checked_shl(32) {
+    Some(bytes) => bytes,
+    None => usize::MAX >> 1, // Largest addressable slice on narrower targets.
+};
 
 /// The bounds of one walk of `docs/`.
 const WALK: WalkLimits = WalkLimits { folders: 1 << 16, entries: 1 << 22, depth: 64 };
@@ -73,7 +86,7 @@ enum CtxError<'r> {
     UnknownCommand(&'r str),
     FlagWantsValue { flag: &'static str, wants: &'static str },
     UnknownFormat(&'r str),
-    BadBudget(&'r str),
+    BadBudget(&'r str, core::num::ParseIntError),
     ZeroBudget,
     UnknownFlag(&'r str),
     /// `--root <dir>` is the `root` grant now.
@@ -84,12 +97,14 @@ enum CtxError<'r> {
     Walk(WalkError<PathError>),
     /// A crate's folder under `crates/` has a name no path holds.
     CrateName(PathError),
-    NotUtf8(Path),
+    AnchorPath(PathError),
+    NotUtf8(Path, core::str::Utf8Error),
     Workspace(blaze_toml::Error),
     Cache { path: &'static str, error: CacheError<'static> },
+    InvalidIndex(CacheError<'static>),
     NoIndex { path: &'static str },
-    DocNotFound { doc: &'r str, indexed: usize },
-    Search(SearchError),
+    OutlineNotFound { path: &'r str },
+    Search(SearchError<'static>),
     Format(FormatError<'static>),
     Out(OutError),
     Memory(Stopped),
@@ -101,31 +116,33 @@ impl fmt::Display for CtxError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CtxError::UnknownCommand(other) => {
-                write!(f, "unknown subcommand '{other}' (expected index|query|outline|area|map)")
+                write!(f, "unknown subcommand {other:?} (expected index|query|outline|area|map)")
             }
             CtxError::FlagWantsValue { flag, wants } => write!(f, "{flag} requires {wants}"),
-            CtxError::UnknownFormat(val) => write!(f, "unsupported format '{val}' (expected 'tab' or 'json')"),
-            CtxError::BadBudget(val) => write!(f, "invalid --budget '{val}': expected positive integer"),
+            CtxError::UnknownFormat(val) => write!(f, "unsupported format {val:?} (expected 'tab' or 'json')"),
+            CtxError::BadBudget(val, error) => write!(f, "invalid --budget {val:?}: expected positive integer ({error})"),
             CtxError::ZeroBudget => f.write_str("--budget must be > 0"),
-            CtxError::UnknownFlag(flag) => write!(f, "unknown flag '{flag}'"),
+            CtxError::UnknownFlag(flag) => write!(f, "unknown flag {flag:?}"),
             CtxError::RootIsAGrant => {
                 f.write_str("--root is the `root` grant now: `blaze-ctx --grant root=<dir> <subcommand> ..`")
             }
             CtxError::ExtraArgument { command, first } => {
-                write!(f, "unexpected positional argument for '{command}': '{first}'")
+                write!(f, "unexpected positional argument for '{command}': {first:?}")
             }
             CtxError::MissingArgument { command, example } => write!(f, "{command} requires {example}"),
             CtxError::Fs(error) => write!(f, "{error}"),
             CtxError::Walk(error) => write!(f, "{error}"),
             CtxError::CrateName(error) => write!(f, "a folder under crates/ has a name no path holds: {error}"),
-            CtxError::NotUtf8(path) => write!(f, "{path} is not UTF-8"),
+            CtxError::AnchorPath(error) => write!(f, "invalid KB anchor path: {error}"),
+            CtxError::NotUtf8(path, error) => write!(f, "{:?} is not UTF-8: {error}", path.as_str()),
             CtxError::Workspace(error) => write!(f, "Cargo.toml: {error}"),
             CtxError::Cache { path, error } => {
                 write!(f, "failed to load {path} ({error}); delete it and rebuild with `blaze-ctx index`")
             }
+            CtxError::InvalidIndex(error) => write!(f, "cannot publish {INDEX_REL_PATH}: {error}"),
             CtxError::NoIndex { path } => write!(f, "no index at {path}; run `blaze-ctx index` first"),
-            CtxError::DocNotFound { doc, indexed } => {
-                write!(f, "document '{doc}' not found in index ({indexed} docs indexed)")
+            CtxError::OutlineNotFound { path } => {
+                write!(f, "no document or crate entry indexed for {path:?}")
             }
             CtxError::Search(error) => write!(f, "{error}"),
             CtxError::Format(error) => write!(f, "{error}"),
@@ -199,9 +216,10 @@ impl Run<'_> {
                  USAGE:\n\
                  \x20 blaze-ctx [--grant root=<dir>] index [--format tab|json]\n\
                  \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand] [--include-stale]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] outline <doc-or-entry-path> [--format tab|json]\n\
                  \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json] [--include-stale]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]",
+                 \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]\n\n\
+                 Use -- before positional arguments that start with --.",
             )
             .map_err(CtxError::Out)
     }
@@ -220,6 +238,14 @@ impl Run<'_> {
         let mut i = 2usize;
         while let Some(arg) = args.get(i) {
             match arg {
+                "--" => {
+                    i += 1;
+                    while let Some(pos) = args.get(i) {
+                        flags.positional.push(pos);
+                        i += 1;
+                    }
+                    break;
+                }
                 "--root" => return Err(CtxError::RootIsAGrant),
                 "--format" => {
                     let val = args
@@ -232,7 +258,7 @@ impl Run<'_> {
                     let val = args
                         .get(i + 1)
                         .ok_or(CtxError::FlagWantsValue { flag: "--budget", wants: "a positive integer" })?;
-                    flags.budget = val.parse::<usize>().map_err(|_| CtxError::BadBudget(val))?;
+                    flags.budget = val.parse::<usize>().map_err(|error| CtxError::BadBudget(val, error))?;
                     if flags.budget == 0 {
                         return Err(CtxError::ZeroBudget);
                     }
@@ -277,7 +303,7 @@ impl Run<'_> {
         let started = self.clock.now();
         let arena = self.arena()?;
         let frame = arena.alloc();
-        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
+        let cache_path = Path::from_rel(INDEX_PATH);
 
         // Load the existing cache if present; report & rebuild cleanly on schema version
         // mismatch (Rule 26). Any other unreadable cache is an error naming it.
@@ -304,11 +330,11 @@ impl Run<'_> {
         };
 
         let owned = self.collect_repo_files(frame)?;
-        let mut excluded_refs: Scratch<'static, &str> = Scratch::with_capacity(owned.excluded.len());
+        let mut excluded_refs: Scratch<'static, &str> = Scratch::new();
         for e in owned.excluded.iter() {
             excluded_refs.push(e.as_str());
         }
-        let mut crate_snaps: Scratch<'static, CrateSnapshot<'_>> = Scratch::with_capacity(owned.crates.len());
+        let mut crate_snaps: Scratch<'static, CrateSnapshot<'_>> = Scratch::new();
         for c in owned.crates.iter() {
             crate_snaps.push(CrateSnapshot {
                 dir: c.dir.as_str(),
@@ -330,8 +356,7 @@ impl Run<'_> {
             .kb_baselines
             .as_ref()
             .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
-        let mut anchor_refs: Scratch<'static, (&str, [u8; 32])> =
-            Scratch::with_capacity(owned.anchor_sha256.len());
+        let mut anchor_refs: Scratch<'static, (&str, [u8; 32])> = Scratch::new();
         for (path, digest) in owned.anchor_sha256.iter() {
             anchor_refs.push((path.as_str(), *digest));
         }
@@ -352,7 +377,7 @@ impl Run<'_> {
             // Nothing changed: the cache read above is the index; its length is the file's.
             Some((_, len)) if stats.reindexed == 0 && stats.removed == 0 => *len,
             Some(_) | None => {
-                let cbor = index.to_cbor();
+                let cbor = index.to_cache_cbor().map_err(CtxError::InvalidIndex)?;
                 // Derived data: replaced all at once for a reader, made again after a crash.
                 self.root
                     .publish(self.cx, &cache_path, Content::bytes(cbor.as_slice()), Durable::No)
@@ -371,7 +396,7 @@ impl Run<'_> {
     fn file_snaps<'s>(&self, files: &'s [OwnedFile<'_>]) -> Scratch<'static, FileSnapshot<'s>>
         using alloc: Alloc<'static>
     {
-        let mut snaps = Scratch::with_capacity(files.len());
+        let mut snaps = Scratch::new();
         for f in files {
             snaps.push(FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
         }
@@ -379,7 +404,7 @@ impl Run<'_> {
     }
 
     fn load_index(&self, frame: &Frame) -> Result<CtxIndex<'static>, CtxError<'static>> using alloc: Alloc<'static> {
-        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
+        let cache_path = Path::from_rel(INDEX_PATH);
         if self.root.stat(self.cx, &cache_path).map_err(CtxError::Fs)?.is_none() {
             return Err(CtxError::NoIndex { path: INDEX_REL_PATH });
         }
@@ -418,13 +443,16 @@ impl Run<'_> {
         let Some(&doc_path) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "outline",
-                example: "a document path, e.g. `blaze-ctx outline docs/plan/design/ctx.md`",
+                example: "a document or crate entry path, e.g. `blaze-ctx outline docs/plan/design/ctx.md`",
             });
         };
+        if let Some(&first) = flags.positional.as_slice().get(1) {
+            return Err(CtxError::ExtraArgument { command: "outline", first });
+        }
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
         let report = doc_outline(&index, doc_path, alloc)
-            .ok_or(CtxError::DocNotFound { doc: doc_path, indexed: index.docs.len() })?;
+            .ok_or(CtxError::OutlineNotFound { path: doc_path })?;
         let val = outline_to_value(&report, alloc);
         let rendered = render_value(&val, flags.format, alloc).map_err(CtxError::Format)?;
         self.write_stdout(rendered.as_str())
@@ -438,9 +466,13 @@ impl Run<'_> {
                 example: "a crate or topic name, e.g. `blaze-ctx area blaze-ty`",
             });
         };
+        if let Some(&first) = flags.positional.as_slice().get(1) {
+            return Err(CtxError::ExtraArgument { command: "area", first });
+        }
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
-        let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, alloc);
+        let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, alloc)
+            .map_err(CtxError::Search)?;
         let val = area_to_value(&report, alloc);
         let rendered = render_value(&val, flags.format, alloc).map_err(CtxError::Format)?;
         self.write_stdout(rendered.as_str())
@@ -477,6 +509,16 @@ impl Run<'_> {
         Ok(bytes)
     }
 
+    /// Reject malformed source text before incremental reuse or anchor extraction.
+    /// The CBOR index and arbitrary files hashed for anchors stay byte-oriented.
+    fn read_source<'f>(&self, frame: &'f Frame, path: Path) -> Result<OwnedFile<'f>, CtxError<'static>> {
+        let bytes = self.read(frame, &path)?;
+        if let Err(error) = core::str::from_utf8(bytes.as_slice()) {
+            return Err(CtxError::NotUtf8(path, error));
+        }
+        Ok(OwnedFile { path, bytes })
+    }
+
     /// Whether a file (not a folder) is at `path`.
     fn is_file(&self, path: &Path) -> Result<bool, CtxError<'static>> {
         Ok(matches!(self.root.stat(self.cx, path).map_err(CtxError::Fs)?, Some(Meta { dir: false, .. })))
@@ -487,8 +529,7 @@ impl Run<'_> {
         if !self.is_file(&path)? {
             return Ok(None);
         }
-        let bytes = self.read(frame, &path)?;
-        Ok(Some(OwnedFile { path, bytes }))
+        self.read_source(frame, path).map(Some)
     }
 
     fn collect_repo_files<'f>(&self, frame: &'f Frame) -> Result<OwnedRepo<'f>, CtxError<'static>>
@@ -498,12 +539,12 @@ impl Run<'_> {
         let crates = self.collect_crates(frame)?;
         // Skip the generated doc index `docs/README.md` (not a primary design doc; avoids noisy
         // edges).
-        let docs = self.collect_files(frame, &bstd::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
+        let docs = self.collect_files(frame, &Path::from_rel(DOCS_DIR), "md", &["upstream"], &["docs/README.md"])?;
 
         // Read native KB JSONL stores if present (replacing legacy `agents/howto/` & `agents/annoyances/`).
-        let kb_facts = self.read_optional_file(frame, bstd::path!("agents/kb/facts.jsonl"))?;
-        let kb_dead_ends = self.read_optional_file(frame, bstd::path!("agents/kb/dead_ends.jsonl"))?;
-        let kb_baselines = self.read_optional_file(frame, bstd::path!("agents/kb/baselines.jsonl"))?;
+        let kb_facts = self.read_optional_file(frame, Path::from_rel(KB_FACTS))?;
+        let kb_dead_ends = self.read_optional_file(frame, Path::from_rel(KB_DEAD_ENDS))?;
+        let kb_baselines = self.read_optional_file(frame, Path::from_rel(KB_BASELINES))?;
 
         // Scan anchored paths from `path_hashes` in `facts.jsonl` and `dead_ends.jsonl`, hashing
         // each unique existing file with SHA-256 for anchor freshness verification.
@@ -517,12 +558,9 @@ impl Run<'_> {
             }
             collect_kb_anchor_paths(kb_slices.as_slice(), alloc)
         };
-        let mut anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])> =
-            Scratch::with_capacity(anchor_paths.len());
+        let mut anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])> = Scratch::new();
         for raw_path in anchor_paths {
-            let Ok(rel) = Path::new(raw_path.as_str()) else {
-                continue;
-            };
+            let rel = Path::new(raw_path.as_str()).map_err(CtxError::AnchorPath)?;
             if self.is_file(&rel)? {
                 let bytes = self.read(frame, &rel)?;
                 let digest = blaze_sha256::digest(bytes.as_slice());
@@ -538,19 +576,19 @@ impl Run<'_> {
         using alloc: Alloc<'static>
     {
         let mut excluded = Scratch::new();
-        let root_toml = bstd::path!("Cargo.toml");
+        let root_toml = Path::from_rel(CARGO_TOML);
         if self.root.stat(self.cx, &root_toml).map_err(CtxError::Fs)?.is_none() {
             return Ok(excluded);
         }
         let bytes = self.read(frame, &root_toml)?;
-        let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CtxError::NotUtf8(root_toml))?;
+        let text = core::str::from_utf8(bytes.as_slice()).map_err(|error| CtxError::NotUtf8(root_toml, error))?;
         blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
-            if let Some(ws) = doc.root().get("workspace")
-                && let Some(exc) = ws.get("exclude")
-            {
-                for item in exc.children() {
-                    if let Some(s) = item.as_str() {
-                        with alloc = alloc { excluded.push(Text::from_str(s)); }
+            if let Some(ws) = doc.root().get("workspace") {
+                if let Some(exc) = ws.get("exclude") {
+                    for item in exc.children() {
+                        if let Some(s) = item.as_str() {
+                            with alloc = alloc { excluded.push(Text::from_str(s)); }
+                        }
                     }
                 }
             }
@@ -565,11 +603,11 @@ impl Run<'_> {
         using alloc: Alloc<'static>
     {
         let mut out = Scratch::new();
-        let Some(entries) = self.root.entries(self.cx, &bstd::path!("crates")).map_err(CtxError::Fs)? else {
+        let Some(entries) = self.root.entries(self.cx, &Path::from_rel(CRATES_DIR)).map_err(CtxError::Fs)? else {
             return Ok(out);
         };
         let (cargo_leaf, lib_leaf, main_leaf) =
-            (bstd::path!("Cargo.toml"), bstd::path!("src/lib.rs"), bstd::path!("src/main.rs"));
+            (Path::from_rel(CARGO_TOML), Path::from_rel(LIB_RS), Path::from_rel(MAIN_RS));
         for i in 0..entries.len() {
             if entries.kind(i) != EntryKind::Dir {
                 continue;
@@ -579,15 +617,15 @@ impl Run<'_> {
             if !self.is_file(&cargo_path)? {
                 continue;
             }
-            let cargo_toml = self.read(frame, &cargo_path)?;
+            let cargo_toml = self.read_source(frame, cargo_path)?.bytes;
             let lib_rs = dir.join(&lib_leaf);
             let main_rs = dir.join(&main_leaf);
             let entry = if self.is_file(&lib_rs)? {
-                let bytes = self.read(frame, &lib_rs)?;
-                Some((lib_rs, bytes))
+                let file = self.read_source(frame, lib_rs)?;
+                Some((file.path, file.bytes))
             } else if self.is_file(&main_rs)? {
-                let bytes = self.read(frame, &main_rs)?;
-                Some((main_rs, bytes))
+                let file = self.read_source(frame, main_rs)?;
+                Some((file.path, file.bytes))
             } else {
                 None
             };
@@ -630,10 +668,9 @@ impl Run<'_> {
             .map_err(CtxError::Walk)?;
         paths.as_mut_slice().sort_unstable();
 
-        let mut files = Scratch::with_capacity(paths.len());
+        let mut files = Scratch::new();
         for path in paths {
-            let bytes = self.read(frame, &path)?;
-            files.push(OwnedFile { path, bytes });
+            files.push(self.read_source(frame, path)?);
         }
         Ok(files)
     }

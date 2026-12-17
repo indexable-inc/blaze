@@ -31,6 +31,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
 use crate::{
+    int::Int,
     Cx, Plant,
     fs::{Content, Dir, Durable, FsKind, Put, ReadWrite, Staged},
     io::{Io, Limits, SimWorld},
@@ -42,12 +43,12 @@ const BOOT: &str = "boot";
 
 fn content(at: usize) -> Vec<u8> {
     // Past a sector, so a power cut can tear one.
-    (0..300 + 700 * at).map(|i| (i * 31 + at * 7 + 1) as u8).collect()
+    (0..300 + 700 * at).map(|i| (i * 31 + at * 7 + 1).truncate_to::<u8>()).collect()
 }
 
 /// Writer `w`'s `n`th mutable record: its own length and bytes.
 fn mutable(w: usize, n: usize) -> Vec<u8> {
-    (0..20 + 8 * w + n).map(|i| (w * 50 + n + i) as u8).collect()
+    (0..20 + 8 * w + n).map(|i| (w * 50 + n + i).truncate_to::<u8>()).collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,11 +80,11 @@ struct Plan {
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
     let latency_us = *tape.one_of(&[0, 50, 2_000], "latency us");
-    let writers = tape.int_in(2..=4u64, "writers") as usize;
+    let writers = tape.int_in(2..=4usize, "writers");
     let op = |tape: &Tape| match tape.int_in(0..=4u64, "op") {
         0 => Op::Mutable,
         _ => Op::Publish {
-            at: tape.int_in(0..=2u64, "at") as usize,
+            at: tape.int_in(0..=2usize, "at"),
             durable: *tape.one_of(&[Durable::No, Durable::Started, Durable::Barrier, Durable::Yes], "durable"),
         },
     };
@@ -97,7 +98,7 @@ fn plan(tape: &Tape) -> Plan {
     };
     let steps = (0..tape.int_in(1..=60u64, "steps"))
         .map(|_| match tape.int_in(0..=19u64, "step") {
-            0..=15 => Step::Writer(tape.int_in(0..=(writers as u64 - 1), "writer") as usize),
+            0..=15 => Step::Writer(tape.int_in(0..=writers - 1, "writer")),
             16..=18 => Step::Read,
             _ => Step::Cut,
         })
@@ -134,7 +135,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
     let mut writers: Vec<Writer> = Vec::with_capacity(plan.ops.len());
     for w in 0..plan.ops.len() {
-        let peer_io = io.peer_world_for_test(Some(100 + w as u64)).ok_or("harness: the world is not simulated")?;
+        let peer_io = io.peer_world_for_test(Some(100 + w.widen_to::<u64>())).ok_or("harness: the world is not simulated")?;
         let peer_cx = root(&peer_io);
         let peer_fs = peer_io.need_fs().map_err(|e| format!("harness: {e}"))?;
         let peer_dir = peer_fs.open_dir(&peer_cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
@@ -190,23 +191,23 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             Step::Read => {
                 // Invariant 3.
                 for (name, path_of) in NAMED.iter().enumerate() {
-                    if let Some(got) = read(&cx, &dir, path_of)?
-                        && got != content(name)
-                    {
-                        return Err(format!(
-                            "step {at}: a reader found {path_of} holding {} bytes, not its {}",
-                            got.len(),
-                            content(name).len()
-                        ));
+                    if let Some(got) = read(&cx, &dir, path_of)? {
+                        if got != content(name) {
+                            return Err(format!(
+                                "step {at}: a reader found {path_of} holding {} bytes, not its {}",
+                                got.len(),
+                                content(name).len()
+                            ));
+                        }
                     }
                 }
-                if let Some(got) = read(&cx, &dir, BOOT)?
-                    && !mutables.contains(&got)
-                {
-                    return Err(format!(
-                        "step {at}: a reader found {BOOT} holding {} bytes that no writer published whole",
-                        got.len()
-                    ));
+                if let Some(got) = read(&cx, &dir, BOOT)? {
+                    if !mutables.contains(&got) {
+                        return Err(format!(
+                            "step {at}: a reader found {BOOT} holding {} bytes that no writer published whole",
+                            got.len()
+                        ));
+                    }
                 }
             }
             Step::Cut => {

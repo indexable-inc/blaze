@@ -17,11 +17,12 @@
 
 use core::cmp::Ordering;
 
-use blaze_cad_mesh::geom::{D3, dot, point_order, sqrt, tri_normal, unit, wide};
+use blaze_cad_mesh::geom::{D3, P3, dot, sqrt, tri_normal, unit, wide};
 use blaze_cad_mesh::ids::TriId;
-use blaze_cad_mesh::{Verified, bounds, mass_properties};
+use blaze_cad_mesh::measure::surface_bounds;
+use blaze_cad_mesh::{Verified, mass_properties};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::{Limits, MM_PER_INCH};
@@ -48,7 +49,15 @@ pub enum BlueprintUnit {
 }
 
 impl BlueprintUnit {
-    metre_scale!(length_scale);
+    /// Multiplier converting metres to this unit.
+    #[inline]
+    pub const fn length_scale(self) -> f64 {
+        match self {
+            Self::Millimeter => crate::MM_PER_M,
+            Self::Meter => 1.0,
+            Self::Inch => crate::MM_PER_M / crate::MM_PER_INCH,
+        }
+    }
 
     const fn labels(self) -> [&'static str; 3] {
         match self {
@@ -60,17 +69,20 @@ impl BlueprintUnit {
 
     #[inline]
     pub const fn unit_str(self) -> &'static str {
-        self.labels()[0]
+        let [label, _, _] = self.labels();
+        label
     }
 
     #[inline]
     pub const fn area_unit_str(self) -> &'static str {
-        self.labels()[1]
+        let [_, label, _] = self.labels();
+        label
     }
 
     #[inline]
     pub const fn volume_unit_str(self) -> &'static str {
-        self.labels()[2]
+        let [_, _, label] = self.labels();
+        label
     }
 
     #[inline]
@@ -108,27 +120,33 @@ pub enum BlueprintError {
     BadCreaseThreshold,
     /// The mesh had zero bounding extent along all axes.
     EmptyBounds,
+    CountOverflow,
+    DegenerateTriangle { triangle: u32 },
     /// Output exceeded `opts.max_bytes`.
     TooLarge { bytes: u64, most: u64 },
     Alloc(AllocFailure),
 }
 
-alloc_error!(BlueprintError);
+impl From<AllocFailure> for BlueprintError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Render a 1200×900 4-view dimensioned engineering blueprint SVG for `mesh`.
 pub fn blueprint<'a>(
     mesh: &Verified<'_>,
     opts: BlueprintOpts<'a, '_, '_>,
-) -> Result<Vec<u8, Alloc<'a>>, BlueprintError> {
+) -> Result<Vec<u8>, BlueprintError> {
     if !(opts.crease_cos.is_finite() && opts.crease_cos >= -1.0 && opts.crease_cos <= 1.0) {
         return Err(BlueprintError::BadCreaseThreshold);
     }
 
     let view = mesh.view();
-    let aabb = bounds(&view);
-    let dx = f64::from(aabb.max[0]) - f64::from(aabb.min[0]);
-    let dy = f64::from(aabb.max[1]) - f64::from(aabb.min[1]);
-    let dz = f64::from(aabb.max[2]) - f64::from(aabb.min[2]);
+    let aabb = surface_bounds(&view);
+    let [xmin, ymin, zmin] = wide(aabb.min);
+    let [xmax, ymax, zmax] = wide(aabb.max);
+    let [dx, dy, dz] = [xmax - xmin, ymax - ymin, zmax - zmin];
     let max_dim = dx.max(dy).max(dz);
     if !(max_dim.is_finite() && max_dim > 0.0) {
         return Err(BlueprintError::EmptyBounds);
@@ -138,69 +156,42 @@ pub fn blueprint<'a>(
     let s = opts.scratch;
 
     // 1. Build geometric edge adjacency by exact vertex position (handles split shading vertices).
-    let positions = view.positions();
-    let n_verts = positions.len();
-    let mut order: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, s)?;
-    for i in 0..n_verts {
-        order.try_push(u32::try_from(i).unwrap_or(u32::MAX)).map_err(|r| r.why)?;
-    }
-    order.sort_unstable_by(|&a, &b| point_order(positions[idx(a)], positions[idx(b)]).then(a.cmp(&b)));
-
-    let mut spot_of: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, s)?;
-    for _ in 0..n_verts {
-        spot_of.try_push(0).map_err(|r| r.why)?;
-    }
-    let mut spot_pos: Vec<D3, Alloc<'_>> = Vec::new_in(s);
-    for &vi in order.iter() {
-        let p = positions[idx(vi)];
-        let is_new = match spot_pos.last() {
-            None => true,
-            Some(&prev) => {
-                let prev_f32 = blaze_cad_mesh::geom::narrow(prev);
-                point_order(p, prev_f32) != Ordering::Equal
-            }
-        };
-        if is_new {
-            spot_pos.try_push(wide(p)).map_err(|r| r.why)?;
-        }
-        spot_of[idx(vi)] = u32::try_from(spot_pos.len() - 1).unwrap_or(0);
-    }
+    let spots = crate::guard(mesh.spots(s)?, s);
+    let spot_of = &spots.of_vertex;
 
     // Compute per-triangle unit normals.
     let n_tris = view.triangle_count();
-    let mut tri_normals: Vec<D3, Alloc<'_>> = Vec::try_with_capacity_in(idx(n_tris), s)?;
-    let mut half_edges: Vec<HalfEdge, Alloc<'_>> = Vec::try_with_capacity_in(idx(n_tris) * 3, s)?;
+    let mut tri_normals = crate::work_vec::<D3>(idx(n_tris), s)?;
+    let edge_count = idx(n_tris).checked_mul(3).ok_or(BlueprintError::CountOverflow)?;
+    let mut half_edges = crate::work_vec::<HalfEdge>(edge_count, s)?;
     for t in 0..n_tris {
-        let c = view.corners(TriId(t));
-        let n = unit(tri_normal(wide(c[0]), wide(c[1]), wide(c[2]))).unwrap_or([0.0, 0.0, 1.0]);
-        tri_normals.try_push(n).map_err(|r| r.why)?;
-        let tri = view.triangles()[idx(t)];
-        let s0 = spot_of[idx(tri[0])];
-        let s1 = spot_of[idx(tri[1])];
-        let s2 = spot_of[idx(tri[2])];
+        let [a, b, c] = view.corners(TriId(t)).map(wide);
+        let n = unit(tri_normal(a, b, c))
+            .ok_or(BlueprintError::DegenerateTriangle { triangle: t })?;
+        with alloc = s { tri_normals.try_push(n) }.map_err(|r| r.why)?;
+        let &[i, j, k] = view.triangles().get(idx(t)).ok_or(BlueprintError::CountOverflow)?;
+        let spot = |v| spot_of.get(idx(v)).copied().ok_or(BlueprintError::CountOverflow);
+        let (s0, s1, s2) = (spot(i)?, spot(j)?, spot(k)?);
         for &(a, b) in &[(s0, s1), (s1, s2), (s2, s0)] {
             if a != b {
                 let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                half_edges.try_push(HalfEdge { lo, hi, tri: t }).map_err(|r| r.why)?;
+                with alloc = s { half_edges.try_push(HalfEdge { lo, hi, tri: t }) }.map_err(|r| r.why)?;
             }
         }
     }
     half_edges.sort_unstable();
 
     // Collapse half-edge runs into unique geometric edges with their incident triangles.
-    let mut geom_edges: Vec<GeomEdge, Alloc<'_>> = Vec::new_in(s);
-    let mut i = 0usize;
-    while i < half_edges.len() {
-        let lo = half_edges[i].lo;
-        let hi = half_edges[i].hi;
-        let t0 = half_edges[i].tri;
-        let mut j = i + 1;
-        while j < half_edges.len() && half_edges[j].lo == lo && half_edges[j].hi == hi {
-            j += 1;
+    let mut geom_edges = crate::work_vec::<GeomEdge>(0, s)?;
+    let mut edges = half_edges.iter().peekable();
+    while let Some(&HalfEdge { lo, hi, tri: t0 }) = edges.next() {
+        let mut t1 = None;
+        while let Some(edge) = edges.next_if(|e| e.lo == lo && e.hi == hi) {
+            t1.get_or_insert(edge.tri);
         }
-        let t1 = if j > i + 1 { Some(half_edges[i + 1].tri) } else { None };
-        geom_edges.try_push(GeomEdge { lo, hi, t0, t1 }).map_err(|r| r.why)?;
-        i = j;
+        let lo = *spots.first.get(idx(lo)).ok_or(BlueprintError::CountOverflow)?;
+        let hi = *spots.first.get(idx(hi)).ok_or(BlueprintError::CountOverflow)?;
+        with alloc = s { geom_edges.try_push(GeomEdge { lo, hi, t0, t1 }) }.map_err(|r| r.why)?;
     }
 
     // 2. Define the 4 canonical views and compute shared orthogonal scale.
@@ -263,10 +254,12 @@ pub fn blueprint<'a>(
     const ISO_INNER_W: f64 = 440.0;
     const ISO_INNER_H: f64 = 260.0;
 
-    let top_ext = projected_bounds(&spot_pos, &view_top);
-    let front_ext = projected_bounds(&spot_pos, &view_front);
-    let right_ext = projected_bounds(&spot_pos, &view_right);
-    let iso_ext = projected_bounds(&spot_pos, &view_iso);
+    // Only triangle corners belong to the drawing. Unused vertices can be arbitrarily distant.
+    let top_ext = Bounds2D { min_u: xmin, max_u: xmax, min_v: ymin, max_v: ymax };
+    let front_ext = Bounds2D { min_u: xmin, max_u: xmax, min_v: zmin, max_v: zmax };
+    let right_ext = Bounds2D { min_u: ymin, max_u: ymax, min_v: zmin, max_v: zmax };
+    let corners = (0..n_tris).flat_map(|t| view.corners(TriId(t)).map(wide));
+    let iso_ext = projected_bounds(corners, &view_iso);
 
     let ortho_max_u = top_ext.span_u().max(front_ext.span_u()).max(right_ext.span_u());
     let ortho_max_v = top_ext.span_v().max(front_ext.span_v()).max(right_ext.span_v());
@@ -275,7 +268,8 @@ pub fn blueprint<'a>(
 
     // 3. Emit standalone 1200x900 SVG 1.1 document via blaze-text.
     let part_label = if opts.part_name.is_empty() { "UNNAMED PART" } else { opts.part_name };
-    let mut out = Bytes::new(opts.alloc);
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
 
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"")
@@ -313,13 +307,13 @@ pub fn blueprint<'a>(
     out.str("  </g>\n");
 
     // Reusable scratch buffer for projected segments.
-    let mut segs: Vec<ProjSeg, Alloc<'_>> = Vec::new_in(s);
+    let mut segs = crate::work_vec::<ProjSeg>(0, s)?;
     let unit_scale = opts.unit.length_scale();
     let unit_str = opts.unit.unit_str();
     let dec = opts.unit.decimals();
 
     let geometry = ViewGeometry {
-        spot_pos: &spot_pos,
+        positions: view.positions(),
         tri_normals: &tri_normals,
         edges: &geom_edges,
         crease_cos: opts.crease_cos,
@@ -341,6 +335,7 @@ pub fn blueprint<'a>(
             &geometry,
             dims.map(|(u, v)| (u * unit_scale, v * unit_scale, unit_str, dec)),
             &mut segs,
+            s,
         )?;
     }
 
@@ -418,12 +413,12 @@ pub fn blueprint<'a>(
 
     out.str("</svg>\n");
 
-    let bytes = out.finish().map_err(BlueprintError::Alloc)?;
+    out.finish().map_err(BlueprintError::Alloc)?;
     let len_u64 = bytes.len().widen_to::<u64>();
     if len_u64 > opts.max_bytes {
         return Err(BlueprintError::TooLarge { bytes: len_u64, most: opts.max_bytes });
     }
-    Ok(bytes)
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -501,7 +496,7 @@ impl ProjSeg {
         let by = canon(by);
         match ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by)) {
             Ordering::Greater => ProjSeg { visible, x1: bx, y1: by, x2: ax, y2: ay },
-            _ => ProjSeg { visible, x1: ax, y1: ay, x2: bx, y2: by },
+            Ordering::Less | Ordering::Equal => ProjSeg { visible, x1: ax, y1: ay, x2: bx, y2: by },
         }
     }
 
@@ -524,12 +519,12 @@ impl ProjSeg {
     }
 }
 
-fn projected_bounds(pts: &[D3], spec: &ViewSpec) -> Bounds2D {
+fn projected_bounds(pts: impl Iterator<Item = D3>, spec: &ViewSpec) -> Bounds2D {
     let mut min_u = f64::INFINITY;
     let mut max_u = f64::NEG_INFINITY;
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
-    for &p in pts {
+    for p in pts {
         let u = dot(p, spec.u);
         let v = dot(p, spec.v);
         if u < min_u {
@@ -556,7 +551,7 @@ fn fit_scale(span_u: f64, span_v: f64, max_w: f64, max_h: f64) -> f64 {
 }
 
 struct ViewGeometry<'a> {
-    spot_pos: &'a [D3],
+    positions: &'a [P3],
     tri_normals: &'a [D3],
     edges: &'a [GeomEdge],
     crease_cos: f64,
@@ -564,13 +559,14 @@ struct ViewGeometry<'a> {
 }
 
 fn emit_view(
-    out: &mut Bytes<'_>,
+    out: &mut Bytes<'_, '_>,
     spec: &ViewSpec,
     ext: &Bounds2D,
     scale: f64,
     geometry: &ViewGeometry<'_>,
     dims: Option<(f64, f64, &str, usize)>,
-    segs: &mut Vec<ProjSeg, Alloc<'_>>,
+    segs: &mut blaze_own::cap::Vec<ProjSeg>,
+    s: Alloc<'_>,
 ) -> Result<(), BlueprintError> {
     segs.clear();
     let cx = spec.box_x + spec.box_w * 0.5 - if dims.is_some() { 18.0 } else { 0.0 };
@@ -586,12 +582,12 @@ fn emit_view(
 
     let show_hidden = !spec.is_iso && geometry.show_hidden;
     for &e in geometry.edges {
-        let n0 = geometry.tri_normals[idx(e.t0)];
+        let n0 = *geometry.tri_normals.get(idx(e.t0)).ok_or(BlueprintError::CountOverflow)?;
         let d0 = dot(n0, spec.dir);
         let (is_feature, is_visible) = match e.t1 {
             None => (true, d0 >= -1e-9),
             Some(t1) => {
-                let n1 = geometry.tri_normals[idx(t1)];
+                let n1 = *geometry.tri_normals.get(idx(t1)).ok_or(BlueprintError::CountOverflow)?;
                 let d1 = dot(n1, spec.dir);
                 let sharp = dot(n0, n1) < geometry.crease_cos;
                 let silhouette = (d0 > 1e-9) != (d1 > 1e-9);
@@ -605,14 +601,14 @@ fn emit_view(
         if !is_visible && !show_hidden {
             continue;
         }
-        let (x1, y1) = project(geometry.spot_pos[idx(e.lo)]);
-        let (x2, y2) = project(geometry.spot_pos[idx(e.hi)]);
+        let (x1, y1) = project(wide(*geometry.positions.get(idx(e.lo)).ok_or(BlueprintError::CountOverflow)?));
+        let (x2, y2) = project(wide(*geometry.positions.get(idx(e.hi)).ok_or(BlueprintError::CountOverflow)?));
         let dx = x2 - x1;
         let dy = y2 - y1;
         if dx * dx + dy * dy < 1e-4 {
             continue;
         }
-        segs.try_push(ProjSeg::canonical(is_visible, x1, y1, x2, y2)).map_err(|r| r.why)?;
+        with alloc = s { segs.try_push(ProjSeg::canonical(is_visible, x1, y1, x2, y2)) }.map_err(|r| r.why)?;
     }
 
     segs.sort_unstable_by(|a, b| a.cmp_canon(b));
@@ -691,7 +687,7 @@ fn emit_view(
     Ok(())
 }
 
-fn emit_segments(out: &mut Bytes<'_>, segs: &[ProjSeg]) {
+fn emit_segments(out: &mut Bytes<'_, '_>, segs: &[ProjSeg]) {
     let mut prev: Option<ProjSeg> = None;
     for &seg in segs {
         if prev.is_some_and(|p| p.same_geom(&seg)) {
@@ -715,13 +711,65 @@ fn emit_segments(out: &mut Bytes<'_>, segs: &[ProjSeg]) {
 const PLAIN: &str = "\"/>\n";
 const ARROWS: &str = "\" marker-start=\"url(#arrow-start)\" marker-end=\"url(#arrow-end)\"/>\n";
 
-fn emit_svg_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64, end: &str) {
+fn emit_svg_line(out: &mut Bytes<'_, '_>, x1: f64, y1: f64, x2: f64, y2: f64, end: &str) {
     out.str("      <line x1=\"");
     crate::svg::line_coords(out, [x1, y1, x2, y2], put_coord);
     out.str(end);
 }
 
 #[inline]
-fn put_coord(out: &mut Bytes<'_>, v: f64) {
+fn put_coord(out: &mut Bytes<'_, '_>, v: f64) {
     out.float_fixed(canon(v), 2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlueprintOpts, BlueprintUnit, Limits, blueprint};
+    use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check};
+    use blaze_own::DropWith;
+    use crate::tests::heap;
+
+    #[test]
+    fn unused_vertex_cannot_change_dimensions_or_any_projection() {
+        let positions = [
+            [0.0; 3], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0], [1000.0, -4000.0, 500.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 5];
+        let draw = |count: usize| {
+            let view = match MeshView::new(Columns {
+                positions: &positions[..count],
+                normals: &normals[..count],
+                triangles: &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+                parts: &[PartId(0); 4],
+                roles: &[MaterialRole(0); 4],
+                tangents: &[],
+                uvs: &[],
+                colours: &[],
+                creases: &[],
+            }) {
+                Ok(view) => view,
+                Err(err) => panic!("invalid tetrahedron columns: {err:?}"),
+            };
+            let solid = match check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }) {
+                Ok(solid) => solid,
+                Err(err) => panic!("tetrahedron verification failed: {err:?}"),
+            };
+            match blueprint(&solid, BlueprintOpts {
+                part_name: "tetrahedron",
+                unit: BlueprintUnit::Meter,
+                limits: Limits::SHIPPED,
+                alloc: heap(),
+                scratch: heap(),
+                ..
+            }) {
+                Ok(bytes) => bytes,
+                Err(err) => panic!("tetrahedron blueprint failed: {err:?}"),
+            }
+        };
+        let base = crate::guard(draw(4), heap());
+        let extra = draw(5);
+        let identical = base.as_slice() == extra.as_slice();
+        extra.drop_with(heap());
+        assert!(identical, "unused vertex changed the blueprint");
+    }
 }

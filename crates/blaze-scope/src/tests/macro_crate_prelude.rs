@@ -15,7 +15,7 @@
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_surface::Namespace;
 use blaze_toolchain::ToolchainView;
-use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, implicit};
+use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, implicit, scratch};
 use crate::guarded::GuardedVec;
 use edition::PackageEdition;
 
@@ -60,11 +60,11 @@ fn edition() -> PackageEdition {
 }
 
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
-    let mut d = blaze_own::Vec::new_in(a());
+    let mut d = scratch(a());
     for (n, u) in deps {
         d.push(UnitDep { name: t(n), unit: UnitId(*u) });
     }
-    let mut cfg = blaze_own::Vec::new_in(a());
+    let mut cfg = scratch(a());
     cfg.push(CfgAtom::flag("unix", a()));
     Unit {
         package: LockId(package),
@@ -76,7 +76,7 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
         edition: edition(),
         crate_name: t(name),
         root: t("src/lib.rs"),
-        features: blaze_own::Vec::new_in(a()),
+        features: scratch(a()),
         cfg,
         deps: d,
         build_script: None,
@@ -87,12 +87,12 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
 /// Units 0 `app` (lib, on `pm`), 1 `pm` (the proc macro), 2 `pm`'s library test harness,
 /// 3 `app`'s library test harness: as the unit graph gives them when tests are asked.
 fn graph() -> UnitGraph<'static> {
-    let mut units = blaze_own::Vec::new_in(a());
+    let mut units = scratch(a());
     units.push(unit(0, "app", UnitKind::Lib, false, &[("pm", 1)]));
     units.push(unit(1, "pm", UnitKind::ProcMacro, true, &[]));
     units.push(unit(1, "pm", UnitKind::Test { bin: None }, false, &[]));
     units.push(unit(0, "app", UnitKind::Test { bin: None }, false, &[("pm", 1)]));
-    UnitGraph { units, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) }
+    UnitGraph { units, resolver: Resolver::V3, meta: scratch(a()), left_out: scratch(a()) }
 }
 
 struct Texts<'c> {
@@ -132,7 +132,7 @@ fn of_unit(crates: &UnitCrates<'_>, unit: u32) -> usize {
 
 /// The crate the root's imported `TokenStream` is of, if the import resolved.
 fn imported(names: &Names<'_>, krate: usize) -> Option<usize> {
-    names.lookup(names.root(krate), Namespace::Types, "TokenStream").and_then(|b| names.crate_of(b.def.key))
+    names.try_lookup(names.root(krate), Namespace::Types, "TokenStream").expect("read crate root").and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_crate_prelude::a_proc_macro_test_harness_has_proc_macro_in_its_extern_prelude ... ok`.
@@ -214,9 +214,9 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
 ";
     let lock = Lock::read(LOCK.as_bytes(), a()).expect("the lock");
     let members = [Member::new(LockId(0), "app").expect("a plain dir")];
-    let mut units = blaze_own::Vec::new_in(a());
+    let mut units = scratch(a());
     units.push(unit(0, "app", UnitKind::Lib, false, &[]));
-    let g = UnitGraph { units, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) };
+    let g = UnitGraph { units, resolver: Resolver::V3, meta: scratch(a()), left_out: scratch(a()) };
     let bytes = toolchain(false);
     let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("its own id");
     let crates = unit_crates(&g, &lock, &members, view, HOST, a()).expect("the crates");
@@ -241,7 +241,7 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
 
     // Positive: `extern crate proc_macro;` resolves `proc_macro::TokenStream` cleanly.
     let pos = run(WITH_EXTERN);
-    let pos_ext = pos.graph().externs(crate::graph::CrateId(app as u32), crate::graph::RootAttrs { no_std: true, ..crate::graph::RootAttrs::default() });
+    let pos_ext = pos.graph().externs(crate::graph::CrateId(u32::try_from(app).expect("fixture fits u32")), crate::graph::RootAttrs { no_std: true, ..crate::graph::RootAttrs::default() });
     assert!(pos_ext.prelude.iter().all(|d| d.name != "proc_macro"), "proc_macro must NOT be in Externs::prelude");
     assert!(pos_ext.deps.iter().any(|d| d.name == "proc_macro" && d.krate.index() == target_pm), "proc_macro must be in Externs::deps");
     assert_eq!(imported(&pos, app), Some(target_pm), "`extern crate proc_macro;` resolves `proc_macro::TokenStream` to target `proc_macro`");

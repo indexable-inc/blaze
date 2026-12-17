@@ -14,79 +14,99 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ids::ContentId;
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 /// The layout word of a read-list: `bzrecl`, then the layout's number in two digits. A change
 /// to the bytes above takes the next number; [`ListRef::open`] refuses every other word.
 pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzrecl01");
 
 const HEAD: usize = 8 + 32 + 4 + 4;
-const NOTE_LEN_AT: usize = 8 + 32;
-const COUNT_AT: usize = 8 + 32 + 4;
 
-fn len32(len: usize) -> [u8; 4] {
-    u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes()
+/// Why a read-list could not be appended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    Allocation(AllocFailure),
+    NoteTooLong,
+    NameTooLong,
+    TooManyReads,
 }
 
-/// Appends to `out` the read-list of `base` whose reads are named `reads`, in that order.
-pub fn write_list<A: Allocator, R: AsRef<[u8]>>(
-    out: &mut OwnVec<u8, A>,
+/// Append a read-list in iteration order. On error the original bytes are unchanged.
+pub fn write_list<R: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
     base: &ContentId,
     note: &[u8],
     reads: impl IntoIterator<Item = R>,
-) {
-    write_list_with(out, base, |out| out.extend_from_slice(note), reads);
+) -> Result<(), WriteError> using alloc: Alloc<'_> {
+    write_list_with(out, base, |append| append(note), reads)
 }
 
-/// As [`write_list`], for a note that is not bytes yet: `note` appends it to `out` (and does
-/// nothing else to `out`), so it is encoded once, in place.
-pub fn write_list_with<A: Allocator, R: AsRef<[u8]>>(
-    out: &mut OwnVec<u8, A>,
+/// Encode a note directly into the list. The callback can append chunks but
+/// cannot overwrite the caller's prefix or the header. The first failed append
+/// aborts the list even if the callback returns success.
+pub fn write_list_with<R: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
     base: &ContentId,
-    note: impl FnOnce(&mut OwnVec<u8, A>),
+    note: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), WriteError>) -> Result<(), WriteError>,
     reads: impl IntoIterator<Item = R>,
-) {
+) -> Result<(), WriteError> using alloc: Alloc<'_> {
     let start = out.len();
-    // alloc: the caller's buffer, which it reuses or keeps as the list
-    out.reserve(HEAD);
-    out.extend_from_slice(&LAYOUT.to_le_bytes());
-    out.extend_from_slice(&base.0);
-    out.extend_from_slice(&[0; 8]);
-    note(out);
-    let note_len = out.len().saturating_sub(start + HEAD);
-    if let Some(dst) = out.get_mut(start + NOTE_LEN_AT..start + COUNT_AT) {
-        dst.copy_from_slice(&len32(note_len));
+    let result = (|| {
+        out.try_extend_from_slice(&[0; HEAD]).map_err(WriteError::Allocation)?;
+        let mut note_len = Ok(0_u32);
+        let encoded = note(&mut |chunk| {
+            note_len = note_len.and_then(|written| {
+                let Ok(len) = u32::try_from(chunk.len()) else {
+                    return Err(WriteError::NoteTooLong);
+                };
+                let next = written.checked_add(len).ok_or(WriteError::NoteTooLong)?;
+                out.try_extend_from_slice(chunk).map_err(WriteError::Allocation)?;
+                Ok(next)
+            });
+            note_len.map(|_| ())
+        });
+        let note_len = note_len?;
+        encoded?;
+        let mut count = 0_u32;
+        for read in reads {
+            let read = read.as_ref();
+            count = count.checked_add(1).ok_or(WriteError::TooManyReads)?;
+            let Ok(len) = u32::try_from(read.len()) else {
+                return Err(WriteError::NameTooLong);
+            };
+            out.try_extend_from_slice(&len.to_le_bytes()).map_err(WriteError::Allocation)?;
+            out.try_extend_from_slice(read).map_err(WriteError::Allocation)?;
+        }
+        // Only appends are possible after reserving the complete header.
+        for (dst, byte) in out.iter_mut().skip(start).zip(header(base, note_len, count)) {
+            *dst = byte;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        out.truncate(start);
     }
-    let mut count = 0_usize;
-    for read in reads {
-        let read = read.as_ref();
-        // alloc: as above
-        out.extend_from_slice(&len32(read.len()));
-        out.extend_from_slice(read);
-        count += 1;
-    }
-    if let Some(dst) = out.get_mut(start + COUNT_AT..start + HEAD) {
-        dst.copy_from_slice(&len32(count));
-    }
+    result
 }
 
-/// The read-list of `base` with no note and no reads, as [`write_list`] writes it. Its bytes
-/// are known from the base alone, so a filer whose work reads nothing keys its answer by them
-/// ([`crate::AnswerKey`]) without filing a list or allocating one: one probe, and the answer a
-/// lookup of the same list filed would find.
-pub fn empty_list(base: &ContentId) -> [u8; HEAD] {
+fn header(base: &ContentId, note_len: u32, count: u32) -> [u8; HEAD] {
+    let bytes = LAYOUT.to_le_bytes().into_iter()
+        .chain(base.0)
+        .chain(note_len.to_le_bytes())
+        .chain(count.to_le_bytes());
     let mut out = [0; HEAD];
-    if let Some((head, rest)) = out.split_first_chunk_mut::<8>() {
-        *head = LAYOUT.to_le_bytes();
-        if let Some((key, _)) = rest.split_first_chunk_mut::<32>() {
-            *key = base.0;
-        }
+    for (dst, byte) in out.iter_mut().zip(bytes) {
+        *dst = byte;
     }
     out
+}
+
+/// The read-list of `base` with no note and no reads, as [`write_list`] writes it.
+pub fn empty_list(base: &ContentId) -> [u8; HEAD] {
+    header(base, 0, 0)
 }
 
 /// Why bytes are not a read-list of the base asked for.
@@ -107,14 +127,14 @@ impl fmt::Display for ListError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ListError::Layout(found) => {
-                let word = found.to_le_bytes();
-                let ours = LAYOUT.to_le_bytes();
-                match word[..6] == ours[..6] && word[6].is_ascii_digit() && word[7].is_ascii_digit()
+                let [_, _, _, _, _, _, major, minor] = found.to_le_bytes();
+                let [_, _, _, _, _, _, ours_major, ours_minor] = LAYOUT.to_le_bytes();
+                match found.to_le_bytes().starts_with(b"bzrecl") && major.is_ascii_digit() && minor.is_ascii_digit()
                 {
                     true => write!(
                         f,
                         "a read-list of layout {}{}, where this blaze reads layout {}{}",
-                        char::from(word[6]), char::from(word[7]), char::from(ours[6]), char::from(ours[7]),
+                        char::from(major), char::from(minor), char::from(ours_major), char::from(ours_minor),
                     ),
                     false => write!(f, "not a read-list: its layout word is {found:#018x}"),
                 }
@@ -127,12 +147,22 @@ impl fmt::Display for ListError {
 }
 
 fn take(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), ListError> {
-    bytes.split_at_checked(len).ok_or(ListError::Short)
+    if len > bytes.len() {
+        return Err(ListError::Short);
+    }
+    Ok(bytes.split_at(len))
 }
 
 fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), ListError> {
-    let (word, rest) = bytes.split_first_chunk::<4>().ok_or(ListError::Short)?;
-    Ok((u32::from_le_bytes(*word), rest))
+    let (word, rest) = take(bytes, 4)?;
+    let Ok(word) = <[u8; 4]>::try_from(word) else { return Err(ListError::Short) };
+    Ok((u32::from_le_bytes(word), rest))
+}
+
+fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), ListError> {
+    let (len, after) = take_u32(bytes)?;
+    let Ok(len) = usize::try_from(len) else { return Err(ListError::Short) };
+    take(after, len)
 }
 
 /// A read-list, read in place.
@@ -140,15 +170,16 @@ fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), ListError> {
 pub struct ListRef<'a> {
     note: &'a [u8],
     reads: &'a [u8],
-    count: u32,
+    count: usize,
 }
 
 impl<'a> ListRef<'a> {
     /// The read-list in `bytes`, checked to be of this layout, of `base` and whole. Nothing
     /// is allocated.
     pub fn open(bytes: &'a [u8], base: &ContentId) -> Result<ListRef<'a>, ListError> {
-        let (word, rest) = bytes.split_first_chunk::<8>().ok_or(ListError::Short)?;
-        let word = u64::from_le_bytes(*word);
+        let (word, rest) = take(bytes, 8)?;
+        let Ok(word) = <[u8; 8]>::try_from(word) else { return Err(ListError::Short) };
+        let word = u64::from_le_bytes(word);
         if word != LAYOUT {
             return Err(ListError::Layout(word));
         }
@@ -158,11 +189,15 @@ impl<'a> ListRef<'a> {
         }
         let (note_len, rest) = take_u32(rest)?;
         let (count, rest) = take_u32(rest)?;
-        let (note, reads) = take(rest, usize::try_from(note_len).expect("u32 length fits usize"))?;
+        let Ok(note_len) = usize::try_from(note_len) else { return Err(ListError::Short) };
+        let (note, reads) = take(rest, note_len)?;
+        let Ok(count) = usize::try_from(count) else { return Err(ListError::Short) };
+        if count > reads.len() / 4 {
+            return Err(ListError::Short);
+        }
         let mut rest = reads;
         for _ in 0..count {
-            let (len, after) = take_u32(rest)?;
-            (_, rest) = take(after, usize::try_from(len).expect("u32 length fits usize"))?;
+            (_, rest) = take_name(rest)?;
         }
         if !rest.is_empty() {
             return Err(ListError::Trailing);
@@ -176,7 +211,7 @@ impl<'a> ListRef<'a> {
 
     /// How many reads the list names.
     pub fn len(self) -> usize {
-        usize::try_from(self.count).expect("u32 count fits usize")
+        self.count
     }
 
     pub fn is_empty(self) -> bool {
@@ -193,7 +228,7 @@ impl<'a> ListRef<'a> {
 #[derive(Clone, Debug)]
 pub struct Reads<'a> {
     rest: &'a [u8],
-    left: u32,
+    left: usize,
 }
 
 impl<'a> Iterator for Reads<'a> {
@@ -203,15 +238,15 @@ impl<'a> Iterator for Reads<'a> {
         if self.left == 0 {
             return None;
         }
-        let (len, after) = take_u32(self.rest).ok()?;
-        let (name, rest) = take(after, usize::try_from(len).expect("u32 length fits usize")).ok()?;
+        // ListRef::open already checked every length against these immutable bytes.
+        let Ok((name, rest)) = take_name(self.rest) else { return None };
         self.left -= 1;
         self.rest = rest;
         Some(name)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (usize::try_from(self.left).expect("u32 count fits usize"), Some(usize::try_from(self.left).expect("u32 count fits usize")))
+        (self.left, Some(self.left))
     }
 }
 

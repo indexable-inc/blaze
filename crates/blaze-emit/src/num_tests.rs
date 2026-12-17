@@ -1,10 +1,11 @@
 //! Floats (pass/float.rs) and `i128` (pass/wide.rs) run natively, each result compared with
-//! the same operation in Rust (the Reference's semantics, which the host's own code follows),
+//! the same operation in Rust or explicit rounding and saturation cases from the Reference,
 //! the arguments and returns crossing in the registers AAPCS64 names: a float in `v0..v7`, an
 //! `i128` in an even pair of `x` registers. The test binary's `extern "C"` call is the witness.
 
 #![cfg(target_arch = "aarch64")]
 
+use crate::test_support::must_ok_msg;
 use blaze_lir::{FloatCond, Flags, IntCond, Op, Ty};
 
 use crate::tests::{emitted, one, run};
@@ -15,37 +16,40 @@ fn place(func: &blaze_lir::Func<std::alloc::Global>) -> blaze_launch_rt::exec::E
 }
 
 const SAMPLES: [f64; 12] = [0.0, -0.0, 1.5, -2.75, 1e300, -1e300, 3.0e9, -3.0e9, 255.9, -128.5, f64::INFINITY, f64::NAN];
+// The same inputs rounded to binary32. Both finite 1e300 magnitudes overflow.
+const SAMPLES32: [f32; SAMPLES.len()] = [
+    0.0, -0.0, 1.5, -2.75, f32::INFINITY, f32::NEG_INFINITY, 3.0e9, -3.0e9, 255.9, -128.5, f32::INFINITY, f32::NAN,
+];
 
 /// `fadd`, `fsub`, `fmul`, `fdiv` and `fneg` of `f64` and `f32` parameters, returned in `v0`.
 #[test]
 fn float_arithmetic_crosses_in_vector_registers() {
-    for (op, rust) in [
-        (Op::Fadd, (|a, b| a + b) as fn(f64, f64) -> f64),
-        (Op::Fsub, |a, b| a - b),
-        (Op::Fmul, |a, b| a * b),
-        (Op::Fdiv, |a, b| a / b),
-    ] {
+    let ops: [(Op, fn(f64, f64) -> f64, fn(f32, f32) -> f32); 4] = [
+        (Op::Fadd, |a, b| a + b, |a, b| a + b),
+        (Op::Fsub, |a, b| a - b, |a, b| a - b),
+        (Op::Fmul, |a, b| a * b, |a, b| a * b),
+        (Op::Fdiv, |a, b| a / b, |a, b| a / b),
+    ];
+    for (op, rust, rust32) in ops {
         let d = place(&one(&[Ty::F64, Ty::F64], Ty::F64, |b, v| b.binary(op, Flags::NONE, v[0], v[1])));
         let s = place(&one(&[Ty::F32, Ty::F32], Ty::F32, |b, v| b.binary(op, Flags::NONE, v[0], v[1])));
         // SAFETY: emitted C functions of these signatures, mapped while `d` and `s` live.
         let (fd, fs) = unsafe {
             (
-                core::mem::transmute::<usize, extern "C" fn(f64, f64) -> f64>(d.code_address() as usize),
-                core::mem::transmute::<usize, extern "C" fn(f32, f32) -> f32>(s.code_address() as usize),
+                d.as_fn::<extern "C" fn(f64, f64) -> f64>(),
+                s.as_fn::<extern "C" fn(f32, f32) -> f32>(),
             )
         };
-        for a in SAMPLES {
-            for b in SAMPLES {
+        for (a, x) in SAMPLES.into_iter().zip(SAMPLES32) {
+            for (b, y) in SAMPLES.into_iter().zip(SAMPLES32) {
                 assert_eq!(fd(a, b).to_bits(), rust(a, b).to_bits(), "{op:?} {a} {b}");
-                let (x, y) = (a as f32, b as f32);
-                let want = rust(f64::from(x), f64::from(y)) as f32;
-                assert_eq!(fs(x, y).to_bits(), want.to_bits(), "{op:?} f32 {x} {y}");
+                assert_eq!(fs(x, y).to_bits(), rust32(x, y).to_bits(), "{op:?} f32 {x} {y}");
             }
         }
     }
     let neg = place(&one(&[Ty::F64], Ty::F64, |b, v| b.unary(Op::Fneg, Flags::NONE, v[0])));
     // SAFETY: as above.
-    let neg = unsafe { core::mem::transmute::<usize, extern "C" fn(f64) -> f64>(neg.code_address() as usize) };
+    let neg = unsafe { neg.as_fn::<extern "C" fn(f64) -> f64>() };
     assert_eq!(neg(1.5), -1.5);
 }
 
@@ -67,7 +71,7 @@ fn float_comparisons_follow_nan() {
             b.convert(Op::Zext, Flags::NONE, Ty::I8, bit)
         }));
         // SAFETY: an emitted C function of this signature, mapped while `f` lives.
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn(f64, f64) -> u8>(f.code_address() as usize) };
+        let f = unsafe { f.as_fn::<extern "C" fn(f64, f64) -> u8>() };
         for a in SAMPLES {
             for b in SAMPLES {
                 assert_eq!(f(a, b) != 0, rust(a, b), "{cond:?} {a} {b}");
@@ -80,51 +84,71 @@ fn float_comparisons_follow_nan() {
 /// out of range saturates; integer to float is the closest float; `f64` to `f32` the closest.
 #[test]
 fn float_casts_saturate_and_round() {
-    macro_rules! to_int {
-        ($t:ty, $ty:expr, $op:expr, $ext:expr) => {{
-            let ret = blaze_lir::builder::Param { ext: $ext, ..blaze_lir::builder::Param::of($ty) };
-            let f = place(&one(&[Ty::F64], ret, |b, v| b.convert($op, Flags::NONE, $ty, v[0])));
-            // SAFETY: an emitted C function of this signature, mapped while `f` lives.
-            let g = unsafe { core::mem::transmute::<usize, extern "C" fn(f64) -> $t>(f.code_address() as usize) };
-            for a in SAMPLES {
-                assert_eq!(g(a), a as $t, "{a} as {}", stringify!($t));
-            }
-        }};
+    use blaze_lir::func::Ext;
+
+    // T must have the C return convention selected by ty and ext.
+    unsafe fn to_int<T: Eq + core::fmt::Debug>(ty: Ty, op: Op, ext: Ext, expected: [T; SAMPLES.len()]) {
+        let ret = blaze_lir::builder::Param { ext, ..blaze_lir::builder::Param::of(ty) };
+        let f = place(&one(&[Ty::F64], ret, |b, v| b.convert(op, Flags::NONE, ty, v[0])));
+        // SAFETY: the caller supplies the return type and f lives through every call.
+        let g = unsafe { f.as_fn::<extern "C" fn(f64) -> T>() };
+        for (a, want) in SAMPLES.into_iter().zip(expected) {
+            assert_eq!(g(a), want, "{a} as {}", core::any::type_name::<T>());
+        }
     }
-    to_int!(i8, Ty::I8, Op::FptoSi, blaze_lir::func::Ext::Sext);
-    to_int!(u8, Ty::I8, Op::FptoUi, blaze_lir::func::Ext::Zext);
-    to_int!(i16, Ty::I16, Op::FptoSi, blaze_lir::func::Ext::Sext);
-    to_int!(u16, Ty::I16, Op::FptoUi, blaze_lir::func::Ext::Zext);
-    to_int!(i32, Ty::I32, Op::FptoSi, blaze_lir::func::Ext::None);
-    to_int!(u32, Ty::I32, Op::FptoUi, blaze_lir::func::Ext::None);
-    to_int!(i64, Ty::I64, Op::FptoSi, blaze_lir::func::Ext::None);
-    to_int!(u64, Ty::I64, Op::FptoUi, blaze_lir::func::Ext::None);
+    // SAFETY: each row has the result width and signedness of its LIR conversion.
+    // In SAMPLES order, truncate toward zero and clamp each overflow independently.
+    unsafe {
+        to_int::<i8>(Ty::I8, Op::FptoSi, Ext::Sext, [0, 0, 1, -2, 127, -128, 127, -128, 127, -128, 127, 0]);
+        to_int::<u8>(Ty::I8, Op::FptoUi, Ext::Zext, [0, 0, 1, 0, 255, 0, 255, 0, 255, 0, 255, 0]);
+        to_int::<i16>(Ty::I16, Op::FptoSi, Ext::Sext, [
+            0, 0, 1, -2, i16::MAX, i16::MIN, i16::MAX, i16::MIN, 255, -128, i16::MAX, 0,
+        ]);
+        to_int::<u16>(Ty::I16, Op::FptoUi, Ext::Zext, [0, 0, 1, 0, u16::MAX, 0, u16::MAX, 0, 255, 0, u16::MAX, 0]);
+        to_int::<i32>(Ty::I32, Op::FptoSi, Ext::None, [
+            0, 0, 1, -2, i32::MAX, i32::MIN, i32::MAX, i32::MIN, 255, -128, i32::MAX, 0,
+        ]);
+        to_int::<u32>(Ty::I32, Op::FptoUi, Ext::None, [
+            0, 0, 1, 0, u32::MAX, 0, 3_000_000_000, 0, 255, 0, u32::MAX, 0,
+        ]);
+        to_int::<i64>(Ty::I64, Op::FptoSi, Ext::None, [
+            0, 0, 1, -2, i64::MAX, i64::MIN, 3_000_000_000, -3_000_000_000, 255, -128, i64::MAX, 0,
+        ]);
+        to_int::<u64>(Ty::I64, Op::FptoUi, Ext::None, [
+            0, 0, 1, 0, u64::MAX, 0, 3_000_000_000, 0, 255, 0, u64::MAX, 0,
+        ]);
+    }
     let from = place(&one(&[Ty::I64], Ty::F64, |b, v| b.convert(Op::SitoFp, Flags::NONE, Ty::F64, v[0])));
     let ufrom = place(&one(&[Ty::I32], Ty::F32, |b, v| b.convert(Op::UitoFp, Flags::NONE, Ty::F32, v[0])));
     let narrow = place(&one(&[Ty::F64], Ty::F32, |b, v| b.convert(Op::Fptrunc, Flags::NONE, Ty::F32, v[0])));
     // SAFETY: emitted C functions of these signatures, mapped while they live.
     let (from, ufrom, narrow) = unsafe {
         (
-            core::mem::transmute::<usize, extern "C" fn(i64) -> f64>(from.code_address() as usize),
-            core::mem::transmute::<usize, extern "C" fn(u32) -> f32>(ufrom.code_address() as usize),
-            core::mem::transmute::<usize, extern "C" fn(f64) -> f32>(narrow.code_address() as usize),
+            from.as_fn::<extern "C" fn(i64) -> f64>(),
+            ufrom.as_fn::<extern "C" fn(u32) -> f32>(),
+            narrow.as_fn::<extern "C" fn(f64) -> f32>(),
         )
     };
-    for x in [0i64, -1, i64::MAX, i64::MIN, (1 << 53) + 1, -(1 << 60) - 3] {
-        assert_eq!(from(x).to_bits(), (x as f64).to_bits(), "{x} as f64");
+    for (x, want) in [
+        (0i64, 0.0f64), (-1, -1.0), (i64::MAX, 9_223_372_036_854_775_808.0), (i64::MIN, -9_223_372_036_854_775_808.0),
+        ((1 << 53) + 1, 9_007_199_254_740_992.0), (-(1 << 60) - 3, -1_152_921_504_606_846_976.0),
+    ] {
+        assert_eq!(from(x).to_bits(), want.to_bits(), "{x} as f64");
     }
-    for x in [0u32, u32::MAX, 16_777_217, 3_000_000_001] {
-        assert_eq!(ufrom(x).to_bits(), (x as f32).to_bits(), "{x} as f32");
+    for (x, want) in [
+        (0u32, 0.0f32), (u32::MAX, 4_294_967_296.0), (16_777_217, 16_777_216.0), (3_000_000_001, 3_000_000_000.0),
+    ] {
+        assert_eq!(ufrom(x).to_bits(), want.to_bits(), "{x} as f32");
     }
-    for a in SAMPLES {
-        assert_eq!(narrow(a).to_bits(), (a as f32).to_bits(), "{a} as f32");
+    for (a, want) in SAMPLES.into_iter().zip(SAMPLES32) {
+        assert_eq!(narrow(a).to_bits(), want.to_bits(), "{a} as f32");
     }
 }
 
 const WIDE: [u128; 8] = [
     0,
     1,
-    u64::MAX as u128,
+    (1 << 64) - 1,
     1 << 64,
     u128::MAX,
     1 << 127,
@@ -147,12 +171,12 @@ fn i128_arithmetic_crosses_in_even_register_pairs() {
         (Op::Xor, |a, b| a ^ b),
         (Op::Shl, |a, b| a << (b & 127)),
         (Op::Lshr, |a, b| a >> (b & 127)),
-        (Op::Ashr, |a, b| ((a as i128) >> (b & 127)) as u128),
+        (Op::Ashr, |a, b| (a.cast_signed() >> (b & 127)).cast_unsigned()),
     ];
     for (op, rust) in ops {
         let f = place(&one(&[Ty::I128, Ty::I64, Ty::I128], Ty::I128, |b, v| b.binary(op, Flags::NONE, v[0], v[2])));
         // SAFETY: an emitted C function of this signature, mapped while `f` lives.
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u64, u128) -> u128>(f.code_address() as usize) };
+        let f = unsafe { f.as_fn::<extern "C" fn(u128, u64, u128) -> u128>() };
         for a in WIDE {
             for b in WIDE.iter().copied().chain([3, 63, 64, 65, 127]) {
                 assert_eq!(f(a, 7, b), rust(a, b), "{op:?} {a:#x} {b:#x}");
@@ -168,9 +192,9 @@ fn i128_compares_and_casts() {
         (IntCond::Eq, |a, b| a == b),
         (IntCond::Ult, |a, b| a < b),
         (IntCond::Ugt, |a, b| a > b),
-        (IntCond::Sle, |a, b| (a as i128) <= (b as i128)),
-        (IntCond::Sge, |a, b| (a as i128) >= (b as i128)),
-        (IntCond::Slt, |a, b| (a as i128) < (b as i128)),
+        (IntCond::Sle, |a, b| a.cast_signed() <= b.cast_signed()),
+        (IntCond::Sge, |a, b| a.cast_signed() >= b.cast_signed()),
+        (IntCond::Slt, |a, b| a.cast_signed() < b.cast_signed()),
     ];
     for (cond, rust) in conds {
         let f = place(&one(&[Ty::I128, Ty::I128], Ty::I8, |b, v| {
@@ -178,7 +202,7 @@ fn i128_compares_and_casts() {
             b.convert(Op::Zext, Flags::NONE, Ty::I8, bit)
         }));
         // SAFETY: an emitted C function of this signature, mapped while `f` lives.
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128) -> u8>(f.code_address() as usize) };
+        let f = unsafe { f.as_fn::<extern "C" fn(u128, u128) -> u8>() };
         for a in WIDE {
             for b in WIDE {
                 assert_eq!(f(a, b) != 0, rust(a, b), "{cond:?} {a:#x} {b:#x}");
@@ -191,13 +215,13 @@ fn i128_compares_and_casts() {
     // SAFETY: emitted C functions of these signatures, mapped while they live.
     let (sext, trunc, big) = unsafe {
         (
-            core::mem::transmute::<usize, extern "C" fn(i32) -> i128>(sext.code_address() as usize),
-            core::mem::transmute::<usize, extern "C" fn(u128) -> u64>(trunc.code_address() as usize),
-            core::mem::transmute::<usize, extern "C" fn() -> u128>(big.code_address() as usize),
+            sext.as_fn::<extern "C" fn(i32) -> i128>(),
+            trunc.as_fn::<extern "C" fn(u128) -> u64>(),
+            big.as_fn::<extern "C" fn() -> u128>(),
         )
     };
     assert_eq!(sext(-5), -5i128);
-    assert_eq!(trunc(WIDE[6]), WIDE[6] as u64);
+    assert_eq!(trunc(WIDE[6]), 0xfedc_ba98_7654_3210);
     assert_eq!(big(), WIDE[6]);
 }
 
@@ -207,7 +231,7 @@ const WIDE_OVERFLOW: [u128; 14] = [
     0,
     1,
     3,
-    u64::MAX as u128,
+    (1 << 64) - 1,
     1 << 63,
     1 << 64,
     (1 << 64) + 1,
@@ -221,22 +245,23 @@ const WIDE_OVERFLOW: [u128; 14] = [
 ];
 
 /// Rust's `overflowing_*` at 128 bits, the witness for the overflow operations.
-fn overflowing(op: Op, a: u128, b: u128) -> (u128, bool) {
-    let signed = |(r, o): (i128, bool)| (r as u128, o);
-    let (sa, sb) = (a as i128, b as i128);
-    match op {
-        Op::UaddOverflow => a.overflowing_add(b),
-        Op::SaddOverflow => signed(sa.overflowing_add(sb)),
-        Op::UsubOverflow => a.overflowing_sub(b),
-        Op::SsubOverflow => signed(sa.overflowing_sub(sb)),
-        Op::UmulOverflow => a.overflowing_mul(b),
-        Op::SmulOverflow => signed(sa.overflowing_mul(sb)),
-        _ => unreachable!("{op:?} is not an overflow operation"),
-    }
-}
-
-const WIDE_OVERFLOW_OPS: [Op; 6] =
-    [Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow, Op::UmulOverflow, Op::SmulOverflow];
+const WIDE_OVERFLOW_OPS: [(Op, fn(u128, u128) -> (u128, bool)); 6] = [
+    (Op::UaddOverflow, u128::overflowing_add),
+    (Op::UsubOverflow, u128::overflowing_sub),
+    (Op::UmulOverflow, u128::overflowing_mul),
+    (Op::SaddOverflow, |a, b| {
+        let (value, overflow) = a.cast_signed().overflowing_add(b.cast_signed());
+        (value.cast_unsigned(), overflow)
+    }),
+    (Op::SsubOverflow, |a, b| {
+        let (value, overflow) = a.cast_signed().overflowing_sub(b.cast_signed());
+        (value.cast_unsigned(), overflow)
+    }),
+    (Op::SmulOverflow, |a, b| {
+        let (value, overflow) = a.cast_signed().overflowing_mul(b.cast_signed());
+        (value.cast_unsigned(), overflow)
+    }),
+];
 
 /// Both members of every 128-bit overflow operation's `{i128, i1}` against Rust's
 /// `overflowing_*` (`<impl Duration>::as_nanos` multiplies `u128`s this way). A tier without
@@ -245,7 +270,7 @@ const WIDE_OVERFLOW_OPS: [Op; 6] =
 /// the low words alone fails it at `(1 << 64) * (1 << 64)`. Passing prints nothing.
 #[test]
 fn i128_overflow_operations_match_rusts_overflowing_ops() {
-    for op in WIDE_OVERFLOW_OPS {
+    for (op, overflowing) in WIDE_OVERFLOW_OPS {
         let value = place(&one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| {
             let pair = b.overflow(op, v[0], v[1]);
             b.project(pair, 0)
@@ -258,13 +283,13 @@ fn i128_overflow_operations_match_rusts_overflowing_ops() {
         // SAFETY: emitted C functions of these signatures, mapped while `value` and `flag` live.
         let (value_fn, flag_fn) = unsafe {
             (
-                core::mem::transmute::<usize, extern "C" fn(u128, u128) -> u128>(value.code_address() as usize),
-                core::mem::transmute::<usize, extern "C" fn(u128, u128) -> u8>(flag.code_address() as usize),
+                value.as_fn::<extern "C" fn(u128, u128) -> u128>(),
+                flag.as_fn::<extern "C" fn(u128, u128) -> u8>(),
             )
         };
         for a in WIDE_OVERFLOW {
             for b in WIDE_OVERFLOW {
-                let (want, overflowed) = overflowing(op, a, b);
+                let (want, overflowed) = overflowing(a, b);
                 assert_eq!(value_fn(a, b), want, "{op:?} {a:#x} {b:#x}: the wrapped result");
                 assert_eq!(flag_fn(a, b) != 0, overflowed, "{op:?} {a:#x} {b:#x}: the flag");
             }
@@ -316,27 +341,22 @@ fn i128_overflow_pairs_cross_block_edges() {
             _ => b.convert(Op::Zext, Flags::NONE, Ty::I8, member),
         };
         b.ret(&[member]);
-        let func = b.finish_checked().expect("a hand-built function builds");
+        let func = must_ok_msg(b.finish_checked(), "a hand-built function builds");
         let exec = place(&func);
-        let at = exec.code_address() as usize;
-        // SAFETY: the emitted C function, mapped while `exec` lives; only the pointer of the
-        // signature its `k` gives is called.
-        let (wide, narrow) = unsafe {
-            (
-                core::mem::transmute::<usize, extern "C" fn(u128, u128, u8) -> u128>(at),
-                core::mem::transmute::<usize, extern "C" fn(u128, u128, u8) -> u8>(at),
-            )
-        };
         let call = |a: u128, c: u128, n: u8| -> u128 {
-            match k {
-                0 => wide(a, c, n),
-                _ => u128::from(narrow(a, c, n)),
+            // SAFETY: the live C fixture has the three parameters above. Select
+            // exactly the return type used to build its signature for this k.
+            unsafe {
+                if k == 0 {
+                    exec.as_fn::<extern "C" fn(u128, u128, u8) -> u128>()(a, c, n)
+                } else {
+                    u128::from(exec.as_fn::<extern "C" fn(u128, u128, u8) -> u8>()(a, c, n))
+                }
             }
         };
         for (a, c) in [(u128::MAX, 1u128), (1 << 64, 1 << 64), (3, 5), (1 << 127, 2)] {
             for swaps in [0u8, 1, 2, 3] {
-                let op = if swaps % 2 == 0 { Op::UaddOverflow } else { Op::UmulOverflow };
-                let (want, overflowed) = overflowing(op, a, c);
+                let (want, overflowed) = if swaps % 2 == 0 { a.overflowing_add(c) } else { a.overflowing_mul(c) };
                 let want = if k == 0 { want } else { u128::from(overflowed) };
                 let got = call(a, c, swaps);
                 assert_eq!(got, want, "member {k} after {swaps} swaps of ({a:#x}, {c:#x})");
@@ -366,13 +386,13 @@ fn i128_saturating_and_bit_operations_match_rust() {
     let sat: [(Op, fn(u128, u128) -> u128); 4] = [
         (Op::UaddSat, |a, b| a.saturating_add(b)),
         (Op::UsubSat, |a, b| a.saturating_sub(b)),
-        (Op::SaddSat, |a, b| (a as i128).saturating_add(b as i128) as u128),
-        (Op::SsubSat, |a, b| (a as i128).saturating_sub(b as i128) as u128),
+        (Op::SaddSat, |a, b| a.cast_signed().saturating_add(b.cast_signed()).cast_unsigned()),
+        (Op::SsubSat, |a, b| a.cast_signed().saturating_sub(b.cast_signed()).cast_unsigned()),
     ];
     for (op, rust) in sat {
         let exec = place(&one(&[Ty::I128, Ty::I128], Ty::I128, |b, v| b.binary(op, Flags::NONE, v[0], v[1])));
         // SAFETY: an emitted C function of two `i128`s returning one, mapped while `exec` lives.
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128, u128) -> u128>(exec.code_address() as usize) };
+        let f = unsafe { exec.as_fn::<extern "C" fn(u128, u128) -> u128>() };
         for a in EDGES {
             for b in EDGES {
                 assert_eq!(f(a, b), rust(a, b), "{op:?} {a:#x} {b:#x}");
@@ -389,7 +409,7 @@ fn i128_saturating_and_bit_operations_match_rust() {
     for (op, rust) in bits {
         let exec = place(&one(&[Ty::I128], Ty::I128, |b, v| b.unary(op, Flags::NONE, v[0])));
         // SAFETY: an emitted C function of one `i128` returning one, mapped while `exec` lives.
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128) -> u128>(exec.code_address() as usize) };
+        let f = unsafe { exec.as_fn::<extern "C" fn(u128) -> u128>() };
         for a in EDGES {
             assert_eq!(f(a), rust(a), "{op:?} {a:#x}");
         }
@@ -451,11 +471,11 @@ fn i128_switch_compares_both_words() {
     let rd = b.iconst(Ty::I64, 99);
     b.ret(&[rd]);
 
-    let func = b.finish_checked().expect("valid i128 switch LIR");
+    let func = must_ok_msg(b.finish_checked(), "valid i128 switch LIR");
     let code = emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     let exec = run::place(&code, |_| unreachable!("no literal words"));
     // SAFETY: an emitted C function `fn(u128) -> u64`, mapped while `exec` lives.
-    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u128) -> u64>(exec.code_address() as usize) };
+    let f = unsafe { exec.as_fn::<extern "C" fn(u128) -> u64>() };
 
     assert_eq!(f(0), 10);
     assert_eq!(f(lo_only), 20);

@@ -1,6 +1,10 @@
 //! One held body per module and one fresh reader per body. Scale both dimensions
 //! together so a file walk or workspace hash per stretch grows quadratically.
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
 use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
@@ -12,7 +16,8 @@ use blaze_ladder::front2::body::CrateBodyScopes;
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet, impl_tables_out, write_impl_tables};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_mem::{Frame, SharedBump, Tag};
-use blaze_own::{Alloc, Arena, Erased};
+use blaze_own::{Arena, Box as ArenaBox, DropWith, Erased};
+use blaze_scope::GuardedVec;
 use blaze_scope::body_scope::{body_scope_key, body_scope_key_from_parts};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::held_bodies_record::{self, HeldBodiesRecord, HeldBodySource, VerifiedHeldBodies};
@@ -38,7 +43,7 @@ impl<'a> SourceTexts<'a> for Modules<'a> {
 
 impl Par for Modules<'_> {
     // The caller owns this buffer. Use the exact output type required by blaze_scope::task::Par.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -101,63 +106,66 @@ fn hashed_bytes(n: usize) -> u64 {
     };
     files.insert(input.root.into(), root);
     let modules = Modules(&files);
-    let frame = Frame::with_reserve(64 << 20, Tag::Nameres).expect("fixture");
+    let frame = must_ok(Frame::with_reserve(64 << 20, Tag::Nameres), "fixture");
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let names = &*bump.alloc_val(resolve_crates(&[input], Sysroot::default(), &modules, &modules, bump).expect("resolve"));
+    let solved = must_ok(resolve_crates(&[input], Sysroot::default(), &modules, &modules, bump), "resolve");
+    let names = &*ArenaBox::into_bump_ref(ArenaBox::new_in(solved, bump));
     let krate = names.krate(0);
-    let bytes = held_bodies_record::write(krate, alloc).expect("held bodies");
-    let held = HeldBodiesRecord::open(VerifiedHeldBodies::check(aligned(&bytes, bump)).expect("verify held bodies"));
+    let bytes = must_ok(held_bodies_record::write(krate, alloc), "held bodies");
+    let held = HeldBodiesRecord::open(must_ok(VerifiedHeldBodies::check(aligned(&bytes, bump)), "verify held bodies"));
     assert_eq!(held.len(), n);
     assert_eq!(krate.files.len(), n + 1);
     let expected: BTreeMap<_, _> = krate.bodies.iter().map(|h| (h.src.key, body_scope_key(input.key, h))).collect();
 
-    let names_bytes = names_record::encode(Arena::of(bump), krate).expect("names");
-    let items_bytes = items_record::encode_for(krate, false, alloc).expect("items");
+    let names_bytes = must_ok(names_record::encode(Arena::of(bump), krate), "names");
+    let items_bytes = must_ok(items_record::encode_for(krate, false, alloc), "items");
     let mut digest = blaze_ids::Hasher::new("body scaling scope");
     digest.part(&names_bytes).part(&items_bytes);
     let load = ScopeId { id: digest.finish(), reads: Cell::new(0) };
-    let items = ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open items");
+    let items = must_ok(ItemsRecord::open(aligned(&items_bytes, bump), alloc), "open items");
     assert_eq!(items.impls(), 1);
-    let row = items.impl_at(0).expect("read impl").expect("one impl");
-    let tables = write_impl_tables(names, 0, &[row], alloc).expect("file impl");
+    let row = must_some(must_ok(items.impl_at(0), "read impl"), "one impl");
+    let tables = must_ok(write_impl_tables(names, 0, &[row], alloc), "file impl");
     let mut shelf = ImplShelf::new(ImplShelfOpts {});
-    shelf.put(input.key, &tables.records).expect("shared shelf");
+    must_ok(shelf.put(input.key, &tables.records), "shared shelf");
+    let table_id = impl_tables_out(&tables.records);
+    tables.records.drop_with(alloc);
 
-    let arena = Box::new(SharedBump::new(16 << 20, Tag::Nameres).expect("group"));
+    let arena = Box::new(must_ok(SharedBump::new(16 << 20, Tag::Nameres), "group"));
     let scopes = CrateBodyScopes::default();
     let mut reads = vec![0usize; krate.files.len()];
     let snapshot = OnceLock::new();
-    let table_id = impl_tables_out(&tables.records);
     let keys = [input.key];
-    let cx = Io::sim(1).cx(Duration::MAX, 1 << 20).expect("meter");
+    let cx = must_ok(Io::sim(1).cx(Duration::MAX, 1 << 20), "meter");
     // Freeze the worker contribution so only the calling thread's byte count advances.
     let tally = cx.on_worker(|worker| *worker.meter());
     let meter = || Brief::now(&tally).get(Field::Hashed);
     let start = meter();
     for (stretch, body) in held.iter().enumerate() {
-        let files = scopes.files(&arena, reads.len(), input.edition, input.shown_from, |index| {
-            let i = usize::try_from(index).expect("file index");
+        let files = must_ok(scopes.files(&arena, reads.len(), input.edition, input.shown_from, |index| {
+            let i = must_ok(usize::try_from(index), "file index");
             reads[i] += 1;
             let file = krate.files[i];
             Ok((file.path, file.text))
-        }).expect("group files");
+        }), "group files");
         let HeldBodySource::File(index) = body.source else { panic!("expected a file body") };
-        let source = files[usize::try_from(index).expect("file index")];
-        let text = body.slice_text(source.text).expect("held text");
+        let source = files[must_ok(usize::try_from(index), "file index")];
+        let text = must_some(body.slice_text(source.text), "held text");
         let key = body_scope_key_from_parts(input.key, body.key, body.module, text);
         assert_eq!(key, expected[&body.key], "the cached file must match the held row");
 
-        let reader = Frame::with_reserve(1 << 20, Tag::Other).expect("stretch");
+        let reader = must_ok(Frame::with_reserve(1 << 20, Tag::Other), "stretch");
         let storage = Erased::new(&reader);
         let g = storage.handle();
         let view = &*reader.alloc(TableSet::lent(&shelf, g));
         let log = reader.alloc(Log::new(&["demo"], g));
-        let records = reader.alloc(Records::new(&keys, &load, log, &reader, g));
+        let records = Records::new(&keys, &load, log, &reader, g);
+        let records = ArenaBox::into_bump_ref(ArenaBox::new_in(records, &reader));
         records.share_solver_snapshot(view, &snapshot);
         let before = meter();
-        let id = records.solver_snapshot(Some(view)).expect("solver snapshot");
+        let id = must_some(records.solver_snapshot(Some(view)), "solver snapshot");
         assert_eq!(snapshot.get(), Some(&Some(id)));
         let work = meter() - before;
         if stretch == 0 {
@@ -166,7 +174,7 @@ fn hashed_bytes(n: usize) -> u64 {
             assert_eq!(work, 0, "rehashing shared records");
         }
         let before_table = meter();
-        let table = view.content_id(input.key).expect("impl table identity");
+        let table = must_ok(view.content_id(input.key), "impl table identity");
         assert_eq!(table, table_id, "the shelf must retain the writer's identity");
         assert_eq!(meter() - before_table, 0, "solver missed the shared table identity");
     }
@@ -185,7 +193,7 @@ fn held_body_work_scales_with_files_plus_bodies() {
 
 #[test]
 fn scope_files_survive_worker_handoff_and_cache_read_errors() {
-    let arena = Box::new(SharedBump::new(16 << 20, Tag::Nameres).expect("group"));
+    let arena = Box::new(must_ok(SharedBump::new(16 << 20, Tag::Nameres), "group"));
     let scopes = CrateBodyScopes::default();
     let start = Barrier::new(2);
     let reads = AtomicUsize::new(0);
@@ -193,22 +201,21 @@ fn scope_files_survive_worker_handoff_and_cache_read_errors() {
         let path = String::from("/0/src/lib.rs");
         let text = String::from("fn f() {}");
         start.wait();
-        let files = scopes.files(&arena, 1, Edition::E2021, "/0/", |_| {
+        let files = must_ok(scopes.files(&arena, 1, Edition::E2021, "/0/", |_| {
             reads.fetch_add(1, Ordering::Relaxed);
             Ok((path.as_str(), text.as_str()))
-        }).expect("racing worker");
+        }), "racing worker");
         assert_eq!(files[0].text, text.as_str());
     };
     std::thread::scope(|workers| {
         let left = workers.spawn(&read);
         let right = workers.spawn(&read);
-        left.join().expect("left worker");
-        right.join().expect("right worker");
+        must_ok(left.join(), "left worker");
+        must_ok(right.join(), "right worker");
     });
     assert_eq!(reads.load(Ordering::Relaxed), 1, "only one initializer may read");
     // Both workers' input strings have now been dropped.
-    let files = scopes.files(&arena, 1, Edition::E2021, "/0/", |_| panic!("read twice"))
-        .expect("handoff");
+    let files = must_ok(scopes.files(&arena, 1, Edition::E2021, "/0/", |_| panic!("read twice")), "handoff");
     assert_eq!(files[0].path, "/0/src/lib.rs");
     assert_eq!(files[0].text, "fn f() {}");
 
@@ -224,7 +231,7 @@ fn scope_files_survive_worker_handoff_and_cache_read_errors() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn oversized_file_count_is_rejected_before_allocation() {
-    let arena = Box::new(SharedBump::new(16 << 20, Tag::Nameres).expect("group"));
+    let arena = Box::new(must_ok(SharedBump::new(16 << 20, Tag::Nameres), "group"));
     let scopes = CrateBodyScopes::default();
     let result = scopes.files(&arena, 1usize << 32, Edition::E2021, "/0/", |_| panic!("read oversized input"));
     assert!(matches!(result, Err("held scope file count exceeds u32")));

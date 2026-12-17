@@ -4,9 +4,10 @@
 //! workgroup shared memory ([`SharedMem`], [`SharedWrite`] → `.barrier()` → [`SharedRead`]) whose
 //! typestate prevents read-before-barrier and write-after-barrier at compile time.
 
+use crate::{u64_from_u32, u64_from_usize};
 use crate::entry::{EntryDesc, MAX_THREADS, Pod, RawOut, Stage, Thread};
 use crate::vec::{UVec2, UVec3, uvec2, uvec3};
-use core::cell::UnsafeCell;
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ops::Range;
 
@@ -25,10 +26,10 @@ impl Grid {
     }
 
     /// Creates a 1D grid covering at least `n` invocations using `threads` threads per workgroup.
+    /// A zero workgroup axis is retained for launch validation to reject.
     #[inline]
     pub const fn cover(n: u32, threads: u32) -> Self {
-        assert!(threads > 0, "Grid::cover: threads per workgroup must be > 0");
-        let groups_x = if n == 0 { 0 } else { n.div_ceil(threads) };
+        let groups_x = if threads == 0 { 0 } else { crate::ceil_div(n, threads) };
         Self {
             groups: uvec3(groups_x, 1, 1),
             threads: uvec3(threads, 1, 1),
@@ -36,38 +37,44 @@ impl Grid {
     }
 
     /// Creates a 2D grid covering at least `w × h` invocations using `threads` per workgroup.
+    /// A zero workgroup axis is retained for launch validation to reject.
     #[inline]
     pub const fn cover_2d(w: u32, h: u32, threads: UVec2) -> Self {
-        assert!(threads.x > 0 && threads.y > 0, "Grid::cover_2d: threads per workgroup must be > 0");
-        let gx = if w == 0 { 0 } else { w.div_ceil(threads.x) };
-        let gy = if h == 0 { 0 } else { h.div_ceil(threads.y) };
+        let gx = if threads.x == 0 { 0 } else { crate::ceil_div(w, threads.x) };
+        let gy = if threads.y == 0 { 0 } else { crate::ceil_div(h, threads.y) };
         Self {
             groups: uvec3(gx, gy, 1),
             threads: uvec3(threads.x, threads.y, 1),
         }
     }
 
-    /// Total threads along each axis: `groups * threads`.
+    /// Total threads along each axis, or None if a coordinate would wrap.
     #[inline]
-    pub const fn total_threads(self) -> UVec3 {
-        uvec3(
-            self.groups.x * self.threads.x,
-            self.groups.y * self.threads.y,
-            self.groups.z * self.threads.z,
-        )
+    pub const fn total_threads(self) -> Option<UVec3> {
+        let Some(x) = self.groups.x.checked_mul(self.threads.x) else { return None };
+        let Some(y) = self.groups.y.checked_mul(self.threads.y) else { return None };
+        let Some(z) = self.groups.z.checked_mul(self.threads.z) else { return None };
+        Some(uvec3(x, y, z))
     }
 
-    /// Total threads per workgroup (`threads.x * threads.y * threads.z`).
+    /// Workgroup volume, saturated for diagnostics of oversized groups.
     #[inline]
     pub const fn workgroup_size(self) -> u64 {
-        (self.threads.x as u64) * (self.threads.y as u64) * (self.threads.z as u64)
+        (u64_from_u32(self.threads.x) * u64_from_u32(self.threads.y)).saturating_mul(u64_from_u32(self.threads.z))
     }
 
-    /// Total number of invocations across the entire grid.
+    /// Number of invocations, saturated at `u64::MAX`. Launch validation
+    /// separately rejects overflowing coordinates and volumes.
     #[inline]
     pub const fn thread_count(self) -> u64 {
-        let tot = self.total_threads();
-        (tot.x as u64) * (tot.y as u64) * (tot.z as u64)
+        let groups = (u64_from_u32(self.groups.x) * u64_from_u32(self.groups.y)).saturating_mul(u64_from_u32(self.groups.z));
+        groups.saturating_mul(self.workgroup_size())
+    }
+
+    #[inline]
+    const fn checked_thread_count(self) -> Option<u64> {
+        let Some(tot) = self.total_threads() else { return None };
+        (u64_from_u32(tot.x) * u64_from_u32(tot.y)).checked_mul(u64_from_u32(tot.z))
     }
 }
 
@@ -78,21 +85,25 @@ pub struct Chunks<const N: usize>;
 impl<const N: usize> Chunks<N> {
     #[inline]
     pub const fn new() -> Self {
-        assert!(N > 0, "Chunks<N>: N must be > 0");
         Self
     }
 
-    /// The disjoint element index range owned by `t`.
+    /// The disjoint range owned by a first-row thread, if representable and nonempty.
     #[inline]
-    pub const fn range_for(&self, t: &Thread) -> Range<usize> {
-        let start = (t.global().x as usize) * N;
-        start..start + N
+    pub const fn range_for(&self, t: &Thread) -> Option<Range<usize>> {
+        let g = t.global();
+        if N == 0 || g.y != 0 || g.z != 0 { return None; }
+        let Some(start) = crate::usize_from_u32(g.x).checked_mul(N) else { return None };
+        let Some(end) = start.checked_add(N) else { return None };
+        Some(start..end)
     }
 
     /// Minimum output buffer length required so every thread in `grid` stays in bounds.
     #[inline]
-    pub const fn required_len(&self, grid: Grid) -> usize {
-        (grid.total_threads().x as usize) * N
+    pub const fn required_len(&self, grid: Grid) -> Option<usize> {
+        if N == 0 { return None; }
+        let Some(total) = grid.total_threads() else { return None };
+        crate::usize_from_u32(total.x).checked_mul(N)
     }
 }
 
@@ -104,15 +115,17 @@ pub struct Tiles<const W: u32, const H: u32>;
 impl<const W: u32, const H: u32> Tiles<W, H> {
     #[inline]
     pub const fn new() -> Self {
-        assert!(W > 0 && H > 0, "Tiles<W, H>: tile dimensions must be > 0");
         Self
     }
 
     /// Top-left pixel origin of the tile owned by `t`.
     #[inline]
-    pub const fn origin_for(&self, t: &Thread) -> UVec2 {
+    pub const fn origin_for(&self, t: &Thread) -> Option<UVec2> {
         let g = t.global();
-        uvec2(g.x * W, g.y * H)
+        if W == 0 || H == 0 || g.z != 0 { return None; }
+        let Some(x) = g.x.checked_mul(W) else { return None };
+        let Some(y) = g.y.checked_mul(H) else { return None };
+        Some(uvec2(x, y))
     }
 
     /// Row-major buffer index for local tile offset `(lx, ly)` in an image of `width × height`.
@@ -122,19 +135,39 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
         if lx >= W || ly >= H {
             return None;
         }
-        let o = self.origin_for(t);
-        let px = o.x + lx;
-        let py = o.y + ly;
-        if px >= width || py >= height {
-            return None;
-        }
-        Some((py as usize) * (width as usize) + (px as usize))
+        let Some(origin) = self.origin_for(t) else { return None };
+        let px = u64_from_u32(origin.x) + u64_from_u32(lx);
+        let py = u64_from_u32(origin.y) + u64_from_u32(ly);
+        pixel_index(px, py, width, height)
     }
 
     /// Minimum output buffer length required for a `width × height` image.
     #[inline]
-    pub const fn required_len(&self, width: u32, height: u32) -> usize {
-        (width as usize) * (height as usize)
+    pub const fn required_len(&self, width: u32, height: u32) -> Option<usize> {
+        if W == 0 || H == 0 { return None; }
+        host_index(u64_from_u32(width) * u64_from_u32(height))
+    }
+}
+
+#[inline]
+const fn pixel_index(x: u64, y: u64, width: u32, height: u32) -> Option<usize> {
+    if x >= u64_from_u32(width) || y >= u64_from_u32(height) {
+        return None;
+    }
+    host_index(y * u64_from_u32(width) + x)
+}
+
+// TryFrom is not const. Guard the narrowing conversion on every host.
+#[inline]
+const fn host_index(index: u64) -> Option<usize> {
+    #[cfg(target_pointer_width = "64")]
+    {
+        Some(usize::from_le_bytes(index.to_le_bytes()))
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d, 0, 0, 0, 0] = index.to_le_bytes() else { return None };
+        Some(usize::from_le_bytes([a, b, c, d]))
     }
 }
 
@@ -143,9 +176,11 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
 pub enum LaunchError {
     NotComputeStage,
     ZeroWorkgroupAxis,
+    GridOverflow,
     TooManyThreadsPerGroup { got: u64, max: u32 },
     WorkgroupMismatch { expected: [u32; 3], got: [u32; 3] },
     GridTooSmall { required: usize, actual: u64 },
+    /// `required` saturates at `usize::MAX` when the full grid exceeds host addressability.
     OutputTooSmall { required: usize, actual: usize },
 }
 
@@ -154,10 +189,13 @@ pub enum LaunchError {
 /// and output buffer satisfy all stage and bounds invariants.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LaunchProof {
-    grid: Grid,
     item_count: usize,
     output_len: usize,
+    grid: Grid,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LaunchProof>() == 40);
 
 impl LaunchProof {
     #[inline]
@@ -184,7 +222,21 @@ impl LaunchProof {
     /// Returns `true` when `grid.thread_count()` exceeds `item_count()` (i.e. tail threads exist).
     #[inline]
     pub const fn is_tail_guarded(&self) -> bool {
-        (self.item_count as u64) < self.grid.thread_count()
+        u64_from_usize(self.item_count) < self.grid.thread_count()
+    }
+
+    // Construction checked the full volume in u64. Narrow only active indices,
+    // since even a 32-bit host can guard a tail beyond usize::MAX.
+    #[inline]
+    fn active_index(&self, t: &Thread) -> Option<usize> {
+        let tot = self.grid.total_threads()?;
+        let g = t.global();
+        if g.x >= tot.x || g.y >= tot.y || g.z >= tot.z {
+            return None;
+        }
+        let row = u64::from(g.z) * u64::from(tot.y) + u64::from(g.y);
+        let idx = host_index(row * u64::from(tot.x) + u64::from(g.x))?;
+        (idx < self.item_count).then_some(idx)
     }
 }
 
@@ -194,21 +246,25 @@ const fn check_entry_workgroup(entry: &EntryDesc, grid: Grid) -> Result<(), Laun
     };
     let got = [grid.threads.x, grid.threads.y, grid.threads.z];
     let expected = [x, y, z];
-    if got[0] != expected[0] || got[1] != expected[1] || got[2] != expected[2] {
+    if grid.threads.x != x || grid.threads.y != y || grid.threads.z != z {
         return Err(LaunchError::WorkgroupMismatch { expected, got });
     }
     Ok(())
 }
 
-const fn check_grid_shape(grid: Grid) -> Result<(), LaunchError> {
+pub(crate) const fn check_grid_shape(grid: Grid) -> Result<u64, LaunchError> {
     if grid.threads.x == 0 || grid.threads.y == 0 || grid.threads.z == 0 {
         return Err(LaunchError::ZeroWorkgroupAxis);
     }
+    // Even an invalid workgroup with a volume above u64::MAX must be rejected.
     let wg = grid.workgroup_size();
-    if wg > MAX_THREADS as u64 {
+    if wg > u64_from_u32(MAX_THREADS) {
         return Err(LaunchError::TooManyThreadsPerGroup { got: wg, max: MAX_THREADS });
     }
-    Ok(())
+    match grid.checked_thread_count() {
+        Some(count) => Ok(count),
+        None => Err(LaunchError::GridOverflow),
+    }
 }
 
 /// Verifies that `grid` matches `entry`'s compute workgroup size, respects [`MAX_THREADS`], and
@@ -223,14 +279,17 @@ pub const fn check_launch(entry: &EntryDesc, grid: Grid, output_len: usize) -> R
 /// Verifies grid validity (`threads` non-zero, `<= MAX_THREADS`) and that `output_len` is at
 /// least `grid.thread_count()`.
 pub const fn check_launch_grid(grid: Grid, output_len: usize) -> Result<LaunchProof, LaunchError> {
-    if let Err(e) = check_grid_shape(grid) {
-        return Err(e);
+    let required = match check_grid_shape(grid) {
+        Ok(count) => count,
+        Err(e) => return Err(e),
+    };
+    let Some(item_count) = host_index(required) else {
+        return Err(LaunchError::OutputTooSmall { required: usize::MAX, actual: output_len });
+    };
+    if output_len < item_count {
+        return Err(LaunchError::OutputTooSmall { required: item_count, actual: output_len });
     }
-    let required = grid.thread_count();
-    if (output_len as u64) < required {
-        return Err(LaunchError::OutputTooSmall { required: required as usize, actual: output_len });
-    }
-    Ok(LaunchProof { grid, item_count: required as usize, output_len })
+    Ok(LaunchProof { grid, item_count, output_len })
 }
 
 /// Verifies a tail-guarded covered launch: `grid` is valid (`threads` non-zero, `<= MAX_THREADS`),
@@ -243,11 +302,11 @@ pub const fn check_launch_covered(
     item_count: usize,
     output_len: usize,
 ) -> Result<LaunchProof, LaunchError> {
-    if let Err(e) = check_grid_shape(grid) {
-        return Err(e);
-    }
-    let threads = grid.thread_count();
-    if threads < item_count as u64 {
+    let threads = match check_grid_shape(grid) {
+        Ok(count) => count,
+        Err(e) => return Err(e),
+    };
+    if threads < u64_from_usize(item_count) {
         return Err(LaunchError::GridTooSmall { required: item_count, actual: threads });
     }
     if output_len < item_count {
@@ -272,8 +331,9 @@ pub const fn check_launch_entry_covered(
 
 /// Safe disjoint per-thread output view backed by a [`RawOut<T>`].
 ///
-/// Every write is keyed on an unforgeable [`&Thread`], guaranteeing disjoint element ownership
-/// across invocations without requiring `unsafe` at call sites.
+/// Host views are single-threaded because [`RawOut`] contains cells. Device kernels
+/// must use one consistent partition (including dimensions) per output per launch.
+/// 1D operations admit only the first row and 2D operations only the first plane.
 pub struct Out<'a, T: Pod> {
     raw: &'a RawOut<T>,
 }
@@ -301,34 +361,36 @@ impl<'a, T: Pod> Out<'a, T> {
         self.raw.is_empty()
     }
 
-    /// Writes `value` at this thread's 1D index `t.global().x`. Panics if out of bounds.
+    /// Writes at the thread's 1D index, returning false outside the first row or output.
     #[inline]
-    pub fn write(&self, t: &Thread, value: T) {
-        let i = t.global().x as usize;
-        // SAFETY: `Thread` is unforgeable and unique per invocation, so index `t.global().x` is
-        // disjoint across all threads in a 1D dispatch; `RawOut::write` enforces bounds.
-        unsafe { self.raw.write(i, value) };
+    pub fn write(&self, t: &Thread, value: T) -> bool {
+        self.try_write(t, value)
     }
 
     /// Writes `value` at this thread's 1D index `t.global().x` if in bounds, returning whether the
     /// write occurred (convenient for tail-padded grids from [`Grid::cover`]).
     #[inline]
     pub fn try_write(&self, t: &Thread, value: T) -> bool {
-        let i = t.global().x as usize;
-        if i >= self.raw.len() {
+        let g = t.global();
+        let Some(i) = host_index(u64::from(g.x)) else { return false };
+        if g.y != 0 || g.z != 0 || i >= self.raw.len() {
             return false;
         }
-        // SAFETY: `Thread` is unique per invocation and `i < self.raw.len()` was just checked.
+        // SAFETY: Only (i, 0, 0) accesses this in-bounds slot in the 1D partition.
         unsafe { self.raw.write(i, value) };
         true
     }
 
-    /// Reads this thread's own 1D element `t.global().x`.
+    /// Reads the thread's own 1D element when inside the first row and output.
     #[inline]
-    pub fn read(&self, t: &Thread) -> T {
-        let i = t.global().x as usize;
-        // SAFETY: Index `t.global().x` is owned exclusively by this thread; bounds checked inside.
-        unsafe { self.raw.read(i) }
+    pub fn read(&self, t: &Thread) -> Option<T> {
+        let g = t.global();
+        let i = host_index(u64::from(g.x))?;
+        if g.y != 0 || g.z != 0 || i >= self.raw.len() {
+            return None;
+        }
+        // SAFETY: Only (i, 0, 0) writes this in-bounds slot in the 1D partition.
+        Some(unsafe { self.raw.read(i) })
     }
 
     /// Writes `value` at this thread's 2D index `(t.global().x, t.global().y)` in an image of
@@ -336,25 +398,34 @@ impl<'a, T: Pod> Out<'a, T> {
     #[inline]
     pub fn write_2d(&self, t: &Thread, width: u32, height: u32, value: T) -> bool {
         let g = t.global();
-        if g.x >= width || g.y >= height {
+        if g.z != 0 {
             return false;
         }
-        let idx = (g.y as usize) * (width as usize) + (g.x as usize);
+        let Some(idx) = pixel_index(u64::from(g.x), u64::from(g.y), width, height) else {
+            return false;
+        };
         if idx >= self.raw.len() {
             return false;
         }
-        // SAFETY: Each 2D thread `(g.x, g.y)` maps injectively to `g.y * width + g.x`.
+        // SAFETY: z is zero and x < width, so y * width + x is injective at this width.
         unsafe { self.raw.write(idx, value) };
         true
     }
 
     /// Writes `value` at `offset` within this thread's exclusive [`Chunks<N>`] slice.
     #[inline]
-    pub fn write_chunk<const N: usize>(&self, t: &Thread, chunks: Chunks<N>, offset: usize, value: T) {
-        assert!(offset < N, "Out::write_chunk offset {offset} out of chunk size {N}");
-        let idx = chunks.range_for(t).start + offset;
-        // SAFETY: Distinct threads own disjoint ranges `[id * N .. (id + 1) * N)`.
+    pub fn write_chunk<const N: usize>(&self, t: &Thread, chunks: Chunks<N>, offset: usize, value: T) -> bool {
+        if offset >= N {
+            return false;
+        }
+        let Some(range) = chunks.range_for(t) else { return false };
+        let idx = range.start + offset;
+        if idx >= self.raw.len() {
+            return false;
+        }
+        // SAFETY: The offset lies within a checked, disjoint first-row chunk.
         unsafe { self.raw.write(idx, value) };
+        true
     }
 
     /// Writes `value` at local offset `(lx, ly)` within this thread's exclusive [`Tiles<W, H>`]
@@ -376,23 +447,16 @@ impl<'a, T: Pod> Out<'a, T> {
         if idx >= self.raw.len() {
             return false;
         }
-        // SAFETY: Distinct 2D threads own non-overlapping `W × H` tiles.
+        // SAFETY: z is zero. With fixed tile dimensions and row width, index_for
+        // accepts only pixels within this lane's disjoint tile and the image.
         unsafe { self.raw.write(idx, value) };
         true
     }
 
     /// Writes `value` at the linear index guaranteed by a [`LaunchProof`].
     #[inline]
-    pub fn write_proven(&self, t: &Thread, proof: &LaunchProof, value: T) {
-        let tot = proof.grid.total_threads();
-        let g = t.global();
-        let idx = ((g.z * tot.y + g.y) * tot.x + g.x) as usize;
-        assert!(
-            idx < proof.item_count && idx < proof.output_len && idx < self.raw.len(),
-            "LaunchProof output mismatch"
-        );
-        // SAFETY: Every thread's 3D global coordinate maps injectively to `idx`.
-        unsafe { self.raw.write(idx, value) };
+    pub fn write_proven(&self, t: &Thread, proof: &LaunchProof, value: T) -> bool {
+        self.try_write_proven(t, proof, value)
     }
 
     /// Writes `value` at the linear index guaranteed by a [`LaunchProof`] when the thread is an
@@ -400,13 +464,12 @@ impl<'a, T: Pod> Out<'a, T> {
     /// [`check_launch_covered`] / [`Grid::cover`].
     #[inline]
     pub fn try_write_proven(&self, t: &Thread, proof: &LaunchProof, value: T) -> bool {
-        let tot = proof.grid.total_threads();
-        let g = t.global();
-        let idx = ((g.z * tot.y + g.y) * tot.x + g.x) as usize;
-        if idx >= proof.item_count {
+        let Some(idx) = proof.active_index(t) else {
+            return false;
+        };
+        if idx >= proof.output_len || idx >= self.raw.len() {
             return false;
         }
-        assert!(idx < proof.output_len && idx < self.raw.len(), "LaunchProof output mismatch");
         // SAFETY: Every thread's 3D global coordinate maps injectively to `idx`, and
         // `idx < proof.item_count <= proof.output_len` is checked above.
         unsafe { self.raw.write(idx, value) };
@@ -414,21 +477,110 @@ impl<'a, T: Pod> Out<'a, T> {
     }
 }
 
-/// Workgroup-shared memory array of `N` elements of `T`, accessed through phased typestates
-/// ([`SharedWrite`] → `.barrier()` → [`SharedRead`]) so read-before-barrier and write-after-barrier
-/// are impossible at compile time.
+#[test]
+fn lower_dimensional_partitions_exclude_other_planes() {
+    let pos = uvec3(0, 0, 1);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    assert_eq!(Chunks::<1>.range_for(&t), None);
+    assert_eq!(Tiles::<1, 1>.origin_for(&t), None);
+    assert_eq!(Tiles::<1, 1>.index_for(&t, 0, 0, 1, 1), None);
+}
+
+#[test]
+fn overflowing_chunk_end_cannot_alias_an_earlier_chunk() {
+    let pos = uvec3(1, 0, 0);
+    let t = Thread::new_for_tests(pos, pos, uvec3(0, 0, 0));
+    assert_eq!(Chunks::<{ usize::MAX }>::new().range_for(&t), None);
+}
+
+#[test]
+fn overflowing_tile_coordinates_stay_outside_the_image() {
+    let pos = uvec3(1 << 31, 0, 0);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    assert_eq!(Tiles::<2, 1>::new().index_for(&t, 0, 0, 1, 1), None);
+    let pos = uvec3(u32::MAX / 3, 0, 0);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    assert_eq!(Tiles::<3, 1>::new().index_for(&t, 1, 0, 1, 1), None);
+}
+
+#[test]
+fn large_image_row_cannot_alias_pixel_zero() {
+    let pos = uvec3(0, 65536, 0);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    let mut output = [7u32];
+    assert!(!Out::from_slice(&mut output).write_2d(&t, 65536, 65537, 42));
+    assert_eq!(output, [7]);
+}
+
+#[test]
+#[cfg(target_pointer_width = "32")]
+fn full_grid_larger_than_usize_cannot_report_zero_required() {
+    let grid = Grid::new(uvec3(65536, 65536, 1), uvec3(1, 1, 1));
+    assert_eq!(
+        check_launch_grid(grid, 0),
+        Err(LaunchError::OutputTooSmall { required: usize::MAX, actual: 0 })
+    );
+}
+
+#[test]
+fn proven_tail_beyond_u32_cannot_overwrite_the_first_item() -> Result<(), LaunchError> {
+    let grid = Grid::new(uvec3(65536, 65536, 2), uvec3(1, 1, 1));
+    let proof = check_launch_covered(grid, 1, 1)?;
+    let pos = uvec3(0, 0, 1);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    let mut output = [7u32];
+    assert!(!Out::from_slice(&mut output).try_write_proven(&t, &proof, 42));
+    assert_eq!(output, [7]);
+    Ok(())
+}
+
+#[test]
+fn oversized_workgroup_cannot_wrap_to_zero() {
+    let grid = Grid::new(uvec3(1, 1, 1), uvec3(1 << 24, 1 << 24, 1 << 16));
+    assert_eq!(
+        check_launch_grid(grid, 0),
+        Err(LaunchError::TooManyThreadsPerGroup { got: u64::MAX, max: MAX_THREADS })
+    );
+}
+
+#[test]
+fn wrapped_axis_cannot_prove_an_empty_grid() {
+    let grid = Grid::new(uvec3(1 << 31, 1, 1), uvec3(2, 1, 1));
+    assert_eq!(grid.thread_count(), 1u64 << 32);
+    assert_eq!(check_launch_grid(grid, 0), Err(LaunchError::GridOverflow));
+}
+
+#[test]
+fn wrapped_volume_cannot_prove_an_empty_grid() {
+    let grid = Grid::new(uvec3(1 << 24, 1 << 24, 1 << 16), uvec3(1, 1, 1));
+    assert_eq!(grid.thread_count(), u64::MAX);
+    assert_eq!(check_launch_grid(grid, 0), Err(LaunchError::GridOverflow));
+}
+
+/// Workgroup-shared memory array of `N` elements of `T`. Each handle permits only its
+/// current phase's operations. The CPU dispatcher orders the phases across all lanes.
 pub struct SharedMem<T, const N: usize> {
-    slots: [UnsafeCell<T>; N],
+    slots: [Cell<T>; N],
+    init: T,
 }
 
 impl<T: Copy, const N: usize> SharedMem<T, N> {
     /// Allocates stack/workgroup shared memory initialized to `init` (zero heap allocations).
     #[inline]
     pub fn new(init: T) -> Self {
-        Self { slots: core::array::from_fn(|_| UnsafeCell::new(init)) }
+        Self { slots: core::array::from_fn(|_| Cell::new(init)), init }
     }
 
-    /// Enters the write phase for this workgroup.
+    /// The CPU dispatcher reuses storage, but each workgroup starts with fresh slots.
+    pub(crate) fn begin_workgroup(&self) -> SharedWrite<'_, T, N> {
+        for slot in &self.slots {
+            slot.set(self.init);
+        }
+        self.begin_write()
+    }
+
+    /// Opens a write handle without resetting slots. Callers managing phases manually
+    /// must finish using earlier handles before starting a new phase.
     #[inline]
     pub fn begin_write(&self) -> SharedWrite<'_, T, N> {
         SharedWrite { mem: self }
@@ -456,24 +608,24 @@ pub struct SharedWrite<'a, T, const N: usize> {
 impl<'a, T: Copy, const N: usize> SharedWrite<'a, T, N> {
     /// Writes `val` to this thread's own 1D local slot `t.local().x`.
     #[inline]
-    pub fn write_own(&self, t: &Thread, val: T) {
-        let i = t.local().x as usize;
-        assert!(i < N, "SharedWrite::write_own index {i} out of bounds for N={N}");
-        let ptr = self.mem.slots[i].get();
-        // SAFETY: Each thread in the workgroup has a unique `t.local().x` and no reads are
-        // permitted while in the `SharedWrite` typestate.
-        unsafe { *ptr = val; }
+    pub fn write_own(&self, t: &Thread, val: T) -> bool {
+        let local = t.local();
+        if local.y != 0 || local.z != 0 {
+            return false;
+        }
+        let Ok(index) = usize::try_from(local.x) else { return false };
+        let Some(slot) = self.mem.slots.get(index) else { return false };
+        slot.set(val);
+        true
     }
 
     /// Writes `val` to this thread's own multi-dimensional local slot within `threads`.
     #[inline]
-    pub fn write_own_nd(&self, t: &Thread, threads: UVec3, val: T) {
-        let i = t.local_index(threads);
-        assert!(i < N, "SharedWrite::write_own_nd index {i} out of bounds for N={N}");
-        let ptr = self.mem.slots[i].get();
-        // SAFETY: Each thread in the workgroup has a unique linear local index and no reads are
-        // permitted while in the `SharedWrite` typestate.
-        unsafe { *ptr = val; }
+    pub fn write_own_nd(&self, t: &Thread, threads: UVec3, val: T) -> bool {
+        let Some(i) = t.local_index(threads) else { return false };
+        let Some(slot) = self.mem.slots.get(i) else { return false };
+        slot.set(val);
+        true
     }
 
     /// Workgroup barrier: consumes write access and transitions to [`SharedRead`].
@@ -493,21 +645,14 @@ pub struct SharedRead<'a, T, const N: usize> {
 impl<'a, T: Copy, const N: usize> SharedRead<'a, T, N> {
     /// Reads slot `idx` written before the preceding barrier.
     #[inline]
-    pub fn read(&self, idx: usize) -> T {
-        assert!(idx < N, "SharedRead::read index {idx} out of bounds for N={N}");
-        let ptr = self.mem.slots[idx].get();
-        // SAFETY: All writes completed before the barrier and no writes are permitted while in
-        // `SharedRead`.
-        unsafe { *ptr }
+    pub fn read(&self, idx: usize) -> Option<T> {
+        self.mem.slots.get(idx).map(Cell::get)
     }
 
     /// Bounds-checked read returning `None` if `idx >= N`.
     #[inline]
     pub fn try_read(&self, idx: usize) -> Option<T> {
-        if idx >= N {
-            return None;
-        }
-        Some(self.read(idx))
+        self.read(idx)
     }
 
     #[inline]
@@ -561,10 +706,13 @@ pub fn workgroup_shared<T: Copy + Default, const N: usize>() -> [T; N] {
 /// Dex-style finite typed index set with a bijective ordinal mapping `0..Self::LEN`.
 ///
 /// Indexing into [`IxSlice`] or [`DpsOut`] with a typed index `I: IndexSet` checks buffer length
-/// once at slice/destination construction rather than on every element access.
+/// at construction and validates each ordinal from custom implementations.
 pub trait IndexSet: Copy + Eq + core::fmt::Debug {
-    /// Cardinality of this finite index set.
+    /// Cardinality, saturated if a product exceeds the host address space.
     const LEN: usize;
+
+    /// Exact cardinality required to construct a slice, including zero-sized elements.
+    const CHECKED_LEN: Option<usize> = Some(Self::LEN);
 
     /// Maps this typed index injectively into `0..Self::LEN`.
     fn to_ordinal(self) -> usize;
@@ -634,16 +782,26 @@ impl<A: IndexSet, B: IndexSet> ProdIx<A, B> {
 }
 
 impl<A: IndexSet, B: IndexSet> IndexSet for ProdIx<A, B> {
-    const LEN: usize = A::LEN * B::LEN;
+    const LEN: usize = A::LEN.saturating_mul(B::LEN);
+    const CHECKED_LEN: Option<usize> = match (A::CHECKED_LEN, B::CHECKED_LEN) {
+        (Some(a), Some(b)) => a.checked_mul(b),
+        (None, Some(_)) | (None, None) | (Some(_), None) => None,
+    };
 
     #[inline]
     fn to_ordinal(self) -> usize {
-        self.0.to_ordinal() * B::LEN + self.1.to_ordinal()
+        // usize::MAX is outside every slice and every representable index set.
+        let a = self.0.to_ordinal();
+        let b = self.1.to_ordinal();
+        if Self::CHECKED_LEN.is_none() || a >= A::LEN || b >= B::LEN {
+            return usize::MAX;
+        }
+        a.saturating_mul(B::LEN).saturating_add(b)
     }
 
     #[inline]
     fn from_ordinal(ord: usize) -> Option<Self> {
-        if B::LEN == 0 || ord >= Self::LEN {
+        if B::LEN == 0 || ord >= Self::CHECKED_LEN? {
             return None;
         }
         let a = A::from_ordinal(ord / B::LEN)?;
@@ -675,28 +833,24 @@ impl<Outer: IndexSet, Inner: IndexSet> TiledIx<Outer, Inner> {
 }
 
 impl<Outer: IndexSet, Inner: IndexSet> IndexSet for TiledIx<Outer, Inner> {
-    const LEN: usize = Outer::LEN * Inner::LEN;
+    const LEN: usize = ProdIx::<Outer, Inner>::LEN;
+    const CHECKED_LEN: Option<usize> = ProdIx::<Outer, Inner>::CHECKED_LEN;
 
     #[inline]
     fn to_ordinal(self) -> usize {
-        self.outer.to_ordinal() * Inner::LEN + self.inner.to_ordinal()
+        ProdIx(self.outer, self.inner).to_ordinal()
     }
 
     #[inline]
     fn from_ordinal(ord: usize) -> Option<Self> {
-        if Inner::LEN == 0 || ord >= Self::LEN {
-            return None;
-        }
-        let outer = Outer::from_ordinal(ord / Inner::LEN)?;
-        let inner = Inner::from_ordinal(ord % Inner::LEN)?;
+        let ProdIx(outer, inner) = ProdIx::<Outer, Inner>::from_ordinal(ord)?;
         Some(Self { outer, inner })
     }
 }
 
 /// Read-only slice indexed by a Dex-style [`IndexSet`] `I`.
 ///
-/// Buffer length `>= I::LEN` is verified once at construction; subsequent [`Self::get`] lookups are
-/// infallible with zero `unsafe`.
+/// Bounds are checked even for custom index sets with invalid ordinals.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IxSlice<'a, I: IndexSet, T> {
     data: &'a [T],
@@ -716,6 +870,7 @@ impl<'a, I: IndexSet, T> IxSlice<'a, I, T> {
     /// Wraps `data[..I::LEN]` if `data.len() >= I::LEN`.
     #[inline]
     pub fn new(data: &'a [T]) -> Option<Self> {
+        if I::CHECKED_LEN? != I::LEN { return None; }
         let prefix = data.get(..I::LEN)?;
         Some(Self { data: prefix, _ix: PhantomData })
     }
@@ -737,19 +892,19 @@ impl<'a, I: IndexSet, T> IxSlice<'a, I, T> {
         self.data
     }
 
-    /// Infallibly reads the element at typed index `ix`.
+    /// Reads a typed index if its ordinal belongs to this slice.
     #[inline]
-    pub fn get(&self, ix: I) -> &'a T {
-        &self.data[ix.to_ordinal()]
+    pub fn get(&self, ix: I) -> Option<&'a T> {
+        self.data.get(ix.to_ordinal())
     }
 
-    /// Infallibly copies the element at typed index `ix`.
+    /// Copies a typed index if its ordinal belongs to this slice.
     #[inline]
-    pub fn get_copy(&self, ix: I) -> T
+    pub fn get_copy(&self, ix: I) -> Option<T>
     where
         T: Copy,
     {
-        self.data[ix.to_ordinal()]
+        self.get(ix).copied()
     }
 }
 
@@ -772,6 +927,7 @@ impl<'a, I: IndexSet, T> DpsOut<'a, I, T> {
     /// `buf.len() < I::LEN`.
     #[inline]
     pub fn new(buf: &'a mut [T]) -> Option<Self> {
+        if I::CHECKED_LEN? != I::LEN { return None; }
         let prefix = buf.get_mut(..I::LEN)?;
         Some(Self { buf: prefix, written: 0, _ix: PhantomData })
     }
@@ -795,18 +951,20 @@ impl<'a, I: IndexSet, T> DpsOut<'a, I, T> {
 
     /// Writes `val` at typed coordinate `ix`.
     #[inline]
-    pub fn write_at(&mut self, ix: I, val: T) {
-        self.buf[ix.to_ordinal()] = val;
+    pub fn write_at(&mut self, ix: I, val: T) -> bool {
+        let Some(dst) = self.buf.get_mut(ix.to_ordinal()) else { return false };
+        *dst = val;
         self.written = self.written.saturating_add(1);
+        true
     }
 
     /// Deterministically fills every coordinate `ix` in `I` (in ordinal order `0..I::LEN`) using
     /// `f(ix)` and seals the destination into a read-only slice.
     #[inline]
     pub fn fill_with(self, mut f: impl FnMut(I) -> T) -> &'a [T] {
-        for ord in 0..I::LEN {
+        for (ord, dst) in self.buf.iter_mut().enumerate() {
             if let Some(ix) = I::from_ordinal(ord) {
-                self.buf[ord] = f(ix);
+                *dst = f(ix);
             }
         }
         &*self.buf

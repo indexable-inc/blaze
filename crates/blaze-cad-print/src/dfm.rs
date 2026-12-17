@@ -8,7 +8,7 @@
 //! 6. **Minimum wall thickness** (inward-normal ray cast on mesh + direct `blaze_cad::min_wall` SDF integration)
 //! 7. **Bed adhesion contact area & COM tip-over stability ratio** (exact 2D convex hull of bed footprint + polyhedral COM)
 //! 8. **Multi-part clearance** (broad-phase AABB + exact triangle-triangle distance + `blaze_cad::no_interference_assembly`)
-//! 9. **Multi-color AMS filament swaps, purge mass (g), and estimated print time** (look-ahead layer scheduler)
+//! 9. **Multi-color AMS filament swaps, purge mass (g), and estimated print time** (minimum-swap layer scheduler)
 
 #![blaze::sans_io]
 
@@ -23,12 +23,12 @@ use blaze_cad_mesh::{
 use blaze_int::{Int, idx};
 use blaze_math::{Mat3, Vec2, Vec3, asin, sqrt};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Area, Length, Mass, Volume};
 
 use crate::profiles::{MaterialProfile, PrinterProfile};
-use crate::{PrintError, PrintLimits, f64_ceil_to_u32, f64_floor_to_u32, filled, len_u32, push};
+use crate::{PrintError, PrintLimits, f64_ceil_to_u32, f64_floor_to_u32, filled, len_u32, push, work_vec};
 
 pub(crate) fn overhang_degrees(nz: f64) -> f64 {
     asin((-nz).clamp(0.0, 1.0)) * 57.295_779_513_082_32
@@ -82,9 +82,9 @@ impl DfmSeverity {
     #[inline]
     pub const fn combine(self, other: DfmSeverity) -> DfmSeverity {
         match (self, other) {
-            (DfmSeverity::Fail, _) | (_, DfmSeverity::Fail) => DfmSeverity::Fail,
-            (DfmSeverity::Warn, _) | (_, DfmSeverity::Warn) => DfmSeverity::Warn,
-            (DfmSeverity::Pass, DfmSeverity::Pass) => DfmSeverity::Pass,
+            (Self::Fail, Self::Pass | Self::Warn | Self::Fail) | (Self::Pass | Self::Warn, Self::Fail) => Self::Fail,
+            (Self::Warn, Self::Pass | Self::Warn) | (Self::Pass, Self::Warn) => Self::Warn,
+            (Self::Pass, Self::Pass) => Self::Pass,
         }
     }
 }
@@ -116,7 +116,7 @@ pub struct DfmOpts<'p, 'm> {
     pub material: &'m MaterialProfile,
     /// Slice layer height; defaults to `printer.default_layer_height`.
     pub layer_height: Option<Length> = None,
-    /// Vertical tolerance from `min_z` treated as resting on the build plate (default `0.25 mm`).
+    /// Vertical tolerance from `z = 0` treated as resting on the build plate (default `0.25 mm`).
     pub plate_tolerance: Length = Length::nm(250_000),
     /// Override minimum bed contact area; when `None`, uses `50 mm^2` warn / `10 mm^2` fail.
     pub min_bed_contact_area: Option<Area> = None,
@@ -213,6 +213,7 @@ pub struct StabilityCheck {
     pub com_height: Length,
     pub support_margin: Length,
     pub com_inside_base: bool,
+    /// COM height divided by margin, or f64::MAX when outside the support hull.
     pub tip_over_ratio: f64,
     pub max_tip_over_ratio: f64,
 }
@@ -294,17 +295,17 @@ impl DfmReport {
     const fn count(&self, severity: DfmSeverity) -> u32 {
         let checks = self.severities();
         let mut n = 0;
-        let mut i = 0;
-        while i < checks.len() {
+        let mut rest: &[DfmSeverity] = &checks;
+        while let [check, tail @ ..] = rest {
             if matches!(
-                (checks[i], severity),
+                (*check, severity),
                 (DfmSeverity::Fail, DfmSeverity::Fail)
                     | (DfmSeverity::Warn, DfmSeverity::Warn)
                     | (DfmSeverity::Pass, DfmSeverity::Pass)
             ) {
                 n += 1;
             }
-            i += 1;
+            rest = tail;
         }
         n
     }
@@ -369,7 +370,27 @@ pub fn audit_dfm_planted(
 
     // Check 1: Watertight manifold (verify once: reuse `verified` if provided).
     let proof = match verified {
-        Some(v) => Ok(*v),
+        Some(v) => {
+            let supplied = v.view().columns();
+            let actual = view.columns();
+            if !core::ptr::eq(supplied.positions, actual.positions)
+                || !core::ptr::eq(supplied.triangles, actual.triangles)
+                || !core::ptr::eq(supplied.normals, actual.normals)
+                || !core::ptr::eq(supplied.parts, actual.parts)
+                || !core::ptr::eq(supplied.roles, actual.roles)
+                || !core::ptr::eq(supplied.uvs, actual.uvs)
+                || !core::ptr::eq(supplied.tangents, actual.tangents)
+                || !core::ptr::eq(supplied.colours, actual.colours)
+                || !core::ptr::eq(supplied.creases, actual.creases)
+            {
+                return Err(PrintError::Argument {
+                    function: "audit_dfm_planted",
+                    arg: "verified",
+                    accepted: "proof for the supplied mesh",
+                });
+            }
+            Ok(*v)
+        }
         None => verify_mesh(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch }),
     };
     let (watertight, verified_proof) = match proof {
@@ -382,6 +403,8 @@ pub fn audit_dfm_planted(
             },
             Some(v),
         ),
+        // An interrupted verification says nothing about whether the mesh is watertight.
+        Err(Defect::Alloc(error)) => return Err(PrintError::Alloc(error)),
         Err(d) => (
             WatertightCheck { severity: DfmSeverity::Fail, watertight: false, components: 0, defect: Some(d) },
             None,
@@ -392,7 +415,7 @@ pub fn audit_dfm_planted(
     let layer_h_m = effective_layer_height_m(&opts);
     let plate_tol_m = opts.plate_tolerance.as_m().max(0.0);
 
-    with_tri_geom(&view, rotation, opts.bed_placement, opts.printer, scratch, |geom| {
+    with_tri_geom(&view, rotation, opts.bed_placement, opts.printer, opts.limits.most_wall_samples > 0, scratch, |geom| {
         // Check 2: Build volume + exclusion zones.
         let build_volume = if plant.has(DfmPlant::SkipBuildVolume) {
             BuildVolumeCheck {
@@ -405,7 +428,7 @@ pub fn audit_dfm_planted(
                 first_exclusion: None,
             }
         } else {
-            check_build_volume(&geom, opts.printer)
+            check_build_volume(&geom, opts.printer)?
         };
 
         // Check 3: Overhang angle audit.
@@ -456,7 +479,7 @@ pub fn audit_dfm_planted(
                 worst_at: None,
             }
         } else {
-            check_min_wall_mesh(&geom, opts.material, opts.limits.most_wall_samples)
+            check_min_wall_mesh(&geom, opts.material, opts.limits.most_wall_samples)?
         };
 
         // Exact polyhedral volume & COM (reusing verified mass_properties when identity + verified).
@@ -464,6 +487,7 @@ pub fn audit_dfm_planted(
 
         // Check 7: Bed adhesion contact area & COM tip-over stability ratio.
         let stability = if plant.has(DfmPlant::SkipStability) {
+            validate_com(com_placed, &geom)?;
             StabilityCheck {
                 severity: DfmSeverity::Pass,
                 bed_contact_area: Area::mm2(100.0),
@@ -509,38 +533,54 @@ pub fn audit_assembly_dfm(
     opts: DfmOpts<'_, '_>,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
-    let n_parts = len_u32(meshes.len());
-    if n_parts > opts.limits.most_parts {
+    let most_parts = opts.limits.most_parts.min(PrintLimits::SHIPPED.most_parts);
+    let most_triangles = opts.limits.most_triangles.min(PrintLimits::SHIPPED.most_triangles);
+    if meshes.len() > idx(most_parts) {
         return Err(PrintError::LimitExceeded {
             what: "assembly parts",
-            got: u64::from(n_parts),
-            most: u64::from(opts.limits.most_parts),
+            got: meshes.len().widen_to::<u64>(),
+            most: u64::from(most_parts),
         });
     }
     let req = opts.min_clearance.unwrap_or(opts.material.recommended_clearance);
-    if meshes.len() < 2 {
-        return Ok(empty_clearance(n_parts, req));
-    }
-
-    let mut mins: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
-    let mut maxs: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
-    mins.try_reserve_exact(meshes.len())?;
-    maxs.try_reserve_exact(meshes.len())?;
+    let mut total = 0u64;
     for view in meshes {
-        let mut lo = Vec3::splat(f64::INFINITY);
-        let mut hi = Vec3::splat(f64::NEG_INFINITY);
-        for &p in view.positions() {
-            let v = mesh_point(p);
-            lo = lo.min(v);
-            hi = hi.max(v);
+        total += u64::from(view.triangle_count());
+        if total > u64::from(most_triangles) {
+            return Err(PrintError::LimitExceeded {
+                what: "assembly triangles",
+                got: total,
+                most: u64::from(most_triangles),
+            });
         }
-        push(&mut mins, lo)?;
-        push(&mut maxs, hi)?;
+        validate_opts("audit_assembly_dfm", view, &opts)?;
+    }
+    if meshes.len() < 2 {
+        return Ok(empty_clearance(len_u32(meshes.len()), req));
     }
 
-    Ok(pair_clearance(req, &mins, &maxs, len_u32, |i, j| {
-        min_mesh_pair_distance(&meshes[i], &meshes[j])
-    }))
+    let mut order = work_vec(0, scratch)?;
+    let mut groups = work_vec(0, scratch)?;
+    for (i, mesh) in meshes.iter().enumerate() {
+        let start = order.len();
+        for t in 0..mesh.triangle_count() {
+            push(scratch, &mut order, t)?;
+        }
+        push(scratch, &mut groups, (len_u32(i), start..order.len()))?;
+    }
+    pair_clearance(req, &groups, &mut order, |id, t| {
+        let mesh = meshes.get(idx(id)).ok_or(PrintError::Argument {
+            function: "audit_assembly_dfm", arg: "part", accepted: "an assembly mesh index",
+        })?;
+        mesh_corners(mesh, t)
+    }, scratch)
+}
+
+pub(crate) fn mesh_corners(view: &MeshView<'_>, t: u32) -> Result<[Vec3; 3], PrintError> {
+    let points = view.get_corners(TriId(t)).ok_or(PrintError::Argument {
+        function: "mesh_corners", arg: "triangle", accepted: "a triangle index in the supplied mesh",
+    })?;
+    Ok(points.map(mesh_point))
 }
 
 fn empty_clearance(part_count: u32, required_clearance: Length) -> ClearanceCheck {
@@ -555,24 +595,78 @@ fn empty_clearance(part_count: u32, required_clearance: Length) -> ClearanceChec
     }
 }
 
+const INVALID_INDEX: PrintError = PrintError::Argument {
+    function: "DFM geometry",
+    arg: "index",
+    accepted: "an index within the corresponding mesh or derived table",
+};
+
+/// Each nonempty group owns a disjoint range in the face permutation. Build its
+/// BVH once and reuse it for all the other parts, including separate meshes.
 fn pair_clearance(
     req: Length,
-    mins: &[Vec3],
-    maxs: &[Vec3],
-    part_id: impl Fn(usize) -> u32,
-    exact_gap: impl Fn(usize, usize) -> f64,
-) -> ClearanceCheck {
-    let mut check = empty_clearance(len_u32(mins.len()), req);
-    let req_m = req.as_m().max(0.0);
+    groups: &[(u32, core::ops::Range<usize>)],
+    order: &mut [u32],
+    corners: impl Fn(u32, u32) -> Result<[Vec3; 3], PrintError>,
+    scratch: Alloc<'_>,
+) -> Result<ClearanceCheck, PrintError> {
+    let n = len_u32(groups.len());
+    let pairs = u64::from(n) * u64::from(n.saturating_sub(1)) / 2;
+    let mut check = empty_clearance(n, req);
+    let Ok(pair_count) = u32::try_from(pairs) else {
+        return Err(PrintError::LimitExceeded {
+            what: "clearance part pairs",
+            got: pairs,
+            most: u64::from(u32::MAX),
+        });
+    };
+    check.part_pairs_checked = pair_count;
+
+    let mut nodes = work_vec(0, scratch)?;
+    let mut roots = work_vec(0, scratch)?;
+    for (id, range) in groups {
+        push(scratch, &mut roots, nodes.len())?;
+        let faces = order.get_mut(range.clone()).ok_or(INVALID_INDEX)?;
+        build_nodes(&|t| corners(*id, t), faces, range.start, &mut nodes, scratch)?;
+    }
+
+    let req_m = req.as_m();
     let mut min_gap_m = f64::INFINITY;
-    for i in 0..mins.len() {
-        for j in (i + 1)..mins.len() {
-            check.part_pairs_checked += 1;
-            let bound = aabb_gap(mins[i], maxs[i], mins[j], maxs[j]);
-            let gap = if bound >= req_m { bound } else { exact_gap(i, j) };
+    let pairs = groups.iter().zip(roots.iter());
+    for (i, ((a, faces), &root)) in pairs.clone().enumerate() {
+        let left = nodes.get(root).ok_or(INVALID_INDEX)?;
+        for ((b, _), &other) in pairs.clone().skip(i + 1) {
+            let right = nodes.get(other).ok_or(INVALID_INDEX)?;
+            // A bound can rule out a violation but cannot be reported as a measured gap.
+            let ceiling = min_gap_m.max(req_m);
+            if aabb_gap(left.min, left.max, right.min, right.max) >= ceiling {
+                continue;
+            }
+            let mut gap = ceiling;
+            for &ta in order.get(faces.clone()).ok_or(INVALID_INDEX)? {
+                let va = corners(*a, ta)?;
+                let [x, y, z] = va;
+                let lo = x.min(y).min(z);
+                let hi = x.max(y).max(z);
+                let mut at = other;
+                while at < right.end && gap > 0.0 {
+                    let node = nodes.get(at).ok_or(INVALID_INDEX)?;
+                    if aabb_gap(lo, hi, node.min, node.max) >= gap {
+                        at = node.end;
+                    } else {
+                        for &tb in order.get(node.faces.clone()).ok_or(INVALID_INDEX)? {
+                            gap = gap.min(tri_tri_distance(va, corners(*b, tb)?));
+                        }
+                        at += 1;
+                    }
+                }
+                if gap == 0.0 {
+                    break;
+                }
+            }
             if gap < min_gap_m {
                 min_gap_m = gap;
-                check.worst_pair = Some([part_id(i), part_id(j)]);
+                check.worst_pair = Some([*a, *b]);
             }
             if gap < req_m {
                 check.violations += 1;
@@ -580,10 +674,16 @@ fn pair_clearance(
         }
     }
     check.severity = clearance_severity(check.violations, min_gap_m, req_m);
-    if min_gap_m.is_finite() {
-        check.min_gap = Some(Length::m(min_gap_m));
+    // validate_opts bounds the diameter of all points by 2√3 × 10⁹ metres.
+    if !(0.0..=9e9).contains(&min_gap_m) {
+        return Err(PrintError::Argument {
+            function: "pair_clearance",
+            arg: "min_gap",
+            accepted: "surface distance within 0..=9e9 metres",
+        });
     }
-    check
+    check.min_gap = Some(Length::m(min_gap_m));
+    Ok(check)
 }
 
 /// Exact SDF minimum-wall check integrating [`blaze_cad::min_wall`] directly into [`MinWallCheck`].
@@ -634,13 +734,20 @@ pub fn audit_clearance_assembly_sdf(
     clearance: Length,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
+    if parts.len() > idx(PrintLimits::SHIPPED.most_parts) {
+        return Err(PrintError::LimitExceeded {
+            what: "SDF parts",
+            got: parts.len().widen_to::<u64>(),
+            most: u64::from(PrintLimits::SHIPPED.most_parts),
+        });
+    }
+    let n = len_u32(parts.len());
+    let pairs = n * n.saturating_sub(1) / 2;
     let checked = no_interference_assembly(
         graph,
         parts,
         InterferenceOpts { clearance, scratch, .. },
     )?;
-    let n = len_u32(parts.len());
-    let pairs = if n >= 2 { n * (n - 1) / 2 } else { 0 };
     match checked.verdict {
         Verdict::Pass => Ok(ClearanceCheck {
             severity: DfmSeverity::Pass,
@@ -651,12 +758,12 @@ pub fn audit_clearance_assembly_sdf(
             required_clearance: clearance,
             worst_pair: None,
         }),
-        Verdict::Found(AssemblyInterference { pair, gap, clearance: req, .. }) => Ok(ClearanceCheck {
+        Verdict::Found(AssemblyInterference { pair, gap: [lower, _], clearance: req, .. }) => Ok(ClearanceCheck {
             severity: DfmSeverity::Fail,
             part_count: n,
             part_pairs_checked: pairs,
             violations: 1,
-            min_gap: Some(gap[0]),
+            min_gap: Some(lower),
             required_clearance: req,
             worst_pair: Some(pair),
         }),
@@ -686,15 +793,27 @@ pub(crate) struct TriGeomView<'a> {
     pub(crate) max: Vec3,
     pub(crate) offset: Vec3,
     pub(crate) total_area: f64,
+    wall_order: &'a [u32],
+    wall_nodes: &'a [TriNode],
 }
 
 impl TriGeomView<'_> {
-    fn centroid(&self, t: usize) -> Vec3 {
-        (self.v0[t] + self.v1[t] + self.v2[t]) * (1.0 / 3.0)
+    fn corners(&self, t: usize) -> Option<[Vec3; 3]> {
+        Some([*self.v0.get(t)?, *self.v1.get(t)?, *self.v2.get(t)?])
     }
 
-    pub(crate) fn bounds(&self, t: usize) -> [Vec3; 2] {
-        [self.v0[t].min(self.v1[t]).min(self.v2[t]), self.v0[t].max(self.v1[t]).max(self.v2[t])]
+    fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        self.v0.iter().zip(self.v1.iter()).zip(self.v2.iter()).map(|((&a, &b), &c)| [a, b, c])
+    }
+
+    fn centroid(&self, t: usize) -> Option<Vec3> {
+        let [a, b, c] = self.corners(t)?;
+        Some((a + b + c) * (1.0 / 3.0))
+    }
+
+    pub(crate) fn bounds(&self, t: usize) -> Result<[Vec3; 2], PrintError> {
+        let [a, b, c] = self.corners(t).ok_or(INVALID_INDEX)?;
+        Ok([a.min(b).min(c), a.max(b).max(c)])
     }
 
     #[inline]
@@ -716,6 +835,15 @@ pub(crate) struct TriAdjacencyView<'a> {
     pub(crate) offsets: &'a [u32],
     /// Neighbor triangle index for each adjacency entry.
     pub(crate) neighbors: &'a [u32],
+}
+
+impl TriAdjacencyView<'_> {
+    fn adjacent(&self, t: usize) -> Result<&[u32], PrintError> {
+        let [start, end, ..] = self.offsets.get(t..).ok_or(INVALID_INDEX)? else {
+            return Err(INVALID_INDEX);
+        };
+        self.neighbors.get(idx(*start)..idx(*end)).ok_or(INVALID_INDEX)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -741,11 +869,43 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
     if tris == 0 {
         return Err(PrintError::EmptyMesh { function: fn_name });
     }
-    if tris > opts.limits.most_triangles {
+    let most_triangles = opts.limits.most_triangles.min(PrintLimits::SHIPPED.most_triangles);
+    if tris > most_triangles {
         return Err(PrintError::LimitExceeded {
             what: "mesh triangles",
             got: u64::from(tris),
-            most: u64::from(opts.limits.most_triangles),
+            most: u64::from(most_triangles),
+        });
+    }
+    // Welding also allocates keys and indices for unreferenced positions.
+    if view.vertex_count() > crate::MAX_VERTICES {
+        return Err(PrintError::LimitExceeded {
+            what: "mesh vertices",
+            got: u64::from(view.vertex_count()),
+            most: u64::from(crate::MAX_VERTICES),
+        });
+    }
+    crate::profiles::validate_profiles(opts.printer, opts.material)?;
+    if opts.plate_tolerance.as_m() < 0.0 || opts.min_clearance.is_some_and(|v| v.as_m() < 0.0)
+        || opts.limits.most_layers == 0
+    {
+        return Err(PrintError::Argument {
+            function: fn_name,
+            arg: "layer or clearance settings",
+            accepted: "positive layer budget and nonnegative tolerance and clearance",
+        });
+    }
+    // 4 * sqrt(3) * 1e9 m fits i64 nanometres, even for doubled bridge spans.
+    if !view.triangles().iter().flatten().all(|&i| {
+        view.positions().get(idx(i)).is_some_and(|p| p.iter().all(|v| v.abs() <= 1e9))
+    }) {
+        return Err(PrintError::Argument { function: fn_name, arg: "positions", accepted: "finite coordinates within ±1e9 m" });
+    }
+    if opts.printer.exclusion_zones.len() > idx(u32::MAX / tris) {
+        return Err(PrintError::LimitExceeded {
+            what: "exclusion zones for this triangle count",
+            got: opts.printer.exclusion_zones.len().widen_to::<u64>(),
+            most: u64::from(u32::MAX / tris),
         });
     }
     if let Some(lh) = opts.layer_height {
@@ -764,6 +924,11 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
             accepted: "a finite value in 0.0..=1.0",
         });
     }
+    if opts.min_bed_contact_area.is_some_and(|area| !(area.as_mm2().is_finite() && area.as_mm2() > 0.0)) {
+        return Err(PrintError::Argument {
+            function: fn_name, arg: "min_bed_contact_area", accepted: "a positive finite area",
+        });
+    }
     if !(opts.max_tip_over_ratio.is_finite() && opts.max_tip_over_ratio > 0.0) {
         return Err(PrintError::Argument {
             function: fn_name,
@@ -777,7 +942,24 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
 #[inline]
 pub(crate) fn effective_layer_height_m(opts: &DfmOpts<'_, '_>) -> f64 {
     let lh = opts.layer_height.unwrap_or(opts.printer.default_layer_height);
-    lh.as_m().max(1e-5)
+    lh.as_m()
+}
+
+pub(crate) fn validate_rotation(rotation: Mat3) -> Result<(), PrintError> {
+    let x = rotation.row(0);
+    let y = rotation.row(1);
+    let z = rotation.row(2);
+    if (x.dot(x) - 1.0).abs() <= 1e-6 && (y.dot(y) - 1.0).abs() <= 1e-6
+        && x.dot(y).abs() <= 1e-6 && (x.cross(y) - z).length() <= 1e-6
+    {
+        Ok(())
+    } else {
+        Err(PrintError::Argument {
+            function: "validate_rotation",
+            arg: "rotation",
+            accepted: "finite right-handed orthonormal matrix",
+        })
+    }
 }
 
 pub(crate) fn with_tri_geom<R>(
@@ -785,52 +967,45 @@ pub(crate) fn with_tri_geom<R>(
     rotation: Mat3,
     placement: BedPlacement,
     printer: &PrinterProfile,
+    build_wall_index: bool,
     scratch: Alloc<'_>,
     f: impl FnOnce(TriGeomView<'_>) -> Result<R, PrintError>,
 ) -> Result<R, PrintError> {
+    validate_rotation(rotation)?;
     let tcount = idx(view.triangle_count());
-    let mut raw_min = Vec3::splat(f64::INFINITY);
-    let mut raw_max = Vec3::splat(f64::NEG_INFINITY);
-    for &p in view.positions() {
-        let r = rotation.apply(mesh_point(p));
-        raw_min = raw_min.min(r);
-        raw_max = raw_max.max(r);
-    }
-
     let offset = match placement {
         BedPlacement::CenterOnPlate => {
+            // MeshView permits unreferenced vertices. Only the printed faces
+            // determine the plate contact plane and centre.
+            let mut raw_min = Vec3::splat(f64::INFINITY);
+            let mut raw_max = Vec3::splat(f64::NEG_INFINITY);
+            for &i in view.triangles().iter().flatten() {
+                let r = rotation.apply(mesh_point(*view.positions().get(idx(i)).ok_or(INVALID_INDEX)?));
+                raw_min = raw_min.min(r);
+                raw_max = raw_max.max(r);
+            }
             let cx = 0.5 * (raw_min.x + raw_max.x);
             let cy = 0.5 * (raw_min.y + raw_max.y);
-            Vec3::new(
-                0.5 * printer.build_volume[0].as_m() - cx,
-                0.5 * printer.build_volume[1].as_m() - cy,
-                -raw_min.z,
-            )
+            let [width, depth, _] = printer.build_volume;
+            Vec3::new(0.5 * width.as_m() - cx, 0.5 * depth.as_m() - cy, -raw_min.z)
         }
         BedPlacement::AsPlaced => Vec3::ZERO,
     };
 
-    let mut v0 = Vec::new_in(scratch);
-    let mut v1 = Vec::new_in(scratch);
-    let mut v2 = Vec::new_in(scratch);
-    let mut normals = Vec::new_in(scratch);
-    let mut areas = Vec::new_in(scratch);
-    let mut tri_min_z = Vec::new_in(scratch);
-    let mut tri_max_z = Vec::new_in(scratch);
-    v0.try_reserve_exact(tcount)?;
-    v1.try_reserve_exact(tcount)?;
-    v2.try_reserve_exact(tcount)?;
-    normals.try_reserve_exact(tcount)?;
-    areas.try_reserve_exact(tcount)?;
-    tri_min_z.try_reserve_exact(tcount)?;
-    tri_max_z.try_reserve_exact(tcount)?;
+    let mut v0 = work_vec(tcount, scratch)?;
+    let mut v1 = work_vec(tcount, scratch)?;
+    let mut v2 = work_vec(tcount, scratch)?;
+    let mut normals = work_vec(tcount, scratch)?;
+    let mut areas = work_vec(tcount, scratch)?;
+    let mut tri_min_z = work_vec(tcount, scratch)?;
+    let mut tri_max_z = work_vec(tcount, scratch)?;
 
     let mut min = Vec3::splat(f64::INFINITY);
     let mut max = Vec3::splat(f64::NEG_INFINITY);
     let mut total_area = 0.0f64;
 
     for t in 0..view.triangle_count() {
-        let [p0, p1, p2] = view.corners(TriId(t)).map(|p| rotation.apply(mesh_point(p)) + offset);
+        let [p0, p1, p2] = mesh_corners(view, t)?.map(|p| rotation.apply(p) + offset);
         min = min.min(p0).min(p1).min(p2);
         max = max.max(p0).max(p1).max(p2);
 
@@ -839,22 +1014,45 @@ pub(crate) fn with_tri_geom<R>(
         let cr = e1.cross(e2);
         let len = cr.length();
         let area = 0.5 * len;
-        let normal = if len > 0.0 && len.is_finite() { cr * (1.0 / len) } else { Vec3::ZERO };
+        let normal = if len.is_finite() && len >= f64::MIN_POSITIVE { cr * (1.0 / len) } else { Vec3::ZERO };
         total_area += area;
 
         let lo_z = p0.z.min(p1.z).min(p2.z);
         let hi_z = p0.z.max(p1.z).max(p2.z);
 
-        push(&mut v0, p0)?;
-        push(&mut v1, p1)?;
-        push(&mut v2, p2)?;
-        push(&mut normals, normal)?;
-        push(&mut areas, area)?;
-        push(&mut tri_min_z, lo_z)?;
-        push(&mut tri_max_z, hi_z)?;
+        push(scratch, &mut v0, p0)?;
+        push(scratch, &mut v1, p1)?;
+        push(scratch, &mut v2, p2)?;
+        push(scratch, &mut normals, normal)?;
+        push(scratch, &mut areas, area)?;
+        push(scratch, &mut tri_min_z, lo_z)?;
+        push(scratch, &mut tri_max_z, hi_z)?;
     }
 
+    // Coordinates, centroids, build-volume overflows and oriented heights all
+    // become signed nanometres. Leave headroom for rounding in those transforms.
+    if ![min, max, max - min].iter().all(|v| v.to_array().iter().all(|x| x.abs() <= 9e9)) {
+        return Err(PrintError::Argument {
+            function: "with_tri_geom",
+            arg: "placed mesh",
+            accepted: "finite coordinates and extents within ±9e9 m",
+        });
+    }
+    let mut order = work_vec(if build_wall_index { tcount } else { 0 }, scratch)?;
+    let mut nodes = work_vec(0, scratch)?;
+    if build_wall_index {
+        for t in 0..view.triangle_count() {
+            push(scratch, &mut order, t)?;
+        }
+        let corners = |t: u32| {
+            let i = idx(t);
+            Ok([*v0.get(i).ok_or(INVALID_INDEX)?, *v1.get(i).ok_or(INVALID_INDEX)?, *v2.get(i).ok_or(INVALID_INDEX)?])
+        };
+        build_nodes(&corners, &mut order, 0, &mut nodes, scratch)?;
+    }
     f(TriGeomView {
+        wall_order: &order,
+        wall_nodes: &nodes,
         v0: &v0,
         v1: &v1,
         v2: &v2,
@@ -879,20 +1077,20 @@ pub(crate) fn with_triangle_adjacency<R>(
     let vcount = view.positions().len();
     let tcount = view.triangles().len();
 
-    let mut keys: Vec<PosKey, Alloc<'_>> = Vec::new_in(scratch);
-    keys.try_reserve_exact(vcount)?;
+    let mut keys = work_vec::<PosKey>(vcount, scratch)?;
     for (i, p) in view.positions().iter().enumerate() {
         push(
+            scratch,
             &mut keys,
             PosKey {
-                bits: [canon_f32_bits(p[0]), canon_f32_bits(p[1]), canon_f32_bits(p[2])],
+                bits: p.map(canon_f32_bits),
                 vert: len_u32(i),
             },
         )?;
     }
     keys.sort_unstable_by(|a, b| a.bits.cmp(&b.bits).then(a.vert.cmp(&b.vert)));
 
-    let mut spot_of: Vec<u32, Alloc<'_>> = filled(vcount, 0, scratch)?;
+    let mut spot_of = filled::<u32>(vcount, 0, scratch)?;
     let mut next_spot = 0u32;
     let mut prev_bits: Option<[u32; 3]> = None;
     for k in keys.iter() {
@@ -900,80 +1098,87 @@ pub(crate) fn with_triangle_adjacency<R>(
             prev_bits = Some(k.bits);
             next_spot += 1;
         }
-        spot_of[idx(k.vert)] = next_spot - 1;
+        *spot_of.get_mut(idx(k.vert)).ok_or(INVALID_INDEX)? = next_spot - 1;
     }
 
-    let mut halves: Vec<HalfEdge, Alloc<'_>> = Vec::new_in(scratch);
-    halves.try_reserve_exact(tcount * 3)?;
+    let half_count = tcount.checked_mul(3).ok_or(PrintError::LimitExceeded {
+        what: "mesh half-edges",
+        got: u64::from(view.triangle_count()) * 3,
+        most: u64::from(PrintLimits::SHIPPED.most_triangles) * 3,
+    })?;
+    let mut halves = work_vec::<HalfEdge>(half_count, scratch)?;
     for (ti, tri) in view.triangles().iter().enumerate() {
         let t = len_u32(ti);
-        let s = [spot_of[idx(tri[0])], spot_of[idx(tri[1])], spot_of[idx(tri[2])]];
-        let edges = [(s[0], s[1]), (s[1], s[2]), (s[2], s[0])];
+        let [x, y, z] = *tri;
+        let a = *spot_of.get(idx(x)).ok_or(INVALID_INDEX)?;
+        let b = *spot_of.get(idx(y)).ok_or(INVALID_INDEX)?;
+        let c = *spot_of.get(idx(z)).ok_or(INVALID_INDEX)?;
+        let edges = [(a, b), (b, c), (c, a)];
         for (a, b) in edges {
             if a == b {
                 continue;
             }
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            push(&mut halves, HalfEdge { lo, hi, tri: t })?;
+            push(scratch, &mut halves, HalfEdge { lo, hi, tri: t })?;
         }
     }
     halves.sort_unstable_by(|a, b| a.lo.cmp(&b.lo).then(a.hi.cmp(&b.hi)).then(a.tri.cmp(&b.tri)));
 
-    let mut deg: Vec<u32, Alloc<'_>> = filled(tcount, 0, scratch)?;
-    let mut i = 0usize;
-    while i < halves.len() {
-        let mut j = i + 1;
-        while j < halves.len() && halves[j].lo == halves[i].lo && halves[j].hi == halves[i].hi {
-            j += 1;
-        }
-        let run = j - i;
+    fn edge_runs(mut rest: &[HalfEdge]) -> impl Iterator<Item = &[HalfEdge]> {
+        core::iter::from_fn(move || {
+            let first = rest.first()?;
+            let count = rest.iter().take_while(|h| (h.lo, h.hi) == (first.lo, first.hi)).count();
+            let (run, tail) = rest.split_at(count);
+            rest = tail;
+            Some(run)
+        })
+    }
+
+    let mut deg = filled::<u32>(tcount, 0, scratch)?;
+    // A manifold uses at most three neighbors per face. Bound non-manifold
+    // cliques before allocating CSR storage or incrementing u32 degrees.
+    let max_entries = (u64::from(view.triangle_count()) * 6).min(u64::from(u32::MAX));
+    let mut entries = 0u64;
+    for edges in edge_runs(&halves) {
+        let run = edges.len();
         if run >= 2 {
             let add_each = len_u32(run - 1);
-            for h in &halves[i..j] {
-                deg[idx(h.tri)] += add_each;
+            entries += u64::from(len_u32(run)) * u64::from(add_each);
+            if entries > max_entries {
+                return Err(PrintError::LimitExceeded { what: "welded adjacency entries", got: entries, most: max_entries });
+            }
+            for h in edges {
+                *deg.get_mut(idx(h.tri)).ok_or(INVALID_INDEX)? += add_each;
             }
         }
-        i = j;
     }
 
-    let mut offsets: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    offsets.try_reserve_exact(tcount + 1)?;
+    let mut offsets = work_vec::<u32>(tcount + 1, scratch)?;
     let mut sum = 0u32;
     for &d in deg.iter() {
-        push(&mut offsets, sum)?;
+        push(scratch, &mut offsets, sum)?;
         sum += d;
     }
-    push(&mut offsets, sum)?;
+    push(scratch, &mut offsets, sum)?;
 
-    let mut cursor: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    cursor.try_reserve_exact(tcount)?;
-    for t in 0..tcount {
-        push(&mut cursor, offsets[t])?;
+    let mut cursor = work_vec::<u32>(tcount, scratch)?;
+    for &offset in offsets.iter().take(tcount) {
+        push(scratch, &mut cursor, offset)?;
     }
 
     let total = idx(sum);
-    let mut neighbors: Vec<u32, Alloc<'_>> = filled(total, 0, scratch)?;
+    let mut neighbors = filled::<u32>(total, 0, scratch)?;
 
-    let mut i = 0usize;
-    while i < halves.len() {
-        let mut j = i + 1;
-        while j < halves.len() && halves[j].lo == halves[i].lo && halves[j].hi == halves[i].hi {
-            j += 1;
-        }
-        if j - i >= 2 {
-            for a in i..j {
-                for b in i..j {
-                    if a == b {
-                        continue;
-                    }
-                    let ta = idx(halves[a].tri);
-                    let pos = idx(cursor[ta]);
-                    cursor[ta] += 1;
-                    neighbors[pos] = halves[b].tri;
+    for edges in edge_runs(&halves) {
+        for (a, from) in edges.iter().enumerate() {
+            let pos = cursor.get_mut(idx(from.tri)).ok_or(INVALID_INDEX)?;
+            for (b, to) in edges.iter().enumerate() {
+                if a != b {
+                    *neighbors.get_mut(idx(*pos)).ok_or(INVALID_INDEX)? = to.tri;
+                    *pos += 1;
                 }
             }
         }
-        i = j;
     }
 
     f(TriAdjacencyView { offsets: &offsets, neighbors: &neighbors })
@@ -981,11 +1186,11 @@ pub(crate) fn with_triangle_adjacency<R>(
 
 // ---- Individual Check Implementations -------------------------------------------------------
 
-pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfile) -> BuildVolumeCheck {
-    let bv = printer.build_volume.map(|d| d.as_m());
-    let over_x = ((geom.max.x - geom.min.x) - bv[0]).max(0.0).max(geom.max.x - bv[0]).max(-geom.min.x);
-    let over_y = ((geom.max.y - geom.min.y) - bv[1]).max(0.0).max(geom.max.y - bv[1]).max(-geom.min.y);
-    let over_z = ((geom.max.z - geom.min.z) - bv[2]).max(0.0).max(geom.max.z - bv[2]).max(-geom.min.z);
+pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfile) -> Result<BuildVolumeCheck, PrintError> {
+    let [width, depth, height] = printer.build_volume.map(|d| d.as_m());
+    let over_x = ((geom.max.x - geom.min.x) - width).max(0.0).max(geom.max.x - width).max(-geom.min.x);
+    let over_y = ((geom.max.y - geom.min.y) - depth).max(0.0).max(geom.max.y - depth).max(-geom.min.y);
+    let over_z = ((geom.max.z - geom.min.z) - height).max(0.0).max(geom.max.z - height).max(-geom.min.z);
     let fits_volume = over_x <= 1e-7 && over_y <= 1e-7 && over_z <= 1e-7;
 
     let mut exclusion_hits = 0u32;
@@ -996,7 +1201,7 @@ pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfil
             continue;
         }
         for t in 0..geom.len() {
-            let [tmin, tmax] = geom.bounds(t);
+            let [tmin, tmax] = geom.bounds(t)?;
             if boxes_overlap(tmin, tmax, zmin, zmax) {
                 exclusion_hits += 1;
                 if first_exclusion.is_none() {
@@ -1009,9 +1214,9 @@ pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfil
     let tight_margin = 0.002; // 2 mm edge warning margin
     let near_edge = geom.min.x < tight_margin
         || geom.min.y < tight_margin
-        || (bv[0] - geom.max.x) < tight_margin
-        || (bv[1] - geom.max.y) < tight_margin
-        || (bv[2] - geom.max.z) < tight_margin;
+        || (width - geom.max.x) < tight_margin
+        || (depth - geom.max.y) < tight_margin
+        || (height - geom.max.z) < tight_margin;
 
     let severity = if !fits_volume || exclusion_hits > 0 {
         DfmSeverity::Fail
@@ -1021,7 +1226,7 @@ pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfil
         DfmSeverity::Pass
     };
 
-    BuildVolumeCheck {
+    Ok(BuildVolumeCheck {
         severity,
         fits_volume,
         part_size: geom.size_lengths(),
@@ -1029,7 +1234,7 @@ pub(crate) fn check_build_volume(geom: &TriGeomView<'_>, printer: &PrinterProfil
         overflow: [Length::m(over_x), Length::m(over_y), Length::m(over_z)],
         exclusion_hits,
         first_exclusion,
-    }
+    })
 }
 
 pub(crate) fn check_overhangs(geom: &TriGeomView<'_>, material: &MaterialProfile, plate_tol_m: f64) -> OverhangCheck {
@@ -1040,24 +1245,24 @@ pub(crate) fn check_overhangs(geom: &TriGeomView<'_>, material: &MaterialProfile
     let mut worst_deg = 0.0f64;
     let mut worst_pos = Vec3::ZERO;
 
-    let plate_z = geom.min.z + plate_tol_m;
-    for t in 0..geom.len() {
+    let plate_z = plate_tol_m;
+    for ((([a, b, c], &max_z), normal), &area) in geom.triangles().zip(geom.tri_max_z).zip(geom.normals).zip(geom.areas) {
         // Triangles lying flat on the build plate are supported by the plate.
-        if geom.tri_max_z[t] <= plate_z {
+        if max_z <= plate_z {
             continue;
         }
-        let nz = geom.normals[t].z;
+        let nz = normal.z;
         if nz >= 0.0 {
             continue;
         }
         let angle_deg = overhang_degrees(nz);
         if angle_deg > worst_deg {
             worst_deg = angle_deg;
-            worst_pos = geom.centroid(t);
+            worst_pos = (a + b + c) * (1.0 / 3.0);
         }
         if !material.self_supporting_powder && angle_deg > max_deg + 0.5 {
             overhang_faces += 1;
-            overhang_area += geom.areas[t];
+            overhang_area += area;
             if angle_deg > max_deg + 10.0 {
                 severe_overhang_faces += 1;
             }
@@ -1085,7 +1290,29 @@ pub(crate) fn check_overhangs(geom: &TriGeomView<'_>, material: &MaterialProfile
     }
 }
 
-/// Per-triangle island classification returned alongside [`FloatingIslandsCheck`] (reused by `heatmap.rs`).
+/// Never enlarge layers silently when a sweep exceeds the configured budget.
+fn layer_count_for(geom: &TriGeomView<'_>, height: f64, most: u32) -> Result<u32, PrintError> {
+    if !height.is_finite() || height < 1e-9 || most == 0 {
+        return Err(PrintError::Argument {
+            function: "layer_count_for",
+            arg: "layers",
+            accepted: "a positive layer budget and finite height of at least one nanometre",
+        });
+    }
+    // Allow fine custom slices while bounding layer tables independently of caller limits.
+    let most = most.min(1 << 20);
+    let count = (geom.max.z - geom.min.z) / height;
+    if !count.is_finite() || count > f64::from(most) {
+        return Err(PrintError::LimitExceeded {
+            what: "print layers",
+            got: u64::from(f64_ceil_to_u32(count, u32::MAX)).max(u64::from(most) + 1),
+            most: u64::from(most),
+        });
+    }
+    Ok(f64_ceil_to_u32(count, most))
+}
+
+/// Per-triangle island classification returned alongside [`FloatingIslandsCheck`].
 pub(crate) fn detect_floating_islands_faces<'s>(
     geom: &TriGeomView<'_>,
     adj: &TriAdjacencyView<'_>,
@@ -1094,114 +1321,106 @@ pub(crate) fn detect_floating_islands_faces<'s>(
     plate_tol_m: f64,
     most_layers: u32,
     scratch: Alloc<'s>,
-) -> Result<(FloatingIslandsCheck, Vec<bool, Alloc<'s>>), AllocFailure> {
+) -> Result<(FloatingIslandsCheck, impl core::ops::Deref<Target = Vec<bool>> + 's), PrintError> {
     let tcount = geom.len();
-    let mut is_island_face: Vec<bool, Alloc<'s>> = filled(tcount, false, scratch)?;
+    let mut is_island_face = filled::<bool>(tcount, false, scratch)?;
 
-    let height_m = (geom.max.z - geom.min.z).max(0.0);
-    let max_sweep_layers = most_layers.clamp(1, 4096);
-    let raw_layers = if height_m > 0.0 { height_m / layer_h_m } else { 1.0 };
-    let num_layers = f64_ceil_to_u32(raw_layers, max_sweep_layers);
-    let dz = if height_m > 0.0 { height_m / f64::from(num_layers) } else { layer_h_m };
+    let num_layers = layer_count_for(geom, layer_h_m, most_layers)?;
+    let dz = layer_h_m;
 
-    let mut lo_layer: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    let mut hi_layer: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    lo_layer.try_reserve_exact(tcount)?;
-    hi_layer.try_reserve_exact(tcount)?;
+    let mut lo_layer = work_vec::<u32>(tcount, scratch)?;
+    let mut hi_layer = work_vec::<u32>(tcount, scratch)?;
 
     let last_layer = num_layers - 1;
-    for t in 0..tcount {
-        let lo = f64_floor_to_u32((geom.tri_min_z[t] - geom.min.z) / dz, last_layer);
-        let hi = f64_floor_to_u32((geom.tri_max_z[t] - geom.min.z) / dz, last_layer).max(lo);
-        push(&mut lo_layer, lo)?;
-        push(&mut hi_layer, hi)?;
+    for (&min_z, &max_z) in geom.tri_min_z.iter().zip(geom.tri_max_z) {
+        let lo = f64_floor_to_u32((min_z - geom.min.z) / dz, last_layer);
+        let hi = f64_floor_to_u32((max_z - geom.min.z) / dz, last_layer).max(lo);
+        push(scratch, &mut lo_layer, lo)?;
+        push(scratch, &mut hi_layer, hi)?;
     }
 
     // Bucket triangles by `lo_layer` into CSR lists `enters`.
     let lcount = idx(num_layers);
-    let mut counts: Vec<u32, Alloc<'s>> = filled(lcount, 0, scratch)?;
+    let mut counts = filled::<u32>(lcount, 0, scratch)?;
     for &lo in lo_layer.iter() {
-        counts[idx(lo)] += 1;
+        *counts.get_mut(idx(lo)).ok_or(INVALID_INDEX)? += 1;
     }
-    let mut enter_off: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    enter_off.try_reserve_exact(lcount + 1)?;
+    let mut enter_off = work_vec::<u32>(lcount + 1, scratch)?;
     let mut sum = 0u32;
     for &c in counts.iter() {
-        push(&mut enter_off, sum)?;
+        push(scratch, &mut enter_off, sum)?;
         sum += c;
     }
-    push(&mut enter_off, sum)?;
+    push(scratch, &mut enter_off, sum)?;
 
-    let mut enter_cur: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    enter_cur.try_reserve_exact(lcount)?;
-    for k in 0..lcount {
-        push(&mut enter_cur, enter_off[k])?;
+    let mut enter_cur = work_vec::<u32>(lcount, scratch)?;
+    for &offset in enter_off.iter().take(lcount) {
+        push(scratch, &mut enter_cur, offset)?;
     }
-    let mut enter_tris: Vec<u32, Alloc<'s>> = filled(tcount, 0, scratch)?;
-    for t in 0..tcount {
-        let k = idx(lo_layer[t]);
-        let pos = idx(enter_cur[k]);
-        enter_cur[k] += 1;
-        enter_tris[pos] = len_u32(t);
+    let mut enter_tris = filled::<u32>(tcount, 0, scratch)?;
+    for (t, &lo) in lo_layer.iter().enumerate() {
+        let pos = enter_cur.get_mut(idx(lo)).ok_or(INVALID_INDEX)?;
+        *enter_tris.get_mut(idx(*pos)).ok_or(INVALID_INDEX)? = len_u32(t);
+        *pos += 1;
     }
 
     // 0 = Unseen, 1 = Supported, >= 2 = Island(id - 1)
-    let mut state: Vec<u32, Alloc<'s>> = filled(tcount, 0, scratch)?;
+    let mut state = filled::<u32>(tcount, 0, scratch)?;
 
-    let plate_z = geom.min.z + plate_tol_m;
-    for t in 0..tcount {
-        if geom.tri_min_z[t] <= plate_z {
-            state[t] = 1;
+    let plate_z = plate_tol_m;
+    for ((s, &lo), &hi) in state.iter_mut().zip(geom.tri_min_z).zip(geom.tri_max_z) {
+        if lo <= plate_z && hi >= -plate_z {
+            *s = 1;
         }
     }
 
     // Retain the BFS discovery order in the component itself.
-    let mut comp: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
+    let mut comp = work_vec::<u32>(0, scratch)?;
     let mut island_count = 0u32;
     let mut island_faces = 0u32;
     let mut first_island_z: Option<Length> = None;
     let mut first_island_at: Option<[Length; 3]> = None;
 
-    for k in 0..num_layers {
-        let start = idx(enter_off[idx(k)]);
-        let end = idx(enter_off[idx(k) + 1]);
-        for pos in start..end {
-            let seed = idx(enter_tris[pos]);
-            if state[seed] != 0 {
+    for (k, (&start, &end)) in enter_off.iter().zip(enter_off.iter().skip(1)).enumerate() {
+        let k = len_u32(k);
+        for &face in enter_tris.get(idx(start)..idx(end)).ok_or(INVALID_INDEX)? {
+            let seed = state.get_mut(idx(face)).ok_or(INVALID_INDEX)?;
+            if *seed != 0 {
                 continue;
             }
             // BFS over unseen triangles active at layer `k` (lo <= k <= hi), checking if any
             // edge-neighbor active at layer `k` or resting on layer `k - 1` is already supported.
             comp.clear();
-            state[seed] = u32::MAX; // in-progress marker
-            push(&mut comp, len_u32(seed))?;
+            *seed = u32::MAX; // in-progress marker
+            push(scratch, &mut comp, face)?;
 
             let mut touches_supported = false;
             let mut inherited_island = 0u32;
-            let mut head = 0usize;
-            while head < comp.len() {
-                let cur = idx(comp[head]);
-                head += 1;
-                let a0 = idx(adj.offsets[cur]);
-                let a1 = idx(adj.offsets[cur + 1]);
-                for a in a0..a1 {
-                    let nb = idx(adj.neighbors[a]);
-                    if lo_layer[nb] > k {
+            for head in 0..tcount {
+                if head == comp.len() {
+                    break;
+                }
+                let cur = idx(*comp.get(head).ok_or(INVALID_INDEX)?);
+                for &neighbor in adj.adjacent(cur)? {
+                    let nb = idx(neighbor);
+                    if *lo_layer.get(nb).ok_or(INVALID_INDEX)? > k {
                         continue;
                     }
-                    let nb_state = state[nb];
+                    let hi = *hi_layer.get(nb).ok_or(INVALID_INDEX)?;
+                    let slot = state.get_mut(nb).ok_or(INVALID_INDEX)?;
+                    let nb_state = *slot;
                     if nb_state == 1 {
                         // Supported triangle reaching at least layer `k - 1` supports layer `k`.
-                        if hi_layer[nb].saturating_add(1) >= k {
+                        if hi.saturating_add(1) >= k {
                             touches_supported = true;
                         }
                     } else if nb_state >= 2 && nb_state != u32::MAX {
-                        if hi_layer[nb].saturating_add(1) >= k && inherited_island == 0 {
+                        if hi.saturating_add(1) >= k && inherited_island == 0 {
                             inherited_island = nb_state;
                         }
-                    } else if nb_state == 0 && hi_layer[nb] >= k {
-                        state[nb] = u32::MAX;
-                        push(&mut comp, len_u32(nb))?;
+                    } else if nb_state == 0 && hi >= k {
+                        *slot = u32::MAX;
+                        push(scratch, &mut comp, len_u32(nb))?;
                     }
                 }
             }
@@ -1216,13 +1435,14 @@ pub(crate) fn detect_floating_islands_faces<'s>(
                 let mut best_pt = Vec3::ZERO;
                 for &ti in comp.iter() {
                     let t = idx(ti);
-                    if geom.tri_min_z[t] < best_z {
-                        best_z = geom.tri_min_z[t];
-                        best_pt = geom.centroid(t);
+                    let z = *geom.tri_min_z.get(t).ok_or(INVALID_INDEX)?;
+                    if z < best_z {
+                        best_z = z;
+                        best_pt = geom.centroid(t).ok_or(INVALID_INDEX)?;
                     }
                 }
                 if first_island_z.is_none() {
-                    first_island_z = Some(Length::m((best_z - geom.min.z).max(0.0)));
+                    first_island_z = Some(Length::m(best_z));
                     first_island_at = Some(vec3_to_lengths(best_pt));
                 }
                 island_count + 1
@@ -1230,9 +1450,9 @@ pub(crate) fn detect_floating_islands_faces<'s>(
 
             for &ti in comp.iter() {
                 let t = idx(ti);
-                state[t] = final_state;
+                *state.get_mut(t).ok_or(INVALID_INDEX)? = final_state;
                 if final_state >= 2 {
-                    is_island_face[t] = true;
+                    *is_island_face.get_mut(t).ok_or(INVALID_INDEX)? = true;
                     island_faces += 1;
                 }
             }
@@ -1266,9 +1486,80 @@ fn check_floating_islands(
     plate_tol_m: f64,
     most_layers: u32,
     scratch: Alloc<'_>,
-) -> Result<FloatingIslandsCheck, AllocFailure> {
+) -> Result<FloatingIslandsCheck, PrintError> {
     let (res, _) = detect_floating_islands_faces(geom, adj, material, layer_h_m, plate_tol_m, most_layers, scratch)?;
     Ok(res)
+}
+
+/// The median of each subslice owns its subtree bounds. Median partitioning
+/// halves the input even with identical anchors. At most 6 entries per
+/// triangle and 2^22 triangles give at most 25 nonempty levels.
+struct Anchor {
+    point: Vec2,
+    lo: Vec2,
+    hi: Vec2,
+}
+
+impl Anchor {
+    fn new(point: Vec2) -> Self {
+        Self { point, lo: point, hi: point }
+    }
+
+    fn build(points: &mut [Self]) {
+        if points.len() < 2 {
+            return;
+        }
+        let Some(first) = points.first() else { return };
+        let mut lo = first.point;
+        let mut hi = lo;
+        for a in points.iter() {
+            lo = Vec2::new(lo.x.min(a.point.x), lo.y.min(a.point.y));
+            hi = Vec2::new(hi.x.max(a.point.x), hi.y.max(a.point.y));
+        }
+        let split_x = hi.x - lo.x >= hi.y - lo.y;
+        let mid = points.len() / 2;
+        points.sort_unstable_by(|a, b| {
+            if split_x { a.point.x.total_cmp(&b.point.x) } else { a.point.y.total_cmp(&b.point.y) }
+        });
+        let (left, tail) = points.split_at_mut(mid);
+        if let Some((root, right)) = tail.split_first_mut() {
+            root.lo = lo;
+            root.hi = hi;
+            Self::build(left);
+            Self::build(right);
+        }
+    }
+
+    /// The minimum dot product over a rectangle occurs at the corner
+    /// opposite the query direction. Keep the original strict test at points.
+    fn opposes(nodes: &[Self], dir: Vec2) -> bool {
+        let (left, tail) = nodes.split_at(nodes.len() / 2);
+        let Some((root, right)) = tail.split_first() else { return false };
+        let corner = Vec2::new(
+            if dir.x >= 0.0 { root.lo.x } else { root.hi.x },
+            if dir.y >= 0.0 { root.lo.y } else { root.hi.y },
+        );
+        dir.dot(corner) < BRIDGE_OPPOSE_DOT
+            && (dir.dot(root.point) < BRIDGE_OPPOSE_DOT
+                || Self::opposes(left, dir)
+                || Self::opposes(right, dir))
+    }
+
+    fn nearest_sq(nodes: &[Self], p: Vec2, best: f64) -> f64 {
+        let (left, tail) = nodes.split_at(nodes.len() / 2);
+        let Some((root, right)) = tail.split_first() else { return best };
+        let closest = Vec2::new(p.x.clamp(root.lo.x, root.hi.x), p.y.clamp(root.lo.y, root.hi.y));
+        let gap = p - closest;
+        if gap.dot(gap) >= best {
+            return best;
+        }
+        let delta = p - root.point;
+        let best = best.min(delta.dot(delta));
+        let split_x = root.hi.x - root.lo.x >= root.hi.y - root.lo.y;
+        let side = if split_x { delta.x } else { delta.y };
+        let (near, far) = if side < 0.0 { (left, right) } else { (right, left) };
+        Self::nearest_sq(far, p, Self::nearest_sq(near, p, best))
+    }
 }
 
 pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
@@ -1277,64 +1568,65 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
     material: &MaterialProfile,
     plate_tol_m: f64,
     scratch: Alloc<'s>,
-) -> Result<(BridgeCeilingCheck, Vec<bool, Alloc<'s>>), AllocFailure> {
+) -> Result<(BridgeCeilingCheck, impl core::ops::Deref<Target = Vec<bool>> + 's), PrintError> {
     let tcount = geom.len();
-    let plate_z = geom.min.z + plate_tol_m;
-    let mut is_ceiling_tri: Vec<bool, Alloc<'s>> = Vec::new_in(scratch);
-    is_ceiling_tri.try_reserve_exact(tcount)?;
-    for t in 0..tcount {
-        let flat_down = geom.normals[t].z < FLAT_CEILING_NZ && geom.tri_max_z[t] > plate_z;
-        push(&mut is_ceiling_tri, flat_down)?;
+    let plate_z = plate_tol_m;
+    let mut is_ceiling_tri = work_vec::<bool>(tcount, scratch)?;
+    for (normal, &max_z) in geom.normals.iter().zip(geom.tri_max_z) {
+        let flat_down = normal.z < FLAT_CEILING_NZ && max_z > plate_z;
+        push(scratch, &mut is_ceiling_tri, flat_down)?;
     }
 
-    let mut visited: Vec<bool, Alloc<'s>> = filled(tcount, false, scratch)?;
-    let mut unsupported_face: Vec<bool, Alloc<'s>> = filled(tcount, false, scratch)?;
+    let mut visited = filled::<bool>(tcount, false, scratch)?;
+    let mut unsupported_face = filled::<bool>(tcount, false, scratch)?;
 
-    let mut patch: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    let mut anchor_pts: Vec<Vec2, Alloc<'s>> = Vec::new_in(scratch);
+    let mut patch = work_vec::<u32>(0, scratch)?;
+    let mut anchor_pts = work_vec::<Vec2>(0, scratch)?;
+    let mut tree = work_vec::<Anchor>(0, scratch)?;
 
     let mut bridge_patches = 0u32;
     let mut unsupported_ceilings = 0u32;
     let mut max_bridge_span_m = 0.0f64;
     let mut unsupported_ceiling_area = 0.0f64;
 
-    for seed in 0..tcount {
-        if !is_ceiling_tri[seed] || visited[seed] {
+    for (seed, &ceiling) in is_ceiling_tri.iter().enumerate() {
+        let seen = visited.get_mut(seed).ok_or(INVALID_INDEX)?;
+        if !ceiling || *seen {
             continue;
         }
         patch.clear();
         anchor_pts.clear();
-        visited[seed] = true;
-        push(&mut patch, len_u32(seed))?;
+        *seen = true;
+        push(scratch, &mut patch, len_u32(seed))?;
 
-        let mut head = 0usize;
         let mut patch_area = 0.0f64;
         let mut centroid_xy = Vec2::new(0.0, 0.0);
 
-        while head < patch.len() {
-            let cur = idx(patch[head]);
-            head += 1;
-            let a = geom.areas[cur];
-            let c = geom.centroid(cur);
+        for head in 0..tcount {
+            if head == patch.len() {
+                break;
+            }
+            let cur = idx(*patch.get(head).ok_or(INVALID_INDEX)?);
+            let a = *geom.areas.get(cur).ok_or(INVALID_INDEX)?;
+            let c = geom.centroid(cur).ok_or(INVALID_INDEX)?;
             patch_area += a;
             centroid_xy = centroid_xy + Vec2::new(c.x, c.y) * a;
 
-            let a0 = idx(adj.offsets[cur]);
-            let a1 = idx(adj.offsets[cur + 1]);
-            for k in a0..a1 {
-                let nb = idx(adj.neighbors[k]);
-                if is_ceiling_tri[nb] {
-                    if !visited[nb] {
-                        visited[nb] = true;
-                        push(&mut patch, len_u32(nb))?;
+            for &neighbor in adj.adjacent(cur)? {
+                let nb = idx(neighbor);
+                if *is_ceiling_tri.get(nb).ok_or(INVALID_INDEX)? {
+                    let seen = visited.get_mut(nb).ok_or(INVALID_INDEX)?;
+                    if !*seen {
+                        *seen = true;
+                        push(scratch, &mut patch, len_u32(nb))?;
                     }
                 } else {
                     // Boundary edge between ceiling patch and non-ceiling neighbor `nb`.
                     // Supported from below iff `nb` extends strictly below the ceiling height.
-                    let edge_z = geom.tri_min_z[cur];
-                    if geom.tri_min_z[nb] < edge_z - 1e-4 {
+                    let edge_z = *geom.tri_min_z.get(cur).ok_or(INVALID_INDEX)?;
+                    if *geom.tri_min_z.get(nb).ok_or(INVALID_INDEX)? < edge_z - 1e-4 {
                         // Record the midpoint of the shared anchor region using `nb`'s vertices near `edge_z`.
-                        let nb_verts = [geom.v0[nb], geom.v1[nb], geom.v2[nb]];
+                        let nb_verts = geom.corners(nb).ok_or(INVALID_INDEX)?;
                         let mut sum_xy = Vec2::new(0.0, 0.0);
                         let mut cnt = 0.0f64;
                         for v in nb_verts {
@@ -1344,79 +1636,63 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
                             }
                         }
                         if cnt > 0.0 {
-                            push(&mut anchor_pts, sum_xy * (1.0 / cnt))?;
+                            push(scratch, &mut anchor_pts, sum_xy * (1.0 / cnt))?;
                         } else {
-                            let nc = geom.centroid(nb);
-                            push(&mut anchor_pts, Vec2::new(nc.x, nc.y))?;
+                            let nc = geom.centroid(nb).ok_or(INVALID_INDEX)?;
+                            push(scratch, &mut anchor_pts, Vec2::new(nc.x, nc.y))?;
                         }
                     }
                 }
             }
         }
 
-        if patch_area <= 0.0 {
+        if !patch_area.is_finite() || patch_area < f64::MIN_POSITIVE {
             continue;
         }
         let center_xy = centroid_xy * (1.0 / patch_area);
 
         // Check whether anchored boundary points oppose each other around `center_xy`.
-        let mut has_opposing_anchors = false;
-        if anchor_pts.len() >= 2 {
-            let mut min_dot = 1.0f64;
-            for i in 0..anchor_pts.len() {
-                let di = anchor_pts[i] - center_xy;
-                let li = di.length();
-                if li <= 1e-9 {
-                    continue;
-                }
-                let ui = di * (1.0 / li);
-                for j in (i + 1)..anchor_pts.len() {
-                    let dj = anchor_pts[j] - center_xy;
-                    let lj = dj.length();
-                    if lj <= 1e-9 {
-                        continue;
-                    }
-                    let uj = dj * (1.0 / lj);
-                    let d = ui.dot(uj);
-                    if d < min_dot {
-                        min_dot = d;
-                    }
-                }
-            }
-            if min_dot < BRIDGE_OPPOSE_DOT {
-                has_opposing_anchors = true;
+        tree.clear();
+        for &anchor in anchor_pts.iter() {
+            let d = anchor - center_xy;
+            let len = d.length();
+            if len.is_finite() && len > 1e-9 {
+                push(scratch, &mut tree, Anchor::new(d * (1.0 / len)))?;
             }
         }
+        Anchor::build(&mut tree);
+        let has_opposing_anchors = tree.iter().any(|a| Anchor::opposes(&tree, a.point));
 
         let unsupported = if has_opposing_anchors {
             bridge_patches += 1;
+            tree.clear();
+            for &anchor in anchor_pts.iter() {
+                push(scratch, &mut tree, Anchor::new(anchor))?;
+            }
+            Anchor::build(&mut tree);
             // Estimate span as `2 * max_dist(patch point, nearest anchor point)`.
-            let mut max_nearest = 0.0f64;
+            let mut max_nearest_sq = 0.0f64;
             for &ti in patch.iter() {
                 let t = idx(ti);
+                let [a, b, c] = geom.corners(t).ok_or(INVALID_INDEX)?;
                 let pts = [
-                    Vec2::new(geom.v0[t].x, geom.v0[t].y),
-                    Vec2::new(geom.v1[t].x, geom.v1[t].y),
-                    Vec2::new(geom.v2[t].x, geom.v2[t].y),
-                    Vec2::new(
-                        (geom.v0[t].x + geom.v1[t].x + geom.v2[t].x) / 3.0,
-                        (geom.v0[t].y + geom.v1[t].y + geom.v2[t].y) / 3.0,
-                    ),
+                    Vec2::new(a.x, a.y),
+                    Vec2::new(b.x, b.y),
+                    Vec2::new(c.x, c.y),
+                    Vec2::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0),
                 ];
                 for p in pts {
-                    let mut best_d = f64::INFINITY;
-                    for &ap in anchor_pts.iter() {
-                        let d = (p - ap).length();
-                        if d < best_d {
-                            best_d = d;
-                        }
-                    }
-                    if best_d.is_finite() && best_d > max_nearest {
-                        max_nearest = best_d;
-                    }
+                    max_nearest_sq = max_nearest_sq.max(Anchor::nearest_sq(&tree, p, f64::INFINITY));
                 }
             }
-            let span = 2.0 * max_nearest;
+            let span = 2.0 * sqrt(max_nearest_sq.max(0.0));
+            if !(0.0..=9e9).contains(&span) {
+                return Err(PrintError::Argument {
+                    function: "detect_bridges_and_ceilings_faces",
+                    arg: "span",
+                    accepted: "a bridge span within 0..=9e9 m",
+                });
+            }
             if span > max_bridge_span_m {
                 max_bridge_span_m = span;
             }
@@ -1428,7 +1704,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
         };
         if !material.self_supporting_powder && unsupported {
             for &ti in patch.iter() {
-                unsupported_face[idx(ti)] = true;
+                *unsupported_face.get_mut(idx(ti)).ok_or(INVALID_INDEX)? = true;
             }
         }
     }
@@ -1463,12 +1739,27 @@ fn check_bridges_and_ceilings(
     material: &MaterialProfile,
     plate_tol_m: f64,
     scratch: Alloc<'_>,
-) -> Result<BridgeCeilingCheck, AllocFailure> {
+) -> Result<BridgeCeilingCheck, PrintError> {
     let (res, _) = detect_bridges_and_ceilings_faces(geom, adj, material, plate_tol_m, scratch)?;
     Ok(res)
 }
 
-pub(crate) fn check_min_wall_mesh(geom: &TriGeomView<'_>, material: &MaterialProfile, most_samples: u32) -> MinWallCheck {
+/// Classify a measured wall in metres, before rounding to the Length grid.
+pub(crate) fn wall_severity(measured_m: f64, required_m: f64) -> DfmSeverity {
+    if measured_m < required_m * 0.99 {
+        DfmSeverity::Fail
+    } else if measured_m < required_m * 1.15 {
+        DfmSeverity::Warn
+    } else {
+        DfmSeverity::Pass
+    }
+}
+
+pub(crate) fn check_min_wall_mesh(
+    geom: &TriGeomView<'_>,
+    material: &MaterialProfile,
+    most_samples: u32,
+) -> Result<MinWallCheck, PrintError> {
     let tcount = len_u32(geom.len());
     let samples = tcount.min(most_samples);
     let req_m = material.min_wall.as_m();
@@ -1481,7 +1772,7 @@ pub(crate) fn check_min_wall_mesh(geom: &TriGeomView<'_>, material: &MaterialPro
     // Sample the first face in each equal partition. A zero budget visits no faces.
     for i in 0..samples {
         let t = idx((u64::from(i) * u64::from(tcount) / u64::from(samples)).saturate::<u32>());
-        let Some(sample) = wall_sample(geom, t) else {
+        let Some(sample) = wall_sample(geom, t)? else {
             continue;
         };
         samples_cast += 1;
@@ -1496,23 +1787,125 @@ pub(crate) fn check_min_wall_mesh(geom: &TriGeomView<'_>, material: &MaterialPro
         }
     }
 
-    let severity = if !min_wall_m.is_finite() {
-        DfmSeverity::Pass
-    } else if min_wall_m < req_m * 0.99 {
-        DfmSeverity::Fail
-    } else if min_wall_m < req_m * 1.15 {
-        DfmSeverity::Warn
+    // A miss contributes no thickness. Warn when no sample measured a wall.
+    let severity = if min_wall_m.is_finite() {
+        wall_severity(min_wall_m, req_m)
     } else {
-        DfmSeverity::Pass
+        DfmSeverity::Warn
     };
 
-    MinWallCheck {
+    let min_measured_wall = if !min_wall_m.is_finite() {
+        None
+    } else if (0.0..=9e9).contains(&min_wall_m) {
+        Some(Length::m(min_wall_m))
+    } else {
+        return Err(PrintError::Argument {
+            function: "check_min_wall_mesh",
+            arg: "wall thickness",
+            accepted: "a measured thickness within 0..=9e9 m",
+        });
+    };
+    Ok(MinWallCheck {
         severity,
-        min_measured_wall: if min_wall_m.is_finite() { Some(Length::m(min_wall_m)) } else { None },
+        min_measured_wall,
         min_required_wall: material.min_wall,
         thin_faces,
         samples_cast,
         worst_at,
+    })
+}
+
+// Preorder BVH. Halving at most 2^22 faces down to leaves of 8 takes
+// at most 19 splits. A missed box skips its whole subtree.
+struct TriNode {
+    min: Vec3,
+    max: Vec3,
+    end: usize,
+    faces: core::ops::Range<usize>,
+}
+
+fn build_nodes(
+    corners: &impl Fn(u32) -> Result<[Vec3; 3], PrintError>,
+    order: &mut [u32],
+    first: usize,
+    nodes: &mut Vec<TriNode>,
+    scratch: Alloc<'_>,
+) -> Result<(), PrintError> {
+    let mut min = Vec3::splat(f64::INFINITY);
+    let mut max = Vec3::splat(f64::NEG_INFINITY);
+    for &face in order.iter() {
+        let [a, b, c] = corners(face)?;
+        min = min.min(a).min(b).min(c);
+        max = max.max(a).max(b).max(c);
+    }
+    // Include the barycentric tolerance used by ray_tri_hit at shared edges.
+    let extent = max - min;
+    let pad = extent * 3e-7 + (-min).max(max) * 1e-14;
+    let node = nodes.len();
+    let leaf = order.len() <= 8;
+    let faces = if leaf { first..first + order.len() } else { 0..0 };
+    push(scratch, nodes, TriNode { min: min - pad, max: max + pad, end: node + 1, faces })?;
+    if !leaf {
+        let center = |t: u32| {
+            corners(t).map(|[a, b, c]| {
+                let sum = a + b + c;
+                if extent.x >= extent.y && extent.x >= extent.z {
+                    sum.x
+                } else if extent.y >= extent.z {
+                    sum.y
+                } else {
+                    sum.z
+                }
+            })
+        };
+        let mid = order.len() / 2;
+        // The bounds pass resolved every face. Keep a total order and propagate
+        // any lookup failure even though the comparator cannot return it.
+        let mut failure = None;
+        order.sort_unstable_by(|&i, &j| {
+            match (center(i), center(j)) {
+                (Ok(a), Ok(b)) => a.total_cmp(&b).then(i.cmp(&j)),
+                (Err(e), Ok(_)) => { failure = Some(e); core::cmp::Ordering::Less }
+                (Ok(_), Err(e)) => { failure = Some(e); core::cmp::Ordering::Greater }
+                (Err(e), Err(_)) => { failure = Some(e); i.cmp(&j) }
+            }
+        });
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        let (left, right) = order.split_at_mut(mid);
+        build_nodes(corners, left, first, nodes, scratch)?;
+        build_nodes(corners, right, first + mid, nodes, scratch)?;
+        let end = nodes.len();
+        nodes.get_mut(node).ok_or(INVALID_INDEX)?.end = end;
+    }
+    Ok(())
+}
+
+impl TriNode {
+    fn hit(&self, origin: Vec3, dir: Vec3, mut far: f64) -> bool {
+        let mut near = 0.0f64;
+        for ((d, lo), hi) in dir.to_array().into_iter().zip((self.min - origin).to_array()).zip((self.max - origin).to_array()) {
+            if !d.is_finite() {
+                return false;
+            }
+            // Mesh diameter plus padding is below 1e10 m. Treat directions
+            // that could overflow a slab quotient as parallel.
+            if d.abs() <= 1e10 / f64::MAX {
+                if lo > 0.0 || hi < 0.0 {
+                    return false;
+                }
+            } else {
+                let a = lo / d;
+                let b = hi / d;
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+                if near > far {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1522,29 +1915,39 @@ struct WallSample {
 }
 
 /// A degenerate face casts no ray. A miss still counts as a sample.
-fn wall_sample(geom: &TriGeomView<'_>, t: usize) -> Option<WallSample> {
-    let n = geom.normals[t];
+fn wall_sample(geom: &TriGeomView<'_>, t: usize) -> Result<Option<WallSample>, PrintError> {
+    let n = *geom.normals.get(t).ok_or(INVALID_INDEX)?;
     if n.dot(n) < 0.5 {
-        return None;
+        return Ok(None);
     }
-    let origin = geom.centroid(t) - n * 1e-6;
+    // The source face is excluded by ID. A fixed offset would jump over
+    // micron-scale walls and bias every measured distance.
+    let origin = geom.centroid(t).ok_or(INVALID_INDEX)?;
     let dir = -n;
     let mut best_hit = f64::INFINITY;
-    for u in 0..geom.len() {
-        if u == t || geom.normals[u].dot(n) >= WALL_OPPOSE_DOT {
+    let mut next = 0;
+    while next < geom.wall_nodes.len() {
+        let node = geom.wall_nodes.get(next).ok_or(INVALID_INDEX)?;
+        if !node.hit(origin, dir, best_hit) {
+            next = node.end;
             continue;
         }
-        if let Some(dist) = ray_tri_hit(origin, dir, geom.v0[u], geom.v1[u], geom.v2[u]) {
-            if dist > 1e-6 && dist < best_hit {
-                best_hit = dist;
+        next += 1;
+        for &face in geom.wall_order.get(node.faces.clone()).ok_or(INVALID_INDEX)? {
+            let u = idx(face);
+            if u != t && geom.normals.get(u).ok_or(INVALID_INDEX)?.dot(n) < WALL_OPPOSE_DOT {
+                let [a, b, c] = geom.corners(u).ok_or(INVALID_INDEX)?;
+                if let Some(dist) = ray_tri_hit(origin, dir, a, b, c) {
+                    best_hit = best_hit.min(dist);
+                }
             }
         }
     }
-    Some(WallSample { origin, distance_m: best_hit.is_finite().then_some(best_hit) })
+    Ok(Some(WallSample { origin, distance_m: best_hit.is_finite().then_some(best_hit) }))
 }
 
-pub(crate) fn measure_face_wall_m(geom: &TriGeomView<'_>, t: usize) -> Option<f64> {
-    wall_sample(geom, t)?.distance_m
+pub(crate) fn measure_face_wall_m(geom: &TriGeomView<'_>, t: usize) -> Result<Option<f64>, PrintError> {
+    Ok(wall_sample(geom, t)?.and_then(|sample| sample.distance_m))
 }
 
 pub(crate) fn compute_volume_and_com(geom: &TriGeomView<'_>, verified: Option<&Verified<'_>>, rotation: Mat3) -> (f64, Vec3) {
@@ -1557,10 +1960,8 @@ pub(crate) fn compute_volume_and_com(geom: &TriGeomView<'_>, verified: Option<&V
     let o = (geom.min + geom.max) * 0.5;
     let mut vol = 0.0f64;
     let mut first = Vec3::ZERO;
-    for t in 0..geom.len() {
-        let a = geom.v0[t] - o;
-        let b = geom.v1[t] - o;
-        let c = geom.v2[t] - o;
+    for triangle in geom.triangles() {
+        let [a, b, c] = triangle.map(|p| p - o);
         let det = a.dot(b.cross(c));
         vol += det / 6.0;
         first = first + (a + b + c) * (det / 24.0);
@@ -1568,15 +1969,33 @@ pub(crate) fn compute_volume_and_com(geom: &TriGeomView<'_>, verified: Option<&V
     if vol > 1e-15 && vol.is_finite() {
         return (vol, o + first * (1.0 / vol));
     }
-    let mut area_sum = 0.0f64;
     let mut weighted = Vec3::ZERO;
-    for t in 0..geom.len() {
-        let c = geom.centroid(t);
-        weighted = weighted + c * geom.areas[t];
-        area_sum += geom.areas[t];
+    for ([a, b, c], &area) in geom.triangles().zip(geom.areas) {
+        let center = (a + b + c) * (1.0 / 3.0);
+        weighted = weighted + center * area;
     }
-    let com = if area_sum > 0.0 { weighted * (1.0 / area_sum) } else { o };
+    let com = if geom.total_area.is_finite() && geom.total_area >= f64::MIN_POSITIVE {
+        weighted * (1.0 / geom.total_area)
+    } else {
+        o
+    };
     (0.0, com)
+}
+
+// Signed tetrahedra on open or self-intersecting geometry can cancel to
+// almost zero, moving the estimated COM far outside the Length grid.
+fn validate_com(com: Vec3, geom: &TriGeomView<'_>) -> Result<(), PrintError> {
+    if com.to_array().iter().all(|v| v.abs() <= 9e9)
+        && (com - geom.min).length() <= 9e9 && (com - geom.max).length() <= 9e9
+    {
+        Ok(())
+    } else {
+        Err(PrintError::Argument {
+            function: "check_stability",
+            arg: "mesh",
+            accepted: "a representable center of mass and support distances",
+        })
+    }
 }
 
 pub(crate) fn check_stability(
@@ -1585,29 +2004,32 @@ pub(crate) fn check_stability(
     opts: &DfmOpts<'_, '_>,
     plate_tol_m: f64,
     scratch: Alloc<'_>,
-) -> Result<StabilityCheck, AllocFailure> {
-    let plate_z = geom.min.z + plate_tol_m;
+) -> Result<StabilityCheck, PrintError> {
+    validate_com(com, geom)?;
+    let plate_z = plate_tol_m;
     let mut bed_area = 0.0f64;
     let mut bed_faces = 0u32;
-    let mut pts: Vec<Vec2, Alloc<'_>> = Vec::new_in(scratch);
+    let mut pts = work_vec::<Vec2>(0, scratch)?;
 
-    for t in 0..geom.len() {
-        if geom.tri_max_z[t] <= plate_z && geom.normals[t].z < BED_CONTACT_NZ {
-            bed_area += geom.areas[t];
+    for (t, triangle) in geom.triangles().enumerate() {
+        let lo = *geom.tri_min_z.get(t).ok_or(INVALID_INDEX)?;
+        let hi = *geom.tri_max_z.get(t).ok_or(INVALID_INDEX)?;
+        if lo >= -plate_z && hi <= plate_z && geom.normals.get(t).ok_or(INVALID_INDEX)?.z < BED_CONTACT_NZ {
+            bed_area += *geom.areas.get(t).ok_or(INVALID_INDEX)?;
             bed_faces += 1;
-            push(&mut pts, Vec2::new(geom.v0[t].x, geom.v0[t].y))?;
-            push(&mut pts, Vec2::new(geom.v1[t].x, geom.v1[t].y))?;
-            push(&mut pts, Vec2::new(geom.v2[t].x, geom.v2[t].y))?;
+            for v in triangle {
+                push(scratch, &mut pts, Vec2::new(v.x, v.y))?;
+            }
         }
     }
 
     // If no flat downward triangles touch the plate (e.g. a sphere or cone tip), collect all
-    // vertices within `plate_tol_m` of `min.z` so point/edge contact is still evaluated honestly.
+    // vertices within `plate_tol_m` of the build plate so point/edge contact is still evaluated honestly.
     if pts.is_empty() {
-        for t in 0..geom.len() {
-            for v in [geom.v0[t], geom.v1[t], geom.v2[t]] {
-                if v.z <= plate_z {
-                    push(&mut pts, Vec2::new(v.x, v.y))?;
+        for triangle in geom.triangles() {
+            for v in triangle {
+                if v.z.abs() <= plate_z {
+                    push(scratch, &mut pts, Vec2::new(v.x, v.y))?;
                 }
             }
         }
@@ -1616,9 +2038,18 @@ pub(crate) fn check_stability(
     let hull = convex_hull_2d(&mut pts, scratch)?;
     let com_xy = Vec2::new(com.x, com.y);
     let margin_m = signed_distance_inside_convex_hull(com_xy, &hull);
+    // A hull edge can lie near a mixed corner (min.x, max.y), farther
+    // from an off-mesh COM than either diagonal endpoint in validate_com.
+    if !margin_m.is_finite() || margin_m.abs() > 9e9 {
+        return Err(PrintError::Argument {
+            function: "check_stability",
+            arg: "mesh",
+            accepted: "a support margin within ±9e9 m",
+        });
+    }
     let com_height_m = (com.z - geom.min.z).max(0.0);
     let com_inside_base = margin_m > 1e-7;
-    let tip_over_ratio = if com_inside_base { com_height_m / margin_m } else { f64::INFINITY };
+    let tip_over_ratio = if com_inside_base { com_height_m / margin_m } else { f64::MAX };
 
     let custom_min_mm2 = opts.min_bed_contact_area.map_or(0.0, |a| a.as_mm2());
     let warn_area_mm2 = if custom_min_mm2 > 0.0 {
@@ -1649,7 +2080,7 @@ pub(crate) fn check_stability(
         bed_contact_faces: bed_faces,
         com: vec3_to_lengths(com),
         com_height: Length::m(com_height_m),
-        support_margin: Length::m(if margin_m.is_finite() { margin_m } else { 0.0 }),
+        support_margin: Length::m(margin_m),
         com_inside_base,
         tip_over_ratio,
         max_tip_over_ratio: opts.max_tip_over_ratio,
@@ -1663,68 +2094,44 @@ fn check_clearance_in_mesh(
     most_parts: u32,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
+    let most_parts = most_parts.min(PrintLimits::SHIPPED.most_parts);
     let parts = view.parts();
-    let mut unique: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    for &p in parts {
-        if !unique.contains(&p.0) {
-            push(&mut unique, p.0)?;
+    let Some(first) = parts.first() else {
+        return Ok(empty_clearance(0, req));
+    };
+    if most_parts > 0 && parts.iter().all(|p| p.0 == first.0) {
+        return Ok(empty_clearance(1, req));
+    }
+    let mut order = work_vec(parts.len(), scratch)?;
+    for t in 0..view.triangle_count() {
+        push(scratch, &mut order, t)?;
+    }
+    let part_id = |t: u32| parts.get(idx(t)).map(|p| p.0);
+    order.sort_unstable_by_key(|&t| part_id(t));
+    let mut groups = work_vec(0, scratch)?;
+    let mut start = 0;
+    while start < order.len() {
+        if groups.len() >= idx(most_parts) {
+            return Err(PrintError::LimitExceeded {
+                what: "parts in mesh",
+                got: u64::from(most_parts) + 1,
+                most: u64::from(most_parts),
+            });
         }
+        let id = part_id(*order.get(start).ok_or(INVALID_INDEX)?).ok_or(INVALID_INDEX)?;
+        let mut end = start + 1;
+        while let Some(&next) = order.get(end) {
+            if part_id(next).ok_or(INVALID_INDEX)? != id {
+                break;
+            }
+            end += 1;
+        }
+        push(scratch, &mut groups, (id, start..end))?;
+        start = end;
     }
-    unique.sort_unstable();
-    let n_parts = len_u32(unique.len());
-    if n_parts > most_parts {
-        return Err(PrintError::LimitExceeded {
-            what: "parts in mesh",
-            got: u64::from(n_parts),
-            most: u64::from(most_parts),
-        });
-    }
-    if unique.len() < 2 {
-        return Ok(empty_clearance(n_parts, req));
-    }
-
-    let pcount = unique.len();
-    let mut p_min: Vec<Vec3, Alloc<'_>> = filled(pcount, Vec3::splat(f64::INFINITY), scratch)?;
-    let mut p_max: Vec<Vec3, Alloc<'_>> = filled(pcount, Vec3::splat(f64::NEG_INFINITY), scratch)?;
-    let mut p_counts: Vec<u32, Alloc<'_>> = filled(pcount, 0, scratch)?;
-
-    let mut tri_part_idx: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    tri_part_idx.try_reserve_exact(geom.len())?;
-    for t in 0..geom.len() {
-        let pid = parts[t].0;
-        let pi = unique.binary_search(&pid).unwrap_or(0);
-        push(&mut tri_part_idx, len_u32(pi))?;
-        p_counts[pi] += 1;
-        p_min[pi] = p_min[pi].min(geom.v0[t]).min(geom.v1[t]).min(geom.v2[t]);
-        p_max[pi] = p_max[pi].max(geom.v0[t]).max(geom.v1[t]).max(geom.v2[t]);
-    }
-
-    // Group triangle indices per part in CSR.
-    let mut p_off: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    p_off.try_reserve_exact(pcount + 1)?;
-    let mut sum = 0u32;
-    for &c in p_counts.iter() {
-        push(&mut p_off, sum)?;
-        sum += c;
-    }
-    push(&mut p_off, sum)?;
-    let mut p_cur: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    p_cur.try_reserve_exact(pcount)?;
-    for pi in 0..pcount {
-        push(&mut p_cur, p_off[pi])?;
-    }
-    let mut p_tris: Vec<u32, Alloc<'_>> = filled(geom.len(), 0, scratch)?;
-    for t in 0..geom.len() {
-        let pi = idx(tri_part_idx[t]);
-        let dst = idx(p_cur[pi]);
-        p_cur[pi] += 1;
-        p_tris[dst] = len_u32(t);
-    }
-
-    let triangles = |i: usize| &p_tris[idx(p_off[i])..idx(p_off[i + 1])];
-    Ok(pair_clearance(req, &p_min, &p_max, |i| unique[i], |i, j| {
-        min_tri_slice_distance(geom, triangles(i), triangles(j))
-    }))
+    pair_clearance(req, &groups, &mut order, |_, t| {
+        geom.corners(idx(t)).ok_or(INVALID_INDEX)
+    }, scratch)
 }
 
 pub(crate) fn check_ams_estimate(
@@ -1734,61 +2141,81 @@ pub(crate) fn check_ams_estimate(
     opts: &DfmOpts<'_, '_>,
     layer_h_m: f64,
     scratch: Alloc<'_>,
-) -> Result<AmsEstimateCheck, AllocFailure> {
+) -> Result<AmsEstimateCheck, PrintError> {
     let roles = view.roles();
-    let mut unique_roles: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
+    let mut unique_roles = work_vec::<u32>(0, scratch)?;
     for &r in roles {
         if !unique_roles.contains(&r.0) {
-            push(&mut unique_roles, r.0)?;
+            if unique_roles.len() == 64 {
+                return Err(PrintError::LimitExceeded { what: "AMS roles", got: 65, most: 64 });
+            }
+            push(scratch, &mut unique_roles, r.0)?;
         }
     }
     unique_roles.sort_unstable();
     let color_count = len_u32(unique_roles.len()).max(1);
 
-    let height_m = (geom.max.z - geom.min.z).max(0.0);
-    let raw_layers = if height_m > 0.0 { height_m / layer_h_m } else { 1.0 };
-    let layer_count = f64_ceil_to_u32(raw_layers, opts.limits.most_layers.max(1));
-    let dz = if height_m > 0.0 { height_m / f64::from(layer_count) } else { layer_h_m };
+    let layer_count = layer_count_for(geom, layer_h_m, opts.limits.most_layers)?;
+    if layer_count > u32::MAX / color_count {
+        return Err(PrintError::LimitExceeded {
+            what: "AMS layer roles", got: u64::from(layer_count) * u64::from(color_count), most: u64::from(u32::MAX),
+        });
+    }
+    let dz = layer_h_m;
 
     // Track up to 64 distinct material roles per layer via bitmask (covers all real AMS/toolchanger counts).
-    let mut layer_masks: Vec<u64, Alloc<'_>> = filled(idx(layer_count), 0u64, scratch)?;
+    let mut layer_masks = filled::<u64>(idx(layer_count), 0u64, scratch)?;
     let last_layer = layer_count - 1;
-    for t in 0..geom.len() {
-        let r_idx = unique_roles.binary_search(&roles[t].0).unwrap_or(0);
-        let bit = if r_idx < 64 { 1u64 << len_u32(r_idx) } else { 1u64 << 63 };
-        let lo = f64_floor_to_u32((geom.tri_min_z[t] - geom.min.z) / dz, last_layer);
-        let hi = f64_floor_to_u32((geom.tri_max_z[t] - geom.min.z) / dz, last_layer).max(lo);
-        for k in lo..=hi {
-            layer_masks[idx(k)] |= bit;
+    // Merge overlapping spans. Each layer is written at most once per role,
+    // even when every triangle spans the entire build height.
+    let mut spans = work_vec(geom.len(), scratch)?;
+    for (t, (&min_z, &max_z)) in geom.tri_min_z.iter().zip(geom.tri_max_z).enumerate() {
+        let role = roles.get(t).ok_or(INVALID_INDEX)?;
+        let r_idx = unique_roles.partition_point(|&id| id < role.0);
+        if unique_roles.get(r_idx) != Some(&role.0) {
+            return Err(PrintError::Argument {
+                function: "check_ams_estimate", arg: "roles", accepted: "a known material role",
+            });
+        }
+        let lo = f64_floor_to_u32((min_z - geom.min.z) / dz, last_layer);
+        let hi = f64_floor_to_u32((max_z - geom.min.z) / dz, last_layer).max(lo);
+        push(scratch, &mut spans, (len_u32(r_idx), lo, hi))?;
+    }
+    spans.sort_unstable();
+    let mut covered = [0u32; 64];
+    for &(role, lo, hi) in spans.iter() {
+        let next = covered.get_mut(idx(role)).ok_or(INVALID_INDEX)?;
+        let start = lo.max(*next);
+        if start <= hi {
+            for mask in layer_masks.get_mut(idx(start)..=idx(hi)).ok_or(INVALID_INDEX)? {
+                *mask |= 1u64 << role;
+            }
+            // hi <= last_layer = layer_count - 1
+            *next = hi + 1;
         }
     }
 
-    // Optimal single-nozzle look-ahead swap scheduler across Z layers.
+    // Keep every possible final role of a minimum-swap schedule. Picking just
+    // one can overcount, e.g. layers AB, AB, A need only two swaps (AB, BA, A).
     let mut swaps = 0u32;
-    let mut active_bit = 0u64;
-    for k in 0..idx(layer_count) {
-        let mask = layer_masks[k];
+    let mut endings = 0u64;
+    for &mask in layer_masks.iter() {
         if mask == 0 {
             continue;
         }
         let m = mask.count_ones();
-        let next_mask = if k + 1 < idx(layer_count) { layer_masks[k + 1] } else { 0 };
-        if active_bit == 0 {
-            swaps += m.saturating_sub(1);
-            let preferred = mask & next_mask;
-            active_bit = lowest_bit(if preferred != 0 { preferred } else { mask });
-        } else if (mask & active_bit) != 0 {
-            if m > 1 {
-                swaps += m - 1;
-                let others = mask & !active_bit;
-                let preferred = others & next_mask;
-                active_bit = lowest_bit(if preferred != 0 { preferred } else { others });
-            }
-        } else {
-            swaps += m;
-            let preferred = mask & next_mask;
-            active_bit = lowest_bit(if preferred != 0 { preferred } else { mask });
+        let shared = endings & mask;
+        swaps += m - 1;
+        if endings != 0 && shared == 0 {
+            swaps += 1;
         }
+        // A forced first role cannot also finish a multicolor layer without
+        // an extra swap. With two or more starts any final role is possible.
+        endings = if m > 1 && shared.is_power_of_two() {
+            mask & !shared
+        } else {
+            mask
+        };
     }
 
     let solid_mm3 = solid_vol_m3 * 1e9;
@@ -1808,6 +2235,13 @@ pub(crate) fn check_ams_estimate(
     let swap_time_s = f64::from(swaps) * opts.printer.swap_time_seconds;
     let estimated_print_time_s = extrusion_time_s + swap_time_s;
 
+    if !total_g.is_finite() || !estimated_print_time_s.is_finite() {
+        return Err(PrintError::Argument {
+            function: "check_ams_estimate",
+            arg: "mass or time",
+            accepted: "finite mass and time estimates",
+        });
+    }
     let slots = u32::from(opts.printer.ams_slots);
     let unsupported_multicolor = color_count > 1 && (!opts.printer.supports_multi_color || (slots > 0 && color_count > slots));
     let severity = if unsupported_multicolor {
@@ -1836,11 +2270,6 @@ pub(crate) fn check_ams_estimate(
 // ---- Low-level Geometry Primitives ----------------------------------------------------------
 
 #[inline]
-fn lowest_bit(mask: u64) -> u64 {
-    mask & mask.wrapping_neg()
-}
-
-#[inline]
 pub(crate) fn vec3_to_lengths(v: Vec3) -> [Length; 3] {
     [Length::m(v.x), Length::m(v.y), Length::m(v.z)]
 }
@@ -1855,7 +2284,7 @@ fn aabb_gap(amin: Vec3, amax: Vec3, bmin: Vec3, bmax: Vec3) -> f64 {
     let dx = (bmin.x - amax.x).max(amin.x - bmax.x).max(0.0);
     let dy = (bmin.y - amax.y).max(amin.y - bmax.y).max(0.0);
     let dz = (bmin.z - amax.z).max(amin.z - bmax.z).max(0.0);
-    sqrt(dx * dx + dy * dy + dz * dz)
+    sqrt((dx * dx + dy * dy + dz * dz).max(0.0))
 }
 
 #[inline]
@@ -1875,7 +2304,7 @@ fn ray_tri_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> 
     let e2 = c - a;
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
-    if det.abs() < 1e-12 {
+    if !det.is_finite() || det.abs() <= (1e-14 * e1.length() * e2.length()).max(f64::MIN_POSITIVE) {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -1886,7 +2315,7 @@ fn ray_tri_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> 
     }
     let qvec = tvec.cross(e1);
     let v = dir.dot(qvec) * inv_det;
-    if v < -1e-7 || u + v > 1.0 + 1e-7 {
+    if !v.is_finite() || v < -1e-7 || u + v > 1.0 + 1e-7 {
         return None;
     }
     let t = e2.dot(qvec) * inv_det;
@@ -1894,20 +2323,23 @@ fn ray_tri_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> 
 }
 
 /// Deterministic Andrew's monotone chain 2D convex hull (CCW order).
-fn convex_hull_2d<'s>(pts: &mut [Vec2], scratch: Alloc<'s>) -> Result<Vec<Vec2, Alloc<'s>>, AllocFailure> {
-    let mut out = Vec::new_in(scratch);
+fn convex_hull_2d<'s>(
+    pts: &mut [Vec2],
+    scratch: Alloc<'s>,
+) -> Result<impl core::ops::Deref<Target = Vec<Vec2>> + 's, AllocFailure> {
+    let mut out = work_vec(0, scratch)?;
     if pts.is_empty() {
         return Ok(out);
     }
     pts.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
 
-    let mut unique: Vec<Vec2, Alloc<'s>> = Vec::new_in(scratch);
+    let mut unique = work_vec::<Vec2>(0, scratch)?;
     for &p in pts.iter() {
         let dup = unique
             .last()
             .is_some_and(|q| (p.x - q.x).abs() <= 1e-9 && (p.y - q.y).abs() <= 1e-9);
         if !dup {
-            push(&mut unique, p)?;
+            push(scratch, &mut unique, p)?;
         }
     }
     if unique.len() <= 2 {
@@ -1916,27 +2348,28 @@ fn convex_hull_2d<'s>(pts: &mut [Vec2], scratch: Alloc<'s>) -> Result<Vec<Vec2, 
 
     // Append both monotone chains, omitting each chain's final (shared) endpoint.
     fn append_chain(
-        out: &mut Vec<Vec2, Alloc<'_>>,
+        out: &mut Vec<Vec2>,
+        scratch: Alloc<'_>,
         points: impl Iterator<Item = Vec2>,
     ) -> Result<(), AllocFailure> {
         let start = out.len();
         for p in points {
-            while out.len() >= start + 2 {
-                let a: Vec2 = out[out.len() - 2];
-                let b: Vec2 = out[out.len() - 1];
+            while let Some(&[.., a, b]) = out.get(start..) {
                 if (b - a).cross(p - a) <= 0.0 {
-                    let _ = out.pop();
+                    out.truncate(out.len() - 1);
                 } else {
                     break;
                 }
             }
-            push(out, p)?;
+            push(scratch, out, p)?;
         }
-        let _ = out.pop();
+        if out.len() > start {
+            out.truncate(out.len() - 1);
+        }
         Ok(())
     }
-    append_chain(&mut out, unique.iter().copied())?;
-    append_chain(&mut out, unique.iter().rev().copied())?;
+    append_chain(&mut out, scratch, unique.iter().copied())?;
+    append_chain(&mut out, scratch, unique.iter().rev().copied())?;
     Ok(out)
 }
 
@@ -1946,13 +2379,10 @@ fn signed_distance_inside_convex_hull(p: Vec2, hull: &[Vec2]) -> f64 {
         return -1.0;
     }
     let mut min_signed = f64::INFINITY;
-    let n = hull.len();
-    for i in 0..n {
-        let a = hull[i];
-        let b = hull[(i + 1) % n];
+    for (&a, &b) in hull.iter().zip(hull.iter().cycle().skip(1)) {
         let e = b - a;
         let elen = e.length();
-        if elen <= 1e-12 {
+        if !elen.is_finite() || elen <= 1e-12 {
             continue;
         }
         let d = e.cross(p - a) / elen;
@@ -1963,157 +2393,49 @@ fn signed_distance_inside_convex_hull(p: Vec2, hull: &[Vec2]) -> f64 {
     if min_signed.is_finite() { min_signed } else { -1.0 }
 }
 
-fn min_mesh_pair_distance(a: &MeshView<'_>, b: &MeshView<'_>) -> f64 {
-    let mut best = f64::INFINITY;
-    for ta in 0..a.triangle_count() {
-        let va = a.corners(TriId(ta)).map(mesh_point);
-        for tb in 0..b.triangle_count() {
-            let vb = b.corners(TriId(tb)).map(mesh_point);
-            let d = tri_tri_distance(va, vb);
-            if d < best {
-                best = d;
-                if best == 0.0 {
-                    return 0.0;
-                }
-            }
-        }
-    }
-    best
-}
-
-fn min_tri_slice_distance(geom: &TriGeomView<'_>, a_tris: &[u32], b_tris: &[u32]) -> f64 {
-    let mut best = f64::INFINITY;
-    for &ta in a_tris {
-        let ia = idx(ta);
-        let va = [geom.v0[ia], geom.v1[ia], geom.v2[ia]];
-        let amin = va[0].min(va[1]).min(va[2]);
-        let amax = va[0].max(va[1]).max(va[2]);
-        for &tb in b_tris {
-            let ib = idx(tb);
-            let vb = [geom.v0[ib], geom.v1[ib], geom.v2[ib]];
-            let bmin = vb[0].min(vb[1]).min(vb[2]);
-            let bmax = vb[0].max(vb[1]).max(vb[2]);
-            if aabb_gap(amin, amax, bmin, bmax) >= best {
-                continue;
-            }
-            let d = tri_tri_distance(va, vb);
-            if d < best {
-                best = d;
-                if best == 0.0 {
-                    return 0.0;
-                }
-            }
-        }
-    }
-    best
-}
-
-/// Exact distance between two 3D triangles (0.0 when intersecting or touching).
+/// Minimum distance between two 3D triangle surfaces.
 fn tri_tri_distance(a: [Vec3; 3], b: [Vec3; 3]) -> f64 {
-    // Check edge-vs-triangle piercing first (detects intersecting triangles cleanly -> distance 0).
-    let a_edges = [(a[0], a[1]), (a[1], a[2]), (a[2], a[0])];
-    let b_edges = [(b[0], b[1]), (b[1], b[2]), (b[2], b[0])];
-    for (edges, triangle) in [(&a_edges, b), (&b_edges, a)] {
+    let edges = |[x, y, z]: [Vec3; 3]| [(x, y), (y, z), (z, x)];
+    let a_edges = edges(a);
+    let b_edges = edges(b);
+    for (edges, [v0, v1, v2]) in [(&a_edges, b), (&b_edges, a)] {
         for &(p0, p1) in edges {
-            if segment_intersects_tri(p0, p1, triangle) {
-                return 0.0;
+            let d = p1 - p0;
+            let len = d.length();
+            if len.is_finite() && len >= f64::MIN_POSITIVE {
+                let dir = d * (1.0 / len);
+                if ray_tri_hit(p0, dir, v0, v1, v2).is_some_and(|t| t <= len) {
+                    return 0.0;
+                }
             }
         }
     }
 
     let mut best = f64::INFINITY;
-
     for (points, [v0, v1, v2]) in [(a, b), (b, a)] {
         for p in points {
             let cp = closest_point_on_triangle(p, v0, v1, v2);
-            let d = (p - cp.point).length();
-            if d < best {
-                best = d;
-            }
+            best = best.min((p - cp.point).length());
         }
     }
+
+    // Endpoints (including parallel and zero-length edges) were covered by the
+    // vertex-face projections. Only a closest pair interior to both edges can
+    // improve them. Compare unnormalised parameters before dividing: a fixed
+    // epsilon on |u × v|² discards even perpendicular sub-millimetre edges.
     for &(p0, p1) in &a_edges {
         for &(q0, q1) in &b_edges {
-            let d = segment_segment_distance(p0, p1, q0, q1);
-            if d < best {
-                best = d;
+            let u = p1 - p0;
+            let v = q1 - q0;
+            let n = u.cross(v);
+            let denom = n.dot(n);
+            let w = q0 - p0;
+            let s = w.cross(v).dot(n);
+            let t = w.cross(u).dot(n);
+            if s > 0.0 && s < denom && t > 0.0 && t < denom {
+                best = best.min((u * (s / denom) - v * (t / denom) - w).length());
             }
         }
     }
     best
-}
-
-fn segment_intersects_tri(p0: Vec3, p1: Vec3, tri: [Vec3; 3]) -> bool {
-    let d = p1 - p0;
-    let len = d.length();
-    if len <= 1e-12 {
-        return false;
-    }
-    let dir = d * (1.0 / len);
-    match ray_tri_hit(p0, dir, tri[0], tri[1], tri[2]) {
-        Some(t) => t <= len + 1e-9,
-        None => false,
-    }
-}
-
-/// Shortest Euclidean distance between 3D line segments `[p0, p1]` and `[q0, q1]`.
-fn segment_segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> f64 {
-    let u = p1 - p0;
-    let v = q1 - q0;
-    let w = p0 - q0;
-    let a = u.dot(u);
-    let b = u.dot(v);
-    let c = v.dot(v);
-    let d = u.dot(w);
-    let e = v.dot(w);
-    let denom = a * c - b * b;
-
-    let (mut sn, mut sd) = (0.0f64, denom);
-    let (mut tn, mut td) = (0.0f64, denom);
-
-    if denom < 1e-12 {
-        sn = 0.0;
-        sd = 1.0;
-        tn = e;
-        td = c;
-    } else {
-        sn = b * e - c * d;
-        tn = a * e - b * d;
-        if sn < 0.0 {
-            sn = 0.0;
-            tn = e;
-            td = c;
-        } else if sn > sd {
-            sn = sd;
-            tn = e + b;
-            td = c;
-        }
-    }
-
-    if tn < 0.0 {
-        tn = 0.0;
-        if -d < 0.0 {
-            sn = 0.0;
-        } else if -d > a {
-            sn = sd;
-        } else {
-            sn = -d;
-            sd = a;
-        }
-    } else if tn > td {
-        tn = td;
-        if -d + b < 0.0 {
-            sn = 0.0;
-        } else if -d + b > a {
-            sn = sd;
-        } else {
-            sn = -d + b;
-            sd = a;
-        }
-    }
-
-    let sc = if sn.abs() < 1e-12 || sd.abs() < 1e-12 { 0.0 } else { sn / sd };
-    let tc = if tn.abs() < 1e-12 || td.abs() < 1e-12 { 0.0 } else { tn / td };
-    let diff = w + u * sc - v * tc;
-    diff.length()
 }

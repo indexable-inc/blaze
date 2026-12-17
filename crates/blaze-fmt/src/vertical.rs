@@ -5,11 +5,11 @@
 use core::cmp;
 
 use crate::ast;
-use crate::span::{BytePos, Span};
+use crate::span::Span;
 use crate::iter::IterExt;
 
-use crate::comment::combine_strs_with_missing_comments;
-use crate::config::lists::*;
+use crate::comment::{combine_strs_with_missing_comments, find_comment_end};
+use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
 use crate::expr::rewrite_field;
 use crate::items::{rewrite_struct_field, rewrite_struct_field_prefix};
 use crate::lists::{
@@ -23,9 +23,7 @@ use crate::utils::{
     contains_skip, is_attributes_extendable, mk_sp, rewrite_ident, trimmed_last_line_width,
 };
 
-pub(crate) trait AlignedItem {
-    fn skip(&self) -> bool;
-    fn get_span(&self) -> Span;
+pub(crate) trait AlignedItem: Spanned + ast::ast_traits::HasAttrs {
     fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult;
     fn rewrite_aligned_item(
         &self,
@@ -35,125 +33,97 @@ pub(crate) trait AlignedItem {
     ) -> RewriteResult;
 }
 
-macro_rules! aligned_field {
-    ($ty:ty, $rewrite:ident, |$field:ident, $cx:ident, $attrs:ident| $prefix:block) => {
-        impl AlignedItem for $ty {
-            fn skip(&self) -> bool {
-                contains_skip(&self.attrs)
-            }
-
-            fn get_span(&self) -> Span {
-                self.span()
-            }
-
-            fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-                let ($field, $cx) = (self, context);
-                let $attrs = self.attrs.rewrite_result(context, shape)?;
-                let lo = self.span.lo();
-                let start = self.attrs.last().map_or(lo, |attr| attr.span.hi());
-                let (prefix, extendable) = $prefix;
-                combine_strs_with_missing_comments(
-                    context, &$attrs, &prefix, mk_sp(start, lo), shape, extendable,
-                )
-            }
-
-            fn rewrite_aligned_item(
-                &self,
-                context: &RewriteContext<'_>,
-                shape: Shape,
-                prefix_max_width: usize,
-            ) -> RewriteResult {
-                $rewrite(context, self, shape, prefix_max_width)
-            }
-        }
-    };
-}
-
-aligned_field!(ast::FieldDef, rewrite_struct_field, |field, cx, attrs| {
-    let extendable = field.ident.is_none() && is_attributes_extendable(&attrs);
-    (rewrite_struct_field_prefix(cx, field)?, extendable)
-});
-
-aligned_field!(ast::ExprField, rewrite_field, |field, cx, attrs| {
-    (rewrite_ident(cx, field.ident), is_attributes_extendable(&attrs))
-});
-
-pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
-    fields: &[T],
+fn field_prefix(
     context: &RewriteContext<'_>,
     shape: Shape,
+    attributes: &[ast::Attribute],
     span: Span,
-    one_line_width: usize,
-) -> Option<String> {
-    let (spaces, group_index) = if context.config.struct_field_align_threshold() > 0 {
-        group_aligned_items(context, fields)
-    } else {
-        ("", fields.len() - 1)
-    };
-    let init = &fields[0..=group_index];
-    let rest = &fields[group_index + 1..];
-    let init_last_pos = if rest.is_empty() {
-        span.hi()
-    } else {
-        // Decide whether the missing comments should stick to init or rest.
-        let init_hi = init[init.len() - 1].get_span().hi();
-        let rest_lo = rest[0].get_span().lo();
-        let missing_span = mk_sp(init_hi, rest_lo);
-        let missing_span = mk_sp(
-            context.snippet_provider.span_after(missing_span, ","),
-            missing_span.hi(),
-        );
+    prefix: &str,
+    may_extend: bool,
+) -> RewriteResult {
+    let attrs = attributes.rewrite_result(context, shape)?;
+    let lo = span.lo();
+    let start = attributes.last().map_or(lo, |attr| attr.span.hi());
+    let extendable = may_extend && is_attributes_extendable(&attrs);
+    combine_strs_with_missing_comments(context, &attrs, prefix, mk_sp(start, lo), shape, extendable)
+}
 
-        let snippet = context.snippet(missing_span);
-        if snippet.trim_start().starts_with("//") {
-            let offset = snippet.lines().next().map_or(0, str::len);
-            // 2 = "," + "\n"
-            init_hi + BytePos(offset as u32 + 2)
-        } else if snippet.trim_start().starts_with("/*") {
-            let comment_lines = snippet
-                .lines()
-                .position(|line| line.trim_end().ends_with("*/"))
-                .unwrap_or(0);
-
-            let offset = snippet
-                .lines()
-                .take(comment_lines + 1)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .len();
-
-            init_hi + BytePos(offset as u32 + 2)
-        } else {
-            missing_span.lo()
-        }
-    };
-    let init_span = mk_sp(span.lo(), init_last_pos);
-    let one_line_width = if rest.is_empty() { one_line_width } else { 0 };
-
-    // if another group follows, we must force a separator
-    let force_separator = !rest.is_empty();
-
-    let result = rewrite_aligned_items_inner(
-        context,
-        init,
-        init_span,
-        shape.indent,
-        one_line_width,
-        force_separator,
-    )?;
-    if rest.is_empty() {
-        Some(result + spaces)
-    } else {
-        let rest_span = mk_sp(init_last_pos, span.hi());
-        let rest_str = rewrite_with_alignment(rest, context, shape, rest_span, one_line_width)?;
-        Some(format!(
-            "{}{}\n{}{}",
-            result,
-            spaces,
-            shape.indent.to_string(context.config),
-            rest_str
-        ))
+impl AlignedItem for ast::FieldDef {
+    fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        let prefix = rewrite_struct_field_prefix(context, self)?;
+        field_prefix(context, shape, &self.attrs, self.span, &prefix, self.ident.is_none())
     }
+
+    fn rewrite_aligned_item(
+        &self, context: &RewriteContext<'_>, shape: Shape, prefix_max_width: usize,
+    ) -> RewriteResult {
+        rewrite_struct_field(context, self, shape, prefix_max_width)
+    }
+}
+
+impl AlignedItem for ast::ExprField {
+    fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        field_prefix(context, shape, &self.attrs, self.span, rewrite_ident(context, self.ident), true)
+    }
+
+    fn rewrite_aligned_item(
+        &self, context: &RewriteContext<'_>, shape: Shape, prefix_max_width: usize,
+    ) -> RewriteResult {
+        rewrite_field(context, self, shape, prefix_max_width)
+    }
+}
+
+pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
+    mut fields: &[T],
+    context: &RewriteContext<'_>,
+    shape: Shape,
+    mut span: Span,
+    mut one_line_width: usize,
+) -> Option<String> {
+    // Append each group once. Recursing on the suffix copied it once per blank line.
+    let mut result = String::new();
+    while !fields.is_empty() {
+        let (spaces, group_index) = if context.config.struct_field_align_threshold() > 0 {
+            group_aligned_items(context, fields)
+        } else {
+            ("", fields.len() - 1)
+        };
+        let end_index = group_index.checked_add(1)?;
+        let group = fields.get(..end_index)?;
+        let rest = fields.get(end_index..)?;
+        let end = if let Some(next) = rest.first() {
+            one_line_width = 0;
+            let gap = mk_sp(group.last()?.span().hi(), next.span().lo());
+            let after_comma = context.snippet_provider.opt_span_after(gap, ",")?;
+            let snippet = context.snippet(mk_sp(after_comma, gap.hi()));
+            let comment = snippet.trim_start_matches([' ', '\t']);
+            // Use original byte offsets. Joining lines drops CR bytes and assuming the
+            // comma immediately follows a field can split a UTF-8 comment.
+            if comment.starts_with("//") || comment.starts_with("/*") {
+                let leading = snippet.len() - comment.len();
+                after_comma.checked_add(leading.checked_add(find_comment_end(comment)?)?)?
+            } else {
+                after_comma
+            }
+        } else {
+            span.hi()
+        };
+        result.push_str(&rewrite_aligned_items_inner(
+            context,
+            group,
+            mk_sp(span.lo(), end),
+            shape.indent,
+            one_line_width,
+            !rest.is_empty(),
+        )?);
+        result.push_str(spaces);
+        if !rest.is_empty() {
+            result.push_str(&shape.indent.to_string_with_newline(context.config));
+        }
+        fields = rest;
+        span = mk_sp(end, span.hi());
+    }
+    Some(result)
 }
 
 fn struct_field_prefix_max_min_width<T: AlignedItem>(
@@ -196,8 +166,8 @@ fn rewrite_aligned_items_inner<T: AlignedItem>(
         fields.iter(),
         "}",
         ",",
-        |field| field.get_span().lo(),
-        |field| field.get_span().hi(),
+        |field| field.span().lo(),
+        |field| field.span().hi(),
         |field| field.rewrite_aligned_item(context, item_shape, field_prefix_max_width),
         span.lo(),
         span.hi(),
@@ -247,11 +217,11 @@ fn group_aligned_items<T: AlignedItem>(
     fields: &[T],
 ) -> (&'static str, usize) {
     let mut index = 0;
-    for i in 0..fields.len() - 1 {
-        if fields[i].skip() {
+    for (field, next) in fields.iter().zip(fields.iter().skip(1)) {
+        if contains_skip(field.attrs()) {
             return ("", index);
         }
-        let span = mk_sp(fields[i].get_span().hi(), fields[i + 1].get_span().lo());
+        let span = mk_sp(field.span().hi(), next.span().lo());
         let snippet = context
             .snippet(span)
             .lines()

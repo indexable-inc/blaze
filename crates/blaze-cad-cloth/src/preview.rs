@@ -8,30 +8,36 @@
 #![blaze::sans_io]
 
 use blaze_cad_mesh::geom::P3;
-use blaze_cad_mesh::{Columns, MaterialRole, MeshView, PartId};
-use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, Transform, png};
+use blaze_cad_mesh::{Columns, MaterialRole, MeshView, PartId, ShapeError};
+use blaze_cad_out::{Limits, Material, PngError, PngOpts, Transform};
 use blaze_cad_picture::{
     MeshNormalSource, MeshPictureOpts, MeshScenePart, PictureError, Projection, RenderMode, Shading, StudioOpts, View, Wireframe,
     render_mesh_scene,
 };
 use blaze_deflate::Level;
 use blaze_math::Vec3;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap};
 use blaze_units::{Angle, Length};
 
 use crate::detail::GarmentMesh;
 use crate::fabric::Fabric;
-use crate::push;
+use crate::{Scratch, push};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PreviewError {
     Alloc(AllocFailure),
-    MeshShape,
+    MeshShape(ShapeError),
+    Invalid(&'static str),
     Picture(PictureError),
-    Png,
+    Png(PngError),
 }
 
-blaze_own::enum_from!(PreviewError { Alloc(AllocFailure) });
+impl From<AllocFailure> for PreviewError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// Camera angle presets for visual garment inspection (glTF Y-up, front = `-Z`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,7 +54,6 @@ pub enum StudioAngle {
 
 /// Render a studio PNG preview of the dressed mannequin (`body` + optional `boots` + `garment`)
 /// using `blaze-cad-picture::render_mesh_scene` and `blaze-cad-out::png`.
-#[allow(clippy::too_many_arguments)]
 pub fn render_studio_preview_png<'a>(
     body_pos: &[Vec3],
     body_tris: &[[u32; 3]],
@@ -61,13 +66,38 @@ pub fn render_studio_preview_png<'a>(
     height: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, PreviewError> {
+) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'a>>, PreviewError> {
+    // The renderer allocates before the PNG writer can enforce its own limits.
+    const MAX_PIXELS: u32 = 1 << 24; // 64 MiB of RGBA8 pixels
+    if !width.checked_mul(height).is_some_and(|pixels| (1..=MAX_PIXELS).contains(&pixels)) {
+        return Err(PreviewError::Invalid("empty or oversized preview"));
+    }
+    let geometry = garment.get();
+    if fabrics.len() > usize::from(u16::MAX) + 1
+        || [body_pos.len(), boots_pos.len(), geometry.positions.len(),
+            body_tris.len(), boots_tris.len(), geometry.triangles.len()]
+            .iter().any(|&len| len > crate::MAX_ELEMENTS)
+    {
+        return Err(PreviewError::Invalid("preview mesh or material count"));
+    }
+    if geometry.normals.len() != geometry.positions.len()
+        || geometry.tri_fabric.len() != geometry.triangles.len()
+    {
+        return Err(PreviewError::Invalid("garment normal or fabric column length"));
+    }
+    if geometry.tri_fabric.iter().any(|&fi| usize::from(fi) >= fabrics.len()) {
+        return Err(PreviewError::Invalid("garment fabric index"));
+    }
     // Build combined material table: garment fabrics [0..F], mannequin skin [F], boots [F+1].
-    let skin_role = MaterialRole(fabrics.len() as u32);
-    let boot_role = MaterialRole((fabrics.len() + 1) as u32);
+    let skin = crate::checked_int::<u32, _>(fabrics.len(), PreviewError::Invalid("fabric count"))?;
+    let skin_role = MaterialRole(skin);
+    let boot_role = MaterialRole(skin.checked_add(1).ok_or(PreviewError::Invalid("boot role"))?);
 
-    let mut materials = Vec::new_in(scratch);
+    let mut materials = Scratch::new(scratch);
     for fab in fabrics.iter() {
+        if !fab.base_colour.iter().chain([&fab.roughness, &fab.metallic]).all(|v| (0.0..=1.0).contains(v)) {
+            return Err(PreviewError::Invalid("fabric material factors"));
+        }
         push(&mut materials, fab.to_out_material())?;
     }
     push(
@@ -104,26 +134,25 @@ pub fn render_studio_preview_png<'a>(
     let (bt_p, bt_n, bt_t, bt_parts, bt_roles) = to_mesh_columns(boots_pos, boots_tris, boot_role, PartId(1), scratch)?;
 
     // Convert garment mesh with per-triangle fabric roles.
-    let mut g_p = Vec::new_in(scratch);
-    let mut g_n = Vec::new_in(scratch);
-    for i in 0..garment.positions.len() {
-        let p = garment.positions[i];
-        let n = garment.normals[i];
-        push(&mut g_p, [p.x as f32, p.y as f32, p.z as f32])?;
-        push(&mut g_n, [n.x as f32, n.y as f32, n.z as f32])?;
+    let mut g_p = Scratch::new(scratch);
+    let mut g_n = Scratch::new(scratch);
+    for (&p, &n) in geometry.positions.iter().zip(geometry.normals.iter()) {
+        push(&mut g_p, preview_point(p)?)?;
+        let unit = n.normalized().ok_or(PreviewError::Invalid("garment normal"))?;
+        push(&mut g_n, preview_point(unit)?)?;
     }
-    let mut g_parts = Vec::new_in(scratch);
-    let mut g_roles = Vec::new_in(scratch);
-    for &fi in garment.tri_fabric.iter() {
+    let mut g_parts = Scratch::new(scratch);
+    let mut g_roles = Scratch::new(scratch);
+    for &fi in geometry.tri_fabric.iter() {
         push(&mut g_parts, PartId(2))?;
-        push(&mut g_roles, MaterialRole(fi as u32))?;
+        push(&mut g_roles, MaterialRole(u32::from(fi)))?;
     }
 
-    let mut scene_parts = Vec::new_in(scratch);
+    let mut scene_parts = Scratch::new(scratch);
     for (positions, normals, triangles, parts, roles) in [
-        (&b_p, &b_n, &b_t, &b_parts, &b_roles),
-        (&bt_p, &bt_n, &bt_t, &bt_parts, &bt_roles),
-        (&g_p, &g_n, &garment.triangles, &g_parts, &g_roles),
+        (b_p.as_slice(), b_n.as_slice(), b_t.as_slice(), b_parts.as_slice(), b_roles.as_slice()),
+        (bt_p.as_slice(), bt_n.as_slice(), bt_t.as_slice(), bt_parts.as_slice(), bt_roles.as_slice()),
+        (g_p.as_slice(), g_n.as_slice(), geometry.triangles.as_slice(), g_parts.as_slice(), g_roles.as_slice()),
     ] {
         if triangles.is_empty() {
             continue;
@@ -139,10 +168,13 @@ pub fn render_studio_preview_png<'a>(
             roles,
             creases: &[],
         })
-        .map_err(|_| PreviewError::MeshShape)?;
+        .map_err(PreviewError::MeshShape)?;
         push(&mut scene_parts, MeshScenePart { mesh: mv, parent: None, transform: Transform::IDENTITY, tint_override: None })?;
     }
 
+    if scene_parts.as_slice().is_empty() {
+        return Err(PreviewError::Invalid("empty preview scene"));
+    }
     let (eye, target, fov_deg) = match angle {
         StudioAngle::FrontFull => ([0.0, 0.96, -2.65], [0.0, 0.92, 0.0], 38.0),
         StudioAngle::BackFull => ([0.0, 0.96, 2.65], [0.0, 0.92, 0.0], 38.0),
@@ -150,8 +182,8 @@ pub fn render_studio_preview_png<'a>(
         StudioAngle::LowerFront => ([0.22, 0.56, -1.55], [0.0, 0.50, 0.0], 36.0),
     };
     let view = View {
-        eye: [Length::m(eye[0]), Length::m(eye[1]), Length::m(eye[2])],
-        target: [Length::m(target[0]), Length::m(target[1]), Length::m(target[2])],
+        eye: eye.map(Length::m),
+        target: target.map(Length::m),
         up: [0.0, 1.0, 0.0],
         projection: Projection::Perspective { fov: Angle::degrees(fov_deg) },
         width,
@@ -174,8 +206,8 @@ pub fn render_studio_preview_png<'a>(
         ..
     };
     let pic = render_mesh_scene(
-        &scene_parts,
-        &materials,
+        scene_parts.as_slice(),
+        materials.as_slice(),
         view,
         MeshPictureOpts {
             alloc: scratch,
@@ -191,16 +223,18 @@ pub fn render_studio_preview_png<'a>(
     )
     .map_err(PreviewError::Picture)?;
 
-    let img = Image { width: pic.width, height: pic.height, kind: PngKind::Rgba8, pixels: &pic.pixels };
-    let png_bytes = png(
-        img,
-        PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc, scratch },
-    )
-    .map_err(|_| PreviewError::Png)?;
-    Ok(png_bytes)
+    pic.png(PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc, scratch })
+        .map_err(PreviewError::Png)
 }
 
-#[allow(clippy::type_complexity)]
+fn preview_point(p: Vec3) -> Result<P3, PreviewError> {
+    let point = [p.x, p.y, p.z].map(crate::narrow_f32);
+    if !point.iter().all(|x| x.is_finite()) {
+        return Err(PreviewError::Invalid("non-finite preview coordinate"));
+    }
+    Ok(point)
+}
+
 fn to_mesh_columns<'a>(
     pos: &[Vec3],
     tris: &[[u32; 3]],
@@ -209,40 +243,46 @@ fn to_mesh_columns<'a>(
     alloc: Alloc<'a>,
 ) -> Result<
     (
-        Vec<P3, Alloc<'a>>,
-        Vec<P3, Alloc<'a>>,
-        Vec<[u32; 3], Alloc<'a>>,
-        Vec<PartId, Alloc<'a>>,
-        Vec<MaterialRole, Alloc<'a>>,
+        Scratch<'a, P3>,
+        Scratch<'a, P3>,
+        Scratch<'a, [u32; 3]>,
+        Scratch<'a, PartId>,
+        Scratch<'a, MaterialRole>,
     ),
     PreviewError,
 > {
-    let mut p_out = Vec::new_in(alloc);
-    let mut n_acc = Vec::new_in(alloc);
+    let mut p_out = Scratch::new(alloc);
+    let mut n_acc = Scratch::new(alloc);
     for &p in pos {
-        push(&mut p_out, [p.x as f32, p.y as f32, p.z as f32])?;
+        push(&mut p_out, preview_point(p)?)?;
         push(&mut n_acc, Vec3::ZERO)?;
     }
-    let mut t_out = Vec::new_in(alloc);
-    let mut parts = Vec::new_in(alloc);
-    let mut roles = Vec::new_in(alloc);
+    let mut t_out = Scratch::new(alloc);
+    let mut parts = Scratch::new(alloc);
+    let mut roles = Scratch::new(alloc);
     for &[a, b, c] in tris {
-        let pa = pos[a as usize];
-        let pb = pos[b as usize];
-        let pc = pos[c as usize];
+        let [ia, ib, ic] = [a, b, c].map(blaze_int::idx);
+        let bad_vertex = PreviewError::Invalid("body or boot triangle vertex");
+        let pa = *pos.get(ia).ok_or(bad_vertex)?;
+        let pb = *pos.get(ib).ok_or(bad_vertex)?;
+        let pc = *pos.get(ic).ok_or(bad_vertex)?;
         let fnrm = (pb - pa).cross(pc - pa);
-        n_acc[a as usize] = n_acc[a as usize] + fnrm;
-        n_acc[b as usize] = n_acc[b as usize] + fnrm;
-        n_acc[c as usize] = n_acc[c as usize] + fnrm;
+        for i in [ia, ib, ic] {
+            let normal = n_acc.as_mut_slice().get_mut(i).ok_or(bad_vertex)?;
+            *normal = *normal + fnrm;
+        }
         push(&mut t_out, [a, b, c])?;
         push(&mut parts, part)?;
         push(&mut roles, role)?;
     }
-    let mut n_out = Vec::new_in(alloc);
-    for n in n_acc.iter() {
+    let mut n_out = Scratch::new(alloc);
+    for n in n_acc.as_slice().iter() {
         let l = n.length();
+        if !l.is_finite() {
+            return Err(PreviewError::Invalid("non-finite body or boot normal"));
+        }
         let u = if l > 1e-12 { *n * (1.0 / l) } else { Vec3::new(0.0, 1.0, 0.0) };
-        push(&mut n_out, [u.x as f32, u.y as f32, u.z as f32])?;
+        push(&mut n_out, preview_point(u)?)?;
     }
     Ok((p_out, n_out, t_out, parts, roles))
 }

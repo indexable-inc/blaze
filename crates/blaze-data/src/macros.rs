@@ -18,7 +18,7 @@
 ///   is not moved: numbers, `&str`, `String`s, `Option`s (`None` is null), slices, arrays,
 ///   `Vec`s, `Value`s and `Map`s (copied into the allocator);
 /// - a key that is one token: a literal (`"a"`), a variable, or a parenthesised expression
-///   (`(format_in!(a, "{x}"))`), anything with `AsRef<str>`;
+///   (`(blaze_own::text::format(a, core::format_args!("{x}")))`), anything with `AsRef<str>`;
 /// - commas between, and one trailing comma.
 ///
 /// A later key replaces an earlier one, keeping the first one's place. An element that starts
@@ -29,13 +29,9 @@
 macro_rules! value {
     (in $alloc:expr; $($tt:tt)+) => {{
         let alloc = $alloc;
-        $crate::__value!(alloc; $($tt)+)
+        $crate::value!(alloc; $($tt)+)
     }};
-}
 
-#[macro_export]
-#[doc(hidden)]
-macro_rules! __value {
     // A list's elements, munched one at a time into `[$($done,)*]`.
     (@list $a:ident [$($done:expr,)*]) => {
         $crate::Value::List($crate::__private::Vec::from_array_in(
@@ -44,65 +40,65 @@ macro_rules! __value {
         ))
     };
     (@list $a:ident [$($done:expr,)*] null $($rest:tt)*) => {
-        $crate::__value!(@list_next $a [$($done,)* $crate::Value::Null,] $($rest)*)
+        $crate::value!(@list_next $a [$($done,)* $crate::Value::Null,] $($rest)*)
     };
     (@list $a:ident [$($done:expr,)*] true $($rest:tt)*) => {
-        $crate::__value!(@list_next $a [$($done,)* $crate::Value::Bool(true),] $($rest)*)
+        $crate::value!(@list_next $a [$($done,)* $crate::Value::Bool(true),] $($rest)*)
     };
     (@list $a:ident [$($done:expr,)*] false $($rest:tt)*) => {
-        $crate::__value!(@list_next $a [$($done,)* $crate::Value::Bool(false),] $($rest)*)
+        $crate::value!(@list_next $a [$($done,)* $crate::Value::Bool(false),] $($rest)*)
     };
     (@list $a:ident [$($done:expr,)*] [$($inner:tt)*] $($rest:tt)*) => {
-        $crate::__value!(@list_next $a [$($done,)* $crate::__value!($a; [$($inner)*]),] $($rest)*)
+        $crate::value!(@list_next $a [$($done,)* $crate::value!($a; [$($inner)*]),] $($rest)*)
     };
     (@list $a:ident [$($done:expr,)*] {$($inner:tt)*} $($rest:tt)*) => {
-        $crate::__value!(@list_next $a [$($done,)* $crate::__value!($a; {$($inner)*}),] $($rest)*)
+        $crate::value!(@list_next $a [$($done,)* $crate::value!($a; {$($inner)*}),] $($rest)*)
     };
     (@list $a:ident [$($done:expr,)*] $next:expr, $($rest:tt)*) => {
-        $crate::__value!(@list $a [$($done,)* $crate::__value!($a; $next),] $($rest)*)
+        $crate::value!(@list $a [$($done,)* $crate::value!($a; $next),] $($rest)*)
     };
     (@list $a:ident [$($done:expr,)*] $last:expr) => {
-        $crate::__value!(@list $a [$($done,)* $crate::__value!($a; $last),])
+        $crate::value!(@list $a [$($done,)* $crate::value!($a; $last),])
     };
     (@list_next $a:ident [$($done:expr,)*]) => {
-        $crate::__value!(@list $a [$($done,)*])
+        $crate::value!(@list $a [$($done,)*])
     };
     (@list_next $a:ident [$($done:expr,)*] , $($rest:tt)*) => {
-        $crate::__value!(@list $a [$($done,)*] $($rest)*)
+        $crate::value!(@list $a [$($done,)*] $($rest)*)
     };
 
     // A map's entries, inserted one at a time into `$m`.
     (@map $a:ident $m:ident) => {};
     (@map $a:ident $m:ident $k:tt : null $($rest:tt)*) => {
         $crate::__private::insert(&mut $m, &$k, $crate::Value::Null, &$a);
-        $crate::__value!(@map_next $a $m $($rest)*);
+        $crate::value!(@map_next $a $m $($rest)*);
     };
     (@map $a:ident $m:ident $k:tt : true $($rest:tt)*) => {
         $crate::__private::insert(&mut $m, &$k, $crate::Value::Bool(true), &$a);
-        $crate::__value!(@map_next $a $m $($rest)*);
+        $crate::value!(@map_next $a $m $($rest)*);
     };
     (@map $a:ident $m:ident $k:tt : false $($rest:tt)*) => {
         $crate::__private::insert(&mut $m, &$k, $crate::Value::Bool(false), &$a);
-        $crate::__value!(@map_next $a $m $($rest)*);
+        $crate::value!(@map_next $a $m $($rest)*);
     };
     (@map $a:ident $m:ident $k:tt : [$($inner:tt)*] $($rest:tt)*) => {
-        $crate::__private::insert(&mut $m, &$k, $crate::__value!($a; [$($inner)*]), &$a);
-        $crate::__value!(@map_next $a $m $($rest)*);
+        $crate::__private::insert(&mut $m, &$k, $crate::value!($a; [$($inner)*]), &$a);
+        $crate::value!(@map_next $a $m $($rest)*);
     };
     (@map $a:ident $m:ident $k:tt : {$($inner:tt)*} $($rest:tt)*) => {
-        $crate::__private::insert(&mut $m, &$k, $crate::__value!($a; {$($inner)*}), &$a);
-        $crate::__value!(@map_next $a $m $($rest)*);
+        $crate::__private::insert(&mut $m, &$k, $crate::value!($a; {$($inner)*}), &$a);
+        $crate::value!(@map_next $a $m $($rest)*);
     };
     (@map $a:ident $m:ident $k:tt : $v:expr, $($rest:tt)*) => {
-        $crate::__private::insert(&mut $m, &$k, $crate::__value!($a; $v), &$a);
-        $crate::__value!(@map $a $m $($rest)*);
+        $crate::__private::insert(&mut $m, &$k, $crate::value!($a; $v), &$a);
+        $crate::value!(@map $a $m $($rest)*);
     };
     (@map $a:ident $m:ident $k:tt : $v:expr) => {
-        $crate::__private::insert(&mut $m, &$k, $crate::__value!($a; $v), &$a);
+        $crate::__private::insert(&mut $m, &$k, $crate::value!($a; $v), &$a);
     };
     (@map_next $a:ident $m:ident) => {};
     (@map_next $a:ident $m:ident , $($rest:tt)*) => {
-        $crate::__value!(@map $a $m $($rest)*);
+        $crate::value!(@map $a $m $($rest)*);
     };
 
     // One value.
@@ -118,14 +114,14 @@ macro_rules! __value {
         $crate::__private::of(&$a, $crate::Value::Bool(false))
     };
     ($a:ident; [$($inner:tt)*]) => {
-        $crate::__value!(@list $a [] $($inner)*)
+        $crate::value!(@list $a [] $($inner)*)
     };
     ($a:ident; {}) => {
         $crate::Value::Map($crate::Map::new_in(::core::clone::Clone::clone(&$a)))
     };
     ($a:ident; {$($inner:tt)+}) => {{
         let mut map = $crate::Map::new_in(::core::clone::Clone::clone(&$a));
-        $crate::__value!(@map $a map $($inner)*);
+        $crate::value!(@map $a map $($inner)*);
         $crate::Value::Map(map)
     }};
     ($a:ident; $other:expr) => {

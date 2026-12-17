@@ -9,7 +9,10 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
+use crate::error::{CheckError, table_alloc};
 
 use crate::body::{BodyView, Expr, Lit};
 use crate::ids::ExprId;
@@ -18,52 +21,99 @@ use crate::ids::ExprId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ExprArchetype {
-    Missing = 0,
-    Lit = 1,
-    Local = 2,
-    Path = 3,
-    Paren = 4,
-    Block = 5,
-    If = 6,
-    Let = 7,
-    Match = 8,
-    Loop = 9,
-    Break = 10,
-    Continue = 11,
-    Return = 12,
-    Become = 13,
-    Call = 14,
-    MethodCall = 15,
-    Field = 16,
-    TupleField = 17,
-    Unary = 18,
-    Binary = 19,
-    Assign = 20,
-    AssignOp = 21,
-    Ref = 22,
-    Cast = 23,
-    Tuple = 24,
-    Array = 25,
-    Repeat = 26,
-    Struct = 27,
-    Record = 28,
-    Index = 29,
-    Closure = 30,
-    FormatArgs = 31,
-    Await = 32,
-    Do = 33,
-    Defer = 34,
-    AsyncBlock = 35,
-    Underscore = 36,
-    OffsetOf = 37,
-    RawRef = 38,
-    OutRef = 39,
-    ConstBlock = 40,
-    Asm = 41,
+    Missing,
+    Lit,
+    Local,
+    Path,
+    Paren,
+    Block,
+    If,
+    Let,
+    Match,
+    Loop,
+    Break,
+    Continue,
+    Return,
+    Become,
+    Call,
+    MethodCall,
+    Field,
+    TupleField,
+    Unary,
+    Binary,
+    Assign,
+    AssignOp,
+    Ref,
+    Cast,
+    Tuple,
+    Array,
+    Repeat,
+    Struct,
+    Record,
+    Index,
+    Closure,
+    FormatArgs,
+    Await,
+    Do,
+    Defer,
+    AsyncBlock,
+    Underscore,
+    OffsetOf,
+    RawRef,
+    OutRef,
+    ConstBlock,
+    Asm,
 }
 
 impl ExprArchetype {
-    pub(crate) const COUNT: usize = 42;
+    pub(crate) const COUNT: usize = Self::Asm.index() + 1;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Missing => 0,
+            Self::Lit => 1,
+            Self::Local => 2,
+            Self::Path => 3,
+            Self::Paren => 4,
+            Self::Block => 5,
+            Self::If => 6,
+            Self::Let => 7,
+            Self::Match => 8,
+            Self::Loop => 9,
+            Self::Break => 10,
+            Self::Continue => 11,
+            Self::Return => 12,
+            Self::Become => 13,
+            Self::Call => 14,
+            Self::MethodCall => 15,
+            Self::Field => 16,
+            Self::TupleField => 17,
+            Self::Unary => 18,
+            Self::Binary => 19,
+            Self::Assign => 20,
+            Self::AssignOp => 21,
+            Self::Ref => 22,
+            Self::Cast => 23,
+            Self::Tuple => 24,
+            Self::Array => 25,
+            Self::Repeat => 26,
+            Self::Struct => 27,
+            Self::Record => 28,
+            Self::Index => 29,
+            Self::Closure => 30,
+            Self::FormatArgs => 31,
+            Self::Await => 32,
+            Self::Do => 33,
+            Self::Defer => 34,
+            Self::AsyncBlock => 35,
+            Self::Underscore => 36,
+            Self::OffsetOf => 37,
+            Self::RawRef => 38,
+            Self::OutRef => 39,
+            Self::ConstBlock => 40,
+            Self::Asm => 41,
+        }
+    }
 
     #[inline]
     pub(crate) const fn of(expr: &Expr) -> Self {
@@ -116,57 +166,74 @@ impl ExprArchetype {
 
 /// Contiguous CSR archetype table (`Buckets<ExprId>`) plus packed `Lit` payload column for
 /// homogeneous batch sweeps over a body's `Expr` table.
-pub(crate) struct ExprBuckets<'a> {
+#[blaze::linear]
+pub(crate) struct ExprBuckets {
     offsets: [u32; ExprArchetype::COUNT + 1],
-    entries: Vec<ExprId, Alloc<'a>>,
+    entries: Vec<ExprId>,
     /// Packed `Lit` payloads parallel to `self.of(ExprArchetype::Lit)` (Enum-SoA payload column).
-    lit_payloads: Vec<Lit, Alloc<'a>>,
+    lit_payloads: Vec<Lit>,
 }
 
-impl<'a> ExprBuckets<'a> {
+impl DropWith<Alloc<'_>> for ExprBuckets {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.entries.drop_with(alloc);
+        self.lit_payloads.drop_with(alloc);
+    }
+}
+
+impl ExprBuckets {
     /// Partitions `body.exprs` into contiguous ascending-`ExprId` archetype slices in two linear
     /// passes (`O(exprs)` total, 1 slab allocation for `entries`).
-    pub(crate) fn build(body: &BodyView<'_>, alloc: Alloc<'a>) -> Self {
-        let n = body.exprs.len();
+    pub(crate) fn build<'a>(body: &BodyView<'_>, alloc: Alloc<'a>) -> Result<crate::zir::Guarded<'a, Self>, CheckError> {
+        // Machine construction checks the expression count before building columns.
+        // Enumerate in the same ID domain as the CSR offsets.
+        let exprs = body.exprs.iter().zip(0..u32::MAX);
         let mut counts = [0u32; ExprArchetype::COUNT];
-        for expr in body.exprs.iter() {
-            let tag = ExprArchetype::of(expr) as usize;
-            counts[tag] = counts[tag].saturating_add(1);
+        for (expr, _) in exprs.clone() {
+            let tag = ExprArchetype::of(expr).index();
+            if let Some(count) = counts.get_mut(tag) {
+                *count += 1;
+            }
         }
         let mut offsets = [0u32; ExprArchetype::COUNT + 1];
         let mut acc = 0u32;
-        for tag in 0..ExprArchetype::COUNT {
-            offsets[tag] = acc;
-            acc = acc.saturating_add(counts[tag]);
+        for (end, &count) in offsets.iter_mut().skip(1).zip(counts.iter()) {
+            acc += count;
+            *end = acc;
         }
-        offsets[ExprArchetype::COUNT] = acc;
 
-        let mut entries = Vec::with_capacity_in(n, alloc);
-        entries.resize(n, ExprId(0));
-        let lit_count = counts[ExprArchetype::Lit as usize] as usize;
-        let mut lit_payloads = Vec::with_capacity_in(lit_count, alloc);
+        let n = idx(acc);
+        let mut entries = crate::scratch_vec(alloc);
+        with alloc = alloc { entries.try_resize(n, ExprId(0)) }.map_err(table_alloc)?;
+        let lit_count = counts.get(ExprArchetype::Lit.index()).copied().map(idx).unwrap_or(0);
+        let mut lit_payloads = crate::scratch_vec(alloc);
+        with alloc = alloc { lit_payloads.try_reserve_exact(lit_count) }.map_err(table_alloc)?;
         let mut cursors = offsets;
-        for (i, expr) in body.exprs.iter().enumerate() {
-            let tag = ExprArchetype::of(expr) as usize;
-            let dst = cursors[tag] as usize;
-            if dst < entries.len() {
-                entries[dst] = ExprId(i as u32);
-                cursors[tag] += 1;
-            }
-            if let Expr::Lit(lit) = *expr {
-                lit_payloads.push(lit);
+        for (expr, i) in exprs {
+            let tag = ExprArchetype::of(expr).index();
+            if let Some(cursor) = cursors.get_mut(tag) {
+                if let Some(dst) = entries.get_mut(idx(*cursor)) {
+                    *dst = ExprId(i);
+                    *cursor += 1;
+                    if let Expr::Lit(lit) = *expr {
+                        with alloc = alloc { lit_payloads.try_push(lit) }.map_err(|r| table_alloc(r.why))?;
+                    }
+                }
             }
         }
-        Self { offsets, entries, lit_payloads }
+        Ok(crate::zir::Guarded::new(Self {
+            offsets,
+            entries: LinearGuard::dismiss(entries),
+            lit_payloads: LinearGuard::dismiss(lit_payloads),
+        }, alloc))
     }
 
     /// Ascending-`ExprId` slice of every expression belonging to `kind`.
     #[inline]
     pub(crate) fn of(&self, kind: ExprArchetype) -> &[ExprId] {
-        let tag = kind as usize;
-        let lo = self.offsets[tag] as usize;
-        let hi = self.offsets[tag + 1] as usize;
-        &self.entries[lo..hi]
+        let tag = kind.index();
+        let Some(&[lo, hi]) = self.offsets.get(tag..=tag + 1) else { return &[] };
+        self.entries.get(idx(lo)..idx(hi)).unwrap_or_default()
     }
 
     /// Packed `(ExprId, Lit)` parallel columns for tight homogeneous literal batch sweeps.
@@ -178,8 +245,7 @@ impl<'a> ExprBuckets<'a> {
     /// `O(1)` check whether any expression of `kind` exists in the body.
     #[inline]
     pub(crate) fn has(&self, kind: ExprArchetype) -> bool {
-        let tag = kind as usize;
-        self.offsets[tag] < self.offsets[tag + 1]
+        !self.of(kind).is_empty()
     }
 
     /// Merges two ascending-`ExprId` archetype slices in exact ascending `ExprId` order
@@ -191,22 +257,18 @@ impl<'a> ExprBuckets<'a> {
         b: ExprArchetype,
         mut f: impl FnMut(ExprId) -> Result<(), E>,
     ) -> Result<(), E> {
-        let sa = self.of(a);
-        let sb = self.of(b);
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < sa.len() && j < sb.len() {
-            if sa[i].0 <= sb[j].0 {
-                f(sa[i])?;
-                i += 1;
+        let mut sa = self.of(a);
+        let mut sb = self.of(b);
+        while let (Some((&x, xs)), Some((&y, ys))) = (sa.split_first(), sb.split_first()) {
+            if x.0 <= y.0 {
+                f(x)?;
+                sa = xs;
             } else {
-                f(sb[j])?;
-                j += 1;
+                f(y)?;
+                sb = ys;
             }
         }
-        for &e in &sa[i..] {
-            f(e)?;
-        }
-        for &e in &sb[j..] {
+        for &e in sa.iter().chain(sb) {
             f(e)?;
         }
         Ok(())
@@ -217,6 +279,6 @@ impl<'a> ExprBuckets<'a> {
     #[inline]
     pub(crate) fn closure_ordinal(&self, e: ExprId) -> u32 {
         let closures = self.of(ExprArchetype::Closure);
-        closures.partition_point(|&c| c.0 < e.0) as u32
+        u32::try_from(closures.partition_point(|&c| c.0 < e.0)).unwrap_or(u32::MAX)
     }
 }

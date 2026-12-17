@@ -105,7 +105,8 @@ fn lcp(a: &[u8], b: &[u8]) -> usize {
 /// `v` as minimal LEB128 (blaze-leb128, the one home).
 fn put_varint(out: &mut Vec<u8>, v: u32) -> Result<(), EncError> using alloc: Alloc<'_> {
     let (bytes, n) = blaze_leb128::encode_u64(u64::from(v));
-    out.put(&bytes[..n])
+    let encoded = bytes.get(..n).ok_or(EncError::Corrupt { what: "invalid encoded length", at: out.len() })?;
+    out.put(encoded)
 }
 
 /// The LEB128 length at `*at`, before `end`: minimal, at most 5 bytes, a `u32`; else the
@@ -125,16 +126,15 @@ fn read_varint(data: &[u8], at: &mut usize, end: usize, base: usize) -> Result<u
         LebError::NotShortest { len, .. } => corrupt("a length not in its fewest bytes", start + len - 1),
         LebError::Overflow | LebError::PlaceTooSmall { .. } => past(),
     })?;
-    let v = u32::try_from(wide).map_err(|_| past())?;
+    let Ok(v) = u32::try_from(wide) else { return Err(past()) };
     *at = start + read;
     Ok(v)
 }
 
 /// The LEB128 length at `*at` of a column [`FrontView::open`] checked.
-#[inline]
-fn varint_at(data: &[u8], at: &mut usize) -> usize {
-    let v = blaze_leb128::read_u32(data, at).expect("a length `FrontView::open` checked");
-    blaze_int::idx(v)
+#[inline(always)]
+fn varint_at(data: &[u8], at: &mut usize) -> Result<usize, EncError> {
+    read_varint(data, at, data.len(), 0).map(blaze_int::idx)
 }
 
 /// Appends `strs`, sorted by bytes and each once, as a front-coded column; refuses the first
@@ -144,18 +144,18 @@ pub fn encode_front(strs: &[&[u8]], out: &mut Vec<u8>) -> Result<usize, FrontErr
     let n = strs.len();
     let count = len32(n, "a front-coded column")?;
     let mut longest = 0usize;
-    for (i, pair) in strs.windows(2).enumerate() {
-        match pair[0].cmp(pair[1]) {
+    for (i, (&before, &after)) in strs.iter().zip(strs.iter().skip(1)).enumerate() {
+        match before.cmp(after) {
             core::cmp::Ordering::Less => {}
             core::cmp::Ordering::Equal => return Err(FrontError::NotIncreasing { index: i + 1, duplicate: true }),
             core::cmp::Ordering::Greater => return Err(FrontError::NotIncreasing { index: i + 1, duplicate: false }),
         }
     }
     for s in strs {
-        len32(s.len(), "a front-coded string")?;
+        let _ = len32(s.len(), "a front-coded string")?;
         longest = longest.max(s.len());
     }
-    let buckets = n.div_ceil(BUCKET);
+    let buckets = super::groups(n, BUCKET);
     let start = out.len();
     out.put(&[KIND_FRONT])?;
     out.put(&count.to_le_bytes())?;
@@ -167,22 +167,24 @@ pub fn encode_front(strs: &[&[u8]], out: &mut Vec<u8>) -> Result<usize, FrontErr
         out.put(&[0; 4])?;
     }
     let data_at = out.len();
-    for (i, s) in strs.iter().enumerate() {
+    let mut previous: &[u8] = &[];
+    for (i, &s) in strs.iter().enumerate() {
         // Each length was checked to fit a u32 above, and a shared prefix is no longer.
         if i % BUCKET == 0 {
             let at = len32(out.len() - data_at, "a front-coded column's buckets")?;
-            patch32(out, starts_at + 4 * (i / BUCKET), at);
+            patch32(out, starts_at + 4 * (i / BUCKET), at)?;
             put_varint(out, len32(s.len(), "a front-coded string")?)?;
             out.put(s)?;
         } else {
-            let shared = lcp(strs[i - 1], s);
+            let shared = lcp(previous, s);
             put_varint(out, len32(shared, "a shared prefix")?)?;
             put_varint(out, len32(s.len() - shared, "a front-coded string")?)?;
-            out.put(&s[shared..])?;
+            out.put(s.get(shared..).ok_or(EncError::Corrupt { what: "invalid prefix", at: i })?)?;
         }
+        previous = s;
     }
     let data_len = len32(out.len() - data_at, "a front-coded column's buckets")?;
-    patch32(out, data_len_at, data_len);
+    patch32(out, data_len_at, data_len)?;
     Ok(out.len() - start)
 }
 
@@ -212,7 +214,7 @@ impl Entry {
 pub struct FrontView<'a> {
     count: usize,
     longest: usize,
-    starts: &'a [u8],
+    starts: &'a [[u8; 4]],
     data: &'a [u8],
 }
 
@@ -226,22 +228,27 @@ impl<'a> FrontView<'a> {
         let count = blaze_int::idx(read32(bytes, 1, "a front-coded column's count")?);
         let longest = blaze_int::idx(read32(bytes, 5, "a front-coded column's longest string")?);
         let data_len = blaze_int::idx(read32(bytes, 9, "a front-coded column's buckets' size")?);
-        let buckets = count.div_ceil(BUCKET);
+        let buckets = super::groups(count, BUCKET);
         let data_at = HEADER + 4 * buckets;
-        let size = data_at.saturating_add(data_len);
+        let size = data_at.checked_add(data_len)
+            .ok_or(corrupt("a front-coded column's size exceeds the address space", 9))?;
         if bytes.len() < size {
             return Err(corrupt("a front-coded column shorter than its header says", bytes.len()));
         }
         if bytes.len() > size {
             return Err(corrupt("bytes after the column", size));
         }
-        let view = FrontView { count, longest, starts: &bytes[HEADER..data_at], data: &bytes[data_at..] };
+        let offsets = bytes.get(HEADER..data_at).ok_or(corrupt("truncated offsets", HEADER))?;
+        let starts = blaze_own::pod::cast_slice::<u8, [u8; 4]>(offsets)
+            .map_err(|cause| EncError::Table { what: "bucket offsets", at: HEADER, cause })?;
+        let data = bytes.get(data_at..).ok_or(corrupt("missing buckets", data_at))?;
+        let view = FrontView { count, longest, starts, data };
         if count == 0 && data_len != 0 {
             return Err(corrupt("buckets in a column of no string", 9));
         }
         let mut before = 0usize;
         for b in 0..buckets {
-            let at = blaze_int::idx(read32(view.starts, 4 * b, "a bucket's start")?);
+            let at = view.start(b)?;
             if (b == 0 && at != 0) || (b > 0 && at <= before) || at >= data_len {
                 return Err(corrupt("a bucket's start past the end or not past the one before", HEADER + 4 * b));
             }
@@ -249,7 +256,8 @@ impl<'a> FrontView<'a> {
         }
         let mut seen_longest = 0usize;
         for b in 0..buckets {
-            let (mut at, end) = view.bucket(b);
+            let mut at = view.start(b)?;
+            let end = if b + 1 < buckets { view.start(b + 1)? } else { data_len };
             let mut previous = 0usize;
             for k in 0..view.bucket_len(b) {
                 let shared = if k == 0 { 0 } else { blaze_int::idx(read_varint(view.data, &mut at, end, data_at)?) };
@@ -287,48 +295,43 @@ impl<'a> FrontView<'a> {
         self.longest
     }
 
-    fn buckets(&self) -> usize {
-        self.count.div_ceil(BUCKET)
-    }
-
     fn bucket_len(&self, b: usize) -> usize {
         (self.count - b * BUCKET).min(BUCKET)
     }
 
-    /// Bucket `b`'s bytes: where in the buckets it starts and ends.
-    fn bucket(&self, b: usize) -> (usize, usize) {
-        let start_of = |b: usize| {
-            let mut word = [0u8; 4];
-            word.copy_from_slice(&self.starts[4 * b..4 * b + 4]);
-            blaze_int::idx(u32::from_le_bytes(word))
-        };
-        let end = if b + 1 < self.buckets() { start_of(b + 1) } else { self.data.len() };
-        (start_of(b), end)
+    #[inline(always)]
+    fn start(&self, b: usize) -> Result<usize, EncError> {
+        // The checked directory holds exactly four bytes per bucket.
+        let bytes = self.starts.get(b).ok_or(EncError::Corrupt { what: "missing bucket offset", at: HEADER })?;
+        Ok(blaze_int::idx(u32::from_le_bytes(*bytes)))
     }
 
     /// Bucket `b`'s first string, where it lies.
-    fn head(&self, b: usize) -> &'a [u8] {
-        let (mut at, _) = self.bucket(b);
-        let len = varint_at(self.data, &mut at);
-        &self.data[at..at + len]
+    fn head(&self, b: usize) -> Result<&'a [u8], EncError> {
+        let mut at = self.start(b)?;
+        let len = varint_at(self.data, &mut at)?;
+        self.data.get(at..at + len).ok_or(EncError::Corrupt { what: "truncated bucket head", at })
     }
 
     /// String `i` (below `len`), copied into `buf`: refused by [`EncError::Buffer`] when `buf`
     /// is shorter than it, nothing cut. Reads one bucket, writing the pieces from the last
     /// entry back, so no string before it in the bucket is built (one longer than `buf` may
     /// be there).
+    #[inline(always)]
     pub fn get<'b>(&self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
-        assert!(i < self.count, "blaze_columns::enc::front: string {i} of a column of {}", self.count);
+        if i >= self.count {
+            return Err(EncError::Corrupt { what: "a string past the front-coded column's count", at: 1 });
+        }
         let (b, k) = (i / BUCKET, i % BUCKET);
         let mut entries = [Entry::EMPTY; BUCKET];
-        let (mut at, _) = self.bucket(b);
+        let mut at = self.start(b)?;
         for (j, entry) in entries.iter_mut().enumerate().take(k + 1) {
-            let shared = if j == 0 { 0 } else { varint_at(self.data, &mut at) };
-            let rest_len = varint_at(self.data, &mut at);
+            let shared = if j == 0 { 0 } else { varint_at(self.data, &mut at)? };
+            let rest_len = varint_at(self.data, &mut at)?;
             *entry = Entry { shared, rest_at: at, rest_len };
             at += rest_len;
         }
-        let need = entries[k].len();
+        let need = entries.get(k).ok_or(EncError::Corrupt { what: "missing bucket entry", at })?.len();
         if buf.len() < need {
             return Err(EncError::Buffer { index: i, need, have: buf.len() });
         }
@@ -336,76 +339,81 @@ impl<'a> FrontView<'a> {
         // shared prefix; `end` never passes string `j`'s length, as `open` checked every shared
         // prefix against the string before.
         let mut end = need;
-        for entry in entries[..=k].iter().rev() {
+        for entry in entries.iter().take(k + 1).rev() {
             if entry.shared < end {
                 let len = end - entry.shared;
-                buf[entry.shared..end].copy_from_slice(&self.data[entry.rest_at..entry.rest_at + len]);
+                let rest = self.data.get(entry.rest_at..entry.rest_at + len)
+                    .ok_or(EncError::Corrupt { what: "truncated string suffix", at: entry.rest_at })?;
+                let have = buf.len();
+                buf.get_mut(entry.shared..end).ok_or(EncError::Buffer { index: i, need, have })?
+                    .copy_from_slice(rest);
                 end = entry.shared;
             }
             if end == 0 {
                 break;
             }
         }
-        Ok(&buf[..need])
+        buf.get(..need).ok_or(EncError::Buffer { index: i, need, have: buf.len() })
     }
 
     /// The index of `key`, or where it would go: a binary search of the buckets' first strings
     /// compared where they lie, then one bucket scanned keeping only how much of `key` the
     /// string so far matches (each entry's shared prefix says the rest, comparing only the
     /// bytes it adds). Nothing is decoded or copied.
-    pub fn find(&self, key: &[u8]) -> Result<usize, usize> {
-        let (mut low, mut high) = (0usize, self.buckets());
+    /// The inner result follows slice binary search. A decoding error is independent of a miss.
+    pub fn find(&self, key: &[u8]) -> Result<Result<usize, usize>, EncError> {
+        let (mut low, mut high) = (0usize, self.starts.len());
         while low < high {
             let mid = low + (high - low) / 2;
-            if self.head(mid) <= key {
+            if self.head(mid)? <= key {
                 low = mid + 1;
             } else {
                 high = mid;
             }
         }
         if low == 0 {
-            return Err(0);
+            return Ok(Err(0));
         }
         let b = low - 1;
-        let head = self.head(b);
+        let head = self.head(b)?;
         if head == key {
-            return Ok(b * BUCKET);
+            return Ok(Ok(b * BUCKET));
         }
         // The string before is less than `key` and matches its first `matched` bytes.
         let mut matched = lcp(head, key);
-        let (mut at, _) = self.bucket(b);
-        let head_len = varint_at(self.data, &mut at);
+        let mut at = self.start(b)?;
+        let head_len = varint_at(self.data, &mut at)?;
         at += head_len;
         let n = self.bucket_len(b);
         for k in 1..n {
             let i = b * BUCKET + k;
-            let shared = varint_at(self.data, &mut at);
-            let rest_len = varint_at(self.data, &mut at);
-            let rest = &self.data[at..at + rest_len];
+            let shared = varint_at(self.data, &mut at)?;
+            let rest_len = varint_at(self.data, &mut at)?;
+            let rest = self.data.get(at..at + rest_len).ok_or(EncError::Corrupt { what: "truncated suffix", at })?;
             at += rest_len;
             match shared.cmp(&matched) {
                 // It equals the string before past where that one and `key` part: still less.
                 core::cmp::Ordering::Greater => {}
                 // It parts from the string before, upward, where that one still matched `key`.
-                core::cmp::Ordering::Less => return Err(i),
+                core::cmp::Ordering::Less => return Ok(Err(i)),
                 core::cmp::Ordering::Equal => {
-                    let tail = &key[matched..];
+                    let tail = key.get(matched..).ok_or(EncError::Corrupt { what: "prefix past search key", at })?;
                     let l = lcp(rest, tail);
                     if l == rest.len() && l == tail.len() {
-                        return Ok(i);
+                        return Ok(Ok(i));
                     }
                     if l == tail.len() {
-                        return Err(i);
+                        return Ok(Err(i));
                     }
-                    if l == rest.len() || rest[l] < tail[l] {
+                    if rest.get(l) < tail.get(l) {
                         matched += l;
                     } else {
-                        return Err(i);
+                        return Ok(Err(i));
                     }
                 }
             }
         }
-        Err(b * BUCKET + n)
+        Ok(Err(b * BUCKET + n))
     }
 
     /// Every string in order, each written over the last in `buf` (at least
@@ -435,13 +443,20 @@ impl Walk<'_, '_> {
             return None;
         }
         let data = self.view.data;
-        let shared = if self.next % BUCKET == 0 { 0 } else { varint_at(data, &mut self.at) };
-        let rest_len = varint_at(data, &mut self.at);
+        let shared = if self.next % BUCKET == 0 {
+            0
+        } else {
+            let Ok(len) = varint_at(data, &mut self.at) else { return None };
+            len
+        };
+        let Ok(rest_len) = varint_at(data, &mut self.at) else { return None };
         // `shared + rest_len` is a string's length, never past `longest`, which `buf` holds.
-        self.buf[shared..shared + rest_len].copy_from_slice(&data[self.at..self.at + rest_len]);
+        let end = shared.checked_add(rest_len)?;
+        let rest = data.get(self.at..self.at.checked_add(rest_len)?)?;
+        self.buf.get_mut(shared..end)?.copy_from_slice(rest);
         self.at += rest_len;
         self.next += 1;
-        Some(&self.buf[..shared + rest_len])
+        self.buf.get(..end)
     }
 }
 
@@ -452,7 +467,7 @@ mod tests {
     //! refuses an unsorted or repeated string by index, `open` refuses damage by name, a short
     //! buffer is `EncError::Buffer`, and a path corpus codes under half of the plain column.
 
-    use std::{format, println, string::String, vec, vec::Vec};
+    use alloc::{format, string::String, vec, vec::Vec};
 
     use blaze_sim::{Config, Tape};
 
@@ -504,17 +519,17 @@ mod tests {
             let mut buf = vec![0u8; view.longest()];
             for (i, s) in strs.iter().enumerate() {
                 assert_eq!(view.get(i, &mut buf).expect("`longest` holds every string"), *s, "string {i}");
-                assert_eq!(view.find(s), Ok(i), "find of string {i}");
+                assert_eq!(view.find(s), Ok(Ok(i)), "find of string {i}");
                 let mut longer = s.to_vec();
                 longer.push(0);
-                assert_eq!(view.find(&longer), strs.binary_search(&longer.as_slice()), "{longer:?}");
+                assert_eq!(view.find(&longer), Ok(strs.binary_search(&longer.as_slice())), "{longer:?}");
                 if let Some((_, shorter)) = s.split_last() {
-                    assert_eq!(view.find(shorter), strs.binary_search(&shorter), "{shorter:?}");
+                    assert_eq!(view.find(shorter), Ok(strs.binary_search(&shorter)), "{shorter:?}");
                 }
             }
             let probes = tape.vec(0..=12, "probes", |t| t.vec(0..=26, "probe", byte));
             for probe in &probes {
-                assert_eq!(view.find(probe), strs.binary_search(&probe.as_slice()), "probe {probe:?}");
+                assert_eq!(view.find(probe), Ok(strs.binary_search(&probe.as_slice())), "probe {probe:?}");
             }
             let mut walk = view.walk(&mut buf).expect("`longest` holds every string");
             let mut i = 0;
@@ -541,19 +556,25 @@ mod tests {
         assert_eq!(with alloc = global() { encode_front(&across, &mut out) }, Err(FrontError::NotIncreasing { index: BUCKET, duplicate: false }));
     }
 
-    /// The empty set and a one-string set: 13 and 13 + 4 + 1 + len bytes; `find` before, at
-    /// and after the one string.
+    #[test]
+    fn broken_bucket_is_not_an_insertion_point() {
+        let starts = [0u32.to_le_bytes()];
+        let view = FrontView { count: 1, longest: 1, starts: &starts, data: &[1] };
+        assert_eq!(view.find(b"a"), Err(EncError::Corrupt { what: "truncated bucket head", at: 1 }));
+    }
+
+    /// Search before, at and after a single key, and in an empty set.
     #[test]
     fn empty_and_one_string_columns() {
         let empty = column(&[]);
         assert_eq!(empty.len(), HEADER);
         let view = FrontView::open(&empty).expect("the empty column opens");
-        assert_eq!((view.len(), view.find(b"a"), view.find(b"")), (0, Err(0), Err(0)));
+        assert_eq!((view.len(), view.find(b"a"), view.find(b"")), (0, Ok(Err(0)), Ok(Err(0))));
         let only: [&[u8]; 1] = [b"only"];
         let one = column(&only);
         assert_eq!(one.len(), HEADER + 4 + 1 + 4);
         let view = FrontView::open(&one).expect("a one-string column opens");
-        assert_eq!((view.find(b"a"), view.find(b"only"), view.find(b"z")), (Err(0), Ok(0), Err(1)));
+        assert_eq!((view.find(b"a"), view.find(b"only"), view.find(b"z")), (Ok(Err(0)), Ok(Ok(0)), Ok(Err(1))));
         let mut buf = [0u8; 4];
         assert_eq!(view.get(0, &mut buf), Ok(&b"only"[..]));
     }
@@ -659,7 +680,7 @@ mod tests {
         let mut buf = vec![0u8; view.longest()];
         for i in (0..strs.len()).step_by(97) {
             assert_eq!(view.get(i, &mut buf), Ok(strs[i]));
-            assert_eq!(view.find(strs[i]), Ok(i));
+            assert_eq!(view.find(strs[i]), Ok(Ok(i)));
         }
     }
 }

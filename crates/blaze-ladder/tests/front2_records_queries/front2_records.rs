@@ -76,6 +76,7 @@
 //! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs.
 
 
+use crate::test_assert::Must;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -500,7 +501,7 @@ fn heads_dump<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>) 
 /// A reader over `kept` alone: its log, its frame and itself live for the test (leaked: a
 /// `Records` borrows itself for its whole life).
 fn reader(keys: &'static [CrateItemKey], crate_names: &'static [&'static str], kept: Kept) -> (&'static Records<'static>, &'static blaze_mem::Frame) {
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the records reader's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the records reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, Alloc::global())));
     let load: &'static Kept = Box::leak(Box::new(kept));
     (Box::leak(Box::new(Records::new(keys, load, log, frame, Alloc::global()))), frame)
@@ -508,18 +509,18 @@ fn reader(keys: &'static [CrateItemKey], crate_names: &'static [&'static str], k
 
 #[test]
 fn records_answer_what_the_solved_names_answer() {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let position = |name: &str| crate_names.iter().position(|n| *n == name);
-    let core = position("core").expect("a crate named core");
+    let core = position("core").must("a crate named core");
     // The crates that can declare a lang item: the standard library's and the program's own.
     let lang_crates: Vec<usize> = [Some(0), Some(core), position("alloc"), position("std"), position("bstd"), position("blaze_std")].into_iter().flatten().collect();
 
@@ -543,7 +544,7 @@ fn records_answer_what_the_solved_names_answer() {
     let (kept, kept_planted, kept_no_core, chosen, root, solved_items, solved_langs, solved_impls, solved_candidates, kept_bodies, kept_bodies_planted, kept_question, kept_question_text, solved_bodies, (io, out_ty), solved_heads) = {
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         let root = names.root(0);
         let main = Paths { names: &names }.path(root, false, &["main"], Ns::Value).unwrap_or_else(|e| panic!("`main` from his crate root: {e}")).key;
@@ -631,7 +632,7 @@ fn records_answer_what_the_solved_names_answer() {
     // No record kept for core: a typed error naming the crate, never an empty answer taken
     // for a fact.
     let (bare, _) = reader(keys, crate_names, kept_no_core);
-    let sized = front.index.lang("sized").expect("core's `Sized`");
+    let sized = front.index.lang("sized").must("core's `Sized`");
     assert!(bare.text_of(sized).is_none(), "an item of a crate with no items record has no text");
     let filed: Vec<String> = bare.errors().iter().map(|e| e.to_string()).collect();
     let wanted = format!("no items record for crate `core` (crate {core})");
@@ -657,9 +658,7 @@ fn records_answer_what_the_solved_names_answer() {
         let errors: Vec<String> = body_records.errors().iter().map(|e| e.to_string()).collect();
         // The check scripts cut a panic's text: `FRONT2_RECORDS_DIFF` names a file for the whole
         // of what a failing body filed and of both outcomes.
-        if let Some(path) = std::env::var_os("FRONT2_RECORDS_DIFF")
-            && (!errors.is_empty() || got != solved_bodies[i])
-        {
+        if let Some(path) = std::env::var_os("FRONT2_RECORDS_DIFF").filter(|_| !errors.is_empty() || got != solved_bodies[i]) {
             // The heads the two stores hold differently, both texts: a read's digest that
             // differs is one of these.
             let mut heads = String::new();
@@ -691,7 +690,7 @@ fn records_answer_what_the_solved_names_answer() {
                 heads.push_str(&format!("HEADS: {} over records, {} solved\n", over_records.len(), solved.len()));
             }
             let whole = format!("body {i} ({key:x})\nFILED BY THE RECORDS:\n{}\n{heads}OVER RECORDS:\n{got}\nOVER THE SOLVED NAMES:\n{}\n", errors.join("\n"), solved_bodies[i]);
-            std::fs::write(&path, whole).expect("writing FRONT2_RECORDS_DIFF");
+            std::fs::write(&path, whole).must("writing FRONT2_RECORDS_DIFF");
         }
         assert!(errors.is_empty(), "body {i} ({key:x}): the records filed {errors:?}");
         // Compared by a bool so a failure prints where the texts part, not two whole records.
@@ -776,7 +775,7 @@ fn records_answer_what_the_solved_names_answer() {
     // PLANTED BUG for the bucket index: the bucket row of one candidate of `bool: Clone` (an
     // impl core's index files under (`Clone`, `bool`)) is withheld; over a new index on the
     // same reader the question's candidates must lose exactly that impl.
-    let bool_key = blaze_scope::builtin_type("bool").expect("`bool` is a builtin type").key;
+    let bool_key = blaze_scope::builtin_type("bool").must("`bool` is a builtin type").key;
     let clone_bool = blaze_scope::items_record::buckets::BucketKey::of_trait(clone_lib, blaze_scope::items_record::buckets::Head::Named(bool_key));
     let mut in_bucket: Vec<ItemKey> = Vec::new();
     asked.bucket(core, &clone_bool, &mut |it| in_bucket.push(it.key)).unwrap_or_else(|| panic!("core's record answers no bucket"));
@@ -858,7 +857,7 @@ fn records_answer_what_the_solved_names_answer() {
     // The check scripts keep no test output: `FRONT2_RECORDS_OUT` names a file for the lines.
     let out = std::env::var_os("FRONT2_RECORDS_OUT");
     if let Some(path) = out.as_ref() {
-        std::fs::write(path, lines.join("\n") + "\n").expect("writing FRONT2_RECORDS_OUT");
+        std::fs::write(path, lines.join("\n") + "\n").must("writing FRONT2_RECORDS_OUT");
     }
 
     // THE ARCHITECT'S TEST (end-state.md D157):
@@ -875,7 +874,7 @@ fn records_answer_what_the_solved_names_answer() {
     // name those two crates only (each with its unfiled list and the buckets asked). It runs
     // last: the lines above are written whatever it finds.
     let a = asked.crate_of(io).unwrap_or_else(|| panic!("`Io` ({io:x}) is of no crate"));
-    let core_root = asked.root_module(core).expect("core's root module");
+    let core_root = asked.root_module(core).must("core's root module");
     let display = Paths { names: asked }.path(core_root, false, &["fmt", "Display"], Ns::Type).unwrap_or_else(|e| panic!("`fmt::Display` from core's root over records: {e}"));
     assert_eq!(display.kind, Kind::Trait, "`fmt::Display` names a trait");
     let mut display_keys = Keys::new_in(blaze_own::testing::heap().alloc());
@@ -891,7 +890,7 @@ fn records_answer_what_the_solved_names_answer() {
     display_index.admit_asked(asked, &display_keys, display_home, Ask::Trait(display_trait, io_shape)).unwrap_or_else(|e| panic!("admit `Display`: {e}"));
     let after_display = asked.opened();
     let reads = display_index.trait_reads(display_trait, io_shape);
-    let first_16 = |key: CrateItemKey| u128::from_be_bytes(key.0.0[..16].try_into().expect("sixteen bytes"));
+    let first_16 = |key: CrateItemKey| u128::from_be_bytes(key.0.0[..16].try_into().must("sixteen bytes"));
     let mut read_crates: Vec<u128> = reads.iter().map(|r| r.krate).collect();
     read_crates.dedup();
     let mut want_crates = vec![first_16(keys[core]), first_16(keys[a])];
@@ -906,7 +905,7 @@ fn records_answer_what_the_solved_names_answer() {
     );
     println!("{display_line}");
     if let Some(path) = out.as_ref() {
-        std::fs::write(path, lines.join("\n") + "\n" + &display_line + "\n").expect("writing FRONT2_RECORDS_OUT");
+        std::fs::write(path, lines.join("\n") + "\n" + &display_line + "\n").must("writing FRONT2_RECORDS_OUT");
     }
     assert_ne!(a, core, "`Io` is not core's");
     assert_eq!(display_home.all, Home::In(core, Some(a)), "the home of `Io: Display` is core and `{}`", crate_names[a]);

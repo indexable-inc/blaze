@@ -10,7 +10,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 use Color::{Blue, Green, Red};
 

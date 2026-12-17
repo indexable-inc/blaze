@@ -60,11 +60,12 @@ pub struct CallSpec<'a> {
 /// Program description for Size-Change Termination analysis.
 #[derive(Clone, Copy, Debug)]
 pub struct SctProgram<'a> {
+    /// At least one function must be present.
     /// Parameter arity for each function `FuncId(0)..FuncId(arities.len())`.
     pub arities: &'a [u16],
     /// Direct call-site size-change graphs.
     pub calls: &'a [CallSpec<'a>],
-    /// Bounded-progress cap on transitive closure graphs (rule 18).
+    /// Inclusive cap on distinct closure graphs. Zero permits only an empty call set.
     pub max_closure_graphs: u32,
 }
 
@@ -80,8 +81,10 @@ impl EdgeCell {
     #[inline]
     const fn merge(self, other: EdgeCell) -> EdgeCell {
         match (self, other) {
-            (EdgeCell::Strict, _) | (_, EdgeCell::Strict) => EdgeCell::Strict,
-            (EdgeCell::Weak, _) | (_, EdgeCell::Weak) => EdgeCell::Weak,
+            (EdgeCell::Strict, EdgeCell::None | EdgeCell::Weak | EdgeCell::Strict)
+            | (EdgeCell::None | EdgeCell::Weak, EdgeCell::Strict) => EdgeCell::Strict,
+            (EdgeCell::Weak, EdgeCell::None | EdgeCell::Weak)
+            | (EdgeCell::None, EdgeCell::Weak) => EdgeCell::Weak,
             (EdgeCell::None, EdgeCell::None) => EdgeCell::None,
         }
     }
@@ -89,7 +92,8 @@ impl EdgeCell {
     #[inline]
     const fn compose(self, other: EdgeCell) -> EdgeCell {
         match (self, other) {
-            (EdgeCell::None, _) | (_, EdgeCell::None) => EdgeCell::None,
+            (EdgeCell::None, EdgeCell::None | EdgeCell::Weak | EdgeCell::Strict)
+            | (EdgeCell::Weak | EdgeCell::Strict, EdgeCell::None) => EdgeCell::None,
             (EdgeCell::Strict, EdgeCell::Strict)
             | (EdgeCell::Strict, EdgeCell::Weak)
             | (EdgeCell::Weak, EdgeCell::Strict) => EdgeCell::Strict,
@@ -109,13 +113,15 @@ impl EdgeCell {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct GraphHeader {
+    offset: u32,
     from: FuncId,
     to: FuncId,
     from_arity: u16,
     to_arity: u16,
-    offset: usize,
-    len: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<GraphHeader>() == 12);
 
 /// Rule-74 proof token witnessing that every idempotent call-graph cycle has a strictly decreasing
 /// well-founded parameter (Lee-Jones-Ben-Amram SCT), authorizing elimination of runtime fuel
@@ -165,7 +171,7 @@ pub enum SctFailure {
     InvalidParam { func: FuncId, param: ParamIdx, arity: u16 },
     /// The transitive closure exceeded `max_closure_graphs` (rule 18).
     ClosureLimitExceeded { limit: u32 },
-    /// Matrix dimension overflow.
+    /// Matrix dimension overflow or exhaustion of the dense solver work budget.
     SizeOverflow,
     /// Allocator refused memory.
     AllocFailure,
@@ -193,7 +199,7 @@ impl Show for SctFailure {
                 out.str("SCT closure exceeded limit ").int(limit);
             }
             SctFailure::SizeOverflow => {
-                out.str("SCT matrix size overflow");
+                out.str("SCT matrix size or work budget exceeded");
             }
             SctFailure::AllocFailure => {
                 out.str("allocator refused memory");
@@ -217,11 +223,17 @@ pub fn verify_termination_planted(
     plant: impl Planted<FormalPlant>,
 ) -> Result<TerminatingLoopProof, SctFailure> using alloc: Alloc<'_> {
     let func_count = u16::try_from(program.arities.len()).map_err(|_| SctFailure::SizeOverflow)?;
-    let max_graphs = if program.max_closure_graphs == 0 {
-        DEFAULT_MAX_CLOSURE_GRAPHS
-    } else {
-        program.max_closure_graphs
-    };
+    if func_count == 0 {
+        return Err(SctFailure::InvalidFunc { func: FuncId(0) });
+    }
+    let max_graphs = program.max_closure_graphs;
+    // A graph-count limit alone admits a four-GiB matrix and 2^48 inner iterations.
+    // Bound dense work independently of allocator behaviour, including zero-arity calls.
+    let mut work = 1usize << 26;
+    let mut order = LinearGuard::new(
+        CompactVec::new(),
+        move |v: CompactVec<u32>| v.drop_with(alloc),
+    );
 
     let mut headers = LinearGuard::new(
         CompactVec::new(),
@@ -250,6 +262,9 @@ pub fn verify_termination_planted(
             .checked_mul(usize::from(to_arity))
             .ok_or(SctFailure::SizeOverflow)?;
 
+        charge(&mut work, 1)?;
+        charge(&mut work, total)?;
+        charge(&mut work, spec.arcs.len())?;
         scratch.clear();
         scratch.try_resize(total, EdgeCell::None).map_err(|_| SctFailure::AllocFailure)?;
         let cols = usize::from(to_arity);
@@ -273,129 +288,54 @@ pub fn verify_termination_planted(
                 ParamEdge::StrictDown => EdgeCell::Strict,
                 ParamEdge::WeakDown => EdgeCell::Weak,
             };
-            if let Some(slot) = scratch.as_mut_slice().get_mut(idx) {
-                *slot = slot.merge(incoming);
-            }
+            let slot = scratch.as_mut_slice().get_mut(idx).ok_or(SctFailure::SizeOverflow)?;
+            *slot = slot.merge(incoming);
         }
 
-        if !contains_graph(
-            headers.as_slice(),
-            cells.as_slice(),
-            spec.from,
-            spec.to,
-            scratch.as_slice(),
-        ) {
-            if u32::try_from(headers.len()).unwrap_or(u32::MAX) >= max_graphs {
-                return Err(SctFailure::ClosureLimitExceeded { limit: max_graphs });
-            }
-            let offset = cells.len();
-            cells
-                .try_extend_from_slice(scratch.as_slice())
-                .map_err(|_| SctFailure::AllocFailure)?;
-            headers
-                .try_push(
-                    GraphHeader {
-                        from: spec.from,
-                        to: spec.to,
-                        from_arity,
-                        to_arity,
-                        offset,
-                        len: total,
-                    },
-                )
-                .map_err(|_| SctFailure::AllocFailure)?;
-        }
+        let offset = u32::try_from(cells.len()).map_err(|_| SctFailure::SizeOverflow)?;
+        insert_graph(
+            &mut headers, &mut cells, &mut order, scratch.as_slice(),
+            GraphHeader {
+                offset, from: spec.from, to: spec.to, from_arity, to_arity,
+            },
+            max_graphs, &mut work,
+        )?;
     }
 
     let direct_count = headers.len();
 
     // Planted bug: skip transitive closure and only check direct 1-step idempotent self-loops!
     // Misses non-terminating mutual recursion (`f -> g -> f`) and swap loops (`f(x, y) -> f(y, x)`).
-    if plant.has(FormalPlant::SkipSctIdempotentCheck) {
-        let mut checked = 0u32;
-        let mut idx = 0usize;
-        while idx < direct_count {
-            if let Some(&hdr) = headers.as_slice().get(idx)
-                && hdr.from == hdr.to
-            {
-                let g_slice = slice_of(cells.as_slice(), hdr);
-                compose_into(
-                    g_slice,
-                    hdr.from_arity,
-                    hdr.to_arity,
-                    g_slice,
-                    hdr.to_arity,
-                    &mut scratch,
-                )?;
-                if scratch.as_slice() == g_slice {
-                    checked = checked.saturating_add(1);
-                    if !has_strict_diagonal(g_slice, hdr.from_arity) {
-                        return Err(SctFailure::NonTerminatingCycle { func: hdr.from });
-                    }
-                }
-            }
-            idx += 1;
-        }
-        let direct_hdrs = headers.as_slice().get(..direct_count).unwrap_or(&[]);
-        let digest = seal_sct_proof(program, direct_hdrs, cells.as_slice());
-        return Ok(TerminatingLoopProof {
-            func_count,
-            closure_size: u32::try_from(direct_count).unwrap_or(u32::MAX),
-            idempotent_cycles_checked: checked,
-            digest,
-        });
-    }
+    let skip = cfg!(test) && plant.has(FormalPlant::SkipSctIdempotentCheck);
 
-    // 2. Transitive relational closure S+ via frontier expansion (`closure ; direct`).
+    // 2. Every nonempty path is direct or a shorter path extended by a direct call.
+    // Processing each distinct prefix once therefore exhausts S+.
     let mut cursor = 0usize;
-    while cursor < headers.len() {
-        let mut d_idx = 0usize;
-        while d_idx < direct_count {
-            let pair = match (headers.as_slice().get(cursor), headers.as_slice().get(d_idx)) {
-                (Some(&lhs), Some(&rhs)) if lhs.to == rhs.from => Some((lhs, rhs)),
-                _ => None,
-            };
-            if let Some((lhs, rhs)) = pair {
-                let lhs_cells = slice_of(cells.as_slice(), lhs);
-                let rhs_cells = slice_of(cells.as_slice(), rhs);
+    while !skip && cursor < headers.len() {
+        let &lhs = headers.as_slice().get(cursor).ok_or(SctFailure::SizeOverflow)?;
+        charge(&mut work, direct_count)?;
+        for d_idx in 0..direct_count {
+            let &rhs = headers.as_slice().get(d_idx).ok_or(SctFailure::SizeOverflow)?;
+            if lhs.to == rhs.from {
                 compose_into(
-                    lhs_cells,
+                    slice_of(cells.as_slice(), lhs)?,
                     lhs.from_arity,
                     lhs.to_arity,
-                    rhs_cells,
+                    slice_of(cells.as_slice(), rhs)?,
                     rhs.to_arity,
                     &mut scratch,
+                    &mut work,
                 )?;
-                if !contains_graph(
-                    headers.as_slice(),
-                    cells.as_slice(),
-                    lhs.from,
-                    rhs.to,
-                    scratch.as_slice(),
-                ) {
-                    if u32::try_from(headers.len()).unwrap_or(u32::MAX) >= max_graphs {
-                        return Err(SctFailure::ClosureLimitExceeded { limit: max_graphs });
-                    }
-                    let offset = cells.len();
-                    let len = scratch.len();
-                    cells
-                        .try_extend_from_slice(scratch.as_slice())
-                        .map_err(|_| SctFailure::AllocFailure)?;
-                    headers
-                        .try_push(
-                            GraphHeader {
-                                from: lhs.from,
-                                to: rhs.to,
-                                from_arity: lhs.from_arity,
-                                to_arity: rhs.to_arity,
-                                offset,
-                                len,
-                            },
-                        )
-                        .map_err(|_| SctFailure::AllocFailure)?;
-                }
+                let hdr = GraphHeader {
+                    offset: u32::try_from(cells.len()).map_err(|_| SctFailure::SizeOverflow)?,
+                    from: lhs.from, to: rhs.to,
+                    from_arity: lhs.from_arity, to_arity: rhs.to_arity,
+                };
+                insert_graph(
+                    &mut headers, &mut cells, &mut order, scratch.as_slice(),
+                    hdr, max_graphs, &mut work,
+                )?;
             }
-            d_idx += 1;
         }
         cursor += 1;
     }
@@ -405,7 +345,7 @@ pub fn verify_termination_planted(
     let mut idempotent_cycles_checked = 0u32;
     for &hdr in headers.as_slice() {
         if hdr.from == hdr.to {
-            let g_slice = slice_of(cells.as_slice(), hdr);
+            let g_slice = slice_of(cells.as_slice(), hdr)?;
             compose_into(
                 g_slice,
                 hdr.from_arity,
@@ -413,9 +353,10 @@ pub fn verify_termination_planted(
                 g_slice,
                 hdr.to_arity,
                 &mut scratch,
+                &mut work,
             )?;
             if scratch.as_slice() == g_slice {
-                idempotent_cycles_checked = idempotent_cycles_checked.saturating_add(1);
+                idempotent_cycles_checked += 1; // At most max_graphs distinct cycles.
                 if !has_strict_diagonal(g_slice, hdr.from_arity) {
                     return Err(SctFailure::NonTerminatingCycle { func: hdr.from });
                 }
@@ -423,38 +364,73 @@ pub fn verify_termination_planted(
         }
     }
 
-    let direct_hdrs = headers.as_slice().get(..direct_count).unwrap_or(&[]);
-    let digest = seal_sct_proof(program, direct_hdrs, cells.as_slice());
+    let direct_hdrs = headers.as_slice().get(..direct_count).ok_or(SctFailure::SizeOverflow)?;
+    let digest = seal_sct_proof(program, direct_hdrs, cells.as_slice())?;
     Ok(TerminatingLoopProof {
         func_count,
-        closure_size: u32::try_from(headers.len()).unwrap_or(u32::MAX),
+        closure_size: u32::try_from(headers.len()).map_err(|_| SctFailure::SizeOverflow)?,
         idempotent_cycles_checked,
         digest,
     })
 }
 
 #[inline]
-fn slice_of(cells: &[EdgeCell], hdr: GraphHeader) -> &[EdgeCell] {
-    let end = hdr.offset.saturating_add(hdr.len);
-    match cells.get(hdr.offset..end) {
-        Some(s) => s,
-        None => &[],
-    }
+fn slice_of(cells: &[EdgeCell], hdr: GraphHeader) -> Result<&[EdgeCell], SctFailure> {
+    // Headers are published only after the whole matrix has been appended.
+    let start = usize::try_from(hdr.offset).map_err(|_| SctFailure::SizeOverflow)?;
+    let len = usize::from(hdr.from_arity)
+        .checked_mul(usize::from(hdr.to_arity))
+        .ok_or(SctFailure::SizeOverflow)?;
+    let end = start.checked_add(len).ok_or(SctFailure::SizeOverflow)?;
+    cells.get(start..end).ok_or(SctFailure::SizeOverflow)
 }
 
-fn contains_graph(
-    headers: &[GraphHeader],
-    cells: &[EdgeCell],
-    from: FuncId,
-    to: FuncId,
+fn charge(work: &mut usize, amount: usize) -> Result<(), SctFailure> {
+    *work = work.checked_sub(amount).ok_or(SctFailure::SizeOverflow)?;
+    Ok(())
+}
+
+// Keep discovery order for the frontier and seal. Search a separate sorted index
+// so repeated compositions need logarithmic comparisons and no hash assumptions.
+fn insert_graph(
+    headers: &mut CompactVec<GraphHeader>,
+    cells: &mut CompactVec<EdgeCell>,
+    order: &mut CompactVec<u32>,
     candidate: &[EdgeCell],
-) -> bool {
-    for &hdr in headers {
-        if hdr.from == from && hdr.to == to && slice_of(cells, hdr) == candidate {
-            return true;
+    hdr: GraphHeader,
+    limit: u32,
+    work: &mut usize,
+) -> Result<(), SctFailure> using alloc: Alloc<'_> {
+    let mut lo = 0usize;
+    let mut hi = order.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let &index = order.as_slice().get(mid).ok_or(SctFailure::SizeOverflow)?;
+        let index = usize::try_from(index).map_err(|_| SctFailure::SizeOverflow)?;
+        let &prev = headers.as_slice().get(index).ok_or(SctFailure::SizeOverflow)?;
+        charge(work, 1)?;
+        let mut cmp = (prev.from, prev.to).cmp(&(hdr.from, hdr.to));
+        if cmp == core::cmp::Ordering::Equal {
+            charge(work, candidate.len())?;
+            cmp = slice_of(cells.as_slice(), prev)?.cmp(candidate);
+        }
+        match cmp {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Equal => return Ok(()),
+            core::cmp::Ordering::Greater => hi = mid,
         }
     }
-    false
+    let index = headers.len();
+    let graph_id = u32::try_from(index).map_err(|_| SctFailure::SizeOverflow)?;
+    if graph_id >= limit {
+        return Err(SctFailure::ClosureLimitExceeded { limit });
+    }
+    charge(work, index.checked_sub(lo).ok_or(SctFailure::SizeOverflow)?)?;
+    cells.try_extend_from_slice(candidate).map_err(|_| SctFailure::AllocFailure)?;
+    headers.try_push(hdr).map_err(|_| SctFailure::AllocFailure)?;
+    order.try_push(graph_id).map_err(|_| SctFailure::AllocFailure)?;
+    order.as_mut_slice().get_mut(lo..).ok_or(SctFailure::SizeOverflow)?.rotate_right(1);
+    Ok(())
 }
 
 fn compose_into(
@@ -464,12 +440,18 @@ fn compose_into(
     rhs: &[EdgeCell],
     cols: u16,
     out: &mut CompactVec<EdgeCell>,
+    work: &mut usize,
 ) -> Result<(), SctFailure> using alloc: Alloc<'_> {
     let r_len = usize::from(rows);
     let m_len = usize::from(mid);
     let c_len = usize::from(cols);
     let total = r_len.checked_mul(c_len).ok_or(SctFailure::SizeOverflow)?;
+    charge(work, total)?;
+    charge(work, total.checked_mul(m_len).ok_or(SctFailure::SizeOverflow)?)?;
     out.clear();
+    if total == 0 {
+        return Ok(());
+    }
     out.try_reserve(total).map_err(|_| SctFailure::AllocFailure)?;
     let mut r = 0usize;
     while r < r_len {
@@ -478,14 +460,8 @@ fn compose_into(
             let mut acc = EdgeCell::None;
             let mut m = 0usize;
             while m < m_len {
-                let a = match lhs.get(r * m_len + m) {
-                    Some(&v) => v,
-                    None => EdgeCell::None,
-                };
-                let b = match rhs.get(m * c_len + c) {
-                    Some(&v) => v,
-                    None => EdgeCell::None,
-                };
+                let &a = lhs.get(r * m_len + m).ok_or(SctFailure::SizeOverflow)?;
+                let &b = rhs.get(m * c_len + c).ok_or(SctFailure::SizeOverflow)?;
                 acc = acc.merge(a.compose(b));
                 if acc == EdgeCell::Strict {
                     break;
@@ -516,21 +492,23 @@ fn seal_sct_proof(
     program: &SctProgram<'_>,
     direct: &[GraphHeader],
     cells: &[EdgeCell],
-) -> ProofDigest {
+) -> Result<ProofDigest, SctFailure> {
     let mut h = Hasher::new_derive_key(DOMAIN_SCT_PROOF);
-    h.update(&(u32::try_from(program.arities.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    let functions = u32::try_from(program.arities.len()).map_err(|_| SctFailure::SizeOverflow)?;
+    h.update(&functions.to_le_bytes());
     for &a in program.arities {
         h.update(&a.to_le_bytes());
     }
-    h.update(&(u32::try_from(direct.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    let count = u32::try_from(direct.len()).map_err(|_| SctFailure::SizeOverflow)?;
+    h.update(&count.to_le_bytes());
     for &hdr in direct {
         h.update(&hdr.from.0.to_le_bytes());
         h.update(&hdr.to.0.to_le_bytes());
         h.update(&hdr.from_arity.to_le_bytes());
         h.update(&hdr.to_arity.to_le_bytes());
-        for &c in slice_of(cells, hdr) {
+        for &c in slice_of(cells, hdr)? {
             h.update(&[c.tag()]);
         }
     }
-    ProofDigest(h.finalize())
+    Ok(ProofDigest(h.finalize()))
 }

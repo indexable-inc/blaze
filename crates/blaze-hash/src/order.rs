@@ -31,9 +31,9 @@
 
 use core::{alloc::Allocator, fmt, ops::Index};
 
-use blaze_own::Vec;
+use blaze_own::{AllocFailure, Erased, cap::Vec};
 
-use crate::{Equivalent, KeyHash, raw::RawTable};
+use crate::{DropGuard, Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
 
 /// One entry: the key's hash, kept so that the table is rebuilt and searched without the key.
 #[derive(Clone)]
@@ -43,22 +43,77 @@ struct Slot<K, V> {
     value: V,
 }
 
+impl<K, V> Slot<K, V> {
+    #[inline]
+    fn pair(&self) -> (&K, &V) {
+        (&self.key, &self.value)
+    }
+
+    #[inline]
+    fn pair_mut(&mut self) -> (&K, &mut V) {
+        (&self.key, &mut self.value)
+    }
+
+    #[inline]
+    fn into_pair(self) -> (K, V) {
+        (self.key, self.value)
+    }
+}
+
 /// A map that iterates in the order its keys were first inserted, on the hasher `S`, in the
 /// allocator `A`.
-#[derive(Clone)]
 pub struct OrderMap<K, V, S, A: Allocator + Clone> {
-    entries: Vec<Slot<K, V>, A>,
+    entries: Vec<Slot<K, V>>,
     /// The index in `entries` of each entry, found by the entry's hash.
     table: RawTable<u32, A>,
     hasher: S,
+}
+
+impl<K: Clone, V: Clone, S: Clone, A: Allocator + Clone> Clone for OrderMap<K, V, S, A> {
+    fn clone(&self) -> Self {
+        let hasher = self.hasher.clone();
+        let table = self.table.clone();
+        let erased = Erased::new(table.allocator());
+        let entries = with alloc = erased.handle() { self.entries.clone_in() };
+        Self { entries, table, hasher }
+    }
+}
+
+// SAFETY: the vector owns K and V and only runs their drop glue. The
+// table's allocator stays live throughout teardown, including on unwind.
+unsafe impl<#[may_dangle] K, #[may_dangle] V, S, A: Allocator + Clone> Drop for OrderMap<K, V, S, A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.table.allocator());
+        with alloc = erased.handle() { self.entries.clear_and_free() }
+    }
 }
 
 /// The index `at` as the table holds it.
 #[inline]
 fn held(at: usize) -> u32 {
     match u32::try_from(at) {
+        Ok(u32::MAX) | Err(_) => crate::raw::fail(AllocFailure::CapacityOverflow {
+            what: "OrderMap", len: at, additional: 1,
+        }),
         Ok(it) => it,
-        Err(_) => panic!("an insertion-ordered table holds at most {} entries", u32::MAX),
+    }
+}
+
+/// The last usable index is one below u32::MAX. Check before allocating either buffer.
+#[inline]
+fn check_room(len: usize, additional: usize) {
+    if additional > u32_usize(u32::MAX) - len {
+        crate::raw::fail(AllocFailure::CapacityOverflow { what: "OrderMap", len, additional });
+    }
+}
+
+// Rehashing and insertion must return the original hash or the inserted value.
+// Only an internal table/vector mismatch can leave a published index out of bounds.
+#[inline]
+fn linked<T>(entry: Option<T>) -> T {
+    match entry {
+        Some(entry) => entry,
+        None => panic!("OrderMap index outside its entries"),
     }
 }
 
@@ -87,12 +142,11 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     #[inline]
     pub fn new(opts: OrderMapOpts<S, A>) -> Self {
         let capacity = opts.capacity.unwrap_or(0);
-        OrderMap {
-            // clone: the allocator's handle, once per map: the entries and the table each hold one.
-            entries: Vec::with_capacity_in(capacity, opts.alloc.clone()),
-            table: RawTable::with_capacity_in(capacity, opts.alloc),
-            hasher: opts.hasher,
-        }
+        check_room(0, capacity);
+        let table = RawTable::with_capacity_in(capacity, opts.alloc);
+        let erased = Erased::new(table.allocator());
+        let entries = with alloc = erased.handle() { Vec::with_capacity(capacity) };
+        OrderMap { entries, table, hasher: opts.hasher }
     }
 }
 
@@ -162,7 +216,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// How many entries it holds without allocating again.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.entries.capacity().min(self.table.capacity())
+        self.entries.capacity().min(self.table.capacity()).min(u32_usize(u32::MAX))
     }
 
     /// Removes every entry and keeps the memory.
@@ -174,20 +228,31 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// Room for `additional` more entries.
     pub fn reserve(&mut self, additional: usize) {
         let OrderMap { entries, table, .. } = self;
-        entries.reserve(additional);
-        table.reserve(additional, |&at| entries[at as usize].hash);
+        check_room(entries.len(), additional);
+        // Keep the replacement index private until the entries also have room.
+        if let Err(failure) = table.try_reserve_before(
+            additional,
+            entries,
+            |entries, &at| linked(entries.get(u32_usize(at))).hash,
+            |entries, allocator| {
+                let erased = Erased::new(allocator);
+                with alloc = erased.handle() { entries.try_reserve(additional) }
+            },
+        ) {
+            crate::raw::fail(failure);
+        }
     }
 
     /// The entry at `index` in insertion order.
     #[inline]
     pub fn get_index(&self, index: usize) -> Option<(&K, &V)> {
-        self.entries.get(index).map(|it| (&it.key, &it.value))
+        self.entries.get(index).map(Slot::pair)
     }
 
     /// The entry at `index`, its value to change.
     #[inline]
     pub fn get_index_mut(&mut self, index: usize) -> Option<(&K, &mut V)> {
-        self.entries.get_mut(index).map(|it| (&it.key, &mut it.value))
+        self.entries.get_mut(index).map(Slot::pair_mut)
     }
 
     /// The entry inserted first of those held.
@@ -199,7 +264,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// The entry inserted last of those held.
     #[inline]
     pub fn last(&self) -> Option<(&K, &V)> {
-        self.entries.last().map(|it| (&it.key, &it.value))
+        self.entries.last().map(Slot::pair)
     }
 
     /// The entries in insertion order.
@@ -234,38 +299,33 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
 
     /// Removes the entry inserted last of those held: no entry's index changes.
     pub fn pop(&mut self) -> Option<(K, V)> {
+        let at = self.entries.len().checked_sub(1)?;
+        self.unlink(at)?;
         let last = self.entries.pop()?;
-        let at = held(self.entries.len());
-        self.unlink(last.hash, at);
-        Some((last.key, last.value))
+        Some(last.into_pair())
     }
 
     /// Removes the entry at `index` by moving the last entry into its place: O(1), and the
     /// last entry's index becomes `index`.
     pub fn swap_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
+        // Locate both slots before changing either structure. Removing a raw slot
+        // only changes its tag, so the surviving slot stays in place.
+        let last = self.entries.len().checked_sub(1)?;
+        if index >= last {
+            return if index == last { self.pop() } else { None };
         }
-        self.unlink(self.entries[index].hash, held(index));
+        let was = held(last);
+        let slot = self.table.find(self.entries.last()?.hash, |&at| at == was)?;
+        self.unlink(index)?;
         let removed = self.entries.remove_swap(index);
-        // The entry that was last is at `index` now, unless the removed one was the last.
-        if let Some(moved) = self.entries.get(index) {
-            let was = held(self.entries.len());
-            match self.table.find(moved.hash, |&at| at == was) {
-                Some(slot) => *self.table.get_mut(slot) = held(index),
-                None => unreachable!("every entry's index is in the table"),
-            }
-        }
-        Some((removed.key, removed.value))
+        *self.table.get_mut(slot) = held(index);
+        Some(removed.into_pair())
     }
 
     /// Removes the entry at `index` and moves every later entry one index down: O(n), and the
     /// order of the entries left is as it was.
     pub fn shift_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        self.unlink(self.entries[index].hash, held(index));
+        self.unlink(index)?;
         let removed = self.entries.remove_shift(index);
         let from = held(index);
         for at in self.table.iter_mut() {
@@ -273,26 +333,28 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
                 *at -= 1;
             }
         }
-        Some((removed.key, removed.value))
+        Some(removed.into_pair())
     }
 
     /// Keeps the entries `keep` says to, in their order.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         let before = self.entries.len();
-        self.entries.retain_mut(|it| keep(&it.key, &mut it.value));
-        if self.entries.len() != before {
-            self.relink();
-        }
+        // Vec closes gaps even if the predicate or a destructor unwinds.
+        let mut map = DropGuard::new(self, |map: &mut Self| {
+            if map.entries.len() != before {
+                map.relink();
+            }
+        });
+        map.entries.retain_mut(|it| keep(&it.key, &mut it.value));
     }
 
-    /// Takes the index `at` of an entry with `hash` out of the table.
-    fn unlink(&mut self, hash: u64, at: u32) {
-        match self.table.find(hash, |&it| it == at) {
-            Some(slot) => {
-                self.table.remove(slot);
-            }
-            None => unreachable!("every entry's index is in the table"),
-        }
+    /// Take an entry's index out of the table only if both structures hold it.
+    fn unlink(&mut self, index: usize) -> Option<()> {
+        let hash = self.entries.get(index)?.hash;
+        let at = held(index);
+        let slot = self.table.find(hash, |&it| it == at)?;
+        self.table.remove(slot);
+        Some(())
     }
 
     /// The table made again from the entries, after their indices changed.
@@ -300,7 +362,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
         let OrderMap { entries, table, .. } = self;
         table.clear();
         for (at, entry) in entries.iter().enumerate() {
-            table.insert_unique(entry.hash, held(at), |&it| entries[it as usize].hash);
+            table.insert_unique(entry.hash, held(at), |&it| linked(entries.get(u32_usize(it))).hash);
         }
     }
 }
@@ -315,10 +377,12 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         S: KeyHash<Q>,
     {
         // Named, as `S` is `KeyHash` of both `K` and `Q` here.
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         let entries = &self.entries;
-        let slot = self.table.find(hash, |&at| key.equivalent(&entries[at as usize].key));
-        (hash, slot.map(|slot| *self.table.get(slot) as usize))
+        let slot = self.table.find(hash, |&at| {
+            entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key))
+        });
+        (hash, slot.map(|slot| u32_usize(*self.table.get(slot))))
     }
 
     /// `value` under `key`, at the end when the key is new; a key already held keeps its
@@ -332,7 +396,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     pub fn insert_full(&mut self, key: K, value: V) -> (usize, Option<V>) {
         let (hash, at) = self.find(&key);
         match at {
-            Some(at) => (at, Some(core::mem::replace(&mut self.entries[at].value, value))),
+            Some(at) => (at, Some(core::mem::replace(&mut linked(self.entries.get_mut(at)).value, value))),
             None => (self.push(hash, key, value), None),
         }
     }
@@ -345,15 +409,20 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
             Some(at) => at,
             None => self.push(hash, key, make()),
         };
-        (at, &mut self.entries[at].value)
+        (at, &mut linked(self.entries.get_mut(at)).value)
     }
 
     /// A new entry at the end: its index.
     fn push(&mut self, hash: u64, key: K, value: V) -> usize {
+        if self.entries.len() == self.capacity() {
+            self.reserve(1);
+        }
         let OrderMap { entries, table, .. } = self;
         let at = entries.len();
-        table.insert_unique(hash, held(at), |&it| entries[it as usize].hash);
-        entries.push(Slot { hash, key, value });
+        let index = held(at);
+        table.insert_unique(hash, index, |&it| linked(entries.get(u32_usize(it))).hash);
+        let erased = Erased::new(table.allocator());
+        with alloc = erased.handle() { entries.push(Slot { hash, key, value }); }
         at
     }
 
@@ -362,7 +431,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.find(key).1.map(|at| &self.entries[at].value)
+        self.get_index(self.find(key).1?).map(|(_, value)| value)
     }
 
     #[inline]
@@ -370,7 +439,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.find(key).1.map(|at| &mut self.entries[at].value)
+        let at = self.find(key).1?;
+        self.get_index_mut(at).map(|(_, value)| value)
     }
 
     /// The entry of `key` with its index.
@@ -380,7 +450,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         S: KeyHash<Q>,
     {
         let at = self.find(key).1?;
-        let entry = &self.entries[at];
+        let entry = self.entries.get(at)?;
         Some((at, &entry.key, &entry.value))
     }
 
@@ -427,8 +497,9 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     {
         // Unstable is exact here: the keys are distinct, so there are no ties to keep in order
         // (and core has no stable sort, which needs a buffer).
-        self.entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        self.relink();
+        // A comparator panic can leave the entries partially permuted.
+        let mut map = DropGuard::new(self, Self::relink);
+        map.entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     }
 }
 
@@ -448,44 +519,89 @@ pub struct IterMut<'a, K, V>(core::slice::IterMut<'a, Slot<K, V>>);
 pub struct IntoIter<K, V, A: Allocator>(blaze_own::vec::IntoIter<Slot<K, V>, A>);
 
 // Both directions expose the same entry without its cached hash.
-macro_rules! order_iter {
-    ([$($params:tt)*] $iter:ty, $item:ty, $project:expr) => {
-        impl<$($params)*> Iterator for $iter {
-            type Item = $item;
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
 
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                self.0.next().map($project)
-            }
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Slot::pair)
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.0.size_hint()
-            }
-        }
-
-        impl<$($params)*> DoubleEndedIterator for $iter {
-            #[inline]
-            fn next_back(&mut self) -> Option<Self::Item> {
-                self.0.next_back().map($project)
-            }
-        }
-
-        impl<$($params)*> ExactSizeIterator for $iter {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-order_iter!(['a, K, V] Iter<'a, K, V>, (&'a K, &'a V), |it| (&it.key, &it.value));
-order_iter!(['a, K, V] IterMut<'a, K, V>, (&'a K, &'a mut V), |it| (&it.key, &mut it.value));
-order_iter!([K, V, A: Allocator] IntoIter<K, V, A>, (K, V), |it| (it.key, it.value));
+impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Slot::pair)
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Iter<'a, K, V> {}
+
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Slot::pair_mut)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Slot::pair_mut)
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for IterMut<'a, K, V> {}
+
+impl<K, V, A: Allocator> Iterator for IntoIter<K, V, A> {
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Slot::into_pair)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V, A: Allocator> DoubleEndedIterator for IntoIter<K, V, A> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Slot::into_pair)
+    }
+}
+
+impl<K, V, A: Allocator> ExactSizeIterator for IntoIter<K, V, A> {}
 
 impl<K, V, S, A: Allocator + Clone> IntoIterator for OrderMap<K, V, S, A> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V, A>;
 
     #[inline]
-    fn into_iter(self) -> IntoIter<K, V, A> {
-        IntoIter(self.entries.into_iter())
+    fn into_iter(mut self) -> IntoIter<K, V, A> {
+        let alloc = self.table.take_index_allocator();
+        let entries = blaze_own::replace_linear(&mut self.entries, Vec::new());
+        let (ptr, len, cap) = entries.into_raw_parts();
+        // SAFETY: Erased forwarded every request to this exact allocator.
+        // Transfer all initialized slots and the unchanged capacity once to
+        // the owning iterator, which frees the block even on partial walks.
+        let owned = unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, alloc) };
+        IntoIter(owned.into_iter())
     }
 }
 
@@ -551,7 +667,7 @@ impl<K, V, S, A: Allocator + Clone> Index<usize> for OrderMap<K, V, S, A> {
 
     #[inline]
     fn index(&self, index: usize) -> &V {
-        &self.entries[index].value
+        &linked(self.entries.get(index)).value
     }
 }
 
@@ -702,7 +818,17 @@ impl<T, S, A: Allocator + Clone> OrderSet<T, S, A> {
     /// does. The index table is emptied first, so a drain dropped part way leaves an empty set.
     pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
         self.0.table.clear();
-        self.0.entries.drain(..).map(|slot| slot.key)
+        let home = &mut self.0.entries;
+        // Detach the buffer so even a forgotten drain leaves the set empty.
+        let entries = core::mem::replace(home, Vec::new());
+        let mut drain = DropGuard::new(entries, |rest| {
+            // Restore ownership before invoking any remaining destructors.
+            *home = rest;
+            home.reverse();
+            home.clear();
+        });
+        drain.reverse();
+        (0..drain.len()).map(move |_| linked(drain.pop()).key)
     }
 }
 
@@ -717,7 +843,8 @@ impl<'a, T, S, A: Allocator + Clone> IntoIterator for &'a OrderSet<T, S, A> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter().map(set_value as fn((&'a T, &'a ())) -> &'a T)
+        let key: fn((&'a T, &'a ())) -> &'a T = set_value;
+        self.0.iter().map(key)
     }
 }
 
@@ -847,6 +974,6 @@ impl<T, S, A: Allocator + Clone> Index<usize> for OrderSet<T, S, A> {
 
     #[inline]
     fn index(&self, index: usize) -> &T {
-        &self.0.entries[index].key
+        &linked(self.0.entries.get(index)).key
     }
 }

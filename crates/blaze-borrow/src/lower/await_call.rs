@@ -82,9 +82,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             self.awaited.push((site.tp, Err((why, Some(item)))));
             return Ok(());
         }
-        let (start, n) = self.local_origs[w.0 as usize];
-        for k in start..start + n {
-            let o = self.origs[k as usize];
+        let Ok(row) = usize::try_from(w.0) else { return self.refuse(Form::Bound, site.e) };
+        let Some(&(start, n)) = self.local_origs.get(row) else { return self.refuse(Form::Malformed, site.e) };
+        let Ok(width) = usize::try_from(n) else { return self.refuse(Form::Bound, site.e) };
+        let range = self.origin_range(start, width, site.e)?;
+        for &o in &self.origs[range] {
             self.b.mentions(t.0, o);
         }
         self.awaited.push((site.tp, Ok(w)));
@@ -150,10 +152,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// child must begin with the signature's own slots of the opaque (its captures). Else why
     /// not, by name.
     ///
-    /// UNSURE: the clause's trait is not compared with `Future` (no lang item in the facts):
-    /// exactly one `Output` binding on the opaque is required instead, and the caller lays `T`
-    /// over the `.await`'s type, which refuses a type that does not fit.
-    fn opaque_output(&self, life: SigLife<'b>, e: ExprId) -> Result<Result<(PTy, &'b [Region]), AwaitUnrelated>, Refusal> {
+    /// Only the lang trait's projection names the awaited value. Other bounds can also
+    /// declare an `Output`, even one with the same erased type and different regions.
+    pub(super) fn opaque_output(&self, life: SigLife<'b>, e: ExprId) -> Result<Result<(PTy, &'b [Region]), AwaitUnrelated>, Refusal> {
         let facts: &'b F = self.facts;
         let out_ty = self.sig_declared(life, life.inputs(), e)?;
         let PNode::Opaque(k, _) = self.head_node(out_ty, e)? else {
@@ -163,13 +164,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let (Ok(captures), Ok(clauses)) = (regions.opaque_captures(k), regions.clauses(k)) else {
             return Ok(Err(AwaitUnrelated::OpaqueOutputUnread { opaque: k }));
         };
-        let Some(own) = life.output().and_then(|o| o.get(..captures as usize)) else {
+        let Some(own) = life.output().and_then(|o| o.get(..usize::try_from(captures).ok()?)) else {
             return Ok(Err(AwaitUnrelated::OpaqueOutputUnaligned { opaque: k }));
         };
         let mut found: Option<(PTy, &'b [Region])> = None;
         for cv in clauses.iter() {
-            let PNode::ExProj { name, args, term, .. } = self.head_node(cv.col.ty(), e)? else { continue };
-            if name != Name::of("Output") {
+            let PNode::ExProj { trait_, name, args, term } = self.head_node(cv.col.ty(), e)? else { continue };
+            if !facts.is_future_trait(trait_) || name != Name::of("Output") {
                 continue;
             }
             let args = self.head_list(args, e)?;
@@ -218,15 +219,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let mut found: Option<(PTy, &'b [Region])> = None;
                     for &pred in self.head_list(preds, e)? {
                         let Ok(pc) = heads.count(pred) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
-                        let Some((pslots, next_rest)) = rest.split_at_checked(pc.len()) else {
+                        if pc.len() > rest.len() {
                             return Ok(Err(AwaitUnrelated::NoWrittenReturn));
-                        };
+                        }
+                        let (pslots, next_rest) = rest.split_at(pc.len());
                         rest = next_rest;
-                        if let PNode::ExProj { name, args, term, .. } = self.head_node(pred, e)?
-                            && name == Name::of("Output")
-                        {
+                        let predicate = self.head_node(pred, e)?;
+                        // A subtrait can be the principal. The projection identifies Future::Output.
+                        if let PNode::ExTrait(_, args) = predicate {
+                            if pc != SlotCount::ZERO || !self.head_list(args, e)?.is_empty() {
+                                return Ok(Err(AwaitUnrelated::NoWrittenReturn));
+                            }
+                        }
+                        if let PNode::ExProj { trait_, name, args, term } = predicate {
+                            if !facts.is_future_trait(trait_) || name != Name::of("Output") {
+                                continue;
+                            }
                             if !self.head_list(args, e)?.is_empty()
-                                || heads.own(pred).ok() != Some(SlotCount::ZERO)
+                                || !matches!(heads.own(pred), Ok(SlotCount::ZERO))
                                 || found.is_some()
                             {
                                 return Ok(Err(AwaitUnrelated::NoWrittenReturn));
@@ -237,6 +247,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             }
                             found = Some((term, pslots));
                         }
+                    }
+                    if !rest.is_empty() {
+                        return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                     }
                     return Ok(found.ok_or(AwaitUnrelated::NoWrittenReturn));
                 }
@@ -252,11 +265,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                     }
                     let list = self.head_list(args, e)?;
-                    let is_box = facts.adt(k).is_some_and(|a| a.is_box);
+                    let is_box = facts.adt(k).map_or(false, |a| a.is_box);
                     // Only peel `Pin<P>` (single-param zero-lifetime wrapper) or `Box<T, A>`
                     // (`is_box`); `call_one` still checks `term` against the `.await` expr's type.
-                    if (is_box && !list.is_empty()) || list.len() == 1 {
-                        let inner = list[0];
+                    if is_box || (facts.is_pin_adt(k) && list.len() == 1) {
+                        let Some(&inner) = list.first() else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
                         let Ok(ic) = heads.count(inner) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
                         let Some(next) = cur_slots.get(..ic.len()) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
                         cur_ty = inner;

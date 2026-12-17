@@ -4,7 +4,7 @@
 
 use blaze_report::frame::words::{Area, wording};
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 
 /// A virtual workspace of two members. `a` has `src/lib.rs`, a test found by its file
 /// (`tests/a.rs`), and a `[[test]]` table `gone` with no `path`, whose inferred root

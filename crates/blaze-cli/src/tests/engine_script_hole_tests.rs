@@ -14,7 +14,7 @@
 //! - THE CONTROL (rule 23): the old route, the run a hole (`Did::Hole`), its record dropped: the
 //!   crates above it are refused "has no names record", as in the tempo run of tag g004958.
 
-use super::*;
+use super::{BUDGET, Cx, Io, Limits, Path, SimWorld, Status, TASK_FRAME, engine_check, stdout, write};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -103,7 +103,7 @@ impl crate::engine_scripts::ScriptRunner for Double {
         if unkept.is_some() {
             checkout.clear();
         }
-        let mut cells: blaze_own::Vec<(blaze_drive::Name, blaze_ids::ContentId), &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(checkout.len(), frame);
+        let mut cells = blaze_run::guarded::GuardedVec::with_capacity_in(checkout.len(), frame.arena().alloc());
         for read in checkout.iter() {
             cells.push((read.name(), read.answer));
         }

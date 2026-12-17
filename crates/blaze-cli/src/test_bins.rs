@@ -34,7 +34,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::CStr;
-use core::fmt::{self, Write as _};
+use core::fmt;
 use core::time::Duration;
 
 use blaze_engine::code_pool::Child;
@@ -56,7 +56,7 @@ use bstd::mem::Frame;
 use bstd::path::{Path, PathError};
 
 use crate::code_pool::{MultiSuiteError, MultiSuitePool, PoolClock, SuiteAsker, SuiteFront};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::guarded::{Scratch, dedup_sorted};
 use crate::run_ids::ReadableRunIds;
 use crate::run_parent::{Codes, Needs, ParentError, Tally, WireOut, wire_out};
@@ -333,6 +333,7 @@ enum Ignore {
     /// the guard's drop has no caller to give it to, and the path was made by this file and
     /// opened through the same conversion, so it cannot fail here unless it already failed there.
     CleanupPath,
+    CleanupUnlink,
     /// A `BootImageError` whose full formatted display message was captured into
     /// `BinServeWhy::BootImage` for propagation to the caller.
     BootImageReported,
@@ -341,6 +342,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::CleanupUnlink => "cleanup-unlink: a drop guard could not unlink its nonce-specific path",
             Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
             Ignore::BootImageReported => "boot-image-reported: BootImageError was formatted into BinServeWhy::BootImage and propagated to the caller",
         }
@@ -355,7 +357,9 @@ fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Al
     use blaze_sys::posix::io::CWD;
     use blaze_sys::posix::proc::unlink_at;
     let removed = with_cstr(path, tables, |c| {
-        let _ = unlink_at(CWD, blaze_sys::Path::new(c), how);
+        if let Err(errno) = unlink_at(CWD, blaze_sys::Path::new(c), how) {
+            bstd::error::ignored(errno, Ignore::CleanupUnlink);
+        }
         Ok(())
     });
     match removed {
@@ -465,13 +469,6 @@ struct BinBootImage<'a> {
     warm_count: usize,
 }
 
-/// Latest GC-rootable CAS keys for a helper binary's `BZEX01` warm-boot image + `BZBF01` frontier.
-#[derive(Clone, Copy)]
-struct BinBootRoot {
-    root_id: blaze_ids::ContentId,
-    keys: [blaze_cas::Key; 5],
-}
-
 struct BinRuntime<'a, 'h, 'm> {
     package: &'a str,
     bin_name: &'a str,
@@ -491,7 +488,7 @@ struct BinRuntime<'a, 'h, 'm> {
     boot_key: Option<crate::boot_image::ImageKey>,
     boot_geom: Option<crate::boot_image::Geometry>,
     boot_images: RefCell<Scratch<'a, BinBootImage<'a>>>,
-    boot_root: RefCell<Option<BinBootRoot>>,
+    boot_root: RefCell<Option<crate::boot_image::WarmRoot>>,
     boot_from_cas: bool,
     boot_rebuilds: Cell<usize>,
 }
@@ -893,10 +890,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         }
 
         // 3. Serve complete frames from `inbox`.
-        if !conn.dead
-            && !conn.inbox.is_empty()
-            && let (Some(bin_id), Some(session)) = (conn.bin_id, conn.session.as_mut())
-        {
+        if let (false, false, Some(bin_id), Some(session)) = (conn.dead, conn.inbox.is_empty(), conn.bin_id, conn.session.as_mut()) {
             // A peer that shook hands before its binary's code failed for another test is not
             // served again either: the binary is diagnosed once, never made again (rule 3).
             if self.unservable.contains(&bin_id) {
@@ -924,7 +918,16 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 ) {
                     Ok((0, _)) => break,
                     Ok((taken, stop)) => {
-                        let left = conn.inbox.len().saturating_sub(taken);
+                        let Some(left) = conn.inbox.len().checked_sub(taken) else {
+                            conn.dead = true;
+                            let (pkg, bin) = backend.bin_names(bin_id);
+                            return Err(BinServeError {
+                                owner: conn.owner,
+                                package: owned_text(pkg, tables),
+                                bin: owned_text(bin, tables),
+                                why: BinServeWhy::Protocol("peer consumed more bytes than its inbox held"),
+                            });
+                        };
                         conn.inbox.copy_within(taken.., 0);
                         conn.inbox.truncate(left);
                         progress = true;
@@ -960,7 +963,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
     fn reap_dead_with(&mut self, mut on_reap: impl FnMut(Option<usize>, &mut S)) {
         let mut i = 0;
         while i < self.conns.len() {
-            if self.conns.get(i).is_some_and(|c| c.dead) {
+            if self.conns.get(i).map_or(false, |c| c.dead) {
                 let mut dead = self.conns.remove_swap(i);
                 if let Some(session) = dead.session.as_mut() {
                     on_reap(dead.bin_id, session);
@@ -1040,9 +1043,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                             *keep_detail = Some(owned_text(detail.as_str(), self.tables));
                         }
                     }
-                } else if let Err(why) = conn.keep
-                    && keep.is_ok()
-                {
+                } else if let (Err(why), true) = (conn.keep, keep.is_ok()) {
                     *keep = Err(why);
                     if let Some(detail) = conn.keep_detail.as_ref() {
                         *keep_detail = Some(owned_text(detail.as_str(), self.tables));
@@ -1057,12 +1058,10 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         }
         let mut i = 0;
         while i < self.evidence.len() {
-            let matches = self.evidence.get(i).is_some_and(|ev| ev.suite == suite && ev.row == row);
+            let matches = self.evidence.get(i).map_or(false, |ev| ev.suite == suite && ev.row == row);
             if matches {
                 let mut ev = self.evidence.remove_swap(i);
-                if let Err(why) = ev.keep
-                    && keep.is_ok()
-                {
+                if let (Err(why), true) = (ev.keep, keep.is_ok()) {
                     *keep = Err(why);
                     if keep_detail.is_none() {
                         *keep_detail = ev.keep_detail.take();
@@ -1086,11 +1085,12 @@ fn release_session_parked(
     bin_id: Option<usize>,
     session: &mut RealSession<'_, '_, '_, '_>,
 ) {
-    if let (Some(bin_id), Some(park)) = (bin_id, session.parked.take())
-        && !park.peer
-        && let Some(bin) = bins.get(bin_id)
-        && let Ok(mut sc) = bin.suite_cache.try_borrow_mut()
-    {
+    let (Some(bin_id), Some(park)) = (bin_id, session.parked.take()) else { return };
+    if park.peer {
+        return;
+    }
+    let Some(bin) = bins.get(bin_id) else { return };
+    if let Ok(mut sc) = bin.suite_cache.try_borrow_mut() {
         sc.release_in_flight(park.row, park.epoch, park.private_retry);
     }
 }
@@ -1159,7 +1159,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
         };
         let eager_native = bin
             .native
-            .is_some_and(|send| send.load_mode == crate::engine_native::NativeLoadMode::Eager);
+            .map_or(false, |send| send.load_mode == crate::engine_native::NativeLoadMode::Eager);
         if eager_native {
             let detail = format_covariant(self.tables, format_args!("{}: eager native image", bin.bin_name));
             *keep_detail = Some(detail);
@@ -1306,10 +1306,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
             let answer = resolver.requested.take();
             (served, answer)
         };
-        if was_keep_ok
-            && keep.is_err()
-            && let Some(raw) = keep_detail.as_ref()
-        {
+        if let (true, true, Some(raw)) = (was_keep_ok, keep.is_err(), keep_detail.as_ref()) {
             let prefixed = format_covariant(self.tables, format_args!("{}: {}", bin.bin_name, raw.as_str()));
             *keep_detail = Some(prefixed);
         }
@@ -1479,7 +1476,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         })?;
 
         let mut store_hex = with alloc = alloc { Covariant::new(String::with_capacity(store.len().saturating_mul(2)), alloc) };
-        let _ = write!(store_hex, "{}", blaze_hex::Hex(store.as_bytes()));
+        blaze_own::text::format_into(&mut store_hex, format_args!("{}", blaze_hex::Hex(store.as_bytes())));
 
         let boot_geom = if cfg!(target_arch = "aarch64") {
             Some(crate::boot_image::Geometry::for_host().map_err(|why| BinStubError::BootImage {
@@ -1592,9 +1589,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
 
             #[cfg(target_os = "macos")]
-            if let Some(send) = bin.native
-                && !natives.iter().any(|existing: &crate::engine_native::NativeSend<'_>| existing.hex == send.hex)
-            {
+            if let Some(send) = bin.native.filter(|send| {
+                !natives.iter().any(|existing: &crate::engine_native::NativeSend<'_>| existing.hex == send.hex)
+            }) {
                 with alloc = alloc {
                     natives.push(send);
                 }
@@ -1724,7 +1721,10 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
         }
         if !toolchain_keys.is_empty() {
-            let tc = toolchain_id.expect("only a verified binary contributes toolchain code keys");
+            let tc = toolchain_id.ok_or(DriveError::CacheStore {
+                what: "pinning binary stub toolchain code root",
+                why: crate::test_cache::CacheError::Corrupt("toolchain code keys have no toolchain identity"),
+            })?;
             toolchain_keys.sort_unstable();
             dedup_sorted(&mut toolchain_keys);
             crate::store::roots::keep_toolchain(lent, tc, toolchain_keys.as_slice(), &[]).map_err(|e| {
@@ -1767,7 +1767,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         if !self.bins.iter().any(|b| b.package == package) {
             return Ok(None);
         }
-        let rel_name = bstd::mem::format_in!(frame, "bzb-{:016x}-r{suite}-{row}", self.sock_nonce);
+        let rel_name = blaze_own::text::format(frame, core::format_args!("bzb-{:016x}-r{suite}-{row}", self.sock_nonce));
         let mut guard = create_private_bins_dir(rel_name.as_str(), self.tables)?;
         let mut env_pairs: Scratch<'f, (&'f str, &'f str)> = with alloc = row_alloc { Scratch::new() };
         let mut boot_images: Scratch<'f, &'f str> = with alloc = row_alloc { Scratch::new() };
@@ -1780,20 +1780,19 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             if bin.package != package {
                 continue;
             }
-            let mut base_config = Covariant::new(String::new(), self.alloc);
-            let _ = writeln!(base_config, "mode=run");
-            let _ = writeln!(base_config, "socket={}", self.sock_dir_guard.socket.as_str());
-            let _ = writeln!(base_config, "bin={id}");
-            let _ = writeln!(base_config, "store_hex={}", self.store_hex.as_str());
-            let _ = writeln!(base_config, "entry={}", bin.entry_line.as_str());
+            let mut base_config = format_covariant(self.alloc, format_args!(
+                "mode=run\nsocket={}\nbin={id}\nstore_hex={}\nentry={}\n",
+                self.sock_dir_guard.socket.as_str(), self.store_hex.as_str(), bin.entry_line.as_str(),
+            ));
             if let Some(send) = bin.native {
-                match send.load_mode {
-                    crate::engine_native::NativeLoadMode::Eager => {
-                        let _ = writeln!(base_config, "native={}", send.hex);
-                    }
-                    crate::engine_native::NativeLoadMode::Lazy => {
-                        let _ = writeln!(base_config, "native=lazy:{}", send.hex);
-                    }
+                let prefix = match send.load_mode {
+                    crate::engine_native::NativeLoadMode::Eager => "native=",
+                    crate::engine_native::NativeLoadMode::Lazy => "native=lazy:",
+                };
+                with alloc = self.alloc {
+                    base_config.push_str(prefix);
+                    base_config.push_str(send.hex);
+                    base_config.push('\n');
                 }
             }
             let active_boot = {
@@ -1801,14 +1800,12 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 imgs.last().map(|img| {
                     let p = crate::work::held_str(img.path.as_str(), frame);
                     let h = crate::work::held_str(img.path_hex.as_str(), frame);
-                    let d = bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&img.rec_key.0.0));
+                    let d = blaze_own::text::format(frame, core::format_args!("{}", blaze_hex::Hex(&img.rec_key.0.0)));
                     let d = crate::work::held_str(d.as_str(), frame);
                     (p, h, d, img.generation)
                 })
             };
-            if let Some((img_path, _, _, _)) = active_boot
-                && !boot_images.contains(&img_path)
-            {
+            if let Some((img_path, _, _, _)) = active_boot.filter(|(path, _, _, _)| !boot_images.contains(path)) {
                 with alloc = row_alloc {
                     boot_images.push(img_path);
                 }
@@ -1848,7 +1845,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 with alloc = row_alloc {
                     env_pairs.push((env_k, env_v));
                 }
-                let _ = writeln!(bin_map, "{}\t{}", bin.guest_path.as_str(), host_path.as_str());
+                blaze_own::text::format_into(&mut bin_map, format_args!("{}\t{}\n", bin.guest_path.as_str(), host_path.as_str()));
             }
             #[cfg(target_os = "linux")]
             let _ = host_path;
@@ -1894,17 +1891,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let bound_count = bin
             .suite_cache
             .borrow()
-            .build_warm_boot_image(head, geom, self.alloc, &mut img_buf, &mut frontier_buf)
+            .build_warm_boot_image(head, geom, None, self.alloc, &mut img_buf, &mut frontier_buf)
             .map_err(make_err)?;
         if bound_count == 0 {
             return Ok(());
         }
-        let keys = crate::boot_image::save_cas(lent, boot_key, img_buf.as_slice()).map_err(make_err)?;
-        let rec = keys.record;
-        let (fptr, frec) =
-            crate::boot_image::save_bin_frontier(lent, rec, frontier_buf.as_slice()).map_err(make_err)?;
-        crate::boot_image::materialize_record(cx, &self.records_dir, rec, img_buf.as_slice())
-            .map_err(make_err)?;
+        let (rec, root) = crate::boot_image::save_warm_image(
+            cx, &self.records_dir, lent, boot_key, img_buf.as_slice(), frontier_buf.as_slice(),
+        ).map_err(make_err)?;
         let name_buf = crate::boot_image::record_file_name(rec);
         let file_name = core::str::from_utf8(&name_buf).map_err(|_| {
             make_err(crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })
@@ -1923,10 +1917,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 warm_count: warm_len,
             });
         }
-        *bin.boot_root.borrow_mut() = Some(BinBootRoot {
-            root_id: boot_key.root_id(),
-            keys: keys.with_companion(fptr, frec),
-        });
+        *bin.boot_root.borrow_mut() = Some(root);
         bin.boot_rebuilds.set(bin.boot_rebuilds.get().saturating_add(1));
         Ok(())
     }
@@ -1947,17 +1938,13 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         // to be accepted; retry transient `EINTR` up to a small bound and propagate any real
         // kernel error via `interpret_listener_poll` (rule 3, rule 18).
         let zero = Some(Timespec { sec: 0, nsec: 0 });
-        let mut listener = ListenerPoll::Err(Errno::Intr);
-        for _ in 0..8 {
-            let mut pfd = [PollFd::new(self.listener.fd(), PollEvents::IN)];
-            match poll(&mut pfd, zero) {
-                Err(Errno::Intr) => continue,
-                res => {
-                    listener = interpret_listener_poll(res, pfd[0].found());
-                    break;
-                }
-            }
-        }
+        let mut pfd = PollFd::new(self.listener.fd(), PollEvents::IN);
+        let result = bstd::safety::eintr_retry(
+            8,
+            || poll(core::slice::from_mut(&mut pfd), zero),
+            |errno| *errno == Errno::Intr,
+        );
+        let listener = interpret_listener_poll(result, pfd.found());
         self.proto.drain_owner_evidence(suite, row, listener, entered_fns, keep, keep_detail)
     }
 
@@ -2045,7 +2032,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 }
             } else {
                 let answer_res = bin_pool.pool.answer(child, |producer, reply| {
-                    let cross_suite = producer.is_some_and(|s| s != suite_id);
+                    let cross_suite = producer.map_or(false, |s| s != suite_id);
                     match reply {
                         Reply::Made(made) => {
                             let entry = made.entry.as_slice();
@@ -2165,6 +2152,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         }
                     }
                     BinCame::Failed(cause) => {
+                        // Cross-suite verification can fail before finish consumes the flight.
+                        // The session has already cleared its parked waiter.
+                        bin.suite_cache.borrow_mut().release_in_flight(park.row, park.epoch, park.private_retry);
                         let err = BinServeError {
                             owner,
                             package: owned_text(bin.package, self.tables),
@@ -2218,7 +2208,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         }
                     }
                 }
-                if self.proto.conn(idx).is_some_and(|c| !c.dead)
+                if self.proto.conn(idx).map_or(false, |c| !c.dead)
                     && !self.proto.pending_out(idx).is_empty()
                 {
                     progress |= flush_peer(&mut self.proto, idx);
@@ -2354,7 +2344,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         burst_progress = true;
                     }
                 }
-                let is_dead = self.proto.conn(idx).is_none_or(|c| c.dead);
+                let is_dead = self.proto.conn(idx).map_or(true, |c| c.dead);
                 if !is_dead && (found.contains(PollEvents::IN) || found.contains(PollEvents::HUP)) {
                     for _ in 0..4 {
                         let Some(fd) = self.proto.conn(idx).filter(|c| !c.dead).map(|c| c.transport.fd()) else {
@@ -2402,7 +2392,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                             }
                         }
                     }
-                    if self.proto.conn(idx).is_some_and(|c| !c.dead)
+                    if self.proto.conn(idx).map_or(false, |c| !c.dead)
                         && !self.proto.pending_out(idx).is_empty()
                         && flush_peer(&mut self.proto, idx)
                     {
@@ -2418,9 +2408,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             let bins_ref = self.bins.as_slice();
             self.proto.reap_dead_with(|bin_id, session| {
                 release_session_parked(bins_ref, bin_id, session);
-                if let Some(id) = bin_id
-                    && !reaped_bins.contains(&id)
-                {
+                if let Some(id) = bin_id.filter(|id| !reaped_bins.contains(id)) {
                     with alloc = self.alloc {
                         reaped_bins.push(id);
                     }
@@ -2556,19 +2544,11 @@ fn load_cached_bin_boot_image<'a, 'm>(
     geom: crate::boot_image::Geometry,
     store: &str,
     alloc: Alloc<'a>,
-) -> Result<Option<(BinBootImage<'a>, BinBootRoot, &'m [u8])>, crate::boot_image::BootImageError> {
-    let Some((keys, img_bytes)) = crate::boot_image::load_cas(lent, boot_key)? else {
+) -> Result<Option<(BinBootImage<'a>, crate::boot_image::WarmRoot, &'m [u8])>, crate::boot_image::BootImageError> {
+    let Some(image) = crate::boot_image::load_warm_image(cx, records_dir, lent, boot_key, head, geom)? else {
         return Ok(None);
     };
-    let rec = keys.record;
-    let view = crate::boot_image::ImageView::verify_record(img_bytes, rec)?;
-    if view.header.entry_symbol != head.line.symbol.0 || view.header.geometry != geom {
-        return Ok(None);
-    }
-    let Some((fptr, frec, frontier_bytes)) = crate::boot_image::load_bin_frontier(lent, rec)? else {
-        return Ok(None);
-    };
-    crate::boot_image::materialize_record(cx, records_dir, rec, img_bytes)?;
+    let rec = image.record;
     let name_buf = crate::boot_image::record_file_name(rec);
     let file_name = core::str::from_utf8(&name_buf)
         .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })?;
@@ -2580,13 +2560,10 @@ fn load_cached_bin_boot_image<'a, 'm>(
             path,
             path_hex,
             rec_key: rec,
-            warm_count: view.slot_count(),
+            warm_count: image.view.slot_count(),
         },
-        BinBootRoot {
-            root_id: boot_key.root_id(),
-            keys: keys.with_companion(fptr, frec),
-        },
-        frontier_bytes,
+        image.root,
+        image.frontier,
     )))
 }
 
@@ -2757,13 +2734,13 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     if !shared_path_existing {
         if shared_stubs.dir_guard.is_none() {
             let sguard = create_private_shared_stubs_dir(sock_nonce, tables)?;
-            let srel_name = bstd::mem::format_in!(frame, "bzb-{sock_nonce:016x}-s");
+            let srel_name = blaze_own::text::format(frame, core::format_args!("bzb-{sock_nonce:016x}-s"));
             let srel = Path::new(srel_name.as_str()).map_err(BinStubError::Path)?;
             let shandle = fs.home(cx, "/tmp", &srel).map_err(BinStubError::Home)?;
             shared_stubs.dir_guard = Some(sguard);
             shared_stubs.dir_handle = Some(shandle);
         }
-        let shared_name = bstd::mem::format_in!(frame, "b{bin_id}");
+        let shared_name = blaze_own::text::format(frame, core::format_args!("b{bin_id}"));
         let shared_rel = Path::new(shared_name.as_str()).map_err(BinStubError::Path)?;
         let (shared_abs, dir_handle) = match (shared_stubs.dir_guard.as_mut(), shared_stubs.dir_handle.as_ref()) {
             (Some(sguard), Some(shandle)) => {
@@ -2773,7 +2750,7 @@ fn prepare_shared_row_stub_files<'a, 'f>(
                 }
                 (abs, shandle)
             }
-            _ => {
+            (None, None) | (None, Some(_)) | (Some(_), None) => {
                 return Err(BinStubError::StubSlot {
                     path: owned_text(launcher_abs, tables),
                     why: "shared stub directory uninitialized",
@@ -2821,16 +2798,16 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     }
     link_path(shared_path, host_path.as_str(), tables)?;
 
-    let sidecar_path = bstd::mem::format_in!(frame, "{}.blaze-program", host_path.as_str());
+    let sidecar_path = blaze_own::text::format(frame, core::format_args!("{}.blaze-program", host_path.as_str()));
     with alloc = tables {
         guard.files.push(owned_text(sidecar_path.as_str(), tables));
     }
     let mut sidecar = Covariant::new(String::new(), alloc);
-    let _ = writeln!(sidecar, "owner={suite}:{row}");
+    blaze_own::text::format_into(&mut sidecar, format_args!("owner={suite}:{row}\n"));
     if let Some((image_hex, image_digest, image_gen)) = boot_image {
-        let _ = writeln!(sidecar, "image_hex={image_hex}");
-        let _ = writeln!(sidecar, "image_digest={image_digest}");
-        let _ = writeln!(sidecar, "image_gen={image_gen}");
+        blaze_own::text::format_into(&mut sidecar, format_args!("image_hex={image_hex}\n"));
+        blaze_own::text::format_into(&mut sidecar, format_args!("image_digest={image_digest}\n"));
+        blaze_own::text::format_into(&mut sidecar, format_args!("image_gen={image_gen}\n"));
     }
     write_small_file_posix(sidecar_path.as_str(), sidecar.as_bytes(), 0o600, tables)?;
     Ok(host_path)
@@ -2918,7 +2895,20 @@ fn chmod_path(path: &str, mode: blaze_sys::posix::types::mode_t, tables: Alloc<'
 
 #[cfg(test)]
 mod dst_tests {
-    use super::*;
+    use super::{
+        Alloc, BinBackend, BinProtocol, BinServeError, BinServeWhy, BinStubError, Child, ChildSent, Covariant,
+        EnteredFn, Errno, HANDSHAKE_LEN, LauncherTemplate, ListenerPoll, MultiSuiteError, Needs, NotKept,
+        ParentError, Reply, STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE,
+        STUB_SLOT_UNPATCHED, Scratch, String, Vec, WireOut, dedup_sorted, find_stub_slot, format_covariant,
+        owned_boot_err, owned_text, patch_stub_slot, read_be32, read_le32, resign_macho_after_patch,
+        should_build_warm_boot_image, wire_out,
+    };
+    #[cfg(unix)]
+    use super::{
+        SharedStubsPool, chmod_path, create_private_bins_dir, create_private_socket_dir,
+        interpret_listener_poll, prepare_shared_row_stub_files, read_file_posix, with_cstr,
+        write_small_file_posix,
+    };
     use blaze_hash::{FixedState, Set, SetOpts};
     use blaze_launch::wire::run::{Down, Needed, Symbol, Up};
     use blaze_launch::wire::{RecordId, split};
@@ -2950,7 +2940,7 @@ mod dst_tests {
             if upper <= 1 {
                 return 0;
             }
-            usize::try_from(self.next_u64() % (upper as u64)).unwrap_or(0)
+            usize::try_from(self.next_u64() % bstd::int::Cast::<usize, u64>::widen(upper)).unwrap_or(0)
         }
     }
 
@@ -3079,10 +3069,7 @@ mod dst_tests {
             })?;
             if self.inject_parent_err {
                 self.inject_parent_err = false;
-                let err_owner = match self.bug {
-                    PlantedBug::WrongErrorOwner => Some((999, 999)),
-                    _ => owner,
-                };
+                let err_owner = if self.bug == PlantedBug::WrongErrorOwner { Some((999, 999)) } else { owner };
                 return Err(BinServeError {
                     owner: err_owner,
                     package: owned_text(self.bin_names(bin_id).0, self.tables),
@@ -3475,12 +3462,9 @@ mod dst_tests {
                 } else {
                     (Ok(0), PollEvents::NONE)
                 };
-                let listener = match bug {
-                    PlantedBug::SwallowListenerPollError => match interpret_listener_poll(poll_res, poll_found) {
-                        ListenerPoll::Err(_) => ListenerPoll::Queued,
-                        other => other,
-                    },
-                    _ => interpret_listener_poll(poll_res, poll_found),
+                let listener = match interpret_listener_poll(poll_res, poll_found) {
+                    ListenerPoll::Err(_) if bug == PlantedBug::SwallowListenerPollError => ListenerPoll::Queued,
+                    poll @ (ListenerPoll::Idle | ListenerPoll::Queued | ListenerPoll::Err(_)) => poll,
                 };
                 let mut drained_entered = with alloc = alloc { Scratch::new() };
                 let mut drained_keep: Result<(), NotKept> = Ok(());
@@ -3705,7 +3689,9 @@ mod dst_tests {
                                 }
                             }
                         }
-                        _ => return Err("BZTV round-trip failed under matching certificate"),
+                        VerifiedDecode::Loaded(..) | VerifiedDecode::StaleCertificate | VerifiedDecode::Corrupt => {
+                            return Err("BZTV round-trip failed under matching certificate");
+                        }
                     }
                     let mut stale_closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>> =
                         Set::new(SetOpts { hasher: FixedState::default(), alloc, capacity: None });
@@ -3931,13 +3917,13 @@ mod dst_tests {
         patch_stub_slot(fake.as_mut_slice(), off, payload).expect("patch 1");
         assert_eq!(&fake[off..off + 16], STUB_SLOT_MAGIC);
         assert_eq!(&fake[off + 16..off + 32], STUB_SLOT_PATCHED);
-        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(payload.len() as u32));
+        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(u32::try_from(payload.len()).expect("fixture length")));
         assert_eq!(&fake[off + STUB_SLOT_HEADER..off + STUB_SLOT_HEADER + payload.len()], payload);
 
         // Re-patching with a shorter payload zeroes trailing stale bytes from the first payload.
         let shorter = b"mode=run\n";
         patch_stub_slot(fake.as_mut_slice(), off, shorter).expect("patch 2");
-        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(shorter.len() as u32));
+        assert_eq!(read_le32(fake.as_slice(), off + 32), Some(u32::try_from(shorter.len()).expect("fixture length")));
         assert!(fake[off + STUB_SLOT_HEADER + shorter.len()..off + STUB_SLOT_SIZE].iter().all(|&b| b == 0));
     }
 
@@ -3962,7 +3948,7 @@ mod dst_tests {
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 15].copy_from_slice(b"__TEXT\0");
-        macho[c + 48..c + 56].copy_from_slice(&(text_len as u64).to_le_bytes());
+        macho[c + 48..c + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(text_len).to_le_bytes());
         c += 72;
 
         // LC_SEGMENT_64 __LINKEDIT at offset 104 (72 bytes).
@@ -3970,24 +3956,24 @@ mod dst_tests {
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 19].copy_from_slice(b"__LINKEDIT\0");
-        macho[c + 40..c + 48].copy_from_slice(&(linkedit_off as u64).to_le_bytes());
+        macho[c + 40..c + 48].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(linkedit_off).to_le_bytes());
         c += 72;
 
         // LC_CODE_SIGNATURE at offset 176 (16 bytes).
         let sig_cmd = c;
         macho[c..c + 4].copy_from_slice(&0x1Du32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&16u32.to_le_bytes());
-        macho[c + 8..c + 12].copy_from_slice(&(sig_off as u32).to_le_bytes());
+        macho[c + 8..c + 12].copy_from_slice(&u32::try_from(sig_off).expect("fixture length").to_le_bytes());
 
         // Put an unpatched slot at `slot_off`, then sign with `blaze_export::sign::sign`.
         macho[slot_off..slot_off + 16].copy_from_slice(STUB_SLOT_MAGIC);
         macho[slot_off + 16..slot_off + 32].copy_from_slice(STUB_SLOT_UNPATCHED);
-        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", sig_off as u64)).expect("len");
-        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(init_sig_len as u32).to_le_bytes());
-        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
+        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", bstd::int::Cast::<usize, u64>::widen(sig_off))).expect("len");
+        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&u32::try_from(init_sig_len).expect("fixture length").to_le_bytes());
+        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(init_sig_len).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&(init_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
-        with alloc = alloc { blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true); }
+            .copy_from_slice(&blaze_mem::align::align_up_u64(bstd::int::Cast::<usize, u64>::widen(init_sig_len), 16 * 1024).to_le_bytes());
+        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", bstd::int::Cast::<usize, u64>::widen(text_len), true)); }
 
         let verify_all_pages = |buf: &[u8]| {
             let sig_sz = usize::try_from(read_le32(buf, sig_cmd + 12).expect("sig_sz")).expect("usize");
@@ -3999,7 +3985,7 @@ mod dst_tests {
             let hash_off = usize::try_from(read_be32(buf, cd + 16).expect("hash_off")).expect("usize");
             let n_slots = usize::try_from(read_be32(buf, cd + 28).expect("n_slots")).expect("usize");
             let page = blaze_export::sign::PAGE;
-            assert_eq!(n_slots, sig_off.div_ceil(page));
+            assert_eq!(n_slots, sig_off / page + usize::from(sig_off % page != 0));
             for p in 0..n_slots {
                 let expected = blaze_export::sign::page_digest(&buf[p * page..((p + 1) * page).min(sig_off)]);
                 let stored = &buf[cd + hash_off + p * 32..cd + hash_off + (p + 1) * 32];
@@ -4018,10 +4004,10 @@ mod dst_tests {
         let cms_sig_len = init_sig_len + 256;
         with alloc = alloc { macho.resize(sig_off + cms_sig_len, 0xCC); }
         macho[sig_off + 8..sig_off + 12].copy_from_slice(&2u32.to_be_bytes());
-        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(cms_sig_len as u32).to_le_bytes());
-        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(cms_sig_len as u64).to_le_bytes());
+        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&u32::try_from(cms_sig_len).expect("fixture length").to_le_bytes());
+        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(cms_sig_len).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&(cms_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
+            .copy_from_slice(&blaze_mem::align::align_up_u64(bstd::int::Cast::<usize, u64>::widen(cms_sig_len), 16 * 1024).to_le_bytes());
         patch_stub_slot(macho.as_mut_slice(), slot_off, b"mode=run\nowner=9:11\n").expect("patch general");
         with alloc = alloc { resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE) }.expect("general resign");
         verify_all_pages(macho.as_slice());
@@ -4208,7 +4194,7 @@ mod dst_tests {
                 let mut hs = with alloc = alloc { Scratch::new() };
                 with alloc = alloc {
                     encode_handshake(0, Some((0, peer_num)), &mut hs);
-                    hs.push((peer_num & 0xff) as u8);
+                    hs.push(peer_num.to_le_bytes()[0]);
                 }
                 proto
                     .feed_bytes(idx, hs.as_slice(), &mut backend)
@@ -4238,7 +4224,7 @@ mod dst_tests {
             if let Some((worker, tag)) = inflight.pop() {
                 backend.now += 1;
                 let mut bytes = SVec::new_in(shared);
-                bytes.extend_from_slice(&[tag as u8; 8]);
+                bytes.extend_from_slice(&[tag.to_le_bytes()[0]; 8]);
                 backend.relay.made(Time(backend.now), worker, bytes).expect("worker made");
                 while let Some((w, _, t)) = backend.relay.job() {
                     with alloc = alloc {
@@ -4286,7 +4272,7 @@ mod dst_tests {
         while let Some((worker, tag)) = inflight.pop() {
             backend.now += 1;
             let mut bytes = SVec::new_in(shared);
-            bytes.extend_from_slice(&[tag as u8; 8]);
+            bytes.extend_from_slice(&[tag.to_le_bytes()[0]; 8]);
             backend.relay.made(Time(backend.now), worker, bytes).expect("final drain made");
             while let Some((w, _, t)) = backend.relay.job() {
                 with alloc = alloc {
@@ -4349,33 +4335,33 @@ mod dst_tests {
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 15].copy_from_slice(b"__TEXT\0");
-        macho[c + 48..c + 56].copy_from_slice(&(text_len as u64).to_le_bytes());
+        macho[c + 48..c + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(text_len).to_le_bytes());
         c += 72;
         let linkedit_cmd = c;
         macho[c..c + 4].copy_from_slice(&0x19u32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&72u32.to_le_bytes());
         macho[c + 8..c + 19].copy_from_slice(b"__LINKEDIT\0");
-        macho[c + 40..c + 48].copy_from_slice(&(sig_off as u64).to_le_bytes());
+        macho[c + 40..c + 48].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(sig_off).to_le_bytes());
         c += 72;
         let sig_cmd = c;
         macho[c..c + 4].copy_from_slice(&0x1Du32.to_le_bytes());
         macho[c + 4..c + 8].copy_from_slice(&16u32.to_le_bytes());
-        macho[c + 8..c + 12].copy_from_slice(&(sig_off as u32).to_le_bytes());
+        macho[c + 8..c + 12].copy_from_slice(&u32::try_from(sig_off).expect("fixture length").to_le_bytes());
         macho[slot_off..slot_off + 16].copy_from_slice(STUB_SLOT_MAGIC);
         macho[slot_off + 16..slot_off + 32].copy_from_slice(STUB_SLOT_UNPATCHED);
-        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", sig_off as u64)).expect("len");
-        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(init_sig_len as u32).to_le_bytes());
-        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
+        let init_sig_len = usize::try_from(blaze_export::sign::len("blaze-launcher", bstd::int::Cast::<usize, u64>::widen(sig_off))).expect("len");
+        macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&u32::try_from(init_sig_len).expect("fixture length").to_le_bytes());
+        macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&bstd::int::Cast::<usize, u64>::widen(init_sig_len).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
-            .copy_from_slice(&(init_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
-        with alloc = alloc { blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true); }
+            .copy_from_slice(&blaze_mem::align::align_up_u64(bstd::int::Cast::<usize, u64>::widen(init_sig_len), 16 * 1024).to_le_bytes());
+        with alloc = alloc { assert!(blaze_export::sign::sign(&mut macho, "blaze-launcher", bstd::int::Cast::<usize, u64>::widen(text_len), true)); }
 
         let mut nonce_bytes = [0u8; 8];
         bstd::test::expect_ok(blaze_sys::posix::io::getentropy(&mut nonce_bytes));
         let nonce = u64::from_le_bytes(nonce_bytes);
-        let tpl_dir_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-tpl");
+        let tpl_dir_name = blaze_own::text::format(&frame, core::format_args!("bzb-{nonce:016x}-tpl"));
         let mut tpl_guard = ok_stub(create_private_bins_dir(tpl_dir_name.as_str(), alloc), "tpl dir");
-        let launcher_path = bstd::mem::format_in!(&frame, "{}/blaze-launcher", tpl_guard.dir.as_str());
+        let launcher_path = blaze_own::text::format(&frame, core::format_args!("{}/blaze-launcher", tpl_guard.dir.as_str()));
         with alloc = alloc {
             tpl_guard.files.push(owned_text(launcher_path.as_str(), alloc));
         }
@@ -4393,7 +4379,7 @@ mod dst_tests {
         // 2. Prepare 16 rows (first 4 cold without BZEX01, next 12 warm with BZEX01 gen=1).
         for row in 0..16u32 {
             let suite = row / 8;
-            let rel_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-r{suite}-{row}");
+            let rel_name = blaze_own::text::format(&frame, core::format_args!("bzb-{nonce:016x}-r{suite}-{row}"));
             let mut row_guard = ok_stub(create_private_bins_dir(rel_name.as_str(), alloc), "row dir");
             let boot_arg = (row >= 4).then_some((boot_hex.as_str(), boot_digest, 1u32));
             let host_path = ok_stub(
@@ -4436,20 +4422,22 @@ mod dst_tests {
             assert_eq!(st.st_mode & 0o777, 0o755, "shared stub inode stays executable (0o755)");
 
             // Verify per-row `.blaze-program` sidecar has exact `owner=<suite>:<row>` and boot coords.
-            let sidecar_path = bstd::mem::format_in!(&frame, "{}.blaze-program", host_path.as_str());
+            let sidecar_path = blaze_own::text::format(&frame, core::format_args!("{}.blaze-program", host_path.as_str()));
             let sidecar_bytes = ok_stub(read_file_posix(sidecar_path.as_str(), alloc, alloc), "read sidecar");
             let sidecar_text = core::str::from_utf8(sidecar_bytes.as_slice()).expect("utf8 sidecar");
-            let expected_owner = bstd::mem::format_in!(&frame, "owner={suite}:{row}\n");
+            let expected_owner = blaze_own::text::format(&frame, core::format_args!("owner={suite}:{row}\n"));
             assert!(
                 sidecar_text.contains(expected_owner.as_str()),
                 "row {row} sidecar missing `{}`: `{sidecar_text}`",
                 expected_owner.as_str()
             );
             if row >= 4 {
-                let expected_img = bstd::mem::format_in!(
+                let expected_img = blaze_own::text::format(
                     &frame,
-                    "image_hex={}\nimage_digest={boot_digest}\nimage_gen=1\n",
-                    boot_hex.as_str()
+                    core::format_args!(
+                        "image_hex={}\nimage_digest={boot_digest}\nimage_gen=1\n",
+                        boot_hex.as_str()
+                    ),
                 );
                 assert!(
                     sidecar_text.contains(expected_img.as_str()),
@@ -4606,9 +4594,9 @@ mod dst_tests {
         alloc: Alloc<'a>,
         callee: [u8; 32],
         load_static: Option<[u8; 32]>,
-    ) -> impl core::ops::Deref<Target = [u8]> + 'a {
+    ) -> blaze_tier::record::RecordBytes<'a> {
         use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
-        use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+        use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encoded, seal};
         let mut rec = Emitted::new_in(alloc);
         let insts: [u32; 8] = [
             0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
@@ -4620,21 +4608,21 @@ mod dst_tests {
             0xf940_0000, // ldr x0, [x0, #0]
             0xd65f_03c0, // ret
         ];
-        for inst in insts {
-            rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc {
+            for inst in insts {
+                rec.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee) });
+            rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
+            rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
+            if let Some(st) = load_static {
+                let t_st = rec.target(Target { space: Space::Static, symbol: CodeSymbol(st) });
+                rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_st, addend: 0 });
+                rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_st, addend: 0 });
+            }
+            bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
         }
-        let t_callee = rec.target(Target { space: Space::Func, symbol: CodeSymbol(callee) });
-        rec.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_callee, addend: 0 });
-        rec.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
-        if let Some(st) = load_static {
-            let t_st = rec.target(Target { space: Space::Static, symbol: CodeSymbol(st) });
-            rec.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPage21, target: t_st, addend: 0 });
-            rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_st, addend: 0 });
-        }
-        bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
-        let mut out = blaze_own::Vec::new_in(alloc);
-        encode(&bstd::test::expect_ok(seal(rec)), &mut out);
-        out
+        encoded(&bstd::test::expect_ok(seal(rec)), alloc)
     }
 
     fn ok_boot<T>(r: Result<T, crate::boot_image::BootImageError>, what: &str) -> T {
@@ -4664,16 +4652,16 @@ mod dst_tests {
         let entry_bytes = make_test_bin_fn(alloc, warm_callee, Some(static_sym));
         let warm_bytes = make_test_bin_fn(alloc, cold_callee, None);
         let mut d = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
-        d.bytes.extend_from_slice(&99u64.to_le_bytes());
-        let mut datum_bytes = blaze_own::Vec::new_in(alloc);
-        bstd::test::expect_ok(d.seal()).encode(&mut datum_bytes);
+        with alloc = alloc { d.bytes.extend_from_slice(&99u64.to_le_bytes()); }
+        let mut datum_bytes = with alloc = alloc { Scratch::new() };
+        bstd::test::expect_ok(d.seal()).encode(&mut (&mut *datum_bytes, alloc));
 
         let datums = [DatumInput { symbol: static_sym, bytes: datum_bytes.as_slice() }];
         let groups = [
             GroupInput {
                 symbol: entry_sym,
-                record_id: blaze_blake3::hash(&entry_bytes),
-                code_bytes: &entry_bytes,
+                record_id: blaze_blake3::hash(entry_bytes.as_slice()),
+                code_bytes: entry_bytes.as_slice(),
                 proof: None,
                 values: &[],
                 datums: &datums,
@@ -4682,8 +4670,8 @@ mod dst_tests {
             },
             GroupInput {
                 symbol: warm_callee,
-                record_id: blaze_blake3::hash(&warm_bytes),
-                code_bytes: &warm_bytes,
+                record_id: blaze_blake3::hash(warm_bytes.as_slice()),
+                code_bytes: warm_bytes.as_slice(),
                 proof: None,
                 values: &[],
                 datums: &[],

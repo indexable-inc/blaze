@@ -11,7 +11,6 @@
 
 // `fmt` is named by the `words!` macro of kind.rs, expanded in this module.
 use core::fmt;
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
@@ -20,45 +19,256 @@ use blaze_own::Alloc;
 use crate::scratch::ScratchVec;
 
 use crate::column::{
-    Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_text, field_at,
+    Column, NONE, RecordBytes, Strings, Text, at_of_record, check_text, field_at,
     finish_with, key_of_word, key_word, text_of,
 };
 use crate::error::BuildError;
-use crate::kind::{CallShape, Edition, Place, PlaceTag, byte_enum};
+use crate::kind::{CallShape, Edition, Place, PlaceTag, check_byte_enum};
 
-byte_enum! {
-    /// The builtin function-like macros, by name.
-    pub enum BuiltinFn, refused as "a byte that is no builtin function-like macro" {
-        FormatArgs = 0 => "format_args",
-        FormatArgsNl = 1 => "format_args_nl",
-        ConstFormatArgs = 2 => "const_format_args",
-        Concat = 3 => "concat",
-        Stringify = 4 => "stringify",
-        /// `core::panic!` and `std::panic!`: `$crate` tells them apart.
-        Panic = 5 => "panic",
-        Unreachable = 6 => "unreachable",
-        Cfg = 7 => "cfg",
-        Env = 8 => "env",
-        OptionEnv = 9 => "option_env",
-        IncludeStr = 10 => "include_str",
-        IncludeBytes = 11 => "include_bytes",
-        Line = 12 => "line",
-        Column = 13 => "column",
-        File = 14 => "file",
-        ModulePath = 15 => "module_path",
-        CompileError = 16 => "compile_error",
-        Include = 17 => "include",
-        Assert = 18 => "assert",
-        ConcatBytes = 19 => "concat_bytes",
-        Asm = 20 => "asm",
-        GlobalAsm = 21 => "global_asm",
-        NakedAsm = 22 => "naked_asm",
-        CfgSelect = 23 => "cfg_select",
-        TraceMacros = 24 => "trace_macros",
-        LogSyntax = 25 => "log_syntax",
-        /// core's `pattern_type!(T is PAT)` (library/core/src/pat.rs): written
-        /// `builtin # pattern_type(T is PAT)`, the form the parser reads a pattern type in.
-        PatternType = 26 => "pattern_type",
+/// The builtin function-like macros, by name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum BuiltinFn {
+    FormatArgs = 0,
+    FormatArgsNl = 1,
+    ConstFormatArgs = 2,
+    Concat = 3,
+    Stringify = 4,
+    /// `core::panic!` and `std::panic!`: `$crate` tells them apart.
+    Panic = 5,
+    Unreachable = 6,
+    Cfg = 7,
+    Env = 8,
+    OptionEnv = 9,
+    IncludeStr = 10,
+    IncludeBytes = 11,
+    Line = 12,
+    Column = 13,
+    File = 14,
+    ModulePath = 15,
+    CompileError = 16,
+    Include = 17,
+    Assert = 18,
+    ConcatBytes = 19,
+    Asm = 20,
+    GlobalAsm = 21,
+    NakedAsm = 22,
+    CfgSelect = 23,
+    TraceMacros = 24,
+    LogSyntax = 25,
+    /// core's `pattern_type!(T is PAT)` (library/core/src/pat.rs): written
+    /// `builtin # pattern_type(T is PAT)`, the form the parser reads a pattern type in.
+    PatternType = 26,
+}
+
+impl BuiltinFn {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 27] = [
+        Self::FormatArgs,
+        Self::FormatArgsNl,
+        Self::ConstFormatArgs,
+        Self::Concat,
+        Self::Stringify,
+        Self::Panic,
+        Self::Unreachable,
+        Self::Cfg,
+        Self::Env,
+        Self::OptionEnv,
+        Self::IncludeStr,
+        Self::IncludeBytes,
+        Self::Line,
+        Self::Column,
+        Self::File,
+        Self::ModulePath,
+        Self::CompileError,
+        Self::Include,
+        Self::Assert,
+        Self::ConcatBytes,
+        Self::Asm,
+        Self::GlobalAsm,
+        Self::NakedAsm,
+        Self::CfgSelect,
+        Self::TraceMacros,
+        Self::LogSyntax,
+        Self::PatternType,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::FormatArgs),
+            1 => Some(Self::FormatArgsNl),
+            2 => Some(Self::ConstFormatArgs),
+            3 => Some(Self::Concat),
+            4 => Some(Self::Stringify),
+            5 => Some(Self::Panic),
+            6 => Some(Self::Unreachable),
+            7 => Some(Self::Cfg),
+            8 => Some(Self::Env),
+            9 => Some(Self::OptionEnv),
+            10 => Some(Self::IncludeStr),
+            11 => Some(Self::IncludeBytes),
+            12 => Some(Self::Line),
+            13 => Some(Self::Column),
+            14 => Some(Self::File),
+            15 => Some(Self::ModulePath),
+            16 => Some(Self::CompileError),
+            17 => Some(Self::Include),
+            18 => Some(Self::Assert),
+            19 => Some(Self::ConcatBytes),
+            20 => Some(Self::Asm),
+            21 => Some(Self::GlobalAsm),
+            22 => Some(Self::NakedAsm),
+            23 => Some(Self::CfgSelect),
+            24 => Some(Self::TraceMacros),
+            25 => Some(Self::LogSyntax),
+            26 => Some(Self::PatternType),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::FormatArgs => 0,
+            Self::FormatArgsNl => 1,
+            Self::ConstFormatArgs => 2,
+            Self::Concat => 3,
+            Self::Stringify => 4,
+            Self::Panic => 5,
+            Self::Unreachable => 6,
+            Self::Cfg => 7,
+            Self::Env => 8,
+            Self::OptionEnv => 9,
+            Self::IncludeStr => 10,
+            Self::IncludeBytes => 11,
+            Self::Line => 12,
+            Self::Column => 13,
+            Self::File => 14,
+            Self::ModulePath => 15,
+            Self::CompileError => 16,
+            Self::Include => 17,
+            Self::Assert => 18,
+            Self::ConcatBytes => 19,
+            Self::Asm => 20,
+            Self::GlobalAsm => 21,
+            Self::NakedAsm => 22,
+            Self::CfgSelect => 23,
+            Self::TraceMacros => 24,
+            Self::LogSyntax => 25,
+            Self::PatternType => 26,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FormatArgs => "format_args",
+            Self::FormatArgsNl => "format_args_nl",
+            Self::ConstFormatArgs => "const_format_args",
+            Self::Concat => "concat",
+            Self::Stringify => "stringify",
+            Self::Panic => "panic",
+            Self::Unreachable => "unreachable",
+            Self::Cfg => "cfg",
+            Self::Env => "env",
+            Self::OptionEnv => "option_env",
+            Self::IncludeStr => "include_str",
+            Self::IncludeBytes => "include_bytes",
+            Self::Line => "line",
+            Self::Column => "column",
+            Self::File => "file",
+            Self::ModulePath => "module_path",
+            Self::CompileError => "compile_error",
+            Self::Include => "include",
+            Self::Assert => "assert",
+            Self::ConcatBytes => "concat_bytes",
+            Self::Asm => "asm",
+            Self::GlobalAsm => "global_asm",
+            Self::NakedAsm => "naked_asm",
+            Self::CfgSelect => "cfg_select",
+            Self::TraceMacros => "trace_macros",
+            Self::LogSyntax => "log_syntax",
+            Self::PatternType => "pattern_type",
+        }
+    }
+}
+
+impl fmt::Display for BuiltinFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for BuiltinFn {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for BuiltinFn {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("BuiltinFn"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("FormatArgs"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("FormatArgsNl"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("ConstFormatArgs"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("Concat"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("Stringify"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("Panic"),
+        blaze_format::Part::U64(5),
+        blaze_format::Part::Str("Unreachable"),
+        blaze_format::Part::U64(6),
+        blaze_format::Part::Str("Cfg"),
+        blaze_format::Part::U64(7),
+        blaze_format::Part::Str("Env"),
+        blaze_format::Part::U64(8),
+        blaze_format::Part::Str("OptionEnv"),
+        blaze_format::Part::U64(9),
+        blaze_format::Part::Str("IncludeStr"),
+        blaze_format::Part::U64(10),
+        blaze_format::Part::Str("IncludeBytes"),
+        blaze_format::Part::U64(11),
+        blaze_format::Part::Str("Line"),
+        blaze_format::Part::U64(12),
+        blaze_format::Part::Str("Column"),
+        blaze_format::Part::U64(13),
+        blaze_format::Part::Str("File"),
+        blaze_format::Part::U64(14),
+        blaze_format::Part::Str("ModulePath"),
+        blaze_format::Part::U64(15),
+        blaze_format::Part::Str("CompileError"),
+        blaze_format::Part::U64(16),
+        blaze_format::Part::Str("Include"),
+        blaze_format::Part::U64(17),
+        blaze_format::Part::Str("Assert"),
+        blaze_format::Part::U64(18),
+        blaze_format::Part::Str("ConcatBytes"),
+        blaze_format::Part::U64(19),
+        blaze_format::Part::Str("Asm"),
+        blaze_format::Part::U64(20),
+        blaze_format::Part::Str("GlobalAsm"),
+        blaze_format::Part::U64(21),
+        blaze_format::Part::Str("NakedAsm"),
+        blaze_format::Part::U64(22),
+        blaze_format::Part::Str("CfgSelect"),
+        blaze_format::Part::U64(23),
+        blaze_format::Part::Str("TraceMacros"),
+        blaze_format::Part::U64(24),
+        blaze_format::Part::Str("LogSyntax"),
+        blaze_format::Part::U64(25),
+        blaze_format::Part::Str("PatternType"),
+        blaze_format::Part::U64(26),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no builtin function-like macro")
     }
 }
 
@@ -76,57 +286,389 @@ impl BuiltinFn {
     }
 }
 
-byte_enum! {
-    /// The builtin attribute macros, by name.
-    pub enum BuiltinAttr, refused as "a byte that is no builtin attribute macro" {
-        Test = 0 => "test",
-        Bench = 1 => "bench",
-        TestCase = 2 => "test_case",
-        GlobalAllocator = 3 => "global_allocator",
-        CfgEval = 4 => "cfg_eval",
-        Derive = 5 => "derive",
-        DeriveConst = 6 => "derive_const",
-        AllocErrorHandler = 7 => "alloc_error_handler",
+/// The builtin attribute macros, by name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum BuiltinAttr {
+    Test = 0,
+    Bench = 1,
+    TestCase = 2,
+    GlobalAllocator = 3,
+    CfgEval = 4,
+    Derive = 5,
+    DeriveConst = 6,
+    AllocErrorHandler = 7,
+}
+
+impl BuiltinAttr {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 8] = [
+        Self::Test,
+        Self::Bench,
+        Self::TestCase,
+        Self::GlobalAllocator,
+        Self::CfgEval,
+        Self::Derive,
+        Self::DeriveConst,
+        Self::AllocErrorHandler,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Test),
+            1 => Some(Self::Bench),
+            2 => Some(Self::TestCase),
+            3 => Some(Self::GlobalAllocator),
+            4 => Some(Self::CfgEval),
+            5 => Some(Self::Derive),
+            6 => Some(Self::DeriveConst),
+            7 => Some(Self::AllocErrorHandler),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Test => 0,
+            Self::Bench => 1,
+            Self::TestCase => 2,
+            Self::GlobalAllocator => 3,
+            Self::CfgEval => 4,
+            Self::Derive => 5,
+            Self::DeriveConst => 6,
+            Self::AllocErrorHandler => 7,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Bench => "bench",
+            Self::TestCase => "test_case",
+            Self::GlobalAllocator => "global_allocator",
+            Self::CfgEval => "cfg_eval",
+            Self::Derive => "derive",
+            Self::DeriveConst => "derive_const",
+            Self::AllocErrorHandler => "alloc_error_handler",
+        }
     }
 }
 
-byte_enum! {
-    /// The builtin derives, by name.
-    pub enum BuiltinDerive, refused as "a byte that is no builtin derive" {
-        Copy = 0 => "Copy",
-        Clone = 1 => "Clone",
-        Default = 2 => "Default",
-        Debug = 3 => "Debug",
-        Hash = 4 => "Hash",
-        Ord = 5 => "Ord",
-        PartialOrd = 6 => "PartialOrd",
-        Eq = 7 => "Eq",
-        PartialEq = 8 => "PartialEq",
-        /// `#[derive(ConstParamTy)]`: an impl of `core::marker::ConstParamTy_`.
-        ConstParamTy = 9 => "ConstParamTy",
+impl fmt::Display for BuiltinAttr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
-byte_enum! {
-    /// How a proc macro is called: `#[proc_macro]`, `#[proc_macro_attribute]` or
-    /// `#[proc_macro_derive]`.
-    pub enum ProcKind, refused as "a byte that is no proc macro kind" {
-        FnLike = 0 => "function-like",
-        Attr = 1 => "attribute",
-        Derive = 2 => "derive",
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for BuiltinAttr {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for BuiltinAttr {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("BuiltinAttr"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Test"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Bench"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("TestCase"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("GlobalAllocator"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("CfgEval"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("Derive"),
+        blaze_format::Part::U64(5),
+        blaze_format::Part::Str("DeriveConst"),
+        blaze_format::Part::U64(6),
+        blaze_format::Part::Str("AllocErrorHandler"),
+        blaze_format::Part::U64(7),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no builtin attribute macro")
     }
 }
 
-byte_enum! {
-    /// How an expansion's mark resolves names (rustc's `Transparency`).
-    pub enum Transparency, refused as "a byte that is no transparency" {
-        /// Resolved at the call site (`Span::call_site`, `macro` hygiene opt-outs).
-        Transparent = 0 => "transparent",
-        /// Locals, labels and `$crate` at the definition, everything else at the call site
-        /// (`macro_rules!`, `Span::mixed_site`).
-        SemiOpaque = 1 => "semi-opaque",
-        /// Resolved at the definition (`macro`, `Span::def_site`).
-        Opaque = 2 => "opaque",
+/// The builtin derives, by name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum BuiltinDerive {
+    Copy = 0,
+    Clone = 1,
+    Default = 2,
+    Debug = 3,
+    Hash = 4,
+    Ord = 5,
+    PartialOrd = 6,
+    Eq = 7,
+    PartialEq = 8,
+    /// `#[derive(ConstParamTy)]`: an impl of `core::marker::ConstParamTy_`.
+    ConstParamTy = 9,
+}
+
+impl BuiltinDerive {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 10] = [
+        Self::Copy,
+        Self::Clone,
+        Self::Default,
+        Self::Debug,
+        Self::Hash,
+        Self::Ord,
+        Self::PartialOrd,
+        Self::Eq,
+        Self::PartialEq,
+        Self::ConstParamTy,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Copy),
+            1 => Some(Self::Clone),
+            2 => Some(Self::Default),
+            3 => Some(Self::Debug),
+            4 => Some(Self::Hash),
+            5 => Some(Self::Ord),
+            6 => Some(Self::PartialOrd),
+            7 => Some(Self::Eq),
+            8 => Some(Self::PartialEq),
+            9 => Some(Self::ConstParamTy),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Copy => 0,
+            Self::Clone => 1,
+            Self::Default => 2,
+            Self::Debug => 3,
+            Self::Hash => 4,
+            Self::Ord => 5,
+            Self::PartialOrd => 6,
+            Self::Eq => 7,
+            Self::PartialEq => 8,
+            Self::ConstParamTy => 9,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Clone => "Clone",
+            Self::Default => "Default",
+            Self::Debug => "Debug",
+            Self::Hash => "Hash",
+            Self::Ord => "Ord",
+            Self::PartialOrd => "PartialOrd",
+            Self::Eq => "Eq",
+            Self::PartialEq => "PartialEq",
+            Self::ConstParamTy => "ConstParamTy",
+        }
+    }
+}
+
+impl fmt::Display for BuiltinDerive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for BuiltinDerive {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for BuiltinDerive {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("BuiltinDerive"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Copy"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Clone"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Default"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("Debug"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("Hash"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("Ord"),
+        blaze_format::Part::U64(5),
+        blaze_format::Part::Str("PartialOrd"),
+        blaze_format::Part::U64(6),
+        blaze_format::Part::Str("Eq"),
+        blaze_format::Part::U64(7),
+        blaze_format::Part::Str("PartialEq"),
+        blaze_format::Part::U64(8),
+        blaze_format::Part::Str("ConstParamTy"),
+        blaze_format::Part::U64(9),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no builtin derive")
+    }
+}
+
+/// How a proc macro is called: `#[proc_macro]`, `#[proc_macro_attribute]` or
+/// `#[proc_macro_derive]`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum ProcKind {
+    FnLike = 0,
+    Attr = 1,
+    Derive = 2,
+}
+
+impl ProcKind {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 3] = [Self::FnLike, Self::Attr, Self::Derive];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::FnLike),
+            1 => Some(Self::Attr),
+            2 => Some(Self::Derive),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::FnLike => 0,
+            Self::Attr => 1,
+            Self::Derive => 2,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FnLike => "function-like",
+            Self::Attr => "attribute",
+            Self::Derive => "derive",
+        }
+    }
+}
+
+impl fmt::Display for ProcKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for ProcKind {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for ProcKind {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("ProcKind"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("FnLike"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Attr"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Derive"),
+        blaze_format::Part::U64(2),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no proc macro kind")
+    }
+}
+
+/// How an expansion's mark resolves names (rustc's `Transparency`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum Transparency {
+    /// Resolved at the call site (`Span::call_site`, `macro` hygiene opt-outs).
+    Transparent = 0,
+    /// Locals, labels and `$crate` at the definition, everything else at the call site
+    /// (`macro_rules!`, `Span::mixed_site`).
+    SemiOpaque = 1,
+    /// Resolved at the definition (`macro`, `Span::def_site`).
+    Opaque = 2,
+}
+
+impl Transparency {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 3] = [Self::Transparent, Self::SemiOpaque, Self::Opaque];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Transparent),
+            1 => Some(Self::SemiOpaque),
+            2 => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Transparent => 0,
+            Self::SemiOpaque => 1,
+            Self::Opaque => 2,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Transparent => "transparent",
+            Self::SemiOpaque => "semi-opaque",
+            Self::Opaque => "opaque",
+        }
+    }
+}
+
+impl fmt::Display for Transparency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for Transparency {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for Transparency {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("Transparency"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Transparent"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("SemiOpaque"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Opaque"),
+        blaze_format::Part::U64(2),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no transparency")
     }
 }
 
@@ -145,15 +687,100 @@ pub enum MacroKind {
     ProcMacro { krate: CrateItemKey, kind: ProcKind },
 }
 
-byte_enum! {
-    /// [`MacroKind`]'s byte in a record; the builtin's or proc macro's own byte is beside it.
-    pub(crate) enum MacroKindTag, refused as "a byte that is no macro kind" {
-        Rules = 0 => "macro_rules",
-        Macro2 = 1 => "macro",
-        BuiltinFn = 2 => "builtin function-like",
-        BuiltinAttr = 3 => "builtin attribute",
-        BuiltinDerive = 4 => "builtin derive",
-        ProcMacro = 5 => "proc macro",
+/// [`MacroKind`]'s byte in a record; the builtin's or proc macro's own byte is beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum MacroKindTag {
+    Rules = 0,
+    Macro2 = 1,
+    BuiltinFn = 2,
+    BuiltinAttr = 3,
+    BuiltinDerive = 4,
+    ProcMacro = 5,
+}
+
+impl MacroKindTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Rules,
+        Self::Macro2,
+        Self::BuiltinFn,
+        Self::BuiltinAttr,
+        Self::BuiltinDerive,
+        Self::ProcMacro,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Rules),
+            1 => Some(Self::Macro2),
+            2 => Some(Self::BuiltinFn),
+            3 => Some(Self::BuiltinAttr),
+            4 => Some(Self::BuiltinDerive),
+            5 => Some(Self::ProcMacro),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Rules => 0,
+            Self::Macro2 => 1,
+            Self::BuiltinFn => 2,
+            Self::BuiltinAttr => 3,
+            Self::BuiltinDerive => 4,
+            Self::ProcMacro => 5,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Rules => "macro_rules",
+            Self::Macro2 => "macro",
+            Self::BuiltinFn => "builtin function-like",
+            Self::BuiltinAttr => "builtin attribute",
+            Self::BuiltinDerive => "builtin derive",
+            Self::ProcMacro => "proc macro",
+        }
+    }
+}
+
+impl fmt::Display for MacroKindTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for MacroKindTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for MacroKindTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("MacroKindTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Rules"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Macro2"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("BuiltinFn"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("BuiltinAttr"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("BuiltinDerive"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("ProcMacro"),
+        blaze_format::Part::U64(5),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no macro kind")
     }
 }
 
@@ -274,6 +901,10 @@ blaze_format::record! {
     }
 }
 
+type MacroDefRootOffsets = crate::RecordOffsets<
+    MacroDefRoot, { blaze_format::declared::Reflected::<MacroDefRoot>::COUNT },
+>;
+
 /// What a macro definition is, besides its helper attributes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MacroDefHead<'a> {
@@ -348,7 +979,7 @@ impl<'a, 'b> MacroDef<'a, 'b> {
             None => (PlaceTag::File, none, NONE),
         };
         let (kind, which, krate) = head.kind.to_record();
-        Ok(finish_with(out, |at| MacroDefRoot {
+        finish_with(out, "MacroDef", |at| Ok(MacroDefRoot {
             item: head.item.0,
             content: head.content,
             body: head.body.unwrap_or(none),
@@ -360,8 +991,8 @@ impl<'a, 'b> MacroDef<'a, 'b> {
             dollar_crate: head.dollar_crate.map_or(none, |k| k.0),
             name,
             index,
-            helpers: helpers.slice(at, offset_of!(MacroDefRoot, helpers)),
-            strings: text.slice(at, offset_of!(MacroDefRoot, strings)),
+            helpers: helpers.try_slice(at, const { MacroDefRootOffsets::field("helpers") })?,
+            strings: text.try_slice(at, const { MacroDefRootOffsets::field("strings") })?,
             kind,
             which,
             place,
@@ -400,19 +1031,19 @@ impl<'a> MacroDefView<'a> {
         let at = at_of_record(blaze_format::Verified::get(root), buffer);
         if root.pad != [0; 3] {
             return Err(FormatError::Invalid {
-                at: field_at(at, offset_of!(MacroDefRoot, pad)),
+                at: field_at(at, const { MacroDefRootOffsets::field("pad") }),
                 what: "a macro definition's padding is not zero",
             });
         }
         if !root.has_dollar_crate && root.dollar_crate != ContentId([0; 32]) {
             return Err(FormatError::Invalid {
-                at: field_at(at, offset_of!(MacroDefRoot, dollar_crate)),
+                at: field_at(at, const { MacroDefRootOffsets::field("dollar_crate") }),
                 what: "an absent dollar_crate override is not zero",
             });
         }
         let kind = MacroKind::from_record(root.kind, root.which, root.krate).ok_or(
             FormatError::Invalid {
-                at: field_at(at, offset_of!(MacroDefRoot, which)),
+                at: field_at(at, const { MacroDefRootOffsets::field("which") }),
                 what: "a macro kind's byte or crate that its kind does not write",
             },
         )?;

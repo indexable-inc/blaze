@@ -19,8 +19,8 @@ impl core::hash::Hasher for KeyHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(word) = bytes.first_chunk::<8>() {
-            self.0 ^= u64::from_le_bytes(*word);
+        if let Some((word, _)) = crate::fold::take_block::<8>(bytes) {
+            self.0 ^= u64::from_le_bytes(word);
         }
     }
 

@@ -3,11 +3,11 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::{cmp::Ordering, fmt};
+use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
-use blaze_own::{String, Vec};
+use blaze_own::{Erased, String, Vec, cap};
 
-use crate::{Build, Map, Order, Visit, Walk};
+use crate::{ArrayBuilder, Map, Order, Visit, Walk, map::MapCopy};
 
 /// An integer as written: any `u64` or any `i64`, one representation per number (a
 /// non-negative one is always held as `u64`), so equality is the numbers' equality.
@@ -62,11 +62,20 @@ impl Int {
     /// The number as a float when the float is exactly it (`|n| <= 2^53`, or a power of two's
     /// multiple that lands exactly), else `None`.
     pub fn as_f64_exact(self) -> Option<f64> {
-        #[expect(blaze::as_cast, reason = "rounded on purpose, then checked to be exact")]
-        let f = self.as_i128() as f64;
-        #[expect(blaze::as_cast, reason = "the float is finite and within i128, checked back")]
-        let back = f as i128;
-        (back == self.as_i128()).then_some(f)
+        let magnitude = match self.0 {
+            Repr::NonNegative(n) => n,
+            Repr::Negative(n) => n.unsigned_abs(),
+        };
+        // Only the bits from the highest to the lowest set bit need a significand.
+        let width = u64::BITS - magnitude.leading_zeros();
+        if width.saturating_sub(magnitude.trailing_zeros()) > f64::MANTISSA_DIGITS {
+            return None;
+        }
+        let [a, b, c, d, e, f, g, h] = magnitude.to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        let exact = f64::from(hi) * 4_294_967_296.0 + f64::from(lo);
+        Some(if self.is_negative() { -exact } else { exact })
     }
 }
 
@@ -149,47 +158,52 @@ pub enum Value<A: Allocator> {
     Map(Map<A>),
 }
 
-/// A drop without recursion, so a value read from untrusted bytes at any depth a reader
-/// accepts cannot overflow the stack as it goes: each container's descendants are moved into
-/// its own storage (a list's `Vec`, a map's entries) and taken out one at a time, so every
-/// value dropped meanwhile is a leaf or an emptied container. No memory is asked for but the
-/// growth of those, bounded by the values held.
+enum CopyFrame<'v, A: Allocator, B: Allocator + Clone> {
+    List(&'v [Value<A>], ArrayBuilder<B>),
+    Map(MapCopy<'v, A, B>, &'v str),
+}
+
+/// Walk back up through the slots vacated by the children. This needs neither recursion
+/// on depth nor spare capacity, even when dropping a partially built tree after allocation
+/// failed. Only leaves and emptied containers reach the nested drops.
 impl<A: Allocator> Drop for Value<A> {
     fn drop(&mut self) {
-        match self {
-            Value::List(list) => drain_list(list),
-            Value::Map(map) => {
-                while let Some((_, mut child)) = map.pop_for_drop() {
-                    match &mut child {
-                        Value::List(list) => drain_list(list),
-                        Value::Map(inner) => {
-                            while let Some(entry) = inner.pop_for_drop() {
-                                map.push_for_drop(entry);
-                            }
-                        }
-                        _ => {}
-                    }
+        // Return before creating a local Value whose own drop takes this same path.
+        if self.last_for_drop().is_none() {
+            return;
+        }
+        let mut parent = Value::Null;
+        loop {
+            if let Some(child) = self.last_for_drop() {
+                if child.last_for_drop().is_some() {
+                    // The child's slot stores the previous parent until we return.
+                    core::mem::swap(child, &mut parent);
+                    core::mem::swap(self, &mut parent);
+                    continue;
                 }
+            } else if let Some(slot) = parent.last_for_drop() {
+                core::mem::swap(slot, self);
+                core::mem::swap(self, &mut parent);
+            } else {
+                return;
             }
-            _ => {}
+            match self {
+                Value::List(list) => drop(list.pop()),
+                Value::Map(map) => drop(map.pop_for_drop()),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::Text(_) | Value::Bytes(_) => return,
+            }
         }
     }
 }
 
-fn drain_list<A: Allocator>(list: &mut Vec<Value<A>, A>) {
-    while let Some(mut child) = list.pop() {
-        match &mut child {
-            Value::List(inner) => {
-                while let Some(value) = inner.pop() {
-                    list.push(value);
-                }
-            }
-            Value::Map(inner) => {
-                while let Some((_, value)) = inner.pop_for_drop() {
-                    list.push(value);
-                }
-            }
-            _ => {}
+impl<A: Allocator> Value<A> {
+    fn last_for_drop(&mut self) -> Option<&mut Value<A>> {
+        match self {
+            Value::List(list) => list.last_mut(),
+            Value::Map(map) => map.last_mut_for_drop(),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) => None,
         }
     }
 }
@@ -203,28 +217,38 @@ impl<A: Allocator + Clone> Value<A> {
                 let empty = String::new_in(text.allocator().clone());
                 Some(core::mem::replace(text, empty))
             }
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn into_bytes(mut self) -> Option<Vec<u8, A>> {
         match &mut self {
-            Value::Bytes(bytes) => Some(bytes.split_off(0)),
-            _ => None,
+            Value::Bytes(bytes) => {
+                let empty = Vec::new_in(bytes.allocator().clone());
+                Some(core::mem::replace(bytes, empty))
+            },
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn into_list(mut self) -> Option<Vec<Value<A>, A>> {
         match &mut self {
-            Value::List(list) => Some(list.split_off(0)),
-            _ => None,
+            Value::List(list) => {
+                let empty = Vec::new_in(list.allocator().clone());
+                Some(core::mem::replace(list, empty))
+            },
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
         }
     }
 
     pub fn into_map(mut self) -> Option<Map<A>> {
         match &mut self {
             Value::Map(map) => Some(map.take()),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) | Value::List(_) => None,
         }
     }
 }
@@ -250,14 +274,16 @@ impl<A: Allocator> Value<A> {
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(b) => Some(*b),
-            _ => None,
+            Value::Null | Value::Int(_) | Value::Float(_) | Value::Text(_)
+            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_int(&self) -> Option<Int> {
         match self {
             Value::Int(n) => Some(*n),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Float(_) | Value::Text(_)
+            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
@@ -274,49 +300,56 @@ impl<A: Allocator> Value<A> {
         match self {
             Value::Float(f) => Some(*f),
             Value::Int(n) => n.as_f64_exact(),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
+            | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(text) => Some(text.as_str()),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Bytes(bytes) => Some(bytes.as_slice()),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_list(&self) -> Option<&[Value<A>]> {
         match self {
             Value::List(list) => Some(list.as_slice()),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_list_mut(&mut self) -> Option<&mut Vec<Value<A>, A>> {
         match self {
             Value::List(list) => Some(list),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_map(&self) -> Option<&Map<A>> {
         match self {
             Value::Map(map) => Some(map),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) | Value::List(_) => None,
         }
     }
 
     pub fn as_map_mut(&mut self) -> Option<&mut Map<A>> {
         match self {
             Value::Map(map) => Some(map),
-            _ => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) | Value::List(_) => None,
         }
     }
 
@@ -336,38 +369,64 @@ impl<A: Allocator> Value<A> {
 
     /// A deep copy into `alloc`, walked without recursion (its stack in `alloc` too).
     pub fn copy_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut build = Build::new_in(alloc.clone(), alloc.clone());
-        for visit in Walk::new_in(self, Order::Insertion, alloc.clone()) {
-            match visit {
-                Visit::Leaf(leaf) => build.value(leaf.copy_leaf_in(alloc.clone())),
-                Visit::StartList(list) => build.start_list(list.len()),
-                Visit::StartMap(map) => build.start_map(map.len()),
-                Visit::Item(_) => {}
-                // The source's keys are unique, so none replaces.
-                Visit::Key(_, key) => build.key_last_wins(String::from_str_in(key, alloc.clone())),
-                Visit::EndList(_) | Visit::EndMap(_) => build.end(),
+        let owner = &alloc;
+        let storage = Erased::new(owner);
+        with alloc = storage.handle() {
+            let mut open = cap::Vec::<CopyFrame<'_, A, B>>::new();
+            let mut next = self;
+            // Each frame owns the copied prefix and the continuation for its pending child.
+            'descend: loop {
+                let mut value = match next {
+                    Value::Null => Value::Null,
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::Int(n) => Value::Int(*n),
+                    Value::Float(f) => Value::Float(*f),
+                    Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), owner.clone())),
+                    Value::Bytes(bytes) => Value::Bytes(Vec::from_slice_in(bytes.as_slice(), owner.clone())),
+                    Value::List(list) => {
+                        let out = ArrayBuilder::with_capacity(list.len(), owner.clone());
+                        if let Some((first, rest)) = list.as_slice().split_first() {
+                            open.push(CopyFrame::List(rest, out));
+                            next = first;
+                            continue;
+                        }
+                        out.build()
+                    }
+                    Value::Map(map) => match MapCopy::new_in(map, owner.clone()).next_entry() {
+                        ControlFlow::Continue((prefix, key, child)) => {
+                            open.push(CopyFrame::Map(prefix, key));
+                            next = child;
+                            continue;
+                        }
+                        ControlFlow::Break(out) => Value::Map(out),
+                    },
+                };
+                loop {
+                    value = match open.pop() {
+                        None => return value,
+                        Some(CopyFrame::List(rest, mut list)) => {
+                            list.push_value(value);
+                            if let Some((child, tail)) = rest.split_first() {
+                                open.push(CopyFrame::List(tail, list));
+                                next = child;
+                                continue 'descend;
+                            }
+                            list.build()
+                        }
+                        Some(CopyFrame::Map(mut prefix, key)) => {
+                            prefix.push(key, value);
+                            match prefix.next_entry() {
+                                ControlFlow::Continue((prefix, key, child)) => {
+                                    open.push(CopyFrame::Map(prefix, key));
+                                    next = child;
+                                    continue 'descend;
+                                }
+                                ControlFlow::Break(out) => Value::Map(out),
+                            }
+                        }
+                    };
+                }
             }
-        }
-        match build.finish() {
-            Some(value) => value,
-            None => unreachable!("a walk closes everything it opens"),
-        }
-    }
-
-    /// A copy of a value that is no list or map.
-    fn copy_leaf_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        match self {
-            Value::Null => Value::Null,
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Int(n) => Value::Int(*n),
-            Value::Float(f) => Value::Float(*f),
-            Value::Text(text) => Value::Text(String::from_str_in(text.as_str(), alloc)),
-            Value::Bytes(bytes) => {
-                let mut out = Vec::with_capacity_in(bytes.len(), alloc);
-                out.extend_from_slice(bytes.as_slice());
-                Value::Bytes(out)
-            }
-            Value::List(_) | Value::Map(_) => unreachable!("a walk visits containers as starts"),
         }
     }
 }
@@ -381,28 +440,56 @@ impl<A: Allocator + Clone> Clone for Value<A> {
             Value::Float(f) => Value::Float(*f),
             Value::Text(text) => Value::Text(text.clone()),
             Value::Bytes(bytes) => Value::Bytes(bytes.clone()),
-            Value::List(list) => Value::List(list.clone()),
+            Value::List(list) => self.copy_in(list.allocator().clone()),
             Value::Map(map) => Value::Map(map.clone()),
         }
     }
 }
 
-/// Structural; floats by bits; maps by content, whatever their insertion orders.
+impl<A: Allocator> Value<A> {
+    fn scratch(&self) -> Option<&A> {
+        match self {
+            Value::List(list) => Some(list.allocator()),
+            Value::Map(map) => Some(map.allocator()),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) => None,
+        }
+    }
+
+    fn leaf_eq<B: Allocator>(&self, other: &Value<B>) -> bool {
+        match self {
+            Value::Null => other.is_null(),
+            Value::Bool(a) => other.as_bool() == Some(*a),
+            Value::Int(a) => other.as_int() == Some(*a),
+            Value::Float(a) => matches!(other, Value::Float(b) if a.to_bits() == b.to_bits()),
+            Value::Text(a) => other.as_str() == Some(a.as_str()),
+            Value::Bytes(a) => other.as_bytes() == Some(a.as_slice()),
+            Value::List(_) | Value::Map(_) => false,
+        }
+    }
+}
+
+/// Structural, with floats compared by bits and maps in sorted key order.
 impl<A: Allocator, B: Allocator> PartialEq<Value<B>> for Value<A> {
     fn eq(&self, other: &Value<B>) -> bool {
-        match (self, other) {
-            (Value::Null, Value::Null) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
-            (Value::Text(a), Value::Text(b)) => a.as_str() == b.as_str(),
-            (Value::Bytes(a), Value::Bytes(b)) => a.as_slice() == b.as_slice(),
-            (Value::List(a), Value::List(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+        let Some(scratch) = self.scratch() else { return self.leaf_eq(other) };
+        let mut right = Walk::new_in(other, Order::Sorted, scratch);
+        for event in Walk::new_in(self, Order::Sorted, scratch) {
+            let next = right.next();
+            let same = match event {
+                Visit::Leaf(a) => matches!(next, Some(Visit::Leaf(b)) if a.leaf_eq(b)),
+                Visit::StartList(a) => matches!(next, Some(Visit::StartList(b)) if a.len() == b.len()),
+                Visit::StartMap(a) => matches!(next, Some(Visit::StartMap(b)) if a.len() == b.len()),
+                Visit::Item(_) => matches!(next, Some(Visit::Item(_))),
+                Visit::Key(_, a) => matches!(next, Some(Visit::Key(_, b)) if a == b),
+                Visit::EndList(_) => matches!(next, Some(Visit::EndList(_))),
+                Visit::EndMap(_) => matches!(next, Some(Visit::EndMap(_))),
+            };
+            if !same {
+                return false;
             }
-            (Value::Map(a), Value::Map(b)) => a == b,
-            _ => false,
         }
+        right.next().is_none()
     }
 }
 
@@ -448,6 +535,30 @@ impl<A: Allocator> PartialEq<i32> for Value<A> {
 /// insertion order. For tests and messages; a format's writer is that format's crate.
 impl<A: Allocator> fmt::Debug for Value<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(scratch) = self.scratch() else { return self.fmt_leaf(f) };
+        for event in Walk::new_in(self, Order::Insertion, scratch) {
+            match event {
+                Visit::Leaf(value) => value.fmt_leaf(f)?,
+                Visit::StartList(_) => f.write_str("[")?,
+                Visit::StartMap(_) => f.write_str("{")?,
+                Visit::Item(0) => {}
+                Visit::Item(_) => f.write_str(", ")?,
+                Visit::Key(i, key) => {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{key:?}: ")?;
+                }
+                Visit::EndList(_) => f.write_str("]")?,
+                Visit::EndMap(_) => f.write_str("}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: Allocator> Value<A> {
+    fn fmt_leaf(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Null => f.write_str("null"),
             Value::Bool(b) => write!(f, "{b}"),
@@ -459,17 +570,7 @@ impl<A: Allocator> fmt::Debug for Value<A> {
             Value::Float(x) => write!(f, "{x:?}"),
             Value::Text(text) => write!(f, "{:?}", text.as_str()),
             Value::Bytes(bytes) => write!(f, "h'{}'", blaze_hex::Hex(bytes.as_slice())),
-            Value::List(list) => {
-                f.write_str("[")?;
-                for (i, item) in list.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{item:?}")?;
-                }
-                f.write_str("]")
-            }
-            Value::Map(map) => write!(f, "{map:?}"),
+            Value::List(_) | Value::Map(_) => Err(fmt::Error),
         }
     }
 }

@@ -18,18 +18,23 @@
 
 #![blaze::sans_io]
 
+use blaze_own::cap::{CompactVec, Vec};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, replace_linear};
 
+use crate::hint::{ProofHint, loop_hint, synthesize_proof_hint};
 use crate::ir::{
     CmpOp, Expr, ExprId, FnContract, FuncSymId, Model, ModelBinding, ModelKey, Pred, PredId,
-    StepBudget, VarId, VerifyError, VerifyIr, VerifyLimits,
+    ProveBudget, StepBudget, VarId, VerifyError, VerifyIr, VerifyLimits,
 };
 use crate::plant::VerifyPlant;
+use crate::proof_db::SpecDigest;
+use crate::scratch_vec;
+use crate::spec::{SpecDef, SpecEnv, UnfoldFuel, first_opaque, instantiate_spec_definitions};
+use crate::rewrite::{Node, children, lower_ite_and_bool_terms};
 pub use crate::vc::{PruneStats, TheorySlice};
 use crate::vc::{
-    PrunedObligation, TheoryPartition, VcObligation, VcSet, generate_vcs_planted,
+    PrunedObligation, TheoryPartition, VcKind, VcObligation, VcSet, generate_vcs_budgeted,
     partition_obligations_by_theory, prune_and_isolate_context,
 };
 
@@ -40,6 +45,13 @@ const DOMAIN_PROOF_DIGEST: &str = "blaze-verify v1 verified-proof";
 pub struct ProofDigest(pub [u8; 32]);
 
 impl ProofDigest {
+    /// The same standalone goal commitment is used at proof creation and replay.
+    pub(crate) fn predicate(ir: &VerifyIr<'_>, pred: PredId) -> Result<Self, VerifyError> {
+        let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
+        ir.hash_pred_into(pred, &mut hasher, 0)?;
+        Ok(Self(hasher.finalize()))
+    }
+
     /// Returns the raw 32-byte digest.
     #[inline]
     pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -52,6 +64,9 @@ impl ProofDigest {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct AssumeWitness {
     digest: ProofDigest,
+    pub(crate) contract: Option<SpecDigest>,
+    pub(crate) requires: Option<ProofDigest>,
+    pub(crate) ensures: Option<ProofDigest>,
 }
 
 impl AssumeWitness {
@@ -67,6 +82,7 @@ impl AssumeWitness {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VerifiedProof {
     digest: ProofDigest,
+    binding: Option<(SpecDigest, ProofDigest, ProofDigest)>,
     vc_count: u32,
     steps_used: u32,
     prune_stats: PruneStats,
@@ -80,7 +96,7 @@ impl VerifiedProof {
         steps_used: u32,
         prune_stats: PruneStats,
     ) -> VerifiedProof {
-        VerifiedProof { digest, vc_count, steps_used, prune_stats }
+        VerifiedProof { digest, binding: None, vc_count, steps_used, prune_stats }
     }
 
     /// Content-addressed BLAKE3 digest of the proved predicate(s).
@@ -110,13 +126,19 @@ impl VerifiedProof {
     /// Extracts a zero-cost [`AssumeWitness`] for downstream `Op::Assume` lowering.
     #[inline]
     pub const fn assume_witness(&self) -> AssumeWitness {
-        AssumeWitness { digest: self.digest }
+        let (contract, requires, ensures) = match self.binding {
+            Some((c, r, e)) => (Some(c), Some(r), Some(e)),
+            None => (None, None, None),
+        };
+        AssumeWitness { digest: self.digest, contract, requires, ensures }
     }
 }
 
 /// Explicit reason why the solver returned [`Verdict::Unknown`] (Rule 3 `no-fallback`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnknownReason {
+    /// A remaining spec application prevents validating the model at this depth.
+    SpecFuelExhausted { fuel_tried: u8, residual_spec: FuncSymId },
     /// Formula contains non-linear arithmetic not decidable by interval bounds.
     NonLinear,
     /// Formula contains general multi-variable linear arithmetic outside the difference/interval fragment.
@@ -140,6 +162,7 @@ impl UnknownReason {
     #[inline]
     pub const fn tag(self) -> &'static str {
         match self {
+            UnknownReason::SpecFuelExhausted { .. } => "spec_fuel_exhausted",
             UnknownReason::NonLinear => "non_linear",
             UnknownReason::NonDifferenceIncomplete => "non_difference_incomplete",
             UnknownReason::StepBudgetExhausted { .. } => "step_budget_exhausted",
@@ -170,11 +193,20 @@ pub enum Verdict<'id> {
     Unknown {
         failing_vc: Option<VcObligation>,
         reason: UnknownReason,
+        hint: ProofHint,
         steps_used: u32,
     },
 }
 
 impl<'id> Verdict<'id> {
+    /// Actionable guidance for an undecided obligation.
+    pub fn proof_hint(&self) -> Option<&ProofHint> {
+        match self {
+            Verdict::Unknown { hint, .. } => Some(hint),
+            Verdict::Proved(_) | Verdict::Counterexample { .. } => None,
+        }
+    }
+
     /// Returns `Some(&VerifiedProof)` if proved.
     #[inline]
     pub fn proof(&self) -> Option<&VerifiedProof> {
@@ -219,6 +251,229 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for Verdict<'id> {
     }
 }
 
+/// Result of a modular proof. Only definitions actually opened by a query
+/// contribute to its cache dependencies, in deterministic first-use order.
+#[must_use]
+pub struct SpecVerdict<'id> {
+    pub verdict: Verdict<'id>,
+    pub fuel: UnfoldFuel,
+    pub unfolded_spec_digests: CompactVec<SpecDigest>,
+    // Only a completed contract discharge can bind a signature to the proof
+    // and its ordered dependencies. Standalone and termination queries cannot.
+    contract: Option<(SpecDigest, ProofDigest)>,
+}
+
+impl<'id> SpecVerdict<'id> {
+    fn commitment(proof: &VerifiedProof, definitions: &[SpecDigest]) -> ProofDigest {
+        let mut hash = blaze_blake3::Hasher::new_derive_key("blaze-verify v1 contract discharge");
+        hash.update(proof.digest().as_bytes());
+        for digest in definitions {
+            hash.update(digest.as_bytes());
+        }
+        ProofDigest(hash.finalize())
+    }
+
+    pub(crate) fn checked_contract(&self) -> Option<(SpecDigest, &VerifiedProof)> {
+        let (signature, commitment) = self.contract?;
+        let proof = self.verdict.proof()?;
+        (Self::commitment(proof, self.unfolded_spec_digests.as_slice()) == commitment)
+            .then_some((signature, proof))
+    }
+
+    pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.verdict.free(alloc);
+        self.unfolded_spec_digests.drop_with(*alloc.alloc());
+    }
+}
+
+impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for SpecVerdict<'id> {
+    fn drop_with(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        self.free(alloc);
+    }
+}
+
+/// The module driver checks termination before admitting definitions here.
+pub fn prove_pred_with_specs<'id>(
+    ir: &mut VerifyIr<'id>,
+    pred: PredId,
+    env: &SpecEnv<'id>,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<SpecVerdict<'id>, VerifyError> {
+    let limits = ir.limits().with_budget(budget);
+    let budget = ProveBudget::from_limits(limits, budget.seed);
+    let mut steps = StepBudget::new(limits.max_steps);
+    let mut conflicts = 0;
+    let mut fuel = UnfoldFuel::One;
+    loop {
+        let attempt: Result<Option<SpecVerdict<'id>>, VerifyError> = (|| {
+            let inst = instantiate_spec_definitions(ir, pred, env, fuel, &mut steps, alloc)?;
+            let inst = LinearGuard::new(inst, |i: crate::SpecInstantiation<'id>| i.free(alloc));
+            let lowered = lower_ite_and_bool_terms(ir, inst.pred, &mut steps, alloc)?;
+            let answer = solve_pred(ir, lowered, budget, &mut steps, &mut conflicts, alloc, NoPlant).0;
+            let mut answer = LinearGuard::new(answer, |v: Verdict<'id>| v.free(alloc));
+            let residual = inst.residual_spec_sym;
+            // A deeper unfolding can refine an incomplete arithmetic result
+            // or a candidate model. Never mask a resource or IR failure as
+            // spec fuel exhaustion, or repeat a query with no residual calls.
+            let refinable = matches!(
+                &*answer,
+                Verdict::Counterexample { .. }
+                    | Verdict::Unknown {
+                        reason: UnknownReason::NonLinear | UnknownReason::NonDifferenceIncomplete,
+                        ..
+                    }
+            );
+            if fuel == UnfoldFuel::One && residual.is_some() && refinable {
+                return Ok(None);
+            }
+            if refinable {
+                // Guarded equations leave out-of-domain applications free even
+                // when every definition was opened. Replay the original goal
+                // before publishing a witness from the lowered formula.
+                let valid = match &*answer {
+                    Verdict::Counterexample { model, .. } => inst.unfold_count == 0
+                        || ir.refutes_with_specs(pred, model, env, &mut steps)?,
+                    Verdict::Unknown { .. } | Verdict::Proved(_) => false,
+                };
+                let problem = if let Some(sym) = residual {
+                    if valid {
+                        None
+                    } else {
+                        let reason = UnknownReason::SpecFuelExhausted {
+                            fuel_tried: 2, residual_spec: sym,
+                        };
+                        let hint = synthesize_proof_hint(
+                            ir, pred, reason, budget, u64::from(steps.used()), conflicts, alloc,
+                        );
+                        Some((reason, hint))
+                    }
+                } else if let Some(sym) = first_opaque(ir, inst.pred, env, &mut steps, alloc)? {
+                    let reason = match &*answer {
+                        Verdict::Unknown { reason, .. } => *reason,
+                        Verdict::Counterexample { .. } | Verdict::Proved(_) =>
+                            UnknownReason::NonDifferenceIncomplete,
+                    };
+                    Some((reason, ProofHint::missing_callee_contract(
+                        ir.func_name(sym), "Add an ensures clause relating this result to its arguments.",
+                    )))
+                } else if answer.is_counterexample() && !valid {
+                    Some((UnknownReason::NonDifferenceIncomplete, ProofHint::opaque_operation(
+                        "specification counterexample could not be replayed",
+                        "Check that each argument is in the domain of its specification.",
+                    )))
+                } else {
+                    None
+                };
+                if let Some((reason, hint)) = problem {
+                    let old = replace_linear(&mut *answer, Verdict::Unknown {
+                        failing_vc: None, reason, hint, steps_used: steps.used(),
+                    });
+                    old.free(alloc);
+                } else if let Verdict::Counterexample { steps_used, .. } = &mut *answer {
+                    *steps_used = steps.used();
+                }
+            }
+            let mut inst = LinearGuard::dismiss(inst);
+            let unfolded_spec_digests = replace_linear(
+                &mut inst.unfolded_spec_digests, CompactVec::new(),
+            );
+            inst.free(alloc);
+            Ok(Some(SpecVerdict {
+                verdict: LinearGuard::dismiss(answer), fuel, unfolded_spec_digests, contract: None,
+            }))
+        })();
+        match attempt {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => fuel = UnfoldFuel::Two,
+            Err(VerifyError::StepBudgetExhausted { used, limit }) => {
+                let reason = UnknownReason::StepBudgetExhausted { used, limit };
+                let hint = synthesize_proof_hint(
+                    ir, pred, reason, budget, u64::from(used), conflicts, alloc,
+                );
+                return Ok(SpecVerdict {
+                    verdict: Verdict::Unknown { failing_vc: None, reason, hint, steps_used: used },
+                    fuel,
+                    unfolded_spec_digests: CompactVec::new(),
+                    contract: None,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Discharge all obligations with a common dependency list, retaining the
+/// precise precondition/decrease/continuation label on failure.
+pub fn verify_contract_with_specs<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    env: &SpecEnv<'id>,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<SpecVerdict<'id>, VerifyError> {
+    let limit = ir.limits().with_budget(budget).max_steps;
+    let vcs = generate_vcs_budgeted(ir, contract, limit, alloc, NoPlant, Some(env))?;
+    let mut digests = LinearGuard::new(CompactVec::new(), |v: CompactVec<SpecDigest>| {
+        v.drop_with(*alloc.alloc());
+    });
+    let mut fuel = UnfoldFuel::Zero;
+    let verdict = discharge_vcs(ir, vcs, Some(contract), limit, alloc, |ir, pred, remaining| {
+        let budget = ProveBudget { step_fuel: u64::from(remaining), ..budget };
+        let result = prove_pred_with_specs(ir, pred, env, budget, alloc)?;
+        let result = LinearGuard::new(result, |r: SpecVerdict<'id>| r.free(alloc));
+        fuel = fuel.max(result.fuel);
+        for &digest in result.unfolded_spec_digests.as_slice() {
+            if !digests.as_slice().contains(&digest) {
+                with alloc = *alloc.alloc() { digests.try_push(digest) }
+                    .map_err(|_| VerifyError::AllocFailure)?;
+            }
+        }
+        let result = LinearGuard::dismiss(result);
+        result.unfolded_spec_digests.drop_with(*alloc.alloc());
+        Ok(result.verdict)
+    })?;
+    let verdict = LinearGuard::new(verdict, |v: Verdict<'id>| v.free(alloc));
+    let binding = if let Some(proof) = verdict.proof() {
+        let signature = SpecDigest::from_proof_contract(
+            ir, ir.contract_params(contract), contract.requires, contract.ensures, contract.decreases,
+        )?;
+        Some((signature, SpecVerdict::commitment(proof, digests.as_slice())))
+    } else {
+        None
+    };
+    Ok(SpecVerdict {
+        verdict: LinearGuard::dismiss(verdict),
+        fuel,
+        unfolded_spec_digests: LinearGuard::dismiss(digests),
+        contract: binding,
+    })
+}
+
+/// Termination must not depend on assuming the very recursive equations
+/// whose consistency this proof establishes. Keep applications opaque here.
+pub fn verify_spec_def_termination<'id>(
+    ir: &mut VerifyIr<'id>,
+    def: SpecDef,
+    env: &SpecEnv<'id>,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<SpecVerdict<'id>, VerifyError> {
+    let limits = ir.limits().with_budget(budget);
+    let vcs = crate::vc::generate_spec_termination_vcs_budgeted(
+        ir, def, env, limits.max_steps, alloc,
+    )?;
+    let budget = ProveBudget::from_limits(limits, budget.seed);
+    let verdict = discharge_vcs(ir, vcs, None, limits.max_steps, alloc, |ir, pred, remaining| {
+        let mut steps = StepBudget::new(remaining);
+        let lowered = lower_ite_and_bool_terms(ir, pred, &mut steps, alloc)?;
+        Ok(solve_pred(ir, lowered, budget, &mut steps, &mut 0, alloc, NoPlant).0)
+    })?;
+    Ok(SpecVerdict {
+        verdict, fuel: UnfoldFuel::Zero, unfolded_spec_digests: CompactVec::new(), contract: None,
+    })
+}
+
 /// Verifies an entire [`FnContract`] by generating all unbounded inductive VCs and discharging
 /// every single obligation.
 pub fn verify_contract<'id>(
@@ -236,15 +491,78 @@ pub fn verify_contract_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> Result<Verdict<'id>, VerifyError> {
-    let vcs = generate_vcs_planted(ir, contract, alloc, plant)?;
+    let budget = ProveBudget::from_limits(ir.limits(), 0);
+    verify_contract_budgeted(ir, contract, budget, alloc, plant)
+}
+
+/// Bound VC generation and each individual proof query without changing the IR's limits.
+pub fn verify_contract_with_budget<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<Verdict<'id>, VerifyError> {
+    let budget = ProveBudget::from_limits(ir.limits().with_budget(budget), budget.seed);
+    match verify_contract_budgeted(ir, contract, budget, alloc, NoPlant) {
+        Err(e @ VerifyError::StepBudgetExhausted { used, .. }) => {
+            let reason = UnknownReason::IrError(e);
+            let hint = synthesize_proof_hint(
+                ir, contract.ensures, reason, budget, u64::from(used), 0, alloc,
+            );
+            Ok(Verdict::Unknown { failing_vc: None, reason, hint, steps_used: used })
+        }
+        Ok(verdict) => Ok(verdict),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_contract_budgeted<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> Result<Verdict<'id>, VerifyError> {
+    let max_steps = ir.limits().with_budget(budget).max_steps;
+    let vcs = generate_vcs_budgeted(ir, contract, max_steps, alloc, plant, None)?;
+    discharge_vcs(ir, vcs, Some(contract), max_steps, alloc, |ir, pred, remaining| {
+        let budget = ProveBudget { step_fuel: u64::from(remaining), ..budget };
+        Ok(prove_pred_budgeted(ir, pred, budget, alloc, plant).0)
+    })
+}
+
+fn discharge_vcs<'id>(
+    ir: &mut VerifyIr<'id>,
+    vcs: VcSet<'id>,
+    contract: Option<&FnContract>,
+    limit: u32,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    mut prove: impl FnMut(&mut VerifyIr<'id>, PredId, u32) -> Result<Verdict<'id>, VerifyError>,
+) -> Result<Verdict<'id>, VerifyError> {
     let vcs_guard = LinearGuard::new(vcs, move |v: VcSet<'id>| v.free(alloc));
 
     let mut total_steps = vcs_guard.steps_used();
     let mut total_prune = PruneStats::ZERO;
-    let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
-    hasher.update(ir.name_str(contract.name_offset, contract.name_len).as_bytes());
+    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-verify v2 VC discharge");
+    let binding = if let Some(contract) = contract {
+        let signature = SpecDigest::from_ir_contract(ir, contract.requires, contract.ensures)?;
+        hasher.update(b"contract");
+        hasher.update(signature.as_bytes());
+        hasher.update(&contract.name_len.to_le_bytes());
+        hasher.update(ir.name_str(contract.name_offset, contract.name_len).as_bytes());
+        Some((
+            signature,
+            ProofDigest::predicate(ir, contract.requires)?,
+            ProofDigest::predicate(ir, contract.ensures)?,
+        ))
+    } else {
+        hasher.update(b"spec-termination");
+        None
+    };
     let obs = vcs_guard.obligations();
-    let obligation_count = u32::try_from(obs.len()).expect("obligation count is bounded by max_vcs");
+    let obligation_count = u32::try_from(obs.len()).map_err(|_| VerifyError::TooManyVcs {
+        count: u32::MAX, limit: ir.limits().max_vcs,
+    })?;
     hasher.update(&obligation_count.to_le_bytes());
 
     // Sound Theory Isolation (Verus SOSP '24): partition obligations into isolated theory
@@ -258,14 +576,18 @@ pub fn verify_contract_planted<'id>(
         part.nonlinear_arith.as_slice(),
     ];
 
-    let mut first_unknown: Option<(VcObligation, UnknownReason)> = None;
+    let mut first_unknown = None;
 
     for slice_obs in slices {
         for &ob in slice_obs {
-            let v = prove_pred_planted(ir, ob.pred, alloc, plant);
+            let remaining = limit.checked_sub(total_steps)
+                .ok_or(VerifyError::StepBudgetExhausted { used: total_steps, limit })?;
+            let v = prove(ir, ob.pred, remaining)?;
             match v {
                 Verdict::Proved(proof) => {
-                    total_steps = total_steps.saturating_add(proof.steps_used());
+                    total_steps = total_steps.checked_add(proof.steps_used())
+                        .filter(|&used| used <= limit)
+                        .ok_or(VerifyError::StepBudgetExhausted { used: total_steps, limit })?;
                     total_prune = total_prune.add(proof.prune_stats());
                     hasher.update(proof.digest().as_bytes());
                 }
@@ -277,22 +599,36 @@ pub fn verify_contract_planted<'id>(
                         steps_used: total_steps,
                     });
                 }
-                Verdict::Unknown { reason, steps_used, .. } => {
+                Verdict::Unknown { reason, steps_used, hint, .. } => {
                     total_steps = total_steps.saturating_add(steps_used);
                     if first_unknown.is_none() {
-                        first_unknown = Some((ob, reason));
+                        first_unknown = Some((ob, reason, hint));
                     }
                 }
             }
         }
     }
 
-    if let Some((ob, reason)) = first_unknown {
-        return Ok(Verdict::Unknown { failing_vc: Some(ob), reason, steps_used: total_steps });
+    if let Some((ob, reason, hint)) = first_unknown {
+        let loop_vc = matches!(
+            ob.kind,
+            VcKind::LoopBaseCase { .. } | VcKind::LoopInductiveStep { .. }
+        );
+        let hint = match hint {
+            ProofHint::FuelExhausted { .. } => hint,
+            ProofHint::MissingCalleeContract { .. } if !loop_vc => hint,
+            ProofHint::MissingLoopInvariant { .. }
+            | ProofHint::MissingCalleeContract { .. }
+            | ProofHint::OpaqueOperation { .. } => contract
+                .and_then(|c| loop_hint(ir, c, ob, alloc)).unwrap_or(hint),
+        };
+        return Ok(Verdict::Unknown { failing_vc: Some(ob), reason, hint, steps_used: total_steps });
     }
 
     let digest = ProofDigest(hasher.finalize());
-    Ok(Verdict::Proved(VerifiedProof::mint(digest, obligation_count, total_steps, total_prune)))
+    let mut proof = VerifiedProof::mint(digest, obligation_count, total_steps, total_prune);
+    proof.binding = binding;
+    Ok(Verdict::Proved(proof))
 }
 
 /// Proves a single predicate `pred` valid for ALL assignments within variable sorts.
@@ -302,6 +638,17 @@ pub fn prove_pred<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Verdict<'id> {
     prove_pred_planted(ir, pred, alloc, NoPlant)
+}
+
+/// Proves a predicate with a deterministic allowance shared by both solving passes.
+pub fn prove_pred_with_budget<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Verdict<'id> {
+    let budget = ProveBudget::from_limits(ir.limits().with_budget(budget), budget.seed);
+    prove_pred_budgeted(ir, pred, budget, alloc, NoPlant).0
 }
 
 /// Proves a single predicate `pred`, returning its [`Verdict`] alongside Verus-style
@@ -332,15 +679,52 @@ pub fn prove_pred_with_stats_planted<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
 ) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    prove_pred_budgeted(ir, pred, ProveBudget::from_limits(ir.limits(), 0), alloc, plant)
+}
+
+fn prove_pred_budgeted<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    budget: ProveBudget,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    let mut steps = StepBudget::new(ir.limits().with_budget(budget).max_steps);
+    solve_pred(ir, pred, budget, &mut steps, &mut 0, alloc, plant)
+}
+
+fn solve_pred<'id>(
+    ir: &VerifyIr<'id>,
+    pred: PredId,
+    budget: ProveBudget,
+    steps: &mut StepBudget,
+    conflicts: &mut u64,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    plant: impl Planted<VerifyPlant>,
+) -> (Verdict<'id>, PruneStats, TheorySlice) {
+    let unknown = |reason, steps_used, conflicts| Verdict::Unknown {
+        failing_vc: None,
+        reason,
+        hint: synthesize_proof_hint(
+            ir, pred, reason, budget, u64::from(steps_used), conflicts, alloc,
+        ),
+        steps_used,
+    };
     let pruned = match prune_and_isolate_context(ir, pred, alloc) {
         Ok(p) => LinearGuard::new(p, move |p: PrunedObligation<'id>| p.free(alloc)),
         Err(e) => {
+            // Pruning walks have their own arena bound. Account for an
+            // exhausted walk within the remaining shared query allowance.
+            let reason = if let VerifyError::StepBudgetExhausted { used, .. } = e {
+                match steps.charge(used) {
+                    Ok(()) => UnknownReason::IrError(e),
+                    Err((used, limit)) => UnknownReason::StepBudgetExhausted { used, limit },
+                }
+            } else {
+                UnknownReason::IrError(e)
+            };
             return (
-                Verdict::Unknown {
-                    failing_vc: None,
-                    reason: UnknownReason::IrError(e),
-                    steps_used: 0,
-                },
+                unknown(reason, steps.used(), *conflicts),
                 PruneStats::ZERO,
                 TheorySlice::LinearInt,
             );
@@ -350,45 +734,50 @@ pub fn prove_pred_with_stats_planted<'id>(
     let slice = pruned.slice;
     let pruned_mode = stats.pruned_assumptions > 0;
 
-    // Pass 1: Solve the pruned, theory-isolated sub-query `(kept_assumptions ==> goal)`.
-    let first = solve_query_planted(
-        ir,
-        pred,
-        pruned.kept_assumptions.as_slice(),
-        pruned.goal,
-        pruned_mode,
-        stats,
-        alloc,
-        plant,
-    );
-
-    if !pruned_mode {
-        return (first, stats, slice);
-    }
-
-    match first {
-        Verdict::Proved(proof) => {
-            // Soundness: proving `(H_kept ==> G)` mathematically proves `(H_all ==> G)`.
-            (Verdict::Proved(proof), stats, slice)
-        }
-        Verdict::Counterexample { model, .. } => {
-            // Free Pass-1 partial model and verify against the full context so contradictory
-            // pruned assumptions are never missed and every counterexample binds all variables.
-            model.free(alloc);
-            let full = solve_query_planted(ir, pred, &[], pred, false, stats, alloc, plant);
-            (full, stats, slice)
-        }
-        Verdict::Unknown { reason, steps_used, failing_vc } => {
-            match reason {
-                UnknownReason::NonLinear | UnknownReason::NonDifferenceIncomplete => {
-                    let full =
-                        solve_query_planted(ir, pred, &[], pred, false, stats, alloc, plant);
-                    (full, stats, slice)
-                }
-                _ => (Verdict::Unknown { failing_vc, reason, steps_used }, stats, slice),
+    // A full-context retry spends the remainder of the same deterministic allowance.
+    let mut solve = |assumptions: &[PredId], goal, pruned| {
+        solve_query_planted(
+            ir, pred, assumptions, goal, pruned, stats, budget, steps, conflicts,
+            alloc, plant,
+        )
+    };
+    let first = solve(pruned.kept_assumptions.as_slice(), pruned.goal, pruned_mode);
+    let result = if pruned_mode {
+        match first {
+            // Proving (H_kept ==> G) proves (H_all ==> G).
+            Ok(QueryAnswer::Proved(proof)) => Ok(QueryAnswer::Proved(proof)),
+            Ok(QueryAnswer::Counterexample(model)) => {
+                // A partial model may violate a pruned assumption. Recheck every hypothesis.
+                model.free(alloc);
+                solve(&[], pred, false)
             }
+            Err(UnknownReason::NonLinear | UnknownReason::NonDifferenceIncomplete) => {
+                solve(&[], pred, false)
+            }
+            Err(reason @ (UnknownReason::StepBudgetExhausted { .. }
+            | UnknownReason::SpecFuelExhausted { .. }
+            | UnknownReason::BranchBudgetExhausted { .. }
+            | UnknownReason::DepthExceeded { .. }
+            | UnknownReason::WeightOverflow
+            | UnknownReason::AllocFailure
+            | UnknownReason::IrError(_))) => Err(reason),
         }
-    }
+    } else {
+        first
+    };
+    let verdict = match result {
+        Ok(QueryAnswer::Proved(proof)) => Verdict::Proved(proof),
+        Ok(QueryAnswer::Counterexample(model)) => {
+            Verdict::Counterexample { failing_vc: None, model, steps_used: steps.used() }
+        }
+        Err(reason) => unknown(reason, steps.used(), *conflicts),
+    };
+    (verdict, stats, slice)
+}
+
+enum QueryAnswer<'id> {
+    Proved(VerifiedProof),
+    Counterexample(Model<'id>),
 }
 
 fn solve_query_planted<'id>(
@@ -398,135 +787,70 @@ fn solve_query_planted<'id>(
     goal: PredId,
     pruned_mode: bool,
     prune_stats: PruneStats,
+    budget: ProveBudget,
+    steps: &mut StepBudget,
+    conflicts: &mut u64,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
     plant: impl Planted<VerifyPlant>,
-) -> Verdict<'id> {
-    let limits = ir.limits();
+) -> Result<QueryAnswer<'id>, UnknownReason> {
     let scratch = *alloc.alloc();
-    let mut budget = StepBudget::new(limits.max_steps);
-
-    let mut terms = match TermTable::new(scratch) {
-        Ok(t) => t,
-        Err(reason) => {
-            return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-        }
-    };
-
-    // Collect every variable, `len(arr)`, and uninterpreted function appearing in the kept
-    // assumptions and goal formula (pruned/isolated symbols are never interned).
-    let mut ai = 0;
-    while ai < assumptions.len() {
-        if let Err(reason) = terms.collect_pred(ir, assumptions[ai], 0, &mut budget) {
-            return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-        }
-        ai += 1;
+    let mut terms = TermTable::new(scratch)?;
+    for &assumption in assumptions {
+        terms.collect_pred(ir, assumption, 0, steps)?;
     }
-    if let Err(reason) = terms.collect_pred(ir, goal, 0, &mut budget) {
-        return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-    }
+    terms.collect_pred(ir, goal, 0, steps)?;
 
-    // Build baseline background edges from variable sorts (`Nat`, `U64`, `I64`, `Range`),
-    // non-negativity of `len(arr)`, and alias definitions (`ConstAlias`, `ShiftAlias`).
-    let mut base_edges: OwnVec<DiffEdge, Alloc<'_>> = OwnVec::new_in(scratch);
-    if let Err(reason) = terms.emit_background_edges(ir, &mut base_edges) {
-        return Verdict::Unknown { failing_vc: None, reason, steps_used: budget.used() };
-    }
+    // Background edges encode variable sorts, length non-negativity and alias definitions.
+    let mut init_state = BranchState::new(scratch);
+    terms.emit_background_edges(ir, &mut init_state.edges)?;
 
     let mut ctx = SolverCtx {
         ir,
-        limits,
+        limits: ir.limits().with_budget(budget),
         terms: &terms,
-        budget: &mut budget,
-        branches_used: 0,
-        plant_skip_neg_cycle: plant.has(VerifyPlant::SkipNegativeCycleCheck),
-        plant_ignore_diseq: plant.has(VerifyPlant::IgnoreDisequality),
-        plant_skip_congruence: plant.has(VerifyPlant::SkipCongruencePropagation),
+        budget: steps,
+        branches_used: conflicts,
+        plant_skip_neg_cycle: cfg!(test) && plant.has(VerifyPlant::SkipNegativeCycleCheck),
+        plant_ignore_diseq: cfg!(test) && plant.has(VerifyPlant::IgnoreDisequality),
+        plant_skip_congruence: cfg!(test) && plant.has(VerifyPlant::SkipCongruencePropagation),
         root_pred: original_pred,
         assumptions,
         goal_pred: goal,
         pruned_mode,
     };
 
-    let init_state = match BranchState::from_base(base_edges.as_slice(), scratch) {
-        Ok(s) => s,
-        Err(reason) => {
-            return Verdict::Unknown { failing_vc: None, reason, steps_used: ctx.budget.used() };
+    // Push the negated goal first so hypotheses constrain the graph before goal splits.
+    let mut queue = scratch_vec::<BranchState<'_>>(scratch);
+    with alloc = scratch {
+        init_state.goals.try_push((goal, true)).map_err(|_| UnknownReason::AllocFailure)?;
+        for &assumption in assumptions.iter().rev() {
+            init_state.goals.try_push((assumption, false)).map_err(|_| UnknownReason::AllocFailure)?;
         }
-    };
-
-    // To prove `(H_1 && ... && H_k) ==> goal` valid, check UNSAT of `H_1 && ... && H_k && !goal`.
-    // Push negated `goal` first and hypotheses in reverse order so hypotheses pop & constrain
-    // the difference graph before any goal disjunction splits.
-    let mut queue: OwnVec<TableauTask<'_>, Alloc<'_>> = OwnVec::new_in(scratch);
-    let mut init_goals: OwnVec<(PredId, bool), Alloc<'_>> = OwnVec::new_in(scratch);
-    if init_goals.try_push((goal, true)).is_err() {
-        return Verdict::Unknown {
-            failing_vc: None,
-            reason: UnknownReason::AllocFailure,
-            steps_used: ctx.budget.used(),
-        };
-    }
-    let mut hi = assumptions.len();
-    while hi > 0 {
-        hi -= 1;
-        if init_goals.try_push((assumptions[hi], false)).is_err() {
-            return Verdict::Unknown {
-                failing_vc: None,
-                reason: UnknownReason::AllocFailure,
-                steps_used: ctx.budget.used(),
-            };
-        }
-    }
-    if queue.try_push(TableauTask { goals: init_goals, state: init_state }).is_err() {
-        return Verdict::Unknown {
-            failing_vc: None,
-            reason: UnknownReason::AllocFailure,
-            steps_used: ctx.budget.used(),
-        };
+        queue.try_push(init_state).map_err(|_| UnknownReason::AllocFailure)?;
     }
 
-    let mut saw_unknown: Option<UnknownReason> = None;
-
+    let mut saw_unknown = None;
     while let Some(task) = queue.pop() {
-        if let Err((used, limit)) = ctx.budget.charge(1) {
-            return Verdict::Unknown {
-                failing_vc: None,
-                reason: UnknownReason::StepBudgetExhausted { used, limit },
-                steps_used: ctx.budget.used(),
-            };
-        }
+        ctx.charge(1)?;
         match ctx.expand_tableau_task(task, &mut queue, alloc) {
-            TaskOutcome::Unsat => {}
-            TaskOutcome::Expanded => {}
-            TaskOutcome::Sat(model) => {
-                return Verdict::Counterexample {
-                    failing_vc: None,
-                    model,
-                    steps_used: ctx.budget.used(),
-                };
+            TaskOutcome::Unsat | TaskOutcome::Expanded => {}
+            TaskOutcome::Sat(model) => return Ok(QueryAnswer::Counterexample(model)),
+            // Only incomplete theories are refinable. A later hard failure
+            // must survive even when a prior branch was already incomplete.
+            TaskOutcome::Unknown(reason @ (UnknownReason::NonLinear
+                | UnknownReason::NonDifferenceIncomplete)) => {
+                saw_unknown.get_or_insert(reason);
             }
-            TaskOutcome::Unknown(reason) => {
-                if saw_unknown.is_none() {
-                    saw_unknown = Some(reason);
-                }
-            }
+            TaskOutcome::Unknown(reason) => return Err(reason),
         }
     }
 
     if let Some(reason) = saw_unknown {
-        return Verdict::Unknown { failing_vc: None, reason, steps_used: ctx.budget.used() };
+        return Err(reason);
     }
 
-    let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
-    if let Err(e) = ir.hash_pred_into(original_pred, &mut hasher, 0) {
-        return Verdict::Unknown {
-            failing_vc: None,
-            reason: UnknownReason::IrError(e),
-            steps_used: ctx.budget.used(),
-        };
-    }
-    let digest = ProofDigest(hasher.finalize());
-    Verdict::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used(), prune_stats))
+    let digest = ProofDigest::predicate(ir, original_pred).map_err(UnknownReason::IrError)?;
+    Ok(QueryAnswer::Proved(VerifiedProof::mint(digest, 1, ctx.budget.used(), prune_stats)))
 }
 
 // ============================================================================
@@ -535,17 +859,12 @@ fn solve_query_planted<'id>(
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-struct TermId(u32);
+struct TermId(usize);
 
 impl TermId {
     #[inline]
     fn index(self) -> usize {
-        usize::try_from(self.0).expect("term ID fits usize")
-    }
-
-    #[inline]
-    fn from_index(index: usize) -> Self {
-        Self(u32::try_from(index).expect("term index is bounded by the u32 term cap"))
+        self.0
     }
 }
 
@@ -558,20 +877,45 @@ enum Term {
     Len(VarId),
     ConstAlias(i128),
     ShiftAlias { base: TermId, offset: i128 },
-    App { func: FuncSymId, arg: TermId },
-    App2 { func: FuncSymId, lhs: TermId, rhs: TermId },
+    App { func: FuncSymId, args_start: u32, args_len: u16 },
     Opaque(ExprId),
 }
 
+enum CollectTermTask {
+    Visit(Node, u32),
+    FinishApp(ExprId, u32),
+}
+
+enum ArithmeticTask {
+    Visit(ExprId, u32),
+    Apply(ExprId, Expr),
+}
+
 struct TermTable<'alloc> {
-    terms: OwnVec<Term, Alloc<'alloc>>,
+    scratch: Alloc<'alloc>,
+    terms: Vec<Term>,
+    app_args: Vec<TermId>,
+    applications: Vec<(ExprId, TermId)>,
+}
+
+impl Drop for TermTable<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.terms, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.app_args, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.applications, Vec::new()).drop_with(self.scratch);
+    }
 }
 
 impl<'alloc> TermTable<'alloc> {
-    fn new(alloc: Alloc<'alloc>) -> Result<TermTable<'alloc>, UnknownReason> {
-        let mut terms = OwnVec::new_in(alloc);
-        terms.try_push(Term::Zero).map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(TermTable { terms })
+    fn new(scratch: Alloc<'alloc>) -> Result<TermTable<'alloc>, UnknownReason> {
+        let mut table = TermTable {
+            scratch,
+            terms: Vec::new(),
+            app_args: Vec::new(),
+            applications: Vec::new(),
+        };
+        with alloc = scratch { table.terms.try_push(Term::Zero) }.map_err(|_| UnknownReason::AllocFailure)?;
+        Ok(table)
     }
 
     #[inline]
@@ -579,29 +923,21 @@ impl<'alloc> TermTable<'alloc> {
         self.terms.len()
     }
 
-    #[inline]
-    fn get(&self, id: TermId) -> Term {
-        self.terms[id.index()]
-    }
-
     fn intern(&mut self, term: Term, limit: u32) -> Result<TermId, UnknownReason> {
-        let mut i = 0;
-        while i < self.terms.len() {
-            if self.terms[i] == term {
-                return Ok(TermId::from_index(i));
-            }
-            i += 1;
+        if let Some(id) = self.find_term(term) {
+            return Ok(id);
         }
         // Keep a generous term cap derived from `max_nodes`.
         let max_terms = limit.saturating_mul(2).max(64);
-        if self.terms.len() >= usize::try_from(max_terms).expect("term cap fits usize") {
-            return Err(UnknownReason::StepBudgetExhausted {
-                used: u32::try_from(self.terms.len()).expect("term count is bounded by the term cap"),
+        let count = u32::try_from(self.terms.len()).map_err(|_| UnknownReason::AllocFailure)?;
+        if count >= max_terms {
+            return Err(UnknownReason::IrError(VerifyError::TooManyNodes {
+                count,
                 limit: max_terms,
-            });
+            }));
         }
-        let id = TermId::from_index(self.terms.len());
-        self.terms.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
+        let id = TermId(self.terms.len());
+        with alloc = self.scratch { self.terms.try_push(term) }.map_err(|_| UnknownReason::AllocFailure)?;
         Ok(id)
     }
 
@@ -613,72 +949,110 @@ impl<'alloc> TermTable<'alloc> {
         budget: &mut StepBudget,
     ) -> Result<(), UnknownReason> {
         let max_depth = ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(UnknownReason::DepthExceeded { depth, limit: max_depth });
-        }
-        budget
-            .charge(1)
-            .map_err(|(used, limit)| UnknownReason::StepBudgetExhausted { used, limit })?;
-        match ir.pred(pred).map_err(UnknownReason::IrError)? {
-            Pred::True | Pred::False => Ok(()),
-            Pred::Cmp { lhs, rhs, .. } => {
-                self.collect_expr(ir, lhs, depth + 1, budget)?;
-                self.collect_expr(ir, rhs, depth + 1, budget)
+        let max_nodes = ir.limits().max_nodes;
+        let mut work = scratch_vec(self.scratch);
+        with alloc = self.scratch { work.try_push(CollectTermTask::Visit(Node::Pred(pred), depth)) }
+            .map_err(|_| UnknownReason::AllocFailure)?;
+        while let Some(task) = work.pop() {
+            match task {
+                CollectTermTask::Visit(node, depth) => {
+                    if depth > max_depth {
+                        return Err(UnknownReason::DepthExceeded { depth, limit: max_depth });
+                    }
+                    budget.charge(1)
+                        .map_err(|(used, limit)| UnknownReason::StepBudgetExhausted { used, limit })?;
+                    if let Node::Expr(expr) = node {
+                        match ir.expr(expr).map_err(UnknownReason::IrError)? {
+                            Expr::Const(_) | Expr::Add(..) | Expr::Sub(..) | Expr::Mul(..) | Expr::Neg(_) => {}
+                            Expr::Var(v) => {
+                                self.intern(Term::Var(v), max_nodes)?;
+                            }
+                            Expr::Len(v) => {
+                                self.intern(Term::Var(v), max_nodes)?;
+                                self.intern(Term::Len(v), max_nodes)?;
+                            }
+                            Expr::Ite { .. } | Expr::Bool(_) => {
+                                return Err(UnknownReason::NonDifferenceIncomplete);
+                            }
+                            Expr::App { func, .. } => {
+                                // Integer congruence treats applications as total.
+                                // It cannot certify partial machine operations or
+                                // their bit widths, even for a reflexive equality.
+                                if crate::vc::is_bitvector_func_name(ir.func_name(func)) {
+                                    return Err(UnknownReason::NonDifferenceIncomplete);
+                                }
+                                if self.application(expr).is_some() {
+                                    continue;
+                                }
+                                with alloc = self.scratch { work.try_push(CollectTermTask::FinishApp(expr, depth)) }
+                                    .map_err(|_| UnknownReason::AllocFailure)?;
+                            }
+                        }
+                    }
+                    children(ir, node, |child| {
+                        with alloc = self.scratch { work.try_push(CollectTermTask::Visit(child, depth.saturating_add(1))) }
+                            .map_err(|_| VerifyError::AllocFailure)
+                    }).map_err(UnknownReason::IrError)?;
+                }
+                CollectTermTask::FinishApp(expr, depth) => {
+                    self.collect_application(ir, expr, depth.saturating_add(1), budget)?;
+                }
             }
-            Pred::Not(p) => self.collect_pred(ir, p, depth + 1, budget),
-            Pred::And(a, b) | Pred::Or(a, b) | Pred::Implies(a, b) => {
-                self.collect_pred(ir, a, depth + 1, budget)?;
-                self.collect_pred(ir, b, depth + 1, budget)
-            }
         }
+        Ok(())
     }
 
-    fn collect_expr(
+    // Nested applications are interned before the parent starts its contiguous tuple.
+    fn collect_application(
         &mut self,
         ir: &VerifyIr<'_>,
         expr: ExprId,
-        depth: u32,
+        arg_depth: u32,
         budget: &mut StepBudget,
     ) -> Result<(), UnknownReason> {
-        let max_depth = ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(UnknownReason::DepthExceeded { depth, limit: max_depth });
+        let Expr::App { func, args_start, args_len } = ir.expr(expr).map_err(UnknownReason::IrError)?
+        else {
+            return Err(UnknownReason::NonDifferenceIncomplete);
+        };
+        let args = ir.app_args(args_start, args_len);
+        if args.len() != usize::from(args_len) {
+            return Err(UnknownReason::NonDifferenceIncomplete);
         }
-        budget
-            .charge(1)
-            .map_err(|(used, limit)| UnknownReason::StepBudgetExhausted { used, limit })?;
-        let max_nodes = ir.limits().max_nodes;
-        match ir.expr(expr).map_err(UnknownReason::IrError)? {
-            Expr::Const(_) => Ok(()),
-            Expr::Var(v) => {
-                self.intern(Term::Var(v), max_nodes)?;
-                Ok(())
-            }
-            Expr::Len(v) => {
-                self.intern(Term::Var(v), max_nodes)?;
-                self.intern(Term::Len(v), max_nodes)?;
-                Ok(())
-            }
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
-                self.collect_expr(ir, a, depth + 1, budget)?;
-                self.collect_expr(ir, b, depth + 1, budget)
-            }
-            Expr::Neg(a) => self.collect_expr(ir, a, depth + 1, budget),
-            Expr::App { func, arg } => {
-                self.collect_expr(ir, arg, depth + 1, budget)?;
-                let arg_t = self.intern_arg_term(ir, arg, depth + 1, budget)?;
-                self.intern(Term::App { func, arg: arg_t }, max_nodes)?;
-                Ok(())
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                self.collect_expr(ir, lhs, depth + 1, budget)?;
-                self.collect_expr(ir, rhs, depth + 1, budget)?;
-                let l_t = self.intern_arg_term(ir, lhs, depth + 1, budget)?;
-                let r_t = self.intern_arg_term(ir, rhs, depth + 1, budget)?;
-                self.intern(Term::App2 { func, lhs: l_t, rhs: r_t }, max_nodes)?;
-                Ok(())
+        let start = self.app_args.len();
+        let args_start = u32::try_from(start).map_err(|_| UnknownReason::AllocFailure)?;
+        args_start.checked_add(u32::from(args_len)).ok_or(UnknownReason::AllocFailure)?;
+        for &arg in args {
+            let term = self.intern_arg_term(ir, arg, arg_depth, budget)?;
+            with alloc = self.scratch { self.app_args.try_push(term) }.map_err(|_| UnknownReason::AllocFailure)?;
+        }
+        let mut existing = None;
+        let tuple = self.arguments(args_start, args_len)?;
+        for (i, &term) in self.terms.as_slice().iter().enumerate() {
+            if let Term::App { func: other, args_start: offset, args_len: len } = term {
+                if other == func && len == args_len && self.arguments(offset, len)? == tuple {
+                    existing = Some(TermId(i));
+                    break;
+                }
             }
         }
+        let id = match existing {
+            Some(id) => {
+                self.app_args.truncate(start);
+                id
+            }
+            None => self.intern(Term::App { func, args_start, args_len }, ir.limits().max_nodes)?,
+        };
+        with alloc = self.scratch { self.applications.try_push((expr, id)) }.map_err(|_| UnknownReason::AllocFailure)
+    }
+
+    fn arguments(&self, start: u32, len: u16) -> Result<&[TermId], UnknownReason> {
+        let start = usize::try_from(start).map_err(|_| UnknownReason::AllocFailure)?;
+        let end = start.checked_add(usize::from(len)).ok_or(UnknownReason::AllocFailure)?;
+        self.app_args.as_slice().get(start..end).ok_or(UnknownReason::NonDifferenceIncomplete)
+    }
+
+    fn application(&self, expr: ExprId) -> Option<TermId> {
+        self.applications.as_slice().iter().find(|(id, _)| *id == expr).map(|&(_, term)| term)
     }
 
     fn intern_arg_term(
@@ -689,63 +1063,81 @@ impl<'alloc> TermTable<'alloc> {
         budget: &mut StepBudget,
     ) -> Result<TermId, UnknownReason> {
         let max_nodes = ir.limits().max_nodes;
-        match self.expr_to_affine_inner(ir, expr, depth, budget, true)? {
-            Some(aff) => {
-                if aff.len == 0 {
-                    if aff.constant == 0 {
-                        Ok(ZERO_TERM)
-                    } else {
-                        self.intern(Term::ConstAlias(aff.constant), max_nodes)
-                    }
-                } else if aff.len == 1 && aff.terms[0].1 == 1 {
-                    let base = aff.terms[0].0;
-                    if aff.constant == 0 {
-                        Ok(base)
-                    } else {
-                        self.intern(Term::ShiftAlias { base, offset: aff.constant }, max_nodes)
-                    }
-                } else {
-                    self.intern(Term::Opaque(expr), max_nodes)
-                }
-            }
+        match self.expr_to_affine_ro(ir, expr, depth, budget)? {
+            Some(aff) => match aff.active_terms() {
+                [] if aff.constant == 0 => Ok(ZERO_TERM),
+                [] => self.intern(Term::ConstAlias(aff.constant), max_nodes),
+                &[(base, 1)] if aff.constant == 0 => Ok(base),
+                &[(base, 1)] => self.intern(Term::ShiftAlias { base, offset: aff.constant }, max_nodes),
+                [..] => self.intern(Term::Opaque(expr), max_nodes),
+            },
             None => self.intern(Term::Opaque(expr), max_nodes),
         }
     }
 
     fn find_term(&self, term: Term) -> Option<TermId> {
-        let mut i = 0;
-        while i < self.terms.len() {
-            if self.terms[i] == term {
-                return Some(TermId::from_index(i));
-            }
-            i += 1;
-        }
-        None
+        self.terms.as_slice().iter().position(|&entry| entry == term).map(TermId)
     }
 
-    fn lookup_arg_term(
+    /// Postorder arithmetic fold. Applications are atomic after term collection.
+    /// A leaf root needs neither a pending task nor a stored intermediate value.
+    fn fold_arithmetic<T>(
         &self,
         ir: &VerifyIr<'_>,
         expr: ExprId,
         depth: u32,
         budget: &mut StepBudget,
-    ) -> Result<Option<TermId>, UnknownReason> {
-        if let Some(aff) = self.expr_to_affine_ro(ir, expr, depth, budget)? {
-            if aff.len == 0 {
-                if aff.constant == 0 {
-                    return Ok(Some(ZERO_TERM));
+        mut evaluate: impl FnMut(
+            ExprId,
+            Expr,
+            &mut Vec<T>,
+        ) -> Result<Option<T>, UnknownReason>,
+    ) -> Result<Option<T>, UnknownReason> {
+        let scratch = self.scratch;
+        let mut pending = scratch_vec(scratch);
+        let mut values = scratch_vec(scratch);
+        let mut task = ArithmeticTask::Visit(expr, depth);
+        let limit = ir.limits().max_depth;
+        loop {
+            let (id, op) = match task {
+                ArithmeticTask::Visit(id, depth) => {
+                    if depth > limit {
+                        return Err(UnknownReason::DepthExceeded { depth, limit });
+                    }
+                    budget.charge(1)
+                        .map_err(|(used, limit)| UnknownReason::StepBudgetExhausted { used, limit })?;
+                    let op = ir.expr(id).map_err(UnknownReason::IrError)?;
+                    let next = depth.saturating_add(1);
+                    match op {
+                        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+                            with alloc = scratch { pending.try_push(ArithmeticTask::Apply(id, op)) }
+                                .map_err(|_| UnknownReason::AllocFailure)?;
+                            with alloc = scratch { pending.try_push(ArithmeticTask::Visit(b, next)) }
+                                .map_err(|_| UnknownReason::AllocFailure)?;
+                            task = ArithmeticTask::Visit(a, next);
+                            continue;
+                        }
+                        Expr::Neg(a) => {
+                            with alloc = scratch { pending.try_push(ArithmeticTask::Apply(id, op)) }
+                                .map_err(|_| UnknownReason::AllocFailure)?;
+                            task = ArithmeticTask::Visit(a, next);
+                            continue;
+                        }
+                        Expr::Ite { .. } | Expr::Bool(_) => return Err(UnknownReason::NonDifferenceIncomplete),
+                        Expr::Const(_) | Expr::Var(_) | Expr::Len(_) | Expr::App { .. } => (id, op),
+                    }
                 }
-                return Ok(self.find_term(Term::ConstAlias(aff.constant)));
-            }
-            if aff.len == 1 && aff.terms[0].1 == 1 {
-                let base = aff.terms[0].0;
-                if aff.constant == 0 {
-                    return Ok(Some(base));
-                }
-                return Ok(self.find_term(Term::ShiftAlias { base, offset: aff.constant }));
-            }
+                ArithmeticTask::Apply(id, op) => (id, op),
+            };
+            let Some(value) = evaluate(id, op, &mut values)? else {
+                return Ok(None);
+            };
+            let Some(next) = pending.pop() else {
+                return Ok(Some(value));
+            };
+            with alloc = scratch { values.try_push(value) }.map_err(|_| UnknownReason::AllocFailure)?;
+            task = next;
         }
-        Ok(self.find_term(Term::Opaque(expr)))
     }
 
     fn expr_to_affine_ro(
@@ -755,262 +1147,88 @@ impl<'alloc> TermTable<'alloc> {
         depth: u32,
         budget: &mut StepBudget,
     ) -> Result<Option<AffineExpr>, UnknownReason> {
-        let max_depth = ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(UnknownReason::DepthExceeded { depth, limit: max_depth });
-        }
-        budget
-            .charge(1)
-            .map_err(|(used, limit)| UnknownReason::StepBudgetExhausted { used, limit })?;
-        match ir.expr(expr).map_err(UnknownReason::IrError)? {
-            Expr::Const(c) => Ok(Some(AffineExpr::constant(c))),
-            Expr::Var(v) => {
-                let Some(t) = self.find_term(Term::Var(v)) else {
-                    return Ok(None);
-                };
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-            Expr::Len(v) => {
-                let Some(t) = self.find_term(Term::Len(v)) else {
-                    return Ok(None);
-                };
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-            Expr::Add(a, b) => {
-                let Some(mut fa) = self.expr_to_affine_ro(ir, a, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                let Some(fb) = self.expr_to_affine_ro(ir, b, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                fa.add_scaled(&fb, 1)?;
-                Ok(Some(fa))
-            }
-            Expr::Sub(a, b) => {
-                let Some(mut fa) = self.expr_to_affine_ro(ir, a, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                let Some(fb) = self.expr_to_affine_ro(ir, b, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                fa.add_scaled(&fb, -1)?;
-                Ok(Some(fa))
-            }
-            Expr::Neg(a) => {
-                let Some(mut fa) = self.expr_to_affine_ro(ir, a, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                fa.scale(-1)?;
-                Ok(Some(fa))
-            }
-            Expr::Mul(a, b) => {
-                let Some(mut fa) = self.expr_to_affine_ro(ir, a, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                let Some(mut fb) = self.expr_to_affine_ro(ir, b, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                if fa.len == 0 {
-                    fb.scale(fa.constant)?;
-                    Ok(Some(fb))
-                } else if fb.len == 0 {
-                    fa.scale(fb.constant)?;
-                    Ok(Some(fa))
-                } else {
-                    Ok(None)
+        self.fold_arithmetic::<AffineExpr>(ir, expr, depth, budget, |id, op, values| {
+            let missing = UnknownReason::NonDifferenceIncomplete;
+            let result = match op {
+                Expr::Const(c) => AffineExpr::constant(c),
+                Expr::Var(v) => AffineExpr::single(self.find_term(Term::Var(v)).ok_or(missing)?, 1),
+                Expr::Len(v) => AffineExpr::single(self.find_term(Term::Len(v)).ok_or(missing)?, 1),
+                Expr::App { .. } => AffineExpr::single(self.application(id).ok_or(missing)?, 1),
+                Expr::Ite { .. } | Expr::Bool(_) => return Err(missing),
+                Expr::Add(..) | Expr::Sub(..) => {
+                    let rhs = values.pop().ok_or(missing)?;
+                    let mut lhs = values.pop().ok_or(missing)?;
+                    lhs.add_scaled(&rhs, if matches!(op, Expr::Add(..)) { 1 } else { -1 })?;
+                    lhs
                 }
-            }
-            Expr::App { func, arg } => {
-                let Some(arg_t) = self.lookup_arg_term(ir, arg, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                let Some(t) = self.find_term(Term::App { func, arg: arg_t }) else {
-                    return Ok(None);
-                };
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                let Some(lt) = self.lookup_arg_term(ir, lhs, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                let Some(rt) = self.lookup_arg_term(ir, rhs, depth + 1, budget)? else {
-                    return Ok(None);
-                };
-                let Some(t) = self.find_term(Term::App2 { func, lhs: lt, rhs: rt }) else {
-                    return Ok(None);
-                };
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-        }
-    }
-
-    fn expr_to_affine_inner(
-        &mut self,
-        ir: &VerifyIr<'_>,
-        expr: ExprId,
-        depth: u32,
-        budget: &mut StepBudget,
-        allow_intern: bool,
-    ) -> Result<Option<AffineExpr>, UnknownReason> {
-        let max_depth = ir.limits().max_depth;
-        if depth > max_depth {
-            return Err(UnknownReason::DepthExceeded { depth, limit: max_depth });
-        }
-        budget
-            .charge(1)
-            .map_err(|(used, limit)| UnknownReason::StepBudgetExhausted { used, limit })?;
-        let max_nodes = ir.limits().max_nodes;
-        match ir.expr(expr).map_err(UnknownReason::IrError)? {
-            Expr::Const(c) => Ok(Some(AffineExpr::constant(c))),
-            Expr::Var(v) => {
-                let t = if allow_intern {
-                    self.intern(Term::Var(v), max_nodes)?
-                } else {
-                    match self.find_term(Term::Var(v)) {
-                        Some(t) => t,
-                        None => return Ok(None),
-                    }
-                };
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-            Expr::Len(v) => {
-                let t = if allow_intern {
-                    self.intern(Term::Var(v), max_nodes)?;
-                    self.intern(Term::Len(v), max_nodes)?
-                } else {
-                    match self.find_term(Term::Len(v)) {
-                        Some(t) => t,
-                        None => return Ok(None),
-                    }
-                };
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-            Expr::Add(a, b) => {
-                let Some(mut fa) =
-                    self.expr_to_affine_inner(ir, a, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                let Some(fb) =
-                    self.expr_to_affine_inner(ir, b, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                fa.add_scaled(&fb, 1)?;
-                Ok(Some(fa))
-            }
-            Expr::Sub(a, b) => {
-                let Some(mut fa) =
-                    self.expr_to_affine_inner(ir, a, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                let Some(fb) =
-                    self.expr_to_affine_inner(ir, b, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                fa.add_scaled(&fb, -1)?;
-                Ok(Some(fa))
-            }
-            Expr::Neg(a) => {
-                let Some(mut fa) =
-                    self.expr_to_affine_inner(ir, a, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                fa.scale(-1)?;
-                Ok(Some(fa))
-            }
-            Expr::Mul(a, b) => {
-                let Some(mut fa) =
-                    self.expr_to_affine_inner(ir, a, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                let Some(mut fb) =
-                    self.expr_to_affine_inner(ir, b, depth + 1, budget, allow_intern)?
-                else {
-                    return Ok(None);
-                };
-                if fa.len == 0 {
-                    fb.scale(fa.constant)?;
-                    Ok(Some(fb))
-                } else if fb.len == 0 {
-                    fa.scale(fb.constant)?;
-                    Ok(Some(fa))
-                } else {
-                    Ok(None)
+                Expr::Neg(_) => {
+                    let mut arg = values.pop().ok_or(missing)?;
+                    arg.scale(-1)?;
+                    arg
                 }
-            }
-            Expr::App { func, arg } => {
-                let arg_t = self.intern_arg_term(ir, arg, depth + 1, budget)?;
-                let t = self.intern(Term::App { func, arg: arg_t }, max_nodes)?;
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                let lt = self.intern_arg_term(ir, lhs, depth + 1, budget)?;
-                let rt = self.intern_arg_term(ir, rhs, depth + 1, budget)?;
-                let t = self.intern(Term::App2 { func, lhs: lt, rhs: rt }, max_nodes)?;
-                Ok(Some(AffineExpr::single(t, 1)))
-            }
-        }
+                Expr::Mul(..) => {
+                    let mut rhs = values.pop().ok_or(missing)?;
+                    let mut lhs = values.pop().ok_or(missing)?;
+                    if lhs.len == 0 {
+                        rhs.scale(lhs.constant)?;
+                        rhs
+                    } else if rhs.len == 0 {
+                        lhs.scale(rhs.constant)?;
+                        lhs
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            };
+            Ok(Some(result))
+        })
     }
 
     fn emit_background_edges(
         &self,
         ir: &VerifyIr<'_>,
-        edges: &mut OwnVec<DiffEdge, Alloc<'alloc>>,
+        edges: &mut Vec<DiffEdge>,
     ) -> Result<(), UnknownReason> {
-        let mut i = 0;
-        while i < self.terms.len() {
-            let tid = TermId::from_index(i);
-            match self.terms[i] {
-                Term::Zero | Term::App { .. } | Term::App2 { .. } | Term::Opaque(_) => {}
+        for (i, &term) in self.terms.as_slice().iter().enumerate() {
+            let tid = TermId(i);
+            match term {
+                Term::Zero | Term::App { .. } | Term::Opaque(_) => {}
                 Term::Var(v) => {
                     let info = ir.var_info(v).map_err(UnknownReason::IrError)?;
                     let (lo, hi) = info.sort.bounds();
                     if let Some(l) = lo {
                         let neg_l = l.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
                         // `v >= l` <=> `ZERO - v <= -l`
-                        edges
-                            .try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_l })
+                        with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_l }) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                     }
                     if let Some(h) = hi {
                         // `v <= h` <=> `v - ZERO <= h`
-                        edges
-                            .try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: h })
+                        with alloc = self.scratch { edges.try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: h }) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                     }
                 }
                 Term::Len(_) => {
                     // `len(arr) >= 0` <=> `ZERO - len(arr) <= 0`
-                    edges
-                        .try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: 0 })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: 0 }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
                 Term::ConstAlias(c) => {
                     let neg_c = c.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
-                    edges
-                        .try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: c })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: c }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
-                    edges
-                        .try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_c })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_c }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
                 Term::ShiftAlias { base, offset } => {
                     let neg_o = offset.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
                     // `alias - base == offset`
-                    edges
-                        .try_push(DiffEdge { from: base, to: tid, weight: offset })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: base, to: tid, weight: offset }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
-                    edges
-                        .try_push(DiffEdge { from: tid, to: base, weight: neg_o })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: base, weight: neg_o }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
             }
-            i += 1;
         }
         Ok(())
     }
@@ -1035,19 +1253,21 @@ impl AffineExpr {
     }
 
     #[inline]
-    const fn single(term: TermId, coeff: i128) -> AffineExpr {
+    fn single(term: TermId, coeff: i128) -> AffineExpr {
         let mut terms = [(ZERO_TERM, 0); MAX_AFFINE_TERMS];
         if coeff == 0 || term.0 == 0 {
             AffineExpr { constant: 0, len: 0, terms }
         } else {
-            terms[0] = (term, coeff);
+            let [first, ..] = &mut terms;
+            *first = (term, coeff);
             AffineExpr { constant: 0, len: 1, terms }
         }
     }
 
     #[inline]
     fn active_terms(&self) -> &[(TermId, i128)] {
-        &self.terms[..self.len]
+        // The private length grows only after inserting into a free slot.
+        self.terms.split_at(self.len.min(MAX_AFFINE_TERMS)).0
     }
 
     fn scale(&mut self, factor: i128) -> Result<(), UnknownReason> {
@@ -1058,11 +1278,8 @@ impl AffineExpr {
         }
         self.constant =
             self.constant.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
-        let mut i = 0;
-        while i < self.len {
-            self.terms[i].1 =
-                self.terms[i].1.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
-            i += 1;
+        for (_, coefficient) in self.terms.iter_mut().take(self.len) {
+            *coefficient = coefficient.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
         }
         Ok(())
     }
@@ -1070,12 +1287,9 @@ impl AffineExpr {
     fn add_scaled(&mut self, other: &AffineExpr, factor: i128) -> Result<(), UnknownReason> {
         let dc = other.constant.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
         self.constant = self.constant.checked_add(dc).ok_or(UnknownReason::WeightOverflow)?;
-        let mut j = 0;
-        while j < other.len {
-            let (tid, oc) = other.terms[j];
+        for &(tid, oc) in other.active_terms() {
             let delta = oc.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
             self.add_term(tid, delta)?;
-            j += 1;
         }
         Ok(())
     }
@@ -1084,38 +1298,26 @@ impl AffineExpr {
         if delta == 0 || tid == ZERO_TERM {
             return Ok(());
         }
-        let mut i = 0;
-        while i < self.len {
-            if self.terms[i].0 == tid {
-                let next =
-                    self.terms[i].1.checked_add(delta).ok_or(UnknownReason::WeightOverflow)?;
-                if next == 0 {
-                    // Remove entry while preserving sorted order.
-                    let mut k = i;
-                    while k + 1 < self.len {
-                        self.terms[k] = self.terms[k + 1];
-                        k += 1;
-                    }
-                    self.len -= 1;
-                } else {
-                    self.terms[i].1 = next;
-                }
-                return Ok(());
+        let i = self.active_terms().partition_point(|&(id, _)| id < tid);
+        let tail = self.terms.get_mut(i..).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+        let Some(first) = tail.first_mut() else {
+            return Err(UnknownReason::NonDifferenceIncomplete);
+        };
+        if i < self.len && first.0 == tid {
+            first.1 = first.1.checked_add(delta).ok_or(UnknownReason::WeightOverflow)?;
+            if first.1 == 0 {
+                tail.rotate_left(1);
+                self.len -= 1;
             }
-            if self.terms[i].0 > tid {
-                break;
-            }
-            i += 1;
+            return Ok(());
         }
         if self.len >= MAX_AFFINE_TERMS {
             return Err(UnknownReason::NonDifferenceIncomplete);
         }
-        let mut k = self.len;
-        while k > i {
-            self.terms[k] = self.terms[k - 1];
-            k -= 1;
+        let mut incoming = (tid, delta);
+        for slot in tail.iter_mut().take(self.len - i + 1) {
+            core::mem::swap(slot, &mut incoming);
         }
-        self.terms[i] = (tid, delta);
         self.len += 1;
         Ok(())
     }
@@ -1152,45 +1354,52 @@ enum GeneralLit {
     NonLinear { op: CmpOp, lhs: ExprId, rhs: ExprId },
 }
 
+struct EliminationRow {
+    lhs: AffineExpr,
+    rhs: i128,
+    diseq: bool,
+    derived: bool,
+}
+
+/// One scratch capability owns all buffers, including goals still queued on early return.
 struct BranchState<'alloc> {
-    edges: OwnVec<DiffEdge, Alloc<'alloc>>,
-    diseqs: OwnVec<DiffDiseq, Alloc<'alloc>>,
-    generals: OwnVec<GeneralLit, Alloc<'alloc>>,
+    scratch: Alloc<'alloc>,
+    edges: Vec<DiffEdge>,
+    diseqs: Vec<DiffDiseq>,
+    generals: Vec<GeneralLit>,
+    goals: Vec<(PredId, bool)>,
+}
+
+impl Drop for BranchState<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.edges, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.diseqs, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.generals, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.goals, Vec::new()).drop_with(self.scratch);
+    }
 }
 
 impl<'alloc> BranchState<'alloc> {
-    fn from_base(
-        base_edges: &[DiffEdge],
-        alloc: Alloc<'alloc>,
-    ) -> Result<BranchState<'alloc>, UnknownReason> {
-        let mut edges = OwnVec::new_in(alloc);
-        edges.try_extend_from_slice(base_edges).map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(BranchState {
-            edges,
-            diseqs: OwnVec::new_in(alloc),
-            generals: OwnVec::new_in(alloc),
-        })
+    fn new(scratch: Alloc<'alloc>) -> Self {
+        Self {
+            scratch,
+            edges: Vec::new(),
+            diseqs: Vec::new(),
+            generals: Vec::new(),
+            goals: Vec::new(),
+        }
     }
 
-    fn clone_in(&self, alloc: Alloc<'alloc>) -> Result<BranchState<'alloc>, UnknownReason> {
-        let mut edges = OwnVec::new_in(alloc);
-        edges.try_extend_from_slice(self.edges.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut diseqs = OwnVec::new_in(alloc);
-        diseqs
-            .try_extend_from_slice(self.diseqs.as_slice())
-            .map_err(|_| UnknownReason::AllocFailure)?;
-        let mut generals = OwnVec::new_in(alloc);
-        generals
-            .try_extend_from_slice(self.generals.as_slice())
-            .map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(BranchState { edges, diseqs, generals })
+    fn fork(&self) -> Result<Self, UnknownReason> {
+        let mut branch = Self::new(self.scratch);
+        with alloc = self.scratch {
+            branch.edges.try_extend_from_slice(self.edges.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+            branch.diseqs.try_extend_from_slice(self.diseqs.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+            branch.generals.try_extend_from_slice(self.generals.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+            branch.goals.try_extend_from_slice(self.goals.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+        }
+        Ok(branch)
     }
-}
-
-struct TableauTask<'alloc> {
-    /// Remaining `(pred, negated)` goals to assert into `state`.
-    goals: OwnVec<(PredId, bool), Alloc<'alloc>>,
-    state: BranchState<'alloc>,
 }
 
 enum TaskOutcome<'id> {
@@ -1218,62 +1427,51 @@ impl Interval {
         Interval { lo: Some(c), hi: Some(c) }
     }
 
-    fn neg(self) -> Interval {
-        Interval {
-            lo: self.hi.and_then(|h| h.checked_neg()),
-            hi: self.lo.and_then(|l| l.checked_neg()),
-        }
-    }
-
-    fn add(self, other: Interval) -> Interval {
-        let lo = match (self.lo, other.lo) {
-            (Some(a), Some(b)) => a.checked_add(b),
-            _ => None,
+    // None denotes an unbounded endpoint only. Preserve finite endpoint
+    // overflow as a hard failure even if the other endpoint refutes a branch.
+    fn add(self, other: Interval) -> Result<Interval, UnknownReason> {
+        let sum = |a: Option<i128>, b: Option<i128>| {
+            a.zip(b).map(|(x, y)| x.checked_add(y).ok_or(UnknownReason::WeightOverflow)).transpose()
         };
-        let hi = match (self.hi, other.hi) {
-            (Some(a), Some(b)) => a.checked_add(b),
-            _ => None,
+        Ok(Interval { lo: sum(self.lo, other.lo)?, hi: sum(self.hi, other.hi)? })
+    }
+
+    fn sub(self, other: Interval) -> Result<Interval, UnknownReason> {
+        let diff = |a: Option<i128>, b: Option<i128>| {
+            a.zip(b).map(|(x, y)| x.checked_sub(y).ok_or(UnknownReason::WeightOverflow)).transpose()
         };
-        Interval { lo, hi }
+        Ok(Interval { lo: diff(self.lo, other.hi)?, hi: diff(self.hi, other.lo)? })
     }
 
-    fn sub(self, other: Interval) -> Interval {
-        self.add(other.neg())
-    }
-
-    fn scale(self, c: i128) -> Interval {
+    fn scale(self, c: i128) -> Result<Interval, UnknownReason> {
         if c == 0 {
-            Interval::exact(0)
-        } else if c > 0 {
-            Interval {
-                lo: self.lo.and_then(|l| l.checked_mul(c)),
-                hi: self.hi.and_then(|h| h.checked_mul(c)),
-            }
-        } else {
-            Interval {
-                lo: self.hi.and_then(|h| h.checked_mul(c)),
-                hi: self.lo.and_then(|l| l.checked_mul(c)),
-            }
+            return Ok(Interval::exact(0));
         }
+        let scaled = |bound: Option<i128>| {
+            bound.map(|x| x.checked_mul(c).ok_or(UnknownReason::WeightOverflow)).transpose()
+        };
+        let (lo, hi) = if c > 0 { (self.lo, self.hi) } else { (self.hi, self.lo) };
+        Ok(Interval { lo: scaled(lo)?, hi: scaled(hi)? })
     }
 
-    fn mul(self, other: Interval) -> Interval {
-        match (self.lo, self.hi, other.lo, other.hi) {
+    fn mul(self, other: Interval) -> Result<Interval, UnknownReason> {
+        let product = |x: i128, y| x.checked_mul(y).ok_or(UnknownReason::WeightOverflow);
+        Ok(match (self.lo, self.hi, other.lo, other.hi) {
             (Some(a), Some(b), Some(c), Some(d)) => {
-                let (Some(p1), Some(p2), Some(p3), Some(p4)) =
-                    (a.checked_mul(c), a.checked_mul(d), b.checked_mul(c), b.checked_mul(d))
-                else {
-                    return Interval::TOP;
-                };
+                let (p1, p2, p3, p4) =
+                    (product(a, c)?, product(a, d)?, product(b, c)?, product(b, d)?);
                 let lo = p1.min(p2).min(p3).min(p4);
                 let hi = p1.max(p2).max(p3).max(p4);
                 Interval { lo: Some(lo), hi: Some(hi) }
             }
             (Some(a), None, Some(c), None) if a >= 0 && c >= 0 => {
-                Interval { lo: a.checked_mul(c), hi: None }
+                Interval { lo: Some(product(a, c)?), hi: None }
             }
-            _ => Interval::TOP,
-        }
+            (None, None | Some(_), None | Some(_), None | Some(_))
+            | (Some(_), None, None | Some(_), None | Some(_))
+            | (Some(_), Some(_), None, None | Some(_))
+            | (Some(_), Some(_), Some(_), None) => Interval::TOP,
+        })
     }
 }
 
@@ -1286,7 +1484,7 @@ struct SolverCtx<'a, 'id, 'alloc> {
     limits: VerifyLimits,
     terms: &'a TermTable<'alloc>,
     budget: &'a mut StepBudget,
-    branches_used: u32,
+    branches_used: &'a mut u64,
     plant_skip_neg_cycle: bool,
     plant_ignore_diseq: bool,
     plant_skip_congruence: bool,
@@ -1304,20 +1502,20 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
     }
 
     fn reserve_branch(&mut self) -> Result<(), UnknownReason> {
-        self.branches_used = self.branches_used.saturating_add(1);
-        if self.branches_used > self.limits.max_branches {
+        if *self.branches_used >= u64::from(self.limits.max_branches) {
             return Err(UnknownReason::BranchBudgetExhausted {
-                branches: self.branches_used,
+                branches: self.limits.max_branches,
                 limit: self.limits.max_branches,
             });
         }
+        *self.branches_used += 1;
         Ok(())
     }
 
     fn expand_tableau_task(
         &mut self,
-        mut task: TableauTask<'alloc>,
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        mut task: BranchState<'alloc>,
+        queue: &mut Vec<BranchState<'alloc>>,
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> TaskOutcome<'id> {
         let scratch = *alloc.alloc();
@@ -1333,114 +1531,57 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 (Pred::True, false) | (Pred::False, true) => {}
                 (Pred::False, false) | (Pred::True, true) => return TaskOutcome::Unsat,
                 (Pred::Not(inner), neg) => {
-                    if task.goals.try_push((inner, !neg)).is_err() {
+                    if (with alloc = scratch { task.goals.try_push((inner, !neg)) }).is_err() {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::And(a, b), false) => {
-                    if task.goals.try_push((b, false)).is_err()
-                        || task.goals.try_push((a, false)).is_err()
-                    {
+                    if (with alloc = scratch {
+                        task.goals.try_push((b, false)).is_err()
+                            || task.goals.try_push((a, false)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::Or(a, b), true) => {
                     // `!(a || b)` <=> `!a && !b`
-                    if task.goals.try_push((b, true)).is_err()
-                        || task.goals.try_push((a, true)).is_err()
-                    {
+                    if (with alloc = scratch {
+                        task.goals.try_push((b, true)).is_err()
+                            || task.goals.try_push((a, true)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::Implies(a, b), true) => {
                     // `!(a ==> b)` <=> `a && !b`
-                    if task.goals.try_push((b, true)).is_err()
-                        || task.goals.try_push((a, false)).is_err()
-                    {
+                    if (with alloc = scratch {
+                        task.goals.try_push((b, true)).is_err()
+                            || task.goals.try_push((a, false)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
-                (Pred::Or(a, b), false) => {
-                    // Disjunction split: branch `a` and branch `b`.
+                (Pred::Or(a, b), false) | (Pred::And(a, b), true) | (Pred::Implies(a, b), false) => {
+                    // Only a negated conjunction negates both alternatives.
+                    let left_neg = negated || matches!(pred, Pred::Implies(..));
                     if let Err(reason) = self.reserve_branch() {
                         return TaskOutcome::Unknown(reason);
                     }
-                    let right_state = match task.state.clone_in(scratch) {
-                        Ok(s) => s,
+                    let mut right = match task.fork() {
+                        Ok(branch) => branch,
                         Err(reason) => return TaskOutcome::Unknown(reason),
                     };
-                    let mut right_goals: OwnVec<(PredId, bool), Alloc<'alloc>> =
-                        OwnVec::new_in(scratch);
-                    if right_goals.try_extend_from_slice(task.goals.as_slice()).is_err()
-                        || right_goals.try_push((b, false)).is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if queue
-                        .try_push(TableauTask { goals: right_goals, state: right_state })
-                        .is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if task.goals.try_push((a, false)).is_err() {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                }
-                (Pred::And(a, b), true) => {
-                    // `!(a && b)` <=> `!a || !b`
-                    if let Err(reason) = self.reserve_branch() {
-                        return TaskOutcome::Unknown(reason);
-                    }
-                    let right_state = match task.state.clone_in(scratch) {
-                        Ok(s) => s,
-                        Err(reason) => return TaskOutcome::Unknown(reason),
-                    };
-                    let mut right_goals: OwnVec<(PredId, bool), Alloc<'alloc>> =
-                        OwnVec::new_in(scratch);
-                    if right_goals.try_extend_from_slice(task.goals.as_slice()).is_err()
-                        || right_goals.try_push((b, true)).is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if queue
-                        .try_push(TableauTask { goals: right_goals, state: right_state })
-                        .is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if task.goals.try_push((a, true)).is_err() {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                }
-                (Pred::Implies(a, b), false) => {
-                    // `a ==> b` <=> `!a || b`
-                    if let Err(reason) = self.reserve_branch() {
-                        return TaskOutcome::Unknown(reason);
-                    }
-                    let right_state = match task.state.clone_in(scratch) {
-                        Ok(s) => s,
-                        Err(reason) => return TaskOutcome::Unknown(reason),
-                    };
-                    let mut right_goals: OwnVec<(PredId, bool), Alloc<'alloc>> =
-                        OwnVec::new_in(scratch);
-                    if right_goals.try_extend_from_slice(task.goals.as_slice()).is_err()
-                        || right_goals.try_push((b, false)).is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if queue
-                        .try_push(TableauTask { goals: right_goals, state: right_state })
-                        .is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if task.goals.try_push((a, true)).is_err() {
+                    if (with alloc = scratch {
+                        right.goals.try_push((b, negated)).is_err()
+                            || queue.try_push(right).is_err()
+                            || task.goals.try_push((a, left_neg)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::Cmp { op, lhs, rhs }, neg) => {
                     let eff_op = if neg { op.negate() } else { op };
-                    match self.add_atomic_cmp(eff_op, lhs, rhs, &mut task.state) {
+                    match self.add_atomic_cmp(eff_op, lhs, rhs, &mut task) {
                         Ok(true) => {}
                         Ok(false) => return TaskOutcome::Unsat,
                         Err(reason) => return TaskOutcome::Unknown(reason),
@@ -1449,8 +1590,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             }
         }
 
-        // All boolean goals reduced to atomic constraints in `task.state`: run the T-solver!
-        self.solve_branch(task.state, queue, alloc)
+        // All boolean goals reduced to atomic constraints in `task`: run the T-solver!
+        self.solve_branch(task, queue, alloc)
     }
 
     /// Adds `lhs <op> rhs` into `state`. Returns `Ok(false)` on immediate contradiction.
@@ -1488,9 +1629,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let ra = self.terms.expr_to_affine_ro(self.ir, rhs, 0, self.budget)?;
         let (Some(mut diff), Some(rb)) = (la, ra) else {
             let op = if strict_delta == 0 { CmpOp::Le } else { CmpOp::Lt };
-            state
-                .generals
-                .try_push(GeneralLit::NonLinear { op, lhs, rhs })
+            with alloc = state.scratch { state.generals.try_push(GeneralLit::NonLinear { op, lhs, rhs }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             return Ok(true);
         };
@@ -1500,68 +1639,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let rhs_bound = lhs_const.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
         diff.constant = 0;
 
-        if diff.len == 0 {
-            return Ok(0 <= rhs_bound);
-        }
-
-        // Simplify by GCD of coefficients: `Σ c_i t_i <= k` <=> `Σ (c_i/g) t_i <= floor(k/g)`.
-        let g = gcd_coeffs(diff.active_terms());
-        let mut k = rhs_bound;
-        if g > 1 {
-            let mut i = 0;
-            while i < diff.len {
-                diff.terms[i].1 /= g;
-                i += 1;
-            }
-            k = k.div_euclid(g);
-        }
-
-        match diff.len {
-            1 => {
-                let (t, c) = diff.terms[0];
-                if c == 1 {
-                    // `t - ZERO <= k`
-                    state
-                        .edges
-                        .try_push(DiffEdge { from: ZERO_TERM, to: t, weight: k })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                } else if c == -1 {
-                    // `-t <= k` <=> `ZERO - t <= k`
-                    state
-                        .edges
-                        .try_push(DiffEdge { from: t, to: ZERO_TERM, weight: k })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                }
-            }
-            2 => {
-                let (t0, c0) = diff.terms[0];
-                let (t1, c1) = diff.terms[1];
-                if c0 == 1 && c1 == -1 {
-                    // `t0 - t1 <= k`
-                    state
-                        .edges
-                        .try_push(DiffEdge { from: t1, to: t0, weight: k })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                } else if c0 == -1 && c1 == 1 {
-                    // `t1 - t0 <= k`
-                    state
-                        .edges
-                        .try_push(DiffEdge { from: t0, to: t1, weight: k })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                }
-            }
-            _ => {}
-        }
-
-        state
-            .generals
-            .try_push(GeneralLit::LinearLe { affine: diff, rhs_bound: k })
-            .map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(true)
+        self.add_linear(state, diff, rhs_bound, false)
     }
 
     /// Encodes `lhs != rhs`. Returns `Ok(false)` on immediate contradiction.
@@ -1574,9 +1652,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let la = self.terms.expr_to_affine_ro(self.ir, lhs, 0, self.budget)?;
         let ra = self.terms.expr_to_affine_ro(self.ir, rhs, 0, self.budget)?;
         let (Some(mut diff), Some(rb)) = (la, ra) else {
-            state
-                .generals
-                .try_push(GeneralLit::NonLinear { op: CmpOp::Ne, lhs, rhs })
+            with alloc = state.scratch { state.generals.try_push(GeneralLit::NonLinear { op: CmpOp::Ne, lhs, rhs }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             return Ok(true);
         };
@@ -1584,86 +1660,191 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let rhs_val = diff.constant.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
         diff.constant = 0;
 
-        if diff.len == 0 {
-            return Ok(0 != rhs_val);
-        }
+        self.add_linear(state, diff, rhs_val, true)
+    }
 
-        let g = gcd_coeffs(diff.active_terms());
-        let mut target = rhs_val;
+    /// Normalize both asserted and derived integer comparisons before graph insertion.
+    fn add_linear(
+        &mut self,
+        state: &mut BranchState<'alloc>,
+        mut affine: AffineExpr,
+        mut rhs: i128,
+        diseq: bool,
+    ) -> Result<bool, UnknownReason> {
+        if affine.len == 0 {
+            return Ok(if diseq { rhs != 0 } else { rhs >= 0 });
+        }
+        let g = gcd_coeffs(affine.active_terms())?;
         if g > 1 {
-            if target.rem_euclid(g) != 0 {
-                // Linear integer combination divisible by `g` can never equal `target`.
+            if diseq && rhs.rem_euclid(g) != 0 {
                 return Ok(true);
             }
-            let mut i = 0;
-            while i < diff.len {
-                diff.terms[i].1 /= g;
-                i += 1;
+            for (_, c) in affine.terms.iter_mut().take(affine.len) {
+                *c /= g;
             }
-            target /= g;
+            rhs = rhs.div_euclid(g);
         }
 
-        match diff.len {
-            1 => {
-                let (t, c) = diff.terms[0];
-                if c == 1 {
-                    state
-                        .diseqs
-                        .try_push(DiffDiseq { from: ZERO_TERM, to: t, diff: target })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                } else if c == -1 {
-                    let neg_t = target.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
-                    state
-                        .diseqs
-                        .try_push(DiffDiseq { from: ZERO_TERM, to: t, diff: neg_t })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                }
+        let endpoints = match affine.active_terms() {
+            &[(t, 1)] => Some((ZERO_TERM, t)),
+            &[(t, -1)] => Some((t, ZERO_TERM)),
+            &[(a, 1), (b, -1)] => Some((b, a)),
+            &[(a, -1), (b, 1)] => Some((a, b)),
+            [..] => None,
+        };
+        if let Some((from, to)) = endpoints {
+            if diseq {
+                let dq = DiffDiseq { from, to, diff: rhs };
+                with alloc = state.scratch { state.diseqs.try_push(dq) }.map_err(|_| UnknownReason::AllocFailure)?;
+            } else {
+                let edge = DiffEdge { from, to, weight: rhs };
+                with alloc = state.scratch { state.edges.try_push(edge) }.map_err(|_| UnknownReason::AllocFailure)?;
             }
-            2 => {
-                let (t0, c0) = diff.terms[0];
-                let (t1, c1) = diff.terms[1];
-                if c0 == 1 && c1 == -1 {
-                    state
-                        .diseqs
-                        .try_push(DiffDiseq { from: t1, to: t0, diff: target })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                } else if c0 == -1 && c1 == 1 {
-                    state
-                        .diseqs
-                        .try_push(DiffDiseq { from: t0, to: t1, diff: target })
-                        .map_err(|_| UnknownReason::AllocFailure)?;
-                    return Ok(true);
-                }
-            }
-            _ => {}
+        } else {
+            let lit = if diseq {
+                GeneralLit::LinearNe { affine, rhs_val: rhs }
+            } else {
+                GeneralLit::LinearLe { affine, rhs_bound: rhs }
+            };
+            with alloc = state.scratch { state.generals.try_push(lit) }.map_err(|_| UnknownReason::AllocFailure)?;
         }
+        Ok(true)
+    }
 
-        state
-            .generals
-            .try_push(GeneralLit::LinearNe { affine: diff, rhs_val: target })
-            .map_err(|_| UnknownReason::AllocFailure)?;
+    /// Use opposite bounds A <= b, -A <= -b as an integer equality. Work on
+    /// copies so skipped derivations and model checks retain every original literal.
+    fn eliminate_equalities(
+        &mut self,
+        state: &mut BranchState<'alloc>,
+        scratch: Alloc<'alloc>,
+    ) -> Result<bool, UnknownReason> {
+        let mut rows = scratch_vec(scratch);
+        for lit in state.generals.as_slice() {
+            self.charge(1)?;
+            let (lhs, rhs, diseq) = match *lit {
+                GeneralLit::LinearLe { affine, rhs_bound } => (affine, rhs_bound, false),
+                GeneralLit::LinearNe { affine, rhs_val } => (affine, rhs_val, true),
+                GeneralLit::NonLinear { .. } => continue,
+            };
+            with alloc = scratch { rows.try_push(EliminationRow { lhs, rhs, diseq, derived: false }) }
+                .map_err(|_| UnknownReason::AllocFailure)?;
+        }
+        // The graph already decides pure difference pairs. Only materialize
+        // graph rows when there is a general equality to substitute.
+        let general_count = rows.len();
+        // The inline term cap applies to a single row. A system can need
+        // more pivots, so stop only at a fixpoint or a charged failure.
+        let mut graph_pending = true;
+        loop {
+            let mut pivot = None;
+            for (i, left) in rows.as_slice().iter().enumerate() {
+                self.charge(1)?;
+                if left.diseq || left.lhs.len == 0 || (i >= general_count && !left.derived) {
+                    continue;
+                }
+                for right in rows.as_slice().iter().skip(i + 1) {
+                    self.charge(1)?;
+                    if right.diseq || left.lhs.len != right.lhs.len {
+                        continue;
+                    }
+                    let opposite = left.lhs.active_terms().iter()
+                        .zip(right.lhs.active_terms())
+                        .all(|(&(a, x), &(b, y))| a == b && x.checked_neg() == Some(y));
+                    if opposite {
+                        let gap = left.rhs.checked_add(right.rhs)
+                            .ok_or(UnknownReason::WeightOverflow)?;
+                        if gap < 0 {
+                            return Ok(false);
+                        }
+                        if gap == 0 && pivot.is_none() {
+                            if let Some(&(term, unit)) = left.lhs.active_terms().iter()
+                                .find(|&&(_, c)| c == 1 || c == -1)
+                            {
+                                pivot = Some((term, unit, left.lhs, left.rhs));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((term, unit, eq, bound)) = pivot else { break };
+            let mut rest = eq;
+            rest.add_term(term, -unit)?;
+            if graph_pending {
+                graph_pending = false;
+                let edges = state.edges.as_slice().iter().map(|e| (e.from, e.to, e.weight, false));
+                let diseqs = state.diseqs.as_slice().iter().map(|d| (d.from, d.to, d.diff, true));
+                for (from, to, rhs, diseq) in edges.chain(diseqs) {
+                    self.charge(1)?;
+                    let mut lhs = AffineExpr::single(to, 1);
+                    lhs.add_term(from, -1)?;
+                    with alloc = scratch { rows.try_push(EliminationRow { lhs, rhs, diseq, derived: false }) }
+                        .map_err(|_| UnknownReason::AllocFailure)?;
+                }
+            }
+            for row in rows.as_mut_slice() {
+                self.charge(1)?;
+                let Some(&(_, c)) = row.lhs.active_terms().iter().find(|&&(t, _)| t == term)
+                else {
+                    continue;
+                };
+                // Add -c/unit times the equality to both sides. A unit pivot
+                // preserves integrality, even when c is negative.
+                // The pivot cancels on both sides. Skip any larger expansion
+                // before mutating scratch, leaving the original row intact.
+                if row.lhs.len + rest.len > MAX_AFFINE_TERMS + 1 {
+                    let added = rest.active_terms().iter().filter(|&&(t, _)| {
+                        !row.lhs.active_terms().iter().any(|&(u, _)| t == u)
+                    }).count();
+                    if row.lhs.len + added > MAX_AFFINE_TERMS + 1 {
+                        continue;
+                    }
+                }
+                let mut lhs = row.lhs;
+                let factor = c.checked_mul(-unit).ok_or(UnknownReason::WeightOverflow)?;
+                lhs.add_term(term, c.checked_neg().ok_or(UnknownReason::WeightOverflow)?)?;
+                lhs.add_scaled(&rest, factor)?;
+                let rhs = bound.checked_mul(factor).and_then(|v| row.rhs.checked_add(v))
+                    .ok_or(UnknownReason::WeightOverflow)?;
+                if !self.add_linear(state, lhs, rhs, row.diseq)? {
+                    return Ok(false);
+                }
+                row.lhs = lhs;
+                row.rhs = rhs;
+                row.derived = true;
+            }
+        }
         Ok(true)
     }
 
     fn solve_branch(
         &mut self,
         mut state: BranchState<'alloc>,
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        queue: &mut Vec<BranchState<'alloc>>,
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> TaskOutcome<'id> {
         let scratch = *alloc.alloc();
+        if !state.generals.is_empty() {
+            match self.eliminate_equalities(&mut state, scratch) {
+                Ok(true) => {}
+                Ok(false) => return TaskOutcome::Unsat,
+                Err(reason) => return TaskOutcome::Unknown(reason),
+            }
+        }
         let n = self.terms.len();
-        let mut dist: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut scc: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        if dist.try_reserve(n).is_err() || scc.try_reserve(n).is_err() {
+        let mut dist = scratch_vec::<i128>(scratch);
+        let mut scc = scratch_vec::<u32>(scratch);
+        if (with alloc = scratch {
+            dist.try_reserve(n).is_err()
+                || scc.try_reserve(n).is_err()
+        }) {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
         let mut i = 0;
         while i < n {
-            if dist.try_push(0).is_err() || scc.try_push(0).is_err() {
+            if (with alloc = scratch {
+                dist.try_push(0).is_err()
+                    || scc.try_push(0).is_err()
+            }) {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
             i += 1;
@@ -1691,19 +1872,23 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
             // Disequality contradiction check against entailed equalities.
             if !self.plant_ignore_diseq {
-                let mut d_idx = 0;
-                while d_idx < state.diseqs.len() {
-                    let dq = state.diseqs[d_idx];
+                for &dq in state.diseqs.as_slice() {
                     let u = dq.from.index();
                     let v = dq.to.index();
-                    if scc[u] == scc[v] {
-                        if let Some(actual) = dist[v].checked_sub(dist[u]) {
-                            if actual == dq.diff {
-                                return TaskOutcome::Unsat;
-                            }
+                    let (Some(su), Some(sv), Some(du), Some(dv)) = (
+                        scc.as_slice().get(u), scc.as_slice().get(v),
+                        dist.as_slice().get(u), dist.as_slice().get(v),
+                    ) else {
+                        return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+                    };
+                    if su == sv {
+                        let Some(actual) = dv.checked_sub(*du) else {
+                            return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
+                        };
+                        if actual == dq.diff {
+                            return TaskOutcome::Unsat;
                         }
                     }
-                    d_idx += 1;
                 }
             }
 
@@ -1736,28 +1921,31 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
 
         // Construct shifted candidate assignment `val[t] = dist[t] - dist[ZERO]`.
-        let mut vals: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        if vals.try_reserve(n).is_err() {
+        let mut vals = scratch_vec::<i128>(scratch);
+        if (with alloc = scratch { vals.try_reserve(n) }).is_err() {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
-        let zero_d = dist[ZERO_TERM.index()];
-        let mut vi = 0;
-        while vi < n {
-            let Some(v) = dist[vi].checked_sub(zero_d) else {
+        let Some(&zero_d) = dist.as_slice().get(ZERO_TERM.index()) else {
+            return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+        };
+        for &distance in dist.as_slice() {
+            let Some(v) = distance.checked_sub(zero_d) else {
                 return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
             };
-            if vals.try_push(v).is_err() {
+            if (with alloc = scratch { vals.try_push(v) }).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            vi += 1;
         }
 
         // Split-on-demand for any disequality violated by the candidate model.
         if !self.plant_ignore_diseq {
-            let mut d_idx = 0;
-            while d_idx < state.diseqs.len() {
-                let dq = state.diseqs[d_idx];
-                let actual = match vals[dq.to.index()].checked_sub(vals[dq.from.index()]) {
+            for &dq in state.diseqs.as_slice() {
+                let (Some(to), Some(from)) = (
+                    vals.as_slice().get(dq.to.index()), vals.as_slice().get(dq.from.index()),
+                ) else {
+                    return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+                };
+                let actual = match to.checked_sub(*from) {
                     Some(x) => x,
                     None => return TaskOutcome::Unknown(UnknownReason::WeightOverflow),
                 };
@@ -1779,20 +1967,24 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         scratch,
                     );
                 }
-                d_idx += 1;
             }
         }
 
         // Split-on-demand for Ackermann functional consistency on candidate model.
         if !self.plant_skip_congruence {
-            if let Some(split_edges) = self.find_congruence_model_conflict(vals.as_slice()) {
-                return self.enqueue_multi_edge_splits(state, &split_edges, queue, scratch);
+            match self.find_congruence_model_conflict(vals.as_slice(), scc.as_slice()) {
+                Ok(Some((a, b))) => return self.enqueue_multi_edge_splits(state, a, b, queue, scratch),
+                Ok(None) => {}
+                Err(reason) => return TaskOutcome::Unknown(reason),
             }
         }
 
         // Check candidate model (and extremal interval models) against ALL general constraints
         // and self-verify against `self.root_pred`.
-        if self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) {
+        let Some(satisfied) = self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) else {
+            return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
+        };
+        if satisfied {
             match self.build_and_verify_model(vals.as_slice(), alloc) {
                 Ok(Some(model)) => return TaskOutcome::Sat(model),
                 Ok(None) => {}
@@ -1803,15 +1995,17 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         // Probe extremal valid difference-graph potentials (`hi` and `lo` shortest paths) to
         // find concrete counterexamples for bounded linear sums (e.g., `a = 1000, b = 1000`).
         if !state.generals.is_empty() {
-            if let Some(outcome) = self.probe_extremal_models(&state, alloc) {
+            if let Some(outcome) = self.probe_extremal_models(&state, scc.as_slice(), alloc) {
                 return outcome;
             }
             // If there is a linear `!=` literal, split it into `<` and `>` when feasible.
-            let mut gi = 0;
-            while gi < state.generals.len() {
-                if let GeneralLit::LinearNe { affine, rhs_val } = state.generals[gi] {
+            for (gi, &literal) in state.generals.as_slice().iter().enumerate() {
+                if let GeneralLit::LinearNe { affine, rhs_val } = literal {
                     // Evaluate under current vals; if violated, split `aff <= rhs-1` vs `-aff <= -(rhs+1)`.
-                    if eval_affine(affine, vals.as_slice()) == Some(rhs_val) {
+                    let Some(value) = eval_affine(affine, vals.as_slice()) else {
+                        return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
+                    };
+                    if value == rhs_val {
                         let Some(hi_b) = rhs_val.checked_sub(1) else {
                             return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
                         };
@@ -1825,39 +2019,34 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         if let Err(reason) = self.reserve_branch() {
                             return TaskOutcome::Unknown(reason);
                         }
-                        let mut s1 = match state.clone_in(scratch) {
+                        let mut s1 = match state.fork() {
                             Ok(s) => s,
                             Err(reason) => return TaskOutcome::Unknown(reason),
                         };
                         let mut s2 = state;
-                        s1.generals[gi] = GeneralLit::LinearLe { affine, rhs_bound: hi_b };
-                        s2.generals[gi] = GeneralLit::LinearLe { affine: neg_aff, rhs_bound: lo_b };
-                        if queue
-                            .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: s2 })
-                            .is_err()
-                            || queue
-                                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: s1 })
-                                .is_err()
-                        {
+                        let (Some(left), Some(right)) = (
+                            s1.generals.as_mut_slice().get_mut(gi),
+                            s2.generals.as_mut_slice().get_mut(gi),
+                        ) else {
+                            return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+                        };
+                        *left = GeneralLit::LinearLe { affine, rhs_bound: hi_b };
+                        *right = GeneralLit::LinearLe { affine: neg_aff, rhs_bound: lo_b };
+                        if (with alloc = scratch {
+                            queue.try_push(s2).is_err()
+                                || queue.try_push(s1).is_err()
+                        }) {
                             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                         }
                         return TaskOutcome::Expanded;
                     }
                 }
-                gi += 1;
             }
         }
 
         // Sound fallback: never falsely claim Proved or return an unverified counterexample!
-        let mut has_nonlinear = false;
-        let mut gi = 0;
-        while gi < state.generals.len() {
-            if matches!(state.generals[gi], GeneralLit::NonLinear { .. }) {
-                has_nonlinear = true;
-                break;
-            }
-            gi += 1;
-        }
+        let has_nonlinear = state.generals.as_slice().iter()
+            .any(|literal| matches!(literal, GeneralLit::NonLinear { .. }));
         if has_nonlinear {
             TaskOutcome::Unknown(UnknownReason::NonLinear)
         } else {
@@ -1873,11 +2062,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         dist: &mut [i128],
     ) -> Result<bool, UnknownReason> {
         let n = dist.len();
-        let mut i = 0;
-        while i < n {
-            dist[i] = 0;
-            i += 1;
-        }
+        dist.fill(0);
         if edges.is_empty() {
             return Ok(true);
         }
@@ -1885,14 +2070,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut round = 0;
         while round < n {
             let mut relaxed = false;
-            let mut ei = 0;
-            while ei < edges.len() {
+            for e in edges {
                 self.charge(1)?;
-                let e = edges[ei];
                 let u = e.from.index();
                 let v = e.to.index();
-                let cand = dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
-                if cand < dist[v] {
+                let cand = dist.get(u).ok_or(UnknownReason::NonDifferenceIncomplete)?
+                    .checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
+                let dst = dist.get_mut(v).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                if cand < *dst {
                     if round + 1 == n {
                         // Negative cycle detected on the `|V|`-th iteration!
                         if self.plant_skip_neg_cycle {
@@ -1900,10 +2085,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         }
                         return Ok(false);
                     }
-                    dist[v] = cand;
+                    *dst = cand;
                     relaxed = true;
                 }
-                ei += 1;
             }
             if !relaxed {
                 return Ok(true);
@@ -1923,111 +2107,122 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         scratch: Alloc<'alloc>,
     ) -> Result<(), UnknownReason> {
         let n = dist.len();
+        let missing = UnknownReason::NonDifferenceIncomplete;
+        // u32::MAX marks unvisited vertices, so component IDs must stay below it.
+        u32::try_from(n).map_err(|_| UnknownReason::AllocFailure)?;
+        if scc_out.len() != n {
+            return Err(missing);
+        }
+        let slots = n.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
         // Build CSR adjacency for forward & reverse 0-slack edges.
-        let mut fwd_deg: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_deg: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_deg.try_reserve(n + 1).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_deg.try_reserve(n + 1).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut fwd_deg = scratch_vec::<u32>(scratch);
+        let mut rev_deg = scratch_vec::<u32>(scratch);
+        with alloc = scratch { fwd_deg.try_reserve(slots) }.map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { rev_deg.try_reserve(slots) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut i = 0;
         while i <= n {
-            fwd_deg.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
-            rev_deg.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { fwd_deg.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { rev_deg.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
             i += 1;
         }
 
-        let mut tight_count = 0usize;
-        let mut ei = 0;
-        while ei < edges.len() {
-            let e = edges[ei];
+        // Every degree, prefix and cursor is bounded by the total tight edge count.
+        let mut tight_count = 0u32;
+        for e in edges {
             let u = e.from.index();
             let v = e.to.index();
-            if dist[u].checked_add(e.weight) == Some(dist[v]) {
-                fwd_deg[u + 1] += 1;
-                rev_deg[v + 1] += 1;
-                tight_count += 1;
+            if dist.get(u).ok_or(missing)?.checked_add(e.weight)
+                .ok_or(UnknownReason::WeightOverflow)? == *dist.get(v).ok_or(missing)? {
+                tight_count = tight_count.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
+                let fwd = fwd_deg.as_mut_slice().get_mut(u + 1).ok_or(missing)?;
+                let rev = rev_deg.as_mut_slice().get_mut(v + 1).ok_or(missing)?;
+                *fwd = fwd.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
+                *rev = rev.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
-            ei += 1;
         }
 
         // Prefix sums.
-        let mut p = 0;
-        while p < n {
-            fwd_deg[p + 1] += fwd_deg[p];
-            rev_deg[p + 1] += rev_deg[p];
-            p += 1;
+        for degrees in [fwd_deg.as_mut_slice(), rev_deg.as_mut_slice()] {
+            let mut sum = 0u32;
+            for degree in degrees {
+                sum = sum.checked_add(*degree).ok_or(UnknownReason::AllocFailure)?;
+                *degree = sum;
+            }
         }
 
-        let mut fwd_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
+        let tight_count = usize::try_from(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut fwd_adj = scratch_vec::<TermId>(scratch);
+        let mut rev_adj = scratch_vec::<TermId>(scratch);
+        with alloc = scratch { fwd_adj.try_reserve(tight_count) }.map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { rev_adj.try_reserve(tight_count) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut fill = 0;
         while fill < tight_count {
-            fwd_adj.try_push(ZERO_TERM).map_err(|_| UnknownReason::AllocFailure)?;
-            rev_adj.try_push(ZERO_TERM).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { fwd_adj.try_push(ZERO_TERM) }.map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { rev_adj.try_push(ZERO_TERM) }.map_err(|_| UnknownReason::AllocFailure)?;
             fill += 1;
         }
 
-        let mut fwd_cur: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_cur: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_cur.try_extend_from_slice(&fwd_deg[..n]).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_cur.try_extend_from_slice(&rev_deg[..n]).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut fwd_cur = scratch_vec::<u32>(scratch);
+        let mut rev_cur = scratch_vec::<u32>(scratch);
+        with alloc = scratch { fwd_cur.try_extend_from_slice(fwd_deg.as_slice().get(..n).ok_or(missing)?) }
+            .map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { rev_cur.try_extend_from_slice(rev_deg.as_slice().get(..n).ok_or(missing)?) }
+            .map_err(|_| UnknownReason::AllocFailure)?;
 
-        ei = 0;
-        while ei < edges.len() {
-            let e = edges[ei];
+        for e in edges {
             let u = e.from.index();
             let v = e.to.index();
-            if dist[u].checked_add(e.weight) == Some(dist[v]) {
-                let fp = usize::try_from(fwd_cur[u]).expect("forward adjacency offset fits usize");
-                fwd_adj[fp] = e.to;
-                fwd_cur[u] += 1;
-                let rp = usize::try_from(rev_cur[v]).expect("reverse adjacency offset fits usize");
-                rev_adj[rp] = e.from;
-                rev_cur[v] += 1;
+            if dist.get(u).ok_or(missing)?.checked_add(e.weight)
+                .ok_or(UnknownReason::WeightOverflow)? == *dist.get(v).ok_or(missing)? {
+                let cursor = fwd_cur.as_mut_slice().get_mut(u).ok_or(missing)?;
+                let fp = usize::try_from(*cursor).map_err(|_| UnknownReason::AllocFailure)?;
+                *fwd_adj.as_mut_slice().get_mut(fp).ok_or(missing)? = e.to;
+                *cursor = cursor.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
+                let cursor = rev_cur.as_mut_slice().get_mut(v).ok_or(missing)?;
+                let rp = usize::try_from(*cursor).map_err(|_| UnknownReason::AllocFailure)?;
+                *rev_adj.as_mut_slice().get_mut(rp).ok_or(missing)? = e.from;
+                *cursor = cursor.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
-            ei += 1;
         }
 
         // Pass 1: iterative DFS on forward graph to compute finish order.
-        let mut visited: OwnVec<u8, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        visited.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut visited = scratch_vec::<u8>(scratch);
+        with alloc = scratch { visited.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut k = 0;
         while k < n {
-            visited.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { visited.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
             k += 1;
         }
 
-        let mut order: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        order.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut stack: OwnVec<(TermId, u32), Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut order = scratch_vec::<TermId>(scratch);
+        with alloc = scratch { order.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
+        let mut stack = scratch_vec::<(TermId, u32)>(scratch);
 
         let mut start = 0;
         while start < n {
-            if visited[start] == 0 {
-                visited[start] = 1;
-                stack
-                    .try_push((TermId::from_index(start), fwd_deg[start]))
+            let mark = visited.as_mut_slice().get_mut(start).ok_or(missing)?;
+            if *mark == 0 {
+                *mark = 1;
+                with alloc = scratch { stack.try_push((TermId(start), *fwd_deg.as_slice().get(start).ok_or(missing)?)) }
                     .map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some((node, edge_pos)) = stack.pop() {
                     self.charge(1)?;
-                    let end = fwd_deg[node.index() + 1];
+                    let end = *fwd_deg.as_slice().get(node.index() + 1).ok_or(missing)?;
                     if edge_pos < end {
                         let offset = usize::try_from(edge_pos)
-                            .expect("forward adjacency offset fits usize");
-                        let next = fwd_adj[offset];
-                        stack
-                            .try_push((node, edge_pos + 1))
+                            .map_err(|_| UnknownReason::AllocFailure)?;
+                        let next = *fwd_adj.as_slice().get(offset).ok_or(missing)?;
+                        with alloc = scratch { stack.try_push((node, edge_pos + 1)) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                         let next_index = next.index();
-                        if visited[next_index] == 0 {
-                            visited[next_index] = 1;
-                            stack
-                                .try_push((next, fwd_deg[next_index]))
+                        let mark = visited.as_mut_slice().get_mut(next_index).ok_or(missing)?;
+                        if *mark == 0 {
+                            *mark = 1;
+                            with alloc = scratch { stack.try_push((next, *fwd_deg.as_slice().get(next_index).ok_or(missing)?)) }
                                 .map_err(|_| UnknownReason::AllocFailure)?;
                         }
                     } else {
-                        order.try_push(node).map_err(|_| UnknownReason::AllocFailure)?;
+                        with alloc = scratch { order.try_push(node) }.map_err(|_| UnknownReason::AllocFailure)?;
                     }
                 }
             }
@@ -2035,49 +2230,44 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
 
         // Pass 2: iterative DFS on reversed graph in reverse finish order.
-        let mut c = 0;
-        while c < n {
-            scc_out[c] = u32::MAX;
-            c += 1;
-        }
+        scc_out.fill(u32::MAX);
         let mut comp_id = 0u32;
-        let mut rev_stack: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut oi = order.len();
-        while oi > 0 {
-            oi -= 1;
-            let root = order[oi];
+        let mut rev_stack = scratch_vec::<TermId>(scratch);
+        for &root in order.as_slice().iter().rev() {
             let root_index = root.index();
-            if scc_out[root_index] == u32::MAX {
-                scc_out[root_index] = comp_id;
-                rev_stack.try_push(root).map_err(|_| UnknownReason::AllocFailure)?;
+            let mark = scc_out.get_mut(root_index).ok_or(missing)?;
+            if *mark == u32::MAX {
+                *mark = comp_id;
+                with alloc = scratch { rev_stack.try_push(root) }.map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some(u) = rev_stack.pop() {
                     self.charge(1)?;
                     let u_index = u.index();
-                    let mut pos = rev_deg[u_index];
-                    let end = rev_deg[u_index + 1];
+                    let mut pos = *rev_deg.as_slice().get(u_index).ok_or(missing)?;
+                    let end = *rev_deg.as_slice().get(u_index + 1).ok_or(missing)?;
                     while pos < end {
                         let offset =
-                            usize::try_from(pos).expect("reverse adjacency offset fits usize");
-                        let nb = rev_adj[offset];
+                            usize::try_from(pos).map_err(|_| UnknownReason::AllocFailure)?;
+                        let nb = *rev_adj.as_slice().get(offset).ok_or(missing)?;
                         let nb_index = nb.index();
-                        if scc_out[nb_index] == u32::MAX {
-                            scc_out[nb_index] = comp_id;
-                            rev_stack.try_push(nb).map_err(|_| UnknownReason::AllocFailure)?;
+                        let mark = scc_out.get_mut(nb_index).ok_or(missing)?;
+                        if *mark == u32::MAX {
+                            *mark = comp_id;
+                            with alloc = scratch { rev_stack.try_push(nb) }.map_err(|_| UnknownReason::AllocFailure)?;
                         }
                         pos += 1;
                     }
                 }
-                comp_id += 1;
+                comp_id = comp_id.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
         }
         Ok(())
     }
 
     #[inline]
-    fn entailed_equal(a: TermId, b: TermId, dist: &[i128], scc: &[u32]) -> bool {
-        let ua = a.index();
-        let ub = b.index();
-        ua == ub || (scc[ua] == scc[ub] && dist[ua] == dist[ub])
+    fn entailed_equal(a: TermId, b: TermId, dist: &[i128], scc: &[u32]) -> Result<bool, UnknownReason> {
+        let entry = |id: TermId| scc.get(id.index()).zip(dist.get(id.index()))
+            .ok_or(UnknownReason::NonDifferenceIncomplete);
+        Ok(entry(a)? == entry(b)?)
     }
 
     /// Propagates congruence equalities (`a == b ==> len(a) == len(b)`, `f(a) == f(b)`,
@@ -2086,50 +2276,61 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         &mut self,
         dist: &[i128],
         scc: &[u32],
-        edges: &mut OwnVec<DiffEdge, Alloc<'alloc>>,
+        edges: &mut Vec<DiffEdge>,
     ) -> Result<bool, UnknownReason> {
         let n = self.terms.len();
         let mut changed = false;
         let mut i = 0;
         while i < n {
-            let ti = self.terms.get(TermId::from_index(i));
+            let ti = *self.terms.terms.as_slice().get(i).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+            if !matches!(ti, Term::Len(_) | Term::App { .. }) {
+                i += 1;
+                continue;
+            }
             let mut j = i + 1;
             while j < n {
-                let tj = self.terms.get(TermId::from_index(j));
+                self.charge(1)?;
+                let tj = *self.terms.terms.as_slice().get(j).ok_or(UnknownReason::NonDifferenceIncomplete)?;
                 let congruent = match (ti, tj) {
                     (Term::Len(va), Term::Len(vb)) => {
                         match (
                             self.terms.find_term(Term::Var(va)),
                             self.terms.find_term(Term::Var(vb)),
                         ) {
-                            (Some(ta), Some(tb)) => Self::entailed_equal(ta, tb, dist, scc),
-                            _ => false,
+                            (Some(ta), Some(tb)) => Self::entailed_equal(ta, tb, dist, scc)?,
+                            (None, None | Some(_)) | (Some(_), None) => false,
                         }
                     }
-                    (Term::App { func: f1, arg: a1 }, Term::App { func: f2, arg: a2 }) => {
-                        f1 == f2 && Self::entailed_equal(a1, a2, dist, scc)
+                    (
+                        Term::App { func: f1, args_start: a, args_len: n1 },
+                        Term::App { func: f2, args_start: b, args_len: n2 },
+                    ) if f1 == f2 && n1 == n2 => {
+                        self.charge(u32::from(n1))?;
+                        let mut equal = true;
+                        for (&x, &y) in self.terms.arguments(a, n1)?.iter().zip(self.terms.arguments(b, n2)?) {
+                            if !Self::entailed_equal(x, y, dist, scc)? {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        equal
                     }
                     (
-                        Term::App2 { func: f1, lhs: l1, rhs: r1 },
-                        Term::App2 { func: f2, lhs: l2, rhs: r2 },
-                    ) => {
-                        f1 == f2
-                            && Self::entailed_equal(l1, l2, dist, scc)
-                            && Self::entailed_equal(r1, r2, dist, scc)
-                    }
-                    _ => false,
+                        Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
+                        | Term::Opaque(_) | Term::Len(_) | Term::App { .. },
+                        Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
+                        | Term::Opaque(_) | Term::Len(_) | Term::App { .. },
+                    ) => false,
                 };
                 if congruent
-                    && !Self::entailed_equal(TermId::from_index(i), TermId::from_index(j), dist, scc)
+                    && !Self::entailed_equal(TermId(i), TermId(j), dist, scc)?
                 {
                     self.charge(1)?;
-                    let a = TermId::from_index(i);
-                    let b = TermId::from_index(j);
-                    edges
-                        .try_push(DiffEdge { from: a, to: b, weight: 0 })
+                    let a = TermId(i);
+                    let b = TermId(j);
+                    with alloc = self.terms.scratch { edges.try_push(DiffEdge { from: a, to: b, weight: 0 }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
-                    edges
-                        .try_push(DiffEdge { from: b, to: a, weight: 0 })
+                    with alloc = self.terms.scratch { edges.try_push(DiffEdge { from: b, to: a, weight: 0 }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                     changed = true;
                 }
@@ -2148,15 +2349,15 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         state: &mut BranchState<'alloc>,
         scratch: Alloc<'alloc>,
     ) -> Result<IntervalOutcome, UnknownReason> {
-        let intervals = self.compute_term_intervals(state.edges.as_slice(), scratch)?;
+        let mut intervals = scratch_vec(scratch);
+        self.compute_term_intervals(state.edges.as_slice(), scratch, &mut intervals)?;
         let mut tightened = false;
 
-        let mut gi = 0;
-        while gi < state.generals.len() {
+        for &literal in state.generals.as_slice() {
             self.charge(1)?;
-            match state.generals[gi] {
+            match literal {
                 GeneralLit::LinearLe { affine, rhs_bound } => {
-                    let iv = eval_affine_interval(affine, intervals.as_slice());
+                    let iv = eval_affine_interval(affine, intervals.as_slice())?;
                     if let Some(lo) = iv.lo {
                         if lo > rhs_bound {
                             return Ok(IntervalOutcome::Unsat);
@@ -2164,69 +2365,47 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                     // Backward tightening for each term `c_j * t_j <= rhs_bound - Σ_{i!=j} c_i * t_i`.
                     let active = affine.active_terms();
-                    let mut j = 0;
-                    while j < active.len() {
+                    for (j, &(tj, cj)) in active.iter().enumerate() {
                         let mut rest_lo: Option<i128> = Some(0);
-                        let mut k = 0;
-                        while k < active.len() {
+                        for (k, &(tk, ck)) in active.iter().enumerate() {
                             if k != j {
-                                let (tk, ck) = active[k];
-                                let term_iv = intervals[tk.index()].scale(ck);
+                                let term_iv = intervals.as_slice().get(tk.index())
+                                    .ok_or(UnknownReason::NonDifferenceIncomplete)?.scale(ck)?;
                                 rest_lo = match (rest_lo, term_iv.lo) {
-                                    (Some(acc), Some(tlo)) => acc.checked_add(tlo),
-                                    _ => None,
+                                    (Some(acc), Some(tlo)) => Some(acc.checked_add(tlo)
+                                        .ok_or(UnknownReason::WeightOverflow)?),
+                                    (None, None | Some(_)) | (Some(_), None) => None,
                                 };
                                 if rest_lo.is_none() {
                                     break;
                                 }
                             }
-                            k += 1;
                         }
                         if let Some(rlo) = rest_lo {
-                            if let Some(rem) = rhs_bound.checked_sub(rlo) {
-                                let (tj, cj) = active[j];
-                                let cur = intervals[tj.index()];
-                                if cj > 0 {
-                                    let new_hi = rem.div_euclid(cj);
-                                    if cur.hi.is_none_or(|h| new_hi < h) {
-                                        state
-                                            .edges
-                                            .try_push(DiffEdge {
-                                                from: ZERO_TERM,
-                                                to: tj,
-                                                weight: new_hi,
-                                            })
-                                            .map_err(|_| UnknownReason::AllocFailure)?;
-                                        tightened = true;
-                                    }
-                                } else if cj < 0 {
-                                    let neg_cj =
-                                        cj.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
-                                    let q = rem.div_euclid(neg_cj);
-                                    if let Some(new_lo) = q.checked_neg() {
-                                        if cur.lo.is_none_or(|l| new_lo > l) {
-                                            let w = new_lo
-                                                .checked_neg()
-                                                .ok_or(UnknownReason::WeightOverflow)?;
-                                            state
-                                                .edges
-                                                .try_push(DiffEdge {
-                                                    from: tj,
-                                                    to: ZERO_TERM,
-                                                    weight: w,
-                                                })
-                                                .map_err(|_| UnknownReason::AllocFailure)?;
-                                            tightened = true;
-                                        }
-                                    }
-                                }
+                            let rem = rhs_bound.checked_sub(rlo).ok_or(UnknownReason::WeightOverflow)?;
+                            let cur = intervals.as_slice().get(tj.index())
+                                .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                            // A negative coefficient yields -t <= floor(rem / -cj).
+                            // Keep the quotient as the edge weight in either direction.
+                            let magnitude = cj.checked_abs().ok_or(UnknownReason::WeightOverflow)?;
+                            let weight = rem.checked_div_euclid(magnitude)
+                                .ok_or(UnknownReason::WeightOverflow)?;
+                            let (from, to, improves) = if cj > 0 {
+                                (ZERO_TERM, tj, cur.hi.map_or(true, |h| weight < h))
+                            } else {
+                                let lo = weight.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
+                                (tj, ZERO_TERM, cur.lo.map_or(true, |l| lo > l))
+                            };
+                            if improves {
+                                with alloc = scratch { state.edges.try_push(DiffEdge { from, to, weight }) }
+                                    .map_err(|_| UnknownReason::AllocFailure)?;
+                                tightened = true;
                             }
                         }
-                        j += 1;
                     }
                 }
                 GeneralLit::LinearNe { affine, rhs_val } => {
-                    let iv = eval_affine_interval(affine, intervals.as_slice());
+                    let iv = eval_affine_interval(affine, intervals.as_slice())?;
                     if iv.lo == Some(rhs_val) && iv.hi == Some(rhs_val) {
                         return Ok(IntervalOutcome::Unsat);
                     }
@@ -2234,7 +2413,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 GeneralLit::NonLinear { op, lhs, rhs } => {
                     let il = self.eval_expr_interval(lhs, intervals.as_slice(), 0)?;
                     let ir_iv = self.eval_expr_interval(rhs, intervals.as_slice(), 0)?;
-                    let diff = il.sub(ir_iv);
+                    let diff = il.sub(ir_iv)?;
                     let unsat = match op {
                         CmpOp::Lt => diff.lo.is_some_and(|l| l >= 0),
                         CmpOp::Le => diff.lo.is_some_and(|l| l > 0),
@@ -2250,7 +2429,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                 }
             }
-            gi += 1;
         }
 
         if tightened { Ok(IntervalOutcome::Tightened) } else { Ok(IntervalOutcome::Stable) }
@@ -2260,18 +2438,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         &mut self,
         edges: &[DiffEdge],
         scratch: Alloc<'alloc>,
-    ) -> Result<OwnVec<Interval, Alloc<'alloc>>, UnknownReason> {
+        out: &mut Vec<Interval>,
+    ) -> Result<(), UnknownReason> {
         let n = self.terms.len();
-        let mut hi: OwnVec<Option<i128>, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut neg_lo: OwnVec<Option<i128>, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        hi.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        neg_lo.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut hi = scratch_vec::<Option<i128>>(scratch);
+        let mut neg_lo = scratch_vec::<Option<i128>>(scratch);
+        with alloc = scratch { hi.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { neg_lo.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut i = 0;
         while i < n {
-            hi.try_push(if i == ZERO_TERM.index() { Some(0) } else { None })
+            with alloc = scratch { hi.try_push(if i == ZERO_TERM.index() { Some(0) } else { None }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
-            neg_lo
-                .try_push(if i == ZERO_TERM.index() { Some(0) } else { None })
+            with alloc = scratch { neg_lo.try_push(if i == ZERO_TERM.index() { Some(0) } else { None }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             i += 1;
         }
@@ -2280,20 +2458,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut r = 0;
         while r < n {
             let mut changed = false;
-            let mut ei = 0;
-            while ei < edges.len() {
+            for e in edges {
                 self.charge(1)?;
-                let e = edges[ei];
-                if let Some(du) = hi[e.from.index()] {
-                    if let Some(cand) = du.checked_add(e.weight) {
-                        let dst = &mut hi[e.to.index()];
-                        if dst.is_none_or(|cur| cand < cur) {
-                            *dst = Some(cand);
-                            changed = true;
-                        }
+                if let Some(du) = *hi.as_slice().get(e.from.index())
+                    .ok_or(UnknownReason::NonDifferenceIncomplete)? {
+                    let cand = du.checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
+                    let dst = hi.as_mut_slice().get_mut(e.to.index())
+                        .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                    if dst.map_or(true, |cur| cand < cur) {
+                        *dst = Some(cand);
+                        changed = true;
                     }
                 }
-                ei += 1;
             }
             if !changed {
                 break;
@@ -2305,20 +2481,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         r = 0;
         while r < n {
             let mut changed = false;
-            let mut ei = 0;
-            while ei < edges.len() {
+            for e in edges {
                 self.charge(1)?;
-                let e = edges[ei];
-                if let Some(dv) = neg_lo[e.to.index()] {
-                    if let Some(cand) = dv.checked_add(e.weight) {
-                        let dst = &mut neg_lo[e.from.index()];
-                        if dst.is_none_or(|cur| cand < cur) {
-                            *dst = Some(cand);
-                            changed = true;
-                        }
+                if let Some(dv) = *neg_lo.as_slice().get(e.to.index())
+                    .ok_or(UnknownReason::NonDifferenceIncomplete)? {
+                    let cand = dv.checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
+                    let dst = neg_lo.as_mut_slice().get_mut(e.from.index())
+                        .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                    if dst.map_or(true, |cur| cand < cur) {
+                        *dst = Some(cand);
+                        changed = true;
                     }
                 }
-                ei += 1;
             }
             if !changed {
                 break;
@@ -2326,15 +2500,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             r += 1;
         }
 
-        let mut out: OwnVec<Interval, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        out.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut k = 0;
-        while k < n {
-            let lo = neg_lo[k].and_then(|nl| nl.checked_neg());
-            out.try_push(Interval { lo, hi: hi[k] }).map_err(|_| UnknownReason::AllocFailure)?;
-            k += 1;
+        with alloc = scratch { out.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
+        for (&neg, &upper) in neg_lo.as_slice().iter().zip(hi.as_slice()) {
+            let lo = neg.map(|nl| nl.checked_neg().ok_or(UnknownReason::WeightOverflow))
+                .transpose()?;
+            with alloc = scratch { out.try_push(Interval { lo, hi: upper }) }.map_err(|_| UnknownReason::AllocFailure)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn eval_expr_interval(
@@ -2343,188 +2515,122 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         intervals: &[Interval],
         depth: u32,
     ) -> Result<Interval, UnknownReason> {
-        if depth > self.limits.max_depth {
-            return Err(UnknownReason::DepthExceeded { depth, limit: self.limits.max_depth });
-        }
-        match self.ir.expr(expr).map_err(UnknownReason::IrError)? {
-            Expr::Const(c) => Ok(Interval::exact(c)),
-            Expr::Var(v) => Ok(self
-                .terms
-                .find_term(Term::Var(v))
-                .map_or(Interval::TOP, |t| intervals[t.index()])),
-            Expr::Len(v) => Ok(self
-                .terms
-                .find_term(Term::Len(v))
-                .map_or(Interval { lo: Some(0), hi: None }, |t| intervals[t.index()])),
-            Expr::Add(a, b) => {
-                let ia = self.eval_expr_interval(a, intervals, depth + 1)?;
-                let ib = self.eval_expr_interval(b, intervals, depth + 1)?;
-                Ok(ia.add(ib))
-            }
-            Expr::Sub(a, b) => {
-                let ia = self.eval_expr_interval(a, intervals, depth + 1)?;
-                let ib = self.eval_expr_interval(b, intervals, depth + 1)?;
-                Ok(ia.sub(ib))
-            }
-            Expr::Neg(a) => Ok(self.eval_expr_interval(a, intervals, depth + 1)?.neg()),
-            Expr::Mul(a, b) => {
-                let ia = self.eval_expr_interval(a, intervals, depth + 1)?;
-                let ib = self.eval_expr_interval(b, intervals, depth + 1)?;
-                Ok(ia.mul(ib))
-            }
-            Expr::App { func, arg } => {
-                let arg_t = self.terms.lookup_arg_term(self.ir, arg, depth + 1, self.budget)?;
-                Ok(arg_t
-                    .and_then(|at| self.terms.find_term(Term::App { func, arg: at }))
-                    .map_or(Interval::TOP, |t| intervals[t.index()]))
-            }
-            Expr::App2 { func, lhs, rhs } => {
-                let lt = self.terms.lookup_arg_term(self.ir, lhs, depth + 1, self.budget)?;
-                let rt = self.terms.lookup_arg_term(self.ir, rhs, depth + 1, self.budget)?;
-                Ok(match (lt, rt) {
-                    (Some(l), Some(r)) => self
-                        .terms
-                        .find_term(Term::App2 { func, lhs: l, rhs: r })
-                        .map_or(Interval::TOP, |t| intervals[t.index()]),
-                    _ => Interval::TOP,
-                })
-            }
-        }
+        let terms = self.terms;
+        let missing = UnknownReason::NonDifferenceIncomplete;
+        let bounds = |term: Option<TermId>| {
+            term.and_then(|t| intervals.get(t.index()).copied()).ok_or(missing)
+        };
+        terms.fold_arithmetic::<Interval>(self.ir, expr, depth, self.budget, |id, op, values| {
+            let result = match op {
+                Expr::Const(c) => Interval::exact(c),
+                Expr::Var(v) => bounds(terms.find_term(Term::Var(v)))?,
+                Expr::Len(v) => bounds(terms.find_term(Term::Len(v)))?,
+                Expr::App { .. } => bounds(terms.application(id))?,
+                Expr::Ite { .. } | Expr::Bool(_) => return Err(missing),
+                Expr::Neg(_) => values.pop().ok_or(missing)?.scale(-1)?,
+                Expr::Add(..) => {
+                    let rhs = values.pop().ok_or(missing)?;
+                    values.pop().ok_or(missing)?.add(rhs)?
+                }
+                Expr::Sub(..) => {
+                    let rhs = values.pop().ok_or(missing)?;
+                    values.pop().ok_or(missing)?.sub(rhs)?
+                }
+                Expr::Mul(..) => {
+                    let rhs = values.pop().ok_or(missing)?;
+                    values.pop().ok_or(missing)?.mul(rhs)?
+                }
+            };
+            Ok(Some(result))
+        })?.ok_or(missing)
     }
 
-    /// Finds a pair of function/len applications that violate functional consistency under `vals`
-    /// (`val(arg1) == val(arg2)` yet `val(f(arg1)) != val(f(arg2))`), returning split branches.
+    /// For a conflicting model, split one argument pair whose equality is still open.
+    /// On the equality branch the next SCC pass merges that pair, so subsequent splits
+    /// advance through the tuple until congruence forces equal outputs.
     fn find_congruence_model_conflict(
-        &self,
+        &mut self,
         vals: &[i128],
-    ) -> Option<([Option<DiffEdge>; 6], usize)> {
-        let n = self.terms.len();
-        let mut i = 0;
-        while i < n {
-            let ti = self.terms.get(TermId::from_index(i));
-            let mut j = i + 1;
-            while j < n {
-                if vals[i] != vals[j] {
-                    let tj = self.terms.get(TermId::from_index(j));
+        scc: &[u32],
+    ) -> Result<Option<(TermId, TermId)>, UnknownReason> {
+        let value = |t: TermId| vals.get(t.index()).copied().ok_or(UnknownReason::NonDifferenceIncomplete);
+        for (i, &ti) in self.terms.terms.as_slice().iter().enumerate() {
+            if !matches!(ti, Term::Len(_) | Term::App { .. }) {
+                continue;
+            }
+            for (j, &tj) in self.terms.terms.as_slice().iter().enumerate().skip(i + 1) {
+                self.budget.charge(1).map_err(|(used, limit)| {
+                    UnknownReason::StepBudgetExhausted { used, limit }
+                })?;
+                if value(TermId(i))? != value(TermId(j))? {
                     match (ti, tj) {
                         (Term::Len(va), Term::Len(vb)) => {
-                            if let (Some(ta), Some(tb)) = (
-                                self.terms.find_term(Term::Var(va)),
-                                self.terms.find_term(Term::Var(vb)),
-                            ) {
-                                if vals[ta.index()] == vals[tb.index()] {
-                                    // Split into: `ta < tb`, `tb < ta`, or `ta == tb && len(a) == len(b)`.
-                                    let a = TermId::from_index(i);
-                                    let b = TermId::from_index(j);
-                                    return Some((
-                                        [
-                                            Some(DiffEdge { from: tb, to: ta, weight: -1 }),
-                                            Some(DiffEdge { from: ta, to: tb, weight: -1 }),
-                                            Some(DiffEdge { from: ta, to: tb, weight: 0 }),
-                                            Some(DiffEdge { from: tb, to: ta, weight: 0 }),
-                                            Some(DiffEdge { from: a, to: b, weight: 0 }),
-                                            Some(DiffEdge { from: b, to: a, weight: 0 }),
-                                        ],
-                                        1,
-                                    ));
-                                }
-                            }
-                        }
-                        (Term::App { func: f1, arg: a1 }, Term::App { func: f2, arg: a2 })
-                            if f1 == f2 =>
-                        {
-                            if vals[a1.index()] == vals[a2.index()] {
-                                let t1 = TermId::from_index(i);
-                                let t2 = TermId::from_index(j);
-                                return Some((
-                                    [
-                                        Some(DiffEdge { from: a2, to: a1, weight: -1 }),
-                                        Some(DiffEdge { from: a1, to: a2, weight: -1 }),
-                                        Some(DiffEdge { from: a1, to: a2, weight: 0 }),
-                                        Some(DiffEdge { from: a2, to: a1, weight: 0 }),
-                                        Some(DiffEdge { from: t1, to: t2, weight: 0 }),
-                                        Some(DiffEdge { from: t2, to: t1, weight: 0 }),
-                                    ],
-                                    1,
-                                ));
+                            let a = self.terms.find_term(Term::Var(va))
+                                .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                            let b = self.terms.find_term(Term::Var(vb))
+                                .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                            if value(a)? == value(b)? {
+                                return Ok(Some((a, b)));
                             }
                         }
                         (
-                            Term::App2 { func: f1, lhs: l1, rhs: r1 },
-                            Term::App2 { func: f2, lhs: l2, rhs: r2 },
-                        ) if f1 == f2 => {
-                            if vals[l1.index()] == vals[l2.index()]
-                                && vals[r1.index()] == vals[r2.index()]
-                            {
-                                let t1 = TermId::from_index(i);
-                                let t2 = TermId::from_index(j);
-                                // First split on `l1 != l2` vs `l1 == l2` (if `l1 != l2`, resolved;
-                                // on the `l1 == l2` branch, next round splits `r1` or equates `t1 == t2`).
-                                if l1 != l2 {
-                                    return Some((
-                                        [
-                                            Some(DiffEdge { from: l2, to: l1, weight: -1 }),
-                                            Some(DiffEdge { from: l1, to: l2, weight: -1 }),
-                                            Some(DiffEdge { from: l1, to: l2, weight: 0 }),
-                                            Some(DiffEdge { from: l2, to: l1, weight: 0 }),
-                                            None,
-                                            None,
-                                        ],
-                                        2,
-                                    ));
-                                } else {
-                                    return Some((
-                                        [
-                                            Some(DiffEdge { from: r2, to: r1, weight: -1 }),
-                                            Some(DiffEdge { from: r1, to: r2, weight: -1 }),
-                                            Some(DiffEdge { from: r1, to: r2, weight: 0 }),
-                                            Some(DiffEdge { from: r2, to: r1, weight: 0 }),
-                                            Some(DiffEdge { from: t1, to: t2, weight: 0 }),
-                                            Some(DiffEdge { from: t2, to: t1, weight: 0 }),
-                                        ],
-                                        1,
-                                    ));
+                            Term::App { func: f1, args_start: a, args_len: n1 },
+                            Term::App { func: f2, args_start: b, args_len: n2 },
+                        ) if f1 == f2 && n1 == n2 => {
+                            self.budget.charge(u32::from(n1)).map_err(|(used, limit)| {
+                                UnknownReason::StepBudgetExhausted { used, limit }
+                            })?;
+                            let mut split = None;
+                            let mut equal = true;
+                            for (&x, &y) in self.terms.arguments(a, n1)?.iter().zip(self.terms.arguments(b, n2)?) {
+                                if value(x)? != value(y)? {
+                                    equal = false;
+                                    break;
+                                }
+                                if split.is_none() && !Self::entailed_equal(x, y, vals, scc)? {
+                                    split = Some((x, y));
                                 }
                             }
+                            if equal {
+                                return split.map(Some).ok_or(UnknownReason::NonDifferenceIncomplete);
+                            }
                         }
-                        _ => {}
+                        (
+                            Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
+                            | Term::Opaque(_) | Term::Len(_) | Term::App { .. },
+                            Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
+                            | Term::Opaque(_) | Term::Len(_) | Term::App { .. },
+                        ) => {}
                     }
                 }
-                j += 1;
             }
-            i += 1;
         }
-        None
+        Ok(None)
     }
 
     fn enqueue_edge_splits(
         &mut self,
         state: BranchState<'alloc>,
         choices: &[DiffEdge],
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        queue: &mut Vec<BranchState<'alloc>>,
         scratch: Alloc<'alloc>,
     ) -> TaskOutcome<'id> {
-        let mut idx = 0;
-        while idx < choices.len() {
+        for (idx, &choice) in choices.iter().enumerate() {
             if idx + 1 < choices.len() {
                 if let Err(reason) = self.reserve_branch() {
                     return TaskOutcome::Unknown(reason);
                 }
             }
-            let mut branch = match state.clone_in(scratch) {
+            let mut branch = match state.fork() {
                 Ok(s) => s,
                 Err(reason) => return TaskOutcome::Unknown(reason),
             };
-            if branch.edges.try_push(choices[idx]).is_err() {
+            if (with alloc = scratch { branch.edges.try_push(choice) }).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            if queue
-                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: branch })
-                .is_err()
-            {
+            if (with alloc = scratch { queue.try_push(branch) }).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            idx += 1;
         }
         TaskOutcome::Expanded
     }
@@ -2532,12 +2638,12 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
     fn enqueue_multi_edge_splits(
         &mut self,
         state: BranchState<'alloc>,
-        spec: &([Option<DiffEdge>; 6], usize),
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        a: TermId,
+        b: TermId,
+        queue: &mut Vec<BranchState<'alloc>>,
         scratch: Alloc<'alloc>,
     ) -> TaskOutcome<'id> {
-        let (edges, mode) = spec;
-        // Branch 1: edges[0], Branch 2: edges[1], Branch 3: edges[2..6] (all Some).
+        // The three exhaustive cases are a < b, b < a, and a == b.
         if let Err(reason) = self.reserve_branch() {
             return TaskOutcome::Unknown(reason);
         }
@@ -2545,104 +2651,76 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             return TaskOutcome::Unknown(reason);
         }
 
-        let mut b1 = match state.clone_in(scratch) {
+        let mut b1 = match state.fork() {
             Ok(s) => s,
             Err(reason) => return TaskOutcome::Unknown(reason),
         };
-        if let Some(e) = edges[0] {
-            if b1.edges.try_push(e).is_err() {
-                return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-            }
-        }
-        let mut b2 = match state.clone_in(scratch) {
+        let mut b2 = match state.fork() {
             Ok(s) => s,
             Err(reason) => return TaskOutcome::Unknown(reason),
         };
-        if let Some(e) = edges[1] {
-            if b2.edges.try_push(e).is_err() {
-                return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-            }
-        }
         let mut b3 = state;
-        let end = if *mode == 1 { 6 } else { 4 };
-        let mut k = 2;
-        while k < end {
-            if let Some(e) = edges[k] {
-                if b3.edges.try_push(e).is_err() {
-                    return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                }
-            }
-            k += 1;
+        if (with alloc = scratch {
+            b1.edges.try_push(DiffEdge { from: b, to: a, weight: -1 }).is_err()
+                || b2.edges.try_push(DiffEdge { from: a, to: b, weight: -1 }).is_err()
+                || b3.edges.try_push(DiffEdge { from: a, to: b, weight: 0 }).is_err()
+                || b3.edges.try_push(DiffEdge { from: b, to: a, weight: 0 }).is_err()
+        }) {
+            return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
 
-        if queue
-            .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: b3 })
-            .is_err()
-            || queue
-                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: b2 })
-                .is_err()
-            || queue
-                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: b1 })
-                .is_err()
-        {
+        if (with alloc = scratch {
+            queue.try_push(b3).is_err()
+                || queue.try_push(b2).is_err()
+                || queue.try_push(b1).is_err()
+        }) {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
         TaskOutcome::Expanded
     }
 
-    fn model_satisfies_generals(&self, vals: &[i128], generals: &[GeneralLit]) -> bool {
-        let mut i = 0;
-        while i < generals.len() {
-            match generals[i] {
-                GeneralLit::LinearLe { affine, rhs_bound } => {
-                    let Some(v) = eval_affine(affine, vals) else {
-                        return false;
-                    };
-                    if v > rhs_bound {
-                        return false;
-                    }
-                }
-                GeneralLit::LinearNe { affine, rhs_val } => {
-                    let Some(v) = eval_affine(affine, vals) else {
-                        return false;
-                    };
-                    if v == rhs_val {
-                        return false;
-                    }
-                }
-                GeneralLit::NonLinear { .. } => {
-                    // Checked via full `ir.eval_pred(root_pred, &model)` in `build_and_verify_model`.
-                }
+    fn model_satisfies_generals(&self, vals: &[i128], generals: &[GeneralLit]) -> Option<bool> {
+        for &lit in generals {
+            let satisfied = match lit {
+                GeneralLit::LinearLe { affine, rhs_bound } => eval_affine(affine, vals)? <= rhs_bound,
+                GeneralLit::LinearNe { affine, rhs_val } => eval_affine(affine, vals)? != rhs_val,
+                // Nonlinear terms are rechecked by build_and_verify_model.
+                GeneralLit::NonLinear { .. } => true,
+            };
+            if !satisfied {
+                return Some(false);
             }
-            i += 1;
         }
-        true
+        Some(true)
     }
 
     fn probe_extremal_models(
         &mut self,
         state: &BranchState<'alloc>,
+        scc: &[u32],
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> Option<TaskOutcome<'id>> {
         let scratch = *alloc.alloc();
-        let intervals = self.compute_term_intervals(state.edges.as_slice(), scratch).ok()?;
+        let mut intervals = scratch_vec(scratch);
+        if let Err(reason) = self.compute_term_intervals(state.edges.as_slice(), scratch, &mut intervals) {
+            return Some(TaskOutcome::Unknown(reason));
+        }
         let n = self.terms.len();
 
         // Try upper-bound assignment (`hi[t]`) and lower-bound assignment (`lo[t]`) if all terms
         // have finite bounds and all difference edges & disequalities & congruence hold.
         for use_hi in [true, false] {
-            let mut vals: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
-            if vals.try_reserve(n).is_err() {
-                return None;
+            let mut vals = scratch_vec::<i128>(scratch);
+            if (with alloc = scratch { vals.try_reserve(n) }).is_err() {
+                return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
             }
             let mut all_finite = true;
-            let mut i = 0;
-            while i < n {
-                let v = if use_hi { intervals[i].hi } else { intervals[i].lo };
+            for interval in intervals.as_slice() {
+                let v = if use_hi { interval.hi } else { interval.lo };
                 match v {
                     Some(x) => {
-                        if vals.try_push(x).is_err() {
-                            return None;
+                        if (with alloc = scratch { vals.try_push(x) }).is_err() {
+                            return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
                         }
                     }
                     None => {
@@ -2650,62 +2728,49 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         break;
                     }
                 }
-                i += 1;
             }
             if !all_finite {
                 continue;
             }
-            if !self.vals_satisfy_edges(vals.as_slice(), state.edges.as_slice()) {
-                continue;
+            let candidate = || {
+                let value = |term: TermId| vals.as_slice().get(term.index()).copied()
+                    .ok_or(UnknownReason::NonDifferenceIncomplete);
+                let difference = |to, from| value(to)?.checked_sub(value(from)?)
+                    .ok_or(UnknownReason::WeightOverflow);
+                for edge in state.edges.as_slice() {
+                    if difference(edge.to, edge.from)? > edge.weight {
+                        return Ok(false);
+                    }
+                }
+                if !self.plant_ignore_diseq {
+                    for dq in state.diseqs.as_slice() {
+                        if difference(dq.to, dq.from)? == dq.diff {
+                            return Ok(false);
+                        }
+                    }
+                }
+                self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice())
+                    .ok_or(UnknownReason::WeightOverflow)
+            };
+            match candidate() {
+                Err(reason) => return Some(TaskOutcome::Unknown(reason)),
+                Ok(false) => continue,
+                Ok(true) => {}
             }
-            if !self.plant_ignore_diseq
-                && !self.vals_satisfy_diseqs(vals.as_slice(), state.diseqs.as_slice())
-            {
-                continue;
+            if !self.plant_skip_congruence {
+                match self.find_congruence_model_conflict(vals.as_slice(), scc) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {}
+                    Err(reason) => return Some(TaskOutcome::Unknown(reason)),
+                }
             }
-            if !self.plant_skip_congruence
-                && self.find_congruence_model_conflict(vals.as_slice()).is_some()
-            {
-                continue;
-            }
-            if !self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice()) {
-                continue;
-            }
-            if let Ok(Some(model)) = self.build_and_verify_model(vals.as_slice(), alloc) {
-                return Some(TaskOutcome::Sat(model));
+            match self.build_and_verify_model(vals.as_slice(), alloc) {
+                Ok(Some(model)) => return Some(TaskOutcome::Sat(model)),
+                Ok(None) => {}
+                Err(reason) => return Some(TaskOutcome::Unknown(reason)),
             }
         }
         None
-    }
-
-    fn vals_satisfy_edges(&self, vals: &[i128], edges: &[DiffEdge]) -> bool {
-        let mut i = 0;
-        while i < edges.len() {
-            let e = edges[i];
-            let Some(diff) = vals[e.to.index()].checked_sub(vals[e.from.index()]) else {
-                return false;
-            };
-            if diff > e.weight {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    fn vals_satisfy_diseqs(&self, vals: &[i128], diseqs: &[DiffDiseq]) -> bool {
-        let mut i = 0;
-        while i < diseqs.len() {
-            let dq = diseqs[i];
-            let Some(diff) = vals[dq.to.index()].checked_sub(vals[dq.from.index()]) else {
-                return false;
-            };
-            if diff == dq.diff {
-                return false;
-            }
-            i += 1;
-        }
-        true
     }
 
     /// Builds a sorted, deterministic [`Model`] from `vals` and **self-verifies** that
@@ -2719,14 +2784,16 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             LinearGuard::new(CompactVec::new(), |v: CompactVec<ModelBinding>| {
                 v.drop_with(*alloc.alloc());
             });
+        let mut app_args = LinearGuard::new(CompactVec::new(), |v: CompactVec<i128>| {
+            v.drop_with(*alloc.alloc());
+        });
 
-        let n = self.terms.len();
-        let mut i = 0;
-        while i < n {
-            let v = vals[i];
-            let key = match self.terms.get(TermId::from_index(i)) {
+        if vals.len() != self.terms.len() {
+            return Err(UnknownReason::NonDifferenceIncomplete);
+        }
+        'terms: for (&term, &v) in self.terms.terms.as_slice().iter().zip(vals) {
+            let key = match term {
                 Term::Zero | Term::ConstAlias(_) | Term::ShiftAlias { .. } | Term::Opaque(_) => {
-                    i += 1;
                     continue;
                 }
                 Term::Var(var) => {
@@ -2742,36 +2809,50 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                     ModelKey::Len(var)
                 }
-                Term::App { func, arg } => ModelKey::App { func, arg: vals[arg.index()] },
-                Term::App2 { func, lhs, rhs } => ModelKey::App2 {
-                    func,
-                    lhs: vals[lhs.index()],
-                    rhs: vals[rhs.index()],
-                },
+                Term::App { func, args_start, args_len } => {
+                    let start = app_args.len();
+                    for arg in self.terms.arguments(args_start, args_len)? {
+                        let value = *vals.get(arg.index()).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                        with alloc = *alloc.alloc() { app_args.try_push(value) }
+                            .map_err(|_| UnknownReason::AllocFailure)?;
+                    }
+                    // Different symbolic tuples can coincide in the candidate model.
+                    // Compare concrete arguments before publishing a unique binding.
+                    let tuple = app_args.as_slice().get(start..)
+                        .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                    for binding in bindings.as_slice() {
+                        let ModelKey::App { func: other, args_start: offset, args_len: len } = binding.key
+                        else {
+                            continue;
+                        };
+                        if func == other && args_len == len {
+                            let offset = usize::try_from(offset).map_err(|_| UnknownReason::AllocFailure)?;
+                            let previous = app_args.as_slice().get(offset..)
+                                .and_then(|tail| tail.get(..usize::from(len)))
+                                .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                            if previous == tuple {
+                                if binding.value != v {
+                                    return Ok(None);
+                                }
+                                app_args.truncate(start);
+                                continue 'terms;
+                            }
+                        }
+                    }
+                    let args_start = u32::try_from(start).map_err(|_| UnknownReason::AllocFailure)?;
+                    ModelKey::App { func, args_start, args_len }
+                }
             };
 
             with alloc = *alloc.alloc() { bindings.try_push(ModelBinding { key, value: v }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
-            i += 1;
         }
 
-        // Equal keys are adjacent in canonical order. Reject conflicting assignments and
-        // compact identical bindings in one pass over the sorted, Copy-only buffer.
         bindings.as_mut_slice().sort_unstable_by_key(|binding| binding.key);
-        let mut unique = 0usize;
-        for i in 0..bindings.len() {
-            let current = bindings[i];
-            if unique > 0 && bindings[unique - 1].key == current.key {
-                if bindings[unique - 1].value != current.value {
-                    return Ok(None);
-                }
-            } else {
-                bindings[unique] = current;
-                unique += 1;
-            }
-        }
-        bindings.truncate(unique);
-        let model = Model::from_bindings(LinearGuard::dismiss(bindings));
+        let model = Model::from_bindings(
+            LinearGuard::dismiss(bindings),
+            LinearGuard::dismiss(app_args),
+        );
 
         // Self-verify: the counterexample MUST genuinely falsify the active obligation!
         let falsifies = if self.pruned_mode {
@@ -2794,12 +2875,10 @@ fn eval_pruned_falsifies(
     goal: PredId,
     model: &Model<'_>,
 ) -> bool {
-    let mut i = 0;
-    while i < assumptions.len() {
-        if ir.eval_pred(assumptions[i], model) != Some(true) {
+    for &assumption in assumptions {
+        if ir.eval_pred(assumption, model) != Some(true) {
             return false;
         }
-        i += 1;
     }
     ir.eval_pred(goal, model) == Some(false)
 }
@@ -2813,49 +2892,33 @@ enum IntervalOutcome {
 
 fn eval_affine(affine: AffineExpr, vals: &[i128]) -> Option<i128> {
     let mut acc = affine.constant;
-    let active = affine.active_terms();
-    let mut i = 0;
-    while i < active.len() {
-        let (tid, c) = active[i];
-        let term = vals[tid.index()].checked_mul(c)?;
+    for &(tid, c) in affine.active_terms() {
+        let term = vals.get(tid.index())?.checked_mul(c)?;
         acc = acc.checked_add(term)?;
-        i += 1;
     }
     Some(acc)
 }
 
-fn eval_affine_interval(affine: AffineExpr, intervals: &[Interval]) -> Interval {
+fn eval_affine_interval(affine: AffineExpr, intervals: &[Interval]) -> Result<Interval, UnknownReason> {
     let mut acc = Interval::exact(affine.constant);
-    let active = affine.active_terms();
-    let mut i = 0;
-    while i < active.len() {
-        let (tid, c) = active[i];
-        acc = acc.add(intervals[tid.index()].scale(c));
-        i += 1;
+    for &(tid, c) in affine.active_terms() {
+        acc = acc.add(intervals.get(tid.index()).ok_or(UnknownReason::NonDifferenceIncomplete)?.scale(c)?)?;
     }
-    acc
+    Ok(acc)
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.saturating_abs();
-    b = b.saturating_abs();
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-fn gcd_coeffs(terms: &[(TermId, i128)]) -> i128 {
+fn gcd_coeffs(terms: &[(TermId, i128)]) -> Result<i128, UnknownReason> {
     let mut g = 0i128;
-    let mut i = 0;
-    while i < terms.len() {
-        g = gcd_i128(g, terms[i].1);
-        if g == 1 {
-            return 1;
+    for &(_, coefficient) in terms {
+        // Validate every coefficient even after the common divisor reaches one.
+        let mut b = coefficient.checked_abs().ok_or(UnknownReason::WeightOverflow)?;
+        if g != 1 {
+            while b != 0 {
+                let remainder = g % b;
+                g = b;
+                b = remainder;
+            }
         }
-        i += 1;
     }
-    g
+    Ok(g)
 }

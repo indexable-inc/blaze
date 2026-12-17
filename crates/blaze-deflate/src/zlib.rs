@@ -5,9 +5,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{FixedVec, Vec};
 
 use crate::{
+    byte_count,
     checksum::Adler32,
     deflate::{Deflate, DeflateError, Level},
     error::{Error, Format, Why},
@@ -19,33 +20,32 @@ const HEADER: u64 = 2;
 /// The bytes a trailer reads after the bit buffer's tail, and those past it.
 pub(crate) struct Trailer<const N: usize> {
     pub(crate) bytes: [u8; N],
-    pub(crate) have: usize,
-    pub(crate) over: [u8; 8],
-    pub(crate) over_len: usize,
+    have: usize,
+    pub(crate) over: FixedVec<u8, 8>,
 }
 
 impl<const N: usize> Trailer<N> {
-    pub(crate) const EMPTY: Trailer<N> = Trailer { bytes: [0; N], have: 0, over: [0; 8], over_len: 0 };
+    pub(crate) const EMPTY: Trailer<N> = Trailer { bytes: [0; N], have: 0, over: FixedVec::new() };
 
     /// The inflater's tail taken: the trailer's first bytes, then what lies past the stream.
-    pub(crate) fn from_tail(&mut self, tail: &[u8]) {
-        for &byte in tail {
-            if self.have < N {
-                self.bytes[self.have] = byte;
-                self.have += 1;
-            } else {
-                self.over[self.over_len] = byte;
-                self.over_len += 1;
-            }
-        }
+    pub(crate) fn from_tail(&mut self, tail: &[u8]) -> Result<(), Why> {
+        let taken = self.take(tail);
+        let mut over = FixedVec::new();
+        let Ok(()) = over.try_extend(tail.iter().skip(taken).copied()) else {
+            return Err(Why::AfterEnd { extra: byte_count(tail.len() - taken) });
+        };
+        self.over = over;
+        Ok(())
     }
 
     /// Bytes of `input` taken until the trailer is whole.
     pub(crate) fn take(&mut self, input: &[u8]) -> usize {
-        let n = (N - self.have).min(input.len());
-        self.bytes[self.have..self.have + n].copy_from_slice(&input[..n]);
-        self.have += n;
-        n
+        let before = self.have;
+        for (slot, &byte) in self.bytes.iter_mut().skip(before).zip(input) {
+            *slot = byte;
+            self.have += 1;
+        }
+        self.have - before
     }
 
     pub(crate) fn is_whole(&self) -> bool {
@@ -65,17 +65,17 @@ pub(crate) enum Begun {
 /// Where a zlib frame is: one state, no flags beside it (C5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
-    /// `have` of the header's two bytes taken.
-    Header { have: u8 },
+    /// The first header byte, if available.
+    Header { cmf: Option<u8> },
     /// The DEFLATE stream, then the trailer, until the trailer is whole and checked.
-    Stream,
+    Stream { window: usize },
     /// The trailer checked: the stream is read.
     Done,
+    Failed(Error),
 }
 
 /// The zlib frame around either inflater: the header, the running Adler-32 and the trailer.
 struct Frame {
-    header: [u8; 2],
     stage: Stage,
     adler: Adler32,
     trailer: Trailer<4>,
@@ -85,47 +85,56 @@ struct Frame {
 
 impl Frame {
     const NEW: Frame = Frame {
-        header: [0; 2],
-        stage: Stage::Header { have: 0 },
+        stage: Stage::Header { cmf: None },
         adler: Adler32::new(),
         trailer: Trailer::EMPTY,
         taken: 0,
     };
 
-    /// The header's bytes taken from `input`; whether it is whole and good.
-    fn head(&mut self, input: &[u8], at: &mut usize) -> Result<bool, Error> {
-        while let Stage::Header { have } = self.stage
-            && *at < input.len()
-        {
-            self.header[usize::from(have)] = input[*at];
+    /// Return the advertised window only after validating CMF and FLG.
+    fn head(&mut self, input: &[u8], at: &mut usize) -> Result<Option<usize>, Error> {
+        while let Stage::Header { cmf } = self.stage {
+            let Some(&byte) = input.get(*at) else {
+                return Ok(None);
+            };
             *at += 1;
-            match have {
-                0 => self.stage = Stage::Header { have: 1 },
-                _ => {
-                    self.stage = Stage::Stream;
-                    check_header(self.header[0], self.header[1]).map_err(|why| Error::new(Format::Zlib, 0, why))?;
+            match cmf {
+                None => self.stage = Stage::Header { cmf: Some(byte) },
+                Some(cmf) => {
+                    if let Err(why) = check_header(cmf, byte) {
+                        let error = Error::new(Format::Zlib, 0, why);
+                        self.stage = Stage::Failed(error);
+                        return Err(error);
+                    }
+                    self.stage = Stage::Stream { window: 1usize << (8 + (cmf >> 4)) };
                 }
             }
         }
-        Ok(!matches!(self.stage, Stage::Header { .. }))
+        match self.stage {
+            Stage::Failed(error) => Err(error),
+            Stage::Header { .. } | Stage::Done => Ok(None),
+            Stage::Stream { window } => Ok(Some(window)),
+        }
     }
 
-    /// After the stream ended (`inflated` its input bytes): the trailer's bytes taken and
-    /// checked once whole.
-    fn tail(&mut self, input: &[u8], at: &mut usize, inflated: u64) -> Result<(), Error> {
-        if self.stage == Stage::Done {
-            return Ok(());
+    /// Account for read-ahead even when the trailer fails its checksum.
+    fn progress(&mut self, input: &[u8], mut at: usize, ended: bool) -> Result<Fed, Error> {
+        if ended && !self.is_done() {
+            let rest = input.get(at..).ok_or_else(|| self.fail(Why::Truncated))?;
+            at += self.trailer.take(rest);
         }
-        *at += self.trailer.take(&input[*at..]);
-        if self.trailer.is_whole() {
+        self.taken = self.taken.saturating_add(byte_count(at));
+        if !self.is_done() && self.trailer.is_whole() {
             let stored = u32::from_be_bytes(self.trailer.bytes);
             let computed = self.adler.finish();
             if stored != computed {
-                return Err(Error::new(Format::Zlib, HEADER + inflated, Why::Adler32 { stored, computed }));
+                let error = Error::new(Format::Zlib, self.stream_len() - 4, Why::Adler32 { stored, computed });
+                self.stage = Stage::Failed(error);
+                return Err(error);
             }
             self.stage = Stage::Done;
         }
-        Ok(())
+        Ok(Fed { consumed: at, done: self.is_done() })
     }
 
     fn is_done(&self) -> bool {
@@ -135,16 +144,23 @@ impl Frame {
     fn finish(&self) -> Result<(), Error> {
         match self.stage {
             Stage::Done => Ok(()),
-            Stage::Header { .. } | Stage::Stream => Err(Error::new(Format::Zlib, self.taken, Why::Truncated)),
+            Stage::Failed(error) => Err(error),
+            Stage::Header { .. } | Stage::Stream { .. } => Err(Error::new(Format::Zlib, self.taken, Why::Truncated)),
         }
     }
 
     fn over(&self) -> &[u8] {
-        &self.trailer.over[..self.trailer.over_len]
+        self.trailer.over.as_slice()
     }
 
     fn stream_len(&self) -> u64 {
-        self.taken - self.trailer.over_len as u64
+        self.taken - byte_count(self.trailer.over.len())
+    }
+
+    fn fail(&mut self, why: Why) -> Error {
+        let error = Error::new(Format::Zlib, self.taken, why);
+        self.stage = Stage::Failed(error);
+        error
     }
 }
 
@@ -154,32 +170,33 @@ pub struct ZlibDecoder<A: Allocator> {
     frame: Frame,
 }
 
-impl<A: Allocator + Clone> ZlibDecoder<A> {
+impl<A: Allocator> ZlibDecoder<A> {
     pub fn new_in(limits: Limits, alloc: A) -> ZlibDecoder<A> {
         ZlibDecoder { inflate: Inflate::new_in(limits, alloc), frame: Frame::NEW }
     }
-}
 
-impl<A: Allocator> ZlibDecoder<A> {
     /// Takes what it can of `input`, appending the output to `out`; see [`Inflate::feed`].
     pub fn feed<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<Fed, Error> {
         let mut at = 0;
-        if self.frame.head(input, &mut at)? {
+        if let Some(window) = self.frame.head(input, &mut at)? {
             if !self.inflate.is_done() {
+                self.inflate.set_window(window);
                 let before = out.len();
-                let fed = self.inflate.feed(&input[at..], out).map_err(|e| e.framed(Format::Zlib, HEADER))?;
-                self.frame.adler.update(&out[before..]);
+                let rest = input.get(at..).ok_or_else(|| self.frame.fail(Why::Truncated))?;
+                let fed = self.inflate.feed(rest, out).map_err(|e| {
+                    let error = e.framed(Format::Zlib, HEADER);
+                    self.frame.stage = Stage::Failed(error);
+                    error
+                })?;
+                let appended = out.as_slice().get(before..).ok_or_else(|| self.frame.fail(Why::Truncated))?;
+                self.frame.adler.update(appended);
                 at += fed.consumed;
                 if fed.done {
-                    self.frame.trailer.from_tail(self.inflate.tail());
+                    self.frame.trailer.from_tail(self.inflate.tail()).map_err(|why| self.frame.fail(why))?;
                 }
             }
-            if self.inflate.is_done() {
-                self.frame.tail(input, &mut at, self.inflate.taken())?;
-            }
         }
-        self.frame.taken += at as u64;
-        Ok(Fed { consumed: at, done: self.frame.is_done() })
+        self.frame.progress(input, at, self.inflate.is_done())
     }
 
     /// The input ended: an error unless the stream did.
@@ -218,22 +235,31 @@ impl ZlibInto {
     /// [`ZlibInto::written`] bytes already there; see [`InflateInto::feed`].
     pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Fed, Error> {
         let mut at = 0;
-        if self.frame.head(input, &mut at)? {
+        if let Some(window) = self.frame.head(input, &mut at)? {
             if !self.inflate.is_done() {
-                let before = self.inflate.written() as usize;
-                let fed = self.inflate.feed(&input[at..], out).map_err(|e| e.framed(Format::Zlib, HEADER))?;
-                self.frame.adler.update(&out[before..self.inflate.written() as usize]);
+                self.inflate.set_window(window);
+                let limit = Why::OutputOver { most: byte_count(out.len()) };
+                let Ok(before) = usize::try_from(self.inflate.written()) else {
+                    return Err(self.frame.fail(limit));
+                };
+                let rest = input.get(at..).ok_or_else(|| self.frame.fail(Why::Truncated))?;
+                let fed = self.inflate.feed(rest, out).map_err(|e| {
+                    let error = e.framed(Format::Zlib, HEADER);
+                    self.frame.stage = Stage::Failed(error);
+                    error
+                })?;
+                let Ok(after) = usize::try_from(self.inflate.written()) else {
+                    return Err(self.frame.fail(limit));
+                };
+                let appended = out.get(before..after).ok_or_else(|| self.frame.fail(limit))?;
+                self.frame.adler.update(appended);
                 at += fed.consumed;
                 if fed.done {
-                    self.frame.trailer.from_tail(self.inflate.tail());
+                    self.frame.trailer.from_tail(self.inflate.tail()).map_err(|why| self.frame.fail(why))?;
                 }
             }
-            if self.inflate.is_done() {
-                self.frame.tail(input, &mut at, self.inflate.taken())?;
-            }
         }
-        self.frame.taken += at as u64;
-        Ok(Fed { consumed: at, done: self.frame.is_done() })
+        self.frame.progress(input, at, self.inflate.is_done())
     }
 
     pub fn finish(&self) -> Result<(), Error> {
@@ -275,13 +301,11 @@ pub struct ZlibEncoder<A: Allocator> {
     head: Begun,
 }
 
-impl<A: Allocator + Clone> ZlibEncoder<A> {
+impl<A: Allocator> ZlibEncoder<A> {
     pub fn new_in(level: Level, alloc: A) -> ZlibEncoder<A> {
         ZlibEncoder { deflate: Deflate::new_in(level, alloc), level, adler: Adler32::new(), head: Begun::No }
     }
-}
 
-impl<A: Allocator> ZlibEncoder<A> {
     fn start<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
         if self.head == Begun::No {
             let flg = match self.level {
@@ -296,8 +320,9 @@ impl<A: Allocator> ZlibEncoder<A> {
 
     pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
         self.start(out)?;
+        self.deflate.write(input, out)?;
         self.adler.update(input);
-        self.deflate.write(input, out)
+        Ok(())
     }
 
     pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {

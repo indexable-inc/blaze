@@ -193,7 +193,7 @@ mod tests {
                 assert_eq!(host_port.socket_addr(), Some(at), "{text} comes back whole");
                 (host_port.host().to_owned(), at)
             }
-            _ => panic!("{text} is a TCP address"),
+            Ok(Addr::Udp(_) | Addr::Unix(_)) | Err(_) => panic!("{text} is a TCP address"),
         }
     }
 

@@ -36,6 +36,7 @@ fn sig<'t>(types: PTys<'t>, inputs: &'t [PTy], output: PTy) -> FnSig<'t> {
         self_param: false,
         header: FnPtrHeader { abi: Abi::Rust, safety: Safety::Safe, c_variadic: false },
         c_variadic: false,
+        fn_mode: crate::FnMode::Exec,
         legacy_const_generics: &[],
         using_params: &[],
         explicit_empty_using: false,
@@ -67,7 +68,11 @@ fn one_head_in_two_tables_has_one_digest() {
     let one_lists = [PTy(0), PTy(1)];
     let one = PTys::flat(&one_nodes, &one_lists);
     let one_inputs = [PTy(2)];
-    let a = digest(&sig(one, &one_inputs, PTy(3)));
+    let exec = sig(one, &one_inputs, PTy(3));
+    let a = digest(&exec);
+    let proof = digest(&FnSig { fn_mode: crate::FnMode::Proof, ..exec });
+    let spec = digest(&FnSig { fn_mode: crate::FnMode::Spec, ..exec });
+    assert!(a != proof && a != spec && proof != spec);
 
     // Table two: a term no head here reaches first, then A before T, a list elsewhere.
     let two_nodes = [

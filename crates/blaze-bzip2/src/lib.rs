@@ -35,9 +35,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod crc;
 mod decode;
 mod error;
@@ -71,12 +68,18 @@ pub fn decompress<A: Allocator + Clone, B: Allocator>(
 ) -> Result<(), Bzip2Error> {
     let mut decoder = Decoder::new(DecoderOpts { alloc, limits });
     let mut piece = [0u8; PIECE];
-    let mut at = 0usize;
+    let mut remaining = input;
     // Bounded: each pass takes input or writes a piece of output, which `limits.most_out` bounds.
     loop {
-        let step = decoder.step(input.get(at..).unwrap_or(&[]), &mut piece)?;
-        at += step.consumed;
-        let written = piece.get(..step.produced).unwrap_or(&[]);
+        let step = decoder.step(remaining, &mut piece)?;
+        remaining = remaining.get(step.consumed..).ok_or_else(|| Bzip2Error {
+            at: decoder.at(),
+            why: Why::Truncated,
+        })?;
+        let written = piece.get(..step.produced).ok_or_else(|| Bzip2Error {
+            at: decoder.at(),
+            why: Why::OutputOver { most: limits.most_out },
+        })?;
         out.try_extend_from_slice(written).map_err(|failure| Bzip2Error { at: decoder.at(), why: Why::Alloc(failure) })?;
         match step.status {
             Status::OutputFull => {}

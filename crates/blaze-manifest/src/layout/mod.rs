@@ -59,7 +59,8 @@ mod tests;
 
 use core::fmt;
 
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::cap::{BrandedVec, Vec as CapVec};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, String, Vec, replace_linear, take_option};
 use edition::{NoEdition, PackageEdition};
 
 use raw::{Raw, RawBuild, RawDep, RawEdition, RawMeta, RawPackage, RawTarget, RawVersion, RawWorkspace};
@@ -93,7 +94,8 @@ impl Span {
     }
 
     pub fn range(self) -> core::ops::Range<usize> {
-        self.start as usize..self.end as usize
+        let offset = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        offset(self.start)..offset(self.end)
     }
 }
 
@@ -360,8 +362,8 @@ pub enum LayoutError<'a> {
     /// A `[[bin]]` with no `path` whose file is in none of the places cargo looks, or a `[lib]`
     /// with no `path` and no `src/lib.rs`/`src/lib.bl`, or a target with no name to take.
     NoTargetFile { at: Span },
-    /// Both `.bl` and `.rs` files exist for the same auto-discovered target (e.g. `src/lib.bl`
-    /// and `src/lib.rs`, or `src/main.bl` and `src/main.rs`).
+    /// Two files provide the same target (e.g. `src/lib.bl` and `src/lib.rs`, or
+    /// `src/bin/run.rs` and `src/bin/run/main.rs`).
     AmbiguousTarget { at: Span, first: Text<'a>, second: Text<'a> },
     /// Two members of one name.
     DuplicateName { first: Span, second: Span },
@@ -493,11 +495,13 @@ pub struct Layout<'a> {
     alloc: Alloc<'a>,
     start: Text<'a>,
     /// Manifests answered, in the order answered (their ids).
-    manifests: Vec<(Text<'a>, Answer<'a>), Alloc<'a>>,
+    manifests: CapVec<(Text<'a>, Answer<'a>)>,
     /// Path to its index in `manifests`.
     by_path: BTreeMap<Text<'a>, u32, Alloc<'a>>,
     /// Directory to its entries, sorted by name (`None`: no such directory).
-    listings: BTreeMap<Text<'a>, Option<Vec<(Text<'a>, bool), Alloc<'a>>>, Alloc<'a>>,
+    listings: BTreeMap<Text<'a>, Option<CapVec<(Text<'a>, bool)>>, Alloc<'a>>,
+    /// Listing answers are infallible. Report malformed entries on the next pass.
+    invalid_listing: bool,
     /// Whether the members' integration tests, examples and benches are read
     /// ([`Layout::with_test_targets`]); off by default.
     test_targets: bool,
@@ -505,6 +509,15 @@ pub struct Layout<'a> {
     /// their transitive normal/build path dependencies) are read ([`Layout::with_path_packages`]);
     /// off by default.
     path_packages: bool,
+}
+
+impl Drop for Layout<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.manifests, CapVec::new()).drop_with(self.alloc);
+        for entries in self.listings.values_mut() {
+            take_option(entries).drop_with(self.alloc);
+        }
+    }
 }
 
 impl<'a> Layout<'a> {
@@ -537,9 +550,10 @@ impl<'a> Layout<'a> {
         Ok(Layout {
             alloc,
             start,
-            manifests: Vec::new_in(alloc),
+            manifests: CapVec::new(),
             by_path: BTreeMap::new_in(alloc),
             listings: BTreeMap::new_in(alloc),
+            invalid_listing: false,
             test_targets: false,
             path_packages: false,
         })
@@ -548,44 +562,95 @@ impl<'a> Layout<'a> {
     /// The text of the manifest at `path` (as a [`Need::Manifest`] named it), `None` when there
     /// is none; read now, so a manifest that is no TOML is refused here.
     pub fn manifest(&mut self, path: &str, text: Option<&str>) -> Result<(), LayoutError<'a>> {
-        if self.by_path.contains_key(path) {
+        let Some(path) = join("", path, self.alloc) else {
+            return Err(LayoutError::NoManifest { path: String::from_str_in(path, self.alloc) });
+        };
+        if self.by_path.contains_key(path.as_str()) {
             return Ok(());
         }
-        let id = ManifestId(u32::try_from(self.manifests.len()).unwrap_or(u32::MAX));
+        let Ok(index) = u32::try_from(self.manifests.len()) else {
+            return Err(LayoutError::Expected {
+                at: Span::new(ManifestId(u32::MAX), 0, 0),
+                key: "workspace",
+                kind: "small enough for every manifest to have a distinct 32-bit ID",
+            });
+        };
+        let id = ManifestId(index);
         let answer = match text {
-            Some(text) => Answer::Read(raw::read(text, id, path, self.alloc)?),
+            Some(text) => Answer::Read(raw::read(text, id, &path, self.alloc)?),
             None => Answer::Missing,
         };
-        let path = String::from_str_in(path, self.alloc);
         self.by_path.insert(path.clone_in(self.alloc), id.0);
-        self.manifests.push((path, answer));
+        with alloc = self.alloc {
+            self.manifests.push((path, answer));
+        }
         Ok(())
     }
 
     /// The entries of the directory `dir` (as a [`Need::Listing`] named it), `None` when there
     /// is no such directory.
     pub fn listing(&mut self, dir: &str, entries: Option<&[Entry<'_>]>) {
-        let entries = entries.map(|entries| {
-            let mut out = Vec::with_capacity_in(entries.len(), self.alloc);
+        let Some(dir) = join("", dir, self.alloc) else {
+            self.invalid_listing = true;
+            return;
+        };
+        let alloc = self.alloc;
+        let slot = self.listings.entry(dir).or_insert(None);
+        take_option(slot).drop_with(alloc);
+        let Some(entries) = entries else { return };
+        with alloc = alloc {
+            let mut out = LinearGuard::new(
+                CapVec::with_capacity(entries.len().min(crate::MAX_INITIAL_CAPACITY)),
+                |rows: CapVec<(Text<'a>, bool)>| rows.drop_with(alloc),
+            );
             for entry in entries {
+                // Every inferred target and glob appends a name as one component.
+                if matches!(entry.name, "" | "." | "..") || entry.name.contains('/') || !relative_path(entry.name) {
+                    self.invalid_listing = true;
+                    break;
+                }
                 out.push((String::from_str_in(entry.name, self.alloc), entry.is_dir));
             }
             // glob reads a directory's entries in name order; so do members and binaries here.
-            out.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-            out
-        });
-        self.listings.insert(String::from_str_in(dir, self.alloc), entries);
+            out.sort_unstable();
+            // Repeated entries must not multiply the frontier at every glob component.
+            out.dedup();
+            if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+                self.invalid_listing = true;
+            }
+            *slot = Some(LinearGuard::dismiss(out));
+        }
+    }
+
+    fn answer(&self, id: ManifestId) -> Option<&Answer<'a>> {
+        let Ok(at) = usize::try_from(id.0) else { return None };
+        self.manifests.get(at).map(|entry| &entry.1)
     }
 
     /// Everything the answers so far decide: the layout, or every request the reader can see
     /// it needs.
     pub fn pass(&self) -> Result<Pass<'a>, LayoutError<'a>> {
-        let mut p = Passing { layout: self, needs: Vec::new_in(self.alloc) };
-        let units = p.run()?;
-        match (units, p.needs.is_empty()) {
-            (Some(units), true) => Ok(Pass::Done(units)),
-            (_, _) => Ok(Pass::Need(p.needs)),
+        if self.invalid_listing {
+            return Err(LayoutError::Expected {
+                at: Span::new(ManifestId(u32::MAX), 0, 0),
+                key: "directory listing",
+                kind: "anchor-relative with one file or directory per single-component name",
+            });
         }
+        BrandedAlloc::scope(self.alloc, |grant| {
+            let mut p = Passing {
+                layout: self,
+                scratch: *grant,
+                needs: Vec::new_in(self.alloc),
+                pending_manifests: BTreeMap::new_in(self.alloc),
+                pending_listings: BTreeMap::new_in(self.alloc),
+            };
+            let units = p.run()?;
+            match (units, p.needs.is_empty()) {
+                (Some(units), true) => Ok(Pass::Done(units)),
+                (None, _) | (Some(_), false) => Ok(Pass::Need(p.needs)),
+            }
+        })
     }
 }
 
@@ -597,9 +662,12 @@ enum Look<'l, 'a> {
 }
 
 /// One pass: the answers, and the requests it makes.
-struct Passing<'l, 'a> {
+struct Passing<'l, 'a, 'id> {
+    scratch: BrandedAlloc<'id, Alloc<'a>>,
     layout: &'l Layout<'a>,
     needs: Vec<Need<'a>, Alloc<'a>>,
+    pending_manifests: BTreeMap<Text<'a>, (), Alloc<'a>>,
+    pending_listings: BTreeMap<Text<'a>, (), Alloc<'a>>,
 }
 
 /// Whether a package read into a [`Member`] is a workspace member or a non-member path package.
@@ -616,7 +684,146 @@ struct Found<'l, 'a> {
     package: &'l RawPackage<'a>,
 }
 
-impl<'l, 'a> Passing<'l, 'a> {
+/// Identity at a known directory, before the graph lowers paths to a source kind.
+struct LocalPackage<'l, 'a> {
+    member: Option<usize>,
+    name: &'l str,
+    version: Option<&'l (Text<'a>, blaze_semver::Version<Alloc<'a>>)>,
+}
+
+fn invalid_version<'a>(at: Span, key: &'static str, error: blaze_semver::Error) -> LayoutError<'a> {
+    use blaze_semver::What;
+    let kind = match error.what {
+        What::End => "complete (the version ended early)",
+        What::LeadingZero => "free of leading zeros in version numbers",
+        What::Overflow => "within the 64-bit version number limit",
+        What::Unexpected(_) => "valid semver (unexpected character)",
+        What::EmptyIdentifier => "free of empty version identifiers",
+        What::TooManyComparators { .. } => "within the comparator count limit",
+        What::TooLong { .. } => "within the version text length limit",
+        What::WildcardNotAlone => "a single comparator when using `*`",
+        What::AfterWildcard => "free of numbers after a wildcard",
+        What::ExpectedComma(_) => "a comma-separated list of comparators",
+    };
+    LayoutError::Expected { at, key, kind }
+}
+
+impl<'l, 'a> LocalPackage<'l, 'a> {
+    fn validate(&self, dep: &RawDep<'a>) -> Result<(), LayoutError<'a>> {
+        if self.name != dep.package.as_ref().unwrap_or(&dep.key).as_str() {
+            return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package at the dependency path" });
+        }
+        if let Some(req) = &dep.requirement {
+            let default = blaze_semver::Version::<Alloc<'a>>::new(0, 0, 0);
+            if !req.matches(self.version.map_or(&default, |(_, version)| version)) {
+                return Err(LayoutError::Expected { at: dep.span, key: "version", kind: "satisfied by the package at the dependency path" });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'l, 'a> Found<'l, 'a> {
+    fn local(&self, member: Option<usize>, ws: Option<&'l RawWorkspace<'a>>) -> Result<LocalPackage<'l, 'a>, LayoutError<'a>> {
+        let version = match &self.package.version {
+            RawVersion::Absent => None,
+            RawVersion::Written(version) => Some(version),
+            RawVersion::Inherited(span) => match ws.and_then(|ws| ws.version.as_ref()) {
+                Some(version) => Some(version),
+                None => return Err(LayoutError::NotInherited { at: *span, key: "version" }),
+            },
+        };
+        Ok(LocalPackage { member, name: self.package.name.as_str(), version })
+    }
+}
+
+/// Discovery order decides both target order and the first diagnostic. Keep the
+/// first occurrence of each name indexed separately from the ordered rows.
+struct TargetIndex<'a, 'id> {
+    scratch: BrandedAlloc<'id, Alloc<'a>>,
+    inferred: BrandedVec<'id, (Text<'a>, Text<'a>)>,
+    ambiguous: BrandedVec<'id, (Text<'a>, Text<'a>, Text<'a>)>,
+    by_name: BTreeMap<Text<'a>, usize, Alloc<'a>>,
+    by_conflict: BTreeMap<Text<'a>, usize, Alloc<'a>>,
+}
+
+impl Drop for TargetIndex<'_, '_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.inferred, BrandedVec::new()).free(&self.scratch);
+        replace_linear(&mut self.ambiguous, BrandedVec::new()).free(&self.scratch);
+    }
+}
+
+impl<'a, 'id> TargetIndex<'a, 'id> {
+    fn new(scratch: BrandedAlloc<'id, Alloc<'a>>) -> Self {
+        let alloc = *scratch.alloc();
+        Self {
+            scratch,
+            inferred: BrandedVec::new(),
+            ambiguous: BrandedVec::new(),
+            by_name: BTreeMap::new_in(alloc),
+            by_conflict: BTreeMap::new_in(alloc),
+        }
+    }
+
+    fn first(&self, name: &str) -> Option<&Text<'a>> {
+        self.inferred.get(*self.by_name.get(name)?).map(|entry| &entry.1)
+    }
+
+    fn conflict(&self, name: &str) -> Option<&(Text<'a>, Text<'a>, Text<'a>)> {
+        self.ambiguous.get(*self.by_conflict.get(name)?)
+    }
+
+    fn collision(&mut self, name: Text<'a>, first: Text<'a>, second: Text<'a>) {
+        self.record(name.clone(), first);
+        self.record(name, second);
+    }
+
+    fn record(&mut self, name: Text<'a>, root: Text<'a>) {
+        if let Some(existing) = self.first(name.as_str()) {
+            if !self.by_conflict.contains_key(name.as_str()) {
+                let first = existing.clone();
+                self.by_conflict.insert(name.clone(), self.ambiguous.len());
+                self.ambiguous.push(&self.scratch, (name.clone(), first, root.clone()));
+            }
+        } else {
+            self.by_name.insert(name.clone(), self.inferred.len());
+        }
+        self.inferred.push(&self.scratch, (name, root));
+    }
+
+    // A renamed, written target can claim one of several candidates. Resolve
+    // discovery conflicts only among the remaining roots, preserving file order.
+    fn exclude_written<'p>(&mut self, dir: &str, paths: impl Iterator<Item = &'p str>) {
+        if self.ambiguous.is_empty() {
+            return;
+        }
+        let alloc = *self.scratch.alloc();
+        let mut roots = BTreeMap::new_in(alloc);
+        for path in paths.filter(|path| raw::file_path(path)) {
+            // Invalid paths are diagnosed when resolving the written table.
+            if let Some(root) = join(dir, path, alloc) {
+                roots.insert(root, ());
+            }
+        }
+        if roots.is_empty() {
+            return;
+        }
+        let mut rows = replace_linear(&mut self.inferred, BrandedVec::new());
+        self.by_name.clear();
+        let conflicts = core::mem::replace(&mut self.by_conflict, BTreeMap::new_in(alloc));
+        self.ambiguous.clear();
+        rows.as_mut_slice().reverse();
+        while let Some((name, root)) = rows.pop() {
+            if !conflicts.contains_key(name.as_str()) || !roots.contains_key(root.as_str()) {
+                self.record(name, root);
+            }
+        }
+        rows.free(&self.scratch);
+    }
+}
+
+impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     fn alloc(&self) -> Alloc<'a> {
         self.layout.alloc
     }
@@ -624,13 +831,13 @@ impl<'l, 'a> Passing<'l, 'a> {
     fn look(&mut self, manifest: &str) -> Look<'l, 'a> {
         let layout = self.layout;
         match layout.by_path.get(manifest) {
-            Some(&id) => match &layout.manifests[id as usize].1 {
-                Answer::Missing => Look::Missing,
-                Answer::Read(raw) => Look::Read(ManifestId(id), raw),
+            Some(&id) => match layout.answer(ManifestId(id)) {
+                Some(Answer::Missing) | None => Look::Missing,
+                Some(Answer::Read(raw)) => Look::Read(ManifestId(id), raw),
             },
             None => {
-                let already = self.needs.iter().any(|need| matches!(need, Need::Manifest(path) if path.as_str() == manifest));
-                if !already {
+                if !self.pending_manifests.contains_key(manifest) {
+                    self.pending_manifests.insert(String::from_str_in(manifest, layout.alloc), ());
                     self.needs.push(Need::Manifest(String::from_str_in(manifest, self.alloc())));
                 }
                 Look::Pending
@@ -645,12 +852,16 @@ impl<'l, 'a> Passing<'l, 'a> {
         match layout.listings.get(dir) {
             Some(entries) => Some(entries.as_ref().map(|it| it.as_slice())),
             None => {
-                let already = self.needs.iter().any(|need| matches!(need, Need::Listing(path) if path.as_str() == dir));
-                if !already {
-                    self.needs.push(Need::Listing(String::from_str_in(dir, self.alloc())));
-                }
+                self.queue_missing_listing(dir);
                 None
             }
+        }
+    }
+
+    fn queue_missing_listing(&mut self, dir: &str) {
+        if !self.pending_listings.contains_key(dir) {
+            self.pending_listings.insert(String::from_str_in(dir, self.layout.alloc), ());
+            self.needs.push(Need::Listing(String::from_str_in(dir, self.layout.alloc)));
         }
     }
 
@@ -660,15 +871,21 @@ impl<'l, 'a> Passing<'l, 'a> {
         let alloc = self.alloc();
         let src = file(dir, "src", alloc);
         let bin = file(&src, "bin", alloc);
+        let extras = role == MemberRole::Workspace && self.layout.test_targets;
+        let mut request = |path: &str| {
+            if !self.layout.listings.contains_key(path) {
+                self.queue_missing_listing(path);
+            }
+        };
         // The package's own directory: whether `build.rs` is there.
-        let _ = self.list(dir);
-        let _ = self.list(&src);
-        let _ = self.list(&bin);
+        request(dir);
+        request(&src);
+        request(&bin);
         // `tests/`, `examples/`, `benches/`: the integration tests, examples and benches, when
         // they are read at all (workspace members only).
-        if role == MemberRole::Workspace && self.layout.test_targets {
+        if extras {
             for kind in ExtraKind::ALL {
-                let _ = self.list(&file(dir, kind.dir(), alloc));
+                request(&file(dir, kind.dir(), alloc));
             }
         }
     }
@@ -700,15 +917,16 @@ impl<'l, 'a> Passing<'l, 'a> {
         let Some((root_dir, root_id, root_ws)) = self.root(&start, start_id, start_raw)? else {
             return Ok(None);
         };
-        let mut members: Vec<Found<'l, 'a>, Alloc<'a>> = Vec::new_in(alloc);
+        let scratch = self.scratch;
+        let mut members = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
         let mut complete = true;
         match root_ws {
             None => match &start_raw.package {
-                Some(package) => members.push(Found { dir: start.clone_in(alloc), id: start_id, package }),
+                Some(package) => members.push(&scratch, Found { dir: start.clone_in(alloc), id: start_id, package }),
                 None => return Err(LayoutError::NotAPackage { manifest: start_manifest }),
             },
             Some(ws) => {
-                let mut dirs: Vec<Text<'a>, Alloc<'a>> = Vec::new_in(alloc);
+                let mut dirs = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
                 if let Some(globs) = &ws.members {
                     for (glob, span) in globs.iter() {
                         complete &= self.expand(&root_dir, glob, *span, &mut dirs)?;
@@ -717,16 +935,16 @@ impl<'l, 'a> Passing<'l, 'a> {
                 if !complete {
                     return Ok(None);
                 }
-                let mut visit = Vec::new_in(alloc);
+                let mut visit = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
                 for dir in dirs.iter().rev() {
-                    visit.push((dir.clone_in(alloc), false));
+                    visit.push(&scratch, (dir.clone_in(alloc), false));
                 }
                 let mut seen: BTreeMap<Text<'a>, (), Alloc<'a>> = BTreeMap::new_in(alloc);
                 // The members, then the root's own package, each depth first through its path
                 // dependencies.
                 for round in 0..2 {
                     if round == 1 {
-                        visit.push((root_dir.clone_in(alloc), false));
+                        visit.push(&scratch, (root_dir.clone_in(alloc), false));
                     }
                     while let Some((dir, is_path_dep)) = visit.pop() {
                         if seen.contains_key(dir.as_str()) {
@@ -735,9 +953,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                         // cargo's `find_path_deps`: `exclude` leaves out a glob's match as well
                         // as a path dependency; a path dependency outside the root's directory
                         // is not a member.
-                        if (is_path_dep && !within(&dir, &root_dir)) || excluded(ws, &root_dir, &dir) {
+                        if (is_path_dep && !within(&dir, &root_dir)) || ws.excluded(&dir)? {
                             continue;
                         }
+                        seen.insert(dir.clone_in(alloc), ());
                         let manifest = self.manifest_of(&dir);
                         self.prefetch(&dir, MemberRole::Workspace);
                         let (id, raw) = match self.look(&manifest) {
@@ -748,19 +967,27 @@ impl<'l, 'a> Passing<'l, 'a> {
                             Look::Missing => return Err(self.missing(&manifest)),
                             Look::Read(id, raw) => (id, raw),
                         };
-                        seen.insert(dir.clone_in(alloc), ());
                         let Some(package) = &raw.package else {
                             if dir == root_dir {
                                 continue;
                             }
                             return Err(LayoutError::NotAPackage { manifest });
                         };
-                        for dep in package.dependencies.iter().rev() {
-                            if let Some((path, _)) = dep_path(dep, Some(ws), &root_dir, &dir, alloc)? {
-                                visit.push((path, true));
+                        if id != root_id && raw.workspace.is_some() {
+                            return Err(LayoutError::Expected { at: package.span, key: "workspace", kind: "absent in a non-root member" });
+                        }
+                        if let Some((rel, at)) = &package.workspace {
+                            let declared = join(&dir, rel, alloc).ok_or(LayoutError::OutsideAnchor { at: *at })?;
+                            if declared != root_dir {
+                                return Err(LayoutError::Expected { at: *at, key: "package.workspace", kind: "the root of the containing workspace" });
                             }
                         }
-                        members.push(Found { dir, id, package });
+                        for dep in package.dependencies.iter().rev() {
+                            if let Some((path, _)) = dep_path(dep, Some(ws), &root_dir, &dir, alloc)? {
+                                visit.push(&scratch, (path, true));
+                            }
+                        }
+                        members.push(&scratch, Found { dir, id, package });
                     }
                 }
                 if !complete {
@@ -771,72 +998,63 @@ impl<'l, 'a> Passing<'l, 'a> {
                 }
             }
         }
-        // Names are one per member.
-        for (i, member) in members.iter().enumerate() {
-            if let Some(first) = members[..i].iter().find(|other| other.package.name == member.package.name) {
-                return Err(LayoutError::DuplicateName { first: first.package.span, second: member.package.span });
+        // Preserve discovery order for member IDs and duplicate diagnostics.
+        let mut names = BTreeMap::new_in(alloc);
+        for member in members.iter() {
+            if let Some(first) = names.insert(member.package.name.as_str(), member.package.span) {
+                return Err(LayoutError::DuplicateName { first, second: member.package.span });
             }
         }
-        let root_raw = match &self.layout.manifests[root_id.0 as usize].1 {
-            Answer::Read(raw) => Some(raw),
-            Answer::Missing => None,
+        let root_raw = match self.layout.answer(root_id) {
+            Some(Answer::Read(raw)) => raw,
+            Some(Answer::Missing) | None => return Err(self.missing(&self.manifest_of(&root_dir))),
         };
         // Non-member path packages: `[patch.*]` entries in the root manifest, excluded path
         // dependencies of workspace members, and their transitive normal/build path dependencies.
-        let mut path_found: Vec<(Found<'l, 'a>, Option<&'l RawWorkspace<'a>>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let mut patch_sources: BTreeMap<Text<'a>, Vec<Text<'a>, Alloc<'a>>, Alloc<'a>> = BTreeMap::new_in(alloc);
+        let mut path_found = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
+        let mut patch_sources = BTreeMap::new_in(alloc);
         let mut outside_patches: Vec<OutsidePatch<'a>, Alloc<'a>> = Vec::new_in(alloc);
         if self.layout.path_packages {
-            // `seen_paths` maps dir -> `required` (`true` once visited as a required path or
-            // successfully read, `false` if skipped while missing as an optional transitive patch
-            // dependency so a later required edge still reports `NoManifest`).
-            let mut seen_paths: BTreeMap<Text<'a>, bool, Alloc<'a>> = BTreeMap::new_in(alloc);
+            let mut seen_paths = BTreeMap::new_in(alloc);
             for member in members.iter() {
-                seen_paths.insert(member.dir.clone_in(alloc), true);
+                seen_paths.insert(member.dir.clone_in(alloc), ());
             }
-            // `(dir, optional)`: direct member path deps and direct `[patch]` entries are required
-            // (`optional = false`); transitive path deps of `[patch]` entries are `optional = true`
-            // so an unused patch with an absent transitive path dependency does not break layout.
-            let mut visit: Vec<(Text<'a>, bool), Alloc<'a>> = Vec::new_in(alloc);
-            if let Some(root_raw) = root_raw {
-                for (source_key, patch) in root_raw.patches.iter() {
-                    if let Some(path) = &patch.path {
-                        if let Some(joined) = join(&root_dir, path, alloc) {
-                            let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
-                            if !entry.iter().any(|existing| existing.as_str() == source_key.as_str()) {
-                                entry.push(source_key.clone_in(alloc));
-                            }
-                            visit.push((joined, false));
-                        } else {
-                            let package = patch.package.as_ref().unwrap_or(&patch.key);
-                            outside_patches.push(OutsidePatch {
-                                source: source_key.clone_in(alloc),
-                                key: patch.key.clone_in(alloc),
-                                package: package.clone_in(alloc),
-                                path: path.clone_in(alloc),
-                                span: patch.span,
-                            });
-                        }
+            // Pop the entire required member closure before visiting patch-only paths.
+            // Otherwise a patch can reach a package first and hide a missing required
+            // descendant. Direct patch manifests themselves are always required.
+            let mut visit = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
+            for (source_key, patch) in root_raw.patches.iter() {
+                if let Some(path) = &patch.path {
+                    if let Some(joined) = join(&root_dir, path, alloc) {
+                        let entry = patch_sources.entry(joined.clone_in(alloc))
+                            .or_insert_with(|| LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch)));
+                        entry.push(&scratch, (source_key, patch));
+                        visit.push(&scratch, (joined, true));
+                    } else {
+                        let package = patch.package.as_ref().unwrap_or(&patch.key);
+                        outside_patches.push(OutsidePatch {
+                            source: source_key.clone_in(alloc),
+                            key: patch.key.clone_in(alloc),
+                            package: package.clone_in(alloc),
+                            path: path.clone_in(alloc),
+                            span: patch.span,
+                        });
                     }
                 }
             }
             for member in members.iter() {
                 for dep in member.package.dependencies.iter() {
                     if let Some((joined, _)) = dep_path(dep, root_ws, &root_dir, &member.dir, alloc)? {
-                        visit.push((joined, false));
+                        visit.push(&scratch, (joined, false));
                     }
                 }
             }
-            let mut at = 0usize;
-            while let Some((dir, optional)) = visit.get(at) {
-                let dir = dir.clone_in(alloc);
-                let optional = *optional;
-                at += 1;
-                if let Some(&was_required) = seen_paths.get(dir.as_str())
-                    && (was_required || optional)
-                {
+            while let Some((dir, patch_only)) = visit.pop() {
+                if seen_paths.contains_key(dir.as_str()) {
                     continue;
                 }
+                seen_paths.insert(dir.clone_in(alloc), ());
+                let optional = patch_only && !patch_sources.contains_key(dir.as_str());
                 let manifest = self.manifest_of(&dir);
                 self.prefetch(&dir, MemberRole::PathPackage);
                 let (id, raw) = match self.look(&manifest) {
@@ -846,7 +1064,6 @@ impl<'l, 'a> Passing<'l, 'a> {
                     }
                     Look::Missing => {
                         if optional {
-                            seen_paths.insert(dir, false);
                             continue;
                         }
                         return Err(self.missing(&manifest));
@@ -855,7 +1072,6 @@ impl<'l, 'a> Passing<'l, 'a> {
                 };
                 let Some(package) = &raw.package else {
                     if optional {
-                        seen_paths.insert(dir, false);
                         continue;
                     }
                     return Err(LayoutError::NotAPackage { manifest });
@@ -864,59 +1080,62 @@ impl<'l, 'a> Passing<'l, 'a> {
                     complete = false;
                     continue;
                 };
-                seen_paths.insert(dir.clone_in(alloc), true);
-                let child_optional = optional || patch_sources.contains_key(dir.as_str());
                 for dep in package.dependencies.iter().filter(|dep| dep.kind != DepKind::Dev) {
-                    if let Some((dep_dir, _)) = dep_path(dep, pkg_ws, &pkg_root_dir, &dir, alloc)?
-                        && !seen_paths.get(dep_dir.as_str()).is_some_and(|&was_req| was_req || child_optional)
-                    {
-                        visit.push((dep_dir, child_optional));
-                    }
-                }
-                path_found.push((Found { dir, id, package }, pkg_ws, pkg_root_dir));
-            }
-        }
-        let mut out = Vec::with_capacity_in(members.len(), alloc);
-        for found in members.iter() {
-            match self.member(found, &members, root_ws, &root_dir, MemberRole::Workspace)? {
-                Some(mut member) => {
-                    if let Some(sources) = patch_sources.get(member.dir.as_str()) {
-                        for src in sources.iter() {
-                            member.patched_from.push(src.clone_in(alloc));
+                    if let Some((dep_dir, _)) = dep_path(dep, pkg_ws, &pkg_root_dir, &dir, alloc)? {
+                        if !seen_paths.contains_key(dep_dir.as_str()) {
+                            visit.push(&scratch, (dep_dir, patch_only));
                         }
                     }
-                    out.push(member);
                 }
+                path_found.push(&scratch, (Found { dir, id, package }, pkg_ws, pkg_root_dir));
+            }
+        }
+        let mut locals = BTreeMap::new_in(alloc);
+        for (i, member) in members.iter().enumerate() {
+            locals.insert(member.dir.as_str(), member.local(Some(i), root_ws)?);
+        }
+        for (found, ws, _) in path_found.iter() {
+            locals.insert(found.dir.as_str(), found.local(None, *ws)?);
+        }
+        let mut out = Vec::with_capacity_in(members.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
+        for found in members.iter() {
+            match self.member(found, &locals, root_ws, &root_dir, MemberRole::Workspace)? {
+                Some(member) => out.push(member),
                 None => complete = false,
             }
         }
-        let mut path_packages = Vec::with_capacity_in(path_found.len(), alloc);
+        let mut path_packages = Vec::with_capacity_in(path_found.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for (found, pkg_ws, pkg_root_dir) in path_found.iter() {
-            match self.member(found, &members, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
-                Some(mut pkg) => {
-                    if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
-                        for src in sources.iter() {
-                            pkg.patched_from.push(src.clone_in(alloc));
-                        }
-                    }
-                    path_packages.push(pkg);
-                }
+            match self.member(found, &locals, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
+                Some(pkg) => path_packages.push(pkg),
                 None => complete = false,
             }
         }
         if !complete {
             return Ok(None);
         }
+        for pkg in out.iter_mut().chain(path_packages.iter_mut()) {
+            if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
+                let local = locals.get(pkg.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&pkg.dir) })?;
+                for &(src, patch) in sources.iter() {
+                    // Aliases from one source are adjacent. Validate every declaration before deduplicating.
+                    local.validate(patch)?;
+                    if pkg.patched_from.last().map_or(true, |existing| existing.as_str() != src.as_str()) {
+                        pkg.patched_from.push(src.clone_in(alloc));
+                    }
+                }
+            }
+        }
         path_packages.sort_unstable_by(|a, b| a.dir.as_str().cmp(b.dir.as_str()));
         outside_patches.sort_unstable_by(|a, b| {
             (a.source.as_str(), a.package.as_str(), a.path.as_str())
                 .cmp(&(b.source.as_str(), b.package.as_str(), b.path.as_str()))
         });
-        let mut manifests = Vec::with_capacity_in(self.layout.manifests.len(), alloc);
+        let mut manifests = Vec::with_capacity_in(self.layout.manifests.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for (path, _) in self.layout.manifests.iter() {
             manifests.push(path.clone_in(alloc));
         }
-        let root_package = root_raw.and_then(|raw| raw.package.as_ref());
+        let root_package = root_raw.package.as_ref();
         let resolver = match (root_ws.and_then(|ws| ws.resolver.as_ref()), root_package.and_then(|p| p.resolver.as_ref())) {
             (Some(written), _) | (None, Some(written)) => Some((written.0.clone_in(alloc), written.1)),
             (None, None) => None,
@@ -927,7 +1146,6 @@ impl<'l, 'a> Passing<'l, 'a> {
 
     /// The root: its directory, manifest and `[workspace]` (`None` for a start in no
     /// workspace); `Ok(None)` while an answer is still to come.
-    #[allow(clippy::type_complexity)]
     fn root(
         &mut self,
         start: &Text<'a>,
@@ -938,9 +1156,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         if let Some(ws) = &start_raw.workspace {
             return Ok(Some((start.clone_in(alloc), start_id, Some(ws))));
         }
-        if let Some(package) = &start_raw.package
-            && let Some((rel, span)) = &package.workspace
-        {
+        if let Some((rel, span)) = start_raw.package.as_ref().and_then(|package| package.workspace.as_ref()) {
             let Some(dir) = join(start, rel, alloc) else { return Err(LayoutError::OutsideAnchor { at: *span }) };
             let manifest = self.manifest_of(&dir);
             return match self.look(&manifest) {
@@ -955,20 +1171,20 @@ impl<'l, 'a> Passing<'l, 'a> {
         // Every directory above, nearest first, asked at once.
         let mut found = None;
         let mut waiting = false;
-        let mut dir = start.clone_in(alloc);
-        while let Some(up) = parent(&dir, alloc) {
+        let mut dir = start.as_str();
+        while let Some(up) = parent(dir) {
             dir = up;
-            let manifest = self.manifest_of(&dir);
+            let manifest = self.manifest_of(dir);
             match self.look(&manifest) {
                 Look::Pending => waiting = true,
                 Look::Missing => {}
                 Look::Read(id, raw) => {
-                    if found.is_none()
-                        && !waiting
-                        && let Some(ws) = &raw.workspace
-                        && !excluded(ws, &dir, start)
-                    {
-                        found = Some((dir.clone_in(alloc), id, Some(ws)));
+                    if found.is_none() && !waiting {
+                        if let Some(ws) = raw.workspace.as_ref() {
+                            if !ws.excluded(start)? {
+                                found = Some((String::from_str_in(dir, alloc), id, Some(ws)));
+                            }
+                        }
                     }
                 }
             }
@@ -982,36 +1198,43 @@ impl<'l, 'a> Passing<'l, 'a> {
 
     /// The directories `glob` (relative to `root`) names, pushed onto `out`; `false` while a
     /// listing is still to come.
-    fn expand(&mut self, root: &str, glob: &str, span: Span, out: &mut Vec<Text<'a>, Alloc<'a>>) -> Result<bool, LayoutError<'a>> {
+    fn expand(&mut self, root: &str, glob: &str, span: Span, out: &mut BrandedVec<'id, Text<'a>>) -> Result<bool, LayoutError<'a>> {
         let alloc = self.alloc();
+        let scratch = self.scratch;
+        // Validate the whole path even when an earlier wildcard has no matches.
+        let literal = join(root, glob, alloc).ok_or(LayoutError::OutsideAnchor { at: span })?;
         let pattern = match blaze_glob::Pattern::new_in(glob, alloc) {
             Ok(pattern) => pattern,
             Err(error) => return Err(LayoutError::Pattern { at: span, error }),
         };
         if !pattern.has_metachars() {
-            match join(root, glob, alloc) {
-                Some(dir) => out.push(dir),
-                None => return Err(LayoutError::OutsideAnchor { at: span }),
-            }
+            out.push(&scratch, literal);
             return Ok(true);
         }
         // Component by component: a literal one is joined, a pattern one matched against the
         // listing of the directories so far.
-        let mut dirs = Vec::new_in(alloc);
-        dirs.push(String::from_str_in(root, alloc));
+        let frontier = || LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
+        let mut dirs = frontier();
+        dirs.push(&scratch, String::from_str_in(root, alloc));
         let mut complete = true;
-        let parts: Vec<&str, Alloc<'a>> = {
-            let mut parts = Vec::new_in(alloc);
-            for part in glob.split('/') {
-                if !part.is_empty() && part != "." {
-                    parts.push(part);
+        for part in glob.split('/').filter(|part| !part.is_empty() && *part != ".") {
+            let mut next = frontier();
+            if part == ".." {
+                // Siblings collapse to one parent. Re-expanding it once per child
+                // multiplies the frontier at every repeated `*/..`.
+                {
+                    let mut parents = BTreeMap::new_in(alloc);
+                    for dir in dirs.iter() {
+                        let Some(up) = parent(dir) else { return Err(LayoutError::OutsideAnchor { at: span }) };
+                        if parents.insert(up, ()).is_none() {
+                            next.push(&scratch, String::from_str_in(up, alloc));
+                        }
+                    }
                 }
+                dirs = next;
+                continue;
             }
-            parts
-        };
-        for part in parts.iter() {
-            let mut next = Vec::new_in(alloc);
-            if *part == "**" {
+            if part == "**" {
                 return Err(LayoutError::RecursiveGlob { at: span });
             }
             let component = match blaze_glob::Pattern::new_in(part, alloc) {
@@ -1021,7 +1244,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             for dir in dirs.iter() {
                 if !component.has_metachars() {
                     match join(dir, part, alloc) {
-                        Some(joined) => next.push(joined),
+                        Some(joined) => next.push(&scratch, joined),
                         None => return Err(LayoutError::OutsideAnchor { at: span }),
                     }
                     continue;
@@ -1032,10 +1255,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                     Some(Some(entries)) => {
                         for (name, is_dir) in entries {
                             if *is_dir && component.matches(name) {
-                                match join(dir, name, alloc) {
-                                    Some(joined) => next.push(joined),
-                                    None => return Err(LayoutError::OutsideAnchor { at: span }),
-                                }
+                                next.push(&scratch, file(dir, name, alloc));
                             }
                         }
                     }
@@ -1047,7 +1267,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             return Ok(false);
         }
         for dir in dirs.iter() {
-            out.push(dir.clone_in(alloc));
+            out.push(&scratch, dir.clone_in(alloc));
         }
         Ok(true)
     }
@@ -1057,7 +1277,7 @@ impl<'l, 'a> Passing<'l, 'a> {
     fn member(
         &mut self,
         found: &Found<'l, 'a>,
-        members: &[Found<'l, 'a>],
+        locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
         ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         role: MemberRole,
@@ -1079,6 +1299,11 @@ impl<'l, 'a> Passing<'l, 'a> {
             }
         }
         // Check declarations after inheritance and `.bl` inference, before resolving targets.
+        if edition.syntax >= edition::Edition::Edition2024 {
+            if let Some(at) = package.underscored_table {
+                return Err(LayoutError::Underscored { at });
+            }
+        }
         let forbids_scripts = edition.forbids_scripts_and_proc_macros();
         if forbids_scripts {
             let explicit = match &package.build {
@@ -1089,9 +1314,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             if let Some((root, at)) = explicit {
                 return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root, at });
             }
-            if let Some(lib) = &package.lib
-                && (lib.proc_macro || lib.shadowed_proc_macro)
-            {
+            if let Some(lib) = package.lib.as_ref().filter(|lib| lib.proc_macro || lib.shadowed_proc_macro) {
                 return Err(LayoutError::BlazeEditionProcMacro { package: package.name.clone_in(alloc), at: lib.span });
             }
         }
@@ -1129,28 +1352,27 @@ impl<'l, 'a> Passing<'l, 'a> {
                 },
             },
         };
-        if forbids_scripts && let Some(build) = build {
-            return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
+        if forbids_scripts {
+            if let Some(build) = build {
+                return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
+            }
         }
-        let version = match &package.version {
-            RawVersion::Absent => None,
-            RawVersion::Written(version) => Some(version.clone_in(alloc)),
-            RawVersion::Inherited(span) => match ws.and_then(|ws| ws.version.as_ref()) {
-                Some(version) => Some(version.clone_in(alloc)),
-                None => return Err(LayoutError::NotInherited { at: *span, key: "version" }),
-            },
-        };
+        let local = locals.get(found.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&found.dir) })?;
+        let version = local.version.map(|(text, _)| text.clone_in(alloc));
         // The metadata, as cargo's normalization makes it (meta.rs).
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
-        for (at, raw) in package.meta.iter().enumerate() {
-            values[at] = match raw {
+        for (at, ((raw, value), key)) in package.meta.iter().zip(values.iter_mut()).zip(META_KEYS).enumerate() {
+            *value = match raw {
                 RawMeta::Written(value) => value.clone_in(alloc),
-                RawMeta::Inherited(span) => match ws.and_then(|ws| ws.meta[at].as_ref()) {
-                    None => return Err(LayoutError::NotInherited { at: *span, key: META_KEYS[at] }),
+                RawMeta::Inherited(span) => match ws.and_then(|ws| ws.meta.get(at)).and_then(Option::as_ref) {
+                    None => return Err(LayoutError::NotInherited { at: *span, key }),
                     // A path the root states is the root's: made relative to this package's
                     // directory (cargo's `resolve_relative_path`).
                     Some(value) if (at == meta::README || at == meta::LICENSE_FILE) && !value.is_empty() => {
                         let from_anchor = self.rooted(root_dir, value, *span)?;
+                        if within(&found.dir, &from_anchor) {
+                            return Err(LayoutError::Expected { at: *span, key, kind: "a file, not a package directory or its ancestor" });
+                        }
                         meta::relative_to(&from_anchor, &found.dir, alloc)
                     }
                     Some(value) => value.clone_in(alloc),
@@ -1173,33 +1395,66 @@ impl<'l, 'a> Passing<'l, 'a> {
             };
         }
         let meta = PackageMeta::new(values);
-        let mut dependencies = Vec::with_capacity_in(package.dependencies.len(), alloc);
+        let mut dependencies = Vec::with_capacity_in(package.dependencies.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for dep in package.dependencies.iter() {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
                 continue;
             }
-            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, members)?);
+            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, locals, edition)?);
         }
         // cargo's implicit features: an optional dependency no feature names as `dep:<name>`
         // is a feature of its own name that turns it on, placed on the dependency's line (the
         // Cargo Book, "Features", "Optional dependencies"). Every edition has them: the
         // proposed 2024 removal did not ship, and tempo (edition 2024) asks for one
         // (`tempo-dkg-onchain-artifacts`'s `commonware-consensus`).
-        let mut features = Vec::with_capacity_in(package.features.len(), alloc);
-        for feature in package.features.iter() {
-            features.push(feature.clone_in(alloc));
-        }
-        for dep in dependencies.iter().filter(|dep| dep.optional) {
-            let named = package.features.iter().any(|feature| {
-                feature.enables.iter().any(|enables| enables.strip_prefix("dep:") == Some(dep.name.as_str()))
-            });
-            let taken = features.iter().any(|feature| feature.name == dep.name);
-            if !named && !taken {
-                let mut enables = Vec::with_capacity_in(1, alloc);
-                let mut turn_on = String::from_str_in("dep:", alloc);
-                turn_on.push_str(&dep.name);
-                enables.push(turn_on);
-                features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
+        let mut features = Vec::with_capacity_in(package.features.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
+        {
+            // A suppressed implicit name is unavailable unless explicitly declared.
+            let mut available = BTreeMap::new_in(alloc);
+            let mut activations = BTreeMap::new_in(alloc);
+            for feature in package.features.iter() {
+                available.insert(feature.name.as_str(), true);
+                for value in feature.enables.iter() {
+                    if let Some(name) = value.strip_prefix("dep:") {
+                        activations.insert(name, ());
+                        if !available.contains_key(name) {
+                            available.insert(name, false);
+                        }
+                    } else if let Some((name, _)) = value.split_once('/') {
+                        if !name.ends_with('?') {
+                            activations.insert(name, ());
+                        }
+                    }
+                }
+                features.push(feature.clone_in(alloc));
+            }
+            for dep in dependencies.iter().filter(|dep| dep.optional) {
+                if !available.contains_key(dep.name.as_str()) {
+                    available.insert(dep.name.as_str(), true);
+                    activations.insert(dep.name.as_str(), ());
+                    let mut enables = Vec::with_capacity_in(1, alloc);
+                    let mut turn_on = String::from_str_in("dep:", alloc);
+                    turn_on.push_str(&dep.name);
+                    enables.push(turn_on);
+                    features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
+                } else if !activations.contains_key(dep.name.as_str()) {
+                    // A same-named feature replaces the implicit one. Weak forwarding
+                    // alone can never turn the dependency on.
+                    return Err(LayoutError::Expected {
+                        at: dep.span,
+                        key: "optional",
+                        kind: "activated by a feature using dep:name or name/feature",
+                    });
+                }
+            }
+            // Resolve local names only after every declaration, including forward and
+            // cyclic references, and every implicit feature has been accounted for.
+            for feature in package.features.iter() {
+                for edge in feature.enables.iter() {
+                    if !edge.starts_with("dep:") && !edge.contains('/') && available.get(edge.as_str()) != Some(&true) {
+                        return Err(LayoutError::Expected { at: feature.span, key: "features", kind: "a declared or implicit feature" });
+                    }
+                }
             }
         }
         Ok(Some(Member {
@@ -1244,19 +1499,30 @@ impl<'l, 'a> Passing<'l, 'a> {
         let Some(src) = join(dir, "src", alloc) else {
             return Err(LayoutError::OutsideAnchor { at: package.span });
         };
+        // An explicitly rooted target hides its namesake. When discovery is
+        // disabled only a written table without a path still needs inference.
+        let infer_lib = package.lib.as_ref().map_or(package.autolib, |lib| lib.path.is_none());
+        let mut bins = BTreeMap::new_in(alloc);
+        for bin in package.bins.iter() {
+            if let Some(name) = &bin.name {
+                bins.insert(name.as_str(), bin.path.is_none());
+            }
+        }
+        let infer_bin = |name: &str| bins.get(name).copied().unwrap_or(package.autobins.unwrap_or(true));
         let mut pending = false;
         match self.list(&src) {
             None => pending = true,
             Some(Some(entries)) => {
                 if entries
                     .iter()
-                    .any(|(n, is_dir)| !*is_dir && (n.as_str() == "lib.bl" || n.as_str() == "main.bl"))
+                    .any(|(n, is_dir)| !*is_dir && (n.as_str() == "lib.bl" && infer_lib
+                        || n.as_str() == "main.bl" && infer_bin(package.name.as_str())))
                 {
                     return Ok(Some(true));
                 }
                 if entries.iter().any(|(n, is_dir)| *is_dir && n.as_str() == "bin") {
                     let bin = file(&src, "bin", alloc);
-                    match self.dir_has_bl(&bin) {
+                    match self.dir_has_bl(&bin, infer_bin) {
                         None => pending = true,
                         Some(true) => return Ok(Some(true)),
                         Some(false) => {}
@@ -1268,7 +1534,14 @@ impl<'l, 'a> Passing<'l, 'a> {
         if check_extras {
             for kind in ExtraKind::ALL {
                 let base = file(dir, kind.dir(), alloc);
-                match self.dir_has_bl(&base) {
+                let auto = extra::auto_written(package, kind).unwrap_or(true);
+                let mut names = BTreeMap::new_in(alloc);
+                for target in package.extras.iter().filter(|target| target.kind == kind) {
+                    if let Some(name) = &target.name {
+                        names.insert(name.as_str(), target.path.is_none());
+                    }
+                }
+                match self.dir_has_bl(&base, |name| names.get(name).copied().unwrap_or(auto)) {
                     None => pending = true,
                     Some(true) => return Ok(Some(true)),
                     Some(false) => {}
@@ -1280,7 +1553,7 @@ impl<'l, 'a> Passing<'l, 'a> {
 
     /// Whether a target directory (`src/bin`, `tests`, `examples`, `benches`) contains any
     /// non-hidden `*.bl` file or `*/main.bl` entry; `None` while any listing is still pending.
-    fn dir_has_bl(&mut self, base: &str) -> Option<bool> {
+    fn dir_has_bl(&mut self, base: &str, infer: impl Fn(&str) -> bool) -> Option<bool> {
         let alloc = self.alloc();
         let entries = match self.list(base)? {
             None => return Some(false),
@@ -1292,9 +1565,12 @@ impl<'l, 'a> Passing<'l, 'a> {
                 continue;
             }
             if !*is_dir {
-                if edition::is_bl_file(name) {
+                if name.strip_suffix(".bl").is_some_and(&infer) {
                     return Some(true);
                 }
+                continue;
+            }
+            if !infer(name) {
                 continue;
             }
             let sub = file(base, name, alloc);
@@ -1312,7 +1588,6 @@ impl<'l, 'a> Passing<'l, 'a> {
     }
 
     /// The library and the binaries; `None` while a listing is still to come.
-    #[allow(clippy::type_complexity)]
     fn targets(
         &mut self,
         found: &Found<'l, 'a>,
@@ -1328,33 +1603,18 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         let autobins = package.autobins.unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && !package.bins.is_empty()));
         // The binaries found by their files: `src/main.{bl,rs}`, `src/bin/<name>.{bl,rs}`,
-        // `src/bin/<name>/main.{bl,rs}`, each (name, root). Dual `.bl` + `.rs` candidates for
+        // `src/bin/<name>/main.{bl,rs}`, each (name, root). Multiple candidates for
         // the same target are recorded in `ambiguous` and reported as an explicit error.
-        let mut inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let mut ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let record_inferred = |inferred: &mut Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
-                               ambiguous: &mut Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
-                               name: Text<'a>,
-                               root: Text<'a>| {
-            if let Some((_, existing)) = inferred.iter().find(|(n, _)| *n == name) {
-                if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
-                    if !ambiguous.iter().any(|(n, _, _)| *n == name) {
-                        ambiguous.push((name, existing.clone_in(alloc), root));
-                    }
-                    return;
-                }
-            }
-            inferred.push((name, root));
-        };
+        let mut index = TargetIndex::new(self.scratch);
         match (has(src_entries, "main.bl", false), has(src_entries, "main.rs", false)) {
             (true, true) => {
-                ambiguous.push((package.name.clone_in(alloc), file(&src, "main.bl", alloc), file(&src, "main.rs", alloc)));
+                index.collision(package.name.clone_in(alloc), file(&src, "main.bl", alloc), file(&src, "main.rs", alloc));
             }
             (true, false) => {
-                inferred.push((package.name.clone_in(alloc), file(&src, "main.bl", alloc)));
+                index.record(package.name.clone_in(alloc), file(&src, "main.bl", alloc));
             }
             (false, true) => {
-                inferred.push((package.name.clone_in(alloc), file(&src, "main.rs", alloc)));
+                index.record(package.name.clone_in(alloc), file(&src, "main.rs", alloc));
             }
             (false, false) => {}
         }
@@ -1371,7 +1631,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                         }
                         if !is_dir {
                             if let Some((stem, _)) = edition::strip_source_ext(name) {
-                                record_inferred(&mut inferred, &mut ambiguous, String::from_str_in(stem, alloc), file(&bin, name, alloc));
+                                index.record(String::from_str_in(stem, alloc), file(&bin, name, alloc));
                             }
                             continue;
                         }
@@ -1381,15 +1641,13 @@ impl<'l, 'a> Passing<'l, 'a> {
                             Some(sub_entries) => {
                                 match (has(sub_entries, "main.bl", false), has(sub_entries, "main.rs", false)) {
                                     (true, true) => {
-                                        if !ambiguous.iter().any(|(n, _, _)| n == name) {
-                                            ambiguous.push((name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc)));
-                                        }
+                                        index.collision(name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc));
                                     }
                                     (true, false) => {
-                                        record_inferred(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.bl", alloc));
+                                        index.record(name.clone_in(alloc), file(&sub, "main.bl", alloc));
                                     }
                                     (false, true) => {
-                                        record_inferred(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.rs", alloc));
+                                        index.record(name.clone_in(alloc), file(&sub, "main.rs", alloc));
                                     }
                                     (false, false) => {}
                                 }
@@ -1459,12 +1717,22 @@ impl<'l, 'a> Passing<'l, 'a> {
             None => None,
         };
         let mut bins: Vec<Target<'a>, Alloc<'a>> = Vec::new_in(alloc);
+        let mut names = BTreeMap::new_in(alloc);
+        index.exclude_written(dir, package.bins.iter().filter_map(|bin| bin.path.as_ref().map(|p| p.as_str())));
         for bin in package.bins.iter() {
-            bins.push(self.bin(bin, dir, &inferred, &ambiguous)?);
+            let target = self.bin(bin, dir, &index)?;
+            if names.insert(target.name.clone_in(alloc), ()).is_some() {
+                return Err(LayoutError::Expected { at: bin.span, key: "bin.name", kind: "unique within the package" });
+            }
+            bins.push(target);
         }
         if autobins {
-            for (name, first, second) in ambiguous.iter() {
-                if !bins.iter().any(|bin| bin.name == *name) {
+            let mut roots = BTreeMap::new_in(alloc);
+            for bin in bins.iter() {
+                roots.insert(bin.root.clone_in(alloc), ());
+            }
+            for (name, first, second) in index.ambiguous.iter() {
+                if !names.contains_key(name.as_str()) {
                     return Err(LayoutError::AmbiguousTarget {
                         at: package.span,
                         first: first.clone_in(alloc),
@@ -1472,12 +1740,14 @@ impl<'l, 'a> Passing<'l, 'a> {
                     });
                 }
             }
-            for (name, root) in inferred.iter() {
-                if ambiguous.iter().any(|(a, _, _)| a == name) {
+            for (name, root) in index.inferred.iter() {
+                if index.conflict(name.as_str()).is_some() {
                     continue;
                 }
-                let taken = bins.iter().any(|bin| bin.name == *name || bin.root == *root);
+                let taken = names.contains_key(name.as_str()) || roots.contains_key(root.as_str());
                 if !taken {
+                    names.insert(name.clone_in(alloc), ());
+                    roots.insert(root.clone_in(alloc), ());
                     // A binary found by its file has no table, so no `required-features`.
                     bins.push(Target {
                         name: name.clone_in(alloc),
@@ -1498,23 +1768,22 @@ impl<'l, 'a> Passing<'l, 'a> {
         &self,
         bin: &RawTarget<'a>,
         dir: &str,
-        inferred: &[(Text<'a>, Text<'a>)],
-        ambiguous: &[(Text<'a>, Text<'a>, Text<'a>)],
+        index: &TargetIndex<'a, 'id>,
     ) -> Result<Target<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         let Some(name) = &bin.name else { return Err(LayoutError::NoTargetFile { at: bin.span }) };
         let root = match &bin.path {
             Some(path) => self.rooted(dir, path, bin.span)?,
             None => {
-                if let Some((_, first, second)) = ambiguous.iter().find(|(n, _, _)| n == name) {
+                if let Some((_, first, second)) = index.conflict(name.as_str()) {
                     return Err(LayoutError::AmbiguousTarget {
                         at: bin.span,
                         first: first.clone_in(alloc),
                         second: second.clone_in(alloc),
                     });
                 }
-                match inferred.iter().find(|(n, _)| n == name) {
-                    Some((_, root)) => root.clone_in(alloc),
+                match index.first(name.as_str()) {
+                    Some(root) => root.clone_in(alloc),
                     None => return Err(LayoutError::NoTargetFile { at: bin.span }),
                 }
             }
@@ -1531,7 +1800,11 @@ impl<'l, 'a> Passing<'l, 'a> {
     }
 
     fn rooted(&self, dir: &str, path: &str, span: Span) -> Result<Text<'a>, LayoutError<'a>> {
+        if !raw::file_path(path) {
+            return Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" });
+        }
         match join(dir, path, self.alloc()) {
+            Some(root) if within(dir, &root) => Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" }),
             Some(root) => Ok(root),
             None => Err(LayoutError::OutsideAnchor { at: span }),
         }
@@ -1543,23 +1816,36 @@ impl<'l, 'a> Passing<'l, 'a> {
         ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         dir: &str,
-        members: &[Found<'l, 'a>],
+        locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
+        edition: PackageEdition,
     ) -> Result<Dependency<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         // An inherited one takes the root's entry, with this one's features added and its
         // `optional`.
         let (from, base) = match dep.workspace {
             false => (dep, dir),
-            true => match ws.and_then(|ws| ws.dependencies.iter().find(|it| it.key == dep.key)) {
+            true => match ws.and_then(|ws| ws.dependency(dep.key.as_str())) {
                 Some(entry) => (entry, root_dir),
                 None => return Err(LayoutError::NotInherited { at: dep.span, key: "dependencies" }),
             },
         };
+        if edition.syntax >= edition::Edition::Edition2024 {
+            if let Some(at) = dep.underscored_defaults.or(from.underscored_defaults) {
+                return Err(LayoutError::Expected { at, key: "default_features", kind: "spelled `default-features` from edition 2024 on" });
+            }
+        }
+        let package = from.package.as_ref().unwrap_or(&dep.key);
         let source = match (&from.path, &from.git) {
             (Some(path), _) => {
                 match join(base, path, alloc) {
-                    Some(joined) => match members.iter().position(|member| member.dir == joined) {
-                        Some(index) => Source::Member(index),
+                    Some(joined) => match locals.get(joined.as_str()) {
+                        Some(local) => {
+                            local.validate(from)?;
+                            match local.member {
+                                Some(index) => Source::Member(index),
+                                None => Source::Path(joined),
+                            }
+                        }
                         None => Source::Path(joined),
                     },
                     None => Source::Outside(path.clone_in(alloc)),
@@ -1572,17 +1858,22 @@ impl<'l, 'a> Passing<'l, 'a> {
             },
         };
         let mut features = from.features.clone_in(alloc);
-        if dep.workspace {
+        if dep.workspace && !dep.features.is_empty() {
+            let mut seen = BTreeMap::new_in(alloc);
+            for feature in from.features.iter() {
+                seen.insert(feature.as_str(), ());
+            }
             for feature in dep.features.iter() {
-                features.push(feature.clone_in(alloc));
+                if seen.insert(feature.as_str(), ()).is_none() {
+                    features.push(feature.clone_in(alloc));
+                }
             }
         }
-        let package = match &from.package {
-            Some(package) => package.clone_in(alloc),
-            None => dep.key.clone_in(alloc),
-        };
+        if dep.workspace && dep.package.as_ref().is_some_and(|name| name != package) {
+            return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package named by the workspace dependency" });
+        }
         let default_features = match dep.workspace {
-            true => from.default_features.unwrap_or(true),
+            true => dep.default_features.or(from.default_features).unwrap_or(true),
             false => dep.default_features.unwrap_or(true),
         };
         let artifact_kinds = match (&dep.artifact, dep.workspace) {
@@ -1602,7 +1893,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         let artifact = match artifact_kinds {
             Some(raw_kinds) => {
-                let mut kinds = Vec::with_capacity_in(raw_kinds.len(), alloc);
+                let mut kinds = Vec::with_capacity_in(raw_kinds.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
                 for k in raw_kinds.iter() {
                     kinds.push(k.clone_in(alloc));
                 }
@@ -1624,7 +1915,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         Ok(Dependency {
             name: dep.key.clone_in(alloc),
-            package,
+            package: package.clone_in(alloc),
             kind: dep.kind,
             target: dep.target.as_ref().map(|s| s.clone_in(alloc)),
             source,
@@ -1648,7 +1939,7 @@ fn dep_path<'a>(
 ) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
     let (path, base) = match dep.workspace {
         false => (dep.path.as_ref(), dir),
-        true => match ws.and_then(|ws| ws.dependencies.iter().find(|it| it.key == dep.key)) {
+        true => match ws.and_then(|ws| ws.dependency(dep.key.as_str())) {
             Some(entry) => (entry.path.as_ref(), root_dir),
             None => return Err(LayoutError::NotInherited { at: dep.span, key: "dependencies" }),
         },
@@ -1688,8 +1979,8 @@ fn file<'a>(dir: &str, name: &str, alloc: Alloc<'a>) -> Text<'a> {
 /// `rel` joined to `dir` and normalized (`.` dropped, `..` taking a component off), as cargo
 /// normalizes paths without reading the file system; `None` when it leaves the anchor or is
 /// absolute.
-fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
-    if rel.starts_with('/') {
+pub(crate) fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
+    if !relative_path(rel) {
         return None;
     }
     let mut out = String::from_str_in(dir, alloc);
@@ -1714,57 +2005,24 @@ fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
     Some(out)
 }
 
+/// Reject platform-specific roots on every host, including drive prefixes exposed
+/// by normalization or by joining one component at a time.
+pub(crate) fn relative_path(path: &str) -> bool {
+    !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path.split('/').any(|part| matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
+}
+
 /// The directory above `dir`; `None` for the anchor.
-fn parent<'a>(dir: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
+fn parent(dir: &str) -> Option<&str> {
     if dir.is_empty() {
         return None;
     }
-    Some(String::from_str_in(&dir[..dir.rfind('/').unwrap_or(0)], alloc))
+    Some(dir.rsplit_once('/').map_or("", |(up, _)| up))
 }
 
 /// Whether `path` is `dir` or under it.
 fn within(path: &str, dir: &str) -> bool {
     dir.is_empty() || path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
-}
-
-/// cargo's `is_excluded`: under an `exclude` entry and under no `members` entry (each read as a
-/// path, not a glob), both relative to the root `root`.
-fn excluded(ws: &RawWorkspace<'_>, root: &str, dir: &str) -> bool {
-    let under = |entry: &str| under_entry(root, entry, dir);
-    let excluded = ws.exclude.iter().any(|entry| under(entry));
-    let member = ws.members.as_ref().is_some_and(|members| members.iter().any(|(entry, _)| under(entry)));
-    excluded && !member
-}
-
-/// Whether `dir` is under `root/entry`, comparing components, without allocating.
-fn under_entry(root: &str, entry: &str, dir: &str) -> bool {
-    // Walk `root/entry` component by component against `dir`'s, `.` skipped and `..` popping;
-    // an entry that leaves the anchor covers nothing.
-    let mut want: [&str; 64] = [""; 64];
-    let mut len = 0usize;
-    for part in root.split('/').chain(entry.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if len == 0 {
-                    return false;
-                }
-                len -= 1;
-            }
-            part => {
-                if len == want.len() {
-                    return false;
-                }
-                want[len] = part;
-                len += 1;
-            }
-        }
-    }
-    let mut parts = dir.split('/').filter(|p| !p.is_empty());
-    for expected in &want[..len] {
-        if parts.next() != Some(*expected) {
-            return false;
-        }
-    }
-    true
 }

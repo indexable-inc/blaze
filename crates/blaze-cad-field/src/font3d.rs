@@ -395,13 +395,15 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     "ASCII A-Z, a-z, 0-9, space, or punctuation -_.,:/+=#()!?*%'&",
                 ));
             };
-            char_count = char_count.saturating_add(1);
-            stroke_count = stroke_count.saturating_add(strokes.len());
+            char_count = char_count.checked_add(1).ok_or_else(|| bad("text", Value::Count(u64::from(char_count) + 1), "at most u32::MAX glyphs"))?;
+            stroke_count = stroke_count.checked_add(strokes.len()).ok_or_else(|| bad("text", Value::Count(u64::MAX), "addressable stroke count"))?;
         }
         if stroke_count == 0 {
             return Err(bad("text", Value::Count(0), "at least one non-space glyph"));
         }
-        let stroke_u64 = u64::try_from(stroke_count).unwrap_or(u64::MAX);
+        let Ok(stroke_u64) = u64::try_from(stroke_count) else {
+            return Err(bad("text", Value::Count(u64::MAX), "at most u64::MAX strokes"));
+        };
         if stroke_u64 > u64::from(self.limits().most_copies) {
             return Err(bad(
                 "text",
@@ -426,23 +428,29 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let x_offset = if o.center { -0.5 * total_w_m + 0.5 * s_m } else { 0.5 * s_m };
         let y_offset = if o.center { -0.5 * inner_h } else { 0.5 * s_m };
 
-        let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(stroke_count) };
+        if core::alloc::Layout::array::<Solid<Exact>>(stroke_count).is_err() {
+            return Err(bad("text", Value::Count(stroke_u64), "addressable stroke array"));
+        }
+        let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(stroke_count)? };
         let mut cursor_x = x_offset;
 
         for ch in o.text.chars() {
             let Some(strokes) = glyph_strokes(ch) else {
-                continue;
+                return Err(bad("text", Value::Count(u64::from(u32::from(ch))), "a supported glyph"));
             };
-            for &(a, b) in strokes {
-                let x0 = cursor_x + f64::from(a[0]) * unit;
-                let y0 = y_offset + f64::from(a[1]) * unit;
-                let x1 = cursor_x + f64::from(b[0]) * unit;
-                let y1 = y_offset + f64::from(b[1]) * unit;
+            for &([ax, ay], [bx, by]) in strokes {
+                let x0 = cursor_x + f64::from(ax) * unit;
+                let y0 = y_offset + f64::from(ay) * unit;
+                let x1 = cursor_x + f64::from(bx) * unit;
+                let y1 = y_offset + f64::from(by) * unit;
                 let dx = x1 - x0;
                 let dy = y1 - y0;
                 let seg_len = blaze_math::hypot(dx, dy);
                 let mx = 0.5 * (x0 + x1);
                 let my = 0.5 * (y0 + y1);
+                if ![mx, my, seg_len + s_m].iter().all(|x| crate::placement::fits_grid(*x * 1e9)) {
+                    return Err(bad("text", Value::Count(u64::from(char_count)), "glyph coordinates and widths within the nanometre grid"));
+                }
 
                 let piece = if seg_len <= 1e-9 {
                     let cyl = self.cylinder(CylinderOpts {
@@ -467,7 +475,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     let shift = Placement::shift(Length::m(mx), Length::m(my), Length::ZERO);
                     self.place(bar, shift.then_after(&rot))?
                 };
-                with alloc = self.alloc() { pieces.push(piece) };
+                with alloc = self.alloc() { pieces.try_push(piece).map_err(|err| err.why)? };
             }
             cursor_x += advance_m;
         }

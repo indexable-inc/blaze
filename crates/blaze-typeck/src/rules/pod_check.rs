@@ -11,7 +11,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_ty::pod_ty::{
     ByteRange, LayoutByteMap, NoPaddingProof, PodProof, PodViolation, SafeTransmuteProof,
     TransmuteViolation, ValidByteRanges, ZeroableProof, check_no_padding_layout, check_pod_layout,
@@ -53,6 +53,8 @@ pub enum PodCheckError {
     MissingWorldData { adt: Option<ItemKey> },
     /// Caller's allocator refused memory while building layout maps.
     AllocFailed,
+    Allocation(crate::AllocationCause),
+    InvalidRangeList(List),
 }
 
 blaze_own::enum_from!(PodCheckError {
@@ -74,6 +76,8 @@ impl fmt::Display for PodCheckError {
             PodCheckError::MissingWorldData { adt } => {
                 write!(f, "POD layout check missing world definition for {adt:?}")
             }
+            PodCheckError::InvalidRangeList(list) => write!(f, "invalid POD pattern range list {list:?}"),
+            PodCheckError::Allocation(cause) => write!(f, "POD layout allocation failed: {cause}"),
             PodCheckError::AllocFailed => {
                 write!(f, "allocator refused memory during POD layout verification")
             }
@@ -209,7 +213,23 @@ pub fn check_safe_transmute_call_in<'a, 'w, W: World>(
         Ok(m) => m,
         Err(err) => return Ok(Err(err)),
     };
-    Ok(check_safe_transmute(&src_map, &dst_map).map_err(PodCheckError::from))
+    let proof = match check_safe_transmute(&src_map, &dst_map) {
+        Ok(proof) => proof,
+        Err(e) => return Ok(Err(PodCheckError::Transmute(e))),
+    };
+    // RestrictedMultiByte records only zero validity. Two unrelated ranges
+    // can agree on that bit while having disjoint sets of valid values.
+    if src != dst {
+        for c in dst_map.constraints() {
+            if matches!(c.kind, blaze_ty::pod_ty::ScalarConstraintKind::RestrictedMultiByte { .. }) {
+                return Ok(Err(PodCheckError::Transmute(TransmuteViolation::ScalarConstraintMismatch {
+                    offset: c.offset,
+                    len: c.len,
+                })));
+            }
+        }
+    }
+    Ok(Ok(proof))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -225,7 +245,7 @@ struct SubstNode<'w> {
 }
 
 /// One frame on the explicit iterative layout-construction work stack.
-enum BuildFrame<'a, 'w> {
+enum BuildFrame<'w> {
     Struct {
         types: PTys<'w>,
         fields: &'w [Field],
@@ -237,7 +257,6 @@ enum BuildFrame<'a, 'w> {
         has_interior_mut: bool,
         valid_range_restricted: bool,
         valid_range_nonzero: bool,
-        built: Vec<LayoutByteMap<'a>, Alloc<'a>>,
         subst: Option<usize>,
         pushed_subst: bool,
     },
@@ -245,7 +264,6 @@ enum BuildFrame<'a, 'w> {
         types: PTys<'w>,
         elems: &'w [PTy],
         next_elem: usize,
-        built: Vec<LayoutByteMap<'a>, Alloc<'a>>,
         subst: Option<usize>,
     },
     Array {
@@ -285,9 +303,12 @@ fn build_layout_iter<'a, 'w, W: World>(
     seed: Seed<'w>,
     alloc: Alloc<'a>,
 ) -> Result<Result<LayoutByteMap<'a>, PodCheckError>, Stop> {
-    let mut stack: Vec<BuildFrame<'a, 'w>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut substs: Vec<SubstNode<'w>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut active_adts: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut stack = crate::scratch_vec::<BuildFrame<'w>>(alloc);
+    let mut substs = crate::scratch_vec::<SubstNode<'w>>(alloc);
+    let mut active_adts = crate::scratch_vec::<ItemKey>(alloc);
+    // Postorder traversal leaves each aggregate's completed children at the
+    // end of one shared stack. Ancestors retain their earlier siblings.
+    let mut built = crate::scratch_vec::<LayoutByteMap<'a>>(alloc);
     let mut steps: usize = 0;
 
     let mut completed: Option<LayoutByteMap<'a>> = match seed {
@@ -341,9 +362,9 @@ fn build_layout_iter<'a, 'w, W: World>(
         if let Some(child_map) = completed.take() {
             let mut finished_frame = false;
             match stack.last_mut() {
-                Some(BuildFrame::Struct { built, .. } | BuildFrame::Tuple { built, .. }) => {
-                    if built.try_push(child_map).is_err() {
-                        return Ok(Err(PodCheckError::AllocFailed));
+                Some(BuildFrame::Struct { .. } | BuildFrame::Tuple { .. }) => {
+                    if let Err(r) = (with alloc = alloc { built.try_push(child_map) }) {
+                        return Ok(Err(PodCheckError::Allocation(r.why.into())));
                     }
                 }
                 Some(BuildFrame::Array { .. } | BuildFrame::Pat { .. }) => {
@@ -352,33 +373,33 @@ fn build_layout_iter<'a, 'w, W: World>(
                 }
                 None => break,
             }
-            if finished_frame
-                && let (Some(frame), Some(child_map)) = (stack.pop(), completed.take())
-            {
-                match frame {
-                    BuildFrame::Array { count } => {
-                        let arr = match LayoutByteMap::array_of(&child_map, count, alloc) {
-                            Ok(m) => m,
-                            Err(v) => return Ok(Err(PodCheckError::Pod(v))),
-                        };
-                        completed = Some(arr);
-                        continue;
+            if finished_frame {
+                if let (Some(frame), Some(child_map)) = (stack.pop(), completed.take()) {
+                    match frame {
+                        BuildFrame::Array { count } => {
+                            let arr = match LayoutByteMap::array_of(&child_map, count, alloc) {
+                                Ok(m) => m,
+                                Err(v) => return Ok(Err(PodCheckError::Pod(v))),
+                            };
+                            completed = Some(arr);
+                            continue;
+                        }
+                        BuildFrame::Pat { types: pat_types, ranges: pat_ranges, base_node } => {
+                            let restricted = match apply_pat_ranges(
+                                pat_types,
+                                pat_ranges,
+                                base_node,
+                                child_map,
+                                alloc,
+                            ) {
+                                Ok(m) => m,
+                                Err(e) => return Ok(Err(e)),
+                            };
+                            completed = Some(restricted);
+                            continue;
+                        }
+                        BuildFrame::Struct { .. } | BuildFrame::Tuple { .. } => {}
                     }
-                    BuildFrame::Pat { types: pat_types, ranges: pat_ranges, base_node } => {
-                        let restricted = match apply_pat_ranges(
-                            pat_types,
-                            pat_ranges,
-                            base_node,
-                            child_map,
-                            alloc,
-                        ) {
-                            Ok(m) => m,
-                            Err(e) => return Ok(Err(e)),
-                        };
-                        completed = Some(restricted);
-                        continue;
-                    }
-                    BuildFrame::Struct { .. } | BuildFrame::Tuple { .. } => {}
                 }
             }
         }
@@ -428,6 +449,21 @@ fn build_layout_iter<'a, 'w, W: World>(
         let Some(done) = stack.pop() else {
             break;
         };
+        let child_count = match &done {
+            BuildFrame::Struct { fields, .. } => fields.len(),
+            BuildFrame::Tuple { elems, .. } => elems.len(),
+            BuildFrame::Array { .. } | BuildFrame::Pat { .. } => {
+                return Ok(Err(PodCheckError::MissingWorldData { adt: None }));
+            }
+        };
+        let Some(start) = built.len().checked_sub(child_count) else {
+            return Ok(Err(PodCheckError::MissingWorldData { adt: None }));
+        };
+        let mut refs = crate::scratch_vec(alloc);
+        let collected = with alloc = alloc { refs.try_extend_from_iter(built.iter().skip(start)) };
+        if let Err(cause) = collected {
+            return Ok(Err(PodCheckError::Allocation(cause.into())));
+        }
         let assembled = match done {
             BuildFrame::Struct {
                 packed_max_align,
@@ -437,23 +473,12 @@ fn build_layout_iter<'a, 'w, W: World>(
                 has_interior_mut,
                 valid_range_restricted,
                 valid_range_nonzero,
-                built,
                 pushed_subst,
                 ..
             } => {
                 let _ = active_adts.pop();
                 if pushed_subst {
                     let _ = substs.pop();
-                }
-                let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
-                    match Vec::try_with_capacity_in(built.len(), alloc) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
-                    };
-                for m in built.iter() {
-                    if refs.try_push(m).is_err() {
-                        return Ok(Err(PodCheckError::AllocFailed));
-                    }
                 }
                 let mut map = match LayoutByteMap::from_fields_with_repr(
                     refs.as_slice(),
@@ -478,17 +503,7 @@ fn build_layout_iter<'a, 'w, W: World>(
                 }
                 map
             }
-            BuildFrame::Tuple { built, .. } => {
-                let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
-                    match Vec::try_with_capacity_in(built.len(), alloc) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
-                    };
-                for m in built.iter() {
-                    if refs.try_push(m).is_err() {
-                        return Ok(Err(PodCheckError::AllocFailed));
-                    }
-                }
+            BuildFrame::Tuple { .. } => {
                 match LayoutByteMap::from_fields(refs.as_slice(), false, false, alloc) {
                     Ok(m) => m,
                     Err(v) => return Ok(Err(PodCheckError::Pod(v))),
@@ -498,6 +513,8 @@ fn build_layout_iter<'a, 'w, W: World>(
                 return Ok(Err(PodCheckError::MissingWorldData { adt: None }));
             }
         };
+        drop(refs);
+        built.truncate(start);
         completed = Some(assembled);
     }
 
@@ -507,15 +524,14 @@ fn build_layout_iter<'a, 'w, W: World>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_pty<'a, 'w, W: World>(
     reads: &mut Reads<'w, 'a, W>,
     mut types: PTys<'w>,
     mut ty: PTy,
     mut subst: Option<usize>,
-    stack: &mut Vec<BuildFrame<'a, 'w>, Alloc<'a>>,
-    substs: &mut Vec<SubstNode<'w>, Alloc<'a>>,
-    active_adts: &mut Vec<ItemKey, Alloc<'a>>,
+    stack: &mut Vec<BuildFrame<'w>>,
+    substs: &mut Vec<SubstNode<'w>>,
+    active_adts: &mut Vec<ItemKey>,
     steps: &mut usize,
     alloc: Alloc<'a>,
 ) -> Result<Result<Option<LayoutByteMap<'a>>, PodCheckError>, Stop> {
@@ -623,15 +639,9 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                let built = match Vec::try_with_capacity_in(elems.len(), alloc) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
-                };
-                if stack
-                    .try_push(BuildFrame::Tuple { types, elems, next_elem: 0, built, subst })
-                    .is_err()
-                {
-                    return Ok(Err(PodCheckError::AllocFailed));
+                let frame = BuildFrame::Tuple { types, elems, next_elem: 0, subst };
+                if let Err(r) = (with alloc = alloc { stack.try_push(frame) }) {
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 return Ok(Ok(None));
             }
@@ -645,8 +655,8 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                if stack.try_push(BuildFrame::Array { count }).is_err() {
-                    return Ok(Err(PodCheckError::AllocFailed));
+                if let Err(r) = (with alloc = alloc { stack.try_push(BuildFrame::Array { count }) }) {
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 // Continue iteratively to dispatch `elem_ty` as the child of `BuildFrame::Array`.
                 ty = elem_ty;
@@ -658,13 +668,13 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                if stack.try_push(BuildFrame::Pat { types, ranges, base_node }).is_err() {
-                    return Ok(Err(PodCheckError::AllocFailed));
+                if let Err(r) = (with alloc = alloc { stack.try_push(BuildFrame::Pat { types, ranges, base_node }) }) {
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 ty = base_ty;
             }
             PNode::Adt(adt_key, args_list) => {
-                let args = types.list(args_list).ok().unwrap_or(&[]);
+                let args = types.list(args_list)?;
                 return open_adt_node(
                     reads,
                     adt_key,
@@ -705,16 +715,15 @@ fn dispatch_pty<'a, 'w, W: World>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn open_adt_node<'a, 'w, W: World>(
     reads: &mut Reads<'w, 'a, W>,
     adt: ItemKey,
     caller_types: PTys<'w>,
     args: &'w [PTy],
     parent_subst: Option<usize>,
-    stack: &mut Vec<BuildFrame<'a, 'w>, Alloc<'a>>,
-    substs: &mut Vec<SubstNode<'w>, Alloc<'a>>,
-    active_adts: &mut Vec<ItemKey, Alloc<'a>>,
+    stack: &mut Vec<BuildFrame<'w>>,
+    substs: &mut Vec<SubstNode<'w>>,
+    active_adts: &mut Vec<ItemKey>,
     alloc: Alloc<'a>,
 ) -> Result<Result<Option<LayoutByteMap<'a>>, PodCheckError>, Stop> {
     // Check `PhantomData<T>` lang item: always ZST align 1 with no runtime fields.
@@ -760,9 +769,7 @@ fn open_adt_node<'a, 'w, W: World>(
                 }
                 return Ok(Ok(Some(z)));
             };
-            let Some(fields) = def.fields.get(variant.fields.range()) else {
-                return Ok(Err(PodCheckError::MissingWorldData { adt: Some(adt) }));
-            };
+            let fields = def.checked_fields(variant)?;
             if fields.is_empty() {
                 let mut z = LayoutByteMap::zst(min_align, alloc);
                 if invalid_repr {
@@ -776,55 +783,40 @@ fn open_adt_node<'a, 'w, W: World>(
                 }
                 return Ok(Ok(Some(z)));
             }
-            if active_adts.try_push(adt).is_err() {
-                return Ok(Err(PodCheckError::AllocFailed));
+            if let Err(r) = (with alloc = alloc { active_adts.try_push(adt) }) {
+                return Ok(Err(PodCheckError::Allocation(r.why.into())));
             }
             let (child_subst, pushed_subst) = if !args.is_empty() {
                 let idx = substs.len();
-                if substs
-                    .try_push(SubstNode { caller_types, args, parent: parent_subst })
-                    .is_err()
-                {
+                let node = SubstNode { caller_types, args, parent: parent_subst };
+                if let Err(r) = (with alloc = alloc { substs.try_push(node) }) {
                     let _ = active_adts.pop();
-                    return Ok(Err(PodCheckError::AllocFailed));
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 (Some(idx), true)
             } else {
                 (None, false)
             };
-            let built = match Vec::try_with_capacity_in(fields.len(), alloc) {
-                Ok(v) => v,
-                Err(_) => {
-                    let _ = active_adts.pop();
-                    if pushed_subst {
-                        let _ = substs.pop();
-                    }
-                    return Ok(Err(PodCheckError::AllocFailed));
-                }
+            let frame = BuildFrame::Struct {
+                types: def.types,
+                fields,
+                next_field: 0,
+                packed_max_align,
+                min_align,
+                invalid_repr,
+                has_drop,
+                has_interior_mut,
+                valid_range_restricted,
+                valid_range_nonzero,
+                subst: child_subst,
+                pushed_subst,
             };
-            if stack
-                .try_push(BuildFrame::Struct {
-                    types: def.types,
-                    fields,
-                    next_field: 0,
-                    packed_max_align,
-                    min_align,
-                    invalid_repr,
-                    has_drop,
-                    has_interior_mut,
-                    valid_range_restricted,
-                    valid_range_nonzero,
-                    built,
-                    subst: child_subst,
-                    pushed_subst,
-                })
-                .is_err()
-            {
+            if let Err(r) = (with alloc = alloc { stack.try_push(frame) }) {
                 let _ = active_adts.pop();
                 if pushed_subst {
                     let _ = substs.pop();
                 }
-                return Ok(Err(PodCheckError::AllocFailed));
+                return Ok(Err(PodCheckError::Allocation(r.why.into())));
             }
             Ok(Ok(None))
         }
@@ -944,16 +936,19 @@ fn apply_pat_ranges<'a>(
     base_map: LayoutByteMap<'a>,
     alloc: Alloc<'a>,
 ) -> Result<LayoutByteMap<'a>, PodCheckError> {
-    let Ok(items) = types.list(ranges_list) else {
-        return Ok(base_map);
-    };
+    let invalid = || PodCheckError::Pod(PodViolation::UnsizedOrOpaque { field: 0 });
+    // Replacing the layout with a restricted scalar loses structural flags
+    // and marks every byte initialized. Neither is valid for e.g. a refined
+    // pointer or a const set of padded structs.
+    if base_map.flags() != Default::default() || base_map.first_padding_hole().is_some() {
+        return Err(invalid());
+    }
+    let items = types.list_slice(ranges_list).ok_or(PodCheckError::InvalidRangeList(ranges_list))?;
     if items.is_empty() {
-        return Ok(base_map);
+        return Err(invalid());
     }
     // Const-set patterns begin with a `PNode::Never` sentinel: treat conservatively as restricted.
-    if let Some(&first) = items.first()
-        && matches!(types.node(first), Ok(PNode::Never))
-    {
+    if items.first().is_some_and(|&first| matches!(types.node(first), Ok(PNode::Never))) {
         let sz = base_map.size_u32().map_err(PodCheckError::Pod)?;
         if sz == 0 {
             return Ok(base_map);
@@ -968,32 +963,31 @@ fn apply_pat_ranges<'a>(
         .map_err(PodCheckError::Pod);
     }
 
+    if items.len() % 2 != 0 {
+        return Err(invalid());
+    }
     // Range pattern pairs `(lo, hi)` over unsigned/signed scalar types.
-    if matches!(base_node, PNode::Uint(UintTy::U8)) && items.len().is_multiple_of(2) {
-        let mut parsed: Vec<ByteRange, Alloc<'a>> = Vec::new_in(alloc);
+    if matches!(base_node, PNode::Uint(UintTy::U8)) {
+        let mut parsed = crate::scratch_vec::<ByteRange>(alloc);
         let mut idx = 0usize;
         while let (Some(&lo_item), Some(&hi_item)) = (items.get(idx), items.get(idx + 1)) {
             let (Ok(PNode::ConstValue { bits: lo, .. }), Ok(PNode::ConstValue { bits: hi, .. })) =
                 (types.node(lo_item), types.node(hi_item))
             else {
-                return Ok(LayoutByteMap::restricted_byte(
-                    ValidByteRanges::ZERO_ONLY,
-                    blaze_ty::Ty::uint(blaze_ty::UintTy::U8),
-                    alloc,
-                ));
+                return Err(invalid());
             };
             let (Ok(lo8), Ok(hi8)) = (u8::try_from(lo), u8::try_from(hi)) else {
-                return Ok(LayoutByteMap::restricted_byte(
-                    ValidByteRanges::ZERO_ONLY,
-                    blaze_ty::Ty::uint(blaze_ty::UintTy::U8),
-                    alloc,
-                ));
+                return Err(invalid());
             };
-            if let Some(br) = ByteRange::new(lo8, hi8)
-                && parsed.try_push(br).is_err()
-            {
-                return Err(PodCheckError::AllocFailed);
-            }
+            // canonical_ranges joins runs touching opposite ends of the domain.
+            // Dropping the wrapping run would understate the source's possible bytes.
+            if let Some(br) = ByteRange::new(lo8, hi8) {
+                with alloc = alloc { parsed.try_push(br) }.map_err(|r| r.why)
+            } else {
+                with alloc = alloc {
+                    parsed.try_extend_from_slice(&[ByteRange { lo: lo8, hi: u8::MAX }, ByteRange { lo: 0, hi: hi8 }])
+                }
+            }.map_err(|cause| PodCheckError::Allocation(cause.into()))?;
             idx += 2;
         }
         if let Some(vr) = ValidByteRanges::from_ranges(parsed.as_slice()) {
@@ -1006,9 +1000,7 @@ fn apply_pat_ranges<'a>(
     }
 
     // Multi-byte integer range patterns (e.g. `u32 is 1..=u32::MAX` == NonZeroU32).
-    if let PNode::Uint(u) = base_node
-        && items.len().is_multiple_of(2)
-    {
+    if let PNode::Uint(u) = base_node {
         let (sz, al) = uint_size_align(u);
         let full_max: u128 = match sz {
             1 => u128::from(u8::MAX),
@@ -1020,31 +1012,22 @@ fn apply_pat_ranges<'a>(
         let mut covers_zero = false;
         let mut covers_all = false;
         let mut exact_nonzero = false;
-        if items.len() == 2
-            && let (Ok(PNode::ConstValue { bits: lo, .. }), Ok(PNode::ConstValue { bits: hi, .. })) =
-                (types.node(items[0]), types.node(items[1]))
-        {
-            if lo == 0 && hi >= full_max {
-                covers_all = true;
-            } else if lo == 1 && hi >= full_max {
-                exact_nonzero = true;
+        for pair in items.chunks_exact(2) {
+            let &[lo_item, hi_item] = pair else { return Err(invalid()) };
+            let (Ok(PNode::ConstValue { bits: lo, .. }), Ok(PNode::ConstValue { bits: hi, .. })) =
+                (types.node(lo_item), types.node(hi_item))
+            else {
+                return Err(invalid());
+            };
+            if lo > full_max || hi > full_max {
+                return Err(invalid());
             }
-            if lo == 0 {
+            if items.len() == 2 && hi == full_max {
+                covers_all = lo == 0;
+                exact_nonzero = lo == 1 && !u.is_arbitrary();
+            }
+            if lo == 0 || hi < lo {
                 covers_zero = true;
-            }
-        } else {
-            let mut idx = 0usize;
-            while let (Some(&lo_item), Some(&hi_item)) = (items.get(idx), items.get(idx + 1)) {
-                if let (
-                    Ok(PNode::ConstValue { bits: lo, .. }),
-                    Ok(PNode::ConstValue { bits: hi, .. }),
-                ) = (types.node(lo_item), types.node(hi_item))
-                    && lo == 0
-                    && hi >= lo
-                {
-                    covers_zero = true;
-                }
-                idx += 2;
             }
         }
         if covers_all {
@@ -1073,33 +1056,35 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// [`TypedFinding::PodInvariant`] for any violated layout or bit-validity requirement.
     pub(crate) fn pod_zeroable_adts(&mut self) -> Result<(), Stop> {
         let alloc = self.alloc;
-        let mut checked: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+        let mut checked = crate::zir::Guarded::new(blaze_hash::cap::Set::<ItemKey>::new(), alloc);
 
         // 1. Check ADTs named in parameter patterns (even if unused in the body).
         for &p in self.body.params {
-            let t = self.pat_ty[p.ix()];
+            let t = self.checked_pat_ty(p)?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if checked.iter().any(|&k| k == adt) {
+            let fresh = with alloc = alloc { checked.value_mut().try_insert(adt) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
+            if !fresh {
                 continue;
             }
-            checked.push(adt);
             let at = self.range_of(At::Pat(p));
             self.check_marked_pod_zeroable_adt(adt, at)?;
         }
 
         // 2. Check ADTs appearing as expression types (struct literals, tuple ctors, locals, returns).
         for i in 0..self.body.exprs.len() {
-            let e = ExprId(i as u32);
-            let t = self.expr_ty[e.ix()];
+            let e = ExprId(crate::table_index(i)?);
+            let t = self.checked_expr_ty(e)?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if checked.iter().any(|&k| k == adt) {
+            let fresh = with alloc = alloc { checked.value_mut().try_insert(adt) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
+            if !fresh {
                 continue;
             }
-            checked.push(adt);
             let at = self.range_of(At::Expr(e));
             self.check_marked_pod_zeroable_adt(adt, at)?;
         }
@@ -1111,34 +1096,50 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !attrs.is_pod() && !attrs.is_zeroable() {
             return Ok(());
         }
-        let alloc = self.alloc;
-        if attrs.is_pod()
-            && let Err(PodCheckError::Pod(violation)) = check_pod_adt_in(&mut self.reads, adt, alloc)?
-        {
-            self.typed_findings.push(TypedFinding::PodInvariant {
-                adt,
-                kind: PodAttrKind::Pod,
-                violation,
-                at,
-            });
-        }
-        if attrs.is_zeroable()
-            && let Err(PodCheckError::Pod(violation)) =
-                check_zeroable_adt_in(&mut self.reads, adt, alloc)?
-        {
-            self.typed_findings.push(TypedFinding::PodInvariant {
-                adt,
-                kind: PodAttrKind::Zeroable,
-                violation,
-                at,
-            });
+        // Both markers require a complete layout. A partial walk proves neither.
+        let layout = match build_adt_layout_in(&mut self.reads, adt, self.alloc)? {
+            Ok(layout) => Ok(layout),
+            Err(PodCheckError::Pod(v)) => Err(v),
+            Err(PodCheckError::DepthLimitExceeded { .. } | PodCheckError::StepLimitExceeded) => {
+                return Err(CheckError::Limit(crate::error::Limit::Steps).into());
+            }
+            Err(PodCheckError::MissingWorldData { adt: missing }) => {
+                let question = crate::world::Question::Adt(missing.unwrap_or(adt));
+                return Err(CheckError::Malformed(crate::error::Malformed::NoRecord(question)).into());
+            }
+            Err(PodCheckError::InvalidRangeList(list)) => {
+                return Err(CheckError::Malformed(crate::error::Malformed::List {
+                    column: "types.lists", start: list.start, len: list.len,
+                }).into());
+            }
+            Err(PodCheckError::Allocation(cause)) => return Err(crate::error::table_alloc(cause.into()).into()),
+            Err(PodCheckError::AllocFailed) => return Err(CheckError::Limit(crate::error::Limit::Table).into()),
+            Err(PodCheckError::Transmute(_)) => {
+                return Err(CheckError::Unported("ADT layout returned a transmute violation").into());
+            }
+        };
+        for (enabled, kind) in [(attrs.is_pod(), PodAttrKind::Pod), (attrs.is_zeroable(), PodAttrKind::Zeroable)] {
+            if !enabled {
+                continue;
+            }
+            let verdict = match &layout {
+                Ok(map) => match kind {
+                    PodAttrKind::Pod => check_pod_layout(map).map(|_| ()),
+                    PodAttrKind::Zeroable => check_zeroable_layout(map).map(|_| ()),
+                },
+                Err(violation) => Err(*violation),
+            };
+            if let Err(violation) = verdict {
+                self.typed_findings.try_push(TypedFinding::PodInvariant { adt, kind, violation, at })
+                    .map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
         Ok(())
     }
 }
 
 #[inline]
-const fn uint_size_align(u: UintTy) -> (u32, u32) {
+fn uint_size_align(u: UintTy) -> (u32, u32) {
     match u {
         UintTy::U8 => (1, 1),
         UintTy::U16 => (2, 2),
@@ -1147,14 +1148,14 @@ const fn uint_size_align(u: UintTy) -> (u32, u32) {
         UintTy::U128 => (16, 16),
         UintTy::Usize => (TARGET_PTR_SIZE, TARGET_PTR_SIZE),
         UintTy::Bits(w) => {
-            let b = UintTy::Bits(w).storage_bytes(64) as u32;
+            let b = u32::from(UintTy::Bits(w).storage_bytes(64));
             (b, b)
         }
     }
 }
 
 #[inline]
-const fn int_size_align(i: IntTy) -> (u32, u32) {
+fn int_size_align(i: IntTy) -> (u32, u32) {
     match i {
         IntTy::I8 => (1, 1),
         IntTy::I16 => (2, 2),
@@ -1163,7 +1164,7 @@ const fn int_size_align(i: IntTy) -> (u32, u32) {
         IntTy::I128 => (16, 16),
         IntTy::Isize => (TARGET_PTR_SIZE, TARGET_PTR_SIZE),
         IntTy::Bits(w) => {
-            let b = IntTy::Bits(w).storage_bytes(64) as u32;
+            let b = u32::from(IntTy::Bits(w).storage_bytes(64));
             (b, b)
         }
     }
@@ -1382,12 +1383,12 @@ mod tests {
         fx.set_attrs(with_ptr, TypeAttrs(TypeAttrs::REPR_C));
 
         // 5. Drop impl -> DropGlue.
-        let drop_tr = fx.tr("Drop", 1, std::vec::Vec::new(), &[]);
+        let drop_tr = fx.tr("Drop", 1, Default::default(), &[]);
         fx.lang(LangItem::Drop, drop_tr);
         let droppable = fx.strukt("Droppable", 0, &[("x", u32_)]);
         fx.set_attrs(droppable, TypeAttrs(TypeAttrs::REPR_C));
         let droppable_ty = Fx::adt(&mut fx, droppable, &[]);
-        fx.imp("DropForDroppable", 0, droppable_ty, Some((drop_tr, &[])), &[], std::vec::Vec::new());
+        fx.imp("DropForDroppable", 0, droppable_ty, Some((drop_tr, &[])), &[], Default::default());
 
         // 6. `#[non_exhaustive]` enum -> NonExhaustiveEnum.
         let (non_ex, _) = fx.enum_("Status", 0, &[("Ok", &[]), ("Err", &[])]);
@@ -1411,13 +1412,13 @@ mod tests {
         let mut cur_ty = u32_;
         let mut deep_adt = padded;
         for i in 0..35u32 {
-            let name = std::format!("Deep{i}");
+            let name = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "Deep{i}");
             let s = fx.strukt(&name, 0, &[("inner", cur_ty)]);
             fx.set_attrs(s, TypeAttrs(TypeAttrs::REPR_C));
             cur_ty = Fx::adt(&mut fx, s, &[]);
             deep_adt = s;
         }
-
+        fx.set_attrs(deep_adt, TypeAttrs(TypeAttrs::REPR_C | TypeAttrs::POD | TypeAttrs::ZEROABLE));
         fx.finish();
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1434,7 +1435,7 @@ mod tests {
 
         let pad_err = check_pod_adt(&fx, padded, alloc).expect("check").unwrap_err();
         assert_eq!(pad_err, PodCheckError::Pod(PodViolation::PaddingHole { offset: 1, len: 3 }));
-        let pad_msg = std::format!("{pad_err}");
+        let pad_msg = blaze_own::format_in!(alloc, "{pad_err}");
         assert!(pad_msg.contains("3-byte") && pad_msg.contains("offset 1") && pad_msg.contains("_pad: [u8; 3]"), "pad msg: {pad_msg}");
         // Padded struct is still Zeroable!
         assert!(check_zeroable_adt(&fx, padded, alloc).expect("check").is_ok());
@@ -1521,6 +1522,48 @@ mod tests {
         assert!(matches!(
             check_pod_adt(&fx, deep_adt, alloc).expect("check"),
             Err(PodCheckError::DepthLimitExceeded { .. })
+        ));
+
+        let mut body = crate::fixture::Bb::new();
+        let root = body.bool();
+        let mut cx = crate::InferCtx::new_in(alloc);
+        let mut machine = Machine::new_in(
+            body.view(ItemKey(42), root), Reads::new_in(&fx, alloc), &mut cx, crate::machine::Plant::None, alloc,
+        ).unwrap();
+        assert_eq!(
+            machine.check_marked_pod_zeroable_adt(deep_adt, Range::default()),
+            Err(Stop::Error(CheckError::Limit(crate::error::Limit::Steps)))
+        );
+    }
+
+    #[test]
+    fn safe_transmute_requires_all_source_values_to_fit_the_destination() {
+        let mut fx = Fx::new();
+        let byte = fx.u8();
+        let word = fx.u32();
+        let a = fx.t.pattern(word, word, 32, &[(1, 3)]).unwrap();
+        let b = fx.t.pattern(word, word, 32, &[(4, 6)]).unwrap();
+        let wrapping = fx.t.pattern(byte, byte, 8, &[(254, 1), (10, 11)]).unwrap();
+        let middle = fx.t.pattern(byte, byte, 8, &[(10, 11)]).unwrap();
+        let ptr = fx.ty(PNode::Ptr(Mutbl::Not, byte));
+        let wide = fx.usize();
+        let refined_ptr = fx.t.pattern(ptr, wide, 64, &[(1, 3)]).unwrap();
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+        let view = fx.t.view();
+        assert!(matches!(
+            check_safe_transmute_call(&fx, view, refined_ptr, wide, alloc).unwrap(),
+            Err(PodCheckError::Pod(PodViolation::UnsizedOrOpaque { .. }))
+        ));
+        assert!(check_safe_transmute_call(&fx, view, a, a, alloc).unwrap().is_ok());
+        assert!(matches!(
+            check_safe_transmute_call(&fx, view, a, b, alloc).unwrap(),
+            Err(PodCheckError::Transmute(TransmuteViolation::ScalarConstraintMismatch { .. }))
+        ));
+        assert!(check_safe_transmute_call(&fx, view, middle, wrapping, alloc).unwrap().is_ok());
+        assert!(matches!(
+            check_safe_transmute_call(&fx, view, wrapping, middle, alloc).unwrap(),
+            Err(PodCheckError::Transmute(TransmuteViolation::InvalidBitPattern { .. }))
         ));
     }
 

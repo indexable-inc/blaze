@@ -78,7 +78,7 @@ fn tier_class(error: blaze_tier::TierError) -> String {
 /// block, row or offset number.
 fn variant(value: &dyn core::fmt::Debug) -> String {
     let shown = format!("{value:?}");
-    shown[..shown.find(['(', ' ', '{']).unwrap_or(shown.len())].to_owned()
+    shown.split_once(['(', ' ', '{']).map_or(shown.as_str(), |(name, _)| name).to_owned()
 }
 
 #[cfg(test)]

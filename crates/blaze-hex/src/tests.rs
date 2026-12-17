@@ -2,7 +2,6 @@
 //! vector path against the scalar one, and the round trip as a property.
 
 use core::fmt::Write as _;
-use std::{format, string::String as StdString, vec, vec::Vec as StdVec};
 
 use blaze_own::Alloc;
 use blaze_sim::{Config, check};
@@ -15,13 +14,12 @@ fn heap() -> Alloc<'static> {
 }
 
 /// What `{:02x}` writes of each byte: the reference the copies used.
-fn reference(bytes: &[u8]) -> StdString {
-    bytes.iter().map(|it| format!("{it:02x}")).collect()
-}
-
-fn enc(bytes: &[u8]) -> StdString {
-    let mut out = vec![0u8; 2 * bytes.len()];
-    StdString::from(encode_into(bytes, &mut out).unwrap())
+fn reference(bytes: &[u8]) -> String<Alloc<'static>> {
+    let mut text = String::new_in(heap());
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
 }
 
 #[test]
@@ -36,11 +34,13 @@ fn rfc_4648_section_10_vectors() {
         ("foobar", "666f6f626172"),
     ];
     for (plain, lower) in vectors {
-        assert_eq!(enc(plain.as_bytes()), lower, "{plain:?}");
-        let mut out = vec![0u8; 2 * plain.len()];
-        assert_eq!(encode_upper_into(plain.as_bytes(), &mut out).unwrap(), lower.to_uppercase());
+        let mut out = [0u8; 12];
+        assert_eq!(encode_into(plain.as_bytes(), &mut out).unwrap(), lower, "{plain:?}");
+        let mut upper = String::from_str_in(lower, heap());
+        upper.as_mut_str().make_ascii_uppercase();
+        assert_eq!(encode_upper_into(plain.as_bytes(), &mut out).unwrap(), upper.as_str());
         assert_eq!(decode_in(lower.as_bytes(), heap()).unwrap().as_slice(), plain.as_bytes());
-        assert_eq!(decode_in(lower.to_uppercase().as_bytes(), heap()).unwrap().as_slice(), plain.as_bytes());
+        assert_eq!(decode_in(upper.as_bytes(), heap()).unwrap().as_slice(), plain.as_bytes());
         assert_eq!(encode_in(plain.as_bytes(), heap()).as_str(), lower);
         assert_eq!(encoded_len(plain.len()), Some(lower.len()));
     }
@@ -67,12 +67,66 @@ fn digits_bytes_and_integers() {
 
 #[test]
 fn an_array_encodes_to_its_str_on_the_stack() {
-    let digest: [u8; 20] = core::array::from_fn(|at| (at * 13) as u8);
+    let mut digest = [0u8; 20];
+    for (at, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::try_from(at * 13).unwrap();
+    }
     let mut place = [0u8; 40];
     let text = encode_array_str(&digest, &mut place);
     assert_eq!(text, reference(&digest));
     let mut place = [0u8; 8];
     assert_eq!(encode_array_str(&[0xde, 0xad, 0xbe, 0xef], &mut place), "deadbeef");
+}
+
+#[test]
+fn malformed_input_allocates_nothing() {
+    let alloc = blaze_own::testing::Counting::new(heap());
+    for text in [b"012345x7", b"0123456x"] {
+        assert!(decode_in(text, &alloc).is_err());
+    }
+    assert_eq!(decode_in(b"001", &alloc).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
+    for byte in 0x80u8..=0xff {
+        for (at, text) in [(0, [byte, b'0']), (1, [b'0', byte])] {
+            let error = DecodeError::NotADigit { at, byte };
+            assert_eq!(decode_in(&text, &alloc).map(|_| ()), Err(error));
+            assert_eq!(decode_into(&text, &mut [0]), Err(error));
+            assert_eq!(decode_array::<1>(&text), Err(error));
+            assert_eq!(decode_lower_array::<1>(&text), Err(error));
+        }
+    }
+    assert_eq!(alloc.allocations(), 0);
+}
+
+#[test]
+fn fixed_decodes_require_exact_pairs_and_slice_decodes_preserve_the_tail() {
+    assert_eq!(encoded_len(usize::MAX / 2), Some(usize::MAX - 1));
+    assert_eq!(encoded_len(usize::MAX / 2 + 1), None);
+    assert_eq!(decode_array::<0>(b""), Ok([]));
+    assert_eq!(decode_array::<0>(b"00"), Err(DecodeError::Length { expected: 0, actual: 2 }));
+    assert_eq!(decode_lower_array::<1>(b"abcd"), Err(DecodeError::Length { expected: 2, actual: 4 }));
+    let mut out = [0x55; 2];
+    assert_eq!(decode_into(b"abc", &mut out), Err(DecodeError::OddLength { len: 3 }));
+    assert_eq!(
+        decode_into(b"abcdef", &mut out),
+        Err(DecodeError::OutputTooSmall(OutputTooSmall { need: 3, have: 2 }))
+    );
+    assert_eq!(out, [0x55; 2]);
+    assert_eq!(decode_into(b"aB", &mut out), Ok(1));
+    assert_eq!(out, [0xab, 0x55]);
+    assert_eq!(decode_into(b"aBcD", &mut out), Ok(2));
+    assert_eq!(out, [0xab, 0xcd]);
+}
+
+#[test]
+fn decoded_storage_releases_bytes() {
+    let alloc = blaze_own::testing::Counting::new(heap());
+    {
+        let bytes: Result<blaze_own::Vec<u8, _>, DecodeError> = decode_in(b"aB", &alloc);
+        let bytes = bytes.unwrap();
+        assert_eq!(bytes.as_slice(), &[0xab]);
+        assert_eq!(alloc.live(), 1);
+    }
+    alloc.assert_empty();
 }
 
 #[test]
@@ -84,6 +138,8 @@ fn every_refusal_names_its_offset() {
     );
     assert_eq!(decode_array::<2>(b"0a0"), Err(DecodeError::Length { expected: 4, actual: 3 }));
     assert_eq!(decode_array::<2>(b"0a0 "), Err(DecodeError::NotADigit { at: 3, byte: b' ' }));
+    assert_eq!(decode_into(b"0\xff", &mut [0]), Err(DecodeError::NotADigit { at: 1, byte: 0xff }));
+    assert_eq!(decode_lower_array::<1>("é".as_bytes()), Err(DecodeError::NotADigit { at: 0, byte: 0xc3 }));
     assert_eq!(decode_lower_array::<2>(b"0a0B"), Err(DecodeError::NotADigit { at: 3, byte: b'B' }));
     assert_eq!(decode_array::<2>(b"0a0B"), Ok([0x0a, 0x0b]));
     let mut small = [0u8; 1];
@@ -98,10 +154,12 @@ fn every_refusal_names_its_offset() {
 #[test]
 fn display_and_comparison_write_nothing_extra() {
     let digest = [0xa5u8; 40];
-    let mut text = StdString::new();
+    let mut text = String::new_in(heap());
     write!(text, "{}", Hex(&digest)).unwrap();
     assert_eq!(text, reference(&digest));
-    assert_eq!(format!("{:?}", Hex(&[0x00, 0xff])), "00ff");
+    text.clear();
+    write!(text, "{:?}", Hex(&[0x00, 0xff])).unwrap();
+    assert_eq!(text.as_str(), "00ff");
     assert!(is_encoding("000fa5ff", &[0x00, 0x0f, 0xa5, 0xff]));
     assert!(!is_encoding("000FA5FF", &[0x00, 0x0f, 0xa5, 0xff]));
     assert!(!is_encoding("0fa5ff", &[0x00, 0x0f, 0xa5, 0xff]));
@@ -112,10 +170,15 @@ fn display_and_comparison_write_nothing_extra() {
 /// the last digit, and an append after text already there.
 #[test]
 fn a_checksum_is_its_digits_and_nothing_else() {
-    let checksum = "75".repeat(32);
-    assert_eq!(decode_array::<32>(checksum.as_bytes()), Ok([0x75; 32]));
-    assert_eq!(decode_array::<32>(format!("+5{}", &checksum[2..]).as_bytes()), Err(DecodeError::NotADigit { at: 0, byte: b'+' }));
-    assert_eq!(decode_array::<32>(format!(" 5{}", &checksum[2..]).as_bytes()), Err(DecodeError::NotADigit { at: 0, byte: b' ' }));
+    let mut checksum = [0u8; 64];
+    for pair in checksum.chunks_exact_mut(2) {
+        pair.copy_from_slice(b"75");
+    }
+    assert_eq!(decode_array::<32>(&checksum), Ok([0x75; 32]));
+    for byte in [b'+', b' '] {
+        checksum[0] = byte;
+        assert_eq!(decode_array::<32>(&checksum), Err(DecodeError::NotADigit { at: 0, byte }));
+    }
     assert_eq!(decode_array::<1>(b"g0"), Err(DecodeError::NotADigit { at: 0, byte: b'g' }));
     assert!(!is_encoding("000fa5fe", &[0x00, 0x0f, 0xa5, 0xff]));
     let mut appended = String::new_in(heap());
@@ -130,7 +193,7 @@ fn decode_reference<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     if text.len() != 2 * N {
         return None;
     }
-    let digit = |it: u8| (it as char).to_digit(16).map(|it| it as u8);
+    let digit = |it: u8| char::from(it).to_digit(16).map(|digit| u8::try_from(digit).unwrap());
     let mut out = [0; N];
     for (at, pair) in text.chunks_exact(2).enumerate() {
         out[at] = (digit(pair[0])? << 4) | digit(pair[1])?;
@@ -161,7 +224,7 @@ fn decode_lower_reference<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
 #[test]
 fn decodes_as_the_copies_did() {
     check(Config::DEFAULT, |tape| {
-        let text: StdVec<u8> = tape.vec(0..=19, "text", |tape| match tape.below(2, "kind") {
+        let text = tape.vec(0..=19, "text", |tape| match tape.below(2, "kind") {
             0 => *tape.one_of(b"09afAFg+", "digit or near one"),
             _ => tape.int::<u8>("any byte"),
         });
@@ -174,15 +237,18 @@ fn decodes_as_the_copies_did() {
 /// The vector path is its scalar twin at every length and alignment around the 16-byte blocks.
 #[test]
 fn the_vector_path_is_the_scalar_one() {
-    let bytes: StdVec<u8> = (0..=255u8).chain(0..=255u8).collect();
+    let mut bytes = [0u8; 512];
+    for (at, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::try_from(at % 256).unwrap();
+    }
     for start in 0..17 {
         for len in [0, 1, 15, 16, 17, 31, 32, 33, 100, 255, 256, 257, 495] {
             let input = &bytes[start..start + len];
-            let mut vector = vec![0u8; 2 * len];
-            let mut scalar = vec![0u8; 2 * len];
-            encode_into(input, &mut vector).unwrap();
-            encode_scalar(input, &mut scalar);
-            assert_eq!(vector, scalar, "start {start}, len {len}");
+            let mut vector = [0u8; 2 * 495];
+            let mut scalar = [0u8; 2 * 495];
+            let encoded = encode_into(input, &mut vector[..2 * len]).unwrap();
+            encode_scalar(input, &mut scalar[..2 * len]);
+            assert_eq!(encoded.as_bytes(), &scalar[..2 * len], "start {start}, len {len}");
         }
     }
 }
@@ -191,14 +257,17 @@ fn the_vector_path_is_the_scalar_one() {
 #[test]
 fn property_round_trip() {
     check(Config::DEFAULT, |tape| {
-        let bytes: StdVec<u8> = tape.bytes(0..=99, "bytes");
-        let lower = enc(&bytes);
+        let bytes = tape.bytes(0..=99, "bytes");
+        let mut out = [0u8; 2 * 99];
+        let lower = encode_into(&bytes, &mut out).unwrap();
         assert_eq!(lower, reference(&bytes));
-        assert!(is_encoding(&lower, &bytes));
+        assert!(is_encoding(lower, &bytes));
         assert_eq!(decode_in(lower.as_bytes(), heap()).unwrap().as_slice(), bytes.as_slice());
-        let upper = lower.to_uppercase();
-        assert_eq!(decode_in(upper.as_bytes(), heap()).unwrap().as_slice(), bytes.as_slice());
-        if let Some(first) = bytes.first_chunk::<8>() {
+        let upper = &mut out[..2 * bytes.len()];
+        upper.make_ascii_uppercase();
+        assert_eq!(decode_in(upper, heap()).unwrap().as_slice(), bytes.as_slice());
+        if let Some(prefix) = bytes.get(..8) {
+            let first: &[u8; 8] = prefix.try_into().unwrap();
             let text: [u8; 16] = encode_array(first);
             assert_eq!(decode_lower_array::<8>(&text), Ok(*first));
             assert_eq!(decode_u64(&text), Ok(u64::from_be_bytes(*first)));
@@ -213,15 +282,23 @@ fn property_round_trip() {
 #[test]
 fn the_oracle_catches_swapped_nibbles() {
     blaze_sim::control(Config::cases(128), false, true, "round trip", |tape, plant| {
-        let bytes: StdVec<u8> = tape.bytes(1..=16, "bytes");
-        let mut text = enc(&bytes).into_bytes();
+        let bytes = tape.bytes(1..=16, "bytes");
+        let mut text = [0u8; 32];
+        let text = &mut text[..2 * bytes.len()];
+        assert_eq!(encode_into(&bytes, text).unwrap().len(), 2 * bytes.len());
         if plant {
             text.chunks_exact_mut(2).for_each(|pair| pair.swap(0, 1));
         }
-        let mut got = vec![0u8; bytes.len()];
-        let n = decode_into(&text, &mut got).map_err(|e| blaze_sim::Broke::Harness(format!("{e}")))?;
+        let mut got = [0u8; 16];
+        let n = decode_into(text, &mut got).map_err(|error| {
+            let mut message = String::new_in(heap());
+            write!(message, "{error}").unwrap();
+            blaze_sim::Broke::Harness(message.as_str().into())
+        })?;
         if got[..n] != bytes[..] {
-            return Err(blaze_sim::Broke::Oracle(format!("round trip: {bytes:02x?} came back {:02x?}", &got[..n])));
+            let mut message = String::new_in(heap());
+            write!(message, "round trip: {bytes:02x?} came back {:02x?}", &got[..n]).unwrap();
+            return Err(blaze_sim::Broke::oracle(message.as_str()));
         }
         Ok(())
     });

@@ -124,17 +124,31 @@ pub(in crate::posix::io) use crate::linux::fdctl::{
 };
 
 #[cfg(target_os = "macos")]
-pub use on_macos::*;
+pub(in crate::posix::io) use on_macos::sys_fd;
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::posix::io) use on_macos::{
+    F_BARRIERFSYNC, F_DUPFD_CLOEXEC, F_FULLFSYNC, F_GLOBAL_NOCACHE, F_NOCACHE, F_PREALLOCATE,
+    F_PUNCHHOLE, F_RDADVISE, F_RDAHEAD,
+};
+#[cfg(target_os = "macos")]
+pub use on_macos::{
+    AllocateFlags, AllocateFlagsDomain, CWD, F_GETPATH, Fstore, IoPolicy, IoScope, IoSlice,
+    IoSliceMut, OpenFlags, OpenFlagsDomain, OwnedFd, PosMode, Radvisory, Whence, barrier_fsync,
+    close, fcntl_getpath, fsync, ftruncate, full_fsync, get_io_policy, lseek, openat, pread,
+    pread_uninit, preallocate, punch_hole, pwrite, read, read_advise, set_global_no_cache,
+    set_io_policy, set_no_cache, set_read_ahead, write,
+};
 
 /// macOS's descriptor calls, over libSystem, with the Linux layer's signatures, and the
 /// `fcntl` commands of Apple's systems.
 #[cfg(target_os = "macos")]
 mod on_macos {
-    use core::ffi::{c_int, c_uint, c_void};
+    use core::mem::{align_of, size_of};
+    use core::ffi::{c_int, c_void};
 
     use crate::{
         Errno, Fd, Path,
-        macos::cold,
+        macos::{cold, ffi::fcntl},
         posix::io::{counted, said},
     };
 
@@ -142,6 +156,7 @@ mod on_macos {
     pub(in crate::posix::io) mod sys_fd {
         use core::ffi::{c_int, c_void};
 
+        // SAFETY: Darwin unistd.h uses int descriptors, size_t lengths and ssize_t results.
         unsafe extern "C" {
             /// unistd.h: `int close(int fd)`.
             #[blaze::noalloc(trusted = "POSIX close C syscall")]
@@ -205,7 +220,9 @@ mod on_macos {
     impl Drop for OwnedFd {
         fn drop(&mut self) {
             // SAFETY: `close` takes a number and no memory; this value owns the descriptor.
-            _ = unsafe { sys_fd::close(self.0) };
+            if unsafe { sys_fd::close(self.0) } != 0 {
+                // Drop cannot report errors. Even on EINTR, macOS may have reused the number.
+            }
         }
     }
 
@@ -213,51 +230,59 @@ mod on_macos {
     /// directory. replaces libc::AT_FDCWD.
     pub const CWD: Fd = Fd::new(-2);
 
-    flag_set! {
-        /// `open`'s flags (fcntl.h, macOS's numbers). macOS has no `O_DIRECT` (an uncached
-        /// file is [`set_no_cache`]) and no `O_PATH`.
-        OpenFlags: u32 {
-            /// `O_RDONLY`. replaces libc::O_RDONLY.
-            READ = 0x0000;
-            /// `O_WRONLY`. replaces libc::O_WRONLY.
-            WRITE = 0x0001;
-            /// `O_RDWR`. replaces libc::O_RDWR.
-            READ_WRITE = 0x0002;
-            /// `O_NONBLOCK`. replaces libc::O_NONBLOCK.
-            NONBLOCK = 0x0004;
-            /// `O_APPEND`. replaces libc::O_APPEND.
-            APPEND = 0x0008;
-            /// `O_SHLOCK`: atomically obtain a shared lock on open. replaces libc::O_SHLOCK.
-            SHLOCK = 0x0000_0010;
-            /// `O_EXLOCK`: atomically obtain an exclusive lock on open. replaces libc::O_EXLOCK.
-            EXLOCK = 0x0000_0020;
-            /// `O_NOFOLLOW`. replaces libc::O_NOFOLLOW.
-            NO_FOLLOW = 0x0100;
-            /// `O_CREAT`. replaces libc::O_CREAT.
-            CREATE = 0x0200;
-            /// `O_TRUNC`.
-            TRUNCATE = 0x0400;
-            /// `O_EXCL`. replaces libc::O_EXCL.
-            EXCLUSIVE = 0x0800;
-            /// `O_RESOLVE_BENEATH`: refuse paths escaping the directory descriptor (macOS 15+).
-            RESOLVE_BENEATH = 0x0000_1000;
-            /// `O_EVTONLY`: open for event notifications only (`EVFILT_VNODE`), without blocking
-            /// volume unmount or updating access time. replaces libc::O_EVTONLY.
-            EVTONLY = 0x8000;
-            /// `O_NOCTTY`. replaces libc::O_NOCTTY.
-            NO_CONTROLLING_TTY = 0x0002_0000;
-            /// `O_DIRECTORY`. replaces libc::O_DIRECTORY.
-            DIRECTORY = 0x0010_0000;
-            /// `O_SYMLINK`: open the symbolic link itself rather than its target.
-            /// replaces libc::O_SYMLINK.
-            SYMLINK = 0x0020_0000;
-            /// `O_DSYNC`.
-            DATA_SYNC = 0x0040_0000;
-            /// `O_CLOEXEC`. replaces libc::O_CLOEXEC.
-            CLOSE_ON_EXEC = 0x0100_0000;
-            /// `O_NOFOLLOW_ANY`: no component of the path may be a symbolic link.
-            NO_FOLLOW_ANY = 0x2000_0000;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum OpenFlagsDomain {}
+
+    impl crate::flags::Domain for OpenFlagsDomain {
+        const NAME: &'static str = "OpenFlags";
+    }
+
+    /// `open`'s flags (fcntl.h, macOS's numbers). macOS has no `O_DIRECT` (an uncached
+    /// file is [`set_no_cache`]) and no `O_PATH`.
+    pub type OpenFlags = crate::flags::Flags<u32, OpenFlagsDomain>;
+
+    impl OpenFlags {
+        /// `O_RDONLY`. replaces libc::O_RDONLY.
+        pub const READ: Self = Self::from_bits(0x0000);
+        /// `O_WRONLY`. replaces libc::O_WRONLY.
+        pub const WRITE: Self = Self::from_bits(0x0001);
+        /// `O_RDWR`. replaces libc::O_RDWR.
+        pub const READ_WRITE: Self = Self::from_bits(0x0002);
+        /// `O_NONBLOCK`. replaces libc::O_NONBLOCK.
+        pub const NONBLOCK: Self = Self::from_bits(0x0004);
+        /// `O_APPEND`. replaces libc::O_APPEND.
+        pub const APPEND: Self = Self::from_bits(0x0008);
+        /// `O_SHLOCK`: atomically obtain a shared lock on open. replaces libc::O_SHLOCK.
+        pub const SHLOCK: Self = Self::from_bits(0x0000_0010);
+        /// `O_EXLOCK`: atomically obtain an exclusive lock on open. replaces libc::O_EXLOCK.
+        pub const EXLOCK: Self = Self::from_bits(0x0000_0020);
+        /// `O_NOFOLLOW`. replaces libc::O_NOFOLLOW.
+        pub const NO_FOLLOW: Self = Self::from_bits(0x0100);
+        /// `O_CREAT`. replaces libc::O_CREAT.
+        pub const CREATE: Self = Self::from_bits(0x0200);
+        /// `O_TRUNC`.
+        pub const TRUNCATE: Self = Self::from_bits(0x0400);
+        /// `O_EXCL`. replaces libc::O_EXCL.
+        pub const EXCLUSIVE: Self = Self::from_bits(0x0800);
+        /// `O_RESOLVE_BENEATH`: refuse paths escaping the directory descriptor (macOS 15+).
+        pub const RESOLVE_BENEATH: Self = Self::from_bits(0x0000_1000);
+        /// `O_EVTONLY`: open for event notifications only (`EVFILT_VNODE`), without blocking
+        /// volume unmount or updating access time. replaces libc::O_EVTONLY.
+        pub const EVTONLY: Self = Self::from_bits(0x8000);
+        /// `O_NOCTTY`. replaces libc::O_NOCTTY.
+        pub const NO_CONTROLLING_TTY: Self = Self::from_bits(0x0002_0000);
+        /// `O_DIRECTORY`. replaces libc::O_DIRECTORY.
+        pub const DIRECTORY: Self = Self::from_bits(0x0010_0000);
+        /// `O_SYMLINK`: open the symbolic link itself rather than its target.
+        /// replaces libc::O_SYMLINK.
+        pub const SYMLINK: Self = Self::from_bits(0x0020_0000);
+        /// `O_DSYNC`.
+        pub const DATA_SYNC: Self = Self::from_bits(0x0040_0000);
+        /// `O_CLOEXEC`. replaces libc::O_CLOEXEC.
+        pub const CLOSE_ON_EXEC: Self = Self::from_bits(0x0100_0000);
+        /// `O_NOFOLLOW_ANY`: no component of the path may be a symbolic link.
+        pub const NO_FOLLOW_ANY: Self = Self::from_bits(0x2000_0000);
     }
 
     /// `openat`: `path` opened from `dir`, through the cold table; `mode` is passed for a
@@ -265,9 +290,16 @@ mod on_macos {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
-        // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep; the
-        // mode is passed through `...` as the `c_uint` C promotes a `mode_t` to.
-        let fd = said(unsafe { cold::openat(dir.raw(), path.as_ptr().cast(), flags.bits() as c_int, mode as c_uint) })?;
+        let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
+            let Ok(mode) = u16::try_from(mode) else { return Err(Errno::Inval) };
+            c_int::from(mode)
+        } else {
+            0
+        };
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
+        // SAFETY: Path lends a NUL-terminated string for the call. O_CREAT reads a
+        // Darwin mode_t promoted to int, and other calls ignore the extra argument.
+        let fd = said(unsafe { cold::openat(dir.raw(), path.as_ptr().cast(), flags, mode) })?;
         // SAFETY: the call returned a new descriptor to this call alone.
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
@@ -299,7 +331,7 @@ mod on_macos {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: as `read`.
+        // SAFETY: pread may write up to the exclusive slice length and retains no pointer.
         counted(unsafe { cold::pread(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
     }
 
@@ -333,7 +365,7 @@ mod on_macos {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
         };
-        // SAFETY: as `write`.
+        // SAFETY: pwrite only reads the initialized slice for the duration of this call.
         counted(unsafe { cold::pwrite(fd.raw(), bytes.as_ptr().cast(), bytes.len(), at) })
     }
 
@@ -358,6 +390,17 @@ mod on_macos {
         Data = 4,
     }
 
+    impl Whence {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub(in crate::posix::io) const fn raw(self) -> c_int {
+            match self {
+                Self::Hole => 3,
+                Self::Data => 4,
+            }
+        }
+    }
+
     /// `lseek` with `SEEK_DATA` or `SEEK_HOLE`: where the file's next data, or its next hole,
     /// begins at or after `at`. [`Errno::Nxio`] when there is none. [`crate::linux::lseek`]'s
     /// signature. replaces libc::lseek.
@@ -368,11 +411,11 @@ mod on_macos {
             return Err(Errno::Inval);
         };
         // SAFETY: the call takes numbers and no memory.
-        let found = unsafe { cold::lseek(fd.raw(), at, whence as c_int) };
+        let found = unsafe { cold::lseek(fd.raw(), at, whence.raw()) };
         if found < 0 {
             return Err(crate::posix::signal::errno());
         }
-        Ok(found as u64)
+        Ok(found.unsigned_abs())
     }
 
     /// `ftruncate`: the file made `len` bytes long. replaces libc::ftruncate.
@@ -418,18 +461,6 @@ mod on_macos {
     /// `F_PUNCHHOLE`: deallocate a block-aligned byte range of a file.
     pub(in crate::posix::io) const F_PUNCHHOLE: c_int = 99;
 
-    /// `fcntl(fd, command, arg)` with a pointer argument, through libSystem's `fcntl`.
-    ///
-    /// # Safety
-    ///
-    /// `arg` is what `command` reads or writes, live for the call.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    unsafe fn fcntl_ptr(fd: Fd, command: c_int, arg: *mut c_void) -> Result<c_int, Errno> {
-        // SAFETY: the caller's contract.
-        said(unsafe { crate::macos::ffi::fcntl(fd.raw(), command, arg) })
-    }
-
     /// `fcntl(F_GETPATH)`: writes the NUL-terminated path of `fd` into `buf` (`PATH_MAX` = 1024
     /// bytes on macOS) and returns its length in bytes (excluding the NUL terminator).
     /// replaces libc::fcntl with libc::F_GETPATH
@@ -437,19 +468,19 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn fcntl_getpath(
         fd: Fd,
-        buf: &mut [u8; crate::posix::proc::PATH_MAX as usize],
+        buf: &mut [u8; crate::u32_to_usize(crate::posix::proc::PATH_MAX.unsigned_abs())],
     ) -> Result<usize, Errno> {
         // SAFETY: `F_GETPATH` writes a NUL-terminated path of at most `MAXPATHLEN` (1024) bytes
         // into `buf`, which is `PATH_MAX` (1024) live writable bytes for the call.
-        unsafe { fcntl_ptr(fd, F_GETPATH, buf.as_mut_ptr().cast()) }?;
+        said(unsafe { fcntl(fd.raw(), F_GETPATH, buf.as_mut_ptr().cast::<c_void>()) })?;
         let mut len = 0usize;
         while let Some(&byte) = buf.get(len) {
             if byte == 0 {
-                break;
+                return Ok(len);
             }
             len = len.wrapping_add(1);
         }
-        Ok(len)
+        Err(Errno::NameTooLong)
     }
 
     /// `fcntl(F_BARRIERFSYNC)`: the file's bytes ordered before any later write reaches the
@@ -496,20 +527,18 @@ mod on_macos {
         super::fcntl_int(fd, F_GLOBAL_NOCACHE, c_int::from(enabled)).map(|_| ())
     }
 
-    /// `struct radvisory` (sys/fcntl.h): `F_RDADVISE`'s argument. Packed to 4 bytes (`#pragma
-    /// pack(4)`): 12 bytes, `count` right after `offset`. replaces libc::radvisory.
+    /// `struct radvisory` (sys/fcntl.h): `F_RDADVISE`'s argument. replaces libc::radvisory.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(C, packed(4))]
+    #[repr(C)]
     pub struct Radvisory {
         pub offset: i64,
         pub count: c_int,
     }
 
-    // sys/fcntl.h, macOS (`#pragma pack(4)`): `off_t ra_offset; int ra_count;`, 12 bytes,
-    // aligned to 4.
+    // Darwin packs log2phys only. radvisory has four bytes of trailing padding.
     const _: () = {
-        assert!(size_of::<Radvisory>() == 12);
-        assert!(align_of::<Radvisory>() == 4);
+        assert!(size_of::<Radvisory>() == 16);
+        assert!(align_of::<Radvisory>() == 8);
         assert!(core::mem::offset_of!(Radvisory, offset) == 0);
         assert!(core::mem::offset_of!(Radvisory, count) == 8);
     };
@@ -523,22 +552,32 @@ mod on_macos {
         let (Ok(offset), Ok(count)) = (i64::try_from(at), c_int::try_from(count)) else {
             return Err(Errno::Inval);
         };
-        let mut advice = Radvisory { offset, count };
-        // SAFETY: `F_RDADVISE` reads one `struct radvisory`, live for the call.
-        unsafe { fcntl_ptr(fd, F_RDADVISE, (&raw mut advice).cast()) }.map(|_| ())
+        // Initialize even the tail bytes copied by the kernel. All supported Macs
+        // are little-endian, so the low half of word 1 is ra_count at byte 8.
+        let mut advice = [offset, i64::from(count)];
+        // SAFETY: F_RDADVISE reads one aligned 16-byte radvisory, laid out as above.
+        said(unsafe { fcntl(fd.raw(), F_RDADVISE, advice.as_mut_ptr().cast::<c_void>()) }).map(|_| ())
     }
 
-    flag_set! {
-        /// `fstore_t`'s `fst_flags` (sys/fcntl.h).
-        AllocateFlags: u32 {
-            /// `F_ALLOCATECONTIG`: one contiguous run, or nothing. replaces libc::F_ALLOCATECONTIG.
-            CONTIGUOUS = 0x0000_0002;
-            /// `F_ALLOCATEALL`: all of it, or nothing. replaces libc::F_ALLOCATEALL.
-            ALL = 0x0000_0004;
-            /// `F_ALLOCATEPERSIST`: do not free allocated space upon `close(2)`.
-            /// replaces libc::F_ALLOCATEPERSIST.
-            PERSIST = 0x0000_0008;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum AllocateFlagsDomain {}
+
+    impl crate::flags::Domain for AllocateFlagsDomain {
+        const NAME: &'static str = "AllocateFlags";
+    }
+
+    /// `fstore_t`'s `fst_flags` (sys/fcntl.h).
+    pub type AllocateFlags = crate::flags::Flags<u32, AllocateFlagsDomain>;
+
+    impl AllocateFlags {
+        /// `F_ALLOCATECONTIG`: one contiguous run, or nothing. replaces libc::F_ALLOCATECONTIG.
+        pub const CONTIGUOUS: Self = Self::from_bits(0x0000_0002);
+        /// `F_ALLOCATEALL`: all of it, or nothing. replaces libc::F_ALLOCATEALL.
+        pub const ALL: Self = Self::from_bits(0x0000_0004);
+        /// `F_ALLOCATEPERSIST`: do not free allocated space upon `close(2)`.
+        /// replaces libc::F_ALLOCATEPERSIST.
+        pub const PERSIST: Self = Self::from_bits(0x0000_0008);
     }
 
     /// `fstore_t`'s `fst_posmode` (sys/fcntl.h): where the range's offset counts from.
@@ -588,7 +627,7 @@ mod on_macos {
     pub fn preallocate(fd: Fd, store: &mut Fstore) -> Result<(), Errno> {
         // SAFETY: `F_PREALLOCATE` reads and writes one `fstore_t`, live for the call (the
         // layout asserted above).
-        unsafe { fcntl_ptr(fd, F_PREALLOCATE, core::ptr::from_mut(store).cast()) }.map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PREALLOCATE, core::ptr::from_mut(store).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `fpunchhole_t` (sys/fcntl.h): `F_PUNCHHOLE`'s argument.
@@ -623,28 +662,51 @@ mod on_macos {
         };
         let mut hole = Fpunchhole { flags: 0, reserved: 0, offset, length };
         // SAFETY: `F_PUNCHHOLE` reads one `fpunchhole_t` (layout asserted above), live for the call.
-        unsafe { fcntl_ptr(fd, F_PUNCHHOLE, (&raw mut hole).cast()) }.map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PUNCHHOLE, core::ptr::addr_of_mut!(hole).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `IOPOL_TYPE_DISK` (sys/resource.h, macOS).
     const IOPOL_TYPE_DISK: c_int = 0;
+    const IOPOL_DEFAULT: c_int = 0;
+    const IOPOL_IMPORTANT: c_int = 1;
+    const IOPOL_PASSIVE: c_int = 2;
+    const IOPOL_THROTTLE: c_int = 3;
+    const IOPOL_UTILITY: c_int = 4;
+    const IOPOL_STANDARD: c_int = 5;
+    const IOPOL_SCOPE_PROCESS: c_int = 0;
+    const IOPOL_SCOPE_THREAD: c_int = 1;
 
     /// Disk I/O scheduling policy (`IOPOL_*`, sys/resource.h, macOS).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     #[repr(i32)]
     pub enum IoPolicy {
         /// `IOPOL_DEFAULT`.
-        Default = 0,
+        Default = IOPOL_DEFAULT,
         /// `IOPOL_IMPORTANT` (also `IOPOL_NORMAL`).
-        Important = 1,
+        Important = IOPOL_IMPORTANT,
         /// `IOPOL_PASSIVE`.
-        Passive = 2,
+        Passive = IOPOL_PASSIVE,
         /// `IOPOL_THROTTLE`.
-        Throttle = 3,
+        Throttle = IOPOL_THROTTLE,
         /// `IOPOL_UTILITY`.
-        Utility = 4,
+        Utility = IOPOL_UTILITY,
         /// `IOPOL_STANDARD` (also `IOPOL_APPLICATION`).
-        Standard = 5,
+        Standard = IOPOL_STANDARD,
+    }
+
+    impl IoPolicy {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        const fn raw(self) -> c_int {
+            match self {
+                Self::Default => IOPOL_DEFAULT,
+                Self::Important => IOPOL_IMPORTANT,
+                Self::Passive => IOPOL_PASSIVE,
+                Self::Throttle => IOPOL_THROTTLE,
+                Self::Utility => IOPOL_UTILITY,
+                Self::Standard => IOPOL_STANDARD,
+            }
+        }
     }
 
     /// Scope of a disk I/O policy query or update (`IOPOL_SCOPE_*`, sys/resource.h, macOS).
@@ -652,9 +714,20 @@ mod on_macos {
     #[repr(i32)]
     pub enum IoScope {
         /// `IOPOL_SCOPE_PROCESS`.
-        Process = 0,
+        Process = IOPOL_SCOPE_PROCESS,
         /// `IOPOL_SCOPE_THREAD`.
-        Thread = 1,
+        Thread = IOPOL_SCOPE_THREAD,
+    }
+
+    impl IoScope {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        const fn raw(self) -> c_int {
+            match self {
+                Self::Process => IOPOL_SCOPE_PROCESS,
+                Self::Thread => IOPOL_SCOPE_THREAD,
+            }
+        }
     }
 
     /// `getiopolicy_np(IOPOL_TYPE_DISK, scope)`: query the disk I/O policy of the current
@@ -663,14 +736,14 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn get_io_policy(scope: IoScope) -> Result<IoPolicy, Errno> {
         // SAFETY: `getiopolicy_np` takes only integer constants and touches no memory.
-        let raw = said(unsafe { cold::getiopolicy_np(IOPOL_TYPE_DISK, scope as c_int) })?;
+        let raw = said(unsafe { cold::getiopolicy_np(IOPOL_TYPE_DISK, scope.raw()) })?;
         match raw {
-            0 => Ok(IoPolicy::Default),
-            1 => Ok(IoPolicy::Important),
-            2 => Ok(IoPolicy::Passive),
-            3 => Ok(IoPolicy::Throttle),
-            4 => Ok(IoPolicy::Utility),
-            5 => Ok(IoPolicy::Standard),
+            IOPOL_DEFAULT => Ok(IoPolicy::Default),
+            IOPOL_IMPORTANT => Ok(IoPolicy::Important),
+            IOPOL_PASSIVE => Ok(IoPolicy::Passive),
+            IOPOL_THROTTLE => Ok(IoPolicy::Throttle),
+            IOPOL_UTILITY => Ok(IoPolicy::Utility),
+            IOPOL_STANDARD => Ok(IoPolicy::Standard),
             _ => Err(Errno::Inval),
         }
     }
@@ -681,7 +754,7 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn set_io_policy(scope: IoScope, policy: IoPolicy) -> Result<(), Errno> {
         // SAFETY: `setiopolicy_np` takes only integer constants and touches no memory.
-        said(unsafe { cold::setiopolicy_np(IOPOL_TYPE_DISK, scope as c_int, policy as c_int) }).map(|_| ())
+        said(unsafe { cold::setiopolicy_np(IOPOL_TYPE_DISK, scope.raw(), policy.raw()) }).map(|_| ())
     }
 
     /// `F_DUPFD_CLOEXEC` (sys/fcntl.h, macOS).
@@ -704,14 +777,25 @@ pub fn open(path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errn
 pub use crate::linux::{LockOp, flock};
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// Advisory file lock operations (sys/file.h).
-    LockOp: c_int {
-        SHARED = 1;
-        EXCLUSIVE = 2;
-        NONBLOCK = 4;
-        UNLOCK = 8;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LockOpDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for LockOpDomain {
+    const NAME: &'static str = "LockOp";
+}
+
+#[cfg(target_os = "macos")]
+/// Advisory file lock operations (sys/file.h).
+pub type LockOp = crate::flags::Flags<c_int, LockOpDomain>;
+
+#[cfg(target_os = "macos")]
+impl LockOp {
+    pub const SHARED: Self = Self::from_bits(1);
+    pub const EXCLUSIVE: Self = Self::from_bits(2);
+    pub const NONBLOCK: Self = Self::from_bits(4);
+    pub const UNLOCK: Self = Self::from_bits(8);
 }
 
 /// Takes or releases an advisory file lock. Use `NONBLOCK` for bounded waits.
@@ -729,7 +813,7 @@ pub fn flock(fd: Fd, op: LockOp) -> Result<(), Errno> {
 pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     #[cfg(target_os = "macos")]
     {
-        let mode_u16 = u16::try_from(mode).map_err(|_| Errno::Inval)?;
+        let Ok(mode_u16) = u16::try_from(mode) else { return Err(Errno::Inval) };
         // SAFETY: `path` is a live NUL-terminated string read by libSystem's `mkdirat`.
         said(unsafe { crate::macos::cold::mkdirat(dir.raw(), path.as_ptr().cast(), mode_u16) }).map(|_| ())
     }
@@ -781,7 +865,7 @@ fn fcntl_int(fd: Fd, command: c_int, arg: c_int) -> Result<c_int, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
-    fcntl_int(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(flags as u32))
+    fcntl_int(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
 }
 
 /// `fcntl(F_SETFL)`: the descriptor's status flags set to `flags` (only `O_APPEND`,
@@ -791,7 +875,7 @@ pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
-    fcntl_int(fd, F_SETFL, flags.bits() as c_int).map(|_| ())
+    fcntl_int(fd, F_SETFL, c_int::from_ne_bytes(flags.bits().to_ne_bytes())).map(|_| ())
 }
 
 /// `fcntl(F_GETFL)` then `fcntl(F_SETFL)` with `O_NONBLOCK` added (`on`) or taken away, the
@@ -888,19 +972,19 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd), Errno> {
 }
 
 /// `ioctl(fd, request, arg)`: a device's own request; the value it returns (0 for most),
-/// through the cold table, which passes `arg` on for every request whose encoding says it
-/// takes one. The typed requests have their own functions ([`fionbio`]). replaces libc::ioctl.
+/// through libSystem. The typed requests have their own functions ([`fionbio`]). replaces libc::ioctl.
 ///
 /// # Safety
 ///
-/// `arg` is what `request` reads or writes, live for the call (or null for a request that
-/// takes nothing).
+/// The request must accept a pointer argument or ignore it. Provide aligned, initialized
+/// inputs and exclusively writable outputs (including nested pointers) for as long as the
+/// device may access them. Uphold all device-specific lifetime and ownership requirements.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int, Errno> {
-    // SAFETY: the caller's contract.
-    said(unsafe { crate::macos::cold::ioctl(fd.raw(), request, arg) })
+    // SAFETY: the caller guarantees the device accepts this pointer and all accesses it makes.
+    said(unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), request, arg) })
 }
 
 /// `ioctl(FIONBIO)`: the descriptor's non-blocking mode set (`on`) or cleared in one call (a
@@ -911,7 +995,7 @@ pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int,
 pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
     let mut on = c_int::from(on);
     // SAFETY: `FIONBIO` reads one `int`, a live local.
-    unsafe { ioctl(fd, FIONBIO, (&raw mut on).cast()) }.map(|_| ())
+    unsafe { ioctl(fd, FIONBIO, core::ptr::addr_of_mut!(on).cast()) }.map(|_| ())
 }
 
 /// `preadv`: up to the slices' total from offset `at`, filling them in order; 0 at the end.
@@ -980,6 +1064,7 @@ pub fn readlink<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errn
 pub use crate::macos::cold::fflush;
 
 #[cfg(target_os = "linux")]
+// SAFETY: stdio.h declares int fflush(FILE *), with FILE opaque here.
 unsafe extern "C" {
     /// `int fflush(FILE *stream)` (stdio.h): flushes `stream` (or every open C stdio output
     /// stream when `stream` is null). Declaration only (never called from blaze-sys itself, so

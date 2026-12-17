@@ -82,27 +82,28 @@ const RECTS: [Rect; 16] = [
     Rect { pair_b: true, bit: OPEN_BRACKET, rows: nibbles(5, 5), columns: nibbles(11, 11) },
 ];
 
-/// The four tables: `[low A, high A, low B, high B]`, built from [`RECTS`].
-const TABLES: [[u8; 16]; 4] = {
-    let mut tables = [[0u8; 16]; 4];
-    let mut r = 0;
-    while r < RECTS.len() {
-        let rect = &RECTS[r];
-        let (low, high) = if rect.pair_b { (2, 3) } else { (0, 1) };
-        let mut n = 0;
-        while n < 16 {
-            if rect.columns & (1 << n) != 0 {
-                tables[low][n] |= rect.bit;
+/// For each nibble collect every matching rectangle's bit.
+const fn nibble_table(pair_b: bool, high: bool) -> [u8; 16] {
+    let mut table = [0u8; 16];
+    let mut slots = table.as_mut_slice();
+    let mut n = 0;
+    while let Some((slot, tail)) = slots.split_first_mut() {
+        let mut rects = RECTS.as_slice();
+        while let Some((rect, rest)) = rects.split_first() {
+            let mask = if high { rect.rows } else { rect.columns };
+            if rect.pair_b == pair_b && mask & (1 << n) != 0 {
+                *slot |= rect.bit;
             }
-            if rect.rows & (1 << n) != 0 {
-                tables[high][n] |= rect.bit;
-            }
-            n += 1;
+            rects = rest;
         }
-        r += 1;
+        slots = tail;
+        n += 1;
     }
-    tables
-};
+    table
+}
+
+const LOW_B: [u8; 16] = nibble_table(true, false);
+const HIGH_B: [u8; 16] = nibble_table(true, true);
 
 /// What a class is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,24 +128,15 @@ impl Sel {
     }
 }
 
-const fn uses_a<const K: usize>(sels: &[Sel; K]) -> bool {
-    let mut i = 0;
-    while i < K {
-        if let Sel::Table { a, .. } = sels[i] && a != 0 {
-            return true;
+const fn uses_pair(mut sels: &[Sel], pair_b: bool) -> bool {
+    while let Some((sel, rest)) = sels.split_first() {
+        if let Sel::Table { a, b } = *sel {
+            let bits = if pair_b { b } else { a };
+            if bits != 0 {
+                return true;
+            }
         }
-        i += 1;
-    }
-    false
-}
-
-const fn uses_b<const K: usize>(sels: &[Sel; K]) -> bool {
-    let mut i = 0;
-    while i < K {
-        if let Sel::Table { b, .. } = sels[i] && b != 0 {
-            return true;
-        }
-        i += 1;
+        sels = rest;
     }
     false
 }
@@ -153,10 +145,10 @@ const fn uses_b<const K: usize>(sels: &[Sel; K]) -> bool {
 /// `#[target_feature]` function that cannot be inlined into its caller.
 pub(crate) trait Selection<const K: usize> {
     const SELS: [Sel; K];
-    const LOW_A: [u8; 16] = TABLES[0];
-    const HIGH_A: [u8; 16] = TABLES[1];
-    const USES_A: bool = uses_a(&Self::SELS);
-    const USES_B: bool = uses_b(&Self::SELS);
+    const LOW_A: [u8; 16] = nibble_table(false, false);
+    const HIGH_A: [u8; 16] = nibble_table(false, true);
+    const USES_A: bool = uses_pair(&Self::SELS, false);
+    const USES_B: bool = uses_pair(&Self::SELS, true);
 }
 
 /// The scalar twin: a byte at a time.
@@ -165,8 +157,11 @@ fn pick_scalar<S: Selection<K>, const K: usize>(block: &[u8; 64]) -> [u64; K] {
     for (at, &byte) in block.iter().enumerate() {
         let low = usize::from(byte & 0x0F);
         let high = usize::from(byte >> 4);
-        let a = if S::USES_A { S::LOW_A[low] & S::HIGH_A[high] } else { 0 };
-        let b = if S::USES_B { TABLES[2][low] & TABLES[3][high] } else { 0 };
+        let bits = |lo: &[u8; 16], hi: &[u8; 16]| {
+            lo.get(low).zip(hi.get(high)).map_or(0, |(&l, &h)| l & h)
+        };
+        let a = if S::USES_A { bits(&S::LOW_A, &S::HIGH_A) } else { 0 };
+        let b = if S::USES_B { bits(&LOW_B, &HIGH_B) } else { 0 };
         for (mask, sel) in out.iter_mut().zip(&S::SELS) {
             if sel.holds(byte, a, b) {
                 *mask |= 1 << at;
@@ -219,8 +214,7 @@ fn bitmask64(m0: Mask<i8, 16>, m1: Mask<i8, 16>, m2: Mask<i8, 16>, m3: Mask<i8, 
     let p2 = e2 + o2;
     let (e3, o3) = p2.deinterleave(p2);
     let p3 = e3 + o3;
-    let a = p3.to_array();
-    u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+    u64::from_le_bytes(p3.extract::<0, 8>().to_array())
 }
 
 /// The 16-lane vector form: processes all 4 chunks of the 64-byte block and extracts one `u64`
@@ -231,10 +225,11 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
     let four = Simd::<u8, 16>::splat(4);
     let zero = Simd::<u8, 16>::splat(0);
 
-    let b0 = Simd::<u8, 16>::from_slice(&block[0..16]);
-    let b1 = Simd::<u8, 16>::from_slice(&block[16..32]);
-    let b2 = Simd::<u8, 16>::from_slice(&block[32..48]);
-    let b3 = Simd::<u8, 16>::from_slice(&block[48..64]);
+    let bytes = Simd::from_array(*block);
+    let b0 = bytes.extract::<0, 16>();
+    let b1 = bytes.extract::<16, 16>();
+    let b2 = bytes.extract::<32, 16>();
+    let b3 = bytes.extract::<48, 16>();
 
     let (l0, h0, l1, h1, l2, h2, l3, h3) = if S::USES_A || S::USES_B {
         (
@@ -265,8 +260,8 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
     };
 
     let (p0, p1, p2, p3) = if S::USES_B {
-        let low_b = table::<16>(&TABLES[2]);
-        let high_b = table::<16>(&TABLES[3]);
+        let low_b = table::<16>(&LOW_B);
+        let high_b = table::<16>(&HIGH_B);
         (
             lookup.lookup(low_b, l0) & lookup.lookup(high_b, h0),
             lookup.lookup(low_b, l1) & lookup.lookup(high_b, h1),
@@ -278,25 +273,22 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
     };
 
     let mut out = [0u64; K];
-    let mut k = 0;
-    while k < K {
-        let sel = S::SELS[k];
+    for (mask, &sel) in out.iter_mut().zip(&S::SELS) {
         let m0 = eval_sel(sel, b0, a0, p0, zero);
         let m1 = eval_sel(sel, b1, a1, p1, zero);
         let m2 = eval_sel(sel, b2, a2, p2, zero);
         let m3 = eval_sel(sel, b3, a3, p3, zero);
         #[cfg(target_arch = "aarch64")]
         {
-            out[k] = bitmask64(m0, m1, m2, m3);
+            *mask = bitmask64(m0, m1, m2, m3);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            out[k] = m0.to_bitmask()
+            *mask = m0.to_bitmask()
                 | (m1.to_bitmask() << 16)
                 | (m2.to_bitmask() << 32)
                 | (m3.to_bitmask() << 48);
         }
-        k += 1;
     }
     out
 }
@@ -307,26 +299,22 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
 fn pick<L: Lookup<N>, S: Selection<K>, const N: usize, const K: usize>(lookup: L, block: &[u8; 64]) -> [u64; K] {
     let low_a = table::<N>(&S::LOW_A);
     let high_a = table::<N>(&S::HIGH_A);
-    let low_b = table::<N>(&TABLES[2]);
-    let high_b = table::<N>(&TABLES[3]);
+    let low_b = table::<N>(&LOW_B);
+    let high_b = table::<N>(&HIGH_B);
     let nibble = Simd::<u8, N>::splat(0x0F);
     let four = Simd::<u8, N>::splat(4);
     let zero = Simd::<u8, N>::splat(0);
     let mut out = [0u64; K];
-    let mut at = 0;
-    while at < 64 {
-        let bytes = Simd::<u8, N>::from_slice(&block[at..at + N]);
+    for (index, &chunk) in block.as_chunks::<N>().0.iter().enumerate() {
+        let bytes = Simd::from_array(chunk);
         let low = bytes & nibble;
         let high = bytes >> four;
         let a = if S::USES_A { lookup.lookup(low_a, low) & lookup.lookup(high_a, high) } else { zero };
         let b = if S::USES_B { lookup.lookup(low_b, low) & lookup.lookup(high_b, high) } else { zero };
-        let mut k = 0;
-        while k < K {
-            let lanes = eval_sel(S::SELS[k], bytes, a, b, zero);
-            out[k] |= lanes.to_bitmask() << at;
-            k += 1;
+        for (mask, &sel) in out.iter_mut().zip(&S::SELS) {
+            let lanes = eval_sel(sel, bytes, a, b, zero);
+            *mask |= lanes.to_bitmask() << (index * N);
         }
-        at += N;
     }
     out
 }
@@ -339,6 +327,7 @@ fn pick_avx2<S: Selection<K>, const K: usize>(avx2: Avx2, block: &[u8; 64]) -> [
 
 /// The masks of the classes `S` lists, on `cpu`'s path.
 #[inline(always)]
+#[expect(blaze::forbid_unsafe_by_default, reason = "Only the Avx2 proof selects the target-feature function")]
 pub(crate) fn select<S: Selection<K>, const K: usize>(cpu: Cpu, block: &[u8; 64]) -> [u64; K] {
     match cpu.path {
         Path::Scalar => pick_scalar::<S, K>(block),
@@ -355,12 +344,14 @@ pub(crate) fn select<S: Selection<K>, const K: usize>(cpu: Cpu, block: &[u8; 64]
 /// end read as 0, which is in no class.
 #[inline(always)]
 pub(crate) fn select_at<S: Selection<K>, const K: usize>(cpu: Cpu, bytes: &[u8], at: usize) -> [u64; K] {
-    let rest = bytes.get(at..).unwrap_or_default();
-    match rest.first_chunk::<64>() {
+    match crate::vector::block_at::<64>(bytes, at) {
         Some(block) => select::<S, K>(cpu, block),
         None => {
+            let rest = bytes.get(at..).unwrap_or_default();
             let mut block = [0u8; 64];
-            block[..rest.len()].copy_from_slice(rest);
+            for (slot, byte) in block.iter_mut().zip(rest) {
+                *slot = *byte;
+            }
             select::<S, K>(cpu, &block)
         }
     }
@@ -465,26 +456,9 @@ pub fn classify(cpu: Cpu, block: &[u8; 64]) -> Masks {
 /// lifetime, a comment, or a raw string's or guarded string's `#`.
 pub(crate) struct Structure;
 
-/// Dedicated single-pair nibble tables for [`Structure`] (`"` `#` `'` `/` `{` `}`), eliminating
-/// Pair-B lookups and extra masking on every 64-byte block of `skip_body`.
-const STRUCT_TABLES: [[u8; 16]; 2] = {
-    let mut low = [0u8; 16];
-    let mut high = [0u8; 16];
-    // Bit 0: `"` (0x22), `#` (0x23), `'` (0x27), `/` (0x2F) -> high nibble 2.
-    high[2] |= 1 << 0;
-    low[2] |= 1 << 0;
-    low[3] |= 1 << 0;
-    low[7] |= 1 << 0;
-    low[15] |= 1 << 0;
-    // Bit 1: `{` (0x7B), `}` (0x7D) -> high nibble 7.
-    high[7] |= 1 << 1;
-    low[11] |= 1 << 1;
-    low[13] |= 1 << 1;
-    [low, high]
-};
-
 impl Selection<1> for Structure {
-    const LOW_A: [u8; 16] = STRUCT_TABLES[0];
-    const HIGH_A: [u8; 16] = STRUCT_TABLES[1];
+    // Bit 0: '"' '#' '\'' '/' (high nibble 2). Bit 1: '{' '}' (high nibble 7).
+    const LOW_A: [u8; 16] = [0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 0, 1];
+    const HIGH_A: [u8; 16] = [0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
     const SELS: [Sel; 1] = [Sel::Table { a: 0xFF, b: 0 }];
 }

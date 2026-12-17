@@ -8,6 +8,7 @@
 use crate::{
     error::{Error, Why},
     out::Out,
+    redirect::{Origin, endpoint, split_authority, valid_path_query},
 };
 
 /// Bytes `first..=last` of a resource, or from `first` to its end.
@@ -47,117 +48,168 @@ pub enum HeaderFault {
     /// Its name is one the writer sets itself (`Host`, `Content-Length`, `Transfer-Encoding`,
     /// `Range`, `Connection`): it frames the body, keeps the connection, or is typed.
     Owned,
-    /// Its value has a CR, LF, NUL or other control byte, which would end the head early.
+    /// Its value has an ASCII control byte other than HTAB.
     ControlByte,
 }
 
 /// Whether `name: value` can be one of a [`Request`]'s headers: the writer's own check, for a
 /// client that refuses a request before it is sent.
 pub fn check_header(name: &str, value: &str) -> Result<(), HeaderFault> {
-    if !is_token(name) {
+    if !is_token(name.as_bytes()) {
         return Err(HeaderFault::NotToken);
     }
     if OWN.iter().any(|own| own.eq_ignore_ascii_case(name)) {
         return Err(HeaderFault::Owned);
     }
-    if value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+    if !value.bytes().all(crate::response::field_byte) {
         return Err(HeaderFault::ControlByte);
     }
     Ok(())
 }
 
-/// `request`'s head, appended to `out`.
+/// `request`'s head, appended to `out`. Head bytes and caller header count must
+/// fit the same size types used by the reader.
 pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Result<(), Error> {
     let fail = |why| Error { at: 0, why };
-    if !is_token(request.method) {
+    if !is_token(request.method.as_bytes()) {
         return Err(fail(Why::Method));
     }
     let t = request.target.as_bytes();
-    if !(t.first() == Some(&b'/') || t.starts_with(b"http://")) || t.iter().any(|&b| b <= b' ' || b == 0x7f) {
+    let h = request.host.as_bytes();
+    let host = endpoint(Origin { scheme: "http", authority: request.host }).ok_or(fail(Why::Host))?;
+    let path_query = if t.starts_with(b"/") {
+        request.target
+    } else {
+        // Only a plain HTTP proxy gets absolute form. Its routing authority must
+        // agree with Host even when one spelling omits the default port.
+        let (scheme, rest) = request.target.split_once("://").ok_or(fail(Why::Target))?;
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(fail(Why::Target));
+        }
+        let (authority, tail) = split_authority(rest).ok_or(fail(Why::Target))?;
+        let proxy = endpoint(Origin { scheme: "http", authority }).ok_or(fail(Why::Target))?;
+        if !host.same(proxy) {
+            return Err(fail(Why::Target));
+        }
+        tail
+    };
+    if !valid_path_query(path_query) {
         return Err(fail(Why::Target));
     }
-    let h = request.host.as_bytes();
-    if h.is_empty() || !h.iter().all(|&b| b.is_ascii_alphanumeric() || b"-.:[]_".contains(&b)) {
-        return Err(fail(Why::Host));
+    if request.headers.len() > usize::from(u16::MAX) {
+        return Err(fail(Why::HeadersOver { most: u16::MAX }));
     }
-    for (i, &(name, value)) in request.headers.iter().enumerate() {
-        let index = i.min(usize::from(u16::MAX)) as u16;
+    let mut seen = crate::response::Singletons::default();
+    for (index, &(name, value)) in (0..u16::MAX).zip(request.headers) {
         match check_header(name, value) {
-            Ok(()) => {}
-            Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
+            Ok(()) if seen.record(name.as_bytes()).is_none() => {}
+            Ok(()) | Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
             Err(HeaderFault::ControlByte) => return Err(fail(Why::HeaderValue { index })),
         }
     }
-    if let Some(Range { first, last: Some(last) }) = request.range
-        && last < first
-    {
-        return Err(fail(Why::RangeOrder { first, last }));
-    }
-    let mut len = request.method.len() + request.target.len() + request.host.len() + 64;
-    for (name, value) in request.headers {
-        len += name.len() + value.len() + 4;
-    }
-    out.try_reserve_more(len).map_err(|e| fail(Why::Alloc(e)))?;
-    // Within the room just reserved: a failure here is the allocator's after all, and the head
-    // is cut short; the caller sees the error of the first.
-    let mut failed = None;
-    let mut put = |bytes: &[u8]| {
-        if failed.is_none()
-            && let Err(e) = out.try_put(bytes)
-        {
-            failed = Some(e);
+    if let Some(Range { first, last: Some(last) }) = request.range {
+        if last < first {
+            return Err(fail(Why::RangeOrder { first, last }));
         }
+    }
+    // Reserve only the emitted bytes so a bounded Out can accept an exact fit.
+    let mut len = request.method.len().saturating_add(t.len()).saturating_add(h.len())
+        .saturating_add(b"  HTTP/1.1\r\nHost: \r\n\r\n".len());
+    let digit_count = |n: u64| {
+        usize::try_from(n.checked_ilog10().unwrap_or(0)).unwrap_or(usize::MAX).saturating_add(1)
     };
-    put(request.method.as_bytes());
-    put(b" ");
-    put(t);
-    put(b" HTTP/1.1\r\nHost: ");
-    put(h);
-    put(b"\r\n");
-    let mut digits = [0u8; 20];
     if let Some(range) = request.range {
-        put(b"Range: bytes=");
-        put(decimal(range.first, &mut digits));
-        put(b"-");
-        if let Some(last) = range.last {
-            put(decimal(last, &mut digits));
-        }
-        put(b"\r\n");
-    }
-    for (name, value) in request.headers {
-        put(name.as_bytes());
-        put(b": ");
-        put(value.as_bytes());
-        put(b"\r\n");
+        len = len.saturating_add(b"Range: bytes=-\r\n".len())
+            .saturating_add(digit_count(range.first))
+            .saturating_add(range.last.map_or(0, digit_count));
     }
     if let Some(n) = request.body_len {
-        put(b"Content-Length: ");
-        put(decimal(n, &mut digits));
-        put(b"\r\n");
+        len = len.saturating_add(b"Content-Length: \r\n".len()).saturating_add(digit_count(n));
     }
     if request.close {
-        put(b"Connection: close\r\n");
+        len = len.saturating_add(b"Connection: close\r\n".len());
     }
-    put(b"\r\n");
-    match failed {
-        None => Ok(()),
-        Some(e) => Err(fail(Why::Alloc(e))),
+    for (name, value) in request.headers {
+        len = len.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4);
     }
+    let most = u32::try_from(isize::MAX).unwrap_or(u32::MAX);
+    if u32::try_from(len).map_or(true, |n| n > most) {
+        return Err(fail(Why::HeadOver { most }));
+    }
+    out.try_reserve_more(len).map_err(|e| fail(Why::Alloc(e)))?;
+    let mut put = |bytes: &[u8]| out.try_put(bytes).map_err(|e| fail(Why::Alloc(e)));
+    put(request.method.as_bytes())?;
+    put(b" ")?;
+    put(t)?;
+    put(b" HTTP/1.1\r\nHost: ")?;
+    put(h)?;
+    put(b"\r\n")?;
+    let mut digits = [0u8; 20];
+    if let Some(range) = request.range {
+        put(b"Range: bytes=")?;
+        put(decimal(range.first, &mut digits))?;
+        put(b"-")?;
+        if let Some(last) = range.last {
+            put(decimal(last, &mut digits))?;
+        }
+        put(b"\r\n")?;
+    }
+    for (name, value) in request.headers {
+        put(name.as_bytes())?;
+        put(b": ")?;
+        put(value.as_bytes())?;
+        put(b"\r\n")?;
+    }
+    if let Some(n) = request.body_len {
+        put(b"Content-Length: ")?;
+        put(decimal(n, &mut digits))?;
+        put(b"\r\n")?;
+    }
+    if request.close {
+        put(b"Connection: close\r\n")?;
+    }
+    put(b"\r\n")
 }
 
 /// A token (RFC 9110 section 5.6.2): one or more of the bytes a field name or method may hold.
-pub(crate) fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+pub(crate) fn is_token(s: &[u8]) -> bool {
+    !s.is_empty() && s.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
 }
 
-pub(crate) fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (value % 10) as u8;
-        value /= 10;
+fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    // Every u64 fits in 20 decimal digits. NUL marks unused slots, distinct from ASCII '0'.
+    buf.fill(0);
+    for slot in buf.iter_mut().rev() {
+        let [digit, ..] = (value % 10).to_le_bytes();
+        *slot = b'0'.saturating_add(digit);
+        value = value.saturating_div(10);
         if value == 0 {
-            return &buf[at..];
+            break;
         }
     }
+    let mut digits = buf.as_slice();
+    while let [0, rest @ ..] = digits {
+        digits = rest;
+    }
+    digits
+}
+
+#[test]
+fn invalid_request_uri_is_refused_before_output() {
+    let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let request = Request {
+        method: "GET",
+        target: "/",
+        host: "example.test",
+        range: None,
+        headers: &[],
+        body_len: None,
+        close: false,
+    };
+    for target in ["/%", "/%a", "/?q=%2x", "/a|b", "/x\r", "/x\n", "http://example.test/%zz"] {
+        assert_eq!(write_request(&Request { target, ..request }, &mut out).map_err(|e| e.why), Err(Why::Target));
+        assert!(out.is_empty());
+    }
+    let proxy = Request { target: "HTTP://EXAMPLE.test:80/%2F?a=%23?b", ..request };
+    assert!(write_request(&proxy, &mut out).is_ok());
 }

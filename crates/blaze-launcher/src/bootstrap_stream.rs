@@ -15,7 +15,10 @@ use core::fmt;
 
 use blaze_cas::plain::{Namespace, PlaceName};
 use blaze_ids::ContentId;
-use blaze_own::{AllocFailure, FixedString, String as OwnString, Vec as OwnVec};
+use blaze_own::{
+    AllocFailure, DropWith, Erased, FixedString, LinearGuard, replace_linear,
+    cap::{String as CapString, Vec as CapVec, VecDeque},
+};
 use blaze_remote::name::PART_MOST;
 pub use blaze_remote::store_bundle::{
     BUNDLE_HEADER_LEN, BundleDirEntry, StoreBundleError, StoreBundleExpect, StoreBundleHeader,
@@ -24,7 +27,9 @@ pub use blaze_remote::store_bundle::{
 use blaze_sha256::Sha256;
 
 /// Target page alignment (16 KiB) for unpacked `BLPS` store segments.
-pub const PAGE_SIZE: usize = blaze_ids::extent::STORE_EXTENT_ALIGNMENT as usize;
+pub const PAGE_SIZE: usize = 16 * 1024;
+const _: () = assert!(PAGE_SIZE.is_power_of_two());
+const _: () = assert!(1u64 << PAGE_SIZE.trailing_zeros() == blaze_ids::extent::STORE_EXTENT_ALIGNMENT);
 
 /// Maximum accepted byte length for `$BLAZE_HOME` or any validated relative path.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -47,33 +52,47 @@ Required:\n\
 Optional:\n\
   --expected-sha256 <hex>     Additional 64-hex SHA-256 pin over raw wire bytes\n\
   --max-segments <count>      Override maximum segment count (<= default 4096)\n\
-  --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 2 GiB)\n\
+  --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 8 GiB)\n\
   -h, --help                  Show this usage text\n";
-
-const _: () = assert!(PAGE_SIZE.is_power_of_two());
 
 /// Verified canonical `BLPS` format-4 segment held in 16 KiB page-aligned memory blocks.
 pub struct PageAlignedSegment<A: Allocator> {
-    storage: OwnVec<u8, A>,
+    storage: CapVec<u8>,
+    alloc: A,
     prefix: usize,
+}
+
+impl<A: Allocator> Drop for PageAlignedSegment<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.storage.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator> PageAlignedSegment<A> {
     /// Copies canonical `BLPS` bytes into 16 KiB page-aligned blocks inside `alloc`.
     pub fn from_bytes_in(bytes: &[u8], alloc: A) -> Result<Self, AllocFailure> {
         if bytes.is_empty() {
-            return Ok(Self { storage: OwnVec::new_in(alloc), prefix: 0 });
+            return Ok(Self { storage: CapVec::new(), alloc, prefix: 0 });
         }
         // Reserve the largest possible prefix up front so copying cannot move the
         // allocation after we compute the first page boundary.
         let capacity = bytes.len().checked_add(PAGE_SIZE - 1).ok_or(AllocFailure::CapacityOverflow {
             what: "page-aligned BLPS segment", len: bytes.len(), additional: PAGE_SIZE - 1,
         })?;
-        let mut storage = OwnVec::<u8, A>::try_with_capacity_in(capacity, alloc)?;
-        let prefix = storage.as_ptr().addr().wrapping_neg() & (PAGE_SIZE - 1);
-        storage.resize(prefix, 0);
-        storage.try_extend_from_slice(bytes)?;
-        Ok(Self { storage, prefix })
+        // Install the owner before any fallible work. The temporary handle borrows
+        // its allocator only while filling the buffer, never across a move.
+        let mut segment = Self { storage: CapVec::new(), alloc, prefix: 0 };
+        let erased = Erased::new(&segment.alloc);
+        with alloc = erased.handle() {
+            segment.storage.try_reserve_exact(capacity)?;
+            segment.prefix = segment.storage.as_ptr().addr().wrapping_neg() & (PAGE_SIZE - 1);
+            segment.storage.try_resize(segment.prefix, 0)?;
+            segment.storage.try_extend_from_slice(bytes)?;
+        }
+        Ok(segment)
     }
 
     /// Exact canonical `BLPS` segment byte length.
@@ -91,14 +110,16 @@ impl<A: Allocator> PageAlignedSegment<A> {
     /// Number of 16 KiB page blocks backing this segment.
     #[inline]
     pub fn page_count(&self) -> usize {
-        self.len().div_ceil(PAGE_SIZE)
+        self.chunks().pages.len()
     }
 
     /// Iterates over 16 KiB page-aligned `(file_offset, bytes)` slices whose concatenation is the
-    /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `(bytes.as_ptr() as usize) % PAGE_SIZE == 0`).
+    /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `bytes.as_ptr().addr() % PAGE_SIZE == 0`).
     #[inline]
     pub fn chunks(&self) -> PageChunks<'_> {
-        PageChunks { pages: self.storage.as_slice()[self.prefix..].chunks(PAGE_SIZE), offset: 0 }
+        // The private constructor fills the entire prefix before appending bytes.
+        let (_, data) = self.storage.as_slice().split_at(self.prefix);
+        PageChunks { pages: data.chunks(PAGE_SIZE), offset: 0 }
     }
 }
 
@@ -114,7 +135,8 @@ impl<'a> Iterator for PageChunks<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let page = self.pages.next()?;
         let offset = self.offset;
-        self.offset += page.len() as u64;
+        let Ok(len) = u64::try_from(page.len()) else { return None };
+        self.offset = offset.checked_add(len)?;
         Some((offset, page))
     }
 }
@@ -123,16 +145,8 @@ impl<'a> Iterator for PageChunks<'a> {
 /// little-endian bytes of a `BLPS` segment's BLAKE3 digest (matches `blaze-cas::plain`).
 #[inline]
 pub fn segment_id_of(digest: ContentId) -> u64 {
-    u64::from_le_bytes([
-        digest.0[0],
-        digest.0[1],
-        digest.0[2],
-        digest.0[3],
-        digest.0[4],
-        digest.0[5],
-        digest.0[6],
-        digest.0[7],
-    ])
+    let [a, b, c, d, e, f, g, h, ..] = digest.0;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 /// Cryptographic root digest expectation verified over the incoming `BZEX01` byte stream.
@@ -211,24 +225,7 @@ impl ExpectedDigest {
 }
 
 fn decode_hex_32(hex: &str) -> Result<[u8; 32], BootstrapError> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return Err(BootstrapError::InvalidExpectedDigest {
-            why: "expected exactly 64 hexadecimal characters",
-        });
-    }
-    let mut out = [0u8; 32];
-    let decoded = blaze_hex::decode_into(bytes, &mut out).map_err(|_| {
-        BootstrapError::InvalidExpectedDigest {
-            why: "digest contains non-hexadecimal character",
-        }
-    })?;
-    if decoded != 32 {
-        return Err(BootstrapError::InvalidExpectedDigest {
-            why: "decoded digest length was not 32 bytes",
-        });
-    }
-    Ok(out)
+    blaze_hex::decode_array(hex.as_bytes()).map_err(BootstrapError::DigestHex)
 }
 
 /// Validates a canonical relative path inside `$BLAZE_HOME`.
@@ -237,11 +234,26 @@ fn decode_hex_32(hex: &str) -> Result<[u8; 32], BootstrapError> {
 /// UNC prefixes (`//` or `\\`), Windows backslashes (`\`), drive letters (`C:`), NTFS alternate
 /// data streams (`:`), `.` components, empty components, and `..` parent traversal.
 pub fn validate_relative_path(path: &str) -> Result<(), BootstrapError> {
-    if path.is_empty() {
-        return Err(BootstrapError::PathEscape { why: "relative path is empty" });
-    }
     if path.len() > MAX_PATH_BYTES {
         return Err(BootstrapError::PathEscape { why: "relative path exceeds 4096-byte limit" });
+    }
+    #[cfg(unix)]
+    {
+        // The portable parser rejects ASCII controls. Retain the C1 check too.
+        bstd::safety::SafeRelPath::parse(path).map_err(BootstrapError::RelativePath)?;
+        if path.chars().any(char::is_control) {
+            return Err(BootstrapError::PathEscape { why: "relative path contains control character" });
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    validate_native_relative_path(path)
+}
+
+#[cfg(not(unix))]
+fn validate_native_relative_path(path: &str) -> Result<(), BootstrapError> {
+    if path.is_empty() {
+        return Err(BootstrapError::PathEscape { why: "relative path is empty" });
     }
     for ch in path.chars() {
         if ch == '\0' {
@@ -298,19 +310,15 @@ pub fn validate_home_path(home: &str) -> Result<(), BootstrapError> {
         }
     }
     let bytes = home.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'/' | b'\\')
-        && matches!(bytes[1], b'/' | b'\\')
-    {
+    if matches!(bytes, [b'/' | b'\\', b'/' | b'\\', ..]) {
         return Err(BootstrapError::PathEscape { why: "home path must not be a UNC network path" });
     }
-    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        if bytes.len() < 3 || (bytes[2] != b'/' && bytes[2] != b'\\') {
-            return Err(BootstrapError::PathEscape {
+    let rest = if matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+        home.get(2..)
+            .and_then(|tail| tail.strip_prefix('/').or_else(|| tail.strip_prefix('\\')))
+            .ok_or(BootstrapError::PathEscape {
                 why: "Windows drive-relative home path is forbidden (expected drive root like C:\\...)",
-            });
-        }
-        &home[3..]
+            })?
     } else if let Some(stripped) = home.strip_prefix('/') {
         stripped
     } else if home.starts_with('\\') {
@@ -333,35 +341,48 @@ pub fn validate_home_path(home: &str) -> Result<(), BootstrapError> {
 
 /// Proof type carrying a validated `$BLAZE_HOME` directory path.
 #[derive(PartialEq, Eq, Debug)]
-pub struct ValidatedHome<A: Allocator>(OwnString<A>);
+pub struct ValidatedHome<'a>(&'a str);
 
-impl<A: Allocator> ValidatedHome<A> {
-    /// Validates `raw` via [`validate_home_path`] and stores it in `alloc`.
-    pub fn try_new(raw: &str, alloc: A) -> Result<Self, BootstrapError> {
+impl<'a> ValidatedHome<'a> {
+    pub fn try_new(raw: &'a str) -> Result<Self, BootstrapError> {
         validate_home_path(raw)?;
-        Ok(Self(OwnString::try_from_str_in(raw, alloc)?))
+        Ok(Self(raw))
     }
 
-    #[inline]
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.0
     }
 }
 
-/// Proof type carrying a validated relative path strictly inside `$BLAZE_HOME`.
-#[derive(PartialEq, Eq, Debug)]
-pub struct SafeRelPath<A: Allocator>(OwnString<A>);
+/// An owned, validated path for a queued filesystem effect.
+pub struct SafeRelPath<A: Allocator> {
+    text: CapString,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for SafeRelPath<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.text, CapString::new()).drop_with(erased.handle());
+    }
+}
 
 impl<A: Allocator> SafeRelPath<A> {
-    /// Validates `raw` via [`validate_relative_path`] and stores it in `alloc`.
-    pub fn try_new(raw: &str, alloc: A) -> Result<Self, BootstrapError> {
-        validate_relative_path(raw)?;
-        Ok(Self(OwnString::try_from_str_in(raw, alloc)?))
+    fn from_parts(parts: &[&str], alloc: A) -> Result<Self, BootstrapError> {
+        let mut path = Self { text: CapString::new(), alloc };
+        let erased = Erased::new(&path.alloc);
+        with alloc = erased.handle() {
+            path.text.try_reserve(parts.iter().fold(0usize, |n, s| n.saturating_add(s.len())))?;
+            for part in parts {
+                path.text.try_push_str(part)?;
+            }
+        }
+        validate_relative_path(path.as_str())?;
+        Ok(path)
     }
 
-    #[inline]
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.text.as_str()
     }
 }
 
@@ -373,14 +394,12 @@ pub fn store_segment_rel_path<A: Allocator>(
 ) -> Result<SafeRelPath<A>, BootstrapError> {
     let place = PlaceName::THIS.as_str();
     let id_hex = blaze_hex::encode_u64(segment_id);
-    let cap = 11usize.saturating_add(place.len()).saturating_add(16);
-    let mut text = OwnString::try_with_capacity_in(cap, alloc)?;
-    text.try_push_str("store/")?;
-    text.try_push_str(place)?;
-    text.try_push_str("/seg-")?;
-    text.try_push_str(hex_bytes_as_str(&id_hex))?;
-    validate_relative_path(text.as_str())?;
-    Ok(SafeRelPath(text))
+    SafeRelPath::from_parts(&[
+        "store/",
+        place,
+        "/seg-",
+        hex_bytes_as_str(&id_hex)?,
+    ], alloc)
 }
 
 fn staging_dir_rel_path<A: Allocator>(
@@ -390,13 +409,12 @@ fn staging_dir_rel_path<A: Allocator>(
 ) -> Result<SafeRelPath<A>, BootstrapError> {
     let hex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
-    let mut text = OwnString::try_with_capacity_in(100, alloc)?;
-    text.try_push_str("releases/.staging-")?;
-    text.try_push_str(hex_bytes_as_str(&hex))?;
-    text.try_push_str("-")?;
-    text.try_push_str(hex_bytes_as_str(&nonce_hex))?;
-    validate_relative_path(text.as_str())?;
-    Ok(SafeRelPath(text))
+    SafeRelPath::from_parts(&[
+        "releases/.staging-",
+        hex_bytes_as_str(&hex)?,
+        "-",
+        hex_bytes_as_str(&nonce_hex)?,
+    ], alloc)
 }
 
 fn staged_segment_rel_path<A: Allocator>(
@@ -408,16 +426,15 @@ fn staged_segment_rel_path<A: Allocator>(
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
     let shex = blaze_hex::encode_array::<32, 64>(&seg_digest.0);
-    let mut text = OwnString::try_with_capacity_in(184, alloc)?;
-    text.try_push_str("releases/.staging-")?;
-    text.try_push_str(hex_bytes_as_str(&bhex))?;
-    text.try_push_str("-")?;
-    text.try_push_str(hex_bytes_as_str(&nonce_hex))?;
-    text.try_push_str("/seg-")?;
-    text.try_push_str(hex_bytes_as_str(&shex))?;
-    text.try_push_str(".blps.part")?;
-    validate_relative_path(text.as_str())?;
-    Ok(SafeRelPath(text))
+    SafeRelPath::from_parts(&[
+        "releases/.staging-",
+        hex_bytes_as_str(&bhex)?,
+        "-",
+        hex_bytes_as_str(&nonce_hex)?,
+        "/seg-",
+        hex_bytes_as_str(&shex)?,
+        ".blps.part",
+    ], alloc)
 }
 
 fn staged_manifest_rel_path<A: Allocator>(
@@ -427,14 +444,13 @@ fn staged_manifest_rel_path<A: Allocator>(
 ) -> Result<SafeRelPath<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
-    let mut text = OwnString::try_with_capacity_in(116, alloc)?;
-    text.try_push_str("releases/.staging-")?;
-    text.try_push_str(hex_bytes_as_str(&bhex))?;
-    text.try_push_str("-")?;
-    text.try_push_str(hex_bytes_as_str(&nonce_hex))?;
-    text.try_push_str("/manifest.txt")?;
-    validate_relative_path(text.as_str())?;
-    Ok(SafeRelPath(text))
+    SafeRelPath::from_parts(&[
+        "releases/.staging-",
+        hex_bytes_as_str(&bhex)?,
+        "-",
+        hex_bytes_as_str(&nonce_hex)?,
+        "/manifest.txt",
+    ], alloc)
 }
 
 fn release_dir_rel_path<A: Allocator>(
@@ -442,11 +458,10 @@ fn release_dir_rel_path<A: Allocator>(
     alloc: A,
 ) -> Result<SafeRelPath<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
-    let mut text = OwnString::try_with_capacity_in(74, alloc)?;
-    text.try_push_str("releases/")?;
-    text.try_push_str(hex_bytes_as_str(&bhex))?;
-    validate_relative_path(text.as_str())?;
-    Ok(SafeRelPath(text))
+    SafeRelPath::from_parts(&[
+        "releases/",
+        hex_bytes_as_str(&bhex)?,
+    ], alloc)
 }
 
 fn temp_pointer_rel_path<A: Allocator>(
@@ -456,44 +471,39 @@ fn temp_pointer_rel_path<A: Allocator>(
 ) -> Result<SafeRelPath<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
-    let mut text = OwnString::try_with_capacity_in(106, alloc)?;
-    text.try_push_str("releases/.current.tmp-")?;
-    text.try_push_str(hex_bytes_as_str(&bhex))?;
-    text.try_push_str("-")?;
-    text.try_push_str(hex_bytes_as_str(&nonce_hex))?;
-    validate_relative_path(text.as_str())?;
-    Ok(SafeRelPath(text))
+    SafeRelPath::from_parts(&[
+        "releases/.current.tmp-",
+        hex_bytes_as_str(&bhex)?,
+        "-",
+        hex_bytes_as_str(&nonce_hex)?,
+    ], alloc)
 }
 
 #[inline]
-fn hex_bytes_as_str(bytes: &[u8]) -> &str {
+fn hex_bytes_as_str(bytes: &[u8]) -> Result<&str, BootstrapError> {
     // `blaze_hex::encode_*` writes strictly ASCII hex bytes [0-9a-f], always valid UTF-8.
-    core::str::from_utf8(bytes).unwrap_or("")
+    core::str::from_utf8(bytes).map_err(BootstrapError::HexEncoding)
 }
 
 /// Parsed CLI options for `blaze-launcher bootstrap`.
 #[derive(Debug)]
-pub struct BootstrapArgs<A: Allocator> {
+pub struct BootstrapArgs<'a> {
     pub expected_digest: ExpectedDigest,
-    pub home: ValidatedHome<A>,
+    pub home: ValidatedHome<'a>,
     pub limits: StoreBundleLimits,
 }
 
 /// Outcome of parsing `blaze-launcher bootstrap` command-line arguments.
 #[derive(Debug)]
-pub enum BootstrapCliOutcome<A: Allocator> {
+pub enum BootstrapCliOutcome<'a> {
     Help,
-    Run(BootstrapArgs<A>),
+    Run(BootstrapArgs<'a>),
 }
 
 /// Pure sans-IO parser for `blaze-launcher bootstrap` CLI flags.
-pub fn parse_bootstrap_args<'a, I, A>(
-    args: I,
-    alloc: A,
-) -> Result<BootstrapCliOutcome<A>, BootstrapError>
+pub fn parse_bootstrap_args<'a, I>(args: I) -> Result<BootstrapCliOutcome<'a>, BootstrapError>
 where
     I: IntoIterator<Item = &'a str>,
-    A: Allocator,
 {
     let mut iter = args.into_iter();
     let mut bundle_stdin = false;
@@ -548,7 +558,8 @@ where
                 let val = iter.next().ok_or(BootstrapError::BadCliArg {
                     why: "--max-segments requires an integer count",
                 })?;
-                let parsed = val.parse::<u32>().map_err(|_| BootstrapError::BadCliArg {
+                let parsed = val.parse::<u32>().map_err(|cause| BootstrapError::InvalidLimit {
+                    cause,
                     why: "--max-segments must be a valid u32",
                 })?;
                 if parsed == 0 || parsed > StoreBundleLimits::DEFAULT.max_segments {
@@ -562,12 +573,13 @@ where
                 let val = iter.next().ok_or(BootstrapError::BadCliArg {
                     why: "--max-raw-bytes requires an integer byte cap",
                 })?;
-                let parsed = val.parse::<u64>().map_err(|_| BootstrapError::BadCliArg {
+                let parsed = val.parse::<u64>().map_err(|cause| BootstrapError::InvalidLimit {
+                    cause,
                     why: "--max-raw-bytes must be a valid u64",
                 })?;
                 if parsed == 0 || parsed > StoreBundleLimits::DEFAULT.max_total_raw_bytes {
                     return Err(BootstrapError::BadCliArg {
-                        why: "--max-raw-bytes must be between 1 and default limit (2 GiB)",
+                        why: "--max-raw-bytes must be between 1 and default limit (8 GiB)",
                     });
                 }
                 limits.max_total_raw_bytes = parsed;
@@ -595,7 +607,7 @@ where
     let home_text = home_raw.ok_or(BootstrapError::BadCliArg {
         why: "missing required --home <dir> flag",
     })?;
-    let home = ValidatedHome::try_new(home_text, alloc)?;
+    let home = ValidatedHome::try_new(home_text)?;
     Ok(BootstrapCliOutcome::Run(BootstrapArgs { expected_digest: expected, home, limits }))
 }
 
@@ -603,7 +615,13 @@ where
 #[derive(Debug)]
 pub enum BootstrapError {
     BadCliArg { why: &'static str },
+    InvalidLimit { why: &'static str, cause: core::num::ParseIntError },
+    OutOfRange { what: &'static str, cause: core::num::TryFromIntError },
+    DigestHex(blaze_hex::DecodeError),
+    HexEncoding(core::str::Utf8Error),
     InvalidExpectedDigest { why: &'static str },
+    #[cfg(unix)]
+    RelativePath(bstd::safety::SafeRelPathError),
     PathEscape { why: &'static str },
     EmptyBundle,
     Bundle(StoreBundleError),
@@ -619,7 +637,13 @@ impl fmt::Display for BootstrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadCliArg { why } => write!(f, "bootstrap arguments invalid: {why}"),
+            Self::InvalidLimit { why, cause } => write!(f, "bootstrap arguments invalid: {why}: {cause}"),
+            Self::OutOfRange { what, cause } => write!(f, "{what}: {cause}"),
+            Self::HexEncoding(cause) => write!(f, "invalid path hex encoding: {cause}"),
+            Self::DigestHex(cause) => write!(f, "bootstrap expected digest invalid: {cause}"),
             Self::InvalidExpectedDigest { why } => write!(f, "bootstrap expected digest invalid: {why}"),
+            #[cfg(unix)]
+            Self::RelativePath(why) => write!(f, "bootstrap relative path refused: {why}"),
             Self::PathEscape { why } => write!(f, "bootstrap path refused: {why}"),
             Self::EmptyBundle => {
                 write!(f, "bootstrap BZEX01 bundle contains zero segments; refusing empty release")
@@ -654,6 +678,27 @@ pub trait LocalStoreView {
     ) -> bool;
 }
 
+/// The manifest can outlive the unpacker while the driver writes a queued effect.
+pub struct ReleaseManifest<A: Allocator> {
+    bytes: CapVec<u8>,
+    alloc: A,
+}
+
+impl<A: Allocator> ReleaseManifest<A> {
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl<A: Allocator> Drop for ReleaseManifest<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.bytes.clear_and_free();
+        }
+    }
+}
+
 /// Atomic filesystem effect emitted by [`BootstrapUnpacker`] for its thin driver to execute.
 pub enum BootstrapEffect<A: Allocator> {
     /// Write a newly decoded, BLAKE3-verified, 16 KiB page-aligned `BLPS` segment into private
@@ -675,7 +720,7 @@ pub enum BootstrapEffect<A: Allocator> {
     /// Write an immutable release metadata file inside the private staging directory and fsync.
     WriteStagedReleaseFile {
         staged_path: SafeRelPath<A>,
-        bytes: OwnVec<u8, A>,
+        bytes: ReleaseManifest<A>,
     },
     /// Atomically promote the private staging directory to immutable `releases/<bundle_digest>`.
     PromoteReleaseDir {
@@ -743,14 +788,29 @@ pub struct BootstrapUnpacker<A: Allocator + Copy> {
     failed: bool,
     header_digest: Option<ContentId>,
     directory_plan: Option<DirectoryPlan>,
-    cached_flags: OwnVec<bool, A>,
-    seen_segment_ids: OwnVec<(u64, ContentId), A>,
-    staged_segments: OwnVec<StagedSegmentRecord, A>,
+    cached_flags: CapVec<bool>,
+    seen_segment_ids: CapVec<(u64, ContentId)>,
+    staged_segments: CapVec<StagedSegmentRecord>,
+    effects: VecDeque<BootstrapEffect<A>>,
     segments_written: u32,
     segments_reused: u32,
     bytes_written: u64,
-    staging_touched: bool,
-    pointer_touched: bool,
+    // Arm cleanup before handing writes to the driver. On allocation refusal
+    // abort can reuse these paths and the slots in the cleared effect queue.
+    staging_cleanup: Option<SafeRelPath<A>>,
+    pointer_cleanup: Option<SafeRelPath<A>>,
+}
+
+impl<A: Allocator + Copy> Drop for BootstrapUnpacker<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() {
+            self.cached_flags.clear_and_free();
+            self.seen_segment_ids.clear_and_free();
+            self.staged_segments.clear_and_free();
+            replace_linear(&mut self.effects, VecDeque::new()).free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> BootstrapUnpacker<A> {
@@ -779,14 +839,15 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             failed: false,
             header_digest: None,
             directory_plan: None,
-            cached_flags: OwnVec::new_in(alloc),
-            seen_segment_ids: OwnVec::new_in(alloc),
-            staged_segments: OwnVec::new_in(alloc),
+            cached_flags: CapVec::new(),
+            seen_segment_ids: CapVec::new(),
+            staged_segments: CapVec::new(),
+            effects: VecDeque::new(),
             segments_written: 0,
             segments_reused: 0,
             bytes_written: 0,
-            staging_touched: false,
-            pointer_touched: false,
+            staging_cleanup: None,
+            pointer_cleanup: None,
         })
     }
 
@@ -802,6 +863,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         self.directory_plan
     }
 
+    /// Drain in emission order after a successful feed, finish or abort.
+    pub fn next_effect(&mut self) -> Option<BootstrapEffect<A>> {
+        self.effects.pop_front()
+    }
+
     /// Feeds an arbitrary chunk of `BZEX01` wire bytes.
     ///
     /// Splits at the exact header and directory boundaries so header limits, empty-bundle
@@ -811,39 +877,48 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         &mut self,
         chunk: &[u8],
         local_store: &V,
-        effects: &mut OwnVec<BootstrapEffect<A>, A>,
     ) -> Result<StreamProgress, BootstrapError> {
         if self.failed {
             return Err(BootstrapError::StreamAlreadyFailed);
         }
+        let result = self.feed_and_queue(chunk, local_store);
+        if result.is_err() {
+            // A later frame can fail after earlier frames queued staging writes.
+            self.failed = true;
+            self.effects.clear();
+        }
+        result
+    }
+
+    fn feed_and_queue<V: LocalStoreView>(
+        &mut self,
+        chunk: &[u8],
+        local_store: &V,
+    ) -> Result<StreamProgress, BootstrapError> {
         if chunk.is_empty() {
             return Ok(self.progress_snapshot());
         }
 
-        let mut cursor = 0usize;
+        let mut remaining = chunk;
         let mut last_progress = self.progress_snapshot();
 
         // Phase 1: feed up to the exact BZEX01 header boundary before allocating directory.
         if self.header_digest.is_none() {
-            let hdr_len_u64 = BUNDLE_HEADER_LEN as u64;
+            let hdr_len_u64 = u64::try_from(BUNDLE_HEADER_LEN).map_err(|cause| BootstrapError::OutOfRange {
+                what: "BZEX01 header length exceeds wire range",
+                cause,
+            })?;
             let need_u64 = hdr_len_u64.saturating_sub(self.decoder.bytes_fed());
-            let need = need_u64 as usize;
-            let take = need.min(chunk.len().saturating_sub(cursor));
+            let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
+            let take = need.min(remaining.len());
             if take > 0 {
-                let slice = &chunk[cursor..cursor + take];
+                let (slice, tail) = remaining.split_at(take);
                 self.sha256.update(slice);
-                match self.decoder.feed_raw_segments(slice, |_, _| Ok(())) {
-                    Ok(prog) => last_progress = prog,
-                    Err(err) => {
-                        self.failed = true;
-                        return Err(BootstrapError::Bundle(err));
-                    }
-                }
-                cursor = cursor.saturating_add(take);
+                last_progress = self.decoder.feed_raw_segments(slice, |_, _| Ok(()))?;
+                remaining = tail;
             }
             if let Some(hdr) = self.decoder.header() {
                 if hdr.segment_count == 0 {
-                    self.failed = true;
                     return Err(BootstrapError::EmptyBundle);
                 }
                 self.header_digest = Some(hdr.digest);
@@ -854,7 +929,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         // `local_store` and check for colliding segment IDs BEFORE buffering any segment payload.
         if self.header_digest.is_some()
             && self.directory_plan.is_none()
-            && cursor < chunk.len()
+            && !remaining.is_empty()
         {
             let header = self.decoder.header().ok_or(StoreBundleError::Malformed {
                 what: "missing header for extent directory",
@@ -863,34 +938,24 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             let dir_end_u64 = bundle_prefix_len(header)?;
             let need_u64 = dir_end_u64.saturating_sub(self.decoder.bytes_fed());
             let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
-            let take = need.min(chunk.len().saturating_sub(cursor));
+            let take = need.min(remaining.len());
             if take > 0 {
-                let slice = &chunk[cursor..cursor + take];
+                let (slice, tail) = remaining.split_at(take);
                 self.sha256.update(slice);
-                match self.decoder.feed_raw_segments(slice, |_, _| Ok(())) {
-                    Ok(prog) => last_progress = prog,
-                    Err(err) => {
-                        self.failed = true;
-                        return Err(BootstrapError::Bundle(err));
-                    }
-                }
-                cursor = cursor.saturating_add(take);
+                last_progress = self.decoder.feed_raw_segments(slice, |_, _| Ok(()))?;
+                remaining = tail;
             }
             if self.decoder.directory().is_some() {
-                if let Err(err) = self.build_directory_plan(local_store) {
-                    self.failed = true;
-                    return Err(err);
-                }
+                self.build_directory_plan(local_store)?;
             }
         }
 
-        // Phase 3: stream wire segments, skipping already-cached segments (0 redundant writes)
-        // and decoding missing segments directly into 16 KiB page-aligned verified BLPS segments.
-        if cursor < chunk.len() {
-            let slice = &chunk[cursor..];
+        // Phase 3: the decoder verifies every frame. Only missing segments need
+        // a page-aligned BLPS staging write.
+        if !remaining.is_empty() {
+            let slice = remaining;
             self.sha256.update(slice);
             let Some(bundle_digest) = self.header_digest else {
-                self.failed = true;
                 return Err(BootstrapError::Bundle(StoreBundleError::Malformed {
                     what: "missing validated BZEX01 header before segment payload",
                     at: self.decoder.bytes_fed(),
@@ -903,12 +968,18 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             let segments_written = &mut self.segments_written;
             let segments_reused = &mut self.segments_reused;
             let bytes_written = &mut self.bytes_written;
-            let staging_touched = &mut self.staging_touched;
+            let staging_cleanup = &mut self.staging_cleanup;
+            let effects = &mut self.effects;
             let mut callback_err: Option<BootstrapError> = None;
 
             let feed_res = self.decoder.feed_raw_segments(slice, |meta, raw_wire| {
-                let idx = usize::try_from(meta.index).unwrap_or(usize::MAX);
-                let is_cached = cached_flags.get(idx).copied().unwrap_or(false);
+                let idx = usize::try_from(meta.index).map_err(|cause| {
+                    let what = "bootstrap segment index exceeds address space";
+                    callback_err = Some(BootstrapError::OutOfRange { what, cause });
+                    what
+                })?;
+                let &is_cached = cached_flags.get(idx)
+                    .ok_or("bootstrap segment index outside directory plan")?;
                 if is_cached {
                     *segments_reused = segments_reused.saturating_add(1);
                     drop(raw_wire);
@@ -922,7 +993,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
                     staged_segments,
                     segments_written,
                     bytes_written,
-                    staging_touched,
+                    staging_cleanup,
                     effects,
                     alloc,
                 ) {
@@ -935,16 +1006,9 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             });
 
             if let Some(err) = callback_err {
-                self.failed = true;
                 return Err(err);
             }
-            match feed_res {
-                Ok(prog) => last_progress = prog,
-                Err(err) => {
-                    self.failed = true;
-                    return Err(BootstrapError::Bundle(err));
-                }
-            }
+            last_progress = feed_res?;
         }
 
         Ok(last_progress)
@@ -953,41 +1017,45 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
     /// Finalizes the stream, checks the length and
     /// any pinned SHA-256 digest, and ONLY THEN emits atomic segment promotions, immutable release
     /// directory promotion, and the atomic `releases/current` pointer flip.
-    pub fn finish(
-        &mut self,
-        effects: &mut OwnVec<BootstrapEffect<A>, A>,
-    ) -> Result<BootstrapSummary, BootstrapError> {
+    pub fn finish(&mut self) -> Result<BootstrapSummary, BootstrapError> {
         if self.failed {
             return Err(BootstrapError::StreamAlreadyFailed);
         }
+        self.failed = true;
+        let result = self.finish_and_queue();
+        if result.is_err() {
+            // Never expose partial promotions after an allocation or validation failure.
+            self.effects.clear();
+        }
+        result
+    }
+
+    fn finish_and_queue(&mut self) -> Result<BootstrapSummary, BootstrapError> {
         let alloc = self.alloc;
         let total_wire_bytes = self.decoder.bytes_fed();
-        let mut dir_entries: OwnVec<BundleDirEntry, A> = OwnVec::new_in(alloc);
-        if let Some(dir) = self.decoder.directory() {
-            dir_entries.try_reserve(dir.len())?;
-            for &entry in dir {
-                dir_entries.try_push(entry).map_err(|rej| rej.why)?;
-            }
-        }
+        let erased = Erased::new(alloc);
+        let dir_entries = with alloc = erased.handle() {
+            CapVec::try_from_slice(self.decoder.directory().unwrap_or_default())?
+        };
+        let dir_entries = LinearGuard::new(dir_entries, |entries| entries.drop_with(erased.handle()));
         // Replace decoder with a fresh sentinel before consuming it by value so `&mut self` can
         // remain callable for `abort_effects` if `finish()` rejects truncation or digest mismatch.
         let decoder = core::mem::replace(
             &mut self.decoder,
             StreamBundleDecoder::new(StoreBundleLimits::DEFAULT, alloc),
         );
-        self.failed = true;
         let header = decoder.finish()?;
         if header.segment_count == 0 {
             return Err(BootstrapError::EmptyBundle);
         }
         let computed_sha256 = self.sha256.finish();
-        if let Some(expected_sha256) = self.expected.expected_sha256()
-            && computed_sha256 != expected_sha256
-        {
-            return Err(BootstrapError::Sha256Mismatch {
-                expected: expected_sha256,
-                computed: computed_sha256,
-            });
+        if let Some(expected_sha256) = self.expected.expected_sha256() {
+            if computed_sha256 != expected_sha256 {
+                return Err(BootstrapError::Sha256Mismatch {
+                    expected: expected_sha256,
+                    computed: computed_sha256,
+                });
+            }
         }
         let accounted = self.segments_written.saturating_add(self.segments_reused);
         if accounted != header.segment_count {
@@ -1003,13 +1071,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             let from_staged =
                 staged_segment_rel_path(header.digest, staging_nonce, staged.digest, alloc)?;
             let to_store = store_segment_rel_path(staged.segment_id, alloc)?;
-            effects
-                .try_push(BootstrapEffect::PromoteSegment {
-                    from_staged,
-                    to_store,
-                    digest: staged.digest,
-                })
-                .map_err(|rej| rej.why)?;
+            enqueue(&mut self.effects, self.alloc, BootstrapEffect::PromoteSegment {
+                from_staged,
+                to_store,
+                digest: staged.digest,
+            })?;
         }
 
         // 2. Write immutable release manifest inside private staging dir.
@@ -1017,33 +1083,29 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         // bytes, so the transport SHA-256 belongs only in the pin check and summary.
         let manifest_bytes = encode_release_manifest(&header, dir_entries.as_slice(), alloc)?;
         let staged_manifest = staged_manifest_rel_path(header.digest, staging_nonce, alloc)?;
-        effects
-            .try_push(BootstrapEffect::WriteStagedReleaseFile {
-                staged_path: staged_manifest,
-                bytes: manifest_bytes,
-            })
-            .map_err(|rej| rej.why)?;
-        self.staging_touched = true;
+        enqueue(&mut self.effects, self.alloc, BootstrapEffect::WriteStagedReleaseFile {
+            staged_path: staged_manifest,
+            bytes: manifest_bytes,
+        })?;
+        if self.staging_cleanup.is_none() {
+            self.staging_cleanup = Some(staging_dir_rel_path(header.digest, staging_nonce, alloc)?);
+        }
 
         // 3. Atomically promote private staging dir -> immutable `releases/<digest>`.
         let from_staging_dir = staging_dir_rel_path(header.digest, staging_nonce, alloc)?;
         let to_release_dir = release_dir_rel_path(header.digest, alloc)?;
-        effects
-            .try_push(BootstrapEffect::PromoteReleaseDir { from_staging_dir, to_release_dir })
-            .map_err(|rej| rej.why)?;
+        enqueue(&mut self.effects, self.alloc, BootstrapEffect::PromoteReleaseDir { from_staging_dir, to_release_dir })?;
 
         // 4. Atomically flip `releases/current` -> `releases/<digest>` (zero in-place overwrites).
         let temp_pointer_path = temp_pointer_rel_path(header.digest, staging_nonce, alloc)?;
-        let current_pointer_path = SafeRelPath::try_new(RELEASE_CURRENT_REL, alloc)?;
+        let current_pointer_path = SafeRelPath::from_parts(&[RELEASE_CURRENT_REL], alloc)?;
         let target_release_rel = release_dir_rel_path(header.digest, alloc)?;
-        self.pointer_touched = true;
-        effects
-            .try_push(BootstrapEffect::FlipCurrentPointer {
-                temp_pointer_path,
-                current_pointer_path,
-                target_release_rel,
-            })
-            .map_err(|rej| rej.why)?;
+        self.pointer_cleanup = Some(temp_pointer_rel_path(header.digest, staging_nonce, alloc)?);
+        enqueue(&mut self.effects, self.alloc, BootstrapEffect::FlipCurrentPointer {
+            temp_pointer_path,
+            current_pointer_path,
+            target_release_rel,
+        })?;
 
         Ok(BootstrapSummary {
             digest: header.digest,
@@ -1063,25 +1125,17 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
 
     /// Emits private staging-directory and temporary-pointer cleanup effects when a stream fails
     /// or aborts, leaving `$BLAZE_HOME/store` and `$BLAZE_HOME/releases/current` intact.
-    pub fn abort_effects(
-        &self,
-        effects: &mut OwnVec<BootstrapEffect<A>, A>,
-    ) -> Result<(), BootstrapError> {
-        if let Some(bundle_digest) = self.header_digest {
-            if self.staging_touched {
-                let staging_dir =
-                    staging_dir_rel_path(bundle_digest, self.staging_nonce, self.alloc)?;
-                effects
-                    .try_push(BootstrapEffect::RemoveStagingDir { staging_dir })
-                    .map_err(|rej| rej.why)?;
-            }
-            if self.pointer_touched {
-                let temp_pointer_path =
-                    temp_pointer_rel_path(bundle_digest, self.staging_nonce, self.alloc)?;
-                effects
-                    .try_push(BootstrapEffect::RemoveTempPointer { temp_pointer_path })
-                    .map_err(|rej| rej.why)?;
-            }
+    pub fn abort_effects(&mut self) -> Result<(), BootstrapError> {
+        // A failed finish may have queued only a prefix of its promotions.
+        self.failed = true;
+        self.effects.clear();
+        // Staging required a queued write. The temporary pointer additionally
+        // required a queued release promotion, so both removals already fit.
+        if let Some(staging_dir) = self.staging_cleanup.take() {
+            enqueue(&mut self.effects, self.alloc, BootstrapEffect::RemoveStagingDir { staging_dir })?;
+        }
+        if let Some(temp_pointer_path) = self.pointer_cleanup.take() {
+            enqueue(&mut self.effects, self.alloc, BootstrapEffect::RemoveTempPointer { temp_pointer_path })?;
         }
         Ok(())
     }
@@ -1109,8 +1163,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         let alloc = self.alloc;
         self.cached_flags.clear();
         self.seen_segment_ids.clear();
-        self.cached_flags.try_reserve(dir.len())?;
-        self.seen_segment_ids.try_reserve(dir.len())?;
+        let erased = Erased::new(alloc);
+        with alloc = erased.handle() {
+            self.cached_flags.try_reserve(dir.len())?;
+            self.seen_segment_ids.try_reserve(dir.len())?;
+        }
 
         let mut cached_segments: u32 = 0;
         let mut missing_segments: u32 = 0;
@@ -1128,13 +1185,15 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
                     });
                 }
             }
-            self.seen_segment_ids
-                .try_push((seg_id, entry.digest))
-                .map_err(|rej| rej.why)?;
+            with alloc = erased.handle() {
+                self.seen_segment_ids.try_push((seg_id, entry.digest)).map_err(|rej| rej.why)?;
+            }
 
             let store_rel = store_segment_rel_path(seg_id, alloc)?;
             let is_cached = local_store.has_verified_segment(store_rel.as_str(), *entry);
-            self.cached_flags.try_push(is_cached).map_err(|rej| rej.why)?;
+            with alloc = erased.handle() {
+                self.cached_flags.try_push(is_cached).map_err(|rej| rej.why)?;
+            }
             if is_cached {
                 cached_segments = cached_segments.saturating_add(1);
                 cached_raw_bytes = cached_raw_bytes.saturating_add(entry.extent.len);
@@ -1157,59 +1216,73 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
     }
 }
 
+fn enqueue<A: Allocator>(
+    effects: &mut VecDeque<BootstrapEffect<A>>,
+    alloc: A,
+    effect: BootstrapEffect<A>,
+) -> Result<(), BootstrapError> {
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() {
+        effects.try_push_back(effect).map_err(|rej| BootstrapError::Alloc(rej.why))
+    }
+}
+
 fn decode_and_stage_segment<A: Allocator + Copy>(
     bundle_digest: ContentId,
     staging_nonce: u64,
     meta: BundleDirEntry,
     wire: &[u8],
-    staged_segments: &mut OwnVec<StagedSegmentRecord, A>,
+    staged_segments: &mut CapVec<StagedSegmentRecord>,
     segments_written: &mut u32,
     bytes_written: &mut u64,
-    staging_touched: &mut bool,
-    effects: &mut OwnVec<BootstrapEffect<A>, A>,
+    staging_cleanup: &mut Option<SafeRelPath<A>>,
+    effects: &mut VecDeque<BootstrapEffect<A>>,
     alloc: A,
 ) -> Result<(), BootstrapError> {
     let blps_buf = meta.decode_raw(wire, alloc)?;
     let page_aligned = PageAlignedSegment::from_bytes_in(blps_buf.as_slice(), alloc)?;
     let segment_id = segment_id_of(meta.digest);
     let staged_path = staged_segment_rel_path(bundle_digest, staging_nonce, meta.digest, alloc)?;
-    staged_segments
-        .try_push(StagedSegmentRecord { digest: meta.digest, segment_id })
-        .map_err(|rej| rej.why)?;
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() {
+        staged_segments
+            .try_push(StagedSegmentRecord { digest: meta.digest, segment_id })
+            .map_err(|rej| rej.why)?;
+    }
     *segments_written = segments_written.saturating_add(1);
     *bytes_written = bytes_written.saturating_add(meta.extent.len);
-    *staging_touched = true;
-
-    effects
-        .try_push(BootstrapEffect::WriteStagedSegment {
-            staged_path,
-            digest: meta.digest,
-            segment_id,
-            raw_len: meta.extent.len,
-            data: page_aligned,
-        })
-        .map_err(|rej| rej.why)?;
+    enqueue(effects, alloc, BootstrapEffect::WriteStagedSegment {
+        staged_path,
+        digest: meta.digest,
+        segment_id,
+        raw_len: meta.extent.len,
+        data: page_aligned,
+    })?;
+    if staging_cleanup.is_none() {
+        *staging_cleanup = Some(staging_dir_rel_path(bundle_digest, staging_nonce, alloc)?);
+    }
     Ok(())
 }
 
-fn push_u64_decimal<A: Allocator>(
-    out: &mut OwnVec<u8, A>,
+fn push_u64_decimal(
+    out: &mut CapVec<u8>,
+    alloc: blaze_own::Alloc<'_>,
     mut value: u64,
 ) -> Result<(), AllocFailure> {
     let mut digits = [0u8; 20];
-    let mut len = 0usize;
-    loop {
-        let rem = u8::try_from(value % 10).unwrap_or(0);
-        digits[len] = b'0'.saturating_add(rem);
-        len = len.saturating_add(1);
+    // A u64 has at most 20 decimal digits. Unused leading slots stay NUL.
+    for digit in digits.iter_mut().rev() {
+        let [remainder, ..] = (value % 10).to_le_bytes();
+        *digit = b'0' + remainder;
         value /= 10;
         if value == 0 {
             break;
         }
     }
-    while len > 0 {
-        len = len.saturating_sub(1);
-        out.try_push(digits[len]).map_err(|rej| rej.why)?;
+    with alloc = alloc {
+        for &digit in digits.iter().skip_while(|&&byte| byte == 0) {
+            out.try_push(digit).map_err(|rej| rej.why)?;
+        }
     }
     Ok(())
 }
@@ -1218,43 +1291,48 @@ fn encode_release_manifest<A: Allocator>(
     header: &StoreBundleHeader,
     entries: &[BundleDirEntry],
     alloc: A,
-) -> Result<OwnVec<u8, A>, BootstrapError> {
+) -> Result<ReleaseManifest<A>, BootstrapError> {
     let digest_hex = blaze_hex::encode_array::<32, 64>(&header.digest.0);
     let ns_hex = blaze_hex::encode_u64(header.namespace.0);
 
     let est = 256usize.saturating_add(entries.len().saturating_mul(112));
-    let mut out = OwnVec::try_with_capacity_in(est, alloc)?;
-    out.try_extend_from_slice(b"format=BZEX01\n")?;
-    out.try_extend_from_slice(b"digest=")?;
-    out.try_extend_from_slice(&digest_hex)?;
-    out.try_extend_from_slice(b"\nnamespace=")?;
-    out.try_extend_from_slice(&ns_hex)?;
-    out.try_extend_from_slice(b"\ntoolchain=")?;
-    out.try_extend_from_slice(header.toolchain.as_str().as_bytes())?;
-    out.try_extend_from_slice(b"\ntarget=")?;
-    out.try_extend_from_slice(header.target.as_str().as_bytes())?;
-    out.try_extend_from_slice(b"\ncfg=")?;
-    out.try_extend_from_slice(header.cfg.as_str().as_bytes())?;
-    out.try_extend_from_slice(b"\nsegment_count=")?;
-    push_u64_decimal(&mut out, u64::from(header.segment_count))?;
-    out.try_extend_from_slice(b"\ntotal_raw_bytes=")?;
-    push_u64_decimal(&mut out, header.total_raw_bytes)?;
-    out.try_extend_from_slice(b"\n")?;
-
-    for entry in entries {
-        let seg_id_hex = blaze_hex::encode_u64(segment_id_of(entry.digest));
-        let seg_dig_hex = blaze_hex::encode_array::<32, 64>(&entry.digest.0);
-        out.try_extend_from_slice(b"segment=seg-")?;
-        out.try_extend_from_slice(&seg_id_hex)?;
-        out.try_extend_from_slice(b" ")?;
-        out.try_extend_from_slice(&seg_dig_hex)?;
-        out.try_extend_from_slice(b" ")?;
-        push_u64_decimal(&mut out, entry.extent.len)?;
-        out.try_extend_from_slice(b" ")?;
-        push_u64_decimal(&mut out, u64::from(entry.record_count))?;
+    let mut manifest = ReleaseManifest { bytes: CapVec::new(), alloc };
+    let erased = Erased::new(&manifest.alloc);
+    let out = &mut manifest.bytes;
+    with alloc = erased.handle() {
+        out.try_reserve_exact(est.min(512 * 1024))?;
+        out.try_extend_from_slice(b"format=BZEX01\n")?;
+        out.try_extend_from_slice(b"digest=")?;
+        out.try_extend_from_slice(&digest_hex)?;
+        out.try_extend_from_slice(b"\nnamespace=")?;
+        out.try_extend_from_slice(&ns_hex)?;
+        out.try_extend_from_slice(b"\ntoolchain=")?;
+        out.try_extend_from_slice(header.toolchain.as_str().as_bytes())?;
+        out.try_extend_from_slice(b"\ntarget=")?;
+        out.try_extend_from_slice(header.target.as_str().as_bytes())?;
+        out.try_extend_from_slice(b"\ncfg=")?;
+        out.try_extend_from_slice(header.cfg.as_str().as_bytes())?;
+        out.try_extend_from_slice(b"\nsegment_count=")?;
+        push_u64_decimal(out, erased.handle(), u64::from(header.segment_count))?;
+        out.try_extend_from_slice(b"\ntotal_raw_bytes=")?;
+        push_u64_decimal(out, erased.handle(), header.total_raw_bytes)?;
         out.try_extend_from_slice(b"\n")?;
+
+        for entry in entries {
+            let seg_id_hex = blaze_hex::encode_u64(segment_id_of(entry.digest));
+            let seg_dig_hex = blaze_hex::encode_array::<32, 64>(&entry.digest.0);
+            out.try_extend_from_slice(b"segment=seg-")?;
+            out.try_extend_from_slice(&seg_id_hex)?;
+            out.try_extend_from_slice(b" ")?;
+            out.try_extend_from_slice(&seg_dig_hex)?;
+            out.try_extend_from_slice(b" ")?;
+            push_u64_decimal(out, erased.handle(), entry.extent.len)?;
+            out.try_extend_from_slice(b" ")?;
+            push_u64_decimal(out, erased.handle(), u64::from(entry.record_count))?;
+            out.try_extend_from_slice(b"\n")?;
+        }
     }
-    Ok(out)
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -1267,7 +1345,7 @@ mod tests {
     use blaze_keyed::kind::{CodeRecord, Kind as _, SpanTable, Tag};
     use blaze_own::{SharedAlloc, Vec as OwnVec};
     use blaze_remote::store_bundle::{
-        StoreBundleMeta, StoreBundleSummary, pack_store_bundle,
+        StoreBundleMeta, StoreBundleSummary, pack_store_bundle, parse_bundle_prefix,
     };
 
     use super::*;
@@ -1310,8 +1388,8 @@ mod tests {
             self.staging_removals = 0;
         }
 
-        fn apply<A: Allocator>(&mut self, effects: &mut OwnVec<BootstrapEffect<A>, A>) {
-            for effect in effects.drain(..) {
+        fn apply<A: Allocator + Copy>(&mut self, unpacker: &mut BootstrapUnpacker<A>) {
+            while let Some(effect) = unpacker.next_effect() {
                 match effect {
                     BootstrapEffect::WriteStagedSegment { staged_path, raw_len, data, .. } => {
                         let mut assembled = std::vec::Vec::with_capacity(data.len());
@@ -1543,11 +1621,10 @@ mod tests {
             let mut unpacker =
                 BootstrapUnpacker::try_new(expected, StoreBundleLimits::DEFAULT, nonce, alloc)
                     .expect("try_new");
-            let mut effects = OwnVec::new_in(alloc);
             let mut saw_early_plan = false;
 
             for piece in bundle.as_slice().chunks(chunk_size) {
-                let prog = unpacker.feed(piece, &fs, &mut effects).expect("feed");
+                let prog = unpacker.feed(piece, &fs).expect("feed");
                 if prog.directory_ready && !saw_early_plan {
                     let plan = unpacker.directory_plan().expect("directory plan ready");
                     assert_eq!(plan.segment_count, 2);
@@ -1555,7 +1632,7 @@ mod tests {
                     assert_eq!(plan.missing_segments, 2);
                     saw_early_plan = true;
                 }
-                fs.apply(&mut effects);
+                fs.apply(&mut unpacker);
             }
             assert!(saw_early_plan, "directory plan must be available before promotion");
             // Nothing promoted before `finish()`!
@@ -1564,8 +1641,8 @@ mod tests {
             assert_eq!(fs.current_flips, 0);
             assert!(fs.current_pointer().is_none());
 
-            let done = unpacker.finish(&mut effects).expect("finish");
-            fs.apply(&mut effects);
+            let done = unpacker.finish().expect("finish");
+            fs.apply(&mut unpacker);
 
             assert_eq!(done.digest, summary.digest);
             assert_eq!(done.sha256, sha256);
@@ -1601,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn already_cached_segments_skip_decode_and_write_zero_bytes() {
+    fn already_cached_segments_skip_materialization_and_write_zero_bytes() {
         let alloc = SharedAlloc::global();
         let (seg1, seg2, bundle, summary, sha256) = make_test_bundle();
         let d1 = check_segment(seg1.as_slice()).expect("seg1").digest;
@@ -1618,18 +1695,17 @@ mod tests {
             alloc,
         )
         .expect("try_new");
-        let mut effects = OwnVec::new_in(alloc);
         for piece in bundle.as_slice().chunks(512) {
-            unpacker.feed(piece, &fs, &mut effects).expect("feed");
-            fs.apply(&mut effects);
+            unpacker.feed(piece, &fs).expect("feed");
+            fs.apply(&mut unpacker);
         }
         let plan = unpacker.directory_plan().expect("plan");
         assert_eq!(plan.cached_segments, 1);
         assert_eq!(plan.missing_segments, 1);
         assert_eq!(plan.missing_raw_bytes, u64::try_from(seg2.len()).unwrap_or(0));
 
-        let done = unpacker.finish(&mut effects).expect("finish");
-        fs.apply(&mut effects);
+        let done = unpacker.finish().expect("finish");
+        fs.apply(&mut unpacker);
         assert_eq!(done.segments_reused, 1);
         assert_eq!(done.segments_written, 1);
         assert_eq!(done.bytes_written, u64::try_from(seg2.len()).unwrap_or(0));
@@ -1645,17 +1721,14 @@ mod tests {
             alloc,
         )
         .expect("try_new 2");
-        // A changed byte in a skipped frame changes the transport digest. SimFs requires
-        // the same immutable manifest as the pristine stream during release promotion.
-        let mut cached_wire = bundle.as_slice().to_vec();
-        *cached_wire.last_mut().expect("frame payload") ^= 0x80;
-        for piece in cached_wire.chunks(1024) {
-            unpacker2.feed(piece, &fs, &mut effects).expect("feed 2");
-            fs.apply(&mut effects);
+        // The decoder still authenticates cached frames before the callback.
+        for piece in bundle.as_slice().chunks(1024) {
+            unpacker2.feed(piece, &fs).expect("feed 2");
+            fs.apply(&mut unpacker2);
         }
-        let done2 = unpacker2.finish(&mut effects).expect("finish 2");
-        assert_ne!(done2.sha256, done.sha256);
-        fs.apply(&mut effects);
+        let done2 = unpacker2.finish().expect("finish 2");
+        assert_eq!(done2.sha256, done.sha256);
+        fs.apply(&mut unpacker2);
         assert_eq!(done2.segments_reused, 2);
         assert_eq!(done2.segments_written, 0);
         assert_eq!(done2.bytes_written, 0);
@@ -1675,7 +1748,11 @@ mod tests {
         let p2 = store_segment_rel_path(segment_id_of(d2), alloc).expect("p2");
 
         // Flip 1 bit in magic, header target, header digest, directory entry, and wire payload.
-        let offsets = [0usize, 100usize, 32usize, BUNDLE_HEADER_LEN + 5, bundle.len() - 1];
+        let prefix = parse_bundle_prefix(bundle.as_slice(), StoreBundleLimits::DEFAULT, alloc)
+            .expect("verified bundle directory");
+        let last_frame = usize::try_from(prefix.entries.as_slice().last().expect("frame").wire_offset)
+            .expect("frame offset");
+        let offsets = [0usize, 100usize, 32usize, BUNDLE_HEADER_LEN + 5, last_frame, bundle.len() - 1];
         for off in offsets {
             let mut mutated = bundle.as_slice().to_vec();
             mutated[off] ^= 0x01;
@@ -1687,11 +1764,10 @@ mod tests {
                 alloc,
             )
             .expect("try_new");
-            let mut effects = OwnVec::new_in(alloc);
             let mut err = None;
             for piece in mutated.chunks(64) {
-                match unpacker.feed(piece, &fs, &mut effects) {
-                    Ok(_) => fs.apply(&mut effects),
+                match unpacker.feed(piece, &fs) {
+                    Ok(_) => fs.apply(&mut unpacker),
                     Err(why) => {
                         err = Some(why);
                         break;
@@ -1699,49 +1775,64 @@ mod tests {
                 }
             }
             if err.is_none() {
-                err = unpacker.finish(&mut effects).err();
-            } else {
-                unpacker.abort_effects(&mut effects).expect("abort");
-                fs.apply(&mut effects);
+                err = unpacker.finish().err();
             }
             assert!(err.is_some(), "1-bit flip at offset {off} MUST be rejected loudly");
+            unpacker.abort_effects().expect("abort");
+            fs.apply(&mut unpacker);
+            assert!(fs.files.is_empty(), "abort must remove private staging files");
             assert_eq!(fs.segment_promotions, 0, "corrupt bundle must never promote segments");
             assert_eq!(fs.release_promotions, 0, "corrupt bundle must never promote release");
             assert_eq!(fs.current_flips, 0, "corrupt bundle must never flip current pointer");
             assert!(fs.current_pointer().is_none());
         }
 
-        // Flip 1 bit inside an ALREADY-CACHED segment payload: MUST still fail at finish() via
-        // the raw stream SHA-256 pin.
+        // A cache hit suppresses the staging write, never wire authentication.
         let mut cached_fs = SimFs::new();
         cached_fs.files.insert(std::string::String::from(p1.as_str()), seg1.as_slice().to_vec());
         cached_fs.files.insert(std::string::String::from(p2.as_str()), seg2.as_slice().to_vec());
-        let mut mutated_cached = bundle.as_slice().to_vec();
-        let last = mutated_cached.len() - 1;
-        mutated_cached[last] ^= 0x80;
+        let mut forged = bundle.as_slice().to_vec();
+        forged[last_frame] ^= 0x01;
+        let mut cached = BootstrapUnpacker::try_new(
+            ExpectedDigest::Blake3(summary.digest),
+            StoreBundleLimits::DEFAULT,
+            204,
+            alloc,
+        )
+        .expect("cached unpacker");
+        assert!(matches!(
+            cached.feed(&forged, &cached_fs),
+            Err(BootstrapError::Bundle(StoreBundleError::Wire { .. }))
+        ));
+        // A miss rejects the same frame and clears its queued writes too.
+        assert_eq!(cached.directory_plan().expect("cached directory").cached_segments, 2);
+        assert!(cached.next_effect().is_none());
+
+        // A valid stream with a bad transport pin must fail at finish.
+        let mut wrong_pin = sha256;
+        wrong_pin[0] ^= 0x80;
         let mut unpacker = BootstrapUnpacker::try_new(
-            ExpectedDigest::Both { blake3: summary.digest, sha256 },
+            ExpectedDigest::Both { blake3: summary.digest, sha256: wrong_pin },
             StoreBundleLimits::DEFAULT,
             202,
             alloc,
         )
         .expect("try_new cached");
-        let mut effects = OwnVec::new_in(alloc);
-        for piece in mutated_cached.chunks(128) {
-            unpacker.feed(piece, &cached_fs, &mut effects).expect("cached wire skipped during feed");
-            cached_fs.apply(&mut effects);
+        for piece in bundle.as_slice().chunks(128) {
+            unpacker.feed(piece, &cached_fs).expect("verified cached frame");
+            cached_fs.apply(&mut unpacker);
         }
-        assert!(
-            unpacker.finish(&mut effects).is_err(),
-            "1-bit corruption inside cached segment MUST fail bundle digest check at finish"
-        );
+        assert_eq!(cached_fs.staging_writes, 0);
+        assert!(matches!(
+            unpacker.finish(),
+            Err(BootstrapError::Sha256Mismatch { expected, computed })
+                if expected == wrong_pin && computed == sha256
+        ));
+        assert!(unpacker.next_effect().is_none());
         assert_eq!(cached_fs.current_flips, 0);
 
         // A forged wire SHA-256 cannot override the authenticated extent ID.
         // Inner `check_segment` / `decode_wire_segment` MUST catch it before any promotion!
-        let mut forged = bundle.as_slice().to_vec();
-        let last_idx = forged.len() - 1;
-        forged[last_idx] ^= 0x01;
         let forged_sha256 = blaze_sha256::digest(&forged);
 
         let mut forged_fs = SimFs::new();
@@ -1752,10 +1843,11 @@ mod tests {
             alloc,
         )
         .expect("forged try_new");
-        let forged_res = forged_unpacker.feed(&forged, &forged_fs, &mut effects);
+        let forged_res = forged_unpacker.feed(&forged, &forged_fs);
         assert!(forged_res.is_err(), "forged inner segment MUST fail BLPS/BZWC01 verification");
-        forged_unpacker.abort_effects(&mut effects).expect("abort forged");
-        forged_fs.apply(&mut effects);
+        assert!(forged_unpacker.next_effect().is_none());
+        forged_unpacker.abort_effects().expect("abort forged");
+        forged_fs.apply(&mut forged_unpacker);
         assert_eq!(forged_fs.segment_promotions, 0);
         assert_eq!(forged_fs.current_flips, 0);
     }
@@ -1775,12 +1867,11 @@ mod tests {
                 alloc,
             )
             .expect("try_new");
-            let mut effects = OwnVec::new_in(alloc);
             unpacker
-                .feed(&bundle.as_slice()[..cut], &fs, &mut effects)
+                .feed(&bundle.as_slice()[..cut], &fs)
                 .expect("truncated prefix feeds cleanly before finish");
-            fs.apply(&mut effects);
-            assert!(unpacker.finish(&mut effects).is_err(), "truncation at {cut} must fail");
+            fs.apply(&mut unpacker);
+            assert!(unpacker.finish().is_err(), "truncation at {cut} must fail");
             assert_eq!(fs.segment_promotions, 0);
             assert_eq!(fs.current_flips, 0);
         }
@@ -1788,7 +1879,7 @@ mod tests {
         // 2. Trailing byte after bundle end.
         let mut trailing = bundle.as_slice().to_vec();
         trailing.push(0x42);
-        let mut fs = SimFs::new();
+        let fs = SimFs::new();
         let mut unpacker = BootstrapUnpacker::try_new(
             ExpectedDigest::Blake3(summary.digest),
             StoreBundleLimits::DEFAULT,
@@ -1796,8 +1887,9 @@ mod tests {
             alloc,
         )
         .expect("try_new trailing");
-        let mut effects = OwnVec::new_in(alloc);
-        assert!(unpacker.feed(&trailing, &fs, &mut effects).is_err());
+        assert!(unpacker.feed(&trailing, &fs).is_err());
+        assert!(unpacker.next_effect().is_none(), "failed feed must discard queued writes");
+        assert!(matches!(unpacker.feed(&[], &fs), Err(BootstrapError::StreamAlreadyFailed)));
         assert_eq!(fs.current_flips, 0);
 
         // 3. Oversized segment_count & total_raw_bytes rejected at the header boundary BEFORE allocation.
@@ -1814,7 +1906,7 @@ mod tests {
         )
         .expect("try_new tight_segs");
         assert!(matches!(
-            u_segs.feed(hdr_only, &fs, &mut effects),
+            u_segs.feed(hdr_only, &fs),
             Err(BootstrapError::Bundle(StoreBundleError::TooLarge { what: "bundle segment count", .. }))
         ));
 
@@ -1830,7 +1922,7 @@ mod tests {
         )
         .expect("try_new tight_bytes");
         assert!(matches!(
-            u_bytes.feed(hdr_only, &fs, &mut effects),
+            u_bytes.feed(hdr_only, &fs),
             Err(BootstrapError::Bundle(StoreBundleError::TooLarge { what: "bundle total raw bytes", .. }))
         ));
 
@@ -1851,7 +1943,7 @@ mod tests {
         )
         .expect("try_new empty");
         assert!(matches!(
-            u_empty.feed(empty_bundle.as_slice(), &fs, &mut effects),
+            u_empty.feed(empty_bundle.as_slice(), &fs),
             Err(BootstrapError::EmptyBundle)
         ));
     }
@@ -1880,12 +1972,16 @@ mod tests {
         ];
         for bad in bad_rel_paths {
             assert!(
-                matches!(validate_relative_path(bad), Err(BootstrapError::PathEscape { .. })),
+                validate_relative_path(bad).is_err(),
                 "relative path {bad:?} MUST be rejected"
             );
         }
         assert!(validate_relative_path("store/plain/seg-0123456789abcdef").is_ok());
         assert!(validate_relative_path("releases/current").is_ok());
+        #[cfg(unix)]
+        for bad in ["store/con.txt", "releases/tail.", "releases/tail "] {
+            assert!(matches!(validate_relative_path(bad), Err(BootstrapError::RelativePath(_))));
+        }
 
         let bad_homes = [
             "",
@@ -1917,14 +2013,12 @@ mod tests {
 
     #[test]
     fn cli_arg_parser_accepts_valid_and_rejects_malformed() {
-        let alloc = SharedAlloc::global();
         let hex_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let hex_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
         // Bare 64-hex defaults to BLAKE3.
         let ok1 = parse_bootstrap_args(
             ["--bundle-stdin", "--expected-digest", hex_a, "--home", "/tmp/blaze-test"],
-            alloc,
         )
         .expect("bare blake3 args");
         assert!(matches!(
@@ -1940,7 +2034,6 @@ mod tests {
         sha_arg.push_str(hex_b);
         let ok2 = parse_bootstrap_args(
             ["--bundle-stdin", "--expected-digest", sha_arg.as_str(), "--home", "C:\\blaze"],
-            alloc,
         )
         .expect("sha256 args");
         assert!(matches!(
@@ -1966,7 +2059,6 @@ mod tests {
                 "--max-raw-bytes",
                 "65536",
             ],
-            alloc,
         )
         .expect("combined args");
         assert!(matches!(
@@ -1979,15 +2071,40 @@ mod tests {
         ));
 
         // Help returns Help cleanly.
-        assert!(matches!(parse_bootstrap_args(["--help"], alloc), Ok(BootstrapCliOutcome::Help)));
+        assert!(matches!(parse_bootstrap_args(["--help"]), Ok(BootstrapCliOutcome::Help)));
 
         // Missing required flags, unknown flag, bad hex, path traversal home all refused loudly.
-        assert!(parse_bootstrap_args(["--expected-digest", hex_a, "--home", "/tmp/x"], alloc).is_err());
-        assert!(parse_bootstrap_args(["--bundle-stdin", "--home", "/tmp/x"], alloc).is_err());
-        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", hex_a], alloc).is_err());
-        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", "deadbeef", "--home", "/tmp/x"], alloc).is_err());
-        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", hex_a, "--home", "../escape"], alloc).is_err());
-        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", hex_a, "--home", "/tmp/x", "--bogus"], alloc).is_err());
+        assert!(parse_bootstrap_args(["--expected-digest", hex_a, "--home", "/tmp/x"]).is_err());
+        assert!(parse_bootstrap_args(["--bundle-stdin", "--home", "/tmp/x"]).is_err());
+        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", hex_a]).is_err());
+        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", "deadbeef", "--home", "/tmp/x"]).is_err());
+        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", hex_a, "--home", "../escape"]).is_err());
+        assert!(parse_bootstrap_args(["--bundle-stdin", "--expected-digest", hex_a, "--home", "/tmp/x", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn abort_discards_unexecuted_publications() {
+        let (_, _, bundle, summary, _) = make_test_bundle();
+        let mut fs = SimFs::new();
+        let failing = blaze_own::testing::FailAt::never(SharedAlloc::global());
+        let mut unpacker = BootstrapUnpacker::try_new(
+            ExpectedDigest::Blake3(summary.digest),
+            StoreBundleLimits::DEFAULT,
+            7,
+            &failing,
+        )
+        .expect("unpacker");
+        unpacker.feed(bundle.as_slice(), &fs).expect("bundle");
+        fs.apply(&mut unpacker);
+        unpacker.finish().expect("queued promotions");
+        let allocations = failing.seen();
+        failing.fail_at(allocations);
+        unpacker.abort_effects().expect("abort before publication");
+        assert_eq!(failing.seen(), allocations);
+        fs.apply(&mut unpacker);
+        assert_eq!(fs.segment_promotions, 0);
+        assert_eq!(fs.current_flips, 0);
+        assert!(fs.files.is_empty());
     }
 
     #[test]
@@ -1995,8 +2112,6 @@ mod tests {
         let alloc = SharedAlloc::global();
         let (_, _, bundle, summary, _) = make_test_bundle();
         let mut fs = SimFs::new();
-        let mut effects_a = OwnVec::new_in(alloc);
-        let mut effects_b = OwnVec::new_in(alloc);
 
         let mut run_a = BootstrapUnpacker::try_new(
             ExpectedDigest::Blake3(summary.digest),
@@ -2014,21 +2129,21 @@ mod tests {
         .expect("run_b");
 
         // Both runs stream the same bundle concurrently; run_b aborts before finish while run_a completes.
-        run_a.feed(bundle.as_slice(), &fs, &mut effects_a).expect("feed a");
-        fs.apply(&mut effects_a);
+        run_a.feed(bundle.as_slice(), &fs).expect("feed a");
+        fs.apply(&mut run_a);
         run_b
-            .feed(&bundle.as_slice()[..bundle.len() - 1], &fs, &mut effects_b)
+            .feed(&bundle.as_slice()[..bundle.len() - 1], &fs)
             .expect("feed b partial");
-        fs.apply(&mut effects_b);
+        fs.apply(&mut run_b);
 
         // Aborting run_b MUST only clean up run_b's staging dir, leaving run_a's staging intact!
-        assert!(run_b.finish(&mut effects_b).is_err());
-        run_b.abort_effects(&mut effects_b).expect("abort b");
-        fs.apply(&mut effects_b);
+        assert!(run_b.finish().is_err());
+        run_b.abort_effects().expect("abort b");
+        fs.apply(&mut run_b);
 
         // run_a still promotes cleanly and flips current pointer.
-        let done_a = run_a.finish(&mut effects_a).expect("finish a");
-        fs.apply(&mut effects_a);
+        let done_a = run_a.finish().expect("finish a");
+        fs.apply(&mut run_a);
         assert_eq!(done_a.digest, summary.digest);
         assert_eq!(fs.current_flips, 1);
     }

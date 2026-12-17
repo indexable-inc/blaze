@@ -60,11 +60,12 @@ const LINES_2574: [u8; 12] =
 /// The sprite `k` is drawn as, if it is one.
 #[must_use]
 pub fn shape(k: char) -> Option<Shape> {
-    let u = k as u32;
+    let u = u32::from(k);
+    let Ok(code) = usize::try_from(u) else { return None };
     let s = |kind, a, b| Some(Shape { kind, a, b });
     match u {
-        0x2500..=0x254B if LINES_2500[(u - 0x2500) as usize] != 0 => {
-            s(kind::LINES, u32::from(LINES_2500[(u - 0x2500) as usize]), 0)
+        0x2500..=0x2503 | 0x250C..=0x254B => {
+            s(kind::LINES, u32::from(*LINES_2500.get(code - 0x2500)?), 0)
         }
         // Dashes: count, then vertical, heavy and the gap (box.zig's dashHorizontal / dashVertical calls).
         0x2504..=0x250B => {
@@ -75,14 +76,14 @@ pub fn shape(k: char) -> Option<Shape> {
         0x254D => s(kind::DASH, 2, 2 | 2 << 2),
         0x254E => s(kind::DASH, 2, 1 | 2 << 2),
         0x254F => s(kind::DASH, 2, 1 | 2 | 2 << 2),
-        0x2550..=0x256C => s(kind::LINES, u32::from(LINES_2550[(u - 0x2550) as usize]), 0),
+        0x2550..=0x256C => s(kind::LINES, u32::from(*LINES_2550.get(code - 0x2550)?), 0),
         // '╭' '╮' '╯' '╰': Ghostty's arc(.br), (.bl), (.tl), (.tr).
         0x256D => s(kind::ARC, 3, 0),
         0x256E => s(kind::ARC, 2, 0),
         0x256F => s(kind::ARC, 0, 0),
         0x2570 => s(kind::ARC, 1, 0),
         0x2571..=0x2573 => s(kind::DIAGONAL, u - 0x2570, 0),
-        0x2574..=0x257F => s(kind::LINES, u32::from(LINES_2574[(u - 0x2574) as usize]), 0),
+        0x2574..=0x257F => s(kind::LINES, u32::from(*LINES_2574.get(code - 0x2574)?), 0),
         // Block elements (block.zig).
         0x2580 => s(kind::BLOCK, 2, 4),
         0x2581..=0x2587 => s(kind::BLOCK, 3, u - 0x2580),
@@ -98,7 +99,7 @@ pub fn shape(k: char) -> Option<Shape> {
             // Quadrants: bits tl, tr, bl, br.
             const Q: [u32; 10] =
                 [0b0100, 0b1000, 0b0001, 0b1101, 0b1001, 0b0111, 0b1011, 0b0010, 0b0110, 0b1110];
-            s(kind::MOSAIC, Q[(u - 0x2596) as usize], 2)
+            s(kind::MOSAIC, *Q.get(code - 0x2596)?, 2)
         }
         0x2800..=0x28FF => s(kind::BRAILLE, u & 0xFF, 0),
         // Sextants: bits tl, tr, ml, mr, bl, br, skipping the two patterns that are the left and right halves.
@@ -128,7 +129,7 @@ pub fn thickness(fonts: &crate::text::Fonts, size: f32, scale: f32) -> u32 {
     if (ks, kc) == key {
         return t;
     }
-    let t = (crate::text::mono_underline(fonts, size) * scale).round().max(1.0) as u32;
+    let t = crate::numeric::to_u32((crate::text::mono_underline(fonts, size) * scale).round().max(1.0));
     THICK.with(|c| c.set((key.0, key.1, t)));
     t
 }
@@ -140,17 +141,17 @@ mod tests {
     #[test]
     fn sextants_skip_the_halves() {
         // 1FB13 is the 20th pattern; 1FB14 skips 21 (the left half, bits tl ml bl).
-        assert_eq!(shape('\u{1FB00}').unwrap().a, 0b000001);
-        assert_eq!(shape('\u{1FB13}').unwrap().a, 20);
-        assert_eq!(shape('\u{1FB14}').unwrap().a, 22);
-        assert_eq!(shape('\u{1FB3B}').unwrap().a, 62);
+        assert_eq!(shape('\u{1FB00}').map(|s| s.a), Some(0b000001));
+        assert_eq!(shape('\u{1FB13}').map(|s| s.a), Some(20));
+        assert_eq!(shape('\u{1FB14}').map(|s| s.a), Some(22));
+        assert_eq!(shape('\u{1FB3B}').map(|s| s.a), Some(62));
     }
 
     #[test]
     fn dashes() {
-        assert_eq!(shape('\u{2504}').unwrap(), Shape { kind: kind::DASH, a: 3, b: 0 });
-        assert_eq!(shape('\u{2505}').unwrap(), Shape { kind: kind::DASH, a: 3, b: 2 });
-        assert_eq!(shape('\u{2506}').unwrap(), Shape { kind: kind::DASH, a: 3, b: 1 });
-        assert_eq!(shape('\u{250B}').unwrap(), Shape { kind: kind::DASH, a: 4, b: 3 });
+        assert_eq!(shape('\u{2504}'), Some(Shape { kind: kind::DASH, a: 3, b: 0 }));
+        assert_eq!(shape('\u{2505}'), Some(Shape { kind: kind::DASH, a: 3, b: 2 }));
+        assert_eq!(shape('\u{2506}'), Some(Shape { kind: kind::DASH, a: 3, b: 1 }));
+        assert_eq!(shape('\u{250B}'), Some(Shape { kind: kind::DASH, a: 4, b: 3 }));
     }
 }

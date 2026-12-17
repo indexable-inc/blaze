@@ -1,8 +1,8 @@
 //! Interactive test dependencies for one edit.
 
-use blaze_own::{Alloc, String as OwnString};
+use crate::RenderBuffer;
 
-pub(super) fn write<'a>(out: &mut OwnString<Alloc<'a>>) {
+pub(super) fn write<'a>(out: &mut RenderBuffer<'a>) {
     out.push_str(r##"<section class="one-edit" id="instant" aria-labelledby="edit-heading">
   <div class="oe-copy">
     <span class="oe-why">Why Blaze?</span>

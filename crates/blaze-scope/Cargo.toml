@@ -36,9 +36,8 @@ blaze-surface.workspace = true
 blaze-own.workspace = true
 # `eq_canonical`: Rust's Unicode canonical equivalence for selective `#[macro_use(..)]` allowlists.
 blaze-unicode.workspace = true
-# lib_features.rs: `Vector`, the walk's search across comments and strings. No cycle:
-# blaze-own already depends on it.
-blaze-memchr.workspace = true
+# lib_features.rs adapts scope's source texts and cfg to the library feature scanner.
+blaze-lib-features = { workspace = true }
 # task/lower.rs: `Outline`, a file's items, which the source lowering reads.
 blaze-zir.workspace = true
 # task/lower.rs: `Hasher`, the keys of the lowered items and the cfg's digest.

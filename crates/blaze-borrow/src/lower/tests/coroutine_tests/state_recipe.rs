@@ -15,7 +15,7 @@
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
-use blaze_typeck::{ExprId, Mutbl, PNode, PTy, UintTy};
+use blaze_typeck::{Expr, ExprId, IntSuffix, Mutbl, PNode, PTy, UintTy};
 
 use super::{Case, adt_ty, borrow_across, case, lowered};
 use crate::lower::identity::{Identity, Role};
@@ -30,7 +30,9 @@ fn recipe_of(k: &Case) -> StateRecipe<Alloc<'static>> {
 
 /// The record's type whose node is `Uint(U8)`.
 fn u8_ty(c: &blaze_typeck::Checked<'_>) -> Option<PTy> {
-    c.types.view().nodes().position(|n| matches!(*n, PNode::Uint(UintTy::U8))).map(|i| PTy(i as u32))
+    c.types.view().nodes()
+        .position(|n| matches!(*n, PNode::Uint(UintTy::U8)))
+        .map(|i| PTy(crate::must_ok(u32::try_from(i), "type index fits u32")))
 }
 
 /// `take(&make_rc(), ready().await)`: the `Rc<i32>` temporary is made before the `.await` and
@@ -54,7 +56,7 @@ pub(super) fn temp_across(b: &mut Bb) -> ExprId {
 fn a_local_borrowed_across_an_await_is_saved() {
     let k = case(borrow_across);
     let recipe = recipe_of(&k);
-    let u8_ = u8_ty(&k.c).expect("the fixture has u8");
+    let u8_ = crate::must_some(u8_ty(&k.c), "the fixture has u8");
     assert!(
         recipe.saved.iter().any(|s| s.ty == u8_ && s.wrap.is_none() && matches!(s.identity, Identity::Binding(_))),
         "x: u8 is borrowed across the await, so it is saved: {:?}",
@@ -62,6 +64,53 @@ fn a_local_borrowed_across_an_await_is_saved() {
     );
     assert_eq!(recipe.points, 1, "one .await");
     std::println!("a borrowed local is in the recipe: x and r");
+}
+
+/// The only use after suspension is of the pointer itself. In the inner-block
+/// case the pointer can still be passed around, but must never be dereferenced.
+fn raw_across(b: &mut Bb, mutbl: Mutbl, inner_block: bool) -> ExprId {
+    let value = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+    let x = match mutbl {
+        Mutbl::Not => b.bind("x"),
+        Mutbl::Mut => b.bind_mut("x"),
+    };
+    let init = b.let_(x, None, value);
+    let operand = b.local(x);
+    let addr = b.borrow(mutbl, operand);
+    b.exprs[addr.ix()] = Expr::RawRef { mutbl, operand };
+    let rhs = if inner_block { b.block(&[init], Some(addr)) } else { addr };
+    let p = b.bind("p");
+    let pointer = b.let_(p, None, rhs);
+    let ready = b.path(&["ready"]);
+    let future = b.call(ready, &[]);
+    let wait = b.await_(future);
+    let suspend = b.semi(wait);
+    let result = b.local(p);
+    if inner_block {
+        b.block(&[pointer, suspend], Some(result))
+    } else {
+        b.block(&[init, pointer, suspend], Some(result))
+    }
+}
+
+#[test]
+fn raw_addresses_save_storage_only_until_scope_exit() {
+    let assert_case = |mutbl: Mutbl, inner_block: bool, inner: fn(&mut Bb) -> ExprId| {
+        let k = case(inner);
+        let recipe = recipe_of(&k);
+        assert_eq!(recipe.points, 1);
+        let types = k.c.types.view();
+        let byte = |t| matches!(types.node(t), Ok(PNode::Uint(UintTy::U8)));
+        let bindings = || recipe.saved.iter().filter(|s| s.wrap.is_none() && matches!(s.identity, Identity::Binding(_)));
+        assert_eq!(bindings().any(|s| byte(s.ty)), !inner_block, "x: {:?}", recipe.saved);
+        assert!(bindings().any(|s| {
+            matches!(types.node(s.ty), Ok(PNode::Ptr(m, t)) if m == mutbl && byte(t))
+        }), "p: {:?}", recipe.saved);
+    };
+    assert_case(Mutbl::Not, false, |b| raw_across(b, Mutbl::Not, false));
+    assert_case(Mutbl::Mut, false, |b| raw_across(b, Mutbl::Mut, false));
+    assert_case(Mutbl::Not, true, |b| raw_across(b, Mutbl::Not, true));
+    assert_case(Mutbl::Mut, true, |b| raw_across(b, Mutbl::Mut, true));
 }
 
 /// `take(&make_rc(), ready().await)`: the temporary `Rc<i32>` lives across the `.await` (the
@@ -75,7 +124,7 @@ fn a_local_borrowed_across_an_await_is_saved() {
 fn a_temporary_across_an_await_is_saved() {
     let k = case(temp_across);
     let recipe = recipe_of(&k);
-    let rc = adt_ty(&k.c, k.it.rc).expect("the fixture has Rc<i32>");
+    let rc = crate::must_some(adt_ty(&k.c, k.it.rc), "the fixture has Rc<i32>");
     assert!(
         recipe.saved.iter().any(|s| s.ty == rc && matches!(s.identity, Identity::Temp(_, Role::Value))),
         "the Rc<i32> temporary is held across the await: {:?}",
@@ -98,7 +147,7 @@ fn the_awaitee_is_saved_and_the_pin_is_not() {
         .iter()
         .filter_map(|s| match s.identity {
             Identity::Temp(_, r) => Some(r),
-            _ => None,
+            Identity::Return | Identity::Arg(_) | Identity::Binding(_) => None,
         })
         .collect();
     assert!(roles.contains(&Role::Awaitee), "the future is held across its own suspension: {:?}", recipe.saved);

@@ -21,28 +21,39 @@
 use std::{
     ffi::CStr,
     fs::File,
-    mem,
+    io, mem,
     os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
         unix::ffi::OsStrExt as _,
     },
+    path::Path,
+    sync::{Arc, atomic::Ordering},
 };
 
-use blaze_mem::RegionVec;
-use blaze_sys::{linux::{OpenFlags, Unlink}, posix::proc};
+use blaze_mem::{Handle, scratch};
+use blaze_own::LenIdx as _;
+use blaze_sys::{
+    Errno,
+    linux::{self, OpenFlags, Unlink},
+    posix::proc,
+};
 
 use super::{
-    flight::{error, failed, filled, raw, spare_of},
+    Kept, NOBODYS, OP_CLOSE, OP_FILES_UPDATE, OP_FSYNC, OP_LINKAT, OP_MKDIRAT, OP_NOP, OP_OPENAT,
+    OP_READ, OP_RENAMEAT, OP_STATX, OP_UNLINKAT, OP_WRITE, SQE_ASYNC, SQE_FIXED_FILE, SQE_IO_LINK,
+    Sqe, Step, TEMPORARY, Uring, data,
+    flight::{self, error, failed, filled, raw, spare_of},
+    kernel_addr,
     ops::{
-        DIRECT, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR, READ_ONLY, SECOND, UNSYNCED,
-        WHOLE,
-        arena_of,
+        self, Cold, DIRECT, Hot, Id, Kind, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR,
+        PathsArena, READ_ONLY, SECOND, UNSYNCED, WHOLE, arena_of,
     },
-    *,
+    read_buffer, under, unkeep, whole_file_buffer,
 };
+use crate::{Completion, Done, FileName, IoError, Tag};
 
 /// Its opens, and what follows them in its chain.
-const OPENING: u8 = 0;
+pub(super) const OPENING: u8 = 0;
 /// What follows its opens alone, asked again after a short write.
 const OPENED: u8 = 1;
 /// Making the directories its path is in, one at a time.
@@ -85,31 +96,31 @@ const STATX_MTIME: u32 = 0x0040;
 const STATX_CTIME: u32 = 0x0080;
 const STATX_INO: u32 = 0x0100;
 /// How a kept file is opened: for reading and appending.
-const KEEP: i32 = OpenFlags::READ_WRITE.with(OpenFlags::APPEND).bits() as i32;
+const KEEP: u32 = OpenFlags::READ_WRITE.with(OpenFlags::APPEND).bits();
 /// How a kept file for reads into and writes from memory is opened: for reading and writing at
 /// offsets, never made (its asker makes it first); kept by a read alone ([`READ_ONLY`]),
 /// `O_RDONLY`, as a file sealed read-only refuses an open for writing (`Kept::read_only`).
-const POSITIONAL_KEEP: i32 = OpenFlags::READ_WRITE.bits() as i32;
+const POSITIONAL_KEEP: u32 = OpenFlags::READ_WRITE.bits();
 /// How a directory is opened to be synced.
-const DIR: i32 = OpenFlags::READ.with(OpenFlags::DIRECTORY).bits() as i32;
+const DIR: u32 = OpenFlags::READ.with(OpenFlags::DIRECTORY).bits();
 
 /// The open of `path` with `flags` and `mode`, into `slot` of the table (no `O_CLOEXEC`: the
 /// kernel refuses it for a slot, which no `exec` inherits) or, with [`NO_SLOT`], to a
 /// descriptor of the driver's own.
-fn open(path: *const u8, flags: i32, mode: u32, slot: u32, link: u8, user_data: u64) -> Sqe {
+fn open(path: *const u8, flags: u32, mode: u32, slot: u32, link: u8, user_data: u64) -> Sqe {
     let (flags, index) = match slot {
-        NO_SLOT => (flags | OpenFlags::CLOSE_ON_EXEC.bits() as i32, 0),
+        NO_SLOT => (flags | OpenFlags::CLOSE_ON_EXEC.bits(), 0),
         slot => (flags, slot + 1),
     };
     Sqe {
         opcode: OP_OPENAT,
         flags: link,
         fd: linux::CWD.raw(),
-        addr: path as u64,
+        addr: kernel_addr(path),
         len: mode,
-        op_flags: flags as u32,
+        op_flags: flags,
         // `file_index`: the slot plus one, 0 for none.
-        splice_fd_in: index as i32,
+        splice_fd_in: i32::from_ne_bytes(index.to_ne_bytes()),
         user_data,
         ..Sqe::default()
     }
@@ -117,7 +128,13 @@ fn open(path: *const u8, flags: i32, mode: u32, slot: u32, link: u8, user_data: 
 
 /// `opcode` on the file in `slot`.
 fn on_slot(opcode: u8, slot: u32, link: u8, user_data: u64) -> Sqe {
-    Sqe { opcode, flags: SQE_FIXED_FILE | link, fd: slot as i32, user_data, ..Sqe::default() }
+    Sqe {
+        opcode,
+        flags: SQE_FIXED_FILE | link,
+        fd: i32::try_from(slot).unwrap_or(-1),
+        user_data,
+        ..Sqe::default()
+    }
 }
 
 /// The sync of `slot` in a write's or a rename's chain: an `fsync`, or for a request that
@@ -130,25 +147,25 @@ fn sync_of(hot: &Hot, slot: u32, link: u8, user_data: u64) -> Sqe {
     }
 }
 
-fn unlink(path: *const u8, flags: i32, user_data: u64) -> Sqe {
+fn unlink(path: *const u8, flags: u32, user_data: u64) -> Sqe {
     Sqe {
         opcode: OP_UNLINKAT,
         fd: linux::CWD.raw(),
-        addr: path as u64,
-        op_flags: flags as u32,
+        addr: kernel_addr(path),
+        op_flags: flags,
         user_data,
         ..Sqe::default()
     }
 }
 
-fn statx(path: *const u8, mask: u32, into: *const u8, user_data: u64) -> Sqe {
+fn statx(path: *const u8, mask: u32, into: *mut u8, user_data: u64) -> Sqe {
     Sqe {
         opcode: OP_STATX,
         fd: linux::CWD.raw(),
-        addr: path as u64,
+        addr: kernel_addr(path),
         len: mask,
         // The `struct statx` written.
-        off: into as u64,
+        off: kernel_addr(into),
         user_data,
         ..Sqe::default()
     }
@@ -161,10 +178,10 @@ fn two_names(opcode: u8, from: *const u8, to: *const u8, link: u8, user_data: u6
         opcode,
         flags: link,
         fd: linux::CWD.raw(),
-        addr: from as u64,
+        addr: kernel_addr(from),
         // The new name's directory, and the new name.
-        len: linux::CWD.raw() as u32,
-        off: to as u64,
+        len: u32::from_ne_bytes(linux::CWD.raw().to_ne_bytes()),
+        off: kernel_addr(to),
         user_data,
         ..Sqe::default()
     }
@@ -172,38 +189,47 @@ fn two_names(opcode: u8, from: *const u8, to: *const u8, link: u8, user_data: u6
 
 /// Which name of a request of `kind` the directories it makes are those of.
 fn made_for(kind: Kind) -> usize {
-    match kind {
-        Kind::Open => 0,
-        _ => 1,
-    }
+    usize::from(kind != Kind::Open)
 }
 
 /// The `u32` at `at` of a `struct statx`.
-fn word(statx: &[u8; STATX_SIZE], at: usize) -> u32 {
-    u32::from_ne_bytes(statx[at..at + 4].try_into().expect("four bytes"))
+fn word(statx: &[u8; STATX_SIZE], at: usize) -> Option<u32> {
+    let [a, b, c, d, ..] = statx.get(at..)? else { return None };
+    Some(u32::from_ne_bytes([*a, *b, *c, *d]))
 }
 
+fn invalid_request() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring path request")
+}
+
+fn invalid_number(error: core::num::TryFromIntError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Malformed completion state is reported at the ring boundary, with the missing field.
+pub(super) type PathStep = Result<Step, &'static str>;
+
 /// `bytes`, a path, NUL-terminated at the end of `into`; where it starts.
-fn push_c(into: &mut RegionVec<u8>, bytes: &[u8]) -> io::Result<u32> {
+fn push_c(into: &mut PathsArena<'_>, bytes: &[u8]) -> io::Result<u32> {
     if bytes.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"));
     }
-    let at = into.len() as u32;
+    let at = u32::try_from(into.len()).map_err(invalid_number)?;
     put(into, bytes)?;
     put(into, &[0])?;
     Ok(at)
 }
 
 /// `n` zero bytes at the end of `into`, for the kernel to write; where they start.
-fn push_zeros(into: &mut RegionVec<u8>, n: usize) -> io::Result<u32> {
-    let at = into.len() as u32;
-    put(into, &[0; STATX_SIZE][..n])?;
+fn push_zeros(into: &mut PathsArena<'_>, n: usize) -> io::Result<u32> {
+    let at = u32::try_from(into.len()).map_err(invalid_number)?;
+    put(into, [0; STATX_SIZE].get(..n).ok_or_else(invalid_request)?)?;
     Ok(at)
 }
 
 /// `bytes` at the end of the arena `into`, or an error naming it where it is full.
-fn put(into: &mut RegionVec<u8>, bytes: &[u8]) -> io::Result<()> {
-    into.try_extend_from_slice(bytes).map_err(|error| {
+fn put(into: &mut PathsArena<'_>, bytes: &[u8]) -> io::Result<()> {
+    into.extend(bytes).map_err(|error| {
         // alloc: an error path.
         io::Error::other(format!(
             "the names of the requests on paths in flight fill their arena: {error}"
@@ -212,29 +238,19 @@ fn put(into: &mut RegionVec<u8>, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// `n` in decimal at the end of `into`.
-fn put_decimal(into: &mut RegionVec<u8>, mut n: u64) -> io::Result<()> {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    put(into, &digits[at..])
+fn put_decimal(into: &mut PathsArena<'_>, n: u64) -> io::Result<()> {
+    put(into, crate::decimal::decimal(n, &mut [0; 20]).as_bytes())
 }
 
 /// A name next to `path`'s, at the end of `into` NUL-terminated, that no other write of this
 /// process or another uses, as [`crate::fs::temporary_next_to`] makes one.
-fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
-    let parent = path.parent().map_or(&[][..], |it| it.as_os_str().as_bytes());
-    let leaf = path.file_name().map_or(&[][..], |it| it.as_bytes());
+fn push_temporary(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
+    let parent = path.parent().map(|it| it.as_os_str().as_bytes()).unwrap_or_default();
+    let leaf = path.file_name().map(|it| it.as_bytes()).unwrap_or_default();
     if parent.contains(&0) || leaf.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"));
     }
-    let at = into.len() as u32;
+    let at = u32::try_from(into.len()).map_err(invalid_number)?;
     if !parent.is_empty() {
         put(into, parent)?;
         put(into, b"/")?;
@@ -243,7 +259,10 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
     put(into, b".")?;
     put(into, leaf)?;
     put(into, b".")?;
-    put_decimal(into, u64::from(blaze_sys::posix::thread::getpid().cast_unsigned()))?;
+    put_decimal(
+        into,
+        u64::try_from(blaze_sys::posix::thread::getpid()).map_err(invalid_number)?,
+    )?;
     put(into, b"-")?;
     put_decimal(into, n)?;
     put(into, b".tmp")?;
@@ -252,12 +271,12 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
 }
 
 /// The directory `path` is in, NUL-terminated at the end of `into`; where it starts.
-fn push_dir_of(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
+fn push_dir_of(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             push_c(into, parent.as_os_str().as_bytes())
         }
-        _ => push_c(into, b"."),
+        Some(_) | None => push_c(into, b"."),
     }
 }
 
@@ -270,14 +289,13 @@ impl Uring {
         mut hot: Hot,
         buf: Vec<u8>,
         mut cold: Cold,
-        push: impl FnOnce(&Path, &mut RegionVec<u8>, &mut [u32; 5]) -> io::Result<()>,
+        push: impl FnOnce(&Path, &mut PathsArena<'_>, &mut [u32; 5]) -> io::Result<()>,
         name: &FileName,
     ) -> io::Result<Id> {
         let arena = self.paths.begin();
-        let names = self.paths.arena(arena);
-        let from = names.len();
-        if let Err(error) = under(&self.root, name, |path| push(path, names, &mut cold.names)) {
-            names.truncate(from);
+        let mut names = self.paths.arena(arena);
+        if let Err(error) = under(&self.root, name, |path| push(path, &mut names, &mut cold.names)) {
+            names.rollback();
             return Err(error);
         }
         self.paths.hold(arena);
@@ -288,34 +306,34 @@ impl Uring {
     }
 
     /// The `struct statx` the request `hot` (`id`) asked into its arena, once it completed.
-    fn statx_of(&self, id: Id, hot: &Hot) -> [u8; STATX_SIZE] {
-        let at = self.paths.at(arena_of(hot), self.ops.cold(id).names[4]).cast_const();
+    fn statx_of(&self, id: Id, hot: &Hot) -> Option<[u8; STATX_SIZE]> {
+        let at = self.paths.at(arena_of(hot), *self.ops.cold(id)?.names.last()?)?.cast_const();
         // SAFETY: the `STATX_SIZE` bytes the request pushed at `at` and holds until it ends; its
         // `statx` has completed, so the kernel no longer writes them.
-        unsafe { at.cast::<[u8; STATX_SIZE]>().read_unaligned() }
+        Some(unsafe { at.cast::<[u8; STATX_SIZE]>().read_unaligned() })
     }
 
     /// The name `n` of the request `id`. Each caller asks for a name its kind's push put there
     /// (0 and 1 the paths, 2 and 3 a rename's directories) or, for 4, the directory
     /// `next_parent` put there before the `made` that asks; never a `statx`'s room, which
     /// only `statx_of` reads.
-    fn name_of(&self, id: Id, n: usize) -> &CStr {
-        let hot = self.ops.get(id).expect("a request in flight");
+    fn name_of(&self, id: Id, n: usize) -> Option<&CStr> {
+        let hot = self.ops.get(id)?;
         // SAFETY: as above, `names[n]` starts a NUL-terminated name in the request's arena,
         // which it holds while in flight. An index its push left unset is 0, which is still a
         // name: every request pushes a path first, so the arena's first bytes are one, kept
         // until no request holds the arena.
-        unsafe { self.paths.name(arena_of(hot), self.ops.cold(id).names[n]) }
+        unsafe { self.paths.name(arena_of(hot), *self.ops.cold(id)?.names.get(n)?) }
     }
 
     /// Why the request `id` failed with `res` doing `what` to its name `n`.
-    fn failed_on(&self, id: Id, what: &str, n: usize, res: i32) -> Step {
-        let name = self.name_of(id, n).to_string_lossy();
+    fn failed_on(&self, id: Id, what: &str, n: usize, res: i32) -> PathStep {
+        let name = self.name_of(id, n).ok_or("path name")?.to_string_lossy();
         // alloc: an error path.
-        Step::Ends(Some(Done::Failed(IoError(format!("{what} {name}: {}", error(res))))))
+        Ok(Step::Ends(Some(Done::Failed(IoError(format!("{what} {name}: {}", error(res)))))))
     }
 
-    /// Starts [`Effect::WriteAt`] `tag` of `bytes` at `at` of `file`: the open into a slot
+    /// Starts [`crate::Effect::WriteAt`] `tag` of `bytes` at `at` of `file`: the open into a slot
     /// linked to the write.
     ///
     /// Through the page cache, whatever its size and alignment: the write completes once the
@@ -326,7 +344,7 @@ impl Uring {
     /// from its maker's bytes (`blaze_cas::Store::place_made`) waited for the device, a MiB
     /// a piece through four buffers, behind whatever else the disk was doing (the profile's
     /// fsync: 1513 ms of an edit's 2760). A write around the cache is asked for by name
-    /// ([`Effect::WriteFrom`] with [`crate::Cache::Bypassed`]), never chosen here.
+    /// ([`crate::Effect::WriteFrom`] with [`crate::Cache::Bypassed`]), never chosen here.
     pub(super) fn write_at(
         &mut self,
         tag: Tag,
@@ -334,6 +352,7 @@ impl Uring {
         at: u64,
         bytes: Vec<u8>,
     ) -> io::Result<()> {
+        flight::positional(at, bytes.len())?;
         let hot = Hot::new(tag, Kind::WriteAt, 0);
         let cold = Cold { at, ..Cold::EMPTY };
         self.named(
@@ -341,7 +360,8 @@ impl Uring {
             bytes,
             cold,
             |path, names, at| {
-                at[0] = push_c(names, path.as_os_str().as_bytes())?;
+                *at.get_mut(0).ok_or_else(invalid_request)? =
+                    push_c(names, path.as_os_str().as_bytes())?;
                 Ok(())
             },
             file,
@@ -349,9 +369,9 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Write`] `tag` of `bytes` over `file`: the chain that opens its
+    /// Starts [`crate::Effect::Write`] `tag` of `bytes` over `file`: the chain that opens its
     /// directory, makes its temporary next to it, writes, syncs and renames it over the file
-    /// and syncs the directory. With `flags` [`UNSYNCED`] ([`Effect::WriteUnsynced`]) the
+    /// and syncs the directory. With `flags` [`UNSYNCED`] ([`crate::Effect::WriteUnsynced`]) the
     /// same chain with a no-op where each sync is.
     pub(super) fn write(
         &mut self,
@@ -362,24 +382,25 @@ impl Uring {
     ) -> io::Result<()> {
         let mut hot = Hot::new(tag, Kind::Write, 0);
         hot.flags |= MAKE | flags;
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_temporary(names, path)?;
-            at[1] = push_c(names, path.as_os_str().as_bytes())?;
-            at[2] = push_dir_of(names, path)?;
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_temporary(names, path)?;
+            *at.get_mut(1).ok_or_else(invalid_request)? =
+                push_c(names, path.as_os_str().as_bytes())?;
+            *at.get_mut(2).ok_or_else(invalid_request)? = push_dir_of(names, path)?;
             Ok(())
         };
         let id = self.named(hot, bytes, Cold::EMPTY, push, &file)?;
-        match self.ops.contains(id) {
-            true => self.ops.cold_mut(id).file = Some(file),
+        match self.ops.cold_mut(id) {
+            Some(cold) => cold.file = Some(file),
             // Refused as it was queued.
-            false => self.forget(&file),
+            None => self.forget(&file),
         }
         Ok(())
     }
 
-    /// Starts [`Effect::Rename`] `tag` of `from` over `to`, after the opens of the directory
+    /// Starts [`crate::Effect::Rename`] `tag` of `from` over `to`, after the opens of the directory
     /// of each and linked to their syncs. With `flags` [`UNSYNCED`]
-    /// ([`Effect::RenameUnsynced`]) the same chain with a no-op where each sync is.
+    /// ([`crate::Effect::RenameUnsynced`]) the same chain with a no-op where each sync is.
     pub(super) fn rename(
         &mut self,
         tag: Tag,
@@ -392,14 +413,21 @@ impl Uring {
         let mut hot = Hot::new(tag, Kind::Rename, 0);
         hot.flags |= MAKE | flags;
         let root = Arc::clone(&self.root); // clone: a reference count.
-        let push = |source: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_c(names, source.as_os_str().as_bytes())?;
-            at[3] = push_dir_of(names, source)?;
+        let push = |source: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, source.as_os_str().as_bytes())?;
+            *at.get_mut(3).ok_or_else(invalid_request)? = push_dir_of(names, source)?;
             under(&root, to, |target| {
-                at[1] = push_c(names, target.as_os_str().as_bytes())?;
+                *at.get_mut(1).ok_or_else(invalid_request)? =
+                    push_c(names, target.as_os_str().as_bytes())?;
                 match source.parent() == target.parent() {
-                    true => at[2] = at[3],
-                    false => at[2] = push_dir_of(names, target)?,
+                    true => {
+                        *at.get_mut(2).ok_or_else(invalid_request)? =
+                            *at.get(3).ok_or_else(invalid_request)?
+                    }
+                    false => {
+                        *at.get_mut(2).ok_or_else(invalid_request)? = push_dir_of(names, target)?
+                    }
                 }
                 Ok(())
             })
@@ -408,18 +436,19 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Remove`] `tag` of `file`.
+    /// Starts [`crate::Effect::Remove`] `tag` of `file`.
     pub(super) fn remove(&mut self, tag: Tag, file: &FileName) -> io::Result<()> {
         self.forget(file);
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_c(names, path.as_os_str().as_bytes())?;
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         self.named(Hot::new(tag, Kind::Remove, 0), ops::NO_BYTES, Cold::EMPTY, push, file)?;
         Ok(())
     }
 
-    /// Starts [`Effect::Link`] `tag` (with `kind` [`Kind::Link`]) or [`Effect::Clone`] (with
+    /// Starts [`crate::Effect::Link`] `tag` (with `kind` [`Kind::Link`]) or [`crate::Effect::Clone`] (with
     /// [`Kind::Clone`]) of `from` as `to`.
     pub(super) fn copy(
         &mut self,
@@ -432,10 +461,12 @@ impl Uring {
         let mut hot = Hot::new(tag, kind, 0);
         hot.flags |= MAKE;
         let root = Arc::clone(&self.root); // clone: a reference count.
-        let push = |source: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_c(names, source.as_os_str().as_bytes())?;
+        let push = |source: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, source.as_os_str().as_bytes())?;
             under(&root, to, |target| {
-                at[1] = push_c(names, target.as_os_str().as_bytes())?;
+                *at.get_mut(1).ok_or_else(invalid_request)? =
+                    push_c(names, target.as_os_str().as_bytes())?;
                 Ok(())
             })
         };
@@ -443,7 +474,7 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Stat`] (with [`Kind::Stat`]; with `follow` false [`Effect::Lstat`]) `tag`
+    /// Starts [`crate::Effect::Stat`] (with [`Kind::Stat`]; with `follow` false [`crate::Effect::Lstat`]) `tag`
     /// of `file` ([`Uring::map`] starts a [`Kind::Map`]).
     pub(super) fn look(
         &mut self,
@@ -452,10 +483,11 @@ impl Uring {
         follow: bool,
         file: &FileName,
     ) -> io::Result<()> {
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_c(names, path.as_os_str().as_bytes())?;
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, path.as_os_str().as_bytes())?;
             if kind == Kind::Stat {
-                at[4] = push_zeros(names, STATX_SIZE)?;
+                *at.get_mut(4).ok_or_else(invalid_request)? = push_zeros(names, STATX_SIZE)?;
             }
             Ok(())
         };
@@ -467,11 +499,17 @@ impl Uring {
         Ok(())
     }
 
-    /// Starts [`Effect::Map`] `tag` of `extent` of `file`: the open on the ring, the map at its
+    /// Starts [`crate::Effect::Map`] `tag` of `extent` of `file`: the open on the ring, the map at its
     /// completion ([`Uring::mapped`]), a range's offset and length kept in the cold record.
-    pub(super) fn map(&mut self, tag: Tag, file: &FileName, extent: crate::Extent) -> io::Result<()> {
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_c(names, path.as_os_str().as_bytes())?;
+    pub(super) fn map(
+        &mut self,
+        tag: Tag,
+        file: &FileName,
+        extent: crate::Extent,
+    ) -> io::Result<()> {
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         let mut hot = Hot::new(tag, Kind::Map, 0);
@@ -479,14 +517,15 @@ impl Uring {
         if let crate::Extent::Range { at, len } = extent {
             hot.flags |= ops::RANGE;
             cold.at = at;
-            cold.names[3] = len as u32;
-            cold.names[4] = (len >> 32) as u32;
+            let [_, _, _, low, high] = &mut cold.names;
+            *low = u32::try_from(len & u64::from(u32::MAX)).map_err(invalid_number)?;
+            *high = u32::try_from(len >> 32).map_err(invalid_number)?;
         }
         self.named(hot, ops::NO_BYTES, cold, push, file)?;
         Ok(())
     }
 
-    /// Starts [`Effect::Read`] (`len`) or, with `None`, [`Effect::ReadAll`] `tag` of `file`,
+    /// Starts [`crate::Effect::Read`] (`len`) or, with `None`, [`crate::Effect::ReadAll`] `tag` of `file`,
     /// which no request keeps: a read of the file at its name now, open only while it reads.
     pub(super) fn load(
         &mut self,
@@ -498,15 +537,15 @@ impl Uring {
         let mut hot = Hot::new(tag, Kind::Load, 0);
         hot.phase = QUEUED;
         let buf = match len {
-            // alloc: the read's result, handed to its asker.
-            Some(len) => Vec::with_capacity(len),
+            Some(len) => read_buffer(len)?,
             None => {
                 hot.flags |= WHOLE;
                 ops::NO_BYTES
             }
         };
-        let push = |path: &Path, names: &mut RegionVec<u8>, starts: &mut [u32; 5]| {
-            starts[0] = push_c(names, path.as_os_str().as_bytes())?;
+        let push = |path: &Path, names: &mut PathsArena<'_>, starts: &mut [u32; 5]| {
+            *starts.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         self.named(hot, buf, Cold { at, ..Cold::EMPTY }, push, file)?;
@@ -515,14 +554,14 @@ impl Uring {
 
     /// The most reads of files no request keeps that may hold a descriptor at once.
     pub(super) fn loads_most(&self) -> usize {
-        (self.table.ours as usize / 2).clamp(1, LOADS)
+        (self.table.ours.to_usize() / 2).clamp(1, LOADS)
     }
 
     /// Whether the request `id` may be asked of the kernel as far as the reads holding
     /// descriptors go: a read not yet among them joins them where there is room, or waits, in
     /// the order asked, for one to end.
     pub(super) fn admitted(&mut self, id: Id) -> bool {
-        let hot = self.ops.get(id).expect("a request in flight");
+        let Some(hot) = self.ops.get(id).copied() else { return false };
         if hot.kind != Kind::Load || hot.phase != QUEUED {
             return true;
         }
@@ -532,7 +571,8 @@ impl Uring {
             return false;
         }
         self.loading += 1;
-        self.ops.get_mut(id).expect("in flight").phase = OPENING;
+        let Some(request) = self.ops.get_mut(id) else { return false };
+        request.phase = OPENING;
         true
     }
 
@@ -549,12 +589,12 @@ impl Uring {
 
     /// The read of a file no request keeps `id` (`hot`): its open completed with `res`, or
     /// its read did.
-    fn loaded(&mut self, id: Id, hot: Hot, res: i32) -> Step {
+    fn loaded(&mut self, id: Id, hot: Hot, res: i32) -> PathStep {
         let whole = hot.flags & WHOLE != 0;
         if hot.phase == OPENING {
             // A file that is not there reads as empty, as a journal not yet written does.
             if res == -i32::from(Errno::NoEnt.raw()) && whole {
-                return Step::Ends(Some(Done::Read(ops::NO_BYTES)));
+                return Ok(Step::Ends(Some(Done::Read(ops::NO_BYTES))));
             }
             if res < 0 {
                 return self.failed_on(id, "opening", 0, res);
@@ -564,36 +604,33 @@ impl Uring {
             // Its size as the file now open has it, so a rename over the name meanwhile never
             // sizes the read of the file it replaced. No ring op `fstat`s a descriptor at 6.0.
             if whole {
-                match size_of_file(fd.as_raw_fd()) {
-                    Ok(size) => {
-                        // A file's bytes: made in a task of the VFS's tag, which the memory
-                        // line names.
-                        // alloc: the read's result, handed to its asker.
-                        let bytes = blaze_mem::frame::task(blaze_mem::Tag::Vfs, |_| {
-                            Vec::with_capacity(size as usize)
-                        });
-                        *self.ops.buf_mut(id) = bytes;
-                    }
+                let bytes = blaze_mem::frame::task(blaze_mem::Tag::Vfs, |_| {
+                    whole_file_buffer(fd.as_raw_fd())
+                });
+                match bytes {
+                    Ok(bytes) => *self.ops.buf_mut(id).ok_or("request buffer")? = bytes,
                     Err(error) => {
-                        return Step::Ends(Some(Done::Failed(IoError(error.to_string()))));
+                        return Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string())))));
                     } // alloc: an error.
                 }
             }
-            self.ops.cold_mut(id).fds[0] = Some(fd);
-            if self.ops.buf(id).capacity() == 0 {
-                return Step::Ends(Some(Done::Read(mem::take(self.ops.buf_mut(id)))));
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            *cold.fds.first_mut().ok_or("file descriptor")? = Some(fd);
+            let bytes = self.ops.buf_mut(id).ok_or("request buffer")?;
+            if bytes.capacity() == 0 {
+                return Ok(Step::Ends(Some(Done::Read(mem::take(bytes)))));
             }
-            self.ops.get_mut(id).expect("in flight").phase = READING;
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = READING;
+            return Ok(Step::Again);
         }
         if res < 0 {
-            return Step::Ends(failed(res));
+            return Ok(Step::Ends(failed(res)));
         }
-        let bytes = self.ops.buf_mut(id);
+        let bytes = self.ops.buf_mut(id).ok_or("request buffer")?;
         if res > 0 && filled(bytes, res) {
-            return Step::Again;
+            return Ok(Step::Again);
         }
-        Step::Ends(Some(Done::Read(mem::take(bytes))))
+        Ok(Step::Ends(Some(Done::Read(mem::take(bytes)))))
     }
 
     /// Starts the open of the kept file `file`, named `name`, made if missing with `make`. A
@@ -606,7 +643,7 @@ impl Uring {
         make: bool,
     ) -> io::Result<()> {
         let mut hot = Hot::new(NOBODYS, Kind::Open, file.to_bits());
-        let kept = self.kept.get(file).expect("a file just kept");
+        let kept = self.kept.get(file).ok_or_else(invalid_request)?;
         if kept.read_only {
             hot.flags |= READ_ONLY;
         } else if make {
@@ -618,8 +655,9 @@ impl Uring {
         if kept.direct {
             hot.flags |= DIRECT;
         }
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
-            at[0] = push_c(names, path.as_os_str().as_bytes())?;
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
+            *at.get_mut(0).ok_or_else(invalid_request)? =
+                push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         self.named(hot, ops::NO_BYTES, Cold::EMPTY, push, name)?;
@@ -645,34 +683,39 @@ impl Uring {
     /// whole file's read sized. One that waits for its file is asked once it is open
     /// ([`Uring::wake`]).
     pub(super) fn prepared(&mut self, id: Id) -> bool {
-        let hot = *self.ops.get(id).expect("a request in flight");
+        let Some(hot) = self.ops.get(id).copied() else { return false };
         if !matches!(
             hot.kind,
             Kind::Read | Kind::Append | Kind::Sync | Kind::ReadInto | Kind::WriteFrom
         ) {
             return true;
         }
-        let kept = self.kept.get(Handle::from_bits(hot.of)).expect("held by its request");
+        let Some(kept) = self.kept.get(Handle::from_bits(hot.of)) else {
+            self.fail_unsubmitted(&io::Error::other("missing kept file"));
+            return false;
+        };
         if !kept.open {
             // alloc: none past the capacity made with the driver, a request each at most.
             self.on_open.push(id);
             return false;
         }
+        if hot.kind != Kind::Read || hot.flags & WHOLE == 0 || hot.phase == SIZED {
+            return true;
+        }
         let fd = kept.fixed.fd();
-        let done = match hot.kind {
-            Kind::Read if hot.flags & WHOLE != 0 && hot.phase != SIZED => {
-                self.ops.get_mut(id).expect("in flight").phase = SIZED;
-                match size_of_file(fd) {
-                    Ok(0) => Done::Read(mem::take(self.ops.buf_mut(id))),
-                    Ok(size) => {
-                        // alloc: the read's result, handed to its asker.
-                        *self.ops.buf_mut(id) = Vec::with_capacity(size as usize);
-                        return true;
-                    }
-                    Err(error) => Done::Failed(IoError(error.to_string())), // alloc: an error.
-                }
+        let Some(request) = self.ops.get_mut(id) else { return false };
+        request.phase = SIZED;
+        let done = match whole_file_buffer(fd) {
+            Ok(bytes) if bytes.capacity() == 0 => Done::Read(bytes),
+            Ok(bytes) => {
+                let Some(buf) = self.ops.buf_mut(id) else {
+                    self.refused_request(id, "missing read buffer");
+                    return false;
+                };
+                *buf = bytes;
+                return true;
             }
-            _ => return true,
+            Err(error) => Done::Failed(IoError(error.to_string())), // alloc: an error.
         };
         self.ready.push(Completion { tag: hot.tag, done });
         self.end(id);
@@ -684,15 +727,48 @@ impl Uring {
     /// unnamed kept files let go to make room; one that no request in flight or file kept
     /// could make room for fails, naming why.
     pub(super) fn slotted(&mut self, id: Id) -> bool {
-        let hot = self.ops.get(id).expect("a request in flight");
-        let cold = self.ops.cold(id);
+        let Some(hot) = self.ops.get(id).copied() else { return false };
+        let Some(cold) = self.ops.cold(id) else {
+            self.fail_unsubmitted(&invalid_request());
+            return false;
+        };
         let need = match (hot.kind, hot.phase) {
             (Kind::WriteAt, OPENING) | (Kind::Open, INSTALLING) => 1,
             (Kind::Write, OPENING) => 2,
-            (Kind::Rename, OPENING) => 1 + usize::from(cold.names[3] != cold.names[2]),
-            _ => 0,
+            (Kind::Rename, OPENING) => 1 + usize::from(cold.names.get(3) != cold.names.get(2)),
+            (
+                Kind::Read
+                | Kind::Load
+                | Kind::Append
+                | Kind::ReadInto
+                | Kind::WriteFrom
+                | Kind::WriteAt
+                | Kind::Sync
+                | Kind::Write
+                | Kind::Rename
+                | Kind::Open
+                | Kind::Close
+                | Kind::Remove
+                | Kind::Link
+                | Kind::Clone
+                | Kind::Map
+                | Kind::Stat
+                | Kind::Watch
+                | Kind::Cancel
+                | Kind::Exit
+                | Kind::Pressure
+                | Kind::Output
+                | Kind::Input
+                | Kind::Accept
+                | Kind::Connect
+                | Kind::Recv
+                | Kind::Send
+                | Kind::Shutdown
+                | Kind::Wake,
+                _,
+            ) => 0,
         };
-        if need == 0 || cold.slots[0] != NO_SLOT {
+        if need == 0 || cold.slots.first() != Some(&NO_SLOT) {
             return true;
         }
         if self.table.free.borrow().len() < need {
@@ -700,9 +776,15 @@ impl Uring {
         }
         let mut free = self.table.free.borrow_mut();
         if free.len() >= need {
-            let cold = self.ops.cold_mut(id);
-            for slot in &mut cold.slots[..need] {
-                *slot = free.pop().expect("counted");
+            let Some(slots) = self.ops.cold_mut(id).and_then(|cold| cold.slots.get_mut(..need))
+            else {
+                drop(free);
+                self.fail_unsubmitted(&invalid_request());
+                return false;
+            };
+            let start = free.len() - need;
+            for (slot, value) in slots.iter_mut().zip(free.drain(start..).rev()) {
+                *slot = value;
             }
             drop(free);
             self.slots_held += need;
@@ -728,10 +810,11 @@ impl Uring {
     /// last request ends: their slots emptied through the ring.
     fn evict(&mut self) {
         for (_, file) in self.names.drain().chain(self.positional.drain()) {
-            let kept = self.kept.get_mut(file).expect("named files are kept");
-            kept.named = false;
-            if kept.users == 0 {
-                self.kept.remove(file);
+            if let Some(kept) = self.kept.get_mut(file) {
+                kept.named = false;
+                if kept.users == 0 {
+                    self.kept.remove(file);
+                }
             }
         }
         self.drain_closing();
@@ -753,7 +836,7 @@ impl Uring {
     /// The request `id` ends failed with `why` before it was asked of the kernel; a kept
     /// file's open with every request that waits for it.
     fn refused_request(&mut self, id: Id, why: &str) {
-        let hot = *self.ops.get(id).expect("a request in flight");
+        let Some(hot) = self.ops.get(id).copied() else { return };
         if hot.kind == Kind::Open {
             self.unkept(Handle::from_bits(hot.of), -i32::from(Errno::NFile.raw()), why);
         } else {
@@ -765,24 +848,26 @@ impl Uring {
     }
 
     /// The SQEs the request on a path `id` is, as it now stands, into `sqes`. How many.
-    pub(super) fn path_sqes(&self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
-        let hot = self.ops.get(id).expect("a request in flight");
-        let (cold, buf) = (self.ops.cold(id), self.ops.buf(id));
-        let name = |n: usize| self.paths.at(arena_of(hot), cold.names[n]).cast_const();
+    pub(super) fn path_sqes(&mut self, id: Id, sqes: &mut [Sqe; LINKS]) -> Option<usize> {
+        let hot = self.ops.get(id)?;
+        let (cold, buf) = (self.ops.cold(id)?, self.ops.buf(id)?);
+        let name = |n: usize| -> Option<*const u8> {
+            Some(self.paths.at(arena_of(hot), *cold.names.get(n)?)?.cast_const())
+        };
         let ud = |link: usize| data(id, link);
-        let done = hot.done as usize;
+        let done = usize::try_from(hot.done).ok()?;
         // What of its buffer is still to go: where it starts and how long it is.
-        let (rest, left) =
-            (buf[done..].as_ptr() as u64, (buf.len() - done).min(u32::MAX as usize) as u32);
+        let tail = buf.get(done..)?;
+        let (rest, left) = (kernel_addr(tail.as_ptr()), u32::try_from(tail.len()).unwrap_or(u32::MAX));
         // Every name, buffer and `statx` below stays where it is until the request's last
         // completion: the arenas and the buffer column are reserved memory that never moves,
         // and what a request holds in them stays until it ends (`Uring::end`).
-        match (hot.kind, hot.phase) {
-            (_, MAKING) => {
-                sqes[0] = Sqe {
+        Some(match (hot.kind, hot.phase) {
+            (Kind::Open | Kind::Write | Kind::Rename | Kind::Link | Kind::Clone, MAKING) => {
+                *sqes.get_mut(0)? = Sqe {
                     opcode: OP_MKDIRAT,
                     fd: linux::CWD.raw(),
-                    addr: name(4) as u64,
+                    addr: kernel_addr(name(4)?),
                     len: 0o777,
                     user_data: ud(0),
                     ..Sqe::default()
@@ -791,94 +876,99 @@ impl Uring {
             }
             (Kind::Close, _) => {
                 // `file_index` is the slot plus one; `fd` must be 0 with it.
-                sqes[0] = Sqe {
+                *sqes.get_mut(0)? = Sqe {
                     opcode: OP_CLOSE,
                     fd: 0,
-                    splice_fd_in: hot.of as i32 + 1,
+                    splice_fd_in: i32::try_from(hot.of).ok()?.checked_add(1)?,
                     user_data: ud(0),
                     ..Sqe::default()
                 };
                 1
             }
             (Kind::WriteAt, CLOSING) => {
-                sqes[0] = Sqe {
+                *sqes.get_mut(0)? = Sqe {
                     opcode: OP_CLOSE,
                     fd: 0,
-                    splice_fd_in: cold.slots[0] as i32 + 1,
+                    splice_fd_in: i32::try_from(*cold.slots.first()?).ok()?.checked_add(1)?,
                     user_data: ud(0),
                     ..Sqe::default()
                 };
                 1
             }
             (Kind::WriteAt, _) => {
-                let slot = cold.slots[0];
-                let off = cold.at + hot.done;
+                let slot = *cold.slots.first()?;
+                let off = cold.at.checked_add(hot.done)?;
                 let write = Sqe { off, addr: rest, len: left, ..on_slot(OP_WRITE, slot, 0, ud(1)) };
                 if hot.phase == OPENED {
-                    sqes[0] = write;
-                    return 1;
+                    *sqes.get_mut(0)? = write;
+                    return Some(1);
                 }
                 // Through the page cache, always ([`Uring::write_at`]): never `O_DIRECT`.
-                let flags = OpenFlags::WRITE.bits() as i32;
+                let flags = OpenFlags::WRITE.bits();
                 // An empty write only opens the file, which must be there.
                 let more = !buf.is_empty();
-                sqes[0] = open(name(0), flags, 0, slot, if more { SQE_IO_LINK } else { 0 }, ud(0));
+                *sqes.get_mut(0)? =
+                    open(name(0)?, flags, 0, slot, if more { SQE_IO_LINK } else { 0 }, ud(0));
                 if !more {
-                    return 1;
+                    return Some(1);
                 }
-                sqes[1] = write;
+                *sqes.get_mut(1)? = write;
                 2
             }
             (Kind::Write, UNLINKING) | (Kind::Clone, UNLINKING) => {
-                sqes[0] = unlink(name(if hot.kind == Kind::Write { 0 } else { 1 }), 0, ud(0));
+                *sqes.get_mut(0)? =
+                    unlink(name(if hot.kind == Kind::Write { 0 } else { 1 })?, 0, ud(0));
                 1
             }
             (Kind::Write, _) => {
                 let [temporary, dir] = cold.slots;
                 let mut n = 0;
                 if hot.phase == OPENING {
-                    sqes[0] = open(name(2), DIR, 0, dir, SQE_IO_LINK, ud(0));
-                    let flags = (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE).bits() as i32;
-                    sqes[1] = open(name(0), flags, 0o644, temporary, SQE_IO_LINK, ud(1));
+                    *sqes.get_mut(0)? = open(name(2)?, DIR, 0, dir, SQE_IO_LINK, ud(0));
+                    let flags =
+                        (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE).bits();
+                    *sqes.get_mut(1)? = open(name(0)?, flags, 0o644, temporary, SQE_IO_LINK, ud(1));
                     n = 2;
                 }
-                sqes[n] = Sqe {
+                *sqes.get_mut(n)? = Sqe {
                     off: hot.done,
                     addr: rest,
                     len: left,
                     ..on_slot(OP_WRITE, temporary, SQE_IO_LINK, ud(2))
                 };
-                sqes[n + 1] = sync_of(hot, temporary, SQE_IO_LINK, ud(3));
-                sqes[n + 2] = two_names(OP_RENAMEAT, name(0), name(1), SQE_IO_LINK, ud(4));
-                sqes[n + 3] = sync_of(hot, dir, 0, ud(5));
+                *sqes.get_mut(n + 1)? = sync_of(hot, temporary, SQE_IO_LINK, ud(3));
+                *sqes.get_mut(n + 2)? =
+                    two_names(OP_RENAMEAT, name(0)?, name(1)?, SQE_IO_LINK, ud(4));
+                *sqes.get_mut(n + 3)? = sync_of(hot, dir, 0, ud(5));
                 n + 4
             }
             (Kind::Rename, _) => {
                 let [to_dir, from_dir] = cold.slots;
-                let two = cold.names[3] != cold.names[2];
-                sqes[0] = open(name(2), DIR, 0, to_dir, SQE_IO_LINK, ud(0));
+                let two = cold.names.get(3) != cold.names.get(2);
+                *sqes.get_mut(0)? = open(name(2)?, DIR, 0, to_dir, SQE_IO_LINK, ud(0));
                 let mut n = 1;
                 if two {
-                    sqes[n] = open(name(3), DIR, 0, from_dir, SQE_IO_LINK, ud(1));
+                    *sqes.get_mut(n)? = open(name(3)?, DIR, 0, from_dir, SQE_IO_LINK, ud(1));
                     n += 1;
                 }
-                sqes[n] = two_names(OP_RENAMEAT, name(0), name(1), SQE_IO_LINK, ud(2));
-                sqes[n + 1] = sync_of(hot, to_dir, if two { SQE_IO_LINK } else { 0 }, ud(3));
+                *sqes.get_mut(n)? = two_names(OP_RENAMEAT, name(0)?, name(1)?, SQE_IO_LINK, ud(2));
+                *sqes.get_mut(n + 1)? =
+                    sync_of(hot, to_dir, if two { SQE_IO_LINK } else { 0 }, ud(3));
                 n += 2;
                 if two {
-                    sqes[n] = sync_of(hot, from_dir, 0, ud(4));
+                    *sqes.get_mut(n)? = sync_of(hot, from_dir, 0, ud(4));
                     n += 1;
                 }
                 n
             }
             (Kind::Open, INSTALLING) => {
                 // The descriptor, in the arena, put in the slot.
-                sqes[0] = Sqe {
+                *sqes.get_mut(0)? = Sqe {
                     opcode: OP_FILES_UPDATE,
                     fd: -1,
-                    addr: name(4) as u64,
+                    addr: kernel_addr(name(4)?),
                     len: 1,
-                    off: u64::from(cold.slots[0]),
+                    off: u64::from(*cold.slots.first()?),
                     user_data: ud(0),
                     ..Sqe::default()
                 };
@@ -886,64 +976,66 @@ impl Uring {
             }
             (Kind::Open, _) => {
                 let positional = match hot.flags & READ_ONLY != 0 {
-                    true => OpenFlags::READ.bits() as i32,
+                    true => OpenFlags::READ.bits(),
                     false => POSITIONAL_KEEP,
                 };
                 let flags = match (hot.flags & ops::POSITIONAL != 0, hot.flags & DIRECT != 0) {
-                    (true, true) => positional | OpenFlags::DIRECT.bits() as i32,
+                    (true, true) => positional | OpenFlags::DIRECT.bits(),
                     (true, false) => positional,
                     // Made where missing is opened to append, a sync's too (`Kept::read_only`).
                     (false, _) => match (hot.flags & MAKE != 0, hot.flags & READ_ONLY != 0) {
-                        (true, _) => KEEP | OpenFlags::CREATE.bits() as i32,
-                        (false, true) => OpenFlags::READ.bits() as i32,
+                        (true, _) => KEEP | OpenFlags::CREATE.bits(),
+                        (false, true) => OpenFlags::READ.bits(),
                         (false, false) => KEEP,
                     },
                 };
-                sqes[0] = open(name(0), flags, 0o644, NO_SLOT, 0, ud(0));
+                *sqes.get_mut(0)? = open(name(0)?, flags, 0o644, NO_SLOT, 0, ud(0));
                 1
             }
             (Kind::Remove, phase) => {
-                sqes[0] =
-                    unlink(name(0), if phase == EMPTYING { Unlink::Dir.bits() as i32 } else { 0 }, ud(0));
+                *sqes.get_mut(0)? =
+                    unlink(name(0)?, if phase == EMPTYING { Unlink::Dir.bits() } else { 0 }, ud(0));
                 1
             }
             (Kind::Link, _) => {
-                sqes[0] = two_names(OP_LINKAT, name(0), name(1), 0, ud(0));
+                *sqes.get_mut(0)? = two_names(OP_LINKAT, name(0)?, name(1)?, 0, ud(0));
                 1
             }
             (Kind::Clone, _) => {
                 // A symbolic link is never cloned through, and a FIFO does not block the open.
-                sqes[0] = open(
-                    name(0),
-                    (OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits() as i32,
+                *sqes.get_mut(0)? = open(
+                    name(0)?,
+                    (OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits(),
                     0,
                     NO_SLOT,
                     SQE_IO_LINK,
                     ud(0),
                 );
-                let flags = (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE).bits() as i32;
+                let flags = (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE).bits();
                 // A new file's mode, 0o666 less the umask, as every driver's clone and write.
-                sqes[1] = open(name(1), flags, 0o666, NO_SLOT, 0, ud(1));
+                *sqes.get_mut(1)? = open(name(1)?, flags, 0o666, NO_SLOT, 0, ud(1));
                 2
             }
             (Kind::Map, _) => {
-                sqes[0] = open(name(0), OpenFlags::READ.bits() as i32, 0, NO_SLOT, 0, ud(0));
+                *sqes.get_mut(0)? = open(name(0)?, OpenFlags::READ.bits(), 0, NO_SLOT, 0, ud(0));
                 1
             }
             (Kind::Stat, _) => {
-                sqes[0] = statx(name(0), STATX_META, name(4), ud(0));
+                let into = self.paths.at(arena_of(hot), *cold.names.last()?)?;
+                *sqes.get_mut(0)? = statx(name(0)?, STATX_META, into, ud(0));
                 if hot.flags & NO_FOLLOW != 0 {
-                    sqes[0].op_flags = linux::AtFlags::NO_FOLLOW.bits();
+                    sqes.first_mut()?.op_flags = linux::AtFlags::NO_FOLLOW.bits();
                 }
                 1
             }
             (Kind::Load, phase) => {
                 let spread = if self.loading >= SPREAD_LEAST { SQE_ASYNC } else { 0 };
-                sqes[0] = match phase {
-                    OPENING => open(name(0), OpenFlags::READ.bits() as i32, 0, NO_SLOT, spread, ud(0)),
+                *sqes.get_mut(0)? = match phase {
+                    OPENING => open(name(0)?, OpenFlags::READ.bits(), 0, NO_SLOT, spread, ud(0)),
                     _ => {
-                        let (addr, len) = spare_of(buf, buf.capacity());
-                        let (fd, off) = (raw(&cold.fds[0]), cold.at + buf.len() as u64);
+                        let (fd, off) =
+                            (raw(cold.fds.first()?), cold.at.checked_add(crate::wide_len(buf.len()))?);
+                        let (addr, len) = spare_of(self.ops.buf_mut(id)?);
                         Sqe {
                             opcode: OP_READ,
                             flags: spread,
@@ -958,95 +1050,154 @@ impl Uring {
                 };
                 1
             }
-            (kind, _) => unreachable!("{kind:?} is not a request on a path"),
-        }
+            (
+                Kind::Read
+                | Kind::Append
+                | Kind::ReadInto
+                | Kind::WriteFrom
+                | Kind::Sync
+                | Kind::Watch
+                | Kind::Cancel
+                | Kind::Exit
+                | Kind::Pressure
+                | Kind::Output
+                | Kind::Input
+                | Kind::Accept
+                | Kind::Connect
+                | Kind::Recv
+                | Kind::Send
+                | Kind::Shutdown
+                | Kind::Wake,
+                _,
+            ) => return None,
+        })
     }
 
     /// The result `res` of link `link` of the request on a path `id` (or a close); once every
     /// link asked is in, what they mean for it.
-    pub(super) fn path_step(&mut self, id: Id, link: usize, res: i32) -> Step {
-        let hot = *self.ops.get(id).expect("a request in flight");
-        self.ops.cold_mut(id).results[link] = res;
-        if hot.links != 0 {
-            return Step::Held;
+    pub(super) fn path_step(&mut self, id: Id, link: usize, res: i32) -> PathStep {
+        let hot = *self.ops.get(id).ok_or("request header")?;
+        let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+        *cold.results.get_mut(link).ok_or("completion link")? = res;
+        if hot.kind == Kind::Clone && hot.phase == OPENING && res >= 0 {
+            // Own each descriptor immediately. Drop can intervene between the two opens.
+            // SAFETY: both links are NO_SLOT opens, each yielding its own fresh descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(res) };
+            *cold.fds.get_mut(link).ok_or("descriptor link")? = Some(fd);
         }
-        let results = mem::take(&mut self.ops.cold_mut(id).results);
+        if hot.links != 0 {
+            return Ok(Step::Held);
+        }
+        // A soft link cancels its suffix on failure. Keep the successful prefix (and
+        // its descriptors) until the interrupted link and its suffix have completed.
+        // A close can have freed its slot even when interrupted.
+        if hot.kind != Kind::Close
+            && hot.phase != CLOSING
+            && cold.results.contains(&-i32::from(Errno::Intr.raw()))
+        {
+            return Ok(Step::Again);
+        }
+        let results = mem::take(&mut cold.results);
+        let [first, ..] = results;
         if hot.phase == MAKING {
-            return self.made(id, results[0]);
+            return self.made(id, first);
         }
         match hot.kind {
             Kind::Close => {
                 self.closes -= 1;
-                let slot = hot.of as u32;
+                let slot = u32::try_from(hot.of).map_err(|_| "close slot out of range")?;
                 if slot < self.table.ours {
                     self.table.free.borrow_mut().push(slot);
                 }
                 self.unslot();
-                Step::Ends(None)
+                Ok(Step::Ends(None))
             }
             Kind::WriteAt => self.wrote_at(id, hot, results),
             Kind::Write => self.wrote(id, hot, results),
             Kind::Rename => self.renamed(id, hot, results),
-            Kind::Open => self.opened(id, hot, results[0]),
-            Kind::Remove => match (results[0], hot.phase) {
-                (0, _) => Step::Ends(Some(Done::Removed)),
-                (res, _) if res == -i32::from(Errno::NoEnt.raw()) => Step::Ends(Some(Done::Removed)),
+            Kind::Open => self.opened(id, hot, first),
+            Kind::Remove => match (first, hot.phase) {
+                (0, _) => Ok(Step::Ends(Some(Done::Removed))),
+                (res, _) if res == -i32::from(Errno::NoEnt.raw()) => {
+                    Ok(Step::Ends(Some(Done::Removed)))
+                }
                 // Linux's `unlink` of a directory.
                 (res, OPENING) if res == -i32::from(Errno::IsDir.raw()) => {
-                    self.ops.get_mut(id).expect("in flight").phase = EMPTYING;
-                    Step::Again
+                    self.ops.get_mut(id).ok_or("request header")?.phase = EMPTYING;
+                    Ok(Step::Again)
                 }
-                (res, _) => Step::Ends(failed(res)),
+                (res, _) => Ok(Step::Ends(failed(res))),
             },
-            Kind::Link => match results[0] {
-                0 => Step::Ends(Some(Done::Linked)),
+            Kind::Link => match first {
+                0 => Ok(Step::Ends(Some(Done::Linked))),
                 res if res == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 => {
-                    self.make_parents(id).unwrap_or_else(|| Step::Ends(failed(res)))
+                    Ok(self.make_parents(id).unwrap_or_else(|| Step::Ends(failed(res))))
                 }
-                res => Step::Ends(failed(res)),
+                res => Ok(Step::Ends(failed(res))),
             },
             Kind::Clone => self.cloned(id, hot, results),
-            Kind::Map => self.mapped(id, results[0]),
-            Kind::Stat => self.statted(id, hot, results[0]),
-            Kind::Load => self.loaded(id, hot, results[0]),
-            kind => unreachable!("{kind:?} is not a request on a path"),
+            Kind::Map => self.mapped(id, first),
+            Kind::Stat => self.statted(id, hot, first),
+            Kind::Load => self.loaded(id, hot, first),
+            Kind::Read
+            | Kind::Append
+            | Kind::ReadInto
+            | Kind::WriteFrom
+            | Kind::Sync
+            | Kind::Watch
+            | Kind::Cancel
+            | Kind::Exit
+            | Kind::Pressure
+            | Kind::Output
+            | Kind::Input
+            | Kind::Accept
+            | Kind::Connect
+            | Kind::Recv
+            | Kind::Send
+            | Kind::Shutdown
+            | Kind::Wake => Ok(Step::Ends(failed(-i32::from(Errno::Inval.raw())))),
         }
     }
 
     /// Whether `res` of the open of slot `n` of the request `id` opened it, noted where it did.
     fn opened_slot(&mut self, id: Id, n: usize, res: i32) -> bool {
         let opened = res >= 0;
-        self.ops.cold_mut(id).opened[n] = opened;
+        let Some(slot) = self.ops.cold_mut(id).and_then(|cold| cold.opened.get_mut(n)) else {
+            return false;
+        };
+        *slot = opened;
         opened
     }
 
-    fn wrote_at(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn wrote_at(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
+        let [first, second, ..] = results;
         if hot.phase == CLOSING {
-            // Closed (or the close failed, and the request's end empties the slot as any
-            // other's does): only now is the write told. Until here the slot held the file
-            // open for writing, and an exec of it met `ETXTBSY`.
-            if results[0] >= 0 {
-                self.ops.cold_mut(id).opened[0] = false;
+            // Release the slot exactly once. Retrying a failed close through path_end
+            // could close a different file after slot reuse.
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            *cold.opened.first_mut().ok_or("opened flag")? = false;
+            if first < 0 {
+                return self.failed_on(id, "closing", 0, first);
             }
-            return Step::Ends(Some(Done::Written));
+            return Ok(Step::Ends(Some(Done::Written)));
         }
-        if hot.phase == OPENING && !self.opened_slot(id, 0, results[0]) {
-            return self.failed_on(id, "opening", 0, results[0]);
+        if hot.phase == OPENING && !self.opened_slot(id, 0, first) {
+            return self.failed_on(id, "opening", 0, first);
         }
-        let len = self.ops.buf(id).len();
+        let len = self.ops.buf(id).ok_or("request buffer")?.len();
         if len == 0 {
             return self.close_written(id);
         }
-        let res = results[1];
+        let res = second;
         if res < 0 {
-            return Step::Ends(failed(res));
+            return Ok(Step::Ends(failed(res)));
         }
         let put = self.progress(id, res);
-        self.ops.get_mut(id).expect("in flight").phase = OPENED;
+        self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
         match (put < len, res) {
             (false, _) => self.close_written(id),
-            (true, 0) => Step::Ends(failed(-i32::from(Errno::Io.raw()))),
-            (true, _) => Step::Again,
+            (true, 0) => Ok(Step::Ends(failed(-i32::from(Errno::Io.raw())))),
+            (true, _) => Ok(Step::Again),
         }
     }
 
@@ -1058,153 +1209,173 @@ impl Uring {
     /// as the write ended, with the close left to follow, a build script placed from its
     /// maker's runs (a write a run) was run with slots still open, 3.4 to 4.1 s of retries a
     /// run (2026-11-10).
-    fn close_written(&mut self, id: Id) -> Step {
-        let hot = self.ops.get_mut(id).expect("in flight");
+    fn close_written(&mut self, id: Id) -> PathStep {
+        let hot = self.ops.get_mut(id).ok_or("request header")?;
         hot.phase = CLOSING;
-        Step::Again
+        Ok(Step::Again)
     }
 
-    fn wrote(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn wrote(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
+        let [first, second, ..] = results;
         if hot.phase == UNLINKING {
             // The temporary is gone, or never renamed: the old file is as it was.
-            return Step::Ends(failed(-(self.ops.cold(id).at as i32)));
+            let at = self.ops.cold(id).ok_or("request detail")?.at;
+            let errno = i32::try_from(at).map_err(|_| "saved errno out of range")?;
+            return Ok(Step::Ends(failed(-errno)));
         }
         if hot.phase == OPENING {
-            let dir = results[0];
+            let dir = first;
             if !self.opened_slot(id, 1, dir) {
                 if dir == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 {
                     if let Some(step) = self.make_parents(id) {
-                        return step;
+                        return Ok(step);
                     }
                 }
                 return self.failed_on(id, "opening", 2, dir);
             }
-            if !self.opened_slot(id, 0, results[1]) {
-                return self.failed_on(id, "making", 0, results[1]);
+            if !self.opened_slot(id, 0, second) {
+                return self.failed_on(id, "making", 0, second);
             }
         }
         let [_, _, wrote, synced, renamed, dir] = results;
-        let len = self.ops.buf(id).len();
-        let put = hot.done as usize;
+        let len = self.ops.buf(id).ok_or("request buffer")?.len();
+        let put = usize::try_from(hot.done).map_err(|_| "write offset out of range")?;
         // A short write breaks the chain; the rest is asked again, with the links after it.
-        if wrote > 0 && put + (wrote as usize) < len {
+        if wrote > 0 && wrote.unsigned_abs().to_usize() < len.saturating_sub(put) {
             self.progress(id, wrote);
-            self.ops.get_mut(id).expect("in flight").phase = OPENED;
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
+            return Ok(Step::Again);
         }
         let wrote = if wrote == 0 && put < len { -i32::from(Errno::Io.raw()) } else { wrote };
         if let Some(res) = [wrote, synced, renamed].into_iter().find(|it| *it < 0) {
-            self.ops.get_mut(id).expect("in flight").phase = UNLINKING;
-            self.ops.cold_mut(id).at = u64::from(res.unsigned_abs());
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = UNLINKING;
+            self.ops.cold_mut(id).ok_or("request detail")?.at = u64::from(res.unsigned_abs());
+            return Ok(Step::Again);
         }
-        if dir < 0 { Step::Ends(failed(dir)) } else { Step::Ends(Some(Done::Written)) }
+        if dir < 0 { Ok(Step::Ends(failed(dir))) } else { Ok(Step::Ends(Some(Done::Written))) }
     }
 
-    fn renamed(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn renamed(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
+        let [first, second, ..] = results;
         let two = {
-            let cold = self.ops.cold(id);
-            cold.names[3] != cold.names[2]
+            let cold = self.ops.cold(id).ok_or("request detail")?;
+            cold.names.get(3) != cold.names.get(2)
         };
-        if !self.opened_slot(id, 0, results[0]) {
-            if results[0] == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 {
+        if !self.opened_slot(id, 0, first) {
+            if first == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 {
                 // A rename of nothing makes nothing (`Effect::Rename`): the source looked at
                 // (an `lstat` on the driver thread, on this error path only) before any
                 // directory of the target is made.
-                let from = self.name_of(id, 0);
-                let there = crate::fs::source_there(std::path::Path::new(std::ffi::OsStr::from_bytes(from.to_bytes())));
+                let from = self.name_of(id, 0).ok_or("source name")?;
+                let there = crate::fs::source_there(std::path::Path::new(
+                    std::ffi::OsStr::from_bytes(from.to_bytes()),
+                ));
                 match there {
                     Ok(true) => {
                         if let Some(step) = self.make_parents(id) {
-                            return step;
+                            return Ok(step);
                         }
                     }
-                    Ok(false) => return self.failed_on(id, "renaming", 0, -i32::from(Errno::NoEnt.raw())),
+                    Ok(false) => {
+                        return self.failed_on(id, "renaming", 0, -i32::from(Errno::NoEnt.raw()));
+                    }
                     // alloc: an error.
-                    Err(error) => return Step::Ends(Some(Done::Failed(IoError(error.to_string())))),
+                    Err(error) => {
+                        return Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string())))));
+                    }
                 }
             }
-            return self.failed_on(id, "opening", 2, results[0]);
+            return self.failed_on(id, "opening", 2, first);
         }
-        if two && !self.opened_slot(id, 1, results[1]) {
-            return self.failed_on(id, "opening", 3, results[1]);
+        if two && !self.opened_slot(id, 1, second) {
+            return self.failed_on(id, "opening", 3, second);
         }
-        match results[2..].iter().find(|it| **it < 0) {
-            Some(&res) => Step::Ends(failed(res)),
-            None => Step::Ends(Some(Done::Renamed)),
+        match results.iter().skip(2).find(|it| **it < 0) {
+            Some(&res) => Ok(Step::Ends(failed(res))),
+            None => Ok(Step::Ends(Some(Done::Renamed))),
         }
     }
 
     /// The open of the kept file `hot.of` completed with `res`.
-    fn opened(&mut self, id: Id, hot: Hot, res: i32) -> Step {
+    fn opened(&mut self, id: Id, hot: Hot, res: i32) -> PathStep {
         let file: Handle<Kept> = Handle::from_bits(hot.of);
         if hot.phase == INSTALLING {
             if res < 0 {
                 // alloc: an error.
                 let why = format!(
                     "putting {} in the ring's table of files: {}",
-                    self.name_of(id, 0).to_string_lossy(),
+                    self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
                     error(res)
                 );
                 self.unkept(file, res, &why);
-                return Step::Ends(None);
+                return Ok(Step::Ends(None));
             }
-            let cold = self.ops.cold_mut(id);
-            let (fd, slot) = (cold.fds[0].take(), mem::replace(&mut cold.slots[0], NO_SLOT));
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            let (fd, slot) = (
+                cold.fds.first_mut().ok_or("file descriptor")?.take(),
+                mem::replace(cold.slots.first_mut().ok_or("file slot")?, NO_SLOT),
+            );
             self.slots_held -= 1;
-            let kept = self.kept.get_mut(file).expect("held by its open");
+            let kept = self.kept.get_mut(file).ok_or("kept file")?;
             kept.fixed.fd = fd;
             kept.fixed.slot = Some(slot);
             kept.open = true;
             self.wake(file, None, false);
-            return Step::Ends(None);
+            return Ok(Step::Ends(None));
         }
         if res >= 0 {
             // SAFETY: the open's completion: a descriptor of the driver's, owned by no other.
             let fd = unsafe { OwnedFd::from_raw_fd(res) };
             // The descriptor the kernel reads as an `__s32`, at an offset it may read as one.
-            let names = self.paths.arena(arena_of(&hot));
-            let pad = names.len().next_multiple_of(4) - names.len();
-            let at = (names.len() + pad) as u32;
-            let at = put(names, &[0; 3][..pad])
-                .and_then(|()| put(names, &res.to_ne_bytes()))
+            let mut names = self.paths.arena(arena_of(&hot));
+            let pad = (4 - names.len() % 4) % 4;
+            let at = u32::try_from(names.len() + pad).map_err(|_| "descriptor offset out of range")?;
+            let at = put(&mut names, [0; 3].get(..pad).ok_or("descriptor padding")?)
+                .and_then(|()| put(&mut names, &res.to_ne_bytes()))
                 .map(|()| at);
-            let cold = self.ops.cold_mut(id);
-            cold.fds[0] = Some(fd);
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            *cold.fds.first_mut().ok_or("file descriptor")? = Some(fd);
             match at {
-                Ok(at) => cold.names[4] = at,
+                Ok(at) => *cold.names.last_mut().ok_or("descriptor offset")? = at,
                 Err(error) => {
+                    // The padding may fit even when the descriptor does not.
+                    names.rollback();
                     // alloc: an error.
                     let why = error.to_string();
                     self.unkept(file, -i32::from(Errno::NoMem.raw()), &why);
-                    return Step::Ends(None);
+                    return Ok(Step::Ends(None));
                 }
             }
-            self.ops.get_mut(id).expect("in flight").phase = INSTALLING;
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = INSTALLING;
+            return Ok(Step::Again);
         }
-        let make = self.kept.get(file).expect("held by its open").make;
+        let make = self.kept.get(file).ok_or("kept file")?.make;
         if res == -i32::from(Errno::NoEnt.raw()) && hot.flags & MAKE == 0 && make {
             // A read asked before the first request that makes it: the reads fail as the
             // file is missing, and it is opened again to be made.
             // alloc: an error.
-            let why = format!("opening {}: {}", self.name_of(id, 0).to_string_lossy(), error(res));
+            let why = format!(
+                "opening {}: {}",
+                self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
+                error(res)
+            );
             self.wake(file, Some((res, &why)), true);
             // Made, it is opened to append: no longer read-only (`Kept::read_only`).
-            self.kept.get_mut(file).expect("held by its open").read_only = false;
-            let open = self.ops.get_mut(id).expect("in flight");
+            self.kept.get_mut(file).ok_or("kept file")?.read_only = false;
+            let open = self.ops.get_mut(id).ok_or("request header")?;
             open.flags = open.flags & !READ_ONLY | MAKE;
-            return Step::Again;
+            return Ok(Step::Again);
         }
         if res == -i32::from(Errno::NoEnt.raw()) && hot.flags & MAKE != 0 && hot.flags & MADE == 0 {
             if let Some(step) = self.make_parents(id) {
-                return step;
+                return Ok(step);
             }
         }
         // alloc: an error.
-        let why = format!("opening {}: {}", self.name_of(id, 0).to_string_lossy(), error(res));
+        let name = self.name_of(id, 0).ok_or("source name")?.to_string_lossy();
+        let why = format!("opening {name}: {}", error(res));
         self.unkept(file, res, &why);
-        Step::Ends(None)
+        Ok(Step::Ends(None))
     }
 
     /// The kept file `file` failed to open with `res`: every request waiting for it ends
@@ -1223,8 +1394,7 @@ impl Uring {
     /// open, or, where it `failed`, ended with why; with `reads`, only its reads.
     fn wake(&mut self, file: Handle<Kept>, failed: Option<(i32, &str)>, reads: bool) {
         let mut at = 0;
-        while at < self.on_open.len() {
-            let id = self.on_open[at];
+        while let Some(&id) = self.on_open.get(at) {
             let Some(hot) = self.ops.get(id) else {
                 self.on_open.remove(at);
                 continue;
@@ -1237,15 +1407,25 @@ impl Uring {
             let (tag, whole) = (hot.tag, hot.flags & WHOLE != 0);
             // A part of a batched read ends into its batch (`WHOLE` is `IDLE` on a read into
             // memory, so it is read only for a `Kind::Read`).
-            let part = (hot.kind == Kind::ReadInto && hot.flags & ops::PART != 0)
-                .then(|| self.ops.cold(id).names[3]);
+            let part = if hot.kind == Kind::ReadInto && hot.flags & ops::PART != 0 {
+                let Some(&part) = self.ops.cold(id).and_then(|cold| cold.names.get(3)) else {
+                    self.fail_unsubmitted(&io::Error::other("missing batched read record"));
+                    return;
+                };
+                Some(part)
+            } else {
+                None
+            };
             let whole = whole && hot.kind == Kind::Read;
             let Some((res, why)) = failed else {
                 self.queue(id);
                 continue;
             };
             let done = match whole && res == -i32::from(Errno::NoEnt.raw()) {
-                true => Done::Read(mem::take(self.ops.buf_mut(id))),
+                true => match self.ops.buf_mut(id) {
+                    Some(buf) => Done::Read(mem::take(buf)),
+                    None => Done::Failed(IoError(invalid_request().to_string())),
+                },
                 false => Done::Failed(IoError(why.to_owned())), // alloc: clone: an error.
             };
             match part {
@@ -1256,24 +1436,27 @@ impl Uring {
         }
     }
 
-    fn cloned(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn cloned(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
         if hot.phase == UNLINKING {
             // The errno in the low half; for a source that is no regular file, its `S_IFMT` bits
             // in the high half.
-            let at = self.ops.cold(id).at;
-            let res = -(at as u32 as i32);
-            let (from, to) =
-                (self.name_of(id, 0).to_string_lossy(), self.name_of(id, 1).to_string_lossy());
+            let at = self.ops.cold(id).ok_or("request detail")?.at;
+            let res = -i32::try_from(at & u64::from(u32::MAX)).map_err(|_| "clone errno out of range")?;
+            let (from, to) = (
+                self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
+                self.name_of(id, 1).ok_or("target name")?.to_string_lossy(),
+            );
             if hot.flags & NOT_REGULAR != 0 {
-                let kind = crate::fs::kind_of_mode((at >> 32) as u32);
+                let mode = u32::try_from(at >> 32).map_err(|_| "file mode out of range")?;
+                let kind = crate::fs::kind_of_mode(mode);
                 // alloc: an error path.
-                return Step::Ends(Some(Done::Failed(IoError(format!(
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                     "{from} ({kind}) {}",
                     crate::CLONE_OF_NO_FILE
-                )))));
+                ))))));
             }
-            let errno = u16::try_from(-res).ok().map(Errno::from_raw);
-            let why = match matches!(errno, Some(Errno::OpNotSupp | Errno::XDev | Errno::Inval)) {
+            let errno = u16::try_from(-res).map(Errno::from_raw);
+            let why = match matches!(errno, Ok(Errno::OpNotSupp | Errno::XDev | Errno::Inval)) {
                 // alloc: an error path.
                 true => format!(
                     "the file system of {to} ({}) cannot share blocks with {from} ({}): {}; blaze does not copy \
@@ -1286,34 +1469,32 @@ impl Uring {
                 ),
                 false => error(res),
             };
-            return Step::Ends(Some(Done::Failed(IoError(why))));
+            return Ok(Step::Ends(Some(Done::Failed(IoError(why)))));
         }
         let [from, to, ..] = results;
-        // SAFETY: each open's completion, where it opened: a descriptor of the driver's.
-        let [source, target] =
-            [from, to].map(|it| (it >= 0).then(|| unsafe { OwnedFd::from_raw_fd(it) }));
+        let [source, target] = mem::take(&mut self.ops.cold_mut(id).ok_or("request detail")?.fds);
         // A failed first open cancels the second: nothing was made.
         let Some(source) = source else {
             if from == -i32::from(Errno::Loop.raw()) {
-                let name = self.name_of(id, 0).to_string_lossy();
+                let name = self.name_of(id, 0).ok_or("source name")?.to_string_lossy();
                 // alloc: an error path.
-                return Step::Ends(Some(Done::Failed(IoError(format!(
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                     "{name} {}",
                     crate::CLONE_THROUGH_A_LINK
-                )))));
+                ))))));
             }
             // A socket or a device with no driver fails its open before any `fstat`: looked at
             // here (an `lstat` on the driver thread, on this error path only), it is refused as
             // no regular file and written again, never reported as the open's error.
-            let name = self.name_of(id, 0);
+            let name = self.name_of(id, 0).ok_or("source name")?;
             let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
-            if let Some(kind) = crate::fs::no_file_after_open(path, -from) {
+            if let Some(kind) = crate::fs::no_file_after_open(path, from.saturating_neg()) {
                 let name = name.to_string_lossy();
                 // alloc: an error path.
-                return Step::Ends(Some(Done::Failed(IoError(format!(
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                     "{name} ({kind}) {}",
                     crate::CLONE_OF_NO_FILE
-                )))));
+                ))))));
             }
             return self.failed_on(id, "opening", 0, from);
         };
@@ -1321,7 +1502,7 @@ impl Uring {
             drop(source);
             if to == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 {
                 if let Some(step) = self.make_parents(id) {
-                    return step;
+                    return Ok(step);
                 }
             }
             return self.failed_on(id, "making", 1, to);
@@ -1349,9 +1530,9 @@ impl Uring {
                 // The request ends here with no completion of its own; the thread's is the
                 // effect's, taken in at a poll once it wakes the ring.
                 // alloc: clone: the two names, for the thread's span and its errors; once a clone
-                let from = self.name_of(id, 0).to_string_lossy().into_owned();
+                let from = self.name_of(id, 0).ok_or("source name")?.to_string_lossy().into_owned();
                 // alloc: clone: as above
-                let to = self.name_of(id, 1).to_string_lossy().into_owned();
+                let to = self.name_of(id, 1).ok_or("target name")?.to_string_lossy().into_owned();
                 // alloc: clone: the name of what the opens made, removed here if no thread starts
                 let unmade = to.clone();
                 let started = self.off_ring_with(hot.tag, move |_| {
@@ -1360,39 +1541,41 @@ impl Uring {
                     }))
                 });
                 return match started {
-                    Ok(()) => Step::Ends(None),
+                    Ok(()) => Ok(Step::Ends(None)),
                     Err(error) => {
                         // The closure went with the thread that did not start, and the two
                         // files with it: the empty file the open made is removed by name.
                         _ = std::fs::remove_file(&unmade);
                         // alloc: an error path.
-                        Step::Ends(Some(Done::Failed(IoError(format!(
+                        Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                             "{unmade}: starting the thread that clones it: {error}"
-                        )))))
+                        ))))))
                     }
                 };
             }
         };
         drop((source, target));
-        let hot = self.ops.get_mut(id).expect("in flight");
+        let hot = self.ops.get_mut(id).ok_or("request header")?;
         hot.phase = UNLINKING;
         if not_regular {
             hot.flags |= NOT_REGULAR;
         }
-        self.ops.cold_mut(id).at = u64::from(kind_bits) << 32 | errno as u32 as u64;
-        Step::Again
+        self.ops.cold_mut(id).ok_or("request detail")?.at =
+            u64::from(kind_bits) << 32 | u64::from(errno.unsigned_abs());
+        Ok(Step::Again)
     }
 
-    fn mapped(&mut self, id: Id, res: i32) -> Step {
+    fn mapped(&mut self, id: Id, res: i32) -> PathStep {
         if res < 0 {
             return self.failed_on(id, "opening", 0, res);
         }
         // SAFETY: the open's completion: a descriptor of the driver's, owned by no other.
         let file = File::from(unsafe { OwnedFd::from_raw_fd(res) });
-        let hot = *self.ops.get(id).expect("in flight");
-        let cold = self.ops.cold(id);
+        let hot = *self.ops.get(id).ok_or("request header")?;
+        let cold = self.ops.cold(id).ok_or("request detail")?;
+        let [_, _, _, low, high] = cold.names;
         let range = (hot.flags & ops::RANGE != 0)
-            .then(|| (cold.at, u64::from(cold.names[3]) | u64::from(cold.names[4]) << 32));
+            .then(|| (cold.at, u64::from(low) | u64::from(high) << 32));
         // SAFETY: `Effect::Map`'s contract: while any `Mapping` of the file lives, the bytes
         // below the length it had when mapped are never written again and it is never
         // truncated (it may be appended to); the store and the image otherwise replace a file
@@ -1407,51 +1590,64 @@ impl Uring {
             Ok(mapped) => Done::Mapped(crate::Mapping::file(mapped)),
             Err(error) => {
                 // alloc: an error.
-                let path = self.name_of(id, 0).to_string_lossy().into_owned();
+                let path = self.name_of(id, 0).ok_or("source name")?.to_string_lossy().into_owned();
                 Done::Failed(IoError(format!("{path}: {error}")))
             }
         };
-        Step::Ends(Some(done))
+        Ok(Step::Ends(Some(done)))
     }
 
-    fn statted(&mut self, id: Id, hot: Hot, res: i32) -> Step {
+    fn statted(&mut self, id: Id, hot: Hot, res: i32) -> PathStep {
         if res == -i32::from(Errno::NoEnt.raw()) {
-            return Step::Ends(Some(Done::Stat(None)));
+            return Ok(Step::Ends(Some(Done::Stat(None))));
         }
         if res < 0 {
-            return Step::Ends(failed(res));
+            return Ok(Step::Ends(failed(res)));
         }
-        let statx = self.statx_of(id, &hot);
-        let wide = |at: usize| u64::from(word(&statx, at)) | u64::from(word(&statx, at + 4)) << 32;
-        let (mask, mode, size) = (word(&statx, 0), word(&statx, 28) & 0xffff, wide(40));
-        // `stx_mtime` at 112 and `stx_ctime` at 96, each a 64-bit second and a 32-bit nanosecond.
-        let time = |at: usize, bit: u32| match (mask & bit != 0, u64::try_from(wide(at) as i64)) {
-            (true, Ok(seconds)) => {
-                seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(word(&statx, at + 8)))
-            }
-            _ => 0,
+        let statx = self.statx_of(id, &hot).ok_or("statx record")?;
+        let wide = |at: usize| -> Option<u64> {
+            Some(u64::from(word(&statx, at)?) | u64::from(word(&statx, at.checked_add(4)?)?) << 32)
         };
-        let (modified_ns, changed_ns) = (time(112, STATX_MTIME), time(96, STATX_CTIME));
-        let ino = if mask & STATX_INO != 0 { wide(32) } else { 0 };
-        // `stx_dev_major` at 136 and `stx_dev_minor` at 140, as `st_dev` encodes them.
-        let dev = proc::makedev(word(&statx, 136), word(&statx, 140));
+        let mask = word(&statx, 0).ok_or("statx mask")?;
+        let mode = word(&statx, 28).ok_or("statx mode")? & 0xffff;
+        let size = wide(40).ok_or("statx size")?;
+        // Linux timestamps before the epoch have the sign bit set.
+        let time = |at: usize, bit: u32| -> Option<u64> {
+            let seconds = wide(at)?;
+            if mask & bit == 0 || i64::try_from(seconds).is_err() {
+                return Some(0);
+            }
+            Some(
+                seconds
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(word(&statx, at.checked_add(8)?)?)),
+            )
+        };
+        let (modified_ns, changed_ns) =
+            (time(112, STATX_MTIME).ok_or("statx mtime")?, time(96, STATX_CTIME).ok_or("statx ctime")?);
+        let ino = if mask & STATX_INO != 0 { wide(32).ok_or("statx inode")? } else { 0 };
+        // stx_dev_major and stx_dev_minor.
+        let dev = proc::makedev(
+            word(&statx, 136).ok_or("statx device major")?,
+            word(&statx, 140).ok_or("statx device minor")?,
+        );
         let dir = mode & proc::S_IFMT == proc::S_IFDIR;
         let meta = crate::Meta { len: size, dir, modified_ns, changed_ns, ino, dev };
-        Step::Ends(Some(Done::Stat(Some(meta))))
+        Ok(Step::Ends(Some(Done::Stat(Some(meta)))))
     }
 
     /// The request `id`, whose path's directory was missing, makes the directories its path
     /// is in, from the first; `None` where its path is in none, so its `ENOENT` stands.
     fn make_parents(&mut self, id: Id) -> Option<Step> {
-        let hot = self.ops.get_mut(id).expect("in flight");
+        let hot = self.ops.get_mut(id)?;
         hot.flags |= MADE;
         hot.phase = MAKING;
         // Past a leading `/`: the first directory ends at the next.
-        self.ops.cold_mut(id).at = 1;
+        self.ops.cold_mut(id)?.at = 1;
         match self.next_parent(id) {
             Ok(true) => Some(Step::Again),
             Ok(false) => {
-                self.ops.get_mut(id).expect("in flight").phase = OPENING;
+                self.ops.get_mut(id)?.phase = OPENING;
                 None
             }
             Err(error) => Some(Step::Ends(Some(Done::Failed(IoError(error.to_string()))))), // alloc: an error.
@@ -1459,23 +1655,23 @@ impl Uring {
     }
 
     /// A directory of the request `id`'s path made with `res`.
-    fn made(&mut self, id: Id, res: i32) -> Step {
+    fn made(&mut self, id: Id, res: i32) -> PathStep {
         if res < 0 && res != -i32::from(Errno::Exist.raw()) {
             return self.failed_on(id, "making", 4, res);
         }
-        if res == 0
-            && let Err(error) = self.sync_made(id)
-        {
-            return Step::Ends(Some(Done::Failed(IoError(error.to_string())))); // alloc: an error.
+        if res == 0 {
+            if let Err(error) = self.sync_made(id) {
+                return Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string()))))); // alloc: an error.
+            }
         }
         match self.next_parent(id) {
-            Ok(true) => Step::Again,
+            Ok(true) => Ok(Step::Again),
             Ok(false) => {
                 // Every directory made: the request from its start.
-                self.ops.get_mut(id).expect("in flight").phase = OPENING;
-                Step::Again
+                self.ops.get_mut(id).ok_or("request header")?.phase = OPENING;
+                Ok(Step::Again)
             }
-            Err(error) => Step::Ends(Some(Done::Failed(IoError(error.to_string())))), // alloc: an error.
+            Err(error) => Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string()))))), // alloc: an error.
         }
     }
 
@@ -1489,15 +1685,16 @@ impl Uring {
     /// A directory another request made meanwhile (`EEXIST` here) is synced by that request,
     /// before it completes.
     fn sync_made(&self, id: Id) -> io::Result<()> {
-        let hot = *self.ops.get(id).expect("in flight");
-        let at = self.ops.cold(id).names[4];
+        let hot = *self.ops.get(id).ok_or_else(invalid_request)?;
+        let at =
+            *self.ops.cold(id).and_then(|cold| cold.names.last()).ok_or_else(invalid_request)?;
         // SAFETY: the fifth name is the directory `next_parent` put NUL-terminated in the
         // request's arena, which the request holds while in flight.
-        let made = unsafe { self.paths.name(arena_of(&hot), at) };
+        let made = unsafe { self.paths.name(arena_of(&hot), at) }.ok_or_else(invalid_request)?;
         let made = std::path::Path::new(std::ffi::OsStr::from_bytes(made.to_bytes()));
         match made.parent().filter(|it| !it.as_os_str().is_empty()) {
             // durable: the folders rule; a directory's own name is its parent's.
-            Some(parent) => File::open(parent)?.sync_all(),
+            Some(parent) => crate::fs::sync_dir(parent),
             None => Ok(()),
         }
     }
@@ -1505,29 +1702,40 @@ impl Uring {
     /// The next directory of the request `id`'s path to make, past [`Cold::at`] of it, put
     /// in its arena as its fifth name; whether there is one.
     fn next_parent(&mut self, id: Id) -> io::Result<bool> {
-        let hot = *self.ops.get(id).expect("in flight");
+        let hot = *self.ops.get(id).ok_or_else(invalid_request)?;
         let arena = arena_of(&hot);
         let (path, from) = {
-            let cold = self.ops.cold(id);
-            (cold.names[made_for(hot.kind)], cold.at as usize)
+            let cold = self.ops.cold(id).ok_or_else(invalid_request)?;
+            (
+                *cold.names.get(made_for(hot.kind)).ok_or_else(invalid_request)?,
+                usize::try_from(cold.at).map_err(invalid_number)?,
+            )
         };
         let pushed = scratch::with_bytes(|dir| -> io::Result<Option<(u32, usize)>> {
             // SAFETY: `path` is the request's name `made_for` its kind, a path its push put
             // NUL-terminated in `arena`, which the request holds while in flight.
-            let path = unsafe { self.paths.name(arena, path) }.to_bytes();
+            let path =
+                unsafe { self.paths.name(arena, path) }.ok_or_else(invalid_request)?.to_bytes();
             let Some(end) =
                 path.get(from..).and_then(|rest| rest.iter().position(|&it| it == b'/'))
             else {
                 return Ok(None);
             };
-            dir.extend_from_slice(&path[..from + end]);
-            let at = push_c(self.paths.arena(arena), dir)?;
-            Ok(Some((at, from + end + 1)))
+            dir.extend_from_slice(path.get(..from + end).ok_or_else(invalid_request)?);
+            let mut names = self.paths.arena(arena);
+            match push_c(&mut names, dir) {
+                Ok(at) => Ok(Some((at, from + end + 1))),
+                Err(error) => {
+                    // The directory may fit without its terminating NUL.
+                    names.rollback();
+                    Err(error)
+                }
+            }
         })?;
         let Some((at, next)) = pushed else { return Ok(false) };
-        let cold = self.ops.cold_mut(id);
-        cold.names[4] = at;
-        cold.at = next as u64;
+        let cold = self.ops.cold_mut(id).ok_or_else(invalid_request)?;
+        *cold.names.last_mut().ok_or_else(invalid_request)? = at;
+        cold.at = crate::wide_len(next);
         Ok(true)
     }
 
@@ -1562,15 +1770,40 @@ impl Uring {
             }
             Kind::Load if hot.phase != QUEUED => {
                 // Its descriptor closed before the next read takes its room.
-                drop(cold.fds[0].take());
+                drop(cold.fds.first_mut().and_then(Option::take));
                 self.unload();
             }
-            _ => {}
+            Kind::Read
+            | Kind::Load
+            | Kind::Append
+            | Kind::ReadInto
+            | Kind::WriteFrom
+            | Kind::WriteAt
+            | Kind::Sync
+            | Kind::Rename
+            | Kind::Close
+            | Kind::Remove
+            | Kind::Link
+            | Kind::Clone
+            | Kind::Map
+            | Kind::Stat
+            | Kind::Watch
+            | Kind::Cancel
+            | Kind::Exit
+            | Kind::Pressure
+            | Kind::Output
+            | Kind::Input
+            | Kind::Accept
+            | Kind::Connect
+            | Kind::Recv
+            | Kind::Send
+            | Kind::Shutdown
+            | Kind::Wake => {}
         }
     }
 }
 
-/// The `FICLONE` of [`Effect::Clone`], whose two files the ring opened, made on a thread off
+/// The `FICLONE` of [`crate::Effect::Clone`], whose two files the ring opened, made on a thread off
 /// the ring ([`Uring::cloned`]): `target`, the new empty file at `to`, made to share
 /// `source`'s blocks. One that fails is removed, and the completion says why as the ring's
 /// own did: a file system that cannot share blocks is named with both volumes, and nothing

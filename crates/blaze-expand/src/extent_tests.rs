@@ -2,13 +2,10 @@
 //! the hand walks this crate had got wrong (each case's CONTROL comment states the old walk's
 //! answer on that input; the walk itself is gone), and a negative twin per kind: malformed
 //! input is a typed [`ExtentError`] naming the element, never a silent cut (rule 23, 3, 19).
-//!
-//! `cargo test -p blaze-expand --lib extent_tests` prints
-//! "extent: a field default `g::<A, B>()` is one field; a param default `HashMap<K, V>` one
-//! param".
 
-extern crate std;
+extern crate alloc;
 
+use self::alloc::{format, string::String, vec::Vec};
 use core::ops::Range;
 
 use blaze_own::Alloc;
@@ -23,13 +20,13 @@ fn alloc() -> Alloc<'static> {
 }
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, alloc()).expect("the test's text lexes")
+    crate::ok(lex(text, Edition::E2021, alloc()))
 }
 
 /// The tokens `range` of `stream`, one space between two: punctuation and delimiters by their
 /// character.
-fn text(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
-    let mut out = std::string::String::new();
+fn text(stream: &TokenStream<'_>, range: Range<usize>) -> String {
+    let mut out = String::new();
     for at in range {
         if !out.is_empty() {
             out.push(' ');
@@ -57,13 +54,13 @@ fn text(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
 #[test]
 fn a_field_default_with_a_comma_is_one_field() {
     let item = tokens("struct S { f: u8 = g::<A, B>(), h: u8 }");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.fields().len(), 2);
     assert!(adt.fields()[0].defaulted && !adt.fields()[1].defaulted);
     assert_eq!(text(&item, adt.fields()[0].ty.clone()), "u8");
     assert_eq!(text(&item, adt.fields()[1].ty.clone()), "u8");
     let closure = tokens("struct S { f: fn(u8, u8) -> u8 = |a, b| a, h: HashMap<u8, u16> }");
-    let adt = adt::read(&closure, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&closure, alloc()));
     assert_eq!(adt.fields().len(), 2);
     assert_eq!(text(&closure, adt.fields()[1].ty.clone()), "HashMap < u8 , u16 >");
     // The negative twin: a field with no type is refused naming the field.
@@ -72,7 +69,6 @@ fn a_field_default_with_a_comma_is_one_field() {
         Err(NotAnAdt::Syntax(ExtentError { what: Extent::Field, why: ExtentWhy::Refused, .. })) => {}
         other => panic!("a field with no type must be refused naming the field: {:?}", other.err()),
     }
-    std::println!("extent: a field default `g::<A, B>()` is one field; a param default `HashMap<K, V>` one param");
 }
 
 /// Generic parameters: a type parameter's bounds and default holding commas inside `<..>`, a
@@ -82,7 +78,7 @@ fn a_field_default_with_a_comma_is_one_field() {
 #[test]
 fn generic_params_are_the_parsers() {
     let item = tokens("struct S<'a: 'b, T: Clone + Tr<A, B> = HashMap<K, V>, const N: usize = 3, U> { t: T }");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.params().len(), 4);
     assert_eq!(adt.params()[0].kind, ParamKind::Lifetime);
     assert_eq!(text(&item, adt.params()[0].decl.clone()), "' a : ' b");
@@ -105,7 +101,7 @@ fn generic_params_are_the_parsers() {
 #[test]
 fn a_discriminant_with_a_comma_is_one_variant() {
     let item = tokens("enum E { A = f::<u8, u16>(), B(u8, HashMap<u8, u16>), #[default] C { c: u8 } }");
-    let adt = adt::read(&item, alloc()).expect("the enum reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.variants().len(), 3);
     assert_eq!(adt.variants()[1].kind, FieldsKind::Tuple);
     assert_eq!(adt.variants()[1].fields.len(), 2);
@@ -124,7 +120,7 @@ fn a_discriminant_with_a_comma_is_one_variant() {
 #[test]
 fn a_tuple_field_visibility_is_the_parsers() {
     let item = tokens("struct S(pub (crate::A), pub(crate) u8);");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
+    let adt = crate::ok(adt::read(&item, alloc()));
     assert_eq!(adt.fields().len(), 2);
     assert_eq!(text(&item, adt.fields()[0].ty.clone()), "( crate : : A )");
     assert_eq!(text(&item, adt.fields()[1].ty.clone()), "u8");
@@ -137,8 +133,8 @@ fn a_tuple_field_visibility_is_the_parsers() {
 #[test]
 fn associated_path_types_are_rustcs() {
     let item = tokens("struct S<T, const N: usize> { a: T::A::B, b: Vec<T::C<T::D>>, c: <T as Tr>::E, d: ::T::F, e: N::G }");
-    let adt = adt::read(&item, alloc()).expect("the struct reads");
-    let assoc: std::vec::Vec<_> = adt.assoc().iter().map(|r| text(&item, r.clone())).collect();
+    let adt = crate::ok(adt::read(&item, alloc()));
+    let assoc: Vec<_> = adt.assoc().iter().map(|r| text(&item, r.clone())).collect();
     assert_eq!(assoc, ["T : : A : : B", "T : : C < T : : D >", "T : : D"]);
 }
 
@@ -148,7 +144,7 @@ fn associated_path_types_are_rustcs() {
 fn an_expression_list_is_the_parsers() {
     let stream = tokens("f::<A, B>(), |a, b| a, x < y,");
     let words = Words::new(&stream, alloc());
-    let list = with alloc = alloc() { words.list(Prefix::Expr, 0..stream.len()).expect("the list reads") };
+    let list = with alloc = alloc() { crate::ok(words.list(Prefix::Expr, 0..stream.len())) };
     let pieces = list.0.iter().map(|r| text(&stream, r.clone()));
     assert!(pieces.eq(["f : : < A , B > ( )", "| a , b | a", "x < y"]));
     let unseparated = tokens("a b");
@@ -234,8 +230,8 @@ fn args_of(stream: &TokenStream<'static>, name: &str) -> TokenStream<'static> {
                 && matches!(list[at + 1].kind, TokenKind::Punct { char: '!', .. })
         })
         .unwrap_or_else(|| panic!("no call of `{name}!` in {}", text(stream, 0..stream.len())));
-    let close = stream.close_of(at + 2).expect("the call's arguments close");
-    let mut args = stream.copy_in(at + 3..close, alloc()).expect("the arguments copy");
+    let close = crate::some(stream.close_of(at + 2));
+    let mut args = crate::ok(stream.copy_in(at + 3..close, alloc()));
     let mut key = [0u8; 32];
     for (byte, from) in key.iter_mut().zip(name.bytes().cycle()) {
         *byte = from;
@@ -247,7 +243,7 @@ fn args_of(stream: &TokenStream<'static>, name: &str) -> TokenStream<'static> {
 /// libc 0.2.191 `s2!` (src/macros.rs), reduced to its two steps that write the struct a derive
 /// reads: `custom_struct!`'s plain-field arm, which takes each field apart as `$fvis:vis
 /// $fname:ident: $fty:ty` and each attribute as `$(#[$attr:meta])*`, and
-/// `emit_struct_definition!`, verbatim, which takes the attributes as metas again and the
+/// `emit_struct_definition!`, which takes the attributes as metas again and the
 /// fields as token trees. Each field's type reaches the derive as an invisible group; a meta and
 /// a visibility are copied as they are (rules/matcher.rs `Origin::Ast`).
 const LIBC_FIELDS: &str = "(
@@ -268,7 +264,6 @@ const LIBC_EMIT_STRUCT_DEFINITION: &str = "(
     found_exhaustive_attr: false,
     body: { $(#[$attr:meta])* $vis:vis $name:ident { $($field:tt)* } }
 ) => {
-    #[allow(clippy::manual_non_exhaustive)]
     $(#[$attr])*
     $vis struct $name { $($field)* __non_exhaustive: () }
 };
@@ -299,27 +294,22 @@ fn a_struct_written_from_fragments_is_one_item() {
     let invisible = item.tokens().iter().filter(|t| t.kind == TokenKind::Open(Delim::Invisible)).count();
     assert!(invisible >= 4, "the item is written from fragments: {}", text(&item, 0..item.len()));
     let mut unix = |name: &str, _: Option<&str>| Ok::<bool, ()>(name == "unix");
-    let derives = crate::ItemAttrs::new(item)
-        .derives(&mut unix)
-        .expect("the item's attributes apply")
-        .expect("the item is configured in");
+    let derives = crate::some(crate::ok(crate::ItemAttrs::new(item)
+        .derives(&mut unix)));
     assert_eq!(derives.uses.len(), 3, "Clone, Copy and Debug");
     assert_eq!(derives.facts(&derives.uses[0]).copy, crate::AlsoCopy::Yes);
     let input = text(&derives.input, 0..derives.input.len());
     assert!(input.contains("repr ( align ( 8 ) )"), "the `cfg_attr` applied: {input}");
     assert!(!input.contains("cfg") && !input.contains("st_gone"), "the `cfg`s applied: {input}");
-    let adt = adt::read(&derives.input, alloc()).expect("the struct reads");
-    let tys: std::vec::Vec<_> = adt.fields().iter().map(|f| text(&derives.input, f.ty.clone())).collect();
+    let adt = crate::ok(adt::read(&derives.input, alloc()));
+    let tys: Vec<_> = adt.fields().iter().map(|f| text(&derives.input, f.ty.clone())).collect();
     assert_eq!(tys, ["~ dev_t ~", "~ crate : : uid_t ~", "~ [ i64 ; 2 ] ~"]);
-    let names: std::vec::Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(f.name.expect("a named field"))).collect();
+    let names: Vec<_> = adt.fields().iter().map(|f| derives.input.text_at(crate::some(f.name))).collect();
     assert_eq!(names, ["st_dev", "st_uid", "st_qspare"]);
-    std::println!("extent: libc's `stat` written from fragments derives Copy; its fields' types are their fragments whole");
 }
 
-/// stdarch `static_assert_uimm_bits!` and `static_assert!` (crates/core_arch/src/macros.rs),
-/// verbatim.
+/// stdarch `static_assert_uimm_bits!` and `static_assert!` (crates/core_arch/src/macros.rs).
 const STATIC_ASSERT_UIMM_BITS: &str = "($imm:ident, $bits:expr) => {
-    #[allow(unused_comparisons)]
     {
         static_assert!(
             0 <= $imm && $imm < (1 << $bits),
@@ -367,7 +357,7 @@ fn an_assert_message_fragment_is_the_template() {
     match call(&format_def, &template) {
         Ok(crate::Expanded::NeedsExpanded(nested)) => {
             assert_eq!(nested.len(), 1, "the template's `concat!`, first");
-            assert_eq!(template.text_at(nested[0].path.start as usize), "concat");
+            assert_eq!(template.text_at(crate::atoms::wide(nested[0].path.start)), "concat");
         }
         Ok(crate::Expanded::Expansion(expansion)) => panic!("the template must be expanded first: {:?}", expansion.diagnostics),
         Err(error) => panic!("`const_format_args!` does not expand: {error:?}"),
@@ -383,19 +373,18 @@ fn an_assert_message_fragment_is_the_template() {
         },
         other => panic!("a refusal is the expansion's diagnostic: {:?}", other.err()),
     }
-    std::println!("extent: stdarch's static_assert message reaches const_format_args as its template, a nested concat! first");
 }
 
 /// `range` of `stream` as [`text`] writes it, without the invisible delimiters.
-fn plain(stream: &TokenStream<'_>, range: Range<usize>) -> std::string::String {
+fn plain(stream: &TokenStream<'_>, range: Range<usize>) -> String {
     let all = text(stream, range);
-    let words: std::vec::Vec<&str> = all.split(' ').filter(|word| *word != "~").collect();
+    let words: Vec<&str> = all.split(' ').filter(|word| *word != "~").collect();
     words.join(" ")
 }
 
 /// The first node of `kind` in the item that is all of `stream`: its child nodes (not its
 /// tokens), each one as its kind and its tokens as [`plain`] writes them (`PAREN_EXPR ( 1 )`).
-fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> std::vec::Vec<std::string::String> {
+fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> Vec<String> {
     let all = || text(stream, 0..stream.len());
     let tree = crate::extent::item(stream, alloc()).unwrap_or_else(|error| panic!("the item reads: {error:?} in {}", all()));
     let node = (0..tree.len())
@@ -403,7 +392,7 @@ fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> std::vec::Vec<std:
         .unwrap_or_else(|| panic!("no {kind:?} in {}", all()));
     tree.children(node)
         .filter(|&child| !tree.is_token(child))
-        .map(|child| std::format!("{:?} {}", tree.kind(child), plain(stream, tree.range(child))))
+        .map(|child| format!("{:?} {}", tree.kind(child), plain(stream, tree.range(child))))
         .collect()
 }
 
@@ -411,10 +400,8 @@ fn child_nodes(stream: &TokenStream<'_>, kind: SyntaxKind) -> std::vec::Vec<std:
 fn derive_input(rules: &str, args: &str) -> TokenStream<'static> {
     let item = expand_rules(rules, 1, &tokens(args));
     let mut none = |_: &str, _: Option<&str>| Ok::<bool, ()>(false);
-    let derives = crate::ItemAttrs::new(item)
-        .derives(&mut none)
-        .expect("the item's attributes apply")
-        .expect("the item has no `cfg`");
+    let derives = crate::some(crate::ok(crate::ItemAttrs::new(item)
+        .derives(&mut none)));
     derives.input
 }
 
@@ -443,7 +430,6 @@ fn an_expression_fragment_is_one_operand() {
     assert_eq!(child_nodes(&group, SyntaxKind::PREFIX_EXPR), ["PAREN_EXPR ( 1 + 2 )"]);
     let negative = expand_rules("($e:expr) => { const C: i32 = 2 * $e; };", 1, &tokens("-1"));
     assert_eq!(child_nodes(&negative, SyntaxKind::BIN_EXPR), ["LITERAL 2", "PREFIX_EXPR - 1"]);
-    std::println!("extent: `2 * $e` of `1 + 2` is `2 * (1 + 2)`, `-$e` and `$e.method()` take the fragment whole");
 }
 
 /// A `ty` fragment of bounds is one type where it is put: `&$t` of `A + B` is `&(A + B)`, not
@@ -466,7 +452,6 @@ fn a_type_of_bounds_is_one_operand() {
     // The twin: one pair of parentheses, the call's own.
     let written = derive_input(rules, "(dyn A + Send)");
     assert_eq!(child_nodes(&written, SyntaxKind::PAREN_TYPE), ["DYN_TRAIT_TYPE dyn A + Send"]);
-    std::println!("extent: `&$t` of `A + B` is `&(A + B)`");
 }
 
 /// A `pat` fragment that is an or-pattern is one pattern where it is put: in the tuple pattern
@@ -483,7 +468,6 @@ fn an_or_pattern_fragment_is_one_pattern() {
     // The twin.
     let single = expand_rules(rules, 1, &tokens("A"));
     assert_eq!(child_nodes(&single, SyntaxKind::TUPLE_PAT), ["REF_PAT & A", "IDENT_PAT A"]);
-    std::println!("extent: `&$p` of `A | B` is `&(A | B)`");
 }
 
 /// Chained tuple field indices (`x.0.0`, `x.3.2.is_some()`, `x.0. bar`) lex the `0.0`/`3.2`
@@ -502,7 +486,7 @@ fn chained_tuple_field_indices_parse_in_extent_and_assert() {
     let list_stream = tokens(r#"literal.3.2.is_some(), "missing""#);
     let words = Words::new(&list_stream, alloc());
     let list = with alloc = alloc() {
-        words.list(Prefix::Expr, 0..list_stream.len()).expect("list accepts chained tuple index")
+        crate::ok(words.list(Prefix::Expr, 0..list_stream.len()))
     };
     let pieces = list.0.iter().map(|r| text(&list_stream, r.clone()));
     assert!(pieces.eq(["literal . 3.2 . is_some ( )", "missing"]));

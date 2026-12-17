@@ -9,9 +9,10 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{String, Vec};
+use blaze_own::{Erased, String, cap, replace_linear};
 
-use crate::{Map, Step, Value, path::write_step};
+use crate::{ArrayBuilder, Map, Step, Value, path::write_step};
+use crate::map::{INITIAL_ITEMS, MapBuildError, MapBuilder};
 
 /// The order a walk visits a map's entries in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,23 +44,39 @@ pub enum Visit<'v, A: Allocator> {
     EndMap(usize),
 }
 
-enum Frame<'v, A: Allocator, S: Allocator> {
-    List { items: &'v [Value<A>], next: usize },
-    /// `perm` is the entries' insertion indices in [`Order::LengthFirst`]'s order, else empty.
-    Map { map: &'v Map<A>, next: usize, perm: Vec<usize, S> },
+enum Container<'v, A: Allocator> {
+    List(&'v [Value<A>]),
+    Map(&'v Map<A>),
 }
+
+// Keep the shared cursor outside the enum so a null slice pointer can tag a map.
+struct Frame<'v, A: Allocator> {
+    container: Container<'v, A>,
+    next: usize,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Frame<'static, blaze_own::Alloc<'static>>>() == 24);
 
 /// A value visited depth first; see the module documentation.
 pub struct Walk<'v, A: Allocator, S: Allocator + Clone> {
-    stack: Vec<Frame<'v, A, S>, S>,
+    stack: cap::Vec<Frame<'v, A>>,
+    indices: cap::Vec<usize>,
     pending: Option<&'v Value<A>>,
     order: Order,
     scratch: S,
 }
 
+impl<A: Allocator, S: Allocator + Clone> Drop for Walk<'_, A, S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.stack, cap::Vec::new()).drop_with_fn(&self.scratch, drop);
+        replace_linear(&mut self.indices, cap::Vec::new()).drop_with_fn(&self.scratch, drop);
+    }
+}
+
 impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
     pub fn new_in(value: &'v Value<A>, order: Order, scratch: S) -> Walk<'v, A, S> {
-        Walk { stack: Vec::new_in(scratch.clone()), pending: Some(value), order, scratch }
+        Walk { stack: cap::Vec::new(), indices: cap::Vec::new(), pending: Some(value), order, scratch }
     }
 
     /// How many lists and maps are open.
@@ -76,52 +93,62 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
     /// [`path_into`](Self::path_into) after a prefix: `before` says whether one was written,
     /// so the first key gets its `.`.
     pub fn path_after<W: fmt::Write + ?Sized>(&self, out: &mut W, mut before: bool) -> fmt::Result {
-        for frame in self.stack.iter() {
-            let step = match frame {
-                Frame::List { next: 0, .. } | Frame::Map { next: 0, .. } => continue,
-                Frame::List { next, .. } => Step::Index(*next - 1),
-                Frame::Map { map, next, perm } => match self.entry(*map, perm, *next - 1) {
-                    Some((key, _)) => Step::Key(key),
-                    None => unreachable!("a map frame's entries before `next` are there"),
-                },
+        // In length-first order the permutation stack concatenates the open maps in path order.
+        let mut perm = 0usize;
+        for Frame { container, next } in self.stack.as_slice() {
+            if *next == 0 {
+                continue;
+            }
+            let step = match container {
+                Container::List(_) => Step::Index(*next - 1),
+                Container::Map(map) => {
+                    let (key, _) = self.entry(*map, perm, *next - 1).ok_or(fmt::Error)?;
+                    if self.order == Order::LengthFirst {
+                        perm += map.len();
+                    }
+                    Step::Key(key)
+                }
             };
             before = write_step(out, step, before)?;
         }
         Ok(())
     }
 
-    fn entry(&self, map: &'v Map<A>, perm: &Vec<usize, S>, i: usize) -> Option<(&'v str, &'v Value<A>)> {
+    fn entry(&self, map: &'v Map<A>, perm: usize, i: usize) -> Option<(&'v str, &'v Value<A>)> {
         match self.order {
             Order::Insertion => map.entry_at(i),
             Order::Sorted => map.sorted_at(i),
-            Order::LengthFirst => map.entry_at(*perm.get(i)?),
+            Order::LengthFirst => map.entry_at(*self.indices.as_slice().get(perm.checked_add(i)?)?),
         }
     }
 
     fn open(&mut self, value: &'v Value<A>) -> Visit<'v, A> {
+        let storage = Erased::new(&self.scratch);
         match value {
             Value::List(list) => {
-                self.stack.push(Frame::List { items: list.as_slice(), next: 0 });
+                with alloc = storage.handle() {
+                    self.stack.push(Frame { container: Container::List(list.as_slice()), next: 0 });
+                }
                 Visit::StartList(list.as_slice())
             }
             Value::Map(map) => {
-                let mut perm = Vec::new_in(self.scratch.clone());
-                if self.order == Order::LengthFirst {
-                    perm = Vec::with_capacity_in(map.len(), self.scratch.clone());
-                    for i in 0..map.len() {
-                        perm.push(i);
+                let perm = self.indices.len();
+                with alloc = storage.handle() {
+                    if self.order == Order::LengthFirst {
+                        self.indices.reserve(map.len());
+                        for i in 0..map.len() {
+                            self.indices.push(i);
+                        }
+                        // Only pushes have occurred since recording the old length.
+                        let (_, indices) = self.indices.as_mut_slice().split_at_mut(perm);
+                        indices.sort_unstable_by_key(|&i| map.entry_at(i).map(|(key, _)| (key.len(), key)));
                     }
-                    perm.sort_unstable_by(|&a, &b| {
-                        let (Some((a, _)), Some((b, _))) = (map.entry_at(a), map.entry_at(b)) else {
-                            unreachable!("the permutation holds the map's indices")
-                        };
-                        a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
-                    });
+                    self.stack.push(Frame { container: Container::Map(map), next: 0 });
                 }
-                self.stack.push(Frame::Map { map, next: 0, perm });
                 Visit::StartMap(map)
             }
-            leaf => Visit::Leaf(leaf),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) => Visit::Leaf(value),
         }
     }
 }
@@ -134,8 +161,9 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
             return Some(self.open(value));
         }
         let order = self.order;
-        let (visit, pending) = match self.stack.last_mut()? {
-            Frame::List { items, next } => {
+        let Frame { container, next } = self.stack.as_mut_slice().last_mut()?;
+        let (visit, pending) = match container {
+            Container::List(items) => {
                 let items: &'v [Value<A>] = *items;
                 match items.get(*next) {
                     Some(item) => {
@@ -145,12 +173,15 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
                     None => (Visit::EndList(items.len()), None),
                 }
             }
-            Frame::Map { map, next, perm } => {
+            Container::Map(map) => {
                 let map: &'v Map<A> = *map;
                 let entry = match order {
                     Order::Insertion => map.entry_at(*next),
                     Order::Sorted => map.sorted_at(*next),
-                    Order::LengthFirst => perm.get(*next).and_then(|&i| map.entry_at(i)),
+                    Order::LengthFirst => {
+                        let perm = self.indices.len() - map.len();
+                        self.indices.as_slice().get(perm + *next).and_then(|&i| map.entry_at(i))
+                    }
                 };
                 match entry {
                     Some((key, value)) => {
@@ -164,32 +195,58 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
         match pending {
             Some(value) => self.pending = Some(value),
             None => {
-                self.stack.pop();
+                if let Some(Frame { container: Container::Map(map), .. }) = self.stack.pop() {
+                    if order == Order::LengthFirst {
+                        self.indices.truncate(self.indices.len() - map.len());
+                    }
+                }
             }
         }
         Some(visit)
     }
 }
 
-enum Open<A: Allocator> {
-    List(Vec<Value<A>, A>),
+enum Open<A: Allocator + Clone> {
+    List(ArrayBuilder<A>),
     /// A map and the key whose value is due, if one is.
-    Map(Map<A>, Option<String<A>>),
+    Map(MapBuilder<A>, Option<String<A>>),
 }
 
-/// A value made from events, its open containers on a stack in `S`; see the module
-/// documentation. The caller (a format's reader) has checked the events' shape: a misuse is a
-/// bug in it and stops with a message naming the call.
+enum Root<A: Allocator> {
+    Pending,
+    Whole(Value<A>),
+    AllocFailed,
+    Invalid,
+}
+
+impl<A: Allocator> From<MapBuildError> for Root<A> {
+    fn from(error: MapBuildError) -> Self {
+        match error {
+            MapBuildError::Alloc(_cause) => Self::AllocFailed,
+            MapBuildError::InvalidIndex { index: _index, len: _len } => Self::Invalid,
+        }
+    }
+}
+
+/// A value made from events, its open containers on a stack in `S`. Malformed events or
+/// refused allocations invalidate the build. Its `finish` then returns None.
 pub struct Build<A: Allocator + Clone, S: Allocator> {
-    open: Vec<Open<A>, S>,
-    done: Option<Value<A>>,
+    open: cap::Vec<Open<A>>,
+    scratch: S,
+    root: Root<A>,
     alloc: A,
+}
+
+impl<A: Allocator + Clone, S: Allocator> Drop for Build<A, S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.open, cap::Vec::new()).drop_with_fn(&self.scratch, drop);
+    }
 }
 
 impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
     /// A build of a value in `alloc`, its stack in `scratch`.
     pub fn new_in(alloc: A, scratch: S) -> Build<A, S> {
-        Build { open: Vec::new_in(scratch), done: None, alloc }
+        Build { open: cap::Vec::new(), scratch, root: Root::Pending, alloc }
     }
 
     /// The allocator the value is made in.
@@ -202,44 +259,78 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
         self.open.len()
     }
 
+    /// Whether an allocation failed while building this value.
+    pub fn alloc_failed(&self) -> bool {
+        matches!(self.root, Root::AllocFailed)
+    }
+
     /// A whole value (a scalar, or a container made elsewhere) where one is due.
     pub fn value(&mut self, value: Value<A>) {
-        match self.open.last_mut() {
-            None if self.done.is_none() => self.done = Some(value),
-            None => unreachable!("`Build::value` after the top value was whole"),
-            Some(Open::List(list)) => list.push(value),
+        if !self.value_due() {
+            return;
+        }
+        match self.open.as_mut_slice().last_mut() {
+            None => self.root = Root::Whole(value),
+            Some(Open::List(list)) => {
+                if list.try_push_value(value).is_err() {
+                    self.root = Root::AllocFailed;
+                }
+            }
             Some(Open::Map(map, key)) => match key.take() {
                 // `key` checked the key is new, or the caller asked the later value to win.
                 Some(key) => {
-                    map.insert(key, value);
+                    if let Err(error) = map.try_insert(key, value) {
+                        self.root = Root::from(error);
+                    }
                 }
-                None => unreachable!("`Build::value` in a map before its key"),
+                None => self.root = Root::Invalid,
             },
         }
     }
 
     pub fn start_list(&mut self, capacity: usize) {
-        self.due_check("start_list");
-        self.open.push(Open::List(Vec::with_capacity_in(capacity, self.alloc.clone())));
-    }
-
-    pub fn start_map(&mut self, capacity: usize) {
-        self.due_check("start_map");
-        self.open.push(Open::Map(Map::with_capacity_in(capacity, self.alloc.clone()), None));
-    }
-
-    fn due_check(&self, call: &str) {
-        match (self.open.last(), &self.done) {
-            (None, Some(_)) => unreachable!("`Build::{call}` after the top value was whole"),
-            (Some(Open::Map(_, None)), _) => unreachable!("`Build::{call}` in a map before its key"),
-            _ => {}
+        if self.value_due() {
+            let list = ArrayBuilder::try_with_capacity(capacity.min(INITIAL_ITEMS), self.alloc.clone());
+            self.start(list.map(Open::List));
         }
     }
 
+    pub fn start_map(&mut self, capacity: usize) {
+        if self.value_due() {
+            let map = MapBuilder::new(capacity, self.alloc.clone());
+            self.start(map.map(|map| Open::Map(map, None)));
+        }
+    }
+
+    fn start(&mut self, frame: Result<Open<A>, blaze_own::AllocFailure>) {
+        let storage = Erased::new(&self.scratch);
+        let pushed = frame.and_then(|frame| {
+            with alloc = storage.handle() { self.open.try_push(frame).map_err(|r| r.why) }
+        });
+        if pushed.is_err() {
+            self.root = Root::AllocFailed;
+        }
+    }
+
+    fn value_due(&mut self) -> bool {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return false;
+        }
+        if !matches!(self.root, Root::Pending) || matches!(self.open.as_slice().last(), Some(Open::Map(_, None))) {
+            self.root = Root::Invalid;
+            return false;
+        }
+        true
+    }
+
     /// The next key of the open map; refused, with the insertion index of the first, when the
-    /// map has it.
+    /// map has it. An out-of-sequence key or failed build returns `Err(usize::MAX)`,
+    /// which cannot be an insertion index.
     pub fn key(&mut self, key: String<A>) -> Result<(), usize> {
-        match self.open.last_mut() {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return Err(usize::MAX);
+        }
+        match self.open.as_mut_slice().last_mut() {
             Some(Open::Map(map, due @ None)) => {
                 if let Some(first) = map.position(key.as_str()) {
                     return Err(first);
@@ -247,39 +338,59 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
                 *due = Some(key);
                 Ok(())
             }
-            _ => unreachable!("`Build::key` outside a map, or with a key due"),
+            None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {
+                self.root = Root::Invalid;
+                Err(usize::MAX)
+            }
         }
     }
 
     /// The next key of the open map, its value to replace an earlier one's under that key.
     pub fn key_last_wins(&mut self, key: String<A>) {
-        match self.open.last_mut() {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return;
+        }
+        match self.open.as_mut_slice().last_mut() {
             Some(Open::Map(_, due @ None)) => *due = Some(key),
-            _ => unreachable!("`Build::key_last_wins` outside a map, or with a key due"),
+            None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {
+                self.root = Root::Invalid;
+            }
         }
     }
 
     /// The open list or map closes and takes its place in its parent.
     pub fn end(&mut self) {
+        if matches!(self.root, Root::AllocFailed | Root::Invalid) {
+            return;
+        }
         let value = match self.open.pop() {
-            Some(Open::List(list)) => Value::List(list),
-            Some(Open::Map(map, None)) => Value::Map(map),
-            Some(Open::Map(_, Some(_))) => unreachable!("`Build::end` of a map with a key's value due"),
-            None => unreachable!("`Build::end` with nothing open"),
+            Some(Open::List(list)) => list.build(),
+            Some(Open::Map(map, None)) => match map.finish() {
+                Ok(map) => Value::Map(map),
+                Err(error) => {
+                    self.root = Root::from(error);
+                    return;
+                }
+            },
+            Some(Open::Map(_, Some(_))) | None => {
+                self.root = Root::Invalid;
+                return;
+            }
         };
         self.value(value);
     }
 
     /// Whether the top value is whole.
     pub fn is_whole(&self) -> bool {
-        self.open.is_empty() && self.done.is_some()
+        self.open.is_empty() && matches!(self.root, Root::Whole(_))
     }
 
     /// The value, once whole.
     pub fn finish(self) -> Option<Value<A>> {
-        match self.open.is_empty() {
-            true => self.done,
-            false => None,
+        let mut build = self;
+        match core::mem::replace(&mut build.root, Root::Pending) {
+            Root::Whole(value) => Some(value),
+            Root::Pending | Root::AllocFailed | Root::Invalid => None,
         }
     }
 }

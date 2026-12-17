@@ -94,7 +94,9 @@ pub fn format_status(
             | RepoState::AmOrRebase { step: Some(s), total: Some(t) } => {
                 write!(out, " {s}/{t}")?;
             }
-            _ => {}
+            RepoState::Clean | RepoState::Rebase { .. } | RepoState::Am { .. }
+            | RepoState::AmOrRebase { .. } | RepoState::Merge | RepoState::CherryPick
+            | RepoState::Revert | RepoState::Bisect => {}
         }
         out.write_str(")")?;
     }
@@ -357,7 +359,7 @@ pub fn format_long_status(
                 Section::Unmerged if e.unmerged => unmerged_label(e),
                 Section::Unstaged if e.is_unstaged() => change_label(e.worktree),
                 Section::Untracked if e.is_untracked() => "",
-                _ => continue,
+                Section::Staged | Section::Unmerged | Section::Unstaged | Section::Untracked => continue,
             };
             out.write_str("\t")?;
             if color {
@@ -366,7 +368,7 @@ pub fn format_long_status(
             if !label.is_empty() {
                 out.write_str(label)?;
             }
-            out.write_str(e.path.as_str())?;
+            write_git_path(e.path.as_str(), out)?;
             if color {
                 out.write_str(RESET)?;
             }
@@ -430,7 +432,8 @@ fn write_short_divergence(div: Divergence, out: &mut impl fmt::Write) -> fmt::Re
             write!(out, " [ahead {ahead_at_least}+, behind {behind_at_least}+]")
         }
         Divergence::UpstreamMissing => out.write_str(" [gone]"),
-        _ => Ok(()),
+        Divergence::Counted { .. } | Divergence::Capped { .. } | Divergence::Equal
+        | Divergence::Skipped | Divergence::Unborn => Ok(()),
     }
 }
 
@@ -439,7 +442,8 @@ fn change_label(status: FileStatus) -> &'static str {
         FileStatus::Added => "new file:   ",
         FileStatus::Deleted => "deleted:    ",
         FileStatus::TypeChanged => "typechange: ",
-        _ => "modified:   ",
+        FileStatus::Modified | FileStatus::Unmodified | FileStatus::Untracked
+        | FileStatus::Unmerged => "modified:   ",
     }
 }
 
@@ -451,7 +455,12 @@ fn unmerged_label(e: &StatusEntry<'_>) -> &'static str {
         (FileStatus::Unmerged, FileStatus::Added) => "added by them:   ",
         (FileStatus::Deleted, FileStatus::Unmerged) => "deleted by us:   ",
         (FileStatus::Added, FileStatus::Added) => "both added:      ",
-        _ => "both modified:   ",
+        (FileStatus::Deleted | FileStatus::Added | FileStatus::Unmerged
+            | FileStatus::Modified | FileStatus::TypeChanged | FileStatus::Unmodified
+            | FileStatus::Untracked,
+         FileStatus::Deleted | FileStatus::Added | FileStatus::Unmerged
+            | FileStatus::Modified | FileStatus::TypeChanged | FileStatus::Unmodified
+            | FileStatus::Untracked) => "both modified:   ",
     }
 }
 
@@ -470,7 +479,7 @@ fn write_git_path(path: &str, out: &mut impl fmt::Write) -> fmt::Result {
             b'\n' => out.write_str("\\n")?,
             b'\r' => out.write_str("\\r")?,
             b'\t' => out.write_str("\\t")?,
-            0x20..=0x7e => out.write_char(b as char)?,
+            0x20..=0x7e => out.write_char(char::from(b))?,
             other => write!(out, "\\{:03o}", other)?,
         }
     }

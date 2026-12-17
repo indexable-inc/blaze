@@ -6,9 +6,9 @@
 //! Expected lines: the rows' own (`row K.. : outlines N, ...`), and `token keys: the error moved
 //! from <line> to <line> with no body entered`.
 
-use super::*;
+use super::{BUDGET, Io, Limits, MANIFEST, Path, SimWorld, Status, TASK_FRAME, WS, lang_shelf, stdout, write};
 
-use super::engine_edit_rows_tests::{A_LIB, A_LIB_ABOVE, A_LIB_DOC, A_LIB_WRONG, A_LIB_WRONG_INSIDE, Oracle, Seen, cold, entered_existing, findings, request, seen, settle, world};
+use super::engine_edit_rows_tests::{A_LIB, a_lib_above, a_lib_doc, a_lib_wrong, a_lib_wrong_inside, Oracle, Seen, cold, entered_existing, findings, request, seen, settle, world};
 use blaze_engine::Stage;
 
 #[test]
@@ -36,7 +36,7 @@ fn file_items_whole_ignores_part_placement() {
     };
     assert_eq!(old.out, new.out, "the file's WHOLE cell must stand");
     assert_eq!(new.parts.len(), old.parts.len());
-    assert_eq!(place(&new) - place(&old), prefix.len() as u32);
+    assert_eq!(place(&new) - place(&old), u32::try_from(prefix.len()).expect("fixture size fits u32"));
     assert_ne!(old.out, outline("fn g() {}\n").out, "a renamed part moves WHOLE");
 }
 
@@ -140,11 +140,11 @@ fn errors(lines: &[std::string::String]) -> (usize, Option<&str>) {
 /// one down, as a fresh request prints it. CONTROL: the line printed did move.
 #[test]
 fn a_finding_below_a_grown_comment_prints_at_its_new_line_unchecked() {
-    let io = world(A_LIB_WRONG);
+    let io = world(&a_lib_wrong());
     let first = cold(&io, "K1");
     let before = errors(&first.lines);
     assert_eq!(before.0, 1, "K1 CONTROL: the cold request prints the planted error once: {:?}", first.lines);
-    write(&io, "a/src/lib.rs", A_LIB_WRONG_INSIDE);
+    write(&io, "a/src/lib.rs", &a_lib_wrong_inside());
     let now = request(&io, false);
     let after = errors(&now.lines);
     let wrong = seen(&io, "K1", "a/src/lib.rs::wrong");
@@ -162,7 +162,7 @@ fn a_finding_below_a_grown_comment_prints_at_its_new_line_unchecked() {
 fn a_doc_edit_enters_its_item() {
     let io = world(A_LIB);
     let _ = cold(&io, "K2");
-    write(&io, "a/src/lib.rs", A_LIB_DOC);
+    write(&io, "a/src/lib.rs", &a_lib_doc());
     let now = request(&io, false);
     let base = seen(&io, "K2", "a/src/lib.rs::base");
     let twice = seen(&io, "K2", "a/src/lib.rs::twice");
@@ -178,7 +178,7 @@ fn a_doc_edit_enters_its_item() {
 fn a_fn_added_above_moves_no_existing_key() {
     let io = world(A_LIB);
     let _ = cold(&io, "K3");
-    write(&io, "a/src/lib.rs", A_LIB_ABOVE);
+    write(&io, "a/src/lib.rs", &a_lib_above());
     let now = request(&io, false);
     let above = seen(&io, "K3", "a/src/lib.rs::above");
     let base = seen(&io, "K3", "a/src/lib.rs::base");

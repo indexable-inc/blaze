@@ -4,18 +4,17 @@
 #[rustfmt::skip]
 mod generated;
 pub(crate) mod keywords;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "checked conversion to the contiguous repr(u16) SyntaxKind")]
 mod raw;
 
 use crate::Edition;
 
-#[allow(unreachable_pub)]
 pub use self::generated::SyntaxKind;
 
 impl From<SyntaxKind> for u16 {
     #[inline]
     fn from(k: SyntaxKind) -> u16 {
-        k as u16
+        k.raw()
     }
 }
 

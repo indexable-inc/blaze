@@ -7,7 +7,7 @@
 //!   image 0 is the main executable, its header and load commands mapped for the process's
 //!   life. Chosen over reading the binary's file: no open, no path, the image actually running.
 //! - Linux: `dl_iterate_phdr` (glibc, link.h): its first callback is the main program, whose
-//!   `PT_NOTE` segments are mapped with it. A binary linked without `--build-id` has none.
+//!   `PT_NOTE` segments we read only inside read-only mappings. A binary linked without `--build-id` has none.
 //! - Windows: `GetModuleHandleW(NULL)` (`blaze_sys::windows::system::current_image_build_id`):
 //!   the main PE32/PE32+ image mapped in memory, reading `IMAGE_DEBUG_DIRECTORY`'s CodeView
 //!   `RSDS` (16-byte GUID + 4-byte Age) or deterministic COFF+Optional+Section header identity.
@@ -26,12 +26,13 @@ fn uuid_in(commands: &[u8], ncmds: u32) -> Option<BuildId> {
     let mut at = 0usize;
     for _ in 0..ncmds {
         let cmd = u32_at(commands, at)?;
-        let size = u32_at(commands, at.checked_add(4)?)? as usize;
+        let size = usize::try_from(u32_at(commands, at.checked_add(4)?)?).ok()?;
+        let command = commands.get(at..at.checked_add(size)?)?;
         if cmd == LC_UUID {
             // `struct uuid_command`: cmd, cmdsize, then uuid[16].
-            return BuildId::of(commands.get(at.checked_add(8)?..at.checked_add(24)?)?);
+            return BuildId::of(command.get(8..24)?);
         }
-        if size == 0 {
+        if size < 8 {
             return None;
         }
         at = at.checked_add(size)?;
@@ -43,13 +44,17 @@ fn uuid_in(commands: &[u8], ncmds: u32) -> Option<BuildId> {
 fn note_in(notes: &[u8]) -> Option<BuildId> {
     const NT_GNU_BUILD_ID: u32 = 3;
     let mut at = 0usize;
-    while let (Some(namesz), Some(descsz), Some(kind)) = (u32_at(notes, at), u32_at(notes, at + 4), u32_at(notes, at + 8)) {
+    while at < notes.len() {
+        let namesz = usize::try_from(u32_at(notes, at)?).ok()?;
+        let descsz = usize::try_from(u32_at(notes, at.checked_add(4)?)?).ok()?;
+        let kind = u32_at(notes, at.checked_add(8)?)?;
         let name = at.checked_add(12)?;
-        let desc = name.checked_add((namesz as usize).next_multiple_of(4))?;
-        if kind == NT_GNU_BUILD_ID && notes.get(name..name.checked_add(namesz as usize)?) == Some(b"GNU\0".as_slice()) {
-            return BuildId::of(notes.get(desc..desc.checked_add(descsz as usize)?)?);
+        // ELF notes pad both fields to four bytes. Check before rounding up.
+        let desc = name.checked_add(namesz.checked_add(3)? & !3)?;
+        if kind == NT_GNU_BUILD_ID && notes.get(name..name.checked_add(namesz)?) == Some(b"GNU\0".as_slice()) {
+            return BuildId::of(notes.get(desc..desc.checked_add(descsz)?)?);
         }
-        at = desc.checked_add((descsz as usize).next_multiple_of(4))?;
+        at = desc.checked_add(descsz.checked_add(3)? & !3)?;
     }
     None
 }
@@ -94,7 +99,7 @@ pub fn build_id_in(file: &[u8]) -> Option<BuildId> {
     let magic = file.get(..4)?;
     if magic == MH_MAGIC_64 {
         let ncmds = u32_at(file, 16)?;
-        let sizeofcmds = u32_at(file, 20)? as usize;
+        let sizeofcmds = usize::try_from(u32_at(file, 20)?).ok()?;
         let commands = file.get(MACH_HEADER_64..MACH_HEADER_64.checked_add(sizeofcmds)?)?;
         return uuid_in(commands, ncmds);
     }
@@ -224,9 +229,12 @@ pub(crate) fn build_id() -> Option<BuildId> {
         return None;
     }
     let start = header.cast::<u8>().wrapping_add(size_of::<MachHeader64>());
+    let size = usize::try_from(head.sizeofcmds).ok()?;
+    isize::try_from(size).ok()?;
+    start.addr().checked_add(size)?;
     // SAFETY: the load commands follow the header in the same read-only mapping, `sizeofcmds`
     // bytes (mach-o/loader.h), live for the process.
-    let commands = unsafe { core::slice::from_raw_parts(start, head.sizeofcmds as usize) };
+    let commands = unsafe { core::slice::from_raw_parts(start, size) };
     uuid_in(commands, head.ncmds)
 }
 
@@ -239,21 +247,27 @@ pub(crate) fn build_id() -> Option<BuildId> {
     struct DlPhdrInfo {
         dlpi_addr: usize,
         dlpi_name: *const u8,
-        dlpi_phdr: *const Elf64Phdr,
+        dlpi_phdr: *const ElfPhdr,
         dlpi_phnum: u16,
     }
-    /// `Elf64_Phdr` (elf.h).
+    /// Native ElfW(Phdr) (elf.h). ELF32 puts the flags after the sizes.
     #[repr(C)]
-    struct Elf64Phdr {
+    struct ElfPhdr {
         p_type: u32,
+        #[cfg(target_pointer_width = "64")]
         p_flags: u32,
-        p_offset: u64,
-        p_vaddr: u64,
-        p_paddr: u64,
-        p_filesz: u64,
-        p_memsz: u64,
-        p_align: u64,
+        p_offset: usize,
+        p_vaddr: usize,
+        p_paddr: usize,
+        p_filesz: usize,
+        p_memsz: usize,
+        #[cfg(target_pointer_width = "32")]
+        p_flags: u32,
+        p_align: usize,
     }
+    const PT_LOAD: u32 = 1;
+    const PF_R: u32 = 4;
+    const PF_W: u32 = 2;
     const PT_NOTE: u32 = 4;
     unsafe extern "C" {
         fn dl_iterate_phdr(
@@ -261,17 +275,43 @@ pub(crate) fn build_id() -> Option<BuildId> {
             data: *mut c_void,
         ) -> c_int;
     }
-    unsafe extern "C" fn first(info: *mut DlPhdrInfo, _size: usize, data: *mut c_void) -> c_int {
+    unsafe extern "C" fn first(info: *mut DlPhdrInfo, size: usize, data: *mut c_void) -> c_int {
         // SAFETY: `data` is the `Option<BuildId>` below, alive across the call.
         let out = unsafe { &mut *data.cast::<Option<BuildId>>() };
+        if info.is_null() || size < size_of::<DlPhdrInfo>() {
+            return 1;
+        }
         // SAFETY: glibc hands a valid `dl_phdr_info` for the callback's duration.
         let info = unsafe { &*info };
+        if info.dlpi_phdr.is_null() || !info.dlpi_phdr.is_aligned() {
+            return 1;
+        }
         // SAFETY: `dlpi_phdr` points at `dlpi_phnum` program headers, mapped with the image.
         let headers = unsafe { core::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum)) };
         for header in headers.iter().filter(|h| h.p_type == PT_NOTE) {
-            let start = (info.dlpi_addr as *const u8).wrapping_add(header.p_vaddr as usize);
-            // SAFETY: a PT_NOTE segment is loaded at `dlpi_addr + p_vaddr`, `p_memsz` bytes.
-            let notes = unsafe { core::slice::from_raw_parts(start, header.p_memsz as usize) };
+            let len = header.p_filesz;
+            if len == 0 || isize::try_from(len).is_err() {
+                continue;
+            }
+            let Some(start) = info.dlpi_addr.checked_add(header.p_vaddr) else { continue };
+            if start == 0 || start.checked_add(len).is_none() {
+                continue;
+            }
+            let mapped = headers.iter().any(|load| {
+                if load.p_type != PT_LOAD || load.p_flags & (PF_R | PF_W) != PF_R {
+                    return false;
+                }
+                let Some(offset) = header.p_vaddr.checked_sub(load.p_vaddr) else { return false };
+                load.p_offset.checked_add(offset) == Some(header.p_offset)
+                    && offset.checked_add(len).is_some_and(|end| end <= load.p_filesz.min(load.p_memsz))
+            });
+            if !mapped {
+                continue;
+            }
+            // SAFETY: the loader keeps this single read-only PT_LOAD mapped for the callback.
+            // The full note lies in its file-backed bytes at the corresponding file offset.
+            // The non-null address and slice length above cannot wrap or exceed isize::MAX in size.
+            let notes = unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u8>(start), len) };
             if let Some(id) = note_in(notes) {
                 *out = Some(id);
                 return 1;

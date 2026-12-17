@@ -39,9 +39,7 @@ impl<'a> DisjointRanges<'a> {
             if start > end {
                 return None;
             }
-            if let Some(pe) = prev_end
-                && start <= pe
-            {
+            if prev_end.is_some_and(|pe| start <= pe) {
                 return None;
             }
             prev_end = Some(end);
@@ -106,8 +104,9 @@ impl<'a> DisjointRanges<'a> {
         let (Some(&(a0_s, a0_e)), Some(&(b0_s, b0_e))) = (a.first(), b.first()) else {
             return false;
         };
-        let a_last_e = a[a.len() - 1].1;
-        let b_last_e = b[b.len() - 1].1;
+        let (Some(&(_, a_last_e)), Some(&(_, b_last_e))) = (a.last(), b.last()) else {
+            return false;
+        };
         if a_last_e < b0_s || b_last_e < a0_s {
             return false;
         }
@@ -122,7 +121,8 @@ impl<'a> DisjointRanges<'a> {
         if b.len() > a.len().saturating_mul(4) {
             let mut j = 0usize;
             for &(a_s, a_e) in a {
-                j += b[j..].partition_point(|&(_, b_e)| b_e < a_s);
+                let Some(rest) = b.get(j..) else { return false };
+                j += rest.partition_point(|&(_, b_e)| b_e < a_s);
                 let Some(&(b_s, _)) = b.get(j) else {
                     return false;
                 };
@@ -135,7 +135,8 @@ impl<'a> DisjointRanges<'a> {
         if a.len() > b.len().saturating_mul(4) {
             let mut i = 0usize;
             for &(b_s, b_e) in b {
-                i += a[i..].partition_point(|&(_, a_e)| a_e < b_s);
+                let Some(rest) = a.get(i..) else { return false };
+                i += rest.partition_point(|&(_, a_e)| a_e < b_s);
                 let Some(&(a_s, _)) = a.get(i) else {
                     return false;
                 };

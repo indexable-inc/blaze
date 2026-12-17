@@ -7,6 +7,7 @@
 
 use blaze_format_core::{Part, Record, SchemaHash, Slice};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+pub(crate) use blaze_own::blaze_int::idx as at;
 use blaze_surface::{DefSite, Edition, Transparency};
 use parser::SyntaxKind;
 
@@ -32,11 +33,9 @@ pub(crate) const NO_LEXEME: u32 = u32::MAX;
 /// The most tokens a record holds: every index, every end and the pad's words fit a `u32`.
 pub(crate) const MAX_TOKENS: u32 = u32::MAX - 8;
 
-/// Where a word holds its syntax extensions: the four bits above [`parser::FRAGMENT`]
-/// (parser/src/input.rs asserts `FRAGMENT << 1 == 1 << EXTENSIONS_SHIFT` and a 4-bit field).
-/// parser exposes no mask; the report asks it for one.
+// All bits above FRAGMENT belong to the parser extension field.
 const EXTENSIONS_SHIFT: u32 = parser::FRAGMENT.trailing_zeros() + 1;
-const EXTENSION_BITS: u32 = 0b1111 << EXTENSIONS_SHIFT;
+const EXTENSION_BITS: u32 = u32::MAX << EXTENSIONS_SHIFT;
 
 blaze_format_core::record! {
     /// Tokens `start..end` of a token record (or of a view of one: [`crate::Tokens::slice`]),
@@ -58,6 +57,7 @@ impl TokenRange {
     }
 
     pub const fn len(self) -> u32 {
+        assert!(self.start <= self.end, "an inverted token range");
         self.end - self.start
     }
 
@@ -67,7 +67,7 @@ impl TokenRange {
 
     /// Whether `inner` lies inside this range.
     pub const fn contains(self, inner: TokenRange) -> bool {
-        self.start <= inner.start && inner.end <= self.end
+        self.start <= inner.start && inner.start <= inner.end && inner.end <= self.end
     }
 }
 
@@ -124,6 +124,14 @@ impl Ctx {
     /// Decode a root or a reference to one of the first `nodes` context rows.
     pub fn checked(raw: u32, nodes: usize) -> Option<Ctx> {
         Self::is_in(raw, nodes).then_some(Self::from_raw(raw))
+    }
+
+    /// The edition used by blaze-expand's emit_words, including transparent marks.
+    pub(crate) fn edition(self, nodes: &[NodeRow]) -> Option<Edition> {
+        match self.node() {
+            Some(index) => Some(nodes.get(at(index))?.edition),
+            None => self.root_edition(),
+        }
     }
 }
 
@@ -311,7 +319,8 @@ blaze_format_core::record! {
     /// - `joined`: bit `i % 64` of word `i / 64` set when token `i` is joined to the next;
     ///   `ceil(n / 64)` words, bits past the last token clear.
     /// - `lexeme_ends`: per lexeme the end of its bytes in `lexeme_bytes` (lexeme 0 starts
-    ///   at 0), non-decreasing, the last one `lexeme_bytes`' length.
+    ///   at 0), non-decreasing (an error token may have empty spelling), the last one
+    ///   `lexeme_bytes`' length.
     /// - `lexeme_bytes`: every distinct lexeme's UTF-8, once, in first-seen order.
     /// - `nodes`: the context table, each parent before its children.
     /// - `groups`: the invisible groups (a `macro_rules!` fragment passed on), as token ranges
@@ -334,7 +343,7 @@ blaze_format_core::record! {
 /// The kind of `word` when it is a word [`parser::Tokens::new`] takes and no `EOF`; else what is
 /// wrong with it. Its [`parser::JOINT`], [`parser::FRAGMENT`] and syntax-extension bits are
 /// kept as the writer made them (blaze-expand's `words_of`): they are the parser's.
-pub(crate) fn check_word(word: u32) -> Result<SyntaxKind, &'static str> {
+pub(crate) fn check_word(word: u32, edition: Edition) -> Result<SyntaxKind, &'static str> {
     let fields = word & !(parser::JOINT | parser::FRAGMENT | EXTENSION_BITS);
     match parser::token_word(fields) {
         Err(parser::WordRefused::Kind) => return Err("a word whose kind is no SyntaxKind"),
@@ -345,15 +354,49 @@ pub(crate) fn check_word(word: u32) -> Result<SyntaxKind, &'static str> {
         Ok(known) if known != fields => return Err("a word with bits set that no field uses"),
         Ok(_) => {}
     }
-    let extensions = u8::try_from((word & EXTENSION_BITS) >> EXTENSIONS_SHIFT)
-        .expect("four bits fit a byte");
+    let Ok(extensions) = u8::try_from((word & EXTENSION_BITS) >> EXTENSIONS_SHIFT) else {
+        return Err("the parser extension field exceeds a byte");
+    };
     if parser::Extensions::from_bits(extensions).is_none() {
         return Err("a word marked with syntax extensions that are none");
     }
-    match parser::word_kind(word) {
-        SyntaxKind::EOF => Err("an EOF word among the tokens"),
-        kind => Ok(kind),
+    let kind = parser::word_kind(word);
+    if kind == SyntaxKind::EOF {
+        return Err("an EOF word among the tokens");
     }
+    // TOMBSTONE and EOF have discriminants 0 and 1. Derive the position of
+    // the contextual field from the parser's packing, after checking both kinds.
+    const CONTEXTUAL_SHIFT: u32 = parser::word(
+        SyntaxKind::TOMBSTONE,
+        SyntaxKind::EOF,
+        parser::Edition::Edition2015,
+    ).trailing_zeros();
+    let contextual = parser::word_kind(fields >> CONTEXTUAL_SHIFT);
+    let expected = match edition {
+        Edition::E2015 => parser::Edition::Edition2015,
+        Edition::E2018 => parser::Edition::Edition2018,
+        Edition::E2021 => parser::Edition::Edition2021,
+        Edition::E2024 => parser::Edition::Edition2024,
+    };
+    if fields != parser::word(kind, contextual, expected) {
+        return Err("the parser word and hygiene context name different editions");
+    }
+    // Match blaze-expand's words_range. The parser builds composite punctuation
+    // from joint single characters and recognizes weak keywords on IDENT only.
+    if !matches!(kind, SyntaxKind::IDENT | SyntaxKind::LIFETIME_IDENT | SyntaxKind::ERROR)
+        && !kind.is_literal()
+        && !kind.is_strict_keyword(expected)
+        && !(kind.is_punct() && matches!(kind.fixed_text(), Some(text) if text.len() == 1))
+    {
+        return Err("a kind that cannot be a single expansion input token");
+    }
+    if contextual != SyntaxKind::EOF
+        && (kind != SyntaxKind::IDENT
+            || (contextual != SyntaxKind::IDENT && !contextual.is_contextual_keyword(expected)))
+    {
+        return Err("an invalid contextual kind for this token and edition");
+    }
+    Ok(kind)
 }
 
 /// Whether a token of `kind` has a lexeme: its text is not fixed by its kind (an identifier, a
@@ -363,20 +406,139 @@ pub(crate) fn needs_lexeme(kind: SyntaxKind) -> bool {
 }
 
 /// The bytes of lexeme `k` of a table cut by `ends`.
-pub(crate) fn lexeme_span(ends: &[u32], k: usize) -> core::ops::Range<usize> {
+pub(crate) fn lexeme_span(ends: &[u32], k: usize) -> Option<core::ops::Range<usize>> {
     let start = match k {
         0 => 0,
-        k => at(ends[k - 1]),
+        k => at(*ends.get(k - 1)?),
     };
-    start..at(ends[k])
-}
-
-/// `value` as an index.
-pub(crate) fn at(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on")
+    Some(start..at(*ends.get(k)?))
 }
 
 /// `value` as a record's count.
-pub(crate) fn wide(value: usize) -> u64 {
-    u64::try_from(value).expect("a usize fits a u64 on every target blaze runs on")
+pub(crate) const fn wide(value: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(value)
+}
+
+/// Full records must balance. Views may start or end inside a pair. Keep the walk
+/// iterative and bound the scratch used even for hostile records.
+const NESTING: usize = 1024;
+
+/// The new node itself consumes one mark. The parent and every earlier
+/// node have already passed the parent-before-child check, so an ancestor
+/// at index i can contribute at most i + 1 further marks to the digest.
+pub(crate) fn fits_mark_depth(mut parent: Ctx, earlier: &[NodeRow]) -> bool {
+    let mut remaining = NESTING - 1;
+    while let Some(index) = parent.node() {
+        let i = at(index);
+        if i < remaining {
+            return true;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        let Some(node) = earlier.get(i) else { return false };
+        parent = Ctx::from_raw(node.parent);
+    }
+    true
+}
+
+pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(), (u32, &'static str)> {
+    let mut stack = [0u32; NESTING];
+    let mut depth = 0;
+    let mut next = 0;
+    for (i, &word) in words.iter().enumerate() {
+        let kind = parser::word_kind(word);
+        let Ok(token) = u32::try_from(i) else { return Err((u32::MAX, "too many tokens")) };
+        // words_range marks the next emitted word after any invisible opener.
+        // Even an empty group marks it, unless the group is at EOF.
+        let first = next;
+        while matches!(groups.get(next), Some(group) if group.start == token) {
+            next += 1;
+        }
+        if (word & parser::FRAGMENT != 0) != (first != next) {
+            return Err((token, "the parser fragment bit disagrees with the invisible groups"));
+        }
+        if kind.is_l_delimiter() {
+            *stack.get_mut(depth).ok_or((token, "delimiter nesting exceeds 1024"))? = token;
+            depth += 1;
+        } else if kind.is_r_delimiter() {
+            if depth == 0 {
+                return Err((token, "a closing delimiter without an opener"));
+            }
+            depth -= 1;
+            let open = stack.get(depth).and_then(|&i| words.get(at(i)))
+                .ok_or((token, "missing delimiter opener"))?;
+            let open = parser::word_kind(*open);
+            if !matches!((open, kind),
+                (SyntaxKind::L_CURLY, SyntaxKind::R_CURLY)
+                | (SyntaxKind::L_BRACK, SyntaxKind::R_BRACK)
+                | (SyntaxKind::L_PAREN, SyntaxKind::R_PAREN)
+            ) {
+                return Err((token, "a mismatched closing delimiter"));
+            }
+        }
+    }
+    if let Some(&open) = stack.get(..depth).and_then(|active| active.last()) {
+        return Err((open, "an unclosed delimiter"));
+    }
+    Ok(())
+}
+
+/// Visible delimiters already balance. At each invisible close the visible depth
+/// must be back at its entry value, and no closer may pop below it in between.
+pub(crate) fn check_groups(words: &[u32], groups: &[TokenRange]) -> Result<(), (u32, &'static str)> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let mut stack = [(0u32, 0u32); NESTING];
+    let mut depth = 0usize;
+    let mut visible = 0u32;
+    let mut next = 0;
+    for pos in 0..=words.len() {
+        while let Some(&(row, entry)) = stack.get(..depth).and_then(|active| active.last()) {
+            let group = groups.get(at(row)).ok_or((row, "missing invisible group"))?;
+            if at(group.end) != pos {
+                break;
+            }
+            if visible != entry {
+                return Err((row, "an invisible group ends inside a visible delimiter pair"));
+            }
+            depth -= 1;
+        }
+        while let Some(group) = groups.get(next) {
+            if at(group.start) != pos {
+                break;
+            }
+            let Ok(row) = u32::try_from(next) else { return Err((u32::MAX, "too many groups")) };
+            if let Some(&(parent, _)) = stack.get(..depth).and_then(|active| active.last()) {
+                let outer = groups.get(at(parent)).ok_or((parent, "missing invisible group"))?;
+                if group.end > outer.end {
+                    return Err((row, "an invisible group crosses its parent"));
+                }
+            }
+            let slot = stack.get_mut(depth).ok_or((row, "invisible group nesting exceeds 1024"))?;
+            if !group.is_empty() {
+                *slot = (row, visible);
+                depth += 1;
+            }
+            next += 1;
+        }
+        if depth == 0 && next == groups.len() {
+            break;
+        }
+        let Some(&word) = words.get(pos) else { break };
+        let kind = parser::word_kind(word);
+        if kind.is_l_delimiter() {
+            visible += 1;
+        } else if kind.is_r_delimiter() {
+            visible -= 1;
+            if let Some(&(row, entry)) = stack.get(..depth).and_then(|active| active.last()) {
+                if visible < entry {
+                    return Err((row, "an invisible group closes an outer delimiter"));
+                }
+            }
+        }
+    }
+    Ok(())
 }

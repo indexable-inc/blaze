@@ -17,7 +17,7 @@
 
 use super::engine_check_tests::{engine_opts, entries, opts, three_crates};
 use super::engine_seeds_tests::seeds_line;
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, Status, engine_check, stdout, write};
 
 /// The ids a request listed, by the helpers' own form (engine_check_tests.rs `engine_opts`).
 type Ids = std::vec::Vec<(std::string::String, std::string::String)>;
@@ -72,7 +72,7 @@ fn edit_rows(io: &Io) {
     write(io, "a/src/shapes.rs", rows::A_SHAPES);
     write(io, "b/Cargo.toml", rows::B_MANIFEST);
     write(io, "b/src/lib.rs", rows::B_LIB);
-    write(io, "b/src/wrap.rs", rows::B_WRAP_IMPL);
+    write(io, "b/src/wrap.rs", &rows::b_wrap_impl());
     write(io, "c/Cargo.toml", rows::C_MANIFEST);
     write(io, "c/src/lib.rs", rows::C_LIB);
     write(io, "c/src/use_b.rs", rows::C_MODULE);

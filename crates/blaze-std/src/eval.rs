@@ -93,6 +93,7 @@
 //! - A point that calls itself, directly or through others: its body would hold its own
 //!   [`Point`] as a constant, which code identity refuses (`hir_ty_identity::SELF_READ`).
 
+use crate::int::Int;
 use blaze_own::{Box, Vec};
 use core::alloc::AllocError;
 use core::{any::Any, cell::Cell, fmt};
@@ -292,7 +293,7 @@ impl KeyWriter {
 
     /// How many elements or bytes follow, at one width on every target.
     pub fn count(&mut self, count: usize) {
-        self.bytes(&(count as u64).to_le_bytes());
+        self.bytes(&count.widen_to::<u64>().to_le_bytes());
     }
 
     /// The last element of a tuple.
@@ -323,17 +324,59 @@ pub trait EvalKey {
     }
 }
 
-macro_rules! int_keys {
-    ($($int:ty),+) => {$(
-        impl EvalKey for $int {
-            fn write_key(&self, into: &mut KeyWriter) {
-                into.bytes(&self.to_le_bytes());
-            }
-        }
-    )+};
+impl EvalKey for u16 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
 }
 
-int_keys!(u16, u32, u64, u128, i8, i16, i32, i64, i128);
+impl EvalKey for u32 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for u64 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for u128 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i8 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i16 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i32 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i64 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i128 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
 
 impl EvalKey for u8 {
     fn write_key(&self, into: &mut KeyWriter) {
@@ -348,14 +391,14 @@ impl EvalKey for u8 {
 /// As a `u64`, so a key is the same on a 32-bit and a 64-bit target.
 impl EvalKey for usize {
     fn write_key(&self, into: &mut KeyWriter) {
-        into.bytes(&(*self as u64).to_le_bytes());
+        into.bytes(&(*self).widen_to::<u64>().to_le_bytes());
     }
 }
 
 /// As an `i64`, as `usize` is a `u64`.
 impl EvalKey for isize {
     fn write_key(&self, into: &mut KeyWriter) {
-        into.bytes(&(*self as i64).to_le_bytes());
+        into.bytes(&(*self).widen_to::<i64>().to_le_bytes());
     }
 }
 
@@ -432,26 +475,80 @@ impl EvalKey for Key {
     }
 }
 
-macro_rules! tuple_keys {
-    ($(($($head:ident $at:tt,)* ; $last:ident $last_at:tt))+) => {$(
-        impl<$($head: EvalKey,)* $last: EvalKey> EvalKey for ($($head,)* $last,) {
-            fn write_key(&self, into: &mut KeyWriter) {
-                $(self.$at.write_key(into);)*
-                into.last(&self.$last_at);
-            }
-        }
-    )+};
+impl<A: EvalKey> EvalKey for (A,) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.last(&self.0);
+    }
 }
 
-tuple_keys! {
-    (; A 0)
-    (A 0, ; B 1)
-    (A 0, B 1, ; C 2)
-    (A 0, B 1, C 2, ; D 3)
-    (A 0, B 1, C 2, D 3, ; E 4)
-    (A 0, B 1, C 2, D 3, E 4, ; F 5)
-    (A 0, B 1, C 2, D 3, E 4, F 5, ; G 6)
-    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, ; H 7)
+impl<A: EvalKey, B: EvalKey> EvalKey for (A, B) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        into.last(&self.1);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey> EvalKey for (A, B, C) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        into.last(&self.2);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey> EvalKey for (A, B, C, D) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        into.last(&self.3);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey> EvalKey for (A, B, C, D, E) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        into.last(&self.4);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey, F: EvalKey> EvalKey for (A, B, C, D, E, F) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        self.4.write_key(into);
+        into.last(&self.5);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey, F: EvalKey, G: EvalKey> EvalKey for (A, B, C, D, E, F, G) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        self.4.write_key(into);
+        self.5.write_key(into);
+        into.last(&self.6);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey, F: EvalKey, G: EvalKey, H: EvalKey> EvalKey for (A, B, C, D, E, F, G, H) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        self.4.write_key(into);
+        self.5.write_key(into);
+        self.6.write_key(into);
+        into.last(&self.7);
+    }
 }
 
 /// One call of a memo point: the point and the key of its arguments. What a [`Graph`] holds.
@@ -1002,7 +1099,7 @@ impl Memo {
                 // The value, not its box: `**entry` is the `dyn Any` the box holds.
                 match call.supply(&**entry) {
                     Ok(()) => {
-                        self.hits.set(self.hits.get() + 1);
+                        self.hits.set(self.hits.get().saturating_add(1));
                         return;
                     }
                     // Two values of two types under one point and key: refused, never
@@ -1013,7 +1110,7 @@ impl Memo {
         }
         // No borrow is held here: the body's nested calls come back through this evaluator.
         call.compute();
-        self.computed.set(self.computed.get() + 1);
+        self.computed.set(self.computed.get().saturating_add(1));
         self.keep(plant, slot, call);
     }
 
@@ -1024,7 +1121,7 @@ impl Memo {
         let evicts = plant != Plant::MemoNeverEvicts;
         let mut kept = self.kept.borrow_mut();
         if half == 0 {
-            self.uncached.set(self.uncached.get() + 1);
+            self.uncached.set(self.uncached.get().saturating_add(1));
             return;
         }
         if kept.young.len() >= half && evicts {
@@ -1041,14 +1138,14 @@ impl Memo {
                 return;
             }
         }
-        self.uncached.set(self.uncached.get() + 1);
+        self.uncached.set(self.uncached.get().saturating_add(1));
     }
 
     /// Drops the old generation whole; the young one becomes the old, and the emptied one
     /// the young.
     fn rotate(&self, kept: &mut Generations) {
         let dropped = kept.old.empty();
-        self.evicted.set(self.evicted.get() + dropped as u64);
+        self.evicted.set(self.evicted.get().saturating_add(dropped.widen_to::<u64>()));
         core::mem::swap(&mut kept.young, &mut kept.old);
     }
 }

@@ -10,6 +10,7 @@
 //! | [`block`] | the schemes of one block of 1,024 integers: frame of reference, frame against a line, run-length, delta, delta of delta; each block's scheme and parameters in a fixed 24-byte directory entry, its body only packed values |
 //! | [`ints`] | an integer column: blocks behind a directory, or a dictionary (distinct values in first-use order) over a column of codes; the chooser |
 //! | [`ef`] | a sorted list of distinct `u64` ids below a bound, in Elias-Fano form, read by value: `next_geq`, `contains`, a leapfrog intersection, about `2 + log2(u / n)` bits an id |
+//! | [`elias_fano`] | nondecreasing offsets including duplicates and `u64::MAX`, with adjacent reads and predecessor |
 //! | [`ids`] | a column of fixed-width ids (32-byte `ContentId`s): each distinct id once in a table, rows as bit-packed codes |
 //! | [`fsst`] | FSST's symbol table: up to 255 symbols of 1 to 8 bytes, an escape for any other byte |
 //! | [`strs`] | a string column: offsets and bytes, FSST codes, or a dictionary of whole strings; the chooser |
@@ -40,6 +41,7 @@ use core::fmt;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 pub use block::{GetCost, Scheme};
+pub use crate::elias_fano::{self, EliasFanoError, EliasFanoView, encode_to as encode_elias_fano};
 pub use ids::{IdView, encode_ids};
 pub use ints::{DictUse, IntChoice, IntPolicy, IntView, encode_ints, ints_size};
 pub use strs::{StrChoice, StrPolicy, StrScheme, StrView, encode_strs};
@@ -49,8 +51,12 @@ pub use strs::{StrChoice, StrPolicy, StrScheme, StrView, encode_strs};
 pub enum EncError {
     /// Room for the column or a scratch buffer could not be had.
     Alloc(AllocFailure),
-    /// A column of more than `u32::MAX` values or bytes: `what` has `len`.
+    /// The column format or layout cannot represent `what` at length `len`.
     TooLong { what: &'static str, len: usize },
+    /// A computed size exceeds the host's address space.
+    AddressSpace { what: &'static str, size: u64 },
+    /// A borrowed table cannot be viewed as rows of its declared width.
+    Table { what: &'static str, at: usize, cause: blaze_own::pod::CastError },
     /// The bytes are not a column: `what` is wrong at byte `at` of the column.
     Corrupt { what: &'static str, at: usize },
     /// A caller's buffer of `have` bytes is too short for the string `index`, which may need
@@ -69,7 +75,13 @@ impl fmt::Display for EncError {
         match self {
             EncError::Alloc(failure) => write!(f, "blaze_columns::enc: {failure}"),
             EncError::TooLong { what, len } => {
-                write!(f, "blaze_columns::enc: {what} has {len}, more than a column's u32 holds")
+                write!(f, "blaze_columns::enc: {what} exceeds the column limit at {len}")
+            }
+            EncError::AddressSpace { what, size } => {
+                write!(f, "blaze_columns::enc: {what} has size {size}, past usize")
+            }
+            EncError::Table { what, at, cause } => {
+                write!(f, "blaze_columns::enc: {what} at byte {at}: {cause}")
             }
             EncError::Corrupt { what, at } => {
                 write!(f, "blaze_columns::enc: not a column: {what} at byte {at}")
@@ -93,7 +105,7 @@ using alloc: Alloc<'a> {
 }
 
 /// Fallible writes shared by the column encoders.
-trait Output {
+pub(crate) trait Output {
     fn put(#[blaze::consumes] &mut self, bytes: &[u8]) -> Result<(), EncError> using alloc: Alloc<'_>;
     fn zeros(#[blaze::consumes] &mut self, n: usize) -> Result<&mut [u8], EncError> using alloc: Alloc<'_>;
 }
@@ -107,23 +119,42 @@ impl Output for Vec<u8> {
         self.try_reserve(n)?;
         let start = self.len();
         self.resize(start + n, 0);
-        Ok(&mut self[start..])
+        self.get_mut(start..).ok_or(EncError::Corrupt { what: "a missing output reservation", at: start })
     }
 }
 
 /// `len` as the `u32` a header holds.
 pub(crate) fn len32(len: usize, what: &'static str) -> Result<u32, EncError> {
-    blaze_int::len32(len).map_err(|_| EncError::TooLong { what, len })
+    let Ok(count) = u32::try_from(len) else { return Err(EncError::TooLong { what, len }) };
+    Ok(count)
 }
 
 /// Writes `value` over the four bytes at `at`, which a header reserved.
-pub(crate) fn patch32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+pub(crate) fn patch32(out: &mut [u8], at: usize, value: u32) -> Result<(), EncError> {
+    let slot = out.get_mut(at..).and_then(|rest| rest.get_mut(..4))
+        .ok_or(EncError::Corrupt { what: "a missing four-byte output field", at })?;
+    slot.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+/// Count complete groups and a possible tail without rounding the input past usize::MAX.
+#[inline]
+pub(crate) fn groups(n: usize, width: usize) -> usize {
+    n / width + usize::from(n % width != 0)
+}
+
+/// Borrow one complete field without adding its width to an unchecked offset.
+#[inline]
+fn array_at<const N: usize>(bytes: &[u8], at: usize) -> Option<&[u8; N]> {
+    match <&[u8; N]>::try_from(bytes.get(at..)?.get(..N)?) {
+        Ok(field) => Some(field),
+        Err(_) => None,
+    }
 }
 
 /// The `u32` at `at`, or why not.
 pub(crate) fn read32(bytes: &[u8], at: usize, what: &'static str) -> Result<u32, EncError> {
-    match bytes.get(at..).and_then(<[u8]>::first_chunk::<4>) {
+    match array_at::<4>(bytes, at) {
         Some(b) => Ok(u32::from_le_bytes(*b)),
         None => Err(EncError::Corrupt { what, at }),
     }
@@ -131,7 +162,7 @@ pub(crate) fn read32(bytes: &[u8], at: usize, what: &'static str) -> Result<u32,
 
 /// The `u64` at `at`, or why not.
 pub(crate) fn read64(bytes: &[u8], at: usize, what: &'static str) -> Result<u64, EncError> {
-    match bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+    match array_at::<8>(bytes, at) {
         Some(b) => Ok(u64::from_le_bytes(*b)),
         None => Err(EncError::Corrupt { what, at }),
     }

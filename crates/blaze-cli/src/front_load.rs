@@ -25,9 +25,10 @@ use core::cell::RefCell;
 
 use blaze_drive::{Input, Key, Name};
 use blaze_core::SharedSet;
+use blaze_core::wait::{Deadline, Monotonic, WaitError, Waited, wait_shared};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::source::{Load, LoadedExpansion};
-use blaze_own::{Alloc, Bump, SharedAlloc, Vec};
+use blaze_own::{Alloc, Bump, SharedAlloc};
 use blaze_scope::items_record::{CurrentFile, ItemsRecordError, OpenRefusal, StoreRefusal, VerifiedItems};
 use blaze_scope::names_record::{NamesRecordError, Verified, VerifiedModules};
 use blaze_scope::package_path::PackagePath;
@@ -36,7 +37,9 @@ use bstd::cx::Cx;
 use bstd::mem::Frame;
 use bstd::sync::CachePadded;
 
-use blaze_scope::expansion_records::{ExpansionRecord, ExpansionRecordsError};
+use blaze_scope::expansion_records::{
+    Entry as ExpansionEntry, ExpansionRecord, ExpansionRecordsError, OpenedExpansion, ScratchBump, StretchBump,
+};
 
 use crate::CliError;
 use crate::names::expansion_texts::ExpansionTexts;
@@ -51,12 +54,15 @@ enum Ignore {
     /// handed to every asker of that crate (a `OnceLock` shared by the workers, so each later
     /// ask gets the same refusal); the error is formatted into them and ended.
     SaidInSlot,
+    /// The callback inspected a copy so it could reenter the loader.
+    UnservedErrorCopy,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidInSlot => "said-in-slot: a crate's by-need open failed; its shared slot keeps the failure's words, returned to every asker of the crate, so nothing reads it as opened",
+            Ignore::UnservedErrorCopy => "unserved-error-copy: the callback saw the copy and the log retains the original error",
         }
     }
 }
@@ -225,10 +231,9 @@ pub(crate) fn read_crate<'n>(cx: &Cx, store: &mut dyn Store<'n>, input: &Input, 
     };
     match blaze_drive::record::open(held.bytes) {
         Ok(blaze_drive::record::Stored::Whole(view)) => {
-            let mut slots = Vec::new_in(bump);
-            slots.extend(view.reads().filter_map(|(name, out)| {
+            let mut slots = blaze_own::Vec::from_iter_in(view.reads().filter_map(|(name, out)| {
                 (name.kind == blaze_drive::Kind::Surface && out != blaze_drive::key::ABSENT).then_some(name.subject)
-            }));
+            }), bump);
             slots.sort_unstable();
             let mut records = crate_records_in_place(input.name, view.payload, key, bump)?;
             records.file_slots = slots.into_bump_slice();
@@ -252,36 +257,60 @@ pub(crate) struct Unopened {
     pub(crate) package: &'static str,
 }
 
-/// Toolchain crate names that may declare `#[lang]` items or incoherent inherent impls
-/// (`#![rustc_coherence_is_core]` / `#[rustc_allow_incoherent_impl]`), matching
-/// `blaze-ladder/src/front2/source.rs` (`Records::name_lang_crates`) and `personality.rs`.
+/// Pure support crates in the pinned toolchain. Avoid eagerly opening their
+/// CrateScope records (~29 MB). Unknown providers must remain visible, and
+/// an ordinary library with one of these names is never a toolchain row.
 fn is_lang_crate_name(name: &str) -> bool {
-    matches!(name, "core" | "alloc" | "std" | "bstd" | "blaze_std" | "panic_unwind" | "panic_abort")
+    !matches!(name,
+        "libc" | "gimli" | "object" | "addr2line" | "hashbrown" | "miniz_oxide"
+        | "adler2" | "memchr" | "rustc_demangle" | "cfg_if" | "unwind" | "std_detect"
+        | "rustc_std_workspace_core" | "rustc_std_workspace_alloc" | "rustc_std_workspace_std"
+        | "compiler_builtins" | "test" | "proc_macro"
+    )
 }
 
-/// Selects lang-item crates from `checked.lang_places()` for checking, running and testing.
-/// Always keeps the owner (place 0), every sysroot slot of `list`, and crates matching
-/// [`is_lang_crate_name`]. Excludes pure-dependency toolchain crates (`libc`, `gimli`, `object`,
-/// `addr2line`, `hashbrown`, `miniz_oxide`, `adler2`, `memchr`, `rustc_demangle`, `cfg_if`,
-/// `unwind`, `std_detect`, `rustc_std_workspace_*`, `compiler_builtins`, `test`) so
-/// `Records::name_lang_crates` and `Index::from_source` never eagerly open ~15 unused toolchain
-/// `CrateScope` records (~29 MB) on every edit.
+/// Select the checkout's copy of a Blaze library for all its lang items.
+/// Keep reader positions unchanged for ordinary lookups and diagnostics.
 pub(crate) fn lang_places_of(
     checked: &blaze_world::check_scope::CheckScope<'_>,
-    list: &blaze_world::crate_list::CrateList<'static>,
+    list: &impl blaze_world::crate_list::CrateGraph<'static>,
     mut emit: impl FnMut(usize),
 ) {
-    use blaze_world::crate_list::CrateGraph;
-    let sysroot = CrateGraph::sysroot(list);
+    use blaze_world::check_scope::Seen;
+    let sysroot = list.sysroot();
     let readers = checked.readers();
+    // The shelf stores library names in the graph. Require the exact workspace
+    // package too, since unrelated packages can export the same library name.
+    // Count before emitting: the shelf can precede the member, and two pinned
+    // providers must both reach the index for LangTwice.
+    let mut providers = [
+        ("blaze-own", "blaze_own", false, 0usize),
+        ("blaze-machine", "blaze_machine", false, 0),
+        ("blaze-std", "bstd", false, 0),
+    ];
     for place in checked.lang_places() {
-        let keep = place == 0
-            || readers.get(place).is_some_and(|&(world_at, _)| {
-                sysroot.contains(&Some(world_at)) || is_lang_crate_name(CrateGraph::name(list, world_at))
-            });
-        if keep {
-            emit(place);
+        let (at, seen) = readers[place];
+        let name = list.name(at);
+        for (package, lib, member, pinned) in &mut providers {
+            if name == *lib {
+                if matches!(seen, Seen::Linked { toolchain: true }) {
+                    *pinned += 1;
+                } else if list.member_package(at) == Some(*package) {
+                    *member = true;
+                }
+            }
         }
+    }
+    for place in checked.lang_places() {
+        let (at, seen) = readers[place];
+        if matches!(seen, Seen::Linked { toolchain: true }) {
+            let name = list.name(at);
+            let shadowed = providers.iter().any(|&(_, lib, member, pinned)| member && pinned == 1 && name == lib);
+            if shadowed || (!sysroot.contains(&Some(at)) && !is_lang_crate_name(name)) {
+                continue;
+            }
+        }
+        emit(place);
     }
 }
 
@@ -303,13 +332,15 @@ pub(crate) fn lang_places_of(
 /// outliner domains, the pack-`FileItems` producer digest derived from the running
 /// binary's build ID and build configuration, the file edition, and the file text's
 /// `FILE_DOMAIN` digest (rules 21, 52 and 54).
-pub(crate) fn pack_file_items_key(edition: impl Into<FileEdition>, text_digest: ContentId) -> Key {
-    pack_file_items_key_with_producer_and_version(
+pub(crate) fn pack_file_items_key(file: u32, edition: impl Into<FileEdition>, text_digest: ContentId) -> Result<Key, ItemsRecordError> {
+    Ok(pack_file_items_key_with_producer_and_version(
         edition,
         text_digest,
-        crate::producers::pack_file_items_source(),
+        crate::producers::pack_file_items_source().map_err(|what| ItemsRecordError::FileItemsUnavailable {
+            file, what, why: OpenRefusal::Found,
+        })?,
         blaze_scope::items_record::VERSION,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -436,40 +467,42 @@ pub(crate) fn pack_payload(bytes: &[u8], key: Key, file: u32, text_digest: Conte
     Ok((view.out, view.payload))
 }
 
-const SLOT_EMPTY: u8 = 0;
-const SLOT_IN_FLIGHT: u8 = 1;
-const SLOT_READY: u8 = 2;
+const SLOT_EMPTY: u64 = 0;
+const SLOT_IN_FLIGHT: u64 = 1;
+const SLOT_READY: u64 = 2;
+// wait_shared compares the low 32 bits of the aligned AtomicU64.
+const CONTENDED_WORD: u32 = 3;
+const SLOT_CONTENDED: u64 = bstd::int::Cast::<u32, u64>::widen(CONTENDED_WORD);
 
-/// Bounded maximum wait for a single concurrent pack `FileItems` outline (Rule 18).
 const PACK_OUTLINE_WAIT_LIMIT: core::time::Duration = core::time::Duration::from_secs(60);
-/// Initial sleep slice after brief spin backoff; doubles up to `PACK_OUTLINE_MAX_SLICE`.
-const PACK_OUTLINE_INIT_SLICE: core::time::Duration = core::time::Duration::from_micros(50);
-const PACK_OUTLINE_MAX_SLICE: core::time::Duration = core::time::Duration::from_millis(1);
+const CANCEL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
 
 /// Fixed power-of-two bucket count for [`SharedPackOutlines`]'s lock-free prefix trees.
 const PACK_OUTLINE_BUCKETS: usize = 512;
 
-struct BstdClock<'a>(&'a bstd::clock::Clock);
-
-impl blaze_core::wait::Clock for BstdClock<'_> {
-    fn now(&self) -> core::time::Duration {
-        self.0.now().since_start()
-    }
-}
-
-/// RAII claim guard for [`SingleflightSlot`]: if the singleflight builder returns an error,
-/// returns an uncached mismatched view, or panics during unwind (Rule 20), restores `SLOT_EMPTY`
-/// with `Release` ordering so waiting workers never hang or observe poisoned state.
+/// Only the builder releases the slot. Consume the waiter mark and publish the
+/// outcome in one operation, including on uncached returns, errors and unwind.
 struct InFlightGuard<'a> {
-    state: &'a core::sync::atomic::AtomicU8,
+    state: &'a core::sync::atomic::AtomicU64,
     published: bool,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if !self.published {
-            self.state.store(SLOT_EMPTY, core::sync::atomic::Ordering::Release);
-        }
+        release_slot(self.state, self.published, blaze_core::wait::wake_shared);
+    }
+}
+
+fn release_slot(
+    state: &core::sync::atomic::AtomicU64,
+    published: bool,
+    wake_all: impl FnOnce(&core::sync::atomic::AtomicU64),
+) {
+    let next = if published { SLOT_READY } else { SLOT_EMPTY };
+    // The swap reads the immediately preceding modification of the same word.
+    // No separate waiter-count load can race the registration CAS.
+    if state.swap(next, core::sync::atomic::Ordering::Release) == SLOT_CONTENDED {
+        wake_all(state);
     }
 }
 
@@ -483,56 +516,85 @@ enum SlotGot<'s, T, U> {
     Uncached(U),
 }
 
-/// Waits while `state == SLOT_IN_FLIGHT`, bounded by caller cancellation/deadline and
-/// [`PACK_OUTLINE_WAIT_LIMIT`] on `clock` (or [`bstd::sync::SpinWait::until`] when no clock is
-/// supplied). Returns `false` if stopped or timed out (Rule 18).
-fn wait_slot_in_flight(
-    what: &'static str,
-    state: &core::sync::atomic::AtomicU8,
-    clock: Option<&bstd::clock::Clock>,
-    stopped: impl Fn() -> bool,
-) -> bool {
-    use core::sync::atomic::Ordering;
-    let mut spin = bstd::sync::SpinWait::new();
-    while state.load(Ordering::Acquire) == SLOT_IN_FLIGHT {
-        if stopped() {
-            return false;
-        }
-        if !spin.spin() {
-            break;
-        }
-    }
-    if state.load(Ordering::Acquire) != SLOT_IN_FLIGHT {
-        return true;
-    }
-    if let Some(clock) = clock {
-        let bstd_clock = BstdClock(clock);
-        let start = clock.now().since_start();
-        let total_deadline = start.saturating_add(PACK_OUTLINE_WAIT_LIMIT);
-        let mut slice = PACK_OUTLINE_INIT_SLICE;
-        while state.load(Ordering::Acquire) == SLOT_IN_FLIGHT {
-            if stopped() {
-                return false;
-            }
-            let now = clock.now().since_start();
-            if now >= total_deadline {
-                return false;
-            }
-            let until = now.saturating_add(slice).min(total_deadline);
-            if blaze_core::wait::sleep_until(what, blaze_core::wait::Deadline::at(until), &bstd_clock).is_err() {
-                return false;
-            }
-            slice = slice.saturating_mul(2).min(PACK_OUTLINE_MAX_SLICE);
-        }
-        return true;
-    }
-    bstd::sync::SpinWait::until(what, || {
-        state.load(Ordering::Acquire) != SLOT_IN_FLIGHT || stopped()
-    });
-    !stopped()
+#[derive(Debug)]
+enum SlotError {
+    Stopped,
+    TimedOut,
+    InvalidState { what: &'static str, state: u64 },
+    Publication,
+    Park(WaitError),
 }
 
-/// Single-slot singleflight cell built on [`bstd::sync::PublishOnce`] + atomic `EMPTY`/`IN_FLIGHT`/`READY`
+impl SlotError {
+    // Record readers retain a static reason. Cancellation and expiry are routine,
+    // so retain formatted text only for an invalid state or a system error.
+    fn describe(self, heap: &'static blaze_own::Heap) -> &'static str {
+        match self {
+            Self::Stopped => "singleflight wait interrupted",
+            Self::TimedOut => "singleflight wait timed out",
+            Self::InvalidState { what, state } => crate::engine_head_notes::leak(heap.alloc(), format_args!("{what}: invalid singleflight state {state}")),
+            Self::Publication => "inconsistent singleflight publication",
+            Self::Park(error) => crate::engine_head_notes::leak(heap.alloc(), format_args!("{error}")),
+        }
+    }
+}
+
+/// Register before parking. If completion wins the CAS, recheck the slot.
+/// If it wins after registration the kernel either sees the changed word or
+/// wakes us. Even if a later builder's waiters restore CONTENDED before
+/// we park, that builder must consume the same mark and broadcast again.
+fn wait_slot_in_flight(
+    what: &'static str,
+    state: &core::sync::atomic::AtomicU64,
+    clock: Option<&bstd::clock::Clock>,
+    budget: &mut Option<(Monotonic, Option<Deadline>)>,
+    stopped: Option<&dyn Fn() -> bool>,
+    mut park: impl FnMut(&'static str, &core::sync::atomic::AtomicU64, u32, Deadline, &Monotonic) -> Result<Waited<()>, WaitError>,
+) -> Result<(), SlotError> {
+    use blaze_core::wait::Clock;
+    use core::sync::atomic::Ordering::Acquire;
+
+    // Start once on contention. A failed builder can leave EMPTY only briefly
+    // before another worker claims it. Losing that race cannot renew the wait.
+    // A simulated caller clock may stand still while the real worker is parked.
+    let (wall, end) = *budget.get_or_insert_with(|| {
+        (Monotonic::new(), clock.map(|c| Deadline::after(c.now().since_start(), PACK_OUTLINE_WAIT_LIMIT)))
+    });
+    let limit = Deadline::at(PACK_OUTLINE_WAIT_LIMIT);
+    let caller = clock.zip(end);
+    let mut spin = bstd::sync::SpinWait::new();
+    while state.load(Acquire) == SLOT_IN_FLIGHT && spin.pause() {}
+    loop {
+        let now = wall.now();
+        if stopped.map_or(false, |check| check()) {
+            return Err(SlotError::Stopped);
+        }
+        if limit.passed(now) || caller.map_or(false, |(c, end)| end.passed(c.now().since_start())) {
+            return Err(SlotError::TimedOut);
+        }
+        match state.load(Acquire) {
+            SLOT_EMPTY | SLOT_READY => return Ok(()),
+            SLOT_IN_FLIGHT => {
+                if state.compare_exchange(SLOT_IN_FLIGHT, SLOT_CONTENDED, Acquire, Acquire).is_err() {
+                    continue;
+                }
+            }
+            SLOT_CONTENDED => {}
+            state => return Err(SlotError::InvalidState { what, state }),
+        }
+        let until = if stopped.is_some() || caller.is_some() {
+            Deadline::at(now.saturating_add(CANCEL_INTERVAL).min(limit.get()))
+        } else {
+            limit
+        };
+        match park(what, state, CONTENDED_WORD, until, &wall).map_err(SlotError::Park)? {
+            Waited::Deadline if until == limit => return Err(SlotError::TimedOut),
+            Waited::Ready(()) | Waited::Deadline => {}
+        }
+    }
+}
+
+/// Single-slot singleflight cell built on [`bstd::sync::PublishOnce`] + atomic `EMPTY`/`IN_FLIGHT`/`CONTENDED`/`READY`
 /// state machine:
 /// - Published fast path: one `Acquire` load (`PublishOnce::get`), zero locks, zero syscalls.
 /// - Cold miss: strictly one worker claims `EMPTY -> IN_FLIGHT` while peers wait boundedly.
@@ -540,14 +602,14 @@ fn wait_slot_in_flight(
 ///   error with zero poisoning.
 struct SingleflightSlot<T> {
     value: bstd::sync::PublishOnce<T>,
-    state: core::sync::atomic::AtomicU8,
+    state: core::sync::atomic::AtomicU64,
 }
 
 impl<T> SingleflightSlot<T> {
     const fn new() -> Self {
         Self {
             value: bstd::sync::PublishOnce::new(),
-            state: core::sync::atomic::AtomicU8::new(SLOT_EMPTY),
+            state: core::sync::atomic::AtomicU64::new(SLOT_EMPTY),
         }
     }
 
@@ -556,38 +618,12 @@ impl<T> SingleflightSlot<T> {
         self.value.get()
     }
 
-    fn get_or_init(&self, what: &'static str, clock: Option<&bstd::clock::Clock>, make: impl FnOnce() -> T) -> &T {
-        use core::sync::atomic::Ordering;
-        if let Some(v) = self.value.get() {
-            return v;
-        }
-        let mut make = Some(make);
-        loop {
-            if let Some(v) = self.value.get() {
-                return v;
-            }
-            match self.state.compare_exchange(SLOT_EMPTY, SLOT_IN_FLIGHT, Ordering::Acquire, Ordering::Acquire) {
-                Ok(_) => {
-                    let mut guard = InFlightGuard { state: &self.state, published: false };
-                    if let Some(v) = self.value.get() {
-                        guard.published = true;
-                        self.state.store(SLOT_READY, Ordering::Release);
-                        return v;
-                    }
-                    if let Some(f) = make.take() {
-                        assert!(self.value.set(f()).is_ok(), "{what}: singleflight slot was already published");
-                        guard.published = true;
-                        self.state.store(SLOT_READY, Ordering::Release);
-                    }
-                    if let Some(v) = self.value.get() {
-                        return v;
-                    }
-                }
-                Err(SLOT_READY) => {}
-                Err(_) => {
-                    assert!(wait_slot_in_flight(what, &self.state, clock, || false), "{what}: singleflight wait timed out");
-                }
-            }
+    fn get_or_init(&self, what: &'static str, clock: Option<&bstd::clock::Clock>, make: impl FnOnce() -> T) -> Result<&T, SlotError> {
+        match self.get_or_try_make::<core::convert::Infallible, _>(
+            what, clock, None, || Ok(SlotBuild::Publish(make())), |error| error,
+        )? {
+            SlotGot::Cached(value) => Ok(value),
+            SlotGot::Uncached(never) => match never {},
         }
     }
 
@@ -595,16 +631,21 @@ impl<T> SingleflightSlot<T> {
         &'s self,
         what: &'static str,
         clock: Option<&bstd::clock::Clock>,
-        stopped: impl Fn() -> bool,
+        stopped: Option<&dyn Fn() -> bool>,
         make: impl FnOnce() -> Result<SlotBuild<T, U>, E>,
-        on_timeout: impl Fn() -> E,
+        on_error: impl Fn(SlotError) -> E,
     ) -> Result<SlotGot<'s, T, U>, E> {
         use core::sync::atomic::Ordering;
+        let invalid = || on_error(SlotError::Publication);
         if let Some(v) = self.value.get() {
             return Ok(SlotGot::Cached(v));
         }
         let mut make = Some(make);
+        let mut budget = None;
         loop {
+            if stopped.map_or(false, |check| check()) {
+                return Err(on_error(SlotError::Stopped));
+            }
             if let Some(v) = self.value.get() {
                 return Ok(SlotGot::Cached(v));
             }
@@ -613,29 +654,25 @@ impl<T> SingleflightSlot<T> {
                     let mut guard = InFlightGuard { state: &self.state, published: false };
                     if let Some(v) = self.value.get() {
                         guard.published = true;
-                        self.state.store(SLOT_READY, Ordering::Release);
                         return Ok(SlotGot::Cached(v));
                     }
                     let Some(f) = make.take() else {
-                        return Err(on_timeout());
+                        return Err(invalid());
                     };
                     match f()? {
                         SlotBuild::Uncached(u) => return Ok(SlotGot::Uncached(u)),
                         SlotBuild::Publish(entry) => {
                             if self.value.set(entry).is_err() {
-                                return Err(on_timeout());
+                                return Err(invalid());
                             }
                             guard.published = true;
-                            self.state.store(SLOT_READY, Ordering::Release);
-                            return self.value.get().map(SlotGot::Cached).ok_or_else(on_timeout);
+                            return self.value.get().map(SlotGot::Cached).ok_or_else(invalid);
                         }
                     }
                 }
                 Err(SLOT_READY) => {}
                 Err(_) => {
-                    if !wait_slot_in_flight(what, &self.state, clock, &stopped) {
-                        return Err(on_timeout());
-                    }
+                    wait_slot_in_flight(what, &self.state, clock, &mut budget, stopped, wait_shared).map_err(&on_error)?;
                 }
             }
         }
@@ -652,23 +689,29 @@ pub(crate) struct OwnedPackRecord {
     /// `[plain_head | file_items]` starting at `start` (16-aligned). Because `plain_head` is
     /// padded to `blaze_drive::record::PAYLOAD_ALIGN` (16), `bytes[start + head_len..start + record_len]`
     /// is also 16-aligned `FileItems` bytes ready for zero-copy `FileItemsView::read`.
-    bytes: Vec<u8, SharedAlloc<'static>>,
+    bytes: std::vec::Vec<u8, SharedAlloc<'static>>,
     start: usize,
     head_len: usize,
     record_len: usize,
 }
 
 impl OwnedPackRecord {
-    pub(crate) fn from_record(head: &[u8], raw: &[u8], alloc: SharedAlloc<'static>) -> Self {
+    pub(crate) fn from_record(file: u32, head: &[u8], raw: &[u8], alloc: SharedAlloc<'static>) -> Result<Self, ItemsRecordError> {
         let head_len = head.len();
-        let record_len = head_len.saturating_add(raw.len());
-        let cap = record_len.saturating_add(15);
-        let mut bytes: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(cap, alloc);
+        let overflow = || ItemsRecordError::FileItemsUnavailable {
+            file, what: "aligned pack record exceeds allocation limit", why: OpenRefusal::Found,
+        };
+        let record_len = head_len.checked_add(raw.len()).ok_or_else(overflow)?;
+        let cap = record_len.checked_add(15).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(overflow)?;
+        let mut bytes: std::vec::Vec<u8, _> = std::vec::Vec::new_in(alloc);
+        bytes.try_reserve_exact(cap).map_err(|_| {
+            ItemsRecordError::FileItemsUnavailable { file, what: "could not allocate aligned pack record", why: OpenRefusal::Found }
+        })?;
         let start = bytes.as_ptr().addr().wrapping_neg() & 15;
         bytes.resize(start, 0);
         bytes.extend_from_slice(head);
         bytes.extend_from_slice(raw);
-        Self { check: FileItemsCheck::default(), bytes, start, head_len, record_len }
+        Ok(Self { check: FileItemsCheck::default(), bytes, start, head_len, record_len })
     }
 
     #[expect(unsafe_code, reason = "the pack owns one fixed immutable payload range")]
@@ -825,7 +868,7 @@ impl CachedPackFileItems {
 
 // A .bl file enables Blaze extensions while retaining the package's Rust
 // syntax. The extension byte alone cannot distinguish those parser inputs.
-fn pack_edition(edition: FileEdition) -> u16 {
+pub(crate) fn pack_edition(edition: FileEdition) -> u16 {
     u16::from_le_bytes([edition.syntax.byte(), edition.byte()])
 }
 
@@ -863,6 +906,32 @@ struct PackOutlineNode {
     children: [bstd::sync::PublishOnce<blaze_own::Box<PackOutlineNode, SharedAlloc<'static>>>; 2],
 }
 
+/// The result cannot borrow the task frame, even on an early return.
+pub(crate) fn with_scratch_bump<R>(tag: blaze_mem::Tag, f: impl FnOnce(ScratchBump<'_>) -> R) -> R {
+    blaze_mem::frame::task(tag, |frame| f(ScratchBump::from_scoped(Bump::of(frame))))
+}
+
+pub(crate) fn encode_file_items<'s>(
+    file: u32, text: &str, edition: FileEdition, digest: ContentId, scratch: ScratchBump<'s>,
+) -> Result<(ContentId, blaze_surface::RecordBytes<'s>), ItemsRecordError> {
+    let outline = blaze_zir::file_items::outline_with_extensions(
+        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), scratch.alloc(),
+    );
+    let encoded = outline.to_file_items(text, digest, scratch.alloc())
+        .map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
+    Ok((outline.surface(), encoded))
+}
+
+/// Only the aligned columns backing the returned view outlive this read.
+pub(crate) fn outline_current_file<'n>(
+    file: u32, text: &'n str, edition: FileEdition, digest: ContentId, scratch: ScratchBump<'_>, stretch: StretchBump<'n>,
+) -> Result<CurrentFile<'n>, ItemsRecordError> {
+    let (surface, encoded) = encode_file_items(file, text, edition, digest, scratch)?;
+    let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&encoded, stretch.retained_bump()))
+        .map_err(|why| ItemsRecordError::FileItemsRead { file, why })?;
+    Ok(CurrentFile { text, surface, view })
+}
+
 /// Everything a pack worker needs. Path lookup, the mutable text cache and all
 /// snapshot access stay on the requesting task.
 #[derive(Clone, Copy)]
@@ -876,8 +945,8 @@ struct PackFile<'a> {
 }
 
 impl<'a> PackFile<'a> {
-    fn new(file: u32, edition: FileEdition, text: &'a str, digest: ContentId, surface: ContentId) -> Self {
-        Self { file, edition, text, digest, key: pack_file_items_key(edition, digest), surface }
+    fn new(file: u32, edition: FileEdition, text: &'a str, digest: ContentId, surface: ContentId) -> Result<Self, ItemsRecordError> {
+        Ok(Self { file, edition, text, digest, key: pack_file_items_key(file, edition, digest)?, surface })
     }
 
     fn unavailable(self, what: &'static str) -> ItemsRecordError {
@@ -913,14 +982,14 @@ type SharedRecord = blaze_own::Arc<OwnedPackRecord, SharedAlloc<'static>>;
 /// Only lazy runs need a publication journal. Stage caches already have
 /// DependencyFiles as their writer. No references into worker frames escape.
 struct PackJournal {
-    dirty: Vec<(Key, SharedRecord), SharedAlloc<'static>>,
+    dirty: std::vec::Vec<(Key, SharedRecord), SharedAlloc<'static>>,
     // None is a checkout file. Only a pack slot can enter the public toolchain root.
-    pins: Vec<(Option<usize>, blaze_cas::Key), SharedAlloc<'static>>,
+    pins: std::vec::Vec<(Option<usize>, blaze_cas::Key), SharedAlloc<'static>>,
 }
 
 impl PackJournal {
     fn new(heap: &'static blaze_own::Heap) -> Self {
-        Self { dirty: Vec::new_in(heap.shared()), pins: Vec::new_in(heap.shared()) }
+        Self { dirty: std::vec::Vec::new_in(heap.shared()), pins: std::vec::Vec::new_in(heap.shared()) }
     }
 }
 
@@ -948,7 +1017,7 @@ pub(crate) struct SharedPackOutlines {
     #[cfg(test)]
     outlines: core::sync::atomic::AtomicUsize,
     buckets: SingleflightSlot<
-        Vec<bstd::sync::PublishOnce<blaze_own::Box<PackOutlineNode, SharedAlloc<'static>>>, SharedAlloc<'static>>,
+        std::vec::Vec<bstd::sync::PublishOnce<blaze_own::Box<PackOutlineNode, SharedAlloc<'static>>>, SharedAlloc<'static>>,
     >,
 }
 
@@ -988,22 +1057,16 @@ impl SharedPackOutlines {
         stale: impl FnOnce(ContentId, &[u8]) -> Result<U, ItemsRecordError>,
     ) -> Result<SlotBuild<CachedPackFileItems, U>, ItemsRecordError> {
         let PackFile { file, text, edition, digest, key, surface: expected } = request;
-        blaze_mem::frame::task(blaze_mem::Tag::Parse, |scratch| {
-            let erased = blaze_own::Erased::new(scratch);
-            let alloc = erased.handle();
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let alloc = scratch.alloc();
             #[cfg(test)]
             self.outlines.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let outline = blaze_zir::file_items::outline_with_extensions(
-                text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
-            );
-            let encoded = outline.to_file_items(text, digest, alloc)
-                .map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
-            let surface = outline.surface();
+            let (surface, encoded) = encode_file_items(file, text, edition, digest, scratch)?;
             if surface != expected {
                 return stale(surface, &encoded).map(SlotBuild::Uncached);
             }
             let head = pack_file_items_head(key, digest, surface, encoded.len(), alloc);
-            let owned = OwnedPackRecord::from_record(&head, &encoded, self.heap.shared());
+            let owned = OwnedPackRecord::from_record(file, &head, &encoded, self.heap.shared())?;
             owned.file_items(file)?;
             let record = blaze_own::Arc::new_in(owned, self.heap.shared());
             Ok(self.publish(owner, CachedPackFileItems::Owned {
@@ -1023,7 +1086,7 @@ impl SharedPackOutlines {
         krate: CrateItemKey,
         requests: impl Iterator<Item = Result<PackFile<'a>, ItemsRecordError>>,
     ) -> Result<(), ItemsRecordError> {
-        let mut cold = Vec::new_in(self.heap.shared());
+        let mut cold = with alloc = self.heap.alloc() { crate::guarded::Scratch::new() };
         let mut prepared = Ok(());
         let bound = cx.bound();
         for (at, next) in requests.enumerate() {
@@ -1031,7 +1094,7 @@ impl SharedPackOutlines {
                 let file = next?;
                 bound.check().map_err(|why| file.stopped(why))?;
                 let key = PackOutlineKey { world_at, file: file.file, edition: pack_edition(file.edition) };
-                let node = self.node_for(key, None).ok_or_else(|| file.unavailable("pack outline slot unavailable"))?;
+                let node = self.node_for(key, None).map_err(|what| file.unavailable(what))?;
                 if node.slot.get().is_some() {
                     return Ok(None);
                 }
@@ -1043,9 +1106,9 @@ impl SharedPackOutlines {
                     }
                     let hit = file.checked(bytes)?;
                     node.slot.get_or_try_make(
-                        "pack_file_items.snapshot", None, || bound.check().is_err(),
+                        "pack_file_items.snapshot", None, Some(&|| bound.check().is_err()),
                         || Ok(self.publish::<()>(Some(world_at), hit)),
-                        || file.unavailable("pack snapshot publication stopped"),
+                        |error| file.unavailable(error.describe(self.heap)),
                     )?;
                     return Ok(None);
                 }
@@ -1054,7 +1117,7 @@ impl SharedPackOutlines {
             match prepare() {
                 Ok(None) if at == 0 => return Ok(()),
                 Ok(None) => {}
-                Ok(Some(job)) => cold.push(job),
+                Ok(Some(job)) => with alloc = self.heap.alloc() { cold.push(job) },
                 Err(error) => {
                     prepared = Err(error);
                     break;
@@ -1073,7 +1136,7 @@ impl SharedPackOutlines {
                     let file = *file;
                     *result = bound.check().map_err(|why| file.stopped(why)).and_then(|()| {
                         node.slot.get_or_try_make(
-                            "pack_file_items.cold", None, || bound.check().is_err(),
+                            "pack_file_items.cold", None, Some(&|| bound.check().is_err()),
                             || self.outline(Some(world_at), file, |found, _| {
                                 if *demanded {
                                     return Err(ItemsRecordError::Stale {
@@ -1083,7 +1146,7 @@ impl SharedPackOutlines {
                                 // Leave the slot empty. A demand checks its own surface.
                                 Ok(())
                             }),
-                            || file.unavailable("pack outline singleflight wait stopped"),
+                            |error| file.unavailable(error.describe(self.heap)),
                         )?;
                         bound.check().map_err(|why| file.stopped(why))
                     });
@@ -1101,19 +1164,22 @@ impl SharedPackOutlines {
         prepared
     }
 
-    fn node_for(&self, key: PackOutlineKey, clock: Option<&bstd::clock::Clock>) -> Option<&PackOutlineNode> {
+    fn node_for(&self, key: PackOutlineKey, clock: Option<&bstd::clock::Clock>) -> Result<&PackOutlineNode, &'static str> {
         let buckets = self.buckets.get_or_init("pack_file_items.buckets", clock, || {
-            Vec::from_iter_in((0..PACK_OUTLINE_BUCKETS).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared())
-        });
-        let mut slot = buckets.get(key.bucket())?;
+            let mut buckets = std::vec::Vec::with_capacity_in(PACK_OUTLINE_BUCKETS, self.heap.shared());
+            buckets.resize_with(PACK_OUTLINE_BUCKETS, bstd::sync::PublishOnce::new);
+            buckets
+        }).map_err(|error| error.describe(self.heap))?;
+        let mut slot = buckets.get(key.bucket()).ok_or("pack outline bucket outside table")?;
         let mut branches = key.branches();
         let mut pending: Option<blaze_own::Box<PackOutlineNode, SharedAlloc<'static>>> = None;
         loop {
             if let Some(node) = slot.get() {
                 if node.key == key {
-                    return Some(node);
+                    return Ok(node);
                 }
-                slot = &node.children[branches.next().expect("distinct pack keys have distinct paths")];
+                let branch = branches.next().ok_or("distinct pack keys have identical paths")?;
+                slot = node.children.get(branch).ok_or("pack outline branch outside node")?;
                 continue;
             }
             let candidate = pending.take().unwrap_or_else(|| {
@@ -1127,7 +1193,7 @@ impl SharedPackOutlines {
                 )
             });
             match slot.set(candidate) {
-                Ok(()) => return slot.get().map(|node| &**node),
+                Ok(()) => return slot.get().map(|node| &**node).ok_or("pack outline node missing after publication"),
                 Err(returned) => {
                     pending = Some(returned);
                     // Another thread won `EMPTY -> WRITING` on this tree edge. Wait the few
@@ -1234,7 +1300,7 @@ impl SharedPackOutlines {
         on_outline: Option<&dyn Fn()>,
     ) -> Option<Result<PackOutlineHit<'s>, ItemsRecordError>> {
         let bound = cx.map(Cx::bound);
-        let stopped = || bound.as_ref().is_some_and(|bound| bound.check().is_err());
+        let stopped = || bound.as_ref().map_or(false, |bound| bound.check().is_err());
         let refused = || ItemsRecordError::FileItemsUnavailable {
             file,
             what: "pack FileItems lookup stopped or timed out (front_load.rs)",
@@ -1243,7 +1309,10 @@ impl SharedPackOutlines {
         if stopped() {
             return Some(Err(refused()));
         }
-        let node = self.node_for(PackOutlineKey { world_at, file, edition: pack_edition(edition) }, clock)?;
+        let node = match self.node_for(PackOutlineKey { world_at, file, edition: pack_edition(edition) }, clock) {
+            Ok(node) => node,
+            Err(what) => return Some(Err(ItemsRecordError::FileItemsUnavailable { file, what, why: OpenRefusal::Found })),
+        };
         let known_digest = known_digest.or_else(|| verify_digest.then(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes())));
         let open_cached = |entry: &'s CachedPackFileItems| -> Option<Result<PackOutlineHit<'s>, ItemsRecordError>> {
             if entry.edition() != edition.byte() {
@@ -1277,10 +1346,10 @@ impl SharedPackOutlines {
         let got = node.slot.get_or_try_make(
             "pack_file_items.singleflight",
             clock,
-            stopped,
+            if bound.is_some() { Some(&stopped) } else { None },
             || {
                 let digest = known_digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
-                let request = PackFile::new(file, edition, text, digest, expected_surface);
+                let request = PackFile::new(file, edition, text, digest, expected_surface)?;
                 // Checkout reads keep their digest checks and a private launch
                 // lease even when the run has no planned checkout outlines.
                 let owner = (!verify_digest).then_some(world_at);
@@ -1300,7 +1369,9 @@ impl SharedPackOutlines {
                     Ok(CurrentFile { text, surface, view })
                 })
             },
-            refused,
+            |error| ItemsRecordError::FileItemsUnavailable {
+                file, what: error.describe(self.heap), why: OpenRefusal::Found,
+            },
         );
         match got {
             Ok(_) if stopped() => Some(Err(refused())),
@@ -1392,7 +1463,7 @@ pub(crate) struct ScopeRecords<'r> {
     crates: usize,
     /// Allocated lazily on first `records()` ask so unused `ScopeRecords` (e.g. `groups` setup
     /// when no dependency crate is opened) perform zero heap allocations.
-    slots: SingleflightSlot<blaze_own::Vec<SingleflightSlot<Result<OpenedCrate<'r>, &'static str>>, blaze_own::SharedAlloc<'static>>>,
+    slots: SingleflightSlot<std::vec::Vec<SingleflightSlot<Result<OpenedCrate<'r>, &'static str>>, blaze_own::SharedAlloc<'static>>>,
     /// Shared per-`(world_at, file, edition)` singleflight `FileItems` outline cache across all
     /// workers and across `Heads` and `Bodies` within one command (Rule 51: dropped at command end).
     pack_outlines: blaze_own::Arc<SharedPackOutlines, blaze_own::SharedAlloc<'static>>,
@@ -1465,7 +1536,7 @@ impl<'r> ScopeRecords<'r> {
         // A launch lease is private, like member rows. Dependency keys must
         // never leak into the public toolchain root. An unopened warm launch
         // renews the previous lease without visiting a single cached file.
-        let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
+        let root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{launch:x}"));
         log.dirty.sort_unstable_by_key(|(key, _)| *key);
         let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
         let mut batch = with alloc = alloc { crate::guarded::Scratch::with_capacity(log.dirty.len()) };
@@ -1487,13 +1558,14 @@ impl<'r> ScopeRecords<'r> {
             store.put_local_batch_with_crc(cx, &batch)?;
         }
         drop(batch);
-        let mut tools = Vec::new_in(alloc);
-        let mut deps = Vec::new_in(alloc);
+        let (mut tools, mut deps) = with alloc = alloc {
+            (crate::guarded::Scratch::new(), crate::guarded::Scratch::new())
+        };
         for &(world_at, key) in log.pins.iter() {
-            if world_at.is_some_and(&is_toolchain) {
-                tools.push(key);
+            if world_at.map_or(false, &is_toolchain) {
+                with alloc = alloc { tools.push(key); }
             } else {
-                deps.push(key);
+                with alloc = alloc { deps.push(key); }
             }
         }
         let cache = |why| CliError::Start(StartError::Cache { what: "retaining run pack FileItems", why });
@@ -1501,11 +1573,10 @@ impl<'r> ScopeRecords<'r> {
         let read_keys = |key: blaze_cas::Key, tag: ReservedTag| {
             let malformed = || CliError::Start(StartError::PackIndex { key: Key(key.0) });
             let held = lent.get(&key).map_err(cache)?.ok_or_else(malformed)?;
-            let (keys, tail) = held.bytes.as_chunks::<32>();
-            if !tag.is(held.tag) || !tail.is_empty() {
+            if !tag.is(held.tag) {
                 return Err(malformed());
             }
-            Ok(keys)
+            blaze_own::pod::cast_slice::<u8, [u8; 32]>(held.bytes).map_err(|_| malformed())
         };
         // A hit can come from a different launch or toolchain. Renew only
         // after proving every pin is already reachable from this root. Probe
@@ -1558,14 +1629,14 @@ impl<'r> ScopeRecords<'r> {
             // Two runs of one launch can demand disjoint subsets. Preserve
             // prior indexes and let CAS merge any concurrent publisher's delta.
             let expected_base = lent.root_named(root.as_str());
-            let mut indexes = Vec::new_in(alloc);
+            let mut indexes = with alloc = alloc { crate::guarded::Scratch::new() };
             if let Some(key) = expected_base {
                 for &raw in read_keys(key, ReservedTag::IndexedRoot)? {
-                    indexes.push(blaze_cas::Key(ContentId(raw)));
+                    with alloc = alloc { indexes.push(blaze_cas::Key(ContentId(raw))); }
                 }
             }
             let added = [lent.index(&deps).map_err(cache)?];
-            indexes.extend_from_slice(&added);
+            with alloc = alloc { indexes.extend_from_slice(&added); }
             let union = blaze_cas::plain::IndexedRootUnion { indexes: &indexes, added: &added, expected_base };
             lent.root_through_union(root.as_str(), union, ROOT_LIFE_NS).map_err(cache)?;
         }
@@ -1655,7 +1726,7 @@ impl<'r> ScopeRecords<'r> {
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
-        if world_at >= self.crates || usize::try_from(file).ok().is_none_or(|f| f >= nfiles) {
+        if world_at >= self.crates || usize::try_from(file).map_or(true, |f| f >= nfiles) {
             return None;
         }
         self.pack_outlines
@@ -1687,8 +1758,10 @@ impl<'r> ScopeRecords<'r> {
         use core::sync::atomic::Ordering::Relaxed;
         self.asks.fetch_add(1, Relaxed);
         let slots = self.slots.get_or_init("scope_records.slots", self.clock, || {
-            blaze_own::Vec::from_iter_in((0..self.crates).map(|_| SingleflightSlot::new()), self.heap.shared())
-        });
+            let mut slots = std::vec::Vec::with_capacity_in(self.crates, self.heap.shared());
+            slots.resize_with(self.crates, SingleflightSlot::new);
+            slots
+        }).map_err(|error| error.describe(self.heap))?;
         let Some(slot) = slots.get(one.world_at) else {
             return Err("its place is past the request's crate list (front_load.rs `ScopeRecords`)");
         };
@@ -1707,7 +1780,7 @@ impl<'r> ScopeRecords<'r> {
                 bstd::error::ignored(why, Ignore::SaidInSlot);
                 said
             })
-        });
+        }).map_err(|error| error.describe(self.heap))?;
         opened
             .as_ref()
             .map(|o| CrateRecords {
@@ -1759,15 +1832,17 @@ pub(crate) fn present(snapshot: &StoreSnapshot, one: &Unopened) -> Result<Result
 /// across overlapping dependency closures asks `EngineRecords` or `StoreSnapshot` at most once
 /// per unique crate per phase.
 pub(crate) struct CrateRecordsCache<'r> {
-    slots: Vec<Option<(Input, CrateRecords<'r>)>, Alloc<'static>>,
-    present: Vec<Option<Unopened>, Alloc<'static>>,
+    slots: crate::guarded::Scratch<'static, Option<(Input, CrateRecords<'r>)>>,
+    present: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Option<Unopened>>>,
 }
 
 impl<'r> CrateRecordsCache<'r> {
     pub(crate) fn new(len: usize, alloc: Alloc<'static>) -> CrateRecordsCache<'r> {
-        let mut slots = Vec::with_capacity_in(len, alloc);
-        slots.resize(len, None);
-        CrateRecordsCache { slots, present: Vec::new_in(alloc) }
+        with alloc = alloc {
+            let mut slots = crate::guarded::Scratch::new();
+            slots.resize(len, None);
+            CrateRecordsCache { slots, present: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc) }
+        }
     }
 
     /// Read-only view of opened `(Input, CrateRecords)` slots indexed by world crate index.
@@ -1811,10 +1886,10 @@ impl<'r> CrateRecordsCache<'r> {
         at: usize,
         unreadable: Option<&'static str>,
     ) -> Result<Result<Unopened, crate::engine_bodies::CutWhy>, CliError> {
-        if self.present.is_empty() && !self.slots.is_empty() {
-            self.present.resize(self.slots.len(), None);
+        if self.present.0.is_empty() && !self.slots.is_empty() {
+            with alloc = self.present.1 { self.present.0.resize(self.slots.len(), None); }
         }
-        if let Some(cached) = self.present.get(at).copied().flatten() {
+        if let Some(cached) = self.present.0.get(at).copied().flatten() {
             return Ok(Ok(cached));
         }
         let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
@@ -1822,7 +1897,7 @@ impl<'r> CrateRecordsCache<'r> {
             return Ok(Err(crate::engine_bodies::CutWhy::NoNamesRecord { failed: names.failed(scope_name) }));
         };
         let name = blaze_world::crate_list::CrateGraph::name(list, at);
-        if unreadable.is_some_and(|planted| planted == name) {
+        if unreadable.map_or(false, |planted| planted == name) {
             return Ok(Err(crate::engine_bodies::CutWhy::Unreadable(
                 LoadError::NotInStore { name: input.name, at: input.at }.into(),
             )));
@@ -1831,7 +1906,7 @@ impl<'r> CrateRecordsCache<'r> {
         let present = if names.live_names().sections(input).is_some() { Ok(Ok(())) } else { present(snapshot, &unopened) };
         match present {
             Ok(Ok(())) => {
-                if let Some(slot) = self.present.get_mut(at) {
+                if let Some(slot) = self.present.0.get_mut(at) {
                     *slot = Some(unopened);
                 }
                 Ok(Ok(unopened))
@@ -2054,7 +2129,7 @@ impl Drop for ExpansionCacheNode {
 pub(crate) struct SharedExpansionCache {
     heap: &'static blaze_own::Heap,
     clock: Option<&'static bstd::clock::Clock>,
-    buckets: SingleflightSlot<Vec<bstd::sync::PublishOnce<blaze_own::Box<ExpansionCacheNode, SharedAlloc<'static>>>, SharedAlloc<'static>>>,
+    buckets: SingleflightSlot<std::vec::Vec<bstd::sync::PublishOnce<blaze_own::Box<ExpansionCacheNode, SharedAlloc<'static>>>, SharedAlloc<'static>>>,
     entries: CachePadded<core::sync::atomic::AtomicUsize>,
     bytes: CachePadded<core::sync::atomic::AtomicUsize>,
 }
@@ -2077,24 +2152,38 @@ impl SharedExpansionCache {
         usize::try_from(h ^ (h >> 16)).unwrap_or(0) & (EXPANSION_CACHE_BUCKETS - 1)
     }
 
-    fn node_for(&self, key: Key) -> Option<&ExpansionCacheNode> {
-        use core::sync::atomic::Ordering::Relaxed;
+    fn node_for(&self, key: Key, size: usize) -> Result<Option<&ExpansionCacheNode>, ExpansionRecordsError> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
         let buckets = self.buckets.get_or_init("expansion_cache.buckets", self.clock, || {
-            Vec::from_iter_in((0..EXPANSION_CACHE_BUCKETS).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared())
-        });
-        let mut slot = buckets.get(Self::bucket_of(key))?;
+            let mut buckets = std::vec::Vec::with_capacity_in(EXPANSION_CACHE_BUCKETS, self.heap.shared());
+            buckets.resize_with(EXPANSION_CACHE_BUCKETS, bstd::sync::PublishOnce::new);
+            buckets
+        }).map_err(|error| ExpansionRecordsError::Short {
+            what: error.describe(self.heap), len: 0, want: 1,
+        })?;
+        let mut slot = buckets.get(Self::bucket_of(key)).ok_or(ExpansionRecordsError::Short {
+            what: "expansion cache buckets", len: buckets.len(), want: EXPANSION_CACHE_BUCKETS,
+        })?;
         loop {
             if let Some(node) = slot.get() {
                 if node.key == key {
-                    return Some(node);
+                    return Ok(Some(node));
                 }
                 slot = &node.next;
                 continue;
             }
-            if self.entries.load(Relaxed) >= MOST_CACHED_EXPANSIONS
-                || self.bytes.load(Relaxed) >= MOST_CACHED_EXPANSION_BYTES
+            // Admission applies only to a vacant link. A worker that consumed the
+            // remaining budget may already be publishing this key in the chain.
+            // Acquire the maker's byte reservation before rechecking the link.
+            if size > MOST_CACHED_EXPANSION_BYTES.saturating_sub(self.bytes.load(Acquire))
+                || self.entries.fetch_update(Relaxed, Relaxed, |count| {
+                    (count < MOST_CACHED_EXPANSIONS).then_some(count + 1)
+                }).is_err()
             {
-                return None;
+                if slot.get().is_some() {
+                    continue;
+                }
+                return Ok(None);
             }
             let candidate = blaze_own::Box::new_in(
                 ExpansionCacheNode {
@@ -2105,13 +2194,11 @@ impl SharedExpansionCache {
                 self.heap.shared(),
             );
             match slot.set(candidate) {
-                Ok(()) => {
-                    self.entries.fetch_add(1, Relaxed);
-                    if let Some(node) = slot.get() {
-                        return Some(node);
-                    }
-                }
+                Ok(()) => return slot.get().map(|node| Some(&**node)).ok_or(ExpansionRecordsError::Short {
+                    what: "published expansion cache node", len: 0, want: 1,
+                }),
                 Err(_) => {
+                    self.entries.fetch_sub(1, Relaxed);
                     bstd::sync::SpinWait::until("expansion_cache.chain_node", || slot.get().is_some());
                 }
             }
@@ -2133,45 +2220,53 @@ impl SharedExpansionCache {
     }
 
     /// Returns a command/stage-lived [`ExpansionRecord`] for compressed or uncompressed record
-    /// `bytes` under `key`, opening/decompressing at most once across all workers into
+    /// `bytes` under the directory entry's record key, opening admitted records once into
     /// `SharedAlloc<'static>` (0 bytes in `BODIES_FRAME`/`HEADS_FRAME`). Returns `Ok(None)` when
-    /// the cache has reached its Rule 18 cap so callers open directly in their local bump.
+    /// the cache has reached its cap so the loader can retain just the decoded payload.
     fn get_or_open<'s>(
         &'s self,
-        key: Key,
+        entry: ExpansionEntry<'_>,
         bytes: &[u8],
         cx: Option<&Cx>,
     ) -> Result<Option<ExpansionRecord<'s>>, ExpansionRecordsError> {
-        use core::sync::atomic::Ordering::Relaxed;
-        let Some(node) = self.node_for(key) else {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        let size = usize::try_from(u64::from(entry.text_len) + u64::from(entry.column_len))
+            .map_err(|_| ExpansionRecordsError::TooBig { what: "expansion text and column", bytes: usize::MAX })?;
+        let Some(node) = self.node_for(Key(entry.record), size)? else {
             return Ok(None);
         };
         if let Some(arc) = node.slot.get() {
             return Ok(Some(arc.as_record()));
         }
         let shared = self.heap.shared();
+        let stopped = || cx.map_or(false, |cx| cx.check().is_err());
         let got = node.slot.get_or_try_make(
             "expansion_cache.singleflight",
             self.clock,
-            || cx.is_some_and(|cx| cx.check().is_err()),
+            if cx.is_some() { Some(&stopped) } else { None },
             || {
-                blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
-                    let erased = blaze_own::Erased::new(scratch);
-                    let record = ExpansionRecord::open_in(bytes, erased.bump())?;
+                // Only the maker needs room. Waiters can reuse its result even
+                // when that result fills the cache.
+                if size > MOST_CACHED_EXPANSION_BYTES.saturating_sub(self.bytes.load(Relaxed)) {
+                    return Ok(SlotBuild::Uncached(()));
+                }
+                with_scratch_bump(blaze_mem::Tag::Expand, |scratch| {
+                    let record = ExpansionRecord::open_in_scratch(bytes, scratch)?;
                     let payload_bytes = record.text.len().saturating_add(record.column.len());
-                    if self.bytes.load(Relaxed).saturating_add(payload_bytes) > MOST_CACHED_EXPANSION_BYTES {
+                    if self.bytes.fetch_update(Release, Relaxed, |used| {
+                        used.checked_add(payload_bytes).filter(|&total| total <= MOST_CACHED_EXPANSION_BYTES)
+                    }).is_err() {
                         return Ok(SlotBuild::Uncached(()));
                     }
                     let text = blaze_own::String::from_str_in(record.text, shared).into_boxed_str();
-                    let mut col = Vec::with_capacity_in(record.column.len(), shared);
-                    col.extend_from_slice(record.column);
-                    let column = col.into_boxed_slice();
+                    let column = blaze_own::Box::from_slice_in(record.column, shared);
                     let arc = blaze_own::Arc::new_in(DecompressedExpansion { text, column }, shared);
-                    self.bytes.fetch_add(payload_bytes, Relaxed);
                     Ok(SlotBuild::Publish(arc))
                 })
             },
-            || ExpansionRecordsError::Short { what: "an expansion record (singleflight wait stopped)", len: 0, want: 1 },
+            |error| ExpansionRecordsError::Short {
+                what: error.describe(self.heap), len: 0, want: 1,
+            },
         )?;
         match got {
             SlotGot::Cached(arc) => Ok(Some(arc.as_record())),
@@ -2258,6 +2353,11 @@ pub(crate) struct StoreLoad<'n> {
     snapshot: Option<&'n StoreSnapshot>,
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
     expansion_cache: Option<&'n SharedExpansionCache>,
+    /// One retained decode per distinct compressed record outside the stage cache.
+    /// The directory supplies each call's own header, even when calls share a payload.
+    /// Keep the first miss inline so a single decode needs no table allocation.
+    first_expansion: core::cell::Cell<Option<(Key, ExpansionRecord<'n>)>>,
+    local_expansions: RefCell<crate::guarded::Guarded<'n, blaze_hash::cap::Map<Key, ExpansionRecord<'n>>>>,
     outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
     /// Bounded per-loader cache of outlined `CurrentFile` views for `CratesFrom::Opened` (e.g.
     /// `blaze run`), keyed by `(krate, file_index, edition_byte)`.
@@ -2267,7 +2367,7 @@ pub(crate) struct StoreLoad<'n> {
     /// damaged row); `None`: the crate made no text for the call.
     unserved: RefCell<crate::guarded::Scratch<'n, Unserved>>,
     alloc: Alloc<'n>,
-    bump: Bump<'n>,
+    stretch: StretchBump<'n>,
 }
 
 /// One expansion a question asked that was not served ([`StoreLoad::unserved`]).
@@ -2329,7 +2429,24 @@ impl<'n> StoreLoad<'n> {
         bump: Bump<'n>,
         alloc: Alloc<'n>,
     ) -> Self {
+        Self::from_crates_in_stretch(
+            crates, packages, texts, snapshot, expansion_keys, outlines, StretchBump::from_stretch(bump), alloc,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "loader inputs, each one handle")]
+    pub(crate) fn from_crates_in_stretch(
+        crates: CratesFrom<'n>,
+        packages: &'n [&'n str],
+        texts: impl StoreTexts<'n>,
+        snapshot: Option<&'n StoreSnapshot>,
+        expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
+        outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
+        stretch: StretchBump<'n>,
+        alloc: Alloc<'n>,
+    ) -> Self {
         let (texts, digests, cx) = texts.split();
+        let bump = stretch.retained_bump();
         let crates = match crates {
             CratesFrom::ByNeed { mut own, own_world_at, rest, records } => {
                 if own.names_proof.needs_module_cache() {
@@ -2338,11 +2455,9 @@ impl<'n> StoreLoad<'n> {
                 CratesFrom::ByNeed { own, own_world_at, rest, records }
             }
             CratesFrom::Opened(list) if list.iter().any(|one| one.names_proof.needs_module_cache()) => {
-                let mut bound = Vec::with_capacity_in(list.len(), bump);
-                for &one in list.iter() {
-                    bound.push(CrateRecords { names_proof: one.names_proof.bind_bump_cache(bump), ..one });
-                }
-                CratesFrom::Opened(bound.into_bump_slice())
+                CratesFrom::Opened(blaze_own::Arena::of(bump).put_iter(list.iter().map(|&one| {
+                    CrateRecords { names_proof: one.names_proof.bind_bump_cache(bump), ..one }
+                })))
             }
             CratesFrom::Opened(list) => CratesFrom::Opened(list),
         };
@@ -2360,17 +2475,18 @@ impl<'n> StoreLoad<'n> {
             snapshot,
             expansion_keys,
             expansion_cache,
+            first_expansion: core::cell::Cell::new(None),
+            local_expansions: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), stretch.alloc())),
             outlines,
             opened_file_items: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), alloc)),
             unserved: RefCell::new(with alloc = alloc { crate::guarded::Scratch::new() }),
             alloc,
-            bump,
+            stretch,
         }
     }
 
-    /// Attaches a command/stage-wide bounded [`SharedExpansionCache`] so both compressed and
-    /// uncompressed expansion records are opened at most once across stretches and allocate 0
-    /// bytes in `BODIES_FRAME`/`HEADS_FRAME`.
+    /// Admitted records are shared across stretches. Unadmitted raw records borrow the
+    /// snapshot and compressed records share one retained payload per loader and key.
     pub(crate) fn with_expansion_cache(mut self, cache: &'n SharedExpansionCache) -> Self {
         self.expansion_cache = Some(cache);
         self
@@ -2378,9 +2494,9 @@ impl<'n> StoreLoad<'n> {
 
     /// The crates' keys in reader order: `Records::new`'s `keys`.
     pub(crate) fn keys(&self, frame: &'n Frame) -> &'n [CrateItemKey] {
-        let mut keys = Vec::with_capacity_in(self.crates.len(), frame);
+        let mut keys = std::vec::Vec::with_capacity_in(self.crates.len(), frame);
         keys.extend((0..self.crates.len()).filter_map(|k| self.crates.key(k)));
-        keys.into_bump_slice()
+        keys.leak()
     }
 
     /// The first crate (its reader place) a question of this job asked whose record did not
@@ -2414,12 +2530,12 @@ impl<'n> StoreLoad<'n> {
         self.unserved.borrow().len()
     }
 
-    /// Passes the first [`ExpansionReadError`] recorded at or after index `since` to `f`
-    /// without cloning or allocating, returning `None` if no expansion read errored since `since`.
+    /// Release the log borrow before calling `f`: it may trigger another expansion read.
     pub(crate) fn with_first_unserved_error_since<R>(&self, since: usize, f: impl FnOnce(&ExpansionReadError) -> R) -> Option<R> {
-        let list = self.unserved.borrow();
-        let err = list.get(since..)?.iter().find_map(|entry| entry.why.as_ref())?;
-        Some(f(err))
+        let err = self.unserved.borrow().get(since..)?.iter().find_map(|entry| entry.why.clone())?;
+        let out = f(&err);
+        bstd::error::ignored(err, Ignore::UnservedErrorCopy);
+        Some(out)
     }
 
     /// `answer` for the call `call` of crate `krate`: `Some` served, else filed unserved.
@@ -2437,37 +2553,59 @@ impl<'n> StoreLoad<'n> {
         None
     }
 
-    /// The ONE store read of `call`'s expansion record: its text and both origin parts, each
-    /// borrowed where it lies (F4: the text and its marks never read the record twice).
-    fn expansion_read(&self, krate: usize, call: ItemKey) -> Result<Option<LoadedExpansion<'n>>, ExpansionReadError> {
+    fn expansion_entry(&self, krate: usize, call: ItemKey) -> Result<Option<ExpansionEntry<'n>>, ExpansionReadError> {
         let Some(records) = self.records_of(krate) else { return Ok(None) };
-        let Some(entry) = records.expansions.entry(call).map_err(ExpansionReadError::Record)? else { return Ok(None) };
+        records.expansions.entry(call).map_err(ExpansionReadError::Record)
+    }
+
+    /// Only the final text and column must live as long as the items reader. Decoder tables,
+    /// intermediate delta streams and growth buffers die at the end of this read.
+    fn expansion_payload(&self, entry: ExpansionEntry<'n>) -> Result<ExpansionRecord<'n>, ExpansionReadError> {
+        let call = entry.call;
         let key = Key(entry.record);
         let snapshot = self.snapshot.ok_or_else(|| ExpansionReadError::NoSnapshot { call, key })?;
         if let Some(keys) = self.expansion_keys {
             keys.pin().insert(key);
         }
-        let record = if let Some(cache) = self.expansion_cache {
-            if let Some(cached) = cache.get(key) {
-                cached
-            } else {
-                let bytes = snapshot
-                    .expansion_get(key)
-                    .map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
-                    .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
-                if let Some(cached) = cache.get_or_open(key, bytes, self.cx).map_err(ExpansionReadError::Record)? {
-                    cached
-                } else {
-                    ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record)?
-                }
+        if let Some(record) = self.expansion_cache.and_then(|cache| cache.get(key)) {
+            return Ok(record);
+        }
+        if let Some((first, record)) = self.first_expansion.get() {
+            if key == first {
+                return Ok(record);
             }
-        } else {
-            let bytes = snapshot
-                .expansion_get(key)
-                .map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
-                .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
-            ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record)?
+            if let Some(record) = self.local_expansions.borrow().0.get(&key).copied() {
+                return Ok(record);
+            }
+        }
+        let bytes = snapshot
+            .expansion_get(key)
+            .map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
+            .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
+        if let Some(cache) = self.expansion_cache {
+            if let Some(record) = cache.get_or_open(entry, bytes, self.cx).map_err(ExpansionReadError::Record)? {
+                return Ok(record);
+            }
+        }
+        let record = match ExpansionRecord::open_raw(bytes).map_err(ExpansionReadError::Record)? {
+            OpenedExpansion::Raw(record) => return Ok(record),
+            OpenedExpansion::NeedsDecode => with_scratch_bump(blaze_mem::Tag::Expand, |scratch| {
+                ExpansionRecord::open_into_stretch(bytes, scratch, self.stretch)
+            }).map_err(ExpansionReadError::Record)?,
         };
+        if self.first_expansion.get().is_none() {
+            self.first_expansion.set(Some((key, record)));
+        } else {
+            with alloc = self.stretch.alloc() {
+                self.local_expansions.borrow_mut().0.insert(key, record);
+            }
+        }
+        Ok(record)
+    }
+
+    fn expansion_read(&self, krate: usize, call: ItemKey) -> Result<Option<LoadedExpansion<'n>>, ExpansionReadError> {
+        let Some(entry) = self.expansion_entry(krate, call)? else { return Ok(None) };
+        let record = self.expansion_payload(entry)?;
         let text = entry.text(&record).map_err(ExpansionReadError::Record)?;
         Ok(Some(LoadedExpansion { text, origins: Some((entry.call_part, record.column)) }))
     }
@@ -2501,24 +2639,47 @@ impl<'n> Load<'n> for StoreLoad<'n> {
     }
 
     fn file(&self, krate: usize, path: PackagePath<'_>) -> Option<&'n str> {
-        let at = path.in_package(self.packages.get(krate)?, self.alloc)?;
-        self.texts.read(krate, &at)
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let at = path.in_package(self.packages.get(krate)?, scratch.alloc())?;
+            self.texts.read(krate, &at)
+        })
+    }
+
+    fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>> {
+        self.served(krate, call, self.expansion_read(krate, call))
+    }
+
+    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
+        let entry = self.served(krate, call, self.expansion_entry(krate, call))?;
+        Some(Some(entry.call_part))
     }
 
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, surface: ContentId, syntax: blaze_surface::Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
-        let edition = FileEdition { syntax, blaze };
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let Some(package) = self.packages.get(krate) else { return Ok(None) };
+            let Some(full) = path.in_package(package, scratch.alloc()) else { return Ok(None) };
+            self.file_items_in(krate, index, &full, surface, FileEdition { syntax, blaze }, bump, scratch)
+        })
+    }
+}
+
+impl<'n> StoreLoad<'n> {
+    #[expect(clippy::too_many_arguments, reason = "file identity, expected surface, edition, retained storage and path scratch")]
+    pub(crate) fn file_items_in(
+        &self, krate: usize, index: u32, full: &str, surface: ContentId,
+        edition: FileEdition, bump: Bump<'n>, scratch: ScratchBump<'_>,
+    ) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
-        let Some(full) = path.in_package(package, self.alloc) else { return Ok(None) };
-        let Some(text) = self.texts.read(krate, &full) else { return Ok(None) };
+        let Some(text) = self.texts.read(krate, full) else { return Ok(None) };
         // The outline planner covers checkout sources. The packed libraries and the
         // text-only driver supply immutable texts from which the view is made once.
         let (Some(outlines), Some(real)) = (self.outlines, full.strip_prefix("/0/")) else {
             let package_edition = edition;
-            let edition = package_edition.for_path(&full);
+            let edition = package_edition.for_path(full);
             let checkout = full.strip_prefix("/0/");
             let known_digest = || match checkout {
                 Some(real) => self.digests.and_then(|d| d.checkout_digest(real)),
-                None => self.digests.and_then(|d| d.pack_digest(&full)),
+                None => self.digests.and_then(|d| d.pack_digest(full)),
             };
             if let CratesFrom::ByNeed { own, own_world_at, rest, records } = self.crates {
                 let target = if krate == 0 {
@@ -2536,9 +2697,9 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                         // One bounded, aligned window per cold request. Never read
                         // checkout files speculatively or move JobTexts to a worker.
                         const WINDOW: u32 = 16;
-                        let first = PackFile::new(index, edition, text, digest, surface);
+                        let first = PackFile::new(index, edition, text, digest, surface)?;
                         let start = index - index % WINDOW;
-                        let items = blaze_scope::items_record::ItemsRecord::from_verified(proof, self.alloc);
+                        let items = blaze_scope::items_record::ItemsRecord::from_verified(proof, scratch.alloc());
                         let others = (start..start.saturating_add(WINDOW)).filter_map(|file| {
                             if file == index {
                                 return None;
@@ -2547,10 +2708,10 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                                 Ok(row) => row?,
                                 Err(error) => return Some(Err(error)),
                             };
-                            let path = row.path.in_package(package, self.alloc)?;
+                            let path = row.path.in_package(package, scratch.alloc())?;
                             let digest = self.digests?.pack_digest(&path)?;
                             let text = self.texts.read(krate, &path)?;
-                            Some(Ok(PackFile::new(file, package_edition.for_path(&path), text, digest, row.surface)))
+                            Some(PackFile::new(file, package_edition.for_path(&path), text, digest, row.surface))
                         });
                         cache.outline_window(cx, snapshot, world_at, proof.key(), core::iter::once(Ok(first)).chain(others))?;
                     }
@@ -2569,16 +2730,23 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
             // Opened crates have no ScopeRecords singleflight table. Their
             // reader can still borrow verified columns from its own snapshot.
+            let known = known_digest();
+            let file_digest = || ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
+            let digest = known.unwrap_or_else(file_digest);
             let stored = if let Some(snapshot) = self.snapshot {
-                let digest = known_digest().unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
-                let request = PackFile::new(index, edition, text, digest, surface);
+                let request = PackFile::new(index, edition, text, digest, surface)?;
                 request.stored(snapshot)?.map(|bytes| bytes.open(index, digest, surface)).transpose()?
             } else {
                 None
             };
             let built = match stored {
                 Some((surface, view)) => CurrentFile { text, surface, view },
-                None => CurrentFile::from_text_with_edition(index, text, edition.syntax, edition.blaze, self.bump)?,
+                None => {
+                    // Pack keys use plain BLAKE3. A freshly outlined CurrentFile
+                    // needs the domain-separated FileItemsId, as in from_text_with_edition.
+                    let file_id = if checkout.is_none() && known.is_some() { file_digest() } else { digest };
+                    outline_current_file(index, text, edition, file_id, scratch, self.stretch)?
+                }
             };
             let mut cache = self.opened_file_items.borrow_mut();
             if cache.0.len() < MOST_OPENED_FILE_ITEMS {
@@ -2588,7 +2756,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
             return Ok(Some(built));
         };
-        let one = crate::job_texts::checkout_outline(outlines, real, Some(edition.byte()), self.alloc)
+        let one = crate::job_texts::checkout_outline(outlines, real, Some(edition.byte()), scratch.alloc())
             .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline", why: OpenRefusal::Found })?;
         if one.edition != edition.byte() {
             return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition", why: OpenRefusal::Found });
@@ -2606,10 +2774,6 @@ impl<'n> Load<'n> for StoreLoad<'n> {
         if found != expected { return Err(stale(expected, found)); }
         Ok(Some(CurrentFile { text, surface, view }))
     }
-
-    fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>> {
-        self.served(krate, call, self.expansion_read(krate, call))
-    }
 }
 
 #[cfg(test)]
@@ -2617,7 +2781,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
 mod origins_parts_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Piece 6's proof: crates solved in memory, their sections written as names.rs `run`
     //! writes them (`sections::write`), read back through [`StoreLoad`] under `Records`: every
     //! answer about every item equals the in-memory names' (the comparison of blaze-ladder's
@@ -2627,7 +2791,19 @@ mod tests {
     //!
     //! Prints `front load: N items equal over the store`.
 
-    use super::*;
+    use super::{
+        Alloc, Bump, CachedPackFileItems, CliError, CrateItemKey, CrateRecords, CratesFrom, Cx,
+        Deadline, ExpansionEntry, ExpansionReadError, ExpansionRecord, ExpansionRecordsError,
+        FileEdition, HeadsSnaps, InFlightGuard, Input, ItemKey, ItemsRecordError, Key, Load,
+        LoadError, MOST_CACHED_EXPANSIONS, MOST_CACHED_EXPANSION_BYTES, Monotonic, Name,
+        OpenedExpansion, OwnedPackRecord, PackFile, PackOutlineKey, PackagePath, SLOT_CONTENDED,
+        SLOT_EMPTY, SLOT_IN_FLIGHT, SLOT_READY, ScopeRecords, SharedExpansionCache,
+        SharedPackOutlines, SingleflightSlot, SlotBuild, SlotGot, SourceTexts, Store, StoreLoad,
+        StoreSnapshot, Unopened, Unserved, Waited, crate_records, is_lang_crate_name,
+        lang_places_of, pack_edition, pack_file_items_head, pack_file_items_key,
+        pack_file_items_key_with_producer, pack_file_items_key_with_producer_and_version,
+        pack_payload, read_crate, release_slot, sections, wait_slot_in_flight,
+    };
     use blaze_drive::Kind;
     use blaze_ids::ContentId;
     use blaze_ladder::front2::source::{Log, NamesSource, Records};
@@ -2673,7 +2849,7 @@ mod tests {
         }
     }
 
-    pub(super) fn solved() -> Names<'static> {
+    pub(crate) fn solved() -> Names<'static> {
         let inputs = [input("app", "/0/app/lib.rs", &[("lib", 1)]), input("lib", "/1/lib/lib.rs", &[])];
         let sysroot = Sysroot::default();
         let names = blaze_scope::resolve::resolve_crates(&inputs, sysroot, &Files, &blaze_scope::task::Serial, blaze_own::testing::bump());
@@ -2706,7 +2882,7 @@ mod tests {
         let source = engine_tasks::edition_source(expect, edition);
         let mut outlines = [engine_tasks::Outlined {
             name, edition, source, outline_source: engine_tasks::outline_source(source, flags, false),
-            path: Vec::from_slice_in(slot.as_bytes(), heap.shared()), made: Ok(made),
+            path: engine_tasks::Outlined::path_in(slot, flags, heap.shared()), made: Ok(made),
         }];
         let changed = "pub fn changed() {}\n";
         root.publish(&cx, &path, Content::bytes(changed.as_bytes()), Durable::No).expect("mutate checkout");
@@ -2760,6 +2936,10 @@ mod tests {
     /// The same solved directory can be read against a complete generation or one with
     /// its expansion puts deliberately omitted.
     pub(super) fn kept(names: &Names<'_>, texts: bool) -> crate::store::SharedSnapshot {
+        kept_with_extra(names, texts, None)
+    }
+
+    fn kept_with_extra(names: &Names<'_>, texts: bool, extra: Option<&[u8]>) -> crate::store::SharedSnapshot {
         use crate::store::{CommandStore, Facts, Home};
         let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
@@ -2776,11 +2956,15 @@ mod tests {
                 }
             }
         }
+        if let Some(bytes) = extra {
+            let key = Key(blaze_scope::expansion_records::record_key(bytes));
+            store.put_record(&cx, key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &[], bytes).expect("the extra expansion put");
+        }
         store.commit_for_body_reads().expect("the committed test snapshot")
     }
 
     /// Each crate's `CrateScope` payload as names.rs `run` writes it.
-    pub(super) fn payloads(names: &Names<'_>) -> std::vec::Vec<blaze_own::Vec<u8, std::alloc::Global>> {
+    pub(super) fn payloads(names: &Names<'_>) -> std::vec::Vec<blaze_own::Box<[u8], std::alloc::Global>> {
         let g = Alloc::global();
         let mut out = std::vec::Vec::new();
         for c in names.crates().iter() {
@@ -2948,9 +3132,9 @@ mod tests {
             let parts = sections::sections(payload).unwrap_or_else(|e| panic!("{e}"));
             parts.names.len() + parts.items.len() + parts.expansions.len()
         }).sum();
-        assert_eq!(in_place.records, keys.len() as u64);
+        assert_eq!(in_place.records, u64::try_from(keys.len()).expect("crate count"));
         assert_eq!(in_place.copied, 0, "in place: a byte counted copied");
-        assert_eq!(copying.copied, sections as u64, "CONTROL: the copying route's copy is counted, every section byte");
+        assert_eq!(copying.copied, u64::try_from(sections).expect("section byte count"), "CONTROL: the copying route's copy is counted, every section byte");
         println!("engine records: {} crates opened in place ({} bytes, 0 copied) and by copying ({} copied)", keys.len(), in_place.bytes, copying.copied);
     }
 
@@ -3038,7 +3222,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("the three crates' names: {e:?}"));
         let names: &'static Names<'static> = std::boxed::Box::leak(std::boxed::Box::new(names));
         let keys: std::vec::Vec<CrateItemKey> = names.crates().iter().map(|c| c.key).collect();
-        let payloads: &'static [blaze_own::Vec<u8, std::alloc::Global>] = std::vec::Vec::leak(payloads(names));
+        let payloads: &'static [blaze_own::Box<[u8], std::alloc::Global>] = std::vec::Vec::leak(payloads(names));
         let g = Alloc::global();
         // The readers in the command's order (body_types.rs `prepare`): the owner, then its
         // dependencies, then the sysroot's crates; here app, core, std, not the world's order.
@@ -3072,17 +3256,17 @@ mod tests {
     #[test]
     fn pack_file_items_key_moves_when_items_record_version_changes() {
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, b"pub fn versioned() -> u32 { 1 }\n");
-        let current = pack_file_items_key(Edition::E2024, digest);
+        let current = pack_file_items_key(0, Edition::E2024, digest).expect("pack key");
         let explicit = pack_file_items_key_with_producer_and_version(
             Edition::E2024,
             digest,
-            crate::producers::pack_file_items_source(),
+            crate::producers::pack_file_items_source().expect("pack producer"),
             blaze_scope::items_record::VERSION,
         );
         let bumped = pack_file_items_key_with_producer_and_version(
             Edition::E2024,
             digest,
-            crate::producers::pack_file_items_source(),
+            crate::producers::pack_file_items_source().expect("pack producer"),
             blaze_scope::items_record::VERSION + 1,
         );
         assert_eq!(current, explicit, "pack_file_items_key must bind items_record::VERSION");
@@ -3090,8 +3274,8 @@ mod tests {
 
         let strict = FileEdition::of_package(edition::PackageEdition::of_manifest("blaze-2026.11").unwrap());
         let next = FileEdition::of_package(edition::PackageEdition::of_manifest("blaze-2027").unwrap());
-        let strict_key = pack_file_items_key(strict, digest);
-        let next_key = pack_file_items_key(next, digest);
+        let strict_key = pack_file_items_key(0, strict, digest).expect("pack key");
+        let next_key = pack_file_items_key(0, next, digest).expect("pack key");
         assert_ne!(current, strict_key);
         assert_ne!(current, next_key);
         assert_ne!(strict_key, next_key);
@@ -3099,7 +3283,7 @@ mod tests {
         let newer = FileEdition::from(Edition::E2024).for_path("mixed.bl");
         assert_eq!(older.byte(), newer.byte());
         assert_ne!(pack_edition(older), pack_edition(newer));
-        assert_ne!(pack_file_items_key(older, digest), pack_file_items_key(newer, digest));
+        assert_ne!(pack_file_items_key(0, older, digest).expect("pack key"), pack_file_items_key(0, newer, digest).expect("pack key"));
     }
 
     #[test]
@@ -3112,9 +3296,9 @@ mod tests {
         let other_text = "pub fn add(a: u64, b: u64) -> u64 { a.wrapping_sub(b) }\n";
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
         let other_digest = ContentId::of(crate::sweep::FILE_DOMAIN, other_text.as_bytes());
-        let k2021 = pack_file_items_key(Edition::E2021, digest);
-        let k2024 = pack_file_items_key(Edition::E2024, digest);
-        let k_other = pack_file_items_key(Edition::E2021, other_digest);
+        let k2021 = pack_file_items_key(0, Edition::E2021, digest).expect("pack key");
+        let k2024 = pack_file_items_key(0, Edition::E2024, digest).expect("pack key");
+        let k_other = pack_file_items_key(0, Edition::E2021, other_digest).expect("pack key");
         let k_old_producer = pack_file_items_key_with_producer(Edition::E2021, digest, [0x11; 32]);
         let k_new_producer = pack_file_items_key_with_producer(Edition::E2021, digest, [0x22; 32]);
         assert_ne!(k2021, k2024, "pack FileItems CAS key must distinguish editions (rule 21)");
@@ -3125,13 +3309,13 @@ mod tests {
         );
         assert_eq!(
             k2021,
-            pack_file_items_key_with_producer(Edition::E2021, digest, crate::producers::pack_file_items_source()),
+            pack_file_items_key_with_producer(Edition::E2021, digest, crate::producers::pack_file_items_source().expect("pack producer")),
             "pack_file_items_key must bind pack_file_items_source()"
         );
         let k_bumped_items_ver = pack_file_items_key_with_producer_and_version(
             Edition::E2021,
             digest,
-            crate::producers::pack_file_items_source(),
+            crate::producers::pack_file_items_source().expect("pack producer"),
             blaze_scope::items_record::VERSION + 1,
         );
         assert_ne!(
@@ -3145,7 +3329,7 @@ mod tests {
         let encode = |k| {
             let head = pack_file_items_head(k, digest, surface, raw.len(), alloc);
             assert_eq!(head.len() % blaze_drive::record::PAYLOAD_ALIGN, 0, "record head must be 16-aligned");
-            let mut buf = Vec::with_capacity_in(head.len() + raw.len(), shared);
+            let mut buf = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + raw.len(), shared.local());
             buf.extend_from_slice(&head);
             buf.extend_from_slice(&raw);
             buf
@@ -3173,12 +3357,12 @@ mod tests {
             .open(0, digest, surface).expect("repeat zero-copy open");
         assert_eq!(snapshot.pack_validations(), 1);
         let head = pack_file_items_head(k2021, digest, surface, raw.len(), alloc);
-        let owned = OwnedPackRecord::from_record(&head, &raw, shared);
+        let owned = OwnedPackRecord::from_record(0, &head, &raw, shared).expect("pack record");
         for _ in 0..3 {
             assert_eq!(owned.file_items(0).expect("owned pack").file(), digest);
         }
         assert_eq!(owned.check.validations(), 1);
-        let truncated = OwnedPackRecord::from_record(&head, &raw[..blaze_format::HEADER_LEN], shared);
+        let truncated = OwnedPackRecord::from_record(0, &head, &raw[..blaze_format::HEADER_LEN], shared).expect("pack record");
         assert!(matches!(truncated.file_items(0), Err(ItemsRecordError::FileItemsRead { .. })));
         assert_eq!(truncated.check.validations(), 1);
 
@@ -3235,14 +3419,14 @@ mod tests {
         assert_ne!(stale_surface, fresh_surface, "control stale surface must differ from current surface");
 
         let old_producer = [0x01; 32];
-        assert_ne!(old_producer, crate::producers::pack_file_items_source());
+        assert_ne!(old_producer, crate::producers::pack_file_items_source().expect("pack producer"));
         let stale_key = pack_file_items_key_with_producer(Edition::E2024, digest, old_producer);
-        let current_key = pack_file_items_key(Edition::E2024, digest);
+        let current_key = pack_file_items_key(0, Edition::E2024, digest).expect("pack key");
         assert_ne!(stale_key, current_key, "prior producer key must not collide with current key");
 
         let encode_with_surface = |key: Key, surface: ContentId| {
             let head = pack_file_items_head(key, digest, surface, raw.len(), alloc);
-            let mut buf = Vec::with_capacity_in(head.len() + raw.len(), shared);
+            let mut buf = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + raw.len(), shared.local());
             buf.extend_from_slice(&head);
             buf.extend_from_slice(&raw);
             buf
@@ -3297,8 +3481,148 @@ mod tests {
     }
 
     #[test]
+    fn linked_drop_with_reaches_the_lang_index() {
+        // The library deliberately shares a name with an excluded toolchain support crate.
+        struct Graph;
+        impl blaze_world::crate_list::CrateGraph<'static> for Graph {
+            fn len(&self) -> usize { 2 }
+            fn name(&self, at: usize) -> &'static str { ["app", "libc"][at] }
+            fn side(&self, _: usize) -> blaze_world::Side { blaze_world::Side::Target }
+            fn proc_macro(&self, _: usize) -> bool { false }
+            fn toolchain(&self, _: usize) -> bool { false }
+            fn member_package(&self, at: usize) -> Option<&'static str> { (at == 0).then_some("app") }
+            fn refused(&self, _: usize) -> bool { false }
+            fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+                (at == 0).then_some(1).into_iter()
+            }
+            fn sysroot(&self) -> [Option<usize>; 5] { [None; 5] }
+        }
+        struct Sources;
+        impl<'a> SourceTexts<'a> for Sources {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                match path {
+                    "/0/app/lib.rs" => Some("#![no_core]\n"),
+                    "/1/lib/lib.rs" => Some("#![no_core]\n#[blaze::drop_with] pub trait DropWith<C> {}"),
+                    _ => None,
+                }
+            }
+        }
+        let inputs = [input("app", "/0/app/lib.rs", &[("libc", 1)]), input("libc", "/1/lib/lib.rs", &[])];
+        let bump = blaze_own::testing::bump();
+        let names = blaze_scope::resolve::resolve_crates(&inputs, Sysroot::default(), &Sources, &blaze_scope::task::Serial, bump)
+            .expect("linked names");
+        let scope = blaze_world::check_scope::check_scope_in(&Graph, 0, true, bump.alloc()).expect("scope");
+        let mut places = blaze_run::guarded::GuardedVec::with_capacity_in(inputs.len(), bump.alloc());
+        lang_places_of(&scope, &Graph, |place| places.push(place));
+        assert_eq!(places.as_slice(), &[0, 1]);
+        let index = blaze_ladder::front2::index::Index::from_source_in(&names, places.as_slice(), bump.alloc()).expect("lang index");
+        assert!(index.lang("blaze_drop_with").is_some());
+    }
+
+    #[test]
+    fn workspace_shadows_only_the_matching_pinned_lang_provider() {
+        use blaze_ladder::front2::index::Index;
+        use blaze_world::crate_list::CrateGraph;
+
+        #[derive(Clone, Copy)]
+        struct Graph {
+            lib: &'static str,
+            package: &'static str,
+            app_deps: &'static [usize],
+            extra_pinned: bool,
+        }
+        impl CrateGraph<'static> for Graph {
+            fn len(&self) -> usize { 5 }
+            fn name(&self, at: usize) -> &'static str { ["app", self.lib, self.lib, self.lib, "bridge"][at] }
+            fn side(&self, _: usize) -> blaze_world::Side { blaze_world::Side::Target }
+            fn proc_macro(&self, _: usize) -> bool { false }
+            fn toolchain(&self, at: usize) -> bool { at == 1 || (at == 3 && self.extra_pinned) }
+            fn member_package(&self, at: usize) -> Option<&'static str> {
+                [Some("app"), None, Some(self.package), (!self.extra_pinned).then_some(self.package), Some("bridge")][at]
+            }
+            fn refused(&self, _: usize) -> bool { false }
+            fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+                [self.app_deps, &[], &[1], &[], &[2]][at].iter().copied()
+            }
+            fn sysroot(&self) -> [Option<usize>; 5] {
+                [None, None, None, None, (self.lib == "bstd").then_some(1)]
+            }
+        }
+        struct Sources;
+        impl<'a> SourceTexts<'a> for Sources {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                if matches!(path, "/0/app/lib.rs" | "/0/bridge/lib.rs") {
+                    return Some("");
+                }
+                matches!(path, "/62/crates/blaze-own/src/lib.rs" | "/0/crates/blaze-own/src/lib.rs" | "/2/crates/blaze-own/src/lib.rs")
+                    .then_some("#![no_core]\n#[blaze::drop_with] pub trait DropWith<C> {}\n#[lang = \"blaze_soa\"] pub struct Soa<C>(C);")
+            }
+        }
+        let mut pinned = input("blaze_own", "/62/crates/blaze-own/src/lib.rs", &[]);
+        pinned.key = CrateItemKey(ContentId::of("blaze-cli front load test crate", b"pinned blaze_own"));
+        let mut extra = input("blaze_own", "/2/crates/blaze-own/src/lib.rs", &[]);
+        extra.key = CrateItemKey(ContentId::of("blaze-cli front load test crate", b"extra blaze_own"));
+        let inputs = [
+            input("app", "/0/app/lib.rs", &[("pinned", 1), ("blaze_own", 2)]),
+            pinned,
+            input("blaze_own", "/0/crates/blaze-own/src/lib.rs", &[]),
+            extra,
+            input("bridge", "/0/bridge/lib.rs", &[("blaze_own", 2)]),
+        ];
+        let bump = blaze_own::testing::bump();
+        let names = blaze_scope::resolve::resolve_crates(&inputs, Sysroot::default(), &Sources, &blaze_scope::task::Serial, bump)
+            .expect("distinct shelf and workspace records");
+        let select = |graph: Graph, owner, expected: &[usize]| {
+            let scope = blaze_world::check_scope::check_scope_in(&graph, owner, false, bump.alloc()).expect("scope");
+            let mut places = blaze_own::FixedVec::<usize, 5>::new();
+            lang_places_of(&scope, &graph, |place| places.push(place).expect("one place per reader"));
+            assert_eq!(places.as_slice(), expected);
+            // Resolved names use world indices, whereas the records path uses reader positions.
+            for place in places.iter_mut() {
+                *place = scope.readers()[*place].0;
+            }
+            places
+        };
+        let index = |graph, owner, expected: &[usize]| {
+            let places = select(graph, owner, expected);
+            Index::from_source_in(&names, places.as_slice(), bump.alloc())
+        };
+        let own = Graph { lib: "blaze_own", package: "blaze-own", app_deps: &[1, 2], extra_pinned: false };
+        for (lib, package) in [("bstd", "blaze-std"), ("blaze_machine", "blaze-machine")] {
+            let graph = Graph { lib, package, ..own };
+            assert_eq!(select(graph, 0, &[0, 2]).as_slice(), &[0, 2]);
+        }
+        // A different package can export the same library name. Both declarations must reach the index.
+        let Err(conflict) = index(Graph { package: "unrelated", ..own }, 0, &[0, 1, 2]) else {
+            panic!("unrelated DropWith declarations must conflict");
+        };
+        assert_eq!(conflict.name, "blaze_drop_with");
+        assert_ne!(conflict.first, conflict.second);
+        let shelf = index(Graph { app_deps: &[1], ..own }, 0, &[0, 1]).expect("shelf alone");
+        assert_eq!(shelf.lang("blaze_drop_with"), Some(conflict.first));
+        for linked in [
+            index(own, 0, &[0, 2]),
+            index(own, 2, &[0]),
+            index(Graph { app_deps: &[1, 4], ..own }, 0, &[0, 2, 3]),
+        ] {
+            let linked = linked.expect("self-build");
+            assert_eq!(linked.lang("blaze_drop_with"), Some(conflict.second));
+            assert_ne!(linked.lang("blaze_soa").expect("member Soa"), shelf.lang("blaze_soa").expect("pinned Soa"));
+        }
+        for duplicate in [
+            index(Graph { app_deps: &[1, 2, 3], ..own }, 0, &[0, 2, 3]),
+            index(Graph { app_deps: &[1, 3], extra_pinned: true, ..own }, 0, &[0, 1, 2]),
+            index(Graph { app_deps: &[1, 2, 3], extra_pinned: true, ..own }, 0, &[0, 1, 2, 3]),
+        ] {
+            let Err(twice) = duplicate else { panic!("same-side duplicates must conflict") };
+            assert_eq!(twice.name, "blaze_drop_with");
+            assert_ne!(twice.first, twice.second);
+        }
+    }
+
+    #[test]
     fn lang_crate_filter_keeps_sysroot_and_skips_pure_toolchain_deps() {
-        for keep in ["core", "alloc", "std", "bstd", "blaze_std", "panic_unwind", "panic_abort"] {
+        for keep in ["core", "alloc", "std", "bstd", "blaze_std", "blaze_own", "panic_unwind", "panic_abort"] {
             assert!(is_lang_crate_name(keep), "`{keep}` must be kept as a lang/incoherent crate");
         }
         for skip in [
@@ -3350,7 +3674,7 @@ mod tests {
                 payload.len(),
                 g,
             );
-            let mut whole = Vec::with_capacity_in(head.len() + payload.len(), g);
+            let mut whole = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + payload.len(), g);
             whole.extend_from_slice(&head);
             whole.extend_from_slice(payload);
             blaze_scope::resolve::aligned(&whole, bump)
@@ -3395,7 +3719,7 @@ mod tests {
         let text = "pub fn surface_guard(x: u32) -> u32 { x + 7 }\n";
         let ed = Edition::E2021;
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-        let cas_key = pack_file_items_key(ed, digest);
+        let cas_key = pack_file_items_key(0, ed, digest).expect("pack key");
         let outline = blaze_zir::file_items::outline(text, ed, alloc);
         let real_surface = outline.surface();
         let stale_surface = ContentId([0x5C; 32]);
@@ -3404,7 +3728,7 @@ mod tests {
 
         let make_record = |surface: ContentId| {
             let head = pack_file_items_head(cas_key, digest, surface, raw.len(), alloc);
-            let mut buf = Vec::with_capacity_in(head.len() + raw.len(), alloc);
+            let mut buf = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + raw.len(), alloc);
             buf.extend_from_slice(&head);
             buf.extend_from_slice(&raw);
             buf
@@ -3518,7 +3842,7 @@ mod tests {
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 95 }, heap.alloc()).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, heap.alloc()).expect("command store");
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-        let key = pack_file_items_key(Edition::E2021, digest);
+        let key = pack_file_items_key(0, Edition::E2021, digest).expect("pack key");
         for warm in [false, true] {
             let snapshot = if warm {
                 StoreSnapshot::from_lent(&lent).expect("committed snapshot")
@@ -3547,7 +3871,7 @@ mod tests {
             scope.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| true)
                 .expect("retain checkout outline");
             lent.commit().expect("commit launch");
-            let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
+            let root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{launch:x}"));
             assert!(lent.root_named(root.as_str()).is_some());
             assert!(lent.root_named(crate::store::roots::RootName::toolchain(toolchain).as_str()).is_none());
         }
@@ -3610,7 +3934,7 @@ mod tests {
         let make = |file, edition, text: &'static str| {
             let surface = blaze_zir::file_items::outline(text, edition, alloc).surface();
             let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-            PackFile::new(file, edition.into(), text, digest, surface)
+            PackFile::new(file, edition.into(), text, digest, surface).expect("pack file")
         };
         let a = make(0, Edition::E2021, "pub fn a() -> u32 { 1 }");
         let b = make(1, Edition::E2021, "pub fn b() -> u32 { 2 }");
@@ -3629,13 +3953,13 @@ mod tests {
             let bytes = |scope: &ScopeRecords<'_>| {
                 let slot = scope.pack_outlines.node_for(key, None).expect("file slot");
                 let record = slot.slot.get().and_then(CachedPackFileItems::owned_record).expect("owned cold bytes");
-                Vec::from_slice_in(record.record_bytes().expect("encoded record"), heap.shared())
+                blaze_run::guarded::GuardedVec::from_slice_in(record.record_bytes().expect("encoded record"), heap.alloc())
             };
             assert_eq!(bytes(&serial).as_slice(), bytes(&parallel).as_slice());
         }
         parallel.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false).expect("publish outlines");
         lent.commit().expect("commit run 1 records and root");
-        let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
+        let root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{launch:x}"));
         for run in 2..=3 {
             let snapshot = StoreSnapshot::from_lent(&lent).expect("fresh committed snapshot");
             assert!(lent.root_named(root.as_str()).is_some());
@@ -3662,7 +3986,7 @@ mod tests {
         // A second launch can hit the same two immutable records before it
         // has rooted either one. Each disjoint demand must extend its reach.
         let other = ContentId([47; 32]);
-        let other_root = bstd::mem::format_in!(cx.frame(), "pack.{other:x}");
+        let other_root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{other:x}"));
         for file in [a, b] {
             let before = lent.root_named(other_root.as_str());
             let scope = ScopeRecords::for_run(&snapshot, 1, heap);
@@ -3766,13 +4090,113 @@ mod tests {
         let conflict = ScopeRecords::for_run(&empty, 1, heap);
         let alias = PackFile { key: a.key, ..b };
         conflict.pack_outlines.outline_window(&cx, &empty, 0, krate, [Ok(a), Ok(alias)].into_iter()).expect("planted collision");
-        assert!(matches!(
-            conflict.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false),
-            Err(CliError::Start(crate::engine_start::StartError::PackConflict { key })) if key == a.key
-        ));
+        let error = conflict.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false)
+            .expect_err("conflicting outlines");
+        assert!(matches!(&error, CliError::Start(crate::engine_start::StartError::PackConflict { key }) if *key == a.key));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let pending = conflict.pack_outlines.journal.as_ref().expect("journal").read();
         assert_eq!(pending.dirty.len(), 2);
         assert_eq!(pending.pins.len(), 2);
+    }
+
+    #[test]
+    fn singleflight_cancellation_and_deadline_leave_the_builder_in_charge() {
+        use core::cell::Cell;
+        use core::sync::atomic::{AtomicU64, Ordering};
+        let state = AtomicU64::new(SLOT_IN_FLIGHT);
+        let cancelled = Cell::new(false);
+        let stopped = || cancelled.get();
+        assert!(wait_slot_in_flight("cancelled", &state, None, &mut None, Some(&stopped), |_, _, _, _, _| {
+            cancelled.set(true);
+            Ok(Waited::Deadline)
+        }).is_err());
+        assert!(wait_slot_in_flight("expired", &state, None, &mut None, None, |_, _, _, _, _| Ok(Waited::Deadline)).is_err());
+        assert_eq!(state.load(Ordering::Acquire), SLOT_CONTENDED);
+        drop(InFlightGuard { state: &state, published: false });
+        assert_eq!(state.load(Ordering::Acquire), SLOT_EMPTY);
+        let slot = SingleflightSlot::<u32>::new();
+        let got = slot.get_or_try_make::<(), _>("cancelled retry", None, Some(&stopped),
+            || panic!("cancelled waiter became builder"), |_| "stopped");
+        assert!(matches!(got, Err("stopped")));
+
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let clock = io.need_clock().expect("clock");
+        let mut expired = Some((Monotonic::new(), Some(Deadline::PASSED)));
+        state.store(SLOT_IN_FLIGHT, Ordering::Release);
+        assert!(wait_slot_in_flight("reclaimed", &state, Some(&clock), &mut expired, None,
+            |_, _, _, _, _| panic!("another builder renewed the wait")).is_err());
+    }
+
+    #[test]
+    fn singleflight_wakes_parked_peers_and_rechecks_a_late_park() {
+        use core::sync::atomic::{AtomicU64, Ordering::Acquire};
+        use blaze_sim::{Broke, Config};
+        // Model the kernel queue at the compare-and-park boundary. No thread
+        // has to reach a barrier before another thread can finish the test.
+        blaze_sim::control(Config::cases(32), false, true, "stranded peer", |tape, wake_one| {
+            let state = AtomicU64::new(SLOT_IN_FLIGHT);
+            let published = tape.below(2, "publish or abandon") == 1;
+            let mut spurious = tape.below(5, "early wakes");
+            let mut parked = 2 + tape.below(7, "already parked peers");
+            let mut released = false;
+            let done = wait_slot_in_flight("late park", &state, None, &mut None, None, |_, word, expected, _, _| {
+                assert_eq!(word.load(Acquire), SLOT_CONTENDED);
+                assert_eq!(u64::from(expected), SLOT_CONTENDED);
+                if spurious > 0 {
+                    spurious -= 1;
+                } else {
+                    release_slot(word, published, |at| {
+                        assert!(core::ptr::eq(at, word));
+                        parked = if wake_one { parked - 1 } else { 0 };
+                    });
+                    released = true;
+                    // The last peer reaches the kernel after the broadcast.
+                    assert_ne!(word.load(Acquire), u64::from(expected));
+                }
+                Ok(Waited::Ready(()))
+            });
+            assert!(done.is_ok() && released);
+            assert_eq!(state.load(Acquire), if published { SLOT_READY } else { SLOT_EMPTY });
+            if parked != 0 {
+                return Err(Broke::Oracle("stranded peer".into()));
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn singleflight_retries_after_error_or_uncached_return() {
+        use core::sync::atomic::Ordering::Acquire;
+        for (case, result) in [(0, Err("error")), (1, Ok(SlotBuild::Uncached(()))), (2, Ok(SlotBuild::Publish(7)))] {
+            let slot = SingleflightSlot::new();
+            let got = slot.get_or_try_make("builder", None, None, || {
+                assert!(wait_slot_in_flight("peer", &slot.state, None, &mut None, None, |_, _, _, _, _| Ok(Waited::Deadline)).is_err());
+                assert_eq!(slot.state.load(Acquire), SLOT_CONTENDED);
+                result
+            }, |_| "timeout");
+            assert!(matches!((case, got),
+                (0, Err("error")) | (1, Ok(SlotGot::Uncached(()))) | (2, Ok(SlotGot::Cached(&7)))
+            ));
+            let expected = if case == 2 { 7 } else { 9 };
+            assert_eq!(*slot.get_or_init("retry", None, || 9).expect("retry"), expected);
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn singleflight_unwind_releases_a_contended_slot() {
+        use core::sync::atomic::Ordering::Acquire;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let slot = SingleflightSlot::<u32>::new();
+        let mut contended = false;
+        let result = catch_unwind(AssertUnwindSafe(|| slot.get_or_init("panic", None, || {
+            let done = wait_slot_in_flight("peer", &slot.state, None, &mut None, None, |_, _, _, _, _| Ok(Waited::Deadline));
+            contended = done.is_err() && slot.state.load(Acquire) == SLOT_CONTENDED;
+            panic!("builder unwind")
+        })));
+        assert!(contended && result.is_err());
+        assert_eq!(slot.state.load(Acquire), SLOT_EMPTY);
+        assert_eq!(*slot.get_or_init("retry", None, || 9).expect("retry"), 9);
     }
 
     /// Singleflight concurrency proof (Wave 5-L2): 8 threads racing on the exact same cold pack
@@ -3822,65 +4246,70 @@ mod tests {
         let outline_calls_ref = &outline_calls;
         let arrived_ref = &arrived;
 
-        let mut results: Vec<(ContentId, ContentId, usize, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::with_capacity_in(THREADS, shared_alloc);
+        let mut results =
+            blaze_run::guarded::GuardedVec::with_capacity_in(THREADS, shared_alloc.local());
         io.with_test_workers(
             core::num::NonZeroU32::new(u32::try_from(THREADS + 1).expect("worker count fits u32")).expect("nonzero"),
             |pool_cx| {
                 let scope = pool_cx.scope();
-                let mut handles = Vec::with_capacity_in(THREADS, shared_alloc);
+                let mut handles = with alloc = alloc { blaze_own::cap::Vec::with_capacity(THREADS) };
+                let mut spawned = Ok(());
                 for _ in 0..THREADS {
-                    handles.push(
-                        scope
-                            .must_overlap(
-                                "singleflight test worker",
-                                bstd::mem::TASK_FRAME,
-                                move |_wcx: &bstd::Cx| -> Result<_, core::convert::Infallible> {
-                                    arrived_ref.fetch_add(1, Ordering::AcqRel);
-                                    bstd::sync::SpinWait::until("singleflight test start gate", || {
-                                        arrived_ref.load(Ordering::Acquire) == THREADS
-                                    });
-                                    let frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                                    let erased = blaze_own::Erased::new(&frame);
-                                    let hit = shared_ref
-                                        .get_or_outline_with_hook(
-                                            snap_ref,
-                                            3,
-                                            7,
-                                            expected_surface,
-                                            ed,
-                                            text,
-                                            None,
-                                            false,
-                                            None,
-                                            None,
-                                            erased.bump(),
-                                            &|| {
-                                                outline_calls_ref.fetch_add(1, Ordering::SeqCst);
-                                                // Give peers time to arrive and contend on `SLOT_IN_FLIGHT`.
-                                                let mut spin = bstd::sync::SpinWait::new();
-                                                while spin.spin() {}
-                                            },
-                                        )
-                                        .expect("must return Some")
-                                        .expect("singleflight outline must succeed");
-                                    let record = hit
-                                        .entry
-                                        .and_then(CachedPackFileItems::owned_record)
-                                        .expect("an owned FileItems record");
-                                    assert_eq!(record.check.validations(), 1);
-                                    let bytes = record.file_items_bytes().expect("owned FileItems bytes must be present");
-                                    let copied = Vec::from_slice_in(bytes, shared_alloc);
-                                    Ok((hit.current.surface, hit.current.view.file(), hit.current.view.len(), copied))
-                                },
-                            )
-                            .expect("8 workers must overlap in test pool"),
-                    );
+                    match scope.must_overlap(
+                        "singleflight test worker",
+                        bstd::mem::TASK_FRAME,
+                        move |_wcx: &bstd::Cx| -> Result<_, core::convert::Infallible> {
+                            arrived_ref.fetch_add(1, Ordering::AcqRel);
+                            bstd::sync::SpinWait::until("singleflight test start gate", || {
+                                arrived_ref.load(Ordering::Acquire) >= THREADS
+                            });
+                            let frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+                            let erased = blaze_own::Erased::new(&frame);
+                            let hit = shared_ref
+                                .get_or_outline_with_hook(
+                                    snap_ref,
+                                    3,
+                                    7,
+                                    expected_surface,
+                                    ed,
+                                    text,
+                                    None,
+                                    false,
+                                    None,
+                                    None,
+                                    erased.bump(),
+                                    &|| {
+                                        outline_calls_ref.fetch_add(1, Ordering::SeqCst);
+                                        // Give peers time to arrive and contend on `SLOT_IN_FLIGHT`.
+                                        let mut spin = bstd::sync::SpinWait::new();
+                                        while spin.spin() {}
+                                    },
+                                )
+                                .expect("must return Some")
+                                .expect("singleflight outline must succeed");
+                            let record = hit
+                                .entry
+                                .and_then(CachedPackFileItems::owned_record)
+                                .expect("an owned FileItems record");
+                            assert_eq!(record.check.validations(), 1);
+                            let bytes = record.file_items_bytes().expect("owned FileItems bytes must be present");
+                            let copied = blaze_own::Box::from_slice_in(bytes, shared_alloc);
+                            Ok((hit.current.surface, hit.current.view.file(), hit.current.view.len(), copied))
+                        },
+                    ) {
+                        Ok(handle) => with alloc = alloc { handles.push(handle); },
+                        Err(why) => {
+                            // Release peers even if a late worker has yet to increment the counter.
+                            arrived_ref.store(THREADS, Ordering::Release);
+                            spawned = Err(why);
+                            break;
+                        }
+                    }
                 }
-                for handle in handles {
-                    results.push(handle.join(pool_cx).expect("worker task must not panic"));
-                }
+                handles.as_mut_slice().reverse();
+                handles.drop_with_fn(alloc, |handle| results.push(handle.join(pool_cx)));
                 scope.join(pool_cx).expect("singleflight test scope must join");
+                spawned.expect("8 workers must overlap in test pool");
             },
         );
 
@@ -3890,11 +4319,12 @@ mod tests {
             "8 concurrent workers requesting the same cold pack file must outline it exactly once"
         );
         assert_eq!(results.len(), THREADS);
-        for (idx, (surface, file_digest, items_len, raw_bytes)) in results.iter().enumerate() {
+        for (idx, result) in results.iter().enumerate() {
+            let (surface, file_digest, items_len, raw_bytes) = result.as_ref().expect("worker task must not panic");
             assert_eq!(*surface, expected_surface, "thread {idx} surface mismatch");
             assert_eq!(*file_digest, digest, "thread {idx} file digest mismatch");
             assert_eq!(*items_len, expected_items, "thread {idx} item count mismatch");
-            assert_eq!(raw_bytes.as_slice(), expected_raw.as_slice(), "thread {idx} FileItemsView bytes mismatch");
+            assert_eq!(&raw_bytes[..], expected_raw.as_slice(), "thread {idx} FileItemsView bytes mismatch");
         }
 
         // Cross-stage reuse (simulating `Heads` -> `Bodies` via a fresh `ScopeRecords` sharing
@@ -3915,6 +4345,7 @@ mod tests {
     /// Panic-safety proof (Rule 20): if the singleflight owner panics while outlining a cold pack
     /// file, `InFlightGuard` releases `SLOT_IN_FLIGHT -> SLOT_EMPTY` on unwind so no waiter hangs
     /// and subsequent callers cleanly claim, outline once, and succeed without poisoning.
+    #[cfg(panic = "unwind")]
     #[test]
     fn cached_pack_file_items_singleflight_recovers_after_outliner_panic() {
         use core::sync::atomic::{AtomicUsize, Ordering};
@@ -3995,6 +4426,7 @@ mod tests {
     /// `ScopeRecords::with_expansion_cache` wires it automatically into `StoreLoad::from_crates`.
     #[test]
     fn shared_expansion_cache_caches_uncompressed_and_skips_snapshot_on_hit() {
+        use core::sync::atomic::Ordering::Relaxed;
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let names = solved();
@@ -4026,15 +4458,26 @@ mod tests {
             .find_map(|(&call, exp)| exp.made.is_some().then_some(call))
             .expect("macro-expanded item call");
 
-        // 1. First read against `full_snap` populates `cache` (even for uncompressed records).
+        // Worker A misses, then worker B publishes the last admissible payload
+        // before A reaches get_or_open with its snapshot bytes.
+        let entry = read[1].expansions.entry(call_key).expect("directory").expect("entry");
+        assert_eq!(Key(entry.record), rec_key);
+        let size = usize::try_from(u64::from(entry.text_len) + u64::from(entry.column_len)).expect("fixture size");
+        assert!(size > 0);
+        cache.bytes.store(MOST_CACHED_EXPANSION_BYTES - size, Relaxed);
+        cache.entries.store(MOST_CACHED_EXPANSIONS - 1, Relaxed);
         assert!(cache.get(rec_key).is_none());
         let load1 = StoreLoad::from_parts(&read, &packages, &Files, Some(&full_snap), None, None, bump, g)
             .with_expansion_cache(&cache);
         let first = load1.expansion(1, call_key).expect("first expansion read must succeed");
         assert!(load1.unserved().is_empty());
         assert!(cache.get(rec_key).is_some(), "uncompressed expansion record must be cached");
+        assert_eq!(cache.bytes.load(Relaxed), MOST_CACHED_EXPANSION_BYTES);
+        assert_eq!(cache.entries.load(Relaxed), MOST_CACHED_EXPANSIONS);
+        let resumed = cache.get_or_open(entry, &first_rec.bytes, None).expect("resume").expect("published record");
+        assert!(core::ptr::eq(resumed.text, first.text));
 
-        // 2. Second read against `empty_snap` (which lacks the expansion record!) hits `cache`
+        // The second read against `empty_snap` (which lacks the expansion record!) hits `cache`
         //    directly without touching `StoreSnapshot` and returns identical `(text, origins)`.
         let scope_records = ScopeRecords::new(&empty_snap, read.len(), heap)
             .with_expansion_cache(blaze_own::Share::share(&cache));
@@ -4045,6 +4488,139 @@ mod tests {
         assert!(load2.unserved().is_empty());
         assert_eq!(second.text, first.text);
         assert_eq!(second.origins, first.origins);
+    }
+
+    #[test]
+    fn file_lookups_retain_only_the_aligned_columns() {
+        let frame = Frame::new(bstd::mem::Tag::Infer).expect("stretch");
+        let bump = Bump::of(&frame);
+        let alloc = blaze_own::testing::heap().alloc();
+        // Keep the loader's index separate to measure the view's backing alone.
+        let load = StoreLoad::new(&[], &["/0/app"], &Files, bump, alloc);
+        let path = PackagePath::new("lib.rs").expect("relative path");
+        let digest = ContentId::of(crate::sweep::FILE_DOMAIN, APP.as_bytes());
+        let outline = blaze_zir::file_items::outline(APP, Edition::E2021, alloc);
+        let encoded = outline.to_file_items(APP, digest, alloc).expect("reference columns");
+        let reference = Frame::new(bstd::mem::Tag::Infer).expect("aligned reference");
+        let columns = blaze_scope::resolve::aligned(&encoded, Bump::of(&reference));
+        let expected = blaze_surface::FileItemsView::read(columns).expect("aligned view");
+        for _ in 0..256 {
+            assert_eq!(load.file(0, path), Some(APP));
+            let file = load.file_items(0, 0, path, outline.surface(), Edition::E2021, None, bump)
+                .expect("file lookup").expect("current file");
+            assert_eq!(file.view.file(), digest);
+            assert_eq!(file.view.len(), expected.len());
+            assert_eq!(frame.used(), reference.used());
+        }
+    }
+
+    /// A signature's file lookup needs only the directory, even when no text has been loaded.
+    #[test]
+    fn repeated_call_text_reads_the_directory_without_the_expansion_payload() {
+        let names = solved();
+        let payloads = payloads(&names);
+        let empty = kept(&names, false);
+        let frame = Frame::new(bstd::mem::Tag::Infer).expect("stretch");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let key = names.crates()[1].key;
+        let read = [crate_records(scope_name(key), &payloads[1], key, bump).expect("lib records")];
+        let call = read[0].expansions.call_at(0).expect("write_two call");
+        let expected = read[0].expansions.call(call).expect("directory").expect("entry").expect("call part").text;
+        let load: &StoreLoad<'_> = frame.alloc(StoreLoad::from_parts(&read, &["/"], &Files, Some(&empty), None, None, bump, alloc));
+        let log: &Log<'_> = frame.alloc(Log::new(&["lib"], alloc));
+        let records: &Records<'_> = frame.alloc(Records::new(load.keys(&frame), load, log, &frame, alloc));
+        let before = frame.used();
+        for _ in 0..256 {
+            assert_eq!(records.call_text(0, call), Some(expected));
+        }
+        assert_eq!(frame.used(), before);
+        assert_eq!(empty.expansion_demands(), 0);
+        assert!(log.is_empty());
+        assert!(load.unserved().is_empty());
+        assert!(load.expansion(0, call).is_none(), "control: payload is absent");
+        assert_eq!(load.unserved_len(), 1);
+        assert_eq!(load.with_first_unserved_error_since(0, |_| load.expansion(0, call).is_none()), Some(true));
+        assert_eq!(load.unserved_len(), 2);
+    }
+
+    /// Once the stage cache stops admitting records, repeated full reads in one stretch
+    /// must still share a single decode. Check the loader without a stage cache too.
+    #[test]
+    fn repeated_compressed_expansion_reads_stop_growing_the_stretch() {
+        struct Repeated;
+        impl<'a> SourceTexts<'a> for Repeated {
+            fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+                (path == "/lib.rs").then_some(r#"#![no_core]
+                    macro_rules! write_const {
+                        () => { pub const TEXT: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"; };
+                    }
+                    write_const!();
+                "#)
+            }
+        }
+        let heap = blaze_own::testing::heap();
+        let inputs = [input("lib", "/lib.rs", &[])];
+        let names = blaze_scope::resolve::resolve_crates(
+            &inputs, Sysroot::default(), &Repeated, &blaze_scope::task::Serial, blaze_own::testing::bump(),
+        ).expect("macro fixture");
+        let payloads = payloads(&names);
+        // Force raw encoding independently of compression thresholds and origin formats.
+        let alloc = heap.alloc();
+        let mut raw = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        with alloc = alloc { ExpansionRecord::write_raw("raw", &[], &mut raw.0) }.expect("raw record");
+        let raw_key = blaze_scope::expansion_records::record_key(raw.0.as_slice());
+        let snapshot = kept_with_extra(&names, true, Some(raw.0.as_slice()));
+        let key = names.crates()[0].key;
+        let full = SharedExpansionCache::new(heap);
+        full.entries.store(MOST_CACHED_EXPANSIONS, core::sync::atomic::Ordering::Relaxed);
+        let tight = SharedExpansionCache::new(heap);
+        tight.bytes.store(MOST_CACHED_EXPANSION_BYTES - 1, core::sync::atomic::Ordering::Relaxed);
+        let mut stretch = Frame::new(bstd::mem::Tag::Infer).expect("stretch");
+        for stage in [Some(&full), Some(&tight), None] {
+            assert_eq!(stretch.used(), 0);
+            let cycle = stretch.reset_guard(0);
+            let erased = blaze_own::Erased::new(cycle.frame());
+            let bump = erased.bump();
+            let read = [crate_records(scope_name(key), &payloads[0], key, bump).expect("lib records")];
+            let call = read[0].expansions.call_at(0).expect("write_const call");
+            let entry = read[0].expansions.entry(call).expect("directory").expect("entry");
+            let bytes = snapshot.get(Key(entry.record)).expect("read").expect("payload");
+            let load = StoreLoad::from_parts(&read, &["/"], &Repeated, Some(&snapshot), None, None, bump, bump.alloc());
+            let load = match stage {
+                Some(cache) => load.with_expansion_cache(cache),
+                None => load,
+            };
+            let raw_entry = ExpansionEntry { record: raw_key, text_len: 3, column_len: 0, call_part: &[], ..entry };
+            let raw_bytes = snapshot.get(Key(raw_key)).expect("read raw").expect("raw payload");
+            let OpenedExpansion::Raw(expected) = ExpansionRecord::open_raw(raw_bytes).expect("raw header") else {
+                panic!("raw fixture compressed");
+            };
+            let before = cycle.used();
+            for _ in 0..256 {
+                let record = load.expansion_payload(raw_entry).expect("raw expansion");
+                assert!(core::ptr::eq(record.text, expected.text));
+            }
+            assert_eq!(cycle.used(), before);
+            assert_eq!(ExpansionRecord::open_raw(bytes).expect("header"), OpenedExpansion::NeedsDecode);
+            let first = load.expansion(0, entry.call).expect("first read");
+            let retained = usize::try_from(u64::from(entry.text_len) + u64::from(entry.column_len)).expect("fixture size");
+            assert_eq!(cycle.used() - before, retained);
+            let demands = snapshot.expansion_demands();
+            let used = cycle.used();
+            for _ in 0..256 {
+                let next = load.expansion(0, entry.call).expect("repeat read");
+                assert!(core::ptr::eq(next.text, first.text));
+                assert_eq!(next.origins, first.origins);
+            }
+            assert_eq!(cycle.used(), used);
+            assert_eq!(snapshot.expansion_demands(), demands);
+            assert!(stage.map_or(true, |cache| cache.get(Key(entry.record)).is_none()));
+            assert!(load.unserved().is_empty());
+        }
+        assert_eq!(stretch.used(), 0);
+        assert_eq!(tight.entries.load(core::sync::atomic::Ordering::Relaxed), 0, "oversized record left an empty cache node");
     }
 
     /// Rule 23 causal test: `HeadsSnaps` + `ScopeRecords::advance_snapshot` preserve already-opened
@@ -4071,9 +4647,9 @@ mod tests {
             let krate = keys[idx];
             let name = scope_name(krate);
             let out = ContentId::of("front_load advance_snapshot test out", &krate.0.0);
-            let payload = payloads[idx].as_slice();
+            let payload = &payloads[idx][..];
             let head = blaze_drive::record::write_plain_head(name, ContentId([0; 32]), out, &[], payload.len(), alloc);
-            let mut full = blaze_own::Vec::with_capacity_in(head.len() + payload.len(), alloc);
+            let mut full = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + payload.len(), alloc);
             full.extend_from_slice(&head);
             full.extend_from_slice(payload);
             let key = Key(ContentId::of("front_load advance_snapshot test key", &full));

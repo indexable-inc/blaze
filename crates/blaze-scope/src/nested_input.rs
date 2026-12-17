@@ -15,6 +15,7 @@
 use core::fmt;
 
 use blaze_expand::{Delim, TokenKind, TokenStream};
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Bump};
 
 use crate::expansion_origins::offset_in;
@@ -106,36 +107,43 @@ impl fmt::Display for NestedInputError {
 
 impl core::error::Error for NestedInputError {}
 
+pub(crate) fn visible_open(stream: &TokenStream<'_>, at: usize) -> bool {
+    match stream.tokens().get(at).map(|t| t.kind) {
+        Some(TokenKind::Open(Delim::Paren | Delim::Brace | Delim::Bracket)) => true,
+        Some(TokenKind::Open(Delim::Invisible) | TokenKind::Close(_) | TokenKind::Ident { .. }
+            | TokenKind::Punct { .. } | TokenKind::Literal { .. }) | None => false,
+    }
+}
+
 impl<'t> ExpansionTokens<'t> {
     /// The tokens of the input `input` (a slice of [`ExpansionTokens::text`]) cut as `cut`.
     pub fn input(&self, input: &str, cut: InputCut) -> Result<InputTokens<'t>, NestedInputError> {
         let at = offset_in(self.text, input).ok_or(NestedInputError::NotInText)?;
         let end = at.checked_add(u32::try_from(input.len()).map_err(|_| NestedInputError::TooLarge)?).ok_or(NestedInputError::TooLarge)?;
-        let tokens = self.stream.tokens();
         let (start, stop) = match cut {
             InputCut::Inside => {
                 // `inside` takes the text after the open delimiter's one byte: the piece placed
                 // last before `at` ends there and is that delimiter.
                 let before = self.places.partition_point(|p| p.0 < at);
-                let open = before.checked_sub(1).map(|i| self.places[i]).filter(|p| p.1 == at).ok_or(NestedInputError::NoOpen { at })?;
+                let open = before.checked_sub(1).and_then(|i| self.places.get(i)).filter(|p| p.1 == at).ok_or(NestedInputError::NoOpen { at })?;
                 let open = open.2;
-                match tokens.get(open as usize).map(|t| t.kind) {
-                    Some(TokenKind::Open(Delim::Paren | Delim::Brace | Delim::Bracket)) => {}
-                    _ => return Err(NestedInputError::NotADelimiter { token: open }),
+                if !visible_open(self.stream, idx(open)) {
+                    return Err(NestedInputError::NotADelimiter { token: open });
                 }
-                let close = self.stream.close_of(open as usize).ok_or(NestedInputError::Unclosed { token: open })?;
+                let close = self.stream.close_of(idx(open)).ok_or(NestedInputError::Unclosed { token: open })?;
                 let close = u32::try_from(close).map_err(|_| NestedInputError::TooLarge)?;
-                (open + 1, close)
+                (open.checked_add(1).ok_or(NestedInputError::TooLarge)?, close)
             }
             InputCut::Whole => {
                 let first = self.places.partition_point(|p| p.0 < at);
-                let inside = self.places[first..].iter().take_while(|p| p.1 <= end);
+                let inside = self.places.iter().skip(first).take_while(|p| p.1 <= end);
                 let (mut lo, mut hi) = (u32::MAX, 0u32);
                 for place in inside {
                     lo = lo.min(place.2);
                     // A `$`+`crate` pair is placed at its `$`: its `crate` is in the item too.
-                    let span = self.stream.dollar_crate_len(place.2 as usize).unwrap_or(1) as u32;
-                    hi = hi.max(place.2 + span);
+                    let span = self.stream.dollar_crate_len(idx(place.2)).unwrap_or(1);
+                    let span = u32::try_from(span).map_err(|_| NestedInputError::TooLarge)?;
+                    hi = hi.max(place.2.checked_add(span).ok_or(NestedInputError::TooLarge)?);
                 }
                 if lo == u32::MAX {
                     return Err(NestedInputError::Empty { start: at, end });
@@ -145,7 +153,10 @@ impl<'t> ExpansionTokens<'t> {
         };
         let base = match cut {
             // The input's words start after the open delimiter's one.
-            InputCut::Inside => self.word(start - 1).map(|w| w + 1),
+            InputCut::Inside => match self.word(start - 1) {
+                Some(word) => Some(word.checked_add(1).ok_or(NestedInputError::TooLarge)?),
+                None => None,
+            },
             InputCut::Whole => (start..stop).find_map(|t| self.word(t)),
         }
         .unwrap_or(0);
@@ -153,7 +164,7 @@ impl<'t> ExpansionTokens<'t> {
     }
 
     fn word(&self, token: u32) -> Option<u32> {
-        self.words.get(token as usize).copied().flatten()
+        self.words.get(idx(token)).copied().flatten()
     }
 
     /// The same tokens placing `text`, a text written of `copies` of slices of
@@ -176,9 +187,15 @@ impl<'t> ExpansionTokens<'t> {
         for copy in copies {
             let end = copy.from.saturating_add(copy.len);
             let first = self.places.partition_point(|p| p.0 < copy.from);
-            for &(start, stop, token) in self.places[first..].iter().take_while(|p| p.0 < end) {
-                if stop <= end {
-                    places.push((start - copy.from + copy.to, stop - copy.from + copy.to, token));
+            for &(start, stop, token) in self.places.iter().skip(first).take_while(|p| p.0 < end) {
+                if start <= stop && stop <= end {
+                    // A malformed copy places no token outside the destination text.
+                    let moved = |at: u32| at.checked_sub(copy.from)?.checked_add(copy.to);
+                    if let (Some(lo), Some(hi)) = (moved(start), moved(stop)) {
+                        if text.get(idx(lo)..idx(hi)).is_some() {
+                            places.push((lo, hi, token));
+                        }
+                    }
                 }
             }
         }
@@ -194,66 +211,76 @@ impl<'t> ExpansionTokens<'t> {
 /// A visible delimiter that does not pair is refused. Bounded by the stream's length.
 fn balanced(stream: &TokenStream<'_>, mut lo: u32, mut hi: u32) -> Result<(u32, u32), NestedInputError> {
     let tokens = stream.tokens();
-    if hi as usize > tokens.len() {
+    if idx(hi) > tokens.len() {
         return Err(NestedInputError::TooLarge);
     }
     // Back: closes in the range with no open in it, innermost first.
     let mut depth = 0i64;
     let mut need_back = 0u32;
     for at in lo..hi {
-        match tokens[at as usize].kind {
+        match tokens.get(idx(at)).ok_or(NestedInputError::TooLarge)?.kind {
             TokenKind::Open(_) => depth += 1,
             TokenKind::Close(_) if depth > 0 => depth -= 1,
             TokenKind::Close(Delim::Invisible) => need_back += 1,
             TokenKind::Close(_) => return Err(NestedInputError::Unbalanced { token: at }),
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } => {}
         }
     }
     while need_back > 0 {
         lo = lo.checked_sub(1).ok_or(NestedInputError::Unbalanced { token: 0 })?;
-        match tokens[lo as usize].kind {
-            TokenKind::Open(Delim::Invisible) => need_back -= 1,
-            _ => return Err(NestedInputError::Unbalanced { token: lo }),
+        if tokens.get(idx(lo)).map(|t| t.kind) != Some(TokenKind::Open(Delim::Invisible)) {
+            return Err(NestedInputError::Unbalanced { token: lo });
         }
+        need_back -= 1;
     }
     // Forward: opens left open at the end, each closed by an invisible close after it.
-    let mut open: u32 = 0;
-    let mut stack = 0u32;
-    for at in lo..hi {
-        match tokens[at as usize].kind {
-            TokenKind::Open(_) => stack += 1,
-            TokenKind::Close(_) => stack -= 1,
-            _ => {}
+    // The prepended opens pair exactly the unmatched closes counted above.
+    while depth > 0 {
+        if tokens.get(idx(hi)).map(|t| t.kind) != Some(TokenKind::Close(Delim::Invisible)) {
+            return Err(NestedInputError::Unbalanced { token: hi });
         }
-        open = stack;
-    }
-    while open > 0 {
-        match tokens.get(hi as usize).map(|t| t.kind) {
-            Some(TokenKind::Close(Delim::Invisible)) => {
-                open -= 1;
-                hi += 1;
-            }
-            _ => return Err(NestedInputError::Unbalanced { token: hi }),
-        }
+        depth -= 1;
+        hi = hi.checked_add(1).ok_or(NestedInputError::TooLarge)?;
     }
     Ok((lo, hi))
 }
 
 impl<'t> InputTokens<'t> {
+    fn range(&self) -> Option<core::ops::Range<usize>> {
+        let range = idx(self.start)..idx(self.end);
+        self.of.stream.tokens().get(range.clone())?;
+        Some(range)
+    }
+
     /// The input as a stream of its own in `alloc`, each token's context imported.
     pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Result<TokenStream<'b>, blaze_expand::StreamError> {
-        self.of.stream.copy_in(self.start as usize..self.end as usize, alloc)
+        let range = self.range().ok_or(blaze_expand::StreamError::TooLarge { table: blaze_expand::Table::Tokens })?;
+        self.of.stream.copy_in(range, alloc)
     }
 
     /// For each input token `k`, the index as written (the call's text lexed back, from its
     /// input's first word) of its first word: the origin column's input indexes
     /// ([`blaze_expand::origin_column::InputIndex::Aligned`]). An invisible delimiter, which
-    /// writes nothing, is `None`.
+    /// writes nothing, is `None`. A range outside the stream has no written tokens.
     pub fn written<'b>(&self, alloc: Alloc<'b>) -> GuardedVec<'b, Option<u32>> {
-        let mut out = GuardedVec::with_capacity_in(self.end.saturating_sub(self.start) as usize, alloc);
+        let Some(range) = self.range() else { return GuardedVec::new_in(alloc) };
+        let mut out = GuardedVec::with_capacity_in(range.len(), alloc);
         for token in self.start..self.end {
             out.push(self.of.word(token).and_then(|w| w.checked_sub(self.base)));
         }
         out
     }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_public_token_coordinates_are_refused_before_copying() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let stream = TokenStream::new_in(alloc);
+    let text = "x";
+    let of = ExpansionTokens { stream: &stream, text, places: &[(0, 1, u32::MAX)], words: &[] };
+    assert!(matches!(of.input(text, InputCut::Whole), Err(NestedInputError::TooLarge)));
+    let input = InputTokens { of, start: 0, end: u32::MAX, base: 0 };
+    assert!(matches!(input.copy_in(alloc), Err(blaze_expand::StreamError::TooLarge { table: blaze_expand::Table::Tokens })));
+    assert!(input.written(alloc).is_empty());
 }

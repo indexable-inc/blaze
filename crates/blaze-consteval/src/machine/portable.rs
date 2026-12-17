@@ -4,11 +4,14 @@
 use core::alloc::Allocator;
 
 use blaze_hash::HashMap;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, Erased, cap};
+
+use super::{scratch_failure, scratch_vec};
 use blaze_ty::unified::{ConstValId, InternPool, MonoKeyId, PoolTyId};
 use blaze_typeck::infer::item_key;
-use blaze_typeck::{IntTy, ItemKey, List, PNode, PTy, PTys, UintTy};
+use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, UintTy};
 
+use crate::Limits;
 use crate::error::Refusal;
 
 type Result<T> = core::result::Result<T, Refusal<'static>>;
@@ -16,6 +19,10 @@ type Result<T> = core::result::Result<T, Refusal<'static>>;
 pub(super) type Imports<A> = HashMap<PTy, PoolTyId, A>;
 
 pub(super) fn node(tys: PTys<'_>, t: PTy) -> Result<PNode> {
+    node_and_cost(tys, t).map(|(n, _)| n)
+}
+
+fn node_and_cost(tys: PTys<'_>, t: PTy) -> Result<(PNode, u64)> {
     let n = tys.get(t).copied().ok_or(Refusal::Malformed { what: "a type past the ground table" })?;
     // Flat tables can bypass the width constructors. The code adds 128 in u8.
     if let PNode::Int(IntTy::Bits(w)) = n {
@@ -28,16 +35,34 @@ pub(super) fn node(tys: PTys<'_>, t: PTy) -> Result<PNode> {
             return Err(Refusal::Malformed { what: "an invalid unsigned ground integer width" });
         }
     }
-    Ok(n)
+    // Fixed arity is at most two. Charge the variable part before
+    // children_of copies it, including when many nodes share a list.
+    let mut cost = 2u64;
+    if let PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Pat(_, l)
+    | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l)
+    | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
+    | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l)
+    | PNode::ExProj { args: l, .. } = n {
+        if tys.list_at(check_range(l)?).is_none() {
+            return Err(Refusal::Malformed { what: "a type list past the ground table" });
+        }
+        cost += u64::from(l.len);
+    }
+    Ok((n, cost))
 }
 
-// List::range adds two u32s. Reject overflow before looking up either
-// top-level arguments or a nested list via PTys::children_of.
-fn check_range(list: List) -> Result<()> {
-    if list.start.checked_add(list.len).is_none() {
-        return Err(Refusal::Malformed { what: "a ground type list range overflow" });
-    }
-    Ok(())
+// Match PTys::list's 32-bit bound even on hosts with wider indices.
+pub(super) fn list_range(list: List) -> Option<core::ops::Range<usize>> {
+    let end = list.start.checked_add(list.len)?;
+    Some(crate::host_index(list.start)..crate::host_index(end))
+}
+
+pub(crate) fn type_list<'t>(tys: PTys<'t>, list: List) -> Option<&'t [PTy]> {
+    tys.list_at(list_range(list)?)
+}
+
+fn check_range(list: List) -> Result<core::ops::Range<usize>> {
+    list_range(list).ok_or(Refusal::Malformed { what: "a ground type list range overflow" })
 }
 
 pub(super) enum ValueKind {
@@ -83,24 +108,29 @@ pub(super) fn intern_bits<A: Allocator + Copy>(
 pub(super) fn intern_portable_args<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, item: ItemKey, args: List, imports: &mut Imports<A>,
 ) -> Result<MonoKeyId> {
-    check_range(args)?;
-    let args = tys.list_at(args.range()).ok_or(Refusal::Malformed { what: "arguments past the ground table" })?;
-    let alloc = *imports.allocator();
-    let mut types = Vec::new_in(alloc);
-    let mut values = Vec::new_in(alloc);
-    let mut order = Vec::new_in(alloc);
+    let range = check_range(args)?;
+    // Pool imports run outside the instruction loop. Share one work budget
+    // over the argument roots and every child list expanded on their behalf.
+    let mut fuel = Limits::DEFAULT.steps.checked_sub(u64::from(args.len))
+        .ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
+    let args = tys.list_at(range).ok_or(Refusal::Malformed { what: "arguments past the ground table" })?;
+    let storage = Erased::new(*imports.allocator());
+    let alloc = storage.handle();
+    let mut types = scratch_vec(alloc);
+    let mut values = scratch_vec(alloc);
+    let mut order = scratch_vec(alloc);
     for (i, &arg) in args.iter().enumerate() {
         let value = match node(tys, arg)? {
             PNode::ConstValue { ty, bits } => {
                 if ty >= arg {
                     return Err(Refusal::Malformed { what: "a ground type child out of order" });
                 }
-                let id = intern_portable_ty(pool, tys, ty, imports)?;
+                let id = import_ty(pool, tys, ty, imports, &mut fuel)?;
                 intern_bits(pool, id, node(tys, ty)?, bits)
             }
             // A symbolic argument has no bits. Its typed leaf carries the parameter index.
             PNode::ConstParam(_) => {
-                let id = intern_portable_ty(pool, tys, arg, imports)?;
+                let id = import_ty(pool, tys, arg, imports, &mut fuel)?;
                 pool.intern_zst(id)
             }
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
@@ -111,15 +141,18 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
             | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(_, _)
             | PNode::Infer | PNode::Error | PNode::Dynamic(_) | PNode::ExTrait(_, _)
             | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {
-                types.push(intern_portable_ty(pool, tys, arg, imports)?);
+                let id = import_ty(pool, tys, arg, imports, &mut fuel)?;
+                with alloc = alloc { types.try_push(id).map_err(|error| scratch_failure(error.why))?; }
                 continue;
             }
         };
         if order.is_empty() {
-            order.resize(args.len().div_ceil(32), 0u32);
+            let words = args.len() / 32 + usize::from(args.len() % 32 != 0);
+            with alloc = alloc { order.try_resize(words, 0u32).map_err(scratch_failure)?; }
         }
-        order[i / 32] |= 1 << (i % 32);
-        values.push(value);
+        let word = order.get_mut(i / 32).ok_or(Refusal::Malformed { what: "a short argument order bitmap" })?;
+        *word |= 1u32 << (i % 32);
+        with alloc = alloc { values.try_push(value).map_err(|error| scratch_failure(error.why))?; }
     }
     Ok(pool.intern_mono_key_pooled(item_key(item.0), &types, &values, &order))
 }
@@ -127,56 +160,84 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
 pub(super) fn intern_portable_ty<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, imports: &mut Imports<A>,
 ) -> Result<PoolTyId> {
+    let mut fuel = Limits::DEFAULT.steps;
+    import_ty(pool, tys, t, imports, &mut fuel)
+}
+
+fn import_ty<A: Allocator + Copy>(
+    pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, imports: &mut Imports<A>, fuel: &mut u64,
+) -> Result<PoolTyId> {
     if let Some(&id) = imports.get(&t) {
         return Ok(id);
     }
-    let alloc = *imports.allocator();
-    let mut stack: Vec<(PTy, Option<usize>), A> = Vec::new_in(alloc);
-    let mut children: Vec<PTy, A> = Vec::new_in(alloc);
-    let mut ids: Vec<PoolTyId, A> = Vec::new_in(alloc);
+    // children_of provides an infallible Extend sink. Queue edges directly
+    // on the traversal stack, retaining any initial allocation refusal.
+    struct Children<'a, 'b> {
+        stack: &'b mut cap::Vec<(PTy, Option<usize>)>,
+        alloc: Alloc<'a>,
+        status: core::result::Result<(), AllocFailure>,
+    }
+    impl Extend<PTy> for Children<'_, '_> {
+        fn extend<I: IntoIterator<Item = PTy>>(&mut self, items: I) {
+            if self.status.is_ok() {
+                self.status = with alloc = self.alloc {
+                    self.stack.try_extend_from_iter(items.into_iter().map(|child| (child, None)))
+                };
+            }
+        }
+    }
+    let storage = Erased::new(*imports.allocator());
+    let alloc = storage.handle();
+    let mut stack = scratch_vec::<(PTy, Option<usize>)>(alloc);
+    let mut ids = scratch_vec::<PoolTyId>(alloc);
     // A finish task replaces its ordered child results by the parent's ID.
-    stack.push((t, None));
+    with alloc = alloc { stack.try_push((t, None)).map_err(|error| scratch_failure(error.why))?; }
     while let Some((current, finish)) = stack.pop() {
         if let Some(&id) = imports.get(&current) {
-            ids.push(id);
+            with alloc = alloc { ids.try_push(id).map_err(|error| scratch_failure(error.why))?; }
             continue;
         }
-        let n = node(tys, current)?;
+        let (n, cost) = node_and_cost(tys, current)?;
         let first = if let Some(first) = finish {
             first
         } else {
-            if let PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Pat(_, l)
-            | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l)
-            | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. }
-            | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l)
-            | PNode::ExProj { args: l, .. } = n {
-                check_range(l)?;
-            }
-            // children_of only fails on an out-of-bounds types.lists span.
-            tys.children_of(n, &mut children).map_err(|_| Refusal::Malformed { what: "a type list past the ground table" })?;
-            if !children.is_empty() {
-                stack.push((current, Some(ids.len())));
-                while let Some(child) = children.pop() {
-                    if child >= current {
-                        return Err(Refusal::Malformed { what: "a ground type child out of order" });
-                    }
-                    stack.push((child, None));
+            *fuel = fuel.checked_sub(cost).ok_or(Refusal::StepLimit { limit: Limits::DEFAULT.steps })?;
+            let start = stack.len();
+            let mut children = Children { stack: &mut stack, alloc, status: Ok(()) };
+            tys.children_of(n, &mut children).map_err(|_| Refusal::Malformed { what: "an invalid ground type child list" })?;
+            children.status.map_err(scratch_failure)?;
+            if stack.len() != start {
+                with alloc = alloc {
+                    stack.try_push((current, Some(ids.len()))).map_err(|error| scratch_failure(error.why))?;
                 }
+                let pending = stack.get_mut(start..).ok_or(Refusal::Malformed { what: "missing ground type children" })?;
+                if pending.iter().any(|&(child, finish)| finish.is_none() && child >= current) {
+                    return Err(Refusal::Malformed { what: "a ground type child out of order" });
+                }
+                // Pop children in descriptor order before the parent's finish task.
+                pending.reverse();
                 continue;
             }
             ids.len()
         };
-        let id = intern_node(pool, tys, current, n, &ids[first..]);
-        let previous = imports.insert(current, id);
-        assert!(previous.is_none(), "ground type imported twice");
+        let args = ids.get(first..).ok_or(Refusal::Malformed { what: "a missing ground type child" })?;
+        let id = intern_node(pool, tys, current, n, args);
+        if imports.insert(current, id).is_some() {
+            return Err(Refusal::Malformed { what: "a ground type imported twice" });
+        }
         ids.truncate(first);
-        ids.push(id);
+        with alloc = alloc { ids.try_push(id).map_err(|error| scratch_failure(error.why))?; }
     }
-    Ok(ids[0])
+    match ids.as_slice() {
+        [root] => Ok(*root),
+        [] | [_, _, ..] => Err(Refusal::Malformed { what: "a ground type without a unique root" }),
+    }
 }
 
 // Kind numbers follow portable::hash_node. All edges use remappable pool
-// handles, including the item of a nominal node. Data contains only scalars.
+// handles, including the item of a nominal node. Enum tags fit in one word.
+// The byte conversions extract successive low-to-high words, retaining every
+// bit of the u64 names, schema hashes and defaults tags and u128 constants.
 fn intern_node<A: Allocator + Copy>(
     pool: &mut InternPool<A>, tys: PTys<'_>, t: PTy, n: PNode, children: &[PoolTyId],
 ) -> PoolTyId {
@@ -186,17 +247,27 @@ fn intern_node<A: Allocator + Copy>(
         let item = pool.intern_ty_item(item_key(item.0), args);
         pool.intern_ty_node(kind, &[item], data)
     }
+    let mutability = |m| match m { Mutbl::Not => 0, Mutbl::Mut => 1 };
+    let words = |value: u64| {
+        let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+        [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])]
+    };
     match n {
         PNode::Bool => pool.intern_ty_primitive(0),
         PNode::Char => pool.intern_ty_primitive(1),
         PNode::Int(i) => pool.intern_ty_node(2, children, &[i.code()]),
         PNode::Uint(u) => pool.intern_ty_node(3, children, &[u.code()]),
-        PNode::Float(f) => pool.intern_ty_node(4, children, &[f as u32]),
+        PNode::Float(f) => pool.intern_ty_node(4, children, &[match f {
+            FloatTy::F16 => 0,
+            FloatTy::F32 => 1,
+            FloatTy::F64 => 2,
+            FloatTy::F128 => 3,
+        }]),
         PNode::Str => pool.intern_ty_primitive(5),
         PNode::Never => pool.intern_ty_primitive(6),
         PNode::Tuple(_) => pool.intern_ty_node(7, children, &[]),
-        PNode::Ref(m, _) => pool.intern_ty_node(8, children, &[m as u32]),
-        PNode::Ptr(m, _) => pool.intern_ty_node(9, children, &[m as u32]),
+        PNode::Ref(m, _) => pool.intern_ty_node(8, children, &[mutability(m)]),
+        PNode::Ptr(m, _) => pool.intern_ty_node(9, children, &[mutability(m)]),
         PNode::Array(_, _) => pool.intern_ty_node(10, children, &[]),
         PNode::Slice(_) => pool.intern_ty_node(11, children, &[]),
         PNode::Adt(k, _) => nominal(pool, 12, k, children, &[]),
@@ -204,25 +275,30 @@ fn intern_node<A: Allocator + Copy>(
         PNode::FnPtr(_, header) => pool.intern_ty_node(14, children, &[u32::from(header.bits())]),
         PNode::Closure { owner, ordinal, args: _ } => nominal(pool, 15, owner, children, &[ordinal]),
         PNode::Param(i) => pool.intern_ty_node(16, children, &[i]),
-        PNode::Alias { trait_, name, args: _ } => nominal(pool, 17, trait_, children, &[name.0 as u32, (name.0 >> 32) as u32]),
+        PNode::Alias { trait_, name, args: _ } => nominal(pool, 17, trait_, children, &words(name.0)),
         PNode::Opaque(k, _) => nominal(pool, 18, k, children, &[]),
         PNode::Infer => pool.intern_ty_primitive(19),
         PNode::Error => pool.intern_ty_primitive(20),
         PNode::Future(e, _, _) => pool.intern_ty_node(21, children, &[e.0]),
-        PNode::ConstValue { ty: _, bits } => pool.intern_ty_node(22, children, &[
-            bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32,
-        ]),
+        PNode::ConstValue { ty: _, bits } => {
+            let (lo, hi) = super::scalar_words(bits);
+            let [a, b] = words(lo);
+            let [c, d] = words(hi);
+            pool.intern_ty_node(22, children, &[a, b, c, d])
+        }
         PNode::ConstParam(i) => pool.intern_ty_node(23, children, &[i]),
         PNode::Pat(_, _) => pool.intern_ty_node(24, children, &[]),
         PNode::Dynamic(_) => pool.intern_ty_node(25, children, &[]),
         PNode::ExTrait(k, _) => nominal(pool, 26, k, children, &[]),
-        PNode::ExProj { trait_, name, args: _, term: _ } => nominal(pool, 27, trait_, children, &[name.0 as u32, (name.0 >> 32) as u32]),
+        PNode::ExProj { trait_, name, args: _, term: _ } => nominal(pool, 27, trait_, children, &words(name.0)),
         PNode::ExAuto(k) => nominal(pool, 28, k, children, &[]),
         PNode::Coroutine { owner, ordinal, args: _ } => nominal(pool, 29, owner, children, &[ordinal]),
         PNode::Foreign(k) => nominal(pool, 30, k, children, &[]),
         PNode::Record(schema, _) => {
             let tag = tys.record_defaults_tag(t);
-            pool.intern_ty_node(31, children, &[schema.0 as u32, (schema.0 >> 32) as u32, tag as u32, (tag >> 32) as u32])
+            let [a, b] = words(schema.0);
+            let [c, d] = words(tag);
+            pool.intern_ty_node(31, children, &[a, b, c, d])
         }
         PNode::Union(_) => pool.intern_ty_node(32, children, &[]),
         PNode::OutRef(_) => pool.intern_ty_node(33, children, &[]),
@@ -240,7 +316,7 @@ mod tests {
         let mut pool = InternPool::new_in(alloc);
         let mut imports = Imports::new_in(alloc);
         for bits in [8, 16, 32, 64, 128, 129, 255] {
-            let w = core::num::NonZeroU8::new(bits).unwrap();
+            let Some(w) = core::num::NonZeroU8::new(bits) else { panic!("zero fixture width") };
             let nodes = [PNode::Int(IntTy::Bits(w)), PNode::Uint(UintTy::Bits(w))];
             let tys = PTys::flat(&nodes, &[]);
             assert!(intern_portable_ty(&mut pool, tys, PTy(0), &mut imports).is_err());
@@ -272,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn mono_keys_ignore_offsets_and_retain_order_and_high_bits() {
+    fn mono_keys_ignore_offsets_and_retain_order_and_high_bits() -> Result<()> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let mut imports = Imports::new_in(alloc);
@@ -284,36 +360,39 @@ mod tests {
         let lists = [PTy(0), PTy(1), PTy(0), PTy(1), PTy(0), PTy(2)];
         let tys = PTys::flat(&nodes, &lists);
         let mut key = |item, start| {
-            intern_portable_args(&mut pool, tys, ItemKey(item), List { start, len: 2 }, &mut imports).unwrap()
+            intern_portable_args(&mut pool, tys, ItemKey(item), List { start, len: 2 }, &mut imports)
         };
-        let a = key(1, 0);
-        assert_eq!(a, key(1, 2));
-        let reversed = key(1, 1);
+        let a = key(1, 0)?;
+        assert_eq!(a, key(1, 2)?);
+        let reversed = key(1, 1)?;
         assert_ne!(a, reversed);
-        assert_ne!(a, key(1, 4));
-        assert_ne!(a, key(1 | (1 << 127), 0));
+        assert_ne!(a, key(1, 4)?);
+        assert_ne!(a, key(1 | (1 << 127), 0)?);
         assert!(pool.mono_key(a).arg_order_bits.is_empty());
         assert_eq!(pool.mono_key(reversed).arg_order_bits.get(0), Some(1));
+        Ok(())
     }
 
     #[test]
-    fn nested_types_distinguish_defaults_and_owner_kinds() {
+    fn nested_types_distinguish_defaults_and_owner_kinds() -> core::result::Result<(), alloc::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let mut imports = Imports::new_in(alloc);
         let mut tys = PortableTys::new_in(alloc);
-        let a = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1).unwrap();
-        let b = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1 | (1 << 63)).unwrap();
-        let args = tys.intern_list(&[a, b, a]).unwrap();
-        let other = tys.intern_list(&[b, a, a]).unwrap();
+        let setup = |err: blaze_typeck::CheckError| alloc::format!("{err:?}");
+        let a = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1).map_err(setup)?;
+        let b = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1 | (1 << 63)).map_err(setup)?;
+        let args = tys.intern_list(&[a, b, a]).map_err(setup)?;
+        let other = tys.intern_list(&[b, a, a]).map_err(setup)?;
         let owner = ItemKey(9);
-        let closure = tys.intern(PNode::Closure { owner, ordinal: 0, args }).unwrap();
-        let coroutine = tys.intern(PNode::Coroutine { owner, ordinal: 0, args }).unwrap();
-        let swapped = tys.intern(PNode::Closure { owner, ordinal: 0, args: other }).unwrap();
-        let mut import = |t| intern_portable_ty(&mut pool, tys.view(), t, &mut imports).unwrap();
-        let first = import(closure);
-        assert_ne!(first, import(coroutine));
-        assert_ne!(first, import(swapped));
-        assert_eq!(first, import(closure));
+        let closure = tys.intern(PNode::Closure { owner, ordinal: 0, args }).map_err(setup)?;
+        let coroutine = tys.intern(PNode::Coroutine { owner, ordinal: 0, args }).map_err(setup)?;
+        let swapped = tys.intern(PNode::Closure { owner, ordinal: 0, args: other }).map_err(setup)?;
+        let mut import = |t| intern_portable_ty(&mut pool, tys.view(), t, &mut imports).map_err(|err| alloc::format!("{err:?}"));
+        let first = import(closure)?;
+        assert_ne!(first, import(coroutine)?);
+        assert_ne!(first, import(swapped)?);
+        assert_eq!(first, import(closure)?);
+        Ok(())
     }
 }

@@ -31,8 +31,8 @@ pub(crate) fn checkout_outline<'a, 'h>(
         .and_then(|i| outlines.get(i))
         .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
     let literal = locate(Name::file(real.as_bytes()));
-    let matches = |one: &Outlined<'_>| edition.is_none_or(|byte| one.edition == byte);
-    if literal.is_some_and(matches) {
+    let matches = |one: &Outlined<'_>| edition.map_or(true, |byte| one.edition == byte);
+    if literal.map_or(false, matches) {
         return literal;
     }
     let module = crate::sweep::module_slot_stem(real).and_then(|stem| {
@@ -94,7 +94,7 @@ impl<'n> Packs<'n> {
         match self {
             Packs::SyncLazy(lazy, fs) => lazy.read_str(cx, fs, frame, k, inner),
             Packs::Shared(shared) => shared.read_str(cx, frame, k, inner),
-            _ => self.tree(cx, frame, k)?.read_str_slice(inner, frame).ok()?,
+            Packs::Open(_) | Packs::OnFirstRead(_) => self.tree(cx, frame, k)?.read_str_slice(inner, frame).ok()?,
         }
     }
 
@@ -105,7 +105,7 @@ impl<'n> Packs<'n> {
         match self {
             Packs::SyncLazy(lazy, fs) => lazy.read_slice(cx, fs, frame, k, inner),
             Packs::Shared(shared) => shared.read_slice(cx, frame, k, inner),
-            _ => self.tree(cx, frame, k)?.read_slice(inner, frame).ok()?,
+            Packs::Open(_) | Packs::OnFirstRead(_) => self.tree(cx, frame, k)?.read_slice(inner, frame).ok()?,
         }
     }
 
@@ -120,7 +120,7 @@ impl<'n> Packs<'n> {
     ) -> Option<Result<(&'n str, &'n crate::body_types::CachedCheckout), bstd::sync::OnceError<core::convert::Infallible>>> {
         match self {
             Packs::SyncLazy(lazy, _) => Some(lazy.read_checkout(cx, root, inner)),
-            _ => None,
+            Packs::Open(_) | Packs::OnFirstRead(_) | Packs::Shared(_) => None,
         }
     }
 
@@ -151,7 +151,7 @@ impl<'n> Packs<'n> {
     pub(crate) fn checkout_digest(&self, inner: &str) -> Option<blaze_ids::ContentId> {
         match self {
             Packs::SyncLazy(lazy, _) => lazy.checkout_digest(inner),
-            _ => None,
+            Packs::Open(_) | Packs::OnFirstRead(_) | Packs::Shared(_) => None,
         }
     }
 
@@ -160,7 +160,7 @@ impl<'n> Packs<'n> {
     pub(crate) fn cached_checkout_path(&self, inner: &str) -> Option<&'n str> {
         match self {
             Packs::SyncLazy(lazy, _) => lazy.cached_checkout_path(inner),
-            _ => None,
+            Packs::Open(_) | Packs::OnFirstRead(_) | Packs::Shared(_) => None,
         }
     }
 }
@@ -212,7 +212,7 @@ pub(crate) struct JobTexts<'n> {
     /// module text: not UTF-8, or the file system's error), with its cause, in the order asked.
     /// A read of the file all the same: the job's answer, a failure too, lists it as a read
     /// file (names/scope.rs), so the file's next content asks the job again.
-    pub(crate) unread: RefCell<blaze_own::Vec<(&'n str, Unread<'n>), &'n Frame>>,
+    pub(crate) unread: RefCell<crate::guarded::Scratch<'n, Unread<'n>>>,
     /// Each checkout path read as DATA (`include_str!`, `include_bytes!`; tree 0, after `/0/`),
     /// with the checkout file whose call read it, in the order asked: no module, so never in
     /// `read` (a reader wants its bytes' digest, never its `Surface`: data_include.rs). Each
@@ -391,7 +391,10 @@ impl<'n> JobTexts<'n> {
                 crate::work::Unread::Path(_) => Found::Absent,
                 crate::work::Unread::Fs(error) => match error.kind {
                     FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory => Found::Absent,
-                    _ => {
+                    FsKind::Exists | FsKind::Stopped(_) | FsKind::OverQuota(_) | FsKind::Stale { .. }
+                    | FsKind::Moved { .. } | FsKind::Driver(_) | FsKind::Answered(_) | FsKind::Reserve(_)
+                    | FsKind::Reserving(_) | FsKind::TooLong { .. } | FsKind::Confined(_)
+                    | FsKind::NoRootDescriptor | FsKind::TwoContents { .. } => {
                         let why: &'n bstd::fs::FsError = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
                         Found::Unknown(Unread { path: held_str(inner, self.frame), why })
                     }
@@ -448,15 +451,15 @@ impl<'n> JobTexts<'n> {
             }
         }
         let sources = reads.iter().map(|&(path, text)| (path, text.map(str::as_bytes)))
-            .chain(unread.iter().map(|&(path, _)| (path, None)))
+            .chain(unread.iter().map(|entry| (entry.path, None)))
             .chain(data.iter().map(|&(path, _, bytes)| (path, bytes)));
         for (path, bytes) in sources {
             let Some(one) = checkout_outline(outlines, path, None, erased.handle()) else { continue };
             let Ok(record) = &one.made else { continue };
-            if let Some(Some(pin)) = record.outlined_text.get()
-                && bytes.is_some_and(|read| core::ptr::eq(read, pin.text.as_bytes()))
-            {
-                continue;
+            if let Some(Some(pin)) = record.outlined_text.get() {
+                if bytes.map_or(false, |read| core::ptr::eq(read, pin.text.as_bytes())) {
+                    continue;
+                }
             }
             if crate::engine_tasks::surface_of(record).is_none() {
                 continue;
@@ -498,7 +501,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         let rest = path.strip_prefix('/')?;
         let (tree, inner) = rest.split_once('/')?;
         let tree: usize = tree.parse().ok()?;
-        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
+        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| bstd::int::idx(*t) == tree && *p == inner) {
             return Some(text);
         }
         if tree != 0 {
@@ -529,18 +532,18 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         let Some(rest) = path.strip_prefix('/') else { return Found::Absent };
         let Some((tree, inner)) = rest.split_once('/') else { return Found::Absent };
         let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
-        if tree != 0 || self.corrected.iter().any(|(t, p, _)| *t as usize == tree && *p == inner) {
+        if tree != 0 || self.corrected.iter().any(|(t, p, _)| bstd::int::idx(*t) == tree && *p == inner) {
             // A pack's file or a corrected text: tables, read in memory.
             return Found::of_table(self.read(krate, path));
         }
         if let Some((_, text)) = self.read.borrow().iter().find(|(p, _)| *p == inner) {
             return Found::of_table(*text);
         }
-        if let Some((_, unread)) = self.unread.borrow().iter().find(|(p, _)| *p == inner) {
+        if let Some(unread) = self.unread.borrow().iter().find(|entry| entry.path == inner) {
             return Found::Unknown(*unread);
         }
         let unknown = |unread: Unread<'n>| {
-            self.unread.borrow_mut().push((unread.path, unread));
+            with alloc = self.frame.arena().alloc() { self.unread.borrow_mut().push(unread); }
             Found::Unknown(unread)
         };
         if let Some(source) = self.snapshot(inner) {
@@ -628,7 +631,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'n>> {
         match self.env {
             Some((at, env)) if at == krate => Some(env),
-            _ => self.envs?.env_of(krate),
+            Some(_) | None => self.envs?.env_of(krate),
         }
     }
 
@@ -666,7 +669,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
             match procs.exports_of(krate) {
                 Ok(Some(exports)) => Ok(Some(proc_exports_in(exports, self.frame))),
                 Ok(None) => Ok(None),
-                Err(error) => Err(blaze_own::format_in!(self.frame, "{error}").into_bump_str()),
+                Err(error) => Err(blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str()),
             }
         })
     }
@@ -705,7 +708,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         });
         procs.run(self.cx, self.packs, world_at, edition, def, call, alloc).map_err(|stopped| {
             if let Some(error) = &stopped.call {
-                self.run_stopped.set(Some(blaze_own::format_in!(self.frame, "{error}").into_bump_str()));
+                self.run_stopped.set(Some(blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str()));
             }
             stopped.host
         })
@@ -724,7 +727,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
             // Held in the frame by the maker already.
             Err(words) => return Some(ProcUnusable::Module(words)),
             Ok(Some(procs)) => match self.caller(krate) {
-                Err(not) => return Some(ProcUnusable::Module(blaze_own::format_in!(self.frame, "{not}").into_bump_str())),
+                Err(not) => return Some(ProcUnusable::Module(blaze_own::text::format(self.frame, core::format_args!("{not}")).into_bump_str())),
                 Ok((world_at, _)) => match procs.unusable(self.cx, self.packs, world_at, def) {
                     Some(words) => words,
                     None => return self.run_stopped.take().map(ProcUnusable::Run),
@@ -744,8 +747,7 @@ pub(crate) fn proc_exports_in<'n>(
     if exports.is_empty() {
         return &[];
     }
-    let mut out = blaze_own::Vec::with_capacity_in(exports.len(), frame);
-    for export in exports {
+    frame.alloc_slice_from_iter(exports.iter().map(|export| {
         let helpers: &'n str = match export.helpers.as_slice() {
             [] => "",
             [one] => one.as_str(),
@@ -765,13 +767,12 @@ pub(crate) fn proc_exports_in<'n>(
                 joined.into_bump_str()
             }
         };
-        out.push(blaze_scope::resolve::ProcExport {
+        blaze_scope::resolve::ProcExport {
             kind: export.kind,
             name: export.name.as_str(),
             helpers,
-        });
-    }
-    out.into_bump_slice()
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -782,7 +783,7 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{Cx, Dir, Frame, JobTexts, MadeOnce, Packs, Path, Procs, ReadWrite, RefCell, SourceTexts};
 
     /// A maker's planted refusal: what the job's refusals must name.
     const WORDS: &str = "the proc-macro runner: planted refusal (job_texts.rs tests)";
@@ -799,7 +800,7 @@ mod tests {
             env: None,
             envs: None,
             read: RefCell::new(std::vec::Vec::new()),
-            unread: RefCell::new(blaze_own::Vec::new_in(cx.frame())),
+            unread: RefCell::new(with alloc = cx.frame().arena().alloc() { crate::guarded::Scratch::new() }),
             data: RefCell::new(std::vec::Vec::new()),
             left: RefCell::new(std::vec::Vec::new()),
             procs,
@@ -1090,9 +1091,9 @@ pub use askama_macros::Template;
                 .expect("resolve consumer against loaded proc-macro");
             let consumer_root = consumer_ok.names.done.get(&consumer_ok.names.root).expect("consumer root");
             assert!(
-                consumer_root.scope.errors.is_empty(),
+                consumer_root.scope.as_ref().errors.is_empty(),
                 "pub use askama_macros::Template must resolve with zero errors, got {:?}",
-                consumer_root.scope.errors
+                consumer_root.scope.as_ref().errors
             );
         }
 

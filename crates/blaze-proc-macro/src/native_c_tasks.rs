@@ -52,7 +52,7 @@ use core::time::Duration;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
-use blaze_build_script::c_tasks::{self, CCompiler, CStore, Compiled, FileRef, GuestRoots, Looked, Made, PlanError, Refused, Request, TaskError, Toolchain};
+use blaze_build_script::c_tasks::{self, CCompiler, CStore, Compiled, FileRef, GuestRoot, GuestRoots, Looked, Made, PlanError, Refused, Request, TaskError, Today, Toolchain};
 use blaze_build_script::c_tasks_built::Report;
 use blaze_build_script::c_tasks_tree::{self, FIXED_ENV, TREE_LINES, TreeError, TreeExit, TreeJob, TreeRan, TreeRunner};
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
@@ -73,7 +73,7 @@ use bstd::procs::hermetic::{Capture, ClockSpec, Fault, Hermetic, HermeticCapOpts
 
 use crate::guarded::{Guarded, Scratch, SharedGuarded, guard, join_parts as joined, shared_guard};
 use crate::native_c::{DiskFacts, FileArea, GuestToday, Laid, ShelfClang, refused, replace_all};
-use crate::native_script::{NATIVE_BUDGET, OutDir, listed_under, slice_contains as holds, store_out_dir};
+use crate::native_script::{NATIVE_BUDGET, OutDir, list_files, slice_contains as holds, store_out_dir};
 use crate::record::subdir_for_abs;
 
 /// Each compile's deadline: the slowest of aws-lc's objects is far under it.
@@ -209,9 +209,44 @@ const REFUSED: u8 = 2;
 /// saw, and its text.
 #[derive(Clone, Copy)]
 struct Job<'b> {
+    unit: usize,
     request: u32,
     state: u32,
     text: &'b str,
+}
+
+/// Bind the exact depfile to all mutable inputs used by admission. OUT_DIR
+/// comes from the recorded state and the SDK from the toolchain identity.
+/// Reuse the phase's DiskFacts so admission cannot reopen a changed header.
+fn compile_inputs(
+    roots: &GuestRoots<'_>,
+    searched: &[&str],
+    reads: &[u8],
+    today: &dyn Today,
+) -> Result<ContentId, std::string::String> {
+    let mut hash = blaze_ids::Hasher::new("native_c compile inputs");
+    hash.part(reads);
+    let paths = core::str::from_utf8(reads).map_err(|e| format!("invalid C input path: {e}"))?.split_terminator('\0');
+    for (path, file) in paths.map(|path| (path, true)).chain(searched.iter().map(|&path| (path, false))) {
+        let folder = match roots.root_of(path) {
+            Some(GuestRoot::Package) => roots.package,
+            Some(GuestRoot::Dep(root)) => root,
+            Some(GuestRoot::Out | GuestRoot::Sysroot) => continue,
+            None => return Err(format!("compiler input outside guest roots: {path}")),
+        };
+        if file {
+            let digest = today.file(path).map_err(|e| format!("reading compiler input {path}: error {}", e.code))?
+                .ok_or_else(|| format!("compiler input disappeared: {path}"))?;
+            hash.part(path.as_bytes()).part(&digest);
+        }
+        let names = today.listing(folder).map_err(|e| format!("listing compiler search root {folder}: error {}", e.code))?;
+        hash.part(folder.as_bytes());
+        match names {
+            Some(digest) => hash.part(&digest),
+            None => hash.part(&[]),
+        };
+    }
+    Ok(hash.finish())
 }
 
 /// One crate's tasks: `sources` are the laid package, the script's `OUT_DIR` as it ended and
@@ -231,12 +266,77 @@ pub fn run_tasks<'a, 'b>(
     alloc: Alloc<'a>,
 ) -> Result<TasksRun<'a, 'b>, TasksError<'a, 'b>> {
     let no_worker = |words: &str| TasksError::Worker { package, words: GuardedString::from_str_in(words, alloc) };
+    if toolchain.kind != c_tasks::CompilerKind::ShelfClang || toolchain.compiler != setting.shelf.digest || toolchain.target != setting.target {
+        return Err(no_worker("C task cache identity disagrees with the selected compiler or target"));
+    }
+    let mut selected = *setting;
+    let mut keyed_toolchain = *toolchain;
+    let tree_digest;
+    if let Sysroot::Pinned { sha256 } = setting.sysroot {
+        // native_runner_c::PinnedDarwin passes the SDK version/build key and
+        // its SHA-256. Check both against disk before keying tasks by the tree.
+        let apple = setting.target.ends_with("-apple-darwin")
+            && toolchain.sdk.len() == blaze_apple_sdk::SdkId::KEY_LEN;
+        if apple {
+            let key = crate::native_setting::apple_sdk_key(setting.sdk.host, alloc)
+                .map_err(|e| no_worker(&format!("reading Darwin SDK identity: {e}")))?;
+            if toolchain.sdk != key.as_slice() || blaze_sha256::digest(&key) != sha256 {
+                return Err(no_worker("the pinned Darwin SDK identity changed before C task lookup"));
+            }
+        } else if toolchain.sdk != sha256.as_slice() {
+            return Err(no_worker("C task cache identity disagrees with the pinned sysroot"));
+        }
+        let pin = blaze_build_script::toolchain::cross_sysroot_pin(blaze_pins::CLANG_JSON, setting.target)
+            .map_err(|e| no_worker(&format!("invalid cross sysroot pin: {e:?}")))?;
+        tree_digest = crate::native_setting::pinned_digest(setting.sdk.host, pin.marker, alloc)
+            .map_err(|e| no_worker(&format!("hashing pinned sysroot: {e}")))?;
+        if !apple && tree_digest != sha256 {
+            return Err(no_worker("the pinned sysroot is missing or changed before C task lookup"));
+        }
+        keyed_toolchain.sdk = &tree_digest;
+        selected.sysroot = Sysroot::Pinned { sha256: tree_digest };
+        selected.sdk.digest = tree_digest;
+    }
+    let toolchain = &keyed_toolchain;
+    let setting = &selected;
     let world = setting.fs_root.world();
     let clock = world.need_clock().map_err(|missing| no_worker(missing.capability))?;
     let started = clock.now().since_start();
 
     let plan = c_tasks::plan(outputs, &roots, demand, alloc).map_err(|why| TasksError::Task(TaskError::Plan { package, why }))?;
     let c_tasks::Plan { units, planned, archives, counts, trees: tree_requests } = plan;
+    let index = |n: u32| usize::try_from(n).map_err(|_| no_worker("C request index exceeds the host range"));
+    let states = index(outputs.c_state_count())?;
+    if states > c_tasks::MOST_REQUESTS + 1 {
+        return Err(no_worker("too many recorded C request states"));
+    }
+    if sources.len() > blaze_roots::MOST_ROOTS {
+        return Err(no_worker("too many C source roots"));
+    }
+
+    // Worker numbers, state numbers and tree keys can coincide across live runs.
+    // Give each invocation exclusive ownership before any directory is cleared.
+    let work_root = subdir_for_abs(setting.fs_root, setting.work)
+        .map_err(|e| no_worker(crate::record::home_why_str(&e.why)))?;
+    let mut cleanup = crate::native_unit::RunWorkGuard::with_world(setting.fs_root, work_root, alloc);
+    static NEXT_RUN: AtomicUsize = AtomicUsize::new(0);
+    let mut attempts = 0..64;
+    let work = loop {
+        attempts.next().ok_or_else(|| no_worker("all 64 C task work directories already exist"))?;
+        let sequence = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        let name = format!("run-{}-{sequence}", std::process::id());
+        let path = format!("{}/{name}", setting.work);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                cleanup.push_dir(&name);
+                break path;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(no_worker(&format!("{path}: {e}"))),
+        }
+    };
+    let isolated = CTasksSetting { work: work.as_str(), ..*setting };
+    let setting = &isolated;
 
     // The process tree first (c_tasks_tree.rs): what it makes is under `OUT_DIR`, found by its
     // key or run once, sandboxed, by [`ShelfTree`].
@@ -255,7 +355,8 @@ pub fn run_tasks<'a, 'b>(
             done.files
         }
     };
-    let planned = planned as usize;
+    let planned_count = planned;
+    let planned = index(planned)?;
     let texts = with alloc = alloc {
         let mut texts = Scratch::new();
         texts.extend_from_iter(outputs.c_requests());
@@ -270,12 +371,13 @@ pub fn run_tasks<'a, 'b>(
     let (looked, jobs) = with alloc = alloc {
         let mut looked = Scratch::with_capacity(units.len());
         let mut jobs = Scratch::new();
-        for unit in units.iter() {
+        for (at, unit) in units.iter().enumerate() {
             let one = c_tasks::look(package, unit, toolchain, &state_today(unit.state), &area_ro, store, alloc)
                 .map_err(TasksError::Task)?;
             if matches!(one, Looked::Miss { .. }) {
                 let (request, state) = (unit.request, unit.state);
-                jobs.push(Job { request, state, text: texts[request as usize] });
+                let text = texts.get(index(request)?).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
+                jobs.push(Job { unit: at, request, state, text: *text });
             }
             looked.push(one);
         }
@@ -284,27 +386,26 @@ pub fn run_tasks<'a, 'b>(
 
     // Lay each state a miss saw; each state's roots are `sources` with the script's `OUT_DIR`
     // at its state's folder.
-    let states = outputs.c_state_count() as usize;
     let (wanted, folders) = with alloc = alloc {
         let mut wanted = Scratch::with_capacity(states);
         wanted.resize(states, false);
         for job in jobs.iter() {
-            wanted[job.state as usize] = true;
+            *wanted.get_mut(index(job.state)?).ok_or_else(|| no_worker("a planned compile has no recorded OUT_DIR state"))? = true;
         }
         let record = blaze_hex::encode_in(&outputs.crate_digest().0, alloc);
         let mut folders = Scratch::with_capacity(states);
-        for (state, &wanted) in wanted.iter().enumerate() {
+        for (state, &wanted) in (0..outputs.c_state_count()).zip(wanted.iter()) {
             let mut folder = guard(CapString::new(), alloc);
             if wanted {
                 folder.0.push_str(setting.work);
                 folder.0.push_str("/states/");
                 folder.0.push_str(record.as_str());
                 folder.0.push('/');
-                folder.0.push_str(blaze_core::decimal::decimal(u64::from(state as u32), &mut [0; 20]));
-                lay_state(outputs, state as u32, folder.0.as_str())
+                folder.0.push_str(blaze_core::decimal::decimal(u64::from(state), &mut [0; 20]));
+                lay_state(outputs, state, folder.0.as_str())
                     .map_err(|words| TasksError::Lay {
                         package,
-                        state: state as u32,
+                        state,
                         words: GuardedString::from_str_in(words.0.as_str(), alloc),
                     })?;
             }
@@ -314,11 +415,13 @@ pub fn run_tasks<'a, 'b>(
     };
     let state_roots = with alloc = alloc {
         let mut state_roots = Scratch::with_capacity(states);
-        for (state, folder) in folders.iter().enumerate() {
-            let mut laid = Scratch::with_capacity(sources.len() + 1);
-            if wanted[state] {
+        for (state, (folder, &wanted)) in (0..outputs.c_state_count()).zip(folders.iter().zip(wanted.iter())) {
+            let mut laid = Scratch::new();
+            if wanted {
+                laid.try_reserve_exact(sources.len() + 1)
+                    .map_err(|cause| no_worker(&format!("cannot allocate C request state roots: {cause:?}")))?;
                 let mut digest = blaze_ids::Hasher::new("c_tasks laid state");
-                digest.update(&outputs.crate_digest().0).update(&(state as u32).to_le_bytes());
+                digest.update(&outputs.crate_digest().0).update(&state.to_le_bytes());
                 let seen = Laid { guest: roots.out, host: folder.0.as_str(), digest: digest.finish().0, name: "OUT_DIR as the request saw it" };
                 // In place, so each root keeps its index.
                 laid.extend_from_iter(sources.iter().map(|root| if root.guest == roots.out { seen } else { *root }));
@@ -336,16 +439,52 @@ pub fn run_tasks<'a, 'b>(
         by_state
     };
 
-    // Compile the misses in parallel.
-    let answers = compile_all(setting, &by_state, roots, &jobs).map_err(|words| no_worker(&words))?;
+    // Replay every successful discovery between snapshots. Even a source-only
+    // depfile can depend on a negative __has_include probe in a mutable root.
+    let mut answers = compile_all(setting, &by_state, roots, &jobs).map_err(|words| no_worker(&words))?;
+    let mut replay = with alloc = alloc { Scratch::new() };
+    let mut snapshots = with alloc = alloc { Scratch::new() };
+    {
+        let discovery = DiskFacts::new(setting.fs_root, alloc);
+        let before = GuestToday { laid: sources, facts: &discovery };
+        for (index, job) in jobs.iter().enumerate() {
+            let Some(answer) = answers.0.get(index).ok_or_else(|| no_worker("missing discovery slot"))?.as_ref() else { continue };
+            let Answer::Made { reads, .. } = decode(&answer.0) else { continue };
+            let unit = units.get(job.unit).ok_or_else(|| no_worker("missing discovery unit"))?;
+            let snapshot = compile_inputs(&roots, &unit.searched, reads.as_bytes(), &before).map_err(|words| no_worker(&words))?;
+            with alloc = alloc {
+                replay.push(*job);
+                snapshots.push((index, snapshot));
+            }
+        }
+    }
+    let mut rebuilt = compile_all(setting, &by_state, roots, &replay).map_err(|words| no_worker(&words))?;
 
+    // admit rechecks the source against the lookup key. A pre-compile memo would
+    // return the old digest even if a worker compiled newly edited source.
+    let admission = DiskFacts::new(setting.fs_root, alloc);
+    let now = GuestToday { laid: sources, facts: &admission };
+    for (at, &(index, snapshot)) in snapshots.iter().enumerate() {
+        // Even failure or cancellation must replace the discovery answer.
+        let slot = answers.0.get_mut(index).ok_or_else(|| no_worker("missing discovery slot"))?;
+        *slot = rebuilt.0.get_mut(at).ok_or_else(|| no_worker("missing replay slot"))?.take();
+        let Some(answer) = slot.as_ref() else { continue };
+        if let Answer::Made { reads, .. } = decode(&answer.0) {
+            let unit = jobs.get(index).and_then(|job| units.get(job.unit)).ok_or_else(|| no_worker("missing replay unit"))?;
+            let after = compile_inputs(&roots, &unit.searched, reads.as_bytes(), &now).map_err(|words| no_worker(&words))?;
+            if after != snapshot {
+                return Err(no_worker(&format!("compiler dependencies changed while compiling {}", unit.source)));
+            }
+        }
+    }
     // Record them in plan order; the first failure, in plan order, is the error.
-    let mut report = Report { requests: counts.requests, planned: planned as u32, assumed: counts.assumed, archives: archives.len() as u32, ..Report::default() };
+    let archive_count = u32::try_from(archives.len()).map_err(|_| no_worker("too many C archives"))?;
+    let mut report = Report { requests: counts.requests, planned: planned_count, assumed: counts.assumed, archives: archive_count, ..Report::default() };
     let mut objects = with alloc = alloc { Scratch::with_capacity(units.len()) };
     let mut first: Option<TasksError<'a, 'b>> = None;
     let mut answer_at = 0usize;
     for (at, unit) in units.iter().enumerate() {
-        let (pre, free_slot) = match looked[at] {
+        let (pre, free_slot) = match *looked.get(at).ok_or_else(|| no_worker("missing C lookup result"))? {
             Looked::Hit(file) => {
                 report.found += 1;
                 with alloc = alloc { objects.push(file.file()); }
@@ -355,7 +494,8 @@ pub fn run_tasks<'a, 'b>(
         };
         let answer = answers.0.get(answer_at).and_then(|it| it.as_ref());
         answer_at += 1;
-        let command = || with alloc = alloc { c_tasks_tree::command(texts[unit.request as usize]) };
+        let text = *texts.get(index(unit.request)?).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
+        let command = || with alloc = alloc { c_tasks_tree::command(text) };
         let Some(answer) = answer else {
             // Not run: a failure stopped new compiles first.
             with alloc = alloc { objects.push(FileRef { sha256: [0; 32], len: 0 }); }
@@ -363,8 +503,9 @@ pub fn run_tasks<'a, 'b>(
         };
         match decode(&answer.0) {
             Answer::Made { object, reads } => {
-                let paths = reads.split(|byte| *byte == 0).filter(|read| !read.is_empty()).map(answer_text);
-                c_tasks::admit(package, unit, pre, free_slot, object, paths, &roots, &state_today(unit.state), store, alloc).map_err(TasksError::Task)?;
+                let paths = reads.split_terminator('\0');
+                let current = c_tasks::StateToday { outputs, state: unit.state, rest: &now };
+                c_tasks::admit(package, unit, pre, free_slot, object, paths, &roots, &current, store, alloc).map_err(TasksError::Task)?;
                 report.compiled += 1;
                 with alloc = alloc { objects.push(object); }
             }
@@ -401,15 +542,20 @@ pub fn run_tasks<'a, 'b>(
     }
 
     // The archives, from the demanded objects alone.
+    if index(report.compiled)? != jobs.len() {
+        return Err(no_worker("the compile plan has missing object answers"));
+    }
+    let units = units.get(..planned).ok_or_else(|| no_worker("missing archive units"))?;
+    let objects = objects.get(..planned).ok_or_else(|| no_worker("missing archive objects"))?;
     let mut area = FileArea { folder: setting.area };
     let mut made = GuardedVec::with_capacity_in(archives.len(), alloc);
     for plan in archives.iter() {
-        let (one, ran) = c_tasks::archive(package, plan, &units[..planned], &objects[..planned], &mut area, store, alloc).map_err(TasksError::Task)?;
+        let (one, ran) = c_tasks::archive(package, plan, units, objects, &mut area, store, alloc).map_err(TasksError::Task)?;
         report.archives_made += u32::from(ran);
-        report.archive_bytes += one.file.len;
+        report.archive_bytes = report.archive_bytes.checked_add(one.file.len).ok_or_else(|| no_worker("archive byte count overflow"))?;
         made.push(one);
     }
-    report.ms = clock.now().since_start().saturating_sub(started).as_millis() as u64;
+    report.ms = u64::try_from(clock.now().since_start().saturating_sub(started).as_millis()).map_err(|_| no_worker("C task duration overflow"))?;
     Ok(TasksRun { made, tree, report })
 }
 
@@ -431,14 +577,20 @@ fn lay_state<'a>(
     }
     std::fs::create_dir_all(folder).map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{folder}: {e}")))?;
     for (name, bytes) in entries.iter() {
-        if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        if name.contains('\\') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
             return Err(crate::guarded::format_scratch(alloc, format_args!("the state names `{name}`, which is not a path under OUT_DIR")));
         }
         let path = joined(&[folder, "/", name]);
         let path = path.0.as_str();
         let done = match bytes {
             None => std::fs::create_dir_all(path),
-            Some(bytes) => std::fs::write(path, bytes),
+            Some(bytes) => {
+                if let Some((parent, _)) = path.rsplit_once('/') {
+                    std::fs::create_dir_all(parent).map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{parent}: {e}")))?;
+                }
+                write_tree_file(path, bytes, |err| crate::guarded::format_scratch(alloc, format_args!("{path}: {err}")))?;
+                Ok(())
+            }
         };
         done.map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{path}: {e}")))?;
     }
@@ -447,7 +599,7 @@ fn lay_state<'a>(
 
 /// A worker's answer, read back.
 enum Answer<'a> {
-    Made { object: FileRef, reads: &'a [u8] },
+    Made { object: FileRef, reads: &'a str },
     Failed { status: i32, first_lines: &'a str },
     Refused { words: &'a str },
 }
@@ -470,28 +622,31 @@ fn encode_text(tag: u8, status: i32, text: &str, out: &mut CapVec<u8>) using all
 
 /// `bytes` as [`encode_made`] or [`encode_text`] wrote them; a malformed answer (no worker
 /// writes one) is a refusal, which the caller names by the unit's source.
-fn answer_text(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes).unwrap_or("(not UTF-8)")
-}
-
 fn decode(bytes: &[u8]) -> Answer<'_> {
+    let malformed = Answer::Refused { words: "a compile worker's answer is malformed" };
     match bytes.split_first() {
-        Some((&MADE, rest)) if rest.len() >= 40 => {
-            let mut sha256 = [0u8; 32];
-            sha256.copy_from_slice(&rest[..32]);
-            let mut len = [0u8; 8];
-            len.copy_from_slice(&rest[32..40]);
-            Answer::Made { object: FileRef { sha256, len: u64::from_le_bytes(len) }, reads: &rest[40..] }
+        Some((&MADE, rest)) => {
+            let (Some(sha256), Some(len), Some(reads)) = (rest.get(..32), rest.get(32..40), rest.get(40..)) else {
+                return malformed;
+            };
+            let Ok(sha256) = sha256.try_into() else { return malformed };
+            let (Ok(len), Ok(reads)) = (len.try_into(), core::str::from_utf8(reads)) else { return malformed };
+            if !reads.ends_with('\0') || reads.split_terminator('\0').any(str::is_empty) {
+                return malformed;
+            }
+            Answer::Made { object: FileRef { sha256, len: u64::from_le_bytes(len) }, reads }
         }
-        Some((&tag, rest)) if (tag == FAILED || tag == REFUSED) && rest.len() >= 4 => {
-            let mut status = [0u8; 4];
-            status.copy_from_slice(&rest[..4]);
-            match tag {
-                FAILED => Answer::Failed { status: i32::from_le_bytes(status), first_lines: answer_text(&rest[4..]) },
-                _ => Answer::Refused { words: answer_text(&rest[4..]) },
+        Some((&tag, rest)) if tag == FAILED || tag == REFUSED => {
+            let (Some(status), Some(text)) = (rest.get(..4), rest.get(4..)) else { return malformed };
+            let Ok(text) = core::str::from_utf8(text) else { return malformed };
+            if tag == FAILED {
+                let Ok(status) = status.try_into() else { return malformed };
+                Answer::Failed { status: i32::from_le_bytes(status), first_lines: text }
+            } else {
+                Answer::Refused { words: text }
             }
         }
-        _ => Answer::Refused { words: "a compile worker's answer is malformed (native_c_tasks.rs `decode`)" },
+        Some(_) | None => malformed,
     }
 }
 
@@ -500,7 +655,7 @@ fn decode(bytes: &[u8]) -> Answer<'_> {
 fn empty_worker_answers(count: usize, shared: blaze_own::SharedAlloc<'static>) -> SharedGuarded<'static, CapVec<Option<Bytes>>> {
     let alloc = shared.local();
     with alloc = alloc {
-        let mut answers = shared_guard(CapVec::with_capacity(count), shared);
+        let mut answers = shared_guard(CapVec::with_capacity(count.min(c_tasks::MOST_REQUESTS)), shared);
         for _ in 0..count {
             answers.0.push(None);
         }
@@ -520,25 +675,37 @@ fn compile_all<'b>(
     if jobs.is_empty() {
         return Ok(answers);
     }
-    let workers = (setting.workers.max(1) as usize).min(jobs.len());
+    let workers = usize::try_from(setting.workers.max(1)).map_err(|_| "worker count exceeds the host range".to_owned())?.min(jobs.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let done = std::thread::scope(|scope| {
-        let mut handles = std::vec::Vec::with_capacity(workers);
+        let mut handles = GuardedVec::with_capacity_in(workers, shared.local());
         for n in 0..workers {
             let (next, stop) = (&next, &stop);
-            handles.push(scope.spawn(move || worker(setting, sources, roots, jobs, n, next, stop)));
+            let handle = std::thread::Builder::new().spawn_scoped(scope, move || worker(setting, sources, roots, jobs, n, next, stop));
+            let failed = handle.is_err();
+            handles.push(handle);
+            if failed {
+                stop.store(true, Ordering::Release);
+                break;
+            }
         }
-        let mut all = std::vec::Vec::with_capacity(workers);
+        let mut all = GuardedVec::with_capacity_in(workers, shared.local());
         for handle in handles {
-            all.push(handle.join().map_err(|_| "a compile worker panicked".to_owned()).and_then(|it| it));
+            all.push(handle.map_err(|e| format!("starting a compile worker: {e}"))
+                .and_then(|handle| handle.join().map_err(|cause| {
+                    let reason = cause.downcast_ref::<&str>().copied()
+                        .or_else(|| cause.downcast_ref::<std::string::String>().map(|s| s.as_str()))
+                        .unwrap_or("non-string panic payload");
+                    format!("a compile worker panicked: {reason}")
+                })).and_then(|it| it));
         }
         all
     });
     for one in done {
         let mut one = one?;
         while let Some((job, answer)) = one.0.pop() {
-            answers.0[job as usize] = Some(answer);
+            *answers.0.get_mut(job).ok_or_else(|| format!("invalid compile worker job {job}"))? = Some(answer);
         }
     }
     Ok(answers)
@@ -554,7 +721,7 @@ fn worker<'b>(
     n: usize,
     next: &AtomicUsize,
     stop: &AtomicBool,
-) -> Result<SharedGuarded<'static, CapVec<(u32, Bytes)>>, std::string::String> {
+) -> Result<SharedGuarded<'static, CapVec<(usize, Bytes)>>, std::string::String> {
     let heap: &'static Heap = setting.heap;
     let shared = heap.shared();
     let shared_alloc = shared.local();
@@ -565,7 +732,7 @@ fn worker<'b>(
     let spawner = world.need_host().and_then(|host| host.spawner()).map_err(|missing| missing.capability.to_owned())?;
     let clock = world.need_clock().map_err(|missing| missing.capability.to_owned())?;
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: world.need_clock().map_err(|missing| missing.capability.to_owned())? });
-    let cx = world.cx(Duration::MAX, bstd::mem::TASK_FRAME).map_err(|_| "the worker's world stopped".to_owned())?;
+    let cx = world.cx(Duration::MAX, bstd::mem::TASK_FRAME).map_err(|e| format!("the worker's world stopped: {e}"))?;
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|e| format!("no frame for a compile worker: {e:?}"))?;
     let erased = blaze_own::Erased::new(&frame);
     let frame_alloc = erased.handle();
@@ -576,6 +743,10 @@ fn worker<'b>(
         }
         let at = next.fetch_add(1, Ordering::AcqRel);
         let Some(job) = jobs.get(at) else { break };
+        let Some(&laid) = usize::try_from(job.state).ok().and_then(|state| sources.get(state)) else {
+            stop.store(true, Ordering::Release);
+            return Err(format!("C request {} has no laid OUT_DIR state {}", job.request, job.state));
+        };
         let mut clang = ShelfClang {
             hermetic: &hermetic,
             cx: &cx,
@@ -586,7 +757,7 @@ fn worker<'b>(
             sdk_extra: setting.sdk_extra,
             sysroot: setting.sysroot,
             target: setting.target,
-            sources: sources[job.state as usize],
+            sources: laid,
             roots,
             task_out: &task_out,
             area: setting.area,
@@ -608,12 +779,16 @@ fn worker<'b>(
                         encode_text(REFUSED, 0, refused.words.as_str(), &mut bytes.0);
                     }
                 },
-                _ => {
+                Ok(Request::Archive(_)) | Ok(Request::Tree { .. }) | Ok(Request::Probe { .. }) => {
                     stop.store(true, Ordering::Release);
                     encode_text(REFUSED, 0, "the request is no object compile when read again (native_c_tasks.rs `worker`)", &mut bytes.0);
                 }
+                Err(error) => {
+                    stop.store(true, Ordering::Release);
+                    encode_text(REFUSED, 0, &format!("rereading C request: {error:?}"), &mut bytes.0);
+                }
             }
-            answers.0.push((at as u32, bytes));
+            answers.0.push((at, bytes));
         }
     }
     Ok(answers)
@@ -636,7 +811,7 @@ const LAID_MTIME: u64 = 946_684_800;
 /// The runner's form, in the tree's key (c_tasks_tree.rs `TreeInputs::runner`): what
 /// [`ShelfTree`] adds to the environment and how it lays the state. A change to either is a
 /// new form.
-pub const TREE_RUNNER: &str = "native_c_tasks ShelfTree 2";
+pub const TREE_RUNNER: &str = "native_c_tasks ShelfTree 3";
 
 /// The host tools one crate's tree may start (pins/clang.json `host_tools`, `granted` to its
 /// package), each by its SHA-256 (native_runner_c.rs), and the OS build their libraries and
@@ -668,7 +843,7 @@ pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaz
             if real.as_os_str() != program {
                 return Err(words(format!("the host tool `{}` is granted at {program}, whose real path is {}: the table names real paths", tool.name, real.display())));
             }
-            let bytes = std::fs::read(program).map_err(|e| words(format!("{program}: {e}")))?;
+            let bytes = crate::include_reads::read_artifact(Path::new(program)).map_err(|e| words(format!("{program}: {e}")))?;
             let name = match at {
                 0 => bump.alloc_str(tool.name),
                 _ => bump.alloc_str(&format!("{}+{program}", tool.name)),
@@ -691,7 +866,7 @@ pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaz
 pub fn tree_tools_digest(trees: &TreeTools<'_>) -> [u8; 32] {
     let mut hasher = blaze_ids::Hasher::new("native_c_tasks tree tools 1");
     hasher.part(TREE_RUNNER.as_bytes()).part(trees.os_build.as_bytes());
-    hasher.update(&(trees.keys.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(trees.keys.len()).to_le_bytes());
     for key in trees.keys {
         hasher.part(key.name.as_bytes()).part(&key.digest).update(&[u8::from(key.runs_out_dir)]);
     }
@@ -729,34 +904,43 @@ fn names_on(byte: u8) -> bool {
 /// folder where a word begins with it, or a flag's letters do (`-I/out/x`, `--prefix=/out`).
 /// A guest spelling inside a word (`a/out`) or followed by a name's byte is left as it is.
 fn to_host<'a>(text: &str, pairs: &[(&str, &str)]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let bytes = text.as_bytes();
     let mut out = guard(CapString::with_capacity(text.len()), alloc);
-    let (mut word, mut slashed, mut copied, mut at) = (0usize, false, 0usize, 0usize);
-    while at < bytes.len() {
-        let byte = bytes[at];
-        if ends_word(byte) {
-            (word, slashed) = (at + 1, false);
-            at += 1;
-            continue;
-        }
+    let mut rest = text;
+    let mut at_start = true;
+    let mut flag = false;
+    let mut slashed = false;
+    while let Some(&byte) = rest.as_bytes().first() {
         if byte == b'/' && !slashed {
             slashed = true;
-            let before = &text[word..at];
-            if before.is_empty() || before.starts_with('-') {
-                let rest = &text[at..];
-                let found = pairs.iter().find(|(guest, _)| rest.starts_with(guest) && !bytes.get(at + guest.len()).is_some_and(|next| names_on(*next)));
-                if let Some((guest, host)) = found {
-                    out.0.push_str(&text[copied..at]);
+            if at_start || flag {
+                let found = pairs.iter().find_map(|(guest, host)| {
+                    let tail = rest.strip_prefix(*guest)?;
+                    if tail.as_bytes().first().map_or(false, |next| names_on(*next)) {
+                        return None;
+                    }
+                    Some((*host, tail))
+                });
+                if let Some((host, tail)) = found {
                     out.0.push_str(host);
-                    at += guest.len();
-                    copied = at;
+                    rest = tail;
+                    at_start = false;
                     continue;
                 }
             }
         }
-        at += 1;
+        if at_start {
+            flag = byte == b'-';
+        }
+        at_start = ends_word(byte);
+        if at_start {
+            slashed = false;
+        }
+        let mut chars = rest.chars();
+        if let Some(ch) = chars.next() {
+            out.0.push(ch);
+        }
+        rest = chars.as_str();
     }
-    out.0.push_str(&text[copied..]);
     out
 }
 
@@ -792,8 +976,12 @@ fn scratch_text<'a>(text: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a>
 type StepVars<'a> = CapVec<(Guarded<'a, CapString>, Guarded<'a, CapString>)>;
 
 /// Writes `bytes` to `path` inside a process tree's staging directory.
-fn write_tree_file<E>(path: &str, bytes: &[u8], on_err: impl FnOnce(&dyn fmt::Display) -> E) -> Result<(), E> {
-    std::fs::write(path, bytes).map_err(|e| on_err(&e))
+fn write_tree_file<E>(path: &str, bytes: &[u8], on_err: impl FnOnce(&dyn fmt::Display) -> E) -> Result<std::fs::File, E> {
+    use std::io::Write as _;
+    std::fs::File::create_new(path).and_then(|mut file| {
+        file.write_all(bytes)?;
+        Ok(file)
+    }).map_err(|e| on_err(&e))
 }
 
 /// Lays `entries` (an `OUT_DIR` state: c_tasks.rs `laid_state`) at `folder`, made anew: each
@@ -805,7 +993,7 @@ fn lay_tree<'a>(
 ) -> Result<(), Guarded<'a, CapString>> using alloc: Alloc<'a> {
     let laid_at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(LAID_MTIME);
     for (name, bytes) in entries {
-        if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        if name.contains('\\') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
             return Err(crate::guarded::format_scratch(alloc, format_args!("the state names `{name}`, which is not a path under OUT_DIR")));
         }
         let path = joined(&[folder, "/", name]);
@@ -817,8 +1005,7 @@ fn lay_tree<'a>(
                 if let Some((parent, _)) = path.rsplit_once('/') {
                     std::fs::create_dir_all(parent).map_err(|e| failed(&e))?;
                 }
-                write_tree_file(path, bytes, failed)?;
-                let file = std::fs::File::options().write(true).open(path).map_err(|e| failed(&e))?;
+                let file = write_tree_file(path, bytes, failed)?;
                 file.set_modified(laid_at).map_err(|e| failed(&e))?;
                 #[cfg(unix)]
                 {
@@ -878,7 +1065,7 @@ impl ShelfTree<'_> {
                 if let Some(dyn_linker) = self.setting.sdk_dynamic_linker {
                     let covered = out.iter().any(|(seen, _)| {
                         seen.0.as_str() == dyn_linker
-                            || dyn_linker.strip_prefix(seen.0.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                            || dyn_linker.strip_prefix(seen.0.as_str()).map_or(false, |rest| rest.starts_with('/'))
                     });
                     if !covered {
                         push_unique(&mut out, dyn_linker, self.setting.sdk.digest, alloc);
@@ -922,19 +1109,23 @@ fn build_tree_mounts<'a, 'b>(
     key: ContentId,
 ) -> Result<(Scratch<'a, Root<'static>>, Scratch<'a, Mount<'b>>, RootId), Refused<'a>> using alloc: Alloc<'a> {
     let fail = |parts: &[&str]| refused(alloc, parts);
-    let mut root_list = Scratch::with_capacity(read_roots.len() + 2);
-    let mut mounts = Scratch::with_capacity(read_roots.len() + 2);
+    let count = read_roots.len() + usize::from(external_cfg_dir.is_some()) + 1;
+    if count > blaze_roots::MOST_ROOTS {
+        return Err(fail(&["too many folders read by a process tree"]));
+    }
+    let mut root_list = Scratch::with_capacity(count);
+    let mut mounts = Scratch::with_capacity(count);
     for (at, (folder, digest)) in read_roots.iter().enumerate() {
-        let id = RootId::from_index(at).map_err(|_| fail(&["too many folders read by a process tree"]))?;
+        let id = RootId::from_index(at).map_err(|e| fail(&["too many folders read by a process tree: ", &format!("{e:?}")]))?;
         root_list.push(Root { name: "a folder a process tree reads", kind: RootKind::Tree { tree: Digest(*digest) } });
         mounts.push(Mount { spelling: folder.0.as_bytes(), root: id });
     }
     if let Some(ext_dir) = external_cfg_dir {
-        let id = RootId::from_index(root_list.len()).map_err(|_| fail(&["too many folders read by a process tree"]))?;
+        let id = RootId::from_index(root_list.len()).map_err(|e| fail(&["too many folders read by a process tree: ", &format!("{e:?}")]))?;
         root_list.push(Root { name: "a process tree's staged clang config dir", kind: RootKind::Tree { tree: Digest(key.0) } });
         mounts.push(Mount { spelling: ext_dir.as_bytes(), root: id });
     }
-    let output = RootId::from_index(root_list.len()).map_err(|_| fail(&["too many folders read by a process tree"]))?;
+    let output = RootId::from_index(root_list.len()).map_err(|e| fail(&["too many folders read by a process tree: ", &format!("{e:?}")]))?;
     root_list.push(Root { name: "a process tree's folder", kind: RootKind::Output });
     mounts.push(Mount { spelling: output_folder.as_bytes(), root: output });
     Ok((root_list, mounts, output))
@@ -1050,10 +1241,10 @@ impl TreeRunner for ShelfTree<'_> {
                 let staged_ld = with alloc = alloc { joined(&[linux_cfg_stage_dir, "/ld.lld"]) };
                 #[cfg(unix)]
                 symlink(shelf_lld.0.as_str(), staged_ld.0.as_str())
-                    .map_err(|_| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld"]))?;
+                    .map_err(|e| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld: ", &e.to_string()]))?;
                 #[cfg(not(unix))]
                 std::fs::hard_link(shelf_lld.0.as_str(), staged_ld.0.as_str())
-                    .map_err(|_| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld"]))?;
+                    .map_err(|e| fail(&[staged_ld.0.as_str(), ": could not link ld.lld to shelf lld: ", &e.to_string()]))?;
                 with alloc = alloc { held.push(scratch_text(staged_ld.0.as_str())); }
                 Some(staged_ld)
             }
@@ -1076,7 +1267,8 @@ impl TreeRunner for ShelfTree<'_> {
                     embed_runtime_paths: runs_out_dir,
                 };
                 let cfg_path = with alloc = alloc { joined(&[linux_cfg_stage_dir, "/clang.cfg"]) };
-                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON)
+                    .map_err(|e| fail(&["invalid clang pin: ", &format!("{e:?}")]))?;
                 let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
                 write_tree_file(cfg_path.0.as_str(), cfg_text.as_bytes(), |_| {
                     fail(&[cfg_path.0.as_str(), ": could not write process-tree clang config"])
@@ -1085,13 +1277,16 @@ impl TreeRunner for ShelfTree<'_> {
             }
             Sysroot::Pinned { sha256 } => {
                 let cfg_path = with alloc = alloc { joined(&[linux_cfg_stage_dir, "/clang.cfg"]) };
-                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON)
+                    .map_err(|e| fail(&["invalid clang pin: ", &format!("{e:?}")]))?;
+                let pin = blaze_build_script::toolchain::cross_sysroot_pin(blaze_pins::CLANG_JSON, setting.target)
+                    .map_err(|e| fail(&["invalid cross sysroot pin: ", &format!("{e:?}")]))?;
                 let verified = verify_pinned_sysroot(
                     setting.target,
                     sdk,
                     PinnedSysrootSource::EnvVar,
                     sha256,
-                    |_| Some(sha256),
+                    |path| crate::native_setting::probe_pinned_sysroot_sha256(path, pin.marker, alloc),
                 )
                 .map_err(|err| with alloc = alloc { refused(alloc, &[err.format_message().as_str()]) })?;
                 let cfg_text = format_pinned_cross_clang_cfg(&verified, &shown, Shelf { dir: shelf, clang_major }, alloc);
@@ -1129,14 +1324,14 @@ impl TreeRunner for ShelfTree<'_> {
         };
         let folder_dir = subdir_for_abs(setting.fs_root, folder)
             .map_err(|e| fail(&["the tree's folder: ", crate::record::home_why_str(&e.why)]))?;
-        let files = OutDir { root: output, folder, dir: folder_dir, package_root: None };
+        let files = OutDir { alloc, root: output, folder, dir: folder_dir, package_root: None };
 
         // 5. The world, its clock and the hermetic capability: one deadline for every step.
         let world = setting.fs_root.world();
         let spawner = world.need_host().and_then(|host| host.spawner()).map_err(|missing| fail(&["the tree's world has no ", missing.capability]))?;
         let clock = world.need_clock().map_err(|missing| fail(&["the tree's world has no ", missing.capability]))?;
         let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: world.need_clock().map_err(|missing| fail(&["the tree's world has no ", missing.capability]))? });
-        let cx = world.cx(TREE_DEADLINE.saturating_add(Duration::from_secs(60)), bstd::mem::TASK_FRAME).map_err(|_| fail(&["the tree's world stopped"]))?;
+        let cx = world.cx(TREE_DEADLINE.saturating_add(Duration::from_secs(60)), bstd::mem::TASK_FRAME).map_err(|e| fail(&["the tree's world stopped: ", &e.to_string()]))?;
         let ends = clock.now().since_start().saturating_add(TREE_DEADLINE);
         let path = host_tools::path_folders(self.tools.tools, alloc);
         let path_value = with alloc = alloc {
@@ -1159,9 +1354,15 @@ impl TreeRunner for ShelfTree<'_> {
             // built) a program under OUT_DIR by its guest path.
             let (program, digest) = match first.contains('/') {
                 true => {
-                    let host = with alloc = alloc { to_host(first, &pairs) };
-                    if !runs_out_dir || !host.0.as_str().starts_with(out) {
+                    let relative = first.strip_prefix(self.roots.out).and_then(|rest| rest.strip_prefix('/'));
+                    let Some(relative) = relative.filter(|path| runs_out_dir && !path.contains('\\')
+                        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")) else {
                         return Err(fail(&["`", first, "` is under no folder a process tree may start a program from"]));
+                    };
+                    let host = with alloc = alloc { joined(&[out, "/", relative]) };
+                    let real = std::fs::canonicalize(host.0.as_str()).map_err(|e| fail(&[first, ": ", &e.to_string()]))?;
+                    if !real.starts_with(Path::new(out)) || !real.is_file() {
+                        return Err(fail(&["the tree program is not a file under OUT_DIR: ", first]));
                     }
                     (host, key.0)
                 }
@@ -1243,13 +1444,13 @@ impl TreeRunner for ShelfTree<'_> {
                     let (name, value) = (name.0.as_str(), value.0.as_str());
                     match env.last_mut() {
                         Some(last) if last.0 == name => *last = (name, value),
-                        _ => env.push((name, value)),
+                        Some(_) | None => env.push((name, value)),
                     }
                 }
                 env
             };
 
-            let roots = Roots::new(&root_list).map_err(|_| fail(&["the roots of a process tree were refused"]))?;
+            let roots = Roots::new(&root_list).map_err(|e| fail(&["the roots of a process tree were refused: ", &format!("{e:?}")]))?;
             let now = clock.now().since_start();
             let left = ends.saturating_sub(now);
             if left.is_zero() {
@@ -1277,21 +1478,21 @@ impl TreeRunner for ShelfTree<'_> {
             })
             .map_err(|error| refused(alloc, &["the process tree's spec was refused: ", &format!("{:?} ({:?})", error.fault, error.rule)]))?;
             let ran = match hermetic.run(&cx, &spec, &files, alloc) {
-                Ok(ran) => ran,
+                Ok(ran) => guard(ran, alloc),
                 Err(error) => {
                     return match error.fault {
                         Fault::Stopped(Stop::Deadline) => Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: GuardedString::new_in(alloc) }),
-                        Fault::Stopped(_) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: GuardedString::new_in(alloc) }),
+                        Fault::Stopped(Stop::Budget(_) | Stop::Stream { .. }) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: GuardedString::new_in(alloc) }),
                         fault => Err(refused(alloc, &["the process tree was refused: ", &format!("{fault:?} ({:?})", error.rule)])),
                     };
                 }
             };
-            let exit = match ran.exit {
+            let exit = match ran.0.exit {
                 Exit::Exited(0) => continue,
                 Exit::Exited(code) => TreeExit::Code(code),
                 Exit::Signaled(signal) => TreeExit::Signal(signal),
             };
-            let lines = with alloc = alloc { c_tasks_tree::last_lines(&ran.stderr, TREE_LINES) };
+            let lines = with alloc = alloc { c_tasks_tree::last_lines(&ran.0.stderr, TREE_LINES) };
             let last_lines = with alloc = alloc { to_guest(lines.as_str(), &shown) };
             return Ok(TreeRan::Failed { request, exit, last_lines: GuardedString::from_str_in(last_lines.0.as_str(), alloc) });
         }
@@ -1302,10 +1503,11 @@ impl TreeRunner for ShelfTree<'_> {
         // or one the link asks for, is refused naming the file and the folder it holds.
         let out_dir_cap = subdir_for_abs(setting.fs_root, out)
             .map_err(|e| fail(&["the tree's OUT_DIR: ", crate::record::home_why_str(&e.why)]))?;
-        let listed = listed_under(&out_dir_cap, out).map_err(|e| fail(&["the tree's OUT_DIR could not be listed: ", &e.to_string()]))?;
+        let listed = list_files(&out_dir_cap, out, false, alloc, |_| true)
+            .map_err(|e| fail(&["the tree's OUT_DIR could not be listed: ", &e.to_string()]))?;
         let demand = self.demand;
         let demanded = |name: &str| demand.iter().any(|asked| *asked == name);
-        let mut kept: std::vec::Vec<crate::native_script::Listed> = std::vec::Vec::with_capacity(listed.len());
+        let mut kept = GuardedVec::with_capacity_in(listed.len().min(c_tasks_tree::MOST_TREE_FILES), alloc);
         let mut left_out = 0u32;
         for entry in listed {
             let name = entry.name.as_str();
@@ -1316,8 +1518,15 @@ impl TreeRunner for ShelfTree<'_> {
                 left_out += 1;
                 continue;
             }
-            let bytes = std::fs::read(format!("{out}/{name}")).map_err(|e| fail(&[name, ": ", &e.to_string()]))?;
-            let same = laid.binary_search_by(|(laid_name, _)| (*laid_name).cmp(name)).ok().and_then(|at| laid[at].1).is_some_and(|was| was == bytes.as_slice());
+            let (file, meta) = crate::include_reads::open_artifact(&Path::new(out).join(name))
+                .map_err(|e| fail(&[name, ": ", &e.to_string()]))?;
+            if meta.len() > FileLimits::DEFAULT.bytes {
+                return Err(fail(&["process-tree file exceeds in-memory inspection limit: ", name]));
+            }
+            let bytes = crate::include_reads::read_bytes(file, &meta)
+                .map_err(|e| fail(&[name, ": ", &e.to_string()]))?;
+            let same = laid.binary_search_by(|(laid_name, _)| (*laid_name).cmp(name)).ok()
+                .and_then(|at| laid.get(at)).and_then(|entry| entry.1) == Some(bytes.as_slice());
             if same {
                 continue;
             }
@@ -1332,6 +1541,9 @@ impl TreeRunner for ShelfTree<'_> {
                 }
                 left_out += 1;
                 continue;
+            }
+            if kept.len() == c_tasks_tree::MOST_TREE_FILES {
+                return Err(fail(&["too many process-tree output files at ", name]));
             }
             kept.push(entry);
         }
@@ -1366,9 +1578,8 @@ fn inject_prefix_map_flags<'a>(
     maps.0.push_str(" -Wno-unused-command-line-argument");
     let trimmed = maps.0.as_str().trim_start();
     for flags in PREFIX_MAP_FLAG_VARS {
-        match vars.iter().rposition(|(name, _)| name.0.as_str() == flags) {
-            Some(at) => {
-                let (_, value) = &mut vars[at];
+        match vars.iter_mut().rev().find(|(name, _)| name.0.as_str() == flags) {
+            Some((_, value)) => {
                 if value.0.is_empty() {
                     value.0.push_str(trimmed);
                 } else {
@@ -1406,6 +1617,7 @@ fn inject_linux_clang_override<'a>(
 
 #[cfg(test)]
 mod tree_spelling_tests {
+    use crate::TestValue as _;
     use super::{
         CTasksSetting, ContentId, Digest, Duration, GuestRoots, Laid, LinuxClangLink, Mount,
         PREFIX_MAP_FLAG_VARS, Root, RootId, RootKind, Roots, Shelf, ShelfTree, Sysroot, TREE_RUNNER, TreeTools,
@@ -1415,6 +1627,33 @@ mod tree_spelling_tests {
 
     fn lookup<'a>(vars: &'a StepVars<'_>, name: &str) -> Option<&'a str> {
         vars.iter().rev().find(|(k, _)| k.0.as_str() == name).map(|(_, v)| v.0.as_str())
+    }
+
+    #[test]
+    fn newly_discovered_headers_and_negative_searches_bind_the_recompile() {
+        use blaze_build_script::c_tasks::{FactError, Today};
+
+        struct Phase { header: u8, names: u8 }
+        impl Today for Phase {
+            fn file(&self, path: &str) -> Result<Option<[u8; 32]>, FactError> {
+                Ok(Some([if path == "/pkg/new.h" { self.header } else { 0 }; 32]))
+            }
+            fn listing(&self, path: &str) -> Result<Option<[u8; 32]>, FactError> {
+                Ok(Some([if path == "/deps/lib" { self.names } else { 0 }; 32]))
+            }
+        }
+        let roots = GuestRoots { package: "/pkg", out: "/out", builds: "/builds", deps: "/deps", sysroot: "/sdk" };
+        let snapshot = |header, names, paths: &[u8]| {
+            super::compile_inputs(&roots, &["/deps/lib/include"], paths, &Phase { header, names }).required("compile inputs")
+        };
+        let reads = b"/pkg/src.c\0/pkg/new.h\0";
+        let before = snapshot(1, 1, reads);
+        assert_eq!(before, snapshot(1, 1, reads));
+        assert_ne!(before, snapshot(2, 1, reads));
+        assert_ne!(before, snapshot(1, 2, reads));
+        let source_only = b"/pkg/src.c\0";
+        assert_ne!(before, snapshot(1, 1, source_only));
+        assert_ne!(snapshot(1, 1, source_only), snapshot(1, 2, source_only));
     }
 
     /// A guest folder is made its host folder where a word or a flag's letters begin with it,
@@ -1442,8 +1681,8 @@ mod tree_spelling_tests {
     }
 
     #[test]
-    fn tree_runner_version_is_bumped_for_linux_config_injection() {
-        assert_eq!(TREE_RUNNER, "native_c_tasks ShelfTree 2");
+    fn tree_runner_version_covers_unfiltered_output_walks() {
+        assert_eq!(TREE_RUNNER, "native_c_tasks ShelfTree 3");
     }
 
     #[test]
@@ -1618,7 +1857,7 @@ mod tree_spelling_tests {
             "/nix/store/d-extra/lib",
         ];
         let sim_io = bstd::io::Io::sim(1);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let sim_root = sim_io.need_fs().required("sim fs").root();
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
@@ -1674,13 +1913,13 @@ mod tree_spelling_tests {
                 "/h/work with spaces/trees/k",
                 ContentId([0xaa; 32]),
             )
-            .expect("build_tree_mounts")
+            .required("build_tree_mounts")
         };
         assert!(
             mounts.iter().any(|m| m.spelling == b"/run/user/1000/blaze-tree-cfg-123"),
             "external_cfg_dir must be mounted as a read-only root"
         );
-        let roots = Roots::new(&root_list).expect("valid roots");
+        let roots = Roots::new(&root_list).required("valid roots");
         assert!(
             blaze_roots::Mounts::new(&mounts, Some(b"/h/work with spaces/trees/k"), &roots).is_ok(),
             "deduplicated read_roots + external_cfg_dir must pass Mounts::new"
@@ -1702,7 +1941,7 @@ mod tree_spelling_tests {
             "/usr/lib/gcc/aarch64-linux-gnu/14",
         ];
         let sim_io = bstd::io::Io::sim(2);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
+        let sim_root = sim_io.need_fs().required("sim fs").root();
         let setting = CTasksSetting {
             clang: "/h/shelf/bin/clang-23",
             shelf,
@@ -1752,9 +1991,9 @@ mod tree_spelling_tests {
 
         let (root_list, mounts, _output) = with alloc = alloc {
             build_tree_mounts(read_roots.as_slice(), None, "/h/work/trees/k", ContentId([0; 32]))
-                .expect("build_tree_mounts")
+                .required("build_tree_mounts")
         };
-        let roots = Roots::new(&root_list).expect("valid roots");
+        let roots = Roots::new(&root_list).required("valid roots");
         assert!(blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/k"), &roots).is_ok(), "FHS file-level read_roots must pass Mounts::new");
     }
 
@@ -1776,17 +2015,18 @@ mod tree_spelling_tests {
                 "/h/work/trees/many",
                 ContentId([0x5a; 32]),
             )
-            .expect("300 folders + external cfg + output must succeed")
+            .required("300 folders + external cfg + output must succeed")
         };
         assert!(root_list.len() == 302);
         assert!(mounts.len() == 302);
         assert!(output.index() == 301);
-        let roots = Roots::new(&root_list).expect("Roots::new must accept >255 roots");
+        let roots = Roots::new(&root_list).required("Roots::new must accept >255 roots");
         let mounted = blaze_roots::Mounts::new(&mounts, Some(b"/h/work/trees/many"), &roots)
-            .expect("Mounts::new must accept >255 mounts");
+            .required("Mounts::new must accept >255 mounts");
+        // Mounts::resolve requires an allocator-bearing output vector.
         let mut rel = blaze_own::Vec::new_in(alloc);
         let resolved = mounted.resolve(b"/sysroot/dir-0299/header.h", 4096, &mut rel)
-            .expect("resolve 300th folder");
+            .required("resolve 300th folder");
         assert!(resolved.index() == 299);
         assert!(rel.as_slice() == b"header.h");
 

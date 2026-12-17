@@ -19,6 +19,7 @@
 //! beneath it, a reset or a future ID trusted. (The fact mount's absolute rows making the root
 //! a unit, planted until 2026-11-20, is no bug now: the root is the unit.)
 
+use bstd::int::Int as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec as StdVec;
@@ -27,7 +28,11 @@ use blaze_ids::ContentId;
 use blaze_sim::{Broke, Config, Tape, check, control};
 use bstd::mem::Tag;
 
-use super::*;
+use super::{
+    Cursor, Frame, GitCheck, Index, JournalPlant, JournalUse, LeafKind, Leaves, Lost, MODULE,
+    OwnFolders, Refused, Replays, Stored, SweepCounts, SweepParts, UnitView, Vec, Where, continues,
+    judge, marks, place_of, script_row_uses_asks, sweep,
+};
 use crate::sweep::Rows;
 
 /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
@@ -145,7 +150,15 @@ impl Tree {
             // Not of the checkout's files: never moved by an edit here.
             LeafKind::ScriptGit => String::new(),
             LeafKind::ScriptFile if path.starts_with('/') => String::new(),
-            _ => std::format!("{:?}", self.ver(path)),
+            LeafKind::Slot
+            | LeafKind::Manifest
+            | LeafKind::HomeListing
+            | LeafKind::MacroFiles
+            | LeafKind::MacroFile
+            | LeafKind::MacroFolder
+            | LeafKind::ScriptFile
+            | LeafKind::ScriptStat
+            | LeafKind::DepProbes => std::format!("{:?}", self.ver(path)),
         }
     }
 
@@ -221,7 +234,7 @@ fn case(tape: &Tape, plant: JournalPlant) -> Result<(), Broke> {
         _ => Answer::NoPlace,
     };
     let mut since = Some(SINCE);
-    let mut now = Cursor::FsEvents { event: 1_000 + names.len() as u64, volume: [1; 16] };
+    let mut now = Cursor::FsEvents { event: 1_000 + names.len().widen_to::<u64>(), volume: [1; 16] };
     let mut lost: StdVec<(String, Lost)> = StdVec::new();
     match answer {
         Answer::Exact => {}
@@ -246,11 +259,12 @@ fn case(tape: &Tape, plant: JournalPlant) -> Result<(), Broke> {
                 names.clear();
             }
         }
-        Answer::Reset | Answer::Future => {
-            now = match answer {
-                Answer::Reset => Cursor::FsEvents { event: 5, volume: [2; 16] },
-                _ => Cursor::FsEvents { event: 999, volume: [1; 16] },
-            };
+        Answer::Reset => {
+            now = Cursor::FsEvents { event: 5, volume: [2; 16] };
+            names.retain(|_| tape.coin("an event told after the break"));
+        }
+        Answer::Future => {
+            now = Cursor::FsEvents { event: 999, volume: [1; 16] };
             names.retain(|_| tape.coin("an event told after the break"));
         }
         Answer::NoPlace => {

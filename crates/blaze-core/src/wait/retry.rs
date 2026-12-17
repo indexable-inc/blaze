@@ -383,11 +383,10 @@ struct Answers {
 
 impl Kernel<()> for Answers {
     fn once(&mut self, left: Option<Duration>) -> Result<Once<()>, CallError> {
-        if self.next >= self.answers.len() {
+        let Some(&answer) = self.answers.get(self.next) else {
             self.stopped = true;
             return Ok(Once::Ready(()));
-        }
-        let answer = self.answers[self.next];
+        };
         self.next += 1;
         if !self.world.allows(left, &answer) {
             self.stopped = true;
@@ -491,7 +490,11 @@ mod theorems {
 
     use blaze_sim::{Broke, Config, Tape, check};
 
-    use super::*;
+    use super::{
+        Answer, Answers, Blocking, Deadline, Duration, Ended, FUEL, Plant, Retry, Waited,
+        a_retry_waits_what_is_left, a_stopped_clock_ends_the_wait, a_wait_ends_by_its_deadline,
+        drive, ends, steps, waits,
+    };
 
     fn ns(n: u64) -> Duration {
         Duration::from_nanos(n)
@@ -574,8 +577,8 @@ mod theorems {
                 Some(deadline) => deadline.max(now),
                 None => now + ns(200),
             };
-            let at = ns(tape.int_in(now.as_nanos() as u64..=most.as_nanos() as u64, "at"));
-            let after = ns(tape.int_in(1..=late.as_nanos() as u64, "after"));
+            let at = ns(tape.int_in(crate::wheel::ticks(now)..=crate::wheel::ticks(most), "at"));
+            let after = ns(tape.int_in(1..=crate::wheel::ticks(late), "after"));
             let ended = match event.is_some_and(|event| event <= at) {
                 true => Ended::Ready,
                 false => match tape.int_in(0..=2u64, "ended") {

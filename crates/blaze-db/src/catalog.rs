@@ -1,8 +1,8 @@
 //! Persistent Schema & Index Catalog stored in BLAKE3-verified CoW 4 KiB pages.
 //!
 //! Persists every table's schema (matching [`blaze_sql::schema::Schema`]), primary B+Tree root
-//! PBA, auto-increment `next_rowid` counter, and all secondary index definitions and root PBAs.
-//! Supports multi-page chaining (`next_pba`) for large schemas and computes a canonical BLAKE3
+//! reference, auto-increment `next_rowid` counter, and all secondary index definitions and roots.
+//! Supports authenticated page chains for large schemas and computes a canonical BLAKE3
 //! `schema_hash` recorded in the pager superblock.
 
 #![blaze::sans_io]
@@ -11,35 +11,37 @@ use core::alloc::Allocator;
 use core::str;
 
 use blaze_int::Int;
-use blaze_own::{String, Vec};
+use blaze_own::{Alloc, Erased, String, cap};
 use blaze_sql::desc::Storage;
 use blaze_sql::schema::{Schema, Table};
 use bstd::digest::Blake3;
 use bstd::storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
 use crate::error::DbError;
-use crate::pager::Pager;
+use crate::pager::{PageRef, Pager};
 
-const CATALOG_PAGE_MAGIC: [u8; 8] = *b"BZCT01\0\0";
-const CATALOG_TRAILER_MAGIC: [u8; 8] = *b"10TCZB\0\0";
-const CATALOG_HASH_DOMAIN: &[u8; 32] = b"blaze-db.catalog_page.v1\0\0\0\0\0\0\0\0";
+const CATALOG_PAGE_MAGIC: [u8; 8] = *b"BZCT02\0\0";
+const CATALOG_TRAILER_MAGIC: [u8; 8] = *b"20TCZB\0\0";
+const CATALOG_HASH_DOMAIN: &[u8; 32] = b"blaze-db.catalog_page.v2\0\0\0\0\0\0\0\0";
 const SCHEMA_HASH_DOMAIN: &[u8; 32] = b"blaze-db.schema_hash.v1\0\0\0\0\0\0\0\0\0";
 
 // Catalog page layout:
-// 0..8:   magic ("BZCT01\0\0")
+// 0..8:   magic ("BZCT02\0\0")
 // 8..16:  pba_self: u64
-// 16..24: next_pba: u64 (0 = last page in chain)
+// 16..24: txg: u64
 // 24..32: blake3_tag: u64
-// 32..36: chunk_len: u32
-// 36..40: txg_low: u32 (informational)
-// 40..4080: payload bytes (4040 bytes per page)
-// 4080..4088: trailer_magic ("10TCZB\0\0")
+// 32..56: next: PageRef (EMPTY terminates the chain)
+// 56..60: chunk_len: u32
+// 60..4080: payload bytes (4020 bytes per page)
+// 4080..4088: trailer_magic ("20TCZB\0\0")
 // 4088..4096: trailer_tag: u64 (mirror of blake3_tag)
-const CAT_HEADER_LEN: usize = 40;
+const CAT_LENGTH_OFFSET: usize = 32 + PageRef::LEN;
+const CAT_HEADER_LEN: usize = CAT_LENGTH_OFFSET + 4;
 const CAT_TRAILER_LEN: usize = 16;
 const CAT_CHUNK_CAP: usize = BLOCK_SIZE - CAT_HEADER_LEN - CAT_TRAILER_LEN;
 
-const CAT_STREAM_MAGIC: [u8; 6] = *b"BZSC01";
+const CAT_STREAM_MAGIC: [u8; 6] = *b"BZSC02";
+const MAX_CATALOG_PAGES: usize = 1024;
 
 /// Owned column descriptor persisted in the catalog.
 #[derive(Debug)]
@@ -64,26 +66,37 @@ impl<A: Allocator + Copy> CatalogColumn<A> {
 /// Owned table descriptor persisted in the catalog.
 #[derive(Debug)]
 pub struct CatalogTable<A: Allocator> {
-    pub name: String<A>,
-    pub columns: Vec<CatalogColumn<A>, A>,
-    pub root_pba: u64,
+    // The name and column backing storage are built with the same allocator.
+    pub(crate) name: String<A>,
+    pub(crate) columns: cap::Vec<CatalogColumn<A>>,
+    pub root_pba: PageRef,
     pub next_rowid: i64,
     pub pk_col_index: Option<u32>,
 }
 
+impl<A: Allocator> Drop for CatalogTable<A> {
+    fn drop(&mut self) {
+        let heap = Erased::new(self.name.allocator());
+        with (alloc = heap.handle()) { self.columns.clear_and_free(); }
+    }
+}
+
 impl<A: Allocator + Copy> CatalogTable<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> CatalogTable<B> {
-        let mut cols = Vec::with_capacity_in(self.columns.len(), alloc);
-        for c in self.columns.as_slice() {
-            cols.push(c.clone_in(alloc));
-        }
-        CatalogTable {
+        let mut table = CatalogTable {
             name: String::from_str_in(self.name.as_str(), alloc),
-            columns: cols,
+            columns: cap::Vec::new(),
             root_pba: self.root_pba,
             next_rowid: self.next_rowid,
             pk_col_index: self.pk_col_index,
+        };
+        let heap = Erased::new(alloc);
+        with (alloc = heap.handle()) { table.columns.reserve_exact(self.columns.len()); }
+        for c in self.columns.as_slice() {
+            let column = c.clone_in(alloc);
+            with (alloc = heap.handle()) { table.columns.push(column); }
         }
+        table
     }
 
     /// Finds a column by ASCII case-insensitive name, returning `(column_index, &CatalogColumn)`.
@@ -104,7 +117,7 @@ pub struct CatalogIndex<A: Allocator> {
     pub table_name: String<A>,
     pub column_index: u32,
     pub unique: bool,
-    pub root_pba: u64,
+    pub root_pba: PageRef,
 }
 
 impl<A: Allocator + Copy> CatalogIndex<A> {
@@ -119,32 +132,47 @@ impl<A: Allocator + Copy> CatalogIndex<A> {
     }
 }
 
-/// Persistent database catalog holding all table schemas, root PBAs, and secondary indexes.
+/// Persistent database catalog holding all table schemas, root references, and secondary indexes.
 #[derive(Debug)]
 pub struct Catalog<A: Allocator> {
-    pub tables: Vec<CatalogTable<A>, A>,
-    pub indexes: Vec<CatalogIndex<A>, A>,
+    alloc: A,
+    pub(crate) tables: cap::Vec<CatalogTable<A>>,
+    pub(crate) indexes: cap::Vec<CatalogIndex<A>>,
+}
+
+impl<A: Allocator> Drop for Catalog<A> {
+    fn drop(&mut self) {
+        let heap = Erased::new(&self.alloc);
+        with (alloc = heap.handle()) {
+            self.indexes.clear_and_free();
+            self.tables.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> Catalog<A> {
     /// Creates an empty catalog.
     #[must_use]
     pub fn empty(alloc: A) -> Self {
-        Self { tables: Vec::new_in(alloc), indexes: Vec::new_in(alloc) }
+        Self { alloc, tables: cap::Vec::new(), indexes: cap::Vec::new() }
     }
 
-    /// Deep-clones this catalog (used for O(1) transaction rollback restoration).
+    /// Deep-clones this catalog for transaction rollback.
     #[must_use]
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> Catalog<B> {
-        let mut tables = Vec::with_capacity_in(self.tables.len(), alloc);
-        for t in self.tables.as_slice() {
-            tables.push(t.clone_in(alloc));
+        let mut catalog = Catalog::empty(alloc);
+        let heap = Erased::new(alloc);
+        with (alloc = heap.handle()) {
+            catalog.tables.reserve_exact(self.tables.len());
+            for t in self.tables.as_slice() {
+                catalog.tables.push(t.clone_in(catalog.alloc));
+            }
+            catalog.indexes.reserve_exact(self.indexes.len());
+            for ix in self.indexes.as_slice() {
+                catalog.indexes.push(ix.clone_in(catalog.alloc));
+            }
         }
-        let mut indexes = Vec::with_capacity_in(self.indexes.len(), alloc);
-        for ix in self.indexes.as_slice() {
-            indexes.push(ix.clone_in(alloc));
-        }
-        Catalog { tables, indexes }
+        catalog
     }
 
     /// Finds a table index and reference by ASCII case-insensitive name.
@@ -171,42 +199,50 @@ impl<A: Allocator + Copy> Catalog<A> {
         if self.find_table(table.name).is_some() {
             return Err(DbError::TableAlreadyExists);
         }
-        let mut cols = Vec::try_with_capacity_in(table.columns.len(), alloc)?;
-        let mut pk_col_index: Option<u32> = None;
+        let mut entry = CatalogTable {
+            name: String::try_from_str_in(table.name, alloc)?,
+            columns: cap::Vec::new(),
+            root_pba: PageRef::EMPTY,
+            next_rowid: 1,
+            pk_col_index: None,
+        };
+        let heap = Erased::new(alloc);
+        with (alloc = heap.handle()) { entry.columns.try_reserve_exact(table.columns.len())?; }
         for (i, col) in table.columns.iter().enumerate() {
             if col.primary_key {
-                if pk_col_index.is_some() {
+                if entry.pk_col_index.is_some() {
                     return Err(DbError::UnsupportedSql {
                         feature: "composite primary keys (use single primary_key column)",
                     });
                 }
-                pk_col_index = Some(u32::try_from(i).unwrap_or(u32::MAX));
+                entry.pk_col_index = Some(u32::try_from(i)?);
             }
-            cols.try_push(CatalogColumn {
+            let column = CatalogColumn {
                 name: String::try_from_str_in(col.name, alloc)?,
                 storage: col.storage,
                 nullable: col.nullable,
                 primary_key: col.primary_key,
-            })
-            .map_err(|_| DbError::AllocFailed)?;
+            };
+            with (alloc = heap.handle()) { entry.columns.try_push(column)?; }
+        }
+        // Reject ambiguous lookups before create_schema loses its rollback point.
+        with (alloc = heap.handle()) {
+            let _columns = unique_names(entry.columns.as_slice(), |c| c.name.as_str())?;
         }
         let idx = self.tables.len();
-        self.tables
-            .try_push(CatalogTable {
-                name: String::try_from_str_in(table.name, alloc)?,
-                columns: cols,
-                root_pba: 0,
-                next_rowid: 1,
-                pk_col_index,
-            })
-            .map_err(|_| DbError::AllocFailed)?;
+        let owner = Erased::new(self.alloc);
+        with (alloc = owner.handle()) { self.tables.try_push(entry)?; }
         Ok(idx)
     }
 
     /// Registers all tables of a [`blaze_sql::schema::Schema`].
     pub fn create_schema(&mut self, schema: &Schema<'_>, alloc: A) -> Result<(), DbError> {
+        let original_len = self.tables.len();
         for table in schema.tables {
-            let _ = self.create_table(table, alloc)?;
+            if let Err(err) = self.create_table(table, alloc) {
+                self.tables.truncate(original_len);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -230,18 +266,18 @@ impl<A: Allocator + Copy> Catalog<A> {
         }
         let (_, table) = self.find_table(table_name).ok_or(DbError::TableNotFound)?;
         let (col_idx, _) = table.find_column(column_name).ok_or(DbError::ColumnNotFound)?;
-        let col_idx_u32 = u32::try_from(col_idx).unwrap_or(u32::MAX);
+        let col_idx_u32 = u32::try_from(col_idx)?;
         let canonical_table = String::try_from_str_in(table.name.as_str(), alloc)?;
         let idx = self.indexes.len();
-        self.indexes
-            .try_push(CatalogIndex {
-                name: String::try_from_str_in(index_name, alloc)?,
-                table_name: canonical_table,
-                column_index: col_idx_u32,
-                unique,
-                root_pba: 0,
-            })
-            .map_err(|_| DbError::AllocFailed)?;
+        let index = CatalogIndex {
+            name: String::try_from_str_in(index_name, alloc)?,
+            table_name: canonical_table,
+            column_index: col_idx_u32,
+            unique,
+            root_pba: PageRef::EMPTY,
+        };
+        let owner = Erased::new(self.alloc);
+        with (alloc = owner.handle()) { self.indexes.try_push(index)?; }
         Ok(idx)
     }
 
@@ -318,119 +354,217 @@ impl<A: Allocator + Copy> Catalog<A> {
         hasher.finalize()
     }
 
-    /// Loads the catalog from its persisted page chain starting at `root_pba` (`0` = empty).
+    /// Loads the catalog selected by the pager, including every authenticated continuation.
     pub fn load<D: BlockDriver>(
         pager: &mut Pager<D, A>,
-        root_pba: u64,
-        alloc: A,
+        root_pba: PageRef,
+        owner: A,
     ) -> Result<Self, DbError> {
-        if root_pba == 0 {
-            return Ok(Self::empty(alloc));
-        }
-        let mut stream = Vec::new_in(alloc);
-        let mut current = root_pba;
-        let mut hops = 0u32;
-        while current != 0 {
-            hops += 1;
-            if hops > 1024 {
-                return Err(DbError::CorruptCatalog { reason: "catalog page chain cycle" });
+        let heap = Erased::new(owner);
+        with (alloc = heap.handle()) {
+            let mut stream = cap::Vec::new();
+            let mut pages = cap::Vec::new();
+            walk_catalog(pager, root_pba, |pba, chunk| {
+                with (alloc = heap.handle()) {
+                    pages.try_push(pba)?;
+                    stream.try_extend_from_slice(chunk)?;
+                }
+                Ok(())
+            })?;
+            if root_pba == PageRef::EMPTY {
+                if pager.schema_hash() != [0; 32] {
+                    return Err(DbError::CorruptCatalog { reason: "schema hash without catalog" });
+                }
+                return Ok(Self::empty(owner));
             }
-            let block = pager.read_page(current)?;
-            let (next_pba, chunk) = verify_catalog_page(current, &block)?;
-            stream.try_extend_from_slice(chunk)?;
-            current = next_pba;
+            pages.as_mut_slice().sort_unstable();
+            let catalog = decode_catalog_stream(stream.as_slice(), root_pba.txg, owner, |root| {
+                if pages.as_slice().binary_search(&root.pba).is_ok() {
+                    return Err(DbError::CorruptCatalog { reason: "tree root aliases catalog" });
+                }
+                pager.require_live(root)
+            })?;
+            if catalog.schema_hash() != pager.schema_hash() {
+                return Err(DbError::CorruptCatalog { reason: "catalog schema hash mismatch" });
+            }
+            Ok(catalog)
         }
-        decode_catalog_stream(stream.as_slice(), alloc)
     }
 
-    /// Saves the catalog to fresh CoW pages, retiring all pages of the previous catalog chain only
-    /// AFTER the new chain is completely staged, and returns `(new_root_pba, schema_hash)`.
+    // Catalog fields are mutable. Apply the same routing invariants before
+    // publication and after decoding, even for fields excluded from schema_hash.
+    fn validate_metadata(
+        &self,
+        mut verify_root: impl FnMut(PageRef) -> Result<(), DbError>,
+    ) -> Result<(), DbError> using alloc: Alloc<'_> {
+        let tables = unique_names(self.tables.as_slice(), |t| t.name.as_str())?;
+        for table in self.tables.as_slice() {
+            if table.next_rowid < 1 {
+                return Err(DbError::CorruptCatalog { reason: "nonpositive next rowid" });
+            }
+            let pk = table.pk_col_index.map(|idx| idx.widen_to::<usize>());
+            if pk.is_some_and(|idx| idx >= table.columns.len()) {
+                return Err(DbError::CorruptCatalog { reason: "primary key column out of bounds" });
+            }
+            for (i, column) in table.columns.as_slice().iter().enumerate() {
+                if column.primary_key != (pk == Some(i)) {
+                    return Err(DbError::CorruptCatalog { reason: "inconsistent primary key column" });
+                }
+            }
+            let _columns = unique_names(table.columns.as_slice(), |c| c.name.as_str())?;
+        }
+        {
+            let _indexes = unique_names(self.indexes.as_slice(), |ix| ix.name.as_str())?;
+        }
+        for ix in self.indexes.as_slice() {
+            let Ok(pos) = tables.as_slice()
+                .binary_search_by(|table| compare_names(table.name.as_str(), ix.table_name.as_str()))
+            else {
+                return Err(DbError::CorruptCatalog { reason: "unknown index table" });
+            };
+            let table = tables.get(pos).ok_or(DbError::CorruptCatalog {
+                reason: "index table position out of range",
+            })?;
+            if ix.column_index.widen_to::<usize>() >= table.columns.len() {
+                return Err(DbError::CorruptCatalog { reason: "index column out of bounds" });
+            }
+            // Every row, including a NULL value, contributes one index entry.
+            if (ix.root_pba == PageRef::EMPTY) != (table.root_pba == PageRef::EMPTY) {
+                return Err(DbError::CorruptCatalog { reason: "index/table emptiness mismatch" });
+            }
+        }
+
+        // Mutating a tree retires its old root. A second owner would be left dangling.
+        let mut roots = cap::Vec::new();
+        let primary = self.tables.as_slice().iter().map(|table| table.root_pba);
+        let secondary = self.indexes.as_slice().iter().map(|ix| ix.root_pba);
+        for root in primary.chain(secondary) {
+            if root != PageRef::EMPTY {
+                verify_root(root)?;
+                roots.try_push(root.pba)?;
+            }
+        }
+        roots.as_mut_slice().sort_unstable();
+        if roots.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
+            return Err(DbError::CorruptCatalog { reason: "shared tree root" });
+        }
+        Ok(())
+    }
+
+    /// Stages the new chain before retiring any previous catalog pages. A partial save
+    /// requires rollback, including when B+Tree roots have already been replaced.
     pub fn save<D: BlockDriver>(
         &self,
         pager: &mut Pager<D, A>,
-        old_root_pba: u64,
-    ) -> Result<(u64, [u8; 32]), DbError> {
-        let alloc = pager.allocator();
-        let stream = encode_catalog_stream(self, alloc)?;
-        let total_pages = stream.len().div_ceil(CAT_CHUNK_CAP).max(1);
-        if total_pages > 1024 {
-            return Err(DbError::CorruptCatalog { reason: "catalog exceeds 1024-page limit" });
+        old_root_pba: PageRef,
+    ) -> Result<(PageRef, [u8; 32]), DbError> {
+        pager.require_active()?;
+        let result = self.save_active(pager, old_root_pba);
+        if let Err(err) = result {
+            pager.mark_rollback_only(err);
         }
-
-        // Collect old catalog chain PBAs before mutating pager state.
-        let mut old_pbas = Vec::new_in(alloc);
-        let mut cur = old_root_pba;
-        let mut hops = 0u32;
-        while cur != 0 {
-            hops += 1;
-            if hops > 1024 {
-                return Err(DbError::CorruptCatalog { reason: "old catalog chain cycle" });
-            }
-            let blk = pager.read_page(cur)?;
-            let (next_pba, _) = verify_catalog_page(cur, &blk)?;
-            old_pbas.try_push(cur).map_err(|_| DbError::AllocFailed)?;
-            cur = next_pba;
-        }
-
-        // Allocate and stage all new catalog pages first; on failure clean up newly allocated PBAs.
-        let mut pbas = Vec::try_with_capacity_in(total_pages, alloc)?;
-        for _ in 0..total_pages {
-            match pager.alloc_page() {
-                Ok(pba) => {
-                    if pbas.try_push(pba).is_err() {
-                        let _ = pager.retire_page(pba);
-                        for &prev in pbas.as_slice() {
-                            let _ = pager.retire_page(prev);
-                        }
-                        return Err(DbError::AllocFailed);
-                    }
-                }
-                Err(err) => {
-                    for &prev in pbas.as_slice() {
-                        let _ = pager.retire_page(prev);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        let txg = pager.active_txg();
-        for i in 0..total_pages {
-            let pba = *pbas.get(i).ok_or(DbError::CorruptCatalog { reason: "missing page PBA" })?;
-            let next_pba = pbas.get(i + 1).copied().unwrap_or(0);
-            let start = i * CAT_CHUNK_CAP;
-            let end = (start + CAT_CHUNK_CAP).min(stream.len());
-            let chunk = stream.as_slice().get(start..end).unwrap_or(&[]);
-            let block = encode_catalog_page(pba, next_pba, txg, chunk);
-            if let Err(err) = pager.write_page(pba, block) {
-                for &alloc_pba in pbas.as_slice() {
-                    let _ = pager.retire_page(alloc_pba);
-                }
-                return Err(err);
-            }
-        }
-
-        let root_pba = pbas.first().copied().unwrap_or(0);
-        let hash = self.schema_hash();
-        pager.set_catalog_root(root_pba, hash)?;
-        // Only retire old catalog chain pages once the new catalog root is staged and published.
-        for &old_pba in old_pbas.as_slice() {
-            pager.retire_page(old_pba)?;
-        }
-        Ok((root_pba, hash))
+        result
     }
+
+    fn save_active<D: BlockDriver>(
+        &self,
+        pager: &mut Pager<D, A>,
+        old_root_pba: PageRef,
+    ) -> Result<(PageRef, [u8; 32]), DbError> {
+        let heap = Erased::new(pager.allocator());
+        with (alloc = heap.handle()) {
+            self.validate_metadata(|root| crate::btree::read_verified_page(pager, root))?;
+            let stream = encode_catalog_stream(self)?;
+            let chunks = stream.as_slice().chunks(CAT_CHUNK_CAP);
+            if chunks.len() > MAX_CATALOG_PAGES {
+                return Err(DbError::CorruptCatalog { reason: "catalog exceeds 1024-page limit" });
+            }
+
+            let mut old_pbas = cap::Vec::new();
+            walk_catalog(pager, old_root_pba, |pba, _| {
+                with (alloc = heap.handle()) { old_pbas.try_push(pba)?; }
+                Ok(())
+            })?;
+
+            // The tag for each page covers its successor's complete reference.
+            let txg = pager.active_txg();
+            let mut root_pba = PageRef::EMPTY;
+            for chunk in chunks.rev() {
+                let pba = pager.alloc_page()?;
+                let (page, block) = encode_catalog_page(pba, root_pba, txg, chunk);
+                pager.write_page(page, block)?;
+                root_pba = page;
+            }
+
+            let hash = self.schema_hash();
+            pager.set_catalog_root(root_pba, hash)?;
+            for &old_pba in old_pbas.as_slice() {
+                pager.retire_page(old_pba)?;
+            }
+            Ok((root_pba, hash))
+        }
+    }
+}
+
+fn compare_names(left: &str, right: &str) -> core::cmp::Ordering {
+    left.bytes().map(|b| b.to_ascii_lowercase()).cmp(right.bytes().map(|b| b.to_ascii_lowercase()))
+}
+
+// Bound work on untrusted counts without changing the persisted column order.
+fn unique_names<'a, T>(
+    items: &'a [T],
+    name: impl Fn(&T) -> &str,
+) -> Result<cap::Vec<&'a T>, DbError> using alloc: Alloc<'_> {
+    let mut sorted = cap::Vec::new();
+    sorted.try_reserve_exact(items.len())?;
+    for item in items {
+        sorted.try_push(item)?;
+    }
+    sorted.as_mut_slice().sort_unstable_by(|a, b| compare_names(name(a), name(b)));
+    if sorted.as_slice().windows(2).any(|pair| {
+        matches!(pair, [a, b] if name(*a).eq_ignore_ascii_case(name(*b)))
+    }) {
+        return Err(DbError::CorruptCatalog { reason: "duplicate catalog name" });
+    }
+    Ok(sorted)
+}
+
+fn walk_catalog<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    root: PageRef,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    pager.require_readable()?;
+    if root != pager.catalog_root_pba() {
+        return Err(DbError::CorruptCatalog { reason: "catalog root differs from pager" });
+    }
+    let mut current = root;
+    let mut hops = 0;
+    while current != PageRef::EMPTY {
+        if hops >= MAX_CATALOG_PAGES {
+            return Err(DbError::CorruptCatalog { reason: "catalog chain exceeds page limit" });
+        }
+        // A save rewrites the entire chain. Later empty transactions can retain it.
+        if current.txg != root.txg {
+            return Err(DbError::CorruptCatalog { reason: "mixed catalog generations" });
+        }
+        let block = pager.read_ref(current)?;
+        let (next, chunk) = verify_catalog_page(current.pba, &block)?;
+        visit(current.pba, chunk)?;
+        current = next;
+        hops += 1;
+    }
+    Ok(())
 }
 
 fn encode_catalog_stream<A: Allocator + Copy>(
     catalog: &Catalog<A>,
-    alloc: A,
-) -> Result<Vec<u8, A>, DbError> {
-    let mut out = Vec::try_with_capacity_in(256, alloc)?;
+) -> Result<cap::Vec<u8>, DbError> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::new();
+    out.try_reserve_exact(256)?;
     out.try_extend_from_slice(&CAT_STREAM_MAGIC)?;
-    let t_count = u32::try_from(catalog.tables.len())
-        .map_err(|_| DbError::CorruptCatalog { reason: "too many tables" })?;
-    let i_count = u32::try_from(catalog.indexes.len())
-        .map_err(|_| DbError::CorruptCatalog { reason: "too many indexes" })?;
+    let t_count = u32::try_from(catalog.tables.len())?;
+    let i_count = u32::try_from(catalog.indexes.len())?;
     out.try_extend_from_slice(&t_count.to_le_bytes())?;
     out.try_extend_from_slice(&i_count.to_le_bytes())?;
 
@@ -440,22 +574,21 @@ fn encode_catalog_stream<A: Allocator + Copy>(
         out.try_extend_from_slice(&t.next_rowid.to_le_bytes())?;
         match t.pk_col_index {
             Some(idx) => {
-                out.try_push(1).map_err(|_| DbError::AllocFailed)?;
+                out.try_push(1)?;
                 out.try_extend_from_slice(&idx.to_le_bytes())?;
             }
             None => {
-                out.try_push(0).map_err(|_| DbError::AllocFailed)?;
+                out.try_push(0)?;
                 out.try_extend_from_slice(&0u32.to_le_bytes())?;
             }
         }
-        let col_count = u32::try_from(t.columns.len())
-            .map_err(|_| DbError::CorruptCatalog { reason: "too many columns" })?;
+        let col_count = u32::try_from(t.columns.len())?;
         out.try_extend_from_slice(&col_count.to_le_bytes())?;
         for c in t.columns.as_slice() {
             write_str(&mut out, c.name.as_str())?;
-            out.try_push(storage_to_u8(c.storage)).map_err(|_| DbError::AllocFailed)?;
-            out.try_push(u8::from(c.nullable)).map_err(|_| DbError::AllocFailed)?;
-            out.try_push(u8::from(c.primary_key)).map_err(|_| DbError::AllocFailed)?;
+            out.try_push(storage_to_u8(c.storage))?;
+            out.try_push(u8::from(c.nullable))?;
+            out.try_push(u8::from(c.primary_key))?;
         }
     }
 
@@ -463,7 +596,7 @@ fn encode_catalog_stream<A: Allocator + Copy>(
         write_str(&mut out, ix.name.as_str())?;
         write_str(&mut out, ix.table_name.as_str())?;
         out.try_extend_from_slice(&ix.column_index.to_le_bytes())?;
-        out.try_push(u8::from(ix.unique)).map_err(|_| DbError::AllocFailed)?;
+        out.try_push(u8::from(ix.unique))?;
         out.try_extend_from_slice(&ix.root_pba.to_le_bytes())?;
     }
     Ok(out)
@@ -471,7 +604,9 @@ fn encode_catalog_stream<A: Allocator + Copy>(
 
 fn decode_catalog_stream<A: Allocator + Copy>(
     bytes: &[u8],
+    catalog_txg: u64,
     alloc: A,
+    verify_root: impl FnMut(PageRef) -> Result<(), DbError>,
 ) -> Result<Catalog<A>, DbError> {
     if bytes.len() < 14 {
         return Err(DbError::CorruptCatalog { reason: "catalog stream too short" });
@@ -483,21 +618,29 @@ fn decode_catalog_stream<A: Allocator + Copy>(
     let i_count = read_u32_le(bytes, 10)?.widen_to::<usize>();
     let mut cursor = 14usize;
     let remaining_after_hdr = bytes.len().saturating_sub(cursor);
-    // Minimum encoded table is 29 bytes (4 name len + 8 root + 8 rowid + 1 pk flag + 4 pk idx + 4 col_count).
-    if t_count > remaining_after_hdr / 29 {
+    // Empty names and zero columns give the minimum record sizes. Never
+    // count the same bytes toward reservations for multiple record kinds.
+    const TABLE_MIN: usize = 21 + PageRef::LEN;
+    const INDEX_MIN: usize = 13 + PageRef::LEN;
+    if t_count > remaining_after_hdr / TABLE_MIN {
         return Err(DbError::CorruptCatalog { reason: "table count exceeds catalog stream size" });
     }
-    // Minimum encoded index is 21 bytes (4 name + 4 table + 4 col_idx + 1 unique + 8 root).
-    if i_count > remaining_after_hdr / 21 {
-        return Err(DbError::CorruptCatalog { reason: "index count exceeds catalog stream size" });
+    if i_count > (remaining_after_hdr - t_count * TABLE_MIN) / INDEX_MIN {
+        return Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" });
     }
+    let mut tail_min = t_count * TABLE_MIN + i_count * INDEX_MIN;
 
-    let mut tables = Vec::try_with_capacity_in(t_count, alloc)?;
+    let heap = Erased::new(alloc);
+    let mut catalog = Catalog::empty(alloc);
+    with (alloc = heap.handle()) { catalog.tables.try_reserve_exact(t_count)?; }
     for _ in 0..t_count {
+        tail_min -= TABLE_MIN;
+        // Leave enough room for later tables and indexes, including when
+        // the current table claims an oversized name or column count.
+        let (bytes, _) = bytes.split_at(bytes.len() - tail_min);
         let name = read_str(bytes, &mut cursor, alloc)?;
-        let root_pba = read_u64_le(bytes, cursor)?;
-        cursor += 8;
-        let next_rowid = read_u64_le(bytes, cursor)?.cast_signed();
+        let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
+        let next_rowid = i64::from_le_bytes(read_u64_le(bytes, cursor)?.to_le_bytes());
         cursor += 8;
         let has_pk = *bytes
             .get(cursor)
@@ -506,7 +649,8 @@ fn decode_catalog_stream<A: Allocator + Copy>(
         let pk_idx_raw = read_u32_le(bytes, cursor)?;
         cursor += 4;
         let pk_col_index = match has_pk {
-            0 => None,
+            0 if pk_idx_raw == 0 => None,
+            0 => return Err(DbError::CorruptCatalog { reason: "nonzero absent primary key index" }),
             1 => Some(pk_idx_raw),
             _ => return Err(DbError::CorruptCatalog { reason: "invalid pk flag" }),
         };
@@ -518,7 +662,14 @@ fn decode_catalog_stream<A: Allocator + Copy>(
                 reason: "column count exceeds remaining catalog bytes",
             });
         }
-        let mut columns = Vec::try_with_capacity_in(col_count, alloc)?;
+        let mut table = CatalogTable {
+            name,
+            columns: cap::Vec::new(),
+            root_pba,
+            next_rowid,
+            pk_col_index,
+        };
+        with (alloc = heap.handle()) { table.columns.try_reserve_exact(col_count)?; }
         for _ in 0..col_count {
             let col_name = read_str(bytes, &mut cursor, alloc)?;
             let storage_byte = *bytes
@@ -534,16 +685,13 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             let storage = storage_from_u8(storage_byte)?;
             let nullable = byte_to_bool(nullable_byte)?;
             let primary_key = byte_to_bool(pk_byte)?;
-            columns
-                .try_push(CatalogColumn { name: col_name, storage, nullable, primary_key })
-                .map_err(|_| DbError::AllocFailed)?;
+            let column = CatalogColumn { name: col_name, storage, nullable, primary_key };
+            with (alloc = heap.handle()) { table.columns.try_push(column)?; }
         }
-        tables
-            .try_push(CatalogTable { name, columns, root_pba, next_rowid, pk_col_index })
-            .map_err(|_| DbError::AllocFailed)?;
+        with (alloc = heap.handle()) { catalog.tables.try_push(table)?; }
     }
 
-    let mut indexes = Vec::try_with_capacity_in(i_count, alloc)?;
+    with (alloc = heap.handle()) { catalog.indexes.try_reserve_exact(i_count)?; }
     for _ in 0..i_count {
         let name = read_str(bytes, &mut cursor, alloc)?;
         let table_name = read_str(bytes, &mut cursor, alloc)?;
@@ -554,29 +702,42 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             .ok_or(DbError::CorruptCatalog { reason: "truncated unique flag" })?;
         cursor += 1;
         let unique = byte_to_bool(unique_byte)?;
-        let root_pba = read_u64_le(bytes, cursor)?;
-        cursor += 8;
-        indexes
-            .try_push(CatalogIndex { name, table_name, column_index, unique, root_pba })
-            .map_err(|_| DbError::AllocFailed)?;
+        let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
+        let index = CatalogIndex { name, table_name, column_index, unique, root_pba };
+        with (alloc = heap.handle()) { catalog.indexes.try_push(index)?; }
     }
 
     if cursor != bytes.len() {
         return Err(DbError::CorruptCatalog { reason: "trailing bytes in catalog stream" });
     }
-    Ok(Catalog { tables, indexes })
+    with (alloc = heap.handle()) { catalog.validate_metadata(verify_root)?; }
+    Ok(catalog)
 }
 
-fn encode_catalog_page(pba: u64, next_pba: u64, txg: u64, chunk: &[u8]) -> Block4K {
+fn read_tree_root(bytes: &[u8], cursor: &mut usize, catalog_txg: u64) -> Result<PageRef, DbError> {
+    let root = PageRef::decode(bytes.get(*cursor..).unwrap_or(&[]))?;
+    if root.txg > catalog_txg {
+        return Err(DbError::CorruptCatalog { reason: "tree root newer than catalog" });
+    }
+    *cursor += PageRef::LEN;
+    Ok(root)
+}
+
+fn encode_catalog_page(
+    pba: u64,
+    next: PageRef,
+    txg: u64,
+    chunk: &[u8],
+) -> (PageRef, Block4K) {
     let mut block = Block4K::ZERO;
     let raw = block.as_bytes_mut();
     copy_into(raw, 0, &CATALOG_PAGE_MAGIC);
     copy_into(raw, 8, &pba.to_le_bytes());
-    copy_into(raw, 16, &next_pba.to_le_bytes());
-    let chunk_len_u32 = u32::try_from(chunk.len()).unwrap_or(0);
-    copy_into(raw, 32, &chunk_len_u32.to_le_bytes());
-    let txg_low = txg.truncate_to::<u32>();
-    copy_into(raw, 36, &txg_low.to_le_bytes());
+    copy_into(raw, 16, &txg.to_le_bytes());
+    copy_into(raw, 32, &next.to_le_bytes());
+    // The caller chunks the stream at CAT_CHUNK_CAP bytes.
+    let chunk_len = chunk.len().truncate_to::<u32>();
+    copy_into(raw, CAT_LENGTH_OFFSET, &chunk_len.to_le_bytes());
     copy_into(raw, CAT_HEADER_LEN, chunk);
 
     let tag = catalog_page_tag(
@@ -586,20 +747,16 @@ fn encode_catalog_page(pba: u64, next_pba: u64, txg: u64, chunk: &[u8]) -> Block
     copy_into(raw, 24, &tag.to_le_bytes());
     copy_into(raw, 4080, &CATALOG_TRAILER_MAGIC);
     copy_into(raw, 4088, &tag.to_le_bytes());
-    block
+    (PageRef { pba, txg, tag }, block)
 }
 
-fn verify_catalog_page<'a>(expected_pba: u64, block: &'a Block4K) -> Result<(u64, &'a [u8]), DbError> {
+fn verify_catalog_page(expected_pba: u64, block: &Block4K) -> Result<(PageRef, &[u8]), DbError> {
     let raw = block.as_bytes();
     if raw.get(0..8).unwrap_or(&[]) != CATALOG_PAGE_MAGIC {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid catalog magic" });
     }
     if raw.get(4080..4088).unwrap_or(&[]) != CATALOG_TRAILER_MAGIC {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "torn catalog trailer" });
-    }
-    let page_pba = read_u64_le_unchecked(raw, 8);
-    if page_pba != expected_pba {
-        return Err(DbError::CorruptPage { page: expected_pba, reason: "misdirected catalog LBA" });
     }
     let stored_tag = read_u64_le_unchecked(raw, 24);
     let trailer_tag = read_u64_le_unchecked(raw, 4088);
@@ -619,19 +776,28 @@ fn verify_catalog_page<'a>(expected_pba: u64, block: &'a Block4K) -> Result<(u64
             reason: "catalog BLAKE3 checksum mismatch",
         });
     }
-    let next_pba = read_u64_le_unchecked(raw, 16);
-    let chunk_len = read_u32_le(raw, 32)?.widen_to::<usize>();
-    if chunk_len > CAT_CHUNK_CAP {
+    let next = PageRef::decode(raw.get(32..CAT_LENGTH_OFFSET).unwrap_or(&[]))?;
+    let chunk_len = read_u32_le(raw, CAT_LENGTH_OFFSET)?.widen_to::<usize>();
+    if chunk_len == 0 || chunk_len > CAT_CHUNK_CAP
+        || (next != PageRef::EMPTY && chunk_len != CAT_CHUNK_CAP)
+    {
         return Err(DbError::CorruptPage {
             page: expected_pba,
             reason: "catalog chunk length out of bounds",
         });
     }
-    let chunk = raw.get(CAT_HEADER_LEN..CAT_HEADER_LEN + chunk_len).ok_or(DbError::CorruptPage {
-        page: expected_pba,
-        reason: "catalog chunk slice out of bounds",
-    })?;
-    Ok((next_pba, chunk))
+    let payload = raw
+        .get(CAT_HEADER_LEN..BLOCK_SIZE - CAT_TRAILER_LEN)
+        .ok_or(DbError::CorruptPage {
+            page: expected_pba,
+            reason: "catalog chunk slice out of bounds",
+        })?;
+    // The range above has exactly CAT_CHUNK_CAP bytes, checked against chunk_len.
+    let (chunk, padding) = payload.split_at(chunk_len);
+    if padding.iter().any(|&b| b != 0) {
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero catalog padding" });
+    }
+    Ok((next, chunk))
 }
 
 fn catalog_page_tag(prefix: &[u8], body: &[u8]) -> u64 {
@@ -672,9 +838,8 @@ fn byte_to_bool(b: u8) -> Result<bool, DbError> {
     }
 }
 
-fn write_str<A: Allocator>(out: &mut Vec<u8, A>, s: &str) -> Result<(), DbError> {
-    let len = u32::try_from(s.len())
-        .map_err(|_| DbError::CorruptCatalog { reason: "identifier too long" })?;
+fn write_str(out: &mut cap::Vec<u8>, s: &str) -> Result<(), DbError> using alloc: Alloc<'_> {
+    let len = u32::try_from(s.len())?;
     out.try_extend_from_slice(&len.to_le_bytes())?;
     out.try_extend_from_slice(s.as_bytes())?;
     Ok(())
@@ -695,7 +860,7 @@ fn read_str<A: Allocator + Copy>(
         .ok_or(DbError::CorruptCatalog { reason: "truncated catalog string" })?;
     *cursor = end;
     let s = str::from_utf8(slice)
-        .map_err(|_| DbError::CorruptCatalog { reason: "invalid UTF-8 in catalog string" })?;
+        .map_err(|source| DbError::InvalidUtf8 { field: "catalog string", source })?;
     Ok(String::try_from_str_in(s, alloc)?)
 }
 
@@ -706,23 +871,15 @@ fn copy_into(dst: &mut [u8], off: usize, src: &[u8]) {
 }
 
 fn read_u32_le(src: &[u8], off: usize) -> Result<u32, DbError> {
-    let slice = src
-        .get(off..off + 4)
+    let arr = src.get(off..).and_then(|s| s.first_chunk::<4>())
         .ok_or(DbError::CorruptCatalog { reason: "truncated u32" })?;
-    let arr: [u8; 4] = slice
-        .try_into()
-        .map_err(|_| DbError::CorruptCatalog { reason: "u32 slice mismatch" })?;
-    Ok(u32::from_le_bytes(arr))
+    Ok(u32::from_le_bytes(*arr))
 }
 
 fn read_u64_le(src: &[u8], off: usize) -> Result<u64, DbError> {
-    let slice = src
-        .get(off..off + 8)
+    let arr = src.get(off..).and_then(|s| s.first_chunk::<8>())
         .ok_or(DbError::CorruptCatalog { reason: "truncated u64" })?;
-    let arr: [u8; 8] = slice
-        .try_into()
-        .map_err(|_| DbError::CorruptCatalog { reason: "u64 slice mismatch" })?;
-    Ok(u64::from_le_bytes(arr))
+    Ok(u64::from_le_bytes(*arr))
 }
 
 fn read_u64_le_unchecked(src: &[u8], off: usize) -> u64 {
@@ -733,4 +890,154 @@ fn read_u64_le_unchecked(src: &[u8], off: usize) -> u64 {
         return 0;
     };
     u64::from_le_bytes(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CAT_HEADER_LEN, Catalog, catalog_page_tag, copy_into, decode_catalog_stream,
+        encode_catalog_page, encode_catalog_stream, verify_catalog_page,
+    };
+    use blaze_own::{Erased, String, testing::TestHeap};
+    use blaze_sql::desc::Storage;
+    use blaze_sql::schema::{Column, Schema, Table};
+    use crate::{DbError, PageRef, Pager, must_ok};
+
+    #[test]
+    fn ambiguous_columns_roll_back_schema_registration() {
+        let mut cat = Catalog::empty(TestHeap);
+        let existing = Table { name: "existing", columns: &[] };
+        must_ok(cat.create_table(&existing, TestHeap), "create table");
+        let column = Column {
+            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
+            nullable: false, primary_key: false,
+        };
+        let good = Table { name: "good", columns: &[column] };
+        let bad = Table { name: "bad", columns: &[column, Column { name: "ID", ..column }] };
+        assert_eq!(
+            cat.create_schema(&Schema { tables: &[&good, &bad] }, TestHeap),
+            Err(DbError::CorruptCatalog { reason: "duplicate catalog name" }),
+        );
+        assert_eq!(cat.tables.len(), 1);
+        assert!(cat.find_table("existing").is_some());
+    }
+
+    #[test]
+    fn column_reservation_cannot_borrow_the_next_table_header() {
+        let mut cat = Catalog::empty(TestHeap);
+        for name in ["a", "b"] {
+            must_ok(cat.create_table(&Table { name, columns: &[] }, TestHeap), "create table");
+        }
+        let heap = Erased::new(TestHeap);
+        with (alloc = heap.handle()) {
+            let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
+            let first_column_count = 14 + 4 + 1 + PageRef::LEN + 8 + 5;
+            stream[first_column_count] = 1;
+            assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+                Err(DbError::CorruptCatalog { reason: "column count exceeds remaining catalog bytes" })));
+        }
+    }
+
+    #[test]
+    fn catalog_refuses_tree_roots_on_metadata_or_free_pages() {
+        let mut pager =
+            must_ok(Pager::format(bstd::storage::SimBlockVol::<8, 8>::new(), TestHeap), "format");
+        let mut cat = Catalog::empty(TestHeap);
+        must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
+        for target in [0, 1, 2] {
+            must_ok(pager.begin_tx(), "begin tx");
+            let pba = must_ok(pager.alloc_page(), "alloc page");
+            let txg = pager.active_txg();
+            cat.tables[0].root_pba = match target {
+                0 => PageRef { pba, txg, tag: 7 },
+                1 => pager.committed_superblock().free_bitmap_pba,
+                _ => PageRef { pba: 7, txg, tag: 7 },
+            };
+            let heap = Erased::new(TestHeap);
+            let (root, block) = with (alloc = heap.handle()) {
+                let stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
+                encode_catalog_page(pba, PageRef::EMPTY, txg, stream.as_slice())
+            };
+            must_ok(pager.write_page(root, block), "write page");
+            must_ok(pager.set_catalog_root(root, cat.schema_hash()), "set catalog root");
+            assert!(Catalog::load(&mut pager, root, TestHeap).is_err());
+            must_ok(pager.rollback_tx(), "rollback tx");
+        }
+    }
+
+    #[test]
+    fn index_count_cannot_reuse_table_bytes() {
+        let mut cat = Catalog::empty(TestHeap);
+        must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
+        let heap = Erased::new(TestHeap);
+        with (alloc = heap.handle()) {
+            let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
+            stream[10] = 1;
+            assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+                Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" })));
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_resealed_padding_and_unused_pk_bytes() {
+        let (_, mut page) = encode_catalog_page(3, PageRef::EMPTY, 1, b"x");
+        let raw = page.as_bytes_mut();
+        raw[CAT_HEADER_LEN + 1] = 1;
+        let tag = catalog_page_tag(&raw[..24], &raw[32..4080]);
+        copy_into(raw, 24, &tag.to_le_bytes());
+        copy_into(raw, 4088, &tag.to_le_bytes());
+        assert!(matches!(verify_catalog_page(3, &page),
+            Err(DbError::CorruptPage { reason: "nonzero catalog padding", .. })));
+
+        let mut cat = Catalog::empty(TestHeap);
+        must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
+        let heap = Erased::new(TestHeap);
+        with (alloc = heap.handle()) {
+            let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
+            let unused_index = 14 + 4 + 1 + PageRef::LEN + 8 + 1;
+            stream[unused_index] = 1;
+            assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+                Err(DbError::CorruptCatalog { reason: "nonzero absent primary key index" })));
+        }
+    }
+
+    #[test]
+    fn catalog_refuses_ambiguous_names_and_inconsistent_routing() {
+        let mut cat = Catalog::empty(TestHeap);
+        let column = Column {
+            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
+            nullable: false, primary_key: true,
+        };
+        must_ok(cat.create_table(&Table { name: "t", columns: &[column] }, TestHeap), "create table");
+        must_ok(cat.create_index("ix", "T", "ID", false, TestHeap), "create index");
+        let decode = |cat: &Catalog<TestHeap>| {
+            let heap = Erased::new(TestHeap);
+            with (alloc = heap.handle()) {
+                let bytes = must_ok(encode_catalog_stream(cat), "encode catalog stream");
+                decode_catalog_stream(bytes.as_slice(), 1, TestHeap, |_| Ok(()))
+            }
+        };
+        assert!(decode(&cat).is_ok());
+        cat.tables[0].next_rowid = 0;
+        assert!(decode(&cat).is_err());
+        cat.tables[0].next_rowid = 1;
+        cat.tables[0].pk_col_index = None;
+        assert!(decode(&cat).is_err());
+        cat.tables[0].pk_col_index = Some(0);
+        cat.indexes[0].column_index = 1;
+        assert!(decode(&cat).is_err());
+        cat.indexes[0].column_index = 0;
+        cat.indexes[0].table_name = String::from_str_in("missing", TestHeap);
+        assert!(decode(&cat).is_err());
+        cat.indexes[0].table_name = String::from_str_in("t", TestHeap);
+        cat.tables[0].root_pba = PageRef { pba: 3, txg: 1, tag: 7 };
+        assert!(decode(&cat).is_err());
+        cat.indexes[0].root_pba = cat.tables[0].root_pba;
+        assert!(decode(&cat).is_err());
+        cat.indexes[0].root_pba.pba = 4;
+        assert!(decode(&cat).is_ok());
+        must_ok(cat.create_table(&Table { name: "u", columns: &[column] }, TestHeap), "create table");
+        cat.tables[1].name = String::from_str_in("T", TestHeap);
+        assert!(decode(&cat).is_err());
+    }
 }

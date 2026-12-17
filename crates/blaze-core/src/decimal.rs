@@ -4,16 +4,17 @@
 /// `n` in decimal, as the digits it ends `digits` with.
 #[inline]
 pub fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &str {
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
+    let mut unused = digits.iter_mut();
+    while let Some(digit) = unused.next_back() {
+        let [units, ..] = (n % 10).to_le_bytes();
+        *digit = b'0' + units;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    core::str::from_utf8(&digits[at..]).expect("decimal digits are UTF-8")
+    let start = unused.len();
+    core::str::from_utf8(digits.get(start..).unwrap_or_default()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -28,7 +29,7 @@ mod tests {
         let mut at = digits.len();
         loop {
             at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
+            digits[at] = b'0' + crate::ok(u8::try_from(n % 10));
             n /= 10;
             if n == 0 {
                 return &digits[at..];

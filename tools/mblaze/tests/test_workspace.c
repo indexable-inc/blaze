@@ -126,6 +126,7 @@ static void test_cfg_eval(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.target_os = "macos";
     cfg.target_arch = "aarch64";
+    cfg.target_vendor = "apple";
     cfg.target_family = "unix";
     cfg.target_pointer_width = "64";
     cfg.target_endian = "little";
@@ -147,6 +148,10 @@ static void test_cfg_eval(void) {
 
     CHECK_OK(mb_cfg_eval("target_arch = \"aarch64\"", &cfg, &res, &err), err, "target_arch");
     CHECK(res == true, "target_arch aarch64 should be true");
+    CHECK_OK(mb_cfg_eval("all(target_arch = \"aarch64\", target_vendor = \"apple\")", &cfg, &res, &err), err, "Apple silicon");
+    CHECK(res == true, "Apple silicon should select wide cache lines");
+    CHECK_OK(mb_cfg_eval("target_vendor = \"pc\"", &cfg, &res, &err), err, "different vendor");
+    CHECK(res == false, "PC vendor must not match Apple silicon");
 
     CHECK_OK(mb_cfg_eval("target_family = \"unix\"", &cfg, &res, &err), err, "target_family");
     CHECK(res == true, "target_family unix should be true");
@@ -584,10 +589,13 @@ static void test_synthetic_workspace_and_cycles(void) {
     (void)snprintf(p, sizeof(p), "%s/dev_only/src/lib.rs", root); CHECK(write_text_file(p, ""), "w");
     (void)snprintf(p, sizeof(p), "%s/build_only/src/lib.rs", root); CHECK(write_text_file(p, ""), "w");
 
+    (void)snprintf(p, sizeof(p), "%s/Cargo.toml", root);
+    CHECK(write_text_file(p, "[workspace]\n[workspace.package]\nedition = \"blaze-2027\"\n"),
+          "write workspace edition");
     (void)snprintf(p, sizeof(p), "%s/app/Cargo.toml", root);
     CHECK(write_text_file(
         p,
-        "[package]\nname = \"app\"\nedition = \"2024\"\n"
+        "[package]\nname = \"app\"\nedition.workspace = true\n"
         "[features]\ndefault = []\nextra = [\"dep:opt_dep\"]\n"
         "[dependencies]\n"
         "lib_z = { path = \"../lib_z\" }\n"
@@ -604,9 +612,9 @@ static void test_synthetic_workspace_and_cycles(void) {
     ), "write app/Cargo.toml");
 
     (void)snprintf(p, sizeof(p), "%s/lib_z/Cargo.toml", root);
-    CHECK(write_text_file(p, "[package]\nname = \"lib_z\"\nedition = \"2024\"\n"), "write lib_z");
+    CHECK(write_text_file(p, "[package]\nname = \"lib_z\"\nedition = \"blaze-2027\"\n"), "write lib_z");
     (void)snprintf(p, sizeof(p), "%s/lib_a/Cargo.toml", root);
-    CHECK(write_text_file(p, "[package]\nname = \"lib_a\"\nedition = \"2024\"\n"), "write lib_a");
+    CHECK(write_text_file(p, "[package]\nname = \"lib_a\"\nedition = \"blaze-2026.11\"\n"), "write lib_a");
     (void)snprintf(p, sizeof(p), "%s/opt_dep/Cargo.toml", root);
     CHECK(write_text_file(p, "[package]\nname = \"opt_dep\"\nedition = \"2024\"\n"), "write opt_dep");
     (void)snprintf(p, sizeof(p), "%s/unix_dep/Cargo.toml", root);
@@ -620,6 +628,7 @@ static void test_synthetic_workspace_and_cycles(void) {
 
     /* Resolve on Unix without `extra`: lib_a < lib_z < unix_dep < app; NO opt_dep, win_dep, dev_only, build_only */
     cfg.target_os = "macos";
+    cfg.target_vendor = "apple";
     cfg.target_family = "unix";
     memset(&opts, 0, sizeof(opts));
     opts.target_cfg = &cfg;
@@ -632,6 +641,13 @@ static void test_synthetic_workspace_and_cycles(void) {
     CHECK(graph_topo_pos(&g, "lib_z") == 1u, "lex tie-break: lib_z second");
     CHECK(graph_topo_pos(&g, "unix_dep") == 2u, "lex tie-break: unix_dep third");
     CHECK(graph_topo_pos(&g, "app") == 3u, "app last");
+    CHECK(strcmp(g.nodes[g.topo_order[0]].manifest.edition, "blaze-2026.11") == 0,
+          "lib_a preserves its explicit dotted edition");
+    CHECK(strcmp(g.nodes[g.topo_order[1]].manifest.edition, "blaze-2027") == 0,
+          "lib_z preserves its explicit edition");
+    CHECK(g.nodes[g.topo_order[3]].manifest.edition_workspace &&
+          strcmp(g.nodes[g.topo_order[3]].manifest.edition, "blaze-2027") == 0,
+          "app inherits the workspace edition");
     CHECK(!graph_contains_crate(&g, "opt_dep"), "optional dep not active");
     CHECK(!graph_contains_crate(&g, "win_dep"), "win_dep excluded on unix");
     CHECK(!graph_contains_crate(&g, "dev_only"), "dev-deps ignored");
@@ -642,6 +658,7 @@ static void test_synthetic_workspace_and_cycles(void) {
     {
         static const char *const root_feats[] = { "extra" };
         cfg.target_os = "windows";
+        cfg.target_vendor = "pc";
         cfg.target_family = "windows";
         opts.root_features = root_feats;
         opts.root_feature_count = 1u;
@@ -676,6 +693,7 @@ static void test_synthetic_workspace_and_cycles(void) {
     CHECK(strstr(err.message, "lib_a") != NULL && strstr(err.message, "lib_z") != NULL, "cycle msg names crates");
 
     /* Cleanup */
+    rm_file_quiet(root, "Cargo.toml");
     rm_file_quiet(root, "app/Cargo.toml"); rm_file_quiet(root, "app/src/main.bl");
     rm_file_quiet(root, "lib_z/Cargo.toml"); rm_file_quiet(root, "lib_z/src/lib.rs");
     rm_file_quiet(root, "lib_a/Cargo.toml"); rm_file_quiet(root, "lib_a/src/lib.bl");
@@ -723,7 +741,7 @@ static bool find_repo_root(char *out, size_t cap) {
     return false;
 }
 
-static void test_live_real_repo_crates(void) {
+static void test_live_real_repo_crates(bool stage1_only) {
     static const char *const emit_features[] = { "sfi" };
     static const char *const scope_features[] = { "parallel" };
     char repo[1024];
@@ -747,16 +765,21 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-typeck", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-typeck");
     CHECK(g1.has_workspace, "workspace root discovered");
-    CHECK(g1.node_count == 29u, "blaze-typeck closure has 29 crates");
+    CHECK(g1.node_count == 31u, "blaze-typeck closure has 31 crates");
+    CHECK(graph_contains_crate(&g1, "blaze-portable-pgo"), "typeck includes portable PGO");
     CHECK(verify_topo_invariant(&g1), "blaze-typeck topo order valid");
     CHECK(g1.external_dep_count == 0u, "blaze-typeck has zero external crates.io deps");
     CHECK(graph_contains_crate(&g1, "blaze-typeck"), "contains blaze-typeck");
+    CHECK(graph_contains_crate(&g1, "blaze-air"), "contains blaze-air");
+    CHECK(!graph_contains_crate(&g1, "blaze-regex-dfa"), "typeck regex is opt-in");
     CHECK(graph_contains_crate(&g1, "blaze-flow"), "contains blaze-flow");
     CHECK(graph_contains_crate(&g1, "blaze-format"), "contains blaze-format");
     CHECK(graph_contains_crate(&g1, "blaze-lir"), "contains blaze-lir");
     CHECK(graph_contains_crate(&g1, "blaze-own"), "contains blaze-own");
     /* Typed records need neither target emission nor a runtime. */
     CHECK(!graph_contains_crate(&g1, "blaze-emit"), "blaze-typeck sheds blaze-emit");
+    CHECK(!graph_contains_crate(&g1, "blaze-cfg-layout"), "typeck excludes block layout");
+    CHECK(!graph_contains_crate(&g1, "blaze-ra"), "typeck excludes register allocation");
     CHECK(!graph_contains_crate(&g1, "blaze-tier"), "blaze-typeck sheds blaze-tier");
     CHECK(!graph_contains_crate(&g1, "blaze-launch-rt"), "blaze-typeck sheds blaze-launch-rt");
     CHECK(!graph_contains_crate(&g1, "blaze-c"), "blaze-typeck sheds blaze-c");
@@ -785,12 +808,32 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-bootstrap", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-bootstrap");
     CHECK(verify_topo_invariant(&g1), "bootstrap topo order valid");
+    CHECK(g1.node_count == 63u, "bootstrap closure has 63 crates");
+    CHECK(graph_contains_crate(&g1, "blaze-codesign"), "bootstrap includes code signing");
+    CHECK(graph_contains_crate(&g1, "blaze-dwarf"), "bootstrap includes DWARF line programs");
+    CHECK(graph_contains_crate(&g1, "blaze-icf"), "bootstrap includes identical code folding");
+    CHECK(!graph_contains_crate(&g1, "blaze-ar"), "bootstrap excludes native archives");
+    CHECK(!graph_contains_crate(&g1, "blaze-native-object"), "bootstrap excludes native object parsing");
+    CHECK(graph_contains_crate(&g1, "blaze-cfg-layout"), "bootstrap includes block layout");
+    CHECK(graph_contains_crate(&g1, "blaze-ra"), "bootstrap includes register allocation");
+    CHECK(graph_contains_crate(&g1, "blaze-portable-pgo"), "bootstrap includes portable PGO");
+    CHECK(graph_contains_crate(&g1, "blaze-abi"), "bootstrap includes ABI definitions");
+    CHECK(graph_contains_crate(&g1, "blaze-enc-a64"), "bootstrap includes the AArch64 encoder");
+    CHECK(graph_contains_crate(&g1, "blaze-enc-x64"), "bootstrap includes the x86-64 encoder");
+    CHECK(graph_contains_crate(&g1, "blaze-air"), "bootstrap includes checked bodies");
+    CHECK(graph_contains_crate(&g1, "blaze-lib-features"), "bootstrap includes scope feature scanning");
+    CHECK(!graph_contains_crate(&g1, "blaze-regex-dfa"), "bootstrap excludes typeck regex");
+    CHECK(!graph_contains_crate(&g1, "blaze-tbd"), "bootstrap excludes native TBD parsing");
     CHECK(graph_contains_crate(&g1, "blaze-emit"), "bootstrap includes blaze-emit");
     CHECK(!graph_contains_crate(&g1, "blaze-sfi-verify"), "bootstrap excludes SFI");
     CHECK(!graph_contains_crate(&g1, "blaze-launch-rt"), "bootstrap excludes launch runtime");
     CHECK(!graph_contains_crate(&g1, "blaze-sim"), "bootstrap excludes test dependencies");
     CHECK(!graph_contains_crate(&g1, "blaze-borrow"), "bootstrap excludes optional borrow checker");
     mb_ws_graph_free(&g1);
+    if (stage1_only) {
+        ++g_pass_count;
+        return;
+    }
 
     opts.root_features = emit_features;
     opts.root_feature_count = 1u;
@@ -960,14 +1003,21 @@ static void test_parallel_cc_compile_and_link(void) {
     ++g_pass_count;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    bool stage1_only = argc == 2 && strcmp(argv[1], "--stage1") == 0;
+    if (argc != 1 && !stage1_only) {
+        fprintf(stderr, "usage: %s [--stage1]\n", argc > 0 ? argv[0] : "test_workspace");
+        return 2;
+    }
     printf("Running mblaze workspace driver tests...\n");
     test_cfg_eval();
-    test_mod_tree_discovery();
-    test_mbi_roundtrip();
-    test_synthetic_workspace_and_cycles();
-    test_live_real_repo_crates();
-    test_parallel_cc_compile_and_link();
+    test_live_real_repo_crates(stage1_only);
+    if (!stage1_only) {
+        test_mod_tree_discovery();
+        test_mbi_roundtrip();
+        test_synthetic_workspace_and_cycles();
+        test_parallel_cc_compile_and_link();
+    }
 
     printf("Results: %d passed, %d failed\n", g_pass_count, g_fail_count);
     return g_fail_count == 0 ? 0 : 1;

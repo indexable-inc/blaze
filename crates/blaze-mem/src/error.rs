@@ -21,6 +21,13 @@ pub enum MemError {
     Evict { tag: Tag, os: OsError },
 }
 
+/// Only the core Allocator trait erases the cause. Callers needing it use
+/// the allocator's inherent fallible methods, which return MemError directly.
+#[inline]
+pub(crate) fn alloc_error(_cause: MemError) -> core::alloc::AllocError {
+    core::alloc::AllocError
+}
+
 impl MemError {
     pub fn tag(&self) -> Tag {
         match *self {
@@ -59,9 +66,9 @@ impl fmt::Display for MemError {
     }
 }
 
-impl core::error::Error for MemError {
+impl std::error::Error for MemError {
     // dyn: std's `Error::source`, on an error path.
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             MemError::Reserve { os, .. }
             | MemError::Commit { os, .. }
@@ -84,7 +91,7 @@ pub type SysCode = core::convert::Infallible;
 /// The step of a commit on the reserved hugetlb pool that was refused (os.rs `commit_reserved`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HugetlbStep {
-    /// The `MAP_FIXED | MAP_HUGETLB` mapping over the range.
+    /// Preparing the `MAP_HUGETLB` mapping before fixed installation.
     Map,
     /// `MADV_DONTFORK` over it.
     ExcludeFork,
@@ -108,22 +115,36 @@ impl SettingText {
     /// The first [`SettingText::KEPT`] bytes of `value`, and its length.
     pub fn of(value: &[u8]) -> SettingText {
         let mut bytes = [0u8; SettingText::KEPT];
-        let kept = value.len().min(SettingText::KEPT);
-        bytes[..kept].copy_from_slice(&value[..kept]);
+        for (dst, src) in bytes.iter_mut().zip(value) {
+            *dst = *src;
+        }
         SettingText { bytes, len: value.len() }
     }
+}
+
+/// Visit valid text and its following invalid sequence without allocating.
+/// A truncated final sequence is one invalid chunk, as in lossy UTF-8 decoding.
+pub(crate) fn write_utf8_chunks(
+    bytes: &[u8],
+    mut write_chunk: impl FnMut(&str, &[u8]) -> fmt::Result,
+) -> fmt::Result {
+    for chunk in bytes.utf8_chunks() {
+        write_chunk(chunk.valid(), chunk.invalid())?;
+    }
+    Ok(())
 }
 
 impl fmt::Display for SettingText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kept = self.len.min(SettingText::KEPT);
         f.write_str("\"")?;
-        for chunk in self.bytes[..kept].utf8_chunks() {
-            write!(f, "{}", chunk.valid().escape_debug())?;
-            for byte in chunk.invalid() {
+        write_utf8_chunks(self.bytes.get(..kept).ok_or(fmt::Error)?, |text, invalid| {
+            write!(f, "{}", text.escape_debug())?;
+            for byte in invalid {
                 write!(f, "\\x{byte:02x}")?;
             }
-        }
+            Ok(())
+        })?;
         if self.len > SettingText::KEPT {
             f.write_str("…")?;
         }
@@ -149,7 +170,7 @@ pub enum OsError {
     /// Linux refused a writable reservation under the overcommit `mode` (`vm.overcommit_memory`):
     /// mode 2 charges every reservation whole, ignoring `MAP_NORESERVE`.
     Overcommit { bytes: usize, code: SysCode, mode: Overcommit },
-    /// Without virtual memory, the global allocator could not give the `bytes` of a reservation.
+    /// The backing allocator refused a reservation of `bytes` without an OS error code.
     WholeRefused { bytes: usize },
     /// NUMA node `node` is past the `most` nodes a mask names (Linux's `mbind`).
     NumaPastMask { node: u32, most: usize },
@@ -193,7 +214,20 @@ impl OsError {
             | OsError::NumaPlace { code, .. }
             | OsError::Hugetlb { code, .. } => raw(code),
             OsError::Kept { code } => code,
-            _ => 0,
+            OsError::Overflow { .. }
+            | OsError::NullAddress { .. }
+            | OsError::WholeRefused { .. }
+            | OsError::NumaPastMask { .. }
+            | OsError::NumaAfterReserve { .. }
+            | OsError::OneNode { .. }
+            | OsError::NoReservedPool
+            | OsError::ReservedUnsupported
+            | OsError::EvictShort { .. }
+            | OsError::EvictKept { .. }
+            | OsError::EvictUnsupported
+            | OsError::HugeSetting { .. }
+            | OsError::SparseDecommit { .. }
+            | OsError::ProtectUnsupported => 0,
         }
     }
 }
@@ -205,7 +239,8 @@ fn raw(code: SysCode) -> i32 {
 }
 #[cfg(windows)]
 fn raw(code: SysCode) -> i32 {
-    code as i32
+    // Preserve every WIN32_ERROR bit in the signed cross-platform error slot.
+    i32::from_ne_bytes(code.to_ne_bytes())
 }
 #[cfg(not(any(unix, windows)))]
 fn raw(code: SysCode) -> i32 {
@@ -239,10 +274,10 @@ impl fmt::Display for OsError {
             OsError::Call { call, code } => write!(f, "{call}: {}", Code(code)),
             OsError::Kept { code } => {
                 #[cfg(unix)]
-                if let Ok(number) = u16::try_from(code)
-                    && number != 0
-                {
-                    return write!(f, "{}", blaze_sys::Errno::from_raw(number));
+                if let Ok(number) = u16::try_from(code) {
+                    if number != 0 {
+                        return write!(f, "{}", blaze_sys::Errno::from_raw(number));
+                    }
                 }
                 write!(f, "the kernel's error {code}")
             }
@@ -331,19 +366,17 @@ impl fmt::Display for OsError {
     }
 }
 
-impl core::error::Error for OsError {}
+impl std::error::Error for OsError {}
 
 /// What to do about a refused hugetlb step.
 #[cfg(unix)]
 fn hugetlb_hint(step: HugetlbStep, code: SysCode) -> &'static str {
-    match code {
-        blaze_sys::Errno::Inval if step == HugetlbStep::Populate => {
-            "populating needs Linux 5.14 (`MADV_POPULATE_WRITE`)"
-        }
-        blaze_sys::Errno::NoMem | blaze_sys::Errno::Fault => {
-            "the pool has too few free 2 MiB pages: reserve more (`sysctl vm.nr_hugepages`)"
-        }
-        _ => "unset BLAZE_HUGE_PAGES for transparent huge pages",
+    if code == blaze_sys::Errno::Inval && step == HugetlbStep::Populate {
+        "populating needs Linux 5.14 (`MADV_POPULATE_WRITE`)"
+    } else if code == blaze_sys::Errno::NoMem || code == blaze_sys::Errno::Fault {
+        "the pool has too few free 2 MiB pages: reserve more (`sysctl vm.nr_hugepages`)"
+    } else {
+        "unset BLAZE_HUGE_PAGES for transparent huge pages"
     }
 }
 #[cfg(not(unix))]

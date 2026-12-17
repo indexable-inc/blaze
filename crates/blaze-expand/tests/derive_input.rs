@@ -16,10 +16,16 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::{borrow::ToOwned, string::{String, ToString}, vec::Vec};
 use blaze_expand::{Delim, Edition, ItemAttrs, TokenKind, TokenStream, lex};
 
 fn tokens(text: &str) -> TokenStream<'static> {
-    lex(text, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the test's text lexes")
+    match lex(text, Edition::E2021, blaze_own::testing::heap().alloc()) {
+        Ok(tokens) => tokens,
+        Err(error) => panic!("test text failed to lex: {error:?}"),
+    }
 }
 
 /// Each token's text, a space between: punctuation by its character, a literal by its text
@@ -45,7 +51,11 @@ fn show(stream: &TokenStream<'_>) -> String {
 /// The derive input of `text` under a cfg set where `unix` holds and nothing else does.
 fn input(text: &str) -> String {
     let mut unix = |name: &str, _: Option<&str>| Ok::<bool, ()>(name == "unix");
-    let derives = ItemAttrs::new(tokens(text)).derives(&mut unix).expect("the attributes read").expect("the item stays");
+    let derives = match ItemAttrs::new(tokens(text)).derives(&mut unix) {
+        Ok(Some(derives)) => derives,
+        Ok(None) => panic!("the item stays"),
+        Err(error) => panic!("reading attributes: {error:?}"),
+    };
     show(&derives.input)
 }
 
@@ -113,7 +123,6 @@ fn a_cfg_false_field_whose_type_holds_a_comma_inside_angles_goes_whole() {
     assert_eq!(twin, "struct S { map : FxHashMap < & ' static str , ForkCondition > , }");
     let control = input("#[derive(Default)] struct S { #[cfg(not(unix))] map: Single<u8>, g: u8 }");
     assert_eq!(control, "struct S { g : u8 }");
-    std::println!("derive input: a removed `map: BTreeMap<&'static str, ForkCondition>,` goes whole; site {site:?}");
 }
 
 /// What else the element's end is read through, each as adt.rs `split` reads the same pieces:

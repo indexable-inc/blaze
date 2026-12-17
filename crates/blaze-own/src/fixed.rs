@@ -67,9 +67,11 @@ impl<const N: usize> TextHead<N> {
             kept -= 1;
         }
         let mut head = [0u8; N];
-        head[..kept].copy_from_slice(&text.as_bytes()[..kept]);
+        for (dst, byte) in head.iter_mut().zip(text.bytes().take(kept)) {
+            *dst = byte;
+        }
         // `kept <= N <= 255` (the assert above).
-        TextHead { head, kept: kept as u8, cut: kept < text.len() }
+        TextHead { head, kept: u8::try_from(kept).unwrap_or(u8::MAX), cut: kept < text.len() }
     }
 
     /// The first `N` bytes of `value`'s `Display` form (fewer when a char would be split),
@@ -89,9 +91,10 @@ impl<const N: usize> TextHead<N> {
                 while !text.is_char_boundary(take) {
                     take -= 1;
                 }
-                head.head[at..at + take].copy_from_slice(&text.as_bytes()[..take]);
+                let dst = head.head.get_mut(at..at + take).ok_or(fmt::Error)?;
+                dst.copy_from_slice(text.as_bytes().get(..take).ok_or(fmt::Error)?);
                 // `at + take <= M <= 255` (`shown`'s assert).
-                head.kept = (at + take) as u8;
+                head.kept = u8::try_from(at + take).map_err(|_| fmt::Error)?;
                 head.cut = take < text.len();
                 Ok(())
             }
@@ -107,10 +110,8 @@ impl<const N: usize> TextHead<N> {
 
     /// The bytes kept: whole chars of the text, so valid UTF-8 ([`TextHead::of`]).
     pub fn kept(&self) -> &str {
-        match core::str::from_utf8(&self.head[..usize::from(self.kept)]) {
-            Ok(text) => text,
-            Err(_) => unreachable!("a TextHead keeps whole chars of a `str` (TextHead::of)"),
-        }
+        let bytes = self.head.get(..usize::from(self.kept)).unwrap_or_default();
+        core::str::from_utf8(bytes).unwrap_or_default()
     }
 
     /// Whether the text was longer than what is kept.
@@ -313,7 +314,7 @@ impl<const BYTES: usize> Inline<BYTES> {
     /// The offset of a block of this buffer.
     #[inline]
     fn offset(&self, ptr: NonNull<u8>) -> usize {
-        ptr.addr().get() - self.base().addr()
+        ptr.as_ptr() as usize - self.base() as usize
     }
 
     /// Whether the block at `start` of `size` bytes is the newest, ending at the top.
@@ -354,9 +355,15 @@ unsafe impl<const BYTES: usize> crate::BumpAlloc for &Inline<BYTES> {}
 // growing elsewhere copies them; nothing is asked of any other allocator.
 unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            // A zero-sized block needs no buffer bytes; return an aligned dangling address.
+            let ptr = ptr::without_provenance_mut::<u8>(layout.align());
+            // SAFETY: an alignment is never zero.
+            return Ok(NonNull::slice_from_raw_parts(unsafe { NonNull::new_unchecked(ptr) }, 0));
+        }
         let top = self.top.get();
-        let addr = self.base().addr() + top;
-        let aligned = addr.checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        let addr = self.base() as usize + top;
+        let aligned = crate::raw::checked_align_up(addr, layout.align()).ok_or(AllocError)?;
         let start = top + (aligned - addr);
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         if end > BYTES {
@@ -366,16 +373,26 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
         Ok(self.block(start, layout.size()))
     }
 
+    /// # Safety
+    /// Relinquish a live block from this allocator with a layout that fits it.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
+            return;
+        }
         let start = self.offset(ptr);
         if self.is_newest(start, layout.size()) {
             self.top.set(start);
         }
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size at least as large.
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if old.size() == 0 {
+            return self.allocate(new);
+        }
         let start = self.offset(ptr);
-        if self.is_newest(start, old.size()) && ptr.addr().get().is_multiple_of(new.align()) {
+        if self.is_newest(start, old.size()) && ptr.as_ptr() as usize % new.align() == 0 {
             let end = start.checked_add(new.size()).ok_or(AllocError)?;
             if end > BYTES {
                 return Err(AllocError);
@@ -391,9 +408,20 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
         Ok(block)
     }
 
+    /// # Safety
+    /// Pass a live block from this allocator with a fitting old layout and a new size no larger.
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if old.size() == 0 {
+            return self.allocate(new);
+        }
         let start = self.offset(ptr);
-        if !ptr.addr().get().is_multiple_of(new.align()) {
+        if new.size() == 0 {
+            if self.is_newest(start, old.size()) {
+                self.top.set(start);
+            }
+            return self.allocate(new);
+        }
+        if ptr.as_ptr() as usize % new.align() != 0 {
             let block = self.allocate(new)?;
             // SAFETY: the new block, above the top, holds `new.size() <= old.size()` bytes and
             // does not overlap the old one.
@@ -411,12 +439,16 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
 // The answer is decided on addresses alone, so a block of any other allocator (whose address
 // may lie anywhere, or before this buffer: hence the checked offset) is safe to ask about.
 impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
+    /// # Safety
+    /// As required by `ExtendTop`, exclusively own a live, nonempty bump block for the borrow.
+    /// Keep its alignment and request at least its current size.
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::alloc_ref::Extension {
-        let Some(start) = ptr.addr().get().checked_sub(self.base().addr()) else {
+        let addr = ptr.as_ptr() as usize;
+        let Some(start) = addr.checked_sub(self.base() as usize) else {
             return Ok(None);
         };
         // A block of this buffer ends at or below the top; one that ends exactly there is the
-        // newest (blocks never overlap). The planted bug of the two-vector control drops that
+        // newest (blocks never overlap). The planted bug of the two-block control drops that
         // check: any block of the buffer grows over whatever follows it.
         #[cfg(test)]
         let newest = if crate::plant::on(crate::plant::Plant::ExtendIgnoresTop) {
@@ -426,7 +458,7 @@ impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
         };
         #[cfg(not(test))]
         let newest = start.checked_add(old.size()) == Some(self.top.get());
-        if old.size() == 0 || !newest || !ptr.addr().get().is_multiple_of(new.align()) {
+        if old.size() == 0 || !newest || addr % new.align() != 0 {
             return Ok(None);
         }
         match start.checked_add(new.size()) {
@@ -436,7 +468,56 @@ impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
                 self.top.set(end.max(self.top.get()));
                 Ok(Some(self.block(start, new.size())))
             }
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_zst_tests {
+    use core::alloc::{Allocator, Layout};
+
+    use super::Inline;
+
+    #[test]
+    fn inline_zst_alloc_grow_shrink_and_deallocate_preserve_top() {
+        let inline = Inline::<32>::new();
+        let alloc = &inline;
+
+        // Over-aligned ZST consumes zero bytes even when align > BYTES.
+        let zst_over = Layout::from_size_align(0, 128).unwrap();
+        let z1 = alloc.allocate(zst_over).unwrap();
+        assert_eq!(z1.len(), 0);
+        assert_eq!(z1.cast::<u8>().as_ptr() as usize % 128, 0);
+        assert_eq!(inline.used(), 0);
+
+        // Allocate a real block, then interleave ZST alloc/grow/shrink/dealloc.
+        let l16 = Layout::from_size_align(16, 1).unwrap();
+        let a = alloc.allocate(l16).unwrap();
+        assert_eq!(inline.used(), 16);
+
+        let z2 = alloc.allocate(Layout::from_size_align(0, 1).unwrap()).unwrap();
+        assert_eq!(inline.used(), 16);
+
+        // Growing a ZST block allocates a fresh block without colliding with `a`.
+        // SAFETY: `z2` is a live zero-sized allocation from `alloc`.
+        let grown = unsafe { alloc.grow(z2.cast(), Layout::from_size_align(0, 1).unwrap(), Layout::from_size_align(8, 1).unwrap()) }.unwrap();
+        assert_eq!(grown.len(), 8);
+        assert_eq!(inline.used(), 24);
+
+        // Shrinking the newest block to zero rewinds `top` and returns an aligned dangling ZST.
+        // SAFETY: `grown` is a live 8-byte allocation from `alloc`.
+        let shrunk = unsafe { alloc.shrink(grown.cast(), Layout::from_size_align(8, 1).unwrap(), zst_over) }.unwrap();
+        assert_eq!(shrunk.len(), 0);
+        assert_eq!(shrunk.cast::<u8>().as_ptr() as usize % 128, 0);
+        assert_eq!(inline.used(), 16);
+
+        // SAFETY: `shrunk`, `z1`, and `a` are live allocations from `alloc` with matching layouts.
+        unsafe {
+            alloc.deallocate(shrunk.cast(), zst_over);
+            alloc.deallocate(z1.cast(), zst_over);
+            alloc.deallocate(a.cast(), l16);
+        }
+        assert_eq!(inline.used(), 0);
     }
 }

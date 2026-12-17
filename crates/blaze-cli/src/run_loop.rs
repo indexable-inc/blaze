@@ -400,9 +400,10 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
                         resolve.watch().see(Step::Waits);
                         let taken = needs.serve(resolve, &inbox[..], out).map_err(LoopError::Parent)?;
                         resolve.watch().see(Step::Answers);
-                        if let Some(prefix) = inbox.get(..taken) {
-                            served += count(prefix);
-                        }
+                        let prefix = inbox.get(..taken).ok_or(LoopError::Parent(ParentError::Wire(
+                            blaze_launch::wire::WireError::Short { at: inbox.len() },
+                        )))?;
+                        served += count(prefix).map_err(LoopError::Parent)?;
                         match plant {
                             // The served prefix out, the rest kept in order (`drain` wants the
                             // nightly-only allocator trait of `A`).
@@ -445,14 +446,15 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
 
 /// How many messages `bytes` holds: what `serve` took, whole ones only, each a four-byte
 /// big-endian length and that many bytes (`blaze_launch::wire::split`).
-fn count(bytes: &[u8]) -> u64 {
-    let mut at = 0;
+fn count(mut bytes: &[u8]) -> Result<u64, ParentError> {
     let mut n = 0;
-    while let Some(prefix) = bytes[at..].first_chunk::<4>() {
-        at += 4 + u32::from_be_bytes(*prefix) as usize;
+    while !bytes.is_empty() {
+        let (_, len) = blaze_launch::wire::split(bytes)?
+            .ok_or(blaze_launch::wire::WireError::Short { at: bytes.len() })?;
+        bytes = bytes.get(len..).ok_or(blaze_launch::wire::WireError::Short { at: bytes.len() })?;
         n += 1;
     }
-    n
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -479,7 +481,11 @@ mod tests {
     use blaze_launch::wire::run::{Declared, Down, Needed, Symbol, Up};
     use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
 
-    use super::*;
+    use super::{
+        Alloc, Allocator, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Message, Needs,
+        ParentError, Plant, Ran, Resolve, RunChild, RunError, RunFault, RunStep, TICK, WRITE_BOUND,
+        Waited, Write, drive, drive_with,
+    };
     use crate::guarded::Scratch;
     use crate::run_parent::Resolved;
 
@@ -804,18 +810,18 @@ mod tests {
                             break;
                         }
                     }
-                    _ => break,
+                    Ok(channel::Read::Bytes(_) | channel::Read::Closed | channel::Read::Deadline) | Err(_) => break,
                 }
             }
             if self.peer_got.len() >= self.ahead_len {
                 let mut at = self.ahead_len;
                 let mut frames_after_ahead = 0usize;
-                while let Some(prefix) = self.peer_got.get(at..).and_then(|s| s.first_chunk::<4>()) {
-                    let end = at + 4 + u32::from_be_bytes(*prefix) as usize;
-                    if end > self.peer_got.len() {
+                while let Some(&[a, b, c, d, ..]) = self.peer_got.get(at..) {
+                    let len = bstd::int::idx(u32::from_be_bytes([a, b, c, d]));
+                    if len > self.peer_got.len() - at - 4 {
                         break;
                     }
-                    at = end;
+                    at += 4 + len;
                     frames_after_ahead += 1;
                 }
                 if frames_after_ahead >= 6 {

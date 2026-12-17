@@ -151,7 +151,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
             op: BlockOp::Open,
             kind: BlockKind::Shape(ShapeError::Logical { logical: shape.logical }),
         })?;
-        if !logical.divides(BlockSize::PAGE) || !shape.bytes().is_multiple_of(PAGE_BYTES as u64) {
+        if !logical.divides(BlockSize::PAGE) || shape.bytes() % BlockSize::PAGE.bytes() != 0 {
             return Err(BlockError {
                 device: dir_name,
                 range: None,
@@ -159,7 +159,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
                 kind: BlockKind::OtherBlock { buffer: BlockSize::PAGE, logical },
             });
         }
-        let total_pages = Blocks(shape.bytes() / PAGE_BYTES as u64);
+        let total_pages = Blocks(shape.bytes() / BlockSize::PAGE.bytes());
         Ok(Self { device, total_pages, name: dir_name, power_cut_in: None })
     }
 
@@ -209,7 +209,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
         let mut page = PageBuf::zeroed();
         self.read_blocks(at, page.as_aligned_mut())?;
         page.as_mut_slice()[byte_offset] ^= xor_mask;
-        let off = at.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| BlockError {
+        let off = at.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| BlockError {
             device: self.name.clone(),
             range: Some(Range { at, len: Blocks(1) }),
             op: BlockOp::Write,
@@ -226,14 +226,14 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
     fn check_range(&self, op: BlockOp, at: Lba, pages: Blocks) -> Result<u64, BlockError> {
         match at.plus(pages) {
             Some(end) if end.0 <= self.total_pages.0 => {
-                at.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| BlockError {
+                at.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| BlockError {
                     device: self.name.clone(),
                     range: Some(Range { at, len: pages }),
                     op,
                     kind: BlockKind::Past { size: self.total_pages },
                 })
             }
-            _ => Err(BlockError {
+            Some(_) | None => Err(BlockError {
                 device: self.name.clone(),
                 range: Some(Range { at, len: pages }),
                 op,
@@ -274,13 +274,16 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> BlockIo for SimBlockIo<A
         let off = self.check_range(BlockOp::Write, at, pages)?;
         if self.take_power_cut_step() {
             // Submit into flight then immediately crash so 512-byte sectors tear mid-write.
-            let _ = self.device.submit(off, from.bytes(), false);
+            let submitted = self.device.submit(off, from.bytes(), false);
             self.device.crash();
             return Err(BlockError {
                 device: self.name.clone(),
                 range: Some(Range { at, len: pages }),
                 op: BlockOp::Write,
-                kind: BlockKind::PowerLoss,
+                kind: match submitted {
+                    Ok(_) => BlockKind::PowerLoss,
+                    Err(error) => sim(error),
+                },
             });
         }
         self.device.write(off, from.bytes(), false).map_err(|err| BlockError {

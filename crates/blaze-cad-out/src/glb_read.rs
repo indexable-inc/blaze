@@ -1,29 +1,29 @@
 //! A binary glTF 2.0 (`.glb`) reader (Khronos, "glTF 2.0 Specification", 2021): parses the
 //! GLB container, JSON chunk (with a bounded, zero-unsafe `#![no_std]` RFC 8259 parser), BIN
 //! buffer views and accessors, float and `KHR_mesh_quantization` meshes (including `.mesh`
-//! dequantization child nodes, `TEXCOORD_0`, `TANGENT`, and multi-role primitives), node
+//! dequantization child nodes, `TEXCOORD_0`, `TANGENT`, `COLOR_0`, and multi-role primitives), node
 //! hierarchy and transforms, PBR materials with texture bindings, LODs, mass properties, and
 //! embedded PNG images decoded via [`crate::png::decode_png`].
 
 #![blaze::sans_io]
 
-use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, sub, unit, wide};
-use blaze_cad_mesh::{MaterialRole, Mesh, MeshVecs, PartId, ShapeError};
-use blaze_int::{Int, idx, len32};
-use blaze_own::{Alloc, AllocFailure, String, Vec};
+use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, round_even, sub, unit, wide};
+use blaze_cad_mesh::{MaterialRole, Mesh, MeshColumnMut, MeshColumnsMut, MeshVecs, PartId, ShapeError};
+use blaze_int::{Int, idx};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_units::Length;
 
-use crate::Limits;
-use crate::glb::{BYTE, FLOAT, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
+use crate::{Limits, guard};
+use crate::glb::{BYTE, FLOAT, MaterialField, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
 use crate::png::{PngError, PngKind, decode_png};
 use crate::scene::{
-    Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Transform, Trs, Up, unturn, unturn_extent, unturn_rotation,
-    unturn_tensor,
+    Anisotropy, Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Sheen, Transform, Transmission, Trs, Up,
+    unturn, unturn_extent, unturn_rotation, unturn_tensor,
 };
 
-type V<'a, T> = Vec<T, Alloc<'a>>;
-
 const MAX_JSON_DEPTH: u32 = 64;
+// Until individual JSON records are validated, limit speculative allocations.
+const MAX_INITIAL_ROWS: usize = 4096;
 
 /// Options for [`read_glb`].
 #[blaze::args]
@@ -57,21 +57,33 @@ pub enum GlbReadError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(GlbReadError);
+impl From<AllocFailure> for GlbReadError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
 
 /// An embedded PNG image decoded to RGBA8 (greyscale PNGs expanded to `[g, g, g, 255]`).
 #[derive(Debug)]
-pub struct LoadedImage<'a> {
+#[blaze::linear]
+pub struct LoadedImage {
     pub width: u32,
     pub height: u32,
     /// Tightly packed RGBA8 (`width * height * 4` bytes), row-major top-to-bottom.
-    pub rgba: Vec<u8, Alloc<'a>>,
+    pub rgba: cap::Vec<u8>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for LoadedImage {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rgba.drop_with(alloc);
+    }
 }
 
 /// A glTF 2.0 material with its PBR factors, extensions, and texture image indices.
 #[derive(Debug)]
-pub struct LoadedMaterial<'a> {
-    pub name: String<Alloc<'a>>,
+#[blaze::linear]
+pub struct LoadedMaterial {
+    pub name: cap::String,
     pub base_colour: [f64; 4],
     pub metallic: f64,
     pub roughness: f64,
@@ -83,7 +95,13 @@ pub struct LoadedMaterial<'a> {
     pub textures: MaterialTextures,
 }
 
-impl LoadedMaterial<'_> {
+impl<'a> DropWith<Alloc<'a>> for LoadedMaterial {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+    }
+}
+
+impl LoadedMaterial {
     /// Borrow this material's scalar PBR fields as a [`Material`].
     pub fn as_material(&self) -> Material<'_> {
         Material {
@@ -110,14 +128,23 @@ pub struct LoadedLod<'a> {
 
 /// One part reconstructed from the glTF node forest, in the requested [`Up`] frame.
 #[derive(Debug)]
+#[blaze::linear]
 pub struct LoadedPart<'a> {
-    pub name: String<Alloc<'a>>,
+    pub name: cap::String,
     /// Index of the parent part in [`LoadedGlb::parts`] (always `< self` index), or `None` for a root.
     pub parent: Option<u32>,
     pub transform: Transform,
     pub mesh: Option<Mesh<'a>>,
-    pub lods: Vec<LoadedLod<'a>, Alloc<'a>>,
+    pub lods: cap::Vec<LoadedLod<'a>>,
     pub mass: Option<MassFacts>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for LoadedPart<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        // Each mesh owns its own column guard, including those in the LODs.
+        self.lods.drop_with(alloc);
+    }
 }
 
 impl LoadedPart<'_> {
@@ -129,10 +156,81 @@ impl LoadedPart<'_> {
 
 /// A decoded `.glb` scene: parts (parent before child), materials, and decoded RGBA8 PNG images.
 #[derive(Debug)]
+#[blaze::linear]
 pub struct LoadedGlb<'a> {
-    pub parts: Vec<LoadedPart<'a>, Alloc<'a>>,
-    pub materials: Vec<LoadedMaterial<'a>, Alloc<'a>>,
-    pub images: Vec<LoadedImage<'a>, Alloc<'a>>,
+    pub parts: cap::Vec<LoadedPart<'a>>,
+    pub materials: cap::Vec<LoadedMaterial>,
+    pub images: cap::Vec<LoadedImage>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for LoadedGlb<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.parts.drop_with_alloc_elems(alloc);
+        self.materials.drop_with_alloc_elems(alloc);
+        self.images.drop_with_alloc_elems(alloc);
+    }
+}
+
+// A refused row still owns its name, image or LOD storage.
+fn push_loaded<'a, T: DropWith<Alloc<'a>>>(
+    rows: &mut cap::Vec<T>,
+    #[blaze::consumes] row: T,
+    alloc: Alloc<'a>,
+) -> Result<(), AllocFailure> {
+    with alloc = alloc { rows.try_push(row) }.map_err(|refused| {
+        refused.value.drop_with(alloc);
+        refused.why
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExtraFactors {
+    index: usize,
+    anisotropy: Option<Anisotropy>,
+    sheen: Option<Sheen>,
+    transmission: Option<Transmission>,
+}
+
+impl ExtraFactors {
+    fn apply(self, material: &mut Material<'_>) {
+        material.anisotropy = self.anisotropy;
+        material.sheen = self.sheen;
+        material.transmission = self.transmission;
+    }
+}
+
+/// A scene with scalar material extensions retained alongside the base material records.
+#[derive(Debug)]
+#[blaze::linear]
+pub struct GlbWithMaterials<'a> {
+    scene: LoadedGlb<'a>,
+    // Only extended roles occupy space, in increasing material order.
+    factors: cap::Vec<ExtraFactors>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for GlbWithMaterials<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.scene.drop_with(alloc);
+        self.factors.drop_with(alloc);
+    }
+}
+
+impl<'a> GlbWithMaterials<'a> {
+    pub fn scene(&self) -> &LoadedGlb<'a> {
+        &self.scene
+    }
+
+    /// Scalar factors in scene order. Texture bindings remain on the corresponding loaded role.
+    pub fn materials(&self) -> impl Iterator<Item = Material<'_>> + '_ {
+        let mut factors = self.factors.iter().peekable();
+        self.scene.materials.iter().enumerate().map(move |(index, base)| {
+            let mut material = base.as_material();
+            if let Some(f) = factors.next_if(|f| f.index == index) {
+                f.apply(&mut material);
+            }
+            material
+        })
+    }
 }
 
 impl<'a> LoadedGlb<'a> {
@@ -159,28 +257,36 @@ impl<'a> LoadedGlb<'a> {
     }
 
     /// Look up a decoded embedded image by index.
-    pub fn image(&self, index: u32) -> Option<&LoadedImage<'a>> {
+    pub fn image(&self, index: u32) -> Option<&LoadedImage> {
         self.images.get(idx(index))
     }
 
     /// Look up a loaded material by index.
-    pub fn material(&self, index: u32) -> Option<&LoadedMaterial<'a>> {
+    pub fn material(&self, index: u32) -> Option<&LoadedMaterial> {
         self.materials.get(idx(index))
     }
 }
 
 fn count32(n: usize) -> Result<u32, GlbReadError> {
-    len32(n).map_err(|_| GlbReadError::TooLarge { bytes: n.widen_to(), most: u64::from(u32::MAX) })
+    crate::checked_int(n, GlbReadError::TooLarge { bytes: n.widen_to(), most: u64::from(u32::MAX) })
 }
 
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn read_bytes<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], GlbReadError> {
+    let truncated = GlbReadError::BadChunk { why: "truncated binary field" };
+    let slice = at.checked_add(N).and_then(|end| bytes.get(at..end)).ok_or(truncated)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    Ok(out)
 }
 
-fn unturn_p3(p: P3, up: Up) -> P3 {
+fn le32(bytes: &[u8], at: usize) -> Result<u32, GlbReadError> {
+    Ok(u32::from_le_bytes(read_bytes(bytes, at)?))
+}
+
+fn unturn_p3([x, y, z]: P3, up: Up) -> P3 {
     plus_zeros(match up {
-        Up::Y => p,
-        Up::Z => [p[0], -p[2], p[1]],
+        Up::Y => [x, y, z],
+        Up::Z => [x, -z, y],
     })
 }
 
@@ -198,78 +304,107 @@ enum JVal {
     Obj(u32, u32),
 }
 
-struct JDoc<'s> {
-    vals: V<'s, JVal>,
-    strings: V<'s, u8>,
-    items: V<'s, u32>,
-    entries: V<'s, (u32, u32, u32)>,
+#[blaze::linear]
+struct JDoc {
+    vals: cap::Vec<JVal>,
+    strings: cap::Vec<u8>,
+    items: cap::Vec<u32>,
+    entries: cap::Vec<(u32, u32, u32)>,
 }
 
-impl<'s> JDoc<'s> {
-    fn new(alloc: Alloc<'s>) -> JDoc<'s> {
+// In [2^52, 2^53) consecutive integers have consecutive encodings.
+fn exact_uint53(f: f64) -> Option<u64> {
+    const BASE: f64 = 4_503_599_627_370_496.0;
+    if !(0.0..2.0 * BASE).contains(&f) || round_even(f) != f {
+        return None;
+    }
+    Some(if f < BASE {
+        (BASE + f).to_bits() - BASE.to_bits()
+    } else {
+        (1u64 << 52) + (f.to_bits() - BASE.to_bits())
+    })
+}
+
+impl<'a> DropWith<Alloc<'a>> for JDoc {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.vals.drop_with(alloc);
+        self.strings.drop_with(alloc);
+        self.items.drop_with(alloc);
+        self.entries.drop_with(alloc);
+    }
+}
+
+impl JDoc {
+    fn new() -> Self {
         JDoc {
-            vals: Vec::new_in(alloc),
-            strings: Vec::new_in(alloc),
-            items: Vec::new_in(alloc),
-            entries: Vec::new_in(alloc),
+            vals: cap::Vec::new(),
+            strings: cap::Vec::new(),
+            items: cap::Vec::new(),
+            entries: cap::Vec::new(),
         }
     }
 
-    fn val(&self, id: u32) -> JVal {
-        self.vals[idx(id)]
+    fn val(&self, id: u32) -> Option<JVal> {
+        self.vals.get(idx(id)).copied()
     }
 
-    fn str_span(&self, start: u32, len: u32) -> &str {
+    fn str_span(&self, start: u32, len: u32) -> Option<&str> {
         let s = idx(start);
         let l = idx(len);
         // Every byte pushed to `strings` comes from a UTF-8 slice or `char::encode_utf8`.
-        core::str::from_utf8(&self.strings[s..s + l]).unwrap_or("")
+        let Ok(text) = core::str::from_utf8(self.strings.get(s..s.checked_add(l)?)?) else {
+            return None;
+        };
+        Some(text)
     }
 
     fn as_str(&self, id: u32) -> Option<&str> {
-        match self.val(id) {
-            JVal::Str(s, l) => Some(self.str_span(s, l)),
-            _ => None,
+        match self.val(id)? {
+            JVal::Str(s, l) => self.str_span(s, l),
+            JVal::Null | JVal::Bool(_) | JVal::Uint(_) | JVal::Float(_) | JVal::Arr(..) | JVal::Obj(..) => None,
         }
     }
 
     fn as_bool(&self, id: u32) -> Option<bool> {
-        match self.val(id) {
+        match self.val(id)? {
             JVal::Bool(b) => Some(b),
-            _ => None,
+            JVal::Null | JVal::Uint(_) | JVal::Float(_) | JVal::Str(..) | JVal::Arr(..) | JVal::Obj(..) => None,
         }
     }
 
     fn as_u64(&self, id: u32) -> Option<u64> {
-        match self.val(id) {
+        match self.val(id)? {
             JVal::Uint(n) => Some(n),
-            JVal::Float(f) if (0.0..9_007_199_254_740_992.0).contains(&f) => {
-                let u = f as u64;
-                if (u as f64) == f { Some(u) } else { None }
-            }
-            _ => None,
+            JVal::Float(f) => exact_uint53(f),
+            JVal::Null | JVal::Bool(_) | JVal::Str(..) | JVal::Arr(..) | JVal::Obj(..) => None,
         }
     }
 
     fn as_f64(&self, id: u32) -> Option<f64> {
-        match self.val(id) {
-            JVal::Uint(n) => Some(n as f64),
+        match self.val(id)? {
+            JVal::Uint(n) => {
+                // Each half converts exactly. Only the sum rounds.
+                let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+                let high = u32::from_le_bytes([e, f, g, h]);
+                let low = u32::from_le_bytes([a, b, c, d]);
+                Some(f64::from(high) * 4_294_967_296.0 + f64::from(low))
+            }
             JVal::Float(f) => Some(f),
-            _ => None,
+            JVal::Null | JVal::Bool(_) | JVal::Str(..) | JVal::Arr(..) | JVal::Obj(..) => None,
         }
     }
 
     fn as_arr(&self, id: u32) -> Option<&[u32]> {
-        match self.val(id) {
-            JVal::Arr(s, e) => Some(&self.items[idx(s)..idx(e)]),
-            _ => None,
+        match self.val(id)? {
+            JVal::Arr(s, e) => self.items.get(idx(s)..idx(e)),
+            JVal::Null | JVal::Bool(_) | JVal::Uint(_) | JVal::Float(_) | JVal::Str(..) | JVal::Obj(..) => None,
         }
     }
 
     fn as_obj(&self, id: u32) -> Option<&[(u32, u32, u32)]> {
-        match self.val(id) {
-            JVal::Obj(s, e) => Some(&self.entries[idx(s)..idx(e)]),
-            _ => None,
+        match self.val(id)? {
+            JVal::Obj(s, e) => self.entries.get(idx(s)..idx(e)),
+            JVal::Null | JVal::Bool(_) | JVal::Uint(_) | JVal::Float(_) | JVal::Str(..) | JVal::Arr(..) => None,
         }
     }
 
@@ -279,7 +414,7 @@ impl<'s> JDoc<'s> {
         for &(ks, kl, v) in entries {
             let s = idx(ks);
             let l = idx(kl);
-            if &self.strings[s..s + l] == want {
+            if self.strings.get(s..s.checked_add(l)?)? == want {
                 return Some(v);
             }
         }
@@ -297,31 +432,34 @@ impl<'s> JDoc<'s> {
         }
     }
 
-    fn list(&self, obj: u32, key: &str) -> &[u32] {
-        self.get(obj, key).and_then(|id| self.as_arr(id)).unwrap_or(&[])
+    fn list(&self, obj: u32, key: &'static str) -> Result<&[u32], GlbReadError> {
+        match self.get(obj, key) {
+            Some(id) => self.as_arr(id).ok_or(GlbReadError::InvalidStructure { why: key }),
+            None => Ok(&[]),
+        }
     }
 }
 
-struct JParser<'i, 's> {
+struct JParser<'i, 's, 'd> {
     text: &'i str,
     bytes: &'i [u8],
     pos: usize,
-    doc: JDoc<'s>,
     scratch: Alloc<'s>,
+    doc: &'d mut JDoc,
 }
 
-impl<'i, 's> JParser<'i, 's> {
-    fn parse(input: &'i [u8], scratch: Alloc<'s>) -> Result<(JDoc<'s>, u32), GlbReadError> {
+impl<'i, 's, 'd> JParser<'i, 's, 'd> {
+    fn parse(input: &'i [u8], scratch: Alloc<'s>, doc: &'d mut JDoc) -> Result<u32, GlbReadError> {
         let text = core::str::from_utf8(input)
             .map_err(|e| GlbReadError::Json { offset: e.valid_up_to(), why: "invalid UTF-8" })?;
-        let mut p = JParser { text, bytes: input, pos: 0, doc: JDoc::new(scratch), scratch };
+        let mut p = JParser { text, bytes: input, pos: 0, scratch, doc };
         p.skip_ws();
         let root = p.parse_value(0)?;
         p.skip_ws();
         if p.pos != p.bytes.len() {
             return Err(GlbReadError::Json { offset: p.pos, why: "trailing tokens after JSON root" });
         }
-        Ok((p.doc, root))
+        Ok(root)
     }
 
     fn err(&self, why: &'static str) -> GlbReadError {
@@ -329,7 +467,7 @@ impl<'i, 's> JParser<'i, 's> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;
         }
     }
@@ -340,7 +478,7 @@ impl<'i, 's> JParser<'i, 's> {
 
     fn push_val(&mut self, v: JVal) -> Result<u32, GlbReadError> {
         let id = count32(self.doc.vals.len())?;
-        self.doc.vals.try_push(v).map_err(|r| r.why)?;
+        with alloc = self.scratch { self.doc.vals.try_push(v) }.map_err(|r| r.why)?;
         Ok(id)
     }
 
@@ -375,7 +513,7 @@ impl<'i, 's> JParser<'i, 's> {
     }
 
     fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), GlbReadError> {
-        if self.bytes.len() - self.pos < lit.len() || &self.bytes[self.pos..self.pos + lit.len()] != lit {
+        if !self.bytes.get(self.pos..).is_some_and(|tail| tail.starts_with(lit)) {
             return Err(self.err("invalid literal"));
         }
         self.pos += lit.len();
@@ -384,30 +522,35 @@ impl<'i, 's> JParser<'i, 's> {
 
     fn sequence<T>(
         &mut self,
+        local: &mut cap::Vec<T>,
         close: u8,
         why: &'static str,
         item: impl Fn(&mut Self) -> Result<T, GlbReadError>,
-    ) -> Result<V<'s, T>, GlbReadError> {
+    ) -> Result<(), GlbReadError> {
         self.pos += 1;
         self.skip_ws();
-        let mut local = Vec::new_in(self.scratch);
         if self.peek() != Some(close) {
-            loop {
-                local.try_push(item(self)?).map_err(|r| r.why)?;
+            // Every item consumes at least one byte, even before the separator.
+            for _ in self.pos..self.bytes.len() {
+                with alloc = self.scratch { local.try_push(item(self)?) }.map_err(|r| r.why)?;
                 self.skip_ws();
                 match self.peek() {
                     Some(b',') => self.pos += 1,
                     Some(b) if b == close => break,
-                    _ => return Err(self.err(why)),
+                    Some(_) | None => return Err(self.err(why)),
                 }
             }
         }
+        if self.peek() != Some(close) {
+            return Err(self.err(why));
+        }
         self.pos += 1;
-        Ok(local)
+        Ok(())
     }
 
     fn parse_object(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        let local = self.sequence(b'}', "expected ',' or '}' in object", |p| {
+        let mut local = crate::work_vec(0, self.scratch)?;
+        self.sequence(&mut local, b'}', "expected ',' or '}' in object", |p| {
             p.skip_ws();
             if p.peek() != Some(b'"') {
                 return Err(p.err("expected string key in object"));
@@ -421,26 +564,24 @@ impl<'i, 's> JParser<'i, 's> {
             Ok((ks, kl, p.parse_value(depth)?))
         })?;
         let start = count32(self.doc.entries.len())?;
-        self.doc.entries.try_extend_from_slice(&local)?;
+        with alloc = self.scratch { self.doc.entries.try_extend_from_slice(&local) }?;
         let end = count32(self.doc.entries.len())?;
         self.push_val(JVal::Obj(start, end))
     }
 
     fn parse_array(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        let local = self.sequence(b']', "expected ',' or ']' in array", |p| p.parse_value(depth))?;
+        let mut local = crate::work_vec(0, self.scratch)?;
+        self.sequence(&mut local, b']', "expected ',' or ']' in array", |p| p.parse_value(depth))?;
         let start = count32(self.doc.items.len())?;
-        self.doc.items.try_extend_from_slice(&local)?;
+        with alloc = self.scratch { self.doc.items.try_extend_from_slice(&local) }?;
         let end = count32(self.doc.items.len())?;
         self.push_val(JVal::Arr(start, end))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, GlbReadError> {
-        if self.bytes.len() - self.pos < 4 {
-            return Err(self.err("truncated \\u escape"));
-        }
         let mut acc = 0u16;
         for _ in 0..4 {
-            let b = self.bytes[self.pos];
+            let b = self.peek().ok_or_else(|| self.err("truncated \\u escape"))?;
             self.pos += 1;
             let digit = match b {
                 b'0'..=b'9' => u16::from(b - b'0'),
@@ -458,20 +599,17 @@ impl<'i, 's> JParser<'i, 's> {
         let start = count32(self.doc.strings.len())?;
         while self.pos < self.bytes.len() {
             let run_start = self.pos;
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
+            while let Some(b) = self.peek() {
                 if b == b'"' || b == b'\\' || b < 0x20 {
                     break;
                 }
                 self.pos += 1;
             }
             if self.pos > run_start {
-                self.doc.strings.try_extend_from_slice(&self.bytes[run_start..self.pos])?;
+                let run = self.bytes.get(run_start..self.pos).ok_or_else(|| self.err("invalid string span"))?;
+                with alloc = self.scratch { self.doc.strings.try_extend_from_slice(run) }?;
             }
-            if self.pos >= self.bytes.len() {
-                return Err(self.err("unterminated string"));
-            }
-            match self.bytes[self.pos] {
+            match self.peek().ok_or_else(|| self.err("unterminated string"))? {
                 b'"' => {
                     self.pos += 1;
                     let end = count32(self.doc.strings.len())?;
@@ -479,27 +617,21 @@ impl<'i, 's> JParser<'i, 's> {
                 }
                 b'\\' => {
                     self.pos += 1;
-                    if self.pos >= self.bytes.len() {
-                        return Err(self.err("unterminated escape"));
-                    }
-                    let esc = self.bytes[self.pos];
+                    let esc = self.peek().ok_or_else(|| self.err("unterminated escape"))?;
                     self.pos += 1;
-                    match esc {
-                        b'"' => self.doc.strings.try_push(b'"').map_err(|r| r.why)?,
-                        b'\\' => self.doc.strings.try_push(b'\\').map_err(|r| r.why)?,
-                        b'/' => self.doc.strings.try_push(b'/').map_err(|r| r.why)?,
-                        b'b' => self.doc.strings.try_push(0x08).map_err(|r| r.why)?,
-                        b'f' => self.doc.strings.try_push(0x0C).map_err(|r| r.why)?,
-                        b'n' => self.doc.strings.try_push(b'\n').map_err(|r| r.why)?,
-                        b'r' => self.doc.strings.try_push(b'\r').map_err(|r| r.why)?,
-                        b't' => self.doc.strings.try_push(b'\t').map_err(|r| r.why)?,
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\x08',
+                        b'f' => '\x0C',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let code = self.parse_hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.len() - self.pos < 2
-                                    || self.bytes[self.pos] != b'\\'
-                                    || self.bytes[self.pos + 1] != b'u'
-                                {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if !self.bytes.get(self.pos..).is_some_and(|tail| tail.starts_with(b"\\u")) {
                                     return Err(self.err("unpaired high surrogate"));
                                 }
                                 self.pos += 2;
@@ -515,12 +647,14 @@ impl<'i, 's> JParser<'i, 's> {
                                 return Err(self.err("unpaired low surrogate"));
                             } else {
                                 char::from_u32(u32::from(code)).ok_or_else(|| self.err("invalid unicode scalar"))?
-                            };
-                            let mut buf = [0u8; 4];
-                            self.doc.strings.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())?;
+                            }
                         }
                         _ => return Err(self.err("unknown escape sequence")),
-                    }
+                    };
+                    let mut buf = [0u8; 4];
+                    with alloc = self.scratch {
+                        self.doc.strings.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
+                    }?;
                 }
                 _ => return Err(self.err("unescaped control character in string")),
             }
@@ -548,7 +682,7 @@ impl<'i, 's> JParser<'i, 's> {
                     self.pos += 1;
                 }
             }
-            _ => return Err(self.err("invalid number")),
+            Some(_) | None => return Err(self.err("invalid number")),
         }
         if self.peek() == Some(b'.') {
             is_float = true;
@@ -573,14 +707,15 @@ impl<'i, 's> JParser<'i, 's> {
                 self.pos += 1;
             }
         }
-        let slice = &self.text[start..self.pos];
-        if !has_sign
-            && !is_float
-            && let Ok(n) = slice.parse::<u64>()
-        {
-            return self.push_val(JVal::Uint(n));
+        let slice = self.text.get(start..self.pos).ok_or_else(|| self.err("invalid number span"))?;
+        if !has_sign && !is_float {
+            if let Ok(n) = slice.parse::<u64>() {
+                return self.push_val(JVal::Uint(n));
+            }
         }
-        let f = slice.parse::<f64>().map_err(|_| self.err("unparseable float"))?;
+        let Ok(f) = slice.parse::<f64>() else {
+            return Err(self.err("unparseable float"));
+        };
         if !f.is_finite() {
             return Err(self.err("non-finite number"));
         }
@@ -600,7 +735,7 @@ struct RawView {
 
 #[derive(Clone, Copy)]
 struct RawAcc {
-    view: usize,
+    // Absolute BIN offset. The complete strided range is checked when parsed.
     offset: usize,
     component: u64,
     normalized: bool,
@@ -629,41 +764,39 @@ fn type_comps(kind: &str) -> Option<u32> {
     }
 }
 
-fn read_component_raw(bin: &[u8], at: usize, component: u64) -> f64 {
-    match component {
-        BYTE => f64::from(i8::from_le_bytes([bin[at]])),
-        UNSIGNED_BYTE => f64::from(bin[at]),
-        SHORT => f64::from(i16::from_le_bytes([bin[at], bin[at + 1]])),
-        UNSIGNED_SHORT => f64::from(u16::from_le_bytes([bin[at], bin[at + 1]])),
-        UNSIGNED_INT => f64::from(le32(bin, at)),
-        _ => f64::from(read_f32_le(bin, at)),
-    }
-}
-
-fn read_component_norm(bin: &[u8], at: usize, acc: RawAcc) -> f64 {
-    let raw = read_component_raw(bin, at, acc.component);
+fn read_component_norm(bin: &[u8], at: usize, acc: RawAcc) -> Result<f64, GlbReadError> {
+    let raw = match acc.component {
+        BYTE => f64::from(i8::from_le_bytes(read_bytes(bin, at)?)),
+        UNSIGNED_BYTE => f64::from(u8::from_le_bytes(read_bytes(bin, at)?)),
+        SHORT => f64::from(i16::from_le_bytes(read_bytes(bin, at)?)),
+        UNSIGNED_SHORT => f64::from(u16::from_le_bytes(read_bytes(bin, at)?)),
+        UNSIGNED_INT => f64::from(le32(bin, at)?),
+        FLOAT => f64::from(f32::from_le_bytes(read_bytes(bin, at)?)),
+        _ => return Err(GlbReadError::InvalidStructure { why: "unknown component type" }),
+    };
     if !acc.normalized {
-        return raw;
+        return Ok(raw);
     }
-    match acc.component {
+    Ok(match acc.component {
         BYTE => (raw / 127.0).max(-1.0),
         UNSIGNED_BYTE => raw / 255.0,
         SHORT => (raw / 32767.0).max(-1.0),
         UNSIGNED_SHORT => raw / 65535.0,
         _ => raw,
-    }
+    })
 }
 
-fn read_index_u32(bin: &[u8], at: usize, component: u64) -> u32 {
+fn read_index_u32(bin: &[u8], at: usize, component: u64) -> Result<u32, GlbReadError> {
     match component {
-        UNSIGNED_BYTE => u32::from(bin[at]),
-        UNSIGNED_SHORT => u32::from(u16::from_le_bytes([bin[at], bin[at + 1]])),
-        _ => le32(bin, at),
+        UNSIGNED_BYTE => Ok(u32::from(u8::from_le_bytes(read_bytes(bin, at)?))),
+        UNSIGNED_SHORT => Ok(u32::from(u16::from_le_bytes(read_bytes(bin, at)?))),
+        UNSIGNED_INT => le32(bin, at),
+        _ => Err(GlbReadError::InvalidStructure { why: "invalid index component" }),
     }
 }
 
-fn read_f32_le(bin: &[u8], at: usize) -> f32 {
-    f32::from_bits(le32(bin, at))
+fn record<T: Copy>(rows: &[T], i: usize, what: &'static str) -> Result<T, GlbReadError> {
+    rows.get(i).copied().ok_or(GlbReadError::OutOfRange { what, index: i.widen_to(), len: rows.len() })
 }
 
 fn ref_index(index: u64, len: usize, what: &'static str) -> Result<usize, GlbReadError> {
@@ -673,7 +806,7 @@ fn ref_index(index: u64, len: usize, what: &'static str) -> Result<usize, GlbRea
     if i < len { Ok(i) } else { Err(GlbReadError::OutOfRange { what, index, len }) }
 }
 
-fn fixed_f64<const N: usize>(doc: &JDoc<'_>, obj: u32, key: &str, why: &'static str) -> Result<Option<[f64; N]>, GlbReadError> {
+fn fixed_f64<const N: usize>(doc: &JDoc, obj: u32, key: &str, why: &'static str) -> Result<Option<[f64; N]>, GlbReadError> {
     let Some(id) = doc.get(obj, key) else {
         return Ok(None);
     };
@@ -699,13 +832,30 @@ struct RawPrim {
     normal: Option<usize>,
     texcoord: Option<usize>,
     tangent: Option<usize>,
+    colour: Option<usize>,
     indices: Option<usize>,
-    material: Option<u32>,
+    material: MaterialRole,
+}
+
+// Each mesh instance owns its decoded columns, even when accessors are reused.
+struct MeshBudget {
+    used: u64,
+    most: u64,
+}
+
+impl MeshBudget {
+    fn charge(&mut self, bytes: u64) -> Result<(), GlbReadError> {
+        // Both prior use and each column count fit u32; each row is at most 48 bytes.
+        self.used += bytes;
+        if self.used > self.most {
+            return Err(GlbReadError::TooLarge { bytes: self.used, most: self.most });
+        }
+        Ok(())
+    }
 }
 
 struct ReadCtx<'b, 's> {
     bin: &'b [u8],
-    views: &'b [RawView],
     accs: &'b [RawAcc],
     meshes: &'b [(u32, u32)],
     prims: &'b [RawPrim],
@@ -714,24 +864,35 @@ struct ReadCtx<'b, 's> {
 }
 
 impl ReadCtx<'_, '_> {
-    fn acc_offset(&self, acc: RawAcc, elem: u32) -> usize {
-        self.views[acc.view].offset + acc.offset + idx(elem) * acc.stride
+    fn primitives(&self, mesh: usize) -> Result<&[RawPrim], GlbReadError> {
+        let (start, end) = record(self.meshes, mesh, "mesh")?;
+        self.prims.get(idx(start)..idx(end)).ok_or(GlbReadError::InvalidStructure { why: "bad primitive range" })
+    }
+
+    fn accessor(&self, id: usize) -> Result<RawAcc, GlbReadError> {
+        record(self.accs, id, "accessor")
     }
 
     fn read_attribute<const N: usize>(
         &self,
         acc: RawAcc,
         shared: bool,
-        out: &mut V<'_, [f32; N]>,
+        out: &mut MeshColumnMut<'_, [f32; N]>,
         convert: impl Fn([f64; N]) -> Result<[f32; N], GlbReadError>,
     ) -> Result<(), GlbReadError> {
         if shared {
             out.try_reserve(idx(acc.count))?;
         }
         for v in 0..acc.count {
-            let start = self.acc_offset(acc, v);
-            let values = core::array::from_fn(|i| read_component_norm(self.bin, start + i * acc.comp_size, acc));
-            out.try_push(convert(values)?).map_err(|r| r.why)?;
+            let start = acc.offset + idx(v) * acc.stride;
+            let mut values = [0.0; N];
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = read_component_norm(self.bin, start + i * acc.comp_size, acc)?;
+            }
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(GlbReadError::InvalidStructure { why: "non-finite vertex attribute" });
+            }
+            out.try_push(convert(values)?)?;
         }
         Ok(())
     }
@@ -743,13 +904,11 @@ impl ReadCtx<'_, '_> {
         local_vertices: u32,
         part_id: PartId,
         mesh_id: u32,
-        triangles: &mut V<'_, [u32; 3]>,
-        parts: &mut V<'_, PartId>,
-        roles: &mut V<'_, MaterialRole>,
+        vecs: &mut MeshColumnsMut<'_>,
     ) -> Result<(), GlbReadError> {
-        let role = MaterialRole(prim.material.unwrap_or(0));
+        let role = prim.material;
         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
-        let indices = prim.indices.map(|i| self.accs[i]);
+        let indices = prim.indices.map(|i| self.accessor(i)).transpose()?;
         let count = indices.map_or(local_vertices, |acc| acc.count);
         if count % 3 != 0 {
             return Err(bad(if indices.is_some() {
@@ -761,22 +920,22 @@ impl ReadCtx<'_, '_> {
         for t in 0..count / 3 {
             let tri = if let Some(acc) = indices {
                 let mut tri = [0u32; 3];
-                for c in 0..3u32 {
-                    let off = self.acc_offset(acc, 3 * t + c);
-                    let v = read_index_u32(self.bin, off, acc.component);
+                for (c, corner) in (0..3u32).zip(&mut tri) {
+                    let off = acc.offset + idx(3 * t + c) * acc.stride;
+                    let v = read_index_u32(self.bin, off, acc.component)?;
                     if v >= local_vertices {
                         return Err(bad("triangle index past vertex count"));
                     }
-                    tri[idx(c)] = base_vertex.checked_add(v).ok_or(bad("vertex index overflow"))?;
+                    *corner = base_vertex.checked_add(v).ok_or(bad("vertex index overflow"))?;
                 }
                 tri
             } else {
                 let i0 = base_vertex + 3 * t;
                 [i0, i0 + 1, i0 + 2]
             };
-            triangles.try_push(tri).map_err(|r| r.why)?;
-            parts.try_push(part_id).map_err(|r| r.why)?;
-            roles.try_push(role).map_err(|r| r.why)?;
+            vecs.triangles.try_push(tri)?;
+            vecs.parts.try_push(part_id)?;
+            vecs.roles.try_push(role)?;
         }
         Ok(())
     }
@@ -787,67 +946,104 @@ impl ReadCtx<'_, '_> {
         part_id: PartId,
         dequant: Option<([f64; 3], [f64; 3])>,
         alloc: Alloc<'a>,
+        budget: &mut MeshBudget,
+        materials: &mut cap::Vec<LoadedMaterial>,
     ) -> Result<Mesh<'a>, GlbReadError> {
         let mesh_id = count32(mesh_idx)?;
-        let (ps, pe) = self.meshes[mesh_idx];
-        let prims = &self.prims[idx(ps)..idx(pe)];
-        if prims.is_empty() {
-            return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "mesh has no primitives" });
-        }
-
-        let first = prims[0];
+        let prims = self.primitives(mesh_idx)?;
+        let empty = GlbReadError::BadMesh { mesh: mesh_id, why: "mesh has no primitives" };
+        let first = prims.first().ok_or(empty)?;
         let shared = prims.iter().all(|p| {
             p.position == first.position
                 && p.normal == first.normal
                 && p.texcoord == first.texcoord
                 && p.tangent == first.tangent
+                && p.colour == first.colour
         });
 
-        let mut positions: V<'a, P3> = Vec::new_in(alloc);
-        let mut normals: V<'a, P3> = Vec::new_in(alloc);
-        let mut uvs: V<'a, [f32; 2]> = Vec::new_in(alloc);
-        let mut tangents: V<'a, [f32; 4]> = Vec::new_in(alloc);
-        let mut triangles: V<'a, [u32; 3]> = Vec::new_in(alloc);
-        let mut parts: V<'a, PartId> = Vec::new_in(alloc);
-        let mut roles: V<'a, MaterialRole> = Vec::new_in(alloc);
+        let mut columns = MeshVecs::new(alloc);
+        let mut vecs = columns.columns_mut();
 
         let all_uv = prims.iter().all(|p| p.texcoord.is_some());
         let all_tan = prims.iter().all(|p| p.tangent.is_some());
+        let has_colour = prims.iter().any(|p| p.colour.is_some());
         let all_norm = prims.iter().all(|p| p.normal.is_some());
         // Each group shares one vertex buffer. Mixed accessors require a fresh base per primitive.
         for group in prims.chunks(if shared { prims.len() } else { 1 }) {
-            let prim = group[0];
-            let base_vertex = count32(positions.len())?;
-            let pos = self.accs[prim.position];
+            let prim = group.first().ok_or(empty)?;
+            let base_vertex = count32(vecs.positions.as_slice().len())?;
+            let pos = self.accessor(prim.position)?;
             let nv = pos.count;
+            let vertex_bytes = 24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 }
+                + if has_colour { 4 } else { 0 };
+            budget.charge(u64::from(nv) * vertex_bytes)?;
+            for p in group {
+                let count = p.indices.map(|id| self.accessor(id)).transpose()?.map_or(nv, |acc| acc.count);
+                // Triangle indices, part ID and material role.
+                budget.charge(u64::from(count / 3) * 20)?;
+                // Only a missing material can name the slot after the original palette.
+                // Allocate it once, when actually drawn, so collider hulls do not add roles.
+                if idx(p.material.0) == materials.len() {
+                    push_loaded(materials, LoadedMaterial {
+                        name: cap::String::new(),
+                        base_colour: [1.0; 4],
+                        metallic: 1.0,
+                        roughness: 1.0,
+                        emissive: [0.0; 3],
+                        emissive_strength: None,
+                        clearcoat: None,
+                        double_sided: false,
+                        textures: MaterialTextures::NONE,
+                    }, alloc)?;
+                }
+            }
             // Mixed primitives append separate buffers, including for implicit triangle indices.
             if base_vertex.checked_add(nv).is_none() {
                 return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "vertex index overflow" });
             }
+            let dequant = dequant.filter(|_| pos.component != FLOAT);
             if pos.component == FLOAT {
                 if shared {
-                    positions.try_reserve(idx(nv))?;
+                    vecs.positions.try_reserve(idx(nv))?;
                 }
                 for v in 0..nv {
-                    let start = self.acc_offset(pos, v);
-                    let p = core::array::from_fn(|i| read_f32_le(self.bin, start + i * pos.comp_size));
-                    positions.try_push(unturn_p3(p, self.up)).map_err(|r| r.why)?;
+                    let start = pos.offset + idx(v) * pos.stride;
+                    let mut p = [0.0_f32; 3];
+                    for (i, value) in p.iter_mut().enumerate() {
+                        *value = f32::from_le_bytes(read_bytes(self.bin, start + i * pos.comp_size)?);
+                    }
+                    if p.iter().any(|v| !v.is_finite()) {
+                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "non-finite position" });
+                    }
+                    vecs.positions.try_push(unturn_p3(p, self.up))?;
                 }
             } else {
                 let (offset, scale) = dequant.unwrap_or(([0.0; 3], [1.0; 3]));
-                self.read_attribute(pos, shared, &mut positions, |q| {
-                    let p = core::array::from_fn(|i| q[i] as f32 * scale[i] as f32 + offset[i] as f32);
+                // Positions use f32, so reject scales that narrow to zero or infinity
+                // before using their reciprocals for inverse-transpose normals.
+                let scale = narrow(scale);
+                let offset = narrow(offset);
+                if scale.iter().any(|&v| !v.is_finite() || v <= 0.0) || offset.iter().any(|v| !v.is_finite()) {
+                    return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid dequantization transform" });
+                }
+                self.read_attribute(pos, shared, &mut vecs.positions, |q| {
+                    let [x, y, z] = narrow(q);
+                    let [sx, sy, sz] = scale;
+                    let [ox, oy, oz] = offset;
+                    let p = [x * sx + ox, y * sy + oy, z * sz + oz];
+                    if p.iter().any(|v| !v.is_finite()) {
+                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "dequantized position overflow" });
+                    }
                     Ok(unturn_p3(p, self.up))
                 })?;
             }
-            if all_norm && let Some(id) = prim.normal {
-                self.read_attribute(self.accs[id], shared, &mut normals, |n| {
-                    let n = if pos.component != FLOAT && let Some((_, scale)) = dequant {
+            if let Some(id) = prim.normal.filter(|_| all_norm) {
+                self.read_attribute(self.accessor(id)?, shared, &mut vecs.normals, |n| {
+                    let n = if let Some((_, scale)) = dequant {
                         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
-                        if scale.contains(&0.0) {
-                            return Err(bad("zero dequantize scale"));
-                        }
-                        let scaled = core::array::from_fn(|i| n[i] / scale[i]);
+                        let [x, y, z] = n;
+                        let [sx, sy, sz] = scale;
+                        let scaled = [x / sx, y / sy, z / sz];
                         narrow(unit(scaled).ok_or(bad("zero quantized normal"))?)
                     } else {
                         narrow(n)
@@ -855,35 +1051,60 @@ impl ReadCtx<'_, '_> {
                     Ok(unturn_p3(n, self.up))
                 })?;
             }
-            if all_uv && let Some(id) = prim.texcoord {
-                self.read_attribute(self.accs[id], shared, &mut uvs, |uv| Ok(uv.map(|x| plus_zero(x as f32))))?;
-            }
-            if all_tan && let Some(id) = prim.tangent {
-                self.read_attribute(self.accs[id], shared, &mut tangents, |[x, y, z, w]| {
-                    let [x, y, z] = unturn_p3([x as f32, y as f32, z as f32], self.up);
-                    Ok([x, y, z, w as f32])
+            if let Some(id) = prim.texcoord.filter(|_| all_uv) {
+                self.read_attribute(self.accessor(id)?, shared, &mut vecs.uvs, |[u, v]| {
+                    let [u, v, _] = narrow([u, v, 0.0]);
+                    Ok([plus_zero(u), plus_zero(v)])
                 })?;
             }
+            if let Some(id) = prim.tangent.filter(|_| all_tan) {
+                self.read_attribute(self.accessor(id)?, shared, &mut vecs.tangents, |[x, y, z, w]| {
+                    if (w != 1.0 && w != -1.0) || [x, y, z] == [0.0; 3] {
+                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid tangent direction or handedness" });
+                    }
+                    let xyz = if let Some((_, scale)) = dequant {
+                        let [sx, sy, sz] = scale;
+                        let scaled = [x * sx, y * sy, z * sz];
+                        narrow(unit(scaled).ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "bad quantized tangent" })?)
+                    } else {
+                        narrow([x, y, z])
+                    };
+                    let [x, y, z] = unturn_p3(xyz, self.up);
+                    Ok([x, y, z, if w > 0.0 { 1.0 } else { -1.0 }])
+                })?;
+            }
+            if has_colour {
+                // Missing colours multiply by white. RGB accessors have implicit opaque alpha.
+                vecs.colours.try_reserve(idx(nv))?;
+                for v in 0..nv {
+                    let mut rgba = [255u8; 4];
+                    if let Some(id) = prim.colour {
+                        let acc = self.accessor(id)?;
+                        let start = acc.offset + idx(v) * acc.stride;
+                        for (i, channel) in rgba.iter_mut().take(idx(acc.comps)).enumerate() {
+                            let x = read_component_norm(self.bin, start + i * acc.comp_size, acc)?;
+                            if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+                                return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "COLOR_0 outside [0,1]" });
+                            }
+                            let byte = exact_uint53(round_even(x * 255.0))
+                                .ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid colour" })?;
+                            *channel = crate::checked_int(byte, GlbReadError::BadMesh {
+                                mesh: mesh_id, why: "colour overflow",
+                            })?;
+                        }
+                    }
+                    vecs.colours.try_push(rgba)?;
+                }
+            }
             for &p in group {
-                self.read_prim_triangles(p, base_vertex, nv, part_id, mesh_id, &mut triangles, &mut parts, &mut roles)?;
+                self.read_prim_triangles(p, base_vertex, nv, part_id, mesh_id, &mut vecs)?;
             }
         }
         if !all_norm {
-            synthesize_normals(&positions, &triangles, self.scratch, &mut normals)?;
+            synthesize_normals(vecs.positions.as_slice(), vecs.triangles.as_slice(), self.scratch, &mut vecs.normals)?;
         }
 
-        let vecs = MeshVecs {
-            positions,
-            normals,
-            tangents,
-            uvs,
-            colours: Vec::new_in(alloc),
-            triangles,
-            parts,
-            roles,
-            creases: Vec::new_in(alloc),
-        };
-        Mesh::new(vecs).map_err(GlbReadError::Shape)
+        Mesh::new(columns).map_err(GlbReadError::Shape)
     }
 }
 
@@ -892,20 +1113,21 @@ fn synthesize_normals(
     positions: &[P3],
     triangles: &[[u32; 3]],
     scratch: Alloc<'_>,
-    out: &mut V<'_, P3>,
+    out: &mut MeshColumnMut<'_, P3>,
 ) -> Result<(), GlbReadError> {
-    let mut accum: V<'_, [f64; 3]> = Vec::try_with_capacity_in(positions.len(), scratch)?;
+    let mut accum = crate::work_vec::<[f64; 3]>(positions.len(), scratch)?;
     for _ in 0..positions.len() {
-        accum.try_push([0.0; 3]).map_err(|r| r.why)?;
+        with alloc = scratch { accum.try_push([0.0; 3]) }.map_err(|r| r.why)?;
     }
     for &[i0, i1, i2] in triangles {
-        let a = wide(positions[idx(i0)]);
-        let b = wide(positions[idx(i1)]);
-        let c = wide(positions[idx(i2)]);
+        let a = wide(record(positions, idx(i0), "triangle vertex")?);
+        let b = wide(record(positions, idx(i1), "triangle vertex")?);
+        let c = wide(record(positions, idx(i2), "triangle vertex")?);
         let n = cross(sub(b, a), sub(c, a));
         for v in [i0, i1, i2] {
             let vi = idx(v);
-            accum[vi] = add(accum[vi], n);
+            let dst = accum.get_mut(vi).ok_or(GlbReadError::InvalidStructure { why: "missing vertex normal" })?;
+            *dst = add(*dst, n);
         }
     }
     out.try_reserve(positions.len())?;
@@ -914,7 +1136,7 @@ fn synthesize_normals(
             Some(u) => plus_zeros(narrow(u)),
             None => [0.0, 0.0, 1.0],
         };
-        out.try_push(dir).map_err(|r| r.why)?;
+        out.try_push(dir)?;
     }
     Ok(())
 }
@@ -925,8 +1147,8 @@ fn synthesize_normals(
 #[derive(Clone, Copy)]
 struct RawLod {
     mesh: usize,
-    error_m: f64,
-    switch_m: f64,
+    error: Length,
+    switch_distance: Length,
 }
 
 #[derive(Clone, Copy)]
@@ -947,7 +1169,31 @@ struct RawNode<'j> {
 }
 
 /// Read a binary glTF 2.0 (`.glb`) into owned parts, meshes, materials, and decoded PNG images.
+/// Across instances and LODs, decoded mesh columns may occupy up to eight times
+/// `most_glb_bytes` (at most u32::MAX bytes). Images share the `most_pixels` budget.
+/// Release the scene and all nested buffers with `scene.drop_with(opts.alloc)`.
 pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb<'a>, GlbReadError> {
+    decode_glb(bytes, opts, None)
+}
+
+/// Like [`read_glb`], retaining anisotropy, sheen, transmission, IOR and volume factors.
+/// Release the result with `drop_with(opts.alloc)` to free both the scene and the extra factors.
+pub fn read_glb_with_materials<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<GlbWithMaterials<'a>, GlbReadError> {
+    let mut factors = cap::Vec::new();
+    match decode_glb(bytes, opts, Some(&mut factors)) {
+        Ok(scene) => Ok(GlbWithMaterials { scene, factors }),
+        Err(error) => {
+            factors.drop_with(opts.alloc);
+            Err(error)
+        }
+    }
+}
+
+fn decode_glb<'a>(
+    bytes: &[u8],
+    opts: GlbReadOpts<'a, '_>,
+    mut factors: Option<&mut cap::Vec<ExtraFactors>>,
+) -> Result<LoadedGlb<'a>, GlbReadError> {
     let s = opts.scratch;
     let a = opts.alloc;
 
@@ -959,25 +1205,25 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
     if bytes.len() < 20 {
         return Err(GlbReadError::TooShort { len: bytes.len() });
     }
-    if &bytes[0..4] != b"glTF" {
+    if !bytes.starts_with(b"glTF") {
         return Err(GlbReadError::BadMagic);
     }
-    let version = le32(bytes, 4);
+    let version = le32(bytes, 4)?;
     if version != 2 {
         return Err(GlbReadError::UnsupportedVersion { version });
     }
-    let declared = le32(bytes, 8);
+    let declared = le32(bytes, 8)?;
     if idx(declared) != bytes.len() {
         return Err(GlbReadError::LengthMismatch { declared, actual: bytes.len() });
     }
-    let json_len = idx(le32(bytes, 12));
-    if &bytes[16..20] != b"JSON" {
+    let json_len = idx(le32(bytes, 12)?);
+    if read_bytes::<4>(bytes, 16)? != *b"JSON" {
         return Err(GlbReadError::BadChunk { why: "first chunk is not JSON" });
     }
-    if json_len == 0 || json_len % 4 != 0 || 20 + json_len > bytes.len() {
+    if json_len == 0 || json_len % 4 != 0 || json_len > bytes.len() - 20 {
         return Err(GlbReadError::BadChunk { why: "invalid JSON chunk length" });
     }
-    let json_bytes = &bytes[20..20 + json_len];
+    let json_bytes = bytes.get(20..20 + json_len).ok_or(GlbReadError::BadChunk { why: "truncated JSON" })?;
     let mut at = 20 + json_len;
     let mut bin: &[u8] = &[];
     let mut seen_bin = false;
@@ -985,13 +1231,14 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         if bytes.len() - at < 8 {
             return Err(GlbReadError::BadChunk { why: "truncated chunk header" });
         }
-        let chunk_len = idx(le32(bytes, at));
-        let chunk_type = &bytes[at + 4..at + 8];
+        let chunk_len = idx(le32(bytes, at)?);
+        let chunk_type = read_bytes::<4>(bytes, at + 4)?;
         if chunk_len % 4 != 0 || bytes.len() - at - 8 < chunk_len {
             return Err(GlbReadError::BadChunk { why: "invalid chunk length" });
         }
-        let payload = &bytes[at + 8..at + 8 + chunk_len];
-        if chunk_type == b"BIN\0" {
+        let payload = bytes.get(at + 8..at + 8 + chunk_len)
+            .ok_or(GlbReadError::BadChunk { why: "truncated chunk" })?;
+        if chunk_type == *b"BIN\0" {
             if seen_bin {
                 return Err(GlbReadError::BadChunk { why: "duplicate BIN chunk" });
             }
@@ -1002,7 +1249,8 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
     }
 
     // 2. Parse JSON root and validate glTF 2.0 header.
-    let (doc, root) = JParser::parse(json_bytes, s)?;
+    let mut doc = guard(JDoc::new(), s);
+    let root = JParser::parse(json_bytes, s, &mut doc)?;
     if doc.as_obj(root).is_none() {
         return Err(GlbReadError::InvalidStructure { why: "JSON root is not an object" });
     }
@@ -1014,15 +1262,37 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
     if ver_str != "2.0" {
         return Err(GlbReadError::InvalidStructure { why: "asset.version is not 2.0" });
     }
+    // Optional extensions have core fallbacks. Required ones can change even the geometry.
+    // These material extensions are supported only in their scalar form. Optional
+    // texture slots may be skipped, but a required one must never silently disappear.
+    let extended = factors.is_some();
+    let mut scalar_extensions: [(&str, &[&str], bool, bool); 7] = [
+        ("KHR_materials_clearcoat", &["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"], true, false),
+        ("KHR_materials_emissive_strength", &[], true, false),
+        ("KHR_materials_anisotropy", &["anisotropyTexture"], extended, false),
+        ("KHR_materials_sheen", &["sheenColorTexture", "sheenRoughnessTexture"], extended, false),
+        ("KHR_materials_transmission", &["transmissionTexture"], extended, false),
+        ("KHR_materials_volume", &["thicknessTexture"], extended, false),
+        ("KHR_materials_ior", &[], extended, false),
+    ];
+    for &id in doc.list(root, "extensionsRequired")? {
+        let name = doc.as_str(id);
+        if name != Some("KHR_mesh_quantization") {
+            let Some(entry) = scalar_extensions.iter_mut().find(|entry| entry.2 && Some(entry.0) == name) else {
+                return Err(GlbReadError::InvalidStructure { why: "unsupported required glTF extension" });
+            };
+            entry.3 = true;
+        }
+    }
 
     // 3. Buffers and bufferViews.
-    let buffers = doc.list(root, "buffers");
-    let buffer_len = match buffers.len() {
-        0 => 0usize,
-        1 => {
-            let bl = doc.uint(buffers[0], "byteLength")
+    let buffers = doc.list(root, "buffers")?;
+    let buffer_len = match buffers {
+        [] => 0usize,
+        [buffer] => {
+            let bl = doc.uint(*buffer, "byteLength")
                 .ok_or(GlbReadError::InvalidStructure { why: "buffers[0].byteLength missing" })?;
-            let bl_usize = bl.narrow::<usize>().map_err(|_| GlbReadError::InvalidStructure {
+            let bl_usize: usize = crate::checked_int(bl, GlbReadError::InvalidStructure {
                 why: "buffers[0].byteLength out of range",
             })?;
             if bl_usize > bin.len() {
@@ -1030,25 +1300,24 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             }
             bl_usize
         }
-        _ => return Err(GlbReadError::InvalidStructure { why: "GLB supports at most one buffer" }),
+        [_, _, ..] => return Err(GlbReadError::InvalidStructure { why: "GLB supports at most one buffer" }),
     };
 
-    let raw_views_json = doc.list(root, "bufferViews");
-    let mut views: V<'_, RawView> = Vec::try_with_capacity_in(raw_views_json.len(), s)?;
+    let raw_views_json = doc.list(root, "bufferViews")?;
+    let mut views = crate::work_vec::<RawView>(raw_views_json.len().min(MAX_INITIAL_ROWS), s)?;
     for &vj in raw_views_json {
         let buf = doc.uint(vj, "buffer")
             .ok_or(GlbReadError::InvalidStructure { why: "bufferView.buffer missing" })?;
         ref_index(buf, buffers.len(), "bufferView.buffer")?;
         let offset = match doc.get(vj, "byteOffset") {
-            Some(v) => doc
-                .as_u64(v)
-                .and_then(|x| x.narrow::<usize>().ok())
-                .ok_or(GlbReadError::InvalidStructure { why: "bad bufferView.byteOffset" })?,
+            Some(v) => {
+                let bad = GlbReadError::InvalidStructure { why: "bad bufferView.byteOffset" };
+                crate::checked_int::<_, usize, _>(doc.as_u64(v).ok_or(bad)?, bad)?
+            }
             None => 0,
         };
-        let length = doc.uint(vj, "byteLength")
-            .and_then(|x| x.narrow::<usize>().ok())
-            .ok_or(GlbReadError::InvalidStructure { why: "bad bufferView.byteLength" })?;
+        let bad_length = GlbReadError::InvalidStructure { why: "bad bufferView.byteLength" };
+        let length = crate::checked_int(doc.uint(vj, "byteLength").ok_or(bad_length)?, bad_length)?;
         let end = offset
             .checked_add(length)
             .ok_or(GlbReadError::InvalidStructure { why: "bufferView range overflow" })?;
@@ -1058,22 +1327,20 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let stride = match doc.get(vj, "byteStride") {
             None => None,
             Some(v) => {
-                let st = doc
-                    .as_u64(v)
-                    .and_then(|x| x.narrow::<usize>().ok())
-                    .ok_or(GlbReadError::InvalidStructure { why: "bad bufferView.byteStride" })?;
+                let bad = GlbReadError::InvalidStructure { why: "bad bufferView.byteStride" };
+                let st: usize = crate::checked_int(doc.as_u64(v).ok_or(bad)?, bad)?;
                 if !(4..=252).contains(&st) || st % 4 != 0 {
                     return Err(GlbReadError::InvalidStructure { why: "bufferView.byteStride out of range" });
                 }
                 Some(st)
             }
         };
-        views.try_push(RawView { offset, length, stride }).map_err(|r| r.why)?;
+        with alloc = s { views.try_push(RawView { offset, length, stride }) }.map_err(|r| r.why)?;
     }
 
     // 4. Accessors.
-    let raw_accs_json = doc.list(root, "accessors");
-    let mut accs: V<'_, RawAcc> = Vec::try_with_capacity_in(raw_accs_json.len(), s)?;
+    let raw_accs_json = doc.list(root, "accessors")?;
+    let mut accs = crate::work_vec::<RawAcc>(raw_accs_json.len().min(MAX_INITIAL_ROWS), s)?;
     for (ai, &aj) in raw_accs_json.iter().enumerate() {
         let acc_id = count32(ai)?;
         let bad = |why| GlbReadError::BadAccessor { accessor: acc_id, why };
@@ -1090,19 +1357,27 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             .and_then(type_comps)
             .ok_or(bad("unknown accessor type"))?;
         let count_u = doc.uint(aj, "count").ok_or(bad("missing count"))?;
-        let count = count_u.narrow::<u32>().map_err(|_| bad("count exceeds u32"))?;
+        let count: u32 = crate::checked_int(count_u, bad("count exceeds u32"))?;
         if count == 0 {
             return Err(bad("zero count"));
         }
         let offset = match doc.get(aj, "byteOffset") {
-            Some(v) => doc.as_u64(v).and_then(|x| x.narrow::<usize>().ok()).ok_or(bad("bad byteOffset"))?,
+            Some(v) => crate::checked_int::<_, usize, _>(
+                doc.as_u64(v).ok_or(bad("bad byteOffset"))?, bad("byteOffset exceeds usize"),
+            )?,
             None => 0,
         };
         let normalized = match doc.get(aj, "normalized") {
             Some(v) => doc.as_bool(v).ok_or(bad("normalized not a bool"))?,
             None => false,
         };
-        let vrec = views[view];
+        if normalized && matches!(component, FLOAT | UNSIGNED_INT) {
+            return Err(bad("only byte and short components can be normalized"));
+        }
+        let vrec = record(&views, view, "accessor.bufferView")?;
+        if offset % comp_size != 0 || vrec.offset % comp_size != 0 {
+            return Err(bad("misaligned accessor"));
+        }
         let elem_bytes = idx(comps) * comp_size;
         let stride = vrec.stride.unwrap_or(elem_bytes);
         if stride < elem_bytes {
@@ -1116,13 +1391,20 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         if need > vrec.length {
             return Err(bad("accessor exceeds bufferView"));
         }
-        accs.try_push(RawAcc { view, offset, component, normalized, count, comps, comp_size, stride })
+        let offset = vrec.offset + offset;
+        with alloc = s { accs.try_push(RawAcc { offset, component, normalized, count, comps, comp_size, stride }) }
             .map_err(|r| r.why)?;
     }
 
     // 5. Embedded PNG images, textures, and materials.
-    let images_json = doc.list(root, "images");
-    let mut images: V<'a, LoadedImage<'a>> = Vec::try_with_capacity_in(images_json.len(), a)?;
+    let mut image_limits = opts.limits;
+    let images_json = doc.list(root, "images")?;
+    let mut scene = guard(
+        LoadedGlb { parts: cap::Vec::new(), materials: cap::Vec::new(), images: cap::Vec::new() },
+        a,
+    );
+    let LoadedGlb { parts, materials, images } = &mut *scene;
+    with alloc = a { images.try_reserve(images_json.len().min(MAX_INITIAL_ROWS)) }?;
     for (ii, &ij) in images_json.iter().enumerate() {
         let img_id = count32(ii)?;
         if let Some(mime) = doc.get(ij, "mimeType") {
@@ -1134,29 +1416,35 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let bv_u = doc.uint(ij, "bufferView")
             .ok_or(GlbReadError::InvalidStructure { why: "image missing bufferView" })?;
         let bv = ref_index(bv_u, views.len(), "image.bufferView")?;
-        let vrec = views[bv];
-        let img_bytes = &bin[vrec.offset..vrec.offset + vrec.length];
-        let decoded = decode_png(img_bytes, opts.limits, a, s).map_err(|error| GlbReadError::Png { image: img_id, error })?;
+        let vrec = record(&views, bv, "image.bufferView")?;
+        let img_bytes = bin.get(vrec.offset..vrec.offset + vrec.length)
+            .ok_or(GlbReadError::BadChunk { why: "truncated image" })?;
+        let decoded = decode_png(img_bytes, image_limits, a, s).map_err(|error| GlbReadError::Png { image: img_id, error })?;
+        let decoded = guard(decoded, a);
+        let (width, height) = (decoded.width, decoded.height);
+        image_limits.most_pixels -= u64::from(width) * u64::from(height);
         let rgba = match decoded.kind {
-            PngKind::Rgba8 => decoded.pixels,
+            PngKind::Rgba8 => LinearGuard::dismiss(decoded).pixels,
             PngKind::Grey8 => {
-                let mut expanded: V<'a, u8> = Vec::try_with_capacity_in(decoded.pixels.len() * 4, a)?;
+                let size = decoded.pixels.len().checked_mul(4)
+                    .ok_or(GlbReadError::InvalidStructure { why: "RGBA image size overflow" })?;
+                let mut expanded = crate::work_vec(size, a)?;
                 for &g in decoded.pixels.iter() {
-                    expanded.try_extend_from_slice(&[g, g, g, 255])?;
+                    with alloc = a { expanded.try_extend_from_slice(&[g, g, g, 255]) }?;
                 }
-                expanded
+                LinearGuard::dismiss(expanded)
             }
         };
-        images.try_push(LoadedImage { width: decoded.width, height: decoded.height, rgba }).map_err(|r| r.why)?;
+        push_loaded(images, LoadedImage { width, height, rgba }, a)?;
     }
 
-    let textures_json = doc.list(root, "textures");
-    let mut tex_to_image: V<'_, u32> = Vec::try_with_capacity_in(textures_json.len(), s)?;
+    let textures_json = doc.list(root, "textures")?;
+    let mut tex_to_image = crate::work_vec::<u32>(textures_json.len().min(MAX_INITIAL_ROWS), s)?;
     for &tj in textures_json {
         let src_u = doc.uint(tj, "source")
             .ok_or(GlbReadError::InvalidStructure { why: "texture missing source" })?;
         let src = ref_index(src_u, images.len(), "texture.source")?;
-        tex_to_image.try_push(count32(src)?).map_err(|r| r.why)?;
+        with alloc = s { tex_to_image.try_push(count32(src)?) }.map_err(|r| r.why)?;
     }
 
     let resolve_tex = |obj: u32, key: &str| -> Result<Option<u32>, GlbReadError> {
@@ -1166,14 +1454,14 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let ti = doc.uint(info, "index")
             .ok_or(GlbReadError::InvalidStructure { why: "textureInfo missing index" })?;
         let idx_t = ref_index(ti, tex_to_image.len(), "textureInfo.index")?;
-        Ok(Some(tex_to_image[idx_t]))
+        Ok(Some(record(&tex_to_image, idx_t, "textureInfo.index")?))
     };
 
-    let materials_json = doc.list(root, "materials");
-    let mut materials: V<'a, LoadedMaterial<'a>> = Vec::try_with_capacity_in(materials_json.len(), a)?;
+    let materials_json = doc.list(root, "materials")?;
+    count32(materials_json.len())?;
+    with alloc = a { materials.try_reserve(materials_json.len().min(MAX_INITIAL_ROWS)) }?;
     for &mj in materials_json {
         let name_str = doc.get(mj, "name").and_then(|v| doc.as_str(v)).unwrap_or("");
-        let name = String::try_from_str_in(name_str, a)?;
         let mut base_colour = [1.0; 4];
         let mut metallic = 1.0;
         let mut roughness = 1.0;
@@ -1189,8 +1477,11 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             let ti = doc.uint(nt, "index")
                 .ok_or(GlbReadError::InvalidStructure { why: "normalTexture missing index" })?;
             let idx_t = ref_index(ti, tex_to_image.len(), "normalTexture.index")?;
-            textures.normal = Some(tex_to_image[idx_t]);
+            textures.normal = Some(record(&tex_to_image, idx_t, "normalTexture.index")?);
             textures.normal_scale = doc.factor(nt, "scale", textures.normal_scale, "bad normalTexture.scale")?;
+            if textures.normal_scale < 0.0 {
+                return Err(GlbReadError::InvalidStructure { why: "negative normalTexture.scale" });
+            }
         }
         let emissive = fixed_f64::<3>(&doc, mj, "emissiveFactor", "bad emissiveFactor")?.unwrap_or([0.0; 3]);
         let double_sided = match doc.get(mj, "doubleSided") {
@@ -1199,7 +1490,21 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         };
         let mut clearcoat = None;
         let mut emissive_strength = None;
+        let mut extra = ExtraFactors { index: materials.len(), anisotropy: None, sheen: None, transmission: None };
         if let Some(ext) = doc.get(mj, "extensions") {
+            if doc.as_obj(ext).is_none() {
+                return Err(GlbReadError::InvalidStructure { why: "material extensions must be an object" });
+            }
+            for &(name, slots, _, mandatory) in &scalar_extensions {
+                if let Some(value) = doc.get(ext, name) {
+                    if doc.as_obj(value).is_none() {
+                        return Err(GlbReadError::InvalidStructure { why: "material extension must be an object" });
+                    }
+                    if mandatory && slots.iter().any(|&key| doc.get(value, key).is_some()) {
+                        return Err(GlbReadError::InvalidStructure { why: "unsupported required material texture" });
+                    }
+                }
+            }
             if let Some(cc) = doc.get(ext, "KHR_materials_clearcoat") {
                 clearcoat = Some(Clearcoat {
                     factor: doc.factor(cc, "clearcoatFactor", 0.0, "bad clearcoatFactor")?,
@@ -1209,30 +1514,89 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             if let Some(es) = doc.get(ext, "KHR_materials_emissive_strength") {
                 emissive_strength = Some(doc.factor(es, "emissiveStrength", 1.0, "bad emissiveStrength")?);
             }
+            if let Some(an) = doc.get(ext, "KHR_materials_anisotropy") {
+                extra.anisotropy = Some(Anisotropy {
+                    strength: doc.factor(an, "anisotropyStrength", 0.0, "bad anisotropyStrength")?,
+                    rotation: doc.factor(an, "anisotropyRotation", 0.0, "bad anisotropyRotation")?,
+                });
+            }
+            if let Some(sh) = doc.get(ext, "KHR_materials_sheen") {
+                extra.sheen = Some(Sheen {
+                    colour: fixed_f64(&doc, sh, "sheenColorFactor", "bad sheenColorFactor")?.unwrap_or([0.0; 3]),
+                    roughness: doc.factor(sh, "sheenRoughnessFactor", 0.0, "bad sheenRoughnessFactor")?,
+                });
+            }
+            let transmission = doc.get(ext, "KHR_materials_transmission");
+            let ior = doc.get(ext, "KHR_materials_ior");
+            let volume = doc.get(ext, "KHR_materials_volume");
+            if transmission.is_some() || ior.is_some() || volume.is_some() {
+                let mut tr = Transmission { factor: 0.0, .. };
+                if let Some(t) = transmission {
+                    tr.factor = doc.factor(t, "transmissionFactor", 0.0, "bad transmissionFactor")?;
+                }
+                if let Some(i) = ior {
+                    tr.ior = doc.factor(i, "ior", tr.ior, "bad ior")?;
+                }
+                if let Some(v) = volume {
+                    tr.thickness = doc.factor(v, "thicknessFactor", tr.thickness, "bad thicknessFactor")?;
+                    tr.attenuation_colour = fixed_f64(&doc, v, "attenuationColor", "bad attenuationColor")?
+                        .unwrap_or(tr.attenuation_colour);
+                    if let Some(distance) = doc.get(v, "attenuationDistance") {
+                        // Only omission denotes infinite distance (stored internally as zero).
+                        tr.attenuation_distance = doc.as_f64(distance).filter(|&d| d > 0.0)
+                            .ok_or(GlbReadError::InvalidStructure { why: "bad attenuationDistance" })?;
+                    }
+                }
+                extra.transmission = Some(tr);
+            }
         }
-        materials
-            .try_push(LoadedMaterial {
-                name,
-                base_colour,
-                metallic,
-                roughness,
-                emissive,
-                emissive_strength,
-                clearcoat,
-                double_sided,
-                textures,
-            })
-            .map_err(|r| r.why)?;
+        let material = LoadedMaterial {
+            name: with alloc = a { cap::String::try_from_str(name_str) }?,
+            base_colour,
+            metallic,
+            roughness,
+            emissive,
+            emissive_strength,
+            clearcoat,
+            double_sided,
+            textures,
+        };
+        let material = guard(material, a);
+        let mut scalar = material.as_material();
+        extra.apply(&mut scalar);
+        crate::glb::check_material(&scalar).map_err(|field| {
+            let why = match field {
+                MaterialField::BaseColour => "baseColorFactor out of range",
+                MaterialField::Metallic => "metallicFactor out of range",
+                MaterialField::Roughness => "roughnessFactor out of range",
+                MaterialField::Emissive => "emissiveFactor out of range",
+                MaterialField::EmissiveStrength => "emissiveStrength out of range",
+                MaterialField::Clearcoat => "clearcoatFactor out of range",
+                MaterialField::ClearcoatRoughness => "clearcoatRoughnessFactor out of range",
+                MaterialField::NormalScale => "normalTexture.scale out of range",
+                MaterialField::Anisotropy => "anisotropy out of range",
+                MaterialField::Sheen => "sheen out of range",
+                MaterialField::Transmission => "transmission out of range",
+                MaterialField::OcclusionStrength => "occlusionTexture.strength out of range",
+            };
+            GlbReadError::InvalidStructure { why }
+        })?;
+        if extra.anisotropy.is_some() || extra.sheen.is_some() || extra.transmission.is_some() {
+            if let Some(out) = factors.as_mut() {
+                with alloc = a { out.try_push(extra) }.map_err(|r| r.why)?;
+            }
+        }
+        push_loaded(materials, LinearGuard::dismiss(material), a)?;
     }
 
     // 6. Meshes and primitives metadata.
-    let meshes_json = doc.list(root, "meshes");
-    let mut meshes_meta: V<'_, (u32, u32)> = Vec::try_with_capacity_in(meshes_json.len(), s)?;
-    let mut prims_meta: V<'_, RawPrim> = Vec::new_in(s);
+    let meshes_json = doc.list(root, "meshes")?;
+    let mut meshes_meta = crate::work_vec::<(u32, u32)>(meshes_json.len().min(MAX_INITIAL_ROWS), s)?;
+    let mut prims_meta = crate::work_vec::<RawPrim>(0, s)?;
     for (mi, &mj) in meshes_json.iter().enumerate() {
         let mesh_id = count32(mi)?;
         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
-        let prims_json = doc.list(mj, "primitives");
+        let prims_json = doc.list(mj, "primitives")?;
         if prims_json.is_empty() {
             return Err(bad("mesh has no primitives"));
         }
@@ -1247,17 +1611,19 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             let attrs = doc.get(pj, "attributes").ok_or(bad("primitive missing attributes"))?;
             let pos_u = doc.uint(attrs, "POSITION").ok_or(bad("primitive missing POSITION"))?;
             let position = ref_index(pos_u, accs.len(), "attributes.POSITION")?;
-            if accs[position].comps != 3 {
+            let pos = record(&accs, position, "attributes.POSITION")?;
+            if pos.comps != 3 {
                 return Err(bad("POSITION accessor is not VEC3"));
             }
-            let nv = accs[position].count;
+            let nv = pos.count;
 
             let attribute = |key: &str, comps, invalid, path, mismatch| {
                 let Some(v) = doc.get(attrs, key) else {
                     return Ok(None);
                 };
                 let i = ref_index(doc.as_u64(v).ok_or(bad(invalid))?, accs.len(), path)?;
-                if accs[i].comps != comps || accs[i].count != nv {
+                let attr = record(&accs, i, path)?;
+                if attr.comps != comps || attr.count != nv {
                     return Err(bad(mismatch));
                 }
                 Ok(Some(i))
@@ -1267,10 +1633,23 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 "TEXCOORD_0", 2, "bad TEXCOORD_0", "attributes.TEXCOORD_0", "TEXCOORD_0 accessor mismatch",
             )?;
             let tangent = attribute("TANGENT", 4, "bad TANGENT", "attributes.TANGENT", "TANGENT accessor mismatch")?;
+            let colour = match doc.get(attrs, "COLOR_0") {
+                Some(v) => {
+                    let i = ref_index(doc.as_u64(v).ok_or(bad("bad COLOR_0"))?, accs.len(), "attributes.COLOR_0")?;
+                    let c = record(&accs, i, "attributes.COLOR_0")?;
+                    if c.count != nv || !matches!(c.comps, 3 | 4)
+                        || !matches!((c.component, c.normalized), (FLOAT, false) | (UNSIGNED_BYTE | UNSIGNED_SHORT, true))
+                    {
+                        return Err(bad("COLOR_0 accessor mismatch"));
+                    }
+                    Some(i)
+                }
+                None => None,
+            };
             let indices = match doc.get(pj, "indices") {
                 Some(v) => {
                     let ii = ref_index(doc.as_u64(v).ok_or(bad("bad indices"))?, accs.len(), "primitive.indices")?;
-                    let ia = accs[ii];
+                    let ia = record(&accs, ii, "primitive.indices")?;
                     if ia.comps != 1
                         || ia.normalized
                         || !matches!(ia.component, UNSIGNED_BYTE | UNSIGNED_SHORT | UNSIGNED_INT)
@@ -1285,31 +1664,33 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 Some(v) => {
                     let mu = doc.as_u64(v).ok_or(bad("bad material"))?;
                     let m_idx = ref_index(mu, materials.len(), "primitive.material")?;
-                    Some(count32(m_idx)?)
+                    MaterialRole(count32(m_idx)?)
                 }
-                None => None,
+                None => MaterialRole(count32(materials.len())?),
             };
-            prims_meta
-                .try_push(RawPrim { position, normal, texcoord, tangent, indices, material })
-                .map_err(|r| r.why)?;
+            with alloc = s {
+                prims_meta.try_push(RawPrim { position, normal, texcoord, tangent, colour, indices, material })
+            }.map_err(|r| r.why)?;
         }
         let p_end = count32(prims_meta.len())?;
-        meshes_meta.try_push((p_start, p_end)).map_err(|r| r.why)?;
+        with alloc = s { meshes_meta.try_push((p_start, p_end)) }.map_err(|r| r.why)?;
     }
 
     // 7. Nodes metadata.
-    let nodes_json = doc.list(root, "nodes");
-    let mut raw_nodes: V<'_, RawNode<'_>> = Vec::try_with_capacity_in(nodes_json.len(), s)?;
-    let mut node_children: V<'_, u32> = Vec::new_in(s);
-    let mut raw_lods: V<'_, RawLod> = Vec::new_in(s);
+    let nodes_json = doc.list(root, "nodes")?;
+    // A part can have an extra dequantization node. Grow on demand for other scenes.
+    let reserve = nodes_json.len().min(idx(opts.limits.most_parts).saturating_mul(2)).min(MAX_INITIAL_ROWS);
+    let mut raw_nodes = crate::work_vec::<RawNode<'_>>(reserve, s)?;
+    let mut node_children = crate::work_vec::<u32>(0, s)?;
+    let mut raw_lods = crate::work_vec::<RawLod>(0, s)?;
 
     for &nj in nodes_json {
         let name = doc.get(nj, "name").and_then(|v| doc.as_str(v)).unwrap_or("");
         let c_start = count32(node_children.len())?;
-        for &cj in doc.list(nj, "children") {
+        for &cj in doc.list(nj, "children")? {
             let cu = doc.as_u64(cj).ok_or(GlbReadError::InvalidStructure { why: "node child not an integer" })?;
             let ci = ref_index(cu, nodes_json.len(), "node.children")?;
-            node_children.try_push(count32(ci)?).map_err(|r| r.why)?;
+            with alloc = s { node_children.try_push(count32(ci)?) }.map_err(|r| r.why)?;
         }
         let c_end = count32(node_children.len())?;
 
@@ -1324,46 +1705,57 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let mut has_matrix = false;
         let mut matrix = Matrix::IDENTITY;
         if let Some(m) = fixed_f64::<16>(&doc, nj, "matrix", "bad node.matrix")? {
+            let [xx, yx, zx, wx, xy, yy, zy, wy, xz, yz, zz, wz, tx, ty, tz, w] = m;
+            if [wx, wy, wz, w] != [0.0, 0.0, 0.0, 1.0]
+                || ["translation", "rotation", "scale"].iter().any(|key| doc.get(nj, key).is_some())
+            {
+                return Err(GlbReadError::InvalidStructure { why: "non-affine matrix or mixed matrix and TRS" });
+            }
             has_matrix = true;
             matrix = Matrix {
-                linear: [[m[0], m[4], m[8]], [m[1], m[5], m[9]], [m[2], m[6], m[10]]],
-                translation: [m[12], m[13], m[14]],
+                linear: [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]],
+                translation: [tx, ty, tz],
             };
         }
         let translation = fixed_f64::<3>(&doc, nj, "translation", "bad node.translation")?.unwrap_or([0.0; 3]);
         let rot_opt = fixed_f64::<4>(&doc, nj, "rotation", "bad node.rotation")?;
         let has_rotation = rot_opt.is_some();
         let rotation = rot_opt.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let norm2 = rotation.iter().fold(0.0, |sum, &x| sum + x * x);
+        if (norm2 - 1.0).abs() > 2.1e-6 {
+            return Err(GlbReadError::InvalidStructure { why: "node.rotation is not a unit quaternion" });
+        }
         let scale = fixed_f64::<3>(&doc, nj, "scale", "bad node.scale")?.unwrap_or([1.0; 3]);
 
         let mut has_extras = false;
         let mut dequantize = None;
         let mut mass = None;
         let lod_start = count32(raw_lods.len())?;
-        if let Some(ex) = doc.get(nj, "extras")
-            && doc.as_obj(ex).is_some()
-        {
+        if let Some(ex) = doc.get(nj, "extras").filter(|&id| doc.as_obj(id).is_some()) {
             has_extras = true;
             if let Some(dq) = doc.get(ex, "dequantize") {
                 let off = fixed_f64::<3>(&doc, dq, "translation", "bad extras.dequantize.translation")?.unwrap_or([0.0; 3]);
                 let sc = fixed_f64::<3>(&doc, dq, "scale", "bad extras.dequantize.scale")?.unwrap_or([1.0; 3]);
+                if sc.iter().any(|&x| x <= 0.0) {
+                    return Err(GlbReadError::InvalidStructure { why: "non-positive extras.dequantize.scale" });
+                }
                 dequantize = Some((off, sc));
             }
             if let Some(m_val) = doc.get(ex, "mass").and_then(|v| doc.as_f64(v)) {
                 let centre_gltf = fixed_f64::<3>(&doc, ex, "centre", "bad extras.centre")?.unwrap_or([0.0; 3]);
                 let mut inertia_gltf = [[0.0; 3]; 3];
-                if let Some(in_arr) = doc.get(ex, "inertia").and_then(|v| doc.as_arr(v))
-                    && in_arr.len() == 3
-                {
-                    for (r, &row_id) in in_arr.iter().enumerate() {
+                if let Some(id) = doc.get(ex, "inertia") {
+                    let in_arr = doc.as_arr(id).filter(|rows| rows.len() == 3)
+                        .ok_or(GlbReadError::InvalidStructure { why: "bad extras.inertia" })?;
+                    for (dst_row, &row_id) in inertia_gltf.iter_mut().zip(in_arr) {
                         let Some(row) = doc.as_arr(row_id) else {
                             return Err(GlbReadError::InvalidStructure { why: "bad extras.inertia row" });
                         };
                         if row.len() != 3 {
                             return Err(GlbReadError::InvalidStructure { why: "bad extras.inertia row length" });
                         }
-                        for (c, &cell) in row.iter().enumerate() {
-                            inertia_gltf[r][c] = doc
+                        for (dst, &cell) in dst_row.iter_mut().zip(row) {
+                            *dst = doc
                                 .as_f64(cell)
                                 .ok_or(GlbReadError::InvalidStructure { why: "bad extras.inertia entry" })?;
                         }
@@ -1375,7 +1767,7 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                     inertia: unturn_tensor(inertia_gltf, opts.up),
                 });
             }
-            for &lj in doc.list(ex, "lod") {
+            for &lj in doc.list(ex, "lod")? {
                 let lm_u = doc.uint(lj, "mesh")
                     .ok_or(GlbReadError::InvalidStructure { why: "extras.lod missing mesh" })?;
                 let lm = ref_index(lm_u, meshes_meta.len(), "extras.lod.mesh")?;
@@ -1387,13 +1779,27 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                     .get(lj, "switch_distance")
                     .and_then(|v| doc.as_f64(v))
                     .ok_or(GlbReadError::InvalidStructure { why: "extras.lod missing switch_distance" })?;
-                raw_lods.try_push(RawLod { mesh: lm, error_m, switch_m }).map_err(|r| r.why)?;
+                // Check the strict nanometre grid bound before Length::m asserts it.
+                let distance = |m: f64| {
+                    if (0.0..9.223_372_036_854_775e18).contains(&(m * 1e9)) {
+                        Ok(Length::m(m))
+                    } else {
+                        Err(GlbReadError::InvalidStructure { why: "LOD distance outside nanometre range" })
+                    }
+                };
+                with alloc = s {
+                    raw_lods.try_push(RawLod {
+                        mesh: lm,
+                        error: distance(error_m)?,
+                        switch_distance: distance(switch_m)?,
+                    })
+                }.map_err(|r| r.why)?;
             }
         }
         let lod_end = count32(raw_lods.len())?;
 
-        raw_nodes
-            .try_push(RawNode {
+        with alloc = s {
+            raw_nodes.try_push(RawNode {
                 name,
                 children: (c_start, c_end),
                 mesh,
@@ -1408,61 +1814,70 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
                 mass,
                 lods: (lod_start, lod_end),
             })
-            .map_err(|r| r.why)?;
+        }.map_err(|r| r.why)?;
     }
 
     // 8. Reconstruct scene forest in parent-before-child DFS pre-order.
-    let scenes_json = doc.list(root, "scenes");
-    let mut roots: V<'_, u32> = Vec::new_in(s);
+    let scenes_json = doc.list(root, "scenes")?;
+    let mut roots = crate::work_vec::<u32>(0, s)?;
     if !scenes_json.is_empty() {
         let scene_idx_u = match doc.get(root, "scene") {
             Some(v) => doc.as_u64(v).ok_or(GlbReadError::InvalidStructure { why: "scene not an integer" })?,
             None => 0,
         };
         let scene_idx = ref_index(scene_idx_u, scenes_json.len(), "scene")?;
-        for &rj in doc.list(scenes_json[scene_idx], "nodes") {
+        let root_ids = doc.list(record(scenes_json, scene_idx, "scene")?, "nodes")?;
+        if root_ids.len() > raw_nodes.len() {
+            return Err(GlbReadError::InvalidStructure { why: "more scene roots than nodes" });
+        }
+        for &rj in root_ids {
             let ru = doc.as_u64(rj).ok_or(GlbReadError::InvalidStructure { why: "scenes.nodes item not an integer" })?;
             let ri = ref_index(ru, raw_nodes.len(), "scenes.nodes")?;
-            roots.try_push(count32(ri)?).map_err(|r| r.why)?;
+            with alloc = s { roots.try_push(count32(ri)?) }.map_err(|r| r.why)?;
         }
     } else if !raw_nodes.is_empty() {
         // Fallback when `scenes` is omitted: every node with no parent is a root.
-        let mut has_parent: V<'_, bool> = Vec::try_with_capacity_in(raw_nodes.len(), s)?;
+        let mut has_parent = crate::work_vec::<bool>(raw_nodes.len(), s)?;
         for _ in 0..raw_nodes.len() {
-            has_parent.try_push(false).map_err(|r| r.why)?;
+            with alloc = s { has_parent.try_push(false) }.map_err(|r| r.why)?;
         }
         for &c in node_children.iter() {
-            has_parent[idx(c)] = true;
+            *has_parent.get_mut(idx(c)).ok_or(GlbReadError::InvalidStructure { why: "invalid child" })? = true;
         }
         for (i, &hp) in has_parent.iter().enumerate() {
             if !hp {
-                roots.try_push(count32(i)?).map_err(|r| r.why)?;
+                with alloc = s { roots.try_push(count32(i)?) }.map_err(|r| r.why)?;
             }
         }
     }
 
-    let ctx = ReadCtx { bin, views: &views, accs: &accs, meshes: &meshes_meta, prims: &prims_meta, up: opts.up, scratch: s };
-    let mut visited: V<'_, bool> = Vec::try_with_capacity_in(raw_nodes.len(), s)?;
+    let ctx = ReadCtx { bin, accs: &accs, meshes: &meshes_meta, prims: &prims_meta, up: opts.up, scratch: s };
+    let mut visited = crate::work_vec::<bool>(raw_nodes.len(), s)?;
     for _ in 0..raw_nodes.len() {
-        visited.try_push(false).map_err(|r| r.why)?;
+        with alloc = s { visited.try_push(false) }.map_err(|r| r.why)?;
     }
-    let mut stack: V<'_, (u32, Option<u32>)> = Vec::try_with_capacity_in(roots.len(), s)?;
+    let mut stack = crate::work_vec::<(u32, Option<u32>)>(roots.len(), s)?;
     for &r in roots.iter().rev() {
-        stack.try_push((r, None)).map_err(|r| r.why)?;
+        with alloc = s { stack.try_push((r, None)) }.map_err(|r| r.why)?;
     }
 
-    let mut parts: V<'a, LoadedPart<'a>> = Vec::new_in(a);
+    let mut budget = MeshBudget { used: 0, most: (most * 8).min(u64::from(u32::MAX)) };
+    // world_matrix composes from leaf to root. Bound every contiguous suffix of
+    // the ancestor path, including ones hidden by a small scale near the root.
+    let mut bounds = crate::work_vec::<(f64, f64)>(0, s)?;
     while let Some((node_u, parent_part)) = stack.pop() {
         let ni = idx(node_u);
-        if visited[ni] {
+        let seen = visited.get_mut(ni).ok_or(GlbReadError::InvalidStructure { why: "invalid node" })?;
+        if *seen {
             return Err(GlbReadError::InvalidStructure { why: "node graph is not a forest (cycle or shared child)" });
         }
-        visited[ni] = true;
+        *seen = true;
         if parts.len() >= idx(opts.limits.most_parts) {
             return Err(GlbReadError::TooManyParts { parts: parts.len() + 1, most: opts.limits.most_parts });
         }
-        let node = raw_nodes[ni];
-        let kids = &node_children[idx(node.children.0)..idx(node.children.1)];
+        let node = record(&raw_nodes, ni, "node")?;
+        let kids = node_children.get(idx(node.children.0)..idx(node.children.1))
+            .ok_or(GlbReadError::InvalidStructure { why: "invalid child range" })?;
 
         // Detect a quantized `.mesh` dequantization child node and fold it into this part.
         let mut collapsed_slot: Option<usize> = None;
@@ -1470,16 +1885,36 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
         let mut main_dequant = node.dequantize;
         if main_mesh_idx.is_none() {
             for (slot, &kid_u) in kids.iter().enumerate() {
-                let kid = raw_nodes[idx(kid_u)];
-                let is_mesh_child = kid.mesh.is_some()
+                let kid = record(&raw_nodes, idx(kid_u), "node child")?;
+                let quantized = match kid.mesh {
+                    Some(mi) => {
+                        let mut all_quantized = true;
+                        for prim in ctx.primitives(mi)? {
+                            if ctx.accessor(prim.position)?.component == FLOAT {
+                                all_quantized = false;
+                                break;
+                            }
+                        }
+                        all_quantized
+                    }
+                    None => false,
+                };
+                let is_mesh_child = quantized
                     && kid.children.0 == kid.children.1
                     && !kid.has_extras
                     && !kid.has_matrix
                     && !kid.has_rotation
+                    // Keep reflections in the node transform, where consumers handle parity.
+                    && kid.scale.iter().all(|&x| x > 0.0)
                     && kid.name.strip_suffix(".mesh") == Some(node.name);
                 if is_mesh_child {
+                    let seen = visited.get_mut(idx(kid_u))
+                        .ok_or(GlbReadError::InvalidStructure { why: "invalid mesh child" })?;
+                    if *seen {
+                        return Err(GlbReadError::InvalidStructure { why: "shared mesh child" });
+                    }
                     collapsed_slot = Some(slot);
-                    visited[idx(kid_u)] = true;
+                    *seen = true;
                     main_mesh_idx = kid.mesh;
                     main_dequant = Some((kid.translation, kid.scale));
                     break;
@@ -1503,35 +1938,84 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
             })
         };
 
+        let local = transform.to_matrix();
+        let (linear, translation) = match parent_part {
+            Some(p) => record(&bounds, idx(p), "parent transform")?,
+            None => (1.0, 0.0),
+        };
+        let mut scale = 0.0_f64;
+        for row in local.linear {
+            for value in row {
+                if !value.is_finite() {
+                    return Err(GlbReadError::InvalidStructure { why: "local transform overflow" });
+                }
+                scale = scale.max(value.abs());
+            }
+        }
+        // Bound the squared Euclidean operator norm by the largest absolute
+        // row sum of A Aᵀ. Unlike multiplying row norms of A itself, this
+        // stays at one for rotations, even in deep hierarchies.
+        let mut gram_norm = 0.0_f64;
+        if scale > 0.0 {
+            let rows = local.linear.map(|row| row.map(|x| x / scale));
+            for [a, b, c] in rows {
+                let mut sum = 0.0;
+                for [d, e, f] in rows {
+                    sum += (a * d + b * e + c * f).abs();
+                }
+                gram_norm = gram_norm.max(sum);
+            }
+        }
+        let norm = scale * blaze_cad_mesh::geom::sqrt(gram_norm);
+        let [x, y, z] = local.translation;
+        let offset = x.abs() + y.abs() + z.abs();
+        let next_translation = translation + linear * offset;
+        let next_linear = (linear * norm).max(1.0);
+        // Leave a factor of two for roundoff during repeated composition.
+        if next_linear > f64::MAX / 2.0 || next_translation > f64::MAX / 2.0 {
+            return Err(GlbReadError::InvalidStructure { why: "world transform overflow" });
+        }
+        with alloc = s { bounds.try_push((next_linear, next_translation)) }.map_err(|r| r.why)?;
         let mesh = match main_mesh_idx {
-            Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a)?),
+            Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, materials)?),
             None => None,
         };
 
-        let lod_slice = &raw_lods[idx(node.lods.0)..idx(node.lods.1)];
-        let mut lods: V<'a, LoadedLod<'a>> = Vec::try_with_capacity_in(lod_slice.len(), a)?;
+        let lod_slice = raw_lods.get(idx(node.lods.0)..idx(node.lods.1))
+            .ok_or(GlbReadError::InvalidStructure { why: "invalid LOD range" })?;
+        let mut lods = crate::work_vec(lod_slice.len().min(MAX_INITIAL_ROWS), a)?;
         for &lod in lod_slice {
-            let lod_mesh = ctx.build_mesh(lod.mesh, part_id, node.dequantize, a)?;
-            lods.try_push(LoadedLod {
-                mesh: lod_mesh,
-                error: Length::m(lod.error_m),
-                switch_distance: Length::m(lod.switch_m),
-            })
-            .map_err(|r| r.why)?;
+            let lod_mesh = ctx.build_mesh(lod.mesh, part_id, node.dequantize, a, &mut budget, materials)?;
+            let row = LoadedLod { mesh: lod_mesh, error: lod.error, switch_distance: lod.switch_distance };
+            with alloc = a { lods.try_push(row) }.map_err(|r| r.why)?;
         }
 
-        let name = String::try_from_str_in(node.name, a)?;
-        parts
-            .try_push(LoadedPart { name, parent: parent_part, transform, mesh, lods, mass: node.mass })
-            .map_err(|r| r.why)?;
+        let name = with alloc = a { cap::String::try_from_str(node.name) }?;
+        let part = LoadedPart {
+            name,
+            parent: parent_part,
+            transform,
+            mesh,
+            lods: LinearGuard::dismiss(lods),
+            mass: node.mass,
+        };
+        push_loaded(parts, part, a)?;
 
         // Push remaining children in reverse so DFS visits them in original scene order.
+        // Every pending entry must name a distinct node outside the completed parts.
+        let pending = kids.len() - usize::from(collapsed_slot.is_some());
+        if parts.len().saturating_add(stack.len()).saturating_add(pending) > raw_nodes.len() {
+            return Err(GlbReadError::InvalidStructure { why: "node graph is not a forest (cycle or shared child)" });
+        }
         for (slot, &kid_u) in kids.iter().enumerate().rev() {
             if collapsed_slot != Some(slot) {
-                stack.try_push((kid_u, Some(part_idx_u))).map_err(|r| r.why)?;
+                with alloc = s { stack.try_push((kid_u, Some(part_idx_u))) }.map_err(|r| r.why)?;
             }
         }
     }
 
-    Ok(LoadedGlb { parts, materials, images })
+    if scenes_json.is_empty() && visited.iter().any(|&seen| !seen) {
+        return Err(GlbReadError::InvalidStructure { why: "node cycle without a root" });
+    }
+    Ok(LinearGuard::dismiss(scene))
 }

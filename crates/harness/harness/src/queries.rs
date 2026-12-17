@@ -3,46 +3,57 @@
 //! client attached don't hang waiting for a reply, and attached terminals never answer twice.
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 
 pub struct Filtered<'a> {
     /// Output with queries removed, to broadcast to clients.
-    pub out: Vec<u8, Alloc<'a>>,
+    pub out: Vec<u8>,
     /// Replies to write back to the PTY.
-    pub replies: Vec<u8, Alloc<'a>>,
+    pub replies: Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for Filtered<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.replies, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.out, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 /// Feed `chunk` through the emulator, splitting at each recognised query so it is answered with the cursor exactly
 /// where the app asked. blaze-vt answers each query itself (configured in harness-vt to give the replies the daemon
 /// always gave); anything it would answer that is not stripped here is left to the attached client, as before.
 pub fn filter<'a>(chunk: &[u8], term: &mut harness_vt::Term, alloc: Alloc<'a>) -> Result<Filtered<'a>, AllocFailure> {
-    let mut out = Vec::try_with_capacity_in(chunk.len(), alloc)?;
-    let mut replies = Vec::new_in(alloc);
+    let mut filtered = Filtered { out: Vec::new(), replies: Vec::new(), alloc };
+    with alloc = alloc { filtered.out.try_reserve_exact(chunk.len().min(64 * 1024)) }?;
     let mut start = 0;
     let mut i = 0;
-    while i < chunk.len() {
-        if chunk[i] == 0x1b {
-            if let Some(len) = query_len(&chunk[i..]) {
-                let seg = &chunk[start..i];
+    while let Some(&byte) = chunk.get(i) {
+        if byte == 0x1b {
+            let rest = chunk.get(i..).unwrap_or_default();
+            if let Some(q) = query_len(rest).and_then(|len| rest.get(..len)) {
+                let seg = chunk.get(start..i).unwrap_or_default();
                 term.feed(seg);
-                out.try_extend_from_slice(seg)?;
-                let q = &chunk[i..i + len];
-                let r = term.query(q);
-                // No kitty keyboard protocol: clients send legacy keys, so apps must fall back (after the DA1 reply).
-                if q != b"\x1b[?u" {
-                    replies.try_extend_from_slice(&r)?;
-                }
-                i += len;
+                with alloc = alloc { filtered.out.try_extend_from_slice(seg) }?;
+                term.query(q, |reply| {
+                    // Clients send legacy keys. Suppress the kitty keyboard reply.
+                    if q == b"\x1b[?u" {
+                        Ok(())
+                    } else {
+                        with alloc = alloc { filtered.replies.try_extend_from_slice(reply) }
+                    }
+                })?;
+                i += q.len();
                 start = i;
                 continue;
             }
         }
         i += 1;
     }
-    let seg = &chunk[start..];
+    let seg = chunk.get(start..).unwrap_or_default();
     term.feed(seg);
-    out.try_extend_from_slice(seg)?;
-    Ok(Filtered { out, replies })
+    with alloc = alloc { filtered.out.try_extend_from_slice(seg) }?;
+    Ok(filtered)
 }
 
 const FIXED: &[&[u8]] = &[
@@ -61,10 +72,10 @@ fn query_len(s: &[u8]) -> Option<usize> {
     if let Some(mut rest) = s.strip_prefix(b"\x1b]4;") {
         loop {
             let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits == 0 || !rest[digits..].starts_with(b";?") {
-                break;
+            if digits == 0 {
+                return None;
             }
-            rest = &rest[digits + 2..];
+            rest = rest.get(digits..)?.strip_prefix(b";?")?;
             if let Some(after) = rest.strip_prefix(b";") {
                 rest = after;
                 continue;
@@ -80,9 +91,9 @@ fn query_len(s: &[u8]) -> Option<usize> {
         }
     }
     // DECRQM: ESC [ ? <digits> $ p
-    if s.starts_with(b"\x1b[?") {
-        let digits = s[3..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 && s[3 + digits..].starts_with(b"$p") {
+    if let Some(rest) = s.strip_prefix(b"\x1b[?") {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && rest.get(digits..)?.starts_with(b"$p") {
             return Some(3 + digits + 2);
         }
     }

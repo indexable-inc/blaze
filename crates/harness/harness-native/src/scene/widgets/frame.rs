@@ -1,44 +1,45 @@
 //! The window's fixed frame prefabs (ported from `scene/widgets/frame.flecs`).
 
 use crate::pane::{PaneNode, TermNode};
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Hoverable, Pointer, Pressable};
 use harness_native_ui_layout_api::{
     Align, Background, Flex, FlexAxis, Justify, LaysAtRest, Opens, Overlay, Padding, SafeAreaPadding,
     ScrollFed, ScrollState, Side, Size, Sizing,
 };
-use harness_native_ui_look_api::{Edge, Fill, HoverLook, Shape, TextStyle};
+use harness_native_ui_look_api::{Edge, HoverLook, Shape, TextStyle};
 use harness_native_ui_node_api::{Clip, ClipFade, Placed, Z};
 use harness_native_ui_text_api::Kip;
 
 fn bind_fill(w: WorldRef<'_>, path: &'static str, token: &'static str) {
-    let f = w.var::<Fill>(token);
+    let f = tone(w, token);
     if let Some(e) = w.try_lookup(path) {
         e.set(f);
     }
     w.on_var_changed(token, move |w| {
         if let Some(e) = w.try_lookup(path) {
-            e.set(w.var::<Fill>(token));
+            e.set(tone(w, token));
         }
     });
 }
 
 pub fn build(w: WorldRef<'_>) {
-    let work_bar_h = w.var::<f32>("work_bar_h");
-    let icon_box = w.var::<f32>("icon_box");
-    let side_inset = w.var::<f32>("side_inset");
-    let tree_fade_len = w.var::<f32>("tree_fade_len");
-    let tree_gap = w.var::<f32>("tree_gap");
-    let chat_bar_gap = w.var::<f32>("chat_bar_gap");
-    let size_caption = w.var::<f32>("size_caption");
-    let size_body = w.var::<f32>("size_body");
-    let row_pad = w.var::<f32>("row_pad");
-    let pill_inset = w.var::<f32>("pill_inset");
-    let radius_row = w.var::<f32>("radius_row");
-    let kip_empty = w.var::<f32>("kip_empty");
+    let work_bar_h = tok(w, "work_bar_h");
+    let icon_box = tok(w, "icon_box");
+    let side_inset = tok(w, "side_inset");
+    let tree_fade_len = tok(w, "tree_fade_len");
+    let tree_gap = tok(w, "tree_gap");
+    let chat_bar_gap = tok(w, "chat_bar_gap");
+    let size_caption = tok(w, "size_caption");
+    let size_body = tok(w, "size_body");
+    let row_pad = tok(w, "row_pad");
+    let pill_inset = tok(w, "pill_inset");
+    let radius_row = tok(w, "radius_row");
+    let kip_empty = tok(w, "kip_empty");
 
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
 
     let ui_row = w.lookup("ui::Row");
     let ui_column = w.lookup("ui::Column");

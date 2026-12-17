@@ -1,7 +1,6 @@
 //! [`KeyIndex`]: a page of a crate's index of its items' keys, one per module, so finding an
 //! item from its key ([`crate::Items::place`], blaze-id's `resolve`) is one probe.
 
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, ItemKey};
@@ -32,6 +31,10 @@ blaze_format::record! {
         pub(crate) rows: Slice<KeyRow>,
     }
 }
+
+type KeyIndexRootOffsets = crate::RecordOffsets<
+    KeyIndexRoot, { blaze_format::declared::Reflected::<KeyIndexRoot>::COUNT },
+>;
 
 /// Where an item of a key index page is, and the item it is in. The parent is here because a
 /// place cannot give it back: two modules whose files have equal bytes share one `FileItems`.
@@ -80,9 +83,9 @@ impl<'a> KeyIndex<'a> {
         crate::column::count(self.rows.len(), "KeyIndex rows")?;
         let mut out = Writer::new(WriterOpts { schema: <KeyIndexRoot as blaze_format::Record>::SCHEMA, alloc: self.alloc, capacity: None });
         let rows = Column::push(&mut out, &self.rows);
-        Ok(finish_with(out, |at| KeyIndexRoot {
+        finish_with(out, "KeyIndex", |at| Ok(KeyIndexRoot {
             module: self.module.0,
-            rows: rows.slice(at, offset_of!(KeyIndexRoot, rows)),
+            rows: rows.try_slice(at, const { KeyIndexRootOffsets::field("rows") })?,
         }))
     }
 }

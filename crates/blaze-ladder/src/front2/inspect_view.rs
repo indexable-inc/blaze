@@ -22,7 +22,8 @@ use core::fmt::Write as _;
 
 use blaze_hash::cap::Map;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString};
+use crate::guarded::SharedVec;
 use blaze_surface::{Attr, AttrKind, Item, ItemDetail, ItemIndex, ItemKind};
 use blaze_zir::file_items::{Outline, outline_with_extensions};
 use blaze_zir::{Bodies, Extensions, detect_blaze_extensions};
@@ -169,7 +170,7 @@ pub struct OutlineEntry<A: Allocator> {
 
 /// Resolved hover documentation for a local or cross-file symbol referenced in the viewed slice.
 #[derive(Debug)]
-pub struct SymbolDoc<A: Allocator> {
+pub struct SymbolDoc<A: Allocator + Copy> {
     pub name: OwnString<A>,
     pub kind: &'static str,
     pub signature: OwnString<A>,
@@ -177,7 +178,7 @@ pub struct SymbolDoc<A: Allocator> {
     pub summary: OwnString<A>,
     pub defined_file: OwnString<A>,
     pub defined_line: u32,
-    pub ref_lines: OwnVec<u32, A>,
+    pub ref_lines: SharedVec<u32, A>,
 }
 
 /// First-reference inline `@doc` attachment for one source line in the viewed slice.
@@ -190,27 +191,27 @@ pub struct InlineDoc {
 /// Import & module hints extracted from a source file so a thin `bstd::fs` driver knows which
 /// sibling modules and workspace crates to read as [`ContextFile`]s.
 #[derive(Debug)]
-pub struct ImportHints<A: Allocator> {
+pub struct ImportHints<A: Allocator + Copy> {
     /// Non-inline `mod foo;` declarations (`(mod_name, optional_explicit_path)`).
-    pub mods: OwnVec<(OwnString<A>, Option<OwnString<A>>), A>,
+    pub mods: SharedVec<(OwnString<A>, Option<OwnString<A>>), A>,
     /// Expanded `use` path segments (e.g. `["crate", "foo", "Bar"]` or `["blaze_core", "Driver"]`).
-    pub use_paths: OwnVec<OwnVec<OwnString<A>, A>, A>,
+    pub use_paths: SharedVec<SharedVec<OwnString<A>, A>, A>,
 }
 
 /// Complete LLM-ready view of a file or file slice.
 #[derive(Debug)]
-pub struct FileView<A: Allocator> {
+pub struct FileView<A: Allocator + Copy> {
     pub path: OwnString<A>,
     pub edition: PackageEdition,
     pub total_lines: u32,
     pub view_range: LineRange,
     pub module_doc: Option<OwnString<A>>,
     pub semantic_status: SemanticStatus<A>,
-    pub outline: OwnVec<OutlineEntry<A>, A>,
+    pub outline: SharedVec<OutlineEntry<A>, A>,
     pub source: OwnString<A>,
-    pub hints: OwnVec<Hint<A>, A>,
-    pub inline_docs: OwnVec<InlineDoc, A>,
-    pub referenced_docs: OwnVec<SymbolDoc<A>, A>,
+    pub hints: SharedVec<Hint<A>, A>,
+    pub inline_docs: SharedVec<InlineDoc, A>,
+    pub referenced_docs: SharedVec<SymbolDoc<A>, A>,
     pub show_outline: bool,
     pub show_docs: bool,
 }
@@ -222,8 +223,8 @@ pub fn collect_import_hints<A: Allocator + Copy>(
     edition: PackageEdition,
     alloc: A,
 ) -> ImportHints<A> {
-    let mut mods = OwnVec::new_in(alloc);
-    let mut use_paths = OwnVec::new_in(alloc);
+    let mut mods = SharedVec::new_in(alloc);
+    let mut use_paths = SharedVec::new_in(alloc);
 
     let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer) else {
         return ImportHints { mods, use_paths };
@@ -257,7 +258,7 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                             let raw = item.text(source, pr).trim();
                             OwnString::from_str_in(unquote_basic_str(raw), alloc)
                         });
-                        mods.push((OwnString::from_str_in(name, alloc), explicit));
+                        mods.push_in((OwnString::from_str_in(name, alloc), explicit));
                     }
                 }
                 ItemDetail::Use { tree: Some(tree_r) } => {
@@ -266,15 +267,20 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                     expand_use_tree(tree_text, &mut expanded.0, scratch);
                     for entry in expanded.0.iter() {
                         if !entry.path.is_empty() {
-                            let mut segs = OwnVec::with_capacity_in(entry.path.len(), alloc);
+                            let mut segs = SharedVec::with_capacity_in(entry.path.len().min(4096), alloc);
                             for &seg in entry.path.iter() {
-                                segs.push(OwnString::from_str_in(seg, alloc));
+                                segs.push_in(OwnString::from_str_in(seg, alloc));
                             }
-                            use_paths.push(segs);
+                            use_paths.push_in(segs);
                         }
                     }
                 }
-                _ => {}
+                ItemDetail::Use { tree: None } | ItemDetail::Fn { .. } | ItemDetail::Struct
+                | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait | ItemDetail::TraitAlias
+                | ItemDetail::Impl | ItemDetail::Const { .. } | ItemDetail::Static { .. } | ItemDetail::TypeAlias
+                | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. } => {}
             }
         }
     }
@@ -350,26 +356,26 @@ pub fn inspect_file_view<A: Allocator + Copy>(
     };
 
     // Keep outline entries overlapping the viewed slice.
-    let mut filtered_outline: OwnVec<OutlineEntry<A>, A> = OwnVec::new_in(alloc);
+    let mut filtered_outline: SharedVec<OutlineEntry<A>, A> = SharedVec::new_in(alloc);
     all_outline.0.as_mut_slice().reverse();
     while let Some(entry) = all_outline.0.pop() {
         if view_range.overlaps(entry.line, entry.end_line) {
-            filtered_outline.push(entry);
+            filtered_outline.push_in(entry);
         }
     }
 
     // 3. Collect `front2` semantic inlay hints (explicit status on partial/unavailable, never hidden).
-    let mut hints: OwnVec<Hint<A>, A> = OwnVec::new_in(alloc);
+    let mut hints: SharedVec<Hint<A>, A> = SharedVec::new_in(alloc);
     let semantic_status = if !opts.show_types {
         SemanticStatus::Disabled
     } else {
         match inspect_source_detailed(source, edition, item_filter_for_typeck, opts.inspect, store_alloc, alloc) {
             Ok(detailed) => {
                 let checked = u32::try_from(detailed.output.items.len()).unwrap_or(u32::MAX);
-                for item in detailed.output.items.into_iter() {
-                    for h in item.hints.into_iter() {
+                for item in detailed.output.items.into_items() {
+                    for h in item.hints.into_items() {
                         if h.line >= view_range.start && h.line <= view_range.end {
-                            hints.push(h);
+                            hints.push_in(h);
                         }
                     }
                 }
@@ -403,8 +409,8 @@ pub fn inspect_file_view<A: Allocator + Copy>(
     };
 
     // 4. Build workspace-aware DocIndex and resolve LSP-like inline + appendix hover docs.
-    let mut inline_docs: OwnVec<InlineDoc, A> = OwnVec::new_in(alloc);
-    let mut referenced_docs: OwnVec<SymbolDoc<A>, A> = OwnVec::new_in(alloc);
+    let mut inline_docs: SharedVec<InlineDoc, A> = SharedVec::new_in(alloc);
+    let mut referenced_docs: SharedVec<SymbolDoc<A>, A> = SharedVec::new_in(alloc);
 
     if opts.show_docs {
         let mut all_defs = local_defs;
@@ -466,7 +472,7 @@ pub fn inspect_file_view<A: Allocator + Copy>(
 pub fn render_llm_view<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> OwnString<A> {
     let source = view.source.as_str();
     let lines = LineIndex::new(source, alloc);
-    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2).max(1024), alloc);
+    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2).clamp(1024, 65536), alloc);
 
     // 1. Compact file & slice header.
     let _ = writeln!(
@@ -517,11 +523,11 @@ pub fn render_llm_view<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> Own
             } else {
                 let _ = write!(out, "- L{}-{} `{}`", entry.line, entry.end_line, entry.signature.as_str());
             }
-            if let Some(summary) = &entry.doc_summary
-                && !summary.is_empty()
-            {
-                out.push_str(" — ");
-                out.push_str(summary.as_str());
+            if let Some(summary) = &entry.doc_summary {
+                if !summary.is_empty() {
+                    out.push_str(" — ");
+                    out.push_str(summary.as_str());
+                }
             }
             out.push('\n');
         }
@@ -576,28 +582,28 @@ pub fn render_llm_view<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> Own
             if idoc.line > line_num {
                 break;
             }
-            if emitted < MAX_INLINE_DOCS_PER_LINE
-                && let Some(sym) = view.referenced_docs.get(idoc.symbol_index)
-            {
-                for _ in 0..gutter_width {
-                    out.push(' ');
+            if emitted < MAX_INLINE_DOCS_PER_LINE {
+                if let Some(sym) = view.referenced_docs.get(idoc.symbol_index) {
+                    for _ in 0..gutter_width {
+                        out.push(' ');
+                    }
+                    out.push_str(" | ");
+                    out.push_str(indent);
+                    let _ = write!(
+                        out,
+                        "// @doc {} ({}:{}): ",
+                        sym.name.as_str(),
+                        sym.defined_file.as_str(),
+                        sym.defined_line
+                    );
+                    if !sym.summary.is_empty() {
+                        out.push_str(sym.summary.as_str());
+                    } else {
+                        out.push_str(sym.signature.as_str());
+                    }
+                    out.push('\n');
+                    emitted += 1;
                 }
-                out.push_str(" | ");
-                out.push_str(indent);
-                let _ = write!(
-                    out,
-                    "// @doc {} ({}:{}): ",
-                    sym.name.as_str(),
-                    sym.defined_file.as_str(),
-                    sym.defined_line
-                );
-                if !sym.summary.is_empty() {
-                    out.push_str(sym.summary.as_str());
-                } else {
-                    out.push_str(sym.signature.as_str());
-                }
-                out.push('\n');
-                emitted += 1;
             }
             doc_cursor += 1;
         }
@@ -871,7 +877,10 @@ fn collect_file_items<'src, 'mem, A: Allocator + Copy>(
             let short_name = match kind {
                 ItemKind::Impl => short_impl_target_type(sig.as_str()),
                 ItemKind::ExternBlock => "extern",
-                _ => match item.name {
+                ItemKind::Function | ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait
+                | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules
+                | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+                | ItemKind::TraitAlias | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => match item.name {
                     Some(nr) => item.text(source, nr).trim(),
                     None => continue,
                 },
@@ -882,11 +891,8 @@ fn collect_file_items<'src, 'mem, A: Allocator + Copy>(
                 Some(ItemKind::Impl | ItemKind::Trait | ItemKind::Enum | ItemKind::Struct | ItemKind::Union)
             );
             let qualified = with alloc = scratch {
-                if let Some(cont) = &frame.container
-                    && !cont.is_empty()
-                    && kind != ItemKind::Impl
-                {
-                    let mut q = Covariant::new(String::with_capacity(cont.len() + 2 + short_name.len()), alloc);
+                if let Some(cont) = frame.container.as_ref().filter(|cont| !cont.is_empty() && kind != ItemKind::Impl) {
+                    let mut q = Covariant::new(String::with_capacity(cont.len().saturating_add(short_name.len()).min(4096) + 2), alloc);
                     q.push_str(cont.as_str());
                     q.push_str("::");
                     q.push_str(short_name);
@@ -979,10 +985,10 @@ fn find_outline_item<'a, A: Allocator>(
     }
     // 2. Suffix match (`::wanted` for a method name when container wasn't given).
     for entry in outline {
-        if let Some((_, tail)) = entry.name.as_str().rsplit_once("::")
-            && tail == wanted
-        {
-            return Some(entry);
+        if let Some((_, tail)) = entry.name.as_str().rsplit_once("::") {
+            if tail == wanted {
+                return Some(entry);
+            }
         }
     }
     None
@@ -997,8 +1003,8 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     use_ranges: &[(usize, usize)],
     imports: &[UseBinding<'_, '_>],
     defs: &[DefRecord<'_, '_>],
-    out_inline: &mut OwnVec<InlineDoc, A>,
-    out_symbols: &mut OwnVec<SymbolDoc<A>, A>,
+    out_inline: &mut SharedVec<InlineDoc, A>,
+    out_symbols: &mut SharedVec<SymbolDoc<A>, A>,
     alloc: A,
 ) {
     if defs.is_empty() {
@@ -1017,17 +1023,17 @@ fn resolve_slice_docs<A: Allocator + Copy>(
 
     for (idx, def) in defs.iter().enumerate() {
         let q = def.qualified_name.as_str();
-        match by_qualified.0.get(q).copied() {
-            Some(prev) if !should_prefer_def(def, &defs[prev]) => {}
-            _ => {
+        match by_qualified.0.get(q).and_then(|&idx| defs.get(idx)) {
+            Some(prev) if !should_prefer_def(def, prev) => {}
+            Some(_) | None => {
                 with alloc = scratch { by_qualified.0.insert(q, idx) };
             }
         }
         if !def.is_method && def.kind != "variant" {
             let s = def.short_name.as_str();
-            match by_short.0.get(s).copied() {
-                Some(prev) if !should_prefer_def(def, &defs[prev]) => {}
-                _ => {
+            match by_short.0.get(s).and_then(|&idx| defs.get(idx)) {
+                Some(prev) if !should_prefer_def(def, prev) => {}
+                Some(_) | None => {
                     with alloc = scratch { by_short.0.insert(s, idx) };
                 }
             }
@@ -1039,7 +1045,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                 }
                 Some(Some(prev)) => {
                     // Two methods with the same name: prefer local if only one is local, else mark ambiguous.
-                    let prev_def = &defs[prev];
+                    let Some(prev_def) = defs.get(prev) else { return };
                     if def.is_local && !prev_def.is_local {
                         with alloc = scratch { method_by_name.0.insert(m, Some(idx)) };
                     } else if !def.is_local && prev_def.is_local {
@@ -1091,11 +1097,11 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     let mut segs = guard(Vec::new(), scratch);
     while i < slice_end && steps < MAX_SCAN_STEPS {
         steps += 1;
-        let b = bytes[i];
+        let Some(&b) = bytes.get(i) else { return };
         // Line comment `// ...`
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < slice_end && bytes[i] != b'\n' {
+            while i < slice_end && bytes.get(i).is_some_and(|&b| b != b'\n') {
                 i += 1;
             }
             prev_was_dot = false;
@@ -1110,13 +1116,13 @@ fn resolve_slice_docs<A: Allocator + Copy>(
             continue;
         }
         // Raw string `r#"..."#` / `br#"..."#`
-        if (b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r')))
-            && let Some(after) = try_skip_raw_string(bytes, i, slice_end)
-        {
-            i = after;
-            prev_was_dot = false;
-            prev_was_decl_kw = false;
-            continue;
+        if b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r')) {
+            if let Some(after) = try_skip_raw_string(bytes, i, slice_end) {
+                i = after;
+                prev_was_dot = false;
+                prev_was_decl_kw = false;
+                continue;
+            }
         }
         // String literal `"..."`
         if b == b'"' {
@@ -1143,7 +1149,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
             segs.0.clear();
             loop {
                 let s_start = i;
-                while i < slice_end && is_ident_cont(bytes[i]) {
+                while i < slice_end && bytes.get(i).copied().is_some_and(is_ident_cont) {
                     i += 1;
                 }
                 with alloc = scratch { segs.0.push((s_start, i)) };
@@ -1177,7 +1183,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                     )
                 };
                 if let Some(def_idx) = resolved {
-                    let def = &defs[def_idx];
+                    let Some(def) = defs.get(def_idx) else { return };
                     // Never show `@doc` for a symbol inside its own definition span in the same file.
                     let is_self_def = def.defined_file == target_path
                         && tok_start >= def.def_byte_start
@@ -1188,15 +1194,15 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                             if let Some(sym) = out_symbols.as_mut_slice().get_mut(sym_idx) {
                                 let ref_lines = &mut (*sym).ref_lines;
                                 if ref_lines.last().copied() != Some(line_num) {
-                                    ref_lines.push(line_num);
+                                    ref_lines.push_in(line_num);
                                 }
                             }
                         } else {
                             let sym_idx = out_symbols.len();
                             with alloc = scratch { emitted_map.0.insert(def_idx, sym_idx) };
-                            let mut ref_lines = OwnVec::new_in(alloc);
-                            ref_lines.push(line_num);
-                            out_symbols.push(SymbolDoc {
+                            let mut ref_lines = SharedVec::new_in(alloc);
+                            ref_lines.push_in(line_num);
+                            out_symbols.push_in(SymbolDoc {
                                 name: OwnString::from_str_in(def.qualified_name.as_str(), alloc),
                                 kind: def.kind,
                                 signature: OwnString::from_str_in(def.signature.as_str(), alloc),
@@ -1206,7 +1212,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                                 defined_line: def.defined_line,
                                 ref_lines,
                             });
-                            out_inline.push(InlineDoc { line: line_num, symbol_index: sym_idx });
+                            out_inline.push_in(InlineDoc { line: line_num, symbol_index: sym_idx });
                         }
                     }
                 }
@@ -1269,11 +1275,11 @@ fn resolve_token_path(
     if is_ignored_ident(last) {
         return None;
     }
-    if let Some(prev_pair) = segs.len().checked_sub(2).and_then(|k| segs.get(k))
-        && let Some(prev) = source.get(prev_pair.0..prev_pair.1)
-    {
-        if let Some(idx) = qualified_index(by_qualified, prev, last) {
-            return Some(idx);
+    if let Some(prev_pair) = segs.len().checked_sub(2).and_then(|k| segs.get(k)) {
+        if let Some(prev) = source.get(prev_pair.0..prev_pair.1) {
+            if let Some(idx) = qualified_index(by_qualified, prev, last) {
+                return Some(idx);
+            }
         }
     }
     by_short.get(last).copied()
@@ -1282,7 +1288,7 @@ fn resolve_token_path(
 fn qualified_index(by_qualified: &Map<&str, usize>, parent: &str, name: &str) -> Option<usize>
 using alloc: Alloc<'_>
 {
-    let mut pair = guard(String::with_capacity(parent.len() + 2 + name.len()), alloc);
+    let mut pair = guard(String::with_capacity(parent.len().saturating_add(name.len()).min(4096) + 2), alloc);
     pair.0.push_str(parent);
     pair.0.push_str("::");
     pair.0.push_str(name);
@@ -1314,7 +1320,7 @@ fn display_kind(kind: ItemKind, is_member: bool) -> &'static str {
         ItemKind::Variant => "variant",
         ItemKind::Field => "field",
         ItemKind::ExternBlock => "extern",
-        _ => "item",
+        ItemKind::Use | ItemKind::ExternCrate | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => "item",
     }
 }
 
@@ -1441,8 +1447,8 @@ fn append_cleaned_doc_attr(
         return;
     }
     // `#[doc = "..."]` / `#![doc = "..."]`
-    if let Some(eq) = raw.find('=') {
-        let rhs = raw[eq + 1..].trim().trim_end_matches(']').trim();
+    if let Some((_, rhs)) = raw.split_once('=') {
+        let rhs = rhs.trim().trim_end_matches(']').trim();
         let unquoted = unquote_basic_str(rhs);
         for line in unquoted.lines() {
             push_doc_line(line.trim_end(), out, chars, max_chars, truncated);
@@ -1483,13 +1489,7 @@ fn push_doc_line(
 
 /// Extracts a concise single-line summary from a cleaned doc comment.
 fn first_summary_line(doc: &str, max_chars: usize) -> &str {
-    // Take text up to first blank line or first heading/fence.
-    let first_para_end = doc
-        .find("\n\n")
-        .or_else(|| doc.find("\n```"))
-        .or_else(|| doc.find("\n#"))
-        .unwrap_or(doc.len());
-    let first_line = doc[..first_para_end].lines().next().unwrap_or("").trim();
+    let first_line = doc.lines().next().unwrap_or("").trim();
     if first_line.chars().count() <= max_chars {
         return first_line;
     }
@@ -1527,7 +1527,9 @@ fn expand_use_tree<'src, 'mem>(
         if steps > 4096 {
             break;
         }
-        let s = tree.get(entry.rest_start..entry.rest_end).unwrap_or("").trim();
+        let rest = tree.get(entry.rest_start..entry.rest_end).unwrap_or("");
+        let trimmed = rest.trim_start();
+        let s = trimmed.trim_end();
         if s.is_empty() || s == "*" {
             if !entry.prefix.is_empty() {
                 with alloc = scratch { out.push(UseBinding { path: entry.prefix, alias: "*" }) };
@@ -1535,51 +1537,47 @@ fn expand_use_tree<'src, 'mem>(
             continue;
         }
         // Check for a top-level `{ ... }` group.
-        if let Some(open) = find_top_level_byte(s, b'{')
-            && let Some(close) = find_matching_brace_rel(s, open)
-        {
-            let head = s[..open].trim().trim_end_matches("::").trim();
-            let mut base = with alloc = scratch {
-                let mut base = guard(Vec::with_capacity(entry.prefix.len() + 4), alloc);
-                base.0.extend_from_slice(entry.prefix.as_slice());
-                base
-            };
-            with alloc = scratch {
-                base.0.extend_from_iter(head.split("::").map(str::trim).filter(|p| !p.is_empty()));
-            }
-            let inner = &s[open + 1..close];
-            let inner_base_off = entry.rest_start
-                + usize::try_from(
-                    s.as_ptr().addr().saturating_sub(tree.as_ptr().addr()),
-                )
-                .unwrap_or(0)
-                + open
-                + 1;
-            let mut part_start = 0usize;
-            let mut depth = 0u32;
-            parts.0.clear();
-            for (idx, b) in inner.bytes().enumerate() {
-                match b {
-                    b'{' => depth = depth.saturating_add(1),
-                    b'}' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => {
-                        with alloc = scratch { parts.0.push((part_start, idx)) };
-                        part_start = idx + 1;
-                    }
-                    _ => {}
-                }
-            }
-            with alloc = scratch { parts.0.push((part_start, inner.len())) };
-            for &(ps, pe) in parts.0.iter().rev() {
+        if let Some(open) = find_top_level_byte(s, b'{') {
+            if let Some(close) = find_matching_brace_rel(s, open) {
+                let Some(head) = s.get(..open) else { return };
+                let head = head.trim().trim_end_matches("::").trim();
+                let mut base = with alloc = scratch {
+                    let mut base = guard(Vec::with_capacity(entry.prefix.len().min(4096) + 4), alloc);
+                    base.0.extend_from_slice(entry.prefix.as_slice());
+                    base
+                };
                 with alloc = scratch {
-                    stack.0.push(UseTreeEntry {
-                        prefix: Covariant::new(Vec::from_slice(base.0.as_slice()), alloc),
-                        rest_start: inner_base_off + ps,
-                        rest_end: inner_base_off + pe,
-                    });
+                    base.0.extend_from_iter(head.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()));
                 }
+                let Some(inner) = s.get(open + 1..close) else { return };
+                // The entry's start is already relative to the whole tree.
+                let inner_base_off = entry.rest_start + (rest.len() - trimmed.len()) + open + 1;
+                let mut part_start = 0usize;
+                let mut depth = 0u32;
+                parts.0.clear();
+                for (idx, b) in inner.bytes().enumerate() {
+                    match b {
+                        b'{' => depth = depth.saturating_add(1),
+                        b'}' => depth = depth.saturating_sub(1),
+                        b',' if depth == 0 => {
+                            with alloc = scratch { parts.0.push((part_start, idx)) };
+                            part_start = idx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                with alloc = scratch { parts.0.push((part_start, inner.len())) };
+                for &(ps, pe) in parts.0.iter().rev() {
+                    with alloc = scratch {
+                        stack.0.push(UseTreeEntry {
+                            prefix: Covariant::new(Vec::from_slice(base.0.as_slice()), alloc),
+                            rest_start: inner_base_off + ps,
+                            rest_end: inner_base_off + pe,
+                        });
+                    }
+                }
+                continue;
             }
-            continue;
         }
 
         // Leaf: `a::b::C` or `a::b::C as Alias` or `self` or `self as Alias`.
@@ -1588,7 +1586,7 @@ fn expand_use_tree<'src, 'mem>(
             None => (s, None),
         };
         let mut full = entry.prefix;
-        for seg in path_part.split("::").map(str::trim).filter(|p| !p.is_empty()) {
+        for seg in path_part.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()) {
             if seg != "self" {
                 with alloc = scratch { full.push(seg) };
             }
@@ -1664,11 +1662,11 @@ fn unquote_basic_str(raw: &str) -> &str {
     if let Some(rest) = raw.strip_prefix('r') {
         let hashes = rest.bytes().take_while(|&b| b == b'#').count();
         if rest.as_bytes().get(hashes) == Some(&b'"') {
-            let after_open = &rest[hashes + 1..];
-            if let Some(end_quote) = after_open.len().checked_sub(hashes + 1)
-                && after_open.as_bytes().get(end_quote) == Some(&b'"')
-            {
-                return &after_open[..end_quote];
+            let Some(after_open) = rest.get(hashes + 1..) else { return raw };
+            if let Some(end_quote) = after_open.len().checked_sub(hashes + 1) {
+                if after_open.as_bytes().get(end_quote) == Some(&b'"') {
+                    return after_open.get(..end_quote).unwrap_or(raw);
+                }
             }
         }
     }
@@ -1715,7 +1713,7 @@ fn is_ident_cont(b: u8) -> bool {
 }
 
 fn skip_spaces(bytes: &[u8], mut i: usize, end: usize) -> Option<usize> {
-    while i < end && bytes[i].is_ascii_whitespace() {
+    while i < end && bytes.get(i)?.is_ascii_whitespace() {
         i += 1;
     }
     (i < end).then_some(i)
@@ -1724,10 +1722,10 @@ fn skip_spaces(bytes: &[u8], mut i: usize, end: usize) -> Option<usize> {
 fn skip_block_comment(bytes: &[u8], mut i: usize, end: usize) -> usize {
     let mut depth = 0u32;
     while i + 1 < end {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if bytes.get(i..i + 2) == Some(b"/*") {
             depth = depth.saturating_add(1);
             i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+        } else if bytes.get(i..i + 2) == Some(b"*/") {
             depth = depth.saturating_sub(1);
             i += 2;
             if depth == 0 {
@@ -1743,11 +1741,12 @@ fn skip_block_comment(bytes: &[u8], mut i: usize, end: usize) -> usize {
 fn skip_quoted(bytes: &[u8], mut i: usize, end: usize, quote: u8) -> usize {
     i += 1;
     while i < end {
-        if bytes[i] == b'\\' {
+        let Some(&b) = bytes.get(i) else { return end };
+        if b == b'\\' {
             i = (i + 2).min(end);
             continue;
         }
-        if bytes[i] == quote {
+        if b == quote {
             return i + 1;
         }
         i += 1;
@@ -1765,7 +1764,7 @@ fn try_skip_raw_string(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
     }
     i += 1;
     let mut hashes = 0usize;
-    while i < end && bytes[i] == b'#' {
+    while i < end && *bytes.get(i)? == b'#' {
         hashes += 1;
         i += 1;
     }
@@ -1774,7 +1773,7 @@ fn try_skip_raw_string(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
     }
     i += 1;
     while i < end {
-        if bytes[i] == b'"' {
+        if *bytes.get(i)? == b'"' {
             let mut matched = 0usize;
             while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
                 matched += 1;
@@ -1798,7 +1797,7 @@ fn skip_char_or_lifetime(bytes: &[u8], start: usize, end: usize) -> usize {
     }
     // Lifetime `'ident`
     let mut i = start + 1;
-    while i < end && is_ident_cont(bytes[i]) {
+    while i < end && bytes.get(i).copied().is_some_and(is_ident_cont) {
         i += 1;
     }
     i
@@ -1835,11 +1834,27 @@ fn is_generic_method_name(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, ContextFile, InspectTarget, LineRange, OwnString, SemanticStatus, Vec, ViewOpts,
+        collect_import_hints, expand_use_tree, guard, inspect_file_view, render_llm_json, render_llm_view,
+    };
     use crate::front2::inspect::RUST_2024;
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn nested_use_tree_counts_each_group_offset_once() {
+        let alloc = test_alloc();
+        let mut bindings = guard(Vec::new(), alloc);
+        expand_use_tree("root::{a,  child::{item as alias, self}}", &mut bindings.0, alloc);
+        let [a, item, child] = bindings.0.as_slice() else { panic!("expected three use bindings") };
+        assert_eq!(a.path.as_slice(), &["root", "a"]);
+        assert_eq!(item.path.as_slice(), &["root", "child", "item"]);
+        assert_eq!(item.alias, "alias");
+        assert_eq!(child.path.as_slice(), &["root", "child"]);
+        assert_eq!(child.alias, "child");
     }
 
     #[test]
@@ -1884,17 +1899,19 @@ pub fn step_once(limit: Deadline, now: u64) -> bool {
             crate_name: "my_core",
             text: dep_src,
         }];
-        let view = inspect_file_view(
-            "crates/app/src/sched.rs",
-            main_src,
-            RUST_2024,
-            InspectTarget::Lines(LineRange { start: 4, end: 8 }),
-            &ctx,
-            ViewOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect_file_view");
+        let view = crate::must_ok(
+            inspect_file_view(
+                "crates/app/src/sched.rs",
+                main_src,
+                RUST_2024,
+                InspectTarget::Lines(LineRange { start: 4, end: 8 }),
+                &ctx,
+                ViewOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect_file_view",
+        );
 
         assert_eq!(view.view_range, LineRange { start: 4, end: 8 });
         assert_eq!(view.module_doc.as_ref().map(OwnString::as_str), Some("Driver scheduler module."));
@@ -1931,17 +1948,19 @@ fn bump(v: u32) -> u32 {
     twice + 1
 }
 ";
-        let view = inspect_file_view(
-            "src/lib.rs",
-            src,
-            RUST_2024,
-            InspectTarget::Item("bump"),
-            &[],
-            ViewOpts::default(),
-            alloc,
-            alloc,
-        )
-        .expect("inspect bump");
+        let view = crate::must_ok(
+            inspect_file_view(
+                "src/lib.rs",
+                src,
+                RUST_2024,
+                InspectTarget::Item("bump"),
+                &[],
+                ViewOpts::default(),
+                alloc,
+                alloc,
+            ),
+            "inspect bump",
+        );
 
         assert!(matches!(view.semantic_status, SemanticStatus::Complete { checked: 1 }));
         assert!(view.hints.iter().any(|h| h.label.as_str() == ": u32"), "hints: {:?}", view.hints);

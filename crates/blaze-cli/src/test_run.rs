@@ -350,10 +350,10 @@ pub(crate) enum RunError {
     /// A wait was asked with nothing owed.
     NothingOwed,
     /// The suite was ended with runs still out.
-    EndWithRuns { suite: SuiteId, runs: u32 },
+    EndWithRuns { suite: SuiteId, runs: usize },
     /// The zygote exited (or its channel ended and it exited) with runs not answered, or with a
     /// failing status after the suite was over. `first`: the lowest row still out, and its test.
-    ZygoteDied { suite: SuiteId, status: Option<ZygoteExit>, waiting: u32, first: Option<(u32, TestId)> },
+    ZygoteDied { suite: SuiteId, status: Option<ZygoteExit>, waiting: usize, first: Option<(u32, TestId)> },
     /// The zygote did not say it was ready within [`START_DEADLINE`]; it was killed.
     ZygoteNotReady { suite: SuiteId, waited: Nanos },
     /// The zygote did not answer a run within its allowance and [`ANSWER_SLACK`]; it was killed.
@@ -611,7 +611,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     /// At [`Effect::Done`]: the last zygote is told the suite is over and waited for (bounded).
     pub(crate) fn finish(&mut self) -> Result<(), RunError> {
         if let (Some(suite), false) = (self.suite, self.owed.is_empty() && self.flights.is_empty()) {
-            return Err(RunError::EndWithRuns { suite, runs: (self.owed.len() + self.flights.len()) as u32 });
+            return Err(RunError::EndWithRuns { suite, runs: self.owed.len() + self.flights.len() });
         }
         self.end_zygote()
     }
@@ -717,7 +717,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
 
     fn died(&self, suite: SuiteId) -> RunError {
         let first = self.flights.iter().min_by_key(|flight| flight.row).map(|flight| (flight.row, flight.test));
-        RunError::ZygoteDied { suite, status: self.exited.map(|(status, _)| status), waiting: self.flights.len() as u32, first }
+        RunError::ZygoteDied { suite, status: self.exited.map(|(status, _)| status), waiting: self.flights.len(), first }
     }
 
     /// The earliest bound the runner keeps.
@@ -810,7 +810,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                         let deadline = self.flights.iter().find(|flight| flight.row == end.row).map_or(u64::MAX, |flight| flight.deadline.0);
                         (2, deadline, end.row)
                     }
-                    _ => (1, 0, end.row),
+                    How::Reported(_) | How::Signal { .. } | How::NoReport { .. } => (1, 0, end.row),
                 },
                 Heard::NotRun { row, .. } => (1, 0, row),
                 Heard::Closed => (3, 0, 0),
@@ -830,7 +830,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             match heard {
                 Heard::Ready => match self.phase {
                     Phase::Starting { .. } => self.phase = Phase::Ready { at: now },
-                    _ => return Err(RunError::ReadyTwice { suite }),
+                    Phase::Idle | Phase::Ready { .. } | Phase::Cannot(_) | Phase::Ending { .. } => return Err(RunError::ReadyTwice { suite }),
                 },
                 Heard::Ended(end @ ChildEnd { how: How::TimedOut { after }, .. }) => {
                     let Some(flight) = self.flights.iter_mut().find(|f| f.row == end.row && !f.expired) else {
@@ -912,11 +912,9 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                 .filter(|flight| !flight.expired && now >= answer_due(at, flight, budget, self.zygotes.parked(flight.row)))
                 .min_by_key(|flight| flight.row)
                 .map(|flight| RunError::ZygoteSilent { suite, row: flight.row, test: flight.test }),
-            _ => None,
+            Phase::Idle | Phase::Starting { .. } | Phase::Cannot(_) | Phase::Ending { .. } => None,
         };
-        if let (None, Some((_, at)), false) = (&due, self.exited, self.closed)
-            && now >= at.after(CHANNEL_GRACE)
-        {
+        if let (None, Some(_), false) = (&due, self.exited.filter(|(_, at)| now >= at.after(CHANNEL_GRACE)), self.closed) {
             due = Some(RunError::ChannelHeld { suite });
         }
         match due {
@@ -941,7 +939,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             return Ok(());
         }
         if !self.flights.is_empty() {
-            return Err(RunError::EndWithRuns { suite, runs: self.flights.len() as u32 });
+            return Err(RunError::EndWithRuns { suite, runs: self.flights.len() });
         }
         if self.exited.is_some() || self.closed {
             // It exited, or let its channel go, before it was told the suite was over.
@@ -1070,7 +1068,7 @@ mod tests;
 
 #[cfg(test)]
 mod host_sandbox_tests {
-    use super::*;
+    use super::{Alloc, Config, Effect, Heard, Host, Nanos, RunError, Runner, Start, SuiteId, TestId, Zygotes};
     use crate::test_loop::CannotRun;
 
     /// Counts how many times `Runner` starts a suite zygote on a given `Host`.

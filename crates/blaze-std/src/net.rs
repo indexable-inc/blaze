@@ -36,6 +36,7 @@ pub use datagrams::{Datagrams, DatagramsOrAccept, RecvArm};
 mod socket_addr;
 pub use socket_addr::AddrOfError;
 
+use crate::int::Cast;
 use crate::{
     Plant, Stopped,
     budget::{Budget, Over},
@@ -90,21 +91,8 @@ impl fmt::Display for Addr {
     }
 }
 
-/// Hosts and ports, checked as they are made: blaze-url's, their one home (rule
-/// one-concept-one-home), here under bstd's names. [`crate::host!`] checks a literal as the
-/// crate compiles with [`check_literal`].
+/// Hosts and ports checked by blaze-url.
 pub use blaze_url::host::{HOST_MOST, HostPort, HostPortError, HostPortWhy, check_literal, refused, refused_host};
-
-/// A [`HostPort`] from a string literal, checked as the crate compiles:
-/// `host!("api.stripe.com:443")`. A bad literal (`host!("a..b:443")`) is a compile error
-/// saying why.
-#[macro_export]
-macro_rules! host {
-    ($raw:literal) => {{
-        const _: () = $crate::net::check_literal($raw);
-        $crate::net::HostPort::parse($raw).expect("a host! literal was checked as the crate compiled")
-    }};
-}
 
 /// Which addresses a [`Net`] may reach one way.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount or a copy
@@ -510,8 +498,8 @@ impl Listener {
         let (io, tag) = (listening.io.clone(), listening.tag);
         let _ = io.submit(|_| Effect::Unlisten { tag });
         let most = io.limits().close_most;
-        let mut accepted = 0;
-        while accepted <= most {
+        let mut accepted = 0usize;
+        loop {
             let done = match cx.wait(&io, tag, Ends::Stream) {
                 Ok(done) => done,
                 Err(stopped) => {
@@ -522,9 +510,13 @@ impl Listener {
             match done {
                 Done::Unlistened => return Ok(()),
                 Done::Accepted { conn } => {
-                    accepted += 1;
                     let hangup = io.submit(|tag| Effect::Hangup { conn, tag });
                     io.forget(hangup, Ends::Once);
+                    if accepted == most {
+                        accepted = accepted.saturating_add(1);
+                        break;
+                    }
+                    accepted += 1;
                 }
                 done => return Err(unexpected(NetOp::Close, &self.at, done)),
             }
@@ -579,7 +571,7 @@ impl<'buf> pending::Complete<'buf> for WriteFrom<'buf> {
             WriteFrom::InFlight { peer, budget, asked, after } => match done {
                 Ok(Done::Sent(_)) => match budget {
                     Some(budget) if after => budget.take(asked).map_err(|over| error(NetOp::Send, peer, NetKind::OverLimit(over))),
-                    _ => Ok(()),
+                    Some(_) | None => Ok(()),
                 },
                 Ok(done) => Err(unexpected(NetOp::Send, peer, done)),
                 Err(stopped) => Err(error(NetOp::Send, peer, NetKind::Stopped(stopped))),
@@ -601,22 +593,22 @@ impl<'buf> pending::Complete<'buf> for ReadInto<'buf> {
         match self {
             ReadInto::Refused(err) => Err(err),
             ReadInto::InFlight { peer, budget, most } => match done {
-                Ok(Done::Read(bytes)) if bytes.len() <= most => {
+                Ok(Done::Read(bytes)) if bytes.len() <= most && bytes.len() <= into.len() => {
                     into[..bytes.len()].copy_from_slice(&bytes);
                     if let Some(budget) = budget {
-                        budget.give_back((most - bytes.len()) as u64);
+                        budget.give_back(Cast::<usize, u64>::widen(most - bytes.len()));
                     }
                     Ok(bytes.len())
                 }
                 Ok(done) => {
                     if let Some(budget) = budget {
-                        budget.give_back(most as u64);
+                        budget.give_back(Cast::<usize, u64>::widen(most));
                     }
                     Err(unexpected(NetOp::Recv, peer, done))
                 }
                 Err(stopped) => {
                     if let Some(budget) = budget {
-                        budget.give_back(most as u64);
+                        budget.give_back(Cast::<usize, u64>::widen(most));
                     }
                     Err(error(NetOp::Recv, peer, NetKind::Stopped(stopped)))
                 }
@@ -651,13 +643,13 @@ impl Conn {
     pub fn write_from<'buf>(&'buf self, from: &'buf [u8]) -> Pending<'buf, WriteFrom<'buf>> {
         let conn = self.link.conn;
         let peer = &self.peer;
-        let asked = from.len() as u64;
+        let asked = Cast::<usize, u64>::widen(from.len());
         // The planted bug of the budget tests: the limit is looked at once the bytes are gone.
         let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
         let short = match budget {
             Some(budget) if !after => budget.take(asked).err(),
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some(short) = short {
             return pending::refused(&self.link.io, "bstd::net write_from", WriteFrom::Refused(error(NetOp::Send, peer, NetKind::OverLimit(short))));
@@ -682,18 +674,25 @@ impl Conn {
     pub fn send_vectored(&self, cx: &Cx, parts: &[&[u8]]) -> Result<(), NetError> {
         cx.stopped_by(self.link.io.now())
             .map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let asked = total as u64;
+        let out_of_memory = |asked| error(NetOp::Send, &self.peer, NetKind::Stopped(
+            Stopped::OutOfMemory { arena: "bstd::net send_vectored", asked },
+        ));
+        let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
+            .ok_or_else(|| out_of_memory(usize::MAX))?;
+        let asked = Cast::<usize, u64>::widen(total);
         let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
-        if let Some(budget) = budget
-            && !after
-            && let Err(short) = budget.take(asked)
-        {
-            return Err(error(NetOp::Send, &self.peer, NetKind::OverLimit(short)));
+        if let Some(budget) = budget.filter(|_| !after) {
+            budget.take(asked).map_err(|short| error(NetOp::Send, &self.peer, NetKind::OverLimit(short)))?;
         }
         // alloc: the effect's bytes, filled once directly from `parts`.
-        let mut bytes = Vec::with_capacity(total);
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(total).is_err() {
+            if let Some(budget) = budget.filter(|_| !after) {
+                budget.give_back(asked);
+            }
+            return Err(out_of_memory(total));
+        }
         for part in parts {
             bytes.extend_from_slice(part);
         }
@@ -722,8 +721,8 @@ impl Conn {
         if let Some(budget) = budget {
             most = most.min(usize::try_from(budget.left()).unwrap_or(usize::MAX));
             let short = match most {
-                0 if !into.is_empty() => Some(budget.over(into.len() as u64)),
-                _ => budget.take(most as u64).err(),
+                0 if !into.is_empty() => Some(budget.over(Cast::<usize, u64>::widen(into.len()))),
+                _ => budget.take(Cast::<usize, u64>::widen(most)).err(),
             };
             if let Some(short) = short {
                 let over = error(NetOp::Recv, peer, NetKind::OverLimit(short));
@@ -747,8 +746,8 @@ impl Conn {
         if let Some(budget) = budget {
             ask = ask.min(usize::try_from(budget.left()).unwrap_or(usize::MAX));
             let short = match ask {
-                0 if most > 0 => Some(budget.over(most as u64)),
-                _ => budget.take(ask as u64).err(),
+                0 if most > 0 => Some(budget.over(Cast::<usize, u64>::widen(most))),
+                _ => budget.take(Cast::<usize, u64>::widen(ask)).err(),
             };
             if let Some(short) = short {
                 return Err(error(NetOp::Recv, peer, NetKind::OverLimit(short)));
@@ -759,7 +758,7 @@ impl Conn {
         match done {
             Ok(Done::Read(bytes)) if bytes.len() <= ask => {
                 if let Some(budget) = budget {
-                    budget.give_back((ask - bytes.len()) as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask - bytes.len()));
                 }
                 let n = bytes.len();
                 into.try_extend(&bytes).map_err(stopped)?;
@@ -767,19 +766,19 @@ impl Conn {
             }
             Ok(Done::Broken { error: why, .. }) => {
                 if let Some(budget) = budget {
-                    budget.give_back(ask as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask));
                 }
                 Err(error(NetOp::Recv, peer, NetKind::Driver(why.0)))
             }
             Ok(other) => {
                 if let Some(budget) = budget {
-                    budget.give_back(ask as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask));
                 }
                 Err(unexpected(NetOp::Recv, peer, other))
             }
             Err(why) => {
                 if let Some(budget) = budget {
-                    budget.give_back(ask as u64);
+                    budget.give_back(Cast::<usize, u64>::widen(ask));
                 }
                 Err(stopped(why))
             }
@@ -791,12 +790,16 @@ impl Conn {
     #[blaze::consumes]
     pub fn finish(mut self, cx: &Cx) -> Result<(), NetError> {
         self.unfinished.finished();
-        self.link.open = false;
         let conn = self.link.conn;
+        // Io::call skips its closure if already stopped. Leave Drop armed in that case.
+        let open = &mut self.link.open;
         let done = self
             .link
             .io
-            .call(cx, |tag| Effect::Hangup { conn, tag })
+            .call(cx, |tag| {
+                *open = false;
+                Effect::Hangup { conn, tag }
+            })
             .map_err(|stopped| error(NetOp::Finish, &self.peer, NetKind::Stopped(stopped)))?;
         match done {
             Done::HungUp => Ok(()),

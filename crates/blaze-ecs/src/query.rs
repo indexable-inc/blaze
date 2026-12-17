@@ -1,8 +1,8 @@
 //! Declarative Flecs 4.2 queries, incremental [`CachedQuery`], wildcard & `Any` pair matching,
 //! `Parent` & `ChildOf` cascade ordering, `group_by` partitioning, and change-detection filters.
 
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Arena, Bump, DropWith};
+use blaze_own::cap;
+use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
 use super::id::{ComponentId, Entity, Id, TableId};
@@ -22,7 +22,7 @@ pub enum QueryTerm {
 /// `changed_since` filtering. Zero stored allocator bytes.
 #[blaze::linear]
 pub struct QuerySpec {
-    pub(crate) terms: CapVec<QueryTerm>,
+    pub(crate) terms: cap::Vec<QueryTerm>,
     pub(crate) cascade_rel: Option<Entity>,
     pub(crate) cascade_parent: bool,
     pub(crate) group_by_rel: Option<Entity>,
@@ -36,7 +36,7 @@ impl QuerySpec {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            terms: CapVec::new(),
+            terms: cap::Vec::new(),
             cascade_rel: None,
             cascade_parent: false,
             group_by_rel: None,
@@ -226,21 +226,33 @@ impl QuerySpec {
     /// Consume and extract the inner terms vector (for constructing a `Monitor`).
     #[inline]
     #[blaze::consumes]
-    pub(crate) fn into_parts(self) -> (CapVec<QueryTerm>, bool) {
+    pub(crate) fn into_parts(self) -> (cap::Vec<QueryTerm>, bool) {
         let Self { terms, include_prefabs, .. } = self;
         (terms, include_prefabs)
     }
 
-    free_with_alloc!('_, "Free the backing term buffer via `using alloc: Alloc<'_>`.");
+    /// Free the backing term buffer via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] QuerySpec { terms });
+impl<C: crate::guarded::Release> DropWith<C> for QuerySpec {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { terms, .. } = self;
+        cx.buffer(terms);
+    }
+}
 
-/// Incrementally cached archetype query (zero stored allocator bytes).
+/// Incrementally cached archetype query for a single world (zero stored allocator bytes).
 #[blaze::linear]
 pub struct CachedQuery {
     spec: QuerySpec,
-    matched_tables: CapVec<TableId>,
+    matched_tables: cap::Vec<TableId>,
     last_table_count: usize,
 }
 
@@ -248,7 +260,7 @@ impl CachedQuery {
     /// Construct a new cached query wrapping `spec`.
     #[inline]
     pub const fn new(#[blaze::consumes] spec: QuerySpec) -> Self {
-        Self { spec, matched_tables: CapVec::new(), last_table_count: 0 }
+        Self { spec, matched_tables: cap::Vec::new(), last_table_count: 0 }
     }
 
     /// Access the underlying query specification.
@@ -279,27 +291,42 @@ impl CachedQuery {
         any: Entity,
     ) -> Result<usize, EcsError>
     using alloc: Alloc<'_> {
-        if self.last_table_count >= tables.len() {
-            return Ok(0);
+        if self.last_table_count > tables.len() {
+            self.matched_tables.clear();
+            self.last_table_count = 0;
         }
-        let new_slice = tables.get(self.last_table_count..).unwrap_or(&[]);
-        let scanned = new_slice.len();
-        for table in new_slice {
+        let new_tables = tables.iter().skip(self.last_table_count);
+        let scanned = new_tables.len();
+        for table in new_tables {
             if self.spec.matches_table(table, prefab_tag, wildcard, any) {
                 self.matched_tables.try_push(table.id()).map_err(|r| EcsError::Alloc(r.why))?;
             }
+            // Commit each inspected table so retries cannot append duplicate matches.
+            self.last_table_count += 1;
         }
-        self.last_table_count = tables.len();
         Ok(scanned)
     }
 
-    free_with_alloc!('_, "Free backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] CachedQuery { spec, matched_tables });
+impl<C: crate::guarded::Release> DropWith<C> for CachedQuery {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { spec, matched_tables, .. } = self;
+        spec.drop_with(cx);
+        cx.buffer(matched_tables);
+    }
+}
 
 /// One deterministic group partition emitted by Flecs 4.2 `group_by` queries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct QueryGroup {
     /// Group key entity (`Entity::NULL` for entities without a target for the `group_by` relation).
     pub group_key: Entity,
@@ -312,8 +339,8 @@ pub struct QueryGroup {
 /// CSR-packed `group_by` query result (zero nested `Vec<Vec<T>>`, zero stored allocator bytes).
 #[blaze::linear]
 pub struct GroupedEntities {
-    pub groups: CapVec<QueryGroup>,
-    pub entities: CapVec<Entity>,
+    pub groups: cap::Vec<QueryGroup>,
+    pub entities: cap::Vec<Entity>,
 }
 
 impl GroupedEntities {
@@ -323,7 +350,20 @@ impl GroupedEntities {
         self.entities.as_slice().get(group.start..group.end).unwrap_or(&[])
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] GroupedEntities { groups, entities });
+impl<C: crate::guarded::Release> DropWith<C> for GroupedEntities {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { groups, entities, .. } = self;
+        cx.buffer(groups);
+        cx.buffer(entities);
+    }
+}

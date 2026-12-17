@@ -45,16 +45,20 @@ struct Host {
 
 fn linker(engine: &Engine) -> wasmtime::Result<Linker<Host>> {
     let mut linker = Linker::new(engine);
-    linker.func_wrap("host", "log", |mut caller: Caller<'_, Host>, at: i32, len: i32| {
+    linker.func_wrap("host", "log", |mut caller: Caller<'_, Host>, at: i32, len: i32| -> wasmtime::Result<()> {
         let memory = caller.get_export("memory").and_then(|it| it.into_memory());
-        let Some(memory) = memory else { return };
+        let memory = memory.ok_or_else(|| wasmtime::Error::msg("no memory"))?;
         let (bytes, host) = memory.data_and_store_mut(&mut caller);
-        let text = &bytes[at as usize..(at + len) as usize];
+        let start = usize::try_from(at)?;
+        let end = start.checked_add(usize::try_from(len)?).ok_or_else(|| wasmtime::Error::msg("log range overflow"))?;
+        let text = bytes.get(start..end).ok_or_else(|| wasmtime::Error::msg("log outside memory"))?;
         host.logged.push(String::from_utf8_lossy(text).into_owned());
+        Ok(())
     })?;
     linker.func_wrap("host", "mix", |mut caller: Caller<'_, Host>, value: i64| -> i64 {
         caller.data_mut().mixed += 1;
-        (value as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(7) as i64
+        let mixed = u64::from_ne_bytes(value.to_ne_bytes()).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(7);
+        i64::from_ne_bytes(mixed.to_ne_bytes())
     })?;
     Ok(linker)
 }
@@ -71,7 +75,7 @@ fn trap(result: wasmtime::Result<impl std::fmt::Debug>) -> String {
 
 fn run(instance: &Instance, store: &mut Store<Host>, rounds: u32) -> wasmtime::Result<()> {
     let fib = instance.get_typed_func::<i32, i64>(&mut *store, "fib")?;
-    for n in [0, 1, 10, 24 + rounds as i32] {
+    for n in [0, 1, 10, 24 + i32::from_ne_bytes(rounds.to_ne_bytes())] {
         println!("fib({n}) = {}", fib.call(&mut *store, n)?);
     }
     let greet = instance.get_typed_func::<(), ()>(&mut *store, "greet")?;
@@ -87,7 +91,8 @@ fn run(instance: &Instance, store: &mut Store<Host>, rounds: u32) -> wasmtime::R
     let grow = instance.get_typed_func::<i32, i32>(&mut *store, "grow")?;
     println!("grow: {} then {} then {}", grow.call(&mut *store, 3)?, grow.call(&mut *store, 1)?, grow.call(&mut *store, 70_000)?);
     let memory = instance.get_memory(&mut *store, "memory").ok_or_else(|| wasmtime::Error::msg("no memory"))?;
-    println!("memory is {} bytes, byte 5 is {}", memory.data_size(&*store), memory.data(&*store)[5]);
+    let byte = memory.data(&*store).get(5).ok_or_else(|| wasmtime::Error::msg("missing byte 5"))?;
+    println!("memory is {} bytes, byte 5 is {}", memory.data_size(&*store), byte);
     let divide = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "divide")?;
     println!("divide: {}", trap(divide.call(&mut *store, (7, -2))));
     println!("divide by zero: {}", trap(divide.call(&mut *store, (7, 0))));
@@ -98,7 +103,8 @@ fn run(instance: &Instance, store: &mut Store<Host>, rounds: u32) -> wasmtime::R
     let floats = instance.get_func(&mut *store, "floats").ok_or_else(|| wasmtime::Error::msg("no floats"))?;
     let mut results = [Val::I32(0), Val::I32(0)];
     floats.call(&mut *store, &[Val::F64(2.0f64.to_bits()), Val::F32(1.0f32.to_bits())], &mut results)?;
-    println!("floats: {:?} {:?}", results[0].f64(), results[1].f32());
+    let [first, second] = results;
+    println!("floats: {:?} {:?}", first.f64(), second.f32());
     println!("deep recursion: {}", trap(fib.call(&mut *store, -1)).len() > 0);
     let spin = instance.get_typed_func::<(), ()>(&mut *store, "spin")?;
     store.set_fuel(1_000_000)?;

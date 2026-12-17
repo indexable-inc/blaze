@@ -130,9 +130,7 @@ impl App {
             return;
         }
         let keep = self.drag.restore.or(self.side_w);
-        if self.persist
-            && let Some(v) = keep
-        {
+        if let Some(v) = keep.filter(|_| self.persist) {
             crate::prefs::set("sidebar_width", blaze_data::value!(in self.shared; v), self.shared);
         }
         self.poke();
@@ -141,10 +139,7 @@ impl App {
     /// One frame: the window's shift springs back once let go, and a drag-closed sidebar gets its width back once the
     /// fold has hidden it (or cmd+S brought it back first).
     pub(super) fn step_side_drag(&mut self, dt: f32) {
-        if let Some(v) = self.drag.restore
-            && !self.drag.active()
-            && (self.side_open || self.side_x.x <= 1e-3)
-        {
+        if let Some(v) = self.drag.restore.filter(|_| !self.drag.active() && (self.side_open || self.side_x.x <= 1e-3)) {
             self.drag.restore = None;
             if let Some(side) = self.sidebar() {
                 set_side_width(side, v);

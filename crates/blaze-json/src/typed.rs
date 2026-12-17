@@ -6,9 +6,9 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
-use blaze_own::String;
+use blaze_own::{Alloc, String, cap, planted::NoPlant};
 
-use crate::{Error, Limits, WriteError, WriteOptions, read_in, to_string_in};
+use crate::{Error, Limits, WriteError, WriteOptions, read_in, to_string_in, to_string_planted};
 
 /// Why [`from_slice_in`] made no value: the bytes are no JSON, or the JSON does not fit the type.
 pub enum FromJsonError<A: Allocator> {
@@ -75,14 +75,16 @@ pub fn to_string_of_in<T: ToValue<B> + ?Sized, B: Allocator + Clone>(
     to_string_in(&value.to_value(alloc.clone()), options, alloc)
 }
 
-/// `value` as compact JSON text, keys sorted, in `B`'s default allocator.
-pub fn to_string<T: ToValue<B> + ?Sized, B: Allocator + Clone + Default>(value: &T) -> Result<String<B>, WriteError<B>> {
-    to_string_of_in(value, WriteOptions::COMPACT, B::default())
+/// Compact JSON with sorted keys. Release the result with the same capability.
+pub fn to_string<'a, T: ToValue<Alloc<'a>> + ?Sized>(
+    value: &T,
+) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+    to_string_planted(&value.to_value(alloc), WriteOptions::COMPACT, NoPlant)
 }
 
-/// `value` as JSON text with a two-space indent, keys sorted, in `B`'s default allocator.
-pub fn to_string_pretty<T: ToValue<B> + ?Sized, B: Allocator + Clone + Default>(
+/// Sorted keys and a two-space indent. Release the result with the same capability.
+pub fn to_string_pretty<'a, T: ToValue<Alloc<'a>> + ?Sized>(
     value: &T,
-) -> Result<String<B>, WriteError<B>> {
-    to_string_of_in(value, WriteOptions::PRETTY, B::default())
+) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+    to_string_planted(&value.to_value(alloc), WriteOptions::PRETTY, NoPlant)
 }

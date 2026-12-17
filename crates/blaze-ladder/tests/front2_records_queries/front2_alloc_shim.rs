@@ -49,6 +49,7 @@
 //! ignores a `#[global_allocator]` fails the second test.
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -139,7 +140,7 @@ fn run_refusal(text: &str) -> Option<String> {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the program's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the program's frame");
     match Front2Program::new(&names, &frame, &files, blaze_own::Alloc::global()) {
         Ok(_) => None,
         Err(e) => Some(format!("{e}")),
@@ -166,14 +167,14 @@ fn a_call_of_rust_alloc_binds_the_default() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();
     assert!(left.is_empty(), "front2 tables every fn the walk reaches; left out: {left:?}");
     let rows: Vec<(String, bool, FnKind, String)> = (0..program.fn_count())
         .map(|i| {
-            let f = program.function(i);
+            let f = program.function(i).must("indexed function row");
             (f.path.to_string(), f.body.is_some(), f.kind, f.symbol.to_string())
         })
         .collect();
@@ -208,7 +209,7 @@ fn a_call_of_rust_alloc_binds_the_default() {
 /// static..): ..` and `test a_global_allocator_is_refused_by_name ... ok`
 #[test]
 fn a_global_allocator_is_refused_by_name() {
-    let refusal = run_refusal(&[HEAD, DEFAULTS, OWN, MAIN].concat()).expect("a program with its own global allocator is refused");
+    let refusal = run_refusal(&[HEAD, DEFAULTS, OWN, MAIN].concat()).must("a program with its own global allocator is refused");
     println!("OWN ALLOCATOR: {refusal}");
     assert!(refusal.contains("`#[global_allocator]` static"), "{refusal}");
     assert!(refusal.contains("MINE"), "the static is named: {refusal}");
@@ -365,14 +366,14 @@ fn a_global_allocator_binds_its_expansion() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
     let left: Vec<String> = left_out.iter().map(|(f, class)| format!("{f}: {class}")).collect();
     assert!(left.is_empty(), "front2 tables every fn the walk reaches, the expansion's included; left out: {left:?}");
     let rows: Vec<(String, bool, FnKind, String)> = (0..program.fn_count())
         .map(|i| {
-            let f = program.function(i);
+            let f = program.function(i).must("indexed function row");
             (f.path.to_string(), f.body.is_some(), f.kind, f.symbol.to_string())
         })
         .collect();

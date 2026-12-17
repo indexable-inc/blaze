@@ -80,7 +80,7 @@ impl Errno {
             Errno::SPIPE => "ESPIPE",
             Errno::XDEV => "EXDEV",
             Errno::NOTCAPABLE => "ENOTCAPABLE",
-            _ => return None,
+            Errno(_) => return None,
         })
     }
 }
@@ -95,6 +95,19 @@ pub enum Filetype {
     Directory = 3,
     RegularFile = 4,
     SymbolicLink = 7,
+}
+
+impl Filetype {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::BlockDevice => 1,
+            Self::CharacterDevice => 2,
+            Self::Directory => 3,
+            Self::RegularFile => 4,
+            Self::SymbolicLink => 7,
+        }
+    }
 }
 
 /// Descriptor type and granted rights.
@@ -185,12 +198,22 @@ pub type Answer<T> = Result<Result<T, Errno>, Stop>;
 pub trait System {
     fn args(&mut self) -> Result<(&[u8], usize), Stop>;
     fn environ(&mut self) -> Result<(&[u8], usize), Stop>;
-    fn clock_res(&mut self, id: u32) -> Answer<u64>;
-    fn clock_time(&mut self, id: u32, fuel_left: Option<u64>) -> Answer<u64>;
-    fn random(&mut self, into: &mut [u8]) -> Result<(), Stop>;
+    // Both sandboxes expose deterministic clocks and entropy.
+    fn clock_res(&mut self, _id: u32) -> Answer<u64> {
+        Ok(Ok(1))
+    }
+    fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
+        Ok(Ok(0))
+    }
+    fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
+        into.fill(0);
+        Ok(())
+    }
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize>;
     fn read(&mut self, fd: u32, into: &mut [u8]) -> Answer<usize>;
-    fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype>;
+    fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
+        Ok(self.fd_stat(fd)?.map(|stat| stat.filetype))
+    }
     fn fd_fdstat(&mut self, fd: u32) -> Answer<Fdstat> {
         Ok(self.fd_filetype(fd)?.map(|filetype| Fdstat {
             filetype,
@@ -198,13 +221,17 @@ pub trait System {
             rights_inheriting: u64::MAX,
         }))
     }
-    fn set_fd_flags(&mut self, fd: u32, flags: u32) -> Answer<()>;
+    fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
+        Ok(Ok(()))
+    }
     fn close(&mut self, fd: u32) -> Answer<()>;
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Answer<u64>;
     fn fd_stat(&mut self, fd: u32) -> Answer<Filestat>;
     fn open(&mut self, at: u32, path: &[u8], how: Open) -> Answer<u32>;
     fn path_stat(&mut self, at: u32, path: &[u8], follow: bool) -> Answer<Filestat>;
-    fn readlink(&mut self, at: u32, path: &[u8]) -> Answer<Vec<u8>>;
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
+        Ok(Err(Errno::INVAL))
+    }
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>>;
     fn poll_oneoff(&mut self) -> Stop;
     fn exit(&mut self, code: u32) -> Stop;
@@ -214,8 +241,24 @@ pub(crate) fn filestat(filetype: Filetype, size: u64) -> Filestat {
     Filestat { dev: 0, ino: 0, filetype, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
 }
 
+pub(crate) fn insert<T>(files: &mut Vec<Option<T>>, opened: T) -> Answer<u32> {
+    let slot = files.iter().position(Option::is_none).unwrap_or(files.len());
+    let Ok(index) = u32::try_from(slot) else { return Ok(Err(Errno::OVERFLOW)) };
+    let Some(fd) = index.checked_add(ROOT_FD + 1) else { return Ok(Err(Errno::OVERFLOW)) };
+    if let Some(empty) = files.get_mut(slot) {
+        *empty = Some(opened);
+    } else {
+        if files.try_reserve(1).is_err() {
+            return Ok(Err(Errno::NOMEM));
+        }
+        files.push(Some(opened));
+    }
+    Ok(Ok(fd))
+}
+
 pub(crate) fn slot_mut<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut Option<T>> {
-    slots.get_mut(fd.checked_sub(ROOT_FD + 1)? as usize)
+    let Ok(at) = usize::try_from(fd.checked_sub(ROOT_FD + 1)?) else { return None };
+    slots.get_mut(at)
 }
 
 pub(crate) fn opened<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut T> {
@@ -223,76 +266,43 @@ pub(crate) fn opened<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut T> {
 }
 
 pub(crate) fn read_bytes(bytes: &[u8], pos: &mut u64, into: &mut [u8]) -> Answer<usize> {
-    let at = (*pos as usize).min(bytes.len());
-    let n = into.len().min(bytes.len() - at);
-    into[..n].copy_from_slice(&bytes[at..at + n]);
-    *pos += n as u64;
+    let Ok(at) = usize::try_from(*pos) else { return Ok(Ok(0)) };
+    let Some(rest) = bytes.get(at..) else { return Ok(Ok(0)) };
+    let n = into.len().min(rest.len());
+    let (Some(dst), Some(src)) = (into.get_mut(..n), rest.get(..n)) else { return Ok(Err(Errno::INVAL)) };
+    dst.copy_from_slice(src);
+    *pos += crate::wire_len(n);
     Ok(Ok(n))
 }
 
 pub(crate) fn seek(pos: &mut u64, size: u64, offset: i64, whence: u32) -> Answer<u64> {
     let base = match whence {
         0 => 0,
-        1 => *pos as i64,
-        2 => size as i64,
+        1 => *pos,
+        2 => size,
         _ => return Ok(Err(Errno::INVAL)),
     };
-    let Some(new) = base.checked_add(offset).filter(|it| *it >= 0) else { return Ok(Err(Errno::INVAL)) };
-    *pos = new as u64;
+    let Ok(base) = i64::try_from(base) else { return Ok(Err(Errno::OVERFLOW)) };
+    let Some(new) = base.checked_add(offset) else { return Ok(Err(Errno::INVAL)) };
+    let Ok(new) = u64::try_from(new) else { return Ok(Err(Errno::INVAL)) };
+    *pos = new;
     Ok(Ok(*pos))
 }
 
-/// Both sandboxes expose deterministic clocks and entropy and hide link targets.
-/// Keep these policies local to their implementations of System.
-macro_rules! sandbox_methods {
-    ($slots:ident) => {
-        fn clock_res(&mut self, _id: u32) -> Answer<u64> {
-            Ok(Ok(1))
-        }
-
-        fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
-            Ok(Ok(0))
-        }
-
-        fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
-            into.fill(0);
-            Ok(())
-        }
-
-        fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
-            Ok(self.fd_stat(fd)?.map(|stat| stat.filetype))
-        }
-
-        fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
-            Ok(Ok(()))
-        }
-
-        fn close(&mut self, fd: u32) -> Answer<()> {
-            let slot = $crate::vfs::slot_mut(&mut self.$slots, fd);
-            Ok(slot.and_then(Option::take).map(|_| ()).ok_or(Errno::BADF))
-        }
-
-        fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
-            Ok(Err(Errno::INVAL))
-        }
-    };
+pub(crate) fn close<T>(slots: &mut [Option<T>], fd: u32) -> Answer<()> {
+    Ok(slot_mut(slots, fd).and_then(Option::take).map(|_| ()).ok_or(Errno::BADF))
 }
-pub(crate) use sandbox_methods;
 
 /// NUL-terminated UTF-8 names accepted by the comptime directory protocol.
 #[cfg(feature = "runtime")]
 pub(crate) fn pack_dir_words(entries: &[(Vec<u8>, Filetype)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, _) in entries {
-        if let Ok(text) = core::str::from_utf8(name)
-            && !text.is_empty()
-            && text != "."
-            && text != ".."
-            && !text.contains('/')
-            && !text.contains('\0')
-        {
-            out.extend_from_slice(text.as_bytes());
-            out.push(0);
+        if let Ok(text) = core::str::from_utf8(name) {
+            if !text.is_empty() && text != "." && text != ".." && !text.contains('/') && !text.contains('\0') {
+                out.extend_from_slice(text.as_bytes());
+                out.push(0);
+            }
         }
     }
     out

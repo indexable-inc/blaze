@@ -8,7 +8,8 @@
 //! (`recursion`, filed at its name, in `f30`'s unit); a `// alloc:` hatch after `f49` (`allocs`,
 //! added by `lints-add`, filed over the comment, in the IMPL's unit, after every child).
 
-use super::*;
+use bstd::int::Int as _;
+use super::{Io, Limits, SimWorld, engine_check_tests, write};
 
 use blaze_drive::Locate;
 use blaze_ids::ContentId;
@@ -122,7 +123,7 @@ fn an_edit_inside_one_method_relints_that_method_alone() {
         (1, 0, 2, 1, 0),
         "the floor: 1 file read, not outlined again (the planner's outline handed over), `f07`'s two ancestors walked for scopes, 1 unit linted, in the file's task: {counts:?}"
     );
-    assert!(counts.bytes_lexed < grown.len() as u64, "less than the file lexed by the passes (each unit's own text once): {counts:?}");
+    assert!(counts.bytes_lexed < grown.len().widen_to::<u64>(), "less than the file lexed by the passes (each unit's own text once): {counts:?}");
     assert_placed(&said_grown, &grown, "a byte more in `f07`");
 
     // (c) A line more in `f07`: both findings one line lower.

@@ -3,9 +3,9 @@
 //! tempo census 14, "diag E0425" (piece e0425-1): `tempo_contracts::contracts::CreateX::..::
 //! deploy_builder` names `BYTECODE` and `tempo_evm::genesis::deploy_permit2` names
 //! `tempo_contracts::Permit2::BYTECODE`, both "cannot find value". alloy-sol-macro-expander
-//! 1.7.3 (expand/contract.rs:52) writes the contract's module with
-//! `#[rustfmt::skip] #[allow(clippy::all)] pub static BYTECODE: .. = ..;`: the only items of a
-//! `sol!` expansion that carry a tool attribute. An expansion's text holds a space between its
+//! 1.7.3 (expand/contract.rs:52) puts `#[rustfmt::skip]` and a Clippy lint attribute on
+//! `pub static BYTECODE`. Only these items in a `sol!` expansion carry a tool attribute.
+//! An expansion's text holds a space between its
 //! tokens, so the attribute's head ([`super::lower::head`]) is `rustfmt :: skip`, and
 //! `Cfg::attr` split it at `::` without trimming: the tool `rustfmt ` (with its space) is no
 //! tool, the attribute became the item's attribute macro (`Attrs::attr_macro`), the item

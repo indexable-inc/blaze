@@ -48,6 +48,19 @@ pub const PARTS: [Part; 7] = [Part::Setup, Part::Lower, Part::Heads, Part::Round
 const MOST_DEPTH: usize = 32;
 
 impl Part {
+    /// Position in [`PARTS`] and the per-part columns of [`Spent`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Setup => 0,
+            Self::Lower => 1,
+            Self::Heads => 2,
+            Self::Rounds => 3,
+            Self::Impls => 4,
+            Self::Borrows => 5,
+            Self::Reads => 6,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Part::Setup => "setup",
@@ -61,7 +74,7 @@ impl Part {
     }
 }
 
-/// What was spent so far, per part (indexed by `Part as usize`).
+/// What was spent so far, per part (indexed by [`Part::index`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Spent {
     pub ns: [u64; PARTS.len()],
@@ -101,7 +114,7 @@ pub fn fact_of_kind(kind: usize) -> blaze_ask::Fact {
         Some("Lang" | "LangPath") => Fact::Lang,
         Some("Const" | "ConstHolds") => Fact::ConstValue,
         Some("Opaque") => Fact::HiddenType,
-        _ => Fact::Head,
+        Some(_) | None => Fact::Head,
     }
 }
 
@@ -111,42 +124,44 @@ impl Spent {
     /// What was spent after `before`.
     pub fn since(&self, before: &Spent) -> Spent {
         let mut out = Spent::default();
-        for i in 0..PARTS.len() {
-            out.ns[i] = self.ns[i] - before.ns[i];
-            out.bytes[i] = self.bytes[i] - before.bytes[i];
-            out.entries[i] = self.entries[i] - before.entries[i];
-        }
+        let delta = |dest: &mut [u64], now: &[u64], then: &[u64]| {
+            for ((slot, &end), &start) in dest.iter_mut().zip(now).zip(then) {
+                *slot = end - start;
+            }
+        };
+        delta(&mut out.ns, &self.ns, &before.ns);
+        delta(&mut out.bytes, &self.bytes, &before.bytes);
+        delta(&mut out.entries, &self.entries, &before.entries);
         out.solve = self.solve.since(&before.solve);
         out.rounds = self.rounds - before.rounds;
         out.too_deep = self.too_deep - before.too_deep;
         out.steps = self.steps - before.steps;
         out.stopped = self.stopped - before.stopped;
         out.stopped_ns = self.stopped_ns - before.stopped_ns;
-        for i in 0..QUESTION_KINDS.len() {
-            out.again_for[i] = self.again_for[i] - before.again_for[i];
-            out.holes[i] = self.holes[i] - before.holes[i];
-        }
+        delta(&mut out.again_for, &self.again_for, &before.again_for);
+        delta(&mut out.holes, &self.holes, &before.holes);
         out.census = self.census.since(&before.census);
         out
     }
 
     /// `other` added in.
     pub fn add(&mut self, other: &Spent) {
-        for i in 0..PARTS.len() {
-            self.ns[i] += other.ns[i];
-            self.bytes[i] += other.bytes[i];
-            self.entries[i] += other.entries[i];
-        }
+        let accumulate = |dest: &mut [u64], src: &[u64]| {
+            for (slot, &value) in dest.iter_mut().zip(src) {
+                *slot += value;
+            }
+        };
+        accumulate(&mut self.ns, &other.ns);
+        accumulate(&mut self.bytes, &other.bytes);
+        accumulate(&mut self.entries, &other.entries);
         self.solve.add(&other.solve);
         self.rounds += other.rounds;
         self.too_deep += other.too_deep;
         self.steps += other.steps;
         self.stopped += other.stopped;
         self.stopped_ns += other.stopped_ns;
-        for i in 0..QUESTION_KINDS.len() {
-            self.again_for[i] += other.again_for[i];
-            self.holes[i] += other.holes[i];
-        }
+        accumulate(&mut self.again_for, &other.again_for);
+        accumulate(&mut self.holes, &other.holes);
         self.census.add(&other.census);
     }
 }
@@ -190,9 +205,11 @@ impl Drop for Entered<'_, '_> {
         if let Some((want, start)) = self.want {
             let took = self.boundary_ns().saturating_sub(start);
             let mut slowest = self.cost.slowest.get();
-            if let Some(at) = slowest.iter().position(|s| s.is_none_or(|(ns, _)| ns < took)) {
-                slowest.copy_within(at..SLOWEST - 1, at + 1);
-                slowest[at] = Some((took, want));
+            if let Some(at) = slowest.iter().position(|s| s.map_or(true, |(ns, _)| ns < took)) {
+                let mut next = Some((took, want));
+                for slot in slowest.iter_mut().skip(at) {
+                    core::mem::swap(slot, &mut next);
+                }
                 self.cost.slowest.set(slowest);
             }
         }
@@ -239,17 +256,17 @@ impl<'g> Cost<'g> {
         let cost = cost?;
         let depth = cost.depth.get();
         let mut spent = cost.spent.get();
-        if depth == MOST_DEPTH {
+        let mut stack = cost.stack.get();
+        let Some(slot) = stack.get_mut(depth) else {
             spent.too_deep += 1;
             cost.spent.set(spent);
             return Some(Entered { cost, counted: false, want: None });
-        }
+        };
         cost.switch();
         let mut spent = cost.spent.get();
-        spent.entries[part as usize] += 1;
+        *spent.entries.get_mut(part.index())? += 1;
         cost.spent.set(spent);
-        let mut stack = cost.stack.get();
-        stack[depth] = part;
+        *slot = part;
         cost.stack.set(stack);
         cost.depth.set(depth + 1);
         Some(Entered { cost, counted: true, want: None })
@@ -270,11 +287,15 @@ impl<'g> Cost<'g> {
     pub fn again(&self, needs: &blaze_typeck::Needs<'_>, gate: &super::super::asks::Gate) {
         let mut spent = self.spent.get();
         if let Some(first) = needs.first {
-            spent.again_for[blaze_typeck::question_kind(first)] += 1;
+            if let Some(count) = spent.again_for.get_mut(blaze_typeck::question_kind(first)) {
+                *count += 1;
+            }
         }
         for &q in needs.missing.iter() {
             let kind = blaze_typeck::question_kind(q);
-            spent.holes[kind] += 1;
+            if let Some(count) = spent.holes.get_mut(kind) {
+                *count += 1;
+            }
             // Every hole is met after entry (round 0's too): an item fact the gate's set names
             // is `Named` (not settled before entry), one it misses is its gap (blaze-ask `After`).
             let need = super::super::asks::need_of_question(q);
@@ -293,12 +314,14 @@ impl<'g> Cost<'g> {
     fn switch(&self) {
         let now = (self.gauge.now_ns(), self.gauge.bytes());
         let (t, b) = self.at.replace(now);
-        let depth = self.depth.get();
-        if depth > 0 {
-            let top = self.stack.get()[depth - 1] as usize;
+        let Some(index) = self.depth.get().checked_sub(1) else { return };
+        if let Some(&part) = self.stack.get().get(index) {
+            let top = part.index();
             let mut spent = self.spent.get();
-            spent.ns[top] += now.0.saturating_sub(t);
-            spent.bytes[top] += now.1.saturating_sub(b);
+            if let (Some(ns), Some(bytes)) = (spent.ns.get_mut(top), spent.bytes.get_mut(top)) {
+                *ns += now.0.saturating_sub(t);
+                *bytes += now.1.saturating_sub(b);
+            }
             self.spent.set(spent);
         }
     }
@@ -306,7 +329,7 @@ impl<'g> Cost<'g> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cell, Cost, Gauge, MOST_DEPTH, Part, Want};
 
     struct Ticks(Cell<u64>);
 
@@ -334,8 +357,8 @@ mod tests {
             let _nested = Cost::enter(Some(&cost), Part::Impls);
         }
         assert_eq!(ticks.0.get(), 4);
-        assert_eq!(cost.spent().ns[Part::Heads as usize], 2);
-        assert_eq!(cost.spent().ns[Part::Impls as usize], 1);
+        assert_eq!(cost.spent().ns[Part::Heads.index()], 2);
+        assert_eq!(cost.spent().ns[Part::Impls.index()], 1);
         assert_eq!(cost.take_slowest()[0], Some((3, want)));
     }
 
@@ -349,6 +372,6 @@ mod tests {
         assert_eq!(cost.take_slowest()[0], Some((1, want)));
         drop(parts);
         assert_eq!(cost.spent().too_deep, 1);
-        assert_eq!(cost.spent().ns[Part::Lower as usize], 2 * MOST_DEPTH as u64 + 1);
+        assert_eq!(cost.spent().ns[Part::Lower.index()], 2 * blaze_own::Int::widen_to::<u64>(MOST_DEPTH) + 1);
     }
 }

@@ -24,8 +24,8 @@ use core::hash::{Hash, Hasher as CoreHasher};
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
 use blaze_ids::extent::{ExtentGraphManifest, ExtentKind, ExtentRef};
 use blaze_own::{
-    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, cap::{CompactVec, String},
-    replace_linear, swap_linear,
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard,
+    cap::{BitCol, CompactVec, String}, replace_linear, swap_linear,
 };
 
 use crate::dedup::{AppHash, GenerationHash, ProfileError, validate_identifier};
@@ -112,16 +112,17 @@ fn side(name: &str, bit: usize) -> usize {
     usize::from((byte >> (7 - bit % 8)) & 1)
 }
 
-fn split_bit(a: &str, b: &str) -> usize {
+fn split_bit(a: &str, b: &str) -> Result<usize, ProfileError> {
     let a = a.as_bytes();
     let b = b.as_bytes();
     for i in 0..a.len().max(b.len()) {
         let xor = a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
         if xor != 0 {
-            return i * 8 + usize::try_from(xor.leading_zeros()).expect("u8 leading zeros");
+            let prefix = usize::try_from(xor.leading_zeros()).map_err(ProfileError::NameBitOverflow)?;
+            return Ok(i * 8 + prefix);
         }
     }
-    KEY_BITS
+    Ok(KEY_BITS)
 }
 
 // Each node commits only to its own ordered metadata. Updating one
@@ -190,7 +191,7 @@ pub struct Bindings<'a, 'id> {
 impl<'a, 'id> Bindings<'a, 'id> {
     #[must_use]
     pub fn len(self) -> usize {
-        self.root.map_or(0, |i| self.nodes[i].len)
+        self.root.and_then(|i| self.nodes.get(i)).map_or(0, |node| node.len)
     }
 
     #[must_use]
@@ -199,19 +200,19 @@ impl<'a, 'id> Bindings<'a, 'id> {
     }
 
     fn hash(self) -> GenerationHash {
-        self.root.map_or_else(empty_generation_hash, |i| self.nodes[i].hash)
+        self.root.and_then(|i| self.nodes.get(i)).map_or_else(empty_generation_hash, |node| node.hash)
     }
 
-    fn first(self, index: usize) -> &'a CommandBinding<'id> {
-        &self.leaves[self.nodes[index].first]
+    fn first(self, index: usize) -> Option<&'a CommandBinding<'id>> {
+        self.leaves.get(self.nodes.get(index)?.first)
     }
 
     fn candidate(self, name: &str) -> Option<&'a CommandBinding<'id>> {
         let mut i = self.root?;
-        while let Some(branch) = self.nodes[i].branch {
-            i = branch.children[side(name, branch.bit)];
+        while let Some(branch) = self.nodes.get(i)?.branch {
+            i = *branch.children.get(side(name, branch.bit))?;
         }
-        Some(self.first(i))
+        self.first(i)
     }
 
     fn lookup(self, name: &str) -> Option<AppHash> {
@@ -223,12 +224,11 @@ impl<'a, 'id> Bindings<'a, 'id> {
     pub fn as_slice(self) -> impl Iterator<Item = &'a CommandBinding<'id>> {
         let mut stack = Frontier::new(self.root);
         core::iter::from_fn(move || {
-            while let Some(i) = stack.top() {
-                stack.pop();
-                if let Some(branch) = self.nodes[i].branch {
-                    stack.descend(branch);
+            while let Some(i) = stack.pop() {
+                if let Some(branch) = self.nodes.get(i)?.branch {
+                    stack.descend(branch)?;
                 } else {
-                    return Some(self.first(i));
+                    return self.first(i);
                 }
             }
             None
@@ -247,21 +247,24 @@ impl<'a, 'id> Bindings<'a, 'id> {
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(a), Some(b)) if a == b => {
-                    old.pop();
-                    new.pop();
+                    old.pop()?;
+                    new.pop()?;
                     continue;
                 }
-                (Some(a), Some(b)) => self.first(a).command_name().cmp(self.first(b).command_name())
-                    .then_with(|| self.nodes[a].branch.map_or(KEY_BITS, |x| x.bit)
-                        .cmp(&self.nodes[b].branch.map_or(KEY_BITS, |x| x.bit))),
+                (Some(a), Some(b)) => {
+                    let left = self.nodes.get(a)?.branch.map_or(KEY_BITS, |x| x.bit);
+                    let right = self.nodes.get(b)?.branch.map_or(KEY_BITS, |x| x.bit);
+                    self.first(a)?.command_name().cmp(self.first(b)?.command_name())
+                        .then_with(|| left.cmp(&right))
+                }
             };
             let mut previous = None;
             if order != Ordering::Greater {
-                let i = old.pop();
-                if let Some(branch) = self.nodes[i].branch {
-                    old.descend(branch);
+                let i = old.pop()?;
+                if let Some(branch) = self.nodes.get(i)?.branch {
+                    old.descend(branch)?;
                 } else {
-                    let leaf = self.first(i);
+                    let leaf = self.first(i)?;
                     if order == Ordering::Less {
                         return Some((leaf.command_name(), None));
                     }
@@ -269,11 +272,11 @@ impl<'a, 'id> Bindings<'a, 'id> {
                 }
             }
             if order != Ordering::Less {
-                let i = new.pop();
-                if let Some(branch) = self.nodes[i].branch {
-                    new.descend(branch);
+                let i = new.pop()?;
+                if let Some(branch) = self.nodes.get(i)?.branch {
+                    new.descend(branch)?;
                 } else {
-                    let leaf = self.first(i);
+                    let leaf = self.first(i)?;
                     if previous != Some(leaf.app_hash) {
                         return Some((leaf.command_name(), Some(leaf.app_hash)));
                     }
@@ -291,26 +294,53 @@ struct Frontier {
 
 impl Frontier {
     fn new(root: Option<usize>) -> Self {
-        let mut stack = [0; KEY_BITS + 1];
-        if let Some(i) = root {
-            stack[0] = i;
-        }
-        Self { stack, len: usize::from(root.is_some()) }
+        Self { stack: [root.unwrap_or(0); KEY_BITS + 1], len: usize::from(root.is_some()) }
     }
 
     fn top(&self) -> Option<usize> {
-        self.len.checked_sub(1).map(|i| self.stack[i])
+        self.stack.get(self.len.checked_sub(1)?).copied()
     }
 
-    fn pop(&mut self) -> usize {
+    fn pop(&mut self) -> Option<usize> {
+        let item = self.top()?;
         self.len -= 1;
-        self.stack[self.len]
+        Some(item)
     }
 
-    fn descend(&mut self, branch: Branch) {
-        self.stack[self.len] = branch.children[1];
-        self.stack[self.len + 1] = branch.children[0];
+    fn descend(&mut self, branch: Branch) -> Option<()> {
+        let [left, right] = branch.children;
+        let [next, top, ..] = self.stack.get_mut(self.len..)? else { return None };
+        *next = right;
+        *top = left;
         self.len += 2;
+        Some(())
+    }
+
+    // Reuse one traversal stack across roots. The caller's mark table
+    // determines which subtrees have already been exhausted.
+    fn visit_leaves(
+        &mut self,
+        root: Option<usize>,
+        nodes: &[Node],
+        mut first_visit: impl FnMut(usize) -> Result<bool, ProfileError>,
+        mut visit: impl FnMut(usize) -> Result<(), ProfileError>,
+    ) -> Result<(), ProfileError> {
+        if self.len != 0 { return Err(ProfileError::WireUnsortedBindings); }
+        if let Some(i) = root {
+            *self.stack.first_mut().ok_or(ProfileError::WireUnsortedBindings)? = i;
+            self.len = 1;
+        }
+        while let Some(i) = self.pop() {
+            if first_visit(i)? {
+                let node = nodes.get(i).ok_or(ProfileError::WireUnsortedBindings)?;
+                if let Some(branch) = node.branch {
+                    self.descend(branch).ok_or(ProfileError::WireUnsortedBindings)?;
+                } else {
+                    visit(node.first)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -398,18 +428,17 @@ pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using al
         }
     }
 
-    let (prefix_len, is_windows_drive) = if bytes[0] == b'/' {
+    let (prefix_len, drive) = if raw.starts_with('/') {
         // Reject literal backslashes inside POSIX paths to avoid cross-platform separator aliasing.
         if bytes.contains(&b'\\') {
             return Err(ProfileError::InvalidPath);
         }
-        (1usize, false)
-    } else if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-    {
-        (3usize, true)
+        (1usize, None)
+    } else if let [letter, b':', b'/' | b'\\', ..] = bytes {
+        if !letter.is_ascii_alphabetic() {
+            return Err(ProfileError::InvalidPath);
+        }
+        (3usize, Some(letter.to_ascii_uppercase()))
     } else {
         if raw == ".." || raw.starts_with("../") || raw.starts_with("..\\") {
             return Err(ProfileError::PathTraversal);
@@ -422,8 +451,8 @@ pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using al
         |s| s.drop_with(alloc),
     );
 
-    if is_windows_drive {
-        let upper = bytes[0].to_ascii_uppercase();
+    let is_windows_drive = drive.is_some();
+    if let Some(upper) = drive {
         out.try_push(char::from(upper))?;
         out.try_push(':')?;
         out.try_push('/')?;
@@ -431,7 +460,7 @@ pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using al
         out.try_push('/')?;
     }
 
-    let rest = &raw[prefix_len..];
+    let rest = raw.get(prefix_len..).ok_or(ProfileError::InvalidPath)?;
     if rest.is_empty() {
         return Ok(LinearGuard::dismiss(out));
     }
@@ -486,13 +515,9 @@ fn validate_canonical_path(canonical: &str) -> Result<(), ProfileError> {
             return Err(ProfileError::InvalidPath);
         }
     }
-    let (prefix_len, is_windows_drive) = if bytes[0] == b'/' {
+    let (prefix_len, is_windows_drive) = if canonical.starts_with('/') {
         (1usize, false)
-    } else if bytes.len() >= 3
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1] == b':'
-        && bytes[2] == b'/'
-    {
+    } else if matches!(bytes, [b'A'..=b'Z', b':', b'/', ..]) {
         (3usize, true)
     } else {
         if canonical == ".." || canonical.starts_with("../") {
@@ -501,7 +526,7 @@ fn validate_canonical_path(canonical: &str) -> Result<(), ProfileError> {
         return Err(ProfileError::InvalidPath);
     };
 
-    let rest = &canonical[prefix_len..];
+    let rest = canonical.get(prefix_len..).ok_or(ProfileError::InvalidPath)?;
     if rest.is_empty() {
         return Ok(());
     }
@@ -528,7 +553,7 @@ fn parent_canonical_dir(canonical: &str) -> Option<&str> {
     let bytes = canonical.as_bytes();
     let root_len = if bytes.first() == Some(&b'/') {
         1usize
-    } else if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {
+    } else if matches!(bytes, [b'A'..=b'Z', b':', b'/', ..]) {
         3usize
     } else {
         return None;
@@ -537,11 +562,7 @@ fn parent_canonical_dir(canonical: &str) -> Option<&str> {
         return None;
     }
     let sep_pos = canonical.rfind('/')?;
-    if sep_pos < root_len {
-        Some(&canonical[..root_len])
-    } else {
-        Some(&canonical[..sep_pos])
-    }
+    canonical.get(..root_len.max(sep_pos))
 }
 
 /// Immutable append-only generation log with O(1) atomic generation pointer flips and
@@ -614,11 +635,50 @@ impl<'id> GenerationLog<'id> {
         self.generations.as_slice().iter().map(|g| self.view(*g))
     }
 
+    /// Visit shared bindings once across all retained snapshots. A long run of
+    /// pinned, single-command edits can otherwise rescan the same tree per edit.
+    pub(crate) fn visit_apps<A: Allocator>(
+        &self,
+        alloc: &BrandedAlloc<'id, A>,
+        retain: impl Fn(GenerationId) -> bool,
+        mut visit: impl FnMut(AppHash) -> Result<(), ProfileError>,
+    ) -> Result<(), ProfileError> {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        let mut seen = LinearGuard::new(
+            with alloc = handle { BitCol::try_from_elem(false, self.nodes.len())? },
+            |bits| bits.drop_with(handle),
+        );
+        let mut stack = Frontier::new(None);
+        for snapshot in self.generations.as_slice() {
+            if retain(snapshot.id) {
+                stack.visit_leaves(
+                    snapshot.root,
+                    self.nodes.as_slice(),
+                    |i| {
+                        let marked = seen.get(i).ok_or(ProfileError::WireUnsortedBindings)?;
+                        seen.set(i, true);
+                        Ok(!marked)
+                    },
+                    |leaf| {
+                        let binding = self.leaves.as_slice().get(leaf)
+                            .ok_or(ProfileError::WireUnsortedBindings)?;
+                        visit(binding.app_hash)
+                    },
+                )?;
+            }
+        }
+        for pin in self.directory_pins() {
+            visit(pin.app_hash)?;
+        }
+        Ok(())
+    }
+
     fn parent_root(&self, parent: Option<GenerationId>) -> Option<usize> {
         // GC preserves historical parent ids. Encode an orphan's entire
         // surviving tree against the empty root, as for an initial generation.
         let index = *self.gen_index.get(&parent?)?;
-        self.generations.as_slice()[index].root
+        self.generations.as_slice().get(index)?.root
     }
 
     pub(crate) fn changes<'a>(
@@ -640,7 +700,7 @@ impl<'id> GenerationLog<'id> {
     #[must_use]
     pub fn get_generation(&self, id: GenerationId) -> Option<Generation<'_, 'id>> {
         let &idx = self.gen_index.get(&id)?;
-        Some(self.view(self.generations.as_slice()[idx]))
+        Some(self.view(*self.generations.as_slice().get(idx)?))
     }
 
     /// O(1) lookup of the currently active generation.
@@ -745,23 +805,28 @@ impl<'id> GenerationLog<'id> {
             }
             let index = self.generations.len();
             self.generations.try_push(Snapshot { id, parent, pinned, root })?;
-            if self.gen_index.try_insert(brand, id, index).is_err() {
+            if let Err(refused) = self.gen_index.try_insert(brand, id, index) {
                 let _ = self.generations.pop();
-                return Err(ProfileError::AllocFailed);
+                return Err(ProfileError::AllocFailed(refused.why));
             }
             Ok(())
         })();
         if result.is_err() {
-            self.truncate_pools(start, leaf_start);
+            self.truncate_pools(start, leaf_start)?;
         }
         result
     }
 
-    fn truncate_pools(&mut self, nodes: usize, leaves: usize) using alloc: Alloc<'_> {
+    fn truncate_pools(
+        &mut self,
+        nodes: usize,
+        leaves: usize,
+    ) -> Result<(), ProfileError> using alloc: Alloc<'_> {
         self.nodes.truncate(nodes);
         while self.leaves.len() > leaves {
-            self.leaves.pop().expect("leaf above checkpoint").drop_with(alloc);
+            self.leaves.pop().ok_or(ProfileError::WireUnsortedBindings)?.drop_with(alloc);
         }
+        Ok(())
     }
 
     fn write_node(
@@ -770,7 +835,7 @@ impl<'id> GenerationLog<'id> {
         node: Node,
     ) -> Result<usize, ProfileError> using alloc: Alloc<'_> {
         if let Some(i) = reuse {
-            self.nodes.as_mut_slice()[i] = node;
+            *self.nodes.as_mut_slice().get_mut(i).ok_or(ProfileError::WireUnsortedBindings)? = node;
             Ok(i)
         } else {
             let i = self.nodes.len();
@@ -784,15 +849,18 @@ impl<'id> GenerationLog<'id> {
         reuse: Option<usize>,
         branch: Branch,
     ) -> Result<usize, ProfileError> using alloc: Alloc<'_> {
-        let [left, right] = branch.children.map(|i| self.nodes.as_slice()[i]);
-        let bit = u16::try_from(branch.bit).expect("bounded identifier").to_le_bytes();
+        let [left, right] = branch.children;
+        let nodes = self.nodes.as_slice();
+        let left = *nodes.get(left).ok_or(ProfileError::WireUnsortedBindings)?;
+        let right = *nodes.get(right).ok_or(ProfileError::WireUnsortedBindings)?;
+        let bit = u16::try_from(branch.bit).map_err(ProfileError::NameBitOverflow)?.to_le_bytes();
         self.write_node(reuse, Node {
             hash: generation_hash(
                 b"BZEX01.radix.branch",
                 &[&bit, left.hash.as_bytes(), right.hash.as_bytes()],
             ),
             first: left.first,
-            len: left.len + right.len,
+            len: left.len.checked_add(right.len).ok_or(ProfileError::SlabOverflow)?,
             branch: Some(branch),
         })
     }
@@ -812,25 +880,32 @@ impl<'id> GenerationLog<'id> {
         if existing.map(|b| b.app_hash) == value {
             return Ok((root, false));
         }
-        let split = candidate.map_or(KEY_BITS, |b| split_bit(name, b.command_name()));
+        let split = match candidate {
+            Some(binding) => split_bit(name, binding.command_name())?,
+            None => KEY_BITS,
+        };
         let mut path = [0usize; KEY_BITS];
         let mut depth = 0;
         let mut current = root;
         while let Some(i) = current {
-            let Some(branch) = self.nodes.as_slice()[i].branch else { break };
+            let node = self.nodes.as_slice().get(i).ok_or(ProfileError::WireUnsortedBindings)?;
+            let Some(branch) = node.branch else { break };
             if branch.bit >= split {
                 break;
             }
-            path[depth] = i;
+            *path.get_mut(depth).ok_or(ProfileError::InvalidName)? = i;
             depth += 1;
-            current = Some(branch.children[side(name, branch.bit)]);
+            current = Some(*branch.children.get(side(name, branch.bit))
+                .ok_or(ProfileError::WireUnsortedBindings)?);
         }
 
+        let mut ancestors = path.get(..depth).ok_or(ProfileError::InvalidName)?;
         let mut child = if let Some(app_hash) = value {
             let reuse = current.filter(|&i| split == KEY_BITS && i >= start);
             let first = if let Some(i) = reuse {
-                let first = self.nodes.as_slice()[i].first;
-                self.leaves.as_mut_slice()[first].app_hash = app_hash;
+                let first = self.nodes.as_slice().get(i).ok_or(ProfileError::WireUnsortedBindings)?.first;
+                self.leaves.as_mut_slice().get_mut(first)
+                    .ok_or(ProfileError::WireUnsortedBindings)?.app_hash = app_hash;
                 first
             } else {
                 let first = self.leaves.len();
@@ -842,7 +917,7 @@ impl<'id> GenerationLog<'id> {
                 };
                 if let Err(refused) = self.leaves.try_push(binding) {
                     refused.value.drop_with(alloc);
-                    return Err(ProfileError::AllocFailed);
+                    return Err(ProfileError::AllocFailed(refused.why));
                 }
                 first
             };
@@ -853,21 +928,25 @@ impl<'id> GenerationLog<'id> {
             if split == KEY_BITS {
                 leaf
             } else {
-                let mut children = [current.expect("split requires an existing subtree"); 2];
-                children[side(name, split)] = leaf;
+                let peer = current.ok_or(ProfileError::WireUnsortedBindings)?;
+                let children = if side(name, split) == 0 { [leaf, peer] } else { [peer, leaf] };
                 self.branch(None, Branch { bit: split, children })?
             }
         } else {
-            if depth == 0 {
+            let Some((&parent_index, rest)) = ancestors.split_last() else {
                 return Ok((None, true));
-            }
-            depth -= 1;
-            let parent = self.nodes.as_slice()[path[depth]].branch.expect("branch path");
-            parent.children[1 - side(name, parent.bit)]
+            };
+            ancestors = rest;
+            let parent = self.nodes.as_slice().get(parent_index)
+                .and_then(|node| node.branch).ok_or(ProfileError::WireUnsortedBindings)?;
+            let [left, right] = parent.children;
+            if side(name, parent.bit) == 0 { right } else { left }
         };
-        for &i in path[..depth].iter().rev() {
-            let mut branch = self.nodes.as_slice()[i].branch.expect("branch path");
-            branch.children[side(name, branch.bit)] = child;
+        for &i in ancestors.iter().rev() {
+            let mut branch = self.nodes.as_slice().get(i)
+                .and_then(|node| node.branch).ok_or(ProfileError::WireUnsortedBindings)?;
+            *branch.children.get_mut(side(name, branch.bit))
+                .ok_or(ProfileError::WireUnsortedBindings)? = child;
             child = self.branch((i >= start).then_some(i), branch)?;
         }
         Ok((Some(child), true))
@@ -904,7 +983,8 @@ impl<'id> GenerationLog<'id> {
             .gen_index
             .get(&id)
             .ok_or(ProfileError::GenerationNotFound { id })?;
-        self.generations.as_mut_slice()[idx].pinned = true;
+        self.generations.as_mut_slice().get_mut(idx)
+            .ok_or(ProfileError::GenerationNotFound { id })?.pinned = true;
         Ok(())
     }
 
@@ -914,7 +994,8 @@ impl<'id> GenerationLog<'id> {
             .gen_index
             .get(&id)
             .ok_or(ProfileError::GenerationNotFound { id })?;
-        self.generations.as_mut_slice()[idx].pinned = false;
+        self.generations.as_mut_slice().get_mut(idx)
+            .ok_or(ProfileError::GenerationNotFound { id })?.pinned = false;
         Ok(())
     }
 
@@ -944,7 +1025,8 @@ impl<'id> GenerationLog<'id> {
 
         match pos {
             Ok(idx) => {
-                self.dir_pins.as_mut_slice()[idx].app_hash = app_hash;
+                self.dir_pins.as_mut_slice().get_mut(idx)
+                    .ok_or(ProfileError::WireUnsortedDirectoryPins)?.app_hash = app_hash;
                 Ok(())
             }
             Err(insert_at) => {
@@ -960,7 +1042,7 @@ impl<'id> GenerationLog<'id> {
                     };
                     if let Err(refused) = self.dir_pins.try_insert_shift(insert_at, pin) {
                         refused.value.drop_with(handle);
-                        return Err(ProfileError::AllocFailed);
+                        return Err(ProfileError::AllocFailed(refused.why));
                     }
                 }
                 Ok(())
@@ -1029,7 +1111,8 @@ impl<'id> GenerationLog<'id> {
                     .then_with(|| pin.command_name.as_str().cmp(command_name))
             }) {
                 return Ok(Some(ResolvedCommand {
-                    app_hash: self.dir_pins.as_slice()[idx].app_hash,
+                    app_hash: self.dir_pins.as_slice().get(idx)
+                        .ok_or(ProfileError::WireUnsortedDirectoryPins)?.app_hash,
                     source: ResolutionSource::DirectoryPin { ancestor_depth: depth },
                 }));
             }
@@ -1071,7 +1154,8 @@ impl<'id> GenerationLog<'id> {
                     .then_with(|| pin.command_name.as_str().cmp(command_name))
             }) {
                 return Ok(Some(ResolvedCommand {
-                    app_hash: self.dir_pins.as_slice()[idx].app_hash,
+                    app_hash: self.dir_pins.as_slice().get(idx)
+                        .ok_or(ProfileError::WireUnsortedDirectoryPins)?.app_hash,
                     source: ResolutionSource::DirectoryPin { ancestor_depth: depth },
                 }));
             }
@@ -1119,15 +1203,13 @@ impl<'id> GenerationLog<'id> {
         let mut dead_set = LinearGuard::new(
             UnmanagedMap::try_with_capacity_and_hasher_in(
                 brand,
-                dead_generations.len(),
+                dead_generations.len().min(self.generations.len()),
                 BuildKeyHasher::new(),
             )?,
             |m| m.free(brand),
         );
         for &id in dead_generations {
-            dead_set
-                .try_insert(brand, id, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            dead_set.try_insert(brand, id, ())?;
         }
 
         // Stage all fallible work before changing any published root.
@@ -1156,37 +1238,46 @@ impl<'id> GenerationLog<'id> {
             leaves.try_push(None::<usize>)?;
         }
         let mut removed = 0;
+        let mut stack = Frontier::new(None);
         for &g in self.generations.as_slice() {
             if dead_set.contains_key(&g.id) {
                 removed += 1;
                 continue;
             }
-            index.try_insert(brand, g.id, survivors.len()).map_err(|_| ProfileError::AllocFailed)?;
+            index.try_insert(brand, g.id, survivors.len())?;
             survivors.try_push(g)?;
-            let mut stack = Frontier::new(g.root);
-            while let Some(i) = stack.top() {
-                stack.pop();
-                if nodes.as_slice()[i].is_some() {
-                    continue;
-                }
-                nodes.as_mut_slice()[i] = Some(i);
-                let node = self.nodes.as_slice()[i];
-                if let Some(branch) = node.branch {
-                    stack.descend(branch);
-                } else {
-                    leaves.as_mut_slice()[node.first] = Some(node.first);
-                }
+            stack.visit_leaves(
+                g.root,
+                self.nodes.as_slice(),
+                |i| {
+                    let slot = nodes.as_mut_slice().get_mut(i)
+                        .ok_or(ProfileError::WireUnsortedBindings)?;
+                    Ok(slot.replace(i).is_none())
+                },
+                |leaf| {
+                    *leaves.as_mut_slice().get_mut(leaf)
+                        .ok_or(ProfileError::WireUnsortedBindings)? = Some(leaf);
+                    Ok(())
+                },
+            )?;
+        }
+
+        // The traversal marked every child and root. Check cached first-leaf
+        // references too before moving any live data.
+        for (node, mark) in self.nodes.as_slice().iter().zip(nodes.as_slice()) {
+            if mark.is_some() && !matches!(leaves.as_slice().get(node.first), Some(Some(_))) {
+                return Err(ProfileError::WireUnsortedBindings);
             }
         }
 
-        // Compact in place. Every live edge maps to another marked slot.
+        // Compact in place. Counts never exceed the corresponding source indices.
         let mut leaf_count = 0;
         for (i, slot) in leaves.as_mut_slice().iter_mut().enumerate() {
             if slot.is_some() {
                 *slot = Some(leaf_count);
                 if i != leaf_count {
-                    let [dest, .., src] = &mut self.leaves.as_mut_slice()[leaf_count..=i] else {
-                        unreachable!("distinct leaf slots during compaction");
+                    let Some([dest, .., src]) = self.leaves.as_mut_slice().get_mut(leaf_count..=i) else {
+                        return Err(ProfileError::WireUnsortedBindings);
                     };
                     swap_linear(dest, src);
                 }
@@ -1197,21 +1288,29 @@ impl<'id> GenerationLog<'id> {
         for (i, slot) in nodes.as_mut_slice().iter_mut().enumerate() {
             if slot.is_some() {
                 *slot = Some(node_count);
-                self.nodes.as_mut_slice().swap(i, node_count);
+                if i != node_count {
+                    let Some([dest, .., src]) = self.nodes.as_mut_slice().get_mut(node_count..=i) else {
+                        return Err(ProfileError::WireUnsortedBindings);
+                    };
+                    core::mem::swap(dest, src);
+                }
                 node_count += 1;
             }
         }
-        let remap = |i: usize| nodes.as_slice()[i].expect("marked radix node");
-        for node in &mut self.nodes.as_mut_slice()[..node_count] {
-            node.first = leaves.as_slice()[node.first].expect("marked first leaf");
+        let remap = |i: usize| nodes.as_slice().get(i).copied().flatten()
+            .ok_or(ProfileError::WireUnsortedBindings);
+        for node in self.nodes.as_mut_slice().iter_mut().take(node_count) {
+            node.first = leaves.as_slice().get(node.first).copied().flatten()
+                .ok_or(ProfileError::WireUnsortedBindings)?;
             if let Some(branch) = &mut node.branch {
-                branch.children = branch.children.map(remap);
+                let [left, right] = branch.children;
+                branch.children = [remap(left)?, remap(right)?];
             }
         }
         for g in survivors.as_mut_slice() {
-            g.root = g.root.map(remap);
+            g.root = g.root.map(remap).transpose()?;
         }
-        self.truncate_pools(node_count, leaf_count);
+        self.truncate_pools(node_count, leaf_count)?;
         replace_linear(&mut self.gen_index, LinearGuard::dismiss(index)).free(brand);
         replace_linear(&mut self.generations, LinearGuard::dismiss(survivors)).drop_with(alloc);
         Ok(removed)
@@ -1284,7 +1383,7 @@ impl<'id> GenerationLog<'id> {
         };
         if let Err(refused) = self.dir_pins.try_push(pin) {
             refused.value.drop_with(alloc);
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
         Ok(())
     }
@@ -1339,36 +1438,41 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for GenerationLog
 #[test]
 fn radix_paths_share_siblings_and_authenticate_canonical_prefixes() {
     use blaze_own::testing::{Counting, heap};
-    use blaze_own::with_brand;
+    use crate::tests::{ok, some};
 
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut log = LinearGuard::new(GenerationLog::new(), |l| l.free(&alloc));
-        let mut reverse = LinearGuard::new(GenerationLog::new(), |l| l.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut log = LinearGuard::new(GenerationLog::new(), |l| l.free(alloc));
+        let mut reverse = LinearGuard::new(GenerationLog::new(), |l| l.free(alloc));
         let a = AppHash([1; 32]);
         let b = AppHash([2; 32]);
         let names = [("aa", a), ("a", a), ("aaa", a), ("b", a), ("é", a)];
-        let base = log.promote_batch(&alloc, &names).expect("base");
+        let base = ok(log.promote_batch(alloc, &names), "base");
         for &(name, hash) in names.iter().rev() {
-            reverse.promote(&alloc, name, hash).expect("reverse insertion");
+            ok(reverse.promote(alloc, name, hash), "reverse insertion");
         }
-        let digest = log.get_generation(base).expect("base").root_hash;
-        assert_eq!(digest, reverse.active_generation().expect("reverse").root_hash);
+        let digest = some(log.get_generation(base), "base").root_hash;
+        assert_eq!(digest, some(reverse.active_generation(), "reverse").root_hash);
         assert_eq!(log.nodes.len(), 2 * names.len() - 1);
         let count = log.nodes.len();
-        log.promote_batch(&alloc, &[("é", a), ("é", b)]).expect("replace");
+        ok(log.promote_batch(alloc, &[("é", a), ("é", b)]), "replace");
         // Only the root and the high-bit leaf change. All ASCII keys share a subtree.
         assert_eq!(log.nodes.len(), count + 2);
         assert_eq!(log.leaves.len(), names.len() + 1);
-        assert_eq!(log.get_generation(base).expect("base").lookup("é"), Some(a));
-        let replaced = log.active_generation().expect("replacement");
+        let mut visited = 0;
+        ok(log.visit_apps(alloc, |_| true, |_| {
+            visited += 1;
+            Ok(())
+        }), "visit shared leaves");
+        assert_eq!(visited, names.len() + 1);
+        assert_eq!(some(log.get_generation(base), "base").lookup("é"), Some(a));
+        let replaced = some(log.active_generation(), "replacement");
         assert_ne!(digest, replaced.root_hash);
         assert!(log.changes(replaced).eq([("é", Some(b))]));
-        log.remove_command(&alloc, "é").expect("remove");
-        assert!(log.changes(log.active_generation().expect("removed")).eq([("é", None)]));
-        log.promote(&alloc, "é", a).expect("restore");
-        assert_eq!(log.active_generation().expect("restored").root_hash, digest);
+        ok(log.remove_command(alloc, "é"), "remove");
+        assert!(log.changes(some(log.active_generation(), "removed")).eq([("é", None)]));
+        ok(log.promote(alloc, "é", a), "restore");
+        assert_eq!(some(log.active_generation(), "restored").root_hash, digest);
     });
     counting.assert_empty();
 }

@@ -29,8 +29,10 @@
 
 use std::fmt;
 
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_sim::{Broken, Config, Tape, controls, plants};
 
+use crate::test_support::must_ok;
 use crate::Nanos;
 use crate::guarded::GuardedVec;
 use crate::serve_loop::{ChildId, Effect, Event, Handles, KillWhy, STEPS_PER_EVENT, ServeError, ServeLoop, ServePlant, State, WorkerId};
@@ -145,10 +147,10 @@ fn broke(broken: ServeBroken) -> Broken<ServeBroken> {
 }
 
 fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>> {
-    let n = usize::try_from(tape.range(1..17, "children")).expect("small");
-    let workers = u32::try_from(tape.range(1..6, "workers")).expect("small");
-    let width = usize::try_from(tape.range(1..9, "width")).expect("small");
-    let scripts: std::vec::Vec<Script> = (0..n)
+    let n = must_ok(usize::try_from(tape.range(1..17, "children")), "small");
+    let workers = must_ok(u32::try_from(tape.range(1..6, "workers")), "small");
+    let width = must_ok(usize::try_from(tape.range(1..9, "width")), "small");
+    let scripts: GuardedVec<'static, Script> = (0..n)
         .map(|_| {
             let asks = tape.below(6, "asks");
             let hang = tape.one_in(6, "hangs");
@@ -168,8 +170,8 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     let scratch = blaze_own::testing::heap().alloc();
     let mut serve: ServeLoop<'_, Sim, ServePlant> = with alloc = scratch { ServeLoop::planted(workers, plant).map_err(harness)? };
     let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
-    let mut kids: std::vec::Vec<Kid> = (0..n).map(|_| Kid::default()).collect();
-    let mut busy: std::vec::Vec<Option<Token>> = vec![None; workers as usize];
+    let mut kids: GuardedVec<'static, Kid> = (0..n).map(|_| Kid::default()).collect();
+    let mut busy: GuardedVec<'static, Option<Token>> = with alloc = scratch { GuardedVec::from_elem(None, idx(workers)) };
     let mut next = 0usize;
     let mut no_more = false;
     let mut stopped = false;
@@ -177,7 +179,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     let mut now = 0u64;
     let mut events = 0u64;
     let mut said = 0u64;
-    let mut acts: std::vec::Vec<Act> = std::vec::Vec::new();
+    let mut acts: GuardedVec<'static, Act> = GuardedVec::default();
     loop {
         acts.clear();
         let live = kids.iter().filter(|kid| kid.started && !kid.exited).count();
@@ -214,7 +216,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                 now += tape.below(3000, "step");
                 match act {
                     Act::Start => {
-                        let child = ChildId(next as u32);
+                        let child = ChildId(u32::try_from(next).map_err(harness)?);
                         kids[next].started = true;
                         let deadline = Nanos(now + scripts[next].deadline_after);
                         next += 1;
@@ -230,19 +232,19 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                     }
                     Act::Ask(at) => {
                         let kid = &mut kids[at];
-                        let ask = Token { child: at as u32, n: kid.issued };
+                        let ask = Token { child: u32::try_from(at).map_err(harness)?, n: kid.issued };
                         kid.issued += 1;
-                        Event::Asked { child: ChildId(at as u32), ask }
+                        Event::Asked { child: ChildId(ask.child), ask }
                     }
                     Act::Exit(at) => {
                         let kid = &mut kids[at];
                         kid.died = !kid.killed && kid.answered < scripts[at].asks;
                         kid.exited = true;
-                        Event::Exited { child: ChildId(at as u32) }
+                        Event::Exited { child: ChildId(u32::try_from(at).map_err(harness)?) }
                     }
                     Act::Made(worker) => {
                         let answer = busy[worker].take().ok_or_else(|| harness("a made act for an idle worker"))?;
-                        Event::Made { worker: WorkerId(worker as u32), answer }
+                        Event::Made { worker: WorkerId(u32::try_from(worker).map_err(harness)?), answer }
                     }
                 }
             }
@@ -264,11 +266,11 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
         if woke && effects.is_empty() {
             return Err(broke(ServeBroken::IdleWake { at: now }));
         }
-        said += effects.len() as u64;
+        said += Cast::<usize, u64>::widen(effects.len());
         for effect in effects.drain(..) {
             match effect {
                 Effect::Give { worker, child, seq, ask } => {
-                    let slot = busy.get_mut(worker.0 as usize).ok_or_else(|| harness("a give to a worker past the count"))?;
+                    let slot = busy.get_mut(idx(worker.0)).ok_or_else(|| harness("a give to a worker past the count"))?;
                     if slot.is_some() {
                         return Err(broke(ServeBroken::TwoMakes { worker: worker.0 }));
                     }
@@ -278,7 +280,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                     *slot = Some(ask);
                 }
                 Effect::Answer { child, seq, answer } => {
-                    let kid = &mut kids[child.0 as usize];
+                    let kid = &mut kids[idx(child.0)];
                     if kid.killed || kid.exited {
                         return Err(broke(ServeBroken::AnsweredDead { child: child.0, n: answer.n }));
                     }
@@ -295,7 +297,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
                 }
                 Effect::Dropped { .. } | Effect::Reap { .. } => {}
                 Effect::Kill { child, why } => {
-                    let at = child.0 as usize;
+                    let at = idx(child.0);
                     let kid = &mut kids[at];
                     if kid.exited {
                         return Err(broke(ServeBroken::NeverEnded { child: Some(child.0), ended }));
@@ -319,7 +321,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     // Quiet: nothing can happen, and nothing is due.
     for (at, kid) in kids.iter().enumerate() {
         if kid.started && !kid.killed && !kid.died && kid.answered != scripts[at].asks {
-            return Err(broke(ServeBroken::Unanswered { child: at as u32, asked: kid.issued, answered: kid.answered }));
+            return Err(broke(ServeBroken::Unanswered { child: u32::try_from(at).map_err(harness)?, asked: kid.issued, answered: kid.answered }));
         }
     }
     if ended != 1 || serve.state() != State::Ended {
@@ -333,17 +335,55 @@ fn serving_answers_each_ask_once_in_order_and_ends() {
     controls(Config::cases(512), serve_case);
 }
 
+#[test]
+fn simultaneous_exit_and_deadline_only_kill_the_still_live_child() {
+    let scratch = blaze_own::testing::heap().alloc();
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { must_ok(ServeLoop::new(1), "one worker") };
+    let mut effects = GuardedVec::new_in(scratch);
+    for child in [ChildId(0), ChildId(1)] {
+        must_ok(serve.step(Nanos(0), Event::Started { child, deadline: Nanos(10) }, &mut effects), "start");
+    }
+    must_ok(serve.step(Nanos(10), Event::Exited { child: ChildId(0) }, &mut effects), "exit");
+    assert!(matches!(effects.as_slice(), [
+        Effect::Kill { child: ChildId(1), .. }, Effect::Reap { child: ChildId(0), .. },
+    ]));
+    assert_eq!(serve.next_wake(), None);
+}
+
+#[test]
+fn answers_dropped_before_reap_still_count_as_unanswered() {
+    let scratch = blaze_own::testing::heap().alloc();
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { must_ok(ServeLoop::new(1), "one worker") };
+    let mut effects = GuardedVec::new_in(scratch);
+    let child = ChildId(0);
+    let token = Token { child: 0, n: 0 };
+    for event in [
+        Event::Started { child, deadline: Nanos(10) },
+        Event::Asked { child, ask: token },
+        Event::Stop,
+        Event::Made { worker: WorkerId(0), answer: token },
+        Event::Asked { child, ask: Token { child: 0, n: 1 } },
+        Event::Exited { child },
+    ] {
+        must_ok(serve.step(Nanos(0), event, &mut effects), "legal event");
+    }
+    assert!(matches!(effects.as_slice(), [
+        Effect::Give { .. }, Effect::Kill { .. }, Effect::Dropped { .. },
+        Effect::Reap { unanswered: 2, .. }, Effect::Ended,
+    ]));
+}
+
 /// The one time value: the earliest live child's deadline, and a wake at it kills that child.
 #[test]
 fn the_next_wake_is_the_earliest_live_deadline() {
     let scratch = blaze_own::testing::heap().alloc();
-    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { must_ok(ServeLoop::new(1), "one worker") };
     let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
     assert_eq!(serve.next_wake(), None, "no child: nothing due");
-    serve.step(Nanos(0), Event::Started { child: ChildId(0), deadline: Nanos(500) }, &mut effects).expect("starts");
-    serve.step(Nanos(0), Event::Started { child: ChildId(1), deadline: Nanos(200) }, &mut effects).expect("starts");
+    must_ok(serve.step(Nanos(0), Event::Started { child: ChildId(0), deadline: Nanos(500) }, &mut effects), "starts");
+    must_ok(serve.step(Nanos(0), Event::Started { child: ChildId(1), deadline: Nanos(200) }, &mut effects), "starts");
     assert_eq!(serve.next_wake(), Some(Nanos(200)));
-    serve.step(Nanos(200), Event::Woke, &mut effects).expect("wakes");
+    must_ok(serve.step(Nanos(200), Event::Woke, &mut effects), "wakes");
     assert!(matches!(effects.as_slice(), [Effect::Kill { child: ChildId(1), why: KillWhy::Deadline { .. } }]), "the wake kills child 1");
     assert_eq!(serve.next_wake(), Some(Nanos(500)), "child 1's deadline gone with it");
     assert_eq!(

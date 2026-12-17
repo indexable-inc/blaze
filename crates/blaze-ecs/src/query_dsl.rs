@@ -41,9 +41,9 @@ use blaze_comptime::types::{
     StructRepr, SynthesizedStructKey, TextSpan, TypeExprKind, TypeKey, TypeSynthesisError,
     is_rust_keyword, validate_ident,
 };
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap;
 use blaze_own::{
-    Alloc, AllocFailure, Arena, Bump, DropWith, LinearGuard, TextHead, swap_linear,
+    Alloc, AllocFailure, DropWith, LinearGuard, Refused, TextHead, swap_linear,
 };
 
 use super::error::EcsError;
@@ -92,7 +92,8 @@ pub fn ecs_entity_type_key() -> TypeKey {
 // ---------------------------------------------------------------------------
 
 /// Byte-offset span `(start, len)` into an ECS query DSL string.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
+#[derive(Default)]
 pub struct DslSpan {
     pub start: u32,
     pub len: u32,
@@ -167,6 +168,13 @@ impl From<AllocFailure> for EcsQueryError {
     #[inline]
     fn from(_: AllocFailure) -> Self {
         Self::AllocFailed
+    }
+}
+
+impl<T: Copy> From<Refused<T>> for EcsQueryError {
+    #[inline]
+    fn from(refused: Refused<T>) -> Self {
+        Self::from(refused.why)
     }
 }
 
@@ -370,7 +378,7 @@ pub enum TermPred<'a> {
 }
 
 /// One parsed term in an [`EcsQueryAst`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
 pub struct EcsQueryTerm<'a> {
     pub access: TermAccess,
     pub explicit_access: bool,
@@ -396,8 +404,8 @@ pub enum EcsQueryClause {
 
 /// Flat, zero-stored-allocator AST parsed from a Flecs 4.2 query DSL string.
 pub struct EcsQueryAst<'a> {
-    terms: CapVec<EcsQueryTerm<'a>>,
-    clauses: CapVec<EcsQueryClause>,
+    terms: cap::Vec<EcsQueryTerm<'a>>,
+    clauses: cap::Vec<EcsQueryClause>,
     group_by_rel: Option<&'a str>,
     order_by_comp: Option<&'a str>,
 }
@@ -417,8 +425,8 @@ impl<'a> EcsQueryAst<'a> {
     #[inline]
     fn empty() -> Self {
         Self {
-            terms: CapVec::new(),
-            clauses: CapVec::new(),
+            terms: cap::Vec::new(),
+            clauses: cap::Vec::new(),
             group_by_rel: None,
             order_by_comp: None,
         }
@@ -663,7 +671,7 @@ impl<'a> DslCursor<'a> {
             if !is_ident_start_byte(u32::from(next)) {
                 return Err(self.unexpected_token("path segment immediately after `::`", seg_pos));
             }
-            let _ = self.parse_ident("path segment after `::`")?;
+            self.parse_ident("path segment after `::`")?;
         }
         let end = self.pos;
         let text = self.src.get(start..end).unwrap_or("");
@@ -746,12 +754,14 @@ using alloc: Alloc<'_> {
             continue;
         }
 
-        let first_idx = u32::try_from(ast.terms.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+        let Ok(first_idx) = u32::try_from(ast.terms.len()) else {
+            return Err(EcsQueryError::AllocFailed);
+        };
         let first_term = parse_single_term(&mut cur)?;
         if ast.terms.len() >= MAX_DSL_TERMS {
             return Err(EcsQueryError::TooManyTerms { max: MAX_DSL_TERMS, span: first_term.span });
         }
-        ast.terms.try_push(first_term).map_err(|_| EcsQueryError::AllocFailed)?;
+        ast.terms.try_push(first_term)?;
 
         if cur.eat_two(b'|', b'|') {
             validate_or_branch(first_term)?;
@@ -776,19 +786,17 @@ using alloc: Alloc<'_> {
                         span: branch.span,
                     });
                 }
-                ast.terms.try_push(branch).map_err(|_| EcsQueryError::AllocFailed)?;
+                ast.terms.try_push(branch)?;
                 count = count.saturating_add(1);
                 if !cur.eat_two(b'|', b'|') {
                     break;
                 }
             }
             ast.clauses
-                .try_push(EcsQueryClause::OrGroup { start: first_idx, len: count })
-                .map_err(|_| EcsQueryError::AllocFailed)?;
+                .try_push(EcsQueryClause::OrGroup { start: first_idx, len: count })?;
         } else {
             ast.clauses
-                .try_push(EcsQueryClause::Single(first_idx))
-                .map_err(|_| EcsQueryError::AllocFailed)?;
+                .try_push(EcsQueryClause::Single(first_idx))?;
         }
 
         cur.finish_clause("`,` or `||` or end of query")?;
@@ -870,7 +878,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
                 }
             }
             Some(b'm') if try_eat_keyword(cur, "mut") => (TermAccess::InOut, "mut"),
-            _ => break,
+            Some(_) | None => break,
         };
         if access.is_some() {
             return Err(EcsQueryError::InvalidModifier {
@@ -906,11 +914,10 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
 
     // Optional `$var.Pred` subject prefix.
     if cur.peek() == Some(b'$') {
-        let (var_name, var_span) = cur.parse_var_name()?;
+        let (var_name, _) = cur.parse_var_name()?;
         cur.expect_byte(b'.', "`.` after subject variable `$var`")?;
         subject = if var_name == "this" { TermSubject::This } else { TermSubject::Var(var_name) };
         has_prefix_subject = true;
-        let _ = var_span;
     }
 
     cur.skip_ws_and_comments();
@@ -945,9 +952,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
 
     let span = DslSpan::new(term_start, cur.pos_u32());
 
-    if final_oper == TermOper::Not
-        && let TermTraversal::Cascade { rel } = traversal
-    {
+    if let (TermOper::Not, TermTraversal::Cascade { rel }) = (final_oper, traversal) {
         return Err(EcsQueryError::InvalidCascade {
             relation: TextHead::of(rel),
             reason: "`cascade(...)` cannot be negated with `!`",
@@ -1226,20 +1231,26 @@ fn span_text(text: &[u8], span: TextSpan) -> &str {
     text.get(lo..hi).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
 }
 
-fn intern_text(text: &mut CapVec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
+fn intern_text(text: &mut cap::Vec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
 using alloc: Alloc<'_> {
-    let start = u32::try_from(text.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-    let len = u32::try_from(s.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-    text.try_extend_from_slice(s.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+    let Ok(start) = u32::try_from(text.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
+    let Ok(len) = u32::try_from(s.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
+    start.checked_add(len).ok_or(EcsQueryError::AllocFailed)?;
+    text.try_extend_from_slice(s.as_bytes())?;
     Ok(TextSpan { start, len })
 }
 
 /// Zero-stored-allocator schema describing registered ECS components, tags, relations, and
 /// named entities for compile-time validation and `Type::struct_from` row synthesis.
 pub struct EcsSchema {
-    names: CapVec<TextSpan>,
-    kinds: CapVec<EcsItemKind>,
-    text: CapVec<u8>,
+    by_name: blaze_own::cap::BTreeMap<TypeKey, usize>,
+    names: cap::Vec<TextSpan>,
+    kinds: cap::Vec<EcsItemKind>,
+    text: cap::Vec<u8>,
 }
 
 impl fmt::Debug for EcsSchema {
@@ -1259,7 +1270,7 @@ impl EcsSchema {
     /// Create an empty schema with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { names: CapVec::new(), kinds: CapVec::new(), text: CapVec::new() }
+        Self { by_name: blaze_own::cap::BTreeMap::new(), names: cap::Vec::new(), kinds: cap::Vec::new(), text: cap::Vec::new() }
     }
 
     /// Create a schema pre-populated with Flecs 4.2 built-in relations and traits
@@ -1315,10 +1326,10 @@ impl EcsSchema {
                 if schema.lookup(name).is_some() {
                     continue;
                 }
-                let traversable = world.has_tag(entity, b.traversable).unwrap_or(false);
-                let exclusive = world.has_tag(entity, b.exclusive).unwrap_or(false);
-                let symmetric = world.has_tag(entity, b.symmetric).unwrap_or(false);
-                let transitive = world.has_tag(entity, b.transitive).unwrap_or(false);
+                let traversable = world.has_tag(entity, b.traversable)?;
+                let exclusive = world.has_tag(entity, b.exclusive)?;
+                let symmetric = world.has_tag(entity, b.symmetric)?;
+                let transitive = world.has_tag(entity, b.transitive)?;
                 if entity == b.child_of
                     || entity == b.is_a
                     || traversable
@@ -1357,6 +1368,13 @@ impl EcsSchema {
             return Err(EcsQueryError::AllocFailed);
         }
         if self.kinds.try_push(kind).is_err() {
+            let _ = self.names.pop();
+            self.text.truncate(saved_text);
+            return Err(EcsQueryError::AllocFailed);
+        }
+        let index = self.names.len() - 1;
+        if self.by_name.try_insert(TypeKey::of_named(name), index).is_err() {
+            let _ = self.kinds.pop();
             let _ = self.names.pop();
             self.text.truncate(saved_text);
             return Err(EcsQueryError::AllocFailed);
@@ -1436,6 +1454,11 @@ impl EcsSchema {
 
     /// Look up a registered symbol by exact name.
     pub fn lookup(&self, name: &str) -> Option<EcsItemKind> {
+        let index = *self.by_name.get(&TypeKey::of_named(name))?;
+        if span_text(self.text.as_slice(), *self.names.as_slice().get(index)?) == name {
+            return self.kinds.as_slice().get(index).copied();
+        }
+        // Digest collisions cannot conflate distinct names.
         for (&span, &kind) in self.names.as_slice().iter().zip(self.kinds.as_slice().iter()) {
             if span_text(self.text.as_slice(), span) == name {
                 return Some(kind);
@@ -1498,6 +1521,7 @@ impl EcsSchema {
 impl DropWith<Alloc<'_>> for EcsSchema {
     #[inline]
     fn drop_with(self, alloc: Alloc<'_>) {
+        self.by_name.drop_with(alloc);
         self.names.drop_with(alloc);
         self.kinds.drop_with(alloc);
         self.text.drop_with(alloc);
@@ -1506,7 +1530,7 @@ impl DropWith<Alloc<'_>> for EcsSchema {
 
 /// Result of synthesizing a typed query iteration row struct into [`ComptimeTypeArena`] via
 /// [`ComptimeTypeArena::struct_from`] (`Type::struct_from`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
 pub struct SynthesizedEcsQueryRow {
     /// First-class [`ComptimeType`] handle of the synthesized iteration row struct.
     pub row_ty: ComptimeType,
@@ -1545,9 +1569,9 @@ fn subject_binding_depth(subject: TermSubject<'_>, vars: &[BoundVar<'_>]) -> Opt
 
 fn collect_bound_vars<'a>(
     ast: &EcsQueryAst<'a>,
-) -> Result<CapVec<BoundVar<'a>>, EcsQueryError>
+) -> Result<cap::Vec<BoundVar<'a>>, EcsQueryError>
 using alloc: Alloc<'_> {
-    let mut vars = query_guard(CapVec::<BoundVar<'a>>::new(), alloc);
+    let mut vars = query_guard(cap::Vec::<BoundVar<'a>>::new(), alloc);
 
     // Fixed-point binding over positive required (`And`) pairs: `$this` is depth 0; any pair
     // anchored at depth `d` binds its `$var` slots at depth `d + 1`.
@@ -1579,8 +1603,7 @@ using alloc: Alloc<'_> {
                                 span: term.span,
                             });
                         }
-                        vars.try_push(BoundVar { name: v, depth: next_depth })
-                            .map_err(|_| EcsQueryError::AllocFailed)?;
+                        vars.try_push(BoundVar { name: v, depth: next_depth })?;
                         progress = true;
                     }
                 }
@@ -1611,7 +1634,7 @@ using alloc: Alloc<'_> {
 
     let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut accesses = query_guard(CapVec::<AccessRecord<'_>>::new(), alloc);
+    let mut accesses = query_guard(cap::Vec::<AccessRecord<'_>>::new(), alloc);
 
     let mut cascade_rel: Option<&str> = None;
 
@@ -1737,8 +1760,7 @@ using alloc: Alloc<'_> {
                             component: name,
                             mutable: is_mut,
                             span: term.span,
-                        })
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                        })?;
                 }
             }
             TermPred::Pair { rel, target } => {
@@ -1850,9 +1872,9 @@ using alloc: Alloc<'_> {
 
     let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut name_buf = query_guard(CapVec::<u8>::new(), alloc);
-    let mut planned = query_guard(CapVec::<PlannedRowField>::new(), alloc);
-    let mut seen_comp_fields = query_guard(CapVec::<(TermSubject<'_>, &str)>::new(), alloc);
+    let mut name_buf = query_guard(cap::Vec::<u8>::new(), alloc);
+    let mut planned = query_guard(cap::Vec::<PlannedRowField>::new(), alloc);
+    let mut seen_comp_fields = query_guard(cap::Vec::<(TermSubject<'_>, &str)>::new(), alloc);
 
     // Phase 1 (read-only wrt `arena`): collect all field names and kinds, validate identifiers
     // and pairwise field-name uniqueness BEFORE touching `arena`.
@@ -1876,9 +1898,7 @@ using alloc: Alloc<'_> {
         {
             continue;
         }
-        seen_comp_fields
-            .try_push((term.subject, comp_name))
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+        seen_comp_fields.try_push((term.subject, comp_name))?;
 
         let lo = name_buf.len();
         push_component_field_name(&mut name_buf, term.subject, comp_name)?;
@@ -1896,8 +1916,7 @@ using alloc: Alloc<'_> {
                     mutable: term.access.is_mutable(),
                     optional,
                 },
-            })
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+            })?;
     }
 
     for var in bound_vars.as_slice() {
@@ -1910,8 +1929,7 @@ using alloc: Alloc<'_> {
                 name_hi: hi,
                 span: DslSpan::EMPTY,
                 kind: PlannedRowFieldKind::VarEntity,
-            })
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+            })?;
     }
 
     let buf_slice = name_buf.as_slice();
@@ -1943,7 +1961,7 @@ using alloc: Alloc<'_> {
 
     // Phase 2: all validation passed — materialize field types into `arena` and synthesize via
     // `ComptimeTypeArena::struct_from` (`Type::struct_from`).
-    let mut descs = query_guard(CapVec::<ComptimeFieldDesc<'_>>::new(), alloc);
+    let mut descs = query_guard(cap::Vec::<ComptimeFieldDesc<'_>>::new(), alloc);
 
     let mut entity_ty: Option<ComptimeType> = None;
     for field in planned.as_slice() {
@@ -1967,9 +1985,7 @@ using alloc: Alloc<'_> {
                 }
             },
         };
-        descs
-            .try_push(ComptimeFieldDesc::new(fname, field_ty, FieldVis::Pub))
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+        descs.try_push(ComptimeFieldDesc::new(fname, field_ty, FieldVis::Pub))?;
     }
 
     let schema_arg_ty = arena.named(schema.schema_key(), "EcsSchema")?;
@@ -1983,14 +1999,18 @@ using alloc: Alloc<'_> {
         .map(|entry| entry.key)
         .unwrap_or(SynthesizedStructKey([0u8; 32]));
 
-    let field_count = u32::try_from(descs.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-    let var_count = u32::try_from(bound_vars.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+    let Ok(field_count) = u32::try_from(descs.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
+    let Ok(var_count) = u32::try_from(bound_vars.len()) else {
+        return Err(EcsQueryError::AllocFailed);
+    };
 
     Ok(SynthesizedEcsQueryRow { row_ty, row_key, field_count, var_count })
 }
 
 fn push_component_field_name(
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
     subject: TermSubject<'_>,
     comp_name: &str,
 ) -> Result<(), EcsQueryError>
@@ -2000,12 +2020,12 @@ using alloc: Alloc<'_> {
         TermSubject::This => {}
         TermSubject::Var(v) => {
             push_snake_bytes(out, v)?;
-            out.try_push(b'_').map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b'_')?;
         }
         TermSubject::Entity(e) => {
             let short_e = e.rsplit("::").next().unwrap_or(e);
             push_snake_bytes(out, short_e)?;
-            out.try_push(b'_').map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b'_')?;
         }
     }
     // Use the trailing segment if `comp_name` is a `::`-scoped path.
@@ -2019,37 +2039,34 @@ using alloc: Alloc<'_> {
         .and_then(|bytes| core::str::from_utf8(bytes).ok())
         .unwrap_or("");
     if matches!(written, "crate" | "self" | "Self" | "super" | "_") {
-        out.try_extend_from_slice(b"_comp").map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(b"_comp")?;
     } else if is_rust_keyword(written) {
-        let mut tmp = query_guard(CapVec::<u8>::new(), alloc);
-        tmp.try_extend_from_slice(b"r#").map_err(|_| EcsQueryError::AllocFailed)?;
-        tmp.try_extend_from_slice(written.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
-        out.truncate(start);
-        out.try_extend_from_slice(tmp.as_slice()).map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_reserve(2)?;
+        out.try_insert_shift(start, b'#')?;
+        out.try_insert_shift(start, b'r')?;
     }
     Ok(())
 }
 
 fn push_escaped_ident(
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
     ident: &str,
     unescapable_suffix: &str,
 ) -> Result<(), EcsQueryError>
 using alloc: Alloc<'_> {
     if matches!(ident, "crate" | "self" | "Self" | "super" | "_") {
-        out.try_extend_from_slice(ident.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
-        out.try_extend_from_slice(unescapable_suffix.as_bytes())
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(ident.as_bytes())?;
+        out.try_extend_from_slice(unescapable_suffix.as_bytes())?;
     } else if is_rust_keyword(ident) {
-        out.try_extend_from_slice(b"r#").map_err(|_| EcsQueryError::AllocFailed)?;
-        out.try_extend_from_slice(ident.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(b"r#")?;
+        out.try_extend_from_slice(ident.as_bytes())?;
     } else {
-        out.try_extend_from_slice(ident.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+        out.try_extend_from_slice(ident.as_bytes())?;
     }
     Ok(())
 }
 
-fn push_snake_bytes(out: &mut CapVec<u8>, s: &str) -> Result<(), EcsQueryError>
+fn push_snake_bytes(out: &mut cap::Vec<u8>, s: &str) -> Result<(), EcsQueryError>
 using alloc: Alloc<'_> {
     let bytes = s.as_bytes();
     let mut prev: Option<u8> = None;
@@ -2062,12 +2079,12 @@ using alloc: Alloc<'_> {
                         || p.is_ascii_digit()
                         || (p.is_ascii_uppercase() && next.is_ascii_lowercase()));
                 if boundary {
-                    out.try_push(b'_').map_err(|_| EcsQueryError::AllocFailed)?;
+                    out.try_push(b'_')?;
                 }
             }
-            out.try_push(b.to_ascii_lowercase()).map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b.to_ascii_lowercase())?;
         } else {
-            out.try_push(b).map_err(|_| EcsQueryError::AllocFailed)?;
+            out.try_push(b)?;
         }
         prev = Some(b);
     }
@@ -2079,7 +2096,7 @@ using alloc: Alloc<'_> {
 pub fn format_ecs_row_type(
     arena: &ComptimeTypeArena,
     ty: ComptimeType,
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
     format_row_type_bounded(arena, ty, out, 0)
@@ -2088,7 +2105,7 @@ using alloc: Alloc<'_> {
 fn format_row_type_bounded(
     arena: &ComptimeTypeArena,
     ty: ComptimeType,
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
     depth: usize,
 ) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
@@ -2163,7 +2180,7 @@ using alloc: Alloc<'_> {
     }
 }
 
-fn push_u64_decimal(out: &mut CapVec<u8>, mut v: u64) -> Result<(), AllocFailure>
+fn push_u64_decimal(out: &mut cap::Vec<u8>, mut v: u64) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
     let mut digits = [0u8; 20];
     let mut len = 0usize;
@@ -2219,7 +2236,7 @@ pub enum CostTier {
 }
 
 /// One cost-ordered execution step in an [`EcsQueryPlan`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
 pub struct PlanStep {
     /// Original index into `ast.clauses()`.
     pub clause_index: u32,
@@ -2237,10 +2254,10 @@ pub struct PlanStep {
 
 /// Cost-ordered, zero-stored-allocator query plan produced by [`plan_ecs_query`].
 pub struct EcsQueryPlan {
-    steps: CapVec<PlanStep>,
+    steps: cap::Vec<PlanStep>,
     cascade_rel: Option<TextSpan>,
-    var_names: CapVec<TextSpan>,
-    text: CapVec<u8>,
+    var_names: cap::Vec<TextSpan>,
+    text: cap::Vec<u8>,
 }
 
 impl fmt::Debug for EcsQueryPlan {
@@ -2257,10 +2274,10 @@ impl EcsQueryPlan {
     #[inline]
     fn empty() -> Self {
         Self {
-            steps: CapVec::new(),
+            steps: cap::Vec::new(),
             cascade_rel: None,
-            var_names: CapVec::new(),
-            text: CapVec::new(),
+            var_names: cap::Vec::new(),
+            text: cap::Vec::new(),
         }
     }
 
@@ -2405,9 +2422,7 @@ fn term_required_depth(term: EcsQueryTerm<'_>, vars: &[BoundVar<'_>]) -> u8 {
     // For positive `And` pairs, pair `$var`s may be BOUND by this term (so they depend only on
     // `term.subject`'s depth). For negated, optional, or `||` pairs, any `$var` in a pair slot
     // MUST already be bound before this term runs.
-    if term.oper != TermOper::And
-        && let TermPred::Pair { rel, target } = term.pred
-    {
+    if let (false, TermPred::Pair { rel, target }) = (term.oper == TermOper::And, term.pred) {
         for elem in [rel, target] {
             if let PairElem::Var(v) = elem {
                 let d = find_bound_var(vars, v).unwrap_or(0);
@@ -2437,19 +2452,19 @@ where
 
     for var in bound_vars.as_slice() {
         let span = intern_text(&mut plan.text, var.name)?;
-        plan.var_names.try_push(span).map_err(|_| EcsQueryError::AllocFailed)?;
+        plan.var_names.try_push(span)?;
     }
 
     for (clause_i, &clause) in ast.clauses().iter().enumerate() {
-        let clause_index = u32::try_from(clause_i).map_err(|_| EcsQueryError::AllocFailed)?;
+        let Ok(clause_index) = u32::try_from(clause_i) else {
+            return Err(EcsQueryError::AllocFailed);
+        };
         let (term_index, tier, join_depth) = match clause {
             EcsQueryClause::Single(t_idx) => {
                 let Some(&term) = ast.terms().get(u32_to_usize(t_idx)) else {
                     continue;
                 };
-                if let TermTraversal::Cascade { rel } = term.traversal
-                    && plan.cascade_rel.is_none()
-                {
+                if let (TermTraversal::Cascade { rel }, None) = (term.traversal, plan.cascade_rel) {
                     plan.cascade_rel = Some(intern_text(&mut plan.text, rel)?);
                 }
                 let tier = classify_term_tier(schema, term);
@@ -2486,8 +2501,7 @@ where
                 join_depth,
                 estimated_tables,
                 estimated_rows,
-            })
-            .map_err(|_| EcsQueryError::AllocFailed)?;
+            })?;
     }
 
     // Deterministic dependency-safe cost sort:
@@ -2560,6 +2574,14 @@ enum TraverseMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PairBinding {
+    rel: CompiledPairElem,
+    target: CompiledPairElem,
+    any_only: bool,
+    rel_is_sparse: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CompiledOp {
     NotId {
         subject: CompiledSubject,
@@ -2585,10 +2607,7 @@ enum CompiledOp {
     },
     BindPair {
         subject: CompiledSubject,
-        rel: CompiledPairElem,
-        target: CompiledPairElem,
-        any_only: bool,
-        rel_is_sparse: bool,
+        binding: PairBinding,
     },
     OrGroup {
         start: u32,
@@ -2633,11 +2652,11 @@ struct CompiledAccess {
 /// via [`World::exec_compiled_query`] with zero runtime DSL parsing.
 #[blaze::linear]
 pub struct CompiledEcsQuery {
-    steps: CapVec<CompiledStep>,
-    or_branches: CapVec<CompiledBranch>,
-    accesses: CapVec<CompiledAccess>,
-    var_names: CapVec<TextSpan>,
-    var_text: CapVec<u8>,
+    steps: cap::Vec<CompiledStep>,
+    or_branches: cap::Vec<CompiledBranch>,
+    accesses: cap::Vec<CompiledAccess>,
+    var_names: cap::Vec<TextSpan>,
+    var_text: cap::Vec<u8>,
     traversed_slot_count: u16,
     cascade_rel: Option<Entity>,
     group_by_rel: Option<Entity>,
@@ -2665,11 +2684,11 @@ impl CompiledEcsQuery {
     #[inline]
     fn empty() -> Self {
         Self {
-            steps: CapVec::new(),
-            or_branches: CapVec::new(),
-            accesses: CapVec::new(),
-            var_names: CapVec::new(),
-            var_text: CapVec::new(),
+            steps: cap::Vec::new(),
+            or_branches: cap::Vec::new(),
+            accesses: cap::Vec::new(),
+            var_names: cap::Vec::new(),
+            var_text: cap::Vec::new(),
             traversed_slot_count: 0,
             cascade_rel: None,
             group_by_rel: None,
@@ -2750,10 +2769,26 @@ impl CompiledEcsQuery {
         self.order_by_cid
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that populated this schema).");
+    /// Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that populated this schema).
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] CompiledEcsQuery { steps, or_branches, accesses, var_names, var_text });
+impl<C: crate::guarded::Release> DropWith<C> for CompiledEcsQuery {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { steps, or_branches, accesses, var_names, var_text, .. } = self;
+        cx.buffer(steps);
+        cx.buffer(or_branches);
+        cx.buffer(accesses);
+        cx.buffer(var_names);
+        cx.buffer(var_text);
+    }
+}
 
 /// Incrementally cached Flecs 4.2 DSL query handle (`compile_cached_dsl_query` /
 /// `exec_cached_dsl_query`).
@@ -2763,8 +2798,10 @@ drop_fields!(['a] CompiledEcsQuery { steps, or_branches, accesses, var_names, va
 #[blaze::linear]
 pub struct CachedDslQuery {
     compiled: CompiledEcsQuery,
-    matched_tables: CapVec<TableId>,
+    matched_tables: cap::Vec<TableId>,
     last_table_count: usize,
+    /// None for an explicit baseline, otherwise the timeline of the last execution.
+    restore_epoch: Option<u64>,
     last_exec_tick: u64,
     table_sync_hits: u64,
 }
@@ -2797,6 +2834,7 @@ impl CachedDslQuery {
     /// Override the baseline tick used by `changed(Comp)` terms on the next execution.
     #[inline]
     pub fn set_changed_since(&mut self, tick: u64) {
+        self.restore_epoch = None;
         self.last_exec_tick = tick;
         self.compiled.changed_since = tick;
     }
@@ -2804,6 +2842,11 @@ impl CachedDslQuery {
     /// Incrementally sync newly created tables since the last sync.
     pub fn sync(&mut self, world: &World<'_>) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
         let tables = world.tables();
+        if self.restore_epoch.is_some_and(|epoch| epoch != world.restore_epoch) {
+            self.last_exec_tick = 0;
+            self.compiled.changed_since = 0;
+            self.restore_epoch = Some(world.restore_epoch);
+        }
         if self.last_table_count > tables.len() {
             self.matched_tables.clear();
             self.last_table_count = 0;
@@ -2814,25 +2857,35 @@ impl CachedDslQuery {
         }
         let wildcard = world.wildcard();
         let prefab_tag = world.prefab();
-        let start = self.last_table_count;
-        for table in tables.get(start..).unwrap_or(&[]) {
-            if !self.compiled.include_prefabs && table.has_id(Id::Tag(prefab_tag)) {
-                continue;
-            }
-            if table_passes_static_steps(table, &self.compiled, wildcard) {
+        for table in tables.iter().skip(self.last_table_count) {
+            if (self.compiled.include_prefabs || !table.has_id(Id::Tag(prefab_tag)))
+                && table_passes_static_steps(table, &self.compiled, wildcard)
+            {
                 self.matched_tables
-                    .try_push(table.id())
-                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                    .try_push(table.id())?;
             }
+            self.last_table_count += 1;
         }
-        self.last_table_count = tables.len();
         Ok(())
     }
 
-    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
+    /// Free all backing buffers via `using alloc: Alloc<'_>`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
-drop_fields!(['a] CachedDslQuery { compiled, matched_tables });
+impl<C: crate::guarded::Release> DropWith<C> for CachedDslQuery {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { compiled, matched_tables, .. } = self;
+        compiled.drop_with(cx);
+        cx.buffer(matched_tables);
+    }
+}
 
 fn resolve_world_id(
     world: &World<'_>,
@@ -2843,7 +2896,8 @@ fn resolve_world_id(
         return Ok((Id::Component(cid), None));
     }
     if let Some(ent) = world.entity_by_name(name) {
-        let is_sparse = world.has_tag(ent, world.dont_fragment()).unwrap_or(false);
+        let is_sparse = world.sparse_tag_members(ent).is_some()
+            || world.has_tag(ent, world.dont_fragment())?;
         return Ok((Id::Tag(ent), if is_sparse { Some(ent) } else { None }));
     }
     Err(EcsQueryError::UnknownComponent { name: TextHead::of(name), span })
@@ -2878,7 +2932,7 @@ fn live_cardinality_for_term(world: &World<'_>, term: EcsQueryTerm<'_>) -> (u32,
             };
             match (r, t) {
                 (Some(re), Some(te)) => Some(Id::Pair(re, te)),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             }
         }
     };
@@ -2914,8 +2968,10 @@ pub fn compile_ecs_query(
 ) -> Result<CompiledEcsQuery, EcsQueryError>
 using alloc: Alloc<'_> {
     let schema = query_guard(EcsSchema::from_world(world)?, alloc);
-    let ast = query_guard(parse_ecs_query(dsl)?, alloc);
-    compile_parsed_ecs_query(world, &schema, &ast)
+    let ast = parse_ecs_query(dsl)?;
+    let result = compile_parsed_ecs_query(world, &schema, &ast);
+    ast.drop_with(alloc);
+    result
 }
 
 /// Parses, validates, synthesizes the typed iteration row struct into `arena` via
@@ -2952,7 +3008,7 @@ using alloc: Alloc<'_> {
                 {
                     live_cardinality_for_term(world, term)
                 }
-                _ => static_estimate_for_tier(tier),
+                Some(_) | None => static_estimate_for_tier(tier),
             },
             EcsQueryClause::OrGroup { .. } => static_estimate_for_tier(tier),
         })?,
@@ -2964,7 +3020,7 @@ using alloc: Alloc<'_> {
     for i in 0..plan.var_count() {
         if let Some(name) = plan.var_name(i) {
             let span = intern_text(&mut compiled.var_text, name)?;
-            compiled.var_names.try_push(span).map_err(|_| EcsQueryError::AllocFailed)?;
+            compiled.var_names.try_push(span)?;
         }
     }
 
@@ -2986,7 +3042,6 @@ using alloc: Alloc<'_> {
     }
 
     let wildcard = world.wildcard();
-    let dont_fragment = world.dont_fragment();
     let transitive_tag = world.transitive();
     let prefab_tag = world.prefab();
 
@@ -3038,8 +3093,7 @@ using alloc: Alloc<'_> {
                                             can_write: false,
                                             optional: term.oper == TermOper::Optional,
                                             traversed_slot: Some(slot),
-                                        })
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                        })?;
                                 }
 
                                 let mode = match term.oper {
@@ -3063,13 +3117,11 @@ using alloc: Alloc<'_> {
                                         estimated_tables: step.estimated_tables,
                                         estimated_rows: step.estimated_rows,
                                         op,
-                                    })
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    })?;
                             }
                             TermTraversal::SelfOnly | TermTraversal::Cascade { .. } => {
-                                if let Id::Component(cid) = id
-                                    && term.oper != TermOper::Not
-                                    && term.access.is_fetched()
+                                if let (Id::Component(cid), true) =
+                                    (id, term.oper != TermOper::Not && term.access.is_fetched())
                                 {
                                     compiled
                                         .accesses
@@ -3080,8 +3132,7 @@ using alloc: Alloc<'_> {
                                             can_write: term.access.is_mutable(),
                                             optional: term.oper == TermOper::Optional,
                                             traversed_slot: None,
-                                        })
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                        })?;
                                 }
 
                                 let is_sparse_comp = match id {
@@ -3115,8 +3166,7 @@ using alloc: Alloc<'_> {
                                         estimated_tables: step.estimated_tables,
                                         estimated_rows: step.estimated_rows,
                                         op,
-                                    })
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    })?;
                             }
                         }
                     }
@@ -3125,12 +3175,12 @@ using alloc: Alloc<'_> {
                         let c_tgt = resolve_compiled_pair_elem(world, &compiled, target, term.span)?;
                         let (rel_is_sparse, rel_is_transitive) = match c_rel {
                             CompiledPairElem::Concrete(r) => (
-                                world.has_tag(r, dont_fragment).unwrap_or(false),
-                                world.has_tag(r, transitive_tag).unwrap_or(false),
+                                world.is_sparse_rel(r),
+                                world.has_tag(r, transitive_tag)?,
                             ),
                             CompiledPairElem::Var(_)
                             | CompiledPairElem::Wildcard
-                            | CompiledPairElem::Any => (false, false),
+                            | CompiledPairElem::Any => (true, false),
                         };
                         let has_var = matches!(c_rel, CompiledPairElem::Var(_))
                             || matches!(c_tgt, CompiledPairElem::Var(_));
@@ -3187,10 +3237,12 @@ using alloc: Alloc<'_> {
                                 } else {
                                     CompiledOp::BindPair {
                                         subject,
-                                        rel: c_rel,
-                                        target: c_tgt,
-                                        any_only,
-                                        rel_is_sparse,
+                                        binding: PairBinding {
+                                            rel: c_rel,
+                                            target: c_tgt,
+                                            any_only,
+                                            rel_is_sparse,
+                                        },
                                     }
                                 }
                             }
@@ -3204,14 +3256,14 @@ using alloc: Alloc<'_> {
                                 estimated_tables: step.estimated_tables,
                                 estimated_rows: step.estimated_rows,
                                 op,
-                            })
-                            .map_err(|_| EcsQueryError::AllocFailed)?;
+                            })?;
                     }
                 }
             }
             EcsQueryClause::OrGroup { .. } => {
-                let start = u32::try_from(compiled.or_branches.len())
-                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                let Ok(start) = u32::try_from(compiled.or_branches.len()) else {
+                    return Err(EcsQueryError::AllocFailed);
+                };
                 let mut len = 0u32;
                 let mut all_this_archetype = true;
 
@@ -3228,6 +3280,9 @@ using alloc: Alloc<'_> {
                                 all_this_archetype = false;
                             }
                             if let Id::Component(cid) = id {
+                                if world.is_sparse_comp(cid) {
+                                    all_this_archetype = false;
+                                }
                                 if term.access.is_fetched() {
                                     compiled
                                         .accesses
@@ -3238,8 +3293,7 @@ using alloc: Alloc<'_> {
                                             can_write: false,
                                             optional: true,
                                             traversed_slot: None,
-                                        })
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                        })?;
                                 }
                             }
                             let branch = match term.traversal {
@@ -3274,8 +3328,7 @@ using alloc: Alloc<'_> {
                             };
                             compiled
                                 .or_branches
-                                .try_push(branch)
-                                .map_err(|_| EcsQueryError::AllocFailed)?;
+                                .try_push(branch)?;
                             len = len.saturating_add(1);
                         }
                         TermPred::Pair { rel, target } => {
@@ -3284,12 +3337,10 @@ using alloc: Alloc<'_> {
                             let c_tgt =
                                 resolve_compiled_pair_elem(world, &compiled, target, term.span)?;
                             let rel_is_sparse = match c_rel {
-                                CompiledPairElem::Concrete(r) => {
-                                    world.has_tag(r, dont_fragment).unwrap_or(false)
-                                }
+                                CompiledPairElem::Concrete(r) => world.is_sparse_rel(r),
                                 CompiledPairElem::Var(_)
                                 | CompiledPairElem::Wildcard
-                                | CompiledPairElem::Any => false,
+                                | CompiledPairElem::Any => true,
                             };
                             let has_var_elem = matches!(c_rel, CompiledPairElem::Var(_))
                                 || matches!(c_tgt, CompiledPairElem::Var(_));
@@ -3315,8 +3366,7 @@ using alloc: Alloc<'_> {
                             };
                             compiled
                                 .or_branches
-                                .try_push(branch)
-                                .map_err(|_| EcsQueryError::AllocFailed)?;
+                                .try_push(branch)?;
                             len = len.saturating_add(1);
                         }
                     }
@@ -3330,8 +3380,7 @@ using alloc: Alloc<'_> {
                         estimated_tables: step.estimated_tables,
                         estimated_rows: step.estimated_rows,
                         op: CompiledOp::OrGroup { start, len, all_this_archetype },
-                    })
-                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                    })?;
             }
         }
     }
@@ -3384,8 +3433,9 @@ fn resolve_compiled_subject(
             let idx = compiled
                 .var_index(name)
                 .ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
-            let slot = u16::try_from(idx)
-                .map_err(|_| EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span })?;
+            let Ok(slot) = u16::try_from(idx) else {
+                return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span });
+            };
             Ok(CompiledSubject::Var(slot))
         }
         TermSubject::Entity(name) => {
@@ -3408,8 +3458,9 @@ fn resolve_compiled_pair_elem(
             let idx = compiled
                 .var_index(name)
                 .ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
-            let slot = u16::try_from(idx)
-                .map_err(|_| EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span })?;
+            let Ok(slot) = u16::try_from(idx) else {
+                return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span });
+            };
             Ok(CompiledPairElem::Var(slot))
         }
         PairElem::Wildcard => Ok(CompiledPairElem::Wildcard),
@@ -3492,11 +3543,14 @@ impl<'a> DslRow<'_, 'a> {
             .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
         let target = match (subject, access.traversed_slot) {
             (CompiledSubject::This, Some(slot)) => self.traversed.get(usize::from(slot)).copied(),
-            _ => resolve_live_subject(self.entity, subject, self.vars),
+            (CompiledSubject::This, None)
+            | (CompiledSubject::Var(_) | CompiledSubject::Entity(_), _) => {
+                resolve_live_subject(self.entity, subject, self.vars)
+            }
         };
         match target {
             Some(ent) if !ent.is_null() => self.world.get::<T>(ent),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 
@@ -3615,13 +3669,16 @@ impl<'a> DslRow<'_, 'a> {
 
 #[derive(Clone, Copy)]
 struct MatchedRow {
-    entity: Entity,
     group_id: Option<Entity>,
-    vars_start: u32,
-    traversed_start: u32,
-    cascade_depth: usize,
+    entity: Entity,
     order_tick: u64,
+    // Both flat buffers append one fixed-width frame per match, before sorting.
+    frame: u32,
+    cascade_depth: u16,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MatchedRow>() == 40);
 
 impl<'a> World<'a> {
     /// Compile a Flecs 4.2 query DSL string once against this world's live archetype tables.
@@ -3635,18 +3692,19 @@ impl<'a> World<'a> {
     pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError>
     using alloc: Alloc<'_> {
         let compiled = compile_ecs_query(self, dsl)?;
-        let mut cached = query_guard(
-            CachedDslQuery {
-                compiled,
-                matched_tables: CapVec::new(),
-                last_table_count: 0,
-                last_exec_tick: 0,
-                table_sync_hits: 0,
-            },
-            alloc,
-        );
-        cached.sync(self)?;
-        Ok(LinearGuard::dismiss(cached))
+        let mut cached = CachedDslQuery {
+            compiled,
+            matched_tables: cap::Vec::new(),
+            last_table_count: 0,
+            restore_epoch: Some(self.restore_epoch),
+            last_exec_tick: 0,
+            table_sync_hits: 0,
+        };
+        if let Err(err) = cached.sync(self) {
+            cached.drop_with(alloc);
+            return Err(err);
+        }
+        Ok(cached)
     }
 
     /// Execute a Flecs 4.2 query DSL string against this world, compiling once and invoking `f`
@@ -3676,23 +3734,15 @@ impl<'a> World<'a> {
     {
         cached.sync(self)?;
         let since = cached.last_exec_tick;
-        let tables_count = cached.matched_tables.len();
-        let mut table_ids = query_guard(
-            CapVec::<TableId>::try_with_capacity(tables_count)
-                .map_err(|_| EcsQueryError::AllocFailed)?,
-            alloc,
-        );
-        table_ids
-            .try_extend_from_slice(cached.matched_tables.as_slice())
-            .map_err(|_| EcsQueryError::AllocFailed)?;
         let res = self.exec_compiled_query_on_tables(
             &cached.compiled,
-            Some(table_ids.as_slice()),
+            Some(cached.matched_tables.as_slice()),
             since,
             f,
         );
         if res.is_ok() {
             cached.last_exec_tick = self.tick();
+            cached.restore_epoch = Some(self.restore_epoch);
         }
         res
     }
@@ -3727,18 +3777,24 @@ impl<'a> World<'a> {
         let var_count = compiled.var_count();
         let trav_count = usize::from(compiled.traversed_slot_count);
 
-        let mut matched_rows = query_guard(CapVec::<MatchedRow>::new(), alloc);
-        let mut matched_vars = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut matched_traversed = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut depths = query_guard(blaze_own::cap::BTreeMap::new(), alloc);
+        let mut matched_rows = query_guard(cap::Vec::<MatchedRow>::new(), alloc);
+        let mut matched_vars = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut matched_traversed = query_guard(cap::Vec::<Entity>::new(), alloc);
 
         // Reusable flat scratch buffers for candidate variable/traversal frames per entity.
-        let mut cur_vars = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut next_vars = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut cur_trav = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut next_trav = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut cur_vars = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut next_vars = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut cur_trav = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut next_trav = query_guard(cap::Vec::<Entity>::new(), alloc);
 
         let wildcard = self.wildcard();
         let prefab_tag = self.prefab();
+        let sparse_prefabs = if compiled.include_prefabs {
+            None
+        } else {
+            self.sparse_tag_members(prefab_tag)
+        };
 
         let table_count = match cached_tables {
             Some(ids) => ids.len(),
@@ -3750,10 +3806,7 @@ impl<'a> World<'a> {
             let table = match cached_tables {
                 Some(ids) => {
                     let Some(&tid) = ids.get(t_iter) else { continue };
-                    match self.table(tid) {
-                        Ok(t) => t,
-                        Err(_) => continue,
-                    }
+                    self.table(tid)?
                 }
                 None => match self.tables().get(t_iter) {
                     Some(t) => t,
@@ -3776,6 +3829,9 @@ impl<'a> World<'a> {
             }
 
             for (row_idx, &entity) in table.entities().iter().enumerate() {
+                if sparse_prefabs.is_some_and(|members| members.contains(&entity)) {
+                    continue;
+                }
                 // Skip rows whose required `CanToggle` component is currently disabled.
                 if !row_passes_toggle_and_changed(self, table, row_idx, entity, compiled, changed_since) {
                     continue;
@@ -3784,10 +3840,10 @@ impl<'a> World<'a> {
                 cur_vars.clear();
                 cur_trav.clear();
                 for _ in 0..var_count {
-                    cur_vars.try_push(Entity::NULL).map_err(|_| EcsQueryError::AllocFailed)?;
+                    cur_vars.try_push(Entity::NULL)?;
                 }
                 for _ in 0..trav_count {
-                    cur_trav.try_push(Entity::NULL).map_err(|_| EcsQueryError::AllocFailed)?;
+                    cur_trav.try_push(Entity::NULL)?;
                 }
                 let mut frame_count = 1usize;
 
@@ -3809,12 +3865,8 @@ impl<'a> World<'a> {
 
                         match step.op {
                             CompiledOp::OptionalCheck => {
-                                next_vars
-                                    .try_extend_from_slice(frame_v)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
-                                next_trav
-                                    .try_extend_from_slice(frame_t)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                next_vars.try_extend_from_slice(frame_v)?;
+                                next_trav.try_extend_from_slice(frame_t)?;
                                 next_frame_count += 1;
                             }
                             CompiledOp::NotId {
@@ -3837,12 +3889,8 @@ impl<'a> World<'a> {
                                     is_transitive,
                                     wildcard,
                                 )? {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
@@ -3879,12 +3927,8 @@ impl<'a> World<'a> {
                                     false,
                                     wildcard,
                                 )? {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
@@ -3924,13 +3968,8 @@ impl<'a> World<'a> {
                                     if ok && changed_only {
                                         match id {
                                             Id::Component(cid) => {
-                                                if let Ok((st, sr)) = self.entity_table(subj_ent) {
-                                                    self.table(st).is_ok_and(|tbl| {
-                                                        tbl.row_changed_tick(cid, sr) > changed_since
-                                                    })
-                                                } else {
-                                                    false
-                                                }
+                                                let (st, sr) = self.entity_table(subj_ent)?;
+                                                self.table(st)?.row_changed_tick(cid, sr) > changed_since
                                             }
                                             Id::Tag(_) | Id::Pair(_, _) => true,
                                         }
@@ -3939,22 +3978,12 @@ impl<'a> World<'a> {
                                     }
                                 };
                                 if matched_id {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
-                            CompiledOp::BindPair {
-                                subject,
-                                rel,
-                                target,
-                                any_only,
-                                rel_is_sparse,
-                            } => {
+                            CompiledOp::BindPair { subject, binding } => {
                                 let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
                                 else {
                                     continue;
@@ -3963,13 +3992,9 @@ impl<'a> World<'a> {
                                 let produced = eval_bind_pair_step(
                                     self,
                                     subj_ent,
-                                    rel,
-                                    target,
-                                    any_only,
-                                    rel_is_sparse,
+                                    binding,
                                     remaining,
-                                    frame_v,
-                                    frame_t,
+                                    (frame_v, frame_t),
                                     &mut next_vars,
                                     &mut next_trav,
                                 )?;
@@ -3991,12 +4016,8 @@ impl<'a> World<'a> {
                                     }
                                 }
                                 if any_ok {
-                                    next_vars
-                                        .try_extend_from_slice(frame_v)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                                    next_trav
-                                        .try_extend_from_slice(frame_t)
-                                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                                    next_vars.try_extend_from_slice(frame_v)?;
+                                    next_trav.try_extend_from_slice(frame_t)?;
                                     next_frame_count += 1;
                                 }
                             }
@@ -4027,13 +4048,9 @@ impl<'a> World<'a> {
                                 if !keep {
                                     continue;
                                 }
-                                next_vars
-                                    .try_extend_from_slice(frame_v)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                next_vars.try_extend_from_slice(frame_v)?;
                                 let out_t_start = next_trav.len();
-                                next_trav
-                                    .try_extend_from_slice(frame_t)
-                                    .map_err(|_| EcsQueryError::AllocFailed)?;
+                                next_trav.try_extend_from_slice(frame_t)?;
                                 if let Some(slot) = next_trav
                                     .get_mut(out_t_start.saturating_add(usize::from(traversed_slot)))
                                 {
@@ -4055,28 +4072,38 @@ impl<'a> World<'a> {
                     let t_lo = frame_idx.saturating_mul(trav_count);
                     let t_hi = t_lo.saturating_add(trav_count);
 
-                    let vars_start = u32::try_from(matched_vars.len())
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                    let traversed_start = u32::try_from(matched_traversed.len())
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                    // Retain the u32 offset limit for each buffer. Two empty frames
+                    // need no index, even when the row count itself exceeds u32.
+                    if u32::try_from(matched_vars.len().max(matched_traversed.len())).is_err() {
+                        return Err(EcsQueryError::AllocFailed);
+                    }
+                    let frame = if var_count == 0 && trav_count == 0 {
+                        0
+                    } else {
+                        u32::try_from(matched_rows.len()).map_err(|_| EcsQueryError::AllocFailed)?
+                    };
 
-                    matched_vars
-                        .try_extend_from_slice(cur_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]))
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
-                    matched_traversed
-                        .try_extend_from_slice(cur_trav.as_slice().get(t_lo..t_hi).unwrap_or(&[]))
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                    matched_vars.try_extend_from_slice(
+                        cur_vars.as_slice().get(v_lo..v_hi).ok_or(EcsQueryError::AllocFailed)?,
+                    )?;
+                    matched_traversed.try_extend_from_slice(
+                        cur_trav.as_slice().get(t_lo..t_hi).ok_or(EcsQueryError::AllocFailed)?,
+                    )?;
 
                     let cascade_depth = match compiled.cascade_rel {
-                        Some(rel) => compute_hierarchy_depth(self, entity, rel)?,
+                        Some(rel) => {
+                            let depth = self.hierarchy_depth(entity, rel, &mut depths, MAX_TRAVERSAL_DEPTH)?;
+                            u16::try_from(depth).map_err(|_| EcsError::TraversalBoundExceeded {
+                                limit: MAX_TRAVERSAL_DEPTH,
+                            })?
+                        }
                         None => 0,
                     };
 
                     let group_id = if compiled.group_by_parent {
                         self.get::<Parent>(entity)?.map(|p| p.0)
                     } else if let Some(rel) = compiled.group_by_rel {
-                        let ts = query_guard(self.targets_of(entity, rel)?, alloc);
-                        ts.as_slice().first().copied()
+                        self.first_relation_target(entity, rel)?
                     } else {
                         None
                     };
@@ -4096,12 +4123,10 @@ impl<'a> World<'a> {
                         .try_push(MatchedRow {
                             entity,
                             group_id,
-                            vars_start,
-                            traversed_start,
+                            frame,
                             cascade_depth,
                             order_tick,
-                        })
-                        .map_err(|_| EcsQueryError::AllocFailed)?;
+                        })?;
                 }
             }
         }
@@ -4117,7 +4142,8 @@ impl<'a> World<'a> {
                     r.cascade_depth,
                     r.order_tick,
                     r.entity.raw(),
-                    r.vars_start,
+                    // Only variable bindings participate in the final tie-break.
+                    if var_count == 0 { 0 } else { r.frame },
                 )
             });
         }
@@ -4125,9 +4151,10 @@ impl<'a> World<'a> {
         // Phase 2: Invoke callback on each matched row with safe access-checked borrows.
         let count = matched_rows.len();
         for row_meta in matched_rows.as_slice() {
-            let v_lo = u32_to_usize(row_meta.vars_start);
+            let frame = u32_to_usize(row_meta.frame);
+            let v_lo = frame.saturating_mul(var_count);
             let v_hi = v_lo.saturating_add(var_count);
-            let t_lo = u32_to_usize(row_meta.traversed_start);
+            let t_lo = frame.saturating_mul(trav_count);
             let t_hi = t_lo.saturating_add(trav_count);
             let vars = matched_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]);
             let traversed = matched_traversed.as_slice().get(t_lo..t_hi).unwrap_or(&[]);
@@ -4160,7 +4187,8 @@ fn table_passes_static_steps(
                 is_sparse_pair: None,
                 is_transitive: false,
             } => {
-                if table.matches_id_pattern(id, wildcard) {
+                // Disabled components match negation even in a table containing the column.
+                if !matches!(id, Id::Component(_)) && table.matches_id_pattern(id, wildcard) {
                     return false;
                 }
             }
@@ -4179,10 +4207,12 @@ fn table_passes_static_steps(
             }
             CompiledOp::BindPair {
                 subject: CompiledSubject::This,
-                rel: CompiledPairElem::Concrete(rel_ent),
-                target,
-                rel_is_sparse: false,
-                ..
+                binding: PairBinding {
+                    rel: CompiledPairElem::Concrete(rel_ent),
+                    target,
+                    rel_is_sparse: false,
+                    ..
+                },
             } => {
                 let tgt_pat = match target {
                     CompiledPairElem::Concrete(t) => t,
@@ -4200,11 +4230,11 @@ fn table_passes_static_steps(
                 let branches = compiled.or_branches.as_slice().get(lo..hi).unwrap_or(&[]);
                 let mut any_match = false;
                 for &branch in branches {
-                    if let CompiledBranch::Id { id, .. } = branch
-                        && table.matches_id_pattern(id, wildcard)
-                    {
-                        any_match = true;
-                        break;
+                    if let CompiledBranch::Id { id, .. } = branch {
+                        if table.matches_id_pattern(id, wildcard) {
+                            any_match = true;
+                            break;
+                        }
                     }
                 }
                 if !any_match {
@@ -4324,14 +4354,12 @@ fn entity_matches_id_full(
     wildcard: Entity,
 ) -> Result<bool, EcsQueryError>
 using alloc: Alloc<'_> {
-    if let Id::Component(cid) = id
-        && world.is_sparse_comp(cid)
-    {
-        return Ok(world.has_sparse_comp(entity, cid));
+    let (tid, row) = world.entity_table(entity)?;
+    if let Id::Component(cid) = id {
+        if world.is_sparse_comp(cid) {
+            return Ok(world.has_sparse_comp(entity, cid));
+        }
     }
-    let Ok((tid, row)) = world.entity_table(entity) else {
-        return Ok(false);
-    };
     let table = world.table(tid)?;
     if table.matches_id_pattern(id, wildcard) {
         if let Id::Component(cid) = id {
@@ -4339,26 +4367,18 @@ using alloc: Alloc<'_> {
         }
         return Ok(true);
     }
-    if is_transitive
-        && let Id::Pair(rel, tgt) = id
-        && rel != wildcard
-        && tgt != wildcard
-    {
-        return Ok(world.has_transitive(entity, rel, tgt)?);
+    if let (true, Id::Pair(rel, tgt)) = (is_transitive, id) {
+        if rel != wildcard && tgt != wildcard {
+            return Ok(world.has_transitive(entity, rel, tgt)?);
+        }
     }
     if let Some(tag) = is_sparse_tag {
         return Ok(world.has_tag(entity, tag)?);
     }
-    if let Some((rel, opt_tgt)) = is_sparse_pair {
-        return match opt_tgt {
-            Some(tgt) => Ok(world.has_pair(entity, rel, tgt)?),
-            None => {
-                let ts = world.targets_of(entity, rel)?;
-                let non_empty = !ts.is_empty();
-                ts.free();
-                Ok(non_empty)
-            }
-        };
+    if let Id::Pair(rel, _) = id {
+        if rel == wildcard || is_sparse_pair.is_some() {
+            return Ok(world.entity_matches_id(entity, id));
+        }
     }
     Ok(false)
 }
@@ -4412,31 +4432,23 @@ using alloc: Alloc<'_> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "flat scratch buffers avoid intermediate heap structs")]
+// flat scratch buffers avoid intermediate heap structs
 fn eval_bind_pair_step(
     world: &World<'_>,
     subject: Entity,
-    rel_elem: CompiledPairElem,
-    target_elem: CompiledPairElem,
-    any_only: bool,
-    rel_is_sparse: bool,
+    binding: PairBinding,
     max_emit: usize,
-    frame_v: &[Entity],
-    frame_t: &[Entity],
-    next_vars: &mut CapVec<Entity>,
-    next_trav: &mut CapVec<Entity>,
+    (frame_v, frame_t): (&[Entity], &[Entity]),
+    next_vars: &mut cap::Vec<Entity>,
+    next_trav: &mut cap::Vec<Entity>,
 ) -> Result<usize, EcsQueryError>
 using alloc: Alloc<'_> {
-    if max_emit == 0 {
-        return Ok(0);
-    }
-    let Ok((tid, _)) = world.entity_table(subject) else {
-        return Ok(0);
-    };
+    let PairBinding { rel: rel_elem, target: target_elem, any_only, rel_is_sparse } = binding;
+    let (tid, _) = world.entity_table(subject)?;
     let table = world.table(tid)?;
     let mut emitted = 0usize;
 
-    let mut try_emit_pair = |r: Entity, t: Entity| -> Result<bool, EcsQueryError> {
+    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<bool, EcsQueryError> {
         let mut rel_bind: Option<(usize, Entity)> = None;
         match rel_elem {
             CompiledPairElem::Concrete(expected) => {
@@ -4466,10 +4478,7 @@ using alloc: Alloc<'_> {
             CompiledPairElem::Var(slot) => {
                 let idx = usize::from(slot);
                 // Check consistency if the SAME `$var` appears in both slots `($x, $x)`.
-                if let Some((r_idx, r_val)) = rel_bind
-                    && r_idx == idx
-                    && r_val != t
-                {
+                if rel_bind.is_some_and(|(r_idx, r_val)| r_idx == idx && r_val != t) {
                     return Ok(false);
                 }
                 let existing = frame_v.get(idx).copied().unwrap_or(Entity::NULL);
@@ -4482,33 +4491,28 @@ using alloc: Alloc<'_> {
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
         }
 
+        // Check the limit after matching, before allocating or writing an excess frame.
+        if count >= max_emit {
+            return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded {
+                limit: MAX_DSL_MATCH_FRAMES,
+            }));
+        }
         let out_v_start = next_vars.len();
         with alloc = alloc {
-            next_vars.try_extend_from_slice(frame_v).map_err(|_| EcsQueryError::AllocFailed)?;
-            next_trav.try_extend_from_slice(frame_t).map_err(|_| EcsQueryError::AllocFailed)?;
+            next_vars.try_extend_from_slice(frame_v)?;
+            next_trav.try_extend_from_slice(frame_t)?;
         }
-        if let Some((idx, val)) = rel_bind
-            && let Some(slot) = next_vars.get_mut(out_v_start.saturating_add(idx))
-        {
-            *slot = val;
-        }
-        if let Some((idx, val)) = tgt_bind
-            && let Some(slot) = next_vars.get_mut(out_v_start.saturating_add(idx))
-        {
+        for (idx, val) in [rel_bind, tgt_bind].into_iter().flatten() {
+            let index = out_v_start.checked_add(idx).ok_or(EcsQueryError::AllocFailed)?;
+            let slot = next_vars.get_mut(index).ok_or(EcsQueryError::AllocFailed)?;
             *slot = val;
         }
         Ok(true)
     };
 
-    if rel_is_sparse
-        && let CompiledPairElem::Concrete(rel_ent) = rel_elem
-    {
-        let targets = query_guard(world.targets_of(subject, rel_ent)?, alloc);
-        for &t in targets.as_slice() {
-            if emitted >= max_emit {
-                break;
-            }
-            if try_emit_pair(rel_ent, t)? {
+    if let (true, CompiledPairElem::Concrete(rel_ent)) = (rel_is_sparse, rel_elem) {
+        for t in world.relation_targets(subject, rel_ent)? {
+            if try_emit_pair(rel_ent, t, emitted)? {
                 emitted += 1;
                 if any_only {
                     return Ok(emitted);
@@ -4518,13 +4522,23 @@ using alloc: Alloc<'_> {
         return Ok(emitted);
     }
 
-    for &id in table.archetype() {
-        if emitted >= max_emit {
-            break;
+    let arch = table.archetype();
+    let dense = match rel_elem {
+        CompiledPairElem::Concrete(rel) => {
+            let start = arch.partition_point(|&id| id < Id::Pair(rel, Entity::NULL));
+            let end = arch.partition_point(|&id| id <= Id::Pair(rel, Entity::from_raw(u64::MAX)));
+            arch.get(start..end).ok_or(EcsError::InvalidTable(table.id()))?
         }
-        if let Id::Pair(r, t) = id
-            && try_emit_pair(r, t)?
-        {
+        CompiledPairElem::Var(_) | CompiledPairElem::Wildcard | CompiledPairElem::Any => arch,
+    };
+    let pairs = dense.iter().filter_map(|&id| match id {
+        Id::Pair(r, t) => Some((r, t)),
+        Id::Component(_) | Id::Tag(_) => None,
+    });
+    // Dynamic relations can match both table pairs and non-fragmenting pairs.
+    let sparse = if rel_is_sparse { Some(world.sparse_pairs_for(subject)) } else { None };
+    for (r, t) in pairs.chain(sparse.into_iter().flatten()) {
+        if try_emit_pair(r, t, emitted)? {
             emitted += 1;
             if any_only {
                 return Ok(emitted);
@@ -4543,9 +4557,10 @@ fn find_component_up(
     include_self: bool,
 ) -> Result<Option<Entity>, EcsQueryError>
 using alloc: Alloc<'_> {
-    let mut queue = query_guard(CapVec::<Entity>::new(), alloc);
-    // Keep the consumed prefix so the queue doubles as the visited set.
-    queue.try_push(start).map_err(|_| EcsQueryError::AllocFailed)?;
+    let mut queue = query_guard(cap::Vec::<Entity>::new(), alloc);
+    let mut visited = query_guard(blaze_own::cap::BTreeSet::new(), alloc);
+    visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
+    queue.try_push(start)?;
     let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
     let mut head = 0usize;
     let mut steps = 0usize;
@@ -4558,9 +4573,7 @@ using alloc: Alloc<'_> {
             if steps > step_cap {
                 return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
             }
-            let Ok((tid, row)) = world.entity_table(cur) else {
-                continue;
-            };
+            let (tid, row) = world.entity_table(cur)?;
             let table = world.table(tid)?;
             if world.is_sparse_comp(cid) {
                 if world.has_sparse_comp(cur, cid) {
@@ -4570,51 +4583,14 @@ using alloc: Alloc<'_> {
                 return Ok(Some(cur));
             }
         }
-        let targets = query_guard(world.targets_of(cur, rel)?, alloc);
-        for &next in targets.as_slice() {
-            if !queue.as_slice().contains(&next) {
-                queue.try_push(next).map_err(|_| EcsQueryError::AllocFailed)?;
+        for next in world.relation_targets(cur, rel)? {
+            if visited.try_insert(next).map_err(|r| EcsError::Alloc(r.why))? {
+                queue.try_push(next)?;
             }
         }
     }
 
     Ok(None)
-}
-
-fn compute_hierarchy_depth(
-    world: &World<'_>,
-    entity: Entity,
-    rel: Entity,
-) -> Result<usize, EcsQueryError> {
-    let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
-    let mut cur = entity;
-    let mut depth = 0usize;
-    while depth < step_cap {
-        let Ok((tid, _)) = world.entity_table(cur) else {
-            break;
-        };
-        let table = world.table(tid)?;
-        let mut next_parent = None;
-        for &id in table.archetype() {
-            if let Id::Pair(r, parent) = id
-                && r == rel
-            {
-                next_parent = Some(parent);
-                break;
-            }
-        }
-        match next_parent {
-            Some(p) if p != cur => {
-                cur = p;
-                depth += 1;
-            }
-            _ => break,
-        }
-    }
-    if depth >= step_cap {
-        return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
-    }
-    Ok(depth)
 }
 
 // ---------------------------------------------------------------------------
@@ -4624,13 +4600,13 @@ fn compute_hierarchy_depth(
 #[cfg(test)]
 mod tests {
     use blaze_comptime::types::{ComptimeTypeArena, FieldVis, TypeExprKind};
-    use blaze_own::cap::Vec as CapVec;
-    use blaze_own::{Alloc, DropWith, testing::heap};
+    use blaze_own::cap;
+    use blaze_own::{Alloc, LinearGuard, testing::heap};
 
     use super::{
         CostTier, EcsQueryError, EcsSchema, PairElem, TermAccess, TermOper, TermPred, TermSubject,
         TermTraversal, compile_ecs_query, compile_ecs_query_with_row, format_ecs_row_type,
-        parse_ecs_query, plan_ecs_query, synthesize_ecs_query_row, validate_ecs_query,
+        parse_ecs_query, plan_ecs_query, query_guard, synthesize_ecs_query_row, validate_ecs_query,
     };
     use crate::{EcsError, Entity, Id, World};
 
@@ -4663,41 +4639,30 @@ mod tests {
         heap().alloc()
     }
 
-    fn demo_schema() -> EcsSchema using alloc: Alloc<'_> {
-        let mut s = EcsSchema::with_builtins().expect("builtins");
-        s.register_component_typed::<Position>("Position").expect("Position");
-        s.register_component_typed::<Velocity>("Velocity").expect("Velocity");
-        s.register_component_typed::<Health>("Health").expect("Health");
-        s.register_component_typed::<Transform>("Transform").expect("Transform");
-        s.register_component_typed::<Color>("Color").expect("Color");
-        s.register_tag("Disabled").expect("Disabled");
-        s.register_tag("Active").expect("Active");
-        s.register_relation("Likes", false, false).expect("Likes");
-        s.register_relation("Eats", false, false).expect("Eats");
-        s.register_entity("Bob").expect("Bob");
-        s
-    }
-
-    fn format_row<'a>(
-        arena: &ComptimeTypeArena,
-        ty: blaze_comptime::types::ComptimeType,
-        buf: &'a mut CapVec<u8>,
-    ) -> &'a str
-    using alloc: Alloc<'_> {
-        buf.clear();
-        format_ecs_row_type(arena, ty, buf).expect("format_ecs_row_type");
-        core::str::from_utf8(buf.as_slice()).expect("utf8")
+    fn demo_schema() -> Result<EcsSchema, EcsQueryError> using alloc: Alloc<'_> {
+        let mut s = query_guard(EcsSchema::with_builtins()?, alloc);
+        s.register_component_typed::<Position>("Position")?;
+        s.register_component_typed::<Velocity>("Velocity")?;
+        s.register_component_typed::<Health>("Health")?;
+        s.register_component_typed::<Transform>("Transform")?;
+        s.register_component_typed::<Color>("Color")?;
+        s.register_tag("Disabled")?;
+        s.register_tag("Active")?;
+        s.register_relation("Likes", false, false)?;
+        s.register_relation("Eats", false, false)?;
+        s.register_entity("Bob")?;
+        Ok(LinearGuard::dismiss(s))
     }
 
     #[test]
-    fn parse_flecs_42_full_query_grammar() {
+    fn parse_flecs_42_full_query_grammar() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
             let dsl = "[in] Position, [inout] Velocity, [out] Transform, [none] Active, \
                        !Disabled, ?Health, Position(up(ChildOf)), Transform(cascade(ChildOf)), \
                        Color(self|up(IsA)), (ChildOf, $parent), (Likes, Bob), (Eats, *), (IsA, _), \
                        $parent.Position, Active || Disabled";
-            let ast = parse_ecs_query(dsl).expect("parse full grammar");
+            let ast = query_guard(parse_ecs_query(dsl)?, alloc);
 
             assert_eq!(ast.clauses().len(), 15);
             assert_eq!(ast.terms().len(), 16);
@@ -4733,30 +4698,30 @@ mod tests {
             assert_eq!(t[13].pred, TermPred::Component("Position"));
             assert_eq!(t[14].oper, TermOper::Or);
             assert_eq!(t[15].oper, TermOper::Or);
-
-            ast.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn synthesize_row_struct_and_deterministic_cache_hit() {
+    fn synthesize_row_struct_and_deterministic_cache_hit() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let schema = demo_schema();
-            let mut arena = ComptimeTypeArena::new();
+            let schema = query_guard(demo_schema()?, alloc);
+            let mut arena = query_guard(ComptimeTypeArena::new(), alloc);
 
-            let q1 = parse_ecs_query(
+            let q1 = query_guard(parse_ecs_query(
                 "[in] Position, [inout] Velocity, !Disabled, [none] Active, ?Health, (ChildOf, $parent)",
-            )
-            .expect("parse q1");
-            let row1 = synthesize_ecs_query_row(&mut arena, &schema, &q1).expect("synth q1");
+            )?, alloc);
+            let row1 = synthesize_ecs_query_row(&mut arena, &schema, &q1)?;
 
             assert_eq!(row1.field_count, 4);
             assert_eq!(row1.var_count, 1);
             assert_eq!(arena.cache_misses(), 1);
             assert_eq!(arena.cache_hits(), 0);
 
-            let entry = arena.get_synthesized(row1.row_key).expect("row entry");
+            let Some(entry) = arena.get_synthesized(row1.row_key) else {
+                panic!("synthesized row missing from the arena under its returned key");
+            };
             let fields = arena.synthesized_fields(entry);
             assert_eq!(fields.len(), 4);
 
@@ -4789,44 +4754,42 @@ mod tests {
             assert_eq!(arena.str_at(fields[3].name), "parent");
             assert!(matches!(arena.kind_of(fields[3].ty), Some(TypeExprKind::Named { .. })));
 
-            let mut buf = CapVec::<u8>::new();
+            let mut buf = query_guard(cap::Vec::<u8>::new(), alloc);
+            format_ecs_row_type(&arena, row1.row_ty, &mut buf)?;
             assert_eq!(
-                format_row(&arena, row1.row_ty, &mut buf),
-                "{ position: &Position, velocity: &mut Velocity, health: Option<&Health>, parent: Entity }"
+                buf.as_slice(),
+                b"{ position: &Position, velocity: &mut Velocity, health: Option<&Health>, parent: Entity }"
             );
 
             // Reformatted equivalent query (using `&Position`, `mut Velocity`, comments & newlines)
             // MUST hit the exact SynthesizedStructKey cache (Rule 23: cache_hits increments!).
-            let q2 = parse_ecs_query(
+            let q2 = query_guard(parse_ecs_query(
                 "# physics step\n&Position,\n mut Velocity,\n !Disabled,\n ?Health,\n (ChildOf, $parent),",
-            )
-            .expect("parse q2");
-            let row2 = synthesize_ecs_query_row(&mut arena, &schema, &q2).expect("synth q2");
+            )?, alloc);
+            let row2 = synthesize_ecs_query_row(&mut arena, &schema, &q2)?;
             assert_eq!(row2.row_key, row1.row_key);
             assert_eq!(row2.row_ty, row1.row_ty);
             assert_eq!(arena.cache_misses(), 1);
             assert_eq!(arena.cache_hits(), 1);
-
-            buf.drop_with(alloc);
-            q1.drop_with(alloc);
-            q2.drop_with(alloc);
-            arena.drop_with(alloc);
-            schema.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn compile_time_aliasing_unknown_unbound_and_invalid_cascade_refused() {
+    fn compile_time_aliasing_unknown_unbound_and_invalid_cascade_refused() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let schema = demo_schema();
-            let mut arena = ComptimeTypeArena::new();
+            let schema = query_guard(demo_schema()?, alloc);
+            let mut arena = query_guard(ComptimeTypeArena::new(), alloc);
 
             // 1. Empty query refused.
-            assert_eq!(parse_ecs_query("   \n # only comment").unwrap_err(), EcsQueryError::EmptyQuery);
+            assert!(matches!(
+                parse_ecs_query("   \n # only comment").map(|ast| query_guard(ast, alloc)),
+                Err(EcsQueryError::EmptyQuery)
+            ));
 
             // 2. Compile-time aliasing refusal: `[inout] Position, [in] Position` -> MutAliasConflict!
-            let q_alias = parse_ecs_query("[inout] Position, [in] Position").expect("parse alias");
+            let q_alias = query_guard(parse_ecs_query("[inout] Position, [in] Position")?, alloc);
             assert!(matches!(
                 synthesize_ecs_query_row(&mut arena, &schema, &q_alias),
                 Err(EcsQueryError::MutAliasConflict { .. })
@@ -4836,39 +4799,39 @@ mod tests {
             assert_eq!(arena.cache_misses(), 0);
 
             // 3. Double mutable borrow & mutable borrow of shared ancestor refused.
-            let q_double_mut = parse_ecs_query("mut Velocity, [out] Velocity").expect("parse");
+            let q_double_mut = query_guard(parse_ecs_query("mut Velocity, [out] Velocity")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_double_mut),
                 Err(EcsQueryError::MutAliasConflict { .. })
             ));
-            let q_mut_up = parse_ecs_query("[inout] Position(up(ChildOf))").expect("parse");
+            let q_mut_up = query_guard(parse_ecs_query("[inout] Position(up(ChildOf))")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_mut_up),
                 Err(EcsQueryError::MutAliasConflict { .. })
             ));
 
             // 4. Unknown component refused.
-            let q_unknown = parse_ecs_query("[in] Position, ?NonExistent").expect("parse");
+            let q_unknown = query_guard(parse_ecs_query("[in] Position, ?NonExistent")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_unknown),
                 Err(EcsQueryError::UnknownComponent { .. })
             ));
 
             // 5. Unbound `$var` refused.
-            let q_unbound = parse_ecs_query("[in] Position, $parent.Position").expect("parse");
+            let q_unbound = query_guard(parse_ecs_query("[in] Position, $parent.Position")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_unbound),
                 Err(EcsQueryError::UnboundVar { .. })
             ));
 
             // 6. Invalid `cascade` on non-traversable relation (`Likes`) and conflicting cascades refused.
-            let q_bad_cascade = parse_ecs_query("Transform(cascade(Likes))").expect("parse");
+            let q_bad_cascade = query_guard(parse_ecs_query("Transform(cascade(Likes))")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_bad_cascade),
                 Err(EcsQueryError::InvalidCascade { .. })
             ));
             let q_two_cascades =
-                parse_ecs_query("Transform(cascade(ChildOf)), Position(cascade(IsA))").expect("parse");
+                query_guard(parse_ecs_query("Transform(cascade(ChildOf)), Position(cascade(IsA))")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_two_cascades),
                 Err(EcsQueryError::InvalidCascade { .. })
@@ -4876,38 +4839,28 @@ mod tests {
 
             // 7. Invalid access modifier refused at parse time.
             assert!(matches!(
-                parse_ecs_query("[bogus] Position").unwrap_err(),
-                EcsQueryError::InvalidModifier { .. }
+                parse_ecs_query("[bogus] Position").map(|ast| query_guard(ast, alloc)),
+                Err(EcsQueryError::InvalidModifier { .. })
             ));
             assert!(matches!(
-                parse_ecs_query("[inout] !Disabled").unwrap_err(),
-                EcsQueryError::InvalidModifier { .. }
+                parse_ecs_query("[inout] !Disabled").map(|ast| query_guard(ast, alloc)),
+                Err(EcsQueryError::InvalidModifier { .. })
             ));
-
-            q_alias.drop_with(alloc);
-            q_double_mut.drop_with(alloc);
-            q_mut_up.drop_with(alloc);
-            q_unknown.drop_with(alloc);
-            q_unbound.drop_with(alloc);
-            q_bad_cascade.drop_with(alloc);
-            q_two_cascades.drop_with(alloc);
-            arena.drop_with(alloc);
-            schema.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn cost_ordered_planner_places_narrow_exclusions_and_joins_before_broad_scans() {
+    fn cost_ordered_planner_places_narrow_exclusions_and_joins_before_broad_scans() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let schema = demo_schema();
+            let schema = query_guard(demo_schema()?, alloc);
             // Intentionally written in worst order: optional -> wildcard -> components -> var-read -> pair -> not.
-            let ast = parse_ecs_query(
+            let ast = query_guard(parse_ecs_query(
                 "?Health, (Eats, *), $parent.Position, [in] Position, [inout] Velocity, (ChildOf, $parent), !Disabled, Active",
-            )
-            .expect("parse");
+            )?, alloc);
 
-            let plan = plan_ecs_query(&schema, &ast).expect("plan");
+            let plan = query_guard(plan_ecs_query(&schema, &ast)?, alloc);
             let tiers: [CostTier; 8] = [
                 plan.steps()[0].tier,
                 plan.steps()[1].tier,
@@ -4931,60 +4884,58 @@ mod tests {
                     CostTier::OptionalFetch,     // ?Health
                 ]
             );
-
-            plan.drop_with(alloc);
-            ast.drop_with(alloc);
-            schema.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_exec_dsl_query_end_to_end_physics_and_parent_bindings() {
+    fn live_world_exec_dsl_query_end_to_end_physics_and_parent_bindings() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let pos_cid = world.register_copy::<Position>().expect("reg Position");
-            let _ = world.register_copy::<Velocity>().expect("reg Velocity");
-            let _ = world.register_copy::<Health>().expect("reg Health");
-            let disabled_tag = world.tag_entity::<Disabled>().expect("Disabled tag");
+            let mut world = query_guard(World::new()?, a);
+            let pos_cid = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Velocity>()?;
+            let _ = world.register_copy::<Health>()?;
+            let disabled_tag = world.tag_entity::<Disabled>()?;
             let child_of = world.child_of();
 
             // Spawn two parent entities.
-            let parent_a = world.spawn_named("ParentA").expect("ParentA");
-            world.set(parent_a, Position { x: 100, y: 0 }).expect("parent_a pos");
-            let parent_b = world.spawn_named("ParentB").expect("ParentB");
-            world.set(parent_b, Position { x: 200, y: 0 }).expect("parent_b pos");
+            let parent_a = world.spawn_named("ParentA")?;
+            world.set(parent_a, Position { x: 100, y: 0 })?;
+            let parent_b = world.spawn_named("ParentB")?;
+            world.set(parent_b, Position { x: 200, y: 0 })?;
 
             // e1: child of parent_a, has Position + Velocity + Health (MATCHES, Some(Health))
-            let e1 = world.spawn().expect("e1");
-            world.set(e1, Position { x: 1, y: 2 }).expect("e1 pos");
-            world.set(e1, Velocity { dx: 10, dy: 20 }).expect("e1 vel");
-            world.set(e1, Health(80)).expect("e1 health");
-            world.add_pair(e1, child_of, parent_a).expect("e1 parent");
+            let e1 = world.spawn()?;
+            world.set(e1, Position { x: 1, y: 2 })?;
+            world.set(e1, Velocity { dx: 10, dy: 20 })?;
+            world.set(e1, Health(80))?;
+            world.add_pair(e1, child_of, parent_a)?;
 
             // e2: child of parent_b, has Position + Velocity, NO Health (MATCHES, None Health)
-            let e2 = world.spawn().expect("e2");
-            world.set(e2, Position { x: 3, y: 4 }).expect("e2 pos");
-            world.set(e2, Velocity { dx: 30, dy: 40 }).expect("e2 vel");
-            world.add_pair(e2, child_of, parent_b).expect("e2 parent");
+            let e2 = world.spawn()?;
+            world.set(e2, Position { x: 3, y: 4 })?;
+            world.set(e2, Velocity { dx: 30, dy: 40 })?;
+            world.add_pair(e2, child_of, parent_b)?;
 
             // e3: child of parent_a, has Position + Velocity + Disabled (EXCLUDED by !Disabled)
-            let e3 = world.spawn().expect("e3");
-            world.set(e3, Position { x: 5, y: 6 }).expect("e3 pos");
-            world.set(e3, Velocity { dx: 50, dy: 60 }).expect("e3 vel");
-            world.add_tag(e3, disabled_tag).expect("e3 disabled");
-            world.add_pair(e3, child_of, parent_a).expect("e3 parent");
+            let e3 = world.spawn()?;
+            world.set(e3, Position { x: 5, y: 6 })?;
+            world.set(e3, Velocity { dx: 50, dy: 60 })?;
+            world.add_tag(e3, disabled_tag)?;
+            world.add_pair(e3, child_of, parent_a)?;
 
             // e4: orphan (no ChildOf pair) with Position + Velocity (EXCLUDED by (ChildOf, $parent))
-            let e4 = world.spawn().expect("e4");
-            world.set(e4, Position { x: 7, y: 8 }).expect("e4 pos");
-            world.set(e4, Velocity { dx: 70, dy: 80 }).expect("e4 vel");
+            let e4 = world.spawn()?;
+            world.set(e4, Position { x: 7, y: 8 })?;
+            world.set(e4, Velocity { dx: 70, dy: 80 })?;
 
             let dsl = "[in] Position, [inout] Velocity, !Disabled, ?Health, (ChildOf, $parent)";
 
-            let mut arena = ComptimeTypeArena::new();
+            let mut arena = query_guard(ComptimeTypeArena::new(), a);
             let (compiled, synth_row) =
-                compile_ecs_query_with_row(&world, &mut arena, dsl).expect("compile_with_row");
+                compile_ecs_query_with_row(&world, &mut arena, dsl)?;
+            let compiled = query_guard(compiled, a);
             assert_eq!(synth_row.field_count, 4);
             assert_eq!(synth_row.var_count, 1);
 
@@ -4999,7 +4950,7 @@ mod tests {
             let matched = world
                 .exec_compiled_query(&compiled, |row| {
                     let ent = row.entity();
-                    let parent = row.var("parent").expect("$parent bound");
+                    let parent = row.var("parent");
                     let pos = *row.get::<Position>()?;
                     let health = row.get_opt::<Health>()?.copied();
 
@@ -5015,55 +4966,52 @@ mod tests {
 
                     if ent == e1 {
                         seen_e1 = true;
-                        assert_eq!(parent, parent_a);
+                        assert_eq!(parent, Some(parent_a));
                         assert_eq!(health, Some(Health(80)));
                     } else if ent == e2 {
                         seen_e2 = true;
-                        assert_eq!(parent, parent_b);
+                        assert_eq!(parent, Some(parent_b));
                         assert_eq!(health, None);
                     } else {
                         panic!("unexpected entity matched: {ent:?}");
                     }
                     Ok(())
-                })
-                .expect("exec_compiled_query");
+                })?;
 
             assert_eq!(matched, 2);
             assert!(seen_e1);
             assert!(seen_e2);
 
-            compiled.drop_with(a);
-            arena.drop_with(a);
 
-            assert_eq!(world.get::<Velocity>(e1).expect("e1 vel"), Some(&Velocity { dx: 11, dy: 22 }));
-            assert_eq!(world.get::<Velocity>(e2).expect("e2 vel"), Some(&Velocity { dx: 33, dy: 44 }));
-            assert_eq!(world.get::<Velocity>(e3).expect("e3 vel"), Some(&Velocity { dx: 50, dy: 60 }));
-            assert_eq!(world.get::<Velocity>(e4).expect("e4 vel"), Some(&Velocity { dx: 70, dy: 80 }));
-            world.free();
+            assert_eq!(world.get::<Velocity>(e1)?, Some(&Velocity { dx: 11, dy: 22 }));
+            assert_eq!(world.get::<Velocity>(e2)?, Some(&Velocity { dx: 33, dy: 44 }));
+            assert_eq!(world.get::<Velocity>(e3)?, Some(&Velocity { dx: 50, dy: 60 }));
+            assert_eq!(world.get::<Velocity>(e4)?, Some(&Velocity { dx: 70, dy: 80 }));
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_cascade_and_up_traversal_and_var_subject_execution() {
+    fn live_world_cascade_and_up_traversal_and_var_subject_execution() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Transform>().expect("Transform");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Color>().expect("Color");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Transform>()?;
+            let _ = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Color>()?;
             let child_of = world.child_of();
             let is_a = world.is_a();
 
-            let leaf = world.spawn().expect("leaf");
-            let mid = world.spawn().expect("mid");
-            let root = world.spawn().expect("root");
+            let leaf = world.spawn()?;
+            let mid = world.spawn()?;
+            let root = world.spawn()?;
 
-            world.set(root, Transform { world_x: 10 }).expect("root tf");
-            world.set(mid, Transform { world_x: 5 }).expect("mid tf");
-            world.set(leaf, Transform { world_x: 2 }).expect("leaf tf");
+            world.set(root, Transform { world_x: 10 })?;
+            world.set(mid, Transform { world_x: 5 })?;
+            world.set(leaf, Transform { world_x: 2 })?;
 
-            world.add_pair(mid, child_of, root).expect("mid -> root");
-            world.add_pair(leaf, child_of, mid).expect("leaf -> mid");
+            world.add_pair(mid, child_of, root)?;
+            world.add_pair(leaf, child_of, mid)?;
 
             let mut order = [Entity::NULL; 3];
             let mut n = 0usize;
@@ -5076,21 +5024,20 @@ mod tests {
                     let tf = row.get_mut::<Transform>()?;
                     tf.world_x *= 2;
                     Ok(())
-                })
-                .expect("cascade exec");
+                })?;
             assert_eq!(count, 3);
             assert_eq!(order, [root, mid, leaf]);
-            assert_eq!(world.get::<Transform>(root).unwrap(), Some(&Transform { world_x: 20 }));
-            assert_eq!(world.get::<Transform>(mid).unwrap(), Some(&Transform { world_x: 10 }));
-            assert_eq!(world.get::<Transform>(leaf).unwrap(), Some(&Transform { world_x: 4 }));
+            assert_eq!(world.get::<Transform>(root)?, Some(&Transform { world_x: 20 }));
+            assert_eq!(world.get::<Transform>(mid)?, Some(&Transform { world_x: 10 }));
+            assert_eq!(world.get::<Transform>(leaf)?, Some(&Transform { world_x: 4 }));
 
-            let prefab = world.spawn_prefab("EnemyPrefab").expect("prefab");
-            world.set(prefab, Color(0xFF00AA)).expect("prefab color");
+            let prefab = world.spawn_prefab("EnemyPrefab")?;
+            world.set(prefab, Color(0xFF00AA))?;
 
-            let unit = world.spawn().expect("unit");
-            world.set(unit, Position { x: 1, y: 1 }).expect("unit pos");
-            world.add_pair(unit, is_a, prefab).expect("unit IsA prefab");
-            world.add_pair(unit, child_of, root).expect("unit ChildOf root");
+            let unit = world.spawn()?;
+            world.set(unit, Position { x: 1, y: 1 })?;
+            world.add_pair(unit, is_a, prefab)?;
+            world.add_pair(unit, child_of, root)?;
 
             let mut observed_color = 0u32;
             let mut observed_parent_x = 0i32;
@@ -5104,27 +5051,26 @@ mod tests {
                         observed_parent_x = row.get_on_var::<Transform>("parent")?.world_x;
                         Ok(())
                     },
-                )
-                .expect("self|up + var join");
+                )?;
             assert_eq!(joined, 1);
             assert_eq!(observed_color, 0xFF00AA);
             assert_eq!(observed_parent_x, 20);
-            world.free();
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_or_and_read_only_access_enforcement() {
+    fn live_world_or_and_read_only_access_enforcement() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let pos_cid = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Velocity>().expect("Velocity");
+            let mut world = query_guard(World::new()?, a);
+            let pos_cid = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Velocity>()?;
 
-            let e_pos = world.spawn().expect("e_pos");
-            world.set(e_pos, Position { x: 9, y: 0 }).expect("pos");
-            let e_vel = world.spawn().expect("e_vel");
-            world.set(e_vel, Velocity { dx: 4, dy: 0 }).expect("vel");
+            let e_pos = world.spawn()?;
+            world.set(e_pos, Position { x: 9, y: 0 })?;
+            let e_vel = world.spawn()?;
+            world.set(e_vel, Velocity { dx: 4, dy: 0 })?;
 
             let mut found_pos = 0i32;
             let mut found_vel = 0i32;
@@ -5137,8 +5083,7 @@ mod tests {
                         found_vel += v.dx;
                     }
                     Ok(())
-                })
-                .expect("or exec");
+                })?;
             assert_eq!(n, 2);
             assert_eq!(found_pos, 9);
             assert_eq!(found_vel, 4);
@@ -5150,8 +5095,7 @@ mod tests {
                         Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) })
                     );
                     Ok(())
-                })
-                .expect("readonly check");
+                })?;
             assert_eq!(ro_count, 1);
 
             let wo_count = world
@@ -5163,105 +5107,101 @@ mod tests {
                     let p = row.get_mut::<Position>()?;
                     p.x = 77;
                     Ok(())
-                })
-                .expect("writeonly check");
+                })?;
             assert_eq!(wo_count, 1);
-            assert_eq!(world.get::<Position>(e_pos).unwrap(), Some(&Position { x: 77, y: 0 }));
-            world.free();
+            assert_eq!(world.get::<Position>(e_pos)?, Some(&Position { x: 77, y: 0 }));
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_mixed_tier_chained_join_and_negated_traversal() {
+    fn live_world_mixed_tier_chained_join_and_negated_traversal() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Color>().expect("Color");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Color>()?;
             let child_of = world.child_of();
 
-            let grandparent = world.spawn_named("Grandparent").expect("Grandparent");
-            world.set(grandparent, Color(0x112233)).expect("gp color");
+            let grandparent = world.spawn_named("Grandparent")?;
+            world.set(grandparent, Color(0x112233))?;
 
-            let parent = world.spawn_named("Parent").expect("Parent");
-            world.add_pair(parent, child_of, grandparent).expect("parent -> gp");
+            let parent = world.spawn_named("Parent")?;
+            world.add_pair(parent, child_of, grandparent)?;
 
-            let child = world.spawn().expect("child");
-            world.set(child, Position { x: 1, y: 2 }).expect("child pos");
-            world.add_pair(child, child_of, parent).expect("child -> parent");
+            let child = world.spawn()?;
+            world.set(child, Position { x: 1, y: 2 })?;
+            world.add_pair(child, child_of, parent)?;
 
-            let orphan = world.spawn().expect("orphan");
-            world.set(orphan, Position { x: 3, y: 4 }).expect("orphan pos");
+            let orphan = world.spawn()?;
+            world.set(orphan, Position { x: 3, y: 4 })?;
 
-            let mut seen_rel = Entity::NULL;
-            let mut seen_parent = Entity::NULL;
-            let mut seen_gp = Entity::NULL;
+            let mut seen_rel = None;
+            let mut seen_parent = None;
+            let mut seen_gp = None;
             let chained = world
                 .exec_dsl_query("[in] Position, ($rel, $parent), $parent.(ChildOf, $gp)", |row| {
                     assert_eq!(row.entity(), child);
-                    seen_rel = row.var("rel").expect("$rel");
-                    seen_parent = row.var("parent").expect("$parent");
-                    seen_gp = row.var("gp").expect("$gp");
+                    seen_rel = row.var("rel");
+                    seen_parent = row.var("parent");
+                    seen_gp = row.var("gp");
                     Ok(())
-                })
-                .expect("chained join");
+                })?;
             assert_eq!(chained, 1);
-            assert_eq!(seen_rel, child_of);
-            assert_eq!(seen_parent, parent);
-            assert_eq!(seen_gp, grandparent);
+            assert_eq!(seen_rel, Some(child_of));
+            assert_eq!(seen_parent, Some(parent));
+            assert_eq!(seen_gp, Some(grandparent));
 
             let mut matched_ent = Entity::NULL;
             let neg_count = world
                 .exec_dsl_query("[in] Position, !Color(up(ChildOf))", |row| {
                     matched_ent = row.entity();
                     Ok(())
-                })
-                .expect("negated traversal");
+                })?;
             assert_eq!(neg_count, 1);
             assert_eq!(matched_ent, orphan);
-            world.free();
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_cardinality_reordering_and_bound_var_negation() {
+    fn live_world_cardinality_reordering_and_bound_var_negation() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Velocity>().expect("Velocity");
-            let _ = world.register_copy::<Health>().expect("Health");
-            let likes = world.spawn_named("Likes").expect("Likes");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Velocity>()?;
+            let _ = world.register_copy::<Health>()?;
+            let likes = world.spawn_named("Likes")?;
             let child_of = world.child_of();
 
-            let parent = world.spawn_named("Boss").expect("Boss");
+            let parent = world.spawn_named("Boss")?;
             for i in 0..5 {
-                let e = world.spawn().expect("e");
-                world.set(e, Position { x: i, y: 0 }).expect("pos");
+                let e = world.spawn()?;
+                world.set(e, Position { x: i, y: 0 })?;
             }
-            let with_health = world.spawn().expect("with_health");
-            world.set(with_health, Position { x: 10, y: 0 }).expect("pos");
-            world.set(with_health, Health(50)).expect("health");
+            let with_health = world.spawn()?;
+            world.set(with_health, Position { x: 10, y: 0 })?;
+            world.set(with_health, Health(50))?;
 
-            let rare = world.spawn().expect("rare");
-            world.set(rare, Position { x: 99, y: 1 }).expect("pos");
-            world.set(rare, Velocity { dx: 1, dy: 2 }).expect("vel");
-            world.add_pair(rare, child_of, parent).expect("child_of");
+            let rare = world.spawn()?;
+            world.set(rare, Position { x: 99, y: 1 })?;
+            world.set(rare, Velocity { dx: 1, dy: 2 })?;
+            world.add_pair(rare, child_of, parent)?;
 
-            let traitor = world.spawn().expect("traitor");
-            world.set(traitor, Position { x: 42, y: 2 }).expect("pos");
-            world.set(traitor, Velocity { dx: 3, dy: 4 }).expect("vel");
-            world.add_pair(traitor, child_of, parent).expect("child_of");
-            world.add_pair(traitor, likes, parent).expect("likes parent");
+            let traitor = world.spawn()?;
+            world.set(traitor, Position { x: 42, y: 2 })?;
+            world.set(traitor, Velocity { dx: 3, dy: 4 })?;
+            world.add_pair(traitor, child_of, parent)?;
+            world.add_pair(traitor, likes, parent)?;
 
             let compiled =
-                compile_ecs_query(&world, "[in] Position, [inout] Velocity").expect("compile");
+                query_guard(compile_ecs_query(&world, "[in] Position, [inout] Velocity")?, a);
             assert_eq!(compiled.steps().len(), 2);
             assert_eq!(compiled.steps()[0].tier, CostTier::RequiredComponent);
             assert_eq!(compiled.steps()[1].tier, CostTier::RequiredComponent);
             assert!(compiled.steps()[0].estimated_tables < compiled.steps()[1].estimated_tables);
             assert!(compiled.steps()[0].estimated_rows < compiled.steps()[1].estimated_rows);
-            compiled.drop_with(a);
 
             let mut matched_ent = Entity::NULL;
             let count = world
@@ -5269,72 +5209,67 @@ mod tests {
                     matched_ent = row.entity();
                     assert_eq!(row.var("parent"), Some(parent));
                     Ok(())
-                })
-                .expect("var negation");
+                })?;
             assert_eq!(count, 1);
             assert_eq!(matched_ent, rare);
-            world.free();
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_cached_dsl_query_changed_and_group_by() {
+    fn live_world_cached_dsl_query_changed_and_group_by() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let faction = world.spawn_named("Faction").expect("Faction");
-            let red = world.spawn_named("Red").expect("Red");
-            let blue = world.spawn_named("Blue").expect("Blue");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Position>()?;
+            let faction = world.spawn_named("Faction")?;
+            let red = world.spawn_named("Red")?;
+            let blue = world.spawn_named("Blue")?;
 
-            let e1 = world.spawn().expect("e1");
-            world.set(e1, Position { x: 1, y: 0 }).expect("e1 pos");
-            world.add_pair(e1, faction, blue).expect("e1 blue");
+            let e1 = world.spawn()?;
+            world.set(e1, Position { x: 1, y: 0 })?;
+            world.add_pair(e1, faction, blue)?;
 
-            let e2 = world.spawn().expect("e2");
-            world.set(e2, Position { x: 2, y: 0 }).expect("e2 pos");
-            world.add_pair(e2, faction, red).expect("e2 red");
+            let e2 = world.spawn()?;
+            world.set(e2, Position { x: 2, y: 0 })?;
+            world.add_pair(e2, faction, red)?;
 
-            let e3 = world.spawn().expect("e3");
-            world.set(e3, Position { x: 3, y: 0 }).expect("e3 pos");
-            world.add_pair(e3, faction, blue).expect("e3 blue");
+            let e3 = world.spawn()?;
+            world.set(e3, Position { x: 3, y: 0 })?;
+            world.add_pair(e3, faction, blue)?;
 
-            let mut cached = world
-                .compile_cached_dsl_query("changed(Position), group_by(Faction)")
-                .expect("compile cached");
+            let mut cached = query_guard(
+                world.compile_cached_dsl_query("changed(Position), group_by(Faction)")?,
+                a,
+            );
 
-            let mut groups = CapVec::<Option<Entity>>::new();
+            let mut groups = query_guard(cap::Vec::<Option<Entity>>::new(), a);
             let first = world
                 .exec_cached_dsl_query(&mut cached, |row| {
                     groups.try_push(row.group_id()).map_err(|r| EcsError::Alloc(r.why))?;
                     Ok(())
-                })
-                .expect("first exec");
+                })?;
             assert_eq!(first, 3);
             // Grouped by Faction target: contiguous runs (red vs blue, never interleaved).
             assert!(groups.as_slice()[0] == groups.as_slice()[1] || groups.as_slice()[1] == groups.as_slice()[2]);
-            groups.free();
 
             // Second run with no changes -> 0 rows AND causal cache hit incremented!
-            let second = world.exec_cached_dsl_query(&mut cached, |_| Ok(())).expect("second exec");
+            let second = world.exec_cached_dsl_query(&mut cached, |_| Ok(()))?;
             assert_eq!(second, 0);
             assert!(cached.table_sync_hits() >= 1);
 
             // Mutate only e2 -> third run visits ONLY e2!
             world.advance_tick();
-            world.set(e2, Position { x: 99, y: 0 }).expect("e2 update");
+            world.set(e2, Position { x: 99, y: 0 })?;
             let mut seen = Entity::NULL;
             let third = world
                 .exec_cached_dsl_query(&mut cached, |row| {
                     seen = row.entity();
                     Ok(())
-                })
-                .expect("third exec");
+                })?;
             assert_eq!(third, 1);
             assert_eq!(seen, e2);
-
-            cached.free();
-            world.free();
         }
+        Ok(())
     }
 }

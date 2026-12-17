@@ -11,7 +11,7 @@
 //! - [`boolean`]: BVH-localized mesh-arrangement CSG booleans (`union`, `difference`, `intersection`).
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -19,9 +19,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate std;
 
 pub mod boolean;
 pub mod mesh;
@@ -51,6 +48,8 @@ pub use selector::{Axis, EdgeSelector, FaceSelector, count_selected_faces, selec
 pub enum PolyError {
     Alloc(AllocFailure),
     InvalidParameter,
+    LineageExhausted,
+    OperationExhausted,
     NonFiniteCoordinate,
     InvalidVertexIndex,
     DegenerateFace,

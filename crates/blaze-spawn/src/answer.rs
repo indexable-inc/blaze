@@ -34,8 +34,7 @@ pub enum Seen {
 }
 
 impl Seen {
-    pub(crate) fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let path = String::from_str(self.path());
+    pub(crate) fn with_path(&self, #[blaze::consumes] path: String) -> Self {
         match self {
             Self::Read { digest, .. } => Self::Read { path, digest: *digest },
             Self::Miss { .. } => Self::Miss { path },
@@ -176,11 +175,11 @@ impl DropWith<Alloc<'_>> for AnswerError {
 }
 
 fn strictly_sorted_written(written: &[Written]) -> bool {
-    written.windows(2).all(|pair| pair[0].path < pair[1].path)
+    written.iter().zip(written.iter().skip(1)).all(|(a, b)| a.path < b.path)
 }
 
 fn strictly_sorted_seen(seen: &[Seen]) -> bool {
-    seen.windows(2).all(|pair| pair[0].order(&pair[1]) == Ordering::Less)
+    seen.iter().zip(seen.iter().skip(1)).all(|(a, b)| a.order(b) == Ordering::Less)
 }
 
 impl SpawnAnswer {
@@ -199,36 +198,30 @@ impl SpawnAnswer {
             |value| value.drop_with(alloc),
         );
         let written = &mut answer.written;
-        if let Some(at) = written.iter().position(|file| !guest_path_ok(&file.path)) {
-            let path = blaze_own::replace_linear(&mut written[at].path, String::new());
+        if let Some(file) = written.iter_mut().find(|file| !guest_path_ok(&file.path)) {
+            let path = blaze_own::replace_linear(&mut file.path, String::new());
             return Err(AnswerError::Path { path });
         }
         written.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        if let Some(twice) = written.windows(2).position(|pair| pair[0].path == pair[1].path) {
-            let path = blaze_own::replace_linear(&mut written[twice + 1].path, String::new());
-            return Err(AnswerError::WrittenTwice { path });
+        let mut files = written.iter_mut().peekable();
+        while let Some(file) = files.next() {
+            if files.peek().is_some_and(|next| file.path == next.path) {
+                let path = blaze_own::replace_linear(&mut file.path, String::new());
+                return Err(AnswerError::WrittenTwice { path });
+            }
         }
         let seen = &mut answer.seen;
         seen.sort_unstable_by(|a, b| a.order(b));
-        // Compact in one pass, keeping duplicate paths owned until explicit teardown.
-        let mut kept = 0usize;
-        for i in 0..seen.len() {
-            if kept > 0 && seen[kept - 1].order(&seen[i]) == Ordering::Equal {
-                if seen[kept - 1] != seen[i] {
-                    let path = match seen.remove_shift(i) {
-                        Seen::Read { path, .. } | Seen::Miss { path } | Seen::List { path, .. } => path,
-                    };
-                    return Err(AnswerError::SeenTwice { path });
-                }
-            } else {
-                if kept != i {
-                    seen.swap(kept, i);
-                }
-                kept += 1;
+        // Equal keys are adjacent. After removing exact repeats, any tie is a conflict.
+        seen.dedup_with(|row| row.drop_with(alloc));
+        let mut rows = seen.iter_mut().peekable();
+        while let Some(row) = rows.next() {
+            if rows.peek().is_some_and(|next| row.order(next) == Ordering::Equal) {
+                let path = match row {
+                    Seen::Read { path, .. } | Seen::Miss { path } | Seen::List { path, .. } => path,
+                };
+                return Err(AnswerError::SeenTwice { path: blaze_own::replace_linear(path, String::new()) });
             }
-        }
-        while seen.len() > kept {
-            seen.pop().expect("duplicate row past the retained prefix").drop_with(alloc);
         }
         Ok(LinearGuard::dismiss(answer))
     }
@@ -239,40 +232,41 @@ impl SpawnAnswer {
     }
 
     pub(crate) fn write_record(&self, out: &mut impl RecordBytes) {
-        let mut put = Put { out };
-        put.u64(LAYOUT);
-        match self.status {
-            Status::Code(code) => {
-                put.u8(1);
-                put.i32(code);
-            }
-            Status::Signal(signal) => {
-                put.u8(2);
-                put.u8(signal);
-            }
-        }
-        put.bytes(&self.stdout, "stdout");
-        put.bytes(&self.stderr, "stderr");
-        put.count(self.written.len(), "written");
-        for file in self.written.iter() {
-            put.str(&file.path, "written");
-            match &file.bytes {
-                None => put.u8(0),
-                Some(bytes) => {
+        Put::record(out, |put| {
+            put.u64(LAYOUT);
+            match self.status {
+                Status::Code(code) => {
                     put.u8(1);
-                    put.bytes(bytes, "written");
+                    put.i32(code);
+                }
+                Status::Signal(signal) => {
+                    put.u8(2);
+                    put.u8(signal);
                 }
             }
-        }
-        put.count(self.seen.len(), "seen");
-        for row in self.seen.iter() {
-            put.u8(row.kind());
-            put.str(row.path(), "seen");
-            match row {
-                Seen::Read { digest, .. } | Seen::List { digest, .. } => put.id(digest),
-                Seen::Miss { .. } => {}
+            put.bytes(&self.stdout, "stdout");
+            put.bytes(&self.stderr, "stderr");
+            put.count(self.written.len(), "written");
+            for file in self.written.iter() {
+                put.str(&file.path, "written");
+                match &file.bytes {
+                    None => put.u8(0),
+                    Some(bytes) => {
+                        put.u8(1);
+                        put.bytes(bytes, "written");
+                    }
+                }
             }
-        }
+            put.count(self.seen.len(), "seen");
+            for row in self.seen.iter() {
+                put.u8(row.kind());
+                put.str(row.path(), "seen");
+                match row {
+                    Seen::Read { digest, .. } | Seen::List { digest, .. } => put.id(digest),
+                    Seen::Miss { .. } => {}
+                }
+            }
+        });
     }
 
     /// The answer in `bytes`, refused unless canonical.
@@ -293,29 +287,39 @@ impl SpawnAnswer {
         let mut answer = LinearGuard::new(
             Self {
                 status,
-                stdout: Vec::from_slice(stdout),
-                stderr: Vec::from_slice(stderr),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
                 written: Vec::new(),
                 seen: Vec::new(),
             },
             |value| value.drop_with(alloc),
         );
+        answer.stdout.try_extend_from_slice(stdout).map_err(Malformed::Allocation)?;
+        answer.stderr.try_extend_from_slice(stderr).map_err(Malformed::Allocation)?;
         take.record_list(&mut answer.written, |take| with alloc = alloc {
             let path = take.str("written")?;
             let bytes = match take.u8()? {
                 0 => None,
-                1 => Some(Vec::from_slice(take.bytes()?)),
+                1 => Some(take.bytes()?),
                 2..=u8::MAX => return Err(Malformed::NotCanonical { field: "written" }),
             };
-            Ok(Written { path: String::from_str(path), bytes })
+            let path = LinearGuard::new(
+                String::try_from_str(path).map_err(Malformed::Allocation)?,
+                |text| text.drop_with(alloc),
+            );
+            let bytes = match bytes {
+                Some(data) => Some(Vec::try_from_slice(data).map_err(Malformed::Allocation)?),
+                None => None,
+            };
+            Ok(Written { path: LinearGuard::dismiss(path), bytes })
         })?;
         take.record_list(&mut answer.seen, |take| with alloc = alloc {
             let kind = take.u8()?;
             let path = take.str("seen")?;
             match kind {
-                1 => Ok(Seen::Read { digest: take.id()?, path: String::from_str(path) }),
-                2 => Ok(Seen::Miss { path: String::from_str(path) }),
-                3 => Ok(Seen::List { digest: take.id()?, path: String::from_str(path) }),
+                1 => Ok(Seen::Read { digest: take.id()?, path: String::try_from_str(path).map_err(Malformed::Allocation)? }),
+                2 => Ok(Seen::Miss { path: String::try_from_str(path).map_err(Malformed::Allocation)? }),
+                3 => Ok(Seen::List { digest: take.id()?, path: String::try_from_str(path).map_err(Malformed::Allocation)? }),
                 0 | 4..=u8::MAX => Err(Malformed::NotCanonical { field: "seen" }),
             }
         })?;

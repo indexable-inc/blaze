@@ -11,7 +11,7 @@ fn lines(findings: &mut [Finding<'_>]) -> Vec<String> {
     groups(findings)
         .map(|group| {
             let mut line = String::new();
-            group.line(&mut line).expect("a group has its words");
+            assert_eq!(group.line(&mut line), Ok(()), "a group has its words");
             line
         })
         .collect()

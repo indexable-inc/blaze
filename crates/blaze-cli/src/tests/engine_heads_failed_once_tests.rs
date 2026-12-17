@@ -14,7 +14,7 @@
 //! count the second, other words or another need are refused, and a cell is never both.
 
 use super::engine_check_tests::{engine_opts, opts};
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check, stdout, write};
 
 use crate::engine_heads_once::{Conflict, Entry, FailedEntry, HeadsOnce, OnceCounts, OnceError, OncePlant, Put, Sources};
 use blaze_ladder::front2::heads::Want;

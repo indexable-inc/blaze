@@ -149,9 +149,9 @@ impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ReportError::Write => f.write_str("the test report's writer refused a write"),
-            ReportError::TwoEntries { test } => write!(f, "test {} has two outcomes in one report", Hex(&test.0[..8])),
+            ReportError::TwoEntries { test } => write!(f, "test {} has two outcomes in one report", Hex(test.0.first_chunk::<8>().ok_or(fmt::Error)?)),
             ReportError::NoEntry { test } => {
-                write!(f, "a flaky finding names test {}, which has no outcome in this report", Hex(&test.0[..8]))
+                write!(f, "a flaky finding names test {}, which has no outcome in this report", Hex(test.0.first_chunk::<8>().ok_or(fmt::Error)?))
             }
             ReportError::TooMany { count } => write!(f, "{count} rows in one test report: more than a u32 counts"),
         }
@@ -189,16 +189,17 @@ const fn not_kept_key(why: NotKept) -> &'static str {
     }
 }
 
-const fn not_kept_index(why: NotKept) -> usize {
+fn not_kept_count(counts: &mut [u32; NOT_KEPT.len()], why: NotKept) -> &mut u32 {
+    let [clock, network, outside, foreign, unsandboxed, descriptor, threads, untraced] = counts;
     match why {
-        NotKept::Clock => 0,
-        NotKept::Network => 1,
-        NotKept::WroteOutside => 2,
-        NotKept::Foreign => 3,
-        NotKept::Unsandboxed => 4,
-        NotKept::Descriptor => 5,
-        NotKept::Threads => 6,
-        NotKept::Untraced => 7,
+        NotKept::Clock => clock,
+        NotKept::Network => network,
+        NotKept::WroteOutside => outside,
+        NotKept::Foreign => foreign,
+        NotKept::Unsandboxed => unsandboxed,
+        NotKept::Descriptor => descriptor,
+        NotKept::Threads => threads,
+        NotKept::Untraced => untraced,
     }
 }
 
@@ -215,15 +216,15 @@ const fn failure_key(why: Failure) -> &'static str {
 }
 
 /// A total order on failures, for sorting findings.
-const fn failure_rank(why: Failure) -> (u8, i64, u64) {
+fn failure_rank(why: Failure) -> (u8, i64, u64) {
     match why {
         Failure::Panicked => (0, 0, 0),
         Failure::DidNotPanic => (1, 0, 0),
         Failure::PanicTextMissing => (2, 0, 0),
-        Failure::Signal { number } => (3, number as i64, 0),
+        Failure::Signal { number } => (3, i64::from(number), 0),
         Failure::Refused => (4, 0, 0),
         Failure::TimedOut { after } => (5, 0, after.0),
-        Failure::NoReport { code } => (6, code as i64, 0),
+        Failure::NoReport { code } => (6, i64::from(code), 0),
     }
 }
 
@@ -266,19 +267,20 @@ pub fn failure(out: &mut dyn Write, style: Style, ending: &Ending<'_>) -> Result
 }
 
 /// The shown part of a failure's output, and how many of the output's first bytes are not shown.
-fn shown<'o>(failed: &Failed<'o>, cap: usize) -> (&'o [u8], u64) {
+fn shown<'o>(failed: &Failed<'o>, cap: usize) -> Result<(&'o [u8], u64), fmt::Error> {
     let tail = failed.output.tail;
-    let mut from = tail.len().saturating_sub(cap);
-    if from > 0 || failed.output.cut() > 0 {
+    let mut shown = tail.get(tail.len().saturating_sub(cap)..).ok_or(fmt::Error)?;
+    if tail.len() > cap || failed.output.cut() > 0 {
         // A cut inside a character: its continuation bytes are cut with it.
-        let mut skipped = 0;
-        while from < tail.len() && skipped < 3 && tail[from] & 0xC0 == 0x80 {
-            from += 1;
-            skipped += 1;
+        for _ in 0..3 {
+            let Some((byte, rest)) = shown.split_first() else { break };
+            if byte & 0xC0 != 0x80 {
+                break;
+            }
+            shown = rest;
         }
     }
-    let shown = &tail[from..];
-    (shown, failed.output.total.saturating_sub(shown.len() as u64))
+    Ok((shown, failed.output.total.saturating_sub(blaze_own::blaze_int::Cast::<usize, u64>::widen(shown.len()))))
 }
 
 fn failure_text(out: &mut dyn Write, style: Style, ending: &Ending<'_>) -> fmt::Result {
@@ -292,7 +294,7 @@ fn failure_text(out: &mut dyn Write, style: Style, ending: &Ending<'_>) -> fmt::
     if total == 0 {
         return Ok(());
     }
-    let (bytes, cut) = shown(&ending.failed, style.shown);
+    let (bytes, cut) = shown(&ending.failed, style.shown)?;
     write!(out, "---- {} output: {total} bytes", ending.path)?;
     if cut > 0 {
         write!(out, ", the first {cut} cut")?;
@@ -354,38 +356,51 @@ fn failure_json(out: &mut dyn Write, style: Style, ending: &Ending<'_>) -> fmt::
     json_str(out, ending.path)?;
     write!(out, ",\"micros\":{},\"ended\":", failed.micros)?;
     json_str(out, failure_key(failed.ended.why()))?;
-    let (message, at) = match failed.ended {
-        Ended::Panicked { message, .. } | Ended::PanicTextMissing { message, .. } => (Some(message), ending.at),
-        _ => (None, None),
-    };
+    let mut message = None;
+    let mut at = None;
+    let mut signal = None;
+    let mut code = None;
+    let mut after = None;
+    let mut refused = None;
+    let mut what = None;
+    match failed.ended {
+        Ended::Panicked { message: text, .. } | Ended::PanicTextMissing { message: text, .. } => {
+            message = Some(text);
+            at = ending.at;
+        }
+        Ended::DidNotPanic => {}
+        Ended::Signal { number } => signal = Some(number),
+        Ended::NoReport { code: status, .. } => code = Some(status),
+        Ended::TimedOut { after: elapsed } => after = Some(elapsed),
+        Ended::Refused { refusal, what: detail } => {
+            refused = Some(refusal_key(refusal));
+            what = Some(detail);
+        }
+    }
     out.write_str(",\"message\":")?;
     opt_str(out, message)?;
     out.write_str(",\"at\":")?;
     opt_str(out, at)?;
     out.write_str(",\"signal\":")?;
-    match failed.ended {
-        Ended::Signal { number } => write!(out, "{number}")?,
-        _ => out.write_str("null")?,
+    match signal {
+        Some(number) => write!(out, "{number}")?,
+        None => out.write_str("null")?,
     }
     out.write_str(",\"exit_code\":")?;
-    match failed.ended {
-        Ended::NoReport { code, .. } => write!(out, "{code}")?,
-        _ => out.write_str("null")?,
+    match code {
+        Some(code) => write!(out, "{code}")?,
+        None => out.write_str("null")?,
     }
     out.write_str(",\"after_ns\":")?;
-    match failed.ended {
-        Ended::TimedOut { after } => write!(out, "{}", after.0)?,
-        _ => out.write_str("null")?,
+    match after {
+        Some(after) => write!(out, "{}", after.0)?,
+        None => out.write_str("null")?,
     }
-    let (refused, what) = match failed.ended {
-        Ended::Refused { refusal, what } => (Some(refusal_key(refusal)), Some(what)),
-        _ => (None, None),
-    };
     out.write_str(",\"refused\":")?;
     opt_str(out, refused)?;
     out.write_str(",\"what\":")?;
     opt_str(out, what)?;
-    let (bytes, cut) = shown(failed, style.shown);
+    let (bytes, cut) = shown(failed, style.shown)?;
     write!(out, ",\"output_bytes\":{},\"output_cut\":{cut},\"output\":", failed.output.total)?;
     json_bytes(out, bytes)?;
     out.write_str("}\n")
@@ -413,7 +428,7 @@ impl Counts {
                 Outcome::Passed { kept, .. } => {
                     counts.passed += 1;
                     if let Err(why) = kept {
-                        counts.not_kept[not_kept_index(why)] += 1;
+                        *not_kept_count(&mut counts.not_kept, why) += 1;
                     }
                 }
                 Outcome::Failed { .. } => counts.failed += 1,
@@ -426,6 +441,10 @@ impl Counts {
 
     fn not_kept_total(&self) -> u32 {
         self.not_kept.iter().sum()
+    }
+
+    fn success(&self) -> bool {
+        self.failed == 0 && self.not_run == 0
     }
 }
 
@@ -482,33 +501,29 @@ fn write_summary(
 ) -> Result<(), ReportError> using alloc: Alloc<'_> {
     let not_run_count = u32::try_from(not_run.len()).map_err(|_| ReportError::TooMany { count: not_run.len() })?;
     let mut not_run_order = LinearGuard::new(Vec::from_slice(not_run), |rows: Vec<NotRun<'_>>| rows.drop_with(alloc));
-    not_run_order.sort_unstable_by(|a, b| (a.path, a.test).cmp(&(b.path, b.test)));
-    let count = u32::try_from(entries.len()).map_err(|_| ReportError::TooMany { count: entries.len() })?;
-    let flaky_count = u32::try_from(flaky.len()).map_err(|_| ReportError::TooMany { count: flaky.len() })?;
-
-    let mut by_id = LinearGuard::new(Vec::with_capacity(entries.len()), |rows: Vec<u32>| rows.drop_with(alloc));
-    for at in 0..count {
-        by_id.push(at);
+    not_run_order.sort_unstable_by_key(|row| row.test);
+    for count in [entries.len(), flaky.len()] {
+        u32::try_from(count).map_err(|_| ReportError::TooMany { count })?;
     }
-    by_id.sort_unstable_by(|a, b| entries[*a as usize].test.cmp(&entries[*b as usize].test));
-    for pair in by_id.windows(2) {
-        let test = entries[pair[0] as usize].test;
-        if test == entries[pair[1] as usize].test {
-            return Err(ReportError::TwoEntries { test });
+
+    // Reuse the same borrowed rows for id lookup and final path order.
+    let mut ordered = LinearGuard::new(Vec::with_capacity(entries.len()), |rows: Vec<&Entry<'_>>| rows.drop_with(alloc));
+    for entry in entries {
+        ordered.push(entry);
+    }
+    ordered.sort_unstable_by_key(|row| row.test);
+    for (a, b) in ordered.iter().zip(ordered.iter().skip(1)) {
+        if a.test == b.test {
+            return Err(ReportError::TwoEntries { test: a.test });
         }
     }
-    let mut by_path = LinearGuard::new(Vec::from_slice(by_id.as_slice()), |rows: Vec<u32>| rows.drop_with(alloc));
-    by_path.sort_unstable_by(|a, b| {
-        let (a, b) = (&entries[*a as usize], &entries[*b as usize]);
-        (a.path, a.test).cmp(&(b.path, b.test))
-    });
 
-    let mut findings = LinearGuard::new(Vec::with_capacity(flaky.len()), |rows: Vec<u32>| rows.drop_with(alloc));
-    for at in 0..flaky_count {
-        findings.push(at);
+    let mut findings = LinearGuard::new(Vec::with_capacity(flaky.len()), |rows: Vec<&Finding>| rows.drop_with(alloc));
+    for finding in flaky {
+        findings.push(finding);
     }
     findings.sort_unstable_by(|a, b| {
-        let (a, b) = (&flaky[*a as usize].flaky, &flaky[*b as usize].flaky);
+        let (a, b) = (&a.flaky, &b.flaky);
         (a.test, a.address, a.passed, a.failed, failure_rank(a.why)).cmp(&(
             b.test,
             b.address,
@@ -519,25 +534,25 @@ fn write_summary(
     });
     // Each finding's entry, by one binary search over the id order.
     let mut paths = LinearGuard::new(Vec::with_capacity(flaky.len()), |rows: Vec<&str>| rows.drop_with(alloc));
-    for at in findings.iter() {
-        let test = flaky[*at as usize].flaky.test;
-        match by_id.binary_search_by(|row| entries[*row as usize].test.cmp(&test)) {
-            Ok(row) => paths.push(entries[by_id[row] as usize].path),
-            Err(_) => return Err(ReportError::NoEntry { test }),
-        }
+    for finding in findings.iter() {
+        let test = finding.flaky.test;
+        let row = ordered.binary_search_by_key(&test, |entry| entry.test).map_err(|_| ReportError::NoEntry { test })?;
+        paths.push(ordered.get(row).ok_or(ReportError::NoEntry { test })?.path);
     }
     // A test not run has no outcome: in both lists, or twice in one, is two outcomes.
-    for pair in not_run_order.windows(2) {
-        if pair[0].test == pair[1].test {
-            return Err(ReportError::TwoEntries { test: pair[0].test });
+    for (a, b) in not_run_order.iter().zip(not_run_order.iter().skip(1)) {
+        if a.test == b.test {
+            return Err(ReportError::TwoEntries { test: a.test });
         }
     }
     for one in not_run_order.iter() {
-        if by_id.binary_search_by(|row| entries[*row as usize].test.cmp(&one.test)).is_ok() {
+        if ordered.binary_search_by_key(&one.test, |entry| entry.test).is_ok() {
             return Err(ReportError::TwoEntries { test: one.test });
         }
     }
 
+    ordered.sort_unstable_by(|a, b| (a.path, a.test).cmp(&(b.path, b.test)));
+    not_run_order.sort_unstable_by(|a, b| (a.path, a.test).cmp(&(b.path, b.test)));
     let mut counts = Counts::of(entries);
     counts.not_run = not_run_count;
     for one in not_run_order.iter() {
@@ -557,7 +572,7 @@ fn write_summary(
             }
         }
     }
-    let rows = SummaryRows { entries, by_path: &by_path, flaky, findings: &findings, paths: &paths };
+    let rows = SummaryRows { by_path: &ordered, findings: &findings, paths: &paths };
     match style.format {
         Format::Text => summary_text(out, style, &rows, &counts, filtered_out)?,
         Format::Json => summary_json(out, &rows, &counts, filtered_out)?,
@@ -568,10 +583,8 @@ fn write_summary(
 /// The pre-sorted views of one run's summary shared by [`summary_text`] and [`summary_json`].
 #[derive(Clone, Copy)]
 struct SummaryRows<'a, 'e> {
-    entries: &'a [Entry<'e>],
-    by_path: &'a [u32],
-    flaky: &'a [Finding],
-    findings: &'a [u32],
+    by_path: &'a [&'a Entry<'e>],
+    findings: &'a [&'a Finding],
     paths: &'a [&'e str],
 }
 
@@ -582,9 +595,8 @@ fn summary_text(
     counts: &Counts,
     filtered_out: u32,
 ) -> fmt::Result {
-    let SummaryRows { entries, by_path, flaky, findings, paths } = *rows;
-    for at in by_path {
-        let entry = &entries[*at as usize];
+    let SummaryRows { by_path, findings, paths } = *rows;
+    for entry in by_path {
         match entry.outcome {
             Outcome::Failed { why, .. } => {
                 paint(out, style, RED, "FAILED")?;
@@ -592,7 +604,7 @@ fn summary_text(
             }
             Outcome::Passed { kept: Err(why), .. } if style.verbose => match entry.not_kept_detail {
                 Some(detail) if !detail.is_empty() => writeln!(out, "not kept {}: {}: {detail}", entry.path, NotKeptWords(why))?,
-                _ => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
+                Some(_) | None => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
             },
             Outcome::Passed { kept: Err(_), .. }
             | Outcome::Cached(_)
@@ -601,21 +613,21 @@ fn summary_text(
             | Outcome::Bench => {}
         }
     }
-    for (at, path) in findings.iter().zip(paths) {
-        let flaky = &flaky[*at as usize].flaky;
+    for (finding, path) in findings.iter().zip(paths) {
+        let flaky = &finding.flaky;
         paint(out, style, YELLOW, "FLAKY")?;
         writeln!(
             out,
             " {path}: passed on checkout {}, {} on checkout {}",
-            Hex(&flaky.passed.0[..8]),
+            Hex(flaky.passed.0.first_chunk::<8>().ok_or(fmt::Error)?),
             Why(flaky.why),
-            Hex(&flaky.failed.0[..8])
+            Hex(flaky.failed.0.first_chunk::<8>().ok_or(fmt::Error)?)
         )?;
     }
     out.write_str("test result: ")?;
-    match counts.failed + counts.not_run {
-        0 => paint(out, style, GREEN, "ok")?,
-        _ => paint(out, style, RED, "FAILED")?,
+    match counts.success() {
+        true => paint(out, style, GREEN, "ok")?,
+        false => paint(out, style, RED, "FAILED")?,
     }
     write!(
         out,
@@ -653,7 +665,7 @@ fn summary_text(
     }
     out.write_char('\n')?;
     if !style.verbose && counts.not_kept_total() > 0 {
-        write_not_kept_note(out, style, entries, by_path, counts)?;
+        write_not_kept_note(out, style, by_path, counts)?;
     }
     Ok(())
 }
@@ -663,8 +675,7 @@ fn summary_text(
 fn write_not_kept_note(
     out: &mut dyn Write,
     style: Style,
-    entries: &[Entry<'_>],
-    by_path: &[u32],
+    by_path: &[&Entry<'_>],
     counts: &Counts,
 ) -> fmt::Result {
     let total = counts.not_kept_total();
@@ -689,24 +700,24 @@ fn write_not_kept_note(
         let mut details: [&str; 3] = [""; 3];
         let mut shown = 0usize;
         let mut more = false;
-        for &at in by_path {
-            let entry = &entries[at as usize];
+        for entry in by_path {
+            let Some(detail) = entry.not_kept_detail else { continue };
             if matches!(entry.outcome, Outcome::Passed { kept: Err(w), .. } if w == *why)
-                && let Some(detail) = entry.not_kept_detail
                 && !detail.is_empty()
-                && !details[..shown].contains(&detail)
+                && !details.contains(&detail)
             {
-                if shown < details.len() {
-                    details[shown] = detail;
+                if let Some(slot) = details.get_mut(shown) {
+                    *slot = detail;
                     shown += 1;
                 } else {
                     more = true;
+                    break;
                 }
             }
         }
         if shown > 0 {
             out.write_str(": ")?;
-            for (i, detail) in details[..shown].iter().enumerate() {
+            for (i, detail) in details.iter().take(shown).enumerate() {
                 if i > 0 {
                     out.write_str(", ")?;
                 }
@@ -726,9 +737,8 @@ fn summary_json(
     counts: &Counts,
     filtered_out: u32,
 ) -> fmt::Result {
-    let SummaryRows { entries, by_path, flaky, findings, paths } = *rows;
-    for at in by_path {
-        let entry = &entries[*at as usize];
+    let SummaryRows { by_path, findings, paths } = *rows;
+    for entry in by_path {
         let (outcome, ran, basis, not_kept, failure) = match entry.outcome {
             Outcome::Cached(basis) => (
                 "kept",
@@ -761,8 +771,7 @@ fn summary_json(
         opt_str(out, failure)?;
         out.write_str("}\n")?;
     }
-    for (at, path) in findings.iter().zip(paths) {
-        let finding = &flaky[*at as usize];
+    for (finding, path) in findings.iter().zip(paths) {
         let flaky = &finding.flaky;
         out.write_str("{\"event\":\"flaky\",\"test\":")?;
         hex(out, &flaky.test.0)?;
@@ -781,10 +790,7 @@ fn summary_json(
     write!(
         out,
         "{{\"event\":\"summary\",\"result\":\"{}\",\"ran\":{},\"passed\":{},\"failed\":{},\"reused\":{},\"not_kept\":{},\"not_kept_by\":{{",
-        match counts.failed + counts.not_run {
-            0 => "ok",
-            _ => "failed",
-        },
+        if counts.success() { "ok" } else { "failed" },
         counts.passed + counts.failed,
         counts.passed,
         counts.failed,
@@ -901,7 +907,7 @@ fn escape(out: &mut dyn Write, text: &str) -> fmt::Result {
             '\n' => out.write_str("\\n")?,
             '\r' => out.write_str("\\r")?,
             '\t' => out.write_str("\\t")?,
-            ch if (ch as u32) < 0x20 || ch == '\u{7f}' => write!(out, "\\u{:04x}", ch as u32)?,
+            ch if u32::from(ch) < 0x20 || ch == '\u{7f}' => write!(out, "\\u{:04x}", u32::from(ch))?,
             ch => out.write_char(ch)?,
         }
     }

@@ -1,5 +1,7 @@
 //! Files and names: what the file effects and the beneath-only opens use.
 
+use core::mem::{align_of, size_of};
+
 use super::{nr, raw};
 use crate::{Errno, Fd, Path, Timespec};
 
@@ -17,6 +19,7 @@ impl OwnedFd {
     /// `raw` is an open descriptor nothing else owns.
     #[blaze::noalloc]
     #[blaze::nopanic]
+    // SAFETY: the caller transfers sole ownership. Drop consumes it in one close.
     pub const unsafe fn from_raw(raw: i32) -> OwnedFd {
         OwnedFd(raw)
     }
@@ -41,7 +44,9 @@ impl OwnedFd {
 impl Drop for OwnedFd {
     fn drop(&mut self) {
         // SAFETY: `close` takes a number and no memory; this value owns the descriptor.
-        _ = unsafe { raw::syscall1(nr::CLOSE, self.0 as usize) };
+        if unsafe { raw::syscall1(nr::CLOSE, raw::signed(self.0)) } != 0 {
+            // Drop cannot report write-back errors. Retrying could close a reused descriptor.
+        }
     }
 }
 
@@ -50,7 +55,7 @@ impl Drop for OwnedFd {
 #[blaze::nopanic]
 pub(super) const fn arg(fd: Fd) -> usize {
     // Sign-extended, so `AT_FDCWD` (-100) is the kernel's.
-    fd.raw() as isize as usize
+    raw::signed(fd.raw())
 }
 
 /// The call's new descriptor, owned.
@@ -58,74 +63,90 @@ pub(super) const fn arg(fd: Fd) -> usize {
 #[blaze::nopanic]
 pub(super) fn owned(result: usize) -> Result<OwnedFd, Errno> {
     let raw = raw::check(result)?;
-    // SAFETY: the kernel returned a new descriptor to this call alone.
-    Ok(unsafe { OwnedFd::from_raw(raw as i32) })
+    // Success transfers a fresh Linux int descriptor.
+    i32::try_from(raw).map(OwnedFd).map_err(raw::overflow)
 }
 
 /// `AT_FDCWD`: paths are resolved from the process's current directory. For blaze-core's
 /// drivers, which still take whole paths; bstd has no current directory.
 pub const CWD: Fd = Fd::new(-100);
 
-flag_set! {
-    /// `open`'s flags. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` differ
-    /// between x86-64 and aarch64; the rest are the same.
-    OpenFlags: u32 {
-        /// `O_RDONLY`.
-        READ = 0;
-        /// `O_WRONLY`.
-        WRITE = 1;
-        /// `O_RDWR`.
-        READ_WRITE = 2;
-        /// `O_CREAT`.
-        CREATE = 0o100;
-        /// `O_EXCL`.
-        EXCLUSIVE = 0o200;
-        /// `O_NOCTTY`.
-        NO_CONTROLLING_TTY = 0o400;
-        /// `O_TRUNC`.
-        TRUNCATE = 0o1000;
-        /// `O_APPEND`.
-        APPEND = 0o2000;
-        /// `O_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `O_DSYNC`.
-        DATA_SYNC = 0o10000;
-        /// `O_DIRECT`.
-        DIRECT = if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 };
-        /// `O_DIRECTORY`.
-        DIRECTORY = if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 };
-        /// `O_NOFOLLOW`.
-        NO_FOLLOW = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
-        /// `O_NOATIME`.
-        NO_ACCESS_TIME = 0o1000000;
-        /// `O_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-        /// `O_PATH`.
-        PATH = 0o10000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum OpenFlagsDomain {}
+
+impl crate::flags::Domain for OpenFlagsDomain {
+    const NAME: &'static str = "OpenFlags";
 }
 
-flag_set! {
-    /// `openat2`'s `resolve` flags.
-    /// replaces libc::RESOLVE_NO_XDEV (blaze_sys::linux::Resolve::NO_XDEV)
-    /// replaces libc::RESOLVE_NO_MAGICLINKS (blaze_sys::linux::Resolve::NO_MAGICLINKS)
-    /// replaces libc::RESOLVE_NO_SYMLINKS (blaze_sys::linux::Resolve::NO_SYMLINKS)
-    /// replaces libc::RESOLVE_BENEATH (blaze_sys::linux::Resolve::BENEATH)
-    /// replaces libc::RESOLVE_IN_ROOT (blaze_sys::linux::Resolve::IN_ROOT)
-    Resolve: u64 {
-        /// `RESOLVE_NO_XDEV`.
-        NO_XDEV = 0x01;
-        /// `RESOLVE_NO_MAGICLINKS`.
-        NO_MAGICLINKS = 0x02;
-        /// `RESOLVE_NO_SYMLINKS`.
-        NO_SYMLINKS = 0x04;
-        /// `RESOLVE_BENEATH`.
-        BENEATH = 0x08;
-        /// `RESOLVE_IN_ROOT`.
-        IN_ROOT = 0x10;
-        /// `RESOLVE_CACHED`.
-        CACHED = 0x20;
-    }
+/// `open`'s flags. `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` differ
+/// between x86-64 and aarch64; the rest are the same.
+pub type OpenFlags = crate::flags::Flags<u32, OpenFlagsDomain>;
+
+impl OpenFlags {
+    /// `O_RDONLY`.
+    pub const READ: Self = Self::from_bits(0);
+    /// `O_WRONLY`.
+    pub const WRITE: Self = Self::from_bits(1);
+    /// `O_RDWR`.
+    pub const READ_WRITE: Self = Self::from_bits(2);
+    /// `O_CREAT`.
+    pub const CREATE: Self = Self::from_bits(0o100);
+    /// `O_EXCL`.
+    pub const EXCLUSIVE: Self = Self::from_bits(0o200);
+    /// `O_NOCTTY`.
+    pub const NO_CONTROLLING_TTY: Self = Self::from_bits(0o400);
+    /// `O_TRUNC`.
+    pub const TRUNCATE: Self = Self::from_bits(0o1000);
+    /// `O_APPEND`.
+    pub const APPEND: Self = Self::from_bits(0o2000);
+    /// `O_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `O_DSYNC`.
+    pub const DATA_SYNC: Self = Self::from_bits(0o10000);
+    /// `O_DIRECT`.
+    pub const DIRECT: Self = Self::from_bits(if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 });
+    /// `O_DIRECTORY`.
+    pub const DIRECTORY: Self = Self::from_bits(if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 });
+    /// `O_NOFOLLOW`.
+    pub const NO_FOLLOW: Self = Self::from_bits(if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 });
+    /// `O_NOATIME`.
+    pub const NO_ACCESS_TIME: Self = Self::from_bits(0o1000000);
+    /// `O_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
+    /// `O_PATH`.
+    pub const PATH: Self = Self::from_bits(0o10000000);
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ResolveDomain {}
+
+impl crate::flags::Domain for ResolveDomain {
+    const NAME: &'static str = "Resolve";
+}
+
+/// `openat2`'s `resolve` flags.
+/// replaces libc::RESOLVE_NO_XDEV (blaze_sys::linux::Resolve::NO_XDEV)
+/// replaces libc::RESOLVE_NO_MAGICLINKS (blaze_sys::linux::Resolve::NO_MAGICLINKS)
+/// replaces libc::RESOLVE_NO_SYMLINKS (blaze_sys::linux::Resolve::NO_SYMLINKS)
+/// replaces libc::RESOLVE_BENEATH (blaze_sys::linux::Resolve::BENEATH)
+/// replaces libc::RESOLVE_IN_ROOT (blaze_sys::linux::Resolve::IN_ROOT)
+pub type Resolve = crate::flags::Flags<u64, ResolveDomain>;
+
+impl Resolve {
+    /// `RESOLVE_NO_XDEV`.
+    pub const NO_XDEV: Self = Self::from_bits(0x01);
+    /// `RESOLVE_NO_MAGICLINKS`.
+    pub const NO_MAGICLINKS: Self = Self::from_bits(0x02);
+    /// `RESOLVE_NO_SYMLINKS`.
+    pub const NO_SYMLINKS: Self = Self::from_bits(0x04);
+    /// `RESOLVE_BENEATH`.
+    pub const BENEATH: Self = Self::from_bits(0x08);
+    /// `RESOLVE_IN_ROOT`.
+    pub const IN_ROOT: Self = Self::from_bits(0x10);
+    /// `RESOLVE_CACHED`.
+    pub const CACHED: Self = Self::from_bits(0x20);
 }
 
 /// `struct open_how`, `openat2`'s argument.
@@ -143,7 +164,11 @@ impl OpenHow {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn new(flags: OpenFlags, mode: u32, resolve: Resolve) -> OpenHow {
-        OpenHow { flags: flags.bits() as u64, mode: mode as u64, resolve: resolve.bits() }
+        OpenHow {
+            flags: raw::wide(raw::unsigned(flags.bits())),
+            mode: raw::wide(raw::unsigned(mode)),
+            resolve: resolve.bits(),
+        }
     }
 }
 
@@ -156,7 +181,13 @@ impl OpenHow {
 pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     owned(unsafe {
-        raw::syscall4(nr::OPENAT, arg(dir), path.as_ptr() as usize, flags.bits() as usize, mode as usize)
+        raw::syscall4(
+            nr::OPENAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+            raw::unsigned(mode),
+        )
     })
 }
 
@@ -172,8 +203,8 @@ pub fn openat2(dir: Fd, path: Path<'_>, how: &OpenHow) -> Result<OwnedFd, Errno>
         raw::syscall4(
             nr::OPENAT2,
             arg(dir),
-            path.as_ptr() as usize,
-            core::ptr::from_ref(how) as usize,
+            path.as_ptr().expose_provenance(),
+            core::ptr::from_ref(how).expose_provenance(),
             size_of::<OpenHow>(),
         )
     })
@@ -200,7 +231,7 @@ pub fn open_beneath(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Res
 pub fn close(fd: OwnedFd) -> Result<(), Errno> {
     let raw = fd.into_raw();
     // SAFETY: `close` takes a number and no memory; `fd` owned the descriptor.
-    raw::check(unsafe { raw::syscall1(nr::CLOSE, raw as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall1(nr::CLOSE, raw::signed(raw)) }).map(|_| ())
 }
 
 /// `read`: up to `into.len()` bytes from the descriptor's position; 0 at the end.
@@ -209,7 +240,7 @@ pub fn close(fd: OwnedFd) -> Result<(), Errno> {
 pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
     // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
     // many bytes of.
-    raw::check(unsafe { raw::syscall3(nr::READ, arg(fd), into.as_mut_ptr() as usize, into.len()) })
+    raw::check(unsafe { raw::syscall3(nr::READ, arg(fd), into.as_mut_ptr().expose_provenance(), into.len()) })
 }
 
 /// `pread64`: up to `into.len()` bytes from offset `at`; 0 at the end. It may read fewer than
@@ -217,9 +248,9 @@ pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pread(fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
-    // SAFETY: as `read`.
+    // SAFETY: the kernel writes at most the length of this exclusive slice during pread.
     raw::check(unsafe {
-        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
+        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr().expose_provenance(), into.len(), raw::word(at))
     })
 }
 
@@ -231,7 +262,7 @@ pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) ->
     // SAFETY: `into` is live writable memory of `into.len()` bytes; the kernel only writes up
     // to `into.len()` bytes and never reads from it.
     raw::check(unsafe {
-        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
+        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr().expose_provenance(), into.len(), raw::word(at))
     })
 }
 
@@ -242,7 +273,7 @@ pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) ->
 #[blaze::nopanic]
 pub fn write(fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
     // SAFETY: `bytes` is live memory of `bytes.len()` bytes the kernel only reads.
-    raw::check(unsafe { raw::syscall3(nr::WRITE, arg(fd), bytes.as_ptr() as usize, bytes.len()) })
+    raw::check(unsafe { raw::syscall3(nr::WRITE, arg(fd), bytes.as_ptr().expose_provenance(), bytes.len()) })
 }
 
 /// `write` of `len` bytes from the address `at`, which need not be readable: the kernel
@@ -261,15 +292,16 @@ pub fn write_from_address(fd: Fd, at: usize, len: usize) -> Result<usize, Errno>
 
 #[cfg(test)]
 mod write_from_address_tests {
+    use crate::test_support::ok;
     use super::{PipeFlags, pipe2, read, write_from_address};
     use crate::Errno;
 
     /// A readable address is copied into the pipe; address 0 is `EFAULT`, nothing copied.
     #[test]
     fn an_unreadable_address_is_a_fault() {
-        let (reader, writer) = pipe2(PipeFlags::CLOSE_ON_EXEC).unwrap();
+        let (reader, writer) = ok(pipe2(PipeFlags::CLOSE_ON_EXEC));
         let bytes = *b"0123456789abcdef";
-        assert_eq!(write_from_address(writer.fd(), bytes.as_ptr() as usize, 16), Ok(16));
+        assert_eq!(write_from_address(writer.fd(), bytes.as_ptr().expose_provenance(), 16), Ok(16));
         let mut back = [0u8; 16];
         assert_eq!(read(reader.fd(), &mut back), Ok(16));
         assert_eq!(back, bytes);
@@ -282,9 +314,9 @@ mod write_from_address_tests {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn pwrite(fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
-    // SAFETY: as `write`.
+    // SAFETY: the kernel reads at most the length of this live slice during pwrite.
     raw::check(unsafe {
-        raw::syscall4(nr::PWRITE64, arg(fd), bytes.as_ptr() as usize, bytes.len(), at as usize)
+        raw::syscall4(nr::PWRITE64, arg(fd), bytes.as_ptr().expose_provenance(), bytes.len(), raw::word(at))
     })
 }
 
@@ -306,15 +338,29 @@ pub fn fdatasync(fd: Fd) -> Result<(), Errno> {
     raw::check(unsafe { raw::syscall1(nr::FDATASYNC, arg(fd)) }).map(|_| ())
 }
 
+const SEEK_DATA: u32 = 3;
+const SEEK_HOLE: u32 = 4;
+
 /// What an [`lseek`] looks for from its offset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 pub enum Whence {
     /// `SEEK_DATA`: the first offset at or after the one given that holds data.
-    Data = 3,
+    Data = SEEK_DATA,
     /// `SEEK_HOLE`: the first offset at or after the one given that is in a hole; a file's
     /// end counts as one.
-    Hole = 4,
+    Hole = SEEK_HOLE,
+}
+
+impl Whence {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) const fn raw(self) -> u32 {
+        match self {
+            Self::Data => SEEK_DATA,
+            Self::Hole => SEEK_HOLE,
+        }
+    }
 }
 
 /// `lseek` with `SEEK_DATA` or `SEEK_HOLE`: where the file's next data, or its next hole,
@@ -327,8 +373,8 @@ pub enum Whence {
 #[blaze::nopanic]
 pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), at as usize, whence as usize) })
-        .map(|found| found as u64)
+    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), raw::word(at), raw::unsigned(whence.raw())) })
+        .map(raw::wide)
 }
 
 /// `copy_file_range`: up to `len` bytes of `from` at `from_at` copied by the kernel to `to`
@@ -340,36 +386,45 @@ pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn copy_file_range(from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64) -> Result<usize, Errno> {
-    let (mut from_at, mut to_at) = (from_at as i64, to_at as i64);
+    let mut from_at = i64::try_from(from_at).map_err(raw::invalid)?;
+    let mut to_at = i64::try_from(to_at).map_err(raw::invalid)?;
     // SAFETY: the two offsets are live `loff_t`s of this frame the kernel reads and advances
     // during the call and does not keep; the rest are numbers. Flags are 0, the only value.
     raw::check(unsafe {
         raw::syscall6(
             nr::COPY_FILE_RANGE,
             arg(from),
-            core::ptr::from_mut(&mut from_at) as usize,
+            core::ptr::addr_of_mut!(from_at).expose_provenance(),
             arg(to),
-            core::ptr::from_mut(&mut to_at) as usize,
-            len as usize,
+            core::ptr::addr_of_mut!(to_at).expose_provenance(),
+            raw::word(len),
             0,
         )
     })
 }
 
-flag_set! {
-    /// `sync_file_range`'s flags.
-    /// replaces libc::SYNC_FILE_RANGE_WAIT_BEFORE (blaze_sys::linux::SyncRange::WAIT_BEFORE)
-    /// replaces libc::SYNC_FILE_RANGE_WRITE (blaze_sys::linux::SyncRange::WRITE)
-    /// replaces libc::SYNC_FILE_RANGE_WAIT_AFTER (blaze_sys::linux::SyncRange::WAIT_AFTER)
-    SyncRange: u32 {
-        /// `SYNC_FILE_RANGE_WAIT_BEFORE`.
-        WAIT_BEFORE = 1;
-        /// `SYNC_FILE_RANGE_WRITE`: begin writeback of the range's dirty pages; waits for
-        /// nothing.
-        WRITE = 2;
-        /// `SYNC_FILE_RANGE_WAIT_AFTER`.
-        WAIT_AFTER = 4;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SyncRangeDomain {}
+
+impl crate::flags::Domain for SyncRangeDomain {
+    const NAME: &'static str = "SyncRange";
+}
+
+/// `sync_file_range`'s flags.
+/// replaces libc::SYNC_FILE_RANGE_WAIT_BEFORE (blaze_sys::linux::SyncRange::WAIT_BEFORE)
+/// replaces libc::SYNC_FILE_RANGE_WRITE (blaze_sys::linux::SyncRange::WRITE)
+/// replaces libc::SYNC_FILE_RANGE_WAIT_AFTER (blaze_sys::linux::SyncRange::WAIT_AFTER)
+pub type SyncRange = crate::flags::Flags<u32, SyncRangeDomain>;
+
+impl SyncRange {
+    /// `SYNC_FILE_RANGE_WAIT_BEFORE`.
+    pub const WAIT_BEFORE: Self = Self::from_bits(1);
+    /// `SYNC_FILE_RANGE_WRITE`: begin writeback of the range's dirty pages; waits for
+    /// nothing.
+    pub const WRITE: Self = Self::from_bits(2);
+    /// `SYNC_FILE_RANGE_WAIT_AFTER`.
+    pub const WAIT_AFTER: Self = Self::from_bits(4);
 }
 
 /// `sync_file_range`: writeback of `len` bytes from `at` (to the end for 0) begun or waited
@@ -382,7 +437,7 @@ pub fn sync_file_range(fd: Fd, at: u64, len: u64, flags: SyncRange) -> Result<()
     // SAFETY: the call takes numbers and no memory. On both architectures the arguments are
     // (fd, offset, nbytes, flags), each 64-bit value in one register.
     raw::check(unsafe {
-        raw::syscall4(nr::SYNC_FILE_RANGE, arg(fd), at as usize, len as usize, flags.bits() as usize)
+        raw::syscall4(nr::SYNC_FILE_RANGE, arg(fd), raw::word(at), raw::word(len), raw::unsigned(flags.bits()))
     })
     .map(|_| ())
 }
@@ -393,19 +448,27 @@ pub fn sync_file_range(fd: Fd, at: u64, len: u64, flags: SyncRange) -> Result<()
 #[blaze::nopanic]
 pub fn ftruncate(fd: Fd, len: u64) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::FTRUNCATE, arg(fd), len as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::FTRUNCATE, arg(fd), raw::word(len)) }).map(|_| ())
 }
 
-flag_set! {
-    /// `renameat2`'s flags.
-    /// replaces libc::RENAME_NOREPLACE (blaze_sys::linux::RenameFlags::NO_REPLACE)
-    /// replaces libc::RENAME_EXCHANGE (blaze_sys::linux::RenameFlags::EXCHANGE)
-    RenameFlags: u32 {
-        /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] where the new name is taken.
-        NO_REPLACE = 1;
-        /// `RENAME_EXCHANGE`: swap the two names.
-        EXCHANGE = 2;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RenameFlagsDomain {}
+
+impl crate::flags::Domain for RenameFlagsDomain {
+    const NAME: &'static str = "RenameFlags";
+}
+
+/// `renameat2`'s flags.
+/// replaces libc::RENAME_NOREPLACE (blaze_sys::linux::RenameFlags::NO_REPLACE)
+/// replaces libc::RENAME_EXCHANGE (blaze_sys::linux::RenameFlags::EXCHANGE)
+pub type RenameFlags = crate::flags::Flags<u32, RenameFlagsDomain>;
+
+impl RenameFlags {
+    /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] where the new name is taken.
+    pub const NO_REPLACE: Self = Self::from_bits(1);
+    /// `RENAME_EXCHANGE`: swap the two names.
+    pub const EXCHANGE: Self = Self::from_bits(2);
 }
 
 /// `renameat2`: the name `from` (in `from_dir`) made the name `to` (in `to_dir`), replacing
@@ -429,10 +492,10 @@ pub fn renameat2(
         raw::syscall5(
             nr::RENAMEAT2,
             arg(from_dir),
-            from.as_ptr() as usize,
+            from.as_ptr().expose_provenance(),
             arg(to_dir),
-            to.as_ptr() as usize,
-            flags.bits() as usize,
+            to.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })
     .map(|_| ())
@@ -455,7 +518,14 @@ pub enum Unlink {
 #[blaze::nopanic]
 pub fn unlinkat(dir: Fd, path: Path<'_>, what: Unlink) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall3(nr::UNLINKAT, arg(dir), path.as_ptr() as usize, what.bits() as usize) })
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::UNLINKAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(what.bits()),
+        )
+    })
         .map(|_| ())
 }
 
@@ -481,14 +551,15 @@ mod unlink_bits_tests {
     /// `Unlink::Dir`'s bits are libc's `AT_REMOVEDIR`.
     #[test]
     fn unlink_dir_is_at_removedir() {
-        assert_eq!(Unlink::Dir.bits(), libc::AT_REMOVEDIR as u32);
+        assert_eq!(Unlink::Dir.bits(), u32::from_ne_bytes(libc::AT_REMOVEDIR.to_ne_bytes()));
         assert_eq!(Unlink::File.bits(), 0);
     }
 }
 
 /// `MAX_HANDLE_SZ` (linux/fcntl.h): the most bytes a file handle has.
 /// replaces libc::MAX_HANDLE_SZ (a usize here)
-pub const MAX_HANDLE_SZ: usize = 128;
+pub const MAX_HANDLE_SZ: usize = raw::unsigned(HANDLE_CAPACITY);
+const HANDLE_CAPACITY: u32 = 128;
 
 /// `struct file_handle` (linux/fcntl.h) with room for the largest handle (136 bytes): a file
 /// named by its file system's own key, which outlives every name and descriptor of it. What
@@ -517,7 +588,7 @@ const _: () = {
 impl FileHandle {
     /// No handle, with room for the largest: what [`name_to_handle_at`] fills.
     pub const EMPTY: FileHandle =
-        FileHandle { handle_bytes: MAX_HANDLE_SZ as u32, handle_type: 0, f_handle: [0; MAX_HANDLE_SZ] };
+        FileHandle { handle_bytes: HANDLE_CAPACITY, handle_type: 0, f_handle: [0; MAX_HANDLE_SZ] };
 
     /// The handle of kind `handle_type` whose bytes are `bytes` (an event's, a record's).
     /// [`Errno::Overflow`] for more than [`MAX_HANDLE_SZ`] bytes.
@@ -531,8 +602,7 @@ impl FileHandle {
             *dst = src;
             i = i.wrapping_add(1);
         }
-        // At most MAX_HANDLE_SZ (checked above): the cut keeps it.
-        handle.handle_bytes = bytes.len() as u32;
+        handle.handle_bytes = u32::try_from(bytes.len()).map_err(raw::overflow)?;
         Ok(handle)
     }
 
@@ -540,7 +610,7 @@ impl FileHandle {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn bytes(&self) -> &[u8] {
-        let len = (self.handle_bytes as usize).min(MAX_HANDLE_SZ);
+        let len = raw::unsigned(self.handle_bytes).min(MAX_HANDLE_SZ);
         self.f_handle.get(..len).unwrap_or(&[])
     }
 }
@@ -556,19 +626,24 @@ impl FileHandle {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(FileHandle, i32), Errno> {
+    // AtFlags::from_bits can carry AT_HANDLE_MNT_ID_UNIQUE, which makes the
+    // kernel write eight bytes into the four-byte mount id. Admit only our ABI.
+    if flags.bits() & !(AtFlags::FOLLOW.bits() | AtFlags::EMPTY_PATH.bits()) != 0 {
+        return Err(Errno::Inval);
+    }
     let mut handle = FileHandle::EMPTY;
     let mut mount_id: i32 = 0;
-    // SAFETY: `path` is a live NUL-terminated string the kernel reads; `handle` is a live
-    // `file_handle` whose `handle_bytes` says the room after its header (all of `f_handle`),
-    // which the kernel writes at most; `mount_id` a live `int` it writes; it keeps none.
+    // SAFETY: the admitted flags select a four-byte mount id. EMPTY advertises
+    // exactly the writable array capacity. Both outputs and the NUL-terminated
+    // path remain live for the call and the kernel retains no pointers.
     raw::check(unsafe {
         raw::syscall5(
             nr::NAME_TO_HANDLE_AT,
             arg(dir),
-            path.as_ptr() as usize,
-            core::ptr::from_mut(&mut handle) as usize,
-            core::ptr::from_mut(&mut mount_id) as usize,
-            flags.bits() as usize,
+            path.as_ptr().expose_provenance(),
+            core::ptr::addr_of_mut!(handle).expose_provenance(),
+            core::ptr::addr_of_mut!(mount_id).expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })?;
     Ok((handle, mount_id))
@@ -584,25 +659,41 @@ pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(Fil
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Result<OwnedFd, Errno> {
-    // SAFETY: `handle` is a live `file_handle` of `handle_bytes` bytes after its header
-    // (`FileHandle::new` and `name_to_handle_at` keep it in the array), which the kernel only
-    // reads and does not keep; the result is a new descriptor.
+    if raw::unsigned(handle.handle_bytes) > handle.f_handle.len() {
+        return Err(Errno::Overflow);
+    }
+    // SAFETY: the checked count fits the initialized array after the C header.
+    // The kernel only reads the handle during the call and returns a fresh fd.
     owned(unsafe {
-        raw::syscall3(nr::OPEN_BY_HANDLE_AT, arg(mount), core::ptr::from_ref(handle) as usize, flags.bits() as usize)
+        raw::syscall3(
+            nr::OPEN_BY_HANDLE_AT,
+            arg(mount),
+            core::ptr::from_ref(handle).expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 
 #[cfg(test)]
 mod file_handle_tests {
+    use crate::test_support::ok;
     use super::{AtFlags, CWD, FileHandle, MAX_HANDLE_SZ, OpenFlags, name_to_handle_at, open_by_handle_at};
     use crate::{Errno, Path};
+
+    #[test]
+    fn file_handle_syscalls_check_buffer_sizes() {
+        assert_eq!(name_to_handle_at(CWD, Path::EMPTY, AtFlags::from_bits(u32::MAX)), Err(Errno::Inval));
+        let mut oversized = FileHandle::EMPTY;
+        oversized.handle_bytes += 1;
+        assert_eq!(open_by_handle_at(CWD, &oversized, OpenFlags::PATH).unwrap_err(), Errno::Overflow);
+    }
 
     /// The struct is libc's `file_handle` with its array given room, `MAX_HANDLE_SZ` is
     /// libc's, and a directory's handle opens again where this process may (or is refused
     /// for want of `CAP_DAC_READ_SEARCH`).
     #[test]
     fn a_handle_is_taken_and_opened() {
-        assert_eq!(MAX_HANDLE_SZ, libc::MAX_HANDLE_SZ as usize);
+        assert_eq!(MAX_HANDLE_SZ, ok(usize::try_from(libc::MAX_HANDLE_SZ)));
         assert_eq!(core::mem::offset_of!(FileHandle, f_handle), size_of::<libc::file_handle>());
         assert_eq!(FileHandle::new(1, &[0; MAX_HANDLE_SZ + 1]), Err(Errno::Overflow));
         let (handle, _mount) = match name_to_handle_at(CWD, Path::new(c"/"), AtFlags::FOLLOW) {
@@ -614,8 +705,8 @@ mod file_handle_tests {
             Err(other) => panic!("name_to_handle_at(/): {other}"),
         };
         assert!(!handle.bytes().is_empty());
-        let again = FileHandle::new(handle.handle_type, handle.bytes()).unwrap();
-        let root = super::openat(CWD, Path::new(c"/"), OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+        let again = ok(FileHandle::new(handle.handle_type, handle.bytes()));
+        let root = ok(super::openat(CWD, Path::new(c"/"), OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0));
         match open_by_handle_at(root.fd(), &again, OpenFlags::PATH | OpenFlags::CLOSE_ON_EXEC) {
             Ok(opened) => assert!(opened.fd().raw() >= 0),
             Err(Errno::Perm | Errno::BadF) => eprintln!("open_by_handle_at refused: no CAP_DAC_READ_SEARCH"),
@@ -633,57 +724,73 @@ mod file_handle_tests {
 pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::MKDIRAT, arg(dir), path.as_ptr() as usize, mode as usize)
+        raw::syscall3(nr::MKDIRAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode))
     })
     .map(|_| ())
 }
 
-flag_set! {
-    /// The `AT_*` flags of the calls on a name beneath a descriptor: `statx`, `linkat`,
-    /// `utimensat`, `execveat`. Each call's doc says which it takes.
-    /// replaces libc::AT_EMPTY_PATH (blaze_sys::linux::AtFlags::EMPTY_PATH, with blaze_sys::Path::EMPTY; Linux only)
-    AtFlags: u32 {
-        /// `AT_SYMLINK_NOFOLLOW`: a symbolic link itself, not what it names.
-        NO_FOLLOW = 0x100;
-        /// `AT_SYMLINK_FOLLOW`: `linkat` links what a symbolic link names, not the link.
-        FOLLOW = 0x400;
-        /// `AT_EMPTY_PATH`: with [`Path::EMPTY`], the descriptor itself.
-        EMPTY_PATH = 0x1000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AtFlagsDomain {}
+
+impl crate::flags::Domain for AtFlagsDomain {
+    const NAME: &'static str = "AtFlags";
 }
 
-flag_set! {
-    /// Which fields a `statx` asks for, and which the kernel filled.
-    /// replaces libc::STATX_INO (blaze_sys::linux::StatxMask::INO)
-    /// replaces libc::STATX_SIZE (blaze_sys::linux::StatxMask::SIZE)
-    /// replaces libc::STATX_MTIME (blaze_sys::linux::StatxMask::MTIME)
-    /// replaces libc::STATX_CTIME (blaze_sys::linux::StatxMask::CTIME)
-    /// replaces libc::STATX_BTIME (blaze_sys::linux::StatxMask::BTIME)
-    /// replaces libc::STATX_BASIC_STATS (blaze_sys::linux::StatxMask::BASIC)
-    StatxMask: u32 {
-        /// `STATX_TYPE`.
-        TYPE = 0x001;
-        /// `STATX_MODE`.
-        MODE = 0x002;
-        /// `STATX_NLINK`.
-        NLINK = 0x004;
-        /// `STATX_INO`.
-        INO = 0x100;
-        /// `STATX_SIZE`.
-        SIZE = 0x200;
-        /// `STATX_MTIME`.
-        MTIME = 0x040;
-        /// `STATX_CTIME`.
-        CTIME = 0x080;
-        /// `STATX_BASIC_STATS`: what `stat` gives.
-        BASIC = 0x7ff;
-        /// `STATX_MNT_ID`: the mount's id. replaces libc::STATX_MNT_ID
-        MNT_ID = 0x1000;
-        /// `STATX_WRITE_ATOMIC` (6.11): the atomic-write bounds. replaces libc::STATX_WRITE_ATOMIC
-        WRITE_ATOMIC = 0x10000;
-        /// `STATX_BTIME`.
-        BTIME = 0x800;
-    }
+/// The `AT_*` flags of the calls on a name beneath a descriptor: `statx`, `linkat`,
+/// `utimensat`, `execveat`. Each call's doc says which it takes.
+/// replaces libc::AT_EMPTY_PATH (blaze_sys::linux::AtFlags::EMPTY_PATH, with blaze_sys::Path::EMPTY; Linux only)
+pub type AtFlags = crate::flags::Flags<u32, AtFlagsDomain>;
+
+impl AtFlags {
+    /// `AT_SYMLINK_NOFOLLOW`: a symbolic link itself, not what it names.
+    pub const NO_FOLLOW: Self = Self::from_bits(0x100);
+    /// `AT_SYMLINK_FOLLOW`: `linkat` links what a symbolic link names, not the link.
+    pub const FOLLOW: Self = Self::from_bits(0x400);
+    /// `AT_EMPTY_PATH`: with [`Path::EMPTY`], the descriptor itself.
+    pub const EMPTY_PATH: Self = Self::from_bits(0x1000);
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StatxMaskDomain {}
+
+impl crate::flags::Domain for StatxMaskDomain {
+    const NAME: &'static str = "StatxMask";
+}
+
+/// Which fields a `statx` asks for, and which the kernel filled.
+/// replaces libc::STATX_INO (blaze_sys::linux::StatxMask::INO)
+/// replaces libc::STATX_SIZE (blaze_sys::linux::StatxMask::SIZE)
+/// replaces libc::STATX_MTIME (blaze_sys::linux::StatxMask::MTIME)
+/// replaces libc::STATX_CTIME (blaze_sys::linux::StatxMask::CTIME)
+/// replaces libc::STATX_BTIME (blaze_sys::linux::StatxMask::BTIME)
+/// replaces libc::STATX_BASIC_STATS (blaze_sys::linux::StatxMask::BASIC)
+pub type StatxMask = crate::flags::Flags<u32, StatxMaskDomain>;
+
+impl StatxMask {
+    /// `STATX_TYPE`.
+    pub const TYPE: Self = Self::from_bits(0x001);
+    /// `STATX_MODE`.
+    pub const MODE: Self = Self::from_bits(0x002);
+    /// `STATX_NLINK`.
+    pub const NLINK: Self = Self::from_bits(0x004);
+    /// `STATX_INO`.
+    pub const INO: Self = Self::from_bits(0x100);
+    /// `STATX_SIZE`.
+    pub const SIZE: Self = Self::from_bits(0x200);
+    /// `STATX_MTIME`.
+    pub const MTIME: Self = Self::from_bits(0x040);
+    /// `STATX_CTIME`.
+    pub const CTIME: Self = Self::from_bits(0x080);
+    /// `STATX_BASIC_STATS`: what `stat` gives.
+    pub const BASIC: Self = Self::from_bits(0x7ff);
+    /// `STATX_MNT_ID`: the mount's id. replaces libc::STATX_MNT_ID
+    pub const MNT_ID: Self = Self::from_bits(0x1000);
+    /// `STATX_WRITE_ATOMIC` (6.11): the atomic-write bounds. replaces libc::STATX_WRITE_ATOMIC
+    pub const WRITE_ATOMIC: Self = Self::from_bits(0x10000);
+    /// `STATX_BTIME`.
+    pub const BTIME: Self = Self::from_bits(0x800);
 }
 
 /// `struct statx_timestamp`.
@@ -845,10 +952,10 @@ pub fn statx(dir: Fd, path: Path<'_>, flags: AtFlags, mask: StatxMask) -> Result
         raw::syscall5(
             nr::STATX,
             arg(dir),
-            path.as_ptr() as usize,
-            flags.bits() as usize,
-            mask.bits() as usize,
-            core::ptr::from_mut(&mut stat) as usize,
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+            raw::unsigned(mask.bits()),
+            core::ptr::addr_of_mut!(stat).expose_provenance(),
         )
     })?;
     Ok(stat)
@@ -886,6 +993,15 @@ pub struct Entries<'a> {
     left: &'a [u8],
 }
 
+impl<'a> Entries<'a> {
+    /// Parse only the bytes returned by one getdents64 call, regardless of alignment.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(super) const fn from_buffer(left: &'a [u8]) -> Self {
+        Self { left }
+    }
+}
+
 /// Where a `linux_dirent64`'s name starts: after `d_ino` (8), `d_off` (8), `d_reclen` (2) and
 /// `d_type` (1).
 const DIRENT_NAME: usize = 19;
@@ -896,8 +1012,8 @@ impl<'a> Iterator for Entries<'a> {
     /// The next entry. A record that does not fit what is left ends the walk: the kernel
     /// writes whole records, so that is the end of the buffer.
     fn next(&mut self) -> Option<Entry<'a>> {
-        let ino = u64::from_ne_bytes(*self.left.first_chunk::<8>()?);
-        let reclen = u16::from_ne_bytes(*self.left.get(16..18)?.first_chunk::<2>()?) as usize;
+        let ino = u64::from_ne_bytes(super::take::<8>(self.left, 0)?);
+        let reclen = usize::from(u16::from_ne_bytes(super::take::<2>(self.left, 16)?));
         let kind = match *self.left.get(18)? {
             0 => EntryKind::Unknown,
             4 => EntryKind::Dir,
@@ -933,12 +1049,13 @@ impl<'a> Iterator for Entries<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getdents64(fd: Fd, into: &mut [u8]) -> Result<Entries<'_>, Errno> {
-    // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes whole records
-    // into, at most that many bytes.
+    // Linux takes an unsigned int count and rejects counts above INT_MAX.
+    let count = into.len().min(raw::signed(i32::MAX));
+    // SAFETY: count fits the exclusive buffer and the kernel retains no pointer.
     let filled = raw::check(unsafe {
-        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr() as usize, into.len())
+        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr().expose_provenance(), count)
     })?;
-    Ok(Entries { left: into.get(..filled).unwrap_or(&[]) })
+    Ok(Entries::from_buffer(into.get(..filled).ok_or(Errno::Overflow)?))
 }
 
 /// `FICLONE`: `_IOW(0x94, 9, int)`.
@@ -950,18 +1067,16 @@ const FICLONERANGE: usize = 0x4020_940d;
 const TCGETS: usize = 0x5401;
 /// `TIOCGWINSZ` (asm-generic/ioctls.h): a terminal's size.
 const TIOCGWINSZ: usize = 0x5413;
-/// `struct termios` (asm-generic/termbits.h) is 60 bytes on every Linux target; read whole and
-/// dropped.
-const TERMIOS: usize = 60;
 
 /// Whether `fd` is a terminal: `ioctl(TCGETS)` succeeds on one only (glibc's `isatty`). Used
 /// by `bstd::out::Out::is_terminal`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn is_terminal(fd: Fd) -> bool {
-    let mut termios = [0u8; TERMIOS];
-    // SAFETY: TCGETS writes one `struct termios`, `TERMIOS` bytes, into the buffer given.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TCGETS, termios.as_mut_ptr() as usize) }).is_ok()
+    let mut termios = [0u32; 9];
+    // SAFETY: on x86-64 and AArch64 TCGETS writes four u32 flags, a line
+    // byte and 19 control bytes. This aligned 36-byte output lives through ioctl.
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TCGETS, termios.as_mut_ptr().expose_provenance()) }).is_ok()
 }
 
 /// `ioctl(TIOCGWINSZ)`: the terminal `fd`'s size in cells; [`Errno::NoTty`] when `fd` is not a
@@ -971,7 +1086,14 @@ pub fn is_terminal(fd: Fd) -> bool {
 pub fn window_size(fd: Fd) -> Result<crate::WindowSize, Errno> {
     let mut size = crate::types::Winsize::default();
     // SAFETY: TIOCGWINSZ writes one `struct winsize` into the one given.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TIOCGWINSZ, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe {
+        raw::syscall3(
+            nr::IOCTL,
+            arg(fd),
+            TIOCGWINSZ,
+            core::ptr::addr_of_mut!(size).expose_provenance(),
+        )
+    })?;
     Ok(crate::WindowSize { cols: size.cols, rows: size.rows })
 }
 
@@ -1002,7 +1124,12 @@ impl CloneRange {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn new(from: Fd, from_at: u64, len: u64, to_at: u64) -> CloneRange {
-        CloneRange { src_fd: from.raw() as i64, src_offset: from_at, src_length: len, dest_offset: to_at }
+        CloneRange {
+            src_fd: i64::from_ne_bytes(raw::signed(from.raw()).to_ne_bytes()),
+            src_offset: from_at,
+            src_length: len,
+            dest_offset: to_at,
+        }
     }
 }
 
@@ -1014,19 +1141,27 @@ impl CloneRange {
 pub fn ficlonerange(to: Fd, range: &CloneRange) -> Result<(), Errno> {
     // SAFETY: `range` is a live `file_clone_range` the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::IOCTL, arg(to), FICLONERANGE, core::ptr::from_ref(range) as usize)
+        raw::syscall3(nr::IOCTL, arg(to), FICLONERANGE, core::ptr::from_ref(range).expose_provenance())
     })
     .map(|_| ())
 }
 
-flag_set! {
-    /// `pipe2`'s flags.
-    PipeFlags: u32 {
-        /// `O_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `O_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PipeFlagsDomain {}
+
+impl crate::flags::Domain for PipeFlagsDomain {
+    const NAME: &'static str = "PipeFlags";
+}
+
+/// `pipe2`'s flags.
+pub type PipeFlags = crate::flags::Flags<u32, PipeFlagsDomain>;
+
+impl PipeFlags {
+    /// `O_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `O_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
 }
 
 /// `pipe2`: a pipe's read end and write end. Used by the stop pipes of the accept and watch
@@ -1036,22 +1171,36 @@ flag_set! {
 pub fn pipe2(flags: PipeFlags) -> Result<(OwnedFd, OwnedFd), Errno> {
     let mut ends = [0i32; 2];
     // SAFETY: `ends` is two live `int`s the kernel writes.
-    raw::check(unsafe { raw::syscall2(nr::PIPE2, ends.as_mut_ptr() as usize, flags.bits() as usize) })?;
+    raw::check(unsafe {
+        raw::syscall2(
+            nr::PIPE2,
+            ends.as_mut_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
+    })?;
     let [read, write] = ends;
-    // SAFETY: the kernel returned two new descriptors to this call alone.
-    Ok(unsafe { (OwnedFd::from_raw(read), OwnedFd::from_raw(write)) })
+    // Successful pipe2 transfers two distinct fresh descriptors.
+    Ok((OwnedFd(read), OwnedFd(write)))
 }
 
-flag_set! {
-    /// `eventfd2`'s flags.
-    EventFlags: u32 {
-        /// `EFD_SEMAPHORE`.
-        SEMAPHORE = 1;
-        /// `EFD_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `EFD_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EventFlagsDomain {}
+
+impl crate::flags::Domain for EventFlagsDomain {
+    const NAME: &'static str = "EventFlags";
+}
+
+/// `eventfd2`'s flags.
+pub type EventFlags = crate::flags::Flags<u32, EventFlagsDomain>;
+
+impl EventFlags {
+    /// `EFD_SEMAPHORE`.
+    pub const SEMAPHORE: Self = Self::from_bits(1);
+    /// `EFD_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `EFD_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
 }
 
 /// `eventfd2`: a counter that polls readable while it is not zero, starting at `initial`.
@@ -1060,15 +1209,23 @@ flag_set! {
 #[blaze::nopanic]
 pub fn eventfd2(initial: u32, flags: EventFlags) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes numbers and no memory.
-    owned(unsafe { raw::syscall2(nr::EVENTFD2, initial as usize, flags.bits() as usize) })
+    owned(unsafe { raw::syscall2(nr::EVENTFD2, raw::unsigned(initial), raw::unsigned(flags.bits())) })
 }
 
-flag_set! {
-    /// `getrandom`'s flags.
-    RandomFlags: u32 {
-        /// `GRND_NONBLOCK`: [`Errno::Again`] where the pool is not yet seeded, no wait.
-        NONBLOCK = 1;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RandomFlagsDomain {}
+
+impl crate::flags::Domain for RandomFlagsDomain {
+    const NAME: &'static str = "RandomFlags";
+}
+
+/// `getrandom`'s flags.
+pub type RandomFlags = crate::flags::Flags<u32, RandomFlagsDomain>;
+
+impl RandomFlags {
+    /// `GRND_NONBLOCK`: [`Errno::Again`] where the pool is not yet seeded, no wait.
+    pub const NONBLOCK: Self = Self::from_bits(1);
 }
 
 /// `getrandom`: up to `into.len()` bytes from the kernel's generator; a request of 256 bytes
@@ -1080,7 +1237,7 @@ pub fn getrandom(into: &mut [u8], flags: RandomFlags) -> Result<usize, Errno> {
     // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
     // many bytes of.
     raw::check(unsafe {
-        raw::syscall3(nr::GETRANDOM, into.as_mut_ptr() as usize, into.len(), flags.bits() as usize)
+        raw::syscall3(nr::GETRANDOM, into.as_mut_ptr().expose_provenance(), into.len(), raw::unsigned(flags.bits()))
     })
 }
 
@@ -1099,10 +1256,10 @@ pub fn linkat(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>, flags: AtF
         raw::syscall5(
             nr::LINKAT,
             arg(from_dir),
-            from.as_ptr() as usize,
+            from.as_ptr().expose_provenance(),
             arg(to_dir),
-            to.as_ptr() as usize,
-            flags.bits() as usize,
+            to.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })
     .map(|_| ())
@@ -1115,7 +1272,7 @@ pub fn linkat(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>, flags: AtF
 pub fn symlinkat(target: Path<'_>, dir: Fd, link: Path<'_>) -> Result<(), Errno> {
     // SAFETY: both paths are live NUL-terminated strings the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::SYMLINKAT, target.as_ptr() as usize, arg(dir), link.as_ptr() as usize)
+        raw::syscall3(nr::SYMLINKAT, target.as_ptr().expose_provenance(), arg(dir), link.as_ptr().expose_provenance())
     })
     .map(|_| ())
 }
@@ -1128,14 +1285,21 @@ pub fn symlinkat(target: Path<'_>, dir: Fd, link: Path<'_>) -> Result<(), Errno>
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn readlinkat<'a>(dir: Fd, path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errno> {
-    // SAFETY: `path` is a live NUL-terminated string the kernel reads; `into` is live memory of
-    // `into.len()` bytes it writes at most that many bytes of; it keeps neither.
+    let count = into.len().min(raw::signed(i32::MAX));
+    // SAFETY: the NUL-terminated path and exclusive buffer live through the
+    // call. The signed int count fits both the ABI and the buffer.
     let len = raw::check(unsafe {
-        raw::syscall4(nr::READLINKAT, arg(dir), path.as_ptr() as usize, into.as_mut_ptr() as usize, into.len())
+        raw::syscall4(
+            nr::READLINKAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            into.as_mut_ptr().expose_provenance(),
+            count,
+        )
     })?;
     // The buffer, lent back for as long as the caller lent it.
     let into: &'a [u8] = into;
-    if len >= into.len() {
+    if len >= count {
         return Err(Errno::NameTooLong);
     }
     into.get(..len).ok_or(Errno::NameTooLong)
@@ -1147,7 +1311,7 @@ pub fn readlinkat<'a>(dir: Fd, path: Path<'_>, into: &'a mut [u8]) -> Result<&'a
 #[blaze::nopanic]
 pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::FCHMOD, arg(fd), mode as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::FCHMOD, arg(fd), raw::unsigned(mode)) }).map(|_| ())
 }
 
 /// `fchmodat`: the permission bits of `path` (in `dir`) set to `mode` (`0o7777` at most), without
@@ -1159,7 +1323,7 @@ pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
 pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr() as usize, mode as usize)
+        raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode))
     })
     .map(|_| ())
 }
@@ -1203,7 +1367,13 @@ pub fn utimensat(dir: Fd, path: Path<'_>, access: FileTime, modified: FileTime, 
     // SAFETY: `path` is a live NUL-terminated string and `times` two live `struct timespec`s
     // (the layout of `Timespec`); the kernel reads both and keeps neither.
     raw::check(unsafe {
-        raw::syscall4(nr::UTIMENSAT, arg(dir), path.as_ptr() as usize, times.as_ptr() as usize, flags.bits() as usize)
+        raw::syscall4(
+            nr::UTIMENSAT,
+            arg(dir),
+            path.as_ptr().expose_provenance(),
+            times.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
     .map(|_| ())
 }
@@ -1265,26 +1435,34 @@ pub fn fstatfs(fd: Fd) -> Result<Statfs, Errno> {
     let mut stat = Statfs::ZERO;
     // SAFETY: `stat` is a live `struct statfs` (integers only, any bytes valid) the kernel
     // writes and does not keep.
-    raw::check(unsafe { raw::syscall2(nr::FSTATFS, arg(fd), core::ptr::from_mut(&mut stat) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::FSTATFS, arg(fd), core::ptr::addr_of_mut!(stat).expose_provenance()) })?;
     Ok(stat)
 }
 
-flag_set! {
-    /// `flock`'s operation: one of `SHARED`, `EXCLUSIVE` or `UNLOCK`, and `NONBLOCK` beside it.
-    /// replaces libc::LOCK_SH (blaze_sys::linux::LockOp::SHARED; Linux only, macOS has no flock item yet)
-    /// replaces libc::LOCK_EX (blaze_sys::linux::LockOp::EXCLUSIVE; Linux only)
-    /// replaces libc::LOCK_NB (blaze_sys::linux::LockOp::NONBLOCK; Linux only)
-    /// replaces libc::LOCK_UN (blaze_sys::linux::LockOp::UNLOCK; Linux only)
-    LockOp: u32 {
-        /// `LOCK_SH`.
-        SHARED = 1;
-        /// `LOCK_EX`.
-        EXCLUSIVE = 2;
-        /// `LOCK_NB`: [`Errno::Again`] where another holds the lock, no wait.
-        NONBLOCK = 4;
-        /// `LOCK_UN`.
-        UNLOCK = 8;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LockOpDomain {}
+
+impl crate::flags::Domain for LockOpDomain {
+    const NAME: &'static str = "LockOp";
+}
+
+/// `flock`'s operation: one of `SHARED`, `EXCLUSIVE` or `UNLOCK`, and `NONBLOCK` beside it.
+/// replaces libc::LOCK_SH (blaze_sys::linux::LockOp::SHARED; Linux only, macOS has no flock item yet)
+/// replaces libc::LOCK_EX (blaze_sys::linux::LockOp::EXCLUSIVE; Linux only)
+/// replaces libc::LOCK_NB (blaze_sys::linux::LockOp::NONBLOCK; Linux only)
+/// replaces libc::LOCK_UN (blaze_sys::linux::LockOp::UNLOCK; Linux only)
+pub type LockOp = crate::flags::Flags<u32, LockOpDomain>;
+
+impl LockOp {
+    /// `LOCK_SH`.
+    pub const SHARED: Self = Self::from_bits(1);
+    /// `LOCK_EX`.
+    pub const EXCLUSIVE: Self = Self::from_bits(2);
+    /// `LOCK_NB`: [`Errno::Again`] where another holds the lock, no wait.
+    pub const NONBLOCK: Self = Self::from_bits(4);
+    /// `LOCK_UN`.
+    pub const UNLOCK: Self = Self::from_bits(8);
 }
 
 /// `flock`: the advisory lock on the open file `fd` taken or dropped. Without
@@ -1296,5 +1474,5 @@ flag_set! {
 #[blaze::nopanic]
 pub fn flock(fd: Fd, op: LockOp) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::FLOCK, arg(fd), op.bits() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::FLOCK, arg(fd), raw::unsigned(op.bits())) }).map(|_| ())
 }

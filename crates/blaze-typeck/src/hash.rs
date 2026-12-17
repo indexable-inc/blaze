@@ -76,7 +76,7 @@ impl<T: ContentHash> ContentHash for Option<T> {
 
 impl<T: ContentHash> ContentHash for [T] {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u64(self.len() as u64);
+        h.u64(blaze_own::blaze_int::Cast::<usize, u64>::widen(self.len()));
         for v in self {
             v.hash_into(h);
         }

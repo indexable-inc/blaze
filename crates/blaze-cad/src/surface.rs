@@ -26,19 +26,20 @@
 #![blaze::sans_io]
 
 use blaze_cad_field::{
-    Bound, CadPlant, CompileOpts, Detail, Graph, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,
+    Bound, CadPlant, CompileOpts, Detail, Graph, InspectError, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,
 };
 use blaze_cad_mesh::{FeatureProtect, FeatureRegion, MaterialRole, Mesh, MeshVecs, MeshView};
-use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, png};
+use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, png_planted};
 use blaze_cad_picture::{MaterialMaps, TextureMap};
 use blaze_deflate::Level;
 use blaze_math::{Aabb3, Vec2, Vec3};
-use blaze_own::planted::Planted;
-use blaze_own::{Alloc, Vec};
+use blaze_own::planted::{NoPlant, Planted};
+use crate::VecGuard;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_units::{Angle, Length};
 
 use crate::region::AttachmentFrame;
-use crate::{FeatureKind, FeatureTarget, FeatureTargetOpts, ModelError, STEEL};
+use crate::{FeatureKind, FeatureTarget, FeatureTargetOpts, ModelError};
 
 // ---- Constants (bounded progress, rule 18) -----------------------------------------------
 
@@ -52,16 +53,19 @@ pub const MAX_SVG_SEGMENTS: usize = 2048;
 const MAX_TEXT_CHARS: usize = 256;
 
 /// Chords per cubic Bezier (`C`/`c`/`S`/`s`) segment when flattening SVG paths.
-const CUBIC_CHORDS: usize = 8;
+const CUBIC_CHORDS: u32 = 8;
 
 /// Chords per quadratic Bezier (`Q`/`q`/`T`/`t`) segment when flattening SVG paths.
-const QUAD_CHORDS: usize = 6;
+const QUAD_CHORDS: u32 = 6;
 
 /// Fixed bounded geodesic surface-marching steps for [`DecalProjection::ConformalArcLength`].
-const GEODESIC_STEPS: usize = 4;
+const GEODESIC_STEPS: u32 = 4;
 
 /// Maximum UV gutter dilation passes in [`bake_surface_maps`] (rule 18).
 const MAX_GUTTER_PASSES: u32 = 64;
+
+/// Three RGBA maps, coverage and gutter scratch alone cost 26 bytes per pixel.
+const MAX_BAKE_SIZE: u32 = 4096;
 
 /// Default glyph box width as a fraction of cap height.
 const GLYPH_W: f64 = 0.65;
@@ -76,7 +80,20 @@ const TEXT_LINE_PITCH: f64 = 1.35;
 
 #[inline]
 pub(super) fn to_v3(p: [f32; 3]) -> Vec3 {
-    Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    Vec3::from_array(p.map(f64::from))
+}
+
+/// Fetch one mesh column for all corners, rejecting absent vertex data.
+#[inline]
+pub(super) fn triangle_values<T: Copy>(values: &[T], tri: [u32; 3]) -> Result<[T; 3], ModelError> {
+    let invalid = ModelError::Argument {
+        function: "triangle_values", arg: "mesh", accepted: "vertex data for each triangle corner",
+    };
+    let [a, b, c] = tri.map(|i| {
+        let index = usize::try_from(i).map_err(crate::out_of_range(invalid))?;
+        values.get(index).copied().ok_or(invalid)
+    });
+    Ok([a?, b?, c?])
 }
 
 #[inline]
@@ -88,7 +105,7 @@ fn canonical_tangent(n: Vec3) -> Vec3 {
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let span = edge1 - edge0;
-    if span.abs() <= 1e-18 {
+    if !span.is_finite() || span.abs() <= 1e-18 {
         return if x >= edge1 { 1.0 } else { 0.0 };
     }
     let t = ((x - edge0) / span).clamp(0.0, 1.0);
@@ -98,7 +115,7 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 #[inline]
 fn smoothstep_deriv(edge0: f64, edge1: f64, x: f64) -> f64 {
     let span = edge1 - edge0;
-    if span.abs() <= 1e-18 {
+    if !span.is_finite() || span.abs() <= 1e-18 {
         return 0.0;
     }
     let t = (x - edge0) / span;
@@ -127,8 +144,11 @@ fn linear_to_srgb(c: f64) -> f64 {
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
 #[inline]
 fn quantize_u8(v: f64) -> u8 {
-    let scaled = core::f64::math::round_ties_even(v.clamp(0.0, 1.0) * 255.0);
-    scaled.max(0.0).min(255.0) as u8
+    if !v.is_finite() {
+        return 0;
+    }
+    let scaled = blaze_math::round_ties_even(v.clamp(0.0, 1.0) * 255.0);
+    u8::try_from(crate::trunc_u64(scaled)).unwrap_or(u8::MAX)
 }
 
 /// Exact squared distance from 2D point `p` to line segment `a..=b`.
@@ -137,7 +157,11 @@ fn dist_sq_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let ab = b - a;
     let ap = p - a;
     let denom = ab.dot(ab);
-    let t = if denom > 1e-24 { (ap.dot(ab) / denom).clamp(0.0, 1.0) } else { 0.0 };
+    let projection = ap.dot(ab);
+    if !denom.is_finite() || !projection.is_finite() {
+        return f64::INFINITY;
+    }
+    let t = if denom > 1e-24 { projection.clamp(0.0, denom) / denom } else { 0.0 };
     let d = ap - ab * t;
     d.dot(d)
 }
@@ -166,21 +190,21 @@ fn sd_rounded_box_2d(p: Vec2, hx: f64, hy: f64, r: f64) -> f64 {
 
 /// Estimate CAD field divergence `div(n)` (equal to `2/R` on a sphere of radius `R` and `1/R` on a
 /// cylinder of radius `R`) at `p` along the tangent plane perpendicular to `n_unit`.
-fn estimate_cad_curvature(tape: &Tape<'_>, p: Vec3, n_unit: Vec3, sc: &mut Scratch<'_>) -> f64 {
+fn estimate_cad_curvature(tape: &Tape<'_>, p: Vec3, n_unit: Vec3, sc: &mut Scratch<'_>) -> Result<f64, ModelError> {
     let h = 5e-4; // 0.5 mm deterministic finite-difference step
     let e1 = canonical_tangent(n_unit);
     let e2 = n_unit.cross(e1).normalized().unwrap_or_else(|| canonical_tangent(e1));
-    let (_, gp1) = eval_grad(tape, p + e1 * h, sc);
-    let (_, gm1) = eval_grad(tape, p - e1 * h, sc);
-    let (_, gp2) = eval_grad(tape, p + e2 * h, sc);
-    let (_, gm2) = eval_grad(tape, p - e2 * h, sc);
+    let (_, gp1) = eval_grad(tape, p + e1 * h, sc)?;
+    let (_, gm1) = eval_grad(tape, p - e1 * h, sc)?;
+    let (_, gp2) = eval_grad(tape, p + e2 * h, sc)?;
+    let (_, gm2) = eval_grad(tape, p - e2 * h, sc)?;
     let np1 = gp1.normalized().unwrap_or(n_unit);
     let nm1 = gm1.normalized().unwrap_or(n_unit);
     let np2 = gp2.normalized().unwrap_or(n_unit);
     let nm2 = gm2.normalized().unwrap_or(n_unit);
     let d1 = (np1 - nm1).dot(e1) / (2.0 * h);
     let d2 = (np2 - nm2).dot(e2) / (2.0 * h);
-    if d1.is_finite() && d2.is_finite() { d1 + d2 } else { 0.0 }
+    Ok(if d1.is_finite() && d2.is_finite() { d1 + d2 } else { 0.0 })
 }
 
 /// Estimate signed curvature on a triangle from its vertex normals when no CAD tape is present.
@@ -191,7 +215,7 @@ fn estimate_mesh_tri_curvature(p0: Vec3, p1: Vec3, p2: Vec3, n0: Vec3, n1: Vec3,
     let mut count = 0.0f64;
     for (dp, dn) in edges {
         let len_sq = dp.dot(dp);
-        if len_sq > 1e-18 {
+        if len_sq > 1e-18 && len_sq.is_finite() {
             // Positive for convex edges where normals diverge outward along the edge vector.
             sum += dn.dot(dp) / len_sq;
             count += 1.0;
@@ -478,9 +502,9 @@ fn glyph_segments(ch: char) -> GlyphSegs {
 fn text_bounds_m(text: &str, height_m: f64, tracking: f64) -> (f64, f64) {
     let advance = (GLYPH_W + GLYPH_SIDEBEARING + tracking).max(0.25) * height_m;
     let glyph_w = GLYPH_W * height_m;
-    let mut max_line_chars = 0usize;
-    let mut cur_line_chars = 0usize;
-    let mut lines = 1usize;
+    let mut max_line_chars = 0u32;
+    let mut cur_line_chars = 0u32;
+    let mut lines = 1u32;
     let mut total_chars = 0usize;
     for ch in text.chars() {
         if total_chars >= MAX_TEXT_CHARS {
@@ -503,12 +527,12 @@ fn text_bounds_m(text: &str, height_m: f64, tracking: f64) -> (f64, f64) {
     let w = if max_line_chars == 0 {
         0.0
     } else {
-        glyph_w + (max_line_chars - 1) as f64 * advance
+        glyph_w + f64::from(max_line_chars - 1) * advance
     };
     let h = if lines <= 1 {
         height_m
     } else {
-        height_m + (lines - 1) as f64 * (TEXT_LINE_PITCH * height_m)
+        height_m + f64::from(lines - 1) * (TEXT_LINE_PITCH * height_m)
     };
     (w, h)
 }
@@ -522,7 +546,7 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
     let line_step = TEXT_LINE_PITCH * h;
 
     // Pass 1: count lines (bounded by MAX_TEXT_CHARS).
-    let mut line_count = 1usize;
+    let mut line_count = 1u16;
     let mut seen = 0usize;
     for ch in text.chars() {
         if seen >= MAX_TEXT_CHARS {
@@ -533,23 +557,16 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
             line_count += 1;
         }
     }
-    let total_h = h + (line_count - 1) as f64 * line_step;
+    let total_h = h + f64::from(line_count - 1) * line_step;
     let top_baseline_y = 0.5 * total_h - h;
 
     // Pass 2: evaluate per line with per-line horizontal centering and fast AABB rejection.
     let mut best_d2 = f64::INFINITY;
-    let mut line_idx = 0usize;
-    let mut bytes_processed = 0usize;
-    let bytes = text.as_bytes();
-    while bytes_processed <= bytes.len() && line_idx < line_count {
-        let rest = &text[bytes_processed..];
-        let nl_off = rest.find('\n');
-        let line = match nl_off {
-            Some(off) => &rest[..off],
-            None => rest,
-        };
-        let char_count = line.chars().count().min(MAX_TEXT_CHARS);
-        let base_y = top_baseline_y - (line_idx as f64) * line_step;
+    let mut remaining = seen;
+    for (line_idx, line) in (0..line_count).zip(text.split('\n')) {
+        let char_count = line.chars().take(remaining).count();
+        remaining = remaining.saturating_sub(char_count + 1);
+        let base_y = top_baseline_y - f64::from(line_idx) * line_step;
 
         // Vertical culling against this line's band.
         let dy_band = if p.y < base_y {
@@ -560,16 +577,13 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
             0.0
         };
         if char_count > 0 && dy_band * dy_band < best_d2 {
-            let line_w = glyph_w + (char_count - 1) as f64 * advance;
+            let line_w = glyph_w + f64::from(u16::try_from(char_count - 1).unwrap_or(u16::MAX)) * advance;
             let x_start = -0.5 * line_w;
-            let mut ci = 0usize;
-            for ch in line.chars() {
-                if ci >= MAX_TEXT_CHARS {
-                    break;
-                }
+            let mut ci = 0u32;
+            for ch in line.chars().take(char_count) {
                 let segs = glyph_segments(ch);
                 if !segs.is_empty() {
-                    let gx0 = x_start + (ci as f64) * advance;
+                    let gx0 = x_start + f64::from(ci) * advance;
                     let gx1 = gx0 + glyph_w;
                     let dx_box = if p.x < gx0 {
                         gx0 - p.x
@@ -583,9 +597,9 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
                         let inv_h = 1.0 / h;
                         let q = Vec2::new((p.x - gx0) * inv_h, (p.y - base_y) * inv_h);
                         let mut g_best = best_d2 * inv_h * inv_h;
-                        for s in segs {
-                            let a = Vec2::new(s[0], s[1]);
-                            let b = Vec2::new(s[2], s[3]);
+                        for &[ax, ay, bx, by] in segs {
+                            let a = Vec2::new(ax, ay);
+                            let b = Vec2::new(bx, by);
                             let d2 = dist_sq_segment_2d(q, a, b);
                             if d2 < g_best {
                                 g_best = d2;
@@ -599,12 +613,6 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
                 }
                 ci += 1;
             }
-        }
-
-        line_idx += 1;
-        match nl_off {
-            Some(off) => bytes_processed += off + 1,
-            None => break,
         }
     }
 
@@ -629,21 +637,29 @@ pub struct SvgSegment {
 }
 
 /// Flattened 2D SVG path geometry and its bounding box in SVG user units.
+#[blaze::linear]
 #[derive(Debug)]
-pub struct SvgPath2D<'a> {
-    pub segments: Vec<SvgSegment, Alloc<'a>>,
+pub struct SvgPath2D {
+    pub segments: Vec<SvgSegment>,
     pub min: Vec2,
     pub max: Vec2,
 }
 
-impl SvgPath2D<'_> {
+impl DropWith<Alloc<'_>> for SvgPath2D {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.segments.drop_with(alloc);
+    }
+}
+
+impl SvgPath2D {
     /// Center of the SVG path's 2D bounding box in SVG user units.
     #[inline]
     pub fn center(&self) -> Vec2 {
         if self.segments.is_empty() {
             Vec2::new(0.0, 0.0)
         } else {
-            (self.min + self.max) * 0.5
+            self.min * 0.5 + self.max * 0.5
         }
     }
 
@@ -662,8 +678,8 @@ impl SvgPath2D<'_> {
 #[inline]
 fn skip_svg_sep(bytes: &[u8], pos: &mut usize) {
     let mut saw_comma = false;
-    while *pos < bytes.len() {
-        match bytes[*pos] {
+    while let Some(&byte) = bytes.get(*pos) {
+        match byte {
             b' ' | b'\t' | b'\n' | b'\r' => *pos += 1,
             b',' if !saw_comma => {
                 saw_comma = true;
@@ -675,86 +691,39 @@ fn skip_svg_sep(bytes: &[u8], pos: &mut usize) {
 }
 
 /// Deterministic `#![no_std]` SVG floating-point number parser.
-fn parse_svg_number(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+fn parse_svg_number(d: &str, pos: &mut usize) -> Option<f64> {
+    let bytes = d.as_bytes();
     skip_svg_sep(bytes, pos);
-    if *pos >= bytes.len() {
-        return None;
-    }
     let start = *pos;
-    let mut sign = 1.0f64;
-    match bytes[*pos] {
-        b'+' => *pos += 1,
-        b'-' => {
-            sign = -1.0;
+    if matches!(bytes.get(*pos).copied(), Some(b'+' | b'-')) {
+        *pos += 1;
+    }
+    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+        *pos += 1;
+    }
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
             *pos += 1;
         }
-        _ => {}
     }
-
-    let mut mantissa = 0.0f64;
-    let mut digits = 0u32;
-    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-        mantissa = mantissa * 10.0 + f64::from(bytes[*pos] - b'0');
-        digits += 1;
+    if matches!(bytes.get(*pos).copied(), Some(b'e' | b'E')) {
         *pos += 1;
-    }
-
-    let mut frac_exp = 0i32;
-    if *pos < bytes.len() && bytes[*pos] == b'.' {
-        *pos += 1;
-        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-            if digits < 18 {
-                mantissa = mantissa * 10.0 + f64::from(bytes[*pos] - b'0');
-                frac_exp -= 1;
-            }
-            digits += 1;
+        if matches!(bytes.get(*pos).copied(), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
             *pos += 1;
         }
     }
 
-    if digits == 0 {
-        *pos = start;
-        return None;
+    // Convert the entire token once. Counting leading zeros against a mantissa
+    // limit loses small coordinates, even when an exponent scales them back up.
+    let token = d.get(start..*pos)?;
+    match token.parse::<f64>() {
+        Ok(value) if value.is_finite() => Some(value),
+        Ok(_) | Err(_) => None,
     }
-
-    let mut exp10 = frac_exp;
-    if *pos < bytes.len() && matches!(bytes[*pos], b'e' | b'E') {
-        let exp_mark = *pos;
-        *pos += 1;
-        let mut e_sign = 1i32;
-        if *pos < bytes.len() {
-            match bytes[*pos] {
-                b'+' => *pos += 1,
-                b'-' => {
-                    e_sign = -1;
-                    *pos += 1;
-                }
-                _ => {}
-            }
-        }
-        let mut e_val = 0i32;
-        let mut e_digits = 0u32;
-        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-            if e_val < 10_000 {
-                e_val = e_val * 10 + i32::from(bytes[*pos] - b'0');
-            }
-            e_digits += 1;
-            *pos += 1;
-        }
-        if e_digits == 0 {
-            *pos = exp_mark;
-        } else {
-            exp10 = exp10.saturating_add(e_sign.saturating_mul(e_val));
-        }
-    }
-
-    let val = if exp10 == 0 {
-        mantissa
-    } else {
-        mantissa * blaze_math::pow(10.0, f64::from(exp10))
-    };
-    let signed = sign * val;
-    if signed.is_finite() { Some(signed) } else { None }
 }
 
 /// Stream every flattened segment of SVG path `d` to `emit(a, b, subpath, closed)` and invoke
@@ -763,7 +732,7 @@ fn parse_svg_number(bytes: &[u8], pos: &mut usize) -> Option<f64> {
 fn walk_svg_path<F, C>(d: &str, mut emit: F, mut on_close: C) -> Result<usize, ModelError>
 where
     F: FnMut(Vec2, Vec2, u16, bool) -> Result<(), ModelError>,
-    C: FnMut(u16),
+    C: FnMut(u16) -> Result<(), ModelError>,
 {
     let bytes = d.as_bytes();
     let mut pos = 0usize;
@@ -777,6 +746,11 @@ where
     let mut cmd = 0u8;
 
     let mut push_seg = |a: Vec2, b: Vec2, sp: u16, closed: bool| -> Result<(), ModelError> {
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            return Err(ModelError::Argument {
+                function: "parse_svg_path", arg: "d", accepted: "finite flattened SVG coordinates",
+            });
+        }
         if seg_count >= MAX_SVG_SEGMENTS {
             return Err(ModelError::Argument {
                 function: "parse_svg_path",
@@ -793,11 +767,16 @@ where
     while pos < bytes.len() && steps < max_steps {
         steps += 1;
         skip_svg_sep(bytes, &mut pos);
-        if pos >= bytes.len() {
-            break;
-        }
-        let b = bytes[pos];
+        let Some(&b) = bytes.get(pos) else { break };
         if b.is_ascii_alphabetic() {
+            // A drawing command after closepath starts a new subpath at the
+            // previous start point, even without an explicit moveto.
+            if has_subpath && (cmd == 0 || matches!(b, b'M' | b'm')) {
+                subpath = subpath.checked_add(1).ok_or(ModelError::Argument {
+                    function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
+                })?;
+            }
+            has_subpath = true;
             cmd = b;
             pos += 1;
         } else if cmd == 0 {
@@ -810,7 +789,7 @@ where
 
         let rel = cmd.is_ascii_lowercase();
         let number = |pos: &mut usize, accepted: &'static str| {
-            parse_svg_number(bytes, pos).ok_or(ModelError::Argument { function: "parse_svg_path", arg: "d", accepted })
+            parse_svg_number(d, pos).ok_or(ModelError::Argument { function: "parse_svg_path", arg: "d", accepted })
         };
         let p0 = cur;
         let point = |pos: &mut usize, x_arg: &'static str, y_arg: &'static str| -> Result<Vec2, ModelError> {
@@ -820,10 +799,6 @@ where
         match cmd {
             b'M' | b'm' => {
                 cur = point(&mut pos, "x coordinate after M/m", "y coordinate after M/m")?;
-                if has_subpath {
-                    subpath = subpath.saturating_add(1);
-                }
-                has_subpath = true;
                 start = cur;
                 prev_cubic_ctrl = None;
                 prev_quad_ctrl = None;
@@ -859,7 +834,7 @@ where
                 let p3 = point(&mut pos, arg, arg)?;
                 let mut prev = p0;
                 for i in 1..=CUBIC_CHORDS {
-                    let t = (i as f64) / (CUBIC_CHORDS as f64);
+                    let t = f64::from(i) / f64::from(CUBIC_CHORDS);
                     let mt = 1.0 - t;
                     let pt = p0 * (mt * mt * mt)
                         + p1 * (3.0 * mt * mt * t)
@@ -883,7 +858,7 @@ where
                 let p2 = point(&mut pos, arg, arg)?;
                 let mut prev = p0;
                 for i in 1..=QUAD_CHORDS {
-                    let t = (i as f64) / (QUAD_CHORDS as f64);
+                    let t = f64::from(i) / f64::from(QUAD_CHORDS);
                     let mt = 1.0 - t;
                     let pt = p0 * (mt * mt) + p1 * (2.0 * mt * t) + p2 * (t * t);
                     push_seg(prev, pt, subpath, false)?;
@@ -898,7 +873,7 @@ where
                 if d_close.dot(d_close) > 1e-24 {
                     push_seg(cur, start, subpath, true)?;
                 }
-                on_close(subpath);
+                on_close(subpath)?;
                 cur = start;
                 prev_cubic_ctrl = None;
                 prev_quad_ctrl = None;
@@ -919,41 +894,49 @@ where
 
 /// Parse an SVG 2D path string `d="..."` into flattened [`SvgSegment`] chords in `alloc`
 /// (bounded by [`MAX_SVG_SEGMENTS`] = 2048, rule 18).
-pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, ModelError> {
-    let mut segments: Vec<SvgSegment, Alloc<'a>> = Vec::new_in(alloc);
+pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelError> {
+    let mut segments = Vec::new();
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
 
-    let mut closed_subpaths = [0u64; 4]; // bitset for first 256 subpaths; overflow handled inline
-    walk_svg_path(
+    let invalid_subpath = ModelError::Argument {
+        function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
+    };
+    let mut closed_subpaths = [0u64; 1024]; // one bit per possible u16 subpath
+    if let Err(error) = walk_svg_path(
         d,
         |a, b, subpath, closed| {
             min_x = min_x.min(a.x).min(b.x);
             min_y = min_y.min(a.y).min(b.y);
             max_x = max_x.max(a.x).max(b.x);
             max_y = max_y.max(a.y).max(b.y);
-            segments
-                .try_push(SvgSegment { a, b, subpath, closed })
-                .map_err(|_| ModelError::Alloc { what: "parsed SVG path segments" })
+            with alloc = alloc { segments.try_push(SvgSegment { a, b, subpath, closed }) }
+                .map_err(crate::push_failure("parsed SVG path segments"))
         },
         |subpath| {
             let idx = usize::from(subpath);
-            if idx < 256 {
-                closed_subpaths[idx / 64] |= 1u64 << (idx % 64);
-            }
+            *closed_subpaths.get_mut(idx / 64).ok_or(invalid_subpath)? |= 1u64 << (idx % 64);
+            Ok(())
         },
-    )?;
+    ) {
+        segments.drop_with(alloc);
+        return Err(error);
+    }
 
-    for seg in segments.iter_mut() {
+    for seg in segments.as_mut_slice().iter_mut() {
         let idx = usize::from(seg.subpath);
-        if idx < 256 && (closed_subpaths[idx / 64] & (1u64 << (idx % 64))) != 0 {
+        let Some(&word) = closed_subpaths.get(idx / 64) else {
+            segments.drop_with(alloc);
+            return Err(invalid_subpath);
+        };
+        if (word & (1u64 << (idx % 64))) != 0 {
             seg.closed = true;
         }
     }
 
-    if segments.is_empty() {
+    if segments.as_slice().is_empty() {
         min_x = 0.0;
         min_y = 0.0;
         max_x = 0.0;
@@ -967,10 +950,38 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, Mo
     })
 }
 
+fn crosses_svg_ray(a: Vec2, b: Vec2, q: Vec2) -> bool {
+    if (a.y > q.y) == (b.y > q.y) {
+        return false;
+    }
+    if a.x == b.x {
+        return q.x < a.x;
+    }
+    let dy = b.y - a.y;
+    if !dy.is_finite() || dy == 0.0 {
+        return false;
+    }
+    // Straddling endpoints bound this ratio even for nearly horizontal edges.
+    let t = (q.y - a.y) / dy;
+    q.x < (1.0 - t) * a.x + t * b.x
+}
+
+fn svg_distance(min_d2: f64, scale_m: f64, filled: bool, inside: bool, stroke_m: f64) -> f64 {
+    let dist_m = blaze_math::sqrt(min_d2) * scale_m;
+    if !dist_m.is_finite() || (!filled && !stroke_m.is_finite()) {
+        return 1e6;
+    }
+    if filled {
+        if inside { -dist_m } else { dist_m }
+    } else {
+        dist_m - (0.5 * stroke_m).max(1e-6)
+    }
+}
+
 /// Evaluate exact 2D signed distance (metres) to a pre-parsed [`SvgPath2D`], centered at local
 /// `(0, 0)` with `scale_m` metres per SVG unit (Y flipped so upright SVG icons point along `+v`).
-pub fn svg_path_sd(path: &SvgPath2D<'_>, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
-    if path.segments.is_empty() || !(scale_m > 0.0 && scale_m.is_finite()) {
+pub fn svg_path_sd(path: &SvgPath2D, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
+    if path.segments.is_empty() || !(scale_m >= f64::MIN_POSITIVE && scale_m.is_finite()) {
         return 1e6;
     }
     let center = path.center();
@@ -985,25 +996,17 @@ pub fn svg_path_sd(path: &SvgPath2D<'_>, p_m: Vec2, scale_m: f64, filled: bool, 
         if d2 < min_d2 {
             min_d2 = d2;
         }
-        if filled && (seg.a.y > q.y) != (seg.b.y > q.y) {
-            let x_cross = seg.a.x + (q.y - seg.a.y) * (seg.b.x - seg.a.x) / (seg.b.y - seg.a.y);
-            if q.x < x_cross {
-                inside = !inside;
-            }
+        if filled && crosses_svg_ray(seg.a, seg.b, q) {
+            inside = !inside;
         }
     }
-    let dist_m = blaze_math::sqrt(min_d2) * scale_m;
-    if filled {
-        if inside { -dist_m } else { dist_m }
-    } else {
-        dist_m - (0.5 * stroke_m).max(1e-6)
-    }
+    svg_distance(min_d2, scale_m, filled, inside, stroke_m)
 }
 
 /// Zero-allocation streaming 2D signed distance for an unparsed SVG path `d` (used by standalone
 /// [`evaluate_decal`]).
 fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
-    if !(scale_m > 0.0 && scale_m.is_finite()) {
+    if !(scale_m >= f64::MIN_POSITIVE && scale_m.is_finite()) {
         return 1e6;
     }
     let mut min_x = f64::INFINITY;
@@ -1021,7 +1024,7 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
             count += 1;
             Ok(())
         },
-        |_| {},
+        |_| Ok(()),
     )
     .is_err()
         || count == 0
@@ -1029,40 +1032,34 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
         return 1e6;
     }
 
-    let center = Vec2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+    let center = Vec2::new(0.5 * min_x + 0.5 * max_x, 0.5 * min_y + 0.5 * max_y);
     let inv_s = 1.0 / scale_m;
     let q = Vec2::new(center.x + p_m.x * inv_s, center.y - p_m.y * inv_s);
 
     let mut min_d2 = f64::INFINITY;
     let mut inside = false;
-    let _ = walk_svg_path(
+    if walk_svg_path(
         d,
         |a, b, _, _| {
             let d2 = dist_sq_segment_2d(q, a, b);
             if d2 < min_d2 {
                 min_d2 = d2;
             }
-            if filled && (a.y > q.y) != (b.y > q.y) {
-                let x_cross = a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y);
-                if q.x < x_cross {
-                    inside = !inside;
-                }
+            if filled && crosses_svg_ray(a, b, q) {
+                inside = !inside;
             }
             Ok(())
         },
-        |_| {},
-    );
-
-    let dist_m = blaze_math::sqrt(min_d2) * scale_m;
-    if filled {
-        if inside { -dist_m } else { dist_m }
-    } else {
-        dist_m - (0.5 * stroke_m).max(1e-6)
+        |_| Ok(()),
+    ).is_err() {
+        return 1e6;
     }
+
+    svg_distance(min_d2, scale_m, filled, inside, stroke_m)
 }
 
 /// Measure `(half_u_m, half_v_m)` bounding half-extents of a [`DecalShape`] in metres.
-fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_>>) -> (f64, f64) {
+fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D>) -> (f64, f64) {
     match *shape {
         DecalShape::Text { text, height, stroke_width, tracking } => {
             let (w, h) = text_bounds_m(text, height.as_m().max(1e-6), tracking);
@@ -1081,7 +1078,7 @@ fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_
                 let mut max_x = f64::NEG_INFINITY;
                 let mut max_y = f64::NEG_INFINITY;
                 let mut any = false;
-                let _ = walk_svg_path(
+                let result = walk_svg_path(
                     d,
                     |a, b, _, _| {
                         min_x = min_x.min(a.x).min(b.x);
@@ -1091,9 +1088,9 @@ fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_
                         any = true;
                         Ok(())
                     },
-                    |_| {},
+                    |_| Ok(()),
                 );
-                if any {
+                if result.is_ok() && any {
                     (0.5 * (max_x - min_x) * s + pad, 0.5 * (max_y - min_y) * s + pad)
                 } else {
                     (pad, pad)
@@ -1123,7 +1120,7 @@ fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_
 }
 
 /// Evaluate exact 2D signed distance (metres) of `shape` at local frame coordinates `uv`.
-fn evaluate_shape_sd_2d(shape: &DecalShape<'_>, uv: Vec2, parsed_svg: Option<&SvgPath2D<'_>>) -> f64 {
+fn evaluate_shape_sd_2d(shape: &DecalShape<'_>, uv: Vec2, parsed_svg: Option<&SvgPath2D>) -> f64 {
     match *shape {
         DecalShape::Text { text, height, stroke_width, tracking } => {
             let h = height.as_m().max(1e-6);
@@ -1298,7 +1295,6 @@ pub struct DecalSample {
 
 /// Map 3D point `p` with unit normal `n` onto `(u_m, v_m, normal_dist_m, tangent_u, tangent_v)`
 /// using either orthographic or curvature-compensated / geodesic conformal arc-length projection.
-#[allow(clippy::too_many_arguments)]
 fn project_onto_frame(
     frame: &AttachmentFrame,
     projection: DecalProjection,
@@ -1307,7 +1303,7 @@ fn project_onto_frame(
     max_depth_m: f64,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> (f64, f64, f64, Vec3, Vec3) {
+) -> Result<(f64, f64, f64, Vec3, Vec3), ModelError> {
     let local = frame.project_local(p);
     let (u_lin, v_lin, n_lin) = (local.x, local.y, local.z);
 
@@ -1323,7 +1319,7 @@ fn project_onto_frame(
         (tu, tv)
     };
 
-    match projection {
+    Ok(match projection {
         DecalProjection::Orthographic => {
             let (tu, tv) = local_basis(n, frame.tangent_u, frame.tangent_v);
             (u_lin, v_lin, n_lin.abs(), tu, tv)
@@ -1331,7 +1327,7 @@ fn project_onto_frame(
         DecalProjection::ConformalArcLength => {
             // Analytic curvature-compensated cylindrical/principal-curvature arc length.
             let arc_axis = |coord: f64, k: f64, n_off: f64| -> (f64, f64) {
-                if k.abs() <= 1e-6 {
+                if !k.is_finite() || k.abs() <= 1e-6 {
                     return (coord, 0.0);
                 }
                 let r = 1.0 / k.abs();
@@ -1366,11 +1362,11 @@ fn project_onto_frame(
 
                     for step_i in 0..GEODESIC_STEPS {
                         let rem = p - q;
-                        let frac = 1.0 / ((GEODESIC_STEPS - step_i) as f64);
+                        let frac = 1.0 / f64::from(GEODESIC_STEPS - step_i);
                         let du = rem.dot(eu) * frac;
                         let dv = rem.dot(ev) * frac;
                         let q_try = q + eu * du + ev * dv;
-                        let (f_val, g_val) = eval_grad(t, q_try, s);
+                        let (f_val, g_val) = eval_grad(t, q_try, s)?;
                         if !f_val.is_finite() {
                             valid = false;
                             break;
@@ -1384,7 +1380,7 @@ fn project_onto_frame(
                         let d_v = delta.dot(ev);
                         let tan_len = blaze_math::sqrt(d_u * d_u + d_v * d_v);
                         let step_len = delta.length();
-                        if tan_len > 1e-12 && step_len.is_finite() {
+                        if tan_len > 1e-12 && tan_len.is_finite() && step_len.is_finite() {
                             let arc_scale = (step_len / tan_len).min(2.0);
                             u_arc += d_u * arc_scale;
                             v_arc += d_v * arc_scale;
@@ -1407,7 +1403,7 @@ fn project_onto_frame(
                         u_arc += res.dot(eu);
                         v_arc += res.dot(ev);
                         let (tu, tv) = local_basis(n, eu, ev);
-                        return (u_arc, v_arc, n_dist.min(curv_n_dist), tu, tv);
+                        return Ok((u_arc, v_arc, n_dist.min(curv_n_dist), tu, tv));
                     }
                 }
             }
@@ -1415,32 +1411,31 @@ fn project_onto_frame(
             let (tu, tv) = local_basis(n, frame.tangent_u, frame.tangent_v);
             (u_curv, v_curv, curv_n_dist, tu, tv)
         }
-    }
+    })
 }
 
 /// Core decal evaluator parameterized by anti-aliasing filter footprint `aa_width_m` and optional
 /// pre-parsed [`SvgPath2D`].
-#[allow(clippy::too_many_arguments)]
 fn evaluate_decal_inner(
     decal: &Decal<'_>,
     p: Vec3,
     n: Vec3,
     role: MaterialRole,
     aa_width_m: f64,
-    parsed_svg: Option<&SvgPath2D<'_>>,
+    parsed_svg: Option<&SvgPath2D>,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> Option<DecalSample> {
+) -> Result<Option<DecalSample>, ModelError> {
     // 1. Material role seam clip.
-    if let Some(req_role) = decal.clip_role
-        && role != req_role
-    {
-        return None;
+    if let Some(req_role) = decal.clip_role {
+        if role != req_role {
+            return Ok(None);
+        }
     }
-    if let SeamClip::Role(req_role) = decal.seam_clip
-        && role != req_role
-    {
-        return None;
+    if let SeamClip::Role(req_role) = decal.seam_clip {
+        if role != req_role {
+            return Ok(None);
+        }
     }
 
     // 2. Box seam clip (shrunk inward by `clip_margin`).
@@ -1456,15 +1451,15 @@ fn evaluate_decal_inner(
             && p.z >= bx.lo.z + margin_m
             && p.z <= bx.hi.z - margin_m
     };
-    if let Some(bx) = decal.clip_box
-        && !check_box(&bx)
-    {
-        return None;
+    if let Some(bx) = decal.clip_box {
+        if !check_box(&bx) {
+            return Ok(None);
+        }
     }
-    if let SeamClip::Box(bx) = decal.seam_clip
-        && !check_box(&bx)
-    {
-        return None;
+    if let SeamClip::Box(bx) = decal.seam_clip {
+        if !check_box(&bx) {
+            return Ok(None);
+        }
     }
 
     // 3. Normal-deviation clip (prevents back-face bleed and sharp seam wrapping).
@@ -1474,15 +1469,17 @@ fn evaluate_decal_inner(
         max_ang_rad = max_ang_rad.min(ang.as_radians().clamp(0.0, core::f64::consts::PI));
     }
     if n_unit.dot(decal.frame.normal) < blaze_math::cos(max_ang_rad) {
-        return None;
+        return Ok(None);
     }
 
     // 4. Project onto attachment frame (orthographic or conformal arc-length) & depth check.
     let max_depth_m = decal.max_depth.as_m().max(1e-6);
     let (u, v, n_dist, tangent_u, tangent_v) =
-        project_onto_frame(&decal.frame, decal.projection, p, n_unit, max_depth_m, tape, sc);
-    if n_dist > max_depth_m {
-        return None;
+        project_onto_frame(&decal.frame, decal.projection, p, n_unit, max_depth_m, tape, sc)?;
+    if ![u, v, n_dist, aa_width_m, tangent_u.x, tangent_u.y, tangent_u.z, tangent_v.x, tangent_v.y, tangent_v.z]
+        .iter().all(|x| x.is_finite()) || n_dist > max_depth_m
+    {
+        return Ok(None);
     }
 
     // Fast 2D AABB reject before evaluating full glyph / SVG SDF.
@@ -1490,7 +1487,7 @@ fn evaluate_decal_inner(
     let relief_pad = decal.material.relief.map_or(0.0, |r| r.as_m().abs() * 2.0);
     let bound_pad = aa_width_m.max(1e-5) * 2.5 + relief_pad;
     if u.abs() > hu + bound_pad || v.abs() > hv + bound_pad {
-        return None;
+        return Ok(None);
     }
 
     // 5. Evaluate exact 2D SDF + anti-aliased coverage + finite-difference relief gradient.
@@ -1498,8 +1495,8 @@ fn evaluate_decal_inner(
     let sd_m = evaluate_shape_sd_2d(&decal.shape, uv, parsed_svg);
     let half_aa = (0.5 * aa_width_m).max(1e-6);
     let relief_band = decal.material.relief.map_or(0.0, |r| (r.as_m().abs() * 0.75).max(aa_width_m * 1.5));
-    if sd_m > half_aa.max(relief_band) + 1e-6 {
-        return None;
+    if !sd_m.is_finite() || sd_m > half_aa.max(relief_band) + 1e-6 {
+        return Ok(None);
     }
 
     let coverage = smoothstep(half_aa, -half_aa, sd_m);
@@ -1515,7 +1512,10 @@ fn evaluate_decal_inner(
         (0.0, 0.0)
     };
 
-    Some(DecalSample { coverage, sd_m, grad_u, grad_v, tangent_u, tangent_v })
+    if !coverage.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some(DecalSample { coverage, sd_m, grad_u, grad_v, tangent_u, tangent_v }))
 }
 
 /// Evaluate `decal` at 3D surface point `p` with unit normal `n` and triangle [`MaterialRole`],
@@ -1527,7 +1527,7 @@ pub fn evaluate_decal(
     role: MaterialRole,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> Option<DecalSample> {
+) -> Result<Option<DecalSample>, ModelError> {
     let sw_m = decal_stroke_width(decal).as_m();
     let default_aa = (sw_m * 0.12).clamp(1e-5, 5e-4);
     evaluate_decal_inner(decal, p, n, role, default_aa, None, tape, sc)
@@ -1542,37 +1542,41 @@ pub fn evaluate_decal_with_footprint(
     aa_width_m: f64,
     tape: Option<&Tape<'_>>,
     sc: Option<&mut Scratch<'_>>,
-) -> Option<DecalSample> {
+) -> Result<Option<DecalSample>, ModelError> {
     evaluate_decal_inner(decal, p, n, role, aa_width_m.max(1e-6), None, tape, sc)
 }
 
 /// Characteristic physical stroke width of `decal` (used for automatic mesh/texel sizing).
+/// Widths above the representable range saturate at the largest nanometre count.
 pub fn decal_stroke_width(decal: &Decal<'_>) -> Length {
-    match decal.shape {
+    let nm = match decal.shape {
         DecalShape::Text { height, stroke_width, .. } => {
             if stroke_width > Length::ZERO {
-                stroke_width
+                return stroke_width;
             } else {
-                Length::m((height.as_m().abs() * 0.12).max(1e-4))
+                return Length::m((height.as_m().abs() * 0.12).max(1e-4));
             }
         }
         DecalShape::SvgPath { scale, filled, stroke_width, .. } => {
             if !filled && stroke_width > Length::ZERO {
-                stroke_width
+                return stroke_width;
             } else {
-                Length::m(scale.as_m().abs().max(5e-4))
+                scale.as_nm().unsigned_abs().max(500_000)
             }
         }
-        DecalShape::Stripe { width, length, .. } => width.abs().min(length.abs()),
-        DecalShape::Chevron { thickness, .. } => thickness.abs(),
-        DecalShape::Ring { outer_radius, inner_radius } => (outer_radius.abs() - inner_radius.abs()).abs(),
-        DecalShape::Rect { width, height, .. } => width.abs().min(height.abs()),
-        DecalShape::Circle { radius } => radius.abs() * 2.0,
-    }
+        DecalShape::Stripe { width, length, .. } => width.as_nm().unsigned_abs().min(length.as_nm().unsigned_abs()),
+        DecalShape::Chevron { thickness, .. } => thickness.as_nm().unsigned_abs(),
+        DecalShape::Ring { outer_radius, inner_radius } => {
+            outer_radius.as_nm().unsigned_abs().abs_diff(inner_radius.as_nm().unsigned_abs())
+        }
+        DecalShape::Rect { width, height, .. } => width.as_nm().unsigned_abs().min(height.as_nm().unsigned_abs()),
+        DecalShape::Circle { radius } => radius.as_nm().unsigned_abs().saturating_mul(2),
+    };
+    Length::nm(i64::try_from(nm).unwrap_or(i64::MAX))
 }
 
 /// Conservative world-space AABB enclosing a decal's footprint on its [`AttachmentFrame`].
-fn decal_world_aabb(decal: &Decal<'_>, parsed_svg: Option<&SvgPath2D<'_>>) -> Aabb3 {
+fn decal_world_aabb(decal: &Decal<'_>, parsed_svg: Option<&SvgPath2D>) -> Aabb3 {
     let (hu, hv) = shape_half_extents_m(&decal.shape, parsed_svg);
     let pad = decal_stroke_width(decal).as_m().max(1e-3);
     let u_ext = hu + pad;
@@ -1671,7 +1675,9 @@ pub struct MaterialRegion {
 /// Assign per-triangle [`MaterialRole`] values across one continuous shell by evaluating `regions`
 /// in order (later rules override earlier ones), returning a new [`Mesh`] with updated `roles` and
 /// all other columns preserved intact. Apply before `decimate` so material seams survive
-/// simplification.
+/// simplification. At most 256 × (triangle count + rule count) actual predicate
+/// evaluations are allowed across all triangles, including overlapping local regions.
+/// Exhaustion returns `InspectError::Budget` without publishing a partial assignment.
 pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     g: &Graph<'_, P>,
     mesh: &MeshView<'_>,
@@ -1682,10 +1688,10 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     scratch: Alloc<'_>,
 ) -> Result<Mesh<'a>, ModelError> {
     // Pre-compile tapes for any SolidMask or RecessDepth rules once in `scratch`.
-    let mut rule_tapes: Vec<Option<Tape<'_>>, Alloc<'_>> = Vec::new_in(scratch);
+    let mut rule_tapes: VecGuard<'_, Option<Tape<'_>>> = VecGuard::new(scratch);
     rule_tapes
         .try_reserve(regions.len())
-        .map_err(|_| ModelError::Alloc { what: "material region tapes" })?;
+        .map_err(crate::allocation("material region tapes"))?;
     for reg in regions {
         let compiled = match reg.rule {
             MaterialRule::SolidMask { solid, .. } => {
@@ -1694,44 +1700,91 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             MaterialRule::RecessDepth { outer_shell, .. } => {
                 Some(compile(g, outer_shell.id(), CompileOpts { alloc: scratch, detail: Detail::Full, .. })?)
             }
-            _ => None,
+            MaterialRule::Region(_) | MaterialRule::NormalCone { .. }
+            | MaterialRule::CurvatureRim { .. } | MaterialRule::SurfacePatch { .. } => None,
         };
         rule_tapes
             .try_push(compiled)
-            .map_err(|_| ModelError::Alloc { what: "material region tapes" })?;
+            .map_err(crate::push_failure("material region tapes"))?;
     }
 
+    // Only finite local regions admit spatial pruning. A field value need not be an
+    // exact distance outside a solid, so keep field and directional predicates global.
+    let mut local = VecGuard::new(scratch);
+    let mut global = VecGuard::new(scratch);
+    for (ri, reg) in regions.iter().enumerate() {
+        if let MaterialRule::Region(fr) = reg.rule {
+            let b = fr.aabb();
+            if !b.is_empty() && b.lo.to_array().iter().all(|v| v.is_finite())
+                && b.hi.to_array().iter().all(|v| v.is_finite())
+            {
+                local.try_push((ri, b)).map_err(crate::push_failure("local material regions"))?;
+                continue;
+            }
+        }
+        global.try_push(ri).map_err(crate::push_failure("global material regions"))?;
+    }
+    let tree = crate::check::spatial_index(local.as_slice().iter().map(|entry| entry.1), scratch)?;
     let c = mesh.columns();
     let n_tris = c.triangles.len();
-    let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(alloc);
-    roles
-        .try_reserve(n_tris)
-        .map_err(|_| ModelError::Alloc { what: "material region roles" })?;
+    let most = u64::try_from(n_tris).unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(regions.len()).unwrap_or(u64::MAX))
+        .saturating_mul(256);
+    let invalid_region = ModelError::Argument {
+        function: "assign_material_regions", arg: "regions", accepted: "a rule for every region index",
+    };
+    let mut remaining = most;
+    let mut charge = || -> Result<(), ModelError> {
+        remaining = remaining.checked_sub(1).ok_or(ModelError::Inspect(InspectError::Budget {
+            what: "material region predicate evaluations", most,
+        }))?;
+        Ok(())
+    };
+    let mut vecs = MeshVecs::copy_from(c, alloc).map_err(crate::allocation("material region mesh"))?;
     let mut sc = Scratch::new(scratch);
     let has_vtx_normals = c.normals.len() == c.positions.len();
 
-    for tri in c.triangles {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        let p0 = to_v3(c.positions[i0]);
-        let p1 = to_v3(c.positions[i1]);
-        let p2 = to_v3(c.positions[i2]);
+    for (&tri, role) in c.triangles.iter().zip(vecs.roles_mut()) {
+        let [p0, p1, p2] = triangle_values(c.positions, tri)?.map(to_v3);
         let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
-        let tri_n = (p1 - p0).cross(p2 - p0).normalized().unwrap_or_else(|| {
-            if has_vtx_normals {
-                (to_v3(c.normals[i0]) + to_v3(c.normals[i1]) + to_v3(c.normals[i2]))
-                    .normalized()
-                    .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
-            } else {
-                Vec3::new(0.0, 0.0, 1.0)
+        let tri_n = match (p1 - p0).cross(p2 - p0).normalized() {
+            Some(n) => n,
+            None if has_vtx_normals => {
+                let [a, b, c] = triangle_values(c.normals, tri)?.map(to_v3);
+                (a + b + c).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0))
             }
-        });
+            None => Vec3::new(0.0, 0.0, 1.0),
+        };
 
         let mut assigned = base_role;
-        for (ri, reg) in regions.iter().enumerate() {
+        let mut winner: Option<usize> = None;
+        let mut radius = 0.0;
+        crate::check::visit_parts(tree.as_slice(), &Aabb3::new(centroid, centroid), &mut radius, &mut |index, _| {
+            let ri = local.as_slice().get(index).ok_or(invalid_region)?.0;
+            let reg = regions.get(ri).ok_or(invalid_region)?;
+            if let MaterialRule::Region(fr) = reg.rule {
+                if winner.map_or(true, |previous| ri > previous) {
+                    charge()?;
+                    if fr.contains(centroid) {
+                        winner = Some(ri);
+                        assigned = reg.role;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        // Later rules override earlier ones. Stop at the first matching global rule
+        // or when all remaining rules precede the winning local region.
+        for &ri in global.as_slice().iter().rev() {
+            if winner.is_some_and(|previous| previous > ri) {
+                break;
+            }
+            charge()?;
+            let reg = regions.get(ri).ok_or(invalid_region)?;
             let matched = match reg.rule {
                 MaterialRule::Region(fr) => fr.contains(centroid),
-                MaterialRule::SolidMask { margin, .. } => match &rule_tapes[ri] {
-                    Some(t) => eval_point(t, centroid, &mut sc) <= margin.as_m(),
+                MaterialRule::SolidMask { margin, .. } => match rule_tapes.as_slice().get(ri).ok_or(invalid_region)? {
+                    Some(t) => eval_point(t, centroid, &mut sc)? <= margin.as_m(),
                     None => false,
                 },
                 MaterialRule::NormalCone { dir, max_angle } => {
@@ -1742,8 +1795,8 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                         false
                     }
                 }
-                MaterialRule::RecessDepth { min_depth, .. } => match &rule_tapes[ri] {
-                    Some(t) => eval_point(t, centroid, &mut sc) <= -min_depth.as_m(),
+                MaterialRule::RecessDepth { min_depth, .. } => match rule_tapes.as_slice().get(ri).ok_or(invalid_region)? {
+                    Some(t) => eval_point(t, centroid, &mut sc)? <= -min_depth.as_m(),
                     None => false,
                 },
                 MaterialRule::CurvatureRim { min_curvature, max_normal_angle_from } => {
@@ -1757,19 +1810,18 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                     if !normal_ok {
                         false
                     } else if let Some(bt) = base_tape {
-                        let (_, g_c) = eval_grad(bt, centroid, &mut sc);
+                        let (_, g_c) = eval_grad(bt, centroid, &mut sc)?;
                         let n_c = g_c.normalized().unwrap_or(tri_n);
-                        estimate_cad_curvature(bt, centroid, n_c, &mut sc).abs() >= min_curvature
+                        estimate_cad_curvature(bt, centroid, n_c, &mut sc)?.abs() >= min_curvature
                     } else if has_vtx_normals {
-                        let n0 = to_v3(c.normals[i0]).normalized().unwrap_or(tri_n);
-                        let n1 = to_v3(c.normals[i1]).normalized().unwrap_or(tri_n);
-                        let n2 = to_v3(c.normals[i2]).normalized().unwrap_or(tri_n);
+                        let [n0, n1, n2] = triangle_values(c.normals, tri)?
+                            .map(|v| to_v3(v).normalized().unwrap_or(tri_n));
                         estimate_mesh_tri_curvature(p0, p1, p2, n0, n1, n2).abs() >= min_curvature
                     } else {
                         false
                     }
                 }
-                MaterialRule::SurfacePatch { frame, half_size, max_angle, max_depth } => {
+                MaterialRule::SurfacePatch { frame, half_size: [hu, hv], max_angle, max_depth } => {
                     let cos_lim = blaze_math::cos(max_angle.as_radians().clamp(0.0, core::f64::consts::PI));
                     if tri_n.dot(frame.normal) < cos_lim {
                         false
@@ -1780,57 +1832,21 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                             DecalProjection::Orthographic
                         };
                         let (u, v, n_dist, _, _) =
-                            project_onto_frame(&frame, proj, centroid, tri_n, max_depth.as_m().max(1e-6), base_tape, Some(&mut sc));
-                        u.abs() <= half_size[0].as_m().abs()
-                            && v.abs() <= half_size[1].as_m().abs()
+                            project_onto_frame(&frame, proj, centroid, tri_n, max_depth.as_m().max(1e-6), base_tape, Some(&mut sc))?;
+                        u.abs() <= hu.as_m().abs()
+                            && v.abs() <= hv.as_m().abs()
                             && n_dist <= max_depth.as_m().abs()
                     }
                 }
             };
             if matched {
                 assigned = reg.role;
+                break;
             }
         }
-        roles
-            .try_push(assigned)
-            .map_err(|_| ModelError::Alloc { what: "material region roles" })?;
+        *role = assigned;
     }
-
-    // Copy all remaining mesh columns untouched into `alloc`.
-    let mut positions = Vec::new_in(alloc);
-    positions
-        .try_extend_from_slice(c.positions)
-        .map_err(|_| ModelError::Alloc { what: "material region positions" })?;
-    let mut normals = Vec::new_in(alloc);
-    normals
-        .try_extend_from_slice(c.normals)
-        .map_err(|_| ModelError::Alloc { what: "material region normals" })?;
-    let mut tangents = Vec::new_in(alloc);
-    tangents
-        .try_extend_from_slice(c.tangents)
-        .map_err(|_| ModelError::Alloc { what: "material region tangents" })?;
-    let mut uvs = Vec::new_in(alloc);
-    uvs.try_extend_from_slice(c.uvs)
-        .map_err(|_| ModelError::Alloc { what: "material region uvs" })?;
-    let mut colours = Vec::new_in(alloc);
-    colours
-        .try_extend_from_slice(c.colours)
-        .map_err(|_| ModelError::Alloc { what: "material region colours" })?;
-    let mut triangles = Vec::new_in(alloc);
-    triangles
-        .try_extend_from_slice(c.triangles)
-        .map_err(|_| ModelError::Alloc { what: "material region triangles" })?;
-    let mut parts = Vec::new_in(alloc);
-    parts
-        .try_extend_from_slice(c.parts)
-        .map_err(|_| ModelError::Alloc { what: "material region parts" })?;
-    let mut creases = Vec::new_in(alloc);
-    creases
-        .try_extend_from_slice(c.creases)
-        .map_err(|_| ModelError::Alloc { what: "material region creases" })?;
-
-    Mesh::new(MeshVecs { positions, normals, tangents, uvs, colours, triangles, parts, roles, creases })
-        .map_err(ModelError::Shape)
+    Mesh::new(vecs).map_err(ModelError::Shape)
 }
 
 // ==========================================================================================
@@ -1901,26 +1917,37 @@ pub struct FinishSample {
 /// Deterministic integer hash of 3D lattice coordinates `(ix, iy, iz)` -> `[0.0, 1.0)`.
 #[inline]
 fn hash_lattice_3d(ix: i32, iy: i32, iz: i32) -> f64 {
-    let mut h = (ix as i64 as u64).wrapping_mul(0x9E37_79B1_85EB_CA87)
-        ^ (iy as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ (iz as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    let bits = |v: i32| u64::from_le_bytes(i64::from(v).to_le_bytes());
+    let mut h = bits(ix).wrapping_mul(0x9E37_79B1_85EB_CA87)
+        ^ bits(iy).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ bits(iz).wrapping_mul(0x1656_67B1_9E37_79F9);
     h ^= h >> 33;
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     h ^= h >> 33;
     h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
     h ^= h >> 33;
     // Top 53 bits to exact dyadic fraction in [0, 1).
-    ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    crate::u64_f64(h >> 11) * (1.0 / 9_007_199_254_740_992.0)
 }
 
 /// Deterministic 3D quintic value noise returning `(value ∈ [0, 1], analytical_grad)`.
-fn value_noise_3d_grad(p: Vec3) -> (f64, Vec3) {
+fn value_noise_3d_grad(p: Vec3) -> Option<(f64, Vec3)> {
+    if ![p.x, p.y, p.z].iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let fx0 = blaze_math::floor(p.x);
     let fy0 = blaze_math::floor(p.y);
     let fz0 = blaze_math::floor(p.z);
-    let ix = fx0 as i32;
-    let iy = fy0 as i32;
-    let iz = fz0 as i32;
+    let lattice = |v: f64| {
+        let clamped = v.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+        match i32::try_from(crate::trunc_i64(clamped)) {
+            Ok(i) => Some(i),
+            Err(_) => None,
+        }
+    };
+    let ix = lattice(fx0)?;
+    let iy = lattice(fy0)?;
+    let iz = lattice(fz0)?;
 
     let tx = p.x - fx0;
     let ty = p.y - fy0;
@@ -1935,13 +1962,13 @@ fn value_noise_3d_grad(p: Vec3) -> (f64, Vec3) {
     let duz = 30.0 * tz * tz * (tz - 1.0) * (tz - 1.0);
 
     let c000 = hash_lattice_3d(ix, iy, iz);
-    let c100 = hash_lattice_3d(ix + 1, iy, iz);
-    let c010 = hash_lattice_3d(ix, iy + 1, iz);
-    let c110 = hash_lattice_3d(ix + 1, iy + 1, iz);
-    let c001 = hash_lattice_3d(ix, iy, iz + 1);
-    let c101 = hash_lattice_3d(ix + 1, iy, iz + 1);
-    let c011 = hash_lattice_3d(ix, iy + 1, iz + 1);
-    let c111 = hash_lattice_3d(ix + 1, iy + 1, iz + 1);
+    let c100 = hash_lattice_3d(ix.wrapping_add(1), iy, iz);
+    let c010 = hash_lattice_3d(ix, iy.wrapping_add(1), iz);
+    let c110 = hash_lattice_3d(ix.wrapping_add(1), iy.wrapping_add(1), iz);
+    let c001 = hash_lattice_3d(ix, iy, iz.wrapping_add(1));
+    let c101 = hash_lattice_3d(ix.wrapping_add(1), iy, iz.wrapping_add(1));
+    let c011 = hash_lattice_3d(ix, iy.wrapping_add(1), iz.wrapping_add(1));
+    let c111 = hash_lattice_3d(ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1));
 
     let k0 = c000;
     let k1 = c100 - c000;
@@ -1956,23 +1983,34 @@ fn value_noise_3d_grad(p: Vec3) -> (f64, Vec3) {
     let gx = dux * (k1 + k4 * uy + k6 * uz + k7 * uy * uz);
     let gy = duy * (k2 + k5 * uz + k4 * ux + k7 * uz * ux);
     let gz = duz * (k3 + k6 * ux + k5 * uy + k7 * ux * uy);
-    (val, Vec3::new(gx, gy, gz))
+    Some((val, Vec3::new(gx, gy, gz)))
 }
 
 /// Deterministic 2-octave fBm 3D value noise returning `(val ∈ [0, 1], analytical_grad)`.
-fn fbm2_3d_grad(p: Vec3) -> (f64, Vec3) {
-    let (v1, g1) = value_noise_3d_grad(p);
+fn fbm2_3d_grad(p: Vec3) -> Option<(f64, Vec3)> {
+    let (v1, g1) = value_noise_3d_grad(p)?;
     let p2 = p * 2.13 + Vec3::new(17.3, 31.7, 47.1);
-    let (v2, g2) = value_noise_3d_grad(p2);
+    let (v2, g2) = value_noise_3d_grad(p2)?;
     let val = (v1 * 0.68 + v2 * 0.32).clamp(0.0, 1.0);
     let grad = g1 * 0.68 + g2 * (0.32 * 2.13);
-    (val, grad)
+    Some((val, grad))
 }
 
 /// Evaluate directional micro-finish and curvature-driven edge wear at 3D point `p` with unit
 /// normal `n` and signed convex curvature `convex_curvature` (`div(n)` in `1/m`).
+/// A non-representable sample contributes no surface modification. The batch baker
+/// reports such a sample as an argument error.
 pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvature: f64) -> FinishSample {
-    let n_u = n.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    checked_finish(assignment, p, n, convex_curvature).unwrap_or(FinishSample {
+        height_grad_world: Vec3::ZERO, roughness_delta: 0.0, wear_factor: 0.0,
+    })
+}
+
+fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvature: f64) -> Option<FinishSample> {
+    let n_u = n.normalized()?;
+    if ![p.x, p.y, p.z, convex_curvature].iter().all(|x| x.is_finite()) {
+        return None;
+    }
     let mut height_grad_world = Vec3::ZERO;
     let mut roughness_delta = 0.0f64;
 
@@ -1994,7 +2032,7 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
                 let inv_along = 1.0 / (pitch_m * 18.0);
                 let inv_norm = 1.0 / (pitch_m * 4.0);
                 let q = Vec3::new(s_across * inv_across, s_along * inv_along, s_norm * inv_norm);
-                let (nv, ng) = fbm2_3d_grad(q);
+                let (nv, ng) = fbm2_3d_grad(q)?;
 
                 // Subtle periodic micro-groove harmonic modulated by streak noise.
                 let phase = 2.0 * core::f64::consts::PI * s_across * inv_across;
@@ -2010,7 +2048,7 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
                 let grain_m = grain_size.as_m().abs().max(1e-6);
                 let depth_m = depth.as_m().abs();
                 let inv_g = 1.0 / grain_m;
-                let (nv, ng) = fbm2_3d_grad(p * inv_g);
+                let (nv, ng) = fbm2_3d_grad(p * inv_g)?;
                 let raw_grad = ng * (depth_m * inv_g);
                 height_grad_world = raw_grad - n_u * raw_grad.dot(n_u);
                 roughness_delta = (nv - 0.5) * 2.0 * roughness_variation;
@@ -2019,11 +2057,14 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
                 let pitch_m = pitch.as_m().abs().max(1e-6);
                 let depth_m = depth.as_m().abs();
                 let ax = Vec3::from_array(axis).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                let orig = Vec3::new(origin[0].as_m(), origin[1].as_m(), origin[2].as_m());
+                let orig = Vec3::from_array(origin.map(|v| v.as_m()));
                 let rel = p - orig;
                 let z_a = rel.dot(ax);
                 let rad = rel - ax * z_a;
                 let r = rad.length();
+                if !r.is_finite() {
+                    return None;
+                }
                 let rad_dir = if r > 1e-12 { rad * (1.0 / r) } else { canonical_tangent(ax) };
 
                 // Concentric tool-feed wave on both end faces (radial) and cylindrical walls (axial).
@@ -2044,7 +2085,7 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
         let inten = wear.intensity.clamp(0.0, 1.0);
         if inten > 0.0 && convex_curvature > 0.0 && wear.curvature_threshold.is_finite() {
             let scale_m = wear.noise_scale.as_m().abs().max(1e-4);
-            let (nv, _) = fbm2_3d_grad(p * (1.0 / scale_m) + Vec3::new(7.1, 13.7, 29.3));
+            let (nv, _) = fbm2_3d_grad(p * (1.0 / scale_m) + Vec3::new(7.1, 13.7, 29.3))?;
             let thr = wear.curvature_threshold.max(1e-3);
             let lo = thr * (0.65 + 0.70 * nv);
             let hi = thr * (1.65 + 0.70 * nv);
@@ -2056,7 +2097,11 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
         0.0
     };
 
-    FinishSample { height_grad_world, roughness_delta, wear_factor }
+    let g = height_grad_world;
+    if ![g.x, g.y, g.z, roughness_delta, wear_factor].iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some(FinishSample { height_grad_world, roughness_delta, wear_factor })
 }
 
 // ==========================================================================================
@@ -2067,6 +2112,7 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]
 pub struct BakeOpts<'a, 's> {
+    /// Square map width in pixels, from 2 through 4096 within `limits.most_pixels`.
     pub size: u32 = 512,
     pub gutter_px: u32 = 4,
     pub bake_cad_normals: bool = true,
@@ -2077,15 +2123,26 @@ pub struct BakeOpts<'a, 's> {
 }
 
 /// One baked RGBA8 texture together with its deterministic encoded PNG file bytes.
+pub type BakedTexture<'a> = crate::Owned<'a, BakedTextureData>;
+
+/// Raw and encoded planes of one baked texture.
 #[derive(Debug)]
-pub struct BakedTexture<'a> {
+#[blaze::linear]
+pub struct BakedTextureData {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8, Alloc<'a>>,
-    pub png: Vec<u8, Alloc<'a>>,
+    pub rgba: Vec<u8>,
+    pub png: Vec<u8>,
 }
 
-impl BakedTexture<'_> {
+impl DropWith<Alloc<'_>> for BakedTextureData {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        (self.rgba, self.png).drop_with(alloc);
+    }
+}
+
+impl BakedTextureData {
     /// Borrow the raw RGBA8 pixels as a [`TextureMap`] for `blaze_cad_picture::render_mesh_scene`.
     #[inline]
     pub fn as_texture_map(&self) -> TextureMap<'_> {
@@ -2119,9 +2176,9 @@ impl BakedMaps<'_> {
     #[inline]
     pub fn as_material_maps(&self, normal_scale: f64) -> MaterialMaps<'_> {
         MaterialMaps {
-            base_colour: Some(self.base_colour.as_texture_map()),
-            metallic_roughness: Some(self.metallic_roughness.as_texture_map()),
-            normal: Some(self.normal.as_texture_map()),
+            base_colour: Some(self.base_colour.get().as_texture_map()),
+            metallic_roughness: Some(self.metallic_roughness.get().as_texture_map()),
+            normal: Some(self.normal.get().as_texture_map()),
             normal_scale,
         }
     }
@@ -2145,29 +2202,47 @@ pub fn baked_material(name: &str) -> Material<'_> {
 }
 
 /// Allocate an RGBA8 buffer filled with a constant 4-byte pattern.
-fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'static str) -> Result<Vec<u8, Alloc<'a>>, ModelError> {
+fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'static str) -> Result<VecGuard<'a, u8>, ModelError> {
     let total = pixels.checked_mul(4).ok_or(ModelError::Alloc { what })?;
-    let mut v: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    v.try_reserve(total).map_err(|_| ModelError::Alloc { what })?;
+    let mut v = VecGuard::new(alloc);
+    v.try_reserve(total).map_err(crate::allocation(what))?;
     for _ in 0..pixels {
-        v.try_extend_from_slice(&fill).map_err(|_| ModelError::Alloc { what })?;
+        v.try_extend_from_slice(&fill).map_err(crate::allocation(what))?;
     }
     Ok(v)
 }
 
 /// Allocate a zero-filled `u8` buffer in `alloc`.
-fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<Vec<u8, Alloc<'a>>, ModelError> {
-    let mut v: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    v.try_reserve(len).map_err(|_| ModelError::Alloc { what })?;
+fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<VecGuard<'a, u8>, ModelError> {
+    let mut v: VecGuard<'a, u8> = VecGuard::new(alloc);
+    v.try_reserve(len).map_err(crate::allocation(what))?;
     for _ in 0..len {
-        v.try_push(0).map_err(|_| ModelError::Alloc { what })?;
+        v.try_push(0).map_err(crate::push_failure(what))?;
     }
     Ok(v)
 }
 
+const INVALID_TEXEL: ModelError = ModelError::Argument {
+    function: "bake_surface_maps", arg: "size", accepted: "a texel inside each texture buffer",
+};
+
+#[inline]
+fn rgba_mut(bytes: &mut [u8], index: usize) -> Result<&mut [u8; 4], ModelError> {
+    let offset = index.checked_mul(4).ok_or(INVALID_TEXEL)?;
+    let end = offset.checked_add(4).ok_or(INVALID_TEXEL)?;
+    let texel = bytes.get_mut(offset..end).ok_or(INVALID_TEXEL)?;
+    let Ok(rgba) = texel.try_into() else { return Err(INVALID_TEXEL) };
+    Ok(rgba)
+}
+
+#[inline]
+fn encode_normal(n: Vec3) -> [u8; 4] {
+    let [r, g, b] = n.to_array().map(|v| quantize_u8(v * 0.5 + 0.5));
+    [r, g, b, 255]
+}
+
 /// Run `passes` deterministic 8-neighbor dilation iterations over uncovered texels so UV chart
 /// seams never bleed black under bilinear filtering or mipmapping.
-#[allow(clippy::too_many_arguments)]
 fn dilate_gutter(
     size: u32,
     passes: u32,
@@ -2181,52 +2256,60 @@ fn dilate_gutter(
     if passes == 0 {
         return Ok(());
     }
-    let s = size as usize;
-    let total_px = s * s;
+    let invalid = ModelError::Argument {
+        function: "bake_surface_maps", arg: "gutter", accepted: "square coverage and matching RGBA buffers",
+    };
+    let s = usize::try_from(size).map_err(crate::out_of_range(invalid))?;
+    let total_px = s.checked_mul(s).ok_or(invalid)?;
+    let bytes = total_px.checked_mul(4).ok_or(invalid)?;
+    if covered.len() != total_px || base_rgba.len() != bytes || mr_rgba.len() != bytes || norm_rgba.len() != bytes {
+        return Err(invalid);
+    }
     let mut next_cov = filled_u8(total_px, scratch, "bake gutter coverage")?;
-    let mut next_base = filled_u8(total_px * 4, scratch, "bake gutter base")?;
-    let mut next_mr = filled_u8(total_px * 4, scratch, "bake gutter metallic-roughness")?;
-    let mut next_norm = filled_u8(total_px * 4, scratch, "bake gutter normal")?;
+    let mut next_base = filled_u8(bytes, scratch, "bake gutter base")?;
+    let mut next_mr = filled_u8(bytes, scratch, "bake gutter metallic-roughness")?;
+    let mut next_norm = filled_u8(bytes, scratch, "bake gutter normal")?;
 
     const DIRS_4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
     const DIRS_8: [(isize, isize); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
 
     for _ in 0..passes {
-        next_cov.copy_from_slice(covered);
-        next_base.copy_from_slice(base_rgba);
-        next_mr.copy_from_slice(mr_rgba);
-        next_norm.copy_from_slice(norm_rgba);
+        next_cov.as_mut_slice().copy_from_slice(covered);
+        next_base.as_mut_slice().copy_from_slice(base_rgba);
+        next_mr.as_mut_slice().copy_from_slice(mr_rgba);
+        next_norm.as_mut_slice().copy_from_slice(norm_rgba);
 
         let mut changed = false;
         for y in 0..s {
             for x in 0..s {
                 let idx = y * s + x;
-                if covered[idx] != 0 {
+                if *covered.get(idx).ok_or(invalid)? != 0 {
                     continue;
                 }
                 let mut sum_b = [0u32; 4];
                 let mut sum_m = [0u32; 4];
-                let mut sum_n = [0.0f64; 3];
+                let mut sum_n = Vec3::new(0.0, 0.0, 0.0);
                 let mut count = 0u32;
 
                 // Prefer 4-connected cardinal neighbors; fall back to diagonal neighbors if none.
-                for dirs in [&DIRS_4[..], &DIRS_8[..]] {
+                for dirs in [&DIRS_4, &DIRS_8] {
                     for &(dx, dy) in dirs {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        if nx >= 0 && ny >= 0 && (nx as usize) < s && (ny as usize) < s {
-                            let ni = (ny as usize) * s + (nx as usize);
-                            if covered[ni] != 0 {
-                                let noff = ni * 4;
-                                for c in 0..4 {
-                                    sum_b[c] += u32::from(base_rgba[noff + c]);
-                                    sum_m[c] += u32::from(mr_rgba[noff + c]);
-                                }
-                                sum_n[0] += f64::from(norm_rgba[noff]) / 255.0 * 2.0 - 1.0;
-                                sum_n[1] += f64::from(norm_rgba[noff + 1]) / 255.0 * 2.0 - 1.0;
-                                sum_n[2] += f64::from(norm_rgba[noff + 2]) / 255.0 * 2.0 - 1.0;
-                                count += 1;
+                        let Some(nx) = x.checked_add_signed(dx).filter(|&x| x < s) else { continue };
+                        let Some(ny) = y.checked_add_signed(dy).filter(|&y| y < s) else { continue };
+                        let ni = ny * s + nx;
+                        if *covered.get(ni).ok_or(invalid)? != 0 {
+                            let noff = ni * 4;
+                            let pixel = noff..noff + 4;
+                            for (sum, &v) in sum_b.iter_mut().zip(base_rgba.get(pixel.clone()).ok_or(invalid)?) {
+                                *sum += u32::from(v);
                             }
+                            for (sum, &v) in sum_m.iter_mut().zip(mr_rgba.get(pixel.clone()).ok_or(invalid)?) {
+                                *sum += u32::from(v);
+                            }
+                            let [r, g, b, _] = norm_rgba.get(pixel).ok_or(invalid)? else { return Err(invalid) };
+                            let decode = |v: u8| f64::from(v) / 255.0 * 2.0 - 1.0;
+                            sum_n = sum_n + Vec3::new(decode(*r), decode(*g), decode(*b));
+                            count += 1;
                         }
                     }
                     if count > 0 {
@@ -2236,28 +2319,25 @@ fn dilate_gutter(
 
                 if count > 0 {
                     changed = true;
-                    next_cov[idx] = 1;
-                    let off = idx * 4;
+                    *next_cov.as_mut_slice().get_mut(idx).ok_or(invalid)? = 1;
                     let half = count / 2;
-                    for c in 0..4 {
-                        next_base[off + c] = ((sum_b[c] + half) / count) as u8;
-                        next_mr[off + c] = ((sum_m[c] + half) / count) as u8;
+                    for (dst, sums) in [(rgba_mut(next_base.as_mut_slice(), idx)?, sum_b), (rgba_mut(next_mr.as_mut_slice(), idx)?, sum_m)] {
+                        for (channel, sum) in dst.iter_mut().zip(sums) {
+                            *channel = u8::try_from((sum + half) / count).map_err(crate::out_of_range(invalid))?;
+                        }
                     }
-                    let nv = Vec3::new(sum_n[0], sum_n[1], sum_n[2].max(0.05))
+                    let nv = Vec3::new(sum_n.x, sum_n.y, sum_n.z.max(0.05))
                         .normalized()
                         .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    next_norm[off] = quantize_u8(nv.x * 0.5 + 0.5);
-                    next_norm[off + 1] = quantize_u8(nv.y * 0.5 + 0.5);
-                    next_norm[off + 2] = quantize_u8(nv.z * 0.5 + 0.5);
-                    next_norm[off + 3] = 255;
+                    *rgba_mut(next_norm.as_mut_slice(), idx)? = encode_normal(nv);
                 }
             }
         }
 
-        covered.copy_from_slice(&next_cov);
-        base_rgba.copy_from_slice(&next_base);
-        mr_rgba.copy_from_slice(&next_mr);
-        norm_rgba.copy_from_slice(&next_norm);
+        covered.copy_from_slice(next_cov.as_slice());
+        base_rgba.copy_from_slice(next_base.as_slice());
+        mr_rgba.copy_from_slice(next_mr.as_slice());
+        norm_rgba.copy_from_slice(next_norm.as_slice());
         if !changed {
             break;
         }
@@ -2280,11 +2360,11 @@ pub fn bake_surface_maps<'a>(
     finishes: &[FinishAssignment],
     o: BakeOpts<'a, '_>,
 ) -> Result<BakedMaps<'a>, ModelError> {
-    if o.size < 2 {
+    if !(2..=MAX_BAKE_SIZE).contains(&o.size) {
         return Err(ModelError::Argument {
             function: "bake_surface_maps",
             arg: "size",
-            accepted: "a texture size of at least 2",
+            accepted: "a texture size from 2 through 4096",
         });
     }
     let total_px_u64 = u64::from(o.size) * u64::from(o.size);
@@ -2316,33 +2396,49 @@ pub fn bake_surface_maps<'a>(
             accepted: "a mesh with a non-empty tangents column",
         });
     };
+    let valid_factors = |rgba: [f64; 4], roughness: f64, metallic: f64| {
+        rgba.iter().all(|v| (0.0..=1.0).contains(v))
+            && (0.0..=1.0).contains(&roughness)
+            && (0.0..=1.0).contains(&metallic)
+    };
+    if materials.iter().any(|m| !valid_factors(m.base_colour, m.roughness, m.metallic))
+        || decals.iter().any(|d| !valid_factors(d.material.base_colour, d.material.roughness, d.material.metallic))
+    {
+        return Err(ModelError::Argument {
+            function: "bake_surface_maps", arg: "materials/decals", accepted: "finite RGBA, roughness and metallic in [0, 1]",
+        });
+    }
 
     let s = o.scratch;
-    let size_us = o.size as usize;
-    let total_px = usize::try_from(total_px_u64).map_err(|_| ModelError::Alloc { what: "baked texture pixels" })?;
+    let size_us = usize::try_from(o.size).map_err(crate::out_of_range(INVALID_TEXEL))?;
+    let total_px = usize::try_from(total_px_u64).map_err(crate::out_of_range(INVALID_TEXEL))?;
 
     // Pre-parse any SVG decals once in scratch + precompute conservative world AABBs for culling.
-    let mut parsed_svgs: Vec<Option<SvgPath2D<'_>>, Alloc<'_>> = Vec::new_in(s);
+    let mut parsed_svgs = VecGuard::new(s);
     parsed_svgs
         .try_reserve(decals.len())
-        .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
-    let mut decal_aabbs: Vec<Aabb3, Alloc<'_>> = Vec::new_in(s);
-    decal_aabbs
-        .try_reserve(decals.len())
-        .map_err(|_| ModelError::Alloc { what: "baked decal bounds" })?;
+        .map_err(crate::allocation("baked decal SVG paths"))?;
     for dec in decals {
         let parsed = match dec.shape {
-            DecalShape::SvgPath { d, .. } => Some(parse_svg_path(d, s)?),
-            _ => None,
+            DecalShape::SvgPath { d, .. } => Some(LinearGuard::new(parse_svg_path(d, s)?, |path| path.drop_with(s))),
+            DecalShape::Text { .. } | DecalShape::Stripe { .. } | DecalShape::Chevron { .. }
+            | DecalShape::Ring { .. } | DecalShape::Rect { .. } | DecalShape::Circle { .. } => None,
         };
-        let aabb = decal_world_aabb(dec, parsed.as_ref());
         parsed_svgs
             .try_push(parsed)
-            .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
-        decal_aabbs
-            .try_push(aabb)
-            .map_err(|_| ModelError::Alloc { what: "baked decal bounds" })?;
+            .map_err(crate::push_failure("baked decal SVG paths"))?;
     }
+
+    let decal_aabbs = crate::check::spatial_index(
+        decals.iter().zip(parsed_svgs.as_slice().iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_deref())),
+        s,
+    )?;
+    let mut finish_order = VecGuard::new(s);
+    for (index, finish) in finishes.iter().enumerate() {
+        finish_order.try_push((finish.role.0, index))
+            .map_err(crate::push_failure("baked finish index"))?;
+    }
+    finish_order.as_mut_slice().sort_unstable();
 
     let mut base_rgba = filled_rgba(total_px, [128, 128, 128, 255], o.alloc, "baked base colour")?;
     let mut mr_rgba = filled_rgba(total_px, [255, 128, 0, 255], o.alloc, "baked metallic-roughness")?;
@@ -2350,10 +2446,10 @@ pub fn bake_surface_maps<'a>(
     let mut covered = filled_u8(total_px, s, "baked coverage mask")?;
     let mut decal_mask = filled_u8(total_px, s, "baked decal mask")?;
 
-    let mut active_decals: Vec<usize, Alloc<'_>> = Vec::new_in(s);
+    let mut active_decals: VecGuard<'_, usize> = VecGuard::new(s);
     active_decals
         .try_reserve(decals.len())
-        .map_err(|_| ModelError::Alloc { what: "baked active decals" })?;
+        .map_err(crate::allocation("baked active decals"))?;
 
     let positions = mesh.positions();
     let normals = mesh.normals();
@@ -2361,21 +2457,16 @@ pub fn bake_surface_maps<'a>(
     let mut sc = Scratch::new(s);
     let size_f = f64::from(o.size);
 
-    for (ti, tri) in mesh.triangles().iter().enumerate() {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        let p0 = to_v3(positions[i0]);
-        let p1 = to_v3(positions[i1]);
-        let p2 = to_v3(positions[i2]);
-
-        let uv0 = uvs[i0];
-        let uv1 = uvs[i1];
-        let uv2 = uvs[i2];
-        let x0 = f64::from(uv0[0]) * size_f;
-        let y0 = f64::from(uv0[1]) * size_f;
-        let x1 = f64::from(uv1[0]) * size_f;
-        let y1 = f64::from(uv1[1]) * size_f;
-        let x2 = f64::from(uv2[0]) * size_f;
-        let y2 = f64::from(uv2[1]) * size_f;
+    let invalid_mesh = ModelError::Argument {
+        function: "bake_surface_maps", arg: "mesh", accepted: "a material role for every triangle",
+    };
+    let invalid_decal = ModelError::Argument {
+        function: "bake_surface_maps", arg: "decals", accepted: "a decal for every spatial index entry",
+    };
+    for (ti, &tri) in mesh.triangles().iter().enumerate() {
+        let [p0, p1, p2] = triangle_values(positions, tri)?.map(to_v3);
+        let [[x0, y0], [x1, y1], [x2, y2]] = triangle_values(uvs, tri)?
+            .map(|uv| uv.map(|v| f64::from(v) * size_f));
 
         let area2 = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
         if !(area2.abs() > 1e-12 && area2.is_finite()) {
@@ -2396,30 +2487,22 @@ pub fn bake_surface_maps<'a>(
             1e-4
         };
 
-        let n0 = to_v3(normals[i0]).normalized().unwrap_or(tri_geo_n);
-        let n1 = to_v3(normals[i1]).normalized().unwrap_or(tri_geo_n);
-        let n2 = to_v3(normals[i2]).normalized().unwrap_or(tri_geo_n);
+        let [n0, n1, n2] = triangle_values(normals, tri)?
+            .map(|n| to_v3(n).normalized().unwrap_or(tri_geo_n));
+        let [(t0, w0_tan), (t1, w1_tan), (t2, w2_tan)] = triangle_values(tangents, tri)?
+            .map(|[x, y, z, w]| (to_v3([x, y, z]), f64::from(w)));
 
-        let t0_raw = tangents[i0];
-        let t1_raw = tangents[i1];
-        let t2_raw = tangents[i2];
-        let t0 = Vec3::new(f64::from(t0_raw[0]), f64::from(t0_raw[1]), f64::from(t0_raw[2]));
-        let t1 = Vec3::new(f64::from(t1_raw[0]), f64::from(t1_raw[1]), f64::from(t1_raw[2]));
-        let t2 = Vec3::new(f64::from(t2_raw[0]), f64::from(t2_raw[1]), f64::from(t2_raw[2]));
-        let w0_tan = f64::from(t0_raw[3]);
-        let w1_tan = f64::from(t1_raw[3]);
-        let w2_tan = f64::from(t2_raw[3]);
-
-        let role = roles.get(ti).copied().unwrap_or(MaterialRole(0));
-        let mat = materials.get(role.0 as usize).copied().unwrap_or(STEEL);
+        let role = *roles.get(ti).ok_or(invalid_mesh)?;
+        let material_index = usize::try_from(role.0).map_err(crate::out_of_range(invalid_mesh))?;
+        let mat = materials.get(material_index).ok_or(ModelError::Argument {
+            function: "bake_surface_maps", arg: "materials", accepted: "a material for every rasterized role",
+        })?;
 
         // Last matching FinishAssignment for this role wins (painter's order).
-        let mut finish_opt: Option<&FinishAssignment> = None;
-        for fa in finishes {
-            if fa.role == role {
-                finish_opt = Some(fa);
-            }
-        }
+        let end = finish_order.as_slice().partition_point(|&(key, _)| key <= role.0);
+        let finish_opt = end.checked_sub(1).and_then(|i| finish_order.as_slice().get(i))
+            .filter(|entry| entry.0 == role.0)
+            .and_then(|entry| finishes.get(entry.1));
         let mesh_tri_curv = if finish_opt.is_some_and(|fa| fa.wear.is_some()) && hi_res_tape.is_none() {
             estimate_mesh_tri_curvature(p0, p1, p2, n0, n1, n2)
         } else {
@@ -2430,23 +2513,26 @@ pub fn bake_surface_maps<'a>(
         active_decals.clear();
         if !decals.is_empty() {
             let tri_aabb = Aabb3::new(p0.min(p1).min(p2), p0.max(p1).max(p2));
-            for (di, daabb) in decal_aabbs.iter().enumerate() {
-                if tri_aabb.overlaps(daabb) {
-                    active_decals
-                        .try_push(di)
-                        .map_err(|_| ModelError::Alloc { what: "baked active decals" })?;
-                }
-            }
+            let mut radius = 0.0;
+            crate::check::visit_parts(decal_aabbs.as_slice(), &tri_aabb, &mut radius, &mut |di, _| {
+                active_decals.try_push(di).map_err(crate::push_failure("baked active decals"))
+            })?;
+            active_decals.as_mut_slice().sort_unstable();
         }
 
         let min_xf = x0.min(x1).min(x2);
         let max_xf = x0.max(x1).max(x2);
         let min_yf = y0.min(y1).min(y2);
         let max_yf = y0.max(y1).max(y2);
-        let min_x = (blaze_math::floor(min_xf).max(0.0) as u32).min(o.size - 1);
-        let max_x = (blaze_math::ceil(max_xf).max(0.0) as u32).min(o.size - 1);
-        let min_y = (blaze_math::floor(min_yf).max(0.0) as u32).min(o.size - 1);
-        let max_y = (blaze_math::ceil(max_yf).max(0.0) as u32).min(o.size - 1);
+        // The finite area check excludes non-finite UVs.
+        let pixel = |v: f64| {
+            let clamped = v.clamp(0.0, f64::from(o.size - 1));
+            u32::try_from(crate::trunc_u64(clamped)).map_err(crate::out_of_range(INVALID_TEXEL))
+        };
+        let min_x = pixel(blaze_math::floor(min_xf))?;
+        let max_x = pixel(blaze_math::ceil(max_xf))?;
+        let min_y = pixel(blaze_math::floor(min_yf))?;
+        let max_y = pixel(blaze_math::ceil(max_yf))?;
 
         for py in min_y..=max_y {
             let cy = f64::from(py) + 0.5;
@@ -2462,7 +2548,7 @@ pub fn bake_surface_maps<'a>(
                 let bw1 = b1.max(0.0);
                 let bw2 = b2.max(0.0);
                 let bsum = bw0 + bw1 + bw2;
-                if !(bsum > 0.0) {
+                if !bsum.is_finite() || bsum <= 1e-18 {
                     continue;
                 }
                 let inv_bsum = 1.0 / bsum;
@@ -2477,24 +2563,16 @@ pub fn bake_surface_maps<'a>(
                 let t_hand = if w0_tan * w0 + w1_tan * w1 + w2_tan * w2 < 0.0 { -1.0 } else { 1.0 };
                 let b_vec = n_shade.cross(t_vec) * t_hand;
 
-                let mut col = [
-                    mat.base_colour[0].clamp(0.0, 1.0),
-                    mat.base_colour[1].clamp(0.0, 1.0),
-                    mat.base_colour[2].clamp(0.0, 1.0),
-                ];
-                let alpha = mat.base_colour[3].clamp(0.0, 1.0);
-                let mut rough = mat.roughness.clamp(0.04, 1.0);
-                let mut metal = mat.metallic.clamp(0.0, 1.0);
+                let [r, g, b, mut alpha] = mat.base_colour;
+                let mut col = [r, g, b];
+                let mut rough = mat.roughness;
+                let mut metal = mat.metallic;
                 let mut n_world = n_shade;
 
                 // 1. High-resolution CAD normal baking.
-                if o.bake_cad_normals
-                    && let Some(tape) = hi_res_tape
-                {
-                    let (_, g_cad) = eval_grad(tape, p, &mut sc);
-                    if let Some(n_cad) = g_cad.normalized()
-                        && n_cad.dot(n_shade) > 0.2
-                    {
+                if let Some(tape) = hi_res_tape.filter(|_| o.bake_cad_normals) {
+                    let (_, g_cad) = eval_grad(tape, p, &mut sc)?;
+                    if let Some(n_cad) = g_cad.normalized().filter(|n| n.dot(n_shade) > 0.2) {
                         n_world = n_cad;
                     }
                 }
@@ -2503,52 +2581,57 @@ pub fn bake_surface_maps<'a>(
                 if let Some(fa) = finish_opt {
                     let convex_curv = if fa.wear.is_some() {
                         if let Some(tape) = hi_res_tape {
-                            estimate_cad_curvature(tape, p, n_world, &mut sc)
+                            estimate_cad_curvature(tape, p, n_world, &mut sc)?
                         } else {
                             mesh_tri_curv
                         }
                     } else {
                         0.0
                     };
-                    let fs = evaluate_finish(fa, p, n_world, convex_curv);
+                    let fs = checked_finish(fa, p, n_world, convex_curv).ok_or(ModelError::Argument {
+                        function: "bake_surface_maps", arg: "finishes", accepted: "finite surface finish samples",
+                    })?;
                     let g_t = fs.height_grad_world - n_world * fs.height_grad_world.dot(n_world);
                     n_world = (n_world - g_t).normalized().unwrap_or(n_world);
-                    rough = (rough + fs.roughness_delta).clamp(0.04, 1.0);
+                    rough = (rough + fs.roughness_delta).clamp(0.0, 1.0);
 
-                    if fs.wear_factor > 0.0
-                        && let Some(wear) = fa.wear
-                    {
+                    if let Some(wear) = fa.wear.filter(|_| fs.wear_factor > 0.0) {
                         let wf = fs.wear_factor.clamp(0.0, 1.0);
-                        for c in 0..3 {
-                            col[c] = lerp(col[c], wear.substrate_colour[c].clamp(0.0, 1.0), wf);
+                        for (channel, substrate) in col.iter_mut().zip(wear.substrate_colour) {
+                            *channel = lerp(*channel, substrate.clamp(0.0, 1.0), wf);
                         }
                         metal = lerp(metal, wear.substrate_metallic.clamp(0.0, 1.0), wf);
-                        rough = lerp(rough, wear.substrate_roughness.clamp(0.04, 1.0), wf);
+                        rough = lerp(rough, wear.substrate_roughness.clamp(0.0, 1.0), wf);
                     }
                 }
 
                 // 3. Anti-aliased surface decals + optional emboss/deboss relief normals.
-                let idx = (py as usize) * size_us + (px as usize);
-                for &di in active_decals.iter() {
-                    let dec = &decals[di];
+                let idx = usize::try_from(py).map_err(crate::out_of_range(INVALID_TEXEL))? * size_us
+                    + usize::try_from(px).map_err(crate::out_of_range(INVALID_TEXEL))?;
+                for &di in active_decals.as_slice().iter() {
+                    let dec = decals.get(di).ok_or(invalid_decal)?;
                     if let Some(ds) = evaluate_decal_inner(
                         dec,
                         p,
                         n_shade,
                         role,
                         texel_world_m,
-                        parsed_svgs[di].as_ref(),
+                        parsed_svgs.as_slice().get(di).ok_or(invalid_decal)?.as_deref(),
                         hi_res_tape,
                         Some(&mut sc),
-                    ) {
-                        let eff_a = (ds.coverage * dec.material.base_colour[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        if eff_a > 1e-4 {
-                            for c in 0..3 {
-                                col[c] = lerp(col[c], dec.material.base_colour[c].clamp(0.0, 1.0), eff_a);
+                    )? {
+                        let [dr, dg, db, da] = dec.material.base_colour;
+                        let eff_a = ds.coverage * da;
+                        if eff_a > 0.0 {
+                            // Source-over in linear light, retaining straight alpha for PNG/glTF.
+                            alpha = eff_a + (1.0 - eff_a) * alpha;
+                            let weight = eff_a / alpha;
+                            for (channel, src) in col.iter_mut().zip([dr, dg, db]) {
+                                *channel = lerp(*channel, src, weight);
                             }
-                            rough = lerp(rough, dec.material.roughness.clamp(0.04, 1.0), eff_a);
-                            metal = lerp(metal, dec.material.metallic.clamp(0.0, 1.0), eff_a);
-                            decal_mask[idx] = 1;
+                            rough = lerp(rough, dec.material.roughness, weight);
+                            metal = lerp(metal, dec.material.metallic, weight);
+                            *decal_mask.as_mut_slice().get_mut(idx).ok_or(INVALID_TEXEL)? = 1;
                         }
                         if let Some(relief) = dec.material.relief {
                             let h_m = relief.as_m();
@@ -2567,28 +2650,27 @@ pub fn bake_surface_maps<'a>(
                 }
 
                 // 4. Encode tangent-space normal, sRGB base colour, and glTF metallic-roughness.
-                let tx = n_world.dot(t_vec) * o.normal_strength;
-                let ty = n_world.dot(b_vec) * o.normal_strength;
-                let tz = n_world.dot(n_shade).max(0.05);
+                let mut tx = n_world.dot(t_vec);
+                let mut ty = n_world.dot(b_vec);
+                let mut tz = n_world.dot(n_shade).max(0.05);
+                // Bound the largest component before normalization. Even a finite
+                // strength can overflow the squared length and erase a tilted normal.
+                let xy = tx.abs().max(ty.abs());
+                if o.normal_strength > 1.0 && xy > 1.0 / o.normal_strength {
+                    tx /= xy;
+                    ty /= xy;
+                    tz = (tz / o.normal_strength) / xy;
+                } else {
+                    tx *= o.normal_strength;
+                    ty *= o.normal_strength;
+                }
                 let tn = Vec3::new(tx, ty, tz).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
-                let off = idx * 4;
-                base_rgba[off] = quantize_u8(linear_to_srgb(col[0]));
-                base_rgba[off + 1] = quantize_u8(linear_to_srgb(col[1]));
-                base_rgba[off + 2] = quantize_u8(linear_to_srgb(col[2]));
-                base_rgba[off + 3] = quantize_u8(alpha);
-
-                mr_rgba[off] = 255;
-                mr_rgba[off + 1] = quantize_u8(rough);
-                mr_rgba[off + 2] = quantize_u8(metal);
-                mr_rgba[off + 3] = 255;
-
-                norm_rgba[off] = quantize_u8(tn.x * 0.5 + 0.5);
-                norm_rgba[off + 1] = quantize_u8(tn.y * 0.5 + 0.5);
-                norm_rgba[off + 2] = quantize_u8(tn.z * 0.5 + 0.5);
-                norm_rgba[off + 3] = 255;
-
-                covered[idx] = 1;
+                let [r, g, b] = col.map(|v| quantize_u8(linear_to_srgb(v)));
+                *rgba_mut(base_rgba.as_mut_slice(), idx)? = [r, g, b, quantize_u8(alpha)];
+                *rgba_mut(mr_rgba.as_mut_slice(), idx)? = [255, quantize_u8(rough), quantize_u8(metal), 255];
+                *rgba_mut(norm_rgba.as_mut_slice(), idx)? = encode_normal(tn);
+                *covered.as_mut_slice().get_mut(idx).ok_or(INVALID_TEXEL)? = 1;
             }
         }
     }
@@ -2596,31 +2678,31 @@ pub fn bake_surface_maps<'a>(
     // Count initial rasterized coverage before gutter dilation.
     let mut covered_texels = 0u64;
     let mut decal_texels = 0u64;
-    for i in 0..total_px {
-        if covered[i] != 0 {
+    for (&hit, &decal) in covered.as_slice().iter().zip(decal_mask.as_slice().iter()) {
+        if hit != 0 {
             covered_texels += 1;
         }
-        if decal_mask[i] != 0 {
+        if decal != 0 {
             decal_texels += 1;
         }
     }
 
     // Iterative gutter dilation prevents dark UV seam halos under bilinear/mipmap sampling.
-    dilate_gutter(o.size, o.gutter_px, &mut base_rgba, &mut mr_rgba, &mut norm_rgba, &mut covered, s)?;
+    dilate_gutter(o.size, o.gutter_px, base_rgba.as_mut_slice(), mr_rgba.as_mut_slice(), norm_rgba.as_mut_slice(), covered.as_mut_slice(), s)?;
 
     // Encode all three textures to deterministic PNG bytes.
     let png_opts = PngOpts { level: Level::Fast, limits: o.limits, alloc: o.alloc, scratch: s };
-    let base_png = png(Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &base_rgba }, png_opts)
-        .map_err(ModelError::Png)?;
-    let mr_png = png(Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &mr_rgba }, png_opts)
-        .map_err(ModelError::Png)?;
-    let norm_png = png(Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &norm_rgba }, png_opts)
-        .map_err(ModelError::Png)?;
+    let encode = |rgba: VecGuard<'a, u8>| -> Result<BakedTexture<'a>, ModelError> {
+        let image = Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: rgba.as_slice() };
+        let png = png_planted(image, png_opts, NoPlant).map_err(ModelError::Png)?;
+        let data = BakedTextureData { width: o.size, height: o.size, rgba: rgba.into_vec(), png };
+        Ok(crate::Owned::new(data, o.alloc))
+    };
 
     Ok(BakedMaps {
-        base_colour: BakedTexture { width: o.size, height: o.size, rgba: base_rgba, png: base_png },
-        metallic_roughness: BakedTexture { width: o.size, height: o.size, rgba: mr_rgba, png: mr_png },
-        normal: BakedTexture { width: o.size, height: o.size, rgba: norm_rgba, png: norm_png },
+        base_colour: encode(base_rgba)?,
+        metallic_roughness: encode(mr_rgba)?,
+        normal: encode(norm_rgba)?,
         covered_texels,
         decal_texels,
     })

@@ -97,7 +97,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let pick = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["pick"] }, heap.alloc())
@@ -112,9 +112,8 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, pick).unwrap_or_else(|e| panic!("pick lowers: {e}"));
     let block = {
         let view = body.lowered.view();
-        let at = (0..view.exprs.len() as u32)
-            .find(|&i| matches!(view.expr(blaze_typeck::ExprId(i)), Ok(blaze_zir::body::Expr::Block { kind: blaze_zir::body::BlockKind::Const, .. })))
-            .expect("`pick`'s const block");
+        let at = crate::must_some((0..crate::must_ok(u32::try_from(view.exprs.len()), "expression count"))
+            .find(|&i| matches!(view.expr(blaze_typeck::ExprId(i)), Ok(blaze_zir::body::Expr::Block { kind: blaze_zir::body::BlockKind::Const, .. }))), "`pick`'s const block");
         blaze_typeck::ExprId(at)
     };
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
@@ -125,7 +124,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
             (1, Some(root)) if root.bytes.len() == 8 && root.relocs.len() == 1 && matches!(root.relocs[0].target, DataTarget::Fn(_)) => {
                 "closure fn pointer: one word, one fn relocation".to_string()
             }
-            _ => format!("closure fn pointer: a record of another form: {rec:?}"),
+            (_, Some(_) | None) => format!("closure fn pointer: a record of another form: {rec:?}"),
         },
         Err(e) => format!("closure fn pointer: refused: {e}"),
     };

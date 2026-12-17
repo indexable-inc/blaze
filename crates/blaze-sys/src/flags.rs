@@ -1,59 +1,139 @@
-//! Flags as typed sets: a set of one call's flags is its own type, so a flag of another call
-//! is a type error and not a wrong bit.
+//! Typed flag sets. A domain identifies one kernel operation and adds no storage.
 
-/// A set of flags over `$repr`, with its named members.
-macro_rules! flag_set {
-    (
-        $(#[$meta:meta])*
-        $name:ident: $repr:ty {
-            $($(#[$flag_meta:meta])* $flag:ident = $value:expr;)*
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        #[repr(transparent)]
-        pub struct $name($repr);
+use core::{fmt, marker::PhantomData, ops::BitOr};
 
-        impl $name {
-            /// No flag.
-            pub const NONE: $name = $name(0);
-            $($(#[$flag_meta])* pub const $flag: $name = $name($value);)*
+pub trait Domain {
+    const NAME: &'static str;
+}
 
-            /// The bits, as the kernel takes them.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn bits(self) -> $repr {
-                self.0
-            }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Flags<Bits, D>(Bits, PhantomData<D>);
 
-            /// Both sets' flags.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn with(self, other: $name) -> $name {
-                $name(self.0 | other.0)
-            }
+impl<Bits: fmt::Debug, D: Domain> fmt::Debug for Flags<Bits, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(D::NAME).field(&self.0).finish()
+    }
+}
 
-            /// Whether every flag of `other` is in this set.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn contains(self, other: $name) -> bool {
-                self.0 & other.0 == other.0
-            }
+impl<Bits: Copy, D> Flags<Bits, D> {
+    /// The bits, as the kernel takes them.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn bits(self) -> Bits {
+        self.0
+    }
 
-            /// The set the kernel wrote: bits it names that this type does not are kept.
-            #[blaze::noalloc]
-            #[blaze::nopanic]
-            pub const fn from_bits(bits: $repr) -> $name {
-                $name(bits)
-            }
-        }
+    /// Preserve even bits the kernel knows but this domain does not name.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn from_bits(bits: Bits) -> Self {
+        Self(bits, PhantomData)
+    }
+}
 
-        impl core::ops::BitOr for $name {
-            type Output = $name;
+impl<Bits: BitOr<Output = Bits>, D> BitOr for Flags<Bits, D> {
+    type Output = Self;
 
-            fn bitor(self, other: $name) -> $name {
-                self.with(other)
-            }
-        }
-    };
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0, PhantomData)
+    }
+}
+
+// BitOr and BitAnd are not const traits on Rust 1.85. Specialize only
+// the const operations that need primitive integer operators.
+impl<D> Flags<u32, D> {
+    pub const NONE: Self = Self::from_bits(0);
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn with(self, other: Self) -> Self {
+        Self::from_bits(self.0 | other.0)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl<D> Flags<u64, D> {
+    pub const NONE: Self = Self::from_bits(0);
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn with(self, other: Self) -> Self {
+        Self::from_bits(self.0 | other.0)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl<D> Flags<usize, D> {
+    pub const NONE: Self = Self::from_bits(0);
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn with(self, other: Self) -> Self {
+        Self::from_bits(self.0 | other.0)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl<D> Flags<u16, D> {
+    pub const NONE: Self = Self::from_bits(0);
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn with(self, other: Self) -> Self {
+        Self::from_bits(self.0 | other.0)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl<D> Flags<i16, D> {
+    pub const NONE: Self = Self::from_bits(0);
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn with(self, other: Self) -> Self {
+        Self::from_bits(self.0 | other.0)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl<D> Flags<i32, D> {
+    pub const NONE: Self = Self::from_bits(0);
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn with(self, other: Self) -> Self {
+        Self::from_bits(self.0 | other.0)
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
 }

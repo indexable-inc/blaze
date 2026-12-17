@@ -2,36 +2,37 @@
 //!
 //! All query parsing (`bfind-expr`), multimodal extraction (`bfind-extract`), GPU compute kernels
 //! (`bfind-gpu`), tokenization, NEON/SSE2 SIMD scanning, persistent per-chunk Merkle-verified
-//! trigram + directory indexing (`BFX1` v3), BM25F + MMR ranking, and output formatting live in
+//! trigram + directory indexing (`BFX1` v4), BM25F + MMR ranking, and output formatting live in
 //! the `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` `bfind` library core.
 //! `driver.rs` handles parallel `getattrlistbulk`/`getdents64` + `pread` over `blaze-sys`, and
 //! this file handles only argv, index lifecycle routing, stdout/stderr, and overflow spill writing.
+
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
 
 mod driver;
 
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, SignalArgs, VoteArgs, parse_args};
+use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, MAX_ARGS, MAX_ARG_BYTES, SignalArgs, VoteArgs, parse_args};
 use bfind::expr_bridge::CompiledQuery;
 use bfind::format::{
-    ColorSupport, IndexFreshness, OutputFormat, RenderMeta, render_output, render_spill_file,
-    spill_filename,
+    ColorSupport, IndexFreshness, OutputFormat, RenderError, RenderMeta, try_render_output, try_render_spill_file,
+    try_spill_filename,
 };
-use bfind::gpu_search::{emit_all_msl_text, format_gpu_info};
-use bfind::index::{IndexError, IndexView, hash_root_path, index_filename_for_hash};
+use bfind::gpu_search::try_format_gpu_info;
+use bfind::index::{IndexError, IndexView, hash_root_path, try_index_filename_for_hash};
 use bfind::rank::{
     CorpusStats, RankConfig, RankSignals, fuse_branches_rrf, rank_and_diversify,
     rank_and_diversify_with_signals,
 };
 use bfind::signals::{
     DocId, EventKind, SignalAckMeta, SignalEvent, collect_positive_navboost_docs,
-    doc_id_for_path, format_signal_ack, query_signature,
+    doc_id_for_path, query_signature, try_format_signal_ack,
 };
 use driver::{
     BgRefreshOutcome, ENV_DETACHED_REFRESH, ENV_LOCK_HANDOFF_PID, IndexBuildStats,
@@ -46,19 +47,60 @@ use driver::{
 /// path+content, and rarest-clause hits are prioritized ahead of single common terms).
 const DEFAULT_MAX_CONTENT_CANDIDATES: usize = 450;
 
+fn stderr_line(message: std::fmt::Arguments<'_>) {
+    // There is no secondary diagnostic channel. Keep the original exit status
+    // if stderr is closed, including when logging optional timing information.
+    match writeln!(io::stderr(), "{message}") {
+        Ok(()) | Err(_) => {}
+    }
+}
+
+fn report(message: std::fmt::Arguments<'_>) {
+    stderr_line(format_args!("bfind: {message}"));
+}
+
+fn output_failure(error: impl std::fmt::Display) -> ExitCode {
+    report(format_args!("cannot format output: {error}"));
+    ExitCode::FAILURE
+}
+
+fn stdout_status(result: io::Result<()>) -> ExitCode {
+    match result.and_then(|()| io::stdout().flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            report(format_args!("stdout write failed: {e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let alloc = process_alloc();
-    let owned_args: Vec<String> = env::args().skip(1).collect();
+    let mut owned_args = Vec::new();
+    let mut remaining = MAX_ARG_BYTES;
+    for arg in env::args_os().skip(1) {
+        if owned_args.len() >= MAX_ARGS || arg.len() > remaining {
+            report(format_args!("arguments exceed {MAX_ARGS} entries or {MAX_ARG_BYTES} bytes"));
+            return ExitCode::from(2);
+        }
+        remaining -= arg.len();
+        match arg.into_string() {
+            Ok(text) => owned_args.push(text),
+            Err(_) => {
+                report(format_args!("expected UTF-8 arguments"));
+                return ExitCode::from(2);
+            }
+        }
+    }
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
     let cli = match parse_args(&arg_refs, alloc) {
         Ok(CliOutcome::Help(text)) => {
-            let _ = io::stdout().write_all(text.as_bytes());
-            return ExitCode::SUCCESS;
+            return stdout_status(io::stdout().write_all(text.as_bytes()));
         }
         Ok(CliOutcome::Version(ver)) => {
-            let _ = writeln!(io::stdout(), "{ver}");
-            return ExitCode::SUCCESS;
+            return stdout_status(writeln!(io::stdout(), "{ver}"));
         }
         Ok(CliOutcome::Vote(vote)) => {
             return run_vote_command(&vote, alloc);
@@ -68,21 +110,29 @@ fn main() -> ExitCode {
         }
         Ok(CliOutcome::Run(args)) => args,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "bfind: {}", err.message.as_str());
+            report(format_args!("{err}"));
             return ExitCode::from(2);
         }
     };
 
     if cli.emit_msl {
-        let msl = emit_all_msl_text(alloc);
-        let _ = io::stdout().write_all(msl.as_bytes());
-        return ExitCode::SUCCESS;
+        return match bfind_gpu::emit_all_msl_in(alloc) {
+            Ok(msl) => stdout_status(io::stdout().write_all(msl.as_bytes())),
+            Err(e) => {
+                report(format_args!("MSL emission failed: {e}"));
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if cli.gpu_info {
-        let info = format_gpu_info(alloc);
-        let _ = io::stdout().write_all(info.as_bytes());
-        return ExitCode::SUCCESS;
+        return match try_format_gpu_info(alloc) {
+            Ok(info) => stdout_status(io::stdout().write_all(info.as_bytes())),
+            Err(e) => {
+                report(format_args!("cannot format GPU information: {e}"));
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let t0 = Instant::now();
@@ -101,7 +151,7 @@ fn main() -> ExitCode {
         match res {
             Ok(cq) => Some(cq),
             Err(err) => {
-                let _ = writeln!(io::stderr(), "bfind: {}", err.message.as_str());
+                report(format_args!("{err}"));
                 return ExitCode::from(2);
             }
         }
@@ -113,9 +163,11 @@ fn main() -> ExitCode {
     // `rrf`, `total`) for top hits!
     if cli.explain && cli.root.is_none() {
         if let Some(ref cq) = compiled_opt {
-            let text = cq.format_explain(alloc);
-            let _ = io::stdout().write_all(text.as_bytes());
-            return ExitCode::SUCCESS;
+            let text = match cq.try_format_explain(alloc) {
+                Ok(text) => text,
+                Err(e) => return output_failure(e),
+            };
+            return stdout_status(io::stdout().write_all(text.as_bytes()));
         }
     }
 
@@ -124,28 +176,44 @@ fn main() -> ExitCode {
         None => match env::current_dir() {
             Ok(p) => p,
             Err(e) => {
-                let _ = writeln!(io::stderr(), "bfind: cannot read current directory: {e}");
+                report(format_args!("cannot read current directory: {e}"));
                 return ExitCode::FAILURE;
             }
         },
     };
 
-    if !root_path.is_dir() {
-        let _ = writeln!(io::stderr(), "bfind: {}: not a directory", root_path.display());
+    let canonical_root = match fs::canonicalize(&root_path) {
+        Ok(path) => path,
+        Err(e) => {
+            report(format_args!("cannot resolve {}: {e}", root_path.display()));
+            return ExitCode::FAILURE;
+        }
+    };
+    if !canonical_root.is_dir() {
+        report(format_args!("{}: not a directory", root_path.display()));
         return ExitCode::FAILURE;
     }
 
-    let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
-    let root_hash = hash_root_path(canonical_root.as_os_str().as_bytes());
-    let index_path = resolve_index_path(&cli, &root_hash, alloc);
+    // Path strings are part of document identities. Replacement characters can
+    // merge unrelated files in ranking signals.
+    let Some(root_prefix) = canonical_root.to_str() else {
+        report(format_args!("canonical search root is not UTF-8"));
+        return ExitCode::from(2);
+    };
+    let root_hash = hash_root_path(root_prefix.as_bytes());
+    let index_path = match resolve_index_path(&cli, &root_hash, alloc) {
+        Ok(path) => path,
+        Err(e) => {
+            report(format_args!("cannot construct index path: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
 
-    if cli.index_only {
+    let Some(compiled) = compiled_opt else {
         return run_index_only(&cli, &canonical_root, root_hash, &index_path, t0, alloc);
-    }
-
-    let compiled = compiled_opt.expect("compiled query present when not --index-only");
+    };
     if compiled.is_empty() {
-        let _ = writeln!(io::stderr(), "bfind: empty query (run `bfind --help`)");
+        report(format_args!("empty query (run `bfind --help`)"));
         return ExitCode::from(2);
     }
 
@@ -155,21 +223,32 @@ fn main() -> ExitCode {
     let ledger_opt = match load_signal_ledger(&signals_path, alloc) {
         Ok(opt) => opt,
         Err(msg) => {
-            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            report(format_args!("{msg}"));
             return ExitCode::FAILURE;
         }
     };
     let now_secs = now_unix_secs();
     let now_ms = now_unix_ms();
-    let root_prefix = canonical_root.to_string_lossy().into_owned();
-    let query_sigs = compiled.query_signatures(alloc);
-    let navboost_doc_ids = match ledger_opt.as_ref() {
-        Some(ledger) => collect_positive_navboost_docs(ledger, query_sigs.as_slice(), now_ms, alloc),
-        None => blaze_own::Vec::new_in(alloc),
+    let query_sigs = match compiled.try_query_signatures(alloc) {
+        Ok(sigs) => sigs,
+        Err(e) => {
+            report(format_args!("cannot collect query signatures: {e}"));
+            return ExitCode::FAILURE;
+        }
     };
+    let voted = match ledger_opt.as_ref().map(|ledger| {
+        collect_positive_navboost_docs(ledger, query_sigs.as_slice(), now_ms, alloc)
+    }).transpose() {
+        Ok(docs) => docs,
+        Err(error) => {
+            report(format_args!("cannot collect voted documents: {error}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let navboost_doc_ids = voted.as_ref().map(|docs| docs.as_slice()).unwrap_or_default();
 
     let query = &compiled.legacy;
-    let query_max_depth = query.inline_max_depth.unwrap_or(cli.max_depth);
+    let query_max_depth = query.inline_max_depth.unwrap_or(cli.max_depth).min(cli.max_depth);
 
     let walk_cfg = WalkConfig {
         max_depth: query_max_depth,
@@ -202,12 +281,12 @@ fn main() -> ExitCode {
         now_secs,
     };
 
-    let cochange_owned = extract_git_cochange_groups(&canonical_root, &root_prefix);
+    let cochange_owned = extract_git_cochange_groups(&canonical_root, root_prefix);
     let cochange_slices: Vec<&[DocId]> = cochange_owned.iter().map(Vec::as_slice).collect();
     let rank_signals = RankSignals {
         ledger: ledger_opt.as_ref(),
         query_sigs: query_sigs.as_slice(),
-        root_prefix: &root_prefix,
+        root_prefix,
         now_ms,
         cochange_groups: cochange_slices.as_slice(),
     };
@@ -225,7 +304,7 @@ fn main() -> ExitCode {
             max_content_candidates,
             rank_cfg,
             &rank_signals,
-            navboost_doc_ids.as_slice(),
+            navboost_doc_ids,
             t0,
             alloc,
         );
@@ -238,7 +317,7 @@ fn main() -> ExitCode {
     let mut bg_refresh_spawned = false;
     let mut index_freshness = IndexFreshness::Unindexed;
 
-    let direct_walk = || parallel_walk(&root_path, &compiled, walk_cfg, alloc);
+    let direct_walk = || parallel_walk(&canonical_root, &compiled, walk_cfg, alloc);
     let cold_build = || {
         parallel_walk_and_build_index(
             &canonical_root,
@@ -258,27 +337,29 @@ fn main() -> ExitCode {
             let storage = match map_index_storage(&index_path) {
                 Ok(st) => st,
                 Err(e) => {
-                    let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                    report(format_args!("{e} (re-run with --reindex)"));
                     return ExitCode::FAILURE;
                 }
             };
             let view = match open_index_parallel(&storage, Some(root_hash), cli.threads, cli.verify_full) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "bfind: {}: index verification failed: {e} (re-run with --reindex)",
+                    report(format_args!(
+                        "{}: index verification failed: {e} (re-run with --reindex)",
                         index_path.display()
-                    );
+                    ));
                     return ExitCode::FAILURE;
                 }
             };
-            index_freshness = IndexFreshness::Fresh;
+            let usable = compatible_index(&view, walk_cfg);
+            if usable {
+                index_freshness = IndexFreshness::Fresh;
+            }
             search_similar_images(
                 &canonical_root,
                 target_img.as_str(),
                 &compiled,
-                Some(&view),
+                usable.then_some(&view),
                 walk_cfg,
                 alloc,
             )
@@ -295,7 +376,7 @@ fn main() -> ExitCode {
         let raw_storage = match map_index_storage(&index_path) {
             Ok(res) => res,
             Err(e) => {
-                let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                report(format_args!("{e} (re-run with --reindex)"));
                 return ExitCode::FAILURE;
             }
         };
@@ -306,15 +387,17 @@ fn main() -> ExitCode {
         match opened {
             Ok(view) => {
                 let hdr = view.header();
-                let compatible = hdr.config.include_hidden == cli.include_hidden
-                    && hdr.config.no_ignore == cli.no_ignore
-                    && cli.max_file_size <= hdr.config.max_file_size
-                    && query_max_depth <= hdr.config.max_depth;
-                if !compatible {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "bfind: note: cached index flags differ from request; running direct walk"
-                    );
+                // A wider index can answer narrower searches, but its untrusted header
+                // must never raise the walk limits for a foreground or detached refresh.
+                let wider = hdr.config.max_file_size > cli.max_file_size
+                    || hdr.config.max_depth > cli.max_depth;
+                if cli.refresh_index && (wider || !compatible_index(&view, build_cfg)) {
+                    index_freshness = IndexFreshness::ColdBuilt;
+                    cold_build()
+                } else if !compatible_index(&view, walk_cfg) {
+                    report(format_args!(
+                        "note: cached index flags differ from request; running direct walk"
+                    ));
                     direct_walk()
                 } else {
                     // Use the newer of `hdr.built_at_secs` and the index file's on-disk mtime so a
@@ -334,24 +417,16 @@ fn main() -> ExitCode {
                         // Explicit `--refresh`: synchronous refresh before answering!
                         let t_ref = Instant::now();
                         if let Err(err) = view.verify_all_chunks() {
-                            let _ = writeln!(
-                                io::stderr(),
-                                "bfind: {}: {err} (re-run with --reindex to rebuild)",
+                            report(format_args!(
+                                "{}: {err} (re-run with --reindex to rebuild)",
                                 index_path.display()
-                            );
+                            ));
                             return ExitCode::FAILURE;
                         }
-                        let refresh_cfg = WalkConfig {
-                            max_depth: hdr.config.max_depth,
-                            max_file_size: hdr.config.max_file_size,
-                            include_hidden: hdr.config.include_hidden,
-                            no_ignore: hdr.config.no_ignore,
-                            ..walk_cfg
-                        };
                         match incremental_refresh_index(
                             &canonical_root,
                             &view,
-                            refresh_cfg,
+                            build_cfg,
                             &index_path,
                             alloc,
                         ) {
@@ -372,11 +447,10 @@ fn main() -> ExitCode {
                                         (cands, st)
                                     }),
                                     Err(err) => {
-                                        let _ = writeln!(
-                                            io::stderr(),
-                                            "bfind: {}: freshly written index failed verification: {err}",
+                                        report(format_args!(
+                                            "{}: freshly written index failed verification: {err}",
                                             index_path.display()
-                                        );
+                                        ));
                                         return ExitCode::FAILURE;
                                     }
                                 }
@@ -399,13 +473,13 @@ fn main() -> ExitCode {
                                 (cands, st)
                             }
                             Err(msg) => {
-                                let _ = writeln!(io::stderr(), "bfind: {msg}");
+                                report(format_args!("{msg}"));
                                 return ExitCode::FAILURE;
                             }
                         };
 
                         if age_secs >= auto_ttl {
-                            if cli.no_refresh {
+                            if cli.no_refresh || wider {
                                 index_freshness = IndexFreshness::Cached;
                             } else {
                                 let bg = spawn_detached_refresh(
@@ -413,7 +487,7 @@ fn main() -> ExitCode {
                                     &canonical_root,
                                     cli.index_path.as_ref().map(|s| s.as_str()),
                                     hdr.config,
-                                    cli.threads,
+                                    build_cfg,
                                 );
                                 bg_refresh_spawned = bg == BgRefreshOutcome::Spawned;
                                 index_freshness = match bg {
@@ -432,19 +506,17 @@ fn main() -> ExitCode {
             }
             Err(IndexError::UnsupportedVersion { found, expected }) => {
                 index_freshness = IndexFreshness::ColdBuilt;
-                let _ = writeln!(
-                    io::stderr(),
-                    "bfind: {}: index version {found} != {expected}; rebuilding index",
+                report(format_args!(
+                    "{}: index version {found} != {expected}; rebuilding index",
                     index_path.display()
-                );
+                ));
                 cold_build()
             }
             Err(err) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "bfind: {}: {err} (re-run with --reindex to rebuild)",
+                report(format_args!(
+                    "{}: {err} (re-run with --reindex to rebuild)",
                     index_path.display()
-                );
+                ));
                 return ExitCode::FAILURE;
             }
         }
@@ -457,59 +529,69 @@ fn main() -> ExitCode {
     let (mut candidates, stats) = match result {
         Ok(res) => res,
         Err(msg) => {
-            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            report(format_args!("{msg}"));
             return ExitCode::FAILURE;
         }
     };
 
     // Inject any OOV Navboost-voted document not already returned by lexical search (0 cost if empty!).
     if !navboost_doc_ids.is_empty() {
-        if !cli.no_index && index_path.exists() {
+        let injected = if !cli.no_index && index_path.exists() {
             let storage = match map_index_storage(&index_path) {
                 Ok(st) => st,
                 Err(e) => {
-                    let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                    report(format_args!("{e} (re-run with --reindex)"));
                     return ExitCode::FAILURE;
                 }
             };
             let view = match open_index_parallel(&storage, Some(root_hash), cli.threads, false) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "bfind: {}: index verification failed: {e} (re-run with --reindex)",
+                    report(format_args!(
+                        "{}: index verification failed: {e} (re-run with --reindex)",
                         index_path.display()
-                    );
+                    ));
                     return ExitCode::FAILURE;
                 }
             };
             inject_navboost_candidates(
                 &canonical_root,
-                &root_prefix,
-                navboost_doc_ids.as_slice(),
+                root_prefix,
+                navboost_doc_ids,
                 &compiled,
-                Some(&view),
+                compatible_index(&view, walk_cfg).then_some(&view),
                 walk_cfg,
                 &mut candidates,
                 alloc,
-            );
+            )
         } else {
             inject_navboost_candidates(
                 &canonical_root,
-                &root_prefix,
-                navboost_doc_ids.as_slice(),
+                root_prefix,
+                navboost_doc_ids,
                 &compiled,
                 None,
                 walk_cfg,
                 &mut candidates,
                 alloc,
-            );
+            )
+        };
+        if let Err(msg) = injected {
+            report(format_args!("{msg}"));
+            return ExitCode::FAILURE;
         }
     }
 
     let t_rank = Instant::now();
-    let mut outcome =
-        rank_and_diversify_with_signals(candidates, &stats, query, &rank_signals, rank_cfg, alloc);
+    let mut outcome = match rank_and_diversify_with_signals(
+        candidates, &stats, query, &rank_signals, rank_cfg, alloc,
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            report(format_args!("cannot rank search results: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let rank_us = elapsed_us(t_rank);
     // Lazily extract crisp line snippets ONLY for winning files lacking snippets (< 2 ms total!).
     let t_snip = Instant::now();
@@ -517,12 +599,11 @@ fn main() -> ExitCode {
         populate_winner_snippets(&canonical_root, query, &mut outcome, 30, cli.max_file_size, alloc);
     }
     let snippets_us = elapsed_us(t_snip);
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if env::var_os("BFIND_TIMING").is_some() {
         if let Some(pt) = phase_timings {
-            let _ = writeln!(
-                io::stderr(),
+            stderr_line(format_args!(
                 "[bfind timing] total={}ms | map_idx={}us verify_open={}us refresh={}us path_scan={}us trigram={}us cand_read={}us merge={}us rank={}us snippets={}us (cands_sel={}, cands_filt={}, chunks_verified={}+{}/{}, bg_refresh_spawned={}, freshness={})",
                 elapsed_ms,
                 read_index_us,
@@ -541,64 +622,26 @@ fn main() -> ExitCode {
                 pt.total_chunks,
                 bg_refresh_spawned,
                 index_freshness.as_str(),
-            );
+            ));
         } else {
-            let _ = writeln!(
-                io::stderr(),
+            stderr_line(format_args!(
                 "[bfind timing] total={}ms ({}) | rank={}us snippets={}us (bg_refresh_spawned={})",
                 elapsed_ms,
                 index_freshness.as_str(),
                 rank_us,
                 snippets_us,
                 bg_refresh_spawned,
-            );
+            ));
         }
     }
 
     let root_display = root_path.display().to_string();
     let query_label = compiled.display_query.as_str();
-    let shown = outcome.top_dirs.len() + outcome.top_results.len();
-    let total = outcome.all_ranked.len();
-    let is_truncated = total > shown;
-
-    let mut spill_path_str: Option<String> = None;
-    let should_spill = (!cli.no_spill && is_truncated) || cli.spill_path_override.is_some();
-    if should_spill && total > 0 {
-        let spill_target = match cli.spill_path_override {
-            Some(ref custom) => PathBuf::from(custom.as_str()),
-            None => {
-                let fname = spill_filename(query_label, &root_display, alloc);
-                env::temp_dir().join(fname.as_str())
-            }
-        };
-        let spill_meta = RenderMeta {
-            query: query_label,
-            root_display: &root_display,
-            elapsed_ms,
-            color: ColorSupport::None,
-            spill_path: None,
-            highlight_terms: &[],
-            case_sensitive: query.case_sensitive,
-            index_freshness,
-            show_explain: false,
-        };
-        let spill_body = render_spill_file(&outcome, &stats, spill_meta, alloc);
-        if let Err(e) = write_spill_atomic(&spill_target, spill_body.as_bytes()) {
-            let _ = writeln!(
-                io::stderr(),
-                "bfind: warning: failed to write spill file {}: {e}",
-                spill_target.display()
-            );
-        } else {
-            spill_path_str = Some(spill_target.display().to_string());
-        }
-    }
 
     let color = resolve_color_support(cli.color);
 
     // Collect positive query terms, phrases & literals for heat-graded crimson highlighting in `Pretty` mode.
-    let mut highlight_terms: Vec<&str> =
-        Vec::with_capacity(query.terms.len() + query.phrases.len() + compiled.positive.literals.len());
+    let mut highlight_terms: Vec<&str> = Vec::new();
     for p in query.phrases.iter() {
         let s = p.as_str();
         if !s.is_empty() && !highlight_terms.contains(&s) {
@@ -631,27 +674,73 @@ fn main() -> ExitCode {
         root_display: &root_display,
         elapsed_ms,
         color,
-        spill_path: spill_path_str.as_deref(),
+        spill_path: None,
         highlight_terms: highlight_terms.as_slice(),
         case_sensitive: query.case_sensitive,
         index_freshness,
         show_explain: cli.explain,
     };
 
-    let mut out = io::stdout().lock();
-    if cli.explain && cli.format == OutputFormat::Pretty {
-        let plan = compiled.format_explain(alloc);
-        let _ = out.write_all(plan.as_bytes());
-        let _ = out.write_all(b"\n");
-    }
-    let rendered = render_output(&outcome, &stats, cli.format, meta, alloc);
-    if let Err(e) = out.write_all(rendered.as_bytes()) {
-        if e.kind() != io::ErrorKind::BrokenPipe {
-            let _ = writeln!(io::stderr(), "bfind: stdout write failed: {e}");
-            return ExitCode::FAILURE;
+    write_search_output(&cli, &compiled, &outcome, &stats, meta, alloc).unwrap_or_else(output_failure)
+}
+
+fn compatible_index(view: &IndexView<'_>, cfg: WalkConfig) -> bool {
+    let indexed = view.header().config;
+    indexed.include_hidden == cfg.include_hidden
+        && indexed.no_ignore == cfg.no_ignore
+        && cfg.max_file_size <= indexed.max_file_size
+        && cfg.max_depth <= indexed.max_depth
+}
+
+fn write_search_output(
+    cli: &CliArgs<'_>,
+    compiled: &CompiledQuery<'static>,
+    outcome: &bfind::rank::SearchOutcome<'_>,
+    stats: &CorpusStats,
+    meta: RenderMeta<'_>,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> Result<ExitCode, RenderError<'static>> {
+    let shown = outcome.top_dirs.len() + outcome.top_results.len();
+    let total = outcome.all_ranked.len();
+    let is_truncated = total > shown;
+
+    let mut spill_path_str: Option<String> = None;
+    let should_spill = (!cli.no_spill && is_truncated) || cli.spill_path_override.is_some();
+    if should_spill {
+        let spill_target = match cli.spill_path_override {
+            Some(ref custom) => PathBuf::from(custom.as_str()),
+            None => {
+                let fname = try_spill_filename(meta.query, meta.root_display, alloc)?;
+                env::temp_dir().join(fname.as_str())
+            }
+        };
+        let spill_meta = RenderMeta {
+            color: ColorSupport::None,
+            highlight_terms: &[],
+            show_explain: false,
+            ..meta
+        };
+        let spill_body = try_render_spill_file(outcome, stats, spill_meta, alloc)?;
+        if let Err(e) = driver::write_index_atomic(&spill_target, spill_body.as_bytes()) {
+            if cli.spill_path_override.is_some() {
+                report(format_args!("failed to write spill file: {e}"));
+                return Ok(ExitCode::FAILURE);
+            }
+            report(format_args!("warning: failed to write spill file: {e}"));
+        } else {
+            spill_path_str = Some(spill_target.display().to_string());
         }
     }
-    ExitCode::SUCCESS
+    let meta = RenderMeta { spill_path: spill_path_str.as_deref(), ..meta };
+    let mut out = io::stdout().lock();
+    if cli.explain && cli.format == OutputFormat::Pretty {
+        let plan = compiled.try_format_explain(alloc)?;
+        if let Err(e) = writeln!(out, "{}", plan.as_str()) {
+            return Ok(stdout_status(Err(e)));
+        }
+    }
+    let rendered = try_render_output(outcome, stats, cli.format, meta, alloc)?;
+    Ok(stdout_status(out.write_all(rendered.as_bytes())))
 }
 
 struct BgLockGuard {
@@ -709,7 +798,7 @@ fn run_index_only(
         let raw_storage = match map_index_storage(index_path) {
             Ok(res) => res,
             Err(e) => {
-                let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                report(format_args!("{e} (re-run with --reindex)"));
                 return ExitCode::FAILURE;
             }
         };
@@ -729,19 +818,17 @@ fn run_index_only(
                 }
             }
             Err(IndexError::UnsupportedVersion { found, expected }) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "bfind: {}: index version {found} != {expected}; rebuilding index",
+                report(format_args!(
+                    "{}: index version {found} != {expected}; rebuilding index",
                     index_path.display()
-                );
+                ));
                 build("rebuilt")
             }
             Err(err) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "bfind: {}: {err} (re-run with --reindex to rebuild)",
+                report(format_args!(
+                    "{}: {err} (re-run with --reindex to rebuild)",
                     index_path.display()
-                );
+                ));
                 return ExitCode::FAILURE;
             }
         }
@@ -751,16 +838,26 @@ fn run_index_only(
     let (action, stats): (&str, IndexBuildStats) = match result {
         Ok(res) => res,
         Err(msg) => {
-            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            report(format_args!("{msg}"));
             return ExitCode::FAILURE;
         }
     };
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let size_mib = stats.index_bytes as f64 / (1024.0 * 1024.0);
-    let read_mib = stats.bytes_read as f64 / (1024.0 * 1024.0);
+    if let Some(reason) = stats.hit_limit {
+        report(format_args!("{}: incomplete walk, index not published: {reason}", index_path.display()));
+        return ExitCode::FAILURE;
+    }
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    fn mib(bytes: u64) -> f64 {
+        let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        f64::from(hi) * 4096.0 + f64::from(lo) / 1_048_576.0
+    }
+    let size_mib = mib(u64::try_from(stats.index_bytes).unwrap_or(u64::MAX));
+    let read_mib = mib(stats.bytes_read);
     let mut out = io::stdout().lock();
-    let _ = writeln!(
+    let summary = writeln!(
         out,
         "bfind index {action}: {}\n  root:      {}\n  dirs:      {}\n  files:     {} ({} content-indexed, {} always-scan)\n  trigrams:  {}\n  size:      {:.2} MiB ({} bytes)\n  delta:     {} unchanged, {} reindexed, {} removed ({} read, {:.2} MiB)\n  elapsed:   {} ms",
         index_path.display(),
@@ -779,82 +876,95 @@ fn run_index_only(
         read_mib,
         elapsed_ms,
     );
-    if let Some(lim) = stats.hit_limit {
-        let _ = writeln!(out, "  warning:   walk stopped at bound ({lim})");
-    }
-    ExitCode::SUCCESS
+    stdout_status(summary)
 }
 
 fn resolve_index_path(
     cli: &CliArgs<'_>,
     root_hash: &[u8; 32],
     alloc: blaze_own::SharedAlloc<'static>,
-) -> PathBuf {
+) -> Result<PathBuf, IndexError> {
     if let Some(ref custom) = cli.index_path {
-        return expand_tilde(custom.as_str());
+        return Ok(expand_tilde(custom.as_str()));
     }
-    let fname = index_filename_for_hash(root_hash, alloc);
-    let base_dir = match env::var("HOME") {
-        Ok(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
-        _ => env::temp_dir().join("bfind-cache"),
-    };
-    base_dir.join(fname.as_str())
+    let fname = try_index_filename_for_hash(root_hash, alloc)?;
+    Ok(cache_dir().join(fname.as_str()))
+}
+
+fn cache_dir() -> PathBuf {
+    match env::var_os("HOME") {
+        Some(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
+        Some(_) | None => env::temp_dir().join("bfind-cache"),
+    }
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" {
-        if let Ok(home) = env::var("HOME") {
+        if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
             return PathBuf::from(home);
         }
     } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
-            return Path::new(&home).join(rest);
+        if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+            return Path::new(&home).join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(raw)
-}
-
-fn write_spill_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, bytes)
 }
 
 fn resolve_signals_path(custom: Option<&str>) -> PathBuf {
     if let Some(p) = custom {
         return expand_tilde(p);
     }
-    if let Ok(env_p) = env::var("BFIND_SIGNALS_PATH") {
+    if let Some(env_p) = env::var_os("BFIND_SIGNALS_PATH") {
         if !env_p.is_empty() {
-            return expand_tilde(&env_p);
+            return match env_p.to_str() {
+                Some(path) => expand_tilde(path),
+                None => PathBuf::from(env_p),
+            };
         }
     }
-    let base_dir = match env::var("HOME") {
-        Ok(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
-        _ => env::temp_dir().join("bfind-cache"),
-    };
-    base_dir.join("signals.bsg1")
+    cache_dir().join("signals.bsg1")
 }
 
-fn canonicalize_target_path(raw: &str) -> String {
+fn canonicalize_target_path(raw: &str) -> io::Result<String> {
     let p = expand_tilde(raw);
-    if let Ok(canon) = fs::canonicalize(&p) {
-        return canon.to_string_lossy().into_owned();
-    }
-    let abs = if p.is_absolute() {
-        p
-    } else {
-        env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+    let abs = match fs::canonicalize(&p) {
+        Ok(canon) => canon,
+        // A signal may refer to a file that has since been removed.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if p.is_absolute() { p } else { env::current_dir()?.join(p) }
+        }
+        Err(err) => return Err(err),
     };
-    abs.to_string_lossy().trim_end_matches('/').to_owned()
+    let text = abs.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "canonical target is not UTF-8")
+    })?;
+    Ok(if text == "/" { text } else { text.trim_end_matches('/') }.to_owned())
+}
+
+fn write_signal_ack(
+    meta: SignalAckMeta<'_>,
+    format: OutputFormat,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> ExitCode {
+    match try_format_signal_ack(meta, format, alloc) {
+        Ok(ack) => stdout_status(io::stdout().write_all(ack.as_bytes())),
+        Err(error) => {
+            report(format_args!("signal recorded but confirmation failed: {error}"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     let signals_path = resolve_signals_path(vote.signals_path.as_ref().map(|s| s.as_str()));
-    let canon_target = canonicalize_target_path(vote.path.as_str());
+    let canon_target = match canonicalize_target_path(vote.path.as_str()) {
+        Ok(path) => path,
+        Err(err) => {
+            report(format_args!("cannot resolve vote target: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let doc_id = doc_id_for_path(&canon_target);
     let ts_ms = now_unix_ms();
     let q_sig = query_signature(vote.query.as_str());
@@ -863,12 +973,12 @@ fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>)
     }) {
         Ok(n) => n,
         Err(msg) => {
-            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            report(format_args!("{msg}"));
             return ExitCode::FAILURE;
         }
     };
     let ledger_display = signals_path.display().to_string();
-    let ack = format_signal_ack(
+    write_signal_ack(
         SignalAckMeta {
             action: "vote",
             actor: vote.actor,
@@ -882,14 +992,18 @@ fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>)
         },
         vote.format,
         alloc,
-    );
-    let _ = io::stdout().write_all(ack.as_bytes());
-    ExitCode::SUCCESS
+    )
 }
 
 fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     let signals_path = resolve_signals_path(sig.signals_path.as_ref().map(|s| s.as_str()));
-    let canon_target = canonicalize_target_path(sig.path.as_str());
+    let canon_target = match canonicalize_target_path(sig.path.as_str()) {
+        Ok(path) => path,
+        Err(err) => {
+            report(format_args!("cannot resolve signal target: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let doc_id = doc_id_for_path(&canon_target);
     let ts_ms = now_unix_ms();
     let q_sig = sig
@@ -908,12 +1022,12 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
     }) {
         Ok(n) => n,
         Err(msg) => {
-            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            report(format_args!("{msg}"));
             return ExitCode::FAILURE;
         }
     };
     let ledger_display = signals_path.display().to_string();
-    let ack = format_signal_ack(
+    write_signal_ack(
         SignalAckMeta {
             action: sig.action,
             actor: sig.actor,
@@ -927,9 +1041,7 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
         },
         sig.format,
         alloc,
-    );
-    let _ = io::stdout().write_all(ack.as_bytes());
-    ExitCode::SUCCESS
+    )
 }
 
 fn run_multi_branch_search(
@@ -959,7 +1071,7 @@ fn run_multi_branch_search(
     };
 
     let mut branch_outcomes: Vec<(f32, bfind::rank::SearchOutcome<'static>)> =
-        Vec::with_capacity(compiled.branches.len());
+        Vec::with_capacity(compiled.branches.len().min(4096));
 
     // Open & verify the index ONCE across all branches when available; never swallow verification
     // or mapping failures by silently falling back to an unindexed walk (`no-fallback`).
@@ -967,7 +1079,7 @@ fn run_multi_branch_search(
         match map_index_storage(index_path) {
             Ok(st) => Some(st),
             Err(e) => {
-                let _ = writeln!(io::stderr(), "bfind: {e} (re-run with --reindex)");
+                report(format_args!("{e} (re-run with --reindex)"));
                 return ExitCode::FAILURE;
             }
         }
@@ -978,29 +1090,26 @@ fn run_multi_branch_search(
         Some(st) => match open_index_parallel(st, Some(root_hash), cli.threads, cli.verify_full) {
             Ok(v) => Some(v),
             Err(e) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "bfind: {}: index verification failed: {e} (re-run with --reindex)",
+                report(format_args!(
+                    "{}: index verification failed: {e} (re-run with --reindex)",
                     index_path.display()
-                );
+                ));
                 return ExitCode::FAILURE;
             }
         },
         None => None,
     };
 
-    let use_view = index_view.as_ref().filter(|view| {
-        let hdr = view.header();
-        hdr.config.include_hidden == cli.include_hidden
-            && hdr.config.no_ignore == cli.no_ignore
-            && cli.max_file_size <= hdr.config.max_file_size
-            && walk_cfg.max_depth <= hdr.config.max_depth
-    });
+    let use_view = index_view.as_ref().filter(|view| compatible_index(view, walk_cfg));
     if use_view.is_some() {
         index_freshness = IndexFreshness::Fresh;
     }
 
     for branch in compiled.branches.iter() {
+        let mut walk_cfg = walk_cfg;
+        if let Some(depth) = branch.compiled.legacy.inline_max_depth {
+            walk_cfg.max_depth = walk_cfg.max_depth.min(depth);
+        }
         let (mut cands, st) = if let Some(view) = use_view {
             match search_with_index(
                 canonical_root,
@@ -1012,53 +1121,66 @@ fn run_multi_branch_search(
             ) {
                 Ok((c, s, _)) => (c, s),
                 Err(msg) => {
-                    let _ = writeln!(io::stderr(), "bfind: {msg}");
+                    report(format_args!("{msg}"));
                     return ExitCode::FAILURE;
                 }
             }
         } else {
-            match parallel_walk(root_path, &branch.compiled, walk_cfg, alloc) {
+            match parallel_walk(canonical_root, &branch.compiled, walk_cfg, alloc) {
                 Ok(res) => res,
                 Err(msg) => {
-                    let _ = writeln!(io::stderr(), "bfind: {msg}");
+                    report(format_args!("{msg}"));
                     return ExitCode::FAILURE;
                 }
             }
         };
 
-        if !navboost_doc_ids.is_empty() {
-            inject_navboost_candidates(
-                canonical_root,
-                rank_signals.root_prefix,
-                navboost_doc_ids,
-                &branch.compiled,
-                use_view,
-                walk_cfg,
-                &mut cands,
-                alloc,
-            );
+        if let Err(msg) = inject_navboost_candidates(
+            canonical_root,
+            rank_signals.root_prefix,
+            navboost_doc_ids,
+            &branch.compiled,
+            use_view,
+            walk_cfg,
+            &mut cands,
+            alloc,
+        ) {
+            report(format_args!("{msg}"));
+            return ExitCode::FAILURE;
         }
 
         // Preserve accurate corpus scan counts (max across branches rather than N-times sum!).
         total_stats.total_dirs_scanned = total_stats.total_dirs_scanned.max(st.total_dirs_scanned);
         total_stats.total_files_scanned = total_stats.total_files_scanned.max(st.total_files_scanned);
-        total_stats.total_files_read += st.total_files_read;
-        total_stats.total_bytes_read += st.total_bytes_read;
+        total_stats.total_files_read = total_stats.total_files_read.saturating_add(st.total_files_read);
+        total_stats.total_bytes_read = total_stats.total_bytes_read.saturating_add(st.total_bytes_read);
         if total_stats.hit_limit.is_none() {
             total_stats.hit_limit = st.hit_limit;
         }
 
-        let b_out = rank_and_diversify(cands, &st, &branch.compiled.legacy, branch_rank_cfg, alloc);
+        let b_out = match rank_and_diversify(cands, &st, &branch.compiled.legacy, branch_rank_cfg, alloc) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                report(format_args!("cannot rank query branch: {e}"));
+                return ExitCode::FAILURE;
+            }
+        };
         branch_outcomes.push((branch.weight, b_out));
     }
 
-    let mut outcome = fuse_branches_rrf(
+    let mut outcome = match fuse_branches_rrf(
         branch_outcomes.as_slice(),
         compiled.rrf_k,
         rank_signals,
         rank_cfg,
         alloc,
-    );
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            report(format_args!("cannot fuse query branches: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
 
     if !cli.names_only {
         for branch in compiled.branches.iter() {
@@ -1073,7 +1195,7 @@ fn run_multi_branch_search(
         }
     }
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let root_display = root_path.display().to_string();
     let query_label = compiled.display_query.as_str();
     let color = resolve_color_support(cli.color);
@@ -1104,20 +1226,7 @@ fn run_multi_branch_search(
         show_explain: cli.explain,
     };
 
-    let mut out = io::stdout().lock();
-    if cli.explain && cli.format == OutputFormat::Pretty {
-        let plan = compiled.format_explain(alloc);
-        let _ = out.write_all(plan.as_bytes());
-        let _ = out.write_all(b"\n");
-    }
-    let rendered = render_output(&outcome, &total_stats, cli.format, meta, alloc);
-    if let Err(e) = out.write_all(rendered.as_bytes()) {
-        if e.kind() != io::ErrorKind::BrokenPipe {
-            let _ = writeln!(io::stderr(), "bfind: stdout write failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
-    ExitCode::SUCCESS
+    write_search_output(cli, compiled, &outcome, &total_stats, meta, alloc).unwrap_or_else(output_failure)
 }
 
 /// Resolves terminal color capability (`TrueColor` vs `Ansi16` vs `None`) from CLI mode + env.

@@ -14,6 +14,7 @@
 //! | [`place`] | where a header is read from: a root and a checked relative path, never a path of the machine |
 //! | [`key`] | the request key (from text, before the work), the read list and the import key |
 //! | [`front`] | the seam: [`CFrontEnd`], a machine that asks for file texts by effect and yields declarations |
+//! | `front::aro` (feature `aro`) | C preprocessing and parsing into a syntax tree |
 //! | [`import`] | the import machine over a front end, and [`import::import`], what the expansion side calls |
 //! | [`render`] | a record to Rust text, with each declaration it could not render as a [`Finding`] |
 //! | [`differ`] | the first difference between two records of one request, for the differential test |
@@ -61,6 +62,33 @@ pub mod view;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 pub use canon::{CanonPlant, decls_schema, encode};
 pub use differ::{Column, Difference, DifferPlant, Part, first_difference};
 pub use finding::Finding;
@@ -78,7 +106,7 @@ pub use import::{
     Expansion, Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
 };
 pub use key::{
-    CAbi, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
+    CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
     RenderKey, RequestKey, Scalar, UnitKey, reads_schema,
 };
 pub use model::{
@@ -96,7 +124,7 @@ pub const NONE: u32 = u32::MAX;
 
 /// `value` as an index.
 pub(crate) fn at(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on")
+    blaze_own::LenIdx::to_usize(value)
 }
 
 /// `value` as a `u32` count or index, refused past `u32::MAX - 1` (the last value is [`NONE`]).
@@ -107,21 +135,19 @@ pub(crate) fn narrow(value: usize) -> Option<u32> {
 /// Keep scratch live across fallible steps and release it on every exit.
 fn scoped<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
-) -> LinearGuard<T, impl FnOnce(T) + use<'a, T>> using alloc: Alloc<'a> {
+) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
 /// Compact adjacent equal keys in a sorted column of copyable rows.
 fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
-    let mut kept = 0;
-    for i in 0..rows.len() {
-        let row = rows[i];
-        if kept == 0 || key(rows[kept - 1]) != key(row) {
-            rows[kept] = row;
-            kept += 1;
-        }
-    }
-    rows.truncate(kept);
+    let mut last = None;
+    rows.retain_mut(|row| {
+        let current = key(*row);
+        let keep = last.as_ref() != Some(&current);
+        last = Some(current);
+        keep
+    });
 }
 
 /// A declaration or read-list record. The format writer grows this buffer directly,
@@ -134,14 +160,6 @@ pub struct RecordBytes<'a> {
 impl RecordBytes<'_> {
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
-    }
-}
-
-impl core::ops::Deref for RecordBytes<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
     }
 }
 

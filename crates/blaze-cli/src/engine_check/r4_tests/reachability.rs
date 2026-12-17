@@ -353,6 +353,137 @@ fn main() {
 }
 
 #[test]
+fn reached_type_keeps_foreign_callbacks_without_local_calls() {
+    // Only the target's outline is available. No caller names any of these methods.
+    let text = "
+        use dep::ImportedTrait;
+        struct LocalStruct;
+        trait ShadowedTrait {}
+        impl foreign_crate::ForeignTrait for LocalStruct { fn called_only_by_dep(&self) {} }
+        impl dep::ShadowedTrait for LocalStruct { fn shadowed_callback(&self) {} }
+        impl ImportedTrait for LocalStruct { fn imported_callback(&self) {} }
+        impl PreludeTrait for LocalStruct { fn prelude_callback(&self) {} }
+        struct Cold;
+        impl foreign_crate::ForeignTrait for Cold { fn cold_callback(&self) {} }
+        fn main() { dep::consume(LocalStruct); }
+    ";
+    assert_outline_demand(
+        text,
+        &["main"],
+        &["called_only_by_dep", "shadowed_callback", "imported_callback", "prelude_callback"],
+        &["cold_callback"],
+    );
+}
+
+#[test]
+fn reachability_follows_union_calls_and_grouped_self_aliases() {
+    // Only the alias reaches Bar, and only Bar's foreign impl reaches callback.
+    let text = "
+        mod foo { pub struct Bar; }
+        use foo::Bar::{self as Baz};
+        impl dep::Callback for foo::Bar { fn callback(&self) {} }
+        fn union(x: u32) -> u32 { x }
+        fn unused() {}
+        fn main() { let _: Option<Baz> = None; union(1); }
+    ";
+    assert_outline_demand(text, &["main"], &["union", "callback"], &["unused"]);
+}
+
+#[test]
+fn impl_demand_follows_header_aliases_and_associated_types() {
+    let text = "
+        mod m { pub struct Live; }
+        use m::{Live as Renamed};
+        type Alias = Renamed;
+        struct Product;
+        impl dep::Producer for &Alias {
+            type Output = Product;
+            fn produce(&self) {}
+        }
+        impl dep::Consumer for Product { fn consume(&self) {} }
+        trait Unused { fn unused(&self); }
+        impl Unused for Product { fn unused(&self) {} }
+        fn main() { dep::take(&m::Live); }
+    ";
+    assert_outline_demand(text, &["main"], &["produce", "consume"], &["unused"]);
+}
+
+#[test]
+fn blanket_impls_and_macro_roots_do_not_wait_for_a_concrete_type() {
+    // The outline pass runs before coherence checking. A bound is not Self.
+    let text = "
+        trait Bound {}
+        impl<T: Bound> dep::Callback for T { fn blanket(&self) {} }
+        trait Base { fn local_blanket(&self); }
+        trait Child: Base { fn foreign_self(&self); }
+        impl<T> Base for T { fn local_blanket(&self) {} }
+        impl Child for dep::Other { fn foreign_self(&self) {} }
+        #[blaze::register] fn registered() {}
+        fn main() { let _: Option<&dyn Child> = None; }
+    ";
+    assert_outline_demand(
+        text,
+        &["main", "blanket", "registered"],
+        &["local_blanket", "foreign_self"],
+        &[],
+    );
+}
+
+#[test]
+fn custom_derive_and_required_signatures_keep_their_dependencies() {
+    let text = "
+        const LENGTH: usize = 3;
+        const WIDTH: usize = 4;
+        #[derive(dep::Register)] struct Registered([u8; LENGTH]);
+        trait Service { fn send(&self, bytes: [u8; WIDTH]); }
+        fn main() { let _: Option<&dyn Service> = None; }
+    ";
+    assert_outline_demand(text, &["main", "Registered"], &["LENGTH", "WIDTH"], &[]);
+}
+
+fn assert_outline_demand(text: &str, roots: &[&str], transitive: &[&str], cold: &[&str]) {
+    use super::super::{Name, ReachableSourceFile, compute_reachable_body_names};
+    use blaze_hash::HashSet;
+    use blaze_surface::{Edition, FileItemsView, ItemIndex};
+
+    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+    let alloc = blaze_own::testing::heap().alloc();
+    let outline = blaze_zir::file_items::outline(text, Edition::E2024, alloc);
+    let bytes = outline.to_file_items(text, blaze_ids::ContentId::of("foreign callbacks", text.as_bytes()), alloc)
+        .expect("serialize outline");
+    let view = FileItemsView::read(&bytes).expect("open outline");
+    let path = "src/main.rs";
+    let name = Name::file(path.as_bytes());
+    let items = view.items();
+    let mut parts = blaze_run::guarded::GuardedVec::with_capacity_in(items.len(), frame.arena().alloc());
+    let mut bodies = blaze_run::guarded::GuardedVec::with_capacity_in(items.len(), frame.arena().alloc());
+    for (index, entry) in items.enumerate() {
+        if crate::work::checked_body_view(view, &entry.item).is_some()
+            || crate::work::expansion_entry_view(view, &entry.item, text)
+        {
+            let chain = crate::signature::stored_chain(view, ItemIndex(u32::try_from(index).expect("index")));
+            let part = crate::work::body_name_from_chain(name, chain);
+            parts.push(part);
+            bodies.push((entry.name, part));
+        }
+    }
+    parts.sort_unstable();
+    let file = ReachableSourceFile { name, path, view, text, body_parts: parts.as_slice() };
+    let plan = compute_reachable_body_names(&[file], path, &["main"], &frame).expect("demand plan");
+    assert_eq!(plan.mapped_bases.len(), roots.len() + transitive.len() + cold.len());
+    let root_names = HashSet::from_iter_in(roots.iter().copied(), &frame);
+    let transitive_names = HashSet::from_iter_in(transitive.iter().copied(), &frame);
+    let cold_names = HashSet::from_iter_in(cold.iter().copied(), &frame);
+    for &(item, part) in &bodies {
+        let root = root_names.contains(&item);
+        assert_eq!(plan.root_bases.binary_search(&part).is_ok(), root, "{item}");
+        let reachable = root || transitive_names.contains(&item);
+        assert_ne!(reachable, cold_names.contains(&item), "unclassified or conflicting fixture item {item}");
+        assert_eq!(plan.reachable_bases.binary_search(&part).is_ok(), reachable, "{item}");
+    }
+}
+
+#[test]
 fn reachable_calls_keep_primitive_named_inherent_methods_and_imports() {
     let io = Io::simulated(SimWorld::new(140, Limits::USUAL));
     let toolchain = install_test_shelf(&io);
@@ -526,6 +657,8 @@ pub(in crate::engine_check) fn observe_plan(
     plan: &super::super::demand::DemandPlan<'_>,
     planned: &[blaze_engine::Planned],
 ) {
+    use super::super::demand::{BodySlotState, DeferredReason};
+
     if OBSERVE.get() != Some(Observe::Plan) || !planned.iter().any(|p| p.name.kind == blaze_drive::Kind::BodyCheck) {
         return;
     }
@@ -533,19 +666,28 @@ pub(in crate::engine_check) fn observe_plan(
     let chain = chain_names(planned);
     assert_eq!(plan.roots.as_slice(), &[chain[0].0]);
     assert_eq!(plan.reachable.len(), 3);
-    assert_eq!(plan.deferred.len(), 2);
+    let slots = plan.catalog.slots.as_slice();
+    assert_eq!(slots.len(), chain.len());
     assert!(plan.reachable.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(plan.deferred.windows(2).all(|pair| pair[0].name < pair[1].name));
-    assert_eq!(planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck).count(), chain.len());
-    for (at, (body, _)) in chain.into_iter().enumerate() {
-        assert!(planned.iter().any(|p| p.name == body));
-        assert_eq!(plan.reachable.contains(&body), at < 3);
-        assert_eq!(plan.deferred.iter().any(|d| d.name == body), at >= 3);
+    assert!(slots.windows(2).all(|pair| pair[0].name < pair[1].name));
+    let mut originals = blaze_hash::HashMap::with_capacity_in(chain.len(), *plan.catalog.slots.allocator());
+    for task in planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck) {
+        assert!(originals.insert(task.name, task).is_none(), "duplicate planned body");
     }
-    for deferred in &plan.deferred {
-        assert_eq!(deferred.reason, super::super::demand::DeferredReason::ColdTarget);
-        let original = planned.iter().find(|p| p.name == deferred.name).expect("deferred task");
-        assert_eq!((deferred.file, deferred.source), (original.file, original.source));
+    assert_eq!(originals.len(), chain.len());
+    for (at, (body, _)) in chain.into_iter().enumerate() {
+        let original = originals.get(&body).expect("planned body");
+        let slot = &slots[slots.binary_search_by_key(&body, |slot| slot.name).expect("catalog body")];
+        assert_eq!((slot.file, slot.source), (original.file, original.source));
+        assert_eq!(plan.reachable.binary_search(&body).is_ok(), at < 3);
+        let expected = if at == 0 {
+            BodySlotState::EagerRoot
+        } else if at < 3 {
+            BodySlotState::PredictedReachable
+        } else {
+            BodySlotState::Deferred(DeferredReason::ColdTarget)
+        };
+        assert_eq!(slot.state, expected);
     }
 }
 

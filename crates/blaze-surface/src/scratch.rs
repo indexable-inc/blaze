@@ -1,8 +1,19 @@
 use core::ops::{Deref, DerefMut};
 
 use blaze_hash::cap::Map;
-use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{BrandedVecIdx, String, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
+
+/// Temporary columns never leave the writer's allocator scope. Keep cleanup
+/// armed across fallible row conversion and release through that same brand.
+pub(crate) fn scoped_vec<'cx, 'id, 'a, T>(
+    cx: &'cx BrandedAlloc<'id, Alloc<'a>>,
+    capacity: usize,
+) -> LinearGuard<BrandedVecIdx<'id, T, usize>, impl FnOnce(BrandedVecIdx<'id, T, usize>) + 'cx> {
+    let mut values = LinearGuard::new(BrandedVecIdx::<T, usize>::new(), move |v| v.free(cx));
+    values.reserve(cx, capacity);
+    values
+}
 
 // Keep the allocation grant with the cleanup callback for owners that may be dropped.
 type WithAlloc<'a, T> = (T, Alloc<'a>);
@@ -15,14 +26,14 @@ pub(crate) fn scratch_map<'a, K, V>(alloc: Alloc<'a>) -> ScratchMap<'a, K, V> {
     fn release<K, V>(#[blaze::consumes] (map, alloc): WithAlloc<'_, Map<K, V>>) {
         map.drop_with(alloc);
     }
-    LinearGuard::new((Map::new(), alloc), release::<K, V> as fn(_))
+    ScratchMap::<K, V>::new((Map::new(), alloc), release::<K, V>)
 }
 
 pub(crate) fn scratch_string(alloc: Alloc<'_>) -> ScratchString<'_> {
     fn release(#[blaze::consumes] (text, alloc): WithAlloc<'_, String>) {
         text.drop_with(alloc);
     }
-    LinearGuard::new((String::new(), alloc), release as fn(_))
+    ScratchString::new((String::new(), alloc), release)
 }
 
 pub(crate) struct ScratchVec<'a, T>(Cleanup<'a, Vec<T>>);
@@ -79,23 +90,27 @@ impl<'a, T> ScratchVec<'a, T> {
         fn release<T>(#[blaze::consumes] (values, alloc): (Vec<T>, Alloc<'_>)) {
             values.drop_with(alloc);
         }
-        Self(LinearGuard::new((values, alloc), release::<T> as fn(_)))
+        Self(Cleanup::<Vec<T>>::new((values, alloc), release::<T>))
     }
 
-    pub(crate) fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool)
+    pub(crate) fn dedup_by(&mut self, same: impl FnMut(&T, &T) -> bool)
     where
         T: Copy,
     {
-        let mut kept = 0;
-        for i in 0..self.len() {
-            if kept == 0 || !same(&self[i], &self[kept - 1]) {
-                let value = self[i];
-                self[kept] = value;
-                kept += 1;
-            }
-        }
+        let kept = dedup_prefix(self, same);
         self.truncate(kept);
     }
+}
+
+pub(crate) fn dedup_prefix<T: Copy>(values: &mut [T], mut same: impl FnMut(&T, &T) -> bool) -> usize {
+    let mut kept = 0;
+    for i in 0..values.len() {
+        if kept == 0 || !same(&values[i], &values[kept - 1]) {
+            values[kept] = values[i];
+            kept += 1;
+        }
+    }
+    kept
 }
 
 impl<T> Deref for ScratchVec<'_, T> {

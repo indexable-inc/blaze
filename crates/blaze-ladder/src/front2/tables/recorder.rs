@@ -62,7 +62,9 @@ const BUCKET_DOMAIN: &str = "blaze-ladder front2 tables bucket cell 1";
 pub fn bucket_cell(key: &[u8]) -> [u8; 16] {
     let id = blaze_id::ContentId::of(BUCKET_DOMAIN, key);
     let mut cell = [0u8; 16];
-    cell.copy_from_slice(&id.0[..16]);
+    for (byte, source) in cell.iter_mut().zip(id.0) {
+        *byte = source;
+    }
     cell
 }
 
@@ -126,12 +128,15 @@ impl TableRead {
             TableRead::Text { .. } => *b"definition text\0",
             TableRead::File { file, .. } => {
                 let mut cell = *b"file bytes\0\0\0\0\0\0";
-                cell[12..16].copy_from_slice(&file.to_le_bytes());
+                for (byte, source) in cell.iter_mut().skip(12).zip(file.to_le_bytes()) {
+                    *byte = source;
+                }
                 cell
             }
             TableRead::Head { part, .. } => {
                 let mut cell = [0u8; 16];
-                cell[0] = part;
+                let [first, ..] = &mut cell;
+                *first = part;
                 cell
             }
             TableRead::Impls { bucket, .. } => bucket,
@@ -165,13 +170,11 @@ impl TableRead {
             }
             TableRead::Names(NameCell::MemberOf { member }) => Some(member.crate_prefix()),
             TableRead::Names(NameCell::VariantOf { variant }) => Some(variant.crate_prefix()),
-            TableRead::Names(NameCell::Beginning { first }) => Some([
-                first[0], first[1], first[2], first[3], first[4], first[5], first[6], first[7],
-            ]),
+            TableRead::Names(NameCell::Beginning { first }) | TableRead::Head { item: first, .. } => {
+                let [a, b, c, d, e, f, g, h, ..] = first;
+                Some([a, b, c, d, e, f, g, h])
+            }
             TableRead::Signature { key } | TableRead::Text { key } => Some(key.crate_prefix()),
-            TableRead::Head { item, .. } => Some([
-                item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7],
-            ]),
             TableRead::Impls { .. }
             | TableRead::File { .. }
             | TableRead::Names(
@@ -321,8 +324,8 @@ impl ReadTally {
     /// 25); empty slots left out.
     pub fn most_offering(&self, most: usize) -> ([(usize, u64); ASK_SLOTS], usize) {
         let mut slots = [(0usize, 0u64); ASK_SLOTS];
-        for (i, s) in slots.iter_mut().enumerate() {
-            *s = (i, self.by_kind[i]);
+        for (s, pair) in slots.iter_mut().zip(self.by_kind.iter().copied().enumerate()) {
+            *s = pair;
         }
         slots.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let shown = slots.iter().take(most).take_while(|s| s.1 > 0).count();
@@ -361,7 +364,7 @@ pub(super) struct SeenFilter<'a, K: Copy + Eq + core::hash::Hash, const N: usize
 impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
     pub(super) fn new(zero: K) -> Self {
         const {
-            assert!(N > 0 && N.is_power_of_two() && N < u8::MAX as usize);
+            assert!(N > 0 && N.is_power_of_two() && N < 255);
         }
         Self {
             inline: core::array::from_fn(|_| Cell::new(zero)),
@@ -374,7 +377,7 @@ impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
     pub(super) fn contains(&self, key: K, slot: usize) -> bool {
         let len = self.inline_len.get();
         if len == u8::MAX {
-            let cell = &self.inline[slot & (N - 1)];
+            let Some(cell) = self.inline.get(slot & (N - 1)) else { return false };
             if cell.get() == key {
                 return true;
             }
@@ -399,7 +402,9 @@ impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
             let mut overflow = self.overflow.borrow_mut();
             let set = overflow.get_or_insert_with(|| Covariant::new(Set::new(), alloc));
             with alloc = set.get().1 { set.insert(key); }
-            self.inline[slot & (N - 1)].set(key);
+            if let Some(cell) = self.inline.get(slot & (N - 1)) {
+                cell.set(key);
+            }
             return;
         }
         let idx = usize::from(len);
@@ -419,7 +424,9 @@ impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
             }
             set.insert(key);
         }
-        self.inline[slot & (N - 1)].set(key);
+        if let Some(cell) = self.inline.get(slot & (N - 1)) {
+            cell.set(key);
+        }
         self.inline_len.set(u8::MAX);
     }
 
@@ -445,6 +452,14 @@ struct BindingSeenEntry {
     next: u32,
 }
 
+impl BindingSeenEntry {
+    fn name<'a>(&self, names: &'a [u8]) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.at).ok()?;
+        let end = usize::try_from(self.at.checked_add(self.len)?).ok()?;
+        names.get(start..end)
+    }
+}
+
 struct BindingSeenState<'a> {
     entries: Covariant<'a, Vec<BindingSeenEntry>>,
     names: Covariant<'a, Vec<u8>>,
@@ -464,7 +479,7 @@ fn binding_seen_hash(module: ItemKey, ns: Namespace, name: &str) -> u64 {
     use core::hash::Hasher as _;
     let mut h = blaze_hash::FixedHasher::default();
     h.write(&module.0.0);
-    h.write_u8(ns as u8);
+    h.write_u8(ns.byte());
     h.write(name.as_bytes());
     h.finish()
 }
@@ -484,43 +499,36 @@ impl<'a> BindingSeenFilter<'a> {
     #[inline]
     fn contains(&self, module: ItemKey, ns: Namespace, name: &str) -> bool {
         let hash = binding_seen_hash(module, ns, name);
-        let l0_slot = (hash as usize) & (BINDING_FILTER_L0 - 1);
+        let [low, ..] = hash.to_le_bytes();
+        let Some(l0) = self.l0.get(usize::from(low) & (BINDING_FILTER_L0 - 1)) else { return false };
         let state = self.state.borrow();
         if state.entries.is_empty() {
             return false;
         }
         let name_bytes = name.as_bytes();
-        let idx1 = self.l0[l0_slot].get();
-        if idx1 != 0
-            && let Some(entry) = state.entries.as_slice().get((idx1 - 1) as usize)
-            && entry.hash == hash
-            && entry.module == module
-            && entry.ns == ns
-            && state
-                .names
-                .as_slice()
-                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
-                == Some(name_bytes)
-        {
-            return true;
+        if let Some(idx) = l0.get().checked_sub(1) {
+            if usize::try_from(idx).ok().and_then(|i| state.entries.as_slice().get(i)).is_some_and(|entry| {
+                entry.hash == hash
+                    && entry.module == module
+                    && entry.ns == ns
+                    && entry.name(&state.names) == Some(name_bytes)
+            }) {
+                return true;
+            }
         }
         let Some(&head) = state.buckets.get().0.get(&hash) else {
             return false;
         };
         let mut cur = head;
         while cur != u32::MAX {
-            let Some(entry) = state.entries.as_slice().get(cur as usize) else {
+            let Some(entry) = usize::try_from(cur).ok().and_then(|i| state.entries.as_slice().get(i)) else {
                 break;
             };
             if entry.module == module
                 && entry.ns == ns
-                && state
-                    .names
-                    .as_slice()
-                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
-                    == Some(name_bytes)
+                && entry.name(&state.names) == Some(name_bytes)
             {
-                self.l0[l0_slot].set(cur.saturating_add(1));
+                l0.set(cur.saturating_add(1));
                 return true;
             }
             cur = entry.next;
@@ -544,23 +552,20 @@ impl<'a> BindingSeenFilter<'a> {
             return;
         }
         let hash = binding_seen_hash(module, ns, name);
-        let l0_slot = (hash as usize) & (BINDING_FILTER_L0 - 1);
+        let [low, ..] = hash.to_le_bytes();
+        let Some(l0) = self.l0.get(usize::from(low) & (BINDING_FILTER_L0 - 1)) else { return };
         let name_bytes = name.as_bytes();
         if let Some(&head) = state.buckets.get().0.get(&hash) {
             let mut cur = head;
             while cur != u32::MAX {
-                let Some(entry) = state.entries.as_slice().get(cur as usize) else {
+                let Some(entry) = usize::try_from(cur).ok().and_then(|i| state.entries.as_slice().get(i)) else {
                     break;
                 };
                 if entry.module == module
                     && entry.ns == ns
-                    && state
-                        .names
-                        .as_slice()
-                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
-                        == Some(name_bytes)
+                    && entry.name(&state.names) == Some(name_bytes)
                 {
-                    self.l0[l0_slot].set(cur.saturating_add(1));
+                    l0.set(cur.saturating_add(1));
                     return;
                 }
                 cur = entry.next;
@@ -579,7 +584,7 @@ impl<'a> BindingSeenFilter<'a> {
             });
             state.buckets.insert(hash, idx);
         }
-        self.l0[l0_slot].set(idx.saturating_add(1));
+        l0.set(idx.saturating_add(1));
     }
 
     fn clear(&self) {
@@ -613,7 +618,8 @@ pub(super) struct RecorderFilters<'a> {
 // control bytes. Filters only insert and clear, so capacity has no tombstones.
 fn filter_bytes<T>(capacity: usize) -> usize {
     let slots = capacity / 7 * 8;
-    slots.next_multiple_of(core::mem::align_of::<T>()) + slots * core::mem::size_of::<T>()
+    // The live table's allocation already fits this layout (blaze_hash::raw::layout).
+    blaze_mem::align::align_up(slots, core::mem::align_of::<T>()) + slots * core::mem::size_of::<T>()
 }
 
 impl<'a> RecorderFilters<'a> {
@@ -730,37 +736,43 @@ impl Scratch<'_> {
         }
     }
 
-    fn placements(&self) -> &[ReadKey] {
-        match self {
-            Self::Owned(s) => s.seen.as_slice(),
-            Self::Worker(s) => s.seen.as_slice(),
-        }
-    }
-
     fn bytes(&self) -> u64 {
         match self {
-            Self::Owned(s) => s.bytes() + core::mem::size_of_val(&***s) as u64,
+            Self::Owned(s) => s.bytes() + u64::try_from(core::mem::size_of_val(&***s)).unwrap_or(u64::MAX),
             Self::Worker(s) => s.bytes(),
         }
     }
 }
 
+// As with reads_as_slice, keep the guard borrow independent of the allocator
+// lifetime. The batch bounds belong to the recorder, outside Ref::map.
+fn placements<'r, 'a>(scratch: &'r Scratch<'a>) -> &'r [ReadKey] {
+    match scratch {
+        Scratch::Owned(s) => s.seen.as_slice(),
+        Scratch::Worker(s) => s.seen.as_slice(),
+    }
+}
+
 /// Borrowed projection of canonical identities without a second full-width copy.
-pub struct PlacedKeys<'r>(core::cell::Ref<'r, [ReadKey]>);
+pub struct PlacedKeys<'r> {
+    keys: core::cell::Ref<'r, [ReadKey]>,
+    batch: core::ops::Range<usize>,
+}
 
 impl PlacedKeys<'_> {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.batch.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.batch.is_empty()
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<PlacedCell>> + '_ {
-        self.0.iter().map(|key| match key {
-            ReadKey::Raw(_) => None,
-            ReadKey::Placed(cell) => Some(*cell),
+        // A broken batch boundary must never silently shorten a caller's zip with raw reads.
+        self.batch.clone().map(move |index| match self.keys.get(index) {
+            Some(ReadKey::Raw(_)) | None => None,
+            Some(ReadKey::Placed(cell)) => Some(*cell),
         })
     }
 }
@@ -971,12 +983,12 @@ impl<'a> Recorder<'a> {
     pub fn tally(&self) -> ReadTally {
         ReadTally {
             offered: self.offered.get(),
-            kept: self.reads.borrow().len() as u64,
+            kept: u64::try_from(self.reads.borrow().len()).unwrap_or(u64::MAX),
             sort_compares: 0,
             memo: self.memo.get(),
             filtered: self.filtered.get(),
             covered: self.covered.get(),
-            by_kind: core::array::from_fn(|i| self.by_kind[i].get()),
+            by_kind: core::array::from_fn(|i| self.by_kind.get(i).map_or(0, Cell::get)),
         }
     }
 
@@ -996,7 +1008,7 @@ impl<'a> Recorder<'a> {
         let prefixes = filter_bytes::<[u8; 8]>(self.wholes.borrow().capacity())
             + filter_bytes::<[u8; 8]>(self.semantic_deps.borrow().capacity());
         let filters = self.filters.get().map_or(0, |filters| filters.bytes());
-        self.scratch.borrow().bytes() + (list + blooms + prefixes + filters) as u64
+        self.scratch.borrow().bytes() + u64::try_from(list + blooms + prefixes + filters).unwrap_or(u64::MAX)
     }
 
     pub fn allocating(&self) -> Option<&'static str> {
@@ -1013,7 +1025,7 @@ impl<'a> Recorder<'a> {
         self.check_bound()?;
         let tally = self.tally();
         self.transferred_start = self.pending_start;
-        self.pending_start = self.scratch.get_mut().placements().len();
+        self.pending_start = placements(self.scratch.get_mut()).len();
         let pending = self.reads.get_mut();
         let empty = Covariant::new(Vec::new(), self.alloc);
         self.offered.set(0);
@@ -1103,17 +1115,15 @@ impl<'a> Recorder<'a> {
     /// Canonical identities in [`Recorder::recorded_prefix`] order. None requires raw placement.
     /// This guard borrows scratch until dropped. Release it before offering further reads.
     pub fn placed_keys(&self) -> PlacedKeys<'_> {
-        PlacedKeys(core::cell::Ref::map(self.scratch.borrow(), |scratch| {
-            &scratch.placements()[self.pending_start..]
-        }))
+        let keys = core::cell::Ref::map(self.scratch.borrow(), placements);
+        PlacedKeys { batch: self.pending_start..keys.len(), keys }
     }
 
     /// Canonical identities aligned with the last unsorted take_item transfer.
     /// Release this scratch guard before offering the next item's reads.
     pub fn transferred_placements(&self) -> PlacedKeys<'_> {
-        PlacedKeys(core::cell::Ref::map(self.scratch.borrow(), |scratch| {
-            &scratch.placements()[self.transferred_start..self.pending_start]
-        }))
+        let keys = core::cell::Ref::map(self.scratch.borrow(), placements);
+        PlacedKeys { batch: self.transferred_start..self.pending_start, keys }
     }
 
     /// A growing evaluator's distinct keys. A cursor into this slice remains valid until the
@@ -1162,7 +1172,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         if self.is_muted() {
-            self.memo.set(self.memo.get().saturating_add(items.len() as u64));
+            self.memo.set(self.memo.get().saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX)));
             return;
         }
         let mut reads = self.reads.borrow_mut();
@@ -1186,11 +1196,12 @@ impl<'a> Recorder<'a> {
                 }
             }
         });
-        let added = (reads.len() - start) as u64;
+        let added = u64::try_from(reads.len() - start).unwrap_or(u64::MAX);
         self.offered.set(self.offered.get().saturating_add(added));
         let slot = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
-        let count = &self.by_kind[slot];
-        count.set(count.get().saturating_add(added));
+        if let Some(count) = self.by_kind.get(slot) {
+            count.set(count.get().saturating_add(added));
+        }
     }
 
     pub fn seed_preplaced_one(&self, read: TableRead, cell: Option<PlacedCell>) {
@@ -1235,18 +1246,15 @@ impl Recorder<'_> {
     /// `Reads::heard`), counted as `memo` and nothing else done; else counted under the
     /// question's kind, and the caller goes on to keep it.
     fn offer(&self) -> bool {
-        let ask = self.asking.get();
-        if let Some(a) = ask
-            && a.repeat
-            && self.repeats.get() == Repeats::Quiet
-        {
+        if self.is_muted() {
             self.memo.set(self.memo.get().saturating_add(1));
             return false;
         }
         self.offered.set(self.offered.get().saturating_add(1));
-        let slot = ask.map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
-        let c = &self.by_kind[slot];
-        c.set(c.get().saturating_add(1));
+        let slot = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
+        if let Some(c) = self.by_kind.get(slot) {
+            c.set(c.get().saturating_add(1));
+        }
         true
     }
 
@@ -1274,7 +1282,31 @@ impl Recorder<'_> {
         match read {
             TableRead::Names(NameCell::Binding { module, .. }) => self.or_mod_bloom(module, u128::MAX),
             TableRead::Names(NameCell::Module { module } | NameCell::Textual { module }) => self.or_mod_bloom(module, 0),
-            _ => {}
+            TableRead::Signature { .. }
+            | TableRead::Text { .. }
+            | TableRead::File { .. }
+            | TableRead::Head { .. }
+            | TableRead::Impls { .. }
+            | TableRead::Names(
+                NameCell::Item { .. }
+                | NameCell::Expansion { .. }
+                | NameCell::Members { .. }
+                | NameCell::Variants { .. }
+                | NameCell::MemberOf { .. }
+                | NameCell::VariantOf { .. }
+                | NameCell::Beginning { .. }
+                | NameCell::Root { .. }
+                | NameCell::Lang { .. }
+                | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. }
+                | NameCell::Links { .. }
+                | NameCell::Exports { .. }
+                | NameCell::ImplRows { .. }
+                | NameCell::Files { .. }
+                | NameCell::Extensions { .. }
+                | NameCell::CfgAtoms { .. }
+                | NameCell::Whole { .. },
+            ) => {}
         }
     }
 
@@ -1342,7 +1374,7 @@ impl Recorder<'_> {
 
     fn memoize(&self, scratch: &mut BodyReadScratch<'_>, read: TableRead) {
         self.allocating.set(Some("the raw read placement memo"));
-        if scratch.mapped.len() == MEMO_LIMIT {
+        if scratch.mapped.len() >= MEMO_LIMIT {
             scratch.mapped.clear();
         }
         scratch.mapped.insert(read);
@@ -1452,7 +1484,7 @@ impl Recorder<'_> {
             Some(cell) => ReadKey::Placed(cell),
             None => ReadKey::Raw(read),
         };
-        if scratch.seen.len() == MOST_READS {
+        if scratch.seen.len() >= MOST_READS {
             if !scratch.seen.contains(&key) {
                 self.full.set(true);
             }
@@ -1487,7 +1519,24 @@ impl Recorder<'_> {
                     self.covered.set(self.covered.get().saturating_add(1));
                 }
             }
-            _ => {}
+            NameCell::Whole { section: Section::Items | Section::Expansions, .. }
+            | NameCell::Item { .. }
+            | NameCell::Expansion { .. }
+            | NameCell::Members { .. }
+            | NameCell::Variants { .. }
+            | NameCell::MemberOf { .. }
+            | NameCell::VariantOf { .. }
+            | NameCell::Beginning { .. }
+            | NameCell::Root { .. }
+            | NameCell::Lang { .. }
+            | NameCell::Incoherent { .. }
+            | NameCell::InternalSymbols { .. }
+            | NameCell::Links { .. }
+            | NameCell::Exports { .. }
+            | NameCell::ImplRows { .. }
+            | NameCell::Files { .. }
+            | NameCell::Extensions { .. }
+            | NameCell::CfgAtoms { .. } => {}
         }
     }
 }
@@ -1534,7 +1583,7 @@ mod tests {
         for r in reads.iter().rev() {
             backward.read(*r);
         }
-        let (forward, backward) = (forward.finish().expect("within the cap"), backward.finish().expect("within the cap"));
+        let (forward, backward) = (crate::must_ok(forward.finish(), "within the cap"), crate::must_ok(backward.finish(), "within the cap"));
         assert_eq!(&forward[..], &backward[..]);
         assert_eq!(forward.len(), reads.len(), "each read once");
         assert!(forward.windows(2).all(|w| w[0] < w[1]), "sorted: {:?}", &forward[..]);
@@ -1553,7 +1602,7 @@ mod tests {
 
     #[test]
     fn repeated_items_do_not_allocate_or_place_the_same_questions_again() {
-        let frame = blaze_mem::Frame::with_reserve(1 << 20, blaze_mem::tag::Tag::Infer).expect("recorder frame");
+        let frame = crate::must_ok(blaze_mem::Frame::with_reserve(1 << 20, blaze_mem::tag::Tag::Infer), "recorder frame");
         let erased = blaze_own::Erased::new(&frame);
         let mut recorder = Recorder::new(RecorderOpts { alloc: erased.handle() });
         let mut placements = 0;
@@ -1563,12 +1612,12 @@ mod tests {
         for item in 0..100 {
             for n in 0..100u8 {
                 let read = TableRead::Names(NameCell::Item { key: key(n % 10) });
-                recorder.read_mapped(read, || {
+                crate::must_ok(recorder.read_mapped(read, || {
                     placements += 1;
                     Ok::<_, core::convert::Infallible>(Some(super::PlacedCell { kind: 1, subject: [1; 32], cell: [n % 2; 16] }))
-                }).unwrap();
+                }), "record mapped read");
             }
-            let (batch, tally) = recorder.take_item().expect("within the entry bound");
+            let (batch, tally) = crate::must_ok(recorder.take_item(), "within the entry bound");
             assert_eq!(batch.len(), if item == 0 { 2 } else { 0 });
             offers += tally.offered;
             kept += tally.kept;
@@ -1581,6 +1630,33 @@ mod tests {
         }
         assert_eq!((offers, kept, placements), (10_000, 2, 10));
         std::println!("100 items: 10000 offers, 2 kept, 10 placements, no scratch growth after item one");
+    }
+
+    #[test]
+    fn transferred_and_pending_placements_stay_disjoint_across_batches() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut recorder = Recorder::new(RecorderOpts { alloc });
+        let cell = super::PlacedCell { kind: 1, subject: [2; 32], cell: [3; 16] };
+        recorder.item(key(1));
+        let (first, _) = crate::must_ok(recorder.take_item(), "first batch");
+        recorder.reuse_item_buffer(first);
+        recorder.read_cell(TableRead::Text { key: key(2) }, cell);
+        assert!(recorder.transferred_placements().iter().eq([None]));
+        assert!(recorder.placed_keys().iter().eq([Some(cell)]));
+        let (second, _) = crate::must_ok(recorder.take_item(), "second batch");
+        recorder.reuse_item_buffer(second);
+        recorder.item(key(3));
+        assert!(recorder.transferred_placements().iter().eq([Some(cell)]));
+        assert!(recorder.placed_keys().iter().eq([None]));
+        let (third, _) = crate::must_ok(recorder.take_item(), "third batch");
+        recorder.reuse_item_buffer(third);
+        recorder.item(key(3));
+        let (empty, _) = crate::must_ok(recorder.take_item(), "duplicate-only batch");
+        assert!(empty.is_empty());
+        recorder.item(key(4));
+        assert!(recorder.transferred_placements().is_empty());
+        assert_eq!(recorder.transferred_placements().iter().len(), 0);
+        assert!(recorder.placed_keys().iter().eq([None]));
     }
 
     /// The run memo at the recorder (`Repeats`): one tape of asks, a question asked again
@@ -1607,7 +1683,7 @@ mod tests {
             let r = Recorder::new(RecorderOpts { alloc });
             r.set_repeats(repeats);
             tape(&r, second);
-            r.finish_tallied().expect("within the cap")
+            crate::must_ok(r.finish_tallied(), "within the cap")
         };
         let (offer, offer_tally) = run(Repeats::Offer, &[a, b, a]);
         let (quiet, quiet_tally) = run(Repeats::Quiet, &[a, b, a]);
@@ -1633,7 +1709,7 @@ mod tests {
             r.read(m);
             r.read(p);
         }
-        let (list, tally) = r.finish_tallied().expect("within the cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within the cap");
         assert_eq!(list.len(), 2);
         assert_eq!((tally.offered, tally.filtered), (20, 18), "two modules, every repeat met by the filter");
     }
@@ -1647,15 +1723,15 @@ mod tests {
         let err_read = TableRead::Names(NameCell::Root { krate: [2; 8] });
         let mut placements = 0u32;
         for _ in 0..8 {
-            r.read_mapped(ok_read, || {
+            crate::must_ok(r.read_mapped(ok_read, || {
                 placements += 1;
                 Ok::<_, ()>(Some(super::PlacedCell { kind: 1, subject: [1; 32], cell: [1; 16] }))
-            }).expect("ok placement");
+            }), "ok placement");
         }
         assert_eq!(placements, 1);
         assert_eq!(r.read_mapped(err_read, || Err(())), Err(()));
         assert_eq!(r.read_mapped(err_read, || Err(())), Err(()), "placement error must not be cached in placement memo");
-        let (list, tally) = r.finish_tallied().expect("within the cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within the cap");
         assert_eq!(list.len(), 2);
         assert_eq!(tally.filtered, 8, "7 repeats of ok_read in placement memo + 1 repeat of err_read in keep");
     }
@@ -1668,7 +1744,7 @@ mod tests {
         r.plant_drop(NameCell::Item { key: key(3) });
         r.item(key(3));
         r.item(key(4));
-        let list = r.finish().expect("within the cap");
+        let list = crate::must_ok(r.finish(), "within the cap");
         assert_eq!(&list[..], &[TableRead::Names(NameCell::Item { key: key(4) })]);
     }
 
@@ -1712,25 +1788,25 @@ mod tests {
             for _ in 0..3 {
                 for &n in &names {
                     owned.binding(m, blaze_surface::Namespace::Types, n);
-                    pooled
+                    crate::must_ok(pooled
                         .binding_mapped(m, blaze_surface::Namespace::Types, n, |read| {
                             placements += 1;
-                            let cell = match read {
-                                TableRead::Names(NameCell::Binding { name, .. }) => name.0,
-                                _ => [0; 16],
+                            let cell = if let TableRead::Names(NameCell::Binding { name, .. }) = read {
+                                name.0
+                            } else {
+                                [0; 16]
                             };
                             Ok::<_, ()>(Some(super::PlacedCell { kind: 1, subject: m.0.0, cell }))
-                        })
-                        .expect("placement ok");
+                        }), "placement ok");
                 }
             }
-            let owned_reads = owned.finish().expect("within cap");
-            let pooled_reads = pooled.finish().expect("within cap");
+            let owned_reads = crate::must_ok(owned.finish(), "within cap");
+            let pooled_reads = crate::must_ok(pooled.finish(), "within cap");
             assert_eq!(&owned_reads[..], &pooled_reads[..], "identical read list for module {m:?}");
             assert_eq!(pooled_reads.len(), names.len());
         }
-        assert_eq!(shared.derived(), names.len() as u64, "each (ns, name) hashed once across all 3 modules");
-        assert_eq!(placements, (mods.len() * names.len()) as u32, "each distinct (module, ns, name) placed once per recorder");
+        assert_eq!(shared.derived(), blaze_own::Int::widen_to::<u64>(names.len()), "each (ns, name) hashed once across all 3 modules");
+        assert_eq!(placements, crate::must_ok(u32::try_from(mods.len() * names.len()), "placement count"), "each distinct (module, ns, name) placed once per recorder");
     }
 
     /// `seed_preplaced` inserts pre-placed cells directly without duplicate offers and warms
@@ -1747,13 +1823,12 @@ mod tests {
         r.mark_front_seeded();
         assert!(r.front_seeded());
         let mut placements = 0u32;
-        r.read_mapped(r1, || {
+        crate::must_ok(r.read_mapped(r1, || {
             placements += 1;
             Ok::<_, ()>(Some(c1))
-        })
-        .expect("ok");
+        }), "ok");
         assert_eq!(placements, 0, "seeded raw read hits placement memo without calling place");
-        let (list, tally) = r.finish_tallied().expect("within cap");
+        let (list, tally) = crate::must_ok(r.finish_tallied(), "within cap");
         assert_eq!(list.len(), 2);
         assert_eq!(tally.kept, 2);
         assert_eq!(tally.offered, 3, "2 seeded distinct cells + 1 read_mapped offer");
@@ -1811,20 +1886,17 @@ mod tests {
         // Shared binding cache + `binding_mapped` accumulates exact Bloom bits and survives clear.
         let shared = super::SharedBindingKeys::new(alloc);
         let pooled = Recorder::with_shared_bindings(RecorderOpts { alloc }, &shared);
-        pooled
-            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None))
-            .expect("ok");
-        pooled
-            .binding_mapped(m1, Namespace::Values, "ok_or", |_| Ok::<_, ()>(None))
-            .expect("ok");
+        crate::must_ok(pooled
+            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None)), "ok");
+        crate::must_ok(pooled
+            .binding_mapped(m1, Namespace::Values, "ok_or", |_| Ok::<_, ()>(None)), "ok");
         assert_eq!(
             &*pooled.mod_blooms(),
             &[(m1, name_bloom_bits(Namespace::Values, "ok_or")), (m2, name_bloom_bits(Namespace::Types, "Option"))]
         );
         pooled.clear_mod_blooms();
-        pooled
-            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None))
-            .expect("ok");
+        crate::must_ok(pooled
+            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None)), "ok");
         assert_eq!(&*pooled.mod_blooms(), &[(m2, name_bloom_bits(Namespace::Types, "Option"))]);
 
         // Direct/replayed `NameCell::Binding` without `&str` conservatively widens to `u128::MAX`.
@@ -1878,7 +1950,7 @@ mod tests {
         assert_eq!(&*r.mod_blooms(), &[(m, u128::MAX)]);
 
         r.seed_preplaced(&batch);
-        let list = r.finish().expect("within cap");
+        let list = crate::must_ok(r.finish(), "within cap");
         assert_eq!(list.len(), 8);
     }
 
@@ -1891,9 +1963,8 @@ mod tests {
         let mut pool = super::Covariant::new(super::Vec::new(), alloc);
         for i in 0..160u16 {
             let mut bytes = [0u8; 32];
-            bytes[30] = (i >> 8) as u8;
-            bytes[31] = (i & 0xff) as u8;
-            bytes[3] = (i.wrapping_mul(37) & 0xff) as u8;
+            bytes[30..32].copy_from_slice(&i.to_be_bytes());
+            bytes[3] = i.wrapping_mul(37).to_le_bytes()[0];
             let read = TableRead::Names(NameCell::Module { module: ItemKey(ContentId(bytes)) });
             with alloc = alloc {
                 pool.push(read);
@@ -1907,7 +1978,7 @@ mod tests {
         }
         oracle.sort_unstable();
         crate::guarded::dedup_sorted(&mut oracle);
-        let (got, tally) = r.finish_tallied().expect("within cap");
+        let (got, tally) = crate::must_ok(r.finish_tallied(), "within cap");
         assert_eq!(&got[..], &oracle[..]);
         assert_eq!(tally.offered, 640);
         assert_eq!(tally.filtered, 480, "all repeats answered by dense membership");

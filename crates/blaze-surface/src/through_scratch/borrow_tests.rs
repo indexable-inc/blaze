@@ -41,7 +41,7 @@ fn held_agrees(tape: &Tape, held: Held) -> Result<(), Broke> {
 }
 
 fn check_held(tape: &Tape, held: Held) -> Result<(), Broke> using alloc: Alloc<'static> {
-    let count = 2 + tape.below(3, "worlds") as usize;
+    let count = 2 + tape.index(3, "worlds");
     let mut worlds: ScratchVec<'static, ScratchVec<'static, Spec>> = ScratchVec::new_in(alloc);
     for _ in 0..count {
         worlds.push(draw(tape));
@@ -121,14 +121,15 @@ fn found() -> Passed {
 }
 
 /// What one cold walk of `graph` leaves held in a fresh scratch over a counting allocator: the
-/// live bytes, the edge slots' capacity, and the answer.
+/// live bytes, the combined forward and reverse slot capacity, and the answer.
 fn cold(graph: &[Spec]) -> (usize, usize, bool) {
     let counting = Erased::new(Counting::new(heap()));
     let alloc: Alloc<'_> = counting.handle();
     let mut scratch = ThroughScratch::new_in(alloc);
     let got = through_in(&mut Reader::new(graph), Def::module(item(0)), &mut scratch);
     let live = counting.inner().live_bytes();
-    let slots = scratch.capacities()[3];
+    let slots = scratch.edge_slots.capacity() + scratch.rev_edges.capacity();
+    assert_eq!(scratch.capacities()[3], slots);
     (live, slots, got == Ok(Some(found())))
 }
 
@@ -138,7 +139,7 @@ fn cold(graph: &[Spec]) -> (usize, usize, bool) {
 /// hold 0 bytes more than chains of 1; 4x the edges hold only their slots' bytes more), growth
 /// on the warm pass 0`.
 #[test]
-fn the_scratch_copies_no_edge_and_no_chain() {
+fn the_scratch_copies_no_edge_and_no_chain() -> Result<(), core::num::TryFromIntError> {
     let short = ring(1, 1);
     let long = ring(64, 1);
     let many = ring(1, 4);
@@ -146,10 +147,12 @@ fn the_scratch_copies_no_edge_and_no_chain() {
     let (long_bytes, _, long_ok) = cold(&long);
     let (many_bytes, many_slots, many_ok) = cold(&many);
     assert!(short_ok && long_ok && many_ok, "every ring's walk reaches the value");
-    let chain_bytes = long_bytes as i64 - short_bytes as i64;
+    let short_bytes = i64::try_from(short_bytes)?;
+    let chain_bytes = i64::try_from(long_bytes)? - short_bytes;
     assert_eq!(chain_bytes, 0, "a chain 63 modules longer per node holds {chain_bytes} bytes more: a chain is copied");
-    let edge_bytes = many_bytes as i64 - short_bytes as i64;
-    let slot_bytes = (many_slots as i64 - short_slots as i64) * 4;
+    let edge_bytes = i64::try_from(many_bytes)? - short_bytes;
+    let slot_bytes = (i64::try_from(many_slots)? - i64::try_from(short_slots)?)
+        * i64::try_from(core::mem::size_of::<u32>())?;
     assert_eq!(edge_bytes, slot_bytes, "four times the edges hold {edge_bytes} bytes more, their slots {slot_bytes}: an edge is copied");
 
     // One scratch kept across worlds that do not outlive it, and a warm walk allocates nothing.
@@ -173,4 +176,5 @@ fn the_scratch_copies_no_edge_and_no_chain() {
         "through scratch: walks {}, scratches made 1, bytes copied {chain_bytes} (chains of 64 hold {chain_bytes} bytes more than chains of 1; 4x the edges hold only their slots' {slot_bytes} bytes more), growth on the warm pass {growth}",
         scratch.walks()
     );
+    Ok(())
 }

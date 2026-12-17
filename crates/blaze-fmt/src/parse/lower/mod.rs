@@ -20,7 +20,7 @@ use core::cell::RefCell;
 use std::collections::HashMap;
 
 use syntax::view::{self as ra, AstNode, HasGenericArgs as _, HasName as _, HasTypeBounds as _};
-use syntax::{NodeOrToken, SyntaxKind, T, TextRange};
+use syntax::{NodeOrToken, SyntaxKind, TextRange};
 
 use crate::ast::token::{self, Delimiter, Token, TokenKind};
 use crate::ast::tokenstream::{DelimSpan, TokenStream, TokenTree};
@@ -28,6 +28,38 @@ use crate::ast::{self, AttrStyle, DUMMY_NODE_ID, ThinVec};
 use crate::parse::lexer::{self, StripTokens};
 use crate::span::edition::Edition;
 use crate::span::{AttrId, BytePos, Ident, Span, Symbol, kw, sym};
+
+/// Reject these at the tree sink. Typed iterators such as `args()` and `stmts()`
+/// skip children that have no counterpart in the formatter's AST.
+pub(super) fn unsupported_syntax(kind: SyntaxKind) -> bool {
+    // Legacy ergonomic sugars (QUESTION_COLON and F_STRING) are unsupported
+    // in LLM-first blaze-2026.11. Neither has a formatting rule.
+    matches!(
+        kind,
+        SyntaxKind::SPEC_CLAUSE
+            | SyntaxKind::USING_CLAUSE
+            | SyntaxKind::IMPL_DELEGATE
+            | SyntaxKind::MACHINE_DEF
+            | SyntaxKind::REGION_STMT
+            | SyntaxKind::DEFER_EXPR
+            | SyntaxKind::ERRDEFER_EXPR
+            | SyntaxKind::DO_EXPR
+            | SyntaxKind::WITH_EXPR
+            | SyntaxKind::IN_REGION_TYPE
+            | SyntaxKind::REFINED_TYPE
+            | SyntaxKind::UNION_TYPE
+            | SyntaxKind::RECORD_TYPE
+            | SyntaxKind::REGEX_PAT
+            | SyntaxKind::COMPTIME_KW
+            | SyntaxKind::INLINE_KW
+            | SyntaxKind::SPEC_KW
+            | SyntaxKind::PROOF_KW
+            | SyntaxKind::GHOST_KW
+            | SyntaxKind::QUESTION_COLON
+            | SyntaxKind::REGEX_STRING
+            | SyntaxKind::F_STRING
+    )
+}
 
 /// A delimited token tree found by the position of its opening delimiter.
 #[derive(Clone)]
@@ -153,7 +185,7 @@ impl<'a> Lower<'a> {
     fn node_span(&self, node: ra::Node<'_>, first: Option<ra::Token<'_>>) -> Span {
         match (first, last_token(node)) {
             (Some(first), Some(last)) => self.tsp(first).to(self.tsp(last)),
-            _ => self.sp(TextRange::empty(node.text_range().start())),
+            (None, _) | (Some(_), None) => self.sp(TextRange::empty(node.text_range().start())),
         }
     }
 
@@ -225,7 +257,7 @@ impl<'a> Lower<'a> {
                     },
                     _,
                 )) if stream.len() == 1 => *lit,
-                _ => {
+                Some(TokenTree::Token(..) | TokenTree::Delimited(..)) | None => {
                     self.unsupported(span, "a literal rustc lexes as several tokens");
                     token::Lit::new(
                         token::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed()),
@@ -262,11 +294,15 @@ impl<'a> Lower<'a> {
                 delim: d.delim,
                 tokens: d.tokens,
             },
-            None => ast::DelimArgs {
-                dspan: DelimSpan::from_single(self.sp(tt.syntax().text_range())),
-                delim: Delimiter::Parenthesis,
-                tokens: TokenStream::default(),
-            },
+            None => {
+                let span = self.sp(tt.syntax().text_range());
+                self.unsupported(span, "a token tree without a paired opening delimiter");
+                ast::DelimArgs {
+                    dspan: DelimSpan::from_single(span),
+                    delim: Delimiter::Parenthesis,
+                    tokens: TokenStream::default(),
+                }
+            }
         }
     }
 
@@ -285,12 +321,22 @@ impl<'a> Lower<'a> {
     fn attrs(&self, node: ra::Node<'_>, style: AttrStyle) -> ast::AttrVec {
         node.children()
             .filter_map(ra::AnyAttr::cast)
+            // Lowering a value can visit nested attributes. Only do it for the
+            // owner that will actually keep this attribute.
+            .filter(|any| any.kind().is_inner() == (style == AttrStyle::Inner))
             .filter_map(|any| self.attr(any))
-            .filter(|attr| attr.style == style)
             .collect()
     }
 
     pub(crate) fn attr(&self, any: ra::AnyAttr<'_>) -> Option<ast::Attribute> {
+        let attr = self.lower_attr(any);
+        if attr.is_none() {
+            self.unsupported(self.sp(any.syntax().text_range()), "an incomplete attribute");
+        }
+        attr
+    }
+
+    fn lower_attr(&self, any: ra::AnyAttr<'_>) -> Option<ast::Attribute> {
         match any {
             ra::AnyAttr::DocComment(doc) => {
                 let token = doc.syntax().first_token()?;
@@ -335,7 +381,7 @@ impl<'a> Lower<'a> {
             AttrStyle::Outer
         };
         let span = self.sp(node.text_range());
-        let Some(open) = node.child_token(T!['[']) else {
+        let Some(open) = node.child_token(SyntaxKind::L_BRACK) else {
             self.unsupported(span, "an attribute without brackets");
             return None;
         };
@@ -355,22 +401,32 @@ impl<'a> Lower<'a> {
         attr: ra::Attr<'_>,
         span: Span,
     ) -> Option<ast::AttrItem> {
-        let tts: Vec<&TokenTree> = tokens.iter().collect();
         let mut i = 0;
-        let lo = tts.first().map(|tt| tt.span())?;
-        let mut unsafety = ast::Safety::Default;
-        let mut inner: Vec<&TokenTree> = tts.clone();
-        if let Some(TokenTree::Token(t, _)) = tts.first()
-            && t.is_keyword(kw::Unsafe)
-            && let Some(TokenTree::Delimited(_, _, Delimiter::Parenthesis, stream)) = tts.get(1)
-        {
-            unsafety = ast::Safety::Unsafe(t.span);
-            inner = stream.iter().collect();
-        }
-        let path = self.token_path(&inner, &mut i, span)?;
+        let first = tokens.get(0)?;
+        let lo = first.span();
+        let (unsafety, inner) = match first {
+            TokenTree::Token(t, _) if t.is_keyword(kw::Unsafe) => {
+                let Some(TokenTree::Delimited(_, _, Delimiter::Parenthesis, stream)) = tokens.get(1)
+                else {
+                    self.unsupported(span, "an unsafe attribute without parentheses");
+                    return None;
+                };
+                if tokens.len() != 2 {
+                    self.unsupported(span, "extra tokens after an unsafe attribute");
+                    return None;
+                }
+                (ast::Safety::Unsafe(t.span), stream)
+            }
+            TokenTree::Token(..) | TokenTree::Delimited(..) => (ast::Safety::Default, tokens),
+        };
+        let path = self.token_path(inner, &mut i, span)?;
         let args = match inner.get(i) {
             None => ast::AttrArgs::Empty,
             Some(TokenTree::Delimited(dspan, _, delim, stream)) => {
+                if i + 1 != inner.len() {
+                    self.unsupported(span, "extra tokens after attribute arguments");
+                    return None;
+                }
                 ast::AttrArgs::Delimited(ast::DelimArgs {
                     dspan: *dspan,
                     delim: *delim,
@@ -388,6 +444,13 @@ impl<'a> Lower<'a> {
                     self.unsupported(span, "an attribute value rust-analyzer did not parse");
                     return None;
                 };
+                let value = self.nsp_with_attrs(expr.syntax());
+                if inner.get(i + 1)?.span().lo() != value.lo()
+                    || inner.get(inner.len() - 1)?.span().hi() != value.hi()
+                {
+                    self.unsupported(span, "an attribute value with unmatched tokens");
+                    return None;
+                }
                 ast::AttrArgs::Eq {
                     eq_span,
                     expr: self.expr(expr),
@@ -398,7 +461,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
         };
-        let hi = tts.last().map(|tt| tt.span())?;
+        let hi = tokens.get(tokens.len() - 1)?.span();
         Some(ast::AttrItem {
             unsafety,
             path,
@@ -408,34 +471,33 @@ impl<'a> Lower<'a> {
     }
 
     /// A module-style path read from tokens, as attribute and macro paths are.
-    fn token_path(&self, tts: &[&TokenTree], i: &mut usize, span: Span) -> Option<ast::Path> {
+    fn token_path(&self, tts: &TokenStream, i: &mut usize, span: Span) -> Option<ast::Path> {
         let mut segments = ThinVec::new();
         let start = *i;
-        if let Some(TokenTree::Token(t, _)) = tts.get(*i)
-            && t.kind == token::PathSep
-        {
-            segments.push(ast::PathSegment::path_root(t.span.shrink_to_lo()));
+        if let Some(TokenTree::Token(t, _)) = tts.get(*i) {
+            if t.kind == token::PathSep {
+                segments.push(ast::PathSegment::path_root(t.span.shrink_to_lo()));
+                *i += 1;
+            }
+        }
+        loop {
+            let ident = match tts.get(*i) {
+                Some(TokenTree::Token(t, _)) => t.ident(),
+                Some(TokenTree::Delimited(..)) | None => None,
+            };
+            let Some((ident, _)) = ident else {
+                self.unsupported(span, "an attribute missing a path segment");
+                return None;
+            };
+            segments.push(ast::PathSegment::from_ident(ident));
+            *i += 1;
+            if !matches!(tts.get(*i), Some(TokenTree::Token(t, _)) if t.kind == token::PathSep) {
+                break;
+            }
             *i += 1;
         }
-        while let Some(TokenTree::Token(t, _)) = tts.get(*i) {
-            match t.ident() {
-                Some((ident, _)) => {
-                    segments.push(ast::PathSegment::from_ident(ident));
-                    *i += 1;
-                }
-                None => break,
-            }
-            match tts.get(*i) {
-                Some(TokenTree::Token(t, _)) if t.kind == token::PathSep => *i += 1,
-                _ => break,
-            }
-        }
-        if segments.is_empty() || *i == start {
-            self.unsupported(span, "an attribute without a path");
-            return None;
-        }
-        let lo = tts[start].span();
-        let hi = tts[*i - 1].span();
+        let lo = tts.get(start)?.span();
+        let hi = tts.get(*i - 1)?.span();
         Some(ast::Path {
             span: lo.to(hi),
             segments,
@@ -443,6 +505,14 @@ impl<'a> Lower<'a> {
     }
 
     // ---- paths ----
+
+    fn plain_path(&self, path: ra::Path<'_>) -> ast::Path {
+        let (qself, path) = self.path(path);
+        if qself.is_some() {
+            self.unsupported(path.span, "a qualified self in a plain path");
+        }
+        path
+    }
 
     /// A path, flattened from rust-analyzer's qualifier chain (rustc's `parse_path` and
     /// `parse_qpath`).
@@ -463,6 +533,9 @@ impl<'a> Lower<'a> {
         let mut segments = ThinVec::new();
         let mut qself = None;
         for (n, p) in chain.enumerate() {
+            if let Some(dot) = p.syntax().child_token(SyntaxKind::DOT) {
+                self.unsupported(self.tsp(dot), "a field projection in a type path");
+            }
             let Some(seg) = p.segment() else {
                 self.unsupported(span, "a path segment rust-analyzer did not parse");
                 continue;
@@ -495,7 +568,7 @@ impl<'a> Lower<'a> {
                 };
                 let path_span = match trait_path {
                     Some(trait_path) => {
-                        let (_, trait_path) = self.path(trait_path);
+                        let trait_path = self.plain_path(trait_path);
                         let path_span = trait_path.span;
                         segments.extend(trait_path.segments);
                         path_span
@@ -529,7 +602,7 @@ impl<'a> Lower<'a> {
         let args = if let Some(list) = seg.generic_arg_list() {
             Some(Box::new(self.angle_args(list)))
         } else if let Some(list) = seg.parenthesized_arg_list() {
-            Some(Box::new(self.paren_args(ident, list, seg.ret_type())))
+            Some(Box::new(self.paren_args(ident, list, seg.ret_type(), seg.effect_row())))
         } else if let Some(rts) = seg.return_type_syntax() {
             let span = self.nsp(rts.syntax());
             Some(Box::new(ast::GenericArgs::ParenthesizedElided(span)))
@@ -549,7 +622,7 @@ impl<'a> Lower<'a> {
         let hi = list.r_angle_token().map(|t| self.tsp(t));
         let span = match (lo, hi) {
             (Some(lo), Some(hi)) => lo.to(hi),
-            _ => self.nsp(list.syntax()),
+            (None, _) | (Some(_), None) => self.nsp(list.syntax()),
         };
         let args = list.generic_args().map(|arg| self.angle_arg(arg)).collect();
         ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs { span, args })
@@ -595,8 +668,11 @@ impl<'a> Lower<'a> {
         };
         let gen_args = if let Some(list) = a.generic_arg_list() {
             Some(self.angle_args(list))
-        } else if let Some(params) = a.param_list() {
-            Some(self.paren_args_from_params(ident, params, a.ret_type()))
+        } else if let Some(list) = a.syntax().children().find_map(ra::ParenthesizedArgList::cast) {
+            // The path grammar emits a PARENTHESIZED_ARG_LIST for `Item(T): Bound`,
+            // not the PARAM_LIST sought by AssocTypeArg::param_list.
+            let effects = a.syntax().children().find_map(ra::EffectRow::cast);
+            Some(self.paren_args(ident, list, a.ret_type(), effects))
         } else {
             a.return_type_syntax()
                 .map(|rts| ast::GenericArgs::ParenthesizedElided(self.nsp(rts.syntax())))
@@ -642,59 +718,43 @@ impl<'a> Lower<'a> {
         ident: Ident,
         list: ra::ParenthesizedArgList<'_>,
         ret: Option<ra::RetType<'_>>,
+        effects: Option<ra::EffectRow<'_>>,
     ) -> ast::GenericArgs {
         let inputs_span = match (list.l_paren_token(), list.r_paren_token()) {
             (Some(l), Some(r)) => self.tsp(l).to(self.tsp(r)),
-            _ => self.nsp(list.syntax()),
+            (None, _) | (Some(_), None) => self.nsp(list.syntax()),
         };
         let inputs = list
             .type_args()
-            .filter_map(|arg| arg.ty())
-            .map(|ty| {
-                let ty = self.ty(ty);
+            .map(|arg| {
+                let ty = match arg.ty() {
+                    Some(ty) => self.ty(ty),
+                    None => {
+                        self.unsupported(inputs_span, "a function trait argument without a type");
+                        self.ty_err(inputs_span)
+                    }
+                };
                 self.typed_param(None, ThinVec::new(), ty.span, ty, false)
             })
             .collect();
-        self.parenthesized_args(ident, inputs, inputs_span, ret)
-    }
-
-    fn paren_args_from_params(
-        &self,
-        ident: Ident,
-        params: ra::ParamList<'_>,
-        ret: Option<ra::RetType<'_>>,
-    ) -> ast::GenericArgs {
-        let inputs_span = match (params.l_paren_token(), params.r_paren_token()) {
-            (Some(l), Some(r)) => self.tsp(l).to(self.tsp(r)),
-            _ => self.nsp(params.syntax()),
-        };
-        let inputs = params.params().map(|p| self.param(p)).collect();
-        self.parenthesized_args(ident, inputs, inputs_span, ret)
-    }
-
-    fn parenthesized_args(
-        &self,
-        ident: Ident,
-        inputs: ThinVec<ast::Param>,
-        inputs_span: Span,
-        ret: Option<ra::RetType<'_>>,
-    ) -> ast::GenericArgs {
         let output = self.ret_ty(ret, inputs_span);
-        let hi = match &output {
-            ast::FnRetTy::Ty(ty) => ty.span,
-            ast::FnRetTy::Default(_) => inputs_span,
-        };
+        let effects = effects.map(|row| self.effect_row(row));
+        let hi = effects.as_ref().map_or(output.span(), |row| row.span);
         ast::GenericArgs::Parenthesized(ast::ParenthesizedArgs {
             span: ident.span.to(hi),
             inputs,
             inputs_span,
             output,
+            effects,
         })
     }
 
     /// `-> T`, or rustc's `FnRetTy::Default(self.prev_token.span.shrink_to_hi())`: empty, right
     /// after the parameters.
     pub(crate) fn ret_ty(&self, ret: Option<ra::RetType<'_>>, params_span: Span) -> ast::FnRetTy {
+        if let Some(pat) = ret.and_then(|r| r.pat()) {
+            self.unsupported(self.nsp(pat.syntax()), "a named return value");
+        }
         match ret.and_then(|r| r.ty()) {
             Some(ty) => ast::FnRetTy::Ty(self.ty(ty)),
             None => {
@@ -740,7 +800,7 @@ impl<'a> Lower<'a> {
             Some(inner) => match inner.path() {
                 Some(path) => {
                     let shorthand = inner.in_token().is_none();
-                    let (_, path) = self.path(path);
+                    let path = self.plain_path(path);
                     ast::VisibilityKind::Restricted {
                         path: Box::new(path),
                         id: DUMMY_NODE_ID,
@@ -948,10 +1008,16 @@ impl<'a> Lower<'a> {
                 "a function without parameters rust-analyzer could parse",
             );
             return ast::FnDecl {
+                effects: None,
                 inputs: ThinVec::new(),
                 output: ast::FnRetTy::Default(owner),
             };
         };
+        // The grammar can abandon its first parameter marker at ')', leaving
+        // attributes directly on the list where params() would skip them.
+        if let Some(attr) = params.syntax().children().find_map(ra::AnyAttr::cast) {
+            self.unsupported(self.sp(attr.syntax().text_range()), "an attribute without a parameter");
+        }
         let mut inputs = ThinVec::new();
         if let Some(sp) = params.self_param() {
             inputs.push(self.self_param(sp));
@@ -961,12 +1027,15 @@ impl<'a> Lower<'a> {
         }
         let params_span = self.nsp(params.syntax());
         let output = self.ret_ty(ret, params_span);
-        ast::FnDecl { inputs, output }
+        ast::FnDecl { inputs, output, effects: None }
     }
 
     /// rustc's `parse_param_general`: the span starts before the parameter's attributes.
     pub(crate) fn param(&self, p: ra::Param<'_>) -> ast::Param {
         let span = self.nsp_with_attrs(p.syntax());
+        if p.syntax().child_token(SyntaxKind::L_CURLY).is_some() {
+            self.unsupported(span, "a field view on a parameter");
+        }
         let attrs = self.outer_attrs(p.syntax());
         let (ty, has_const_keyword) = match (p.dotdotdot_token(), p.ty()) {
             (Some(dots), None) => {
@@ -985,7 +1054,7 @@ impl<'a> Lower<'a> {
                         self.ty_err(span)
                     }
                 };
-                (ty, p.syntax().child_token(T![const]).is_some())
+                (ty, p.syntax().child_token(SyntaxKind::CONST_KW).is_some())
             }
         };
         self.typed_param(p.pat(), attrs, span, ty, has_const_keyword)
@@ -1023,6 +1092,9 @@ impl<'a> Lower<'a> {
     fn self_param(&self, sp: ra::SelfParam<'_>) -> ast::Param {
         let attrs = self.outer_attrs(sp.syntax());
         let all = self.nsp(sp.syntax());
+        if sp.syntax().child_token(SyntaxKind::L_CURLY).is_some() {
+            self.unsupported(all, "a field view on a receiver");
+        }
         let self_tok = sp.name().and_then(|n| n.syntax().first_token());
         let eself_ident = match self_tok {
             Some(t) => Ident::new(kw::SelfLower, self.tsp(t)),
@@ -1076,7 +1148,7 @@ impl<'a> Lower<'a> {
                 .collect();
             return ast::GenericBound::Use(args, span);
         }
-        let parens = if b.syntax().child_token(T!['(']).is_some() {
+        let parens = if b.syntax().child_token(SyntaxKind::L_PAREN).is_some() {
             ast::Parens::Yes
         } else {
             ast::Parens::No
@@ -1106,11 +1178,16 @@ impl<'a> Lower<'a> {
         };
         let polarity = if let Some(q) = b.question_mark_token() {
             ast::BoundPolarity::Maybe(self.tsp(q))
+        } else if let Some(bang) = b.excl_token() {
+            ast::BoundPolarity::Negative(self.tsp(bang))
         } else {
             ast::BoundPolarity::Positive
         };
         let path = match b.ty() {
-            Some(ra::Type::PathType(pt)) => self.opt_path(pt.path(), span).1,
+            Some(ra::Type::PathType(pt)) => match pt.path() {
+                Some(path) => self.plain_path(path),
+                None => self.err_path(span),
+            },
             Some(other) => {
                 self.unsupported(self.nsp(other.syntax()), "a bound that is not a trait path");
                 self.err_path(span)
@@ -1164,7 +1241,13 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn mac_call(&self, mc: ra::MacroCall<'_>) -> Box<ast::MacCall> {
         let span = self.nsp(mc.syntax());
-        let path = self.opt_path(mc.path(), span).1;
+        if mc.syntax().child_token(SyntaxKind::SLASH).is_some() {
+            self.unsupported(span, "invalid effect row after the return type");
+        }
+        let path = match mc.path() {
+            Some(path) => self.plain_path(path),
+            None => self.err_path(span),
+        };
         let args = match mc.token_tree() {
             Some(tt) => Box::new(self.delim_args(tt)),
             None => {
@@ -1220,16 +1303,14 @@ pub(crate) fn last_token(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
 /// leading its first child: rust-analyzer may hang a statement's attributes on the innermost
 /// expression of a method chain, where rustc's span leaves them out.
 pub(crate) fn first_token_after_attrs(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
-    for child in node.children_with_tokens() {
+    let mut walk = node.preorder_with_tokens();
+    while let Some(event) = walk.next() {
+        let syntax::WalkEvent::Enter(child) = event else { continue };
         match child {
             NodeOrToken::Token(t) if is_trivia(t.kind()) => continue,
             NodeOrToken::Token(t) => return Some(t),
-            NodeOrToken::Node(n) if is_attr_node(n.kind()) => continue,
-            NodeOrToken::Node(n) => {
-                if let Some(t) = first_token_after_attrs(n) {
-                    return Some(t);
-                }
-            }
+            NodeOrToken::Node(n) if n != node && is_attr_node(n.kind()) => walk.skip_subtree(),
+            NodeOrToken::Node(_) => {}
         }
     }
     None

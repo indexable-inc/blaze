@@ -44,7 +44,7 @@ use super::core::{
 };
 use super::settings::Settings;
 use super::test_root;
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 const PAYLOAD_TAG: Tag = Tag(1);
 /// A future/foreign blaze version's reserved root tag outside `ReservedTag::ALL` (`reach_of` == `Opaque`).
@@ -119,7 +119,7 @@ fn broke(why: IssueBroken) -> Broken<IssueBroken> {
 }
 
 fn dir() -> FileName {
-    FileName::new(DIR_NAME).expect("dir name")
+    must_some(FileName::new(DIR_NAME), "dir name")
 }
 
 fn key_of(id: u32) -> Key {
@@ -130,7 +130,7 @@ fn payload_of(id: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let seed = id.wrapping_mul(2654435761);
     for i in 0..len {
-        out.push(((seed.wrapping_add(i as u32 * 31)) & 0xff) as u8);
+        out.push(((seed.wrapping_add(must_ok(u32::try_from(i), "payload index fits in u32") * 31)) & 0xff).to_le_bytes()[0]);
     }
     out
 }
@@ -246,7 +246,7 @@ fn verify_oracle(
         match reach_of(got_root.tag) {
             TagReach::Indexes => {
                 for idx_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&raw) = idx_chunk.first_chunk::<32>() else { continue };
+                    let Some(&raw) = crate::prefix::<32>(idx_chunk) else { continue };
                     let idx_key = Key(ContentId(raw));
                     let Some(got_idx) = reader.get(&idx_key) else {
                         return Err(broke(IssueBroken::DanglingIndex { step, root: name, index: idx_key.0 }));
@@ -255,30 +255,30 @@ fn verify_oracle(
                         return Err(broke(IssueBroken::BadIndexTag { step, root: name, index: idx_key.0, tag: got_idx.tag }));
                     }
                     for rec_chunk in got_idx.bytes.chunks_exact(32) {
-                        let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                        let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                         let rec_key = Key(ContentId(rec_raw));
                         let Some(got_rec) = reader.get(&rec_key) else {
                             return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
                         };
-                        if let Some((id, expected)) = model.get(&rec_raw)
-                            && got_rec.bytes != expected.as_slice()
-                        {
-                            return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                        if let Some((id, expected)) = model.get(&rec_raw) {
+                            if got_rec.bytes != expected.as_slice() {
+                                return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                            }
                         }
                     }
                 }
             }
             TagReach::RootKeys => {
                 for rec_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                    let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                     let rec_key = Key(ContentId(rec_raw));
                     let Some(got_rec) = reader.get(&rec_key) else {
                         return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
                     };
-                    if let Some((id, expected)) = model.get(&rec_raw)
-                        && got_rec.bytes != expected.as_slice()
-                    {
-                        return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                    if let Some((id, expected)) = model.get(&rec_raw) {
+                        if got_rec.bytes != expected.as_slice() {
+                            return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                        }
                     }
                 }
             }
@@ -345,9 +345,7 @@ fn settle_cut(
             if store.owns(c.tag) {
                 store.complete(c, wall, effects);
                 seen = seen.saturating_add(1);
-                if let Some(limit) = cut_after
-                    && seen >= limit
-                {
+                if cut_after.is_some_and(|limit| seen >= limit) {
                     return Ok(false);
                 }
             }
@@ -370,12 +368,14 @@ fn recover_unroot_holed(
     let mut recovered = open_proc(sim, next_id, boot, durable, u64::MAX, true, plant, root)?;
     let had_lost = !recovered.report().lost.is_empty();
     if had_lost {
-        let holed = recovered.holed_roots();
-        if !holed.is_empty() {
-            for name in holed.iter() {
-                recovered.unroot(name);
+        with alloc = blaze_own::Alloc::of(root) {
+            let holed = recovered.holed_roots();
+            if !holed.is_empty() {
+                for name in holed.iter() {
+                    recovered.unroot(name);
+                }
+                commit_ok(sim, &mut recovered, "unroot holed fate groups")?;
             }
-            commit_ok(sim, &mut recovered, "unroot holed fate groups")?;
         }
     }
     Ok(had_lost)
@@ -433,7 +433,7 @@ fn run_enospc_commit_case(tape: &Tape, root_before_segment: bool, core_plant: Pl
         2 => 2_048,
         3 => 16_384,
         4 => 64_000,
-        _ => 128_000,
+        5.. => 128_000,
     };
     sim.fill(dir(), room);
 
@@ -784,10 +784,12 @@ fn run_concurrent_and_cross_version_gc_case(
                     break;
                 }
             };
-            if whole && let Err(why) = writer_a.map_all_for_maintenance(w, &mut effects) {
-                bstd::error::ignored(why, Ignore::RefusedCommit);
-                map_refused = true;
-                break;
+            if whole {
+                if let Err(why) = writer_a.map_all_for_maintenance(w, &mut effects) {
+                    bstd::error::ignored(why, Ignore::RefusedCommit);
+                    map_refused = true;
+                    break;
+                }
             }
             if !settle_cut(&mut sim, &mut writer_a, &mut effects, None, "map commit roots")? {
                 map_refused = true;
@@ -798,11 +800,11 @@ fn run_concurrent_and_cross_version_gc_case(
             }
         }
     }
-    if !map_refused
-        && let Err(why) = commit_ok(&mut sim, &mut writer_a, "writer_a commit v2")
-    {
-        // A clean commit refusal (e.g. `SweptUnder` / `RootGone`) is sound; a dangling root is not.
-        bstd::error::ignored(why, Ignore::RefusedCommit);
+    if !map_refused {
+        if let Err(why) = commit_ok(&mut sim, &mut writer_a, "writer_a commit v2") {
+            // A clean commit refusal (e.g. `SweptUnder` / `RootGone`) is sound; a dangling root is not.
+            bstd::error::ignored(why, Ignore::RefusedCommit);
+        }
     }
     let _ = (k_r0_leaf, k_r1_leaf);
 

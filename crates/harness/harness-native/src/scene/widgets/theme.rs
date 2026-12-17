@@ -1,18 +1,18 @@
 //! `hn::Theme` role table: tones, metrics, springs, and feel parameters (ported from `scene/widgets/theme.flecs`).
 
 use crate::look::{FoldIn, MentionLook, PaneDrag, PickFeel, SideDrag};
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Padding, Size, Sizing};
-use harness_native_ui_look_api::Fill;
 use harness_native_ui_motion_api::{Motion, Pace};
 use harness_native_ui_timeline_api::{Ease, GlyphsArrive};
 
 fn bind_role_fill(w: WorldRef<'_>, theme: EntityView<'_>, role: &'static str, token: &'static str) {
-    theme.child(role).set(w.var::<Fill>(token));
+    theme.child(role).set(tone(w, token));
     let path = format!("hn::Theme::{role}");
     w.on_var_changed(token, move |w| {
         if let Some(e) = w.try_lookup(&path) {
-            e.set(w.var::<Fill>(token));
+            e.set(tone(w, token));
         }
     });
 }
@@ -70,103 +70,103 @@ pub fn build(w: WorldRef<'_>) {
     }
 
     // Scalar metrics encoded as Size.
-    fixed_w(theme, "archive_after", w.var::<f32>("archive_after_s"));
-    fixed_w(theme, "chat_working_breath_at", w.var::<f32>("chat_working_breath"));
+    fixed_w(theme, "archive_after", tok(w, "archive_after_s"));
+    fixed_w(theme, "chat_working_breath_at", tok(w, "chat_working_breath"));
     theme.child("work_bar").set(Size {
-        w: Sizing::fixed(w.var::<f32>("work_bar_share")),
-        h: Sizing::fixed(w.var::<f32>("work_bar_period")),
+        w: Sizing::fixed(tok(w, "work_bar_share")),
+        h: Sizing::fixed(tok(w, "work_bar_period")),
     });
-    fixed_w(theme, "chat_activity_air", w.var::<f32>("chat_activity_below"));
-    fixed_w(theme, "tree_linger_for", w.var::<f32>("tree_linger_s"));
-    fixed_w(theme, "archive_done_after", w.var::<f32>("archive_done_after_s"));
-    fixed_w(theme, "indent", w.var::<f32>("indent_step"));
-    fixed_w(theme, "row_inset", w.var::<f32>("row_pad"));
-    fixed_w(theme, "disclose", w.var::<f32>("disclose_w"));
+    fixed_w(theme, "chat_activity_air", tok(w, "chat_activity_below"));
+    fixed_w(theme, "tree_linger_for", tok(w, "tree_linger_s"));
+    fixed_w(theme, "archive_done_after", tok(w, "archive_done_after_s"));
+    fixed_w(theme, "indent", tok(w, "indent_step"));
+    fixed_w(theme, "row_inset", tok(w, "row_pad"));
+    fixed_w(theme, "disclose", tok(w, "disclose_w"));
 
-    let badge_pad = w.var::<f32>("badge_pad");
+    let badge_pad = tok(w, "badge_pad");
     theme.child("badge_on").set(Padding { l: badge_pad, r: badge_pad, t: 0.0, b: 0.0 });
 
     // Springs (note: `sidebar` also holds `Fill` from above).
-    theme.child("breath").set(Motion { omega: w.var::<f32>("breath_omega"), zeta: w.var::<f32>("breath_zeta") });
-    theme.child("turn").set(Motion { omega: w.var::<f32>("turn_omega"), zeta: w.var::<f32>("turn_zeta") });
-    theme.child("sidebar").set(Motion { omega: w.var::<f32>("sidebar_omega"), zeta: w.var::<f32>("sidebar_zeta") });
-    theme.child("lights").set(Motion { omega: w.var::<f32>("lights_omega"), zeta: w.var::<f32>("lights_zeta") });
+    theme.child("breath").set(Motion { omega: tok(w, "breath_omega"), zeta: tok(w, "breath_zeta") });
+    theme.child("turn").set(Motion { omega: tok(w, "turn_omega"), zeta: tok(w, "turn_zeta") });
+    theme.child("sidebar").set(Motion { omega: tok(w, "sidebar_omega"), zeta: tok(w, "sidebar_zeta") });
+    theme.child("lights").set(Motion { omega: tok(w, "lights_omega"), zeta: tok(w, "lights_zeta") });
 
-    fixed_w(theme, "chat_list_nest", w.var::<f32>("chat_list_nest_w"));
-    fixed_w(theme, "chat_attach_tall", w.var::<f32>("chat_attach_h"));
-    fixed_w(theme, "chat_attach_wide", w.var::<f32>("chat_attach_max_w"));
-    fixed_w(theme, "chat_sent_tall", w.var::<f32>("chat_sent_h"));
-    fixed_w(theme, "inline_peek_dwell", w.var::<f32>("inline_peek_dwell_s"));
-    fixed_w(theme, "inline_peek_lines", w.var::<f32>("inline_peek_lines_n"));
-    fixed_w(theme, "inline_peek_entries", w.var::<f32>("inline_peek_entries_n"));
+    fixed_w(theme, "chat_list_nest", tok(w, "chat_list_nest_w"));
+    fixed_w(theme, "chat_attach_tall", tok(w, "chat_attach_h"));
+    fixed_w(theme, "chat_attach_wide", tok(w, "chat_attach_max_w"));
+    fixed_w(theme, "chat_sent_tall", tok(w, "chat_sent_h"));
+    fixed_w(theme, "inline_peek_dwell", tok(w, "inline_peek_dwell_s"));
+    fixed_w(theme, "inline_peek_lines", tok(w, "inline_peek_lines_n"));
+    fixed_w(theme, "inline_peek_entries", tok(w, "inline_peek_entries_n"));
 
     theme
         .child("chat_stream")
-        .set(Motion { omega: w.var::<f32>("chat_follow_omega"), zeta: w.var::<f32>("chat_follow_zeta") })
-        .set(Size { w: Sizing::fixed(w.var::<f32>("chat_follow_far")), h: Sizing::fixed(1.0) })
+        .set(Motion { omega: tok(w, "chat_follow_omega"), zeta: tok(w, "chat_follow_zeta") })
+        .set(Size { w: Sizing::fixed(tok(w, "chat_follow_far")), h: Sizing::fixed(1.0) })
         .set(GlyphsArrive {
-            dur: w.var::<f32>("chat_glyph_dur"),
-            by: w.var::<f32>("chat_glyph_rise"),
+            dur: tok(w, "chat_glyph_dur"),
+            by: tok(w, "chat_glyph_rise"),
             ease: Ease::Out,
             born: 0.0,
         })
         .set(Pace {
-            lag: w.var::<f32>("chat_pace_lag"),
-            min: w.var::<f32>("chat_pace_min"),
-            max: w.var::<f32>("chat_pace_max"),
-            most: w.var::<f32>("chat_pace_most"),
+            lag: tok(w, "chat_pace_lag"),
+            min: tok(w, "chat_pace_min"),
+            max: tok(w, "chat_pace_max"),
+            most: tok(w, "chat_pace_most"),
         });
 
     theme.child("side_drag").set(SideDrag {
-        min: w.var::<f32>("side_min"),
-        max: w.var::<f32>("side_max"),
-        latch: w.var::<f32>("side_latch"),
-        give: w.var::<f32>("side_give"),
-        soft: w.var::<f32>("side_soft"),
-        rearm: w.var::<f32>("side_rearm"),
-        grab: w.var::<f32>("side_grab"),
-        reach: w.var::<f32>("side_reach"),
-        keep: w.var::<f32>("side_keep"),
+        min: tok(w, "side_min"),
+        max: tok(w, "side_max"),
+        latch: tok(w, "side_latch"),
+        give: tok(w, "side_give"),
+        soft: tok(w, "side_soft"),
+        rearm: tok(w, "side_rearm"),
+        grab: tok(w, "side_grab"),
+        reach: tok(w, "side_reach"),
+        keep: tok(w, "side_keep"),
     });
 
     theme.child("web_drag").set(PaneDrag {
-        min: w.var::<f32>("web_pane_min"),
-        max: w.var::<f32>("web_pane_max"),
-        grab: w.var::<f32>("web_grab"),
-        keep: w.var::<f32>("web_keep"),
+        min: tok(w, "web_pane_min"),
+        max: tok(w, "web_pane_max"),
+        grab: tok(w, "web_grab"),
+        keep: tok(w, "web_keep"),
     });
 
     theme.child("window_back").set(Motion {
-        omega: w.var::<f32>("window_back_omega"),
-        zeta: w.var::<f32>("window_back_zeta"),
+        omega: tok(w, "window_back_omega"),
+        zeta: tok(w, "window_back_zeta"),
     });
 
     theme.child("chat_pick").set(PickFeel {
-        step: w.var::<f32>("chat_pick_swipe_step"),
-        commit: w.var::<f32>("chat_pick_commit_secs"),
-        word: w.var::<f32>("chat_pick_word_secs"),
+        step: tok(w, "chat_pick_swipe_step"),
+        commit: tok(w, "chat_pick_commit_secs"),
+        word: tok(w, "chat_pick_word_secs"),
     });
 
-    let preview_w = w.var::<f32>("chat_mention_preview_w");
-    let preview_h = w.var::<f32>("chat_mention_preview_h");
-    let preview_pad = w.var::<f32>("chat_mention_preview_pad");
-    let line_peek_meta = w.var::<f32>("line_peek_meta");
-    let inline_peek_gap = w.var::<f32>("inline_peek_gap");
+    let preview_w = tok(w, "chat_mention_preview_w");
+    let preview_h = tok(w, "chat_mention_preview_h");
+    let preview_pad = tok(w, "chat_mention_preview_pad");
+    let line_peek_meta = tok(w, "line_peek_meta");
+    let inline_peek_gap = tok(w, "inline_peek_gap");
     theme.child("chat_mention").set(MentionLook {
-        cols: w.var::<i32>("chat_mention_cols_n") as u32,
-        line: w.var::<f32>("line_chat_code"),
-        entry: w.var::<f32>("line_peek_entry") + w.var::<f32>("inline_peek_entry_gap"),
+        cols: u32::try_from(tok_i32(w, "chat_mention_cols_n")).unwrap_or(0),
+        line: tok(w, "line_chat_code"),
+        entry: tok(w, "line_peek_entry") + tok(w, "inline_peek_entry_gap"),
         image_w: preview_w - 2.0 * preview_pad,
         image_h: preview_h - 2.0 * preview_pad - line_peek_meta - inline_peek_gap,
     });
 
     theme
         .child("tree_fold")
-        .set(Motion { omega: w.var::<f32>("tree_fold_omega"), zeta: w.var::<f32>("tree_fold_zeta") })
-        .set(FoldIn { lead: w.var::<f32>("tree_fold_lead"), rise: w.var::<f32>("tree_fold_rise") });
+        .set(Motion { omega: tok(w, "tree_fold_omega"), zeta: tok(w, "tree_fold_zeta") })
+        .set(FoldIn { lead: tok(w, "tree_fold_lead"), rise: tok(w, "tree_fold_rise") });
 
     theme
         .child("tree_scroll")
-        .set(Motion { omega: w.var::<f32>("tree_glide_omega"), zeta: w.var::<f32>("tree_glide_zeta") })
-        .set(Size { w: Sizing::fixed(w.var::<f32>("tree_reveal_margin")), h: Sizing::fixed(1.0) });
+        .set(Motion { omega: tok(w, "tree_glide_omega"), zeta: tok(w, "tree_glide_zeta") })
+        .set(Size { w: Sizing::fixed(tok(w, "tree_reveal_margin")), h: Sizing::fixed(1.0) });
 }

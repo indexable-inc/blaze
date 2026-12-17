@@ -1,0 +1,112 @@
+{
+  "crate": "blaze-frost",
+  "edition_2026_11_ready": true,
+  "status": "dirty",
+  "wave": 5,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Prevent FROST DKG threshold degradation by validating combined commitments and participant verification shares before round-two release",
+      "mechanism": "Validated combined polynomial commitments and per-participant verification shares prior to releasing round-two secret shares, rejected cancellation/degradation, retained the validated public package for round three, and removed Stage-0 let-chains.",
+      "files": [
+        "crates/blaze-frost/src/dealer.rs",
+        "crates/blaze-frost/src/dkg.rs",
+        "crates/blaze-frost/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4079,
+      "lane": "H221",
+      "severity": "P2",
+      "summary": "Enforce the two-signer minimum when constructing a signing package",
+      "mechanism": "Reject undersized commitment sets before transcript construction. Cover a singleton and the RFC 9591 Appendix E.1 signing vector.",
+      "files": [
+        "crates/blaze-frost/src/signing.rs",
+        "crates/blaze-frost/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4079,
+      "lane": "H221",
+      "severity": "P2",
+      "summary": "Reduce temporary secret copies and clear secret-bearing SHA-512 state",
+      "mechanism": "Borrow entropy halves, use finalize_and_clear for H3 and key derivation, and wipe the polynomial accumulator after copying it into SecretScalar. Document the caller's fresh entropy obligation.",
+      "files": [
+        "crates/blaze-frost/src/hash.rs",
+        "crates/blaze-frost/src/keys.rs",
+        "crates/blaze-frost/src/lib.rs",
+        "crates/blaze-frost/src/signing.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible as_chunks in FROST signing",
+      "mechanism": "Replaced .as_chunks in signing.rs with Stage-0-compatible split_at and checked array conversions and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-frost/src/signing.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate remaining unchecked indexing and split_at across FROST crypto modules",
+      "mechanism": "Replaced 215 unchecked indexing operations and 1 split_at call across dkg.rs, group.rs, keys.rs, and signing.rs with checked slice accessors and safe array extraction.",
+      "files": [
+        "crates/blaze-frost/src/dkg.rs",
+        "crates/blaze-frost/src/group.rs",
+        "crates/blaze-frost/src/keys.rs",
+        "crates/blaze-frost/src/signing.rs"
+      ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Read both entropy halves directly.",
+      "mechanism": "Split the fixed 64-byte input at 32 and convert each half to a borrowed array and preserve the check for equal nonce seeds. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-frost/src/signing.rs"
+      ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Handle a missing participant explicitly.",
+      "mechanism": "Return None on a binary search miss and retain checked slice access on a hit.",
+      "files": [
+        "crates/blaze-frost/src/keys.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Orphan crate with no in-tree consumer; wire into signing infrastructure or archive",
+      "files": [
+        "crates/blaze-frost/src/lib.rs"
+      ],
+      "blocked_by": "Consumer integration or deprecation decision"
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [],
+    "notes": "Confirmed orphan crate with zero in-tree Cargo.toml or source consumers; cohesive standalone FROST threshold-signing implementation."
+  },
+  "conclusions": [
+    "All 8 source files audited with zero remaining confirmed P0/P1 defects (#3914). Constant-time execution, secret zeroization, and external RFC/test-vector execution remain unverified statically.",
+    "H221 reviewed nonzero and distinct identifiers, DKG peer and commitment counts, interpolation, signing thresholds, exact share alignment and nonce ownership. DKG is a separate extension to RFC 9591.",
+    "H221 compared H1 through H5 and transcript encodings with RFC 9591. The strict Ed25519 verification equation is equivalent to the cofactored equation for the prime-order group key and commitment produced here.",
+    "H221 was static only. Compilation, Appendix E.1 execution, constant-time behavior and complete erasure of compiler-generated copies remain unverified.",
+    "H249 (#4127) replaced Stage-0-incompatible as_chunks in signing.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production blaze_own::Vec or `as` casts. The signing and group modules use no legacy vectors.",
+    "H405 static review found no legacy containers or caller-controlled production panics. Participant copies use checked equal-length slices and entropy splits a fixed 64-byte array at 32. No source changes.",
+    "H442 static review only. No edition blockers found. PR #4274 changed no FROST source and workspace searches found no consumers."
+  ]
+}

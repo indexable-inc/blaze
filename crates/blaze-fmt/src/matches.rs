@@ -4,12 +4,16 @@
 
 use core::iter::repeat;
 
+use crate::ast::ExprKind as E;
 use crate::ast::{self, MatchKind};
 use crate::span::{BytePos, Span};
 use blaze_trace::debug;
 
-use crate::comment::{FindUncommented, combine_strs_with_missing_comments, rewrite_comment};
-use crate::config::lists::*;
+use crate::comment::{
+    CharClasses, combine_strs_with_missing_comments, contains_comment,
+    recover_missing_comment_in_span, rewrite_comment,
+};
+use crate::config::lists::SeparatorTactic;
 use crate::config::{Config, ControlBraceStyle, IndentStyle, MatchArmLeadingPipe, StyleEdition};
 use crate::expr::{
     ExprType, RhsTactics, format_expr, is_empty_block, is_simple_block, is_unsafe_block,
@@ -83,19 +87,113 @@ pub(crate) fn rewrite_match(
         width: context.budget(shape.used_width()),
         ..shape
     };
-    // 6 = `match `
-    let cond_shape = match context.config.indent_style() {
-        IndentStyle::Visual => cond_shape.shrink_left(6, span)?,
-        IndentStyle::Block => cond_shape.offset_left(6, span)?,
+    // Prefix matches reserve space before the scrutinee. A suffix can instead
+    // start a continuation line, with its arms indented relative to that line.
+    let (mut header, shape, mut break_brace) = match match_kind {
+        MatchKind::Prefix => {
+            let cond_shape = match context.config.indent_style() {
+                IndentStyle::Visual => cond_shape.shrink_left(6, span)?,
+                IndentStyle::Block => cond_shape.offset_left(6, span)?,
+            };
+            let text = cond.rewrite_result(context, cond_shape)?;
+            let break_brace = !last_line_extendable(&text)
+                && (text.contains('\n') || text.len() + 2 > cond_shape.width);
+            (format!("match {text}"), shape, break_brace)
+        }
+        MatchKind::Postfix { op, keyword } | MatchKind::Pipe { op, keyword } => {
+            let mut text = cond.rewrite_result(context, cond_shape)?;
+            let postfix = matches!(match_kind, MatchKind::Postfix { .. });
+            if postfix && crate::chains::should_add_parens(cond, context) {
+                text = format!("({text})");
+            }
+            let next = match context.config.indent_style() {
+                IndentStyle::Visual => shape.visual_indent(0),
+                IndentStyle::Block => shape.block_indent(context.config.tab_spaces()),
+            };
+            let before = cond.span.between(op);
+            let after = op.between(keyword);
+            let commented;
+            let suffix = if contains_comment(context.snippet(after)) {
+                commented = combine_strs_with_missing_comments(
+                    context, context.snippet(op), "match", after, next, true,
+                )?;
+                commented.as_str()
+            } else if postfix {
+                ".match"
+            } else {
+                "|> match"
+            };
+            let used = crate::utils::last_line_used_width(
+                &text, shape.used_width(), context.config.tab_spaces(),
+            );
+            let (limit, braces) = if arms.is_empty() {
+                (shape.used_width().saturating_add(shape.width), 3)
+            } else {
+                (context.config.max_width(), 2)
+            };
+            let overhead = first_line_width(suffix)
+                .saturating_add(usize::from(!postfix))
+                .saturating_add(braces);
+            let split = used.saturating_add(overhead) > limit
+                || (text.contains('\n') && !last_line_extendable(&text));
+            let has_before = contains_comment(context.snippet(before));
+            if has_before {
+                let mut header_shape = next;
+                header_shape.width = limit.saturating_sub(shape.used_width()).saturating_sub(braces);
+                text = combine_strs_with_missing_comments(
+                    context, &text, suffix, before, header_shape, !split,
+                )?;
+            } else if split {
+                text.push_str(&next.indent.to_string_with_newline(context.config));
+                text.push_str(suffix);
+            } else {
+                if !postfix {
+                    text.push(' ');
+                }
+                text.push_str(suffix);
+            }
+            let shape = if split || suffix.contains('\n') || (has_before && text.contains('\n')) {
+                next
+            } else {
+                shape
+            };
+            (text, shape, false)
+        }
     };
-    let cond_str = cond.rewrite_result(context, cond_shape)?;
+    // The gap after the header belongs neither to the scrutinee nor to the first arm.
+    let header_end = match match_kind {
+        MatchKind::Prefix => cond.span.hi(),
+        MatchKind::Postfix { keyword, .. } | MatchKind::Pipe { keyword, .. } => keyword.hi(),
+    };
+    let hi = arms.first().map_or(span.hi(), |arm| arm.span().lo());
+    let brace = context.snippet_provider
+        .opt_span_before(mk_sp(header_end, hi), "{")
+        .unknown_error()?;
+    let gap = mk_sp(header_end, brace);
+    if contains_comment(context.snippet(gap)) {
+        let used = crate::utils::last_line_used_width(
+            &header, shape.used_width(), context.config.tab_spaces(),
+        );
+        let comment = recover_missing_comment_in_span(gap, shape, context, used)?;
+        header.push_str(&comment);
+        let end = crate::utils::last_line_used_width(
+            &header, shape.used_width(), context.config.tab_spaces(),
+        );
+        let limit = if arms.is_empty() {
+            shape.used_width().saturating_add(shape.width).saturating_sub(3)
+        } else {
+            context.config.max_width().saturating_sub(2)
+        };
+        break_brace |= end > limit || CharClasses::new(comment.chars())
+            .last()
+            .is_some_and(|(kind, _)| kind.inside_comment());
+    }
     let alt_block_sep = &shape.indent.to_string_with_newline(context.config);
-    let block_sep = match context.config.control_brace_style() {
+    let block_sep: &str = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine => alt_block_sep,
-        _ if last_line_extendable(&cond_str) => " ",
-        // 2 = ` {`
-        _ if cond_str.contains('\n') || cond_str.len() + 2 > cond_shape.width => alt_block_sep,
-        _ => " ",
+        ControlBraceStyle::AlwaysSameLine | ControlBraceStyle::ClosingNextLine => {
+            if break_brace { alt_block_sep } else { " " }
+        }
     };
 
     let nested_indent = if context.config.match_arm_indent() {
@@ -122,50 +220,28 @@ pub(crate) fn rewrite_match(
             .map(|s| format!("{}{}\n", nested_indent_str, s))?
     };
 
-    let open_brace_pos = if inner_attrs.is_empty() {
-        let hi = if arms.is_empty() {
-            span.hi()
-        } else {
-            arms[0].span().lo()
-        };
-        context
-            .snippet_provider
-            .span_after(mk_sp(cond.span.hi(), hi), "{")
+    let open_brace_pos = if let Some(last) = inner_attrs.last() {
+        last.span.hi()
     } else {
-        inner_attrs[inner_attrs.len() - 1].span.hi()
+        brace.checked_add(1).unknown_error()?
     };
 
     if arms.is_empty() {
         let snippet = context.snippet(mk_sp(open_brace_pos, span.hi() - BytePos(1)));
-        if snippet.trim().is_empty() {
-            Ok(format!("match {cond_str} {{}}"))
+        if snippet.trim().is_empty() && inner_attrs.is_empty() {
+            let sep = if break_brace { block_sep } else { " " };
+            Ok(format!("{header}{sep}{{}}"))
         } else {
-            // Empty match with comments or inner attributes? We are not going to bother, sorry ;)
+            // Preserve comments and attributes even when there are no arms.
             Ok(context.snippet(span).to_owned())
         }
     } else {
         let span_after_cond = mk_sp(cond.span.hi(), span.hi());
-
-        match match_kind {
-            MatchKind::Prefix => Ok(format!(
-                "match {}{}{{\n{}{}{}\n{}}}",
-                cond_str,
-                block_sep,
-                inner_attrs_str,
-                nested_indent_str,
-                rewrite_match_arms(context, arms, shape, span_after_cond, open_brace_pos)?,
-                shape.indent.to_string(context.config),
-            )),
-            MatchKind::Postfix => Ok(format!(
-                "{}.match{}{{\n{}{}{}\n{}}}",
-                cond_str,
-                block_sep,
-                inner_attrs_str,
-                nested_indent_str,
-                rewrite_match_arms(context, arms, shape, span_after_cond, open_brace_pos)?,
-                shape.indent.to_string(context.config),
-            )),
-        }
+        Ok(format!(
+            "{header}{block_sep}{{\n{inner_attrs_str}{nested_indent_str}{}\n{}}}",
+            rewrite_match_arms(context, arms, shape, span_after_cond, open_brace_pos)?,
+            shape.indent.to_string(context.config),
+        ))
     }
 }
 
@@ -250,7 +326,7 @@ fn rewrite_match_arm(
     is_last: bool,
     has_leading_pipe: bool,
 ) -> RewriteResult {
-    let (missing_span, attrs_str) = if !arm.attrs.is_empty() {
+    let (missing_span, attrs_str) = if let Some(last) = arm.attrs.last() {
         if contains_skip(&arm.attrs) {
             let (_, body) = flatten_arm_body(context, arm.body.as_deref().unknown_error()?, None);
             // `arm.span()` does not include trailing comma, add it manually.
@@ -260,7 +336,7 @@ fn rewrite_match_arm(
                 arm_comma(context.config, body, is_last),
             ));
         }
-        let missing_span = mk_sp(arm.attrs[arm.attrs.len() - 1].span.hi(), arm.pat.span.lo());
+        let missing_span = mk_sp(last.span.hi(), arm.pat.span.lo());
         (missing_span, arm.attrs.rewrite_result(context, shape)?)
     } else {
         (mk_sp(arm.span().lo(), arm.span().lo()), String::new())
@@ -284,7 +360,16 @@ fn rewrite_match_arm(
                 .sub_width(7 + label_len, arm.span)?
                 .offset_left(pipe_offset, arm.span)?
         }
-        _ => {
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
             // 5 = ` => {`
             shape
                 .sub_width(5, arm.span)?
@@ -314,7 +399,7 @@ fn rewrite_match_arm(
     )?;
 
     let arrow_span = mk_sp(
-        arm.pat.span.hi(),
+        arm.guard.as_ref().map_or(arm.pat.span.hi(), |guard| guard.span().hi()),
         arm.body.as_ref().unknown_error()?.span().lo(),
     );
     rewrite_match_body(
@@ -340,18 +425,26 @@ fn stmt_is_expr_mac(stmt: &ast::Stmt) -> bool {
 fn block_can_be_flattened<'a>(
     context: &RewriteContext<'_>,
     expr: &'a ast::Expr,
-) -> Option<&'a ast::Block> {
+) -> Option<&'a ast::Stmt> {
     match expr.kind {
         ast::ExprKind::Block(ref block, label)
             if label.is_none()
                 && !is_unsafe_block(block)
                 && !context.inside_macro()
-                && is_simple_block(context, block, Some(&expr.attrs))
-                && !stmt_is_expr_mac(&block.stmts[0]) =>
+                && is_simple_block(context, block, Some(&expr.attrs)) =>
         {
-            Some(&*block)
+            block.stmts.first().filter(|stmt| !stmt_is_expr_mac(stmt))
         }
-        _ => None,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => None,
     }
 }
 
@@ -366,8 +459,8 @@ fn flatten_arm_body<'a>(
     let can_extend =
         |expr| !context.config.force_multiline_blocks() && can_flatten_block_around_this(expr);
 
-    if let Some(block) = block_can_be_flattened(context, body) {
-        if let ast::StmtKind::Expr(ref expr) = block.stmts[0].kind {
+    if let Some(stmt) = block_can_be_flattened(context, body) {
+        if let ast::StmtKind::Expr(ref expr) = stmt.kind {
             if let ast::ExprKind::Block(..) = expr.kind {
                 if expr.attrs.is_empty() {
                     flatten_arm_body(context, expr, None)
@@ -418,7 +511,9 @@ pub(crate) fn rewrite_match_body(
     let combine_orig_body = |body_str: &str| {
         let block_sep = match context.config.control_brace_style() {
             ControlBraceStyle::AlwaysNextLine if is_block => alt_block_sep,
-            _ => " ",
+            ControlBraceStyle::AlwaysNextLine
+            | ControlBraceStyle::AlwaysSameLine
+            | ControlBraceStyle::ClosingNextLine => " ",
         };
 
         Ok(format!("{} =>{}{}{}", pats_str, block_sep, body_str, comma))
@@ -430,21 +525,18 @@ pub(crate) fn rewrite_match_body(
         shape.indent
     };
 
-    let forbid_same_line =
-        (has_guard && pats_str.contains('\n') && !is_empty_block) || !body.attrs.is_empty();
+    // A nonempty match always spans lines. Trying both placements recursively
+    // would double the work at every nested arm, even when the header fits.
+    let nested_match = matches!(&body.kind, E::Match(_, arms, _) if !arms.is_empty());
+    let forbid_same_line = (nested_match && !extend)
+        || (has_guard && pats_str.contains('\n') && !is_empty_block)
+        || !body.attrs.is_empty();
 
     // Look for comments between `=>` and the start of the body.
     let arrow_comment = {
         let arrow_snippet = context.snippet(arrow_span).trim();
-        // search for the arrow starting from the end of the snippet since there may be a match
-        // expression within the guard
-        let arrow_index = if context.config.style_edition() <= StyleEdition::Edition2021 {
-            arrow_snippet.rfind("=>").unwrap()
-        } else {
-            arrow_snippet.find_last_uncommented("=>").unwrap()
-        };
-        // 2 = `=>`
-        let comment_str = arrow_snippet[arrow_index + 2..].trim();
+        // Preserve the original arm if a comment precedes the separator.
+        let comment_str = arrow_snippet.strip_prefix("=>").unknown_error()?.trim();
         if comment_str.is_empty() {
             String::new()
         } else {
@@ -472,7 +564,7 @@ pub(crate) fn rewrite_match_body(
         let (body_prefix, body_suffix) =
             if context.config.match_arm_blocks() && !context.inside_macro() {
                 let comma = if context.config.match_block_trailing_comma() {
-                    ","
+                    comma
                 } else {
                     ""
                 };
@@ -487,16 +579,19 @@ pub(crate) fn rewrite_match_body(
                 };
                 ("{", format!("{}{}}}{}", semicolon, indent_str, comma))
             } else {
-                ("", String::from(","))
+                ("", String::from(comma))
             };
 
-        let block_sep = match context.config.control_brace_style() {
-            _ if body_prefix.is_empty() => "".to_owned(),
-            ControlBraceStyle::AlwaysNextLine => format!("{}{}", alt_block_sep, body_prefix),
-            _ if forbid_same_line || !arrow_comment.is_empty() => {
-                format!("{}{}", alt_block_sep, body_prefix)
-            }
-            _ => format!(" {}", body_prefix),
+        let brace_style = context.config.control_brace_style();
+        let block_sep = if body_prefix.is_empty() {
+            String::new()
+        } else if brace_style == ControlBraceStyle::AlwaysNextLine
+            || forbid_same_line
+            || !arrow_comment.is_empty()
+        {
+            format!("{}{}", alt_block_sep, body_prefix)
+        } else {
+            format!(" {}", body_prefix)
         } + &nested_indent_str;
 
         let mut result = pats_str.to_owned();
@@ -527,12 +622,13 @@ pub(crate) fn rewrite_match_body(
         match rewrite {
             Ok(ref body_str)
                 if is_block
+                    || (nested_match && first_line_width(body_str) <= body_shape.width)
                     || (!body_str.contains('\n')
                         && unicode_str_width(body_str) <= body_shape.width) =>
             {
                 return combine_orig_body(body_str);
             }
-            _ => rewrite,
+            Ok(_) | Err(_) => rewrite,
         }
     } else {
         Err(RewriteError::Unknown)
@@ -611,9 +707,8 @@ fn rewrite_guard(
 fn nop_block_collapse(block_str: RewriteResult, budget: usize) -> RewriteResult {
     debug!("nop_block_collapse {:?} {}", block_str, budget);
     block_str.map(|block_str| {
-        if block_str.starts_with('{')
-            && budget >= 2
-            && (block_str[1..].find(|c: char| !c.is_whitespace()).unwrap() == block_str.len() - 2)
+        if budget >= 2
+            && block_str.strip_prefix('{').is_some_and(|rest| rest.trim_start() == "}")
         {
             String::from("{}")
         } else {
@@ -629,7 +724,7 @@ fn can_flatten_block_around_this(body: &ast::Expr) -> bool {
         ast::ExprKind::If(..) => false,
         // We do not allow collapsing a block around expression with condition
         // to avoid it being cluttered with match arm.
-        ast::ExprKind::ForLoop { .. } | ast::ExprKind::While(..) => false,
+        ast::ExprKind::ForLoop(..) | ast::ExprKind::While(..) => false,
         ast::ExprKind::Loop(..)
         | ast::ExprKind::Match(..)
         | ast::ExprKind::Block(..)
@@ -645,6 +740,12 @@ fn can_flatten_block_around_this(body: &ast::Expr) -> bool {
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Index(ref expr, _, _)
         | ast::ExprKind::Cast(ref expr, _) => can_flatten_block_around_this(expr),
-        _ => false,
+        E::ConstBlock(..) | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Range(..) | E::Underscore | E::Path(..)
+        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+        | E::Repeat(..) | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
+        | E::Err(..) | E::Dummy => false,
     }
 }

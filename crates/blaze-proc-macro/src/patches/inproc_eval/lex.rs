@@ -1,26 +1,28 @@
 //! Borrow the original spellings. Validate literals and delimiters even in skipped branches.
 
-use super::BailReason;
+use super::{Alloc, BailReason, GuardedVec};
 use BailReason::{Limit, Syntax};
 
-pub(super) fn tokens(source: &str) -> Result<Vec<&str>, BailReason> {
-    if source.len() > 64 * 1024 {
+const SOURCE_LIMIT: usize = 64 * 1024;
+
+pub(super) fn tokens<'s, 'm>(source: &'s str) -> Result<GuardedVec<'m, &'s str>, BailReason> using alloc: Alloc<'m> {
+    if source.len() > SOURCE_LIMIT {
         return Err(Limit);
     }
     let mut rest = source;
-    let mut result = Vec::new();
-    let mut closers = Vec::new();
+    let mut result = GuardedVec::new();
+    let mut closers = GuardedVec::new();
     while let Some(&first) = rest.as_bytes().first() {
         if first.is_ascii_whitespace() {
-            rest = &rest[1..];
+            rest = rest.get(1..).ok_or(Syntax)?;
             continue;
         }
         if rest.starts_with("//") {
-            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
             continue;
         }
         if rest.starts_with("/*") {
-            rest = &rest[comment_len(rest.as_bytes())?..];
+            rest = rest.get(comment_len(rest.as_bytes())?..).ok_or(Syntax)?;
             continue;
         }
         if result.len() == 4096 {
@@ -36,6 +38,9 @@ pub(super) fn tokens(source: &str) -> Result<Vec<&str>, BailReason> {
         } else if first.is_ascii_alphanumeric() || first == b'_' {
             bytes.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count()
         } else if rest.starts_with("'static") {
+            if bytes.get("'static".len()).map_or(false, |b| b.is_ascii_alphanumeric() || *b == b'_') {
+                return Err(Syntax);
+            }
             "'static".len()
         } else if matches!(rest.get(..2), Some("::" | "==" | "!=" | "=>" | "->" | "||" | "&&")) {
             2
@@ -57,9 +62,8 @@ pub(super) fn tokens(source: &str) -> Result<Vec<&str>, BailReason> {
             }
             1
         };
-        let (token, tail) = rest.split_at(len);
-        result.push(token);
-        rest = tail;
+        result.push(rest.get(..len).ok_or(Syntax)?);
+        rest = rest.get(len..).ok_or(Syntax)?;
     }
     if !closers.is_empty() {
         return Err(Syntax);
@@ -71,13 +75,14 @@ fn comment_len(bytes: &[u8]) -> Result<usize, BailReason> {
     let mut at = 2;
     let mut depth = 1;
     while at < bytes.len() {
-        if bytes[at..].starts_with(b"/*") {
+        let tail = bytes.get(at..).ok_or(Syntax)?;
+        if tail.starts_with(b"/*") {
             depth += 1;
             if depth > 32 {
                 return Err(Limit);
             }
             at += 2;
-        } else if bytes[at..].starts_with(b"*/") {
+        } else if tail.starts_with(b"*/") {
             depth -= 1;
             at += 2;
             if depth == 0 {
@@ -90,8 +95,8 @@ fn comment_len(bytes: &[u8]) -> Result<usize, BailReason> {
     Err(Syntax)
 }
 
-pub(super) fn literal(token: &str) -> Result<Vec<u8>, BailReason> {
-    let mut decoded = Vec::with_capacity(token.len());
+pub(super) fn literal<'m>(token: &str) -> Result<GuardedVec<'m, u8>, BailReason> using alloc: Alloc<'m> {
+    let mut decoded = GuardedVec::with_capacity(token.len().min(SOURCE_LIMIT));
     if scan_literal(token.as_bytes(), |byte| decoded.push(byte))? != token.len() {
         return Err(Syntax);
     }
@@ -106,7 +111,7 @@ fn scan_literal(bytes: &[u8], mut emit: impl FnMut(u8)) -> Result<usize, BailRea
     let mut hashes = 0;
     if raw {
         at += 1;
-        hashes = bytes[at..].iter().take_while(|&&c| c == b'#').count();
+        hashes = bytes.get(at..).ok_or(Syntax)?.iter().take_while(|&&c| c == b'#').count();
         if hashes > 255 {
             return Err(Syntax);
         }
@@ -121,7 +126,7 @@ fn scan_literal(bytes: &[u8], mut emit: impl FnMut(u8)) -> Result<usize, BailRea
     let mut emitted = false;
     while let Some(&c) = bytes.get(at) {
         at += 1;
-        if c == quote && bytes.get(at..at + hashes).is_some_and(|s| s.iter().all(|&b| b == b'#')) {
+        if c == quote && bytes.get(at..at + hashes).map_or(false, |s| s.iter().all(|&b| b == b'#')) {
             if single && !emitted {
                 return Err(Syntax);
             }
@@ -147,9 +152,9 @@ fn scan_literal(bytes: &[u8], mut emit: impl FnMut(u8)) -> Result<usize, BailRea
                 b't' => emit(b'\t'),
                 b'0' => emit(0),
                 b'x' => {
-                    let digits = bytes.get(at..at + 2).ok_or(Syntax)?;
+                    let Some(&[hi, lo]) = bytes.get(at..at + 2) else { return Err(Syntax) };
                     let hex = |c: u8| char::from(c).to_digit(16).ok_or(Syntax);
-                    let byte = u8::try_from(hex(digits[0])? * 16 + hex(digits[1])?).map_err(|_| Syntax)?;
+                    let byte = u8::try_from(hex(hi)? * 16 + hex(lo)?).map_err(|_| Syntax)?;
                     if !binary && !byte.is_ascii() {
                         return Err(Syntax);
                     }
@@ -161,6 +166,9 @@ fn scan_literal(bytes: &[u8], mut emit: impl FnMut(u8)) -> Result<usize, BailRea
                         return Err(Syntax);
                     }
                     while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        if bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) != Some(&b'\n') {
+                            return Err(Syntax);
+                        }
                         at += 1;
                     }
                     continue;

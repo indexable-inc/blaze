@@ -8,16 +8,17 @@
 //! [`Origin::admits`] compares a navigation's without allocating.
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
+use blaze_own::{AllocFailure, String};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
-use blaze_own::{AllocFailure, String, Vec};
-use blaze_text::{Put, Show, Writes};
+use core::alloc::Allocator;
+use harness_proto::OwnedVec;
 
 /// Where a UI view may be.
 #[cfg_attr(test, derive(Debug))]
-pub enum Origin<A: Allocator> {
+pub enum Origin<A: Allocator + Copy> {
     /// One file, its path decoded.
-    File(Vec<u8, A>),
+    File(OwnedVec<u8, A>),
     /// The host lowercased.
     Http { https: bool, host: String<A>, port: u16 },
 }
@@ -33,21 +34,24 @@ enum Read<'u> {
 }
 
 /// Why a url opens no UI view.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
 pub enum Why<'u> {
     NoScheme,
+    ControlChar,
     FileHost(&'u str),
     NoPath,
+    InvalidFilePath,
     OpenBracket,
     NoHost,
+    InvalidHost(&'u str),
     /// A port that is not a number from 0 to 65535.
-    Port(&'u str),
+    Port(&'u str, core::num::ParseIntError),
     Scheme(&'u str),
 }
 
 /// A url a UI view cannot open at, naming it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
 pub struct OriginError<'u> {
     pub url: &'u str,
@@ -57,13 +61,16 @@ pub struct OriginError<'u> {
 impl Show for OriginError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("a UI view cannot open at ").str(self.url).str(": ");
-        match self.why {
+        match &self.why {
             Why::NoScheme => out.str("it has no scheme (a UI view is file://, http:// or https://)"),
+            Why::ControlChar => out.str("it contains an ASCII control character"),
             Why::FileHost(host) => out.str("a file url names the host ").str(host),
             Why::NoPath => out.str("a file url with no path"),
+            Why::InvalidFilePath => out.str("a file url path contains a traversal segment, backslash, or control byte"),
             Why::OpenBracket => out.str("an IPv6 host with no closing bracket"),
             Why::NoHost => out.str("it names no host"),
-            Why::Port(p) => out.str("its port ").escaped(p).str(" is not a number from 0 to 65535"),
+            Why::InvalidHost(host) => out.str("its host/port ").escaped(host).str(" is invalid"),
+            Why::Port(p, error) => out.str("its port ").escaped(p).str(" is not a number from 0 to 65535: ").put_display(error),
             Why::Scheme(s) => out.str("its scheme is ").str(s).str(" (a UI view is file://, http:// or https://)"),
         };
     }
@@ -94,31 +101,74 @@ fn unescaped(s: &str) -> impl Iterator<Item = u8> + '_ {
     core::iter::from_fn(move || {
         let c = *b.get(i)?;
         let hex = |c: u8| char::from(c).to_digit(16);
-        if c == b'%'
-            && let (Some(hi), Some(lo)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
-        {
-            i += 3;
-            Some((hi * 16 + lo) as u8)
-        } else {
-            i += 1;
-            Some(c)
+        if c == b'%' {
+            if let (Some(i1), Some(i2)) = (i.checked_add(1), i.checked_add(2)) {
+                if let (Some(hi), Some(lo)) = (b.get(i1).copied().and_then(hex), b.get(i2).copied().and_then(hex)) {
+                    i = i.saturating_add(3);
+                    return Some(u8::try_from(hi * 16 + lo).unwrap_or(c));
+                }
+            }
         }
+        i = i.saturating_add(1);
+        Some(c)
     })
+}
+
+/// Validate a decoded `file://` path without allocating: must start with `/`, and hold no NUL/control bytes,
+/// backslashes, or `.` / `..` traversal segments (even when percent-encoded).
+fn valid_file_path(path: &str) -> bool {
+    let mut bytes = unescaped(path);
+    if bytes.next() != Some(b'/') {
+        return false;
+    }
+    // 0 = segment start, 1 = ".", 2 = "..", 3 = ordinary segment
+    let mut seg: u8 = 0;
+    for b in bytes {
+        if b < 0x20 || b == 0x7f || b == b'\\' {
+            return false;
+        }
+        if b == b'/' {
+            if seg == 1 || seg == 2 {
+                return false;
+            }
+            seg = 0;
+        } else if b == b'.' {
+            seg = match seg {
+                0 => 1,
+                1 => 2,
+                _ => 3,
+            };
+        } else {
+            seg = 3;
+        }
+    }
+    seg != 1 && seg != 2
 }
 
 /// Reads `url`.
 fn read(url: &str) -> Result<Read<'_>, OriginError<'_>> {
     let bad = |why| OriginError { url, why };
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(bad(Why::ControlChar));
+    }
     let (scheme, rest) = url.split_once("://").ok_or(bad(Why::NoScheme))?;
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     if scheme.eq_ignore_ascii_case("file") {
         // file:///p, or file://localhost/p: no other host names a file here.
-        let (host, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+        if rest.contains('\\') {
+            return Err(bad(Why::InvalidFilePath));
+        }
+        let i = rest.find('/').unwrap_or(rest.len());
+        let host = rest.get(..i).ok_or(bad(Why::NoPath))?;
+        let path = rest.get(i..).ok_or(bad(Why::NoPath))?;
         if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
             return Err(bad(Why::FileHost(host)));
         }
         if path.is_empty() {
             return Err(bad(Why::NoPath));
+        }
+        if !valid_file_path(path) {
+            return Err(bad(Why::InvalidFilePath));
         }
         return Ok(Read::File(path));
     }
@@ -126,31 +176,52 @@ fn read(url: &str) -> Result<Read<'_>, OriginError<'_>> {
     if !https && !scheme.eq_ignore_ascii_case("http") {
         return Err(bad(Why::Scheme(scheme)));
     }
-    let authority = rest.split('/').next().unwrap_or("");
+    // Split authority on both '/' and '\' to match WHATWG URL / Chromium parsing and prevent `evil.com\@allowed/` bypasses.
+    let authority = rest.split(['/', '\\']).next().unwrap_or("");
+    if authority.bytes().any(|b| b <= 0x20) {
+        return Err(bad(Why::InvalidHost(authority)));
+    }
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     // A bracketed IPv6 host keeps its colons; the port is after the bracket.
     let (host, port) = match hostport.strip_prefix('[') {
         Some(v6) => {
             let (h, after) = v6.split_once(']').ok_or(bad(Why::OpenBracket))?;
-            (h, after.strip_prefix(':'))
+            if h.parse::<core::net::Ipv6Addr>().is_err() {
+                return Err(bad(Why::InvalidHost(hostport)));
+            }
+            let port = if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err(bad(Why::InvalidHost(hostport)));
+            };
+            (h, port)
         }
-        None => match hostport.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (hostport, None),
-        },
+        None => {
+            let (h, port) = match hostport.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (hostport, None),
+            };
+            if h.is_empty() {
+                return Err(bad(Why::NoHost));
+            }
+            if h.bytes().any(|b| matches!(b, b':' | b'[' | b']' | b'\\' | b'@' | b'%' | 0..=0x20 | 0x7f)) {
+                return Err(bad(Why::InvalidHost(hostport)));
+            }
+            (h, port)
+        }
     };
-    if host.is_empty() {
-        return Err(bad(Why::NoHost));
-    }
     let port = match port.filter(|p| !p.is_empty()) {
-        Some(p) => p.parse::<u16>().map_err(|_| bad(Why::Port(p)))?,
+        Some(p) if p.starts_with('+') => return Err(bad(Why::InvalidHost(hostport))),
+        Some(p) => p.parse::<u16>().map_err(|error| bad(Why::Port(p, error)))?,
         None if https => 443,
         None => 80,
     };
     Ok(Read::Http { https, host, port })
 }
 
-impl<A: Allocator> Origin<A> {
+impl<A: Allocator + Copy> Origin<A> {
     /// The origin of `url`, the first url of a UI view, kept in `alloc`.
     ///
     /// # Errors
@@ -159,7 +230,7 @@ impl<A: Allocator> Origin<A> {
     pub fn of(url: &str, alloc: A) -> Result<Self, OfError<'_>> {
         match read(url).map_err(OfError::Url)? {
             Read::File(path) => {
-                let mut bytes = Vec::new_in(alloc);
+                let mut bytes = OwnedVec::new_in(alloc);
                 bytes.try_reserve(path.len()).map_err(OfError::Alloc)?;
                 bytes.extend(unescaped(path));
                 Ok(Self::File(bytes))
@@ -181,7 +252,7 @@ impl<A: Allocator> Origin<A> {
             (Self::Http { https, host, port }, Ok(Read::Http { https: h, host: n, port: p })) => {
                 *https == h && *port == p && host.as_str().eq_ignore_ascii_case(n)
             }
-            _ => false,
+            (Self::File(_), Ok(Read::Http { .. }) | Err(_)) | (Self::Http { .. }, Ok(Read::File(_)) | Err(_)) => false,
         }
     }
 }
@@ -191,16 +262,13 @@ mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
 
-    fn of(url: &str) -> Origin<TestHeap> {
-        match Origin::of(url, TestHeap) {
-            Ok(o) => o,
-            Err(e) => panic!("{}", blaze_text::Shown(e)),
-        }
+    fn of(url: &'static str) -> Result<Origin<TestHeap>, OfError<'static>> {
+        Origin::of(url, TestHeap)
     }
 
     #[test]
-    fn a_file_page_is_its_own_file() {
-        let o = of("file:///Users/a/web/dist/index.html");
+    fn a_file_page_is_its_own_file() -> Result<(), OfError<'static>> {
+        let o = of("file:///Users/a/web/dist/index.html")?;
         assert!(o.admits("file:///Users/a/web/dist/index.html#lesson"));
         assert!(o.admits("file:///Users/a/web/dist/index.html?mock=start"));
         assert!(o.admits("file://localhost/Users/a/web/dist/index.html"));
@@ -209,33 +277,93 @@ mod tests {
         assert!(!o.admits("file:///etc/passwd"));
         assert!(!o.admits("https://example.com/"));
         assert!(!o.admits("about:blank"));
+        Ok(())
     }
 
     #[test]
-    fn an_http_page_is_its_scheme_host_and_port() {
-        let o = of("http://localhost:5173/?mock=start");
+    fn an_http_page_is_its_scheme_host_and_port() -> Result<(), OfError<'static>> {
+        let o = of("http://localhost:5173/?mock=start")?;
         assert!(o.admits("http://localhost:5173/"));
         assert!(o.admits("http://LOCALHOST:5173/lesson/2#x"));
         assert!(!o.admits("http://localhost:5174/"));
         assert!(!o.admits("https://localhost:5173/"));
         assert!(!o.admits("http://127.0.0.1:5173/"));
-        let d = of("https://example.com");
+        let d = of("https://example.com")?;
         assert!(d.admits("https://example.com:443/a"), "the port the scheme implies");
         assert!(d.admits("https://user@example.com/"));
         assert!(!d.admits("http://example.com/"));
-        let Origin::Http { https, host, port } = of("http://[::1]:8080/") else { panic!("an http origin") };
-        assert_eq!((https, host.as_str(), port), (false, "::1", 8080));
-        let Origin::Http { host, .. } = of("http://Example.COM/") else { panic!("an http origin") };
-        assert_eq!(host.as_str(), "example.com", "the host is kept lowercased");
+        assert!(matches!(of("http://[::1]:8080/")?, Origin::Http { https: false, host, port: 8080 } if host.as_str() == "::1"));
+        assert!(matches!(of("http://Example.COM/")?, Origin::Http { host, .. } if host.as_str() == "example.com"), "the host is kept lowercased");
+        Ok(())
     }
 
     #[test]
-    fn other_schemes_and_broken_urls_are_refused() {
+    fn other_schemes_and_broken_urls_are_refused() -> Result<(), &'static str> {
         for url in ["about:blank", "chrome://extensions", "data:text/html,x", "file://host/p", "file://", "http://", "http://h:99999/", "http://[::1/"] {
-            let Err(OfError::Url(e)) = Origin::of(url, TestHeap) else { panic!("{url} is refused") };
+            let Err(OfError::Url(e)) = Origin::of(url, TestHeap) else { return Err(url) };
             assert_eq!(e.url, url);
             let text = blaze_text::Shown(e).to_string();
             assert!(text.contains(url), "{text}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn backslash_authority_ipv6_suffix_and_control_chars_cannot_bypass_origin() -> Result<(), OfError<'static>> {
+        let o = of("http://localhost:5173/")?;
+        assert!(!o.admits(r"http://evil.com\@localhost:5173/"));
+        assert!(!o.admits("http://localhost:+5173/"));
+        assert!(!o.admits("http://localhost\t:5173/"));
+        assert!(!o.admits("http://evil.com\n@localhost:5173/"));
+        assert!(!o.admits("http://a:b:5173/"));
+
+        let v6 = of("http://[::1]/")?;
+        assert!(!v6.admits("http://[::1]evil.com/"));
+        assert!(!v6.admits("http://[::1]garbage:80/"));
+        assert!(!v6.admits("http://[abc]/"));
+        assert!(matches!(
+            Origin::of("http://[abc]/", TestHeap),
+            Err(OfError::Url(OriginError { why: Why::InvalidHost("[abc]"), .. }))
+        ));
+
+        for bad in [
+            "http://[::1]evil.com/",
+            "http://[abc]/",
+            "http://localhost:+8080/",
+            "http://a:b:80/",
+            "http://local host/",
+            "http://localhost/\x00",
+            "http://localhost\t/",
+        ] {
+            assert!(Origin::of(bad, TestHeap).is_err(), "expected {bad} to be refused");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_path_traversal_nul_and_backslash_are_refused() -> Result<(), OfError<'static>> {
+        let o = of("file:///Users/a/web/dist/index.html")?;
+        assert!(!o.admits("file:///Users/a/web/dist/../dist/index.html"));
+        assert!(!o.admits("file:///Users/a/web/dist/%2e%2e/dist/index.html"));
+        assert!(!o.admits("file:///Users/a/web/dist/./index.html"));
+        assert!(!o.admits("file:///Users/a/web/dist/index.html%00"));
+        assert!(!o.admits(r"file:///Users/a/web/dist\index.html"));
+        assert!(!o.admits("file:///Users/a/web/dist%5cindex.html"));
+
+        for bad in [
+            "file:///Users/a/../etc/passwd",
+            "file:///Users/a/%2e%2e/etc/passwd",
+            "file:///Users/a/.",
+            "file:///Users/a/..",
+            "file:///Users/a/index.html%00",
+            r"file:///Users\a\index.html",
+            "file:///Users/a%5cindex.html",
+        ] {
+            assert!(Origin::of(bad, TestHeap).is_err(), "expected {bad} to be refused");
+        }
+        // Legitimate spaces and dotfiles still work.
+        let space = of("file:///Users/a/Application%20Support/.app/index.html")?;
+        assert!(space.admits("file:///Users/a/Application Support/.app/index.html"));
+        Ok(())
     }
 }

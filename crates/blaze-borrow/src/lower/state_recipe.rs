@@ -11,8 +11,9 @@
 //! gap of this layer, fixed here (and a wrong `Send` answer too).
 //!
 //! The rule (blaze-flow suspend.rs, D-A1): a local is saved when, at some `Suspend`, it is maybe
-//! storage-live AND (live by use on its resume or cancel path, OR maybe borrowed since its
-//! `StorageLive`). rustc's is the same shape: rustc_mir_transform/src/coroutine/layout.rs
+//! storage-live AND (live by use on its resume or cancel path, OR maybe borrowed or raw-addressed
+//! since its `StorageLive`). The pinned state keeps those addresses stable even when only the
+//! pointer is used on resume. rustc's is the same shape: rustc_mir_transform/src/coroutine/layout.rs
 //! `locals_live_across_suspend_points` (line 82) unions `MaybeBorrowedLocals` into the liveness
 //! at each suspension (lines 120-132) and intersects `MaybeRequiresStorage` (lines 141-144).
 //! Ours intersects MAYBE STORAGE-LIVE, a superset of rustc's "requires storage" (which also
@@ -35,6 +36,7 @@
 //! rustc's layout.rs `compute_storage_conflicts` does, owed with a size comparison on tempo's
 //! largest futures.
 
+use blaze_flow::ScratchVec;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
@@ -60,7 +62,7 @@ pub struct SavedLocal {
 pub struct StateRecipe<A: Allocator> {
     /// Per saved local past the arguments, in local order.
     pub saved: Vec<SavedLocal, A>,
-    /// Pairwise storage-conflict bit matrix over `saved` (`saved.len() * saved.len().div_ceil(64)`
+    /// Pairwise storage-conflict bit matrix over `saved` (`saved.len() * ceil(saved.len() / 64)`
     /// words): row `i` holds bit `j` when `saved[i]` and `saved[j]` may be storage-live
     /// simultaneously. Empty when `saved` is empty or exceeded the conflict matrix cap.
     pub conflicts: Vec<u64, A>,
@@ -74,18 +76,21 @@ pub struct StateRecipe<A: Allocator> {
 /// at the expression: the builder could not tell which one a slot holds).
 pub fn state_recipe<A: Allocator + Copy, B: Allocator + Clone>(body: &BodyView<'_>, lowered: &LoweredAsync<A>, alloc: B) -> Result<StateRecipe<B>, Refusal> {
     let range = lowered.range;
-    let flow = &lowered.flow;
+    let flow = lowered.flow_for_suspension()?;
+    if lowered.identity.len() != lowered.local_ty.len() {
+        return Err(Refusal { form: Form::Malformed, range });
+    }
     // `saved_plan` takes the flow's own allocator `A` (its answer is read here and dropped).
     let plan = blaze_flow::saved_plan(flow, *flow.stmts.allocator()).map_err(|_| Refusal { form: Form::Bound, range })?;
     let mut out = Vec::with_capacity_in(plan.locals.len(), alloc);
     for &Local(l) in plan.locals.iter() {
-        let ty = *lowered.local_ty.get(l as usize).ok_or(Refusal { form: Form::Malformed, range })?;
-        let wrap = lowered.local_wrap.get(l as usize).copied().ok_or(Refusal { form: Form::Malformed, range })?;
-        let identity = lowered.identity.get(l as usize).copied().ok_or(Refusal { form: Form::Malformed, range })?;
+        let ty = *lowered.local_ty.get(crate::index32(l)).ok_or(Refusal { form: Form::Malformed, range })?;
+        let wrap = lowered.local_wrap.get(crate::index32(l)).copied().ok_or(Refusal { form: Form::Malformed, range })?;
+        let identity = lowered.identity.get(crate::index32(l)).copied().ok_or(Refusal { form: Form::Malformed, range })?;
         out.push(SavedLocal { ty, wrap, identity });
     }
     // One saved local per key (identity.rs): sorted keys, a neighbour equal is the second.
-    let mut keys: Vec<Identity, B> = Vec::with_capacity_in(out.len(), out.allocator().clone());
+    let mut keys: ScratchVec<Identity, B> = ScratchVec::with_capacity_in(out.len(), out.allocator().clone());
     keys.extend(out.iter().map(|s| s.identity));
     keys.sort_unstable();
     if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {

@@ -313,14 +313,17 @@ MbAbiTarget mb_abi_target_wasm32(void) {
 }
 
 MbAbiTarget mb_abi_target_host(void) {
+    struct PtrAlign { char pad; void *value; };
+    struct U64Align { char pad; uint64_t value; };
+    struct F64Align { char pad; double value; };
     MbAbiTarget t;
     uint16_t probe = 1u;
     const unsigned char *bytes = (const unsigned char *)&probe;
     t.ptr_size = (uint64_t)sizeof(void *);
-    t.ptr_align = (uint64_t)sizeof(void *);
+    t.ptr_align = offsetof(struct PtrAlign, value);
     t.max_align = UINT64_C(16);
-    t.i64_align = (uint64_t)sizeof(uint64_t);
-    t.f64_align = (uint64_t)sizeof(double);
+    t.i64_align = offsetof(struct U64Align, value);
+    t.f64_align = offsetof(struct F64Align, value);
     t.c_enum_min_size = (uint64_t)sizeof(int);
     t.is_little_endian = (bytes[0] == 1u);
     return t;
@@ -599,7 +602,7 @@ static bool mb_clone_variants(const MbAbiVariantDef *src, size_t count,
         }
         dst[i].field_count = src[i].field_count;
         dst[i].has_discriminant = src[i].has_discriminant;
-        dst[i].discriminant = src[i].discriminant;
+        dst[i].discriminant = src[i].has_discriminant ? src[i].discriminant : 0;
     }
     *out_variants = dst;
     return true;
@@ -887,15 +890,15 @@ static bool mb_is_valid_int_repr(MbAbiPrim p, bool *out_signed) {
 static bool mb_disc_fits_int_repr(int64_t disc, MbAbiPrim p, const MbAbiTarget *target) {
     switch (p) {
     case MB_ABI_PRIM_I8:
-        return disc >= INT64_C(-128) && disc <= INT64_C(127);
+        return disc >= INT8_MIN && disc <= INT64_C(127);
     case MB_ABI_PRIM_U8:
         return disc >= INT64_C(0) && disc <= INT64_C(255);
     case MB_ABI_PRIM_I16:
-        return disc >= INT64_C(-32768) && disc <= INT64_C(32767);
+        return disc >= INT16_MIN && disc <= INT64_C(32767);
     case MB_ABI_PRIM_U16:
         return disc >= INT64_C(0) && disc <= INT64_C(65535);
     case MB_ABI_PRIM_I32:
-        return disc >= (INT64_C(-2147483647) - INT64_C(1)) &&
+        return disc >= INT32_MIN &&
                disc <= INT64_C(2147483647);
     case MB_ABI_PRIM_U32:
         return disc >= INT64_C(0) && disc <= INT64_C(4294967295);
@@ -906,12 +909,18 @@ static bool mb_disc_fits_int_repr(int64_t disc, MbAbiPrim p, const MbAbiTarget *
     case MB_ABI_PRIM_U128:
         return disc >= INT64_C(0);
     case MB_ABI_PRIM_ISIZE:
+        if (target->ptr_size == UINT64_C(2)) {
+            return disc >= INT16_MIN && disc <= INT16_MAX;
+        }
         if (target->ptr_size <= UINT64_C(4)) {
-            return disc >= (INT64_C(-2147483647) - INT64_C(1)) &&
+            return disc >= INT32_MIN &&
                    disc <= INT64_C(2147483647);
         }
         return true;
     case MB_ABI_PRIM_USIZE:
+        if (target->ptr_size == UINT64_C(2)) {
+            return disc >= 0 && disc <= UINT16_MAX;
+        }
         if (target->ptr_size <= UINT64_C(4)) {
             return disc >= INT64_C(0) && disc <= INT64_C(4294967295);
         }
@@ -1124,6 +1133,9 @@ static MbLayErr mb_plan_fields(MbAbiCtx *ctx, const MbOwnedField *fields, size_t
     memset(out, 0, sizeof(*out));
     out->field_count = count;
 
+    if (count > SIZE_MAX / sizeof(*calcs)) {
+        return MB_LAY_ERR_OVERFLOW;
+    }
     if (count > 0u) {
         calcs = (MbFieldCalc *)calloc(count, sizeof(MbFieldCalc));
         offsets = (uint64_t *)calloc(count, sizeof(uint64_t));
@@ -1513,13 +1525,13 @@ static void mb_choose_min_disc_tag(const MbAbiTarget *target,
         }
     } else {
         *out_signed = true;
-        if (min_d >= INT64_C(-128) && max_d <= INT64_C(127)) {
+        if (min_d >= INT8_MIN && max_d <= INT64_C(127)) {
             *out_size = UINT64_C(1);
             *out_align = UINT64_C(1);
-        } else if (min_d >= INT64_C(-32768) && max_d <= INT64_C(32767)) {
+        } else if (min_d >= INT16_MIN && max_d <= INT64_C(32767)) {
             *out_size = UINT64_C(2);
             *out_align = mb_min_u64(UINT64_C(2), target->max_align);
-        } else if (min_d >= (INT64_C(-2147483647) - INT64_C(1)) &&
+        } else if (min_d >= INT32_MIN &&
                    max_d <= INT64_C(2147483647)) {
             *out_size = UINT64_C(4);
             *out_align = mb_min_u64(UINT64_C(4), target->max_align);
@@ -1534,22 +1546,13 @@ static void mb_choose_c_enum_tag(const MbAbiTarget *target,
                                  int64_t min_d, int64_t max_d,
                                  uint64_t *out_size, uint64_t *out_align,
                                  bool *out_signed) {
-    bool fits_i32 = (min_d >= (INT64_C(-2147483647) - INT64_C(1)) &&
-                     max_d <= INT64_C(2147483647));
-    bool fits_u32 = (min_d >= INT64_C(0) && max_d <= INT64_C(4294967295));
-    if (fits_i32) {
-        *out_size = target->c_enum_min_size;
-        *out_align = mb_min_u64(target->c_enum_min_size, target->max_align);
-        *out_signed = true;
-    } else if (fits_u32) {
-        *out_size = target->c_enum_min_size;
-        *out_align = mb_min_u64(target->c_enum_min_size, target->max_align);
-        *out_signed = false;
-    } else {
-        *out_size = UINT64_C(8);
-        *out_align = mb_min_u64(target->i64_align, target->max_align);
-        *out_signed = (min_d < INT64_C(0));
-    }
+    /* The ABI minimum is a floor. A short C enum must still fit every
+     * discriminant, and widening a tag can change its alignment. */
+    mb_choose_min_disc_tag(target, min_d, max_d, out_size, out_align, out_signed);
+    *out_size = mb_max_u64(*out_size, target->c_enum_min_size);
+    *out_align = mb_min_u64(*out_size == UINT64_C(8) ? target->i64_align : *out_size,
+                            target->max_align);
+    *out_signed = min_d < 0 || (max_d <= INT32_MAX && (uint64_t)max_d <= mb_scalar_max(*out_size) / 2u);
 }
 
 static MbLayErr mb_compute_enum(MbAbiCtx *ctx, const MbAbiTypeEntry *entry,
@@ -1603,6 +1606,9 @@ static MbLayErr mb_compute_enum(MbAbiCtx *ctx, const MbAbiTypeEntry *entry,
         return MB_LAY_OK;
     }
 
+    if (vcount > SIZE_MAX / sizeof(*vlayouts)) {
+        return MB_LAY_ERR_OVERFLOW;
+    }
     vlayouts = (MbVariantLayout *)calloc(vcount, sizeof(MbVariantLayout));
     discs = (int64_t *)calloc(vcount, sizeof(int64_t));
     if (vlayouts == NULL || discs == NULL) {
@@ -1890,6 +1896,10 @@ static MbLayErr mb_compute_enum(MbAbiCtx *ctx, const MbAbiTypeEntry *entry,
      *      Option<NonZeroU32>, Option<bool>, Option<char>, Option<Option<bool>>)
      *    - Otherwise lays out compact tagged union with tag at offset 0. */
     {
+        if (vcount > SIZE_MAX / sizeof(MbStructPlan)) {
+            err = MB_LAY_ERR_OVERFLOW;
+            goto cleanup;
+        }
         MbStructPlan *plans = (MbStructPlan *)calloc(vcount, sizeof(MbStructPlan));
         size_t inhabited_count = 0u;
         size_t only_inhabited = 0u;
@@ -2500,6 +2510,9 @@ typedef struct MbStrBuf {
 } MbStrBuf;
 
 static void mb_sb_putc(MbStrBuf *sb, char c) {
+    if (sb->len == SIZE_MAX) {
+        return;
+    }
     if (sb->buf != NULL && sb->cap > 0u && sb->len + 1u < sb->cap) {
         sb->buf[sb->len] = c;
     }
@@ -2621,6 +2634,9 @@ MbLayErr mb_layout_emit_c99_asserts(MbAbiCtx *ctx, MbAbiTypeId ty,
     }
     if (out_len != NULL) {
         *out_len = sb.len;
+    }
+    if (sb.len == SIZE_MAX) {
+        return MB_LAY_ERR_OVERFLOW;
     }
     if (buf == NULL || buf_cap == 0u) {
         return MB_LAY_OK;

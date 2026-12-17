@@ -5,7 +5,7 @@
 use crate::clock::{ClockSource, NativeClock, NoisyVmClock, NoisyVmProfile, SyntheticClock};
 use crate::harness::{BenchConfig, BenchError, DEFAULT_SEED, InterleavedBench, PairSchedule};
 use crate::math::{
-    erfc, exp, f64_to_i64_round, fabs, ln, normal_two_sided_p, sort_f64, sqrt,
+    erfc, exp, f64_to_i64_round, fabs, ln, normal_two_sided_p, quantile_sorted, sort_f64, sqrt,
 };
 use crate::report::{BenchReportRow, format_blaze_tab, format_markdown_table};
 use crate::silicon::{MicroArch, OpKind, SiliconCost, SiliconError};
@@ -116,6 +116,57 @@ fn noisy_vm_paired_abab_detects_5pct_speedup_while_naive_unpaired_fails() {
     // Because thermal throttling heated the VM between the A block and B block, naive unpaired
     // reports candidate B as SLOWER (negative speedup_pct) despite its true 5% speedup!
     assert!(unpaired.speedup_pct < 0.0);
+}
+
+#[test]
+fn unpaired_reversing_nearly_equal_timings_preserves_the_null() {
+    let low = 1u64 << 50;
+    let mut samples = [low; 128];
+    samples[64..].fill(low + 8);
+    let mut reversed = samples;
+    reversed.reverse();
+    let stats = analyze_unpaired(&samples, &reversed).expect("positive samples");
+    assert_eq!((stats.welch_t, stats.two_sided_p), (0.0, 1.0));
+}
+
+#[test]
+fn unpaired_distinguishes_adjacent_constant_times_above_f64_precision() {
+    let low = [u64::MAX - 1; 2];
+    let high = [u64::MAX; 2];
+    let slower = analyze_unpaired(&low, &high).expect("positive samples");
+    let faster = analyze_unpaired(&high, &low).expect("positive samples");
+    assert_eq!((slower.welch_t, slower.two_sided_p), (f64::MAX, 0.0));
+    assert_eq!((faster.welch_t, faster.two_sided_p), (-f64::MAX, 0.0));
+}
+
+#[test]
+fn unpaired_adjacent_times_retain_dispersion() -> Result<(), StatsError> {
+    let hi = u64::MAX;
+    let stats = analyze_unpaired(&[hi - 3, hi - 2], &[hi - 1, hi])?;
+    assert_eq!(stats.baseline_iqr_ns, 0.5);
+    assert_eq!(stats.candidate_iqr_ns, 0.5);
+    assert!(stats.speedup_pct < 0.0);
+    assert!(stats.welch_t > 0.0 && stats.welch_t < f64::MAX);
+    let separated = analyze_unpaired(&[1, 1], &[hi - 1, hi])?;
+    assert_eq!(separated.candidate_iqr_ns, 0.5);
+    assert!(separated.welch_t > 0.0 && separated.welch_t < f64::MAX);
+    Ok(())
+}
+
+#[test]
+fn unpaired_quantized_times_keep_finite_statistics() {
+    let singleton = analyze_unpaired(&[100], &[200, 201]).expect("positive samples");
+    assert_eq!((singleton.welch_t, singleton.two_sided_p), (0.0, 1.0));
+    assert_eq!(singleton.candidate_median_ns, 200.5);
+
+    let same = analyze_unpaired(&[100; 2], &[100; 128]).expect("positive samples");
+    assert_eq!((same.welch_t, same.two_sided_p), (0.0, 1.0));
+
+    let slower = analyze_unpaired(&[1; 2], &[u64::MAX; 2]).expect("positive samples");
+    let faster = analyze_unpaired(&[u64::MAX; 2], &[1; 2]).expect("positive samples");
+    assert_eq!((slower.welch_t, slower.two_sided_p), (f64::MAX, 0.0));
+    assert_eq!((faster.welch_t, faster.two_sided_p), (-f64::MAX, 0.0));
+    assert!(slower.speedup_pct.is_finite() && faster.speedup_pct.is_finite());
 }
 
 #[test]
@@ -236,6 +287,21 @@ fn pair_schedule_is_deterministic_and_counterbalanced() {
 }
 
 #[test]
+fn schedule_lookup_stops_at_the_logical_end_and_the_last_word() {
+    assert_eq!(PairSchedule::new(0, DEFAULT_SEED).order_at(0), None);
+    let full = PairSchedule::new(usize::MAX, DEFAULT_SEED);
+    assert_eq!(full.len(), MAX_PAIRS);
+    for len in [63, 64, 65, MAX_PAIRS - 1, MAX_PAIRS] {
+        let schedule = PairSchedule::new(len, DEFAULT_SEED);
+        let last = schedule.order_at(len - 1);
+        assert!(last.is_some());
+        assert_eq!(last, full.order_at(len - 1));
+        assert_eq!(schedule.order_at(len), None);
+        assert_eq!(schedule.order_at(usize::MAX), None);
+    }
+}
+
+#[test]
 fn silicon_cost_model_and_code_size_regression_gate() {
     // Example rewrite: `(add (sub x y) y) => x` removes 2 integer ALU ops (8 bytes on AArch64).
     let base_a64 = SiliconCost::from_linear_ops(
@@ -301,7 +367,27 @@ fn silicon_cost_model_and_code_size_regression_gate() {
 }
 
 #[test]
+fn exact_regression_threshold_uses_the_observed_ratio() {
+    // 1.0 + 0.14 rounds above 114 / 100 and would admit this exact boundary.
+    let samples = [PairedSample { baseline_ns: 100, candidate_ns: 114, order: PairOrder::Ab }; 32];
+    let mut policy = GatePolicy::strict();
+    policy.max_regression_bps = 1_400;
+    policy.bootstrap_resamples = 64;
+    let stats = match analyze_paired(&samples, DEFAULT_SEED, &policy, None) {
+        Ok(stats) => stats,
+        Err(e) => panic!("valid threshold refused: {e:?}"),
+    };
+    assert_eq!(stats.verdict, BenchVerdict::Slower);
+}
+
+#[test]
 fn math_and_hodges_lehmann_exactness() {
+    assert_eq!(quantile_sorted(&[1.0, f64::INFINITY], 0.0), 1.0);
+    assert_eq!(quantile_sorted(&[f64::INFINITY; 2], 0.25), f64::INFINITY);
+    assert_eq!(quantile_sorted(&[-f64::MAX, f64::MAX], 0.5), 0.0);
+    assert!(hodges_lehmann_sorted(&[1.0, f64::NAN]).is_nan());
+    assert!(hodges_lehmann_sorted(&[f64::NEG_INFINITY, f64::INFINITY]).is_nan());
+    assert_eq!(hodges_lehmann_sorted(&[-f64::MAX, f64::MAX]), 0.0);
     assert!(approx_eq(sqrt(0.0), 0.0, 1e-15));
     assert!(approx_eq(sqrt(2.0), core::f64::consts::SQRT_2, 1e-14));
     assert!(approx_eq(sqrt(1e-310), 1e-155, 1e-168));
@@ -449,4 +535,83 @@ fn validation_refuses_invalid_inputs_cleanly() {
     };
     let frozen_res = bench.run_with_clock(&mut frozen, |_clk| 1u64, |_clk| 2u64, None, None);
     assert!(matches!(frozen_res, Err(BenchError::ClockFrozen { .. })));
+}
+
+#[test]
+fn tied_signed_ranks_use_exact_small_sample_tails() {
+    let tiny = f64::from_bits(1);
+    let tied = wilcoxon_signed_rank(&[tiny, tiny, tiny, tiny, f64::NAN, f64::INFINITY]);
+    assert_eq!(tied.non_zero_n, 4);
+    assert_eq!(tied.two_sided_p, 0.125);
+    // Ranks 1.5, 1.5, 3 give three of eight sign assignments in each tail.
+    // Treating these as ranks 1, 2, 3 would give only two per tail.
+    let mixed = wilcoxon_signed_rank(&[1.0, -1.0, 2.0]);
+    assert_eq!((mixed.w_plus, mixed.w_minus, mixed.two_sided_p), (4.5, 1.5, 0.75));
+    assert_eq!(wilcoxon_signed_rank(&[tiny, -tiny]).two_sided_p, 1.0);
+    assert_eq!(normal_two_sided_p(-0.0), 1.0);
+}
+
+#[test]
+fn paired_extreme_times_preserve_direction_and_finite_ci() -> Result<(), StatsError> {
+    let mut policy = GatePolicy::strict();
+    policy.bootstrap_resamples = 64;
+    for baseline_ns in [1, u64::MAX - 1] {
+        let sample = PairedSample { baseline_ns, candidate_ns: u64::MAX, order: PairOrder::Ab };
+        let stats = analyze_paired(&[sample], DEFAULT_SEED, &policy, None)?;
+        assert_eq!(stats.wilcoxon.non_zero_n, 1);
+        assert!(stats.speedup_pct.is_finite() && stats.speedup_pct < 0.0);
+        assert_eq!(stats.ci.lower_speedup_pct, stats.speedup_pct);
+        assert_eq!(stats.ci.upper_speedup_pct, stats.speedup_pct);
+        assert_eq!(stats.verdict, BenchVerdict::Inconclusive);
+        if baseline_ns == 1 {
+            assert_eq!(stats.speedup_bps, i64::MIN);
+        }
+    }
+    assert_eq!(crate::log_ratio_to_speedup_pct(f64::MAX), -f64::MAX);
+    assert!(crate::log_ratio_to_speedup_pct(f64::NAN).is_nan());
+    Ok(())
+}
+
+#[test]
+fn noisy_clock_rejects_invalid_work_and_saturates_unsigned_time() {
+    let mut profile = NoisyVmProfile::hostile_shared_vm(1);
+    profile.drift_period_us = f64::from_bits(1);
+    let mut clock = NoisyVmClock::new(profile);
+    let mut control = clock.clone();
+    let start = clock.exact_now_ns();
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+        clock.record_work(invalid);
+    }
+    assert_eq!(clock.exact_now_ns(), start);
+    control.record_work(100_000_000.0);
+    clock.record_work(100_000_000.0);
+    assert_eq!(clock.exact_now_ns(), control.exact_now_ns());
+    assert!(clock.exact_now_ns() > start + 1);
+
+    profile.throttle_ramp_per_ms = 0.0;
+    profile.drift_amplitude = 0.0;
+    profile.jitter_amplitude = 0.0;
+    profile.spike_prob_bps = 0;
+    let mut clock = NoisyVmClock::new(profile);
+    let duration = 3u64 << 62;
+    clock.record_work(crate::math::u64_to_f64(duration));
+    assert_eq!(clock.exact_now_ns(), start + duration);
+    clock.record_work(f64::MAX);
+    assert_eq!(clock.exact_now_ns(), u64::MAX);
+    assert!(fabs(crate::math::sin(f64::MAX)) <= 1.0);
+}
+
+#[test]
+fn backward_batch_fails_before_calibration_retries() -> Result<(), BenchError> {
+    let bench = InterleavedBench::new(BenchConfig::standard(DEFAULT_SEED))?;
+    let mut clock = SyntheticClock::new(100, 1);
+    let result = bench.run_with_clock(
+        &mut clock,
+        |c| *c = SyntheticClock::new(0, 1),
+        |c| c.advance_ns(100),
+        None,
+        None,
+    );
+    assert!(matches!(result, Err(BenchError::ClockFrozen { batch_iters: 1, .. })));
+    Ok(())
 }

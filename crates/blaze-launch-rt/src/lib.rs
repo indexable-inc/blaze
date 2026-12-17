@@ -44,7 +44,7 @@
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
 ))]
-#![feature(allocator_api, core_intrinsics)]
+#![feature(allocator_api, core_intrinsics, fn_static)]
 #![expect(
     internal_features,
     reason = "`core::intrinsics::catch_unwind` stops an uncaught guest exception at `run_mode::call_entry` without invoking host `panic_unwind::__rust_panic_cleanup`"
@@ -61,6 +61,33 @@
     unsafe,
     reason = "a launcher runs code it placed itself: memory that code runs from (an anonymous write view remapped read+execute at the code address on macOS, a memfd mapped twice on Linux), its own machine code (gates, stubs, the resolver, the observe stubs), slot words, body words and thread-locals the program's threads read, the counter table and mark bitmap they write, `dlsym` and the system's unwinder; the control thread is the only writer of code and of every word, and writes code only where nothing can be running"
 )]
+
+// Process-owned records, argv and debugger registrations can outlive a run.
+static PROCESS_ALLOC: blaze_own::Erased<blaze_launch::Kept> = blaze_own::Erased::new(blaze_launch::KEPT);
+
+const fn wide(value: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(value)
+}
+
+/// Reinterprets a thin function pointer as a raw code pointer.
+///
+/// # Safety
+/// `entry` must be a thin function pointer with the size and representation of `*const ()`.
+pub(crate) unsafe fn fn_raw_ptr<F: core::ops::FnPtr>(entry: F) -> *const () {
+    const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<*const ()>()) };
+    // SAFETY: the caller supplies a thin function pointer. Code and data pointers
+    // share a representation on all supported 64-bit targets.
+    unsafe { core::mem::transmute_copy(&entry) }
+}
+
+/// Guest code calls these addresses after they have crossed an integer ABI.
+///
+/// # Safety
+/// `entry` must be a thin function pointer with the size and representation of `*const ()`.
+pub(crate) unsafe fn fn_address<F: core::ops::FnPtr>(entry: F) -> u64 {
+    // SAFETY: the caller upholds `fn_raw_ptr`'s precondition.
+    wide(unsafe { fn_raw_ptr(entry) }.expose_provenance())
+}
 
 pub mod arch;
 #[cfg(unix)]

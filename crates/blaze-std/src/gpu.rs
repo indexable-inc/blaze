@@ -6,7 +6,7 @@
 //!   explicit host grant via [`Gpu::grant_for_host`]; [`Gpu::cpu`] is always available as the
 //!   deterministic CPU provider used by tests and simulations (plus [`Gpu::cpu_discrete`] to model
 //!   discrete host/device dirty-range coherence on the CPU). [`Gpu::token`] mints a zero-byte
-//!   `Copy` proof token ([`GpuToken`]) for `CxBundle` / `using` functions, and [`Gpu::ray_tracing`]
+//!   `Copy` proof token ([`GpuToken`]) for `using` functions, and [`Gpu::ray_tracing`]
 //!   gates hardware ray tracing explicitly via `Option<GpuRayTracing>` with zero silent fallback.
 //!   Hardware video encoding ([`crate::video::Encoder::hardware`]) takes `&Gpu` to prove the
 //!   program was handed a device.
@@ -38,7 +38,7 @@ use core::{
     fmt,
     marker::PhantomData,
     mem::{align_of, size_of},
-    ops::{Deref, DerefMut, Range},
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -48,10 +48,11 @@ use blaze_own::{
     DropWith, Vec as OwnVec,
     pod::{
         CastError, Pod, bytes_of, bytes_of_slice, bytes_of_slice_mut, try_cast_slice,
-        try_cast_slice_mut, try_from_bytes, try_pod_read_unaligned,
+        try_cast_slice_mut, try_pod_read_unaligned,
     },
 };
 
+use crate::int::{self, Cast};
 use crate::{Stopped, cx::Cx, own::Capability, unfinished::Unfinished};
 
 /// Which provider backs a [`Gpu`] capability.
@@ -101,47 +102,46 @@ pub const MAX_ACCEL_BINDINGS: usize = 4;
 /// Maximum inline byte size of a kernel uniform block bound through [`DispatchEncoder::bind_uniform`].
 pub const MAX_UNIFORM_BYTES: usize = 256;
 
-macro_rules! backend_id {
-    (#[$doc:meta] $name:ident, #[$constructor:meta] from_raw) => {
-        #[$doc]
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub struct $name(u64);
+/// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct GpuBufId(u64);
 
-        impl $name {
-            #[$constructor]
-            #[inline]
-            pub const fn from_raw(raw: u64) -> Self {
-                Self(raw)
-            }
-
-            /// Underlying backend identifier.
-            #[inline]
-            pub const fn raw(self) -> u64 {
-                self.0
-            }
-        }
-    };
-}
-
-backend_id! {
-    /// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
-    GpuBufId,
+impl GpuBufId {
     /// Constructs a [`GpuBufId`] from a backend-assigned non-zero identifier.
-    from_raw
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
 }
 
-backend_id! {
-    /// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
-    AccelStructId,
+/// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AccelStructId(u64);
+
+impl AccelStructId {
     /// Constructs an [`AccelStructId`] from a backend-assigned identifier.
-    from_raw
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
 }
 
-backend_id! {
-    /// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
-    SubmissionId,
+/// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SubmissionId(u64);
+
+impl SubmissionId {
     /// Constructs a [`SubmissionId`] from a backend-assigned identifier.
-    from_raw
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
 }
 
 /// Device and tenant execution limits carried by a [`Gpu`] capability.
@@ -172,7 +172,7 @@ impl GpuLimits {
         max_workgroups_x: 65_535,
         max_workgroups_y: 65_535,
         max_workgroups_z: 65_535,
-        max_bindings: MAX_SAFE_BINDINGS as u8,
+        max_bindings: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
         max_gpu_fuel: 10_000_000,
         supports_hw_ray_tracing: false,
     };
@@ -188,7 +188,7 @@ impl GpuLimits {
             || self.max_workgroups_y == 0
             || self.max_workgroups_z == 0
             || self.max_bindings == 0
-            || (self.max_bindings as usize) > MAX_SAFE_BINDINGS
+            || Cast::<u8, usize>::widen(self.max_bindings) > MAX_SAFE_BINDINGS
             || self.max_gpu_fuel == 0
         {
             return Err(GpuError::InvalidLimits);
@@ -439,9 +439,7 @@ impl BudgetNode {
                     asked: bytes,
                 });
             };
-            if let Some(limit) = self.limit
-                && next > limit
-            {
+            if let Some(limit) = self.limit.filter(|&limit| next > limit) {
                 return Err(GpuError::BudgetExceeded {
                     limit,
                     used: current,
@@ -467,9 +465,7 @@ impl BudgetNode {
             return Ok(());
         }
         self.try_reserve_here(bytes)?;
-        if let Some(outer) = &self.outer
-            && let Err(err) = outer.try_reserve(bytes)
-        {
+        if let Some(Err(err)) = self.outer.as_ref().map(|outer| outer.try_reserve(bytes)) {
             self.used.fetch_sub(bytes, Ordering::AcqRel);
             return Err(err);
         }
@@ -556,7 +552,7 @@ fn check_cx(cx: &Cx) -> Result<(), GpuError> {
         Ok(()) => Ok(()),
         Err(Stopped::Cancelled { .. }) => Err(GpuError::Cancelled),
         Err(Stopped::Deadline { .. }) => Err(GpuError::Deadline),
-        Err(Stopped::OutOfMemory { asked, .. }) => Err(GpuError::OutOfMemory { asked: asked as u64 }),
+        Err(Stopped::OutOfMemory { asked, .. }) => Err(GpuError::OutOfMemory { asked: Cast::<usize, u64>::widen(asked) }),
         Err(Stopped::Stalled { .. }) => Err(GpuError::Cancelled),
     }
 }
@@ -571,14 +567,13 @@ fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
     let total = len
         .checked_mul(elem)
         .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
-    u64::try_from(total).map_err(|_| GpuError::OutOfMemory { asked: u64::MAX })
+    Ok(Cast::<usize, u64>::widen(total))
 }
 
 /// Zero-byte `Copy` proof token proving the caller holds a [`Gpu`] capability.
 ///
 /// Pure `using {}` code has no `GpuToken` and cannot forge one; it is minted only from a live
-/// [`Gpu`] via [`Gpu::token`]. Fits in zero bytes inside [`crate::context::CxBundle`] and
-/// `bstd::using_fn!` (`using(gpu: GpuToken)`).
+/// [`Gpu`] via [`Gpu::token`].
 #[blaze::capability]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuToken {
@@ -885,9 +880,7 @@ impl Gpu {
     /// limit and `self`'s budget chain.
     #[blaze::nonblocking]
     pub fn with_budget(&self, max_bytes: u64) -> Result<Gpu, GpuError> {
-        if let Some(current) = self.budget.limit
-            && max_bytes > current
-        {
+        if let Some(current) = self.budget.limit.filter(|&current| max_bytes > current) {
             return Err(GpuError::BudgetWidened {
                 current,
                 requested: max_bytes,
@@ -1002,15 +995,13 @@ impl Gpu {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions { width, height });
         }
-        let pixel_count = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        let pixel_count = int::idx(width)
+            .checked_mul(int::idx(height))
             .ok_or(GpuError::InvalidDimensions { width, height })?;
         let byte_len_usize = pixel_count
             .checked_mul(4)
             .ok_or(GpuError::InvalidDimensions { width, height })?;
-        let byte_len = u64::try_from(byte_len_usize)
-            .map_err(|_| GpuError::InvalidDimensions { width, height })?;
+        let byte_len = Cast::<usize, u64>::widen(byte_len_usize);
         let lease = BudgetLease::acquire(&self.budget, byte_len)?;
         let mut pixels = OwnVec::try_with_capacity_in(byte_len_usize, alloc)
             .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
@@ -1679,9 +1670,9 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return false;
         }
-        let Some(idx) = (y as usize)
-            .checked_mul(self.width as usize)
-            .and_then(|row| row.checked_add(x as usize))
+        let Some(idx) = int::idx(y)
+            .checked_mul(int::idx(self.width))
+            .and_then(|row| row.checked_add(int::idx(x)))
             .and_then(|px| px.checked_mul(4))
         else {
             return false;
@@ -1689,15 +1680,15 @@ impl<A: Allocator> RenderTarget<A> {
         let Some(end) = idx.checked_add(4) else {
             return false;
         };
-        let Some(dst) = self.pixels.as_mut_slice().get_mut(idx..end) else {
+        let Some([r, g, b, a]) = self.pixels.as_mut_slice().get_mut(idx..end) else {
             return false;
         };
-        let [r, g, b, a] = rgba;
-        if let Some(chunk) = dst.first_chunk_mut::<4>() {
-            *chunk = [r, g, b, a];
-            return true;
-        }
-        false
+        let [red, green, blue, alpha] = rgba;
+        *r = red;
+        *g = green;
+        *b = blue;
+        *a = alpha;
+        true
     }
 
     /// Reads the RGBA8 pixel at `(x, y)`, or `None` if out of bounds.
@@ -1708,12 +1699,13 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let idx = (y as usize)
-            .checked_mul(self.width as usize)?
-            .checked_add(x as usize)?
+        let idx = int::idx(y)
+            .checked_mul(int::idx(self.width))?
+            .checked_add(int::idx(x))?
             .checked_mul(4)?;
         let end = idx.checked_add(4)?;
-        self.pixels.as_slice().get(idx..end)?.first_chunk::<4>().copied()
+        let Ok(pixel) = self.pixels.as_slice().get(idx..end)?.try_into() else { return None };
+        Some(pixel)
     }
 
     /// Evaluates `shader(x, y)` deterministically over every pixel in row-major order, checking
@@ -1726,14 +1718,14 @@ impl<A: Allocator> RenderTarget<A> {
         check_cx(cx)?;
         let width = self.width;
         let height = self.height;
-        let row_bytes = (width as usize) * 4;
+        let row_bytes = int::idx(width) * 4;
         let buf = self.pixels.as_mut_slice();
         for y in 0..height {
             check_cx(cx)?;
-            let row_start = (y as usize) * row_bytes;
+            let row_start = int::idx(y) * row_bytes;
             let row = &mut buf[row_start..row_start + row_bytes];
             for x in 0..width {
-                let offset = (x as usize) * 4;
+                let offset = int::idx(x) * 4;
                 row[offset..offset + 4].copy_from_slice(&shader(x, y));
             }
         }
@@ -1803,11 +1795,7 @@ impl<T: Pod> GpuBuf<T> {
             used: backend.vram_bytes(),
             asked: u64::MAX,
         })?;
-        let byte_len = u64::try_from(total_usize).map_err(|_| GpuError::BufferQuotaExceeded {
-            limit: max_bytes,
-            used: backend.vram_bytes(),
-            asked: u64::MAX,
-        })?;
+        let byte_len = Cast::<usize, u64>::widen(total_usize);
         if byte_len > max_bytes {
             return Err(GpuError::BufferQuotaExceeded {
                 limit: max_bytes,
@@ -1838,11 +1826,7 @@ impl<T: Pod> GpuBuf<T> {
         }
         let max_bytes = effective_vram_limit(gpu);
         let bytes = bytes_of_slice(src);
-        let byte_len = u64::try_from(bytes.len()).map_err(|_| GpuError::BufferQuotaExceeded {
-            limit: max_bytes,
-            used: backend.vram_bytes(),
-            asked: u64::MAX,
-        })?;
+        let byte_len = Cast::<usize, u64>::widen(bytes.len());
         if byte_len > max_bytes {
             return Err(GpuError::BufferQuotaExceeded {
                 limit: max_bytes,
@@ -1944,103 +1928,44 @@ impl<T: Pod> GpuBuf<T> {
         backend.read_vram(self.id, bytes_of_slice_mut(dst))
     }
 
-    /// Zero-copy read-only CPU slice borrow on unified-memory devices ([`MemoryKind::Unified`]).
-    ///
-    /// Verifies [`Gpu::unified_memory`] and delegates to [`GpuBackend::unified_slice`] (returning
-    /// `Err(GpuError::NotUnifiedMemory)` on discrete VRAM — zero silent copy fallback). The
-    /// returned [`UnifiedSlice`] borrow guard holds `&self` and registers an active host borrow on
-    /// `backend` until dropped, forbidding [`GpuBuf::free`], [`GpuBuf::upload`], and GPU kernel
-    /// dispatches referencing this buffer while the CPU slice borrow is alive.
-    pub fn as_unified_slice<'a, 'b, B: GpuBackend>(
-        &'a self,
+    /// Runs a callback while holding a shared host borrow of the buffer.
+    pub fn with_unified_slice<B: GpuBackend, R>(
+        &self,
         gpu: &Gpu,
-        backend: &'b B,
-    ) -> Result<UnifiedSlice<'a, 'b, T, B>, GpuError> {
-        let unified = gpu.unified_memory()?;
-        self.as_unified_slice_with(unified, backend)
+        backend: &B,
+        f: impl FnOnce(&[T]) -> R,
+    ) -> Result<R, GpuError> {
+        gpu.unified_memory()?;
+        backend.with_unified_bytes(self.id, self.byte_len, |bytes| {
+            self.validate_unified_slice(try_cast_slice::<u8, T>(bytes), bytes.len()).map(f)
+        })?
     }
 
-    /// Zero-copy exclusive mutable CPU slice borrow on unified-memory devices
-    /// ([`MemoryKind::Unified`]).
-    ///
-    /// Verifies [`Gpu::unified_memory`] and delegates to [`GpuBackend::unified_slice_mut`]
-    /// (returning `Err(GpuError::NotUnifiedMemory)` on discrete VRAM — zero silent copy fallback).
-    /// The returned [`UnifiedSliceMut`] borrow guard holds `&mut self` (statically forbidding both
-    /// `bind_ro` and `bind_rw` GPU dispatches, `upload`, `download`, and `free` at compile time)
-    /// and tracks the exclusive host borrow on `backend` until dropped.
-    pub fn as_unified_slice_mut<'a, 'b, B: GpuBackend>(
-        &'a mut self,
+    /// Runs a callback while holding an exclusive host borrow of the buffer.
+    pub fn with_unified_slice_mut<B: GpuBackend, R>(
+        &mut self,
         gpu: &Gpu,
-        backend: &'b B,
-    ) -> Result<UnifiedSliceMut<'a, 'b, T, B>, GpuError> {
-        let unified = gpu.unified_memory()?;
-        self.as_unified_slice_mut_with(unified, backend)
+        backend: &B,
+        f: impl FnOnce(&mut [T]) -> R,
+    ) -> Result<R, GpuError> {
+        gpu.unified_memory()?;
+        backend.with_unified_bytes_mut(self.id, self.byte_len, |bytes| {
+            let actual_bytes = bytes.len();
+            self.validate_unified_slice(try_cast_slice_mut::<u8, T>(bytes), actual_bytes).map(f)
+        })?
     }
 
-    /// Zero-copy read-only CPU slice borrow using a pre-checked [`GpuUnifiedMemory`] proof token.
-    pub fn as_unified_slice_with<'a, 'b, B: GpuBackend>(
-        &'a self,
-        unified: GpuUnifiedMemory,
-        backend: &'b B,
-    ) -> Result<UnifiedSlice<'a, 'b, T, B>, GpuError> {
-        let raw = backend.unified_slice(self.id, self.byte_len)?;
-        let bytes = raw.as_bytes();
-        let slice = match try_cast_slice::<u8, T>(bytes) {
-            Ok(slice) => slice,
-            Err(err) => {
-                backend.release_unified_slice(self.id);
-                return Err(map_unified_cast_error::<T>(err, self.len, bytes.len()));
-            }
-        };
-        if slice.len() != self.len {
-            let actual = slice.len();
-            backend.release_unified_slice(self.id);
-            return Err(GpuError::LengthMismatch {
-                expected: self.len,
-                actual,
-            });
+    fn validate_unified_slice<S: AsRef<[T]>>(
+        &self,
+        cast: Result<S, CastError>,
+        actual_bytes: usize,
+    ) -> Result<S, GpuError> {
+        let slice = cast.map_err(|err| map_unified_cast_error::<T>(err, self.len, actual_bytes))?;
+        let actual = slice.as_ref().len();
+        if actual != self.len {
+            return Err(GpuError::LengthMismatch { expected: self.len, actual });
         }
-        Ok(UnifiedSlice {
-            id: self.id,
-            slice,
-            backend,
-            _buf: PhantomData,
-            _proof: unified,
-        })
-    }
-
-    /// Zero-copy exclusive mutable CPU slice borrow using a pre-checked [`GpuUnifiedMemory`] proof
-    /// token.
-    pub fn as_unified_slice_mut_with<'a, 'b, B: GpuBackend>(
-        &'a mut self,
-        unified: GpuUnifiedMemory,
-        backend: &'b B,
-    ) -> Result<UnifiedSliceMut<'a, 'b, T, B>, GpuError> {
-        let raw = backend.unified_slice_mut(self.id, self.byte_len)?;
-        let bytes = raw.into_bytes_mut();
-        let actual_bytes = bytes.len();
-        let slice = match try_cast_slice_mut::<u8, T>(bytes) {
-            Ok(slice) => slice,
-            Err(err) => {
-                backend.release_unified_slice_mut(self.id);
-                return Err(map_unified_cast_error::<T>(err, self.len, actual_bytes));
-            }
-        };
-        if slice.len() != self.len {
-            let actual = slice.len();
-            backend.release_unified_slice_mut(self.id);
-            return Err(GpuError::LengthMismatch {
-                expected: self.len,
-                actual,
-            });
-        }
-        Ok(UnifiedSliceMut {
-            id: self.id,
-            slice,
-            backend,
-            _buf: PhantomData,
-            _proof: unified,
-        })
+        Ok(slice)
     }
 
     /// Explicitly frees this VRAM buffer back to `backend`, consuming the linear handle.
@@ -2100,215 +2025,6 @@ const fn map_unified_cast_error<T: Pod>(
                 None => 0,
             },
         },
-    }
-}
-
-/// Zero-copy read-only byte view returned by [`GpuBackend::unified_slice`].
-pub struct UnifiedBytes<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> UnifiedBytes<'a> {
-    /// Wraps a pinned unified-memory read-only byte slice from a backend driver.
-    #[inline]
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// Underlying read-only byte slice.
-    #[inline]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.bytes
-    }
-}
-
-/// Zero-copy exclusive mutable byte view returned by [`GpuBackend::unified_slice_mut`].
-pub struct UnifiedBytesMut<'a> {
-    bytes: &'a mut [u8],
-}
-
-impl<'a> UnifiedBytesMut<'a> {
-    /// Wraps a pinned unified-memory exclusive mutable byte slice from a backend driver.
-    #[inline]
-    pub const fn new(bytes: &'a mut [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// Underlying read-only byte view.
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8] {
-        self.bytes
-    }
-
-    /// Underlying exclusive mutable byte view.
-    #[inline]
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        self.bytes
-    }
-
-    /// Consumes this wrapper and yields the underlying mutable byte slice.
-    #[inline]
-    pub fn into_bytes_mut(self) -> &'a mut [u8] {
-        self.bytes
-    }
-}
-
-/// Proof-checked zero-copy read-only host borrow guard for a unified-memory [`GpuBuf<T>`].
-///
-/// While alive, holds a shared borrow of the [`GpuBuf`] (statically forbidding [`GpuBuf::free`],
-/// [`GpuBuf::upload`], and [`DispatchEncoder::bind_rw`]) and an active host borrow on `backend`
-/// (refusing any GPU kernel dispatch reading or writing this buffer with
-/// [`GpuError::BufferHostBorrowed`]).
-///
-/// ```compile_fail,E0502
-/// use bstd::gpu::{
-///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
-///     SafeKernelRef, SimGpuBackend,
-/// };
-///
-/// let limits = GpuLimits::DEFAULT;
-/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
-/// let backend = SimGpuBackend::new(limits);
-/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
-///     kernel_id: 1,
-///     safety_cert_digest: [0x22; 32],
-///     uniform_schema_hash: 0,
-///     workgroup_size: [64, 1, 1],
-///     max_gpu_fuel: 10_000,
-/// }).unwrap();
-///
-/// let mut buf = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 4).unwrap();
-/// let view = buf.as_unified_slice(&gpu, &backend).unwrap();
-/// let mut enc = DispatchEncoder::new(&kernel);
-/// let _ = enc.bind_rw(0, &mut buf); // E0502: cannot mutably bind `buf` while `view` is alive
-/// let _ = view.len();
-/// ```
-#[must_use = "unified-memory borrow guard holds the zero-copy CPU slice lease until dropped"]
-pub struct UnifiedSlice<'a, 'b, T: Pod, B: GpuBackend> {
-    id: GpuBufId,
-    slice: &'b [T],
-    backend: &'b B,
-    _buf: PhantomData<&'a GpuBuf<T>>,
-    _proof: GpuUnifiedMemory,
-}
-
-macro_rules! unified_slice_access {
-    ($guard:ident) => {
-        impl<T: Pod, B: GpuBackend> $guard<'_, '_, T, B> {
-            /// Returns the zero-copy read-only host slice bounded by the guard lifetime.
-            #[inline]
-            pub fn as_slice(&self) -> &[T] {
-                self.slice
-            }
-
-            /// Returns the [`GpuUnifiedMemory`] proof token that authorized this borrow.
-            #[inline]
-            pub const fn unified_proof(&self) -> GpuUnifiedMemory {
-                self._proof
-            }
-        }
-
-        impl<T: Pod, B: GpuBackend> Deref for $guard<'_, '_, T, B> {
-            type Target = [T];
-
-            #[inline]
-            fn deref(&self) -> &[T] {
-                self.slice
-            }
-        }
-
-        impl<T: Pod, B: GpuBackend> AsRef<[T]> for $guard<'_, '_, T, B> {
-            #[inline]
-            fn as_ref(&self) -> &[T] {
-                self.slice
-            }
-        }
-
-        impl<T: Pod + fmt::Debug, B: GpuBackend> fmt::Debug for $guard<'_, '_, T, B> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(core::stringify!($guard))
-                    .field("id", &self.id)
-                    .field("slice", &self.slice)
-                    .finish()
-            }
-        }
-    };
-}
-
-unified_slice_access!(UnifiedSlice);
-
-impl<T: Pod, B: GpuBackend> Drop for UnifiedSlice<'_, '_, T, B> {
-    fn drop(&mut self) {
-        self.backend.release_unified_slice(self.id);
-    }
-}
-
-/// Proof-checked zero-copy exclusive mutable host borrow guard for a unified-memory [`GpuBuf<T>`].
-///
-/// While alive, holds an exclusive `&mut` borrow of the [`GpuBuf`] (statically forbidding both
-/// [`DispatchEncoder::bind_ro`] and [`DispatchEncoder::bind_rw`], [`GpuBuf::upload`],
-/// [`GpuBuf::download`], and [`GpuBuf::free`] at compile time) and marks the buffer exclusively
-/// host-borrowed on `backend` until dropped.
-///
-/// ```compile_fail,E0502
-/// use bstd::gpu::{
-///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
-///     SafeKernelRef, SimGpuBackend,
-/// };
-///
-/// let limits = GpuLimits::DEFAULT;
-/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
-/// let backend = SimGpuBackend::new(limits);
-/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
-///     kernel_id: 1,
-///     safety_cert_digest: [0x22; 32],
-///     uniform_schema_hash: 0,
-///     workgroup_size: [64, 1, 1],
-///     max_gpu_fuel: 10_000,
-/// }).unwrap();
-///
-/// let mut buf = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 4).unwrap();
-/// let mut view = buf.as_unified_slice_mut(&gpu, &backend).unwrap();
-/// let mut enc = DispatchEncoder::new(&kernel);
-/// let _ = enc.bind_ro(0, &buf); // E0502: cannot bind `buf` for GPU reading while `view` is alive
-/// view[0] = 1.0;
-/// ```
-#[must_use = "unified-memory borrow guard holds the exclusive zero-copy CPU slice lease until dropped"]
-pub struct UnifiedSliceMut<'a, 'b, T: Pod, B: GpuBackend> {
-    id: GpuBufId,
-    slice: &'b mut [T],
-    backend: &'b B,
-    _buf: PhantomData<&'a mut GpuBuf<T>>,
-    _proof: GpuUnifiedMemory,
-}
-
-unified_slice_access!(UnifiedSliceMut);
-
-impl<T: Pod, B: GpuBackend> UnifiedSliceMut<'_, '_, T, B> {
-    /// Returns the zero-copy exclusive mutable host slice bounded by the guard lifetime.
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.slice
-    }
-}
-
-impl<T: Pod, B: GpuBackend> DerefMut for UnifiedSliceMut<'_, '_, T, B> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.slice
-    }
-}
-
-impl<T: Pod, B: GpuBackend> AsMut<[T]> for UnifiedSliceMut<'_, '_, T, B> {
-    #[inline]
-    fn as_mut(&mut self) -> &mut [T] {
-        self.slice
-    }
-}
-
-impl<T: Pod, B: GpuBackend> Drop for UnifiedSliceMut<'_, '_, T, B> {
-    fn drop(&mut self) {
-        self.backend.release_unified_slice_mut(self.id);
     }
 }
 
@@ -2623,10 +2339,10 @@ impl GpuDispatchNeed {
         if gx == 0 || gy == 0 || gz == 0 {
             return None;
         }
-        let Some(xy) = (gx as u64).checked_mul(gy as u64) else {
+        let Some(xy) = Cast::<u32, u64>::widen(gx).checked_mul(Cast::<u32, u64>::widen(gy)) else {
             return None;
         };
-        xy.checked_mul(gz as u64)
+        xy.checked_mul(Cast::<u32, u64>::widen(gz))
     }
 
     /// Re-validates all safety invariants of a [`GpuDispatchNeed`] against `limits` (used by
@@ -2697,7 +2413,7 @@ impl GpuDispatchNeed {
             if usize::from(entry.slot) >= MAX_SAFE_BINDINGS {
                 return Err(GpuError::BindingSlotOutOfRange {
                     slot: entry.slot,
-                    max_slots: MAX_SAFE_BINDINGS as u8,
+                    max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
                 });
             }
             let bit = 1u32.wrapping_shl(u32::from(entry.slot));
@@ -2713,7 +2429,7 @@ impl GpuDispatchNeed {
             if usize::from(entry.slot) >= MAX_SAFE_BINDINGS {
                 return Err(GpuError::BindingSlotOutOfRange {
                     slot: entry.slot,
-                    max_slots: MAX_SAFE_BINDINGS as u8,
+                    max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
                 });
             }
             let bit = 1u32.wrapping_shl(u32::from(entry.slot));
@@ -2881,7 +2597,7 @@ impl<'a> DispatchEncoder<'a> {
         if usize::from(slot) >= MAX_SAFE_BINDINGS {
             return Err(GpuError::BindingSlotOutOfRange {
                 slot,
-                max_slots: MAX_SAFE_BINDINGS as u8,
+                max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
         let bit = 1u32 << slot;
@@ -2892,7 +2608,7 @@ impl<'a> DispatchEncoder<'a> {
         if idx >= MAX_ACCEL_BINDINGS {
             return Err(GpuError::TooManyBindings {
                 count: self.accel_binding_count.saturating_add(1),
-                max: MAX_ACCEL_BINDINGS as u8,
+                max: Cast::<usize, u8>::truncate(MAX_ACCEL_BINDINGS),
             });
         }
         self.accel_bindings[idx] = Some(AccelBindingDesc {
@@ -2927,7 +2643,7 @@ impl<'a> DispatchEncoder<'a> {
             });
         }
         self.uniform_bytes[..raw.len()].copy_from_slice(raw);
-        self.uniform_len = raw.len() as u16;
+        self.uniform_len = Cast::<usize, u16>::truncate(raw.len());
         self.uniform_bound = true;
         Ok(())
     }
@@ -2942,7 +2658,7 @@ impl<'a> DispatchEncoder<'a> {
         if usize::from(slot) >= MAX_SAFE_BINDINGS {
             return Err(GpuError::BindingSlotOutOfRange {
                 slot,
-                max_slots: MAX_SAFE_BINDINGS as u8,
+                max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
         let bit = 1u32 << slot;
@@ -2953,7 +2669,7 @@ impl<'a> DispatchEncoder<'a> {
         if idx >= MAX_SAFE_BINDINGS {
             return Err(GpuError::TooManyBindings {
                 count: self.binding_count.saturating_add(1),
-                max: MAX_SAFE_BINDINGS as u8,
+                max: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
             });
         }
         self.bindings[idx] = Some(BindingDesc {
@@ -2971,13 +2687,13 @@ impl<'a> DispatchEncoder<'a> {
     /// Number of bound buffers.
     #[inline]
     pub const fn binding_count(&self) -> usize {
-        self.binding_count as usize
+        Cast::<u8, usize>::widen(self.binding_count)
     }
 
     /// Number of bound acceleration structures.
     #[inline]
     pub const fn accel_binding_count(&self) -> usize {
-        self.accel_binding_count as usize
+        Cast::<u8, usize>::widen(self.accel_binding_count)
     }
 
     /// Total VRAM bytes currently bound across buffers and acceleration structures.
@@ -3272,40 +2988,34 @@ pub trait GpuBackend {
     /// Number of submissions currently in flight.
     fn in_flight_dma(&self) -> u32;
 
-    /// Zero-copy read-only byte view of a live unified-memory buffer (`MemoryKind::Unified`).
-    ///
-    /// Discrete-VRAM backends return `Err(GpuError::NotUnifiedMemory)` by default (Rule 3: zero
-    /// silent staging-copy fallback). Unified-memory backends must keep the buffer pinned and
-    /// refuse freeing or GPU dispatches on `id` until [`Self::release_unified_slice`] runs.
-    fn unified_slice(&self, id: GpuBufId, byte_len: u64) -> Result<UnifiedBytes<'_>, GpuError> {
-        let _ = (id, byte_len);
-        Err(GpuError::NotUnifiedMemory)
-    }
-
-    /// Zero-copy exclusive mutable byte view of a live unified-memory buffer
-    /// (`MemoryKind::Unified`).
-    ///
-    /// Discrete-VRAM backends return `Err(GpuError::NotUnifiedMemory)` by default. Unified-memory
-    /// backends must enforce exclusive host access and refuse freeing, reads/writes, or GPU
-    /// dispatches on `id` until [`Self::release_unified_slice_mut`] runs.
-    fn unified_slice_mut(
+    /// Runs `f` with exactly `byte_len` bytes of unified memory. The backend must keep
+    /// the buffer pinned and reject frees, dispatches and conflicting borrows until
+    /// the callback returns or unwinds. Backends without host access refuse the borrow.
+    fn with_unified_bytes<R>(
         &self,
         id: GpuBufId,
         byte_len: u64,
-    ) -> Result<UnifiedBytesMut<'_>, GpuError> {
-        let _ = (id, byte_len);
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, GpuError>
+    where
+        Self: Sized,
+    {
+        let _ = (id, byte_len, f);
         Err(GpuError::NotUnifiedMemory)
     }
 
-    /// Releases a read-only unified-memory host borrow acquired via [`Self::unified_slice`].
-    fn release_unified_slice(&self, id: GpuBufId) {
-        let _ = id;
-    }
-
-    /// Releases an exclusive mutable unified-memory host borrow acquired via
-    /// [`Self::unified_slice_mut`].
-    fn release_unified_slice_mut(&self, id: GpuBufId) {
-        let _ = id;
+    /// Like [`Self::with_unified_bytes`], with exclusive access for the callback.
+    fn with_unified_bytes_mut<R>(
+        &self,
+        id: GpuBufId,
+        byte_len: u64,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, GpuError>
+    where
+        Self: Sized,
+    {
+        let _ = (id, byte_len, f);
+        Err(GpuError::NotUnifiedMemory)
     }
 }
 
@@ -3494,9 +3204,7 @@ impl SimGpuBackend {
     ) -> Result<(), GpuError> {
         let mut st = self.state.lock();
         for slot in st.kernels.iter_mut() {
-            if let Some(existing) = slot
-                && existing.kernel_id == kernel_id
-            {
+            if let Some(existing) = slot.as_mut().filter(|entry| entry.kernel_id == kernel_id) {
                 existing.behavior = behavior;
                 return Ok(());
             }
@@ -3731,18 +3439,17 @@ impl GpuBackend for SimGpuBackend {
         let id = GpuBufId(st.next_buf_id);
         st.next_buf_id = st.next_buf_id.saturating_add(1);
 
-        let (data_offset, data_len, has_backing) =
-            if let Ok(len_usize) = usize::try_from(byte_len)
-                && len_usize <= SIM_DATA_POOL_BYTES.saturating_sub(st.pool_used)
-            {
+        let remaining = SIM_DATA_POOL_BYTES.saturating_sub(st.pool_used);
+        let (data_offset, data_len, has_backing) = match usize::try_from(byte_len) {
+            Ok(len_usize) if len_usize <= remaining => {
                 let start = st.pool_used;
                 let end = start + len_usize;
                 st.pool[start..end].fill(0);
                 st.pool_used = end;
                 (start, len_usize, true)
-            } else {
-                (0, 0, false)
-            };
+            }
+            Ok(_) | Err(_) => (0, 0, false),
+        };
 
         st.buffers[free_idx] = Some(SimBufSlot {
             id,
@@ -3790,9 +3497,9 @@ impl GpuBackend for SimGpuBackend {
         let Some(slot) = st.buffers[idx] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != slot.byte_len {
+        if Cast::<usize, u64>::widen(bytes.len()) != slot.byte_len {
             return Err(GpuError::LengthMismatch {
-                expected: slot.byte_len as usize,
+                expected: Cast::<u64, usize>::truncate(slot.byte_len),
                 actual: bytes.len(),
             });
         }
@@ -3814,9 +3521,9 @@ impl GpuBackend for SimGpuBackend {
         let Some(slot) = st.buffers[idx] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
-        if u64::try_from(dst.len()).unwrap_or(u64::MAX) != slot.byte_len {
+        if Cast::<usize, u64>::widen(dst.len()) != slot.byte_len {
             return Err(GpuError::LengthMismatch {
-                expected: slot.byte_len as usize,
+                expected: Cast::<u64, usize>::truncate(slot.byte_len),
                 actual: dst.len(),
             });
         }
@@ -3949,18 +3656,15 @@ impl GpuBackend for SimGpuBackend {
 impl Handler<GpuDispatchNeed> for SimGpuBackend {
     type Error = GpuError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: GpuDispatchNeed,
-        deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
     ) -> Result<Out, Self::Error> {
         let outcome = self.execute_need(request)?;
         Ok(deliver(Perform::Answered(outcome)))
     }
 }
-
-// Unused import guard when `try_from_bytes` is only needed by downstream callers.
-const _: fn(&[u8]) -> Result<&u32, blaze_own::pod::CastError> = try_from_bytes::<u32>;
 
 #[cfg(test)]
 mod tests {
@@ -3969,7 +3673,6 @@ mod tests {
     use blaze_sim::Config;
 
     use super::*;
-    use crate::context::CxBundle;
 
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -4031,12 +3734,8 @@ mod tests {
             .expect("host gpu grant");
         assert_eq!(gpu.limits(), limits);
 
-        // Zero-byte Copy proof token works inside CxBundle / using_fn!.
         let tok: GpuToken = gpu.token();
         assert_eq!(core::mem::size_of_val(&tok), 0);
-        let cx_bundle = CxBundle::pair(&gpu, tok);
-        assert_eq!(*cx_bundle.get::<GpuToken, _>(), tok);
-        assert_eq!(cx_bundle.get::<&Gpu, _>().limits(), limits);
 
         let backend = SimGpuBackend::with_config(limits, 4096, 100, 2, SimGpuPlant::None);
         backend
@@ -4573,34 +4272,7 @@ mod tests {
     }
 
     #[test]
-    fn using_fn_capability_threading_and_new_error_display() {
-        crate::using_fn! {
-            fn compute_vram_limit() -> u64
-            using(gpu: &Gpu, tok: GpuToken)
-            {
-                let _ = tok;
-                gpu.limits().max_buffer_bytes
-            }
-        }
-
-        crate::using_fn! {
-            fn rt_enabled_check() -> bool
-            using(gpu: &Gpu, rt: GpuRayTracing)
-            {
-                let _ = rt;
-                gpu.limits().supports_hw_ray_tracing
-            }
-        }
-
-        let limits = sample_limits(true);
-        let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).expect("gpu");
-        let tok = gpu.token();
-        let rt = gpu.ray_tracing().expect("hw rt enabled");
-
-        let bundle = CxBundle::triple(&gpu, tok, rt);
-        assert_eq!(crate::call_using!(&bundle => compute_vram_limit()), 4096);
-        assert!(crate::call_using!(&bundle => rt_enabled_check()));
-
+    fn gpu_error_display() {
         // Every new error variant formats clearly and names its item/bound.
         let new_errors = [
             GpuError::BufferQuotaExceeded {
@@ -4686,22 +4358,212 @@ mod tests {
         let backend = SimGpuBackend::new(limits);
         let mut buf = GpuBuf::<u32>::alloc_from_slice(&gpu_unified, &backend, &[1, 2, 3, 4])
             .expect("alloc buf");
-        assert_eq!(
-            buf.as_unified_slice(&gpu_discrete, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.as_unified_slice_mut(&gpu_discrete, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.as_unified_slice(&gpu_unified, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.as_unified_slice_mut(&gpu_unified, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
+        for gpu in [&gpu_discrete, &gpu_unified] {
+            assert_eq!(
+                buf.with_unified_slice(gpu, &backend, |_| ()),
+                Err(GpuError::NotUnifiedMemory)
+            );
+            assert_eq!(
+                buf.with_unified_slice_mut(gpu, &backend, |_| ()),
+                Err(GpuError::NotUnifiedMemory)
+            );
+        }
         buf.free(&gpu_unified, &backend).expect("free buf");
+    }
+}
+
+#[cfg(test)]
+mod unified_lease_tests {
+    use core::cell::{Cell, RefCell};
+
+    use super::*;
+
+    // The RefCell borrow itself owns the lease. No raw view or release hook exists.
+    struct ScopedBackend {
+        sim: SimGpuBackend,
+        words: RefCell<[u32; 2]>,
+        window: Cell<(usize, usize)>,
+    }
+
+    impl ScopedBackend {
+        fn new() -> Self {
+            Self {
+                sim: SimGpuBackend::new(GpuLimits::DEFAULT),
+                words: RefCell::new([0; 2]),
+                window: Cell::new((0, 4)),
+            }
+        }
+
+        fn idle(&self, id: GpuBufId) -> Result<(), GpuError> {
+            self.words.try_borrow_mut().map(drop)
+                .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })
+        }
+    }
+
+    impl GpuBackend for ScopedBackend {
+        fn alloc_vram(&self, len: u64, max: u64) -> Result<GpuBufId, GpuError> {
+            self.sim.alloc_vram(len, max)
+        }
+
+        fn free_vram(&self, id: GpuBufId, len: u64) -> Result<(), GpuError> {
+            self.idle(id)?;
+            self.sim.free_vram(id, len)
+        }
+
+        fn write_vram(&self, id: GpuBufId, bytes: &[u8]) -> Result<(), GpuError> {
+            self.idle(id)?;
+            self.sim.write_vram(id, bytes)
+        }
+
+        fn read_vram(&self, id: GpuBufId, dst: &mut [u8]) -> Result<(), GpuError> {
+            self.idle(id)?;
+            self.sim.read_vram(id, dst)
+        }
+
+        fn build_accel_struct(
+            &self,
+            id: GpuBufId,
+            count: u32,
+            max: u64,
+        ) -> Result<(AccelStructId, u64), GpuError> {
+            self.idle(id)?;
+            self.sim.build_accel_struct(id, count, max)
+        }
+
+        fn free_accel_struct(&self, id: AccelStructId, len: u64) -> Result<(), GpuError> {
+            self.sim.free_accel_struct(id, len)
+        }
+
+        fn submit_need(&self, need: GpuDispatchNeed) -> Result<SubmissionId, GpuError> {
+            for binding in need.bindings.iter().flatten() {
+                self.idle(binding.buf_id)?;
+            }
+            self.sim.submit_need(need)
+        }
+
+        fn complete_submission(&self, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError> {
+            self.sim.complete_submission(id)
+        }
+
+        fn vram_bytes(&self) -> u64 {
+            self.sim.vram_bytes()
+        }
+
+        fn live_buffers(&self) -> u32 {
+            self.sim.live_buffers()
+        }
+
+        fn live_accel_structs(&self) -> u32 {
+            self.sim.live_accel_structs()
+        }
+
+        fn in_flight_dma(&self) -> u32 {
+            self.sim.in_flight_dma()
+        }
+
+        fn with_unified_bytes<R>(
+            &self,
+            id: GpuBufId,
+            len: u64,
+            f: impl FnOnce(&[u8]) -> R,
+        ) -> Result<R, GpuError> {
+            assert_eq!(len, 4);
+            let words = self.words.try_borrow()
+                .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+            let (start, end) = self.window.get();
+            Ok(f(&bytes_of_slice(&words[..])[start..end]))
+        }
+
+        fn with_unified_bytes_mut<R>(
+            &self,
+            id: GpuBufId,
+            len: u64,
+            f: impl FnOnce(&mut [u8]) -> R,
+        ) -> Result<R, GpuError> {
+            assert_eq!(len, 4);
+            let mut words = self.words.try_borrow_mut()
+                .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+            let (start, end) = self.window.get();
+            Ok(f(&mut bytes_of_slice_mut(&mut words[..])[start..end]))
+        }
+    }
+
+    #[test]
+    fn typed_callbacks_work_with_scoped_byte_hooks_only() {
+        let gpu = Gpu::cpu();
+        let backend = ScopedBackend::new();
+        let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
+        let id = buf.id();
+        let busy = GpuError::BufferHostBorrowed { buf_id: id };
+        let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
+            kernel_id: 1,
+            safety_cert_digest: [1; 32],
+            uniform_schema_hash: 0,
+            workgroup_size: [1, 1, 1],
+            max_gpu_fuel: 1_000,
+        }).expect("kernel");
+        let mut encoder = DispatchEncoder::new(&kernel);
+        encoder.bind_ro(0, &buf).expect("bind");
+        let need = encoder.into_need(&gpu, [1, 1, 1], 1_000).expect("dispatch");
+        let dispatch = || {
+            let sub = backend.submit_need(need).expect("submit after host borrow");
+            let outcome = backend.complete_submission(sub).expect("complete");
+            assert_eq!(outcome.status, GpuDispatchStatus::Completed);
+        };
+        let discrete = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Discrete, GpuLimits::DEFAULT)
+            .expect("discrete gpu");
+        assert_eq!(
+            buf.with_unified_slice(&discrete, &backend, |_| ()),
+            Err(GpuError::NotUnifiedMemory)
+        );
+        assert_eq!(
+            buf.with_unified_slice_mut(&discrete, &backend, |_| ()),
+            Err(GpuError::NotUnifiedMemory)
+        );
+        buf.with_unified_slice_mut(&gpu, &backend, |words| {
+            assert_eq!(backend.submit_need(need), Err(busy));
+            assert_eq!(backend.free_vram(id, 4), Err(busy));
+            assert_eq!(backend.with_unified_bytes(id, 4, |_| ()), Err(busy));
+            assert_eq!(backend.with_unified_bytes_mut(id, 4, |_| ()), Err(busy));
+            words[0] = 42;
+        })
+        .expect("write");
+        dispatch();
+        assert_eq!(buf.with_unified_slice(&gpu, &backend, |words| {
+            assert_eq!(backend.submit_need(need), Err(busy));
+            assert_eq!(backend.free_vram(id, 4), Err(busy));
+            assert_eq!(backend.with_unified_bytes(id, 4, |bytes| bytes.len()), Ok(4));
+            assert_eq!(backend.with_unified_bytes_mut(id, 4, |_| ()), Err(busy));
+            words[0]
+        }), Ok(42));
+        dispatch();
+        for (window, error) in [
+            ((1, 5), GpuError::MisalignedUnifiedBuffer { required_align: 4 }),
+            ((0, 3), GpuError::LengthMismatch { expected: 1, actual: 0 }),
+            ((0, 8), GpuError::LengthMismatch { expected: 1, actual: 2 }),
+        ] {
+            backend.window.set(window);
+            assert_eq!(buf.with_unified_slice(&gpu, &backend, |_| ()), Err(error));
+            assert_eq!(buf.with_unified_slice_mut(&gpu, &backend, |_| ()), Err(error));
+        }
+        buf.free(&gpu, &backend).expect("free");
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn scoped_lease_releases_when_callback_unwinds() {
+        let gpu = Gpu::cpu();
+        let backend = ScopedBackend::new();
+        let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
+        let entered = Cell::new(false);
+        let result = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            buf.with_unified_slice_mut(&gpu, &backend, |_| -> () {
+                entered.set(true);
+                panic!("planted callback panic");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(entered.get());
+        buf.free(&gpu, &backend).expect("free");
     }
 }

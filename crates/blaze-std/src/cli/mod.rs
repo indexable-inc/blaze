@@ -40,6 +40,7 @@ use core::str::FromStr;
 use blaze_own::{AllocFailure, String, Vec};
 
 use crate::ansi::{Color, Style};
+use crate::set::BTreeSet;
 
 /// Maximum nested subcommand depth walked during parsing, man-page generation, and completions.
 pub const MAX_SUBCOMMAND_DEPTH: usize = 16;
@@ -506,10 +507,10 @@ impl<'a, A: Allocator> Matches<'a, A> {
                 out.try_push(val).map_err(|r| r.why)?;
             }
         }
-        if out.is_empty()
-            && let Some(default) = self.default_for_opt(long)
-        {
-            out.try_push(default).map_err(|r| r.why)?;
+        if out.is_empty() {
+            if let Some(default) = self.default_for_opt(long) {
+                out.try_push(default).map_err(|r| r.why)?;
+            }
         }
         Ok(out)
     }
@@ -623,6 +624,10 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
     command_path.try_push(spec.name).map_err(|r| CliError::Alloc(r.why))?;
     let mut flags: Vec<(&'a str, usize), A> = Vec::new_in(alloc);
     let mut opts: Vec<(&'a str, &'a str), A> = Vec::new_in(alloc);
+    // A rest option can consume zero values. Track its occurrence separately
+    // so a subcommand reusing the name still observes the same duplicate rules.
+    let mut rest_seen = BTreeSet::new_in(alloc);
+    let mut values_seen = BTreeSet::new_in(alloc);
     let mut opt_spans: Vec<(&'a str, (usize, usize)), A> = Vec::new_in(alloc);
     let mut positionals: Vec<&'a str, A> = Vec::new_in(alloc);
 
@@ -653,11 +658,10 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             return Ok(ParseOutcome::Help { command: active, path: command_path });
         }
 
-        if arg == "--version"
-            && !has_long(active, "version")
-            && let Some(version) = active.version
-        {
-            return Ok(ParseOutcome::Version { name: active.name, version });
+        if arg == "--version" && !has_long(active, "version") {
+            if let Some(version) = active.version {
+                return Ok(ParseOutcome::Version { name: active.name, version });
+            }
         }
 
         if let Some(rest) = arg.strip_prefix("--") {
@@ -675,9 +679,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             }
             if let Some(opt_spec) = find_long_opt(active, name) {
                 if opt_spec.rest_until_flag {
-                    if !opt_spec.multiple
-                        && opt_spans.as_slice().iter().any(|&(n, _)| n == opt_spec.long)
-                    {
+                    let before = opts.len();
+                    let first = rest_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                    if !opt_spec.multiple && !first {
                         return Err(CliError::DuplicateOpt { opt: opt_spec.long });
                     }
                     if let Some(v) = inline_val {
@@ -708,6 +712,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             .map_err(|r| CliError::Alloc(r.why))?;
                         idx = end;
                     }
+                    if before != opts.len() {
+                        values_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                    }
                     continue;
                 }
                 let value = match inline_val {
@@ -723,7 +730,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                         }
                     },
                 };
-                record_opt(&mut opts, opt_spec, value)?;
+                record_opt(&mut opts, &mut values_seen, opt_spec, value)?;
                 idx += 1;
                 continue;
             }
@@ -731,18 +738,15 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             return Err(CliError::UnknownFlag { flag: name, suggestion });
         }
 
-        if let Some(rest) = arg.strip_prefix('-')
-            && !rest.is_empty()
-        {
+        if let Some(rest) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
             for (byte_pos, ch) in rest.char_indices() {
                 if ch == 'h' && !has_short(active, 'h') {
                     return Ok(ParseOutcome::Help { command: active, path: command_path });
                 }
-                if ch == 'V'
-                    && !has_short(active, 'V')
-                    && let Some(version) = active.version
-                {
-                    return Ok(ParseOutcome::Version { name: active.name, version });
+                if ch == 'V' && !has_short(active, 'V') {
+                    if let Some(version) = active.version {
+                        return Ok(ParseOutcome::Version { name: active.name, version });
+                    }
                 }
                 if let Some(flag_spec) = find_short_flag(active, ch) {
                     bump_flag(&mut flags, flag_spec.long)?;
@@ -752,9 +756,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                     let val_start = byte_pos + ch.len_utf8();
                     let tail = rest.get(val_start..).unwrap_or("");
                     if opt_spec.rest_until_flag {
-                        if !opt_spec.multiple
-                            && opt_spans.as_slice().iter().any(|&(n, _)| n == opt_spec.long)
-                        {
+                        let before = opts.len();
+                        let first = rest_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                        if !opt_spec.multiple && !first {
                             return Err(CliError::DuplicateOpt { opt: opt_spec.long });
                         }
                         if !tail.is_empty() {
@@ -790,6 +794,9 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                                 .map_err(|r| CliError::Alloc(r.why))?;
                             idx = end;
                         }
+                        if before != opts.len() {
+                            values_seen.try_insert(opt_spec.long).map_err(|r| CliError::Alloc(r.why))?;
+                        }
                         continue 'args;
                     }
                     let value = if !tail.is_empty() {
@@ -803,7 +810,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
                             None => return Err(CliError::MissingValue { opt: opt_spec.long }),
                         }
                     };
-                    record_opt(&mut opts, opt_spec, value)?;
+                    record_opt(&mut opts, &mut values_seen, opt_spec, value)?;
                     break;
                 }
                 let suggestion = suggest_short_option(active, ch);
@@ -863,7 +870,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
 
     let final_passthrough_start = passthrough_start.unwrap_or(positionals.len());
     validate_positionals(active, positionals.as_slice(), final_passthrough_start)?;
-    validate_required_opts(active, opts.as_slice(), opt_spans.as_slice())?;
+    validate_required_opts(active, &values_seen, &rest_seen)?;
 
     Ok(ParseOutcome::Matched(Matches {
         command_path,
@@ -971,18 +978,16 @@ fn bump_flag<'a, A: Allocator>(
 
 fn record_opt<'a, A: Allocator>(
     opts: &mut Vec<(&'a str, &'a str), A>,
+    values_seen: &mut BTreeSet<&'a str, A>,
     spec: &'a OptSpec<'a>,
     value: &'a str,
 ) -> Result<(), CliError<'a>> {
     if spec.value_delimiter.is_none() {
         validate_possible_value(spec.long, value, spec.possible_values)?;
     }
-    if !spec.multiple {
-        for &(name, _) in opts.as_slice() {
-            if name == spec.long {
-                return Err(CliError::DuplicateOpt { opt: spec.long });
-            }
-        }
+    let first = values_seen.try_insert(spec.long).map_err(|r| CliError::Alloc(r.why))?;
+    if !spec.multiple && !first {
+        return Err(CliError::DuplicateOpt { opt: spec.long });
     }
     if let Some(delimiter) = spec.value_delimiter {
         for part in value.split(delimiter).map(str::trim) {
@@ -1005,10 +1010,10 @@ fn validate_positionals<'a>(
 ) -> Result<(), CliError<'a>> {
     let pre = positionals.get(..passthrough_start).unwrap_or(positionals);
     let accepts_multiple = spec.positionals.iter().any(|p| p.multiple);
-    if !accepts_multiple
-        && let Some(&extra) = pre.get(spec.positionals.len())
-    {
-        return Err(CliError::UnexpectedPositional { value: extra });
+    if !accepts_multiple {
+        if let Some(&extra) = pre.get(spec.positionals.len()) {
+            return Err(CliError::UnexpectedPositional { value: extra });
+        }
     }
     for (idx, pos_spec) in spec.positionals.iter().enumerate() {
         if pos_spec.required && positionals.get(idx).is_none() {
@@ -1027,16 +1032,14 @@ fn validate_positionals<'a>(
     Ok(())
 }
 
-fn validate_required_opts<'a>(
+fn validate_required_opts<'a, A: Allocator>(
     spec: &'a CommandSpec<'a>,
-    opts: &[(&'a str, &'a str)],
-    opt_spans: &[(&'a str, (usize, usize))],
+    values_seen: &BTreeSet<&'a str, A>,
+    rest_seen: &BTreeSet<&'a str, A>,
 ) -> Result<(), CliError<'a>> {
     for opt_spec in spec.opts {
         if opt_spec.required && opt_spec.default.is_none() {
-            let present = opts.iter().any(|&(name, _)| name == opt_spec.long)
-                || opt_spans.iter().any(|&(name, _)| name == opt_spec.long);
-            if !present {
+            if !values_seen.contains(opt_spec.long) && !rest_seen.contains(opt_spec.long) {
                 return Err(CliError::MissingRequiredOpt { opt: opt_spec.long });
             }
         }
@@ -1421,7 +1424,7 @@ const fn positional_label_len(pos: &PositionalSpec<'_>) -> usize {
 const fn option_col_len(long: &str, value_name: Option<&str>) -> usize {
     let base = 4 + 2 + long.len();
     match value_name {
-        Some(v) => base + 3 + v.len(),
+        Some(v) => (base + 3).saturating_add(v.len()),
         None => base,
     }
 }
@@ -1461,7 +1464,7 @@ fn write_option_row<W: fmt::Write>(
     let has_right =
         !row.help.is_empty() || row.default.is_some() || row.env.is_some() || has_pv || row.required;
     if has_right {
-        write_spaces(out, max_col_w.saturating_sub(col_w) + 2)?;
+        write_spaces(out, max_col_w.saturating_sub(col_w).saturating_add(2))?;
         let mut wrote_any = false;
         if !row.help.is_empty() {
             out.write_str(row.help)?;
@@ -1537,9 +1540,7 @@ impl<A: Allocator> fmt::Write for TryStringWriter<'_, A> {
 
 #[cfg(test)]
 mod tests {
-    use core::alloc::Allocator;
-
-    use blaze_own::{Vec as OwnVec, format_in, testing::heap};
+    use blaze_own::{format_in, testing::heap};
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
@@ -1720,7 +1721,7 @@ mod tests {
         assert_eq!(m.flag_count("verbose"), 1);
         assert_eq!(m.subcommand(), None);
         assert_eq!(m.positionals(), &["--help", "-V", "--unknown", "cache"]);
-        assert_eq!(m.pre_passthrough_positionals(), &[] as &[&str]);
+        assert!(m.pre_passthrough_positionals().is_empty());
         assert_eq!(m.passthrough(), &["--help", "-V", "--unknown", "cache"]);
         assert!(m.saw_passthrough());
 
@@ -2018,7 +2019,7 @@ mod tests {
         assert_eq!(stripped.as_str(), plain.as_str());
     }
 
-    fn draw_argv<A: Allocator>(tape: &Tape, alloc: A) -> OwnVec<&'static str, A> {
+    fn draw_argv<'a>(tape: &Tape, buf: &'a mut [&'static str]) -> &'a [&'static str] {
         const POOL: &[&str] = &[
             "-v",
             "-vvv",
@@ -2046,11 +2047,10 @@ mod tests {
             "pos1",
             "pos2",
         ];
-        let count = tape.int_in(0usize..=10, "argc");
-        let mut argv = OwnVec::new_in(alloc);
-        for _ in 0..count {
-            let pick = tape.index(POOL.len(), "arg");
-            argv.push(POOL[pick]);
+        let count = tape.int_in(0..=buf.len(), "argc");
+        let argv = &mut buf[..count];
+        for arg in argv.iter_mut() {
+            *arg = POOL[tape.index(POOL.len(), "arg")];
         }
         argv
     }
@@ -2060,31 +2060,27 @@ mod tests {
     fn property_random_argv_never_panics_and_double_dash_preserves_tail() {
         let h = heap();
         check(Config::cases(256), |tape| {
-            let argv = draw_argv(tape, h.alloc());
             // Arbitrary argv must never panic.
-            drop(parse_in(&ROOT_SPEC, argv.as_slice(), h.alloc()));
+            drop(parse_in(&ROOT_SPEC, draw_argv(tape, &mut [""; 10]), h.alloc()));
 
             // Any tail after `--` on ROOT_SPEC (with no prior error/help/version) becomes positional.
-            let tail_len = tape.int_in(0usize..=6, "tail_len");
+            let mut args = [""; 8];
+            let tail_len = tape.int_in(0..=args.len() - 2, "tail_len");
             const TAIL_POOL: &[&str] =
                 &["--help", "-V", "-v", "--output=x", "--unknown", "cache", "-z", "--", "file.rs"];
-            let mut full = OwnVec::new_in(h.alloc());
-            let mut expected = OwnVec::new_in(h.alloc());
-            if tape.coin("prefix_verbose") {
-                full.push("-v");
+            args[0] = "-v";
+            args[1] = "--";
+            let start = usize::from(!tape.coin("prefix_verbose"));
+            for arg in &mut args[2..2 + tail_len] {
+                *arg = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
             }
-            full.push("--");
-            for _ in 0..tail_len {
-                let item = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
-                full.push(item);
-                expected.push(item);
-            }
-            let outcome = parse_in(&ROOT_SPEC, full.as_slice(), h.alloc()).expect("after --");
+            let expected = &args[2..2 + tail_len];
+            let outcome = parse_in(&ROOT_SPEC, &args[start..2 + tail_len], h.alloc()).expect("after --");
             let ParseOutcome::Matched(m) = outcome else {
                 panic!("-- must prevent help/version dispatch");
             };
-            assert_eq!(m.positionals(), expected.as_slice());
-            assert_eq!(m.passthrough(), expected.as_slice());
+            assert_eq!(m.positionals(), expected);
+            assert_eq!(m.passthrough(), expected);
         });
     }
 
@@ -2093,16 +2089,13 @@ mod tests {
         let h = heap();
         const TAIL_POOL: &[&str] = &["--help", "-v", "--unknown", "cache", "plain"];
         control(Config::cases(128), false, true, "", |tape, plant| {
-            let tail_len = tape.int_in(1usize..=5, "tail_len");
-            let mut full = OwnVec::new_in(h.alloc());
-            let mut expected = OwnVec::new_in(h.alloc());
-            full.push("--");
-            for _ in 0..tail_len {
-                let item = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
-                full.push(item);
-                expected.push(item);
+            let mut args = ["--"; 6];
+            let tail_len = tape.int_in(1..=args.len() - 1, "tail_len");
+            for arg in &mut args[1..=tail_len] {
+                *arg = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
             }
-            let parsed = parse_in_planted(&ROOT_SPEC, full.as_slice(), h.alloc(), plant)
+            let expected = &args[1..=tail_len];
+            let parsed = parse_in_planted(&ROOT_SPEC, &args[..=tail_len], h.alloc(), plant)
                 .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "unexpected err: {e}").as_str().into()))?;
             let ParseOutcome::Matched(m) = parsed else {
                 return Err(Broke::Oracle(
@@ -2111,12 +2104,12 @@ mod tests {
                         .into(),
                 ));
             };
-            if m.positionals() != expected.as_slice() {
+            if m.positionals() != expected {
                 return Err(Broke::Oracle(
                     format_in!(
                         h.alloc(),
                         "positionals mismatch after --: expected {:?}, got {:?}",
-                        expected.as_slice(),
+                        expected,
                         m.positionals()
                     )
                     .as_str()
@@ -2307,19 +2300,13 @@ mod tests {
         assert!(rp.contains("commands: check, run, clean, completions"), "\n{rp}");
         assert!(rp.contains("run blaze --help for full usage"), "\n{rp}");
         // Every box row has identical visible width when the command fits.
-        let box_lines: OwnVec<&str, _> = {
-            let mut v = OwnVec::new_in(h.alloc());
-            for line in rp.lines() {
-                let t = line.trim_start();
-                if t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰') {
-                    v.push(line);
-                }
-            }
-            v
-        };
-        assert_eq!(box_lines.len(), 3, "expected 3 box lines:\n{rp}");
-        let w0 = crate::ansi::visible_width(box_lines[0]);
-        for line in box_lines.as_slice() {
+        let mut box_lines = rp.lines().filter(|line| {
+            let t = line.trim_start();
+            t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰')
+        });
+        assert_eq!(box_lines.clone().count(), 3, "expected 3 box lines:\n{rp}");
+        let w0 = crate::ansi::visible_width(box_lines.next().expect("first box line"));
+        for line in box_lines {
             assert_eq!(crate::ansi::visible_width(line), w0, "box widths must align:\n{rp}");
         }
 

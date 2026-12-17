@@ -8,7 +8,7 @@
 //! The allocator: each test takes the heap of the options its world is made with
 //! (`engine_check_tests::opts`), and hands it down; nothing here names a heap of its own.
 
-use super::*;
+use super::{BUDGET, Io, Limits, SimWorld, TASK_FRAME};
 
 use blaze_answer::{AnswerView, CellDigest, Flags, LinesKey, Plant, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
@@ -245,7 +245,7 @@ impl World {
     /// requests of four.
     fn step(self, r: u32) -> World {
         let mut next = self;
-        let k = (r as usize * 5) % ITEMS;
+        let k = (bstd::int::idx(r) * 5) % ITEMS;
         match r % 3 {
             0 => next.sig[k] ^= 1,
             1 => next.body[k] = 100 + r,
@@ -395,7 +395,7 @@ fn a_changed_row_requires_a_payload_decision() {
     let (effects, _) = finished.answer.commit(&close, Plant::None, heap.alloc()).expect("a body with an explicit recordless result can be published");
     let opened = AnswerView::open(effects.root(), |child| effects.writes().iter().find_map(|write| match write {
         blaze_answer::Write::Segment { at, bytes } if at == child => Some(bytes.as_slice()),
-        _ => None,
+        blaze_answer::Write::Segment { .. } | blaze_answer::Write::Root { .. } => None,
     }), Plant::None, heap.shared()).expect("the recordless row reopens");
     let row = opened.task(&task).and_then(|id| opened.row(id)).expect("the body still has a row");
     assert_eq!(row.record(), Key::default(), "a recordless row names no payload");
@@ -488,7 +488,9 @@ fn compare(memory: &Answer<'_>, rows: &RowsAnswer<'_>, r: u32, ran_all: bool) ->
     for ((name, here), (_, there)) in got.stands.iter().zip(mem.stands.iter()) {
         match (here, there) {
             (Some(false), Some(true)) => extras += 1,
-            _ => assert_eq!(here, there, "request {r}: whether {name:?} stands"),
+            (None, None | Some(_)) | (Some(_), None) | (Some(true), Some(_)) | (Some(false), Some(false)) => {
+                assert_eq!(here, there, "request {r}: whether {name:?} stands");
+            }
         }
     }
     for name in memory.rows.keys() {
@@ -621,7 +623,7 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
         let r = n32(r);
         let world = *world;
         // Whether the request that wrote the answers compared now ran every task.
-        let ran_all = r > 0 && !worlds[r as usize - 1].partial;
+        let ran_all = r > 0 && !worlds[bstd::int::idx(r) - 1].partial;
         let last_memory = &memory;
         let ran = with_store(io, |cx, store, opts, lent| {
             let names = root_names(opts.place.checkout, &tools(), &world.tree(), cx.frame());
@@ -638,6 +640,17 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
             };
             let finished = request(&world, if first { Handed::Whole } else { how }, last, opts.heap.shared(), plant);
             let (effects, written) = finished.answer.commit(&close(&world), Plant::None, alloc).expect("the rows commit");
+            // Supply actual drive records for each changed row. Signatures carry
+            // the same run facts as a trailer after their (empty here) runs.
+            let mut facts = Vec::new_in(alloc);
+            crate::engine_body_facts::write(crate::engine_body_facts::Class::Clean, &[], None, &mut facts).expect("run facts");
+            let len = facts.len();
+            facts.extend_from_slice(&u32::try_from(len).expect("short constructor facts").to_le_bytes());
+            for &(name, key) in effects.row_records() {
+                let payload = if name.kind == Kind::Signature { &facts[..] } else { &facts[..len] };
+                let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], payload, alloc);
+                crate::store::Store::put(store, cx, key, &bytes).expect("put row payload");
+            }
             write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
             let entered = with alloc = alloc {
                 let mut entered = Scratch::new();

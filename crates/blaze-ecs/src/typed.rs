@@ -139,34 +139,212 @@ impl CopyBundle for () {
     }
 }
 
-macro_rules! tuple_bundle {
-    ($($ty:ident : $index:tt),+) => {
-        impl<$($ty: 'static),+> Bundle for ($($ty,)+) {
-            fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
-            using alloc: Alloc<'a> {
-                $(world.set(entity, self.$index)?;)+
-                Ok(())
-            }
-        }
-
-        impl<$($ty: Copy + 'static),+> CopyBundle for ($($ty,)+) {
-            fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
-            using alloc: Alloc<'a> {
-                $(world.set_copy(entity, self.$index)?;)+
-                Ok(())
-            }
-        }
-    };
+impl<T0: 'static> Bundle for (T0,) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        world.set(entity, self.0)
+    }
 }
 
-tuple_bundle!(T0: 0);
-tuple_bundle!(T0: 0, T1: 1);
-tuple_bundle!(T0: 0, T1: 1, T2: 2);
-tuple_bundle!(T0: 0, T1: 1, T2: 2, T3: 3);
-tuple_bundle!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4);
-tuple_bundle!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5);
-tuple_bundle!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6);
-tuple_bundle!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7);
+impl<T0: Copy + 'static> CopyBundle for (T0,) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        world.set_copy(entity, self.0)
+    }
+}
+
+impl<T0: 'static, T1: 'static> Bundle for (T0, T1) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0,).insert_into(world, entity)?;
+        world.set(entity, self.1)
+    }
+}
+
+impl<T0: Copy + 'static, T1: Copy + 'static> CopyBundle for (T0, T1) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0,).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.1)
+    }
+}
+
+impl<T0: 'static, T1: 'static, T2: 'static> Bundle for (T0, T1, T2) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1).insert_into(world, entity)?;
+        world.set(entity, self.2)
+    }
+}
+
+impl<T0: Copy + 'static, T1: Copy + 'static, T2: Copy + 'static> CopyBundle for (T0, T1, T2) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.2)
+    }
+}
+
+impl<T0: 'static, T1: 'static, T2: 'static, T3: 'static> Bundle for (T0, T1, T2, T3) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2).insert_into(world, entity)?;
+        world.set(entity, self.3)
+    }
+}
+
+impl<
+    T0: Copy + 'static,
+    T1: Copy + 'static,
+    T2: Copy + 'static,
+    T3: Copy + 'static,
+> CopyBundle for (T0, T1, T2, T3) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.3)
+    }
+}
+
+impl<
+    T0: 'static,
+    T1: 'static,
+    T2: 'static,
+    T3: 'static,
+    T4: 'static,
+> Bundle for (T0, T1, T2, T3, T4) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3).insert_into(world, entity)?;
+        world.set(entity, self.4)
+    }
+}
+
+impl<
+    T0: Copy + 'static,
+    T1: Copy + 'static,
+    T2: Copy + 'static,
+    T3: Copy + 'static,
+    T4: Copy + 'static,
+> CopyBundle for (T0, T1, T2, T3, T4) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.4)
+    }
+}
+
+impl<
+    T0: 'static,
+    T1: 'static,
+    T2: 'static,
+    T3: 'static,
+    T4: 'static,
+    T5: 'static,
+> Bundle for (T0, T1, T2, T3, T4, T5) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3, self.4).insert_into(world, entity)?;
+        world.set(entity, self.5)
+    }
+}
+
+impl<
+    T0: Copy + 'static,
+    T1: Copy + 'static,
+    T2: Copy + 'static,
+    T3: Copy + 'static,
+    T4: Copy + 'static,
+    T5: Copy + 'static,
+> CopyBundle for (T0, T1, T2, T3, T4, T5) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3, self.4).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.5)
+    }
+}
+
+impl<
+    T0: 'static,
+    T1: 'static,
+    T2: 'static,
+    T3: 'static,
+    T4: 'static,
+    T5: 'static,
+    T6: 'static,
+> Bundle for (T0, T1, T2, T3, T4, T5, T6) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3, self.4, self.5).insert_into(world, entity)?;
+        world.set(entity, self.6)
+    }
+}
+
+impl<
+    T0: Copy + 'static,
+    T1: Copy + 'static,
+    T2: Copy + 'static,
+    T3: Copy + 'static,
+    T4: Copy + 'static,
+    T5: Copy + 'static,
+    T6: Copy + 'static,
+> CopyBundle for (T0, T1, T2, T3, T4, T5, T6) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3, self.4, self.5).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.6)
+    }
+}
+
+impl<
+    T0: 'static,
+    T1: 'static,
+    T2: 'static,
+    T3: 'static,
+    T4: 'static,
+    T5: 'static,
+    T6: 'static,
+    T7: 'static,
+> Bundle for (T0, T1, T2, T3, T4, T5, T6, T7) {
+    #[inline]
+    fn insert_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3, self.4, self.5, self.6).insert_into(world, entity)?;
+        world.set(entity, self.7)
+    }
+}
+
+impl<
+    T0: Copy + 'static,
+    T1: Copy + 'static,
+    T2: Copy + 'static,
+    T3: Copy + 'static,
+    T4: Copy + 'static,
+    T5: Copy + 'static,
+    T6: Copy + 'static,
+    T7: Copy + 'static,
+> CopyBundle for (T0, T1, T2, T3, T4, T5, T6, T7) {
+    #[inline]
+    fn insert_copy_into<'a>(self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        (self.0, self.1, self.2, self.3, self.4, self.5, self.6).insert_copy_into(world, entity)?;
+        world.set_copy(entity, self.7)
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Typed Prefabs (zero-recursion iterative descriptor chain)
@@ -223,14 +401,6 @@ impl<P: Prefab> PrefabParent for P {
     }
 }
 
-fn insert_prefab_components<'w, P: Prefab>(
-    world: &mut World<'w>,
-    entity: Entity,
-    alloc: Alloc<'w>,
-) -> Result<(), EcsError> {
-    with alloc = alloc { P::components().insert_copy_into(world, entity) }
-}
-
 /// Build the non-recursive [`PrefabInit`] descriptor for prefab `P`.
 #[inline]
 pub(crate) fn prefab_init_for<P: Prefab>() -> PrefabInit {
@@ -238,7 +408,9 @@ pub(crate) fn prefab_init_for<P: Prefab>() -> PrefabInit {
         type_id: TypeId::of::<P>(),
         short_name: short_type_name::<P>(),
         full_name: core::any::type_name::<P>(),
-        insert: insert_prefab_components::<P>,
+        insert: |world, entity, alloc| {
+            with alloc = alloc { P::components().insert_copy_into(world, entity) }
+        },
         parent: P::Parent::parent_init(),
     }
 }
@@ -449,10 +621,6 @@ impl<'w, 'a> EntityMut<'w, 'a> {
         self.world.has_relation::<R>(self.entity, target)
     }
 }
-
-// -----------------------------------------------------------------------------
-// Typed Zero-Macro SceneBuilder (replaces legacy `ecs_scene!` macro_rules!)
-// -----------------------------------------------------------------------------
 
 /// Declarative, zero-macro Flecs 4.2 scene builder over [`World`].
 pub struct SceneBuilder<'w, 'a> {

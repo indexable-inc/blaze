@@ -3,8 +3,8 @@
 //! the owner feeds it the wheel events and steps the level by what it says). Any control that sets one of a few ordered
 //! values (an effort, a quality) uses it; the owner keeps which stop is chosen and what a change does.
 use crate::View;
-use harness_native_ui_layout_api::Size;
-use harness_native_ui_node_api::Laid;
+use harness_native_ui_layout_api::{Size, count_f32, floor_usize};
+use harness_native_ui_node_api::{Laid, trunc_i64};
 
 /// What a slider says in words: what it sets (`label`), the stop's name (`value`), and what its ends mean (`lo`, `hi`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -18,7 +18,7 @@ pub struct Words<'a> {
 /// How far along the track stop `at` of `n` is (0 at the first, 1 at the last).
 #[must_use]
 pub fn share(at: usize, n: usize) -> f32 {
-    if n < 2 { 0.0 } else { at.min(n - 1) as f32 / (n - 1) as f32 }
+    if n < 2 { 0.0 } else { count_f32(at.min(n - 1)) / count_f32(n - 1) }
 }
 
 /// Grow 0 counts as a whole share (layout's rule), so an empty side keeps a sliver instead.
@@ -41,8 +41,8 @@ pub fn show(v: View<'_>, at: usize, n: usize, words: Words<'_>) {
     if let Some(ticks) = track.part("ticks") {
         crate::for_each_of(ticks, (0..n).map(|i| (format!("t{i}"), "ui.LevelTick", ())), |_, (), _| {});
     }
-    for (path, s) in [(["head", "label"], words.label), (["head", "value"], words.value), (["scale", "lo"], words.lo), (["scale", "hi"], words.hi)] {
-        if let Some(p) = v.part(path[0]).and_then(|h| h.part(path[1])) {
+    for ([group, part], s) in [(["head", "label"], words.label), (["head", "value"], words.value), (["scale", "lo"], words.lo), (["scale", "hi"], words.hi)] {
+        if let Some(p) = v.part(group).and_then(|h| h.part(part)) {
             p.text(s);
         }
     }
@@ -60,11 +60,11 @@ pub fn stop_at(v: View<'_>, x: f32, n: usize) -> Option<usize> {
 
 /// The stop of `n` nearest `along` points into a run `len` long.
 fn nearest(along: f32, len: f32, n: usize) -> Option<usize> {
-    if n == 0 || len <= 0.0 || !along.is_finite() {
+    if n == 0 || len <= 0.0 || !len.is_finite() || !along.is_finite() {
         return None;
     }
     let f = (along / len).clamp(0.0, 1.0);
-    Some(((f * (n - 1) as f32).round() as usize).min(n - 1))
+    Some(floor_usize((f * count_f32(n - 1)).round()).min(n - 1))
 }
 
 /// AppKit's scroll phases (NSEventPhase), as the window passes them.
@@ -130,7 +130,8 @@ impl Swipe {
         self.acc += dx;
         let n = (self.acc / step.max(1.0)).trunc();
         self.acc -= n * step.max(1.0);
-        Some(n as i32)
+        let stops = trunc_i64(f64::from(n));
+        Some(i32::try_from(stops).unwrap_or(if stops < 0 { i32::MIN } else { i32::MAX }))
     }
 
     /// The level met an end: the travel past it is dropped, so turning back steps at once.
@@ -146,18 +147,19 @@ mod tests {
     const CHANGED: usize = 4;
 
     #[test]
-    fn a_resting_finger_on_a_detent_does_not_flicker() {
+    fn a_resting_finger_on_a_detent_does_not_flicker() -> Result<(), &'static str> {
         let mut s = Swipe::default();
         assert_eq!(s.wheel(0.0, 0.0, true, BEGAN, 0, 20.0), Some(0));
         let mut stops = 0;
         for dx in [2.0, 4.0, 6.0, 9.0] {
-            stops += s.wheel(dx, 0.0, true, CHANGED, 0, 20.0).unwrap();
+            stops += s.wheel(dx, 0.0, true, CHANGED, 0, 20.0).ok_or("sideways swipe was ignored")?;
         }
         assert_eq!(stops, 1, "21 points sideways: one stop");
         for dx in [-1.5, 1.5, -1.5, 1.5, -3.0, 3.0] {
             assert_eq!(s.wheel(dx, 0.0, true, CHANGED, 0, 20.0), Some(0), "jitter at the boundary steps nothing");
         }
         assert_eq!(s.wheel(-21.0, 0.0, true, CHANGED, 0, 20.0), Some(-1), "a whole step back steps back");
+        Ok(())
     }
 
     #[test]

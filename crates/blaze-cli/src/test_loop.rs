@@ -38,6 +38,7 @@ use core::fmt::{self, Write as _};
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
+use blaze_run::guarded::GuardedVec;
 use blaze_run::head::{self, Head, HeadError, HeadRow, ReadDigest};
 use blaze_run::plan::{self, Address, Asked, Config, Exit, Failure, Kept, Last, Outcome, Plan, PlanError, Ran};
 use blaze_run::postings::{self, Ask, Postings, PostingsError, ReadName};
@@ -182,15 +183,15 @@ pub(crate) enum Effect<'a> {
     /// answer [`Event::Ended`] with `Exit::Killed`.
     Kill { suite: SuiteId, test: TestId },
     /// Write `bytes` (a result record) into `slot` of `address`; a slot is written once.
-    File { suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: blaze_own::Vec<u8, Alloc<'a>>, output: Option<Scratch<'a, u8>> },
+    File { suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: GuardedVec<'a, u8>, output: Option<Scratch<'a, u8>> },
     /// File this `Flaky` finding (rule 81) on the test's item.
     Flaky { suite: SuiteId, finding: Finding },
     /// Print these bytes on the command's output.
     Print { text: Scratch<'a, u8> },
     /// Replace the suite's head record, after every `File` before it.
-    WriteHead { suite: SuiteId, bytes: blaze_own::Vec<u8, Alloc<'a>> },
+    WriteHead { suite: SuiteId, bytes: GuardedVec<'a, u8> },
     /// Replace the suite's postings record, after every `File` before it.
-    WritePostings { suite: SuiteId, bytes: blaze_own::Vec<u8, Alloc<'a>> },
+    WritePostings { suite: SuiteId, bytes: GuardedVec<'a, u8> },
     /// The request is answered.
     Done { status: Status },
 }
@@ -319,9 +320,21 @@ struct Change {
     asks: Option<(usize, usize)>,
 }
 
+impl Change {
+    fn unsettle(suite: SuiteId, row: head::RowRef) -> Option<Self> {
+        let kept = row.kept;
+        let last = head::unsettle(kept.last);
+        (last != kept.last).then_some(Self {
+            suite, test: kept.test, last: Some(last), micros: kept.micros, asks: None,
+        })
+    }
+}
+
 /// The suite being run.
 struct Current<'a, 'r> {
     suite: SuiteId,
+    /// Reports before this offset belong to earlier plans.
+    first_entry: usize,
     /// A live request shares one pool across all suites. Its flat dispatch rows
     /// retain their actual suite for filing results and writing suite heads.
     owners: Option<&'r [SuiteId]>,
@@ -348,12 +361,12 @@ impl<'r> Current<'_, 'r> {
     }
 
     fn path_of(&self, test: TestId) -> Result<&'r str, LoopError> {
-        Ok(self.asked[self.row_of(test)? as usize].path)
+        self.asked.get(bstd::int::idx(self.row_of(test)?)).map(|row| row.path).ok_or(LoopError::UnknownTest { test })
     }
 
     fn owner(&self, test: TestId) -> Result<SuiteId, LoopError> {
         match self.owners {
-            Some(owners) => Ok(owners[self.row_of(test)? as usize]),
+            Some(owners) => owners.get(bstd::int::idx(self.row_of(test)?)).copied().ok_or(LoopError::UnknownTest { test }),
             None => Ok(self.suite),
         }
     }
@@ -367,6 +380,11 @@ impl<'r> Current<'_, 'r> {
     fn head_row(&self, test: TestId) -> Result<Option<head::RowRef>, LoopError> {
         let suite = self.owner(test)?;
         Ok(self.head_of(suite).row(test))
+    }
+
+    fn unsettle(&self, test: TestId) -> Result<Option<Change>, LoopError> {
+        let owner = self.owner(test)?;
+        Ok(self.head_of(owner).row(test).and_then(|row| Change::unsettle(owner, row)))
     }
 
     /// The run's asks and reads, kept for the new head.
@@ -504,8 +522,7 @@ pub(crate) struct TestLoop<'a, 'r> {
     listed: (u32, u32),
     checked: Option<u32>,
     /// The plan's effects of one call, translated at once.
-    // Plan's output parameter requires a managed vector. Reuse it across steps.
-    scratch: blaze_own::Vec<plan::Effect, Alloc<'a>>,
+    scratch: GuardedVec<'a, plan::Effect>,
     pub(crate) plant: Plant,
 }
 
@@ -531,7 +548,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             fail_fast_skipped: 0,
             listed: (0, 0),
             checked: None,
-            scratch: blaze_own::Vec::new_in(alloc),
+            scratch: GuardedVec::new_in(alloc),
             plant: Plant::None,
         })
     }
@@ -562,6 +579,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         now: Nanos,
         out: &mut Scratch<'a, Effect<'a>>,
     ) -> Result<(), LoopError> {
+        if self.phase != Phase::Idle {
+            return Err(LoopError::OutOfTurn { got: "`begin_inventory`", waiting: self.phase.says() });
+        }
         let pool = SuiteId(u32::MAX);
         if asked.len() != owners.len() {
             return Err(LoopError::Ids { suite: pool, ids: owners.len(), rows: asked.len() });
@@ -576,7 +596,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         by_id.sort_unstable();
         for pair in by_id.windows(2) {
             if pair[0].0 == pair[1].0 {
-                return Err(LoopError::TwoIds { suite: owners[pair[0].1 as usize], test: pair[0].0 });
+                let (test, row) = pair[0];
+                let suite = *owners.get(bstd::int::idx(row)).ok_or(LoopError::UnknownTest { test })?;
+                return Err(LoopError::TwoIds { suite, test });
             }
         }
         let mut config = self.config.plan;
@@ -587,6 +609,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         self.filtered = filtered;
         self.current = Some(Current {
+            first_entry: self.entries.len(),
             suite: pool, owners: Some(owners), suite_heads: Some(suite_heads), asked, by_id,
             plan: Plan::new(config, self.alloc)?, head: Head::EMPTY, postings,
             changes: with alloc = self.alloc { Scratch::new() },
@@ -601,7 +624,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
     }
 
     /// When the driver must step [`Event::Tick`]: the earliest deadline of a run not yet killed.
-    /// `None` while no run is out; every other wait is the driver's, each with its own deadline.
+    /// A killed run still occupies its slot until reaped, even when this returns `None`.
     pub(crate) fn next_deadline(&self) -> Option<Nanos> {
         self.current.as_ref().and_then(|current| current.plan.next_deadline())
     }
@@ -696,7 +719,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             };
             with alloc = self.alloc { asked.push(Asked { test: *id, path: row.path, ignore: row.ignore, should_panic, bench: row.bench }); }
             with alloc = self.alloc {
-                by_id.push((*id, at as u32));
+                let row = u32::try_from(at).map_err(|_| ReportError::TooMany { count: ids.len() })?;
+                by_id.push((*id, row));
             }
         }
         by_id.sort_unstable();
@@ -720,6 +744,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         let has_head = !head.is_empty();
         self.current = Some(Current {
             suite,
+            first_entry: self.entries.len(),
             owners: None,
             suite_heads: None,
             asked,
@@ -782,9 +807,19 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         // A remote receipt can carry the head alone for a local output-bearing pass.
         // An output request needs the result record before the plan can serve a hit.
-        if self.config.output != crate::test_args::OutputMode::Quiet {
-            for row in kept.iter_mut() {
-                row.last = head::unsettle(row.last);
+        // Only force lookups for runnable rows. Plan needs the original Passed state
+        // to emit Unsettle for a moved pass it filters, ignores or skips as a bench.
+        if self.config.output != crate::test_args::OutputMode::Quiet && !self.config.plan.run_all {
+            for one in current.asked.iter() {
+                if current.plan.lets_through(one)
+                    && (!one.bench || self.config.plan.benches)
+                    && (one.ignore.is_none() || self.config.plan.ignored != plan::Ignored::Skip)
+                {
+                    if let Ok(at) = kept.binary_search_by_key(&one.test, |row| row.test) {
+                        let row = &mut kept[at];
+                        row.last = head::unsettle(row.last);
+                    }
+                }
             }
         }
         if plant == Plant::KeepFailures {
@@ -802,8 +837,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         // `old_key` to `now_key`; otherwise a later unfiltered run would falsely report
         // `Cached(Unchanged)` (rule 21).
         if !moved.is_empty() {
-            // Postings::tests_of writes directly into this managed buffer.
-            let mut named = blaze_own::Vec::new_in(alloc);
+            let mut named = GuardedVec::new_in(alloc);
             let mut unasked: Scratch<'_, TestId> = with alloc = alloc { Scratch::new() };
             for ask in moved {
                 named.clear();
@@ -826,16 +860,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                     current.suite
                 };
                 let mut invalidate = |row: head::RowRef| {
-                    if matches!(row.kept.last, Last::Passed { .. }) {
-                        with alloc = alloc {
-                            current.changes.push(Change {
-                                suite: owner,
-                                test: row.kept.test,
-                                last: Some(head::unsettle(row.kept.last)),
-                                micros: row.kept.micros,
-                                asks: None,
-                            });
-                        }
+                    if let Some(change) = Change::unsettle(owner, row) {
+                        with alloc = alloc { current.changes.push(change); }
                     }
                 };
                 if unasked.len() < head.len() {
@@ -900,7 +926,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
 
     /// Translates the plan's effects of one call. `ended` is the run whose end the plan judged.
     fn apply(&mut self, ended: Option<&TestEnded<'_>>, out: &mut Scratch<'a, Effect<'a>>) -> Result<(), LoopError> {
-        let mut effects = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
+        let mut effects = core::mem::replace(&mut self.scratch, GuardedVec::new_in(self.alloc));
         let mut result = Ok(());
         for effect in effects.iter() {
             result = self.one(*effect, ended, out);
@@ -931,11 +957,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             }
             plan::Effect::Kill { test } => with alloc = self.alloc { out.push(Effect::Kill { suite, test }); },
             plan::Effect::Unsettle { test } => {
-                if let Some(row) = current.head_row(test)? {
-                    let owner = current.owner(test)?;
-                    with alloc = alloc {
-                        current.changes.push(Change { suite: owner, test, last: Some(head::unsettle(row.kept.last)), micros: row.kept.micros, asks: None });
-                    }
+                if let Some(change) = current.unsettle(test)? {
+                    with alloc = alloc { current.changes.push(change); }
                 }
             }
             plan::Effect::File { test } => {
@@ -960,11 +983,11 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             plan::Effect::Report { test, outcome } => {
                 let path = current.path_of(test)?;
                 let ended = ended.filter(|ended| ended.test == test);
-                if self.config.output != crate::test_args::OutputMode::Quiet
-                    && matches!(outcome, Outcome::Passed { .. })
-                    && let Some(ended) = ended
-                    && ended.output.total != 0
-                {
+                if let Some(ended) = ended.filter(|end| {
+                    self.config.output != crate::test_args::OutputMode::Quiet
+                        && matches!(outcome, Outcome::Passed { .. })
+                        && end.output.total != 0
+                }) {
                     let mut text = with alloc = alloc { Scratch::new() };
                     report::passed_output(&mut Text(&mut text, self.alloc), style.format, path, ended.output).map_err(ReportError::from)?;
                     with alloc = self.alloc { out.push(Effect::Print { text }); }
@@ -998,9 +1021,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                         with alloc = alloc {
                             current.changes.push(Change { suite: owner, test, last: Some(Last::NotKept(why)), micros: ended.ran.micros, asks: Some(asks) });
                         }
-                        if let Some(detail) = ended.detail.not_kept_detail
-                            && !detail.is_empty()
-                        {
+                        if let Some(detail) = ended.detail.not_kept_detail.filter(|detail| !detail.is_empty()) {
                             with alloc = self.alloc { self.not_kept_details.push((self.entries.len(), guard(String::from_str(detail), alloc))); }
                         }
                     }
@@ -1021,7 +1042,31 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         let Some(mut current) = self.current.take() else { return Ok(()) };
         self.filtered += current.plan.filtered_out();
-        self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(current.plan.fail_fast_skipped());
+        let skipped = current.plan.fail_fast_skipped();
+        self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(skipped);
+        if skipped != 0 {
+            // Fail-fast drops queued rows and late lookup misses without a report.
+            // A cache hit has a report but no change, and a refusal can have a
+            // change but no report. Preserve both before grouping by owner so
+            // even a suite with only abandoned passes gets a replacement head.
+            let mut decided = with alloc = self.alloc {
+                let mut ids = Scratch::new();
+                let entries = self.entries.get(current.first_entry..).ok_or(LoopError::SummaryShape)?;
+                ids.extend_from_iter(entries.iter().map(|entry| entry.test));
+                ids.extend_from_iter(current.changes.iter().map(|change| change.test));
+                ids
+            };
+            decided.sort_unstable();
+            for one in current.asked.iter() {
+                let test = one.test;
+                if !current.plan.lets_through(one) || decided.binary_search(&test).is_ok() {
+                    continue;
+                }
+                if let Some(change) = current.unsettle(test)? {
+                    with alloc = self.alloc { current.changes.push(change); }
+                }
+            }
+        }
         if current.owners.is_some() {
             let mut changes = with alloc = self.alloc {
                 let mut changes = Scratch::with_capacity(current.changes.len());
@@ -1029,7 +1074,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 changes
             };
             changes.sort_unstable_by_key(|(suite, change)| (*suite, change.test));
-            for group in changes.chunk_by(|a, b| a.0 == b.0) {
+            for group in crate::adjacent_runs(changes.as_slice(), |a, b| a.0 == b.0) {
                 let Some(&(owner, _)) = group.first() else { continue };
                 current.suite = owner;
                 current.head = current.head_of(owner);
@@ -1199,7 +1244,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         Ok(())
     }
 
-    fn ordinal(&self, test: TestId) -> Result<u32, LoopError> {
+    pub(crate) fn ordinal(&self, test: TestId) -> Result<u32, LoopError> {
         let Some(rows) = &self.inventory_rows else { return Ok(0) };
         rows.binary_search_by_key(&test, |&(id, _)| id)
             .map(|index| rows[index].1)
@@ -1301,7 +1346,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 }
                 rows.sort_unstable();
                 let mut causes = Scratch::new();
-                for group in rows.chunk_by(|a, b| a.0 == b.0) {
+                for group in crate::adjacent_runs(rows.as_slice(), |a, b| a.0 == b.0) {
                     let Some(&(cause, _)) = group.first() else { continue };
                     causes.push((group.len(), cause, group));
                 }
@@ -1603,7 +1648,11 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
                 (None, None) => break,
             };
             match (change.and_then(|change| change.asks), row) {
-                (Some((from, len)), _) => all.extend_from_slice(&current.pool[from..from + len]),
+                (Some((from, len)), _) => {
+                    let asks = current.pool.get(from..).and_then(|tail| tail.get(..len))
+                        .ok_or(LoopError::UnknownTest { test })?;
+                    all.extend_from_slice(asks);
+                }
                 (None, Some(row)) => {
                     for ask in current.head.asks(row) {
                         all.push(ask);
@@ -1617,7 +1666,7 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
         let mut rows = Scratch::with_capacity(spec.len());
         let mut pairs = Scratch::with_capacity(all.len());
         for (test, last, micros, start, len) in spec.iter().copied() {
-            let asks = &all[start..start + len];
+            let asks = all.get(start..).and_then(|tail| tail.get(..len)).ok_or(LoopError::UnknownTest { test })?;
             rows.push(HeadRow { test, last, micros, asks });
             for ask in asks {
                 pairs.push((*ask, test));
@@ -1662,7 +1711,11 @@ mod tests;
 
 #[cfg(test)]
 mod filtered_cache_tests {
-    use super::*;
+    use super::{
+        Address, Ask, Asked, AtAddress, Captured, CheckoutKey, Config, Detail, Effect, Event, Exit, Head,
+        HeadRow, Last, LoopConfig, LoopError, Nanos, PlanError, Postings, Ran, Scratch, Status, Style,
+        SuiteId, TestEnded, TestId, TestLoop, head, plan, postings,
+    };
     use blaze_run::plan::{Filter, Ignored, ShouldPanic};
     use blaze_run::postings::FnName;
 
@@ -1694,6 +1747,153 @@ mod filtered_cache_tests {
             should_panic: ShouldPanic::No,
             bench: false,
         }
+    }
+
+    #[test]
+    fn killing_keeps_the_slot_until_reaped_and_reentry_cannot_orphan_it() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let one = mk_asked(1, "hang");
+        let owners = [SuiteId(0)];
+        let heads = [Head::EMPTY];
+        let mut asked = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { asked.push(one); }
+        let mut out = with alloc = alloc { Scratch::new() };
+        let cfg = mk_config();
+        let deadline = cfg.plan.deadline;
+        let mut machine = TestLoop::new(cfg, alloc).expect("new loop");
+        machine.begin_inventory(asked, &owners, &heads, Postings::EMPTY, &[], 0, Nanos(0), &mut out).expect("begin");
+        machine.step(Event::Checked { errors: 1 }, Nanos(0), &mut out).expect("checked");
+        let ended = TestEnded {
+            test: one.test,
+            ran: Ran { exit: Exit::Killed, keep: Ok(()), micros: deadline.0 / 1_000 },
+            detail: Detail::NONE,
+            asks: &[],
+            reads: &[],
+            address: None,
+            held: AtAddress::EMPTY,
+            output: Captured::NONE,
+        };
+        assert_eq!(
+            machine.step(Event::Ended(ended), Nanos(1), &mut out),
+            Err(LoopError::Plan(PlanError::KilledUnasked { test: one.test })),
+        );
+        assert_eq!(machine.next_deadline(), Some(deadline));
+        out.clear();
+        machine.step(Event::Tick, deadline, &mut out).expect("deadline");
+        assert!(matches!(out.as_slice(), [Effect::Kill { test, .. }] if *test == one.test));
+        assert_eq!(machine.next_deadline(), None);
+        let empty = with alloc = alloc { Scratch::new() };
+        assert!(matches!(
+            machine.begin_inventory(empty, &[], &heads, Postings::EMPTY, &[], 0, deadline, &mut out),
+            Err(LoopError::OutOfTurn { .. })
+        ));
+        assert!(!machine.finished());
+        machine.step(Event::Ended(ended), deadline, &mut out).expect("reaped");
+        assert!(machine.finished());
+        assert!(matches!(out.last(), Some(Effect::Done { status }) if status.failed == 1 && status.check_errors == 1 && !status.passed()));
+    }
+
+    #[test]
+    fn output_replay_still_invalidates_moved_ignored_and_bench_passes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ignored = Asked { ignore: Some(""), ..mk_asked(1, "ignored") };
+        let bench = Asked { bench: true, ..mk_asked(2, "bench") };
+        let moved = [Ask::Fn(FnName([1; 32]))];
+        let address = Address([2; 32]);
+        let last = Last::Passed { address };
+        let old = head::encode(&[
+            HeadRow { test: ignored.test, last, micros: 1, asks: &moved },
+            HeadRow { test: bench.test, last, micros: 2, asks: &moved },
+        ], &[], alloc).expect("encode head");
+        let posts = postings::encode(&[(moved[0], ignored.test), (moved[0], bench.test)], alloc).expect("encode postings");
+        let heads = [Head::open(old.as_slice()).expect("open head")];
+        let owners = [SuiteId(0), SuiteId(0)];
+        let mut cfg = mk_config();
+        cfg.output = crate::test_args::OutputMode::Show;
+        let mut asked = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { asked.extend_from_slice(&[ignored, bench]); }
+        let mut out = with alloc = alloc { Scratch::new() };
+        let mut machine = TestLoop::new(cfg, alloc).expect("new loop");
+        let postings = Postings::open(posts.as_slice()).expect("open postings");
+        machine.begin_inventory(asked, &owners, &heads, postings, &moved, 0, Nanos(0), &mut out).expect("begin");
+        assert!(!machine.finished());
+        machine.step(Event::Checked { errors: 0 }, Nanos(1), &mut out).expect("checked");
+        assert!(machine.finished());
+        let mut written = false;
+        for effect in out.iter() {
+            if let Effect::WriteHead { suite: SuiteId(0), bytes } = effect {
+                let head = Head::open(bytes.as_slice()).expect("updated head");
+                for test in [ignored.test, bench.test] {
+                    assert_eq!(head.row(test).expect("skipped row").kept.last, Last::Unsettled { address });
+                }
+                written = true;
+            }
+        }
+        assert!(written, "the next run must revalidate the skipped passes");
+    }
+
+    #[test]
+    fn fail_fast_unsettles_queued_and_late_misses_in_a_skipped_suite() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let failing = mk_asked(1, "a::fails");
+        let queued = mk_asked(2, "b::queued");
+        let late = mk_asked(3, "b::late");
+        let hit = mk_asked(4, "b::hit");
+        let moved = [Ask::Fn(FnName([1; 32]))];
+        let stable = [Ask::Fn(FnName([2; 32]))];
+        let address = Address([3; 32]);
+        let last = Last::Passed { address };
+        let old = head::encode(&[
+            HeadRow { test: queued.test, last, micros: 2, asks: &moved },
+            HeadRow { test: late.test, last, micros: 3, asks: &moved },
+            HeadRow { test: hit.test, last, micros: 4, asks: &stable },
+        ], &[], alloc).expect("encode head");
+        let pairs = [(moved[0], queued.test), (moved[0], late.test), (stable[0], hit.test)];
+        let posts = postings::encode(&pairs, alloc).expect("encode postings");
+        let heads = [Head::EMPTY, Head::open(old.as_slice()).expect("open head")];
+        let owners = [SuiteId(0), SuiteId(1), SuiteId(1), SuiteId(1)];
+        let mut cfg = mk_config();
+        cfg.suites = 2;
+        cfg.plan.width = 1;
+        cfg.plan.fail_fast = plan::FailFast::On;
+        let mut asked = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { asked.extend_from_slice(&[failing, queued, late, hit]); }
+        let mut out = with alloc = alloc { Scratch::new() };
+        let mut machine = TestLoop::new(cfg, alloc).expect("new loop");
+        let postings = Postings::open(posts.as_slice()).expect("open postings");
+        machine.begin_inventory(asked, &owners, &heads, postings, &moved, 0, Nanos(0), &mut out).expect("begin");
+        machine.step(Event::Looked { test: queued.test, found: false }, Nanos(1), &mut out).expect("queue miss");
+        let ended = TestEnded {
+            test: failing.test,
+            ran: Ran { exit: Exit::Panicked { text: "boom" }, keep: Ok(()), micros: 1 },
+            detail: Detail::NONE,
+            asks: &moved,
+            reads: &[],
+            address: Some(Address([4; 32])),
+            held: AtAddress::EMPTY,
+            output: Captured::NONE,
+        };
+        machine.step(Event::Ended(ended), Nanos(2), &mut out).expect("fail fast");
+        machine.step(Event::Checked { errors: 0 }, Nanos(3), &mut out).expect("checked");
+        assert_eq!(machine.next_deadline(), None);
+        assert!(!machine.finished(), "the late lookup is still owed");
+        machine.step(Event::Looked { test: late.test, found: false }, Nanos(4), &mut out).expect("late miss");
+        assert!(machine.finished());
+        assert_eq!(machine.fail_fast_skipped(), 2);
+        let mut written = false;
+        for effect in out.iter() {
+            if let Effect::WriteHead { suite: SuiteId(1), bytes } = effect {
+                let head = Head::open(bytes.as_slice()).expect("updated head");
+                for test in [queued.test, late.test] {
+                    let row = head.row(test).expect("abandoned row");
+                    assert_eq!(row.kept.last, Last::Unsettled { address });
+                    assert!(head.asks(row).eq(moved.iter().copied()));
+                }
+                assert_eq!(head.row(hit.test).expect("cached row").kept.last, last);
+                written = true;
+            }
+        }
+        assert!(written, "abandoned passes alone require a new suite head");
     }
 
     /// Regression for the P0 filtered-test cache corruption bug (rule 21):
@@ -1778,7 +1978,8 @@ mod filtered_cache_tests {
                                 assert_eq!(status.failed, 0);
                                 done = true;
                             }
-                            _ => {}
+                            Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Run { .. }
+                            | Effect::Kill { .. } | Effect::File { .. } | Effect::Flaky { .. } | Effect::Print { .. } => {}
                         }
                     }
                 }
@@ -1842,7 +2043,8 @@ mod filtered_cache_tests {
                                 assert_eq!(status.failed, 0);
                                 done = true;
                             }
-                            _ => {}
+                            Effect::Open { .. } | Effect::Moved { .. } | Effect::Kill { .. } | Effect::File { .. }
+                            | Effect::Flaky { .. } | Effect::Print { .. } => {}
                         }
                     }
                 }
@@ -1912,7 +2114,8 @@ mod filtered_cache_tests {
                                 assert_eq!(status.failed, 0);
                                 done = true;
                             }
-                            _ => {}
+                            Effect::Open { .. } | Effect::Moved { .. } | Effect::Kill { .. } | Effect::File { .. }
+                            | Effect::Flaky { .. } | Effect::Print { .. } | Effect::WriteHead { .. } | Effect::WritePostings { .. } => {}
                         }
                     }
                 }
@@ -1974,7 +2177,8 @@ mod filtered_cache_tests {
                         assert_eq!(status.passed, 1);
                         done = true;
                     }
-                    _ => {}
+                    Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Kill { .. }
+                    | Effect::File { .. } | Effect::Flaky { .. } | Effect::Print { .. } | Effect::WritePostings { .. } => {}
                 }
             }
             assert!(!ran_any && done, "test_a should hit Cached(Unchanged) with zero runs");
@@ -2031,7 +2235,9 @@ mod filtered_cache_tests {
                         Effect::Print { text } => {
                             printed.push_str(core::str::from_utf8(text.as_slice()).expect("utf8"));
                         }
-                        _ => {}
+                        Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Kill { .. }
+                        | Effect::File { .. } | Effect::Flaky { .. } | Effect::WriteHead { .. } | Effect::WritePostings { .. }
+                        | Effect::Done { .. } => {}
                     }
                 }
             }
@@ -2241,7 +2447,9 @@ mod filtered_cache_tests {
                             assert_eq!(status.failed, 0);
                             done = true;
                         }
-                        _ => {}
+                        Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Run { .. }
+                        | Effect::Kill { .. } | Effect::File { .. } | Effect::Flaky { .. } | Effect::WriteHead { .. }
+                        | Effect::WritePostings { .. } => {}
                     }
                 }
             }
@@ -2309,7 +2517,8 @@ mod filtered_cache_tests {
                             printed.push_str(core::str::from_utf8(text.as_slice()).expect("utf8"));
                         }
                         Effect::Done { status } => done = Some(status),
-                        _ => {}
+                        Effect::Open { .. } | Effect::Moved { .. } | Effect::Look { .. } | Effect::Kill { .. }
+                        | Effect::File { .. } | Effect::Flaky { .. } | Effect::WriteHead { .. } | Effect::WritePostings { .. } => {}
                     }
                 }
             }

@@ -81,12 +81,23 @@ pub(crate) struct Names<'a> {
 impl<'a> Names<'a> {
     /// The names of a parent started with `functions` in slots `0..`: no slot past them unless
     /// it was made by [`Parent::growing`].
-    pub(crate) fn new(functions: &[Function], alloc: Alloc<'a>) -> Names<'a> {
+    pub(crate) fn new(functions: &[Function], most: u32, alloc: Alloc<'a>) -> Names<'a> {
         let mut by_instance = Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None });
-        for (at, function) in functions.iter().enumerate() {
-            by_instance.insert(function.instance, SlotId(at as u32));
+        for (at, function) in (0..most).zip(functions.iter()) {
+            by_instance.insert(function.instance, SlotId(at));
         }
-        Names { by_instance, told: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }), most: functions.len() as u32 }
+        Names { by_instance, told: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }), most }
+    }
+
+    /// Slots survive refusal. Only declarations staged by this call failed
+    /// to reach the child, so a retry must tell those pairs again.
+    fn discard_declarations(&mut self, out: &mut GuardedVec<'_, Effect>, first: usize) {
+        for effect in out.iter().skip(first) {
+            if let Effect::Declare { symbol, .. } = effect {
+                self.told.remove(symbol);
+            }
+        }
+        out.truncate(first);
     }
 }
 
@@ -100,7 +111,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         most_slots: u32,
         alloc: &BrandedAlloc<'id, Alloc<'a>>,
     ) -> Result<Parent<'id, 'a>, Error> {
-        if (most_slots as usize) < functions.len() {
+        if blaze_own::blaze_int::idx(most_slots) < functions.len() {
             return Err(Error::Config {
                 what: "a reservation of fewer slots than the functions it starts with",
                 value: u64::from(most_slots),
@@ -125,14 +136,16 @@ impl<'id, 'a> Parent<'id, 'a> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<SlotId, Error> {
         #[cfg(test)]
-        let known = match self.plant {
-            Plant::DeclareTwice => None,
-            _ => self.names.by_instance.get(&function.instance).copied(),
+        let known = if self.plant == Plant::DeclareTwice {
+            None
+        } else {
+            self.names.by_instance.get(&function.instance).copied()
         };
         #[cfg(not(test))]
         let known = self.names.by_instance.get(&function.instance).copied();
         if let Some(slot) = known {
-            if self.table.functions()[slot.index()].code != function.code {
+            let known = self.function(slot).ok_or(Error::NoSlot { slot, slots: self.slots() })?;
+            if known.code != function.code {
                 return Err(Error::TwoCodes { instance: function.instance, slot });
             }
             return Ok(slot);
@@ -142,7 +155,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         }
         let slot = SlotId(self.slots());
         self.table.push(alloc, Row { function, state: State::Unasked, hooks: Hooks::NONE });
-        self.ids.insert(function.instance, function.code);
+        with alloc = self.alloc { self.ids.insert(function.instance, function.code); }
         self.names.by_instance.insert(function.instance, slot);
         Ok(slot)
     }
@@ -178,9 +191,13 @@ impl<'id, 'a> Parent<'id, 'a> {
         told: &mut GuardedVec<'_, Effect>,
     ) -> Result<Result<(), Symbol>, Error> {
         for target in targets {
-            match self.name(*target, resolve, alloc, told)? {
-                Ok(slot) => callees.push(slot),
-                Err(symbol) => return Ok(Err(symbol)),
+            match self.name(*target, resolve, alloc, told) {
+                Ok(Ok(slot)) => callees.push(slot),
+                Ok(Err(symbol)) => return Ok(Err(symbol)),
+                Err(error) => {
+                    self.names.discard_declarations(told, 0);
+                    return Err(error);
+                }
             }
         }
         Ok(Ok(()))
@@ -199,8 +216,15 @@ impl<'id, 'a> Parent<'id, 'a> {
         alloc: &BrandedAlloc<'id, A>,
         out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
+        let first = out.len();
         match self.name(symbol, resolve, alloc, out)? {
-            Ok(slot) => self.need(thread, slot, now, out),
+            Ok(slot) => {
+                if let Err(error) = self.need(thread, slot, now, out) {
+                    self.names.discard_declarations(out, first);
+                    return Err(error);
+                }
+                Ok(())
+            }
             Err(symbol) => {
                 out.push(Effect::Unresolved { thread, symbol });
                 Ok(())
@@ -273,7 +297,8 @@ impl<'id, 'a> Parent<'id, 'a> {
         self.check(slot)?;
         match self.state(slot) {
             State::Compiling { .. } | State::Failed { compiling: Some(_), .. } => {}
-            _ => return Err(Error::NotCompiling { slot }),
+            State::Unasked | State::Looking { .. } | State::Queued { .. } | State::Blocked { .. }
+            | State::Ready { .. } | State::Failed { compiling: None, .. } => return Err(Error::NotCompiling { slot }),
         }
         let mut callees = GuardedVec::with_capacity_in(targets.len(), self.alloc);
         let mut told = GuardedVec::new_in(self.alloc);

@@ -57,60 +57,113 @@ impl fmt::Debug for OneThread {
     }
 }
 
-macro_rules! one_thread {
-    ($(#[$doc:meta])* $name:ident<$($p:ident $(= $default:ty)?),*> over $inner:ident) => {
-        $(#[$doc])*
-        pub struct $name<$($p $(= $default)?),*> {
-            cell: $inner<$($p),*>,
-            home: OneThread,
-        }
-
-        impl<$($p),*> $name<$($p),*> {
-            /// The value in its cell, homed on the calling thread.
-            pub fn from_cell(cell: $inner<$($p),*>) -> $name<$($p),*> {
-                $name { cell, home: OneThread::here() }
-            }
-
-            /// The cell, and its value, out of the wrapper: on the thread that made it.
-            pub fn into_cell(self) -> $inner<$($p),*> {
-                let $name { cell, home } = self;
-                drop(home);
-                cell
-            }
-        }
-
-        impl<$($p),*> Deref for $name<$($p),*> {
-            type Target = $inner<$($p),*>;
-            fn deref(&self) -> &$inner<$($p),*> {
-                &self.cell
-            }
-        }
-
-        impl<$($p),*> fmt::Debug for $name<$($p),*>
-        where
-            $inner<$($p),*>: fmt::Debug,
-        {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&self.cell, f)
-            }
-        }
-    };
+/// `core::cell::RefCell`, for one thread: borrowed with `borrow` and `borrow_mut`, which
+/// panic where a `Lock` would wait.
+pub struct LocalLock<T> {
+    cell: RefCell<T>,
+    home: OneThread,
 }
 
-one_thread! {
-    /// `core::cell::RefCell`, for one thread: borrowed with `borrow` and `borrow_mut`, which
-    /// panic where a `Lock` would wait.
-    LocalLock<T> over RefCell
+impl<T> LocalLock<T> {
+    /// Associate this cell with the calling thread.
+    pub fn from_cell(cell: RefCell<T>) -> Self {
+        Self { cell, home: OneThread::here() }
+    }
+
+    /// Recover the cell on its original thread.
+    pub fn into_cell(self) -> RefCell<T> {
+        drop(self.home);
+        self.cell
+    }
 }
 
-one_thread! {
-    /// `core::cell::OnceCell`, for one thread: set once, read many.
-    LocalOnce<T> over OnceCell
+impl<T> Deref for LocalLock<T> {
+    type Target = RefCell<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
 }
 
-one_thread! {
-    /// `core::cell::LazyCell`, for one thread: made on first use.
-    LocalLazy<T, F = fn() -> T> over LazyCell
+impl<T> fmt::Debug for LocalLock<T>
+where
+    RefCell<T>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.cell, f)
+    }
+}
+
+/// `core::cell::OnceCell`, for one thread: set once, read many.
+pub struct LocalOnce<T> {
+    cell: OnceCell<T>,
+    home: OneThread,
+}
+
+impl<T> LocalOnce<T> {
+    /// Associate this cell with the calling thread.
+    pub fn from_cell(cell: OnceCell<T>) -> Self {
+        Self { cell, home: OneThread::here() }
+    }
+
+    /// Recover the cell on its original thread.
+    pub fn into_cell(self) -> OnceCell<T> {
+        drop(self.home);
+        self.cell
+    }
+}
+
+impl<T> Deref for LocalOnce<T> {
+    type Target = OnceCell<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
+}
+
+impl<T> fmt::Debug for LocalOnce<T>
+where
+    OnceCell<T>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.cell, f)
+    }
+}
+
+/// `core::cell::LazyCell`, for one thread: made on first use.
+pub struct LocalLazy<T, F = fn() -> T> {
+    cell: LazyCell<T, F>,
+    home: OneThread,
+}
+
+impl<T, F> LocalLazy<T, F> {
+    /// Associate this cell with the calling thread.
+    pub fn from_cell(cell: LazyCell<T, F>) -> Self {
+        Self { cell, home: OneThread::here() }
+    }
+
+    /// Recover the cell on its original thread.
+    pub fn into_cell(self) -> LazyCell<T, F> {
+        drop(self.home);
+        self.cell
+    }
+}
+
+impl<T, F> Deref for LocalLazy<T, F> {
+    type Target = LazyCell<T, F>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
+}
+
+impl<T, F> fmt::Debug for LocalLazy<T, F>
+where
+    LazyCell<T, F>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.cell, f)
+    }
 }
 
 impl<T> LocalLock<T> {

@@ -1,20 +1,21 @@
 //! `blaze-kernel`: Public Narrow-Waist Universal Proof Kernel for Blaze.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero stored allocators,
-//! zero ambient state. Separates a tiny, immutable, linear-time trusted kernel from untrusted
+//! zero ambient state. Separates a small trusted kernel from untrusted
 //! pluggable solvers that all discharge into the exact same narrow waist:
 //!
 //! 1. **[`graph`] (`KernelGraph`, `DefHash`, `NodeKind`, `NodeIdx`)**: 5-kind (`Data`, `Term`,
 //!    `Spec`, `Rule`, `Lowering`) content-addressed BLAKE3 single-slab SoA graph with O(1)
 //!    deduplicating interning and invariant-branded 4-byte indices.
 //! 2. **[`kernel`] (`ProofKernel`, `MemSafetyProof`, `VerifiedMemSafety`, `KernelProof`,
-//!    `ProofProducer`)**: Tiny linear-time `O(|proof|)` kernel (zero search, zero backtracking)
+//!    `ProofProducer`)**: Single-pass kernel with trusted assumption lookups
 //!    verifying QTT `{Zero, One, Many}` multiplicities & ghost erasure (reusing `blaze_qtt::Qty`),
 //!    definitional/congruence equality, checked interval/difference arithmetic, Horn-clause proof
 //!    trees, non-monotonic linear resource/frame traces, and zero-overhead cross-game composition.
 //! 3. **[`egglog`] (`EGraph`, `EgglogEngine`)**: Untrusted e-graph (union-find + hashcons +
 //!    congruence closure + proof-forest explanation) fused with a seminaive indexed hash-join
-//!    Horn-clause engine (`O(|delta|)` per iteration).
+//!    Horn-clause engine. Indexing new facts costs `O(|delta|)` on average per iteration.
+//!    Join work additionally depends on the number of matching candidates.
 //! 4. **[`resource`] (`ResourceSolver`)**: Untrusted non-monotonic linear resource, loan,
 //!    lexical region teardown, and `P * Q` frame-splitting solver.
 //! 5. **[`arith`] (`ArithOracle`)**: Untrusted exact `i128` interval & difference-logic oracle
@@ -22,6 +23,9 @@
 //! 6. **[`games`] (`RustTraitGame`, `BorrowGame`, `RegionGame`, `SepLogicGame`)**: Four pluggable
 //!    library games over the shared solver basis discharging into the exact same `MemSafetyProof`
 //!    waist with zero runtime overhead.
+//!
+//! Verification is relative to the supplied assumptions. Consumers must establish trust in
+//! rules, base facts and equality axioms independently of the proof producer.
 
 #![no_std]
 #![forbid(unsafe_code)]

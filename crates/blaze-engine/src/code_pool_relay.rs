@@ -39,7 +39,8 @@
 #![blaze::sans_io]
 
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, VecDeque};
+use blaze_own::LinearGuard;
+use blaze_own::{SharedAlloc, VecDeque, cap::Vec as CapVec};
 
 use super::{Action, Affinity, Cause, Child, CodeKey, CodePool, Error as PoolError, Event, Finished, Options as PoolOptions, Record, Thread, Time, Wait as PoolWait, Worker};
 use crate::{SMap, SSet, SVec};
@@ -98,6 +99,12 @@ pub enum RelayError {
     ChildAlreadyLive(Child),
     /// The child asked while its ask of `asked` is unanswered or its answer not taken.
     TwoAsks { child: Child, asked: CodeKey },
+    /// A synthetic job key must never be shared with a second ask.
+    PrivateKey(CodeKey),
+    /// The relay's cache bookkeeping disagrees with the pool.
+    InconsistentEntry(CodeKey),
+    /// A deadline no longer identifies the child's live ask.
+    InconsistentDeadline { child: Child, due: Time },
     /// An answer of `key` for `child`, which is not asking it (or ended).
     NotAsking { child: Child, key: CodeKey },
     /// A result from `worker`, which was given no make.
@@ -121,6 +128,9 @@ impl core::fmt::Display for RelayError {
             Self::ExitedChild(child) => write!(f, "{rule}: child {} ended and was told again", child.0),
             Self::ChildAlreadyLive(child) => write!(f, "{rule}: child {} is already live and cannot be reopened before it ends", child.0),
             Self::TwoAsks { child, asked } => write!(f, "{rule}: child {} asked again while its ask of {asked} is open", child.0),
+            Self::PrivateKey(key) => write!(f, "{rule}: {key} conflicts with an unkeyed ask"),
+            Self::InconsistentEntry(key) => write!(f, "{rule}: inconsistent cache entry for {key}"),
+            Self::InconsistentDeadline { child, due } => write!(f, "{rule}: deadline {} has no matching live ask for child {}", due.0, child.0),
             Self::NotAsking { child, key } => write!(f, "{rule}: an answer of {key} for child {}, which is not asking it (an answer to an ended child is refused)", child.0),
             Self::NotOwner { worker } => write!(f, "{rule}: a result from worker {}, which was given no make", worker.0),
             Self::NoOrder(key) => write!(f, "{rule}: {key} was to be made and no ask left its order"),
@@ -144,13 +154,8 @@ enum End {
 #[derive(Clone, Copy)]
 struct Asked {
     key: CodeKey,
+    started: u64,
     due: u64,
-}
-
-/// A key's order until the pool gives it a worker, and whether the key is an unkeyed ask's own.
-struct Ordered<J> {
-    order: J,
-    unkeyed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -181,7 +186,8 @@ impl KeptEntry for SVec<'_, u8> {
     type View = [u8];
 
     fn held_bytes(&self) -> usize {
-        self.len()
+        // A truncated entry still owns the whole allocation.
+        self.capacity()
     }
 
     fn view(&self) -> &[u8] {
@@ -192,6 +198,8 @@ impl KeptEntry for SVec<'_, u8> {
 struct Entry<E, M> {
     /// `None`: the make was refused.
     made: Option<M>,
+    /// Debit exactly the charge admitted, even if the borrowed view has interior mutability.
+    charge: usize,
     /// The make's refusal, handed to every asker (never taken).
     refusal: Option<E>,
     unkeyed: bool,
@@ -203,22 +211,31 @@ struct Entry<E, M> {
 pub struct Relay<'a, J, E, M = SVec<'a, u8>> {
     opts: Options<'a>,
     pool: CodePool<'a>,
-    askers: SVec<'a, Asker>,
+    askers: CapVec<Asker>,
     /// Each ask's deadline, earliest first: (due, child).
     due: SSet<'a, (u64, usize)>,
     /// The order of each key the pool has not given a worker yet (the first asker's).
-    orders: SMap<'a, CodeKey, Ordered<J>>,
-    /// The key each worker makes, and whether it is an unkeyed ask's own.
-    building: SVec<'a, Option<(CodeKey, bool)>>,
+    orders: SMap<'a, CodeKey, J>,
+    /// The key each worker makes after the driver takes its job.
+    building: CapVec<Option<CodeKey>>,
     jobs: VecDeque<(Worker, CodeKey, J), SharedAlloc<'a>>,
     entries: SMap<'a, CodeKey, Entry<E, M>>,
     /// FIFO order of keyed made entries, for evicting idle entries under `most_bytes`.
     kept_order: VecDeque<CodeKey, SharedAlloc<'a>>,
     held: usize,
-    unkeyed: u64,
-    actions: SVec<'a, Action>,
+    actions: CapVec<Action>,
     #[cfg(test)]
     plant: Plant,
+}
+
+impl<J, E, M> Drop for Relay<'_, J, E, M> {
+    fn drop(&mut self) {
+        with alloc = self.opts.alloc.local() {
+            self.askers.clear_and_free();
+            self.building.clear_and_free();
+            self.actions.clear_and_free();
+        }
+    }
 }
 
 impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
@@ -228,15 +245,28 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             alloc: a, hash_seed: opts.hash_seed, children: opts.children, workers: opts.workers, frontier: 0, demands: opts.asks, deadline: opts.deadline,
         })
         .map_err(RelayError::Pool)?;
-        let mut askers = SVec::with_capacity_in(opts.children, a);
-        askers.resize_with(opts.children, || Asker { end: End::Live, asked: None, got: None });
-        let mut building = SVec::with_capacity_in(opts.workers, a);
-        building.resize(opts.workers, None);
         let mut relay = Relay {
-            opts, pool, askers, due: SSet::new_in(a), orders: SMap::new_in(a), building, jobs: VecDeque::new_in(a), entries: SMap::new_in(a), kept_order: VecDeque::new_in(a), held: 0, unkeyed: 0,
-            actions: SVec::new_in(a),
+            opts, pool, askers: CapVec::new(), due: SSet::new_in(a), orders: SMap::new_in(a),
+            building: CapVec::new(), jobs: VecDeque::new_in(a), entries: SMap::new_in(a),
+            kept_order: VecDeque::new_in(a), held: 0, actions: CapVec::new(),
             #[cfg(test)]
             plant: Plant::None,
+        };
+        // Each worker owns at most one job. One feed emits either Lookup +
+        // Build or up to one answer per child. Free is a separate feed.
+        relay.jobs.try_reserve(opts.workers)
+            .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "jobs", cause }))?;
+        with alloc = a.local() {
+            relay.actions.try_reserve_exact(opts.children.min(opts.asks).max(2))
+                .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "actions", cause }))?;
+            relay.askers.try_reserve_exact(opts.children)
+                .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "askers", cause }))?;
+            for _ in 0..opts.children {
+                relay.askers.push(Asker { end: End::Live, asked: None, got: None });
+            }
+            relay.building.try_reserve_exact(opts.workers)
+                .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "building", cause }))?;
+            relay.building.resize(opts.workers, None);
         };
         for worker in 0..opts.workers {
             relay.feed(now, Event::Free(Worker(worker)))?;
@@ -244,13 +274,12 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         Ok(relay)
     }
 
-    /// The earliest of the asks' deadlines and the pool's, with what it waits on; `None`: no
-    /// ask is open and nothing is being made.
+    /// The earliest wait and its deadline. The pool wins ties, as in `expire`.
     pub fn next_wait(&self) -> Option<(Wait, Time)> {
-        let code = self.due.first().and_then(|&(due, child)| self.askers[child].asked.map(|asked| (Wait::Code { child: Child(child), key: asked.key }, Time(due))));
+        let code = self.due.first().and_then(|&(due, child)| self.askers.get(child)?.asked.map(|asked| (Wait::Code { child: Child(child), key: asked.key }, Time(due))));
         let pool = self.pool.next_wait().map(|(waiting, until)| (Wait::Pool(waiting), until));
         match (code, pool) {
-            (Some(code), Some(pool)) => Some(if code.1.0 <= pool.1.0 { code } else { pool }),
+            (Some(code), Some(pool)) => Some(if code.1.0 < pool.1.0 { code } else { pool }),
             (code, pool) => code.or(pool),
         }
     }
@@ -281,65 +310,105 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         }
         let (key, unkeyed) = match key {
             Some(key) => (key, false),
-            None => (self.fresh(), true),
+            None => (self.fresh()?, true),
         };
         #[cfg(test)]
-        let key = if self.plant == Plant::MakeTwice { self.fresh() } else { key };
+        let key = if self.plant == Plant::MakeTwice { self.fresh()? } else { key };
+        // A rejected demand must leave no receipt, deadline or order in the relay.
+        self.pool.check_demand_limit(child, key).map_err(RelayError::Pool)?;
+        let existing = self.pool.find(key);
+        if existing.is_some_and(|id| unkeyed || self.pool.rows.get(id).map_or(true, |row| row.unkeyed)) {
+            return Err(RelayError::PrivateKey(key));
+        }
         let due = now.0.saturating_add(self.opts.code_wait);
-        self.askers[child.0].asked = Some(Asked { key, due });
-        self.due.insert((due, child.0));
+        self.due.try_insert((due, child.0))
+            .map_err(|err| RelayError::Pool(PoolError::Allocation { column: "deadlines", cause: err.why }))?;
         // A key the pool has never seen is made by this ask's order; otherwise it is made or
         // being made already, and this ask only waits for it.
-        if self.pool.find(key).is_none() {
-            self.orders.insert(key, Ordered { order, unkeyed });
+        if existing.is_none() {
+            if let Err(err) = self.orders.try_insert(key, order) {
+                self.due.remove(&(due, child.0));
+                return Err(RelayError::Pool(PoolError::Allocation { column: "orders", cause: err.why }));
+            }
         }
-        self.feed(now, Event::Demand { child, thread: Thread(0), key, affinity })
+        self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?.asked = Some(Asked { key, started: now.0, due });
+        let prior_slot = self.pool.children.get(child.0).ok_or(RelayError::UnknownChild(child))?.slots.contains_key(&key);
+        if let Err(error) = self.feed(now, Event::Demand { child, thread: Thread(0), key, affinity }) {
+            self.due.remove(&(due, child.0));
+            self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?.asked = None;
+            if existing.is_none() {
+                self.pool.undo_relay_lookup(child, key, prior_slot).map_err(RelayError::Pool)?;
+                self.orders.remove(&key);
+            }
+            return Err(error);
+        }
+        if unkeyed {
+            let id = self.pool.find(key).ok_or(RelayError::InconsistentEntry(key))?;
+            self.pool.rows.get_mut(id).ok_or(RelayError::InconsistentEntry(key))?.unkeyed = true;
+        }
+        Ok(())
     }
 
     /// The next make for a worker, in the pool's order: the driver hands it to that worker.
     pub fn job(&mut self) -> Option<(Worker, CodeKey, J)> {
-        self.jobs.pop_front()
+        // A recycled worker cannot complete its successor until the driver takes the job.
+        let (worker, _, _) = self.jobs.front()?;
+        let slot = self.building.get_mut(worker.0)?;
+        let (worker, key, order) = self.jobs.pop_front()?;
+        *slot = Some(key);
+        Some((worker, key, order))
     }
 
     /// `worker` made its key's entry.
     pub fn made(&mut self, now: Time, worker: Worker, made: M) -> Result<(), RelayError> {
-        let (key, unkeyed) = self.owned(worker)?;
+        // Withdraw expired waiters before Finished can consume their deadline entries.
+        self.expire(now)?;
+        let (key, unkeyed, asked) = self.owned(worker)?;
         // An unkeyed make whose one asker ended is answered to no one: nothing is kept.
-        if !unkeyed || self.asked(key) {
+        if !unkeyed || asked {
             let len = made.held_bytes();
-            while self.held.saturating_add(len) > self.opts.most_bytes {
-                if !self.evict_one_kept() {
-                    return Err(RelayError::Full { key, bytes: len, most: self.opts.most_bytes });
-                }
-            }
-            self.held += len;
             if !unkeyed {
-                self.kept_order.push_back(key);
+                self.kept_order.try_reserve(1)
+                    .map_err(|cause| RelayError::Pool(PoolError::Allocation { column: "kept order", cause }))?;
             }
-            self.entries.insert(key, Entry {
-                made: Some(made), refusal: None, unkeyed,
+            self.entries.try_insert(key, Entry {
+                made: Some(made), charge: len, refusal: None, unkeyed,
                 #[cfg(test)]
                 answered: 0,
+            }).map_err(|err| RelayError::Pool(PoolError::Allocation { column: "entries", cause: err.why }))?;
+            // Reserve the map node before eviction. Undo this unpublished
+            // entry on Full or if an evicted payload's destructor unwinds.
+            let mut staged = LinearGuard::new(&mut *self, |relay: &mut Self| {
+                drop(relay.entries.remove(&key));
             });
+            staged.make_room(key, len)?;
+            let held = staged.held.checked_add(len).ok_or(RelayError::InconsistentEntry(key))?;
+            let relay = LinearGuard::dismiss(staged);
+            if !unkeyed {
+                relay.kept_order.push_back(key);
+            }
+            relay.held = held;
         }
+        // Full leaves the pool's worker busy. Preserve its ownership until admission succeeds.
+        *self.building.get_mut(worker.0).ok_or(RelayError::NotOwner { worker })? = None;
         self.feed(now, Event::Finished { worker, key, result: Finished::Made(Record { identity: key.0, direct: &[] }) })?;
-        self.feed(now, Event::Free(worker))?;
-        self.expire(now)
+        self.feed(now, Event::Free(worker))
     }
 
     /// `worker` refused its key's make: `why`.
     pub fn refused(&mut self, now: Time, worker: Worker, why: E) -> Result<(), RelayError> {
-        let (key, unkeyed) = self.owned(worker)?;
-        if !unkeyed || self.asked(key) {
-            self.entries.insert(key, Entry {
-                made: None, refusal: Some(why), unkeyed,
+        self.expire(now)?;
+        let (key, unkeyed, asked) = self.owned(worker)?;
+        if !unkeyed || asked {
+            self.entries.try_insert(key, Entry {
+                made: None, charge: 0, refusal: Some(why), unkeyed,
                 #[cfg(test)]
                 answered: 0,
-            });
+            }).map_err(|err| RelayError::Pool(PoolError::Allocation { column: "entries", cause: err.why }))?;
         }
+        *self.building.get_mut(worker.0).ok_or(RelayError::NotOwner { worker })? = None;
         self.feed(now, Event::Finished { worker, key, result: Finished::Refused(Cause::Build(key.0)) })?;
-        self.feed(now, Event::Free(worker))?;
-        self.expire(now)
+        self.feed(now, Event::Free(worker))
     }
 
     /// The clock moved: each ask past its deadline is answered late.
@@ -350,32 +419,28 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
 
     /// `child` ended: its open ask is withdrawn, and nothing is answered to it after.
     pub fn exited(&mut self, now: Time, child: Child) -> Result<(), RelayError> {
-        let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
-        let end = asker.end;
+        let end = self.askers.get(child.0).ok_or(RelayError::UnknownChild(child))?.end;
         if end == End::Exited {
             return Err(RelayError::ExitedChild(child));
         }
+        // Commit withdrawal before dropping a private payload. Its destructor may unwind.
+        let withdraw = end == End::Live;
+        #[cfg(test)]
+        let withdraw = withdraw && self.plant != Plant::PublishExited;
+        if withdraw {
+            self.feed(now, Event::Exited(child))?;
+        }
+        let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
         asker.end = End::Exited;
         let untaken = asker.got.take();
         if let Some(asked) = asker.asked.take() {
             self.due.remove(&(asked.due, child.0));
         }
         // An unkeyed answer it never took is no one else's.
-        if let Some(Got::Made(key) | Got::Refused(key)) = untaken
-            && self.entries.get(&key).is_some_and(|entry| entry.unkeyed)
-            && let Some(entry) = self.entries.remove(&key)
-        {
-            self.held -= entry.made.as_ref().map_or(0, KeptEntry::held_bytes);
+        if let Some(Got::Made(key) | Got::Refused(key)) = untaken {
+            drop(self.take_unkeyed(key)?);
         }
-        #[cfg(test)]
-        if self.plant == Plant::PublishExited {
-            return Ok(());
-        }
-        match end {
-            End::Live => self.feed(now, Event::Exited(child)),
-            // Withdrawn from the pool when its ask went late.
-            End::Late | End::Exited => Ok(()),
-        }
+        Ok(())
     }
 
     /// Reopens an exited `child` slot for a new child incarnation, so a bounded slot pool
@@ -383,7 +448,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     /// children without leaking per-child state or silently tolerating duplicate exits.
     pub fn reopen(&mut self, now: Time, child: Child) -> Result<(), RelayError> {
         self.expire(now)?;
-        let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
+        let asker = self.askers.get(child.0).ok_or(RelayError::UnknownChild(child))?;
         if asker.end != End::Exited {
             return Err(RelayError::ChildAlreadyLive(child));
         }
@@ -391,95 +456,132 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         if self.plant == Plant::NoReopen {
             return Ok(());
         }
-        asker.end = End::Live;
-        asker.asked = None;
-        asker.got = None;
-        self.feed(now, Event::Reopen(child))
+        self.feed(now, Event::Reopen(child))?;
+        *self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))? = Asker { end: End::Live, asked: None, got: None };
+        Ok(())
     }
 
     /// `child`'s answer, handed to `with` once; `None`: none has come.
     pub fn answer<R>(&mut self, child: Child, with: impl FnOnce(Reply<'_, E, M::View>) -> R) -> Result<Option<R>, RelayError> {
         let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
         let Some(got) = asker.got.take() else { return Ok(None) };
-        let (key, answered) = match got {
+        let key = match got {
             Got::Late { key, waited } => return Ok(Some(with(Reply::Late { key, waited }))),
-            Got::Made(key) => {
-                let entry = self.entries.get(&key).ok_or(RelayError::NotMade(key))?;
-                let made = entry.made.as_ref().ok_or(RelayError::NotMade(key))?;
-                (key, with(Reply::Made(made.view())))
-            }
-            Got::Refused(key) => {
-                let entry = self.entries.get(&key).ok_or(RelayError::NotMade(key))?;
-                let why = entry.refusal.as_ref().ok_or(RelayError::NotMade(key))?;
-                (key, with(Reply::Refused(why)))
-            }
+            Got::Made(key) | Got::Refused(key) => key,
         };
-        // An unkeyed entry is its one child's: gone once taken.
-        if self.entries.get(&key).is_some_and(|entry| entry.unkeyed)
-            && let Some(entry) = self.entries.remove(&key)
-        {
-            self.held -= entry.made.as_ref().map_or(0, KeptEntry::held_bytes);
+        // The receipt is consumed. Debit its private entry before view() or with() can
+        // unwind, and keep it alive on the stack for the duration of the borrow.
+        let private = self.take_unkeyed(key)?;
+        let entry = private.as_ref().or_else(|| self.entries.get(&key)).ok_or(RelayError::NotMade(key))?;
+        let reply = if matches!(got, Got::Made(_)) {
+            Reply::Made(entry.made.as_ref().ok_or(RelayError::NotMade(key))?.view())
+        } else {
+            Reply::Refused(entry.refusal.as_ref().ok_or(RelayError::NotMade(key))?)
+        };
+        Ok(Some(with(reply)))
+    }
+
+    fn take_unkeyed(&mut self, key: CodeKey) -> Result<Option<Entry<E, M>>, RelayError> {
+        let Some(entry) = self.entries.get(&key) else { return Ok(None) };
+        if !entry.unkeyed {
+            return Ok(None);
         }
-        Ok(Some(answered))
+        let remaining = self.held.checked_sub(entry.charge).ok_or(RelayError::InconsistentEntry(key))?;
+        let entry = self.entries.remove(&key).ok_or(RelayError::InconsistentEntry(key))?;
+        self.held = remaining;
+        Ok(Some(entry))
     }
 
-    fn fresh(&mut self) -> CodeKey {
-        self.unkeyed += 1;
-        CodeKey(ContentId::of(UNKEYED, &self.unkeyed.to_le_bytes()))
+    fn fresh(&self) -> Result<CodeKey, RelayError> {
+        let count = self.pool.demands;
+        let ordinal = u64::try_from(count).map_err(|cause| RelayError::Pool(PoolError::AskOrdinal { count, cause }))?;
+        Ok(CodeKey(ContentId::of(UNKEYED, &ordinal.to_le_bytes())))
     }
 
-    fn owned(&mut self, worker: Worker) -> Result<(CodeKey, bool), RelayError> {
-        self.building.get_mut(worker.0).and_then(Option::take).ok_or(RelayError::NotOwner { worker })
+    fn owned(&self, worker: Worker) -> Result<(CodeKey, bool, bool), RelayError> {
+        let key = self.building.get(worker.0).copied().flatten().ok_or(RelayError::NotOwner { worker })?;
+        let id = self.pool.find(key).ok_or(RelayError::InconsistentEntry(key))?;
+        let row = self.pool.rows.get(id).ok_or(RelayError::InconsistentEntry(key))?;
+        Ok((key, row.unkeyed, !row.callers.is_empty()))
     }
 
-    /// Whether a live child's ask of `key` is open (an unkeyed key has one asker at most).
-    fn asked(&self, key: CodeKey) -> bool {
-        self.askers.iter().any(|asker| asker.end == End::Live && asker.asked.is_some_and(|asked| asked.key == key))
-    }
-
-    /// Whether any live child has an open ask or an untaken answer for `key`.
-    fn pinned(&self, key: CodeKey) -> bool {
-        self.askers.iter().any(|asker| {
-            asker.end == End::Live
-                && (asker.asked.is_some_and(|asked| asked.key == key)
-                    || matches!(asker.got, Some(Got::Made(k) | Got::Refused(k)) if k == key))
+    fn pinned(&self, id: super::RowId) -> bool {
+        let Some(row) = self.pool.rows.get(id) else { return true };
+        let key = row.key;
+        row.callers.iter().any(|child| {
+            let Some(asker) = self.askers.get(child.0) else { return true };
+            asker.asked.is_some_and(|asked| asked.key == key)
+                || matches!(asker.got, Some(Got::Made(k) | Got::Refused(k)) if k == key)
         })
     }
 
-    /// Evicts the oldest idle made entry so `self.held` stays within `self.opts.most_bytes`.
-    fn evict_one_kept(&mut self) -> bool {
-        let remaining = self.kept_order.len();
-        for _ in 0..remaining {
-            let Some(evict_key) = self.kept_order.pop_front() else {
-                return false;
-            };
-            let Some(entry) = self.entries.get(&evict_key) else {
-                continue;
-            };
-            if entry.unkeyed || entry.made.is_none() {
-                continue;
-            }
-            if self.pinned(evict_key) || !self.pool.evict_ready(evict_key) {
-                self.kept_order.push_back(evict_key);
-                continue;
-            }
-            if let Some(removed) = self.entries.remove(&evict_key) {
-                self.held -= removed.made.as_ref().map_or(0, KeptEntry::held_bytes);
-                return true;
+    /// Check the whole admission before evicting anything. A pinned or private
+    /// entry can prevent a fit even after reclaiming every idle entry.
+    fn make_room(&mut self, incoming: CodeKey, bytes: usize) -> Result<(), RelayError> {
+        let most = self.opts.most_bytes;
+        let full = RelayError::Full { key: incoming, bytes, most };
+        let target = most.checked_sub(bytes).ok_or(full)?;
+        let mut projected = self.held;
+        if projected <= target {
+            return Ok(());
+        }
+        for &key in self.kept_order.iter() {
+            let invalid = RelayError::InconsistentEntry(key);
+            let id = self.pool.find(key).ok_or(invalid)?;
+            if !self.pinned(id) && self.pool.can_evict(id) {
+                let charge = self.entries.get(&key).ok_or(invalid)?.charge;
+                projected = projected.checked_sub(charge).ok_or(invalid)?;
+                if projected <= target {
+                    break;
+                }
             }
         }
-        false
+        if projected > target {
+            return Err(full);
+        }
+        // Skipping a pinned entry must not move it behind newer entries once unpinned.
+        let mut i = 0;
+        while self.held > target {
+            let key = *self.kept_order.get(i).ok_or(RelayError::Pool(PoolError::Capacity("eviction queue")))?;
+            let invalid = RelayError::InconsistentEntry(key);
+            let id = self.pool.find(key).ok_or(invalid)?;
+            if self.pinned(id) || !self.pool.can_evict(id) {
+                i += 1;
+                continue;
+            }
+            let blaze_own::btree::Entry::Occupied(entry) = self.entries.entry(key) else {
+                return Err(invalid);
+            };
+            let remaining = self.held.checked_sub(entry.get().charge).ok_or(invalid)?;
+            // Commit only after every lookup, and debit before the payload can unwind.
+            if self.kept_order.remove_shift(i) != Some(key) {
+                return Err(invalid);
+            }
+            self.pool.evict_ready(id).ok_or(invalid)?;
+            let removed = entry.remove();
+            self.held = remaining;
+            drop(removed);
+        }
+        Ok(())
     }
 
     fn expire(&mut self, now: Time) -> Result<(), RelayError> {
+        // Check the request deadline before committing a timeout, cache charge or
+        // worker release that the pool would reject at the same instant. Every live
+        // child keeps next_wait() nonempty, even before its first demand.
+        if now.0 >= self.opts.deadline.0 {
+            self.feed(now, Event::Tick)?;
+        }
         while let Some(&(due, child)) = self.due.first() {
             if due > now.0 {
                 break;
             }
+            let asker = self.askers.get_mut(child).ok_or(RelayError::UnknownChild(Child(child)))?;
+            let invalid = RelayError::InconsistentDeadline { child: Child(child), due: Time(due) };
+            let asked = asker.asked.filter(|ask| ask.due == due && asker.end == End::Live).ok_or(invalid)?;
+            let waited = now.0.checked_sub(asked.started).ok_or(invalid)?;
             self.due.remove(&(due, child));
-            let asker = &mut self.askers[child];
-            let Some(asked) = asker.asked.take() else { continue };
-            let waited = now.0.saturating_sub(due.saturating_sub(self.opts.code_wait));
+            asker.asked = None;
             asker.got = Some(Got::Late { key: asked.key, waited });
             asker.end = End::Late;
             // Withdrawn: the pool answers it nothing more (its make, if begun, still returns once).
@@ -489,26 +591,22 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     fn feed(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
-        let mut actions = core::mem::replace(&mut self.actions, SVec::new_in(self.opts.alloc));
-        actions.clear();
-        let fed = self.feed_in(now, event, &mut actions);
-        actions.clear();
-        self.actions = actions;
-        fed
+        let result = self.feed_in(now, event);
+        self.actions.clear();
+        result
     }
 
-    fn feed_in(&mut self, now: Time, event: Event<'_>, actions: &mut SVec<'a, Action>) -> Result<(), RelayError> {
-        self.pool.step(now, event, actions).map_err(RelayError::Pool)?;
+    fn feed_in(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
+        self.actions.clear();
+        self.append_actions(now, event)?;
         let mut at = 0;
-        while at < actions.len() {
-            let action = actions[at];
+        while let Some(&action) = self.actions.get(at) {
             at += 1;
             match action {
                 // The child's walk missed it in the store before it asked: made, never looked up again.
-                Action::Lookup(key) => self.pool.step(now, Event::Looked { key, result: Ok(None) }, actions).map_err(RelayError::Pool)?,
+                Action::Lookup(key) => self.append_actions(now, Event::Looked { key, result: Ok(None) })?,
                 Action::Build { worker, key, .. } => {
-                    let Ordered { order, unkeyed } = self.orders.remove(&key).ok_or(RelayError::NoOrder(key))?;
-                    self.building[worker.0] = Some((key, unkeyed));
+                    let order = self.orders.remove(&key).ok_or(RelayError::NoOrder(key))?;
                     self.jobs.push_back((worker, key, order));
                 }
                 Action::AwaitProducer { key, .. } => return Err(RelayError::Producer(key)),
@@ -519,6 +617,12 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             }
         }
         Ok(())
+    }
+
+    fn append_actions(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
+        with alloc = self.opts.alloc.local() {
+            self.pool.step(now, event, &mut self.actions).map_err(RelayError::Pool)
+        }
     }
 
     fn set(&mut self, child: Child, got: Got) -> Result<(), RelayError> {
@@ -540,7 +644,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
                 self.due.remove(&(asked.due, child.0));
                 Ok(())
             }
-            _ => Err(RelayError::NotAsking { child, key }),
+            Some(_) | None => Err(RelayError::NotAsking { child, key }),
         }
     }
 }
@@ -563,6 +667,25 @@ pub(crate) enum Plant {
 /// `plants!` implements `Plant` over this enum (code_pool_relay_sim.rs).
 #[cfg(test)]
 impl blaze_own::planted::Plants for Plant {}
+
+#[cfg(test)]
+#[test]
+fn stale_deadline_cannot_consume_a_new_ask() -> Result<(), RelayError> {
+    let opts = Options {
+        alloc: crate::sim::alloc(), hash_seed: 0, children: 1, workers: 1,
+        asks: 1, deadline: Time(100), code_wait: 10, most_bytes: 1,
+    };
+    let mut relay: Relay<'_, (), ()> = Relay::new(Time(0), opts)?;
+    let child = Child(0);
+    relay.ask(Time(1), child, None, Affinity(0), ())?;
+    relay.due.insert((2, child.0));
+    assert_eq!(relay.tick(Time(2)), Err(RelayError::InconsistentDeadline { child, due: Time(2) }));
+    assert!(relay.due.remove(&(2, child.0)));
+    assert!(relay.asking(child) && !relay.ready(child));
+    relay.tick(Time(11))?;
+    assert!(relay.ready(child));
+    Ok(())
+}
 
 #[cfg(test)]
 #[path = "code_pool_relay_sim.rs"]

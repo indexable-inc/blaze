@@ -6,6 +6,37 @@ use crate::portable::PTy;
 use crate::ty::Ty;
 use crate::world::Question;
 
+/// Allocation failures in diagnostics that require a hashable payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocationCause(pub blaze_own::AllocFailure);
+
+impl From<blaze_own::AllocFailure> for AllocationCause {
+    fn from(error: blaze_own::AllocFailure) -> Self { Self(error) }
+}
+
+impl From<AllocationCause> for blaze_own::AllocFailure {
+    fn from(error: AllocationCause) -> Self { error.0 }
+}
+
+impl core::fmt::Display for AllocationCause {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl core::hash::Hash for AllocationCause {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        match self.0 {
+            blaze_own::AllocFailure::CapacityOverflow { what, len, additional } => {
+                core::hash::Hash::hash(&(0u8, what, len, additional), state);
+            }
+            blaze_own::AllocFailure::Refused { what, layout } => {
+                core::hash::Hash::hash(&(1u8, what, layout.size(), layout.align()), state);
+            }
+        }
+    }
+}
+
 /// A bound the driver keeps (rule 18). Each is sized from its input, so reaching one is a bug
 /// in the driver or the input, named here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +47,16 @@ pub enum Limit {
     Steps,
     /// A hash table past `u32::MAX / 2` entries.
     Table,
+    /// A table could not grow. Preserve the requested layout or overflow dimensions.
+    Allocation(blaze_own::AllocFailure),
+    /// The SoA layout planner reports allocation refusal without the requested layout.
+    SoaLayoutAllocation,
+    Narrowed(blaze_own::blaze_int::Narrowed),
+    /// The capability set or lexical region walk refused a transition.
+    Capability(blaze_ty::effect_ty::CapClassifierError),
+    RegionAnalysis(blaze_ty::region_ty::RegionAnalysisError),
+    RegionLattice(blaze_ty::region_lattice::RegionLatticeError),
+    RegionEscape(crate::rules::region_escape::RegionEscapeError),
     /// The solver's rounds over pending obligations.
     Solver,
     /// The children-first walk of a portable type during lowering.
@@ -50,9 +91,15 @@ pub enum Limit {
     RegionWalk { node: PTy, steps: u32, depth: u32 },
 }
 
+pub(crate) fn table_alloc(cause: blaze_own::AllocFailure) -> CheckError {
+    CheckError::Limit(Limit::Allocation(cause))
+}
+
 /// Input the driver cannot have been given by a correct lowering or world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
+    /// Execution requires a clean check of the same body.
+    ExecProjection { owner: ItemKey },
     /// A stalled finding did not carry the predicate the decision must replay.
     StalledGoal { trait_: ItemKey, at: crate::ids::Range },
     /// An expression index past the expression array.

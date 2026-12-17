@@ -8,8 +8,8 @@
 //! grounding its type: ..`. A wrong change (the field's index not carried, or the old unnamed
 //! `Refusal::Ground`) fails the `matches!`.
 
-use std::alloc::Global;
-use std::format;
+use alloc::alloc::Global;
+use alloc::format;
 
 use blaze_typeck::{ItemKey, List, Name, PNode, UintTy};
 
@@ -24,15 +24,17 @@ fn a_field_with_no_ground_form_is_refused_by_name() {
     let s = w.strukt(0, &[F::Leaf(PNode::Uint(UintTy::U8)), F::Leaf(PNode::Uint(UintTy::U8))], ReprAttrs::RUST);
     {
         let d = w.def_mut(s);
-        let u8_ = d.types.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let args = d.types.intern_list(&[u8_]).unwrap();
-        let proj = d.types.intern(PNode::Alias { trait_: ItemKey(0x77), name: Name(5), args }).unwrap();
+        let Ok(u8_) = d.types.intern(PNode::Uint(UintTy::U8)) else { panic!("failed to intern u8") };
+        let Ok(args) = d.types.intern_list(&[u8_]) else { panic!("failed to intern projection arguments") };
+        let Ok(proj) = d.types.intern(PNode::Alias { trait_: ItemKey(0x77), name: Name(5), args }) else {
+            panic!("failed to intern field projection")
+        };
         d.fields[1].ty = proj;
     }
     let mut g = G::new();
     let mut ls = Layouts::new_in(Global);
     let t = g.n(PNode::Adt(s, List::EMPTY));
-    let error = lay(&w, &mut g, &mut ls, t).unwrap_err();
+    let Err(error) = lay(&w, &mut g, &mut ls, t) else { panic!("expected an ungrounded field to be refused") };
     let shown = format!("{error}");
     std::eprintln!("{shown}");
     assert!(matches!(error.why, Refusal::FieldGround { adt, field: 1, name: Name(1), .. } if adt == s), "{error:?}");
@@ -51,7 +53,8 @@ fn malformed_field_keeps_its_flat_row_when_building() {
     let mut g = G::new();
     let mut ls = Layouts::new_in(Global);
     let t = g.n(PNode::Adt(key, List::EMPTY));
-    let error = crate::shims::layout_error(lay(&w, &mut g, &mut ls, t).unwrap_err());
+    let Err(error) = lay(&w, &mut g, &mut ls, t) else { panic!("expected a malformed field to be refused") };
+    let error = crate::shims::layout_error(error);
     assert!(matches!(error, crate::BuildError::MalformedField { adt, field: 1, what }
         if adt == key && what.contains("error type")), "{error:?}");
 }

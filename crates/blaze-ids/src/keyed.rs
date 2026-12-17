@@ -27,7 +27,8 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{BTreeMap, Vec};
+use blaze_int::Int;
+use blaze_own::{BTreeMap, BrandedAlloc, LinearGuard, cap::BrandedVec};
 
 use crate::Hasher;
 
@@ -42,7 +43,7 @@ const ROOT: &str = "blaze v2 link keyed set 1";
 const EMPTY: Hash = [0; 32];
 
 /// The bits of a key.
-const BITS: usize = 256;
+const BITS: u16 = 256;
 
 fn leaf(key: &Hash, value: &Hash) -> Hash {
     let mut hasher = Hasher::new(LEAF);
@@ -56,23 +57,18 @@ fn node(left: &Hash, right: &Hash) -> Hash {
     hasher.finish().0
 }
 
-/// Bit `at` of `key`, the most significant of its first byte first.
-fn bit(key: &Hash, at: usize) -> bool {
-    key[at / 8] >> (7 - at % 8) & 1 == 1
-}
-
 /// The least and the greatest key that share `key`'s first `depth` bits.
-fn bounds(key: &Hash, depth: usize) -> (Hash, Hash) {
+fn bounds(key: &Hash, depth: u16) -> (Hash, Hash) {
     let (mut low, mut high) = (*key, *key);
-    let (byte, rest) = (depth / 8, depth % 8);
-    if byte < 32 {
+    let (byte, rest) = (usize::from(depth / 8), depth % 8);
+    if let (Some([lo, lo_tail @ ..]), Some([hi, hi_tail @ ..])) =
+        (low.get_mut(byte..), high.get_mut(byte..))
+    {
         let after = 0xffu8 >> rest;
-        low[byte] &= !after;
-        high[byte] |= after;
-        for at in byte + 1..32 {
-            low[at] = 0;
-            high[at] = 0xff;
-        }
+        *lo &= !after;
+        *hi |= after;
+        lo_tail.fill(0);
+        hi_tail.fill(0xff);
     }
     (low, high)
 }
@@ -126,29 +122,38 @@ impl<A: Allocator + Clone> Keyed<A> {
         for (key, value) in entries {
             made.entries.insert(key, (value, leaf(&key, &value)));
         }
-        made.hashed = 64 * made.entries.len() as u64;
+        made.hashed = 64 * made.entries.len().widen_to::<u64>();
         // alloc: once per set made whole, its leaves in key order
-        let mut leaves: Vec<(Hash, Hash), A> = Vec::with_capacity_in(made.entries.len(), alloc);
-        for (key, it) in made.entries.iter() {
-            leaves.push((*key, it.1));
-        }
-        made.build(&leaves, 0);
+        BrandedAlloc::scope(alloc, |cx| {
+            let mut leaves = LinearGuard::new(
+                BrandedVec::with_capacity_in(cx, made.entries.len()),
+                |v| v.free(cx),
+            );
+            for (key, it) in made.entries.iter() {
+                leaves.push(cx, (*key, it.1));
+            }
+            made.build(leaves.as_slice(), 0);
+        });
         made
     }
 
     /// The hash of the subtree of `leaves` (sorted, sharing their first `depth` bits), its
     /// nodes kept.
-    fn build(&mut self, leaves: &[(Hash, Hash)], depth: usize) -> Hash {
+    fn build(&mut self, leaves: &[(Hash, Hash)], depth: u16) -> Hash {
         match leaves {
             [] => EMPTY,
             [(_, leaf)] => *leaf,
             [(first, _), ..] => {
-                let split = leaves.partition_point(|(key, _)| !bit(key, depth));
-                let left = self.build(&leaves[..split], depth + 1);
-                let right = self.build(&leaves[split..], depth + 1);
+                // The lower child's last key partitions this sorted prefix by the next bit.
+                let low = bounds(first, depth).0;
+                let last_zero = bounds(&low, depth + 1).1;
+                let split = leaves.partition_point(|(key, _)| *key <= last_zero);
+                let (zeros, ones) = leaves.split_at(split);
+                let left = self.build(zeros, depth + 1);
+                let right = self.build(ones, depth + 1);
                 let hash = node(&left, &right);
-                self.hashed += 64;
-                self.nodes.insert((depth as u16, bounds(first, depth).0), hash);
+                self.hashed = self.hashed.saturating_add(64);
+                self.nodes.insert((depth, low), hash);
                 hash
             }
         }
@@ -174,36 +179,38 @@ impl<A: Allocator + Clone> Keyed<A> {
         self.nodes.len()
     }
 
-    /// The bytes hashed since the set was made.
+    /// The bytes hashed since the set was made, saturating at `u64::MAX`.
     pub fn hashed(&self) -> u64 {
         self.hashed
     }
 
     /// The bytes the set holds: its entries and nodes.
     pub fn held(&self) -> u64 {
-        (self.entries.len() * 96 + self.nodes.len() * 66) as u64
+        self.entries.len().widen_to::<u64>() * 96 + self.nodes.len().widen_to::<u64>() * 66
     }
 
     /// What the subtree of the keys sharing `key`'s first `depth` bits holds.
-    fn under(&self, key: &Hash, depth: usize) -> Under {
+    fn under(&self, key: &Hash, depth: u16) -> Under {
         let (low, high) = bounds(key, depth);
         let mut found = self.entries.range(low..=high);
-        match (found.next(), found.next()) {
-            (None, _) => Under::Nothing,
-            (Some((_, (_, leaf))), None) => Under::One(*leaf),
-            _ => Under::Many,
+        match found.next() {
+            None => Under::Nothing,
+            Some((_, (_, leaf))) => match found.next() {
+                None => Under::One(*leaf),
+                Some(_) => Under::Many,
+            },
         }
     }
 
     /// The hash of that subtree. A subtree of two entries with no node kept breaks the
     /// invariant and panics, naming it.
-    fn hash_under(&self, key: &Hash, depth: usize) -> Hash {
+    fn hash_under(&self, key: &Hash, depth: u16) -> Hash {
         match self.under(key, depth) {
             Under::Nothing => EMPTY,
             Under::One(leaf) => leaf,
             Under::Many => {
                 let low = bounds(key, depth).0;
-                match self.nodes.get(&(depth as u16, low)) {
+                match self.nodes.get(&(depth, low)) {
                     Some(hash) => *hash,
                     None => panic!(
                         "a keyed set holds two entries under the first {depth} bits of {low:02x?} and no node for them"
@@ -213,42 +220,48 @@ impl<A: Allocator + Clone> Keyed<A> {
         }
     }
 
-    /// Hashes again the nodes on `key`'s path, after its entry was set or removed: the path
-    /// is a node for as deep as another entry shares the prefix, and no node below.
-    fn refresh(&mut self, key: &Hash) {
-        let mut deepest = None;
+    /// Count the branch levels after the edit and how many need a new node.
+    /// A fresh key turns each singleton prefix it shares into a branch.
+    fn path(&self, key: &Hash, inserting: bool) -> (u16, usize) {
+        let mut levels = 0;
+        let mut additional = 0;
         for depth in 0..BITS {
-            if !matches!(self.under(key, depth), Under::Many) {
-                break;
+            match self.under(key, depth) {
+                Under::Many => {}
+                Under::One(_) if inserting => additional += 1,
+                Under::One(_) | Under::Nothing => break,
             }
-            deepest = Some(depth);
+            levels += 1;
         }
-        // A prefix that two entries shared before and one or none does now keeps no node.
-        // Such prefixes are the ones just below the deepest, each longer than the last.
-        for depth in deepest.map_or(0, |it| it + 1)..BITS {
-            if self.nodes.remove(&(depth as u16, bounds(key, depth).0)).is_none() {
-                break;
-            }
-        }
-        let Some(deepest) = deepest else { return };
-        for depth in (0..=deepest).rev() {
+        (levels, additional)
+    }
+
+    /// Recompute the edited path from its deepest branch to the root.
+    fn refresh(&mut self, key: &Hash, levels: u16) {
+        for depth in (0..levels).rev() {
             let (low, high) = bounds(key, depth);
             // The half whose next bit is 0 holds `low`, the other `high`.
             let left = self.hash_under(&low, depth + 1);
             let right = self.hash_under(&high, depth + 1);
-            self.hashed += 64;
-            self.nodes.insert((depth as u16, low), node(&left, &right));
+            self.hashed = self.hashed.saturating_add(64);
+            self.nodes.insert((depth, low), node(&left, &right));
         }
     }
 
     /// `key` now has `value`; whether that changed the set.
     pub fn set(&mut self, key: Hash, value: Hash) -> bool {
-        if self.entries.get(&key).is_some_and(|it| it.0 == value) {
+        let previous = self.entries.get(&key);
+        if previous.is_some_and(|it| it.0 == value) {
             return false;
         }
-        self.hashed += 64;
+        // A refused growth must not leave a new leaf under an old root.
+        let (levels, additional) = self.path(&key, previous.is_none());
+        if additional != 0 {
+            self.nodes.reserve(additional);
+        }
         self.entries.insert(key, (value, leaf(&key, &value)));
-        self.refresh(&key);
+        self.hashed = self.hashed.saturating_add(64);
+        self.refresh(&key, levels);
         true
     }
 
@@ -263,7 +276,14 @@ impl<A: Allocator + Clone> Keyed<A> {
                 return true;
             }
         }
-        self.refresh(key);
+        let (levels, _) = self.path(key, false);
+        // The prefixes that ceased to branch are contiguous below the new path.
+        for depth in levels..BITS {
+            if self.nodes.remove(&(depth, bounds(key, depth).0)).is_none() {
+                break;
+            }
+        }
+        self.refresh(key, levels);
         true
     }
 
@@ -271,7 +291,7 @@ impl<A: Allocator + Clone> Keyed<A> {
     pub fn root(&self) -> Hash {
         let top = self.hash_under(&EMPTY, 0);
         let mut hasher = Hasher::new(ROOT);
-        hasher.update(&(self.entries.len() as u64).to_le_bytes()).update(&top);
+        hasher.update(&(self.entries.len().widen_to::<u64>()).to_le_bytes()).update(&top);
         hasher.finish().0
     }
 }
@@ -370,6 +390,28 @@ mod tests {
         let mut key = [0; 32];
         (key[0], key[31]) = (top << 6, end);
         key
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn refused_branch_growth_preserves_entries_and_root() {
+        use blaze_own::testing::FailAt;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let alloc = FailAt::never(TestHeap);
+        let mut kept = Keyed::new_in(&alloc);
+        let (a, b, c) = (keyed(0, 0), keyed(3, 0), keyed(0, 1));
+        kept.set(a, [1; 32]);
+        kept.set(b, [2; 32]);
+        let before = kept.root();
+        // The third key shares 255 bits with a, forcing the node table to grow.
+        alloc.fail_at(alloc.seen());
+        assert!(catch_unwind(AssertUnwindSafe(|| kept.set(c, [3; 32]))).is_err());
+        assert_eq!(kept.get(&c), None);
+        assert_eq!(kept.nodes(), 1);
+        assert_eq!(kept.root(), before);
+        assert!(kept.set(c, [3; 32]));
+        assert_eq!(kept.root(), whole([(a, [1; 32]), (b, [2; 32]), (c, [3; 32])]).root());
     }
 
     /// A control of [`a_keyed_set_kept_by_edits_is_the_set_made_whole`]: with a removal that

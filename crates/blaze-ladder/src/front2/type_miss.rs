@@ -66,7 +66,7 @@ impl TypeMiss {
             Why::Refused { .. } | Why::NotRead { .. } | Why::Unbounded | Why::Empty => return None,
         };
         // The path as written, its generic arguments cut (`a::T<u8>` is `a`, `T`).
-        let written = text.get(at.start as usize..at.end as usize)?;
+        let written = text.get(blaze_own::blaze_int::idx(at.start)..blaze_own::blaze_int::idx(at.end))?;
         let path = written.split('<').next()?.trim();
         let abs = path.starts_with("::");
         let mut segs: Vec<&str, Alloc<'_>> = Vec::new_in(alloc);
@@ -79,15 +79,18 @@ impl TypeMiss {
         let (after, shown) = match e.at {
             0 => (None, None),
             n => {
-                let (p, shown) = prefix(names, e.module, abs, &segs[..n])?;
+                let (p, shown) = prefix(names, e.module, abs, segs.get(..n)?)?;
                 (Some(p), Some(shown))
             }
         };
         let words = match (why, shown) {
             (tc::MissWhy::NotFound, None) => format!("cannot find {what} `{name}` in this scope (segment {segment})"),
             (tc::MissWhy::NotFound, Some(p)) => format!("cannot find {what} `{name}` in {p} (segment {segment})"),
-            (_, None) => format!("{what} `{name}` (segment {segment}) {reason} in this scope"),
-            (_, Some(p)) => format!("{what} `{name}` (segment {segment}) {reason} on {p}"),
+            (tc::MissWhy::Private | tc::MissWhy::Ambiguous | tc::MissWhy::NotAModule | tc::MissWhy::SuperPastRoot
+            | tc::MissWhy::NotAValue(_) | tc::MissWhy::ThroughUse | tc::MissWhy::Refused { .. }, prefix) => match prefix {
+                None => format!("{what} `{name}` (segment {segment}) {reason} in this scope"),
+                Some(p) => format!("{what} `{name}` (segment {segment}) {reason} on {p}"),
+            },
         };
         Some(TypeMiss { at, name: Box::from(name), miss: tc::PathMiss::At { segment, after, why }, words: words.into_boxed_str() })
     }
@@ -159,7 +162,7 @@ impl HeadMiss {
 /// path as written; `None` where it does not resolve whole here.
 fn prefix<'n, S: NamesSource<'n>>(names: S, module: LibKey, abs: bool, segs: &[&str]) -> Option<(tc::PathPrefix, String)> {
     let t = (Paths { names }).path(module, abs, segs, Ns::Type).ok()?;
-    if t.consumed as usize != segs.len() {
+    if blaze_own::blaze_int::idx(t.consumed) != segs.len() {
         return None;
     }
     let k = checker_of(t.key);
@@ -174,6 +177,7 @@ fn prefix<'n, S: NamesSource<'n>>(names: S, module: LibKey, abs: bool, segs: &[&
         }
         Kind::Struct | Kind::Enum | Kind::Union => (tc::PathPrefix::Def(tc::Def::Adt(k)), format!("the type `{written}`")),
         Kind::Trait => (tc::PathPrefix::Def(tc::Def::Trait(k)), format!("the trait `{written}`")),
-        _ => (tc::PathPrefix::Item(k), format!("the item `{written}`")),
+        Kind::Fn | Kind::Const | Kind::Static | Kind::TraitAlias | Kind::TypeAlias | Kind::Variant { .. }
+        | Kind::Macro | Kind::Builtin(_) | Kind::WideInt { .. } | Kind::Other(_) => (tc::PathPrefix::Item(k), format!("the item `{written}`")),
     })
 }

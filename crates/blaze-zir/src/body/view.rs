@@ -1,14 +1,20 @@
 //! Owned in-memory columns and their borrowed body view.
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, DropWith, cap};
 pub use blaze_surface::Range;
 
 use crate::{Guarded, scratch::guard};
-use crate::body::form::*;
+use crate::body::form::{
+    Attr, AttrMeta, BadRow, CallArgLabel, CfgRead, ConstIdx, Diag, EffectEntry, EffectRowRef, Expr,
+    ExprId, FmtPiece, FnMode, FormatArgs, LangItem, List, LocalItem, MachineItem, MachineState,
+    MachineTransition, MacroCall, NONE, Name, NameIdx, Node, Pat, PatId, PathIdx, PathRef,
+    RefinementPred, RowIdx, Scope, ScopeId, Stmt, StmtId, TypeId, TypeRef, Unhandled, Variant,
+    ViewClause, ViewField, Vis, unopt,
+};
 
 /// The number of words in the in-memory item head.
-pub const HEAD_WORDS: usize = head::DELEGATE + 2;
+pub const HEAD_WORDS: usize = head::VERIFICATION + 1;
 
 /// What a lowering is about, beyond its columns: the root of a body, or the parts of a
 /// signature. Words by [`Head`]'s constants; lists are (start, len) pairs.
@@ -75,6 +81,12 @@ pub mod head {
     pub const MACHINE: usize = 38;
     /// Optional trait delegation expression byte range (`start`, `end`) for `impl Trait for T by <expr>`, or `NONE`.
     pub const DELEGATE: usize = 39;
+    /// Termination measures in `ids` (start, len).
+    pub const DECREASES: usize = 41;
+    /// Recommended preconditions in `ids` (start, len).
+    pub const RECOMMENDS: usize = 43;
+    /// Parse-wide verification syntax gate, including reparsed expansions.
+    pub const VERIFICATION: usize = 45;
 }
 
 /// A finished lowering and the item text used to interpret its ranges.
@@ -92,7 +104,7 @@ impl ZirBody<'_, '_> {
 
 /// The columns while they are written: plain vectors in the lowering's allocator.
 pub struct Columns<'a> {
-    pub(crate) buffers: LinearGuard<(ColumnBuffers, Alloc<'a>), for<'b> fn((ColumnBuffers, Alloc<'b>))>,
+    pub(crate) buffers: crate::scratch::Storage<'a, ColumnBuffers>,
     pub(crate) langs: u64,
     pub(crate) head: Head,
 }
@@ -106,13 +118,20 @@ pub(crate) struct ColumnBuffers {
     pub(crate) stmts: cap::Vec<Node>,
     pub(crate) types: cap::Vec<Node>,
     pub(crate) type_ranges: cap::Vec<Range>,
+    pub(crate) type_scopes: cap::Vec<u32>,
     pub(crate) paths: cap::Vec<Node>,
     pub(crate) path_ranges: cap::Vec<Range>,
     pub(crate) rows: cap::Vec<Node>,
     pub(crate) row_ranges: cap::Vec<Range>,
     pub(crate) ids: cap::Vec<u32>,
+    // Only nonempty argument lists with labels, ordered by start in ids.
+    pub(crate) call_arg_labels: cap::Vec<(u32, List)>,
     pub(crate) names: cap::Vec<u64>,
     pub(crate) name_ranges: cap::Vec<Range>,
+    // Sparse, ordered by NameIdx. Keep synthesized bytes outside the source
+    // and expansion coordinate space used by diagnostics and hygiene.
+    pub(crate) synthetic_names: cap::Vec<(NameIdx, usize, usize)>,
+    pub(crate) synthetic_text: cap::Vec<u8>,
     pub(crate) scopes: cap::Vec<Node>,
     pub(crate) consts: cap::Vec<Range>,
     pub(crate) unhandled: cap::Vec<Node>,
@@ -127,8 +146,9 @@ pub(crate) struct ColumnBuffers {
     pub(crate) mark_bytes: cap::Vec<u8>,
 }
 
-impl ColumnBuffers {
-    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
+impl DropWith<Alloc<'_>> for ColumnBuffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
         let Self {
             exprs,
             expr_ranges,
@@ -137,13 +157,17 @@ impl ColumnBuffers {
             stmts,
             types,
             type_ranges,
+            type_scopes,
             paths,
             path_ranges,
             rows,
             row_ranges,
             ids,
+            call_arg_labels,
             names,
             name_ranges,
+            synthetic_names,
+            synthetic_text,
             scopes,
             consts,
             unhandled,
@@ -156,7 +180,7 @@ impl ColumnBuffers {
             expansion_starts,
             mark_starts,
             mark_bytes,
-        } = buffers;
+        } = self;
         exprs.drop_with(alloc);
         expr_ranges.drop_with(alloc);
         pats.drop_with(alloc);
@@ -164,13 +188,17 @@ impl ColumnBuffers {
         stmts.drop_with(alloc);
         types.drop_with(alloc);
         type_ranges.drop_with(alloc);
+        type_scopes.drop_with(alloc);
         paths.drop_with(alloc);
         path_ranges.drop_with(alloc);
         rows.drop_with(alloc);
         row_ranges.drop_with(alloc);
         ids.drop_with(alloc);
+        call_arg_labels.drop_with(alloc);
         names.drop_with(alloc);
         name_ranges.drop_with(alloc);
+        synthetic_names.drop_with(alloc);
+        synthetic_text.drop_with(alloc);
         scopes.drop_with(alloc);
         consts.drop_with(alloc);
         unhandled.drop_with(alloc);
@@ -196,13 +224,17 @@ impl<'a> Columns<'a> {
             stmts: cap::Vec::new(),
             types: cap::Vec::new(),
             type_ranges: cap::Vec::new(),
+            type_scopes: cap::Vec::new(),
             paths: cap::Vec::new(),
             path_ranges: cap::Vec::new(),
             rows: cap::Vec::new(),
             row_ranges: cap::Vec::new(),
             ids: cap::Vec::new(),
+            call_arg_labels: cap::Vec::new(),
             names: cap::Vec::new(),
             name_ranges: cap::Vec::new(),
+            synthetic_names: cap::Vec::new(),
+            synthetic_text: cap::Vec::new(),
             scopes: cap::Vec::new(),
             consts: cap::Vec::new(),
             unhandled: cap::Vec::new(),
@@ -217,7 +249,7 @@ impl<'a> Columns<'a> {
             mark_bytes: cap::Vec::new(),
         };
         Columns {
-            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release as for<'b> fn((ColumnBuffers, Alloc<'b>))),
+            buffers: crate::scratch::storage(buffers, alloc),
             langs: 0,
             head: [NONE; HEAD_WORDS],
         }
@@ -237,13 +269,17 @@ impl<'a> Columns<'a> {
             stmts: &self.buffers.0.stmts,
             types: &self.buffers.0.types,
             type_ranges: &self.buffers.0.type_ranges,
+            type_scopes: &self.buffers.0.type_scopes,
             paths: &self.buffers.0.paths,
             path_ranges: &self.buffers.0.path_ranges,
             rows: &self.buffers.0.rows,
             row_ranges: &self.buffers.0.row_ranges,
             ids: &self.buffers.0.ids,
+            call_arg_labels: &self.buffers.0.call_arg_labels,
             names: &self.buffers.0.names,
             name_ranges: &self.buffers.0.name_ranges,
+            synthetic_names: &self.buffers.0.synthetic_names,
+            synthetic_text: &self.buffers.0.synthetic_text,
             scopes: &self.buffers.0.scopes,
             consts: &self.buffers.0.consts,
             unhandled: &self.buffers.0.unhandled,
@@ -275,13 +311,13 @@ impl Lens {
 
     fn of(item_len: usize, expanded_len: usize) -> Lens {
         // An item's text and its expansions are each under 4 GiB: the lowering's ranges are
-        // `u32` pairs (asserted where it starts, `feed::run`).
+        // `u32` pairs, checked on entry to lowering.
         Lens { item_len: idx(item_len), expanded_len: idx(expanded_len) }
     }
 }
 
 fn idx(n: usize) -> u32 {
-    u32::try_from(n).expect("an item and its expansions are under 4 GiB")
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// A range of a lowering's record: of the item's own text, or past its length, of the text
@@ -357,6 +393,13 @@ pub enum TextAt {
     Row(BadRow),
 }
 
+// The view reports the offending input range or column. UTF-8 offsets would
+// be relative to the selected slice, not to the source of the body.
+fn expansion_utf8(bytes: &[u8], malformed: TextAt) -> Result<&str, TextAt> {
+    let Ok(text) = core::str::from_utf8(bytes) else { return Err(malformed) };
+    Ok(text)
+}
+
 impl From<BadRow> for TextAt {
     fn from(b: BadRow) -> TextAt {
         TextAt::Row(b)
@@ -377,13 +420,17 @@ pub struct ZirBodyView<'b> {
     pub stmts: &'b [Node],
     pub types: &'b [Node],
     type_ranges: &'b [Range],
+    type_scopes: &'b [u32],
     pub paths: &'b [Node],
     path_ranges: &'b [Range],
     pub rows: &'b [Node],
     row_ranges: &'b [Range],
     pub ids: &'b [u32],
+    call_arg_labels: &'b [(u32, List)],
     pub names: &'b [u64],
     name_ranges: &'b [Range],
+    synthetic_names: &'b [(NameIdx, usize, usize)],
+    synthetic_text: &'b [u8],
     pub scopes: &'b [Node],
     consts: &'b [Range],
     pub unhandled: &'b [Node],
@@ -424,7 +471,8 @@ impl<'b> ZirBodyView<'b> {
         let Some(end) = self.head_opt(head::FN_TEXT_PREFIX) else {
             return Ok(None);
         };
-        if self.item.as_bytes().get(end as usize) != Some(&delimiter) {
+        let offset = crate::wide(end);
+        if self.item.as_bytes().get(offset) != Some(&delimiter) {
             return Err(TextAt::Malformed(self.range(Range::new(0, end))));
         }
         Ok(Some(end))
@@ -450,17 +498,20 @@ impl<'b> ZirBodyView<'b> {
             return Err(malformed);
         }
         if r.end <= item {
-            return self.item.get(r.start as usize..r.end as usize).ok_or(malformed);
+            let start = crate::wide(r.start);
+            let end = crate::wide(r.end);
+            return self.item.get(start..end).ok_or(malformed);
         }
-        let start = r.start.checked_sub(item).ok_or(malformed)? as usize;
-        let bytes = self.expanded.get(start..(r.end - item) as usize).ok_or(malformed)?;
-        core::str::from_utf8(bytes).map_err(|_| malformed)
+        let start = crate::wide(r.start.checked_sub(item).ok_or(malformed)?);
+        let end = crate::wide(r.end - item);
+        let bytes = self.expanded.get(start..end).ok_or(malformed)?;
+        expansion_utf8(bytes, malformed)
     }
 
     /// `r` as a range of the item's text; `None` inside an expansion, which has no position
     /// of its own in the item (rule 71: see [`ZirBodyView::site`]).
     pub fn item_relative(&self, r: BodyRange) -> Option<Range> {
-        (r.lens == self.lens && !r.in_expansion()).then(|| r.raw())
+        (r.lens == self.lens && r.start <= r.end && !r.in_expansion()).then(|| r.raw())
     }
 
     /// Where `r` is in the item, for a diagnostic: `r` itself, or the range of the outermost
@@ -491,19 +542,23 @@ impl<'b> ZirBodyView<'b> {
     /// `at`, or the range of the outermost macro call whose expansion holds it.
     fn outermost(&self, mut at: Range, r: BodyRange) -> Result<Range, TextAt> {
         let item = self.lens.item_len;
-        // Each step goes to a call of an earlier expansion (a call is in the text before the
-        // expansion it makes), so this ends within one step per expansion.
-        for _ in 0..=self.expansion_calls.len() {
+        // Each call precedes the text it generated. Never follow malformed
+        // parent links beyond the nesting depth accepted by the feed.
+        let mut before = self.expansion_calls.len();
+        for _ in 0..=super::EXPANSION_DEPTH {
+            if at.start > at.end || at.end.saturating_sub(item) > self.lens.expanded_len {
+                return Err(TextAt::Malformed(r));
+            }
             if at.end <= item {
                 return Ok(at);
             }
             let offset = at.start.checked_sub(item).ok_or(TextAt::Malformed(r))?;
             let held = self.expansion_starts.partition_point(|s| *s <= offset);
-            let call = held
+            before = held
                 .checked_sub(1)
-                .and_then(|j| self.expansion_calls.get(j))
+                .filter(|&j| j < before)
                 .ok_or(TextAt::Malformed(r))?;
-            at = *call;
+            at = *self.expansion_calls.get(before).ok_or(TextAt::Malformed(r))?;
         }
         Err(TextAt::Malformed(r))
     }
@@ -529,11 +584,11 @@ impl<'b> ZirBodyView<'b> {
     /// The ABI string's range of an `extern "abi"` item; `None` with no `extern` or `extern`
     /// alone.
     pub fn abi(&self) -> Option<BodyRange> {
-        match self.head[head::ABI] {
-            NONE => None,
-            start if start == NONE - 1 => None,
-            start => Some(self.range(Range::new(start, self.head[head::ABI + 1]))),
+        let start = self.head_opt(head::ABI)?;
+        if start == NONE - 1 {
+            return None;
         }
+        Some(self.range(Range::new(start, *self.head.get(head::ABI + 1)?)))
     }
 
     fn ranged(&self, column: &'static str, all: &[Range], i: u32) -> Result<BodyRange, BadRow> {
@@ -552,59 +607,11 @@ impl<'b> ZirBodyView<'b> {
         self.ranged("type_ranges", self.type_ranges, t.0)
     }
 
-    /// The block scope enclosing written type `t` in this body: first any path written inside `t`
-    /// (its own `scope`, exact for `[u8; SIZE]`), then the innermost `Expr::Block` whose range
-    /// covers `t` (needed when `t` contains no path, such as `*const [_; SIZE]` in `bytes`'s
-    /// `buf_try_get_impl!` macro), falling back to the call site's enclosing block when `t`
-    /// lives in a macro expansion with no block of its own.
+    /// The lexical block active when the lowering wrote this type, including
+    /// pathless types in expansions. Nested paths and expressions finish before
+    /// their parents, so their ranges are not ordered by starting byte.
     pub fn type_scope(&self, t: TypeId) -> Result<Option<ScopeId>, TextAt> {
-        let at = self.type_range(t)?;
-        for p in 0..self.paths.len() {
-            let p = PathIdx(p as u32);
-            if at.cover(self.path_range(p)?) != Some(at) {
-                continue;
-            }
-            if let Some(s) = self.path(p)?.scope {
-                return Ok(Some(s));
-            }
-        }
-        let mut best: Option<(u32, ScopeId)> = None;
-        for e in 0..self.exprs.len() {
-            let eid = ExprId(e as u32);
-            if let Expr::Block { scope, .. } = self.expr(eid)? {
-                let br = self.expr_range(eid)?;
-                if br.cover(at) == Some(br) {
-                    let len = br.len();
-                    if best.is_none_or(|(b, _)| len < b) {
-                        best = Some((len, scope));
-                    }
-                }
-            }
-        }
-        if let Some((_, scope)) = best {
-            return Ok(Some(scope));
-        }
-        if at.in_expansion() {
-            let site = self.site(at)?;
-            for e in 0..self.exprs.len() {
-                let eid = ExprId(e as u32);
-                if let Expr::Block { scope, .. } = self.expr(eid)? {
-                    let br = self.expr_range(eid)?;
-                    if let Some(ir) = self.item_relative(br)
-                        .filter(|ir| ir.start <= site.start && site.end <= ir.end)
-                    {
-                        let len = ir.end.saturating_sub(ir.start);
-                        if best.is_none_or(|(b, _)| len < b) {
-                            best = Some((len, scope));
-                        }
-                    }
-                }
-            }
-            if let Some((_, scope)) = best {
-                return Ok(Some(scope));
-            }
-        }
-        Ok(None)
+        Ok(unopt(at("type_scopes", self.type_scopes, t.0)?).map(ScopeId))
     }
 
     pub fn path_range(&self, p: PathIdx) -> Result<BodyRange, BadRow> {
@@ -619,12 +626,7 @@ impl<'b> ZirBodyView<'b> {
         &self,
         p: PathIdx,
     ) -> Result<Option<crate::body::mark_site::TextMark>, BadRow> {
-        use blaze_expand::origin_column::MARK;
-        let start = at("path_ranges", self.path_ranges, p.0)?.start;
-        let Ok(i) = self.mark_starts.binary_search(&start) else { return Ok(None) };
-        let bad = BadRow { column: "mark_bytes", tag: u16::MAX };
-        let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
-        crate::body::mark_site::TextMark::from_bytes(bytes).map(Some).ok_or(bad)
+        self.mark_at(at("path_ranges", self.path_ranges, p.0)?.start)
     }
 
     /// The mark of the word the expression `e` starts at, as [`ZirBodyView::mark_of_path`] for a
@@ -656,7 +658,7 @@ impl<'b> ZirBodyView<'b> {
         use blaze_expand::origin_column::MARK;
         let Ok(i) = self.mark_starts.binary_search(&start) else { return Ok(None) };
         let bad = BadRow { column: "mark_bytes", tag: u16::MAX };
-        let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
+        let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
         crate::body::mark_site::TextMark::from_bytes(bytes).map(Some).ok_or(bad)
     }
 
@@ -677,12 +679,17 @@ impl<'b> ZirBodyView<'b> {
         let raw = r.raw();
         let first = self.mark_starts.partition_point(|&s| s < raw.start);
         let past = self.mark_starts.partition_point(|&s| s < raw.end);
-        let mut out = guard(cap::Vec::with_capacity(past.saturating_sub(first)), alloc);
+        let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
+        if past > self.mark_bytes.len() / MARK {
+            return Err(bad);
+        }
+        let count = past.checked_sub(first).ok_or(bad)?;
+        let mut out = guard(cap::Vec::with_capacity(count.min(1024)), alloc);
         for i in first..past {
-            let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
-            let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
+            let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
-            out.push((self.mark_starts[i] - raw.start, mark));
+            let start = self.mark_starts.get(i).ok_or(bad)?.checked_sub(raw.start).ok_or(bad)?;
+            out.push((start, mark));
         }
         Ok(out.freeze())
     }
@@ -693,18 +700,23 @@ impl<'b> ZirBodyView<'b> {
     pub fn expanded_marks<'x>(
         &self,
     ) -> Result<Option<(&'b str, Guarded<'x, cap::Vec<(u32, crate::body::mark_site::TextMark)>>)>, TextAt> using alloc: Alloc<'x> {
-        use blaze_expand::origin_column::MARK;
+        use blaze_expand::origin_column::{MARK, TextMark};
         if self.mark_starts.is_empty() {
             return Ok(None);
         }
         let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
-        let exp_str = core::str::from_utf8(self.expanded).map_err(|_| bad)?;
+        let exp_str = expansion_utf8(self.expanded, bad)?;
         let item_len = self.lens.item_len;
-        let mut out = guard(cap::Vec::with_capacity(self.mark_starts.len()), alloc);
-        for (i, &start) in self.mark_starts.iter().enumerate() {
-            let Some(rel) = start.checked_sub(item_len) else { continue };
-            let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
-            let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
+        let first = self.mark_starts.partition_point(|&s| s < item_len);
+        if first == self.mark_starts.len() { return Ok(None); }
+        if self.mark_starts.len() > self.mark_bytes.len() / MARK { return Err(bad); }
+        let count = self.mark_starts.len() - first;
+        let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(count.min(1024)), alloc);
+        for (i, &start) in self.mark_starts.iter().enumerate().skip(first) {
+            let rel = start.checked_sub(item_len).ok_or(bad)?;
+            if rel >= self.lens.expanded_len { return Err(bad); }
+            let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
+            let mark = TextMark::from_bytes(bytes).ok_or(bad)?;
             out.push((rel, mark));
         }
         if out.is_empty() { Ok(None) } else { Ok(Some((exp_str, out.freeze()))) }
@@ -712,8 +724,7 @@ impl<'b> ZirBodyView<'b> {
 
     /// The concatenated UTF-8 text of all expansions appended to this view.
     pub fn expanded_text(&self) -> Result<&'b str, TextAt> {
-        core::str::from_utf8(self.expanded)
-            .map_err(|_| TextAt::Row(BadRow { column: "expanded", tag: u16::MAX }))
+        expansion_utf8(self.expanded, TextAt::Row(BadRow { column: "expanded", tag: u16::MAX }))
     }
 
     /// The range of the row at `i` of the `rows` column (a list's `start + k`).
@@ -725,9 +736,17 @@ impl<'b> ZirBodyView<'b> {
         self.ranged("name_ranges", self.name_ranges, n.0)
     }
 
-    /// A name as written (`r#` kept).
+    /// A name as written (`r#` kept), or its spelling supplied by lowering.
     pub fn name_text(&self, n: NameIdx) -> Result<&'b str, TextAt> {
-        self.text_at(self.name_range(n)?)
+        let range = self.name_range(n)?;
+        if !range.is_empty() { return self.text_at(range); }
+        let Ok(i) = self.synthetic_names.binary_search_by_key(&n, |&(id, ..)| id) else {
+            return self.text_at(range);
+        };
+        let bad = TextAt::Malformed(range);
+        let &(_, start, end) = self.synthetic_names.get(i).ok_or(bad)?;
+        let bytes = self.synthetic_text.get(start..end).ok_or(bad)?;
+        core::str::from_utf8(bytes).map_err(|_| bad)
     }
 
     /// Looks up the written UTF-8 text (stripping any `r#` prefix) for a hashed [`Name`] if a
@@ -748,6 +767,17 @@ impl<'b> ZirBodyView<'b> {
 
     pub fn attr(&self, n: Node) -> Result<Attr, BadRow> {
         Attr::decode(n, self.lens)
+    }
+
+    /// Whether this variant carries a bare `#[cold]` marker.
+    pub fn variant_is_cold(&self, variant: Variant) -> Result<bool, TextAt> {
+        for &node in self.rows(variant.attrs)? {
+            let attr = self.attr(node)?;
+            if attr.meta == AttrMeta::Path && self.text_at(attr.path)?.trim() == "cold" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn macro_call(&self, n: Node) -> Result<MacroCall, BadRow> {
@@ -782,7 +812,7 @@ impl<'b> ZirBodyView<'b> {
         EffectEntry::decode(n)
     }
 
-    /// ZirBody effect row on a `fn` signature (`! {Alloc, Fs}` or `! E`), if present.
+    /// Explicit `/` or `!` effect row on a `fn` signature, if present.
     pub fn fn_effect_row(&self) -> Result<Option<EffectRowRef>, BadRow> {
         match self.head_opt(head::EFFECT_ROW) {
             Some(r) => self.effect_row(RowIdx(r)).map(Some),
@@ -814,17 +844,21 @@ impl<'b> ZirBodyView<'b> {
     pub fn delegate_expr(&self) -> Option<&'b str> {
         let start = self.head_opt(head::DELEGATE)?;
         let end = self.head_opt(head::DELEGATE + 1)?;
-        self.text_at(BodyRange::building(Range::new(start, end))).ok()
+        self.text_at(self.range(Range::new(start, end))).ok()
     }
 }
 
 fn at<T: Copy>(column: &'static str, all: &[T], i: u32) -> Result<T, BadRow> {
-    all.get(i as usize).copied().ok_or(BadRow { column, tag: u16::MAX })
+    let bad = BadRow { column, tag: u16::MAX };
+    all.get(crate::wide(i)).copied().ok_or(bad)
 }
 
 fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], BadRow> {
-    let start = l.start as usize;
-    all.get(start..start + l.len as usize).ok_or(BadRow { column, tag: u16::MAX })
+    let bad = BadRow { column, tag: u16::MAX };
+    let start = crate::wide(l.start);
+    let len = crate::wide(l.len);
+    let end = start.checked_add(len).ok_or(bad)?;
+    all.get(start..end).ok_or(bad)
 }
 
 impl<'b> ZirBodyView<'b> {
@@ -860,18 +894,79 @@ impl<'b> ZirBodyView<'b> {
         slice("ids", self.ids, l)
     }
 
+    /// Skip scanning calls when the whole body has no argument labels.
+    pub fn has_call_arg_labels(&self) -> bool {
+        !self.call_arg_labels.is_empty()
+    }
+
+    /// Rows of [`CallArgLabel`] in argument order for a call or method call.
+    pub fn call_arg_labels(&self, args: List) -> List {
+        // Empty lists can share their start with a later call.
+        if args.len == 0 {
+            return List::EMPTY;
+        }
+        let labels = self.call_arg_labels;
+        let Ok(i) = labels.binary_search_by_key(&args.start, |&(start, _)| start) else {
+            return List::EMPTY;
+        };
+        labels.get(i).map_or(List::EMPTY, |&(_, rows)| rows)
+    }
+
+    pub fn call_arg_label(&self, n: Node) -> Result<CallArgLabel, BadRow> {
+        CallArgLabel::decode(n)
+    }
+
+    pub fn has_named_args(&self, args: List) -> bool {
+        self.call_arg_labels(args).len != 0
+    }
+
+    /// Find a label by position in `ids(args)`, counting positional arguments too.
+    pub fn call_arg_label_at(
+        &self,
+        args: List,
+        arg_index: u32,
+    ) -> Result<Option<CallArgLabel>, BadRow> {
+        let mut rows = self.rows(self.call_arg_labels(args))?;
+        loop {
+            let (left, rest) = rows.split_at(rows.len() / 2);
+            let Some((&node, right)) = rest.split_first() else { return Ok(None) };
+            let label = self.call_arg_label(node)?;
+            rows = match arg_index.cmp(&label.arg_index) {
+                core::cmp::Ordering::Less => left,
+                core::cmp::Ordering::Equal => return Ok(Some(label)),
+                core::cmp::Ordering::Greater => right,
+            };
+        }
+    }
+
+    pub fn verification(&self) -> parser::VerificationEnabled {
+        parser::VerificationEnabled::from_bool(self.head_opt(head::VERIFICATION) == Some(1))
+    }
+
+    pub fn fn_mode(&self) -> FnMode {
+        super::machine::sig::fn_mode(self.head.get(head::FLAGS).copied().unwrap_or(NONE))
+    }
+
     /// ZirBody `requires(...)` precondition expression ids for a function body.
     pub fn requires(&self) -> Result<&'b [u32], BadRow> {
-        let l = self.list(head::REQUIRES);
-        if l.start == NONE || l.len == 0 {
-            return Ok(&[]);
-        }
-        self.ids(l)
+        self.clause(head::REQUIRES)
     }
 
     /// ZirBody `ensures(...)` postcondition expression ids for a function body.
     pub fn ensures(&self) -> Result<&'b [u32], BadRow> {
-        let l = self.list(head::ENSURES);
+        self.clause(head::ENSURES)
+    }
+
+    pub fn decreases(&self) -> Result<&'b [u32], BadRow> {
+        self.clause(head::DECREASES)
+    }
+
+    pub fn recommends(&self) -> Result<&'b [u32], BadRow> {
+        self.clause(head::RECOMMENDS)
+    }
+
+    fn clause(&self, word: usize) -> Result<&'b [u32], BadRow> {
+        let l = self.list(word);
         if l.start == NONE || l.len == 0 {
             return Ok(&[]);
         }
@@ -897,7 +992,12 @@ impl<'b> ZirBodyView<'b> {
     }
 
     pub fn scope(&self, s: ScopeId) -> Result<Scope, BadRow> {
-        Scope::decode(at("scopes", self.scopes, s.0)?)
+        let scope = Scope::decode(at("scopes", self.scopes, s.0)?)?;
+        // Scopes are appended on entry, before any of their children.
+        if scope.parent.is_some_and(|parent| parent.0 >= s.0) {
+            return Err(BadRow { column: "scopes", tag: u16::MAX });
+        }
+        Ok(scope)
     }
 
     /// Which text wrote the block scope `s`, and where its `{` is in it
@@ -914,11 +1014,14 @@ impl<'b> ZirBodyView<'b> {
     /// [`crate::body::scope_origin::CallAt::Expansion`] is of this text.
     pub fn expansion_text(&self, j: u32) -> Result<&'b str, TextAt> {
         let bad = TextAt::Row(BadRow { column: "expansion_starts", tag: u16::MAX });
-        let start = *self.expansion_starts.get(j as usize).ok_or(bad)? as usize;
-        let end =
-            self.expansion_starts.get(j as usize + 1).map_or(self.expanded.len(), |e| *e as usize);
+        let index = crate::wide(j);
+        let start = crate::wide(*self.expansion_starts.get(index).ok_or(bad)?);
+        let end = match self.expansion_starts.get(index.checked_add(1).ok_or(bad)?) {
+            Some(&end) => crate::wide(end),
+            None => self.expanded.len(),
+        };
         let bytes = self.expanded.get(start..end).ok_or(bad)?;
-        core::str::from_utf8(bytes).map_err(|_| bad)
+        expansion_utf8(bytes, bad)
     }
 
     /// Where the call that made expansion `j` stands: in the item's own text, or in the text of
@@ -927,20 +1030,8 @@ impl<'b> ZirBodyView<'b> {
     /// that is which appended text the call's bytes ARE, not a guess among calls. A call is
     /// read before the expansion it makes, so its writer's index is below `j`.
     pub fn expansion_call_at(&self, j: u32) -> Result<crate::body::scope_origin::CallAt, TextAt> {
-        use crate::body::scope_origin::CallAt;
         let bad = TextAt::Row(BadRow { column: "expansion_calls", tag: u16::MAX });
-        let call = *self.expansion_calls.get(j as usize).ok_or(bad)?;
-        let item = self.lens.item_len;
-        if call.end <= item {
-            return Ok(CallAt::Item { start: call.start });
-        }
-        let offset = call.start.checked_sub(item).ok_or(bad)?;
-        let held = self.expansion_starts.partition_point(|s| *s <= offset);
-        let writer = held.checked_sub(1).filter(|w| *w < j as usize).ok_or(bad)?;
-        Ok(CallAt::Expansion {
-            expansion: writer as u32,
-            start: offset - self.expansion_starts[writer],
-        })
+        super::expand::call_origin(self.lens.item_len, self.expansion_starts, self.expansion_calls, j).ok_or(bad)
     }
 
     pub fn unhandled(&self) -> impl Iterator<Item = Unhandled> + 'b {
@@ -979,23 +1070,26 @@ impl<'b> ZirBodyView<'b> {
     }
 
     pub fn list(&self, word: usize) -> List {
-        List { start: self.head[word], len: self.head[word + 1] }
+        match self.head.get(word..) {
+            Some([start, len, ..]) => List { start: *start, len: *len },
+            Some([]) | Some([_]) | None => List::EMPTY,
+        }
     }
 
     pub fn head_opt(&self, word: usize) -> Option<u32> {
-        unopt(self.head[word])
+        unopt(*self.head.get(word)?)
     }
 
     /// A body's root expression and its parameters' patterns.
     pub fn body(&self) -> Option<(ExprId, &'b [u32])> {
         let root = self.head_opt(head::ROOT)?;
-        let params = self.ids(self.list(head::PARAMS)).unwrap_or(&[]);
+        let Ok(params) = self.ids(self.list(head::PARAMS)) else { return None };
         Some((ExprId(root), params))
     }
 
     /// A lone type's root ([`crate::body::lower_type_text`]); `None` for any other record.
     pub fn type_root(&self) -> Option<TypeId> {
-        if self.head[head::MODE] != 3 {
+        if self.head_opt(head::MODE) != Some(3) {
             return None;
         }
         self.head_opt(head::TY).map(TypeId)
@@ -1004,11 +1098,57 @@ impl<'b> ZirBodyView<'b> {
     /// The item's visibility as written (`head::VIS`: a signature's; `Private` when none is
     /// written, and for a record with no item).
     pub fn vis(&self) -> Vis {
-        Vis::decode(self.head[head::VIS] as u16, self.head[head::VIS + 1])
+        let Some([code, path, ..]) = self.head.get(head::VIS..) else { return Vis::Private };
+        let Ok(code) = u16::try_from(*code) else { return Vis::Private };
+        Vis::decode(code, *path)
     }
 
     /// Whether the item's own `cfg` turned it off.
     pub fn cfg_out(&self) -> bool {
-        self.head[head::CFG_OUT] == 1
+        self.head_opt(head::CFG_OUT) == Some(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Columns, TypeId, head, idx};
+    use crate::body::{Edition, NoModule, TestCfg, lower_body};
+
+    #[test]
+    fn delegation_reads_only_valid_view_ranges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut columns = Columns::new_in(alloc);
+        let text = "by self.inner";
+        assert_eq!(columns.view(text).delegate_expr(), None);
+        columns.head[head::DELEGATE] = 3;
+        columns.head[head::DELEGATE + 1] = idx(text.len());
+        assert_eq!(columns.view(text).delegate_expr(), Some("self.inner"));
+        columns.head[head::DELEGATE + 1] += 1;
+        assert_eq!(columns.view(text).delegate_expr(), None);
+    }
+
+    #[test]
+    fn type_scope_tracks_nested_blocks_even_without_paths() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f() { let a: [u8; A]; { let b: [_; B]; } let c: [u8; C]; }";
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc)
+            .map_err(|_| "lower nested blocks")?;
+        let view = body.view();
+        let count = u32::try_from(view.types.len()).map_err(|_| "type count overflow")?;
+        let scope_of = |written: &str| {
+            for ty in (0..count).map(TypeId) {
+                let range = view.type_range(ty).map_err(|_| "type range")?;
+                if view.text_at(range).map_err(|_| "type text")? == written {
+                    return view.type_scope(ty).map_err(|_| "scope row")?.ok_or("missing block");
+                }
+            }
+            Err("missing written type")
+        };
+        let outer = scope_of("[u8; A]")?;
+        let inner = view.scope(scope_of("[_; B]")?).map_err(|_| "inner block")?;
+        assert_eq!(inner.parent, Some(outer));
+        assert_eq!(scope_of("[u8; C]")?, outer);
+        assert!(view.type_scope(TypeId(u32::MAX)).is_err());
+        Ok(())
     }
 }

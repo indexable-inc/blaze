@@ -75,7 +75,7 @@ impl IntTy {
             Self::I64 => 3,
             Self::I128 => 4,
             Self::Isize => 5,
-            Self::Bits(w) => 128 + w.get() as u32,
+            Self::Bits(w) => 128 + blaze_own::blaze_int::Cast::<u8, u32>::widen(w.get()),
         }
     }
 
@@ -88,7 +88,10 @@ impl IntTy {
             3 => Some(Self::I64),
             4 => Some(Self::I128),
             5 => Some(Self::Isize),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [width, _, _, _] = (code - 128).to_le_bytes();
+                Self::bits(width)
+            }
             _ => None,
         }
     }
@@ -133,7 +136,7 @@ impl UintTy {
             Self::U64 => 3,
             Self::U128 => 4,
             Self::Usize => 5,
-            Self::Bits(w) => 128 + w.get() as u32,
+            Self::Bits(w) => 128 + blaze_own::blaze_int::Cast::<u8, u32>::widen(w.get()),
         }
     }
 
@@ -146,7 +149,10 @@ impl UintTy {
             3 => Some(Self::U64),
             4 => Some(Self::U128),
             5 => Some(Self::Usize),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [width, _, _, _] = (code - 128).to_le_bytes();
+                Self::bits(width)
+            }
             _ => None,
         }
     }
@@ -158,6 +164,17 @@ pub enum FloatTy {
     F32,
     F64,
     F128,
+}
+
+impl FloatTy {
+    pub(crate) const fn code(self) -> u32 {
+        match self {
+            Self::F16 => 0,
+            Self::F32 => 1,
+            Self::F64 => 2,
+            Self::F128 => 3,
+        }
+    }
 }
 
 /// The type of a const generic value: the Reference ("Const generics") allows only integer
@@ -185,9 +202,9 @@ impl ValTy {
         match self {
             ValTy::Bool => 0,
             ValTy::Char => 1,
-            ValTy::Int(IntTy::Bits(w)) => 128 + w.get() as u32,
+            ValTy::Int(IntTy::Bits(w)) => 128 + blaze_own::blaze_int::Cast::<u8, u32>::widen(w.get()),
             ValTy::Int(i) => 2 + i.code(),
-            ValTy::Uint(UintTy::Bits(w)) => 256 + w.get() as u32,
+            ValTy::Uint(UintTy::Bits(w)) => 256 + blaze_own::blaze_int::Cast::<u8, u32>::widen(w.get()),
             ValTy::Uint(u) => 8 + u.code(),
             ValTy::Enum(_) => ValTy::ENUM_CODE,
         }
@@ -199,18 +216,14 @@ impl ValTy {
 
     /// The type of `code`, `None` past the last.
     pub const fn from_code(code: u32) -> Option<ValTy> {
-        const INTS: [IntTy; 6] = [IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128, IntTy::Isize];
-        const UINTS: [UintTy; 6] = [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128, UintTy::Usize];
         match code {
             0 => Some(ValTy::Bool),
             1 => Some(ValTy::Char),
-            2..=7 => Some(ValTy::Int(INTS[(code - 2) as usize])),
-            8..=13 => Some(ValTy::Uint(UINTS[(code - 8) as usize])),
-            129..=255 => match IntTy::bits((code - 128) as u8) {
+            2..=7 | 129..=255 => match IntTy::of_code(if code <= 7 { code - 2 } else { code }) {
                 Some(i) => Some(ValTy::Int(i)),
                 None => None,
             },
-            257..=383 => match UintTy::bits((code - 256) as u8) {
+            8..=13 | 257..=383 => match UintTy::of_code(if code <= 13 { code - 8 } else { code - 128 }) {
                 Some(u) => Some(ValTy::Uint(u)),
                 None => None,
             },
@@ -261,6 +274,18 @@ pub enum AliasKind {
     Free,
     /// An unevaluated const: an associated or anonymous const; the def is the const.
     Const,
+}
+
+impl AliasKind {
+    pub(crate) const fn code(self) -> u32 {
+        match self {
+            Self::Projection => 0,
+            Self::Inherent => 1,
+            Self::Opaque => 2,
+            Self::Free => 3,
+            Self::Const => 4,
+        }
+    }
 }
 
 /// Whether an alias is rigid (`rustc_type_ir::IsRigid`).
@@ -334,6 +359,51 @@ pub enum Abi {
 }
 
 impl Abi {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Rust => 0,
+            Self::C => 1,
+            Self::CUnwind => 2,
+            Self::System => 3,
+            Self::SystemUnwind => 4,
+            Self::RustCall => 5,
+            Self::LlvmIntrinsic => 6,
+            Self::Swift => 7,
+            Self::Aapcs => 8,
+            Self::AapcsUnwind => 9,
+            Self::AvrInterrupt => 10,
+            Self::AvrNonBlockingInterrupt => 11,
+            Self::Cdecl => 12,
+            Self::CdeclUnwind => 13,
+            Self::CmseNonsecureCall => 14,
+            Self::CmseNonsecureEntry => 15,
+            Self::Custom => 16,
+            Self::EfiApi => 17,
+            Self::Fastcall => 18,
+            Self::FastcallUnwind => 19,
+            Self::GpuKernel => 20,
+            Self::Msp430Interrupt => 21,
+            Self::PtxKernel => 22,
+            Self::RiscvInterruptM => 23,
+            Self::RiscvInterruptS => 24,
+            Self::RustCold => 25,
+            Self::RustInvalid => 26,
+            Self::RustPreserveNone => 27,
+            Self::Stdcall => 28,
+            Self::StdcallUnwind => 29,
+            Self::SysV64 => 30,
+            Self::SysV64Unwind => 31,
+            Self::RustTail => 32,
+            Self::Thiscall => 33,
+            Self::ThiscallUnwind => 34,
+            Self::Vectorcall => 35,
+            Self::VectorcallUnwind => 36,
+            Self::Win64 => 37,
+            Self::Win64Unwind => 38,
+            Self::X86Interrupt => 39,
+        }
+    }
+
     /// Every ABI of the pinned nightly's `ExternAbi`, by discriminant.
     pub const ALL: [Abi; 40] = [
         Abi::Rust,
@@ -378,58 +448,55 @@ impl Abi {
         Abi::X86Interrupt,
     ];
 
-    /// The string each ABI is written with, by discriminant.
-    const NAMES: [&'static str; 40] = [
-        "Rust",
-        "C",
-        "C-unwind",
-        "system",
-        "system-unwind",
-        "rust-call",
-        "llvm-intrinsic",
-        "Swift",
-        "aapcs",
-        "aapcs-unwind",
-        "avr-interrupt",
-        "avr-non-blocking-interrupt",
-        "cdecl",
-        "cdecl-unwind",
-        "cmse-nonsecure-call",
-        "cmse-nonsecure-entry",
-        "custom",
-        "efiapi",
-        "fastcall",
-        "fastcall-unwind",
-        "gpu-kernel",
-        "msp430-interrupt",
-        "ptx-kernel",
-        "riscv-interrupt-m",
-        "riscv-interrupt-s",
-        "rust-cold",
-        "rust-invalid",
-        "rust-preserve-none",
-        "stdcall",
-        "stdcall-unwind",
-        "sysv64",
-        "sysv64-unwind",
-        "tail",
-        "thiscall",
-        "thiscall-unwind",
-        "vectorcall",
-        "vectorcall-unwind",
-        "win64",
-        "win64-unwind",
-        "x86-interrupt",
-    ];
-
     /// The string the ABI is written with.
     pub const fn name(self) -> &'static str {
-        Abi::NAMES[self as usize]
+        match self {
+            Abi::Rust => "Rust",
+            Abi::C => "C",
+            Abi::CUnwind => "C-unwind",
+            Abi::System => "system",
+            Abi::SystemUnwind => "system-unwind",
+            Abi::RustCall => "rust-call",
+            Abi::LlvmIntrinsic => "llvm-intrinsic",
+            Abi::Swift => "Swift",
+            Abi::Aapcs => "aapcs",
+            Abi::AapcsUnwind => "aapcs-unwind",
+            Abi::AvrInterrupt => "avr-interrupt",
+            Abi::AvrNonBlockingInterrupt => "avr-non-blocking-interrupt",
+            Abi::Cdecl => "cdecl",
+            Abi::CdeclUnwind => "cdecl-unwind",
+            Abi::CmseNonsecureCall => "cmse-nonsecure-call",
+            Abi::CmseNonsecureEntry => "cmse-nonsecure-entry",
+            Abi::Custom => "custom",
+            Abi::EfiApi => "efiapi",
+            Abi::Fastcall => "fastcall",
+            Abi::FastcallUnwind => "fastcall-unwind",
+            Abi::GpuKernel => "gpu-kernel",
+            Abi::Msp430Interrupt => "msp430-interrupt",
+            Abi::PtxKernel => "ptx-kernel",
+            Abi::RiscvInterruptM => "riscv-interrupt-m",
+            Abi::RiscvInterruptS => "riscv-interrupt-s",
+            Abi::RustCold => "rust-cold",
+            Abi::RustInvalid => "rust-invalid",
+            Abi::RustPreserveNone => "rust-preserve-none",
+            Abi::Stdcall => "stdcall",
+            Abi::StdcallUnwind => "stdcall-unwind",
+            Abi::SysV64 => "sysv64",
+            Abi::SysV64Unwind => "sysv64-unwind",
+            Abi::RustTail => "tail",
+            Abi::Thiscall => "thiscall",
+            Abi::ThiscallUnwind => "thiscall-unwind",
+            Abi::Vectorcall => "vectorcall",
+            Abi::VectorcallUnwind => "vectorcall-unwind",
+            Abi::Win64 => "win64",
+            Abi::Win64Unwind => "win64-unwind",
+            Abi::X86Interrupt => "x86-interrupt",
+        }
     }
 
     /// The ABI written `s`; `None` for a string the nightly does not know (E0703).
     pub fn of_name(s: &str) -> Option<Abi> {
-        Abi::NAMES.iter().position(|n| *n == s).map(|i| Abi::ALL[i])
+        Abi::ALL.iter().copied().find(|abi| abi.name() == s)
     }
 
     /// Whether a fn of this ABI may be C-variadic (rustc_abi `supports_c_variadic`, plus
@@ -482,7 +549,7 @@ impl FnPtrHeader {
     /// One byte: the ABI in the low six bits, C-variadic in bit 6, `unsafe` in bit 7 (a key's
     /// and a canonical form's; blaze-typeck's `FnSig` hash already gives bit 6 that meaning).
     pub const fn bits(self) -> u8 {
-        let abi = self.abi as u8;
+        let abi = self.abi.code();
         let abi = if self.c_variadic { abi | 0x40 } else { abi };
         match self.safety {
             Safety::Safe => abi,
@@ -492,11 +559,12 @@ impl FnPtrHeader {
 
     /// The inverse of [`FnPtrHeader::bits`]; `None` for a byte it never writes.
     pub const fn from_bits(b: u8) -> Option<FnPtrHeader> {
-        let i = (b & 0x3f) as usize;
+        let i = blaze_own::blaze_int::Cast::<u8, usize>::widen(b & 0x3f);
         if i >= Abi::ALL.len() {
             return None;
         }
-        let abi = Abi::ALL[i];
+        let (_, rest) = Abi::ALL.split_at(i);
+        let Some(&abi) = rest.first() else { return None };
         let safety = if b & 0x80 != 0 { Safety::Unsafe } else { Safety::Safe };
         Some(FnPtrHeader { abi, safety, c_variadic: b & 0x40 != 0 })
     }
@@ -563,6 +631,7 @@ pub enum TyKind {
     Error,
     // Regions.
     ReStatic,
+    /// Portable: lifetime ordinal. Arena: use Tys::region_param for its defining scope.
     ReParam(u32),
     ReErased,
     /// A region bound by an enclosing `for<..>` binder: De Bruijn index, var.
@@ -646,6 +715,15 @@ pub enum MarkerTrait {
 }
 
 impl MarkerTrait {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Sized => 0,
+            Self::Copy => 1,
+            Self::Send => 2,
+            Self::Sync => 3,
+        }
+    }
+
     pub const ALL: [MarkerTrait; 4] = [MarkerTrait::Sized, MarkerTrait::Copy, MarkerTrait::Send, MarkerTrait::Sync];
 }
 
@@ -656,13 +734,13 @@ pub struct Markers(pub u8);
 impl Markers {
     /// `Some(holds)` when the answer for `m` is known.
     pub const fn get(self, m: MarkerTrait) -> Option<bool> {
-        let shift = (m as u8) * 2;
+        let shift = m.code() * 2;
         if self.0 & (1 << shift) == 0 { None } else { Some(self.0 & (2 << shift) != 0) }
     }
 
     /// The byte with `m`'s answer set to `holds`.
     pub const fn with(self, m: MarkerTrait, holds: bool) -> Markers {
-        let shift = (m as u8) * 2;
+        let shift = m.code() * 2;
         let cleared = self.0 & !(3 << shift);
         Markers(cleared | (1 << shift) | if holds { 2 << shift } else { 0 })
     }
@@ -760,14 +838,11 @@ impl Certainty {
     pub fn or(self, other: Certainty) -> Certainty {
         match (self, other) {
             (Certainty::Yes, x) | (x, Certainty::Yes) => x,
-            (Certainty::Ambiguous, _) | (_, Certainty::Ambiguous) => Certainty::Ambiguous,
-            (a, b) => {
-                if a <= b {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Certainty::Ambiguous, Certainty::Ambiguous | Certainty::Overflow | Certainty::OverflowLimit)
+            | (Certainty::Overflow | Certainty::OverflowLimit, Certainty::Ambiguous) => Certainty::Ambiguous,
+            (Certainty::Overflow, Certainty::Overflow | Certainty::OverflowLimit)
+            | (Certainty::OverflowLimit, Certainty::Overflow) => Certainty::Overflow,
+            (Certainty::OverflowLimit, Certainty::OverflowLimit) => Certainty::OverflowLimit,
         }
     }
 
@@ -872,6 +947,56 @@ pub enum Lang {
     Debug,
 }
 
+impl Lang {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Sized => 0,
+            Self::MetaSized => 1,
+            Self::PointeeSized => 2,
+            Self::Copy => 3,
+            Self::Clone => 4,
+            Self::Send => 5,
+            Self::Sync => 6,
+            Self::Unpin => 7,
+            Self::Fn => 8,
+            Self::FnMut => 9,
+            Self::FnOnce => 10,
+            Self::FnOnceOutput => 11,
+            Self::FnPtrTrait => 12,
+            Self::Tuple => 13,
+            Self::Pointee => 14,
+            Self::Metadata => 15,
+            Self::DynMetadata => 16,
+            Self::DiscriminantKind => 17,
+            Self::Discriminant => 18,
+            Self::Destruct => 19,
+            Self::Drop => 20,
+            Self::Unsize => 21,
+            Self::CoerceUnsized => 22,
+            Self::DispatchFromDyn => 23,
+            Self::PhantomData => 24,
+            Self::OwnedBox => 25,
+            Self::ManuallyDrop => 26,
+            Self::Future => 27,
+            Self::FutureOutput => 28,
+            Self::AsyncFn => 29,
+            Self::AsyncFnMut => 30,
+            Self::AsyncFnOnce => 31,
+            Self::AsyncFnOnceOutput => 32,
+            Self::CallOnceFuture => 33,
+            Self::CallRefFuture => 34,
+            Self::From => 35,
+            Self::Enum => 36,
+            Self::UnitEnum => 37,
+            Self::TryAsDyn => 38,
+            Self::PartialEq => 39,
+            Self::Eq => 40,
+            Self::Hash => 41,
+            Self::Debug => 42,
+        }
+    }
+}
+
 /// The shape of a self type impls are bucketed by (rustc's `SimplifiedType`, blaze-impls'
 /// `SelfShape`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -958,6 +1083,15 @@ pub fn shape_of_kind(k: TyKind) -> Option<Shape> {
     })
 }
 
+/// Sort bit of a bound or placeholder slot. Binder lists use the untagged index.
+pub const CONST_SLOT: u32 = 1 << 31;
+
+pub(crate) fn is_const(k: TyKind) -> bool {
+    matches!(k, TyKind::Bound(_, i) | TyKind::Placeholder(_, i) if i & CONST_SLOT != 0)
+        || matches!(k, TyKind::ConstParam(_) | TyKind::ConstValue(..)
+            | TyKind::Alias(_, AliasKind::Const, ..) | TyKind::Infer(Var { kind: VarKind::Const, .. }))
+}
+
 /// Whether a kind is a region.
 pub fn is_region(k: TyKind) -> bool {
     matches!(
@@ -1037,7 +1171,19 @@ impl Pred {
     pub fn trait_of(&self) -> Option<Def> {
         match *self {
             Pred::Trait { trait_, .. } | Pred::HostEffect { trait_, .. } => Some(trait_),
-            _ => None,
+            Pred::Projection { .. }
+            | Pred::NormalizesTo { .. }
+            | Pred::TypeOutlives { .. }
+            | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_)
+            | Pred::ConstEvaluatable(_)
+            | Pred::Subtype { .. }
+            | Pred::Coerce { .. }
+            | Pred::DynCompatible(_)
+            | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. }
+            | Pred::ConstArgHasType { .. }
+            | Pred::Eq { .. } => None,
         }
     }
 }

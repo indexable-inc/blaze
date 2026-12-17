@@ -31,7 +31,7 @@
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};
 
-use super::HpackFault;
+use super::{HpackFault, low_byte};
 
 /// The code length of each symbol, 0 to 255 then EOS (256). TO VERIFY AGAINST THE RFC TEXT
 /// (see the module doc for where these came from and what the tests prove).
@@ -80,7 +80,7 @@ const MOST_BITS: usize = 30;
 
 /// The canonical code computed from [`LENS`].
 pub struct Canon {
-    /// Each symbol's code, right-aligned in `LENS[symbol]` bits.
+    /// Each symbol's code, right-aligned in the number of bits given by `LENS`.
     pub codes: [u32; 257],
     /// The first code of each length.
     pub first: [u32; MOST_BITS + 1],
@@ -92,11 +92,9 @@ pub struct Canon {
     pub sorted: [u16; 257],
 }
 
-#[expect(
-    blaze::as_cast,
-    reason = "a const fn: `From` is not const; each cast widens or takes a value below 257"
-)]
-const fn canon() -> Canon {
+/// The code, computed once at compile time. Walk the per-length rows together,
+/// consuming one sorted slot for each symbol of the current length.
+pub const CANON: Canon = {
     let mut c = Canon {
         codes: [0; 257],
         first: [0; MOST_BITS + 1],
@@ -105,40 +103,43 @@ const fn canon() -> Canon {
         sorted: [0; 257],
     };
     let mut code: u32 = 0;
-    let mut k: usize = 0;
-    let mut len: usize = 1;
-    while len <= MOST_BITS {
-        c.first[len] = code;
-        c.offset[len] = k as u16;
-        let mut symbol: usize = 0;
-        while symbol < 257 {
-            if LENS[symbol] as usize == len {
-                c.codes[symbol] = code;
-                c.sorted[k] = symbol as u16;
+    let mut k = 0u16;
+    let mut len = 0u8;
+    let mut sorted: &mut [u16] = &mut c.sorted;
+    let mut rows: (&mut [u32], &mut [u16], &mut [u32]) = (&mut c.first, &mut c.offset, &mut c.count);
+    while let ([first, more_first @ ..], [offset, more_offset @ ..], [count, more_count @ ..]) = rows {
+        *first = code;
+        *offset = k;
+        let mut symbol = 0u16;
+        let mut entries: (&[u8], &mut [u32]) = (&LENS, &mut c.codes);
+        while let ([length, lengths @ ..], [slot, slots @ ..]) = entries {
+            if *length == len {
+                let [next, tail @ ..] = sorted else { break };
+                *slot = code;
+                *next = symbol;
+                sorted = tail;
                 k += 1;
                 code += 1;
-                c.count[len] += 1;
+                *count += 1;
             }
+            entries = (lengths, slots);
             symbol += 1;
         }
+        rows = (more_first, more_offset, more_count);
         code <<= 1;
         len += 1;
     }
     c
-}
-
-/// The code, computed once at compile time.
-pub const CANON: Canon = canon();
-
-/// The low byte of `v`.
-fn low_byte(v: u64) -> u8 {
-    v.to_le_bytes()[0]
-}
+};
 
 /// How many bytes `input` takes Huffman-coded.
 pub fn encoded_len(input: &[u8]) -> usize {
-    let bits: usize = input.iter().map(|&b| usize::from(LENS[usize::from(b)])).sum();
-    bits.div_ceil(8)
+    let mut bits = 0u128;
+    for &byte in input {
+        let Some(&len) = LENS.get(usize::from(byte)) else { return usize::MAX };
+        bits += u128::from(len);
+    }
+    usize::try_from(bits / 8 + u128::from(bits % 8 != 0)).unwrap_or(usize::MAX)
 }
 
 /// Appends `input` Huffman-coded to `out`, padded with the leading ones of EOS.
@@ -147,8 +148,12 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) -> Result<(), AllocFailure> using
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
     for &byte in input {
-        let len = u32::from(LENS[usize::from(byte)]);
-        acc = (acc << len) | u64::from(CANON.codes[usize::from(byte)]);
+        let symbol = usize::from(byte);
+        let overflow = AllocFailure::CapacityOverflow { what: "HPACK symbol", len: symbol, additional: 1 };
+        let len = u32::from(*LENS.get(symbol).ok_or(overflow)?);
+        let code = *CANON.codes.get(symbol).ok_or(overflow)?;
+        // At most seven bits left from the last symbol, then at most 30 new bits.
+        acc = (acc << len) | u64::from(code);
         bits += len;
         while bits >= 8 {
             bits -= 8;
@@ -164,24 +169,39 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) -> Result<(), AllocFailure> using
 
 /// Appends the decoding of `input` to `out`, or says why it is no Huffman string.
 pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using alloc: Alloc<'_> {
+    decode_bounded(input, out, u64::MAX)?;
+    Ok(())
+}
+
+/// Count and validate every symbol, retaining only the prefix within the caller's budget.
+pub(super) fn decode_bounded(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    budget: u64,
+) -> Result<u64, super::Halt> using alloc: Alloc<'_> {
+    let mut decoded = 0u64;
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
-    let mut at = 0;
+    let mut bytes = input.iter();
     loop {
-        while bits <= 56 && at < input.len() {
-            acc = (acc << 8) | u64::from(input[at]);
-            at += 1;
+        while bits <= 56 {
+            let Some(&byte) = bytes.next() else { break };
+            acc = (acc << 8) | u64::from(byte);
             bits += 8;
         }
         let mut found: Option<(u16, u32)> = None;
         let mut len: u32 = 5;
         while len <= 30 && len <= bits {
-            let candidate = u32::try_from((acc >> (bits - len)) & ((1u64 << len) - 1)).unwrap_or(u32::MAX);
-            let i = usize::try_from(len).unwrap_or(MOST_BITS);
-            let past_first = candidate.wrapping_sub(CANON.first[i]);
-            if past_first < CANON.count[i] {
-                let k = usize::from(CANON.offset[i]) + usize::try_from(past_first).unwrap_or(0);
-                found = Some((CANON.sorted[k], len));
+            // len is 5..=30 and bits is len..=64, so the right shift is at most 59.
+            let candidate = u32::try_from(acc >> (bits - len)).map_err(HpackFault::Conversion)?;
+            let i = usize::try_from(len).map_err(HpackFault::Conversion)?;
+            let first = *CANON.first.get(i).ok_or(HpackFault::IntegerOverflow)?;
+            let count = *CANON.count.get(i).ok_or(HpackFault::IntegerOverflow)?;
+            if let Some(delta) = candidate.checked_sub(first).filter(|&d| d < count) {
+                let base = *CANON.offset.get(i).ok_or(HpackFault::IntegerOverflow)?;
+                let delta = usize::try_from(delta).map_err(HpackFault::Conversion)?;
+                let k = usize::from(base).checked_add(delta).ok_or(HpackFault::IntegerOverflow)?;
+                found = Some((*CANON.sorted.get(k).ok_or(HpackFault::IntegerOverflow)?, len));
                 break;
             }
             len += 1;
@@ -189,8 +209,13 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using 
         match found {
             Some((EOS, _)) => return Err(HpackFault::HuffmanEos.into()),
             Some((symbol, len)) => {
-                out.try_extend_from_slice(&[low_byte(u64::from(symbol))])?;
-                bits -= len;
+                if decoded < budget {
+                    let byte = u8::try_from(symbol).map_err(HpackFault::Conversion)?;
+                    out.try_extend_from_slice(&[byte])?;
+                }
+                decoded = decoded.checked_add(1).ok_or(HpackFault::IntegerOverflow)?;
+                bits = bits.checked_sub(len).ok_or(HpackFault::IntegerOverflow)?;
+                // Removing a full symbol from the window leaves at most 59 bits.
                 acc &= (1u64 << bits) - 1;
             }
             None => {
@@ -203,7 +228,7 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using 
                 if acc & ones != ones {
                     return Err(HpackFault::HuffmanPadding.into());
                 }
-                return Ok(());
+                return Ok(decoded);
             }
         }
     }

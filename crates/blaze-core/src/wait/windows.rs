@@ -1,6 +1,7 @@
 //! Windows' waits: `GetQueuedCompletionStatusEx` for the IOCP driver, `WaitForSingleObject`
 //! for one handle, and a sleep.
 
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use std::{convert::Infallible, io, time::Duration};
 
 use blaze_sys::windows::{
@@ -18,7 +19,7 @@ fn ms(left: Option<Duration>) -> u32 {
     match left {
         None => INFINITE,
         Some(left) => {
-            let ms = u32::try_from(left.as_nanos().div_ceil(1_000_000));
+            let ms = u32::try_from(left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0));
             ms.map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1))
         }
     }
@@ -40,7 +41,10 @@ pub(crate) fn completions(
         if ok.is_true() {
             return Ok(match got {
                 0 => Once::Spurious,
-                got => Once::Ready(got as usize),
+                got if got <= room => Once::Ready(usize::try_from(got).map_err(|_| {
+                    io::Error::other("GetQueuedCompletionStatusEx: count exceeds usize")
+                })?),
+                _ => return Err(io::Error::other("GetQueuedCompletionStatusEx: count exceeds buffer")),
             });
         }
         // SAFETY: reads this thread's last error, which the call just set.
@@ -120,7 +124,7 @@ fn sleep(ms: u32) {
 /// on `clock`, using `WaitOnAddress` (`blaze_sys::windows::park`) with recomputed timeouts.
 pub(crate) fn wait_shared(
     what: &'static str,
-    word: &core::sync::atomic::AtomicU64,
+    word: &AtomicU64,
     expected: u32,
     deadline: Deadline,
     clock: &impl Clock,
@@ -133,18 +137,18 @@ pub(crate) fn wait_shared(
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
     // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
-    let low = unsafe { &*core::ptr::from_ref(word).cast::<core::sync::atomic::AtomicU32>() };
+    let low = unsafe { &*word.as_ptr().cast::<AtomicU32>() };
     until(what, clock, Some(deadline), |left| {
         match blaze_sys::windows::park(low, expected, ms(left)) {
             Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Once::Ready(())),
             Ok(blaze_sys::windows::ParkOutcome::TimedOut) => Ok(Once::TimedOut),
-            Err(win) => Err(io::Error::from_raw_os_error(win.code().cast_signed())),
+            Err(win) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(win.code().to_ne_bytes()))),
         }
     })
 }
 
 /// Wakes every thread sleeping in [`wait_shared`] on `word` via `WakeByAddressAll`.
-pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
+pub(crate) fn wake_shared(word: &AtomicU64) {
     const {
         assert!(
             cfg!(target_endian = "little"),
@@ -153,6 +157,6 @@ pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
     // bytes are the exact address passed to `WaitOnAddress` in `wait_shared`.
-    let low = unsafe { &*core::ptr::from_ref(word).cast::<core::sync::atomic::AtomicU32>() };
+    let low = unsafe { &*word.as_ptr().cast::<AtomicU32>() };
     blaze_sys::windows::unpark_all(low);
 }

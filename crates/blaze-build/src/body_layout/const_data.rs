@@ -2,8 +2,13 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Int;
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::scratch as scratch_vec;
+use crate::u32_to_usize;
+
 use crate::lower_lir::{LayoutKind, StageBError};
-use blaze_typeck::typed_body::{ConstDecl, ConstId, ConstKind};
+use blaze_typeck::typed_body::{AirTy, ConstDecl, ConstId, ConstKind};
 use blaze_lir::builder::{DataReloc, Sink};
 use blaze_lir::func::{RefId, RefKind};
 use blaze_lir::{Builder, Value};
@@ -67,10 +72,12 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                     .ok_or(malformed("an AIR constant with no item identity"))?;
                 let args = self.body.tys().list(args)
                     .ok_or(malformed("an AIR constant with invalid arguments"))?;
-                let mut ground = Vec::with_capacity_in(args.len(), self.layout_cx.scratch);
+                let scratch = self.layout_cx.scratch;
+                let mut ground = with alloc = scratch { scratch_vec(CapVec::with_capacity(args.len()), scratch) };
                 for arg in args {
-                    ground.push(self.ground_ty(arg)
-                        .ok_or(malformed("an AIR constant argument without a ground type"))?);
+                    let ty = self.ground_ty(arg)
+                        .ok_or(malformed("an AIR constant argument without a ground type"))?;
+                    with alloc = scratch { ground.push(ty); }
                 }
                 (adts.const_record(key, &ground).ok_or(BuildError::MissingRecord { item: key })?, None)
             }
@@ -93,7 +100,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             | ConstKind::Param(_)
             | ConstKind::CStr(_) => return Err(malformed("an AIR constant without an evaluator record")),
         };
-        record.check().map_err(|_| malformed("a constant record that breaks the data form"))?;
+        record.check().map_err(|error| malformed(error.reason()))?;
         Ok(Evaluated { record, expr })
     }
 
@@ -105,7 +112,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             return Err(malformed("a scalar constant with relocations or insufficient bytes"));
         };
         let mut bits = [0; 16];
-        bits[..size].copy_from_slice(bytes);
+        bits.get_mut(..size).ok_or(malformed("a scalar constant wider than 128 bits"))?.copy_from_slice(bytes);
         Ok(u128::from_le_bytes(bits))
     }
 
@@ -153,10 +160,10 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 })?;
                 self.layouts.get(layout).size
             };
-            if evaluated.record.alloc(0).is_none_or(|root| (root.bytes.len() as u64) < required) {
+            if evaluated.record.alloc(0).map_or(true, |root| root.bytes.len().widen_to::<u64>() < required) {
                 return Err(malformed("a constant record whose root is shorter than its type"));
             }
-            let root = self.emit_const_rows(builder, evaluated)?;
+            let root = self.emit_const_rows(builder, evaluated, constant.ty)?;
             Ok(builder.data_addr(root))
         })();
         result.map_err(|error| {
@@ -166,30 +173,34 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
     }
 
     fn emit_const_rows<B: Allocator + Clone, S: Sink<B>>(
-        &mut self, builder: &mut Builder<B, S>, evaluated: Evaluated<'g>,
+        &mut self, builder: &mut Builder<B, S>, evaluated: Evaluated<'g>, ty: AirTy,
     ) -> Result<RefId, BuildError> {
         let Evaluated { record, expr } = evaluated;
         let scratch = self.layout_cx.scratch;
-        let mut rows = Vec::new_in(scratch);
-        rows.resize(record.allocs(), Allocation::Unvisited);
-        rows[0] = Allocation::Visiting;
+        let mut rows = scratch_vec(CapVec::new(), scratch);
+        let count = record.allocs();
+        with alloc = scratch { rows.try_reserve_exact(count) }
+            .map_err(|cause| BuildError::AirStageB(StageBError::LayoutAllocation { ty, cause }))?;
+        with alloc = scratch { rows.resize(count, Allocation::Unvisited); }
+        *rows.first_mut().ok_or(malformed("a constant without a root row"))? = Allocation::Visiting;
         // Walk dependencies depth-first so every local target has a LIR row
         // when its referring allocation is emitted. A back edge is a cycle.
-        let mut pending = Vec::new_in(scratch);
-        pending.push((0usize, 0usize));
-        let mut bytes = Vec::new_in(scratch);
-        let mut relocs = Vec::new_in(scratch);
+        let mut pending = scratch_vec(CapVec::new(), scratch);
+        with alloc = scratch { pending.push((0usize, 0usize)); }
+        let mut bytes = scratch_vec(CapVec::new(), scratch);
+        let mut relocs = scratch_vec(CapVec::new(), scratch);
         while let Some((index, next)) = pending.last_mut() {
             let allocation = record.alloc(*index)
                 .ok_or(malformed("a constant's allocation index past its record"))?;
             if let Some(reloc) = allocation.relocs.get(*next) {
                 *next += 1;
                 if let DataTarget::Local(target) = reloc.target {
-                    let target = target as usize;
-                    match rows[target] {
+                    let target = u32_to_usize(target);
+                    let slot = rows.get_mut(target).ok_or(malformed("a local relocation beyond the allocation table"))?;
+                    match *slot {
                         Allocation::Unvisited => {
-                            rows[target] = Allocation::Visiting;
-                            pending.push((target, 0));
+                            *slot = Allocation::Visiting;
+                            with alloc = scratch { pending.push((target, 0)); }
                         }
                         Allocation::Visiting => return Err(BuildError::UnsupportedSig {
                             what: "a constant with a cycle among its allocations",
@@ -208,12 +219,12 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 });
             }
             bytes.clear();
-            bytes.extend_from_slice(allocation.bytes);
+            with alloc = scratch { bytes.extend_from_slice(allocation.bytes); }
             relocs.clear();
             for reloc in allocation.relocs {
                 let target = match reloc.target {
                     DataTarget::Local(target) => {
-                        let Allocation::Emitted(reference) = rows[target as usize] else {
+                        let Some(Allocation::Emitted(reference)) = rows.get(u32_to_usize(target)).copied() else {
                             return Err(malformed("a constant allocation emitted before its target"));
                         };
                         reference
@@ -223,7 +234,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                         let instance = self.adts.const_fn_instance(key, self.layout_cx.ground)
                             .ok_or(BuildError::NoConstFnInstance { expr, key })?;
                         let target = self.reify_target(instance)?;
-                        builder.reference(RefKind::Func, self.reference(target))
+                        builder.reference(RefKind::Func, self.reference(target)?)
                     }
                     DataTarget::Vtable(key) => {
                         let table = self.adts.const_vtable_ref(key, self.layout_cx.ground)
@@ -231,17 +242,19 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                         builder.reference(RefKind::Vtable, self.record_vtable(table)?)
                     }
                 };
-                let offset = reloc.offset as usize;
-                let word = &mut bytes[offset..offset + 8];
+                let offset = u32_to_usize(reloc.offset);
+                let word = bytes.get_mut(offset..).and_then(|tail| tail.get_mut(..8))
+                    .ok_or(malformed("a relocation past the constant allocation"))?;
                 let addend = i64::from_le_bytes(word.try_into()
                     .map_err(|_| malformed("a relocation word that is not eight bytes"))?);
                 word.fill(0);
-                relocs.push(DataReloc { offset: reloc.offset, target, addend });
+                with alloc = scratch { relocs.push(DataReloc { offset: reloc.offset, target, addend }); }
             }
-            rows[*index] = Allocation::Emitted(builder.data(&bytes, u32::from(allocation.align), &relocs));
+            let slot = rows.get_mut(*index).ok_or(malformed("a constant row beyond the allocation table"))?;
+            *slot = Allocation::Emitted(builder.data(&bytes, u32::from(allocation.align), &relocs));
             pending.pop();
         }
-        match rows[0] {
+        match rows.first().copied().ok_or(malformed("a constant without a root row"))? {
             Allocation::Emitted(root) => Ok(root),
             Allocation::Unvisited | Allocation::Visiting => {
                 Err(malformed("a constant whose root allocation was not emitted"))

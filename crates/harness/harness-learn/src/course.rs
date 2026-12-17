@@ -11,7 +11,8 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Fields, FromValue, Map, ShapeError, ToValue, Value};
 use blaze_json::{FromJsonError, Limits};
-use blaze_own::{AllocFailure, CloneIn, String, Vec};
+use blaze_own::{AllocFailure, BTreeMap, CloneIn, String};
+use crate::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, text_in};
 
 /// The most words a [`Step::Read`] may tell before the lesson must ask something: a screen, read in under half a minute.
@@ -28,7 +29,7 @@ pub struct Course<A: Allocator> {
     pub title: String<A>,
     /// What the person will be able to do at its end, one line.
     pub goal: String<A>,
-    pub lessons: Vec<Lesson<A>, A>,
+    pub lessons: OwnedVec<Lesson<A>, A>,
 }
 
 /// One sitting: a few ideas told and asked back.
@@ -39,7 +40,7 @@ pub struct Lesson<A: Allocator> {
     /// The one thing it teaches, one line (the course map shows it under the title).
     pub about: String<A>,
     /// Empty until the tutor has written it: a course's outline comes first, each lesson's steps when it is opened.
-    pub steps: Vec<Step<A>, A>,
+    pub steps: OwnedVec<Step<A>, A>,
 }
 
 /// One screen of a lesson.
@@ -54,15 +55,15 @@ pub enum Step<A: Allocator> {
         id: String<A>,
         prompt: String<A>,
         code: String<A>,
-        options: Vec<String<A>, A>,
+        options: OwnedVec<String<A>, A>,
         answer: usize,
         why: String<A>,
     },
     /// Type the missing word or short phrase. `accept` lists other spellings that count; matching ignores case and
     /// the blanks around it.
-    Fill { id: String<A>, prompt: String<A>, answer: String<A>, accept: Vec<String<A>, A>, why: String<A> },
+    Fill { id: String<A>, prompt: String<A>, answer: String<A>, accept: OwnedVec<String<A>, A>, why: String<A> },
     /// Put these in order. `items` is the right order; the run shows them shuffled.
-    Order { id: String<A>, prompt: String<A>, items: Vec<String<A>, A>, why: String<A> },
+    Order { id: String<A>, prompt: String<A>, items: OwnedVec<String<A>, A>, why: String<A> },
 }
 
 impl<A: Allocator> Step<A> {
@@ -164,8 +165,8 @@ impl<A: Allocator> core::error::Error for CourseError<A> {}
 /// the span from its first `{` to its last `}`.
 fn json_span(text: &str) -> &str {
     match (text.find('{'), text.rfind('}')) {
-        (Some(a), Some(b)) if a < b => &text[a..=b],
-        _ => text,
+        (Some(a), Some(b)) if a < b => text.get(a..=b).unwrap_or(text),
+        (Some(_), Some(_)) | (None, _) | (Some(_), None) => text,
     }
 }
 
@@ -199,12 +200,13 @@ impl<A: Allocator + Copy> Course<A> {
         if self.lessons.is_empty() {
             return Err(CourseError::Empty { what: "list of lessons", at: course_at(&self.id, alloc) });
         }
+        let mut ids = BTreeMap::new_in(alloc);
         for (i, l) in self.lessons.iter().enumerate() {
             if l.id.trim().is_empty() || l.title.trim().is_empty() {
                 let at = text_in(alloc, |o| o.str("lesson ").int(i + 1).str(" of course ").escaped(&self.id));
                 return Err(CourseError::Empty { what: "id or title", at });
             }
-            if self.lessons[..i].iter().any(|o| o.id == l.id) {
+            if ids.insert(l.id.as_str(), ()).is_some() {
                 return Err(CourseError::DuplicateId { id: l.id.clone_in(alloc), at: course_at(&self.id, alloc) });
             }
             if !l.steps.is_empty() {
@@ -246,16 +248,14 @@ impl<A: Allocator + Copy> Lesson<A> {
         if !self.steps.iter().any(|s| s.check_id().is_some()) {
             return Err(CourseError::NoCheck { lesson: lesson() });
         }
-        let mut seen: Vec<&str, A> = Vec::with_capacity_in(self.steps.len(), alloc);
-        for s in self.steps.iter() {
+        for (index, s) in self.steps.iter().enumerate() {
             if let Some(id) = s.check_id() {
                 if id.trim().is_empty() {
                     return Err(CourseError::Empty { what: "check id", at: lesson_at(&self.id, alloc) });
                 }
-                if seen.scan_for(&id).is_some() {
+                if self.steps.iter().take(index).any(|previous| previous.check_id() == Some(id)) {
                     return Err(CourseError::DuplicateId { id: String::from_str_in(id, alloc), at: lesson_at(&self.id, alloc) });
                 }
-                seen.push(id);
             }
             match s {
                 Step::Read { title, body, .. } => {
@@ -392,13 +392,30 @@ fn text_or_empty<A: Allocator + Copy>(f: &Fields<'_, '_, '_, A>, key: &'static s
     Ok(f.take_opt(key)?.unwrap_or_else(|| String::new_in(alloc)))
 }
 
+impl<T: FromValue<A>, A: Allocator + Copy> FromValue<A> for OwnedVec<T, A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        let mut out = Self::new_in(*c.alloc());
+        c.each(|item| {
+            out.push(item.get()?);
+            Ok::<(), ShapeError<A>>(())
+        })?;
+        Ok(out)
+    }
+}
+
+impl<T: ToValue<B>, A: Allocator, B: Allocator + Clone> ToValue<B> for OwnedVec<T, A> {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        self.as_slice().to_value(alloc)
+    }
+}
+
 /// The list field `key`, empty when missing or null (the old derive's `default` on a `Vec`).
 fn list_or_empty<T: FromValue<A>, A: Allocator + Copy>(
     f: &Fields<'_, '_, '_, A>,
     key: &'static str,
     alloc: A,
-) -> Result<Vec<T, A>, ShapeError<A>> {
-    Ok(f.take_opt(key)?.unwrap_or_else(|| Vec::new_in(alloc)))
+) -> Result<OwnedVec<T, A>, ShapeError<A>> {
+    Ok(f.take_opt(key)?.unwrap_or_else(|| OwnedVec::new_in(alloc)))
 }
 
 /// One field into a map being written.
@@ -524,7 +541,7 @@ impl<A: Allocator + Copy> FromValue<A> for Course<A> {
 
 /// A lesson's steps as a tutor answers them: `{"steps": [...]}`.
 struct StepsDoc<A: Allocator> {
-    steps: Vec<Step<A>, A>,
+    steps: OwnedVec<Step<A>, A>,
 }
 
 impl<A: Allocator + Copy> FromValue<A> for StepsDoc<A> {
@@ -538,7 +555,7 @@ mod tests {
     use super::*;
     use blaze_json::{KeyOrder, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use bstd::test::{assert_eq, expect_err, expect_ok};
+    use bstd::test::{expect_err, expect_ok};
 
     const H: TestHeap = TestHeap;
 
@@ -557,16 +574,13 @@ mod tests {
     }
 
     fn outline() -> Lesson<TestHeap> {
-        Lesson { id: s("l1"), title: s("Borrows"), about: s("What a reference is"), steps: Vec::new_in(H) }
+        Lesson { id: s("l1"), title: s("Borrows"), about: s("What a reference is"), steps: OwnedVec::new_in(H) }
     }
 
     /// `v` as JSON in the old derive's layout: keys in the order written, compact.
     fn json<T: ToValue<TestHeap>>(v: &T) -> String<TestHeap> {
         let options = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
-        match blaze_json::to_string_of_in(v, options, H) {
-            Ok(text) => text,
-            Err(e) => panic!("a course has a JSON form: {e}"),
-        }
+        expect_ok(blaze_json::to_string_of_in(v, options, H))
     }
 
     #[test]
@@ -605,6 +619,9 @@ mod tests {
         let saved = r#"{"id":"rust-borrows","title":"Borrowing","goal":"Read borrow errors","lessons":[{"id":"l1","title":"Borrows","about":"What a reference is","steps":[{"kind":"read","title":"A borrow","body":"A reference borrows a value.","code":""},{"kind":"choice","id":"c1","prompt":"Who owns `s`?","code":"let r = &s;","options":["r","s"],"answer":1,"why":"A borrow never moves ownership."},{"kind":"fill","id":"f1","prompt":"A `&mut T` is a ___ borrow.","answer":"mutable","accept":["unique"],"why":"One at a time."},{"kind":"order","id":"o1","prompt":"A value's life","items":["created","borrowed","dropped"],"why":"A borrow cannot outlive its value."}]},{"id":"l2","title":"Lifetimes","about":"How long a borrow lasts","steps":[]}]}"#;
         let course = expect_ok(Course::parse(saved, H));
         assert!(json(&course) == saved);
+        let copy = expect_ok(course.try_clone_in(H));
+        drop(course);
+        assert!(json(&copy) == saved);
     }
 
     /// The tutor's outline leaves `steps` out of all but the first lesson, a read leaves out `code`, a fill `accept`;

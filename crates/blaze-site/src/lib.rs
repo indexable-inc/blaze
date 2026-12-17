@@ -7,12 +7,16 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
+// Bound initial allocation from input lengths. Larger vectors grow fallibly via try_push.
+const MAX_INITIAL_CAPACITY: usize = 4096;
+
 pub mod error;
+mod href;
 pub mod html;
 pub mod layout;
 pub mod model;

@@ -1,7 +1,7 @@
 //! Pure `#![no_std]` sans-IO telemetry & causal analytics core powering `runs.*` in `blaze-repl`:
 //! - `.blaze/profile.txt` & `.blaze/start.txt` phase/span parsing (`runs.last()`, `runs.spans()`)
 //! - Ranked Amdahl + metal-floor hill-climbing bottleneck analysis (`.bottlenecks()`)
-//! - Layered `tools/orc/kpis.tab` + `~/.blaze/orc/kpis.tab` KPI ledger (`runs.kpis(...)`)
+//! - Layered `tools/orc/kpis.tab` + local `orc/kpis.tab` KPI ledger (`runs.kpis(...)`)
 //! - Adams–MacKay (2007) NIG Student-t BOCPD changepoint detection + Pearl back-door confounder
 //!   stratification (`.changepoints(...)`)
 //! - Interleaved randomized A/B causal inference with Normal-Normal unit-information Bayes Factor
@@ -15,11 +15,11 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::f64::consts::{LN_2, PI};
 
-use blaze_data::Value;
+use blaze_data::{Int, Value};
 use blaze_own::cap::{BTreeMap, CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith};
 
-use crate::pipeline_data::{CellValue, TableValue, push_i64, sort_linear_by};
+use crate::pipeline_data::{CellValue, TableValue, push_i64, sort_linear_by, trunc_i64};
 
 const BOCPD_MAX_RUN_LEN: usize = 128;
 const BOCPD_HAZARD: f64 = 1.0 / 40.0;
@@ -74,7 +74,7 @@ impl<'a> DropWith<Alloc<'a>> for RunTelemetry {
 }
 
 /// Layered KPI ledger text read by [`crate::PipelineHost::load_kpi_ledger`]:
-/// committed `tools/orc/kpis.tab` underneath local `~/.blaze/orc/kpis.tab`.
+/// committed `tools/orc/kpis.tab` underneath local `orc/kpis.tab`.
 #[blaze::linear]
 pub struct KpiLedger {
     pub repo_tab: Option<CompactString>,
@@ -156,19 +156,19 @@ pub struct AbPairObs {
 }
 
 /// Generate a balanced randomized interleaved schedule (`AB`/`BA` pairs cancelling linear host drift).
+/// The `runs.ab` parser limits requests to [`MAX_AB_PAIRS`]. Direct callers get one entry per pair.
 pub fn interleaved_schedule_in(
     pairs: usize,
     seed: u64,
 ) -> CompactVec<bool> using alloc: Alloc<'_> {
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut schedule = CompactVec::with_capacity(pairs);
-    for i in 0..pairs {
-        if i % 2 == 0 {
-            state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
-            schedule.push((state >> 63) == 0);
-        } else {
-            let prev = schedule[i - 1];
-            schedule.push(!prev);
+    let mut schedule = CompactVec::with_capacity(pairs.min(MAX_AB_PAIRS));
+    for i in (0..pairs).step_by(2) {
+        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
+        let first = (state >> 63) == 0;
+        schedule.push(first);
+        if i + 1 < pairs {
+            schedule.push(!first);
         }
     }
     schedule
@@ -178,15 +178,43 @@ pub fn interleaved_schedule_in(
 // Profile & Span Parsing + Hill-Climbing Bottleneck Analysis
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum SpanGroup {
+    Build,
+    Lto,
+    Link,
+    Run,
+    Jit,
+    Start,
+    Phase,
+}
+
+impl SpanGroup {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Lto => "lto",
+            Self::Link => "link",
+            Self::Run => "run",
+            Self::Jit => "jit",
+            Self::Start => "start",
+            Self::Phase => "phase",
+        }
+    }
+}
+
 #[blaze::linear]
 struct ParsedSpan {
-    order: usize,
     phase: CompactString,
-    group: &'static str,
     wall_ms: f64,
     cpu_ms: f64,
+    order: u32,
+    group: SpanGroup,
     cold_fast_leak: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ParsedSpan>() == 40);
 
 impl ParsedSpan {
     #[blaze::consumes]
@@ -213,7 +241,7 @@ pub fn parse_run_last_table(
 ) -> TableValue using alloc: Alloc<'_> {
     let cores = f64::from(telemetry.logical_cores.max(1));
     let spans = parse_all_spans(telemetry, false);
-    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, false, false);
+    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, false);
     spans.drop_with_alloc_elems(alloc);
     tbl.push_plan_step("Scan(runs.last, cols=10)");
     tbl
@@ -226,7 +254,7 @@ pub fn parse_run_spans_table(
 ) -> TableValue using alloc: Alloc<'_> {
     let cores = f64::from(telemetry.logical_cores.max(1));
     let spans = parse_all_spans(telemetry, true);
-    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, true, false);
+    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, true);
     spans.drop_with_alloc_elems(alloc);
     tbl.push_plan_step("Scan(runs.spans, cols=11)");
     tbl
@@ -257,6 +285,19 @@ pub fn rank_bottlenecks_table(
     let leak_idx = tb.col_index("cold_fast_leak");
     let rec_idx = tb.col_index("max_recoverable_ms");
 
+    for row in tb.rows.iter() {
+        let cells = row.as_slice();
+        let numeric = [Some(wall_idx), cpu_idx, avg_idx, ppar_idx, waste_idx, floor_idx, ratio_idx, rec_idx];
+        if cell_text(cells.get(phase_idx)).is_none()
+            || numeric.into_iter().flatten().any(|i| {
+                !cell_as_f64(cells.get(i)).is_some_and(|v| v >= 0.0 && (Some(i) != ppar_idx || v <= 1.0))
+            })
+            || leak_idx.is_some_and(|i| !matches!(cells.get(i), Some(CellValue::Bool(_))))
+        {
+            return Err(CompactString::from_str("invalid phase, numeric metric or leak flag in bottleneck row"));
+        }
+    }
+
     let cols = [
         "phase",
         "wall_ms",
@@ -274,16 +315,15 @@ pub fn rank_bottlenecks_table(
         columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = CompactVec::with_capacity(tb.rows.len());
+    let mut rows = CompactVec::with_capacity(tb.rows.len().min(crate::MAX_PREALLOC));
     let default_cores = 16.0_f64;
 
     for r in tb.rows.iter() {
         let phase_name = cell_text(r.as_slice().get(phase_idx)).unwrap_or("unknown");
-        let wall_ms = cell_as_f64(r.as_slice().get(wall_idx)).unwrap_or(0.0).max(0.0);
+        let wall_ms = cell_as_f64(r.as_slice().get(wall_idx)).unwrap_or(0.0);
         let cpu_ms = cpu_idx
             .and_then(|i| cell_as_f64(r.as_slice().get(i)))
-            .unwrap_or(wall_ms)
-            .max(0.0);
+            .unwrap_or(wall_ms);
         let leak = matches!(
             leak_idx.and_then(|i| r.as_slice().get(i)),
             Some(CellValue::Bool(true))
@@ -308,6 +348,10 @@ pub fn rank_bottlenecks_table(
         let max_recoverable_ms = rec_idx
             .and_then(|i| cell_as_f64(r.as_slice().get(i)))
             .unwrap_or(metrics.max_recoverable_ms);
+        if !wasted_core_ms.is_finite() || !floor_ratio.is_finite() {
+            TableValue::new(columns, rows).free();
+            return Err(CompactString::from_str("bottleneck metric overflow"));
+        }
 
         let mut row = CompactVec::with_capacity(cols.len());
         row.push(CellValue::Text(CompactString::from_str(phase_name)));
@@ -323,28 +367,12 @@ pub fn rank_bottlenecks_table(
         rows.push(row);
     }
 
-    // Sort descending by `max_recoverable_ms` (col 9), tie-break `wall_ms` (col 1) desc, `phase` (col 0) asc.
+    // Rank by recoverable time and wall time descending, then phase and remaining
+    // metrics ascending. Joined tables can contain several rows for one phase.
     sort_linear_by(rows.as_mut_slice(), |a, b| {
-        let ra = cell_as_f64(a.as_slice().get(9)).unwrap_or(0.0);
-        let rb = cell_as_f64(b.as_slice().get(9)).unwrap_or(0.0);
-        match rb.total_cmp(&ra) {
-            Ordering::Equal => {
-                let wa = cell_as_f64(a.as_slice().get(1)).unwrap_or(0.0);
-                let wb = cell_as_f64(b.as_slice().get(1)).unwrap_or(0.0);
-                match wb.total_cmp(&wa) {
-                    Ordering::Equal => {
-                        let pa = a.as_slice().first();
-                        let pb = b.as_slice().first();
-                        match (pa, pb) {
-                            (Some(x), Some(y)) => x.cmp_order(y),
-                            (None, _) | (Some(_), None) => Ordering::Equal,
-                        }
-                    }
-                    other => other,
-                }
-            }
-            other => other,
-        }
+        b.as_slice().get(9).cmp(&a.as_slice().get(9))
+            .then_with(|| b.as_slice().get(1).cmp(&a.as_slice().get(1)))
+            .then_with(|| a.as_slice().cmp(b.as_slice()))
     });
 
     let mut out = TableValue::new(columns, rows);
@@ -435,7 +463,6 @@ fn build_bottleneck_table_from_spans(
     spans: &CompactVec<ParsedSpan>,
     cores: f64,
     include_group: bool,
-    sort_desc: bool,
 ) -> TableValue using alloc: Alloc<'_> {
     let mut columns = CompactVec::with_capacity(if include_group { 11 } else { 10 });
     columns.push(CompactString::from_str("phase"));
@@ -456,13 +483,13 @@ fn build_bottleneck_table_from_spans(
         columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = CompactVec::with_capacity(spans.len());
+    let mut rows = CompactVec::with_capacity(spans.len().min(crate::MAX_PREALLOC));
     for sp in spans.iter() {
         let m = compute_hill_climbing_metrics(sp.phase.as_str(), sp.wall_ms, sp.cpu_ms, cores);
-        let mut row = CompactVec::with_capacity(columns.len());
+        let mut row = CompactVec::with_capacity(columns.len().min(11));
         row.push(CellValue::Text(CompactString::from_str(sp.phase.as_str())));
         if include_group {
-            row.push(CellValue::Text(CompactString::from_str(sp.group)));
+            row.push(CellValue::Text(CompactString::from_str(sp.group.as_str())));
         }
         row.push(CellValue::Float(round2(sp.wall_ms)));
         row.push(CellValue::Float(round2(sp.cpu_ms)));
@@ -476,15 +503,6 @@ fn build_bottleneck_table_from_spans(
         rows.push(row);
     }
 
-    if sort_desc {
-        let rec_col = columns.len().saturating_sub(1);
-        sort_linear_by(rows.as_mut_slice(), |a, b| {
-            let ra = cell_as_f64(a.as_slice().get(rec_col)).unwrap_or(0.0);
-            let rb = cell_as_f64(b.as_slice().get(rec_col)).unwrap_or(0.0);
-            rb.total_cmp(&ra)
-        });
-    }
-
     TableValue::new(columns, rows)
 }
 
@@ -493,10 +511,11 @@ fn parse_all_spans(
     include_subphases: bool,
 ) -> CompactVec<ParsedSpan> using alloc: Alloc<'_> {
     let mut spans: CompactVec<ParsedSpan> = CompactVec::new();
-    let mut lto_cold_fast_leak = false;
-    let mut jit_cold_fast_leak = false;
-
-    if let Some(prof) = telemetry.profile_txt.as_ref() {
+    // The CLI writes Phases to both files. Meter readings and JIT/LTO
+    // counters describe only the command that wrote that file.
+    for prof in [telemetry.profile_txt.as_ref(), telemetry.start_txt.as_ref()].into_iter().flatten() {
+        let mut lto_cold_fast_leak = false;
+        let mut jit_cold_fast_leak = false;
         // First pass: detect cold_fast / JIT opt leaks and collect metered CPU times.
         let mut phase_cpu = BTreeMap::new();
         let mut beside_cpu_total = 0.0_f64;
@@ -543,25 +562,21 @@ fn parse_all_spans(
             if let Some(rest) = line.strip_prefix("build phases") {
                 has_build_phases = true;
                 for key in ["front", "walk", "verify", "lto", "assemble", "link", "io", "launcher"] {
-                    if let Some(ms) = parse_kv_ms(rest, key)
-                        && ms > 0.0
-                    {
+                    if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                         let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, beside_cpu_total);
                         let leak = lto_cold_fast_leak && key == "lto";
-                        push_span(&mut spans, key, "build", ms, cpu, leak);
+                        push_span(&mut spans, key, SpanGroup::Build, ms, cpu, leak);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("lto phases") {
                 for key in ["bfs", "pgo", "inline", "prep", "emit"] {
-                    if let Some(ms) = parse_kv_ms(rest, key)
-                        && ms > 0.0
-                    {
+                    if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                         if include_subphases || !has_build_phases {
                             let mut name = CompactString::from_str("lto.");
                             name.push_str(key);
                             let leak = lto_cold_fast_leak && key == "emit";
                             let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, 0.0);
-                            push_span(&mut spans, name.as_str(), "lto", ms, cpu, leak);
+                            push_span(&mut spans, name.as_str(), SpanGroup::Lto, ms, cpu, leak);
                             name.free();
                         }
                     }
@@ -572,12 +587,10 @@ fn parse_all_spans(
                         "assemble", "eh_room", "order", "fold", "reloc", "fixups", "eh", "write",
                         "uuid", "sign", "io",
                     ] {
-                        if let Some(ms) = parse_kv_ms(rest, key)
-                            && ms > 0.0
-                        {
+                        if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                             let mut name = CompactString::from_str("link.");
                             name.push_str(key);
-                            push_span(&mut spans, name.as_str(), "link", ms, ms, false);
+                            push_span(&mut spans, name.as_str(), SpanGroup::Link, ms, ms, false);
                             name.free();
                         }
                     }
@@ -588,11 +601,9 @@ fn parse_all_spans(
                     ("jit_loop_ms", "run.jit_loop"),
                     ("post_boot_image_ms", "run.post_boot_image"),
                 ] {
-                    if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64)
-                        && ms > 0.0
-                    {
+                    if let Some(ms) = parse_kv_u64(rest, key).filter(|&v| v > 0).map(count_f64) {
                         let leak = jit_cold_fast_leak && key == "jit_loop_ms";
-                        push_span(&mut spans, label, "run", ms, ms, leak);
+                        push_span(&mut spans, label, SpanGroup::Run, ms, ms, leak);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("run jit") {
@@ -602,11 +613,9 @@ fn parse_all_spans(
                         ("verify_ms", "jit.verify"),
                         ("serve_ms", "jit.serve"),
                     ] {
-                        if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64)
-                            && ms > 0.0
-                        {
+                        if let Some(ms) = parse_kv_u64(rest, key).filter(|&v| v > 0).map(count_f64) {
                             let leak = jit_cold_fast_leak && key == "make_ms";
-                            push_span(&mut spans, label, "jit", ms, ms, leak);
+                            push_span(&mut spans, label, SpanGroup::Jit, ms, ms, leak);
                         }
                     }
                 }
@@ -630,31 +639,36 @@ fn parse_all_spans(
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some((k, v)) = line.split_once('=')
-                && let Some(ms) = parse_duration_ms(v.trim())
-                && ms > 0.0
-            {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            // Older start files also had standalone key=duration records.
+            if k.trim().is_empty() || k.trim().contains(char::is_whitespace) {
+                continue;
+            }
+            if let Some(ms) = parse_duration_ms(v.trim()).filter(|ms| *ms > 0.0) {
                 let mut name = CompactString::from_str("start.");
                 name.push_str(k.trim());
-                push_span(&mut spans, name.as_str(), "start", ms, ms, false);
+                push_span(&mut spans, name.as_str(), SpanGroup::Start, ms, ms, false);
                 name.free();
             }
         }
     }
 
-    // Pop equal phases together in input order, retaining the first group and peak timings.
+    // Keep the longest observation intact, breaking ties by input order.
+    // The first occurrence still determines the phase's position in runs.last().
     sort_linear_by(spans.as_mut_slice(), |a, b| {
         b.phase.as_str().cmp(a.phase.as_str()).then_with(|| b.order.cmp(&a.order))
     });
     let mut unique: CompactVec<ParsedSpan> = CompactVec::new();
     while let Some(span) = spans.pop() {
-        if let Some(last) = unique.len().checked_sub(1)
-            && let Some(prev) = unique.get_mut_at(last)
-            && prev.phase.as_str() == span.phase.as_str()
+        if let Some(prev) = unique.as_mut_slice().last_mut()
+            .filter(|prev| prev.phase.as_str() == span.phase.as_str())
         {
-            prev.wall_ms = prev.wall_ms.max(span.wall_ms);
-            prev.cpu_ms = prev.cpu_ms.max(span.cpu_ms);
-            prev.cold_fast_leak |= span.cold_fast_leak;
+            if span.wall_ms > prev.wall_ms {
+                prev.group = span.group;
+                prev.wall_ms = span.wall_ms;
+                prev.cpu_ms = span.cpu_ms;
+                prev.cold_fast_leak = span.cold_fast_leak;
+            }
             span.free();
         } else {
             unique.push(span);
@@ -682,32 +696,34 @@ fn parse_main_phases_line(
         // Last whitespace-separated token is nanoseconds.
         let Some((name_part, num_part)) = s.rsplit_once(' ') else { continue };
         let name = name_part.trim();
-        let Some(ns) = parse_u64_strict(num_part.trim()) else { continue };
-        if ns == 0 || name.is_empty() {
-            continue;
+        if let Some(ns) = parse_u64_strict(num_part.trim())
+            .filter(|&ns| ns > 0 && !name.is_empty())
+        {
+            let wall_ms = count_f64(ns) / 1_000_000.0;
+            let cpu_ms = lookup_cpu_or_default(phase_cpu, name, wall_ms, beside_cpu_total);
+            let leak = lto_cold_fast_leak && (name.contains("lto") || name.contains("emit"));
+            push_span(spans, name, SpanGroup::Phase, wall_ms, cpu_ms, leak);
         }
-        let wall_ms = (ns as f64) / 1_000_000.0;
-        let cpu_ms = lookup_cpu_or_default(phase_cpu, name, wall_ms, beside_cpu_total);
-        let leak = lto_cold_fast_leak && (name.contains("lto") || name.contains("emit"));
-        push_span(spans, name, "phase", wall_ms, cpu_ms, leak);
     }
 }
 
 fn push_span(
     spans: &mut CompactVec<ParsedSpan>,
     phase: &str,
-    group: &'static str,
+    group: SpanGroup,
     wall_ms: f64,
     cpu_ms: f64,
     cold_fast_leak: bool,
 ) using alloc: Alloc<'_> {
-    let order = spans.len();
+    // Until sorting, spans are append-only. CompactVec has a u32 length, so
+    // the last stored index is at most u32::MAX - 1 and its successor fits.
+    let order = spans.as_slice().last().map_or(0, |prev| prev.order + 1);
     spans.push(ParsedSpan {
-        order,
         phase: CompactString::from_str(phase),
-        group,
         wall_ms,
         cpu_ms,
+        order,
+        group,
         cold_fast_leak,
     });
 }
@@ -730,14 +746,31 @@ fn lookup_cpu_or_default(
 }
 
 fn parse_meter_cpu_ms(metrics: &str) -> f64 {
+    // blaze_meter::Used writes comma-separated "<value> <unit> user/sys"
+    // counters. Other durations on the same line are e.g. filesystem calls.
+    if let Some(used) = metrics.trim_start().strip_prefix("used:") {
+        let mut total = 0.0;
+        for field in used.split(',') {
+            let mut words = field.split_whitespace();
+            if let (Some(value), Some(unit), Some("user" | "sys"), None) =
+                (words.next(), words.next(), words.next(), words.next())
+            {
+                if let Some(ms) = duration_parts_ms(value, unit) {
+                    total += ms;
+                }
+            }
+        }
+        return total;
+    }
+    // Older profiles put the label first and joined the value and unit.
     let mut total = 0.0_f64;
     let mut prev: Option<&str> = None;
     for tok in metrics.split_whitespace() {
         let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '·'));
-        if matches!(prev, Some("user" | "sys"))
-            && let Some(ms) = parse_duration_ms(clean)
-        {
-            total += ms;
+        if matches!(prev, Some("user" | "sys")) {
+            if let Some(ms) = parse_duration_ms(clean) {
+                total += ms;
+            }
         }
         prev = Some(clean);
     }
@@ -745,16 +778,18 @@ fn parse_meter_cpu_ms(metrics: &str) -> f64 {
 }
 
 fn parse_duration_ms(tok: &str) -> Option<f64> {
-    if let Some(s) = tok.strip_suffix("ns") {
-        parse_f64_plain(s).map(|v| v / 1_000_000.0)
-    } else if let Some(s) = tok.strip_suffix("us").or_else(|| tok.strip_suffix("µs")) {
-        parse_f64_plain(s).map(|v| v / 1_000.0)
-    } else if let Some(s) = tok.strip_suffix("ms") {
-        parse_f64_plain(s)
-    } else if let Some(s) = tok.strip_suffix('s') {
-        parse_f64_plain(s).map(|v| v * 1_000.0)
-    } else {
-        None
+    let (value, unit) = tok.split_at(tok.find(char::is_alphabetic)?);
+    duration_parts_ms(value, unit)
+}
+
+fn duration_parts_ms(value: &str, unit: &str) -> Option<f64> {
+    let n = parse_f64_plain(value)?;
+    match unit {
+        "ns" => Some(n / 1_000_000.0),
+        "us" | "µs" => Some(n / 1_000.0),
+        "ms" => Some(n),
+        "s" => Some(n * 1_000.0),
+        _ => None,
     }
 }
 
@@ -773,10 +808,10 @@ fn parse_kv_u64(line: &str, key: &str) -> Option<u64> {
 fn find_kv_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     for tok in line.split_whitespace() {
         let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
-        if let Some((k, v)) = clean.split_once('=')
-            && k == key
-        {
-            return Some(v);
+        if let Some((k, v)) = clean.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
         }
     }
     None
@@ -786,7 +821,7 @@ fn find_kv_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 // KPI Ledger (`runs.kpis(...)`) & BOCPD Changepoints + Pearl Stratification
 // ---------------------------------------------------------------------------
 
-/// Parse layered `tools/orc/kpis.tab` + `~/.blaze/orc/kpis.tab` into a typed [`TableValue`],
+/// Parse layered `tools/orc/kpis.tab` + local `orc/kpis.tab` into a typed [`TableValue`],
 /// optionally filtering by `crate_filter` (`-`/`_` normalized so `"blaze-cli"` matches `blaze_cli`).
 pub fn parse_kpis_table(
     ledger: &KpiLedger,
@@ -817,18 +852,30 @@ pub fn parse_kpis_table(
     }
     let mut rows: CompactVec<CompactVec<CellValue>> = CompactVec::new();
 
-    for source in [ledger.repo_tab.as_ref(), ledger.local_tab.as_ref()].into_iter().flatten() {
-        let trimmed = source.as_str().trim();
-        if trimmed.is_empty() {
+    for (path, source) in [
+        ("tools/orc/kpis.tab", ledger.repo_tab.as_ref()),
+        ("local orc/kpis.tab", ledger.local_tab.as_ref()),
+    ] {
+        let Some(source) = source else { continue };
+        if source.as_str().trim().is_empty() {
             continue;
         }
-        let parsed = match blaze_tab::read(trimmed.as_bytes(), blaze_tab::Limits::SHIPPED, alloc) {
+        // The table reader budgets repeated column keys against most_bytes.
+        // Use the actual bounded input and retain whitespace for error offsets.
+        let limits = blaze_tab::Limits {
+            most_bytes: source.len().min(blaze_tab::Limits::SHIPPED.most_bytes),
+            most_depth: 2,
+            ..blaze_tab::Limits::SHIPPED
+        };
+        let parsed = match blaze_tab::read(source.as_bytes(), limits, alloc) {
             Ok(v) => v,
-            Err(_) => {
+            Err(err) => {
                 TableValue::new(columns, rows).free();
-                return Err(CompactString::from_str(
-                    "failed to parse KPI ledger `kpis.tab` as valid blaze-tab",
-                ));
+                let detail = blaze_own::text::format(
+                    alloc,
+                    core::format_args!("failed to parse KPI ledger `{path}`: {err}"),
+                );
+                return Err(CompactString::from_str(detail.as_str()));
             }
         };
         let Value::List(entries) = &parsed else {
@@ -838,12 +885,45 @@ pub fn parse_kpis_table(
             ));
         };
         for item in entries.iter() {
-            let Value::Map(map) = item else { continue };
-            let crate_name = map_str(map, "crate").unwrap_or("");
-            if let Some(want) = crate_filter
-                && !ident_eq_norm(crate_name, want)
-            {
+            let Value::Map(map) = item else {
+                TableValue::new(columns, rows).free();
+                return Err(CompactString::from_str("KPI ledger row must be a map"));
+            };
+            let crate_name = match map_str(map, "crate") {
+                Some(name) => name,
+                None if map.get("crate").is_none() => "",
+                None => {
+                    TableValue::new(columns, rows).free();
+                    return Err(CompactString::from_str("invalid text KPI field crate"));
+                }
+            };
+            if crate_filter.is_some_and(|want| !ident_eq_norm(crate_name, want)) {
                 continue;
+            }
+            // Missing fields retain the defaults for older ledgers. Invalid fields never do.
+            for key in ["revision_id", "warm_vs_cold", "thermal"] {
+                if map.get(key).is_some() && map_str(map, key).is_none() {
+                    TableValue::new(columns, rows).free();
+                    let mut msg = CompactString::from_str("invalid text KPI field ");
+                    msg.push_str(key);
+                    return Err(msg);
+                }
+            }
+            for key in ["binary_bytes", "fsyncs", "inlines", "cores", "cpu_load_milli", "ts_epoch_s"] {
+                if map.get(key).is_some() && map_i64(map, key).is_none() {
+                    TableValue::new(columns, rows).free();
+                    let mut msg = CompactString::from_str("invalid integer KPI field ");
+                    msg.push_str(key);
+                    return Err(msg);
+                }
+            }
+            for key in ["cold_ms", "warm_ms", "inc_ms", "rss_mb", "parallelism", "brier_score"] {
+                if map.get(key).is_some() && map_f64(map, key).is_none() {
+                    TableValue::new(columns, rows).free();
+                    let mut msg = CompactString::from_str("invalid numeric KPI field ");
+                    msg.push_str(key);
+                    return Err(msg);
+                }
             }
             let rev = map_str(map, "revision_id").unwrap_or("");
             let cold_ms = map_f64(map, "cold_ms").unwrap_or(0.0);
@@ -866,15 +946,16 @@ pub fn parse_kpis_table(
             let mut row = CompactVec::with_capacity(cols.len());
             row.push(CellValue::Text(CompactString::from_str(rev)));
             row.push(CellValue::Text(CompactString::from_str(crate_name)));
-            row.push(CellValue::Float(round2(cold_ms)));
-            row.push(CellValue::Float(round2(warm_ms)));
-            row.push(CellValue::Float(round2(inc_ms)));
-            row.push(CellValue::Float(round2(rss_mb)));
+            // These samples feed changepoint detection, including sub-millisecond changes.
+            row.push(CellValue::Float(cold_ms));
+            row.push(CellValue::Float(warm_ms));
+            row.push(CellValue::Float(inc_ms));
+            row.push(CellValue::Float(rss_mb));
             row.push(CellValue::Int(binary_bytes));
             row.push(CellValue::Int(fsyncs));
             row.push(CellValue::Int(inlines));
-            row.push(CellValue::Float(round2(parallelism)));
-            row.push(CellValue::Float(round3(brier_score)));
+            row.push(CellValue::Float(parallelism));
+            row.push(CellValue::Float(brier_score));
             row.push(CellValue::Int(cores));
             row.push(CellValue::Int(cpu_load_milli));
             row.push(CellValue::Text(CompactString::from_str(warm_vs_cold)));
@@ -888,6 +969,138 @@ pub fn parse_kpis_table(
     let mut tbl = TableValue::new(columns, rows);
     tbl.push_plan_step("Scan(runs.kpis, cols=17)");
     Ok(tbl)
+}
+
+#[cfg(test)]
+#[test]
+fn cli_start_profile_reports_metered_cpu_and_jit_spans() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let telemetry = RunTelemetry {
+            logical_cores: 4,
+            profile_txt: Some(CompactString::from_str(
+                "phases       check 12000000 · in main 12000000 (ns)\n\
+                 phase used   check: used: 310 us user, 90 us sys, 0 waits\n",
+            )),
+            start_txt: Some(CompactString::from_str(
+                "phases       program_run 2000000000 · in main 2000000000 (ns)\n\
+                 phase used   program_run: used: 1.2 G instr, 1.1 s user, 20 ms sys, 17 stat 4 ms, 0 waits\n\
+                 run jit      need_rpcs=2 placed=1 found=0 made=1 make_ms=7 verify_ms=0 serve_ms=0 opt_hits=0 opt_promoted=0\n\
+                 run phases   pre_front_ms=0 jit_loop_ms=10 post_boot_image_ms=0\n",
+            )),
+        };
+        for granular in [false, true] {
+            let table = if granular {
+                parse_run_spans_table(&telemetry)
+            } else {
+                parse_run_last_table(&telemetry)
+            };
+            let Some(cpu) = table.col_index("cpu_ms") else { panic!("missing cpu_ms column") };
+            let Some(leak) = table.col_index("cold_fast_leak") else {
+                panic!("missing cold_fast_leak column");
+            };
+            for (phase, expected) in [("check", 0.4), ("program_run", 1120.0), ("run.jit_loop", 10.0)] {
+                let Some(row) = table.rows.iter()
+                    .find(|row| cell_text(row.as_slice().first()) == Some(phase))
+                else {
+                    panic!("missing CLI phase {phase}");
+                };
+                assert_eq!(cell_as_f64(row.as_slice().get(cpu)), Some(expected));
+                assert!(matches!(&row[leak], CellValue::Bool(v) if *v == (phase == "run.jit_loop")));
+            }
+            let has_make = table.rows.iter()
+                .any(|row| cell_text(row.as_slice().first()) == Some("jit.make"));
+            assert_eq!(has_make, granular);
+            table.free();
+        }
+        telemetry.free();
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_phases_keep_cpu_and_leak_from_the_longest_span() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let telemetry = RunTelemetry {
+            logical_cores: 4,
+            profile_txt: Some(CompactString::from_str(
+                "phases lto 10000000 · emit 20000000 (ns)\n\
+                 phase used lto: used: 30 ms user, 0 ms sys\n\
+                 lto phases hot_opt=0 cold_fast=1\n",
+            )),
+            start_txt: Some(CompactString::from_str(
+                "phases lto 20000000 · emit 10000000 (ns)\n\
+                 phase used lto: used: 5 ms user, 0 ms sys\n",
+            )),
+        };
+        let spans = parse_all_spans(&telemetry, false);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].phase.as_str(), "lto");
+        assert_eq!((spans[0].wall_ms, spans[0].cpu_ms), (20.0, 5.0));
+        assert!(!spans[0].cold_fast_leak);
+        assert_eq!(spans[1].phase.as_str(), "emit");
+        assert_eq!(spans[1].wall_ms, 20.0);
+        assert!(spans[1].cold_fast_leak);
+        spans.drop_with_alloc_elems(alloc);
+        telemetry.free();
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn kpi_ledger_preserves_tab_errors_and_bounds_expanded_keys() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut repeated = CompactString::from_str("[[");
+        for _ in 0..1024 {
+            repeated.push('x');
+        }
+        repeated.push_str("];");
+        for _ in 0..70 {
+            repeated.push_str(" [1]");
+        }
+        repeated.push(']');
+        for (text, cause) in [
+            ("\n[[crate crate]; [a b]]", "duplicate column name"),
+            (repeated.as_str(), "expanded keys"),
+        ] {
+            let ledger = KpiLedger {
+                repo_tab: Some(CompactString::from_str("[[crate]; [app]]")),
+                local_tab: Some(CompactString::from_str(text)),
+            };
+            let Err(error) = parse_kpis_table(&ledger, None).map(|table| table.free()) else {
+                panic!("accepted invalid local KPI ledger: {text}");
+            };
+            assert!(error.as_str().contains("local orc/kpis.tab"));
+            assert!(error.as_str().contains(cause));
+            assert!(error.as_str().contains("at byte"));
+            if text.starts_with('\n') {
+                assert!(error.as_str().contains("(2:"));
+            }
+            error.free();
+            ledger.free();
+        }
+        repeated.free();
+    }
+    counting.assert_empty();
 }
 
 #[derive(Clone, Copy)]
@@ -941,9 +1154,15 @@ pub fn detect_changepoints_table(
     let stratum_idx = tb.col_index("stratum");
 
     let n = tb.rows.len();
-    let mut values = CompactVec::with_capacity(n);
+    let mut values = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
     for r in tb.rows.iter() {
-        values.push(finite_or(cell_as_f64(r.as_slice().get(val_idx)).unwrap_or(0.0), 0.0));
+        let Some(value) = cell_as_f64(r.as_slice().get(val_idx)) else {
+            values.free();
+            return Err(CompactString::from_str(
+                "`.changepoints` requires finite numeric values exactly representable as f64",
+            ));
+        };
+        values.push(value);
     }
 
     let (mu_init, sigma_init) = baseline_scale(values.as_slice());
@@ -954,12 +1173,12 @@ pub fn detect_changepoints_table(
     params.push(NigParams::PRIOR);
 
     // Each posterior contributes only to the four most recent candidate positions.
-    let mut p_cps = CompactVec::from_elem(0.0_f64, n);
-    let mut map_lengths = CompactVec::with_capacity(n);
+    let mut p_cps = CompactVec::new();
+    let mut map_lengths = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
 
     for (i, &raw_x) in values.iter().enumerate() {
         let z = (raw_x - mu_init) / sigma_init;
-        let mut log_preds = CompactVec::with_capacity(params.len());
+        let mut log_preds = CompactVec::with_capacity(params.len().min(BOCPD_MAX_RUN_LEN));
         let mut max_lp = f64::NEG_INFINITY;
         for p in params.iter() {
             let lp = p.predictive_log_pdf(z);
@@ -969,7 +1188,9 @@ pub fn detect_changepoints_table(
             log_preds.push(lp);
         }
 
-        let mut growth = CompactVec::with_capacity(run_probs.len() + 1);
+        let mut growth = CompactVec::with_capacity(
+            run_probs.len().saturating_add(1).min(BOCPD_MAX_RUN_LEN),
+        );
         growth.push(0.0_f64);
         let mut cp_mass = 0.0_f64;
         for (r, (&prob, &lp)) in run_probs.iter().zip(log_preds.iter()).enumerate() {
@@ -981,7 +1202,9 @@ pub fn detect_changepoints_table(
             }
         }
         log_preds.free();
-        growth.as_mut_slice()[0] = cp_mass;
+        if let Some(first) = growth.as_mut_slice().first_mut() {
+            *first = cp_mass;
+        }
 
         let mut norm = 0.0_f64;
         for &g in growth.iter() {
@@ -995,7 +1218,9 @@ pub fn detect_changepoints_table(
             for g in growth.as_mut_slice() {
                 *g = 0.0;
             }
-            growth.as_mut_slice()[0] = 1.0;
+            if let Some(first) = growth.as_mut_slice().first_mut() {
+                *first = 1.0;
+            }
         }
 
         let mut map_rl = 0usize;
@@ -1008,15 +1233,15 @@ pub fn detect_changepoints_table(
         }
         map_lengths.push(map_rl);
 
-        for (k, &mass) in growth.iter().take(i.min(4)).enumerate() {
-            let peak = &mut p_cps.as_mut_slice()[i - k];
+        p_cps.push(0.0_f64);
+        for (peak, &mass) in p_cps.as_mut_slice().iter_mut().rev().zip(growth.iter()).take(i.min(4)) {
             *peak = (*peak).max(mass);
         }
 
-        let mut next_params = CompactVec::with_capacity(growth.len());
+        let mut next_params = CompactVec::with_capacity(growth.len().min(BOCPD_MAX_RUN_LEN));
         next_params.push(NigParams::PRIOR);
         let keep_p = params.len().min(BOCPD_MAX_RUN_LEN - 1);
-        for p in &params.as_slice()[..keep_p] {
+        for p in params.iter().take(keep_p) {
             next_params.push(p.update(z));
         }
         run_probs.free();
@@ -1053,44 +1278,58 @@ pub fn detect_changepoints_table(
     let mut overall = Split::default();
     // Save right-hand sums before each observation enters a suffix. Subtracting a
     // large prefix from a running total can erase the remaining small samples.
-    let mut suffixes = CompactVec::with_capacity(n);
+    let mut suffixes = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
     for (i, &value) in values.iter().enumerate().rev() {
         let key = stratum_at(tb, stratum_idx, i);
-        if !strata.contains_key(key) {
-            let _ = strata.insert(key, Split::default());
+        if let Some(group) = strata.get_mut(key) {
+            suffixes.push((group.right_sum, overall.right_sum));
+            group.add_right(value);
+        } else {
+            let mut group = Split::default();
+            suffixes.push((group.right_sum, overall.right_sum));
+            group.add_right(value);
+            let _ = strata.insert(key, group);
         }
-        let group = strata.get_mut(key).expect("inserted stratum");
-        suffixes.push((group.right_sum, overall.right_sum));
-        group.add_right(value);
         overall.add_right(value);
     }
     let mut total_shared = 0usize;
     let mut weighted_sum = 0.0_f64;
-    let mut rows = CompactVec::with_capacity(n);
-    for i in 0..n {
-        let rev = rev_idx.and_then(|ci| cell_text(tb.rows[i].as_slice().get(ci))).unwrap_or("");
-        let krate = crate_idx.and_then(|ci| cell_text(tb.rows[i].as_slice().get(ci))).unwrap_or("");
+    let mut rows = CompactVec::with_capacity(n.min(crate::MAX_PREALLOC));
+    let mut previous: Option<(&str, f64)> = None;
+    for (i, (((source, &value), &run_length), &probability)) in tb.rows.iter()
+        .zip(values.iter()).zip(map_lengths.iter()).zip(p_cps.iter()).enumerate()
+    {
+        let rev = rev_idx.and_then(|ci| cell_text(source.as_slice().get(ci))).unwrap_or("");
+        let krate = crate_idx.and_then(|ci| cell_text(source.as_slice().get(ci))).unwrap_or("");
         let stratum = stratum_at(tb, stratum_idx, i);
 
-        let is_alert = p_cps[i] >= BOCPD_ALERT_THRESHOLD
-            && p_cps.as_slice()[i.saturating_sub(2)..i.saturating_add(3).min(n)]
-                .iter().all(|&other| other <= p_cps[i]);
-        let (raw_delta, adjusted_delta, confounded) = if i > 0 {
-            let key = stratum_at(tb, stratum_idx, i - 1);
-            let group = strata.get_mut(key).expect("counted stratum");
+        let is_alert = probability >= BOCPD_ALERT_THRESHOLD
+            && p_cps.as_slice().get(i.saturating_sub(2)..i.saturating_add(3).min(n))
+                .is_some_and(|window| window.iter().all(|&other| other <= probability));
+        let (raw_delta, adjusted_delta, confounded) = if let Some((key, last)) = previous {
+            let (Some(group), Some((group_suffix, overall_suffix))) =
+                (strata.get_mut(key), suffixes.pop())
+            else {
+                TableValue::new(columns, rows).free();
+                suffixes.free();
+                strata.free();
+                p_cps.free();
+                map_lengths.free();
+                values.free();
+                return Err(CompactString::from_str("`.changepoints`: missing counted stratum"));
+            };
             if group.shared() {
                 total_shared -= group.len();
-                weighted_sum -= group.len() as f64 * group.delta();
+                weighted_sum -= count_f64(group.len()) * group.delta();
                 if total_shared == 0 {
                     weighted_sum = 0.0;
                 }
             }
-            let (group_suffix, overall_suffix) = suffixes[n - i];
-            group.advance(values[i - 1], group_suffix);
-            overall.advance(values[i - 1], overall_suffix);
+            group.advance(last, group_suffix);
+            overall.advance(last, overall_suffix);
             if group.shared() {
                 total_shared += group.len();
-                weighted_sum += group.len() as f64 * group.delta();
+                weighted_sum += count_f64(group.len()) * group.delta();
             }
             pearl_backdoor_split(&overall, total_shared, weighted_sum)
         } else {
@@ -1098,13 +1337,14 @@ pub fn detect_changepoints_table(
         };
 
         let mut row = CompactVec::with_capacity(cols.len());
-        row.push(CellValue::Int(i as i64));
+        previous = Some((stratum, value));
+        row.push(CellValue::Int(i64::try_from(i).unwrap_or(i64::MAX)));
         row.push(CellValue::Text(CompactString::from_str(rev)));
         row.push(CellValue::Text(CompactString::from_str(krate)));
         row.push(CellValue::Text(CompactString::from_str(metric)));
-        row.push(CellValue::Float(round2(values[i])));
-        row.push(CellValue::Int(map_lengths[i] as i64));
-        row.push(CellValue::Float(round3(p_cps[i])));
+        row.push(CellValue::Float(value));
+        row.push(CellValue::Int(i64::try_from(run_length).unwrap_or(i64::MAX)));
+        row.push(CellValue::Float(round3(probability)));
         row.push(CellValue::Bool(is_alert));
         row.push(CellValue::Text(CompactString::from_str(stratum)));
         row.push(CellValue::Float(round2(raw_delta)));
@@ -1126,7 +1366,8 @@ pub fn detect_changepoints_table(
 }
 
 fn stratum_at(tb: &TableValue, column: Option<usize>, index: usize) -> &str {
-    column.and_then(|ci| cell_text(tb.rows[index].as_slice().get(ci))).unwrap_or("default")
+    tb.rows.as_slice().get(index)
+        .and_then(|row| cell_text(row.as_slice().get(column?))).unwrap_or("default")
 }
 
 fn cell_text(cell: Option<&CellValue>) -> Option<&str> {
@@ -1167,7 +1408,7 @@ impl Split {
     }
 
     fn delta(&self) -> f64 {
-        self.right_sum / self.right as f64 - self.left_sum / self.left as f64
+        self.right_sum / count_f64(self.right) - self.left_sum / count_f64(self.left)
     }
 }
 
@@ -1177,10 +1418,10 @@ fn pearl_backdoor_split(
     total_shared: usize,
     weighted_sum: f64,
 ) -> (f64, f64, bool) {
-    let mean_a = overall.left_sum / overall.left as f64;
+    let mean_a = overall.left_sum / count_f64(overall.left);
     let raw_diff = overall.delta();
     let adjusted_diff = if total_shared > 0 {
-        weighted_sum / (total_shared as f64)
+        weighted_sum / count_f64(total_shared)
     } else {
         0.0
     };
@@ -1223,8 +1464,10 @@ fn changepoints_weight_only_shared_strata() {
                 panic!("expected changepoint table");
             }
         };
-        let raw = result.col_index("raw_delta").expect("raw_delta");
-        let adjusted = result.col_index("adjusted_delta").expect("adjusted_delta");
+        let Some(raw) = result.col_index("raw_delta") else { panic!("missing raw_delta column") };
+        let Some(adjusted) = result.col_index("adjusted_delta") else {
+            panic!("missing adjusted_delta column");
+        };
         let expected = [(0.0, 0.0), (8.67, 2.0), (3.0, 3.0), (10.0, 4.0)];
         assert_eq!(result.rows.len(), expected.len());
         for (row, (before, after)) in result.rows.iter().zip(expected) {
@@ -1237,14 +1480,14 @@ fn changepoints_weight_only_shared_strata() {
 
 fn baseline_scale(values: &[f64]) -> (f64, f64) {
     let prefix_len = values.len().min(10);
-    let prefix = &values[..prefix_len];
+    let prefix = values.get(..prefix_len).unwrap_or(values);
     let mean = mean_slice(prefix);
     let mut sum_sq = 0.0_f64;
     for &v in prefix {
         let d = v - mean;
         sum_sq += d * d;
     }
-    let var = if prefix_len > 1 { sum_sq / ((prefix_len - 1) as f64) } else { 0.0 };
+    let var = if prefix_len > 1 { sum_sq / count_f64(prefix_len - 1) } else { 0.0 };
     let std = no_std_sqrt(var.max(0.0));
     let floor = (mean.abs() * 0.02).max(1e-3);
     (mean, std.max(floor))
@@ -1282,14 +1525,17 @@ pub fn analyze_ab_table(
 
     let n = samples.len();
     let mut schedule = CompactString::new();
-    let mut a_vals = CompactVec::with_capacity(n);
-    let mut b_vals = CompactVec::with_capacity(n);
-    let mut diffs = CompactVec::with_capacity(n);
+    let mut a_vals = CompactVec::with_capacity(n.min(MAX_AB_PAIRS));
+    let mut b_vals = CompactVec::with_capacity(n.min(MAX_AB_PAIRS));
+    let mut diffs = CompactVec::with_capacity(n.min(MAX_AB_PAIRS));
     for (i, s) in samples.iter().enumerate() {
         if i > 0 {
             schedule.push(',');
         }
-        push_i64(&mut schedule, s.pair_index as i64);
+        crate::session::push_u64(
+            &mut schedule,
+            u64::try_from(s.pair_index).unwrap_or(u64::MAX),
+        );
         schedule.push_str(if s.order_ab { ":AB" } else { ":BA" });
         let a = finite_or(s.a_wall_ms, 0.0);
         let b = finite_or(s.b_wall_ms, 0.0);
@@ -1305,7 +1551,7 @@ pub fn analyze_ab_table(
     let (bf10, ci_lo, ci_hi) = if n == 0 {
         (1.0, 0.0, 0.0)
     } else {
-        let nf = n as f64;
+        let nf = count_f64(n);
         let mut sq = 0.0_f64;
         for &d in diffs.iter() {
             let delta = d - mean_shift;
@@ -1348,7 +1594,7 @@ pub fn analyze_ab_table(
     row.push(CellValue::Text(CompactString::from_str(req.rev_a.as_str())));
     row.push(CellValue::Text(CompactString::from_str(req.rev_b.as_str())));
     row.push(CellValue::Text(CompactString::from_str(req.cmd.as_str())));
-    row.push(CellValue::Int(n as i64));
+    row.push(CellValue::Int(i64::try_from(n).unwrap_or(i64::MAX)));
     row.push(CellValue::Text(schedule));
     row.push(CellValue::Float(round2(mean_a)));
     row.push(CellValue::Float(round2(mean_b)));
@@ -1365,12 +1611,16 @@ pub fn analyze_ab_table(
     tbl
 }
 
+fn usize_to_u128(n: usize) -> u128 {
+    u128::try_from(n).unwrap_or(u128::MAX)
+}
+
 fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
     if diffs.is_empty() {
         return 0.0;
     }
     diffs.sort_unstable_by(f64::total_cmp);
-    let n = diffs.len() as u64;
+    let n = usize_to_u128(diffs.len());
     let count = n * (n + 1) / 2;
     let upper = walsh_at(diffs, count / 2);
     if count % 2 == 1 {
@@ -1382,26 +1632,30 @@ fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
 
 /// Select a zero-based rank without allocating the triangular matrix of Walsh averages.
 /// Ordered bit keys reproduce total_cmp, including the distinction between signed zeros.
-fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
+fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
     const SIGN: u64 = 1 << 63;
     let decode = |key: u64| f64::from_bits(if key < SIGN { !key } else { key ^ SIGN });
 
     // Subtracting two finite samples can overflow. Isolate opposite infinities,
     // whose NaN average would break monotonicity in the negative-infinity rows.
-    let neg = sorted.partition_point(|&x| x == f64::NEG_INFINITY) as u64;
-    let pos = (sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY)) as u64;
-    let neg_rows = neg * (2 * sorted.len() as u64 + 1 - neg) / 2;
+    let first_non_neg_inf = sorted.partition_point(|&x| x == f64::NEG_INFINITY);
+    let neg = usize_to_u128(first_non_neg_inf);
+    let pos = usize_to_u128(sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY));
+    let neg_rows = neg * (2 * usize_to_u128(sorted.len()) + 1 - neg) / 2;
     let mut lo = 0_u64;
     let mut hi = u64::MAX;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let pivot = decode(mid);
-        let mut count = 0_u64;
+        let mut count = 0_u128;
         if f64::NEG_INFINITY.total_cmp(&pivot) != Ordering::Greater {
             count += neg_rows - neg * pos;
         }
         if neg > 0 && pos > 0 {
-            let nan = 0.5 * (sorted[0] + sorted[sorted.len() - 1]);
+            let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+                return f64::NAN;
+            };
+            let nan = 0.5 * (first + last);
             if nan.total_cmp(&pivot) != Ordering::Greater {
                 count += neg * pos;
             }
@@ -1410,14 +1664,16 @@ fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
         // As the row increases, the last qualifying column can only move left.
         // Each probe visits at most n rows and decrements end at most n times.
         let mut end = sorted.len();
-        for i in neg as usize..sorted.len() {
-            while end > i && (0.5 * (sorted[i] + sorted[end - 1])).total_cmp(&pivot).is_gt() {
+        for (i, &left) in sorted.iter().enumerate().skip(first_non_neg_inf) {
+            while end > i && sorted.get(end - 1)
+                .is_some_and(|&right| (0.5 * (left + right)).total_cmp(&pivot).is_gt())
+            {
                 end -= 1;
             }
             if end <= i {
                 break;
             }
-            count += (end - i) as u64;
+            count += usize_to_u128(end - i);
         }
         if count > rank {
             hi = mid;
@@ -1433,7 +1689,7 @@ fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
 fn walsh_ranks_match_sorted_pair_averages() {
     let expected = [1.0, 1.5, 2.0, 5.5, 6.0, 10.0];
     for (rank, &average) in expected.iter().enumerate() {
-        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], rank as u64), average);
+        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], usize_to_u128(rank)), average);
     }
     assert_eq!(hodges_lehmann(&mut []), 0.0);
     assert_eq!(hodges_lehmann(&mut [10.0, 1.0, 2.0]), 3.75);
@@ -1451,6 +1707,13 @@ fn finite_or(v: f64, fallback: f64) -> f64 {
     if v.is_finite() { v } else { fallback }
 }
 
+fn count_f64(n: impl TryInto<u64>) -> f64 {
+    // Each half is exact. Round only the final sum, preserving large profile spans.
+    let [a, b, c, d, e, f, g, h] = n.try_into().unwrap_or(u64::MAX).to_le_bytes();
+    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+        + f64::from(u32::from_le_bytes([a, b, c, d]))
+}
+
 fn mean_slice(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
@@ -1459,41 +1722,27 @@ fn mean_slice(xs: &[f64]) -> f64 {
     for &x in xs {
         sum += x;
     }
-    sum / (xs.len() as f64)
+    sum / count_f64(xs.len())
 }
 
 #[inline]
 fn round2(v: f64) -> f64 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    let scaled = v * 100.0;
-    if scaled.abs() > 1e15 {
-        return v;
-    }
-    let rounded = if scaled >= 0.0 {
-        (scaled + 0.5) as i64 as f64
-    } else {
-        (scaled - 0.5) as i64 as f64
-    };
-    rounded / 100.0
+    round_scaled(v, 100.0)
 }
 
 #[inline]
 fn round3(v: f64) -> f64 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    let scaled = v * 1000.0;
-    if scaled.abs() > 1e15 {
+    round_scaled(v, 1000.0)
+}
+
+fn round_scaled(v: f64, scale: f64) -> f64 {
+    let scaled = v * scale;
+    if !scaled.is_finite() || scaled.abs() > 1e15 {
         return v;
     }
-    let rounded = if scaled >= 0.0 {
-        (scaled + 0.5) as i64 as f64
-    } else {
-        (scaled - 0.5) as i64 as f64
-    };
-    rounded / 1000.0
+    trunc_i64(if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 })
+        .and_then(|n| Int::from_i64(n).as_f64_exact())
+        .map_or(v, |rounded| rounded / scale)
 }
 
 /// Pure `#![no_std]` IEEE-754 square root via bit-level initial guess + 6 Newton-Raphson steps.
@@ -1514,7 +1763,7 @@ fn no_std_ln(x: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     let bits = x.to_bits();
-    let mut e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mut e = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0x7ff) - 1023;
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     if m > core::f64::consts::SQRT_2 {
         m *= 0.5;
@@ -1530,7 +1779,7 @@ fn no_std_ln(x: f64) -> f64 {
         sum += term / k;
         k += 2.0;
     }
-    2.0 * sum + (e as f64) * LN_2
+    2.0 * sum + f64::from(e) * LN_2
 }
 
 /// Pure `#![no_std]` exponential via range reduction `x = k*ln(2) + r` + degree-14 Taylor series.
@@ -1540,15 +1789,16 @@ fn no_std_exp(x: f64) -> f64 {
     }
     let xc = x.clamp(-700.0, 700.0);
     let kf = xc / LN_2;
-    let k = if kf >= 0.0 { (kf + 0.5) as i32 } else { (kf - 0.5) as i32 };
-    let r = xc - (k as f64) * LN_2;
+    let rounded = trunc_i64(if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 }).unwrap_or(0);
+    let k = i32::try_from(rounded.clamp(-1022, 1023)).unwrap_or(0);
+    let r = xc - f64::from(k) * LN_2;
     let mut term = 1.0_f64;
     let mut sum = 1.0_f64;
     for i in 1..=14 {
-        term *= r / (i as f64);
+        term *= r / f64::from(i);
         sum += term;
     }
-    let pow2 = f64::from_bits(((k + 1023) as u64) << 52);
+    let pow2 = f64::from_bits(u64::try_from(k + 1023).unwrap_or(1023) << 52);
     sum * pow2
 }
 
@@ -1567,9 +1817,9 @@ fn ln_gamma(z: f64) -> f64 {
     ];
     let z = z.max(1e-9);
     let zm1 = z - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        x += c / (zm1 + i as f64);
+    let [mut x, rest @ ..] = COEFFS;
+    for (i, c) in (1..).zip(rest) {
+        x += c / (zm1 + f64::from(i));
     }
     let t = zm1 + 7.5;
     0.5 * no_std_ln(2.0 * PI) + (zm1 + 0.5) * no_std_ln(t) - t + no_std_ln(x)
@@ -1590,8 +1840,8 @@ fn student_t_log_pdf(x: f64, nu: f64, mu: f64, scale: f64) -> f64 {
 
 fn cell_as_f64(cell: Option<&CellValue>) -> Option<f64> {
     match cell? {
-        CellValue::Int(n) => Some(*n as f64),
-        CellValue::Float(f) => Some(*f),
+        CellValue::Int(n) => Int::from_i64(*n).as_f64_exact(),
+        CellValue::Float(f) => f.is_finite().then_some(*f),
         CellValue::Null | CellValue::Bool(_) | CellValue::Text(_) | CellValue::List(_) => None,
     }
 }
@@ -1632,18 +1882,16 @@ fn map_str<'a, A: Allocator>(map: &'a blaze_data::Map<A>, key: &str) -> Option<&
 }
 
 fn map_f64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<f64> {
-    match map.get(key)? {
-        Value::Float(f) => Some(*f),
-        Value::Int(n) => n.as_i64().map(|v| v as f64),
-        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
-        | Value::List(_) | Value::Map(_) => None,
-    }
+    map.get(key)?.as_f64().filter(|v| v.is_finite())
 }
 
 fn map_i64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<i64> {
     match map.get(key)? {
         Value::Int(n) => n.as_i64(),
-        Value::Float(f) => Some(*f as i64),
+        Value::Float(f) => {
+            let n = trunc_i64(*f)?;
+            (Int::from_i64(n).as_f64_exact() == Some(*f)).then_some(n)
+        }
         Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
         | Value::List(_) | Value::Map(_) => None,
     }

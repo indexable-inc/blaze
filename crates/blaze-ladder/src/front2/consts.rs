@@ -8,10 +8,10 @@
 //! A called fn is what its signature and the names library say ([`FnKind`]): a tuple ctor from
 //! the store's ctor rows; a fn `#[lang]` names as one of core's panic entries is `Panic`; a fn
 //! marked `#[rustc_intrinsic]` is `Intrinsic(Which::named(name))` (an unknown name is
-//! [`ConstFail::UnknownIntrinsic`] naming it); a `const fn` is interpreted from its checked
-//! body; any other fn is `NotConst`. A trait's fn is not selected here: [`ConstWorld::resolve`]
-//! answers `None` for it and the evaluation refuses, naming it. A trait's associated CONSTANT
-//! at ground arguments is selected by the checker's solver (const_select.rs, through
+//! [`ConstFail::UnknownIntrinsic`] naming it). For ordinary functions the caller's edition
+//! selects explicit const qualification or the callee's effect and capability bounds.
+//! [`ConstWorld::resolve`] selects trait functions and associated constants at ground
+//! arguments through the checker's solver (const_select.rs, through
 //! `blaze_typeck::resolve_instance`: the impl's definition at the impl's arguments, or the
 //! trait's default); what that selection needs made is made and the step evaluated again.
 //! An ADT's layout (`size_of::<S>()`) reads the store's row of the ADT ([`LayoutFacts::adt`]);
@@ -19,6 +19,7 @@
 //! layout.
 
 use std::alloc::Global;
+use std::borrow::Cow;
 use std::boxed::Box;
 use std::format;
 use std::string::String;
@@ -29,6 +30,8 @@ use blaze_consteval::{
     ValidRange,
 };
 use blaze_consteval::{Answer, Codes, Limits, Need, RecordKey, value_of};
+use blaze_driver::diag_witness::Witness;
+use blaze_driver::world_hooks::ConstCallDecision;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
@@ -82,7 +85,7 @@ pub(super) fn primitive_bits(text: &str, ty: tc::PNode) -> Option<u128> {
     let Some((at, _)) = text.bytes().enumerate().skip(1).find(|&(_, b)| b"+-*/%<>&|^".contains(&b)) else {
         return integer_operand(text, ty);
     };
-    let (left, rest) = text.split_at(at);
+    let (left, rest) = (text.get(..at)?, text.get(at..)?);
     let (op, len) = match rest.as_bytes() {
         [b'<', b'<', ..] => (BinOp::Shl, 2),
         [b'>', b'>', ..] => (BinOp::Shr, 2),
@@ -96,7 +99,7 @@ pub(super) fn primitive_bits(text: &str, ty: tc::PNode) -> Option<u128> {
         [b'^', ..] => (BinOp::BitXor, 1),
         _ => return None,
     };
-    let right = ungroup(&rest[len..]);
+    let right = ungroup(rest.get(len..)?);
     let rhs = if matches!(op, BinOp::Shl | BinOp::Shr) {
         integer_suffix(right).unwrap_or(PNode::Int(tc::IntTy::I32))
     } else {
@@ -191,7 +194,7 @@ fn integer_operand(text: &str, ty: tc::PNode) -> Option<u128> {
     let (bits, signed) = int_info(ty)?;
     let neg = text.starts_with('-');
     let invert = text.starts_with('!');
-    let literal = if neg || invert { ungroup(&text[1..]) } else { text };
+    let literal = if neg || invert { ungroup(text.get(1..)?) } else { text };
     if !literal.as_bytes().first()?.is_ascii_digit() || integer_suffix(literal).is_some_and(|suffix| suffix != ty) {
         return None;
     }
@@ -261,6 +264,8 @@ pub enum ConstFail {
     MissingRecord { item: ItemKey, key: RecordKey },
     /// A fn marked `#[rustc_intrinsic]` whose name blaze's intrinsics table does not hold.
     UnknownIntrinsic { item: ItemKey, name: Box<str> },
+    /// Failed `?` in a constant, retaining the payload and item-relative span.
+    Try(blaze_air::const_eval_seam::ConstTryFailure),
     /// The evaluator refused (a cycle of constants included): its error names the constant.
     Eval(Box<str>),
     /// The needs did not settle in [`MOST_STEPS`]; `last` is the need being met then.
@@ -320,6 +325,8 @@ pub enum ConstFail {
     /// `const` (the Reference, "Constant evaluation": a call in a constant context is of a
     /// const fn or a tuple constructor).
     NotConstFn { callee: ItemKey, shown: Box<str> },
+    /// A caller-specific refusal, including explicit const fns with host authority.
+    Purity { callee: ItemKey, shown: Box<str>, decision: ConstCallDecision },
     /// A call of `callee` (`shown`: its path) carrying `#[rustc_const_unstable(feature = ..)]`
     /// without the caller enabling that feature.
     UnstableConstFn { callee: ItemKey, shown: Box<str>, feature: Box<str> },
@@ -352,7 +359,13 @@ impl ConstFail {
             Self::Body { error, .. } => body_infra_head_error(error),
             Self::Check { error, .. } => check_infra_head_error(error),
             Self::Spelling { why, .. } => why_infra_head_error(why),
-            _ => None,
+            Self::QPathKey { clash, .. } if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(super::heads::HeadError::key(clash.clone())),
+            Self::Diag { .. } | Self::Literal { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..) | Self::Try(..)
+            | Self::Steps { .. } | Self::Nested { .. } | Self::NotUsize { .. } | Self::TooManyLengths { .. } | Self::AdtRow { .. }
+            | Self::TraitConstNoSelf { .. } | Self::NoImplConst { .. } | Self::NoTraitConst { .. } | Self::QPathType { .. }
+            | Self::QPathCycle { .. } | Self::QPathDepth { .. } | Self::QPathKey { .. } | Self::NotConstBlock { .. }
+            | Self::NotPromoted { .. } | Self::Projection { .. } | Self::SelectConst { .. } | Self::NotConstFn { .. }
+            | Self::Purity { .. } | Self::UnstableConstFn { .. } | Self::FnFact { .. } | Self::Cycle { .. } => None,
         }
     }
 
@@ -400,6 +413,16 @@ impl core::fmt::Display for ConstFail {
             ConstFail::MissingRecord { item, key } => write!(f, "constant {item:?} settled with missing value record {key:?}"),
             ConstFail::UnknownIntrinsic { item, name } => write!(f, "fn {item:?} is the intrinsic `{name}`, which blaze's intrinsics table does not hold"),
             ConstFail::Eval(e) => write!(f, "{e}"),
+            ConstFail::Try(failure) => write!(f, "{}", Witness::TryFailure(failure)),
+            ConstFail::Purity { shown, decision, .. } => {
+                write!(f, "a call of {shown}: ")?;
+                match decision {
+                    ConstCallDecision::Evaluated(verdict) => write!(f, "{}", Witness::Purity(*verdict)),
+                    ConstCallDecision::Malformed(error) => write!(f, "malformed effect row ({error:?})"),
+                    ConstCallDecision::UnsafeUnmarked => f.write_str("an unsafe function cannot be inferred const"),
+                    ConstCallDecision::OpenRow => f.write_str("an open effect row cannot certify const evaluation"),
+                }
+            }
             ConstFail::Steps { item, last } => write!(f, "constant {item:?}: its needs did not settle in {MOST_STEPS} steps; the last: {last:?}"),
             ConstFail::Nested { item, shown } => write!(f, "constant {item:?} ({shown}): an array length needs it while another constant is evaluated"),
             ConstFail::NotUsize { item } => write!(f, "constant {item:?}: an array length's value is not a `usize` of 64 bits"),
@@ -411,6 +434,7 @@ impl core::fmt::Display for ConstFail {
             ConstFail::QPathType { constant } => write!(f, "the trait's constant {constant:?}: a qualified path in a head has a value only at `bool`, `char` or an integer type of at most 16 bytes"),
             ConstFail::QPathCycle { need } => write!(f, "the qualified constant {need:?} needs itself: an impl header of its own selection writes it"),
             ConstFail::QPathDepth { need, most } => write!(f, "the qualified constant {need:?}: more than {most} are answered inside one another"),
+            ConstFail::QPathKey { need, clash } if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => write!(f, "the qualified constant {need:?}: {clash}"),
             ConstFail::QPathKey { need, clash } => write!(f, "the qualified constant {need:?}: two origins under one checker key: {clash:?}"),
             ConstFail::NotConstBlock { owner, block } => write!(f, "fn {owner:?}: expression {} of its body as the evaluator lowered it is not a `const {{ .. }}` block", block.0),
             ConstFail::NotPromoted { owner, borrow } => write!(f, "fn {owner:?}: expression {} of its body as the evaluator lowered and checked it is not a promoted borrow (`&operand` in `Checked::promoted`)", borrow.0),
@@ -471,16 +495,19 @@ pub(super) fn head_infra_error(error: &super::heads::HeadError) -> Option<super:
     match error {
         HeadError::NoText(k) => Some(HeadError::NoText(*k)),
         HeadError::Cfg(k) => Some(HeadError::Cfg(*k)),
-        HeadError::Filed { want, at, what } => Some(HeadError::Filed { want: *want, at: *at, what }),
+        HeadError::Filed { location, what } => Some(HeadError::filed(location.0, location.1, what)),
         HeadError::Item(_, why) => why_infra_head_error(why),
-        _ => None,
+        HeadError::Key(clash) if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(HeadError::Key(clash.clone())),
+        HeadError::NotAHead(..) | HeadError::Cycle(..) | HeadError::NeedMade { .. } | HeadError::Key(..) | HeadError::Seed { .. } => None,
     }
 }
 
 pub(super) fn why_infra_head_error(why: &Why) -> Option<super::heads::HeadError> {
     match why {
         Why::Resolve(crate::resolve::ResolveError::NoText { key }, _) => Some(super::heads::HeadError::NoText(*key)),
-        _ => None,
+        Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
+        | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
+        | Why::ConstPath(..) | Why::NeedConst(..) | Why::Regions(..) => None,
     }
 }
 
@@ -494,7 +521,9 @@ pub(super) fn body_infra_head_error(error: &BodyError) -> Option<super::heads::H
         BodyError::Convert { why: Some(why), .. } => why_infra_head_error(why),
         BodyError::PatternName { error: crate::resolve::ResolveError::NoText { key }, .. } => Some(HeadError::NoText(*key)),
         BodyError::Const { error, .. } => error.infra_head_error(),
-        _ => None,
+        BodyError::Lowered { .. } | BodyError::Calls { .. } | BodyError::Convert { .. } | BodyError::Rounds { .. }
+        | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(..)
+        | BodyError::NoBody(..) | BodyError::Made { .. } => None,
     }
 }
 
@@ -502,7 +531,9 @@ pub(super) fn check_infra_head_error(error: &CheckFail) -> Option<super::heads::
     match error {
         CheckFail::Head { error, .. } => head_infra_error(error),
         CheckFail::Const { error, .. } => error.infra_head_error(),
-        _ => None,
+        CheckFail::Gap { .. } | CheckFail::NothingToFill { .. } | CheckFail::Buckets { .. } | CheckFail::Tables { .. }
+        | CheckFail::ImplQuestion { .. } | CheckFail::Check { .. } | CheckFail::Diags { .. } | CheckFail::Rounds { .. }
+        | CheckFail::Resolve { .. } | CheckFail::ReadsDiffer { .. } | CheckFail::InlineFor { .. } | CheckFail::Frame { .. } => None,
     }
 }
 
@@ -514,7 +545,7 @@ fn adt_row<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,item: ItemKey, adt
     let lib = r.keys.library_in(r.names, adt).ok_or_else(|| refuse(String::from("it has no library key")))?;
     match r.store.ensure(r.names, &mut *r.keys, super::heads::Want::Adt(lib)) {
         Ok(()) => {}
-        Err(error @ super::heads::HeadError::Item(_, Why::NeedConst(..))) => {
+        Err(error) if error.need_const().is_some() => {
             return Err(ConstFail::Body { item, error: BodyError::Head { item: lib, error } });
         }
         Err(e) => {
@@ -530,38 +561,53 @@ fn adt_row<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,item: ItemKey, adt
     }
 }
 
-/// A body's literals' texts, owned; lent as [`Lits`].
-struct LitTable {
-    text: String,
+/// Ordinary literals index the owner's retained source. Only rewritten or
+/// macro-expanded bodies need a separate buffer after the ZIR is dropped.
+struct LitTable<'n> {
+    text: Cow<'n, str>,
     exprs: (Vec<ExprId, Alloc<'static>>, Vec<Range, Alloc<'static>>),
     pats: (Vec<PatId, Alloc<'static>>, Vec<Range, Alloc<'static>>),
 }
 
-impl LitTable {
+impl<'n> LitTable<'n> {
     /// Every literal of `body`, read where it was written (`ZirBodyView::text_at`), never at its site.
     /// `alloc`: kept with the checked body in [`Consts`] past the body's check, so the store's
     /// own allocator (`store.tys.alloc()`), never the per-body scratch.
-    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
-        let mut t = LitTable { text: String::new(), exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
-        let put = |text: &mut String, s: &str| {
-            let start = text.len() as u32;
-            text.push_str(s);
-            Range { start, end: text.len() as u32 }
+    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, item: ItemKey, source: &'n str, alloc: Alloc<'static>) -> Result<Self, ConstFail> {
+        let text = if view.expansion_keys.is_empty() && core::ptr::eq(view.item(), source) {
+            Cow::Borrowed(source)
+        } else {
+            Cow::Owned(String::new())
         };
+        let mut t = LitTable { text, exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
+        let put = |text: &mut Cow<'n, str>, range: blaze_zir::body::BodyRange| -> Result<Range, ConstFail> {
+            let s = view.text_at(range).map_err(|_| ConstFail::Literal { item })?;
+            if let Cow::Borrowed(_) = text {
+                if let Some(raw) = view.item_relative(range) {
+                    return Ok(Range { start: raw.start, end: raw.end });
+                }
+            }
+            // If a synthetic expansion has no expansion key, preserve all
+            // preceding source offsets by materializing the borrowed text.
+            let text = text.to_mut();
+            let start = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
+            text.push_str(s);
+            let end = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
+            Ok(Range { start, end })
+        };
+        let typed = body.view(tc::PTys::EMPTY);
         for (i, e) in body.exprs.iter().enumerate() {
             if let tc::Expr::Lit(_) = e {
-                let id = ExprId(i as u32);
-                let s = view.expr_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or(ConstFail::Literal { item })?;
-                let r = put(&mut t.text, s);
+                let id = ExprId(u32::try_from(i).map_err(|_| ConstFail::Literal { item })?);
+                let r = put(&mut t.text, view.expr_range(typed.source_expr(id)).map_err(|_| ConstFail::Literal { item })?)?;
                 t.exprs.0.push(id);
                 t.exprs.1.push(r);
             }
         }
         for (i, p) in body.pats.iter().enumerate() {
             if let tc::Pat::Lit(_) | tc::Pat::NegLit(_) = p {
-                let id = PatId(i as u32);
-                let s = view.pat_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or(ConstFail::Literal { item })?;
-                let r = put(&mut t.text, s);
+                let id = PatId(u32::try_from(i).map_err(|_| ConstFail::Literal { item })?);
+                let r = put(&mut t.text, view.pat_range(typed.source_pat(id)).map_err(|_| ConstFail::Literal { item })?)?;
                 t.pats.0.push(id);
                 t.pats.1.push(r);
             }
@@ -574,18 +620,77 @@ impl LitTable {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn literal_ranges_borrow_only_the_lowered_source() {
+    use super::tables::head_tests::{a, world_of};
+
+    let (names, sized, frame) = world_of("#![no_std]\npub const PAIR: (char, char) = ('λ', 'Ω');");
+    let mut pair = None;
+    assert!(NamesSource::each_item(names, 0, &mut |key, _| {
+        if NamesSource::name_of(names, key) == Some("PAIR") {
+            pair = Some(key);
+        }
+    }));
+    let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
+    let mut keys = Keys::new_in(a());
+    let mut store = Store::new(sized, frame, a());
+    let item = crate::must_some(pair, "fixture constant");
+    let body = crate::must_ok(lower_fn(names, prepared, &mut keys, &mut store, item), "lower PAIR");
+    let view = body.lowered.view();
+    let direct = crate::must_ok(LitTable::of(&view, &body.typeck, body.owner, view.item(), a()), "source literals");
+    let rewritten = crate::must_ok(LitTable::of(&view, &body.typeck, body.owner, "different source", a()), "rewritten literals");
+    assert!(matches!(&direct.text, Cow::Borrowed(_)));
+    assert!(matches!(&rewritten.text, Cow::Owned(_)));
+    assert_eq!(direct.exprs.0.len(), 2);
+    for &id in &direct.exprs.0 {
+        let range = crate::must_ok(view.expr_range(id), "literal range");
+        let expected = crate::must_ok(view.text_at(range), "literal text");
+        assert_eq!(direct.lend().expr(id), Some(expected));
+        assert_eq!(rewritten.lend().expr(id), Some(expected));
+    }
+}
+
 /// One checked owner body the evaluator reads: its types in its own table (`tys`). Shared across
 /// the owner itself (as a `const`, `static`, `const fn`, or opaque definer) and every
 /// `const { .. }` block or promoted borrow inside it ([`BodyRootEntry`]).
 struct ConstBody<'n> {
-    key: ItemKey,
     inputs: Option<super::heads::ConstInputs>,
     text: &'n str,
     hash: ContentId,
     typeck: blaze_typeck::zir::Guarded<'static, TypeckBody>,
     tys: tc::OwnTys<'static>,
     checked: Checked<'static>,
-    lits: LitTable,
+    lits: LitTable<'n>,
+}
+
+#[cfg(test)]
+#[test]
+fn const_vtable_rebases_leaf_and_trait_arguments() {
+    use blaze_build::vtable::{VtableKey, VtableRef};
+
+    let alloc = Alloc::global();
+    let mut unit = PortableTys::new_in(alloc);
+    let leaf = tc::PNode::Adt(ItemKey(13), List::EMPTY);
+    let concrete = crate::must_ok(unit.intern(leaf), "intern type");
+    let arg = crate::must_ok(unit.intern(tc::PNode::Bool), "intern type");
+    let args = crate::must_ok(unit.intern_list(&[arg]), "intern arguments");
+    let key = VtableKey(ContentId([1; 32]));
+    let table = VtableRef { concrete, principal: ItemKey(17), args, slot_mask: Some(5) };
+    let mut consts = Consts::new_in(alloc);
+    assert!(consts.ensure_index(alloc).vtable_by_key.insert(key, table).is_none());
+    consts.unit = Some((unit, Layouts::new_in(alloc), Codes::new_in(alloc)));
+
+    let mut ground = PortableTys::new_in(alloc);
+    // Shift both columns so reusing either source index fails this check.
+    let filler = crate::must_ok(ground.intern(tc::PNode::Char), "intern type");
+    let filler_args = crate::must_ok(ground.intern_list(&[filler]), "intern arguments");
+    assert_eq!(filler_args, table.args);
+    let copied = crate::must_some(consts.vtable_ref(key, &mut ground, alloc), "rebased vtable");
+    let concrete = crate::must_ok(ground.intern(leaf), "intern type");
+    let arg = crate::must_ok(ground.intern(tc::PNode::Bool), "intern type");
+    let args = crate::must_ok(ground.intern_list(&[arg]), "intern arguments");
+    assert_eq!(copied, VtableRef { concrete, args, ..table });
 }
 
 /// Where in its owner's body a constant read from inside a body starts (front2/const_at.rs).
@@ -624,7 +729,7 @@ struct BodyRootEntry {
 struct PrecheckedLits<'n> {
     text: &'n str,
     hash: ContentId,
-    lits: LitTable,
+    lits: LitTable<'n>,
 }
 
 /// O(1) lookup indices for [`Consts`], allocated lazily in the store's work allocator.
@@ -767,12 +872,33 @@ impl Closures<'_> {
     }
 }
 
-/// An item's symbol identity from its key and its text, which
+/// Synthetic owners without a source crate use a separate identity from either syntax gate.
+pub(super) fn item_verification<'n, S: NamesSource<'n>>(names: S, item: ItemKey) -> Option<parser::VerificationEnabled> {
+    super::program::lazy::key_crate(names, item).map(|krate| names.verification_enabled(krate))
+}
+
+pub(super) fn verification_byte(gate: Option<parser::VerificationEnabled>) -> u8 {
+    match gate {
+        Some(parser::VerificationEnabled::Disabled) => 0,
+        Some(parser::VerificationEnabled::Enabled) => 1,
+        None => 2,
+    }
+}
+
+/// An item's symbol identity from its key, text, edition and parse gate, which
 /// the evaluator's fn pointers (their instance keys, in a static's record) and the run's
 /// instance keys (`FrontEnd::code_of`) both take, so a static's fn word names the slot the run
 /// built (rule 30). The reflection intrinsic has its own transitive identity.
-pub(crate) fn item_code_id(item: ItemKey, text: Option<&str>) -> ContentId {
-    let mut h = Hasher::new("blaze-ladder front2 constant item");
+pub(crate) fn item_code_id<'n, S: NamesSource<'n>>(names: S, item: ItemKey, text: Option<&str>) -> ContentId {
+    item_code_in_unit(names, item, text, super::program::lazy::key_crate(names, item))
+}
+
+fn item_code_in_unit<'n, S: NamesSource<'n>>(names: S, item: ItemKey, text: Option<&str>, unit: Option<usize>) -> ContentId {
+    let mut h = Hasher::new("blaze-ladder front2 constant item 3");
+    h.update(&[
+        verification_byte(unit.map(|id| names.verification_enabled(id))),
+        blaze_driver::edition::blaze_byte(unit.and_then(|id| names.blaze_edition(id))),
+    ]);
     h.update(&item.0.to_le_bytes());
     if let Some(t) = text {
         h.id(&hash_text(t));
@@ -803,6 +929,16 @@ pub(super) fn written_name<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Opt
 use super::heads::is_trait_container;
 
 impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
+    /// Inline constants and promoted expressions have their own code keys
+    /// but inherit the defining function's module.
+    fn caller_owner(&self, caller: ItemKey) -> ItemKey {
+        self.tables.and_then(|t| t.body_roots.get(&caller)).map_or(caller, |e| e.owner)
+    }
+
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<ConstCallDecision> {
+        super::const_fn_fact::call_decision(self.names, self.store, self.caller_owner(caller), callee)
+    }
+
     /// Recover the defining crate and the full definition, including when a cached head
     /// holds only a signature. A closure's owner can itself be a constant.
     fn code_root(&self, item: ItemKey) -> Option<(LibKey, &'n str)> {
@@ -848,10 +984,10 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     /// where `Want::Members(trait_)` populated `store.fns` without `Want::Head(trait_)` never
     /// emit an unresolved bodiless trait method (e.g. `core::fmt::Debug::fmt<&u32>`).
     fn trait_fn(&self, item: ItemKey) -> Option<ItemKey> {
-        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Fn, .. }) = self.keys.origin(item)
-            && is_trait_container(self.names, self.keys, self.store, *container)
-        {
-            return Some(*container);
+        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Fn, .. }) = self.keys.origin(item) {
+            if is_trait_container(self.names, self.keys, self.store, *container) {
+                return Some(*container);
+            }
         }
         self.store
             .fns
@@ -863,9 +999,9 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     /// Source text of an `Origin::Member` (an impl's or trait's fn or const) whose head is not
     /// yet filed in `store.fns`: read from `names` via `each_member_matching` so `code_id(item)`
     /// returns the same `ContentId` before and after `lower_member(item)` makes its head.
-    /// Without this, a compiled caller bakes `item_code_id(item, None)` into its `Op::Const`
+    /// Without this, a compiled caller bakes `item_code_id(names, item, None)` into its `Op::Const`
     /// `RecordKey`, then `check_one` populates `store.fns`, `value_of` records the evaluated
-    /// constant under `item_code_id(item, Some(text))`, and `Settle` loops until `MOST_STEPS`.
+    /// constant under `item_code_id(names, item, Some(text))`, and `Settle` loops until `MOST_STEPS`.
     fn member_text_from_names(&self, item: ItemKey) -> Option<&'n str> {
         let super::keys::Origin::Member { container, kind, name } = self.keys.origin(item)? else {
             return None;
@@ -896,12 +1032,12 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
                 if count == 1 {
                     first = Some(m.text);
                 } else {
-                    if count == 2
-                        && let Some(prev) = first
-                        && super::heads::lower_alloc(self.names, owner, prev, self.store.tys.alloc())
-                            .is_ok_and(|low| !low.view().cfg_out())
-                    {
-                        active = Some(prev);
+                    if count == 2 {
+                        if let Some(prev) = first {
+                            if super::heads::lower_alloc(self.names, owner, prev, self.store.tys.alloc()).is_ok_and(|low| !low.view().cfg_out()) {
+                                active = Some(prev);
+                            }
+                        }
                     }
                     if active.is_none()
                         && super::heads::lower_alloc(self.names, owner, m.text, self.store.tys.alloc())
@@ -937,7 +1073,7 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
     /// `FrontEnd::discriminant`). Never `Err`: that names a constant's record to make, and no
     /// record is owed here (the row holds the values; the layout asks only after `adt`).
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, LayoutMissing> {
-        Ok(self.store.adts.get(&key).and_then(|a| a.discrs.get(variant as usize)).copied())
+        Ok(self.store.adts.get(&key).and_then(|a| usize::try_from(variant).ok().and_then(|i| a.discrs.as_slice().get(i))).copied())
     }
 
     /// From the ADT's row (heads.rs `AdtRow::valid`), as the run path answers (program.rs
@@ -1000,10 +1136,7 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
             }
             owner
         };
-        let checked: &Checked<'_> = if self.store.maps.const_proofs.is_none()
-            && let Some(pre) = self.prechecked
-            && pre.owner == definer
-        {
+        let checked: &Checked<'_> = if let Some(pre) = self.prechecked.filter(|pre| self.store.maps.const_proofs.is_none() && pre.owner == definer) {
             pre.checked
         } else {
             let Some(&idx) = self.tables.and_then(|t| t.body_by_key.get(&definer)) else {
@@ -1033,14 +1166,14 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
 
 impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
     fn entered_body(&self, item: ItemKey) {
-        if self.store.maps.const_proofs.is_some()
-            && let Some(tables) = self.tables
-        {
-            let owner = tables.body_roots.get(&item).map_or(item, |e| e.owner);
-            if let Some(&idx) = tables.body_by_key.get(&owner)
-                && let Some(body) = self.bodies.get(idx)
-            {
-                self.store.maps.read_inputs(body.inputs.as_ref());
+        if self.store.maps.const_proofs.is_some() {
+            if let Some(tables) = self.tables {
+                let owner = tables.body_roots.get(&item).map_or(item, |e| e.owner);
+                if let Some(&idx) = tables.body_by_key.get(&owner) {
+                    if let Some(body) = self.bodies.get(idx) {
+                        self.store.maps.read_inputs(body.inputs.as_ref());
+                    }
+                }
             }
         }
     }
@@ -1050,23 +1183,24 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
             Some(entry) => (entry.owner, Some(entry.root), entry.skip_adjusts),
             None => (item, None, None),
         };
-        if let Some(pre) = self.prechecked
-            && pre.owner == owner
-            && let Some(pl) = self.tables.and_then(|t| t.prechecked_lits.get(&owner))
-        {
-            let tys = body_types(&pre.body.tys, self.store);
-            let mut view = pre.body.typeck.view(tys);
-            if let Some(root) = root_override {
-                view.root = root;
-                view.params = &[];
+        if let Some(pre) = self.prechecked {
+            if pre.owner == owner {
+                if let Some(pl) = self.tables.and_then(|t| t.prechecked_lits.get(&owner)) {
+                    let tys = pre.body.tys.view(&self.store.tys).map_err(|_| Missing)?;
+                    let mut view = pre.body.typeck.view(tys);
+                    if let Some(root) = root_override {
+                        view.root = root;
+                        view.params = &[];
+                    }
+                    let mut typed = Typed::new(view, pre.checked, pl.text, pl.lits.lend(), pl.hash);
+                    typed.skip_adjusts = skip_adjusts;
+                    return Ok(Some(typed));
+                }
             }
-            let mut typed = Typed::new(view, pre.checked, pl.text, pl.lits.lend(), pl.hash);
-            typed.skip_adjusts = skip_adjusts;
-            return Ok(Some(typed));
         }
         let &idx = self.tables.and_then(|t| t.body_by_key.get(&owner)).ok_or(Missing)?;
         let b = self.bodies.get(idx).ok_or(Missing)?;
-        let tys = body_types(&b.tys, self.store);
+        let tys = b.tys.view(&self.store.tys).map_err(|_| Missing)?;
         let mut view = b.typeck.view(tys);
         // A const block's or promoted borrow's body: its owner's, evaluated from the root (const_at.rs).
         if let Some(root) = root_override {
@@ -1086,11 +1220,16 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
         super::const_fn_fact::fn_fact(self.names, self.keys, self.index, self.store, item)
     }
 
+    fn is_pure_consteval(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        self.const_eval_call_decision(caller, callee).is_some_and(|d| d.is_pure_consteval())
+    }
+
+    fn const_purity_denied(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        self.const_eval_call_decision(caller, callee).is_none_or(|d| d.const_purity_denied())
+    }
+
     fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_typeck::Name> {
-        let owner = self
-            .tables
-            .and_then(|t| t.body_roots.get(&caller))
-            .map_or(caller, |e| e.owner);
+        let owner = self.caller_owner(caller);
         let owner_head = self.store.fns.get(&owner)?;
         let callee_head = self.store.fns.get(&callee)?;
         super::const_fn_fact::const_unstable_denied(self.names, self.store, owner, owner_head.module, callee_head)
@@ -1145,18 +1284,42 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
                 None => self.member_text_from_names(item),
             },
         };
-        item_code_id(item, text)
+        // Synthetic keys hash the expression and carry no crate prefix. Keep
+        // the expression identity but take both gates from the body owner.
+        let owner = self.caller_owner(item);
+        let unit = super::program::lazy::key_crate(self.names, owner)
+            .or_else(|| super::program::lazy::key_crate(self.names, item));
+        item_code_in_unit(self.names, item, text, unit)
     }
 
-    fn transitive_code_id(&self, item: ItemKey, dependencies: &[ItemKey]) -> ContentId {
-        self.code_root(item)
-            .and_then(|(owner, text)| {
-                super::code_id::linked_code_id(
-                    self.names, self.store.sources, self.keys, item, owner, text, dependencies,
-                    &mut self.code_inputs.borrow_mut(), self.alloc,
-                )
-            })
-            .unwrap_or(ContentId([0; 32]))
+    fn code_signature(&self, item: ItemKey) -> Option<tc::FnSig<'_>> {
+        let head = self.store.fns.get(&item).filter(|head| head.has_body)?;
+        Some(head.fn_sig(self.store.fn_output(item)?, self.store.tys.view()))
+    }
+
+    fn transitive_code_id(
+        &self, item: ItemKey, dependencies: &[ItemKey],
+    ) -> Result<ContentId, blaze_build::code_hash::FnCodeHashError> {
+        use blaze_build::code_hash::FnCodeHashError;
+        use blaze_scope::items_record::IncompleteReason;
+        use super::code_id::DigestError;
+
+        let (owner, text) = self.code_root(item).ok_or(FnCodeHashError::MissingBody)?;
+        super::code_id::linked_code_id(
+            self.names, self.store.sources, self.keys, item, owner, text, dependencies,
+            &mut self.code_inputs.borrow_mut(), self.alloc,
+        ).map_err(|error| match error {
+            DigestError::Allocation(..) => FnCodeHashError::Alloc,
+            DigestError::InvalidDependency(_) => FnCodeHashError::InvalidArguments,
+            DigestError::Incomplete(reason) => {
+                if reason == IncompleteReason::UnsupportedSource {
+                    FnCodeHashError::MissingWorld
+                } else {
+                    FnCodeHashError::MissingBody
+                }
+            }
+            DigestError::Unit(_) | DigestError::At(..) | DigestError::Roots(_) => FnCodeHashError::MissingBody,
+        })
     }
 
     /// From the heads' table of statics (heads.rs `statics`, the checker's `Def::Static`).
@@ -1442,8 +1605,14 @@ impl<'n> Consts<'n> {
         let vtable = self.index.as_ref()?.vtable_by_key.get(&key).copied()?;
         let (unit, _, _) = self.unit.as_ref()?;
         let from = unit.view();
-        let concrete_list = super::const_at::copy_ground(from, &[vtable.concrete], ground, scratch).ok()?;
-        let concrete = *ground.view().list(concrete_list).ok()?.first()?;
+        // A table of &dyn Trait often has a distinct non-generic ADT per
+        // entry. Such a node has no table-local children to walk or remap.
+        let concrete = if let tc::PNode::Adt(item, List::EMPTY) = from.node(vtable.concrete).ok()? {
+            ground.intern(tc::PNode::Adt(item, List::EMPTY)).ok()?
+        } else {
+            let list = super::const_at::copy_ground(from, &[vtable.concrete], ground, scratch).ok()?;
+            *ground.view().list(list).ok()?.first()?
+        };
         let args = from.list(vtable.args).ok()?;
         let args = super::const_at::copy_ground(from, args, ground, scratch).ok()?;
         Some(blaze_build::vtable::VtableRef { concrete, principal: vtable.principal, args, slot_mask: vtable.slot_mask })
@@ -1523,11 +1692,12 @@ impl<'n> Consts<'n> {
             if let Some(b) = r.buckets.as_ref() {
                 b.clear_provisional();
             }
-        } else if let Some(need) = root_need
-            && r.store.clear_provisional_for(need)
-            && let Some(b) = r.buckets.as_ref()
-        {
-            b.clear_provisional();
+        } else if let Some(need) = root_need {
+            if r.store.clear_provisional_for(need) {
+                if let Some(b) = r.buckets.as_ref() {
+                    b.clear_provisional();
+                }
+            }
         }
         out
     }
@@ -1554,10 +1724,10 @@ impl<'n> Consts<'n> {
                 Ok(None) => {
                     if let Some(done_c) = firsts.pop() {
                         r.store.pop_active_const(done_c);
-                        if r.store.clear_provisional_for(done_c)
-                            && let Some(b) = r.buckets.as_ref()
-                        {
-                            b.clear_provisional();
+                        if r.store.clear_provisional_for(done_c) {
+                            if let Some(b) = r.buckets.as_ref() {
+                                b.clear_provisional();
+                            }
                         }
                     }
                 }
@@ -1585,8 +1755,10 @@ impl<'n> Consts<'n> {
         while let Some(c) = firsts.pop() {
             cleared |= r.store.clear_provisional_for(c);
         }
-        if cleared && let Some(b) = r.buckets.as_ref() {
-            b.clear_provisional();
+        if cleared {
+            if let Some(b) = r.buckets.as_ref() {
+                b.clear_provisional();
+            }
         }
         let key = result?;
         self.record_by_key(key).map(|x| &x.record).ok_or(ConstFail::MissingRecord { item, key })
@@ -1609,10 +1781,10 @@ impl<'n> Consts<'n> {
                 Ok(()) => {
                     if let Some(done_c) = firsts.pop() {
                         r.store.pop_active_const(done_c);
-                        if r.store.clear_provisional_for(done_c)
-                            && let Some(b) = r.buckets.as_ref()
-                        {
-                            b.clear_provisional();
+                        if r.store.clear_provisional_for(done_c) {
+                            if let Some(b) = r.buckets.as_ref() {
+                                b.clear_provisional();
+                            }
                         }
                     }
                 }
@@ -1635,8 +1807,10 @@ impl<'n> Consts<'n> {
         while let Some(done_c) = firsts.pop() {
             cleared |= r.store.clear_provisional_for(done_c);
         }
-        if cleared && let Some(b) = r.buckets.as_ref() {
-            b.clear_provisional();
+        if cleared {
+            if let Some(b) = r.buckets.as_ref() {
+                b.clear_provisional();
+            }
         }
         result
     }
@@ -1644,7 +1818,7 @@ impl<'n> Consts<'n> {
     /// The evaluated primitive type (`bool`, `char`, signed or unsigned integer) of the checked
     /// constant body `item`, when known.
     pub fn body_prim_ty(&self, item: ItemKey) -> Option<tc::PNode> {
-        let body = self.bodies.iter().find(|b| b.key == item)?;
+        let body = self.bodies.get(*self.index.as_ref()?.body_by_key.get(&item)?)?;
         let root = body.typeck.root;
         let ty = *body.checked.expr_ty.get(usize::try_from(root.0).ok()?)?;
         let node = *body.checked.types.view().get(ty)?;
@@ -1670,7 +1844,7 @@ impl<'n> Consts<'n> {
         }
         let item = super::keys::checker_of(c);
         let anonymous = super::anon::need_key(item) == c;
-        super::anon::file_asked(&mut *r.store, &mut *r.keys).map_err(|e| ConstFail::Eval(format!("constant {item:?}: {e}").into_boxed_str()))?;
+        super::anon::file_asked(&mut *r.store, &mut *r.keys).map_err(|e| e.into_const_fail(c))?;
         let (bits, prim_ty) = match self.value_key(r, prepared, item, Root::Plain, None, None) {
             Ok(key) => {
                 let row = self.record_by_key(key).ok_or(ConstFail::MissingRecord { item, key })?;
@@ -1704,11 +1878,15 @@ impl<'n> Consts<'n> {
     /// `self.records`), or the refusal.
     fn value_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, root: Root, build: Option<EvalBuild<'_>>, prechecked: Option<PrecheckedBody<'_, '_, 'n>>) -> Result<RecordKey, ConstFail> {
         let alloc = r.store.work_alloc();
-        // Fast path for a `const { .. }` block or promoted borrow already evaluated at these
-        // exact ground arguments: its `ItemKey` is never a trait constant, so `select_args` is
-        // the identity and its cached record key is returned in O(1).
-        if let Root::Body { args: list, .. } = root {
-            let instance = blaze_build::Instance { item, args: list };
+        // Plain values and synthetic body roots need no trait selection.
+        // Replay proof reads before touching target cfg or moving the unit.
+        let direct = match root {
+            Root::Plain => Some(List::EMPTY),
+            Root::Body { args, .. } => Some(args),
+            Root::SelfTy(_) | Root::Args(_) => None,
+        };
+        if let Some(args) = direct {
+            let instance = blaze_build::Instance { item, args };
             if let Some(done) = self.record_by_instance(instance) {
                 r.store.maps.read_inputs(done.inputs.as_ref());
                 return Ok(done.record.key);
@@ -1753,14 +1931,16 @@ impl<'n> Consts<'n> {
         // A root ask does not go through ConstWorld::record as a nested value
         // read does. The same evaluator and ground table serve both.
         let instance = blaze_build::Instance { item, args: root_args };
-        if let Some(done) = self.record_by_instance(instance) {
-            r.store.maps.read_inputs(done.inputs.as_ref());
-            let key = done.record.key;
-            self.unit = Some((ground, layout_64, codes));
-            if let Some(l32) = layout_32 {
-                self.layout_32 = Some(l32);
+        if direct.is_none() {
+            if let Some(done) = self.record_by_instance(instance) {
+                r.store.maps.read_inputs(done.inputs.as_ref());
+                let key = done.record.key;
+                self.unit = Some((ground, layout_64, codes));
+                if let Some(l32) = layout_32 {
+                    self.layout_32 = Some(l32);
+                }
+                return Ok(key);
             }
-            return Ok(key);
         }
         let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args: root_args }, MOST_NEEDS, alloc);
         let mut last = None;
@@ -1783,7 +1963,10 @@ impl<'n> Consts<'n> {
                 out = Err(ConstFail::TraitConstNoSelf { item, constant: n.item });
                 break;
             }
-            if !self.has_body(n.item, active_pre) && (n.kind == NeedKind::Body || n.item == item) {
+            // Machine::code needs the checked body for every fresh value.
+            // Supply it here for dependencies as well as the root, avoiding
+            // a guaranteed failed evaluation and extra Body need per child.
+            if !self.has_body(n.item, active_pre) {
                 let target = self.body_root_owner(n.item).unwrap_or(n.item);
                 if let Err(cause) = self.check_one(r, prepared, target) {
                     // Leave pending needs visible to the work list. Annotate a
@@ -1816,15 +1999,34 @@ impl<'n> Consts<'n> {
                 definers,
             };
             let layout = layout_32.as_mut().unwrap_or(&mut layout_64);
-            let answer = value_of(&world, layout, &mut codes, n.item, n.args, &mut ground, Limits::DEFAULT, alloc);
+            let answer = if capture.is_some() {
+                // A fresh recorder per attempt requires replaying all reads.
+                value_of(&world, layout, &mut codes, n.item, n.args, &mut ground, Limits::DEFAULT, alloc)
+            } else {
+                settle.evaluate(&world, layout, &mut codes, &mut ground, Limits::DEFAULT)
+            };
             let selected = world.selected.take();
-            // A call refused by its callee's kind: the refusal carries what `fn_kind` said
-            // (`None`: a head read without `const`; `Some(fact)`: a fact front2 does not hold).
+            // The evaluator represents a revoked const qualifier and a legacy
+            // missing qualifier alike. Recover the policy at the actual call site.
             let called = match &answer {
                 Err(e) => match e.refusal {
-                    Refusal::NotConstFn { item: callee } => Some((callee, None)),
-                    Refusal::FnFact { item: callee, fact } => Some((callee, Some(fact))),
-                    _ => None,
+                    Refusal::NotConstFn { item: callee } => {
+                        let caller = world.caller_owner(e.at.map_or(e.constant, |at| at.body));
+                        let decision = super::const_fn_fact::call_decision(world.names, world.store, caller, callee);
+                        Some((callee, Err((caller, decision))))
+                    }
+                    Refusal::FnFact { item: callee, fact } => Some((callee, Ok(fact))),
+                    Refusal::Overflow { .. } | Refusal::DivByZero | Refusal::RemByZero | Refusal::ShiftTooFar { .. } | Refusal::IndexOutOfBounds { .. }
+                    | Refusal::Uninit { .. } | Refusal::OutOfBounds { .. } | Refusal::Misaligned { .. } | Refusal::Dangling
+                    | Refusal::PointerAsInt | Refusal::IntAsPointer | Refusal::PartialPointer { .. } | Refusal::PointerCompare
+                    | Refusal::WriteToImmutable | Refusal::MutableStatic { .. } | Refusal::UnstableConstFn { .. }
+                    | Refusal::UnknownIntrinsic { .. } | Refusal::InvalidBool { .. } | Refusal::InvalidChar { .. }
+                    | Refusal::InvalidTag { .. } | Refusal::InvalidRange { .. } | Refusal::TransmuteSize { .. }
+                    | Refusal::Unreachable | Refusal::NonzeroOnZero { .. } | Refusal::Panic { .. }
+                    | Refusal::DiscriminantOverflow { .. } | Refusal::StepLimit { .. } | Refusal::MemoryLimit { .. }
+                    | Refusal::CallDepth { .. } | Refusal::Cycle { .. } | Refusal::Unsupported { .. } | Refusal::Malformed { .. }
+                    | Refusal::Literal(..) | Refusal::Missing { .. } | Refusal::NeedsDrop { .. } | Refusal::Projection { .. }
+                    | Refusal::FieldGround { .. } | Refusal::NoSize { .. } => None,
                 },
                 Ok(_) => None,
             };
@@ -1837,46 +2039,55 @@ impl<'n> Consts<'n> {
                     settle.done();
                     Ok(())
                 }
-                Ok(Answer::Need(m)) => settle.need(m).map_err(|e: ConstError<'_>| match &e.refusal {
-                    Refusal::Cycle { chain } => cycle_of(&*r, chain),
-                    _ => ConstFail::Eval(format!("{e}").into_boxed_str()),
+                Ok(Answer::Need(m)) => settle.need(m).map_err(|e: ConstError<'_>| {
+                    if let Refusal::Cycle { chain } = &e.refusal {
+                        cycle_of(&*r, chain)
+                    } else {
+                        ConstFail::Eval(format!("{e}").into_boxed_str())
+                    }
                 }),
                 Err(e) => {
+                    if let Some(failure) = e.as_const_try_failure() {
+                        out = Err(ConstFail::Try(failure));
+                        break;
+                    }
                     // The layout met an ADT whose row the store has not made (`size_of::<S>()`:
                     // blaze-consteval's layout.rs turns the layout's `NoAdt` into this typed
                     // refusal): the row is made now and the same need is evaluated again
                     // (`settle.next()` gives it again; a refusal caches no layout). Each ADT
                     // is made at most once (`adt_row` refuses one already made), and every
                     // round counts against `MOST_STEPS`.
-                    let no_adt = match e.refusal {
-                        Refusal::Missing { what: "ADT definition", item: adt } => Some(adt),
-                        _ => None,
+                    let no_adt = if let Refusal::Missing { what: "ADT definition", item } = e.refusal {
+                        Some(item)
+                    } else {
+                        None
                     };
                     // A layout or `needs_drop` met an opaque type whose defining fn has not been
                     // checked here yet (e.g. `std::backtrace::Backtrace`'s `LazyResolve` under
                     // `SizedTypeProperties::LAYOUT`): check that fn's body once (recording its
                     // hidden type and any closures in `self.bodies`/`self.closures`) and retry.
-                    let no_opaque_owner = match e.refusal {
-                        Refusal::Missing { what: "opaque defining body" | "closure facts" | "coroutine facts", item: owner } => Some(owner),
-                        _ => None,
+                    let no_opaque_owner = if let Refusal::Missing {
+                        what: "opaque defining body" | "closure facts" | "coroutine facts", item,
+                    } = e.refusal {
+                        Some(item)
+                    } else {
+                        None
                     };
                     // `<T as Trait>::NAME` reached at a ground `T` that the solver selected no
                     // definition for (const_select.rs, kept in `selected` by `resolve`): the
                     // step's refusal is that one, by name. A selection that asked for records
                     // (the impls of (trait, `T`), a header) noted them with the projections'
                     // and is answered below: made, and the same need evaluated again.
-                    let no_impl = match e.refusal {
-                        Refusal::Missing { what: "impl for an associated item", .. } => selected,
-                        _ => None,
+                    let no_impl = if matches!(e.refusal, Refusal::Missing { what: "impl for an associated item", .. }) {
+                        selected
+                    } else {
+                        None
                     };
                     // A call of a `#[rustc_intrinsic]` fn the table does not hold (`free_fn_kind`
                     // answered `UnknownIntrinsic`): named by the item's written name, the same
                     // read `free_fn_kind` made, in this evaluation and every later one that runs
                     // the kept code.
-                    let unknown = match e.refusal {
-                        Refusal::UnknownIntrinsic { item } => Some(item),
-                        _ => None,
-                    };
+                    let unknown = if let Refusal::UnknownIntrinsic { item } = e.refusal { Some(item) } else { None };
                     if let Refusal::UnstableConstFn { item: callee, .. } = e.refusal {
                         let feat = r
                             .store
@@ -1893,8 +2104,25 @@ impl<'n> Consts<'n> {
                     }
                     let text = format!("{e}").into_boxed_str();
                     match (called, unknown, no_adt, no_opaque_owner, no_impl) {
-                        (Some((callee, None)), _, _, _, _) => Err(ConstFail::NotConstFn { callee, shown: super::const_fn_fact::shown(r, callee) }),
-                        (Some((callee, Some(fact))), _, _, _, _) => match super::const_fn_fact::answer(r, &mut made, callee, fact) {
+                        (Some((callee, Err((caller, None)))), _, _, _, _) => {
+                            // The machine caches NotConstFn as final. A missing
+                            // row must not leave that instruction in this unit.
+                            codes = Codes::new_in(alloc);
+                            let missing = match r.store.fns.get(&caller) {
+                                Some(head) if super::const_fn_fact::unit_config(r.names, head.module).is_some() => callee,
+                                Some(_) | None => caller,
+                            };
+                            Err(super::const_fn_fact::missing_metadata(r, missing))
+                        }
+                        (Some((callee, Err((_, Some(decision))))), _, _, _, _) => {
+                            let shown = super::const_fn_fact::shown(r, callee);
+                            if decision.const_purity_denied() {
+                                Err(ConstFail::Purity { callee, shown, decision })
+                            } else {
+                                Err(ConstFail::NotConstFn { callee, shown })
+                            }
+                        }
+                        (Some((callee, Ok(fact))), _, _, _, _) => match super::const_fn_fact::answer(r, &mut made, callee, fact) {
                             // The fact was made: the code holding the refusal is pending
                             // (blaze-consteval machine/late.rs `Wait::FnFact`), so the
                             // evaluator compiles it again; the same need is evaluated again.
@@ -1947,7 +2175,7 @@ impl<'n> Consts<'n> {
             self.layout_32 = Some(l32);
         }
         out?;
-        last.ok_or(ConstFail::Eval(format!("constant {item:?}: the evaluation settled with no record").into_boxed_str()))
+        last.ok_or_else(|| ConstFail::Eval(format!("constant {item:?}: the evaluation settled with no record").into_boxed_str()))
     }
 
     /// Ensures `owner`'s checked body is available (reusing `prechecked` if its owner matches and
@@ -1966,18 +2194,19 @@ impl<'n> Consts<'n> {
         let alloc = r.store.work_alloc();
         if let Some(pre) = prechecked.filter(|p| p.owner == owner) {
             first_diag(owner, pre.checked)?;
+            let tv = pre.body.typeck.view(body_types(&pre.body.tys, r.store)?);
+            let exec = tc::CheckedExecBody::from_published(&tv, pre.checked)
+                .ok_or_else(|| ConstFail::Eval("unprojected prechecked constant owner".into()))?;
             let has_lits = self.index.as_ref().is_some_and(|ix| ix.prechecked_lits.contains_key(&owner));
             if !has_lits {
                 let view = pre.body.lowered.view();
-                let lits = LitTable::of(&view, &pre.body.typeck, owner, r.store.tys.alloc())?;
                 let text = pre.body.expanded_text.or_else(|| owner_text(r, owner))
                     .ok_or(ConstFail::Body { item: owner, error: BodyError::NoHead(owner) })?;
+                let lits = LitTable::of(&view, &pre.body.typeck, owner, text, r.store.tys.alloc())?;
                 let hash = hash_text(text);
                 if build.is_none() && !pre.checked.closures.is_empty() {
                     let generics = r.store.fns.get(&owner).map_or(0, |h| h.parent + h.own);
-                    let tys = body_types(&pre.body.tys, r.store);
-                    let tv = pre.body.typeck.view(tys);
-                    self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&tv, pre.checked, generics, alloc);
+                    self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&exec, generics, alloc);
                 }
                 self.ensure_index(alloc).prechecked_lits.insert(owner, PrecheckedLits { text, hash, lits });
             }
@@ -2040,12 +2269,22 @@ impl<'n> Consts<'n> {
             super::inline_for::expand_concrete_body(r, prepared, &mut lowered)
                 .map_err(|error| ConstFail::Check { item, error })?;
         }
-        let (checked, lits) = {
+        let mut checked = {
             let view = lowered.lowered.view();
             let spell = Spelling::of(&view).map_err(|why| ConstFail::Spelling { item, why })?;
             let scope = lowered.scope(&spell);
-            let checked = check_body(r, &lowered, &scope).map_err(|error| ConstFail::Check { item, error })?;
-            first_diag(item, &checked)?;
+            check_body(r, &lowered, &scope).map_err(|error| ConstFail::Check { item, error })?
+        };
+        first_diag(item, &checked)?;
+        if !super::program::publish_exec(&mut lowered, &mut checked, r.store.tys.alloc())
+            .map_err(|error| ConstFail::Check { item, error })?
+        {
+            return Err(ConstFail::Eval("a verification function has no executable constant body".into()));
+        }
+        super::program::require_source_order(r.store, &lowered, &checked)
+            .map_err(|error| ConstFail::Check { item, error })?;
+        let (lits, text) = {
+            let view = lowered.lowered.view();
             // A macro-bearing head anonymous constant may carry the enclosing item's generic
             // parameters into lowering/typeck so any expanded reference shadows same-named module
             // items instead of silently reading them. If the expanded expression still references
@@ -2061,28 +2300,28 @@ impl<'n> Consts<'n> {
                     return Err(ConstFail::Eval("a constant expression over a generic parameter".into()));
                 }
             }
-            let lits = LitTable::of(&view, &lowered.typeck, item, r.store.tys.alloc())?;
-            (checked, lits)
+            let text = owner_text(r, item).ok_or(ConstFail::Body { item, error: BodyError::NoHead(item) })?;
+            let lits = LitTable::of(&view, &lowered.typeck, item, text, r.store.tys.alloc())?;
+            (lits, text)
         };
-        let text = owner_text(r, item).ok_or(ConstFail::Body { item, error: BodyError::NoHead(item) })?;
         // Its closures' facts, by the build's one rule (`run::ClosureTable::add`): a closure
         // written in a constant's body is laid out from the body that holds it, as a fn's is.
         // Its owner's parameters: the head's (a free constant has none and no row).
         if !checked.closures.is_empty() {
             let alloc = r.store.work_alloc();
             let generics = r.store.fns.get(&item).map_or(0, |h| h.parent + h.own);
-            let tys = body_types(&lowered.tys, r.store);
+            let tys = body_types(&lowered.tys, r.store)?;
             let view = lowered.typeck.view(tys);
-            self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&view, &checked, generics, alloc);
+            let exec = tc::CheckedExecBody::from_published(&view, &checked)
+                .ok_or_else(|| ConstFail::Eval("unprojected constant owner".into()))?;
+            self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&exec, generics, alloc);
         }
-        Ok(ConstBody { key: item, inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits })
+        Ok(ConstBody { inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits })
     }
 }
 
-fn body_types<'a>(tys: &'a tc::OwnTys<'_>, store: &'a Store<'_>) -> tc::PTys<'a> {
-    // `store.tys` is a table of its own and only grows, so the body's base is in it whole
-    // (`OwnTys::view` refuses only a shorter base or an overlay): an invariant, not a gap.
-    tys.view(&store.tys).expect("a body's types over the records' table it was lowered over")
+fn body_types<'a>(tys: &'a tc::OwnTys<'_>, store: &'a Store<'_>) -> Result<tc::PTys<'a>, ConstFail> {
+    tys.view(&store.tys).map_err(|e| ConstFail::Eval(format!("constant body type table: {e:?}").into_boxed_str()))
 }
 
 fn first_diag(item: ItemKey, checked: &Checked<'_>) -> Result<(), ConstFail> {
@@ -2102,10 +2341,23 @@ fn owner_text<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> 
     }
 }
 
-/// Resolves a `const { .. }` block or promoted borrow within `owner`'s unmodified body into a
+/// Resolves a `const { .. }` block or promoted borrow within `owner`'s executable body into a
 /// lightweight [`BodyRootEntry`] naming the root expression and any single expression whose outer
 /// adjustments belong to the enclosing context (`Typed::skip_adjusts`).
 fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked: &Checked<'_>) -> Result<BodyRootEntry, ConstFail> {
+    // Record keys use source IDs. Both prechecked and freshly lowered bodies
+    // evaluate by dense ID, preserving source order among retained expressions.
+    let dense = |id: ExprId, error: ConstFail| -> Result<ExprId, ConstFail> {
+        if typeck.source_exprs.is_empty() {
+            return Ok(id);
+        }
+        let Ok(i) = typeck.source_exprs.binary_search(&id) else { return Err(error) };
+        u32::try_from(i).map(ExprId).map_err(|_| error)
+    };
+    let at = match at {
+        BodyRoot::Block(block) => BodyRoot::Block(dense(block, ConstFail::NotConstBlock { owner, block })?),
+        BodyRoot::Promoted(borrow) => BodyRoot::Promoted(dense(borrow, ConstFail::NotPromoted { owner, borrow })?),
+    };
     match at {
         BodyRoot::Block(block) => match usize::try_from(block.0).ok().and_then(|i| typeck.exprs.get(i)) {
             Some(tc::Expr::ConstBlock { .. }) => {
@@ -2176,25 +2428,29 @@ fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked:
 /// owning `item` (resolved through library keys, member/anon containers, or local heads).
 fn crate_ptr_bytes<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, mut item: ItemKey) -> u8 {
     for _ in 0..8 {
-        if let Some(lib) = r.keys.library_in(r.names, item)
-            && let Some(krate) = r.names.crate_of(lib)
-            && let Some(atoms) = r.names.cfg_atoms(krate)
-            && let Some(bits) = atoms
-                .iter()
-                .find(|(n, _)| *n == "target_pointer_width")
-                .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
-        {
-            return bits / 8;
+        if let Some(lib) = r.keys.library_in(r.names, item) {
+            if let Some(krate) = r.names.crate_of(lib) {
+                if let Some(atoms) = r.names.cfg_atoms(krate) {
+                    if let Some(bits) = atoms.iter()
+                        .find(|(n, _)| *n == "target_pointer_width")
+                        .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
+                    {
+                        return bits / 8;
+                    }
+                }
+            }
         }
-        if let Some(h) = r.store.locals.head(item)
-            && let Some(krate) = r.names.crate_of(h.module)
-            && let Some(atoms) = r.names.cfg_atoms(krate)
-            && let Some(bits) = atoms
-                .iter()
-                .find(|(n, _)| *n == "target_pointer_width")
-                .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
-        {
-            return bits / 8;
+        if let Some(h) = r.store.locals.head(item) {
+            if let Some(krate) = r.names.crate_of(h.module) {
+                if let Some(atoms) = r.names.cfg_atoms(krate) {
+                    if let Some(bits) = atoms.iter()
+                        .find(|(n, _)| *n == "target_pointer_width")
+                        .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
+                    {
+                        return bits / 8;
+                    }
+                }
+            }
         }
         match r.keys.origin(item) {
             Some(super::keys::Origin::Member { container, .. }) if *container != item => item = *container,
@@ -2204,10 +2460,20 @@ fn crate_ptr_bytes<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, mut item: Ite
     8
 }
 
-/// A constant's value as an unsigned integer of at most 16 bytes, from its record's root.
+/// A fully initialized root of at most 16 bytes, read as an unsigned integer.
 pub fn int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128> {
     let root = record.data.allocs.first()?;
-    if !root.relocs.is_empty() || root.bytes.len() > 16 {
+    if !root.relocs.is_empty() || root.bytes.len() > 16 || record.init_masks.len() != record.data.allocs.len() {
+        return None;
+    }
+    // The evaluator zeroes unwritten bytes. Only the mask distinguishes them from real zeros.
+    let words = record.init_masks.first()?.as_slice();
+    if root.bytes.is_empty() {
+        return words.is_empty().then_some(0);
+    }
+    let &[mask] = words else { return None };
+    let required = (1u64 << root.bytes.len()) - 1;
+    if mask & required != required {
         return None;
     }
     let mut v = 0u128;
@@ -2215,4 +2481,44 @@ pub fn int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128> {
         v |= u128::from(b) << (8 * k);
     }
     Some(v)
+}
+
+#[cfg(test)]
+#[test]
+fn int_of_requires_an_initialized_root() {
+    use blaze_consteval::DataRecord;
+    use blaze_own::Vec;
+
+    let alloc = Alloc::global();
+    let value = (1u128 << 127) | 0x1234;
+    let mut record = ConstRecord {
+        key: RecordKey(ContentId([0; 32])),
+        data: DataRecord::literal(&value.to_le_bytes(), alloc),
+        init_masks: Vec::new_in(alloc),
+        mut_statics: Vec::new_in(alloc),
+        reads: Vec::new_in(alloc),
+        fns: Vec::new_in(alloc),
+        vtables: Vec::new_in(alloc),
+        type_ids: Vec::new_in(alloc),
+    };
+    assert_eq!(int_of(&record), None);
+    record.init_masks.push(Vec::new_in(alloc));
+    assert_eq!(int_of(&record), None);
+    record.init_masks[0].push(0xffff);
+    assert_eq!(int_of(&record), Some(value));
+    for byte in 0..16 {
+        record.init_masks[0][0] = 0xffff ^ (1u64 << byte);
+        assert_eq!(int_of(&record), None);
+    }
+    record.data = DataRecord::literal(&[0x34, 0x12], alloc);
+    record.init_masks[0][0] = 0b11;
+    assert_eq!(int_of(&record), Some(0x1234));
+    record.init_masks[0].push(0);
+    assert_eq!(int_of(&record), None);
+
+    record.data = DataRecord::literal(&[], alloc);
+    record.init_masks[0].clear();
+    assert_eq!(int_of(&record), Some(0));
+    record.init_masks.push(Vec::new_in(alloc));
+    assert_eq!(int_of(&record), None);
 }

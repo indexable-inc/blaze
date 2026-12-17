@@ -1,7 +1,8 @@
 //! The glyph protocol request (ghostty's apc/glyph/request.zig): the APC body after `25a1;`
 //! buffered, then classified by its verb. Options are read when asked for, as ghostty does.
 
-use blaze_own::Alloc;
+use blaze_base64::DecodeError;
+use blaze_own::{Alloc, AllocFailure};
 
 use super::glyf::{Entry, GlyfError, Outline};
 use crate::kitty::{Payload, num};
@@ -18,6 +19,14 @@ pub enum RequestError {
     OutOfMemory,
 }
 
+impl From<AllocFailure> for RequestError {
+    fn from(failure: AllocFailure) -> Self {
+        match failure {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Self::OutOfMemory,
+        }
+    }
+}
+
 /// The bytes of one request, buffered up to a cap (`CommandParser`).
 #[derive(Debug)]
 pub struct Parser<'a> {
@@ -27,29 +36,30 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(max_bytes: usize, alloc: Alloc<'a>) -> Parser<'a> {
+        let max_bytes = max_bytes.min(crate::kitty::apc::Protocol::Glyph.default_max_bytes().0);
         Parser { data: Payload::new(alloc), max_bytes }
     }
 
     /// One byte (`feed`): refused once `max_bytes` are held.
     pub fn feed(&mut self, byte: u8) -> Result<(), RequestError> {
-        if self.data.len() >= self.max_bytes {
+        if self.data.as_slice().len() >= self.max_bytes {
             return Err(RequestError::OutOfMemory);
         }
-        self.data.try_extend_from_slice(&[byte]).map_err(|_| RequestError::OutOfMemory)
+        self.data.try_extend_from_slice(&[byte]).map_err(RequestError::from)
     }
 
     /// Many bytes (`feedSlice`): refused whole if they would pass `max_bytes`.
     pub fn feed_slice(&mut self, bytes: &[u8]) -> Result<(), RequestError> {
-        if self.data.len() + bytes.len() > self.max_bytes {
+        if bytes.len() > self.max_bytes - self.data.as_slice().len() {
             return Err(RequestError::OutOfMemory);
         }
-        self.data.try_extend_from_slice(bytes).map_err(|_| RequestError::OutOfMemory)
+        self.data.try_extend_from_slice(bytes).map_err(RequestError::from)
     }
 
     /// The request (`complete`). A bare one-byte verb such as `s` reads as `s;`.
     pub fn complete(mut self) -> Result<Request<'a>, RequestError> {
-        if self.data.len() == 1 {
-            self.data.try_extend_from_slice(&[b';']).map_err(|_| RequestError::OutOfMemory)?;
+        if self.data.as_slice().len() == 1 {
+            self.data.try_extend_from_slice(b";")?;
         }
         Request::parse(self.data)
     }
@@ -71,10 +81,10 @@ pub enum Request<'a> {
 impl<'a> Request<'a> {
     /// `Request.parse`.
     fn parse(raw: Payload<'a>) -> Result<Request<'a>, RequestError> {
-        if raw.len() < 2 || raw[1] != b';' {
+        let &[verb, b';', ..] = raw.as_slice() else {
             return Err(RequestError::InvalidFormat);
-        }
-        Ok(match raw[0] {
+        };
+        Ok(match verb {
             b's' => Request::Support,
             b'q' => Request::Query(Query { raw }),
             b'r' => Request::Register(Register::new(raw).ok_or(RequestError::InvalidFormat)?),
@@ -93,7 +103,7 @@ pub struct Query<'a> {
 impl Query<'_> {
     /// `cp`, hexadecimal.
     pub fn cp(&self) -> Option<u32> {
-        option_value(&self.raw[2..], b"cp").and_then(read_cp)
+        option_value(self.raw.as_slice().get(2..)?, b"cp").and_then(read_cp)
     }
 }
 
@@ -104,14 +114,23 @@ pub struct Clear<'a> {
 }
 
 impl Clear<'_> {
-    /// `cp`, hexadecimal; `None` when absent or not a code point.
-    pub fn cp(&self) -> Option<u32> {
-        option_value(&self.raw[2..], b"cp").and_then(read_cp)
+    // As with other options the last occurrence wins. Preserve a bare key
+    // as an empty value so it cannot delete an earlier target or clear all.
+    fn cp_value(&self) -> Option<&[u8]> {
+        self.raw.as_slice().get(2..)?.rsplit(|&b| b == b';').find_map(|s| {
+            let value = s.strip_prefix(b"cp")?;
+            if value.is_empty() { Some(value) } else { value.strip_prefix(b"=") }
+        })
     }
 
-    /// Whether `cp=` is present at all, valid or not (`has(.cp)`).
+    /// `cp`, hexadecimal; `None` when absent or not a code point.
+    pub fn cp(&self) -> Option<u32> {
+        self.cp_value().and_then(read_cp)
+    }
+
+    /// A bare `cp` is malformed too. Never turn it into a clear-all.
     pub fn has_cp(&self) -> bool {
-        option_value(&self.raw[2..], b"cp").is_some()
+        self.cp_value().is_some()
     }
 }
 
@@ -214,10 +233,10 @@ pub enum PayloadError {
 impl<'a> Register<'a> {
     /// `Register.init`: `r;`, then at least one more `;`.
     fn new(raw: Payload<'a>) -> Option<Register<'a>> {
-        if raw.len() < 2 || raw[0] != b'r' || raw[1] != b';' {
+        if !raw.as_slice().starts_with(b"r;") {
             return None;
         }
-        let payload_idx = raw.iter().rposition(|&b| b == b';')?;
+        let payload_idx = raw.as_slice().iter().rposition(|&b| b == b';')?;
         if payload_idx <= 1 {
             return None;
         }
@@ -225,7 +244,7 @@ impl<'a> Register<'a> {
     }
 
     fn options(&self) -> &[u8] {
-        &self.raw[2..self.payload_idx]
+        self.raw.as_slice().get(2..self.payload_idx).unwrap_or_default()
     }
 
     fn value(&self, key: &[u8]) -> Option<&[u8]> {
@@ -234,7 +253,11 @@ impl<'a> Register<'a> {
 
     /// The base64 payload after the last `;`.
     pub fn payload(&self) -> &[u8] {
-        &self.raw[self.payload_idx + 1..]
+        self.raw
+            .as_slice()
+            .get(self.payload_idx..)
+            .and_then(|s| s.strip_prefix(b";"))
+            .unwrap_or_default()
     }
 
     /// `cp`: no default.
@@ -258,7 +281,7 @@ impl<'a> Register<'a> {
         match self.value(b"reply") {
             Some(b"0") => Reply::None,
             Some(b"2") => Reply::Failures,
-            _ => Reply::All,
+            None | Some(_) => Reply::All,
         }
     }
 
@@ -363,13 +386,23 @@ impl<'a> Register<'a> {
         }
         let mut data = Payload::new(alloc);
         with alloc = alloc {
-            data.storage.bytes.try_resize(size, 0).map_err(|_| PayloadError::OutOfMemory)?;
-        }
+            data.storage.bytes.try_resize(size, 0).map_err(|failure| match failure {
+                AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => {
+                    PayloadError::OutOfMemory
+                }
+            })?;
+        };
         let n = blaze_base64::STANDARD
             .decode_into(payload, data.storage.bytes.as_mut_slice())
-            .map_err(|_| PayloadError::MalformedPayload)?;
-        let entry = Entry::new(&data[..n]).map_err(|_| PayloadError::MalformedPayload)?;
-        entry.decode(alloc).map_err(|e| match e {
+            .map_err(|error| match error {
+                DecodeError::NotASymbol { .. }
+                | DecodeError::Length { .. }
+                | DecodeError::Padding { .. }
+                | DecodeError::TrailingBits { .. }
+                | DecodeError::OutputTooSmall(_) => PayloadError::MalformedPayload,
+            })?;
+        let decoded = data.as_slice().get(..n).ok_or(PayloadError::MalformedPayload)?;
+        Entry::new(decoded).and_then(|entry| entry.decode(alloc)).map_err(|e| match e {
             GlyfError::OutOfMemory => PayloadError::OutOfMemory,
             GlyfError::CompositeNotSupported => PayloadError::CompositeUnsupported,
             GlyfError::InstructionsNotSupported => PayloadError::HintingUnsupported,
@@ -398,10 +431,7 @@ fn option_value<'r>(raw: &'r [u8], key: &[u8]) -> Option<&'r [u8]> {
         return None;
     }
     raw.split(|&b| b == b';')
-        .filter_map(|seg| {
-            let eq = seg.iter().position(|&b| b == b'=')?;
-            (&seg[..eq] == key).then(|| &seg[eq + 1..])
-        })
+        .filter_map(|seg| seg.strip_prefix(key)?.strip_prefix(b"="))
         .last()
 }
 
@@ -419,17 +449,13 @@ mod tests {
     }
 
     fn register(data: &[u8]) -> Register<'static> {
-        match parse(data).unwrap() {
-            Request::Register(r) => r,
-            other => panic!("not a register: {other:?}"),
-        }
+        let Request::Register(r) = parse(data).unwrap() else { panic!("not a register") };
+        r
     }
 
     fn clear(data: &[u8]) -> Clear<'static> {
-        match parse(data).unwrap() {
-            Request::Clear(c) => c,
-            other => panic!("not a clear: {other:?}"),
-        }
+        let Request::Clear(c) = parse(data).unwrap() else { panic!("not a clear") };
+        c
     }
 
     // ghostty request.zig:601 "support command"
@@ -561,7 +587,7 @@ mod tests {
     #[test]
     fn register_decodes_glyf_payload() {
         let outline = register(b"r;cp=e0a0;AAAAAAAAAAAAAA==").decode_glyf_payload(alloc()).unwrap();
-        assert_eq!((outline.points.len(), outline.contours.len()), (0, 0));
+        assert_eq!((outline.points().len(), outline.contours().len()), (0, 0));
     }
 
     // ghostty request.zig:799 "register rejects malformed glyf payload"

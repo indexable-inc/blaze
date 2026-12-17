@@ -84,7 +84,8 @@ pub enum TyView {
     Pat(Ty, TyList),
     Adt(ItemKey, TyList),
     FnDef(ItemKey, TyList),
-    /// Inputs, then the output last; its ABI and safety.
+    /// Inputs followed by output, with ABI and safety. Keep the original
+    /// list handle or use TypeCtx::rebuild_view to preserve its binder.
     FnPtr(TyList, FnPtrHeader),
     /// A closure of this body and its signature (a `FnPtr`).
     Closure(ExprId, Ty),
@@ -119,8 +120,8 @@ pub enum TyView {
     ConstParam(u32),
     /// A const variable (`kind` is `VarKind::Const`).
     ConstInfer(Var),
-    /// A trait object: `PNode::Dynamic`'s view, its predicates in that one order (made by
-    /// `TypeCtx::mk` from a `PNode::Dynamic`, never reordered here).
+    /// Trait object predicates in portable order. The list handle also
+    /// identifies the object lifetime when supplied by a region column.
     Dynamic(TyList),
     /// The predicate rows of a `Dynamic` (`PNode::ExTrait`, `ExProj`, `ExAuto`): not types.
     ExTrait(ItemKey, TyList),
@@ -222,6 +223,24 @@ pub trait TypeCtx {
 
     /// The interned type of `v`.
     fn mk(&mut self, v: TyView) -> Result<Ty, CheckError>;
+    /// Rebuild after replacing children, retaining any region metadata held
+    /// outside the public view.
+    fn rebuild_view(&mut self, _original: Ty, view: TyView) -> Result<Ty, CheckError> {
+        self.mk(view)
+    }
+    /// Complete pointer header, including the binder arity and effects omitted by TyView.
+    fn fn_ptr_header(&self, ptr: Ty) -> Option<blaze_ty::FnHeader>;
+    /// Retain a pointer's binder, ABI and signature while assigning a concrete effect row.
+    fn with_fn_effects(&mut self, ptr: Ty, effects: blaze_ty::effect_ty::EffectSet) -> Result<Ty, CheckError>;
+    /// Explicit effects carried in a resolved function pointer's binder, if any.
+    fn declared_fn_effects(&self, ptr: Ty) -> Option<blaze_ty::effect_ty::EffectSet> {
+        self.fn_ptr_header(ptr)?.declared_effects()
+    }
+    /// Structural retries must compare any lifetime information omitted by
+    /// the view. Contexts representing the entire header in TyView have none.
+    fn same_region_header(&self, _a: Ty, _b: Ty) -> bool {
+        true
+    }
     /// The flags of the interned node, including every child's flags.
     fn ty_flags(&self, t: Ty) -> TyFlags;
     /// A cached property of the interned type. Unknown leaves the decision to the caller.
@@ -259,7 +278,7 @@ pub trait TypeCtx {
     /// Whether a type of `l`, resolved, holds a type, integer, float or const variable made
     /// after `mark` was taken (rustc's `fudge_inference_if_ok`: a variable made inside a probe
     /// is gone after its rollback; one made before is the same variable after it). Region
-    /// variables are not counted, as `list_has_infer` does not count them.
+    /// variables have no counter in this mark, so reject hints retaining them.
     fn list_has_infer_since(&mut self, l: TyList, mark: VarMark) -> bool;
     /// Makes `a` and `b` equal, binding variables. `Ok(false)`: they cannot be, and nothing was
     /// bound (the context rolls back its own partial work).
@@ -308,9 +327,9 @@ pub trait TypeCtx {
     /// Appends the goal of every obligation still pending (neither proved nor failed), in the
     /// order registered: what an E0282 names as waiting on its variable (rules/writeback.rs
     /// `undecided_of`).
-    fn pending_goals(&self, out: &mut blaze_own::Vec<Goal, blaze_own::Alloc<'_>>);
+    fn pending_goals(&self, out: &mut blaze_own::cap::Vec<Goal>, alloc: blaze_own::Alloc<'_>) -> Result<(), CheckError>;
     /// Appends every obligation still pending (goal + cause), in registration order.
-    fn pending_obligations(&self, out: &mut blaze_own::Vec<Obligation, blaze_own::Alloc<'_>>);
+    fn pending_obligations(&self, out: &mut blaze_own::cap::Vec<Obligation>, alloc: blaze_own::Alloc<'_>) -> Result<(), CheckError>;
     /// Whether `goal` may hold, evaluated in a probe (`predicate_may_hold`): nothing is bound.
     fn may_hold<W: World>(
         &mut self,
@@ -326,8 +345,9 @@ pub trait TypeCtx {
     fn why_chain<W: World>(
         &mut self,
         goal: Goal,
-        steps: &mut blaze_own::Vec<crate::diag::PendingWhyStep, blaze_own::Alloc<'_>>,
+        steps: &mut blaze_own::cap::Vec<crate::diag::PendingWhyStep>,
         reads: &mut Reads<'_, '_, W>,
+        steps_alloc: blaze_own::Alloc<'_>,
     ) -> Result<Option<crate::diag::WhyLeaf>, Stop>;
     /// Why `goal` is still undecided (blaze-solve `Solver::why_maybe`), in a probe: nothing is
     /// bound. The steps from `goal` down to the first goal under it that is undecided by itself
@@ -338,8 +358,9 @@ pub trait TypeCtx {
     fn why_maybe_chain<W: World>(
         &mut self,
         goal: Goal,
-        steps: &mut blaze_own::Vec<crate::diag::PendingWhyStep, blaze_own::Alloc<'_>>,
+        steps: &mut blaze_own::cap::Vec<crate::diag::PendingWhyStep>,
         reads: &mut Reads<'_, '_, W>,
+        steps_alloc: blaze_own::Alloc<'_>,
     ) -> Result<Option<crate::diag::WhyLeaf>, Stop>;
     /// The typed cause of an undecided `goal` that stalled on an opaque type: the first opaque
     /// its evaluation read whose hidden type the world does not give this body, `skip`'s aside
@@ -409,6 +430,9 @@ pub trait TypeCtx {
         ref_traits: [Option<ItemKey>; 4],
     ) -> bool;
 
+    /// Supply the solver with field names for structural row predicates.
+    fn remember_schema(&mut self, schema: RecordSchema, names: &[Name]);
+
     /// Constructs a structural record type carrying an optional owner-scoped `defaults` tag
     /// (0 = anonymous / untagged; ignored by structural equality and unification).
     fn mk_record_with_defaults(&mut self, schema: RecordSchema, defaults: u64, fields: TyList) -> Result<Ty, CheckError> {
@@ -431,9 +455,12 @@ pub trait TypeCtx {
         shape: crate::world::Shape,
         name: Name,
         reads: &mut Reads<'_, '_, W>,
-        out: &mut blaze_own::Vec<crate::world::AssocItem, blaze_own::Alloc<'_>>,
+        out: &mut blaze_own::cap::Vec<crate::world::AssocItem>,
+        alloc: blaze_own::Alloc<'_>,
     ) -> Result<(), Stop> {
-        out.extend_from_slice(reads.inherent(shape, name)?);
+        with alloc = alloc {
+            out.try_extend_from_slice(reads.inherent(shape, name)?).map_err(crate::error::table_alloc)?;
+        }
         Ok(())
     }
 }

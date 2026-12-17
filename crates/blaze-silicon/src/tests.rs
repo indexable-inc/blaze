@@ -35,6 +35,175 @@ use crate::probe_live::LiveMetalProbeReport;
 #[cfg(target_os = "macos")]
 use crate::window::RtComputePass;
 
+use crate::metal::{AsyncLeases, MetalBuffer, SyncLeases};
+
+fn exercise_buffer_exclusion(mut buffer: MetalBuffer, other: MetalBuffer) {
+    let read = buffer.as_slice::<u32>();
+    assert!(buffer.has_active_host_borrow());
+    assert!(SyncLeases::new().bind(&buffer).is_err());
+    assert!(AsyncLeases::new().bind(&buffer).is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    assert_eq!(read, &[0, 0]);
+    buffer.reclaim_for_gpu();
+    buffer.check_gpu_bind().expect("GPU may bind a reclaimed mapping");
+    let _ = buffer.as_slice::<u32>();
+    buffer.as_mut_slice::<u32>()[0] = 7;
+    buffer.check_gpu_bind().expect("exclusive write cleared prior read");
+
+    let first = buffer.borrow_slice::<u32>();
+    let second = buffer.borrow_slice::<u32>();
+    assert_eq!(first, &[7, 0]);
+    assert_eq!(first, [7, 0]);
+    let expected: &[u32] = &[7, 0];
+    assert_eq!(second, expected);
+    drop(first);
+    // An empty guard owns no reservation and must leave the live reader intact.
+    assert!(buffer.borrow_mut_slice::<u32>().as_ref().is_empty());
+    assert!(buffer.check_gpu_bind().is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    drop(second);
+    let mut writer = buffer.borrow_mut_slice::<u32>();
+    writer.as_mut()[1..].copy_from_slice(&[9]);
+    assert_eq!(writer, [7, 9]);
+    assert_eq!(&writer.as_ref()[..1], &[7]);
+    assert!(buffer.borrow_slice::<u32>().is_empty());
+    assert!(buffer.borrow_mut_slice::<u32>().as_ref().is_empty());
+    assert!(buffer.try_borrow_slice::<u32>().is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    assert!(buffer.check_gpu_bind().is_err());
+    drop(writer);
+
+    let mut sync = SyncLeases::new();
+    sync.bind(&buffer).expect("bind for synchronous command");
+    sync.bind(&buffer).expect("rebind same synchronous resource");
+    assert!(buffer.try_borrow_slice::<u32>().is_err());
+    drop(sync);
+    assert!(!buffer.is_gpu_in_flight());
+
+    fn encode(a: &MetalBuffer, b: &MetalBuffer) -> Result<AsyncLeases, SiliconError> {
+        let mut pending = AsyncLeases::new();
+        pending.bind(a)?;
+        pending.bind(a)?;
+        pending.bind(b)?;
+        Ok(pending)
+    }
+    let blocked = other.borrow_slice::<u32>();
+    assert!(encode(&buffer, &other).is_err());
+    assert!(!buffer.is_gpu_in_flight());
+    drop(blocked);
+    let command = encode(&buffer, &other).expect("encode both buffers");
+    let mut overlapping = AsyncLeases::new();
+    overlapping.bind(&buffer).expect("overlapping GPU lease");
+    assert!(buffer.is_gpu_in_flight());
+    assert!(buffer.try_borrow_slice::<u32>().is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    drop(command);
+    assert!(!other.is_gpu_in_flight());
+    assert!(buffer.is_gpu_in_flight());
+    drop(overlapping);
+    assert_eq!(buffer.borrow_slice::<u32>(), &[7, 9]);
+    let pending = encode(&buffer, &other).expect("submit before dropping buffer");
+    drop(buffer);
+    assert!(other.is_gpu_in_flight());
+    drop(pending);
+    assert!(!other.is_gpu_in_flight());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn portable_shared_mapping_exclusion() -> Result<(), SiliconError> {
+    exercise_buffer_exclusion(MetalBuffer::test_buffer()?, MetalBuffer::test_buffer()?);
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn async_command_refuses_unscoped_read() -> Result<(), SiliconError> {
+    let buffer = MetalBuffer::test_buffer()?;
+    let mut command = AsyncLeases::new();
+    command.bind(&buffer)?;
+    assert!(buffer.try_as_slice::<u32>().is_err());
+    assert!(buffer.as_slice::<u32>().is_empty());
+    assert!(buffer.borrow_slice::<u32>().is_empty());
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn async_command_refuses_unscoped_write() -> Result<(), SiliconError> {
+    let mut buffer = MetalBuffer::test_buffer()?;
+    let mut command = AsyncLeases::new();
+    command.bind(&buffer)?;
+    assert!(buffer.try_as_mut_slice::<u32>().is_err());
+    assert!(buffer.as_mut_slice::<u32>().is_empty());
+    assert!(buffer.borrow_mut_slice::<u32>().as_ref().is_empty());
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn command_capacity_fails_without_partial_registration() -> Result<(), SiliconError> {
+    let mut buffers = bstd::vec::FixedVec::<MetalBuffer, { crate::metal::COMMAND_BUFFERS }>::new();
+    for _slot in 0..crate::metal::COMMAND_BUFFERS {
+        buffers.push(MetalBuffer::test_buffer()?).map_err(|full| {
+            SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!("{full}")))
+        })?;
+    }
+    let buffers = buffers.as_slice();
+    let mut pending = AsyncLeases::new();
+    for buffer in buffers {
+        pending.bind(buffer)?;
+    }
+    let first = buffers.first().ok_or_else(|| {
+        SiliconError::MetalBufferFailed(ErrorMsg::from_str_trunc("empty lease table"))
+    })?;
+    pending.bind(first)?;
+    let extra = MetalBuffer::test_buffer()?;
+    assert!(matches!(pending.bind(&extra), Err(SiliconError::MetalBufferFailed(_))));
+    assert!(!extra.is_gpu_in_flight());
+    drop(pending);
+    assert!(buffers.iter().all(|buffer| !buffer.is_gpu_in_flight()));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_shared_mapping_exclusion() {
+    let Ok(metal) = MetalDevice::system_default() else { return };
+    exercise_buffer_exclusion(
+        metal.new_buffer_shared(8).expect("first shared buffer"),
+        metal.new_buffer_shared(8).expect("second shared buffer"),
+    );
+    let ring = ReadbackRing::<u32, 4>::new(&metal, 2).expect("shared readback ring");
+    let kernel = metal.compile_msl(
+        "#include <metal_stdlib>\nusing namespace metal;\n\
+         kernel void store_value(device uint *out [[buffer(0)]]) { out[0] = 42u; }",
+        "store_value",
+    ).expect("compile store_value");
+    let bindings = [crate::MetalSlotBinding { slot: 0, buffer: ring.write_buf(0) }];
+    let submit = || metal.submit_indexed(&kernel, &bindings, None, [1; 3], [1; 3]);
+    let command = submit().expect("submit store_value");
+    assert!(ring.read_completed(3, 3).is_none());
+    command.wait_until_completed();
+    assert_eq!(ring.read_completed(3, 3).expect("completed slot").first(), Some(&42));
+    let next = submit().expect("resubmit store_value");
+    command.wait_and_finish_optional_timing().expect("finish prior command");
+    assert!(ring.read_completed(3, 3).is_none());
+    drop(next);
+    assert!(!ring.write_buf(0).is_gpu_in_flight());
+    let writer = ring.write_buf_typed(0).borrow_mut_slice();
+    assert!(ring.read_completed(3, 3).is_none());
+    drop(writer);
+    let read = ring.read_completed(3, 3).expect("read released slot");
+    assert!(matches!(submit(), Err(SiliconError::MetalBufferFailed(_))));
+    assert!(matches!(
+        metal.dispatch_buffers(&kernel, &[ring.write_buf(4)], [1; 3], [1; 3]),
+        Err(SiliconError::MetalBufferFailed(_))
+    ));
+    drop(read);
+    ring.write_buf(4).check_gpu_bind().expect("slot reusable after host read");
+}
+
 #[test]
 fn fp16_exact_normals_and_zeros() {
     let cases: &[(f32, u16)] = &[
@@ -132,8 +301,10 @@ fn fp16_slice_round_trip() {
     let src = [0.0f32, -0.0, 1.0, 1.5, -3.25, 4.0, 65_504.0, f32::INFINITY];
     let mut encoded = [0u16; 8];
     let mut decoded = [0.0f32; 8];
-    f32_slice_to_f16(&src, &mut encoded);
-    f16_slice_to_f32(&encoded, &mut decoded);
+    assert!(f32_slice_to_f16(&src, &mut encoded[..7]).is_err());
+    assert!(f16_slice_to_f32(&encoded, &mut decoded[..7]).is_err());
+    f32_slice_to_f16(&src, &mut encoded).expect("encode eight lanes");
+    f16_slice_to_f32(&encoded, &mut decoded).expect("decode eight lanes");
     for (orig, back) in src.iter().zip(decoded.iter()) {
         assert_eq!(orig.to_bits(), back.to_bits());
     }
@@ -419,6 +590,14 @@ struct Vec4Pod {
     xyzw: [f32; 4],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<Vec4Pod>() == 16);
+    assert!(core::mem::offset_of!(Vec4Pod, xyzw) == 0);
+};
+
+// SAFETY: The four f32 lanes cover all 16 bytes and accept all bit patterns.
+unsafe impl Pod for Vec4Pod {}
+
 #[test]
 fn pipeline_cache_content_hash_determinism_and_input_sensitivity() {
     let base_src = "kernel void k(device float* a [[buffer(0)]]) { a[0] = 1.0f; }";
@@ -536,19 +715,47 @@ fn graph_format_markers_and_readback_ring_slot_math() {
     // Live triple-buffered slot progression with N = 4 and in_flight_depth = 3.
     for frame_idx in 0u64..32 {
         let w = ReadbackRing::<Vec4Pod, 4>::write_slot_index(frame_idx);
-        assert_eq!(w, (frame_idx % 4) as usize);
+        assert_eq!(u64::try_from(w), Ok(frame_idx % 4));
         let r = ReadbackRing::<Vec4Pod, 4>::read_slot_index(frame_idx, 3);
         if frame_idx < 3 {
             assert_eq!(r, None, "warmup frame {frame_idx} must not expose unread slot");
         } else {
             let r_slot = r.expect("frame >= in_flight_depth must yield completed slot");
-            assert_eq!(r_slot, ((frame_idx - 3) % 4) as usize);
+            assert_eq!(u64::try_from(r_slot), Ok((frame_idx - 3) % 4));
             assert_ne!(r_slot, w, "read slot must never alias in-flight write slot");
         }
     }
-    // Refuses in_flight_depth >= N which would alias the active write slot.
+    // Zero and a full revolution both select the active write slot.
+    assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 0), None);
+    assert_eq!(ReadbackRing::<Vec4Pod, 0>::read_slot_index(10, 0), None);
+    assert_eq!(ReadbackRing::<Vec4Pod, 0>::write_slot_index(10), 0);
     assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 4), None);
     assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 5), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn typed_initialization_preserves_nonzero_pod_defaults() {
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    struct Marker(u32);
+    // SAFETY: Marker is transparent over u32 and imposes no validity constraints.
+    unsafe impl Pod for Marker {}
+    impl Default for Marker {
+        fn default() -> Self {
+            Self(1)
+        }
+    }
+
+    let Ok(metal) = MetalDevice::system_default() else {
+        // The sandbox can block device discovery.
+        return;
+    };
+    let values = [1, u32::MAX];
+    let buffer = metal.new_typed_buffer_from_slice(&values).expect("typed copy");
+    assert_eq!(buffer.as_slice(), &values);
+    let ring = ReadbackRing::<Marker, 4>::new(&metal, 2).expect("typed defaults");
+    assert_eq!(ring.read_latest_sync(0)[1].0, 1);
 }
 
 #[cfg(target_os = "macos")]
@@ -623,9 +830,10 @@ fn live_ping_pong_and_readback_ring_progression() {
         assert_eq!(ring.read_latest_sync(slot_idx), &[Vec4Pod::default(), Vec4Pod::default()]);
     }
 
-    for frame_idx in 0u64..8 {
+    for frame in 0u8..8 {
+        let frame_idx = u64::from(frame);
         let marker = Vec4Pod {
-            xyzw: [(frame_idx + 1) as f32, (frame_idx * 2) as f32, 3.0, 4.0],
+            xyzw: [f32::from(frame + 1), f32::from(frame * 2), 3.0, 4.0],
         };
         ring.write_buf_typed_mut(frame_idx).as_mut_slice()[0] = marker;
 
@@ -639,7 +847,7 @@ fn live_ping_pong_and_readback_ring_progression() {
             Some(completed) => {
                 assert!(frame_idx >= 3);
                 let expected = Vec4Pod {
-                    xyzw: [((frame_idx - 3) + 1) as f32, ((frame_idx - 3) * 2) as f32, 3.0, 4.0],
+                    xyzw: [f32::from(frame - 2), f32::from((frame - 3) * 2), 3.0, 4.0],
                 };
                 assert_eq!(completed[0], expected);
             }
@@ -783,6 +991,13 @@ kernel void sum_tex_pair_to_u32(
         assert!(matches!(overflow, Err(SiliconError::InvalidArgument(_))));
         assert_eq!(graph.len(), 2);
 
+        let reader = readback.read_latest_sync(0);
+        assert!(matches!(
+            graph.execute_headless(&metal, &[], None),
+            Err(SiliconError::MetalBufferFailed(_))
+        ));
+        drop(reader);
+
         // Execute both passes in one Metal command buffer headless and verify exact GPU readback.
         let gpu_ns = graph
             .execute_headless(&metal, &[], None)
@@ -795,11 +1010,11 @@ kernel void sum_tex_pair_to_u32(
 
     let out = readback.read_latest_sync(0);
     assert_eq!(out.len(), 16);
-    for y in 0u32..4 {
-        for x in 0u32..4 {
-            let expected = 2 * x + 2 * y + 40;
+    for y in 0u8..4 {
+        for x in 0u8..4 {
+            let expected = u32::from(2 * x + 2 * y + 40);
             assert_eq!(
-                out[(y * 4 + x) as usize],
+                out[usize::from(y * 4 + x)],
                 expected,
                 "GPU sum mismatch at pixel ({x}, {y})"
             );
@@ -808,7 +1023,7 @@ kernel void sum_tex_pair_to_u32(
 }
 
 /// 32-byte zero-padding single-root-pointer struct matching MSL 3.2 `struct TwoPassRoot`.
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct TwoPassRoot {
     in_ptr: u64,
@@ -818,11 +1033,18 @@ struct TwoPassRoot {
     len: u32,
 }
 
-const _: () = assert!(
-    core::mem::size_of::<TwoPassRoot>() == 32 && core::mem::align_of::<TwoPassRoot>() == 8
-);
+const _: () = {
+    use core::mem::offset_of;
+    assert!(core::mem::size_of::<TwoPassRoot>() == 32);
+    assert!(core::mem::align_of::<TwoPassRoot>() == 8);
+    assert!(offset_of!(TwoPassRoot, in_ptr) == 0);
+    assert!(offset_of!(TwoPassRoot, mid_ptr) == 8);
+    assert!(offset_of!(TwoPassRoot, out_ptr) == 16);
+    assert!(offset_of!(TwoPassRoot, scale) == 24);
+    assert!(offset_of!(TwoPassRoot, len) == 28);
+};
 
-// SAFETY: `#[repr(C)]` with 3×u64 + f32 + u32 = 32 bytes, zero padding, all bit patterns valid.
+// SAFETY: 3×u64 + f32 + u32 fill all 32 bytes at alignment 8, and all bit patterns are valid.
 unsafe impl Pod for TwoPassRoot {}
 
 #[test]
@@ -1132,9 +1354,9 @@ kernel void pass3_wave_bias(
 
     const LEN: usize = 256;
     let mut init_in = [0.0f32; LEN];
-    for (i, slot) in init_in.iter_mut().enumerate() {
+    for (i, slot) in (0u16..).zip(&mut init_in) {
         // Exact binary IEEE-754 quarter-steps so all intermediate results are exact (bit-exact across FMA).
-        *slot = (i as f32) * 0.25;
+        *slot = f32::from(i) * 0.25;
     }
 
     let in_buf = metal.new_typed_buffer_from_slice(&init_in).expect("allocate in_buf");
@@ -1161,7 +1383,7 @@ kernel void pass3_wave_bias(
         mid_ptr: mid_buf.gpu_address(),
         out_ptr: out_buf.gpu_address(),
         scale: 2.0,
-        len: LEN as u32,
+        len: u32::try_from(LEN).expect("root element count fits u32"),
     };
 
     let pipelines = [
@@ -1171,7 +1393,7 @@ kernel void pass3_wave_bias(
     ];
     let resident = [in_buf.raw_buffer_ref(), mid_buf.raw_buffer_ref(), out_buf.raw_buffer_ref()];
 
-    let mut scope = frame_buf.begin_frame();
+    let mut scope = frame_buf.begin_frame().expect("idle frame");
     let (off1, root1) = scope.alloc_with_offset(&root_payload).expect("alloc root1");
     let (off2, root2) = scope.alloc_with_offset(&root_payload).expect("alloc root2");
     let (off3, root3) = scope.alloc_with_offset(&root_payload).expect("alloc root3");
@@ -1215,6 +1437,14 @@ kernel void pass3_wave_bias(
         zero_wave_runner.execute(&cmd, &scope, &pipelines, &resident),
         Err(SiliconError::InvalidArgument(_))
     ));
+
+    let bytes = scope.written_bytes();
+    assert!(matches!(
+        metal.execute_unified_cmds(&cmd, &scope, &pipelines, &resident),
+        Err(SiliconError::MetalBufferFailed(_))
+    ));
+    assert_eq!(bytes.len(), 96);
+    scope.reclaim_for_gpu();
 
     // Execute the full UnifiedCmdBuf in ONE Apple Silicon Metal command buffer!
     let stats = metal
@@ -1260,18 +1490,22 @@ mod hardware {
         AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed,
         GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef,
     };
+    use bstd::int::{Cast, idx};
     use bstd::machine::{Handler, Perform};
     use core::mem::size_of;
 
     use super::{ErrorMsg, MetalLanguageVersion, MetalPipelineCache};
     use crate::{MetalBackendConfig, MetalGpuBackend, MetalKernelSpec, SiliconHost, objc};
 
-    const LEN: usize = 4096;
+    const ELEMENTS: u32 = 4096;
+    const LEN: usize = idx(ELEMENTS);
     const THREADS: u32 = 64;
-    const GRID: [u32; 3] = [LEN as u32 / THREADS, 1, 1];
+    const GROUPS: u32 = ELEMENTS / THREADS;
+    const GRID: [u32; 3] = [GROUPS, 1, 1];
     const FUEL_PER_GROUP: u64 = 10;
-    const FUEL: u64 = GRID[0] as u64 * FUEL_PER_GROUP;
-    const BUFFER_BYTES: u64 = (LEN * size_of::<f32>()) as u64;
+    const FUEL: u64 = Cast::<u32, u64>::widen(GROUPS) * FUEL_PER_GROUP;
+    const HOST_BYTES: usize = LEN * size_of::<f32>();
+    const BUFFER_BYTES: u64 = Cast::<usize, u64>::widen(HOST_BYTES);
     const KERNEL_ID: u128 = 0x0053_4158_5059;
     const CERT: [u8; 32] = [0xA5; 32];
     const SCHEMA: u128 = 0xA11C_E001;
@@ -1320,7 +1554,7 @@ kernel void silicon_saxpy(
                 safety_cert_digest: CERT,
                 uniform_schema_hash: SCHEMA,
                 workgroup_size: [THREADS, 1, 1],
-                max_gpu_fuel: FUEL as u32,
+                max_gpu_fuel: u32::try_from(FUEL).expect("kernel fuel fits u32"),
             })
             .expect("seal test kernel"),
             msl_source: SAXPY,
@@ -1331,8 +1565,12 @@ kernel void silicon_saxpy(
     }
 
     fn samples() -> ([f32; LEN], [f32; LEN]) {
-        let x = core::array::from_fn(|i| (i as i32 - 2000) as f32 * 0.125);
-        let y = core::array::from_fn(|i| (i % 31) as f32 - 15.0);
+        let x = core::array::from_fn(|i| {
+            (f32::from(u16::try_from(i).expect("SAXPY index fits u16")) - 2000.0) * 0.125
+        });
+        let y = core::array::from_fn(|i| {
+            f32::from(u8::try_from(i % 31).expect("remainder fits u8")) - 15.0
+        });
         (x, y)
     }
 
@@ -1381,8 +1619,8 @@ kernel void silicon_saxpy(
             .expect("submit Metal SAXPY");
         assert_eq!(backend.in_flight_dma(), 1);
         assert!(backend.free_vram(out_id, BUFFER_BYTES).is_err());
-        assert!(backend.read_vram(out_id, &mut [0; BUFFER_BYTES as usize]).is_err());
-        assert!(backend.write_vram(x_buf.id(), &[0; BUFFER_BYTES as usize]).is_err());
+        assert!(backend.read_vram(out_id, &mut [0; HOST_BYTES]).is_err());
+        assert!(backend.write_vram(x_buf.id(), &[0; HOST_BYTES]).is_err());
         let outcome = sub.wait(&gpu, backend).expect("wait for Metal SAXPY");
         assert_eq!(outcome.status, GpuDispatchStatus::Completed, "{:?}", backend.last_error());
         assert_eq!(outcome.gpu_fuel_used, FUEL);
@@ -1430,7 +1668,7 @@ kernel void silicon_saxpy(
 
         fn remove(&mut self) -> Result<(), ErrorMsg> {
             if let Some(path) = &self.path {
-                objc::remove_test_archive(path.as_str(), self.archive.as_deref())?;
+                objc::remove_test_archive(path.as_str(), self.archive.as_ref().map(ErrorMsg::as_str))?;
                 self.path = None;
             }
             Ok(())
@@ -1439,14 +1677,29 @@ kernel void silicon_saxpy(
 
     impl Drop for ArchiveDir {
         fn drop(&mut self) {
-            let _ = self.remove();
+            if let Err(err) = self.remove() {
+                // The success path checks remove explicitly. During unwinding,
+                // report cleanup failures without triggering a second panic.
+                let msg = ErrorMsg::from_fmt(format_args!("archive cleanup failed: {}\n", err.as_str()));
+                let mut bytes = msg.as_str().as_bytes();
+                while !bytes.is_empty() {
+                    // SAFETY: write borrows this live slice only for the call.
+                    let n = unsafe { objc::write(2, bytes.as_ptr().cast(), bytes.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                    let Ok(count) = usize::try_from(n) else { break };
+                    let Some(rest) = bytes.get(count..) else { break };
+                    bytes = rest;
+                }
+            }
         }
     }
 
     #[test]
     fn bstd_gpu_metal_binary_archive_cold_warm_e2e_live() {
         let mut dir = ArchiveDir::create();
-        let path = dir.path.as_deref().expect("created archive directory");
+        let path = dir.path.as_ref().expect("created archive directory").as_str();
         let cache = MetalPipelineCache::new(path, MetalLanguageVersion::V2_4)
             .expect("configure binary archive cache");
         let open = || MetalGpuBackend::open(config(3 * BUFFER_BYTES, Some(cache)))
@@ -1458,7 +1711,7 @@ kernel void silicon_saxpy(
             let device = backend.device().info();
             let path = cache.archive_path(spec.msl_source, spec.entry_name, device.name.as_str())
                 .expect("derive binary archive path");
-            assert!(path.ends_with(".metallib"));
+            assert!(path.as_str().ends_with(".metallib"));
             dir.archive = Some(path);
             let stats = backend.register_msl_kernel(&spec).expect("cold pipeline").expect("cache stats");
             assert!(!stats.cache_hit);
@@ -1468,7 +1721,7 @@ kernel void silicon_saxpy(
             run_saxpy(&backend, &kernel);
             stats.archive_bytes
         };
-        let archive = dir.archive.as_deref().expect("recorded archive path");
+        let archive = dir.archive.as_ref().expect("recorded archive path").as_str();
         let file_size = objc::posix_file_size(archive)
             .unwrap_or_else(|err| panic!("read archive size: {}", err.as_str()));
         assert_eq!(file_size, archive_bytes);
@@ -1594,74 +1847,68 @@ kernel void silicon_saxpy(
         let mut y_buf: GpuBuf<f32> = gpu.alloc_buf(&backend, LEN).expect("allocate y");
         let mut out_buf: GpuBuf<f32> = gpu.alloc_buf(&backend, LEN).expect("allocate out");
 
-        // Discrete GPU capability must always refuse zero-copy unified slice borrows loudly.
+        let id = x_buf.id();
+        let busy = GpuError::BufferHostBorrowed { buf_id: id };
+        assert!(backend.has_unified_memory());
         assert_eq!(
-            x_buf.as_unified_slice(&discrete_gpu, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
+            x_buf.with_unified_slice(&discrete_gpu, &backend, |_| ()),
+            Err(GpuError::NotUnifiedMemory)
         );
         assert_eq!(
-            x_buf.as_unified_slice_mut(&discrete_gpu, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
+            x_buf.with_unified_slice_mut(&discrete_gpu, &backend, |_| ()),
+            Err(GpuError::NotUnifiedMemory)
         );
 
-        assert!(
-            backend.has_unified_memory(),
-            "Apple Silicon arm64 Metal device must expose unified memory"
-        );
-
-        // Zero-copy host writes directly into Metal StorageModeShared unified memory.
-        let x_ptr = {
-            let mut x_view = x_buf
-                .as_unified_slice_mut(&gpu, &backend)
-                .expect("zero-copy mut borrow x");
-            x_view.copy_from_slice(&x);
-            x_view.as_ptr()
-        };
-        {
-            let mut y_view = y_buf
-                .as_unified_slice_mut(&gpu, &backend)
-                .expect("zero-copy mut borrow y");
-            y_view.copy_from_slice(&y);
-        }
-
-        // Read-only unified borrow returns the exact same zero-copy virtual pointer and blocks
-        // concurrent GPU dispatches or frees until dropped.
-        let x_read = x_buf
-            .as_unified_slice(&gpu, &backend)
-            .expect("zero-copy read borrow x");
-        assert_eq!(x_read.as_ptr(), x_ptr, "unified slice must borrow backing buffer with zero copy");
-        assert_eq!(x_read.as_slice(), &x[..]);
+        let mismatch = GpuError::LengthMismatch { expected: HOST_BYTES, actual: HOST_BYTES - 1 };
         assert_eq!(
-            backend.free_vram(x_buf.id(), BUFFER_BYTES),
-            Err(GpuError::BufferHostBorrowed { buf_id: x_buf.id() })
+            backend.with_unified_bytes(id, BUFFER_BYTES - 1, |_| ()),
+            Err(mismatch)
         );
-        match encode(&kernel, &x_buf, &y_buf, &mut out_buf).submit(&gpu, &backend, GRID, FUEL) {
-            Err(err) => assert_eq!(err, GpuError::BufferHostBorrowed { buf_id: x_buf.id() }),
-            Ok(sub) => {
-                let _ = sub.wait(&gpu, &backend);
-                panic!("GPU dispatch must be refused while CPU unified slice borrow is alive");
-            }
-        }
-        drop(x_read);
+        assert_eq!(
+            backend.with_unified_bytes_mut(id, BUFFER_BYTES - 1, |_| ()),
+            Err(mismatch)
+        );
 
-        // Once the CPU slice borrow guard drops, GPU dispatch executes directly over the
-        // host-written unified memory with zero upload/download staging copies.
+        let x_ptr = x_buf.with_unified_slice_mut(&gpu, &backend, |view| {
+            assert_eq!(backend.with_unified_bytes(id, BUFFER_BYTES, |_| ()), Err(busy));
+            assert_eq!(backend.with_unified_bytes_mut(id, BUFFER_BYTES, |_| ()), Err(busy));
+            assert_eq!(backend.free_vram(id, BUFFER_BYTES), Err(busy));
+            view.copy_from_slice(&x);
+            view.as_ptr()
+        }).expect("write x in shared memory");
+        y_buf.with_unified_slice_mut(&gpu, &backend, |view| view.copy_from_slice(&y))
+            .expect("write y in shared memory");
+
+        x_buf.with_unified_slice(&gpu, &backend, |view| {
+            assert_eq!(view.as_ptr(), x_ptr, "read and write must share the same mapping");
+            assert_eq!(
+                backend.with_unified_bytes(id, BUFFER_BYTES, |bytes| bytes.as_ptr()),
+                Ok(view.as_ptr().cast::<u8>())
+            );
+            assert_eq!(backend.with_unified_bytes_mut(id, BUFFER_BYTES, |_| ()), Err(busy));
+            assert_eq!(backend.free_vram(id, BUFFER_BYTES), Err(busy));
+            let need = encode(&kernel, &x_buf, &y_buf, &mut out_buf)
+                .into_need(&gpu, GRID, FUEL)
+                .expect("encode dispatch while host reads x");
+            assert_eq!(backend.submit_need(need), Err(busy));
+            assert_eq!(view, &x[..]);
+        }).expect("read x in shared memory");
+
+        backend.with_unified_bytes_mut(id, BUFFER_BYTES, |bytes| {
+            assert_eq!(bytes.as_ptr(), x_ptr.cast::<u8>());
+            assert_eq!(bytes.len(), HOST_BYTES);
+        }).expect("reacquire exclusive access after shared reads");
+
         let sub = encode(&kernel, &x_buf, &y_buf, &mut out_buf)
             .submit(&gpu, &backend, GRID, FUEL)
-            .expect("submit SAXPY after unified borrow drop");
+            .expect("submit SAXPY after scoped host access");
         let outcome = sub.wait(&gpu, &backend).expect("wait for SAXPY");
         assert_eq!(outcome.status, GpuDispatchStatus::Completed, "{:?}", backend.last_error());
 
-        {
-            let out_view = out_buf
-                .as_unified_slice(&gpu, &backend)
-                .expect("zero-copy read borrow output");
-            let actual: &[f32; LEN] = out_view
-                .as_slice()
-                .try_into()
-                .expect("exact SAXPY output length");
+        out_buf.with_unified_slice(&gpu, &backend, |view| {
+            let actual: &[f32; LEN] = view.try_into().expect("exact SAXPY output length");
             assert_saxpy(&x, &y, actual);
-        }
+        }).expect("read SAXPY output in shared memory");
 
         out_buf.free(&gpu, &backend).expect("free output");
         y_buf.free(&gpu, &backend).expect("free y");
@@ -1726,8 +1973,12 @@ program(1.3)
         }).expect("compile and load the FP16 ANE graph");
         const WIDTH: usize = 32;
         const ELEMS: usize = WIDTH * WIDTH;
-        let lhs: [f32; ELEMS] = core::array::from_fn(|i| (i % 13) as f32 - 6.0);
-        let rhs: [f32; ELEMS] = core::array::from_fn(|i| (i % 7) as f32 - 3.0);
+        let lhs: [f32; ELEMS] = core::array::from_fn(|i| {
+            f32::from(u8::try_from(i % 13).expect("remainder fits u8")) - 6.0
+        });
+        let rhs: [f32; ELEMS] = core::array::from_fn(|i| {
+            f32::from(u8::try_from(i % 7).expect("remainder fits u8")) - 3.0
+        });
         let mut a = backend.alloc_tensor_f16(desc).expect("allocate ANE lhs");
         let mut b = backend.alloc_tensor_f16(desc).expect("allocate ANE rhs");
         let mut out = backend.alloc_tensor_f16(desc).expect("allocate ANE output");

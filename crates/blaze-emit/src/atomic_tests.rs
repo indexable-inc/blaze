@@ -14,12 +14,11 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
+use crate::test_support::{must_ok, must_ok_msg};
 use crate::{
-    Isa, Os,
-    tests::{emitted_for, mask, run},
+    Isa,
+    tests::{WIDTHS, emitted_for, mask, run},
 };
-
-const SIZES: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
 
 fn isa(lse: bool) -> Isa {
     Isa { arch: crate::Arch::Arm64, lse, os: crate::tests::HOST_OS }
@@ -28,7 +27,7 @@ fn isa(lse: bool) -> Isa {
 /// Whether the host AArch64 CPU implements FEAT_LSE (`cas`/`ldadd`/`swp`/etc.). Emitting LSE
 /// code is always tested, but executing it is skipped on ARMv8.0 hosts lacking LSE to avoid
 /// `SIGILL`.
-fn host_lse() -> bool {
+pub(super) fn host_lse() -> bool {
     is_aarch64_feature_detected!("lse")
 }
 
@@ -41,42 +40,39 @@ fn function(
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let test_alloc = blaze_own::testing::heap().alloc();
     let sig = with alloc = test_alloc {
-        let mut sig_params = blaze_own::cap::Vec::with_capacity(params.len());
+        let mut sig_params = crate::scratch_vec(blaze_own::cap::Vec::with_capacity(params.len()));
         for &ty in params {
-            sig_params.push(Param::of(ty));
+            sig_params.0.push(Param::of(ty));
         }
-        let mut sig_rets = blaze_own::cap::Vec::with_capacity(rets.len());
+        let mut sig_rets = crate::scratch_vec(blaze_own::cap::Vec::with_capacity(rets.len()));
         for &ty in rets {
-            sig_rets.push(Param::of(ty));
+            sig_rets.0.push(Param::of(ty));
         }
-        let sig = b.sig(Conv::C, Variadic::No, &sig_params, &sig_rets);
-        sig_rets.free();
-        sig_params.free();
-        sig
+        b.sig(Conv::C, Variadic::No, sig_params.as_slice(), sig_rets.as_slice())
     };
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let out = with alloc = test_alloc {
-        let mut values = blaze_own::cap::Vec::with_capacity(params.len());
+        let mut values = crate::scratch_vec(blaze_own::cap::Vec::with_capacity(params.len()));
         for &ty in params {
-            values.push(b.param(ty));
+            values.0.push(b.param(ty));
         }
-        let out = body(&mut b, &values);
-        values.free();
-        out
+        body(&mut b, values.as_slice())
     };
     b.ret(&out);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 fn attrs(ty: Ty) -> MemAttrs {
-    MemAttrs::aligned((ty.bits(64) / 8).trailing_zeros() as u8)
+    let bits = ty.bits(64);
+    let bytes = bits / 8 + u32::from(bits % 8 != 0);
+    MemAttrs::aligned(must_ok(u8::try_from(bytes.trailing_zeros())))
 }
 
 /// What `rmw` stores, of `old` and `v` at `width` bits (both zero-extended).
 fn apply(rmw: AtomicRmw, width: u32, old: u64, v: u64) -> u64 {
-    let signed = |x: u64| ((x << (64 - width)) as i64) >> (64 - width);
+    let signed = |x: u64| (x << (64 - width)).cast_signed() >> (64 - width);
     let out = match rmw {
         AtomicRmw::Xchg => v,
         AtomicRmw::Add => old.wrapping_add(v),
@@ -85,8 +81,8 @@ fn apply(rmw: AtomicRmw, width: u32, old: u64, v: u64) -> u64 {
         AtomicRmw::Nand => !(old & v),
         AtomicRmw::Or => old | v,
         AtomicRmw::Xor => old ^ v,
-        AtomicRmw::Max => signed(old).max(signed(v)) as u64,
-        AtomicRmw::Min => signed(old).min(signed(v)) as u64,
+        AtomicRmw::Max => signed(old).max(signed(v)).cast_unsigned(),
+        AtomicRmw::Min => signed(old).min(signed(v)).cast_unsigned(),
         AtomicRmw::Umax => old.max(v),
         AtomicRmw::Umin => old.min(v),
     };
@@ -98,30 +94,31 @@ fn apply(rmw: AtomicRmw, width: u32, old: u64, v: u64) -> u64 {
 #[test]
 fn every_rmw_kind_stores_what_rust_computes() {
     for lse in [true, false] {
-        for ty in SIZES {
+        for ty in WIDTHS {
             let width = ty.bits(64);
             let values = crate::tests::edges(width);
             for rmw in AtomicRmw::ALL {
                 for ordering in Ordering::ALL {
-                    let func = function(&[Ty::PTR, ty], &[ty], |b, v| {
-                        vec![b.atomic_rmw(rmw, Flags::NONE.with_ordering(ordering), v[0], v[1], attrs(ty))]
+                    let func = function(&[Ty::PTR, ty], &[Ty::I64], |b, v| {
+                        let old = b.atomic_rmw(rmw, Flags::NONE.with_ordering(ordering), v[0], v[1], attrs(ty));
+                        vec![if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, old) } else { old }]
                     });
-                    let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+                    let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
                     if lse && !host_lse() {
                         continue;
                     }
                     let exec = run::place(&code, |_| unreachable!());
                     for &old in &values {
                         for &v in &values {
-                            let (old, v) = (old as u64, v as u64);
+                            let (old, v) = (must_ok(u64::try_from(old)), must_ok(u64::try_from(v)));
                             let sentinel = 0xa5a5_a5a5_a5a5_a5a5 & !mask(width);
                             let mut cell = Box::new(old | sentinel);
-                            let at = &mut *cell as *mut u64 as u64;
-                            let got = run::call(&exec, [at, v, 0, 0]) & mask(width);
+                            let at = crate::tests::addr_u64(&raw mut *cell);
+                            let got = run::call(&exec, [at, v, 0, 0]);
                             let what = format!("{rmw:?} {ordering:?} i{width} lse {lse}: old {old:#x}, operand {v:#x}");
                             assert_eq!(got, old, "{what}: the returned old value");
                             assert_eq!(*cell & mask(width), apply(rmw, width, old, v), "{what}: the stored value");
-                            assert_eq!(*cell & !mask(width), sentinel, "{what}: the bytes past the access");
+                            assert_eq!(*cell & !mask(width), sentinel & !mask(width.max(8)), "{what}: padding and adjacent bytes");
                         }
                     }
                 }
@@ -142,7 +139,7 @@ fn cmpxchg_succeeds_and_fails() {
         (Ordering::Relaxed, Ordering::SeqCst),
     ];
     for lse in [true, false] {
-        for ty in SIZES {
+        for ty in WIDTHS {
             let width = ty.bits(64);
             for (success, failure) in pairs {
                 for weak in [false, true] {
@@ -151,34 +148,32 @@ fn cmpxchg_succeeds_and_fails() {
                         true => flags.union(Flags::WEAK),
                         false => flags,
                     };
-                    let func = function(&[Ty::PTR, ty, ty], &[ty, Ty::I1], |b, v| {
+                    let func = function(&[Ty::PTR, ty, ty], &[Ty::I64, Ty::I64], |b, v| {
                         let pair = b.cmpxchg(flags, v[0], v[1], v[2], attrs(ty));
-                        vec![b.project(pair, 0), b.project(pair, 1)]
+                        let old = b.project(pair, 0);
+                        let ok = b.project(pair, 1);
+                        let old = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, old) } else { old };
+                        vec![old, b.convert(Op::Zext, Flags::NONE, Ty::I64, ok)]
                     });
-                    let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+                    let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
                     if lse && !host_lse() {
                         continue;
                     }
                     let exec = run::place(&code, |_| unreachable!());
-                    // SAFETY: an emitted C function of a pointer and two integers returning two
-                    // integers, which AAPCS64 returns in x0 and x1 as it does this struct.
-                    let f = unsafe {
-                        core::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Two>(exec.code_address() as usize)
-                    };
                     let top = mask(width);
                     for (old, expected, new) in [(5u64, 5u64, 9u64), (5, 6, 9), (top, top, 0), (top, top - 1, 1), (0, 0, top)] {
+                        let (old, expected, new) = (old & top, expected & top, new & top);
                         let sentinel = 0x5a5a_5a5a_5a5a_5a5a & !top;
                         let mut cell = Box::new(old | sentinel);
-                        let at = &mut *cell as *mut u64 as u64;
-                        let Two(got, ok) = f(at, expected, new);
+                        let (got, ok) = call_cmpxchg(&exec, &mut cell, expected, new);
                         let what = format!("{success:?}/{failure:?} weak {weak} i{width} lse {lse}: {old:#x} {expected:#x} {new:#x}");
-                        assert_eq!(got & top, old, "{what}: the old value");
-                        assert_eq!(ok & 1 == 1, old == expected, "{what}: the flag");
+                        assert_eq!(got, old, "{what}: the old value");
+                        assert_eq!(ok, u64::from(old == expected), "{what}: the flag");
                         let want = match old == expected {
-                            true => new,
-                            false => old,
+                            true => new | (sentinel & !mask(width.max(8))),
+                            false => old | sentinel,
                         };
-                        assert_eq!(*cell, want | sentinel, "{what}: the cell");
+                        assert_eq!(*cell, want, "{what}: the cell");
                     }
                 }
             }
@@ -203,18 +198,14 @@ fn far_cells_keep_cmpxchg_old_values() {
                 let pair = b.cmpxchg(flags, v[0], v[1], v[2], attrs(Ty::I64));
                 vec![b.project(pair, 0), b.project(pair, 1)]
             });
-            let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+            let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
             if lse && !host_lse() {
                 continue;
             }
             let exec = run::place(&code, |_| unreachable!());
-            // SAFETY: an emitted C function of a pointer and two integers returning two
-            // integers, which AAPCS64 returns in x0 and x1 as it does this struct.
-            let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> Two>(exec.code_address() as usize) };
             for (old, expected, new) in [(5u64, 5u64, 9u64), (5, 6, 9)] {
                 let mut cell = Box::new(old);
-                let at = &mut *cell as *mut u64 as u64;
-                let Two(got, ok) = f(at, expected, new);
+                let (got, ok) = call_cmpxchg(&exec, &mut cell, expected, new);
                 let what = format!("lse {lse}, after {pad} values: {old:#x} {expected:#x} {new:#x}");
                 assert_eq!(got, old, "{what}: the old value");
                 assert_eq!(ok & 1 == 1, old == expected, "{what}: the flag");
@@ -224,22 +215,47 @@ fn far_cells_keep_cmpxchg_old_values() {
     }
 }
 
-#[repr(C)]
-struct Two(u64, u64);
+/// The input widths range from i1 to i64. The far-frame fixture returns an i1
+/// flag, so only bit zero of x1 is significant there.
+fn call_cmpxchg(
+    exec: &blaze_launch_rt::exec::Executable,
+    cell: &mut u64,
+    expected: u64,
+    new: u64,
+) -> (u64, u64) {
+    let old: u64;
+    let flag: u64;
+    // SAFETY: both live fixtures take a naturally aligned, exclusive cell in x0
+    // and width-masked values in x1 and x2. They return old and success in x0
+    // and x1, restore SP and callee-saved registers, and never unwind. Permit
+    // memory and stack accesses and declare all AAPCS64 call clobbers.
+    unsafe {
+        core::arch::asm!(
+            "blr x16",
+            in("x16") exec.code_address(),
+            inlateout("x0") cell as *mut u64 => old,
+            inlateout("x1") expected => flag,
+            in("x2") new,
+            clobber_abi("C"),
+        );
+    }
+    (old, flag)
+}
 
 /// `atomic_load` and `atomic_store` at every size and ordering they may take, and every fence.
 #[test]
 fn ordered_loads_stores_and_fences_run() {
     let lse = host_lse();
-    for ty in SIZES {
+    for ty in WIDTHS {
         let width = ty.bits(64);
         for ordering in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
-            let load = function(&[Ty::PTR], &[ty], |b, v| {
-                vec![b.atomic_load(ty, Flags::NONE.with_ordering(ordering), v[0], attrs(ty))]
+            let load = function(&[Ty::PTR], &[Ty::I64], |b, v| {
+                let value = b.atomic_load(ty, Flags::NONE.with_ordering(ordering), v[0], attrs(ty));
+                vec![if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, value) } else { value }]
             });
-            let exec = run::place(&emitted_for(load.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
+            let exec = run::place(&must_ok_msg(emitted_for(load.view(), &[], isa(lse)), "emits"), |_| unreachable!());
             let cell = Box::new(0x0102_0304_0506_0708u64);
-            let got = run::call(&exec, [&*cell as *const u64 as u64, 0, 0, 0]) & mask(width);
+            let got = run::call(&exec, [crate::tests::addr_u64(&raw const *cell), 0, 0, 0]);
             assert_eq!(got, *cell & mask(width), "a {ordering:?} load of i{width}");
         }
         for ordering in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
@@ -247,10 +263,10 @@ fn ordered_loads_stores_and_fences_run() {
                 b.atomic_store(Flags::NONE.with_ordering(ordering), v[1], v[0], attrs(ty));
                 vec![b.iconst(Ty::I64, 0)]
             });
-            let exec = run::place(&emitted_for(store.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
+            let exec = run::place(&must_ok_msg(emitted_for(store.view(), &[], isa(lse)), "emits"), |_| unreachable!());
             let mut cell = Box::new(u64::MAX);
-            run::call(&exec, [&mut *cell as *mut u64 as u64, 0x1122_3344_5566_7788, 0, 0]);
-            assert_eq!(*cell, (0x1122_3344_5566_7788 & mask(width)) | !mask(width), "a {ordering:?} store of i{width}");
+            run::call(&exec, [crate::tests::addr_u64(&raw mut *cell), 0x1122_3344_5566_7788, 0, 0]);
+            assert_eq!(*cell, (0x1122_3344_5566_7788 & mask(width)) | !mask(width.max(8)), "a {ordering:?} store of i{width}");
         }
     }
     for single in [false, true] {
@@ -264,7 +280,7 @@ fn ordered_loads_stores_and_fences_run() {
                 b.fence(flags);
                 vec![v[0]]
             });
-            let exec = run::place(&emitted_for(fence.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
+            let exec = run::place(&must_ok_msg(emitted_for(fence.view(), &[], isa(lse)), "emits"), |_| unreachable!());
             assert_eq!(run::call(&exec, [7, 0, 0, 0]), 7, "a {ordering:?} fence (single thread {single})");
         }
     }
@@ -298,7 +314,7 @@ fn adder(ty: Ty, ordering: Ordering) -> Func<Global> {
     b.begin(exit);
     let zero = b.iconst(Ty::I64, 0);
     b.ret(&[zero]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// Two threads each add 1 N times to one counter: it ends at exactly 2N, with LSE and with the
@@ -309,23 +325,22 @@ fn two_threads_racing_fetch_adds_reach_two_n() {
     for lse in [true, false] {
         for (ty, ordering) in [(Ty::I64, Ordering::Relaxed), (Ty::I64, Ordering::SeqCst), (Ty::I16, Ordering::AcqRel)] {
             let func = adder(ty, ordering);
-            let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+            let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
             if lse && !host_lse() {
                 continue;
             }
             let exec = run::place(&code, |_| unreachable!());
-            let entry = exec.code_address() as usize;
             let counter = std::sync::atomic::AtomicU64::new(0);
-            let at = counter.as_ptr() as usize;
+            // SAFETY: the live C adder takes a counter pointer and count, returning zero.
+            // Both workers use the same atomic width. The full-width read follows both joins.
+            let f = unsafe { exec.as_fn::<unsafe extern "C" fn(*mut u64, u64) -> u64>() };
             let gate = std::sync::Barrier::new(2);
             std::thread::scope(|s| {
                 for _ in 0..2 {
                     s.spawn(|| {
-                        // SAFETY: an emitted C function of a pointer and a count; the pointer is
-                        // `counter`, alive until the scope ends, written only atomically.
-                        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(usize, u64) -> u64>(entry) };
                         gate.wait();
-                        f(at, N);
+                        // SAFETY: the aligned counter is live and only accessed atomically.
+                        unsafe { f(counter.as_ptr(), N) };
                     });
                 }
             });

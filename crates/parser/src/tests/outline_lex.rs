@@ -74,7 +74,7 @@ fn outline_steps(lexed: &LexedStr<'_>, edition: Edition) -> (u64, usize) {
     let mut steps = 0usize;
     lexed.intersperse_trivia_outline(&output, &mut |step: OutlineStrStep<'_>| {
         steps += 1;
-        write!(hash, "{step:?};").expect("a hash takes every byte");
+        assert_eq!(write!(hash, "{step:?};"), Ok(()), "a hash takes every byte");
     });
     (hash.get(), steps)
 }
@@ -126,6 +126,39 @@ fn the_outline_lex_outlines_as_the_whole_lex() {
     assert!(lazies >= 15, "the corpus's member fn bodies are lazy: {lazies}");
 }
 
+#[test]
+fn slash_rows_never_become_lazy_bodies() {
+    let edition = Edition::CURRENT;
+    for (text, body) in [
+        ("fn f() -> u32 / {diverge} { let x = 1; x }", "{ let x = 1; x }"),
+        ("fn f() / {} {}", "{}"),
+        ("fn f() -> T / e {}", "{}"),
+        ("fn f() -> T / {diverge, ..e} {}", "{}"),
+    ] {
+        let outline = LexedStr::new_outline(edition, text);
+        assert_eq!(lazy_bodies(&outline), 0, "{text}");
+        let input = outline.to_input(edition);
+        let output = Reparser::top_level_item().parse_outline(input.tokens());
+        let mut rows = 0;
+        let mut bodies = 0;
+        outline.intersperse_trivia_outline(&output, &mut |step| match step {
+            OutlineStrStep::Lazy { kind, text: block } => {
+                assert_eq!(kind, SyntaxKind::BLOCK_EXPR);
+                assert_eq!(block, body);
+                bodies += 1;
+            }
+            OutlineStrStep::Step(crate::StrStep::Enter { kind }) => {
+                if kind == SyntaxKind::EFFECT_ROW {
+                    rows += 1;
+                }
+            }
+            OutlineStrStep::Step(crate::StrStep::Error { msg, .. }) => panic!("{text}: {msg}"),
+            OutlineStrStep::Step(crate::StrStep::Token { .. } | crate::StrStep::Exit) => {}
+        });
+        assert_eq!((rows, bodies), (1, 1), "{text}");
+    }
+}
+
 /// Which bodies are skipped: a member fn's, never a head's braces, a const's initializer, a
 /// body holding a refusal, or a fn in a `mod`, a block or a macro call.
 #[test]
@@ -172,11 +205,13 @@ fn a_long_body_is_one_token() {
     let mut buffer = [0u8; HEAD.len() + 2 + 4 * 500 + 3];
     buffer[..HEAD.len()].copy_from_slice(HEAD.as_bytes());
     let mut at = HEAD.len();
-    for piece in core::iter::once("{ ").chain(core::iter::repeat_n("x + ", 500)).chain(core::iter::once("x }")) {
+    for piece in core::iter::once("{ ").chain((0..500).map(|_| "x + ")).chain(core::iter::once("x }")) {
         buffer[at..at + piece.len()].copy_from_slice(piece.as_bytes());
         at += piece.len();
     }
-    let text = core::str::from_utf8(&buffer[..at]).expect("ASCII");
+    let Ok(text) = core::str::from_utf8(&buffer[..at]) else {
+        panic!("expected ASCII fixture");
+    };
     let whole = LexedStr::new(edition, text);
     let outline = LexedStr::new_outline(edition, text);
     let head = LexedStr::new(edition, HEAD);

@@ -24,7 +24,7 @@ use crate::{
 };
 
 fn def(tape: &Tape) -> Def {
-    let n = u8::try_from(tape.below(200, "item")).expect("below 200 fits a u8");
+    let Ok(n) = u8::try_from(tape.below(200, "item")) else { panic!("item exceeds u8") };
     let kind = match tape.below(6, "kind") {
         0 => DefKind::Module,
         1 => DefKind::Enum,
@@ -37,8 +37,8 @@ fn def(tape: &Tape) -> Def {
 
 /// A non-empty set of call shapes, optionally marked Macros 2.0.
 fn shapes(tape: &Tape) -> MacroShapes {
-    let byte = u8::try_from(1 + tape.below(7, "shapes")).expect("below 8 fits a u8");
-    let s = MacroShapes::from_byte(byte).expect("one to seven is a set");
+    let Ok(byte) = u8::try_from(1 + tape.below(7, "shapes")) else { panic!("shapes exceed u8") };
+    let Some(s) = MacroShapes::from_byte(byte) else { panic!("invalid shape set {byte}") };
     if tape.coin("macro2") { s.as_macro2() } else { s }
 }
 
@@ -69,15 +69,16 @@ fn draw_bindings(tape: &Tape) -> ScratchVec<'static, ScopeEntry<&'static str>> u
                 _ => BindingState::Ambiguous(AmbiguityKind::GlobVsGlob),
             };
             let origin = [Origin::Declared, Origin::Import, Origin::Glob, Origin::ExternCrate]
-                [usize::try_from(tape.below(4, "origin")).expect("below 4")];
-            let expansion = u16::try_from(tape.below(3, "expansion")).expect("below 3");
+                [tape.index(4, "origin")];
+            let Ok(expansion) = u16::try_from(tape.below(3, "expansion")) else {
+                panic!("expansion exceeds u16")
+            };
             let binding = Binding { def: def(tape), vis: vis(tape), origin, expansion, state };
             out.push(ScopeEntry { ns, name, binding });
         }
     }
-    let turn = usize::try_from(tape.below(u64::try_from(out.len() + 1).expect("few"), "turn")).expect("few");
-    let len = out.len();
-    out.rotate_left(turn.min(len));
+    let turn = tape.index(out.len() + 1, "turn");
+    out.rotate_left(turn);
     out
 }
 
@@ -97,7 +98,10 @@ pub(super) fn write_scope(rows: &[ScopeEntry<&str>], plant: Plant) -> std::vec::
         let mut out = LinearGuard::new(ScopeBuilder::new(key(200)), |scope| scope.drop_with(heap));
         out.bindings.extend_from_slice(rows);
         out.marks.extend_from_slice(&[TextualMark { child: key(202), len: 1 }, TextualMark { child: key(201), len: 0 }]);
-        out.write_sorted(matches!(plant, Plant::None), heap).expect("a drawn scope holds one binding per slot")
+        match out.write_sorted(matches!(plant, Plant::None), heap) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("writing drawn scope failed: {error}"),
+        }
     }
 }
 
@@ -144,7 +148,10 @@ fn path(tape: &Tape) -> Path<&'static str> using alloc: Alloc<'_> {
         0 => PathKind::Plain,
         1 => PathKind::Crate,
         2 => PathKind::SelfMod,
-        3 => PathKind::Super(u8::try_from(1 + tape.below(3, "supers")).expect("below 4")),
+        3 => {
+            let Ok(count) = u8::try_from(1 + tape.below(3, "supers")) else { panic!("super count exceeds u8") };
+            PathKind::Super(count)
+        }
         4 => PathKind::Abs,
         _ => PathKind::DollarCrate(CrateItemKey(ContentId([7; 32]))),
     };
@@ -162,7 +169,7 @@ fn full_scope(tape: &Tape) -> ScopeBuilder<&'static str> using alloc: Alloc<'_> 
     let mut out = LinearGuard::new(ScopeBuilder::new(key(200)), |builder| builder.drop_with(alloc));
     out.bindings.extend_from_slice(&bindings(tape));
     for _ in 0..tape.below(6, "errors") {
-        let (ns, name_) = (SPACES[usize::try_from(tape.below(3, "ns")).expect("below 3")], name(tape));
+        let (ns, name_) = (SPACES[tape.index(SPACES.len(), "ns")], name(tape));
         let error = match tape.below(9, "error") {
             0 => ScopeError::Import { site: site(tape), path: path(tape), segment: small(tape, 4, "segment"), why: Unresolved::NotFound },
             1 => ScopeError::Macro {
@@ -181,10 +188,12 @@ fn full_scope(tape: &Tape) -> ScopeBuilder<&'static str> using alloc: Alloc<'_> 
         };
         out.errors.push(error);
     }
-    for n in 0..u8::try_from(tape.below(4, "textual")).expect("below 4") {
+    let Ok(textual) = u8::try_from(tape.below(4, "textual")) else { panic!("textual count exceeds u8") };
+    for n in 0..textual {
         out.textual.push(TextualDef { name: name(tape), def: key(100 + n), expansion: 0, shapes: shapes(tape) });
     }
-    for n in 0..u8::try_from(tape.below(3, "marks")).expect("below 3") {
+    let Ok(marks) = u8::try_from(tape.below(3, "marks")) else { panic!("mark count exceeds u8") };
+    for n in 0..marks {
         out.marks.push(TextualMark { child: key(120 + n), len: small(tape, 4, "mark") });
     }
     if tape.coin("a trait import") {
@@ -258,19 +267,20 @@ fn module_decls_round_trip_in_source_order() {
         };
         let mut decls = LinearGuard::new(DeclsBuilder::new(), |decls| decls.drop_with(heap));
         for _ in 0..tape.below(4, "items") {
-            let ns = SPACES[usize::try_from(tape.below(3, "ns")).expect("below 3")];
+            let ns = SPACES[tape.index(SPACES.len(), "ns")];
             decls.items.push(DeclaredItem { name: name(tape), ns, def: def(tape), vis: written(tape) });
         }
-        for n in 0..u8::try_from(tape.below(3, "mods")).expect("below 3") {
+        let Ok(mods) = u8::try_from(tape.below(3, "mods")) else { panic!("module count exceeds u8") };
+        for n in 0..mods {
             let macro_use = tape.coin("macro_use");
             decls.mods.push(ChildModDecl { name: name(tape), module: key(140 + n), vis: written(tape), macro_use, pos: u32::from(n) });
         }
-        for n in 0..tape.below(4, "uses") {
+        for n in 0..small(tape, 4, "uses") {
             let leaf = match tape.coin("glob") {
                 true => UseForm::Glob,
                 false => UseForm::Named { rename: rename(tape), types_only: tape.coin("types only") },
             };
-            let pos = 10 + u32::try_from(n).expect("below 4");
+            let pos = 10 + n;
             decls.uses.push(UseDecl { path: path(tape), leaf, vis: written(tape), pos });
         }
         if tape.coin("an extern crate") {
@@ -292,12 +302,13 @@ fn module_decls_round_trip_in_source_order() {
         if tape.coin("a macro_rules") {
             decls.macro_rules.push(MacroRulesDecl { name: name(tape), def: key(150), pos: 20, export: tape.coin("export"), shapes: shapes(tape) });
         }
-        for n in 0..u8::try_from(tape.below(3, "calls")).expect("below 3") {
+        let Ok(calls) = u8::try_from(tape.below(3, "calls")) else { panic!("call count exceeds u8") };
+        for n in 0..calls {
             let kind = [CallShape::FnLike, CallShape::Attr, CallShape::Derive][usize::from(n)];
             let item = (kind != CallShape::FnLike).then_some(u32::from(n));
             let role = match kind {
                 CallShape::Attr => [CallRole::Call, CallRole::AfterDerive, CallRole::Keep, CallRole::AfterDeriveBeforeDerive]
-                    [usize::try_from(tape.below(4, "role")).expect("below 4")],
+                    [tape.index(4, "role")],
                 CallShape::FnLike | CallShape::Derive => CallRole::Call,
             };
             decls.calls.push(MacroCallDecl { call: key(160 + n), path: path(tape), kind, pos: 30 + u32::from(n), item, role });
@@ -319,7 +330,7 @@ fn module_decls_round_trip_in_source_order() {
 }
 
 #[test]
-fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
+fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() -> Result<(), BuildError> {
     let heap = blaze_own::testing::heap().alloc();
     let head = CrateRootHead {
         krate: KRATE,
@@ -349,10 +360,10 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
         out
     };
     with alloc = heap {
-        let bytes = build([core, alloc_dep]).write(heap).expect("small");
-        assert_eq!(bytes, build([alloc_dep, core]).write(heap).expect("small"), "two orders, two records");
+        let bytes = build([core, alloc_dep]).write(heap)?;
+        assert_eq!(bytes, build([alloc_dep, core]).write(heap)?, "two orders, two records");
         let buffer = Aligned::copy_from(&bytes);
-        let view = CrateRootView::read(&buffer).expect("a written record");
+        let Ok(view) = CrateRootView::read(&buffer) else { panic!("invalid crate root") };
         assert_eq!(view.head(), head);
         assert!(view.externs().eq([("alloc", key(8)), ("core", key(7)), ("me", key(200))]));
         assert_eq!((view.extern_crate("core"), view.extern_crate("std")), (Some(key(7)), None));
@@ -365,12 +376,13 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
         assert!(view.features().eq(["default_field_values", "never_type"]));
         assert!(view.has_feature("default_field_values") && !view.has_feature("let_chains"));
         let back = LinearGuard::new(CrateRootBuilder::from(&view), |builder| builder.drop_with(heap));
-        assert_eq!(back.write(heap).expect("small"), bytes, "the decoded root writes other bytes");
+        assert_eq!(back.write(heap)?, bytes, "the decoded root writes other bytes");
 
         let mut twice = LinearGuard::new(CrateRootBuilder::new(head), |root| root.drop_with(heap));
         twice.extern_prelude.extend_from_slice(&[("core", key(7)), ("core", key(8))]);
         assert!(matches!(twice.write(heap).err(), Some(BuildError::Twice { .. })));
     }
+    Ok(())
 }
 
 #[test]
@@ -379,13 +391,13 @@ fn macro_shapes_wire_bits_and_macro2_flag() {
         let got = MacroShapes::from_byte(byte);
         match byte {
             1..=7 => {
-                let s = got.expect("1..=7 are valid non-macro2 shape sets");
+                let Some(s) = got else { panic!("1..=7 are valid non-macro2 shape sets") };
                 assert_eq!(s.byte(), byte);
                 assert!(!s.is_macro2());
                 assert!(s.in_macro_use_prelude());
             }
             9..=15 => {
-                let s = got.expect("9..=15 are valid macro2 shape sets");
+                let Some(s) = got else { panic!("9..=15 are valid macro2 shape sets") };
                 assert_eq!(s.byte(), byte);
                 assert!(s.is_macro2());
                 assert!(!s.in_macro_use_prelude());

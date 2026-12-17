@@ -36,8 +36,7 @@
 //! and `Plant::NoRecheck` (a reader that does not load the sequence again) and must get that
 //! finding, in the schedule each test names.
 //!
-//! One mask word (`Row<1>`): three fields are enough to tear; the production row's 16 words on
-//! Linux only multiply the executions.
+//! One native mask word (`Row<1>`), as in the production row on Linux and macOS.
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -150,10 +149,10 @@ fn reader_against(writes: Writes, write_plant: Plant, read_plant: Plant, preempt
         {
             let mut tally = lock(tally);
             tally.seen.insert(outcome);
-            if let Ok((_, attempts)) = read
-                && attempts > 1
-            {
-                tally.retried += 1;
+            if let Ok((_, attempts)) = read {
+                if attempts > 1 {
+                    tally.retried += 1;
+                }
             }
         }
         assert!(outcome != Seen::Torn, "a reader returned a torn action: {read:?}");

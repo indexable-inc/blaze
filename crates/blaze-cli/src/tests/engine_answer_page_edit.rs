@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    CommandStore, ContentId, Kept, Key, Name, Printed, REACH_SHARD_PAGES, Rekeyed, Rows, Stored, StoredPages,
+    Tools, WhyWhole, load_pointer, open_root, pages, save_edit, save_edit_rekeying_all,
+};
+use crate::store::Store as _;
 use blaze_cas::plain::Settings;
 use blaze_drive::{Kind, Tool};
 use blaze_engine::{Buffer, Cause, CellId, Done, Edit, Engine, Everything, Gen, Phase, Planned, Plant, Row, Stage};
@@ -19,7 +23,8 @@ fn task(i: u32) -> Name {
     if i == 1 {
         subject.0[..2].copy_from_slice(&task(0).subject.0[..2]);
     }
-    Name::new(Kind::BodyCheck, subject)
+    // All rows deliberately share one opaque payload, with no embedded record keys.
+    Name::new(Kind::Lint, subject)
 }
 
 fn file(group: u32) -> Name {
@@ -45,7 +50,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let leaves = Rows::new_in(frame);
     let tools = Tools([Tool(ContentId([3; 32])); blaze_drive::key::KINDS]);
     let toolchain = blaze_toolchain::ToolchainId([1; 32]);
-    let phase = Phase::new(Stage::Bodies, 0);
+    let phase = Phase::new(Stage::Lints, 0);
     let first = Gen(1);
     let old_source = ContentId([1; 32]);
     let old_payload = blaze_drive::key::content_key(b"before");
@@ -133,7 +138,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         let mut out = std::vec::Vec::with_capacity(dir.page_count());
         for (shard_idx, &shard_key) in dir.page_shards.iter().enumerate() {
             if shard_key == Key::default() {
-                out.extend(core::iter::repeat_n(Key::default(), pages::RADIX_LEAF_PAGES));
+                out.extend(core::iter::repeat(Key::default()).take(pages::RADIX_LEAF_PAGES));
             } else {
                 let bytes = st.get(&cx, shard_key).expect("read shard").expect("shard exists");
                 let shard = pages::decode_radix_shard(
@@ -150,8 +155,8 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     };
     let old_pages = load_pages(&directory, &mut store);
     let next_pages = load_pages(&next, &mut store);
-    let edited_page = page_of(plan.name, next.bits) as usize;
-    let file_page = page_of(edited_file, next.bits) as usize;
+    let edited_page = bstd::int::idx(page_of(plan.name, next.bits));
+    let file_page = bstd::int::idx(page_of(edited_file, next.bits));
     assert_eq!(next.bits, directory.bits);
     assert_ne!(edited_page, file_page);
     assert_ne!(next_pages[edited_page], old_pages[edited_page]);
@@ -165,13 +170,14 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     // The same answer read with every byte hashed and every entry walked (`--verify`): the
     // control the store's proof must equal, row for row.
     let verified = Stored::new(&next, &reopened, &pointer.headers, pages::Check::Hashed, alloc);
-    let other = (2..MEMBERS).map(task).find(|name| ![edited_page, file_page].contains(&(page_of(*name, next.bits) as usize))).expect("unchanged member on another page");
+    let other = (2..MEMBERS).map(task).find(|name| ![edited_page, file_page].contains(&bstd::int::idx(page_of(*name, next.bits)))).expect("unchanged member on another page");
     let mut carried: std::vec::Vec<[u8; 32]> = std::vec::Vec::new();
     if !next.is_radix() {
         let reach = store.named("answer.reach").expect("read published reach root").expect("published reach root");
         carried.extend(reach.chunks_exact(32).map(|bytes| <[u8; 32]>::try_from(bytes).expect("a whole key")));
     } else {
-        let num_shards = next.page_count().div_ceil(REACH_SHARD_PAGES);
+        let pages = next.page_count();
+        let num_shards = pages / REACH_SHARD_PAGES + usize::from(pages % REACH_SHARD_PAGES != 0);
         for shard in 0..num_shards {
             let shard_name = std::format!("answer.reach.{shard:02x}");
             if let Some(reach) = store.named(&shard_name).expect("read published reach shard") {
@@ -214,7 +220,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         assert_eq!((row.key, row.source, row.out, row.serial), (tools.key(name, &source), source, payload.0, entered));
         assert_eq!(answer.cause_on(page, name).expect("cause read"), Some((entered, cause)));
         assert_eq!(answer.record_on(page, name).expect("record read"), Some(payload));
-        let key = next_pages[page_of(name, next.bits) as usize];
+        let key = next_pages[bstd::int::idx(page_of(name, next.bits))];
         let beside = blaze_cas::plain::beside_key(blaze_cas::Key(key.0));
         assert!(carried.iter().any(|bytes| bytes == &beside.0.0), "the new root keeps this page's reach index");
         let held = lent.get(&beside).expect("read reach index").expect("page reach index");
@@ -245,7 +251,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let planted = save_edit_rekeying_all(&cx, &mut store, &lent, "answer", toolchain, target, &tools, &changed, Printed::default(), (lines.0, &lines.1),
         Some(&stored), &leaves, &journal, alloc, frame, None).expect("publish edit, every page keyed");
     assert_eq!(planted.rekeyed.whole, Some(WhyWhole::Planted));
-    assert_ne!(planted.rekeyed.pages as usize, moved, "CONTROL: a commit keying every page is caught by the count");
+    assert_ne!(bstd::int::idx(planted.rekeyed.pages), moved, "CONTROL: a commit keying every page is caught by the count");
     println!("50,000 rows, one edited in a 256-task file: zero pages at open, two read through publication");
 }
 
@@ -283,9 +289,9 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
 
     let graph = Name::unit_graph();
     let graph_file = file(0);
-    let body_file = file(1);
+    let lint_file = file(1);
     let graph_phase = Phase::new(Stage::Units, 1);
-    let body_phase = Phase::new(Stage::Bodies, 0);
+    let lint_phase = Phase::new(Stage::Lints, 0);
     let old_source = ContentId([1; 32]);
     let old_payload = blaze_drive::key::content_key(b"small-before");
     store.put(&cx, old_payload, b"small-before").expect("old payload");
@@ -302,10 +308,10 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
     cold.records.insert(graph, old_payload);
 
     for i in 0..7u32 {
-        let name = Name::new(Kind::BodyCheck, ContentId::of("small one-chunk body", &i.to_le_bytes()));
-        cold.answer.by_file.entry(body_file).or_insert_with(|| Vec::new_in(alloc)).push(name);
+        let name = Name::new(Kind::Lint, ContentId::of("small one-chunk lint", &i.to_le_bytes()));
+        cold.answer.by_file.entry(lint_file).or_insert_with(|| Vec::new_in(alloc)).push(name);
         cold.answer.rows.insert(name, Row {
-            key: tools.key(name, &old_source), phase: body_phase, file: body_file, source: old_source,
+            key: tools.key(name, &old_source), phase: lint_phase, file: lint_file, source: old_source,
             out: old_payload.0, serial: Gen(1), defines: Vec::new_in(alloc), reads: Vec::new_in(alloc),
             by_cell: Vec::new_in(alloc), findings: 0, inline: false, failed: false,
         });

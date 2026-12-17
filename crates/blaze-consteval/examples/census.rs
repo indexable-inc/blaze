@@ -16,6 +16,7 @@
 //! Prints: sites by kind, evaluated and refused, the refusals by stage and cause with counts
 //! and one location each, and the time.
 
+#![forbid(unsafe_code)]
 #![feature(allocator_api, macro_attr)]
 
 use core::time::Duration;
@@ -154,7 +155,7 @@ fn definitions<'s>(streams: &'s [TokenStream<'static>]) -> Vec<(&'s str, MacroDe
                     };
                     MacroDefinition::macro2(params, body, def_at())
                 }
-                _ => continue,
+                NestedKind::FnLike => continue,
             };
             defs.push((stream.text_at(name_at as usize), def));
         }
@@ -255,11 +256,12 @@ fn sources(text: &str, expand: &mut dyn Expand, refused: &mut Vec<String>)
                 refused.push(render(format_args!("macro call refused: {path}: expansion bound")));
                 continue;
             }
-            let range = Range::new(0, text.len() as u32);
+            let item_len = u32::try_from(text.len()).expect("ZIR item spans use u32 offsets");
+            let range = Range::new(0, item_len);
             let call = BodyCall {
                 path, path_mark: None, input: CallInput::Text(input.of(text)), input_marks: InputMarks::NONE,
                 range, written: range, fragment: blaze_expand::Fragment::Items, edition: Edition::E2024,
-                locals: &[], expansions: Expansions { text, item_len: text.len() as u32, starts: &[], calls: &[] },
+                locals: &[], expansions: Expansions { text, item_len, starts: &[], calls: &[] },
             };
             expand.begin_body();
             let mut out = BodyOut::new_in(alloc);
@@ -281,7 +283,7 @@ fn sources(text: &str, expand: &mut dyn Expand, refused: &mut Vec<String>)
                         }
                     }
                 }
-                why => {
+                why @ (Expansion::Unsupported | Expansion::Failed) => {
                     refused.reserve(1);
                     refused.push(render(format_args!("macro call refused: {path}: {why:?}")));
                 }
@@ -316,7 +318,7 @@ impl<'z> Keep<'z> {
         let unhandled = view.and_then(|v| v.unhandled().next()).map(|u| render(format_args!("{:?} ({:?})", blaze_zir::syntax_kind(u.syntax), u.why)));
         let at = self.recs.len();
         self.recs.push(Rec {
-            id: (source, index as u32),
+            id: (source, u32::try_from(index).expect("surface item indices fit u32")),
             parent: item.item.parent.map(|p| (source, p.0)),
             from_file,
             start: item.item.range.start,
@@ -442,7 +444,7 @@ fn walk(
     };
     let root = match src.stat(cx, &below)? {
         Some(meta) if meta.dir => Some(below),
-        _ => tree.cloned(),
+        Some(_) | None => tree.cloned(),
     };
     let mut stack = guarded(Vec::new());
     stack.push(root);
@@ -464,7 +466,7 @@ fn walk(
                     out.reserve(1);
                     out.push((at, String::from_str(listed.path(i)?.as_str())));
                 }
-                _ => {}
+                EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
             }
         }
     }
@@ -472,7 +474,7 @@ fn walk(
 }
 
 fn line_of(text: &str, at: u32) -> usize {
-    text.as_bytes()[..at as usize].iter().filter(|&&b| b == b'\n').count() + 1
+    text.as_bytes().iter().take(at as usize).filter(|&&b| b == b'\n').count() + 1
 }
 
 /// `file` (of tree `tree`) as printed: the tree's last part, then the path within the tree.
@@ -603,7 +605,12 @@ fn census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: 
                         w.declare_value(Value::Static(m), r.name, &v)
                     }
                     ItemDetail::Fn { .. } => w.declare_fn(r.name, &v),
-                    _ => continue,
+                    ItemDetail::Union | ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl
+                    | ItemDetail::TypeAlias | ItemDetail::Mod { .. } | ItemDetail::Use { .. }
+                    | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. }
+                    | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::MacroCall { .. }
+                    | ItemDetail::Variant { .. } | ItemDetail::Field { .. } | ItemDetail::Error
+                    | ItemDetail::Unhandled { .. } => continue,
                 };
                 declared.insert(r.id, got);
             }
@@ -655,19 +662,18 @@ fn census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: 
         };
         let said = |text: &str| String::from_str(text);
         for r in recs {
-            let kind = match (r.what, r.detail) {
-                (What::Body, ItemDetail::Const { .. }) => "const item",
-                (What::Body, ItemDetail::Static { .. }) => "static",
-                (What::AnonConst(range), ItemDetail::Enum) if discs.contains_key(&(r.id, range)) => "discriminant",
-                (What::AnonConst(_), ItemDetail::Enum) => "discriminant",
-                (What::AnonConst(_), _) => "anon const (array length, const arg, default)",
-                _ => continue,
+            let kind = match r.what {
+                What::Body if matches!(r.detail, ItemDetail::Const { .. }) => "const item",
+                What::Body if matches!(r.detail, ItemDetail::Static { .. }) => "static",
+                What::AnonConst(_) if r.detail == ItemDetail::Enum => "discriminant",
+                What::AnonConst(_) => "anon const (array length, const arg, default)",
+                What::Body | What::Signature => continue,
             };
             // The location, and the smallest snippet to hand an owner: the anonymous constant's
             // own text, or the item's first line.
             let snippet = match r.what {
                 What::AnonConst(range) => r.text.get(range.start as usize..range.end as usize).unwrap_or("<range past the item's text>"),
-                _ => r.text.lines().next().unwrap_or_default(),
+                What::Body | What::Signature => r.text.lines().next().unwrap_or_default(),
             };
             // A doc comment is `#[doc = "..."]`, an attribute, not an anonymous constant: one
             // recorded as one is the lowering's, and no constant site.
@@ -695,18 +701,18 @@ fn census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: 
                     None if r.detail == ItemDetail::Enum => {
                         let why = match declared.get(&r.id) {
                             Some(Err(s)) => skip(s),
-                            _ => ("world", said("an associated item's enum"), "census world"),
+                            Some(Ok(_)) | None => ("world", said("an associated item's enum"), "census world"),
                         };
                         verdict(kind, Err(why), at.as_str(), &mut sites)?;
                         continue;
                     }
                     None => w.declare_anon(PNode::Uint(UintTy::Usize)),
                 },
-                _ if associated(r) => {
+                What::Body | What::Signature if associated(r) => {
                     verdict(kind, Err(("world", said("an associated const (impl selection)"), "names (blaze-scope)")), at.as_str(), &mut sites)?;
                     continue;
                 }
-                _ => match declared.get(&r.id) {
+                What::Body | What::Signature => match declared.get(&r.id) {
                     Some(Ok(k)) => *k,
                     Some(Err(s)) => {
                         verdict(kind, Err(skip(s)), at.as_str(), &mut sites)?;

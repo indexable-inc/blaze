@@ -2,9 +2,8 @@
 //!
 //! The implementations are usually trivial, and live in generated.rs
 use crate::{
-    Either, SyntaxKind, SyntaxNode, SyntaxToken, T,
+    Either, SyntaxKind, SyntaxNode, SyntaxToken,
     ast::{self, AstChildren, AstNode, support},
-    match_ast,
 };
 
 pub trait HasName: AstNode {
@@ -21,6 +20,10 @@ pub trait HasVisibility: AstNode {
 
 pub trait HasLoopBody: AstNode {
     fn loop_body(&self) -> Option<ast::BlockExpr> {
+        // AnyHasLoopBody also wraps loops whose condition or iterable is itself a block.
+        if matches!(self.syntax().kind(), SyntaxKind::FOR_EXPR | SyntaxKind::WHILE_EXPR) {
+            return ast::node_ext::second_or_first(support::children(self.syntax()));
+        }
         support::child(self.syntax())
     }
 
@@ -62,7 +65,7 @@ pub trait HasTypeBounds: AstNode {
     }
 
     fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(self.syntax(), T![:])
+        support::token(self.syntax(), SyntaxKind::COLON)
     }
 }
 
@@ -83,48 +86,35 @@ pub trait HasAttrs: AstNode {
     /// to avoid duplicate attributes.
     fn inner_attributes_node(&self) -> Option<SyntaxNode> {
         let syntax = self.syntax();
-        Some(match_ast! {
-            match syntax {
-                // A `SourceFile` contains the inner attributes of itself.
-                ast::SourceFile(_) => syntax.clone(),
-                ast::ExternBlock(it) => it.extern_item_list()?.syntax().clone(),
-                ast::Fn(it) => {
-                    let body = it.body()?;
-                    // An outline's lazy body is parsed when a cursor enters it: one that surely
-                    // starts with no inner attribute stays unparsed.
-                    if body.syntax().is_lazy() && !may_start_with_inner_attr(body.syntax()) {
-                        return None;
-                    }
-                    body.stmt_list()?.syntax().clone()
-                },
-                ast::MatchExpr(it) => it.match_arm_list()?.syntax().clone(),
-                ast::Impl(it) => it.assoc_item_list()?.syntax().clone(),
-                ast::Trait(it) => it.assoc_item_list()?.syntax().clone(),
-                ast::Module(it) => it.item_list()?.syntax().clone(),
-                // Any block expression's, as rustc reads them (`may_carry_attributes` is where
-                // outer ones may go), but a body's, which are its function's. The parser puts
-                // them in the block's statement list.
-                ast::BlockExpr(it) => {
-                    if syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN) {
-                        return None;
-                    }
-                    it.stmt_list()?.syntax().clone()
-                },
-                _ => return None,
+        let kind = syntax.kind();
+        if kind == SyntaxKind::SOURCE_FILE {
+            return Some(syntax.clone());
+        }
+        if kind == SyntaxKind::FN {
+            let body = syntax.child_where(ast::BlockExpr::can_cast)?;
+            // Avoid opening a lazy body that cannot start with an inner attribute.
+            if body.is_lazy() && !may_start_with_inner_attr(&body) {
+                return None;
             }
-        })
+            return body.child_where(ast::StmtList::can_cast);
+        }
+        // A function's block attributes belong to the function.
+        if kind == SyntaxKind::BLOCK_EXPR
+            && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN)
+        {
+            return None;
+        }
+        let list = crate::ast::node_ext::inner_attr_list(kind)?;
+        syntax.child_where(|child| child == list)
     }
 }
 
 /// Whether a lazy block's text may start with an inner attribute:
 /// [`crate::view::block_may_start_with_inner_attr`].
 fn may_start_with_inner_attr(block: &SyntaxNode) -> bool {
-    match block.flat() {
-        Some((tree, at)) => {
-            crate::view::block_may_start_with_inner_attr(&tree.source()[tree.range(at)], false)
-        }
-        None => true,
-    }
+    block.flat()
+        .and_then(|(tree, at)| tree.range(at).checked_slice(tree.text()))
+        .map_or(true, |text| crate::view::block_may_start_with_inner_attr(text, true))
 }
 
 /// Returns all attributes of this node, including inner attributes that may not be directly under this node
@@ -204,7 +194,7 @@ mod tests {
     };
     use crate::{
         AstNode, Edition, SourceFile, Text,
-        ast::{self, HasModuleItem},
+        ast,
         view::block_may_start_with_inner_attr,
     };
 
@@ -257,13 +247,14 @@ mod tests {
         let outline = SourceFile::parse_outline(Text::from(text), Edition::CURRENT);
         let fns: Vec<ast::Fn> = outline
             .tree()
-            .items()
-            .filter_map(|it| match it {
-                ast::Item::Fn(it) => Some(it),
-                _ => None,
-            })
+            .syntax()
+            .children()
+            .filter_map(ast::Fn::cast)
             .collect();
-        let parsed = |it: &ast::Fn| !it.body().unwrap().syntax().is_lazy();
+        let parsed = |it: &ast::Fn| {
+            let Some(body) = it.body() else { panic!("missing function body") };
+            !body.syntax().is_lazy()
+        };
         assert!(fns.iter().all(|it| it.body_is_lazy() && !parsed(it)));
 
         assert_eq!(attrs_including_inner(&fns[0]).count(), 0);
@@ -276,14 +267,9 @@ mod tests {
     fn the_outer_attributes_come_first_then_the_inner_ones() {
         let text = "/// outer\n#[a]\n#[b]\nmod m {\n    #![c]\n    //! inner\n    #![d]\n    #[e]\n    fn f() {}\n}\n";
         let file = SourceFile::parse(text, Edition::CURRENT);
-        let module = file
-            .tree()
-            .items()
-            .find_map(|it| match it {
-                ast::Item::Module(it) => Some(it),
-                _ => None,
-            })
-            .unwrap();
+        let Some(module) = file.tree().syntax().children().find_map(ast::Module::cast) else {
+            panic!("missing module");
+        };
         let with_doc: Vec<(bool, bool)> = attrs_with_doc_including_inner(&module)
             .map(|it| (it.kind().is_inner(), matches!(it, ast::AnyAttr::DocComment(_))))
             .collect();
@@ -299,7 +285,12 @@ mod tests {
             ]
         );
         let names = |attrs: AttrsIncludingInner| -> Vec<String> {
-            attrs.map(|it| it.meta().unwrap().syntax().text().to_string()).collect()
+            attrs
+                .map(|it| {
+                    let Some(meta) = it.meta() else { panic!("missing attribute meta") };
+                    meta.syntax().text().to_string()
+                })
+                .collect()
         };
         assert_eq!(names(attrs_including_inner(&module)), ["a", "b", "c", "d"]);
         let any = ast::AnyHasAttrs::new(module);

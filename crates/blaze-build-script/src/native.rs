@@ -66,28 +66,33 @@ pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closu
 }
 
 fn classify_closure(graph: &UnitGraph<'_>, script: UnitId) -> Closure using alloc: Alloc<'_> {
+    let Some(root) = graph.units.get(script.index()) else {
+        return Closure { runner: Runner::Native { because: script }, no_wasm: None };
+    };
     let count = graph.units.len();
     let mut seen = Scratch::with_capacity(count);
     seen.resize(count, false);
     let mut stack = Scratch::new();
-    for dep in graph.units[script.0 as usize].deps.iter() {
+    for dep in root.deps.iter() {
         stack.push(dep.unit);
     }
     let least = |held: Option<UnitId>, at: UnitId| {
         Some(match held {
             Some(found) if found.0 < at.0 => found,
-            _ => at,
+            Some(_) | None => at,
         })
     };
     let mut because: Option<UnitId> = None;
     let mut no_wasm: Option<UnitId> = None;
     while let Some(at) = stack.pop() {
-        let index = at.0 as usize;
-        if seen[index] {
+        let index = at.index();
+        let (Some(flag), Some(unit)) = (seen.get_mut(index), graph.units.get(index)) else {
+            continue;
+        };
+        if *flag {
             continue;
         }
-        seen[index] = true;
-        let unit = &graph.units[index];
+        *flag = true;
         let name = unit.name.as_str();
         let cannot_be_wasm = NO_WASM_CLASS.binary_search(&name).is_ok();
         if cannot_be_wasm {

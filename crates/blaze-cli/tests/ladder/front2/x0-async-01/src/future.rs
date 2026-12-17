@@ -29,8 +29,6 @@
 //! Left out of core's: stability and diagnostic attributes, `Deref for Pin` and the receiver
 //! impls (no call here derefs a `Pin`), `Waker` and `RawWakerVTable`.
 
-use crate::prelude::*;
-
 #[lang = "pin"]
 pub struct Pin<Ptr> {
     pub pointer: Ptr,

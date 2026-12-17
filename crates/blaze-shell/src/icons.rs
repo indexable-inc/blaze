@@ -46,40 +46,28 @@ pub fn icon_for_file(name: &str, kind: Option<&str>) -> (Icon, [f32; 4]) {
     if matches!(kind, Some("symlink")) {
         return (Icon::Symlink, theme::SERIES_BLUE);
     }
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".rs") {
+    // Match only the relevant bytes without allocating a lowercase copy of a long path.
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    if ext.eq_ignore_ascii_case("rs") {
         return (Icon::Rust, theme::SERIES_ORANGE);
     }
-    if lower.ends_with(".lock") || lower == "cargo.lock" || lower == "uv.lock" || lower == "bun.lock" {
+    if ext.eq_ignore_ascii_case("lock") {
         return (Icon::Lock, theme::INK_3);
     }
-    if lower.ends_with(".toml")
-        || lower.ends_with(".json")
-        || lower.ends_with(".yaml")
-        || lower.ends_with(".yml")
-        || lower.ends_with(".ini")
+    if ["toml", "json", "yaml", "yml", "ini"].iter().any(|s| ext.eq_ignore_ascii_case(s))
     {
         return (Icon::Config, theme::SERIES_AQUA);
     }
-    if lower.ends_with(".md")
-        || lower.ends_with(".txt")
-        || lower.starts_with("license")
-        || lower.starts_with("readme")
-        || lower == "agents.md"
+    if ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("txt")
+        || name.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("license"))
+        || name.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("readme"))
     {
         return (Icon::Doc, theme::INK_2);
     }
-    if lower.ends_with(".nix")
-        || lower.ends_with(".sh")
-        || lower.ends_with(".py")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".tsx")
-        || lower.ends_with(".js")
-        || lower.ends_with(".c")
-        || lower.ends_with(".h")
-        || lower.ends_with(".flecs")
-        || lower.ends_with(".lean")
-        || lower.ends_with(".css")
+    if ["nix", "sh", "py", "ts", "tsx", "js", "c", "h", "flecs", "lean", "css"]
+        .iter()
+        .any(|s| ext.eq_ignore_ascii_case(s))
     {
         return (Icon::Code, theme::INK_2);
     }
@@ -102,7 +90,6 @@ pub fn icon_for_record_key(key: &str) -> Option<(Icon, [f32; 4])> {
 }
 
 /// Draw `icon` inside the square box `[x, y, x + s, y + s]` using GPU SDF primitives.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_icon(
     scene: &mut Scene,
     icon: Icon,
@@ -153,8 +140,8 @@ pub fn draw_icon(
             scene.over_ring(cx, cy, r_outer, s * 0.15, color, clip_id);
             let tooth_r = s * 0.41;
             let dot_r = s * 0.095;
-            for i in 0..6 {
-                let angle = (i as f32) * core::f32::consts::FRAC_PI_3;
+            for i in 0u8..6 {
+                let angle = f32::from(i) * core::f32::consts::FRAC_PI_3;
                 let tx = cx + tooth_r * angle.cos();
                 let ty = cy + tooth_r * angle.sin();
                 scene.over_circle(tx, ty, dot_r, color, clip_id);

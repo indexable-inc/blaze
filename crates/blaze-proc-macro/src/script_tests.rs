@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,6 +14,7 @@ use blaze_build_script::{
     key::{CMode, RunLimits},
 };
 
+use crate::TestValue;
 use crate::{
     script::{ScriptRuntime, ScriptWhy},
     script_sandbox::{GitView, Read, Script, ScriptRoot, Tree, answer_now},
@@ -27,7 +27,7 @@ fn folder(name: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("blaze-script-{name}-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("a temporary folder");
+    fs::create_dir_all(&path).required("a temporary folder");
     path
 }
 
@@ -39,7 +39,7 @@ fn script(name: &str, tree: Tree, env: Vec<(String, String)>) -> Arc<Script> {
     Arc::new(Script {
         package: format!("{name} 0.0.0"),
         tree,
-        root: ScriptRoot::member("").expect("the root package"),
+        root: ScriptRoot::member("").required("the root package"),
         env,
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
@@ -64,10 +64,16 @@ fn script_root_mounts_a_dependency_at_package_and_a_member_in_its_workspace() {
         ..Script::clone(&script("dep", Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None }, Vec::new()))
     };
     assert_eq!(dependency.cwd(), "/package");
-    let member = Script { root: ScriptRoot::member("crates/app").expect("a plain dir"), ..Script::clone(&dependency) };
+    let member = Script { root: ScriptRoot::member("crates/app").required("a plain dir"), ..Script::clone(&dependency) };
     assert_eq!(member.cwd(), "/workspace/crates/app");
-    assert_eq!(ScriptRoot::member("").expect("the root package").seen().to_string(), "/workspace");
+    assert_eq!(ScriptRoot::member("").required("the root package").seen().to_string(), "/workspace");
     assert!(ScriptRoot::member("../x").is_err());
+    assert_eq!(member.root.git_folder(".").as_deref(), Some("crates/app"));
+    assert_eq!(member.root.git_folder("./src//").as_deref(), Some("crates/app/src"));
+    assert_eq!(member.root.git_folder("/workspace/./src").as_deref(), Some("src"));
+    for invalid in ["", "../other", "/elsewhere/../workspace", "/workspace/../workspace"] {
+        assert_eq!(member.root.git_folder(invalid), None);
+    }
 }
 
 const COMMIT_A: &str = "1939939b0c2d4e6f8a1b3c5d7e9f0a2b4c6d8e0f";
@@ -78,10 +84,10 @@ fn checkout(name: &str, files: &[(&str, &str)]) -> (PathBuf, Tree) {
     let root = folder(name);
     for (path, text) in files {
         let path = root.join(path);
-        fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
-        fs::write(&path, text).expect("a fixture file");
+        fs::create_dir_all(path.parent().required("a parent")).required("a folder");
+        fs::write(&path, text).required("a fixture file");
     }
-    let real = crate::script_sandbox::RealRoot::resolve(&root).expect("the fixture's folder resolves");
+    let real = crate::script_sandbox::RealRoot::resolve(&root).required("the fixture's folder resolves");
     (real.path().to_owned(), Tree::Dir(real))
 }
 
@@ -93,15 +99,17 @@ fn ask(tree: &Tree, folder: &str, args: &[&str]) -> (Result<(i32, String), git::
     (answered.map(|answer| (answer.code, answer.stdout.as_str().to_owned())), reads)
 }
 
+#[cfg(unix)]
 #[test]
 fn git_view_never_passes_through_a_linked_folder() {
+    use std::os::unix::fs::symlink;
     use blaze_build_script::git::GitFiles;
     let alloc = blaze_own::testing::heap().alloc();
     let outside = folder("git-view-outside");
-    fs::write(outside.join("secret"), "outside").expect("a fixture file");
+    fs::write(outside.join("secret"), "outside").required("a fixture file");
     let (root, tree) = checkout("git-view-link", &[("inner/f", "inside")]);
-    symlink(&outside, root.join("link")).expect("a link");
-    symlink(outside.join("secret"), root.join("inner/last")).expect("a link");
+    symlink(&outside, root.join("link")).required("a link");
+    symlink(outside.join("secret"), root.join("inner/last")).required("a link");
     let mut reads = Vec::new();
     let mut view = GitView::new(&tree, &mut reads, alloc);
     assert_eq!(view.stat("inner/f").map(|stat| (stat.kind, stat.size)), Some((git::FileKind::File, 6)));
@@ -154,9 +162,9 @@ fn git_answers_a_loose_ref_and_a_new_commit_changes_exactly_its_reads() {
     for absent in ["crates/node/.git", "crates/node/.git/HEAD", "crates/.git", ".git/commondir"] {
         assert_eq!(read_of(&reads, absent).map(|read| read.digest), Some(None), "{absent} in {reads:?}");
     }
-    let loose = read_of(&reads, ".git/refs/heads/main").expect("the loose ref is a read").clone();
-    let head_file = read_of(&reads, ".git/HEAD").expect("HEAD is a read").clone();
-    fs::write(root.join(".git/refs/heads/main"), format!("{COMMIT_B}\n")).expect("the new commit");
+    let loose = read_of(&reads, ".git/refs/heads/main").required("the loose ref is a read").clone();
+    let head_file = read_of(&reads, ".git/HEAD").required("HEAD is a read").clone();
+    fs::write(root.join(".git/refs/heads/main"), format!("{COMMIT_B}\n")).required("the new commit");
     assert_ne!(answer_now(&tree, &loose.subject), Ok(loose.digest), "the commit reruns the script");
     assert_eq!(answer_now(&tree, &head_file.subject), Ok(head_file.digest));
     assert_eq!(ask(&tree, "crates/node", &["rev-parse", "HEAD"]).0, Ok((0, format!("{COMMIT_B}\n"))));
@@ -198,9 +206,9 @@ fn git_follows_a_linked_worktree_to_its_common_folder() {
     }
     assert_eq!(ask(&tree, "wt", &["rev-parse", "--abbrev-ref", "HEAD"]).0, Ok((0, "feature\n".to_owned())));
     let absolute = format!("gitdir: {}/main/.git/worktrees/wt\n", root.display());
-    fs::write(root.join("wt/.git"), absolute).expect("the absolute gitdir");
+    fs::write(root.join("wt/.git"), absolute).required("the absolute gitdir");
     assert_eq!(ask(&tree, "wt", &["rev-parse", "HEAD"]).0, Ok((0, format!("{COMMIT_B}\n"))));
-    fs::write(root.join("wt/.git"), "gitdir: /elsewhere/.git/worktrees/wt\n").expect("a gitdir outside");
+    fs::write(root.join("wt/.git"), "gitdir: /elsewhere/.git/worktrees/wt\n").required("a gitdir outside");
     assert_eq!(ask(&tree, "wt", &["rev-parse", "HEAD"]).0, Err(git::Refused::Outside(git::GitFile::Gitdir)));
 }
 
@@ -263,9 +271,9 @@ fn git_refuses_by_name_what_it_cannot_answer_exactly() {
     assert_eq!(ask(&tree(0, 0), "", &["rev-parse", "HEAD"]).0, Ok((128, String::new())));
     assert_eq!(ask(&tree(0, 0), "", &["status", "--porcelain"]).0, Ok((128, String::new())));
     let words = |command: &str| git::shell_git(command, alloc).map(|words| words.iter().map(|w| w.as_str().to_owned()).collect::<Vec<_>>());
-    assert_eq!(words("git rev-parse --abbrev-ref --symbolic-full-name HEAD").expect("plain"), ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "HEAD"]);
-    assert_eq!(words("git log -1 --pretty=format:'%cI'").expect("quoted"), ["log", "-1", "--pretty=format:%cI"]);
-    assert_eq!(words("git describe --always --tags --match \"tempo/v[0-9]*\"").expect("quoted"), ["describe", "--always", "--tags", "--match", "tempo/v[0-9]*"]);
+    assert_eq!(words("git rev-parse --abbrev-ref --symbolic-full-name HEAD").required("plain"), ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "HEAD"]);
+    assert_eq!(words("git log -1 --pretty=format:'%cI'").required("quoted"), ["log", "-1", "--pretty=format:%cI"]);
+    assert_eq!(words("git describe --always --tags --match \"tempo/v[0-9]*\"").required("quoted"), ["describe", "--always", "--tags", "--match", "tempo/v[0-9]*"]);
     assert_eq!(git::question(&["status", "--porcelain", "--untracked-files=no"]), git::Question::Status { untracked: false, all: false });
     assert_eq!(git::question(&["status", "--porcelain", "-uno"]), git::Question::Status { untracked: false, all: false });
     assert_eq!(git::question(&["status", "--porcelain", "-uall"]), git::Question::Status { untracked: true, all: true });
@@ -276,7 +284,7 @@ fn git_refuses_by_name_what_it_cannot_answer_exactly() {
 
 #[test]
 fn git_answers_a_fetched_source_from_its_commit() {
-    let commit = git::Oid::parse_hex(COMMIT_A.as_bytes()).expect("hex");
+    let commit = git::Oid::parse_hex(COMMIT_A.as_bytes()).required("hex");
     let fetched = Tree::Mem { files: Arc::new(vec![("crates/node/core/build.rs".to_owned(), Vec::new())]), submodules: Arc::from([]), git: Some(commit) };
     let (head, reads) = ask(&fetched, "crates/node/core", &["rev-parse", "HEAD"]);
     assert_eq!(head, Ok((0, format!("{COMMIT_A}\n"))));
@@ -297,55 +305,163 @@ fn git_answers_a_fetched_source_from_its_commit() {
 fn a_git_fact_reruns_its_script_only_when_its_answer_changes() {
     let (root, tree) = checkout("git-cutoff", &[(".git/HEAD", "ref: refs/heads/main\n"), (".git/refs/heads/main", &format!("{COMMIT_A}\n"))]);
     let subject = "git:\nrev-parse HEAD";
-    let first = answer_now(&tree, subject).expect("a git subject");
+    let first = answer_now(&tree, subject).required("a git subject");
     assert!(first.is_some());
-    fs::write(root.join(".git/HEAD"), format!("{COMMIT_A}\n")).expect("detach");
+    fs::write(root.join(".git/HEAD"), format!("{COMMIT_A}\n")).required("detach");
     assert_eq!(answer_now(&tree, subject), Ok(first));
-    fs::write(root.join(".git/HEAD"), format!("{COMMIT_B}\n")).expect("move");
-    let moved = answer_now(&tree, subject).expect("moved git subject");
+    fs::write(root.join(".git/HEAD"), format!("{COMMIT_B}\n")).required("move");
+    let moved = answer_now(&tree, subject).required("moved git subject");
     assert_ne!(moved, first);
-    fs::remove_file(root.join(".git/HEAD")).expect("break");
-    let broken = answer_now(&tree, subject).expect("broken git subject");
+    fs::remove_file(root.join(".git/HEAD")).required("break");
+    let broken = answer_now(&tree, subject).required("broken git subject");
     assert_ne!(broken, first);
     assert_ne!(broken, moved);
+}
+
+#[test]
+#[cfg(unix)]
+fn direct_workspace_run_preserves_manifest_and_records_bounded_live_inputs() {
+    let (root, tree) = checkout("direct-work", &[("inner/.input", "abc\n"), (".blaze/input", "hidden\n"),
+        ("target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+        ("target/input", "built\n")]);
+    fs::create_dir(root.join("empty")).required("empty folder");
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    fs::set_permissions(root.join("inner/.input"), fs::Permissions::from_mode(0o755)).required("executable input");
+    symlink("inner/.input", root.join("link")).required("file alias");
+    symlink("inner", root.join("alias")).required("directory alias");
+    symlink(".", root.join("loop")).required("root alias");
+    let Tree::Dir(real) = &tree else { panic!("expected a checkout") };
+    let exact = crate::script::direct_reads(real, 12).required("exactly twelve reads");
+    assert_eq!(exact.len(), 12);
+    let input = |rows: &[(crate::script_sandbox::Read, Option<[u8; 32]>)]| {
+        let (read, sha) = rows.iter().find(|(read, _)| read.subject == "direct:inner/.input").required("input");
+        (read.digest, *sha)
+    };
+    assert!(matches!(crate::script::direct_reads(real, 11), Err(ScriptWhy::Load(msg)) if msg.contains("READS_CAP")));
+    let store = folder("direct-store");
+    let (_world, fs_root) = crate::record::native_fs_root_for_test(&store).required("native fs root");
+    let rt = ScriptRuntime::new(&store, fs_root).required("runtime");
+    let bin = br#"#!/bin/sh
+set -eu
+test -d empty
+test -x inner/.input
+read -r hidden < .blaze/input
+read -r built < target/input
+test "$hidden" = hidden
+test "$built" = built
+printf '%s' "$CARGO_MANIFEST_DIR" > "$OUT_DIR/root"
+read -r value < link
+printf '%s' "$value" > "$OUT_DIR/result"
+"#;
+    let loaded = rt.load("demo", bin).required("stage script");
+    let request = script("demo", tree.clone(), vec![("OUT_DIR".to_owned(), "/target/demo/out".to_owned())]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let env = blaze_build_script::Env { vars: blaze_build_script::guarded::GuardedVec::new_in(alloc) };
+    let run = rt.run(&loaded, request.clone(), &env, alloc).required("direct run");
+    assert_eq!(run.outputs.file("result"), Some(&b"abc"[..]));
+    let subjects: Vec<&str> = run.reads.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(run.outputs.file("root"), Some(crate::sandbox::os_bytes(root.as_os_str())));
+    assert_eq!(subjects, [
+        "direct:", "direct:.blaze", "direct:.blaze/input", "direct:alias", "direct:empty",
+        "direct:inner", "direct:inner/.input", "direct:link", "direct:loop", "direct:target",
+        "direct:target/CACHEDIR.TAG", "direct:target/input",
+    ]);
+    for read in &run.reads {
+        assert_eq!(answer_now(&tree, &read.subject), Ok(read.digest));
+    }
+    fs::set_permissions(root.join("inner/.input"), fs::Permissions::from_mode(0o644)).required("chmod only");
+    let changed = crate::script::direct_reads(real, 12).required("rescan after chmod");
+    assert_ne!(input(&exact).0, input(&changed).0);
+    assert_ne!(input(&exact).1, input(&changed).1);
+    assert_eq!(answer_now(&tree, "direct:inner/.input"), Ok(input(&changed).0));
+    fs::set_permissions(root.join("inner/.input"), fs::Permissions::from_mode(0o755)).required("restore mode");
+    fs::write(root.join(".blaze/input"), "edited").required("edit hidden input");
+    fs::write(root.join("target/input"), "edited").required("edit tagged input");
+    fs::write(root.join("inner/.input"), "def\n").required("same length edit");
+    fs::write(root.join("empty/new"), "").required("new entry");
+    for subject in ["direct:inner/.input", "direct:empty", "direct:.blaze/input", "direct:target/input"] {
+        let read = run.reads.iter().find(|r| r.subject == subject).required("tracked input");
+        assert_ne!(answer_now(&tree, subject), Ok(read.digest));
+    }
+    symlink(&store, root.join("escape")).required("outside link");
+    assert!(matches!(rt.run(&loaded, request, &env, alloc), Err(e) if matches!(e.why, ScriptWhy::Refused(_))));
+    fs::remove_dir_all(root).required("remove workspace");
+    fs::remove_dir_all(store).required("remove store");
 }
 
 #[test]
 fn native_script_runtime_rejects_stale_wasm_stages_and_dedups_and_refuses_open_store() {
     let store = folder("native-script-rt");
     let sim_io = bstd::io::Io::sim(1);
-    let sim_root = sim_io.need_fs().expect("sim fs").root();
-    let rt = ScriptRuntime::new(&store, sim_root).expect("native ScriptRuntime");
+    let sim_root = sim_io.need_fs().required("sim fs").root();
+    let rt = ScriptRuntime::new(&store, sim_root).required("native ScriptRuntime");
     assert!(!rt.code_id().is_empty());
 
     // 1. Stale Wasm bytecode (`\0asm`) is refused cleanly (Rule 3).
-    let wasm_err = rt.load("stale 0.1.0", b"\0asm\x01\0\0\0").err().expect("wasm magic must be refused");
+    let wasm_err = rt.load("stale 0.1.0", b"\0asm\x01\0\0\0").err().required("wasm magic must be refused");
     assert!(matches!(wasm_err.why, ScriptWhy::Load(ref msg) if msg.contains("WebAssembly")), "{wasm_err}");
 
     // 2. Native binary bytes stage once, then hit cache without rewriting.
     let bin = b"#!/bin/sh\necho cargo::rustc-cfg=ok\n";
-    let first = rt.load("demo 0.1.0", bin).expect("stage first");
+    let first = rt.load("demo 0.1.0", bin).required("stage first");
     assert!(first.compiled, "first load stages binary");
     assert!(first.program.is_file());
-    let second = rt.load("demo 0.1.0", bin).expect("stage second");
+    let second = rt.load("demo 0.1.0", bin).required("stage second");
     assert!(!second.compiled, "second load hits staged binary");
     assert_eq!(first.sha256, second.sha256);
     assert_eq!(first.program, second.program);
     assert_eq!(rt.code_key(bin), rt.code_key(bin));
 
+    let mut changed = bin.to_vec();
+    changed[0] = b'?';
+    fs::write(&first.program, changed).required("same length mutation");
+    assert!(rt.load("demo 0.1.0", bin).required("repair stale bytes").compiled);
+    assert_eq!(fs::read(&first.program).required("staged bytes"), bin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&first.program, fs::Permissions::from_mode(0)).required("unreadable cache entry");
+        assert!(rt.load("demo 0.1.0", bin).required("repair unreadable entry").compiled);
+        assert_eq!(fs::read(&first.program).required("repaired binary"), bin);
+        let other = store.join("other");
+        fs::rename(&first.program, &other).required("move binary");
+        std::os::unix::fs::symlink(&other, &first.program).required("link identical binary");
+        assert!(rt.load_path("demo 0.1.0", &first.program).is_err());
+        assert!(rt.load("demo 0.1.0", bin).required("replace link").compiled);
+        assert!(fs::symlink_metadata(&first.program).required("staged file").is_file());
+    }
+
     // 3. `load_path` refuses stale `.wasm` files on disk and accepts native binaries.
-    let loaded_from_path = rt.load_path("demo 0.1.0", &first.program).expect("load_path");
+    let loaded_from_path = rt.load_path("demo 0.1.0", &first.program).required("load_path");
     assert_eq!(loaded_from_path.sha256, first.sha256);
+    let module = store.join("build-script/modules/demo");
+    fs::create_dir_all(&module).required("module directory");
+    let script = module.join("script.bin");
+    fs::write(&script, bin).required("published script");
+    let mut inputs = crate::include_reads::ReadSet::default();
+    inputs.record(crate::include_reads::Scope::Workspace, "optional.txt", None).required("workspace miss");
+    inputs.write_sidecar(&module, |_| Ok(store.clone())).required("publish inputs");
+    let held = rt.load_path("demo 0.1.0", &script).required("unchanged inputs");
+    fs::write(store.join("optional.txt"), b"new").required("create workspace input");
+    let request = self::script("demo", tree(0, 0), Vec::new());
+    assert!(matches!(rt.fresh(&held, request, blaze_ids::ContentId::default(), blaze_own::testing::heap().alloc()),
+        Err(e) if matches!(&e.why, ScriptWhy::Load(msg) if msg.contains("optional.txt"))));
+    assert!(matches!(rt.load_path("demo 0.1.0", &script),
+        Err(e) if matches!(&e.why, ScriptWhy::Load(msg) if msg.contains("optional.txt"))));
     let wasm_file = store.join("stale.wasm");
-    fs::write(&wasm_file, b"\0asm\x01\0\0\0").expect("write stale wasm");
+    fs::write(&wasm_file, b"\0asm\x01\0\0\0").required("write stale wasm");
     assert!(matches!(rt.load_path("stale 0.1.0", &wasm_file), Err(e) if matches!(e.why, ScriptWhy::Load(_))));
 
     // 4. World-writable store directory is refused with `ScriptWhy::OpenStore`.
-    let open_root = store.join("build-script/native");
-    fs::set_permissions(&open_root, fs::Permissions::from_mode(0o777)).expect("chmod 777");
-    let open_err = rt.load("demo 0.1.0", b"other-bin").err().expect("open store must be refused");
-    fs::set_permissions(&open_root, fs::Permissions::from_mode(0o755)).expect("restore 755");
-    assert!(matches!(open_err.why, ScriptWhy::OpenStore { .. }), "{open_err}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let open_root = store.join("build-script/native");
+        fs::set_permissions(&open_root, fs::Permissions::from_mode(0o777)).required("chmod 777");
+        let open_err = rt.load("demo 0.1.0", b"other-bin").err().required("open store must be refused");
+        fs::set_permissions(&open_root, fs::Permissions::from_mode(0o755)).required("restore 755");
+        assert!(matches!(open_err.why, ScriptWhy::OpenStore { .. }), "{open_err}");
+    }
 
     let _ = fs::remove_dir_all(Path::new(&store));
 }

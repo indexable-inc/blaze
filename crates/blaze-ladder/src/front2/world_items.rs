@@ -7,9 +7,10 @@
 //!
 //! Paths and traits in scope are in [`super::world_paths`]; this file is the item records.
 
+extern crate alloc;
+
+use self::alloc::{alloc::Global, vec::Vec};
 use core::cell::RefCell;
-use std::alloc::Global;
-use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
 use blaze_scope::resolve::{At, Names};
@@ -27,7 +28,7 @@ use super::index::Index;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::langs::{lang_name, trait_lang};
 use super::spell::{Spelling, Unspelled};
-use super::types::SelfTy;
+use super::types::{Heads, SelfTy};
 use super::source::NamesSource;
 use crate::resolve::{Paths, ResolveError};
 
@@ -50,6 +51,8 @@ pub enum Fill {
     /// A callee whose return signature contains `_` (`-> _`, `-> Option<_>`, `-> Result<T, _>`)
     /// and whose body must be checked first to infer its concrete return type.
     InferredOutput(ItemKey),
+    /// Evaluate a free or ground associated scalar between checks.
+    ConstValue(LibKey),
     /// A `where const { COND }` condition (`cond`, ground-args digest) whose truth value must
     /// be evaluated at the ground arguments queued in `Store::where_const_pending`.
     ConstHolds(ItemKey, u64),
@@ -66,6 +69,7 @@ pub enum Fill {
 /// A question this front end cannot answer yet, by the item it is about.
 #[derive(Clone, Debug)]
 pub enum Gap {
+    Key(Box<super::keys::KeyClash>),
     /// The item has a `where const` condition: conditions are collected, not yet clauses.
     WhereConst(ItemKey),
     /// A constructor fn's key that no variant of its type's made head carries (or a variant in
@@ -164,6 +168,7 @@ impl core::fmt::Display for Gap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Gap::WhereConst(k) => write!(f, "item {k:?} has a `where const` condition, not yet a checker clause"),
+            Gap::Key(error) => write!(f, "{error}"),
             Gap::CtorFn(k) => write!(f, "the constructor fn {k:?} is in no variant of its type's head"),
             Gap::Lang(item, why) => write!(f, "the path of lang item {item:?}: {why}"),
             Gap::BuiltinTypePath(p) => write!(f, "the body path `{p}` starts at a built-in type; the checker's `Def` has no primitive type to resolve it on"),
@@ -187,7 +192,7 @@ impl core::fmt::Display for Gap {
                 write!(f, "the {site} at {}..{} of the body {owner:?} has no value yet: {why}", gap.range.start, gap.range.end)?;
                 match gap.why {
                     ConstGapWhy::AnonInBody(text) if !text.text().is_empty() => write!(f, ": `{text}`"),
-                    _ => Ok(()),
+                    ConstGapWhy::AnonInBody(_) | ConstGapWhy::NoEvaluator | ConstGapWhy::OverGeneric | ConstGapWhy::NegativeNoSuffix => Ok(()),
                 }
             }
             Gap::Unspelled(u) => write!(f, "the body names {:?}, whose text its lowering does not hold", u.0),
@@ -241,21 +246,21 @@ pub fn item_place(names: &Names<'_>, key: LibKey) -> Box<str> {
     let Some(krate) = names.crate_of(key) else { return "(no crate)".into() };
     let cn = names.krate(krate);
     let mut k = key;
-    let mut text = names.item_text(k).map_or(0, |t| t.text.as_ptr() as usize);
+    let mut text = names.item_text(k).map_or(0, |t| t.text.as_ptr().addr());
     for _ in 0..16 {
         let Some(p) = names.place(k) else { break };
         let Some((base, _)) = cn.outline_at(p.at) else { break };
-        let b = base.as_ptr() as usize;
+        let b = base.as_ptr().addr();
         let off = if text >= b && text <= b + base.len() { text - b } else { 0 };
         match p.at {
             At::File(f) => {
-                let line = base.as_bytes()[..off].iter().filter(|c| **c == b'\n').count() + 1;
-                let path = cn.files.get(f as usize).map_or("?", |s| s.path);
+                let line = base.as_bytes().iter().take(off).filter(|c| **c == b'\n').count() + 1;
+                let path = usize::try_from(f).ok().and_then(|i| cn.files.get(i)).map_or("?", |s| s.path);
                 return format!("{path}:{line}").into_boxed_str();
             }
             At::Expansion(call) => {
                 k = call;
-                text = names.item_text(call).map_or(0, |t| t.text.as_ptr() as usize);
+                text = names.item_text(call).map_or(0, |t| t.text.as_ptr().addr());
             }
         }
     }
@@ -336,8 +341,8 @@ pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
             Some(super::keys::Origin::Member { container, .. }) if super::heads::is_trait_container(names, keys, store, *container) => *container,
             // An impl's fn: the impl's module, as its library item.
             Some(super::keys::Origin::Member { container, .. }) if store.fns.contains_key(&ctor) => *container,
-            _ if store.fns.contains_key(&ctor) => ctor,
-            _ => return Err(refused),
+            Some(_) | None if store.fns.contains_key(&ctor) => ctor,
+            Some(_) | None => return Err(refused),
         },
     };
     let Some(module) = keys.library_in(names, at) else { return Err(refused) };
@@ -371,6 +376,115 @@ pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
 
 #[cfg(test)]
 #[test]
+fn variant_attributes_and_indexed_field_visibility_across_crates() {
+    use super::index::IndexIn;
+    use super::tables::head_tests::{a, cells, world_of};
+
+    let (names, sized, frame) = world_of(r#"#![no_std]
+        pub enum Message {
+            #[non_exhaustive] Unit,
+            #[non_exhaustive] Tuple(u32),
+            #[non_exhaustive] Record { value: u32 },
+            Open,
+        }
+        pub struct Packet { pub first: u32, hidden: u32, pub last: u32 }
+    "#);
+    let foreign = crate::must_some(names.crate_of(crate::must_some(sized, "fixture Sized")), "core crate");
+    let shared: &'static IndexIn = frame.alloc(
+        crate::must_ok(IndexIn::from_source_in(names, &[0, foreign], blaze_own::testing::heap().shared()), "fixture index"),
+    );
+    let index = shared.borrow();
+    names.name_lang_crates(index.scope());
+    let mut keys = Keys::new_in(a());
+    let mut store = Store::new(sized, frame, a());
+    for want in cells(names).iter().copied() {
+        crate::must_ok(store.ensure(names, &mut keys, want), "fixture head");
+    }
+    let blocks = super::block_traits::BlockTraits::module(a());
+    let spell = Spelling::fixed();
+    for krate in [0, foreign] {
+        let module = crate::must_some(names.root_module(krate), "fixture module");
+        let world = BodyWorld {
+            names, keys: &keys, index: &index, store: &store, buckets: None,
+            owner: checker_of(module), module, params: &[], self_: &SelfTy::None,
+            spell: &spell, traits: &[], blocks: &blocks, path_marks: &[], path_ns: &[],
+            fills: RefCell::new(Vec::new_in(Global)), gaps: RefCell::new(Vec::new_in(Global)),
+            reveal: super::opaque_auto::Reveal::InBody,
+        };
+        assert!(world.supports_variant_attrs());
+        let (key, message) = crate::must_some(store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Enum), "Message");
+        assert_eq!(world.same_crate_once(*key), Ok(krate == 0));
+        assert_eq!(crate::must_ok(world.attrs_once(*key), "Message attributes").0 & TypeAttrs::NON_EXHAUSTIVE, 0);
+        assert_eq!(message.variants.len(), 4);
+        for variant in message.variants.iter() {
+            let expected = if variant.name == Name::of("Open") { 0 } else { TypeAttrs::NON_EXHAUSTIVE };
+            assert_eq!(world.attrs_once(variant.key), Ok(TypeAttrs(expected)));
+        }
+        let (packet, row) = crate::must_some(store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Struct), "Packet");
+        for (at, name) in ["first", "hidden", "last"].iter().enumerate() {
+            let field = Name::of(name);
+            assert_eq!(row.field_index.0.get(&field), Some(&at));
+            assert_eq!(world.member_visible_once(*packet, field), Ok(at != 1 || krate == 0));
+        }
+        assert_eq!(world.member_visible_once(*packet, Name::of("missing")), Ok(true));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn variant_construction_checks_the_marker_and_the_defining_crate() {
+    use super::project::{BodyRef, ProjectWorld};
+    use super::tables::head_tests::{CORE, CORE_AT, a, paired_world_with_core};
+
+    const ENUMS: &str = r#"
+        pub enum Message {
+            #[non_exhaustive] Unit,
+            #[non_exhaustive] Tuple(u32),
+            #[non_exhaustive] Record { value: u32 },
+        }
+        #[non_exhaustive]
+        pub enum Extensible { Unit, Tuple(u32), Record { value: u32 } }
+    "#;
+    const BODIES: &str = r#"
+        pub fn unit() -> Message { Message::Unit }
+        pub fn tuple() -> Message { Message::Tuple(1u32) }
+        pub fn record() -> Message { Message::Record { value: 1u32 } }
+        pub fn open_unit() -> Extensible { Extensible::Unit }
+        pub fn open_tuple() -> Extensible { Extensible::Tuple(1u32) }
+        pub fn open_record() -> Extensible { Extensible::Record { value: 1u32 } }
+    "#;
+
+    // Move only the declarations across the crate boundary. The constructors
+    // of an extensible enum remain usable unless the variant itself is marked.
+    for foreign in [false, true] {
+        let declarations = if foreign { "use core::Message; use core::Extensible;" } else { ENUMS };
+        let app: &'static str = alloc::format!("#![no_std]\n{declarations}\n{BODIES}").leak();
+        let core: &'static str = if foreign { alloc::format!("{CORE}\n{ENUMS}").leak() } else { CORE };
+        let (solved, records, frame) = paired_world_with_core(app, core);
+        let mut world = crate::must_ok(ProjectWorld::from_records(records, frame, &[CORE_AT], a()), "project world");
+        for (name, marked) in [
+            ("unit", true), ("tuple", true), ("record", true),
+            ("open_unit", false), ("open_tuple", false), ("open_record", false),
+        ] {
+            let key = solved.items(0)
+                .find_map(|(key, _, _)| (solved.item_text(key)?.name == Some(name)).then_some(key))
+                .unwrap_or_else(|| panic!("missing fixture fn {name}"));
+            let verdict = world.check(BodyRef::Free(key), a());
+            assert!(records.errors().is_empty(), "{:?}", records.errors().as_slice());
+            assert!(verdict.gaps.is_empty() && verdict.refused.is_none() && verdict.undecided.is_empty(),
+                "{name} foreign={foreign}: {verdict:?}");
+            if foreign && marked {
+                assert_eq!(verdict.diagnostics.len(), 1, "{name}: {verdict:?}");
+                assert_eq!(verdict.diagnostics[0].code, "E0063", "{name}: {verdict:?}");
+            } else {
+                assert!(verdict.is_clean(), "{name} foreign={foreign}: {verdict:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn checked_scopes_partition_one_cache_and_track_impl_edits() {
     use super::index::IndexIn;
     use super::tables::head_tests::{Src, a, world_of};
@@ -378,9 +492,9 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
     const WITH_IMPL: &str = "#![no_std]\npub trait Marker        {} impl Marker for u8 {}";
     let initial = world_of(WITH_IMPL);
     let (base, sized_key, owner) = initial;
-    let core_at = base.crate_of(sized_key.expect("fixture Sized")).expect("core crate");
+    let core_at = crate::must_some(base.crate_of(crate::must_some(sized_key, "fixture Sized")), "core crate");
     let shared: &'static IndexIn = owner.alloc(
-        IndexIn::from_source_in(base, &[0, core_at], blaze_own::testing::heap().shared()).expect("fixture index"),
+        crate::must_ok(IndexIn::from_source_in(base, &[0, core_at], blaze_own::testing::heap().shared()), "fixture index"),
     );
     let scopes = |(names, sized, frame): (Src, Option<LibKey>, &'static blaze_mem::Frame)| {
         assert_eq!(names.crate_key(0), base.crate_key(0));
@@ -393,7 +507,7 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
         let blocks = super::block_traits::BlockTraits::module(a());
         let spell = Spelling::fixed();
         let body = |krate| {
-            let module = names.root_module(krate).expect("fixture crate");
+            let module = crate::must_some(names.root_module(krate), "fixture crate");
             BodyWorld {
                 names, keys: &keys, index: &index, store: &store, buckets: None,
                 owner: checker_of(module), module, params: &[], self_: &SelfTy::None,
@@ -404,9 +518,12 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
         };
         let app = body(0);
         let core_body = body(core_at);
-        assert!(core::ptr::eq(app.obligation_cache().expect("app cache"), core_body.obligation_cache().expect("core cache")));
-        let app_scope = app.impl_scope_fingerprint().expect("app snapshot");
-        let core_scope = core_body.impl_scope_fingerprint().expect("core snapshot");
+        assert!(core::ptr::eq(
+            crate::must_some(app.obligation_cache(), "app cache"),
+            crate::must_some(core_body.obligation_cache(), "core cache"),
+        ));
+        let app_scope = crate::must_some(app.impl_scope_fingerprint(), "app snapshot");
+        let core_scope = crate::must_some(core_body.impl_scope_fingerprint(), "core snapshot");
         // Every shared table compares the full scope, even on a slot collision.
         assert_ne!(app_scope, core_scope, "core cannot see the downstream impl");
         (app_scope, core_scope)
@@ -479,18 +596,18 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
     ///   is `w`'s need asked once on the store's board ([`super::asks::ask_seed`]); made, the
     ///   question is asked again at once; failed, the round's fill; refused, a gap naming it.
     pub(super) fn store_want<T>(&self, w: Want) -> Fetch<T> {
-        if let Some(seeds) = self.store.seeds
-            && self.store.asks.once()
-        {
-            use super::asks::Imported;
-            return match super::asks::ask_seed(self.store, self.keys, seeds, w) {
-                Ok(Imported::Made) => Err(Missing),
-                Ok(Imported::Read | Imported::Failed) => self.fill(Fill::Store(w)),
-                Err(refused) => {
-                    self.store.asks.take_refused();
-                    self.gap(Gap::Ask(refused))
-                }
-            };
+        if let Some(seeds) = self.store.seeds {
+            if self.store.asks.once() {
+                use super::asks::Imported;
+                return match super::asks::ask_seed(self.store, self.keys, seeds, w) {
+                    Ok(Imported::Made) => Err(Missing),
+                    Ok(Imported::Read | Imported::Failed) => self.fill(Fill::Store(w)),
+                    Err(refused) => {
+                        self.store.asks.take_refused();
+                        self.gap(Gap::Ask(refused))
+                    }
+                };
+            }
         }
         if let Some(seeds) = self.store.seeds {
             let _cost = super::tables::cost::Cost::enter_want(self.store.cost, w);
@@ -530,7 +647,7 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
         let made = match fill {
             Fill::Impls(trait_, shape, seen) => trait_question(self.names, &mut heads, b, trait_, shape, seen, BuildOrder::AsAsked),
             Fill::Inherent(shape, name) => inherent_question(self.names, &mut heads, b, shape, name, BuildOrder::AsAsked),
-            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => return self.fill(fill),
+            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstValue(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => return self.fill(fill),
         };
         // Under the one ask, an import its question met refused is the question's gap.
         if let Some(refused) = self.store.asks.take_refused() {
@@ -689,6 +806,27 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn fn_sig(&self, _: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
         self.again(|| self.fn_sig_once(item))
     }
+    // Reads::fn_facts resolves fn_sig first, including lazy imports. Constructors
+    // have a signature but no source parameter column.
+    fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(self.store.fns.get(&item).map(|head| head.front_function().fn_param_names()))
+    }
+    fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_ty::effect_ty::EffectRow>> {
+        let Some(head) = self.store.fns.get(&item) else { return Ok(None) };
+        // Typeck selects the call policy from the body edition. The bound
+        // belongs to the defining module, including for methods and locals.
+        let Some(callee) = super::const_fn_fact::unit_config(self.names, head.module) else {
+            return self.gap(Gap::Fill(FillError::NoDetail(head.module)));
+        };
+        // Legacy bodies skip check_effect_rows in typeck. Keep the same
+        // guarantee for recursive calls as for calls from another item.
+        Ok(Some(callee.callee_effect_row(head.front_function())))
+    }
+    fn fn_using_caps(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_air::const_eval_seam::ConstUsingCaps>> {
+        // Both World tracking flags stay false. An absent row or withheld
+        // unsafe-call proof must never be read as a known empty summary.
+        Ok(self.store.fns.get(&item).and_then(|head| head.front_function().const_using_caps()))
+    }
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
         self.again(|| self.predicates_once(item))
     }
@@ -709,6 +847,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     }
     fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<tc::ConstCallStatus> {
         self.again(|| self.const_call_once(caller, callee))
+    }
+    fn same_crate(&self, _: Seal, _: ItemKey, item: ItemKey) -> Fetch<bool> {
+        self.again(|| self.same_crate_once(item))
     }
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         self.again(|| self.impls_of_once(trait_, shape))
@@ -734,8 +875,35 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn lang_path(&self, _: Seal, item: LangItem) -> Fetch<Option<Def>> {
         self.again(|| self.lang_path_once(item))
     }
+    fn const_(&self, _: Seal, item: ItemKey) -> Fetch<Option<()>> {
+        // Reads::attrs has already demanded the head. Never evaluate an
+        // initializer to discover its identity while checking its own body.
+        Ok(self.store.fns.get(&item).and_then(|head| head.front_function().const_()))
+    }
     fn const_value(&self, _: Seal, item: ItemKey) -> Fetch<Option<u64>> {
-        self.gap(Gap::BodyRecord(tc::Question::Const(item)))
+        let key = if let Some(key) = self.keys.library_in(self.names, item) {
+            key
+        } else if let Some(Origin::Member { kind: MemberKind::Const, .. }) = self.keys.origin(item) {
+            let head = self.fn_row(item)?;
+            // Trait selection and generic substitution require arguments that
+            // this item-only question cannot supply. A ground impl constant
+            // already has its own checker key. Preserve it through eval_len.
+            if head.parent != 0 || !head.has_body {
+                return Ok(None);
+            }
+            super::anon::body_need_key(item)
+        } else {
+            return self.gap(Gap::BodyRecord(tc::Question::Const(item)));
+        };
+        // Match domains use the scalar's own-width bit pattern, including
+        // signed values. Wider values remain intact in Maps for consteval.
+        match self.store.maps.const_bits(key) {
+            Some(bits) => match u64::try_from(bits) {
+                Ok(value) => Ok(Some(value)),
+                Err(_) => Ok(None),
+            },
+            None => self.fill(Fill::ConstValue(key)),
+        }
     }
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         self.opaque_hidden_once(item)
@@ -751,6 +919,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     }
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
         self.again(|| self.attrs_once(item))
+    }
+    fn supports_variant_attrs(&self) -> bool {
+        true
     }
     fn trait_def(&self, _: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
         self.again(|| self.trait_def_once(trait_))
@@ -851,7 +1022,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
 
     fn field_defaults_once(&self, adt: ItemKey) -> Fetch<&[Option<ItemKey>]> {
         if let Some(d) = self.store.field_defaults.get(&adt) {
-            return Ok(&d[..]);
+            return Ok(d);
         }
         // A row filed with no defaults entry: the gap, never "no defaults".
         if self.store.adts.contains_key(&adt) {
@@ -859,7 +1030,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         match self.detail(adt) {
             Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => self.want(adt),
-            _ => Ok(&[]),
+            Some(_) | None => Ok(&[]),
         }
     }
 
@@ -884,7 +1055,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             return match self.detail(container) {
                 Some(ItemDetail::Impl) => self.want(container),
                 // No inherent impl: the question was asked of no member, nothing marks it.
-                _ => Ok(false),
+                Some(_) | None => Ok(false),
             };
         };
         if provisional {
@@ -925,7 +1096,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 self.store.note_provisional_read(container);
             }
             let Some(at) = i.fns.iter().position(|(n, _)| *n == name) else { return Ok(true) };
-            let Some(&vis) = i.fn_vis.get(at) else {
+            let Some(&vis) = i.fn_vis.as_slice().get(at) else {
                 return gap("its impl's head holds no visibility for it");
             };
             if vis == MemberVis::Public {
@@ -937,9 +1108,9 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             (vis, frame.module, false)
         } else if let Some(adt) = self.store.adts.get(&container) {
             let gap = |why: &'static str| self.gap(Gap::FieldVisibility { adt: container, name, why });
-            let Some(at) = adt.fields.iter().position(|f| f.name == name) else { return Ok(true) };
+            let Some(&at) = adt.field_index.0.get(&name) else { return Ok(true) };
             // One visibility per field (head_record.rs refuses a row whose counts differ).
-            let Some(&vis) = adt.field_vis.get(at) else {
+            let Some(&vis) = adt.field_vis.as_slice().get(at) else {
                 return gap("its head row holds no visibility for it");
             };
             if vis == MemberVis::Public {
@@ -956,7 +1127,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             return match self.detail(container) {
                 Some(ItemDetail::Impl | ItemDetail::Struct | ItemDetail::Union) => self.want(container),
                 // Neither an inherent impl nor a struct/union: nothing hides the member.
-                _ => Ok(true),
+                Some(_) | None => Ok(true),
             };
         };
         let gap = |why: &'static str| {
@@ -1024,7 +1195,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         match self.detail(item) {
             Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => self.want(item),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 
@@ -1037,15 +1208,15 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 variants: tc::AdtVariantNames::Names(&decl.variant_names),
             }));
         }
-        if let Some(local) = self.store.locals.head(item)
-            && matches!(local.kind, super::locals::LocalKind::Struct | super::locals::LocalKind::Enum | super::locals::LocalKind::Union)
-        {
-            return self.store_want(Want::Head(local.lib));
+        if let Some(local) = self.store.locals.head(item) {
+            if matches!(local.kind, super::locals::LocalKind::Struct | super::locals::LocalKind::Enum | super::locals::LocalKind::Union) {
+                return self.store_want(Want::Head(local.lib));
+            }
         }
-        if let Some(lib) = self.keys.library_in(self.names, item)
-            && matches!(self.resolver().detail(lib), Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union))
-        {
-            return self.store_want(Want::Head(lib));
+        if let Some(lib) = self.keys.library_in(self.names, item) {
+            if matches!(self.resolver().detail(lib), Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union)) {
+                return self.store_want(Want::Head(lib));
+            }
         }
         Ok(None)
     }
@@ -1087,14 +1258,14 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             // here is a synthetic associated type's row (super::rpitit). Skip rpitit
             // caching while provisional so incomplete assoc types are never cached.
             let assoc_types = if provisional {
-                &i.assoc[..]
+                i.assoc.as_slice()
             } else {
                 match i.trait_ {
                     Some(trait_) => match self.rpitit_rows(trait_)? {
                         Some(rows) => self.rpitit_retry(item, || super::rpitit::impl_assoc(self.store, item, i, rows))?,
-                        None => &i.assoc[..],
+                        None => i.assoc.as_slice(),
                     },
-                    None => &i.assoc[..],
+                    None => i.assoc.as_slice(),
                 }
             };
             return Ok(Some(ImplHeader {
@@ -1110,7 +1281,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         match self.detail(item) {
             Some(ItemDetail::Impl) => self.want(item),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 
@@ -1131,9 +1302,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             }
             // The fn's `self` from its text (`ImplHead::fn_self`): naming a member makes no
             // signature; `fn_sig` asks for it (`Want::MemberFn`) when the fn is used.
-            if let Some(at) = i.fns.iter().position(|(n, _)| *n == name) {
-                let f = i.fns[at].1;
-                let Some(&self_param) = i.fn_self.get(at) else {
+            if let Some((at, &(_, f))) = i.fns.iter().enumerate().find(|(_, entry)| entry.0 == name) {
+                let Some(&self_param) = i.fn_self.as_slice().get(at) else {
                     return self.gap(Gap::FnHead(f, "its impl's head holds no `self` flag for it".into()));
                 };
                 return Ok(Some(AssocItem { container, item: f, kind: AssocKind::Fn { self_param } }));
@@ -1155,7 +1325,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 // (member_names.rs; the made head answers from the same member list).
                 Some(ItemDetail::Trait | ItemDetail::Impl) if !super::member_names::may_declare_assoc(self.names, lib, name) => Ok(None),
                 Some(ItemDetail::Trait | ItemDetail::Impl) => self.want(container),
-                _ => Ok(None),
+                Some(_) | None => Ok(None),
             };
         };
         if let Some(&(_, f)) = t.fns.iter().find(|(n, _)| *n == name) {
@@ -1186,7 +1356,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         match super::langs::find(self.index, self.resolver(), item) {
             Ok(found) => {
                 if let Some(lib) = found {
-                    let _ = self.keys.item(lib);
+                    if let Err(error) = self.keys.item(lib) { return self.gap(Gap::Key(Box::new(error))) }
                 }
                 Ok(found.map(checker_of))
             }
@@ -1197,7 +1367,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     fn lang_path_once(&self, item: LangItem) -> Fetch<Option<Def>> {
         let Some(name) = lang_name(item) else { return self.gap(Gap::Lang(item, "no `#[lang]` name is known for it")) };
         let Some(lib) = self.index.lang(name) else { return self.gap(Gap::Lang(item, "no item of the program's crates is `#[lang]` under its name")) };
-        let _ = self.keys.item(lib);
+        if let Err(error) = self.keys.item(lib) { return self.gap(Gap::Key(Box::new(error))) }
         match self.resolver().detail(lib) {
             Some(ItemDetail::Fn { .. }) => Ok(Some(Def::Fn(checker_of(lib)))),
             Some(ItemDetail::Struct) => Ok(Some(Def::Adt(checker_of(lib)))),
@@ -1229,7 +1399,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                                 None => self.gap(Gap::Lang(item, "the impl holds no fn of its `#[lang]` name")),
                             }
                         }
-                        _ => self.gap(Gap::Lang(item, "its item is a member of neither a trait nor an impl")),
+                        Some(_) | None => self.gap(Gap::Lang(item, "its item is a member of neither a trait nor an impl")),
                     };
                 }
                 match self.enum_of(lib) {
@@ -1258,7 +1428,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // every body. An impl's fn's container has no rows (`rpitit_rows` of an impl is `None`).
         let rows = match self.store.fns.get(&owner).and_then(|f| f.container) {
             Some(container) if filed == item => self.rpitit_rows(container)?,
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some(alias) = super::rpitit::hidden_of(rows, item) {
             return Ok(Some(Hidden { ty: alias, types: self.types() }));
@@ -1323,21 +1493,18 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             }
         }
     }
-    /// No ADT attribute is read into the store yet (`#[non_exhaustive]`, `#[fundamental]`):
-    /// the open item "attrs" in the README; answered empty as the old front end did.
+    /// Declaration attributes, including `#[non_exhaustive]`, come from the ADT's head row.
     /// An enum's discriminant type ([`super::heads::discr_ty`]: `isize` with no primitive
     /// repr, else the repr's integer), from its made head; a struct or union has none to give.
     /// A `#[repr(simd)]` struct is [`TypeAttrs::SIMD`] (intr-P9b: an `asm!` operand's vector
     /// type, blaze-typeck asm.rs), from the same made repr (`ReprAttrs::simd`).
     /// A fn item's (the callee of a borrowed call, blaze-typeck rules/promote.rs): read from
     /// its made head's text ([`super::fn_attrs::fn_type_attrs`], `#[rustc_promotable]`,
-    /// `#[rustc_intrinsic]`, `#[target_feature]`); a ctor fn carries none. A fn's key is never
+    /// `#[rustc_intrinsic]`, `#[target_feature]`). Enum constructors use their variant's own
+    /// attributes, independent of the enum declaration. A fn's key is never
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
-            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`,
-            // `#![blaze::sans_io]`, `#[blaze::coarse_key]`, `#[blaze::pod]`, `#[blaze::zeroable]`,
-            // `#[blaze::immovable]`, `#[blaze::reflect]`, and `#[blaze::soa]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
             let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
             let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
@@ -1348,6 +1515,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             let immovable = if a.immovable { TypeAttrs::IMMOVABLE } else { 0 };
             let reflect = if a.reflect { TypeAttrs::REFLECT } else { 0 };
             let soa = if a.soa { TypeAttrs::SOA } else { 0 };
+            let non_exhaustive = if a.non_exhaustive { TypeAttrs::NON_EXHAUSTIVE } else { 0 };
             let repr_c = if a.repr.c { TypeAttrs::REPR_C } else { 0 };
             let repr_transparent = if a.repr.transparent { TypeAttrs::REPR_TRANSPARENT } else { 0 };
             let interior_mut = if a.repr.hide_niche { TypeAttrs::INTERIOR_MUT } else { 0 };
@@ -1379,6 +1547,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 | immovable
                 | reflect
                 | soa
+                | non_exhaustive
                 | repr_c
                 | repr_transparent
                 | interior_mut
@@ -1424,13 +1593,13 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             let attrs = match a.kind {
                 tc::AdtKind::Enum => TypeAttrs(base).with_discr(super::heads::discr_ty(a.repr)),
                 tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | wire | auto_bits),
-                _ => TypeAttrs(base | packed | wire | auto_bits),
+                tc::AdtKind::Struct | tc::AdtKind::Union => TypeAttrs(base | packed | wire | auto_bits),
             };
             return Ok(attrs.with_repr_align_log2(a.repr.align).with_repr_packed_log2(a.repr.packed));
         }
         if let Some(f) = self.store.fns.get(&item) {
             let mut attrs = super::fn_attrs::fn_type_attrs(f);
-            if f.qualifiers.is_const() || f.qualifiers.is_static_item() || self.store.statics.contains_key(&item) {
+            if f.qualifiers.is_const() || f.qualifiers.is_initializer() {
                 attrs = TypeAttrs(attrs.0 | TypeAttrs::CONST_BODY);
             }
             if f.qualifiers.do_not_const_check() {
@@ -1447,8 +1616,17 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             }
             return Ok(attrs);
         }
-        if self.store.ctors.contains_key(&item) {
-            return Ok(TypeAttrs(0));
+        if let Some(&(_, marked, _)) = self.store.variant_non_exhaustive.get(&item) {
+            return Ok(TypeAttrs(if marked { TypeAttrs::NON_EXHAUSTIVE } else { 0 }));
+        }
+        if let Some(ctor) = self.store.ctors.get(&item) {
+            // A tuple signature can arrive before its owner. Only a struct ctor
+            // is known to have no variant attributes from its signature alone.
+            return match self.store.adts.get(&ctor.adt).map(|row| row.kind) {
+                Some(tc::AdtKind::Struct | tc::AdtKind::Union) => Ok(TypeAttrs(0)),
+                Some(tc::AdtKind::Enum) => self.want(item),
+                None => self.want(ctor.adt),
+            };
         }
         if let Some(why) = self.store.fn_gaps.get(&item) {
             return self.gap(Gap::FnHead(item, format!("{why:?}").into_boxed_str()));
@@ -1457,7 +1635,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Some(Origin::Member { kind: MemberKind::Fn | MemberKind::Const, .. }) => self.want(item),
             // A ctor fn's row is made with its ADT's head.
             Some(Origin::Member { kind: MemberKind::Ctor, container, .. }) => self.want(*container),
-            Some(Origin::Member { .. }) => self.gap(Gap::Fill(FillError::NotAHead(tc::Question::Attrs(item)))),
+            Some(Origin::Member { .. }) => self.gap(Gap::Fill(FillError::NotAHead(Box::new(tc::Question::Attrs(item))))),
             Some(Origin::Item(_)) | None => match self.keys.library_in(self.names, item) {
                 None => self.gap(Gap::Fill(FillError::UnknownKey(item))),
                 Some(lib) => match self.resolver().detail(lib) {
@@ -1468,10 +1646,26 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                         Some((e, _)) => self.store_want(Want::Adt(e)),
                         None => self.gap(Gap::Fill(FillError::UnknownKey(item))),
                     },
-                    Some(_) => self.gap(Gap::Fill(FillError::NotAHead(tc::Question::Attrs(item)))),
+                    Some(_) => self.gap(Gap::Fill(FillError::NotAHead(Box::new(tc::Question::Attrs(item))))),
                 },
             },
         }
+    }
+
+    // The body's module identifies the caller's crate even for a method or closure.
+    fn same_crate_once(&self, item: ItemKey) -> Fetch<bool> {
+        // A block item's synthetic key has no names row. Its enclosing module does.
+        let lib = self.store.locals.head(item).map(|local| local.module);
+        let Some(lib) = lib.or_else(|| self.keys.library_in(self.names, item)) else {
+            return self.gap(Gap::Fill(FillError::UnknownKey(item)));
+        };
+        let Some(home) = self.names.crate_of(lib) else {
+            return self.gap(Gap::Fill(FillError::NoDetail(lib)));
+        };
+        let Some(caller) = self.names.crate_of(self.module) else {
+            return self.gap(Gap::Fill(FillError::NoDetail(self.module)));
+        };
+        Ok(home == caller)
     }
 
     fn const_call_once(&self, caller: ItemKey, callee: ItemKey) -> Fetch<tc::ConstCallStatus> {
@@ -1496,7 +1690,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Some(Origin::Item(_)) | None => match self.keys.library_in(self.names, callee) {
                 Some(lib) => match self.resolver().detail(lib) {
                     Some(ItemDetail::Fn { .. }) => self.want(callee),
-                    _ => Ok(tc::ConstCallStatus::Allowed),
+                    Some(_) | None => Ok(tc::ConstCallStatus::Allowed),
                 },
                 None => Ok(tc::ConstCallStatus::Allowed),
             },
@@ -1508,7 +1702,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let (Some(t), Some(extra)) = (self.store.maps.traits.get(&lib), self.store.trait_defs.probe(trait_).loaded()) else {
             return match self.resolver().detail(lib) {
                 Some(ItemDetail::Trait) => self.want(trait_),
-                _ => Ok(None),
+                Some(_) | None => Ok(None),
             };
         };
         Ok(Some(TraitDef {
@@ -1532,8 +1726,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             // With a synthetic associated type per `impl Trait` at a place of a fn's return type
             // (super::rpitit), after the written ones.
             assoc_types: match self.rpitit_rows(trait_)? {
-                Some(rows) => &rows.assoc[..],
-                None => &extra.assoc[..],
+                Some(rows) => rows.assoc.as_slice(),
+                None => extra.assoc.as_slice(),
             },
             types: self.types(),
             members: blaze_typeck::TraitMembers::Known(&t.members),
@@ -1571,12 +1765,11 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let Ok(slice) = req_tys.view().list(list) else {
             return self.gap(Gap::BodyRecord(tc::Question::ConstHolds(cond, digest)));
         };
-        let mut copied = blaze_own::Vec::with_capacity_in(slice.len(), alloc);
-        copied.extend_from_slice(slice);
+        let copied = crate::guarded::OwnedVec::from_slice_in(slice, alloc);
         {
             let mut pending = self.store.where_const_pending.borrow_mut();
             if !pending.iter().any(|p| p.cond == cond && p.digest == digest) {
-                pending.push(super::heads::PendingConstHolds { cond, digest, tys: req_tys, args: copied });
+                pending.push_in(super::heads::PendingConstHolds { cond, digest, tys: req_tys, args: copied });
             }
         }
         self.fill(Fill::ConstHolds(cond, digest))
@@ -1603,7 +1796,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let Some(t) = self.store.maps.traits.get(&lib) else {
             return match self.resolver().detail(lib) {
                 Some(ItemDetail::Trait) => self.want(trait_),
-                _ => Ok(None),
+                Some(_) | None => Ok(None),
             };
         };
         if let Some(&own) = self.store.maps.assoc_generics.get(&(lib, name)) {
@@ -1623,7 +1816,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let Some(t) = self.store.maps.traits.get(&lib) else {
             return match self.resolver().detail(lib) {
                 Some(ItemDetail::Trait) => self.want(trait_),
-                _ => Ok(None),
+                Some(_) | None => Ok(None),
             };
         };
         if !super::rpitit::may_have_rows(t) {
@@ -1658,7 +1851,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let Some(lib) = self.keys.library_in(self.names, item) else { return Ok(None) };
         match self.store.maps.aliases.get(&lib) {
             Some(&Some((generics, ty))) => {
-                let defaults = self.store.maps.alias_defaults.get(&lib).map_or(&[][..], |d| &d[..]);
+                let defaults = self.store.maps.alias_defaults.get(&lib).map(|d| d.as_slice()).unwrap_or(&[]);
                 Ok(Some(tc::AliasDef { generics, defaults, ty, types: self.types() }))
             }
             Some(None) => {
@@ -1667,7 +1860,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             }
             None => match self.resolver().detail(lib) {
                 Some(ItemDetail::TypeAlias) => self.store_want(Want::Head(lib)),
-                _ => Ok(None),
+                Some(_) | None => Ok(None),
             },
         }
     }

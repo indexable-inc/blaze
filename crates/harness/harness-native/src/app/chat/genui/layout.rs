@@ -32,7 +32,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             children(v, kids, depth + 1, b);
         }
         "Scroll" => {
-            let h = points(node, "height").unwrap_or(240.0).min(props::MAX_SCROLL_H as f32);
+            let h = points(node, "height").unwrap_or(240.0).min(props::MAX_SCROLL_H);
             let mut s = v.entity().try_cloned::<&Size>().unwrap_or_default();
             if s.h != Sizing::fixed(h) {
                 s.h = Sizing::fixed(h);
@@ -108,7 +108,7 @@ fn grid(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budget
         return;
     }
     spacing(v, "hn.GenGrid", node);
-    let n = prop(node, "columns").as_u64().unwrap_or(2).clamp(1, 12) as usize;
+    let n = usize::try_from(prop(node, "columns").as_u64().unwrap_or(2).clamp(1, 12)).unwrap_or(12);
     let gap = v.entity().try_cloned::<&Flex>().map_or(0.0, |f| f.gap);
     let base = view::prefab(v.entity().world(), "hn.GenGridRow").and_then(|p| p.try_cloned::<&Flex>()).unwrap_or_default();
     let rows = kids.chunks(n).enumerate().map(|(i, r)| (format!("r{i}"), "hn.GenGridRow", r));
@@ -122,11 +122,12 @@ fn grid(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budget
             children(c, kid.as_slice(), depth + 1, b);
             // A card in a cell fills the cell: the row is as tall as its tallest cell, and every card in it ends on the
             // same line (a card that kept its own height left a ragged row).
-            if kid.is_some_and(|k| *at(k, "type") == "Card")
-                && let Some(card) = c.part("g0")
-                && let Some(mut size) = card.entity().try_cloned::<&Size>()
-                && size.h != Sizing::GROW
-            {
+            if !kid.is_some_and(|k| *at(k, "type") == "Card") {
+                return;
+            }
+            let Some(card) = c.part("g0") else { return };
+            let Some(mut size) = card.entity().try_cloned::<&Size>() else { return };
+            if size.h != Sizing::GROW {
                 size.h = Sizing::GROW;
                 card.set(size);
             }
@@ -159,7 +160,7 @@ fn layer(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budge
     if v.entity().try_cloned::<&Flex>() != Some(flex) {
         v.set(flex);
     }
-    let num = |n: &str| prop(node, n).as_f64().filter(|x| x.is_finite()).unwrap_or(0.0) as f32;
+    let num = |n: &str| prop(node, n).as_f64().filter(|x| x.is_finite()).map_or(0.0, crate::app::scalar);
     let (x, y) = (num("x"), num("y"));
     let pad = Padding { l: x, r: -x, t: y, b: -y };
     if v.entity().try_cloned::<&Padding>() != Some(pad) {

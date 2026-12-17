@@ -8,9 +8,9 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
-use blaze_own::{Alloc, String};
+use blaze_own::{Alloc, String, cap};
 
-use crate::{Limits, ReadError, WriteError, WriteOptions, read, write, write_pretty, write_with};
+use crate::{Limits, ReadError, WriteError, WriteOptions, read, write, write_into};
 
 /// Why [`read_typed`] produced no value: syntax/limit error, or the value does not fit `T`.
 pub enum FromTabError<A: Allocator> {
@@ -74,18 +74,17 @@ pub fn write_typed<'a, T: ToValue<Alloc<'a>> + ?Sized>(
 /// Converts `value` via [`ToValue`] and formats it as pretty `blaze-tab` text in `alloc`.
 pub fn write_typed_pretty<'a, T: ToValue<Alloc<'a>> + ?Sized>(
     value: &T,
-    alloc: Alloc<'a>,
-) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
-    let v = value.to_value(alloc);
-    write_pretty(&v, alloc)
+) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+    write_typed_with(value, WriteOptions::PRETTY)
 }
 
 /// Converts `value` via [`ToValue`] and formats it as `blaze-tab` text with explicit `options`.
 pub fn write_typed_with<'a, T: ToValue<Alloc<'a>> + ?Sized>(
     value: &T,
     options: WriteOptions,
-    alloc: Alloc<'a>,
-) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
+) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
     let v = value.to_value(alloc);
-    write_with(&v, options, alloc)
+    let mut text = cap::String::new();
+    write_into(&v, &mut text, options)?;
+    Ok(text)
 }

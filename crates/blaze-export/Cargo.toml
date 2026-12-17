@@ -20,6 +20,11 @@ native = ["dep:blaze-native"]
 [dependencies]
 # The code record (`CodeView`, `Symbol`, `Target`) and the AArch64 site encoders (`a64`).
 blaze-code.workspace = true
+blaze-codesign.workspace = true
+blaze-dwarf.workspace = true
+blaze-icf.workspace = true
+# Function ordering from code sizes, profile counts and weighted calls.
+blaze-exttsp.workspace = true
 # `Vec` and `Alloc`: every table in the allocator the caller names.
 blaze-own.workspace = true
 # O(1) symbol, data, and import index tables (`FixedState` SwissTable, `#![no_std]`).
@@ -29,7 +34,7 @@ blaze-hex.workspace = true
 # The domain-separated BLAKE3 `Hasher`: fold digests, the file's identity (`LC_UUID`, build id).
 # By path, as blaze-code takes it: the workspace entry turns on its `serde` adapter.
 blaze-ids = { path = "../blaze-ids", default-features = false }
-# The code directory's page hashes (Mach-O's ad-hoc signature is SHA-256 by its format).
+# Independently verify the page hashes of a signed Mach-O image.
 blaze-sha256.workspace = true
 # Bundle diagnostics use the native Show interface.
 blaze-text.workspace = true
@@ -38,12 +43,15 @@ blaze-leb128.workspace = true
 # The `bzcode02` code record (`RecordView`, `read`, `from_v1`) and its placer's two shared rules
 # (`page_offset`, `calls`): unified bzcode10 export pipeline.
 blaze-tier.workspace = true
+# Shared Mach-O unwind index for Rust and native rows.
+blaze-unwind.workspace = true
 # The native image (`Image`, its regions and fixups) and the library table: the native library
 # record's dylib (native_dylib.rs, NATIVE.md W4).
 blaze-native = { workspace = true, optional = true }
 
 [dev-dependencies]
 blaze-export.workspace = true
+blaze-icf = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()` and `TestHeap`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }

@@ -62,14 +62,14 @@
 //! write-only lane).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
-use blaze_ladder::front2::body::{BodyError, lower_fn};
+use blaze_ladder::front2::body::lower_fn;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body, eval_len};
 use blaze_ladder::front2::consts::Consts;
-use blaze_ladder::front2::heads::{HeadError, Store};
+use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::spell::Spelling;
-use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
@@ -84,17 +84,17 @@ const MOST_LENS: u32 = 8;
 /// Each fn of `fns` in the crate `text`, lowered and checked in order over one store: the same
 /// harness as tests/front2_const_open.rs `check_fns` (copied: tests share no module).
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -107,7 +107,8 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {
@@ -123,7 +124,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                     break match check_body(&mut records, &body, &scope) {
                         Ok(done) if done.diags.is_empty() => "clean".to_string(),
                         Ok(done) => {
-                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(d.at.start as usize..d.at.end as usize).unwrap_or("?"))).collect();
+                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).must("source offset")..usize::try_from(d.at.end).must("source offset")).unwrap_or("?"))).collect();
                             format!("diags {d:?}")
                         }
                         Err(CheckFail::Diags { diags, .. }) => format!("diags {diags:?}"),

@@ -16,14 +16,14 @@
 //! (`crates/blaze-cli/src/code_pool/worker.rs`).
 
 pub(crate) mod body_cache;
-pub(crate) mod failure;
 pub(crate) mod permit;
 pub(crate) mod procs;
 pub(crate) mod progress;
+mod reachable_wave;
 pub(crate) mod sched;
-pub(crate) mod telemetry;
 pub(crate) mod worker;
 
+pub(crate) use blaze_cli_core::{failure, telemetry};
 pub(crate) use body_cache::{
     BUILT_LIR_CACHE_MAGIC, BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback,
     LIR_SCRATCH_FRAME_RESERVE, LirKeyCtx, decode_built_lir_in, scan_blzlir_direct_callees,
@@ -45,6 +45,7 @@ pub(crate) use telemetry::{
     active_telemetry_snapshot, enter_active_phase, format_heartbeat_line,
     format_profile_phase_line,
 };
+pub(crate) use reachable_wave::{Locality, ReachableRoots, ReachableWave};
 pub(crate) use sched::{
     BatchWalkBegin, BatchWalkConfig, BatchWalkDriver, BatchWalkHost, CachedLirTierDriver,
     CachedLirTierPool, INTERACTIVE_HAND_WAIT, MAX_QUEUED_PER_WORKER, MAX_WORKERS, MultiSuiteConfig,
@@ -370,7 +371,7 @@ mod tests {
     use blaze_ladder::run::closure::{EpochReset, WorkerEpochBudget};
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{BatchWalkConfig, SuiteFront};
 
     #[test]
     fn suite_front_reuses_live_arc_and_drops_when_unreferenced() {

@@ -16,3 +16,5 @@ mod hosted;
 mod ladder_front2;
 mod make_order;
 mod toolchain_store_reuse;
+
+mod test_assert;

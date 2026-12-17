@@ -3,13 +3,13 @@
 //! 2. Automatic schedule adaptation across discrete GPU, unified-memory GPU, and CPU profiles,
 //!    plus `MinLatency` small-M decode vs `MaxThroughput` large-M prefill and `MinEnergy`.
 //! 3. Loud refusal (`Err(SynthError::NoFeasibleSchedule)`) on impossible SRAM constraints.
-//! 4. Live CPU microbenchmark probe + calibration + schedule synthesis on real host buffers.
+//! 4. Deterministic CPU calibration and schedule synthesis over the complete standard plan.
 
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
 use crate::probe::{
-    DeviceMeta, ProbeError, ProbeKind, ProbeMeasurement, calibrate_profile, run_live_cpu_probe,
+    DeviceMeta, ProbeError, ProbeKind, ProbeMeasurement, calibrate_profile,
     standard_probe_plan, standard_probe_spec,
 };
 use crate::profile::{
@@ -482,11 +482,11 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
     with alloc = alloc {
         let top_k = synthesize_top_k_schedules(energy_problem, &discrete_gpu, 4)
             .expect("top-k energy schedules");
+        let top_k = LinearGuard::new(top_k, |v| v.drop_with(alloc));
         assert!(!top_k.is_empty());
         assert!(top_k.len() <= 4);
         let best_direct = synthesize_schedule(energy_problem, &discrete_gpu).expect("best energy");
         assert_eq!(top_k[0], best_direct);
-        top_k.free();
     }
     counting.check().expect("zero allocator leaks in synthesize_top_k_schedules");
 }
@@ -550,11 +550,10 @@ fn impossible_sram_returns_no_feasible_schedule() {
     assert_eq!(synthesize_schedule(zero_m, &tiny_sram_gpu), Err(SynthError::InvalidProblem));
 }
 
-/// Test 4: Live host CPU probe smoke test running `standard_probe_plan` against real in-memory
-/// buffers, feeding the measurements into `calibrate_profile`, and synthesizing a verified
-/// schedule for the live calibrated CPU profile.
+/// Test 4: Replay the full standard plan with a known L1 boundary so schedule synthesis
+/// runs on every host, independent of wall-clock jitter.
 #[test]
-fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
+fn standard_cpu_probe_calibrates_and_synthesizes_schedule() {
     let spec = standard_probe_spec();
     let plan = standard_probe_plan();
     assert_eq!(spec.probes, plan);
@@ -564,7 +563,28 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
     let alloc: Alloc<'_> = erased.handle();
 
     with alloc = alloc {
-        let measurements = run_live_cpu_probe(&plan);
+        const L1_BYTES: u64 = 128 * KIB;
+        let mut measurements = LinearGuard::new(
+            blaze_own::cap::Vec::with_capacity(plan.len()),
+            |v| v.drop_with(alloc),
+        );
+        for kind in plan {
+            let sample = match kind {
+                ProbeKind::LatencyLadder { working_set_bytes } => {
+                    lat_probe(working_set_bytes, if working_set_bytes <= L1_BYTES { 2 } else { 65 })
+                }
+                ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes } => {
+                    let rate = if working_set_bytes <= L1_BYTES { 800 } else { 200 };
+                    bw_probe(working_set_bytes, stride_bytes, rate)
+                }
+                ProbeKind::BankStrideSweep { stride_words, lanes } => {
+                    bank_probe(stride_words, lanes, 2, 1)
+                }
+                ProbeKind::ComputeRoofline { flops_per_elem } => compute_probe(flops_per_elem, 1_500),
+                ProbeKind::LaunchOverhead => launch_probe(250),
+            };
+            measurements.push(sample);
+        }
         assert_eq!(measurements.len(), plan.len());
 
         let cpu_meta = DeviceMeta {
@@ -582,44 +602,42 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
         };
 
         let profile = calibrate_profile(measurements.as_slice(), cpu_meta);
-        measurements.free();
-        let profile = profile.expect("live CPU calibration must succeed");
+        drop(measurements);
+        let profile = profile.expect("CPU calibration must succeed");
 
-        assert!(profile.level_count >= 1);
+        assert_eq!(profile.level_count, 2);
         assert!(profile.unified_memory);
-        assert!(profile.scalar_peak_gflops >= 1);
+        assert_eq!(profile.scalar_peak_gflops, 1_500);
+        assert_eq!(profile.launch_overhead_ns, 250);
 
-        let main = profile.main_mem().expect("live CPU main memory detected");
+        let main = profile.main_mem().expect("CPU main memory detected");
         assert_eq!(main.kind, MemKind::UnifiedDram);
-        assert!(main.bandwidth_gb_s >= 1);
-        assert!(main.latency_ns >= 1);
+        assert_eq!(main.bandwidth_gb_s, 200);
+        assert_eq!(main.latency_ns, 65);
 
-        // On real host hardware, 4 KiB..32 MiB crosses at least one cache cliff so fast_sram
-        // (L1Cache) is present alongside UnifiedDram.
-        if let Some(sram) = profile.fast_sram() {
-            assert_eq!(sram.kind, MemKind::L1Cache);
-            assert!(sram.capacity_bytes >= 4 * KIB);
-            assert!(sram.bandwidth_gb_s >= 1);
+        let sram = profile.fast_sram().expect("CPU L1 detected");
+        assert_eq!(sram.kind, MemKind::L1Cache);
+        assert_eq!(sram.capacity_bytes, L1_BYTES);
+        assert_eq!(sram.bandwidth_gb_s, 800);
 
-            let problem = ProblemSpec {
-                m: 512,
-                n: 512,
-                k: 512,
-                elem_bytes: 4,
-                goal: SynthGoal::MaxThroughput,
-            };
-            let sched = synthesize_schedule(problem, &profile)
-                .expect("live CPU schedule synthesis must succeed");
-            assert!(sched.shared_bytes_used <= sram.capacity_bytes);
-            assert!(sched.bank_conflict_free);
-            assert!(!sched.use_async_dma);
-            assert_eq!(sched.producer_warps, 0);
-            assert_eq!(sched.swizzle_bits, 0);
-            assert!(sched.est_time_ns > 0);
-        }
+        let problem = ProblemSpec {
+            m: 512,
+            n: 512,
+            k: 512,
+            elem_bytes: 4,
+            goal: SynthGoal::MaxThroughput,
+        };
+        let sched = synthesize_schedule(problem, &profile)
+            .expect("CPU schedule synthesis must succeed");
+        assert!(sched.shared_bytes_used <= sram.capacity_bytes);
+        assert!(sched.bank_conflict_free);
+        assert!(!sched.use_async_dma);
+        assert_eq!(sched.producer_warps, 0);
+        assert_eq!(sched.swizzle_bits, 0);
+        assert!(sched.est_time_ns > 0);
     }
 
-    counting.check().expect("zero allocator leaks during live CPU probe");
+    counting.check().expect("zero allocator leaks during CPU probe");
 }
 
 fn calibrate_apple_m5_max_gpu_like() -> HardwareProfile {
@@ -723,6 +741,7 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     };
     let sched_fp32 =
         synthesize_schedule(fp32_large, &m5_max).expect("M5 Max FP32 4096^3 schedule");
+    assert!(!sched_fp32.use_neural_accelerator);
     assert_eq!(sched_fp32.l2_swizzle_group_m, 8);
     assert_eq!((sched_fp32.tile_m, sched_fp32.tile_n), (64, 64));
     assert!(sched_fp32.bank_conflict_free);
@@ -740,4 +759,47 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     assert_eq!(sched_small.l2_swizzle_group_m, 0);
     assert!(!sched_small.use_neural_accelerator);
     assert!(sched_small.bank_conflict_free);
+}
+
+#[test]
+fn synthesis_rejects_free_or_impossible_l2_hits() {
+    let problem = ProblemSpec {
+        m: 4096,
+        n: 4096,
+        k: 4096,
+        elem_bytes: 2,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let mut profile = calibrate_nvidia_h100_like();
+    let cache = *profile.l2_cache().expect("NVIDIA L2");
+    let index = profile.levels.iter().position(|level| *level == Some(cache)).expect("L2 slot");
+    for invalid in [
+        MemLevel { bandwidth_gb_s: 0, ..cache },
+        MemLevel { capacity_bytes: 0, ..cache },
+    ] {
+        profile.levels[index] = Some(invalid);
+        assert_eq!(synthesize_schedule(problem, &profile), Err(SynthError::InvalidProfile));
+    }
+    profile.levels[index] = None;
+    assert!(synthesize_schedule(problem, &profile).is_ok());
+}
+
+#[test]
+fn swizzle_handles_large_offsets_and_vectors() {
+    assert_eq!(verify_tile_swizzle(8, 1 << 31, 16, 32, 4, 3, 4), 1);
+    assert_eq!(verify_tile_swizzle(8, 1 << 31, 1 << 31, 32, 4, 0, 0), u16::MAX);
+    assert_eq!(verify_tile_swizzle(8, 16, 16, 0, 4, 0, 0), u16::MAX);
+}
+
+#[test]
+fn full_profile_retains_all_levels_on_accelerator_error() {
+    let mut profile = calibrate_cpu_sme_neon_like();
+    let level = *profile.main_mem().expect("CPU memory");
+    while usize::from(profile.level_count) < MAX_MEM_LEVELS {
+        profile.push_level(level).expect("free slot");
+    }
+    let before = profile;
+    let na = calibrate_apple_m5_max_gpu_like().neural_accelerator().expect("accelerator");
+    assert!(profile.try_set_neural_accelerator(na).is_err());
+    assert_eq!(profile, before);
 }

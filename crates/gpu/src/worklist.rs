@@ -5,6 +5,8 @@
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+#![forbid(unsafe_code)]
+
 use crate::math::exp;
 
 /// Associative binary operation with an identity element, enabling deterministic parallel
@@ -96,35 +98,30 @@ pub fn reduce_seq<M: Monoid + Copy>(xs: &[M]) -> M {
 /// Pairwise bottom-up binary-tree monoid reduction matching parallel GPU/SIMD reduction order,
 /// using a fixed O(1) carry stack (zero heap allocations, zero recursion).
 pub fn reduce_tree<M: Monoid + Copy>(xs: &[M]) -> M {
-    if xs.is_empty() {
-        return M::identity();
-    }
-    let mut stack = [M::identity(); 64];
-    let mut mask: u64 = 0;
+    reduce_tree_iter(xs.iter().copied())
+}
 
-    for &x in xs {
+pub(crate) fn reduce_tree_iter<M: Monoid + Copy>(xs: impl ExactSizeIterator<Item = M>) -> M {
+    // Each occupied level represents a set bit of the number of inputs consumed.
+    // An exact-size iterator fits in usize, including for zero-sized elements.
+    let mut stack = [None; crate::usize_from_u32(usize::BITS)];
+    for x in xs {
         let mut acc = x;
-        let mut level: u32 = 0;
-        while level < 63 && (mask & (1u64 << level)) != 0 {
-            acc = M::combine(stack[level as usize], acc);
-            mask &= !(1u64 << level);
-            level += 1;
+        for slot in &mut stack {
+            match slot.take() {
+                Some(left) => acc = M::combine(left, acc),
+                None => {
+                    *slot = Some(acc);
+                    break;
+                }
+            }
         }
-        stack[level as usize] = acc;
-        mask |= 1u64 << level;
     }
 
     // Fold remaining subtrees from right (lowest bit) to left (highest bit) while preserving
     // original left-to-right operand ordering: `combine(left_subtree, right_acc)`.
-    let first = mask.trailing_zeros();
-    let mut acc = stack[first as usize];
-    mask &= !(1u64 << first);
-    while mask != 0 {
-        let bit = mask.trailing_zeros();
-        acc = M::combine(stack[bit as usize], acc);
-        mask &= !(1u64 << bit);
-    }
-    acc
+    stack.into_iter().flatten().reduce(|right, left| M::combine(left, right))
+        .unwrap_or_else(M::identity)
 }
 
 /// Error returned when pushing onto a [`Worklist`] at full capacity.
@@ -179,10 +176,8 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
     /// Pushes `item` onto the back of the worklist, returning `Err(WorklistFull)` if at capacity.
     #[inline]
     pub fn push(&mut self, item: T) -> Result<(), WorklistFull> {
-        if self.len >= CAP {
-            return Err(WorklistFull);
-        }
-        self.items[self.len] = Some(item);
+        let slot = self.items.get_mut(self.len).ok_or(WorklistFull)?;
+        *slot = Some(item);
         self.len += 1;
         Ok(())
     }
@@ -190,18 +185,18 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
     /// Pops the last item from the worklist, returning `None` if empty.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
-        if self.len == 0 {
-            return None;
-        }
-        self.len -= 1;
-        self.items[self.len].take()
+        self.len = self.len.checked_sub(1)?;
+        self.items.get_mut(self.len)?.take()
     }
 
     /// Reads the item at `index` if `index < self.len()`.
     #[inline]
     pub const fn get(&self, index: usize) -> Option<T> {
         if index < self.len {
-            self.items[index]
+            match crate::layout::const_get(&self.items, index) {
+                Some(&item) => item,
+                None => None,
+            }
         } else {
             None
         }
@@ -210,10 +205,8 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
     /// Removes all items from the worklist.
     #[inline]
     pub fn clear(&mut self) {
-        let mut i = 0;
-        while i < self.len {
-            self.items[i] = None;
-            i += 1;
+        for slot in self.items.iter_mut().take(self.len) {
+            *slot = None;
         }
         self.len = 0;
     }
@@ -225,20 +218,18 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
         P: FnMut(T) -> bool,
     {
         let mut write = 0usize;
-        let mut read = 0usize;
-        while read < self.len {
-            if let Some(item) = self.items[read]
-                && keep(item)
-            {
-                self.items[write] = Some(item);
-                write += 1;
+        for read in 0..self.len {
+            if let Some(item) = self.get(read) {
+                if keep(item) {
+                    if let Some(slot) = self.items.get_mut(write) {
+                        *slot = Some(item);
+                        write += 1;
+                    }
+                }
             }
-            read += 1;
         }
-        let mut clear = write;
-        while clear < self.len {
-            self.items[clear] = None;
-            clear += 1;
+        for slot in self.items.iter_mut().take(self.len).skip(write) {
+            *slot = None;
         }
         self.len = write;
         write
@@ -267,8 +258,12 @@ pub fn run_worklist<T: Copy, const CAP: usize, F>(initial: &[T], max_waves: u32,
 where
     F: FnMut(T, &mut dyn FnMut(T) -> bool),
 {
-    let mut current = Worklist::<T, CAP>::new();
-    let mut next = Worklist::<T, CAP>::new();
+    // Swap references between waves. Moving both arrays would cost O(CAP)
+    // per wave even for a single active item.
+    let mut first = Worklist::<T, CAP>::new();
+    let mut second = Worklist::<T, CAP>::new();
+    let mut current = &mut first;
+    let mut next = &mut second;
     let mut stats = WorklistStats::default();
 
     for &item in initial {
@@ -302,6 +297,21 @@ where
     }
 
     stats
+}
+
+#[test]
+fn sparse_waves_reuse_both_buffers_without_replaying_items() {
+    let mut expected = 0;
+    let stats = run_worklist::<u32, 256, _>(&[0], 256, |item, spawn| {
+        assert_eq!(item, expected);
+        expected += 1;
+        if item < 254 {
+            assert!(spawn(item + 1));
+        }
+    });
+    assert_eq!(stats.waves, 255);
+    assert_eq!(stats.processed, 255);
+    assert_eq!(stats.spawned, 254);
 }
 
 /// Validation errors for [`naive_attention_f32`] and [`flash_attention_f32`].
@@ -346,11 +356,25 @@ fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
+// A negative infinity masks a key, even when it occupies the entire first tile.
+// Equal positive infinities share mass. NaNs still propagate through exp.
+#[inline]
+fn softmax_weight(score: f32, maximum: f32) -> f32 {
+    if score == f32::NEG_INFINITY {
+        0.0
+    } else if score == maximum {
+        1.0
+    } else {
+        exp(score - maximum)
+    }
+}
+
 /// Reference two-pass scaled dot-product attention `softmax((Q K^T) * scale) V` operating purely
 /// on caller-provided slices (zero heap allocations, `#![no_std]`).
 ///
 /// Shapes (row-major): `q: [seq_q, head_dim]`, `k: [seq_kv, head_dim]`, `v: [seq_kv, head_dim]`,
 /// `out: [seq_q, head_dim]`. When `causal` is `true`, keys with `j > i` are masked out.
+/// Negative-infinite scores have zero weight and positive-infinite maxima share mass.
 pub fn naive_attention_f32(
     q: &[f32],
     k: &[f32],
@@ -367,9 +391,8 @@ pub fn naive_attention_f32(
         return Ok(());
     }
 
-    for i in 0..seq_q {
-        let q_row = &q[i * head_dim..(i + 1) * head_dim];
-        let out_row = &mut out[i * head_dim..(i + 1) * head_dim];
+    let queries = q.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)).take(seq_q);
+    for (i, (q_row, out_row)) in queries.enumerate() {
         out_row.fill(0.0);
 
         let kv_limit = if causal { (i + 1).min(seq_kv) } else { seq_kv };
@@ -379,8 +402,8 @@ pub fn naive_attention_f32(
 
         // Pass 1: numerical-stability row max across all active keys.
         let mut m_max = f32::NEG_INFINITY;
-        for j in 0..kv_limit {
-            let k_row = &k[j * head_dim..(j + 1) * head_dim];
+        let keys = k.chunks_exact(head_dim).take(kv_limit);
+        for k_row in keys.clone() {
             let s = dot_slice(q_row, k_row) * scale;
             if s > m_max {
                 m_max = s;
@@ -389,13 +412,13 @@ pub fn naive_attention_f32(
 
         // Pass 2: accumulate unnormalized softmax weights and weighted value vectors.
         let mut denom = 0.0f32;
-        for j in 0..kv_limit {
-            let k_row = &k[j * head_dim..(j + 1) * head_dim];
-            let v_row = &v[j * head_dim..(j + 1) * head_dim];
-            let p = exp(dot_slice(q_row, k_row) * scale - m_max);
+        for (k_row, v_row) in keys.zip(v.chunks_exact(head_dim)) {
+            let p = softmax_weight(dot_slice(q_row, k_row) * scale, m_max);
             denom += p;
-            for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
-                *o += p * vj;
+            if p != 0.0 {
+                for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
+                    *o += p * vj;
+                }
             }
         }
 
@@ -435,26 +458,20 @@ pub fn flash_attention_f32(
         return Ok(());
     }
 
-    for i in 0..seq_q {
-        let q_row = &q[i * head_dim..(i + 1) * head_dim];
-        let out_row = &mut out[i * head_dim..(i + 1) * head_dim];
+    let queries = q.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)).take(seq_q);
+    for (i, (q_row, out_row)) in queries.enumerate() {
         out_row.fill(0.0);
 
         let mut m_i = f32::NEG_INFINITY;
         let mut l_i = 0.0f32;
 
-        let mut tile_start = 0usize;
-        while tile_start < seq_kv {
-            if causal && tile_start > i {
-                break;
-            }
-            let tile_end = (tile_start + bc).min(seq_kv);
-            let active_end = if causal { tile_end.min(i + 1) } else { tile_end };
-
+        let kv_limit = if causal { (i + 1).min(seq_kv) } else { seq_kv };
+        let mut keys = k.chunks_exact(head_dim).take(kv_limit);
+        let mut values = v.chunks_exact(head_dim);
+        while keys.len() != 0 {
             // 1. Local tile maximum `m_tile`.
             let mut m_tile = f32::NEG_INFINITY;
-            for j in tile_start..active_end {
-                let k_row = &k[j * head_dim..(j + 1) * head_dim];
+            for k_row in keys.clone().take(bc) {
                 let s = dot_slice(q_row, k_row) * scale;
                 if s > m_tile {
                     m_tile = s;
@@ -463,24 +480,29 @@ pub fn flash_attention_f32(
 
             // 2. Online-softmax rescaling of previous running statistics.
             let m_new = if m_i > m_tile { m_i } else { m_tile };
-            let alpha = if m_i == f32::NEG_INFINITY { 0.0 } else { exp(m_i - m_new) };
+            let alpha = softmax_weight(m_i, m_new);
             l_i *= alpha;
-            for o in out_row.iter_mut() {
-                *o *= alpha;
+            // Discard prior values when their mass vanishes. Multiplying
+            // infinity by zero would poison the new tile with NaNs.
+            if alpha == 0.0 && !l_i.is_nan() {
+                out_row.fill(0.0);
+            } else {
+                for o in out_row.iter_mut() {
+                    *o *= alpha;
+                }
             }
 
             // 3. Fused tile `P_tile @ V_tile` accumulation under `m_new`.
-            for j in tile_start..active_end {
-                let k_row = &k[j * head_dim..(j + 1) * head_dim];
-                let v_row = &v[j * head_dim..(j + 1) * head_dim];
-                let p = exp(dot_slice(q_row, k_row) * scale - m_new);
+            for (k_row, v_row) in keys.by_ref().take(bc).zip(&mut values) {
+                let p = softmax_weight(dot_slice(q_row, k_row) * scale, m_new);
                 l_i += p;
-                for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
-                    *o += p * vj;
+                if p != 0.0 {
+                    for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
+                        *o += p * vj;
+                    }
                 }
             }
             m_i = m_new;
-            tile_start = tile_end;
         }
 
         // Single final normalization pass (FlashAttention-2).
@@ -489,6 +511,31 @@ pub fn flash_attention_f32(
             for o in out_row.iter_mut() {
                 *o *= inv_l;
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn infinite_scores_agree_across_tile_boundaries() -> Result<(), AttentionError> {
+    let inf = f32::INFINITY;
+    let keys = [-inf, 0.0, inf];
+    let values = [f32::NAN, inf, 5.0];
+    let mut out = [0.0];
+    naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false)?;
+    assert_eq!(out, [5.0]);
+    for bc in 1..=3 {
+        flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc)?;
+        assert_eq!(out, [5.0]);
+    }
+    for (keys, expected) in [([-inf, 1.0, -inf], 4.0), ([inf, 0.0, inf], 3.0), ([-inf; 3], 0.0)] {
+        let values = [1.0, 4.0, 5.0];
+        let mut out = [0.0];
+        naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false)?;
+        assert_eq!(out, [expected]);
+        for bc in 1..=3 {
+            flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc)?;
+            assert_eq!(out, [expected]);
         }
     }
     Ok(())

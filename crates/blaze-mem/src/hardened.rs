@@ -1,6 +1,6 @@
 //! Opt-in memory-hardening profile for allocations holding sensitive or untrusted data.
 //!
-//! Pure `#![no_std]` (`core` only, zero external dependencies):
+//! Memory hardening primitives
 //! - [`HardenedConfig`]: zero-overhead default [`HardenedConfig::OFF`] and full
 //!   [`HardenedConfig::STRICT`] preset (volatile zero-on-free, freed-memory poisoning,
 //!   hardware `PROT_NONE` guard pages / software redzone canaries, and bounded FIFO quarantine).
@@ -117,7 +117,7 @@ impl Default for HardenedConfig {
 pub enum HardenedError {
     /// Requested a zero-byte guarded mapping or zero-byte page-protection range.
     ZeroSize,
-    /// Size or guard/redzone padding arithmetic overflowed `usize`.
+    /// The padded allocation would exceed the maximum pointer offset.
     Overflow { bytes: usize },
     /// Pointer address or byte length was not a multiple of [`crate::page_size`].
     UnalignedRange { addr: usize, bytes: usize, page_size: usize },
@@ -141,8 +141,8 @@ impl fmt::Display for HardenedError {
     }
 }
 
-impl core::error::Error for HardenedError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for HardenedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Os(os) => Some(os),
             Self::ZeroSize | Self::Overflow { .. } | Self::UnalignedRange { .. } => None,
@@ -189,7 +189,7 @@ impl fmt::Display for Corruption {
     }
 }
 
-impl core::error::Error for Corruption {}
+impl std::error::Error for Corruption {}
 
 // ---------------------------------------------------------------------------
 // Volatile Secret Wiping & Freed-Memory Poisoning
@@ -254,15 +254,13 @@ pub unsafe fn scrub_on_free(ptr: *mut u8, len: usize, config: HardenedConfig) {
 ///
 /// # Safety
 ///
-/// Either `len == 0`, or `[ptr, ptr + len)` must be valid for reads and initialized for the
-/// duration of this call.
+/// Either `len == 0`, or `ptr` must cover `len` initialized bytes in one live allocation.
+/// No concurrent writes are permitted. Volatile reads are not atomic.
 pub unsafe fn verify_fill(ptr: *const u8, len: usize, expected: u8) -> Result<(), Corruption> {
     let mut i = 0usize;
     while i < len {
-        // SAFETY: `i < len`, and caller guarantees `[ptr, ptr + len)` is readable.
-        let src = unsafe { ptr.add(i) };
-        // SAFETY: `src` points to a readable initialized byte within `[ptr, ptr + len)`.
-        let found = unsafe { core::ptr::read_volatile(src) };
+        // SAFETY: i < len selects an initialized byte in the caller's readable range.
+        let found = unsafe { core::ptr::read_volatile(ptr.wrapping_add(i)) };
         if found != expected {
             return Err(Corruption {
                 kind: CorruptionKind::UseAfterFree,
@@ -285,10 +283,8 @@ pub unsafe fn verify_fill(ptr: *const u8, len: usize, expected: u8) -> Result<()
 unsafe fn volatile_fill(ptr: *mut u8, len: usize, byte: u8) {
     let mut i = 0usize;
     while i < len {
-        // SAFETY: `i < len`, and caller guarantees `[ptr, ptr + len)` is valid for writes.
-        let dst = unsafe { ptr.add(i) };
-        // SAFETY: `dst` points to an exclusively writable byte within `[ptr, ptr + len)`.
-        unsafe { core::ptr::write_volatile(dst, byte) };
+        // SAFETY: i < len selects a byte in the caller's exclusively writable range.
+        unsafe { core::ptr::write_volatile(ptr.wrapping_add(i), byte) };
         i += 1;
     }
     compiler_fence(Ordering::SeqCst);
@@ -305,6 +301,9 @@ fn validate_page_range(ptr: NonNull<u8>, bytes: usize) -> Result<(), HardenedErr
     }
     let page = os::page_size();
     let addr = ptr.as_ptr().addr();
+    if bytes > (usize::MAX >> 1) || addr.checked_add(bytes).is_none() {
+        return Err(HardenedError::Overflow { bytes });
+    }
     if !is_aligned(addr, page) || !is_aligned(bytes, page) {
         return Err(HardenedError::UnalignedRange { addr, bytes, page_size: page });
     }
@@ -317,7 +316,8 @@ fn validate_page_range(ptr: NonNull<u8>, bytes: usize) -> Result<(), HardenedErr
 /// # Safety
 ///
 /// `[ptr, ptr + bytes)` must lie inside a live OS mapping (committed on Windows) owned by the
-/// caller, and no live references may read or write any byte in it once protected.
+/// caller. Exclude all references and accesses until read/write access is restored,
+/// including any zero-on-free writes from destructors during unwinding.
 pub unsafe fn protect_guard_pages(ptr: NonNull<u8>, bytes: usize) -> Result<(), HardenedError> {
     validate_page_range(ptr, bytes)?;
     // SAFETY: range is validated non-empty and page-aligned; caller guarantees ownership and
@@ -357,7 +357,8 @@ pub struct GuardedSpan {
 // SAFETY: `GuardedSpan` uniquely owns its OS mapping; transferring ownership across threads
 // transfers exclusive access to the mapping.
 unsafe impl Send for GuardedSpan {}
-// SAFETY: `&GuardedSpan` only exposes shared `&[u8]` access to its committed usable pages.
+// SAFETY: safe shared access only reads bytes. Writing through a returned raw pointer
+// requires excluding readers, and safe mutation and drop require exclusive access.
 unsafe impl Sync for GuardedSpan {}
 
 impl GuardedSpan {
@@ -383,49 +384,33 @@ impl GuardedSpan {
             let total = usable_len
                 .checked_add(page)
                 .and_then(|n| n.checked_add(page))
+                .filter(|&n| n <= (usize::MAX >> 1))
                 .ok_or(HardenedError::Overflow { bytes: usable_bytes })?;
 
             let res = os::reserve(total, false).map_err(HardenedError::Os)?;
 
-            // SAFETY: `page < total`, so `res.base + page` stays within the fresh reservation.
-            let usable_raw = unsafe { res.base.as_ptr().add(page) };
-            // SAFETY: `usable_raw` is offset within a non-null OS mapping.
-            let usable = unsafe { NonNull::new_unchecked(usable_raw) };
+            // `page < total`, so `res.base + page` stays within the fresh reservation.
+            let usable = crate::arena::offset(res.base, page);
 
             // Commit only the middle usable pages. On Windows `os::reserve` creates `MEM_RESERVE |
             // PAGE_NOACCESS`, so committing `[usable, usable + usable_len)` leaves both head and
             // tail guard pages inaccessible (`PAGE_NOACCESS`) without wasting commit charge.
             // SAFETY: `[usable, usable + usable_len)` is page-aligned inside the fresh reservation.
-            if let Err(err) = unsafe { os::commit(usable, usable_len) } {
-                // SAFETY: `res` is the fresh reservation just made and unused on error.
-                unsafe { os::release(res) };
-                return Err(HardenedError::Os(err));
-            }
+            unsafe { os::commit(usable, usable_len) }.map_err(HardenedError::Os)?;
 
             // On Unix, `os::reserve` maps Linux/macOS reservations RW (`MAP_NORESERVE`), so mark
             // the leading and trailing guard pages explicitly `PROT_NONE`.
             #[cfg(unix)]
             {
-                // SAFETY: `page + usable_len < total`, so `tail_raw` is inside the fresh
-                // reservation.
-                let tail_raw = unsafe { res.base.as_ptr().add(page + usable_len) };
-                // SAFETY: `tail_raw` is offset within a non-null OS mapping.
-                let tail_guard = unsafe { NonNull::new_unchecked(tail_raw) };
+                // The checked total reserves one more page after the usable bytes.
+                let tail_guard = crate::arena::offset(usable, usable_len);
 
                 // SAFETY: `[res.base, res.base + page)` is the page-aligned head guard of our
                 // fresh mapping and nothing references it.
-                if let Err(err) = unsafe { os::protect_none(res.base, page) } {
-                    // SAFETY: releasing the fresh mapping on setup failure.
-                    unsafe { os::release(res) };
-                    return Err(HardenedError::Os(err));
-                }
+                unsafe { os::protect_none(res.base, page) }.map_err(HardenedError::Os)?;
                 // SAFETY: `[tail_guard, tail_guard + page)` is the page-aligned tail guard of our
                 // fresh mapping and nothing references it.
-                if let Err(err) = unsafe { os::protect_none(tail_guard, page) } {
-                    // SAFETY: releasing the fresh mapping on setup failure.
-                    unsafe { os::release(res) };
-                    return Err(HardenedError::Os(err));
-                }
+                unsafe { os::protect_none(tail_guard, page) }.map_err(HardenedError::Os)?;
             }
 
             Ok(Self {
@@ -440,6 +425,7 @@ impl GuardedSpan {
     }
 
     /// Start pointer of the usable read/write pages.
+    /// Raw writes must exclude other accesses and keep all bytes initialized for slice views.
     #[inline]
     #[must_use]
     pub const fn as_ptr(&self) -> *mut u8 {
@@ -478,18 +464,16 @@ impl GuardedSpan {
     #[inline]
     #[must_use]
     pub fn tail_guard(&self) -> NonNull<u8> {
-        // SAFETY: `guard_size + usable_len < res.raw_len` within the live mapping owned by `self`.
-        let ptr = unsafe { self.res.base.as_ptr().add(self.guard_size + self.usable_len) };
-        // SAFETY: `ptr` is inside a live non-null OS mapping.
-        unsafe { NonNull::new_unchecked(ptr) }
+        // `allocate` checked the full mapping size including a trailing guard page.
+        crate::arena::offset(self.usable, self.usable_len)
     }
 
     /// Shared view of the usable read/write span.
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `[self.usable, self.usable + self.usable_len)` is committed, zero-initialized by
-        // the kernel on first touch, readable, and uniquely owned by `self`.
+        // SAFETY: the kernel zeroes this committed subrange of one isize-bounded mapping.
+        // The shared borrow prevents mutation and release while the slice lives.
         unsafe { core::slice::from_raw_parts(self.usable.as_ptr(), self.usable_len) }
     }
 
@@ -497,8 +481,8 @@ impl GuardedSpan {
     #[inline]
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `[self.usable, self.usable + self.usable_len)` is committed, writable, and
-        // exclusively borrowed via `&mut self`.
+        // SAFETY: the kernel zeroes this committed subrange of one isize-bounded mapping.
+        // The exclusive borrow covers the entire writable span, excluding both guards.
         unsafe { core::slice::from_raw_parts_mut(self.usable.as_ptr(), self.usable_len) }
     }
 }
@@ -510,9 +494,7 @@ impl Drop for GuardedSpan {
             // exclusively owned by `self` during `Drop`.
             unsafe { zeroize_bytes(self.usable.as_ptr(), self.usable_len) };
         }
-        // SAFETY: `self.res` is the exact reservation created by `os::reserve` in `allocate` and
-        // will never be accessed again after `Drop`.
-        unsafe { os::release(self.res) };
+        // Field drop releases the reservation after the wipe.
     }
 }
 
@@ -560,6 +542,9 @@ impl RedzoneLayout {
         let Some(total_size) = tail_offset.checked_add(redzone_len) else {
             return Err(HardenedError::Overflow { bytes: payload_len });
         };
+        if total_size > (usize::MAX >> 1) {
+            return Err(HardenedError::Overflow { bytes: payload_len });
+        }
         Ok(Self {
             total_size,
             payload_offset: redzone_len,
@@ -567,6 +552,12 @@ impl RedzoneLayout {
             tail_offset,
             redzone_len,
         })
+    }
+
+    // The fields are public, so the caller's promise of total_size backing bytes
+    // alone cannot establish that both redzones are inside that allocation.
+    fn assert_valid(self) {
+        assert_eq!(Self::with_redzone_len(self.payload_len, self.redzone_len), Ok(self));
     }
 }
 
@@ -585,15 +576,15 @@ pub const fn redzone_canary_byte(
 ) -> u8 {
     let side: u64 = if is_tail { 0xD6E8_FEB8_6659_FD93 } else { 0x9E37_79B9_7F4A_7C15 };
     let mut x = side
-        ^ ((tag as u8 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        ^ ((payload_len as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
-        ^ (offset as u64);
+        ^ (crate::tag::as_u64(tag.index()).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ (crate::tag::as_u64(payload_len).wrapping_mul(0x94D0_49BB_1331_11EB))
+        ^ crate::tag::as_u64(offset);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
     x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    let byte = (x & 0xFF) as u8;
+    let [byte, ..] = x.to_le_bytes();
     if byte == 0 { 0xA5 } else { byte }
 }
 
@@ -609,18 +600,16 @@ pub unsafe fn write_redzones(base: *mut u8, layout: RedzoneLayout, tag: Tag) {
     if layout.redzone_len == 0 {
         return;
     }
+    layout.assert_valid();
     let mut i = 0usize;
     while i < layout.redzone_len {
         let head_byte = redzone_canary_byte(tag, layout.payload_len, false, i);
-        // SAFETY: `i < layout.redzone_len <= layout.total_size`.
-        let head_dst = unsafe { base.add(i) };
-        // SAFETY: `head_dst` points to an exclusively writable byte in the head redzone.
-        unsafe { core::ptr::write_volatile(head_dst, head_byte) };
+        // SAFETY: i is in the validated head redzone of the caller's exclusive allocation.
+        unsafe { core::ptr::write_volatile(base.wrapping_add(i), head_byte) };
 
         let tail_byte = redzone_canary_byte(tag, layout.payload_len, true, i);
-        // SAFETY: `layout.tail_offset + i < layout.total_size`.
-        let tail_dst = unsafe { base.add(layout.tail_offset + i) };
-        // SAFETY: `tail_dst` points to an exclusively writable byte in the tail redzone.
+        let tail_dst = base.wrapping_add(layout.tail_offset + i);
+        // SAFETY: validation ensures tail_offset + i < total_size, exclusively writable.
         unsafe { core::ptr::write_volatile(tail_dst, tail_byte) };
 
         i += 1;
@@ -635,7 +624,8 @@ pub unsafe fn write_redzones(base: *mut u8, layout: RedzoneLayout, tag: Tag) {
 /// # Safety
 ///
 /// `[base, base + layout.total_size)` must be valid for reads and have had its redzones
-/// initialized via [`write_redzones`] with the same `layout` and `tag`.
+/// initialized via [`write_redzones`] with the same `layout` and `tag`. The redzones must
+/// remain initialized and free of concurrent writes throughout this call.
 pub unsafe fn check_redzones(
     base: *const u8,
     layout: RedzoneLayout,
@@ -644,13 +634,12 @@ pub unsafe fn check_redzones(
     if layout.redzone_len == 0 {
         return Ok(());
     }
+    layout.assert_valid();
     let mut i = 0usize;
     while i < layout.redzone_len {
         let expected = redzone_canary_byte(tag, layout.payload_len, false, i);
-        // SAFETY: `i < layout.redzone_len <= layout.total_size`.
-        let src = unsafe { base.add(i) };
-        // SAFETY: `src` points to an initialized readable byte in the head redzone.
-        let found = unsafe { core::ptr::read_volatile(src) };
+        // SAFETY: i is in the validated head redzone, initialized and readable by contract.
+        let found = unsafe { core::ptr::read_volatile(base.wrapping_add(i)) };
         if found != expected {
             return Err(Corruption {
                 kind: CorruptionKind::HeadRedzone,
@@ -664,9 +653,8 @@ pub unsafe fn check_redzones(
     let mut j = 0usize;
     while j < layout.redzone_len {
         let expected = redzone_canary_byte(tag, layout.payload_len, true, j);
-        // SAFETY: `layout.tail_offset + j < layout.total_size`.
-        let src = unsafe { base.add(layout.tail_offset + j) };
-        // SAFETY: `src` points to an initialized readable byte in the tail redzone.
+        let src = base.wrapping_add(layout.tail_offset + j);
+        // SAFETY: tail_offset + j is in the validated, initialized and readable tail redzone.
         let found = unsafe { core::ptr::read_volatile(src) };
         if found != expected {
             return Err(Corruption {
@@ -776,11 +764,9 @@ impl QuarantineEntry {
     #[inline]
     #[must_use]
     pub unsafe fn payload_ptr(self) -> NonNull<u8> {
-        // SAFETY: `self.redzone_len <= self.len` by construction, and caller guarantees `self.ptr`
+        // `self.redzone_len <= self.len` by construction, and caller guarantees `self.ptr`
         // points to a live allocation of at least `self.len` bytes.
-        let raw = unsafe { self.ptr.as_ptr().add(self.redzone_len) };
-        // SAFETY: `raw` is derived from a live non-null allocation pointer.
-        unsafe { NonNull::new_unchecked(raw) }
+        crate::arena::offset(self.ptr, self.redzone_len)
     }
 }
 
@@ -807,8 +793,8 @@ impl fmt::Display for QuarantineViolation {
     }
 }
 
-impl core::error::Error for QuarantineViolation {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for QuarantineViolation {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.corruption)
     }
 }
@@ -885,14 +871,17 @@ impl<const N: usize> QuarantineRing<N> {
     ///   `0`, or the oldest evicted FIFO entry when the ring was full).
     /// - Returns `Err(QuarantineViolation)` if either `entry`'s redzone was already corrupted at
     ///   free time or the evicted oldest entry was modified while sitting in quarantine.
+    ///   Only the entry in the violation is returned. On eviction failure the new entry
+    ///   remains quarantined.
     ///
     /// # Safety
     ///
-    /// - `entry.ptr()` must point to a live, exclusively owned allocation of `entry.len()` bytes
-    ///   that the caller will not free until this ring yields it back via `retire`, `evict_one`,
-    ///   or `flush`.
-    /// - Every entry already residing in `self` must remain mapped and exclusively owned by the
-    ///   allocator until yielded back.
+    /// - `entry.ptr()` must grant exclusive access to `entry.len()` writable bytes in one
+    ///   live allocation disjoint from the ring and all queued entries. Any redzones must
+    ///   be readable and initialized by [`write_redzones`] for this layout and tag.
+    /// - Keep each queued range live, exclusively owned and readable through its stored
+    ///   pointer until returned. Preserve initialization of all redzones and any scrubbed
+    ///   payload bytes, even if the bytes change. No concurrent access is permitted.
     pub unsafe fn retire(
         &mut self,
         entry: QuarantineEntry,
@@ -916,7 +905,8 @@ impl<const N: usize> QuarantineRing<N> {
         // 2. Immediately zeroize / poison the payload on free so secrets never linger in RAM.
         // SAFETY: caller guarantees `entry` is a live allocation of `entry.len()` bytes.
         let payload_ptr = unsafe { entry.payload_ptr() };
-        // SAFETY: `[payload_ptr, payload_ptr + entry.payload_len())` is exclusively writable.
+        // SAFETY: the entry constructor bounds the payload between both redzones and
+        // the caller grants exclusive writes to the entire backing range.
         unsafe { scrub_on_free(payload_ptr.as_ptr(), entry.payload_len(), self.config) };
 
         if let Some(corruption) = free_redzone_err {
@@ -936,7 +926,8 @@ impl<const N: usize> QuarantineRing<N> {
         match evicted {
             None => Ok(None),
             Some(old) => {
-                // SAFETY: `old` remained mapped and exclusively owned while in quarantine.
+                // SAFETY: retire requires live, readable redzones and scrubbed bytes
+                // until return. The immutable ring config is the one used to scrub old.
                 unsafe { verify_quarantined_entry(old, self.config) }?;
                 Ok(Some(old))
             }
@@ -949,11 +940,12 @@ impl<const N: usize> QuarantineRing<N> {
     ///
     /// # Safety
     ///
-    /// Every entry currently residing in `self` must remain mapped and exclusively owned until
-    /// returned by this call.
+    /// Maintain the lifetime, exclusivity and initialization required by [`Self::retire`]
+    /// for each queued entry until it is returned.
     pub unsafe fn evict_one(&mut self) -> Option<Result<QuarantineEntry, QuarantineViolation>> {
         let old = self.pop_raw()?;
-        // SAFETY: `old` remained mapped and exclusively owned while in quarantine.
+        // SAFETY: retire scrubbed old with this config. Its redzones and scrubbed bytes
+        // remain initialized and exclusively readable by the quarantine contract.
         match unsafe { verify_quarantined_entry(old, self.config) } {
             Ok(()) => Some(Ok(old)),
             Err(violation) => Some(Err(violation)),
@@ -965,13 +957,14 @@ impl<const N: usize> QuarantineRing<N> {
     ///
     /// # Safety
     ///
-    /// Every entry currently residing in `self` must remain mapped and exclusively owned until
-    /// yielded to `on_evict`.
+    /// Maintain [`Self::retire`]'s requirements until each entry is yielded to `on_evict`,
+    /// including for entries left queued if the callback unwinds.
     pub unsafe fn flush<F>(&mut self, mut on_evict: F)
     where
         F: FnMut(Result<QuarantineEntry, QuarantineViolation>),
     {
-        // SAFETY: caller guarantees every quarantined entry remains mapped until yielded.
+        // SAFETY: the caller preserves retire's invariants for each unyielded entry,
+        // including across calls to on_evict.
         while let Some(res) = unsafe { self.evict_one() } {
             on_evict(res);
         }
@@ -982,7 +975,8 @@ impl<const N: usize> QuarantineRing<N> {
         if self.len == 0 || N == 0 {
             return None;
         }
-        let item = self.slots[self.head].take();
+        let Some(slot) = self.slots.get_mut(self.head) else { crate::sync::abort() };
+        let item = slot.take();
         self.head = (self.head + 1) % N;
         self.len -= 1;
         item
@@ -992,7 +986,8 @@ impl<const N: usize> QuarantineRing<N> {
     fn push_raw(&mut self, entry: QuarantineEntry) {
         debug_assert!(N > 0 && self.len < N);
         let tail = (self.head + self.len) % N;
-        self.slots[tail] = Some(entry);
+        let Some(slot) = self.slots.get_mut(tail) else { crate::sync::abort() };
+        *slot = Some(entry);
         self.len += 1;
     }
 }
@@ -1002,8 +997,8 @@ impl<const N: usize> QuarantineRing<N> {
 ///
 /// # Safety
 ///
-/// `entry` must still point to a live, readable allocation of `entry.len()` bytes whose payload
-/// was previously scrubbed under `config`.
+/// `entry` must satisfy [`QuarantineRing::retire`]'s queued-entry requirements, with
+/// redzones and any bytes scrubbed under this same `config` still initialized.
 unsafe fn verify_quarantined_entry(
     entry: QuarantineEntry,
     config: HardenedConfig,
@@ -1037,10 +1032,11 @@ mod tests {
     use super::{
         CorruptionKind, DEFAULT_POISON_BYTE, GuardedSpan, HardenedConfig, HardenedError,
         QuarantineEntry, QuarantineRing, REDZONE_BYTES, RedzoneLayout, check_redzones,
-        protect_guard_pages, scrub_on_free, unprotect_guard_pages, write_redzones, zeroize_bytes,
-        zeroize_slice,
+        scrub_on_free, validate_page_range, write_redzones, zeroize_bytes, zeroize_slice,
     };
-    use crate::Tag;
+    #[cfg(any(unix, windows))]
+    use super::{protect_guard_pages, unprotect_guard_pages};
+    use crate::{Tag, ok, some};
 
     /// Reads a single byte at `base + idx` via volatile read.
     ///
@@ -1048,10 +1044,8 @@ mod tests {
     ///
     /// `base + idx` must point to a readable initialized byte.
     unsafe fn read_ptr_volatile(base: *const u8, idx: usize) -> u8 {
-        // SAFETY: caller guarantees `base + idx` is in bounds of a live allocation.
-        let ptr = unsafe { base.add(idx) };
-        // SAFETY: `ptr` points to a readable initialized byte.
-        unsafe { core::ptr::read_volatile(ptr) }
+        // SAFETY: the caller guarantees a readable initialized byte at this offset.
+        unsafe { core::ptr::read_volatile(base.wrapping_add(idx)) }
     }
 
     fn read_byte_volatile(buf: &[u8], idx: usize) -> u8 {
@@ -1064,7 +1058,7 @@ mod tests {
     fn zeroize_bytes_wipes_secret_buffer_and_handles_empty() {
         let mut secret = [0xDEu8; 64];
         for (i, slot) in secret.iter_mut().enumerate() {
-            *slot = (i as u8).wrapping_mul(37).wrapping_add(1);
+            *slot = ok(u8::try_from(i)).wrapping_mul(37).wrapping_add(1);
         }
         // SAFETY: `secret` is a live, exclusively owned 64-byte buffer.
         unsafe { zeroize_bytes(secret.as_mut_ptr(), secret.len()) };
@@ -1090,7 +1084,7 @@ mod tests {
         assert_eq!(cfg, HardenedConfig::default());
         assert_eq!(cfg.expected_freed_byte(), None);
 
-        let layout = RedzoneLayout::for_payload(48, cfg).expect("off layout");
+        let layout = ok(RedzoneLayout::for_payload(48, cfg));
         assert_eq!(layout.redzone_len, 0);
         assert_eq!(layout.payload_offset, 0);
         assert_eq!(layout.payload_len, 48);
@@ -1103,14 +1097,14 @@ mod tests {
             assert_eq!(read_byte_volatile(&buf, i), 0x5A, "OFF scrub must not touch memory");
         }
 
-        let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null stack ptr");
+        let ptr = some(NonNull::new(buf.as_mut_ptr()));
         let entry = QuarantineEntry::new(ptr, buf.len(), Tag::Other);
         let mut ring = QuarantineRing::<8>::new(cfg);
         assert_eq!(ring.capacity(), 0);
         assert!(ring.is_empty());
 
         // SAFETY: `buf` outlives `ring` and is exclusively owned by this test.
-        let returned = unsafe { ring.retire(entry) }.expect("OFF retire passthrough");
+        let returned = ok(unsafe { ring.retire(entry) });
         assert_eq!(returned, Some(entry));
         assert!(ring.is_empty());
         for i in 0..buf.len() {
@@ -1121,7 +1115,7 @@ mod tests {
     #[test]
     fn redzone_detects_head_underflow_and_tail_overflow() {
         let cfg = HardenedConfig::STRICT;
-        let layout = RedzoneLayout::for_payload(32, cfg).expect("strict layout");
+        let layout = ok(RedzoneLayout::for_payload(32, cfg));
         assert_eq!(layout.redzone_len, REDZONE_BYTES);
         assert_eq!(layout.payload_offset, REDZONE_BYTES);
         assert_eq!(layout.tail_offset, REDZONE_BYTES + 32);
@@ -1132,7 +1126,7 @@ mod tests {
         unsafe { write_redzones(backing.as_mut_ptr(), layout, Tag::Store) };
         backing[layout.payload_offset..layout.tail_offset].fill(0x77);
         // SAFETY: redzones were initialized above.
-        unsafe { check_redzones(backing.as_ptr(), layout, Tag::Store) }.expect("intact redzones");
+        ok(unsafe { check_redzones(backing.as_ptr(), layout, Tag::Store) });
 
         // Corrupt a byte in the head redzone (buffer underflow).
         let orig_head = backing[3];
@@ -1174,14 +1168,14 @@ mod tests {
         let mut bufs = [[0x11u8; 24], [0x22u8; 24], [0x33u8; 24], [0x44u8; 24], [0x55u8; 24]];
         let mut entries = [QuarantineEntry::new(NonNull::dangling(), 0, Tag::Other); 5];
         for (i, buf) in bufs.iter_mut().enumerate() {
-            let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null");
+            let ptr = some(NonNull::new(buf.as_mut_ptr()));
             entries[i] = QuarantineEntry::new(ptr, buf.len(), Tag::Frames);
         }
 
         // First 3 frees fill the ring without evicting and immediately zeroize each buffer.
         for (i, entry) in entries.iter().copied().enumerate().take(3) {
             // SAFETY: `bufs[i]` remains live and exclusively owned for the entire test.
-            let evicted = unsafe { ring.retire(entry) }.expect("retire into non-full ring");
+            let evicted = ok(unsafe { ring.retire(entry) });
             assert_eq!(evicted, None);
             assert_eq!(ring.len(), i + 1);
             for b in 0..24 {
@@ -1197,7 +1191,7 @@ mod tests {
 
         // 4th free evicts entry 0 (FIFO).
         // SAFETY: all buffers remain live and untouched while quarantined.
-        let ev0 = unsafe { ring.retire(entries[3]) }.expect("evict #0");
+        let ev0 = ok(unsafe { ring.retire(entries[3]) });
         assert_eq!(ev0, Some(entries[0]));
         assert_eq!(ring.len(), 3);
         for b in 0..24 {
@@ -1208,7 +1202,7 @@ mod tests {
 
         // 5th free evicts entry 1 (FIFO).
         // SAFETY: all buffers remain live and untouched while quarantined.
-        let ev1 = unsafe { ring.retire(entries[4]) }.expect("evict #1");
+        let ev1 = ok(unsafe { ring.retire(entries[4]) });
         assert_eq!(ev1, Some(entries[1]));
         assert_eq!(ring.len(), 3);
 
@@ -1218,7 +1212,7 @@ mod tests {
         // SAFETY: all quarantined buffers remain live.
         unsafe {
             ring.flush(|res| {
-                let entry = res.expect("intact quarantined entry");
+                let entry = ok(res);
                 drained[count] = Some(entry);
                 count += 1;
             });
@@ -1236,7 +1230,7 @@ mod tests {
             guard_pages: true,
             quarantine_cap: 2,
         };
-        let layout = RedzoneLayout::for_payload(24, cfg).expect("layout");
+        let layout = ok(RedzoneLayout::for_payload(24, cfg));
         let mut ring = QuarantineRing::<4>::new(cfg);
 
         const TOTAL: usize = 24 + 2 * REDZONE_BYTES;
@@ -1244,18 +1238,17 @@ mod tests {
         let mut entries = [QuarantineEntry::new(NonNull::dangling(), 0, Tag::Other); 3];
         for (i, buf) in bufs.iter_mut().enumerate() {
             buf[layout.payload_offset..layout.tail_offset].fill(0x99);
-            let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null");
+            let ptr = some(NonNull::new(buf.as_mut_ptr()));
             // SAFETY: `ptr` points to `buf` which has exact length `layout.total_size`.
             unsafe { write_redzones(ptr.as_ptr(), layout, Tag::Io) };
-            entries[i] = QuarantineEntry::with_redzones(ptr, 24, Tag::Io, REDZONE_BYTES)
-                .expect("redzoned entry");
+            entries[i] = ok(QuarantineEntry::with_redzones(ptr, 24, Tag::Io, REDZONE_BYTES));
         }
 
         // Retire #0 and #1 into quarantine.
-        // SAFETY: buffers remain live for the entire test.
-        assert_eq!(unsafe { ring.retire(entries[0]) }.expect("retire #0"), None);
-        // SAFETY: buffers remain live for the entire test.
-        assert_eq!(unsafe { ring.retire(entries[1]) }.expect("retire #1"), None);
+        // SAFETY: distinct live buffers have initialized redzones and exclusive payloads.
+        assert_eq!(ok(unsafe { ring.retire(entries[0]) }), None);
+        // SAFETY: entry 1 has its own initialized guards and entry 0 remains scrubbed.
+        assert_eq!(ok(unsafe { ring.retire(entries[1]) }), None);
 
         // Verify payload was scrubbed to poison byte after zeroization (using the raw pointer so
         // provenance stays valid under Stacked Borrows).
@@ -1268,13 +1261,13 @@ mod tests {
         // Simulate a use-after-free write to byte 5 of quarantined entry #0's payload.
         // SAFETY: `entries[0]` points to live buffer `bufs[0]` of length `TOTAL`.
         let uaf_payload = unsafe { entries[0].payload_ptr() };
-        // SAFETY: offset 5 is within the 24-byte payload.
-        let uaf_dst = unsafe { uaf_payload.as_ptr().add(5) };
-        // SAFETY: `uaf_dst` points to a writable byte within `bufs[0]`.
+        let uaf_dst = uaf_payload.as_ptr().wrapping_add(5);
+        // SAFETY: offset 5 is in the exclusive 24-byte payload. The write keeps it initialized.
         unsafe { core::ptr::write_volatile(uaf_dst, 0x42) };
 
         // Retiring #2 forces eviction of #0, which must detect the use-after-free write.
-        // SAFETY: buffers remain live for the entire test.
+        // SAFETY: all three distinct buffers remain live with initialized guards and
+        // the queued payloads remain initialized, including the modified byte.
         let violation = unsafe { ring.retire(entries[2]) }
             .expect_err("use-after-free write in quarantine must be detected on eviction");
         assert_eq!(violation.entry, entries[0]);
@@ -1286,18 +1279,15 @@ mod tests {
         // Also verify immediate redzone corruption detection on retire while still wiping secrets.
         let mut bad_buf = [0u8; TOTAL];
         bad_buf[layout.payload_offset..layout.tail_offset].fill(0xAB);
-        let bad_ptr = NonNull::new(bad_buf.as_mut_ptr()).expect("non-null");
+        let bad_ptr = some(NonNull::new(bad_buf.as_mut_ptr()));
         // SAFETY: `bad_ptr` points to `bad_buf` which has exact length `layout.total_size`.
         unsafe { write_redzones(bad_ptr.as_ptr(), layout, Tag::Io) };
-        // SAFETY: `layout.tail_offset + 1 < TOTAL`.
-        let corrupt_tail = unsafe { bad_ptr.as_ptr().add(layout.tail_offset + 1) };
-        // SAFETY: `corrupt_tail` points to a readable byte inside `bad_buf`.
-        let orig_tail = unsafe { core::ptr::read_volatile(corrupt_tail) };
-        // SAFETY: `corrupt_tail` points to a writable byte inside `bad_buf`.
-        unsafe { core::ptr::write_volatile(corrupt_tail, orig_tail ^ 0x01) };
+        bad_buf[layout.tail_offset + 1] ^= 0x01;
+        let bad_ptr = some(NonNull::new(bad_buf.as_mut_ptr()));
         let bad_entry =
-            QuarantineEntry::with_redzones(bad_ptr, 24, Tag::Io, REDZONE_BYTES).expect("entry");
-        // SAFETY: `bad_buf` is live and exclusively owned.
+            ok(QuarantineEntry::with_redzones(bad_ptr, 24, Tag::Io, REDZONE_BYTES));
+        // SAFETY: bad_buf is disjoint and exclusive, with both guards initialized.
+        // The two queued allocations retain their initialized guards and poison.
         let rz_err = unsafe { ring.retire(bad_entry) }
             .expect_err("tail overflow must be detected at free time");
         assert_eq!(rz_err.corruption.kind, CorruptionKind::TailRedzone);
@@ -1311,10 +1301,10 @@ mod tests {
 
         // Drain remaining valid entries cleanly.
         let mut ok_count = 0usize;
-        // SAFETY: `bufs[1]` and `bufs[2]` remain live.
+        // SAFETY: both live buffers remain exclusive with initialized guards and poison.
         unsafe {
             ring.flush(|res| {
-                let evicted = res.expect("remaining quarantined entries intact");
+                let evicted = ok(res);
                 assert_eq!(evicted.tag(), Tag::Io);
                 ok_count += 1;
             });
@@ -1325,7 +1315,7 @@ mod tests {
     #[test]
     fn quarantine_ring_zero_const_n_scrubs_without_panicking() {
         let mut buf = [0xCCu8; 16];
-        let ptr = NonNull::new(buf.as_mut_ptr()).expect("non-null");
+        let ptr = some(NonNull::new(buf.as_mut_ptr()));
         let entry = QuarantineEntry::new(ptr, buf.len(), Tag::Other);
         let cfg = HardenedConfig {
             zero_on_free: true,
@@ -1336,7 +1326,7 @@ mod tests {
         let mut ring = QuarantineRing::<0>::new(cfg);
         assert_eq!(ring.capacity(), 0);
         // SAFETY: `buf` is live and exclusively owned.
-        let out = unsafe { ring.retire(entry) }.expect("N=0 passthrough after scrub");
+        let out = ok(unsafe { ring.retire(entry) });
         assert_eq!(out, Some(entry));
         for i in 0..buf.len() {
             assert_eq!(read_byte_volatile(&buf, i), 0);
@@ -1349,20 +1339,16 @@ mod tests {
             GuardedSpan::allocate(0, HardenedConfig::STRICT),
             Err(HardenedError::ZeroSize)
         ));
-        let unaligned = NonNull::new(core::ptr::without_provenance_mut::<u8>(1)).expect("non-null");
-        // SAFETY: validation fails before any OS call is issued.
+        // Exercise the shared validator without promising an OS mapping for a sentinel.
+        let unaligned = NonNull::<u8>::dangling();
+        assert_eq!(validate_page_range(unaligned, 0), Err(HardenedError::ZeroSize));
         assert!(matches!(
-            unsafe { protect_guard_pages(unaligned, 0) },
-            Err(HardenedError::ZeroSize)
-        ));
-        // SAFETY: validation fails before any OS call is issued.
-        assert!(matches!(
-            unsafe { protect_guard_pages(unaligned, crate::page_size()) },
+            validate_page_range(unaligned, crate::page_size()),
             Err(HardenedError::UnalignedRange { .. })
         ));
-        // SAFETY: validation fails before any OS call is issued.
+        let aligned = some(NonNull::new(core::ptr::without_provenance_mut(crate::page_size())));
         assert!(matches!(
-            unsafe { unprotect_guard_pages(unaligned, crate::page_size()) },
+            validate_page_range(aligned, 1),
             Err(HardenedError::UnalignedRange { .. })
         ));
     }
@@ -1371,7 +1357,7 @@ mod tests {
     #[test]
     fn guarded_span_brackets_usable_pages_and_supports_protect_cycle() {
         let page = crate::page_size();
-        let mut span = GuardedSpan::allocate(128, HardenedConfig::STRICT).expect("guarded span");
+        let mut span = ok(GuardedSpan::allocate(128, HardenedConfig::STRICT));
         assert_eq!(span.requested_len(), 128);
         assert_eq!(span.usable_len(), page);
         assert_eq!(span.guard_page_size(), page);
@@ -1387,12 +1373,16 @@ mod tests {
         assert_eq!(span.as_slice()[page - 1], 0xA5);
 
         // Protect and unprotect the committed usable page cleanly via the OS seam.
-        let usable_ptr = NonNull::new(span.as_ptr()).expect("non-null usable ptr");
-        // SAFETY: `usable_ptr..usable_ptr + page` is committed, page-aligned, and unreferenced
-        // while protected.
-        unsafe { protect_guard_pages(usable_ptr, page) }.expect("protect_guard_pages");
+        let usable_ptr = some(NonNull::new(span.as_ptr()));
+        // A protection failure may unwind with the page inaccessible. Release the mapping
+        // without touching the test bytes on that path.
+        span.zero_on_free = false;
+        // SAFETY: this owned, committed page is aligned and unborrowed. Even on unwind
+        // no access takes place before protection is restored.
+        ok(unsafe { protect_guard_pages(usable_ptr, page) });
         // SAFETY: same committed page-aligned span restored to RW.
-        unsafe { unprotect_guard_pages(usable_ptr, page) }.expect("unprotect_guard_pages");
+        ok(unsafe { unprotect_guard_pages(usable_ptr, page) });
+        span.zero_on_free = true;
         assert_eq!(span.as_slice()[0], 0x5A);
         assert_eq!(span.as_slice()[page - 1], 0xA5);
 

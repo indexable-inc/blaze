@@ -1,7 +1,6 @@
 //! `#[bstd::test]` with grants (D109): a test names what it takes in its signature, as `main`
 //! does (D104), and each parameter after `cx` is made for it by its TYPE, through the same
-//! [`Grant`] trait, [`Given`] and [`launch_body!`](crate::launch_body) the launcher fills
-//! `main` with (one mechanism, rule 30).
+//! [`Grant`] trait and [`Given`] used by [`main!(@launch_body …)`](crate::main!).
 //!
 //! ```ignore
 //! #[bstd::test(data = files("ledger/head" => b"0\n"))]
@@ -115,7 +114,7 @@ const NO_ENDPOINT: Endpoint = Endpoint { grant: "", at: "", listen: false };
 
 /// The attribute's arguments, as a value made as the crate compiles: what is not a
 /// capability (the seed, the fault kinds left out, the machine) and what each grant starts
-/// with. Built by `__test_setup!` from the attribute, one `const fn` an argument, each
+/// with. Built by [`test!(@setup …)`](crate::test!) from the attribute, one `const fn` an argument, each
 /// refusing a second of itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Setup {
@@ -140,7 +139,11 @@ pub struct Setup {
 
 /// A fault kind's bit.
 pub const fn bit(fault: Fault) -> u8 {
-    1 << fault as u8
+    match fault {
+        Fault::IoFailures => 1,
+        Fault::Delays => 2,
+        Fault::Crashes => 4,
+    }
 }
 
 /// Every fault kind's bit.
@@ -554,9 +557,7 @@ pub fn spec_of(test: &Test, alloc: LaunchAlloc) -> Result<Spec, SetupError> {
                 Scope::Env { names }
             }
             Kind::Whole(capability) => Scope::Whole { capability: String::from_str_in(capability, alloc), device: None },
-            // The rest fill themselves (`Kind::fills_itself`, and `In`), or were refused as the
-            // crate compiled (a whole `Io`, by `Setup::checked`).
-            _ => continue,
+            Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap => continue,
         };
         let name = GrantName::new(param.name, alloc).map_err(|_| SetupError::GrantName { param: param.name })?;
         spec.put_grant(Granted { name, scope, provider: None, layers: None });
@@ -762,9 +763,8 @@ fn var<'e>(env: &'e crate::env::Env, name: &'static str) -> Option<&'e str> {
     }
 }
 
-/// What `#[bstd::test]` expands to when its parameters are grants: `body` (the launcher's,
-/// [`launch_body!`](crate::launch_body)) run in each seed's world, or once (the module's doc);
-/// a failure panics with [`report`]'s block, which the test harness prints. It is the test's
+/// Runs the closure from [`test!(@body …)`](crate::test!) in each seed's world or once.
+/// A failure panics with [`report`]'s block, which the test harness prints. It is the test's
 /// entry, so it takes the process's heap from bstd's entry (`entry::process_heap`, D120): the
 /// runner's allocations are in it, and a `heap: Heap` parameter is handed it ([`start`]); the
 /// attribute's expansion names no heap. It takes no `Os`: a simulated test touches no real OS,
@@ -1163,57 +1163,4 @@ const fn relative(path: &str) -> bool {
         at += 1;
     }
     true
-}
-
-/// The attribute's arguments as a [`Setup`] (`#[bstd::test(..)]`, [`crate::test!`]): a
-/// tt-muncher, one rule an argument, any order, comma separated. An argument it does not take
-/// is a compile error listing those it takes.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __test_setup {
-    (@ $s:expr ;) => { $s };
-    (@ $s:expr ; cases = $n:literal $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.cases($n) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; kept $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.kept(
-            ::core::include_str!(::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/sim-kept.tapes")),
-            ::core::env!("CARGO_PKG_NAME"),
-        ) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; real $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.real() ; $($($rest)*)?)
-    };
-    (@ $s:expr ; seed = $seed:literal $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.seed($seed) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; without($($fault:ident),+ $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s $(.without($crate::test::Fault::$fault))+ ; $($($rest)*)?)
-    };
-    (@ $s:expr ; env($($var:ident = $value:literal),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.env(&[$($crate::test::Var::new(::core::stringify!($var), $value)),*]) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; args($($arg:literal),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.args(&[$($arg),*]) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; input = $bytes:expr $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.input($bytes) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; $grant:ident = files($($path:literal => $content:expr),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.files(::core::stringify!($grant), &[$($crate::test::File::new($path, $content)),*]) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; $grant:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.net(::core::stringify!($grant), $at, false) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; $grant:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::__test_setup!(@ $s.net(::core::stringify!($grant), $at, true) ; $($($rest)*)?)
-    };
-    (@ $s:expr ; $($other:tt)*) => {
-        ::core::compile_error!(::core::concat!(
-            "bstd::test: an argument it does not take: `", ::core::stringify!($($other)*),
-            "`; it takes `seed = N`, `without(IoFailures, Delays, Crashes)`, `real`, `cases = N`, `kept`, ",
-            "`<dir> = files(\"path\" => b\"..\", ..)`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
-            "`env(NAME = \"value\", ..)`, `args(\"..\", ..)`, `input = b\"..\"`"
-        ))
-    };
 }

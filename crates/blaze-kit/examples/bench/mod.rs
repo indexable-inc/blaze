@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use blaze_int::Int;
+
 /// Nanoseconds an operation of `body`, which does `ops` operations: the best of five runs.
 pub fn ns_per_op(ops: u64, mut body: impl FnMut() -> u64) -> String {
     let mut best = u128::MAX;
@@ -35,8 +37,9 @@ impl Mix {
         z ^ (z >> 31)
     }
 
-    /// Below `n`.
-    pub fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
+    /// Sample the nonempty range `0..n`.
+    pub fn below(&mut self, n: u32) -> u32 {
+        assert!(n != 0, "empty sampling range");
+        (self.next() % u64::from(n)).narrow_or_stop::<u32>()
     }
 }

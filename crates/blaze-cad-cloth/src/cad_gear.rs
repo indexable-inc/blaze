@@ -60,30 +60,65 @@ pub enum CadGearError {
     Alloc(AllocFailure),
 }
 
-blaze_own::enum_from!(CadGearError {
-    Cad(CadError),
-    Compile(CompileError),
-    Mesh(MeshError),
-    Alloc(AllocFailure),
-});
+impl From<CadError> for CadGearError {
+    #[inline]
+    fn from(error: CadError) -> Self {
+        Self::Cad(error)
+    }
+}
+
+impl From<CompileError> for CadGearError {
+    #[inline]
+    fn from(error: CompileError) -> Self {
+        Self::Compile(error)
+    }
+}
+
+impl From<MeshError> for CadGearError {
+    #[inline]
+    fn from(error: MeshError) -> Self {
+        Self::Mesh(error)
+    }
+}
+
+impl From<AllocFailure> for CadGearError {
+    #[inline]
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
+// Reject dimensions outside the mesher's metric domain before fractional
+// feature sizes are rounded to nanometres or clamped to minimum stock.
+fn check_dimensions(width: Length, height: Length, thickness: Length) -> Result<(), CadGearError> {
+    for d in [width, height, thickness] {
+        if d.as_nm() <= 0 || d.as_nm() > 1_000_000_000_000_000_000 {
+            return Err(MeshError::OutOfRange.into());
+        }
+    }
+    Ok(())
+}
 
 #[inline]
 fn scaled_pos(base: Length, frac: f64) -> Length {
-    let nm = ((base.as_nm() as f64) * frac) as i64;
-    Length::nm(nm.max(2_000))
+    scaled_signed(base, frac).max(Length::nm(2_000))
 }
 
 #[inline]
 fn scaled_signed(base: Length, frac: f64) -> Length {
-    Length::nm(((base.as_nm() as f64) * frac) as i64)
+    // All fractions are design constants. The largest feature is a 1.5× through-slot.
+    let nm = (base / Length::nm(1)) * frac;
+    if !nm.is_finite() {
+        return Length::nm(0);
+    }
+    Length::nm(crate::trunc_i64(nm.clamp(-1.5e18, 1.5e18)))
 }
 
 #[inline]
 fn clamped_box_round(size: [Length; 3], frac: f64) -> Length {
-    let min_half = (size[0].as_nm() / 2)
-        .min(size[1].as_nm() / 2)
-        .min(size[2].as_nm() / 2);
-    let desired = ((min_half as f64) * frac) as i64;
+    let [x, y, z] = size;
+    let min_half = x.min(y).min(z).as_nm() / 2;
+    let desired = scaled_signed(Length::nm(min_half), frac).as_nm();
     Length::nm(desired.clamp(0, (min_half - 1_000).max(0)))
 }
 
@@ -109,6 +144,7 @@ pub fn build_cobra_buckle_tape_at<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Tape<'a>, CadGearError> {
+    check_dimensions(width, height, thickness)?;
     let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
 
     // 1. Bevelled aluminum/titanium outer buckle frame.
@@ -199,6 +235,7 @@ pub fn build_chest_beacon_tape_at<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Tape<'a>, CadGearError> {
+    check_dimensions(width, height, thickness)?;
     let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
 
     // 1. Bevelled rectangular comms housing.
@@ -305,6 +342,7 @@ pub fn build_collar_clasp_tape_at<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Tape<'a>, CadGearError> {
+    check_dimensions(width, height, thickness)?;
     let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
 
     // 1. Sleek low-profile chamfered clasp bar.
@@ -369,6 +407,7 @@ pub fn build_chest_beacon_dual_tapes<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<(Tape<'a>, Tape<'a>), CadGearError> {
+    check_dimensions(width, height, thickness)?;
     let min_xy = if width.as_nm() < height.as_nm() { width } else { height };
     let half_t = scaled_pos(thickness, 0.50);
     let sensor_y = scaled_signed(height, 0.16);
@@ -461,6 +500,7 @@ pub fn build_collar_clasp_dual_tapes<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<(Tape<'a>, Tape<'a>), CadGearError> {
+    check_dimensions(width, height, thickness)?;
     let half_t = scaled_pos(thickness, 0.50);
 
     let bar_tape = {
@@ -511,6 +551,7 @@ pub fn build_cobra_buckle_dual_tapes<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<(Tape<'a>, Tape<'a>), CadGearError> {
+    check_dimensions(width, height, thickness)?;
     let half_t = scaled_pos(thickness, 0.50);
 
     let frame_tape = {
@@ -569,7 +610,6 @@ pub fn build_cobra_buckle_dual_tapes<'a>(
 /// `rigid_anchor = Some(anchor)` and `tri_layer = 3`, and append directly into `garment`.
 ///
 /// Returns the number of triangles appended.
-#[allow(clippy::too_many_arguments)]
 pub fn append_cad_solid_to_garment(
     tape: &Tape<'_>,
     fabric_idx: u16,
@@ -582,6 +622,38 @@ pub fn append_cad_solid_to_garment(
     garment: &mut GarmentMesh<'_>,
     scratch: Alloc<'_>,
 ) -> Result<u32, CadGearError> {
+    if tolerance.as_nm() < 16 {
+        return Err(MeshError::BadTolerance { tolerance }.into());
+    }
+    if !crate::detail::finite_point(origin) || !crate::detail::finite_point(anchor) {
+        return Err(MeshError::OutOfRange.into());
+    }
+    // Appending vertices and a panel could make dangling IDs look valid.
+    if !garment.valid_topology() || !garment.valid_panel_assignments() {
+        return Err(MeshError::OutOfRange.into());
+    }
+    let unit = |v: Vec3| {
+        let len = v.length();
+        if !len.is_finite() || len <= 1e-12 {
+            return Err(MeshError::OutOfRange);
+        }
+        Ok(v * (1.0 / len))
+    };
+    let tu_n = unit(tu)?;
+    let tv_n = unit(tv)?;
+    let nrm_n = unit(nrm)?;
+    let det = tu_n.cross(tv_n).dot(nrm_n);
+    if !det.is_finite() || det.abs() < 1e-10 {
+        return Err(MeshError::OutOfRange.into());
+    }
+    let flip_winding = det < 0.0;
+    // Inverse transpose for normals, including skewed and reflected cloth frames.
+    let nx = tv_n.cross(nrm_n) * (1.0 / det);
+    let ny = nrm_n.cross(tu_n) * (1.0 / det);
+    let nz = tu_n.cross(tv_n) * (1.0 / det);
+    let map_normal = |&[x, y, z]: &[f32; 3]| {
+        unit(nx * f64::from(x) + ny * f64::from(y) + nz * f64::from(z))
+    };
     let min_feat = Length::nm((tolerance.as_nm().saturating_mul(4)).max(1_000_000));
     let grid = auto_grid(&tape.aabb(), tolerance, Some(min_feat));
     let meshed = contour_mesh(
@@ -592,6 +664,7 @@ pub fn append_cad_solid_to_garment(
             tolerance,
             piece: grid.piece,
             feature: grid.feature,
+            most_cells: blaze_int::Cast::<usize, u64>::widen(crate::MAX_ELEMENTS),
             ..
         },
     )?;
@@ -604,19 +677,32 @@ pub fn append_cad_solid_to_garment(
         return Ok(0);
     }
 
-    let tu_n = tu.normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
-    let tv_n = tv.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    let nrm_n = nrm.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let flip_winding = tu_n.cross(tv_n).dot(nrm_n) < 0.0;
+    let geometry = garment.get();
+    let base = geometry.positions.len();
+    let faces = geometry.triangles.len();
+    let nv = src_pos.len();
+    let nt = src_tris.len();
+    if base.checked_add(nv).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
+        || faces.checked_add(nt).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
+        || src_nrm.len() != nv || src_tris.iter().flatten().any(|&v| blaze_int::idx(v) >= nv)
+        || geometry.normals.len() != base || geometry.uvs.len() != base || geometry.rest_pos_m.len() != base
+        || geometry.colors.len() != base || geometry.rigid_anchor.len() != base || geometry.weld_rep.len() != base
+        || geometry.tri_fabric.len() != faces || geometry.tri_panel.len() != faces || geometry.tri_layer.len() != faces
+    {
+        return Err(MeshError::OutOfRange.into());
+    }
 
     // Local XY bounds for deterministic distortion-free planar UV mapping.
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for p in src_pos.iter() {
-        let x = f64::from(p[0]);
-        let y = f64::from(p[1]);
+    for (p, n) in src_pos.iter().zip(src_nrm.iter()) {
+        if p.iter().any(|v| !v.is_finite()) {
+            return Err(MeshError::OutOfRange.into());
+        }
+        map_normal(n)?;
+        let [x, y, _] = p.map(f64::from);
         if x < min_x { min_x = x; }
         if x > max_x { max_x = x; }
         if y < min_y { min_y = y; }
@@ -625,20 +711,20 @@ pub fn append_cad_solid_to_garment(
     let span_x = (max_x - min_x).max(1e-6);
     let span_y = (max_y - min_y).max(1e-6);
 
+    // Reserve all columns before committing the panel, so allocation failure cannot split rows.
+    garment.reserve_vertices(nv)?;
+    garment.reserve_triangles(nt, true)?;
+    let base_v = crate::checked_int::<u32, _>(base, MeshError::OutOfRange)?;
+    let tri_count = crate::checked_int::<u32, _>(nt, MeshError::OutOfRange)?;
     let cad_panel_id = garment.register_panel("cad_hardware", PanelKind::Hardware, 3, fabric_idx, None)?;
 
-    let base_v = garment.positions.len() as u32;
-    for (p, n) in src_pos.iter().zip(src_nrm.iter()) {
-        let lx = f64::from(p[0]);
-        let ly = f64::from(p[1]);
-        let lz = f64::from(p[2]);
+    // The validated combined vertex count fits MAX_ELEMENTS, including every rebased ID.
+    for (vi, (p, n)) in (base_v..).zip(src_pos.iter().zip(src_nrm.iter())) {
+        let [lx, ly, lz] = p.map(f64::from);
         let world_p = origin + tu_n * lx + tv_n * ly + nrm_n * lz;
-        let world_n = (tu_n * f64::from(n[0]) + tv_n * f64::from(n[1]) + nrm_n * f64::from(n[2]))
-            .normalized()
-            .unwrap_or(nrm_n);
+        let world_n = map_normal(n)?;
         let uv = Vec2::new((lx - min_x) / span_x, (ly - min_y) / span_y);
 
-        let vi = garment.positions.len() as u32;
         garment.append_vertex(world_p, world_n, (uv, Vec2::new(lx, ly)), [70, 235, 0, 0], Some(anchor), vi)?;
     }
 
@@ -651,5 +737,5 @@ pub fn append_cad_solid_to_garment(
         garment.append_triangle(tri, fabric_idx, 3, Some(cad_panel_id))?;
     }
 
-    Ok(src_tris.len() as u32)
+    Ok(tri_count)
 }

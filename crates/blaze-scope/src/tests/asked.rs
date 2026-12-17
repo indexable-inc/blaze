@@ -19,7 +19,7 @@ use crate::graph::Sysroot;
 use crate::resolve::CrateInput;
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 const NAMES: [&str; 3] = ["x", "y", "z"];
 const CRATES: [&str; 4] = ["k0", "k1", "k2", "k3"];
 

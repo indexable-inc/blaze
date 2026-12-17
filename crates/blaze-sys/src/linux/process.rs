@@ -2,6 +2,7 @@
 //! setup use.
 
 use core::ffi::CStr;
+use core::mem::size_of;
 
 use super::{
     fs::{OwnedFd, arg, owned},
@@ -18,7 +19,7 @@ use crate::{Errno, Fd};
 #[blaze::nopanic]
 pub fn pidfd_open(pid: i32) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes a pid and flags and no memory.
-    owned(unsafe { raw::syscall2(nr::PIDFD_OPEN, pid as usize, 0) })
+    owned(unsafe { raw::syscall2(nr::PIDFD_OPEN, raw::signed(pid), 0) })
 }
 
 /// `pidfd_send_signal(pidfd, signal, NULL, 0)` (5.1): `signal` (0 asks only whether the
@@ -32,7 +33,7 @@ pub fn pidfd_open(pid: i32) -> Result<OwnedFd, Errno> {
 #[blaze::nopanic]
 pub fn pidfd_send_signal(pidfd: Fd, signal: u32) -> Result<(), Errno> {
     // SAFETY: a null `siginfo` and no flags: the kernel reads no memory.
-    raw::check(unsafe { raw::syscall4(nr::PIDFD_SEND_SIGNAL, arg(pidfd), signal as usize, 0, 0) })
+    raw::check(unsafe { raw::syscall4(nr::PIDFD_SEND_SIGNAL, arg(pidfd), raw::unsigned(signal), 0, 0) })
         .map(|_| ())
 }
 
@@ -47,16 +48,24 @@ pub enum Children {
     Pidfd(Fd),
 }
 
-flag_set! {
-    /// `waitid`'s options.
-    WaitOptions: u32 {
-        /// `WNOHANG`: look, and wait for nothing.
-        NO_HANG = 0x1;
-        /// `WEXITED`: children that have exited.
-        EXITED = 0x4;
-        /// `WNOWAIT`: leave the child to be waited for again.
-        NO_WAIT = 0x0100_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WaitOptionsDomain {}
+
+impl crate::flags::Domain for WaitOptionsDomain {
+    const NAME: &'static str = "WaitOptions";
+}
+
+/// `waitid`'s options.
+pub type WaitOptions = crate::flags::Flags<u32, WaitOptionsDomain>;
+
+impl WaitOptions {
+    /// `WNOHANG`: look, and wait for nothing.
+    pub const NO_HANG: Self = Self::from_bits(0x1);
+    /// `WEXITED`: children that have exited.
+    pub const EXITED: Self = Self::from_bits(0x4);
+    /// `WNOWAIT`: leave the child to be waited for again.
+    pub const NO_WAIT: Self = Self::from_bits(0x0100_0000);
 }
 
 /// How a child ended (`si_code` of a `SIGCHLD`).
@@ -93,7 +102,7 @@ struct SigInfo([i32; 32]);
 pub fn waitid(children: Children, options: WaitOptions) -> Result<Option<Waited>, Errno> {
     let (which, id) = match children {
         Children::Any => (0, 0),
-        Children::Pid(pid) => (1, pid as usize),
+        Children::Pid(pid) => (1, raw::signed(pid)),
         Children::Pidfd(fd) => (3, arg(fd)),
     };
     // Zeroed, so that a child still running, of which the kernel writes nothing it need not,
@@ -106,8 +115,8 @@ pub fn waitid(children: Children, options: WaitOptions) -> Result<Option<Waited>
             nr::WAITID,
             which,
             id,
-            core::ptr::from_mut(&mut info) as usize,
-            options.bits() as usize,
+            core::ptr::addr_of_mut!(info).expose_provenance(),
+            raw::unsigned(options.bits()),
             0,
         )
     })?;
@@ -152,10 +161,10 @@ pub fn wait4_now(pid: i32) -> Result<Option<(i32, Rusage)>, Errno> {
     let reaped = raw::check(unsafe {
         raw::syscall4(
             nr::WAIT4,
-            pid as isize as usize,
-            core::ptr::from_mut(&mut status) as usize,
+            raw::signed(pid),
+            core::ptr::addr_of_mut!(status).expose_provenance(),
             NO_HANG,
-            core::ptr::from_mut(&mut rusage) as usize,
+            core::ptr::addr_of_mut!(rusage).expose_provenance(),
         )
     })?;
     if reaped == 0 {
@@ -164,23 +173,35 @@ pub fn wait4_now(pid: i32) -> Result<Option<(i32, Rusage)>, Errno> {
     Ok(Some((status, rusage)))
 }
 
-flag_set! {
-    /// `clone3`'s flags. A child that shares the caller's memory (`CLONE_VM`, a thread) is
-    /// not among them: [`clone3_process`] refuses it.
-    /// replaces libc::CLONE_CLEAR_SIGHAND (blaze_sys::linux::CloneFlags::CLEAR_SIGHAND, in CloneArgs for clone3_process)
-    /// replaces libc::CLONE_INTO_CGROUP (blaze_sys::linux::CloneFlags::INTO_CGROUP, with CloneArgs::cgroup)
-    CloneFlags: u64 {
-        /// `CLONE_PIDFD`: a pidfd of the child is written to [`CloneArgs::pidfd`].
-        PIDFD = 0x1000;
-        /// `CLONE_CLEAR_SIGHAND`: the child's signal handlers are the defaults.
-        CLEAR_SIGHAND = 0x1_0000_0000;
-        /// `CLONE_INTO_CGROUP`: the child starts in [`CloneArgs::cgroup`].
-        INTO_CGROUP = 0x2_0000_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CloneFlagsDomain {}
+
+impl crate::flags::Domain for CloneFlagsDomain {
+    const NAME: &'static str = "CloneFlags";
 }
 
-/// `CLONE_VM`.
+/// `clone3`'s flags. A child that shares the caller's memory (`CLONE_VM`, a thread) is
+/// not among them: [`clone3_process`] refuses it.
+/// replaces libc::CLONE_CLEAR_SIGHAND (blaze_sys::linux::CloneFlags::CLEAR_SIGHAND, in CloneArgs for clone3_process)
+/// replaces libc::CLONE_INTO_CGROUP (blaze_sys::linux::CloneFlags::INTO_CGROUP, with CloneArgs::cgroup)
+pub type CloneFlags = crate::flags::Flags<u64, CloneFlagsDomain>;
+
+impl CloneFlags {
+    /// `CLONE_PIDFD`: a pidfd of the child is written to [`CloneArgs::pidfd`].
+    pub const PIDFD: Self = Self::from_bits(0x1000);
+    /// `CLONE_CLEAR_SIGHAND`: the child's signal handlers are the defaults.
+    pub const CLEAR_SIGHAND: Self = Self::from_bits(0x1_0000_0000);
+    /// `CLONE_INTO_CGROUP`: the child starts in [`CloneArgs::cgroup`].
+    pub const INTO_CGROUP: Self = Self::from_bits(0x2_0000_0000);
+}
+
+/// These flags would share memory or descriptor ownership across the fork,
+/// replace Rust's thread pointer, or leave a pending kernel write at exit.
 const CLONE_VM: u64 = 0x100;
+const CLONE_FILES: u64 = 0x400;
+const CLONE_SETTLS: u64 = 0x8_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 
 /// `struct clone_args`, to its `cgroup` field (88 bytes, Linux 5.7).
 #[derive(Clone, Copy, Debug, Default)]
@@ -220,30 +241,34 @@ pub enum Cloned {
 }
 
 /// `clone3`: a child process with a copy of the caller's memory (a fork). A request for a
-/// child that shares it (`CLONE_VM`) is [`Errno::Inval`] before any call: a thread's entry
-/// needs its own stack switch, which is `bstd::rt`'s (sys.md, "Runtime"). Used by a spawn
+/// child with shared memory or fd table, a different stack or TLS, or a deferred
+/// child-tid clear gives [`Errno::Inval`] before any call. Used by a spawn
 /// that must run code between the fork and the exec (the sandbox's setup).
 ///
 /// # Safety
 ///
 /// The child of a process with other threads holds only the calling thread: until it execs
-/// or exits it may call only what is async-signal-safe (the functions of this crate are; an
-/// allocator's or a lock's are not). Every pointer field of `args` is 0 or valid for what its
-/// flag has the kernel write.
+/// or exits it may call only async-signal-safe operations. Each requested tid or pidfd
+/// output must point to a distinct, exclusively writable i32 in the appropriate process,
+/// outside `args`. For nonzero `set_tid_size`, `set_tid` must name that many readable
+/// i32 values. The parent must take ownership of any returned pidfd.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
-    if args.flags & CLONE_VM != 0 || args.stack != 0 {
+    if args.flags & (CLONE_VM | CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID) != 0
+        || args.stack != 0 || args.stack_size != 0
+    {
         return Err(Errno::Inval);
     }
-    // SAFETY: `args` is a live `clone_args` of the size passed, which the kernel reads; with
-    // no `CLONE_VM` and no new stack the child returns here on a copy of this stack.
+    // SAFETY: the caller supplies the set_tid array and exclusive output slots. The
+    // kernel copies the live 88-byte clone_args. The checks above preserve the stack,
+    // TLS and private fd table on return and rule out a delayed child_tid write.
     let pid = raw::check(unsafe {
-        raw::syscall2(nr::CLONE3, core::ptr::from_ref(args) as usize, size_of::<CloneArgs>())
+        raw::syscall2(nr::CLONE3, core::ptr::from_ref(args).expose_provenance(), size_of::<CloneArgs>())
     })?;
     Ok(match pid {
         0 => Cloned::Child,
-        pid => Cloned::Parent(pid as i32),
+        pid => Cloned::Parent(i32::try_from(pid).map_err(raw::overflow)?),
     })
 }
 
@@ -252,9 +277,8 @@ pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
 #[blaze::nopanic]
 pub fn exit_thread(status: i32) -> ! {
     loop {
-        // SAFETY: the call takes a number and never returns; the loop is what the type
-        // checker needs, not a wait.
-        _ = unsafe { raw::syscall1(nr::EXIT, status as usize) };
+        // SAFETY: exit takes only a status and accesses no caller buffers.
+        _ = unsafe { raw::syscall1(nr::EXIT, raw::signed(status)) };
     }
 }
 
@@ -264,8 +288,8 @@ pub fn exit_thread(status: i32) -> ! {
 #[blaze::nopanic]
 pub fn exit_group(status: i32) -> ! {
     loop {
-        // SAFETY: as `exit_thread`.
-        _ = unsafe { raw::syscall1(nr::EXIT_GROUP, status as usize) };
+        // SAFETY: exit_group takes only a status and accesses no caller buffers.
+        _ = unsafe { raw::syscall1(nr::EXIT_GROUP, raw::signed(status)) };
     }
 }
 
@@ -275,7 +299,10 @@ pub fn exit_group(status: i32) -> ! {
 #[blaze::nonblocking]
 pub fn getpid() -> i32 {
     // SAFETY: `getpid` takes nothing, cannot fail, and reads `current->tgid` without blocking.
-    (unsafe { raw::syscall0_nonblocking(nr::GETPID) }) as i32
+    let word = unsafe { raw::syscall0_nonblocking(nr::GETPID) };
+    // Linux pid_t occupies the low 32 bits of the return register.
+    let [a, b, c, d, ..] = word.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d])
 }
 
 /// `kill`: `signal` sent to the process `pid`. `Effect::Kill`.
@@ -283,7 +310,7 @@ pub fn getpid() -> i32 {
 #[blaze::nopanic]
 pub fn kill(pid: i32, signal: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::KILL, pid as isize as usize, signal as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::KILL, raw::signed(pid), raw::unsigned(signal)) }).map(|_| ())
 }
 
 /// `kill(-group)`: `signal` sent to every process of the process group `group`: a child
@@ -371,10 +398,10 @@ pub fn execveat(dir: Fd, path: crate::Path<'_>, argv: Args<'_>, envp: Args<'_>, 
         raw::syscall5(
             nr::EXECVEAT,
             arg(dir),
-            path.as_ptr() as usize,
-            argv.0.as_ptr() as usize,
-            envp.0.as_ptr() as usize,
-            flags.bits() as usize,
+            path.as_ptr().expose_provenance(),
+            argv.0.as_ptr().expose_provenance(),
+            envp.0.as_ptr().expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     };
     match raw::check(result) {
@@ -416,11 +443,11 @@ pub fn prctl(request: Prctl<'_>) -> Result<(), Errno> {
     /// `PR_THP_DISABLE_EXCEPT_ADVISED` (linux/prctl.h): `PR_SET_THP_DISABLE`'s third argument.
     const THP_DISABLE_EXCEPT_ADVISED: usize = 1 << 1;
     let (option, argument, third) = match request {
-        Prctl::ParentDeathSignal(signal) => (1, signal as usize, 0),
-        Prctl::Dumpable(dumpable) => (4, dumpable as usize, 0),
-        Prctl::Name(name) => (15, name.as_ptr() as usize, 0),
+        Prctl::ParentDeathSignal(signal) => (1, raw::unsigned(signal), 0),
+        Prctl::Dumpable(dumpable) => (4, usize::from(dumpable), 0),
+        Prctl::Name(name) => (15, name.as_ptr().expose_provenance(), 0),
         Prctl::NoNewPrivs => (38, 1, 0),
-        Prctl::ThpDisable(off) => (41, off as usize, 0),
+        Prctl::ThpDisable(off) => (41, usize::from(off), 0),
         Prctl::ThpDisableExceptAdvised => (41, 1, THP_DISABLE_EXCEPT_ADVISED),
     };
     // SAFETY: of these requests only `PR_SET_NAME` reads memory: a live NUL-terminated
@@ -436,7 +463,7 @@ pub fn thread_name() -> Result<[u8; 16], Errno> {
     let mut name = [0u8; 16];
     // SAFETY: `PR_GET_NAME` writes at most 16 bytes (TASK_COMM_LEN) into `name`, a live local,
     // and keeps no pointer.
-    raw::check(unsafe { raw::syscall5(nr::PRCTL, 16, name.as_mut_ptr() as usize, 0, 0, 0) })?;
+    raw::check(unsafe { raw::syscall5(nr::PRCTL, 16, name.as_mut_ptr().expose_provenance(), 0, 0, 0) })?;
     Ok(name)
 }
 
@@ -459,21 +486,41 @@ pub struct SockFilter {
 #[repr(C)]
 struct SockFprog {
     len: u16,
+    pad: [u8; 6],
     filter: *const SockFilter,
 }
 
-flag_set! {
-    /// `seccomp(SECCOMP_SET_MODE_FILTER)`'s flags.
-    SeccompFlags: u32 {
-        /// `SECCOMP_FILTER_FLAG_TSYNC`: every thread of the process gets the filter.
-        ALL_THREADS = 1;
-    }
+const _: () = {
+    assert!(size_of::<SigInfo>() == 128);
+    assert!(size_of::<Rusage>() == 144);
+    assert!(size_of::<CloneArgs>() == 88);
+    assert!(size_of::<SockFilter>() == 8);
+    assert!(core::mem::offset_of!(SockFprog, filter) == 8);
+    assert!(size_of::<SockFprog>() == 16);
+};
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SeccompFlagsDomain {}
+
+impl crate::flags::Domain for SeccompFlagsDomain {
+    const NAME: &'static str = "SeccompFlags";
+}
+
+/// `seccomp(SECCOMP_SET_MODE_FILTER)`'s flags.
+pub type SeccompFlags = crate::flags::Flags<u32, SeccompFlagsDomain>;
+
+impl SeccompFlags {
+    /// `SECCOMP_FILTER_FLAG_TSYNC`: every thread of the process gets the filter.
+    pub const ALL_THREADS: Self = Self::from_bits(1);
 }
 
 /// `seccomp(SECCOMP_SET_MODE_FILTER)`: `filter` added to the calling thread's system call
 /// filters, for good. [`Errno::Inval`] for an empty filter or one over 4096 instructions
 /// (`BPF_MAXINSNS`) before any call; [`Errno::Acces`] without [`Prctl::NoNewPrivs`] or
 /// `CAP_SYS_ADMIN`. The sandbox's filter (`blaze-cargo/src/sandbox/linux.rs`).
+/// A thread that cannot synchronize gives [`Errno::Srch`]. This interface cannot
+/// return a listener descriptor and rejects requests for one.
 /// replaces libc::syscall(libc::SYS_seccomp) (SECCOMP_SET_MODE_FILTER; as blaze_sys::linux::seccomp_filter(&[SockFilter], SeccompFlags); the sock_fprog is built for you; returns Result<(), Errno>; set no_new_privs first by blaze_sys::linux::prctl)
 /// replaces libc::SYS_seccomp
 /// replaces libc::sock_fprog (none to build: blaze_sys::linux::seccomp_filter takes &[SockFilter] and makes it)
@@ -485,17 +532,44 @@ flag_set! {
 pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), Errno> {
     /// `SECCOMP_SET_MODE_FILTER`.
     const SET_MODE_FILTER: usize = 1;
-    let len = match u16::try_from(filter.len()) {
-        Ok(len @ 1..=4096) => len,
-        _ => return Err(Errno::Inval),
-    };
-    let program = SockFprog { len, filter: filter.as_ptr() };
-    // SAFETY: `program` is a live `sock_fprog` naming `len` live instructions; the kernel
-    // copies them and keeps no pointer.
-    raw::check(unsafe {
-        raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags.bits() as usize, core::ptr::from_ref(&program) as usize)
+    let len = filter_length(filter.len(), flags)?;
+    let program = SockFprog { len, pad: [0; 6], filter: filter.as_ptr() };
+    // SAFETY: every byte of sock_fprog is initialized. Its checked length matches
+    // the borrowed instruction array and the kernel copies both synchronously.
+    filter_status(unsafe {
+        raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, raw::unsigned(flags.bits()), core::ptr::addr_of!(program).expose_provenance())
     })
-    .map(|_| ())
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn filter_length(count: usize, flags: SeccompFlags) -> Result<u16, Errno> {
+    const NEW_LISTENER: u32 = 1 << 3;
+    match u16::try_from(count) {
+        Ok(len @ 1..=4096) if flags.bits() & NEW_LISTENER == 0 => Ok(len),
+        Ok(_) | Err(_) => Err(Errno::Inval),
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn filter_status(result: usize) -> Result<(), Errno> {
+    // TSYNC reports the first unsynchronized TID as a positive result.
+    // Use the same errno as Linux's TSYNC_ESRCH mode.
+    match raw::check(result)? {
+        0 => Ok(()),
+        1.. => Err(Errno::Srch),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn synchronized_filter_requires_zero_status() {
+    assert_eq!(filter_status(0), Ok(()));
+    assert_eq!(filter_status(17), Err(Errno::Srch));
+    assert_eq!(filter_status(usize::MAX), Err(Errno::Perm));
+    assert_eq!(filter_length(1, SeccompFlags::ALL_THREADS), Ok(1));
+    assert_eq!(filter_length(1, SeccompFlags::from_bits(8)), Err(Errno::Inval));
 }
 
 /// How `rt_sigprocmask` changes the thread's mask.
@@ -527,8 +601,8 @@ pub fn rt_sigprocmask(how: MaskHow, set: SigSet) -> Result<SigSet, Errno> {
         raw::syscall4(
             nr::RT_SIGPROCMASK,
             how,
-            core::ptr::from_ref(&set) as usize,
-            core::ptr::from_mut(&mut before) as usize,
+            core::ptr::addr_of!(set).expose_provenance(),
+            core::ptr::addr_of_mut!(before).expose_provenance(),
             size_of::<SigSet>(),
         )
     })?;
@@ -560,14 +634,14 @@ pub fn rt_sigaction(signal: u32, disposition: Disposition) -> Result<(), Errno> 
     // SAFETY: `action` is a live kernel `sigaction` the kernel reads; no old action is asked
     // for (null); the set's size is the kernel's own. With no handler, no restorer is needed.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, signal as usize, core::ptr::from_ref(&action) as usize, 0, size_of::<SigSet>())
+        raw::syscall4(nr::RT_SIGACTION, raw::unsigned(signal), core::ptr::addr_of!(action).expose_provenance(), 0, size_of::<SigSet>())
     })
     .map(|_| ())
 }
 
 #[cfg(test)]
 mod pidfd_signal_tests {
-    use super::*;
+    use super::{Errno, Fd, getpid, pidfd_open, pidfd_send_signal};
 
     /// Signal 0 through a pidfd of this process asks only whether it is there: it is; a
     /// descriptor that is no pidfd is refused.

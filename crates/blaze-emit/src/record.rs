@@ -102,6 +102,16 @@ pub(crate) fn emit_record_up_to<'a>(
     emit_record_sourced(func, names, routines, isa, inline_most, &[], alloc)
 }
 
+/// Both emission paths use the Reference tier's AArch64 encoder.
+pub(crate) fn check_arch(arch: crate::Arch) -> Result<(), EmitError> {
+    let why = match arch {
+        crate::Arch::Arm64 => return Ok(()),
+        crate::Arch::X86_64 => "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64",
+        crate::Arch::Nvptx64 | crate::Arch::Amdgpu => "the Reference tier emits AArch64 only and cannot emit GPU code",
+    };
+    Err(EmitError::Record { why })
+}
+
 /// [`emit_record_up_to`] with the build's `traps`: each becomes the trap row of its
 /// `unreachable`'s `brk` (blaze-code record.rs `TrapRow`); an `unreachable` no source names
 /// gets no row.
@@ -114,11 +124,7 @@ pub(crate) fn emit_record_sourced<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
-    // The Reference tier emits AArch64 bzcode10 only; x86-64 emits bzcode10 via Optimizer.
-    if isa.arch == blaze_tier::Arch::X86_64 {
-        let why = "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64";
-        return Err(RecordEmitError::Emit(EmitError::Record { why }));
-    }
+    check_arch(isa.arch).map_err(RecordEmitError::Emit)?;
     // Below the entry the pass reads the view; the proof was the entry's to take (D163).
     let func = func.view();
     // The Reference tier takes no vector, `f16` or `f128` arithmetic (INTRINSICS.md 3.2): a
@@ -138,10 +144,7 @@ pub(crate) fn emit_record_sourced<'a>(
         &[],
         isa,
         inline_most,
-        &mut out.bytes,
-        &mut out.fixups,
-        &mut out.relocs,
-        &mut out.positions,
+        &mut out,
         Some(form),
         pass::Reach::Islands,
         alloc,
@@ -160,12 +163,19 @@ pub(crate) fn emit_record_sourced<'a>(
         record.code_align = form.code_align;
         record.relro_align = form.relro_align;
         for row in form.sites.iter() {
+            if row.at % 4 != 0 || form.insts.saturating_sub(row.at) < 8 {
+                return Err(RecordEmitError::Emit(EmitError::Record { why: "relocation pair outside aligned instructions" }));
+            }
+            let low_at = row.at + 4;
             match row.to {
                 SiteTo::Relro(index) => {
-                    let addend = i64::from(form.data_at[index as usize]);
+                    let Some(&offset) = form.data_at.get(crate::scalar::to_idx(index)) else {
+                        return Err(RecordEmitError::Emit(EmitError::Record { why: "relro site names a missing data row" }));
+                    };
+                    let addend = i64::from(offset);
                     record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend });
                     record.relocs.push(Reloc {
-                        at: row.at + 4,
+                        at: low_at,
                         in_relro: false,
                         kind: RelocKind::PageOff12 { scale: 0 },
                         target: OWN_RELRO,
@@ -175,7 +185,7 @@ pub(crate) fn emit_record_sourced<'a>(
                 SiteTo::Import(to) => {
                     let target = target_of(&mut record, names, to, 0)?;
                     record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-                    record.relocs.push(Reloc { at: row.at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+                    record.relocs.push(Reloc { at: low_at, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
                 }
             }
         }
@@ -192,8 +202,8 @@ pub(crate) fn emit_record_sourced<'a>(
             pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
         }
         for source in traps {
-            let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
-                return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: form.unreachables.len() as u32 });
+            let Some(&(at, held)) = form.unreachables.get(crate::scalar::to_idx(source.ordinal)) else {
+                return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: crate::scalar::u32_or_max(form.unreachables.len()) });
             };
             record.traps.push(TrapRow { at, kind: source.kind, site: source.site, held, subject: source.subject });
         }
@@ -228,6 +238,10 @@ fn target_of(record: &mut Emitted<'_>, names: &dyn Names, to: RelocTo, addend: i
             Space::Func | Space::Static => Err(RecordEmitError::CAddend { of, addend }),
             Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => Err(RecordEmitError::CName { of }),
         },
+        // The descriptor is dereferenced and the getter called without a null check.
+        Some(Named::WeakC(_)) if matches!(of, Outside::TlsDesc | Outside::TlsGetter) => {
+            Err(RecordEmitError::Emit(EmitError::Record { why: "weak indexed TLS runtime symbol" }))
+        }
         Some(Named::WeakC(name)) => match space {
             Space::Func | Space::Static if addend == 0 => Ok(record.weak_outside(name)),
             Space::Func | Space::Static => Err(RecordEmitError::CAddend { of, addend }),

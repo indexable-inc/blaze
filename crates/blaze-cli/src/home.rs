@@ -36,10 +36,13 @@ impl fmt::Display for Older {
 /// `bytes` when they are form `magic` (or too short to name a form, which the reader refuses
 /// as torn); [`Older`] when their first four bytes name another.
 pub fn current<'b>(file: &'static str, bytes: &'b [u8], magic: &'static [u8; 4]) -> Result<&'b [u8], Older> {
-    match bytes.first_chunk::<4>() {
-        Some(found) if found != magic => Err(Older { file, found: *found, writes: magic }),
-        _ => Ok(bytes),
+    if let &[a, b, c, d, ..] = bytes {
+        let found = [a, b, c, d];
+        if &found != magic {
+            return Err(Older { file, found, writes: magic });
+        }
     }
+    Ok(bytes)
 }
 
 /// Record payload format versions mixed into each kind's [`Tool`] key so bumping any record
@@ -98,7 +101,9 @@ impl RecordVersions {
                     .update(&self.body_scope.to_le_bytes())
                     .update(&self.held_bodies.to_le_bytes());
             }
-            _ => return base,
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Given | Kind::Test
+            | Kind::MacroModule | Kind::Script | Kind::Expansion | Kind::Code | Kind::Lint
+            | Kind::Links | Kind::Native => return base,
         }
         h.finish()
     }
@@ -130,7 +135,11 @@ pub(crate) fn tools_with_versions(
                 chained[32..].copy_from_slice(&rules);
                 ContentId::of("blaze-cli kind tool with lints 1", &chained)
             }
-            _ => ContentId::of("blaze-cli kind tool 1", &row),
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Given | Kind::Test
+            | Kind::MacroModule | Kind::Script | Kind::Expansion | Kind::Code
+            | Kind::Links | Kind::Native | Kind::Surface | Kind::Owners | Kind::CrateScope
+            | Kind::ModuleScope | Kind::Group | Kind::Signature | Kind::ImplBucket
+            | Kind::BodyCheck => ContentId::of("blaze-cli kind tool 1", &row),
         };
         with_forms(versions.mix(kind, base))
     })
@@ -187,37 +196,43 @@ fn with_forms(mut id: ContentId) -> Tool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, Kind, Older, Producers, RecordVersions, Row, current, row_of, tools,
+        tools_with_versions,
+    };
 
     #[test]
     fn another_form_is_older_and_this_form_or_a_torn_one_is_read() {
         let older = current(blaze_paths::checkout::LEAVES, b"BCL1rest", b"BCL2");
         assert_eq!(older, Err(Older { file: blaze_paths::checkout::LEAVES, found: *b"BCL1", writes: b"BCL2" }));
         assert_eq!(
-            std::format!("{}", older.unwrap_err()),
-            std::format!("`{}` is form BCL1, not this build's BCL2: rebuilding it", blaze_paths::checkout::LEAVES)
+            older.map_err(|error| std::format!("{error}")),
+            Err(std::format!("`{}` is form BCL1, not this build's BCL2: rebuilding it", blaze_paths::checkout::LEAVES))
         );
         assert_eq!(current("f", b"BCL2rest", b"BCL2"), Ok(&b"BCL2rest"[..]));
         assert_eq!(current("f", b"BC", b"BCL2"), Ok(&b"BC"[..]), "too short to name a form: the reader refuses it");
     }
 
-    /// Rule 21 across builds: two builds of blaze (two linker ids) move every kind's key with
-    /// zero `build.rs` scripts, while one build id gives one deterministic table.
+    /// Only build-bound producers change keys across otherwise identical images.
     #[test]
-    fn another_build_moves_every_kinds_key() {
+    fn kind_and_engine_keys_follow_their_stage_across_builds() -> Result<(), &'static str> {
         let rules = crate::lints::Lints::NONE.rules;
-        let one = tools(&crate::producers::table(b"one build"), rules);
-        let other = tools(&crate::producers::table(b"another build"), rules);
-        for kind in Kind::ALL {
-            assert_ne!(row_of(kind), Row::Whole, "{kind:?} must map to a dedicated stage Row, never Row::Whole");
-            assert_ne!(one[kind.index()], other[kind.index()], "{kind:?} must move across binary build_id changes (Rule 21)");
-        }
-        let (new_one, new_other) = (crate::engine_store::tools(&one), crate::engine_store::tools(&other));
-        for kind in Kind::ALL {
-            assert_ne!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool must move across binary build_id changes (Rule 21)");
-        }
-        assert_eq!(tools(&crate::producers::table(b"one build"), rules), one, "the control: one build, one table");
-        std::println!("home: every kind moves across binary build_id changes with zero build.rs");
+        let check = |table: fn(&[u8]) -> Result<Producers, &'static str>, stable: bool| {
+            let one = tools(&table(b"one build")?, rules);
+            let other = tools(&table(b"another build")?, rules);
+            assert_eq!(one, tools(&table(b"one build")?, rules));
+            let first = crate::engine_store::tools(&one);
+            let second = crate::engine_store::tools(&other);
+            for kind in Kind::ALL {
+                let i = kind.index();
+                assert_ne!(row_of(kind), Row::Whole, "{kind:?}");
+                assert_eq!(one[i] == other[i], stable, "{kind:?}");
+                assert_eq!(first.0[i] == second.0[i], stable, "engine {kind:?}");
+            }
+            Ok(())
+        };
+        check(|id| Ok(Producers::of_build(id)), false)?;
+        check(crate::producers::table, option_env!("BLAZE_STAGE_SCHEMA").is_some())
     }
 
     /// Rule 21 / Rule 54 proof: bumping any record format `VERSION` (`items_record::VERSION`,
@@ -225,8 +240,8 @@ mod tests {
     /// `head_record::VERSION`, `extended_head_record`, `tables::head::VERSION`) moves the exact
     /// CAS keys that read or write that format, including `Kind::FileItems`.
     #[test]
-    fn bumping_record_versions_moves_file_items_and_neighboring_keys() {
-        let producers = crate::producers::table(b"version-check");
+    fn bumping_record_versions_moves_file_items_and_neighboring_keys() -> Result<(), &'static str> {
+        let producers = crate::producers::table(b"version-check")?;
         let rules = crate::lints::Lints::NONE.rules;
         let base = tools_with_versions(&producers, rules, RecordVersions::CURRENT);
         assert_eq!(base, tools(&producers, rules));
@@ -323,5 +338,6 @@ mod tests {
         for kind in [Kind::CrateScope, Kind::ModuleScope, Kind::Group, Kind::BodyCheck] {
             assert_ne!(base[kind.index()], bumped_held_bodies[kind.index()]);
         }
+        Ok(())
     }
 }

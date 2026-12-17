@@ -39,6 +39,7 @@ use core::alloc::Allocator;
 use core::{cell::Cell, fmt, ptr::NonNull};
 
 use blaze_own::Vec;
+use crate::int::idx;
 
 use super::threads::Header;
 
@@ -89,7 +90,7 @@ impl<H, A: Allocator + Clone> EndRing<H, A> {
         cursor.try_reserve(1).map_err(|_| refused)?;
         cursor.push(AtomicUsize::new(0));
         let mut slots = Vec::new_in(alloc);
-        slots.try_reserve(capacity as usize).map_err(|_| refused)?;
+        slots.try_reserve(idx(capacity)).map_err(|_| refused)?;
         for _ in 0..capacity {
             slots.push(AtomicPtr::new(core::ptr::null_mut()));
         }
@@ -114,7 +115,7 @@ impl<H, A: Allocator> EndRing<H, A> {
     /// is alive for the write, its batch waiting on the ring), and in both cases the count has
     /// not moved yet, so the joiner's park waits for it, and the read is tried again after.
     pub(crate) fn next(&self, read: &mut u32, done: impl Fn(NonNull<H>) -> bool) -> Option<NonNull<H>> {
-        let slot = self.slots.get(*read as usize)?;
+        let slot = self.slots.get(idx(*read))?;
         // `Acquire`: pairs with the ending task's `Release` store of the slot.
         let found = NonNull::new(slot.load(Ordering::Acquire))?;
         // `done` reads the task's own `DONE` (`Acquire`), which orders its result before.
@@ -165,7 +166,7 @@ impl<H> RingEnd<H> {
         let cursor = unsafe { self.cursor.as_ref() };
         // `Relaxed`: the slot taken is this task's alone; the slot's own store publishes.
         let at = cursor.fetch_add(1, Ordering::Relaxed);
-        if at >= self.capacity as usize {
+        if at >= idx(self.capacity) {
             return Err(RingFull { capacity: self.capacity });
         }
         // SAFETY: `at` is below the capacity, the slots' length, and the ring is alive.
@@ -356,7 +357,7 @@ mod model {
         }
         let mut seen = [0u32; TASKS];
         for index in sim.delivered.iter() {
-            seen[*index as usize] += 1;
+            seen[crate::int::idx(*index)] += 1;
         }
         assert_eq!(seen, [1; TASKS], "an index was delivered other than once");
     }

@@ -20,6 +20,7 @@
 //! single-segment attribute the language defines (`test`, `inline`, ..) is the language's.
 
 #![feature(allocator_api)]
+#![forbid(unsafe_code)]
 
 mod common;
 #[path = "tempo_pipeline/uses.rs"]
@@ -42,10 +43,11 @@ use std::{
 };
 
 use blaze_expand::{
-    DefAt, DefSite, Export, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, Place, PlaceOf,
+    DefAt, DefSite, Export, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, MacroKind, Place, PlaceOf,
     ProcCall, ProcDiagnostic, ProcKind, ProcLevel, Produced, TokenStream,
 };
 use blaze_id::CrateItemKey;
+use blaze_manifest::lock::{Checksum, Lock, LockSource};
 use blaze_zir::{Bodies as ParseBodies, DropWith, ItemKind, ZirView, outline_auto_extensions};
 use blaze_zir::body::{
     BodyCall, BodyOut, Cfg, CfgAnswer, ConstIdx, Expand, Expansion, ExprId, TypeId,
@@ -66,19 +68,27 @@ use blaze_surface::Edition;
 use common::{RunError, expansion_records, modules, package_dir, package_of, sources};
 use uses::{Bound, Uses};
 
-/// A git macro crate's commit and folder in its repository, from the identity the bootstrap
+/// A git macro crate's folder at the locked commit, from the identity the bootstrap
 /// builder wrote beside its module (`git <commit> <path>`).
-fn git_of(store: &Path, name: &str, version: &str) -> Option<(String, String)> {
-    let dirs = fs::read_dir(store.join("proc-macro/modules")).ok()?;
-    dirs.flatten().find_map(|dir| {
-        let identity = fs::read_to_string(dir.path().join("identity")).ok()?;
+fn git_of(store: &Path, name: &str, version: &str, locked: &str) -> io::Result<String> {
+    let mut folder: Option<String> = None;
+    for dir in fs::read_dir(store.join("proc-macro/modules"))? {
+        let identity = fs::read_to_string(dir?.path().join("identity"))?;
         let field = |key: &str| identity.lines().find_map(|line| line.strip_prefix(key).and_then(|it| it.strip_prefix(' ')));
-        if field("name")? != name || field("version")? != version {
-            return None;
+        if field("name") == Some(name) && field("version") == Some(version) {
+            if let Some(git) = field("git") {
+                let (commit, path) = git.split_once(' ')
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected git <commit> <path>"))?;
+                if commit == locked {
+                    if path.trim().is_empty() || folder.as_deref().is_some_and(|old| old != path) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty or conflicting git package paths"));
+                    }
+                    folder = Some(path.to_owned());
+                }
+            }
         }
-        let (commit, path) = field("git")?.split_once(' ')?;
-        Some((commit.to_owned(), path.to_owned()))
-    })
+    }
+    folder.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no matching git identity"))
 }
 
 /// Attributes the language defines: a single-segment one is never a proc macro here.
@@ -97,38 +107,6 @@ struct Locked {
     path: bool,
     checksum: Option<String>,
     deps: Vec<usize>,
-}
-
-fn read_lock(text: &str) -> Vec<Locked> {
-    let mut out = Vec::new();
-    let mut names: Vec<Vec<String>> = Vec::new();
-    for entry in text.split("[[package]]").skip(1) {
-        let field = |key: &str| entry.lines().find_map(|line| line.trim().strip_prefix(key)).map(|it| it.trim().trim_matches('"').to_owned());
-        let mut deps = Vec::new();
-        if let Some(at) = entry.find("dependencies = [") {
-            let list = &entry[at + "dependencies = [".len()..];
-            let list = &list[..list.find(']').unwrap_or(list.len())];
-            deps.extend(list.split(',').map(|it| it.trim().trim_matches('"').to_owned()).filter(|it| !it.is_empty()));
-        }
-        out.push(Locked {
-            name: field("name = ").unwrap_or_default(),
-            version: field("version = ").unwrap_or_default(),
-            path: field("source = ").is_none(),
-            checksum: field("checksum = "),
-            deps: Vec::new(),
-        });
-        names.push(deps);
-    }
-    for (at, deps) in names.iter().enumerate() {
-        for dep in deps {
-            let mut parts = dep.splitn(3, ' ');
-            let (name, version) = (parts.next().unwrap_or(""), parts.next());
-            let found: Vec<usize> = (0..out.len()).filter(|i| out[*i].name == name && version.is_none_or(|v| out[*i].version == v)).collect();
-            assert!(!found.is_empty(), "{} names {dep}, which the lock does not hold", out[at].name);
-            out[at].deps.push(found[0]);
-        }
-    }
-    out
 }
 
 /// Each package's distance from `from` in the lock's dependency graph (`u32::MAX`: not reached).
@@ -249,7 +227,7 @@ impl Resolve<'_> {
                     }
                 }
             }
-            _ => self.member,
+            Some(_) | None => self.member,
         };
         let dist = self.names.dist(start);
         let label = format!("{kind:?} {}", segs.join("::"));
@@ -258,7 +236,7 @@ impl Resolve<'_> {
             match best.first().map(|b| dist[b.package]) {
                 Some(d) if dist[m.package] > d => {}
                 Some(d) if dist[m.package] == d => best.push(m),
-                _ => best = vec![m],
+                Some(_) | None => best = vec![m],
             }
         }
         let count = move |map: &Mutex<BTreeMap<String, u64>>| *map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(label).or_default() += 1;
@@ -280,9 +258,16 @@ impl Resolve<'_> {
                     transparency: None,
                 };
                 let helpers: Vec<&str> = m.helpers.iter().map(String::as_str).collect();
-                MacroDefinition::proc_macro(m.krate, kind, name, &helpers, at, alloc).ok().map(Resolved::Def)
+                match MacroDefinition::proc_macro(m.krate, kind, name, &helpers, at, alloc) {
+                    Ok(def) => Some(Resolved::Def(def)),
+                    Err(error) => {
+                        let cause = format!("{kind:?} {}: {error}", segs.join("::"));
+                        *self.names.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(cause).or_default() += 1;
+                        None
+                    }
+                }
             }
-            _ => {
+            [_, _, ..] => {
                 count(&self.names.ambiguous);
                 None
             }
@@ -398,8 +383,8 @@ impl ExpandCx for Counted<'_, '_> {
 
     fn run_proc_macro<'a>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
         let krate = match def.kind() {
-            blaze_expand::MacroKind::ProcMacro { krate, .. } => self.labels.get(&krate).map_or("?", String::as_str),
-            _ => "?",
+            MacroKind::ProcMacro { krate, .. } => self.labels.get(&krate).map_or("?", String::as_str),
+            MacroKind::Rules | MacroKind::Macro2 | MacroKind::BuiltinFn(_) | MacroKind::BuiltinAttr(_) | MacroKind::BuiltinDerive(_) => "?",
         };
         let label = format!("{:?} {krate} {}", call.kind, def.proc_name().unwrap_or("?"));
         let input = call.input;
@@ -431,7 +416,7 @@ impl ExpandCx for Counted<'_, '_> {
                 }
                 if let Some(message) = produced.diagnostics.iter().find_map(|d| match d {
                     ProcDiagnostic::Panicked { message } => Some(*message),
-                    _ => None,
+                    ProcDiagnostic::Emitted { .. } => None,
                 }) {
                     t.panics += 1;
                     let text = message.get(&produced.text).map(str::to_owned).unwrap_or_default();
@@ -447,7 +432,7 @@ impl ExpandCx for Counted<'_, '_> {
             Err(e) => match e.why {
                 HostWhy::Limit(_) => t.limit += 1,
                 HostWhy::Refused => t.refused += 1,
-                _ => t.failed += 1,
+                HostWhy::Unreadable | HostWhy::TimedOut | HostWhy::Failed => t.failed += 1,
             },
         }
         result
@@ -464,7 +449,9 @@ struct Noted<'n, E> {
 }
 
 impl<E: Expand> Expand for Noted<'_, E> {
-    fn expand_body(&mut self, call: BodyCall<'_>, cfg: &mut dyn Cfg, out: &mut BodyOut<'_>) -> Expansion {
+    fn expand_body<'out>(
+        &mut self, call: BodyCall<'_>, cfg: &mut dyn Cfg, out: &mut BodyOut<'out>,
+    ) -> Expansion using alloc: Alloc<'out> {
         let e = self.inner.expand_body(call, cfg, out);
         match e {
             Expansion::Expanded => self.expanded += 1,
@@ -492,8 +479,6 @@ struct Bodies {
     /// The first cause that stopped a body, by cause, with the bodies it stopped.
     first: BTreeMap<String, [u64; 2]>,
 }
-
-static BODIES: Mutex<Option<Bodies>> = Mutex::new(None);
 
 struct Unresolved;
 
@@ -571,7 +556,7 @@ fn edition_of(manifest: &str, root: &str) -> Edition {
         Some("2015") => Edition::E2015,
         Some("2018") => Edition::E2018,
         Some("2021") => Edition::E2021,
-        _ => Edition::E2024,
+        Some(_) | None => Edition::E2024,
     }
 }
 
@@ -605,18 +590,20 @@ enum Availability {
 
 /// Visit the eager ZIR directory once, including items declared inside written bodies.
 /// A parent's cfg applies to its descendants; generated items have no directory here.
-fn census(zir: ZirView<'_>, expand: &mut dyn Expand, bodies: &mut Bodies, alloc: Alloc<'_>) -> Census {
+fn census(zir: ZirView<'_>, expand: &mut dyn Expand, bodies: &mut Bodies, alloc: Alloc<'_>) -> Result<Census, &'static str> {
     let mut stats = Census::default();
     let mut scopes: Vec<(Availability, bool)> = Vec::new();
     for (item, &kind) in zir.item_kind.iter().enumerate() {
         stats.items += 1;
-        let kind = ItemKind::from_byte(kind).expect("ZIR item kind");
-        let parent = zir.item_parent(item as u32).map(|p| p as usize);
-        let (mut availability, in_body) = parent.map_or((Availability::Enabled, false), |p| {
-            let (availability, outer_body) = scopes[p];
-            let parent_kind = ItemKind::from_byte(zir.item_kind[p]).expect("ZIR parent kind");
-            (availability, outer_body || matches!(parent_kind, ItemKind::Fn | ItemKind::Const | ItemKind::Static))
-        });
+        let kind = ItemKind::from_byte(kind).ok_or("invalid ZIR item kind")?;
+        let id = u32::try_from(item).map_err(|_| "ZIR item index exceeds u32")?;
+        let (mut availability, in_body) = match zir.item_parent(id) {
+            Some(parent) => {
+                let index = usize::try_from(parent).map_err(|_| "ZIR parent index exceeds usize")?;
+                *scopes.get(index).ok_or("ZIR parent does not precede its child")?
+            }
+            None => (Availability::Enabled, false),
+        };
         if matches!(availability, Availability::Enabled) && zir.item_flags[item] & blaze_zir::item_flags::CFG_GATED != 0 {
             availability = match zir.lower_item_signature(item, &mut HostCfg, alloc) {
                 Ok(signature) if signature.view().cfg_out() => Availability::CfgOut,
@@ -624,15 +611,15 @@ fn census(zir: ZirView<'_>, expand: &mut dyn Expand, bodies: &mut Bodies, alloc:
                 Err(_) => Availability::Unknown,
             };
         }
-        scopes.push((availability, in_body));
+        let has_body = matches!(kind, ItemKind::Fn | ItemKind::Const | ItemKind::Static);
+        scopes.push((availability, in_body || has_body));
         if kind == ItemKind::MacroCall {
             if matches!(availability, Availability::Enabled) {
                 stats.item_calls += 1;
             }
             continue;
         }
-        if !matches!(kind, ItemKind::Fn | ItemKind::Const | ItemKind::Static)
-            || (kind == ItemKind::Fn && zir.item_body_range[item].is_empty()) {
+        if !has_body || (kind == ItemKind::Fn && zir.item_body_range[item].is_empty()) {
             continue;
         }
         let from = usize::from(in_body);
@@ -662,7 +649,7 @@ fn census(zir: ZirView<'_>, expand: &mut dyn Expand, bodies: &mut Bodies, alloc:
             }
         }
     }
-    stats
+    Ok(stats)
 }
 
 fn main() -> bstd::entry::Exit {
@@ -677,21 +664,33 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
     let (checkout, store, units, out, without) = match &args[..] {
         [_, checkout, store, units, out] => (checkout, store, units, out, false),
         [_, checkout, store, units, out, flag] if flag == "--no-proc-macros" => (checkout, store, units, out, true),
-        _ => panic!("usage: tempo_pipeline <checkout> <module store> <unit list> <out> [--no-proc-macros]"),
+        [..] => return Err(RunError::new(heap.alloc(), format_args!(
+            "usage: tempo_pipeline <checkout> <module store> <unit list> <out> [--no-proc-macros]"
+        ))),
     };
     let (checkout, store, out) = (Path::new(checkout), Path::new(store), PathBuf::from(out));
     // The process heap, named once at the entry: the runtime's, and every allocator the file
     // loop hands down.
     let read_text = |path: &Path| fs::read_to_string(path);
-    let lock_text = read_text(&checkout.join("Cargo.lock")).expect("the checkout's lock");
-    let lock = read_lock(&lock_text);
-    // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
-    // example's own `read_lock` above is the interim builder's copy, for its distances only.
-    let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc())
+    let lock_text = read_text(&checkout.join("Cargo.lock"))
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("reading the checkout's Cargo.lock: {e}")))?;
+    let parsed = Lock::read(lock_text.as_bytes(), heap.alloc())
         .map_err(|e| RunError::new(heap.alloc(), format_args!("the checkout's Cargo.lock: {e}")))?;
+    // Keep the resolver's graph in lock order so every resolved dependency index is exact.
+    let lock: Vec<Locked> = parsed.packages.iter().map(|pkg| Locked {
+        name: pkg.name.as_str().to_owned(),
+        version: pkg.version.to_string(),
+        path: matches!(&pkg.source, LockSource::Path),
+        checksum: match &pkg.checksum {
+            Checksum::Sha256(sum) => Some(sum.as_str().to_owned()),
+            Checksum::Absent => None,
+        },
+        deps: pkg.deps.iter().map(|id| id.index()).collect(),
+    }).collect();
     let locked = blaze_proc_macro::module::LockedPackages::of(&parsed);
     let mut built = modules(store, checkout, &locked, heap.alloc())?;
-    let runtime = Runtime::new(heap).expect("the runtime");
+    let runtime = Runtime::new(heap)
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("proc-macro runtime: {e}")))?;
     let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")
         .map_err(|e| RunError::new(heap.alloc(), format_args!("fs root: {e}")))?;
     let records = expansion_records(&fs_root, &out)
@@ -704,12 +703,20 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
     });
     let mut macros = Vec::new();
     let mut labels = HashMap::new();
-    let unit_list = read_text(Path::new(units)).expect("the unit list");
-    let mut registered = 0;
+    let unit_list = read_text(Path::new(units))
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("reading {units}: {e}")))?;
+    let mut registered = 0usize;
     for line in unit_list.lines().filter(|_| !without).filter_map(|l| l.trim().strip_prefix("proc-macro u")).filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
         let mut words = line.split_whitespace().skip(1);
-        let (name, version) = (words.next().expect("a name"), words.next().expect("a version"));
-        let package = (0..lock.len()).find(|i| lock[*i].name == name && lock[*i].version == version).expect("the macro crate in the lock");
+        let (Some(name), Some(version)) = (words.next(), words.next()) else {
+            return Err(RunError::new(heap.alloc(), format_args!("{units}: expected name and version in proc-macro u{line}")));
+        };
+        let mut candidates = lock.iter().enumerate().filter(|(_, pkg)| pkg.name == name && pkg.version == version);
+        let (package, _) = candidates.next()
+            .ok_or_else(|| RunError::new(heap.alloc(), format_args!("{name} {version} missing from Cargo.lock")))?;
+        if candidates.next().is_some() {
+            return Err(RunError::new(heap.alloc(), format_args!("{name} {version} has multiple sources in Cargo.lock")));
+        }
         let features: Vec<&str> = line
             .split_once('[')
             .and_then(|(_, rest)| rest.split_once(']'))
@@ -718,23 +725,35 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
         // The source as the module is keyed by it: a path crate by its files as they are, a
         // registry crate by the lock's checksum, a git crate by its commit and its folder in the
         // repository, which the lock does not say (taken from the builder's identity).
-        let checksum = lock[package].checksum.as_deref().unwrap_or_default();
         let digest;
-        let git = git_of(store, name, version);
-        let source = if lock[package].path {
-            let dir = package_dir(checkout, name).expect("the path crate's folder");
-            digest = package_files_digest_in(&dir, heap.alloc())
-                .map_err(|e| RunError::new(heap.alloc(), format_args!("its files ({}): {e}", dir.display())))?;
-            Source::Path { files_sha256: digest.as_str() }
-        } else if let Some((commit, path)) = &git {
-            Source::Git { commit, path }
-        } else {
-            Source::Registry { checksum: &checksum }
+        let git_path;
+        let source = match &parsed.packages[package].source {
+            LockSource::Path => {
+                let dir = package_dir(checkout, name)
+                    .map_err(|e| RunError::new(heap.alloc(), format_args!("package {name}: {e}")))?;
+                digest = package_files_digest_in(&dir, heap.alloc())
+                    .map_err(|e| RunError::new(heap.alloc(), format_args!("its files ({}): {e}", dir.display())))?;
+                Source::Path { files_sha256: digest.as_str() }
+            }
+            LockSource::Git { commit, .. } => {
+                let commit = commit.as_str();
+                git_path = git_of(store, name, version, commit)
+                    .map_err(|e| RunError::new(heap.alloc(), format_args!("reading git identity of {name} {version} at {commit}: {e}")))?;
+                Source::Git { commit, path: git_path.as_str() }
+            }
+            LockSource::Registry { .. } => {
+                let checksum = lock[package].checksum.as_deref().filter(|sum| !sum.is_empty())
+                    .ok_or_else(|| RunError::new(heap.alloc(), format_args!("{name} {version} missing registry checksum in Cargo.lock")))?;
+                Source::Registry { checksum }
+            }
         };
-        let key = procs.add_reached(store, &locked, &Reached { name, version, source, features: &features, compiler: "" }).unwrap_or_else(|e| panic!("{e}"));
+        let key = procs.add_reached(store, &locked, &Reached { name, version, source, features: &features, compiler: "" })
+            .map_err(|e| RunError::new(heap.alloc(), format_args!("{e}")))?;
         // The builder's key and this crate's agree, or the module reads as missing.
-        if let Some(at) = built.iter().position(|m| m.name == name && m.version == version) {
-            assert_eq!(crate_key(&built.swap_remove(at).key), key, "{name} {version}: the builder's module key is the crate's");
+        if let Some(at) = built.iter().position(|m| m.name == name && m.version == version && crate_key(&m.key) == key) {
+            built.swap_remove(at);
+        } else if built.iter().any(|m| m.name == name && m.version == version) {
+            return Err(RunError::new(heap.alloc(), format_args!("{name} {version}: builder and runner module keys differ")));
         }
         let exports = match procs.exports(key) {
             Ok(Some(exports)) => exports,
@@ -760,30 +779,38 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
         ambiguous: Mutex::new(BTreeMap::new()),
         through_use: Mutex::new(BTreeMap::new()),
     };
-    let root_manifest = read_text(&checkout.join("Cargo.toml")).unwrap_or_default();
-    let files = sources(checkout);
+    let root_manifest = read_text(&checkout.join("Cargo.toml"))
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("reading the checkout's Cargo.toml: {e}")))?;
+    let files = sources(checkout)
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("listing sources under {}: {e}", checkout.display())))?;
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(12));
-    println!("ZIR body census: parsing edition {:?}; package editions retained for imports and proc-macro hosts", blaze_zir::Edition::CURRENT);
+    println!("ZIR body census: using package editions for parsing, imports and proc-macro hosts");
     println!("item calls, attributes and derives are not expanded; attribute census, generated-item bodies and item expansion depth are unavailable");
     for pass in ["first pass", "second pass (records)"] {
         let tally: Mutex<BTreeMap<String, Tally>> = Mutex::new(BTreeMap::new());
         let panics: Mutex<BTreeMap<String, Vec<(String, String)>>> = Mutex::new(BTreeMap::new());
         let failed: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
-        let totals = Mutex::new((Census::default(), 0usize));
+        let mut stats = Census::default();
+        let mut files_n = 0usize;
+        let mut b = Bodies::default();
         let next = AtomicUsize::new(0);
         let started = Instant::now();
-        std::thread::scope(|s| {
+        std::thread::scope(|s| -> Result<(), String> {
+            let mut workers = Vec::new();
             for _ in 0..threads {
-                s.spawn(|| {
-                    let mut mine = (Census::default(), 0usize);
+                workers.push(s.spawn(|| -> Result<_, String> {
+                    let mut mine = (Census::default(), 0usize, Bodies::default());
                     loop {
                         let at = next.fetch_add(1, Ordering::Relaxed);
                         let Some(path) = files.get(at) else { break };
-                        let Ok(text) = read_text(path) else { continue };
-                        let package = Arc::new(package_of(checkout, path));
-                        let blaze_proc_macro::sandbox::Files::Member { workspace, root } = &package.files else { unreachable!("package_of gives a member") };
+                        let text = read_text(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+                        let package = Arc::new(package_of(checkout, path).map_err(|e| format!("package of {}: {e}", path.display()))?);
+                        let blaze_proc_macro::sandbox::Files::Member { workspace, root } = &package.files else {
+                            return Err(format!("{}: expected a workspace member", path.display()));
+                        };
                         let dir = workspace.join(root.seen().folder());
-                        let manifest = read_text(&dir.join("Cargo.toml")).unwrap_or_default();
+                        let manifest = read_text(&dir.join("Cargo.toml"))
+                            .map_err(|e| format!("reading Cargo.toml in {}: {e}", dir.display()))?;
                         let edition = edition_of(&manifest, &root_manifest);
                         let pkg_name = match package.env.get("CARGO_PKG_NAME") {
                             blaze_proc_macro::package_env::EnvAnswer::Set(name) => name.to_owned(),
@@ -820,7 +847,11 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
                             Ok(file) => {
                                 let stats = census(file.view(), &mut by_name, &mut bodies, heap.alloc());
                                 file.drop_with(heap.alloc());
-                                stats
+                                stats.unwrap_or_else(|error| {
+                                    println!("  {}: ZIR census failed: {error}", path.display());
+                                    bodies = Bodies::default();
+                                    Census { parse_failed: 1, ..Census::default() }
+                                })
                             }
                             Err(error) => {
                                 println!("  {}: ZIR parse failed: {error:?}", path.display());
@@ -830,18 +861,22 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
                         stats.body_calls_expanded = by_name.expanded;
                         stats.body_calls_unsupported = by_name.unsupported;
                         stats.body_calls_failed = by_name.failed_calls;
-                        BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Bodies::default).add(bodies);
+                        mine.2.add(bodies);
                         mine.0.add(stats);
                         mine.1 += 1;
                     }
-                    let mut t = totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    t.0.add(mine.0);
-                    t.1 += mine.1;
-                });
+                    Ok(mine)
+                }));
             }
-        });
+            for worker in workers {
+                let (census, count, bodies) = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                stats.add(census);
+                files_n += count;
+                b.add(bodies);
+            }
+            Ok(())
+        }).map_err(|e| RunError::new(heap.alloc(), format_args!("{e}")))?;
         let elapsed = started.elapsed();
-        let (stats, files_n) = *totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tally = tally.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         let sum = tally.values().fold(Tally::default(), |a, t| Tally {
             calls: a.calls + t.calls,
@@ -859,8 +894,15 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
             "  ZIR: {} item calls not expanded; body calls expanded {}, unsupported {}, failed {}",
             stats.item_calls, stats.body_calls_expanded, stats.body_calls_unsupported, stats.body_calls_failed
         );
-        if let Some(b) = BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            let pct = |c: u64, s: u64| if s == 0 { 0.0 } else { 100.0 * c as f64 / s as f64 };
+        if files_n != 0 {
+            // Each half is exactly representable, so only the sum rounds.
+            let count = |n: u64| {
+                let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+                let low = u32::from_le_bytes([a, b, c, d]);
+                let high = u32::from_le_bytes([e, f, g, h]);
+                f64::from(high) * 4_294_967_296.0 + f64::from(low)
+            };
+            let pct = |c: u64, s: u64| if s == 0 { 0.0 } else { 100.0 * count(c) / count(s) };
             for (i, from) in ["of a file's items", "of items declared in bodies"].iter().enumerate() {
                 let _ = writeln!(
                     stdout,

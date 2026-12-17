@@ -37,7 +37,7 @@ use crate::{
 };
 
 /// A page: a block, so its reads and writes could bypass the cache.
-const PAGE: usize = DIRECT_ALIGN as usize;
+const PAGE: usize = blaze_own::blaze_int::Cast::<u64, usize>::narrow_or_stop(DIRECT_ALIGN);
 /// Pages of the file, each a slot of the memory.
 const PAGES: usize = 8;
 /// What an evicted slot holds: the pool's DST poisons what it gives back with this.
@@ -53,11 +53,11 @@ const DRAIN: u32 = 10_000;
 const CONTROL_SEEDS: u32 = 256;
 
 fn data() -> FileName {
-    FileName::new("pages/data").expect("a name")
+    crate::some(FileName::new("pages/data"))
 }
 
 fn head() -> FileName {
-    FileName::new("pages/head").expect("a name")
+    crate::some(FileName::new("pages/head"))
 }
 
 const _: () = assert!(CONTENT < SCRIBBLE && CONTENT < POISON && CONTENT < ROT);
@@ -145,7 +145,7 @@ struct Pages {
 impl Pages {
     /// A process's open of the store, its memory fresh (poisoned): asks for the head.
     fn open(plant: Plant, memory: &mut Memory, effects: &mut Vec<Effect>) -> Pages {
-        memory.fill(0, memory.len(), POISON);
+        crate::ok(memory.fill(0, memory.len(), POISON));
         let word = Word { state: State::Unloaded, pins: 0, version: 0 };
         let mut pages = Pages {
             plant,
@@ -165,19 +165,19 @@ impl Pages {
         let tag = Tag(self.next);
         self.next += 1;
         self.asked.insert(tag.0, asked);
-        let span = |page: usize| memory.span((page * PAGE) as u64, PAGE as u32);
-        let at = |page: usize| (page * PAGE) as u64;
+        let at = |page: usize| crate::wide_len(page * PAGE);
+        let span = |page| memory.span(at(page), crate::ok(u32::try_from(PAGE)));
         effects.push(match asked {
             Asked::Head => Effect::ReadAll { file: head(), tag },
             Asked::Cut => Effect::Truncate { file: data(), len: at(self.committed), tag },
             Asked::Write => {
-                let page = self.commit.expect("a commit in flight").page;
+                let page = crate::some(self.commit).page;
                 Effect::WriteFrom { file: data(), at: at(page), from: span(page), cache: Cache::Kept, tag }
             }
             Asked::Sync => Effect::Sync { file: data(), tag },
             Asked::Flip => {
-                let commit = self.commit.expect("a commit in flight");
-                let mut bytes = ((self.committed + 1) as u32).to_le_bytes().to_vec();
+                let commit = crate::some(self.commit);
+                let mut bytes = crate::ok(u32::try_from(self.committed + 1)).to_le_bytes().to_vec();
                 for crc in self.crcs.iter().chain([&commit.crc]) {
                     bytes.extend_from_slice(&crc.to_le_bytes());
                 }
@@ -201,7 +201,7 @@ impl Pages {
             return false;
         }
         let page = self.committed;
-        memory.write(page * PAGE, bytes);
+        crate::ok(memory.write(page * PAGE, bytes));
         let word = &mut self.words[page];
         // What was just made stays loaded, pinned by its commit.
         word.state = State::Loaded;
@@ -219,7 +219,7 @@ impl Pages {
         match word.state {
             State::Loaded => {
                 let mut bytes = vec![0; PAGE];
-                memory.read(page * PAGE, &mut bytes);
+                crate::ok(memory.read(page * PAGE, &mut bytes));
                 // The optimistic copy's check: still loaded, the same version.
                 let now = self.words[page];
                 match now.state == State::Loaded && now.version == word.version {
@@ -232,7 +232,8 @@ impl Pages {
             State::Unloaded => {
                 self.words[page].state = match self.plant {
                     Plant::LoadedAtAsk => State::Loaded,
-                    _ => State::Loading,
+                    Plant::None | Plant::FailedLoadKept | Plant::NoCheck
+                    | Plant::EvictPinned | Plant::HeadBeforeSync => State::Loading,
                 };
                 self.ask(Asked::Load(page), effects, memory);
                 Outcome::Waiting
@@ -249,7 +250,7 @@ impl Pages {
         }
         word.state = State::Unloaded;
         word.version += 1;
-        memory.fill(page * PAGE, PAGE, POISON);
+        crate::ok(memory.fill(page * PAGE, PAGE, POISON));
         true
     }
 
@@ -268,11 +269,11 @@ impl Pages {
             Asked::Head => {
                 let Done::Read(bytes) = completion.done else { panic!("{completion:?}") };
                 if !bytes.is_empty() {
-                    let count = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"));
-                    self.committed = count as usize;
+                    let count = u32::from_le_bytes(crate::ok(bytes[..4].try_into()));
+                    self.committed = blaze_own::blaze_int::idx(count);
                     self.crcs = bytes[4..]
                         .chunks(4)
-                        .map(|it| u32::from_le_bytes(it.try_into().expect("4 bytes")))
+                        .map(|it| u32::from_le_bytes(crate::ok(it.try_into())))
                         .collect();
                     assert_eq!(self.crcs.len(), self.committed, "a head is written whole");
                 }
@@ -282,11 +283,12 @@ impl Pages {
             Asked::Cut => self.opening = Opening::Open,
             Asked::Write => match self.plant {
                 Plant::HeadBeforeSync => self.ask(Asked::Flip, effects, memory),
-                _ => self.ask(Asked::Sync, effects, memory),
+                Plant::None | Plant::LoadedAtAsk | Plant::FailedLoadKept
+                | Plant::NoCheck | Plant::EvictPinned => self.ask(Asked::Sync, effects, memory),
             },
             Asked::Sync => self.ask(Asked::Flip, effects, memory),
             Asked::Flip => {
-                let commit = self.commit.take().expect("a commit in flight");
+                let commit = crate::some(self.commit.take());
                 self.committed += 1;
                 self.crcs.push(commit.crc);
                 self.words[commit.page].pins -= 1;
@@ -294,9 +296,9 @@ impl Pages {
             Asked::Load(page) => {
                 let word = &mut self.words[page];
                 word.state = match completion.done {
-                    Done::ReadInto { len } if len as usize == PAGE => {
+                    Done::ReadInto { len } if u64::from(len) == DIRECT_ALIGN => {
                         let mut bytes = vec![0; PAGE];
-                        memory.read(page * PAGE, &mut bytes);
+                        crate::ok(memory.read(page * PAGE, &mut bytes));
                         let good = blaze_ids::crc32c::crc32c(&bytes) == self.crcs[page];
                         match good || self.plant == Plant::NoCheck {
                             true => State::Loaded,
@@ -305,8 +307,27 @@ impl Pages {
                     }
                     // Cut short: asked again by the next read.
                     Done::ReadInto { .. } => State::Unloaded,
-                    _ if self.plant == Plant::FailedLoadKept => State::Loaded,
-                    _ => State::Unloaded,
+                    Done::Read(_) | Done::ReadMany(_) | Done::Appended | Done::Synced
+                    | Done::Ordered | Done::WrittenBack | Done::Truncated | Done::Written
+                    | Done::Listed(_) | Done::Renamed | Done::Moded | Done::Private(_) | Done::Timed
+                    | Done::Cloned | Done::Copied { .. } | Done::Prewarmed { .. } | Done::Linked
+                    | Done::Stat(_) | Done::Removed | Done::Locked | Done::Contended
+                    | Done::Unlocked | Done::Changed { .. } | Done::Journaled(_) | Done::Stamped(_)
+                    | Done::Entries(_) | Done::Unwatched | Done::Pressed { .. } | Done::Flushed
+                    | Done::Fired | Done::Mapped(_) | Done::MappedWrite(_) | Done::Exited(_)
+                    | Done::Accepted { .. } | Done::Connected { .. } | Done::Unlistened
+                    | Done::Sent(_) | Done::HungUp | Done::Broken { .. } | Done::Bound { .. }
+                    | Done::Datagrams(_) | Done::SentDatagrams(_) | Done::DatagramsFailed { .. }
+                    | Done::Unbound | Done::Resolved(_) | Done::Unresolved(_) | Done::Wall(_)
+                    | Done::Random(_) | Done::Roots(_) | Done::Untrusted(_) | Done::MadeDir
+                    | Done::RemovedDir | Done::Ancestors(_) | Done::Allocated | Done::Discarded
+                    | Done::Advised | Done::Swapped | Done::WrittenMany { .. } | Done::Failed(_) => {
+                        if self.plant == Plant::FailedLoadKept {
+                            State::Loaded
+                        } else {
+                            State::Unloaded
+                        }
+                    }
                 };
             }
         }
@@ -359,7 +380,7 @@ fn plan(tape: &Tape) -> Plan {
     let n = tape.int_in(1..=MOST_ACTS, "acts");
     let mut acts = Vec::new();
     for _ in 0..n {
-        let page = tape.int_in(0..=(PAGES - 1) as u8, "page");
+        let page = tape.int_in(0..=crate::ok(u8::try_from(PAGES - 1)), "page");
         acts.push(match tape.int_in(0..=15u8, "act") {
             0..=2 => Act::Put { fill: tape.int_in(0..=CONTENT - 1, "fill") },
             3..=6 => Act::Read { page },
@@ -376,16 +397,16 @@ fn plan(tape: &Tape) -> Plan {
 
 // --- A run ----------------------------------------------------------------------------------
 
-#[allow(unsafe_code, reason = "test memory: under `Sim`, which touches it only inside poll and crash")]
+#[expect(unsafe_code, reason = "register test memory accessed only by Sim on this thread")]
 fn memory() -> Memory {
     // SAFETY: `Memory::new`'s contract holds under `Sim` on the test's one thread; a broken
     // asker reads the simulation's scribble, which is what this test looks for.
-    unsafe { Memory::new("the pages DST's slots", PAGES * PAGE) }.expect("a free region")
+    crate::ok(unsafe { Memory::new("the pages DST's slots", PAGES * PAGE) })
 }
 
 /// The bytes of a put whose first is `fill`: each below [`CONTENT`].
 fn page_bytes(fill: u8) -> Vec<u8> {
-    (0..PAGE).map(|at| fill.wrapping_add(at as u8) % CONTENT).collect()
+    (0..PAGE).map(|at| fill.wrapping_add(at.to_le_bytes()[0]) % CONTENT).collect()
 }
 
 struct World {
@@ -424,7 +445,7 @@ impl World {
 
     /// The plan's targeted faults, on again after each crash.
     fn faults(&mut self, plan: &Plan) {
-        let dir = FileName::new("pages").expect("a name");
+        let dir = crate::some(FileName::new("pages"));
         if plan.fail_reads {
             self.sim.fail_reads(dir.clone(), 3);
         }
@@ -437,7 +458,7 @@ impl World {
     /// Reads into memory held, where the plan holds them.
     fn faults_on_reads(&mut self, plan: &Plan) {
         if plan.hold_reads {
-            self.sim.hold_reads(FileName::new("pages").expect("a name"));
+            self.sim.hold_reads(crate::some(FileName::new("pages")));
         }
     }
 
@@ -468,7 +489,7 @@ impl World {
                     "page {page} is refused as corrupt, and nothing rotted it"
                 )));
             }
-            _ => {}
+            Outcome::Bytes(_) | Outcome::Waiting | Outcome::Corrupt | Outcome::Absent => {}
         }
         Ok(outcome)
     }
@@ -552,13 +573,13 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                     world.sim.submit(&mut world.effects);
                 }
             }
-            Act::Read { page } => _ = world.read(page as usize)?,
-            Act::Evict { page } => _ = world.pages.evict(page as usize, &mut world.memory),
+            Act::Read { page } => _ = world.read(usize::from(page))?,
+            Act::Evict { page } => _ = world.pages.evict(usize::from(page), &mut world.memory),
             Act::Step { us } => world.step(us),
-            Act::Rot { page } if (page as usize) < world.pages.committed => {
-                let at = (page as usize * PAGE + 7) as u64;
+            Act::Rot { page } if usize::from(page) < world.pages.committed => {
+                let at = crate::wide_len(usize::from(page) * PAGE + 7);
                 world.sim.rot(&data(), at, &[ROT; 9]);
-                world.rotted.insert(page as usize);
+                world.rotted.insert(usize::from(page));
             }
             Act::Rot { .. } => {}
             // Held again from now on: the reads asked after are held in their turn.

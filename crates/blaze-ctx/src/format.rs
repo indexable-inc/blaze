@@ -75,6 +75,20 @@ impl fmt::Debug for FormatError<'_> {
 
 impl core::error::Error for FormatError<'_> {}
 
+/// Budget probes measure the encoded bytes directly without copying them into index text.
+pub(crate) fn render_tab<'a>(
+    value: &Value<Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<DataString<Alloc<'a>>, blaze_tab::WriteError<Alloc<'a>>> {
+    let opts = TabWriteOptions {
+        style: TabStyle::Pretty { indent: 2 },
+        keys: TabKeyOrder::Insertion,
+        tables: TableMode::Auto { min_coverage_pct: 50 },
+        most_depth: blaze_tab::Limits::MOST_DEPTH,
+    };
+    blaze_tab::write_with(value, opts, alloc)
+}
+
 /// Renders any [`blaze_data::Value`] as compact tabular `blaze-tab` or pretty `blaze-json`.
 pub fn render_value<'a>(
     value: &Value<Alloc<'a>>,
@@ -82,15 +96,7 @@ pub fn render_value<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Text<'a>, FormatError<'a>> {
     let rendered = match format {
-        OutputFormat::Tab => {
-            let opts = TabWriteOptions {
-                style: TabStyle::Pretty { indent: 2 },
-                keys: TabKeyOrder::Insertion,
-                tables: TableMode::Auto { min_coverage_pct: 50 },
-                most_depth: blaze_tab::Limits::MOST_DEPTH,
-            };
-            blaze_tab::write_with(value, opts, alloc).map_err(FormatError::Tab)
-        }
+        OutputFormat::Tab => render_tab(value, alloc).map_err(FormatError::Tab),
         OutputFormat::Json => {
             let opts = JsonWriteOptions {
                 style: JsonStyle::Pretty { indent: 2 },
@@ -293,9 +299,10 @@ impl<'a> ToValue<Alloc<'a>> for OutlineEntry<'_> {
 
 impl<'a> ToValue<Alloc<'a>> for AreaExport<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        let mut row = Map::with_capacity_in(3, alloc);
+        let mut row = Map::with_capacity_in(4, alloc);
         row.field("kind", self.kind.as_str().to_value(alloc), alloc);
         row.field("name", self.name.as_str().to_value(alloc), alloc);
+        row.field("signature", self.signature.as_str().to_value(alloc), alloc);
         row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
         Value::Map(row)
     }

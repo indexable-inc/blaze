@@ -1,0 +1,117 @@
+{
+  "crate": "blaze-queue",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "ArrayQueue::new panics on failure. Callers are crates/blaze-core/src/cgroup.rs:48 and crates/blaze-core/src/chan.rs:434. ArrayQueue::try_new_in asserts nonzero capacity because its AllocFailure return type has no invalid-capacity variant. tools/mblaze/bootstrap.c:3471, tools/mblaze/tests/link_real_crates.sh:115 and tools/mblaze/tests/25_wavej_live_paths_spin_data_semver_queue.rs:99 pin that type.",
+    "SegQueue::new_in asserts a valid block capacity. Direct callers are crates/blaze-cas/src/plain/sidecar.rs:684 and crates/blaze-launch-rt/src/table.rs:217. SegQueue::new forwards to it for crates/blaze-core/src/chan.rs:443,450 and crates/blaze-core/src/host.rs:655.",
+    "Block::new_in panics on allocation refusal in SegQueue::push. Callers are crates/blaze-core/src/chan.rs:239, crates/blaze-core/src/host.rs:484, crates/blaze-cas/src/plain/sidecar.rs:377 and crates/blaze-launch-rt/src/table.rs:387,395.",
+    "src/tests.rs real-thread tests use std::thread, std::sync::Arc and std::vec::Vec. The unwind tests also need std::panic::catch_unwind and AssertUnwindSafe."
+  ],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4286,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Prevent stale cursor claims across counter reuse and segment retirement.",
+      "mechanism": "Pin snapshots separately at each end. Close admission and drain existing pins before recycling a cursor or moving the segment head. A guard reopens admission on unwind. Revalidate full and empty observations and pin length snapshots. Document the bounded waits and narrow unsafe lint exemptions.",
+      "files": [
+        "crates/blaze-queue/src/lib.rs",
+        "crates/blaze-queue/src/array.rs",
+        "crates/blaze-queue/src/seg.rs",
+        "crates/blaze-queue/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Keep segment slot selection, publication and reclamation valid at block boundaries.",
+      "mechanism": "Wrap only after complete laps for arbitrary capacities, normalize sentinels for length and emptiness, and order cursor transitions with SeqCst. Wait for the value and next link before claiming the head so a spin timeout cannot strand a claim. Track the planted premature free using raw addresses without constructing an owning box over live readers. Cover rollover with sequential and model cases.",
+      "files": [
+        "crates/blaze-queue/src/seg.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Reject impossible capacities and avoid large stack temporaries.",
+      "mechanism": "Validate the ring layout before rounding the lap, reject zero or unrepresentable segment capacities, and initialize each block directly in allocator-owned storage. Add overflow, zero-capacity and large-block cases.",
+      "files": [
+        "crates/blaze-queue/src/array.rs",
+        "crates/blaze-queue/src/seg.rs",
+        "crates/blaze-queue/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Resume queue cleanup after a payload destructor panics.",
+      "mechanism": "Advance the cleanup cursor before dropping a value or releasing a block. An unwind guard resumes once at the next item. Regression cases cover a wrapped ring and multiple segments.",
+      "files": [
+        "crates/blaze-queue/src/lib.rs",
+        "crates/blaze-queue/src/array.rs",
+        "crates/blaze-queue/src/seg.rs",
+        "crates/blaze-queue/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Guard queue slot access and segment transitions.",
+      "mechanism": "Use checked array lookups, iterate over bounded segment slots and prepare the successor before publishing the transition.",
+      "files": [
+        "crates/blaze-queue/src/array.rs",
+        "crates/blaze-queue/src/seg.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Keep segment pointer access and model variants compatible with Stage-0.",
+      "mechanism": "Call as_mut_ptr on the MaybeUninit value and restrict QueuePlant::None to model tests.",
+      "files": [
+        "crates/blaze-queue/src/lib.rs",
+        "crates/blaze-queue/src/seg.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Bound ring and segment cleanup by the live slots.",
+      "mechanism": "Iterate the split ring in head order and limit each segment traversal to its initialized range. Advance before invoking a destructor so cleanup can resume during unwinding.",
+      "files": [
+        "crates/blaze-queue/src/array.rs",
+        "crates/blaze-queue/src/seg.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The ring and segmented queue share cursor admission, cleanup and model instrumentation below blaze-core. Backoff belongs to blaze-spin."
+  },
+  "conclusions": [
+    "H85 static review traced release publication to acquire reads, including zero-sized values. The segment READ and DESTROY handoff delegates reclamation to the last outstanding reader.",
+    "SpinWait bounds individual publication and admission waits. CAS contention has no per-thread fairness guarantee. No further P0 or P1 defect was confirmed.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean.",
+    "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads.",
+    "H278 source review, 5 files. Allocation, spin waits and model atomics match. No Stage-0 changes needed.",
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Remaining allocation and capacity guards protect the queue contracts.",
+    "H368 source review. No production numeric or pointer casts found. Array allocation errors retain the capacity or layout in AllocFailure.",
+    "H407 removed ArrayQueue::new_in, migrated the global constructor and all test callers to try_new_in and iterated slots directly in the rollover case. ArrayQueue::new remains for blaze-core. tools/mblaze pins try_new_in to AllocFailure, which has no invalid-capacity variant, so zero remains a documented panic.",
+    "H407 retained SegQueue constructors and push for blaze-core, blaze-cas and blaze-launch-rt. The private ring Box<[Slot<T>], A> requires unsized slice ownership and segment boxes need raw publication and reclamation. cap::Box is sized and has no raw ownership transfer API.",
+    "H428 source review removed the private Padded Deref by aligning both cursor types directly, removed the unused global SegQueue Default impl, and disarmed Resume with ManuallyDrop only on normal return. Ring allocation retains failure details. Model tests use fixed producer arrays and no direct std imports. No numeric or pointer as casts remain. Block initialization uses pointer cast methods, including the conversion from the slot array to its first slot in seg.rs. No builds or tests run.",
+    "H456 reviewed every #4286 queue hunk statically. No workspace caller needs the removed SegQueue Default impl. Cursor and Position retain 128-byte alignment. Slot initialization stays inside 0..CAP and push excludes the CAP sentinel before pointer addition. Layout validation precedes lap rounding. Resume stays armed on unwind and both model producer arrays join without std. No regression found. No builds or tests run.",
+    "H479 reviewed all five source files. Release/acquire slot transfers, snapshot gates at rollover, READ/DESTROY reclamation, Send bounds and unwind cleanup showed no new defect. Added unrun tests for over-aligned ZSTs at capacity one and retry after a refused successor allocation."
+  ]
+}

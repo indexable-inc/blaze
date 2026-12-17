@@ -39,7 +39,18 @@ fn guarded_extra(out: &mut dyn Write) {
     extra(&mut **cell.borrow_mut());
 }
 
+fn debug_pointer(value: &dyn core::fmt::Debug) {
+    assert_eq!(format!("{value:?}").as_str(), "0x2a");
+    let padded = format!("{value:#?}");
+    assert_eq!(padded.len(), 2 + 2 * core::mem::size_of::<usize>());
+    assert!(padded.as_str().starts_with("0x00"));
+    assert!(padded.as_str().ends_with("2a"));
+}
+
 fn main() {
+    let pointer = 42usize as *const ();
+    debug_pointer(&pointer);
+    assert_eq!(format!("{pointer:?}").as_str(), "0x2a");
     let mut out = Writer { text: String::new() };
     let pos = 1usize;
     let kind = "bin";

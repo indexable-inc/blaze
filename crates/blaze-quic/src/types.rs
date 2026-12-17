@@ -4,13 +4,89 @@
 
 use core::fmt;
 use core::net::SocketAddr;
-use core::ops::Deref;
+use core::num::TryFromIntError;
 use core::time::Duration;
 
-use blaze_own::{Box, SharedAlloc, Vec};
+use blaze_own::{AllocFailure, DropWith, LinearGuard, Refused, SharedAlloc, cap, replace_linear};
 use blaze_tls::QuicTicketData;
 
 use crate::varint::VarInt;
+
+/// Keep the shared grant with each independently owned QUIC buffer. Borrow its
+/// local capability only for growth and teardown so packets can cross threads.
+pub struct Buffer<'a, T> {
+    values: cap::Vec<T>,
+    alloc: SharedAlloc<'a>,
+}
+
+impl<'a, T> Buffer<'a, T> {
+    pub fn new(alloc: SharedAlloc<'a>) -> Self {
+        Self { values: cap::Vec::new(), alloc }
+    }
+
+    pub(crate) fn grant(&self) -> blaze_own::Alloc<'a> {
+        self.alloc.local()
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
+    pub(crate) fn remove_shift(&mut self, index: usize) -> T {
+        self.values.remove_shift(index)
+    }
+
+    pub(crate) fn try_insert_shift(&mut self, index: usize, value: T) -> Result<(), Refused<T>> {
+        with alloc = self.alloc.local() { self.values.try_insert_shift(index, value) }
+    }
+
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), Refused<T>> {
+        with alloc = self.alloc.local() { self.values.try_push(value) }
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.alloc.local() { self.values.try_reserve(additional) }
+    }
+}
+
+impl<T: Clone> Buffer<'_, T> {
+    pub fn try_extend_from_slice(&mut self, data: &[T]) -> Result<(), AllocFailure> {
+        with alloc = self.alloc.local() { self.values.try_extend_from_slice(data) }
+    }
+}
+
+impl<T> Drop for Buffer<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc.local());
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Buffer<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Incoming and ConnectionEvent can contain a plaintext Initial token.
+        f.debug_struct("Buffer").field("len", &self.len()).finish_non_exhaustive()
+    }
+}
 
 /// Maximum Connection ID length permitted by RFC 9000 §17.2 (20 bytes).
 pub const MAX_CID_LEN: usize = 20;
@@ -59,9 +135,17 @@ pub struct StreamId(u64);
 
 impl StreamId {
     /// Construct the `index`-th stream opened by `initiator` with direction `dir`.
+    ///
+    /// Indices above the 60-bit range saturate at the largest index for this
+    /// side and direction. Stream allocation checks its limit before construction.
     #[inline]
     #[must_use]
     pub const fn new(initiator: Side, dir: Dir, index: u64) -> Self {
+        let index = if index < crate::wire::MAX_STREAM_COUNT {
+            index
+        } else {
+            crate::wire::MAX_STREAM_COUNT.saturating_sub(1)
+        };
         let side_bit = match initiator {
             Side::Client => 0u64,
             Side::Server => 1u64,
@@ -70,7 +154,7 @@ impl StreamId {
             Dir::Bi => 0u64,
             Dir::Uni => 2u64,
         };
-        Self((index << 2) | dir_bit | side_bit)
+        Self(index.saturating_mul(4) | dir_bit | side_bit)
     }
 
     /// Initiator side of this stream.
@@ -91,7 +175,7 @@ impl StreamId {
     #[inline]
     #[must_use]
     pub const fn index(self) -> u64 {
-        self.0 >> 2
+        self.0.wrapping_shr(2)
     }
 }
 
@@ -140,36 +224,42 @@ impl ConnectionId {
         if src.len() > MAX_CID_LEN {
             return None;
         }
-        let mut bytes = [0u8; MAX_CID_LEN];
-        bytes[..src.len()].copy_from_slice(src);
-        Some(Self { bytes, len: src.len() as u8 })
+        Some(Self::from_prefix(src, src.len()))
+    }
+
+    pub(crate) fn from_prefix(src: &[u8], limit: usize) -> Self {
+        let mut cid = Self::empty();
+        for (dst, byte) in cid.bytes.iter_mut().zip(src).take(limit) {
+            *dst = *byte;
+            cid.len = cid.len.saturating_add(1);
+        }
+        cid
+    }
+
+    pub(crate) const fn wire_len(&self) -> u8 {
+        self.len
     }
 
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..self.len()).unwrap_or_default()
     }
 
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        // Keep the widening conversion const on every pointer width.
+        let mut bytes = 0usize.to_le_bytes();
+        let [low, ..] = &mut bytes;
+        *low = self.len;
+        usize::from_le_bytes(bytes)
     }
 
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
-    }
-}
-
-impl Deref for ConnectionId {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_bytes()
     }
 }
 
@@ -186,6 +276,46 @@ pub struct ConnectionHandle(pub usize);
 /// RFC 9000 §20.1 QUIC transport error code (including `0x0100 + alert` TLS alerts).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TransportErrorCode(pub u64);
+
+/// Detailed QUIC transport failure before conversion to a wire error code.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TransportFailure {
+    Code(TransportErrorCode),
+    Allocation(AllocFailure),
+    Seal(blaze_tls::RecordError),
+    /// A frame length or offset exceeds the representable range.
+    FrameLength(TryFromIntError),
+    /// A local integer conversion failed during transport processing.
+    Integer(TryFromIntError),
+}
+
+impl TransportFailure {
+    /// RFC 9000 error code reported to the peer for this failure.
+    #[must_use]
+    pub fn code(&self) -> TransportErrorCode {
+        match self {
+            Self::Code(code) => *code,
+            Self::FrameLength(_) => TransportErrorCode::FRAME_ENCODING_ERROR,
+            Self::Allocation(_) | Self::Integer(_) | Self::Seal(_) => TransportErrorCode::INTERNAL_ERROR,
+        }
+    }
+}
+
+impl From<TransportErrorCode> for TransportFailure {
+    fn from(code: TransportErrorCode) -> Self { Self::Code(code) }
+}
+
+impl From<AllocFailure> for TransportFailure {
+    fn from(error: AllocFailure) -> Self { Self::Allocation(error) }
+}
+
+impl<T> From<Refused<T>> for TransportFailure {
+    fn from(error: Refused<T>) -> Self { Self::Allocation(error.why) }
+}
+
+impl From<TryFromIntError> for TransportFailure {
+    fn from(error: TryFromIntError) -> Self { Self::Integer(error) }
+}
 
 impl TransportErrorCode {
     pub const NO_ERROR: Self = Self(0x00);
@@ -205,7 +335,7 @@ impl TransportErrorCode {
     #[inline]
     #[must_use]
     pub const fn crypto(alert: u8) -> Self {
-        Self(0x0100 + alert as u64)
+        Self(u64::from_be_bytes([0, 0, 0, 0, 0, 0, 1, alert]))
     }
 
     /// Raw integer code.
@@ -219,7 +349,7 @@ impl TransportErrorCode {
 impl fmt::Display for TransportErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if (0x0100..=0x01ff).contains(&self.0) {
-            write!(f, "CRYPTO_ERROR(0x{:02x})", self.0 - 0x0100)
+            write!(f, "CRYPTO_ERROR(0x{:02x})", self.0 & 0xff)
         } else {
             write!(f, "TRANSPORT_ERROR(0x{:x})", self.0)
         }
@@ -234,6 +364,10 @@ pub struct CloseReason {
 }
 
 impl CloseReason {
+    pub(crate) fn from_display(error: &dyn fmt::Display) -> Self {
+        Self::from_bytes(blaze_own::TextHead::<MAX_CLOSE_REASON_LEN>::shown(error).kept().as_bytes())
+    }
+
     #[must_use]
     pub const fn empty() -> Self {
         Self { bytes: [0u8; MAX_CLOSE_REASON_LEN], len: 0 }
@@ -243,23 +377,16 @@ impl CloseReason {
     pub fn from_bytes(src: &[u8]) -> Self {
         let len = src.len().min(MAX_CLOSE_REASON_LEN);
         let mut bytes = [0u8; MAX_CLOSE_REASON_LEN];
-        bytes[..len].copy_from_slice(&src[..len]);
+        for (dst, byte) in bytes.iter_mut().zip(src) {
+            *dst = *byte;
+        }
         Self { bytes, len }
     }
 
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-impl Deref for CloseReason {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_bytes()
+        self.bytes.get(..self.len).unwrap_or_default()
     }
 }
 
@@ -366,6 +493,7 @@ pub enum SendDatagramError {
     UnsupportedByPeer,
     TooLarge,
     Disabled,
+    Allocation(AllocFailure),
 }
 
 impl fmt::Display for SendDatagramError {
@@ -374,6 +502,7 @@ impl fmt::Display for SendDatagramError {
             Self::UnsupportedByPeer => f.write_str("peer does not support QUIC datagrams"),
             Self::TooLarge => f.write_str("datagram exceeds maximum frame size"),
             Self::Disabled => f.write_str("datagrams are disabled locally"),
+            Self::Allocation(e) => fmt::Display::fmt(e, f),
         }
     }
 }
@@ -386,6 +515,18 @@ pub enum ConnectError {
     InvalidServerName,
     Tls(blaze_tls::TlsError),
     TooManyConnections,
+    CachedParameters(TransportErrorCode),
+    Allocation(AllocFailure),
+}
+
+impl From<blaze_tls::TlsError> for ConnectError {
+    fn from(error: blaze_tls::TlsError) -> Self {
+        if error == blaze_tls::TlsError::InvalidServerName {
+            Self::InvalidServerName
+        } else {
+            Self::Tls(error)
+        }
+    }
 }
 
 impl fmt::Display for ConnectError {
@@ -394,6 +535,8 @@ impl fmt::Display for ConnectError {
             Self::InvalidServerName => f.write_str("invalid server name"),
             Self::Tls(e) => fmt::Display::fmt(e, f),
             Self::TooManyConnections => f.write_str("endpoint connection limit reached"),
+            Self::CachedParameters(code) => write!(f, "invalid cached QUIC parameters ({code})"),
+            Self::Allocation(e) => fmt::Display::fmt(e, f),
         }
     }
 }
@@ -425,6 +568,50 @@ pub enum StreamEvent {
     Available { dir: Dir },
 }
 
+// TLS state can leave its constructor through a failed connection open, or
+// leave the connection entirely as a cached ticket. Keep its grant until drop.
+pub(crate) struct TlsBox<'a, T> {
+    storage: LinearGuard<(cap::Box<T>, SharedAlloc<'a>), for<'b> fn((cap::Box<T>, SharedAlloc<'b>))>,
+}
+
+impl<'a, T> TlsBox<'a, T> {
+    pub(crate) fn try_new(value: T, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+        fn release<T>(#[blaze::consumes] (value, alloc): (cap::Box<T>, SharedAlloc<'_>)) {
+            value.drop_with(alloc.local());
+        }
+        let release: for<'b> fn((cap::Box<T>, SharedAlloc<'b>)) = release::<T>;
+        let value = with alloc = alloc.local() { cap::Box::try_new(value) }.map_err(|e| e.why)?;
+        Ok(Self { storage: LinearGuard::new((value, alloc), release) })
+    }
+
+    pub(crate) fn get(&self) -> &T {
+        &self.storage.0
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        &mut self.storage.0
+    }
+}
+
+/// A single-use resumption ticket that can outlive its issuing connection.
+pub struct SessionTicket<'a>(TlsBox<'a, QuicTicketData>);
+
+impl<'a> SessionTicket<'a> {
+    pub fn try_new(value: QuicTicketData, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+        TlsBox::try_new(value, alloc).map(Self)
+    }
+
+    pub fn data(&self) -> &QuicTicketData {
+        self.0.get()
+    }
+}
+
+impl fmt::Debug for SessionTicket<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTicket").finish_non_exhaustive()
+    }
+}
+
 /// Connection-level events produced by [`crate::Connection::poll`].
 #[derive(Debug)]
 pub enum Event<'a> {
@@ -434,24 +621,38 @@ pub enum Event<'a> {
     Stream(StreamEvent),
     DatagramReceived,
     DatagramsUnblocked,
-    Ticket(Box<QuicTicketData, SharedAlloc<'a>>),
+    Ticket(SessionTicket<'a>),
 }
 
 /// Event emitted from a connection back to its [`crate::Endpoint`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EndpointEvent {
     Drained,
+    /// Register the authenticated server token for packets without a routable DCID.
+    StatelessResetToken(crate::wire::StatelessResetToken),
     /// Check & atomically reserve a 0-RTT ticket replay nonce for multi-packet PQ `ClientHello`.
     CheckTicketNonce([u8; 8]),
+}
+
+impl fmt::Debug for EndpointEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Drained => "Drained",
+            Self::StatelessResetToken(_) => "StatelessResetToken([REDACTED])",
+            Self::CheckTicketNonce(_) => "CheckTicketNonce([REDACTED])",
+        })
+    }
 }
 
 /// Event routed from [`crate::Endpoint`] into a [`crate::Connection`].
 #[derive(Debug)]
 pub enum ConnectionEvent<'a> {
+    /// The endpoint could not register a unique route for the peer's reset token.
+    ResetRouteFailed,
     Datagram {
         now: Duration,
         remote: SocketAddr,
-        bytes: Vec<u8, SharedAlloc<'a>>,
+        bytes: Buffer<'a, u8>,
     },
     /// Response to [`EndpointEvent::CheckTicketNonce`].
     TicketNonceResult {
@@ -462,11 +663,13 @@ pub enum ConnectionEvent<'a> {
 /// Incoming new QUIC connection awaiting [`crate::Endpoint::accept`] or [`crate::Endpoint::refuse`].
 #[derive(Debug)]
 pub struct Incoming<'a> {
+    /// An Initial can fund one refusal or be transferred to a connection.
+    pub(crate) refusal_budget: core::cell::Cell<Option<usize>>,
     pub(crate) now: Duration,
     pub(crate) remote: SocketAddr,
     pub(crate) dcid: ConnectionId,
     pub(crate) scid: ConnectionId,
-    pub(crate) bytes: Vec<u8, SharedAlloc<'a>>,
+    pub(crate) bytes: Buffer<'a, u8>,
 }
 
 /// Result of [`crate::Endpoint::handle`].

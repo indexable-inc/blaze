@@ -12,7 +12,8 @@ mod guide;
 mod home;
 mod one_edit;
 
-use blaze_own::{Alloc, String as OwnString};
+use blaze_own::{Alloc, AllocFailure};
+use crate::RenderBuffer;
 
 /// One CSS `@font-face` declaration.
 #[derive(Clone, Copy)]
@@ -23,21 +24,38 @@ pub struct FontFace {
     pub display: &'static str,
 }
 
-/// Typed zero-overhead CSS builder over an explicit-allocator `blaze_own::String`.
+/// Typed CSS builder over a fallible render buffer.
 pub struct CssSheet<'a> {
-    buf: OwnString<Alloc<'a>>,
+    buf: RenderBuffer<'a>,
 }
 
 impl<'a> CssSheet<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
-        Self { buf: OwnString::with_capacity_in(cap, alloc) }
+        Self { buf: RenderBuffer::new_in(cap, alloc) }
+    }
+
+    // The surrounding single quotes belong to the declaration, not the value.
+    fn string_content(&mut self, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                '\'' => self.buf.push_str("\\'"),
+                '\\' => self.buf.push_str("\\\\"),
+                '<' => self.buf.push_str("\\3c "),
+                '>' => self.buf.push_str("\\3e "),
+                '\n' => self.buf.push_str("\\a "),
+                '\r' => self.buf.push_str("\\d "),
+                '\u{c}' => self.buf.push_str("\\c "),
+                '\0' => self.buf.push('\u{fffd}'),
+                c => self.buf.push(c),
+            }
+        }
     }
 
     pub fn font_face(&mut self, f: FontFace) -> &mut Self {
         self.buf.push_str("@font-face{font-family:'");
-        self.buf.push_str(f.family);
+        self.string_content(f.family);
         self.buf.push_str("';src:url('");
-        self.buf.push_str(f.src_woff2);
+        self.string_content(crate::href::safe_href(f.src_woff2));
         self.buf.push_str("') format('woff2');font-weight:");
         self.buf.push_str(f.weight);
         self.buf.push_str(";font-style:normal;font-display:");
@@ -117,8 +135,9 @@ impl<'a> CssSheet<'a> {
         self
     }
 
-    pub fn finish(self) -> OwnString<Alloc<'a>> {
-        self.buf
+    pub fn finish(self) -> Result<RenderBuffer<'a>, AllocFailure> {
+        self.buf.as_str()?;
+        Ok(self.buf)
     }
 }
 
@@ -163,21 +182,30 @@ pub(crate) fn write_fonts(s: &mut CssSheet<'_>) {
 }
 
 /// Generate `dist/site.css` (docs, RFCs, install, 404).
-pub fn emit_site_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub fn emit_site_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     docs::emit_site_css(alloc)
 }
 
 /// Generate `dist/blaze-home.css` (homepage `/` and `/charter`).
-pub fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     home::emit_home_css(alloc)
 }
 
 /// Generate `dist/explore/explore.css` (`/explore`).
-pub fn emit_explore_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub fn emit_explore_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     docs::emit_explore_css(alloc)
 }
 
 /// Generate `dist/graph/graph.css` (`/graph`).
-pub fn emit_graph_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub fn emit_graph_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     docs::emit_graph_css(alloc)
+}
+
+#[test]
+fn css_string_terminates_hex_escapes_before_digits() {
+    let inline = blaze_own::Inline::<512>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut sheet = CssSheet::new_in(0, heap.handle());
+    sheet.string_content("</style>9<a");
+    assert_eq!(sheet.buf.as_str(), Ok(r"\3c /style\3e 9\3c a"));
 }

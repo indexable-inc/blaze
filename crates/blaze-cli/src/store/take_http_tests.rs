@@ -60,12 +60,12 @@ fn answer(cx: &Cx, conn: &Conn, root: &Dir<ReadWrite>, lies: bool) -> Result<(),
     };
     let wire = match whole {
         None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        Some(whole) if first >= whole.len() as u64 => {
+        Some(whole) if first >= bstd::int::Cast::<usize, u64>::widen(whole.len()) => {
             format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n\r\n", whole.len()).into_bytes()
         }
         Some(whole) => {
-            let end = (last + 1).min(whole.len() as u64);
-            let mut body = whole[first as usize..end as usize].to_vec();
+            let end = (last + 1).min(bstd::int::Cast::<usize, u64>::widen(whole.len()));
+            let mut body = whole[usize::try_from(first).expect("fixture offset")..usize::try_from(end).expect("fixture offset")].to_vec();
             // Flip a byte inside every `segz-` wire segment reply.
             if lies && name.rsplit('/').next().is_some_and(|it| it.starts_with("segz-")) && !body.is_empty() {
                 let at = body.len() - 1;

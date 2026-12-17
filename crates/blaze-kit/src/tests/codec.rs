@@ -1,14 +1,16 @@
 //! The delta column and LEB128 against their definitions, and `Dict` against a list of first
 //! sights.
 
+#![forbid(unsafe_code)]
+
 use std::{format, vec, vec::Vec as StdVec};
 
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, Why, counted, ensure, no_leaks, planted, small, step, under_every_failure};
 use crate::{
-    Dict, Id,
+    Dict, Id, TypedId,
     codec::{CodecError, delta_decode, delta_encode, read_uleb128, unzigzag, write_uleb128, zigzag},
     plant::Plant,
 };
@@ -16,9 +18,9 @@ use crate::{
 /// A value of any scale and sign: small differences often, the extremes sometimes.
 fn value(tape: &Tape, last: i64) -> i64 {
     match tape.below(4, "kind") {
-        0 => tape.next_u64("any").cast_signed(),
+        0 => i64::from_ne_bytes(tape.next_u64("any").to_ne_bytes()),
         1 => [i64::MIN, i64::MAX, 0, -1][tape.index(4, "edge")],
-        _ => last.wrapping_add(tape.below(200, "step").cast_signed() - 100),
+        _ => last.wrapping_add(i64::from_ne_bytes(tape.below(200, "step").to_ne_bytes()) - 100),
     }
 }
 
@@ -46,8 +48,9 @@ fn delta_case(tape: &Tape) -> Result<(), Broke> {
         for &v in &values {
             let z = zigzag(v);
             ensure(unzigzag(z) == v, || format!("zigzag of {v} does not come back"))?;
-            let mut one: Vec<u8, _> = Vec::new_in(&alloc);
-            write_uleb128(z, &mut one).map_err(|e| Broke::Harness(format!("{e}")))?;
+            let erased = Erased::new(&alloc);
+            let mut one = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(erased.handle()));
+            with alloc = erased.handle() { write_uleb128(z, &mut one) }.map_err(|e| Broke::Harness(format!("{e}")))?;
             ensure(one.len() == blaze_leb128::len_u64(z), || format!("uleb128_len of {z} is not the round trip's {}", one.len()))?;
             let mut at = 0;
             ensure(read_uleb128(&one, &mut at, 0) == Ok(z) && at == one.len(), || format!("the round trip of {z} differs"))?;
@@ -82,12 +85,14 @@ fn leb128_is_the_spec_and_refuses_overlong_values() {
     assert_eq!(read_uleb128(&over, &mut 0, 0), Err(CodecError::Overlong { at: 0 }));
     let long = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
     assert_eq!(read_uleb128(&long, &mut 0, 0), Err(CodecError::Overlong { at: 0 }));
+    let mut at = 1;
+    assert_eq!(read_uleb128(&[7, 0x80, 0], &mut at, 1), Err(CodecError::Overlong { at: 1 }));
+    assert_eq!(at, 1);
+    assert_eq!(delta_decode(&[7, 0x81, 0], &mut [0; 2]), Err(CodecError::Overlong { at: 1 }));
 }
 
-id! {
-    /// A dictionary code under test.
-    struct Code;
-}
+struct CodeTag;
+type Code = TypedId<CodeTag>;
 
 fn dict_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = counted();
@@ -106,7 +111,7 @@ fn dict_case(tape: &Tape) -> Result<(), Broke> {
                 }
             };
             ensure(code.index() == want, || format!("the code of {v} is {code:?}, its first sight {want}"))?;
-            ensure(*dict.value(code) == v, || format!("the value of code {code:?} is not {v}"))?;
+            ensure(dict.value(code) == Some(&v), || format!("the value of code {code:?} is not {v}"))?;
         }
         ensure(dict.values() == seen.as_slice(), || format!("the values differ from the first sights"))?;
         for (at, &v) in seen.iter().enumerate() {
@@ -138,7 +143,12 @@ fn codec_and_dict_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Bro
             CodecError::Alloc(failure) => Why::Refused(failure),
             other => Why::Changed(format!("{other}")),
         };
-        step(&mut bytes, look, |b| write_uleb128(300, b))?;
+        let erased = Erased::new(alloc);
+        let mut one = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(erased.handle()));
+        step(&mut *one, |b| StdVec::from(b.as_slice()), |b| {
+            with alloc = erased.handle() { write_uleb128(300, b) }
+        })?;
+        bytes.try_extend_from_slice(one.as_slice())?;
         step(&mut bytes, look, |b| delta_encode(&[1, 2, 3, -100, i64::MAX], b).map_err(to_why))?;
         step(&mut bytes, look, |b| delta_encode(&[7; 200], b).map_err(to_why))?;
         Ok(())

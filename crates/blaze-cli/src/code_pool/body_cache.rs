@@ -3,6 +3,7 @@
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use blaze_build::l1_tile::L1TileArena;
 use blaze_code::record::{Symbol as CodeSymbol, TrapSource};
 use blaze_core::{SharedMap, SharedSet};
 use blaze_tier::record::read as read_record;
@@ -26,7 +27,7 @@ use blaze_lir::inline::{InlinePolicy, NoWeights, inline_guided_with_cache};
 use blaze_lir::summary::FnSummary;
 use blaze_lir::{Op, View};
 use blaze_mem::ArenaLocal;
-use blaze_own::{Alloc, Arc, CachePadded, Erased, SharedAlloc, Vec};
+use blaze_own::{Alloc, Arc, CachePadded, Headed, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
@@ -89,10 +90,29 @@ pub(crate) fn reset_and_trim_scratch(frame: &mut Frame) {
     }
 }
 
+/// Serial capture uses a reserved frame. Pool workers lend the same hot
+/// slab to capture and optimization, releasing spills between stages.
+pub(crate) trait LirScratch: Headed {
+    fn recycle(&mut self);
+}
+
+impl LirScratch for Frame {
+    fn recycle(&mut self) {
+        reset_and_trim_scratch(self);
+    }
+}
+
+impl LirScratch for L1TileArena {
+    fn recycle(&mut self) {
+        self.reset();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Ignore {
     SnapshotProbe,
     InvalidAirRecord,
+    OptionalInline,
 }
 
 impl bstd::error::Why for Ignore {
@@ -100,6 +120,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Self::SnapshotProbe => "dependency-air-snapshot: read-only snapshot lookup failed during writeback",
             Self::InvalidAirRecord => "dependency-air-record: published body failed BZAIR01 verification",
+            Self::OptionalInline => "tier1-inline: splice failed, emit the verified original body",
         }
     }
 }
@@ -221,7 +242,7 @@ pub(crate) fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<
 }
 
 /// Lowers `(tabled, name)` through `maker` into a verified, libm-prepared `BLZLIR03` payload
-/// inside `scratch_frame` (reset before and after use), writing the encoded bytes into `out`.
+/// inside `scratch_frame` (reset after use), writing the encoded bytes into `out`.
 ///
 /// Rejects `NORETURN` functions and any lowering/verification failure cleanly (`false`).
 pub(crate) fn capture_built_lir_in<'n, G, T, B: Allocator>(
@@ -230,19 +251,17 @@ pub(crate) fn capture_built_lir_in<'n, G, T, B: Allocator>(
     tabled: ItemKey,
     name: &[u8],
     machine: ExportLtoMachine,
-    scratch_frame: &mut Frame,
+    scratch_frame: &mut impl LirScratch,
     out: &mut Vec<u8, B>,
 ) -> bool
 where
     G: Grant,
     T: Typing<RecordsProgram<'n>>,
 {
-    scratch_frame.reset();
     let ok = {
-        let scratch_erased = Erased::new(&*scratch_frame);
-        let scratch = scratch_erased.handle();
+        let scratch = Alloc::of(&*scratch_frame);
         let mut declared = DeclaredList::new_in(scratch);
-        match maker.build_lir_with_reach_in(grant, tabled, name, Some(&mut declared), scratch) {
+        match maker.build_lir_with_scratch(grant, tabled, name, Some(&mut declared), scratch, Some(scratch)) {
             Ok(mut built) => {
                 let is_noreturn =
                     (built.func.view().head.attrs & blaze_lir::func::FnAttrs::NORETURN) != 0;
@@ -259,7 +278,7 @@ where
             Err(_) => false,
         }
     };
-    reset_and_trim_scratch(scratch_frame);
+    scratch_frame.recycle();
     ok
 }
 
@@ -486,6 +505,7 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
         cache: &BlzlirBodyCache,
         machine: ExportLtoMachine,
         scratch: Alloc<'a>,
+        is_stopped: &dyn Fn() -> bool,
     ) -> Self {
         with alloc = scratch {
             let root_id = BodyId(root_sym.0);
@@ -497,14 +517,16 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
             // Bounded BFS over direct `BuiltCallee::Symbol` edges up to `TIER1_INLINE_POLICY.max_depth`.
             let mut frontier = Scratch::new();
             for callee in root.funcs.iter() {
-                if let BuiltCallee::Symbol(sym) = *callee
-                    && visited.0.insert(sym.0)
-                {
+                let BuiltCallee::Symbol(sym) = *callee else { continue };
+                if visited.0.insert(sym.0) {
                     frontier.push((sym, 1));
                 }
             }
             let mut head = 0usize;
             while head < frontier.len() && callees.len() < MAX_TIER1_CALLEES_PER_FN {
+                if is_stopped() {
+                    break;
+                }
                 let (sym, depth) = frontier[head];
                 head += 1;
                 // Borrow one immutable version through decode. Release the epoch before
@@ -529,9 +551,8 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
                 }
                 if depth < TIER1_INLINE_POLICY.max_depth {
                     for next in decoded.funcs.iter() {
-                        if let BuiltCallee::Symbol(next_sym) = *next
-                            && visited.0.insert(next_sym.0)
-                        {
+                        let BuiltCallee::Symbol(next_sym) = *next else { continue };
+                        if visited.0.insert(next_sym.0) {
                             frontier.push((next_sym, depth.saturating_add(1)));
                         }
                     }
@@ -619,11 +640,16 @@ impl Bodies for BlzlirBodies<'_, '_> {
     }
 }
 
-fn put_at_place<T: Copy>(vec: &mut blaze_own::cap::Vec<T>, place: usize, val: T, fill: T) using alloc: Alloc<'_> {
+fn put_at_place<T: Copy>(vec: &mut blaze_own::cap::Vec<T>, place: usize, val: T, fill: T) -> Option<()> using alloc: Alloc<'_> {
     if place >= vec.len() {
-        vec.resize(place + 1, fill);
+        let len = place.checked_add(1)?;
+        if vec.try_reserve(len - vec.len()).is_err() {
+            return None;
+        }
+        vec.resize(len, fill);
     }
-    vec[place] = val;
+    *vec.as_mut_slice().get_mut(place)? = val;
+    Some(())
 }
 
 fn resolve_built_callee<'b, 'a>(
@@ -647,10 +673,23 @@ fn emit_opt_code_record_with_cache_in<'a>(
     body_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
     scratch: Alloc<'a>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Option<([u8; 32], EncodedRecord<'a>, Scratch<'a, ([u8; 32], [u8; 32])>)> {
+    if is_stopped() {
+        return None;
+    }
     let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
+    if is_stopped() {
+        return None;
+    }
     prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
+    if is_stopped() {
+        return None;
+    }
     let verified_pre = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
+    if is_stopped() {
+        return None;
+    }
 
     let orig_unreachables = verified_pre
         .view()
@@ -663,8 +702,11 @@ fn emit_opt_code_record_with_cache_in<'a>(
     // Declared before `funcs`/`c_statics` so any borrowed C symbol slices from spliced callees
     // strictly outlive `funcs`/`c_statics` across `emit_code_record_for_machine`.
     let bodies_opt = body_cache
-        .map(|cache| BlzlirBodies::build(root_symbol, &built, cache, machine, scratch))
+        .map(|cache| BlzlirBodies::build(root_symbol, &built, cache, machine, scratch, is_stopped))
         .filter(|b| !b.callees.is_empty());
+    if is_stopped() {
+        return None;
+    }
 
     with alloc = scratch {
         let mut funcs = Scratch::with_capacity(built.funcs.len());
@@ -694,7 +736,10 @@ fn emit_opt_code_record_with_cache_in<'a>(
                 alloc: scratch,
                 capacity: Some(bodies.callees.len().saturating_add(1)),
             });
-            if let Ok(guided) = inline_guided_with_cache(
+            if is_stopped() {
+                return None;
+            }
+            let guided = match inline_guided_with_cache(
                 verified_pre.view(),
                 BodyId(root_symbol.0),
                 bodies,
@@ -702,8 +747,17 @@ fn emit_opt_code_record_with_cache_in<'a>(
                 TIER1_INLINE_POLICY,
                 &mut summaries,
                 scratch,
-            ) && !guided.read.is_empty()
-            {
+            ) {
+                Ok(guided) => Some(guided),
+                Err(why) => {
+                    bstd::error::ignored(why, Ignore::OptionalInline);
+                    None
+                }
+            };
+            if is_stopped() {
+                return None;
+            }
+            if let Some(guided) = guided.filter(|g| !g.read.is_empty()) {
                 let mut import_ok = true;
                 for imp in guided.imported_refs.iter() {
                     let Some(kind) = RefKind::from_word(imp.rec.kind) else {
@@ -736,14 +790,14 @@ fn emit_opt_code_record_with_cache_in<'a>(
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])));
+                            put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])))?;
                         }
                         RefKind::Static => {
                             let Some(&item) = src_built.statics.get(src_place) else {
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut statics, place, item, ItemKey(0));
+                            put_at_place(&mut statics, place, item, ItemKey(0))?;
                             for cs in src_built.c_statics.iter() {
                                 if cs.item == item && !c_statics.iter().any(|e| e.item == item) {
                                     let Some(st) = usize::try_from(cs.start).ok() else {
@@ -770,14 +824,14 @@ fn emit_opt_code_record_with_cache_in<'a>(
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]));
+                            put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]))?;
                         }
                         RefKind::Tls => {
                             let Some(&item) = src_built.tls.get(src_place) else {
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut tls, place, item, ItemKey(0));
+                            put_at_place(&mut tls, place, item, ItemKey(0))?;
                         }
                         RefKind::Data => {
                             import_ok = false;
@@ -786,12 +840,11 @@ fn emit_opt_code_record_with_cache_in<'a>(
                     }
                 }
                 if import_ok {
+                    // Never seal spliced code with a partial dependency key.
                     for &read_id in guided.read.iter() {
-                        if let Some(&cidx) = bodies.by_id.0.get(&read_id)
-                            && let Some(c) = bodies.callees.get(cidx)
-                        {
-                            inlined_callees.push((c.sym.0, c.digest));
-                        }
+                        let &cidx = bodies.by_id.0.get(&read_id)?;
+                        let c = bodies.callees.get(cidx)?;
+                        inlined_callees.push((c.sym.0, c.digest));
                     }
                     inlined_callees.sort_unstable();
                     dedup_sorted(&mut inlined_callees);
@@ -807,6 +860,9 @@ fn emit_opt_code_record_with_cache_in<'a>(
             }
         }
 
+        if is_stopped() {
+            return None;
+        }
         let verified = match inlined_func.as_ref() {
             Some(f) => blaze_lir::verify::verify_in(f.view(), scratch).ok()?,
             None => verified_pre,
@@ -831,6 +887,10 @@ fn emit_opt_code_record_with_cache_in<'a>(
             vtables: vtables.as_slice(),
             tls: tls.as_slice(),
         };
+        // After emission starts, always finish sealing the record for the drain.
+        if is_stopped() {
+            return None;
+        }
         let (code, extra_declared) = emit_code_record_for_machine(
             verified,
             &names,
@@ -858,18 +918,18 @@ pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
     blzlir_bytes: &[u8],
     body_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
-    worker_frame: &mut Frame,
+    worker_frame: &mut impl LirScratch,
     out_arena: &ArenaLocal<'t>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> Option<CompiledOpt<'t>> {
-    worker_frame.reset();
     let result = {
-        let erased = Erased::new(&*worker_frame);
         emit_opt_code_record_with_cache_in(
             symbol,
             blzlir_bytes,
             body_cache,
             machine,
-            erased.handle(),
+            Alloc::of(&*worker_frame),
+            is_stopped,
         )
         .map(|(record_id, code, inlined)| {
             let code_bytes: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
@@ -881,7 +941,7 @@ pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
             CompiledOpt { record_id, code_bytes, inlined_callees }
         })
     };
-    reset_and_trim_scratch(worker_frame);
+    worker_frame.recycle();
     result
 }
 
@@ -907,6 +967,7 @@ pub(crate) fn compile_blzlir_to_opt_in<'t>(
         machine,
         worker_frame,
         out_arena,
+        &|| false,
     )
     .map(|c| (c.record_id, c.code_bytes))
 }
@@ -915,7 +976,12 @@ pub(crate) fn compile_blzlir_to_opt_in<'t>(
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{
+        Alloc, Arc, AtomicUsize, BUILT_LIR_CACHE_MAGIC, BlzlirBodyCache, BuiltCallee, BuiltLir,
+        CodeSymbol, DeclaredList, DepBodyIrPool, ItemKey, L1TileArena, Ordering, Scratch, Vec,
+        compile_blzlir_to_opt_with_cache_in, decode_built_lir_in, encode_built_lir_in, read_record,
+        scan_blzlir_direct_callees,
+    };
 
     #[test]
     fn sharded_dep_pool_and_blzlir_cache_handle_concurrent_access_and_exact_caps() {
@@ -929,7 +995,7 @@ mod tests {
         // Interleave simulated workers across all 64 shards without spawning OS threads (D72).
         for k in 0..keys_per_round {
             for t in 0..workers {
-                let item = ItemKey((k as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
+                let item = ItemKey((bstd::int::Cast::<usize, u128>::widen(k)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
                 if pool.try_claim(item) {
                     claims.fetch_add(1, Ordering::Relaxed);
                 }
@@ -937,8 +1003,8 @@ mod tests {
                 let sym = CodeSymbol(blaze_blake3::hash(&k.to_le_bytes()));
                 let mut payload = [0u8; 24];
                 payload[..8].copy_from_slice(BUILT_LIR_CACHE_MAGIC);
-                payload[8..16].copy_from_slice(&(k as u64).to_le_bytes());
-                payload[16..24].copy_from_slice(&((t & 1) as u64).to_le_bytes());
+                payload[8..16].copy_from_slice(&(bstd::int::Cast::<usize, u64>::widen(k)).to_le_bytes());
+                payload[16..24].copy_from_slice(&(bstd::int::Cast::<usize, u64>::widen(t & 1)).to_le_bytes());
                 let _ = cache.insert(sym, &payload);
                 if let Some(hit) = cache.get(sym) {
                     assert!(hit.bytes.as_slice().starts_with(BUILT_LIR_CACHE_MAGIC));
@@ -1054,9 +1120,22 @@ mod tests {
         assert!(Arc::ptr_eq(&e1.bytes, &e2.bytes), "lookups must share immutable Arc bytes with zero deep-clone");
 
         // Compile `caller` WITHOUT cache -> keeps external call to `sym_helper`, empty `inlined_callees`.
-        let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+        let mut wf = L1TileArena::new();
         let arena = Arena::new(bstd::mem::Tag::Other);
         let local = arena.local();
+
+        // Inject guest exit after decode. No emitter work or partial record may escape,
+        // and the next job below must be able to reuse the same scratch frame.
+        let checks = core::cell::Cell::new(0);
+        let cancelled = compile_blzlir_to_opt_with_cache_in(
+            sym_caller, caller_blzlir.as_slice(), None, machine, &mut wf, &local,
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 2
+            },
+        );
+        assert_eq!(checks.get(), 2);
+        assert!(cancelled.is_none());
 
         let isolated = compile_blzlir_to_opt_with_cache_in(
             sym_caller,
@@ -1065,6 +1144,7 @@ mod tests {
             machine,
             &mut wf,
             &local,
+            &|| false,
         )
         .expect("isolated Tier-1 opt compile succeeds");
         assert!(isolated.inlined_callees.is_empty());
@@ -1081,6 +1161,7 @@ mod tests {
             machine,
             &mut wf,
             &local,
+            &|| false,
         )
         .expect("cross-function Tier-1 opt compile succeeds");
         let expected_v1_digest = blaze_blake3::hash(helper_v1.as_slice());
@@ -1101,6 +1182,7 @@ mod tests {
             machine,
             &mut wf,
             &local,
+            &|| false,
         )
         .expect("recompiled cross-function Tier-1 opt succeeds");
         let expected_v2_digest = blaze_blake3::hash(helper_v2.as_slice());

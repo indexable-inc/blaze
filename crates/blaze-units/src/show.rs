@@ -1,9 +1,9 @@
-//! PRINTING FOR PEOPLE, in one place: each quantity picks its unit by size and prints at most
-//! three decimals with trailing zeros dropped (`2 mm`, `1.4 m`, `45°`, `12.3 cm³`). Exact
-//! quantities print by integer arithmetic (a length is never rounded through a float to be
-//! shown); derived ones round once to thousandths. Durations and byte counts are blaze-text's
-//! `duration` and `byte_count`, the tree's one home for those.
+//! Printing for people. Exact quantities use integer arithmetic and at most three
+//! decimals. Derived quantities use the shortest float when rounding to thousandths
+//! would erase a nonzero value or exceed the exact integer range. Durations and byte
+//! counts use blaze-text's `duration` and `byte_count`.
 
+use blaze_own::planted::NoPlant;
 use blaze_text::{Put, Show, Writes};
 
 use crate::{
@@ -37,8 +37,8 @@ fn scaled<P: Put + ?Sized>(value: i128, unit: i128, out: &mut P) {
 /// 2^53 thousandths print by blaze-text's shortest float).
 fn scaled_float<P: Put + ?Sized>(x: f64, unit: f64, out: &mut P) {
     let t = core::f64::math::round(x / unit * 1000.0);
-    if t.abs() < 9.0e15 {
-        scaled(t as i128, 1000, out);
+    if t.abs() < 9.0e15 && (t != 0.0 || x == 0.0) {
+        scaled(i128::from(crate::exact::to_grid(t, 1, NoPlant)), 1000, out);
     } else {
         out.float(x / unit);
     }
@@ -68,10 +68,13 @@ impl<K: Kind> Show for Angle<K> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let u = i128::from(self.as_microarcsec());
         let a = u.unsigned_abs();
-        // Degrees from a thousandth of a degree up, else arc-seconds.
+        // Keep even a single micro-arcsecond visible.
         if a >= 3_600_000 {
             scaled(u, 3_600_000_000, out);
             out.put_str("°");
+        } else if a != 0 && a < 1_000 {
+            scaled(u, 1, out);
+            out.put_str(" µas");
         } else {
             scaled(u, 1_000_000, out);
             out.put_str("″");
@@ -82,7 +85,7 @@ impl<K: Kind> Show for Angle<K> {
 impl<K: Kind> Show for Area<K> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let x = self.as_m2();
-        if x.abs() < 1e-4 {
+        if x.abs() < 1e-3 {
             scaled_float(x, 1e-6, out);
             out.put_str(" mm²");
         } else {

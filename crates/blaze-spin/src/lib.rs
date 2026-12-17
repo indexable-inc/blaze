@@ -11,14 +11,14 @@
 //! The waits bounded by time read the caller's clock, handed in as `now` (rule 75): a
 //! monotonic reading as a length since any fixed start, the shape of blaze-core's
 //! `wait::Clock::now`. [`SpinWait::within`] and [`busy`] read the system's monotonic clock
-//! themselves (blaze-sys's `clock_gettime`) and are deprecated for [`SpinWait::within_on`] and
-//! [`busy_on`].
+//! themselves through blaze-sys and are deprecated for [`SpinWait::within_on`] and [`busy_on`].
 //!
-//! Yielding the thread is blaze-sys's `sched_yield` on unix, `SwitchToThread` on Windows (or
-//! blaze-check's schedule point). Any other non-wasm target is refused at compile time, naming
-//! what is missing (no fallback to a spin that never yields).
+//! A yield uses blaze-sys's `sched_yield` on Unix, `SwitchToThread` on Windows, or blaze-check's
+//! schedule point. On native macOS, [`SpinWait::until`] backs off with a short sleep after spinning.
+//! Other non-wasm targets are refused at compile time, naming what is missing.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
@@ -33,7 +33,7 @@ use core::hint;
 
 /// WebAssembly without threads (`wasm32-unknown-unknown`): one thread, nothing to give the CPU
 /// to, so a yield is nothing (std's `yield_now` there is the same no-op).
-#[cfg(all(not(blaze_check), target_family = "wasm"))]
+#[cfg(all(not(blaze_check), target_family = "wasm", not(unix), not(windows)))]
 fn yield_thread() {}
 
 #[cfg(all(not(blaze_check), not(unix), not(windows), not(target_family = "wasm")))]
@@ -48,13 +48,11 @@ fn yield_thread() {
     thread::yield_now();
 }
 
-/// Gives the CPU to another runnable thread, if one waits (`sched_yield`). A refusal (a
-/// seccomp filter that forbids the call) is a panic naming it: a spin that cannot yield would
-/// burn its core for the whole wait.
+/// Yield when permitted. A sandbox may refuse the syscall, leaving a CPU pause.
 #[cfg(all(not(blaze_check), unix))]
 fn yield_thread() {
-    if let Err(errno) = blaze_sys::posix::proc::sched_yield() {
-        panic!("blaze-spin: sched_yield was refused ({errno:?}): the spin cannot give its thread up");
+    if blaze_sys::posix::proc::sched_yield().is_err() {
+        hint::spin_loop();
     }
 }
 
@@ -77,6 +75,7 @@ fn monotonic() -> Duration {
     let (Ok(sec), Ok(nsec)) = (u64::try_from(now.sec), u32::try_from(now.nsec)) else {
         panic!("blaze-spin: CLOCK_MONOTONIC read a negative time ({}s {}ns)", now.sec, now.nsec);
     };
+    assert!(nsec < 1_000_000_000, "invalid monotonic subsecond reading {nsec}");
     Duration::new(sec, nsec)
 }
 
@@ -96,7 +95,12 @@ const YIELDS: u32 = 10;
 
 /// Rounds of [`SpinWait::until`] before it gives up: seconds of yields, far past any step it
 /// is for.
+#[cfg(any(blaze_check, mblaze, not(target_os = "macos")))]
 const LIMIT: u32 = 1 << 24;
+
+/// Over two seconds of requested sleeps alone, before scheduling delays.
+#[cfg(all(not(blaze_check), not(mblaze), target_os = "macos"))]
+const LIMIT: u32 = 1 << 21;
 
 /// A bounded back-off for one wait.
 #[derive(Default)]
@@ -111,10 +115,6 @@ impl SpinWait {
 
     /// One more round: `false` once the wait has spun and yielded its bound, when the caller
     /// should park on something that wakes it.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the one bounded spin, which the ban points every other spin to"
-    )]
     pub fn spin(&mut self) -> bool {
         if self.round >= SPINS + YIELDS {
             return false;
@@ -139,10 +139,6 @@ impl SpinWait {
     /// One more round of spinning, never yielding, the rounds doubling to the longest: for a
     /// spin its caller caps by the clock (a window after a wake, in which what it waits for is
     /// likely), which then parks on something that wakes it.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the one bounded spin, which the ban points every other spin to"
-    )]
     pub fn relax(&mut self) {
         let round = self.round.min(SPINS - 1);
         for _ in 0..1u32 << round {
@@ -151,9 +147,8 @@ impl SpinWait {
         self.round = self.round.saturating_add(1);
     }
 
-    /// Waits until `done`, for a step that a thread now running ends in a bounded time and that
-    /// has nothing to park on (`what`, for the panic): spins, then yields the thread each round.
-    /// Past [`LIMIT`] rounds the step is not bounded after all, and it panics naming `what`.
+    /// Waits for a running thread to finish a step with no parking mechanism.
+    /// Panics after the round limit if the predicate still reports the data is unavailable.
     pub fn until(what: &str, mut done: impl FnMut() -> bool) {
         let mut spin = SpinWait::new();
         let mut rounds = 0u32;
@@ -163,39 +158,53 @@ impl SpinWait {
                 rounds < LIMIT,
                 "a wait for {what} spun and yielded {LIMIT} rounds: the step it waits for is stuck"
             );
-            if !spin.spin() {
+            if !spin.pause() {
+                // blaze-sys's Darwin cold table validates the sched_yield name on every call.
+                // Use the direct sleep binding here only. The C99 bridge has sched_yield
+                // alone, and blaze-check needs its schedule point on every round.
+                #[cfg(all(not(blaze_check), not(mblaze), target_os = "macos"))]
+                match blaze_sys::posix::io::nanosleep(blaze_sys::Timespec { sec: 0, nsec: 1_000 }) {
+                    // A signal ends this round early. Recheck the predicate.
+                    Ok(()) | Err(blaze_sys::Errno::Intr) => {}
+                    Err(_) => yield_thread(),
+                }
+                #[cfg(any(blaze_check, mblaze, not(target_os = "macos")))]
                 yield_thread();
             }
         }
     }
 
-    /// Waits until `done`, as [`SpinWait::until`] does, until `until` on the caller's clock
-    /// `now`: for a test or a tool waiting on another thread's progress, which may take longer
-    /// than a step. Past `until` it panics naming `what`.
+    /// Polls `done` before reading the caller's clock. If the deadline expires while
+    /// still waiting, returns the clock reading that reached or passed it.
     pub fn within_on(
-        what: &str,
         until: Duration,
         mut now: impl FnMut() -> Duration,
         mut done: impl FnMut() -> bool,
-    ) {
+    ) -> Result<(), Duration> {
         let mut spin = SpinWait::new();
         while !done() {
-            assert!(now() < until, "timed out at {until:?} on the caller's clock waiting for {what}");
+            let observed = now();
+            if observed >= until {
+                return Err(observed);
+            }
             if !spin.spin() {
                 yield_thread();
             }
         }
+        Ok(())
     }
 
     /// Waits until `done` for at most `long` of the system's monotonic clock.
+    /// Panics on timeout or clock failure.
     ///
     /// Deprecated: reads the clock itself (rule 75); use [`SpinWait::within_on`] with the
-    /// caller's clock. Goes with its last caller (blaze-core's uring and kqueue tests,
-    /// blaze-inproc's tests).
+    /// caller's clock. The remaining callers are blaze-core's uring and kqueue tests.
     #[cfg(any(unix, windows))]
     pub fn within(what: &str, long: Duration, done: impl FnMut() -> bool) {
         let start = monotonic();
-        SpinWait::within_on(what, long, || monotonic().saturating_sub(start), done);
+        if let Err(elapsed) = SpinWait::within_on(long, || monotonic().saturating_sub(start), done) {
+            panic!("timed out after {elapsed:?} (limit {long:?}) waiting for {what}");
+        }
     }
 }
 
@@ -211,10 +220,57 @@ pub fn busy_on(until: Duration, mut now: impl FnMut() -> Duration) {
 /// Keeps this thread busy for `long` of the system's monotonic clock.
 ///
 /// Deprecated: reads the clock itself (rule 75); use [`busy_on`] with the caller's clock. Goes
-/// with its last caller (blaze-core's iocp.rs and process spawn tests, syntax-tree's flat.rs,
-/// blaze-graph's re-export).
+/// with its last caller (blaze-core's iocp.rs and process spawn tests, syntax-tree's flat.rs).
 #[cfg(any(unix, windows))]
 pub fn busy(long: Duration) {
     let start = monotonic();
     busy_on(long, || monotonic().saturating_sub(start));
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn relax_saturates_without_restarting_the_spin_budget() {
+    let mut wait = SpinWait { round: u32::MAX - 1 };
+    wait.relax();
+    wait.relax();
+    assert_eq!(wait.round, u32::MAX);
+    assert!(!wait.pause());
+    assert!(!wait.spin());
+}
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn spin_yields_only_until_the_park_boundary() {
+    let mut wait = SpinWait::new();
+    for _ in 0..SPINS {
+        assert!(wait.pause());
+    }
+    assert!(!wait.pause());
+    for _ in 0..YIELDS {
+        assert!(wait.spin());
+    }
+    assert!(!wait.spin());
+    assert!(!wait.spin());
+}
+
+#[cfg(test)]
+#[test]
+fn ready_waits_stop_at_the_first_success() {
+    let mut probes = 0;
+    SpinWait::until("ready", || {
+        probes += 1;
+        true
+    });
+    assert_eq!(probes, 1);
+    let ready = SpinWait::within_on(Duration::ZERO, || panic!("ready wait read the clock"), || true);
+    assert_eq!(ready, Ok(()));
+}
+
+#[cfg(test)]
+#[test]
+fn deadline_returns_the_expired_clock_reading() {
+    let deadline = Duration::from_nanos(1);
+    for observed in [deadline, Duration::from_nanos(2)] {
+        assert_eq!(SpinWait::within_on(deadline, || observed, || false), Err(observed));
+    }
 }

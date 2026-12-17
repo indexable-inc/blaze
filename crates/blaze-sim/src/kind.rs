@@ -41,7 +41,6 @@ impl Kind {
 
     /// The name [`kind_test!`](crate::kind_test) gives the `#[test]` function of a test of this
     /// kind: the last segment of the test's path, what a runner filters on.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -57,7 +56,6 @@ impl Kind {
 
     /// The kind of the test named `test` (a libtest path), by its last segment; `None` for a test
     /// not declared with [`kind_test!`](crate::kind_test).
-    #[blaze::pure]
     #[blaze::nopanic(trusted = "str::get(start..) returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]

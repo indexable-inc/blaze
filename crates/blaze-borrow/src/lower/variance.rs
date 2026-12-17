@@ -37,7 +37,7 @@
 //! (`Plant::NoVariance`, rule 23) gives every position below the top reference `In`, the form
 //! before this piece.
 
-use blaze_own::Vec;
+use blaze_flow::ScratchVec;
 use blaze_typeck::{ExprId, Mutbl, PNode, PTy};
 use core::alloc::Allocator;
 
@@ -66,15 +66,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     ///
     /// In the rule's grain (grain.rs): [`Lower::variances_by_positions`] under the positions,
     /// [`Lower::variances_by_slots`] under the one rule.
-    pub(crate) fn position_variances(&self, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    pub(crate) fn position_variances(&self, t: TyD, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         <R::Grain as crate::lower::grain::Grain>::variances(self, t, out, e)
     }
 
     /// [`Lower::position_variances`] in the positions' grain (the old paths', unchanged).
-    pub(crate) fn variances_by_positions(&self, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    pub(crate) fn variances_by_positions(&self, t: TyD, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         out.clear();
+        let n = self.npos_d(t, e)?;
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
         if self.plant == Plant::NoVariance {
-            return self.invariant_positions(t, self.npos_d(t, e)?, out, e);
+            return self.invariant_positions(t, n, out, e);
         }
         let facts: &'b F = self.facts;
         self.walk_variances(t, out, e, |todo, t, v| {
@@ -111,7 +115,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     let af = self.adt_facts(k, e)?;
                     let given: &[Variance] = facts.adt_variances(k).unwrap_or(&[]);
                     let args = self.list(l, e)?;
-                    let lifetimes = af.lifetimes as usize;
+                    let Ok(lifetimes) = usize::try_from(af.lifetimes) else { return self.refuse(Form::Bound, e) };
+                    if lifetimes > crate::index32(MOST_POSITIONS) || lifetimes.checked_add(args.len()).is_none() {
+                        return self.refuse(Form::Bound, e);
+                    }
                     // `Box<T>`: covariant (the Reference's table); its head's fields hold a
                     // `Unique<T>` the front end does not compute through.
                     let of = |j: usize| -> Variance {
@@ -167,7 +174,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             Ok(())
         })?;
-        if out.len() as u32 != self.npos_d(t, e)? {
+        if u32::try_from(out.len()) != Ok(n) {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
@@ -216,14 +223,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// contravariant, its output covariant; an opaque type's, an alias's, a fn item's and a
     /// body type's slots invariant. Under `Plant::NoVariance`: the top reference `Co`, every
     /// other `In`, as the positions'.
-    pub(crate) fn variances_by_slots(&self, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    pub(crate) fn variances_by_slots(&self, t: TyD, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         use crate::{Columns, Pos, RegionTypes, Variances};
         out.clear();
         let n = self.npos_d(t, e)?;
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
         if self.plant == Plant::NoVariance {
             return self.invariant_positions(t, n, out, e);
         }
-        let mut bodies: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
+        let mut bodies: ScratchVec<(PTy, SlotCount), A> = ScratchVec::new_in(self.alloc);
         self.body_slots(t.ty, &mut bodies, e)?;
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
@@ -243,9 +253,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Err(u) => self.uncounted(u, e),
                 }
             };
-            if let PNode::Adt(k, _) = self.node(t, e)?
-                && v != Variance::In
-            {
+            if let (PNode::Adt(k, _), true) = (self.node(t, e)?, v != Variance::In) {
                 let given = arity.of(k);
                 let unknown = |j: usize| given.and_then(|g| g.get(j)).is_none();
                 let mut noted = given.map_or(0, |row| row.len()) < own.len();
@@ -254,7 +262,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         break;
                     }
                     let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
-                    noted = unknown(own.len() + j as usize) && types.count(c).is_ok_and(|c| c.get() > 0);
+                    let Ok(index) = usize::try_from(j) else { return self.refuse(Form::Bound, e) };
+                    let Some(position) = own.len().checked_add(index) else { return self.refuse(Form::Bound, e) };
+                    if unknown(position) {
+                        noted = match types.count(c) {
+                            Ok(count) => count.get() > 0,
+                            Err(u) => return self.uncounted(u, e),
+                        };
+                    }
                 }
                 if noted {
                     self.coarse_step(Form::Unified { why: crate::lower::Unified::VarianceUnknown { adt: k } }, e);
@@ -269,13 +284,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             Ok(())
         })?;
-        if out.len() as u32 != n {
+        if u32::try_from(out.len()) != Ok(n) {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
     }
 
-    fn invariant_positions(&self, t: TyD, n: u32, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    fn invariant_positions(&self, t: TyD, n: u32, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
         for k in 0..n {
             out.push(if k == 0 && top_ref { Variance::Co } else { Variance::In });
@@ -286,7 +301,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     fn walk_variances(
         &self,
         t: TyD,
-        out: &mut Vec<Variance, A>,
+        out: &mut ScratchVec<Variance, A>,
         e: ExprId,
         mut expand: impl FnMut(&mut SmallStack<Step, 16, A>, PTy, Variance) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
@@ -302,7 +317,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // Children are pushed last first, so they pop in pre-order.
         while let Some(step) = todo.pop() {
             steps += 1;
-            if steps > MOST_POSITIONS || out.len() as u32 > MOST_POSITIONS {
+            if steps > MOST_POSITIONS || out.len() > crate::index32(MOST_POSITIONS) {
                 return self.refuse(Form::Bound, e);
             }
             let (t, v) = match step {
@@ -320,7 +335,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// [`Lower::position_variances`] of `t` for a place of `n` positions; when `n` is not
     /// `t`'s count (an inexact place, whose positions are its base's), every one `In`: the
     /// sound answer for positions whose meaning is not known.
-    pub(crate) fn variances_for(&self, t: TyD, n: u32, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+    pub(crate) fn variances_for(&self, t: TyD, n: u32, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
         if self.npos_d(t, e)? == n {
             return self.position_variances(t, out, e);
         }
@@ -348,11 +366,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
 
     /// `src`'s positions related into `dst`'s, one by one at `vs`: covariant `src: dst`,
     /// contravariant `dst: src`, invariant both (the module's HOW A RELATION USES IT).
-    pub(crate) fn relate_by(&mut self, src_start: u32, dst_start: u32, vs: &[Variance]) {
-        for (k, &v) in vs.iter().enumerate() {
-            let (a, b) = (self.origs[src_start as usize + k], self.origs[dst_start as usize + k]);
+    pub(crate) fn relate_by(&mut self, src_start: u32, dst_start: u32, vs: &[Variance], e: ExprId) -> Result<(), Refusal> {
+        if vs.is_empty() {
+            return Ok(());
+        }
+        // Validate both spans before emitting any edges.
+        let src = self.origin_range(src_start, vs.len(), e)?;
+        let dst = self.origin_range(dst_start, vs.len(), e)?;
+        for ((i, j), &v) in src.zip(dst).zip(vs) {
+            let (Some(&a), Some(&b)) = (self.origs.get(i), self.origs.get(j)) else { return self.refuse(Form::Malformed, e) };
             self.relate_one(a, b, v);
         }
+        Ok(())
     }
 }
 

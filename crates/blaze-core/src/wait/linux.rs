@@ -9,7 +9,8 @@ use super::{Clock, Deadline, Once, WaitError, Waited, until};
 /// The size of the kernel's own sigset, `_NSIG / 8`: 64 signals on every architecture blaze
 /// runs on (x86_64, aarch64, riscv64). `libc::sigset_t` is glibc's 128 bytes, which the kernel
 /// refuses (EINVAL).
-pub(super) const KERNEL_SIGSET: u32 = size_of::<linux::SigSet>() as u32;
+pub(super) const KERNEL_SIGSET: u32 = 8;
+const _: [(); 8] = [(); size_of::<linux::SigSet>()];
 
 const fn bit(signal: core::ffi::c_int) -> u64 {
     1 << (signal - 1)
@@ -81,7 +82,7 @@ pub(crate) fn process_age() -> io::Result<Duration> {
         .map_err(|error| io::Error::new(error.kind(), format!("/proc/self/stat: {error}")))?;
     // The command name, field 2, is in parentheses and may hold spaces: fields count after
     // its last `)`, the state being field 3.
-    let after = line.rfind(')').map(|at| &line[at + 1..]);
+    let after = line.rsplit_once(')').map(|(_, rest)| rest);
     let ticks = after.and_then(|rest| rest.split_ascii_whitespace().nth(22 - 3)).and_then(|it| it.parse::<u64>().ok());
     let Some(ticks) = ticks else {
         // alloc: an error.
@@ -102,8 +103,11 @@ pub(crate) fn process_age() -> io::Result<Duration> {
         // alloc: an error.
         io::Error::new(error.kind(), format!("clock_gettime(CLOCK_BOOTTIME): {error}"))
     })?;
-    let now = Duration::new(now.sec as u64, now.nsec as u32);
-    let began = Duration::from_nanos(ticks.saturating_mul(1_000_000_000) / hz);
+    let now = now.to_duration().ok_or_else(|| io::Error::other("clock_gettime(CLOCK_BOOTTIME): invalid timespec"))?;
+    // Aux validates that hz is nonzero. Scale only the fractional second, in wide arithmetic.
+    let nanos = u128::from(ticks % hz) * 1_000_000_000 / u128::from(hz);
+    let nanos = u32::try_from(nanos).map_err(|_| io::Error::other("/proc/self/stat: invalid starttime fraction"))?;
+    let began = Duration::new(ticks / hz, nanos);
     now.checked_sub(began).ok_or_else(|| {
         // alloc: an error.
         io::Error::other(format!("/proc/self/stat: the process began at {began:?} after boot, after now ({now:?})"))
@@ -127,7 +131,7 @@ pub fn sleep_until(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{WAITING_MASK, bit, signal};
 
     /// The mask the io_uring wait runs under lets the stop and fault signals through and
     /// blocks the profile sampler's real-time signals and SIGCHLD.

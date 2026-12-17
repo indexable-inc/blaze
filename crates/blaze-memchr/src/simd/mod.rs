@@ -5,6 +5,15 @@
 
 use blaze_int::{Cast, Int};
 
+/// Keep the full-width load proof in the reference passed to each backend.
+#[inline]
+fn load_prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
+    match <&[u8; N]>::try_from(bytes.get(..N)?) {
+        Ok(chunk) => Some(chunk),
+        Err(_) => None,
+    }
+}
+
 /// The high bits of a byte chunk, with lane zero corresponding to its first byte.
 ///
 /// Pass the number of lanes to consider, up to the chunk's width, to methods
@@ -149,8 +158,8 @@ pub struct CountedNewlines {
     pub stats: ScanCursorStats,
 }
 
-#[macro_use]
 mod scan;
+pub use scan::*;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 pub mod neon;
@@ -191,8 +200,6 @@ pub const fn simd_width() -> usize {
 pub const fn is_hardware_simd_active() -> bool {
     ByteChunk::WIDTH > 8
 }
-
-scanner_api!(is_hardware_simd_active());
 
 #[cfg(test)]
 mod tests;

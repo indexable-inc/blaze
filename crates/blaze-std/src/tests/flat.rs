@@ -9,13 +9,13 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 enum Kind {
     Read,
     Write { len: u64 },
 }
 
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 struct Job {
     key: [u8; 32],
     size: u64,
@@ -24,7 +24,7 @@ struct Job {
     next: Option<(u16, char, bool)>,
 }
 
-#[allow(dead_code, reason = "shapes for the walk to decide, never built")]
+#[expect(dead_code, reason = "shapes for the walk to decide, never built")]
 mod refused {
     use std::{alloc::Global, cell::Cell, sync::Arc};
 
@@ -68,10 +68,9 @@ mod refused {
 }
 
 /// Whether the walk refuses `T`, as a constant.
-macro_rules! refuses {
-    ($ty:ty) => {
-        matches!(reaches::<$ty, AnyAddress>(), Verdict::Refused(_))
-    };
+#[rustc_comptime]
+fn refuses<T: ?Sized>() -> bool {
+    matches!(reaches::<T, AnyAddress>(), Verdict::Refused(_))
 }
 
 // Tuples are the shape that made the compiler panic when the walk asked `info` of one (rustc
@@ -87,21 +86,21 @@ const _: () = assert!(is_flat::<[[u16; 2]; 3]>());
 const _: () = assert!(is_flat::<(u8, i128, Option<core::num::NonZeroU32>)>());
 
 const REFUSED: [bool; 11] = [
-    refuses!(refused::Borrowed),
-    refuses!(refused::Pointer),
-    refuses!(refused::Boxed),
-    refuses!(refused::Listed),
-    refuses!(refused::Counted),
-    refuses!(refused::Celled),
-    refuses!(refused::Called),
-    refuses!(refused::Wide),
-    refuses!(refused::Authority),
-    refuses!(refused::Allocating),
-    refuses!(refused::Deep),
+    refuses::<refused::Borrowed>(),
+    refuses::<refused::Pointer>(),
+    refuses::<refused::Boxed>(),
+    refuses::<refused::Listed>(),
+    refuses::<refused::Counted>(),
+    refuses::<refused::Celled>(),
+    refuses::<refused::Called>(),
+    refuses::<refused::Wide>(),
+    refuses::<refused::Authority>(),
+    refuses::<refused::Allocating>(),
+    refuses::<refused::Deep>(),
 ];
 
 /// A type with drop glue is not flat, though nothing in it is an address.
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 struct Logged(u32);
 
 impl Drop for Logged {

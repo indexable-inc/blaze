@@ -43,8 +43,10 @@ fn word(name: &[u8], imm: u64) -> Result<u32, &'static str> {
     if imm > e.most {
         return Err("a target intrinsic's immediate past its field (4 bits for `isb`, `dmb`, `dsb`; 7 for `hint`)");
     }
-    // `imm <= most <= 127`: the cast keeps every bit.
-    Ok(e.base | (imm as u32) << e.shift)
+    let Ok(field) = u32::try_from(imm) else {
+        return Err("a target immediate wider than the instruction word");
+    };
+    Ok(e.base | field << e.shift)
 }
 
 impl<A: Allocator> Pass<'_, '_, A> {
@@ -67,7 +69,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if offs == 0 {
             self.put(enc::movz(rd, 0, 0));
         } else {
-            self.put(enc::movn(rd, ((!offs) as u32) & 0xffff, 0));
+            self.put(enc::movn(rd, (!offs).cast_unsigned() & 0xffff, 0));
         }
     }
 

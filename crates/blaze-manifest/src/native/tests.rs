@@ -85,8 +85,18 @@ fn one_variable_set_by_two_inputs_is_refused() {
 }
 
 #[test]
+fn a_date_is_not_a_pin_path() {
+    let suffix = "env = 'X_DIR'\npackages = ['x']\n";
+    let header = "[workspace.metadata.blaze.native.x]";
+    let text = format_in!(heap().alloc(), "{header}\npin = 2026-01-02\n{suffix}");
+    assert!(read(&text).unwrap_err().contains("found a datetime"));
+    let quoted = format_in!(heap().alloc(), "{header}\npin = '2026-01-02'\n{suffix}");
+    assert_eq!(read(&quoted), Ok(1));
+}
+
+#[test]
 fn a_pin_path_that_leaves_the_workspace_is_refused() {
-    for pin in ["../pins/cef.json", "/etc/cef.json", "pins//cef.json", "pins/./cef.json"] {
+    for pin in ["../pins/cef.json", "/etc/cef.json", "pins//cef.json", "pins/./cef.json", "pins/C:/cef.json", r"pins\\cef.json"] {
         let text = format_in!(heap().alloc(), "[workspace.metadata.blaze.native.x]\npin = \"{pin}\"\nenv = \"X_DIR\"\npackages = [\"x\"]\n");
         let error = read(&text).unwrap_err();
         assert!(error.contains("x.pin: not a workspace-relative path"), "{pin}: {error}");
@@ -268,6 +278,8 @@ fn native_c_refuses_invalid_or_missing_fields() {
         ("sources = []", "sources: not a source list"),
         ("sources = [\"../a.c\"]", "sources[0]: not a package-relative path"),
         ("sources = [\"C:/src/a.c\"]", "sources[0]: not a package-relative path"),
+        ("sources = [\"src/c:a.c\"]", "sources[0]: not a package-relative path"),
+        (r#"sources = ['src\a.c']"#, "sources[0]: not a package-relative path"),
         (r#"sources = ["a\u0000.c"]"#, "sources[0]: not a package-relative path"),
         ("sources = [\"a.c\"]\ninclude_dirs = [\"../include\"]", "include_dirs[0]: not a package-relative path"),
         ("sources = [\"a.c\"]\ninclude_dirs = [\"D:include\"]", "include_dirs[0]: not a package-relative path"),

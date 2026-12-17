@@ -6,20 +6,24 @@
 //! - `cosine_similarity_64` via [`rank_similar_via_gpu`] for `similar:<path>` visual search
 //! - `trigram_bloom_filter` via [`screen_trigram_bloom_via_gpu`] for `--gpu-filter` pre-screening
 //! - `bm25_batch_score` via [`score_bm25_batch_via_gpu`] for batched Okapi BM25F scoring
-//! - MSL 2.4 & WGSL shader emission via [`emit_all_msl_text`] and [`format_gpu_info`]
+//! - MSL 2.4 & WGSL shader sizes via [`try_format_gpu_info`]
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write};
 
 use bfind_extract::visual_descriptor_rgba;
 use bfind_gpu::{
-    COSINE_DIMS, DispatchError, KernelId, MAX_BLOOM_CLAUSES, WORKGROUP_SIZE, clause_mask_256,
-    dispatch_bm25_batch_in, dispatch_cosine_batch_in, dispatch_trigram_filter_in, emit_all_msl_in,
-    emit_kernel_msl_in, emit_kernel_wgsl_in, pack_bm25_doc_stats, pack_bm25_query_params,
+    BLOOM_WORDS_UVEC4, COSINE_DIMS, COSINE_LANES, DispatchError, KernelId, MAX_BLOOM_CLAUSES,
+    WORKGROUP_SIZE, clause_mask_256, dispatch_bm25_batch_in, dispatch_cosine_batch_in,
+    dispatch_trigram_filter_in, emit_kernel_msl, emit_kernel_wgsl, pack_bm25_doc_stats, pack_bm25_query_params,
     pack_embedding_64, pack_trigram_bloom_256,
 };
-use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, unzlib_prefix};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
-use gpu::prelude::{UVec4, Vec4};
+use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, unzlib};
+use blaze_own::cap::{BrandedVec, Vec};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, SharedAlloc, String as OwnString};
+use gpu::compute::{Grid, LaunchError};
+use gpu::emit::StackWriter;
+
+use crate::format::RenderError;
 
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -36,7 +40,7 @@ const MAX_IDAT_COMPRESSED: usize = 2 * 1024 * 1024;
 /// Returns `None` for unsupported formats (JPEG/WebP, interlaced/16-bit PNGs, or oversized PNGs)
 /// rather than substituting fabricated pixels from encoded container bytes.
 pub fn extract_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<[f32; COSINE_DIMS]> {
-    if bytes.len() < PNG_SIG.len() || !bytes.starts_with(&PNG_SIG) {
+    if !bytes.starts_with(&PNG_SIG) {
         return None;
     }
     decode_png_visual_descriptor(bytes, alloc)
@@ -45,51 +49,19 @@ pub fn extract_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option
 /// Decodes an 8-bit non-interlaced PNG (Grayscale, RGB, Gray+Alpha, or RGBA) and computes its
 /// 64-dim perceptual descriptor via `bfind_extract::visual_descriptor_rgba`.
 fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<[f32; COSINE_DIMS]> {
-    let mut pos = PNG_SIG.len();
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut bit_depth = 0u8;
-    let mut color_type = 0u8;
-    let mut interlace = 0u8;
-    let mut idat = OwnVec::new_in(alloc);
-
-    let mut chunks = 0usize;
-    while pos + 12 <= bytes.len() && chunks < 2048 {
-        chunks += 1;
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
-        let ctype = &bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let data_end = data_start.checked_add(len)?;
-        if data_end + 4 > bytes.len() {
-            break;
-        }
-        let data = &bytes[data_start..data_end];
-        if ctype == b"IHDR" && data.len() >= 13 {
-            width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-            height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-            bit_depth = data[8];
-            color_type = data[9];
-            interlace = data[12];
-        } else if ctype == b"IDAT" {
-            if idat.len().saturating_add(data.len()) > MAX_IDAT_COMPRESSED {
-                return None;
-            }
-            if idat.try_extend_from_slice(data).is_err() {
-                return None;
-            }
-        } else if ctype == b"IEND" {
-            break;
-        }
-        pos = data_end + 4;
-    }
-
-    if width == 0 || height == 0 || bit_depth != 8 || interlace != 0 || idat.is_empty() {
+    let mut rest = bytes.get(PNG_SIG.len()..)?;
+    let header = rest.get(..25)?;
+    if header.get(..8)? != b"\0\0\0\rIHDR" || header.get(16)? != &8 || header.get(18..21)? != [0, 0, 0] {
         return None;
     }
-    let w = width as usize;
-    let h = height as usize;
+    let width = u32::from_be_bytes(header.get(8..12)?.try_into().ok()?);
+    let height = u32::from_be_bytes(header.get(12..16)?.try_into().ok()?);
+    let color_type = *header.get(17)?;
+    rest = rest.get(25..)?;
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
     let pixels = w.checked_mul(h)?;
-    if pixels > MAX_DECODE_PIXELS {
+    if pixels == 0 || pixels > MAX_DECODE_PIXELS {
         return None;
     }
     let bpp: usize = match color_type {
@@ -100,78 +72,96 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
         _ => return None,
     };
     let stride = w.checked_mul(bpp)?;
-    let raw_len = h.checked_mul(stride + 1)?;
-
-    let limits = DeflateLimits {
-        most_out: (raw_len + 1024) as u64,
-        most_ratio: MAX_RATIO,
-        most_header: 0,
-    };
-    let mut raw = OwnVec::try_with_capacity_in(raw_len, alloc).ok()?;
-    unzlib_prefix(idat.as_slice(), limits, alloc, &mut raw).ok()?;
-    if raw.len() < raw_len {
-        return None;
-    }
-
-    let mut prev_row = OwnVec::from_elem_in(0u8, stride, alloc);
-    let mut cur_row = OwnVec::from_elem_in(0u8, stride, alloc);
-    let mut rgba = OwnVec::try_with_capacity_in(pixels * 4, alloc).ok()?;
-
-    for y in 0..h {
-        let row_start = y * (stride + 1);
-        let filter = raw[row_start];
-        let src = &raw[row_start + 1..row_start + 1 + stride];
-        let cur = cur_row.as_mut_slice();
-        let prev = prev_row.as_slice();
-
-        for i in 0..stride {
-            let x = src[i];
-            let a = if i >= bpp { cur[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            cur[i] = match filter {
-                0 => x,
-                1 => x.wrapping_add(a),
-                2 => x.wrapping_add(b),
-                3 => x.wrapping_add((((a as u16) + (b as u16)) >> 1) as u8),
-                4 => x.wrapping_add(paeth_predictor(a, b, c)),
-                _ => return None,
-            };
+    let row_len = stride.checked_add(1)?;
+    let raw_len = h.checked_mul(row_len)?;
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut idat = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
+        let mut chunks_left = 2047usize;
+        loop {
+            chunks_left = chunks_left.checked_sub(1)?;
+            let len = usize::try_from(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)).ok()?;
+            let kind = rest.get(4..8)?;
+            let end = 8usize.checked_add(len)?;
+            let data = rest.get(8..end)?;
+            rest = rest.get(end.checked_add(4)?..)?;
+            if kind == b"IEND" {
+                if !data.is_empty() || idat.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            if kind == b"IHDR" {
+                return None;
+            }
+            if kind == b"IDAT" {
+                if idat.len().checked_add(len)? > MAX_IDAT_COMPRESSED {
+                    return None;
+                }
+                idat.try_extend_from_slice(cx, data).ok()?;
+            }
         }
 
-        match color_type {
-            0 => {
-                for &g in cur.iter() {
-                    let _ = rgba.try_extend_from_slice(&[g, g, g, 255]);
-                }
-            }
-            2 => {
-                for chunk in cur.chunks_exact(3) {
-                    let _ = rgba.try_extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-                }
-            }
-            4 => {
-                for chunk in cur.chunks_exact(2) {
-                    let _ = rgba.try_extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
-                }
-            }
-            6 => {
-                let _ = rgba.try_extend_from_slice(cur);
-            }
-            _ => return None,
+        let limits = DeflateLimits {
+            most_out: u64::try_from(raw_len).ok()?,
+            most_ratio: MAX_RATIO,
+            most_header: 0,
+        };
+        // blaze_deflate::unzlib requires an owning Vec as its output sink.
+        let mut raw = blaze_own::Vec::try_with_capacity_in(raw_len, alloc).ok()?;
+        unzlib(idat.as_slice(), limits, alloc, &mut raw).ok()?;
+        if raw.len() != raw_len {
+            return None;
         }
 
-        prev_row.as_mut_slice().copy_from_slice(cur);
-    }
+        // Reconstruct in place. The preceding row stays available until the next row is complete.
+        let mut prev: &[u8] = &[];
+        let mut rgba = LinearGuard::new(
+            BrandedVec::try_with_capacity_in(cx, pixels.checked_mul(4)?).ok()?,
+            |v| v.drop_with(cx),
+        );
+        for row in raw.as_mut_slice().chunks_exact_mut(row_len) {
+            let (&mut filter, cur) = row.split_first_mut()?;
+            for i in 0..stride {
+                let left = i.checked_sub(bpp);
+                let a = left.and_then(|j| cur.get(j)).copied().unwrap_or(0);
+                let b = prev.get(i).copied().unwrap_or(0);
+                let c = left.and_then(|j| prev.get(j)).copied().unwrap_or(0);
+                let delta = match filter {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => (a & b) + ((a ^ b) >> 1),
+                    4 => paeth_predictor(a, b, c),
+                    _ => return None,
+                };
+                let x = cur.get_mut(i)?;
+                *x = x.wrapping_add(delta);
+            }
+            if bpp == 4 {
+                rgba.try_extend_from_slice(cx, cur).ok()?;
+            } else {
+                for pixel in cur.chunks_exact(bpp) {
+                    let converted = match *pixel {
+                        [g] => [g, g, g, 255],
+                        [g, a] => [g, g, g, a],
+                        [r, g, b] => [r, g, b, 255],
+                        [] | [_, _, _, _, ..] => return None,
+                    };
+                    rgba.try_extend_from_slice(cx, &converted).ok()?;
+                }
+            }
+            prev = cur;
+        }
 
-    visual_descriptor_rgba(width, height, rgba.as_slice())
+        visual_descriptor_rgba(width, height, rgba.as_slice())
+    })
 }
 
 #[inline]
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let ai = a as i32;
-    let bi = b as i32;
-    let ci = c as i32;
+    let ai = i32::from(a);
+    let bi = i32::from(b);
+    let ci = i32::from(c);
     let p = ai + bi - ci;
     let pa = (p - ai).abs();
     let pb = (p - bi).abs();
@@ -185,25 +175,35 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Reject an unrepresentable padded dispatch before packing any documents.
+fn packed_capacity(count: usize, stride: usize) -> Result<usize, DispatchError> {
+    let overflow = DispatchError::DocumentCountOverflow { count };
+    let Ok(n) = u32::try_from(count) else { return Err(overflow) };
+    if Grid::cover(n, WORKGROUP_SIZE).total_threads().is_none() {
+        return Err(DispatchError::Launch(LaunchError::GridOverflow));
+    }
+    // Reserve at most 1 MiB of 16-byte lanes up front. Larger batches grow as packed.
+    Ok(count.checked_mul(stride).ok_or(overflow)?.min(65_536))
+}
+
 /// Dispatches `bfind-gpu`'s `#[gpu::kernel]` [`bfind_gpu::cosine_similarity_64`] across `doc_descs`.
 pub fn rank_similar_via_gpu<'a>(
     query_desc: &[f32; COSINE_DIMS],
     doc_descs: &[[f32; COSINE_DIMS]],
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<f32, SharedAlloc<'a>>, DispatchError> {
-    if doc_descs.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
-    }
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let query_packed = pack_embedding_64(query_desc);
-    let mut docs_packed: OwnVec<Vec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(doc_descs.len() * 16, alloc)?;
-    for desc in doc_descs.iter() {
-        let packed = pack_embedding_64(desc);
-        for v in packed {
-            let _ = docs_packed.try_push(v);
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut docs_packed = LinearGuard::new(
+            BrandedVec::try_with_capacity_in(cx, packed_capacity(doc_descs.len(), COSINE_LANES)?)?,
+            |v| v.drop_with(cx),
+        );
+        for desc in doc_descs.iter() {
+            let packed = pack_embedding_64(desc);
+            docs_packed.try_extend_from_slice(cx, &packed)?;
         }
-    }
-    dispatch_cosine_batch_in(&query_packed, docs_packed.as_slice(), alloc)
+        dispatch_cosine_batch_in(&query_packed, docs_packed.as_slice(), alloc.local())
+    })
 }
 
 /// Dispatches `bfind-gpu`'s `#[gpu::kernel]` [`bfind_gpu::trigram_bloom_filter`] over 256-bit
@@ -214,28 +214,37 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
     doc_texts: &[&[u8]],
     clauses_terms: &[&[&[u8]]],
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<u32, SharedAlloc<'a>>, DispatchError> {
-    if doc_texts.is_empty() || clauses_terms.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
+) -> Result<LinearGuard<Vec<u32>, impl FnOnce(Vec<u32>) + use<'a>>, DispatchError> {
+    if !matches!(u32::try_from(clauses_terms.len()), Ok(count) if count <= MAX_BLOOM_CLAUSES) {
+        return Err(DispatchError::TooManyClauses {
+            got: clauses_terms.len(),
+            max: MAX_BLOOM_CLAUSES,
+        });
     }
-    let mut doc_blooms: OwnVec<UVec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(doc_texts.len() * 2, alloc)?;
-    for text in doc_texts.iter() {
-        let [w0, w1] = pack_trigram_bloom_256(text);
-        let _ = doc_blooms.try_push(w0);
-        let _ = doc_blooms.try_push(w1);
+    if doc_texts.is_empty() {
+        return dispatch_trigram_filter_in(&[], &[], alloc.local());
     }
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut doc_blooms = LinearGuard::new(
+            BrandedVec::try_with_capacity_in(cx, packed_capacity(doc_texts.len(), BLOOM_WORDS_UVEC4)?)?,
+            |v| v.drop_with(cx),
+        );
+        for text in doc_texts.iter() {
+            let [w0, w1] = pack_trigram_bloom_256(text);
+            doc_blooms.try_extend_from_slice(cx, &[w0, w1])?;
+        }
 
-    let capped_clauses = clauses_terms.len().min(MAX_BLOOM_CLAUSES as usize);
-    let mut clause_masks: OwnVec<UVec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(capped_clauses * 2, alloc)?;
-    for terms in clauses_terms.iter().take(capped_clauses) {
-        let [w0, w1] = clause_mask_256(terms);
-        let _ = clause_masks.try_push(w0);
-        let _ = clause_masks.try_push(w1);
-    }
+        let mut clause_masks = LinearGuard::new(
+            BrandedVec::try_with_capacity_in(cx, clauses_terms.len() * BLOOM_WORDS_UVEC4)?,
+            |v| v.drop_with(cx),
+        );
+        for terms in clauses_terms {
+            let [w0, w1] = clause_mask_256(terms);
+            clause_masks.try_extend_from_slice(cx, &[w0, w1])?;
+        }
 
-    dispatch_trigram_filter_in(doc_blooms.as_slice(), clause_masks.as_slice(), alloc)
+        dispatch_trigram_filter_in(doc_blooms.as_slice(), clause_masks.as_slice(), alloc.local())
+    })
 }
 
 /// Dispatches `bfind-gpu`'s `#[gpu::kernel]` [`bfind_gpu::bm25_batch_score`] over packed per-doc
@@ -246,48 +255,53 @@ pub fn score_bm25_batch_via_gpu<'a>(
     k1: f32,
     docs_stats: &[(f32, f32, f32, f32)],
     alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<f32, SharedAlloc<'a>>, DispatchError> {
-    if docs_stats.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
-    }
+) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let params = pack_bm25_query_params(idf_exact, idf_prefix, k1, 0.0);
-    let mut packed: OwnVec<Vec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(docs_stats.len(), alloc)?;
-    for &(tf_exact, tf_prefix, dl_norm, path_prior) in docs_stats.iter() {
-        let _ = packed.try_push(pack_bm25_doc_stats(tf_exact, tf_prefix, dl_norm, path_prior));
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut packed = LinearGuard::new(
+            BrandedVec::try_with_capacity_in(cx, packed_capacity(docs_stats.len(), 1)?)?,
+            |v| v.drop_with(cx),
+        );
+        for &(tf_exact, tf_prefix, dl_norm, path_prior) in docs_stats.iter() {
+            packed.try_extend_from_slice(cx, &[pack_bm25_doc_stats(tf_exact, tf_prefix, dl_norm, path_prior)])?;
+        }
+        dispatch_bm25_batch_in(&params, packed.as_slice(), alloc.local())
+    })
+}
+
+struct ShaderBytes(usize);
+
+impl Write for ShaderBytes {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
+        Ok(())
     }
-    dispatch_bm25_batch_in(&params, packed.as_slice(), alloc)
 }
 
-/// Emits all three Metal Shading Language 2.4 compute kernels from `bfind-gpu`.
-pub fn emit_all_msl_text<'a>(alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    emit_all_msl_in(alloc).unwrap_or_else(|_| OwnString::new_in(alloc))
-}
-
-/// Formats a crisp summary of all registered `bfind-gpu` compute kernels, workgroup sizes,
-/// buffer bindings, and emitted MSL 2.4 + WGSL shader sizes.
-pub fn format_gpu_info<'a>(alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = writeln!(
+/// Count emitted shader bytes without allocating the shaders themselves.
+pub fn try_format_gpu_info<'a>(
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
+    let mut out = StackWriter::<1024>::new();
+    writeln!(
         out,
         "bfind-gpu compute kernels (crates/gpu · #[gpu::kernel] · workgroup_size={WORKGROUP_SIZE})"
-    );
+    )?;
     for kid in KernelId::ALL {
         let desc = kid.entry_desc();
-        let threads = desc.threads().unwrap_or([WORKGROUP_SIZE, 1, 1]);
-        let msl_len = emit_kernel_msl_in(kid, alloc).map_or(0, |s| s.len());
-        let wgsl_len = emit_kernel_wgsl_in(kid, alloc).map_or(0, |s| s.len());
-        let _ = writeln!(
+        let [x, y, z] = desc.threads().ok_or(fmt::Error)?;
+        let mut msl = ShaderBytes(0);
+        let mut wgsl = ShaderBytes(0);
+        emit_kernel_msl(kid, &mut msl)?;
+        emit_kernel_wgsl(kid, &mut wgsl)?;
+        writeln!(
             out,
-            "  - {:<22} threads=({},{},{})  params={}  MSL={}B  WGSL={}B",
+            "  - {:<22} threads=({x},{y},{z})  params={}  MSL={}B  WGSL={}B",
             desc.name,
-            threads[0],
-            threads[1],
-            threads[2],
             desc.params.len(),
-            msl_len,
-            wgsl_len,
-        );
+            msl.0,
+            wgsl.0,
+        )?;
     }
-    out
+    Ok(OwnString::try_from_str_in(out.as_str(), alloc)?)
 }

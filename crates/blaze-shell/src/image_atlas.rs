@@ -9,17 +9,16 @@
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
-use core::ffi::c_void;
-#[cfg(target_os = "macos")]
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use core::ptr::NonNull;
 
 #[cfg(target_os = "macos")]
 use blaze_ui::shaders::GlyphInst;
 
 #[cfg(target_os = "macos")]
 use crate::view::ImageQuad;
+
+#[cfg(target_os = "macos")]
+pub(crate) use mac_imageio::{with_gray_bitmap, with_rgba_bitmap};
 
 /// Side length of the RGBA8 Metal image atlas texture in device pixels (`4096×4096` holds 20+
 /// simultaneous full-width Retina images without shelf wraparound).
@@ -43,10 +42,10 @@ pub fn probe_image_size(path: &Path) -> Option<(u32, u32)> {
 
     static DIM_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<(u32, u32)>>>> = OnceLock::new();
     let cache = DIM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(&cached) = guard.get(path)
-    {
-        return cached;
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(path) {
+            return cached;
+        }
     }
     let probed = probe_image_size_uncached(path);
     if let Ok(mut guard) = cache.lock() {
@@ -59,11 +58,14 @@ pub fn probe_image_size(path: &Path) -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "macos")]
+fn read_image(path: &Path) -> Option<Vec<u8>> {
+    let limit = if is_svg_path(path) { 2 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+    crate::prompt::read_limited(path, limit).ok().filter(|bytes| !bytes.is_empty())
+}
+
+#[cfg(target_os = "macos")]
 fn probe_image_size_uncached(path: &Path) -> Option<(u32, u32)> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
-        return None;
-    }
+    let bytes = read_image(path)?;
     if is_svg_path(path) {
         let text = core::str::from_utf8(&bytes).ok()?;
         return parse_svg_dims(text);
@@ -88,14 +90,12 @@ fn is_svg_path(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn parse_svg_dims(svg: &str) -> Option<(u32, u32)> {
-    let tag_start = svg.find("<svg")?;
-    let tag_end = svg[tag_start..].find('>')? + tag_start;
-    let header = &svg[tag_start..tag_end];
+    let (_, tag) = svg.split_once("<svg")?;
+    let (header, _) = tag.split_once('>')?;
     let attr = |name: &str| -> Option<&str> {
         let pat = format!("{name}=\"");
-        let i = header.find(&pat)? + pat.len();
-        let rest = &header[i..];
-        Some(&rest[..rest.find('"')?])
+        let (_, rest) = header.split_once(pat.as_str())?;
+        Some(rest.split_once('"')?.0)
     };
     if let (Some(w), Some(h)) = (attr("width"), attr("height")) {
         let wp = w.trim().trim_end_matches("px").split('.').next()?.parse::<u32>().ok()?;
@@ -108,10 +108,18 @@ fn parse_svg_dims(svg: &str) -> Option<(u32, u32)> {
         let nums: Vec<f32> = vb
             .split(|c: char| c.is_ascii_whitespace() || c == ',')
             .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f32>().ok())
-            .collect();
-        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-            return Some((nums[2].round() as u32, nums[3].round() as u32));
+            .take(5)
+            .map(|s| s.parse::<f32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        if let &[_, _, width, height] = nums.as_slice() {
+            let dimension = |n: f32| {
+                if n > 0.0 && n <= 16_777_216.0 {
+                    u32::try_from(crate::pixel_count(n.round().max(1.0))).ok()
+                } else {
+                    None
+                }
+            };
+            return Some((dimension(width)?, dimension(height)?));
         }
     }
     None
@@ -119,15 +127,18 @@ fn parse_svg_dims(svg: &str) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "macos")]
 mod mac_imageio {
-    use super::*;
+    use super::IMAGE_ATLAS_SIZE;
+    use core::ffi::c_void;
+    use core::ptr::NonNull;
 
     pub(super) use objc2_core_foundation::{
         CFAttributedString, CFBoolean, CFData, CFDictionary, CFNumber, CFRange, CFRetained,
         CFString, CFType, CGPoint, CGRect, CGSize,
     };
     pub(super) use objc2_core_graphics::{
-        CGBitmapContextCreate, CGColor, CGColorSpace, CGContext, CGDataProvider, CGFont, CGImage,
-        CGInterpolationQuality, CGLineCap, CGLineJoin,
+        CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColor,
+        CGColorSpace, CGContext, CGDataProvider, CGFont, CGImage, CGInterpolationQuality,
+        CGLineCap, CGLineJoin,
     };
     pub(super) use objc2_core_text::{
         CTFont, CTFontUIFontType, CTLine, CTRun, kCTFontAttributeName,
@@ -135,6 +146,8 @@ mod mac_imageio {
         kCTLigatureAttributeName,
     };
 
+    // SAFETY: ImageIO uses borrowed CF pointers, size_t indices and nullable +1
+    // Create/Copy results. Option<NonNull<T>> has the ABI of a nullable pointer.
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
         fn CGImageSourceCreateWithData(
@@ -170,6 +183,9 @@ mod mac_imageio {
 
     impl ImageSource {
         pub(super) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+            if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+                return None;
+            }
             let cf_data = CFData::from_bytes(bytes);
             // SAFETY: `cf_data` is a live `CFData`; `CGImageSourceCreateWithData` returns either
             // NULL or a +1 retained `CGImageSourceRef` (a `CFTypeRef`).
@@ -184,16 +200,41 @@ mod mac_imageio {
             unsafe { CGImageSourceGetCount(&self.0) }
         }
 
+        // Check the source before ImageIO allocates a decoded frame, even for tiny thumbnails.
+        pub(super) fn frame_dims(&self, index: usize) -> Option<(u32, u32)> {
+            let props = self.frame_properties(index)?;
+            let dimension = |key: &str| -> Option<u32> {
+                let value = cf_dict_get(&props, key)?.downcast::<CFNumber>().ok()?.as_f64()?;
+                if !(1.0..=16_384.0).contains(&value) || value.fract() != 0.0 {
+                    return None;
+                }
+                u32::try_from(crate::pixel_count(value)).ok()
+            };
+            let w = dimension("PixelWidth")?;
+            let h = dimension("PixelHeight")?;
+            (w.checked_mul(h)? <= 32 * 1024 * 1024).then_some((w, h))
+        }
+
         pub(super) fn frame_image(&self, index: usize) -> Option<CFRetained<CGImage>> {
+            let (w, h) = self.frame_dims(index)?;
             // SAFETY: `self.0` is a live `CGImageSourceRef`; `CGImageSourceCreateImageAtIndex`
             // returns either NULL or a +1 retained `CGImageRef`.
             unsafe {
                 let raw = CGImageSourceCreateImageAtIndex(&self.0, index, core::ptr::null())?;
-                Some(CFRetained::from_raw(raw))
+                let image = CFRetained::from_raw(raw);
+                if CGImage::width(Some(&image)) != usize::try_from(w).ok()?
+                    || CGImage::height(Some(&image)) != usize::try_from(h).ok()?
+                {
+                    return None;
+                }
+                Some(image)
             }
         }
 
         pub(super) fn frame_properties(&self, index: usize) -> Option<CFRetained<CFDictionary>> {
+            if index >= self.count() {
+                return None;
+            }
             // SAFETY: `self.0` is a live `CGImageSourceRef`; `CGImageSourceCopyPropertiesAtIndex`
             // returns either NULL or a +1 retained `CFDictionaryRef`.
             unsafe {
@@ -208,6 +249,11 @@ mod mac_imageio {
         // SAFETY: ImageIO property dictionaries store `CFString` keys and `CFType` values;
         // `CFDictionary::get` retains the looked-up object before returning it.
         unsafe { dict.cast_unchecked::<CFString, CFType>() }.get(&cf_key)
+    }
+
+    /// CoreGraphics coordinates are exact for all supported image dimensions.
+    pub(super) fn cg_size(w: usize, h: usize) -> Option<(f64, f64)> {
+        Some((f64::from(u32::try_from(w).ok()?), f64::from(u32::try_from(h).ok()?)))
     }
 
     #[inline]
@@ -225,15 +271,14 @@ mod mac_imageio {
     ) -> Option<Vec<u8>> {
         let row_bytes = w.checked_mul(bpp)?;
         let total_bytes = row_bytes.checked_mul(h)?;
-        if total_bytes == 0 {
+        if total_bytes == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE {
             return None;
         }
-        let mut buf = vec![0u8; total_bytes];
-        // SAFETY: `buf` owns `row_bytes * h` writable bytes and outlives `ctx` (dropped below
-        // before `buf` is returned), so CoreGraphics never writes out of bounds or after free.
+        // SAFETY: Passing null lets CoreGraphics allocate, zero-initialize, and own
+        // the backing buffer for the entire lifetime of `ctx`, even if `draw` retains `ctx`.
         let ctx = unsafe {
             CGBitmapContextCreate(
-                buf.as_mut_ptr().cast(),
+                core::ptr::null_mut(),
                 w,
                 h,
                 8,
@@ -243,11 +288,33 @@ mod mac_imageio {
             )
         }?;
         draw(&ctx);
+        let data = CGBitmapContextGetData(Some(&ctx)).cast::<u8>();
+        let stride = CGBitmapContextGetBytesPerRow(Some(&ctx));
+        if data.is_null() || stride < row_bytes {
+            return None;
+        }
+        let src_len = stride.checked_mul(h)?;
+        if isize::try_from(src_len).is_err() {
+            return None;
+        }
+        let mut buf = Vec::<u8>::new();
+        buf.try_reserve_exact(total_bytes).ok()?;
+        // SAFETY: `ctx` is still live, `data` is CoreGraphics's non-null backing
+        // buffer of `h` rows with `stride >= row_bytes` bytes per row, and `src_len`
+        // was checked against `usize` overflow.
+        let src = unsafe { core::slice::from_raw_parts(data, src_len) };
+        if stride == row_bytes {
+            buf.extend_from_slice(src);
+        } else {
+            for row in src.chunks_exact(stride) {
+                buf.extend_from_slice(row.get(..row_bytes)?);
+            }
+        }
         drop(ctx);
         Some(buf)
     }
 
-    pub(super) fn with_rgba_bitmap(
+    pub(crate) fn with_rgba_bitmap(
         w: usize,
         h: usize,
         draw: impl FnOnce(&CGContext),
@@ -258,7 +325,7 @@ mod mac_imageio {
         Some(rgba)
     }
 
-    pub(super) fn with_gray_bitmap(
+    pub(crate) fn with_gray_bitmap(
         w: usize,
         h: usize,
         draw: impl FnOnce(&CGContext),
@@ -275,6 +342,9 @@ mod mac_imageio {
     }
 
     pub(super) fn make_ct_font(spec: FontSpec<'_>, size: f64) -> Option<CFRetained<CTFont>> {
+        if !size.is_finite() || size <= 0.0 {
+            return None;
+        }
         match spec {
             FontSpec::Bytes(bytes) => {
                 let cf_data = CFData::from_bytes(bytes);
@@ -357,7 +427,7 @@ mod mac_imageio {
     }
 
     pub(super) fn ct_line_glyph_ids(line: &CTLine, cap: usize) -> Vec<u16> {
-        let mut shaped_gids: Vec<u16> = Vec::with_capacity(cap);
+        let mut shaped_gids: Vec<u16> = Vec::with_capacity(cap.min(64));
         // SAFETY: `CTLine::glyph_runs` returns a `CFArray` of `CTRun` objects; each run's glyph
         // count is checked to be `1..=8`, matching the 8-element stack buffer `gbuf`.
         unsafe {
@@ -365,13 +435,13 @@ mod mac_imageio {
             let typed_runs = runs.cast_unchecked::<CTRun>();
             for run in typed_runs.iter() {
                 let gc = run.glyph_count();
-                if let Ok(gc_usize) = usize::try_from(gc)
-                    && (1..=8).contains(&gc_usize)
-                {
+                if (1..=8).contains(&gc) {
                     let mut gbuf = [0u16; 8];
                     if let Some(dst) = NonNull::new(gbuf.as_mut_ptr()) {
                         run.glyphs(CFRange { location: 0, length: gc }, dst);
-                        shaped_gids.extend_from_slice(&gbuf[..gc_usize]);
+                        if let Ok(count) = usize::try_from(gc) {
+                            shaped_gids.extend(gbuf.iter().take(count).copied());
+                        }
                     }
                 }
             }
@@ -381,16 +451,16 @@ mod mac_imageio {
 
     pub(super) fn unpremultiply_rgba(rgba: &mut [u8]) {
         for px in rgba.chunks_exact_mut(4) {
-            let a = u32::from(px[3]);
-            if a == 0 {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-            } else if a < 255 {
-                let half = a / 2;
-                px[0] = ((u32::from(px[0]) * 255 + half) / a).min(255) as u8;
-                px[1] = ((u32::from(px[1]) * 255 + half) / a).min(255) as u8;
-                px[2] = ((u32::from(px[2]) * 255 + half) / a).min(255) as u8;
+            let [red, green, blue, alpha] = px else { break };
+            let a = u32::from(*alpha);
+            if a < 255 {
+                for channel in [red, green, blue] {
+                    *channel = if a == 0 {
+                        0
+                    } else {
+                        u8::try_from((u32::from(*channel) * 255 + a / 2) / a).unwrap_or(u8::MAX)
+                    };
+                }
             }
         }
     }
@@ -398,17 +468,14 @@ mod mac_imageio {
 
 #[cfg(target_os = "macos")]
 fn decode_cg_image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
-    use mac_imageio::*;
+    use mac_imageio::ImageSource;
     let src = ImageSource::from_bytes(bytes)?;
-    let img = src.frame_image(0)?;
-    let w = u32::try_from(CGImage::width(Some(&img))).ok()?;
-    let h = u32::try_from(CGImage::height(Some(&img))).ok()?;
-    if w > 0 && h > 0 { Some((w, h)) } else { None }
+    src.frame_dims(0)
 }
 
 #[cfg(target_os = "macos")]
 fn read_frame_delay_ms(src: &mac_imageio::ImageSource, idx: usize) -> u64 {
-    use mac_imageio::*;
+    use mac_imageio::{CFDictionary, CFNumber, cf_dict_get};
     let Some(dict) = src.frame_properties(idx) else {
         return 83;
     };
@@ -421,11 +488,9 @@ fn read_frame_delay_ms(src: &mac_imageio::ImageSource, idx: usize) -> u64 {
         for dname in delay_keys {
             let Some(num_val) = cf_dict_get(&sub, dname) else { continue };
             let Ok(num) = num_val.downcast::<CFNumber>() else { continue };
-            if let Some(secs) = num.as_f64()
-                && secs > 0.005
-                && secs.is_finite()
-            {
-                return (secs * 1000.0).round().clamp(12.0, 5000.0) as u64;
+            if let Some(secs) = num.as_f64().filter(|s| s.is_finite()).filter(|s| *s > 0.005) {
+                let delay = crate::pixel_count((secs * 1000.0).round().clamp(12.0, 5000.0));
+                return u64::try_from(delay).unwrap_or(5000);
             }
         }
     }
@@ -439,11 +504,12 @@ fn decode_frame_rgba(
     dst_w: usize,
     dst_h: usize,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, CGInterpolationQuality, cg_rect, cg_size};
     let img = src.frame_image(frame_idx)?;
+    let (width, height) = cg_size(dst_w, dst_h)?;
     with_rgba_bitmap(dst_w, dst_h, |ctx| {
         CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
-        CGContext::draw_image(Some(ctx), cg_rect(0.0, 0.0, dst_w as f64, dst_h as f64), Some(&img));
+        CGContext::draw_image(Some(ctx), cg_rect(0.0, 0.0, width, height), Some(&img));
     })
 }
 
@@ -451,19 +517,23 @@ fn decode_frame_rgba(
 /// user avatars render as crisp Retina circles in Metal without extra shader permutations.
 #[cfg(target_os = "macos")]
 fn apply_circle_mask_rgba(rgba: &mut [u8], w: usize, h: usize) {
-    if w == 0 || h == 0 {
+    let Some(row_bytes) = w.checked_mul(4) else { return };
+    if row_bytes == 0 || h == 0 || row_bytes.checked_mul(h) != Some(rgba.len()) {
         return;
     }
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
+    let cx = crate::count_f32(w) * 0.5;
+    let cy = crate::count_f32(h) * 0.5;
     let r = cx.min(cy) - 0.5;
-    for (y, row) in rgba.chunks_exact_mut(w * 4).take(h).enumerate() {
-        let dy = (y as f32 + 0.5) - cy;
+    for (y, row) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+        let dy = (crate::count_f32(y) + 0.5) - cy;
         for (x, px) in row.chunks_exact_mut(4).enumerate() {
-            let dx = (x as f32 + 0.5) - cx;
+            let dx = (crate::count_f32(x) + 0.5) - cx;
             let dist = (dx * dx + dy * dy).sqrt();
             let cov = (r + 0.75 - dist).clamp(0.0, 1.0);
-            px[3] = (f32::from(px[3]) * cov).round().clamp(0.0, 255.0) as u8;
+            if let Some(alpha) = px.last_mut() {
+                let masked = crate::pixel_count((f32::from(*alpha) * cov).round());
+                *alpha = u8::try_from(masked).unwrap_or(u8::MAX);
+            }
         }
     }
 }
@@ -472,24 +542,26 @@ fn apply_circle_mask_rgba(rgba: &mut [u8], w: usize, h: usize) {
 /// natively via CoreGraphics + CoreText at Retina resolution (`dst_w x dst_h`).
 #[cfg(target_os = "macos")]
 fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
-    use mac_imageio::*;
-    let svg = std::fs::read_to_string(path).ok()?;
-    if svg.is_empty() || svg.len() > 2 * 1024 * 1024 || dst_w == 0 || dst_h == 0 {
+    use mac_imageio::{CGContext, CGLineCap, CGLineJoin, cg_rect, cg_size};
+    let svg = String::from_utf8(read_image(path)?).ok()?;
+    if dst_w == 0 || dst_h == 0 {
         return None;
     }
+    let (width, height) = cg_size(dst_w, dst_h)?;
     let (vb_w, vb_h) = parse_svg_dims(&svg)
-        .map(|(w, h)| (w as f64, h as f64))
-        .unwrap_or((dst_w as f64, dst_h as f64));
-    let sx = dst_w as f64 / vb_w.max(1.0);
-    let sy = dst_h as f64 / vb_h.max(1.0);
+        .map(|(w, h)| (f64::from(w), f64::from(h)))
+        .unwrap_or((width, height));
+    let sx = width / vb_w.max(1.0);
+    let sy = height / vb_h.max(1.0);
 
     // 1. Parse `<style>` CSS rules (e.g. `.s0{stroke:#3987e5}`, `text{fill:#f0f6fc}`, `.b{font-weight:600}`).
     let mut css: HashMap<String, HashMap<String, String>> = HashMap::new();
-    if let Some(s0) = svg.find("<style")
-        && let Some(gt) = svg[s0..].find('>')
-        && let Some(end) = svg[s0 + gt + 1..].find("</style>")
+    if let Some((body, _)) = svg.split_once("<style")
+        .and_then(|(_, tail)| tail.split_once('>'))
+        .and_then(|(_, tail)| tail.split_once("</style>"))
     {
-        let body = &svg[s0 + gt + 1..s0 + gt + 1 + end];
+        // A comma-separated selector list replicates the declarations for every selector.
+        let mut css_budget = 4usize * 1024 * 1024;
         for rule in body.split('}') {
             if let Some((sel_raw, decls)) = rule.split_once('{') {
                 let mut map = HashMap::new();
@@ -501,6 +573,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                 for sel in sel_raw.split(',') {
                     let s = sel.trim();
                     if !s.is_empty() {
+                        css_budget = css_budget.checked_sub(decls.len().saturating_add(64))?;
                         css.entry(s.to_owned()).or_default().extend(map.clone());
                     }
                 }
@@ -518,7 +591,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
             f64::from(0x18u8) / 255.0,
             1.0,
         );
-        CGContext::add_rect(Some(ctx), cg_rect(0.0, 0.0, dst_w as f64, dst_h as f64));
+        CGContext::add_rect(Some(ctx), cg_rect(0.0, 0.0, width, height));
         CGContext::fill_path(Some(ctx));
 
         let resolve_prop = |tag: &str, attrs: &HashMap<String, String>, prop: &str| -> Option<String> {
@@ -527,10 +600,10 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
             }
             if let Some(style) = attrs.get("style") {
                 for decl in style.split(';') {
-                    if let Some((k, v)) = decl.split_once(':')
-                        && k.trim().eq_ignore_ascii_case(prop)
-                    {
-                        return Some(v.trim().to_owned());
+                    if let Some((k, v)) = decl.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case(prop) {
+                            return Some(v.trim().to_owned());
+                        }
                     }
                 }
             }
@@ -554,7 +627,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
             let hex = s.strip_prefix('#')?;
             match hex.len() {
                 3 => {
-                    let digit = |at: usize| blaze_hex::nibble(hex.as_bytes()[at]).map(|d| d * 17);
+                    let digit = |at: usize| blaze_hex::nibble(*hex.as_bytes().get(at)?).map(|d| d * 17);
                     let (r, g, b) = (digit(0)?, digit(1)?, digit(2)?);
                     Some([f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0, 1.0])
                 }
@@ -596,13 +669,13 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                         continue;
                     }
                     let mut amap = HashMap::new();
-                    for a in attrs.iter() {
+                    for a in &attrs {
                         amap.insert(a.name.to_ascii_lowercase(), a.value.to_owned());
                     }
                     match tag.as_str() {
                         "text" => {
                             in_text = Some(amap);
-                            text_buf.clear();
+                            text_buf.inner_mut().clear();
                         }
                         "rect" => {
                             let rx = amap.get("x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
@@ -610,18 +683,18 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                             let rw = amap.get("width").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                             let rh = amap.get("height").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                             if rw > 0.0 && rh > 0.0 {
-                                let y_cg = dst_h as f64 - (ry + rh) * sy;
+                                let y_cg = height - (ry + rh) * sy;
                                 let r = cg_rect(rx * sx, y_cg, rw * sx, rh * sy);
-                                if let Some(fc) = resolve_prop("rect", &amap, "fill").as_deref().and_then(parse_color) {
-                                    CGContext::set_rgb_fill_color(Some(ctx), fc[0], fc[1], fc[2], fc[3]);
+                                if let Some([red, green, blue, alpha]) = resolve_prop("rect", &amap, "fill").as_deref().and_then(parse_color) {
+                                    CGContext::set_rgb_fill_color(Some(ctx), red, green, blue, alpha);
                                     CGContext::add_rect(Some(ctx), r);
                                     CGContext::fill_path(Some(ctx));
                                 }
-                                if let Some(sc) = resolve_prop("rect", &amap, "stroke").as_deref().and_then(parse_color) {
+                                if let Some([red, green, blue, alpha]) = resolve_prop("rect", &amap, "stroke").as_deref().and_then(parse_color) {
                                     let sw = resolve_prop("rect", &amap, "stroke-width")
                                         .and_then(|v| v.parse::<f64>().ok())
                                         .unwrap_or(1.0);
-                                    CGContext::set_rgb_stroke_color(Some(ctx), sc[0], sc[1], sc[2], sc[3]);
+                                    CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
                                     CGContext::set_line_width(Some(ctx), sw * sx);
                                     CGContext::add_rect(Some(ctx), r);
                                     CGContext::stroke_path(Some(ctx));
@@ -633,15 +706,15 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                             let y1 = amap.get("y1").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                             let x2 = amap.get("x2").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                             let y2 = amap.get("y2").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-                            if let Some(sc) = resolve_prop("line", &amap, "stroke").as_deref().and_then(parse_color) {
+                            if let Some([red, green, blue, alpha]) = resolve_prop("line", &amap, "stroke").as_deref().and_then(parse_color) {
                                 let sw = resolve_prop("line", &amap, "stroke-width")
                                     .and_then(|v| v.parse::<f64>().ok())
                                     .unwrap_or(1.0);
-                                CGContext::set_rgb_stroke_color(Some(ctx), sc[0], sc[1], sc[2], sc[3]);
+                                CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
                                 CGContext::set_line_width(Some(ctx), (sw * sx).max(1.0));
                                 CGContext::begin_path(Some(ctx));
-                                CGContext::move_to_point(Some(ctx), x1 * sx, dst_h as f64 - y1 * sy);
-                                CGContext::add_line_to_point(Some(ctx), x2 * sx, dst_h as f64 - y2 * sy);
+                                CGContext::move_to_point(Some(ctx), x1 * sx, height - y1 * sy);
+                                CGContext::add_line_to_point(Some(ctx), x2 * sx, height - y2 * sy);
                                 CGContext::stroke_path(Some(ctx));
                             }
                         }
@@ -652,20 +725,20 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                             if rad > 0.0 {
                                 let rect = cg_rect(
                                     (cx - rad) * sx,
-                                    dst_h as f64 - (cy + rad) * sy,
+                                    height - (cy + rad) * sy,
                                     rad * 2.0 * sx,
                                     rad * 2.0 * sy,
                                 );
-                                if let Some(fc) = resolve_prop("circle", &amap, "fill").as_deref().and_then(parse_color) {
-                                    CGContext::set_rgb_fill_color(Some(ctx), fc[0], fc[1], fc[2], fc[3]);
+                                if let Some([red, green, blue, alpha]) = resolve_prop("circle", &amap, "fill").as_deref().and_then(parse_color) {
+                                    CGContext::set_rgb_fill_color(Some(ctx), red, green, blue, alpha);
                                     CGContext::add_ellipse_in_rect(Some(ctx), rect);
                                     CGContext::fill_path(Some(ctx));
                                 }
-                                if let Some(sc) = resolve_prop("circle", &amap, "stroke").as_deref().and_then(parse_color) {
+                                if let Some([red, green, blue, alpha]) = resolve_prop("circle", &amap, "stroke").as_deref().and_then(parse_color) {
                                     let sw = resolve_prop("circle", &amap, "stroke-width")
                                         .and_then(|v| v.parse::<f64>().ok())
                                         .unwrap_or(1.0);
-                                    CGContext::set_rgb_stroke_color(Some(ctx), sc[0], sc[1], sc[2], sc[3]);
+                                    CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
                                     CGContext::set_line_width(Some(ctx), sw * sx);
                                     CGContext::add_ellipse_in_rect(Some(ctx), rect);
                                     CGContext::stroke_path(Some(ctx));
@@ -683,17 +756,17 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                 let sw = resolve_prop("path", &amap, "stroke-width")
                                     .and_then(|v| v.parse::<f64>().ok())
                                     .unwrap_or(1.5);
-                                if let Some(fc) = fill_c {
-                                    CGContext::set_rgb_fill_color(Some(ctx), fc[0], fc[1], fc[2], fc[3]);
-                                    trace_svg_path(ctx, d, sx, sy, dst_h as f64);
+                                if let Some([red, green, blue, alpha]) = fill_c {
+                                    CGContext::set_rgb_fill_color(Some(ctx), red, green, blue, alpha);
+                                    trace_svg_path(ctx, d, sx, sy, height);
                                     CGContext::fill_path(Some(ctx));
                                 }
-                                if let Some(sc) = stroke_c {
-                                    CGContext::set_rgb_stroke_color(Some(ctx), sc[0], sc[1], sc[2], sc[3]);
+                                if let Some([red, green, blue, alpha]) = stroke_c {
+                                    CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
                                     CGContext::set_line_width(Some(ctx), (sw * sx).max(1.0));
                                     CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
                                     CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
-                                    trace_svg_path(ctx, d, sx, sy, dst_h as f64);
+                                    trace_svg_path(ctx, d, sx, sy, height);
                                     CGContext::stroke_path(Some(ctx));
                                 }
                             }
@@ -704,7 +777,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                 blaze_html::Token::Text(t) => {
                     if in_text.is_some() && !skip_style {
                         with alloc = alloc {
-                            blaze_html::entities::decode_entities_into(t, &mut text_buf);
+                            blaze_html::entities::decode_entities_into(t, text_buf.inner_mut());
                         }
                     }
                 }
@@ -714,10 +787,9 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                         skip_style = false;
                         continue;
                     }
-                    if tag == "text"
-                        && let Some(amap) = in_text.take()
-                    {
-                        let label = text_buf.trim();
+                    if tag == "text" {
+                        let Some(amap) = in_text.take() else { continue };
+                        let label = text_buf.as_str().trim();
                         if !label.is_empty() {
                             let tx = amap.get("x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                             let ty = amap.get("y").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
@@ -736,14 +808,14 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                 ctx,
                                 label,
                                 tx * sx,
-                                dst_h as f64 - ty * sy,
-                                (fs * sy).max(8.0),
+                                height - ty * sy,
+                                (fs * sy).clamp(8.0, 1024.0),
                                 bold,
                                 col,
                                 &anchor,
                             );
                         }
-                        text_buf.clear();
+                        text_buf.inner_mut().clear();
                     }
                 }
                 blaze_html::Token::Comment(_) | blaze_html::Token::Doctype(_) => {}
@@ -763,11 +835,12 @@ fn draw_svg_text(
     col: [f64; 4],
     anchor: &str,
 ) {
-    use mac_imageio::*;
+    use mac_imageio::{CGColor, CGContext, FontSpec, LineStyle, draw_ct_line, make_ct_font, make_ct_line};
     let Some(font) = make_ct_font(FontSpec::Ui { bold }, px_size) else {
         return;
     };
-    let cg_col = CGColor::new_generic_rgb(col[0], col[1], col[2], col[3]);
+    let [red, green, blue, alpha] = col;
+    let cg_col = CGColor::new_generic_rgb(red, green, blue, alpha);
     let Some(measured) = make_ct_line(text, &font, LineStyle::Colored(&cg_col)) else {
         return;
     };
@@ -792,7 +865,7 @@ fn trace_svg_path(
     sy: f64,
     dst_h: f64,
 ) {
-    use mac_imageio::*;
+    use mac_imageio::CGContext;
     CGContext::begin_path(Some(ctx));
     let bytes = d.as_bytes();
     let len = bytes.len();
@@ -804,19 +877,18 @@ fn trace_svg_path(
     let mut start_y = 0.0f64;
 
     let skip_sep = |idx: &mut usize| {
-        while *idx < len && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',') {
+        while bytes.get(*idx).is_some_and(|&b| b.is_ascii_whitespace() || b == b',') {
             *idx += 1;
         }
     };
     let read_num = |idx: &mut usize| -> Option<f64> {
         skip_sep(idx);
         let s0 = *idx;
-        if *idx < len && matches!(bytes[*idx], b'+' | b'-') {
+        if matches!(bytes.get(*idx).copied(), Some(b'+' | b'-')) {
             *idx += 1;
         }
         let mut saw_dot = false;
-        while *idx < len {
-            let b = bytes[*idx];
+        while let Some(&b) = bytes.get(*idx) {
             if b.is_ascii_digit() {
                 *idx += 1;
             } else if b == b'.' && !saw_dot {
@@ -824,23 +896,21 @@ fn trace_svg_path(
                 *idx += 1;
             } else if matches!(b, b'e' | b'E') && *idx > s0 {
                 *idx += 1;
-                if *idx < len && matches!(bytes[*idx], b'+' | b'-') {
+                if matches!(bytes.get(*idx).copied(), Some(b'+' | b'-')) {
                     *idx += 1;
                 }
             } else {
                 break;
             }
         }
-        if *idx == s0 { None } else { d[s0..*idx].parse::<f64>().ok() }
+        d.get(s0..*idx)?.parse::<f64>().ok().filter(|value| value.is_finite())
     };
 
     while i < len {
         skip_sep(&mut i);
-        if i >= len {
-            break;
-        }
-        if bytes[i].is_ascii_alphabetic() {
-            cmd = bytes[i];
+        let Some(&byte) = bytes.get(i) else { break };
+        if byte.is_ascii_alphabetic() {
+            cmd = byte;
             i += 1;
         }
         match cmd {
@@ -937,6 +1007,8 @@ fn trace_svg_path(
                 cx = start_x;
                 cy = start_y;
                 CGContext::close_path(Some(ctx));
+                // Z takes no arguments. A stray number must not repeat Z forever.
+                cmd = b' ';
             }
             _ => break,
         }
@@ -1037,10 +1109,9 @@ impl ImageAtlas {
         }
         for (path, slot, bytes) in self.pending_recycle.drain(..) {
             upload(slot, &bytes);
-            if let Some(Some(entry)) = self.entries.get(&path)
-                && let Some(anim) = entry.anim.as_ref()
-                && let AnimBackend::AvifDav1d(ref streamer) = anim.backend
-            {
+            let Some(Some(entry)) = self.entries.get(&path) else { continue };
+            let Some(anim) = entry.anim.as_ref() else { continue };
+            if let AnimBackend::AvifDav1d(streamer) = &anim.backend {
                 streamer.recycle(bytes);
             }
         }
@@ -1071,7 +1142,7 @@ impl ImageAtlas {
 
     fn alloc_slot(&mut self, w_px: usize, h_px: usize) -> Option<ImageSlot> {
         let pad = 2usize;
-        if w_px == 0 || h_px == 0 || w_px + pad > IMAGE_ATLAS_SIZE || h_px + pad > IMAGE_ATLAS_SIZE {
+        if w_px == 0 || h_px == 0 || w_px > IMAGE_ATLAS_SIZE - pad || h_px > IMAGE_ATLAS_SIZE - pad {
             return None;
         }
         if self.next_x + w_px + pad > IMAGE_ATLAS_SIZE {
@@ -1092,25 +1163,24 @@ impl ImageAtlas {
     }
 
     fn choose_decode_dims(&self, path: &Path, req_w: usize, req_h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
-        if let Some((nw, nh)) = probe_image_size(path)
-            && nw > 0
-            && nh > 0
-        {
-            let (mut w, mut h) = (nw as f64, nh as f64);
+        if let Some((nw, nh)) = probe_image_size(path).filter(|&(w, h)| w.min(h) > 0) {
+            let (mut w, mut h) = (f64::from(nw), f64::from(nh));
+            let limit_w = f64::from(crate::count_f32(max_w));
+            let limit_h = f64::from(crate::count_f32(max_h));
             // SVGs scale cleanly to crisp Retina resolution.
             if is_svg_path(path) {
-                w = (w * self.scale).min(max_w as f64);
-                h = (h * self.scale).min(max_h as f64);
+                w = (w * self.scale).min(limit_w);
+                h = (h * self.scale).min(limit_h);
             }
-            if w > max_w as f64 {
-                h *= max_w as f64 / w;
-                w = max_w as f64;
+            if w > limit_w {
+                h *= limit_w / w;
+                w = limit_w;
             }
-            if h > max_h as f64 {
-                w *= max_h as f64 / h;
-                h = max_h as f64;
+            if h > limit_h {
+                w *= limit_h / h;
+                h = limit_h;
             }
-            return (w.round().clamp(1.0, max_w as f64) as usize, h.round().clamp(1.0, max_h as f64) as usize);
+            return (crate::pixel_count(w.round()).clamp(1, max_w), crate::pixel_count(h.round()).clamp(1, max_h));
         }
         (req_w.clamp(1, max_w), req_h.clamp(1, max_h))
     }
@@ -1149,17 +1219,12 @@ impl ImageAtlas {
                 AnimBackend::Cached { src, frames } => {
                     if let Some(frame_idx) = target_frame {
                         if frame_idx != anim.last_frame {
-                            let rgba = if let Some(cached) = frames[frame_idx].as_ref() {
-                                Some(cached.clone())
-                            } else {
-                                let decoded = decode_frame_rgba(src, frame_idx, slot.w, slot.h);
-                                if let Some(ref bytes) = decoded {
-                                    frames[frame_idx] = Some(bytes.clone());
-                                }
-                                decoded
-                            };
-                            if let Some(bytes) = rgba {
-                                self.pending.push((slot, bytes));
+                            let frame = frames.get_mut(frame_idx)?;
+                            if frame.is_none() {
+                                *frame = decode_frame_rgba(src, frame_idx, slot.w, slot.h);
+                            }
+                            if let Some(bytes) = frame.as_ref() {
+                                self.pending.push((slot, bytes.clone()));
                                 anim.last_frame = frame_idx;
                             }
                         }
@@ -1205,15 +1270,12 @@ impl ImageAtlas {
             return Some(AtlasEntry { slot, anim: None });
         }
 
-        let bytes = std::fs::read(path).ok()?;
-        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
-            return None;
-        }
+        let bytes = read_image(path)?;
 
         // Fast-path: multi-frame AVIF image sequences (`avis`) decoded sequentially at 60fps via
         // macOS WebCore's built-in `dav1d` (~1.2 ms/frame vs ImageIO's O(N^2) 140-400 ms/frame!).
         if let Some(seq) = crate::avif_dav1d::parse_avif_sequence(&bytes) {
-            let (mut dw, mut dh) = (seq.width as f64, seq.height as f64);
+            let (mut dw, mut dh) = (f64::from(seq.width), f64::from(seq.height));
             let max_w = 1280.0f64;
             let max_h = 720.0f64;
             if dw > max_w {
@@ -1224,12 +1286,12 @@ impl ImageAtlas {
                 dw *= max_h / dh;
                 dh = max_h;
             }
-            let w_px = dw.round().clamp(1.0, max_w) as usize;
-            let h_px = dh.round().clamp(1.0, max_h) as usize;
+            let w_px = crate::pixel_count(dw.round().clamp(1.0, max_w));
+            let h_px = crate::pixel_count(dh.round().clamp(1.0, max_h));
             if let Some((first_rgba, streamer)) =
                 crate::avif_dav1d::AvifStreamer::start(bytes.clone(), seq, w_px, h_px)
-                && let Some(slot) = self.alloc_slot(w_px, h_px)
             {
+                let slot = self.alloc_slot(w_px, h_px)?;
                 self.pending.push((slot, first_rgba));
                 return Some(AtlasEntry {
                     slot,
@@ -1261,9 +1323,8 @@ impl ImageAtlas {
             apply_circle_mask_rgba(&mut first_rgba, w_px, h_px);
         }
         let slot = self.alloc_slot(w_px, h_px)?;
-        self.pending.push((slot, first_rgba.clone()));
-
         if count == 1 || circle {
+            self.pending.push((slot, first_rgba));
             return Some(AtlasEntry { slot, anim: None });
         }
 
@@ -1275,35 +1336,37 @@ impl ImageAtlas {
             total_ms = total_ms.saturating_add(read_frame_delay_ms(&src, i));
             frame_ends_ms.push(total_ms);
         }
-        let cache_enabled = capped <= 48 && w_px * h_px <= 1024 * 600;
+        let cache_enabled = capped <= 48 && w_px.checked_mul(h_px)? <= 1024 * 600;
         let backend = if cache_enabled {
             let mut frames = vec![None; capped];
-            if !frames.is_empty() {
-                frames[0] = Some(first_rgba);
-            }
+            *frames.first_mut()? = Some(first_rgba.clone());
             AnimBackend::Cached { src, frames }
         } else {
             let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<usize>(2);
             let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(2);
-            let dw = slot.w;
-            let dh = slot.h;
-            let _ = std::thread::Builder::new()
+            if let Err(error) = std::thread::Builder::new()
                 .name("blaze-shell-anim".to_owned())
                 .spawn(move || {
-                    let owned_src = src;
                     while let Ok(mut target_idx) = req_rx.recv() {
                         while let Ok(newer) = req_rx.try_recv() {
                             target_idx = newer;
                         }
-                        if let Some(rgba) = decode_frame_rgba(&owned_src, target_idx, dw, dh) {
+                        if let Some(rgba) = decode_frame_rgba(&src, target_idx, w_px, h_px) {
                             if frame_tx.send((target_idx, rgba)).is_err() {
                                 break;
                             }
                         }
                     }
-                });
+                })
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: could not start animation decoder: {error}");
+                self.pending.push((slot, first_rgba));
+                return Some(AtlasEntry { slot, anim: None });
+            }
             AnimBackend::Streamed { req_tx, frame_rx, in_flight: None }
         };
+        self.pending.push((slot, first_rgba));
         Some(AtlasEntry {
             slot,
             anim: Some(AnimatedSource {
@@ -1323,26 +1386,26 @@ impl ImageAtlas {
         now_ms: u64,
         viewport_h: f32,
     ) -> (Vec<GlyphInst>, bool) {
-        let mut out = Vec::with_capacity(quads.len());
+        let mut out = Vec::with_capacity(quads.len().min(4096));
         let mut any_anim = false;
-        let inv = 1.0 / IMAGE_ATLAS_SIZE as f32;
+        let inv = 1.0 / crate::count_f32(IMAGE_ATLAS_SIZE);
         for q in quads {
             // Viewport cull: never decode or upload offscreen images/animations!
             if q.y + q.h < -32.0 || q.y > viewport_h + 32.0 {
                 continue;
             }
-            let w_px = ((q.w as f64) * self.scale).round().clamp(1.0, 1200.0) as usize;
-            let h_px = ((q.h as f64) * self.scale).round().clamp(1.0, 840.0) as usize;
+            let w_px = crate::pixel_count((f64::from(q.w) * self.scale).round().clamp(1.0, 1200.0));
+            let h_px = crate::pixel_count((f64::from(q.h) * self.scale).round().clamp(1.0, 840.0));
             let Some((slot, is_anim)) = self.ensure_entry(&q.path, w_px, h_px, q.circle, now_ms) else {
                 continue;
             };
             if is_anim {
                 any_anim = true;
             }
-            let u0 = slot.x as f32 * inv;
-            let v0 = slot.y as f32 * inv;
-            let u1 = (slot.x + slot.w) as f32 * inv;
-            let v1 = (slot.y + slot.h) as f32 * inv;
+            let u0 = crate::count_f32(slot.x) * inv;
+            let v0 = crate::count_f32(slot.y) * inv;
+            let u1 = crate::count_f32(slot.x + slot.w) * inv;
+            let v1 = crate::count_f32(slot.y + slot.h) * inv;
             out.push(GlyphInst {
                 rect: [q.x, q.y, q.x + q.w, q.y + q.h],
                 uv: [u0, v0, u1, v1],
@@ -1356,7 +1419,7 @@ impl ImageAtlas {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
+    use super::{ImageAtlas, ImageQuad, Path, probe_image_size};
 
     #[test]
     fn decodes_animated_gif_and_avif_and_svg_chart() {
@@ -1424,7 +1487,7 @@ mod tests {
 /// straight-RGBA8 Retina bitmap using CoreText + Apple Color Emoji cascade.
 #[cfg(target_os = "macos")]
 pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGColor, FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
     if text.is_empty() || w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1434,13 +1497,11 @@ pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> O
         make_ct_line(text, &font, LineStyle::Colored(&fg))
     };
 
-    let mut pt = (h_px as f64) * 0.80;
+    let (width, height) = cg_size(w_px, h_px)?;
+    let mut pt = height * 0.80;
     let mut measured = build_line(pt);
-    if let Some(ref m) = measured
-        && m.width > (w_px as f64 - 2.0)
-        && m.width > 1.0
-    {
-        let fit_scale = ((w_px as f64 - 2.0) / m.width).clamp(0.35, 1.0);
+    if let Some(m) = measured.as_ref().filter(|m| m.width > (width - 2.0).max(1.0)) {
+        let fit_scale = ((width - 2.0) / m.width).clamp(0.35, 1.0);
         pt *= fit_scale;
         measured = build_line(pt);
     }
@@ -1454,13 +1515,14 @@ fn render_centered_line(
     h_px: usize,
     measured: Option<mac_imageio::MeasuredLine>,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, cg_size, draw_ct_line};
+    let (width, height) = cg_size(w_px, h_px)?;
     with_rgba_bitmap(w_px, h_px, |ctx| {
         CGContext::set_should_antialias(Some(ctx), true);
         if let Some(ref m) = measured {
-            let draw_x = ((w_px as f64 - m.width) * 0.5).max(0.5);
+            let draw_x = ((width - m.width) * 0.5).max(0.5);
             let total_h = (m.ascent + m.descent).max(1.0);
-            let draw_y = ((h_px as f64 - total_h) * 0.5 + m.descent).max(0.5);
+            let draw_y = ((height - total_h) * 0.5 + m.descent).max(0.5);
             CGContext::set_text_position(Some(ctx), draw_x, draw_y);
             draw_ct_line(&m.line, ctx);
         }
@@ -1480,7 +1542,7 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
     h_px: usize,
     tint: Option<[u8; 4]>,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGColor, FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
     if w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1501,10 +1563,11 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
         make_ct_line(text, &font, LineStyle::Colored(&fg))
     };
 
-    let mut pt = (h_px as f64) * 0.84;
+    let (width, height) = cg_size(w_px, h_px)?;
+    let mut pt = height * 0.84;
     let mut measured = build_line(pt)?;
-    let max_w = (w_px as f64 - 2.0).max(1.0);
-    let max_h = (h_px as f64 - 2.0).max(1.0);
+    let max_w = (width - 2.0).max(1.0);
+    let max_h = (height - 2.0).max(1.0);
     let total_h = measured.ascent + measured.descent;
     let scale_w = if measured.width > max_w && measured.width > 1.0 {
         max_w / measured.width
@@ -1529,7 +1592,7 @@ pub(crate) fn rasterize_png_bytes_rgba(
     w_px: usize,
     h_px: usize,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, CGImage, CGInterpolationQuality, ImageSource, cg_rect, cg_size};
     if png_bytes.is_empty() || w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1540,11 +1603,13 @@ pub(crate) fn rasterize_png_bytes_rgba(
     if src_w == 0 || src_h == 0 {
         return None;
     }
-    let scale = (w_px as f64 / src_w as f64).min(h_px as f64 / src_h as f64);
-    let draw_w = src_w as f64 * scale;
-    let draw_h = src_h as f64 * scale;
-    let draw_x = (w_px as f64 - draw_w) * 0.5;
-    let draw_y = (h_px as f64 - draw_h) * 0.5;
+    let (width, height) = cg_size(w_px, h_px)?;
+    let (src_w, src_h) = cg_size(src_w, src_h)?;
+    let scale = (width / src_w).min(height / src_h);
+    let draw_w = src_w * scale;
+    let draw_h = src_h * scale;
+    let draw_x = (width - draw_w) * 0.5;
+    let draw_y = (height - draw_h) * 0.5;
     with_rgba_bitmap(w_px, h_px, |ctx| {
         CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
         CGContext::draw_image(Some(ctx), cg_rect(draw_x, draw_y, draw_w, draw_h), Some(&img));
@@ -1556,32 +1621,29 @@ pub(crate) fn rasterize_png_bytes_rgba(
 /// actually substitutes ligature glyphs different from `plain_gids`.
 #[cfg(target_os = "macos")]
 pub(crate) fn shape_and_raster_ligature_alpha(
-    font_ptr: *const c_void,
+    font: &objc2_core_text::CTFont,
     text: &str,
     plain_gids: &[u16],
     w: usize,
     h: usize,
     baseline: f64,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, LineStyle, ct_line_glyph_ids, draw_ct_line, make_ct_line};
     if text.is_empty() || w == 0 || h == 0 {
         return None;
     }
-    let font_raw = NonNull::new(font_ptr.cast_mut().cast::<CTFont>())?;
-    // SAFETY: caller (`font.rs`) passes a valid live `CTFont` pointer for the duration of this
-    // call.
-    let font: &CTFont = unsafe { font_raw.as_ref() };
 
     let measured = make_ct_line(text, font, LineStyle::LigatureFromContext(2))?;
     let shaped_gids = ct_line_glyph_ids(&measured.line, plain_gids.len());
     if shaped_gids.as_slice() == plain_gids {
         return None;
     }
+    let height = f64::from(u32::try_from(h).ok()?);
     let buf = with_gray_bitmap(w, h, |ctx| {
         CGContext::set_should_antialias(Some(ctx), true);
         CGContext::set_allows_font_smoothing(Some(ctx), false);
         CGContext::set_gray_fill_color(Some(ctx), 1.0, 1.0);
-        CGContext::set_text_position(Some(ctx), 0.0, h as f64 - baseline);
+        CGContext::set_text_position(Some(ctx), 0.0, height - baseline);
         draw_ct_line(&measured.line, ctx);
     })?;
     if buf.iter().all(|&a| a == 0) {

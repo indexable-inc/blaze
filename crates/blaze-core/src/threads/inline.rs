@@ -104,42 +104,88 @@ pub enum LentRead {
     Failed(IoError),
 }
 
-/// The span name an inline effect's call opens, or `None` for one that keeps its queue (the
-/// module's table, the one place it is decided).
+/// The span name an inline effect's call opens, or `None` for one that keeps its queue.
 pub fn inline_op(effect: &Effect) -> Option<&'static str> {
-    match effect {
-        Effect::Stat { .. } => Some("stat"),
-        Effect::Lstat { .. } => Some("lstat"),
-        Effect::Stamp { .. } => Some("stamp"),
-        Effect::Entries { .. } => Some("entries"),
-        Effect::ReadLink { .. } => Some("readlink"),
-        Effect::Read { .. } => Some("read"),
-        Effect::ReadAll { .. } => Some("read all"),
-        Effect::ReadAdvise { .. } => Some("read advise"),
-        Effect::Append { .. } => Some("append"),
-        Effect::WriteAt { .. } => Some("write at"),
-        _ => None,
-    }
+    inline_span(effect).map(|(op, _)| op)
 }
 
 /// What an inline call's span names when its effect names no one file: a column of names
 /// ([`Effect::Stamp`]) or the root's listing.
 const NO_ONE_FILE: &str = "a column of names, or the root";
 
-/// The file an inline effect names, for its span; `None` for [`NO_ONE_FILE`].
-fn named(effect: &Effect) -> Option<FileName> {
-    // clone: the span's name, a refcount, kept while the effect moves into the call.
+/// Decide the route and borrow the span's file in one exhaustive match.
+fn inline_span(effect: &Effect) -> Option<(&'static str, Option<&FileName>)> {
     match effect {
-        Effect::Stat { file, .. }
-        | Effect::Lstat { file, .. }
-        | Effect::ReadLink { file, .. }
-        | Effect::Read { file, .. }
-        | Effect::ReadAll { file, .. }
-        | Effect::ReadAdvise { file, .. }
-        | Effect::Append { file, .. }
-        | Effect::WriteAt { file, .. } => Some(file.share()),
-        Effect::Entries { dir, .. } => dir.name().cloned(),
-        _ => None,
+        Effect::Stat { file, .. } => Some(("stat", Some(file))),
+        Effect::Lstat { file, .. } => Some(("lstat", Some(file))),
+        Effect::Stamp { .. } => Some(("stamp", None)),
+        Effect::Entries { dir, .. } => Some(("entries", dir.name())),
+        Effect::ReadLink { file, .. } => Some(("readlink", Some(file))),
+        Effect::Read { file, .. } => Some(("read", Some(file))),
+        Effect::ReadAll { file, .. } => Some(("read all", Some(file))),
+        Effect::ReadAdvise { file, .. } => Some(("read advise", Some(file))),
+        Effect::Append { file, .. } => Some(("append", Some(file))),
+        Effect::WriteAt { file, .. } => Some(("write at", Some(file))),
+        Effect::Timer { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. }
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. }
+        | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+        | Effect::WriteFrom { .. }
+        | Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::Write { .. }
+        | Effect::WriteUnsynced { .. }
+        | Effect::WriteMany { .. }
+        | Effect::Rename { .. }
+        | Effect::RenameUnsynced { .. }
+        | Effect::Swap { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::Clone { .. }
+        | Effect::CopyData { .. }
+        | Effect::Prewarm { .. }
+        | Effect::Link { .. }
+        | Effect::List { .. }
+        | Effect::Remove { .. }
+        | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Map { .. }
+        | Effect::MapWrite { .. } => None,
     }
 }
 
@@ -161,18 +207,20 @@ impl Inline {
     /// Asked before the effect is submitted; an effect made here never reaches the driver, so
     /// its `in_flight` does not count it.
     pub fn perform_now(&self, effect: Effect) -> Now {
-        let Some(op) = inline_op(&effect) else { return Now::Queue(effect) };
-        // The span's file, taken before the effect moves into the call.
-        let file = named(&effect);
+        let Some((op, file)) = inline_span(&effect) else { return Now::Queue(effect) };
+        // Keep the span's name alive while the effect moves into the call.
+        let file = file.map(|name| name.share());
         let done = crate::lock::io_wait(op, file.as_ref().map_or(NO_ONE_FILE, FileName::as_str), || {
             match effect {
                 Effect::Read { file, at, len, .. } => {
+                    super::require_valid_span(crate::valid_positional_span(at, len))?;
                     let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
                     crate::fs::read_file_at(&opened, at, len)
                         .map(Done::Read)
                         .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))
                 }
                 Effect::WriteAt { file, at, bytes, .. } => {
+                    super::require_valid_span(crate::valid_positional_span(at, bytes.len()))?;
                     let opened = self.kept.writable(&self.root, &file, crate::Cache::Kept)?;
                     crate::fs::write_from(&opened, &bytes, at)
                         .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
@@ -205,6 +253,7 @@ impl Inline {
                 })
             }),
             Lent::At(offset) => crate::lock::io_wait("write at", file.as_str(), || {
+                super::require_valid_span(crate::valid_positional_span(offset, bytes.len()))?;
                 let opened = self.kept.writable(&self.root, file, crate::Cache::Kept)?;
                 crate::fs::write_from(&opened, bytes, offset)
                     .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
@@ -217,10 +266,9 @@ impl Inline {
     /// [`Effect::ReadAll`] of `file` straight into the asker's memory: `room(len)` is asked
     /// once, after the `fstat`, for exactly `len + 1` bytes (the last one says the file grew),
     /// and the file is read into it with no copy after the kernel's (blaze-core fs.rs
-    /// `read_whole_into`). The calls: `open`, `fstat`, one `pread`, `close`, where the
-    /// queued route's `std::fs::read` makes `open`, `fstat`, two `read`s and `close` and the
-    /// asker then copies its `Vec`. Ends as the queued `ReadAll` would in what it reads; a
-    /// length that moved is [`LentRead::Moved`].
+    /// `read_whole_into`). Positional reads continue until EOF or the extra byte,
+    /// even when a positive read ends exactly at the stated length. A length
+    /// that moved is [`LentRead::Moved`].
     pub fn read_all_lent<'b>(&self, file: &FileName, room: impl FnOnce(u64) -> Option<&'b mut [u8]>) -> LentRead {
         let done = crate::lock::io_wait("read all", file.as_str(), || {
             super::at(&self.root, file, |path| crate::fs::read_whole_into(path, room))
@@ -337,7 +385,8 @@ mod tests {
     const NAMES: [&str; 4] = ["a", "b", "d/c", "missing"];
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).expect("a test's name is plain")
+        let Some(name) = FileName::new(it) else { panic!("a test's name is plain") };
+        name
     }
 
     /// One step: an effect of the table's inline set, and for a write, whether the inline side
@@ -350,9 +399,9 @@ mod tests {
             0 => Effect::Stat { file, tag },
             1 => Effect::Lstat { file, tag },
             2 => Effect::ReadAll { file, tag },
-            3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.below(8, "len") as usize, tag },
-            4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.below(5, "n") as usize], tag },
-            5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.below(4, "n") as usize], tag },
+            3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.index(8, "len"), tag },
+            4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.index(5, "n")], tag },
+            5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.index(4, "n")], tag },
             _ => Effect::ReadLink { file, tag },
         };
         (effect, lent)

@@ -11,26 +11,104 @@ use harness_native_shaders::harness as port;
 
 use crate::{hdr, pack};
 
-/// Same size, alignment and offset of every named field (the names are the same on both sides).
-macro_rules! same_layout {
-    ($host:ty, $port:ty, [$($f:ident),* $(,)?]) => {{
-        let name = stringify!($host);
-        assert_eq!(size_of::<$host>(), size_of::<$port>(), "{name}: size");
-        assert_eq!(align_of::<$host>(), align_of::<$port>(), "{name}: alignment");
-        $(assert_eq!(offset_of!($host, $f), offset_of!($port, $f), "{name}.{}: offset", stringify!($f));)*
-    }};
+#[track_caller]
+fn assert_same_layout<Host, Shader>(offsets: &[(usize, usize)]) {
+    let name = core::any::type_name::<Host>();
+    assert_eq!(size_of::<Host>(), size_of::<Shader>(), "{name}: size");
+    assert_eq!(align_of::<Host>(), align_of::<Shader>(), "{name}: alignment");
+    for (field, (host, shader)) in offsets.iter().enumerate() {
+        assert_eq!(host, shader, "{name}: offset of field {field}");
+    }
 }
 
 #[test]
 fn port_structs_are_packs() {
-    same_layout!(pack::Frame, port::Frame, [view, scale, time, dark, live, textfx, tune, slug, place]);
-    same_layout!(pack::PanelInst, port::PanelInst, [rect, fill_d, fill_l, edge_d, edge_l, shape, fx, fx2, lens, fx3, clip, clipx]);
-    same_layout!(pack::LineInst, port::LineInst, [seg, around, col_d, col_l, shape, clip, clipx]);
-    same_layout!(pack::PathInst, port::PathInst, [rect, col_d, col_l, shape, clip, clipx]);
-    same_layout!(pack::ImageInst, port::ImageInst, [rect, size, clip, clipx, light, hdr]);
-    same_layout!(pack::SurfaceInst, port::SurfaceInst, [rect, shape, clip, clipx, uv, hdr]);
-    same_layout!(pack::SpriteInst, port::SpriteInst, [rect, shape, fg, bg]);
-    same_layout!(pack::GlyphInst, port::GlyphInst, [rect, uv, col_d, col_l, anim, kind, clip, band, gdata, fx, fade, clipx]);
+    use crate::kip::QuadParams;
+    use harness_native_shaders::mascot::MascotQuad;
+
+    assert_same_layout::<pack::Frame, port::Frame>(&[
+        (offset_of!(pack::Frame, view), offset_of!(port::Frame, view)),
+        (offset_of!(pack::Frame, scale), offset_of!(port::Frame, scale)),
+        (offset_of!(pack::Frame, time), offset_of!(port::Frame, time)),
+        (offset_of!(pack::Frame, dark), offset_of!(port::Frame, dark)),
+        (offset_of!(pack::Frame, live), offset_of!(port::Frame, live)),
+        (offset_of!(pack::Frame, textfx), offset_of!(port::Frame, textfx)),
+        (offset_of!(pack::Frame, tune), offset_of!(port::Frame, tune)),
+        (offset_of!(pack::Frame, slug), offset_of!(port::Frame, slug)),
+        (offset_of!(pack::Frame, place), offset_of!(port::Frame, place)),
+    ]);
+    assert_same_layout::<QuadParams, MascotQuad>(&[
+        (offset_of!(QuadParams, rect), offset_of!(MascotQuad, rect)),
+        (offset_of!(QuadParams, shape), offset_of!(MascotQuad, shape)),
+        (offset_of!(QuadParams, color), offset_of!(MascotQuad, color)),
+    ]);
+    assert_same_layout::<pack::PanelInst, port::PanelInst>(&[
+        (offset_of!(pack::PanelInst, rect), offset_of!(port::PanelInst, rect)),
+        (offset_of!(pack::PanelInst, fill_d), offset_of!(port::PanelInst, fill_d)),
+        (offset_of!(pack::PanelInst, fill_l), offset_of!(port::PanelInst, fill_l)),
+        (offset_of!(pack::PanelInst, edge_d), offset_of!(port::PanelInst, edge_d)),
+        (offset_of!(pack::PanelInst, edge_l), offset_of!(port::PanelInst, edge_l)),
+        (offset_of!(pack::PanelInst, shape), offset_of!(port::PanelInst, shape)),
+        (offset_of!(pack::PanelInst, fx), offset_of!(port::PanelInst, fx)),
+        (offset_of!(pack::PanelInst, fx2), offset_of!(port::PanelInst, fx2)),
+        (offset_of!(pack::PanelInst, lens), offset_of!(port::PanelInst, lens)),
+        (offset_of!(pack::PanelInst, fx3), offset_of!(port::PanelInst, fx3)),
+        (offset_of!(pack::PanelInst, clip), offset_of!(port::PanelInst, clip)),
+        (offset_of!(pack::PanelInst, clipx), offset_of!(port::PanelInst, clipx)),
+    ]);
+    assert_same_layout::<pack::LineInst, port::LineInst>(&[
+        (offset_of!(pack::LineInst, seg), offset_of!(port::LineInst, seg)),
+        (offset_of!(pack::LineInst, around), offset_of!(port::LineInst, around)),
+        (offset_of!(pack::LineInst, col_d), offset_of!(port::LineInst, col_d)),
+        (offset_of!(pack::LineInst, col_l), offset_of!(port::LineInst, col_l)),
+        (offset_of!(pack::LineInst, shape), offset_of!(port::LineInst, shape)),
+        (offset_of!(pack::LineInst, clip), offset_of!(port::LineInst, clip)),
+        (offset_of!(pack::LineInst, clipx), offset_of!(port::LineInst, clipx)),
+    ]);
+    assert_same_layout::<pack::PathInst, port::PathInst>(&[
+        (offset_of!(pack::PathInst, rect), offset_of!(port::PathInst, rect)),
+        (offset_of!(pack::PathInst, col_d), offset_of!(port::PathInst, col_d)),
+        (offset_of!(pack::PathInst, col_l), offset_of!(port::PathInst, col_l)),
+        (offset_of!(pack::PathInst, shape), offset_of!(port::PathInst, shape)),
+        (offset_of!(pack::PathInst, clip), offset_of!(port::PathInst, clip)),
+        (offset_of!(pack::PathInst, clipx), offset_of!(port::PathInst, clipx)),
+    ]);
+    assert_same_layout::<pack::ImageInst, port::ImageInst>(&[
+        (offset_of!(pack::ImageInst, rect), offset_of!(port::ImageInst, rect)),
+        (offset_of!(pack::ImageInst, size), offset_of!(port::ImageInst, size)),
+        (offset_of!(pack::ImageInst, clip), offset_of!(port::ImageInst, clip)),
+        (offset_of!(pack::ImageInst, clipx), offset_of!(port::ImageInst, clipx)),
+        (offset_of!(pack::ImageInst, light), offset_of!(port::ImageInst, light)),
+        (offset_of!(pack::ImageInst, hdr), offset_of!(port::ImageInst, hdr)),
+    ]);
+    assert_same_layout::<pack::SurfaceInst, port::SurfaceInst>(&[
+        (offset_of!(pack::SurfaceInst, rect), offset_of!(port::SurfaceInst, rect)),
+        (offset_of!(pack::SurfaceInst, shape), offset_of!(port::SurfaceInst, shape)),
+        (offset_of!(pack::SurfaceInst, clip), offset_of!(port::SurfaceInst, clip)),
+        (offset_of!(pack::SurfaceInst, clipx), offset_of!(port::SurfaceInst, clipx)),
+        (offset_of!(pack::SurfaceInst, uv), offset_of!(port::SurfaceInst, uv)),
+        (offset_of!(pack::SurfaceInst, hdr), offset_of!(port::SurfaceInst, hdr)),
+    ]);
+    assert_same_layout::<pack::SpriteInst, port::SpriteInst>(&[
+        (offset_of!(pack::SpriteInst, rect), offset_of!(port::SpriteInst, rect)),
+        (offset_of!(pack::SpriteInst, shape), offset_of!(port::SpriteInst, shape)),
+        (offset_of!(pack::SpriteInst, fg), offset_of!(port::SpriteInst, fg)),
+        (offset_of!(pack::SpriteInst, bg), offset_of!(port::SpriteInst, bg)),
+    ]);
+    assert_same_layout::<pack::GlyphInst, port::GlyphInst>(&[
+        (offset_of!(pack::GlyphInst, rect), offset_of!(port::GlyphInst, rect)),
+        (offset_of!(pack::GlyphInst, uv), offset_of!(port::GlyphInst, uv)),
+        (offset_of!(pack::GlyphInst, col_d), offset_of!(port::GlyphInst, col_d)),
+        (offset_of!(pack::GlyphInst, col_l), offset_of!(port::GlyphInst, col_l)),
+        (offset_of!(pack::GlyphInst, anim), offset_of!(port::GlyphInst, anim)),
+        (offset_of!(pack::GlyphInst, kind), offset_of!(port::GlyphInst, kind)),
+        (offset_of!(pack::GlyphInst, clip), offset_of!(port::GlyphInst, clip)),
+        (offset_of!(pack::GlyphInst, band), offset_of!(port::GlyphInst, band)),
+        (offset_of!(pack::GlyphInst, gdata), offset_of!(port::GlyphInst, gdata)),
+        (offset_of!(pack::GlyphInst, fx), offset_of!(port::GlyphInst, fx)),
+        (offset_of!(pack::GlyphInst, fade), offset_of!(port::GlyphInst, fade)),
+        (offset_of!(pack::GlyphInst, clipx), offset_of!(port::GlyphInst, clipx)),
+    ]);
 }
 
 /// Every harness and mascot entry point is registered in `GPU_ENTRIES` in order, emits valid MSL

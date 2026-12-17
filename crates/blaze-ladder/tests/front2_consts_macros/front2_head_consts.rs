@@ -30,16 +30,16 @@
 //! tests/front2_const_open.rs does. NOT RUN by the writer (a write-only lane, uncompiled).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::Covariant;
 use blaze_own::cap::Vec as CapVec;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
-use blaze_ladder::front2::body::{BodyError, lower_fn};
+use blaze_ladder::front2::body::lower_fn;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body, eval_len};
 use blaze_ladder::front2::consts::Consts;
-use blaze_ladder::front2::heads::{HeadError, Store};
+use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::spell::Spelling;
-use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
@@ -56,7 +56,7 @@ fn test_alloc() -> Alloc<'static> {
 }
 
 fn open_toolchain() -> Toolchain {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
@@ -65,17 +65,17 @@ fn open_toolchain() -> Toolchain {
 /// tests/front2_const_open.rs `check_fns` does: its name and its outcome ("clean", the
 /// diagnostics, or the failure as printed). The test is the entry: the allocator it names
 /// here is handed down to every call.
-fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
+fn check_fns(edition: &str, text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(edition).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
@@ -87,7 +87,8 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {
@@ -103,7 +104,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                     break match check_body(&mut records, &body, &scope) {
                         Ok(done) if done.diags.is_empty() => "clean".to_string(),
                         Ok(done) => {
-                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(d.at.start as usize..d.at.end as usize).unwrap_or("?"))).collect();
+                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).must("source offset")..usize::try_from(d.at.end).must("source offset")).unwrap_or("?"))).collect();
                             format!("diags {d:?}")
                         }
                         Err(CheckFail::Diags { diags, .. }) => format!("diags {diags:?}"),
@@ -168,7 +169,7 @@ fn mac_two(b: m::Buf<2>) -> u8 { m::by_macro(b) }
 fn mac_three(b: m::Buf<3>) -> u8 { m::by_macro(b) }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["fn_two", "fn_three", "mac_two", "mac_three"]);
+    let got = check_fns("2024", TEXT, &["fn_two", "fn_three", "mac_two", "mac_three"]);
     expect("alias const fn", &got, &[true, false, true, false]);
 }
 
@@ -203,7 +204,7 @@ fn sig_two(b: [u8; 2]) -> u8 { m::W::pick(b) }
 fn sig_three(b: [u8; 3]) -> u8 { m::W::pick(b) }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["header_eight", "header_seven", "sig_two", "sig_three"]);
+    let got = check_fns("2024", TEXT, &["header_eight", "header_seven", "sig_two", "sig_three"]);
     expect("size_of head", &got, &[true, false, true, false]);
 }
 
@@ -231,7 +232,7 @@ fn shl_four(a: [u8; 4]) -> u8 { m::shl(a) }
 fn shl_five(a: [u8; 5]) -> u8 { m::shl(a) }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["nested_two", "nested_three", "shl_four", "shl_five"]);
+    let got = check_fns("2024", TEXT, &["nested_two", "nested_three", "shl_four", "shl_five"]);
     expect("nested length", &got, &[true, false, true, false]);
 }
 
@@ -259,7 +260,7 @@ mk!();
 use m::{arg_seven, arg_six, rep_eight, rep_seven};
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["rep_eight", "rep_seven", "arg_six", "arg_seven"]);
+    let got = check_fns("2024", TEXT, &["rep_eight", "rep_seven", "arg_six", "arg_seven"]);
     expect("body anon", &got, &[true, false, true, false]);
 }
 
@@ -287,7 +288,7 @@ fn twenty_two() { need::<a::S>() }
 fn twenty_three() { need23::<a::S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["twenty_two", "twenty_three"]);
+    let got = check_fns("2024", TEXT, &["twenty_two", "twenty_three"]);
     for (n, o) in &got {
         assert!(!o.contains("unread as written"), "`{n}`: the impl's header must read: {o}");
     }
@@ -334,7 +335,7 @@ fn thirty_two() { need::<p::P>() }
 fn thirty_three() { need33::<p::P>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["thirty_two", "thirty_three"]);
+    let got = check_fns("2024", TEXT, &["thirty_two", "thirty_three"]);
     for (n, o) in &got {
         assert!(!o.contains("Nested"), "`{n}`: the constant needed itself: {o}");
     }
@@ -363,7 +364,7 @@ fn sixteen() { need16::<S>() }
 fn seventeen() { need17::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["sixteen", "seventeen"]);
+    let got = check_fns(EDITION, TEXT, &["sixteen", "seventeen"]);
     expect("block stmt arg", &got, &[true, false]);
 }
 
@@ -476,7 +477,7 @@ fn s1_ok() { need_ok1::<S1>() }
 fn s2_ok() { need_ok2::<S2>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["addr_ok", "wide_fails", "s1_ok", "s2_ok"]);
+    let got = check_fns(EDITION, TEXT, &["addr_ok", "wide_fails", "s1_ok", "s2_ok"]);
     expect("head anon block module", &got, &[true, false, true, true]);
 }
 
@@ -547,7 +548,7 @@ fn addr_ok() { need_into_bytes::<AddressSpace>() }
 fn padded_fails() { need_into_bytes::<PaddedEnum>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["addr_ok", "padded_fails"]);
+    let got = check_fns("2024", TEXT, &["addr_ok", "padded_fails"]);
     expect("macro expanded head anon block", &got, &[true, false]);
 }
 
@@ -571,7 +572,7 @@ fn ok_len() -> [u8; VAL] { [0u8; 2] }
 fn bad_len() -> [u8; VAL] { [0u8; 3] }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_len", "bad_len"]);
+    let got = check_fns("2024", TEXT, &["ok_len", "bad_len"]);
     expect("top-level const macro call", &got, &[true, false]);
 }
 
@@ -625,7 +626,7 @@ fn local_exact_ok() { need_local_exact::<S>() }
 fn local_fixed_wrong() { need_local_fixed::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["exact_ok", "fixed_wrong", "local_exact_ok", "local_fixed_wrong"]);
+    let got = check_fns(EDITION, TEXT, &["exact_ok", "fixed_wrong", "local_exact_ok", "local_fixed_wrong"]);
     expect("multiline head anon line/column", &got, &[true, false, true, false]);
 }
 
@@ -657,7 +658,7 @@ fn call_ok() { ok_fn() }
 fn call_bad() { bad_fn() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["call_ok", "call_bad"]);
+    let got = check_fns(EDITION, TEXT, &["call_ok", "call_bad"]);
     expect("body-free fn where const block", &got, &[true, false]);
 }
 
@@ -731,7 +732,7 @@ fn inherent_ok() { need_inherent_ok::<S>() }
 fn inherent_bad() { need_inherent_bad::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["qpath_ok", "qpath_bad", "inherent_ok", "inherent_bad"]);
+    let got = check_fns(EDITION, TEXT, &["qpath_ok", "qpath_bad", "inherent_ok", "inherent_bad"]);
     expect("head anon const across substitution", &got, &[true, false, true, false]);
 }
 
@@ -768,13 +769,13 @@ fn main() {}
         let alloc = test_alloc();
         let tc = open_toolchain();
         let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+        let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
         let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let impl_key = names
             .krate(0)
@@ -782,7 +783,7 @@ fn main() {}
             .impls
             .iter()
             .find(|i| i.header.contains("line!()"))
-            .expect("impl Check<{ line!() }> for S")
+            .must("impl Check<{ line!() }> for S")
             .key;
         let prepared = Prepares::new_in(blaze_own::testing::bump());
         let mut evaluator = StoreConsts { names: &names, index: &front.index, prepared };
@@ -812,8 +813,8 @@ fn main() {}
     assert_ne!(consts_before[0].0, consts_after[0].0, "inserting a blank line must change the cached head anon const key");
     assert_ne!(meaning_before, meaning_after, "frozen impl head meaning must reflect the new line number");
 
-    expect("before blank line", &check_fns(BEFORE, &["at_3", "at_4"]), &[true, false]);
-    expect("after blank line", &check_fns(AFTER, &["at_3", "at_4"]), &[false, true]);
+    expect("before blank line", &check_fns(EDITION, BEFORE, &["at_3", "at_4"]), &[true, false]);
+    expect("after blank line", &check_fns(EDITION, AFTER, &["at_3", "at_4"]), &[false, true]);
 }
 
 /// Round 3 P1 #1: moving an unchanged module across `#[path = "..."]` files keeps the enclosing
@@ -821,7 +822,7 @@ fn main() {}
 /// anonymous constant key so `file!().len()` produces distinct keys, bits, and frozen meanings.
 #[test]
 fn moving_module_across_path_files_invalidates_file_macro_head_const_key() {
-    use blaze_ladder::front2::body_host::BodySources;
+    use blaze_ladder::front2::body_host::{BodySources, CrateInputs, HashedEnvironment};
     use blaze_ladder::front2::consts::ConstFail;
     use blaze_ladder::front2::heads::Want;
     use blaze_ladder::front2::keys::Keys;
@@ -833,6 +834,9 @@ fn moving_module_across_path_files_invalidates_file_macro_head_const_key() {
         fn read(&self, _: usize, _: &str) -> Option<&str> { None }
         fn read_data(&self, _: usize, _: &str, _: &str) -> Option<&[u8]> { None }
         fn env(&self, _: usize, _: &str) -> Result<Option<&str>, blaze_expand::HostError> { Ok(None) }
+        fn code_environment(&self, _: usize, inputs: &mut CrateInputs) -> Option<HashedEnvironment> {
+            Some(inputs.environment_inventory(core::iter::empty(), core::iter::empty()))
+        }
         fn folder(&self, _: usize) -> Option<&str> { None }
         fn shown_file<'b>(&self, _: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_ladder::Covariant<'b, blaze_own::cap::String>> {
             Some(with alloc = alloc { blaze_ladder::Covariant::new(blaze_own::cap::String::from_str(path), alloc) })
@@ -872,7 +876,7 @@ impl Check<{ file!().len() }> for S {}
             ("/hello-world/src/main.rs".to_string(), root_text.clone()),
             (format!("/hello-world/src/{mod_file}"), MOD_TEXT.to_string()),
         ];
-        let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+        let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
         let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
@@ -882,7 +886,7 @@ impl Check<{ file!().len() }> for S {}
             SourceFile { path: "src/main.rs", text: root_text.as_str() },
             SourceFile { path: mod_path.as_str(), text: MOD_TEXT },
         ];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let impl_key = names
             .krate(0)
@@ -890,7 +894,7 @@ impl Check<{ file!().len() }> for S {}
             .impls
             .iter()
             .find(|i| i.header.contains("file!().len()"))
-            .expect("impl Check<{ file!().len() }> for S")
+            .must("impl Check<{ file!().len() }> for S")
             .key;
         let prepared = Prepares::new_in(blaze_own::testing::bump());
         let mut evaluator = SourcedEval {
@@ -921,7 +925,7 @@ impl Check<{ file!().len() }> for S {}
     assert_ne!(consts_short[0].0, consts_long[0].0, "different shown filenames must produce distinct head anon const keys");
     assert_eq!(
         consts_long[0].1 - consts_short[0].1,
-        ("much_longer_file.rs".len() - "a.rs".len()) as u128,
+        u128::try_from("much_longer_file.rs".len() - "a.rs".len()).must("filename length delta"),
         "evaluated file!().len() must reflect the exact filename length delta"
     );
     assert_ne!(meaning_short, meaning_long, "frozen impl head meaning must reflect the new file!().len()");
@@ -1001,6 +1005,7 @@ fn check_inherent_fn_ok() { S::inherent_fn() }
 fn main() {}
 ";
     let got = check_fns(
+        EDITION,
         TEXT,
         &[
             "check_assoc_ty_ok",
@@ -1080,6 +1085,7 @@ fn trait_ok(s: &S) { s.ping() }
 fn main() {}
 ";
     let got = check_fns(
+        EDITION,
         TEXT,
         &[
             "alias_ok",
@@ -1120,25 +1126,25 @@ fn ok_len() -> [u8; DEF_N] { [0u8; 2] }
 fn bad_len() -> [u8; DEF_N] { [0u8; 3] }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_len", "bad_len"]);
+    let got = check_fns(EDITION, TEXT, &["ok_len", "bad_len"]);
     expect("nominal field default const block", &got, &[true, false]);
 
     // Also verify the frozen/seeded store path (`ensure_field_default_head_anon`).
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let opts = names::path(&names, names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Opts"] }, alloc)
         .unwrap_or_else(|e| panic!("Opts: {e}"))
         .whole(1)
-        .expect("Opts key")
+        .must("Opts key")
         .key;
     let sized = front.index.lang("sized");
     let mut maker = Store::new(sized, &frame, alloc);
@@ -1149,7 +1155,7 @@ fn main() {}
     let mut seeded = Store::new(sized, &frame, alloc);
     let mut seeded_keys = Keys::new();
     file_frozen(&names, Want::Adt(opts), frozen, &seeded, &seeded_keys, alloc).unwrap_or_else(|e| panic!("file_frozen Opts: {e}"));
-    let dk = seeded.field_defaults.get(&checker_of(opts)).expect("field_defaults")[0].expect("first default key");
+    let dk = seeded.field_defaults.get(&checker_of(opts)).must("field_defaults")[0].must("first default key");
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let (mut buckets, mut consts) = (None, Consts::default());
     let mut r = Records { names: &names, index: &front.index, store: &mut seeded, keys: &mut seeded_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
@@ -1192,7 +1198,7 @@ fn ok_holds() { need_ok::<S>() }
 fn false_rejected() { need_false::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_holds", "false_rejected"]);
+    let got = check_fns(EDITION, TEXT, &["ok_holds", "false_rejected"]);
     expect("where const local enum", &got, &[true, false]);
 }
 
@@ -1233,13 +1239,13 @@ fn main() {}
         let alloc = test_alloc();
         let tc = open_toolchain();
         let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+        let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
         let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let impl_key = names
             .krate(0)
@@ -1247,7 +1253,7 @@ fn main() {}
             .impls
             .iter()
             .find(|i| i.header.contains("column!()"))
-            .expect("impl Check<{ ... column!() }> for S")
+            .must("impl Check<{ ... column!() }> for S")
             .key;
         let prepared = Prepares::new_in(blaze_own::testing::bump());
         let mut evaluator = StoreConsts { names: &names, index: &front.index, prepared };
@@ -1272,8 +1278,8 @@ fn main() {}
     assert_eq!(key_qpath, key_lit, "enclosing impl key is identical");
     // `consts_qpath` has both the `<A as Value>::N` leaf (10) and the head anon const (10 + 39 = 49);
     // `consts_lit` has only the head anon const (10 + 31 = 41).
-    let &(anon_qpath_key, anon_qpath_val) = consts_qpath.iter().find(|&&(_, v)| v > 10).expect("qpath head anon const");
-    let &(anon_lit_key, anon_lit_val) = consts_lit.iter().find(|&&(_, v)| v > 10).expect("literal head anon const");
+    let &(anon_qpath_key, anon_qpath_val) = consts_qpath.iter().find(|&&(_, v)| v > 10).must("qpath head anon const");
+    let &(anon_lit_key, anon_lit_val) = consts_lit.iter().find(|&&(_, v)| v > 10).must("literal head anon const");
     assert_eq!(anon_qpath_val, 10 + 39, "qpath column!() must report original column 39");
     assert_eq!(anon_lit_val, 10 + 31, "literal column!() must report column 31");
     assert_ne!(anon_qpath_key, anon_lit_key, "replacing substituted leaf with its literal must invalidate the head anon const key");
@@ -1313,9 +1319,9 @@ fn ok_holds() { need_ok::<S>() }
 fn main() {}
 ";
 
-    let got_5 = check_fns(ON_LINE_5, &["ok_holds"]);
+    let got_5 = check_fns(EDITION, ON_LINE_5, &["ok_holds"]);
     expect("where const line 5", &got_5, &[true]);
-    let got_6 = check_fns(ON_LINE_6, &["ok_holds"]);
+    let got_6 = check_fns(EDITION, ON_LINE_6, &["ok_holds"]);
     expect("where const line 6", &got_6, &[false]);
 
     // Also verify persisted `PClause::Const` keys differ and frozen/seeded reconstruction matches.
@@ -1323,13 +1329,13 @@ fn main() {}
         let alloc = test_alloc();
         let tc = open_toolchain();
         let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+        let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
         let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
         let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
         let impl_key = names
             .krate(0)
@@ -1337,7 +1343,7 @@ fn main() {}
             .impls
             .iter()
             .find(|i| i.header.contains("LineEnum"))
-            .expect("impl OkTr for S")
+            .must("impl OkTr for S")
             .key;
         let sized = front.index.lang("sized");
         let mut maker = Store::new(sized, &frame, alloc);
@@ -1351,14 +1357,14 @@ fn main() {}
         let cond_key = seeded
             .preds
             .get(&checker_of(impl_key))
-            .expect("seeded impl preds")
+            .must("seeded impl preds")
             .clauses
             .iter()
             .find_map(|c| {
                 let PClause::Const { cond, .. } = *c else { return None };
                 Some(cond)
             })
-            .expect("PClause::Const");
+            .must("PClause::Const");
         let prepared = Prepares::new_in(blaze_own::testing::bump());
         let (mut buckets, mut consts) = (None, Consts::default());
         let mut r = Records { names: &names, index: &front.index, store: &mut seeded, keys: &mut seeded_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
@@ -1397,18 +1403,18 @@ fn main() {}
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let cfg = names::path(&names, names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Config"] }, alloc)
         .unwrap_or_else(|e| panic!("Config: {e}"))
         .whole(1)
-        .expect("Config key")
+        .must("Config key")
         .key;
     let sized = front.index.lang("sized");
 
@@ -1417,11 +1423,11 @@ fn main() {}
     let mut maker_keys = Keys::new();
     maker.ensure(&names, &mut maker_keys, Want::Head(cfg)).unwrap_or_else(|e| panic!("ensure Config: {e}"));
     let schema = RecordSchema::of_sorted_names(&[Name::of("n")]);
-    let (_, cfg_ty) = maker.maps.aliases.get(&cfg).and_then(|x| *x).expect("Config alias");
+    let (_, cfg_ty) = maker.maps.aliases.get(&cfg).and_then(|x| *x).must("Config alias");
     let cfg_tag = maker.tys.view().record_defaults_tag(cfg_ty);
     assert_ne!(cfg_tag, 0, "Config structural record must carry a non-zero defaults tag");
     let rk = schema.scoped_defaults_key(cfg_tag);
-    let dk = maker.field_defaults.get(&rk).expect("record field_defaults")[0].expect("first record default key");
+    let dk = maker.field_defaults.get(&rk).must("record field_defaults")[0].must("first record default key");
     let encoded_dk = {
         let head_ref = head_record::from_store(&maker, HeadAt::Fn(dk)).unwrap_or_else(|e| panic!("from_store dk: {e}"));
         head_record::encode(head_ref, maker.tys.view(), alloc).unwrap_or_else(|e| panic!("encode dk: {e}"))
@@ -1445,7 +1451,7 @@ fn main() {}
     seeded
         .file_heads(Want::Head(cfg), [(HeadAt::Fn(dk), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads dk: {e}"));
-    seeded.field_defaults.insert(rk, blaze_own::Vec::from_array_in([Some(dk)], alloc));
+    seeded.field_defaults.insert(rk, blaze_ladder::Covariant::from_slice_in(&[Some(dk)], alloc)).must("seed field defaults");
     let (mut buckets, mut consts) = (None, Consts::default());
     let mut r = Records { names: &names, index: &front.index, store: &mut seeded, keys: &mut seeded_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
     let val = consts.value(&mut r, prepared, dk).unwrap_or_else(|e| panic!("eval seeded structural record default: {e}"));
@@ -1525,13 +1531,13 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd"), proc_macro: at("proc_macro") };
     let dep_at = crates.len();
     let user_deps: [(&str, usize); 1] = [("dep", dep_at)];
@@ -1552,7 +1558,7 @@ fn main() {}
     let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
 
@@ -1567,7 +1573,8 @@ fn main() {}
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {
@@ -1597,7 +1604,7 @@ fn main() {}
     let opts = names::path(&names, names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["MacroOpts"] }, alloc)
         .unwrap_or_else(|e| panic!("MacroOpts: {e}"))
         .whole(1)
-        .expect("MacroOpts key")
+        .must("MacroOpts key")
         .key;
     let impl_key = names
         .krate(0)
@@ -1605,7 +1612,7 @@ fn main() {}
         .impls
         .iter()
         .find(|i| i.header.contains("MacroWhereEnum"))
-        .expect("impl CheckTr for MacroS")
+        .must("impl CheckTr for MacroS")
         .key;
     let mut maker = Store::new(sized, &frame, alloc);
     let mut maker_keys = Keys::new();
@@ -1616,20 +1623,20 @@ fn main() {}
 
     let mut seeded = Store::new(sized, &frame, alloc);
     let mut seeded_keys = Keys::new();
-    file_frozen(&names, Want::Adt(opts), FrozenHead::read(&opts_bytes).expect("read MacroOpts"), &seeded, &seeded_keys, alloc).unwrap_or_else(|e| panic!("file_frozen MacroOpts: {e}"));
-    file_frozen(&names, Want::Impl(impl_key), FrozenHead::read(&impl_bytes).expect("read MacroS impl"), &seeded, &seeded_keys, alloc).unwrap_or_else(|e| panic!("file_frozen MacroS impl: {e}"));
-    let dk = seeded.field_defaults.get(&checker_of(opts)).expect("MacroOpts defaults")[0].expect("MacroOpts.n default");
+    file_frozen(&names, Want::Adt(opts), FrozenHead::read(&opts_bytes).must("read MacroOpts"), &seeded, &seeded_keys, alloc).unwrap_or_else(|e| panic!("file_frozen MacroOpts: {e}"));
+    file_frozen(&names, Want::Impl(impl_key), FrozenHead::read(&impl_bytes).must("read MacroS impl"), &seeded, &seeded_keys, alloc).unwrap_or_else(|e| panic!("file_frozen MacroS impl: {e}"));
+    let dk = seeded.field_defaults.get(&checker_of(opts)).must("MacroOpts defaults")[0].must("MacroOpts.n default");
     let cond_key = seeded
         .preds
         .get(&checker_of(impl_key))
-        .expect("MacroS impl preds")
+        .must("MacroS impl preds")
         .clauses
         .iter()
         .find_map(|c| {
             let PClause::Const { cond, .. } = *c else { return None };
             Some(cond)
         })
-        .expect("MacroS where const");
+        .must("MacroS where const");
     let (mut buckets, mut consts) = (None, Consts::default());
     let mut r = Records { names: &names, index: &front.index, store: &mut seeded, keys: &mut seeded_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
     let def_val = consts.value(&mut r, prepared, dk).unwrap_or_else(|e| panic!("eval frozen MacroOpts.n: {e}"));
@@ -1700,13 +1707,13 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd"), proc_macro: at("proc_macro") };
     let dep_at = crates.len();
     let user_deps: [(&str, usize); 1] = [("dep", dep_at)];
@@ -1727,7 +1734,7 @@ fn main() {}
     let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
@@ -1739,7 +1746,8 @@ fn main() {}
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {
@@ -1819,7 +1827,7 @@ fn bad_local_static() -> &'static [u8; 3] {
 }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_outer", "bad_local_fn", "bad_local_const", "bad_local_static"]);
+    let got = check_fns(EDITION, TEXT, &["ok_outer", "bad_local_fn", "bad_local_const", "bad_local_static"]);
     expect("local fn/const/static head const blocks", &got, &[true, false, false, false]);
 }
 
@@ -1886,7 +1894,7 @@ fn main() {}
     let bump = blaze_own::testing::bump();
     let tc: &'static Toolchain = leak(open_toolchain(), alloc);
     let files: &'static [(String, String)] = leak([("/hello-world/src/main.rs".to_string(), TEXT.to_string())], alloc).as_slice();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user: &'static UserCrate<'static> = leak(UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }, alloc);
     let inputs: &'static Inputs<'static> = leak(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}")), alloc);
     let crates = bump.alloc_slice_copy(&inputs.crates());
@@ -1897,8 +1905,8 @@ fn main() {}
     let mut crate_names = Covariant::new(CapVec::new(), alloc);
     for i in 0..solved.crates().len() {
         let k = solved.krate(i);
-        let nb = aligned(&encode_names(blaze_own::Arena::of(bump), k).expect("encode names"), bump);
-        let ib = aligned(&encode_items(k, alloc).expect("encode items"), bump);
+        let nb = aligned(&encode_names(blaze_own::Arena::of(bump), k).must("encode names"), bump);
+        let ib = aligned(&encode_items(k, alloc).must("encode items"), bump);
         with alloc = alloc {
             loaded.push((nb, ib));
             crate_keys.push(k.key);
@@ -1906,21 +1914,21 @@ fn main() {}
         }
     }
     let load: &'static SolvedLoad<'static> = leak(SolvedLoad { solved, records: bump.alloc_slice_copy(&loaded) }, alloc);
-    let rec_frame: &'static blaze_mem::Frame = leak(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("rec frame"), alloc);
+    let rec_frame: &'static blaze_mem::Frame = leak(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("rec frame"), alloc);
     let log: &'static Log<'static> = leak(Log::new(bump.alloc_slice_copy(&crate_names), alloc), alloc);
     let records: &'static SourceRecords<'static> = leak(SourceRecords::new(bump.alloc_slice_copy(&crate_keys), load, log, rec_frame, alloc), alloc);
 
-    let line_impl = solved.krate(0).tables.impls.iter().find(|i| i.header.contains("LineEnum")).expect("line impl").key;
-    let plain_impl = solved.krate(0).tables.impls.iter().find(|i| i.header.contains("PlainTr")).expect("plain impl").key;
+    let line_impl = solved.krate(0).tables.impls.iter().find(|i| i.header.contains("LineEnum")).must("line impl").key;
+    let plain_impl = solved.krate(0).tables.impls.iter().find(|i| i.header.contains("PlainTr")).must("plain impl").key;
     let line_opts = names::path(solved, solved.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["LineOpts"] }, alloc)
         .unwrap_or_else(|e| panic!("LineOpts: {e}"))
         .whole(1)
-        .expect("LineOpts key")
+        .must("LineOpts key")
         .key;
     let prefix = solved.krate(0).key.prefix();
 
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame: &'static blaze_mem::Frame = leak(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"), alloc);
+    let frame: &'static blaze_mem::Frame = leak(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame"), alloc);
     let front = Front2::new(solved, frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let sized = front.index.lang("sized");
 
@@ -1944,7 +1952,7 @@ fn main() {}
             });
             let _ = source.cell(want).unwrap_or_else(|e| panic!("freeze {want:?}: {e}"));
         }
-        with alloc = alloc { results.push(rec.finish().expect("recorder finish")); }
+        with alloc = alloc { results.push(rec.finish().must("recorder finish")); }
     }
 
     let line_impl_reads = &results[0];
@@ -2016,30 +2024,30 @@ fn main() {}
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
     let (mut buckets, mut consts) = (None, Consts::default());
 
-    let impl_key = names.krate(0).tables.impls.iter().find(|i| i.header.contains("impl S")).expect("impl S").key;
+    let impl_key = names.krate(0).tables.impls.iter().find(|i| i.header.contains("impl S")).must("impl S").key;
     let trait_key = names::path(&names, names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Tr"] }, alloc)
         .unwrap_or_else(|e| panic!("Tr: {e}"))
         .whole(1)
-        .expect("Tr key")
+        .must("Tr key")
         .key;
-    store.ensure(&names, &mut front.keys, blaze_ladder::front2::heads::Want::Impl(impl_key)).expect("ensure impl S");
-    store.ensure(&names, &mut front.keys, blaze_ladder::front2::heads::Want::Members(trait_key)).expect("ensure trait Tr");
+    store.ensure(&names, &mut front.keys, blaze_ladder::front2::heads::Want::Impl(impl_key)).must("ensure impl S");
+    store.ensure(&names, &mut front.keys, blaze_ladder::front2::heads::Want::Members(trait_key)).must("ensure trait Tr");
 
-    let impl_ok_k = front.keys.member(blaze_ladder::front2::keys::checker_of(impl_key), blaze_ladder::front2::keys::MemberKind::Fn, "impl_ok").expect("impl_ok key");
-    let impl_bad_k = front.keys.member(blaze_ladder::front2::keys::checker_of(impl_key), blaze_ladder::front2::keys::MemberKind::Fn, "impl_bad").expect("impl_bad key");
-    let trait_ok_k = front.keys.member(blaze_ladder::front2::keys::checker_of(trait_key), blaze_ladder::front2::keys::MemberKind::Fn, "trait_ok").expect("trait_ok key");
+    let impl_ok_k = front.keys.member(blaze_ladder::front2::keys::checker_of(impl_key), blaze_ladder::front2::keys::MemberKind::Fn, "impl_ok").must("impl_ok key");
+    let impl_bad_k = front.keys.member(blaze_ladder::front2::keys::checker_of(impl_key), blaze_ladder::front2::keys::MemberKind::Fn, "impl_bad").must("impl_bad key");
+    let trait_ok_k = front.keys.member(blaze_ladder::front2::keys::checker_of(trait_key), blaze_ladder::front2::keys::MemberKind::Fn, "trait_ok").must("trait_ok key");
 
     let mut got = Covariant::new(CapVec::new(), alloc);
     for &(name, k) in &[("S::impl_ok", impl_ok_k), ("S::impl_bad", impl_bad_k), ("Tr::trait_ok", trait_ok_k)] {
@@ -2115,6 +2123,7 @@ fn default_bad() -> [u8; DEF_N] { [0u8; 3] }
 fn main() {}
 ";
     let got = check_fns(
+        "2024",
         TEXT,
         &["alias_ok", "alias_bad", "tuple_ok", "tuple_bad", "fn_ok", "fn_bad", "default_ok", "default_bad"],
     );
@@ -2182,6 +2191,7 @@ fn cfg_attr_bad() { g([0u8; 2], [0u8; 3]); }
 fn main() {}
 ";
     let got = check_fns(
+        "2024",
         TEXT,
         &[
             "fn_ok", "fn_bad", "struct_ok", "struct_bad", "tuple_ok", "tuple_bad",
@@ -2254,13 +2264,13 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd"), proc_macro: at("proc_macro") };
     let dep_at = crates.len();
     let user_deps: [(&str, usize); 1] = [("dep", dep_at)];
@@ -2281,7 +2291,7 @@ fn main() {}
     let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
@@ -2293,7 +2303,8 @@ fn main() {}
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {
@@ -2347,7 +2358,7 @@ fn tup_ok(t: Tup) -> [u8; 2] { t.0 }
 fn tup_bad(t: Tup) -> [u8; 3] { t.0 }
 fn main() {}
 ";
-    let got = check_fns(text, &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "tup_ok", "tup_bad"]);
+    let got = check_fns("2024", text, &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "tup_ok", "tup_bad"]);
     expect("type macro in head with item-declaring const block", &got, &[true, false, true, false, true, false]);
 }
 
@@ -2367,7 +2378,7 @@ fn ok_def(s: S) -> &'static [u8; 2] { s.0 }
 fn bad_def(s: S) -> &'static [u8; 3] { s.0 }
 fn main() {}
 ";
-    let got = check_fns(text, &["ok_def", "bad_def"]);
+    let got = check_fns(EDITION, text, &["ok_def", "bad_def"]);
     expect("generic default with owned lifetime and item-declaring const block", &got, &[true, false]);
 }
 
@@ -2635,19 +2646,19 @@ fn main() {}
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), TEXT.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let lookup = |ns, segs: &[&str]| {
         names::path(&names, names.root(0), ns, Written { kind: PathKind::Plain, segments: segs }, alloc)
             .unwrap_or_else(|e| panic!("{segs:?}: {e}"))
             .whole(segs.len())
-            .expect("key")
+            .must("key")
             .key
     };
     let rec_a = lookup(Namespace::Types, &["a", "Rec"]);
@@ -2658,17 +2669,17 @@ fn main() {}
     let schema = RecordSchema::of_sorted_names(&[Name::of("n")]);
 
     store.ensure(&names, &mut keys, Want::Head(rec_a)).unwrap_or_else(|e| panic!("ensure a::Rec: {e}"));
-    let (_, ty_a) = store.maps.aliases.get(&rec_a).copied().flatten().expect("a::Rec alias");
+    let (_, ty_a) = store.maps.aliases.get(&rec_a).copied().flatten().must("a::Rec alias");
     let tag_a = store.tys.view().record_defaults_tag(ty_a);
     assert_ne!(tag_a, 0, "a::Rec must carry a non-zero owner-scoped defaults tag");
-    let dk_a = store.field_defaults.get(&schema.scoped_defaults_key(tag_a)).expect("a::Rec record_defaults")[0].expect("a::Rec default key");
+    let dk_a = store.field_defaults.get(&schema.scoped_defaults_key(tag_a)).must("a::Rec record_defaults")[0].must("a::Rec default key");
 
     store.ensure(&names, &mut keys, Want::Head(rec_b)).unwrap_or_else(|e| panic!("ensure b::Rec: {e}"));
-    let (_, ty_b) = store.maps.aliases.get(&rec_b).copied().flatten().expect("b::Rec alias");
+    let (_, ty_b) = store.maps.aliases.get(&rec_b).copied().flatten().must("b::Rec alias");
     let tag_b = store.tys.view().record_defaults_tag(ty_b);
     assert_ne!(tag_b, 0, "b::Rec must carry a non-zero owner-scoped defaults tag");
     assert_ne!(tag_a, tag_b, "a::Rec and b::Rec must carry distinct owner-scoped defaults tags");
-    let dk_b = store.field_defaults.get(&schema.scoped_defaults_key(tag_b)).expect("b::Rec record_defaults")[0].expect("b::Rec default key");
+    let dk_b = store.field_defaults.get(&schema.scoped_defaults_key(tag_b)).must("b::Rec record_defaults")[0].must("b::Rec default key");
 
     assert_ne!(dk_a, dk_b, "identical structural-record default text in distinct modules must produce distinct keys");
 
@@ -2849,7 +2860,7 @@ fn ok_len() -> parent::inner::Arr { [0u8; 2] }
 fn wrong_inner_len() -> parent::inner::Arr { [0u8; 99] }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_len", "wrong_inner_len"]);
+    let got = check_fns("2024", TEXT, &["ok_len", "wrong_inner_len"]);
     expect("super::make_len!() in inner module", &got, &[true, false]);
 }
 
@@ -2881,7 +2892,7 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let files_before = [("/hello-world/src/main.rs".to_string(), BEFORE.to_string())];
     let user_before = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files_before, edition, panic: blaze_build::Panic::Unwind };
     let inputs_before = Inputs::new(&user_before, &tc).unwrap_or_else(|e| panic!("crates before: {e}"));
@@ -2893,14 +2904,14 @@ fn main() {}
     let inputs_after = Inputs::new(&user_after, &tc).unwrap_or_else(|e| panic!("crates after: {e}"));
     let crates_after = inputs_after.crates();
     let names_after = inputs_after.resolve(&crates_after, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve after: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let front_before = Front2::new(&names_before, &frame, &[SourceFile { path: "src/main.rs", text: BEFORE }], alloc).unwrap_or_else(|e| panic!("front before: {e}"));
     let front_after = Front2::new(&names_after, &frame, &[SourceFile { path: "src/main.rs", text: AFTER }], alloc).unwrap_or_else(|e| panic!("front after: {e}"));
     let find_opts = |names: &blaze_scope::resolve::Names<'_>| {
         names::path(names, names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Opts"] }, alloc)
             .unwrap_or_else(|e| panic!("Opts: {e}"))
             .whole(1)
-            .expect("Opts key")
+            .must("Opts key")
             .key
     };
     let opts_before = find_opts(&names_before);
@@ -2911,7 +2922,7 @@ fn main() {}
     let mut maker = Store::new(sized, &frame, alloc);
     let mut maker_keys = Keys::new();
     maker.ensure(&names_before, &mut maker_keys, Want::Adt(opts_before)).unwrap_or_else(|e| panic!("ensure before: {e}"));
-    let dk_before = maker.field_defaults.get(&checker_of(opts_before)).expect("defaults before")[0].expect("dk_before");
+    let dk_before = maker.field_defaults.get(&checker_of(opts_before)).must("defaults before")[0].must("dk_before");
     let frozen_bytes = export(&names_before, &maker_keys, &mut maker, Want::Adt(opts_before), Plant::None, alloc).unwrap_or_else(|e| panic!("export before: {e}"));
     let encoded_dk = {
         let head_ref = head_record::from_store(&maker, HeadAt::Fn(dk_before)).unwrap_or_else(|e| panic!("from_store dk_before: {e}"));
@@ -2943,7 +2954,7 @@ fn main() {}
     direct
         .file_heads(Want::Adt(opts_after), [(HeadAt::Fn(dk_before), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads: {e}"));
-    direct.field_defaults.insert(checker_of(opts_after), blaze_own::Vec::from_array_in([Some(dk_before)], alloc));
+    direct.field_defaults.insert(checker_of(opts_after), blaze_ladder::Covariant::from_slice_in(&[Some(dk_before)], alloc)).must("seed field defaults");
     assert!(
         blaze_ladder::front2::body::lower_member(&names_after, prepared, &mut direct_keys, &mut direct, dk_before).is_err(),
         "lower_member must refuse stale field default key after blank-line shift"
@@ -2953,7 +2964,7 @@ fn main() {}
     let mut fresh = Store::new(front_after.index.lang("sized"), &frame, alloc);
     let mut fresh_keys = Keys::new();
     fresh.ensure(&names_after, &mut fresh_keys, Want::Adt(opts_after)).unwrap_or_else(|e| panic!("ensure after: {e}"));
-    let dk_after = fresh.field_defaults.get(&checker_of(opts_after)).expect("defaults after")[0].expect("dk_after");
+    let dk_after = fresh.field_defaults.get(&checker_of(opts_after)).must("defaults after")[0].must("dk_after");
     assert_ne!(dk_before, dk_after, "shifted line must produce a distinct field default key");
     let (mut buckets, mut consts) = (None, Consts::default());
     let mut r = Records { names: &names_after, index: &front_after.index, store: &mut fresh, keys: &mut fresh_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
@@ -3030,13 +3041,13 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd"), proc_macro: at("proc_macro") };
     let dep_at = crates.len();
     let user_deps: [(&str, usize); 1] = [("dep", dep_at)];
@@ -3057,7 +3068,7 @@ fn main() {}
     let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
@@ -3069,7 +3080,8 @@ fn main() {}
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {
@@ -3227,13 +3239,13 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).must("few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd"), proc_macro: at("proc_macro") };
     let dep_at = crates.len();
     let user_deps: [(&str, usize); 1] = [("dep", dep_at)];
@@ -3254,7 +3266,7 @@ fn main() {}
     let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
     let names = resolve_crates(&crates, sysroot, &texts, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
@@ -3282,7 +3294,8 @@ fn main() {}
         let mut lens = 0;
         let outcome = loop {
             match lower_fn(&names, prepared, &mut front.keys, &mut store, k) {
-                Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().must("matched a missing constant");
                     lens += 1;
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     if let Err(e) = eval_len(&mut records, c) {

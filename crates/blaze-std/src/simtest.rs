@@ -119,7 +119,10 @@ where
     }
 
     fn with_sim<T>(&mut self, f: impl FnOnce(&mut Sim) -> T) -> T {
-        self.io.with_sim(f).expect("a bstd::test's world is Io::sim's: simulated")
+        match self.io.with_sim(f) {
+            Some(value) => value,
+            None => panic!("bstd::test requires a simulated world"),
+        }
     }
 }
 
@@ -186,6 +189,8 @@ where
 ///
 /// A whole `io: Io` after `cx` is refused here, naming the parameters to write; a whole `Io`
 /// anywhere else is refused at its type (`Io` is no `Grant`, D104).
+///
+/// Legacy transition for simulation tests. Use `#[blaze::test]` for new tests.
 #[macro_export]
 macro_rules! test {
     // The whole world is no parameter (D109): refused with what to write.
@@ -215,7 +220,7 @@ macro_rules! test {
             const PARAMS: &[$crate::grant::Param] =
                 &$crate::test::grants::<{ $crate::test::grant_count(SLOTS) }>(SLOTS);
             const SETUP: $crate::test::Setup =
-                $crate::__test_setup!(@ $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
+                $crate::test!(@setup $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
             $crate::test::Planned::of(&SETUP, PARAMS).drawing(&SETUP, $crate::test::drawn(SLOTS))
         };
         $(#[$meta])*
@@ -229,7 +234,7 @@ macro_rules! test {
             /// The test's manifest: what it takes, as data in the test binary.
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS);
             const SETUP_VALUE: $crate::test::Setup =
-                $crate::__test_setup!(@ $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
+                $crate::test!(@setup $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
             /// What its grants start with, its seed and its faults left out: data in the binary.
             static SETUP: $crate::test::Setup = SETUP_VALUE;
             const PLANNED: $crate::test::Planned =
@@ -243,8 +248,70 @@ macro_rules! test {
                     setup: &SETUP,
                     planned: PLANNED,
                 },
-                $crate::__test_body!($cx : $cxty $(, $param : $ty)* ; $(-> $returns)? $body),
+                $crate::test!(@body $cx : $cxty $(, $param : $ty)* ; $(-> $returns)? $body),
             )
+        }
+    };
+    // Consume one setup argument at a time, in any order.
+    (@setup $s:expr ;) => { $s };
+    (@setup $s:expr ; cases = $n:literal $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.cases($n) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; kept $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.kept(
+            ::core::include_str!(::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/sim-kept.tapes")),
+            ::core::env!("CARGO_PKG_NAME"),
+        ) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; real $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.real() ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; seed = $seed:literal $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.seed($seed) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; without($($fault:ident),+ $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s $(.without($crate::test::Fault::$fault))+ ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; env($($var:ident = $value:literal),* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.env(&[$($crate::test::Var::new(::core::stringify!($var), $value)),*]) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; args($($arg:literal),* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.args(&[$($arg),*]) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; input = $bytes:expr $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.input($bytes) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; $grant:ident = files($($path:literal => $content:expr),* $(,)?) $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.files(::core::stringify!($grant), &[$($crate::test::File::new($path, $content)),*]) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; $grant:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.net(::core::stringify!($grant), $at, false) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; $grant:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
+        $crate::test!(@setup $s.net(::core::stringify!($grant), $at, true) ; $($($rest)*)?)
+    };
+    (@setup $s:expr ; $($other:tt)*) => {
+        ::core::compile_error!(::core::concat!(
+            "bstd::test: an argument it does not take: `", ::core::stringify!($($other)*),
+            "`; it takes `seed = N`, `without(IoFailures, Delays, Crashes)`, `real`, `cases = N`, `kept`, ",
+            "`<dir> = files(\"path\" => b\"..\", ..)`, `<net> = connect(\"host:port\")` or `listen(..)`, ",
+            "`env(NAME = \"value\", ..)`, `args(\"..\", ..)`, `input = b\"..\"`"
+        ))
+    };
+    // Check all grants before drawing values. A fresh closure infers each start's frame.
+    (@body $cx:tt : $cxty:ty $(, $p:tt : $ty:ty)* ; $(-> $ret:ty)? $body:block) => {
+        move |given: &mut $crate::grant::Given<'_>, draws: &$crate::test::Draws<'_>| {
+            let checking = given.checking();
+            $( let checking = <$ty as $crate::test::Param<'_>>::check(checking, ::core::stringify!($p)); )*
+            let filled = checking.filled()?;
+            let cx = filled.cx();
+            let making = $crate::test::Making::new(cx, draws);
+            let $crate::main!(@made $($p),*) = filled.hand_out();
+            let test = |$cx: $cxty $(, $p: $ty)*| $(-> $ret)? { $body };
+            ::core::result::Result::Ok(test(
+                cx
+                $(, <$ty as $crate::test::Param<'_>>::make(&making, $p, ::core::stringify!($p)))*
+            ))
         }
     };
 }

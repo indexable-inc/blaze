@@ -1,7 +1,7 @@
 //! The missing-library reply is a completed pkg-config observation. libusb1-sys can use it
 //! to select its vendored implementation and its engine record can then certify a no-op.
 
-use super::*;
+use super::{Cx, Io, Limits, SimWorld, write};
 
 mod executor;
 
@@ -213,7 +213,12 @@ fn incomplete_or_mismatched_pkg_config_observations_stay_unkept() {
 
 #[cfg(unix)]
 mod searched_tool {
-    use super::*;
+    use super::super::{BUDGET, TASK_FRAME, engine_check};
+    use super::{
+        AtomicU32, Cx, FactPins, Io, KeptReads, Limits, Ordering, OutputLimits, Outputs,
+        PooledScript, RanAs, Read, ReadList, ReadsPlant, SUBJECT, ScriptRunner, SimWorld,
+        SpawnSetting, admit_reads, libusb_probe, outputs_record, pins, with_runner, write,
+    };
     use blaze_proc_macro::native_facts;
     use blaze_proc_macro::script_sandbox::{RealRoot, Tree, TreeRead, dir_tree};
     use std::fs;

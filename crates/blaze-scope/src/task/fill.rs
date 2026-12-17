@@ -7,7 +7,9 @@ use blaze_own::{Alloc, Arena};
 use crate::guarded::GuardedVec;
 use blaze_zir::{Extensions, file_items::{Bodies, Outline, outline_with_defaults}};
 
-/// Runs `f` for each index below `n`, the results in index order: serially, or across threads.
+/// Runs `f` for each index below `n` and appends results in index order.
+/// Neither the captures nor the results have thread bounds. Drivers must
+/// keep both on the calling thread. Typed hooks can distribute independent work.
 pub trait Par {
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>);
 
@@ -177,19 +179,35 @@ impl Scratch {
 
     /// `work`'s answer, its working memory in `hook`'s scratch (reset once it returns), or in
     /// `home` when the hook kept none ([`Scratch::Kept`]). What `work` returns holds nothing of
-    /// the scratch: its type names no lifetime of it. A hook that says [`Scratch::Reset`]
-    /// without running `work` broke its contract: a bug that fails this job (rule 20).
+    /// the scratch: its type names no lifetime of it. Use the result itself to decide
+    /// whether work ran, so even a hook that skips or repeats the callback runs it once.
     pub fn run<T>(hook: ScratchHook<'_>, home: Arena<'_>, mut work: impl FnMut(Arena<'_>) -> T) -> T {
         let mut out = None;
-        let mut step = |scratch: Arena<'_>| out = Some(work(scratch));
-        if hook(&mut step) == Scratch::Kept {
-            step(home);
-        }
+        hook(&mut |scratch| {
+            if out.is_none() {
+                out = Some(work(scratch));
+            }
+        });
         match out {
             Some(answer) => answer,
-            None => panic!("a scratch hook said Reset without running its work (blaze-scope task/fill.rs `Scratch::run`)"),
+            None => work(home),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_work_runs_once_even_if_the_hook_misreports_it() {
+    let home = blaze_own::testing::arena();
+    let mut calls = 0;
+    Scratch::run(&|_| Scratch::Reset, home, |_| calls += 1);
+    assert_eq!(calls, 1);
+    Scratch::run(&|step| {
+        step(home);
+        step(home);
+        Scratch::Kept
+    }, home, |_| calls += 1);
+    assert_eq!(calls, 2);
 }
 
 /// The stretches of one crate's solve finer than a [`Stage`] ([`Par::names_part`]), in the
@@ -258,7 +276,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// Every stage, in [`Stage`]'s order: `ALL[s as usize] == s`.
+    /// Every stage in discriminant order.
     pub const ALL: [Stage; 14] = [
         Stage::Try,
         Stage::Files,
@@ -323,7 +341,7 @@ pub enum ExpandPart {
 }
 
 impl ExpandPart {
-    /// Every part, in [`ExpandPart`]'s order: `ALL[p as usize] == p`.
+    /// Every part in discriminant order.
     pub const ALL: [ExpandPart; 18] = [
         ExpandPart::Find,
         ExpandPart::Kept,

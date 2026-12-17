@@ -1,13 +1,6 @@
-//! Shared `#![no_std]`, `#![forbid(unsafe_code)]` support primitives for lean core `blaze`
-//! and its `git`-style sibling tool binaries (`blaze-prove`, `blaze-repl`, `blaze-mcp`,
-//! `blaze-codemod`, `blaze-deploy`).
-//!
-//! One canonical home (Rule 30, zero copy-paste duplication):
-//! - [`guarded`]: lifetime-covariant RAII guards and formatting helpers over `blaze_own::cap::*`
-//! - [`checkout`]: checkout directory argument normalization (`Checkout::Here` / `Checkout::Under`)
-//! - [`cli_util`]: edge environment variable readers, usage-text formatting, `--color` parser
-//! - [`sibling`]: pure sans-IO sibling tool descriptor, candidate path resolver, `MissingTool`
-//!   error, `FixBox` renderer, and argv normalizers
+//! Shared runtime for core Blaze and sibling binaries. The host boundary in [`entry`]
+//! normalizes direct and forwarded arguments, invokes the common CLI parser, and
+//! carries each tool's own error type. [`sibling`] plans binary lookup without IO.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -15,10 +8,23 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod checkout;
 pub mod cli_util;
 pub mod guarded;
 pub mod sibling;
+
+#[cfg(feature = "auth")]
+pub mod auth;
+pub mod entry;
+pub mod env_files;
+pub mod home;
+#[cfg(feature = "monitor")]
+pub mod monitor;
+#[cfg(feature = "pkg-index")]
+pub mod pkg_index;
+
+/// The release stamped for the CLI and its sibling tools.
+pub const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
+    Some(version) => version,
+    None => include_str!("../../blaze-cli/RELEASE"),
+};

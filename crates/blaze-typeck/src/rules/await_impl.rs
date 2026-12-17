@@ -32,18 +32,19 @@
 //!   a crate, so this is a world that is already wrong, never a choice to make).
 
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ItemKey, LangItem, Name};
 use crate::machine::{Lower, Machine};
 use crate::portable::PNode;
 use crate::ty::{Cause, Goal, Obligation, TyList, TypeCtx};
 use crate::world::{ImplPolarity, Shape, World};
 
-/// The impls of `IntoFuture` that hold at one `.await`'s operand: the first, and how many.
+/// Only a unique applicable impl can supply the callee.
 #[derive(Clone, Copy)]
-struct Holding {
-    first: Option<ItemKey>,
-    n: u32,
+enum Holding {
+    None,
+    Unique(ItemKey),
+    Ambiguous,
 }
 
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
@@ -59,22 +60,22 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(());
         }
         for i in 0..self.awaited.len() {
-            let e = self.awaited[i].0;
+            let e = self.awaited.get(i).ok_or(CheckError::Limit(Limit::Table))?.0;
+            let malformed = CheckError::Malformed(Malformed::Expr(e));
             // `expr_await` pushes the callee with the row: none is a body already in error.
             let Some(j) = self.first_callee_row(e) else { continue };
-            let args = self.callees[j].2;
+            let args = self.callees.get(j).ok_or(malformed)?.2;
             if self.ty.list_len(args) == 0 || self.ty.list_has_infer(args) {
                 continue;
             }
             let t = self.ty.list_get(args, 0);
             let t = self.ty.resolve(t)?;
             let Some(shape) = self.shape(t) else { continue };
-            let h = self.holding_into_future(tr, shape, args)?;
-            match (h.n, h.first) {
-                (1, Some(imp)) => {
+            match self.holding_into_future(tr, shape, args)? {
+                Holding::Unique(imp) => {
                     let Some(iargs) = self.instantiate_impl_at(imp, tr, args)? else {
                         // It matched in the probe: the same unification cannot fail outside it.
-                        return Err(crate::error::CheckError::Malformed(crate::error::Malformed::Expr(e)).into());
+                        return Err(malformed.into());
                     };
                     let mut indexed = self.projected.len();
                     let mut seen = blaze_hash::HashSet::new_in(self.alloc);
@@ -87,12 +88,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     // otherwise record `T: IntoFuture` as a bound row so `call_selections(e)`
                     // still carries the selected impl.
                     let sig_returns_into_future = match assoc {
-                        Some(a) => self.reads.fn_sig(a.item)?.is_some_and(|sig| {
-                            matches!(
-                                sig.types.node(sig.output),
-                                Ok(PNode::Alias { trait_, name, .. }) if trait_ == tr && name == Name::of("IntoFuture")
-                            )
-                        }),
+                        Some(a) => match self.reads.fn_sig(a.item)? {
+                            Some(sig) => matches!(
+                                sig.types.node(sig.output)?,
+                                PNode::Alias { trait_, name, .. } if trait_ == tr && name == Name::of("IntoFuture")
+                            ),
+                            None => false,
+                        },
                         None => false,
                     };
                     let into_future_name = sig_returns_into_future.then_some(Name::of("IntoFuture"));
@@ -113,7 +115,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         if let Some(goal) = self.clause_goal(wc.types, *c, iargs, Cause::Expr(e))? {
                             // Lowering can add projections of its own. Index each new
                             // row once, including the callee and prior explicit goals.
-                            for &(pe, ptr, name, args) in &self.projected[indexed..] {
+                            for &(pe, ptr, name, args) in self.projected.get(indexed..).ok_or(malformed)? {
                                 if pe == e {
                                     seen.insert((ptr, None, args));
                                     if name.is_some() {
@@ -139,11 +141,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         }
                     }
                     if let Some(a) = assoc {
-                        self.callees[j] = (e, a.item, iargs);
+                        *self.callees.get_mut(j).ok_or(malformed)? = (e, a.item, iargs);
                     }
                 }
-                (0, _) => {}
-                _ => {
+                Holding::None => {}
+                Holding::Ambiguous => {
                     self.diag(DiagCode::CannotSatisfy, At::Expr(e), About::expected_named(t, Name::of("into_future")));
                 }
             }
@@ -154,19 +156,16 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Every impl of `tr` in `shape`'s bucket and the blanket bucket that holds at `args`
     /// (self first), each tried in a probe rolled back.
     fn holding_into_future(&mut self, tr: ItemKey, shape: Shape, args: TyList) -> Result<Holding, Stop> {
-        let mut h = Holding { first: None, n: 0 };
+        let mut h = Holding::None;
         let mut earlier: &[ItemKey] = &[];
         for b in crate::impl_tree::impl_buckets(shape) {
             let impls = self.reads.impls_of(tr, b)?;
             for imp in crate::instance::unique_impls(impls, earlier, self.alloc) {
-                let s = self.snapshot();
-                let holds = self.impl_holds_at(imp, tr, args)?;
-                self.rollback_to(s);
-                if holds {
-                    if h.n == 0 {
-                        h.first = Some(imp);
-                    }
-                    h.n += 1;
+                if self.probe(|m| m.impl_holds_at(imp, tr, args))? {
+                    h = match h {
+                        Holding::None => Holding::Unique(imp),
+                        Holding::Unique(_) | Holding::Ambiguous => Holding::Ambiguous,
+                    };
                 }
             }
             earlier = impls;
@@ -193,7 +192,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// back here: a probe's caller does that).
     fn instantiate_impl_at(&mut self, imp: ItemKey, tr: ItemKey, args: TyList) -> Result<Option<TyList>, Stop> {
         let Some(h) = self.reads.impl_header(imp)? else { return Ok(None) };
-        if h.trait_ != Some(tr) || h.polarity != ImplPolarity::Positive || h.trait_args.list().len + 1 != self.ty.list_len(args) {
+        if h.trait_ != Some(tr) || h.polarity != ImplPolarity::Positive
+            || h.trait_args.list().len.checked_add(1) != Some(self.ty.list_len(args))
+        {
             return Ok(None);
         }
         let iargs = self.fresh_generic_args(imp, 0, h.generics)?;
@@ -203,9 +204,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(None);
         }
         let rest = h.types.list(h.trait_args.list())?;
-        for (i, &p) in rest.iter().enumerate() {
+        for (i, &p) in (1..self.ty.list_len(args)).zip(rest) {
             let t = self.lower(h.types, p, Lower::Args(iargs), Cause::Body)?;
-            let want = self.ty.list_get(args, i as u32 + 1);
+            let want = self.ty.list_get(args, i);
             if !self.ty.unify(t, want)? {
                 return Ok(None);
             }

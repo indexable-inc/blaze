@@ -1,4 +1,8 @@
 #ifndef _WIN32
+/* Darwin hides O_NOFOLLOW in its strict POSIX feature set. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -19,6 +23,8 @@
 #endif
 #include <windows.h>
 #include <direct.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -66,6 +72,7 @@ static void mb_ws_set_err(
 }
 
 static char *mb_ws_strndup(const char *s, size_t n) {
+    if (n == SIZE_MAX || (n && !s)) { return NULL; }
     char *out = (char *)malloc(n + 1u);
     if (!out) {
         return NULL;
@@ -84,14 +91,14 @@ static char *mb_ws_strdup(const char *s) {
     return mb_ws_strndup(s, strlen(s));
 }
 
-static bool mb_str_is_eq(const char *a, const char *b) {
+static int mb_ws_strcmp(const char *a, const char *b) {
     if (!a) {
         a = "";
     }
     if (!b) {
         b = "";
     }
-    return strcmp(a, b) == 0;
+    return strcmp(a, b);
 }
 
 typedef struct MbBuf {
@@ -117,7 +124,7 @@ static bool mb_buf_reserve(MbBuf *b, size_t extra) {
     size_t need;
     size_t new_cap;
     char *next;
-    if (extra > SIZE_MAX - b->len - 1u) {
+    if (extra >= SIZE_MAX - b->len) {
         return false;
     }
     need = b->len + extra + 1u;
@@ -151,7 +158,7 @@ static bool mb_buf_push_char(MbBuf *b, char c) {
 }
 
 static bool mb_buf_push_mem(MbBuf *b, const char *s, size_t n) {
-    if (!mb_buf_reserve(b, n)) {
+    if ((n && !s) || !mb_buf_reserve(b, n)) {
         return false;
     }
     if (n > 0u && s != NULL) {
@@ -172,7 +179,7 @@ static bool mb_buf_push_cstr(MbBuf *b, const char *s) {
 static bool mb_buf_push_u64(MbBuf *b, uint64_t val) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)val);
-    if (n < 0) {
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
         return false;
     }
     return mb_buf_push_mem(b, tmp, (size_t)n);
@@ -181,23 +188,25 @@ static bool mb_buf_push_u64(MbBuf *b, uint64_t val) {
 static bool mb_buf_push_hex64(MbBuf *b, uint64_t val) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%016llx", (unsigned long long)val);
-    if (n < 0) {
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
         return false;
     }
     return mb_buf_push_mem(b, tmp, (size_t)n);
 }
 
+static void *mb_ws_append_slot(void *ptr, size_t count, size_t elem_size) {
+    if (count >= SIZE_MAX / elem_size) { return NULL; }
+    return realloc(ptr, (count + 1u) * elem_size);
+}
+
 static bool mb_strlist_push(char ***list, size_t *count, const char *val) {
     char **next;
     char *copy;
-    if (*count > (SIZE_MAX / sizeof(char *)) - 1u) {
-        return false;
-    }
     copy = mb_ws_strdup(val);
     if (!copy) {
         return false;
     }
-    next = (char **)realloc(*list, (*count + 1u) * sizeof(char *));
+    next = (char **)mb_ws_append_slot(*list, *count, sizeof(*next));
     if (!next) {
         free(copy);
         return false;
@@ -236,7 +245,7 @@ static bool mb_strlist_push_unique(char ***list, size_t *count, const char *val,
 
 static void mb_strlist_free(char **list, size_t count) {
     size_t i;
-    for (i = 0u; i < count; ++i) {
+    for (i = 0u; list && i < count; ++i) {
         free(list[i]);
     }
     free(list);
@@ -289,139 +298,245 @@ static bool mb_is_root_dir(const char *dir) {
         dir[3] == '\0') {
         return true;
     }
-    if (mb_is_path_sep(dir[0]) &&
-        mb_is_path_sep(dir[1]) &&
-        dir[2] == '\0') {
-        return true;
+    /* Normalized UNC paths stop at //server/share. */
+    if (dir[0] == '/' && dir[1] == '/') {
+        const char *share = strchr(dir + 2, '/');
+        return !share || !strchr(share + 1, '/');
     }
 #endif
     return false;
 }
 
-static bool mb_path_is_file(const char *path) {
-    if (!path || path[0] == '\0') {
-        return false;
+typedef enum MbPathKind {
+    MB_PATH_ERROR, MB_PATH_MISSING, MB_PATH_FILE, MB_PATH_DIR, MB_PATH_LINK
+} MbPathKind;
+
+/* A probe may legitimately miss an optional module. Never turn other
+ * filesystem failures into a missing package, feature or workspace. */
+static MbPathKind mb_path_kind(const char *path, MbWsError *err) {
+    if (!path || !*path) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "empty path");
+        return MB_PATH_ERROR;
     }
+    /* GetFileAttributesA cannot probe a bare UNC share. This applies both
+     * to workspace discovery and to the prefixes of nested candidates. */
+    if (mb_is_root_dir(path)) { return MB_PATH_DIR; }
 #ifdef _WIN32
     {
         DWORD attrs = GetFileAttributesA(path);
-        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            DWORD code = GetLastError();
+            if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+                return MB_PATH_MISSING;
+            }
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot inspect '%s': win32 error %lu",
+                          path, (unsigned long)code);
+            return MB_PATH_ERROR;
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) { return MB_PATH_LINK; }
+        if (!(attrs & FILE_ATTRIBUTE_DEVICE)) {
+            return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? MB_PATH_DIR : MB_PATH_FILE;
+        }
     }
 #else
     {
         struct stat st;
-        if (stat(path, &st) != 0) {
-            return false;
+        if (lstat(path, &st) != 0) {
+            if (errno == ENOENT) { return MB_PATH_MISSING; }
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot inspect '%s': %s", path, strerror(errno));
+            return MB_PATH_ERROR;
         }
-        return S_ISREG(st.st_mode) != 0;
+        if (S_ISLNK(st.st_mode)) { return MB_PATH_LINK; }
+        if (S_ISREG(st.st_mode)) { return MB_PATH_FILE; }
+        if (S_ISDIR(st.st_mode)) { return MB_PATH_DIR; }
     }
 #endif
+    mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "unsupported special file '%s'", path);
+    return MB_PATH_ERROR;
 }
 
-static bool mb_path_is_dir(const char *path) {
-    if (!path || path[0] == '\0') {
+/* Expand only Darwin's three root aliases. All other links stay visible. */
+static bool mb_copy_workspace_path(const char *path, char *out, size_t cap, MbWsError *err) {
+    const char *prefix = "";
+    const char *tail = path;
+#ifdef __APPLE__
+    if (path[0] == '/') {
+        const char *p = path;
+        for (;;) {
+            while (*p == '/') { ++p; }
+            if (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
+                p += 1;
+                continue;
+            }
+            break;
+        }
+        if ((strncmp(p, "tmp", 3u) == 0 || strncmp(p, "etc", 3u) == 0 ||
+             strncmp(p, "var", 3u) == 0) && (p[3] == '/' || p[3] == '\0')) {
+            prefix = "/private/";
+            tail = p;
+        }
+    }
+#endif
+    int n = snprintf(out, cap, "%s%s", prefix, tail);
+    if (n < 0 || (size_t)n >= cap) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "candidate path too long");
         return false;
     }
+    return true;
+}
+
+/* Inspect each parent as a leaf. Keep ".." in the spelling so a link
+ * immediately before it cannot disappear during lexical normalization. */
+static MbPathKind mb_parent_kind(const char *base, const char *path, MbWsError *err) {
+    char prefix[4096];
+    size_t i = 0u;
+    if (!mb_copy_workspace_path(path, prefix, sizeof(prefix), err)) { return MB_PATH_ERROR; }
+#ifdef _WIN32
+    /* mb_is_root_dir recognizes UNC prefixes with normalized separators. */
+    for (i = 0u; prefix[i]; ++i) {
+        if (prefix[i] == '\\') { prefix[i] = '/'; }
+    }
+    i = 0u;
+#endif
+    while (base[i] && base[i] == prefix[i]) { ++i; }
+    for (; prefix[i]; ++i) {
+        MbPathKind kind;
+        if (prefix[i] != '/' || i == 0u || prefix[i - 1u] == '/') { continue; }
+#ifdef _WIN32
+        if (i == 2u && mb_has_drive_prefix(prefix)) { continue; }
+#endif
+        prefix[i] = '\0';
+        kind = mb_path_kind(prefix, err);
+        prefix[i] = '/';
+        if (kind != MB_PATH_DIR) { return kind; }
+    }
+    return MB_PATH_DIR;
+}
+
+static MbPathKind mb_required_kind(const char *path, MbWsError *err) {
+    MbPathKind kind = mb_path_kind(path, err);
+    if (kind == MB_PATH_LINK) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot use symlink or reparse point '%s' as workspace input or output", path);
+        return MB_PATH_ERROR;
+    }
+    return kind;
+}
+
+static bool mb_validate_file_path(const char *path, bool reading, MbWsError *err) {
+    MbPathKind kind;
+    if (!path || !*path) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "empty file path");
+        return false;
+    }
+    kind = mb_parent_kind("", path, err);
+    if (kind == MB_PATH_ERROR) { return false; }
+    if (kind != MB_PATH_DIR) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u,
+                      kind == MB_PATH_LINK ? "symlink or reparse point in parent of '%s'"
+                                           : "missing or invalid parent directory for '%s'", path);
+        return false;
+    }
+    kind = mb_required_kind(path, err);
+    if (kind == MB_PATH_ERROR) { return false; }
+    if (kind == MB_PATH_DIR || (reading && kind == MB_PATH_MISSING)) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "expected regular file at '%s'", path);
+        return false;
+    }
+    return true;
+}
+
+/* Manifests and interfaces need actual bytes. Validate and stream the
+ * same open object, even if the name is replaced after the initial probe. */
+static FILE *mb_open_regular(const char *path, size_t *read_size, MbWsError *err) {
+    FILE *fp;
+    int fd;
+    if (!mb_validate_file_path(path, read_size != NULL, err)) { return NULL; }
 #ifdef _WIN32
     {
-        DWORD attrs = GetFileAttributesA(path);
-        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+        HANDLE h = CreateFileA(path, read_size ? GENERIC_READ : GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               read_size ? OPEN_EXISTING : OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (h == INVALID_HANDLE_VALUE) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': win32 error %lu",
+                          path, (unsigned long)GetLastError());
+            return NULL;
+        }
+        if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
+            CloseHandle(h);
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot verify regular file '%s'", path);
+            return NULL;
+        }
+        if (read_size) {
+            uint64_t sz = ((uint64_t)info.nFileSizeHigh << 32u) | info.nFileSizeLow;
+            if (sz > (uint64_t)(SIZE_MAX - 1u)) {
+                CloseHandle(h);
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
+                return NULL;
+            }
+            *read_size = (size_t)sz;
+        } else if (!SetEndOfFile(h)) {
+            DWORD code = GetLastError();
+            CloseHandle(h);
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot truncate '%s': win32 error %lu",
+                          path, (unsigned long)code);
+            return NULL;
+        }
+        fd = _open_osfhandle((intptr_t)h, _O_BINARY | (read_size ? _O_RDONLY : _O_WRONLY));
+        if (fd < 0) {
+            CloseHandle(h);
+        }
+        fp = fd < 0 ? NULL : _fdopen(fd, read_size ? "rb" : "wb");
+        if (!fp && fd >= 0) { _close(fd); }
     }
 #else
     {
         struct stat st;
-        if (stat(path, &st) != 0) {
-            return false;
+        int flags = read_size ? O_RDONLY : (O_WRONLY | O_CREAT);
+        fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+        if (fd >= 0) {
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot verify regular file '%s'", path);
+                return NULL;
+            }
+            if (read_size) {
+                if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)(SIZE_MAX - 1u)) {
+                    close(fd);
+                    mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
+                    return NULL;
+                }
+                *read_size = (size_t)st.st_size;
+            } else if (ftruncate(fd, 0) != 0) {
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot truncate '%s': %s", path, strerror(errno));
+                close(fd);
+                return NULL;
+            }
         }
-        return S_ISDIR(st.st_mode) != 0;
+        fp = fd < 0 ? NULL : fdopen(fd, read_size ? "rb" : "wb");
+        if (!fp && fd >= 0) { close(fd); }
     }
 #endif
+    if (!fp) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': %s", path, strerror(errno));
+    }
+    return fp;
 }
 
 static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_len, MbWsError *err) {
     FILE *fp;
-    size_t sz;
+    size_t sz = 0u;
     char *buf;
     size_t nread;
+    bool complete;
 
     *out_buf = NULL;
     if (out_len) {
         *out_len = 0u;
     }
-#ifdef _WIN32
-    {
-        HANDLE h = CreateFileA(
-            path,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            NULL,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            NULL
-        );
-        BY_HANDLE_FILE_INFORMATION info;
-        uint64_t fsz;
-        if (h == INVALID_HANDLE_VALUE) {
-            mb_ws_set_err(
-                err,
-                MB_WS_ERR_IO,
-                path,
-                0u,
-                "cannot open '%s': win32 error %lu",
-                path,
-                (unsigned long)GetLastError()
-            );
-            return false;
-        }
-        if (!GetFileInformationByHandle(h, &info)) {
-            DWORD win_err = GetLastError();
-            CloseHandle(h);
-            mb_ws_set_err(
-                err,
-                MB_WS_ERR_IO,
-                path,
-                0u,
-                "cannot stat '%s': win32 error %lu",
-                path,
-                (unsigned long)win_err
-            );
-            return false;
-        }
-        CloseHandle(h);
-        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
-            return false;
-        }
-        fsz = (((uint64_t)info.nFileSizeHigh) << 32u) | (uint64_t)info.nFileSizeLow;
-        if (fsz > (uint64_t)(SIZE_MAX - 1u)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
-            return false;
-        }
-        sz = (size_t)fsz;
-    }
-#else
-    {
-        struct stat st;
-        if (stat(path, &st) != 0) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot stat '%s': %s", path, strerror(errno));
-            return false;
-        }
-        if (!S_ISREG(st.st_mode)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
-            return false;
-        }
-        if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)(SIZE_MAX - 1u)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
-            return false;
-        }
-        sz = (size_t)st.st_size;
-    }
-#endif
-    fp = fopen(path, "rb");
-    if (!fp) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': %s", path, strerror(errno));
-        return false;
-    }
+    fp = mb_open_regular(path, &sz, err);
+    if (!fp) { return false; }
     buf = (char *)malloc(sz + 1u);
     if (!buf) {
         fclose(fp);
@@ -429,14 +544,13 @@ static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_le
         return false;
     }
     nread = sz > 0u ? fread(buf, 1u, sz, fp) : 0u;
-    if (nread != sz || ferror(fp)) {
+    complete = nread == sz && fgetc(fp) == EOF && !ferror(fp);
+    if (fclose(fp) != 0 || !complete) {
         free(buf);
-        fclose(fp);
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "short read on '%s'", path);
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "incomplete or changing file '%s'", path);
         return false;
     }
     buf[sz] = '\0';
-    fclose(fp);
     *out_buf = buf;
     if (out_len) {
         *out_len = sz;
@@ -446,17 +560,17 @@ static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_le
 
 static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsError *err) {
     char combined[4096];
-    const char *segs[512];
-    size_t seg_lens[512];
+    char normalized[4096];
+    size_t seg_offsets[512];
     size_t seg_count = 0u;
+    size_t min_seg_depth = 0u;
+    size_t non_dir_depth = 0u;
     bool is_abs = false;
     const char *p;
     size_t pos;
-    size_t i;
 #ifdef _WIN32
     char drive_letter = '\0';
     bool is_unc = false;
-    size_t min_seg_depth = 0u;
 #endif
 
     if (!path || path[0] == '\0' || !out || out_cap == 0u) {
@@ -465,19 +579,16 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     }
 
     if (mb_is_abs_path(path)) {
-        if (strlen(path) >= sizeof(combined)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "path too long");
-            return false;
-        }
-        (void)snprintf(combined, sizeof(combined), "%s", path);
+        if (!mb_copy_workspace_path(path, combined, sizeof(combined), err)) { return false; }
     } else {
         char cwd[2048];
         int n;
 #ifdef _WIN32
         if (mb_has_drive_prefix(path)) {
-            /* Let Win32 resolve drive-relative paths like "D:src" against that drive's CWD. */
-            DWORD full_len = GetFullPathNameA(path, (DWORD)sizeof(combined), combined, NULL);
-            if (full_len == 0u || (size_t)full_len >= sizeof(combined)) {
+            /* Resolve only the drive CWD. Win32 would collapse link/.. in the suffix. */
+            char drive_cwd[] = { path[0], ':', '.', '\0' };
+            DWORD full_len = GetFullPathNameA(drive_cwd, (DWORD)sizeof(cwd), cwd, NULL);
+            if (full_len == 0u || (size_t)full_len >= sizeof(cwd)) {
                 mb_ws_set_err(
                     err,
                     MB_WS_ERR_IO,
@@ -489,7 +600,7 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
                 );
                 return false;
             }
-            n = (int)full_len;
+            n = snprintf(combined, sizeof(combined), "%s/%s", cwd, path + 2);
         } else {
             if (!_getcwd(cwd, (int)sizeof(cwd))) {
                 mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "_getcwd failed: %s", strerror(errno));
@@ -532,6 +643,17 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     is_abs = (combined[0] == '/');
 #endif
 
+    pos = 0u;
+#ifdef _WIN32
+    if (drive_letter != '\0') {
+        normalized[pos++] = drive_letter;
+        normalized[pos++] = ':';
+    } else if (is_unc) {
+        normalized[pos++] = '/';
+    }
+#endif
+    if (is_abs) { normalized[pos++] = '/'; }
+
     while (*p != '\0') {
         const char *start;
         size_t len;
@@ -550,85 +672,48 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
             continue;
         }
         if (len == 2u && start[0] == '.' && start[1] == '.') {
-#ifdef _WIN32
             if (seg_count > min_seg_depth) {
-                --seg_count;
+                pos = seg_offsets[--seg_count];
+                if (seg_count < non_dir_depth) { non_dir_depth = 0u; }
             }
-#else
-            if (seg_count > 0u) {
-                --seg_count;
-            }
-#endif
             continue;
         }
-        if (seg_count >= sizeof(segs) / sizeof(segs[0])) {
+        if (seg_count >= sizeof(seg_offsets) / sizeof(seg_offsets[0])) {
             mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "path nesting too deep");
             return false;
         }
-        segs[seg_count] = start;
-        seg_lens[seg_count] = len;
+        /* Each segment and separator consumes at most its spelling in combined. */
+        seg_offsets[seg_count] = pos;
+        if (seg_count > 0u) { normalized[pos++] = '/'; }
         ++seg_count;
+        memcpy(normalized + pos, start, len);
+        pos += len;
+        normalized[pos] = '\0';
+        /* Inspect parents before ".." can erase them. A missing path or
+         * regular file has no children to inspect until we pop it. */
+        if (*p != '\0' && seg_count > min_seg_depth && non_dir_depth == 0u) {
+            MbPathKind kind = mb_required_kind(normalized, err);
+            if (kind == MB_PATH_ERROR) { return false; }
+            if (kind == MB_PATH_MISSING || kind == MB_PATH_FILE) { non_dir_depth = seg_count; }
+        }
     }
-
-    pos = 0u;
-#ifdef _WIN32
-    if (drive_letter != '\0') {
-        if (pos + (is_abs ? 3u : 2u) >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = drive_letter;
-        out[pos++] = ':';
-        if (is_abs) {
-            out[pos++] = '/';
-        }
-    } else if (is_unc) {
-        if (pos + 2u >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '/';
-        out[pos++] = '/';
-    } else if (is_abs) {
-        if (pos + 1u >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '/';
+    if (pos == 0u) { normalized[pos++] = '.'; }
+    if (pos >= out_cap) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
+        return false;
     }
-#else
-    if (is_abs) {
-        if (pos + 1u >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '/';
-    }
-#endif
-    for (i = 0u; i < seg_count; ++i) {
-        if (i > 0u) {
-            if (pos + 1u >= out_cap) {
-                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-                return false;
-            }
-            out[pos++] = '/';
-        }
-        if (pos + seg_lens[i] >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        memcpy(out + pos, segs[i], seg_lens[i]);
-        pos += seg_lens[i];
-    }
-    if (pos == 0u) {
-        if (out_cap < 2u) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '.';
-    }
+    memcpy(out, normalized, pos);
     out[pos] = '\0';
     return true;
+}
+
+/* lstat only inspects the final component. Check each new component
+ * below the known common directory before probing a nested module or dep. */
+static MbPathKind mb_candidate_kind(const char *base, const char *path, MbWsError *err) {
+    MbPathKind kind = mb_parent_kind(base, path, err);
+    if (kind == MB_PATH_FILE) { return MB_PATH_MISSING; }
+    if (kind != MB_PATH_DIR) { return kind; }
+    return mb_path_kind(path, err);
 }
 
 static bool mb_join_and_normalize(
@@ -643,20 +728,24 @@ static bool mb_join_and_normalize(
     if (!rel || rel[0] == '\0') {
         return mb_normalize_path(base_dir, out, out_cap, err);
     }
-    if (mb_is_abs_path(rel)) {
-        return mb_normalize_path(rel, out, out_cap, err);
-    }
+    bool absolute = mb_is_abs_path(rel);
 #ifdef _WIN32
-    if (mb_has_drive_prefix(rel)) {
-        return mb_normalize_path(rel, out, out_cap, err);
-    }
+    absolute = absolute || mb_has_drive_prefix(rel);
 #endif
-    n = snprintf(joined, sizeof(joined), "%s/%s", base_dir, rel);
-    if (n < 0 || (size_t)n >= sizeof(joined)) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, rel, 0u, "joined path too long");
+    if (!absolute) {
+        n = snprintf(joined, sizeof(joined), "%s/%s", base_dir, rel);
+        if (n < 0 || (size_t)n >= sizeof(joined)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, rel, 0u, "joined path too long");
+            return false;
+        }
+    }
+    if (!mb_normalize_path(absolute ? rel : joined, out, out_cap, err)) { return false; }
+    MbPathKind kind = mb_candidate_kind(base_dir, out, err);
+    if (kind == MB_PATH_LINK) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, out, 0u, "symlink or reparse point in workspace path '%s'", out);
         return false;
     }
-    return mb_normalize_path(joined, out, out_cap, err);
+    return kind != MB_PATH_ERROR;
 }
 
 static const char *mb_last_path_sep(const char *path) {
@@ -712,7 +801,9 @@ MbTargetCfg mb_target_cfg_host(void) {
     MbTargetCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
 
+    cfg.target_vendor = "unknown";
 #if defined(__APPLE__)
+    cfg.target_vendor = "apple";
     cfg.target_os = "macos";
     cfg.target_family = "unix";
     cfg.target_env = "";
@@ -721,6 +812,7 @@ MbTargetCfg mb_target_cfg_host(void) {
     cfg.target_family = "unix";
     cfg.target_env = "gnu";
 #elif defined(_WIN32)
+    cfg.target_vendor = "pc";
     cfg.target_os = "windows";
     cfg.target_family = "windows";
     cfg.target_env = "msvc";
@@ -761,10 +853,26 @@ MbTargetCfg mb_target_cfg_host(void) {
     return cfg;
 }
 
+bool mb_target_has_atomic(const MbTargetCfg *cfg, const char *width, size_t len) {
+    /* mblaze_atomics.h supplies these operations even when they use a lock.
+     * Do not infer 128-bit CAS from a host's integer or SIMD support. */
+    const char *arch = cfg != NULL ? cfg->target_arch : NULL;
+    if (arch == NULL || width == NULL ||
+        (strcmp(arch, "aarch64") != 0 && strcmp(arch, "x86_64") != 0 &&
+         strcmp(arch, "riscv64") != 0 && strcmp(arch, "x86") != 0)) {
+        return false;
+    }
+    return (len == 1u && width[0] == '8') ||
+           (len == 2u && (memcmp(width, "16", 2u) == 0 || memcmp(width, "32", 2u) == 0 ||
+                          memcmp(width, "64", 2u) == 0)) ||
+           (len == 3u && memcmp(width, "ptr", 3u) == 0);
+}
+
 typedef struct MbCfgParser {
     const char *src;
     size_t pos;
     const MbTargetCfg *cfg;
+    const MbGraphNode *node;
     MbWsError *err;
     unsigned depth;
 } MbCfgParser;
@@ -898,7 +1006,8 @@ static bool mb_cfg_eval_bare(const MbTargetCfg *cfg, const char *ident) {
     return false;
 }
 
-static bool mb_cfg_eval_kv(const MbTargetCfg *cfg, const char *key, const char *val) {
+static bool mb_cfg_eval_kv(const MbCfgParser *p, const char *key, const char *val) {
+    const MbTargetCfg *cfg = p->cfg;
     size_t i;
     if (strcmp(key, "target_os") == 0) {
         return cfg->target_os != NULL && strcmp(cfg->target_os, val) == 0;
@@ -906,11 +1015,17 @@ static bool mb_cfg_eval_kv(const MbTargetCfg *cfg, const char *key, const char *
     if (strcmp(key, "target_arch") == 0) {
         return cfg->target_arch != NULL && strcmp(cfg->target_arch, val) == 0;
     }
+    if (strcmp(key, "target_vendor") == 0) {
+        return cfg->target_vendor != NULL && strcmp(cfg->target_vendor, val) == 0;
+    }
     if (strcmp(key, "target_family") == 0) {
         return cfg->target_family != NULL && strcmp(cfg->target_family, val) == 0;
     }
     if (strcmp(key, "target_pointer_width") == 0) {
         return cfg->target_pointer_width != NULL && strcmp(cfg->target_pointer_width, val) == 0;
+    }
+    if (strcmp(key, "target_has_atomic") == 0) {
+        return mb_target_has_atomic(cfg, val, strlen(val));
     }
     if (strcmp(key, "target_endian") == 0) {
         return cfg->target_endian != NULL && strcmp(cfg->target_endian, val) == 0;
@@ -919,6 +1034,10 @@ static bool mb_cfg_eval_kv(const MbTargetCfg *cfg, const char *key, const char *
         return cfg->target_env != NULL && strcmp(cfg->target_env, val) == 0;
     }
     if (strcmp(key, "feature") == 0) {
+        /* Graph storage has char * elements, unlike the public cfg's const char *. */
+        if (p->node) {
+            return mb_strlist_contains(p->node->active_features, p->node->active_feature_count, val);
+        }
         for (i = 0u; i < cfg->feature_count; ++i) {
             if (cfg->features[i] != NULL && strcmp(cfg->features[i], val) == 0) {
                 return true;
@@ -1051,7 +1170,7 @@ static bool mb_cfg_parse_pred(MbCfgParser *p, bool *out_val) {
         if (!mb_cfg_read_string(p, val, sizeof(val))) {
             return false;
         }
-        *out_val = mb_cfg_eval_kv(p->cfg, ident, val);
+        *out_val = mb_cfg_eval_kv(p, ident, val);
         return true;
     }
 
@@ -1059,14 +1178,17 @@ static bool mb_cfg_parse_pred(MbCfgParser *p, bool *out_val) {
     return true;
 }
 
-bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbWsError *err) {
+static bool mb_cfg_eval_for_node(const char *expr, const MbTargetCfg *cfg, const MbGraphNode *node,
+                                 bool *out_result, MbWsError *err) {
     MbCfgParser p;
     bool wrapped_attr = false;
     bool wrapped_cfg = false;
     bool res = false;
 
     mb_ws_error_clear(err);
-    if (!expr || !cfg || !out_result) {
+    if (!expr || !cfg || !out_result || (!node && cfg->feature_count && !cfg->features) ||
+        (node && node->active_feature_count && !node->active_features) ||
+        (cfg->extra_flag_count && !cfg->extra_flags)) {
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "NULL argument to mb_cfg_eval");
         return false;
     }
@@ -1074,6 +1196,7 @@ bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbW
     p.src = expr;
     p.pos = 0u;
     p.cfg = cfg;
+    p.node = node;
     p.err = err;
     p.depth = 0u;
 
@@ -1150,11 +1273,16 @@ bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbW
     return true;
 }
 
+bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbWsError *err) {
+    return mb_cfg_eval_for_node(expr, cfg, NULL, out_result, err);
+}
+
 /* =========================================================================
  * Section 2: .rs + .bl Module Tree & Crate Root Discovery
  * ========================================================================= */
 
 static bool mb_pick_bl_or_rs(
+    const char *base,
     const char *bl_path,
     const char *rs_path,
     char *out_path,
@@ -1162,8 +1290,20 @@ static bool mb_pick_bl_or_rs(
     bool *out_found,
     MbWsError *err
 ) {
-    bool has_bl = mb_path_is_file(bl_path);
-    bool has_rs = mb_path_is_file(rs_path);
+    MbPathKind bl = mb_candidate_kind(base, bl_path, err);
+    if (bl == MB_PATH_ERROR) { return false; }
+    MbPathKind rs = mb_candidate_kind(base, rs_path, err);
+    if (rs == MB_PATH_ERROR) { return false; }
+    /* Bootstrap hashes link spelling and resolved regular-file bytes.
+     * Module discovery still excludes links, including linked parents. */
+    if (bl == MB_PATH_LINK) {
+        (void)fprintf(stderr, "warning[workspace]: not following symlink or reparse point in '%s'\n", bl_path);
+    }
+    if (rs == MB_PATH_LINK) {
+        (void)fprintf(stderr, "warning[workspace]: not following symlink or reparse point in '%s'\n", rs_path);
+    }
+    bool has_bl = bl == MB_PATH_FILE;
+    bool has_rs = rs == MB_PATH_FILE;
 
     if (has_bl && has_rs) {
         mb_ws_set_err(
@@ -1227,7 +1367,7 @@ bool mb_ws_discover_crate_root(
         return false;
     }
 
-    if (!mb_pick_bl_or_rs(bl_path, rs_path, out_path, out_cap, &found, err)) {
+    if (!mb_pick_bl_or_rs(norm_dir, bl_path, rs_path, out_path, out_cap, &found, err)) {
         return false;
     }
     if (!found) {
@@ -1285,7 +1425,9 @@ bool mb_ws_resolve_mod_path(
         return false;
     }
 
-    if (mb_path_is_dir(norm_parent)) {
+    MbPathKind parent_kind = mb_required_kind(norm_parent, err);
+    if (parent_kind == MB_PATH_ERROR) { return false; }
+    if (parent_kind == MB_PATH_DIR) {
         (void)snprintf(parent_dir, sizeof(parent_dir), "%s", norm_parent);
     } else {
         mb_dirname_copy(norm_parent, parent_dir, sizeof(parent_dir));
@@ -1297,7 +1439,9 @@ bool mb_ws_resolve_mod_path(
         if (!mb_join_and_normalize(parent_dir, explicit_path_attr, candidate, sizeof(candidate), err)) {
             return false;
         }
-        if (!mb_path_is_file(candidate)) {
+        MbPathKind kind = mb_required_kind(candidate, err);
+        if (kind == MB_PATH_ERROR) { return false; }
+        if (kind != MB_PATH_FILE) {
             mb_ws_set_err(
                 err,
                 MB_WS_ERR_NOT_FOUND,
@@ -1319,7 +1463,7 @@ bool mb_ws_resolve_mod_path(
     }
 
     /* Determine search directory based on whether parent is a root/mod file or a leaf module file. */
-    if (mb_path_is_dir(norm_parent)) {
+    if (parent_kind == MB_PATH_DIR) {
         (void)snprintf(search_dir, sizeof(search_dir), "%s", norm_parent);
     } else {
         const char *base = mb_basename_ptr(norm_parent);
@@ -1343,18 +1487,18 @@ bool mb_ws_resolve_mod_path(
         }
     }
 
-    if (snprintf(flat_bl, sizeof(flat_bl), "%s/%s.bl", search_dir, mod_name) >= (int)sizeof(flat_bl) ||
-        snprintf(flat_rs, sizeof(flat_rs), "%s/%s.rs", search_dir, mod_name) >= (int)sizeof(flat_rs) ||
-        snprintf(dir_bl, sizeof(dir_bl), "%s/%s/mod.bl", search_dir, mod_name) >= (int)sizeof(dir_bl) ||
-        snprintf(dir_rs, sizeof(dir_rs), "%s/%s/mod.rs", search_dir, mod_name) >= (int)sizeof(dir_rs)) {
+    if ((n = snprintf(flat_bl, sizeof(flat_bl), "%s/%s.bl", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(flat_bl) ||
+        (n = snprintf(flat_rs, sizeof(flat_rs), "%s/%s.rs", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(flat_rs) ||
+        (n = snprintf(dir_bl, sizeof(dir_bl), "%s/%s/mod.bl", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(dir_bl) ||
+        (n = snprintf(dir_rs, sizeof(dir_rs), "%s/%s/mod.rs", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(dir_rs)) {
         mb_ws_set_err(err, MB_WS_ERR_IO, search_dir, 0u, "candidate module path too long");
         return false;
     }
 
-    if (!mb_pick_bl_or_rs(flat_bl, flat_rs, flat_pick, sizeof(flat_pick), &has_flat, err)) {
+    if (!mb_pick_bl_or_rs(parent_dir, flat_bl, flat_rs, flat_pick, sizeof(flat_pick), &has_flat, err)) {
         return false;
     }
-    if (!mb_pick_bl_or_rs(dir_bl, dir_rs, dir_pick, sizeof(dir_pick), &has_dir, err)) {
+    if (!mb_pick_bl_or_rs(parent_dir, dir_bl, dir_rs, dir_pick, sizeof(dir_pick), &has_dir, err)) {
         return false;
     }
 
@@ -1424,18 +1568,18 @@ void mb_ws_crate_free(MbCrateManifest *m) {
     free(m->edition);
     free(m->lib_name);
     free(m->lib_path);
-    for (i = 0u; i < m->bin_count; ++i) {
+    for (i = 0u; m->bins && i < m->bin_count; ++i) {
         free(m->bins[i].name);
         free(m->bins[i].path);
         mb_strlist_free(m->bins[i].required_features, m->bins[i].required_feature_count);
     }
     free(m->bins);
-    for (i = 0u; i < m->feature_count; ++i) {
+    for (i = 0u; m->features && i < m->feature_count; ++i) {
         free(m->features[i].name);
         mb_strlist_free(m->features[i].items, m->features[i].item_count);
     }
     free(m->features);
-    for (i = 0u; i < m->dep_count; ++i) {
+    for (i = 0u; m->deps && i < m->dep_count; ++i) {
         mb_dep_free(&m->deps[i]);
     }
     free(m->deps);
@@ -1450,7 +1594,7 @@ void mb_ws_root_free(MbWorkspaceRoot *ws) {
     free(ws->root_dir);
     free(ws->manifest_path);
     free(ws->pkg_edition);
-    for (i = 0u; i < ws->ws_dep_count; ++i) {
+    for (i = 0u; ws->ws_deps && i < ws->ws_dep_count; ++i) {
         mb_dep_free(&ws->ws_deps[i]);
     }
     free(ws->ws_deps);
@@ -1588,7 +1732,7 @@ static bool mb_toml_parse_string(MbTomlParser *p, char **out_str) {
         return false;
     }
     quote = p->src[p->pos];
-    if (p->pos + 2u < p->len && p->src[p->pos + 1u] == quote && p->src[p->pos + 2u] == quote) {
+    if (p->len - p->pos > 2u && p->src[p->pos + 1u] == quote && p->src[p->pos + 2u] == quote) {
         multiline = true;
         p->pos += 3u;
         if (p->pos < p->len && p->src[p->pos] == '\r') {
@@ -1605,7 +1749,7 @@ static bool mb_toml_parse_string(MbTomlParser *p, char **out_str) {
     while (p->pos < p->len) {
         char c = p->src[p->pos];
         if (multiline) {
-            if (c == quote && p->pos + 2u < p->len &&
+            if (c == quote && p->len - p->pos > 2u &&
                 p->src[p->pos + 1u] == quote && p->src[p->pos + 2u] == quote) {
                 p->pos += 3u;
                 *out_str = buf.data ? buf.data : mb_ws_strdup("");
@@ -1783,7 +1927,7 @@ static MbTomlVal *mb_toml_parse_array(MbTomlParser *p) {
             mb_toml_val_free(arr);
             return NULL;
         }
-        next = (MbTomlVal **)realloc(arr->items, (arr->item_count + 1u) * sizeof(MbTomlVal *));
+        next = (MbTomlVal **)mb_ws_append_slot(arr->items, arr->item_count, sizeof(MbTomlVal *));
         if (!next) {
             mb_toml_val_free(item);
             mb_toml_val_free(arr);
@@ -1878,7 +2022,7 @@ static MbTomlVal *mb_toml_parse_inline_table(MbTomlParser *p) {
         }
         mb_toml_keypath_free(&kp);
 
-        next = (MbTomlEntry *)realloc(tbl->entries, (tbl->entry_count + 1u) * sizeof(MbTomlEntry));
+        next = (MbTomlEntry *)mb_ws_append_slot(tbl->entries, tbl->entry_count, sizeof(MbTomlEntry));
         if (!next) {
             mb_buf_free(&joined_key);
             mb_toml_val_free(val);
@@ -1886,7 +2030,7 @@ static MbTomlVal *mb_toml_parse_inline_table(MbTomlParser *p) {
             mb_ws_set_err(p->err, MB_WS_ERR_OOM, p->path, p->line, "out of memory");
             return NULL;
         }
-        next[tbl->entry_count].key = joined_key.data ? joined_key.data : mb_ws_strdup("");
+        next[tbl->entry_count].key = joined_key.data;
         next[tbl->entry_count].val = val;
         tbl->entries = next;
         tbl->entry_count += 1u;
@@ -1997,11 +2141,11 @@ static MbDepSpec *mb_find_or_add_dep(
     MbDepSpec *next;
     for (i = 0u; i < *dep_count; ++i) {
         if (strcmp((*deps)[i].dep_key, dep_key) == 0 &&
-            mb_str_is_eq((*deps)[i].cfg_expr, cfg_expr)) {
+            mb_ws_strcmp((*deps)[i].cfg_expr, cfg_expr) == 0) {
             return &(*deps)[i];
         }
     }
-    next = (MbDepSpec *)realloc(*deps, (*dep_count + 1u) * sizeof(MbDepSpec));
+    next = (MbDepSpec *)mb_ws_append_slot(*deps, *dep_count, sizeof(MbDepSpec));
     if (!next) {
         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory allocating dep");
         return NULL;
@@ -2096,7 +2240,7 @@ static bool mb_manifest_add_feature(
             goto populate;
         }
     }
-    next = (MbFeatureEntry *)realloc(m->features, (m->feature_count + 1u) * sizeof(MbFeatureEntry));
+    next = (MbFeatureEntry *)mb_ws_append_slot(m->features, m->feature_count, sizeof(MbFeatureEntry));
     if (!next) {
         mb_ws_set_err(err, MB_WS_ERR_OOM, m->manifest_path, 0u, "out of memory");
         return false;
@@ -2157,6 +2301,10 @@ static bool mb_parse_toml_document(
     char cur_cfg_expr[512];
     MbBinTarget *cur_bin = NULL;
 
+    if (len != 0u && memchr(src, 0, len)) {
+        mb_ws_set_err(err, MB_WS_ERR_TOML_SYNTAX, path, 0u, "embedded NUL in manifest");
+        return false;
+    }
     p.src = src;
     p.len = len;
     p.pos = 0u;
@@ -2187,6 +2335,7 @@ static bool mb_parse_toml_document(
 
         if (p.src[p.pos] == '[') {
             bool is_array_tbl = false;
+            const char *sub_key = "", *cfg_expr = "";
             MbTomlKeyPath kp;
 
             ++p.pos;
@@ -2218,8 +2367,6 @@ static bool mb_parse_toml_document(
             }
 
             sec = MB_SEC_IGNORE;
-            cur_sub_key[0] = '\0';
-            cur_cfg_expr[0] = '\0';
             cur_bin = NULL;
 
             if (!is_array_tbl && kp.count == 1u) {
@@ -2242,9 +2389,8 @@ static bool mb_parse_toml_document(
                 }
             } else if (is_array_tbl && kp.count == 1u && strcmp(kp.segs[0], "bin") == 0) {
                 if (manifest) {
-                    MbBinTarget *next = (MbBinTarget *)realloc(
-                        manifest->bins,
-                        (manifest->bin_count + 1u) * sizeof(MbBinTarget)
+                    MbBinTarget *next = (MbBinTarget *)mb_ws_append_slot(
+                        manifest->bins, manifest->bin_count, sizeof(MbBinTarget)
                     );
                     if (!next) {
                         mb_toml_keypath_free(&kp);
@@ -2260,7 +2406,7 @@ static bool mb_parse_toml_document(
             } else if (!is_array_tbl && kp.count == 2u) {
                 if (strcmp(kp.segs[0], "dependencies") == 0) {
                     sec = MB_SEC_DEP_SUB;
-                    (void)snprintf(cur_sub_key, sizeof(cur_sub_key), "%s", kp.segs[1]);
+                    sub_key = kp.segs[1];
                 } else if (strcmp(kp.segs[0], "workspace") == 0) {
                     if (out_has_workspace_sec) {
                         *out_has_workspace_sec = true;
@@ -2274,20 +2420,20 @@ static bool mb_parse_toml_document(
             } else if (!is_array_tbl && kp.count == 3u) {
                 if (strcmp(kp.segs[0], "target") == 0 && strcmp(kp.segs[2], "dependencies") == 0) {
                     sec = MB_SEC_TARGET_DEPS;
-                    (void)snprintf(cur_cfg_expr, sizeof(cur_cfg_expr), "%s", kp.segs[1]);
+                    cfg_expr = kp.segs[1];
                 } else if (strcmp(kp.segs[0], "workspace") == 0 &&
                            strcmp(kp.segs[1], "dependencies") == 0) {
                     if (out_has_workspace_sec) {
                         *out_has_workspace_sec = true;
                     }
                     sec = MB_SEC_WS_DEP_SUB;
-                    (void)snprintf(cur_sub_key, sizeof(cur_sub_key), "%s", kp.segs[2]);
+                    sub_key = kp.segs[2];
                 }
             } else if (!is_array_tbl && kp.count == 4u) {
                 if (strcmp(kp.segs[0], "target") == 0 && strcmp(kp.segs[2], "dependencies") == 0) {
                     sec = MB_SEC_TARGET_DEP_SUB;
-                    (void)snprintf(cur_cfg_expr, sizeof(cur_cfg_expr), "%s", kp.segs[1]);
-                    (void)snprintf(cur_sub_key, sizeof(cur_sub_key), "%s", kp.segs[3]);
+                    cfg_expr = kp.segs[1];
+                    sub_key = kp.segs[3];
                 }
             } else if (!is_array_tbl && kp.count >= 1u && strcmp(kp.segs[0], "workspace") == 0) {
                 if (out_has_workspace_sec) {
@@ -2295,6 +2441,13 @@ static bool mb_parse_toml_document(
                 }
             }
 
+            if (strlen(sub_key) >= sizeof(cur_sub_key) || strlen(cfg_expr) >= sizeof(cur_cfg_expr)) {
+                mb_toml_keypath_free(&kp);
+                mb_ws_set_err(err, MB_WS_ERR_TOML_SYNTAX, path, p.line, "dependency key or target too long");
+                return false;
+            }
+            memcpy(cur_sub_key, sub_key, strlen(sub_key) + 1u);
+            memcpy(cur_cfg_expr, cfg_expr, strlen(cfg_expr) + 1u);
             mb_toml_keypath_free(&kp);
             continue;
         }
@@ -2499,16 +2652,26 @@ bool mb_ws_find_workspace_root(
     if (!mb_normalize_path(start_dir, cur_dir, sizeof(cur_dir), err)) {
         return false;
     }
-    if (mb_path_is_file(cur_dir)) {
+    MbPathKind start_kind = mb_required_kind(cur_dir, err);
+    if (start_kind == MB_PATH_ERROR) { return false; }
+    if (start_kind == MB_PATH_FILE) {
         char parent[4096];
         mb_dirname_copy(cur_dir, parent, sizeof(parent));
-        (void)snprintf(cur_dir, sizeof(cur_dir), "%s", parent);
+        memcpy(cur_dir, parent, strlen(parent) + 1u);
     }
 
     for (;;) {
         char cand[4096];
-        int n = snprintf(cand, sizeof(cand), "%s/Cargo.toml", cur_dir);
-        if (n > 0 && (size_t)n < sizeof(cand) && mb_path_is_file(cand)) {
+        const char *sep = cur_dir[strlen(cur_dir) - 1u] == '/' ? "" : "/";
+        int n = snprintf(cand, sizeof(cand), "%s%sCargo.toml", cur_dir, sep);
+        MbPathKind kind;
+        if (n <= 0 || (size_t)n >= sizeof(cand)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, cur_dir, 0u, "workspace manifest path too long");
+            return false;
+        }
+        kind = mb_required_kind(cand, err);
+        if (kind == MB_PATH_ERROR) { return false; }
+        if (kind == MB_PATH_FILE) {
             char *src = NULL;
             size_t len = 0u;
             bool has_ws = false;
@@ -2548,7 +2711,7 @@ bool mb_ws_find_workspace_root(
             if (strcmp(parent, cur_dir) == 0) {
                 break;
             }
-            (void)snprintf(cur_dir, sizeof(cur_dir), "%s", parent);
+            memcpy(cur_dir, parent, strlen(parent) + 1u);
         }
     }
 
@@ -2569,44 +2732,39 @@ static char *mb_default_lib_name(const char *pkg_name) {
     return s;
 }
 
-bool mb_ws_load_crate(
-    const char *manifest_or_dir,
+/* The graph index and standalone loader must use exactly the same key. */
+static bool mb_manifest_path(const char *input, char *path, size_t cap, MbWsError *err) {
+    if (!mb_normalize_path(input, path, cap, err)) {
+        return false;
+    }
+    MbPathKind kind = mb_required_kind(path, err);
+    if (kind == MB_PATH_ERROR) { return false; }
+    if (kind == MB_PATH_DIR) {
+        size_t len = strlen(path);
+        const char *suffix = path[len - 1u] == '/' ? "Cargo.toml" : "/Cargo.toml";
+        size_t n = strlen(suffix);
+        if (n >= cap - len) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "manifest path too long");
+            return false;
+        }
+        memcpy(path + len, suffix, n + 1u);
+    }
+    return true;
+}
+
+static bool mb_load_manifest(
+    const char *manifest_path,
     const MbWorkspaceRoot *ws_root,
     MbCrateManifest *out_manifest,
     MbWsError *err
 ) {
-    char norm_input[4096];
-    char manifest_path[4096];
     char crate_dir[4096];
     char *src = NULL;
     size_t len = 0u;
     MbCrateManifest m;
     size_t i;
 
-    mb_ws_error_clear(err);
-    if (out_manifest) {
-        memset(out_manifest, 0, sizeof(*out_manifest));
-    }
-    if (!manifest_or_dir || !out_manifest) {
-        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, manifest_or_dir, 0u, "invalid args to load_crate");
-        return false;
-    }
-
-    if (!mb_normalize_path(manifest_or_dir, norm_input, sizeof(norm_input), err)) {
-        return false;
-    }
-    if (mb_path_is_dir(norm_input)) {
-        int n = snprintf(manifest_path, sizeof(manifest_path), "%s/Cargo.toml", norm_input);
-        if (n < 0 || (size_t)n >= sizeof(manifest_path)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, norm_input, 0u, "manifest path too long");
-            return false;
-        }
-        (void)snprintf(crate_dir, sizeof(crate_dir), "%s", norm_input);
-    } else {
-        (void)snprintf(manifest_path, sizeof(manifest_path), "%s", norm_input);
-        mb_dirname_copy(manifest_path, crate_dir, sizeof(crate_dir));
-    }
-
+    mb_dirname_copy(manifest_path, crate_dir, sizeof(crate_dir));
     if (!mb_read_entire_file(manifest_path, &src, &len, err)) {
         return false;
     }
@@ -2637,8 +2795,7 @@ bool mb_ws_load_crate(
     if (m.edition_workspace && ws_root && ws_root->pkg_edition) {
         free(m.edition);
         m.edition = mb_ws_strdup(ws_root->pkg_edition);
-    }
-    if (!m.edition) {
+    } else if (!m.edition) {
         m.edition = mb_ws_strdup("2021");
     }
     if (!m.edition) {
@@ -2674,7 +2831,7 @@ bool mb_ws_load_crate(
                 return false;
             }
             m.has_lib = true;
-        } else if (disc_err.code == MB_WS_ERR_AMBIGUOUS_EXT) {
+        } else if (disc_err.code != MB_WS_ERR_NOT_FOUND) {
             if (err) {
                 *err = disc_err;
             }
@@ -2710,9 +2867,14 @@ bool mb_ws_load_crate(
         } else if (m.bins[i].name != NULL) {
             char bl1[4096], rs1[4096], pick[4096];
             bool found = false;
-            (void)snprintf(bl1, sizeof(bl1), "%s/src/bin/%s.bl", m.crate_dir, m.bins[i].name);
-            (void)snprintf(rs1, sizeof(rs1), "%s/src/bin/%s.rs", m.crate_dir, m.bins[i].name);
-            if (!mb_pick_bl_or_rs(bl1, rs1, pick, sizeof(pick), &found, err)) {
+            int nbl = snprintf(bl1, sizeof(bl1), "%s/src/bin/%s.bl", m.crate_dir, m.bins[i].name);
+            int nrs = snprintf(rs1, sizeof(rs1), "%s/src/bin/%s.rs", m.crate_dir, m.bins[i].name);
+            if (nbl < 0 || (size_t)nbl >= sizeof(bl1) || nrs < 0 || (size_t)nrs >= sizeof(rs1)) {
+                mb_ws_set_err(err, MB_WS_ERR_IO, manifest_path, 0u, "binary source path too long");
+                mb_ws_crate_free(&m);
+                return false;
+            }
+            if (!mb_pick_bl_or_rs(m.crate_dir, bl1, rs1, pick, sizeof(pick), &found, err)) {
                 mb_ws_crate_free(&m);
                 return false;
             }
@@ -2750,7 +2912,7 @@ bool mb_ws_load_crate(
             }
             m.bins = next;
             m.bin_count = 1u;
-        } else if (disc_err.code == MB_WS_ERR_AMBIGUOUS_EXT) {
+        } else if (disc_err.code != MB_WS_ERR_NOT_FOUND) {
             if (err) {
                 *err = disc_err;
             }
@@ -2763,6 +2925,25 @@ bool mb_ws_load_crate(
     return true;
 }
 
+bool mb_ws_load_crate(
+    const char *manifest_or_dir,
+    const MbWorkspaceRoot *ws_root,
+    MbCrateManifest *out_manifest,
+    MbWsError *err
+) {
+    char path[4096];
+    mb_ws_error_clear(err);
+    if (out_manifest) {
+        memset(out_manifest, 0, sizeof(*out_manifest));
+    }
+    if (!manifest_or_dir || !out_manifest) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, manifest_or_dir, 0u, "invalid args to load_crate");
+        return false;
+    }
+    return mb_manifest_path(manifest_or_dir, path, sizeof(path), err) &&
+           mb_load_manifest(path, ws_root, out_manifest, err);
+}
+
 /* =========================================================================
  * Section 4: Multi-Crate Dependency Graph & Deterministic Kahn Topo Sort
  * ========================================================================= */
@@ -2773,7 +2954,7 @@ void mb_ws_graph_free(MbWorkspaceGraph *g) {
         return;
     }
     mb_ws_root_free(&g->workspace);
-    for (i = 0u; i < g->node_count; ++i) {
+    for (i = 0u; g->nodes && i < g->node_count; ++i) {
         mb_ws_crate_free(&g->nodes[i].manifest);
         mb_strlist_free(g->nodes[i].active_features, g->nodes[i].active_feature_count);
         free(g->nodes[i].dep_indices);
@@ -2922,11 +3103,7 @@ static bool mb_eval_target_spec(
     bool *out_match,
     MbWsError *err
 ) {
-    MbTargetCfg cfg = *base_cfg;
     const char *p = spec;
-
-    cfg.features = (const char *const *)node->active_features;
-    cfg.feature_count = node->active_feature_count;
 
     while (*p != '\0' && isspace((unsigned char)*p)) {
         ++p;
@@ -2937,65 +3114,111 @@ static bool mb_eval_target_spec(
             ++q;
         }
         if (*q == '(') {
-            return mb_cfg_eval(spec, &cfg, out_match, err);
+            return mb_cfg_eval_for_node(spec, base_cfg, node, out_match, err);
         }
     }
 
     /* Target triple fallback (e.g. aarch64-apple-darwin, x86_64-unknown-linux-gnu). */
     *out_match = false;
-    if (cfg.target_arch != NULL && cfg.target_os != NULL) {
-        bool arch_ok = (strstr(spec, cfg.target_arch) != NULL);
-        bool os_ok = (strstr(spec, cfg.target_os) != NULL) ||
-                     (strcmp(cfg.target_os, "macos") == 0 && strstr(spec, "darwin") != NULL);
+    if (base_cfg->target_arch != NULL && base_cfg->target_os != NULL) {
+        bool arch_ok = (strstr(spec, base_cfg->target_arch) != NULL);
+        bool os_ok = (strstr(spec, base_cfg->target_os) != NULL) ||
+                     (strcmp(base_cfg->target_os, "macos") == 0 && strstr(spec, "darwin") != NULL);
         *out_match = (arch_ok && os_ok);
     }
     return true;
 }
 
-static bool mb_graph_find_node_by_manifest(
-    const MbWorkspaceGraph *g,
-    const char *norm_manifest_path,
-    size_t *out_idx
-) {
-    size_t i;
-    for (i = 0u; i < g->node_count; ++i) {
-        if (strcmp(g->nodes[i].manifest.manifest_path, norm_manifest_path) == 0) {
-            *out_idx = i;
-            return true;
+/* Only needed while constructing the graph. Store node indices plus one so
+ * realloc never invalidates a key and zero marks an empty slot. */
+typedef struct MbManifestIndex {
+    size_t *slots;
+    size_t node_cap;
+} MbManifestIndex;
+
+static uint64_t mb_fnv1a_bytes(const void *data, size_t len);
+
+static size_t mb_manifest_slot(const MbWorkspaceGraph *g, const MbManifestIndex *index,
+                               const char *path) {
+    size_t mask = 2u * index->node_cap - 1u;
+    size_t slot = (size_t)mb_fnv1a_bytes(path, strlen(path)) & mask;
+    while (index->slots[slot] != 0u) {
+        size_t id = index->slots[slot] - 1u;
+        if (strcmp(g->nodes[id].manifest.manifest_path, path) == 0) {
+            break;
         }
+        slot = (slot + 1u) & mask;
     }
-    return false;
+    return slot;
+}
+
+static bool mb_graph_grow(MbWorkspaceGraph *g, MbManifestIndex *index) {
+    size_t cap, i;
+    size_t *slots;
+    MbGraphNode *nodes;
+    if (index->node_cap > SIZE_MAX / 2u) {
+        return false;
+    }
+    cap = index->node_cap ? index->node_cap * 2u : 16u;
+    if (cap > SIZE_MAX / sizeof(*nodes) || cap > SIZE_MAX / sizeof(*slots) / 2u) {
+        return false;
+    }
+    slots = (size_t *)calloc(2u * cap, sizeof(*slots));
+    if (!slots) {
+        return false;
+    }
+    nodes = (MbGraphNode *)realloc(g->nodes, cap * sizeof(*nodes));
+    if (!nodes) {
+        free(slots);
+        return false;
+    }
+    g->nodes = nodes;
+    free(index->slots);
+    index->slots = slots;
+    index->node_cap = cap;
+    for (i = 0u; i < g->node_count; ++i) {
+        size_t slot = mb_manifest_slot(g, index, nodes[i].manifest.manifest_path);
+        slots[slot] = i + 1u;
+    }
+    return true;
 }
 
 static bool mb_graph_add_node(
     MbWorkspaceGraph *g,
+    MbManifestIndex *index,
     const char *manifest_or_dir,
     size_t *out_idx,
     MbWsError *err
 ) {
-    MbCrateManifest loaded;
-    size_t existing = 0u;
-    MbGraphNode *next;
+    char path[4096];
+    size_t slot = 0u;
+    MbGraphNode *node;
 
-    if (!mb_ws_load_crate(manifest_or_dir, g->has_workspace ? &g->workspace : NULL, &loaded, err)) {
+    if (!mb_manifest_path(manifest_or_dir, path, sizeof(path), err)) {
         return false;
     }
-    if (mb_graph_find_node_by_manifest(g, loaded.manifest_path, &existing)) {
-        mb_ws_crate_free(&loaded);
-        *out_idx = existing;
-        return true;
+    if (index->node_cap) {
+        slot = mb_manifest_slot(g, index, path);
+        if (index->slots[slot]) {
+            *out_idx = index->slots[slot] - 1u;
+            return true;
+        }
     }
-    next = (MbGraphNode *)realloc(g->nodes, (g->node_count + 1u) * sizeof(MbGraphNode));
-    if (!next) {
-        mb_ws_crate_free(&loaded);
-        mb_ws_set_err(err, MB_WS_ERR_OOM, manifest_or_dir, 0u, "out of memory");
+    if (g->node_count == index->node_cap) {
+        if (!mb_graph_grow(g, index)) {
+            mb_ws_set_err(err, MB_WS_ERR_OOM, path, 0u, "cannot grow workspace graph");
+            return false;
+        }
+        slot = mb_manifest_slot(g, index, path);
+    }
+    node = &g->nodes[g->node_count];
+    memset(node, 0, sizeof(*node));
+    if (!mb_load_manifest(path, g->has_workspace ? &g->workspace : NULL, &node->manifest, err)) {
         return false;
     }
-    g->nodes = next;
-    memset(&g->nodes[g->node_count], 0, sizeof(MbGraphNode));
-    g->nodes[g->node_count].manifest = loaded;
     *out_idx = g->node_count;
     g->node_count += 1u;
+    index->slots[slot] = g->node_count;
     return true;
 }
 
@@ -3010,7 +3233,7 @@ static bool mb_node_add_dep_edge(MbGraphNode *node, size_t dep_idx, bool *out_ad
             return true;
         }
     }
-    next = (size_t *)realloc(node->dep_indices, (node->dep_count + 1u) * sizeof(size_t));
+    next = (size_t *)mb_ws_append_slot(node->dep_indices, node->dep_count, sizeof(*next));
     if (!next) {
         return false;
     }
@@ -3085,43 +3308,6 @@ static size_t mb_heap_pop(MbMinHeap *h, const MbWorkspaceGraph *g) {
     return top;
 }
 
-static bool mb_trace_cycle_dfs(
-    const MbWorkspaceGraph *g,
-    size_t u,
-    uint8_t *color,
-    size_t *stack,
-    size_t *stack_len,
-    size_t *cycle_start_pos
-) {
-    size_t i;
-    color[u] = 1u;
-    stack[*stack_len] = u;
-    *stack_len += 1u;
-
-    for (i = 0u; i < g->nodes[u].dep_count; ++i) {
-        size_t v = g->nodes[u].dep_indices[i];
-        if (color[v] == 1u) {
-            size_t k;
-            for (k = 0u; k < *stack_len; ++k) {
-                if (stack[k] == v) {
-                    *cycle_start_pos = k;
-                    return true;
-                }
-            }
-            return true;
-        }
-        if (color[v] == 0u) {
-            if (mb_trace_cycle_dfs(g, v, color, stack, stack_len, cycle_start_pos)) {
-                return true;
-            }
-        }
-    }
-
-    *stack_len -= 1u;
-    color[u] = 2u;
-    return false;
-}
-
 static bool mb_kahn_topo_sort(MbWorkspaceGraph *g, MbWsError *err) {
     size_t n = g->node_count;
     size_t *in_deg = NULL;
@@ -3154,7 +3340,7 @@ static bool mb_kahn_topo_sort(MbWorkspaceGraph *g, MbWsError *err) {
         in_deg[i] = g->nodes[i].dep_count;
         for (j = 0u; j < g->nodes[i].dep_count; ++j) {
             size_t dep = g->nodes[i].dep_indices[j];
-            size_t *next = (size_t *)realloc(dependents[dep], (dep_counts[dep] + 1u) * sizeof(size_t));
+            size_t *next = (size_t *)mb_ws_append_slot(dependents[dep], dep_counts[dep], sizeof(*next));
             if (!next) {
                 mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory building reverse edges");
                 goto cleanup;
@@ -3183,45 +3369,45 @@ static bool mb_kahn_topo_sort(MbWorkspaceGraph *g, MbWsError *err) {
     }
 
     if (g->topo_count < n) {
-        uint8_t *color = (uint8_t *)calloc(n, sizeof(uint8_t));
-        size_t *stack = (size_t *)malloc(n * sizeof(size_t));
+        /* Every vertex left by Kahn has a remaining dependency. Follow
+         * one per vertex until we revisit a vertex, reusing the empty
+         * heap for the path and the reverse edge counts for positions. */
+        size_t *stack = heap.data;
         size_t stack_len = 0u;
-        size_t cyc_start = 0u;
-        bool found_cyc = false;
-
-        if (color && stack) {
-            for (i = 0u; i < n && !found_cyc; ++i) {
-                if (in_deg[i] > 0u && color[i] == 0u) {
-                    found_cyc = mb_trace_cycle_dfs(g, i, color, stack, &stack_len, &cyc_start);
+        size_t u = 0u;
+        size_t cyc_start;
+        MbBuf desc;
+        bool complete = true;
+        memset(dep_counts, 0, n * sizeof(*dep_counts));
+        while (in_deg[u] == 0u) {
+            ++u;
+        }
+        while (dep_counts[u] == 0u) {
+            const MbGraphNode *node = &g->nodes[u];
+            stack[stack_len++] = u;
+            dep_counts[u] = stack_len;
+            for (j = 0u; j < node->dep_count; ++j) {
+                size_t dep = node->dep_indices[j];
+                if (in_deg[dep] != 0u) {
+                    u = dep;
+                    break;
                 }
             }
         }
-        if (found_cyc && stack_len > cyc_start) {
-            MbBuf desc;
-            size_t k;
-            mb_buf_init(&desc);
-            for (k = cyc_start; k < stack_len; ++k) {
-                if (k > cyc_start) {
-                    (void)mb_buf_push_cstr(&desc, " -> ");
-                }
-                (void)mb_buf_push_cstr(&desc, g->nodes[stack[k]].manifest.name);
-            }
-            (void)mb_buf_push_cstr(&desc, " -> ");
-            (void)mb_buf_push_cstr(&desc, g->nodes[stack[cyc_start]].manifest.name);
-            mb_ws_set_err(
-                err,
-                MB_WS_ERR_CYCLE,
-                g->nodes[stack[cyc_start]].manifest.manifest_path,
-                0u,
-                "dependency cycle detected: %s",
-                desc.data ? desc.data : "<cycle>"
-            );
-            mb_buf_free(&desc);
+        cyc_start = dep_counts[u] - 1u;
+        mb_buf_init(&desc);
+        for (i = cyc_start; complete && i < stack_len; ++i) {
+            complete = mb_buf_push_cstr(&desc, g->nodes[stack[i]].manifest.name) &&
+                       mb_buf_push_cstr(&desc, " -> ");
+        }
+        if (complete && mb_buf_push_cstr(&desc, g->nodes[u].manifest.name)) {
+            mb_ws_set_err(err, MB_WS_ERR_CYCLE, g->nodes[u].manifest.manifest_path,
+                          0u, "dependency cycle detected: %s", desc.data);
         } else {
-            mb_ws_set_err(err, MB_WS_ERR_CYCLE, NULL, 0u, "dependency cycle detected in workspace graph");
+            mb_ws_set_err(err, MB_WS_ERR_CYCLE, g->nodes[u].manifest.manifest_path,
+                          0u, "dependency cycle detected (out of memory formatting cycle)");
         }
-        free(color);
-        free(stack);
+        mb_buf_free(&desc);
         goto cleanup;
     }
 
@@ -3249,6 +3435,7 @@ bool mb_ws_resolve_graph(
     MbTargetCfg host_cfg;
     const MbTargetCfg *target_cfg;
     MbWorkspaceGraph g;
+    MbManifestIndex manifests = {0};
     size_t root_idx = 0u;
     size_t i;
     bool changed;
@@ -3258,7 +3445,7 @@ bool mb_ws_resolve_graph(
     if (out_graph) {
         memset(out_graph, 0, sizeof(*out_graph));
     }
-    if (!root_manifest_or_dir || !out_graph) {
+    if (!root_manifest_or_dir || !out_graph || (opts && opts->root_feature_count && !opts->root_features)) {
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, root_manifest_or_dir, 0u, "invalid args to resolve_graph");
         return false;
     }
@@ -3273,15 +3460,13 @@ bool mb_ws_resolve_graph(
                                    ? opts->workspace_root_override
                                    : root_manifest_or_dir;
         if (!mb_ws_find_workspace_root(ws_start, &g.workspace, &g.has_workspace, err)) {
-            mb_ws_graph_free(&g);
-            return false;
+            goto fail;
         }
     }
 
     /* Load root crate. */
-    if (!mb_graph_add_node(&g, root_manifest_or_dir, &root_idx, err)) {
-        mb_ws_graph_free(&g);
-        return false;
+    if (!mb_graph_add_node(&g, &manifests, root_manifest_or_dir, &root_idx, err)) {
+        goto fail;
     }
 
     /* Seed root crate active features. */
@@ -3289,8 +3474,7 @@ bool mb_ws_resolve_graph(
         mb_crate_has_feature_def(&g.nodes[root_idx].manifest, "default")) {
         if (!mb_node_enable_feature_closure(&g.nodes[root_idx], "default", NULL)) {
             mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-            mb_ws_graph_free(&g);
-            return false;
+            goto fail;
         }
     }
     if (opts) {
@@ -3298,8 +3482,7 @@ bool mb_ws_resolve_graph(
             if (opts->root_features[i] != NULL) {
                 if (!mb_node_enable_feature_closure(&g.nodes[root_idx], opts->root_features[i], NULL)) {
                     mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                    mb_ws_graph_free(&g);
-                    return false;
+                    goto fail;
                 }
             }
         }
@@ -3311,8 +3494,7 @@ bool mb_ws_resolve_graph(
         changed = false;
         if (++iter_guard > 4096u) {
             mb_ws_set_err(err, MB_WS_ERR_CYCLE, NULL, 0u, "feature/dependency resolution did not converge");
-            mb_ws_graph_free(&g);
-            return false;
+            goto fail;
         }
 
         for (node_idx = 0u; node_idx < g.node_count; ++node_idx) {
@@ -3335,8 +3517,7 @@ bool mb_ws_resolve_graph(
                 if (dep->cfg_expr != NULL && dep->cfg_expr[0] != '\0') {
                     bool match = false;
                     if (!mb_eval_target_spec(dep->cfg_expr, target_cfg, node, &match, err)) {
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (!match) {
                         continue;
@@ -3359,8 +3540,7 @@ bool mb_ws_resolve_graph(
                             "dependency '%s' sets workspace = true but no [workspace] root was found",
                             dep->dep_key
                         );
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     ws_dep = mb_ws_lookup_dep(&g.workspace, lookup_name);
                     if (!ws_dep && dep->package != NULL) {
@@ -3375,8 +3555,7 @@ bool mb_ws_resolve_graph(
                             "workspace dependency '%s' not found in [workspace.dependencies]",
                             lookup_name
                         );
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (!dep->default_features_set) {
                         use_default_feats = ws_dep->default_features;
@@ -3389,8 +3568,7 @@ bool mb_ws_resolve_graph(
                                 sizeof(resolved_dep_dir),
                                 err
                             )) {
-                            mb_ws_graph_free(&g);
-                            return false;
+                            goto fail;
                         }
                         has_local_path = true;
                     }
@@ -3402,8 +3580,7 @@ bool mb_ws_resolve_graph(
                             sizeof(resolved_dep_dir),
                             err
                         )) {
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     has_local_path = true;
                 }
@@ -3419,13 +3596,11 @@ bool mb_ws_resolve_graph(
                             "external non-path dependency '%s' disallowed in strict local mode",
                             lookup_name
                         );
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (!mb_strlist_push_unique(&g.external_deps, &g.external_dep_count, lookup_name, NULL)) {
                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     continue;
                 }
@@ -3433,9 +3608,8 @@ bool mb_ws_resolve_graph(
                 /* 4. Load target crate (deduplicated by canonical manifest path). */
                 {
                     size_t prev_count = g.node_count;
-                    if (!mb_graph_add_node(&g, resolved_dep_dir, &target_idx, err)) {
-                        mb_ws_graph_free(&g);
-                        return false;
+                    if (!mb_graph_add_node(&g, &manifests, resolved_dep_dir, &target_idx, err)) {
+                        goto fail;
                     }
                     if (g.node_count > prev_count) {
                         changed = true;
@@ -3448,8 +3622,7 @@ bool mb_ws_resolve_graph(
 
                 if (!mb_node_add_dep_edge(node, target_idx, &edge_added)) {
                     mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                    mb_ws_graph_free(&g);
-                    return false;
+                    goto fail;
                 }
                 if (edge_added) {
                     changed = true;
@@ -3461,8 +3634,7 @@ bool mb_ws_resolve_graph(
                     bool fc = false;
                     if (!mb_node_enable_feature_closure(&g.nodes[target_idx], "default", &fc)) {
                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (fc) {
                         changed = true;
@@ -3475,8 +3647,7 @@ bool mb_ws_resolve_graph(
                                 &g.nodes[target_idx], ws_dep->features[fi], &fc
                             )) {
                             mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                            mb_ws_graph_free(&g);
-                            return false;
+                            goto fail;
                         }
                         if (fc) {
                             changed = true;
@@ -3487,8 +3658,7 @@ bool mb_ws_resolve_graph(
                     bool fc = false;
                     if (!mb_node_enable_feature_closure(&g.nodes[target_idx], dep->features[fi], &fc)) {
                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                        mb_ws_graph_free(&g);
-                        return false;
+                        goto fail;
                     }
                     if (fc) {
                         changed = true;
@@ -3519,8 +3689,7 @@ bool mb_ws_resolve_graph(
                                             &g.nodes[target_idx], slash + 1, &fc
                                         )) {
                                         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory");
-                                        mb_ws_graph_free(&g);
-                                        return false;
+                                        goto fail;
                                     }
                                     if (fc) {
                                         changed = true;
@@ -3536,12 +3705,17 @@ bool mb_ws_resolve_graph(
 
     /* Compute exact deterministic topological order (Kahn + lexicographic tie-breaking). */
     if (!mb_kahn_topo_sort(&g, err)) {
-        mb_ws_graph_free(&g);
-        return false;
+        goto fail;
     }
 
+    free(manifests.slots);
     *out_graph = g;
     return true;
+
+fail:
+    free(manifests.slots);
+    mb_ws_graph_free(&g);
+    return false;
 }
 
 bool mb_ws_select_subgraph(
@@ -3576,18 +3750,25 @@ bool mb_ws_select_subgraph(
         return false;
     }
 
-    for (root_idx = 0u; root_idx < graph->node_count; ++root_idx) {
-        const MbCrateManifest *manifest = &graph->nodes[root_idx].manifest;
-        if (manifest->lib_name && strcmp(manifest->lib_name, pkg_or_lib_name) == 0) {
-            break;
-        }
-    }
-    if (root_idx == graph->node_count) {
-        for (root_idx = 0u; root_idx < graph->node_count; ++root_idx) {
-            const MbCrateManifest *manifest = &graph->nodes[root_idx].manifest;
-            if (manifest->name && strcmp(manifest->name, pkg_or_lib_name) == 0) {
-                break;
+    /* Bootstrap feeds --print-graph's library names back to --workspace-pkg.
+     * A package can share another node's library name, so retain library
+     * precedence but never choose between two matches by discovery order. */
+    root_idx = graph->node_count;
+    for (unsigned pass = 0u; pass < 2u && root_idx == graph->node_count; ++pass) {
+        for (i = 0u; i < graph->node_count; ++i) {
+            const MbCrateManifest *manifest = &graph->nodes[i].manifest;
+            const char *name = pass == 0u ? manifest->lib_name : manifest->name;
+            if (!name || strcmp(name, pkg_or_lib_name) != 0) {
+                continue;
             }
+            if (root_idx != graph->node_count) {
+                const char *first = graph->nodes[root_idx].manifest.manifest_path;
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, manifest->manifest_path, 0u,
+                              "ambiguous crate '%s', also matched by '%s'",
+                              pkg_or_lib_name, first ? first : "<unknown manifest>");
+                return false;
+            }
+            root_idx = i;
         }
     }
     if (root_idx == graph->node_count) {
@@ -3608,6 +3789,12 @@ bool mb_ws_select_subgraph(
     queue[reachable_count++] = root_idx;
     for (i = 0u; i < reachable_count; ++i) {
         const MbGraphNode *node = &graph->nodes[queue[i]];
+        if (node->dep_count && !node->dep_indices) {
+            mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "missing dependency indices");
+            free(queue);
+            free(reachable);
+            return false;
+        }
         size_t j;
         for (j = 0u; j < node->dep_count; ++j) {
             size_t dep_idx = node->dep_indices[j];
@@ -3634,11 +3821,16 @@ bool mb_ws_select_subgraph(
         }
         if (reachable[idx]) {
             out_order[order_count++] = idx;
+            reachable[idx] = false;
         }
     }
 
     free(queue);
     free(reachable);
+    if (order_count != reachable_count) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "incomplete subgraph in topological order");
+        return false;
+    }
     *out_root_idx = root_idx;
     *out_count = order_count;
     return true;
@@ -3687,9 +3879,14 @@ static void mb_export_sym_free(MbExportSym *s) {
 }
 
 void mb_mbi_init(MbCrateIface *iface, const char *crate_name, const char *edition, uint64_t source_digest) {
+    if (!iface) { return; }
     memset(iface, 0, sizeof(*iface));
     iface->crate_name = mb_ws_strdup(crate_name ? crate_name : "");
     iface->edition = mb_ws_strdup(edition ? edition : "2024");
+    if (!iface->crate_name || !iface->edition) {
+        mb_mbi_free(iface);
+        return;
+    }
     iface->source_digest = source_digest;
 }
 
@@ -3700,7 +3897,7 @@ void mb_mbi_free(MbCrateIface *iface) {
     }
     free(iface->crate_name);
     free(iface->edition);
-    for (i = 0u; i < iface->symbol_count; ++i) {
+    for (i = 0u; iface->symbols && i < iface->symbol_count; ++i) {
         mb_export_sym_free(&iface->symbols[i]);
     }
     free(iface->symbols);
@@ -3709,6 +3906,7 @@ void mb_mbi_free(MbCrateIface *iface) {
 }
 
 static bool mb_mbi_rehash(MbCrateIface *iface, size_t new_cap) {
+    if (new_cap > SIZE_MAX / sizeof(size_t)) { return false; }
     size_t *slots = (size_t *)calloc(new_cap, sizeof(size_t));
     size_t i;
     size_t mask = new_cap - 1u;
@@ -3730,14 +3928,25 @@ static bool mb_mbi_rehash(MbCrateIface *iface, size_t new_cap) {
 }
 
 bool mb_mbi_add_symbol(MbCrateIface *iface, const MbExportSym *sym, MbWsError *err) {
-    MbExportSym copy;
+    MbExportSym copy, source;
     mb_ws_error_clear(err);
     if (!iface || !sym || !sym->name || sym->name[0] == '\0') {
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "invalid symbol passed to mb_mbi_add_symbol");
         return false;
     }
 
+    if (!iface->crate_name || !iface->edition) {
+        mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "uninitialized mbi metadata");
+        return false;
+    }
     if (iface->symbol_count == iface->symbol_cap) {
+        if (iface->symbol_cap > SIZE_MAX / sizeof(MbExportSym) / 2u) {
+            mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "too many mbi symbols");
+            return false;
+        }
+        /* sym may point into the array being grown. */
+        source = *sym;
+        sym = &source;
         size_t new_cap = iface->symbol_cap == 0u ? 16u : iface->symbol_cap * 2u;
         MbExportSym *next = (MbExportSym *)realloc(iface->symbols, new_cap * sizeof(MbExportSym));
         if (!next) {
@@ -3771,12 +3980,12 @@ bool mb_mbi_add_symbol(MbCrateIface *iface, const MbExportSym *sym, MbWsError *e
     iface->symbol_count += 1u;
 
     /* Maintain load factor <= 0.5 for strict O(1) lookup. */
-    if (iface->index_cap == 0u || (iface->symbol_count * 2u) >= iface->index_cap) {
-        size_t target_cap = iface->index_cap == 0u ? 32u : iface->index_cap * 2u;
-        while ((iface->symbol_count * 2u) >= target_cap) {
+    if (iface->symbol_count >= iface->index_cap / 2u) {
+        size_t target_cap = iface->index_cap ? iface->index_cap : 32u;
+        while (iface->symbol_count >= target_cap / 2u && target_cap <= SIZE_MAX / 2u) {
             target_cap *= 2u;
         }
-        if (!mb_mbi_rehash(iface, target_cap)) {
+        if (iface->symbol_count >= target_cap / 2u || !mb_mbi_rehash(iface, target_cap)) {
             iface->symbol_count -= 1u;
             mb_export_sym_free(&iface->symbols[iface->symbol_count]);
             mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory building mbi index");
@@ -3800,7 +4009,7 @@ const MbExportSym *mb_mbi_lookup(const MbCrateIface *iface, const char *module_p
     uint64_t h;
     size_t pos;
 
-    if (!iface || !name || iface->index_cap == 0u || iface->symbol_count == 0u) {
+    if (!iface || !name || !iface->symbols || !iface->index_slots || iface->index_cap == 0u || iface->symbol_count == 0u) {
         return NULL;
     }
     if (!module_path) {
@@ -3812,6 +4021,7 @@ const MbExportSym *mb_mbi_lookup(const MbCrateIface *iface, const char *module_p
 
     while (iface->index_slots[pos] != 0u) {
         size_t idx = iface->index_slots[pos] - 1u;
+        if (idx >= iface->symbol_count) { return NULL; }
         const MbExportSym *sym = &iface->symbols[idx];
         if (strcmp(sym->module_path, module_path) == 0 && strcmp(sym->name, name) == 0) {
             return sym;
@@ -3832,6 +4042,9 @@ static const char *mb_sym_kind_to_str(MbSymKind k) {
         case MB_SYM_TYPE_ALIAS: return "type";
         case MB_SYM_REEXPORT: return "reexport";
         case MB_SYM_MACRO: return "macro";
+        case MB_SYM_UNION: return "union";
+        case MB_SYM_MOD: return "mod";
+        case MB_SYM_VARIANT: return "variant";
     }
     return "unknown";
 }
@@ -3846,13 +4059,16 @@ static bool mb_sym_kind_from_str(const char *s, MbSymKind *out) {
     if (strcmp(s, "type") == 0) { *out = MB_SYM_TYPE_ALIAS; return true; }
     if (strcmp(s, "reexport") == 0) { *out = MB_SYM_REEXPORT; return true; }
     if (strcmp(s, "macro") == 0) { *out = MB_SYM_MACRO; return true; }
+    if (strcmp(s, "union") == 0) { *out = MB_SYM_UNION; return true; }
+    if (strcmp(s, "mod") == 0) { *out = MB_SYM_MOD; return true; }
+    if (strcmp(s, "variant") == 0) { *out = MB_SYM_VARIANT; return true; }
     return false;
 }
 
 static int mb_export_sym_cmp(const void *pa, const void *pb) {
     const MbExportSym *const *a = (const MbExportSym *const *)pa;
     const MbExportSym *const *b = (const MbExportSym *const *)pb;
-    int c = strcmp((*a)->module_path, (*b)->module_path);
+    int c = mb_ws_strcmp((*a)->module_path, (*b)->module_path);
     if (c != 0) {
         return c;
     }
@@ -3863,11 +4079,22 @@ static int mb_export_sym_cmp(const void *pa, const void *pb) {
     if ((*a)->kind != (*b)->kind) {
         return ((*a)->kind < (*b)->kind) ? -1 : 1;
     }
-    c = strcmp((*a)->c_symbol, (*b)->c_symbol);
+    c = mb_ws_strcmp((*a)->c_symbol, (*b)->c_symbol);
     if (c != 0) {
         return c;
     }
-    return strcmp((*a)->signature, (*b)->signature);
+    c = mb_ws_strcmp((*a)->signature, (*b)->signature);
+    if (c != 0) { return c; }
+    c = mb_ws_strcmp((*a)->reexport_target, (*b)->reexport_target);
+    if (c != 0) { return c; }
+    c = mb_ws_strcmp((*a)->generics, (*b)->generics);
+    if (c != 0) { return c; }
+    c = mb_ws_strcmp((*a)->detail, (*b)->detail);
+    if (c != 0) { return c; }
+    if ((*a)->is_unsafe != (*b)->is_unsafe) {
+        return (*a)->is_unsafe ? 1 : -1;
+    }
+    return (int)(*a)->is_const - (int)(*b)->is_const;
 }
 
 static bool mb_mbi_push_lpstr(MbBuf *b, const char *s) {
@@ -3901,6 +4128,12 @@ bool mb_mbi_serialize(const MbCrateIface *iface, char **out_buf, size_t *out_len
     }
 
     mb_buf_init(&b);
+    if (!iface->crate_name || !iface->edition || (iface->symbol_count && !iface->symbols) ||
+        iface->symbol_count > SIZE_MAX / sizeof(*iface->symbols) ||
+        iface->symbol_count > SIZE_MAX / sizeof(*sorted)) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "invalid mbi metadata or symbol table");
+        return false;
+    }
     if (iface->symbol_count > 0u) {
         sorted = (const MbExportSym **)malloc(iface->symbol_count * sizeof(const MbExportSym *));
         if (!sorted) {
@@ -3908,7 +4141,13 @@ bool mb_mbi_serialize(const MbCrateIface *iface, char **out_buf, size_t *out_len
             return false;
         }
         for (i = 0u; i < iface->symbol_count; ++i) {
-            sorted[i] = &iface->symbols[i];
+            const MbExportSym *s = &iface->symbols[i];
+            if (!s->name || !s->name[0]) {
+                free(sorted);
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "invalid mbi symbol at index %zu", i);
+                return false;
+            }
+            sorted[i] = s;
         }
         if (iface->symbol_count > 1u) {
             qsort(sorted, iface->symbol_count, sizeof(const MbExportSym *), mb_export_sym_cmp);
@@ -3977,7 +4216,7 @@ typedef struct MbMbiReader {
 
 static bool mb_mbi_expect_lit(MbMbiReader *r, const char *lit) {
     size_t n = strlen(lit);
-    if (r->pos + n > r->len || memcmp(r->buf + r->pos, lit, n) != 0) {
+    if (n > r->len - r->pos || memcmp(r->buf + r->pos, lit, n) != 0) {
         mb_ws_set_err(r->err, MB_WS_ERR_MBI_FORMAT, NULL, 0u, "expected '%s' in .mbi at offset %zu", lit, r->pos);
         return false;
     }
@@ -4008,7 +4247,7 @@ static bool mb_mbi_read_u64(MbMbiReader *r, uint64_t *out) {
 static bool mb_mbi_read_hex64(MbMbiReader *r, uint64_t *out) {
     uint64_t acc = 0u;
     size_t i;
-    if (r->pos + 16u > r->len) {
+    if (16u > r->len - r->pos) {
         mb_ws_set_err(r->err, MB_WS_ERR_MBI_FORMAT, NULL, 0u, "truncated hex64 in .mbi");
         return false;
     }
@@ -4070,7 +4309,7 @@ static bool mb_mbi_read_token(MbMbiReader *r, char *out, size_t cap) {
         ++r->pos;
     }
     n = r->pos - start;
-    if (n == 0u || n >= cap) {
+    if (n == 0u || n >= cap || memchr(r->buf + start, '\0', n) != NULL) {
         mb_ws_set_err(r->err, MB_WS_ERR_MBI_FORMAT, NULL, 0u, "invalid token in .mbi");
         return false;
     }
@@ -4124,9 +4363,9 @@ bool mb_mbi_deserialize(const char *buf, size_t len, MbCrateIface *out_iface, Mb
         return false;
     }
 
-    mb_mbi_init(&tmp, crate_name, edition, digest);
-    free(crate_name);
-    free(edition);
+    tmp.crate_name = crate_name;
+    tmp.edition = edition;
+    tmp.source_digest = digest;
 
     for (i = 0u; i < sym_count; ++i) {
         char kind_tok[32];
@@ -4208,15 +4447,14 @@ bool mb_mbi_write_file(const MbCrateIface *iface, const char *path, MbWsError *e
     if (!mb_mbi_serialize(iface, &buf, &len, err)) {
         return false;
     }
-    fp = fopen(path, "wb");
+    fp = mb_open_regular(path, NULL, err);
     if (!fp) {
         free(buf);
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s' for writing: %s", path, strerror(errno));
         return false;
     }
     nw = len > 0u ? fwrite(buf, 1u, len, fp) : 0u;
     free(buf);
-    if (nw != len || fclose(fp) != 0) {
+    if (fclose(fp) != 0 || nw != len) {
         mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "failed writing '%s'", path);
         return false;
     }
@@ -4325,6 +4563,9 @@ static bool mb_win_append_quoted_arg(MbBuf *b, const char *arg) {
     }
     for (p = arg; *p != '\0'; ++p) {
         if (*p == '\\') {
+            if (backslashes == SIZE_MAX / 2u) {
+                return false;
+            }
             ++backslashes;
         } else if (*p == '"') {
             size_t k;
@@ -4484,9 +4725,11 @@ static pid_t mb_spawn_cc(char *const *argv, bool suppress_output) {
     if (pid == 0) {
         if (suppress_output) {
             int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDOUT_FILENO);
-                (void)dup2(devnull, STDERR_FILENO);
+            if (devnull < 0 || dup2(devnull, STDOUT_FILENO) < 0 ||
+                dup2(devnull, STDERR_FILENO) < 0) {
+                _exit(127);
+            }
+            if (devnull != STDOUT_FILENO && devnull != STDERR_FILENO) {
                 close(devnull);
             }
         }
@@ -4536,12 +4779,39 @@ bool mb_ws_compile_objects_parallel(
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "unit_count must be > 0");
         return false;
     }
+    /* Include fixed arguments and the NULL terminator for both platforms. */
+    if (unit_count > SIZE_MAX / sizeof(*units) ||
+        extra_cflags > SIZE_MAX / sizeof(char *) - 10u ||
+        unit_count > SIZE_MAX / sizeof(char *) - 6u ||
+        extra_ldflags > SIZE_MAX / sizeof(char *) - 6u - unit_count) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "too many compile units or flags");
+        return false;
+    }
     {
         size_t u;
+        for (u = 0u; u < extra_cflags; ++u) {
+            if (!opts->extra_cflags || !opts->extra_cflags[u]) {
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "missing compile flag %zu", u);
+                return false;
+            }
+        }
+        for (u = 0u; u < extra_ldflags; ++u) {
+            if (!opts->extra_ldflags || !opts->extra_ldflags[u]) {
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "missing link flag %zu", u);
+                return false;
+            }
+        }
         for (u = 0u; u < unit_count; ++u) {
             if (!units[u].c_path || units[u].c_path[0] == '\0' ||
                 !units[u].o_path || units[u].o_path[0] == '\0') {
                 mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "unit %zu has empty c_path or o_path", u);
+                return false;
+            }
+            if (!mb_validate_file_path(units[u].o_path, false, err)) {
+                res.exit_status = 1;
+                res.failed_index = u;
+                (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", units[u].o_path);
+                if (out_result) { *out_result = res; }
                 return false;
             }
         }
@@ -4558,6 +4828,10 @@ bool mb_ws_compile_objects_parallel(
         max_jobs = 1u;
     }
 
+    if (max_jobs > SIZE_MAX / sizeof(*slots)) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "too many workers");
+        return false;
+    }
     slots = (MbWorkerSlot *)calloc(max_jobs, sizeof(MbWorkerSlot));
     if (!slots) {
         mb_ws_set_err(err, MB_WS_ERR_OOM, NULL, 0u, "out of memory allocating worker pool");
@@ -4718,8 +4992,9 @@ bool mb_ws_compile_objects_parallel(
             argv[ac] = NULL;
 
             pid = mb_spawn_cc(argv, suppress);
-            free(argv);
             if (pid < 0) {
+                int saved_errno = errno;
+                free(argv);
                 had_compile_fail = true;
                 lowest_fail_idx = next_unit;
                 lowest_fail_code = 1;
@@ -4730,10 +5005,11 @@ bool mb_ws_compile_objects_parallel(
                     0u,
                     "fork() failed for '%s': %s",
                     units[next_unit].c_path,
-                    strerror(errno)
+                    strerror(saved_errno)
                 );
                 break;
             }
+            free(argv);
 
             slots[active].pid = pid;
             slots[active].unit_index = next_unit;
@@ -4843,8 +5119,11 @@ bool mb_ws_compile_objects_parallel(
             target_exe = exe_buf;
         }
 
-        if (!argv) {
-            mb_ws_set_err(err, MB_WS_ERR_OOM, target_exe, 0u, "out of memory building link argv");
+        if (!argv || !mb_validate_file_path(target_exe, false, err)) {
+            if (!argv) {
+                mb_ws_set_err(err, MB_WS_ERR_OOM, target_exe, 0u, "out of memory building link argv");
+            }
+            free(argv);
             res.ok = false;
             res.exit_status = 1;
             res.failed_in_link = true;
@@ -4948,8 +5227,11 @@ bool mb_ws_compile_objects_parallel(
         pid_t done;
         int code;
 
-        if (!argv) {
-            mb_ws_set_err(err, MB_WS_ERR_OOM, out_exe, 0u, "out of memory building link argv");
+        if (!argv || !mb_validate_file_path(out_exe, false, err)) {
+            if (!argv) {
+                mb_ws_set_err(err, MB_WS_ERR_OOM, out_exe, 0u, "out of memory building link argv");
+            }
+            free(argv);
             res.ok = false;
             res.exit_status = 1;
             res.failed_in_link = true;

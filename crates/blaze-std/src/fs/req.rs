@@ -512,22 +512,60 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
 {
     type Error = DirectFsHandlerError;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: FsRequest<'io, 'a>) -> Result<(), Self::Error> {
+        use blaze_machine::Handler as _;
+
+        match request {
+            FsRequest::OpenWrite(req) => self.handler.discard(req),
+            FsRequest::WriteFrom(req) => self.handler.discard(req),
+            FsRequest::Flush(req) => self.handler.discard(req),
+            FsRequest::Close(req) => self.handler.discard(req),
+            FsRequest::RenameFlushed(req) => self.handler.discard(req),
+            FsRequest::SyncDir(req) => self.handler.discard(req),
+            FsRequest::OpenRead(req) => self.handler.discard(req),
+            FsRequest::ReadInto(req) => self.handler.discard(req),
+            FsRequest::Stat(req) => self.handler.discard(req),
+            FsRequest::ReadAll(req) => {
+                req.into_parts().3.release();
+                Ok(())
+            }
+            FsRequest::WriteDurable(req) => {
+                req.into_parts().2.release();
+                Ok(())
+            }
+            FsRequest::Read(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::RenameUnsynced(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::List(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Remove(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::MakeDir(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::RemoveDir(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Truncate(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Lock(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Unlock(req) => { let _ = req.into_lock(); Ok(()) }
+            FsRequest::CopyData(req) => { let _ = req.into_parts(); Ok(()) }
+        }
+    }
+
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        // All request types share one direct handler and one task table.
+        blaze_machine::Handler::<OpenWrite<'io>>::finish_run(self.handler)
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: FsRequest<'io, 'a>,
-        deliver: impl FnOnce(blaze_machine::Perform<FsAnswer<'io, 'a, '_>>) -> Out,
+        #[blaze::consumes] request: FsRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<FsAnswer<'io, 'a, '_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         use blaze_machine::{Handler as _, Perform};
 
-        macro_rules! forward {
-            ($req:ident, $answer:ident) => {
-                self.handler.perform($req, |perf| {
-                    deliver(match perf {
-                        Perform::Answered(ans) => Perform::Answered(FsAnswer::$answer(ans)),
-                        Perform::Stopped(s) => Perform::Stopped(s),
-                    })
-                })
-            };
+        fn forward<#[blaze::linear] Answer, #[blaze::linear] Wrapped>(
+            #[blaze::consumes] outcome: Perform<Answer>,
+            wrap: impl FnOnce(Answer) -> Wrapped,
+        ) -> Perform<Wrapped> {
+            match outcome {
+                Perform::Answered(answer) => Perform::Answered(wrap(answer)),
+                Perform::Stopped(stop) => Perform::Stopped(stop),
+            }
         }
 
         fn unsupported() -> DirectFsHandlerError {
@@ -537,12 +575,12 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
         }
 
         match request {
-            FsRequest::OpenWrite(req) => forward!(req, OpenedWrite),
-            FsRequest::WriteFrom(req) => forward!(req, Written),
-            FsRequest::Flush(req) => forward!(req, Flushed),
-            FsRequest::Close(req) => forward!(req, Closed),
-            FsRequest::RenameFlushed(req) => forward!(req, Renamed),
-            FsRequest::SyncDir(req) => forward!(req, SyncedDir),
+            FsRequest::OpenWrite(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::OpenedWrite))),
+            FsRequest::WriteFrom(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Written))),
+            FsRequest::Flush(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Flushed))),
+            FsRequest::Close(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Closed))),
+            FsRequest::RenameFlushed(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Renamed))),
+            FsRequest::SyncDir(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::SyncedDir))),
             FsRequest::Remove(req) => {
                 let _ = req.into_parts();
                 Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
@@ -551,63 +589,11 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
                     }),
                 )))))
             }
-            FsRequest::ReadInto(req) => {
-                let (_, _, buf) = req.into_parts();
-                buf.release();
-                Err(unsupported())
-            }
-            FsRequest::ReadAll(req) => {
-                let (_, _, _, buf) = req.into_parts();
-                buf.release();
-                Err(unsupported())
-            }
-            FsRequest::WriteDurable(req) => {
-                let (_, _, buf) = req.into_parts();
-                buf.release();
-                Err(unsupported())
-            }
-            FsRequest::OpenRead(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Read(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::RenameUnsynced(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Stat(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::List(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::MakeDir(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::RemoveDir(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Truncate(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Lock(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Unlock(req) => {
-                let _ = req.into_lock();
-                Err(unsupported())
-            }
-            FsRequest::CopyData(req) => {
-                let _ = req.into_parts();
+            unsupported_req @ (FsRequest::ReadInto(_) | FsRequest::ReadAll(_) | FsRequest::WriteDurable(_)
+                | FsRequest::OpenRead(_) | FsRequest::Read(_) | FsRequest::RenameUnsynced(_)
+                | FsRequest::Stat(_) | FsRequest::List(_) | FsRequest::MakeDir(_) | FsRequest::RemoveDir(_)
+                | FsRequest::Truncate(_) | FsRequest::Lock(_) | FsRequest::Unlock(_) | FsRequest::CopyData(_)) => {
+                self.discard(unsupported_req)?;
                 Err(unsupported())
             }
         }
@@ -745,10 +731,9 @@ mod tests {
         fn readback_direct<B: DirectFsBackend>(
             backend: &mut B,
             target: &FileName,
-            expected_len: usize,
+            expected: &[u8],
             alloc: blaze_own::Alloc<'static>,
-        ) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-            let mut out = blaze_own::Vec::new_in(alloc);
+        ) {
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(backend, TaskId(22), brand, alloc);
                 let ro = handler.root().narrow_read_only();
@@ -764,7 +749,7 @@ mod tests {
                     file.read_into(ReadIntoOpts {
                         at: ByteOffset(0),
                         buf: DmaBuf::with_capacity_in(
-                            ByteLen(u32::try_from(expected_len + 32).expect("len fits u32")),
+                            ByteLen(u32::try_from(expected.len() + 32).expect("len fits u32")),
                             alloc,
                         ),
                     }),
@@ -781,8 +766,8 @@ mod tests {
                     }
                     Err(err) => panic!("read_into handler ok: {err:?}"),
                 };
-                assert_eq!(filled.filled, ByteLen(expected_len as u32));
-                out.extend_from_slice(filled.buf.as_slice());
+                assert_eq!(filled.filled, ByteLen(u32::try_from(expected.len()).expect("len fits u32")));
+                assert_eq!(filled.buf.as_slice(), expected);
                 filled.buf.release();
                 assert_eq!(
                     handler
@@ -795,7 +780,6 @@ mod tests {
                 );
                 assert_eq!(handler.finish_checked(), Ok(()));
             });
-            out
         }
 
         fn publish_and_readback<B: DirectFsBackend>(
@@ -805,8 +789,7 @@ mod tests {
             target: &FileName,
             payload: &[u8],
             alloc: blaze_own::Alloc<'static>,
-        ) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-            let mut out = blaze_own::Vec::new_in(alloc);
+        ) {
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(backend, TaskId(21), brand, alloc);
                 let root = handler.root();
@@ -852,8 +835,8 @@ mod tests {
                     }
                     Err(err) => panic!("read_into handler ok: {err:?}"),
                 };
-                assert_eq!(filled.filled, ByteLen(payload.len() as u32));
-                out.extend_from_slice(filled.buf.as_slice());
+                assert_eq!(filled.filled, ByteLen(u32::try_from(payload.len()).expect("len fits u32")));
+                assert_eq!(filled.buf.as_slice(), payload);
                 filled.buf.release();
                 assert_eq!(
                     handler
@@ -866,7 +849,6 @@ mod tests {
                 );
                 assert_eq!(handler.finish_checked(), Ok(()));
             });
-            out
         }
 
         let h = heap();
@@ -881,8 +863,8 @@ mod tests {
         let tmp = FileName::new("record.tmp").expect("valid tmp name");
         let target = FileName::new("record.bin").expect("valid target name");
         let mut payload = [0u8; 2048];
-        for (i, slot) in payload.iter_mut().enumerate() {
-            *slot = ((i.wrapping_mul(29).wrapping_add(11)) & 0xFF) as u8;
+        for (i, slot) in (0u8..=u8::MAX).cycle().zip(&mut payload) {
+            *slot = i.wrapping_mul(29).wrapping_add(11);
         }
 
         // 1. Publish durably via `publish_atomic_direct` over `NativeDirectFs` AND `Sim`
@@ -920,8 +902,7 @@ mod tests {
         assert_eq!(sim.contents(&target).as_slice(), payload.as_slice());
 
         // Real OS temp dir holds the exact published bytes and no leftover tmp file.
-        let disk_bytes = readback_direct(&mut native, &target, payload.len(), h.alloc());
-        assert_eq!(disk_bytes.as_slice(), payload.as_slice());
+        readback_direct(&mut native, &target, &payload, h.alloc());
         assert!(!dir.join("record.tmp").exists(), "native tmp must not remain after rename");
 
         // 2. Drive `AtomicPublishMachine` via `publish_atomic_machine` over caller-owned
@@ -930,12 +911,8 @@ mod tests {
         let target2 = FileName::new("record2.bin").expect("valid target2 name");
         let payload2 = b"blaze-direct-atomic-publish-machine-v2";
 
-        let native_readback =
-            publish_and_readback(&cx, &mut native, &tmp2, &target2, payload2, h.alloc());
-        let sim_readback =
-            publish_and_readback(&cx, &mut sim, &tmp2, &target2, payload2, h.alloc());
-        assert_eq!(native_readback.as_slice(), payload2);
-        assert_eq!(native_readback, sim_readback);
+        publish_and_readback(&cx, &mut native, &tmp2, &target2, payload2, h.alloc());
+        publish_and_readback(&cx, &mut sim, &tmp2, &target2, payload2, h.alloc());
 
         drop(dir);
         assert!(!root_path.exists(), "temp dir guard must clean up {}", root_path.display());

@@ -15,7 +15,7 @@
 //! `Display` prints the class alone, the text the row's second field was before, so every
 //! reader that printed `{class}` prints the same.
 
-use super::*;
+use super::{Box, CheckFail, Front2Refusal, ItemKey, LibKey, Records, String, format, tc};
 
 use crate::front2::row_path::gap_split;
 use crate::front2::source::NamesSource;
@@ -71,7 +71,55 @@ impl LeftOut {
                 None => (Box::default(), None),
             },
             Front2Refusal::Check(CheckFail::Diags { owner, diags, .. }) => (Box::default(), diags.first().map(|(_, range, _)| LeftAt::In { item: *owner, range: *range })),
-            _ => (Box::default(), None),
+            Front2Refusal::Check(
+                CheckFail::NothingToFill { .. }
+                | CheckFail::Head { .. }
+                | CheckFail::Buckets { .. }
+                | CheckFail::Tables { .. }
+                | CheckFail::ImplQuestion { .. }
+                | CheckFail::Check { .. }
+                | CheckFail::Rounds { .. }
+                | CheckFail::Const { .. }
+                | CheckFail::Resolve { .. }
+                | CheckFail::ReadsDiffer { .. }
+                | CheckFail::InlineFor { .. }
+                | CheckFail::Frame { .. },
+            )
+            | Front2Refusal::Front(..)
+            | Front2Refusal::MissingModule { .. }
+            | Front2Refusal::ItemMacro { .. }
+            | Front2Refusal::AmbiguousModule { .. }
+            | Front2Refusal::NoMain
+            | Front2Refusal::MainTakenBy { .. }
+            | Front2Refusal::MainNotWritten { .. }
+            | Front2Refusal::Lower(..)
+            | Front2Refusal::Spell(..)
+            | Front2Refusal::Asked { .. }
+            | Front2Refusal::Unchecked { .. }
+            | Front2Refusal::NoBody { .. }
+            | Front2Refusal::Const { .. }
+            | Front2Refusal::Static { .. }
+            | Front2Refusal::Capped { .. }
+            | Front2Refusal::NoHead { .. }
+            | Front2Refusal::Attrs { .. }
+            | Front2Refusal::Linkage { .. }
+            | Front2Refusal::Unlisted { .. }
+            | Front2Refusal::Unplaced { .. }
+            | Front2Refusal::Abi { .. }
+            | Front2Refusal::Literal { .. }
+            | Front2Refusal::Intrinsic { .. }
+            | Front2Refusal::TargetIntrinsic { .. }
+            | Front2Refusal::TwoEntries { .. }
+            | Front2Refusal::AdtRow { .. }
+            | Front2Refusal::ObjectTrait { .. }
+            | Front2Refusal::Lang { .. }
+            | Front2Refusal::OwnLeftOut { .. }
+            | Front2Refusal::NoLangStart { .. }
+            | Front2Refusal::Start { .. }
+            | Front2Refusal::NoHostedStart
+            | Front2Refusal::StartFact { .. }
+            | Front2Refusal::Lazy(..)
+            | Front2Refusal::NoRowPath(..) => (Box::default(), None),
         };
         LeftOut { class, split, whole, at, refusal }
     }
@@ -101,6 +149,34 @@ fn gap_at(g: &Gap) -> Option<LeftAt> {
         Gap::UnreadImpl(impl_, _) => Some(LeftAt::Lib(*impl_)),
         Gap::FnHead(k, _) => Some(LeftAt::Item(*k)),
         Gap::BodyConst { owner, gap } => Some(LeftAt::In { item: *owner, range: tc::Range { start: gap.range.start, end: gap.range.end } }),
-        _ => None,
+        Gap::WhereConst(..)
+        | Gap::Key(..)
+        | Gap::CtorFn(..)
+        | Gap::BuiltinTypePath(..)
+        | Gap::Lang(..)
+        | Gap::BodyRecord(..)
+        | Gap::TypeAlias(..)
+        | Gap::AliasHead(..)
+        | Gap::ImplAssocType(..)
+        | Gap::Unspelled(..)
+        | Gap::Resolve(..)
+        | Gap::Fill(..)
+        | Gap::VariantOfNoEnum(..)
+        | Gap::Hidden(..)
+        | Gap::HiddenRow { .. }
+        | Gap::CoroutineRow { .. }
+        | Gap::Local(..)
+        | Gap::ForeignClosure { .. }
+        | Gap::Kind(..)
+        | Gap::Site { .. }
+        | Gap::FieldDefaults(..)
+        | Gap::Sight(..)
+        | Gap::MemberVisibility { .. }
+        | Gap::FieldVisibility { .. }
+        | Gap::NoTraitModule { .. }
+        | Gap::MemberStability { .. }
+        | Gap::Ask(..)
+        | Gap::InferredOutputCycle { .. }
+        | Gap::InferredOutputFailed { .. } => None,
     }
 }

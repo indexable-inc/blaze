@@ -21,7 +21,7 @@ use crate::rules::func_scan::{
     Binding, find_stmt_semi, range_has_assignment, range_has_early_exit, range_mentions_ident,
 };
 use crate::rules::scope_track::is_locally_allowed;
-use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
+use crate::rules::{Kind, Module, Sink, View, nested_item_end};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -29,7 +29,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualFoldReduce,
     name: "manual-fold-reduce",
     lint: "manual_fold_reduce",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "manual-fold-reduce",
@@ -112,39 +112,16 @@ pub(super) fn collect_float_params<'u>(
     out: &mut [FloatParam<'u>; MAX_FLOAT_PARAMS],
     out_len: &mut usize,
 ) {
-    let mut cur = from;
-    // Bounded: advances `cur` strictly forward up to `to`.
-    while cur < to {
-        // Find top-level comma terminating this parameter.
-        let mut end = cur;
-        // Bounded: scans to `,` or `to`.
-        while end < to {
-            if let Some(tok) = view.tok(end) {
-                match tok.k {
-                    K::P(b'(' | b'[' | b'{') => {
-                        let Some(close) = view.closing(end) else { return };
-                        end = (close + 1).min(to);
-                        continue;
-                    }
-                    K::P(b',') => break,
-                    _ => {}
-                }
-            }
-            end += 1;
-        }
-        let name_idx = if view.is_ident(cur, "mut") { cur + 1 } else { cur };
-        if name_idx + 2 < end
-            && let Some(name) = view.ident(name_idx)
-            && view.punct(name_idx + 1, b':')
-            && !view.colons(name_idx + 1)
-            && range_has_float_hint(view, name_idx + 2, end)
-            && *out_len < MAX_FLOAT_PARAMS
-        {
-            out[*out_len] = FloatParam { name, fn_depth: target_fn_depth };
+    let Some(open) = from.checked_sub(1) else { return };
+    super::parallel_maps::for_each_fn_param_type(view, open, to, |start, end| {
+        let Some(name_idx) = start.checked_sub(2) else { return };
+        let Some(name) = view.ident(name_idx) else { return };
+        let Some(slot) = out.get_mut(*out_len) else { return };
+        if range_has_float_hint(view, start, end) {
+            *slot = FloatParam { name, fn_depth: target_fn_depth };
             *out_len += 1;
         }
-        cur = end + 1;
-    }
+    });
 }
 
 /// Recognizes a non-float scalar initializer, including its type annotation when present.
@@ -165,8 +142,8 @@ pub(super) fn is_non_float_scalar_initializer(
         return true;
     }
     // Form 2: `<int_ty>::MIN` or `<int_ty>::MAX`.
-    if let Some(ty_name) = view.ident(init_from)
-        && INT_TYPES.contains(&ty_name)
+    let Some(id) = view.ident(init_from) else { return false };
+    if INT_TYPES.contains(&id)
         && view.colons(init_from + 1)
         && matches!(view.ident(init_from + 3), Some("MIN" | "MAX"))
         && view.punct(init_from + 4, b';')
@@ -175,7 +152,6 @@ pub(super) fn is_non_float_scalar_initializer(
     }
     // Form 3: simple identifier initializer (not bool/Option literal and not a float fn param).
     if view.punct(init_from + 1, b';')
-        && let Some(id) = view.ident(init_from)
         && !matches!(id, "true" | "false" | "None" | "f16" | "f32" | "f64" | "f128")
     {
         return !float_params.iter().any(|p| p.fn_depth == fn_depth && p.name == id);
@@ -242,14 +218,13 @@ fn matches_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -
         && !view.pair(from + 1, b'=', b'>')
         && view.is_ident(from + 2, acc)
         && view.punct(from + 3, b'.')
-        && let Some(method) = view.ident(from + 4)
-        && MONOID_METHODS.contains(&method)
+        && view.ident(from + 4).is_some_and(|method| MONOID_METHODS.contains(&method))
         && view.punct(from + 5, b'(')
-        && let Some(close) = view.closing(from + 5)
-        && close + 1 == stmt_end
-        && close > from + 6
     {
-        return !range_has_early_exit(view, from + 6, close)
+        let Some(close) = view.closing(from + 5) else { return false };
+        return close + 1 == stmt_end
+            && close > from + 6
+            && !range_has_early_exit(view, from + 6, close)
             && !range_has_assignment(view, from + 6, close)
             && !range_mentions_ident(view, from + 6, close, acc);
     }
@@ -259,28 +234,11 @@ fn matches_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -
 
 /// Matches `from..to` consisting solely of `if <pure_cond> { <monoid_stmt> }[;]` (no `else`).
 fn matches_if_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -> bool {
-    if from >= to || !view.is_ident(from, "if") || view.is_ident(from + 1, "let") {
+    if view.is_ident(from + 1, "let") {
         return false;
     }
-    let Some(then_open) = find_loop_body_open(view, from + 1) else {
-        return false;
-    };
-    if then_open >= to {
-        return false;
-    }
-    let Some(then_close) = view.closing(then_open) else {
-        return false;
-    };
-    if then_close >= to {
-        return false;
-    }
-    let mut after = then_close + 1;
-    if after < to && view.punct(after, b';') {
-        after += 1;
-    }
-    if after != to {
-        return false;
-    }
+    let Some((_, _, then_open, then_close)) = super::manual_any_all_find::match_sole_if_no_else(view, from, to)
+    else { return false };
     if range_has_early_exit(view, from + 1, then_open)
         || range_has_assignment(view, from + 1, then_open)
         || range_mentions_ident(view, from + 1, then_open, acc)
@@ -296,6 +254,17 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::ManualFoldReduce;
+
+    #[test]
+    fn annotated_float_seed_and_comptime_are_excluded() {
+        assert_eq!(found(R,
+            "fn f(seed: u64) using alloc: Alloc<'_> { let mut n = seed; for x in xs { n += x |> size; } }",
+            FILE), [("manual-fold-reduce", "for x in xs")]);
+        none(R, &[
+            "fn f(#[hint] seed: f32) using alloc: Alloc<'_> { let mut n = seed; for x in xs { n += x; } }",
+            "pub comptime fn f() -> type { let mut n = 0; for x in xs { n += x; } Array<n> }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

@@ -71,6 +71,21 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use crate::extensions::Lossy;
 
+/// Contain panics from our CEF and Objective-C handler bodies before returning to the caller.
+#[cfg(target_os = "macos")]
+fn callback<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(payload) => {
+            // Release the payload's resources unless its destructor itself panics.
+            if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+                let _secondary = core::mem::ManuallyDrop::new(second);
+            }
+            fallback
+        }
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!("harness-browser: the harness's embedded browser runs on macOS only (crates/harness/README.md)");
@@ -113,6 +128,7 @@ enum MainError {
     Nul { lib: PathBuf },
     SandboxLoad { lib: PathBuf, why: CString },
     NoSandboxInit { lib: PathBuf },
+    NoSandboxDestroy { lib: PathBuf },
     SandboxRefused { lib: PathBuf },
     NotSubprocess { code: i32 },
     Env { name: &'static str, error: std::env::VarError },
@@ -143,6 +159,7 @@ impl Show for MainError {
             Self::Nul { lib } => path_text(out, lib).str(" has a NUL byte"),
             Self::SandboxLoad { lib, why } => path_text(out.str("loading the sandbox library "), lib).str(": ").show(&Lossy(why.as_bytes())),
             Self::NoSandboxInit { lib } => path_text(out, lib).str(" has no cef_sandbox_initialize"),
+            Self::NoSandboxDestroy { lib } => path_text(out, lib).str(" has no cef_sandbox_destroy"),
             Self::SandboxRefused { lib } => path_text(out.str("cef_sandbox_initialize ("), lib).str(") refused to sandbox this helper"),
             Self::NotSubprocess { code } => {
                 out.str("started with --type= but cef_execute_process returned ").int(*code).str(" (not a CEF sub-process)")
@@ -189,10 +206,32 @@ fn load_framework(exe: &Path, helper: bool) -> Result<library_loader::LibraryLoa
 
 // ---------------------------------------------------------------- helpers
 
-/// The helper's sandbox context (`cef_sandbox_initialize`'s), kept for the process's life.
+/// The helper drops the sandbox after CEF unloads and before returning to main.
 #[cfg(target_os = "macos")]
 struct Sandbox {
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+    _library: SandboxLibrary,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // SAFETY: this owns one successful initialization. Its matching destructor
+        // is resolved from _library, which remains loaded until this call returns.
+        unsafe { (self.destroy)(self.ctx) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SandboxLibrary(*mut c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for SandboxLibrary {
+    fn drop(&mut self) {
+        // SAFETY: we own one successful dlopen. Any initialized context was destroyed before this drop.
+        unsafe { libc::dlclose(self.0) };
+    }
 }
 
 /// Initialise the macOS sandbox before the framework loads, with `libcef_sandbox.dylib` beside the framework. libc's
@@ -201,25 +240,38 @@ struct Sandbox {
 fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
     let lib = parent(exe)?.join("../../../Chromium Embedded Framework.framework/Libraries/libcef_sandbox.dylib");
     let Ok(c) = CString::new(lib.as_os_str().as_bytes()) else { return Err(MainError::Nul { lib }) };
-    // SAFETY: dlopen of a path we built; the handle is kept for the process's life (never dlclosed).
+    // SAFETY: c is a live NUL-terminated path and both flags are valid on macOS.
     let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if h.is_null() {
-        // SAFETY: dlerror's thread-local message, read at once and copied.
-        let why = unsafe { core::ffi::CStr::from_ptr(libc::dlerror()) }.to_owned();
+        // SAFETY: dlerror takes no arguments. Its non-null thread-local C string is copied immediately.
+        let why = unsafe {
+            let message = libc::dlerror();
+            if message.is_null() { c"dlopen failed without a diagnostic".to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
+        };
         return Err(MainError::SandboxLoad { lib, why });
     }
-    // SAFETY: a symbol of the handle just opened.
-    let sym = unsafe { libc::dlsym(h, c"cef_sandbox_initialize".as_ptr()) };
+    let library = SandboxLibrary(h);
+    // SAFETY: library owns the live handle and the static symbol name is NUL-terminated.
+    let sym = unsafe { libc::dlsym(library.0, c"cef_sandbox_initialize".as_ptr()) };
     if sym.is_null() {
         return Err(MainError::NoSandboxInit { lib });
     }
-    // SAFETY: cef_sandbox.h's `void* cef_sandbox_initialize(int argc, char** argv)`.
-    let init: extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = unsafe { core::mem::transmute(sym) };
-    let ctx = init(args.argc, args.argv);
+    // SAFETY: the live library handle owns both symbols. Resolve cleanup before creating a context.
+    let destroy = unsafe { libc::dlsym(library.0, c"cef_sandbox_destroy".as_ptr()) };
+    if destroy.is_null() {
+        return Err(MainError::NoSandboxDestroy { lib });
+    }
+    // SAFETY: cef_sandbox_destroy takes the opaque context pointer and returns void (cef_sandbox.h).
+    let destroy: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(destroy) };
+    // SAFETY: cef_sandbox.h specifies this ABI. The library and CEF's argument storage are live through the call.
+    let ctx = unsafe {
+        let init: unsafe extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = core::mem::transmute(sym);
+        init(args.argc, args.argv)
+    };
     if ctx.is_null() {
         return Err(MainError::SandboxRefused { lib });
     }
-    Ok(Sandbox { _ctx: ctx })
+    Ok(Sandbox { ctx, destroy, _library: library })
 }
 
 #[cfg(target_os = "macos")]
@@ -259,10 +311,9 @@ fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, MainError> {
     };
     let home_bytes = blaze_own::HostPath::from_bytes(home_text.as_bytes());
     let dir_bytes = harness_proto::browser::dir(home_bytes, alloc);
-    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&dir_bytes));
-    let mut home = blaze_own::Vec::with_capacity_in(home_text.len(), alloc);
-    home.extend_from_slice(home_text.as_bytes());
-    let config = host::Config { home, dir: dir_bytes, daemon_pid, alloc };
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(dir_bytes.as_slice()));
+    let service = harness_proto::browser::service_name(home_bytes, alloc);
+    let config = host::Config { service, dir: dir_bytes, daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|error| MainError::CreateDir { path: dir.clone(), error })?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| MainError::Chmod { path: dir.clone(), error })?;
     let profile = dir.join("profile");

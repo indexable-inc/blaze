@@ -67,14 +67,14 @@ pub(crate) struct Lexed<'t> {
 /// the outline's keys ([`ByTokens`]) and the control that puts trivia back in them ([`ByBytes`]).
 /// A head (an unnamed entry's sibling key) is its tokens under either: it names, it holds nothing.
 pub trait Feed {
-    /// Whether `item`'s own text is fed by its bytes.
+    /// Whether this entry and its entire subtree must be fed by bytes.
     fn by_bytes(item: &Item) -> bool;
 }
 
 /// Tokens, but where a macro may read the layout (crate docs, "Identity", rule 21): an entry whose
 /// own tokens call a macro or carry an attribute that is no inert built-in one
-/// ([`ItemFlags::MACRO_CALL`]) is fed by its bytes. The expander tracks adjacency beyond the
-/// parser's punctuation joints: for example, `stringify!(a+b)` and `stringify!(a + b)` can print
+/// ([`ItemFlags::MACRO_CALL`]) and all its descendants are fed by bytes. The expander tracks
+/// adjacency beyond the parser's punctuation joints: `stringify!(a+b)` and `stringify!(a + b)` can print
 /// differently. Eager position macros can also observe a change in trivia before a call.
 pub struct ByTokens;
 
@@ -110,9 +110,9 @@ const SHORT: u32 = 1024;
 pub(crate) enum By {
     /// Its position alone (a tuple field): nothing more.
     Position,
-    /// Its name's file range, `r#` left out, or none for an entry that has none.
+    /// Its item-relative name range, `r#` left out, or none for an entry that has none.
     Name(Option<Range>),
-    /// Its head's file range, its tokens hashed in [`HEAD`]'s domain.
+    /// Its item-relative head range, its tokens hashed in [`HEAD`]'s domain.
     Head(Range),
 }
 
@@ -137,28 +137,27 @@ impl Keyed {
             By::Name(Some(name)) => (2, name),
             By::Head(head) => (3, head),
         };
-        let mut out = [0u8; 32];
-        out[0] = self.tag;
-        out[1] = which;
-        out[2..6].copy_from_slice(&range.start.to_le_bytes());
-        out[6..10].copy_from_slice(&range.end.to_le_bytes());
-        ContentId(out)
+        let [a, b, c, d] = range.start.to_le_bytes();
+        let [e, f, g, h] = range.end.to_le_bytes();
+        ContentId([
+            self.tag, which, a, b, c, d, e, f, g, h,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
     }
 
     /// The makings [`Keyed::stash`] put in `hash`.
     fn unstash(hash: &ContentId) -> Keyed {
-        let word = |at: usize| {
-            u32::from_le_bytes([hash.0[at], hash.0[at + 1], hash.0[at + 2], hash.0[at + 3]])
-        };
-        let range = Range::new(word(2), word(6));
-        let by = match hash.0[1] {
+        let [tag, which, a, b, c, d, e, f, g, h, ..] = hash.0;
+        let range = Range::new(u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]));
+        let by = match which {
             0 => By::Position,
             1 => By::Name(None),
             2 => By::Name(Some(range)),
             3 => By::Head(range),
-            other => unreachable!("a stashed sibling key's makings say {other}, which no `By` is"),
+            other => return Keyed { tag: other, by: By::Position },
         };
-        Keyed { tag: hash.0[0], by }
+        Keyed { tag, by }
     }
 }
 
@@ -167,7 +166,7 @@ impl Keyed {
 /// `disambiguator`, `hash` and `signature_hash` are set, and each top-level entry's sibling key
 /// is pushed onto its keys in order. Inputs are hashed side by side by `C` in fixed batches of
 /// [`BATCH`], each entry's text fed as `F` says; besides them only `scratch`: the counts of the
-/// keys seen, and the messages of one batch.
+/// keys seen, each entry's feed and the messages of one batch.
 pub(crate) fn digest<C: Compress, F: Feed>(
     text: &str,
     edition: u8,
@@ -175,14 +174,25 @@ pub(crate) fn digest<C: Compress, F: Feed>(
     out: &mut Outline<'_>,
     scratch: &mut Scratch<'_>,
 ) {
-    let Scratch { bytes, siblings, held } = scratch;
+    let Scratch { bytes, siblings, held, by_bytes } = scratch;
     bytes.clear();
     siblings.clear();
     let own = Own { bytes: text.as_bytes(), lexed };
     with alloc = bytes.alloc() {
         sibling_keys::<C>(own, out, bytes, siblings);
-        entry_digests::<C, F>(own, edition, &mut out.items, bytes, held);
-        // Last: an entry's names digest may take its `hash` or `signature_hash`.
+        // Editions use only bits 0..=1. The signature prefixes the item digest,
+        // so a gate change invalidates both without changing sibling identities.
+        let syntax = edition | (u8::from(out.verification.is_enabled()) << 2);
+        // Rows reserve each parent before its children, so one forward pass
+        // propagates layout sensitivity even through deeply nested entries.
+        by_bytes.clear();
+        by_bytes.reserve(out.items.len());
+        for item in out.items.iter() {
+            let raw = F::by_bytes(item) || item.parent.is_some_and(|p| by_bytes.get(p.at()).copied().unwrap_or(true));
+            by_bytes.push(raw);
+        }
+        entry_digests::<C>(own, syntax, &mut out.items, bytes, held, by_bytes);
+        // Last: an entry's names digest may take its `signature_hash`.
         crate::names_digest::names_digests::<C>(
             text,
             edition,
@@ -193,14 +203,15 @@ pub(crate) fn digest<C: Compress, F: Feed>(
         );
     }
     out.file_names =
-        crate::names_digest::file_names_digest(text, &out.attrs[out.file_attrs.to_usize()]);
+        crate::names_digest::file_names_digest(text, out.attrs.get(out.file_attrs.to_usize()).unwrap_or(&out.attrs));
 }
 
 /// What [`digest`] works in and no outline keeps: the counts of the sibling keys seen, the
-/// messages of one batch, and a long entry's [`Buffered`] bytes. Cleared on each use, never
+/// feeds, messages of one batch, and a long entry's [`Buffered`] bytes. Cleared on each use, never
 /// freed.
 pub(crate) struct Scratch<'a> {
     bytes: Guarded<'a, Vec<u8>>,
+    by_bytes: Guarded<'a, Vec<bool>>,
     siblings: Guarded<'a, Map<ContentId, u32, BuildKeyHasher>>,
     /// [`HELD`] bytes from the first entry longer than [`SHORT`], empty until then.
     held: Guarded<'a, Vec<u8>>,
@@ -211,6 +222,7 @@ impl<'a> Scratch<'a> {
     pub(crate) fn new() -> Scratch<'a> using alloc: Alloc<'a> {
         Scratch {
             bytes: vector(alloc),
+            by_bytes: vector(alloc),
             siblings: guard(Map::<ContentId, u32, BuildKeyHasher>::with_hasher(BuildKeyHasher::default()), alloc),
             held: vector(alloc),
         }
@@ -226,12 +238,32 @@ fn sibling_keys<C: Compress>(
     scratch: &mut Guarded<'_, Vec<u8>>,
     siblings: &mut Map<ContentId, u32, BuildKeyHasher>,
 ) using alloc: Alloc<'_> {
-    let mut from = 0;
+    let mut from = 0usize;
     while from < out.items.len() {
-        let to = (from + BATCH).min(out.items.len());
+        let to = from.saturating_add(BATCH).min(out.items.len());
         key_batch::<C>(own, out, from..to, scratch, siblings);
         from = to;
     }
+}
+
+/// Cuts originate from successive lengths of this scratch buffer.
+fn derive_batch<C: Compress>(
+    domain: &Domain,
+    scratch: &[u8],
+    cuts: &[usize; BATCH + 1],
+    count: usize,
+    out: &mut [[u8; 32]; BATCH],
+) {
+    let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
+    let Some(inputs) = inputs.get_mut(..count) else { return };
+    let Some(out) = out.get_mut(..count) else { return };
+    let mut start = 0;
+    for (input, &end) in inputs.iter_mut().zip(cuts.iter().skip(1)) {
+        let Some(bytes) = scratch.get(start..end) else { return };
+        *input = bytes;
+        start = end;
+    }
+    C::derive_many(domain.context_key(), inputs, out);
 }
 
 /// The sibling keys of entries `batch`: their heads' tokens hashed side by side, then their keys.
@@ -245,33 +277,34 @@ fn key_batch<C: Compress>(
 ) using alloc: Alloc<'_> {
     let bytes = own.bytes;
     let mut keyed = [Keyed { tag: 0, by: By::Position }; BATCH];
-    for (keyed, item) in keyed.iter_mut().zip(&out.items[batch.clone()]) {
+    let Some(rows) = out.items.get(batch.clone()) else { return };
+    for (keyed, item) in keyed.iter_mut().zip(rows) {
         *keyed = Keyed::unstash(&item.hash);
     }
-    let keyed = &keyed[..batch.len()];
+    let Some(keyed) = keyed.get(..batch.len()) else { return };
     let mut heads = [[0u8; 32]; BATCH];
     {
         // Each head's message, its tokens (a head names: no layout is in it under any feed).
         scratch.clear();
         let mut cuts = [0usize; BATCH + 1];
         let mut count = 0;
-        for keyed in keyed {
+        for (keyed, item) in keyed.iter().zip(rows) {
             if let By::Head(head) = keyed.by {
+                let head = item.checked_in_file(head)
+                    .filter(|r| r.start <= r.end && r.end <= item.range.end)
+                    .unwrap_or(item.range);
                 tokens(scratch, own, head.start, head.end, head.end);
                 count += 1;
-                cuts[count] = scratch.len();
+                let Some(end) = cuts.get_mut(count) else { return };
+                *end = scratch.len();
             }
         }
-        let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
-        for (at, input) in inputs[..count].iter_mut().enumerate() {
-            *input = &scratch[cuts[at]..cuts[at + 1]];
-        }
-        C::derive_many(HEAD.context_key(), &inputs[..count], &mut heads[..count]);
+        derive_batch::<C>(&HEAD, scratch, &cuts, count, &mut heads);
     }
     scratch.clear();
     let mut cuts = [0usize; BATCH + 1];
     let mut head = heads.iter();
-    for (at, (keyed, item)) in keyed.iter().zip(&out.items[batch.clone()]).enumerate() {
+    for (at, (keyed, item)) in keyed.iter().zip(rows).enumerate() {
         let parent = item.parent.map_or(0u64, |parent| u64::from(parent.0) + 1);
         scratch.extend_from_slice(&parent.to_le_bytes());
         scratch.push(keyed.tag);
@@ -280,33 +313,34 @@ fn key_batch<C: Compress>(
             By::Name(None) => scratch.push(0),
             By::Name(Some(name)) => {
                 scratch.push(1);
-                scratch.extend_from_slice(&u64::from(name.len()).to_le_bytes());
-                scratch.extend_from_slice(&bytes[name.to_usize()]);
+                let source = bytes.get(item.range.to_usize()).unwrap_or_default();
+                let name = source.get(name.to_usize()).unwrap_or(source);
+                scratch.extend_from_slice(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                scratch.extend_from_slice(name);
             }
             By::Head(_) => {
-                scratch.extend_from_slice(head.next().expect("a head's digest for each head"))
+                let Some(digest) = head.next() else { return };
+                scratch.extend_from_slice(digest);
             }
         }
-        cuts[at + 1] = scratch.len();
-    }
-    let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
-    for (at, input) in inputs[..batch.len()].iter_mut().enumerate() {
-        *input = &scratch[cuts[at]..cuts[at + 1]];
+        let Some(end) = cuts.get_mut(at + 1) else { return };
+        *end = scratch.len();
     }
     let mut keys = [[0u8; 32]; BATCH];
-    C::derive_many(SIBLING.context_key(), &inputs[..batch.len()], &mut keys[..batch.len()]);
+    derive_batch::<C>(&SIBLING, scratch, &cuts, batch.len(), &mut keys);
     for (at, key) in batch.zip(keys) {
         let key = ContentId(key);
-        let item = &mut out.items[at];
+        let Some(item) = out.items.get_mut(at) else { return };
         if item.parent.is_none() {
             with alloc = out.keys.alloc() {
-                out.keys.push((ItemIndex(narrow(at)), key));
+                let Ok(index) = u32::try_from(at) else { return };
+                out.keys.push((ItemIndex(index), key));
             }
         }
         let count = siblings.entry(key).or_insert(0);
         item.disambiguator = *count;
         item.hash = ContentId([0; 32]);
-        *count += 1;
+        *count = (*count).saturating_add(1);
     }
 }
 
@@ -316,46 +350,54 @@ fn key_batch<C: Compress>(
 /// there has the batch hashed first. In the order taken an entry's descendants are the entries
 /// just before it, so the batch holds one exactly when the last entry put in it (the lowest
 /// index) is below the entry's end.
-fn entry_digests<C: Compress, F: Feed>(
+fn entry_digests<C: Compress>(
     own: Own<'_>,
     edition: u8,
     items: &mut [Item],
     scratch: &mut Guarded<'_, Vec<u8>>,
     held: &mut Vec<u8>,
+    by_bytes: &[bool],
 ) using alloc: Alloc<'_> {
     scratch.clear();
     let mut batch = Batch {
         entries: [0; BATCH],
-        cuts: [Cut { fed: 0, child: 0 }; BATCH],
+        cuts: [Cut { fed: 0, child: 0, by_bytes: false }; BATCH],
         ends: [0; BATCH + 1],
         count: 0,
     };
     for at in (0..items.len()).rev() {
-        if batch.count > 0 && wide(batch.entries[batch.count - 1]) < items[at].end.at() {
-            batch.hash::<C, F>(own, items, scratch);
+        let Some(item) = items.get(at) else { return };
+        let end = item.end.at();
+        let long = item.range.end.saturating_sub(item.range.start) > SHORT;
+        let raw = by_bytes.get(at).copied().unwrap_or(true);
+        if batch.entries.get(..batch.count).and_then(|entries| entries.last()).is_some_and(|&last| last < end) {
+            batch.hash::<C>(own, items, scratch);
         }
-        if items[at].range.len() > SHORT {
+        if long {
             if held.len() < HELD {
                 held.resize(HELD, 0);
             }
-            let mut signature = Buffered::of(&SIGNATURE, &mut held[..HELD]);
-            let cut = feed_signature::<F>(&mut signature, own, edition, items, at);
+            let mut signature = Buffered::of(&SIGNATURE, held);
+            let cut = feed_signature(&mut signature, own, edition, items, at, raw);
             let signature = signature.finish();
-            let mut hash = Buffered::of(&ITEM, &mut held[..HELD]);
-            feed_rest::<F>(&mut hash, own, items, at, &signature, cut);
-            let item = &mut items[at];
+            let mut hash = Buffered::of(&ITEM, held);
+            feed_rest(&mut hash, own, items, at, &signature, cut);
+            let Some(item) = items.get_mut(at) else { return };
             (item.hash, item.signature_hash) = (hash.finish(), signature);
             continue;
         }
-        batch.cuts[batch.count] = feed_signature::<F>(scratch, own, edition, items, at);
-        batch.entries[batch.count] = narrow(at);
+        let Some(cut) = batch.cuts.get_mut(batch.count) else { return };
+        *cut = feed_signature(scratch, own, edition, items, at, raw);
+        let Some(entry) = batch.entries.get_mut(batch.count) else { return };
+        *entry = at;
         batch.count += 1;
-        batch.ends[batch.count] = scratch.len();
+        let Some(end) = batch.ends.get_mut(batch.count) else { return };
+        *end = scratch.len();
         if batch.count == BATCH || scratch.len() >= BATCH_BYTES {
-            batch.hash::<C, F>(own, items, scratch);
+            batch.hash::<C>(own, items, scratch);
         }
     }
-    batch.hash::<C, F>(own, items, scratch);
+    batch.hash::<C>(own, items, scratch);
 }
 
 /// An outline's text as its digests read it: its bytes and its tokens.
@@ -368,7 +410,7 @@ struct Own<'t> {
 /// Short entries, none an ancestor of another, whose signatures' messages are copied, one after
 /// another in the scratch bytes, waiting to be hashed side by side.
 struct Batch {
-    entries: [u32; BATCH],
+    entries: [usize; BATCH],
     cuts: [Cut; BATCH],
     /// Where each message ends in the scratch bytes (the first starts at 0).
     ends: [usize; BATCH + 1],
@@ -379,7 +421,7 @@ impl Batch {
     /// The waiting entries' signature digests, from their messages in `scratch`, side by side;
     /// then their digests, each message the signature digest and the rest of the entry's, side
     /// by side; and both emptied.
-    fn hash<C: Compress, F: Feed>(
+    fn hash<C: Compress>(
         &mut self,
         own: Own<'_>,
         items: &mut [Item],
@@ -387,27 +429,22 @@ impl Batch {
     ) {
         let count = self.count;
         let mut out = [[0u8; 32]; BATCH];
-        {
-            let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
-            for (at, input) in inputs[..count].iter_mut().enumerate() {
-                *input = &scratch[self.ends[at]..self.ends[at + 1]];
-            }
-            C::derive_many(SIGNATURE.context_key(), &inputs[..count], &mut out[..count]);
-        }
+        let Some(entries) = self.entries.get(..count) else { return };
+        derive_batch::<C>(&SIGNATURE, scratch, &self.ends, count, &mut out);
         scratch.clear();
-        for (at, &entry) in self.entries[..count].iter().enumerate() {
-            let signature = ContentId(out[at]);
-            items[wide(entry)].signature_hash = signature;
-            feed_rest::<F>(scratch, own, items, wide(entry), &signature, self.cuts[at]);
-            self.ends[at + 1] = scratch.len();
+        for (((&entry, &digest), &cut), end) in entries.iter().zip(out.iter())
+            .zip(self.cuts.iter()).zip(self.ends.iter_mut().skip(1))
+        {
+            let signature = ContentId(digest);
+            let Some(item) = items.get_mut(entry) else { return };
+            item.signature_hash = signature;
+            feed_rest(scratch, own, items, entry, &signature, cut);
+            *end = scratch.len();
         }
-        let mut inputs: [&[u8]; BATCH] = [&[]; BATCH];
-        for (at, input) in inputs[..count].iter_mut().enumerate() {
-            *input = &scratch[self.ends[at]..self.ends[at + 1]];
-        }
-        C::derive_many(ITEM.context_key(), &inputs[..count], &mut out[..count]);
-        for (&entry, digest) in self.entries[..count].iter().zip(out) {
-            items[wide(entry)].hash = ContentId(digest);
+        derive_batch::<C>(&ITEM, scratch, &self.ends, count, &mut out);
+        for (&entry, digest) in entries.iter().zip(out) {
+            let Some(item) = items.get_mut(entry) else { return };
+            item.hash = ContentId(digest);
         }
         self.count = 0;
         scratch.clear();
@@ -454,7 +491,6 @@ struct Buffered<'h> {
 impl<'h> Buffered<'h> {
     /// A message of `domain`, held in `held` ([`HELD`] bytes) until fed.
     fn of(domain: &Domain, held: &'h mut [u8]) -> Buffered<'h> {
-        assert_eq!(held.len(), HELD, "a Buffered holds HELD bytes");
         Buffered { hasher: Hasher::of(domain), held, len: 0 }
     }
 
@@ -467,7 +503,9 @@ impl<'h> Buffered<'h> {
     /// The held bytes to the hasher.
     fn feed(&mut self) {
         if self.len > 0 {
-            self.hasher.update(&self.held[..self.len]);
+            if let Some(bytes) = self.held.get(..self.len) {
+                self.hasher.update(bytes);
+            }
             self.len = 0;
         }
     }
@@ -476,67 +514,67 @@ impl<'h> Buffered<'h> {
 impl Sink for Buffered<'_> {
     #[inline]
     fn put(&mut self, bytes: &[u8]) {
-        let room = HELD - self.len;
-        if bytes.len() <= room {
-            self.held[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-            self.len += bytes.len();
+        let Some(tail) = self.held.get_mut(self.len..) else { return };
+        let take = bytes.len().min(tail.len());
+        let (first, rest) = bytes.split_at(take);
+        let Some(slot) = tail.get_mut(..take) else { return };
+        slot.copy_from_slice(first);
+        self.len += take;
+        if rest.is_empty() {
             return;
         }
-        // Fill the held bytes to a whole feed, then feed what is left of `bytes` straight from
-        // them when it is a feed or more (a long run of an entry's bytes: no copy), else hold it.
-        let (first, rest) = bytes.split_at(room);
-        self.held[self.len..].copy_from_slice(first);
-        self.len = HELD;
         self.feed();
-        if rest.len() >= HELD {
+        if rest.len() >= self.held.len() {
             self.hasher.update(rest);
-        } else {
-            self.held[..rest.len()].copy_from_slice(rest);
+        } else if let Some(slot) = self.held.get_mut(..rest.len()) {
+            slot.copy_from_slice(rest);
             self.len = rest.len();
         }
     }
 }
 
 /// Where an entry's message stands at its signature's cut: the next byte of its own and its
-/// next direct child.
+/// next direct child, with the same feed for both sides of the cut.
 #[derive(Clone, Copy)]
 struct Cut {
     fed: u32,
     child: usize,
+    by_bytes: bool,
 }
 
 /// The signature's message of entry `at` (crate docs, "Identity"): the edition, then the
 /// entry's own text up to where the signature ends as tagged runs ([`run`]), with each direct
 /// child that starts before the cut as its digest where it stands.
-fn feed_signature<F: Feed>(
+fn feed_signature(
     sink: &mut impl Sink,
     own: Own<'_>,
     edition: u8,
     items: &[Item],
     at: usize,
+    by_bytes: bool,
 ) -> Cut {
-    let item = &items[at];
-    let by_bytes = F::by_bytes(item);
-    let signature_end = item.range.start + item.signature.end;
+    let Some(item) = items.get(at) else { return Cut { fed: 0, child: items.len(), by_bytes } };
+    let signature_end = item.range.start.saturating_add(item.signature.end).min(item.range.end);
     sink.put(&[edition]);
     let mut fed = item.range.start;
     let mut child = at + 1;
-    while child < item.end.at() && items[child].range.start < signature_end {
-        let inner = &items[child];
+    while child < item.end.at() {
+        let Some(inner) = items.get(child) else { break };
+        if inner.range.start >= signature_end { break }
         run(sink, own, by_bytes, fed, inner.range.start, item.range.end);
         sink.put(&[CHILD]);
         sink.put(&inner.hash.0);
         fed = inner.range.end;
-        child = inner.end.at();
+        child = inner.end.at().max(child + 1);
     }
-    assert!(fed <= signature_end, "an entry's signature ends outside its children");
+    let signature_end = signature_end.max(fed);
     run(sink, own, by_bytes, fed, signature_end, item.range.end);
-    Cut { fed: signature_end, child }
+    Cut { fed: signature_end, child, by_bytes }
 }
 
 /// The message of entry `at` past its signature's `cut`: the signature's digest, then the
 /// rest of the entry's own text as runs, with each remaining direct child as its digest.
-fn feed_rest<F: Feed>(
+fn feed_rest(
     sink: &mut impl Sink,
     own: Own<'_>,
     items: &[Item],
@@ -544,17 +582,17 @@ fn feed_rest<F: Feed>(
     signature: &ContentId,
     cut: Cut,
 ) {
-    let item = &items[at];
-    let by_bytes = F::by_bytes(item);
+    let Some(item) = items.get(at) else { return };
+    let by_bytes = cut.by_bytes;
     sink.put(&signature.0);
     let (mut fed, mut child) = (cut.fed, cut.child);
     while child < item.end.at() {
-        let inner = &items[child];
+        let Some(inner) = items.get(child) else { break };
         run(sink, own, by_bytes, fed, inner.range.start, item.range.end);
         sink.put(&[CHILD]);
         sink.put(&inner.hash.0);
         fed = inner.range.end;
-        child = inner.end.at();
+        child = inner.end.at().max(child + 1);
     }
     run(sink, own, by_bytes, fed, item.range.end, item.range.end);
 }
@@ -565,8 +603,14 @@ fn feed_rest<F: Feed>(
 fn run(sink: &mut impl Sink, own: Own<'_>, by_bytes: bool, from: u32, to: u32, limit: u32) {
     if by_bytes {
         sink.put(&[BYTES]);
-        sink.put(&u64::from(to - from).to_le_bytes());
-        sink.put(&own.bytes[wide(from)..wide(to)]);
+        let Some(bytes) = own.bytes.get(Range::new(from, to).to_usize()).filter(|_| to <= limit) else {
+            // No valid run can have this length. Never pull unrelated file
+            // bytes into an item's digest during parser recovery.
+            sink.put(&u64::MAX.to_le_bytes());
+            return;
+        };
+        sink.put(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        sink.put(bytes);
     } else {
         tokens(sink, own, from, to, limit);
     }
@@ -578,40 +622,41 @@ fn run(sink: &mut impl Sink, own: Own<'_>, by_bytes: bool, from: u32, to: u32, l
 /// lexeme's length (LEB128) and bytes. Whitespace and plain comments are no tokens; a doc comment
 /// is one. A token is joined as `parser::token_key` says (`joined`: punctuation written right
 /// against punctuation or a lifetime, what tells `&&` from `& &`), and only to a next token that
-/// ends by `limit`, the entry's end, so an entry's digest reads nothing past it. Panics when a
-/// token is cut by `from` or `to`: an entry's runs are cut between its tokens, and a token the
-/// columns do not hold whole (a body left unlexed) must never go unhashed.
+/// ends by `limit`, the entry's end, so an entry's digest reads nothing past it. If a cut crosses a token or a body was
+/// left unlexed, retain the raw run so no edited bytes go unhashed.
 fn tokens(sink: &mut impl Sink, own: Own<'_>, from: u32, to: u32, limit: u32) {
     let Lexed { words, ranges } = own.lexed;
     let first = ranges.partition_point(|range| range.start < from);
-    let last = first + ranges[first..].partition_point(|range| range.start < to);
-    assert!(
-        first == 0 || ranges[first - 1].end <= from,
-        "a token holds byte {from}, where an entry's run is cut"
-    );
+    let (before, tail) = ranges.split_at(first);
+    let count = tail.partition_point(|range| range.start < to);
+    if before.last().is_some_and(|range| range.end > from) {
+        return run(sink, own, true, from, to, limit);
+    }
     sink.put(&[TOKENS]);
-    leb128(sink, u64::from(narrow(last - first)));
-    for at in first..last {
-        let RangeU32 { start, end } = ranges[at];
-        assert!(
-            end <= to,
-            "a token from byte {start} to {end} holds byte {to}, where an entry's run is cut"
-        );
-        let kind = parser::word_kind(words[at]);
-        // An outline lexer's body in one token (`LexedStr::new_outline`) is a `{` to the parser
-        // and would be hashed as one `{`: what the body says must be its tokens, lexed.
-        assert!(
-            !(kind.is_punct() && end - start > 3),
-            "a {kind:?} from byte {start} to {end} is a body left in one token; an entry's digest is of its tokens, so the text is lexed whole for it"
-        );
-        let joined = at + 1 < ranges.len()
-            && ranges[at + 1].start == end
-            && ranges[at + 1].end <= limit
-            && parser::token_key::joined(kind, parser::word_kind(words[at + 1]));
-        sink.put(&((kind as u16) | u16::from(joined) << 15).to_le_bytes());
+    leb128(sink, u64::try_from(count).unwrap_or(u64::MAX));
+    let kind_at = |at: usize| {
+        let &word = words.get(at)?;
+        crate::body::valid_word(word).then(|| parser::word_kind(word))
+    };
+    for (offset, &RangeU32 { start, end }) in tail.iter().take(count).enumerate() {
+        let at = first + offset;
+        let Some(kind) = kind_at(at) else {
+            return run(sink, own, true, from, to, limit);
+        };
+        let Some(bytes) = own.bytes.get(Range::new(start, end).to_usize()) else {
+            return run(sink, own, true, from, to, limit);
+        };
+        if end > to || (kind.is_punct() && bytes.len() > 3) {
+            return run(sink, own, true, from, to, limit);
+        }
+        let joined = ranges.get(at + 1).is_some_and(|next| {
+            next.start == end && next.end <= limit
+                && kind_at(at + 1).is_some_and(|other| parser::token_key::joined(kind, other))
+        });
+        sink.put(&(u16::from(kind) | u16::from(joined) << 15).to_le_bytes());
         if !kind.is_punct() {
-            leb128(sink, u64::from(end - start));
-            sink.put(&own.bytes[wide(start)..wide(end)]);
+            leb128(sink, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            sink.put(bytes);
         }
     }
 }
@@ -619,22 +664,16 @@ fn tokens(sink: &mut impl Sink, own: Own<'_>, from: u32, to: u32, limit: u32) {
 /// `value` as LEB128 (blaze-leb128, the one home), into the sink.
 fn leb128(sink: &mut impl Sink, value: u64) {
     let (bytes, len) = blaze_leb128::encode_u64(value);
-    sink.put(&bytes[..len]);
-}
-
-fn wide(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits usize")
-}
-
-fn narrow(value: usize) -> u32 {
-    u32::try_from(value).expect("outlines and their entries are counted in u32")
+    if let Some(encoded) = bytes.get(..len) {
+        sink.put(encoded);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_sim::Config;
+    use blaze_sim::{Broke, Config};
 
-    use super::*;
+    use super::{Buffered, ContentId, HELD, Hasher, ITEM, Sink, vector};
 
     /// Put lengths where a [`Buffered`] changes path: nothing, a byte, a feed's edges, past two.
     const EDGES: [usize; 6] = [0, 1, HELD - 1, HELD, HELD + 1, 2 * HELD + 5];
@@ -657,7 +696,7 @@ mod tests {
             while at < data.len() && tape.more(16, "another put") {
                 let len = match tape.below(3, "put kind") {
                     0 => tape.index(9, "a token's"),
-                    1 => *tape.pick(&EDGES, "edge").expect("EDGES is not empty"),
+                    1 => *tape.pick(&EDGES, "edge").ok_or_else(|| Broke::oracle("EDGES is empty"))?,
                     _ => tape.index(3 * HELD, "any"),
                 }
                 .min(data.len() - at);
@@ -669,6 +708,7 @@ mod tests {
             let want = ContentId::of_domain(&ITEM, &data[..at]);
             assert_eq!(by_hand.finish(), want, "{at} bytes put, streamed against one shot");
             assert_eq!(buffered.finish(), want, "{at} bytes put, buffered against one shot");
+            Ok::<(), Broke>(())
         });
     }
 

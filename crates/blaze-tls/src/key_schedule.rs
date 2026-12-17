@@ -13,6 +13,8 @@ use blaze_pqc::hmac::{HmacSha256Key, HmacSha384Key};
 use blaze_pqc::zeroize_bytes;
 use blaze_sha256::Sha256;
 
+use crate::ZeroizeArray;
+
 /// Maximum hash digest / secret length supported (SHA-384 = 48 bytes).
 pub const MAX_HASH_LEN: usize = 48;
 
@@ -55,52 +57,67 @@ impl HashAlgorithm {
     }
 }
 
-/// Public hash digest (32 bytes for SHA-256 or 48 bytes for SHA-384).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Digest {
-    bytes: [u8; MAX_HASH_LEN],
-    len: usize,
+/// Public hash digest (32 or 48 bytes). Failed Finished derivation has length zero.
+#[derive(Clone, Copy)]
+pub struct Digest(DigestBytes);
+
+impl PartialEq for Digest {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_bytes(self.as_bytes(), other.as_bytes()).declassify_bool()
+    }
+}
+
+impl Eq for Digest {}
+
+#[derive(Clone, Copy)]
+enum DigestBytes {
+    Sha256([u8; 32]),
+    Sha384([u8; 48]),
+    Invalid,
 }
 
 impl Digest {
     #[inline]
     #[must_use]
     pub const fn from_sha256(d: [u8; 32]) -> Self {
-        let mut bytes = [0u8; MAX_HASH_LEN];
-        let mut i = 0;
-        while i < 32 {
-            bytes[i] = d[i];
-            i += 1;
-        }
-        Self { bytes, len: 32 }
+        Self(DigestBytes::Sha256(d))
     }
 
     #[inline]
     #[must_use]
     pub const fn from_sha384(d: [u8; 48]) -> Self {
-        Self { bytes: d, len: 48 }
+        Self(DigestBytes::Sha384(d))
     }
 
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        match &self.0 {
+            DigestBytes::Sha256(bytes) => bytes,
+            DigestBytes::Sha384(bytes) => bytes,
+            DigestBytes::Invalid => &[],
+        }
     }
 
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        match &self.0 {
+            DigestBytes::Sha256(bytes) => bytes.len(),
+            DigestBytes::Sha384(bytes) => bytes.len(),
+            DigestBytes::Invalid => 0,
+        }
     }
 }
 
 impl fmt::Debug for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Digest({} bytes)", self.len)
+        write!(f, "Digest({} bytes)", self.len())
     }
 }
 
-/// Secret bytes (32 or 48 bytes) that redact themselves in `Debug` and zeroize on `Drop`.
+/// Secret bytes that redact themselves in `Debug` and zeroize on `Drop`.
+/// TLS derivations return a zero-length value when their inputs are invalid.
 pub struct SecretBytes {
     bytes: [u8; MAX_HASH_LEN],
     len: usize,
@@ -112,7 +129,9 @@ impl SecretBytes {
     pub fn from_slice(src: &[u8]) -> Self {
         let len = src.len().min(MAX_HASH_LEN);
         let mut bytes = [0u8; MAX_HASH_LEN];
-        bytes[..len].copy_from_slice(&src[..len]);
+        for (dst, byte) in bytes.iter_mut().zip(src) {
+            *dst = *byte;
+        }
         Self { bytes, len }
     }
 
@@ -127,10 +146,13 @@ impl SecretBytes {
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        match self.bytes.get(..self.len) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
     }
 
-    /// Length in bytes (`32` or `48`).
+    /// Number of active bytes, zero for an invalid derived secret.
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -162,8 +184,8 @@ impl Drop for SecretBytes {
 /// An empty `salt` is treated as `HashLen` zero bytes per RFC 5869 §2.2.
 #[must_use]
 pub fn hkdf_extract(alg: HashAlgorithm, salt: &[u8], ikm: &[u8]) -> SecretBytes {
-    let zeros = [0u8; MAX_HASH_LEN];
-    let key_bytes = if salt.is_empty() { &zeros[..alg.hash_len()] } else { salt };
+    let zeros = SecretBytes::zeros(alg.hash_len());
+    let key_bytes = if salt.is_empty() { zeros.as_bytes() } else { salt };
     match alg {
         HashAlgorithm::Sha256 => {
             let mut prk = HmacSha256Key::new(key_bytes).sign_parts(&[ikm]);
@@ -182,53 +204,43 @@ pub fn hkdf_extract(alg: HashAlgorithm, salt: &[u8], ikm: &[u8]) -> SecretBytes 
 
 /// RFC 5869 §2.3 `HKDF-Expand(PRK, info, L)` writing `out.len()` bytes into `out`.
 ///
-/// # Panics
-/// Never panics; if `out.len() > 255 * alg.hash_len()`, returns `false`.
+/// Returns `false` for an empty PRK or a request longer than 255 hash blocks.
 #[must_use]
 pub fn hkdf_expand(alg: HashAlgorithm, prk: &[u8], info: &[u8], out: &mut [u8]) -> bool {
-    let hash_len = alg.hash_len();
-    if out.len() > 255 * hash_len {
+    if prk.is_empty() || out.len() > alg.hash_len().saturating_mul(255) {
         return false;
     }
-    if out.is_empty() {
-        return true;
-    }
-
-    let mut prev = [0u8; MAX_HASH_LEN];
-    let mut prev_len = 0usize;
-    let mut written = 0usize;
-    let mut counter = 1u8;
-
-    match alg {
-        HashAlgorithm::Sha256 => {
-            let key = HmacSha256Key::new(prk);
-            while written < out.len() {
-                let mut block = key.sign_concat(&prev[..prev_len], &[info], &[counter]);
-                let take = (out.len() - written).min(32);
-                out[written..written + take].copy_from_slice(&block[..take]);
-                prev[..32].copy_from_slice(&block);
-                prev_len = 32;
-                zeroize_bytes(&mut block);
-                written += take;
-                counter = counter.wrapping_add(1);
-            }
-        }
-        HashAlgorithm::Sha384 => {
-            let key = HmacSha384Key::new(prk);
-            while written < out.len() {
-                let mut block = key.sign_concat(&prev[..prev_len], &[info], &[counter]);
-                let take = (out.len() - written).min(48);
-                out[written..written + take].copy_from_slice(&block[..take]);
-                prev[..48].copy_from_slice(&block);
-                prev_len = 48;
-                zeroize_bytes(&mut block);
-                written += take;
-                counter = counter.wrapping_add(1);
-            }
-        }
-    }
-    zeroize_bytes(&mut prev);
+    expand_blocks(alg, prk, &[info], out);
     true
+}
+
+// Callers bound the output to at most 255 blocks. Each chunk receives the
+// leading bytes of T(i), and the full block is retained for the next HMAC.
+fn expand_blocks(alg: HashAlgorithm, prk: &[u8], info: &[&[u8]], out: &mut [u8]) {
+    enum Key {
+        Sha256(HmacSha256Key),
+        Sha384(HmacSha384Key),
+    }
+    let key = match alg {
+        HashAlgorithm::Sha256 => Key::Sha256(HmacSha256Key::new(prk)),
+        HashAlgorithm::Sha384 => Key::Sha384(HmacSha384Key::new(prk)),
+    };
+    let mut prev = SecretBytes::zeros(0);
+    for (dst, counter) in out.chunks_mut(alg.hash_len()).zip(1..=u8::MAX) {
+        prev = match &key {
+            Key::Sha256(key) => {
+                let block = ZeroizeArray(key.sign_concat(prev.as_bytes(), info, &[counter]));
+                SecretBytes::from_slice(&block.0)
+            }
+            Key::Sha384(key) => {
+                let block = ZeroizeArray(key.sign_concat(prev.as_bytes(), info, &[counter]));
+                SecretBytes::from_slice(&block.0)
+            }
+        };
+        for (byte, src) in dst.iter_mut().zip(prev.as_bytes()) {
+            *byte = *src;
+        }
+    }
 }
 
 /// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
@@ -241,7 +253,7 @@ pub fn hkdf_expand(alg: HashAlgorithm, prk: &[u8], info: &[u8], out: &mut [u8]) 
 ///     opaque context<0..255> = context;
 /// } HkdfLabel;
 /// ```
-/// Returns `false` if `label`, `context`, or `out.len()` exceeds RFC 8446 bounds.
+/// Returns `false` for an empty secret, an invalid label, or oversized context or output.
 #[must_use]
 pub fn hkdf_expand_label(
     alg: HashAlgorithm,
@@ -262,30 +274,70 @@ pub fn hkdf_expand_label(
         return false;
     };
 
-    // Max possible HkdfLabel size: 2 + 1 + 255 + 1 + 255 = 514 bytes.
-    let mut info = [0u8; 514];
-    let mut pos = 0usize;
-    let [len_hi, len_lo] = out_len_u16.to_be_bytes();
-    info[pos] = len_hi;
-    info[pos + 1] = len_lo;
-    pos += 2;
+    if secret.is_empty() || label.is_empty() || out.len() > alg.hash_len().saturating_mul(255) {
+        return false;
+    }
+    let info: &[&[u8]] = &[
+        &out_len_u16.to_be_bytes(),
+        &[label_len_u8],
+        PREFIX,
+        label,
+        &[ctx_len_u8],
+        context,
+    ];
+    expand_blocks(alg, secret, info, out);
+    true
+}
 
-    info[pos] = label_len_u8;
-    pos += 1;
-    info[pos..pos + PREFIX.len()].copy_from_slice(PREFIX);
-    pos += PREFIX.len();
-    info[pos..pos + label.len()].copy_from_slice(label);
-    pos += label.len();
+/// Fixed TLS/QUIC labels include their one-byte length and empty context.
+pub(crate) enum FixedLabel {
+    Key,
+    Iv,
+    QuicKey,
+    QuicIv,
+    QuicHp,
+}
 
-    info[pos] = ctx_len_u8;
-    pos += 1;
-    info[pos..pos + context.len()].copy_from_slice(context);
-    pos += context.len();
+pub(crate) trait FixedOutput {
+    const LEN: u16;
+}
 
-    hkdf_expand(alg, secret, &info[..pos], out)
+impl FixedOutput for [u8; 12] {
+    const LEN: u16 = 12;
+}
+
+impl FixedOutput for [u8; 16] {
+    const LEN: u16 = 16;
+}
+
+impl FixedOutput for [u8; 32] {
+    const LEN: u16 = 32;
+}
+
+pub(crate) fn expand_fixed_label<const N: usize>(
+    alg: HashAlgorithm,
+    secret: &SecretBytes,
+    label: FixedLabel,
+) -> [u8; N]
+where
+    [u8; N]: FixedOutput,
+{
+    let info: &[u8] = match label {
+        FixedLabel::Key => b"\x09tls13 key\x00",
+        FixedLabel::Iv => b"\x08tls13 iv\x00",
+        FixedLabel::QuicKey => b"\x0etls13 quic key\x00",
+        FixedLabel::QuicIv => b"\x0dtls13 quic iv\x00",
+        FixedLabel::QuicHp => b"\x0dtls13 quic hp\x00",
+    };
+    let len = <[u8; N] as FixedOutput>::LEN.to_be_bytes();
+    let mut out = [0u8; N];
+    expand_blocks(alg, secret.as_bytes(), &[&len, info], &mut out);
+    out
 }
 
 /// RFC 8446 §7.1 `Derive-Secret(Secret, Label, Transcript-Hash)`.
+///
+/// Returns a zero-length secret for an empty key, invalid label or oversized context.
 #[must_use]
 pub fn derive_secret(
     alg: HashAlgorithm,
@@ -293,23 +345,32 @@ pub fn derive_secret(
     label: &[u8],
     transcript_hash: &[u8],
 ) -> SecretBytes {
-    let len = alg.hash_len();
-    let mut out = [0u8; MAX_HASH_LEN];
-    let _ok = hkdf_expand_label(alg, secret, label, transcript_hash, &mut out[..len]);
-    let res = SecretBytes::from_slice(&out[..len]);
-    zeroize_bytes(&mut out);
-    res
+    let mut result = SecretBytes::zeros(alg.hash_len());
+    let Some(out) = result.bytes.get_mut(..result.len) else {
+        return SecretBytes::zeros(0);
+    };
+    if !hkdf_expand_label(alg, secret, label, transcript_hash, out) {
+        return SecretBytes::zeros(0);
+    }
+    result
 }
 
 /// Derive a `finished_key` = `HKDF-Expand-Label(base_key, "finished", "", Hash.length)`
 /// and compute `HMAC(finished_key, transcript_hash)` (RFC 8446 §4.4.4).
+/// Invalid inputs produce a zero-length digest that fails verification.
 #[must_use]
 pub fn compute_finished_verify_data(
     alg: HashAlgorithm,
     base_traffic_secret: &SecretBytes,
     transcript_hash: &Digest,
 ) -> Digest {
+    if base_traffic_secret.len() != alg.hash_len() || transcript_hash.len() != alg.hash_len() {
+        return Digest(DigestBytes::Invalid);
+    }
     let mut finished_key = derive_secret(alg, base_traffic_secret.as_bytes(), b"finished", &[]);
+    if finished_key.len() != alg.hash_len() {
+        return Digest(DigestBytes::Invalid);
+    }
     let out = match alg {
         HashAlgorithm::Sha256 => {
             let tag = HmacSha256Key::new(finished_key.as_bytes())
@@ -334,8 +395,14 @@ pub fn verify_finished_mac(
     transcript_hash: &Digest,
     received_verify_data: &[u8],
 ) -> bool {
-    let expected = compute_finished_verify_data(alg, base_traffic_secret, transcript_hash);
-    ct_eq_bytes(expected.as_bytes(), received_verify_data).declassify_bool()
+    let mut expected = compute_finished_verify_data(alg, base_traffic_secret, transcript_hash);
+    let matches = ct_eq_bytes(expected.as_bytes(), received_verify_data).declassify_bool();
+    match &mut expected.0 {
+        DigestBytes::Sha256(bytes) => zeroize_bytes(bytes),
+        DigestBytes::Sha384(bytes) => zeroize_bytes(bytes),
+        DigestBytes::Invalid => return false,
+    }
+    matches
 }
 
 /// Derive the next application traffic secret for RFC 8446 §7.2 `KeyUpdate`:
@@ -346,28 +413,28 @@ pub fn update_traffic_secret(alg: HashAlgorithm, current_secret: &SecretBytes) -
 }
 
 /// Derive AEAD traffic key (`key_len` bytes, 16 or 32) and 12-byte IV from a traffic secret
-/// (RFC 8446 §7.3).
+/// (RFC 8446 §7.3). Unsupported lengths or an empty input yield a zero-length key.
 #[must_use]
 pub fn derive_traffic_key_and_iv(
     alg: HashAlgorithm,
     traffic_secret: &SecretBytes,
     key_len: usize,
 ) -> (SecretBytes, [u8; 12]) {
-    let mut key_buf = [0u8; 32];
-    let clamped_key = key_len.min(32);
-    let _k_ok = hkdf_expand_label(
-        alg,
-        traffic_secret.as_bytes(),
-        b"key",
-        &[],
-        &mut key_buf[..clamped_key],
-    );
-    let key = SecretBytes::from_slice(&key_buf[..clamped_key]);
-    zeroize_bytes(&mut key_buf);
-
-    let mut iv = [0u8; 12];
-    let _iv_ok = hkdf_expand_label(alg, traffic_secret.as_bytes(), b"iv", &[], &mut iv);
-    (key, iv)
+    if traffic_secret.len() == 0 {
+        return (SecretBytes::zeros(0), [0; 12]);
+    }
+    let key = match key_len {
+        16 => {
+            let bytes = ZeroizeArray(expand_fixed_label::<16>(alg, traffic_secret, FixedLabel::Key));
+            SecretBytes::from_slice(&bytes.0)
+        }
+        32 => {
+            let bytes = ZeroizeArray(expand_fixed_label::<32>(alg, traffic_secret, FixedLabel::Key));
+            SecretBytes::from_slice(&bytes.0)
+        }
+        _ => return (SecretBytes::zeros(0), [0; 12]),
+    };
+    (key, expand_fixed_label::<12>(alg, traffic_secret, FixedLabel::Iv))
 }
 
 /// Dual-hash handshake transcript (tracks both SHA-256 and SHA-384 until `ServerHello` picks
@@ -436,12 +503,16 @@ impl MasterSecret {
     /// Derive `resumption_master_secret = Derive-Secret(master_secret, "res master", Hash(CH..CF))`.
     #[must_use]
     pub fn derive_resumption_master_secret(&self, ch_to_cf_hash: &Digest) -> SecretBytes {
+        if ch_to_cf_hash.len() == 0 {
+            return SecretBytes::zeros(0);
+        }
         derive_secret(self.alg, self.secret.as_bytes(), b"res master", ch_to_cf_hash.as_bytes())
     }
 }
 
 /// Derive a resumption PSK from `resumption_master_secret` and `ticket_nonce` (RFC 8446 §4.6.1):
 /// `HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, Hash.length)`.
+/// A nonce longer than 255 bytes or an empty input secret produces a zero-length PSK.
 #[must_use]
 pub fn derive_resumption_psk(
     alg: HashAlgorithm,
@@ -455,19 +526,21 @@ impl KeySchedule {
     /// Initialize the key schedule with `early_secret = HKDF-Extract(0, 0)` (no PSK).
     #[must_use]
     pub fn new(alg: HashAlgorithm) -> Self {
-        let zeros = [0u8; MAX_HASH_LEN];
-        let hash_len = alg.hash_len();
-        let early_secret = hkdf_extract(alg, &zeros[..hash_len], &zeros[..hash_len]);
+        let zeros = SecretBytes::zeros(alg.hash_len());
+        let early_secret = hkdf_extract(alg, &[], zeros.as_bytes());
         Self { alg, current_secret: early_secret }
     }
 
     /// Initialize the key schedule with a resumption PSK:
     /// `early_secret = HKDF-Extract(0, psk)` (RFC 8446 §7.1).
+    /// An empty PSK leaves the schedule unusable. Use `new` for a handshake without PSK.
     #[must_use]
     pub fn new_with_psk(alg: HashAlgorithm, psk: &[u8]) -> Self {
-        let zeros = [0u8; MAX_HASH_LEN];
-        let hash_len = alg.hash_len();
-        let early_secret = hkdf_extract(alg, &zeros[..hash_len], psk);
+        let early_secret = if psk.is_empty() {
+            SecretBytes::zeros(0)
+        } else {
+            hkdf_extract(alg, &[], psk)
+        };
         Self { alg, current_secret: early_secret }
     }
 
@@ -481,6 +554,9 @@ impl KeySchedule {
     /// Derive `client_early_traffic_secret = Derive-Secret(early_secret, "c e traffic", Hash(CH))`.
     #[must_use]
     pub fn derive_client_early_traffic_secret(&self, ch_hash: &Digest) -> SecretBytes {
+        if ch_hash.len() == 0 {
+            return SecretBytes::zeros(0);
+        }
         derive_secret(self.alg, self.current_secret.as_bytes(), b"c e traffic", ch_hash.as_bytes())
     }
 
@@ -506,6 +582,10 @@ impl KeySchedule {
             b"derived",
             empty.as_bytes(),
         );
+        if derived.len() == 0 || ch_to_sh_hash.len() == 0 {
+            self.current_secret = SecretBytes::zeros(0);
+            return (SecretBytes::zeros(0), SecretBytes::zeros(0));
+        }
         let handshake_secret = hkdf_extract(self.alg, derived.as_bytes(), shared_secret);
         let client_hs = derive_secret(
             self.alg,
@@ -550,9 +630,12 @@ impl KeySchedule {
             b"derived",
             empty.as_bytes(),
         );
-        let zeros = [0u8; MAX_HASH_LEN];
-        let master_secret =
-            hkdf_extract(self.alg, derived.as_bytes(), &zeros[..self.alg.hash_len()]);
+        if derived.len() == 0 || ch_to_sf_hash.len() == 0 {
+            let master = MasterSecret { alg: self.alg, secret: SecretBytes::zeros(0) };
+            return (SecretBytes::zeros(0), SecretBytes::zeros(0), master);
+        }
+        let zeros = SecretBytes::zeros(self.alg.hash_len());
+        let master_secret = hkdf_extract(self.alg, derived.as_bytes(), zeros.as_bytes());
         let client_ap = derive_secret(
             self.alg,
             master_secret.as_bytes(),

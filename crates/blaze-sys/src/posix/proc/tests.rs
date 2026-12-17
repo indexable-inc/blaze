@@ -6,67 +6,129 @@
 use core::ffi::{c_char, c_int};
 use core::mem::offset_of;
 
-use super::*;
+use super::{
+    DT_DIR, DT_UNKNOWN, PATH_MAX, PRIO_PROCESS, P_PID, RenameFlags, STDOUT_FILENO, S_IFBLK,
+    S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, WEXITED, WEXITSTATUS, WIFEXITED,
+    WIFSIGNALED, WNOHANG, WNOWAIT, WTERMSIG, WaitFlags, WaitStatus, fork, getpriority, major,
+    makedev, minor, pause, realpath, sched_yield, stat, stat_at, stat_fd, statfs, unsetenv,
+    wait_pid,
+};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::{
+    HWCAP_AES, HWCAP_ASIMD, HWCAP_ATOMICS, HWCAP_CRC32, HWCAP_PMULL, HWCAP_SHA1, HWCAP_SHA2,
+    HWCAP_SHA3, HWCAP_SHA512, HWCAP_SVE,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    AT_NULL, CLONE_NEWNET, CLONE_NEWUSER, CLONE_PIDFD, CLONE_VFORK, CLONE_VM, Elf64_Phdr,
+    FileAdvice, MNT_DETACH, MountFlags, Namespaces, PF_R, PF_X, POSIX_FADV_WILLNEED, PT_LOAD,
+    PriorityOf, RealPathError, RemoteSlice, Sysinfo, UnmountFlags, XattrFlags, getenv,
+    load_average,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID,
+    ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+    ATTR_DIR_DATALENGTH, ATTR_FILE_DATALENGTH, MACH_TASK_BASIC_INFO, MACH_TASK_BASIC_INFO_COUNT,
+    MNT_IGNORE_OWNERSHIP, MNT_LOCAL, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
+    PROC_PIDLISTFDS, PROC_PIDTASKINFO, PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, QOS_CLASS_BACKGROUND,
+    QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
+    QOS_CLASS_UTILITY, THREAD_BASIC_INFO, THREAD_BASIC_INFO_COUNT, TH_STATE_RUNNING,
+    VM_FLAGS_SUPERPAGE_SIZE_2MB, XATTR_CREATE, XATTR_REPLACE, attrlist, chdir, clonefile, execv,
+    execve, fchown, fstore_t, getloadavg, mkfifo, posix_spawn_file_actions_adddup2,
+    posix_spawn_file_actions_t, posix_spawnattr_t, priority_which_t, radvisory, removexattr,
+    setpriority, waitpid,
+};
+use crate::test_support::{ok, some};
 use crate::Errno;
 
-/// Size and alignment of ours against libc's.
-macro_rules! same_shape {
-    ($ours:ty, $theirs:ty) => {
-        assert_eq!(size_of::<$ours>(), size_of::<$theirs>(), concat!("size of ", stringify!($ours)));
-        assert_eq!(align_of::<$ours>(), align_of::<$theirs>(), concat!("align of ", stringify!($ours)));
-    };
-}
-
-/// Each named field at libc's offset.
-macro_rules! same_offsets {
-    ($ours:ty, $theirs:ty, $($field:ident),*) => {
-        $(assert_eq!(
-            offset_of!($ours, $field),
-            offset_of!($theirs, $field),
-            concat!(stringify!($ours), ".", stringify!($field)),
-        );)*
-    };
-}
-
-/// Each constant equal to libc's, compared as `i64`.
-macro_rules! same_values {
-    ($($ours:expr => $theirs:expr),* $(,)?) => {
-        $(assert_eq!($ours as i64, $theirs as i64, stringify!($ours));)*
-    };
-}
+use crate::posix::{abi_number, same_shape};
 
 #[test]
 fn the_layouts_are_libcs() {
-    same_shape!(stat, libc::stat);
-    same_offsets!(stat, libc::stat, st_dev, st_ino, st_nlink, st_mode, st_uid, st_gid, st_rdev, st_size, st_blksize, st_blocks, st_atime, st_atime_nsec, st_mtime, st_mtime_nsec, st_ctime, st_ctime_nsec);
+    same_shape::<stat, libc::stat>();
+    assert_eq!(offset_of!(stat, st_dev), offset_of!(libc::stat, st_dev), "stat.st_dev");
+    assert_eq!(offset_of!(stat, st_ino), offset_of!(libc::stat, st_ino), "stat.st_ino");
+    assert_eq!(offset_of!(stat, st_nlink), offset_of!(libc::stat, st_nlink), "stat.st_nlink");
+    assert_eq!(offset_of!(stat, st_mode), offset_of!(libc::stat, st_mode), "stat.st_mode");
+    assert_eq!(offset_of!(stat, st_uid), offset_of!(libc::stat, st_uid), "stat.st_uid");
+    assert_eq!(offset_of!(stat, st_gid), offset_of!(libc::stat, st_gid), "stat.st_gid");
+    assert_eq!(offset_of!(stat, st_rdev), offset_of!(libc::stat, st_rdev), "stat.st_rdev");
+    assert_eq!(offset_of!(stat, st_size), offset_of!(libc::stat, st_size), "stat.st_size");
+    assert_eq!(offset_of!(stat, st_blksize), offset_of!(libc::stat, st_blksize), "stat.st_blksize");
+    assert_eq!(offset_of!(stat, st_blocks), offset_of!(libc::stat, st_blocks), "stat.st_blocks");
+    assert_eq!(offset_of!(stat, st_atime), offset_of!(libc::stat, st_atime), "stat.st_atime");
+    assert_eq!(offset_of!(stat, st_atime_nsec), offset_of!(libc::stat, st_atime_nsec), "stat.st_atime_nsec");
+    assert_eq!(offset_of!(stat, st_mtime), offset_of!(libc::stat, st_mtime), "stat.st_mtime");
+    assert_eq!(offset_of!(stat, st_mtime_nsec), offset_of!(libc::stat, st_mtime_nsec), "stat.st_mtime_nsec");
+    assert_eq!(offset_of!(stat, st_ctime), offset_of!(libc::stat, st_ctime), "stat.st_ctime");
+    assert_eq!(offset_of!(stat, st_ctime_nsec), offset_of!(libc::stat, st_ctime_nsec), "stat.st_ctime_nsec");
     #[cfg(target_os = "linux")]
     {
-        same_shape!(statfs, libc::statfs);
-        same_shape!(Elf64_Phdr, libc::Elf64_Phdr);
-        same_offsets!(Elf64_Phdr, libc::Elf64_Phdr, p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align);
-        same_shape!(Sysinfo, libc::sysinfo);
-        same_offsets!(Sysinfo, libc::sysinfo, uptime, loads, totalram, freeram, sharedram, bufferram, totalswap, freeswap, procs, totalhigh, freehigh, mem_unit);
-        same_shape!(RemoteSlice, libc::iovec);
+        same_shape::<statfs, libc::statfs>();
+        same_shape::<Elf64_Phdr, libc::Elf64_Phdr>();
+        assert_eq!(offset_of!(Elf64_Phdr, p_type), offset_of!(libc::Elf64_Phdr, p_type), "Elf64_Phdr.p_type");
+        assert_eq!(offset_of!(Elf64_Phdr, p_flags), offset_of!(libc::Elf64_Phdr, p_flags), "Elf64_Phdr.p_flags");
+        assert_eq!(offset_of!(Elf64_Phdr, p_offset), offset_of!(libc::Elf64_Phdr, p_offset), "Elf64_Phdr.p_offset");
+        assert_eq!(offset_of!(Elf64_Phdr, p_vaddr), offset_of!(libc::Elf64_Phdr, p_vaddr), "Elf64_Phdr.p_vaddr");
+        assert_eq!(offset_of!(Elf64_Phdr, p_paddr), offset_of!(libc::Elf64_Phdr, p_paddr), "Elf64_Phdr.p_paddr");
+        assert_eq!(offset_of!(Elf64_Phdr, p_filesz), offset_of!(libc::Elf64_Phdr, p_filesz), "Elf64_Phdr.p_filesz");
+        assert_eq!(offset_of!(Elf64_Phdr, p_memsz), offset_of!(libc::Elf64_Phdr, p_memsz), "Elf64_Phdr.p_memsz");
+        assert_eq!(offset_of!(Elf64_Phdr, p_align), offset_of!(libc::Elf64_Phdr, p_align), "Elf64_Phdr.p_align");
+        same_shape::<Sysinfo, libc::sysinfo>();
+        assert_eq!(offset_of!(Sysinfo, uptime), offset_of!(libc::sysinfo, uptime), "Sysinfo.uptime");
+        assert_eq!(offset_of!(Sysinfo, loads), offset_of!(libc::sysinfo, loads), "Sysinfo.loads");
+        assert_eq!(offset_of!(Sysinfo, totalram), offset_of!(libc::sysinfo, totalram), "Sysinfo.totalram");
+        assert_eq!(offset_of!(Sysinfo, freeram), offset_of!(libc::sysinfo, freeram), "Sysinfo.freeram");
+        assert_eq!(offset_of!(Sysinfo, sharedram), offset_of!(libc::sysinfo, sharedram), "Sysinfo.sharedram");
+        assert_eq!(offset_of!(Sysinfo, bufferram), offset_of!(libc::sysinfo, bufferram), "Sysinfo.bufferram");
+        assert_eq!(offset_of!(Sysinfo, totalswap), offset_of!(libc::sysinfo, totalswap), "Sysinfo.totalswap");
+        assert_eq!(offset_of!(Sysinfo, freeswap), offset_of!(libc::sysinfo, freeswap), "Sysinfo.freeswap");
+        assert_eq!(offset_of!(Sysinfo, procs), offset_of!(libc::sysinfo, procs), "Sysinfo.procs");
+        assert_eq!(offset_of!(Sysinfo, totalhigh), offset_of!(libc::sysinfo, totalhigh), "Sysinfo.totalhigh");
+        assert_eq!(offset_of!(Sysinfo, freehigh), offset_of!(libc::sysinfo, freehigh), "Sysinfo.freehigh");
+        assert_eq!(offset_of!(Sysinfo, mem_unit), offset_of!(libc::sysinfo, mem_unit), "Sysinfo.mem_unit");
+        same_shape::<RemoteSlice, libc::iovec>();
         assert_eq!(offset_of!(RemoteSlice, base), offset_of!(libc::iovec, iov_base));
         assert_eq!(offset_of!(RemoteSlice, len), offset_of!(libc::iovec, iov_len));
     }
     #[cfg(target_os = "macos")]
     {
-        same_offsets!(stat, libc::stat, st_birthtime, st_flags, st_gen);
-        same_shape!(statfs, libc::statfs);
-        same_offsets!(statfs, libc::statfs, f_bsize, f_iosize, f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_fsid, f_owner, f_type, f_flags, f_fssubtype, f_fstypename, f_mntonname, f_mntfromname, f_flags_ext);
-        same_shape!(attrlist, libc::attrlist);
-        same_offsets!(attrlist, libc::attrlist, bitmapcount, reserved, commonattr, volattr, dirattr, fileattr, forkattr);
-        same_shape!(fstore_t, libc::fstore_t);
+        assert_eq!(offset_of!(stat, st_birthtime), offset_of!(libc::stat, st_birthtime), "stat.st_birthtime");
+        assert_eq!(offset_of!(stat, st_flags), offset_of!(libc::stat, st_flags), "stat.st_flags");
+        assert_eq!(offset_of!(stat, st_gen), offset_of!(libc::stat, st_gen), "stat.st_gen");
+        same_shape::<statfs, libc::statfs>();
+        assert_eq!(offset_of!(statfs, f_bsize), offset_of!(libc::statfs, f_bsize), "statfs.f_bsize");
+        assert_eq!(offset_of!(statfs, f_iosize), offset_of!(libc::statfs, f_iosize), "statfs.f_iosize");
+        assert_eq!(offset_of!(statfs, f_blocks), offset_of!(libc::statfs, f_blocks), "statfs.f_blocks");
+        assert_eq!(offset_of!(statfs, f_bfree), offset_of!(libc::statfs, f_bfree), "statfs.f_bfree");
+        assert_eq!(offset_of!(statfs, f_bavail), offset_of!(libc::statfs, f_bavail), "statfs.f_bavail");
+        assert_eq!(offset_of!(statfs, f_files), offset_of!(libc::statfs, f_files), "statfs.f_files");
+        assert_eq!(offset_of!(statfs, f_ffree), offset_of!(libc::statfs, f_ffree), "statfs.f_ffree");
+        assert_eq!(offset_of!(statfs, f_fsid), offset_of!(libc::statfs, f_fsid), "statfs.f_fsid");
+        assert_eq!(offset_of!(statfs, f_owner), offset_of!(libc::statfs, f_owner), "statfs.f_owner");
+        assert_eq!(offset_of!(statfs, f_type), offset_of!(libc::statfs, f_type), "statfs.f_type");
+        assert_eq!(offset_of!(statfs, f_flags), offset_of!(libc::statfs, f_flags), "statfs.f_flags");
+        assert_eq!(offset_of!(statfs, f_fssubtype), offset_of!(libc::statfs, f_fssubtype), "statfs.f_fssubtype");
+        assert_eq!(offset_of!(statfs, f_fstypename), offset_of!(libc::statfs, f_fstypename), "statfs.f_fstypename");
+        assert_eq!(offset_of!(statfs, f_mntonname), offset_of!(libc::statfs, f_mntonname), "statfs.f_mntonname");
+        assert_eq!(offset_of!(statfs, f_mntfromname), offset_of!(libc::statfs, f_mntfromname), "statfs.f_mntfromname");
+        assert_eq!(offset_of!(statfs, f_flags_ext), offset_of!(libc::statfs, f_flags_ext), "statfs.f_flags_ext");
+        same_shape::<attrlist, libc::attrlist>();
+        assert_eq!(offset_of!(attrlist, bitmapcount), offset_of!(libc::attrlist, bitmapcount), "attrlist.bitmapcount");
+        assert_eq!(offset_of!(attrlist, reserved), offset_of!(libc::attrlist, reserved), "attrlist.reserved");
+        assert_eq!(offset_of!(attrlist, commonattr), offset_of!(libc::attrlist, commonattr), "attrlist.commonattr");
+        assert_eq!(offset_of!(attrlist, volattr), offset_of!(libc::attrlist, volattr), "attrlist.volattr");
+        assert_eq!(offset_of!(attrlist, dirattr), offset_of!(libc::attrlist, dirattr), "attrlist.dirattr");
+        assert_eq!(offset_of!(attrlist, fileattr), offset_of!(libc::attrlist, fileattr), "attrlist.fileattr");
+        assert_eq!(offset_of!(attrlist, forkattr), offset_of!(libc::attrlist, forkattr), "attrlist.forkattr");
+        same_shape::<fstore_t, libc::fstore_t>();
         assert_eq!(offset_of!(fstore_t, flags), offset_of!(libc::fstore_t, fst_flags));
         assert_eq!(offset_of!(fstore_t, posmode), offset_of!(libc::fstore_t, fst_posmode));
         assert_eq!(offset_of!(fstore_t, offset), offset_of!(libc::fstore_t, fst_offset));
         assert_eq!(offset_of!(fstore_t, length), offset_of!(libc::fstore_t, fst_length));
         assert_eq!(offset_of!(fstore_t, bytes_alloc), offset_of!(libc::fstore_t, fst_bytesalloc));
-        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes), and
-        // the kernel reads the two fields at these offsets either way.
-        assert_eq!(size_of::<radvisory>(), 12);
-        assert_eq!(align_of::<radvisory>(), 4);
+        same_shape::<radvisory, libc::radvisory>();
         assert_eq!(offset_of!(radvisory, offset), offset_of!(libc::radvisory, ra_offset));
         assert_eq!(offset_of!(radvisory, count), offset_of!(libc::radvisory, ra_count));
         assert_eq!(size_of::<posix_spawnattr_t>(), size_of::<libc::posix_spawnattr_t>());
@@ -76,75 +138,117 @@ fn the_layouts_are_libcs() {
 
 #[test]
 fn the_constants_are_libcs() {
-    same_values! {
-        WNOHANG => libc::WNOHANG, WEXITED => libc::WEXITED, WNOWAIT => libc::WNOWAIT,
-        P_PID => libc::P_PID,
-        S_IFMT => libc::S_IFMT, S_IFDIR => libc::S_IFDIR, S_IFREG => libc::S_IFREG,
-        S_IFLNK => libc::S_IFLNK, S_IFIFO => libc::S_IFIFO, S_IFSOCK => libc::S_IFSOCK,
-        S_IFBLK => libc::S_IFBLK, S_IFCHR => libc::S_IFCHR,
-        DT_DIR => libc::DT_DIR, DT_UNKNOWN => libc::DT_UNKNOWN,
-        STDOUT_FILENO => libc::STDOUT_FILENO, PATH_MAX => libc::PATH_MAX,
-        PRIO_PROCESS => libc::PRIO_PROCESS,
+    {
+        assert_eq!(abi_number(WNOHANG), abi_number(libc::WNOHANG), "WNOHANG");
+        assert_eq!(abi_number(WEXITED), abi_number(libc::WEXITED), "WEXITED");
+        assert_eq!(abi_number(WNOWAIT), abi_number(libc::WNOWAIT), "WNOWAIT");
+        assert_eq!(abi_number(P_PID), abi_number(libc::P_PID), "P_PID");
+        assert_eq!(abi_number(S_IFMT), abi_number(libc::S_IFMT), "S_IFMT");
+        assert_eq!(abi_number(S_IFDIR), abi_number(libc::S_IFDIR), "S_IFDIR");
+        assert_eq!(abi_number(S_IFREG), abi_number(libc::S_IFREG), "S_IFREG");
+        assert_eq!(abi_number(S_IFLNK), abi_number(libc::S_IFLNK), "S_IFLNK");
+        assert_eq!(abi_number(S_IFIFO), abi_number(libc::S_IFIFO), "S_IFIFO");
+        assert_eq!(abi_number(S_IFSOCK), abi_number(libc::S_IFSOCK), "S_IFSOCK");
+        assert_eq!(abi_number(S_IFBLK), abi_number(libc::S_IFBLK), "S_IFBLK");
+        assert_eq!(abi_number(S_IFCHR), abi_number(libc::S_IFCHR), "S_IFCHR");
+        assert_eq!(abi_number(DT_DIR), abi_number(libc::DT_DIR), "DT_DIR");
+        assert_eq!(abi_number(DT_UNKNOWN), abi_number(libc::DT_UNKNOWN), "DT_UNKNOWN");
+        assert_eq!(abi_number(STDOUT_FILENO), abi_number(libc::STDOUT_FILENO), "STDOUT_FILENO");
+        assert_eq!(abi_number(PATH_MAX), abi_number(libc::PATH_MAX), "PATH_MAX");
+        assert_eq!(abi_number(PRIO_PROCESS), abi_number(libc::PRIO_PROCESS), "PRIO_PROCESS");
     }
     #[cfg(target_os = "linux")]
-    same_values! {
-        CLONE_VM => libc::CLONE_VM, CLONE_VFORK => libc::CLONE_VFORK,
-        CLONE_PIDFD => libc::CLONE_PIDFD, CLONE_NEWUSER => libc::CLONE_NEWUSER,
-        CLONE_NEWNET => libc::CLONE_NEWNET,
-        POSIX_FADV_WILLNEED => libc::POSIX_FADV_WILLNEED, MNT_DETACH => libc::MNT_DETACH,
-        PT_LOAD => libc::PT_LOAD, PF_R => libc::PF_R, PF_X => libc::PF_X,
-        Namespaces::USER.bits() => libc::CLONE_NEWUSER, Namespaces::NET.bits() => libc::CLONE_NEWNET,
-        FileAdvice::Normal.raw() => libc::POSIX_FADV_NORMAL,
-        FileAdvice::Random.raw() => libc::POSIX_FADV_RANDOM,
-        FileAdvice::Sequential.raw() => libc::POSIX_FADV_SEQUENTIAL,
-        FileAdvice::WillNeed.raw() => libc::POSIX_FADV_WILLNEED,
-        FileAdvice::DontNeed.raw() => libc::POSIX_FADV_DONTNEED,
-        FileAdvice::NoReuse.raw() => libc::POSIX_FADV_NOREUSE,
-        MountFlags::READ_ONLY.bits() => libc::MS_RDONLY, MountFlags::NO_SUID.bits() => libc::MS_NOSUID,
-        MountFlags::NO_DEV.bits() => libc::MS_NODEV, MountFlags::NO_EXEC.bits() => libc::MS_NOEXEC,
-        MountFlags::REMOUNT.bits() => libc::MS_REMOUNT, MountFlags::BIND.bits() => libc::MS_BIND,
-        MountFlags::RECURSIVE.bits() => libc::MS_REC, MountFlags::PRIVATE.bits() => libc::MS_PRIVATE,
-        UnmountFlags::FORCE.bits() => libc::MNT_FORCE, UnmountFlags::DETACH.bits() => libc::MNT_DETACH,
-        UnmountFlags::EXPIRE.bits() => libc::MNT_EXPIRE, UnmountFlags::NO_FOLLOW.bits() => libc::UMOUNT_NOFOLLOW,
-        XattrFlags::CREATE.bits() => libc::XATTR_CREATE, XattrFlags::REPLACE.bits() => libc::XATTR_REPLACE,
-        RenameFlags::EXCL.bits() => libc::RENAME_NOREPLACE, RenameFlags::SWAP.bits() => libc::RENAME_EXCHANGE,
-        AT_NULL => libc::AT_NULL,
+    {
+        assert_eq!(abi_number(CLONE_VM), abi_number(libc::CLONE_VM), "CLONE_VM");
+        assert_eq!(abi_number(CLONE_VFORK), abi_number(libc::CLONE_VFORK), "CLONE_VFORK");
+        assert_eq!(abi_number(CLONE_PIDFD), abi_number(libc::CLONE_PIDFD), "CLONE_PIDFD");
+        assert_eq!(abi_number(CLONE_NEWUSER), abi_number(libc::CLONE_NEWUSER), "CLONE_NEWUSER");
+        assert_eq!(abi_number(CLONE_NEWNET), abi_number(libc::CLONE_NEWNET), "CLONE_NEWNET");
+        assert_eq!(abi_number(POSIX_FADV_WILLNEED), abi_number(libc::POSIX_FADV_WILLNEED), "POSIX_FADV_WILLNEED");
+        assert_eq!(abi_number(MNT_DETACH), abi_number(libc::MNT_DETACH), "MNT_DETACH");
+        assert_eq!(abi_number(PT_LOAD), abi_number(libc::PT_LOAD), "PT_LOAD");
+        assert_eq!(abi_number(PF_R), abi_number(libc::PF_R), "PF_R");
+        assert_eq!(abi_number(PF_X), abi_number(libc::PF_X), "PF_X");
+        assert_eq!(abi_number(Namespaces::USER.bits()), abi_number(libc::CLONE_NEWUSER), "Namespaces::USER.bits()");
+        assert_eq!(abi_number(Namespaces::NET.bits()), abi_number(libc::CLONE_NEWNET), "Namespaces::NET.bits()");
+        assert_eq!(abi_number(FileAdvice::Normal.raw()), abi_number(libc::POSIX_FADV_NORMAL), "FileAdvice::Normal.raw()");
+        assert_eq!(abi_number(FileAdvice::Random.raw()), abi_number(libc::POSIX_FADV_RANDOM), "FileAdvice::Random.raw()");
+        assert_eq!(abi_number(FileAdvice::Sequential.raw()), abi_number(libc::POSIX_FADV_SEQUENTIAL), "FileAdvice::Sequential.raw()");
+        assert_eq!(abi_number(FileAdvice::WillNeed.raw()), abi_number(libc::POSIX_FADV_WILLNEED), "FileAdvice::WillNeed.raw()");
+        assert_eq!(abi_number(FileAdvice::DontNeed.raw()), abi_number(libc::POSIX_FADV_DONTNEED), "FileAdvice::DontNeed.raw()");
+        assert_eq!(abi_number(FileAdvice::NoReuse.raw()), abi_number(libc::POSIX_FADV_NOREUSE), "FileAdvice::NoReuse.raw()");
+        assert_eq!(abi_number(MountFlags::READ_ONLY.bits()), abi_number(libc::MS_RDONLY), "MountFlags::READ_ONLY.bits()");
+        assert_eq!(abi_number(MountFlags::NO_SUID.bits()), abi_number(libc::MS_NOSUID), "MountFlags::NO_SUID.bits()");
+        assert_eq!(abi_number(MountFlags::NO_DEV.bits()), abi_number(libc::MS_NODEV), "MountFlags::NO_DEV.bits()");
+        assert_eq!(abi_number(MountFlags::NO_EXEC.bits()), abi_number(libc::MS_NOEXEC), "MountFlags::NO_EXEC.bits()");
+        assert_eq!(abi_number(MountFlags::REMOUNT.bits()), abi_number(libc::MS_REMOUNT), "MountFlags::REMOUNT.bits()");
+        assert_eq!(abi_number(MountFlags::BIND.bits()), abi_number(libc::MS_BIND), "MountFlags::BIND.bits()");
+        assert_eq!(abi_number(MountFlags::RECURSIVE.bits()), abi_number(libc::MS_REC), "MountFlags::RECURSIVE.bits()");
+        assert_eq!(abi_number(MountFlags::PRIVATE.bits()), abi_number(libc::MS_PRIVATE), "MountFlags::PRIVATE.bits()");
+        assert_eq!(abi_number(UnmountFlags::FORCE.bits()), abi_number(libc::MNT_FORCE), "UnmountFlags::FORCE.bits()");
+        assert_eq!(abi_number(UnmountFlags::DETACH.bits()), abi_number(libc::MNT_DETACH), "UnmountFlags::DETACH.bits()");
+        assert_eq!(abi_number(UnmountFlags::EXPIRE.bits()), abi_number(libc::MNT_EXPIRE), "UnmountFlags::EXPIRE.bits()");
+        assert_eq!(abi_number(UnmountFlags::NO_FOLLOW.bits()), abi_number(libc::UMOUNT_NOFOLLOW), "UnmountFlags::NO_FOLLOW.bits()");
+        assert_eq!(abi_number(XattrFlags::CREATE.bits()), abi_number(libc::XATTR_CREATE), "XattrFlags::CREATE.bits()");
+        assert_eq!(abi_number(XattrFlags::REPLACE.bits()), abi_number(libc::XATTR_REPLACE), "XattrFlags::REPLACE.bits()");
+        assert_eq!(abi_number(RenameFlags::EXCL.bits()), abi_number(libc::RENAME_NOREPLACE), "RenameFlags::EXCL.bits()");
+        assert_eq!(abi_number(RenameFlags::SWAP.bits()), abi_number(libc::RENAME_EXCHANGE), "RenameFlags::SWAP.bits()");
+        assert_eq!(abi_number(AT_NULL), abi_number(libc::AT_NULL), "AT_NULL");
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    same_values! {
-        HWCAP_ASIMD => libc::HWCAP_ASIMD, HWCAP_AES => libc::HWCAP_AES, HWCAP_PMULL => libc::HWCAP_PMULL,
-        HWCAP_SHA1 => libc::HWCAP_SHA1, HWCAP_SHA2 => libc::HWCAP_SHA2, HWCAP_CRC32 => libc::HWCAP_CRC32,
-        HWCAP_ATOMICS => libc::HWCAP_ATOMICS, HWCAP_SHA3 => libc::HWCAP_SHA3,
-        HWCAP_SHA512 => libc::HWCAP_SHA512, HWCAP_SVE => libc::HWCAP_SVE,
+    {
+        assert_eq!(abi_number(HWCAP_ASIMD), abi_number(libc::HWCAP_ASIMD), "HWCAP_ASIMD");
+        assert_eq!(abi_number(HWCAP_AES), abi_number(libc::HWCAP_AES), "HWCAP_AES");
+        assert_eq!(abi_number(HWCAP_PMULL), abi_number(libc::HWCAP_PMULL), "HWCAP_PMULL");
+        assert_eq!(abi_number(HWCAP_SHA1), abi_number(libc::HWCAP_SHA1), "HWCAP_SHA1");
+        assert_eq!(abi_number(HWCAP_SHA2), abi_number(libc::HWCAP_SHA2), "HWCAP_SHA2");
+        assert_eq!(abi_number(HWCAP_CRC32), abi_number(libc::HWCAP_CRC32), "HWCAP_CRC32");
+        assert_eq!(abi_number(HWCAP_ATOMICS), abi_number(libc::HWCAP_ATOMICS), "HWCAP_ATOMICS");
+        assert_eq!(abi_number(HWCAP_SHA3), abi_number(libc::HWCAP_SHA3), "HWCAP_SHA3");
+        assert_eq!(abi_number(HWCAP_SHA512), abi_number(libc::HWCAP_SHA512), "HWCAP_SHA512");
+        assert_eq!(abi_number(HWCAP_SVE), abi_number(libc::HWCAP_SVE), "HWCAP_SVE");
     }
     #[cfg(target_os = "macos")]
-    same_values! {
-        POSIX_SPAWN_SETSIGDEF => libc::POSIX_SPAWN_SETSIGDEF,
-        POSIX_SPAWN_SETSIGMASK => libc::POSIX_SPAWN_SETSIGMASK,
-        MNT_LOCAL => libc::MNT_LOCAL, MNT_IGNORE_OWNERSHIP => libc::MNT_IGNORE_OWNERSHIP,
-        ATTR_BIT_MAP_COUNT => libc::ATTR_BIT_MAP_COUNT, ATTR_CMN_NAME => libc::ATTR_CMN_NAME,
-        ATTR_CMN_DEVID => libc::ATTR_CMN_DEVID, ATTR_CMN_OBJTYPE => libc::ATTR_CMN_OBJTYPE,
-        ATTR_CMN_MODTIME => libc::ATTR_CMN_MODTIME, ATTR_CMN_CHGTIME => libc::ATTR_CMN_CHGTIME,
-        ATTR_CMN_ACCESSMASK => libc::ATTR_CMN_ACCESSMASK, ATTR_CMN_FILEID => libc::ATTR_CMN_FILEID,
-        ATTR_CMN_RETURNED_ATTRS => libc::ATTR_CMN_RETURNED_ATTRS,
-        ATTR_DIR_DATALENGTH => libc::ATTR_DIR_DATALENGTH,
-        ATTR_FILE_DATALENGTH => libc::ATTR_FILE_DATALENGTH,
-        THREAD_BASIC_INFO => libc::THREAD_BASIC_INFO,
-        THREAD_BASIC_INFO_COUNT => libc::THREAD_BASIC_INFO_COUNT,
-        TH_STATE_RUNNING => libc::TH_STATE_RUNNING,
-        MACH_TASK_BASIC_INFO => libc::MACH_TASK_BASIC_INFO,
-        MACH_TASK_BASIC_INFO_COUNT => libc::MACH_TASK_BASIC_INFO_COUNT,
-        PROC_PIDLISTFDS => libc::PROC_PIDLISTFDS, PROC_PIDTASKINFO => libc::PROC_PIDTASKINFO,
-        PROX_FDTYPE_VNODE => libc::PROX_FDTYPE_VNODE, PROX_FDTYPE_SOCKET => libc::PROX_FDTYPE_SOCKET,
-        VM_FLAGS_SUPERPAGE_SIZE_2MB => libc::VM_FLAGS_SUPERPAGE_SIZE_2MB,
-        QOS_CLASS_USER_INTERACTIVE => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-        QOS_CLASS_USER_INITIATED => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
-        QOS_CLASS_DEFAULT => libc::qos_class_t::QOS_CLASS_DEFAULT,
-        QOS_CLASS_UTILITY => libc::qos_class_t::QOS_CLASS_UTILITY,
-        QOS_CLASS_BACKGROUND => libc::qos_class_t::QOS_CLASS_BACKGROUND,
-        QOS_CLASS_UNSPECIFIED => libc::qos_class_t::QOS_CLASS_UNSPECIFIED,
-        XATTR_CREATE => libc::XATTR_CREATE, XATTR_REPLACE => libc::XATTR_REPLACE,
-        RenameFlags::SWAP.bits() => libc::RENAME_SWAP, RenameFlags::EXCL.bits() => libc::RENAME_EXCL,
+    {
+        assert_eq!(abi_number(POSIX_SPAWN_SETSIGDEF), abi_number(libc::POSIX_SPAWN_SETSIGDEF), "POSIX_SPAWN_SETSIGDEF");
+        assert_eq!(abi_number(POSIX_SPAWN_SETSIGMASK), abi_number(libc::POSIX_SPAWN_SETSIGMASK), "POSIX_SPAWN_SETSIGMASK");
+        assert_eq!(abi_number(MNT_LOCAL), abi_number(libc::MNT_LOCAL), "MNT_LOCAL");
+        assert_eq!(abi_number(MNT_IGNORE_OWNERSHIP), abi_number(libc::MNT_IGNORE_OWNERSHIP), "MNT_IGNORE_OWNERSHIP");
+        assert_eq!(abi_number(ATTR_BIT_MAP_COUNT), abi_number(libc::ATTR_BIT_MAP_COUNT), "ATTR_BIT_MAP_COUNT");
+        assert_eq!(abi_number(ATTR_CMN_NAME), abi_number(libc::ATTR_CMN_NAME), "ATTR_CMN_NAME");
+        assert_eq!(abi_number(ATTR_CMN_DEVID), abi_number(libc::ATTR_CMN_DEVID), "ATTR_CMN_DEVID");
+        assert_eq!(abi_number(ATTR_CMN_OBJTYPE), abi_number(libc::ATTR_CMN_OBJTYPE), "ATTR_CMN_OBJTYPE");
+        assert_eq!(abi_number(ATTR_CMN_MODTIME), abi_number(libc::ATTR_CMN_MODTIME), "ATTR_CMN_MODTIME");
+        assert_eq!(abi_number(ATTR_CMN_CHGTIME), abi_number(libc::ATTR_CMN_CHGTIME), "ATTR_CMN_CHGTIME");
+        assert_eq!(abi_number(ATTR_CMN_ACCESSMASK), abi_number(libc::ATTR_CMN_ACCESSMASK), "ATTR_CMN_ACCESSMASK");
+        assert_eq!(abi_number(ATTR_CMN_FILEID), abi_number(libc::ATTR_CMN_FILEID), "ATTR_CMN_FILEID");
+        assert_eq!(abi_number(ATTR_CMN_RETURNED_ATTRS), abi_number(libc::ATTR_CMN_RETURNED_ATTRS), "ATTR_CMN_RETURNED_ATTRS");
+        assert_eq!(abi_number(ATTR_DIR_DATALENGTH), abi_number(libc::ATTR_DIR_DATALENGTH), "ATTR_DIR_DATALENGTH");
+        assert_eq!(abi_number(ATTR_FILE_DATALENGTH), abi_number(libc::ATTR_FILE_DATALENGTH), "ATTR_FILE_DATALENGTH");
+        assert_eq!(abi_number(THREAD_BASIC_INFO), abi_number(libc::THREAD_BASIC_INFO), "THREAD_BASIC_INFO");
+        assert_eq!(abi_number(THREAD_BASIC_INFO_COUNT), abi_number(libc::THREAD_BASIC_INFO_COUNT), "THREAD_BASIC_INFO_COUNT");
+        assert_eq!(abi_number(TH_STATE_RUNNING), abi_number(libc::TH_STATE_RUNNING), "TH_STATE_RUNNING");
+        assert_eq!(abi_number(MACH_TASK_BASIC_INFO), abi_number(libc::MACH_TASK_BASIC_INFO), "MACH_TASK_BASIC_INFO");
+        assert_eq!(abi_number(MACH_TASK_BASIC_INFO_COUNT), abi_number(libc::MACH_TASK_BASIC_INFO_COUNT), "MACH_TASK_BASIC_INFO_COUNT");
+        assert_eq!(abi_number(PROC_PIDLISTFDS), abi_number(libc::PROC_PIDLISTFDS), "PROC_PIDLISTFDS");
+        assert_eq!(abi_number(PROC_PIDTASKINFO), abi_number(libc::PROC_PIDTASKINFO), "PROC_PIDTASKINFO");
+        assert_eq!(abi_number(PROX_FDTYPE_VNODE), abi_number(libc::PROX_FDTYPE_VNODE), "PROX_FDTYPE_VNODE");
+        assert_eq!(abi_number(PROX_FDTYPE_SOCKET), abi_number(libc::PROX_FDTYPE_SOCKET), "PROX_FDTYPE_SOCKET");
+        assert_eq!(abi_number(VM_FLAGS_SUPERPAGE_SIZE_2MB), abi_number(libc::VM_FLAGS_SUPERPAGE_SIZE_2MB), "VM_FLAGS_SUPERPAGE_SIZE_2MB");
+        let qos = |class: libc::qos_class_t| {
+            // SAFETY: libc::qos_class_t is a fieldless #[repr(u32)] enum and every u32 bit pattern is valid.
+            i64::from(unsafe { core::mem::transmute::<libc::qos_class_t, u32>(class) })
+        };
+        assert_eq!(abi_number(QOS_CLASS_USER_INTERACTIVE), qos(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE), "QOS_CLASS_USER_INTERACTIVE");
+        assert_eq!(abi_number(QOS_CLASS_USER_INITIATED), qos(libc::qos_class_t::QOS_CLASS_USER_INITIATED), "QOS_CLASS_USER_INITIATED");
+        assert_eq!(abi_number(QOS_CLASS_DEFAULT), qos(libc::qos_class_t::QOS_CLASS_DEFAULT), "QOS_CLASS_DEFAULT");
+        assert_eq!(abi_number(QOS_CLASS_UTILITY), qos(libc::qos_class_t::QOS_CLASS_UTILITY), "QOS_CLASS_UTILITY");
+        assert_eq!(abi_number(QOS_CLASS_BACKGROUND), qos(libc::qos_class_t::QOS_CLASS_BACKGROUND), "QOS_CLASS_BACKGROUND");
+        assert_eq!(abi_number(QOS_CLASS_UNSPECIFIED), qos(libc::qos_class_t::QOS_CLASS_UNSPECIFIED), "QOS_CLASS_UNSPECIFIED");
+        assert_eq!(abi_number(XATTR_CREATE), abi_number(libc::XATTR_CREATE), "XATTR_CREATE");
+        assert_eq!(abi_number(XATTR_REPLACE), abi_number(libc::XATTR_REPLACE), "XATTR_REPLACE");
+        assert_eq!(abi_number(RenameFlags::SWAP.bits()), abi_number(libc::RENAME_SWAP), "RenameFlags::SWAP.bits()");
+        assert_eq!(abi_number(RenameFlags::EXCL.bits()), abi_number(libc::RENAME_EXCL), "RenameFlags::EXCL.bits()");
     }
 }
 
@@ -181,18 +285,18 @@ fn the_error_numbers_are_libcs() {
         (Errno::IsConn, libc::EISCONN), (Errno::ConnRefused, libc::ECONNREFUSED), (Errno::DQuot, libc::EDQUOT),
     ];
     for &(ours, theirs) in pairs {
-        assert_eq!(ours.raw() as c_int, theirs, "{}", ours.name());
-        assert_eq!(Errno::from_raw(theirs as u16), ours, "{}", ours.name());
+        assert_eq!(c_int::from(ours.raw()), theirs, "{}", ours.name());
+        assert_eq!(Errno::from_raw(ok(u16::try_from(theirs))), ours, "{}", ours.name());
     }
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(Errno::NoNet.raw() as c_int, libc::ENONET);
+        assert_eq!(c_int::from(Errno::NoNet.raw()), libc::ENONET);
         // Linux's ENOTSUP is EOPNOTSUPP's number: it reads as `OpNotSupp`.
-        assert_eq!(Errno::from_raw(libc::ENOTSUP as u16), Errno::OpNotSupp);
-        assert_eq!(crate::linux::ETIME.raw() as c_int, libc::ETIME);
+        assert_eq!(Errno::from_raw(ok(u16::try_from(libc::ENOTSUP))), Errno::OpNotSupp);
+        assert_eq!(c_int::from(crate::linux::ETIME.raw()), libc::ETIME);
     }
     #[cfg(target_os = "macos")]
-    assert_eq!(Errno::NotSup.raw() as c_int, libc::ENOTSUP);
+    assert_eq!(c_int::from(Errno::NotSup.raw()), libc::ENOTSUP);
 }
 
 /// The status macros agree with libc's on every low 16 bits (the bits they read).
@@ -266,14 +370,14 @@ fn the_linux_signatures_are_libcs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_kernel_calls_answer_as_libcs() {
-    // SAFETY: errno cleared, then one call that takes numbers.
+    // SAFETY: __errno_location returns this thread's writable errno. getpriority takes only scalars.
     let theirs = unsafe {
         *libc::__errno_location() = 0;
         libc::getpriority(libc::PRIO_PROCESS, 0)
     };
     assert_eq!(getpriority(PriorityOf::Process, 0), Ok(theirs));
 
-    let ours = load_average().expect("sysinfo");
+    let ours = some(load_average());
     let mut theirs = [0.0f64; 3];
     // SAFETY: three live doubles.
     assert_eq!(unsafe { libc::getloadavg(theirs.as_mut_ptr(), 3) }, 3);
@@ -283,13 +387,12 @@ fn the_kernel_calls_answer_as_libcs() {
 
     for path in [c"/proc/self/..", c"/", c"/proc/self/fd/.."] {
         let mut room = [0u8; 4096];
-        let ours = realpath(crate::Path::new(path), &mut room).expect("realpath");
-        let mut resolved = [0 as libc::c_char; 4096];
+        let ours = ok(realpath(crate::Path::new(path), &mut room));
+        let mut resolved = [0u8; crate::u32_to_usize(libc::PATH_MAX.unsigned_abs())];
         // SAFETY: a NUL-terminated path and `PATH_MAX` bytes of room.
-        let got = unsafe { libc::realpath(path.as_ptr(), resolved.as_mut_ptr()) };
+        let got = unsafe { libc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
         assert!(!got.is_null(), "libc's realpath");
-        // SAFETY: libc wrote a NUL-terminated string into `resolved`.
-        let theirs = unsafe { core::ffi::CStr::from_ptr(resolved.as_ptr()) };
+        let theirs = ok(core::ffi::CStr::from_bytes_until_nul(&resolved));
         assert_eq!(ours, theirs.to_bytes(), "{path:?}");
     }
     assert_eq!(
@@ -297,12 +400,12 @@ fn the_kernel_calls_answer_as_libcs() {
         Err(RealPathError::Path(Errno::NoEnt)),
     );
 
-    let ours = statfs(crate::Path::new(c"/")).expect("statfs");
+    let ours = ok(statfs(crate::Path::new(c"/")));
     // SAFETY: zero bytes are a valid `libc::statfs`, which the call writes.
     let mut theirs: libc::statfs = unsafe { core::mem::zeroed() };
     // SAFETY: a NUL-terminated path and a live `statfs`.
     assert_eq!(unsafe { libc::statfs(c"/".as_ptr(), &raw mut theirs) }, 0);
-    assert_eq!(ours.kind, theirs.f_type as i64);
+    assert_eq!(ours.kind, abi_number(theirs.f_type));
 }
 
 /// `fork` on each system: whether this is the child. Linux's is the kernel's `clone(SIGCHLD)`.
@@ -311,19 +414,29 @@ fn the_kernel_calls_answer_as_libcs() {
 ///
 /// The child calls only what is async-signal-safe until it exits.
 unsafe fn forked() -> Option<libc::pid_t> {
-    // SAFETY: the caller's.
+    // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
     #[cfg(target_os = "linux")]
-    return match unsafe { fork() }.expect("fork") {
+    return match ok(unsafe { fork() }) {
         crate::linux::Cloned::Child => None,
         crate::linux::Cloned::Parent(pid) => Some(pid),
     };
-    // SAFETY: the caller's.
+    // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
     #[cfg(target_os = "macos")]
     let child = unsafe { fork() };
     #[cfg(target_os = "macos")]
     assert!(child >= 0, "fork");
     #[cfg(target_os = "macos")]
     return (child != 0).then_some(child);
+}
+
+/// An interrupted wait leaves the child to be reaped.
+fn reap(child: libc::pid_t) -> (libc::pid_t, WaitStatus) {
+    loop {
+        match wait_pid(child, WaitFlags::NONE) {
+            Err(Errno::Intr) => {}
+            result => return some(ok(result)),
+        }
+    }
 }
 
 /// A child that exits 3 reads back as exited with 3 through [`wait_pid`], and one ended by
@@ -335,17 +448,19 @@ fn a_child_is_waited_for() {
         // SAFETY: the child ends here.
         unsafe { libc::_exit(3) };
     };
-    let (reaped, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    let (reaped, status) = reap(child);
     assert_eq!(reaped, child);
     assert_eq!(status.exit_code(), Some(3));
     assert_eq!(status.signal(), None);
 
-    // SAFETY: the child calls only `pause`, until the signal ends it.
+    // SAFETY: the child only pauses or exits via raw exit_group on a Linux pause error.
     let Some(child) = (unsafe { forked() }) else {
         loop {
             #[cfg(target_os = "linux")]
-            let _ = pause();
-            // SAFETY: sleeps until a signal.
+            if pause() != Errno::Intr {
+                crate::linux::exit_group(1);
+            }
+            // SAFETY: pause is async-signal-safe and takes no arguments.
             #[cfg(target_os = "macos")]
             unsafe {
                 pause()
@@ -354,7 +469,7 @@ fn a_child_is_waited_for() {
     };
     // SAFETY: a signal to the child just made.
     assert_eq!(unsafe { libc::kill(child, libc::SIGKILL) }, 0);
-    let (_, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    let (_, status) = reap(child);
     assert_eq!(status.signal(), Some(libc::SIGKILL));
 
     assert_eq!(wait_pid(child, WaitFlags::NO_HANG), Err(Errno::Child));
@@ -364,21 +479,18 @@ fn a_child_is_waited_for() {
 /// names the same inode.
 #[test]
 fn stat_fd_is_libcs_fstat() {
-    let dir = c"/";
-    // SAFETY: a NUL-terminated path; the descriptor is closed below.
-    let fd = unsafe { libc::open(dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
-    assert!(fd >= 0, "open /");
-    let ours = stat_fd(crate::Fd::new(fd)).expect("fstat");
+    use crate::posix::io::{CWD, OpenFlags, openat};
+    let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
+    let dir = ok(openat(CWD, crate::Path::new(c"/"), flags, 0));
+    let ours = ok(stat_fd(dir.fd()));
     // SAFETY: zero bytes are a valid `libc::stat`, which the call writes.
     let mut theirs: libc::stat = unsafe { core::mem::zeroed() };
     // SAFETY: an open descriptor and a live `stat`.
-    assert_eq!(unsafe { libc::fstat(fd, &raw mut theirs) }, 0);
-    assert_eq!((ours.st_dev as i64, ours.st_ino as u64, ours.st_mode as u32), (theirs.st_dev as i64, theirs.st_ino as u64, theirs.st_mode as u32));
+    assert_eq!(unsafe { libc::fstat(dir.fd().raw(), &raw mut theirs) }, 0);
+    assert_eq!((ours.st_dev, ours.st_ino, ours.st_mode), (theirs.st_dev, theirs.st_ino, theirs.st_mode));
     assert_eq!(ours.st_mode & S_IFMT, S_IFDIR);
-    let at = stat_at(crate::Fd::new(fd), crate::Path::new(c"."), 0).expect("fstatat");
+    let at = ok(stat_at(dir.fd(), crate::Path::new(c"."), 0));
     assert_eq!(at.st_ino, ours.st_ino);
-    // SAFETY: the descriptor opened above, closed once.
-    unsafe { libc::close(fd) };
 }
 
 /// `posix::signal::abort` ends a child by `SIGABRT` even where the child ignored the signal
@@ -397,7 +509,7 @@ fn abort_ends_by_sigabrt_through_an_ignored_action() {
         }
         abort();
     };
-    let (_, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    let (_, status) = reap(child);
     assert_eq!(status.exit_code(), None, "the child exited instead of aborting");
     assert_eq!(status.signal(), Some(SIGABRT));
 }
@@ -411,5 +523,6 @@ fn sched_yield_is_the_layers_own() {
     let layers: fn() -> Result<(), Errno> = crate::linux::sched_yield;
     #[cfg(target_os = "macos")]
     let layers: fn() -> Result<(), Errno> = crate::macos::sched_yield;
-    assert_eq!(sched_yield as fn() -> Result<(), Errno> as usize, layers as usize);
+    let exported: fn() -> Result<(), Errno> = sched_yield;
+    assert!(core::ptr::fn_addr_eq(exported, layers));
 }

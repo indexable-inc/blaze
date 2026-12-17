@@ -35,12 +35,22 @@ use super::super::region_fixture::{Decls, WithRegions, alloc};
 use super::super::test_support::lower_async_checked;
 use crate::lower::{AdtFacts, CalleeFacts, Facts, Region};
 
-/// Plain structs needing drop, no lifetimes; nothing said of any future.
-struct ValueFacts;
+/// The fixture's lang items, identified by key just as in the ladder.
+pub(in crate::lower::tests) struct ValueFacts {
+    pub(in crate::lower::tests) future: ItemKey,
+    pub(in crate::lower::tests) pin: Option<ItemKey>,
+    pub(in crate::lower::tests) owned_box: Option<ItemKey>,
+}
 
 impl crate::lower::LowerFacts for ValueFacts {}
 
 impl Facts for ValueFacts {
+    fn is_future_trait(&self, trait_: ItemKey) -> bool {
+        trait_ == self.future
+    }
+    fn is_pin_adt(&self, adt: ItemKey) -> bool {
+        Some(adt) == self.pin
+    }
     // Every other fact not known here, written out: `Facts` has no default answer.
     fn regions(&self) -> &dyn crate::lower::RegionFacts {
         &crate::lower::NoRegions
@@ -102,8 +112,8 @@ impl Facts for ValueFacts {
     fn copy_args(&self, _: blaze_typeck::ItemKey) -> Option<&[bool]> {
         None
     }
-    fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
-        Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
+    fn adt(&self, adt: ItemKey) -> Option<AdtFacts> {
+        Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: Some(adt) == self.owned_box })
     }
     fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
         Some(true)
@@ -131,6 +141,7 @@ impl Facts for ValueFacts {
 struct World {
     owner: ItemKey,
     open: ItemKey,
+    future: ItemKey,
 }
 
 /// `struct S;`, `fn make() -> S`, `fn touch(_: &mut S)`, `fn keep(_: &u8)`, `fn spawn<T>(_:
@@ -206,7 +217,7 @@ fn world(written: Option<Region>, opaque_out: Option<Region>) -> (Fx, World, Dec
     }
     declare(&mut decls, spawn, &[p0], unit, &[]);
     declare(&mut decls, owner, &[], unit, &[]);
-    (fx, World { owner, open }, decls)
+    (fx, World { owner, open, future }, decls)
 }
 
 /// `let s = make(); let v = open(&mut s).await; touch(&mut s); keep(v)` (the flow checks no
@@ -274,7 +285,8 @@ fn lowered(written: Option<Region>, opaque_out: Option<Region>, touch: bool) -> 
     assert!(c.diags.is_empty(), "the fixture type-checks clean: {:?}", c.diags);
     assert_eq!(c.awaited.len(), 1, "one `.await`, its held future recorded: {:?}", c.awaited);
     let regions = decls.lay(fx.t.view(), &mut c.types);
-    let facts = WithRegions { base: &ValueFacts, regions: &regions };
+    let base = ValueFacts { future: w.future, pin: None, owned_box: None };
+    let facts = WithRegions { base: &base, regions: &regions };
     let lowered = match lower_async_checked(&view, &c, block, &facts, alloc) {
         Ok(l) => l,
         Err(r) => {
@@ -282,12 +294,12 @@ fn lowered(written: Option<Region>, opaque_out: Option<Region>, touch: bool) -> 
             return (Err(r), w.open);
         }
     };
-    let rec = check(&lowered.flow, alloc).expect("bounded");
-    if let Some(coarse) = lowered.coarse
-        && !rec.borrows.is_empty()
-    {
-        std::println!("written {written:?}: a finding under a stricter relation: refused {coarse:?}");
-        return (Err(coarse), w.open);
+    let rec = crate::must_ok(check(&lowered.flow, alloc), "bounded");
+    if let Some(coarse) = lowered.coarse {
+        if !rec.borrows.is_empty() {
+            std::println!("written {written:?}: a finding under a stricter relation: refused {coarse:?}");
+            return (Err(coarse), w.open);
+        }
     }
     let mut found: vec::Vec<String> = vec::Vec::new();
     for m in rec.moves.iter() {
@@ -339,10 +351,9 @@ fn an_awaited_value_that_borrows_its_argument_conflicts() {
 fn an_awaited_value_with_no_written_type_is_refused_by_name() {
     let (got, open) = lowered(None, None, true);
     std::println!("await value with no written type: {got:?}");
-    let refused = match &got {
-        Err(crate::lower::Refusal { form: crate::lower::Form::AwaitValueUnrelated { why: crate::lower::AwaitUnrelated::OpaqueOutputUnread { .. }, callee }, .. }) => *callee == Some(open),
-        _ => false,
-    };
+    let refused = matches!(&got, Err(crate::lower::Refusal {
+        form: crate::lower::Form::AwaitValueUnrelated { why: crate::lower::AwaitUnrelated::OpaqueOutputUnread { .. }, callee }, ..
+    }) if *callee == Some(open));
     assert!(refused, "refused by name, the opaque's `Output` unread: {got:?}");
     let (got, _) = lowered(None, None, false);
     std::println!("await value with no written type, no touch: {got:?}");

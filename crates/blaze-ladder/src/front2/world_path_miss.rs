@@ -46,7 +46,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Why::Empty => return Ok(Err(PathMiss::Whole)),
         };
         let Ok(at) = u32::try_from(e.at) else { return Ok(Err(PathMiss::Whole)) };
-        let read_at = at + lead;
+        let Some(read_at) = at.checked_add(lead) else { return Ok(Err(PathMiss::Whole)) };
         // A step inside the `use`'s or glob's own path (before its binding, which is the written
         // path's first segment): the binding names no item.
         let Some(segment) = read_at.checked_sub(shift) else {
@@ -57,7 +57,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         // What the segments before the failing one named: the same prefix, read again (only on
         // this error's path), in the type namespace a prefix is read in.
-        let Some(prefix) = rest.get(..at as usize) else { return Ok(Err(PathMiss::At { segment, after: None, why })) };
+        let Some(prefix) = rest.get(..e.at) else { return Ok(Err(PathMiss::At { segment, after: None, why })) };
         let target = match self.resolver().path_with(module, dollar, abs, prefix, Ns::Type) {
             Ok(t) => t,
             Err(err) => return self.gap(Gap::Resolve(err)),
@@ -72,7 +72,8 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
             },
             Kind::Struct | Kind::Enum | Kind::Union => PathPrefix::Def(Def::Adt(k)),
             Kind::Trait => PathPrefix::Def(Def::Trait(k)),
-            _ => PathPrefix::Item(k),
+            Kind::Fn | Kind::Const | Kind::Static | Kind::Variant { .. } | Kind::TypeAlias | Kind::Builtin(_)
+            | Kind::WideInt { .. } | Kind::Macro | Kind::TraitAlias | Kind::Other(_) => PathPrefix::Item(k),
         };
         Ok(Err(PathMiss::At { segment, after: Some(after), why }))
     }

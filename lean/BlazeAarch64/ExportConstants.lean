@@ -180,7 +180,10 @@ def renderRustConstantsModule : String :=
     s!"/// {c.doc}\npub const {c.name}: u32 = {fmtHex32 c.value};\n"
   let regLines := verifiedRegConstants.map fun r =>
     s!"/// {r.doc}\npub const {r.name}: u8 = {r.reg.toNat};\n"
-  header ++ String.join u32Lines ++ "\n" ++ String.join regLines
+  let bounds :=
+    s!"/// Number of eight-byte hostcall table entries.\npub const HOSTCALL_TABLE_SLOTS: u16 = {HOSTCALL_TABLE_SLOTS};\n" ++
+    s!"/// Maximum verified stack frame size.\npub const MAX_SFI_FRAME_BYTES: u32 = {MAX_SFI_FRAME_BYTES};\n"
+  header ++ String.join u32Lines ++ "\n" ++ String.join regLines ++ "\n" ++ bounds
 
 /-! ### Machine-Checked Consistency Theorems for Exported Constants -/
 
@@ -198,6 +201,7 @@ to the exact verified `ArmInst`, every exported ABI register matches its pinned 
 and every exported decoder mask matches the corresponding encoder across all register/immediate inputs!
 -/
 theorem export_constants_match_verified_isa :
+    (HOSTCALL_TABLE_SLOTS = 64 ∧ MAX_SFI_FRAME_BYTES = 65536) ∧
     -- Exact 32-bit security & control words
     (encNop           = 0xD503201F#32 ∧ decode encNop           = some .nop) ∧
     (encCsdb          = 0xD503229F#32 ∧ decode encCsdb          = some .csdb) ∧
@@ -227,7 +231,7 @@ theorem export_constants_match_verified_isa :
     (∀ rn, (encBlr rn &&& BLR_MASK) = BLR_BITS) ∧
     (∀ imm26, (encBl imm26 &&& BL_MASK) = BL_BITS) ∧
     (∀ rn, (encRetReg rn &&& RET_MASK) = RET_BITS) := by
-  refine ⟨⟨rfl, decode_encNop⟩, ⟨rfl, decode_encCsdb⟩, ⟨rfl, decode_encBtiC⟩, ⟨rfl, decode_encSb⟩,
+  refine ⟨⟨rfl, rfl⟩, ⟨rfl, decode_encNop⟩, ⟨rfl, decode_encCsdb⟩, ⟨rfl, decode_encBtiC⟩, ⟨rfl, decode_encSb⟩,
     ⟨rfl, decode_encMsrSsbs false⟩, ⟨rfl, decode_encMsrSsbs true⟩, ⟨rfl, decode_encRet⟩,
     ⟨rfl, decode_encBlr HOSTCALL_SCRATCH_REG⟩,
     ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,

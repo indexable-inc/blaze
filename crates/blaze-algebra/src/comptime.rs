@@ -18,7 +18,7 @@
 //! const VAL: f64 = D_CUBIC.0.eval_const(D_CUBIC.1, &[3.0]);
 //! ```
 
-use crate::{AlgebraError, ExprId, Op, VarId, canonical_f64_bits};
+use crate::{AlgebraError, ExprId, Op, VarId, canonical_f64_bits, u32_to_usize as idx_u32, usize_to_u32};
 
 /// Compact handle into a [`ConstGraph`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -32,22 +32,45 @@ pub struct ConstGraph<const N: usize> {
     len: usize,
 }
 
-#[inline]
-const fn idx_u32(v: u32) -> usize {
-    v as usize
+// At 2^52 the spacing is exactly one. Bias by an additional 2^31 so every
+// i32 occupies the low four significand bytes with its sign bit flipped.
+const EXP_BIAS: f64 = 4_503_599_627_370_496.0 + 2_147_483_648.0;
+
+const fn exponent_f64(exp: i32) -> f64 {
+    let [a, b, c, d] = (exp ^ i32::MIN).to_le_bytes();
+    let [_, _, _, _, e, f, g, h] = EXP_BIAS.to_le_bytes();
+    f64::from_le_bytes([a, b, c, d, e, f, g, h]) - EXP_BIAS
+}
+
+const fn integer_exponent(exp: f64) -> Option<i32> {
+    if !(exp >= -2_147_483_648.0 && exp <= 2_147_483_647.0) {
+        return None;
+    }
+    let biased = exp + EXP_BIAS;
+    if biased - EXP_BIAS != exp {
+        return None;
+    }
+    let [a, b, c, d, ..] = biased.to_le_bytes();
+    Some(i32::from_le_bytes([a, b, c, d]) ^ i32::MIN)
 }
 
 #[inline]
 const fn get_slice<T: Copy>(slice: &[T], idx: usize) -> Option<T> {
-    match slice.split_at_checked(idx) {
-        Some((_, [val, ..])) => Some(*val),
-        _ => None,
+    if idx > slice.len() {
+        return None;
+    }
+    match slice.split_at(idx).1 {
+        [val, ..] => Some(*val),
+        [] => None,
     }
 }
 
 #[inline]
 const fn set_slice<T: Copy>(slice: &mut [T], idx: usize, val: T) {
-    if let Some((_, [slot, ..])) = slice.split_at_mut_checked(idx) {
+    if idx > slice.len() {
+        return;
+    }
+    if let [slot, ..] = slice.split_at_mut(idx).1 {
         *slot = val;
     }
 }
@@ -86,9 +109,10 @@ impl<const N: usize> ConstGraph<N> {
 
     #[inline]
     pub const fn node(&self, e: ConstExpr) -> Op {
-        match get_slice(&self.nodes, idx_u32(e.0)) {
-            Some(op) => op,
-            None => Op::Const(0),
+        let i = idx_u32(e.0);
+        match get_slice(&self.nodes, i) {
+            Some(op) if i < self.len => op,
+            Some(_) | None => Op::const_f64(f64::NAN),
         }
     }
 
@@ -118,32 +142,39 @@ impl<const N: usize> ConstGraph<N> {
             | (Op::Fma(c1, t1, e1), Op::Fma(c2, t2, e2)) => {
                 c1.0 == c2.0 && t1.0 == t2.0 && e1.0 == e2.0
             }
-            _ => false,
+            (Op::Const(_) | Op::Var(_) | Op::Neg(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
+            | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
+            | Op::Add(..) | Op::Sub(..) | Op::Mul(..) | Op::Div(..) | Op::Pow(..)
+            | Op::Select(..) | Op::Fma(..), _) => false,
         }
     }
 
     /// Intern an [`Op`] with compile-time hash-consing and immediate algebraic simplification.
     pub const fn try_intern(&mut self, op: Op) -> Result<ConstExpr, AlgebraError> {
+        if let Err(error) = op.validate_children(self.len) {
+            return Err(error);
+        }
         let norm = self.normalize_const(op);
         let mut i = 0;
         while i < self.len {
             if let Some(existing) = get_slice(&self.nodes, i) {
                 if Self::eq_op(existing, norm) {
-                    return Ok(ConstExpr(i as u32));
+                    return Ok(ConstExpr(usize_to_u32(i)));
                 }
             }
             i += 1;
         }
-        if self.len >= N {
-            return Err(AlgebraError::ConstCapacityExceeded { capacity: N });
+        // Reserve u32::MAX for failed insertions even when N is larger.
+        if self.len >= N || self.len >= idx_u32(u32::MAX) {
+            return Err(AlgebraError::ConstCapacityExceeded { capacity: self.len });
         }
-        let id = self.len as u32;
+        let id = usize_to_u32(self.len);
         set_slice(&mut self.nodes, self.len, norm);
         self.len += 1;
         Ok(ConstExpr(id))
     }
 
-    /// Intern an [`Op`], returning a sentinel handle if capacity `N` is exceeded.
+    /// Intern an [`Op`], returning a sentinel handle on capacity exhaustion or invalid operands.
     /// Prefer [`Self::try_intern`] when fallible handling is needed.
     pub const fn intern(&mut self, op: Op) -> ConstExpr {
         match self.try_intern(op) {
@@ -154,6 +185,7 @@ impl<const N: usize> ConstGraph<N> {
 
     const fn normalize_const(&self, op: Op) -> Op {
         match op {
+            Op::Const(bits) => Op::const_f64(f64::from_bits(bits)),
             Op::Neg(a) => {
                 if let Some(c) = self.const_of(ConstExpr(a.0)) {
                     return Op::Const(canonical_f64_bits(-c));
@@ -167,34 +199,14 @@ impl<const N: usize> ConstGraph<N> {
                 if let (Some(ca), Some(cb)) = (self.const_of(ConstExpr(a.0)), self.const_of(ConstExpr(b.0))) {
                     return Op::Const(canonical_f64_bits(ca + cb));
                 }
-                if let Some(ca) = self.const_of(ConstExpr(a.0)) {
-                    if ca == 0.0 {
-                        return self.node(ConstExpr(b.0));
-                    }
-                }
-                if let Some(cb) = self.const_of(ConstExpr(b.0)) {
-                    if cb == 0.0 {
-                        return self.node(ConstExpr(a.0));
-                    }
-                }
                 if a.0 <= b.0 { Op::Add(a, b) } else { Op::Add(b, a) }
             }
             Op::Sub(a, b) => {
-                if a.0 == b.0 {
-                    return Op::Const(canonical_f64_bits(0.0));
-                }
                 if let (Some(ca), Some(cb)) = (self.const_of(ConstExpr(a.0)), self.const_of(ConstExpr(b.0))) {
                     return Op::Const(canonical_f64_bits(ca - cb));
                 }
-                if let Some(cb) = self.const_of(ConstExpr(b.0)) {
-                    if cb == 0.0 {
-                        return self.node(ConstExpr(a.0));
-                    }
-                }
-                if let Some(ca) = self.const_of(ConstExpr(a.0)) {
-                    if ca == 0.0 {
-                        return Op::Neg(b);
-                    }
+                if let Op::Const(0) = self.node(ConstExpr(b.0)) {
+                    return self.node(ConstExpr(a.0));
                 }
                 Op::Sub(a, b)
             }
@@ -203,17 +215,11 @@ impl<const N: usize> ConstGraph<N> {
                     return Op::Const(canonical_f64_bits(ca * cb));
                 }
                 if let Some(ca) = self.const_of(ConstExpr(a.0)) {
-                    if ca == 0.0 {
-                        return Op::Const(canonical_f64_bits(0.0));
-                    }
                     if ca == 1.0 {
                         return self.node(ConstExpr(b.0));
                     }
                 }
                 if let Some(cb) = self.const_of(ConstExpr(b.0)) {
-                    if cb == 0.0 {
-                        return Op::Const(canonical_f64_bits(0.0));
-                    }
                     if cb == 1.0 {
                         return self.node(ConstExpr(a.0));
                     }
@@ -222,22 +228,12 @@ impl<const N: usize> ConstGraph<N> {
             }
             Op::Div(a, b) => {
                 if let (Some(ca), Some(cb)) = (self.const_of(ConstExpr(a.0)), self.const_of(ConstExpr(b.0))) {
-                    if cb != 0.0 {
-                        return Op::Const(canonical_f64_bits(ca / cb));
-                    }
-                }
-                if let Some(ca) = self.const_of(ConstExpr(a.0)) {
-                    if ca == 0.0 {
-                        return Op::Const(canonical_f64_bits(0.0));
-                    }
+                    return Op::Const(canonical_f64_bits(ca / cb));
                 }
                 if let Some(cb) = self.const_of(ConstExpr(b.0)) {
                     if cb == 1.0 {
                         return self.node(ConstExpr(a.0));
                     }
-                }
-                if a.0 == b.0 {
-                    return Op::Const(canonical_f64_bits(1.0));
                 }
                 Op::Div(a, b)
             }
@@ -265,7 +261,8 @@ impl<const N: usize> ConstGraph<N> {
                 }
                 Op::Select(c, t, e)
             }
-            other => other,
+            Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_) | Op::Exp(_) | Op::Ln(_)
+            | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_) | Op::Fma(..) => op,
         }
     }
 
@@ -302,7 +299,7 @@ impl<const N: usize> ConstGraph<N> {
     }
 
     pub const fn pow_int(&mut self, a: ConstExpr, exp: i32) -> ConstExpr {
-        let e = self.lit(exp as f64);
+        let e = self.lit(exponent_f64(exp));
         self.pow(a, e)
     }
 
@@ -403,6 +400,31 @@ impl<const N: usize> ConstGraph<N> {
         needed
     }
 
+    // Only an interned literal zero can suppress a local derivative. Never
+    // infer inactivity from a value observed at one evaluation point.
+    const fn inactive(&self, d: ConstExpr) -> bool {
+        matches!(self.const_of(d), Some(x) if x == 0.0)
+    }
+
+    const fn product_derivative(
+        &mut self,
+        u: ExprId,
+        v: ExprId,
+        du: ConstExpr,
+        dv: ConstExpr,
+    ) -> ConstExpr {
+        match (self.inactive(du), self.inactive(dv)) {
+            (true, true) => du,
+            (true, false) => self.mul(ConstExpr(u.0), dv),
+            (false, true) => self.mul(du, ConstExpr(v.0)),
+            (false, false) => {
+                let left = self.mul(du, ConstExpr(v.0));
+                let right = self.mul(ConstExpr(u.0), dv);
+                self.add(left, right)
+            }
+        }
+    }
+
     /// **Compile-time symbolic differentiation** `∂(expr) / ∂(var_id)` inside `const fn`!
     pub const fn diff(&mut self, expr: ConstExpr, wrt_var: u32) -> ConstExpr {
         let root_idx = idx_u32(expr.0);
@@ -414,11 +436,17 @@ impl<const N: usize> ConstGraph<N> {
         let mut i = 0;
         while i <= root_idx {
             if matches!(get_slice(&needed, i), Some(true)) {
-                let cur = ConstExpr(i as u32);
+                let cur = ConstExpr(usize_to_u32(i));
                 let op = self.node(cur);
                 let out = match op {
                     Op::Const(_) => self.lit(0.0),
                     Op::Var(v) => self.lit(if v.0 == wrt_var { 1.0 } else { 0.0 }),
+                    Op::Neg(u) | Op::Sin(u) | Op::Cos(u) | Op::Tan(u) | Op::Exp(u)
+                    | Op::Ln(u) | Op::Sqrt(u) | Op::Tanh(u) | Op::Abs(u)
+                        if self.inactive(ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX))) =>
+                    {
+                        self.lit(0.0)
+                    }
                     Op::Neg(u) => {
                         let du = ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX));
                         self.neg(du)
@@ -436,28 +464,32 @@ impl<const N: usize> ConstGraph<N> {
                     Op::Mul(u, v) => {
                         let du = ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX));
                         let dv = ConstExpr(get_u32(&cache, idx_u32(v.0), u32::MAX));
-                        let t1 = self.mul(du, ConstExpr(v.0));
-                        let t2 = self.mul(ConstExpr(u.0), dv);
-                        self.add(t1, t2)
+                        self.product_derivative(u, v, du, dv)
                     }
                     Op::Div(u, v) => {
                         let du = ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX));
                         let dv = ConstExpr(get_u32(&cache, idx_u32(v.0), u32::MAX));
-                        let t1 = self.mul(du, ConstExpr(v.0));
-                        let t2 = self.mul(ConstExpr(u.0), dv);
-                        let num = self.sub(t1, t2);
-                        let two = self.lit(2.0);
-                        let den = self.pow(ConstExpr(v.0), two);
-                        self.div(num, den)
+                        if self.inactive(dv) {
+                            if self.inactive(du) { du } else { self.div(du, ConstExpr(v.0)) }
+                        } else {
+                            let right = self.mul(ConstExpr(u.0), dv);
+                            let num = if self.inactive(du) {
+                                self.neg(right)
+                            } else {
+                                let left = self.mul(du, ConstExpr(v.0));
+                                self.sub(left, right)
+                            };
+                            let two = self.lit(2.0);
+                            let den = self.pow(ConstExpr(v.0), two);
+                            self.div(num, den)
+                        }
                     }
                     Op::Pow(u, v) => {
                         let du = ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX));
                         let dv = ConstExpr(get_u32(&cache, idx_u32(v.0), u32::MAX));
-                        let is_const_exp = match self.node(dv).as_const() {
-                            Some(c) => c == 0.0,
-                            None => false,
-                        };
-                        if is_const_exp {
+                        if self.inactive(du) && self.inactive(dv) {
+                            du
+                        } else if self.inactive(dv) {
                             let one = self.lit(1.0);
                             let vm1 = self.sub(ConstExpr(v.0), one);
                             let up = self.pow(ConstExpr(u.0), vm1);
@@ -466,9 +498,13 @@ impl<const N: usize> ConstGraph<N> {
                         } else {
                             let ln_u = self.ln(ConstExpr(u.0));
                             let t1 = self.mul(dv, ln_u);
-                            let v_du = self.mul(ConstExpr(v.0), du);
-                            let t2 = self.div(v_du, ConstExpr(u.0));
-                            let sum = self.add(t1, t2);
+                            let sum = if self.inactive(du) {
+                                t1
+                            } else {
+                                let v_du = self.mul(ConstExpr(v.0), du);
+                                let t2 = self.div(v_du, ConstExpr(u.0));
+                                self.add(t1, t2)
+                            };
                             self.mul(cur, sum)
                         }
                     }
@@ -514,24 +550,34 @@ impl<const N: usize> ConstGraph<N> {
                     }
                     Op::Abs(u) => {
                         let du = ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX));
-                        let sign = self.div(ConstExpr(u.0), cur);
+                        let one = self.lit(1.0);
+                        let minus_one = self.lit(-1.0);
+                        let zero = self.lit(0.0);
+                        let neg_u = self.neg(ConstExpr(u.0));
+                        let nonpositive = self.select(neg_u, minus_one, zero);
+                        let sign = self.select(ConstExpr(u.0), one, nonpositive);
                         self.mul(sign, du)
                     }
                     Op::Select(c, t, e) => {
                         let dt = ConstExpr(get_u32(&cache, idx_u32(t.0), u32::MAX));
                         let de = ConstExpr(get_u32(&cache, idx_u32(e.0), u32::MAX));
-                        self.select(ConstExpr(c.0), dt, de)
+                        if self.inactive(dt) && self.inactive(de) {
+                            self.lit(0.0)
+                        } else {
+                            self.select(ConstExpr(c.0), dt, de)
+                        }
                     }
                     Op::Fma(a, b, c) => {
                         let da = ConstExpr(get_u32(&cache, idx_u32(a.0), u32::MAX));
                         let db = ConstExpr(get_u32(&cache, idx_u32(b.0), u32::MAX));
                         let dc = ConstExpr(get_u32(&cache, idx_u32(c.0), u32::MAX));
-                        let t1 = self.mul(da, ConstExpr(b.0));
-                        let t2 = self.mul(ConstExpr(a.0), db);
-                        let sum = self.add(t1, t2);
+                        let sum = self.product_derivative(a, b, da, db);
                         self.add(sum, dc)
                     }
                 };
+                if out.0 == u32::MAX {
+                    return out;
+                }
                 set_slice(&mut cache, i, out.0);
             }
             i += 1;
@@ -566,7 +612,10 @@ impl<const N: usize> ConstGraph<N> {
                     Op::Pow(a, b) => {
                         let base = get_f64(&vals, idx_u32(a.0), f64::NAN);
                         let exp = get_f64(&vals, idx_u32(b.0), f64::NAN);
-                        const_powi(base, exp as i32)
+                        match integer_exponent(exp) {
+                            Some(power) => const_powi(base, power),
+                            None => f64::NAN,
+                        }
                     }
                     Op::Select(c, t, e) => {
                         if get_f64(&vals, idx_u32(c.0), f64::NAN) > 0.0 {
@@ -575,17 +624,20 @@ impl<const N: usize> ConstGraph<N> {
                             get_f64(&vals, idx_u32(e.0), f64::NAN)
                         }
                     }
-                    Op::Fma(a, b, c) => {
-                        get_f64(&vals, idx_u32(a.0), f64::NAN) * get_f64(&vals, idx_u32(b.0), f64::NAN)
-                            + get_f64(&vals, idx_u32(c.0), f64::NAN)
-                    }
-                    _ => f64::NAN,
+                    Op::Fma(a, b, c) => core::f64::math::mul_add(
+                        get_f64(&vals, idx_u32(a.0), f64::NAN),
+                        get_f64(&vals, idx_u32(b.0), f64::NAN),
+                        get_f64(&vals, idx_u32(c.0), f64::NAN),
+                    ),
+                    Op::Abs(a) => get_f64(&vals, idx_u32(a.0), f64::NAN).abs(),
+                    Op::Sin(_) | Op::Cos(_) | Op::Tan(_) | Op::Exp(_) | Op::Ln(_)
+                    | Op::Sqrt(_) | Op::Tanh(_) => f64::NAN,
                 };
                 set_slice(&mut vals, i, val);
             }
             i += 1;
         }
-        get_f64(&vals, root_idx, f64::NAN)
+        crate::canonical_f64(get_f64(&vals, root_idx, f64::NAN))
     }
 
     /// Runtime deterministic evaluation (supports all transcendental ops via `blaze-math`).
@@ -640,7 +692,7 @@ impl<const N: usize> ConstGraph<N> {
             }
             i += 1;
         }
-        get_f64(&vals, root_idx, f64::NAN)
+        crate::canonical_f64(get_f64(&vals, root_idx, f64::NAN))
     }
 }
 
@@ -654,8 +706,11 @@ const fn const_powi(mut base: f64, exp: i32) -> f64 {
     if exp == 0 {
         return 1.0;
     }
-    let neg = exp < 0;
-    let mut e = if neg { (-(exp as i64)) as u64 } else { exp as u64 };
+    // Invert first: 2^-1024 is representable even though 2^1024 overflows.
+    if exp < 0 {
+        base = 1.0 / base;
+    }
+    let mut e = exp.unsigned_abs();
     let mut acc = 1.0;
     while e > 0 {
         if (e & 1) == 1 {
@@ -664,5 +719,5 @@ const fn const_powi(mut base: f64, exp: i32) -> f64 {
         base *= base;
         e >>= 1;
     }
-    if neg { 1.0 / acc } else { acc }
+    acc
 }

@@ -5,6 +5,8 @@ mod lex;
 mod parse;
 
 use std::{path::Path, rc::Rc};
+use blaze_build_script::guarded::GuardedVec;
+use blaze_own::Alloc;
 
 #[derive(Debug)]
 pub enum InprocOutcome<T> {
@@ -12,8 +14,14 @@ pub enum InprocOutcome<T> {
     Bail(BailReason),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BailReason {
+    Traced(String),
+    InvalidOutput(blaze_build_script::instr::OutputError),
+    Wire(blaze_comptime::WireError),
+    Integer(core::num::ParseIntError),
+    Utf8(core::str::Utf8Error),
+    ByteOutOfRange(u64),
     Syntax,
     Unsupported,
     BuildDependencies,
@@ -29,19 +37,19 @@ pub enum BailReason {
 pub(crate) trait Host {
     fn var(&mut self, key: &str) -> Result<Option<String>, BailReason>;
     fn cwd(&mut self) -> Result<String, BailReason>;
-    fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, Vec<u8>), BailReason>;
+    fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, Rc<[u8]>), BailReason>;
 }
 
-struct Program {
-    functions: Vec<Function>,
-    globals: Vec<(String, Expr)>,
+struct Program<'m> {
+    functions: GuardedVec<'m, Function<'m>>,
+    globals: GuardedVec<'m, (String, Expr<'m>)>,
     checks: usize,
 }
 
-struct Function {
+struct Function<'m> {
     name: String,
-    params: Vec<String>,
-    body: Expr,
+    params: GuardedVec<'m, String>,
+    body: Expr<'m>,
 }
 
 enum Pattern {
@@ -50,27 +58,27 @@ enum Pattern {
     Literal(String),
 }
 
-enum Expr {
-    Checked(usize, Box<Expr>),
+enum Expr<'m> {
+    Checked(usize, Box<Expr<'m>>),
     Literal(String),
     Name(String),
-    Call(String, Vec<Expr>),
-    Method(Box<Expr>, String, Vec<Expr>),
-    Array(Vec<Expr>),
-    Not(Box<Expr>),
-    Binary(Box<Expr>, String, Box<Expr>),
-    Block(Vec<Expr>),
-    Let(Pattern, Box<Expr>, Option<Box<Expr>>),
-    If(Option<Pattern>, Box<Expr>, Box<Expr>, Option<Box<Expr>>),
-    Match(Box<Expr>, Vec<(Pattern, Expr)>),
-    Return(Option<Box<Expr>>),
+    Call(String, GuardedVec<'m, Expr<'m>>),
+    Method(Box<Expr<'m>>, String, GuardedVec<'m, Expr<'m>>),
+    Array(GuardedVec<'m, Expr<'m>>),
+    Not(Box<Expr<'m>>),
+    Binary(Box<Expr<'m>>, String, Box<Expr<'m>>),
+    Block(GuardedVec<'m, Expr<'m>>),
+    Let(Pattern, Box<Expr<'m>>, Option<Box<Expr<'m>>>),
+    If(Option<Pattern>, Box<Expr<'m>>, Box<Expr<'m>>, Option<Box<Expr<'m>>>),
+    Match(Box<Expr<'m>>, GuardedVec<'m, (Pattern, Expr<'m>)>),
+    Return(Option<Box<Expr<'m>>>),
     Unit,
 }
 
 // Share aggregates across bindings. Repeated references to an array must never
 // turn a linear script into an exponentially large clone.
 #[derive(Clone)]
-enum Value {
+enum Value<'m> {
     Unit,
     MissingEnv,
     Bool(bool),
@@ -78,9 +86,9 @@ enum Value {
     Text(Rc<str>),
     Path(Rc<str>),
     Bytes(Rc<[u8]>),
-    Array(Rc<[Value]>),
-    Variant(&'static str, Rc<Value>),
-    Command { program: String, args: Vec<String>, cwd: Option<String> },
+    Array(Rc<GuardedVec<'m, Value<'m>>>),
+    Variant(&'static str, Rc<Value<'m>>),
+    Command { program: String, args: GuardedVec<'m, String>, cwd: Option<String> },
     Output(i32, Rc<[u8]>),
     Status(i32),
 }
@@ -88,7 +96,7 @@ enum Value {
 use BailReason::{Limit, Unsupported};
 use Value as V;
 
-impl Value {
+impl<'m> Value<'m> {
     fn text(s: impl Into<Rc<str>>) -> Self { Self::Text(s.into()) }
 
     fn string(&self) -> Result<&str, BailReason> {
@@ -117,19 +125,19 @@ impl Value {
         V::Variant(tag, Rc::new(value))
     }
 
-    fn literal(token: &str) -> Result<Self, BailReason> {
+    fn literal(token: &str) -> Result<Self, BailReason> using alloc: Alloc<'m> {
         if token == "true" || token == "false" { return Ok(V::Bool(token == "true")); }
         if token.starts_with(|c: char| c.is_ascii_digit()) {
-            return token.parse().map(V::Int).map_err(|_| Unsupported);
+            return token.parse().map(V::Int).map_err(BailReason::Integer);
         }
         let bytes = lex::literal(token)?;
         if token.starts_with("b'") {
             let [byte] = bytes.as_slice() else { return Err(Unsupported) };
             Ok(V::Int(u64::from(*byte)))
         } else if token.starts_with('b') {
-            Ok(V::Bytes(bytes.into()))
+            Ok(V::Bytes(bytes.as_slice().into()))
         } else {
-            Ok(V::text(String::from_utf8(bytes).map_err(|_| Unsupported)?))
+            Ok(V::text(core::str::from_utf8(&bytes).map_err(BailReason::Utf8)?))
         }
     }
 
@@ -151,65 +159,74 @@ impl Value {
     }
 }
 
-enum Stop {
+enum Stop<'m> {
     Bail(BailReason),
-    Return(Value),
+    Return(Value<'m>),
 }
 
-impl From<BailReason> for Stop {
+impl From<BailReason> for Stop<'_> {
     fn from(reason: BailReason) -> Self { Self::Bail(reason) }
 }
 
-type Eval = Result<Value, Stop>;
-type Scope = Vec<(String, Value)>;
+type Eval<'m> = Result<Value<'m>, Stop<'m>>;
+type Scope<'m> = GuardedVec<'m, (String, Value<'m>)>;
 
-struct Machine<'a, H> {
-    program: &'a Program,
+struct Machine<'a, 'm, H> {
+    program: &'a Program<'m>,
     host: &'a mut H,
-    globals: Scope,
-    stack: Vec<&'a str>,
+    globals: Scope<'m>,
+    stack: GuardedVec<'m, &'a str>,
     stdout: String,
     fuel: usize,
     depth: usize,
     bytes: usize,
-    checked: Vec<bool>,
+    checked: GuardedVec<'m, bool>,
 }
 
-pub(crate) fn interpret(source: &str, host: &mut impl Host) -> Result<String, BailReason> {
-    let program = parse::parse(&lex::tokens(source)?)?;
-    let mut vm = Machine {
-        program: &program, host, globals: Vec::new(), stack: Vec::new(),
-        stdout: String::new(), fuel: 4096, depth: 0, bytes: 1024 * 1024,
-        checked: vec![false; program.checks],
-    };
-    let run = (|| -> Eval {
-        for (name, expr) in &program.globals {
-            let value = vm.eval(expr, &mut Vec::new())?;
-            vm.globals.push((name.clone(), value));
+pub(crate) fn interpret(source: &str, host: &mut impl Host, alloc: Alloc<'_>) -> Result<String, BailReason> {
+    with alloc = alloc {
+        let program = parse::parse(&lex::tokens(source)?)?;
+        let mut checked = GuardedVec::new();
+        checked.resize(program.checks, false);
+        let mut vm = Machine {
+            program: &program, host, globals: GuardedVec::new(), stack: GuardedVec::new(),
+            stdout: String::new(), fuel: 4096, depth: 0, bytes: 1024 * 1024,
+            checked,
+        };
+        match vm.run() {
+            Ok(V::Unit) => {
+                if vm.checked.iter().all(|done| *done) { Ok(vm.stdout) } else { Err(Unsupported) }
+            }
+            Ok(V::MissingEnv | V::Bool(_) | V::Int(_) | V::Text(_) | V::Path(_) | V::Bytes(_)
+                | V::Array(_) | V::Variant(..) | V::Command { .. } | V::Output(..) | V::Status(_)) => Err(Unsupported),
+            Err(Stop::Bail(reason)) => Err(reason),
+            Err(Stop::Return(_)) => Err(BailReason::Syntax),
         }
-        vm.local("main", Vec::new())
-    })();
-    match run {
-        Ok(V::Unit) if vm.checked.iter().all(|done| *done) => Ok(vm.stdout),
-        Ok(_) => Err(Unsupported),
-        Err(Stop::Bail(reason)) => Err(reason),
-        Err(Stop::Return(_)) => Err(BailReason::Syntax),
     }
 }
 
-impl<'a, H: Host> Machine<'a, H> {
+impl<'a, 'm, H: Host> Machine<'a, 'm, H> {
+    fn run(&mut self) -> Eval<'m> using alloc: Alloc<'m> {
+        let program = self.program;
+        for (name, expr) in &program.globals {
+            let value = self.eval(expr, &mut GuardedVec::new())?;
+            self.globals.push((name.clone(), value));
+        }
+        self.local("main", GuardedVec::new())
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), BailReason> {
         self.bytes = self.bytes.checked_sub(bytes).ok_or(Limit)?;
         Ok(())
     }
 
-    fn lookup(&self, name: &str, scope: &Scope) -> Result<Value, BailReason> {
+    fn lookup(&self, name: &str, scope: &Scope<'m>) -> Result<Value<'m>, BailReason> {
         let value = scope.iter().rev()
             .chain(self.globals.iter().rev()).find(|(key, _)| key == name).ok_or(Unsupported)?;
         Ok(value.1.clone())
     }
 
-    fn bind(&self, pattern: &Pattern, value: Value, scope: &mut Scope) -> Result<bool, BailReason> {
+    fn bind(&self, pattern: &Pattern, value: Value<'m>, scope: &mut Scope<'m>) -> Result<bool, BailReason> using alloc: Alloc<'m> {
         let (name, value) = match pattern {
             Pattern::Bind(name) => (name, value),
             Pattern::Literal(lit) => return value.equal(&V::literal(lit)?),
@@ -226,12 +243,13 @@ impl<'a, H: Host> Machine<'a, H> {
         Ok(true)
     }
 
-    fn local(&mut self, name: &str, args: Vec<Value>) -> Eval {
+    fn local(&mut self, name: &str, args: GuardedVec<'m, Value<'m>>) -> Eval<'m> using alloc: Alloc<'m> {
         let function = self.program.functions.iter().find(|f| f.name == name).ok_or(Unsupported)?;
         if self.stack.contains(&function.name.as_str()) { return Err(BailReason::Recursion.into()); }
         if self.stack.len() >= 16 { return Err(Limit.into()); }
         if args.len() != function.params.len() { return Err(Unsupported.into()); }
-        let mut locals = function.params.iter().cloned().zip(args).collect();
+        let mut locals = GuardedVec::with_capacity(args.len());
+        locals.extend_from_iter(function.params.iter().cloned().zip(args));
         self.stack.push(&function.name);
         let result = self.eval(&function.body, &mut locals);
         self.stack.pop();
@@ -241,7 +259,7 @@ impl<'a, H: Host> Machine<'a, H> {
         }
     }
 
-    fn eval(&mut self, expr: &Expr, scope: &mut Scope) -> Eval {
+    fn eval(&mut self, expr: &Expr<'m>, scope: &mut Scope<'m>) -> Eval<'m> using alloc: Alloc<'m> {
         self.fuel = self.fuel.checked_sub(1).ok_or(Limit)?;
         if self.depth >= 64 { return Err(Limit.into()); }
         self.depth += 1;
@@ -251,18 +269,18 @@ impl<'a, H: Host> Machine<'a, H> {
         result
     }
 
-    fn step(&mut self, expr: &Expr, scope: &mut Scope) -> Eval {
+    fn step(&mut self, expr: &Expr<'m>, scope: &mut Scope<'m>) -> Eval<'m> using alloc: Alloc<'m> {
         match expr {
             Expr::Checked(index, inner) => {
                 let value = self.eval(inner, scope)?;
-                self.checked[*index] = true;
+                *self.checked.get_mut(*index).ok_or(BailReason::Syntax)? = true;
                 Ok(value)
             }
             Expr::Unit => Ok(V::Unit),
             Expr::Literal(token) => Ok(V::literal(token)?),
             Expr::Name(name) if name == "None" => Ok(V::variant("None", V::Unit)),
             Expr::Name(name) => Ok(self.lookup(name, scope)?),
-            Expr::Array(items) => Ok(V::Array(self.args(items, scope)?.into())),
+            Expr::Array(items) => Ok(V::Array(Rc::new(self.args(items, scope)?))),
             Expr::Not(inner) => Ok(V::Bool(!self.eval(inner, scope)?.boolean()?)),
             Expr::Binary(left, op, right) => {
                 let left = self.eval(left, scope)?;
@@ -336,11 +354,15 @@ impl<'a, H: Host> Machine<'a, H> {
         }
     }
 
-    fn args(&mut self, items: &[Expr], scope: &mut Scope) -> Result<Vec<Value>, Stop> {
-        items.iter().map(|item| self.eval(item, scope)).collect()
+    fn args(&mut self, items: &[Expr<'m>], scope: &mut Scope<'m>) -> Result<GuardedVec<'m, Value<'m>>, Stop<'m>> using alloc: Alloc<'m> {
+        let mut args = GuardedVec::with_capacity(items.len());
+        for item in items {
+            args.push(self.eval(item, scope)?);
+        }
+        Ok(args)
     }
 
-    fn call(&mut self, name: &str, args: Vec<Value>, scope: &Scope) -> Eval {
+    fn call(&mut self, name: &str, args: GuardedVec<'m, Value<'m>>, scope: &Scope<'m>) -> Eval<'m> using alloc: Alloc<'m> {
         let args_ref = args.as_slice();
         let value = match name {
             "format!" | "println!" => {
@@ -348,28 +370,38 @@ impl<'a, H: Host> Machine<'a, H> {
                 let line = self.format(fmt.string()?, rest, scope)?;
                 if name == "format!" { return Ok(V::text(line)); }
                 if !line.starts_with("cargo:") { return Err(BailReason::Output.into()); }
+                self.charge(1)?; // trailing newline
                 self.stdout.push_str(&line);
                 self.stdout.push('\n');
                 return Ok(V::Unit);
             }
-            "std::env::current_dir" if args.is_empty() => V::variant("Ok", V::Path(self.host.cwd()?.into())),
+            "std::env::current_dir" if args.is_empty() => {
+                let path = self.host.cwd()?;
+                self.charge(path.len())?;
+                V::variant("Ok", V::Path(path.into()))
+            }
             "std::env::var" | "std::env::var_os" => {
                 let [key] = args_ref else { return Err(Unsupported.into()) };
                 let key = key.string()?;
                 if key.eq_ignore_ascii_case("OUT_DIR") { return Err(BailReason::OutDir.into()); }
                 let os = name.ends_with("_os");
                 match self.host.var(key)? {
-                    Some(value) => V::variant(if os { "Some" } else { "Ok" }, V::text(value)),
+                    Some(value) => {
+                        // A retained Result or Option may never be unwrapped,
+                        // so eval's direct text charge would miss this copy.
+                        self.charge(value.len())?;
+                        V::variant(if os { "Some" } else { "Ok" }, V::text(value))
+                    }
                     None => V::variant(if os { "None" } else { "Err" }, V::MissingEnv),
                 }
             }
             "std::process::Command::new" => {
                 let [program] = args_ref else { return Err(Unsupported.into()) };
                 let program = program.string()?;
-                if !matches!(program, "git" | "rustc") && !program.ends_with("/rustc") {
+                if !matches!(program, "git" | "rustc") {
                     return Err(BailReason::Command.into());
                 }
-                V::Command { program: program.to_owned(), args: Vec::new(), cwd: None }
+                V::Command { program: program.to_owned(), args: GuardedVec::new(), cwd: None }
             }
             "std::path::Path::new" | "std::path::PathBuf::from" | "String::from" => {
                 let [arg] = args_ref else { return Err(Unsupported.into()) };
@@ -389,7 +421,7 @@ impl<'a, H: Host> Machine<'a, H> {
         Ok(value)
     }
 
-    fn method(&mut self, value: Value, name: &str, args: &[Value]) -> Result<Value, BailReason> {
+    fn method(&mut self, value: Value<'m>, name: &str, args: &[Value<'m>]) -> Result<Value<'m>, BailReason> {
         if let V::Command { program, args: mut words, mut cwd } = value {
             match (name, args) {
                 ("arg", [word]) => words.push(word.string()?.to_owned()),
@@ -404,7 +436,7 @@ impl<'a, H: Host> Machine<'a, H> {
                 ("output", []) => {
                     let (code, bytes) = self.host.output(&program, &words, cwd.as_deref())?;
                     self.charge(bytes.len())?;
-                    return Ok(V::variant("Ok", V::Output(code, bytes.into())));
+                    return Ok(V::variant("Ok", V::Output(code, bytes)));
                 }
                 _unsupported => return Err(BailReason::Command),
             }
@@ -431,15 +463,15 @@ impl<'a, H: Host> Machine<'a, H> {
                 let V::Path(path) = value else { return Err(Unsupported) };
                 return join(&path, arg.string()?);
             }
-            if let V::Array(items) = &value && name == "contains" {
+            if let (V::Array(items), "contains") = (&value, name) {
                 for item in items.iter() {
                     if item.equal(arg)? { return Ok(V::Bool(true)); }
                 }
                 return Ok(V::Bool(false));
             }
             if let V::Bytes(bytes) = &value {
-                if let V::Int(byte) = arg && name == "contains" {
-                    return Ok(V::Bool(bytes.contains(&u8::try_from(*byte).map_err(|_| Unsupported)?)));
+                if let (V::Int(byte), "contains") = (arg, name) {
+                    return Ok(V::Bool(bytes.contains(&u8::try_from(*byte).map_err(|_| BailReason::ByteOutOfRange(*byte))?)));
                 }
                 let V::Bytes(part) = arg else { return Err(Unsupported) };
                 return Ok(V::Bool(match name {
@@ -489,14 +521,13 @@ impl<'a, H: Host> Machine<'a, H> {
         })
     }
 
-    fn format(&mut self, fmt: &str, args: &[Value], scope: &Scope) -> Result<String, BailReason> {
+    fn format(&mut self, fmt: &str, args: &[Value<'m>], scope: &Scope<'m>) -> Result<String, BailReason> {
         let mut out = String::new();
         let mut args = args.iter();
         let mut chars = fmt.chars().peekable();
         while let Some(ch) = chars.next() {
-            if !matches!(ch, '{' | '}') {
-                out.push(ch);
-            } else if chars.next_if_eq(&ch).is_some() {
+            if !matches!(ch, '{' | '}') || chars.next_if_eq(&ch).is_some() {
+                self.charge(ch.len_utf8())?;
                 out.push(ch);
             } else if ch == '{' {
                 let mut key = String::new();
@@ -506,31 +537,40 @@ impl<'a, H: Host> Machine<'a, H> {
                     if !c.is_ascii_alphanumeric() && c != '_' { return Err(Unsupported); }
                     key.push(c);
                 }
-                let part = if key.is_empty() {
-                    args.next().ok_or(Unsupported)?.display()?
+                let named;
+                let value = if key.is_empty() {
+                    args.next().ok_or(Unsupported)?
                 } else {
-                    self.lookup(&key, scope)?.display()?
+                    named = self.lookup(&key, scope)?;
+                    &named
                 };
-                self.charge(part.len())?;
-                out.push_str(&part);
+                // Borrow text until both the substitution and output fit.
+                let scalar;
+                let part = if let V::Text(text) = value {
+                    text.as_ref()
+                } else {
+                    scalar = value.display()?;
+                    scalar.as_str()
+                };
+                self.charge(part.len().checked_mul(2).ok_or(Limit)?)?;
+                out.push_str(part);
             } else {
                 return Err(Unsupported);
             }
         }
         if args.next().is_some() { return Err(Unsupported); }
-        self.charge(out.len())?;
         Ok(out)
     }
 }
 
-fn join(base: &str, part: &str) -> Result<Value, BailReason> {
+fn join<'m>(base: &str, part: &str) -> Result<Value<'m>, BailReason> {
     let path = Path::new(base).join(part);
     Ok(V::Path(path.to_str().ok_or(Unsupported)?.into()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{rc::Rc, sync::Arc, time::Duration};
 
     use blaze_build_script::{
         Env, git, guarded::GuardedVec, instr::LinkTo, key::{CMode, RunLimits},
@@ -542,6 +582,7 @@ mod tests {
     use super::{BailReason, Host, InprocOutcome, interpret};
     use crate::{
         comptime_script::{TracedScript, evaluate_source},
+        TestValue,
         script_sandbox::{ScriptRoot, Tree, answer_now, dep_mount::DepViews},
     };
 
@@ -617,7 +658,7 @@ fn set_git_revision_hash() {
             ("TARGET", target),
             ("HOST", "aarch64-apple-darwin"),
         ] {
-            env.give_native(key, value, alloc).expect("unique test variable");
+            env.give_native(key, value, alloc).required("unique test variable");
         }
         let mut encoded = GuardedVec::new_in(alloc);
         env.encode(&mut encoded);
@@ -677,7 +718,7 @@ fn set_git_revision_hash() {
                 let read = &run.reads[0];
                 assert_eq!(read.subject, "git:\nrev-parse --short=10 HEAD");
                 assert!(read.digest.is_some());
-                assert_eq!(read.digest, answer_now(script.tree, &read.subject).expect("git replay"));
+                assert_eq!(read.digest, answer_now(script.tree, &read.subject).required("git replay"));
                 let out = &run.outputs;
                 assert!(out.warnings.is_empty() && out.errors.is_empty() && out.notes.is_empty());
                 assert_eq!(out.env.len(), 1);
@@ -723,19 +764,19 @@ fn set_git_revision_hash() {
             Ok("/package".to_owned())
         }
 
-        fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, Vec<u8>), BailReason> {
+        fn output(&mut self, program: &str, args: &[String], cwd: Option<&str>) -> Result<(i32, Rc<[u8]>), BailReason> {
             self.git_reads += 1;
             assert_eq!(program, "git");
             assert_eq!(args, ["rev-parse", "--short=10", "HEAD"]);
             assert_eq!(cwd, None);
-            Ok((128, Vec::new()))
+            Ok((128, Rc::from(b"".as_slice())))
         }
     }
 
     #[test]
     fn ripgrep_without_a_checkout_emits_warning_and_rerun_advice() {
         let mut host = RecordingHost::default();
-        let stdout = interpret(RIPGREP, &mut host).expect("nonzero git status is still Ok(output)");
+        let stdout = interpret(RIPGREP, &mut host, blaze_own::testing::heap().alloc()).required("nonzero git status is still Ok(output)");
         assert_eq!(host.vars, ["CARGO_CFG_TARGET_OS", "CARGO_CFG_TARGET_ENV"]);
         assert_eq!((host.git_reads, host.cwd_reads), (1, 1));
         let manifest = std::path::Path::new("/package").join("pkg/windows/Manifest.xml");
@@ -759,7 +800,50 @@ fn set_git_revision_hash() {
             assert_eq!(run.outputs.link_args.len(), 2);
             assert_eq!(run.reads.len(), 1);
             let read = &run.reads[0];
-            assert_eq!(read.digest, answer_now(&tree, &read.subject).expect("git replay"));
+            assert_eq!(read.digest, answer_now(&tree, &read.subject).required("git replay"));
+        });
+    }
+
+    #[test]
+    fn ripgrep_source_admission_needs_no_native_runner_or_probe_table() {
+        use crate::native_unit::{SourceInputs, source_outputs, tests::{unit, unit_graph, unit_text}};
+        use blaze_unit_graph::{CfgAtom, Resolver, UnitId, UnitKind};
+        let target = "aarch64-apple-darwin";
+        with_script("macos", "", target, |script, alloc| {
+            let mut build = unit("ripgrep", UnitKind::BuildScript, &[], None);
+            let mut served = unit("ripgrep", UnitKind::Lib, &[], Some(0));
+            build.version = unit_text("16.0.0");
+            served.version = unit_text("16.0.0");
+            served.cfg.push(CfgAtom::pair("target_env", "", alloc));
+            served.cfg.push(CfgAtom::pair("target_os", "macos", alloc));
+            let graph = unit_graph(Resolver::V2, [build, served]);
+            let spawn = crate::spawn_route::SpawnSetting::off();
+            let attempt = |tree: &Tree| source_outputs(
+                SourceInputs { host: target, target, c_mode: CMode::Deferred, spawn: &spawn, deadline: script.deadline },
+                &graph, UnitId(0), None, tree, script.root, alloc,
+            );
+            let mut samples = [std::time::Duration::ZERO; 7];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                let InprocOutcome::Done(run) = attempt(script.tree) else { panic!("ripgrep requested native compilation") };
+                *sample = start.elapsed();
+                assert_eq!(run.outputs.env[0].1.as_str(), "ababababab");
+                assert_eq!(run.reads[0].subject, "git:\nrev-parse --short=10 HEAD");
+            }
+            samples.sort_unstable();
+            if !cfg!(debug_assertions) {
+                assert!(samples[3].as_micros() < 1000, "ripgrep median {:?}", samples[3]);
+            }
+            for edited in [
+                RIPGREP.replace("Command::new(\"git\")", "Command::new(\"custom\")"),
+                RIPGREP.replace("set_windows_exe_options();", r#"std::fs::write("a", "b").unwrap();"#),
+                RIPGREP.replace("set_windows_exe_options();", "std::env::vars();"),
+                RIPGREP.replace("set_windows_exe_options();", r#"std::env::var("PATH");"#),
+                RIPGREP.replace("set_windows_exe_options();", r#"std::env::var_os("OUT_DIR");"#),
+            ] {
+                let tree = crate::script_sandbox::mem_tree([("build.rs", edited.as_bytes())], "", None);
+                assert!(matches!(attempt(&tree), InprocOutcome::Bail(_)), "{edited}");
+            }
         });
     }
 
@@ -771,7 +855,7 @@ fn set_git_revision_hash() {
             for deps in [&[][..], &[1_u32][..]] {
                 let build = unit("ripgrep", UnitKind::BuildScript, deps, None);
                 let attempt = crate::script::source_run(
-                    &build, &build, &build.cfg, &[], false, TracedScript { program: "build.rs", ..*script }, alloc,
+                    &build, &build, build.cfg.as_slice(), &[], false, TracedScript { program: "build.rs", ..*script }, alloc,
                 );
                 if deps.is_empty() {
                     let InprocOutcome::Done(run) = attempt else { panic!("dependency-free script refused") };
@@ -782,7 +866,7 @@ fn set_git_revision_hash() {
                         ..*script
                     };
                     let InprocOutcome::Done(other) = crate::script::source_run(
-                        &build, &build, &build.cfg, &[], false, changed, alloc,
+                        &build, &build, build.cfg.as_slice(), &[], false, changed, alloc,
                     ) else { panic!("refused a sufficient line limit") };
                     assert_ne!(run.base, other.base);
                 } else {
@@ -832,8 +916,19 @@ fn set_git_revision_hash() {
             }
         "##;
         let mut host = RecordingHost::default();
-        assert_eq!(interpret(source, &mut host).expect("pure script"), "cargo::rustc-env=OS={windows}\n");
+        assert_eq!(interpret(source, &mut host, blaze_own::testing::heap().alloc()).required("pure script"), "cargo::rustc-env=OS={windows}\n");
         assert_eq!(host.vars, ["CARGO_CFG_TARGET_OS"]);
+    }
+
+    #[test]
+    fn operators_apply_to_the_whole_if_chain() {
+        let source = r#"fn main() {
+            let label = if true { " a " } else if false { " b " } else { " c " }.trim();
+            let enabled = if true { true } else if false { true } else { false } && false;
+            println!("cargo:warning={label}-{enabled}");
+        }"#;
+        assert_eq!(interpret(source, &mut RecordingHost::default(), blaze_own::testing::heap().alloc()).required("if chain"),
+            "cargo:warning=a-false\n");
     }
 
     #[test]
@@ -851,6 +946,7 @@ fn set_git_revision_hash() {
                 r#"fn main() { std::process::Command::new("git").arg("push"); }"#,
                 r#"fn a() {} fn b() { println!("cargo:rustc-cfg=b"); } fn main() { let a = b; a(); }"#,
                 r#"fn main() { std::process::Command::new("cc").output().unwrap(); }"#,
+                r#"fn main() { std::process::Command::new("/custom/rustc").arg("-vV").output(); }"#,
                 r#"fn main() { std::process::Command::new("git").arg("push").output().unwrap(); }"#,
                 r#"fn main() { eprintln!("warning"); }"#,
                 r#"fn main() { panic!("stop"); }"#,
@@ -876,7 +972,9 @@ fn set_git_revision_hash() {
             let attempt = crate::comptime_script::evaluate_source_observed(
                 RIPGREP, false, &limited, alloc, |_| panic!("published facts before validating stdout"),
             );
-            assert!(matches!(attempt, InprocOutcome::Bail(BailReason::Output)));
+            assert!(matches!(attempt, InprocOutcome::Bail(BailReason::InvalidOutput(
+                blaze_build_script::instr::OutputError::LineTooLong { limit: 1, .. }
+            ))));
         });
     }
 

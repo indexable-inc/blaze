@@ -2,12 +2,8 @@
 //! descriptors, what the private-directory check and the home lookup read; and userenv's
 //! `GetUserProfileDirectoryW`.
 
-#![allow(
-    non_upper_case_globals,
-    reason = "Win32 spells some constants in camel case (`TokenUser`, `WinLocalSystemSid`)"
-)]
-
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{Bool, Handle, PWSTR, foundation::WIN32_ERROR};
 
@@ -179,39 +175,40 @@ impl Default for SECURITY_DESCRIPTOR {
 // winnt.h, x86-64 and arm64 Windows (8-byte pointers): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<SECURITY_DESCRIPTOR>() == 40 && align_of::<SECURITY_DESCRIPTOR>() == 8);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Revision) == 0);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Control) == 2);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Owner) == 8);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Group) == 16);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Sacl) == 24);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Dacl) == 32);
+    assert!(core::mem::offset_of!(SECURITY_DESCRIPTOR, Revision) == 0);
+    assert!(core::mem::offset_of!(SECURITY_DESCRIPTOR, Control) == 2);
+    assert!(core::mem::offset_of!(SECURITY_DESCRIPTOR, Owner) == 8);
+    assert!(core::mem::offset_of!(SECURITY_DESCRIPTOR, Group) == 16);
+    assert!(core::mem::offset_of!(SECURITY_DESCRIPTOR, Sacl) == 24);
+    assert!(core::mem::offset_of!(SECURITY_DESCRIPTOR, Dacl) == 32);
 };
 
 // winnt.h: the same on every Windows target.
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<ACL>() == 8 && align_of::<ACL>() == 2);
-    assert!(offset_of!(ACL, AclSize) == 2);
-    assert!(offset_of!(ACL, AceCount) == 4);
+    assert!(core::mem::offset_of!(ACL, AclSize) == 2);
+    assert!(core::mem::offset_of!(ACL, AceCount) == 4);
 };
 
 // minwinbase.h and winnt.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<SECURITY_ATTRIBUTES>() == 24 && align_of::<SECURITY_ATTRIBUTES>() == 8);
-    assert!(offset_of!(SECURITY_ATTRIBUTES, nLength) == 0);
-    assert!(offset_of!(SECURITY_ATTRIBUTES, lpSecurityDescriptor) == 8);
-    assert!(offset_of!(SECURITY_ATTRIBUTES, bInheritHandle) == 16);
+    assert!(core::mem::offset_of!(SECURITY_ATTRIBUTES, nLength) == 0);
+    assert!(core::mem::offset_of!(SECURITY_ATTRIBUTES, lpSecurityDescriptor) == 8);
+    assert!(core::mem::offset_of!(SECURITY_ATTRIBUTES, bInheritHandle) == 16);
     assert!(size_of::<SID_AND_ATTRIBUTES>() == 16 && align_of::<SID_AND_ATTRIBUTES>() == 8);
-    assert!(offset_of!(SID_AND_ATTRIBUTES, Sid) == 0);
-    assert!(offset_of!(SID_AND_ATTRIBUTES, Attributes) == 8);
+    assert!(core::mem::offset_of!(SID_AND_ATTRIBUTES, Sid) == 0);
+    assert!(core::mem::offset_of!(SID_AND_ATTRIBUTES, Attributes) == 8);
     assert!(size_of::<TOKEN_USER>() == 16);
-    assert!(offset_of!(TOKEN_USER, User) == 0);
+    assert!(core::mem::offset_of!(TOKEN_USER, User) == 0);
 };
 
+// SAFETY: securitybaseapi.h and aclapi.h use WINAPI, 32-bit BOOL/DWORD and
+// pointer-sized handles and addresses. Callers must supply aligned storage
+// covering each byte count and keep referenced ACLs and SIDs live. Read outputs
+// only on the documented status (GetSecurityInfo returns an error code directly).
 #[link(name = "advapi32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `AddAccessAllowedAce` (securitybaseapi.h): appends an allowed ACE of `psid` to `pacl`.
@@ -306,6 +303,8 @@ unsafe extern "system" {
     ) -> WIN32_ERROR;
 }
 
+// SAFETY: userenv.h uses WINAPI and DWORD* for the in/out capacity in UTF-16
+// units including the terminator. Callers supply a live token and matching buffer.
 #[link(name = "userenv", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `GetUserProfileDirectoryW` (userenv.h): the profile directory of the token's user, into
@@ -317,6 +316,8 @@ unsafe extern "system" {
     pub fn GetUserProfileDirectoryW(htoken: Handle, lpprofiledir: PWSTR, lpcchsize: *mut u32) -> Bool;
 }
 
+// SAFETY: ProcessPrng takes a writable BYTE* and a SIZE_T byte count, and
+// returns a Win32 BOOL. The caller supplies exclusive access to that range.
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `ProcessPrng` (bcryptprimitives.dll; documented in the CNG reference, not in a header):
@@ -331,7 +332,11 @@ unsafe extern "system" {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn process_prng(out: &mut [u8]) -> Result<(), super::WinError> {
-    // SAFETY: `out` is `out.len()` writable bytes, the only memory the call writes; it keeps no
-    // pointer past the call.
-    unsafe { ProcessPrng(out.as_mut_ptr(), out.len()) }.ok()
+    if out.is_empty() {
+        return Ok(());
+    }
+    let len = out.len();
+    // SAFETY: the nonempty slice grants exclusive access to exactly len bytes.
+    // ProcessPrng writes them synchronously and retains no pointer.
+    unsafe { ProcessPrng(out.as_mut_ptr(), len) }.ok()
 }

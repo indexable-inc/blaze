@@ -1,5 +1,5 @@
-//! Both cause-loss rules share one token walk. The original deny owns bare
-//! parameters when enabled. Advice covers typed underscores and standalone use.
+//! Both cause-loss rules share one token walk. Give underscore parameters to
+//! lossy_map_err before suppression so the other rule cannot re-report them.
 
 use blaze_hash::cap::Map;
 use blaze_own::{Alloc, cap::Vec};
@@ -13,11 +13,11 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyMapErr,
     name: "lossy-map-err",
     lint: "lossy_map_err",
-    version: 1,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "map-err",
-        message: "map_err discards the cause: propagate the error or attach it to the replacement",
+        message: "map_err discards the cause: attach it to the replacement or propagate it with ErrA | ErrB",
     }],
 };
 
@@ -65,28 +65,57 @@ impl<'u> Bindings<'u> {
     }
 
     pub(crate) fn check(&mut self, v: &View<'u, '_>, i: usize, rules: &RuleSet) using alloc: Alloc<'_> {
-        if i < 2 || !v.punct(i + 1, b'(') {
-            return;
-        }
-        let pipe = i + 2 + usize::from(v.is_ident(i + 2, "move"));
-        if !v.punct(pipe, b'|') {
-            return;
-        }
-        let Some(name) = v.path_ident(pipe + 1) else { return };
-        let template = if rules.runs(Rule::SwallowedErrorCause) && v.punct(pipe + 2, b'|') {
-            Template::SwallowedErrorCause
-        } else if rules.runs(Rule::LossyMapErr) && name.starts_with('_') {
-            Template::LossyMapErr
+        let target = pipe_target(v, i);
+        let piped = target.is_some();
+        let receiver = if let Some(root) = target {
+            let Some(last) = root.checked_sub(3) else { return };
+            last
+        } else if i >= 2 && super::scope_track::is_method_at(v, i) {
+            i - 2
         } else {
             return;
         };
-        let Some(close) = v.closing(i + 1) else { return };
-        let Some(body) = body_start(v, pipe + 2, close) else { return };
-        let end = close - usize::from(v.punct(close - 1, b','));
-        if body >= end || not_an_error(v, i - 2) || intentional(v, body, end, template == Template::LossyMapErr) {
+        let mut open = i + 1;
+        if v.colons(open) && v.punct(open + 2, b'<') {
+            let Some(last) = super::scope_track::matching_angle_close(v, open + 2) else { return };
+            open = last + 1;
+        }
+        if !v.punct(open, b'(') {
             return;
         }
-        self.track(name, v.span(pipe + 1, pipe + 1), template, 0, body, close);
+        let Some(close) = v.closing(open) else { return };
+        let mut start = open + 1;
+        if piped && v.is_ident(start, "_") && v.punct(start + 1, b',') {
+            start += 2;
+        }
+        let mut end = close - usize::from(v.punct(close - 1, b','));
+        // Parentheses around the entire closure preserve its parameter.
+        while start < end && v.punct(start, b'(') && v.closing(start) == Some(end - 1) {
+            start += 1;
+            end -= 1;
+        }
+        let pipe = start + usize::from(v.is_ident(start, "move"));
+        if !v.punct(pipe, b'|') {
+            return;
+        }
+        let param = pipe + 1 + usize::from(v.is_ident(pipe + 1, "mut"));
+        let Some(name) = v.path_ident(param) else { return };
+        let typed = v.punct(param + 1, b':') && !v.colons(param + 1);
+        let template = if rules.runs(Rule::LossyMapErr) && name.starts_with('_') {
+            if v.safety_allowed(i, Rule::LossyMapErr) {
+                return;
+            }
+            Template::LossyMapErr
+        } else if rules.runs(Rule::SwallowedErrorCause) && (!typed || !name.starts_with('_')) {
+            Template::SwallowedErrorCause
+        } else {
+            return;
+        };
+        let Some(body) = body_start(v, param + 1, end) else { return };
+        if body >= end || not_an_error(v, receiver) || diverges(v, body, end) {
+            return;
+        }
+        self.track(name, v.span(param, param), template, 0, body, close);
     }
 
     pub(super) fn track(
@@ -107,8 +136,10 @@ impl<'u> Bindings<'u> {
     fn read(&mut self, name: &str, i: usize) {
         if let Some(&index) = self.names.get(name) {
             let binding = &self.stack[index];
-            if i >= binding.body && let Some(check) = binding.check {
-                self.checks[check].used = true;
+            if i >= binding.body {
+                if let Some(check) = binding.check {
+                    self.checks[check].used = true;
+                }
             }
         }
     }
@@ -122,11 +153,11 @@ impl<'u> Bindings<'u> {
             End::Block(depth) => closing && self.depth == depth,
             End::Expression(depth) => (closing || separator) && self.depth == depth,
         }) {
-            let binding = self.stack.pop().expect("active binding");
+            let Some(binding) = self.stack.pop() else { break };
             if let Some(previous) = binding.previous {
-                *self.names.get_mut(binding.name).expect("shadowed binding") = previous;
+                let _shadow = self.names.insert(binding.name, previous);
             } else {
-                self.names.remove(binding.name).expect("active name");
+                let _expired = self.names.remove(binding.name);
             }
         }
         if !self.active() {
@@ -136,7 +167,7 @@ impl<'u> Bindings<'u> {
         }
         if closing || tok.k == K::P(b';') {
             while self.locals.last().is_some_and(|&(depth, _)| depth == self.depth) {
-                let (depth, name) = self.locals.pop().expect("pending local");
+                let Some((depth, name)) = self.locals.pop() else { break };
                 if !closing {
                     self.bind(name, i + 1, End::Block(depth), None);
                 }
@@ -155,16 +186,16 @@ impl<'u> Bindings<'u> {
             if i < self.stack[index].body {
                 return;
             }
-            if v.is_ident(i - 1, "let") || (i >= 2 && v.is_ident(i - 2, "let") && v.is_ident(i - 1, "mut")) {
+            if (i > 0 && v.is_ident(i - 1, "let")) || (i >= 2 && v.is_ident(i - 2, "let") && v.is_ident(i - 1, "mut")) {
                 self.locals.push((self.depth, name));
-            } else if v.punct(i - 1, b'|') && (v.punct(i + 1, b'|') || v.punct(i + 1, b':'))
+            } else if i >= 2 && v.punct(i - 1, b'|') && (v.punct(i + 1, b'|') || v.punct(i + 1, b':'))
                 && (matches!(v.kind(i - 2), Some(K::P(b'(' | b',' | b'=' | b'{' | b'|'))) || v.is_ident(i - 2, "move"))
             {
                 self.bind(name, i + 2, End::Expression(self.depth), None);
-            } else if !tok.is_decl_name() && !v.punct(i + 1, b':')
-                && let Some(check) = self.stack[index].check
-            {
-                self.checks[check].used = true;
+            } else if !tok.is_decl_name() && !v.punct(i + 1, b':') {
+                if let Some(check) = self.stack[index].check {
+                    self.checks[check].used = true;
+                }
             }
         } else if tok.k == K::Lit && i >= 3 && v.punct(i - 2, b'!')
             && matches!(v.ident(i - 3), Some("format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"))
@@ -180,10 +211,12 @@ impl<'u> Bindings<'u> {
                 continue;
             }
             let Some(end) = tail.find(['{', ':', '}']) else { break };
-            if tail.as_bytes()[end] != b'{' {
-                self.read(&tail[..end], i);
+            // `find` returned the byte offset of an ASCII delimiter.
+            let (name, suffix) = tail.split_at(end);
+            if !suffix.starts_with('{') {
+                self.read(name, i);
             }
-            rest = &tail[end..];
+            rest = suffix;
         }
     }
 
@@ -198,6 +231,56 @@ impl<'u> Bindings<'u> {
         self.names.free();
         self.locals.free();
     }
+}
+
+/// Operator and first handler token of a method or a piped Result handler.
+/// The receiver precedes the operator. A leading placeholder is legal only
+/// when it stands for the piped argument.
+pub(super) fn handler_start(v: &View<'_, '_>, name: usize) -> Option<(usize, usize)> {
+    if !v.punct(name + 1, b'(') {
+        return None;
+    }
+    let mut at = name + 2;
+    let operator = if name >= 2 && v.punct(name - 1, b'.') {
+        name - 1
+    } else {
+        let root = pipe_target(v, name)?;
+        if root < 3 {
+            return None;
+        }
+        if v.is_ident(at, "_") && v.punct(at + 1, b',') {
+            at += 2;
+        }
+        root - 2
+    };
+    at += usize::from(v.is_ident(at, "move"));
+    Some((operator, at))
+}
+
+/// Recognize only bare pipe targets and the standard Result paths.
+pub(super) fn pipe_target(v: &View<'_, '_>, i: usize) -> Option<usize> {
+    if v.after_pipe(i) {
+        return Some(i);
+    }
+    let sep = i.checked_sub(2)?;
+    if !v.colons(sep) {
+        return None;
+    }
+    let result = super::discarded_error::segment_before(v, sep)?;
+    if !v.is_ident(result, "Result") {
+        return None;
+    }
+    if v.after_pipe(result) {
+        return Some(result);
+    }
+    let root = result.checked_sub(6)?;
+    if !matches!(v.ident(root), Some("core" | "std")) || !v.colons(root + 1)
+        || !v.is_ident(root + 3, "result") || !v.colons(root + 4)
+    {
+        return None;
+    }
+    let start = if root >= 2 && v.colons(root - 2) { root - 2 } else { root };
+    v.after_pipe(start).then_some(start)
 }
 
 /// A single binding, optionally typed. Jump over delimited type components
@@ -216,22 +299,71 @@ fn body_start(v: &View<'_, '_>, mut at: usize, close: usize) -> Option<usize> {
     if v.punct(at, b',') {
         at += 1;
     }
-    (at < close && v.punct(at, b'|')).then_some(at + 1)
+    if at >= close || !v.punct(at, b'|') {
+        return None;
+    }
+    at += 1;
+    // An explicit return type requires a block. References in the type
+    // are not reads of the error binding.
+    if v.pair(at, b'-', b'>') {
+        let block = v.opening(close - 1)?;
+        return (block > at + 2 && v.punct(block, b'{')).then_some(block);
+    }
+    Some(at)
 }
 
-fn intentional(v: &View<'_, '_>, mut at: usize, mut end: usize, skip_unit: bool) -> bool {
-    if skip_unit && v.pair(at, b'-', b'>') && v.punct(at + 2, b'(') && v.punct(at + 3, b')') {
-        return true;
-    }
-    // Peel only groups enclosing the entire result. In particular, () followed
-    // by a method call is not a unit mapping.
+fn diverges(v: &View<'_, '_>, mut at: usize, mut end: usize) -> bool {
+    // Peel only groups enclosing the entire result.
     while at < end && (v.punct(at, b'{') || v.punct(at, b'(')) && v.closing(at) == Some(end - 1) {
-        if skip_unit && v.punct(at, b'{') && v.punct(end - 2, b';') && !v.is_ident(at + 1, "return") {
-            return true;
-        }
         at += 1;
         end -= 1;
     }
-    (skip_unit && at == end) || (matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
-        && v.punct(at + 1, b'!'))
+    matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
+        && v.punct(at + 1, b'!')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{FILE, found, none};
+    use crate::Rule;
+
+    #[test]
+    fn grouped_and_generic_map_err_closures() {
+        let rule = Rule::LossyMapErr;
+        for src in [
+            "fn f() { x.map_err::<E, _>(|_| E::Bad) }",
+            "fn f() { x.map_err((move |_| E::Bad),) }",
+            "fn f() { x |> core::result::Result::map_err(_, |_| E::Bad) }",
+            "fn f() { x |> Result::<T, E>::map_err(|_| E::Bad) }",
+            "fn f() { x |> ::std::result::Result::map_err(|_| E::Bad) }",
+            "fn f() { x.map_err::<E<A>, _>((|_| -> E<A> { E::Bad })) }",
+        ] {
+            assert_eq!(found(rule, src, FILE), [("map-err", "_")]);
+        }
+        none(rule, &[
+            "fn f() { x.map_err::<E, _>(|_e| E::Io(_e)) }",
+            "fn f() { x |> other::Result::map_err(|_| E::Bad) }",
+            "fn f() { xs.binary_search(k) |> core::result::Result::map_err(|_| Missing) }",
+            "fn f() { (xs.binary_search(k)).map_err(|_| E::Missing) }",
+            "fn f() { x.map_err(|_| -> E { panic!() }) }",
+            "fn f() { x.map_err((|_e| -> E { E::Io(_e) })) }",
+        ]);
+    }
+
+    #[test]
+    fn typed_named_parameters_are_checked_for_cause_loss() {
+        let deny = Rule::SwallowedErrorCause;
+        for src in [
+            "fn f() { read().map_err(|cause: io::Error| E::Io) }",
+            "fn f() { read().map_err(move |mut cause: Error<A, B>| E::Io) }",
+            "fn f() { read().map_err(|cause,| E::Io) }",
+        ] {
+            assert_eq!(found(deny, src, FILE), [("map-err", "cause")]);
+            none(Rule::LossyMapErr, &[src]);
+        }
+        none(deny, &[
+            "fn f() { read().map_err(|cause: io::Error| E::Io(cause)) }",
+            "fn f() { xs.binary_search(k).map_err(|pos: usize| E::Missing) }",
+        ]);
+    }
 }

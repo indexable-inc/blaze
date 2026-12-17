@@ -7,18 +7,21 @@ use blaze_expand::{
     ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place,
     PlaceOf, ProcCall, Produced, TokenStream,
 };
-use blaze_id::ItemKey;
+use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{Alloc, Bump};
 use crate::guarded::{Buffer, Text};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
+use blaze_scope::body_macros::{BodyScoped, Scoped};
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
 use blaze_scope::task::{Loc, Member, Par};
 use blaze_scope::units::{Origin, UnitCrates};
 use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
+use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt, Resolved};
 
 use crate::error::{BootstrapError, fmt_msg};
+use crate::graph::ExtraCrateEnvs;
 
 /// Scope files block-local impls and functions in synthetic expansion
 /// fragments. These copy declarations and are not macro invocations.
@@ -32,38 +35,65 @@ struct BlockSource<'a> {
 // identity just like ptr::eq, even when two expansions spell the same text.
 // These addresses are used only for lookups, never for ordering or emission.
 fn member_site(members: &[Member<'_>], text: &str) -> (usize, usize, usize) {
-    (members.as_ptr() as usize, text.as_ptr() as usize, text.len())
+    (members.as_ptr().addr(), text.as_ptr().addr(), text.len())
 }
 
 pub(crate) struct BodyLocations<'a> {
     names: &'a Names<'a>,
+    included: Map<ItemKey, Option<u32>, FixedState, Alloc<'a>>,
     blocks: Map<ItemKey, BlockSource<'a>, FixedState, Alloc<'a>>,
     member_indices: Map<(usize, usize, usize), usize, FixedState, Alloc<'a>>,
 }
 
 impl<'a> BodyLocations<'a> {
-    pub(crate) fn new(names: &'a Names<'a>, linked: &[bool]) -> Self {
-        let mut count = 0;
-        for (k, c) in names.crates().iter().enumerate() {
-            if linked[k] {
-                for members in c.tables.members.values() {
-                    if members.len() > 1 {
-                        count += members.len();
-                    }
-                }
-            }
-        }
+    pub(crate) fn new(names: &'a Names<'a>) -> Self {
         Self {
             names,
+            included: Map::new(MapOpts { hasher: FixedState, alloc: names.alloc(), capacity: None }),
             member_indices: Map::new(MapOpts {
-                hasher: FixedState, alloc: names.alloc(), capacity: Some(count),
+                hasher: FixedState, alloc: names.alloc(), capacity: None,
             }),
             blocks: Map::new(MapOpts { hasher: FixedState, alloc: names.alloc(), capacity: Some(128) }),
         }
     }
 
-    pub(crate) fn index_member(&mut self, krate: usize, owner: ItemKey, members: &[Member<'a>], i: usize) {
-        let member = &members[i];
+    // Scope keeps the original file slice for item-position include! and
+    // allocates ordinary renderings separately. Never infer a file from equal
+    // contents. A shared slice with multiple paths has no unique anchor.
+    pub(crate) fn index_files(&mut self, c: &CrateNames<'_>) -> Result<(), BootstrapError<'a>> {
+        let arena = blaze_own::HeapArena::new();
+        let mut files: Map<(usize, usize), Option<u32>, FixedState, Alloc<'_>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
+        for (i, file) in c.files.iter().enumerate() {
+            let id = u32::try_from(i).map_err(|_| BootstrapError::Front(fmt_msg(
+                format_args!("too many source files in {}", c.name), self.names.alloc(),
+            )))?;
+            let key = (file.text.as_ptr().addr(), file.text.len());
+            if files.insert(key, Some(id)).is_some() {
+                files.insert(key, None);
+            }
+        }
+        for (&call, expansion) in c.expansions.iter() {
+            if let Some(made) = expansion.made {
+                if let Some(&id) = files.get(&(made.text.as_ptr().addr(), made.text.len())) {
+                    self.included.insert(call, id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn source_at(&self, at: At) -> Option<At> {
+        match at {
+            At::File(_) => Some(at),
+            At::Expansion(call) => match self.included.get(&call) {
+                Some(&file) => Some(At::File(file?)),
+                None => Some(at),
+            },
+        }
+    }
+
+    pub(crate) fn index_member(&mut self, krate: usize, owner: ItemKey, members: &[Member<'a>], i: usize, member: &Member<'a>) {
         if members.len() > 1 {
             self.member_indices.entry(member_site(members, member.text)).or_insert(i);
         }
@@ -78,8 +108,8 @@ impl<'a> BodyLocations<'a> {
         // use a temporary arena, and a mismatch still fails only on lookup.
         let copies = expansion.made.and_then(|made| {
             let scratch = blaze_own::HeapArena::new();
-            let nested = blaze_zir::nested::scan(text, scratch.alloc());
             let alloc = scratch.alloc();
+            let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
             let mut copies = blaze_own::LinearGuard::new(
                 blaze_own::cap::Vec::<Copied>::new(),
                 move |items| blaze_own::DropWith::drop_with(items, alloc),
@@ -99,30 +129,53 @@ impl<'a> BodyLocations<'a> {
     /// Count an item-relative byte through each copied declaration. Only a
     /// real expansion fixes the site at the outermost invocation.
     pub(crate) fn locate(&self, krate: usize, mut owner: ItemKey, mut text: &'a str) -> Option<(Loc, bool)> {
-        let c = self.names.krate(krate);
+        let c = *self.names.crates().get(krate)?;
         let mut offset = 0u32;
         for _ in 0..=self.blocks.len() {
             let mut place = self.names.place(owner)?;
             if place.krate != krate {
                 return None;
             }
+            let mut key = owner;
             if !core::ptr::eq(self.names.item_text(owner)?.text, text) {
                 let members = self.names.members(owner)?;
                 let member = match members {
                     [only] if core::ptr::eq(only.text, text) => only,
-                    _ => members.get(*self.member_indices.get(&member_site(members, text))?)?,
+                    [..] => members.get(*self.member_indices.get(&member_site(members, text))?)?,
                 };
+                key = member.key;
                 place.item = member.item;
                 if let Some(call) = member.written_by {
                     place.at = At::Expansion(call);
                 }
             }
-            let At::Expansion(call) = place.at else {
-                let At::File(file) = place.at else { return None };
-                let item = c.files.get(file as usize)?.outline.items().get(place.item.at())?;
-                return Some((Loc { file, offset: item.range.start.checked_add(offset)? }, false));
+            let call = match self.source_at(place.at)? {
+                At::File(file) => {
+                    if crate::index(offset) >= text.len() { return None; }
+                    let source = c.files.get(crate::index(file))?;
+                    let item = source.outline.items().get(place.item.at())?;
+                    let start = item.range.start.checked_add(offset)?;
+                    if start >= item.range.end { return None; }
+                    return Some((Loc { file, offset: start }, false));
+                }
+                At::Expansion(call) => call,
             };
             let Some(parent) = self.blocks.get(&call) else {
+                // Statement includes can be rewritten into a synthetic shell.
+                // A held body's verified physical range survives that rewrite.
+                if let Ok(i) = c.bodies.binary_search_by_key(&key, |body| body.src.key) {
+                    let held = c.bodies.get(i)?;
+                    if held.writer.map_or(false, |writer| writer.call == call) && held.src.included_dir.is_some() {
+                        let loc = held.src.loc;
+                        let source = c.files.get(crate::index(loc.file))?;
+                        let start = crate::index(loc.offset);
+                        let end = start.checked_add(text.len())?;
+                        if source.path == held.src.written && source.text.get(start..end) == Some(text) {
+                            if crate::index(offset) >= text.len() { return None; }
+                            return Some((Loc { file: loc.file, offset: loc.offset.checked_add(offset)? }, false));
+                        }
+                    }
+                }
                 return Some((c.tables.calls.get(&call)?.loc, true));
             };
             let made = c.expansions.get(&call)?.made?;
@@ -143,14 +196,111 @@ impl<'a> BodyLocations<'a> {
     }
 }
 
-/// Body macros read the same unit environment, source tree and cfg as item expansion.
+/// Two representations of the same textual cut. Scope's cells/write.rs
+/// records a mark for each outer block using the same textual_cuts query
+/// that supplies HeldBody::cut in a separate body solve.
+pub(crate) enum OwnerScope<'d, 'p: 'd> {
+    Held(BodyScoped<'d, 'p>),
+    Head(Scoped<'d, 'p>),
+}
+
+impl<'d, 'p: 'd> MacroNames<'d> for OwnerScope<'d, 'p> {
+    fn resolve<'a>(
+        &self, path: &str, at: PathAt, kind: blaze_expand::ProcKind, alloc: Alloc<'a>,
+    ) -> Result<Resolved<'d, 'a>, NoMacro<'a>> where 'd: 'a {
+        match self {
+            Self::Held(body) => body.resolve(path, at, kind, alloc),
+            Self::Head(head) => head.resolve(path, at, kind, alloc),
+        }
+    }
+
+    fn local_site(&self) -> Option<blaze_expand::DefSite> {
+        match self {
+            Self::Held(body) => body.local_site(),
+            Self::Head(head) => head.local_site(),
+        }
+    }
+}
+
+pub(crate) fn held_scope<'d, 'p: 'd>(
+    scope: &Scoped<'d, 'p>,
+    owner: Option<ItemKey>,
+) -> Result<Option<OwnerScope<'d, 'p>>, blaze_scope::names::PathError> {
+    use blaze_scope::names::{PathError, Unheld, Why};
+    let Some(key) = owner else { return Ok(None) };
+    let missing = PathError {
+        module: scope.module, at: 0, why: Why::NotRead { module: key, layer: Unheld::Step },
+    };
+    let krate = scope.names.crate_of(key).ok_or(missing)?;
+    let c = scope.names.krate(krate);
+    let scoped = Scoped { names: scope.names, module: scope.module, prepared: scope.prepared };
+    if let Ok(i) = c.bodies.binary_search_by_key(&key, |body| body.src.key) {
+        let body = c.bodies.get(i).ok_or(missing)?;
+        if body.src.module != scope.module {
+            // An inner block has its own bindings. Never lose a missing cut
+            // by switching to an unrelated or unmarked module.
+            if body.cut.is_none() || !c.chains.get(&scope.module)
+                .map_or(false, |chain| chain.contains(&body.src.module))
+            {
+                return Err(missing);
+            }
+            return Ok(None);
+        }
+        return scoped.for_body(key).map(|held| Some(OwnerScope::Held(held)));
+    }
+    // Bootstrap keeps block modules for local items and impls. Braced calls
+    // already enter their block via BodyScopes. Unbraced calls (including
+    // signature macros) must likewise enter the owner's synthetic head.
+    // The lexical walk refuses an anonymous child without its parent mark.
+    let module = blaze_scope::blocks::head_call_module(c.key, key);
+    let Some(head) = c.made.get(&module) else {
+        // Module mode records owner marks even without HeldBody rows.
+        // Preserve the synthetic head's own bindings when one exists.
+        use blaze_scope::names::World;
+        if scope.names.scope(scope.module).and_then(|s| s.mark(key)).is_some() {
+            return scoped.for_body(key).map(|held| Some(OwnerScope::Held(held)));
+        }
+        return Ok(None);
+    };
+    if !head.origin.is_block() {
+        return Err(missing);
+    }
+    if head.info.parent != Some(scope.module) {
+        return Ok(None);
+    }
+    Ok(Some(OwnerScope::Head(Scoped { names: scope.names, module, prepared: scope.prepared })))
+}
+
+/// Pair each path segment with its actual module, including named modules
+/// whose spellings happen to coincide with the block renderer's.
+pub(crate) fn named_module_parts(
+    names: &CrateNames<'_>,
+    module: ItemKey,
+    mut emit: impl FnMut(&str),
+) -> Option<()> {
+    let mut parts = names.path_of(module)?.split("::");
+    for key in names.chains.get(&module)?.iter().rev() {
+        let part = parts.next()?;
+        if !names.made.get(key).map_or(false, |made| made.origin.is_block()) {
+            emit(part);
+        }
+    }
+    if parts.next().is_some() { return None; }
+    Some(())
+}
+
+/// Body macros share item expansion's source tree and cfg, and apply captured
+/// OUT_DIR and rustc-env overrides on top of the base item environment.
 pub(crate) struct BodyHost<'s, 'a> {
     sources: &'s dyn SourceTexts<'a>,
+    extra_envs: &'s ExtraCrateEnvs<'a>,
     krate: usize,
+    world: &'a Names<'a>,
     names: &'a CrateNames<'a>,
     module: ItemKey,
     location: Option<(Loc, bool)>,
     shown: core::cell::OnceCell<Option<Text<'a>>>,
+    module_path: core::cell::OnceCell<Option<Text<'a>>>,
     alloc: Alloc<'a>,
     // ByName keeps a position placeholder on refusal. The caller must reject that body.
     missing_place: &'s Cell<Option<PlaceOf>>,
@@ -160,6 +310,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
     pub(crate) fn new(
         names: &'a Names<'a>,
         sources: &'s dyn SourceTexts<'a>,
+        extra_envs: &'s ExtraCrateEnvs<'a>,
         krate: usize,
         module: ItemKey,
         location: Option<(Loc, bool)>,
@@ -168,11 +319,14 @@ impl<'s, 'a> BodyHost<'s, 'a> {
     ) -> Self {
         Self {
             sources,
+            extra_envs,
             krate,
+            world: names,
             names: names.krate(krate),
             module,
             location,
             shown: core::cell::OnceCell::new(),
+            module_path: core::cell::OnceCell::new(),
             alloc,
             missing_place,
         }
@@ -180,7 +334,22 @@ impl<'s, 'a> BodyHost<'s, 'a> {
 
     fn file(&self) -> Option<&'a SourceFile<'a>> {
         let (loc, _) = self.location?;
-        self.names.files.get(loc.file as usize).copied()
+        self.names.files.get(crate::index(loc.file)).copied()
+    }
+
+    fn written_module_path(&self) -> Option<&str> {
+        if self.names.tree.by_key.get(&self.module).is_some() {
+            return self.names.path_of(self.module);
+        }
+        let shown = self.module_path.get_or_init(|| {
+            let mut out = Text::new_in(self.alloc);
+            named_module_parts(self.names, self.module, |part| {
+                if !out.as_str().is_empty() { out.push_str("::"); }
+                out.push_str(part);
+            })?;
+            Some(out)
+        });
+        shown.as_ref().map(Text::as_str)
     }
 
     fn resolve_place(&self, what: PlaceOf, call: Option<u32>) -> Result<Place<'_>, HostError> {
@@ -189,16 +358,17 @@ impl<'s, 'a> BodyHost<'s, 'a> {
                 let shown = self.shown.get_or_init(|| {
                     let facts = self.sources.crate_env(self.krate)?.facts();
                     let mut path = Text::new_in(self.alloc);
-                    facts.seen.write_shown(facts.package?, self.file()?.shown, &mut path)
-                        .expect("formatting into Text cannot fail");
+                    if facts.seen.write_shown(facts.package?, self.file()?.shown, &mut path).is_err() {
+                        return None;
+                    }
                     Some(path)
                 });
                 shown.as_ref().map(|s| Place::Text(s.as_str()))
             }
-            PlaceOf::ModulePath => self.names.path_of(self.module).map(Place::Text),
+            PlaceOf::ModulePath => self.written_module_path().map(Place::Text),
             PlaceOf::Line | PlaceOf::Column => self.location.and_then(|(loc, fixed)| {
                 let at = if fixed { loc.offset } else { loc.offset.checked_add(call?)? };
-                what.counted(self.file()?.text, at as usize).map(Place::Number)
+                what.counted(self.file()?.text, crate::index(at)).map(Place::Number)
             }),
         };
         place.ok_or_else(|| {
@@ -215,8 +385,19 @@ fn refused(ask: HostAsk) -> HostError {
 }
 
 impl ExpandCx for BodyHost<'_, '_> {
+    fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
+        self.names.implicit.std.blaze_edition()
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.world.allows_library_macros(krate)
+    }
+
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let env = self.sources.crate_env(self.krate).ok_or(refused(HostAsk::Env))?;
+        if let Some(value) = self.extra_envs.lookup(self.krate, name) {
+            return Ok(Some(value));
+        }
         let value = env.get(name).map_err(|_| refused(HostAsk::Env))?;
         // Pinned std asks for this target fact through its build environment.
         if value.is_none() && name == "STD_ENV_ARCH" && self.names.name == "std" {
@@ -336,23 +517,35 @@ pub fn verify_workspace_scopes<'a>(
 
     const MAX_REPORTED: usize = 32;
 
-    for (k, c) in names.crates().iter().enumerate() {
-        modules += names.modules(k).count();
-        items += names.items(k).count();
+    let overflow = || BootstrapError::Scope(fmt_msg(format_args!("scope summary count overflow"), alloc));
+    for (k, (c, input)) in names.crates().iter().zip(crates.crates.iter()).enumerate() {
+        modules = modules.checked_add(names.modules(k).count()).ok_or_else(overflow)?;
+        items = items.checked_add(names.items(k).count()).ok_or_else(overflow)?;
 
         // The leading toolchain count excludes the proc-macro target's own sysroot.
-        if matches!(crates.crates[k].origin, Origin::Toolchain { .. }) {
+        if matches!(input.origin, Origin::Toolchain { .. }) {
             toolchain_crates += 1;
             continue;
         }
         if c.implicit.proc_macro {
             continue;
         }
-        for done in c.done.values() {
-            for error in done.scope.errors.iter() {
-                err_count += 1;
+        // Apply the reporting limit in module order, independent of hash layout.
+        let mut failing = Buffer::new_in(alloc);
+        for (&key, done) in c.done.iter() {
+            let scope = done.scope.as_ref();
+            if !scope.errors.is_empty() {
+                failing.push((key, scope));
+            }
+        }
+        failing.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
+        for &(_, scope) in failing.iter() {
+            for error in scope.errors.iter() {
+                err_count = err_count.checked_add(1).ok_or_else(overflow)?;
                 if err_count <= MAX_REPORTED {
-                    format_scope_error(&mut report, c, done.scope.module, error);
+                    format_scope_error(&mut report, c, scope.module, error).map_err(|_| {
+                        BootstrapError::Scope(fmt_msg(format_args!("cannot format scope error in {}", c.name), alloc))
+                    })?;
                 }
             }
         }
@@ -361,7 +554,7 @@ pub fn verify_workspace_scopes<'a>(
     if err_count > 0 {
         if err_count > MAX_REPORTED {
             writeln!(report, "  ... and {} more scope error(s)", err_count - MAX_REPORTED)
-                .expect("formatting into Text cannot fail");
+                .map_err(|_| BootstrapError::Scope(fmt_msg(format_args!("cannot format scope error count"), alloc)))?;
         }
         return Err(BootstrapError::ScopeErrors(report));
     }
@@ -379,8 +572,8 @@ fn format_scope_error(
     out: &mut Text<'_>,
     c: &CrateNames<'_>,
     module: ItemKey,
-    error: &ScopeError<&str, blaze_surface::Path<'_, &str>>,
-) {
+    error: &ScopeError<&str, blaze_surface::Path<&str>>,
+) -> core::fmt::Result {
     let site = match error {
         ScopeError::Import { site, .. } | ScopeError::WiderReexport { site, .. } => Some(Site::Import(*site)),
         ScopeError::Ambiguous { site, .. } | ScopeError::Inconsistent { site, .. } => Some(*site),
@@ -391,13 +584,13 @@ fn format_scope_error(
     };
     let loc = match site {
         Some(Site::Import(site)) => c.tables.use_locs.get(&site.expansion.unwrap_or(module))
-            .and_then(|locs| locs.get(site.index as usize).copied()),
+            .and_then(|locs| locs.get(crate::index(site.index)).copied()),
         Some(Site::Call(call)) => c.tables.calls.get(&call).map(|src| src.loc),
         None => None,
     };
-    write!(out, "  {}: ", c.name).expect("formatting into Text cannot fail");
+    write!(out, "  {}: ", c.name)?;
     match loc.and_then(|l| c.line_of(l)) {
-        Some((file, line)) => write!(out, "{}:{line}", file.shown).expect("formatting into Text cannot fail"),
+        Some((file, line)) => write!(out, "{}:{line}", file.shown)?,
         None => out.push_str(c.path_of(module).unwrap_or("<root>")),
     }
     match error {
@@ -424,10 +617,28 @@ fn format_scope_error(
         ScopeError::RecursionLimit { .. } => writeln!(out, ": macro recursion limit exceeded"),
         ScopeError::Refused { call, name, why } => {
             use blaze_scope::resolve::{ExpandNote, NamesNote};
-            let failure = c.notes.iter().find_map(|note| match note {
-                NamesNote::Expand { call: key, note: ExpandNote::Failed { failed, .. }, .. }
-                    if key == call => Some(failed),
-                _ => None,
+            use blaze_surface::RefusedWhy;
+            match why {
+                RefusedWhy::BuildScriptOutputs => {
+                    return writeln!(out, ": item macro expansion cannot read OUT_DIR in bootstrap. Captured build-script variables are available only during body expansion.");
+                }
+                RefusedWhy::UnknownEnv | RefusedWhy::Expansion => {}
+            }
+            let failure = c.notes.iter().find_map(|note: &NamesNote<'_>| match note {
+                NamesNote::Expand { call: key, note, .. } => match note {
+                    ExpandNote::Failed { failed, .. } => (key == call).then_some(failed),
+                    ExpandNote::UnknownCall | ExpandNote::ItemAttrs { .. }
+                    | ExpandNote::AttrNotFound { .. } | ExpandNote::NoDefinition { .. }
+                    | ExpandNote::Lex { .. } | ExpandNote::BuiltinUnknown { .. }
+                    | ExpandNote::BuiltinOtherCalled { .. } | ExpandNote::Eager { .. }
+                    | ExpandNote::Expand { .. } | ExpandNote::Diagnostic { .. }
+                    | ExpandNote::NotItems { .. } | ExpandNote::ForeignDollarCrate { .. }
+                    | ExpandNote::RootsLost { .. } | ExpandNote::NestedInput { .. }
+                    | ExpandNote::ProcModule { .. } => None,
+                },
+                NamesNote::Lower(..) | NamesNote::Root(..)
+                | NamesNote::PreludeImportOutsideRoot { .. } | NamesNote::DeclsRecord { .. }
+                | NamesNote::Made { .. } | NamesNote::ExternDropped { .. } => None,
             });
             match failure {
                 Some(failed) => writeln!(out, ": macro `{name}` refused ({failed})"),
@@ -435,7 +646,6 @@ fn format_scope_error(
             }
         }
     }
-    .expect("formatting into Text cannot fail");
 }
 
 fn write_path(out: &mut Text<'_>, kind: PathKind, segments: &[&str]) {

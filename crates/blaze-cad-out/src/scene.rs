@@ -9,6 +9,8 @@
 #![blaze::sans_io]
 
 use blaze_cad_mesh::MeshView;
+use blaze_int::idx;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_units::Length;
 
 /// Which axis is up in the scene handed in.
@@ -47,12 +49,8 @@ impl Transform {
                     [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
                     [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
                 ];
-                let s = t.scale;
-                let linear = [
-                    [r[0][0] * s[0], r[0][1] * s[1], r[0][2] * s[2]],
-                    [r[1][0] * s[0], r[1][1] * s[1], r[1][2] * s[2]],
-                    [r[2][0] * s[0], r[2][1] * s[1], r[2][2] * s[2]],
-                ];
+                let [sx, sy, sz] = t.scale;
+                let linear = r.map(|[a, b, c]| [a * sx, b * sy, c * sz]);
                 Matrix { linear, translation: t.translation }
             }
         }
@@ -88,35 +86,26 @@ impl Matrix {
 
     /// The 16 numbers glTF writes, column by column.
     pub fn column_major(&self) -> [f64; 16] {
-        let (m, t) = (self.linear, self.translation);
-        [
-            m[0][0], m[1][0], m[2][0], 0.0, m[0][1], m[1][1], m[2][1], 0.0, m[0][2], m[1][2], m[2][2], 0.0, t[0], t[1], t[2], 1.0,
-        ]
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.linear;
+        let [x, y, z] = self.translation;
+        [a, d, g, 0.0, b, e, h, 0.0, c, f, i, 0.0, x, y, z, 1.0]
     }
 
     /// The determinant of `linear`, expanded along the first row in that fixed order.
     pub fn det(&self) -> f64 {
-        let m = self.linear;
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.linear;
+        a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     }
 
     /// Compose `self` (parent) with `child`: `p ↦ self(child(p))`.
     pub fn compose(self, child: Matrix) -> Matrix {
-        let mut linear = [[0.0; 3]; 3];
-        for r in 0..3 {
-            for c in 0..3 {
-                linear[r][c] = self.linear[r][0] * child.linear[0][c]
-                    + self.linear[r][1] * child.linear[1][c]
-                    + self.linear[r][2] * child.linear[2][c];
-            }
-        }
-        let mut translation = [0.0; 3];
-        for r in 0..3 {
-            translation[r] = self.linear[r][0] * child.translation[0]
-                + self.linear[r][1] * child.translation[1]
-                + self.linear[r][2] * child.translation[2]
-                + self.translation[r];
+        let [[a, b, c], [d, e, f], [g, h, i]] = child.linear;
+        let columns = [[a, d, g], [b, e, h], [c, f, i]];
+        let dot = |[x, y, z]: [f64; 3], [u, v, w]: [f64; 3]| x * u + y * v + z * w;
+        let linear = self.linear.map(|row| columns.map(|col| dot(row, col)));
+        let mut translation = self.translation;
+        for (t, row) in translation.iter_mut().zip(self.linear) {
+            *t = dot(row, child.translation) + *t;
         }
         Matrix { linear, translation }
     }
@@ -383,27 +372,91 @@ pub struct Scene<'a> {
     pub images: &'a [TextureImage<'a>] = &[],
 }
 
+/// Children in scene order, shared by the GLB and Flecs writers.
+#[blaze::linear]
+pub(crate) struct Children {
+    start: Vec<u32>,
+    kids: Vec<u32>,
+}
+
+impl DropWith<Alloc<'_>> for Children {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.start.drop_with(alloc);
+        self.kids.drop_with(alloc);
+    }
+}
+
+impl Children {
+    pub(crate) fn new<'a, E: Copy + From<AllocFailure>>(
+        parts: &[Part<'_>],
+        scratch: Alloc<'a>,
+        overflow: E,
+    ) -> Result<LinearGuard<Self, impl FnOnce(Self) + 'a>, E> {
+        let n = parts.len();
+        let part_count: u32 = crate::checked_int(n, overflow)?;
+        let mut start = crate::work_vec::<u32>(n.checked_add(1).ok_or(overflow)?, scratch)?;
+        for _ in parts {
+            with alloc = scratch { start.try_push(0).map_err(|r| r.why)? };
+        }
+        for parent in parts.iter().filter_map(|part| part.parent) {
+            let count = start.get_mut(idx(parent)).ok_or(overflow)?;
+            *count = count.checked_add(1).ok_or(overflow)?;
+        }
+        // Store exclusive ends. Filling from the back turns them into starts.
+        let mut total = 0u32;
+        for count in start.as_mut_slice() {
+            total = total.checked_add(*count).ok_or(overflow)?;
+            *count = total;
+        }
+        with alloc = scratch { start.try_push(total).map_err(|r| r.why)? };
+        let mut kids = crate::work_vec::<u32>(idx(total), scratch)?;
+        for _ in 0..total {
+            with alloc = scratch { kids.try_push(0).map_err(|r| r.why)? };
+        }
+        for (i, part) in (0..part_count).zip(parts).rev() {
+            if let Some(parent) = part.parent {
+                let end = start.get_mut(idx(parent)).ok_or(overflow)?;
+                *end = end.checked_sub(1).ok_or(overflow)?;
+                *kids.get_mut(idx(*end)).ok_or(overflow)? = i;
+            }
+        }
+        let children = Self {
+            start: LinearGuard::dismiss(start),
+            kids: LinearGuard::dismiss(kids),
+        };
+        Ok(crate::guard(children, scratch))
+    }
+
+    pub(crate) fn get(&self, part: usize) -> Option<&[u32]> {
+        let &[lo, hi, ..] = self.start.get(part..)? else { return None };
+        self.kids.get(idx(lo)..idx(hi))
+    }
+}
+
 /// The frame change to glTF's (module documentation): a vector.
 pub(crate) fn turn(v: [f64; 3], up: Up) -> [f64; 3] {
+    let [x, y, z] = v;
     match up {
         Up::Y => v,
-        Up::Z => [v[0], v[2], -v[1]],
+        Up::Z => [x, z, -y],
     }
 }
 
 /// The inverse of [`turn`]: glTF's Y-up frame back to `up`.
 pub(crate) fn unturn(v: [f64; 3], up: Up) -> [f64; 3] {
+    let [x, y, z] = v;
     match up {
         Up::Y => v,
-        Up::Z => [v[0], -v[2], v[1]],
+        Up::Z => [x, -z, y],
     }
 }
 
 /// The frame change of a magnitude per axis (a scale, a box's half extents): permuted only.
 pub(crate) fn turn_extent(v: [f64; 3], up: Up) -> [f64; 3] {
+    let [x, y, z] = v;
     match up {
         Up::Y => v,
-        Up::Z => [v[0], v[2], v[1]],
+        Up::Z => [x, z, y],
     }
 }
 
@@ -442,14 +495,10 @@ fn permute_tensor(m: [[f64; 3]; 3], up: Up, sign: [f64; 3]) -> [[f64; 3]; 3] {
     match up {
         Up::Y => m,
         Up::Z => {
-            let from = [0usize, 2, 1];
-            let mut out = [[0.0; 3]; 3];
-            for i in 0..3 {
-                for j in 0..3 {
-                    out[i][j] = sign[i] * sign[j] * m[from[i]][from[j]];
-                }
-            }
-            out
+            let [x, y, z] = sign;
+            let [a, b, c] = m;
+            let row = |s: f64, [u, v, w]: [f64; 3]| [s * x * u, s * y * w, s * z * v];
+            [row(x, a), row(y, c), row(z, b)]
         }
     }
 }

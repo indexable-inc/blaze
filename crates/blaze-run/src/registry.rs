@@ -62,48 +62,38 @@ const ENTRY_VERSION: u32 = 1;
 impl Entry {
     pub fn encode(&self) -> [u8; ENTRY_LEN] {
         let mut out = [0; ENTRY_LEN];
-        let mut at = Cursor(0);
-        at.put(&mut out, &ENTRY_VERSION.to_le_bytes());
-        at.put(&mut out, &self.name.pid.0.to_le_bytes());
-        at.put(&mut out, &self.name.start.0.to_le_bytes());
-        at.put(&mut out, &self.checkout.0);
-        at.put(&mut out, &self.program.0);
-        at.put(&mut out, &self.began.0.to_le_bytes());
+        let fields = ENTRY_VERSION.to_le_bytes().into_iter()
+            .chain(self.name.pid.0.to_le_bytes())
+            .chain(self.name.start.0.to_le_bytes())
+            .chain(self.checkout.0)
+            .chain(self.program.0)
+            .chain(self.began.0.to_le_bytes());
+        for (slot, byte) in out.iter_mut().zip(fields) {
+            *slot = byte;
+        }
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Entry, Bad> {
+        let bad = Bad::Length { len: bytes.len(), want: ENTRY_LEN };
         if bytes.len() != ENTRY_LEN {
-            return Err(Bad::Length { len: bytes.len(), want: ENTRY_LEN });
+            return Err(bad);
         }
-        let mut at = Cursor(0);
-        let version = u32::from_le_bytes(at.take(bytes));
+        let (version, rest) = bytes.split_first_chunk().ok_or(bad)?;
+        let version = u32::from_le_bytes(*version);
         if version != ENTRY_VERSION {
             return Err(Bad::Version { version });
         }
-        let pid = Pid(u32::from_le_bytes(at.take(bytes)));
-        let start = ProcessStart(u64::from_le_bytes(at.take(bytes)));
-        let checkout = CheckoutKey(at.take(bytes));
-        let program = InstanceKey(at.take(bytes));
-        let began = Nanos(u64::from_le_bytes(at.take(bytes)));
+        let (pid, rest) = rest.split_first_chunk().ok_or(bad)?;
+        let (start, rest) = rest.split_first_chunk().ok_or(bad)?;
+        let (checkout, rest) = rest.split_first_chunk().ok_or(bad)?;
+        let (program, rest) = rest.split_first_chunk().ok_or(bad)?;
+        let pid = Pid(u32::from_le_bytes(*pid));
+        let start = ProcessStart(u64::from_le_bytes(*start));
+        let checkout = CheckoutKey(*checkout);
+        let program = InstanceKey(*program);
+        let began = Nanos(u64::from_le_bytes(rest.try_into().map_err(|_| bad)?));
         Ok(Entry { name: Name { pid, start }, checkout, program, began })
-    }
-}
-
-/// A place in a fixed-layout buffer whose length was checked first.
-struct Cursor(usize);
-
-impl Cursor {
-    fn put(&mut self, out: &mut [u8], bytes: &[u8]) {
-        out[self.0..self.0 + bytes.len()].copy_from_slice(bytes);
-        self.0 += bytes.len();
-    }
-
-    fn take<const N: usize>(&mut self, bytes: &[u8]) -> [u8; N] {
-        let mut out = [0; N];
-        out.copy_from_slice(&bytes[self.0..self.0 + N]);
-        self.0 += N;
-        out
     }
 }
 
@@ -242,10 +232,7 @@ impl Registry {
             }
             let now = processes.start_of(entry.name.pid);
             #[cfg(test)]
-            let alive = match self.plant {
-                Plant::PidOnly => now.is_some(),
-                _ => now == Some(entry.name.start),
-            };
+            let alive = if self.plant == Plant::PidOnly { now.is_some() } else { now == Some(entry.name.start) };
             #[cfg(not(test))]
             let alive = now == Some(entry.name.start);
             if alive {

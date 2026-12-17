@@ -10,10 +10,25 @@
 //! no [`HostPort`] host (so no `%`-escape, no non-ASCII name: no IDNA, nothing normalised), a
 //! port outside 1 to 65535. An IPv6 address is taken in brackets only (`https://[::1]:443/`).
 
-use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
+use alloc::{
+    borrow::{Cow, ToOwned},
+    string::String,
+    sync::Arc,
+};
 use core::fmt;
 
 use crate::host::HostPort;
+
+/// Match blaze-http's head budget. Path, query and fragment share this byte limit.
+pub(crate) const URL_MOST: usize = 64 << 10;
+
+#[blaze::pure]
+fn bounded_input(raw: &str) -> Result<(), UrlError> {
+    if raw.len() > URL_MOST {
+        return Err(UrlError { url: String::new(), why: UrlWhy::TooLong });
+    }
+    Ok(())
+}
 
 /// A URL's scheme, in lower case: a letter, then letters, digits, `+`, `-` and `.`
 /// (RFC 3986 section 3.1).
@@ -21,14 +36,18 @@ use crate::host::HostPort;
 pub struct Scheme(Arc<str>);
 
 /// What [`Url::parse`] or [`Scheme::new`] refused.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+#[derive(Clone, PartialEq, Eq)] // clone: an error
 pub struct UrlError {
+    /// Original input, possibly containing credentials. Empty for oversized input.
+    /// Omitted from diagnostics.
     pub url: String,
     pub why: UrlWhy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UrlWhy {
+    /// More than 64 KiB, rejected before copying any input.
+    TooLong,
     /// No `:` after a scheme.
     NoScheme,
     /// The scheme is empty, does not start with a letter, or holds a byte that is no letter,
@@ -36,8 +55,8 @@ pub enum UrlWhy {
     BadScheme,
     /// Nothing after the scheme's `:`.
     Empty,
-    /// A space, a control byte or a backslash (which some parsers read as `/`, so a URL would
-    /// mean one thing here and another there).
+    /// Whitespace, a control character, a backslash or an incomplete or invalid percent escape.
+    /// An escaped ASCII control or backslash is forbidden as well.
     Forbidden,
     /// A user or password before the host (`user@host`): a secret does not ride in a name.
     UserInfo,
@@ -49,21 +68,28 @@ impl UrlWhy {
     /// What is wrong, as a message says it after the URL; it never quotes the URL.
     pub const fn says(self) -> &'static str {
         match self {
+            UrlWhy::TooLong => "exceeds 64 KiB",
             UrlWhy::NoScheme => "has no `scheme:`",
             UrlWhy::BadScheme => {
                 "has a scheme that is not a letter then letters, digits, `+`, `-` or `.`"
             }
             UrlWhy::Empty => "has nothing after its scheme",
-            UrlWhy::Forbidden => "holds a space, a control byte or a backslash",
+            UrlWhy::Forbidden => "holds whitespace, a control character, a backslash or an invalid percent escape",
             UrlWhy::UserInfo => "names a user before its host: a secret does not ride in a URL",
             UrlWhy::BadAuthority => "has a host or port after `//` that is none",
         }
     }
 }
 
+impl fmt::Debug for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UrlError").field("why", &self.why).finish_non_exhaustive()
+    }
+}
+
 impl fmt::Display for UrlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "URL {:?} {}", self.url, self.why.says())
+        write!(f, "URL {}", self.why.says())
     }
 }
 
@@ -79,22 +105,22 @@ fn is_scheme(raw: &str) -> bool {
 
 impl Scheme {
     /// `raw`, checked and put in lower case.
-    #[blaze::pure(trusted = "alloc::sync::Arc::from(String) constructs a fresh Arc<str> without mutating ambient state")]
+    #[blaze::pure(trusted = "lowercasing only mutates a freshly allocated Arc<str>")]
     #[blaze::nonblocking]
     pub fn new(raw: &str) -> Result<Scheme, UrlError> {
+        bounded_input(raw)?;
         if !is_scheme(raw) {
             // alloc: an error's message.
             return Err(UrlError { url: raw.to_owned(), why: UrlWhy::BadScheme });
         }
-        // alloc: once per name, its text in lower case.
-        let mut lower = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            lower.push(char::from(bytes[i].to_ascii_lowercase()));
-            i += 1;
-        }
-        Ok(Scheme(Arc::from(lower)))
+        Ok(Self::from_valid(raw))
+    }
+
+    fn from_valid(raw: &str) -> Scheme {
+        // alloc: lowercase the unique copy in place.
+        let mut name = Arc::<str>::from(raw);
+        Arc::make_mut(&mut name).make_ascii_lowercase();
+        Scheme(name)
     }
 
     /// `http`.
@@ -120,14 +146,15 @@ impl Scheme {
         &self.0
     }
 
-    /// The port a URL of this scheme means when it names none: 80 for `http`, 443 for `https`.
+    /// The default port for an HTTP, WebSocket or FTP URL.
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn default_port(&self) -> Option<u16> {
         match self.as_str() {
-            "http" => Some(80),
-            "https" => Some(443),
+            "http" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            "ftp" => Some(21),
             _ => None,
         }
     }
@@ -189,59 +216,98 @@ pub struct Url {
     scheme: Scheme,
     origin: Option<Origin>,
     /// The path and query, `/` when there is none; for a URL with no authority, what follows
-    /// the scheme.
-    target: Arc<str>,
+    /// the scheme up to the fragment.
+    target: Target,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Target {
+    Root,
+    InRaw(core::ops::Range<usize>),
+    WithSlash(Arc<String>),
 }
 
 impl Url {
     /// `raw`, checked: `https://api.stripe.com/v1/charges?limit=3`, `mailto:a@b.example`.
+    /// Parsing does not grant permission to open a scheme. Callers must choose which
+    /// schemes they allow, especially for `javascript:` and `data:`.
     #[blaze::nonblocking(trusted = "in-memory URL string parsing and Arc<str>/String allocation never block")]
     pub fn parse(raw: &str) -> Result<Url, UrlError> {
+        bounded_input(raw)?;
         // alloc: an error's message.
         let refuse = |why| UrlError { url: raw.to_owned(), why };
-        let Some(colon) = raw.find(':') else { return Err(refuse(UrlWhy::NoScheme)) };
-        if !is_scheme(&raw[..colon]) {
+        let (name, rest) = raw.split_once(':').ok_or_else(|| refuse(UrlWhy::NoScheme))?;
+        if !is_scheme(name) {
             return Err(refuse(UrlWhy::BadScheme));
         }
-        // alloc: once per name, its scheme in lower case.
-        let scheme = Scheme(Arc::from(raw[..colon].to_ascii_lowercase()));
-        let rest = &raw[colon + 1..];
         if rest.is_empty() {
             return Err(refuse(UrlWhy::Empty));
         }
-        if rest.bytes().any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\') {
+        if rest.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\') {
             return Err(refuse(UrlWhy::Forbidden));
         }
-        let Some(after) = rest.strip_prefix("//") else {
-            // alloc: once per name, its text and its target.
-            return Ok(Url { raw: Arc::from(raw), scheme, origin: None, target: Arc::from(rest) });
-        };
-        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-        let (authority, tail) = after.split_at(end);
-        if authority.contains('@') {
-            return Err(refuse(UrlWhy::UserInfo));
-        }
-        let origin = if authority.is_empty() {
-            None
+        let (authority, tail) = if let Some(after) = rest.strip_prefix("//") {
+            let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            if end > after.len() || !after.is_char_boundary(end) {
+                return Err(refuse(UrlWhy::BadAuthority));
+            }
+            let (authority, tail) = after.split_at(end);
+            (Some(authority), tail)
         } else {
-            let at = match (HostPort::parse(authority), scheme.default_port()) {
-                (Ok(at), _) => at,
-                (Err(_), Some(port)) => {
-                    HostPort::new(authority, port).map_err(|_| refuse(UrlWhy::BadAuthority))?
-                }
-                (Err(_), None) => return Err(refuse(UrlWhy::BadAuthority)),
+            (None, rest)
+        };
+        let scheme = Scheme::from_valid(name);
+        let origin = if let Some(host) = authority.filter(|name| !name.is_empty()) {
+            if host.contains('@') {
+                return Err(refuse(UrlWhy::UserInfo));
+            }
+            // Even an explicit port cannot give these schemes a network origin.
+            if matches!(scheme.as_str(), "javascript" | "data") {
+                return Err(refuse(UrlWhy::BadAuthority));
+            }
+            let at = if host.ends_with(']') || !host.contains(':') {
+                let port = scheme.default_port().ok_or_else(|| refuse(UrlWhy::BadAuthority))?;
+                HostPort::new(host, port)
+            } else {
+                HostPort::parse(host)
+            };
+            let Ok(at) = at else {
+                return Err(refuse(UrlWhy::BadAuthority));
             };
             // clone: the origin's scheme, a refcount.
             Some(Origin { scheme: scheme.clone(), at })
+        } else if scheme.default_port().is_some() {
+            return Err(refuse(UrlWhy::BadAuthority));
+        } else {
+            None
         };
-        let tail = tail.split('#').next().unwrap_or("");
-        let target: Arc<str> = match tail.as_bytes().first() {
-            // alloc: once per name, its target.
-            Some(b'/') => Arc::from(tail),
-            // alloc: once per name, its target.
-            Some(_) => Arc::from(format!("/{tail}")),
-            // alloc: once per name, its target.
-            None => Arc::from("/"),
+        // Inspect one escaped octet at a time without allocating a decoded buffer.
+        // Reserved delimiters stay escaped and cannot change authority or target boundaries.
+        for escape in tail.split('%').skip(1) {
+            let [hi, lo, ..] = escape.as_bytes() else {
+                return Err(refuse(UrlWhy::Forbidden));
+            };
+            let (Some(hi), Some(lo)) = (char::from(*hi).to_digit(16), char::from(*lo).to_digit(16)) else {
+                return Err(refuse(UrlWhy::Forbidden));
+            };
+            let octet = hi * 16 + lo;
+            if matches!(octet, 0..=31 | 127) || octet == u32::from(b'\\') {
+                return Err(refuse(UrlWhy::Forbidden));
+            }
+        }
+        // The suffix begins and ends at UTF-8 boundaries in raw, including for opaque URLs.
+        let start = raw.len() - tail.len();
+        let tail = tail.split_once('#').map_or(tail, |(target, _)| target);
+        let target = if tail.is_empty() {
+            Target::Root
+        } else if authority.is_none() || tail.starts_with('/') {
+            Target::InRaw(start..start + tail.len())
+        } else {
+            // alloc: only a query immediately after an authority needs an inserted slash.
+            let mut path = String::with_capacity((1 + tail.len()).min(4096));
+            path.push('/');
+            path.push_str(tail);
+            Target::WithSlash(Arc::new(path))
         };
         // alloc: once per name, its text.
         Ok(Url { raw: Arc::from(raw), scheme, origin, target })
@@ -269,12 +335,78 @@ impl Url {
         self.origin.as_ref()
     }
 
-    /// Its path and query, `/` when it has none.
+    /// Its path and query, `/` when it has none. Dot segments and percent escapes
+    /// retain their original spelling. This is not a normalized path for access checks.
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn target(&self) -> &str {
-        &self.target
+        match &self.target {
+            Target::Root => "/",
+            // Only parse constructs these ranges, at UTF-8 boundaries in this immutable URL.
+            Target::InRaw(range) => self.raw.get(range.clone()).unwrap_or_default(),
+            Target::WithSlash(path) => path.as_str(),
+        }
+    }
+
+    /// Resolve literal and percent-encoded dot segments in an absolute path, stopping
+    /// at the root. Preserve repeated slashes, escaped separators and the entire query.
+    /// Opaque targets pass through. The result is a target within the same origin,
+    /// never a URL reference to resolve against another base.
+    pub fn normalized_target(&self) -> Cow<'_, str> {
+        let target = self.target();
+        let (path, query) = target.split_once('?').map_or((target, None), |(p, q)| (p, Some(q)));
+        let Some(rest) = path.strip_prefix('/') else {
+            return Cow::Borrowed(target);
+        };
+        if !rest.split('/').any(|segment| dot_segment(segment).is_some()) {
+            return Cow::Borrowed(target);
+        }
+        // alloc: every slash and segment comes from the bounded target. Each popped
+        // character is discarded once, even for a long run of parent segments.
+        let mut result = String::with_capacity(target.len());
+        let mut segments = rest.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            if let Some(dot) = dot_segment(segment) {
+                if dot == Dot::Parent {
+                    while let Some(ch) = result.pop() {
+                        if ch == '/' {
+                            break;
+                        }
+                    }
+                }
+                if segments.peek().is_none() {
+                    result.push('/');
+                }
+            } else {
+                result.push('/');
+                result.push_str(segment);
+            }
+        }
+        if let Some(query) = query {
+            result.push('?');
+            result.push_str(query);
+        }
+        Cow::Owned(result)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Dot {
+    Current,
+    Parent,
+}
+
+#[blaze::pure]
+fn dot_segment(segment: &str) -> Option<Dot> {
+    fn after_dot(text: &str) -> Option<&str> {
+        text.strip_prefix('.').or_else(|| text.strip_prefix("%2e")).or_else(|| text.strip_prefix("%2E"))
+    }
+    let rest = after_dot(segment)?;
+    if rest.is_empty() {
+        Some(Dot::Current)
+    } else {
+        after_dot(rest).filter(|tail| tail.is_empty()).map(|_| Dot::Parent)
     }
 }
 

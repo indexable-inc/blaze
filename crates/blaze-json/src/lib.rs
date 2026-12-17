@@ -1,7 +1,7 @@
 //! JSON (RFC 8259) as one format over [`blaze_data::Value`], in place of `serde_json`.
 //!
-//! - [`Reader`]: bytes to [`Event`]s, a pull state machine that allocates nothing; strings come
-//!   back as [`Str`]s borrowed from the text, decoded only when asked.
+//! - [`Reader`]: bytes to [`Event`]s, allocating only for nesting past 1024 levels. Strings
+//!   come back as [`Str`]s borrowed from the text, decoded only when asked.
 //! - [`read_in`]: bytes to a [`Value`](blaze_data::Value), over the reader.
 //! - [`write_into`] / [`to_string_in`]: a `Value` to text; [`Writer`]: events to text.
 //! - [`from_slice`] / [`to_string`] (and their `_in` forms): bytes straight to a
@@ -34,9 +34,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 mod plant;
@@ -55,7 +52,7 @@ pub use tree::read_in;
 pub use typed::{FromJsonError, from_slice, from_slice_in, to_string, to_string_of_in, to_string_pretty};
 pub use write::{
     BytesAs, KeyOrder, Style, StreamError, StreamWhat, Unwritable, WriteError, WriteOptions, Writer, to_string_in,
-    write_into, write_into_planted,
+    to_string_planted, write_into,
 };
 
 /// What to do with a key an object already has.
@@ -218,9 +215,9 @@ impl core::error::Error for Error {}
 /// The 1-based line and column of byte `at` in `text`: lines end at `\n`, and a column counts
 /// characters (bytes that do not continue a UTF-8 sequence).
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
-    let before = &text[..at.min(text.len())];
+    let before = text.get(..at).unwrap_or(text);
     let line_start = blaze_memchr::simd::rfind_byte(before, b'\n').map_or(0, |i| i + 1);
     let line = 1 + blaze_memchr::simd::count_newlines(before);
-    let col = 1 + before[line_start..].iter().filter(|&&b| b & 0xC0 != 0x80).count();
+    let col = 1 + before.iter().skip(line_start).filter(|&&b| b & 0xC0 != 0x80).count();
     (line, col)
 }

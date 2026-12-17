@@ -103,7 +103,7 @@ impl Cond {
 
     #[inline]
     const fn neg_if(self, neg: bool) -> Cond {
-        Cond(self.0 ^ neg as u32)
+        if neg { self.not() } else { self }
     }
 
     #[inline]
@@ -394,36 +394,55 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The variable `var`'s condition: true where it is set.
     pub fn var(&mut self, arena: Arena<'a>, var: Var) -> Result<Cond, CondError> {
-        if var.0 >= self.vars {
-            return Err(CondError::UnknownVar { var: var.0, vars: self.vars });
-        }
         self.mk(arena, var.0, Cond::FALSE, Cond::TRUE)
     }
 
     /// The variable a condition tests first, `None` for a constant.
     pub fn top(&self, f: Cond) -> Option<Var> {
-        let v = self.node[idx(f.node())].var;
+        let v = self.node.get(idx(f.node()))?.var;
         (v != TERMINAL).then_some(Var(v))
+    }
+
+    // A caller can pass an edge from a different diagram. Validate roots
+    // before walking them. Children are local indices established by mk.
+    #[inline]
+    pub(crate) fn check_edge(&self, f: Cond) -> Result<(), CondError> {
+        let at = idx(f.node());
+        if at >= self.node.len() {
+            return Err(CondError::MalformedExpr { at });
+        }
+        Ok(())
     }
 
     #[inline]
     fn level(&self, f: Cond) -> u16 {
-        self.node[idx(f.node())].var
+        self.top(f).map_or(TERMINAL, |v| v.index())
     }
 
     /// The cofactors of `f` by `v`, `(low, high)`, when `f` tests `v` first; else `f` twice.
     #[inline]
-    fn cof(&self, f: Cond, v: u16) -> (Cond, Cond) {
-        let n = self.node[idx(f.node())];
+    pub(crate) fn cofactors(&self, f: Cond, v: u16) -> Result<(Cond, Cond), CondError> {
+        let n = self.read_node(f.node())?;
         if n.var != v {
-            return (f, f);
+            return Ok((f, f));
         }
         let c = f.0 & 1;
-        (Cond(n.low ^ c), Cond(n.high ^ c))
+        Ok((Cond(n.low ^ c), Cond(n.high ^ c)))
+    }
+
+    #[inline]
+    fn read_node(&self, n: u32) -> Result<Node, CondError> {
+        let at = idx(n);
+        self.node.get(at).copied().ok_or(CondError::MalformedExpr { at })
     }
 
     /// The node `(var, low, high)`, made or found: reduced, its high edge regular.
     pub(crate) fn mk(&mut self, arena: Arena<'a>, var: u16, low: Cond, high: Cond) -> Result<Cond, CondError> {
+        // Imports and target cubes construct nodes directly. Every node must
+        // fit this diagram's support bitmap and model-counting domain.
+        if var >= self.vars {
+            return Err(CondError::UnknownVar { var, vars: self.vars });
+        }
         if low == high {
             return Ok(low);
         }
@@ -437,13 +456,13 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         let tag = hash & 0xFFFF_FFFF_0000_0000;
         let mut at = hash.truncate_to::<usize>() & mask;
         loop {
-            let slot = self.unique[at];
+            let &slot = self.unique.get(at).ok_or(CondError::MalformedExpr { at })?;
             if slot == 0 {
                 break;
             }
             if slot & 0xFFFF_FFFF_0000_0000 == tag {
                 let n = slot.truncate_to::<u32>();
-                let node = self.node[idx(n)];
+                let node = self.read_node(n)?;
                 if node.var == var && node.low == low.0 && node.high == high.0 {
                     return Ok(Cond(n << 1).neg_if(neg));
                 }
@@ -465,7 +484,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                 return Err(error);
             }
         } else {
-            self.unique[at] = slot_of(hash, n32);
+            *self.unique.get_mut(at).ok_or(CondError::MalformedExpr { at })? = slot_of(hash, n32);
         }
         Ok(Cond(n32 << 1).neg_if(neg))
     }
@@ -482,10 +501,14 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         for (n, node) in self.node.iter().enumerate().skip(1) {
             let hash = hash64(u32::from(node.var), node.low, node.high);
             let mut at = hash.truncate_to::<usize>() & mask;
-            while table[at] != 0 {
+            loop {
+                let slot = table.get_mut(at).ok_or(CondError::MalformedExpr { at })?;
+                if *slot == 0 {
+                    *slot = slot_of(hash, n.narrow_or_stop::<u32>());
+                    break;
+                }
                 at = (at + 1) & mask;
             }
-            table[at] = slot_of(hash, n.narrow_or_stop::<u32>());
         }
         replace_linear(&mut self.unique, LinearGuard::dismiss(table)).drop_in_bump();
         Ok(())
@@ -493,14 +516,15 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     #[inline]
     fn cache_get(&self, a: u32, b: u32, c: u32) -> Option<Cond> {
-        let e = &self.cache[hash3(a, b, c) & self.cache_mask];
+        let e = self.cache.get(hash3(a, b, c) & self.cache_mask)?;
         (e.a == a && e.b == b && e.c == c).then_some(Cond(e.r))
     }
 
     #[inline]
-    fn cache_put(&mut self, a: u32, b: u32, c: u32, r: Cond) {
+    fn cache_put(&mut self, a: u32, b: u32, c: u32, r: Cond) -> Result<(), CondError> {
         let at = hash3(a, b, c) & self.cache_mask;
-        self.cache[at] = Entry { a, b, c, r: r.0 };
+        *self.cache.get_mut(at).ok_or(CondError::MalformedExpr { at })? = Entry { a, b, c, r: r.0 };
+        Ok(())
     }
 
     /// `ite`'s cache key for `h`: the whole of it, or nothing under the planted bug.
@@ -509,9 +533,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         if self.plant.has(CondPlant::IteCacheSkipsElse) { 0 } else { h.0 }
     }
 
-    fn result(&mut self) -> Cond {
-        let Some(r) = self.results.pop() else { unreachable!("a join's operands are on the result stack") };
-        r
+    fn result(&mut self) -> Result<Cond, CondError> {
+        self.results.pop().ok_or(CondError::MalformedExpr { at: self.frames.len() })
     }
 
     /// Runs the machine from `first` to its one result.
@@ -525,26 +548,26 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     Norm::Done(r) => spush(arena, &mut self.results, r)?,
                     Norm::Go { f, g, h, neg } => {
                         if let Some(r) = self.cache_get(f.0, g.0, self.ite_key(h)) {
-                            self.stats.hits += 1;
+                            self.stats.hits = self.stats.hits.saturating_add(1);
                             spush(arena, &mut self.results, r.neg_if(neg))?;
                             continue;
                         }
-                        self.stats.steps += 1;
+                        self.stats.steps = self.stats.steps.saturating_add(1);
                         let var = self.level(f).min(self.level(g)).min(self.level(h));
-                        let (f0, f1) = self.cof(f, var);
-                        let (g0, g1) = self.cof(g, var);
-                        let (h0, h1) = self.cof(h, var);
+                        let (f0, f1) = self.cofactors(f, var)?;
+                        let (g0, g1) = self.cofactors(g, var)?;
+                        let (h0, h1) = self.cofactors(h, var)?;
                         spush(arena, &mut self.frames, Frame::IteJoin { f, g, h, var, neg })?;
                         spush(arena, &mut self.frames, Frame::Ite(f1, g1, h1))?;
                         spush(arena, &mut self.frames, Frame::Ite(f0, g0, h0))?;
                     }
                 },
                 Frame::IteJoin { f, g, h, var, neg } => {
-                    let high = self.result();
-                    let low = self.result();
+                    let high = self.result()?;
+                    let low = self.result()?;
                     let r = self.mk(arena, var, low, high)?;
                     let key = self.ite_key(h);
-                    self.cache_put(f.0, g.0, key, r);
+                    self.cache_put(f.0, g.0, key, r)?;
                     spush(arena, &mut self.results, r.neg_if(neg))?;
                 }
                 Frame::Restrict { f, var, value } => {
@@ -552,7 +575,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     if f.is_const() || top > var {
                         spush(arena, &mut self.results, f)?;
                     } else if top == var {
-                        let (low, high) = self.cof(f, var);
+                        let (low, high) = self.cofactors(f, var)?;
                         let take = value != self.plant.has(CondPlant::RestrictWrongBranch);
                         spush(arena, &mut self.results, if take { high } else { low })?;
                     } else {
@@ -560,22 +583,22 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                         let f = f.regular();
                         let key = u32::from(var) << 1 | u32::from(value);
                         if let Some(r) = self.cache_get(f.0, key, OP_RESTRICT) {
-                            self.stats.hits += 1;
+                            self.stats.hits = self.stats.hits.saturating_add(1);
                             spush(arena, &mut self.results, r.neg_if(neg))?;
                             continue;
                         }
-                        self.stats.steps += 1;
-                        let (low, high) = self.cof(f, top);
+                        self.stats.steps = self.stats.steps.saturating_add(1);
+                        let (low, high) = self.cofactors(f, top)?;
                         spush(arena, &mut self.frames, Frame::RestrictJoin { f, key, var: top, neg })?;
                         spush(arena, &mut self.frames, Frame::Restrict { f: high, var, value })?;
                         spush(arena, &mut self.frames, Frame::Restrict { f: low, var, value })?;
                     }
                 }
                 Frame::RestrictJoin { f, key, var, neg } => {
-                    let high = self.result();
-                    let low = self.result();
+                    let high = self.result()?;
+                    let low = self.result()?;
                     let r = self.mk(arena, var, low, high)?;
-                    self.cache_put(f.0, key, OP_RESTRICT, r);
+                    self.cache_put(f.0, key, OP_RESTRICT, r)?;
                     spush(arena, &mut self.results, r.neg_if(neg))?;
                 }
                 Frame::Exists { f, mut cube } => {
@@ -586,49 +609,52 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     let top = self.level(f);
                     // Variables of the cube before `f`'s first are not in `f`.
                     while !cube.is_true() && self.level(cube) < top {
-                        cube = Cond(self.node[idx(cube.node())].high);
+                        cube = Cond(self.read_node(cube.node())?.high);
                     }
                     if cube.is_true() {
                         spush(arena, &mut self.results, f)?;
                         continue;
                     }
                     if let Some(r) = self.cache_get(f.0, cube.0, OP_EXISTS) {
-                        self.stats.hits += 1;
+                        self.stats.hits = self.stats.hits.saturating_add(1);
                         spush(arena, &mut self.results, r)?;
                         continue;
                     }
-                    self.stats.steps += 1;
-                    let (low, high) = self.cof(f, top);
+                    self.stats.steps = self.stats.steps.saturating_add(1);
+                    let (low, high) = self.cofactors(f, top)?;
                     let quantify = self.level(cube) == top;
-                    let rest = if quantify { Cond(self.node[idx(cube.node())].high) } else { cube };
+                    let rest = if quantify { Cond(self.read_node(cube.node())?.high) } else { cube };
                     spush(arena, &mut self.frames, Frame::ExistsJoin { f, cube, var: top, quantify })?;
                     spush(arena, &mut self.frames, Frame::Exists { f: high, cube: rest })?;
                     spush(arena, &mut self.frames, Frame::Exists { f: low, cube: rest })?;
                 }
                 Frame::ExistsJoin { f, cube, var, quantify } => {
-                    let high = self.result();
-                    let low = self.result();
+                    let high = self.result()?;
+                    let low = self.result()?;
                     if quantify {
                         spush(arena, &mut self.frames, Frame::ExistsDone { f, cube })?;
                         spush(arena, &mut self.frames, Frame::Ite(low, Cond::TRUE, high))?;
                     } else {
                         let r = self.mk(arena, var, low, high)?;
-                        self.cache_put(f.0, cube.0, OP_EXISTS, r);
+                        self.cache_put(f.0, cube.0, OP_EXISTS, r)?;
                         spush(arena, &mut self.results, r)?;
                     }
                 }
                 Frame::ExistsDone { f, cube } => {
-                    let r = self.result();
-                    self.cache_put(f.0, cube.0, OP_EXISTS, r);
+                    let r = self.result()?;
+                    self.cache_put(f.0, cube.0, OP_EXISTS, r)?;
                     spush(arena, &mut self.results, r)?;
                 }
             }
         }
-        Ok(self.result())
+        self.result()
     }
 
     /// `if f { g } else { h }`.
     pub fn ite(&mut self, arena: Arena<'a>, f: Cond, g: Cond, h: Cond) -> Result<Cond, CondError> {
+        self.check_edge(f)?;
+        self.check_edge(g)?;
+        self.check_edge(h)?;
         match normalize(f, g, h) {
             Norm::Done(r) => Ok(r),
             Norm::Go { .. } => self.run(arena, Frame::Ite(f, g, h)),
@@ -658,12 +684,14 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// first pair both satisfy, makes no node, and caches each pair it proves disjoint. Its
     /// stack of pairs may grow, so it takes the arena too.
     pub fn disjoint(&mut self, arena: Arena<'a>, a: Cond, b: Cond) -> Result<bool, CondError> {
+        self.check_edge(a)?;
+        self.check_edge(b)?;
         self.pairs.clear();
         spush(arena, &mut self.pairs, (a, b, false))?;
         while let Some((f, g, done)) = self.pairs.pop() {
             let (f, g) = if f <= g { (f, g) } else { (g, f) };
             if done {
-                self.cache_put(f.0, g.0, OP_DISJOINT, Cond::TRUE);
+                self.cache_put(f.0, g.0, OP_DISJOINT, Cond::TRUE)?;
                 continue;
             }
             if f.is_false() || g.is_false() || f == g.not() {
@@ -675,13 +703,13 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                 return Ok(false);
             }
             if self.cache_get(f.0, g.0, OP_DISJOINT).is_some() {
-                self.stats.hits += 1;
+                self.stats.hits = self.stats.hits.saturating_add(1);
                 continue;
             }
-            self.stats.steps += 1;
+            self.stats.steps = self.stats.steps.saturating_add(1);
             let var = self.level(f).min(self.level(g));
-            let (f0, f1) = self.cof(f, var);
-            let (g0, g1) = self.cof(g, var);
+            let (f0, f1) = self.cofactors(f, var)?;
+            let (g0, g1) = self.cofactors(g, var)?;
             spush(arena, &mut self.pairs, (f, g, true))?;
             spush(arena, &mut self.pairs, (f1, g1, false))?;
             spush(arena, &mut self.pairs, (f0, g0, false))?;
@@ -691,6 +719,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// `f` with `var` fixed at `value`.
     pub fn restrict(&mut self, arena: Arena<'a>, f: Cond, var: Var, value: bool) -> Result<Cond, CondError> {
+        self.check_edge(f)?;
         if var.0 >= self.vars {
             return Err(CondError::UnknownVar { var: var.0, vars: self.vars });
         }
@@ -699,16 +728,31 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The conjunction of `vars`, each positive: what [`exists`](Bdd::exists) quantifies by.
     pub fn cube(&mut self, arena: Arena<'a>, vars: &[Var]) -> Result<Cond, CondError> {
-        let mut acc = Cond::TRUE;
+        // Reuse the traversal scratch. Conjoining ascending variables one
+        // at a time would intern every prefix of the final chain.
+        self.order.clear();
         for &v in vars {
-            let x = self.var(arena, v)?;
-            acc = self.and(arena, acc, x)?;
+            if v.0 >= self.vars {
+                return Err(CondError::UnknownVar { var: v.0, vars: self.vars });
+            }
+            spush(arena, &mut self.order, u32::from(v.0))?;
+        }
+        self.order.as_mut_slice().sort_unstable();
+        let mut acc = Cond::TRUE;
+        let mut previous = TERMINAL;
+        while let Some(index) = self.order.pop() {
+            let var = index.narrow_or_stop::<u16>();
+            if var != previous {
+                acc = self.mk(arena, var, Cond::FALSE, acc)?;
+                previous = var;
+            }
         }
         Ok(acc)
     }
 
     /// `f` with each of `vars` quantified away: true where some value of them makes `f` true.
     pub fn exists(&mut self, arena: Arena<'a>, f: Cond, vars: &[Var]) -> Result<Cond, CondError> {
+        self.check_edge(f)?;
         let cube = self.cube(arena, vars)?;
         self.run(arena, Frame::Exists { f, cube })
     }
@@ -719,7 +763,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         while !e.is_const() {
             let n = idx(e.node());
             let c = e.0 & 1;
-            let node = self.node[n];
+            let Some(node) = self.node.get(n) else { return false };
             e = Cond(if value(Var(node.var)) { node.high } else { node.low } ^ c);
         }
         e.is_true()
@@ -750,6 +794,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// parents, each once, in the one order of a depth-first walk that takes the low edge first;
     /// `slot` of each is its place in `order`, from 1. The canonical order of the portable form.
     pub(crate) fn post_order(&mut self, arena: Arena<'a>, root: Cond) -> Result<(), CondError> {
+        self.check_edge(root)?;
         self.begin(arena)?;
         self.order.clear();
         self.walk.clear();
@@ -760,35 +805,40 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             let at = idx(n);
             if done {
                 spush(arena, &mut self.order, n)?;
-                self.slot[at] = self.order.len().narrow_or_stop::<u32>();
+                *self.slot.get_mut(at).ok_or(CondError::MalformedExpr { at })? = self.order.len().narrow_or_stop::<u32>();
                 continue;
             }
-            if self.stamp[at] == self.epoch {
+            let stamp = self.stamp.get_mut(at).ok_or(CondError::MalformedExpr { at })?;
+            if *stamp == self.epoch {
                 continue;
             }
-            self.stamp[at] = self.epoch;
+            *stamp = self.epoch;
             spush(arena, &mut self.walk, (n, true))?;
-            let (low, high) = (self.node[at].low >> 1, self.node[at].high >> 1);
-            if high != 0 && self.stamp[idx(high)] != self.epoch {
-                spush(arena, &mut self.walk, (high, false))?;
-            }
-            if low != 0 && self.stamp[idx(low)] != self.epoch {
-                spush(arena, &mut self.walk, (low, false))?;
+            let node = self.read_node(n)?;
+            for child in [node.high >> 1, node.low >> 1] {
+                let at = idx(child);
+                if child != 0 && *self.stamp.get(at).ok_or(CondError::MalformedExpr { at })? != self.epoch {
+                    spush(arena, &mut self.walk, (child, false))?;
+                }
             }
         }
         Ok(())
     }
 
     /// The node `n`'s variable and edges, for the portable form.
-    pub(crate) fn node_of(&self, n: u32) -> (u16, Cond, Cond) {
-        let at = idx(n);
-        let node = self.node[at];
-        (node.var, Cond(node.low), Cond(node.high))
+    pub(crate) fn node_of(&self, n: u32) -> Result<(u16, Cond, Cond), CondError> {
+        let node = self.read_node(n)?;
+        Ok((node.var, Cond(node.low), Cond(node.high)))
     }
 
     /// Edge `e` with its node renamed to its traversal slot: what a row refers to.
-    pub(crate) fn slot_ref(&self, e: Cond) -> u32 {
-        if e.node() == 0 { e.0 } else { self.slot[idx(e.node())] << 1 | (e.0 & 1) }
+    pub(crate) fn slot_ref(&self, e: Cond) -> Result<u32, CondError> {
+        if e.node() == 0 {
+            return Ok(e.0);
+        }
+        let at = idx(e.node());
+        let &slot = self.slot.get(at).ok_or(CondError::MalformedExpr { at })?;
+        Ok(slot << 1 | (e.0 & 1))
     }
 
     /// The node an edge points at.
@@ -803,14 +853,15 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     {
         out.clear();
         self.post_order(arena, f)?;
-        let words = idx(u32::from(self.vars)).div_ceil(64);
+        let words = idx((u32::from(self.vars) + 63) / 64);
         let mut seen = LinearGuard::new(
             CompactVec::try_from_elem(0u64, words)?,
             move |v: CompactVec<u64>| v.drop_with(alloc),
         );
         for &n in self.order.iter() {
-            let v = self.node[idx(n)].var;
-            seen[usize::from(v / 64)] |= 1 << (v % 64);
+            let v = self.read_node(n)?.var;
+            let word = seen.get_mut(usize::from(v / 64)).ok_or(CondError::UnknownVar { var: v, vars: self.vars })?;
+            *word |= 1 << (v % 64);
         }
         for (w, &bits) in seen.iter().enumerate() {
             let mut bits = bits;
@@ -834,22 +885,30 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         self.counts.clear();
         with alloc = arena.alloc() { crate::reserve(&mut self.counts, self.order.len())? };
         // Models of edge `e` over the variables from its node's on.
-        let from = |bdd: &Self, e: Cond| -> (u128, u32) {
+        let from = |bdd: &Self, e: Cond| -> Result<(u128, u32), CondError> {
             let lvl = u32::from(bdd.level(e)).min(n);
-            let m = if e.node() == 0 { 1 } else { bdd.counts[idx(bdd.slot[idx(e.node())] - 1)] };
+            let m = if e.node() == 0 {
+                1
+            } else {
+                let at = idx(e.node());
+                let row = bdd.slot.get(at).and_then(|slot| slot.checked_sub(1));
+                *row.and_then(|r| bdd.counts.get(idx(r))).ok_or(CondError::MalformedExpr { at })?
+            };
             let m = if e.is_neg() { (1u128 << (n - lvl)) - m } else { m };
-            (m, lvl)
+            Ok((m, lvl))
         };
-        for i in 0..self.order.len() {
-            let at = idx(self.order[i]);
-            let node = self.node[at];
+        for &id in self.order.iter() {
+            let node = self.read_node(id)?;
             let v = u32::from(node.var);
-            let (ml, ll) = from(self, Cond(node.low));
-            let (mh, lh) = from(self, Cond(node.high));
+            let (ml, ll) = from(self, Cond(node.low))?;
+            let (mh, lh) = from(self, Cond(node.high))?;
+            if ll <= v || lh <= v {
+                return Err(CondError::MalformedExpr { at: idx(id) });
+            }
             // Reserved for every row above: this push does not grow.
             spush(arena, &mut self.counts, (ml << (ll - v - 1)) + (mh << (lh - v - 1)))?;
         }
-        let (m, l) = from(self, f);
+        let (m, l) = from(self, f)?;
         Ok(m << l)
     }
 
@@ -870,9 +929,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             return Ok(false);
         }
         while !e.is_const() {
-            let at = idx(e.node());
             let c = e.0 & 1;
-            let node = self.node[at];
+            let node = self.read_node(e.node())?;
             let low = Cond(node.low ^ c);
             let v = Var(node.var);
             let high = low.is_false();
@@ -880,11 +938,6 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             e = if high { Cond(node.high ^ c) } else { low };
         }
         Ok(true)
-    }
-
-    /// The cofactors of `f` by `var`, `(low, high)`, without the cache: for the cover.
-    pub(crate) fn cofactors(&self, f: Cond, var: u16) -> (Cond, Cond) {
-        self.cof(f, var)
     }
 
     /// The first variable of `f`, the constant's after all others: for the cover.

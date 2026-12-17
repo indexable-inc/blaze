@@ -6,7 +6,7 @@
 //! third-party package anywhere in the graph, with no ratchet at all.
 //!
 //! The input is cargo's: `cargo metadata --format-version 1 --offline --locked`, written to a
-//! file by the gate row (tools/gate.txt) and named by the `metadata` field. `--offline` reads the
+//! file by the caller and named by the `metadata` field. `--offline` reads the
 //! local registry cache and never the network; `--locked` makes a Cargo.lock that the manifests
 //! have outgrown a refusal by cargo naming the lock, never a quiet update. This file only reads
 //! the JSON: it starts no cargo itself.
@@ -30,7 +30,7 @@ pub(super) const REACH_DOC: &str = r#"
                             third-party. A
                             pair not in the file is refused with D180's row for the name; a
                             count over the file's is refused; one under it, or a pair gone, asks
-                            for `reach-write` (`just lint-write`). Test-only names (named in a
+                            for `reach-write`. Test-only names (named in a
                             member's dev-dependencies and by no reached crate's normal ones) are
                             held the same way in tools/ratchets/thirdparty-tests.txt, a line
                             `<name><TAB><crate><TAB><why>`, which only a person adds to. The
@@ -112,6 +112,7 @@ struct Kinds {
 /// The resolve: packages by id and each one's edges.
 #[derive(Debug)]
 pub(super) struct Graph {
+    path: String,
     pkgs: BTreeMap<String, Pkg>,
     edges: BTreeMap<String, Vec<(String, Kinds)>>,
     /// The package of the `blaze` bin target.
@@ -133,6 +134,7 @@ pub(super) enum ReachError {
     Binary { path: String, found: usize },
     /// A line of a list is not of its form.
     Line { file: &'static str, line: usize, text: String, what: &'static str },
+    Count { line: usize, text: String, cause: std::num::ParseIntError },
     /// A manifest or config did not read.
     Deps(DepsError),
 }
@@ -149,6 +151,7 @@ impl fmt::Display for ReachError {
             ReachError::Binary { path, found } => {
                 write!(f, "the metadata {path}: {found} packages have a bin target `{BINARY}`, not one (blaze-cli's)")
             }
+            ReachError::Count { line, text, cause } => write!(f, "{RATCHET}:{line}: invalid count in {text:?}: {cause}"),
             ReachError::Line { file, line, text, what } => write!(f, "{file}:{line}: {text:?} is {what}"),
             ReachError::Deps(e) => write!(f, "{e}"),
         }
@@ -181,10 +184,13 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
         let id = string(pkg, "id", path, "string `id`", "a package")?.to_owned();
         let name = string(pkg, "name", path, "string `name`", &id)?.to_owned();
         let version = string(pkg, "version", path, "string `version`", &id)?.to_owned();
-        let source = match field(pkg, "source", path, "`source`", &id)? {
-            Value::Null => None,
-            Value::Text(it) => Some(it.as_str().to_owned()),
-            _ => return Err(ReachError::Shape { path: path.to_owned(), what: "`source` string or null", at: id }),
+        let source = field(pkg, "source", path, "`source`", &id)?;
+        let source = if matches!(source, Value::Null) {
+            None
+        } else {
+            Some(source.as_str().ok_or_else(|| ReachError::Shape {
+                path: path.to_owned(), what: "`source` string or null", at: id.clone(),
+            })?.to_owned())
         };
         let manifest = string(pkg, "manifest_path", path, "string `manifest_path`", &id)?.replace('\\', "/");
         let vendor = source.is_none() && manifest.contains("/vendor/");
@@ -194,7 +200,9 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
                 binaries.push(id.clone());
             }
         }
-        pkgs.insert(id, Pkg { name, version, source, vendor, member: false });
+        if pkgs.insert(id.clone(), Pkg { name, version, source, vendor, member: false }).is_some() {
+            return Err(ReachError::Shape { path: path.to_owned(), what: "unique package id", at: id });
+        }
     }
     for member in array(&doc, "workspace_members", path, "`workspace_members` array", "the top level")? {
         let id = member.as_str().ok_or_else(|| ReachError::Shape { path: path.to_owned(), what: "string id", at: "`workspace_members`".to_owned() })?;
@@ -216,19 +224,29 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
             }
             let mut kinds = Kinds::default();
             for kind in array(dep, "dep_kinds", path, "`dep_kinds` array", id)? {
-                match field(kind, "kind", path, "`kind`", id)? {
-                    Value::Null => kinds.built = true,
-                    Value::Text(it) if it.as_str() == "build" => kinds.built = true,
-                    Value::Text(it) if it.as_str() == "dev" => kinds.dev = true,
-                    _ => return Err(ReachError::Shape { path: path.to_owned(), what: "`kind` of null, \"build\" or \"dev\"", at: id.to_owned() }),
+                let value = field(kind, "kind", path, "`kind`", id)?;
+                if matches!(value, Value::Null) || value.as_str() == Some("build") {
+                    kinds.built = true;
+                } else if value.as_str() == Some("dev") {
+                    kinds.dev = true;
+                } else {
+                    return Err(ReachError::Shape { path: path.to_owned(), what: "`kind` of null, \"build\" or \"dev\"", at: id.to_owned() });
                 }
+            }
+            if !kinds.built && !kinds.dev {
+                return Err(ReachError::Shape { path: path.to_owned(), what: "nonempty dep_kinds", at: id.to_owned() });
             }
             out.push((to.to_owned(), kinds));
         }
-        edges.insert(id.to_owned(), out);
+        if edges.insert(id.to_owned(), out).is_some() {
+            return Err(ReachError::Shape { path: path.to_owned(), what: "unique resolve node", at: id.to_owned() });
+        }
+    }
+    if let Some(id) = pkgs.keys().find(|id| !edges.contains_key(*id)) {
+        return Err(ReachError::Shape { path: path.to_owned(), what: "resolve node for package", at: id.clone() });
     }
     match binaries.as_slice() {
-        [one] => Ok(Graph { binary: one.clone(), pkgs, edges }),
+        [one] => Ok(Graph { path: path.to_owned(), binary: one.clone(), pkgs, edges }),
         _ => Err(ReachError::Binary { path: path.to_owned(), found: binaries.len() }),
     }
 }
@@ -253,6 +271,10 @@ pub(super) struct Reach {
 }
 
 impl Graph {
+    fn package(&self, id: &str) -> Result<&Pkg, ReachError> {
+        self.pkgs.get(id).ok_or_else(|| ReachError::UnknownId { path: self.path.clone(), id: id.to_owned() })
+    }
+
     /// Whether `pkg` counts as third-party: from a source, or under vendor/ and not in `kept`.
     fn third(&self, pkg: &Pkg, kept: &BTreeSet<String>) -> bool {
         pkg.source.is_some() || (pkg.vendor && !kept.contains(&pkg.name))
@@ -260,21 +282,21 @@ impl Graph {
 
     /// The ids reached from `starts` (themselves included) over built edges, and dev edges when
     /// `dev`, never entering a package `skip` says.
-    fn walk<'g>(&'g self, starts: impl Iterator<Item = &'g str>, dev: bool, skip: &dyn Fn(&Pkg) -> bool) -> BTreeSet<&'g str> {
-        let mut seen = BTreeSet::new();
-        let mut todo: Vec<&str> = starts.filter(|id| self.pkgs.get(*id).is_some_and(|p| !skip(p))).collect();
+    fn walk<'g>(&'g self, starts: impl Iterator<Item = &'g str>, dev: bool, skip: &dyn Fn(&Pkg) -> bool) -> Result<BTreeMap<&'g str, &'g Pkg>, ReachError> {
+        let mut seen = BTreeMap::new();
+        let mut todo: Vec<&str> = starts.collect();
         while let Some(id) = todo.pop() {
-            if !seen.insert(id) {
+            let pkg = self.package(id)?;
+            if skip(pkg) || seen.insert(id, pkg).is_some() {
                 continue;
             }
             for (to, kinds) in self.edges.get(id).into_iter().flatten() {
-                let pkg = &self.pkgs[to];
-                if (kinds.built || (dev && kinds.dev)) && !skip(pkg) && !seen.contains(to.as_str()) {
+                if (kinds.built || (dev && kinds.dev)) && !seen.contains_key(to.as_str()) {
                     todo.push(to);
                 }
             }
         }
-        seen
+        Ok(seen)
     }
 
     fn members(&self) -> impl Iterator<Item = &str> {
@@ -282,19 +304,18 @@ impl Graph {
     }
 
     /// The numbers, with `kept` the vendored packages vendored.txt names.
-    fn reach(&self, kept: &BTreeSet<String>) -> Reach {
+    fn reach(&self, kept: &BTreeSet<String>) -> Result<Reach, ReachError> {
         let none = |_: &Pkg| false;
-        let from_binary = self.walk([self.binary.as_str()].into_iter(), false, &none);
-        let all = self.walk(self.members(), true, &none);
-        let sourced = |ids: &BTreeSet<&str>| ids.iter().filter(|id| self.pkgs[**id].source.is_some()).count();
+        let from_binary = self.walk([self.binary.as_str()].into_iter(), false, &none)?;
+        let all = self.walk(self.members(), true, &none)?;
+        let sourced = |pkgs: &BTreeMap<&str, &Pkg>| pkgs.values().filter(|p| p.source.is_some()).count();
         let mut pairs = BTreeSet::new();
-        for id in &from_binary {
-            let pkg = &self.pkgs[*id];
+        for (id, pkg) in &from_binary {
             if self.third(pkg, kept) || pkg.vendor {
                 continue;
             }
             for (to, kinds) in self.edges.get(*id).into_iter().flatten() {
-                let dep = &self.pkgs[to];
+                let dep = self.package(to)?;
                 if kinds.built && self.third(dep, kept) {
                     pairs.insert((pkg.name.clone(), dep.name.clone()));
                 }
@@ -303,62 +324,64 @@ impl Graph {
         let named: BTreeSet<&str> = pairs.iter().map(|(_, name)| name.as_str()).collect();
         let mut tests = BTreeSet::new();
         for id in self.members() {
-            let pkg = &self.pkgs[id];
+            let pkg = self.package(id)?;
             for (to, kinds) in self.edges.get(id).into_iter().flatten() {
-                let dep = &self.pkgs[to];
+                let dep = self.package(to)?;
                 if kinds.dev && self.third(dep, kept) && !named.contains(dep.name.as_str()) {
                     tests.insert((dep.name.clone(), pkg.name.clone()));
                 }
             }
         }
-        Reach {
+        Ok(Reach {
             reached: sourced(&from_binary),
             with_tests: sourced(&all),
             pairs,
             tests,
-            ours: from_binary.iter().filter(|id| { let p = &self.pkgs[**id]; p.source.is_none() && !p.vendor }).count(),
-            vendored: from_binary.iter().filter(|id| self.pkgs[**id].vendor).count(),
-        }
+            ours: from_binary.values().filter(|p| p.source.is_none() && !p.vendor).count(),
+            vendored: from_binary.values().filter(|p| p.vendor).count(),
+        })
     }
 
     /// Per name the reached crates name: the crates, the closure and the exclusive closure.
-    fn table(&self, kept: &BTreeSet<String>, now: &Reach) -> Vec<(String, Vec<String>, usize, usize)> {
+    fn table(&self, kept: &BTreeSet<String>, now: &Reach) -> Result<Vec<(String, Vec<String>, usize, usize)>, ReachError> {
         let none = |_: &Pkg| false;
         let mut by: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for (krate, name) in &now.pairs {
             by.entry(name.as_str()).or_default().push(krate.clone());
         }
-        let from_binary = self.walk([self.binary.as_str()].into_iter(), false, &none);
+        let from_binary = self.walk([self.binary.as_str()].into_iter(), false, &none)?;
         let mut out = Vec::new();
         for (name, crates) in by {
             let of_name = |p: &Pkg| p.name == name;
-            let starts = from_binary.iter().copied().filter(|id| of_name(&self.pkgs[*id]));
-            let closure: BTreeSet<&str> = self.walk(starts, false, &none).into_iter().filter(|id| self.third(&self.pkgs[*id], kept)).collect();
-            let without = self.walk([self.binary.as_str()].into_iter(), false, &of_name);
-            let exclusive = closure.iter().filter(|id| !without.contains(**id)).count();
+            let starts = from_binary.iter().filter_map(|(&id, pkg)| of_name(pkg).then_some(id));
+            let mut closure = self.walk(starts, false, &none)?;
+            closure.retain(|_, pkg| self.third(pkg, kept));
+            let without = self.walk([self.binary.as_str()].into_iter(), false, &of_name)?;
+            let exclusive = closure.keys().filter(|id| !without.contains_key(**id)).count();
             out.push((name.to_owned(), crates, closure.len(), exclusive));
         }
-        out
+        Ok(out)
     }
 
     /// Every third-party package in the graph, with the crates of ours naming it: the end
     /// state's refusals.
-    fn every_third(&self, kept: &BTreeSet<String>) -> Vec<Finding> {
+    fn every_third(&self, kept: &BTreeSet<String>) -> Result<Vec<Finding>, ReachError> {
         let mut out = Vec::new();
         for (id, pkg) in &self.pkgs {
             if !self.third(pkg, kept) {
                 continue;
             }
-            let by: BTreeSet<String> = self
-                .edges
-                .iter()
-                .filter(|(from, deps)| !self.third(&self.pkgs[*from], kept) && !self.pkgs[*from].vendor && deps.iter().any(|(to, _)| to == id))
-                .map(|(from, _)| self.pkgs[from].name.clone())
-                .collect();
+            let mut by = BTreeSet::new();
+            for (from, deps) in &self.edges {
+                let parent = self.package(from)?;
+                if !self.third(parent, kept) && !parent.vendor && deps.iter().any(|(to, _)| to == id) {
+                    by.insert(parent.name.clone());
+                }
+            }
             let from = pkg.source.clone().unwrap_or_else(|| "vendor/".to_owned());
             out.push(Finding::ThirdParty { name: pkg.name.clone(), version: pkg.version.clone(), from, by: by.into_iter().collect() });
         }
-        out
+        Ok(out)
     }
 }
 
@@ -392,7 +415,7 @@ pub(super) fn parse_held(text: &str) -> Result<Held, ReachError> {
     for (line, raw, fields) in rows(text) {
         let [first, second] = fields.as_slice() else { return Err(bad(line, raw, "not two fields split by a tab")) };
         if first.starts_with('(') {
-            let n: usize = second.parse().map_err(|_| bad(line, raw, "a count line whose count is no whole number"))?;
+            let n: usize = second.parse().map_err(|cause| ReachError::Count { line, text: raw.to_owned(), cause })?;
             let slot = match *first {
                 REACHED => &mut reached,
                 WITH_TESTS => &mut with_tests,
@@ -405,11 +428,10 @@ pub(super) fn parse_held(text: &str) -> Result<Held, ReachError> {
             return Err(bad(line, raw, "an empty or repeated pair"));
         }
     }
-    let empty = pairs.is_empty() && reached.is_none() && with_tests.is_none();
     match (reached, with_tests) {
         (Some(reached), Some(with_tests)) => Ok(Held { reached, with_tests, pairs }),
-        _ if empty => Ok(Held::default()),
-        _ => Err(bad(0, "", "a list without both count lines (`(reached)` and `(with tests)`)")),
+        (None, None) if pairs.is_empty() => Ok(Held::default()),
+        (None, _) | (Some(_), None) => Err(bad(0, "", "a list without both count lines (`(reached)` and `(with tests)`)")),
     }
 }
 
@@ -431,10 +453,10 @@ const HELD_HEADER: &str = "# The third-party packages the `blaze` binary reaches
                            # Target 0. `(reached)`: packages with a source (registry or git) reached from blaze-cli's\n\
                            # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev\n\
                            # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours\n\
-                           # names directly (packages under vendor/ count as third-party). Only falls: `just lint-write`\n\
+                           # names directly (packages under vendor/ count as third-party). Only falls: `reach-write`\n\
                            # lowers it; a new pair or a higher count is refused.\n\
                            # Empty or absent, the gate refuses every third-party package outright. Checked by\n\
-                           # scripts/src/bin/thirdparty.rs (`reach-check`), a row of tools/gate.txt.\n";
+                           # scripts/src/bin/thirdparty.rs (`reach-check`).\n";
 
 const TESTS_HEADER: &str = "# The third-party packages only tests, benches and examples name, each with why (D180, \"Test-only\n\
                             # packages\"): `<name><TAB><member><TAB><why>`. A name here is in a member's dev-dependencies and\n\
@@ -495,13 +517,13 @@ impl fmt::Display for Finding {
                 write!(f, "`{krate}` names the third-party package `{name}`, a pair {RATCHET} does not hold; D180 for `{name}`: {} ({RULE})", how_of(name))
             }
             Finding::Rose { what, now, held } => write!(f, "{what} is {now}, over the {held} {RATCHET} holds ({RULE})"),
-            Finding::Fell { what, now, held } => write!(f, "{what} is {now}, under the {held} {RATCHET} holds: lower it (`just lint-write`); it only falls"),
-            Finding::PairGone { krate, name } => write!(f, "`{krate}` no longer names `{name}`: remove the pair from {RATCHET} (`just lint-write`)"),
+            Finding::Fell { what, now, held } => write!(f, "{what} is {now}, under the {held} {RATCHET} holds: lower it (`reach-write`); it only falls"),
+            Finding::PairGone { krate, name } => write!(f, "`{krate}` no longer names `{name}`: remove the pair from {RATCHET} (`reach-write`)"),
             Finding::NewTest { name, krate } => write!(
                 f,
                 "`{krate}`'s dev-dependencies name the third-party package `{name}`, which {TESTS} does not hold: a test-only package is added by a person, with why it is there ({RULE})"
             ),
-            Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`just lint-write`)"),
+            Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`reach-write`)"),
             Finding::ThirdParty { name, version, from, by } => {
                 let by = if by.is_empty() { "named by no crate of ours: reached through another package".to_owned() } else { format!("named by {}", by.join(", ")) };
                 write!(f, "the third-party package `{name}` {version} ({from}) is in the graph, {by}; D180 for it: {} ({RULE})", how_of(name))
@@ -571,7 +593,7 @@ fn fetched(tree: &dyn Tree) -> Result<Vec<Finding>, ReachError> {
 /// The verdict on the graph `g` with the lists of `tree`.
 pub(super) fn judge(g: &Graph, tree: &dyn Tree) -> Result<Verdict, ReachError> {
     let kept: BTreeSet<String> = BTreeSet::new();
-    let now = g.reach(&kept);
+    let now = g.reach(&kept)?;
     let mut findings = Vec::new();
     let held_text = tree.read(RATCHET).map_err(ReachError::Deps)?;
     let held = match &held_text {
@@ -585,7 +607,7 @@ pub(super) fn judge(g: &Graph, tree: &dyn Tree) -> Result<Verdict, ReachError> {
     };
     let end_state = held.is_zero();
     if end_state {
-        findings.extend(g.every_third(&kept));
+        findings.extend(g.every_third(&kept)?);
         findings.extend(fetched(tree)?);
     } else {
         for (krate, name) in now.pairs.difference(&held.pairs) {
@@ -634,7 +656,7 @@ fn status(now: &Reach) -> String {
 fn report(g: &Graph, _tree: &dyn Tree, now: &Reach) -> Result<String, ReachError> {
     let kept: BTreeSet<String> = BTreeSet::new();
     let mut out = format!("{:<20} {:>8} {:>10}  by\n", "named directly", "closure", "exclusive");
-    for (name, crates, closure, exclusive) in g.table(&kept, now) {
+    for (name, crates, closure, exclusive) in g.table(&kept, now)? {
         out.push_str(&format!("{name:<20} {closure:>8} {exclusive:>10}  {}\n", crates.join(", ")));
     }
     out.push_str(&format!("{}\n", status(now)));
@@ -644,7 +666,7 @@ fn report(g: &Graph, _tree: &dyn Tree, now: &Reach) -> Result<String, ReachError
 /// What the command `reach-<what>` does at `root` with the metadata at `metadata`.
 pub(super) fn run(tree: &dyn Tree, root: &std::path::Path, what: &str, metadata: Option<&str>) -> Result<(), String> {
     let Some(path) = metadata else {
-        return Err("`reach-*` takes `metadata`: the path of `cargo metadata --format-version 1 --offline --locked`'s output (tools/gate.txt's row writes it)".to_owned());
+        return Err("`reach-*` takes `metadata`: the path of `cargo metadata --format-version 1 --offline --locked`'s output".to_owned());
     };
     let text = std::fs::read_to_string(path).map_err(|e| ReachError::Unread { path: path.to_owned(), why: e.to_string() }.to_string())?;
     let g = graph(path, &text).map_err(|e| e.to_string())?;
@@ -661,19 +683,19 @@ pub(super) fn run(tree: &dyn Tree, root: &std::path::Path, what: &str, metadata:
                 return Err(format!("{}\nthirdparty: a write only lowers the lists; {} findings above it cannot", raising.join("\n"), raising.len()));
             }
             if !verdict.end_state {
-                std::fs::write(root.join(RATCHET), render_held(&verdict.now)).map_err(|e| format!("{RATCHET} is not written: {e}"))?;
+                super::atomic::write(&root.join(RATCHET), render_held(&verdict.now).as_bytes()).map_err(|e| format!("{RATCHET} is not written: {e}"))?;
             }
-            std::fs::write(root.join(TESTS), render_tests(&verdict.now, &verdict.tests_why)).map_err(|e| format!("{TESTS} is not written: {e}"))?;
+            super::atomic::write(&root.join(TESTS), render_tests(&verdict.now, &verdict.tests_why).as_bytes()).map_err(|e| format!("{TESTS} is not written: {e}"))?;
             println!("thirdparty: wrote {TESTS}{}", if verdict.end_state { "" } else { " and the ratchet" });
             Ok(())
         }
         _ => {
             let mut wrong: Vec<String> = verdict.findings.iter().map(|f| format!("thirdparty: {f}")).collect();
             if wrong.is_empty() && !verdict.end_state && verdict.held_text.as_deref() != Some(render_held(&verdict.now).as_str()) {
-                wrong.push(format!("thirdparty: {RATCHET} is not as `reach-write` writes it (its header, the two counts, the pairs sorted): run `just lint-write`"));
+                wrong.push(format!("thirdparty: {RATCHET} is not as `reach-write` writes it (its header, the two counts, the pairs sorted): run `reach-write`"));
             }
             if wrong.is_empty() && verdict.tests_text.as_deref().unwrap_or(TESTS_HEADER) != render_tests(&verdict.now, &verdict.tests_why) {
-                wrong.push(format!("thirdparty: {TESTS} is not as `reach-write` writes it (its header, the lines sorted): run `just lint-write`"));
+                wrong.push(format!("thirdparty: {TESTS} is not as `reach-write` writes it (its header, the lines sorted): run `reach-write`"));
             }
             if !wrong.is_empty() {
                 return Err(format!("{}\nthirdparty: {} third-party findings", wrong.join("\n"), wrong.len()));
@@ -780,7 +802,7 @@ pub(super) fn selftest() {
     let fewer: Vec<(&str, &str, Option<&str>)> = EDGES.iter().copied().filter(|e| *e != ("blaze-t", "reg-z", Some("dev"))).collect();
     let v = verdict(&fewer, BASE_HELD, BASE_TESTS);
     expect(
-        v.findings == vec![Finding::TestGone { name: "reg-z".to_owned(), krate: "blaze-t".to_owned() }] && !v.findings[0].raises(),
+        v.findings == vec![Finding::TestGone { name: "reg-z".to_owned(), krate: "blaze-t".to_owned() }] && !v.findings.iter().any(Finding::raises),
         "a test-only line gone asks for a write",
     );
 
@@ -789,13 +811,13 @@ pub(super) fn selftest() {
     new_pair.push(("blaze-a", "reg-y", None));
     let v = verdict(&new_pair, BASE_HELD, BASE_TESTS);
     expect(v.findings == vec![Finding::NewPair { krate: "blaze-a".to_owned(), name: "reg-y".to_owned() }], "a new pair is refused by name");
-    expect(v.findings[0].to_string().contains(NEW_NAME) && how_of("libc").contains("blaze-sys"), "a refused pair carries D180's row, or says it has none");
+    expect(v.findings.first().is_some_and(|f| f.to_string().contains(NEW_NAME)) && how_of("libc").contains("blaze-sys"), "a refused pair carries D180's row, or says it has none");
 
     // A rising count, and a falling one.
     let v = verdict(&EDGES, "(reached)\t1\n(with tests)\t3\nblaze-a\treg-x\nblaze-cli\tvend\n", BASE_TESTS);
-    expect(v.findings == vec![Finding::Rose { what: REACHED, now: 2, held: 1 }] && v.findings[0].raises(), "a count over the ratchet is refused");
+    expect(v.findings == vec![Finding::Rose { what: REACHED, now: 2, held: 1 }] && v.findings.iter().all(Finding::raises), "a count over the ratchet is refused");
     let v = verdict(&EDGES, "(reached)\t2\n(with tests)\t9\nblaze-a\treg-x\nblaze-cli\tvend\n", BASE_TESTS);
-    expect(v.findings == vec![Finding::Fell { what: WITH_TESTS, now: 3, held: 9 }] && !v.findings[0].raises(), "a count under the ratchet asks for a write");
+    expect(v.findings == vec![Finding::Fell { what: WITH_TESTS, now: 3, held: 9 }] && !v.findings.iter().any(Finding::raises), "a count under the ratchet asks for a write");
 
     // The end state: an empty ratchet refuses every third-party package by name.
     let v = verdict(&EDGES, "", BASE_TESTS);
@@ -807,7 +829,11 @@ pub(super) fn selftest() {
     let mut files = BTreeMap::new();
     files.insert(ROOT.to_owned(), "[workspace.dependencies]\nours = { path = \"crates/ours\" }\nfar = \"1.0\"\n[patch.crates-io]\nnear = { path = \"vendor/near\" }\nfetched = { git = \"https://example.invalid/x\" }\n".to_owned());
     files.insert(CONFIG.to_owned(), "[source.crates-io]\nreplace-with = \"mirror\"\n[source.mirror]\nregistry = \"sparse+https://example.invalid/\"\n".to_owned());
-    let keys: Vec<String> = fetched(&Fixture { files }).unwrap_or_default().into_iter().filter_map(|f| if let Finding::Fetched { key, .. } = f { Some(key) } else { None }).collect();
+    let keys: Vec<String> = fetched(&Fixture { files })
+        .unwrap_or_else(|e| super::fail("thirdparty selftest", &e.to_string()))
+        .into_iter()
+        .filter_map(|f| if let Finding::Fetched { key, .. } = f { Some(key) } else { None })
+        .collect();
     expect(
         keys == ["patch.crates-io.fetched", "workspace.dependencies.far", "source.mirror.registry"],
         "the end state refuses a fetched patch, a root entry with no path and a source at a registry",
@@ -815,7 +841,7 @@ pub(super) fn selftest() {
 
     // The closures: reg-x reaches reg-y, which vend reaches too.
     let g = graph("m.json", &metadata(&EDGES)).unwrap_or_else(|e| super::fail("thirdparty selftest", &e.to_string()));
-    let table = g.table(&BTreeSet::new(), &base.now);
+    let table = g.table(&BTreeSet::new(), &base.now).unwrap_or_else(|e| super::fail("thirdparty selftest", &e.to_string()));
     expect(
         table == vec![("reg-x".to_owned(), vec!["blaze-a".to_owned()], 2, 1), ("vend".to_owned(), vec!["blaze-cli".to_owned()], 2, 1)],
         "the closure counts what a name reaches; the exclusive closure what nothing else reaches",

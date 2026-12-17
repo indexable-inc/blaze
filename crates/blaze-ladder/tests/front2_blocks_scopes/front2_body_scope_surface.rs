@@ -23,7 +23,7 @@ use blaze_scope::prepares::Prepares;
 use blaze_scope::resolve::{BodyDeps, CrateInput, Names, SourceTexts, resolve_crates};
 use blaze_scope::surface::{BlockScopes, BodyAt, Plant};
 use blaze_scope::task::{Par, Serial};
-use blaze_surface::Range;
+use blaze_surface::{Namespace, PathKind, Range};
 
 /// The library: `emits_impl!` writes an impl (through its `$crate` callee), `plain!` an
 /// expression. The callee is called with braces: an item-position call needs no `;` that way,
@@ -66,8 +66,7 @@ fn holds(headers: &[String], words: &[&str]) -> bool {
 struct Bodies;
 
 impl Par for Bodies {
-    // The external scope driver owns this allocator-typed output buffer.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -93,16 +92,16 @@ impl<'t> SourceTexts<'t> for WithDep<'t> {
 
 /// The two crates' inputs (the user crate at 0, `dep` last), leaked for the test's life.
 fn two_crates(user: &'static str, dep: &'static str) -> (&'static [CrateInput<'static>], Sysroot, &'static WithDep<'static>, usize) {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let user_files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), user.to_string())].into_boxed_slice());
     let dep_files: &'static [(String, String)] = Box::leak(vec![("/dep/src/lib.rs".to_string(), dep.to_string())].into_boxed_slice());
     let user: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: user_files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let mut crates: Vec<CrateInput<'static>> = inputs.crates();
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let dep_at = crates.len();
     let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("dep", dep_at)].into_boxed_slice());
@@ -127,7 +126,7 @@ fn two_crates(user: &'static str, dep: &'static str) -> (&'static [CrateInput<'s
 fn line_of(text: &str, start: &str) -> Range {
     let at = text.find(start).unwrap_or_else(|| panic!("`{start}` in the text"));
     let end = text[at..].find('\n').map_or(text.len(), |e| at + e);
-    Range::new(u32::try_from(at).expect("a short text"), u32::try_from(end).expect("a short text"))
+    Range::new(crate::must_ok(u32::try_from(at), "a short text"), crate::must_ok(u32::try_from(end), "a short text"))
 }
 
 /// One run of the oracle: the bodies `plant`'s surface pass names get their `BodyScope`. The
@@ -154,7 +153,11 @@ fn oracle(modules: &'static Names<'static>, bodies: &'static Names<'static>, cra
     let (c_mod, c_bod) = (modules.crates()[0], bodies.crates()[0]);
     let root = bodies.root(0);
     let spans = [line_of(USER, "pub fn g"), line_of(USER, "pub fn h")];
-    let at = [BodyAt { range: spans[0], module: root }, BodyAt { range: spans[1], module: root }];
+    let at = [("g", spans[0]), ("h", spans[1])].map(|(name, range)| {
+        let path = blaze_scope::names::Written { kind: PathKind::Plain, segments: &[name] };
+        let owner = crate::must_some(crate::must_ok(bodies.path(root, Namespace::Values, path, alloc), "resolve body").whole(1), "root function").key;
+        BodyAt { range, module: root }.with_owner(owner)
+    });
     let (_, record) = surface_of(bodies, 0, USER, &at, plant, alloc).unwrap_or_else(|e| panic!("{e}"));
 
     // Each held body of the user crate whose text is in a surface body's span gets its task.
@@ -163,8 +166,8 @@ fn oracle(modules: &'static Names<'static>, bodies: &'static Names<'static>, cra
     let mut scopes = blaze_ladder::Covariant::new(blaze_own::cap::Vec::<BodyScope<'static>>::new(), alloc);
     for held in c_bod.bodies.iter() {
         let surface = (0..spans.len()).any(|i| {
-            let span = &USER[spans[i].start as usize..spans[i].end as usize];
-            record.is_surface(u32::try_from(i).expect("two bodies")) && span.contains(held.src.text)
+            let span = &USER[crate::must_ok(usize::try_from(spans[i].start), "source offset")..crate::must_ok(usize::try_from(spans[i].end), "source offset")];
+            record.is_surface(crate::must_ok(u32::try_from(i), "two bodies")) && span.contains(held.src.text)
         });
         if surface {
             with alloc = alloc {

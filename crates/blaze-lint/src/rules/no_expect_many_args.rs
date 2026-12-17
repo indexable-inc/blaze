@@ -29,7 +29,9 @@ const EXPECT_TOO_MANY_ARGS: u8 = 0;
 
 /// Fused single-pass entry point called on `#` when `SAW_TOO_MANY_ARGS` is set.
 #[inline]
-pub(crate) fn check_attr_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_attr_at(
+    view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, next_test: &mut (usize, bool),
+) -> Option<usize> {
     let (inner, bracket) = if view.punct(i + 1, b'!') && view.punct(i + 2, b'[') {
         (true, i + 2)
     } else if view.punct(i + 1, b'[') {
@@ -38,53 +40,21 @@ pub(crate) fn check_attr_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usi
         return None;
     };
     let close_bracket = view.closing(bracket)?;
-    if attr_suppresses_too_many_args(view, bracket + 1, close_bracket) {
-        if inner || !followed_by_test_attr(view, close_bracket + 1) {
+    let mut suppresses = false;
+    super::scope_track::lint_attrs(view, bracket + 1, close_bracket, true, |_, from, to| {
+        suppresses |= list_has_too_many_args(view, from, to);
+    });
+    if suppresses {
+        // A run of suppressions shares the first following test attribute or
+        // the first non-attribute token. Each suffix is inspected only once.
+        if !inner && close_bracket >= next_test.0 {
+            *next_test = following_test_attr(view, close_bracket + 1);
+        }
+        if inner || !next_test.1 {
             sink.report(view.span(i, close_bracket), EXPECT_TOO_MANY_ARGS);
         }
     }
     Some(close_bracket + 1)
-}
-
-/// Returns `true` if the attribute body `from..to` (inside `[...]`) suppresses
-/// `too_many_arguments` via `expect(...)`, `allow(...)`, or non-test `cfg_attr(..., expect|allow(...))`.
-fn attr_suppresses_too_many_args(view: &View<'_, '_>, from: usize, to: usize) -> bool {
-    if from >= to {
-        return false;
-    }
-    match view.ident(from) {
-        Some("expect" | "allow") if from + 1 < to && view.punct(from + 1, b'(') => {
-            if let Some(close) = view.closing(from + 1)
-                && close < to
-            {
-                return list_has_too_many_args(view, from + 2, close);
-            }
-            false
-        }
-        Some("cfg_attr") if from + 1 < to && view.punct(from + 1, b'(') => {
-            let Some(close) = view.closing(from + 1) else { return false };
-            if close >= to {
-                return false;
-            }
-            // Predicate is before the first top-level comma; skip `cfg_attr(test, ...)`.
-            let Some(comma) = first_comma(view, from + 2, close) else { return false };
-            if pred_is_test(view, from + 2, comma) {
-                return false;
-            }
-            // Check each trailing meta item inside `cfg_attr(pred, meta1, meta2, ...)`.
-            let mut k = comma + 1;
-            // Bounded: advances `k` strictly past each comma-separated item.
-            while k < close {
-                let item_end = first_comma(view, k, close).unwrap_or(close);
-                if attr_suppresses_too_many_args(view, k, item_end) {
-                    return true;
-                }
-                k = if item_end < close { item_end + 1 } else { close };
-            }
-            false
-        }
-        _ => false,
-    }
 }
 
 /// Returns `true` if a lint list inside `expect(...)` / `allow(...)` (`from..to`) contains
@@ -120,19 +90,18 @@ fn pred_is_test(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     to == from + 1 && view.is_ident(from, "test")
 }
 
-/// Returns `true` if consecutive outer attributes starting at `from` include `#[test]`,
-/// `#[...::test]`, or `#[cfg(test)]`.
-fn followed_by_test_attr(view: &View<'_, '_>, mut k: usize) -> bool {
+/// Return the stopping token and whether it starts a test attribute.
+fn following_test_attr(view: &View<'_, '_>, mut k: usize) -> (usize, bool) {
     let n = view.len();
     // Bounded: advances `k` strictly past each outer attribute.
     while k + 1 < n && view.punct(k, b'#') && view.punct(k + 1, b'[') {
         let Some(close) = view.closing(k + 1) else { break };
         if is_test_attr_body(view, k + 2, close) {
-            return true;
+            return (k, true);
         }
         k = close + 1;
     }
-    false
+    (k, false)
 }
 
 /// Checks whether the tokens inside `#[...]` (`from..to`) are `test`, `...::test`, or `cfg(test)`.
@@ -140,13 +109,10 @@ fn is_test_attr_body(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
-    if view.is_ident(from, "cfg")
-        && from + 1 < to
-        && view.punct(from + 1, b'(')
-        && let Some(close) = view.closing(from + 1)
-        && close < to
-    {
-        return pred_is_test(view, from + 2, close);
+    if view.is_ident(from, "cfg") && from + 1 < to && view.punct(from + 1, b'(') {
+        if let Some(close) = view.closing(from + 1).filter(|&end| end < to) {
+            return pred_is_test(view, from + 2, close);
+        }
     }
     // `test` or `foo::bar::test` (optionally followed by `(...)`, e.g. `#[blaze_sim::test]`).
     let mut k = from;
@@ -234,6 +200,33 @@ mod tests {
             kinds(R, "#[cfg_attr(feature = \"x\", allow(clippy::too_many_arguments))]\nfn f() {}"),
             ["expect-too-many-args"]
         );
+    }
+
+    #[test]
+    fn deeply_nested_cfg_attr_uses_the_token_walk() {
+        const DEPTH: usize = 4096;
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut src = blaze_own::cap::String::new();
+            src.push_str("#[");
+            for _ in 0..DEPTH {
+                src.push_str("cfg_attr(a, ");
+            }
+            src.push_str("expect(too_many_arguments)");
+            for _ in 0..DEPTH {
+                src.push(')');
+            }
+            src.push_str("] fn f() {}");
+            assert_eq!(kinds(R, src.as_str()), ["expect-too-many-args"]);
+            src.free();
+        }
+    }
+
+    #[test]
+    fn skips_only_test_payloads_in_nested_cfg_attr() {
+        let src = "#[cfg_attr(a, cfg_attr(test, allow(dead_code)), cfg_attr(b, expect(too_many_arguments)))] fn f() {}";
+        assert_eq!(kinds(R, src), ["expect-too-many-args"]);
+        none(R, &["#[cfg_attr(a, cfg_attr(test, cfg_attr(b, expect(too_many_arguments))))] fn f() {}"]);
     }
 
     #[test]

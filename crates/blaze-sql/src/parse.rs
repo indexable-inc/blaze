@@ -37,7 +37,7 @@ use crate::lex::{Grammar, Keyword, Lexer, Punct, Tok, Token};
 ///
 /// A run of one level's left-associative operators is one [`ExprKind::Chain`], one level above
 /// its deepest operand however long it is, and the parser takes it in a loop: a chain's length
-/// costs neither depth nor stack (only [`TEXT_MOST`] bounds it). Depth comes only from operands
+/// costs neither depth nor stack ([`TEXT_MOST`] and [`MAX_TOKENS`] bound it). Depth comes from operands
 /// inside operands: prefixes, parentheses, comparisons, `case`, `cast` and calls.
 ///
 /// The bound is set by stack: a statement at it parses, prints and compares within
@@ -49,10 +49,14 @@ use crate::lex::{Grammar, Keyword, Lexer, Punct, Tok, Token};
 /// is drop glue of a few tens of bytes a level and is not measured by the probe.
 pub const MAX_DEPTH: u32 = 32;
 
-/// The longest text [`parse`] takes, in bytes; longer is refused first, as
-/// [`SyntaxErrorKind::TextTooLong`]. With [`MAX_DEPTH`] bounding nesting, this is what bounds
-/// the length of a chain, an `in` list or a list of columns.
+/// Maximum input bytes for either grammar, including whitespace and comments.
 pub const TEXT_MOST: usize = 1 << 20;
+
+/// Bound flat lists and chains independently of spelling. Separators count, EOF does not.
+pub const MAX_TOKENS: usize = 1 << 17;
+
+/// Maximum nonempty statements retained by [`parse_script`] in one call.
+pub const MAX_STATEMENTS: usize = 4096;
 
 /// The stack, in bytes, that parsing, printing or comparing ([`crate::same`]) one statement
 /// at [`MAX_DEPTH`] may use in an unoptimized build: a thread that runs them needs this much
@@ -61,9 +65,9 @@ pub const TEXT_MOST: usize = 1 << 20;
 /// fails naming every one over it. Dropping a tree is not measured by the probe.
 pub const STACK_MOST: usize = 512 * 1024;
 
-/// The deepest the parser's one recursion, `expr_at`, goes. Printed text nests at most two
-/// calls per level of its tree (an operand and the parenthesis around it), plus the top one,
-/// so every tree of [`MAX_DEPTH`] reads back.
+/// Recursion budget shared by expressions and analytic queries. Printed text nests at most
+/// two calls per expression level (an operand and its parentheses), plus the top one.
+/// A query keeps the larger statement and clause frames live and costs two units.
 const MAX_NESTING: u32 = 2 * MAX_DEPTH + 1;
 
 // How tightly each operator binds, loosest first.
@@ -88,6 +92,10 @@ pub struct SyntaxError<'s> {
 pub enum SyntaxErrorKind<'s> {
     /// The text is longer than [`TEXT_MOST`] bytes.
     TextTooLong { bytes: usize },
+    /// The input exceeds [`MAX_TOKENS`] across all statements.
+    TooManyTokens,
+    /// The script exceeds [`MAX_STATEMENTS`].
+    TooManyStatements,
     /// `--` or `/*`: comments are not part of the subset.
     Comment(&'s str),
     /// A byte that starts no token of the subset.
@@ -134,7 +142,7 @@ pub enum SyntaxErrorKind<'s> {
     SecondStatement(&'s str),
     /// A second comparison on a comparison, such as the second `=` of `a = b = c`.
     ChainedComparison(&'s str),
-    /// An expression deeper than [`MAX_DEPTH`].
+    /// An expression or a tree of analytic joins and set operations deeper than [`MAX_DEPTH`].
     NestedTooDeeply,
     /// `in ()`.
     EmptyInList,
@@ -173,7 +181,13 @@ impl fmt::Display for SyntaxError<'_> {
         let at = self.span.start;
         match self.kind {
             SyntaxErrorKind::TextTooLong { bytes } => {
-                write!(f, "the text is {bytes} bytes: a statement is at most {TEXT_MOST} bytes")
+                write!(f, "the text is {bytes} bytes: SQL input is at most {TEXT_MOST} bytes")
+            }
+            SyntaxErrorKind::TooManyTokens => {
+                write!(f, "SQL input exceeds {MAX_TOKENS} tokens at byte {at}")
+            }
+            SyntaxErrorKind::TooManyStatements => {
+                write!(f, "SQL script exceeds {MAX_STATEMENTS} statements at byte {at}")
             }
             SyntaxErrorKind::Comment(token) => {
                 write!(f, "comment `{token}` at byte {at}: comments are not part of the subset")
@@ -340,7 +354,7 @@ pub fn parse<'s, A: Allocator + Copy>(
     }
     let mut lex = Lexer::new(text);
     let tok = lex.next_token()?;
-    let mut parser = Parser { text, lex, tok, alloc, depth: 0 };
+    let mut parser = Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0, clause_height: 0 };
     let statement = parser.statement()?;
     parser.end()?;
     Ok(statement)
@@ -404,8 +418,12 @@ struct Parser<'s, A: Allocator + Copy> {
     /// The current token, not yet taken.
     tok: Token<'s>,
     alloc: A,
-    /// Calls of [`Parser::expr_at`] now open: the parser's only recursion.
+    /// Recursion budget in use by `expr_at` and `query`.
     depth: u32,
+    /// Longest path of joins and set operations in the current analytic subtree.
+    boxed_depth: u32,
+    /// Maximum expression height in the current subquery or aggregate's clauses.
+    clause_height: u32,
 }
 
 impl<'s, A: Allocator + Copy> Parser<'s, A> {
@@ -750,7 +768,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// binds strictly tighter than `level`, so the chain stops at the first operator of
     /// another level, and the loop, not recursion, takes its length.
     fn chain(&mut self, first: Node<'s, A>, level: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let mut below = first.height;
         let mut end = first.expr.span;
@@ -774,30 +792,33 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         self.node(ExprKind::Unary { op, operand: operand.expr }, span, operand.height)
     }
 
-    /// Opens one level of [`Parser::expr_at`], refusing past [`MAX_NESTING`] of them.
-    fn enter(&mut self) -> Parsed<'s, ()> {
-        if self.depth >= MAX_NESTING {
+    /// Returns the previous budget usage for restoration after the recursive call.
+    fn enter(&mut self, cost: u32) -> Parsed<'s, u32> {
+        if cost > MAX_NESTING - self.depth {
             return Err(error(SyntaxErrorKind::NestedTooDeeply, self.tok.span));
         }
-        self.depth += 1;
-        Ok(())
-    }
-
-    fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+        let outer = self.depth;
+        self.depth += cost;
+        Ok(outer)
     }
 
     /// An expression where a whole one stands (a clause, a list entry), out of its box.
     fn top(&mut self) -> Parsed<'s, Expr<'s, A>> {
-        let node = self.expr_at(OR)?;
+        self.clause_expr(OR)
+    }
+
+    /// Retain the height when a clause takes an expression out of its parser node.
+    fn clause_expr(&mut self, min: u8) -> Parsed<'s, Expr<'s, A>> {
+        let node = self.expr_at(min)?;
+        self.clause_height = self.clause_height.max(node.height);
         Ok(*node.expr)
     }
 
     /// An expression whose operators all bind at least as tightly as `min`.
     fn expr_at(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
-        self.enter()?;
+        let outer = self.enter(1)?;
         let mut left = self.operand(min)?;
         // Every turn takes at least one token, so the text's length bounds the loop.
         loop {
@@ -820,7 +841,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 break;
             }
         }
-        self.leave();
+        self.depth = outer;
         Ok(left)
     }
 
@@ -865,7 +886,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// The start of an expression: a prefix operator and its operand, a parenthesized
     /// expression, or a primary.
     fn operand(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.lex.grammar() == Grammar::Query {
             return self.query_operand(min);
@@ -900,7 +921,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// A literal or a parameter: a leaf, taken without recursion.
     fn literal(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let token = self.tok;
         let tok = token.tok;
@@ -971,7 +992,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         left: Node<'s, A>,
         comparison: Comparison,
     ) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let negated = comparison.negated();
         if negated {
@@ -995,15 +1016,17 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             }
             Comparison::Is => {
                 let not = self.eat_keyword(Keyword::Not)?.is_some();
-                if self.lex.grammar() == Grammar::Query && self.at_keyword(Keyword::Distinct) {
-                    return self.distinct_from(left, not);
-                }
-                if let Some(null) = self.eat_keyword(Keyword::Null)? {
+                let distinct = self.eat_keyword(Keyword::Distinct)?.is_some();
+                if distinct {
+                    self.expect_keyword(Keyword::From, "`from` after `is distinct`")?;
+                } else if let Some(null) = self.eat_keyword(Keyword::Null)? {
                     let kind = ExprKind::IsNull { operand: left.expr, negated: not };
                     return self.node(kind, cover(start, null), left.height);
                 }
                 let right = self.expr_at(ADD)?;
-                self.compare(if not { CompareOp::IsNot } else { CompareOp::Is }, left, right)
+                // IS NOT DISTINCT FROM is the subset's null-safe IS.
+                let op = if not != distinct { CompareOp::IsNot } else { CompareOp::Is };
+                self.compare(op, left, right)
             }
             Comparison::In { .. } => {
                 if let Tok::Param(text) = self.tok.tok {
@@ -1062,7 +1085,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `column`, `table.column` or `function(args)`.
     fn column_or_call(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let first = self.name("a name")?;
         if self.eat_punct(Punct::LParen)?.is_some() {
@@ -1078,7 +1101,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// The arguments of a call, after its `(`.
     fn call(&mut self, function: Name<'s>) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.eat_punct(Punct::Star)?.is_some() {
             let close = self.expect_punct(Punct::RParen, "`)` after `*`")?;
@@ -1105,7 +1128,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `case [operand] when .. then .. [when .. then ..]* [else ..] end`.
     fn case(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let start = self.bump()?.span;
         if self.at_keyword(Keyword::End) || self.at_keyword(Keyword::Else) {
@@ -1143,7 +1166,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `cast(operand as type)`.
     fn cast(&mut self) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let start = self.bump()?.span;
         self.expect_punct(Punct::LParen, "`(` after `cast`")?;

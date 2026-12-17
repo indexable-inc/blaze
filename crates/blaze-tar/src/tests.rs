@@ -7,14 +7,15 @@
 //! - each bound refuses an archive past it, and only such an archive: the bounds are drawn down
 //!   to their least legal values (D165) and each refusal is reached.
 
+use alloc::{borrow::ToOwned, format, string::String, vec::Vec as StdVec};
 use core::fmt;
-use std::{borrow::ToOwned, format, string::String, vec::Vec as StdVec};
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, Int as _, cap::Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls, points};
 
 use crate::{
     Error, Event, Field, Kind, Limits, Links, Make, PathWhy, PlantedReader, PlantedWriter, TarPlant, Why,
+    must_err, must_ok, must_some,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -75,7 +76,7 @@ fn read_all(
                     bytes: StdVec::new(),
                 }),
                 Some(Event::Data { bytes, .. }) => {
-                    got.last_mut().expect("data after an entry").bytes.extend_from_slice(bytes);
+                    must_some(got.last_mut(), "data after an entry").bytes.extend_from_slice(bytes);
                 }
             }
         }
@@ -109,11 +110,11 @@ fn entries(tape: &Tape, shape: Shape) -> Entries {
         let depth = tape.int_in(0usize..=shape.most_depth, "depth");
         let mut path = String::new();
         for d in 0..depth {
-            let len = *tape.pick(&[1usize, 8, 40, 99, 160], "dir len").expect("lens");
+            let len = *must_some(tape.pick(&[1usize, 8, 40, 99, 160], "dir len"), "lens");
             path.push_str(&"d".repeat(len));
             path.push_str(&format!("{d}/"));
         }
-        let len = *tape.pick(&[1usize, 30, 99, 100, 101, 200], "name len").expect("lens");
+        let len = *must_some(tape.pick(&[1usize, 30, 99, 100, 101, 200], "name len"), "lens");
         path.push_str(&"f".repeat(len));
         path.push_str(&format!("{i}"));
         match tape.below(4, "make") {
@@ -125,13 +126,29 @@ fn entries(tape: &Tape, shape: Shape) -> Entries {
     out
 }
 
-fn write_all(entries: &[(String, Make<'_>, StdVec<u8>)], plant: impl Planted<TarPlant>) -> Vec<u8, Alloc<'static>> {
-    let mut w = PlantedWriter::new_planted(plant);
-    let mut out = Vec::new_in(heap());
-    for (path, make, bytes) in entries {
-        w.entry(path, *make, bytes, &mut out).expect("written");
+impl crate::write::Output for (&mut Vec<u8>, Alloc<'_>) {
+    fn room(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.1 { self.0.try_reserve(additional) }
     }
-    w.finish(&mut out).expect("finished");
+
+    fn extend_reserved(&mut self, bytes: &[u8]) {
+        with alloc = self.1 { self.0.extend_from_slice(bytes) }
+    }
+
+    fn pad(&mut self, size: u64) {
+        let padded = self.0.len() + usize::from(crate::read::padding(size));
+        with alloc = self.1 { self.0.resize(padded, 0) }
+    }
+}
+
+fn write_all(entries: &[(String, Make<'_>, StdVec<u8>)], plant: impl Planted<TarPlant>) -> Vec<u8> using alloc: Alloc<'_> {
+    let mut w = PlantedWriter::new_planted(plant);
+    let mut out = Vec::new();
+    let mut sink = (&mut out, alloc);
+    for (path, make, bytes) in entries {
+        must_ok(w.entry_into(path, *make, bytes, &mut sink), "written");
+    }
+    must_ok(w.finish_into(&mut sink), "finished");
     out
 }
 
@@ -205,11 +222,14 @@ impl TripPlant {
     }
 }
 
-fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<TripBroken>> {
+fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<TripBroken>> using alloc: Alloc<'_> {
     let entries = entries(tape, ROUND_TRIP);
     let archive = write_all(&entries, plant);
-    if archive[..] != write_all(&entries, plant)[..] {
-        return Err(Broken::Oracle(TripBroken::NotDeterministic));
+    {
+        let repeated = write_all(&entries, plant);
+        if archive.as_slice() != repeated.as_slice() {
+            return Err(Broken::Oracle(TripBroken::NotDeterministic));
+        }
     }
     let splits = tape.vec(0..=8, "splits", |t| t.int_in(0usize..=2000, "split"));
     let got = read_all(&archive, LIMITS, &splits, NoPlant).map_err(|e| Broken::Oracle(TripBroken::Refused { why: e.why }))?;
@@ -218,16 +238,19 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
         return Err(Broken::Oracle(TripBroken::Differs { read: got.len(), written: want.len() }));
     }
     // The reference reads ours the same.
-    let reference = |e: std::io::Error| Broken::Oracle(TripBroken::Reference { error: format!("{e}") });
+    let reference = |e| Broken::Oracle(TripBroken::Reference { error: format!("{e}") });
     let mut theirs = tar::Archive::new(&archive[..]);
     let mut n = 0;
     for entry in theirs.entries().map_err(reference)? {
-        let mut entry = entry.map_err(reference)?;
+        let entry = entry.map_err(reference)?;
         let path = entry.path().map_err(reference)?;
         let path = path.to_str().unwrap_or("").trim_end_matches('/').to_owned();
-        let mut bytes = StdVec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(reference)?;
-        if want.get(n).is_none_or(|w| w.path != path || w.bytes != bytes) {
+        // The generator emits only contiguous files and directories. Use the
+        // reference reader's payload boundaries, including any PAX overrides.
+        let start = must_ok(usize::try_from(entry.raw_file_position()), "offset in the generated archive");
+        let len = must_ok(usize::try_from(entry.size()), "generated entry size");
+        let bytes = archive.get(start..).and_then(|tail| tail.get(..len));
+        if want.get(n).map_or(true, |w| w.path != path || Some(w.bytes.as_slice()) != bytes) {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers { entry: n, path }));
         }
         n += 1;
@@ -240,12 +263,14 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
 
 #[test]
 fn read_of_write_is_the_entries() {
-    check(Config::cases(128), |tape| round_trip(tape, NoPlant));
+    check(Config::cases(128), |tape| with alloc = heap() { round_trip(tape, NoPlant) });
 }
 
 #[test]
 fn every_round_trip_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(128), |tape, plant: TripPlant| round_trip(tape, plant.planted()));
+    controls(Config::cases(128), |tape, plant: TripPlant| {
+        with alloc = heap() { round_trip(tape, plant.planted()) }
+    });
 }
 
 #[test]
@@ -255,13 +280,13 @@ fn reads_what_the_reference_writes() {
     let mut builder = tar::Builder::new(StdVec::new());
     for (path, data) in [("pkg-1.0.0/Cargo.toml", &b"[package]"[..]), (&long[..], &b"fn f() {}"[..])] {
         let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
+        header.set_size(data.len().widen_to::<u64>());
         header.set_mode(0o644);
         header.set_entry_type(tar::EntryType::Regular);
-        builder.append_data(&mut header, path, data).expect("the reference writes");
+        must_ok(builder.append_data(&mut header, path, data), "the reference writes");
     }
-    let archive = builder.into_inner().expect("the reference finishes");
-    let got = read_all(&archive, LIMITS, &[], NoPlant).expect("read");
+    let archive = must_ok(builder.into_inner(), "the reference finishes");
+    let got = must_ok(read_all(&archive, LIMITS, &[], NoPlant), "read");
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].path, "pkg-1.0.0/Cargo.toml");
     assert_eq!(got[1].path, long);
@@ -283,7 +308,8 @@ fn raw(kind: u8, name: &[u8], link: &[u8], data: &[u8]) -> StdVec<u8> {
     h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
     let mut out = h.to_vec();
     out.extend_from_slice(data);
-    out.resize(out.len().div_ceil(512) * 512, 0);
+    let blocks = out.len() / 512 + if out.len() % 512 == 0 { 0 } else { 1 };
+    out.resize(blocks * 512, 0);
     out
 }
 
@@ -305,9 +331,16 @@ fn every_escape_is_refused() {
     let file = |name: &[u8]| raw(b'0', name, b"", b"x");
     assert_eq!(refused(&[file(b"/etc/passwd")], LIMITS), Why::Path(PathWhy::Absolute));
     assert_eq!(refused(&[file(b"../x")], LIMITS), Why::Path(PathWhy::Parent));
+    assert_eq!(refused(&[file(b"a\0../x")], LIMITS), Why::Path(PathWhy::Nul));
+    for kind in [b'1', b'2'] {
+        assert_eq!(refused(&[raw(kind, b"l", b"a\0../x", b"")], LIMITS), Why::Target(PathWhy::Nul));
+    }
     assert_eq!(refused(&[file(b"a/../../x")], LIMITS), Why::Path(PathWhy::Parent));
     assert_eq!(refused(&[file(b"a\\..\\x")], LIMITS), Why::Path(PathWhy::Backslash));
-    assert_eq!(refused(&[file(b"\xff")], LIMITS), Why::Path(PathWhy::NotUtf8));
+    assert!(matches!(
+        refused(&[file(b"a\xff")], LIMITS),
+        Why::Path(PathWhy::NotUtf8(error)) if error.valid_up_to() == 1
+    ));
     let short = Limits { most_path: 10, ..LIMITS };
     assert_eq!(refused(&[file(b"abcdefghijkl")], short), Why::Path(PathWhy::TooLong { len: 12, most: 10 }));
     // A pax path with a NUL in it.
@@ -326,11 +359,274 @@ fn every_escape_is_refused() {
     assert_eq!(refused(&[raw(b'2', b"l", b"d", b""), file(b"l")], LIMITS), Why::ThroughLink);
     assert_eq!(refused(&[raw(b'2', b"l", b"d", b""), raw(b'2', b"m", b"l/x", b"")], LIMITS), Why::ThroughLink);
     assert_eq!(refused(&[raw(b'2', b"l", b"d", b""), raw(b'1', b"h", b"l/x", b"")], LIMITS), Why::ThroughLink);
-    // A link made where an earlier link's target runs: `m -> x/y/z`, then `x/y -> ../..`.
-    assert_eq!(refused(&[raw(b'2', b"m", b"x/y/z", b""), raw(b'2', b"x/y", b"..", b"")], LIMITS), Why::UnderTarget);
-    // A link that stays inside is taken, resolved from its directory.
-    let got = read_all(&archive(&[raw(b'2', b"a/b/l", b"../c", b"")]), LIMITS, &[], NoPlant).expect("inside");
-    assert_eq!(got[0].what, "symlink a/c");
+    // A link made where an earlier link's target runs: `m -> x/y/z`, then `x/y -> .`.
+    assert_eq!(refused(&[raw(b'2', b"m", b"x/y/z", b""), raw(b'2', b"x/y", b".", b"")], LIMITS), Why::UnderTarget);
+    // Even a parent step that stays inside is refused.
+    assert_eq!(refused(&[raw(b'2', b"a/b/l", b"../c", b"")], LIMITS), Why::TargetEscapes);
+    for extension in [raw(b'K', b"n", b"", b"../x\0"), raw(b'x', b"n", b"", b"17 linkpath=../x\n")] {
+        assert_eq!(refused(&[extension, raw(b'2', b"a/b/l", b"x", b"")], LIMITS), Why::TargetEscapes);
+    }
+    let got = must_ok(read_all(&archive(&[raw(b'2', b"a/b/l", b"./c", b"")]), LIMITS, &[], NoPlant), "inside");
+    assert_eq!(got[0].what, "symlink a/b/c");
+}
+
+#[test]
+fn symlink_aliases_guard_both_header_orders_without_lending_hard_link_identity() {
+    let link = || raw(b'2', b"Pkg/Dir/L", b".", b"");
+    let file = |path: &[u8]| raw(b'0', path, b"", b"");
+    for path in [b"pkg/dir/l/file".as_slice(), b"PKG/DIR/l", b"pkg/dir/L"] {
+        assert_eq!(refused(&[link(), file(path)], LIMITS), Why::ThroughLink);
+        assert_eq!(refused(&[file(path), link()], LIMITS), Why::PathConflict);
+    }
+    let target = || raw(b'2', b"source", b"pkg/DIR/l/file", b"");
+    assert_eq!(refused(&[target(), link()], LIMITS), Why::UnderTarget);
+    assert_eq!(refused(&[link(), target()], LIMITS), Why::ThroughLink);
+    let parent = || raw(b'2', b"source", b"pkg/DIR/l/../file", b"");
+    assert_eq!(refused(&[parent(), link()], LIMITS), Why::TargetEscapes);
+    assert_eq!(refused(&[link(), parent()], LIMITS), Why::ThroughLink);
+    let hard = || raw(b'1', b"h", b"pkg/file", b"");
+    assert_eq!(refused(&[file(b"Pkg/File"), hard()], LIMITS), Why::HardLinkTarget);
+    let valid = archive(&[file(b"Pkg/File"), file(b"pkg/file"), hard()]);
+    assert_eq!(must_ok(read_all(&valid, LIMITS, &[], NoPlant), "exact spellings").len(), 3);
+}
+
+#[test]
+fn source_names_and_targets_share_listing_restrictions() {
+    for (path, why) in [(b"d/.GiT/x".as_slice(), PathWhy::Repository), (b"d/a\nb", PathWhy::Newline)] {
+        assert_eq!(refused(&[raw(b'0', path, b"", b"")], LIMITS), Why::Path(why));
+        for kind in [b'1', b'2'] {
+            assert_eq!(refused(&[raw(kind, b"l", path, b"")], LIMITS), Why::Target(why));
+        }
+    }
+}
+
+#[test]
+fn parent_steps_cannot_pop_a_possible_unicode_alias() {
+    for (name, alias) in [("É", "e\u{301}"), ("ß", "SS")] {
+        let pivot = || raw(b'2', name.as_bytes(), b".", b"");
+        let link = || raw(b'2', b"l", format!("{alias}/../file").as_bytes(), b"");
+        assert_eq!(refused(&[link(), pivot()], LIMITS), Why::TargetEscapes);
+        assert_eq!(refused(&[pivot(), link()], LIMITS), Why::TargetEscapes);
+    }
+    assert_eq!(refused(&[raw(b'2', b"d/l", b"x/./../file", b"")], LIMITS), Why::TargetEscapes);
+}
+
+#[test]
+fn resolved_link_must_fit_and_stay_under_any_shared_top_folder() {
+    let link = |target: &[u8]| raw(b'2', b"pkg/l", target, b"");
+    for target in [b"../pkg/x".as_slice(), b"../PKG/x", b"sub/../.././pkg", b"../a/../pkg/x"] {
+        assert_eq!(refused(&[link(target)], LIMITS), Why::TargetEscapes);
+    }
+    let short = Limits { most_path: 5, ..LIMITS };
+    assert_eq!(refused(&[link(b"xx")], short), Why::Target(PathWhy::TooLong { len: 6, most: 5 }));
+    assert_eq!(refused(&[link(b"../pkg2/x")], LIMITS), Why::TargetEscapes);
+}
+
+#[test]
+fn writer_refuses_to_discard_data_and_keeps_pax_base_fields_valid() {
+    let arena = heap();
+    with alloc = arena {
+        let mut writer = crate::Writer::new();
+        let mut out = Vec::new();
+        let mut sink = (&mut out, arena);
+        for make in [Make::Dir, Make::Symlink { target: "x" }] {
+            let err = must_err(writer.entry_into("p", make, b"x", &mut sink), "non-file data");
+            assert_eq!(err.why, crate::WriteWhy::Size { declared: 0, written: 1 });
+            assert!(sink.0.is_empty());
+        }
+        let path = format!("{}é", "p".repeat(99));
+        let target = format!("{}é", "t".repeat(99));
+        must_ok(writer.entry_into(&path, Make::Symlink { target: &target }, &[], &mut sink), "long link");
+        must_ok(writer.finish_into(&mut sink), "end");
+        let base = &out[1024..1536];
+        assert!(core::str::from_utf8(&base[..100]).is_ok());
+        assert!(core::str::from_utf8(&base[157..257]).is_ok());
+        let got = must_ok(read_all(&out, LIMITS, &[1, 512, 513], NoPlant), "pax overrides both");
+        assert_eq!(got[0].path, path);
+        assert_eq!(got[0].what, format!("symlink {target}"));
+    }
+}
+
+#[test]
+fn failed_growth_releases_pax_buffers_and_component_keys() {
+    use blaze_own::testing::every_failure;
+
+    let path = format!("Pkg/{}", "A".repeat(160));
+    let target = "target".repeat(20);
+    must_ok(
+        every_failure(&heap(), |alloc| {
+            // Exercise the public caller-owned output boundary under allocation refusal.
+            let mut out = blaze_own::Vec::new_in(alloc);
+            let mut writer = crate::Writer::new();
+            writer.entry(&path, Make::Symlink { target: &target }, &[], &mut out)?;
+            writer.begin("file", Make::File { exec: false }, 1, &mut out)?;
+            writer.data(b"x", &mut out)?;
+            writer.end(&mut out)?;
+            writer.finish(&mut out)
+        }),
+        "writer releases scratch on every refusal",
+    );
+
+    let archive = archive(&[
+        raw(b'L', b"long", b"", path.as_bytes()),
+        raw(b'K', b"link", b"", target.as_bytes()),
+        raw(b'2', b"base", b".", b""),
+    ]);
+    must_ok(
+        every_failure(&heap(), |alloc| {
+            let mut reader = crate::Reader::new_in(LIMITS, alloc);
+            let step = reader.step(&archive)?;
+            assert!(matches!(step.event, Some(Event::Entry(entry)) if entry.path == path.as_str()));
+            Ok::<(), Error>(())
+        }),
+        "reader releases pending names and trie keys on every refusal",
+    );
+}
+
+#[test]
+fn metadata_must_have_one_unambiguous_consumer() {
+    let short = Limits { most_path: 2, ..LIMITS };
+    let too_long = PathWhy::TooLong { len: 4, most: 2 };
+    for (kind, why) in [(b'L', Why::Path(too_long)), (b'K', Why::Target(too_long))] {
+        let header = raw(kind, b"n", b"", b"abcd");
+        let mut reader = crate::Reader::new_in(short, heap());
+        assert_eq!(must_err(reader.step(&header[..512]), "length alone exceeds bound").why, why);
+    }
+    let pax = |data: &[u8]| raw(b'x', b"pax", b"", data);
+    let file = || raw(b'0', b"f", b"", b"");
+    for data in [b"9 path=x\n".as_slice(), b"14 linkpath=x\n", b"9 size=1\n", b"0 a=b\n"] {
+        assert_eq!(refused(&[raw(b'g', b"global", b"", data), file()], LIMITS), Why::PaxRecord);
+    }
+    let long = raw(b'L', b"long", b"", b"y\0");
+    assert_eq!(refused(&[long, pax(b"9 path=x\n"), file()], LIMITS), Why::PaxRecord);
+    assert_eq!(refused(&[pax(b"9 size=0\n9 size=1\n"), file()], LIMITS), Why::PaxRecord);
+    assert_eq!(refused(&[pax(b"9 path=x\n")], LIMITS), Why::Truncated);
+    assert_eq!(refused(&[pax(b"21 GNU.sparse.size=1\n"), file()], LIMITS), Why::Kind(b'S'));
+    assert_eq!(refused(&[raw(b'5', b"d/", b"", b"x")], LIMITS), Why::Number(Field::Size));
+    assert_eq!(refused(&[pax(b"18446744073709551616 path=x\n"), file()], LIMITS), Why::Number(Field::Pax));
+    let valid = archive(&[
+        raw(b'g', b"global", b"", b"13 comment=x\n"),
+        pax(b"9 path=x\n9 size=1\n"),
+        raw(b'0', b"f", b"", b"ab"),
+        file(),
+    ]);
+    let got = must_ok(read_all(&valid, LIMITS, &[511, 1, 2], NoPlant), "global comment and local overrides");
+    assert_eq!(got[0].path, "x");
+    assert_eq!(got[0].bytes, b"a");
+    assert_eq!(got[1].path, "f");
+    assert!(got[1].bytes.is_empty());
+}
+
+#[test]
+fn binary_size_preserves_the_full_unsigned_range_and_rejects_negative_or_wide_values() {
+    let mut field = [0xff; 12];
+    let size = |bytes: &[u8]| crate::read::number(bytes, Field::Size);
+    assert_eq!(size(&field), Err(Why::Number(Field::Size)));
+    field[..4].copy_from_slice(&[0x80, 0, 0, 1]);
+    assert_eq!(size(&field), Err(Why::Number(Field::Size)));
+    field[3] = 0;
+    assert_eq!(size(&field), Ok(u64::MAX));
+}
+
+#[test]
+fn signed_legacy_checksum_counts_non_ascii_bytes_as_i8() {
+    let mut file = raw(b'0', "é".as_bytes(), b"", b"x");
+    file[148..156].fill(b' ');
+    let sum: i32 = file[..512].iter().map(|&b| i32::from(i8::from_ne_bytes([b]))).sum();
+    file[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    let got = must_ok(read_all(&archive(&[file]), LIMITS, &[], NoPlant), "signed legacy checksum");
+    assert_eq!(got[0].path, "é");
+}
+
+#[test]
+fn directory_obligations_survive_header_order() {
+    let pivot = || raw(b'2', b"d/x", b".", b"");
+    let parent = || raw(b'2', b"l", b"d/x/../../file", b"");
+    assert_eq!(refused(&[pivot(), parent()], LIMITS), Why::ThroughLink);
+    assert_eq!(refused(&[parent(), pivot()], LIMITS), Why::TargetEscapes);
+    for target in [b"d/x/".as_slice(), b"d/x/.", b"d/x/y"] {
+        let link = || raw(b'2', b"l", target, b"");
+        assert_eq!(refused(&[pivot(), link()], LIMITS), Why::ThroughLink);
+        assert_eq!(refused(&[link(), pivot()], LIMITS), Why::UnderTarget);
+    }
+    let child = || raw(b'0', b"d//x/./child", b"", b"");
+    assert_eq!(refused(&[child(), pivot()], LIMITS), Why::PathConflict);
+    assert_eq!(refused(&[child(), child()], LIMITS), Why::Duplicate);
+    assert_eq!(refused(&[raw(b'0', b"d/x", b"", b""), child()], LIMITS), Why::PathConflict);
+    assert_eq!(refused(&[raw(b'2', b"l", b"l/..", b"")], LIMITS), Why::ThroughLink);
+    let valid = archive(&[
+        child(),
+        raw(b'5', b"d/x/", b"", b""),
+        raw(b'2', b"d/xy", b"x/child", b""),
+        raw(b'1', b"alias", b"./d/x/child", b""),
+    ]);
+    let got = must_ok(read_all(&valid, LIMITS, &[1, 511, 12], NoPlant), "directory after child, distinct sibling");
+    assert_eq!(got[2].what, "symlink d/x/child");
+    assert_eq!(got[3].what, "hardlink d/x/child");
+}
+
+#[test]
+fn shared_link_prefixes_stay_distinct_across_index_growth() {
+    let arena = heap();
+    with alloc = arena {
+        let mut out = Vec::new();
+        let mut sink = (&mut out, arena);
+        let mut writer = crate::Writer::new();
+        for i in (0..1024).rev() {
+            must_ok(
+                writer.entry_into(&format!("pkg/l{i}"), Make::Symlink { target: "lib/tool" }, &[], &mut sink),
+                "sibling link",
+            );
+        }
+        must_ok(writer.entry_into("pkg/l1024", Make::File { exec: false }, b"x", &mut sink), "distinct name");
+        must_ok(writer.entry_into("pkg/lib", Make::Symlink { target: "other" }, &[], &mut sink), "late link");
+        must_ok(writer.finish_into(&mut sink), "finish");
+        let error = must_err(read_all(&out, LIMITS, &[511, 1, 513], NoPlant), "shared target directory");
+        assert_eq!(error.entry, 1025);
+        assert_eq!(error.why, Why::UnderTarget);
+    }
+}
+
+#[test]
+fn hard_links_require_a_prior_file_and_unambiguous_names() {
+    let hard = |target: &[u8]| raw(b'1', b"h", target, b"");
+    let file = || raw(b'0', b"x", b"", b"");
+    assert_eq!(refused(&[hard(b"x"), file()], LIMITS), Why::HardLinkTarget);
+    assert_eq!(refused(&[raw(b'5', b"x", b"", b""), hard(b"x")], LIMITS), Why::HardLinkTarget);
+    assert_eq!(refused(&[raw(b'2', b"x", b"y", b""), hard(b"x")], LIMITS), Why::ThroughLink);
+    assert_eq!(refused(&[file(), hard(b"x/")], LIMITS), Why::Target(PathWhy::NotNormal));
+    assert_eq!(refused(&[hard(b"../x")], LIMITS), Why::Target(PathWhy::Parent));
+    assert_eq!(refused(&[hard(b"/x")], LIMITS), Why::Target(PathWhy::Absolute));
+    assert_eq!(refused(&[hard(b"./c:x")], LIMITS), Why::Target(PathWhy::Absolute));
+    assert_eq!(refused(&[raw(b'0', b"./C:/x", b"", b"")], LIMITS), Why::Path(PathWhy::Absolute));
+    assert_eq!(refused(&[raw(b'2', b"l", b"../C:/x", b"")], LIMITS), Why::Target(PathWhy::Absolute));
+    assert_eq!(refused(&[raw(b'L', b"long", b"", b"x\0y\0"), file()], LIMITS), Why::Path(PathWhy::Nul));
+}
+
+#[test]
+fn a_refused_link_cannot_be_followed_by_a_successful_finish() {
+    let mut reader = crate::Reader::new_in(LIMITS, heap());
+    let error = must_err(reader.step(&raw(b'2', b"l", b"../x", b"")), "escapes");
+    assert_eq!(error.why, Why::TargetEscapes);
+    assert_eq!(reader.step(&[0; 1024]), Err(error));
+    assert_eq!(reader.finish(), Err(error));
+}
+
+#[test]
+fn a_short_entry_stays_open_until_all_its_bytes_arrive() {
+    let arena = heap();
+    with alloc = arena {
+        let mut writer = crate::Writer::new();
+        let mut out = Vec::new();
+        let mut sink = (&mut out, arena);
+        must_ok(writer.begin_into("x", Make::File { exec: false }, 1, &mut sink), "header");
+        assert_eq!(must_err(writer.end_into(&mut sink), "short").why, crate::WriteWhy::Size { declared: 1, written: 0 });
+        assert_eq!(must_err(writer.finish_into(&mut sink), "still open").why, crate::WriteWhy::Order);
+        must_ok(writer.data_into(b"x", &mut sink), "complete the file");
+        must_ok(writer.end_into(&mut sink), "pad");
+        must_ok(writer.finish_into(&mut sink), "finish");
+        assert_eq!(must_ok(read_all(&out, LIMITS, &[], NoPlant), "valid")[0].bytes.as_slice(), b"x");
+    }
 }
 
 /// The escape oracle's invariants: a hostile archive is refused.
@@ -396,7 +692,7 @@ fn escape(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<Escap
         let link = got[..i].iter().find(|l| {
             l.what.starts_with("symlink")
                 && e.path.starts_with(&l.path[..])
-                && e.path.as_bytes().get(l.path.len()).is_none_or(|&b| b == b'/')
+                && e.path.as_bytes().get(l.path.len()).map_or(true, |&b| b == b'/')
         });
         if let Some(link) = link {
             return Err(Broken::Oracle(EscapeBroken::ThroughLinkTaken { path: e.path.clone(), link: link.path.clone() }));
@@ -426,9 +722,55 @@ fn format_faults_are_refused() {
     assert_eq!(refused(&[raw(b'0', b"f", b"", b"xyz")], small), Why::EntryOver { size: 3, most: 2 });
     assert_eq!(refused(&[raw(b'L', b"././@LongLink", b"", b"0123456789\0")], small), Why::MetaOver { size: 11, most: 8 });
     // The error names its entry: the second, at byte 1024.
-    let e = read_all(&archive(&[raw(b'0', b"ok", b"", b"x"), raw(b'0', b"../bad", b"", b"")]), LIMITS, &[], NoPlant)
-        .expect_err("refused");
+    let e = must_err(
+        read_all(&archive(&[raw(b'0', b"ok", b"", b"x"), raw(b'0', b"../bad", b"", b"")]), LIMITS, &[], NoPlant),
+        "refused",
+    );
     assert_eq!((e.entry, e.at, e.name.bytes()), (1, 1024, &b"../bad"[..]));
+}
+
+#[test]
+fn ustar_absolute_name_with_prefix_and_truncated_or_malformed_blocks_are_refused() {
+    // A ustar header whose `prefix` is relative but whose `name` starts with `/`
+    // must be rejected as absolute rather than merged into `prefix//name`.
+    let mut h = [0u8; 512];
+    let name = b"/etc/passwd";
+    let prefix = b"pkg";
+    h[..name.len()].copy_from_slice(name);
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[124..136].copy_from_slice(b"00000000000\0");
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[345..345 + prefix.len()].copy_from_slice(prefix);
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    assert_eq!(refused(&[h.to_vec()], LIMITS), Why::Path(PathWhy::Absolute));
+
+    // Truncated EOF trails: single zero block, partial second zero block, partial header.
+    let file = raw(b'0', b"f", b"", b"x");
+    let mut one_zero = file.clone();
+    one_zero.extend_from_slice(&[0u8; 512]);
+    assert_eq!(read_all(&one_zero, LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::Truncated));
+    let mut partial_second = one_zero;
+    partial_second.extend_from_slice(&[0u8; 100]);
+    assert_eq!(read_all(&partial_second, LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::Truncated));
+    assert_eq!(read_all(&file[..128], LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::Truncated));
+
+    // Malformed PAX records: under-sized length, missing newline, missing `=`, control key, empty meta.
+    let ok_file = || raw(b'0', b"f", b"", b"");
+    for bad_pax in [
+        b"".as_slice(),
+        b"1 a=b\n",
+        b"9 path=x!",
+        b"9 path_x\n",
+        b"5 =x\n",
+        b"8 a\x01b=x\n",
+    ] {
+        assert_eq!(refused(&[raw(b'x', b"pax", b"", bad_pax), ok_file()], LIMITS), Why::PaxRecord);
+    }
 }
 
 impl blaze_sim::Limits for Limits {
@@ -501,9 +843,11 @@ fn headers(archive: &[u8]) -> StdVec<(u8, u64)> {
         if block.iter().all(|&b| b == 0) {
             break;
         }
-        let size = crate::read::number(&block[124..136], Field::Size).expect("our writer's size field");
+        let size = must_ok(crate::read::number(&block[124..136], Field::Size), "our writer's size field");
         out.push((block[156], size));
-        at += 512 + (size as usize).div_ceil(512) * 512;
+        let len = must_ok(usize::try_from(size), "generated entry fits in memory");
+        let blocks = len / 512 + if len % 512 == 0 { 0 } else { 1 };
+        at += 512 + blocks * 512;
     }
     out
 }
@@ -512,7 +856,7 @@ fn headers(archive: &[u8]) -> StdVec<(u8, u64)> {
 const BOUNDS: Shape = Shape { most_entries: 4, most_depth: 2, most_bytes: 1200 };
 
 /// An archive written here, read under drawn bounds: refused only at a bound it passes.
-fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
+fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> using alloc: Alloc<'_> {
     let limits: Limits = tape.limits();
     let entries = entries(tape, BOUNDS);
     let archive = write_all(&entries, NoPlant);
@@ -523,10 +867,10 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
     match read_all(&archive, limits, &[], NoPlant) {
         Ok(got) => {
             let passed = |bound| Err(Broken::Oracle(BoundBroken::Passed { bound, limits }));
-            if hs.len() > limits.most_entries as usize {
+            if hs.len() > limits.most_entries.widen_to::<usize>() {
                 return passed("most entries");
             }
-            if longest > limits.most_path as usize {
+            if longest > limits.most_path.widen_to::<usize>() {
                 return passed("most path");
             }
             if hs.iter().any(|h| h.0 == b'x' && h.1 > u64::from(limits.most_meta)) {
@@ -545,12 +889,12 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
             Ok(())
         }
         Err(e) => {
-            let at = e.entry as usize;
+            let at = e.entry.widen_to::<usize>();
             let header = hs.get(at).copied();
             let legal = match e.why {
                 Why::EntriesOver { most } => {
                     tape.reach(BoundPoint::EntriesOver);
-                    most == limits.most_entries && hs.len() > most as usize && at == most as usize
+                    most == limits.most_entries && e.entry == most && at < hs.len()
                 }
                 Why::Path(PathWhy::TooLong { len, most }) => {
                     tape.reach(BoundPoint::PathOver);
@@ -568,7 +912,26 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
                     tape.reach(BoundPoint::TotalOver);
                     most == limits.most_total && at < hs.len() && files(at + 1).sum::<u64>() > most
                 }
-                why => return Err(Broken::Oracle(BoundBroken::Refused { why })),
+                Why::Checksum { .. }
+                | Why::Number(_)
+                | Why::EndBlock
+                | Why::Truncated
+                | Why::PaxRecord
+                | Why::Kind(_)
+                | Why::Device(_)
+                | Why::LinksRefused
+                | Why::Path(
+                    PathWhy::Empty | PathWhy::Absolute | PathWhy::Parent | PathWhy::Nul
+                    | PathWhy::Backslash | PathWhy::Newline | PathWhy::Repository | PathWhy::NotUtf8(_) | PathWhy::NotNormal,
+                )
+                | Why::Target(_)
+                | Why::TargetEscapes
+                | Why::ThroughLink
+                | Why::UnderTarget
+                | Why::Duplicate
+                | Why::PathConflict
+                | Why::HardLinkTarget
+                | Why::Alloc(_) => return Err(Broken::Oracle(BoundBroken::Refused { why: e.why })),
             };
             match legal {
                 true => Ok(()),
@@ -580,5 +943,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
 
 #[test]
 fn each_bound_refuses_at_itself_and_nowhere_else() {
-    check(Config::cases(1024).must_reach_points(<BoundPoint as Point>::IDS), bounds);
+    check(Config::cases(1024).must_reach_points(<BoundPoint as Point>::IDS), |tape| {
+        with alloc = heap() { bounds(tape) }
+    });
 }

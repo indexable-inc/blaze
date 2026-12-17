@@ -49,7 +49,7 @@ const HEAD: usize = 8;
 /// The digest a `Links` part's source and out are: of the table's whole bytes.
 pub fn table_digest(table: &[u8]) -> ContentId {
     let mut h = Hasher::new(DIGEST_DOMAIN);
-    h.update(&(table.len() as u64).to_le_bytes()).update(table);
+    h.update(&blaze_own::Int::widen_to::<u64>(table.len()).to_le_bytes()).update(table);
     h.finish()
 }
 
@@ -246,7 +246,7 @@ pub fn program_image<'a>(
 }
 
 /// The laid-out native image at image-relative addresses (base 0) for `blaze export`'s native
-/// merge (`blaze_export::ProgramIn::natives`).
+/// merge (`blaze_export::RecordsProgramIn::natives`).
 pub fn program_layout<'a>(
     crates: &'a [ProgramCrate<'a>],
     installs: &'a [Linked<'a>],
@@ -310,21 +310,25 @@ struct Reader<'b> {
 
 impl<'b> Reader<'b> {
     fn take(&mut self, n: usize) -> Result<&'b [u8], TableError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.b.len()).ok_or(TableError::Form { at: self.at, why: "the link table is cut short" })?;
-        let bytes = &self.b[self.at..end];
+        let short = TableError::Form { at: self.at, why: "the link table is cut short" };
+        let end = self.at.checked_add(n).ok_or(short)?;
+        let bytes = self.b.get(self.at..end).ok_or(short)?;
         self.at = end;
         Ok(bytes)
     }
     fn u8(&mut self) -> Result<u8, TableError> {
-        Ok(self.take(1)?[0])
+        let byte = self.b.get(self.at).ok_or(TableError::Form { at: self.at, why: "the link table is cut short" })?;
+        self.at += 1;
+        Ok(*byte)
     }
     fn u32(&mut self) -> Result<u32, TableError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let at = self.at;
+        let bytes = self.take(4)?.try_into().map_err(|_| TableError::Form { at, why: "incomplete link table word" })?;
+        Ok(u32::from_le_bytes(bytes))
     }
     fn str(&mut self) -> Result<&'b str, TableError> {
         let at = self.at;
-        let n = self.u32()? as usize;
+        let n = usize::try_from(self.u32()?).map_err(|_| TableError::Form { at, why: "name length exceeds address space" })?;
         core::str::from_utf8(self.take(n)?).map_err(|_| TableError::Form { at, why: "a name that is not UTF-8" })
     }
 }

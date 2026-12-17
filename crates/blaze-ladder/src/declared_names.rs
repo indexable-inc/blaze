@@ -47,7 +47,7 @@ impl core::fmt::Display for DeclaredNamesError {
     }
 }
 
-impl core::error::Error for DeclaredNamesError {}
+impl std::error::Error for DeclaredNamesError {}
 
 /// What one built instance names, by symbol (the module doc).
 pub struct DeclaredNames<'a> {
@@ -127,8 +127,8 @@ impl Declares for DeclaredNames<'_> {
             return None;
         }
         let first = self.rows.partition_point(|r| r.symbol < target.symbol);
-        let row = self.rows[first..].iter().take_while(|r| r.symbol == target.symbol).find(|r| r.kind.space() == target.space)?;
-        let name = self.text.as_slice().get(row.at as usize..row.at as usize + row.len as usize)?;
+        let row = self.rows.as_slice().get(first..)?.iter().take_while(|r| r.symbol == target.symbol).find(|r| r.kind.space() == target.space)?;
+        let name = self.text.as_slice().get(blaze_own::blaze_int::idx(row.at)..blaze_own::blaze_int::idx(row.at) + blaze_own::blaze_int::idx(row.len))?;
         Some(Declare { kind: row.kind, item: row.item, name })
     }
 }

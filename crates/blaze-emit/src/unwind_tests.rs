@@ -4,6 +4,7 @@
 //! the cleanup gets none; `resume` calls `_Unwind_Resume`, whose call gets a row that lands
 //! nowhere. The literal-word form refuses it.
 
+use crate::test_support::{must_ok, must_ok_msg, must_some};
 use std::alloc::Global;
 
 use blaze_code::unwind::{Action, Frame};
@@ -53,11 +54,11 @@ fn with_cleanup() -> Func<Global> {
     let exception = b.param(Ty::PTR);
     b.call(Flags::NONE, dropper, one_ptr, &[exception]);
     b.resume(exception);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 fn inst(code: &[u8], at: u32) -> u32 {
-    let a = at as usize;
+    let a = must_ok(usize::try_from(at));
     u32::from_le_bytes([code[a], code[a + 1], code[a + 2], code[a + 3]])
 }
 
@@ -67,18 +68,18 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     static TEST_HEAP: Erased<TestHeap> = Erased::new(TestHeap);
     let alloc = Alloc::of(&TEST_HEAP);
     let func = with_cleanup();
-    let (mut record, _) = emit_record(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &ByPlace, &crate::RoutinePlaces::NONE, ISA, alloc).expect("emits");
-    declare(&mut record, &BasicDeclares).expect("declares");
-    let sealed = seal(record).expect("seals");
+    let (mut record, _) = must_ok_msg(emit_record(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &ByPlace, &crate::RoutinePlaces::NONE, ISA, alloc), "emits");
+    must_ok_msg(declare(&mut record, &BasicDeclares), "declares");
+    let sealed = must_ok_msg(seal(record), "seals");
     let mut bytes = Vec::new_in(alloc);
     encode(&sealed, &mut bytes);
-    let view = read(&bytes).unwrap();
+    let view = must_ok(read(&bytes));
     let resume = blaze_code::record::Symbol::of_name("_Unwind_Resume");
     assert_eq!(view.name(resume), Some("_Unwind_Resume"), "resume calls `_Unwind_Resume`");
-    let rows = view.unwind().expect("the rows are well formed");
+    let rows = must_ok_msg(view.unwind(), "the rows are well formed");
     assert_eq!(rows.frame(), Some(Frame::PLAIN));
     let code = view.code();
-    let blrs = (0..code.len() as u32 / 4).filter(|&i| inst(code, 4 * i) == BLR_X16).count();
+    let blrs = (0..must_ok(u32::try_from(code.len() / 4))).filter(|&i| inst(code, 4 * i) == BLR_X16).count();
     assert_eq!(blrs, 4, "plain, may_panic, dropper, _Unwind_Resume");
     assert_eq!(rows.rows(), 3, "plain's, may_panic's and _Unwind_Resume's");
     let (first, second, third) = (rows.row(0), rows.row(1), rows.row(2));
@@ -88,7 +89,7 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     assert_eq!(inst(code, second.start), BLR_X16);
     // `_Unwind_Resume`'s `blr`, the last, continues though it is in the cleanup: phase 2 asks
     // this frame of it, and with no row the process aborts ("_Unwind_Resume() can't return").
-    let last = (0..code.len() as u32 / 4).rev().find(|&i| inst(code, 4 * i) == BLR_X16).unwrap();
+    let last = must_some((0..must_ok(u32::try_from(code.len() / 4))).rev().find(|&i| inst(code, 4 * i) == BLR_X16));
     assert_eq!((third.action, third.landing, third.len, third.start), (Action::Continue, 0, 4, 4 * last), "resume's row");
     // `sp` put back from `x29` first (pass/stack.rs: an `invoke` with stacked arguments lands
     // with `sp` lowered): `sub x16, x29, #hi, lsl #12; sub x16, x16, #lo; mov sp, x16`.
@@ -98,7 +99,7 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     // Then `str x0, [sp, #imm]`: the exception pointer to the landing block's parameter cell.
     assert_eq!(inst(code, second.landing + 12) & 0xffc0_03ff, 0xf900_03e0, "the landing's fourth instruction");
     // The dropper's `blr`, inside the cleanup, has no row: an unwind out of it ends the program.
-    let in_cleanup = (second.landing / 4..code.len() as u32 / 4).find(|&i| inst(code, 4 * i) == BLR_X16).unwrap();
+    let in_cleanup = must_some((second.landing / 4..must_ok(u32::try_from(code.len() / 4))).find(|&i| inst(code, 4 * i) == BLR_X16));
     assert_ne!(in_cleanup, last, "the dropper's call is before resume's");
     assert!((0..rows.rows()).all(|i| rows.row(i).start != 4 * in_cleanup));
     println!("unwind rows: {} rows (continue, cleanup, continue) for {blrs} calls; the landing stores x0 first", rows.rows());

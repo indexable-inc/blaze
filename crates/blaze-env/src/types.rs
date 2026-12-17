@@ -502,7 +502,8 @@ impl HostPlatform {
             "aarch64-apple-darwin" | "darwin" | "macos" | "DarwinAarch64" => {
                 Some(HostPlatform::DarwinAarch64)
             }
-            "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" | "linux" | "LinuxAarch64" => {
+            // LinuxAarch64 identifies the GNU ABI in pins and cache keys.
+            "aarch64-unknown-linux-gnu" | "linux" | "LinuxAarch64" => {
                 Some(HostPlatform::LinuxAarch64)
             }
             "aarch64-blaze-os" | "blaze-os" | "bare-metal" | "BlazeOsBareMetalAarch64" => {
@@ -713,8 +714,13 @@ impl CapProfile {
         }
     }
 
-    /// Deterministic BLAKE3 digest representing this built-in capability profile.
+    /// Deterministic BLAKE3 digest for built-ins. Custom profiles have no
+    /// default and require an explicit manifest digest at verification.
     pub fn default_manifest_digest(self) -> CapManifestDigest {
+        match self {
+            CapProfile::Custom => return CapManifestDigest::ZERO,
+            CapProfile::ReadOnly | CapProfile::Workspace | CapProfile::Net | CapProfile::Full => {}
+        }
         let mut h = blaze_blake3::Hasher::new_derive_key("blaze-env cap-profile v1");
         h.update(self.as_str().as_bytes());
         CapManifestDigest::from_bytes(h.finalize())
@@ -820,6 +826,8 @@ pub enum EnvError {
     UnsupportedLockVersion { found: u32 },
     /// Malformed field or line in a lockfile or generation ledger.
     MalformedWireLine { line: u32, what: &'static str },
+    /// Wire encoder produced invalid UTF-8.
+    InvalidWireText(core::str::Utf8Error),
     /// Lockfile integrity seal does not match recomputed BLAKE3 of its body (Rule 74).
     TamperedLockDigest {
         expected: LockDigest,
@@ -853,6 +861,12 @@ pub enum EnvError {
     AllocFailed,
 }
 
+impl From<blaze_own::AllocFailure> for EnvError {
+    fn from(_: blaze_own::AllocFailure) -> Self {
+        Self::AllocFailed
+    }
+}
+
 impl Show for EnvError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
@@ -873,6 +887,9 @@ impl Show for EnvError {
             }
             EnvError::UnsupportedLockVersion { found } => {
                 out.str("unsupported `BLZENV01` lockfile version ").int(found);
+            }
+            EnvError::InvalidWireText(error) => {
+                out.str("invalid UTF-8 in encoded wire text at byte ").int(error.valid_up_to());
             }
             EnvError::MalformedWireLine { line, what } => {
                 out.str("malformed wire record at line ")

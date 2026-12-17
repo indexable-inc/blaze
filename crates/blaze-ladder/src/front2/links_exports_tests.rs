@@ -42,7 +42,7 @@ fn links_of<'a>(text: &'a str, bump: Bump<'a>) -> Result<CrateLinks<'a>, LinksEr
 /// first `expect_err` panics with "two exporters of `f` were merged".
 #[test]
 fn two_exporters_of_one_name_refused() {
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let erased = Erased::new(&frame);
     let bump = erased.bump();
 
@@ -90,7 +90,7 @@ fn two_exporters_of_one_name_refused() {
 /// through `native_links::write_table` / `open_table` (TABLE_FORM 2).
 #[test]
 fn link_section_init_array_statics_collected_sorted_and_round_tripped() {
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -112,9 +112,9 @@ static CFG_OUT_INIT: extern \"C\" fn() = f;\n";
 
     let linux: &[(&str, Option<&str>)] = &[("target_os", Some("linux")), ("unix", None)];
     let outline = blaze_zir::file_items::outline(src, Edition::E2024, alloc);
-    let mut gather = Gather::new("bstd", Edition::E2024, linux, &[], bump).expect("gather");
-    gather.text(TextOf::File("src/rt/block.rs"), src, &outline, &|at| Entry::Keyed(index_key(at))).expect("text");
-    let links = gather.finish().expect("finish");
+    let mut gather = crate::must_ok(Gather::new("bstd", Edition::E2024, linux, &[], bump), "gather");
+    crate::must_ok(gather.text(TextOf::File("src/rt/block.rs"), src, &outline, &|at| Entry::Keyed(index_key(at))), "text");
+    let links = crate::must_ok(gather.finish(), "finish");
     assert_eq!(
         links.inits.as_slice(),
         [
@@ -126,8 +126,8 @@ static CFG_OUT_INIT: extern \"C\" fn() = f;\n";
 
     // Round-trip through `native_links::write_table` / `open_table` (TABLE_FORM 2).
     let mut table_bytes = crate::guarded::Covariant::new(blaze_own::cap::Vec::new(), alloc);
-    with alloc = alloc { crate::native_links::write_table(&links, &mut table_bytes) }.expect("write_table");
-    let opened = match crate::native_links::open_table(table_bytes.as_slice(), alloc).expect("open_table") {
+    crate::must_ok(with alloc = alloc { crate::native_links::write_table(&links, &mut table_bytes) }, "write_table");
+    let opened = match crate::must_ok(crate::native_links::open_table(table_bytes.as_slice(), alloc), "open_table") {
         crate::native_links::Table::Links(opened) => opened,
         crate::native_links::Table::Refused(msg) => panic!("unexpected refusal: {msg}"),
     };

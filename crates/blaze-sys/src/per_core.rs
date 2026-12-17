@@ -6,6 +6,7 @@
 //! - **Linux (`aarch64`, `x86_64`):** reads `/proc/stat` directly via raw `openat`/`read`
 //!   syscalls (`crate::linux::fs`, zero libc, zero allocations) into a bounded stack buffer and
 //!   parses `cpu<N>` tick counters with [`parse_linux_proc_stat`].
+//! - **Windows:** reports aggregate system times as a single entry.
 //! - **Other targets:** returns [`Errno::NoSys`].
 
 use crate::Errno;
@@ -48,23 +49,15 @@ impl CoreTicks {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn utilization_pct(prev: Self, curr: Self) -> u8 {
-        let d_user = curr.user.saturating_sub(prev.user);
-        let d_sys = curr.system.saturating_sub(prev.system);
-        let d_nice = curr.nice.saturating_sub(prev.nice);
-        let d_idle = curr.idle.saturating_sub(prev.idle);
+        // Four u64 deltas need up to 66 bits. Saturating their sum at u64::MAX
+        // would inflate utilization when both busy and idle counters advance.
+        let d_user = crate::u128_from_u64(curr.user.saturating_sub(prev.user));
+        let d_sys = crate::u128_from_u64(curr.system.saturating_sub(prev.system));
+        let d_nice = crate::u128_from_u64(curr.nice.saturating_sub(prev.nice));
+        let d_idle = crate::u128_from_u64(curr.idle.saturating_sub(prev.idle));
         let busy = d_user.saturating_add(d_sys).saturating_add(d_nice);
         let total = busy.saturating_add(d_idle);
-        if total == 0 {
-            return 0;
-        }
-        // Use u128 intermediate and `checked_div` so neither overflow nor div-by-zero panic paths
-        // exist under `#[blaze::nopanic]`.
-        let num = (busy as u128).saturating_mul(100).saturating_add((total as u128) >> 1);
-        let pct = match num.checked_div(total as u128) {
-            Some(v) => v,
-            None => 0,
-        };
-        if pct > 100 { 100 } else { pct as u8 }
+        crate::proc_telemetry::percent(busy, total)
     }
 }
 
@@ -117,7 +110,7 @@ pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
         const MAX_READS: usize = 16;
 
         let mut buf = [0u8; STAT_BUF];
-        let len = read_proc_file(crate::Path::new(c"/proc/stat"), &mut buf, MAX_READS)?;
+        let len = read_proc_file(crate::Path::new(const { crate::cstr_from_nul(b"/proc/stat\0") }), &mut buf, MAX_READS)?;
         let slice = buf.get(..len).unwrap_or(&[]);
         Ok(parse_linux_proc_stat(slice, out))
     }
@@ -169,18 +162,23 @@ pub fn sample_windows_process_times() -> Result<(u64, u64), Errno> {
 #[blaze::nopanic]
 pub fn parse_linux_proc_stat(data: &[u8], out: &mut [CoreTicks]) -> usize {
     let cap = out.len().min(MAX_CORES);
-    if cap == 0 {
-        return 0;
-    }
     let mut written = 0usize;
-    for line in data.split(|&b| b == b'\n') {
-        if written == cap {
-            break;
+    let mut rows = data;
+    while written < cap && !rows.is_empty() {
+        // Consume the newline with the row. Keep the bounds proof local to
+        // this nopanic body instead of relying on the slice Split iterator.
+        let start = rows;
+        while let [byte, tail @ ..] = rows {
+            rows = tail;
+            if *byte == b'\n' {
+                break;
+            }
         }
+        let Some(line) = start.get(..start.len().saturating_sub(rows.len())) else {
+            break;
+        };
         // Match `cpu<digit>...` (skipping aggregate `cpu  ...` and non-cpu rows).
-        let (Some(&b'c'), Some(&b'p'), Some(&b'u'), Some(&d)) =
-            (line.first(), line.get(1), line.get(2), line.get(3))
-        else {
+        let [b'c', b'p', b'u', d, ..] = line else {
             continue;
         };
         if !d.is_ascii_digit() {
@@ -188,7 +186,7 @@ pub fn parse_linux_proc_stat(data: &[u8], out: &mut [CoreTicks]) -> usize {
         }
 
         // Skip CPU index digits to the first whitespace separator.
-        let mut cursor = 3usize;
+        let mut cursor = 4usize;
         while let Some(&b) = line.get(cursor) {
             if b.is_ascii_digit() {
                 cursor = cursor.wrapping_add(1);
@@ -247,7 +245,7 @@ pub fn parse_linux_proc_stat(data: &[u8], out: &mut [CoreTicks]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CoreTicks, parse_linux_proc_stat};
 
     #[test]
     fn utilization_pct_handles_idle_half_full_and_edge_cases() {
@@ -274,6 +272,8 @@ mod tests {
         let huge_prev = CoreTicks::ZERO;
         let huge_curr = CoreTicks { user: u64::MAX / 4, system: u64::MAX / 4, idle: u64::MAX / 2, nice: 0 };
         assert_eq!(CoreTicks::utilization_pct(huge_prev, huge_curr), 50);
+        let max = CoreTicks { user: u64::MAX, system: u64::MAX, idle: u64::MAX, nice: u64::MAX };
+        assert_eq!(CoreTicks::utilization_pct(CoreTicks::ZERO, max), 75);
     }
 
     #[test]
@@ -295,13 +295,22 @@ ctxt 99999\n";
         let mut tiny = [CoreTicks::ZERO; 2];
         assert_eq!(parse_linux_proc_stat(sample, &mut tiny), 2);
         assert_eq!(tiny[1], cores[1]);
+
+        let short = b"\ncp\ncpu0 1 2 3\n4\ncpu12\t10 20 30 40";
+        assert_eq!(parse_linux_proc_stat(short, &mut []), 0);
+        assert_eq!(parse_linux_proc_stat(short, &mut tiny), 1);
+        assert_eq!(tiny[0], CoreTicks { user: 10, nice: 20, system: 30, idle: 40 });
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
     #[test]
     fn sample_per_core_ticks_reads_live_cores_and_valid_deltas() {
+        use super::{MAX_CORES, compute_per_core_pct, sample_per_core_ticks};
         let mut first = [CoreTicks::ZERO; MAX_CORES];
-        let n1 = sample_per_core_ticks(&mut first).expect("first per-core tick sample");
+        let n1 = crate::test_support::ok(sample_per_core_ticks(&mut first));
         assert!(n1 > 0, "expected at least 1 logical CPU core");
         assert!(n1 <= MAX_CORES);
         assert!(
@@ -318,7 +327,7 @@ ctxt 99999\n";
         std::thread::sleep(core::time::Duration::from_millis(25));
 
         let mut second = [CoreTicks::ZERO; MAX_CORES];
-        let n2 = sample_per_core_ticks(&mut second).expect("second per-core tick sample");
+        let n2 = crate::test_support::ok(sample_per_core_ticks(&mut second));
         assert_eq!(n2, n1);
 
         let mut pcts = [0u8; MAX_CORES];

@@ -9,7 +9,7 @@
 //! task/lower.rs `make_key` clears in every names-record key). The body's own store lowers it now.
 //! A child of main.rs's tests, beside engine_check_tests.rs, whose helpers it uses.
 
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, engine_check, stdout, write};
 use super::engine_check_tests::{engine_opts, error_lines, opts};
 use blaze_ladder::front2::tables::seeds::BodyLocals;
 

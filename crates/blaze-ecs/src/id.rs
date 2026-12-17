@@ -87,14 +87,16 @@ impl fmt::Display for Entity {
 /// [`Parent`] as a component keeps 1,000+ nested UI/scene entities in a **single shared archetype
 /// table** while [`World::set_parent`] maintains an O(1) parent-children reverse index and
 /// [`ParentDepth`] for topological cascade traversal.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Parent(pub Entity);
 
 /// Automatic hierarchy depth maintained alongside [`Parent`] (`0` for roots, `parent.depth + 1`
 /// for children), enabling deterministic parent-before-child cascade traversal without table
 /// fragmentation.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct ParentDepth(pub u32);
 
@@ -123,7 +125,8 @@ pub enum OnDeletePolicy {
 }
 
 /// Typed component registry identifier.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct ComponentId(pub u32);
 
@@ -134,7 +137,8 @@ impl fmt::Debug for ComponentId {
 }
 
 /// Typed archetype table identifier (`TableId(0)` is always the empty archetype).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct TableId(pub u32);
 
@@ -219,7 +223,7 @@ impl Id {
 }
 
 /// Deterministic built-in Flecs 4.2 relation and trait entities created on `World::new`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct Builtins {
     /// Exclusive parent-child hierarchy relation (`Exclusive`, `Traversable`, `Acyclic`, `OnDeleteTarget(Delete)`).
     pub child_of: Entity,

@@ -3,8 +3,9 @@
 //! refuses whatever would escape its destination, and a deterministic writer. `no_std`, no IO:
 //! bytes in, events out ([`Reader`]); entries in, bytes out ([`Writer`]).
 //!
-//! The reader checks the format and the paths; what to do with an entry (which names to keep,
-//! case folding, modes, times, writing files) is its caller's, as in blaze-fetch's `unpack`. A
+//! The reader checks the format and the paths, including ASCII case aliases of symlinks.
+//! Hard links require exact names. Callers must check destination-specific aliases
+//! (including Unicode folding and normalization) before writing files. A
 //! `.crate` file is a gzip member: `blaze_deflate::GzipDecoder` feeds this reader.
 
 #![no_std]
@@ -20,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 mod error;
 mod path;
@@ -35,3 +36,30 @@ pub use error::{Error, Field, Name, PathWhy, Why};
 pub use plant::TarPlant;
 pub use read::{Entry, Event, Kind, Limits, Links, PlantedReader, Reader, Step};
 pub use write::{Make, PlantedWriter, WriteError, WriteWhy, Writer};
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}

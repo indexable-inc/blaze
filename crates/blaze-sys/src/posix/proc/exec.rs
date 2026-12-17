@@ -17,6 +17,9 @@ use super::{returned, said};
 use crate::{Errno, Path, posix::types::pid_t};
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin unistd.h uses int pids and C pointers. Callers keep paths and argument
+// strings NUL-terminated, vectors null-ended and execv's environment stable.
+// The child must obey the post-fork restrictions below.
 unsafe extern "C" {
     /// `pid_t fork(void)` (unistd.h): a child with a copy of this process and only the calling
     /// thread; 0 in the child, its pid in the parent, -1 and `errno`. Until it execs or exits
@@ -78,6 +81,8 @@ pub use crate::macos::cold::getenv;
 pub use crate::macos::cold::unsetenv;
 
 #[cfg(target_os = "linux")]
+// SAFETY: stdlib.h accepts NUL-terminated names. Callers exclude environment mutation
+// while using borrowed results and all concurrent access during unsetenv.
 unsafe extern "C" {
     /// `char *getenv(const char *name)` (stdlib.h): returns a pointer to the environment value
     /// for `name` or null if unset, without allocating. Declaration only (never called from
@@ -158,14 +163,14 @@ pub use crate::linux::task::unshare as unshare_namespaces;
 /// `posix_spawnattr_t` (spawn.h, macOS): an opaque pointer `posix_spawnattr_init` fills.
 /// replaces libc::posix_spawnattr_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type posix_spawnattr_t = *mut core::ffi::c_void;
 
 /// `posix_spawn_file_actions_t` (spawn.h, macOS): an opaque pointer
 /// `posix_spawn_file_actions_init` fills.
 /// replaces libc::posix_spawn_file_actions_t
 #[cfg(target_os = "macos")]
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
+#[expect(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type posix_spawn_file_actions_t = *mut core::ffi::c_void;
 
 /// `POSIX_SPAWN_SETSIGDEF` (spawn.h, macOS): the signals of `posix_spawnattr_setsigdefault`
@@ -181,6 +186,9 @@ pub const POSIX_SPAWN_SETSIGDEF: c_int = 0x0004;
 pub const POSIX_SPAWN_SETSIGMASK: c_int = 0x0008;
 
 #[cfg(target_os = "macos")]
+// SAFETY: Darwin spawn.h uses pointer-sized handles. Callers pass exclusive init,
+// update and destroy slots, live initialized handles or null to spawn, a writable
+// optional pid, NUL-terminated strings and null-ended argv and envp.
 unsafe extern "C" {
     /// `int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *,
     /// const posix_spawnattr_t *, char *const argv[], char *const envp[])` (spawn.h): the
@@ -261,7 +269,7 @@ impl SpawnActions {
         let mut actions: posix_spawn_file_actions_t = core::ptr::null_mut();
         // SAFETY: `actions` is a live pointer the call fills with its own list (libSystem's
         // allocation, freed by `posix_spawn_file_actions_destroy` in `Drop`).
-        returned(unsafe { posix_spawn_file_actions_init(&raw mut actions) })?;
+        returned(unsafe { posix_spawn_file_actions_init(core::ptr::addr_of_mut!(actions)) })?;
         Ok(SpawnActions(actions))
     }
 
@@ -271,23 +279,24 @@ impl SpawnActions {
     #[blaze::nopanic]
     pub fn dup2(&mut self, from: crate::Fd, to: crate::Fd) -> Result<(), Errno> {
         // SAFETY: `self.0` is a list `init` made and `Drop` has not destroyed.
-        returned(unsafe { posix_spawn_file_actions_adddup2(&raw mut self.0, from.raw(), to.raw()) })
+        returned(unsafe { posix_spawn_file_actions_adddup2(core::ptr::addr_of_mut!(self.0), from.raw(), to.raw()) })
     }
 
     /// The pointer `posix_spawn` takes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_ptr(&self) -> *const posix_spawn_file_actions_t {
-        &raw const self.0
+        core::ptr::addr_of!(self.0)
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for SpawnActions {
     fn drop(&mut self) {
-        // SAFETY: the list `init` made, destroyed once, here; its only error is `EINVAL` for a
-        // list never made, which this type cannot hold.
-        _ = unsafe { posix_spawn_file_actions_destroy(&raw mut self.0) };
+        // SAFETY: only successful init constructs this owner. Drop destroys its list once.
+        if unsafe { posix_spawn_file_actions_destroy(core::ptr::addr_of_mut!(self.0)) } != 0 {
+            // EINVAL means an invalid list. Drop cannot report it or safely destroy it again.
+        }
     }
 }
 
@@ -303,8 +312,8 @@ impl SpawnAttr {
     #[blaze::nopanic]
     pub fn new() -> Result<SpawnAttr, Errno> {
         let mut attr: posix_spawnattr_t = core::ptr::null_mut();
-        // SAFETY: as `SpawnActions::new`, for an attribute object.
-        returned(unsafe { posix_spawnattr_init(&raw mut attr) })?;
+        // SAFETY: init writes one exclusive handle slot. Only success transfers ownership to Drop.
+        returned(unsafe { posix_spawnattr_init(core::ptr::addr_of_mut!(attr)) })?;
         Ok(SpawnAttr(attr))
     }
 
@@ -313,7 +322,7 @@ impl SpawnAttr {
     #[blaze::nopanic]
     pub fn set_flags(&mut self, flags: core::ffi::c_short) -> Result<(), Errno> {
         // SAFETY: `self.0` is an object `init` made and `Drop` has not destroyed.
-        returned(unsafe { posix_spawnattr_setflags(&raw mut self.0, flags) })
+        returned(unsafe { posix_spawnattr_setflags(core::ptr::addr_of_mut!(self.0), flags) })
     }
 
     /// `posix_spawnattr_setsigdefault`: the signals reset to their defaults in the child (with
@@ -321,31 +330,33 @@ impl SpawnAttr {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn set_signal_defaults(&mut self, signals: &crate::posix::signal::sigset_t) -> Result<(), Errno> {
-        // SAFETY: as `set_flags`; `signals` is a live set the call copies.
-        returned(unsafe { posix_spawnattr_setsigdefault(&raw mut self.0, signals) })
+        // SAFETY: the initialized handle is exclusive and the call copies the borrowed signal set.
+        returned(unsafe { posix_spawnattr_setsigdefault(core::ptr::addr_of_mut!(self.0), signals) })
     }
 
     /// `posix_spawnattr_setsigmask`: the child's signal mask (with [`POSIX_SPAWN_SETSIGMASK`]).
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn set_signal_mask(&mut self, mask: &crate::posix::signal::sigset_t) -> Result<(), Errno> {
-        // SAFETY: as `set_signal_defaults`.
-        returned(unsafe { posix_spawnattr_setsigmask(&raw mut self.0, mask) })
+        // SAFETY: the initialized handle is exclusive and the call copies the borrowed mask.
+        returned(unsafe { posix_spawnattr_setsigmask(core::ptr::addr_of_mut!(self.0), mask) })
     }
 
     /// The pointer `posix_spawn` takes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_ptr(&self) -> *const posix_spawnattr_t {
-        &raw const self.0
+        core::ptr::addr_of!(self.0)
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for SpawnAttr {
     fn drop(&mut self) {
-        // SAFETY: as `SpawnActions`' drop, for the attribute object.
-        _ = unsafe { posix_spawnattr_destroy(&raw mut self.0) };
+        // SAFETY: only successful init constructs this owner. Drop destroys its handle once.
+        if unsafe { posix_spawnattr_destroy(core::ptr::addr_of_mut!(self.0)) } != 0 {
+            // EINVAL means an invalid attribute handle. Retrying in Drop cannot repair it.
+        }
     }
 }
 
@@ -371,10 +382,12 @@ pub use crate::macos::cold::_NSGetEnviron;
 /// prior and post values), writes both `usize` words to a pipe, and terminates immediately
 /// via `SIGKILL` without allocating or taking locks.
 ///
-/// Pre-warms every function executed in the child before `fork()` so this works cleanly under
+/// Pre-warms the normal child path before `fork()` so this works cleanly under
 /// lazy slot JIT as well as AOT.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// Both targets check the child code after `fork` returns for allocation and panic.
+/// Only Linux extends those guarantees to the entire operation. Darwin's `fork` can
+/// run arbitrary registered `pthread_atfork` handlers.
+#[cfg_attr(target_os = "linux", blaze::noalloc, blaze::nopanic)]
 pub fn fork_atomic_swap(
     target: &core::sync::atomic::AtomicUsize,
     new: usize,
@@ -385,37 +398,25 @@ pub fn fork_atomic_swap(
     const WORD: usize = core::mem::size_of::<usize>();
     const LEN: usize = WORD * 2;
 
-    let (rd, wr) = sys_io::pipe()?;
-    let wr_fd = wr.fd();
-    // Pre-warm every function executed in the child before `fork()` (lazy slot JIT) using a
-    // local atomic so `target` is never written in the parent.
-    let _ = sys_io::write(wr_fd, &[]);
-    let _ = sys_sig::raise_signal(0);
-    let warm = AtomicUsize::new(0);
-    let _ = warm.load(Ordering::SeqCst);
-    let _ = warm.swap(0, Ordering::SeqCst);
+    enum SwapPath<'a> {
+        Warm,
+        Child { target: &'a AtomicUsize, new: usize },
+    }
 
-    #[cfg(target_os = "macos")]
-    let pid = {
-        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
-        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
-        let pid = unsafe { fork() };
-        if pid < 0 {
-            return Err(sys_sig::errno());
-        }
-        pid
-    };
-    #[cfg(target_os = "linux")]
-    let pid = {
-        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
-        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
-        match unsafe { fork() }? {
-            crate::linux::Cloned::Child => 0,
-            crate::linux::Cloned::Parent(pid) => pid,
-        }
-    };
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn swap_and_report(path: SwapPath<'_>, wr_fd: crate::Fd) -> Result<(), crate::Errno> {
+        let exit_code = |error: crate::Errno| -> core::ffi::c_int {
+            // wait reports only the low byte. Reserve zero for an unknown failure.
+            let code = error.raw();
+            if code <= 255 { core::ffi::c_int::from(code) } else { 0 }
+        };
 
-    if pid == 0 {
+        let warm = AtomicUsize::new(0);
+        let (target, new) = match path {
+            SwapPath::Warm => (&warm, 0),
+            SwapPath::Child { target, new } => (target, new),
+        };
         let prev = target.swap(new, Ordering::SeqCst);
         let after = target.load(Ordering::SeqCst);
         let prev_bytes = prev.to_ne_bytes();
@@ -431,48 +432,115 @@ pub fn fork_atomic_swap(
             }
             i = i.wrapping_add(1);
         }
+        let send = |bytes: &[u8]| crate::posix::retry_intr(|| sys_io::write(wr_fd, bytes));
+        if let SwapPath::Warm = path {
+            let _ = core::hint::black_box(exit_code(crate::Errno::Io));
+            let _ = core::hint::black_box(msg.get(0..));
+            let _ = core::hint::black_box(0usize.saturating_add(0));
+            send(&[])?;
+            // Signal zero is a probe. An implementation may reject it as a non-signal.
+            return match sys_sig::raise_signal(0) {
+                Ok(()) | Err(crate::Errno::Inval) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
         let mut sent = 0;
         while sent < LEN {
             let Some(rest) = msg.get(sent..) else { break };
-            match sys_io::write(wr_fd, rest) {
-                Ok(0) => break,
+            match send(rest) {
+                Ok(0) => sys_sig::exit_now(0),
                 Ok(n) => sent = sent.saturating_add(n),
-                Err(crate::Errno::Intr) => continue,
-                Err(_) => break,
+                Err(error) => sys_sig::exit_now(exit_code(error)),
             }
         }
-        let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
-        loop {}
+        // A denied signal must not strand the parent waiting for the pipe or child.
+        match sys_sig::raise_signal(sys_sig::SIGKILL) {
+            Err(error) => sys_sig::exit_now(exit_code(error)),
+            Ok(()) => sys_sig::exit_now(0),
+        }
+    }
+
+    // Only the fork child needs this pipe.
+    #[cfg(target_os = "linux")]
+    let (rd, wr) = sys_io::pipe2(sys_io::PipeFlags::CLOSE_ON_EXEC.with(sys_io::PipeFlags::NONBLOCK))?;
+    #[cfg(target_os = "macos")]
+    let (rd, wr) = {
+        // Darwin has no pipe2. Mark the writer first to minimize the inheritance window.
+        let (rd, wr) = sys_io::pipe()?;
+        sys_io::set_close_on_exec(wr.fd(), true)?;
+        sys_io::set_close_on_exec(rd.fd(), true)?;
+        sys_io::set_nonblocking(rd.fd(), true)?;
+        sys_io::set_nonblocking(wr.fd(), true)?;
+        (rd, wr)
+    };
+    let wr_fd = wr.fd();
+    // Pre-warm the normal child path before `fork()` (lazy slot JIT) using a
+    // local atomic so `target` is never written in the parent.
+    swap_and_report(SwapPath::Warm, wr_fd)?;
+
+    #[cfg(target_os = "macos")]
+    let pid = {
+        let fork_child = crate::macos::cold::fork();
+        // SAFETY: the child uses lock-free atomics on the inherited target and async-signal-safe
+        // calls (write, raise_signal and, on failure, exit_now). No destructor runs.
+        let pid = unsafe { fork_child() };
+        if pid < 0 {
+            return Err(sys_sig::errno());
+        }
+        pid
+    };
+    #[cfg(target_os = "linux")]
+    let pid = {
+        // SAFETY: the child uses lock-free atomics on the inherited target and async-signal-safe
+        // calls (write, raise_signal and, on failure, exit_now). No destructor runs.
+        match unsafe { fork() }? {
+            crate::linux::Cloned::Child => 0,
+            crate::linux::Cloned::Parent(pid) => pid,
+        }
+    };
+
+    if pid == 0 {
+        // Only the warm path returns. Never unwind into parent descriptor cleanup.
+        match swap_and_report(SwapPath::Child { target, new }, wr_fd) {
+            Ok(()) | Err(_) => sys_sig::exit_now(0),
+        }
     }
 
     drop(wr);
-    let mut buf = [0u8; LEN];
-    let mut got = 0usize;
-    let mut read_err = None;
-    while got < LEN {
-        let Some(dst) = buf.get_mut(got..) else { break };
-        match sys_io::read(rd.fd(), dst) {
-            Ok(0) => break,
-            Ok(n) => got = got.saturating_add(n),
-            Err(crate::Errno::Intr) => continue,
-            Err(err) => {
-                read_err = Some(err);
-                break;
-            }
-        }
-    }
-    drop(rd);
+    // LEN fits in an empty pipe. Reap before the nonblocking read so a concurrent
+    // fork retaining another writer cannot hang us if our child exits early.
+    // EINTR never reaps the child. Keep the blocking wait obligation even
+    // under sustained interruption, without spinning on a descheduled child.
     loop {
         match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
-            Ok(Some(_)) => break,
-            Ok(None) => continue,
-            Err(crate::Errno::Intr) => continue,
+            Ok(Some((_, status))) => {
+                if let Some(code) = status.exit_code() {
+                    // The child calls exit_now if the pipe write or SIGKILL fails.
+                    return Err(match u16::try_from(code) {
+                        Ok(0) | Err(_) => crate::Errno::Io,
+                        Ok(raw) => crate::Errno::from_raw(raw),
+                    });
+                }
+                if status.signal().is_some() {
+                    break;
+                }
+                // A traced child can report a stop even without WUNTRACED. It still needs reaping.
+            }
+            Ok(None) => return Err(crate::Errno::Io),
+            Err(crate::Errno::Intr) => {}
             Err(err) => return Err(err),
         }
     }
-    if let Some(err) = read_err {
-        return Err(err);
+    let mut buf = [0u8; LEN];
+    let mut got = 0usize;
+    while got < LEN {
+        let Some(dst) = buf.get_mut(got..) else { break };
+        match crate::posix::retry_intr(|| sys_io::read(rd.fd(), dst))? {
+            0 => break,
+            n => got = got.saturating_add(n),
+        }
     }
+    drop(rd);
     if got != LEN {
         return Err(crate::Errno::Io);
     }

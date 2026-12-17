@@ -16,6 +16,7 @@ use blaze_core::FileName;
 
 use super::super::{Given, Grant, Granting, Kind, LaunchAlloc, Manifest, Param, Refused, Want};
 use crate::{
+    test::expect_ok,
     cx::Cx,
     entry::{Status, launch_in},
     fs::{Dir, ReadOnly},
@@ -38,7 +39,7 @@ fn spec_granting(manifest: &Manifest, grants: &[&str], alloc: LaunchAlloc) -> bl
         alloc,
     );
     for grant in grants {
-        spec.put_grant(grant_arg(manifest, grant, alloc).expect("the test's grant reads as its parameter's kind"));
+        spec.put_grant(expect_ok(grant_arg(manifest, grant, alloc)));
     }
     delivery(&spec, alloc)
 }
@@ -86,7 +87,7 @@ fn a_folder_grant_is_opened_once() {
 
     OPENED.store(0, Ordering::SeqCst);
     let mut said = std::string::String::new();
-    let status = launch_in(&WATCHED, Some(fd3.as_slice()), Io::sim(1), &mut said, crate::launch_body!(reach; data: Watched));
+    let status = launch_in(&WATCHED, Some(fd3.as_slice()), Io::sim(1), &mut said, crate::main!(@launch_body reach; data: Watched));
     assert_eq!((status, said.as_str(), OPENED.load(Ordering::SeqCst)), (Status::OK, "", 1), "one opening, and `main` ran");
 
     // Control, the planted bug: the old launcher's second making put back after the check.
@@ -161,7 +162,7 @@ fn a_refused_start_unmakes_what_it_made_in_order() {
         Some(fd3.as_slice()),
         Io::sim(1),
         &mut said,
-        crate::launch_body!(never; a: Noted, b: Noted, c: Dir<ReadOnly>, d: Noted),
+        crate::main!(@launch_body never; a: Noted, b: Noted, c: Dir<ReadOnly>, d: Noted),
     );
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("- c (Dir<ReadOnly>): no grant"), "the refusal names `c`: {said}");

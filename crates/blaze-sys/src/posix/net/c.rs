@@ -18,6 +18,8 @@ use super::{msghdr, sockaddr};
 /// replaces libc::recv (macOS)
 pub use crate::macos::cold::{getsockopt, recv, send, setsockopt};
 
+// SAFETY: Darwin's socket.h and unistd.h use these C signatures. The parent checks
+// socket layouts, socklen_t is u32, and ssize_t is pointer-sized on both Mac ABIs.
 unsafe extern "C" {
     /// `int socket(int domain, int type, int protocol)` (sys/socket.h).
     /// replaces libc::socket (macOS)

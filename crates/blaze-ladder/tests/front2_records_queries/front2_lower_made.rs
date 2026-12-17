@@ -19,6 +19,7 @@
 //! does. NOT RUN by the writer (a write-only lane).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::{BodyError, lower_fn};
@@ -42,17 +43,17 @@ const EDITION: &str = "blaze-2026.11";
 /// store and checked. Its name, the plain outcome and the made outcome ("clean", the
 /// diagnostics, or the failure as printed).
 fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String, String)> {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -65,8 +66,8 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String, String)> {
         // Today's path, over a store with nothing made: the face this test is about.
         let mut bare = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
         let plain = match lower_fn(&names, prepared, &mut front.keys, &mut bare, k) {
-            Err(BodyError::Generics { why: Why::Need(_) | Why::NeedConst(..), .. })
-            | Err(BodyError::Head { error: blaze_ladder::front2::heads::HeadError::Item(_, Why::NeedConst(..)), .. }) => "generics need".to_string(),
+            Err(BodyError::Generics { why: Why::Need(_) | Why::NeedConst(..), .. }) => "generics need".to_string(),
+            Err(BodyError::Head { error, .. }) if error.need_const().is_some() => "generics need".to_string(),
             Err(e) => format!("not lowered: {e}"),
             Ok(_) => "lowered".to_string(),
         };

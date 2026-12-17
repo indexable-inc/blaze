@@ -2,6 +2,8 @@
 //! structs, Mach's `time_value_t`, the broken-down local time (`tm`, `localtime_r`), and on
 //! Linux the thread CPU-time timer of the sampler ([`crate::linux::sample`]).
 
+use core::mem::{align_of, size_of};
+
 use crate::Errno;
 use crate::posix::types::clockid_t;
 
@@ -185,7 +187,7 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
     let mut now = Timespec::ZERO;
     // SAFETY: `now` is a live `struct timespec` (two 64-bit integers, any bytes valid) the
     // call writes and keeps no pointer to.
-    super::said(unsafe { crate::macos::cold::clock_gettime(clock.raw(), (&raw mut now).cast()) })?;
+    super::said(unsafe { crate::macos::cold::clock_gettime(clock.raw(), core::ptr::addr_of_mut!(now).cast()) })?;
     Ok(now)
 }
 
@@ -216,8 +218,8 @@ impl TimeValue {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn micros(self) -> u64 {
-        let seconds = if self.seconds < 0 { 0 } else { self.seconds as u64 };
-        let micros = if self.microseconds < 0 { 0 } else { self.microseconds as u64 };
+        let seconds = if self.seconds < 0 { 0 } else { crate::u32_to_u64(self.seconds.unsigned_abs()) };
+        let micros = if self.microseconds < 0 { 0 } else { crate::u32_to_u64(self.microseconds.unsigned_abs()) };
         seconds.saturating_mul(1_000_000).saturating_add(micros)
     }
 }
@@ -229,6 +231,8 @@ pub(in crate::posix::io) mod sys_time {
 
     use crate::Timespec;
 
+    // SAFETY: Darwin time.h uses signed 64-bit time_t, a pair of longs for
+    // timespec, and the repr(C) tm layout checked below.
     unsafe extern "C" {
         /// time.h: `int nanosleep(const struct timespec *rqtp, struct timespec *rmtp)`.
         #[blaze::noalloc(trusted = "POSIX nanosleep C syscall")]
@@ -268,7 +272,7 @@ pub fn nanosleep(span: Timespec) -> Result<(), Errno> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: `span` is a live `struct timespec` the call reads; no remainder is asked for.
-        super::said(unsafe { sys_time::nanosleep(&raw const span, core::ptr::null_mut()) }).map(|_| ())
+        super::said(unsafe { sys_time::nanosleep(core::ptr::addr_of!(span), core::ptr::null_mut()) }).map(|_| ())
     }
 }
 
@@ -296,7 +300,7 @@ pub struct Tm {
     pub isdst: i32,
     /// Seconds east of UTC.
     pub gmtoff: i64,
-    /// The zone's abbreviation, the C library's static string (or null).
+    /// Borrowed zone abbreviation or null. A timezone change may invalidate it.
     pub zone: *const core::ffi::c_char,
 }
 
@@ -331,12 +335,13 @@ impl Tm {
 #[blaze::nopanic]
 pub fn localtime(at: i64) -> Result<Tm, Errno> {
     let mut into = Tm::ZERO;
+    crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `at` and `into` are live locals the call reads and writes (`struct tm`, the
     // layout asserted above); the call keeps no pointer to either (`tm_zone` points at the C
     // library's own storage).
-    let filled = unsafe { sys_time::localtime_r(&raw const at, &raw mut into) };
+    let filled = unsafe { sys_time::localtime_r(core::ptr::addr_of!(at), core::ptr::addr_of_mut!(into)) };
     if filled.is_null() {
-        return Err(Errno::Overflow);
+        return Err(crate::posix::signal::last_errno_or(Errno::Overflow));
     }
     Ok(into)
 }

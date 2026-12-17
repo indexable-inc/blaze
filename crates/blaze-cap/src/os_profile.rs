@@ -11,13 +11,13 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard,
+    Alloc, Brand, BrandedAlloc, DropWith, Erased,
     cap::{BTreeSet, CompactVec},
 };
 use blaze_text::{Put, Writes};
 
 use crate::policy::{
-    CapError, CapabilityPolicy, FixedPath, FsAccess, HostPattern, MAX_POLICY_RULES_PER_SECTION, NetKind,
+    CapError, CapabilityPolicy, FixedPath, FsAccess, HostPattern, NetKind,
 };
 
 /// Linux Landlock ABI version targeted (v4 adds TCP bind/connect network rules).
@@ -43,8 +43,9 @@ const LANDLOCK_WRITE_MASK: u64 = LANDLOCK_ACCESS_FS_WRITE_FILE
     | LANDLOCK_ACCESS_FS_REMOVE_FILE
     | LANDLOCK_ACCESS_FS_MAKE_REG
     | LANDLOCK_ACCESS_FS_TRUNCATE;
-const LANDLOCK_HANDLED_FS_ALL: u64 =
-    LANDLOCK_READ_MASK | LANDLOCK_WRITE_MASK | LANDLOCK_ACCESS_FS_EXECUTE;
+// ABI v4 defines every right from EXECUTE through TRUNCATE. Unhandled
+// rights (including directory, symlink and device creation) remain allowed.
+const LANDLOCK_HANDLED_FS_ALL: u64 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 const LANDLOCK_HANDLED_NET_ALL: u64 =
     LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
 
@@ -58,6 +59,10 @@ const LANDLOCK_HANDLED_NET_ALL: u64 =
 /// 4. Explicit `(deny ...)` rules from `policy` (so explicit denies ALWAYS override allows)
 pub fn synthesize_macos_seatbelt<P: Put + ?Sized>(policy: &CapabilityPolicy<'_>, out: &mut P) {
     let _ = out.str("(version 1)\n(deny default)\n");
+    if crate::manifest::validate_export_rules(policy).is_err() {
+        let _ = out.str("; invalid capability rule, denying all access\n");
+        return;
+    }
 
     if policy.allow_all {
         let _ = out.str("(allow default)\n");
@@ -103,22 +108,18 @@ pub fn synthesize_macos_seatbelt<P: Put + ?Sized>(policy: &CapabilityPolicy<'_>,
                         .str(" (")
                         .str(scope)
                         .str(" tcp \"");
-                    write_sbpl_escaped(h.as_str(), out);
+                    write_sbpl_host(h.as_str(), out);
                     let _ = out.byte(b':');
                     write_sbpl_port(rule.port.start, rule.port.end, out);
                     let _ = out.str("\"))\n");
                 }
                 HostPattern::SuffixDomain(s) => {
-                    let _ = out
-                        .str("(allow ")
-                        .str(dir)
-                        .str(" (")
-                        .str(scope)
-                        .str(" tcp \"*.");
-                    write_sbpl_escaped(s.as_str(), out);
-                    let _ = out.byte(b':');
-                    write_sbpl_port(rule.port.start, rule.port.end, out);
-                    let _ = out.str("\"))\n");
+                    for prefix in ["", "*."] {
+                        let _ = out.str("(allow ").str(dir).str(" (").str(scope)
+                            .str(" tcp \"").str(prefix).str(s.as_str()).byte(b':');
+                        write_sbpl_port(rule.port.start, rule.port.end, out);
+                        let _ = out.str("\"))\n");
+                    }
                 }
                 HostPattern::CidrV4(c) => {
                     let _ = out
@@ -150,8 +151,9 @@ pub fn synthesize_macos_seatbelt<P: Put + ?Sized>(policy: &CapabilityPolicy<'_>,
         let _ = out.str("(deny file-read* file-write* (regex #\"/\\.aws(/|$)\"))\n");
         let _ = out.str("(deny file-read* file-write* (regex #\"/\\.gnupg(/|$)\"))\n");
         let _ = out.str("(deny file-read* file-write* (regex #\"/\\.kube(/|$)\"))\n");
-        let _ = out.str("(deny file-read* file-write* (regex #\"/\\.env(\\.[^/]*)?$\"))\n");
+        let _ = out.str("(deny file-read* file-write* (regex #\"/\\.env(\\.[^/]*)?(/|$)\"))\n");
         let _ = out.str("(deny network-outbound (remote ip \"169.254.169.254:*\"))\n");
+        let _ = out.str("(deny network-outbound (remote ip \"169.254.170.2:*\"))\n");
         let _ = out.str("(deny network-outbound (remote ip \"[fd00:ec2::254]:*\"))\n");
     }
 
@@ -181,17 +183,18 @@ pub fn synthesize_macos_seatbelt<P: Put + ?Sized>(policy: &CapabilityPolicy<'_>,
             }
             HostPattern::ExactHost(h) => {
                 let _ = out.str("(deny ").str(dir).str(" (").str(scope).str(" tcp \"");
-                write_sbpl_escaped(h.as_str(), out);
+                write_sbpl_host(h.as_str(), out);
                 let _ = out.byte(b':');
                 write_sbpl_port(rule.port.start, rule.port.end, out);
                 let _ = out.str("\"))\n");
             }
             HostPattern::SuffixDomain(s) => {
-                let _ = out.str("(deny ").str(dir).str(" (").str(scope).str(" tcp \"*.");
-                write_sbpl_escaped(s.as_str(), out);
-                let _ = out.byte(b':');
-                write_sbpl_port(rule.port.start, rule.port.end, out);
-                let _ = out.str("\"))\n");
+                for prefix in ["", "*."] {
+                    let _ = out.str("(deny ").str(dir).str(" (").str(scope)
+                        .str(" tcp \"").str(prefix).str(s.as_str()).byte(b':');
+                    write_sbpl_port(rule.port.start, rule.port.end, out);
+                    let _ = out.str("\"))\n");
+                }
             }
             HostPattern::CidrV4(c) => {
                 let _ = out
@@ -225,8 +228,16 @@ const fn seatbelt_fs_ops(access: FsAccess) -> &'static str {
     }
 }
 
+fn write_sbpl_host<P: Put + ?Sized>(host: &str, out: &mut P) {
+    if host.contains(':') {
+        let _ = out.byte(b'[').str(host).byte(b']');
+    } else {
+        let _ = out.str(host);
+    }
+}
+
 fn write_sbpl_port<P: Put + ?Sized>(start: u16, end: u16, out: &mut P) {
-    if start == 1 && end == 65535 {
+    if start == 0 && end == u16::MAX {
         let _ = out.byte(b'*');
     } else if start == end {
         let _ = out.int(start);
@@ -253,6 +264,7 @@ fn write_sbpl_escaped<P: Put + ?Sized>(text: &str, out: &mut P) {
 }
 
 /// One Linux Landlock `LANDLOCK_RULE_PATH_BENEATH` rule.
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LandlockPathRule {
     pub path: FixedPath,
@@ -260,6 +272,7 @@ pub struct LandlockPathRule {
 }
 
 /// One Linux Landlock `LANDLOCK_RULE_NET_PORT` rule (ABI v4).
+#[blaze::no_auto]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LandlockNetPortRule {
     pub port: u16,
@@ -283,6 +296,8 @@ pub struct LandlockPlan<'id> {
     net_port_rules: CompactVec<LandlockNetPortRule>,
     strict_deny_paths: CompactVec<FixedPath>,
     pub requires_mount_ns_masking: bool,
+    /// The driver must enforce host restrictions, denies and the full port
+    /// policy for any direction delegated because it contains a range.
     pub requires_seccomp_metadata_filter: bool,
 }
 
@@ -306,9 +321,10 @@ impl<'id> LandlockPlan<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let erased = Erased::new(alloc.alloc());
-        self.path_rules.drop_with(erased.handle());
-        self.net_port_rules.drop_with(erased.handle());
-        self.strict_deny_paths.drop_with(erased.handle());
+        let handle = erased.handle();
+        let _strict_deny_paths = crate::Scoped::new(self.strict_deny_paths, handle);
+        let _net_port_rules = crate::Scoped::new(self.net_port_rules, handle);
+        let _path_rules = crate::Scoped::new(self.path_rules, handle);
     }
 }
 
@@ -323,6 +339,7 @@ pub fn synthesize_linux_landlock<'id, A: Allocator>(
     policy: &CapabilityPolicy<'id>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<LandlockPlan<'id>, CapError> {
+    crate::manifest::validate_export_rules(policy)?;
     let plan = LandlockPlan {
         abi_version: LANDLOCK_ABI_VERSION,
         handled_access_fs: if policy.allow_all { 0 } else { LANDLOCK_HANDLED_FS_ALL },
@@ -331,72 +348,92 @@ pub fn synthesize_linux_landlock<'id, A: Allocator>(
         path_rules: CompactVec::new(),
         net_port_rules: CompactVec::new(),
         strict_deny_paths: CompactVec::new(),
-        requires_mount_ns_masking: policy.enforce_builtin_denies || !policy.fs_deny.is_empty(),
+        requires_mount_ns_masking: policy.enforce_builtin_denies
+            || !policy.fs_deny.is_empty()
+            || !policy.proc_deny.is_empty(),
         requires_seccomp_metadata_filter: policy.enforce_builtin_denies
-            || !policy.net_deny.is_empty(),
+            || !policy.net_deny.is_empty()
+            || (!policy.allow_all && !policy.net_allow.is_empty()),
     };
-    let mut plan = LinearGuard::new(plan, |p: LandlockPlan<'id>| p.free(alloc));
-
+    let mut plan = crate::Scoped::new(plan, alloc);
     let erased = Erased::new(alloc.alloc());
-    with alloc = erased.handle() {
-        if !policy.allow_all {
-            let paths = policy.fs_allow.as_slice().iter().map(|rule| {
-                let access_rights = match rule.access {
-                    FsAccess::Read => LANDLOCK_READ_MASK,
-                    FsAccess::Write => LANDLOCK_WRITE_MASK,
-                    FsAccess::ReadWrite => LANDLOCK_READ_MASK | LANDLOCK_WRITE_MASK,
-                };
-                Ok(LandlockPathRule { path: rule.canonical_prefix, access_rights })
-            });
-            // Bare executable names have no canonical path for Landlock.
-            let executables = policy.proc_allow.as_slice().iter()
-                .filter(|rule| rule.executable.as_str().starts_with('/'))
-                .map(|rule| {
-                    let path = FixedPath::from_canonical(rule.executable.as_str())?;
-                    Ok(LandlockPathRule { path, access_rights: LANDLOCK_ACCESS_FS_EXECUTE })
-                });
-            collect_rules(&mut plan.path_rules, paths.chain(executables))?;
+    with alloc = erased.handle() { collect_landlock_rules(policy, &mut plan)?; }
+    Ok(plan.into_inner())
+}
 
-            // Wider ranges are enforced by the companion seccomp/netfilter step.
-            let ports = policy.net_allow.as_slice().iter().filter_map(|rule| {
-                if rule.port.start != rule.port.end {
-                    return None;
-                }
-                let access_rights = match rule.kind {
-                    NetKind::Connect => LANDLOCK_ACCESS_NET_CONNECT_TCP,
-                    NetKind::Listen => LANDLOCK_ACCESS_NET_BIND_TCP,
-                };
-                Some(Ok(LandlockNetPortRule { port: rule.port.start, access_rights }))
+fn collect_landlock_rules(
+    policy: &CapabilityPolicy<'_>,
+    plan: &mut LandlockPlan<'_>,
+) -> Result<(), CapError> using alloc: Alloc<'_> {
+    if !policy.allow_all {
+        let paths = policy.fs_allow.as_slice().iter().map(|rule| {
+            let access_rights = match rule.access {
+                FsAccess::Read => LANDLOCK_READ_MASK,
+                FsAccess::Write => LANDLOCK_WRITE_MASK,
+                FsAccess::ReadWrite => LANDLOCK_READ_MASK | LANDLOCK_WRITE_MASK,
+            };
+            Ok(LandlockPathRule { path: rule.canonical_prefix, access_rights })
+        });
+        // Bare executable names have no canonical path for Landlock.
+        let executables = policy.proc_allow.as_slice().iter()
+            .filter(|rule| rule.executable.as_str().starts_with('/'))
+            .filter(|rule| policy.evaluate_proc(rule.executable.as_str()).is_ok())
+            .map(|rule| {
+                let path = FixedPath::from_canonical(rule.executable.as_str())?;
+                Ok(LandlockPathRule { path, access_rights: LANDLOCK_ACCESS_FS_EXECUTE })
             });
-            collect_rules(&mut plan.net_port_rules, ports)?;
-        }
+        collect_rules(&mut plan.path_rules, paths.chain(executables))?;
 
-        let shadow = if policy.enforce_builtin_denies {
-            Some(FixedPath::from_canonical("/etc/shadow")?)
-        } else {
-            None
+        // A companion filter cannot grant a port Landlock already denied.
+        // Delegate the entire direction, including any singleton rules.
+        let right = |kind| match kind {
+            NetKind::Connect => LANDLOCK_ACCESS_NET_CONNECT_TCP,
+            NetKind::Listen => LANDLOCK_ACCESS_NET_BIND_TCP,
         };
-        let denies = policy.fs_deny.as_slice().iter().map(|deny| deny.canonical_prefix);
-        collect_rules(&mut plan.strict_deny_paths, shadow.into_iter().chain(denies).map(Ok))?;
+        for rule in policy.net_allow.as_slice() {
+            if rule.port.start != rule.port.end {
+                plan.handled_access_net &= !right(rule.kind);
+            }
+        }
+        let handled = plan.handled_access_net;
+        let ports = policy.net_allow.iter().filter_map(|rule| {
+            let access_rights = right(rule.kind);
+            if handled & access_rights == 0 {
+                return None;
+            }
+            Some(Ok(LandlockNetPortRule { port: rule.port.start, access_rights }))
+        });
+        collect_rules(&mut plan.net_port_rules, ports)?;
     }
-    Ok(LinearGuard::dismiss(plan))
+
+    let shadow = if policy.enforce_builtin_denies {
+        Some(FixedPath::from_canonical("/etc/shadow")?)
+    } else {
+        None
+    };
+    let denies = policy.fs_deny.as_slice().iter().map(|deny| deny.canonical_prefix);
+    let denied_exec = policy.proc_deny.as_slice().iter()
+        .filter(|rule| rule.executable.as_str().starts_with('/'))
+        .map(|rule| Ok(FixedPath::from_canonical(rule.executable.as_str())?));
+    collect_rules(
+        &mut plan.strict_deny_paths,
+        shadow.into_iter().chain(denies).map(Ok).chain(denied_exec),
+    )
 }
 
 // Preserve first occurrence order even when several host patterns map to one port.
+// PolicyRules bounds each input section separately. A path list can combine
+// two full sections (filesystem and executable) plus the built-in shadow mask.
 fn collect_rules<T: Copy + Ord>(
     out: &mut CompactVec<T>,
     rules: impl Iterator<Item = Result<T, CapError>>,
 ) -> Result<(), CapError> using alloc: Alloc<'_> {
-    let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<T>| s.drop_with(alloc));
+    let mut seen = crate::Scoped::new(BTreeSet::new(), alloc);
     for rule in rules {
         let rule = rule?;
-        if out.len() >= MAX_POLICY_RULES_PER_SECTION && !seen.contains(&rule) {
-            return Err(CapError::RuleLimitExceeded);
+        if seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))? {
+            out.try_push(rule).map_err(|r| CapError::Alloc(r.why))?;
         }
-        if !seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))? {
-            continue;
-        }
-        out.try_push(rule).map_err(|r| CapError::Alloc(r.why))?;
     }
     Ok(())
 }
@@ -430,4 +467,47 @@ pub fn write_landlock_plan<P: Put + ?Sized>(plan: &LandlockPlan<'_>, out: &mut P
     for d in plan.strict_deny_paths() {
         let _ = out.str("  mask_deny path=").show(d).byte(b'\n');
     }
+}
+
+#[cfg(test)]
+#[test]
+fn os_profiles_preserve_denials_and_require_host_filtering() {
+    use crate::policy::{FixedHost, NetRule, PortRange, ProcRule};
+    use crate::tests::{ok, run_leak_checked};
+    use blaze_own::FixedString;
+
+    run_leak_checked(|alloc| {
+        let policy = ok(CapabilityPolicy::pure_dependency().try_populate(alloc, |policy| {
+            let exe = ProcRule::new("/bin/tool")?;
+            policy.allow_proc(exe, alloc)?;
+            policy.deny_proc(exe, alloc)?;
+            policy.allow_net(
+                NetRule::new(NetKind::Listen, HostPattern::LoopbackOnly, PortRange::any()),
+                alloc,
+            )?;
+            let suffix = HostPattern::SuffixDomain(FixedHost::from_suffix_domain("example.org")?);
+            let host = HostPattern::ExactHost(FixedHost::from_host("::1")?);
+            policy.allow_net(NetRule::new(NetKind::Connect, suffix, PortRange::single(80)), alloc)?;
+            policy.allow_net(NetRule::new(NetKind::Connect, host, PortRange::single(80)), alloc)
+        }));
+        let mut policy = crate::Scoped::new(policy, alloc);
+        let mut sbpl = FixedString::<2048>::new();
+        synthesize_macos_seatbelt(&policy, &mut sbpl);
+        policy.enforce_builtin_denies = false;
+        let plan = crate::Scoped::new(ok(synthesize_linux_landlock(&policy, alloc)), alloc);
+        assert!(sbpl.as_str().contains("\"example.org:80\""));
+        assert!(sbpl.as_str().contains("\"*.example.org:80\""));
+        assert!(sbpl.as_str().contains("\"[::1]:80\""));
+        assert!(sbpl.as_str().contains("localhost:1-65535"));
+        assert!(sbpl.as_str().contains("169.254.170.2:*"));
+        assert!(sbpl.as_str().contains(r"/\.env(\.[^/]*)?(/|$)"));
+
+        assert!(plan.handled_access_fs == 0x7fff);
+        assert!(plan.handled_access_net == LANDLOCK_ACCESS_NET_CONNECT_TCP);
+        assert!(matches!(plan.net_port_rules(), [rule] if rule.port == 80));
+        assert!(plan.requires_seccomp_metadata_filter);
+        assert!(plan.requires_mount_ns_masking);
+        assert!(plan.path_rules().is_empty());
+        assert!(matches!(plan.strict_deny_paths().first(), Some(path) if path.as_str() == "/bin/tool"));
+    });
 }

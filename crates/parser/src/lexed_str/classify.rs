@@ -11,7 +11,7 @@
 //! One kernel is compiled in, chosen by `target_feature` when the crate is built: AVX-512 VBMI
 //! (the 128-entry class table in two registers, one `vpermi2b` and six `vptestmb` per 64 bytes),
 //! AVX2 (simdjson's nibble tables, four `pshufb` per 32 bytes), SSE2 (compares, for x86-64
-//! built without AVX2), NEON (the 128-entry table, `tbl`/`tbx`), and for every other target the
+//! built without AVX2), NEON (the 128-entry table, two `tbx` lookups), and for other targets the
 //! table a byte at a time. Every kernel gives the bitmaps the table gives: the tests run each
 //! one the CPU has against [`raw_scalar`] on every length and alignment.
 //!
@@ -57,9 +57,9 @@ pub(super) const SIMPLE_PUNCT: &[u8; 25] = b";,.(){}[]@~?:$=!<>-&|+*^%";
 /// The classes of each byte, bit `1 << k` for [`Raw`] word `k`.
 pub(super) const CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
-        let c = b as u8;
+        let c = b.to_le_bytes()[0];
         let ident = c.is_ascii_alphanumeric() || c == b'_';
         let space = matches!(c, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ');
         let mut punct = false;
@@ -116,7 +116,6 @@ const RECTANGLES: [(u16, u16, usize, u8); 15] = [
 ];
 
 /// The tables: A by low nibble, A by high nibble, B by low nibble, B by high nibble.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const NIBBLES: [[u8; 16]; 4] = {
     let mut tables = [[0u8; 16]; 4];
     let mut r = 0;
@@ -138,12 +137,11 @@ const NIBBLES: [[u8; 16]; 4] = {
 };
 
 /// The bits of tables A and B that make each class, in [`Raw`] order.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const NIBBLE_CLASSES: [(u8, u8); 6] =
     [(0x0F, 0), (0x30, 0), (0x40, 0), (0x80, 0x01), (0, 0x02), (0x01, 0x7D)];
 
 const _: () = {
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
         let a = NIBBLES[0][b & 15] & NIBBLES[1][b >> 4];
         let other = NIBBLES[2][b & 15] & NIBBLES[3][b >> 4];
@@ -162,7 +160,7 @@ const _: () = {
 /// one-byte punctuation), not by [`super::scan::special`].
 #[inline]
 pub(super) fn is_simple_first(b: u8) -> bool {
-    CLASS[b as usize] & SPECIAL_BIT == 0
+    CLASS[usize::from(b)] & SPECIAL_BIT == 0
 }
 
 /// The classes of 64 bytes or fewer, one byte at a time: the reference every kernel matches.
@@ -170,7 +168,7 @@ pub(super) fn raw_scalar(bytes: &[u8]) -> Raw {
     debug_assert!(bytes.len() <= 64);
     let mut out = [0u64; 6];
     for (i, &b) in bytes.iter().enumerate() {
-        let class = CLASS[b as usize] as u64;
+        let class = u64::from(CLASS[usize::from(b)]);
         for (k, word) in out.iter_mut().enumerate() {
             *word |= ((class >> k) & 1) << i;
         }
@@ -243,7 +241,7 @@ fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING
 )))]
 #[inline(always)]
 fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING_BLOCKS]) {
-    for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+    for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
         *slot = finish(raw_block(chunk), carry);
     }
 }
@@ -257,11 +255,14 @@ pub(super) const KERNEL: &str = "avx512vbmi";
     not(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))
 ))]
 pub(super) const KERNEL: &str = "avx2";
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
 pub(super) const KERNEL: &str = "sse2";
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(super) const KERNEL: &str = "neon";
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+)))]
 pub(super) const KERNEL: &str = "scalar";
 
 /// The kernel this build has (see [`KERNEL`]).
@@ -281,10 +282,10 @@ fn raw_block(chunk: &[u8; 64]) -> Raw {
     // SAFETY: the crate is built for AVX2, the `cfg` above.
     unsafe { x86::raw_avx2(chunk) }
 }
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
 #[inline(always)]
 fn raw_block(chunk: &[u8; 64]) -> Raw {
-    // SAFETY: SSE2 is part of every x86-64 target.
+    // SAFETY: this target explicitly enables SSE2, including OS support for XMM state.
     unsafe { x86::raw_sse2(chunk) }
 }
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -293,7 +294,10 @@ fn raw_block(chunk: &[u8; 64]) -> Raw {
     // SAFETY: the crate is built for NEON, the `cfg` above.
     unsafe { arm::raw_neon(chunk) }
 }
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+)))]
 #[inline(always)]
 fn raw_block(chunk: &[u8; 64]) -> Raw {
     raw_scalar(chunk)
@@ -305,8 +309,10 @@ pub(super) fn kernels() -> Vec<(&'static str, fn(&[u8; 64]) -> Raw)> {
     let mut out: Vec<(&'static str, fn(&[u8; 64]) -> Raw)> = vec![("scalar", |c| raw_scalar(c))];
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: SSE2 is part of every x86-64 target.
-        out.push(("sse2", |c| unsafe { x86::raw_sse2(c) }));
+        if is_x86_feature_detected!("sse2") {
+            // SAFETY: listed only after SSE2 was detected.
+            out.push(("sse2", |c| unsafe { x86::raw_sse2(c) }));
+        }
         if is_x86_feature_detected!("avx2") {
             // SAFETY: listed only after `avx2` was detected.
             out.push(("avx2", |c| unsafe { x86::raw_avx2(c) }));
@@ -386,8 +392,8 @@ impl<'a> Classes<'a> {
         let mut carry = if block == 0 {
             (0u64, 0u64)
         } else {
-            let prev = CLASS[self.bytes[block * 64 - 1] as usize];
-            ((prev & IDENT_BIT) as u64, ((prev & SPACE_BIT) >> 1) as u64)
+            let prev = CLASS[usize::from(self.bytes[block * 64 - 1])];
+            (u64::from(prev & IDENT_BIT), u64::from((prev & SPACE_BIT) >> 1))
         };
         let full_chunks = self.bytes.len() / 64;
         let total_blocks = full_chunks + 1;
@@ -395,37 +401,35 @@ impl<'a> Classes<'a> {
         self.base = block;
         self.len = count;
 
+        let remaining = &self.bytes[block * 64..];
         #[cfg(test)]
         if let Some(kernel) = self.kernel {
-            for i in 0..count {
-                let b = block + i;
-                self.ring[i] = if b < full_chunks {
-                    let chunk: &[u8; 64] =
-                        self.bytes[b * 64..b * 64 + 64].try_into().expect("64-byte chunk");
-                    finish(kernel(chunk), &mut carry)
-                } else {
-                    finish_tail(&self.bytes[full_chunks * 64..], &mut carry)
-                };
-            }
+            self.fill_blocks(remaining, carry, kernel);
             return;
         }
 
-        if block + RING_BLOCKS <= full_chunks {
-            let batch: &[u8; 256] =
-                self.bytes[block * 64..block * 64 + 256].try_into().expect("256-byte batch");
+        if let Some(batch) = crate::byte_prefix::<256>(remaining) {
             fill_batch4(batch, &mut carry, &mut self.ring);
             return;
         }
+        self.fill_blocks(remaining, carry, raw_block);
+    }
 
-        for i in 0..count {
-            let b = block + i;
-            self.ring[i] = if b < full_chunks {
-                let chunk: &[u8; 64] =
-                    self.bytes[b * 64..b * 64 + 64].try_into().expect("64-byte chunk");
-                finish(raw_block(chunk), &mut carry)
-            } else {
-                finish_tail(&self.bytes[full_chunks * 64..], &mut carry)
-            };
+    #[inline(always)]
+    fn fill_blocks(
+        &mut self,
+        remaining: &[u8],
+        mut carry: (u64, u64),
+        kernel: impl Fn(&[u8; 64]) -> Raw,
+    ) {
+        let chunks = remaining.chunks_exact(64);
+        let count = chunks.len();
+        let rest = chunks.remainder();
+        for (slot, chunk) in self.ring.iter_mut().zip(chunks.map_while(crate::byte_prefix::<64>)) {
+            *slot = finish(kernel(chunk), &mut carry);
+        }
+        if count < RING_BLOCKS {
+            self.ring[count] = finish_tail(rest, &mut carry);
         }
     }
 
@@ -443,13 +447,13 @@ impl<'a> Classes<'a> {
         let mut block = at / 64;
         let found = self.block(block)[class] >> (at % 64);
         if found != 0 {
-            return at + found.trailing_zeros() as usize;
+            return at + crate::wide(found.trailing_zeros());
         }
         loop {
             block += 1;
             let found = self.block(block)[class];
             if found != 0 {
-                return block * 64 + found.trailing_zeros() as usize;
+                return block * 64 + crate::wide(found.trailing_zeros());
             }
         }
     }
@@ -462,43 +466,47 @@ impl<'a> Classes<'a> {
     }
 }
 
-/// Every x86-64 kernel, built whatever the target features, so the tests run each the CPU has;
-/// a build uses one.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(test), allow(dead_code))]
+/// Build only the selected kernel in production and all raw kernels for differential tests.
+#[cfg(all(target_arch = "x86_64", any(test, target_feature = "sse2")))]
 mod x86 {
     use core::arch::x86_64::*;
 
-    use super::{
-        Block, CLASS, NIBBLE_CLASSES, NIBBLES, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE,
-        R_SPECIAL, RING_BLOCKS, Raw, SPECIAL_BIT, finish,
-    };
+    use super::Raw;
+    #[cfg(target_feature = "avx2")]
+    use super::{Block, RING_BLOCKS, finish};
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
+    use super::{NIBBLE_CLASSES, NIBBLES};
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
+    use super::{CLASS, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE, R_SPECIAL, SPECIAL_BIT};
 
     /// `x <= k` per unsigned byte, as 0xFF or 0.
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn le_sse2(x: __m128i, k: u8) -> __m128i {
-        _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(k as i8)), x)
+        _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(i8::from_ne_bytes([k]))), x)
     }
 
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn eq_sse2(x: __m128i, k: u8) -> __m128i {
-        _mm_cmpeq_epi8(x, _mm_set1_epi8(k as i8))
+        _mm_cmpeq_epi8(x, _mm_set1_epi8(i8::from_ne_bytes([k])))
     }
 
     /// The six classes of 16 bytes, a bit per byte.
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn quarter_sse2(v: __m128i) -> [u32; 6] {
         let alpha = le_sse2(
-            _mm_sub_epi8(_mm_or_si128(v, _mm_set1_epi8(0x20)), _mm_set1_epi8(b'a' as i8)),
+            _mm_sub_epi8(_mm_or_si128(v, _mm_set1_epi8(0x20)), _mm_set1_epi8(i8::from_ne_bytes([b'a']))),
             25,
         );
-        let digit = le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(b'0' as i8)), 9);
+        let digit = le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(i8::from_ne_bytes([b'0']))), 9);
         let ident = _mm_or_si128(_mm_or_si128(alpha, digit), eq_sse2(v, b'_'));
         let blank =
-            _mm_or_si128(le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(b'\t' as i8)), 4), eq_sse2(v, b' '));
+            _mm_or_si128(le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(i8::from_ne_bytes([b'\t']))), 4), eq_sse2(v, b' '));
         let (dquote, backslash, slash) = (eq_sse2(v, b'"'), eq_sse2(v, b'\\'), eq_sse2(v, b'/'));
         let quote = _mm_or_si128(dquote, backslash);
         let slash_star = _mm_or_si128(slash, eq_sse2(v, b'*'));
@@ -509,36 +517,34 @@ mod x86 {
         );
         let special = _mm_or_si128(_mm_or_si128(digit, control), marks);
         [
-            _mm_movemask_epi8(ident) as u32,
-            _mm_movemask_epi8(blank) as u32,
-            _mm_movemask_epi8(eq_sse2(v, b'\n')) as u32,
-            _mm_movemask_epi8(quote) as u32,
-            _mm_movemask_epi8(slash_star) as u32,
+            u32::from_ne_bytes(_mm_movemask_epi8(ident).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(blank).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(eq_sse2(v, b'\n')).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(quote).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(slash_star).to_ne_bytes()),
             // A byte of 0x80 or more has its top bit set: `movemask` of the byte itself.
-            (_mm_movemask_epi8(special) | _mm_movemask_epi8(v)) as u32,
+            u32::from_ne_bytes((_mm_movemask_epi8(special) | _mm_movemask_epi8(v)).to_ne_bytes()),
         ]
     }
 
     /// [`super::raw_scalar`] on SSE2, 16 bytes per compare.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has SSE2 (every x86-64 one does).
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn raw_sse2(chunk: &[u8; 64]) -> Raw {
+    pub(super) fn raw_sse2(chunk: &[u8; 64]) -> Raw {
         let mut out = [0u64; 6];
-        for (q, quarter) in chunk.as_chunks::<16>().0.iter().enumerate() {
+        for (q, quarter) in chunk.chunks_exact(16).enumerate() {
             // SAFETY: `quarter` is 16 readable bytes, the load's width, and `loadu` has no
             // alignment requirement.
             let v = unsafe { _mm_loadu_si128(quarter.as_ptr().cast()) };
             for (word, bits) in out.iter_mut().zip(quarter_sse2(v)) {
-                *word |= (bits as u64) << (16 * q);
+                *word |= u64::from(bits) << (16 * q);
             }
         }
         out
     }
 
     /// A nibble table in both 128-bit lanes, as `pshufb` looks up within a lane.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     #[inline]
     fn table_avx2(table: &[u8; 16]) -> __m256i {
@@ -548,17 +554,20 @@ mod x86 {
     }
 
     /// The bytes with a bit of `in_a` in `a` or of `in_b` in `b`, a bit per byte.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     #[inline]
     fn any_avx2(a: __m256i, b: __m256i, (in_a, in_b): (u8, u8)) -> u32 {
         let hits = _mm256_or_si256(
-            _mm256_and_si256(a, _mm256_set1_epi8(in_a as i8)),
-            _mm256_and_si256(b, _mm256_set1_epi8(in_b as i8)),
+            _mm256_and_si256(a, _mm256_set1_epi8(i8::from_ne_bytes([in_a]))),
+            _mm256_and_si256(b, _mm256_set1_epi8(i8::from_ne_bytes([in_b]))),
         );
-        !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(hits, _mm256_setzero_si256())) as u32)
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(hits, _mm256_setzero_si256()));
+        !u32::from_ne_bytes(mask.to_ne_bytes())
     }
 
     /// The six classes of 32 bytes, a bit per byte: tables A and B by each byte's two nibbles.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     #[inline]
     fn half_avx2(v: __m256i, tables: &[__m256i; 4]) -> [u32; 6] {
@@ -581,38 +590,32 @@ mod x86 {
     }
 
     /// [`super::raw_scalar`] on AVX2 by [`NIBBLES`], 32 bytes per lookup.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX2 (the crate is built for it, or the caller detected it).
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn raw_avx2(chunk: &[u8; 64]) -> Raw {
+    pub(super) fn raw_avx2(chunk: &[u8; 64]) -> Raw {
         let tables = [
             table_avx2(&NIBBLES[0]),
             table_avx2(&NIBBLES[1]),
             table_avx2(&NIBBLES[2]),
             table_avx2(&NIBBLES[3]),
         ];
-        let (halves, _) = chunk.as_chunks::<32>();
-        // SAFETY: `halves[0]` and `halves[1]` are 32 readable bytes each, the load's width, and
+        let halves = chunk.split_at(32);
+        // SAFETY: `halves.0` and `halves.1` are 32 readable bytes each, the load's width, and
         // `loadu` has no alignment requirement.
         let (low, high) = unsafe {
             (
-                _mm256_loadu_si256(halves[0].as_ptr().cast()),
-                _mm256_loadu_si256(halves[1].as_ptr().cast()),
+                _mm256_loadu_si256(halves.0.as_ptr().cast()),
+                _mm256_loadu_si256(halves.1.as_ptr().cast()),
             )
         };
         let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
-        core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32)
+        core::array::from_fn(|k| u64::from(lo[k]) | u64::from(hi[k]) << 32)
     }
 
     /// [`raw_avx2`] over 4 consecutive 64-byte blocks (256 B), loading the nibble tables once.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX2 (the crate is built for it).
+    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))))]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn fill_batch4_avx2(
+    pub(super) fn fill_batch4_avx2(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
@@ -623,18 +626,18 @@ mod x86 {
             table_avx2(&NIBBLES[2]),
             table_avx2(&NIBBLES[3]),
         ];
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
-            let (halves, _) = chunk.as_chunks::<32>();
-            // SAFETY: `halves[0]` and `halves[1]` are 32 readable bytes each, the load's width,
+        for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
+            let halves = chunk.split_at(32);
+            // SAFETY: `halves.0` and `halves.1` are 32 readable bytes each, the load's width,
             // and `loadu` has no alignment requirement.
             let (low, high) = unsafe {
                 (
-                    _mm256_loadu_si256(halves[0].as_ptr().cast()),
-                    _mm256_loadu_si256(halves[1].as_ptr().cast()),
+                    _mm256_loadu_si256(halves.0.as_ptr().cast()),
+                    _mm256_loadu_si256(halves.1.as_ptr().cast()),
                 )
             };
             let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
-            let raw = core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32);
+            let raw = core::array::from_fn(|k| u64::from(lo[k]) | u64::from(hi[k]) << 32);
             *slot = finish(raw, carry);
         }
     }
@@ -642,20 +645,16 @@ mod x86 {
     /// [`super::raw_scalar`] on AVX-512 VBMI: [`CLASS`]'s first 128 entries are two registers,
     /// and one two-table permute looks up all 64 bytes; a byte of 0x80 or more is
     /// [`SPECIAL_BIT`] alone, as in the table. Each class is then one `vptestmb`.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX-512BW and VBMI (the crate is built for them, or the caller detected
-    /// them).
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
     #[target_feature(enable = "avx512bw,avx512vbmi")]
-    pub(super) unsafe fn raw_avx512(chunk: &[u8; 64]) -> Raw {
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each, the load's width, and
+    pub(super) fn raw_avx512(chunk: &[u8; 64]) -> Raw {
+        let table = CLASS.split_at(64);
+        // SAFETY: Each slice provides at least 64 readable bytes for its load.
         // `loadu` has no alignment requirement.
         let (low, high) = unsafe {
             (
-                _mm512_loadu_si512(table[0].as_ptr().cast()),
-                _mm512_loadu_si512(table[1].as_ptr().cast()),
+                _mm512_loadu_si512(table.0.as_ptr().cast()),
+                _mm512_loadu_si512(table.1.as_ptr().cast()),
             )
         };
         // SAFETY: `chunk` is 64 readable bytes, as above.
@@ -664,7 +663,7 @@ mod x86 {
         let class = _mm512_mask_mov_epi8(
             class,
             _mm512_movepi8_mask(v),
-            _mm512_set1_epi8(SPECIAL_BIT as i8),
+            _mm512_set1_epi8(i8::from_ne_bytes([SPECIAL_BIT])),
         );
         [
             test_avx512(class, R_IDENT),
@@ -677,27 +676,24 @@ mod x86 {
     }
 
     /// [`raw_avx512`] over 4 consecutive 64-byte blocks (256 B), loading the class tables once.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX-512BW and VBMI (the crate is built for them).
+    #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))]
     #[target_feature(enable = "avx512bw,avx512vbmi")]
-    pub(super) unsafe fn fill_batch4_avx512(
+    pub(super) fn fill_batch4_avx512(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
     ) {
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each, the load's width, and
+        let table = CLASS.split_at(64);
+        // SAFETY: Each slice provides at least 64 readable bytes for its load.
         // `loadu` has no alignment requirement.
         let (low, high) = unsafe {
             (
-                _mm512_loadu_si512(table[0].as_ptr().cast()),
-                _mm512_loadu_si512(table[1].as_ptr().cast()),
+                _mm512_loadu_si512(table.0.as_ptr().cast()),
+                _mm512_loadu_si512(table.1.as_ptr().cast()),
             )
         };
-        let special = _mm512_set1_epi8(SPECIAL_BIT as i8);
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+        let special = _mm512_set1_epi8(i8::from_ne_bytes([SPECIAL_BIT]));
+        for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
             // SAFETY: `chunk` is 64 readable bytes, as above.
             let v = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
             let class = _mm512_permutex2var_epi8(low, v, high);
@@ -715,150 +711,170 @@ mod x86 {
     }
 
     /// The bytes of `class` with bit `1 << k`.
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
     #[target_feature(enable = "avx512bw")]
     #[inline]
     fn test_avx512(class: __m512i, k: usize) -> u64 {
-        _mm512_test_epi8_mask(class, _mm512_set1_epi8((1u8 << k) as i8))
+        _mm512_test_epi8_mask(class, _mm512_set1_epi8(i8::from_ne_bytes([1u8 << k])))
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[cfg_attr(not(any(test, target_feature = "neon")), allow(dead_code))]
+#[cfg(all(target_arch = "aarch64", any(test, target_feature = "neon")))]
 mod arm {
     use core::arch::aarch64::*;
 
-    use super::{Block, CLASS, RING_BLOCKS, Raw, SPECIAL_BIT, finish};
+    #[cfg(target_feature = "neon")]
+    use super::{Block, RING_BLOCKS, finish};
+    use super::{CLASS, Raw, SPECIAL_BIT};
 
-    /// Two classes of 64 bytes, as four 16-byte class vectors: the bytes with `bit_a` and the
-    /// bytes with `bit_b`, byte `i` as bit `i`. Each byte keeps its weight `1 << (i % 8)` where
-    /// its bit is set, and three rounds of pairwise adds sum eight bytes into one, leaving the
-    /// first class in the low 64 bits and the second in the high.
+    // Pair classes four bits apart so one shift positions both bits in separate nibbles.
+    // The non-ASCII default goes through the same permutation as the two ASCII tables.
+    const fn paired(bits: u8) -> u8 {
+        (bits & 7) | ((bits & 0x38) << 1)
+    }
+
+    const TABLE: [u8; 128] = {
+        let mut table = [0; 128];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = paired(CLASS[i]);
+            i += 1;
+        }
+        table
+    };
+
+    const WEIGHTS: [u8; 16] = [
+        0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88,
+        0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88,
+    ];
+    const SHIFTS: [i8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+
+    /// For pair k, lane i shifts by (i % 4) - k. After masking, the four lanes
+    /// of each group have disjoint bits, so ADDP cannot carry between nibbles.
+    /// In quarter q, lane i reaches quad 4*q + i/4, then byte 2*q + i/8
+    /// of each half. On little-endian AArch64 its bit is 16*q + i.
     #[target_feature(enable = "neon")]
     #[inline]
     fn movemask_pair(
         class: &[uint8x16_t; 4],
-        bit_a: uint8x16_t,
-        bit_b: uint8x16_t,
+        shifts: int8x16_t,
         weights: uint8x16_t,
     ) -> (u64, u64) {
-        let a = vpaddq_u8(
-            vpaddq_u8(weigh(class[0], bit_a, weights), weigh(class[1], bit_a, weights)),
-            vpaddq_u8(weigh(class[2], bit_a, weights), weigh(class[3], bit_a, weights)),
+        let pairs01 = vpaddq_u8(
+            vandq_u8(vshlq_u8(class[0], shifts), weights),
+            vandq_u8(vshlq_u8(class[1], shifts), weights),
         );
-        let b = vpaddq_u8(
-            vpaddq_u8(weigh(class[0], bit_b, weights), weigh(class[1], bit_b, weights)),
-            vpaddq_u8(weigh(class[2], bit_b, weights), weigh(class[3], bit_b, weights)),
+        let pairs23 = vpaddq_u8(
+            vandq_u8(vshlq_u8(class[2], shifts), weights),
+            vandq_u8(vshlq_u8(class[3], shifts), weights),
         );
-        let both = vreinterpretq_u64_u8(vpaddq_u8(a, b));
+        let quads = vpaddq_u8(pairs01, pairs23);
+        // Put A and B in the high nibble of the low and high halves respectively.
+        // Odd quads supply bits 4..7 of each output byte, even quads bits 0..3.
+        let a = vshlq_n_u8::<4>(quads);
+        let even = vuzp1q_u8(a, quads);
+        let odd = vuzp2q_u8(a, quads);
+        let both = vreinterpretq_u64_u8(vsriq_n_u8::<4>(odd, even));
         (vgetq_lane_u64::<0>(both), vgetq_lane_u64::<1>(both))
     }
 
-    /// Each byte's weight where it has `bit`, else 0.
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn weigh(class: uint8x16_t, bit: uint8x16_t, weights: uint8x16_t) -> uint8x16_t {
-        vandq_u8(vtstq_u8(class, bit), weights)
-    }
-
-    /// The [`CLASS`] bits of 16 bytes, by `tbl` below 64 and `tbx` from 64 to 127.
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn quarter_neon(
-        v: uint8x16_t,
+    struct Tables {
         low: uint8x16x4_t,
         high: uint8x16x4_t,
-        v64: uint8x16_t,
-        v_special: uint8x16_t,
-    ) -> uint8x16_t {
-        let ascii = vqtbx4q_u8(vqtbl4q_u8(low, v), high, vsubq_u8(v, v64));
-        // Signed `< 0` is bit 7 set (`>= 0x80`), avoiding an extra 0x80 vector constant.
-        let non_ascii = vcltzq_s8(vreinterpretq_s8_u8(v));
-        vorrq_u8(ascii, vandq_u8(non_ascii, v_special))
+        weights: uint8x16_t,
+        shifts: [int8x16_t; 3],
     }
 
-    /// [`super::raw_scalar`] on NEON: [`CLASS`]'s first 128 entries are eight registers, `tbl`
-    /// looks up the bytes below 64 and `tbx` those from 64 to 127; a byte of 0x80 or more is
-    /// [`SPECIAL_BIT`] alone, as in the table.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has NEON (the crate is built for it, or the caller detected it).
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn raw_neon(chunk: &[u8; 64]) -> Raw {
-        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each and `WEIGHTS` 16, the
-        // loads' widths, and the loads have no alignment requirement.
-        let (low, high, weights) = unsafe {
-            (
-                vld1q_u8_x4(table[0].as_ptr()),
-                vld1q_u8_x4(table[1].as_ptr()),
-                vld1q_u8(WEIGHTS.as_ptr()),
-            )
-        };
-        let v64 = vdupq_n_u8(64);
-        let v_special = vdupq_n_u8(SPECIAL_BIT);
-        let mut class = [vdupq_n_u8(0); 4];
-        for (c, quarter) in class.iter_mut().zip(chunk.as_chunks::<16>().0) {
-            // SAFETY: `quarter` is 16 readable bytes, the load's width, and `vld1q_u8` has no
-            // alignment requirement.
-            *c = quarter_neon(unsafe { vld1q_u8(quarter.as_ptr()) }, low, high, v64, v_special);
+    impl Tables {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn load() -> Self {
+            let table = TABLE.split_at(64);
+            // SAFETY: the two halves each hold 64 bytes, and the weights and shifts
+            // each hold 16. NEON loads accept unaligned pointers.
+            unsafe {
+                let s = vld1q_s8(SHIFTS.as_ptr());
+                Self {
+                    low: vld1q_u8_x4(table.0.as_ptr()),
+                    high: vld1q_u8_x4(table.1.as_ptr()),
+                    weights: vld1q_u8(WEIGHTS.as_ptr()),
+                    shifts: [s, vsubq_s8(s, vdupq_n_s8(1)), vsubq_s8(s, vdupq_n_s8(2))],
+                }
+            }
         }
-        let (ident, space) = movemask_pair(&class, vdupq_n_u8(1 << 0), vdupq_n_u8(1 << 1), weights);
-        let (newline, quote) =
-            movemask_pair(&class, vdupq_n_u8(1 << 2), vdupq_n_u8(1 << 3), weights);
-        let (slash_star, special) =
-            movemask_pair(&class, vdupq_n_u8(1 << 4), vdupq_n_u8(1 << 5), weights);
-        [ident, space, newline, quote, slash_star, special]
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn quarter(&self, v: uint8x16_t) -> uint8x16_t {
+            // Both TBX lookups retain the default for bytes >= 128.
+            let low = vqtbx4q_u8(vdupq_n_u8(paired(SPECIAL_BIT)), self.low, v);
+            vqtbx4q_u8(low, self.high, vsubq_u8(v, vdupq_n_u8(64)))
+        }
+
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn raw(&self, chunk: &[u8; 64]) -> Raw {
+            // SAFETY: the four unaligned loads cover exactly the 64-byte argument.
+            let q = unsafe { vld1q_u8_x4(chunk.as_ptr()) };
+            let class = [
+                self.quarter(q.0),
+                self.quarter(q.1),
+                self.quarter(q.2),
+                self.quarter(q.3),
+            ];
+            let (ident, quote) = movemask_pair(&class, self.shifts[0], self.weights);
+            let (space, slash_star) = movemask_pair(&class, self.shifts[1], self.weights);
+            let (newline, special) = movemask_pair(&class, self.shifts[2], self.weights);
+            [ident, space, newline, quote, slash_star, special]
+        }
     }
 
-    /// Classifies 4 consecutive 64-byte blocks (256 B) directly into the L1 ring, hoisting all
-    /// 128-entry `tbl`/`tbx` tables and mask constants across the entire 256-byte batch.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has NEON (the crate is built for it).
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn fill_batch4_neon(
+    pub(super) fn raw_neon(chunk: &[u8; 64]) -> Raw {
+        Tables::load().raw(chunk)
+    }
+
+    #[cfg(target_feature = "neon")]
+    #[target_feature(enable = "neon")]
+    pub(super) fn fill_batch4_neon(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
     ) {
-        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each and `WEIGHTS` 16, the
-        // loads' widths, and the loads have no alignment requirement.
-        let (low, high, weights) = unsafe {
-            (
-                vld1q_u8_x4(table[0].as_ptr()),
-                vld1q_u8_x4(table[1].as_ptr()),
-                vld1q_u8(WEIGHTS.as_ptr()),
-            )
-        };
-        let v64 = vdupq_n_u8(64);
-        let v_special = vdupq_n_u8(SPECIAL_BIT);
-        let b0 = vdupq_n_u8(1 << 0);
-        let b1 = vdupq_n_u8(1 << 1);
-        let b2 = vdupq_n_u8(1 << 2);
-        let b3 = vdupq_n_u8(1 << 3);
-        let b4 = vdupq_n_u8(1 << 4);
-        let b5 = vdupq_n_u8(1 << 5);
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
-            let (quarters, _) = chunk.as_chunks::<16>();
-            // SAFETY: each quarter is 16 readable bytes, the load's width, and `vld1q_u8` has no
-            // alignment requirement.
-            let class = unsafe {
-                [
-                    quarter_neon(vld1q_u8(quarters[0].as_ptr()), low, high, v64, v_special),
-                    quarter_neon(vld1q_u8(quarters[1].as_ptr()), low, high, v64, v_special),
-                    quarter_neon(vld1q_u8(quarters[2].as_ptr()), low, high, v64, v_special),
-                    quarter_neon(vld1q_u8(quarters[3].as_ptr()), low, high, v64, v_special),
-                ]
-            };
-            let (ident, space) = movemask_pair(&class, b0, b1, weights);
-            let (newline, quote) = movemask_pair(&class, b2, b3, weights);
-            let (slash_star, special) = movemask_pair(&class, b4, b5, weights);
-            *slot = finish([ident, space, newline, quote, slash_star, special], carry);
+        let tables = Tables::load();
+        for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
+            *slot = finish(tables.raw(chunk), carry);
+        }
+    }
+
+    #[cfg(all(test, target_feature = "neon"))]
+    #[test]
+    fn movemask_pair_matches_scalar_bits() {
+        // Exercise all six planes independently, together and with every byte position
+        // distinguished. This includes combinations not present in the ASCII table.
+        for lane in 0..64 {
+            for bits in (0..64u8).chain([0xff]) {
+                let mut bytes = [paired(!bits); 64];
+                // Also exercise an unmodified comparison result (all bits set).
+                bytes[lane] = if bits == 0xff { bits } else { paired(bits) };
+                // SAFETY: NEON is enabled and each quarter has exactly 16 readable bytes.
+                unsafe {
+                    let tables = Tables::load();
+                    let q = vld1q_u8_x4(bytes.as_ptr());
+                    let class = [q.0, q.1, q.2, q.3];
+                    for k in 0..3 {
+                        let mask = |bit: usize| {
+                            let one = 1u64 << lane;
+                            if bits & (1u8 << bit) != 0 { one } else { !one }
+                        };
+                        assert_eq!(
+                            movemask_pair(&class, tables.shifts[k], tables.weights),
+                            (mask(k), mask(k + 3)),
+                            "lane {lane}, bits {bits}, pair {k}",
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -874,8 +890,16 @@ mod tests {
 
     fn texts() -> Vec<Vec<u8>> {
         let mut rng = SplitMix64::new(7);
-        let mut texts: Vec<Vec<u8>> =
-            (0..300).map(|len| (0..len).map(|_| rng.index(256) as u8).collect()).collect();
+        let mut texts: Vec<Vec<u8>> = (0..300)
+            .map(|len| {
+                (0..len).map(|_| {
+                    let Ok(byte) = u8::try_from(rng.index(256)) else {
+                        panic!("index outside 0..256");
+                    };
+                    byte
+                }).collect()
+            })
+            .collect();
         // Every byte value at every position of a block.
         texts.push((0..=255u8).cycle().take(64 * 257).collect());
         texts.extend(
@@ -888,7 +912,7 @@ mod tests {
     #[test]
     fn the_class_table_is_its_definition() {
         for b in 0..=255u8 {
-            let class = CLASS[b as usize];
+            let class = CLASS[usize::from(b)];
             let space = matches!(b, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ');
             assert_eq!(class & 1 != 0, b.is_ascii_alphanumeric() || b == b'_', "{b:#x}");
             assert_eq!(class & 2 != 0, space, "{b:#x}");
@@ -904,7 +928,7 @@ mod tests {
     #[test]
     fn every_kernel_classifies_as_the_scalar_one() {
         for text in &texts() {
-            for chunk in text.as_chunks::<64>().0 {
+            for chunk in text.chunks_exact(64).map_while(crate::byte_prefix::<64>) {
                 let expected = raw_scalar(chunk);
                 for (name, kernel) in kernels() {
                     assert_eq!(kernel(chunk), expected, "{name} on {chunk:?}");
@@ -961,7 +985,7 @@ mod tests {
                     assert_eq!(bit(START), first_of_run, "a start at {at}");
                     assert_eq!(
                         bit(SPECIAL),
-                        first_of_run && CLASS[b as usize] & 32 != 0,
+                        first_of_run && CLASS[usize::from(b)] & 32 != 0,
                         "special at {at}"
                     );
                     assert_eq!(classes.next_bit(NEWLINE, at), find(text, at, |b| b == b'\n'));

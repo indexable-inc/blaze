@@ -2,6 +2,7 @@
 //! via `blaze-sim` (pure Rust, zero `ring` dependency, runs under Miri too).
 
 use blaze_ed25519::verify;
+use blaze_int::Cast;
 use blaze_sim::{Config, Tape};
 
 /// Group order L of Ed25519, little-endian.
@@ -12,7 +13,7 @@ const L: [u8; 32] = [
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
     let clean: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(clean.len().is_multiple_of(2), "odd hex length");
+    assert!(clean.len() % 2 == 0, "odd hex length");
     clean
         .chunks_exact(2)
         .map(|pair| {
@@ -93,7 +94,7 @@ fn mutate(
             let mut carry = 0u16;
             for (s, l) in signature[32..].iter_mut().zip(L) {
                 let sum = u16::from(*s) + u16::from(l) + carry;
-                *s = sum as u8;
+                *s = Cast::<u16, u8>::truncate(sum);
                 carry = sum >> 8;
             }
             "S + L"

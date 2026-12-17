@@ -1,29 +1,28 @@
 //! ELF's program header and the numbers the launcher and `dl_iterate_phdr`'s callers read
 //! (elf.h, the System V gABI's 64-bit forms). Linux.
 
+#![expect(non_camel_case_types, reason = "Preserve the C ABI type names")]
+
+use core::mem::{align_of, size_of};
+
 /// `Elf64_Addr` (elf.h): an address in an object.
 /// replaces libc::Elf64_Addr
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type Elf64_Addr = u64;
 
 /// `Elf64_Off` (elf.h): a file offset.
 /// replaces libc::Elf64_Off
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type Elf64_Off = u64;
 
 /// `Elf64_Word` (elf.h): a 32-bit word.
 /// replaces libc::Elf64_Word
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type Elf64_Word = u32;
 
 /// `Elf64_Xword` (elf.h): a 64-bit word.
 /// replaces libc::Elf64_Xword
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 pub type Elf64_Xword = u64;
 
 /// `Elf64_Phdr` (elf.h): one program header, a segment the loader maps.
 /// replaces libc::Elf64_Phdr
-#[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
 pub struct Elf64_Phdr {

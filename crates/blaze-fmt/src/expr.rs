@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use core::cmp::min;
 
+use crate::ast::ExprKind as E;
 use crate::ast::token::{Delimiter, Lit, LitKind};
 use crate::ast::{self, ForLoopKind, MatchKind, token};
 use crate::span::{BytePos, Span};
@@ -16,7 +17,7 @@ use crate::comment::{
     recover_comment_removed, rewrite_comment, rewrite_missing_comment,
 };
 use crate::config::{Config, ControlBraceStyle, HexLiteralCase, IndentStyle, StyleEdition};
-use crate::config::{FloatLiteralTrailingZero, lists::*};
+use crate::config::{FloatLiteralTrailingZero, lists::{ListTactic, SeparatorPlace, SeparatorTactic}};
 use crate::lists::{
     ListFormatting, Separator, definitive_tactic, itemize_list, shape_for_tactic,
     struct_lit_formatting, struct_lit_shape, struct_lit_tactic, write_list,
@@ -28,7 +29,7 @@ use crate::pairs::{PairParts, rewrite_all_pairs, rewrite_pair};
 use crate::range::rewrite_range;
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
 use crate::shape::{Indent, Shape};
-use crate::source_map::{LineRangeUtils, SpanUtils};
+use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::stmt;
 use crate::string::{StringFormat, rewrite_string};
@@ -60,7 +61,17 @@ pub(crate) fn lit_ends_in_dot(lit: &Lit, context: &RewriteContext<'_>) -> bool {
             lit.suffix.as_ref().map(|s| s.as_str()),
             context.config.float_literal_trailing_zero(),
         ),
-        _ => false,
+        LitKind::Bool
+        | LitKind::Byte
+        | LitKind::Char
+        | LitKind::Integer
+        | LitKind::Str
+        | LitKind::StrRaw(_)
+        | LitKind::ByteStr
+        | LitKind::ByteStrRaw(_)
+        | LitKind::CStr
+        | LitKind::CStrRaw(_)
+        | LitKind::Err(_) => false,
     }
 }
 
@@ -73,11 +84,97 @@ pub(crate) fn float_lit_ends_in_dot(
         FloatLiteralTrailingZero::Preserve => symbol.ends_with('.') && suffix.is_none(),
         FloatLiteralTrailingZero::IfNoPostfix | FloatLiteralTrailingZero::Always => false,
         FloatLiteralTrailingZero::Never => {
-            let float_parts = parse_float_symbol(symbol).unwrap();
+            let Ok(float_parts) = parse_float_symbol(symbol) else {
+                return symbol.ends_with('.') && suffix.is_none();
+            };
             let has_postfix = float_parts.exponent.is_some() || suffix.is_some();
             let fractional_part_zero = float_parts.is_fractional_part_zero();
             !has_postfix && fractional_part_zero
         }
+    }
+}
+
+// A slash exposed in a cast type can reparse as division, even inside generic arguments.
+fn ty_ends_in_bare_fn_effects(ty: &ast::Ty) -> bool {
+    use crate::ast::TyKind;
+
+    fn output_has_effects(output: &ast::FnRetTy) -> bool {
+        match output {
+            ast::FnRetTy::Ty(ty) => ty_ends_in_bare_fn_effects(ty),
+            ast::FnRetTy::Default(..) => false,
+        }
+    }
+
+    fn args_have_effects(args: &ast::GenericArgs) -> bool {
+        use crate::ast::{AngleBracketedArg, AssocItemConstraintKind, GenericArg, Term};
+
+        match args {
+            ast::GenericArgs::Parenthesized(args) => {
+                args.effects.is_some() || output_has_effects(&args.output)
+            }
+            ast::GenericArgs::ParenthesizedElided(..) => false,
+            ast::GenericArgs::AngleBracketed(args) => args.args.iter().any(|arg| match arg {
+                AngleBracketedArg::Arg(GenericArg::Type(ty)) => ty_ends_in_bare_fn_effects(ty),
+                AngleBracketedArg::Arg(GenericArg::Lifetime(_) | GenericArg::Const(_)) => false,
+                AngleBracketedArg::Constraint(item) => {
+                    item.gen_args.as_ref().is_some_and(args_have_effects)
+                        || match &item.kind {
+                            AssocItemConstraintKind::Equality { term: Term::Ty(ty) } => {
+                                ty_ends_in_bare_fn_effects(ty)
+                            }
+                            AssocItemConstraintKind::Equality { term: Term::Const(_) } => false,
+                            AssocItemConstraintKind::Bound { bounds } => {
+                                bounds_have_effects(bounds)
+                            }
+                        }
+                }
+            }),
+        }
+    }
+
+    fn path_has_effects(path: &ast::Path) -> bool {
+        path.segments
+            .iter()
+            .any(|segment| segment.args.as_deref().is_some_and(args_have_effects))
+    }
+
+    fn bounds_have_effects(bounds: &ast::GenericBounds) -> bool {
+        bounds.iter().any(|bound| match bound {
+            ast::GenericBound::Trait(bound) => path_has_effects(&bound.trait_ref.path),
+            ast::GenericBound::Outlives(_) | ast::GenericBound::Use(..) => false,
+        })
+    }
+
+    match &ty.kind {
+        TyKind::Ptr(inner, _) | TyKind::Ref(_, inner, _) | TyKind::PinnedRef(_, inner, _) => {
+            ty_ends_in_bare_fn_effects(inner)
+        }
+        TyKind::UnsafeBinder(binder) => ty_ends_in_bare_fn_effects(&binder.inner_ty),
+        TyKind::FnPtr(bare) => bare.decl.effects.is_some() || output_has_effects(&bare.decl.output),
+        TyKind::Path(qself, path) => {
+            qself
+                .as_ref()
+                .is_some_and(|q| ty_ends_in_bare_fn_effects(&q.ty))
+                || path_has_effects(path)
+        }
+        TyKind::TraitObject(bounds, _) | TyKind::ImplTrait(_, bounds) => {
+            bounds_have_effects(bounds)
+        }
+        TyKind::Slice(..)
+        | TyKind::Array(..)
+        | TyKind::Never
+        | TyKind::Tup(..)
+        | TyKind::Paren(..)
+        | TyKind::Infer
+        | TyKind::ImplicitSelf
+        | TyKind::MacCall(..)
+        | TyKind::CVarArgs
+        | TyKind::Pat(..)
+        | TyKind::FieldOf(..)
+        | TyKind::View(..)
+        | TyKind::GcaMacro(..)
+        | TyKind::Dummy
+        | TyKind::Err(..) => false,
     }
 }
 
@@ -87,9 +184,10 @@ pub(crate) fn format_expr(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    skip_out_of_file_lines_range_err!(context, expr.span);
+    context.check_file_lines(expr.span)?;
 
-    if contains_skip(&*expr.attrs) {
+    let (_, value_attrs) = expr.split_argument_attrs();
+    if contains_skip(value_attrs) {
         return Ok(context.snippet(expr.span()).to_owned());
     }
     let shape = if expr_type == ExprType::Statement && semicolon_for_expr(context, expr) {
@@ -136,8 +234,16 @@ pub(crate) fn format_expr(
         }
         ast::ExprKind::Paren(ref subexpr) => rewrite_paren(context, subexpr, shape, expr.span),
         ast::ExprKind::Binary(op, ref lhs, ref rhs) => {
-            // FIXME: format comments between operands and operator
-            rewrite_all_pairs(expr, shape, context).or_else(|_| {
+            rewrite_all_pairs(expr, shape, context).or_else(|err| {
+                // Retrying every shorter prefix of a failed chain would flatten
+                // and rewrite the same operands quadratically. The generic pair
+                // layout also cannot emit comments around a pipe.
+                if matches!(&lhs.kind, ast::ExprKind::Binary(inner, ..) if inner.node == op.node)
+                    || (op.node == ast::BinOpKind::Pipe
+                        && contains_comment(context.snippet(lhs.span.between(rhs.span))))
+                {
+                    return Err(err);
+                }
                 rewrite_pair(
                     &**lhs,
                     &**rhs,
@@ -162,7 +268,7 @@ pub(crate) fn format_expr(
                 qself,
                 fields,
                 rest,
-                &expr.attrs,
+                value_attrs,
                 expr.span,
                 shape,
             )
@@ -172,7 +278,7 @@ pub(crate) fn format_expr(
         }
         ast::ExprKind::Let(ref pat, ref expr, _span, _) => rewrite_let(context, shape, pat, expr),
         ast::ExprKind::If(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::Loop(..)
         | ast::ExprKind::While(..) => to_control_flow(expr, expr_type)
             .unknown_error()
@@ -190,9 +296,19 @@ pub(crate) fn format_expr(
                     } else {
                         shape
                     };
-                    rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)?
+                    rewrite_block(block, Some(value_attrs), opt_label, context, shape)?
                 }
-                _ => anon_const.rewrite_result(context, shape)?,
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+                | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+                | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
+                | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Gen(..) | E::Await(..)
+                | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+                | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+                | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+                | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+                | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+                | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+                | E::GcaMacro(..) | E::Err(..) | E::Dummy => anon_const.rewrite_result(context, shape)?,
             };
             Ok(format!("const {}", rewrite))
         }
@@ -200,9 +316,9 @@ pub(crate) fn format_expr(
             match expr_type {
                 ExprType::Statement => {
                     if is_unsafe_block(block) {
-                        rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)
+                        rewrite_block(block, Some(value_attrs), opt_label, context, shape)
                     } else if let Some(rw) =
-                        rewrite_empty_block(context, block, Some(&expr.attrs), opt_label, "", shape)
+                        rewrite_empty_block(context, block, Some(value_attrs), opt_label, "", shape)
                     {
                         // Rewrite block without trying to put it in a single line.
                         Ok(rw)
@@ -213,7 +329,7 @@ pub(crate) fn format_expr(
                             context,
                             &prefix,
                             block,
-                            Some(&expr.attrs),
+                            Some(value_attrs),
                             opt_label,
                             shape,
                             true,
@@ -221,12 +337,12 @@ pub(crate) fn format_expr(
                     }
                 }
                 ExprType::SubExpression => {
-                    rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)
+                    rewrite_block(block, Some(value_attrs), opt_label, context, shape)
                 }
             }
         }
         ast::ExprKind::Match(ref cond, ref arms, kind) => {
-            rewrite_match(context, cond, arms, shape, expr.span, &expr.attrs, kind)
+            rewrite_match(context, cond, arms, shape, expr.span, value_attrs, kind)
         }
         ast::ExprKind::Path(ref qself, ref path) => {
             rewrite_path(context, PathContext::Expr, qself, path, shape)
@@ -312,14 +428,24 @@ pub(crate) fn format_expr(
         ast::ExprKind::AddrOf(borrow_kind, mutability, ref expr) => {
             rewrite_expr_addrof(context, borrow_kind, mutability, expr, shape)
         }
-        ast::ExprKind::Cast(ref expr, ref ty) => rewrite_pair(
-            &**expr,
-            &**ty,
-            PairParts::infix(" as "),
-            context,
-            shape,
-            SeparatorPlace::Front,
-        ),
+        ast::ExprKind::Cast(ref expr, ref ty) => {
+            // Block indentation carries the shape's RHS overhead across a line break.
+            let (infix, suffix) = if !context.inside_macro() && ty_ends_in_bare_fn_effects(ty) {
+                (" as (", ")")
+            } else {
+                (" as ", "")
+            };
+            let mut cast = rewrite_pair(
+                &**expr,
+                &**ty,
+                PairParts::infix(infix),
+                context,
+                shape.sub_width(suffix.len(), ty.span)?,
+                SeparatorPlace::Front,
+            )?;
+            cast.push_str(suffix);
+            Ok(cast)
+        }
         ast::ExprKind::Index(ref expr, ref index, _) => {
             rewrite_index(&**expr, &**index, context, shape)
         }
@@ -345,7 +471,7 @@ pub(crate) fn format_expr(
         ast::ExprKind::InlineAsm(..) => Ok(context.snippet(expr.span).to_owned()),
         ast::ExprKind::TryBlock(ref block, None) => {
             if let rw @ Ok(_) =
-                rewrite_single_line_block(context, "try ", block, Some(&expr.attrs), None, shape)
+                rewrite_single_line_block(context, "try ", block, Some(value_attrs), None, shape)
             {
                 rw
             } else {
@@ -357,7 +483,7 @@ pub(crate) fn format_expr(
                     "try ",
                     rewrite_block(
                         block,
-                        Some(&expr.attrs),
+                        Some(value_attrs),
                         None,
                         context,
                         Shape::legacy(budget, shape.indent)
@@ -375,7 +501,7 @@ pub(crate) fn format_expr(
             let ty_str = ty.rewrite_result(context, ty_shape)?;
             let prefix = format!("{keyword}{ty_str} ");
             if let rw @ Ok(_) =
-                rewrite_single_line_block(context, &prefix, block, Some(&expr.attrs), None, shape)
+                rewrite_single_line_block(context, &prefix, block, Some(value_attrs), None, shape)
             {
                 rw
             } else {
@@ -384,7 +510,7 @@ pub(crate) fn format_expr(
                     "{prefix}{}",
                     rewrite_block(
                         block,
-                        Some(&expr.attrs),
+                        Some(value_attrs),
                         None,
                         context,
                         Shape::legacy(budget, shape.indent)
@@ -402,7 +528,7 @@ pub(crate) fn format_expr(
                 context,
                 format!("{kind} {mover}").as_str(),
                 block,
-                Some(&expr.attrs),
+                Some(value_attrs),
                 None,
                 shape,
             ) {
@@ -414,7 +540,7 @@ pub(crate) fn format_expr(
                     "{kind} {mover}{}",
                     rewrite_block(
                         block,
-                        Some(&expr.attrs),
+                        Some(value_attrs),
                         None,
                         context,
                         Shape::legacy(budget, shape.indent)
@@ -441,7 +567,7 @@ pub(crate) fn format_expr(
     expr_rw
         .map(|expr_str| recover_comment_removed(expr_str, expr.span, context))
         .and_then(|expr_str| {
-            let attrs = outer_attributes(&expr.attrs);
+            let attrs = outer_attributes(value_attrs);
             let attrs_str = attrs.rewrite_result(context, shape)?;
             let span = mk_sp(
                 attrs.last().map_or(expr.span.lo(), |attr| attr.span.hi()),
@@ -495,15 +621,13 @@ fn rewrite_empty_block(
     // If a block contains only a single-line comment, then leave it on one line.
     let user_str = context.snippet(block.span);
     let user_str = user_str.trim();
-    if user_str.starts_with('{') && user_str.ends_with('}') {
-        let comment_str = user_str[1..user_str.len() - 1].trim();
-        if block.stmts.is_empty()
-            && !comment_str.contains('\n')
-            && !comment_str.starts_with("//")
-            && comment_str.len() + 4 <= shape.width
-        {
-            return Some(format!("{prefix}{label_str}{{ {comment_str} }}"));
-        }
+    let comment_str = user_str.strip_prefix('{')?.strip_suffix('}')?.trim();
+    if block.stmts.is_empty()
+        && !comment_str.contains('\n')
+        && !comment_str.starts_with("//")
+        && comment_str.len() + 4 <= shape.width
+    {
+        return Some(format!("{prefix}{label_str}{{ {comment_str} }}"));
     }
 
     None
@@ -515,7 +639,11 @@ fn block_prefix(context: &RewriteContext<'_>, block: &ast::Block, shape: Shape) 
             let snippet = context.snippet(block.span);
             let open_pos = snippet.find_uncommented("{").unknown_error()?;
             // Extract comment between unsafe and block start.
-            let trimmed = &snippet[6..open_pos].trim();
+            let trimmed = snippet
+                .get(..open_pos)
+                .and_then(|prefix| prefix.strip_prefix("unsafe"))
+                .unknown_error()?
+                .trim();
 
             if !trimmed.is_empty() {
                 // 9 = "unsafe  {".len(), 7 = "unsafe ".len()
@@ -584,7 +712,7 @@ pub(crate) fn rewrite_block_with_visitor(
         (ast::BlockCheckMode::Unsafe(..), _) | (ast::BlockCheckMode::Default, Some(_)) => {
             let snippet = context.snippet(block.span);
             let open_pos = snippet.find_uncommented("{").unknown_error()?;
-            visitor.last_pos = block.span.lo() + BytePos(open_pos as u32)
+            visitor.last_pos = block.span.lo().checked_add(open_pos).unknown_error()?
         }
         (ast::BlockCheckMode::Default, None) => visitor.last_pos = block.span.lo(),
     }
@@ -668,7 +796,17 @@ pub(crate) fn rewrite_cond(
             };
             cond.rewrite(context, cond_shape)
         }
-        _ => to_control_flow(expr, ExprType::SubExpression).and_then(|control_flow| {
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+        | E::Match(_, _, MatchKind::Postfix { .. } | MatchKind::Pipe { .. })
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => to_control_flow(expr, ExprType::SubExpression).and_then(|control_flow| {
             let alt_block_sep =
                 String::from("\n") + &shape.indent.block_only().to_string(context.config);
             control_flow
@@ -701,7 +839,16 @@ struct ControlFlow<'a> {
 fn extract_pats_and_cond(expr: &ast::Expr) -> (Option<&ast::Pat>, &ast::Expr) {
     match expr.kind {
         ast::ExprKind::Let(ref pat, ref cond, _, _) => (Some(pat), cond),
-        _ => (None, expr),
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
+        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
+        | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
+        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..)
+        | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
+        | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..) | E::Err(..) | E::Dummy => (None, expr),
     }
 }
 
@@ -753,7 +900,15 @@ fn to_control_flow(expr: &ast::Expr, expr_type: ExprType) -> Option<ControlFlow<
                 ..loop_base(block, *label)
             }
         }
-        _ => return None,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
+        | E::Let(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+        | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+        | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
+        | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
+        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => return None,
     })
 }
 
@@ -790,18 +945,16 @@ impl<'a> ControlFlow<'a> {
         context: &RewriteContext<'_>,
         width: usize,
     ) -> Option<String> {
-        assert!(self.allow_single_line);
         let else_block = self.else_block?;
         let fixed_cost = self.keyword.len() + "  {  } else {  }".len();
 
         if let ast::ExprKind::Block(ref else_node, _) = else_block.kind {
-            let (if_expr, else_expr) = match (
+            let (Some(if_expr), Some(else_expr), false) = (
                 stmt::Stmt::from_simple_block(context, self.block, None),
                 stmt::Stmt::from_simple_block(context, else_node, None),
                 pat_expr_str.contains('\n'),
-            ) {
-                (Some(if_expr), Some(else_expr), false) => (if_expr, else_expr),
-                _ => return None,
+            ) else {
+                return None;
             };
 
             let new_width = width.checked_sub(pat_expr_str.len() + fixed_cost)?;
@@ -872,7 +1025,6 @@ impl<'a> ControlFlow<'a> {
                 &format!("{}{}{}", matcher, pat_string, self.connector),
                 expr,
                 cond_shape,
-                &RhsAssignKind::Expr(&expr.kind, expr.span),
                 RhsTactics::Default,
                 comments_span,
                 true,
@@ -960,8 +1112,8 @@ impl<'a> ControlFlow<'a> {
         };
 
         // 1 = space after keyword.
-        let offset =
-            last_line_width(&keyword, context.config.tab_spaces()) + label_string.len() + 1;
+        let offset = last_line_width(&keyword, context.config.tab_spaces())
+            .saturating_add(label_string.len() + 1);
 
         let pat_expr_string = match self.cond {
             Some(cond) => self.rewrite_pat_expr(context, cond, constr_shape, offset)?,
@@ -978,7 +1130,9 @@ impl<'a> ControlFlow<'a> {
         let one_line_budget = context
             .config
             .max_width()
-            .saturating_sub(constr_shape.used_width() + offset + brace_overhead);
+            .saturating_sub(constr_shape.used_width())
+            .saturating_sub(offset)
+            .saturating_sub(brace_overhead);
         let first_line_indent = if context.config.style_edition() >= StyleEdition::Edition2027 {
             shape.indent.width()
         } else {
@@ -1009,14 +1163,12 @@ impl<'a> ControlFlow<'a> {
         // `for event in event`
         let between_kwd_cond = mk_sp(
             after_kwd,
-            if self.pat.is_none() {
-                cond_span.lo()
-            } else if self.matcher.is_empty() {
-                self.pat.unwrap().span.lo()
-            } else {
-                context
+            match self.pat {
+                None => cond_span.lo(),
+                Some(pat) if self.matcher.is_empty() => pat.span.lo(),
+                Some(_) => context
                     .snippet_provider
-                    .span_before(self.span, self.matcher.trim())
+                    .span_before(self.span, self.matcher.trim()),
             },
         );
 
@@ -1038,11 +1190,8 @@ impl<'a> ControlFlow<'a> {
         let used_width = if pat_expr_string.contains('\n') {
             last_line_width(&pat_expr_string, context.config.tab_spaces())
         } else {
-            // 2 = spaces after keyword and condition.
-            label_string.len()
-                + last_line_width(&keyword, context.config.tab_spaces())
-                + pat_expr_string.len()
-                + 2
+            // The offset already includes the space after the keyword.
+            offset.saturating_add(pat_expr_string.len() + 1)
         };
 
         Ok((
@@ -1091,7 +1240,7 @@ pub(crate) fn rewrite_else_kw_with_comments(
 
     let newline_sep = &shape.indent.to_string_with_newline(context.config);
     let before_sep = match context.config.control_brace_style() {
-        _ if force_newline_else => newline_sep.as_ref(),
+        ControlBraceStyle::AlwaysSameLine if force_newline_else => newline_sep.as_ref(),
         ControlBraceStyle::AlwaysNextLine | ControlBraceStyle::ClosingNextLine => {
             newline_sep.as_ref()
         }
@@ -1099,7 +1248,9 @@ pub(crate) fn rewrite_else_kw_with_comments(
     };
     let after_sep = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine if is_last => newline_sep.as_ref(),
-        _ => " ",
+        ControlBraceStyle::AlwaysNextLine
+        | ControlBraceStyle::ClosingNextLine
+        | ControlBraceStyle::AlwaysSameLine => " ",
     };
 
     format!(
@@ -1170,7 +1321,17 @@ impl<'a> Rewrite for ControlFlow<'a> {
                     )
                     .rewrite_result(context, shape)
                 }
-                _ => {
+                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+                | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
+                | E::Type(..) | E::Let(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
+                | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
+                | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+                | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
+                | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+                | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
+                | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
+                | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
+                | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
                     last_in_chain = true;
                     // When rewriting a block, the width is only used for single line
                     // blocks, passing 1 lets us avoid that.
@@ -1210,7 +1371,7 @@ fn extract_comment(span: Span, context: &RewriteContext<'_>, shape: Shape) -> Op
             "{indent}{comment}{indent}",
             indent = shape.indent.to_string_with_newline(context.config)
         )),
-        _ => None,
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -1276,10 +1437,19 @@ pub(crate) fn rewrite_literal(
     shape: Shape,
 ) -> RewriteResult {
     match token_lit.kind {
-        token::LitKind::Str => rewrite_string_lit(context, span, shape),
+        token::LitKind::Str if token_lit.suffix.is_none() => rewrite_string_lit(context, span, shape),
         token::LitKind::Integer => rewrite_int_lit(context, token_lit, span, shape),
         token::LitKind::Float => rewrite_float_lit(context, token_lit, span, shape),
-        _ => wrap_str(
+        token::LitKind::Bool
+        | token::LitKind::Byte
+        | token::LitKind::Char
+        | token::LitKind::Str
+        | token::LitKind::StrRaw(_)
+        | token::LitKind::ByteStr
+        | token::LitKind::ByteStrRaw(_)
+        | token::LitKind::CStr
+        | token::LitKind::CStrRaw(_)
+        | token::LitKind::Err(_) => wrap_str(
             context.snippet(span).to_owned(),
             context.config.max_width(),
             context.config.tab_spaces(),
@@ -1312,7 +1482,10 @@ fn rewrite_string_lit(context: &RewriteContext<'_>, span: Span, shape: Shape) ->
     }
 
     // Remove the quote characters.
-    let str_lit = &string_lit[1..string_lit.len() - 1];
+    let str_lit = string_lit
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unknown_error()?;
 
     rewrite_string(
         str_lit,
@@ -1370,23 +1543,27 @@ fn rewrite_float_lit(
     span: Span,
     shape: Shape,
 ) -> RewriteResult {
-    if matches!(
-        context.config.float_literal_trailing_zero(),
-        FloatLiteralTrailingZero::Preserve
-    ) {
-        return wrap_str(
-            context.snippet(span).to_owned(),
-            context.config.max_width(),
-            context.config.tab_spaces(),
-            shape,
-        )
-        .max_width_error(shape.width, span);
-    }
+    let trailing_zero = context.config.float_literal_trailing_zero();
+    let (zero_with_postfix, zero_without_postfix) = match trailing_zero {
+        FloatLiteralTrailingZero::Preserve => {
+            return wrap_str(
+                context.snippet(span).to_owned(),
+                context.config.max_width(),
+                context.config.tab_spaces(),
+                shape,
+            )
+            .max_width_error(shape.width, span);
+        }
+        FloatLiteralTrailingZero::Always => (true, true),
+        FloatLiteralTrailingZero::IfNoPostfix => (false, true),
+        FloatLiteralTrailingZero::Never => (false, false),
+    };
 
     let symbol = token_lit.symbol.as_str();
     let suffix = token_lit.suffix.as_ref().map(|s| s.as_str());
 
-    let float_parts = parse_float_symbol(symbol).unwrap();
+    let float_parts = parse_float_symbol(symbol)
+        .map_err(|reason| RewriteError::InvalidFloat { reason, span })?;
     let FloatSymbolParts {
         integer_part,
         fractional_part,
@@ -1396,19 +1573,9 @@ fn rewrite_float_lit(
     let has_postfix = exponent.is_some() || suffix.is_some();
     let fractional_part_nonzero = !float_parts.is_fractional_part_zero();
 
-    let (include_period, include_fractional_part) =
-        match context.config.float_literal_trailing_zero() {
-            FloatLiteralTrailingZero::Preserve => unreachable!("handled above"),
-            FloatLiteralTrailingZero::Always => (true, true),
-            FloatLiteralTrailingZero::IfNoPostfix => (
-                fractional_part_nonzero || !has_postfix,
-                fractional_part_nonzero || !has_postfix,
-            ),
-            FloatLiteralTrailingZero::Never => (
-                fractional_part_nonzero || !has_postfix,
-                fractional_part_nonzero,
-            ),
-        };
+    let force_zero = if has_postfix { zero_with_postfix } else { zero_without_postfix };
+    let include_fractional_part = fractional_part_nonzero || force_zero;
+    let include_period = include_fractional_part || !has_postfix;
 
     let period = if include_period { "." } else { "" };
     let fractional_part = if include_fractional_part {
@@ -1475,7 +1642,14 @@ pub(crate) fn is_simple_expr(expr: &ast::Expr) -> bool {
         ast::ExprKind::Repeat(ref lhs, ref rhs) => {
             is_simple_expr(lhs) && is_simple_expr(&*rhs.value)
         }
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
+        | E::Binary(..) | E::Move(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Range(..) | E::Underscore | E::Break(..) | E::Continue(..)
+        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
+        | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -1496,7 +1670,7 @@ pub(crate) fn can_be_overflowed_expr(
                 || context.config.overflow_delimited_expr()
         }
         ast::ExprKind::If(..)
-        | ast::ExprKind::ForLoop { .. }
+        | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::Loop(..)
         | ast::ExprKind::While(..) => {
             context.config.combine_control_expr() && context.use_block_indent() && args_len == 1
@@ -1516,7 +1690,10 @@ pub(crate) fn can_be_overflowed_expr(
         ast::ExprKind::MacCall(ref mac) => {
             match (mac.args.delim, context.config.overflow_delimited_expr()) {
                 (Delimiter::Bracket, true) | (Delimiter::Brace, true) => true,
-                _ => context.use_block_indent() && args_len == 1,
+                (Delimiter::Bracket | Delimiter::Brace, false)
+                | (Delimiter::Parenthesis | Delimiter::Invisible(_), _) => {
+                    context.use_block_indent() && args_len == 1
+                }
             }
         }
 
@@ -1530,7 +1707,12 @@ pub(crate) fn can_be_overflowed_expr(
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => can_be_overflowed_expr(context, expr, args_len),
-        _ => false,
+        E::ConstBlock(..) | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..)
+        | E::Await(..) | E::Use(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+        | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..)
+        | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::Repeat(..)
+        | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
+        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -1541,7 +1723,15 @@ pub(crate) fn is_nested_call(expr: &ast::Expr) -> bool {
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => is_nested_call(expr),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Binary(..)
+        | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Yield(..)
+        | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -1605,15 +1795,31 @@ pub(crate) fn rewrite_paren(
         break;
     }
 
-    // 1 = `(` and `)`
-    let sub_shape = shape.offset_left(1, span)?.sub_width(1, span)?;
-    let subexpr_str = subexpr.rewrite_result(context, sub_shape)?;
     let fits_single_line = !pre_comment.contains("//") && !post_comment.contains("//");
     if fits_single_line {
+        // 1 = `(` and `)`. Line comments force the nested layout, so
+        // only descend here when the inline result can actually be used.
+        let sub_shape = shape.offset_left(1, span)?.sub_width(1, span)?;
+        let subexpr_str = subexpr.rewrite_result(context, sub_shape)?;
         Ok(format!("({pre_comment}{subexpr_str}{post_comment})"))
     } else {
         rewrite_paren_in_multi_line(context, subexpr, shape, pre_span, post_span)
     }
+}
+
+#[test]
+fn nested_parentheses_keep_each_line_comment() {
+    let config = crate::Config::default();
+    let src = format!("{}x{}", "(// keep\n".repeat(16), ")".repeat(16));
+    let format = |code: &str| {
+        let Some(block) = crate::format_code_block(code, &config, false) else {
+            panic!("nested comments did not fit");
+        };
+        block.snippet
+    };
+    let out = format(&src);
+    assert_eq!(out.matches("// keep").count(), 16);
+    assert_eq!(format(&out), out);
 }
 
 fn rewrite_paren_in_multi_line(
@@ -1629,7 +1835,7 @@ fn rewrite_paren_in_multi_line(
     let post_comment = rewrite_missing_comment(post_span, nested_shape, context)?;
     let subexpr_str = subexpr.rewrite_result(context, nested_shape)?;
 
-    let mut result = String::with_capacity(subexpr_str.len() * 2);
+    let mut result = String::with_capacity(subexpr_str.len().min(crate::MAX_INITIAL_CAPACITY));
     result.push('(');
     if !pre_comment.is_empty() {
         result.push_str(&nested_indent.to_string_with_newline(context.config));
@@ -1655,12 +1861,12 @@ fn rewrite_index(
 ) -> RewriteResult {
     let expr_str = expr.rewrite_result(context, shape)?;
 
-    let offset = last_line_width(&expr_str, context.config.tab_spaces()) + 1;
-    let rhs_overhead = shape.rhs_overhead(context.config);
+    let offset = last_line_width(&expr_str, context.config.tab_spaces()).saturating_add(1);
+    let rhs_overhead = shape.rhs_overhead(context.config).saturating_add(1);
     let index_shape = if expr_str.contains('\n') {
         Shape::legacy(context.config.max_width(), shape.indent)
             .offset_left(offset, index.span())
-            .and_then(|shape| shape.sub_width(1 + rhs_overhead, index.span()))
+            .and_then(|shape| shape.sub_width(rhs_overhead, index.span()))
     } else {
         match context.config.indent_style() {
             IndentStyle::Block => shape
@@ -1668,7 +1874,7 @@ fn rewrite_index(
                 .and_then(|shape| shape.sub_width(1, index.span())),
             IndentStyle::Visual => shape
                 .visual_indent(offset)
-                .sub_width(offset + 1, index.span()),
+                .sub_width(offset.saturating_add(1), index.span()),
         }
     };
     let orig_index_rw = index_shape
@@ -1680,14 +1886,14 @@ fn rewrite_index(
         Ok(ref index_str) if !index_str.contains('\n') => {
             return Ok(format!("{expr_str}[{index_str}]"));
         }
-        _ => (),
+        Ok(_) | Err(_) => (),
     }
 
     // Try putting index on the next line and see if it fits in a single line.
     let indent = shape.indent.block_indent(context.config);
     let index_shape = Shape::indented(indent, context.config)
         .offset_left(1, index.span())?
-        .sub_width(1 + rhs_overhead, index.span())?;
+        .sub_width(rhs_overhead, index.span())?;
     let new_index_rw = index.rewrite_result(context, index_shape);
     match (orig_index_rw, new_index_rw) {
         (_, Ok(ref new_index_str)) if !new_index_str.contains('\n') => Ok(format!(
@@ -1728,7 +1934,7 @@ fn rewrite_struct_lit<'a>(
 
     enum StructLitField<'a> {
         Regular(&'a ast::ExprField),
-        Base(&'a ast::Expr),
+        Base(&'a ast::Expr, BytePos),
         Rest(Span),
     }
 
@@ -1742,7 +1948,7 @@ fn rewrite_struct_lit<'a>(
             return Ok(format!("{path_str} {{ .. }}"));
         }
         ast::StructRest::Rest(_) | ast::StructRest::Base(_) => true,
-        _ => false,
+        ast::StructRest::None | ast::StructRest::NoneWithError(_) => false,
     };
 
     // Foo { a: Foo } - indent is +3, width is -5.
@@ -1764,7 +1970,18 @@ fn rewrite_struct_lit<'a>(
     } else {
         let field_iter = fields.iter().map(StructLitField::Regular).chain(
             match struct_rest {
-                ast::StructRest::Base(expr) => Some(StructLitField::Base(&**expr)),
+                ast::StructRest::Base(expr) => {
+                    let start = fields.last().map_or(body_lo, |field| field.span.hi());
+                    let snippet = context.snippet_provider
+                        .span_to_snippet(mk_sp(start, expr.span.lo()))
+                        .unknown_error()?;
+                    let pos = snippet.find_last_uncommented("..").unknown_error()?;
+                    // Reconstructing `..expr` would erase comments following the dots.
+                    if !snippet.get(pos + 2..).unknown_error()?.trim().is_empty() {
+                        return Err(RewriteError::Unknown);
+                    }
+                    Some(StructLitField::Base(expr, start.checked_add(pos).unknown_error()?))
+                }
                 ast::StructRest::Rest(span) => Some(StructLitField::Rest(*span)),
                 ast::StructRest::None | ast::StructRest::NoneWithError(_) => None,
             }
@@ -1773,17 +1990,12 @@ fn rewrite_struct_lit<'a>(
 
         let span_lo = |item: &StructLitField<'_>| match *item {
             StructLitField::Regular(field) => field.span().lo(),
-            StructLitField::Base(expr) => {
-                let last_field_hi = fields.last().map_or(span.lo(), |field| field.span.hi());
-                let snippet = context.snippet(mk_sp(last_field_hi, expr.span.lo()));
-                let pos = snippet.find_uncommented("..").unwrap();
-                last_field_hi + BytePos(pos as u32)
-            }
+            StructLitField::Base(_, lo) => lo,
             StructLitField::Rest(span) => span.lo(),
         };
         let span_hi = |item: &StructLitField<'_>| match *item {
             StructLitField::Regular(field) => field.span().hi(),
-            StructLitField::Base(expr) => expr.span.hi(),
+            StructLitField::Base(expr, _) => expr.span.hi(),
             StructLitField::Rest(span) => span.hi(),
         };
         let rewrite = |item: &StructLitField<'_>| match *item {
@@ -1791,7 +2003,7 @@ fn rewrite_struct_lit<'a>(
                 // The 1 taken from the v_budget is for the comma.
                 rewrite_field(context, field, v_shape.sub_width(1, span)?, 0)
             }
-            StructLitField::Base(expr) => {
+            StructLitField::Base(expr, _) => {
                 // 2 = ..
                 expr.rewrite_result(context, v_shape.offset_left(2, span)?)
                     .map(|s| format!("..{}", s))
@@ -1949,7 +2161,7 @@ fn rewrite_tuple_in_visual_indent_style<'a, T: 'a + IntoOverflowableItem<'a>>(
         let nested_shape = shape.sub_width(3, span)?.visual_indent(1);
         return items
             .next()
-            .unwrap()
+            .unknown_error()?
             .rewrite_result(context, nested_shape)
             .map(|s| format!("({},)", s));
     }
@@ -2014,7 +2226,6 @@ fn rewrite_let(
         result,
         expr,
         shape,
-        &RhsAssignKind::Expr(&expr.kind, expr.span),
         RhsTactics::Default,
         comments_span,
         true,
@@ -2093,12 +2304,6 @@ fn rewrite_unary_op(
     rewrite_unary_prefix(context, op.as_str(), expr, shape)
 }
 
-pub(crate) enum RhsAssignKind<'ast> {
-    Expr(&'ast ast::ExprKind, #[allow(dead_code)] Span),
-    Bounds,
-    Ty,
-}
-
 fn rewrite_assignment(
     context: &RewriteContext<'_>,
     lhs: &ast::Expr,
@@ -2119,13 +2324,7 @@ fn rewrite_assignment(
         operator_str
     );
 
-    rewrite_assign_rhs(
-        context,
-        lhs_str,
-        rhs,
-        &RhsAssignKind::Expr(&rhs.kind, rhs.span),
-        shape,
-    )
+    rewrite_assign_rhs(context, lhs_str, rhs, shape)
 }
 
 /// Controls where to put the rhs.
@@ -2146,10 +2345,9 @@ pub(crate) fn rewrite_assign_rhs<S: Into<String>, R: Rewrite>(
     context: &RewriteContext<'_>,
     lhs: S,
     ex: &R,
-    rhs_kind: &RhsAssignKind<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    rewrite_assign_rhs_with(context, lhs, ex, shape, rhs_kind, RhsTactics::Default)
+    rewrite_assign_rhs_with(context, lhs, ex, shape, RhsTactics::Default)
 }
 
 pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
@@ -2157,7 +2355,6 @@ pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
     lhs: &str,
     ex: &R,
     shape: Shape,
-    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
 ) -> RewriteResult {
     let last_line_width =
@@ -2167,9 +2364,10 @@ pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
             0
         });
     // 1 = space between operator and rhs.
-    let orig_shape = shape.offset_left_opt(last_line_width + 1).unwrap_or(Shape {
+    let offset = last_line_width.saturating_add(1);
+    let orig_shape = shape.offset_left_opt(offset).unwrap_or(Shape {
         width: 0,
-        offset: shape.offset + last_line_width + 1,
+        offset: shape.offset.saturating_add(offset),
         ..shape
     });
     let has_rhs_comment = if let Some(offset) = lhs.find_last_uncommented("=") {
@@ -2183,7 +2381,6 @@ pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
         ex,
         orig_shape,
         ex.rewrite_result(context, orig_shape),
-        rhs_kind,
         rhs_tactics,
         has_rhs_comment,
     )
@@ -2194,11 +2391,10 @@ pub(crate) fn rewrite_assign_rhs_with<S: Into<String>, R: Rewrite>(
     lhs: S,
     ex: &R,
     shape: Shape,
-    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
 ) -> RewriteResult {
     let lhs = lhs.into();
-    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_kind, rhs_tactics)?;
+    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_tactics)?;
     Ok(lhs + &rhs)
 }
 
@@ -2207,7 +2403,6 @@ pub(crate) fn rewrite_assign_rhs_with_comments<S: Into<String>, R: Rewrite + Spa
     lhs: S,
     ex: &R,
     shape: Shape,
-    rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
     between_span: Span,
     allow_extend: bool,
@@ -2222,7 +2417,7 @@ pub(crate) fn rewrite_assign_rhs_with_comments<S: Into<String>, R: Rewrite + Spa
     } else {
         shape
     };
-    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_kind, rhs_tactics)?;
+    let rhs = rewrite_assign_rhs_expr(context, &lhs, ex, shape, rhs_tactics)?;
     if contains_comment {
         let rhs = rhs.trim_start();
         combine_strs_with_missing_comments(context, &lhs, rhs, between_span, shape, allow_extend)
@@ -2236,7 +2431,6 @@ fn choose_rhs<R: Rewrite>(
     expr: &R,
     shape: Shape,
     orig_rhs: RewriteResult,
-    _rhs_kind: &RhsAssignKind<'_>,
     rhs_tactics: RhsTactics,
     has_rhs_comment: bool,
 ) -> RewriteResult {
@@ -2245,7 +2439,7 @@ fn choose_rhs<R: Rewrite>(
         Ok(ref new_str) if !new_str.contains('\n') && unicode_str_width(new_str) <= shape.width => {
             Ok(format!(" {new_str}"))
         }
-        _ => {
+        Ok(_) | Err(_) => {
             // Expression did not fit on the same line as the identifier.
             // Try splitting the line and see if that works better.
             let new_shape = shape_from_rhs_tactic(context, shape, rhs_tactics)
@@ -2355,7 +2549,15 @@ pub(crate) fn is_method_call(expr: &ast::Expr) -> bool {
         | ast::ExprKind::Cast(ref expr, _)
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr) => is_method_call(expr),
-        _ => false,
+        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::Tup(..) | E::Binary(..)
+        | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
+        | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
+        | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
+        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
+        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
     }
 }
 
@@ -2375,12 +2577,11 @@ impl FloatSymbolParts<'_> {
     fn is_fractional_part_zero(&self) -> bool {
         // The regex `^[0_]+$`.
         self.fractional_part
-            .is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'_'))
+            .map_or(true, |s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'_'))
     }
 }
 
-/// Parses a float literal. The `symbol` must be a valid floating point literal without a type
-/// suffix. Otherwise the function may panic or return wrong result.
+/// Parses a decimal float symbol without its type suffix.
 fn parse_float_symbol(symbol: &str) -> Result<FloatSymbolParts<'_>, &'static str> {
     // This regex may accept invalid float literals (such as `1`, `_` or `2.e3`). That's ok.
     // We only use it to parse literals whose validity has already been established.
@@ -2394,24 +2595,24 @@ fn parse_float_symbol(symbol: &str) -> Result<FloatSymbolParts<'_>, &'static str
     if integer_len == 0 {
         return Err("invalid float literal");
     }
+    // digits counts only ASCII bytes, so both offsets are UTF-8 boundaries.
     let (integer_part, mut rest) = symbol.split_at(integer_len);
     let mut fractional_part = None;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let len = digits(after_dot);
-        if len > 0 {
-            fractional_part = Some(&after_dot[..len]);
+        let (fraction, remaining) = after_dot.split_at(digits(after_dot));
+        if !fraction.is_empty() {
+            fractional_part = Some(fraction);
         }
-        rest = &after_dot[len..];
+        rest = remaining;
     }
     let mut exponent = None;
-    if rest.starts_with(['e', 'E']) {
-        let sign = usize::from(rest[1..].starts_with(['+', '-']));
-        let len = digits(&rest[1 + sign..]);
-        if len == 0 {
+    if let Some(after_e) = rest.strip_prefix(['e', 'E']) {
+        let magnitude = after_e.strip_prefix(['+', '-']).unwrap_or(after_e);
+        if magnitude.is_empty() || digits(magnitude) != magnitude.len() {
             return Err("invalid float literal");
         }
-        exponent = Some(&rest[..1 + sign + len]);
-        rest = &rest[1 + sign + len..];
+        exponent = Some(rest);
+        rest = "";
     }
     if !rest.is_empty() {
         return Err("invalid float literal");

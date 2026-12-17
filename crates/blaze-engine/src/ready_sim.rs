@@ -35,6 +35,7 @@
 //! is a refusal (K1). The host's read list, not `work`'s, is the result's (K1). The same kinds,
 //! the same request and the same tables are shell_sim.rs's reference.
 
+use crate::test_support::Require;
 use core::fmt;
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
@@ -44,14 +45,16 @@ use ::alloc::vec::Vec as StdVec;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name};
 use blaze_id::ContentId;
-use blaze_own::Vec;
+use blaze_own::{Vec, cap::Vec as CapVec};
 use blaze_sim::{Broke, Broken, Config as SimConfig, Tape, check, controls};
 
 use crate::code_pool::{Time, Worker};
 use crate::engine::{Answer, Buffer, CellDigests, CellId, Edit, Engine, EngineError, Finished, Plant as EnginePlant, Planned, Row, SVec, Stage, Stands, Task, Tools};
 use crate::LastError;
+use crate::last::guard_column;
 use crate::kinds::{Ask, Defines, Failure, KindFacts, KindTable, Kinds, Out, Outcome, Ran, Recorded, Refusal, Source, TaskKind};
 use crate::overlay::RowFacts;
+use crate::pages::bep7::sat_u32;
 use crate::ready::{Action, Error, Event, Host, Learned, Limits, Options, Ready, ReadyPlant, Returned, Stepped};
 use crate::shell;
 use crate::sim::{self, Crates, Item, Pools, World, alloc, oracle};
@@ -102,7 +105,7 @@ impl TaskKind<'static> for Model<'_> {
                 out.extend_from_slice(&sim::growth_of(self.world, c));
                 Ok(())
             }
-            ask => Err(Refusal::CannotPlan { kind: self.facts.kind, ask }),
+            Ask::File { .. } | Ask::Grown { .. } => Err(Refusal::CannotPlan { kind: self.facts.kind, ask }),
         }
     }
 
@@ -134,16 +137,18 @@ impl TaskKind<'static> for Model<'_> {
         // The body's own read list, placed as a body check's is (blaze-cli engine_bodies.rs
         // `row_of`, D187): computed over today's digests, then held to the host at once
         // ([`Recorded::placed`]: a read not final is a need, one with another digest is K1).
-        let mut placed: SVec<'static, (CellId, ContentId)> = Vec::new_in(alloc());
+        let mut placed = guard_column(CapVec::new(), alloc().local());
         for (read, digest) in done.reads.iter() {
             if let Some((_, made)) = made_cells.iter().find(|(id, _)| id == read) {
                 if made != digest {
                     return Ran::Failed(Refusal::ReadTwoDigests { name, read: *read });
                 }
-                src.read_made(*read, *digest);
+                if let Err(refusal) = src.read_made(*read, *digest) {
+                    return Ran::Failed(refusal);
+                }
                 continue;
             }
-            placed.push((*read, *digest));
+            with alloc = alloc().local() { placed.push((*read, *digest)) };
         }
         if let Err(refusal) = src.placed(&placed) {
             return Ran::Failed(refusal);
@@ -173,7 +178,9 @@ impl TaskKind<'static> for Model<'_> {
                     Err(refusal) => return Ran::Failed(refusal),
                 },
             };
-            out.make(made.planned, made.done.key, outcome, made.done.findings);
+            if let Err(refusal) = out.make(made.planned, made.done.key, outcome, made.done.findings) {
+                return Ran::Failed(refusal);
+            }
         }
         let reads = match src.reads() {
             Ok(reads) => reads,
@@ -254,23 +261,24 @@ pub(crate) fn ready_request(
         .map_err(|error| Stop::Ready(Error::Engine(error)))?;
     let options = Options { alloc: alloc(), workers: 1 + tape.index(4, "workers"), kinds: table, limits };
     let ready = Ready::new(engine, options, planted.plant).map_err(Stop::Ready)?;
-    let mut actions: SVec<'static, Action> = Vec::new_in(alloc());
+    let mut actions = guard_column(CapVec::new(), alloc().local());
     let mut running: StdVec<(Worker, Task)> = StdVec::new();
     let mut growing: Option<Name> = None;
     let mut time = 0u64;
-    let mut stepped = ready.step(Time(time), Event::Start, &mut actions);
+    let mut stepped = with alloc = alloc().local() { ready.step(Time(time), Event::Start, &mut actions) };
     loop {
         let ready = match stepped {
             Ok(Stepped::Going(ready)) => ready,
             Ok(Stepped::Quiet(quiet)) => return quiet.finish().map_err(|error| Stop::Ready(Error::Engine(error))),
             Err(error) => return Err(Stop::Ready(error)),
         };
-        for action in actions.drain(..) {
+        for &action in actions.iter() {
             match action {
                 Action::Run { worker, task } => running.push((worker, task)),
                 Action::Grow { by } => growing = Some(by),
             }
         }
+        actions.clear();
         time += 1;
         if let Some(by) = growing.take() {
             let Some(model) = models.iter().find(|model| model.facts.kind == by.kind) else {
@@ -278,7 +286,7 @@ pub(crate) fn ready_request(
             };
             let mut planned: SVec<'static, Planned> = Vec::new_in(alloc());
             <Model<'_> as TaskKind<'static>>::plan(model, Ask::Grown { by }, &mut planned).map_err(|refusal| Stop::Harness(format!("{refusal}")))?;
-            stepped = ready.step(Time(time), Event::Grown { by, planned: &planned }, &mut actions);
+            stepped = with alloc = alloc().local() { ready.step(Time(time), Event::Grown { by, planned: &planned }, &mut actions) };
             continue;
         }
         if running.is_empty() {
@@ -295,14 +303,13 @@ pub(crate) fn ready_request(
             let facts = ready.facts();
             let host = Host::new(&facts);
             let mut out = Out::new_in(alloc());
-            let kinds: StdVec<&dyn TaskKind<'static>> = models.iter().map(|model| model as &dyn TaskKind<'static>).collect();
+            let kinds: StdVec<&dyn TaskKind<'static>> = models.iter().map(|model| -> &dyn TaskKind<'static> { model }).collect();
             let kinds = Kinds::new(&kinds).map_err(|error| Stop::Harness(format!("{error}")))?;
             let ran = match kinds.get(name.kind) {
                 Some(kind) => {
                     let src = host.recorded(name);
                     let ran = kind.run(&(), &src, &task, &mut out);
-                    drop(src);
-                    ran
+                    src.finish_run(ran)
                 }
                 None => Ran::Failed(Refusal::Unknown { name }),
             };
@@ -312,7 +319,7 @@ pub(crate) fn ready_request(
             *counts.parks.entry(name).or_default() += 1;
         }
         let returned = Returned { worker, name, ran, out, took: Time(1), learned };
-        stepped = ready.step(Time(time), Event::Ran(returned), &mut actions);
+        stepped = with alloc = alloc().local() { ready.step(Time(time), Event::Ran(returned), &mut actions) };
     }
 }
 
@@ -397,7 +404,9 @@ fn stopped(request: u32, stop: Stop) -> Broken<ReadyBroken> {
         Error::Engine(EngineError::ReadAfterMerge { .. }) => ReadyBroken::ReadBeforeFinal { request, text },
         Error::Unplanned { .. } | Error::NeedAnswered { .. } => ReadyBroken::Unmeetable { request, text },
         Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => ReadyBroken::Hang { request, text },
-        _ => ReadyBroken::Stopped { request, text },
+        Error::NoWorkers | Error::Accounting(_) | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+        | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::ParkedTooOften { .. }
+        | Error::Unsettled { .. } | Error::Deadline { .. } | Error::Unrun { .. } | Error::Idle => ReadyBroken::Stopped { request, text },
     })
 }
 
@@ -458,7 +467,7 @@ pub(crate) fn biased_edit(tape: &Tape, world: &World) -> World {
         let id = next.next_id;
         next.next_id += 1;
         let body = SHARED[tape.index(SHARED.len(), "the new item's constant")];
-        next.files[f].1.push(Item { id, sig: tape.index(4, "sig") as u32, body, refs: StdVec::new() });
+        next.files[f].1.push(Item { id, sig: sat_u32(tape.index(4, "sig")), body, refs: StdVec::new() });
     }
     let readers: StdVec<(usize, usize)> = next
         .files
@@ -519,7 +528,7 @@ fn rows_evidence(sides: [&str; 2], one: &Finished<'_>, other: &Finished<'_>) -> 
                 changed += 1;
                 true
             }
-            _ => false,
+            (Some(_), Some(_)) | (None, None) => false,
         };
         if differs && shown.len() < 5 {
             shown.push(*name);
@@ -544,7 +553,7 @@ fn rows_evidence(sides: [&str; 2], one: &Finished<'_>, other: &Finished<'_>) -> 
                     }
                 }
             }
-            _ => {
+            (Some(_), None) | (None, Some(_)) | (None, None) => {
                 for (side, fields) in [(sa, &fa), (sb, &fb)] {
                     match fields {
                         Some(fields) => {
@@ -593,7 +602,7 @@ fn histories(tape: &Tape, planted: Planted) -> Result<(), Broken<ReadyBroken>> {
     let mut ready_answer = Some(Answer::new_in(alloc()));
     let mut again_answer = Some(Answer::new_in(alloc()));
     let mut last_plans: BTreeMap<Name, StdVec<Planned>> = BTreeMap::new();
-    for serial in 0..2 + tape.below(7, "requests") as u32 {
+    for serial in 0..2 + sat_u32(tape.index(7, "requests")) {
         if serial > 0 {
             world = biased_edit(tape, &world);
         }
@@ -659,6 +668,28 @@ fn histories(tape: &Tape, planted: Planted) -> Result<(), Broken<ReadyBroken>> {
     Ok(())
 }
 
+#[test]
+fn timer_expires_at_saturated_deadline() {
+    let name = Name::new(Kind::FileItems, key::digest("ready timer", &[]));
+    let phase = crate::engine::Phase::new(Stage::Outlines, 0);
+    let plan = [Planned { name, phase, source: sim::TOOL.0, file: name }];
+    let edit = Edit { files: &[(name, &plan)] };
+    let engine = Engine::new_in(
+        Tools([sim::TOOL; key::KINDS]), Answer::new_in(alloc()), &edit,
+        crate::engine::Everything, EnginePlant::None, alloc(),
+    ).require("one outline");
+    let kinds = KindTable::new(&[KindFacts { kind: name.kind, stage: phase.stage, grows_into: None }]).require("kind");
+    let options = Options { alloc: alloc(), workers: 1, kinds, limits: Limits::SHIPPED };
+    let ready = Ready::new(engine, options, ReadyPlant::None).require("ready");
+    let mut actions = guard_column(CapVec::new(), alloc().local());
+    let started = with alloc = alloc().local() { ready.step(Time(u64::MAX - 1), Event::Start, &mut actions) };
+    let Stepped::Going(ready) = started.require("start") else {
+        panic!("the outline must be running");
+    };
+    let tick = with alloc = alloc().local() { ready.step(Time(u64::MAX), Event::Tick, &mut actions) };
+    assert!(matches!(tick, Err(Error::Deadline { .. })));
+}
+
 /// Expected: "test ready_sim::ready_answers_as_the_phase_driver ... ok".
 #[test]
 fn ready_answers_as_the_phase_driver() {
@@ -673,4 +704,92 @@ fn ready_answers_as_the_phase_driver() {
 #[test]
 fn every_ready_plant_is_caught_by_its_invariant() {
     controls(SimConfig::cases(300), |tape, plant: ReadyControl| histories(tape, plant.planted()));
+}
+
+fn outline(number: u8) -> Planned {
+    let name = Name::new(Kind::FileItems, ContentId([number; 32]));
+    Planned { name, phase: crate::Phase::new(Stage::Outlines, 0), source: sim::TOOL.0, file: Name::units() }
+}
+
+fn outline_driver(last: Answer<'static>, plan: &[Planned]) -> Ready<'static, crate::Everything, Answer<'static>, crate::Paired<'static>, ReadyPlant> {
+    let edit = Edit { files: &[(Name::units(), plan)] };
+    let engine = Engine::new_in(
+        Tools([sim::TOOL; key::KINDS]), last, &edit, crate::Everything, EnginePlant::None, alloc(),
+    ).require("outline edit");
+    let kinds = KindTable::new(&[KindFacts { kind: Kind::FileItems, stage: Stage::Outlines, grows_into: None }]).require("kind");
+    let limits = Limits { tick: 2, ..Limits::SHIPPED };
+    Ready::new(engine, Options { alloc: alloc(), workers: 2, kinds, limits }, ReadyPlant::None).require("ready")
+}
+
+fn wait_for(worker: usize, reader: Name, producer: Name) -> Event<'static, 'static> {
+    let id = CellId { of: producer, cell: Cell([0; 16]) };
+    Event::Ran(Returned {
+        worker: Worker(worker), name: reader,
+        ran: Ran::Need(crate::kinds::Needs::new(id, alloc()).require("one need")),
+        out: Out::new_in(alloc()), took: Time(1), learned: Learned::nothing(alloc()),
+    })
+}
+
+#[test]
+fn cached_read_closes_a_new_wait_cycle() {
+    let mut last = Answer::new_in(alloc());
+    let old = crate::Gen(1);
+    last.serial = old;
+    let a = outline(1);
+    let b = outline(2);
+    let read = CellId { of: a.name, cell: Cell([0; 16]) };
+    let mut reads = Vec::new_in(alloc());
+    reads.push((read, key::ABSENT));
+    let mut by_cell = Vec::new_in(alloc());
+    by_cell.push(0);
+    let row = Row {
+        key: Tools([sim::TOOL; key::KINDS]).key(b.name, &b.source),
+        phase: b.phase, file: b.name, source: b.source, out: b.source, serial: old,
+        defines: Vec::new_in(alloc()), reads, by_cell, findings: 0, inline: false, failed: false,
+    };
+    let _ = last.rows.insert(b.name, row);
+    last.readers.insert(read, b.name);
+    let mut members = Vec::new_in(alloc());
+    members.push(b.name);
+    let _ = last.by_file.insert(b.name, members);
+    let ready = outline_driver(last, &[a]);
+    let mut actions = guard_column(CapVec::new(), alloc().local());
+    let start = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) };
+    let Stepped::Going(ready) = start.require("start A") else { panic!("A must run") };
+    let event = wait_for(0, a.name, b.name);
+    let result = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) };
+    assert!(matches!(result, Err(Error::Cycle { names }) if names.as_slice() == &[a.name]));
+}
+
+#[test]
+fn next_tick_workers_ignore_completion_order() {
+    let [a, b, c, d] = [outline(1), outline(2), outline(3), outline(4)];
+    for order in [[(0, a), (1, b)], [(1, b), (0, a)]] {
+        let ready = outline_driver(Answer::new_in(alloc()), &[d, b, a, c]);
+        let mut actions = guard_column(CapVec::new(), alloc().local());
+        let mut step = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) }.require("start");
+        actions.clear();
+        for (worker, reader) in order {
+            let Stepped::Going(ready) = step else { panic!("two ticks") };
+            let event = wait_for(worker, reader.name, c.name);
+            step = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) }.require("park");
+        }
+        assert!(matches!(actions.as_slice(), [
+            Action::Run { worker: Worker(0), task: first },
+            Action::Run { worker: Worker(1), task: second },
+        ] if first.planned.name == c.name && second.planned.name == d.name));
+    }
+}
+
+#[test]
+fn refused_tick_leaves_no_partial_actions() {
+    let ready = outline_driver(Answer::new_in(alloc()), &[outline(1), outline(2)]);
+    let fail = blaze_own::testing::FailAt::never(alloc());
+    let erased = blaze_own::Erased::new(&fail);
+    let cap = erased.handle();
+    let mut actions = guard_column(with alloc = cap { CapVec::with_capacity(1) }, cap);
+    fail.fail_at(fail.seen());
+    let result = with alloc = cap { ready.step(Time(0), Event::Start, &mut actions) };
+    assert!(matches!(result, Err(Error::Engine(_))));
+    assert!(actions.is_empty());
 }

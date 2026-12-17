@@ -7,8 +7,8 @@ use crate::tests::deterministic;
 use blaze_sim::{Config, Tape};
 
 use crate::wire::run::{
-    Declared, Down, Failure, FnSigHash, HookKind, Needed, PatchBind, RUN_SCHEMA, SlotSig, Symbol,
-    Up,
+    COMPLETION_FRAME_MAX, Declared, Down, Failure, FnSigHash, HookKind, Needed, PANIC_PAYLOAD_MAX,
+    PanicPayload, PatchBind, RUN_SCHEMA, SlotSig, Symbol, TestCompletion, Up,
 };
 use crate::wire::{Ask, List, RecordId, WireError, split};
 use crate::{Slot, Thread, Tier, Txn};
@@ -103,13 +103,13 @@ fn number(tape: &Tape) -> u64 {
 }
 
 fn small(tape: &Tape) -> u32 {
-    (number(tape) % (u64::from(u32::MAX) + 1)) as u32
+    u32::try_from(number(tape) & u64::from(u32::MAX)).expect("low word")
 }
 
 fn bytes32(tape: &Tape) -> [u8; 32] {
     let mut out = [0; 32];
     out[..8].copy_from_slice(&number(tape).to_le_bytes());
-    out[31] = tape.below(256, "last byte") as u8;
+    out[31] = u8::try_from(tape.below(256, "last byte")).expect("bounded draw");
     out
 }
 
@@ -124,7 +124,7 @@ fn owned(tape: &Tape) -> Owned {
     match tape.below(11, "message") {
         0 => Owned::Need { need: need(tape), thread: number(tape) },
         1 => {
-            let count = tape.below(5, "pairs") as usize;
+            let count = usize::try_from(tape.below(5, "pairs")).expect("bounded draw");
             let pairs = (0..count).map(|_| Declared { symbol: Symbol(bytes32(tape)), slot: Slot(small(tape)) }).collect();
             Owned::Declare { pairs }
         }
@@ -141,7 +141,7 @@ fn owned(tape: &Tape) -> Owned {
                 [tape.index(5, "hook kind")],
         },
         5 => {
-            let count = tape.below(5, "inlined") as usize;
+            let count = usize::try_from(tape.below(5, "inlined")).expect("bounded draw");
             let inlined = (0..count).map(|_| Slot(small(tape))).collect();
             Owned::Promote {
                 slot: small(tape),
@@ -153,20 +153,20 @@ fn owned(tape: &Tape) -> Owned {
         6 => {
             // A part of shape the decode takes: not empty, within its total, a total within
             // BYTES_RECORD_MOST (wire/bytes.rs).
-            let part: Vec<u8> = (0..tape.range(1..40, "part")).map(|_| tape.below(256, "byte") as u8).collect();
+            let part: Vec<u8> = (0..tape.range(1..40, "part")).map(|_| u8::try_from(tape.below(256, "byte")).expect("bounded draw")).collect();
             let at = tape.below(1 << 20, "at");
-            let total = at + part.len() as u64 + tape.below(1 << 20, "after");
+            let total = at + crate::wide(part.len()) + tape.below(1 << 20, "after");
             Owned::Bytes { record: bytes32(tape), at, total, part }
         }
         7 => {
-            let count = tape.below(5, "slot_sigs") as usize;
+            let count = usize::try_from(tape.below(5, "slot_sigs")).expect("bounded draw");
             let pairs = (0..count)
                 .map(|_| SlotSig { slot: Slot(small(tape)), sig_hash: FnSigHash(bytes32(tape)) })
                 .collect();
             Owned::SlotSig { pairs }
         }
         8 => {
-            let count = tape.below(5, "patch_binds") as usize;
+            let count = usize::try_from(tape.below(5, "patch_binds")).expect("bounded draw");
             let binds = (0..count)
                 .map(|_| PatchBind {
                     slot: Slot(small(tape)),
@@ -178,7 +178,7 @@ fn owned(tape: &Tape) -> Owned {
         }
         9 => {
             let bytes: Vec<u8> =
-                (0..tape.below(40, "blob")).map(|_| tape.below(256, "byte") as u8).collect();
+                (0..tape.below(40, "blob")).map(|_| u8::try_from(tape.below(256, "byte")).expect("bounded draw")).collect();
             Owned::UpdateBlob { asset_id: number(tape), bytes }
         }
         _ => {
@@ -224,10 +224,12 @@ fn every_run_message_round_trips_and_every_cut_is_refused() {
         match message {
             Message::Up(up) => {
                 assert_eq!(Up::decode(item), Ok((id, up)));
+                assert_eq!(Up::decode(&stream[4..]), Err(WireError::Left { at: item.len() }));
                 assert!(Down::decode(item).is_err(), "an up message read as a down one: {owned:?}");
             }
             Message::Down(down) => {
                 assert_eq!(Down::decode(item), Ok((id, down)));
+                assert_eq!(Down::decode(&stream[4..]), Err(WireError::Left { at: item.len() }));
                 assert!(Up::decode(item).is_err(), "a down message read as an up one: {owned:?}");
             }
         }
@@ -241,6 +243,20 @@ fn every_run_message_round_trips_and_every_cut_is_refused() {
             );
         }
     });
+}
+
+#[test]
+fn partial_position_words_are_refused_at_the_byte_string() {
+    for len in 1..4 {
+        let values = &[0; 4][..len];
+        let down = Down::Positioned { slot: Slot(1), tier: Tier::Zero, record: RecordId([0; 32]), values };
+        let frame = encoded(&Message::Down(down), 1);
+        let item = &frame[4..];
+        assert_eq!(
+            Down::decode(item),
+            Err(WireError::Range { at: item.len() - len - 1, what: "source positions must be whole u32 values" })
+        );
+    }
 }
 
 /// `Need { need: Slot(3), thread: 7 }` under id 1, byte for byte: `{id, run, body}` with its
@@ -313,4 +329,96 @@ fn previous_run_schema_6_is_rejected() {
     prev[9] = 0x06;
     assert_eq!(Up::decode(&prev), Err(WireError::RunSchema { said: 6 }));
     assert_eq!(Down::decode(&prev), Err(WireError::RunSchema { said: 6 }));
+}
+
+#[test]
+fn completion_requires_positive_evidence_and_preserves_the_old_unwind_marker() {
+    use TestCompletion::{NormalReturn, Panicked};
+    let mut out = [0; COMPLETION_FRAME_MAX];
+    // A premature exit(0) leaves an empty channel or file.
+    assert!(TestCompletion::decode_frame(&[]).is_err());
+    assert!(TestCompletion::decode_marker(&[]).is_err());
+    assert_eq!(NormalReturn.encode(&mut out), b"\0\0\0\x06BT\x01\0\0\0");
+    assert_eq!(Panicked(None).encode(&mut out), &[0, 0, 0, 1, b'1']);
+    assert_eq!(TestCompletion::decode_marker(b"1"), Ok(Panicked(None)));
+    assert!(TestCompletion::decode_frame(&NEED).is_err());
+
+    for completion in [
+        NormalReturn,
+        Panicked(None),
+        Panicked(Some(PanicPayload::new(""))),
+        Panicked(Some(PanicPayload::new("boom\0\n雪"))),
+    ] {
+        let frame = completion.encode(&mut out);
+        assert_eq!(TestCompletion::decode_frame(frame), Ok(completion));
+        assert_eq!(TestCompletion::decode_marker(&frame[4..]), Ok(completion));
+        for cut in 0..frame.len() {
+            assert!(TestCompletion::decode_frame(&frame[..cut]).is_err());
+            if cut >= 4 {
+                assert!(TestCompletion::decode_marker(&frame[4..cut]).is_err());
+            }
+        }
+        let mut trailing = frame.to_vec();
+        trailing.push(0);
+        assert!(TestCompletion::decode_frame(&trailing).is_err());
+        assert!(TestCompletion::decode_marker(&trailing[4..]).is_err());
+    }
+}
+
+#[test]
+fn panic_text_is_bounded_at_a_character_boundary_and_keeps_its_truncation_flag() {
+    assert_eq!(PanicPayload::from_any(&"boom"), Some(PanicPayload::new("boom")));
+    assert_eq!(PanicPayload::from_any(&17u32), None);
+    let mut out = [0; COMPLETION_FRAME_MAX];
+    let exact = "a".repeat(PANIC_PAYLOAD_MAX);
+    let text = PanicPayload::from_any(&exact).expect("owned string");
+    assert!(!text.truncated());
+    assert_eq!(TestCompletion::Panicked(Some(text)).encode(&mut out).len(), COMPLETION_FRAME_MAX);
+    for spare in 0..4 {
+        let prefix = &exact[..PANIC_PAYLOAD_MAX - spare];
+        let long = format!("{prefix}\u{10000}");
+        let payload = PanicPayload::new(&long);
+        assert_eq!(payload.message(), prefix);
+        assert!(payload.truncated());
+        let completion = TestCompletion::Panicked(Some(payload));
+        assert_eq!(TestCompletion::decode_frame(completion.encode(&mut out)), Ok(completion));
+    }
+}
+
+#[test]
+fn completion_rejects_unknown_tags_invalid_text_and_inconsistent_lengths() {
+    let mut out = [0; COMPLETION_FRAME_MAX];
+    let frame = TestCompletion::Panicked(Some(PanicPayload::new("x"))).encode(&mut out);
+    for (at, value) in [(6, 2), (7, 0), (7, 2), (7, 3), (8, 0x10), (9, 0), (10, 0xff)] {
+        let mut broken = frame.to_vec();
+        broken[at] = value;
+        assert!(TestCompletion::decode_frame(&broken).is_err());
+    }
+    assert!(TestCompletion::decode_frame(&u32::MAX.to_be_bytes()).is_err());
+}
+
+#[test]
+fn guest_reports_only_the_escaping_string_and_resumes_the_original_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+    let mut reports = Vec::new();
+    let returned = crate::blaze_test_entry!(|| {
+        assert!(catch_unwind(|| panic!("caught")).is_err());
+        42
+    }, |text: &str| reports.push(text.to_owned()));
+    assert_eq!(returned, 42);
+    assert!(reports.is_empty());
+
+    let long = "x".repeat(PANIC_PAYLOAD_MAX + 1);
+    let escaped = catch_unwind(AssertUnwindSafe(|| {
+        crate::blaze_test_entry!(|| panic_any(long.clone()), |text: &str| reports.push(text.to_owned()))
+    })).expect_err("the guest must resume the panic");
+    assert_eq!(escaped.downcast_ref::<String>(), Some(&long));
+    assert_eq!(reports, [long]);
+
+    let opaque = catch_unwind(AssertUnwindSafe(|| {
+        crate::blaze_test_entry!(|| panic_any(17u32), |text: &str| reports.push(text.to_owned()))
+    })).expect_err("non-string panic");
+    assert_eq!(opaque.downcast_ref::<u32>(), Some(&17));
+    assert_eq!(reports.len(), 1);
 }

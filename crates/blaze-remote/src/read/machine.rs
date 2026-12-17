@@ -35,7 +35,7 @@ use core::fmt;
 use blaze_cas::plain::{Entry, Namespace};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::Tag;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, DropWith, LinearGuard, cap, replace_linear};
 
 use super::form::{self, HEAD_LEN, Head, HeadCheck, Object, REMOTE_ENTRY, Refused, Row, Summary};
 
@@ -111,6 +111,12 @@ pub enum Unfetched {
     Limit { what: &'static str, len: u64, most: u64 },
 }
 
+impl From<AllocFailure> for Unfetched {
+    fn from(error: AllocFailure) -> Self {
+        Self::Refused(Refused::Allocation(error))
+    }
+}
+
 impl fmt::Display for Unfetched {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -158,6 +164,7 @@ pub enum Poll {
 /// Why a batch was not begun.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BatchError {
+    Allocation(AllocFailure),
     TooManyKeys { keys: u64, most: u32 },
     /// A batch was begun before the last one was done: the caller's bug.
     Busy,
@@ -167,6 +174,7 @@ impl fmt::Display for BatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BatchError::TooManyKeys { keys, most } => write!(f, "a batch of {keys} keys, past the {most} the read path takes"),
+            BatchError::Allocation(error) => write!(f, "preparing a read batch: {error}"),
             BatchError::Busy => f.write_str("a batch begun while another was in flight"),
         }
     }
@@ -216,6 +224,7 @@ enum Want {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Idle,
+    Begun,
     Head,
     Prefix,
     Manifest,
@@ -225,17 +234,29 @@ enum Phase {
     Done,
 }
 
-struct Slot<'a> {
+#[blaze::linear]
+struct Slot {
     ask: Ask,
     want: Want,
     asked_ns: u64,
-    buf: Vec<u8, Alloc<'a>>,
+    buf: cap::Vec<u8>,
 }
 
-struct Page<'a> {
+#[blaze::linear]
+struct Page {
     row: u32,
     page: u32,
-    bytes: Vec<u8, Alloc<'a>>,
+    bytes: cap::Vec<u8>,
+}
+
+impl Page {
+    /// Release the byte allocation before retain_mut drops an evicted page in place.
+    fn retain_if(&mut self, keep: bool, alloc: Alloc<'_>) -> bool {
+        if !keep {
+            with alloc = alloc { self.bytes.clear_and_free(); }
+        }
+        keep
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -253,13 +274,14 @@ struct Part {
     digest: ContentId,
 }
 
-struct Range<'a> {
+#[blaze::linear]
+struct Range {
     row: u32,
     at: u64,
-    /// Its parts: `parts[first..end]`.
-    first: u32,
-    end: u32,
-    bytes: Vec<u8, Alloc<'a>>,
+    /// Half-open positions in the batch's parts.
+    first: usize,
+    end: usize,
+    bytes: cap::Vec<u8>,
 }
 
 /// The read path for one command against one origin: what it holds of the origin (head,
@@ -271,31 +293,61 @@ pub struct Reader<'a> {
     check: &'a dyn HeadCheck,
     head: Held<Head>,
     manifest: Held<()>,
-    rows: Vec<Row, Alloc<'a>>,
-    summaries: Vec<Held<Summary<'a>>, Alloc<'a>>,
-    pages: Vec<Page<'a>, Alloc<'a>>,
+    rows: cap::Vec<Row>,
+    summaries: cap::Vec<Held<Summary<'a>>>,
+    pages: cap::Vec<Page>,
     // The batch.
     phase: Phase,
     began_ns: u64,
-    keys: Vec<ContentId, Alloc<'a>>,
-    answers: Vec<Answer, Alloc<'a>>,
-    doubt: Vec<Option<Unfetched>, Alloc<'a>>,
-    probes: Vec<Probe, Alloc<'a>>,
-    parts: Vec<Part, Alloc<'a>>,
-    ranges: Vec<Range<'a>, Alloc<'a>>,
-    queue: Vec<(Want, Object, u64, u32), Alloc<'a>>,
+    keys: cap::Vec<ContentId>,
+    answers: cap::Vec<Answer>,
+    doubt: cap::Vec<Option<Unfetched>>,
+    probes: cap::Vec<Probe>,
+    parts: cap::Vec<Part>,
+    ranges: cap::Vec<Range>,
+    queue: cap::Vec<(Want, Object, u64, u32)>,
     /// The queue's asks before this one are made.
     queued: usize,
-    slots: Vec<Slot<'a>, Alloc<'a>>,
+    slots: cap::Vec<Slot>,
     batch_asks: u32,
     next_id: u32,
     report: Report,
 }
 
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        replace_linear(&mut self.slots, cap::Vec::new()).drop_with_fn(alloc, |slot| slot.buf.drop_with(alloc));
+        replace_linear(&mut self.pages, cap::Vec::new()).drop_with_fn(alloc, |page| page.bytes.drop_with(alloc));
+        replace_linear(&mut self.ranges, cap::Vec::new()).drop_with_fn(alloc, |range| range.bytes.drop_with(alloc));
+        replace_linear(&mut self.rows, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.summaries, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.keys, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.answers, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.doubt, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.probes, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.parts, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.queue, cap::Vec::new()).drop_with(alloc);
+    }
+}
+
 impl<'a> Reader<'a> {
+    /// An internal position must always point into this batch's checked data.
+    fn invalid(what: &'static str, at: u64) -> Unfetched {
+        Unfetched::Refused(Refused::Malformed { object: Object::Prefix, what, at })
+    }
+
+    /// The default key, page and aggregate payload budgets are also the hard memory
+    /// ceilings. A caller can tighten them and tune coalescing and concurrency separately.
     pub fn new_in(namespace: Namespace, check: &'a dyn HeadCheck, limits: Limits, alloc: Alloc<'a>) -> Reader<'a> {
         // At least one ask in flight, or no batch could end.
-        let limits = Limits { in_flight_most: limits.in_flight_most.max(1), ..limits };
+        let limits = Limits {
+            keys_most: limits.keys_most.min(Limits::DEFAULT.keys_most),
+            pages_most: limits.pages_most.min(Limits::DEFAULT.pages_most),
+            batch_bytes_most: limits.batch_bytes_most.min(Limits::DEFAULT.batch_bytes_most),
+            in_flight_most: limits.in_flight_most.max(1),
+            ..limits
+        };
         Reader {
             alloc,
             limits,
@@ -303,20 +355,20 @@ impl<'a> Reader<'a> {
             check,
             head: Held::No,
             manifest: Held::No,
-            rows: Vec::new_in(alloc),
-            summaries: Vec::new_in(alloc),
-            pages: Vec::new_in(alloc),
+            rows: cap::Vec::new(),
+            summaries: cap::Vec::new(),
+            pages: cap::Vec::new(),
             phase: Phase::Idle,
             began_ns: 0,
-            keys: Vec::new_in(alloc),
-            answers: Vec::new_in(alloc),
-            doubt: Vec::new_in(alloc),
-            probes: Vec::new_in(alloc),
-            parts: Vec::new_in(alloc),
-            ranges: Vec::new_in(alloc),
-            queue: Vec::new_in(alloc),
+            keys: cap::Vec::new(),
+            answers: cap::Vec::new(),
+            doubt: cap::Vec::new(),
+            probes: cap::Vec::new(),
+            parts: cap::Vec::new(),
+            ranges: cap::Vec::new(),
+            queue: cap::Vec::new(),
             queued: 0,
-            slots: Vec::new_in(alloc),
+            slots: cap::Vec::new(),
             batch_asks: 0,
             next_id: 0,
             report: Report::default(),
@@ -344,37 +396,56 @@ impl<'a> Reader<'a> {
         if !matches!(self.phase, Phase::Idle | Phase::Done) {
             return Err(BatchError::Busy);
         }
-        if keys.len() > self.limits.keys_most as usize {
-            return Err(BatchError::TooManyKeys { keys: keys.len() as u64, most: self.limits.keys_most });
+        if crate::wide(keys.len()) > u64::from(self.limits.keys_most) {
+            return Err(BatchError::TooManyKeys { keys: crate::wide(keys.len()), most: self.limits.keys_most });
         }
-        self.keys.clear();
-        self.keys.extend_from_slice(keys);
-        self.answers.clear();
-        self.answers.resize(keys.len(), Answer::Pending);
-        self.doubt.clear();
-        self.doubt.resize(keys.len(), None);
+        with alloc = self.alloc {
+            // Do not discard the previous batch unless all three buffers can grow.
+            self.keys.try_reserve(keys.len().saturating_sub(self.keys.len())).map_err(BatchError::Allocation)?;
+            self.answers.try_reserve(keys.len().saturating_sub(self.answers.len())).map_err(BatchError::Allocation)?;
+            self.doubt.try_reserve(keys.len().saturating_sub(self.doubt.len())).map_err(BatchError::Allocation)?;
+            self.keys.clear();
+            self.keys.extend_from_slice(keys);
+            self.answers.clear();
+            self.answers.resize(keys.len(), Answer::Pending);
+            self.doubt.clear();
+            self.doubt.resize(keys.len(), None);
+        }
         self.probes.clear();
         self.parts.clear();
-        self.ranges.clear();
+        while let Some(range) = self.ranges.pop() {
+            range.bytes.drop_with(self.alloc);
+        }
         self.queue.clear();
         self.queued = 0;
         self.batch_asks = 0;
         self.began_ns = now;
-        self.phase = Phase::Idle;
-        self.report.batches += 1;
-        self.report.keys += keys.len() as u32;
+        self.phase = Phase::Begun;
+        self.report.batches = self.report.batches.saturating_add(1);
+        self.report.keys = self
+            .report
+            .keys
+            .saturating_add(u32::try_from(keys.len()).unwrap_or(u32::MAX));
         Ok(())
     }
 
     /// The answer for the `i`th key of the batch.
     pub fn answer(&self, i: usize) -> Answer {
-        self.answers[i]
+        self.answers.as_slice().get(i).copied().unwrap_or(Answer::Unfetched(Unfetched::Limit {
+            what: "the answer position", len: crate::wide(i).saturating_add(1), most: crate::wide(self.answers.len()),
+        }))
     }
 
     /// The bytes of a [`Answer::Found`], checked against their digest.
     pub fn found(&self, i: usize) -> Option<&[u8]> {
-        match self.answers[i] {
-            Answer::Found { range, at, len, .. } => Some(&self.ranges[range as usize].bytes[at as usize..at as usize + len as usize]),
+        match self.answer(i) {
+            Answer::Found { range, at, len, .. } => {
+                let (Ok(range), Ok(at), Ok(len)) = (usize::try_from(range), usize::try_from(at), usize::try_from(len)) else {
+                    return None;
+                };
+                let bytes = &self.ranges.as_slice().get(range)?.bytes;
+                bytes.as_slice().get(at..at.checked_add(len)?)
+            }
             Answer::Pending | Answer::Absent | Answer::Unfetched(_) => None,
         }
     }
@@ -393,75 +464,124 @@ impl<'a> Reader<'a> {
         ids: &[u32],
         alloc: Alloc<'_>,
         f: impl FnOnce(&mut [super::origin::BatchRead<'_>]) -> R,
-    ) -> R {
-        let mut batch: Vec<super::origin::BatchRead<'_>, Alloc<'_>> = Vec::with_capacity_in(ids.len(), alloc);
-        for slot in self.slots.iter_mut() {
-            if ids.contains(&slot.ask.id) {
-                batch.push(super::origin::BatchRead {
-                    id: slot.ask.id,
-                    object: slot.ask.object,
-                    at: slot.ask.at,
-                    into: slot.buf.as_mut_slice(),
-                    deadline_ns: slot.ask.deadline_ns,
-                });
+    ) -> Result<R, AllocFailure> {
+        // Only live slots need space, even if the caller supplied many stale ids.
+        let mut ranks = BTreeMap::new_in(alloc);
+        for slot in self.slots.iter() {
+            ranks.try_insert(slot.ask.id, None).map_err(|error| error.why)?;
+        }
+        for (rank, &id) in ids.iter().enumerate().rev() {
+            if let Some(place) = ranks.get_mut(&id) {
+                *place = Some(rank);
             }
         }
-        // Preserve `ids` order deterministically (matching `outcomes` indexing in `origin::fetch`).
-        batch.sort_by_key(|item| ids.iter().position(|&id| id == item.id).unwrap_or(usize::MAX));
-        f(batch.as_mut_slice())
+        let mut ranked = LinearGuard::new(cap::Vec::<(usize, &mut Slot)>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc { ranked.try_reserve(ids.len().min(self.slots.len()))?; }
+        for slot in self.slots.iter_mut() {
+            if let Some(&Some(rank)) = ranks.get(&slot.ask.id) {
+                with alloc = alloc { ranked.push((rank, slot)); }
+            }
+        }
+        // Pop in ascending rank to match the outcome slots in origin::fetch.
+        ranked.sort_unstable_by_key(|pair| core::cmp::Reverse(pair.0));
+        let mut batch = LinearGuard::new(cap::Vec::<super::origin::BatchRead<'_>>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc { batch.try_reserve(ranked.len())?; }
+        while let Some((_, slot)) = ranked.pop() {
+            let read = super::origin::BatchRead {
+                id: slot.ask.id,
+                object: slot.ask.object,
+                at: slot.ask.at,
+                into: slot.buf.as_mut_slice(),
+                deadline_ns: slot.ask.deadline_ns,
+            };
+            with alloc = alloc { batch.push(read); }
+        }
+        Ok(f(batch.as_mut_slice()))
     }
 
     /// Steps the batch at `now`: expires asks past their deadline, moves to the next wave when
-    /// this one is answered, and puts the asks to make into `out`.
-    pub fn poll(&mut self, now: u64, out: &mut Vec<Ask, Alloc<'_>>) -> Poll {
+    /// this one is answered, and emits the asks to make.
+    pub fn poll(&mut self, now: u64, mut emit: impl FnMut(Ask) -> Result<(), AllocFailure>) -> Poll {
         self.expire(now);
+        let batch_deadline = self.began_ns.saturating_add(self.limits.batch_ns);
+        if self.phase == Phase::Idle || self.phase == Phase::Done {
+            return Poll::Done;
+        }
         while self.slots.is_empty() && self.queued == self.queue.len() {
             if self.phase == Phase::Done {
                 return Poll::Done;
             }
             self.queue.clear();
             self.queued = 0;
-            self.advance();
+            if let Err(why) = self.advance() {
+                self.fail_all(why);
+                return Poll::Done;
+            }
             if !self.queue.is_empty() {
-                self.report.waves += 1;
+                self.report.waves = self.report.waves.saturating_add(1);
             }
         }
-        let batch_deadline = self.began_ns.saturating_add(self.limits.batch_ns);
-        while self.slots.len() < self.limits.in_flight_most as usize && self.queued < self.queue.len() {
-            let (want, object, at, len) = self.queue[self.queued];
+        while crate::wide(self.slots.len()) < u64::from(self.limits.in_flight_most) {
+            let Some(&(want, object, at, len)) = self.queue.as_slice().get(self.queued) else { break };
+            if now >= batch_deadline || self.limits.ask_ns == 0 {
+                self.fail_all(Unfetched::Late { object, waited_ns: now.saturating_sub(self.began_ns) });
+                return Poll::Done;
+            }
             self.queued += 1;
             let ask = Ask { id: self.next_id, object, at, len, deadline_ns: now.saturating_add(self.limits.ask_ns).min(batch_deadline) };
             self.next_id = self.next_id.wrapping_add(1);
-            let mut buf = Vec::with_capacity_in(len as usize, self.alloc);
-            buf.resize(len as usize, 0);
-            self.slots.push(Slot { ask, want, asked_ns: now, buf });
-            self.report.asks += 1;
-            match want {
-                Want::Head => self.report.head_asks += 1,
-                Want::Prefix => self.report.prefix_asks += 1,
-                Want::Manifest => self.report.manifest_asks += 1,
-                Want::Summary(_) => self.report.summary_asks += 1,
-                Want::Page { .. } => self.report.page_asks += 1,
-                Want::Payload(_) => self.report.payload_asks += 1,
+            with alloc = self.alloc {
+                if let Err(error) = self.slots.try_reserve(1) {
+                    self.fail_all(error.into());
+                    return Poll::Done;
+                }
+                let buf = match cap::Vec::try_from_elem(0, crate::index(len)) {
+                    Ok(buf) => buf,
+                    Err(error) => {
+                        self.fail_all(error.into());
+                        return Poll::Done;
+                    }
+                };
+                self.slots.push(Slot { ask, want, asked_ns: now, buf });
             }
-            out.push(ask);
+            self.report.asks = self.report.asks.saturating_add(1);
+            match want {
+                Want::Head => self.report.head_asks = self.report.head_asks.saturating_add(1),
+                Want::Prefix => self.report.prefix_asks = self.report.prefix_asks.saturating_add(1),
+                Want::Manifest => {
+                    self.report.manifest_asks = self.report.manifest_asks.saturating_add(1);
+                }
+                Want::Summary(_) => {
+                    self.report.summary_asks = self.report.summary_asks.saturating_add(1);
+                }
+                Want::Page { .. } => {
+                    self.report.page_asks = self.report.page_asks.saturating_add(1);
+                }
+                Want::Payload(_) => {
+                    self.report.payload_asks = self.report.payload_asks.saturating_add(1);
+                }
+            }
+            if let Err(error) = emit(ask) {
+                self.fail_all(error.into());
+                return Poll::Done;
+            }
         }
         let until = self.slots.iter().map(|slot| slot.ask.deadline_ns).min().unwrap_or(now);
         Poll::Waiting { until }
     }
 
     /// The reply to ask `id`: `Ok(n)` when the origin wrote `n` bytes into its [`buffer`]
-    /// (Self::buffer). A reply to an ask no longer in flight, or after its deadline, is not used.
+    /// (Self::buffer). A reply to an ask no longer in flight, or at or after its deadline, is not used.
     pub fn replied(&mut self, id: u32, result: Result<usize, OriginError>, now: u64) {
         let Some(at) = self.slots.iter().position(|slot| slot.ask.id == id) else {
-            self.report.late += 1;
+            self.report.late = self.report.late.saturating_add(1);
             return;
         };
         let mut slot = self.slots.remove_swap(at);
         let object = slot.ask.object;
-        let outcome = if now > slot.ask.deadline_ns {
-            self.report.late += 1;
-            Err(Unfetched::Late { object, waited_ns: now - slot.asked_ns })
+        let outcome = if now >= slot.ask.deadline_ns {
+            self.report.late = self.report.late.saturating_add(1);
+            Err(Unfetched::Late { object, waited_ns: now.saturating_sub(slot.asked_ns) })
         } else {
             match result {
                 Err(error) => Err(Unfetched::Origin { object, error }),
@@ -469,26 +589,31 @@ impl<'a> Reader<'a> {
                 // decode then holds it to the length its head and rows say.
                 Ok(got) if slot.want == Want::Prefix && got <= slot.buf.len() => {
                     slot.buf.truncate(got);
-                    self.report.bytes_fetched += got as u64;
+                    self.report.bytes_fetched = self.report.bytes_fetched.saturating_add(crate::wide(got));
                     Ok(())
                 }
-                Ok(got) if got != slot.buf.len() => Err(Unfetched::Short { object, got: got as u64, wanted: slot.buf.len() as u64 }),
+                Ok(got) if got != slot.buf.len() => Err(Unfetched::Short { object, got: crate::wide(got), wanted: crate::wide(slot.buf.len()) }),
                 Ok(got) => {
-                    self.report.bytes_fetched += got as u64;
+                    self.report.bytes_fetched = self.report.bytes_fetched.saturating_add(crate::wide(got));
                     Ok(())
                 }
             }
         };
-        self.take(slot.want, slot.buf, outcome);
+        if let Err(why) = self.take(slot.want, slot.buf, outcome) {
+            self.fail_all(why);
+        }
     }
 
     fn expire(&mut self, now: u64) {
         let mut i = 0;
-        while i < self.slots.len() {
-            if self.slots[i].ask.deadline_ns <= now {
+        while let Some(slot) = self.slots.as_slice().get(i) {
+            if slot.ask.deadline_ns <= now {
                 let slot = self.slots.remove_swap(i);
                 let object = slot.ask.object;
-                self.take(slot.want, slot.buf, Err(Unfetched::Late { object, waited_ns: now - slot.asked_ns }));
+                if let Err(why) = self.take(slot.want, slot.buf, Err(Unfetched::Late { object, waited_ns: now.saturating_sub(slot.asked_ns) })) {
+                    self.fail_all(why);
+                    return;
+                }
             } else {
                 i += 1;
             }
@@ -496,7 +621,9 @@ impl<'a> Reader<'a> {
     }
 
     /// One reply, checked, into what the reader holds.
-    fn take(&mut self, want: Want, bytes: Vec<u8, Alloc<'a>>, outcome: Result<(), Unfetched>) {
+    fn take(&mut self, want: Want, #[blaze::consumes] bytes: cap::Vec<u8>, outcome: Result<(), Unfetched>) -> Result<(), Unfetched> {
+        let alloc = self.alloc;
+        let bytes = LinearGuard::new(bytes, |v| v.drop_with(alloc));
         match want {
             Want::Head => {
                 self.head = match outcome.and_then(|()| Head::decode(&bytes, self.namespace, self.check).map_err(Unfetched::Refused)) {
@@ -507,13 +634,21 @@ impl<'a> Reader<'a> {
             Want::Prefix => {
                 let most = u64::from(self.limits.prefix_most);
                 match outcome.and_then(|()| form::decode_prefix(&bytes, most, self.namespace, self.check, self.alloc).map_err(Unfetched::Refused)) {
-                    Ok(prefixed) => {
+                    Ok(mut prefixed) => {
+                        with alloc = alloc {
+                            self.rows.try_reserve(prefixed.rows.len().saturating_sub(self.rows.len()))?;
+                            self.summaries.try_reserve(prefixed.summaries.len().saturating_sub(self.summaries.len()))?;
+                        }
                         self.head = Held::Yes(prefixed.head);
                         self.manifest = Held::Yes(());
-                        self.rows = prefixed.rows;
-                        self.summaries.clear();
-                        for summary in prefixed.summaries {
-                            self.summaries.push(Held::Yes(summary));
+                        with alloc = alloc {
+                            self.rows.clear();
+                            self.rows.extend_from_slice(&prefixed.rows);
+                            self.summaries.clear();
+                            while let Some(summary) = prefixed.summaries.pop() {
+                                self.summaries.push(Held::Yes(summary));
+                            }
+                            self.summaries.as_mut_slice().reverse();
                         }
                     }
                     // What the head would have been: the manifest and summaries come only
@@ -522,92 +657,132 @@ impl<'a> Reader<'a> {
                 }
             }
             Want::Manifest => {
-                let Held::Yes(head) = &self.head else { return };
+                let Held::Yes(head) = &self.head else { return Err(Self::invalid("missing head for manifest", 0)) };
                 let head = *head;
-                let mut rows = Vec::new_in(self.alloc);
-                self.manifest = match outcome.and_then(|()| form::decode_manifest(&bytes, &head, &mut rows).map_err(Unfetched::Refused)) {
+                let mut rows = LinearGuard::new(cap::Vec::<Row>::new(), |v| v.drop_with(alloc));
+                self.manifest = match outcome.and_then(|()| form::decode_manifest(&bytes, &head, |row| {
+                    with alloc = alloc { rows.try_push(row).map_err(|error| error.why) }
+                }).map_err(Unfetched::Refused)) {
                     Ok(()) => {
                         self.summaries.clear();
-                        for _ in 0..rows.len() {
-                            self.summaries.push(Held::No);
+                        with alloc = alloc {
+                            self.summaries.try_extend_from_iter((0..rows.len()).map(|_| Held::No))?;
                         }
-                        self.rows = rows;
+                        replace_linear(&mut self.rows, LinearGuard::dismiss(rows)).drop_with(alloc);
                         Held::Yes(())
                     }
                     Err(why) => Held::Failed(why),
                 };
             }
             Want::Summary(row) => {
-                let held = match outcome.and_then(|()| Summary::decode(&bytes, &self.rows[row as usize], self.alloc).map_err(Unfetched::Refused)) {
+                let description = self.rows.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing manifest row", u64::from(row)))?;
+                let held = match outcome.and_then(|()| Summary::decode(&bytes, description, self.alloc).map_err(Unfetched::Refused)) {
                     Ok(summary) => Held::Yes(summary),
                     Err(why) => Held::Failed(why),
                 };
-                self.summaries[row as usize] = held;
+                *self.summaries.as_mut_slice().get_mut(crate::index(row)).ok_or_else(|| Self::invalid("missing summary slot", u64::from(row)))? = held;
             }
             Want::Page { row, page } => {
-                let checked = outcome.and_then(|()| match &self.summaries[row as usize] {
-                    Held::Yes(summary) if form::page_digest(&bytes) == summary.page_digest(page) => Ok(()),
-                    Held::Yes(_) => Err(Unfetched::Refused(Refused::Digest { object: Object::Index(self.rows[row as usize].segment) })),
-                    Held::No | Held::Failed(_) => Err(Unfetched::Refused(Refused::Digest { object: Object::Index(self.rows[row as usize].segment) })),
+                let description = self.rows.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing page row", u64::from(row)))?;
+                let held = self.summaries.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing page summary", u64::from(row)))?;
+                let checked = outcome.and_then(|()| match held {
+                    Held::Yes(summary) => summary.check_page(description, page, &bytes).map_err(Unfetched::Refused),
+                    Held::Failed(why) => Err(*why),
+                    Held::No => Err(Unfetched::Refused(Refused::Digest { object: Object::Index(description.segment) })),
                 });
                 match checked {
-                    Ok(()) => self.pages.push(Page { row, page, bytes }),
-                    Err(why) => self.fail_row(row, why),
+                    Ok(()) => with alloc = alloc {
+                        self.pages.try_reserve(1)?;
+                        self.pages.push(Page { row, page, bytes: LinearGuard::dismiss(bytes) });
+                    },
+                    Err(why) => self.fail_row(row, why)?,
                 }
             }
             Want::Payload(range) => {
-                let range = range as usize;
-                match outcome {
-                    Ok(()) => {
-                        self.ranges[range].bytes = bytes;
-                        let (first, end, at) = (self.ranges[range].first, self.ranges[range].end, self.ranges[range].at);
-                        // Ranges are laid in segment order, so a range after one of its own
-                        // segment is that segment's second or later.
-                        let later_of_its_segment = range > 0 && self.ranges[range - 1].row == self.ranges[range].row;
-                        let unverified = crate::planted(crate::Plant::SecondRangeUnverified) && later_of_its_segment;
-                        for p in first..end {
-                            let part = self.parts[p as usize];
-                            let start = (part.entry.at - at) as usize;
-                            let payload = &self.ranges[range].bytes[start..start + part.entry.len as usize];
-                            let checked = crate::planted(crate::Plant::PayloadBeforeDigest)
-                                || unverified
-                                || crate::segment::value_digest(part.entry.tag, payload) == part.digest;
-                            self.answers[part.key as usize] = if checked {
-                                Answer::Found { range: range as u32, at: start as u32, len: part.entry.len, tag: part.entry.tag }
-                            } else {
-                                Answer::Unfetched(Unfetched::Refused(Refused::Digest { object: Object::Segment(self.rows[part.row as usize].segment) }))
-                            };
-                        }
+                let index = crate::index(range);
+                let previous = index.checked_sub(1).and_then(|i| self.ranges.as_slice().get(i)).map(|r| r.row);
+                let current = self.ranges.as_mut_slice().get_mut(index).ok_or_else(|| Self::invalid("missing payload range", u64::from(range)))?;
+                let (row, at) = (current.row, current.at);
+                let parts = self.parts.as_slice().get(current.first..current.end).ok_or_else(|| Self::invalid("missing payload parts", at))?;
+                let description = self.rows.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing payload row", u64::from(row)))?;
+                let object = Object::Segment(description.segment);
+                let mut failure = outcome.err();
+                if failure.is_none() {
+                    replace_linear(&mut current.bytes, LinearGuard::dismiss(bytes)).drop_with(alloc);
+                }
+                // Ranges are laid in segment order, so a range after one of its own
+                // segment is that segment's second or later.
+                let unverified = crate::planted(crate::Plant::SecondRangeUnverified) && previous == Some(row);
+                for part in parts {
+                    let answer = self.answers.as_mut_slice().get_mut(crate::index(part.key)).ok_or_else(|| Self::invalid("missing payload answer", u64::from(part.key)))?;
+                    if let Err(why) = outcome {
+                        *answer = Answer::Unfetched(why);
+                        continue;
                     }
-                    Err(why) => {
-                        let (first, end, row) = (self.ranges[range].first, self.ranges[range].end, self.ranges[range].row);
-                        for p in first..end {
-                            self.answers[self.parts[p as usize].key as usize] = Answer::Unfetched(why);
-                        }
-                        self.fail_row(row, why);
-                    }
+                    let outside = || Unfetched::Refused(Refused::Malformed { object, what: "record outside payload range", at: part.entry.at });
+                    let offset = part.entry.at.checked_sub(at).ok_or_else(outside)?;
+                    let Ok(start) = u32::try_from(offset) else { return Err(outside()) };
+                    let len = crate::index(part.entry.len);
+                    let payload = current.bytes.as_slice().get(crate::index(start)..)
+                        .and_then(|tail| tail.get(..len)).ok_or_else(outside)?;
+                    let checked = crate::planted(crate::Plant::PayloadBeforeDigest)
+                        || unverified
+                        || (blaze_cas::plain::record_crc(&part.entry.key, part.entry.tag, payload) == part.entry.crc
+                            && crate::segment::value_digest(part.entry.tag, payload) == part.digest);
+                    *answer = if checked {
+                        Answer::Found { range, at: start, len: part.entry.len, tag: part.entry.tag }
+                    } else {
+                        let why = Unfetched::Refused(Refused::Digest { object });
+                        failure = Some(why);
+                        Answer::Unfetched(why)
+                    };
+                }
+                if let Some(why) = failure {
+                    self.fail_row(row, why)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// A segment that failed is not read again this command.
-    fn fail_row(&mut self, row: u32, why: Unfetched) {
-        self.summaries[row as usize] = Held::Failed(why);
-        self.pages.retain(|page| page.row != row);
+    fn fail_row(&mut self, row: u32, why: Unfetched) -> Result<(), Unfetched> {
+        *self.summaries.as_mut_slice().get_mut(crate::index(row)).ok_or_else(|| Self::invalid("missing failed summary", u64::from(row)))? = Held::Failed(why);
+        let alloc = self.alloc;
+        self.pages.retain_mut(|page| page.retain_if(page.row != row, alloc));
+        Ok(())
     }
 
-    fn want(&mut self, want: Want, object: Object, at: u64, len: u32) -> Result<(), Unfetched> {
+    fn want(&mut self, want: Want, object: Object, at: u64, len: u64) -> Result<(), Unfetched> {
+        // Each metadata object fits the prefix ceiling. Payloads share the batch budget.
+        let most = match want {
+            Want::Payload(_) => self.limits.batch_bytes_most,
+            Want::Head | Want::Prefix | Want::Manifest | Want::Summary(_) | Want::Page { .. } => form::PREFIX_MOST,
+        }.min(crate::wide(usize::MAX >> 1));
+        if len > most {
+            return Err(Unfetched::Limit { what: "one request", len, most });
+        }
+        let Ok(len) = u32::try_from(len) else {
+            return Err(Unfetched::Limit { what: "one request", len, most: u64::from(u32::MAX) });
+        };
         if self.batch_asks >= self.limits.asks_most {
             return Err(Unfetched::Limit { what: "the batch's requests", len: u64::from(self.batch_asks) + 1, most: u64::from(self.limits.asks_most) });
         }
         self.batch_asks += 1;
-        self.queue.push((want, object, at, len));
+        with alloc = self.alloc { self.queue.try_push((want, object, at, len)).map_err(|error| error.why)?; }
         Ok(())
     }
 
     /// Every key not yet answered, answered `why`.
-    fn fail_all(&mut self, why: Unfetched) {
+    pub(super) fn fail_all(&mut self, why: Unfetched) {
+        // Discard ongoing requests so a reply cannot update this or a later batch.
+        while let Some(slot) = self.slots.pop() {
+            slot.buf.drop_with(self.alloc);
+        }
+        self.queue.clear();
+        self.queued = 0;
+        // A deadline may interrupt the page wave before lookup sorts the replies.
+        self.pages.sort_unstable_by_key(|page| (page.row, page.page));
         for answer in self.answers.iter_mut() {
             if *answer == Answer::Pending {
                 *answer = Answer::Unfetched(why);
@@ -628,11 +803,13 @@ impl<'a> Reader<'a> {
         for answer in self.answers.iter() {
             match answer {
                 Answer::Found { len, .. } => {
-                    self.report.found += 1;
-                    self.report.bytes_used += u64::from(*len);
+                    self.report.found = self.report.found.saturating_add(1);
+                    self.report.bytes_used = self.report.bytes_used.saturating_add(u64::from(*len));
                 }
-                Answer::Absent => self.report.absent += 1,
-                Answer::Unfetched(_) => self.report.unfetched += 1,
+                Answer::Absent => self.report.absent = self.report.absent.saturating_add(1),
+                Answer::Unfetched(_) => {
+                    self.report.unfetched = self.report.unfetched.saturating_add(1);
+                }
                 Answer::Pending => {}
             }
         }
@@ -640,14 +817,16 @@ impl<'a> Reader<'a> {
     }
 
     /// The wave just answered is taken; the next one's asks are queued.
-    fn advance(&mut self) {
+    fn advance(&mut self) -> Result<(), Unfetched> {
         match self.phase {
-            Phase::Idle if self.keys.is_empty() => self.finish(),
-            Phase::Idle if self.limits.prefix_most > 0 && matches!(self.head, Held::No) => {
+            Phase::Begun if self.keys.is_empty() => self.finish(),
+            Phase::Begun if self.limits.prefix_most > 0 && matches!(self.head, Held::No) => {
                 self.phase = Phase::Prefix;
                 // A bound of this reader, not a length from the wire.
-                let most = u64::from(self.limits.prefix_most).min(form::PREFIX_MOST) as u32;
-                let _ = self.want(Want::Prefix, Object::Prefix, 0, most);
+                let most = u64::from(self.limits.prefix_most).min(form::PREFIX_MOST);
+                if let Err(why) = self.want(Want::Prefix, Object::Prefix, 0, most) {
+                    self.fail_all(why);
+                }
             }
             Phase::Prefix => match &self.head {
                 Held::Failed(why) => self.fail_all(*why),
@@ -655,11 +834,13 @@ impl<'a> Reader<'a> {
                 // The head, the manifest and every summary are held: the next turn probes.
                 Held::Yes(_) => self.phase = Phase::Summaries,
             },
-            Phase::Idle => {
+            Phase::Begun => {
                 self.phase = Phase::Head;
                 if matches!(self.head, Held::No) {
                     // The head's length is fixed: nothing from the wire sizes this ask.
-                    let _ = self.want(Want::Head, Object::Head, 0, HEAD_LEN as u32);
+                    if let Err(why) = self.want(Want::Head, Object::Head, 0, crate::wide(HEAD_LEN)) {
+                        self.fail_all(why);
+                    }
                 }
             }
             Phase::Head => match &self.head {
@@ -670,7 +851,9 @@ impl<'a> Reader<'a> {
                     self.phase = Phase::Manifest;
                     if matches!(self.manifest, Held::No) {
                         // `manifest_len` is bounded by `Head::decode` (MANIFEST_MOST).
-                        let _ = self.want(Want::Manifest, Object::Manifest(head.manifest), 0, head.manifest_len as u32);
+                        if let Err(why) = self.want(Want::Manifest, Object::Manifest(head.manifest), 0, head.manifest_len) {
+                            self.fail_all(why);
+                        }
                     }
                 }
             },
@@ -680,11 +863,12 @@ impl<'a> Reader<'a> {
                 Held::Yes(()) => {
                     self.phase = Phase::Summaries;
                     for row in 0..self.rows.len() {
-                        if matches!(self.summaries[row], Held::No) {
-                            let (segment, len) = (self.rows[row].segment, self.rows[row].summary_len);
-                            // `summary_len` is bounded by the row's decode (SUMMARY_MOST).
-                            if let Err(why) = self.want(Want::Summary(row as u32), Object::Summary(segment), 0, len as u32) {
-                                self.summaries[row] = Held::Failed(why);
+                        let held = self.summaries.as_slice().get(row).ok_or_else(|| Self::invalid("missing summary slot", crate::wide(row)))?;
+                        if matches!(held, Held::No) {
+                            let r = self.rows.as_slice().get(row).ok_or_else(|| Self::invalid("missing summary row", crate::wide(row)))?;
+                            let Ok(row) = u32::try_from(row) else { return Err(Self::invalid("summary row overflow", crate::wide(row))) };
+                            if let Err(why) = self.want(Want::Summary(row), Object::Summary(r.segment), 0, r.summary_len) {
+                                self.fail_row(row, why)?;
                             }
                         }
                     }
@@ -692,31 +876,40 @@ impl<'a> Reader<'a> {
             },
             Phase::Summaries => {
                 self.phase = Phase::Pages;
-                self.probe();
+                self.probe()?;
             }
             Phase::Pages => {
                 self.phase = Phase::Payloads;
-                self.lookup();
+                self.lookup()?;
             }
             Phase::Payloads => self.finish(),
-            Phase::Done => {}
+            Phase::Idle | Phase::Done => {}
         }
+        Ok(())
     }
 
     /// Wave 4: for each key, the pages that may hold it, from the filters and fences alone.
-    fn probe(&mut self) {
+    fn probe(&mut self) -> Result<(), Unfetched> {
         self.probes.clear();
-        for key in 0..self.keys.len() {
-            for row in 0..self.rows.len() {
-                match &self.summaries[row] {
+        for (key, (id, doubt)) in (0u32..).zip(self.keys.iter().zip(self.doubt.iter_mut())) {
+            for (row, held) in (0u32..).zip(self.summaries.iter()) {
+                match held {
                     Held::Yes(summary) => {
-                        if let Some(page) = summary.page_of(&self.keys[key]) {
-                            self.probes.push(Probe { key: key as u32, row: row as u32, page });
+                        if let Some(page) = summary.page_of(id) {
+                            // A filter may match every key in every row. Bound both
+                            // the probes and the parallel list of pages before growing.
+                            const PROBES_MOST: usize = 1 << 20;
+                            if self.probes.len() >= PROBES_MOST {
+                                return Err(Unfetched::Limit {
+                                    what: "key and page pairs", len: crate::wide(PROBES_MOST) + 1, most: crate::wide(PROBES_MOST),
+                                });
+                            }
+                            with alloc = self.alloc { self.probes.try_push(Probe { key, row, page }).map_err(|error| error.why)?; }
                         }
                     }
                     Held::Failed(why) => {
-                        if self.doubt[key].is_none() {
-                            self.doubt[key] = Some(*why);
+                        if doubt.is_none() {
+                            *doubt = Some(*why);
                         }
                     }
                     Held::No => {}
@@ -724,71 +917,89 @@ impl<'a> Reader<'a> {
             }
         }
         // Each page once, in segment and page order.
-        let mut wanted: Vec<(u32, u32), Alloc<'_>> = Vec::with_capacity_in(self.probes.len(), self.alloc);
+        let alloc = self.alloc;
+        let mut wanted = LinearGuard::new(cap::Vec::<(u32, u32)>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc { wanted.try_reserve(self.probes.len())?; }
         for probe in self.probes.iter() {
-            if !self.pages.iter().any(|page| page.row == probe.row && page.page == probe.page) {
-                wanted.push((probe.row, probe.page));
+            if self.pages.binary_search_by_key(&(probe.row, probe.page), |page| (page.row, page.page)).is_err() {
+                with alloc = alloc { wanted.push((probe.row, probe.page)); }
             }
         }
         wanted.sort_unstable();
         wanted.dedup();
         // The pages held stay within their bound: those this batch does not need go first.
-        let room = self.limits.pages_most as usize;
-        if self.pages.len() + wanted.len() > room {
+        let room = crate::index(self.limits.pages_most);
+        if wanted.len() > room.saturating_sub(self.pages.len()) {
+            self.probes.sort_unstable_by_key(|probe| (probe.row, probe.page, probe.key));
             let probes = &self.probes;
-            self.pages.retain(|page| probes.iter().any(|probe| probe.row == page.row && probe.page == page.page));
+            self.pages.retain_mut(|page| {
+                let keep = probes.binary_search_by_key(&(page.row, page.page), |probe| (probe.row, probe.page)).is_ok();
+                page.retain_if(keep, alloc)
+            });
         }
         for (i, &(row, page)) in wanted.iter().enumerate() {
-            let r = self.rows[row as usize];
-            if self.pages.len() + i >= room {
-                self.fail_row(row, Unfetched::Limit { what: "the index pages held", len: (self.pages.len() + i + 1) as u64, most: u64::from(self.limits.pages_most) });
+            let r = *self.rows.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing probe row", u64::from(row)))?;
+            if i >= room.saturating_sub(self.pages.len()) {
+                self.fail_row(row, Unfetched::Limit { what: "the index pages held", len: crate::wide(self.pages.len()) + crate::wide(i) + 1, most: u64::from(self.limits.pages_most) })?;
                 continue;
             }
-            let at = u64::from(page) * u64::from(r.page_entries) * REMOTE_ENTRY as u64;
+            let at = u64::from(page) * u64::from(r.page_entries) * crate::wide(REMOTE_ENTRY);
             // A page is at most PAGE_ENTRIES_MOST entries (the row's decode): 64 KiB.
-            let len = r.page_len(page) * REMOTE_ENTRY as u32;
+            let len = u64::from(r.page_len(page)) * crate::wide(REMOTE_ENTRY);
             if let Err(why) = self.want(Want::Page { row, page }, Object::Index(r.segment), at, len) {
-                self.fail_row(row, why);
+                self.fail_row(row, why)?;
             }
         }
+        Ok(())
     }
 
     /// Wave 5: each key's entry from its pages, then the payload ranges.
-    fn lookup(&mut self) {
+    fn lookup(&mut self) -> Result<(), Unfetched> {
+        self.pages.sort_unstable_by_key(|page| (page.row, page.page));
         self.parts.clear();
-        let mut seen: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(self.keys.len(), self.alloc);
-        seen.resize(self.keys.len(), false);
+        let alloc = self.alloc;
+        let mut seen = LinearGuard::new(with alloc = alloc { cap::Vec::try_from_elem(false, self.keys.len())? }, |v| v.drop_with(alloc));
         for p in 0..self.probes.len() {
-            let probe = self.probes[p];
-            if seen[probe.key as usize] {
+            let probe = *self.probes.as_slice().get(p).ok_or_else(|| Self::invalid("missing probe", crate::wide(p)))?;
+            let key = crate::index(probe.key);
+            let missing = || Self::invalid("missing probe key", u64::from(probe.key));
+            let found = seen.as_mut_slice().get_mut(key).ok_or_else(missing)?;
+            if *found {
                 continue;
             }
-            let row = self.rows[probe.row as usize];
-            if let Held::Failed(why) = &self.summaries[probe.row as usize] {
-                if self.doubt[probe.key as usize].is_none() {
-                    self.doubt[probe.key as usize] = Some(*why);
+            let no_row = || Self::invalid("missing lookup row", u64::from(probe.row));
+            let row = self.rows.as_slice().get(crate::index(probe.row)).ok_or_else(no_row)?;
+            let doubt = self.doubt.as_mut_slice().get_mut(key).ok_or_else(missing)?;
+            if let Held::Failed(why) = self.summaries.as_slice().get(crate::index(probe.row)).ok_or_else(no_row)? {
+                if doubt.is_none() {
+                    *doubt = Some(*why);
                 }
                 continue;
             }
-            let Some(page) = self.pages.iter().find(|page| page.row == probe.row && page.page == probe.page) else { continue };
-            match form::lookup(&page.bytes, &row, probe.page, &self.keys[probe.key as usize]) {
+            let Ok(index) = self.pages.binary_search_by_key(&(probe.row, probe.page), |page| (page.row, page.page)) else {
+                *doubt = Some(Unfetched::Origin { object: Object::Index(row.segment), error: OriginError::Missing });
+                continue;
+            };
+            let page = self.pages.as_slice().get(index).ok_or_else(|| Self::invalid("missing lookup page", crate::wide(index)))?;
+            let id = self.keys.as_slice().get(key).ok_or_else(missing)?;
+            match form::lookup(&page.bytes, row, probe.page, id) {
                 Ok(Some((entry, digest))) => {
-                    seen[probe.key as usize] = true;
-                    self.parts.push(Part { key: probe.key, row: probe.row, entry, digest });
+                    *found = true;
+                    with alloc = self.alloc { self.parts.try_push(Part { key: probe.key, row: probe.row, entry, digest }).map_err(|error| error.why)?; }
                 }
                 Ok(None) => {}
                 Err(refused) => {
-                    self.fail_row(probe.row, Unfetched::Refused(refused));
-                    if self.doubt[probe.key as usize].is_none() {
-                        self.doubt[probe.key as usize] = Some(Unfetched::Refused(refused));
+                    if doubt.is_none() {
+                        *doubt = Some(Unfetched::Refused(refused));
                     }
+                    self.fail_row(probe.row, Unfetched::Refused(refused))?;
                 }
             }
         }
         // A key that is in no segment (and no segment left in doubt) is absent.
-        for key in 0..self.keys.len() {
-            if !seen[key] {
-                self.answers[key] = match self.doubt[key] {
+        for ((answer, &found), &doubt) in self.answers.iter_mut().zip(seen.iter()).zip(self.doubt.iter()) {
+            if !found {
+                *answer = match doubt {
                     Some(why) => Answer::Unfetched(why),
                     None => Answer::Absent,
                 };
@@ -798,48 +1009,63 @@ impl<'a> Reader<'a> {
         let mut total = 0u64;
         let limits = self.limits;
         let answers = &mut self.answers;
-        self.parts.retain(|part| {
+        let mut missing = None;
+        self.parts.retain_mut(|part| {
+            let key = crate::index(part.key);
+            let Some(answer) = answers.as_mut_slice().get_mut(key) else {
+                missing = Some(Self::invalid("missing record answer", u64::from(part.key)));
+                return false;
+            };
             let len = u64::from(part.entry.len);
             if !crate::planted(crate::Plant::SizeFromWire) && len > u64::from(limits.record_most) {
-                answers[part.key as usize] = Answer::Unfetched(Unfetched::Limit { what: "a record", len, most: u64::from(limits.record_most) });
+                *answer = Answer::Unfetched(Unfetched::Limit { what: "a record", len, most: u64::from(limits.record_most) });
                 return false;
             }
             if total + len > limits.batch_bytes_most {
-                answers[part.key as usize] = Answer::Unfetched(Unfetched::Limit { what: "the batch's records", len: total + len, most: limits.batch_bytes_most });
+                *answer = Answer::Unfetched(Unfetched::Limit { what: "the batch's records", len: total + len, most: limits.batch_bytes_most });
                 return false;
             }
             total += len;
             true
         });
+        if let Some(why) = missing {
+            return Err(why);
+        }
         self.parts.sort_unstable_by_key(|part| (part.row, part.entry.at));
         // Coalesce: one range while the next payload starts within `gap_most` of this range's
         // end and the range stays within `range_most`.
+        let mut gap_budget = limits.batch_bytes_most - total;
         let mut p = 0;
-        while p < self.parts.len() {
-            let first = self.parts[p];
+        while let Some(first) = self.parts.as_slice().get(p) {
             let (row, at) = (first.row, first.entry.at);
             let mut end = at + u64::from(first.entry.len);
             let mut q = p + 1;
-            while q < self.parts.len() {
-                let next = self.parts[q];
+            while let Some(next) = self.parts.as_slice().get(q) {
                 let next_end = next.entry.at + u64::from(next.entry.len);
-                if next.row != row || next.entry.at > end + u64::from(limits.gap_most) || next_end.max(end) - at > u64::from(limits.range_most) {
+                let gap = next.entry.at.saturating_sub(end);
+                if next.row != row || gap > u64::from(limits.gap_most).min(gap_budget) || next_end.max(end) - at > u64::from(limits.range_most) {
                     break;
                 }
+                gap_budget -= gap;
                 end = end.max(next_end);
                 q += 1;
             }
-            let range = self.ranges.len() as u32;
+            let Ok(range) = u32::try_from(self.ranges.len()) else { return Err(Self::invalid("payload range overflow", crate::wide(self.ranges.len()))) };
             let (ask_at, ask_len) = if crate::planted(crate::Plant::RangeOffByOne) { (at + 1, end - at) } else { (at, end - at) };
-            let segment = self.rows[row as usize].segment;
+            let segment = self.rows.as_slice().get(crate::index(row)).ok_or_else(|| Self::invalid("missing range row", u64::from(row)))?.segment;
             // `at` is where the parts are measured from; the ask is what goes to the origin.
-            self.ranges.push(Range { row, at, first: p as u32, end: q as u32, bytes: Vec::new_in(self.alloc) });
-            if let Err(why) = self.want(Want::Payload(range), Object::Segment(segment), ask_at, ask_len as u32) {
-                for part in &self.parts[p..q] {
-                    self.answers[part.key as usize] = Answer::Unfetched(why);
+            with alloc = self.alloc {
+                self.ranges.try_reserve(1)?;
+                self.ranges.push(Range { row, at, first: p, end: q, bytes: cap::Vec::new() });
+            }
+            if let Err(why) = self.want(Want::Payload(range), Object::Segment(segment), ask_at, ask_len) {
+                for part in self.parts.as_slice().get(p..q).ok_or_else(|| Self::invalid("missing range parts", at))? {
+                    let answer = self.answers.as_mut_slice().get_mut(crate::index(part.key)).ok_or_else(|| Self::invalid("missing range answer", u64::from(part.key)))?;
+                    *answer = Answer::Unfetched(why);
                 }
             }
             p = q;
         }
+        Ok(())
     }
 }

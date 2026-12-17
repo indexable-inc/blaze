@@ -23,6 +23,7 @@
 //! `Bivariant`: an ADT naming it relates nothing through it); it is answered invariant to the
 //! borrow check, which knows no bivariance (sound: invariance asks more).
 
+use blaze_own::blaze_int::idx as u32_idx;
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use crate::guarded::guard;
@@ -112,12 +113,12 @@ pub struct LaidNode {
 pub fn child_of(laid: &[LaidNode], at: usize, nth: u32) -> Option<usize> {
     let n = laid.get(at)?;
     let mut c = at + 1;
-    while c < n.after as usize {
+    while c < u32_idx(n.after) {
         let k = laid.get(c)?;
         if k.nth == nth {
             return Some(c);
         }
-        c = (k.after as usize).max(c + 1);
+        c = u32_idx(k.after).max(c + 1);
     }
     None
 }
@@ -212,7 +213,7 @@ pub fn lay_out<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, arity: &F, col
                     stack.0.push(Step::Enter { ty: c, parent: me, nth: kids - 1 });
                 }
                 for (j, &c) in list.iter().enumerate().rev() {
-                    stack.0.push(Step::Enter { ty: c, parent: me, nth: j as u32 });
+                    stack.0.push(Step::Enter { ty: c, parent: me, nth: u32::try_from(j).map_err(|_| LaidError::Bound { ty })? });
                 }
             }
         }
@@ -259,28 +260,59 @@ pub fn constrain_field(
 ) -> Result<(), VarianceRefusal> using alloc: Alloc<'_> {
     use tc::PNode as N;
     ctx.clear();
+    // A concrete argument cannot constrain an owner's parameter. In particular, an
+    // unavailable variance for Wrapper<Header> must not make an unrelated &'a T
+    // invariant. In reverse pre-order mark each occurrence and its ancestors.
+    // Unmarked subtrees contribute no constraints (Bi) in the forward pass.
+    ctx.resize(laid.len(), Solving::Bi);
+    for (i, n) in laid.iter().enumerate().rev() {
+        let invalid = VarianceRefusal::ParamPast { index: n.parent, count: u32::try_from(i).unwrap_or(u32::MAX) };
+        let slots = col.get(u32_idx(n.start)..).and_then(|tail| tail.get(..u32_idx(n.own)))
+            .ok_or(VarianceRefusal::ParamPast { index: n.start, count: u32::try_from(col.len()).unwrap_or(u32::MAX) })?;
+        let current = ctx.as_mut_slice().get_mut(i).ok_or(invalid)?;
+        if matches!(n.node, N::Param(_) | N::ConstParam(_)) || slots.iter().any(|r| matches!(r, Region::Param(_))) {
+            *current = Solving::Co;
+        }
+        if n.parent != NO_PARENT {
+            if u32_idx(n.parent) >= i {
+                return Err(invalid);
+            }
+            if *current != Solving::Bi {
+                *ctx.as_mut_slice().get_mut(u32_idx(n.parent)).ok_or(invalid)? = Solving::Co;
+            }
+        }
+    }
     for (i, n) in laid.iter().enumerate() {
+        let invalid = VarianceRefusal::ParamPast { index: n.parent, count: u32::try_from(i).unwrap_or(u32::MAX) };
+        if *ctx.as_slice().get(i).ok_or(invalid)? == Solving::Bi {
+            continue;
+        }
         let v = if n.parent == NO_PARENT {
             Solving::Co
         } else {
-            let Some(&p) = laid.get(n.parent as usize) else { return Err(VarianceRefusal::ParamPast { index: n.parent, count: i as u32 }) };
-            let pv = ctx.as_slice().get(n.parent as usize).copied().unwrap_or(Solving::In);
-            child_variance(p, pv, n.nth, of)?
+            let parent = u32_idx(n.parent);
+            child_variance(*laid.get(parent).ok_or(invalid)?, *ctx.as_slice().get(parent).ok_or(invalid)?, n.nth, of)?
         };
-        ctx.push(v);
+        *ctx.as_mut_slice().get_mut(i).ok_or(invalid)? = v;
         if v == Solving::Bi {
             continue;
         }
         // Its own slots.
         for s in 0..n.own {
-            let Some(&r) = col.get((n.start + s) as usize) else { return Err(VarianceRefusal::ParamPast { index: n.start + s, count: col.len() as u32 }) };
+            let Some(&r) = col.get(u32_idx(n.start)..).and_then(|tail| tail.get(u32_idx(s))) else {
+                return Err(VarianceRefusal::ParamPast { index: n.start.saturating_add(s), count: u32::try_from(col.len()).unwrap_or(u32::MAX) });
+            };
             let Region::Param(x) = r else { continue };
             let at = match n.node {
                 N::Ref(..) | N::Dynamic(_) => v,
                 N::Adt(k, _) => declared(v, k.0, s, of)?,
-                _ => v.then(Solving::In),
+                N::Tuple(..) | N::Record(..) | N::Union(..) | N::FnDef(..) | N::FnPtr(..) | N::Opaque(..) | N::Alias { .. }
+                | N::ExTrait(..) | N::OutRef(..) | N::Ptr(..) | N::Slice(..) | N::Array(..) | N::Pat(..) | N::ExProj { .. }
+                | N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } | N::Bool | N::Char | N::Int(..)
+                | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Param(..) | N::Error | N::ConstValue { .. }
+                | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => v.then(Solving::In),
             };
-            let Some(slot) = out.get_mut(x as usize).filter(|_| x < lifetimes) else {
+            let Some(slot) = out.get_mut(u32_idx(x)).filter(|_| x < lifetimes) else {
                 return Err(VarianceRefusal::ParamPast { index: x, count: lifetimes });
             };
             *slot = slot.meet(at);
@@ -289,7 +321,7 @@ pub fn constrain_field(
             if p >= generics {
                 return Err(VarianceRefusal::ParamPast { index: p, count: generics });
             }
-            Ok((lifetimes + p) as usize)
+            u32_idx(lifetimes).checked_add(u32_idx(p)).ok_or(VarianceRefusal::ParamPast { index: p, count: generics })
         };
         match n.node {
             N::Param(p) => {
@@ -304,7 +336,11 @@ pub fn constrain_field(
                     *slot = slot.meet(Solving::In);
                 }
             }
-            _ => {}
+            N::Tuple(..) | N::Record(..) | N::Union(..) | N::Adt(..) | N::FnDef(..) | N::FnPtr(..) | N::Opaque(..)
+            | N::Alias { .. } | N::Dynamic(..) | N::ExTrait(..) | N::Ref(..) | N::OutRef(..) | N::Ptr(..) | N::Slice(..)
+            | N::Array(..) | N::Pat(..) | N::ExProj { .. } | N::Infer | N::Closure { .. } | N::Future(..)
+            | N::Coroutine { .. } | N::Bool | N::Char | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never
+            | N::Error | N::ConstValue { .. } | N::ExAuto(..) | N::Foreign(..) => {}
         }
     }
     Ok(())
@@ -330,15 +366,18 @@ fn child_variance(p: LaidNode, pv: Solving, nth: u32, of: &dyn VarianceOf) -> Re
         N::Slice(_) | N::Array(..) | N::Pat(..) | N::Tuple(_) | N::Record(..) | N::Union(_) => pv,
         // Argument `nth` is the ADT's parameter `lifetimes + nth`: its lifetimes are its own
         // slots, laid before its children.
-        N::Adt(k, _) => declared(pv, k.0, p.own + nth, of)?,
+        N::Adt(k, _) => declared(pv, k.0, p.own.checked_add(nth).ok_or(VarianceRefusal::Unsolved { adt: k.0, index: u32::MAX })?, of)?,
         N::FnPtr(..) => {
-            if nth + 1 == p.kids {
+            if nth.checked_add(1) == Some(p.kids) {
                 pv
             } else {
                 pv.then(Solving::Contra)
             }
         }
-        _ => pv.then(Solving::In),
+        N::FnDef(..) | N::Opaque(..) | N::Alias { .. } | N::Dynamic(..) | N::ExTrait(..) | N::OutRef(..)
+        | N::ExProj { .. } | N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } | N::Bool | N::Char
+        | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Param(..) | N::Error | N::ConstValue { .. }
+        | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => pv.then(Solving::In),
     })
 }
 
@@ -362,4 +401,37 @@ pub enum AdtLang {
     Plain,
     PhantomData,
     UnsafeCell,
+}
+
+#[test]
+fn concrete_arguments_do_not_require_variance_but_owner_parameters_do() {
+    struct Missing;
+    impl VarianceOf for Missing {
+        fn variance(&self, adt: u128, index: u32) -> Result<Solving, VarianceRefusal> {
+            Err(VarianceRefusal::Unsolved { adt, index })
+        }
+    }
+    // &'a Wrapper<&'static bool> and &'a Wrapper<&'a bool>.
+    let base = LaidNode {
+        ty: tc::PTy(0), node: tc::PNode::Ref(tc::Mutbl::Not, tc::PTy(1)), start: 0, own: 1,
+        end: 2, parent: NO_PARENT, nth: 0, kids: 1, after: 4,
+    };
+    let wrapper = tc::PNode::Adt(tc::ItemKey(7), tc::List { start: 0, len: 1 });
+    let laid = [
+        base,
+        LaidNode { ty: tc::PTy(1), node: wrapper, parent: 0, start: 1, own: 0, ..base },
+        LaidNode { ty: tc::PTy(2), node: tc::PNode::Ref(tc::Mutbl::Not, tc::PTy(3)), parent: 1, start: 1, ..base },
+        LaidNode { ty: tc::PTy(3), node: tc::PNode::Bool, parent: 2, start: 2, own: 0, kids: 0, ..base },
+    ];
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ctx = guard(Vec::new(), alloc);
+    let mut out = [Solving::Bi];
+    with alloc = alloc {
+        let concrete = [Region::Param(0), Region::Static];
+        assert_eq!(constrain_field(&laid, &concrete, 1, 0, &Missing, &mut ctx.0, &mut out), Ok(()));
+        assert_eq!(out, [Solving::Co]);
+        let tied = [Region::Param(0), Region::Param(0)];
+        assert_eq!(constrain_field(&laid, &tied, 1, 0, &Missing, &mut ctx.0, &mut out),
+            Err(VarianceRefusal::Unsolved { adt: 7, index: 0 }));
+    }
 }

@@ -6,8 +6,9 @@
 
 use blaze_math::Vec3;
 
-use crate::brdf::SurfacePbr;
+use crate::brdf::{SurfacePbr, unit};
 use crate::texture::fbm3;
+use crate::zip_rgb;
 
 /// Per-point geometric intelligence decoded from `COLOR_0` (`[u8; 4]`) or a baked SDF mask map.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -28,12 +29,8 @@ impl SurfaceMasks {
     /// Decode from normalized `[u8; 4]` `COLOR_0`.
     #[inline]
     pub fn from_rgba8(c: [u8; 4]) -> SurfaceMasks {
-        SurfaceMasks {
-            ao: f64::from(c[0]) / 255.0,
-            curvature: f64::from(c[1]) / 255.0,
-            cavity: f64::from(c[2]) / 255.0,
-            height: f64::from(c[3]) / 255.0,
-        }
+        let [ao, curvature, cavity, height] = c.map(|v| f64::from(v) / 255.0);
+        SurfaceMasks { ao, curvature, cavity, height }
     }
 }
 
@@ -148,6 +145,10 @@ pub fn apply_smart_material(
     smart: &SmartMaterial,
     instance_wear: f64,
 ) -> SurfacePbr {
+    surface = surface.bounded();
+    let ao = unit(masks.ao);
+    let curvature = if masks.curvature.is_finite() { unit(masks.curvature) } else { SurfaceMasks::NEUTRAL.curvature };
+    let gain = |strength: f64| (unit(strength) * instance_wear.max(0.0).min(f64::MAX)).min(1.5);
     let scale = smart.macro_scale_m.max(0.05);
     let macro_n = fbm3(world_pos * (1.0 / scale), 3);
     let detail_n = fbm3(world_pos * (4.5 / scale) + Vec3::new(17.3, -9.1, 4.7), 3);
@@ -156,56 +157,48 @@ pub fn apply_smart_material(
     if smart.macro_variation > 0.0 {
         let mv = smart.macro_variation.clamp(0.0, 1.0);
         let tint = 1.0 + (macro_n - 0.5) * 0.36 * mv;
-        surface.base_colour[0] = (surface.base_colour[0] * tint).clamp(0.0, 1.0);
-        surface.base_colour[1] = (surface.base_colour[1] * tint).clamp(0.0, 1.0);
-        surface.base_colour[2] = (surface.base_colour[2] * tint).clamp(0.0, 1.0);
+        surface.base_colour = surface.base_colour.map(|c| (c * tint).clamp(0.0, 1.0));
         surface.roughness = (surface.roughness + (macro_n - 0.5) * 0.28 * mv).clamp(0.04, 1.0);
     }
 
     // 2. Apply baked SDF ambient occlusion.
-    let ao_mix = 1.0 - smart.ao_strength.clamp(0.0, 1.0) * (1.0 - masks.ao.clamp(0.0, 1.0));
+    let ao_mix = 1.0 - unit(smart.ao_strength) * (1.0 - ao);
     surface.ao = (surface.ao * ao_mix).clamp(0.0, 1.0);
 
     // 3. Convex-edge wear (curvature > 0.54 modulated by high-frequency chipping noise).
-    let wear_gain = (smart.edge_wear * instance_wear).clamp(0.0, 1.5);
+    let wear_gain = gain(smart.edge_wear);
     if wear_gain > 1e-4 {
-        let convex = ((masks.curvature - 0.53) / 0.28).clamp(0.0, 1.0);
+        let convex = ((curvature - 0.53) / 0.28).clamp(0.0, 1.0);
         let chip = ((convex * (0.55 + 0.90 * detail_n) - 0.15) * 1.45).clamp(0.0, 1.0);
         let w = (chip * wear_gain).clamp(0.0, 1.0);
-        for c in 0..3 {
-            surface.base_colour[c] += (smart.edge_colour[c] - surface.base_colour[c]) * w;
-        }
-        surface.metallic += (smart.edge_metallic - surface.metallic) * w;
-        surface.roughness += (smart.edge_roughness - surface.roughness) * w;
+        surface.base_colour = zip_rgb(surface.base_colour, smart.edge_colour, |c, edge| c + (unit(edge) - c) * w);
+        surface.metallic += (unit(smart.edge_metallic) - surface.metallic) * w;
+        surface.roughness += (unit(smart.edge_roughness).max(0.04) - surface.roughness) * w;
         // Worn paint strips clearcoat too.
         surface.clearcoat *= 1.0 - 0.85 * w;
     }
 
     // 4. Concave-crevice & cavity grime / oil / rust pooling.
-    let grime_gain = (smart.grime * instance_wear).clamp(0.0, 1.5);
+    let grime_gain = gain(smart.grime);
     if grime_gain > 1e-4 {
-        let concave = ((0.48 - masks.curvature) / 0.28).clamp(0.0, 1.0);
-        let cav_inv = (1.0 - masks.cavity).clamp(0.0, 1.0);
-        let ao_inv = (1.0 - masks.ao).clamp(0.0, 1.0);
+        let concave = ((0.48 - curvature) / 0.28).clamp(0.0, 1.0);
+        let cav_inv = 1.0 - unit(masks.cavity);
+        let ao_inv = 1.0 - ao;
         let pool = (concave * 0.55 + cav_inv * 0.45 + ao_inv * 0.35).clamp(0.0, 1.0);
         let g = (pool * (0.65 + 0.55 * detail_n) * grime_gain).clamp(0.0, 0.92);
-        for c in 0..3 {
-            surface.base_colour[c] += (smart.grime_colour[c] - surface.base_colour[c]) * g;
-        }
+        surface.base_colour = zip_rgb(surface.base_colour, smart.grime_colour, |c, grime| c + (unit(grime) - c) * g);
         surface.metallic *= 1.0 - 0.9 * g;
-        surface.roughness += (smart.grime_roughness - surface.roughness) * g;
+        surface.roughness += (unit(smart.grime_roughness).max(0.04) - surface.roughness) * g;
         surface.clearcoat *= 1.0 - g;
     }
 
     // 5. Upward-facing dust / moss / weathering.
-    let dust_gain = (smart.dust * instance_wear).clamp(0.0, 1.5);
+    let dust_gain = gain(smart.dust);
     if dust_gain > 1e-4 {
-        let up_dot = world_normal.dot(up).clamp(0.0, 1.0);
+        let up_dot = unit(world_normal.dot(up));
         let top = ((up_dot - 0.55) / 0.45).clamp(0.0, 1.0);
         let d = (top * top * (0.45 + 0.80 * macro_n) * dust_gain).clamp(0.0, 0.85);
-        for c in 0..3 {
-            surface.base_colour[c] += (smart.dust_colour[c] - surface.base_colour[c]) * d;
-        }
+        surface.base_colour = zip_rgb(surface.base_colour, smart.dust_colour, |c, dust| c + (unit(dust) - c) * d);
         surface.metallic *= 1.0 - 0.85 * d;
         surface.roughness = (surface.roughness + (0.94 - surface.roughness) * d).clamp(0.04, 1.0);
     }

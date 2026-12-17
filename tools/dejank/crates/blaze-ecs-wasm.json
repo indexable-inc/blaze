@@ -1,0 +1,135 @@
+{
+  "crate": "blaze-ecs-wasm",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs uses unsafe operations for the linear-memory arena, unsafe impl Allocator for WasmAlloc, raw registry access and unsafe extern C exports. The existing blaze::trust(unsafe) covers WorkspaceUnsafe, not ForbidUnsafeByDefault.",
+    "src/shaders.rs uses gpu::Varyings derives and gpu::vertex and gpu::fragment procedural attributes to generate varying layouts and entry descriptors for edge and node WGSL. Blaze edition macro expansion rejects these procedural macros."
+  ],
+  "status": "clean",
+  "wave": 7,
+  "last_pr": 4083,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P0",
+      "summary": "Replace raw WASM handle/pointer ABI with generation-checked handle registry, owned input buffers, and exclusive atomic reentrancy guard",
+      "mechanism": "Added a generation-checked opaque handle registry with permanent slot retirement against stale/double-free/forged handles, handle-owned initialized input buffers with validated lengths and exact ownership checks against OOB/unmatched frees, and an exclusive atomic registry access guard preventing overlapping mutable borrows across reentrant ABI calls.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden WASM allocator arithmetic, UTF-8/finite input validation, and shader bounds/projection/selection logic",
+      "mechanism": "Used checked allocation size/alignment arithmetic with reusable module storage, explicit UTF-8 and finite graph-argument validation, fallible shader emission, buffer bounds checks, positive viewport denominator guards, and corrected selection operand ordering in shaders.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs",
+        "crates/blaze-ecs-wasm/src/shaders.rs"
+      ]
+    },
+    {
+      "pr": 3991,
+      "lane": "H121",
+      "severity": "P0",
+      "summary": "Eliminate WasmAlloc Stacked Borrows header-provenance UB, add aligned free-list scan, and replace raw handle reconstruction with owned registry boxes",
+      "mechanism": "Removed per-allocation header pointer backtracking in WasmAlloc in favor of aligned ZST handling, checked arithmetic, and full free-list alignment scanning; replaced raw OwnBox::from_raw_in handle reconstruction with owned registry slots and documented every remaining unsafe site with SAFETY proofs.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P0",
+      "summary": "Validate aligned WASM linear-memory allocation bounds before growing arena",
+      "mechanism": "Checked aligned offset and allocation bounds prior to linear-memory growth in WasmAlloc so failed allocations cannot overflow or corrupt usable arena space; verified shader determinism, blaze-ecs::ui signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H326",
+      "severity": "P1",
+      "summary": "Bound host input allocations and validate arena alignment.",
+      "mechanism": "Reject inputs over 256 MiB, more than 65,536 live inputs per handle and non-power-of-two alignments before allocation.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Move registry slots, input lists and input bytes to cap::Vec and remove four pointer casts.",
+      "mechanism": "Use the permanent arena capability for growth and teardown, guard pending buffers, free refused and removed inputs, and drain nested buffers on handle release. Read token and alignment addresses with addr and expose provenance for free-list reconstruction.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H364",
+      "severity": "P2",
+      "summary": "Handle shader allocation failures by cause and remove ignored tuples.",
+      "mechanism": "Clear partial WGSL on capacity overflow and release storage on allocator refusal. Mark unused host parameters and retain GPU parameter names required by WGSL bindings.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs",
+        "crates/blaze-ecs-wasm/src/shaders.rs"
+      ]
+    },
+    {
+      "pr": 0,
+      "lane": "H399",
+      "severity": "P2",
+      "summary": "Migrate Slot.live from OwnBox<Handle, WasmAlloc> to cap::Box<Handle> and Handle.wgsl_buf from OwnString<WasmAlloc> to cap::String.",
+      "mechanism": "Registry::insert guards pending boxes. Handle::release takes the payload with Box::into_inner. Handle, Slot and Registry implement DropWith<Alloc<'static>> for the permanent module arena. Handle.inputs now owns nested cap::Vec buffers directly. Access::handle_in supplies the capability for growth, removal, rendering and simulation. ShaderWriter uses try_push_str and replace_linear on refusal. The wasm32 ownership test covers shader reuse and a live input at handle destruction.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Raw buffer ABI cannot distinguish a stale address from a reused allocation with identical address and size; hosts must respect buffer lifetimes",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Input-buffer lookup is linear in simultaneously outstanding host allocations",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "WASM allocator, unsafe C-ABI boundary, and shader integration belong in a dedicated crate separate from the #![forbid(unsafe_code)] ECS core."
+  },
+  "conclusions": [
+    "All foreign handles resolve through a generation-checked registry with permanent slot retirement on exhaustion and an atomic reentrancy guard (#3916).",
+    "Input buffers require handle ownership, checked bounds, and valid UTF-8; shader projection and indexing guard against OOB and nonfinite arithmetic (#3916).",
+    "Crate retains #![no_std]; zero open P0/P1 issues remain after audit and adversarial diff review (#3916).",
+    "Miri-grade unsafe audit (H121): eliminated WasmAlloc header-provenance UB and raw handle reconstruction, added aligned free-list reuse, and documented all remaining unsafe C-ABI boundaries with SAFETY proofs (source-only review pending runtime/Miri execution).",
+    "H230 (#4083) audited WASM linear-memory bounds/ABI safety, shader determinism, cross-crate signature parity against blaze-ecs::ui, and Stage-0 compatibility; hardened aligned allocation bounds before memory growth (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Round WASM page growth without div_ceil. Compute the checked growth once and add one page to the quotient only for a nonzero remainder. Reviewed lib.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
+    "H279 (P2) Replaced five raw pointer addr calls in lib.rs with usize casts for free-list alignment, deallocation and handle decoding. Handle lookup reuses the token bits for the slot and generation. Static review only. No builds or tests ran.",
+    "H326 Bound host input allocations and validate arena alignment. Static review of all six production safety rules only. No compilation or tests ran.",
+    "H345 static verification only. No legacy vectors or flagged production casts remain. No compilation or tests ran.",
+    "H364 static review only. No macro_rules, allow attributes, wildcard error mappings, ignored results or production casts remain. No builds or tests ran.",
+    "H399 found no production unwrap, expect, panic, assert or panicking allocation or ID constructors to port. Preserved the explorer_* C ABI used by the JS host in crates/blaze-ecs-explorer/src/explorer.rs, including null on allocation failure or slot exhaustion. No external caller blocks these migrations.",
+    "H399 Pack 1–4 adoption of Align for arena alignment and FiniteF32 for graph inputs awaits blaze-std dependency wiring. The host consumes UTF-8 JSON and has no LEB128 decoder. Static source and call-site review only. No builds, compiler checks or tests ran.",
+    "H431 static review of #4262 found no mismatched calls in the C ABI, ExplorerApp, shader writers or wasm32 tests. The arena capability covers refused allocations, pending boxes, nested input teardown and app release. The JS host signatures are unchanged. No examples or test std imports. The unsafe boundary and generated GPU interfaces still block the edition flip.",
+    "H469 Horde static audit only. No local builds, compiler checks or tests ran. The unsafe Wasm ABI and GPU procedural macros still block migration. No additional production cast, indexing or panic sites found in the requested audit."
+  ]
+}

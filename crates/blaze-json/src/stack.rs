@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec, replace_linear};
 
 /// The levels held in place before the stack spills into its allocator.
 pub(crate) const INLINE: usize = 1024;
@@ -15,13 +15,20 @@ pub(crate) struct Stack<S: Allocator> {
     /// Bit set for a map, clear for a list.
     inline: [u64; WORDS],
     /// Levels from [`INLINE`] up, 64 a word.
-    spill: Vec<u64, S>,
+    spill: Vec<u64>,
+    storage: S,
     depth: usize,
+}
+
+impl<S: Allocator> Drop for Stack<S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.spill, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<S: Allocator> Stack<S> {
     pub(crate) fn new_in(scratch: S) -> Stack<S> {
-        Stack { inline: [0; WORDS], spill: Vec::new_in(scratch), depth: 0 }
+        Stack { inline: [0; WORDS], spill: Vec::new(), storage: scratch, depth: 0 }
     }
 
     pub(crate) fn depth(&self) -> usize {
@@ -29,22 +36,27 @@ impl<S: Allocator> Stack<S> {
     }
 
     /// Pushes; the caller has checked the depth against its limit.
-    pub(crate) fn push(&mut self, map: bool) {
+    pub(crate) fn push(&mut self, map: bool) -> Option<()> {
+        let next = self.depth.checked_add(1)?;
         let (word, bit) = (self.depth / 64, self.depth % 64);
         let slot = match word.checked_sub(WORDS) {
-            None => &mut self.inline[word],
+            None => self.inline.get_mut(word)?,
             Some(spilled) => {
                 if spilled == self.spill.len() {
-                    self.spill.push(0);
+                    let storage = Erased::new(&self.storage);
+                    with alloc = storage.handle() {
+                        self.spill.push(0);
+                    }
                 }
-                &mut self.spill[spilled]
+                self.spill.get_mut_at(spilled)?
             }
         };
         match map {
             true => *slot |= 1 << bit,
             false => *slot &= !(1 << bit),
         }
-        self.depth += 1;
+        self.depth = next;
+        Some(())
     }
 
     pub(crate) fn pop(&mut self) {
@@ -56,8 +68,8 @@ impl<S: Allocator> Stack<S> {
         let i = self.depth.checked_sub(1)?;
         let (word, bit) = (i / 64, i % 64);
         let bits = match word.checked_sub(WORDS) {
-            None => self.inline[word],
-            Some(spilled) => self.spill[spilled],
+            None => *self.inline.get(word)?,
+            Some(spilled) => *self.spill.as_slice().get(spilled)?,
         };
         Some(bits & (1 << bit) != 0)
     }

@@ -17,7 +17,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_flow::ScratchVec;
 use blaze_typeck::ItemKey;
 
 use crate::inst::{Arg, Callee, Clause, EnvId, EnvPools, Envs, GenericArgs, Side, SmallBuf, instantiate_into_buf};
@@ -29,7 +29,7 @@ use crate::{Bad, Refused};
 /// regions, or seen-impl sets in a bump frame.
 pub struct CallScratch<A: Allocator> {
     pools: Option<EnvPools<A>>,
-    impl_seen: Vec<(ItemKey, EnvId), A>,
+    impl_seen: ScratchVec<(ItemKey, EnvId), A>,
     alloc: A,
 }
 
@@ -37,7 +37,7 @@ impl<A: Allocator + Copy> CallScratch<A> {
     pub fn new_in(alloc: A) -> CallScratch<A> {
         CallScratch {
             pools: Some(EnvPools::new_in(alloc)),
-            impl_seen: Vec::new_in(alloc),
+            impl_seen: ScratchVec::new_in(alloc),
             alloc,
         }
     }

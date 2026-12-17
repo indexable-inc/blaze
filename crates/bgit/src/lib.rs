@@ -4,7 +4,7 @@
 //! in-process inside `blaze-shell` (zero `fork`/`exec`, thread-safe captured stdout/stderr,
 //! explicit `cwd`, and Git CLI compatibility via [`try_run_git_via_bgit`]).
 
-#![feature(default_field_values, register_tool, custom_inner_attributes)]
+#![feature(allocator_api, default_field_values, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
@@ -23,8 +23,9 @@ mod vfs_driver;
 mod worktree_driver;
 
 use std::{
+    collections::BTreeSet,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     time::Instant,
@@ -38,9 +39,10 @@ use blaze_git::{
     slab::SlabCompression,
     storage::{ObjectStore, RefStore, RefTarget, RefUpdate, encode_commit_into},
 };
-use blaze_git_fetch::{Kind as ObjectKind, store::Commit};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
+use blaze_own::{Alloc, String as OwnString};
 use bstd::cli::{Matches, ParseOutcome, format_help_with_path_in, parse_in};
+use bstd::int::Int;
 
 use crate::{
     disk::{BgitDiskStore, disinfect_repo_on_disk, infect_repo_on_disk, open_or_infect},
@@ -71,6 +73,24 @@ pub struct ExecOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+impl ExecOutput {
+    fn capture(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Self {
+        let mut stdout = Vec::new();
+        match write(&mut stdout) {
+            Ok(()) => Self { exit_code: 0, stdout, stderr: Vec::new() },
+            Err(error) => Self::fatal(error),
+        }
+    }
+
+    fn line(value: impl std::fmt::Display) -> Self {
+        Self::capture(|out| writeln!(out, "{value}"))
+    }
+
+    fn fatal(cause: impl std::fmt::Display) -> Self {
+        Self { exit_code: 128, stdout: Vec::new(), stderr: format!("fatal: {cause}\n").into_bytes() }
+    }
 }
 
 /// Structured commit metadata returned by [`query_log_entries`] for rich shell tables.
@@ -134,6 +154,94 @@ pub(crate) struct IoStreams<'w> {
     pub(crate) err: &'w mut dyn Write,
 }
 
+/// Check repository bytes before native path parsing can fold separators or dots.
+pub(crate) fn valid_path(path: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(path) else { return false };
+    let Ok(rel) = bstd::safety::SafeRelPath::parse(text) else { return false };
+    rel.segments().all(|part| {
+        !part.eq_ignore_ascii_case(".git") && !part.eq_ignore_ascii_case(".bgit")
+    })
+}
+
+/// Match the path constraints shared by blaze-git's DIRC and BGWT readers.
+pub(crate) use blaze_git::valid_worktree_path as valid_stored_path;
+
+/// Walk from the root outwards so even a dangling link is rejected before
+/// probing its children. Missing components may be created by the caller.
+pub(crate) fn check_dir(path: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            // Host paths (not repository entries) include Git's relative
+            // commondir. Never fold '..' across a missing or linked prefix.
+            Component::ParentDir | Component::Normal(_) => {
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) if meta.is_dir() => {}
+                    #[cfg(target_os = "macos")]
+                    Ok(meta) if meta.is_symlink()
+                        && (prefix == Path::new("/tmp") || prefix == Path::new("/var")) =>
+                    {
+                        let target = fs::read_link(&prefix)
+                            .map_err(|e| format!("{}: {e}", prefix.display()))?;
+                        let expected = Path::new("/private").join(component.as_os_str());
+                        if target != expected && Path::new("/").join(&target) != expected {
+                            return Err(format!("unexpected system link {}", prefix.display()));
+                        }
+                        check_dir(&expected)?;
+                    }
+                    Ok(_) => return Err(format!("not a real directory: {}", prefix.display())),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                        && component != Component::ParentDir => {}
+                    Err(e) => return Err(format!("{}: {e}", prefix.display())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A regular file may be opened in place only after checking its parents.
+pub(crate) fn check_file(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| format!("invalid file path: {}", path.display()))?;
+    check_dir(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!("not a regular file: {}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Check the opened file's length and enforce the same limit if it grows.
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    check_file(path).map_err(io::Error::other)?;
+    let file = fs::File::open(path)?;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {limit} bytes", path.display()),
+        )
+    };
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len().widen_to::<u64>() > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_bounded_text(path: &Path, limit: u64) -> io::Result<String> {
+    String::from_utf8(read_bounded(path, limit)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+}
+
 pub(crate) fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     if raw.is_empty() || raw == "." {
         return cwd.to_path_buf();
@@ -145,10 +253,10 @@ pub(crate) fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
 /// Resolves the `bgit` executable path cleanly even when `libbgit` runs in-process inside
 /// `blaze-shell` (where `std::env::current_exe()` is `blaze-shell`, not `bgit`).
 pub(crate) fn resolve_bgit_binary() -> PathBuf {
-    if let Ok(cur) = std::env::current_exe()
-        && cur.file_stem().and_then(|s| s.to_str()) == Some("bgit")
-    {
-        return cur;
+    if let Ok(cur) = std::env::current_exe() {
+        if cur.file_stem().and_then(|s| s.to_str()) == Some("bgit") {
+            return cur;
+        }
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -169,8 +277,8 @@ pub(crate) fn resolve_bgit_binary() -> PathBuf {
 
 /// Walks upward from `start` to find the nearest repository root containing `.bgit/VERSION` or `.git`.
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = fs::canonicalize(start).ok().unwrap_or_else(|| start.to_path_buf());
-    for _ in 0..64 {
+    let mut cur = fs::canonicalize(start).ok()?;
+    loop {
         if cur.join(".bgit/VERSION").is_file()
             || cur.join("vfs.bgws").is_file()
             || cur.join(".git").exists()
@@ -178,10 +286,9 @@ pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
             return Some(cur);
         }
         if !cur.pop() {
-            break;
+            return None;
         }
     }
-    None
 }
 
 /// Returns `true` for long-running/blocking `bgit` subcommands (`serve`, `worktree watch`,
@@ -231,33 +338,35 @@ pub fn run_bgit_to_writers<'a>(
                 bstd::cli::ErrorRenderOpts::PLAIN
             };
             let mut rendered = OwnString::new_in(alloc);
-            let _ = bstd::cli::format_error_into(&cli::BGIT_CLI, args, &parse_err, opts, &mut rendered);
-            let _ = io.err.write_all(rendered.as_bytes());
+            if bstd::cli::format_error_into(&cli::BGIT_CLI, args, &parse_err, opts, &mut rendered).is_err()
+                || io.err.write_all(rendered.as_bytes()).is_err()
+            {
+                return 2;
+            }
             return 1;
         }
     };
 
-    match outcome {
+    let result = match outcome {
         ParseOutcome::Help { command, path } => {
-            print_help(command, path.as_slice(), use_color, alloc, io.out);
-            0
+            print_help(command, path.as_slice(), use_color, alloc, io.out)
         }
-        ParseOutcome::Version { name, version } => {
-            let _ = writeln!(io.out, "{name} {version}");
-            0
-        }
+        ParseOutcome::Version { name, version } => writeln!(io.out, "{name} {version}"),
         ParseOutcome::Matched(matches) => {
             if matches.command_path().len() == 1 {
-                print_help(matches.active_command(), matches.command_path(), use_color, alloc, io.out);
-                return 0;
+                print_help(matches.active_command(), matches.command_path(), use_color, alloc, io.out)
+            } else {
+                dispatch(&matches, cwd, use_color, alloc, &mut io)
             }
-            match dispatch(&matches, cwd, use_color, alloc, &mut io) {
-                Ok(()) => 0,
-                Err(e) => {
-                    let _ = writeln!(io.err, "bgit error: {e}");
-                    1
-                }
+        }
+    };
+    match result.and_then(|()| io.out.flush()) {
+        Ok(()) => 0,
+        Err(e) => {
+            if writeln!(io.err, "bgit error: {e}").is_err() {
+                return 2;
             }
+            1
         }
     }
 }
@@ -282,9 +391,7 @@ pub fn try_run_git_via_bgit<'a>(
             let next = *args.get(idx + 1)?;
             work_dir = resolve_path(&work_dir, next);
             idx += 2;
-        } else if let Some(rest) = tok.strip_prefix("-C")
-            && !rest.is_empty()
-        {
+        } else if let Some(rest) = tok.strip_prefix("-C").filter(|rest| !rest.is_empty()) {
             work_dir = resolve_path(&work_dir, rest);
             idx += 1;
         } else if tok == "--no-pager" || tok == "-P" {
@@ -296,8 +403,7 @@ pub fn try_run_git_via_bgit<'a>(
         }
     }
 
-    let sub = *args.get(idx)?;
-    let rest = &args[idx + 1..];
+    let (&sub, rest) = args.get(idx..)?.split_first()?;
 
     match sub {
         "status" | "st" => try_git_status_in_process(rest, &work_dir, use_color, alloc),
@@ -341,13 +447,11 @@ fn try_git_bgit_passthrough<'a>(
     {
         return None;
     }
-    let mut bgit_args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-    bgit_args.push(sub);
-    bgit_args.extend_from_slice(rest);
+    let bgit_args = command_args(sub, rest, alloc);
     // Validate strictly against `BGIT_CLI` first so any exotic git-only flag cleanly falls through.
     match parse_in(&cli::BGIT_CLI, &bgit_args, alloc) {
         Ok(ParseOutcome::Matched(_)) => Some(run_bgit_in_process(&bgit_args, work_dir, use_color, alloc)),
-        _ => None,
+        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) | Err(_) => None,
     }
 }
 
@@ -476,10 +580,15 @@ fn try_git_status_in_process<'a>(
             return None;
         }
     }
-    let mut bgit_args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-    bgit_args.push("status");
-    bgit_args.extend_from_slice(rest);
+    let bgit_args = command_args("status", rest, alloc);
     Some(run_bgit_in_process(&bgit_args, work_dir, use_color, alloc))
+}
+
+fn command_args<'a, 's>(sub: &'s str, rest: &[&'s str], alloc: Alloc<'a>) -> Scratch<'a, &'s str> {
+    let mut args = Scratch::with_capacity_in(rest.len() + 1, alloc);
+    args.push_in(sub);
+    with alloc = alloc { args.extend_from_slice(rest) }
+    args
 }
 
 fn try_git_rev_parse_in_process<'a>(
@@ -488,103 +597,91 @@ fn try_git_rev_parse_in_process<'a>(
     alloc: Alloc<'a>,
 ) -> Option<ExecOutput> {
     let root = find_repo_root(work_dir)?;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
 
     match rest {
         ["--show-toplevel"] => {
-            let _ = writeln!(stdout, "{}", root.display());
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::line(root.display()))
         }
         ["--is-inside-work-tree"] => {
-            let _ = writeln!(stdout, "true");
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::line("true"))
         }
         ["--git-dir"] => {
             let gd = if root.join(".git").exists() { root.join(".git") } else { root.join(".bgit") };
             let rel = gd.strip_prefix(work_dir).unwrap_or(&gd);
-            let _ = writeln!(stdout, "{}", rel.display());
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::line(rel.display()))
         }
         ["--abbrev-ref", "HEAD"] => {
-            if let Ok(Some(store)) = open_existing_bgit_fresh(&root, alloc) {
-                match store.read_head(alloc) {
+            match open_existing_bgit_fresh(&root, alloc) {
+                Err(e) => return Some(ExecOutput::fatal(e)),
+                Ok(None) => {}
+                Ok(Some(store)) => match store.read_head(alloc) {
                     Ok(Some(RefTarget::Symbolic(sym))) => {
                         let name = sym.as_str().strip_prefix("refs/heads/").unwrap_or(sym.as_str());
-                        let _ = writeln!(stdout, "{name}");
-                        return Some(ExecOutput { exit_code: 0, stdout, stderr });
+                        return Some(ExecOutput::line(name));
                     }
                     Ok(Some(RefTarget::Direct(_))) => {
-                        let _ = writeln!(stdout, "HEAD");
-                        return Some(ExecOutput { exit_code: 0, stdout, stderr });
+                        return Some(ExecOutput::line("HEAD"));
                     }
-                    _ => {}
-                }
+                    Ok(None) => {}
+                    Err(e) => return Some(ExecOutput::fatal(e)),
+                },
             }
             // Also handle un-infected `.git/HEAD` directly in-process with zero disk writes!
-            let head_path = resolve_git_head_path(&root)?;
-            let raw = fs::read_to_string(head_path).ok()?;
+            let git_dir = match disk::locate_git_dir(&root) {
+                Ok(dir) => dir,
+                Err(e) => return Some(ExecOutput::fatal(e)),
+            };
+            let head = git_dir.join("HEAD");
+            let raw = match read_bounded_text(&head, 64 << 10) {
+                Ok(text) => text,
+                Err(e) => return Some(ExecOutput::fatal(e)),
+            };
             let line = raw.trim();
             if let Some(sym) = line.strip_prefix("ref:") {
                 let sym = sym.trim();
+                if !disk::valid_ref_name(sym) {
+                    return Some(ExecOutput::fatal("invalid symbolic HEAD"));
+                }
                 let name = sym.strip_prefix("refs/heads/").unwrap_or(sym);
-                let _ = writeln!(stdout, "{name}");
+                Some(ExecOutput::line(name))
+            } else if Oid::parse_hex(line.as_bytes()).is_some() {
+                Some(ExecOutput::line("HEAD"))
             } else {
-                let _ = writeln!(stdout, "HEAD");
+                return Some(ExecOutput::fatal("invalid detached HEAD"));
             }
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         ["--short", rev] if !rev.starts_with('-') => {
-            let store = open_existing_bgit_fresh(&root, alloc).ok()??;
+            let store = match open_existing_bgit_fresh(&root, alloc) {
+                Ok(store) => store?,
+                Err(e) => return Some(ExecOutput::fatal(e)),
+            };
             match store.resolve_rev(rev) {
                 Ok(Some(oid)) => {
-                    let _ = writeln!(stdout, "{}", ShortOid::from_oid(oid, 7));
-                    Some(ExecOutput { exit_code: 0, stdout, stderr })
+                    Some(ExecOutput::line(ShortOid::from_oid(oid, 7)))
                 }
                 Ok(None) => {
-                    let _ = writeln!(stderr, "fatal: ambiguous argument '{rev}': unknown revision");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
+                    Some(ExecOutput::fatal(format_args!("ambiguous argument '{rev}': unknown revision")))
                 }
-                Err(e) => {
-                    let _ = writeln!(stderr, "fatal: {e}");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
-                }
+                Err(e) => Some(ExecOutput::fatal(e)),
             }
         }
         [rev] if !rev.starts_with('-') => {
-            let store = open_existing_bgit_fresh(&root, alloc).ok()??;
+            let store = match open_existing_bgit_fresh(&root, alloc) {
+                Ok(store) => store?,
+                Err(e) => return Some(ExecOutput::fatal(e)),
+            };
             match store.resolve_rev(rev) {
                 Ok(Some(oid)) => {
-                    let _ = writeln!(stdout, "{oid}");
-                    Some(ExecOutput { exit_code: 0, stdout, stderr })
+                    Some(ExecOutput::line(oid))
                 }
                 Ok(None) => {
-                    let _ = writeln!(stderr, "fatal: ambiguous argument '{rev}': unknown revision");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
+                    Some(ExecOutput::fatal(format_args!("ambiguous argument '{rev}': unknown revision")))
                 }
-                Err(e) => {
-                    let _ = writeln!(stderr, "fatal: {e}");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
-                }
+                Err(e) => Some(ExecOutput::fatal(e)),
             }
         }
         _ => None,
     }
-}
-
-fn resolve_git_head_path(repo_root: &Path) -> Option<PathBuf> {
-    let dot_git = repo_root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git.join("HEAD"));
-    }
-    if dot_git.is_file() {
-        let raw = fs::read(&dot_git).ok()?;
-        let target = blaze_git::refs::parse_gitdir_file(&raw).ok()?;
-        let p = Path::new(target);
-        let gd = if p.is_absolute() { p.to_path_buf() } else { repo_root.join(p) };
-        return Some(gd.join("HEAD"));
-    }
-    None
 }
 
 fn try_git_log_in_process<'a>(
@@ -594,7 +691,10 @@ fn try_git_log_in_process<'a>(
     alloc: Alloc<'a>,
 ) -> Option<ExecOutput> {
     let root = find_repo_root(work_dir)?;
-    let store = open_existing_bgit_fresh(&root, alloc).ok()??;
+    let store = match open_existing_bgit_fresh(&root, alloc) {
+        Ok(store) => store?,
+        Err(e) => return Some(ExecOutput::fatal(e)),
+    };
 
     let mut limit = 20usize;
     let mut oneline = false;
@@ -608,14 +708,16 @@ fn try_git_log_in_process<'a>(
             let val = *rest.get(i + 1)?;
             limit = val.parse().ok()?;
             i += 2;
-        } else if let Some(val) = tok.strip_prefix("--max-count=").or_else(|| tok.strip_prefix("-n"))
-            && !val.is_empty()
+        } else if let Some(val) = tok
+            .strip_prefix("--max-count=")
+            .or_else(|| tok.strip_prefix("-n"))
+            .filter(|val| !val.is_empty())
         {
             limit = val.parse().ok()?;
             i += 1;
-        } else if let Some(digits) = tok.strip_prefix('-')
-            && !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
+        } else if let Some(digits) = tok
+            .strip_prefix('-')
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
         {
             limit = digits.parse().ok()?;
             i += 1;
@@ -630,35 +732,30 @@ fn try_git_log_in_process<'a>(
         }
     }
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let target_rev = rev.unwrap_or("HEAD");
     match collect_log_entries(&store, target_rev, limit, alloc) {
-        Ok(entries) => {
+        Ok(entries) => Some(ExecOutput::capture(|stdout| {
             for e in entries {
                 if oneline {
                     if use_color {
-                        let _ = writeln!(stdout, "\x1b[33m{}\x1b[0m {}", e.short_oid, e.subject);
+                        writeln!(stdout, "\x1b[33m{}\x1b[0m {}", e.short_oid, e.subject)?;
                     } else {
-                        let _ = writeln!(stdout, "{} {}", e.short_oid, e.subject);
+                        writeln!(stdout, "{} {}", e.short_oid, e.subject)?;
                     }
                 } else {
                     if use_color {
-                        let _ = writeln!(stdout, "\x1b[33mcommit {}\x1b[0m", e.oid);
+                        writeln!(stdout, "\x1b[33mcommit {}\x1b[0m", e.oid)?;
                     } else {
-                        let _ = writeln!(stdout, "commit {}", e.oid);
+                        writeln!(stdout, "commit {}", e.oid)?;
                     }
-                    let _ = writeln!(stdout, "Author: {} <{}>", e.author_name, e.author_email);
-                    let _ = writeln!(stdout, "Date:   {}\n", e.timestamp_secs);
-                    let _ = writeln!(stdout, "    {}\n", e.subject);
+                    writeln!(stdout, "Author: {} <{}>", e.author_name, e.author_email)?;
+                    writeln!(stdout, "Date:   {}\n", e.timestamp_secs)?;
+                    writeln!(stdout, "    {}\n", e.subject)?;
                 }
             }
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
-        }
-        Err(e) => {
-            let _ = writeln!(stderr, "fatal: {e}");
-            Some(ExecOutput { exit_code: 128, stdout, stderr })
-        }
+            Ok(())
+        })),
+        Err(e) => Some(ExecOutput::fatal(e)),
     }
 }
 
@@ -674,32 +771,37 @@ fn try_git_merge_base_in_process<'a>(
         return None;
     }
     let root = find_repo_root(work_dir)?;
-    let store = open_existing_bgit_fresh(&root, alloc).ok()??;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let Some(a) = store.resolve_rev(rev_a).ok().flatten() else {
-        let _ = writeln!(stderr, "fatal: Not a valid object name {rev_a}");
-        return Some(ExecOutput { exit_code: 128, stdout, stderr });
+    let store = match open_existing_bgit_fresh(&root, alloc) {
+        Ok(store) => store?,
+        Err(e) => return Some(ExecOutput::fatal(e)),
     };
-    let Some(b) = store.resolve_rev(rev_b).ok().flatten() else {
-        let _ = writeln!(stderr, "fatal: Not a valid object name {rev_b}");
-        return Some(ExecOutput { exit_code: 128, stdout, stderr });
+    let a = match store.resolve_commit(rev_a) {
+        Ok(Some(oid)) => oid,
+        Ok(None) => return Some(ExecOutput::fatal(format!("Not a valid commit {rev_a}"))),
+        Err(e) => return Some(ExecOutput::fatal(e)),
     };
-    let cg = store.commit_graph();
+    let b = match store.resolve_commit(rev_b) {
+        Ok(Some(oid)) => oid,
+        Ok(None) => return Some(ExecOutput::fatal(format!("Not a valid commit {rev_b}"))),
+        Err(e) => return Some(ExecOutput::fatal(e)),
+    };
+    let cg = match store.commit_graph() {
+        Ok(cg) => cg,
+        Err(e) => return Some(ExecOutput::fatal(e)),
+    };
     match find_merge_bases(&store, cg.as_ref(), a, b, MergeLimits::SHIPPED, alloc) {
         Ok(bases) => {
             if bases.is_empty() {
-                return Some(ExecOutput { exit_code: 1, stdout, stderr });
+                return Some(ExecOutput { exit_code: 1, stdout: Vec::new(), stderr: Vec::new() });
             }
-            for &base in &bases {
-                let _ = writeln!(stdout, "{base}");
-            }
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::capture(|stdout| {
+                for &base in &bases {
+                    writeln!(stdout, "{base}")?;
+                }
+                Ok(())
+            }))
         }
-        Err(e) => {
-            let _ = writeln!(stderr, "fatal: {e}");
-            Some(ExecOutput { exit_code: 128, stdout, stderr })
-        }
+        Err(e) => Some(ExecOutput::fatal(e)),
     }
 }
 
@@ -715,33 +817,44 @@ fn try_git_show_ref_in_process<'a>(
         _ => return None,
     };
     let root = find_repo_root(work_dir)?;
-    let store = open_existing_bgit_fresh(&root, alloc).ok()??;
+    let store = match open_existing_bgit_fresh(&root, alloc) {
+        Ok(store) => store?,
+        Err(e) => return Some(ExecOutput::fatal(e)),
+    };
     let mut refs = Scratch::new_in(alloc);
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let result = with alloc = alloc { store.list_refs_into(prefix, &mut refs) };
     if let Err(e) = result {
-        let _ = writeln!(stderr, "fatal: {e}");
-        return Some(ExecOutput { exit_code: 128, stdout, stderr });
+        return Some(ExecOutput::fatal(e));
     }
-    let mut rows: Vec<(String, String)> = Vec::with_capacity(refs.len());
+    let mut rows = Scratch::with_capacity_in(refs.len(), alloc);
     for r in &refs {
         let oid = match &r.target {
             RefTarget::Direct(o) => Some(*o),
-            RefTarget::Symbolic(_) => store.resolve_ref(r.name.as_str()).ok().flatten(),
+            RefTarget::Symbolic(_) => match store.resolve_ref(r.name.as_str()) {
+                Ok(oid) => oid,
+                Err(e) => {
+                    return Some(ExecOutput {
+                        exit_code: 128,
+                        stdout: Vec::new(),
+                        stderr: format!("fatal: {}: {e}\n", r.name.as_str()).into_bytes(),
+                    });
+                }
+            },
         };
         if let Some(o) = oid {
-            rows.push((r.name.as_str().to_string(), format!("{o}")));
+            rows.push_in((r.name.as_str(), o));
         }
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| a.0.cmp(b.0));
     if rows.is_empty() {
-        return Some(ExecOutput { exit_code: 1, stdout, stderr });
+        return Some(ExecOutput { exit_code: 1, stdout: Vec::new(), stderr: Vec::new() });
     }
-    for (name, oid) in rows {
-        let _ = writeln!(stdout, "{oid} {name}");
-    }
-    Some(ExecOutput { exit_code: 0, stdout, stderr })
+    Some(ExecOutput::capture(|stdout| {
+        for (name, oid) in &rows {
+            writeln!(stdout, "{oid} {name}")?;
+        }
+        Ok(())
+    }))
 }
 
 fn try_git_ls_remote_in_process<'a>(
@@ -769,12 +882,39 @@ fn try_git_worktree_in_process<'a>(
     let is_bgit_specific = matches!(rest.first().copied(), Some("sync"))
         || rest.iter().any(|&a| matches!(a, "--track" | "--vfs" | "--no-auto-delete"));
     if is_bgit_specific || (has_bgit_wt && matches!(rest.first().copied(), Some("list" | "ls"))) {
-        let mut bgit_args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-        bgit_args.push("worktree");
-        bgit_args.extend_from_slice(rest);
+        let bgit_args = command_args("worktree", rest, alloc);
         return Some(run_bgit_in_process(&bgit_args, &root, use_color, alloc));
     }
     None
+}
+
+fn shallow_boundaries(bgit_dir: &Path) -> io::Result<BTreeSet<Oid>> {
+    let mut boundaries = BTreeSet::new();
+    let mut read = |dir: &Path| -> io::Result<()> {
+        let path = dir.join("shallow");
+        let contents = match read_bounded_text(&path, 64 << 20) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        for (i, line) in contents.lines().enumerate() {
+            let oid = Oid::parse_hex(line.as_bytes()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}:{}: invalid shallow commit", path.display(), i + 1),
+                )
+            })?;
+            boundaries.insert(oid);
+        }
+        Ok(())
+    };
+    read(bgit_dir)?;
+    if let Some(root) = bgit_dir.parent().filter(|_| bgit_dir.ends_with(".bgit")) {
+        if let Some(common) = disk::resolve_common_git_dir(root)? {
+            read(&common)?;
+        }
+    }
+    Ok(boundaries)
 }
 
 fn collect_log_entries<'a>(
@@ -784,7 +924,7 @@ fn collect_log_entries<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<Vec<LogEntry>> {
     let mut cur = store
-        .resolve_rev(rev)
+        .resolve_commit(rev)
         .map_err(|e| io::Error::other(format!("{e}")))?;
     if cur.is_none() {
         return Err(io::Error::new(
@@ -793,24 +933,32 @@ fn collect_log_entries<'a>(
         ));
     }
     let mut buf = Scratch::new_in(alloc);
-    let mut entries = Vec::with_capacity(limit.min(256));
+    let mut entries = Vec::new();
+    entries.try_reserve(limit.min(256)).map_err(io::Error::other)?;
+    let shallow = shallow_boundaries(&store.bgit_dir)?;
+    let mut visited = BTreeSet::new();
     while let Some(oid) = cur {
         if entries.len() >= limit {
             break;
         }
+        if !visited.insert(oid) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("commit cycle at {oid}")));
+        }
         let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
         if kind != Some(ObjectKind::Commit) {
-            break;
+            return Err(error::BgitError::WrongObject { oid, want: ObjectKind::Commit, got: kind }.into());
         }
-        let parsed = Commit::parse(&buf).map_err(|(_, why)| io::Error::other(format!("{why:?}")))?;
-        let text = core::str::from_utf8(&buf).unwrap_or("");
-        let (author_name, author_email, timestamp_secs) = parse_commit_author_line(text);
+        let parsed = Commit::parse(&buf)
+            .map_err(|(at, why)| error::BgitError::CommitParse { oid, at, why })?;
+        let text = String::from_utf8_lossy(&buf);
+        let (author_name, author_email, timestamp_secs) = parse_commit_author_line(&text);
         let subject = text
             .split_once("\n\n")
             .and_then(|(_, msg)| msg.lines().next())
             .unwrap_or("")
             .to_string();
+        entries.try_reserve(1).map_err(io::Error::other)?;
         entries.push(LogEntry {
             oid: format!("{oid}"),
             short_oid: format!("{}", ShortOid::from_oid(oid, 7)),
@@ -819,6 +967,9 @@ fn collect_log_entries<'a>(
             timestamp_secs,
             subject,
         });
+        if shallow.contains(&oid) {
+            break;
+        }
         cur = parsed.parents().next();
     }
     Ok(entries)
@@ -829,10 +980,8 @@ fn parse_commit_author_line(commit_text: &str) -> (String, String, i64) {
         if line.is_empty() {
             break;
         }
-        if let Some(rest) = line.strip_prefix("author ")
-            && let Some((name_part, after_lt)) = rest.split_once('<')
-            && let Some((email_part, after_gt)) = after_lt.split_once('>')
-        {
+        if let Some((name_part, after_lt)) = line.strip_prefix("author ").and_then(|s| s.split_once('<')) {
+            let Some((email_part, after_gt)) = after_lt.split_once('>') else { continue };
             let ts = after_gt
                 .split_whitespace()
                 .next()
@@ -850,9 +999,46 @@ pub(crate) fn print_help<'a>(
     color: bool,
     alloc: Alloc<'a>,
     out: &mut dyn Write,
-) {
-    if let Ok(text) = format_help_with_path_in(spec, path, color, alloc) {
-        let _ = write!(out, "{}", text.as_str());
+) -> io::Result<()> {
+    let text = format_help_with_path_in(spec, path, color, alloc)
+        .map_err(|e| io::Error::other(format!("format help: {e:?}")))?;
+    out.write_all(text.as_bytes())
+}
+
+pub(crate) fn required_positional<'a>(
+    matches: &Matches<'a, Alloc<'_>>,
+    index: usize,
+    name: &'static str,
+) -> io::Result<&'a str> {
+    matches.positional(index).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("missing required argument {name}"))
+    })
+}
+
+// Panic payloads are Send but need not be Sync. Keep arbitrary panic_any values intact.
+fn worker_panic(message: &'static str, payload: Box<dyn std::any::Any + Send>) -> io::Error {
+    error::with_detail(io::Error::other(message), std::sync::Mutex::new(payload))
+}
+
+// Join even after an error so a later worker panic cannot escape through thread::scope.
+pub(crate) fn join_workers<T>(
+    mut handles: Scratch<'_, io::Result<std::thread::ScopedJoinHandle<'_, io::Result<Vec<T>>>>>,
+    message: &'static str,
+) -> io::Result<Vec<T>> {
+    let mut output = Vec::new();
+    let mut first_error = None;
+    handles.reverse();
+    while let Some(handle) = handles.pop() {
+        match handle.and_then(|h| h.join().map_err(|payload| worker_panic(message, payload))?) {
+            Ok(rows) => output.extend(rows),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(output),
     }
 }
 
@@ -918,9 +1104,13 @@ fn dispatch<'a>(
             let stats = infect_repo_on_disk(&dir, compression, alloc)?;
             let elapsed = t0.elapsed();
             let ratio = if stats.stored_slab_bytes > 0 {
-                stats.raw_object_bytes as f64 / stats.stored_slab_bytes as f64
+                let stored = u128::from(stats.stored_slab_bytes);
+                let scaled = u128::from(stats.raw_object_bytes) * 100;
+                let whole = scaled / stored;
+                let twice_rem = 2 * (scaled % stored);
+                whole + u128::from(twice_rem > stored || (twice_rem == stored && whole % 2 == 1))
             } else {
-                1.0
+                100
             };
             writeln!(
                 io.out,
@@ -928,7 +1118,7 @@ fn dispatch<'a>(
                  objects: {} unique (from {} loose + {} in {} packfiles)\n  \
                  commits in CGPH graph: {}\n  \
                  refs in BGRF table: {}\n  \
-                 bytes: {} raw -> {} stored ({:.2}x)",
+                 bytes: {} raw -> {} stored ({}.{:02}x)",
                 dir.display(),
                 dir.display(),
                 elapsed.as_secs_f64() * 1000.0,
@@ -940,13 +1130,14 @@ fn dispatch<'a>(
                 stats.refs_out,
                 stats.raw_object_bytes,
                 stats.stored_slab_bytes,
-                ratio,
+                ratio / 100,
+                ratio % 100,
             )?;
             Ok(())
         }
         "disinfect" => {
-            let dir = resolve_path(cwd, matches.positional(0).expect("required DIR"));
-            let out = resolve_path(cwd, matches.positional(1).expect("required OUT_GIT_DIR"));
+            let dir = resolve_path(cwd, required_positional(matches, 0, "DIR")?);
+            let out = resolve_path(cwd, required_positional(matches, 1, "OUT_GIT_DIR")?);
             let t0 = Instant::now();
             disinfect_repo_on_disk(&dir, &out, alloc)?;
             writeln!(
@@ -975,7 +1166,7 @@ fn dispatch<'a>(
         "merge-base" => cmd_merge_base(matches, cwd, alloc, io),
         "merge" => cmd_merge(matches, cwd, alloc, io),
         "serve" => {
-            let repo = resolve_path(cwd, matches.positional(0).expect("required REPO"));
+            let repo = resolve_path(cwd, required_positional(matches, 0, "REPO")?);
             match (matches.opt("http"), matches.opt("stdio")) {
                 (Some(addr), None) => serve_http(addr, &repo, alloc),
                 (None, Some(service)) => serve_stdio(service, &repo, alloc),
@@ -997,7 +1188,7 @@ fn dispatch<'a>(
                 let root = find_repo_root(cwd).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
                 })?;
-                let cfg = index_io::GitConfig::load_merged(&root)?;
+                let cfg = index_io::GitConfig::load_merged(&root, alloc)?;
                 cfg.get(&format!("remote.{raw}.url"))
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no such remote '{raw}'"))
@@ -1007,18 +1198,24 @@ fn dispatch<'a>(
             remote_ls_remote(&url, alloc, io.out)
         }
         "clone" => {
-            let url = matches.positional(0).expect("required URL");
-            let dest_raw = matches
-                .positional(1)
-                .map(str::to_owned)
-                .unwrap_or_else(|| default_clone_dir_name(url));
-            let dest = resolve_path(cwd, &dest_raw);
+            let url = required_positional(matches, 0, "URL")?;
+            let dest = match matches.positional(1) {
+                Some(raw) => resolve_path(cwd, raw),
+                None => {
+                    let name = default_clone_dir_name(url);
+                    if !valid_path(name.as_bytes()) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid clone directory name"));
+                    }
+                    cwd.join(name)
+                }
+            };
             let depth = matches
                 .opt_parse::<u32>("depth")
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
             let filter = matches.opt("filter");
             let params = FetchParams { depth, filter };
             if matches.flag("vfs") {
+                net_driver::validate_clone_destination(&dest)?;
                 let mut store_name = dest
                     .file_name()
                     .map(|n| n.to_os_string())
@@ -1051,8 +1248,8 @@ fn cmd_merge_base<'a>(
 ) -> io::Result<()> {
     let (dir, rev_a, rev_b) = if let Some(rb) = matches.positional(2) {
         (
-            resolve_path(cwd, matches.positional(0).expect("required DIR")),
-            matches.positional(1).expect("required REV_A"),
+            resolve_path(cwd, required_positional(matches, 0, "DIR")?),
+            required_positional(matches, 1, "REV_A")?,
             rb,
         )
     } else {
@@ -1061,20 +1258,23 @@ fn cmd_merge_base<'a>(
         })?;
         (
             root,
-            matches.positional(0).expect("required REV_A"),
-            matches.positional(1).expect("required REV_B"),
+            required_positional(matches, 0, "REV_A")?,
+            required_positional(matches, 1, "REV_B")?,
         )
     };
+    if dir.join(".bgit/VERSION").is_file() {
+        refresh_bgit_if_git_refs_newer(&dir, false, alloc)?;
+    }
     let store = open_or_infect(&dir, alloc)?;
     let a = store
-        .resolve_rev(rev_a)
+        .resolve_commit(rev_a)
         .map_err(|e| io::Error::other(format!("{e}")))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("rev not found: {rev_a}")))?;
     let b = store
-        .resolve_rev(rev_b)
+        .resolve_commit(rev_b)
         .map_err(|e| io::Error::other(format!("{e}")))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("rev not found: {rev_b}")))?;
-    let cg = store.commit_graph();
+    let cg = store.commit_graph()?;
     let bases = find_merge_bases(&store, cg.as_ref(), a, b, MergeLimits::SHIPPED, alloc)
         .map_err(|e| io::Error::other(format!("{e}")))?;
     for &base in &bases {
@@ -1091,8 +1291,8 @@ fn cmd_push<'a>(
 ) -> io::Result<()> {
     // Backwards-compatible 3-arg form: `bgit push <url> <dir> <ref>`
     if let Some(ref_name) = matches.positional(2) {
-        let url = matches.positional(0).expect("required URL");
-        let dir = resolve_path(cwd, matches.positional(1).expect("required DIR"));
+        let url = required_positional(matches, 0, "URL")?;
+        let dir = resolve_path(cwd, required_positional(matches, 1, "DIR")?);
         return remote_push(url, &dir, ref_name, alloc, io.out);
     }
     // Ergonomic Git form: `bgit push [<remote>] [<branch>]`
@@ -1103,7 +1303,7 @@ fn cmd_push<'a>(
     let url = if looks_like_remote_url(remote) {
         remote.to_owned()
     } else {
-        let cfg = index_io::GitConfig::load_merged(&root)?;
+        let cfg = index_io::GitConfig::load_merged(&root, alloc)?;
         cfg.get(&format!("remote.{remote}.url"))
             .ok_or_else(|| {
                 io::Error::new(
@@ -1119,7 +1319,7 @@ fn cmd_push<'a>(
         let store = open_or_infect(&root, alloc)?;
         match store.read_head(alloc).map_err(|e| io::Error::other(format!("{e}")))? {
             Some(RefTarget::Symbolic(sym)) => sym.as_str().to_owned(),
-            _ => {
+            Some(RefTarget::Direct(_)) | None => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "detached HEAD; specify a branch or ref to push",
@@ -1166,7 +1366,7 @@ fn cmd_log<'a>(
     };
 
     if dir.join(".bgit/VERSION").is_file() {
-        let _ = refresh_bgit_if_git_refs_newer(&dir, false, alloc);
+        refresh_bgit_if_git_refs_newer(&dir, false, alloc)?;
     }
     let store = open_or_infect(&dir, alloc)?;
     for entry in collect_log_entries(&store, rev, limit, alloc)? {
@@ -1196,13 +1396,13 @@ fn cmd_merge<'a>(
         matches.positional(2),
     ) {
         (Some(d), Some(ours), Some(theirs)) => (resolve_path(cwd, d), ours, theirs, false),
-        (Some(branch), None, _) => {
+        (Some(branch), None, None) => {
             let root = find_repo_root(cwd).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
             })?;
             (root, "HEAD", branch, true)
         }
-        _ => {
+        (None, _, _) | (Some(_), Some(_), None) | (Some(_), None, Some(_)) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "usage: bgit merge <branch> OR bgit merge <dir> <ours> <theirs>",
@@ -1213,13 +1413,16 @@ fn cmd_merge<'a>(
     let keep_worktree = matches.flag("keep-worktree");
     let no_sync = matches.flag("no-sync");
 
+    if dir.join(".bgit/VERSION").is_file() {
+        refresh_bgit_if_git_refs_newer(&dir, false, alloc)?;
+    }
     let mut store = open_or_infect(&dir, alloc)?;
     let ours = store
-        .resolve_rev(ours_rev)
+        .resolve_commit(ours_rev)
         .map_err(|e| io::Error::other(format!("{e}")))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("rev not found: {ours_rev}")))?;
     let theirs = store
-        .resolve_rev(theirs_rev)
+        .resolve_commit(theirs_rev)
         .map_err(|e| io::Error::other(format!("{e}")))?
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("rev not found: {theirs_rev}"))
@@ -1231,7 +1434,9 @@ fn cmd_merge<'a>(
         let cg = cg_map
             .as_ref()
             .filter(|m| !m.bytes().is_empty())
-            .and_then(|m| blaze_git::commit_graph::CommitGraph::from_layers(&[m.bytes()], alloc).ok());
+            .map(|m| blaze_git::commit_graph::CommitGraph::from_layers(&[m.bytes()], alloc))
+            .transpose()
+            .map_err(|e| io::Error::other(format!("merge commit graph: {e:?}")))?;
         merge_commits(&mut store, cg.as_ref(), ours, theirs, MergeOpts::DEFAULT, alloc)
             .map_err(|e| io::Error::other(format!("{e}")))?
     };
@@ -1271,47 +1476,61 @@ fn cmd_merge<'a>(
                 .map_err(|e| io::Error::other(format!("{e}")))?
         };
 
-        let target_ref: Option<String> = if ours_rev != "HEAD"
-            && store
-                .resolve_ref(&canonical_branch_ref(ours_rev))
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            Some(canonical_branch_ref(ours_rev))
-        } else if let Some(RefTarget::Symbolic(sym)) = store
-            .read_head(alloc)
-            .map_err(|e| io::Error::other(format!("{e}")))?
-        {
-            Some(sym.as_str().to_string())
+        // An explicit base revision must never redirect an update to an unrelated HEAD.
+        let target_ref = if ours_rev == "HEAD" || ours_rev == "@" {
+            match store.read_head(alloc).map_err(|e| io::Error::other(format!("{e}")))? {
+                Some(RefTarget::Symbolic(sym)) => Some(sym.as_str().to_string()),
+                Some(RefTarget::Direct(oid)) if oid == ours => None,
+                Some(RefTarget::Direct(_)) | None => {
+                    return Err(io::Error::other("merge base no longer matches HEAD"));
+                }
+            }
         } else {
-            None
+            Some(canonical_branch_ref(ours_rev))
         };
-
-        if ergonomic_porcelain {
-            let old_tree = index_io::read_commit_tree(&store, ours, alloc)?;
-            let old_flat = index_io::flatten_tree(&store, old_tree, alloc)?;
-            let new_flat = index_io::flatten_tree(&store, result.tree, alloc)?;
-            index_io::checkout_tree_to_worktree(&dir, &store, &old_flat, &new_flat, false, alloc)?;
-            let new_idx = index_io::index_from_flat_tree(&dir, &new_flat);
-            index_io::write_index(&dir, &new_idx)?;
+        if let Some(sym) = target_ref.as_deref() {
+            if !sym.starts_with("refs/heads/") || !disk::valid_ref_name(sym) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "merge target must be a local branch"));
+            }
         }
+
+        // Make newly merged objects durable before publishing any index or ref naming them.
+        disk::mirror_overlay_objects_to_git(&store, &dir, alloc)?;
+        store.flush()?;
 
         if let Some(ref sym) = target_ref {
             disk::apply_ref_updates_all(
                 &mut store,
                 &[RefUpdate {
                     name: Text::from_str_in(sym.as_str(), alloc),
-                    old: None,
+                    old: Some(ours),
                     new: commit_oid,
                 }],
                 alloc,
             )?;
+        } else {
+            store.write_head(&RefTarget::Direct(commit_oid))
+                .map_err(|e| io::Error::other(format!("{e}")))?;
         }
-        disk::mirror_overlay_objects_to_git(&store, &dir, alloc)?;
+        if ergonomic_porcelain {
+            let old_tree = index_io::read_commit_tree(&store, ours, alloc)?;
+            let old_flat = index_io::flatten_tree(&store, old_tree, alloc)?;
+            let index = index_io::load_index(&dir, alloc)?;
+            if !index.iter().map(|(path, entry)| (path, (entry.mode, entry.oid)))
+                .eq(old_flat.iter().map(|(path, entry)| (path, *entry)))
+            {
+                return Err(io::Error::other("commit or stash staged changes before merging"));
+            }
+            let new_flat = index_io::flatten_tree(&store, result.tree, alloc)?;
+            index_io::checkout_tree_to_worktree(&dir, &store, &old_flat, &new_flat, false, alloc)?;
+            let new_idx = index_io::index_from_flat_tree(&dir, &new_flat);
+            index_io::write_index(&dir, &new_idx)?;
+        }
         store.flush()?;
         if let Some(ref sym) = target_ref {
             disk::mirror_ref_to_git(&dir, sym, commit_oid)?;
+        } else {
+            disk::mirror_head_to_git(&dir, &RefTarget::Direct(commit_oid))?;
         }
         writeln!(io.out, "commit={commit_oid}")?;
 
@@ -1320,13 +1539,14 @@ fn cmd_merge<'a>(
             &dir,
             target_ref.as_deref(),
             theirs_rev,
-            keep_worktree,
+            keep_worktree || target_ref.is_none(),
             no_sync,
             alloc,
             io,
         )?;
-    } else if result.status == MergeStatus::MergedClean || result.status == MergeStatus::Conflicted
-    {
+    } else if result.status == MergeStatus::Conflicted {
+        return Err(io::Error::other("merge has unresolved conflicts"));
+    } else if result.status == MergeStatus::MergedClean {
         store.flush()?;
     }
     Ok(())
@@ -1408,37 +1628,32 @@ fn cmd_status<'a>(
 
     let mut out = String::new();
     match mode {
-        Mode::Long => {
-            let _ = format_long_status(&status, use_color, &mut out);
-        }
-        Mode::Short => {
-            let _ = format_short_status(&status, show_branch, use_color, &mut out);
-        }
-        Mode::Porcelain => {
-            let _ = format_porcelain_v1(&status, show_branch, &mut out);
-        }
-        Mode::Prompt => {
-            let _ = format_status(&status, &PromptStyle::STARSHIP, &mut out);
-            out.push('\n');
-        }
+        Mode::Long => format_long_status(&status, use_color, &mut out),
+        Mode::Short => format_short_status(&status, show_branch, use_color, &mut out),
+        Mode::Porcelain => format_porcelain_v1(&status, show_branch, &mut out),
+        Mode::Prompt => format_status(&status, &PromptStyle::STARSHIP, &mut out),
+    }.map_err(|e| io::Error::other(format!("format status: {e}")))?;
+    if mode == Mode::Prompt {
+        out.push('\n');
     }
     write!(io.out, "{out}")?;
 
     if show_timing {
+        let ms = |us| std::time::Duration::from_micros(us).as_secs_f64() * 1000.0;
         writeln!(
             io.err,
             "timing: total={:.2}ms machine={:.2}ms list_dirs={:.2}ms(n={}) stat_paths={:.2}ms(n={}) read_files={:.2}ms(n={}) read_with_stat={:.2}ms links={:.2}ms ranges={:.2}ms rounds={}",
-            timing.total_us as f64 / 1000.0,
-            timing.machine_us as f64 / 1000.0,
-            timing.list_dirs_us as f64 / 1000.0,
+            ms(timing.total_us),
+            ms(timing.machine_us),
+            ms(timing.list_dirs_us),
             timing.list_dirs_count,
-            timing.stat_paths_us as f64 / 1000.0,
+            ms(timing.stat_paths_us),
             timing.stat_paths_count,
-            timing.read_files_us as f64 / 1000.0,
+            ms(timing.read_files_us),
             timing.read_files_count,
-            timing.read_with_stat_us as f64 / 1000.0,
-            timing.read_links_us as f64 / 1000.0,
-            timing.read_ranges_us as f64 / 1000.0,
+            ms(timing.read_with_stat_us),
+            ms(timing.read_links_us),
+            ms(timing.read_ranges_us),
             timing.rounds,
         )?;
     }
@@ -1463,42 +1678,58 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         refs.len()
     )?;
 
-    let mut bgit_refs_us = [0u64; 5];
+    let mut bgit_refs_us = [0u128; 5];
     for slot in &mut bgit_refs_us {
         let t0 = Instant::now();
         let mut r = Scratch::new_in(alloc);
         with alloc = alloc { store.list_refs_into("", &mut r) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
-        *slot = t0.elapsed().as_micros() as u64;
+        *slot = t0.elapsed().as_micros();
     }
     bgit_refs_us.sort_unstable();
 
-    let mut git_refs_us = [0u64; 5];
+    let mut git_refs_us = [0u128; 5];
     for slot in &mut git_refs_us {
         let t0 = Instant::now();
-        let _ = Command::new("git").arg("-C").arg(repo_dir).arg("show-ref").output()?;
-        *slot = t0.elapsed().as_micros() as u64;
+        let output = Command::new("git").arg("-C").arg(repo_dir).arg("show-ref").output()?;
+        if !output.status.success() && !(output.status.code() == Some(1) && refs.is_empty()) {
+            return Err(io::Error::other(format!("git show-ref: {}", String::from_utf8_lossy(&output.stderr))));
+        }
+        *slot = t0.elapsed().as_micros();
     }
     git_refs_us.sort_unstable();
+    let [_, _, git_refs, _, _] = git_refs_us;
+    let [_, _, bgit_refs, _, _] = bgit_refs_us;
+    // Duration in microseconds fits in u128 even when scaled to tenths.
+    let speedup = |git: u128, bgit: u128| {
+        let divisor = bgit.max(1);
+        let scaled = git * 10;
+        let whole = scaled / divisor;
+        let twice_rem = 2 * (scaled % divisor);
+        let tenths = whole + u128::from(twice_rem > divisor || (twice_rem == divisor && whole % 2 == 1));
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
     writeln!(
         io.out,
-        "ls-refs / show-ref:     bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster)",
-        bgit_refs_us[2],
-        git_refs_us[2],
-        git_refs_us[2] as f64 / bgit_refs_us[2].max(1) as f64
+        "ls-refs / show-ref:     bgit = {:>6} us  vs  git = {:>6} us  ({}x faster)",
+        bgit_refs,
+        git_refs,
+        speedup(git_refs, bgit_refs)
     )?;
 
     let sample_n = oids.len().min(100);
     if sample_n > 0 {
         let mut buf = Scratch::new_in(alloc);
         let t0 = Instant::now();
-        for oid in &oids[..sample_n] {
-            let _ = with alloc = alloc { store.read_object_into(oid, &mut buf) }.map_err(|e| io::Error::other(format!("{e}")))?;
+        for oid in oids.iter().take(sample_n) {
+            with alloc = alloc { store.read_object_into(oid, &mut buf) }
+                .map_err(|e| io::Error::other(format!("{e}")))?
+                .ok_or_else(|| io::Error::other(format!("missing listed object {oid}")))?;
         }
-        let bgit_obj_us = t0.elapsed().as_micros() as u64;
+        let bgit_obj_us = t0.elapsed().as_micros();
 
         let mut batch_in = String::new();
-        for oid in &oids[..sample_n] {
+        for oid in oids.iter().take(sample_n) {
             batch_in.push_str(&format!("{oid}\n"));
         }
         let t1 = Instant::now();
@@ -1509,45 +1740,54 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(batch_in.as_bytes());
+        let sent = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(batch_in.as_bytes()),
+            None => Err(io::Error::other("git cat-file stdin missing")),
+        };
+        let status = child.wait()?;
+        sent?;
+        if !status.success() {
+            return Err(io::Error::other(format!("git cat-file failed: {status}")));
         }
-        let _ = child.wait()?;
-        let git_obj_us = t1.elapsed().as_micros() as u64;
+        let git_obj_us = t1.elapsed().as_micros();
         writeln!(
             io.out,
-            "read {sample_n} objects:       bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster)",
+            "read {sample_n} objects:       bgit = {:>6} us  vs  git = {:>6} us  ({}x faster)",
             bgit_obj_us,
             git_obj_us,
-            git_obj_us as f64 / bgit_obj_us.max(1) as f64
+            speedup(git_obj_us, bgit_obj_us)
         )?;
     }
 
     if !oids.is_empty() {
-        let mut pack_out = OwnVec::new_in(alloc);
+        let mut pack_out = Scratch::new_in(alloc);
         let t0 = Instant::now();
-        let _ = store
-            .write_pack_parallel(&oids, blaze_git::pack_write::PackWriteOpts::FAST, &mut pack_out)
-            .map_err(|e| io::Error::other(format!("{e}")))?;
-        let bgit_pack_us = t0.elapsed().as_micros() as u64;
+        let written = store
+            .write_pack_parallel(&oids, blaze_git::pack_write::PackWriteOpts::FAST, &mut pack_out)?;
+        if written.len() != oids.len() {
+            return Err(io::Error::other("benchmark pack omitted listed objects"));
+        }
+        let bgit_pack_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
-        let _ = Command::new("git")
+        let output = Command::new("git")
             .arg("-C")
             .arg(repo_dir)
             .args(["pack-objects", "--all", "--stdout", "-q"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .output()?;
-        let git_pack_us = t1.elapsed().as_micros() as u64;
+        if !output.status.success() {
+            return Err(io::Error::other(format!("git pack-objects: {}", String::from_utf8_lossy(&output.stderr))));
+        }
+        let git_pack_us = t1.elapsed().as_micros();
         writeln!(
             io.out,
-            "pack all ({:>4} objs):   bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster, {} B)",
+            "pack all ({:>4} objs):   bgit = {:>6} us  vs  git = {:>6} us  ({}x faster, {} B)",
             oids.len(),
             bgit_pack_us,
             git_pack_us,
-            git_pack_us as f64 / bgit_pack_us.max(1) as f64,
+            speedup(git_pack_us, bgit_pack_us),
             pack_out.len(),
         )?;
     }
@@ -1556,13 +1796,17 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
         store.resolve_ref("HEAD").map_err(|e| io::Error::other(format!("{e}")))?
     {
         let mut buf = Scratch::new_in(alloc);
-        if (with alloc = alloc { store.read_object_into(&head_oid, &mut buf) }).ok().flatten() == Some(ObjectKind::Commit)
-            && let Ok(c) = Commit::parse(&buf)
-            && let Some(parent_oid) = c.parents().next()
-        {
-            let cg = store.commit_graph();
+        let got = with alloc = alloc { store.read_object_into(&head_oid, &mut buf) }
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        if got != Some(ObjectKind::Commit) {
+            return Err(error::BgitError::WrongObject { oid: head_oid, want: ObjectKind::Commit, got }.into());
+        }
+        let c = Commit::parse(&buf)
+            .map_err(|(at, why)| error::BgitError::CommitParse { oid: head_oid, at, why })?;
+        if let Some(parent_oid) = c.parents().next() {
+            let cg = store.commit_graph()?;
             let t0 = Instant::now();
-            let _ = find_merge_bases(
+            let bases = find_merge_bases(
                 &store,
                 cg.as_ref(),
                 head_oid,
@@ -1571,21 +1815,27 @@ fn cmd_bench<'a>(repo_dir: &Path, alloc: Alloc<'a>, io: &mut IoStreams<'_>) -> i
                 alloc,
             )
             .map_err(|e| io::Error::other(format!("{e}")))?;
-            let bgit_mb_us = t0.elapsed().as_micros() as u64;
+            if !bases.contains(&parent_oid) {
+                return Err(io::Error::other("merge-base did not return the parent commit"));
+            }
+            let bgit_mb_us = t0.elapsed().as_micros();
 
             let t1 = Instant::now();
-            let _ = Command::new("git")
+            let output = Command::new("git")
                 .arg("-C")
                 .arg(repo_dir)
                 .args(["merge-base", &format!("{head_oid}"), &format!("{parent_oid}")])
                 .output()?;
-            let git_mb_us = t1.elapsed().as_micros() as u64;
+            if !output.status.success() {
+                return Err(io::Error::other(format!("git merge-base: {}", String::from_utf8_lossy(&output.stderr))));
+            }
+            let git_mb_us = t1.elapsed().as_micros();
             writeln!(
                 io.out,
-                "merge-base (CGPH):      bgit = {:>6} us  vs  git = {:>6} us  ({:.1}x faster)",
+                "merge-base (CGPH):      bgit = {:>6} us  vs  git = {:>6} us  ({}x faster)",
                 bgit_mb_us,
                 git_mb_us,
-                git_mb_us as f64 / bgit_mb_us.max(1) as f64
+                speedup(git_mb_us, bgit_mb_us)
             )?;
         }
     }

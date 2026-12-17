@@ -11,7 +11,7 @@
 //! vector, or classifies a vector as a C composite (or a `f32x4` as an HFA of four
 //! registers), fails the second. The size rule is rustc_abi's (layout/simd_rule.rs's doc).
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_own::Alloc;
 use blaze_typeck::{FloatTy, PNode, UintTy};
@@ -38,7 +38,7 @@ fn vectors_are_their_array_at_the_vector_alignment() {
     for (elem, n, size) in [(u8_, 8, 8), (u32_, 4, 16), (f32_, 2, 8), (u64_, 1, 8), (u8_, 16, 16)] {
         let arr = g.array(elem, n);
         let t = g.adt(vector, &[arr]);
-        let id = lay(&w, &mut g, &mut ls, t).unwrap();
+        let Ok(id) = lay(&w, &mut g, &mut ls, t) else { panic!("expected a layout for {n} lanes of {elem:?}") };
         let l = *ls.get(id);
         assert_eq!((l.size, l.align_bytes()), (size, size), "a vector of {n} lanes: its size, aligned to it");
         assert_eq!(ls.field_offset(id, 0), Some(0), "the array at offset 0");
@@ -47,7 +47,7 @@ fn vectors_are_their_array_at_the_vector_alignment() {
     // `uint32x4_t` after a `u8` in a `repr(C)` struct: at 16, the struct 32 bytes.
     let arr = g.array(u32_, 4);
     let t = g.adt(holder, &[arr]);
-    let id = lay(&w, &mut g, &mut ls, t).unwrap();
+    let Ok(id) = lay(&w, &mut g, &mut ls, t) else { panic!("expected a layout for the vector holder") };
     assert_eq!((ls.field_offset(id, 1), ls.get(id).size, ls.get(id).align_bytes()), (Some(16), 32, 16), "a 16-byte vector field is 16-aligned");
 }
 
@@ -62,7 +62,10 @@ fn other_vectors_and_c_calls_of_vectors_are_refused_by_name() {
     let u8_ = g.n(PNode::Uint(UintTy::U8));
     let bool_ = g.n(PNode::Bool);
     let refused = |w: &World, g: &mut G, ls: &mut Layouts<Global>, t, part: &str| {
-        let error = lay(w, g, ls, t).expect_err("refused");
+        let error = match lay(w, g, ls, t) {
+            Err(error) => error,
+            Ok(id) => panic!("refused: got Ok({id:?})"),
+        };
         assert!(matches!(error.why, Refusal::Unsupported(what) if what.contains(part)), "{error}");
     };
     // rustc_abi `vector_type_layout` (layout.rs:1500-1517 at the pinned commit): size rounded
@@ -75,7 +78,7 @@ fn other_vectors_and_c_calls_of_vectors_are_refused_by_name() {
     let f3 = g.array(f32_, 3);
     for (adt, arr, shape) in [(vector, a4, (4, 4)), (vector, a32, (32, 32)), (vector, f3, (16, 16)), (packed_vector, f3, (12, 4)), (packed_vector, a32, (32, 32))] {
         let t = g.adt(adt, &[arr]);
-        let id = lay(&w, &mut g, &mut ls, t).unwrap();
+        let Ok(id) = lay(&w, &mut g, &mut ls, t) else { panic!("expected a vector layout for {t:?}") };
         let l = *ls.get(id);
         assert_eq!((l.size, l.align_bytes()), shape, "a vector's size and alignment");
     }

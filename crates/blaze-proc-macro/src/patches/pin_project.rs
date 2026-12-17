@@ -17,10 +17,10 @@ struct Field {
     pinned: bool,
 }
 
-pub(crate) struct PinProjectPlan {
+pub(crate) struct PinProjectPlan<'a> {
     item: String,
-    adt: ParsedAdt,
-    fields: Vec<Field>,
+    adt: ParsedAdt<'a>,
+    fields: blaze_expand::GuardedVec<'a, Field>,
     shape: FieldsShape,
     lifetime: String,
     receiver: String,
@@ -34,11 +34,12 @@ pub(crate) struct PinProjectPlan {
 fn container_attr(attr: &RawAttr) -> bool {
     match attr.path.as_str() {
         "derive" => attr.is_list,
-        "repr" => attr.meta_items().is_some_and(|items| {
-            !items.is_empty() && items.iter().all(|item| {
-                matches!(*item, "C" | "Rust" | "transparent")
+        "repr" => attr.meta_items().map_or(false, |items| {
+            let mut items = items.peekable();
+            items.peek().is_some() && items.all(|item| {
+                matches!(item, "C" | "Rust" | "transparent")
                     || item.strip_prefix("align(").and_then(|n| n.strip_suffix(')'))
-                        .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n.is_power_of_two() && n <= 1 << 29))
+                        .map_or(false, |n| n.parse::<u32>().map_or(false, |n| n.is_power_of_two() && n <= 1 << 29))
             })
         }),
         "doc" | "deprecated" | "must_use" | "non_exhaustive" => true,
@@ -56,18 +57,27 @@ fn changes_scope(stream: &TokenStream<'_>, start: usize, end: usize) -> bool {
 
 fn fresh_ident(stream: &TokenStream<'_>, base: &str) -> String {
     let mut name = base.to_owned();
-    while (0..stream.tokens().len()).any(|at| is_ident(stream, at, &name)) {
-        name.push('_');
+    for (at, token) in stream.tokens().iter().enumerate() {
+        if matches!(token.kind, TokenKind::Ident { .. }) {
+            let ident = stream.text_at(at);
+            if ident.len() >= name.len()
+                && ident.strip_prefix(base).map_or(false, |tail| tail.bytes().all(|byte| byte == b'_'))
+            {
+                name.clear();
+                name.push_str(ident);
+                name.push('_');
+            }
+        }
     }
     name
 }
 
-pub(crate) fn plan_pin_project(
-    stream: &TokenStream<'_>,
+pub(crate) fn plan_pin_project<'a>(
+    stream: &TokenStream<'a>,
     args: Option<&TokenStream<'_>>,
     version: Option<&str>,
-) -> Result<PinProjectPlan, Declined> {
-    if args.is_some_and(|args| !args.tokens().is_empty()) {
+) -> Result<PinProjectPlan<'a>, Declined> {
+    if args.map_or(false, |args| !args.tokens().is_empty()) {
         return Err(Declined::Attribute);
     }
 
@@ -120,13 +130,13 @@ pub(crate) fn plan_pin_project(
     }
     adt.check_attributes()?;
 
-    let mut fields = Vec::new();
+    let mut fields = with alloc = stream.allocator() { blaze_expand::GuardedVec::empty() };
     let mut item = String::new();
     let mut copy_from = 0;
     at += 1;
     for (index, field) in variant.fields.iter().enumerate() {
         let mut pinned = false;
-        for attr in &field.attrs {
+        for attr in field.attrs.iter() {
             let attr_end = stream.close_of(at + 1).ok_or(Declined::Attribute)? + 1;
             match attr.path.as_str() {
                 "pin" if !pinned && attr.args.is_none() => {
@@ -176,7 +186,7 @@ pub(crate) fn plan_pin_project(
 
 fn emit_projection(
     out: &mut String,
-    plan: &PinProjectPlan,
+    plan: &PinProjectPlan<'_>,
     name: &str,
     vis: &str,
     generics: &str,
@@ -187,9 +197,9 @@ fn emit_projection(
     let _ = write!(out, "#[doc(hidden)] {vis} struct {name}{generics}");
     match plan.shape {
         FieldsShape::Named => { let _ = write!(out, "{where_clause} {{"); }
-        _ => out.push('('),
+        FieldsShape::Tuple | FieldsShape::Unit => out.push('('),
     }
-    for field in fields {
+    for field in fields.iter() {
         let _ = write!(out, "{} ", field.vis);
         if plan.shape == FieldsShape::Named {
             let _ = write!(out, "{}: ", field.name);
@@ -207,20 +217,21 @@ fn emit_projection(
     }
     match plan.shape {
         FieldsShape::Named => out.push('}'),
-        _ => { let _ = write!(out, "){where_clause};"); }
+        FieldsShape::Tuple | FieldsShape::Unit => { let _ = write!(out, "){where_clause};"); }
     }
 }
 
-pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
+pub(crate) fn emit_pin_project(plan: &PinProjectPlan<'_>) -> String {
     let PinProjectPlan { adt, lifetime, receiver, project, project_ref, unpin_fields, drop_guard, .. } = plan;
     let name = &adt.name;
     let vis = if adt.vis == "pub" { "pub(crate)" } else { &adt.vis };
     let impl_generics = adt.impl_generics(None);
     let original_ty = format!("{name}{}", adt.ty_generics());
     let projection_decl = adt.impl_generics(Some(lifetime));
-    let projection_args = core::iter::once(lifetime.as_str())
-        .chain(adt.generics.iter().map(|param| param.arg.as_str()))
-        .collect::<Vec<_>>().join(", ");
+    let projection_args = crate::comptime_patch::join_source(
+        core::iter::once(lifetime.as_str()).chain(adt.generics.iter().map(|param| param.arg.as_str())),
+        ", ",
+    );
     let projection_args = format!("<{projection_args}>");
     let original_where = adt.where_clause_with_bounds(&[]);
     let mut projection_predicates = adt.where_predicates.clone();
@@ -242,20 +253,20 @@ pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
         if qualifier.is_empty() {
             let _ = write!(out, "::core::pin::Pin::{access}(self)");
         } else {
-            // SAFETY in the emitted code: the exclusive reference only borrows
+            // SAFETY: The emitted exclusive reference only borrows
             // disjoint fields, and the generated coherence guards protect pinned fields.
             let _ = write!(out, "unsafe {{ ::core::pin::Pin::{access}(self) }}");
         }
         let _ = write!(out, "; {projection}");
         let (open, close) = if plan.shape == FieldsShape::Named { ('{', '}') } else { ('(', ')') };
         out.push(open);
-        for field in &plan.fields {
+        for field in plan.fields.iter() {
             if plan.shape == FieldsShape::Named {
                 let _ = write!(out, "{}: ", field.name);
             }
             let borrow = format!("&{qualifier}{receiver}.{}", field.name);
             if field.pinned {
-                // SAFETY in the emitted code: each field is aligned and structurally
+                // SAFETY: Each projected field is aligned and structurally
                 // pinned by the guarded Drop and Unpin implementations below.
                 let _ = write!(out, "unsafe {{ ::core::pin::Pin::new_unchecked({borrow}) }},");
             } else {
@@ -274,7 +285,7 @@ pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
             __marker: ::pin_project::__private::AlwaysUnpin<{lifetime}, (",
         adt.vis,
     );
-    for param in &adt.generics {
+    for param in adt.generics.iter() {
         match param.kind {
             GenericParamKind::Lifetime => { let _ = write!(out, "&{} (),", param.arg); }
             GenericParamKind::Type => { let _ = write!(out, "::core::marker::PhantomData<{}>,", param.arg); }
@@ -294,6 +305,8 @@ pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
     };
     unpin_predicates.push(format!("{fields}: ::core::marker::Unpin"));
     let unpin_where = unpin_predicates.join(", ");
+    // SAFETY: The emitted UnsafeUnpin requires every pinned field to be Unpin.
+    // The Drop guard prevents competing destructors and PinnedDrop moves nothing.
     let _ = write!(out,
         "impl{projection_decl} ::core::marker::Unpin for {original_ty} where {unpin_where} {{}}
          unsafe impl{projection_decl} ::pin_project::UnsafeUnpin for {original_ty} where {unpin_where} {{}}

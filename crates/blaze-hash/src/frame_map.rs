@@ -1,13 +1,12 @@
-//! [`FrameMap`] and [`FrameSet`]: hash tables in an arena that do not carry their allocator
-//! (blaze-own's `UNMANAGED-RULES.md` section 2: "`HashMap<K, V>` / `HashSet<K>`"). A method
+//! [`FrameMap`] is an arena hash table that does not carry its allocator. A method
 //! that may grow takes the arena first (`map.insert(&arena, k, v)`); the hasher is a type
 //! parameter whose default is the tree's fixed-seed [`FixedState`].
 //!
 //! **One path.** The table is [`raw`](crate::raw)'s SwissTable: groups of [`SLOTS`] slots,
-//! each group's tags in one control word, probed by `blaze_swiss`'s [`find`],
-//! [`find_or_vacant`] and [`vacant`], laid out and allocated by `raw`'s `layout` and `allocate`
-//! and walked by its [`Live`]. Placing an entry, the removal rule (a slot is left [`EMPTY`]
-//! only if its group has an empty slot, else [`DEAD`]), the growth plan (the same size again
+//! each group's tags in one control word, probed by `blaze_swiss`'s [`blaze_swiss::find`],
+//! [`blaze_swiss::find_or_vacant`] and [`vacant`], laid out and allocated by `raw`'s `layout` and `allocate`
+//! and walked by its [`raw::Live`]. Placing an entry, the removal rule (a slot is left [`blaze_swiss::EMPTY`]
+//! only if its group has an empty slot, else [`blaze_swiss::DEAD`]), the growth plan (the same size again
 //! when at most half the limit is live, else at least twice) and the move into a grown table
 //! are `raw`'s allocator-free core (`fill`, `removal`, `growth_plan`, `rehash`), the functions
 //! `RawTable` calls too. What differs is only where the memory goes: growth is a fresh table
@@ -32,41 +31,34 @@ use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem,
-    ptr::NonNull,
 };
 
 use blaze_own::{AllocFailure, Arena, Refused};
-use blaze_swiss::{Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag, vacant};
+use blaze_swiss::vacant;
 
 use crate::{
     Equivalent, FixedState, KeyHash,
-    raw::{self, Live, SLOTS, WHAT, limit},
+    cap::{Compact, u32_usize},
+    raw::{self, SLOTS, WHAT, limit},
 };
-
-type Word = Ctrl<SLOTS>;
 
 /// A hash map of `K` to `V` in the arena borrowed for `'a`, hashed by `S`.
 ///
 /// Invariants: `groups` is 0 (then `ctrl` is dangling, nothing is allocated, `items` and
 /// `growth_left` are 0) or a power of two whose `limit` fits a `u32`; then `ctrl` is a block of
 /// the arena, live for `'a`, made by `raw::allocate::<(K, V), _>` for `groups` groups: the
-/// control words, then the slots at [`FrameMap::slots`]; a slot is initialized exactly where its
+/// control words, then the slots at `table.slots()`; a slot is initialized exactly where its
 /// tag is live; `items + growth_left + dead slots == limit(groups)`.
 pub struct FrameMap<'a, K, V, S = FixedState> {
-    ctrl: NonNull<u64>,
-    groups: u32,
-    items: u32,
-    growth_left: u32,
-    hasher: S,
+    table: Compact<K, V, S, true>,
     /// Invariant in `'a`, as blaze-own's `Brand`: the map never outlives the arena borrow.
     _brand: PhantomData<fn(&'a ()) -> &'a ()>,
-    _owns: PhantomData<(K, V)>,
 }
 
-// SAFETY: the map owns its entries and its hasher and holds no allocator; `&FrameMap` hands out
-// only `&K`, `&V` and `&S`.
+// SAFETY: moving transfers exclusive ownership of the Send entries and hasher.
+// The slab stays live for 'a and dropping the map never accesses the arena allocator.
 unsafe impl<K: Send, V: Send, S: Send> Send for FrameMap<'_, K, V, S> {}
-// SAFETY: as above.
+// SAFETY: shared access only reads tags and borrows Sync entries and the Sync hasher.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for FrameMap<'_, K, V, S> {}
 
 impl<'a, K, V> FrameMap<'a, K, V, FixedState> {
@@ -104,45 +96,50 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     #[inline]
     pub const fn with_hasher(hasher: S) -> FrameMap<'a, K, V, S> {
         FrameMap {
-            ctrl: NonNull::dangling(),
-            groups: 0,
-            items: 0,
-            growth_left: 0,
-            hasher,
+            table: Compact::new(hasher),
             _brand: PhantomData,
-            _owns: PhantomData,
         }
     }
 
     /// The entries held.
     #[inline]
     pub fn len(&self) -> usize {
-        self.items as usize
+        u32_usize(self.table.items)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.items == 0
+        self.table.items == 0
     }
 
     /// The entries it holds before it is made again.
     #[inline]
     pub fn capacity(&self) -> usize {
-        (self.items + self.growth_left) as usize
+        self.len() + u32_usize(self.table.growth_left)
     }
 
     #[inline]
     pub fn hasher(&self) -> &S {
-        &self.hasher
+        &self.table.hasher
     }
 
-    compact_map_methods!({
-        #[cfg(test)]
-        let planted = plant::on(plant::FrameMapPlant::RemoveLeavesEmpty);
-        #[cfg(not(test))]
-        let planted = false;
-        planted
-    });
+    /// Iterates live entries in slot order.
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter(self.table.iter())
+    }
+
+    /// Drops every entry, keeping the allocation.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
+
+    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
+    #[inline]
+    pub fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
+        self.table.retain(keep);
+    }
 
     /// The keys, in slot order.
     #[inline]
@@ -167,28 +164,28 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         V: Clone,
         S: Clone,
     {
-        let mut copy = FrameMap::with_hasher(self.hasher.clone());
-        let groups = self.groups as usize;
+        let mut copy = FrameMap::with_hasher(self.table.hasher.clone());
+        let groups = self.table.groups_usize();
         if groups == 0 {
             return Ok(copy);
         }
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
-        copy.ctrl = ctrl;
-        copy.groups = self.groups;
-        debug_assert_eq!(slots, copy.slots(), "the slots' offset is `raw::layout`'s");
+        copy.table.ctrl = ctrl;
+        copy.table.groups = self.table.groups;
+        debug_assert_eq!(slots, copy.table.slots(), "the slots' offset is `raw::layout`'s");
         // Each slot is tagged once its entry is written (the words start empty), so the copy
         // owns exactly the entries cloned so far, which a panicking clone has it drop.
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, groups) {
-            let (key, value) = self.slot_entry(index);
+        let mut live = self.table.live();
+        while let Some(index) = live.next_in(self.table.ctrl, groups) {
+            let (key, value) = self.table.slot_entry(index);
             let entry = (key.clone(), value.clone());
             // SAFETY: `index` is a slot of the copy's block, which has the source's groups, and
             // is EMPTY in it (not yet tagged), holding nothing to overwrite.
-            unsafe { copy.slot_ptr(index).write(entry) };
+            unsafe { copy.table.slot_ptr(index).write(entry) };
             let (group, slot) = (index / SLOTS, index % SLOTS);
-            let word = copy.word(group).with(slot, self.word(group).tag_at(slot));
-            copy.set_word(group, word);
-            copy.items += 1;
+            let word = copy.table.word(group).with(slot, self.table.word(group).tag_at(slot));
+            copy.table.set_word(group, word);
+            copy.table.items += 1;
         }
         // The planted bug of the clone control: the dead tags left out, so the copy's probes
         // stop at an EMPTY slot where the source's go on.
@@ -199,10 +196,10 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         if !planted {
             // Every live tag is the source's now; the source's words add its dead ones.
             for group in 0..groups {
-                copy.set_word(group, self.word(group));
+                copy.table.set_word(group, self.table.word(group));
             }
         }
-        copy.growth_left = self.growth_left;
+        copy.table.growth_left = self.table.growth_left;
         Ok(copy)
     }
 
@@ -243,12 +240,37 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         }
     }
 
-    compact_lookup!();
+    /// Looks up `key` without requiring an allocator.
+    #[inline]
+    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get(key)
+    }
+
+    /// Looks up `key` mutably without requiring an allocator.
+    #[inline]
+    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get_mut(key)
+    }
+
+    /// Returns `true` if `key` is present.
+    #[inline]
+    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.contains_key(key)
+    }
 
     /// Room for `additional` more entries without making the table again; a refusal leaves
     /// the map as it was.
     pub fn try_reserve(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), AllocFailure> {
-        match raw::growth_plan(self.len(), self.growth_left as usize, self.groups as usize, additional)? {
+        match raw::growth_plan(self.len(), u32_usize(self.table.growth_left), self.table.groups_usize(), additional)? {
             None => Ok(()),
             Some(capacity) => self.try_resize(arena, capacity),
         }
@@ -268,25 +290,32 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     #[cold]
     #[inline(never)]
     fn try_resize(&mut self, arena: &Arena<'a>, capacity: usize) -> Result<(), AllocFailure> {
-        debug_assert!(capacity > self.len());
-        let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: self.len(), additional: capacity - self.len() };
+        let overflow = AllocFailure::CapacityOverflow {
+            what: WHAT,
+            len: self.len(),
+            additional: capacity.saturating_sub(self.len()),
+        };
+        if capacity <= self.len() {
+            return Err(overflow);
+        }
         let groups = raw::groups_for(capacity)?;
         let (Ok(groups32), Ok(room)) = (u32::try_from(groups), u32::try_from(limit(groups))) else {
             return Err(overflow);
         };
+        let growth_left = room.checked_sub(self.table.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
-        // SAFETY: `self.parts()` is the map's table with `self.len()` live; the fresh block was
+        // SAFETY: `self.table.parts()` is the map's table with `self.len()` live; the fresh block was
         // just made by `allocate` for `groups` groups (words empty, `limit(groups) >= capacity
         // > len`), apart from the map's; the map takes it below only once every entry moved.
         let moved = unsafe {
-            raw::rehash(self.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.hash_of(&entry.0))
+            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.table.hash_of(&entry.0))
         };
         debug_assert_eq!(moved, self.len());
-        self.ctrl = ctrl;
-        self.groups = groups32;
-        self.growth_left = room - self.items;
+        self.table.ctrl = ctrl;
+        self.table.groups = groups32;
+        self.table.growth_left = growth_left;
         Ok(())
     }
 
@@ -294,24 +323,24 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// there is room, a find and a growth first when there is not. A refused growth gives the
     /// key back.
     fn slot_for(&mut self, arena: &Arena<'a>, hash: u64, key: &K) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
-        if self.growth_left > 0 {
-            return Ok(self.probe(hash, key));
+        if self.table.growth_left > 0 {
+            return Ok(self.table.probe(hash, key));
         }
-        if let Some(index) = self.find(hash, key) {
+        if let Some(index) = self.table.find(hash, key) {
             return Ok(Ok(index));
         }
         self.try_reserve(arena, 1)?;
-        Ok(Err(vacant(hash, self.groups as usize, |group| self.word(group))))
+        Ok(Err(vacant(hash, self.table.groups_usize(), |group| self.table.word(group))))
     }
 
     /// Maps `key` to `value`, giving back the value it had; a refused growth gives both back
     /// with why, the map as it was.
     pub fn try_insert(&mut self, arena: &Arena<'a>, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>> {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
         match self.slot_for(arena, hash, &key) {
-            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.slot_entry_mut(index).1, value))),
+            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.table.slot_entry_mut(index).1, value))),
             Ok(Err(at)) => {
-                self.put(at, hash, (key, value));
+                self.table.put(at, hash, (key, value));
                 Ok(None)
             }
             Err(why) => Err(Refused { value: (key, value), why }),
@@ -336,7 +365,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = (K, V)>) -> Result<(), AllocFailure> {
         let items = items.into_iter();
         let hint = items.size_hint().0;
-        self.try_reserve(arena, if self.is_empty() { hint } else { hint.div_ceil(2) })?;
+        self.try_reserve(arena, if self.is_empty() { hint } else { crate::raw::groups_needed(hint, 2) })?;
         for (key, value) in items {
             if let Err(refused) = self.try_insert(arena, key, value) {
                 return Err(refused.why);
@@ -361,13 +390,13 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         key: K,
         make: impl FnOnce() -> V,
     ) -> Result<&mut V, Refused<K>> {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
         let index = match self.slot_for(arena, hash, &key) {
             Ok(Ok(index)) => index,
-            Ok(Err(at)) => self.put(at, hash, (key, make())),
+            Ok(Err(at)) => self.table.put(at, hash, (key, make())),
             Err(why) => return Err(Refused { value: key, why }),
         };
-        Ok(&mut self.slot_entry_mut(index).1)
+        Ok(&mut self.table.slot_entry_mut(index).1)
     }
 
     /// [`FrameMap::try_get_or_insert_with`], panicking with the refusal, naming the arena.
@@ -379,44 +408,14 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         }
     }
 
-    /// `key`'s entry, found or made room for in one probe: [`FrameEntry::Occupied`] when the map
-    /// holds `key`, else [`FrameEntry::Vacant`] with room for it already had, so nothing after
-    /// takes the arena (`map.entry(&arena, k).or_insert(v)`, `.and_modify(f).or_default()`). A
-    /// refused growth (only an absent key with no room left grows) gives the key back, the map
-    /// as it was.
-    pub fn try_entry<'m>(&'m mut self, arena: &Arena<'a>, key: K) -> Result<FrameEntry<'m, 'a, K, V, S>, Refused<K>> {
-        let hash = self.hash_of(&key);
-        // The planted bug of the entry control: a key the map holds taken as absent (the
-        // probe for it skipped), so it is put in a second slot.
-        #[cfg(test)]
-        if plant::on(plant::FrameMapPlant::EntryMissesHeld) && self.growth_left > 0 {
-            let at = vacant(hash, self.groups as usize, |group| self.word(group));
-            return Ok(FrameEntry::Vacant(VacantFrameEntry { map: self, at, hash, key }));
-        }
-        match self.slot_for(arena, hash, &key) {
-            Ok(Ok(index)) => Ok(FrameEntry::Occupied(OccupiedFrameEntry { map: self, index })),
-            Ok(Err(at)) => Ok(FrameEntry::Vacant(VacantFrameEntry { map: self, at, hash, key })),
-            Err(why) => Err(Refused { value: key, why }),
-        }
-    }
-
-    /// [`FrameMap::try_entry`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn entry<'m>(&'m mut self, arena: &Arena<'a>, key: K) -> FrameEntry<'m, 'a, K, V, S> {
-        match self.try_entry(arena, key) {
-            Ok(entry) => entry,
-            Err(refused) => arena.fail(refused.why),
-        }
-    }
-
     /// The key held equal to `key`, and its value.
     #[inline]
     pub fn get_key_value<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<(&K, &V)>
     where
         S: KeyHash<Q>,
     {
-        self.find_key(key).map(|index| {
-            let (key, value) = self.slot_entry(index);
+        self.table.find_key(key).map(|index| {
+            let (key, value) = self.table.slot_entry(index);
             (key, value)
         })
     }
@@ -436,187 +435,8 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let index = self.find_key(key)?;
-        Some(self.take(index))
-    }
-}
-
-/// A key's place in a [`FrameMap`] ([`FrameMap::entry`]): held, or not held with room for it
-/// already had, so no method here takes the arena. The map is borrowed for `'m`.
-pub enum FrameEntry<'m, 'a, K, V, S> {
-    Occupied(OccupiedFrameEntry<'m, 'a, K, V, S>),
-    Vacant(VacantFrameEntry<'m, 'a, K, V, S>),
-}
-
-/// A key the map holds: its live slot.
-pub struct OccupiedFrameEntry<'m, 'a, K, V, S> {
-    map: &'m mut FrameMap<'a, K, V, S>,
-    /// Live, found by the probe; the map unchanged since (it is borrowed here).
-    index: usize,
-}
-
-/// A key the map does not hold, and the empty slot the probe ended on, with room for it
-/// (`growth_left > 0`).
-pub struct VacantFrameEntry<'m, 'a, K, V, S> {
-    map: &'m mut FrameMap<'a, K, V, S>,
-    /// EMPTY, found by the probe of `hash`; the map unchanged since.
-    at: blaze_swiss::At<SLOTS>,
-    hash: u64,
-    key: K,
-}
-
-impl<'m, 'a, K, V, S> FrameEntry<'m, 'a, K, V, S> {
-    /// The key: the held one, or the one given.
-    #[inline]
-    pub fn key(&self) -> &K {
-        match self {
-            FrameEntry::Occupied(entry) => entry.key(),
-            FrameEntry::Vacant(entry) => entry.key(),
-        }
-    }
-
-    /// The held value, or `value` put in.
-    #[inline]
-    pub fn or_insert(self, value: V) -> &'m mut V {
-        match self {
-            FrameEntry::Occupied(entry) => entry.into_mut(),
-            FrameEntry::Vacant(entry) => entry.insert(value),
-        }
-    }
-
-    /// The held value, or `make()`'s put in (`make` runs only then).
-    #[inline]
-    pub fn or_insert_with(self, make: impl FnOnce() -> V) -> &'m mut V {
-        match self {
-            FrameEntry::Occupied(entry) => entry.into_mut(),
-            FrameEntry::Vacant(entry) => entry.insert(make()),
-        }
-    }
-
-    /// The held value, or `make(&key)`'s put in.
-    #[inline]
-    pub fn or_insert_with_key(self, make: impl FnOnce(&K) -> V) -> &'m mut V {
-        match self {
-            FrameEntry::Occupied(entry) => entry.into_mut(),
-            FrameEntry::Vacant(entry) => {
-                let value = make(&entry.key);
-                entry.insert(value)
-            }
-        }
-    }
-
-    /// The held value, or `V::default()` put in.
-    #[inline]
-    pub fn or_default(self) -> &'m mut V
-    where
-        V: Default,
-    {
-        self.or_insert_with(V::default)
-    }
-
-    /// `change` run on the held value; a vacant entry is left as it is.
-    #[inline]
-    pub fn and_modify(self, change: impl FnOnce(&mut V)) -> Self {
-        match self {
-            FrameEntry::Occupied(mut entry) => {
-                change(entry.get_mut());
-                FrameEntry::Occupied(entry)
-            }
-            vacant => vacant,
-        }
-    }
-
-    /// `value` as the key's value, held or not: the held entry's value replaced, or the entry
-    /// put in. The occupied entry it then is.
-    #[inline]
-    pub fn insert_entry(self, value: V) -> OccupiedFrameEntry<'m, 'a, K, V, S> {
-        match self {
-            FrameEntry::Occupied(mut entry) => {
-                entry.insert(value);
-                entry
-            }
-            FrameEntry::Vacant(entry) => entry.insert_entry(value),
-        }
-    }
-}
-
-impl<'m, 'a, K, V, S> OccupiedFrameEntry<'m, 'a, K, V, S> {
-    /// The held key.
-    #[inline]
-    pub fn key(&self) -> &K {
-        &self.map.slot_entry(self.index).0
-    }
-
-    #[inline]
-    pub fn get(&self) -> &V {
-        &self.map.slot_entry(self.index).1
-    }
-
-    #[inline]
-    pub fn get_mut(&mut self) -> &mut V {
-        &mut self.map.slot_entry_mut(self.index).1
-    }
-
-    /// The value, lent for as long as the map was.
-    #[inline]
-    pub fn into_mut(self) -> &'m mut V {
-        &mut self.map.slot_entry_mut(self.index).1
-    }
-
-    /// `value` in place of the held value, which it gives back.
-    #[inline]
-    pub fn insert(&mut self, value: V) -> V {
-        mem::replace(self.get_mut(), value)
-    }
-
-    /// Takes the entry out of the map, giving its value.
-    #[inline]
-    pub fn remove(self) -> V {
-        self.remove_entry().1
-    }
-
-    /// Takes the entry out of the map.
-    #[inline]
-    pub fn remove_entry(self) -> (K, V) {
-        self.map.take(self.index)
-    }
-}
-
-impl<'m, 'a, K, V, S> VacantFrameEntry<'m, 'a, K, V, S> {
-    /// The key given.
-    #[inline]
-    pub fn key(&self) -> &K {
-        &self.key
-    }
-
-    /// The key given back, nothing put in.
-    #[inline]
-    pub fn into_key(self) -> K {
-        self.key
-    }
-
-    /// Puts the key in with `value` (no probe again, no growth: the room was had), lending the
-    /// value for as long as the map was.
-    #[inline]
-    pub fn insert(self, value: V) -> &'m mut V {
-        self.insert_entry(value).into_mut()
-    }
-
-    /// Puts the key in with `value`; the occupied entry it is now.
-    #[inline]
-    pub fn insert_entry(self, value: V) -> OccupiedFrameEntry<'m, 'a, K, V, S> {
-        let VacantFrameEntry { map, at, hash, key } = self;
-        let index = map.put(at, hash, (key, value));
-        OccupiedFrameEntry { map, index }
-    }
-}
-
-impl<K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for FrameEntry<'_, '_, K, V, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FrameEntry::Occupied(entry) => f.debug_tuple("Occupied").field(entry.key()).field(entry.get()).finish(),
-            FrameEntry::Vacant(entry) => f.debug_tuple("Vacant").field(entry.key()).finish(),
-        }
+        let index = self.table.find_key(key)?;
+        Some(self.table.take(index))
     }
 }
 
@@ -627,14 +447,14 @@ impl<K, V, S: Default> Default for FrameMap<'_, K, V, S> {
     }
 }
 
-// SAFETY (`may_dangle` on `K` and `V` only, as `raw`'s): the drop drops the entries it owns
-// (`_owns` tells dropck) and reads no borrow an entry holds; NOT on `'a`, whose arena holds
-// the entries the drop reads.
+// SAFETY: Drop only runs drop glue on K and V, never inspecting their borrows.
+// `_owns` retains dropck for owned entries with destructors, and 'a stays live.
 unsafe impl<'a, #[may_dangle] K, #[may_dangle] V, S> Drop for FrameMap<'a, K, V, S> {
     fn drop(&mut self) {
-        let items = crate::cap::u32_usize(mem::replace(&mut self.items, 0));
-        // SAFETY: the map owns the live entries and the arena outlives this drop.
-        unsafe { crate::cap::drop_live_entries::<K, V>(self.ctrl, self.groups_usize(), items) };
+        let items = crate::cap::u32_usize(mem::replace(&mut self.table.items, 0));
+        // SAFETY: the arena outlives this drop. Exactly the saved count of tagged
+        // pairs remains initialized, exclusively owned and never accessed afterward.
+        unsafe { crate::cap::drop_live_entries::<K, V>(self.table.ctrl, self.table.groups_usize(), items) };
     }
 }
 
@@ -655,221 +475,45 @@ impl<'r, K, V, S> IntoIterator for &'r FrameMap<'_, K, V, S> {
 }
 
 /// The entries of a [`FrameMap`] by reference, in slot order ([`FrameMap::iter`]).
-pub struct Iter<'r, K, V> {
-    live: Live,
-    ctrl: NonNull<u64>,
-    groups: usize,
-    slots: NonNull<(K, V)>,
-    marker: PhantomData<&'r (K, V)>,
-}
+pub struct Iter<'a, K, V>(crate::cap::Iter<'a, K, V>);
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
-        Iter { live: self.live.clone(), ctrl: self.ctrl, groups: self.groups, slots: self.slots, marker: PhantomData }
+        Self(self.0.snapshot())
     }
 }
 
-// SAFETY: an `Iter` lends `&K` and `&V` only, as a `&FrameMap` does.
+// SAFETY: the map borrow keeps the slab live and read-only. Only the cursor
+// moves with the iterator, and it lends shared references to Sync keys and values.
 unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
-// SAFETY: as above.
+// SAFETY: advancing requires exclusive cursor access. Clones share only the
+// borrowed controls and Sync pairs, each with its own cursor.
 unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
-compact_iter!();
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
 
-/// A hash set of `K` in the arena borrowed for `'a`, hashed by `S`: a [`FrameMap`] of `K` to
-/// `()`, 24 bytes with a zero-sized hasher.
-pub struct FrameSet<'a, K, S = FixedState> {
-    map: FrameMap<'a, K, (), S>,
-}
-
-impl<'a, K> FrameSet<'a, K, FixedState> {
-    /// An empty set on the fixed-seed hasher: no allocation, no arena.
     #[inline]
-    pub const fn new() -> FrameSet<'a, K, FixedState> {
-        FrameSet { map: FrameMap::new() }
-    }
-}
-
-// On `FixedState` alone, as `FrameMap`'s sized constructors (why: there).
-impl<'a, K: Eq> FrameSet<'a, K, FixedState>
-where
-    FixedState: KeyHash<K>,
-{
-    /// An empty set on the tree's fixed seed with room for `capacity` keys: the form of
-    /// `HashSet::with_capacity_in(n, alloc)`.
-    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameSet<'a, K, FixedState>, AllocFailure> {
-        Ok(FrameSet { map: FrameMap::try_with_capacity_in(arena, capacity)? })
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
     }
 
-    /// [`FrameSet::try_with_capacity_in`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameSet<'a, K, FixedState> {
-        FrameSet { map: FrameMap::with_capacity_in(arena, capacity) }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
     }
 }
 
-impl<'a, K, S> FrameSet<'a, K, S> {
-    /// An empty set on `hasher`.
-    #[inline]
-    pub const fn with_hasher(hasher: S) -> FrameSet<'a, K, S> {
-        FrameSet { map: FrameMap::with_hasher(hasher) }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.map.capacity()
-    }
-
-    /// The keys, in slot order (unspecified: see the module's documentation).
-    #[inline]
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &K> + FusedIterator + '_ {
-        self.map.keys()
-    }
-
-    /// Keeps the keys `keep` accepts.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.map.retain(|key, ()| keep(key));
-    }
-
-    /// Drops every key, keeping the table.
-    pub fn clear(&mut self) {
-        self.map.clear();
-    }
-
-    /// A clone of the set in `arena`, in the source's slot order ([`FrameMap::try_clone_in`]:
-    /// the table layout copied, not re-inserted).
-    pub fn try_clone_in<'b>(&self, arena: &Arena<'b>) -> Result<FrameSet<'b, K, S>, AllocFailure>
-    where
-        K: Clone,
-        S: Clone,
-    {
-        Ok(FrameSet { map: self.map.try_clone_in(arena)? })
-    }
-
-    /// [`FrameSet::try_clone_in`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn clone_in<'b>(&self, arena: &Arena<'b>) -> FrameSet<'b, K, S>
-    where
-        K: Clone,
-        S: Clone,
-    {
-        FrameSet { map: self.map.clone_in(arena) }
-    }
-}
-
-impl<'a, K: Eq, S: KeyHash<K>> FrameSet<'a, K, S> {
-    /// An empty set on `hasher` with room for `capacity` keys.
-    pub fn try_with_capacity_and_hasher_in(arena: &Arena<'a>, capacity: usize, hasher: S) -> Result<FrameSet<'a, K, S>, AllocFailure> {
-        Ok(FrameSet { map: FrameMap::try_with_capacity_and_hasher_in(arena, capacity, hasher)? })
-    }
-
-    /// Adds `key`: whether it was not held already. A refused growth gives it back with why.
-    pub fn try_insert(&mut self, arena: &Arena<'a>, key: K) -> Result<bool, Refused<K>> {
-        match self.map.try_insert(arena, key, ()) {
-            Ok(old) => Ok(old.is_none()),
-            Err(refused) => Err(Refused { value: refused.value.0, why: refused.why }),
-        }
-    }
-
-    /// [`FrameSet::try_insert`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn insert(&mut self, arena: &Arena<'a>, key: K) -> bool {
-        self.map.insert(arena, key, ()).is_none()
-    }
-
-    /// Every key of `items` added, in order ([`FrameMap::try_extend`]: room reserved first from
-    /// the size hint; a refused growth returned with the keys added before kept, the rest
-    /// dropped).
-    pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = K>) -> Result<(), AllocFailure> {
-        self.map.try_extend(arena, items.into_iter().map(|key| (key, ())))
-    }
-
-    /// [`FrameSet::try_extend`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = K>) {
-        self.map.extend(arena, items.into_iter().map(|key| (key, ())));
-    }
-
-    /// Room for `additional` more keys.
-    pub fn try_reserve(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), AllocFailure> {
-        self.map.try_reserve(arena, additional)
-    }
-
-    /// [`FrameSet::try_reserve`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn reserve(&mut self, arena: &Arena<'a>, additional: usize) {
-        self.map.reserve(arena, additional);
-    }
-
-    #[inline]
-    pub fn contains<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.map.contains_key(key)
-    }
-
-    /// The key held equal to `key`.
-    #[inline]
-    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&K>
-    where
-        S: KeyHash<Q>,
-    {
-        self.map.get_key_value(key).map(|(key, ())| key)
-    }
-
-    /// Takes `key` out: whether it was held.
-    #[inline]
-    pub fn remove<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.map.remove_entry(key).is_some()
-    }
-
-    /// Takes the key held equal to `key` out.
-    #[inline]
-    pub fn take<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<K>
-    where
-        S: KeyHash<Q>,
-    {
-        self.map.remove_entry(key).map(|(key, ())| key)
-    }
-}
-
-impl<K, S: Default> Default for FrameSet<'_, K, S> {
-    #[inline]
-    fn default() -> Self {
-        FrameSet { map: FrameMap::default() }
-    }
-}
-
-impl<K: fmt::Debug, S> fmt::Debug for FrameSet<'_, K, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.map.keys()).finish()
-    }
-}
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K, V> FusedIterator for Iter<'_, K, V> {}
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(mem::size_of::<FrameMap<'static, u64, u64>>() == 24);
     assert!(mem::size_of::<Option<FrameMap<'static, u64, u64>>>() == 24);
-    assert!(mem::size_of::<FrameSet<'static, u64>>() == 24);
 };
 
-/// The test-only plants of [`FrameMap`]'s oracle controls (rule 53): a removal that always
-/// leaves its slot empty, so a probe stops short of an entry placed past a group that was full;
-/// an entry that never finds a held key; a clone that leaves the dead slots out.
+/// The test-only controls for arena map removals and clones and capability map entries.
 #[cfg(test)]
 pub(crate) mod plant {
     use core::cell::Cell;
@@ -877,9 +521,9 @@ pub(crate) mod plant {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum FrameMapPlant {
         Clean,
-        /// `FrameMap::take` leaves `EMPTY` in a full group, where it must leave `DEAD`.
+        /// `FrameMap::remove_entry` leaves `EMPTY` in a full group, where it must leave `DEAD`.
         RemoveLeavesEmpty,
-        /// `FrameMap::try_entry` skips the probe for a held key when there is room: a held key
+        /// `cap::Map::try_entry` skips the probe for a held key when there is room: a held key
         /// comes back vacant and is put in a second slot.
         EntryMissesHeld,
         /// `FrameMap::try_clone_in` copies the live tags only: the source's dead slots are
@@ -910,16 +554,17 @@ pub(crate) mod plant {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use std::{collections::BTreeMap, string::String, vec::Vec};
 
     use blaze_own::{Erased, Inline, testing::CountingBump};
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{
-        FrameEntry, FrameMap, FrameSet,
+        FrameMap,
         plant::{self, FrameMapPlant},
     };
-    use crate::{FixedState, raw_tests::Clustered};
+    use crate::{FixedState, cap::{Entry, Map, Set}, raw_tests::Clustered};
 
     fn cases(n: u32) -> Config {
         Config::cases(if cfg!(miri) { n.min(16) } else { n })
@@ -940,10 +585,10 @@ mod tests {
         {
             let mut map: FrameMap<'_, u16, u32, S> = FrameMap::default();
             let mut model: BTreeMap<u16, u32> = BTreeMap::new();
-            let keys = 1 + tape.below(200, "keys") as u16;
+            let keys = 1 + bounded::<u16>(tape.below(200, "keys"));
             for _ in 0..tape.index(200, "steps") {
-                let key = tape.below(u64::from(keys), "key") as u16;
-                let value = tape.below(1000, "value") as u32;
+                let key = bounded::<u16>(tape.below(u64::from(keys), "key"));
+                let value = bounded::<u32>(tape.below(1000, "value"));
                 match tape.below(12, "op") {
                     0..=2 => {
                         if map.insert(&arena, key, value) != model.insert(key, value) {
@@ -953,7 +598,7 @@ mod tests {
                     9 => {
                         // Keys from `key` on, wrapping: some held, some repeated in the batch
                         // (the later value wins, as `insert`'s).
-                        let pairs: Vec<(u16, u32)> = (0..tape.index(12, "n") as u16)
+                        let pairs: Vec<(u16, u32)> = (0..bounded::<u16>(tape.index(12, "n")))
                             .map(|i| ((key + i % 5) % keys, value + u32::from(i)))
                             .collect();
                         map.extend(&arena, pairs.iter().copied());
@@ -961,7 +606,7 @@ mod tests {
                     }
                     10 => {
                         // A filter promises nothing: the table grows part way through.
-                        let n = tape.index(12, "n") as u16;
+                        let n = bounded::<u16>(tape.index(12, "n"));
                         let pairs = move || (0..n).filter(|i| i % 3 != 1).map(move |i| ((key + i) % keys, value + u32::from(i)));
                         map.try_extend(&arena, pairs())
                             .map_err(|failure| Broke::Oracle(format!("try_extend of {n} refused: {failure:?}")))?;
@@ -997,7 +642,7 @@ mod tests {
                         }
                     }
                     7 => {
-                        let m = 2 + tape.below(3, "m") as u16;
+                        let m = 2 + bounded::<u16>(tape.below(3, "m"));
                         map.retain(|k, _| k % m != 0);
                         model.retain(|k, _| k % m != 0);
                     }
@@ -1062,31 +707,38 @@ mod tests {
         blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::CloneDropsDead, "differs from the model", run);
     }
 
-    /// The entry API against `BTreeMap`'s: `or_insert`, `or_insert_with`, `or_default`,
+    /// The entry API against `BTreeMap`'s: `or_insert`, `or_insert_with`, default insertion,
     /// `and_modify`, an occupied entry's `insert` and `remove`, a vacant entry's `insert` and
-    /// `into_key`, and `key`, every key looked up after every step, over a counting arena.
+    /// `into_key`, and `key`, every key looked up after every step, in a bump arena.
     fn entry_case(tape: &Tape) -> Result<(), Broke> {
-        let inline = Inline::<{ 1 << 16 }>::new();
-        let counted = Erased::new(CountingBump::new(&inline));
-        let arena = counted.arena();
-        let mut map: FrameMap<'_, u16, u32, Clustered> = FrameMap::default();
+        blaze_own::testing::with_arena(|arena| with alloc = arena.alloc() {
+            let mut map = Map::with_hasher(Clustered);
+            let result = compare_entries(&mut map, tape);
+            map.drop_in_bump();
+            result
+        })
+    }
+
+    fn compare_entries(map: &mut Map<u16, u32, Clustered>, tape: &Tape) -> Result<(), Broke>
+    using alloc: blaze_own::Alloc<'_>
+    {
         let mut model: BTreeMap<u16, u32> = BTreeMap::new();
-        let keys = 1 + tape.below(120, "keys") as u16;
+        let keys = 1 + bounded::<u16>(tape.below(120, "keys"));
         for _ in 0..tape.index(150, "steps") {
-            let key = tape.below(u64::from(keys), "key") as u16;
-            let value = tape.below(1000, "value") as u32;
+            let key = bounded::<u16>(tape.below(u64::from(keys), "key"));
+            let value = bounded::<u32>(tape.below(1000, "value"));
             let (got, want) = match tape.below(8, "op") {
-                0 => (*map.entry(&arena, key).or_insert(value), *model.entry(key).or_insert(value)),
-                1 => (*map.entry(&arena, key).or_insert_with(|| value + 1), *model.entry(key).or_insert_with(|| value + 1)),
-                2 => (*map.entry(&arena, key).or_default(), *model.entry(key).or_default()),
+                0 => (*map.entry(key).or_insert(value), *model.entry(key).or_insert(value)),
+                1 => (*map.entry(key).or_insert_with(|| value + 1), *model.entry(key).or_insert_with(|| value + 1)),
+                2 => (*map.entry(key).or_insert_with(u32::default), *model.entry(key).or_default()),
                 3 => (
-                    *map.entry(&arena, key).and_modify(|held| *held += 7).or_insert(value),
+                    *map.entry(key).and_modify(|held| *held += 7).or_insert(value),
                     *model.entry(key).and_modify(|held| *held += 7).or_insert(value),
                 ),
                 4 => {
-                    let ours = match map.entry(&arena, key) {
-                        FrameEntry::Occupied(mut held) => held.insert(value),
-                        FrameEntry::Vacant(empty) => {
+                    let ours = match map.entry(key) {
+                        Entry::Occupied(mut held) => held.insert(value),
+                        Entry::Vacant(empty) => {
                             if *empty.key() != key {
                                 return Err(Broke::Oracle(format!("a vacant entry's key {} for {key}", empty.key())));
                             }
@@ -1100,9 +752,9 @@ mod tests {
                     (ours, theirs)
                 }
                 5 => {
-                    let ours = match map.entry(&arena, key) {
-                        FrameEntry::Occupied(held) => held.remove(),
-                        FrameEntry::Vacant(empty) => u32::from(empty.into_key()) + 1_000_000,
+                    let ours = match map.entry(key) {
+                        Entry::Occupied(held) => held.remove(),
+                        Entry::Vacant(empty) => u32::from(empty.into_key()) + 1_000_000,
                     };
                     let theirs = match model.entry(key) {
                         std::collections::btree_map::Entry::Occupied(held) => held.remove(),
@@ -1110,7 +762,7 @@ mod tests {
                     };
                     (ours, theirs)
                 }
-                6 => (u32::from(*map.entry(&arena, key).key()), u32::from(key)),
+                6 => (u32::from(*map.entry(key).key()), u32::from(key)),
                 _ => {
                     // Plain removals, so groups fill with dead slots and the probe must walk past
                     // them.
@@ -1129,8 +781,6 @@ mod tests {
                 }
             }
         }
-        drop(map);
-        counted.inner().assert_never_freed();
         Ok(())
     }
 
@@ -1166,54 +816,68 @@ mod tests {
         }
         let refused = map.try_get_or_insert_with(&arena, 9, || unreachable!("not run on a refusal")).expect_err("full");
         assert_eq!(refused.value, 9);
-        assert_eq!(map.try_insert(&arena, 3, 33).expect("a replace needs no room"), Some(30));
+        assert!(matches!(map.try_insert(&arena, 3, 33), Ok(Some(30))), "a replace needs no room");
         counted.inner().assert_never_freed();
     }
 
     #[test]
     fn a_set_holds_each_key_once() {
-        let arena = blaze_own::testing::arena();
-        let mut set: FrameSet<'_, u64> = FrameSet::new();
-        assert!(set.insert(&arena, 5));
-        assert!(!set.insert(&arena, 5));
-        assert!(set.contains(&5));
-        assert!(set.remove(&5));
-        assert!(!set.contains(&5));
-        for key in 0..100 {
-            set.insert(&arena, key);
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut set: Set<u64> = Set::new();
+            assert!(set.insert(5));
+            assert!(!set.insert(5));
+            assert!(set.contains(&5));
+            assert!(set.remove(&5));
+            assert!(!set.contains(&5));
+            for key in 0..100 {
+                set.insert(key);
+            }
+            assert_eq!(set.len(), 100);
+            set.retain(|key| key % 2 == 0);
+            assert_eq!(set.len(), 50);
+            let mut keys: Vec<u64> = set.iter().copied().collect();
+            keys.sort_unstable();
+            assert_eq!(keys, (0..100).step_by(2).collect::<Vec<u64>>());
+            set.free();
         }
-        assert_eq!(set.len(), 100);
-        set.retain(|key| key % 2 == 0);
-        assert_eq!(set.len(), 50);
-        let mut keys: Vec<u64> = set.iter().copied().collect();
-        keys.sort_unstable();
-        assert_eq!(keys, (0..100).step_by(2).collect::<Vec<u64>>());
     }
 
-    /// A set's `extend` adds each key once (repeats and held keys too), and its clone, in this
+    /// Repeated insertion adds each key once (repeats and held keys too), and its clone, in this
     /// arena or another, walks in the source's slot order.
     #[test]
     fn a_set_extends_and_clones_in_slot_order() {
         blaze_own::testing::with_arena(|arena| {
-            let mut set: FrameSet<'_, u64, Clustered> = FrameSet::default();
-            set.extend(&arena, [3, 1, 3, 2]);
-            set.try_extend(&arena, (0..40u64).filter(|key| key % 4 != 0)).expect("room in a test arena");
-            // Removals, so the clone has dead slots to copy (the hasher crowds every key into
-            // two groups).
-            for key in (1..40u64).step_by(5) {
-                set.remove(&key);
-            }
-            let mut keys: Vec<u64> = set.iter().copied().collect();
-            keys.sort_unstable();
-            let want: Vec<u64> = (0..40u64).filter(|key| key % 4 != 0 && key % 5 != 1).collect();
-            assert_eq!(keys, want);
-            let walked: Vec<u64> = set.iter().copied().collect();
-            let copy = set.clone_in(&arena);
-            assert!(copy.iter().copied().eq(walked.iter().copied()), "a clone walks in the source's order");
-            let elsewhere: Vec<u64> = blaze_own::testing::with_arena(|other| set.clone_in(&other).iter().copied().collect());
-            assert_eq!(elsewhere, walked, "a clone in another arena too");
-            for key in 0..40u64 {
-                assert_eq!(copy.contains(&key), set.contains(&key), "key {key}: the clone's probes are the source's");
+            with alloc = arena.alloc() {
+                let mut set = Set::with_hasher(Clustered);
+                for key in [3, 1, 3, 2].into_iter().chain((0..40u64).filter(|key| key % 4 != 0)) {
+                    if let Err(error) = set.try_insert(key) {
+                        panic!("room in a test arena: {error:?}");
+                    }
+                }
+                // Removals, so the clone has dead slots to copy (the hasher crowds every key into
+                // two groups).
+                for key in (1..40u64).step_by(5) {
+                    set.remove(&key);
+                }
+                let mut keys: Vec<u64> = set.iter().copied().collect();
+                keys.sort_unstable();
+                let want: Vec<u64> = (0..40u64).filter(|key| key % 4 != 0 && key % 5 != 1).collect();
+                assert_eq!(keys, want);
+                let walked: Vec<u64> = set.iter().copied().collect();
+                let copy = set.clone_in();
+                assert!(copy.iter().copied().eq(walked.iter().copied()), "a clone walks in the source's order");
+                let elsewhere = blaze_own::testing::with_arena(|other| {
+                    let copy = with alloc = other.alloc() { set.clone_in() };
+                    let keys: Vec<u64> = copy.iter().copied().collect();
+                    copy.drop_in_bump();
+                    keys
+                });
+                assert_eq!(elsewhere, walked, "a clone in another arena too");
+                for key in 0..40u64 {
+                    assert_eq!(copy.contains(&key), set.contains(&key), "key {key}: the clone's probes are the source's");
+                }
+                copy.drop_in_bump();
+                set.drop_in_bump();
             }
         });
     }
@@ -1225,14 +889,15 @@ mod tests {
         let test_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
         let arena = test_arena.arena();
         let mut map: FrameMap<'_, u64, u64> = FrameMap::with_capacity_in(&arena, 100);
-        let mut set: FrameSet<'_, u64> = FrameSet::with_capacity_in(&arena, 100);
+        let mut set: Set<u64> = with alloc = arena.alloc() { Set::with_capacity(100) };
         assert!(map.capacity() >= 100 && set.capacity() >= 100, "{} {}", map.capacity(), set.capacity());
         let sized = test_arena.used();
         for key in 0..100 {
             map.insert(&arena, key, key + 1);
-            set.insert(&arena, key);
+            with alloc = arena.alloc() { set.insert(key); }
         }
         assert_eq!(test_arena.used(), sized, "a fill up to the size asked grew a table");
         assert_eq!((map.len(), set.len()), (100, 100));
+        set.drop_in_bump();
     }
 }

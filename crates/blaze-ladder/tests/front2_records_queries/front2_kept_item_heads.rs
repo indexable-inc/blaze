@@ -16,6 +16,7 @@
 //! lifetime, a lifetime's `'` and name also sharing one place). Expected: nothing left out.
 
 
+use crate::test_assert::Must;
 use std::alloc::Global;
 
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Transparency, lex};
@@ -179,7 +180,7 @@ fn names() -> &'static Names<'static> {
         input("dep", "/dep/lib.rs", &[("core", CORE_AT), ("macros", MACROS_AT)], false),
         input("macros", "/macros/lib.rs", &[], true),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).must("crate index"))), ..Sysroot::default() };
     let names = resolve_crates(&crates, sysroot, &Texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
@@ -187,7 +188,7 @@ fn names() -> &'static Names<'static> {
 #[test]
 fn a_kept_item_s_head_reads_in_an_impl_header_of_a_dependency() {
     let names = names();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the survey's frame")));
     let segments = ["go"];
     let written = Written { kind: PathKind::Plain, segments: &segments[..] };
     let found = blaze_scope::names::path(names, names.root(APP_AT), Namespace::Values, written, a()).unwrap_or_else(|e| panic!("`app::go`: {e:?}"));

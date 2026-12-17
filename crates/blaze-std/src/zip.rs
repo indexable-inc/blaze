@@ -258,10 +258,10 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
         let eocd_pos = find_eocd(bytes)?;
 
         // Reject Zip64 if a Zip64 EOCD Locator immediately precedes EOCD.
-        if let Some(locator_pos) = eocd_pos.checked_sub(ZIP64_LOCATOR_LEN)
-            && read_u32_le(bytes, locator_pos)? == ZIP64_EOCD_LOCATOR_SIG
-        {
-            return Err(ZipError::UnsupportedZip64);
+        if let Some(locator_pos) = eocd_pos.checked_sub(ZIP64_LOCATOR_LEN) {
+            if read_u32_le(bytes, locator_pos)? == ZIP64_EOCD_LOCATOR_SIG {
+                return Err(ZipError::UnsupportedZip64);
+            }
         }
 
         let disk_num = read_u16_le(bytes, eocd_pos + 4)?;
@@ -292,8 +292,8 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
             });
         }
 
-        let cd_offset = usize::try_from(cd_offset_u32).map_err(|_| ZipError::Truncated)?;
-        let cd_size = usize::try_from(cd_size_u32).map_err(|_| ZipError::Truncated)?;
+        let cd_offset = crate::int::idx(cd_offset_u32);
+        let cd_size = crate::int::idx(cd_size_u32);
         let cd_end = cd_offset.checked_add(cd_size).ok_or(ZipError::Truncated)?;
         if cd_end > eocd_pos {
             return Err(ZipError::Truncated);
@@ -347,9 +347,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
                 });
             }
 
-            let uncomp_usize = usize::try_from(uncompressed_size).map_err(|_| {
-                ZipError::EntryTooLarge { bytes: usize::MAX, limit: limits.most_entry_bytes }
-            })?;
+            let uncomp_usize = crate::int::idx(uncompressed_size);
             if uncomp_usize > limits.most_entry_bytes {
                 return Err(ZipError::EntryTooLarge {
                     bytes: uncomp_usize,
@@ -379,8 +377,7 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
             validate_entry_name(name)?;
             let is_dir = name.ends_with('/');
 
-            let local_header_offset =
-                usize::try_from(local_offset_u32).map_err(|_| ZipError::Truncated)?;
+            let local_header_offset = crate::int::idx(local_offset_u32);
             if local_header_offset >= cd_offset {
                 return Err(ZipError::Truncated);
             }
@@ -512,14 +509,11 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
         }
 
         let data_start = lfh_name_end.checked_add(lfh_extra_len).ok_or(ZipError::Truncated)?;
-        let comp_len =
-            usize::try_from(entry.meta.compressed_size).map_err(|_| ZipError::Truncated)?;
+        let comp_len = crate::int::idx(entry.meta.compressed_size);
         let data_end = data_start.checked_add(comp_len).ok_or(ZipError::Truncated)?;
         let payload = self.bytes.get(data_start..data_end).ok_or(ZipError::Truncated)?;
 
-        let expected_uncomp = usize::try_from(entry.meta.uncompressed_size).map_err(|_| {
-            ZipError::EntryTooLarge { bytes: usize::MAX, limit: self.limits.most_entry_bytes }
-        })?;
+        let expected_uncomp = crate::int::idx(entry.meta.uncompressed_size);
         if expected_uncomp > self.limits.most_entry_bytes {
             return Err(ZipError::EntryTooLarge {
                 bytes: expected_uncomp,
@@ -676,7 +670,7 @@ impl<A: Allocator + Copy> ZipWriter<A> {
         is_dir: bool,
     ) -> Result<(), ZipError> {
         // Non-Zip64 EOCD reserves 0xFFFF as the Zip64 sentinel, so at most 65,534 entries fit.
-        if self.entries.len() + 1 >= usize::from(u16::MAX) {
+        if self.entries.len() >= usize::from(u16::MAX - 1) {
             return Err(ZipError::UnsupportedZip64);
         }
 
@@ -874,11 +868,10 @@ fn validate_entry_name(name: &str) -> Result<(), ZipError> {
         return Err(ZipError::UnsafePath);
     }
     let raw = name.as_bytes();
-    if let (Some(&b0), Some(&b1)) = (raw.first(), raw.get(1))
-        && b0.is_ascii_alphabetic()
-        && b1 == b':'
-    {
-        return Err(ZipError::UnsafePath);
+    if let (Some(&b0), Some(&b1)) = (raw.first(), raw.get(1)) {
+        if b0.is_ascii_alphabetic() && b1 == b':' {
+            return Err(ZipError::UnsafePath);
+        }
     }
     for &b in raw {
         if b == 0 || b == b'\\' {

@@ -4,34 +4,63 @@
 use harness_native_flecs::prelude::*;
 use harness_native_ui_look_api::{Edge, Fill, Rgba, Shape};
 
-const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+// A missing or mistyped live token must not abort the whole scene. Keep the
+// affected dimension at zero or the fill transparent and identify the token.
+pub(super) fn tone(w: WorldRef<'_>, name: &str) -> Fill {
+    w.try_var::<Fill>(name).unwrap_or_else(|| {
+        eprintln!("harness-native: missing fill token {name}, using transparent");
+        fill([0.0; 4], [0.0; 4])
+    })
+}
+
+pub(super) fn tok(w: WorldRef<'_>, name: &str) -> f32 {
+    w.try_var::<f32>(name)
+        .or_else(|| w.try_var::<f64>(name).map(crate::narrow))
+        .or_else(|| w.try_var::<i32>(name).map(|v| crate::signed_f32(i64::from(v))))
+        .unwrap_or_else(|| {
+            eprintln!("harness-native: missing numeric token {name}, using zero");
+            0.0
+        })
+}
+
+pub(super) fn tok_i32(w: WorldRef<'_>, name: &str) -> i32 {
+    w.try_var::<i32>(name)
+        .or_else(|| w.try_var::<f32>(name).map(|v| crate::pixel(f64::from(v))))
+        .or_else(|| w.try_var::<f64>(name).map(crate::pixel))
+        .unwrap_or_else(|| {
+            eprintln!("harness-native: missing integer token {name}, using zero");
+            0
+        })
+}
+
+const fn rgba([r, g, b, a]: [f32; 4]) -> Rgba {
     Rgba { r, g, b, a }
 }
 
 const fn fill(d: [f32; 4], l: [f32; 4]) -> Fill {
-    Fill { dark: rgba(d[0], d[1], d[2], d[3]), light: rgba(l[0], l[1], l[2], l[3]) }
+    Fill { dark: rgba(d), light: rgba(l) }
 }
 
 fn bind_fill(w: WorldRef<'_>, path: &'static str, token: &'static str) {
-    let f = w.var::<Fill>(token);
+    let f = tone(w, token);
     if let Some(e) = w.try_lookup(path) {
         e.set(f);
     }
     w.on_var_changed(token, move |w| {
         if let Some(e) = w.try_lookup(path) {
-            e.set(w.var::<Fill>(token));
+            e.set(tone(w, token));
         }
     });
 }
 
 fn bind_edge(w: WorldRef<'_>, path: &'static str, token: &'static str) {
-    let f = w.var::<Fill>(token);
+    let f = tone(w, token);
     if let Some(e) = w.try_lookup(path) {
         e.set(Edge { dark: f.dark, light: f.light });
     }
     w.on_var_changed(token, move |w| {
         if let Some(e) = w.try_lookup(path) {
-            let f = w.var::<Fill>(token);
+            let f = tone(w, token);
             e.set(Edge { dark: f.dark, light: f.light });
         }
     });
@@ -866,7 +895,7 @@ pub fn build(w: WorldRef<'_>) {
     let _ = w.prefab("Wash");
     bind_fill(w, "Wash", "tone_wash");
 
-    let radius_card = w.var::<f32>("radius_card");
+    let radius_card = tok(w, "radius_card");
     w.prefab("Plate").set(Shape { radius: radius_card, n: 4.0, border: 1.0, feather: 0.0 });
     bind_fill(w, "Plate", "tone_card");
     bind_edge(w, "Plate", "tone_line");
@@ -874,7 +903,7 @@ pub fn build(w: WorldRef<'_>) {
     // Keep `ui::selection` synced if `tone_text_selection` changes after prims build.
     w.on_var_changed("tone_text_selection", |w| {
         if let Some(e) = w.try_lookup("ui::selection") {
-            e.set(w.var::<Fill>("tone_text_selection"));
+            e.set(tone(w, "tone_text_selection"));
         }
     });
 

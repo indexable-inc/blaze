@@ -33,10 +33,13 @@ use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
 use blaze_own::{ARc, Alloc, Bump, Erased, LocalShare};
+use blaze_scope::GuardedVec;
 use blaze_scope::attr_values::RowValue;
+use blaze_scope::blocks::ModuleOrigin;
 use blaze_scope::crate_roots::RootsLost;
 use blaze_scope::expansion_origins::OriginsView;
 use blaze_scope::items_record::{CurrentFile, ImplRow, ItemsDecoded, ItemsRecord, ItemsRecordError, LoadItems, RecordItems};
+use blaze_scope::items_record::{CodeBody, CodeFile, IncompleteReason, Inventory, scans_body};
 use blaze_scope::names::{self, PathError, Resolved, Unheld, VariantHit, Why, World, Written};
 use blaze_scope::names_record::{Decoded, NamesRecord, NamesRecordError, Verified};
 use blaze_scope::package_path::PackagePath;
@@ -161,7 +164,8 @@ pub fn detail_from(kind: ItemKind, body_holds_items: bool) -> Option<ItemDetail>
         ItemKind::Static => ItemDetail::Static { body_holds_items },
         ItemKind::TypeAlias => ItemDetail::TypeAlias,
         ItemKind::Macro2 => ItemDetail::MacroDef,
-        _ => return None,
+        ItemKind::Module | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+        | ItemKind::Field | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => return None,
     })
 }
 
@@ -191,6 +195,19 @@ pub trait NamesSource<'n>: Copy {
     /// The solved names, for a caller of a function not yet switched to a source; `None` over
     /// records (the caller then notes [`NamesSource::gap`] naming itself and refuses).
     fn solved(self) -> Option<&'n Names<'n>>;
+
+    /// Complete code reflection inputs, including the current file snapshot.
+    fn code_unit<'a>(self, _krate: usize, _alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        Inventory::Unavailable(IncompleteReason::UnsupportedSource)
+    }
+
+    /// Body host queries need storage lasting for the names session.
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        None
+    }
 
     /// The count of signature lowerings made through this source, when the source keeps one.
     fn head_lowerings(self) -> Option<&'n super::heads::HeadLowerings>;
@@ -244,14 +261,35 @@ pub trait NamesSource<'n>: Copy {
     /// `NameCell::Extensions` on `Tables` so adding or editing items in any file never records
     /// `NameCell::Whole { section: Items }`.
     fn blaze_extensions(self, krate: usize) -> parser::Extensions {
+        self.blaze_syntax(krate).0
+    }
+
+    /// An isolated item has lost its enclosing file attributes. Keep the parse
+    /// gate separate from extension bits (which can also be enabled individually).
+    fn verification_enabled(self, krate: usize) -> parser::VerificationEnabled {
+        if self.blaze_edition(krate).is_some() || self.has_feature(krate, "blaze_verify") == Some(true) {
+            parser::VerificationEnabled::Enabled
+        } else {
+            self.blaze_syntax(krate).1
+        }
+    }
+
+    fn blaze_syntax(self, krate: usize) -> (parser::Extensions, parser::VerificationEnabled) {
         let mut defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
         if self.file_paths(krate, 0).is_some_and(|p| parser::is_bl_file(p.package.as_str())) {
             defaults = defaults.with(parser::Extensions::ALL_BLAZE);
         }
-        let written = self.file_text(krate, 0)
-            .map(blaze_zir::detect_blaze_extensions)
-            .unwrap_or(parser::Extensions::NONE);
-        defaults.with(written)
+        // The in-memory solve already parsed the root. Reuse its exact
+        // settings instead of rescanning its attributes for every item.
+        if let Some(file) = self.solved().and_then(|names| names.crates().get(krate))
+            .and_then(|c| c.files.first())
+        {
+            return (defaults.with(file.outline.extensions()), file.outline.verification());
+        }
+        let (written, verification) = self.file_text(krate, 0)
+            .map(blaze_zir::syntax_settings)
+            .unwrap_or((parser::Extensions::NONE, parser::VerificationEnabled::Disabled));
+        (defaults.with(written), verification)
     }
 
     /// The crates the programs of `roots` link (front2 linked.rs, the one reading of the link
@@ -262,6 +300,12 @@ pub trait NamesSource<'n>: Copy {
 
     /// The index of Rust's `std` among the crates (`Some(None)`: the program has none).
     fn sysroot_std(self) -> Option<Option<usize>>;
+
+    /// Standard library rules implement public macros and helpers emitted by
+    /// compiler builtins (e.g. panic_2021). Never classify by invocation spelling.
+    fn library_macros(self, _krate: usize) -> bool {
+        false
+    }
 
     /// Question 16: whether the crate may write incoherent impls (its root text names
     /// `rustc_attrs` or `rustc_coherence_is_core`).
@@ -275,11 +319,17 @@ pub trait NamesSource<'n>: Copy {
     /// `use self::*;` / `use super::*;` reads, with no segment to walk.
     fn written_module(self, module: ItemKey, n: u8) -> Result<ItemKey, PathError>;
 
+    /// Whether the module was rendered for a block or declared by name.
+    fn module_origin(self, _module: ItemKey) -> Option<ModuleOrigin> {
+        None
+    }
+
     /// Question 2: the traits method resolution may use in `module`, sorted.
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
-    /// The traits exported by `module` for a block's glob import `use module::*;` (without
-    /// `module`'s crate's implicit standard prelude).
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
+
+    /// Traits a glob of `target` can import at `caller`. Sources must establish
+    /// visibility from the caller before returning any traits.
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError>;
 
     /// Question 3: an enum's variants, in declaration order, as the source holds them: read in
     /// place, never copied per question ([`VariantRows`]).
@@ -548,6 +598,19 @@ pub trait NamesSource<'n>: Copy {
     /// definition_of` makes a definition from ([`super::scoped::ScopedBy`]).
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError>;
 
+    /// The textual sequence length at the body's declaration in this module.
+    fn body_cut(self, _module: ItemKey, _body: ItemKey) -> Option<u32> {
+        None
+    }
+
+    /// An unqualified call requires a source that can read the bounded sequence.
+    fn body_macro_at(self, module: ItemKey, _cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        if written.kind == blaze_surface::PathKind::Plain && written.segments.len() == 1 {
+            return Err(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } });
+        }
+        self.macro_at(module, written)
+    }
+
     /// Question 20: a module's path as a finding shows it (`krate::a::b`). `None`: the module
     /// has no path (a block's module), or its crate is not read.
     fn module_path(self, module: ItemKey) -> Option<&'n str>;
@@ -588,8 +651,8 @@ pub trait NamesSource<'n>: Copy {
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>>;
 
     /// Whether `module` (a module, a block's module or an enum) binds `name` in `ns`: its own
-    /// binding, else through its glob edges (`Names::lookup`). Asked for a struct, enum, union
-    /// or alias declared in a block of a body ([`super::locals`]).
+    /// binding, else through its glob edges (`Names::try_lookup`). Only a proven binding
+    /// permits [`super::locals`] to place a block item in this module.
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool;
 
     /// The item, module or variant whose key begins with `first` (a checker key is a library
@@ -633,7 +696,25 @@ pub struct MacroAt<'n> {
 // ---------------------------------------------------------------------------------------------
 // Solved: each method is the expression front2 wrote, moved.
 
+impl<'n> MacroAt<'n> {
+    fn solved(names: &'n Names<'n>, found: blaze_scope::resolve::ItemAt<'n>) -> Self {
+        let owner = names.krate(found.krate);
+        Self { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition }
+    }
+}
+
 impl<'n> NamesSource<'n> for &'n Names<'n> {
+    fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        self.krate(krate).code_unit(alloc)
+    }
+
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        Some(self.alloc())
+    }
+
     fn head_lowerings(self) -> Option<&'n super::heads::HeadLowerings> {
         None
     }
@@ -693,6 +774,11 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         Some(self.graph().sysroot().std.map(|s| s.index()))
     }
 
+    fn library_macros(self, krate: usize) -> bool {
+        let root = self.graph().sysroot();
+        [root.core, root.alloc, root.std].into_iter().flatten().any(|id| id.index() == krate)
+    }
+
     fn may_write_incoherent(self, krate: usize) -> Option<bool> {
         // `#![feature(rustc_attrs)]` is an inner attribute of the crate root, the first file
         // read; a mention anywhere in that text keeps the crate on the wide side.
@@ -709,22 +795,30 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         names::written_module::<&'n str, _>(self, module, n)
     }
 
+    fn module_origin(self, module: ItemKey) -> Option<ModuleOrigin> {
+        self.chain(module)?;
+        Some(if self.anonymous(module) { ModuleOrigin::AnonBlock } else { ModuleOrigin::Named })
+    }
+
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         Names::traits_in_scope(self, module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        Names::traits_exported(self, module, alloc)
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
+        Names::traits_exported_for(self, target, caller, alloc)
     }
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
         let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(Names::crate_of(self, owner)?);
-        c.tables.enums.get(&owner).map(|vs| VariantRows::Solved(&vs[..]))
+        c.tables.enums.get(&owner).map(|vs| VariantRows::Solved(vs.as_slice()))
     }
 
     fn variant_of(self, variant: ItemKey) -> Option<(ItemKey, u32)> {
         let c = Names::crate_of(self, variant)?;
-        self.krate(c).tables.enums.iter().find_map(|(e, vs)| vs.iter().position(|v| v.key == variant).map(|i| (*e, i as u32)))
+        self.krate(c).tables.enums.iter().filter_map(|(e, vs)| {
+            let index = vs.iter().position(|v| v.key == variant)?;
+            Some((*e, u32::try_from(index).ok()?))
+        }).min()
     }
 
     fn has_text(self, key: ItemKey) -> bool {
@@ -754,12 +848,12 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn file_paths(self, krate: usize, file: u32) -> Option<FilePaths<'n>> {
-        let row = self.crates().get(krate)?.files.get(file as usize)?;
+        let row = self.crates().get(krate)?.files.get(usize::try_from(file).ok()?)?;
         Some(FilePaths { package: row.package, shown: row.shown })
     }
 
     fn file_text(self, krate: usize, file: u32) -> Option<&'n str> {
-        self.crates().get(krate)?.files.get(file as usize).map(|f| f.text)
+        self.crates().get(krate)?.files.get(usize::try_from(file).ok()?).map(|f| f.text)
     }
 
     fn member_beginning(self, krate: usize, item: blaze_typeck::ItemKey) -> Result<Option<ItemKey>, crate::seam::PositionGap> {
@@ -776,18 +870,26 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         let c = self.crates().get(krate).ok_or(PositionGap::NoItem)?;
         let holds = |detail| matches!(detail, ItemDetail::Fn { body_holds_items: true }
             | ItemDetail::Const { body_holds_items: true } | ItemDetail::Static { body_holds_items: true });
-        for (lib, _, place) in self.items(krate) {
-            let (_, outline) = self.outline_at(krate, place.at).ok_or(PositionGap::NoItem)?;
-            if holds(outline.item(place.item).detail) {
-                visit(lib)?;
+        // Neither the texts nor the members table has a stable traversal order.
+        blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            let alloc = scratch.handle();
+            let mut keys = Covariant::new(Vec::new(), alloc);
+            for (lib, _, place) in self.items(krate) {
+                let (_, outline) = self.outline_at(krate, place.at).ok_or(PositionGap::NoItem)?;
+                if holds(outline.item(place.item).detail) {
+                    with alloc = alloc { keys.push(lib) };
+                }
             }
-        }
-        for members in c.tables.members.values() {
-            for member in members.iter().filter(|m| holds(m.detail)) {
-                visit(member.key)?;
+            for members in c.tables.members.values() {
+                with alloc = alloc { keys.extend_from_iter(members.iter().filter(|m| holds(m.detail)).map(|m| m.key)) };
             }
-        }
-        Ok(())
+            keys.sort_unstable();
+            for &key in keys.iter() {
+                visit(key)?;
+            }
+            Ok(())
+        })
     }
 
     fn expansion_text(self, krate: usize, call: ItemKey) -> Option<&'n str> {
@@ -802,7 +904,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         let view = blaze_scope::expansion_origins::OriginsView::open(bytes).map_err(|error| Unmapped::Origins { call, error })?;
         let (text, outline) = self.outline_at(krate, view.text).ok_or(Unmapped::NoText { call })?;
         let shown = match view.text {
-            blaze_scope::resolve::At::File(i) => c.files.get(i as usize).map(|f| f.shown).ok_or(Unmapped::NoText { call })?,
+            blaze_scope::resolve::At::File(i) => usize::try_from(i).ok().and_then(|index| c.files.get(index)).map(|f| f.shown).ok_or(Unmapped::NoText { call })?,
             // An expansion's text has no file: it prints as its crate, as texts.rs `Row::shown`.
             blaze_scope::resolve::At::Expansion(_) => c.name,
         };
@@ -892,7 +994,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             return None;
         }
         let c = Names::crate_of(self, member)?;
-        self.krate(c).tables.members.iter().find_map(|(owner, ms)| ms.iter().find(|m| m.key == member).and_then(|m| m.name.map(|n| (*owner, n))))
+        self.krate(c).tables.members.iter().filter_map(|(owner, ms)| ms.iter().find(|m| m.key == member).and_then(|m| m.name.map(|n| (*owner, n)))).min()
     }
 
     fn each_impl(self, krate: usize, each: &mut dyn FnMut(ImplAt<'n>)) {
@@ -920,12 +1022,19 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn macro_body_of(self, module: ItemKey, written: Written<'_, &str>) -> Result<Option<MacroBody<'n>>, PathError> {
-        // The walk's scratch is a task frame of its own, given back when the path is found.
+        Ok(self.macro_at(module, written)?.src.map(|s| s.body))
+    }
+
+    fn body_cut(self, module: ItemKey, body: ItemKey) -> Option<u32> {
+        self.scope(module)?.mark(body)
+    }
+
+    fn body_macro_at(self, module: ItemKey, cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
             let scratch = blaze_own::Erased::new(frame);
-            self.item_at(module, Namespace::Macros, written, scratch.handle())
+            self.macro_at_cut(module, written, cut, scratch.handle())
         })?;
-        Ok(found.macro_src.map(|s| s.body))
+        Ok(MacroAt::solved(self, found))
     }
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
@@ -933,8 +1042,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             let scratch = blaze_own::Erased::new(frame);
             self.item_at(module, Namespace::Macros, written, scratch.handle())
         })?;
-        let owner: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(found.krate);
-        Ok(MacroAt { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition })
+        Ok(MacroAt::solved(self, found))
     }
 
     fn module_path(self, module: ItemKey) -> Option<&'n str> {
@@ -1004,11 +1112,15 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
 
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>> {
         let scope = &self.krate(Names::crate_of(self, module)?).done.get(&module)?.scope;
-        Some(scope.get(ns, name).copied())
+        Some(scope.as_ref().get(ns, name).copied())
     }
 
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool {
-        self.lookup(module, ns, name).is_some()
+        match self.try_lookup(module, ns, name) {
+            Ok(found) => found.is_some(),
+            // Leave the item unplaced. A path to it will be refused by LocalKind::unplaced.
+            Err(_) => false,
+        }
     }
 
     fn key_beginning(self, first: [u8; 16]) -> Option<ItemKey> {
@@ -1139,7 +1251,9 @@ impl<'n> Log<'n> {
         } else {
             // Keep the first changed file even if secondary errors filled the log.
             if error.stale_file().is_some() && !errors.iter().any(|e| e.stale_file().is_some()) {
-                errors[MOST_ERRORS - 1] = error;
+                if let Some(last) = errors.as_mut_slice().last_mut() {
+                    *last = error;
+                }
             }
             self.dropped.set(self.dropped.get().saturating_add(1));
         }
@@ -1147,7 +1261,10 @@ impl<'n> Log<'n> {
 
     /// The errors kept, in the order met.
     pub fn errors(&self) -> Ref<'_, Vec<SourceError<'n>>> {
-        Ref::map(self.errors.borrow(), |errors| &**errors)
+        fn entries<'r, 'src>(errors: &'r Covariant<'src, Vec<SourceError<'src>>>) -> &'r Vec<SourceError<'src>> {
+            errors
+        }
+        Ref::map(self.errors.borrow(), entries)
     }
 
     /// How many errors past [`MOST_ERRORS`] were met and not kept.
@@ -1185,6 +1302,11 @@ pub trait Load<'n> {
     /// store reads of one record per marks request (D149 piece I4, F4; rule 77), the second past
     /// the items memo that had the text already.
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>>;
+    /// The call-site header alone. Split stores can answer from the directory without
+    /// opening a payload. A served expansion with no origins is distinct from a missing call.
+    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
+        Some(self.expansion(krate, call)?.origins.map(|(header, _)| header))
+    }
     /// The current FileItems snapshot. Text-backed sources produce it once per file.
     #[expect(clippy::too_many_arguments, reason = "a file snapshot's identity, syntax and allocator")]
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: blaze_id::ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
@@ -1282,7 +1404,7 @@ impl<'n> Records<'n> {
                     }
                 }
             };
-            let expected = self.keys[krate];
+            let expected = *self.keys.get(krate)?;
             if proof.key() != expected {
                 self.log.put(SourceError::NamesOwner { krate, name: self.log.name(krate), expected, found: proof.key() });
                 return None;
@@ -1345,7 +1467,7 @@ impl<'n, 's> World<&'s str> for Records<'n> {
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
         let index = self.items.crate_of(ItemKey(krate.0))?;
-        if self.keys[index] != krate {
+        if *self.keys.get(index)? != krate {
             return None;
         }
         Some(self.names_of(index)?.crate_root())
@@ -1554,7 +1676,7 @@ pub struct Records<'n> {
     /// Per-crate `#![blaze::...]` extension flags detected once from file 0 (`Records::blaze_extensions`),
     /// avoiding repeated full scans of crate root files on every lowered item head. A root that
     /// did not read is not kept.
-    extensions: BoundedMemo<'n, usize, parser::Extensions>,
+    extensions: BoundedMemo<'n, usize, (parser::Extensions, parser::VerificationEnabled)>,
     /// Per-crate written-local item start cache (`local_position::in_source`), built lazily once
     /// per crate on the first written-local source-position lookup so repeated publications do
     /// not rescan every enclosing body in the crate.
@@ -1562,6 +1684,10 @@ pub struct Records<'n> {
     /// Each member's current text borrows this reader's checked file snapshot.
     position_members: RefCell<HashMap<ItemKey, HashMap<ItemKey, MemberOf<'n>, Alloc<'n>>, Alloc<'n>>>,
     position_lines: RefCell<HashMap<(usize, u32), PositionLines<Alloc<'n>>, Alloc<'n>>>,
+    /// Per-(crate, file) source-domain digest (`blaze_scope::resolve::file_id`) memoized by
+    /// borrowed snapshot slice identity so repeated `code_id_of` evaluations over one `Records`
+    /// reader hash each linked source file at most once.
+    code_file_ids: RefCell<HashMap<(usize, u32), (&'n str, blaze_id::ContentId), Alloc<'n>>>,
     /// The allocator the records were opened with, the caller's: a walk's and a digest's
     /// scratch too.
     alloc: Alloc<'n>,
@@ -1573,19 +1699,19 @@ type FrozenStarts = HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, blaze
 
 /// Store only line starts and the extra bytes of multi-byte characters.
 /// Even a single generated line with many positions needs just one scan.
-struct PositionLines<A: core::alloc::Allocator> {
+struct PositionLines<A: core::alloc::Allocator + Copy> {
     lines: super::inspect::LineIndex<A>,
-    continuation: blaze_own::Vec<usize, A>,
+    continuation: crate::guarded::SharedVec<usize, A>,
 }
 
 impl<A: core::alloc::Allocator + Copy> PositionLines<A> {
     fn new(text: &str, alloc: A) -> Self {
         let lines = super::inspect::LineIndex::new(text, alloc);
-        let mut continuation = blaze_own::Vec::new_in(alloc);
+        let mut continuation = crate::guarded::SharedVec::new_in(alloc);
         if !text.is_ascii() {
             for (i, byte) in text.bytes().enumerate() {
                 if byte & 0xc0 == 0x80 {
-                    continuation.push(i);
+                    continuation.push_in(i);
                 }
             }
         }
@@ -1599,7 +1725,7 @@ impl<A: core::alloc::Allocator + Copy> PositionLines<A> {
             return Err(PastText);
         }
         let line = self.lines.starts.partition_point(|&start| start <= byte);
-        let start = self.lines.starts[line - 1];
+        let start = *self.lines.starts.get(line.checked_sub(1).ok_or(PastText)?).ok_or(PastText)?;
         let extra = |at| self.continuation.partition_point(|&i| i < at);
         let column = byte - start - (extra(byte) - extra(start)) + 1;
         Ok((u32::try_from(line).map_err(|_| PastText)?, u32::try_from(column).map_err(|_| PastText)?))
@@ -1650,7 +1776,11 @@ impl SharedLocalStarts {
                 let first = errors.iter().find(|e| e.stale_file().is_some()).or_else(|| errors.first());
                 let cause = first.map(|e| match e {
                     SourceError::Items { krate, error, .. } => ScanCause::Items(*krate, error.clone()),
-                    other => ScanCause::Diagnostic(blaze_own::format_in!(self.alloc, "{other}")),
+                    other => {
+                        let mut message = blaze_own::String::new_in(self.alloc);
+                        blaze_own::text::format_into(&mut message, format_args!("{other}"));
+                        ScanCause::Diagnostic(message)
+                    }
                 });
                 (gap, cause)
             })?;
@@ -1663,7 +1793,7 @@ impl SharedLocalStarts {
         match starts {
             Ok(map) => map.get(&wanted).copied().flatten().ok_or(PositionGap::NoItem),
             Err((gap, cause)) => {
-                if let Some(cause) = cause && records.log.is_empty() {
+                if let Some(cause) = cause.as_ref().filter(|_| records.log.is_empty()) {
                     records.log.put(match cause {
                         ScanCause::Items(index, error) => SourceError::Items {
                             krate: *index, name: records.log.name(*index), error: error.clone(),
@@ -1774,7 +1904,7 @@ impl<'n> Records<'n> {
                 h.update(&[u8::from(proc_macro)]);
                 // Same inventory as the member group's SharedAnyFilter.
                 // Host-only macro dependencies have no target impl table.
-                if let Some(tables) = tables && super::linked::links_unit(i == 0, proc_macro) {
+                if let Some(tables) = tables.filter(|_| super::linked::links_unit(i == 0, proc_macro)) {
                     let id = match tables.content_id(*key) {
                         Ok(id) => id,
                         Err(unavailable) => {
@@ -1822,14 +1952,13 @@ impl<'n> Records<'n> {
     pub fn new(keys: &'n [CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'n>) -> Records<'n> {
         let origin_parts: ARc<'n, OriginParts<'n>> = ARc::new_in(RefCell::new(Covariant::new(Map::new(), alloc)), alloc);
         let bump = frame.alloc(Erased::new(frame)).bump();
-        let mut slots = blaze_own::Vec::with_capacity_in(keys.len(), bump);
-        slots.resize_with(keys.len(), CrateSlot::default);
+        let slots = frame.alloc_slice_from_iter(keys.iter().map(|_| CrateSlot::default()));
         Records {
             trait_headers: RefCell::new(HashMap::new_in(bump.alloc())),
             method_views: Cell::new(None),
             method_views_active: Cell::new(false),
             view_langs: Cell::new(None),
-            slots: slots.into_bump_slice(),
+            slots,
             scopes: RefCell::new(HashMap::new_in(bump.alloc())),
             enums: RefCell::new(HashMap::new_in(bump.alloc())),
             names_decoded: Cell::new(Decoded::default()),
@@ -1858,6 +1987,7 @@ impl<'n> Records<'n> {
             local_starts: RefCell::new(Covariant::new(Map::new(), alloc)),
             position_members: RefCell::new(HashMap::new_in(bump.alloc())),
             position_lines: RefCell::new(HashMap::new_in(bump.alloc())),
+            code_file_ids: RefCell::new(HashMap::new_in(bump.alloc())),
             alloc,
         }
     }
@@ -1938,7 +2068,10 @@ impl<'n> Records<'n> {
                     Ok(None) => {}
                 }
                 let errors = self.log.errors();
-                core::fmt::Display::fmt(&errors[self.index], f)
+                match errors.as_slice().get(self.index) {
+                    Some(error) => core::fmt::Display::fmt(error, f),
+                    None => write!(f, "missing source error at index {}", self.index),
+                }
             }
         }
         // The loader and later lookups may append even while the caller holds
@@ -1950,10 +2083,10 @@ impl<'n> Records<'n> {
                 return None;
             }
             let index = errors.iter().position(|error| error.stale_file().is_some()).unwrap_or(0);
-            (index, errors[index].stale_file())
+            (index, errors.as_slice().get(index)?.stale_file())
         };
         let path = stale.map(|(krate, file)| {
-            let missing = || ItemsRecordError::Short { what: "a file row", at: file as usize };
+            let missing = || ItemsRecordError::Short { what: "a file row", at: usize::try_from(file).unwrap_or(usize::MAX) };
             let row = self.items_of(krate).ok_or_else(missing)?.file_surface(file)?.ok_or_else(missing)?;
             Ok(row.shown)
         }).transpose();
@@ -2034,6 +2167,20 @@ impl<'n> Records<'n> {
         names::path_in(&logged, module, ns, written, &mut self.scratch.borrow_mut())
     }
 
+    /// Complete a logged or unlogged macro walk from the same defining item.
+    pub(super) fn resolved_macro(&'n self, module: ItemKey, len: usize, found: Resolved) -> Result<MacroAt<'n>, PathError> {
+        let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
+        let unread = || PathError { module, at: len.saturating_sub(1), why: Why::NotRead { module: def.key, layer: Unheld::Step } };
+        let krate = self.items.crate_of(def.key).ok_or_else(unread)?;
+        // No record: the loader filed `NoRecord`; the path is then one into a crate not read.
+        let record = self.items_of(krate).ok_or_else(unread)?;
+        let src = self.items.macro_src(def.key).map_err(|error| {
+            self.log.put(SourceError::Items { krate, name: self.log.name(krate), error });
+            unread()
+        })?;
+        Ok(MacroAt { krate, def, src, crate_key: record.key(), proc_key: record.proc_key(), edition: record.edition() })
+    }
+
     /// [`NamesSource::written_module`] with every cell consulted put in `sink`.
     pub fn written_module_logged(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, n: u8) -> Result<ItemKey, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
@@ -2046,10 +2193,10 @@ impl<'n> Records<'n> {
         names::traits_in_scope::<&'n str, _>(&logged, module, alloc)
     }
 
-    /// [`NamesSource::traits_exported`] with every cell consulted put in `sink`.
-    pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
+    /// [`NamesSource::traits_exported_for`] with every cell consulted put in `sink`.
+    pub fn traits_exported_for_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
-        names::traits_exported::<&'n str, _>(&logged, module, alloc)
+        names::traits_exported_for::<&'n str, _>(&logged, target, caller, alloc)
     }
 
     /// What was opened and decoded so far.
@@ -2080,17 +2227,28 @@ impl<'n> Records<'n> {
         self.items_of(krate)
     }
 
+    fn code_file_id(&self, krate: usize, file: u32, text: &'n str) -> blaze_id::ContentId {
+        if let Some(&(cached_text, id)) = self.code_file_ids.borrow().get(&(krate, file)) {
+            if core::ptr::eq(cached_text, text) {
+                return id;
+            }
+        }
+        let id = blaze_scope::resolve::file_id(text);
+        self.code_file_ids.borrow_mut().insert((krate, file), (text, id));
+        id
+    }
+
     /// Crate `krate`'s verified `NamesRecord`, opened in O(1) from the loader's proof.
     pub fn names_record(&'n self, krate: usize) -> Option<NamesRecord<'n>> {
         self.names_of(krate).copied()
     }
 
     /// An items record's answer, its error filed.
-    fn read<T>(&self, krate: usize, answer: Result<T, ItemsRecordError>) -> Option<T> {
+    fn read<T>(&self, krate: usize, answer: Result<T, impl Into<ItemsRecordError>>) -> Option<T> {
         match answer {
             Ok(t) => Some(t),
             Err(error) => {
-                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error });
+                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: error.into() });
                 None
             }
         }
@@ -2138,7 +2296,7 @@ impl<'n> Records<'n> {
     /// filed: not kept, so each asker meets it and files it again (shared-memo.md).
     fn find_beginning(&'n self, first: [u8; 16]) -> Result<Option<ItemKey>, Voided> {
         let mut whole = [0u8; 32];
-        whole[..16].copy_from_slice(&first);
+        whole.get_mut(..first.len()).ok_or(Voided)?.copy_from_slice(&first);
         let Some(krate) = self.items.crate_of(ItemKey(blaze_id::ContentId(whole))) else {
             return Ok(None);
         };
@@ -2287,9 +2445,7 @@ pub const MOST_OUTLINES: usize = 4096;
 
 /// A library key's first 16 bytes: what `keys::checker_of` keeps of it.
 fn first_16(key: ItemKey) -> [u8; 16] {
-    let mut first = [0u8; 16];
-    first.copy_from_slice(&key.0.0[..16]);
-    first
+    key.0.fingerprint().0.to_le_bytes()
 }
 
 /// [`Records::find_beginning`] could not answer: its error is filed in the log by the asker
@@ -2307,6 +2463,75 @@ enum Beginning {
 }
 
 impl<'n> NamesSource<'n> for &'n Records<'n> {
+    fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        use IncompleteReason as Reason;
+        let assemble = || {
+            let record = self.items_of(krate).ok_or(Reason::MissingRecord)?;
+            if self.crate_key(krate) != Some(record.key()) {
+                return Err(Reason::WrongCrateKey);
+            }
+            let name = self.read(krate, record.name()).ok_or(Reason::UnreadableName)?;
+            let inventory = record.code_inventory_checked(alloc)?;
+
+            // Body-only edits can reuse the items section. FileItems' id is
+            // in a different domain, so memoize the current source slice's id.
+            let mut files = GuardedVec::new_in(alloc);
+            files.reserve(record.files());
+            for i in 0..record.files() {
+                let file = u32::try_from(i).map_err(|_| Reason::FileIndexOverflow)?;
+                let package = self.file_paths(krate, file).ok_or(Reason::MissingFilePath)?.package.as_str();
+                let text = self.file_text(krate, file).ok_or(Reason::MissingFileText)?;
+                files.push(CodeFile { package, id: self.code_file_id(krate, file, text) });
+            }
+            let mut macros = GuardedVec::new_in(alloc);
+            macros.reserve(record.macros());
+            for i in 0..record.macros() {
+                let row = self.read(krate, record.macro_at(i)).flatten().ok_or(Reason::UnreadableMacro)?;
+                let definition = self.read(krate, self.items.macro_src(row.key)).flatten()
+                    .ok_or(Reason::MissingMacroSource(row.key))?;
+                macros.push((row.key, definition));
+            }
+
+            // Walk the sorted member index once. Generated members have
+            // separate text but use their container's host call site.
+            let mut bodies = GuardedVec::new_in(alloc);
+            bodies.reserve(record.items());
+            let mut cursor = 0;
+            for i in 0..record.items() {
+                let row = self.read(krate, record.item_at(i)).flatten().ok_or(Reason::UnreadableItem)?;
+                if !scans_body(row.kind) {
+                    continue;
+                }
+                let span = row.text.ok_or(Reason::MissingItemSpan(row.key))?;
+                let text = self.span_now(krate, span).ok_or(Reason::MissingItemText(row.key))?;
+                bodies.push(CodeBody { owner: row.key, module: row.module, key: row.key, text });
+                let members = self.read(krate, record.members_for_item(&mut cursor, row.key))
+                    .ok_or(Reason::UnreadableMemberRange(row.key))?;
+                let Some(members) = members else { continue };
+                for member in members.iter() {
+                    let member = self.read(krate, member).ok_or(Reason::UnreadableMember(row.key))?;
+                    if member.written_by.is_some() {
+                        let (_, text) = self.member_now(krate, row.key, &member)
+                            .ok_or(Reason::MissingMemberText(member.key))?;
+                        bodies.push(CodeBody { owner: row.key, module: row.module, key: member.key, text });
+                    }
+                }
+            }
+            Ok(inventory.into_unit(name, record.proc_key(), files, macros, bodies))
+        };
+        match assemble() {
+            Ok(unit) => Inventory::Complete(unit),
+            Err(reason) => Inventory::Unavailable(reason),
+        }
+    }
+
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        Some(self.alloc)
+    }
+
     fn obligation_records(self) -> Option<&'n Records<'n>> {
         Some(self)
     }
@@ -2379,9 +2604,9 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         Some(self.names_of(krate)?.crate_root().has_feature(name))
     }
 
-    fn blaze_extensions(self, krate: usize) -> parser::Extensions {
+    fn blaze_syntax(self, krate: usize) -> (parser::Extensions, parser::VerificationEnabled) {
         if krate >= self.keys.len() {
-            return parser::Extensions::NONE;
+            return (parser::Extensions::NONE, parser::VerificationEnabled::Disabled);
         }
         if let Some(found) = self.extensions.get(&krate) {
             return found;
@@ -2393,14 +2618,17 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // The read is outside the memo: a root that did not read files its error here and is not
         // kept as "default extensions only" for every later asker.
         let Some(text) = self.file_text(krate, 0) else {
-            return defaults;
+            return (defaults, parser::VerificationEnabled::Disabled);
         };
         // Pure by type: it captures only the unit's defaults and the root's text.
-        match self.extensions.get_or_compute(krate, move |_: &usize| defaults.with(blaze_zir::detect_blaze_extensions(text))) {
+        match self.extensions.get_or_compute(krate, move |_: &usize| {
+            let (written, verification) = blaze_zir::syntax_settings(text);
+            (defaults.with(written), verification)
+        }) {
             Ok(found) => found,
             Err(()) => {
                 self.gap("a crate's `#![blaze::...]` extensions: the extensions memo is past its bound or its allocator refused", None);
-                parser::Extensions::NONE
+                (parser::Extensions::NONE, parser::VerificationEnabled::Disabled)
             }
         }
     }
@@ -2444,6 +2672,19 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         Some(found)
     }
 
+    fn library_macros(self, krate: usize) -> bool {
+        // Records have no sysroot slots. Require the defining library's own
+        // language item as well as its name, including for renamed imports.
+        let Some(record) = self.items_of(krate) else { return false };
+        let lang = match self.read(krate, record.name()) {
+            Some("core") => "sized",
+            Some("alloc") => "owned_box",
+            Some("std") => "start",
+            Some(_) | None => return false,
+        };
+        matches!(self.read(krate, record.lang(lang)), Some(Some(_)))
+    }
+
     fn may_write_incoherent(self, krate: usize) -> Option<bool> {
         Some(self.items_of(krate)?.may_write_incoherent())
     }
@@ -2464,8 +2705,14 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         names::traits_in_scope::<&'n str, _>(self, module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        names::traits_exported::<&'n str, _>(self, module, alloc)
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
+        names::traits_exported_for::<&'n str, _>(self, target, caller, alloc)
+    }
+
+    fn module_origin(self, module: ItemKey) -> Option<ModuleOrigin> {
+        let record = self.names_for_key(module)?;
+        record.chain(module)?;
+        Some(if record.anonymous(module) { ModuleOrigin::AnonBlock } else { ModuleOrigin::Named })
     }
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
@@ -2547,7 +2794,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         match self.read(krate, record.file_surface(file))? {
             Some(row) => Some(FilePaths { package: row.path, shown: row.shown }),
             None => {
-                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: ItemsRecordError::Short { what: "a file row", at: file as usize } });
+                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: ItemsRecordError::Short { what: "a file row", at: usize::try_from(file).unwrap_or(usize::MAX) } });
                 None
             }
         }
@@ -2691,13 +2938,13 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // The call part alone (`CallView::open`: its fixed words, no column), which the
         // expansion's record keeps: the parts the text's read brought (`Loader`'s
         // `LoadItems::expansion`), peeked as `text_marks` peeks them; a call whose text was not
-        // read here is one loader read.
+        // read here needs only its directory entry, even for a chain of nested calls.
         let kept = self.origin_parts.borrow().get().0.get(&(krate, call)).copied();
-        let parts = match kept {
-            Some(parts) => parts,
-            None => self.load.expansion(krate, call)?.origins,
+        let header = match kept {
+            Some(parts) => parts.map(|(header, _)| header),
+            None => self.load.expansion_call_part(krate, call)?,
         };
-        let Some((call_part, _)) = parts else {
+        let Some(call_part) = header else {
             self.gap("`call_text`: the loader holds no origins for the expansion", Some(call));
             return None;
         };
@@ -2787,7 +3034,10 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             // Only a fn or a static can be a foreign item: its items row's `foreign` field
             // (`Records::block_abi`), which needs no text read.
             ItemKind::Function | ItemKind::Static => self.block_abi(key),
-            _ => Some(None),
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::TraitAlias
+            | ItemKind::Impl | ItemKind::Const | ItemKind::TypeAlias | ItemKind::Macro2
+            | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+            | ItemKind::Field | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => Some(None),
         }
     }
 
@@ -2811,11 +3061,12 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn in_sans_io_scope(self, key: ItemKey, module: ItemKey) -> bool {
-        if let Some(krate) = self.items.crate_of(key)
-            && let Some(record) = self.items_of(krate)
-            && let Some(Some(row)) = self.read(krate, record.identity(key))
-        {
-            return row.sans_io;
+        if let Some(krate) = self.items.crate_of(key) {
+            if let Some(record) = self.items_of(krate) {
+                if let Some(Some(row)) = self.read(krate, record.identity(key)) {
+                    return row.sans_io;
+                }
+            }
         }
         let Some(krate) = self.items.crate_of(module) else { return false };
         let Some(record) = self.items_of(krate) else { return false };
@@ -3007,17 +3258,19 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = self.walk(module, Namespace::Macros, written)?;
-        let len = written.segments.len();
-        let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
-        let unread = || PathError { module, at: len.saturating_sub(1), why: Why::NotRead { module: def.key, layer: Unheld::Step } };
-        let krate = self.items.crate_of(def.key).ok_or_else(unread)?;
-        // No record: the loader filed `NoRecord`; the path is then one into a crate not read.
-        let record = self.items_of(krate).ok_or_else(unread)?;
-        let src = self.items.macro_src(def.key).map_err(|error| {
-            self.log.put(SourceError::Items { krate, name: self.log.name(krate), error });
-            unread()
+        self.resolved_macro(module, written.segments.len(), found)
+    }
+
+    fn body_cut(self, module: ItemKey, body: ItemKey) -> Option<u32> {
+        self.scope_of(module)?.mark(body)
+    }
+
+    fn body_macro_at(self, module: ItemKey, cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            names::body_macro_path(self, module, cut, written, scratch.handle())
         })?;
-        Ok(MacroAt { krate, def, src, crate_key: record.key(), proc_key: record.proc_key(), edition: record.edition() })
+        self.resolved_macro(module, written.segments.len(), found)
     }
 
     fn module_path(self, module: ItemKey) -> Option<&'n str> {
@@ -3146,7 +3399,11 @@ mod tests {
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
     use bstd::mem::Frame;
 
-    use super::*;
+    use super::{
+        Decoded, Erased, ItemKey, ItemsRecordError, Load, LoadedExpansion, Log, MOST_ERRORS,
+        ModuleOrigin, NamesSource, Namespace, PackagePath, PathError, PositionLines, Records,
+        SourceError, Why, World, Written,
+    };
 
     const LIB_SRC: &str = "#![no_core]\npub struct Alpha;\n";
     const PM_SRC: &str = "#![no_core]\npub struct Beta;\n";
@@ -3215,8 +3472,66 @@ mod tests {
     }
 
     #[test]
+    fn declaration_marks_and_module_origins_survive_the_names_record() {
+        struct Source;
+        impl<'a> SourceTexts<'a> for Source {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                (path == "/lib.rs").then_some(
+                    "#![no_core]\nmod __blaze_block_0 { pub trait Open {} trait Hidden {} }\nfn early() { late!() }\nmacro_rules! late { () => { 1 } }\n",
+                )
+            }
+        }
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "source test");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let keys = [CrateItemKey(ContentId::of("front2 declaration marks", b"lib"))];
+        let inputs = [CrateInput {
+            name: "lib",
+            key: keys[0],
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        }];
+        let solved = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &Source, &blaze_scope::task::Serial, bump), "solve");
+        let root = solved.root(0);
+        let names = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]), "names"), bump);
+        let load = FastLoad {
+            names_bytes: &[names], proofs: &[], items_bytes: &[], proc_macros: &[], use_fast: false,
+            names_calls: Cell::new(0), items_calls: Cell::new(0),
+        };
+        let log = frame.alloc(Log::new(&["lib"], alloc));
+        let records = frame.alloc(Records::new(&keys, &load, log, &frame, alloc));
+        fn inspect<'n, S: NamesSource<'n>>(source: S, root: ItemKey, alloc: Alloc<'_>) {
+            let lookup = |ns, name| {
+                let segments = [name];
+                let path = Written { kind: blaze_surface::PathKind::SelfMod, segments: &segments };
+                let binding = crate::must_ok(source.walk(root, ns, path), "direct binding");
+                crate::must_some(binding.whole(1), "complete").key
+            };
+            let child = lookup(Namespace::Types, "__blaze_block_0");
+            assert_eq!(source.module_origin(child), Some(ModuleOrigin::Named));
+            assert_eq!(crate::must_ok(source.traits_exported_for(child, root, alloc), "caller").len(), 1);
+            assert_eq!(crate::must_ok(source.traits_exported_for(child, child, alloc), "local").len(), 2);
+            let cut = source.body_cut(root, lookup(Namespace::Values, "early"));
+            assert_eq!(cut, Some(0));
+            let path = Written { kind: blaze_surface::PathKind::Plain, segments: &["late"] };
+            assert!(source.walk(root, Namespace::Macros, path).is_ok());
+            assert!(matches!(source.body_macro_at(root, cut, path), Err(PathError { why: Why::NotFound, .. })));
+        }
+        inspect(&solved, root, alloc);
+        inspect(&*records, root, alloc);
+        assert!(log.errors().is_empty());
+    }
+
+    #[test]
     fn trait_headers_memoize_nested_scans_including_absence() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("reader");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "reader");
         let erased = Erased::new(&frame);
         let alloc = erased.bump().alloc();
         let load = FastLoad {
@@ -3244,8 +3559,8 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let keys = [CrateItemKey(ContentId::of("solver test", b"lib"))];
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        let tables = finish_impl_tables::<Alloc<'_>>(keys[0], &[], g).expect("empty impls");
-        shelf.put(keys[0], &tables.records).expect("shelf");
+        let tables = crate::must_ok(finish_impl_tables::<Alloc<'_>>(keys[0], &[], g), "empty impls");
+        crate::must_ok(shelf.put(keys[0], &tables.records), "shelf");
         let mut previous = None;
         for items in [b"before".as_slice(), b"after".as_slice()] {
             // Same crate key and shelf across edits, fresh group each time.
@@ -3256,7 +3571,7 @@ mod tests {
                 names_calls: Cell::new(0), items_calls: Cell::new(0),
             };
             for stretch in 0..3 {
-                let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("stretch");
+                let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "stretch");
                 let view = &*frame.alloc(TableSet::lent(&shelf, g));
                 let log = frame.alloc(Log::new(&["lib"], g));
                 let records = frame.alloc(Records::new(&keys, &load, log, &frame, g));
@@ -3267,9 +3582,9 @@ mod tests {
                     assert!(group.get().is_none());
                     continue;
                 }
-                let digest = records.solver_snapshot(Some(view)).expect("complete snapshot");
+                let digest = crate::must_some(records.solver_snapshot(Some(view)), "complete snapshot");
                 if stretch == 1 {
-                    let id = records.content_id(0).expect("memoized record identity");
+                    let id = crate::must_some(records.content_id(0), "memoized record identity");
                     assert_eq!(records.content_id(0), Some(id));
                 }
                 assert_eq!(group.get(), Some(&Some(digest)));
@@ -3277,7 +3592,7 @@ mod tests {
                 records.plant_no_impls(0);
                 assert_eq!(records.solver_snapshot(Some(view)), None);
             }
-            let current = group.into_inner().expect("initialized").expect("complete snapshot");
+            let current = crate::must_some(crate::must_some(group.into_inner(), "initialized"), "complete snapshot");
             assert_ne!(previous, Some(current));
             previous = Some(current);
         }
@@ -3297,7 +3612,7 @@ mod tests {
         }
 
         let g = blaze_own::testing::heap().alloc();
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "test frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let inputs = [CrateInput {
@@ -3312,8 +3627,8 @@ mod tests {
             cfg: &[],
             script: None,
         }];
-        let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump).expect("outline Alpha");
-        let bytes = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode Alpha"), bump);
+        let solved = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump), "outline Alpha");
+        let bytes = aligned(&crate::must_ok(items_record::encode(&solved.crates()[0], g), "encode Alpha"), bump);
         let changed = Changed(bytes);
         let keys = [inputs[0].key];
         let log = frame.alloc(Log::new(&["lib"], bump.alloc()));
@@ -3323,27 +3638,27 @@ mod tests {
             log.put(SourceError::Gap { question: "earlier lookup", key: None });
         }
         {
-            let first = records.first_failure().expect("earliest lookup before a stale file");
+            let first = crate::must_some(records.first_failure(), "earliest lookup before a stale file");
             // A retained diagnostic must not keep the log borrowed. This
             // lookup replaces the last row of the full log with a stale file.
             assert!(records.current_file(0, 0).is_none());
-            assert!(blaze_own::format_in!(g, "{first}").contains("earlier lookup"));
+            assert!(crate::format_covariant(g, format_args!("{first}")).contains("earlier lookup"));
         }
         let Err(ItemsRecordError::Stale { file: Some(0), saw, found, .. }) = records.try_file_now(0, 0) else {
             panic!("Alpha's file now declares Beta");
         };
         assert_ne!(saw, found);
         assert_eq!(log.stale_files(), 1);
-        let why = records.first_failure().expect("the changed file outlives the log bound");
-        let message = blaze_own::format_in!(g, "{why}");
+        let why = crate::must_some(records.first_failure(), "the changed file outlives the log bound");
+        let message = crate::format_covariant(g, format_args!("{why}"));
         assert!(message.contains("0/lib/lib.rs"));
-        assert!(message.contains(blaze_own::format_in!(g, "expected {saw:x}, observed {found:x}").as_str()));
+        assert!(message.contains(crate::format_covariant(g, format_args!("expected {saw:x}, observed {found:x}")).as_str()));
     }
 
     #[test]
     fn names_verified_and_proc_macro_fast_paths_skip_recheck_and_items_open() {
         let g = blaze_own::testing::heap().alloc();
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "test frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let plain = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
@@ -3374,14 +3689,16 @@ mod tests {
                 script: None,
             },
         ];
-        let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump)
-            .expect("solve test crates");
-        let n0 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]).expect("encode n0"), bump);
-        let n1 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[1]).expect("encode n1"), bump);
-        let i0 = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode i0"), bump);
-        let i1 = aligned(&items_record::encode(&solved.crates()[1], g).expect("encode i1"), bump);
-        let p0 = Verified::check(n0).expect("verify n0");
-        let p1 = Verified::check(n1).expect("verify n1");
+        let solved = crate::must_ok(
+            resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump),
+            "solve test crates",
+        );
+        let n0 = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]), "encode n0"), bump);
+        let n1 = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[1]), "encode n1"), bump);
+        let i0 = aligned(&crate::must_ok(items_record::encode(&solved.crates()[0], g), "encode i0"), bump);
+        let i1 = aligned(&crate::must_ok(items_record::encode(&solved.crates()[1], g), "encode i1"), bump);
+        let p0 = crate::must_ok(Verified::check(n0), "verify n0");
+        let p1 = crate::must_ok(Verified::check(n1), "verify n1");
         let keys = [inputs[0].key, inputs[1].key];
         let names_bytes = [n0, n1];
         let proofs = [p0, p1];
@@ -3392,7 +3709,7 @@ mod tests {
         let root0 = solved.crates()[0].root;
         // Fast path: `names_verified` and `proc_macro` provided.
         let fast_pm = {
-            let fast_frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("fast frame");
+            let fast_frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "fast frame");
             let swapped = [keys[1], keys[0]];
             let fast_load = FastLoad { names_bytes: &names_bytes, proofs: &proofs, items_bytes: &items_bytes, proc_macros: &proc_macros, use_fast: true, names_calls: Cell::new(0), items_calls: Cell::new(0) };
             let fast_log = fast_frame.alloc(Log::new(&crate_names, g));
@@ -3404,10 +3721,10 @@ mod tests {
             assert_eq!(fast_load.items_calls.get(), 0, "proc_macro fast-path must not open ItemsRecord");
             assert_eq!(fast.opened().items.crates, 0, "no ItemsRecord decoded for proc_macro");
             assert!(NamesSource::binds(&*fast, root0, Namespace::Types, "Alpha"));
-            let names = fast.names_of(0).expect("first names view");
-            assert!(core::ptr::eq(names, fast.names_for_key(root0).expect("same names view")));
-            let scope = fast.scope_of(root0).expect("first module view");
-            assert!(core::ptr::eq(scope, fast.scope_of(root0).expect("same module view")));
+            let names = crate::must_some(fast.names_of(0), "first names view");
+            assert!(core::ptr::eq(names, crate::must_some(fast.names_for_key(root0), "same names view")));
+            let scope = crate::must_some(fast.scope_of(root0), "first module view");
+            assert!(core::ptr::eq(scope, crate::must_some(fast.scope_of(root0), "same module view")));
             assert_eq!(fast.opened().names, Decoded { crates: 1, bytes: n0.len() });
             assert_eq!(fast_load.names_calls.get(), 0, "names_verified fast-path must not call Load::names");
             assert!(fast_log.errors().is_empty(), "zero source errors on fast path");
@@ -3425,7 +3742,7 @@ mod tests {
 
         // Fallback path: default `None` for both hooks matches byte-for-byte.
         {
-            let slow_frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("slow frame");
+            let slow_frame = crate::must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "slow frame");
             let slow_load = FastLoad { names_bytes: &names_bytes, proofs: &proofs, items_bytes: &items_bytes, proc_macros: &proc_macros, use_fast: false, names_calls: Cell::new(0), items_calls: Cell::new(0) };
             let slow_log = slow_frame.alloc(Log::new(&crate_names, g));
             let slow = slow_frame.alloc(Records::new(&keys, &slow_load, slow_log, &slow_frame, g));

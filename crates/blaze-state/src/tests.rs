@@ -6,20 +6,24 @@ use core::fmt;
 
 use blaze_cbor::Limits as CborLimits;
 use blaze_data::pointer::PathLimits;
-use blaze_data::{Int, Map, Value, merge_unknown_into};
+use blaze_data::{Cursor, Int, Map, Value, merge_unknown_into};
+use blaze_format_core::{Part, SchemaHash, schema_of};
 use blaze_ids::ContentId;
 use blaze_machine::{CompiledMachine, DriveOpts, Handler, Perform, drive};
 use blaze_own::testing::heap;
-use blaze_own::{Box as OwnBox, FixedString, FixedVec, String as OwnString, Vec as OwnVec};
+use blaze_own::{
+    Alloc, DropWith, FixedString, FixedVec, LinearGuard, String as OwnString, cap,
+};
 use blaze_sim::{Broken, Config, Tape};
 
 use crate::{
+    StateFieldType, StateValueCodec,
     AlignmentPolicy, AssetId, AutoOp, BlobUpdate, BreakingDelta, CodePageState, CommittedGen,
     ConverterEntry, ConverterSlice, EnumDesc, EnumVariantDesc, FieldDesc, FieldFlags, FieldId,
     FnPatch, FnSigHash, GenEpoch, HotPatchLimits, HotPatchPlant, HotPatchSession, HotReloadRefused,
     HotState, HotStateSlot, LayoutFieldDesc, LayoutFlags, MigrationPlan, NoConverters, PatchAction,
     PrimTy, RawEnumLayout, RawMigrationHooks, RawStructLayout, RawVariantSpec,
-    ReflectedFieldInfo, ReflectedSchemaField, ReloadDelta, ReloadEffect, ReloadEvent, ReloadHost,
+    ReflectedFieldInfo, ReflectedSchemaField, ReloadDelta, ReloadEffect, ReloadError, ReloadEvent, ReloadHost,
     ReloadLimits, ReloadPhase, SchemaDesc, SlotId, StateBytes, StateError, StateId,
     StateLayoutUpdate, StatePlant, StateQuery, StateRoot, StateSchema, TypeDesc, TypeLayoutId,
     ValueDiffKind, VfsTxEffect, VfsTxEvent, VfsTxGate, VfsTxPhase, WideningCast,
@@ -29,9 +33,68 @@ use crate::{
     verify_synthesized_migration, verify_synthesized_migration_planted,
 };
 
-// ------------------------------------------------------------------------------------------------
-// Sample State Roots Declared via `state_schema!` (Zero Proc Macros, Zero Unsafe)
-// ------------------------------------------------------------------------------------------------
+// State fixtures use the production reflected-field builder and strict cursor readers.
+const fn named_id(name: &str) -> Part<'static> {
+    let [a, b, c, d] = FieldId::const_from_name(name).0.to_le_bytes();
+    Part::U64(u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]))
+}
+
+fn reflected<T: StateFieldType + StateValueCodec, A: Allocator + Copy>(
+    name: &'static str,
+    id: Option<FieldId>,
+    default: Option<T>,
+    renamed_from: Option<&'static str>,
+    alloc: A,
+) -> Result<ReflectedSchemaField<A>, StateError> {
+    let default = match default {
+        Some(value) => Some(value.encode_state_value(alloc)?),
+        None => None,
+    };
+    Ok(ReflectedSchemaField { name, id, ty: T::type_desc(alloc)?, default, renamed_from })
+}
+
+fn encode_field<T: StateValueCodec, A: Allocator + Copy>(
+    map: &mut Map<A>,
+    name: &str,
+    value: &T,
+    alloc: A,
+) -> Result<(), StateError> {
+    let key = OwnString::try_from_str_in(name, alloc)?;
+    let _ = map.insert(key, value.encode_state_value(alloc)?);
+    Ok(())
+}
+
+pub(crate) struct Sample {
+    pub(crate) ratio: f32,
+}
+
+impl StateSchema for Sample {
+    const SCHEMA_HASH: SchemaHash = schema_of(&[
+        Part::Str("state_struct"), Part::Str("Sample"), Part::U64(1),
+        Part::Str("ratio"), named_id("ratio"), Part::Schema(<f32 as StateFieldType>::TYPE_HASH),
+    ]);
+
+    fn schema_desc<A: Allocator + Copy>(alloc: A) -> Result<SchemaDesc<A>, StateError> {
+        let fields = [
+            reflected::<f32, A>("ratio", None, Some(0.1), None, alloc)?,
+        ];
+        SchemaDesc::from_reflected_fields("Sample", 1, &fields, alloc)
+    }
+
+    fn to_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        let mut map = Map::new_in(alloc);
+        encode_field(&mut map, "ratio", &self.ratio, alloc)?;
+        Ok(Value::Map(map))
+    }
+
+    fn from_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        cursor.fields(|f| -> Result<Self, StateError> {
+            Ok(Self {
+                ratio: StateValueCodec::decode_state_value(&f.cursor("ratio")?)?,
+            })
+        })
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 struct AppStateV1 {
@@ -47,21 +110,71 @@ struct AppStateV1 {
     raw: StateBytes<16>,
 }
 
-crate::state_schema! {
-    for AppStateV1, version = 1 {
-        tick: u64,
-        score: u32 { default = 0u32 },
-        hp: u16 { id = 10, default = 100u16 },
-        legacy_tag: u32,
-        name: FixedString<64>,
-        ratio: f32,
-        big: u128,
-        note: Option<u32>,
-        items: FixedVec<u32, 8>,
-        raw: StateBytes<16>,
+impl StateSchema for AppStateV1 {
+    const SCHEMA_HASH: SchemaHash = schema_of(&[
+        Part::Str("state_struct"), Part::Str("AppStateV1"), Part::U64(1),
+        Part::Str("tick"), named_id("tick"), Part::Schema(<u64 as StateFieldType>::TYPE_HASH),
+        Part::Str("score"), named_id("score"), Part::Schema(<u32 as StateFieldType>::TYPE_HASH),
+        Part::Str("hp"), Part::U64(10), Part::Schema(<u16 as StateFieldType>::TYPE_HASH),
+        Part::Str("legacy_tag"), named_id("legacy_tag"), Part::Schema(<u32 as StateFieldType>::TYPE_HASH),
+        Part::Str("name"), named_id("name"), Part::Schema(<FixedString<64> as StateFieldType>::TYPE_HASH),
+        Part::Str("ratio"), named_id("ratio"), Part::Schema(<f32 as StateFieldType>::TYPE_HASH),
+        Part::Str("big"), named_id("big"), Part::Schema(<u128 as StateFieldType>::TYPE_HASH),
+        Part::Str("note"), named_id("note"), Part::Schema(<Option<u32> as StateFieldType>::TYPE_HASH),
+        Part::Str("items"), named_id("items"), Part::Schema(<FixedVec<u32, 8> as StateFieldType>::TYPE_HASH),
+        Part::Str("raw"), named_id("raw"), Part::Schema(<StateBytes<16> as StateFieldType>::TYPE_HASH),
+    ]);
+
+    fn schema_desc<A: Allocator + Copy>(alloc: A) -> Result<SchemaDesc<A>, StateError> {
+        let fields = [
+            reflected::<u64, A>("tick", None, None, None, alloc)?,
+            reflected::<u32, A>("score", None, Some(0u32), None, alloc)?,
+            reflected::<u16, A>("hp", Some(FieldId(10)), Some(100u16), None, alloc)?,
+            reflected::<u32, A>("legacy_tag", None, None, None, alloc)?,
+            reflected::<FixedString<64>, A>("name", None, None, None, alloc)?,
+            reflected::<f32, A>("ratio", None, None, None, alloc)?,
+            reflected::<u128, A>("big", None, None, None, alloc)?,
+            reflected::<Option<u32>, A>("note", None, None, None, alloc)?,
+            reflected::<FixedVec<u32, 8>, A>("items", None, None, None, alloc)?,
+            reflected::<StateBytes<16>, A>("raw", None, None, None, alloc)?,
+        ];
+        SchemaDesc::from_reflected_fields("AppStateV1", 1, &fields, alloc)
     }
-    invariants = |s: &Self| {
-        if s.score > 1_000_000 {
+
+    fn to_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        let mut map = Map::new_in(alloc);
+        encode_field(&mut map, "tick", &self.tick, alloc)?;
+        encode_field(&mut map, "score", &self.score, alloc)?;
+        encode_field(&mut map, "hp", &self.hp, alloc)?;
+        encode_field(&mut map, "legacy_tag", &self.legacy_tag, alloc)?;
+        encode_field(&mut map, "name", &self.name, alloc)?;
+        encode_field(&mut map, "ratio", &self.ratio, alloc)?;
+        encode_field(&mut map, "big", &self.big, alloc)?;
+        encode_field(&mut map, "note", &self.note, alloc)?;
+        encode_field(&mut map, "items", &self.items, alloc)?;
+        encode_field(&mut map, "raw", &self.raw, alloc)?;
+        Ok(Value::Map(map))
+    }
+
+    fn from_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        cursor.fields(|f| -> Result<Self, StateError> {
+            Ok(Self {
+                tick: StateValueCodec::decode_state_value(&f.cursor("tick")?)?,
+                score: StateValueCodec::decode_state_value(&f.cursor("score")?)?,
+                hp: StateValueCodec::decode_state_value(&f.cursor("hp")?)?,
+                legacy_tag: StateValueCodec::decode_state_value(&f.cursor("legacy_tag")?)?,
+                name: StateValueCodec::decode_state_value(&f.cursor("name")?)?,
+                ratio: StateValueCodec::decode_state_value(&f.cursor("ratio")?)?,
+                big: StateValueCodec::decode_state_value(&f.cursor("big")?)?,
+                note: StateValueCodec::decode_state_value(&f.cursor("note")?)?,
+                items: StateValueCodec::decode_state_value(&f.cursor("items")?)?,
+                raw: StateValueCodec::decode_state_value(&f.cursor("raw")?)?,
+            })
+        })
+    }
+
+    fn check_invariants(&self) -> Result<(), StateError> {
+        if self.score > 1_000_000 {
             return Err(StateError::invariant("score exceeds 1_000_000"));
         }
         Ok(())
@@ -86,22 +199,75 @@ struct AppStateV2 {
     opt_flag: Option<bool>,
 }
 
-crate::state_schema! {
-    for AppStateV2, version = 2 {
-        name: FixedString<64>,
-        tick: u64,
-        health: u64 { id = 10, renamed_from = "hp", default = 100u64 },
-        score: Option<u64>,
-        ratio: f64,
-        big: u128,
-        note: Option<u32>,
-        items: FixedVec<u32, 8>,
-        raw: StateBytes<16>,
-        bonus: u32 = 77u32,
-        opt_flag: Option<bool>,
+impl StateSchema for AppStateV2 {
+    const SCHEMA_HASH: SchemaHash = schema_of(&[
+        Part::Str("state_struct"), Part::Str("AppStateV2"), Part::U64(2),
+        Part::Str("name"), named_id("name"), Part::Schema(<FixedString<64> as StateFieldType>::TYPE_HASH),
+        Part::Str("tick"), named_id("tick"), Part::Schema(<u64 as StateFieldType>::TYPE_HASH),
+        Part::Str("health"), Part::U64(10), Part::Schema(<u64 as StateFieldType>::TYPE_HASH),
+        Part::Str("score"), named_id("score"), Part::Schema(<Option<u64> as StateFieldType>::TYPE_HASH),
+        Part::Str("ratio"), named_id("ratio"), Part::Schema(<f64 as StateFieldType>::TYPE_HASH),
+        Part::Str("big"), named_id("big"), Part::Schema(<u128 as StateFieldType>::TYPE_HASH),
+        Part::Str("note"), named_id("note"), Part::Schema(<Option<u32> as StateFieldType>::TYPE_HASH),
+        Part::Str("items"), named_id("items"), Part::Schema(<FixedVec<u32, 8> as StateFieldType>::TYPE_HASH),
+        Part::Str("raw"), named_id("raw"), Part::Schema(<StateBytes<16> as StateFieldType>::TYPE_HASH),
+        Part::Str("bonus"), named_id("bonus"), Part::Schema(<u32 as StateFieldType>::TYPE_HASH),
+        Part::Str("opt_flag"), named_id("opt_flag"), Part::Schema(<Option<bool> as StateFieldType>::TYPE_HASH),
+    ]);
+
+    fn schema_desc<A: Allocator + Copy>(alloc: A) -> Result<SchemaDesc<A>, StateError> {
+        let fields = [
+            reflected::<FixedString<64>, A>("name", None, None, None, alloc)?,
+            reflected::<u64, A>("tick", None, None, None, alloc)?,
+            reflected::<u64, A>("health", Some(FieldId(10)), Some(100u64), Some("hp"), alloc)?,
+            reflected::<Option<u64>, A>("score", None, None, None, alloc)?,
+            reflected::<f64, A>("ratio", None, None, None, alloc)?,
+            reflected::<u128, A>("big", None, None, None, alloc)?,
+            reflected::<Option<u32>, A>("note", None, None, None, alloc)?,
+            reflected::<FixedVec<u32, 8>, A>("items", None, None, None, alloc)?,
+            reflected::<StateBytes<16>, A>("raw", None, None, None, alloc)?,
+            reflected::<u32, A>("bonus", None, Some(77u32), None, alloc)?,
+            reflected::<Option<bool>, A>("opt_flag", None, None, None, alloc)?,
+        ];
+        SchemaDesc::from_reflected_fields("AppStateV2", 2, &fields, alloc)
     }
-    invariants = |s: &Self| {
-        if s.health == 0 {
+
+    fn to_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        let mut map = Map::new_in(alloc);
+        encode_field(&mut map, "name", &self.name, alloc)?;
+        encode_field(&mut map, "tick", &self.tick, alloc)?;
+        encode_field(&mut map, "health", &self.health, alloc)?;
+        encode_field(&mut map, "score", &self.score, alloc)?;
+        encode_field(&mut map, "ratio", &self.ratio, alloc)?;
+        encode_field(&mut map, "big", &self.big, alloc)?;
+        encode_field(&mut map, "note", &self.note, alloc)?;
+        encode_field(&mut map, "items", &self.items, alloc)?;
+        encode_field(&mut map, "raw", &self.raw, alloc)?;
+        encode_field(&mut map, "bonus", &self.bonus, alloc)?;
+        encode_field(&mut map, "opt_flag", &self.opt_flag, alloc)?;
+        Ok(Value::Map(map))
+    }
+
+    fn from_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        cursor.fields(|f| -> Result<Self, StateError> {
+            Ok(Self {
+                name: StateValueCodec::decode_state_value(&f.cursor("name")?)?,
+                tick: StateValueCodec::decode_state_value(&f.cursor("tick")?)?,
+                health: StateValueCodec::decode_state_value(&f.cursor("health")?)?,
+                score: StateValueCodec::decode_state_value(&f.cursor("score")?)?,
+                ratio: StateValueCodec::decode_state_value(&f.cursor("ratio")?)?,
+                big: StateValueCodec::decode_state_value(&f.cursor("big")?)?,
+                note: StateValueCodec::decode_state_value(&f.cursor("note")?)?,
+                items: StateValueCodec::decode_state_value(&f.cursor("items")?)?,
+                raw: StateValueCodec::decode_state_value(&f.cursor("raw")?)?,
+                bonus: StateValueCodec::decode_state_value(&f.cursor("bonus")?)?,
+                opt_flag: StateValueCodec::decode_state_value(&f.cursor("opt_flag")?)?,
+            })
+        })
+    }
+
+    fn check_invariants(&self) -> Result<(), StateError> {
+        if self.health == 0 {
             return Err(StateError::invariant("health must be positive"));
         }
         Ok(())
@@ -114,10 +280,35 @@ struct SimpleV1 {
     legacy: u32,
 }
 
-crate::state_schema! {
-    for SimpleV1, version = 1 {
-        counter: u32,
-        legacy: u32,
+impl StateSchema for SimpleV1 {
+    const SCHEMA_HASH: SchemaHash = schema_of(&[
+        Part::Str("state_struct"), Part::Str("SimpleV1"), Part::U64(1),
+        Part::Str("counter"), named_id("counter"), Part::Schema(<u32 as StateFieldType>::TYPE_HASH),
+        Part::Str("legacy"), named_id("legacy"), Part::Schema(<u32 as StateFieldType>::TYPE_HASH),
+    ]);
+
+    fn schema_desc<A: Allocator + Copy>(alloc: A) -> Result<SchemaDesc<A>, StateError> {
+        let fields = [
+            reflected::<u32, A>("counter", None, None, None, alloc)?,
+            reflected::<u32, A>("legacy", None, None, None, alloc)?,
+        ];
+        SchemaDesc::from_reflected_fields("SimpleV1", 1, &fields, alloc)
+    }
+
+    fn to_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        let mut map = Map::new_in(alloc);
+        encode_field(&mut map, "counter", &self.counter, alloc)?;
+        encode_field(&mut map, "legacy", &self.legacy, alloc)?;
+        Ok(Value::Map(map))
+    }
+
+    fn from_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        cursor.fields(|f| -> Result<Self, StateError> {
+            Ok(Self {
+                counter: StateValueCodec::decode_state_value(&f.cursor("counter")?)?,
+                legacy: StateValueCodec::decode_state_value(&f.cursor("legacy")?)?,
+            })
+        })
     }
 }
 
@@ -127,13 +318,39 @@ struct SimpleV2 {
     doubled: u64,
 }
 
-crate::state_schema! {
-    for SimpleV2, version = 2 {
-        counter: u64,
-        doubled: u64,
+impl StateSchema for SimpleV2 {
+    const SCHEMA_HASH: SchemaHash = schema_of(&[
+        Part::Str("state_struct"), Part::Str("SimpleV2"), Part::U64(2),
+        Part::Str("counter"), named_id("counter"), Part::Schema(<u64 as StateFieldType>::TYPE_HASH),
+        Part::Str("doubled"), named_id("doubled"), Part::Schema(<u64 as StateFieldType>::TYPE_HASH),
+    ]);
+
+    fn schema_desc<A: Allocator + Copy>(alloc: A) -> Result<SchemaDesc<A>, StateError> {
+        let fields = [
+            reflected::<u64, A>("counter", None, None, None, alloc)?,
+            reflected::<u64, A>("doubled", None, None, None, alloc)?,
+        ];
+        SchemaDesc::from_reflected_fields("SimpleV2", 2, &fields, alloc)
     }
-    invariants = |s: &Self| {
-        if s.doubled != s.counter.saturating_mul(2) {
+
+    fn to_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        let mut map = Map::new_in(alloc);
+        encode_field(&mut map, "counter", &self.counter, alloc)?;
+        encode_field(&mut map, "doubled", &self.doubled, alloc)?;
+        Ok(Value::Map(map))
+    }
+
+    fn from_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        cursor.fields(|f| -> Result<Self, StateError> {
+            Ok(Self {
+                counter: StateValueCodec::decode_state_value(&f.cursor("counter")?)?,
+                doubled: StateValueCodec::decode_state_value(&f.cursor("doubled")?)?,
+            })
+        })
+    }
+
+    fn check_invariants(&self) -> Result<(), StateError> {
+        if self.doubled != self.counter.saturating_mul(2) {
             return Err(StateError::invariant("doubled must equal 2 * counter"));
         }
         Ok(())
@@ -190,22 +407,17 @@ fn field<A: Allocator + Copy>(
     renamed_from: Option<&str>,
     alloc: A,
 ) -> FieldDesc<A> {
-    FieldDesc {
-        id: FieldId::from_name(name),
-        name: OwnString::from_str_in(name, alloc),
-        ty,
-        default,
-        renamed_from: renamed_from.map(|r| OwnString::from_str_in(r, alloc)),
-    }
+    FieldDesc::new(FieldId::from_name(name), name, ty, default, renamed_from, alloc)
+        .expect("field creation succeeds")
 }
 
 fn mk_schema<A: Allocator + Copy>(
     name: &str,
     version: u32,
-    fields: OwnVec<FieldDesc<A>, A>,
+    fields: impl IntoIterator<Item = FieldDesc<A>>,
     alloc: A,
 ) -> SchemaDesc<A> {
-    SchemaDesc::new(OwnString::from_str_in(name, alloc), version, fields, alloc)
+    SchemaDesc::new(name, version, fields, alloc)
         .expect("schema creation succeeds")
 }
 
@@ -214,7 +426,35 @@ fn mk_schema<A: Allocator + Copy>(
 // ------------------------------------------------------------------------------------------------
 
 #[test]
-fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
+fn nested_component_clone_survives_source_drop_and_depth_rejection() {
+    let h = heap();
+    let alloc = h.alloc();
+    let component = AppStateV1::schema_desc(alloc).expect("component");
+    let components = crate::ComponentSchemas::new([component], alloc).expect("world");
+    let world = TypeDesc::EcsWorld { components };
+    let map = TypeDesc::Map {
+        key: PrimTy::Str,
+        value: crate::NestedType::new(world, alloc).expect("map value"),
+    };
+    let mut steps = 0;
+    let hash = crate::schema::compute_type_hash(&map, &mut steps, alloc).expect("world hash");
+    let mut copy = map.clone();
+    assert_eq!(map, copy);
+    drop(map);
+    let mut steps = 0;
+    assert_eq!(crate::schema::compute_type_hash(&copy, &mut steps, alloc), Ok(hash));
+    for _ in 0..65 {
+        copy = TypeDesc::List(crate::NestedType::new(copy, alloc).expect("list edge"));
+    }
+    let mut steps = 0;
+    assert_eq!(
+        crate::schema::compute_type_hash(&copy, &mut steps, alloc),
+        Err(StateError::WalkLimitExceeded { limit: 64 })
+    );
+}
+
+#[test]
+fn state_schema_hash_matches_runtime_and_root_queries_roundtrip() {
     let h = heap();
     let alloc = h.alloc();
 
@@ -242,9 +482,10 @@ fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
     assert_eq!(all_items.as_list().map(|l| l.len()), Some(3));
 
     // Compact `blaze-tab` query rendering.
-    let tab = root.query_tab(StateQuery::Root).expect("query_tab");
+    let tab = with alloc = alloc { root.query_tab(StateQuery::Root) }.expect("query_tab");
     assert!(tab.as_str().contains("blaze-node"));
     assert!(tab.as_str().contains("hp:85"));
+    tab.drop_with(alloc);
 
     // Canonical CBOR snapshot + verified restore.
     let snap = root.snapshot_cbor(CborLimits::SHIPPED).expect("snapshot");
@@ -252,7 +493,7 @@ fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
     assert_eq!(snap.committed, Some(cg));
 
     let restored = StateRoot::<AppStateV1, _>::restore_cbor_verified(
-        snap.cbor.as_slice(),
+        snap.cbor(),
         snap.digest,
         CborLimits::SHIPPED,
         alloc,
@@ -264,7 +505,7 @@ fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
     // Tampered digest is strictly refused.
     assert!(matches!(
         StateRoot::<AppStateV1, _>::restore_cbor_verified(
-            snap.cbor.as_slice(),
+            snap.cbor(),
             ContentId([0xff; 32]),
             CborLimits::SHIPPED,
             alloc,
@@ -274,7 +515,7 @@ fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
 
     // Wrong target schema is strictly refused.
     assert!(matches!(
-        StateRoot::<AppStateV2, _>::restore_cbor(snap.cbor.as_slice(), CborLimits::SHIPPED, alloc),
+        StateRoot::<AppStateV2, _>::restore_cbor(snap.cbor(), CborLimits::SHIPPED, alloc),
         Err(StateError::SchemaMismatch { .. })
     ));
 
@@ -292,12 +533,57 @@ fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
     v1_b.score = 999;
     let val_a = root.query(StateQuery::Root).expect("root a");
     let val_b = StateRoot::new(v1_b, 2, alloc).query(StateQuery::Root).expect("root b");
-    let entries = diff_state_values(&val_a, &val_b, 64, alloc).expect("diff");
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].path.as_str(), "/score");
-    assert_eq!(entries[0].kind, ValueDiffKind::Changed);
-    let diff_tab = diff_state_values_tab(entries.as_slice(), alloc).expect("diff tab");
-    assert!(diff_tab.as_str().contains("/score"));
+    with alloc = alloc {
+        let empty = diff_state_values(&val_a, &val_a, 0, alloc).expect("equal");
+        assert!(empty.is_empty());
+        empty.drop_with_alloc_elems(alloc);
+        let limited = diff_state_values(&val_a, &val_b, 0, alloc);
+        match limited {
+            Ok(unexpected) => {
+                unexpected.drop_with_alloc_elems(alloc);
+                panic!("diff should have reached the entry limit");
+            }
+            Err(error) => assert_eq!(error, StateError::DiffLimitExceeded { limit: 0 }),
+        }
+        let entries = diff_state_values(&val_a, &val_b, 64, alloc).expect("diff");
+        assert_eq!(entries.len(), 1);
+        let entry = entries.as_slice().first().expect("score difference");
+        assert_eq!(entry.path.as_str(), "/score");
+        assert_eq!(entry.kind, ValueDiffKind::Changed);
+        let diff_tab = diff_state_values_tab(entries.as_slice(), alloc).expect("diff tab");
+        assert!(diff_tab.as_str().contains("/score"));
+        diff_tab.free();
+        entries.drop_with_alloc_elems(alloc);
+    }
+}
+
+#[test]
+fn archive_collision_leaves_the_original_generation_restorable() {
+    let h = heap();
+    let alloc = h.alloc();
+    let s1 = AppStateV1::schema_desc(alloc).expect("v1");
+    let s2 = AppStateV2::schema_desc(alloc).expect("v2");
+    let MigrationPlan::AutoMigratable(plan) = diff_schemas(&s1, &s2, alloc).expect("diff") else {
+        panic!("expected automatic migration");
+    };
+    let mut root = StateRoot::with_committed(sample_v1(), mk_committed(7, 2), alloc);
+    // The final drop cannot archive the live tag over a different, older tag.
+    let _ = root.preserved_unknown_mut().insert(
+        OwnString::from_str_in("legacy_tag", alloc),
+        Value::Int(Int::from_u64(42)),
+    );
+    let snap = root.snapshot_cbor(CborLimits::SHIPPED).expect("v1 snapshot");
+    assert_eq!(
+        migrate_auto(snap.cbor(), &plan, CborLimits::SHIPPED, alloc).expect_err("occupied"),
+        StateError::migration_failed("legacy_tag", "archive slot occupied"),
+    );
+    let restored = StateRoot::<AppStateV1, _>::restore_cbor_verified(
+        snap.cbor(), snap.digest, CborLimits::SHIPPED, alloc,
+    ).expect("restore original after failed migration");
+    assert_eq!(restored.generation(), 7);
+    assert_eq!(restored.committed(), root.committed());
+    assert_eq!(restored.get(), root.get());
+    assert_eq!(restored.preserved_unknown(), root.preserved_unknown());
 }
 
 #[test]
@@ -320,12 +606,12 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
         MigrationPlan::AutoMigratable(p) => p,
         other => panic!("expected AutoMigratable, got {other:?}"),
     };
-    assert!(auto.ops.iter().any(|op| matches!(
+    assert!(auto.ops().iter().any(|op| matches!(
         op,
         AutoOp::RenameField { from, to, widen: Some(WideningCast::IntWiden { from: PrimTy::U16, to: PrimTy::U64 }), .. }
             if from.as_str() == "hp" && to.as_str() == "health"
     )));
-    assert!(auto.ops.iter().any(|op| matches!(
+    assert!(auto.ops().iter().any(|op| matches!(
         op,
         AutoOp::DropField { name, preserve_in_unknown: true, .. } if name.as_str() == "legacy_tag"
     )));
@@ -333,7 +619,7 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
     // 3. Execute `migrate_auto` on real CBOR snapshot and strictly decode as V2!
     let root_v1 = StateRoot::with_committed(sample_v1(), mk_committed(1, 2), alloc);
     let snap_v1 = root_v1.snapshot_cbor(CborLimits::SHIPPED).expect("snap v1");
-    let migrated = migrate_auto(snap_v1.cbor.as_slice(), &auto, CborLimits::SHIPPED, alloc)
+    let migrated = migrate_auto(snap_v1.cbor(), &auto, CborLimits::SHIPPED, alloc)
         .expect("migrate_auto");
     assert_eq!(migrated.preserved_unknown_count, 1);
     assert_eq!(
@@ -342,7 +628,7 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
     );
 
     let root_v2 = StateRoot::<AppStateV2, _>::restore_cbor(
-        migrated.snapshot.cbor.as_slice(),
+        migrated.snapshot.cbor(),
         CborLimits::SHIPPED,
         alloc,
     )
@@ -358,69 +644,83 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
     merge_unknown_into(&mut re_emitted, root_v2.preserved_unknown(), alloc);
     assert_eq!(re_emitted.get("legacy_tag"), Some(&Value::Int(Int::from_u64(9001))));
 
+    let mut altered = auto.clone();
+    while let Some(op) = altered.ops.pop() {
+        op.drop_with(alloc);
+    }
+    assert!(matches!(
+        migrate_auto(snap_v1.cbor(), &altered, CborLimits::SHIPPED, alloc),
+        Err(StateError::DigestMismatch { .. })
+    ));
+
+    // Renaming hp over legacy_tag would replace its value before the drop archives it.
+    let targets = [
+        field("legacy_tag", TypeDesc::Prim(PrimTy::U32), None, Some("hp"), alloc),
+    ];
+    let collision = mk_schema("Player", 2, targets, alloc);
+    assert!(matches!(
+        diff_schemas(&s1, &collision, alloc).expect("rename collision"),
+        MigrationPlan::NeedsSynthesizedMigration { report, .. }
+            if report.breaking().iter().any(|d| matches!(d, BreakingDelta::AmbiguousRenameOrSplit { .. }))
+    ));
+
     // 4. Lossless `uN -> iM` for M > N allowed; `u32 -> i32` and `i32 -> u32` refused!
-    let mut f_u16 = OwnVec::new_in(alloc);
-    f_u16.push(field("x", TypeDesc::Prim(PrimTy::U16), None, None, alloc));
+    let f_u16 = [
+        field("x", TypeDesc::Prim(PrimTy::U16), None, None, alloc),
+    ];
     let s_u16 = mk_schema("Num", 1, f_u16, alloc);
 
-    let mut f_i32 = OwnVec::new_in(alloc);
-    f_i32.push(field("x", TypeDesc::Prim(PrimTy::I32), None, None, alloc));
+    let f_i32 = [
+        field("x", TypeDesc::Prim(PrimTy::I32), None, None, alloc),
+    ];
     let s_i32 = mk_schema("Num", 2, f_i32, alloc);
     assert!(matches!(
         diff_schemas(&s_u16, &s_i32, alloc).expect("u16->i32"),
         MigrationPlan::AutoMigratable(_)
     ));
 
-    let mut f_u32 = OwnVec::new_in(alloc);
-    f_u32.push(field("x", TypeDesc::Prim(PrimTy::U32), None, None, alloc));
+    let f_u32 = [
+        field("x", TypeDesc::Prim(PrimTy::U32), None, None, alloc),
+    ];
     let s_u32 = mk_schema("Num", 1, f_u32, alloc);
     assert!(matches!(
         diff_schemas(&s_u32, &s_i32, alloc).expect("u32->i32"),
         MigrationPlan::NeedsSynthesizedMigration { report, .. }
-            if report.breaking.iter().any(|b| matches!(b, BreakingDelta::NarrowingConversion { .. }))
+            if report.breaking().iter().any(|b| matches!(b, BreakingDelta::NarrowingConversion { .. }))
     ));
 
     // 5. Missing default on added required field refused.
-    let mut f_add = OwnVec::new_in(alloc);
-    f_add.push(field("x", TypeDesc::Prim(PrimTy::U32), None, None, alloc));
-    f_add.push(field("req_new", TypeDesc::Prim(PrimTy::Bool), None, None, alloc));
+    let f_add = [
+        field("x", TypeDesc::Prim(PrimTy::U32), None, None, alloc),
+        field("req_new", TypeDesc::Prim(PrimTy::Bool), None, None, alloc),
+    ];
     let s_add = mk_schema("Num", 2, f_add, alloc);
     assert!(matches!(
         diff_schemas(&s_u32, &s_add, alloc).expect("missing default"),
         MigrationPlan::NeedsSynthesizedMigration { report, .. }
-            if report.breaking.iter().any(|b| matches!(b, BreakingDelta::AddedRequiredFieldNoDefault { .. }))
+            if report.breaking().iter().any(|b| matches!(b, BreakingDelta::AddedRequiredFieldNoDefault { .. }))
     ));
 
     // 6. Ambiguous rename/split refused.
-    let mut f_split = OwnVec::new_in(alloc);
-    f_split.push(field("x_lo", TypeDesc::Prim(PrimTy::U16), None, None, alloc));
-    f_split.push(field("x_hi", TypeDesc::Prim(PrimTy::U16), None, None, alloc));
+    let f_split = [
+        field("x_lo", TypeDesc::Prim(PrimTy::U16), None, None, alloc),
+        field("x_hi", TypeDesc::Prim(PrimTy::U16), None, None, alloc),
+    ];
     let s_split = mk_schema("Num", 2, f_split, alloc);
     assert!(matches!(
         diff_schemas(&s_u32, &s_split, alloc).expect("split"),
         MigrationPlan::NeedsSynthesizedMigration { report, .. }
-            if report.breaking.iter().any(|b| matches!(b, BreakingDelta::AmbiguousRenameOrSplit { .. }))
+            if report.breaking().iter().any(|b| matches!(b, BreakingDelta::AmbiguousRenameOrSplit { .. }))
     ));
 
     // 7. Additive enum variant allowed; removed enum variant refused!
     let mk_enum_schema = |variants: &[&str], ver: u32| {
-        let mut vs = OwnVec::new_in(alloc);
-        for (i, &vn) in variants.iter().enumerate() {
-            vs.push(EnumVariantDesc {
-                name: OwnString::from_str_in(vn, alloc),
-                discriminant: i64::try_from(i).unwrap_or(0),
-                fields: OwnVec::new_in(alloc),
-            });
-        }
-        let mut fs = OwnVec::new_in(alloc);
-        fs.push(field(
-            "mode",
-            TypeDesc::Enum(EnumDesc { name: OwnString::from_str_in("Mode", alloc), variants: vs }),
-            None,
-            None,
-            alloc,
-        ));
-        mk_schema("WithEnum", ver, fs, alloc)
+        let variants = variants.iter().enumerate().map(|(i, &vn)| {
+            EnumVariantDesc::new(vn, i64::try_from(i).expect("variant index"), [], alloc)
+                .expect("variant")
+        });
+        let mode = EnumDesc::new("Mode", variants, alloc).expect("enum");
+        mk_schema("WithEnum", ver, [field("mode", TypeDesc::Enum(mode), None, None, alloc)], alloc)
     };
 
     let e_v1 = mk_enum_schema(&["Idle", "Active"], 1);
@@ -434,23 +734,23 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
     assert!(matches!(
         diff_schemas(&e_v1, &e_v2_rem, alloc).expect("remove variant"),
         MigrationPlan::NeedsSynthesizedMigration { report, .. }
-            if report.breaking.iter().any(|b| matches!(b, BreakingDelta::RemovedEnumVariant { .. }))
+            if report.breaking().iter().any(|b| matches!(b, BreakingDelta::RemovedEnumVariant { .. }))
+    ));
+
+    let renumbered = mk_enum_schema(&["Active", "Idle"], 2);
+    assert!(matches!(
+        diff_schemas(&e_v1, &renumbered, alloc).expect("renumbered tags"),
+        MigrationPlan::NeedsSynthesizedMigration { .. }
     ));
 
     // 8. `Option<T> -> T` incompatible type refused.
-    let mut f_opt = OwnVec::new_in(alloc);
-    f_opt.push(field(
-        "x",
-        TypeDesc::Option(OwnBox::new_in(TypeDesc::Prim(PrimTy::U32), alloc)),
-        None,
-        None,
-        alloc,
-    ));
+    let inner = crate::NestedType::new(TypeDesc::Prim(PrimTy::U32), alloc).expect("nested type");
+    let f_opt = [field("x", TypeDesc::Option(inner), None, None, alloc)];
     let s_opt = mk_schema("Num", 1, f_opt, alloc);
     assert!(matches!(
         diff_schemas(&s_opt, &s_u32, alloc).expect("opt->t"),
         MigrationPlan::NeedsSynthesizedMigration { report, .. }
-            if report.breaking.iter().any(|b| matches!(b, BreakingDelta::IncompatibleTypeChange { .. }))
+            if report.breaking().iter().any(|b| matches!(b, BreakingDelta::IncompatibleTypeChange { .. }))
     ));
 }
 
@@ -470,22 +770,24 @@ fn prompt_tab_and_synthesized_migration_verification() {
 
     let root_v1 = StateRoot::new(SimpleV1 { counter: 21, legacy: 9 }, 1, alloc);
     let sample = root_v1.query(StateQuery::Root).expect("sample");
-    let prompt_tab =
-        build_migration_prompt_tab(&prompt_spec, &sample, 4, alloc).expect("prompt tab");
+    let prompt_tab = with alloc = alloc {
+        build_migration_prompt_tab(&prompt_spec, &sample, 4, alloc)
+    }.expect("prompt tab");
     assert!(prompt_tab.as_str().contains("SimpleV1"));
     assert!(prompt_tab.as_str().contains("SimpleV2"));
     assert!(prompt_tab.as_str().contains("breaking_deltas"));
+    prompt_tab.drop_with(alloc);
 
     let snap_v1 = root_v1.snapshot_cbor(CborLimits::SHIPPED).expect("snap v1");
 
     // 1. Valid deterministic synthesized migration passes all checks.
     let verified = verify_synthesized_migration::<SimpleV2, _>(
-        snap_v1.cbor.as_slice(),
+        snap_v1.cbor(),
         |v1_bytes, a| {
             let r1 = StateRoot::<SimpleV1, _>::restore_cbor(v1_bytes, CborLimits::SHIPPED, a)?;
             let c = u64::from(r1.get().counter);
             let r2 = StateRoot::new(SimpleV2 { counter: c, doubled: c * 2 }, r1.generation(), a);
-            Ok(r2.snapshot_cbor(CborLimits::SHIPPED)?.cbor)
+            r2.snapshot_cbor(CborLimits::SHIPPED)
         },
         CborLimits::SHIPPED,
         alloc,
@@ -495,7 +797,7 @@ fn prompt_tab_and_synthesized_migration_verification() {
 
     // 2. Migration violating V2::check_invariants() is strictly rejected.
     let inv_err = verify_synthesized_migration::<SimpleV2, _>(
-        snap_v1.cbor.as_slice(),
+        snap_v1.cbor(),
         |v1_bytes, a| {
             let r1 = StateRoot::<SimpleV1, _>::restore_cbor(v1_bytes, CborLimits::SHIPPED, a)?;
             // Encode manually without invariant check to simulate raw synthesized bytes.
@@ -508,10 +810,10 @@ fn prompt_tab_and_synthesized_migration_verification() {
                 None,
                 Value::Map(m),
                 &Map::new_in(a),
-                CborLimits::SHIPPED.most_bytes,
+                CborLimits::SHIPPED,
                 a,
             )?;
-            Ok(snap.cbor)
+            Ok(snap)
         },
         CborLimits::SHIPPED,
         alloc,
@@ -521,13 +823,13 @@ fn prompt_tab_and_synthesized_migration_verification() {
     // 3. Non-deterministic synthesized migration is strictly rejected.
     let mut call_count = 0u64;
     let nondet_err = verify_synthesized_migration::<SimpleV2, _>(
-        snap_v1.cbor.as_slice(),
+        snap_v1.cbor(),
         |v1_bytes, a| {
             call_count += 1;
             let r1 = StateRoot::<SimpleV1, _>::restore_cbor(v1_bytes, CborLimits::SHIPPED, a)?;
             let c = u64::from(r1.get().counter) + call_count;
             let r2 = StateRoot::new(SimpleV2 { counter: c, doubled: c * 2 }, r1.generation(), a);
-            Ok(r2.snapshot_cbor(CborLimits::SHIPPED)?.cbor)
+            r2.snapshot_cbor(CborLimits::SHIPPED)
         },
         CborLimits::SHIPPED,
         alloc,
@@ -550,10 +852,28 @@ struct MockTxDriver<'a> {
 impl<'a> Handler<VfsTxEffect<blaze_own::Alloc<'a>>> for MockTxDriver<'a> {
     type Error = StateError;
 
-    fn perform<Out>(
+    fn discard(
         &mut self,
-        request: VfsTxEffect<blaze_own::Alloc<'a>>,
-        deliver: impl FnOnce(Perform<VfsTxEvent<blaze_own::Alloc<'a>>>) -> Out,
+        #[blaze::consumes] request: VfsTxEffect<Alloc<'a>>,
+    ) -> Result<(), Self::Error> {
+        match request {
+            VfsTxEffect::RequestLlmMigration { prompt_tab, .. } => prompt_tab.drop_with(self.alloc),
+            VfsTxEffect::CompileAndVerifyMigration { source_rust, .. } => source_rust.drop_with(self.alloc),
+            VfsTxEffect::AtomicCommitAndFlipVfs { lease, .. } | VfsTxEffect::AbortTx { lease, .. } => {
+                let _ = lease.abort();
+                self.aborted_count += 1;
+            }
+            VfsTxEffect::RunBlazeCheck { .. }
+            | VfsTxEffect::ExtractStateSchema { .. }
+            | VfsTxEffect::DryRunAutoMigration { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: VfsTxEffect<Alloc<'a>>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<VfsTxEvent<'_, Alloc<'a>>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ev = match request {
             VfsTxEffect::RunBlazeCheck { .. } => VfsTxEvent::BlazeCheckDone { result: Ok(()) },
@@ -563,10 +883,12 @@ impl<'a> Handler<VfsTxEffect<blaze_own::Alloc<'a>>> for MockTxDriver<'a> {
             VfsTxEffect::DryRunAutoMigration { plan } => {
                 VfsTxEvent::AutoDryRunDone { result: Ok(plan.plan_digest) }
             }
-            VfsTxEffect::RequestLlmMigration { .. } => VfsTxEvent::SynthesizedSourceReady {
-                source_rust: OwnString::from_str_in("fn migrate(v: V1) -> V2 { .. }", self.alloc),
-            },
-            VfsTxEffect::CompileAndVerifyMigration { v2, .. } => {
+            VfsTxEffect::RequestLlmMigration { prompt_tab, .. } => {
+                prompt_tab.drop_with(self.alloc);
+                VfsTxEvent::SynthesizedSourceReady { source_rust: "fn migrate(v: V1) -> V2 { .. }" }
+            }
+            VfsTxEffect::CompileAndVerifyMigration { source_rust, v2, .. } => {
+                source_rust.drop_with(self.alloc);
                 VfsTxEvent::SynthesizedVerifyDone { result: Ok(v2.0) }
             }
             VfsTxEffect::AtomicCommitAndFlipVfs { lease, .. } => {
@@ -582,6 +904,33 @@ impl<'a> Handler<VfsTxEffect<blaze_own::Alloc<'a>>> for MockTxDriver<'a> {
         };
         Ok(deliver(Perform::Answered(ev)))
     }
+}
+
+#[test]
+fn exhausted_generation_aborts_the_lease_exactly_once() {
+    let h = heap();
+    let alloc = h.alloc();
+    let base = mk_committed(u64::MAX, 5);
+    let next = mk_committed(u64::MAX, 6);
+    let schema = AppStateV1::schema_desc(alloc).expect("v1");
+    let sample = sample_v1().to_state_value(alloc).expect("sample");
+    let gate = VfsTxGate::new(100, Some(base), schema, sample, next.work_tree_b3, 4, alloc);
+    let mut driver = MockTxDriver {
+        alloc,
+        next_schema: AppStateV2::schema_desc(alloc).expect("v2"),
+        next_gen: next,
+        committed_count: 0,
+        aborted_count: 0,
+    };
+    let result = drive(
+        &mut driver,
+        &mut (),
+        CompiledMachine::new(gate),
+        DriveOpts { max_steps: 32 },
+    ).expect("abort acknowledged");
+    assert!(matches!(result, Err(StateError::InvalidCommitProvenance { .. })));
+    assert_eq!(driver.committed_count, 0);
+    assert_eq!(driver.aborted_count, 1);
 }
 
 #[test]
@@ -640,6 +989,22 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
     };
     assert_eq!(host.in_flight(), 1);
 
+    // A permit from another host can have the exact same generation and turn ID.
+    let mut foreign = ReloadHost::<u32, _>::new(g1, s1.hash, limits, alloc);
+    let turns = foreign.step(ReloadEvent::AppEvent(11)).expect("foreign turn");
+    let Some(ReloadEffect::RunTurn { permit, .. }) = turns.into_iter().next() else {
+        panic!("missing foreign turn");
+    };
+    let Err(ReloadError::RejectedTurn(permit)) = host.step(ReloadEvent::TurnFinished { permit })
+    else {
+        panic!("expected intact foreign permit");
+    };
+    assert_eq!(host.in_flight(), 1);
+    assert_eq!(foreign.in_flight(), 1);
+    let finished = foreign.step(ReloadEvent::TurnFinished { permit }).expect("finish foreign turn");
+    assert!(finished.is_empty());
+    assert_eq!(foreign.in_flight(), 0);
+
     // Trigger reload + JIT staged -> enters Quiescing.
     let _ = host
         .step(ReloadEvent::VfsFlipped {
@@ -655,15 +1020,14 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
     // Buffer 2 events (at cap), 3rd event refused with EventQueueFull.
     assert!(host.step(ReloadEvent::AppEvent(20)).expect("q 20").is_empty());
     assert!(host.step(ReloadEvent::AppEvent(30)).expect("q 30").is_empty());
-    assert_eq!(
-        host.step(ReloadEvent::AppEvent(40)).expect_err("queue full"),
-        StateError::EventQueueFull { limit: 2 }
-    );
+    assert!(matches!(
+        host.step(ReloadEvent::AppEvent(40)),
+        Err(ReloadError::State(StateError::EventQueueFull { limit: 2 }))
+    ));
 
     // Monotonic clock tick reaches timeout -> Rollback with StagedJitToken + drains 20 & 30 on V1.
-    let rolled = host.step(ReloadEvent::Tick { now_ns: 100 }).expect("timeout tick");
-    assert_eq!(rolled.len(), 3);
-    let mut rolled_it = rolled.into_iter();
+    let mut rolled_it = host.step(ReloadEvent::Tick { now_ns: 100 }).expect("timeout tick");
+    assert_eq!(rolled_it.len(), 3);
     match rolled_it.next() {
         Some(ReloadEffect::Rollback {
             token: Some(tok),
@@ -675,6 +1039,7 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
         }
         other => panic!("expected Rollback(QuiesceTimeout), got {other:?}"),
     }
+    assert_eq!(rolled_it.len(), 2);
     let p20 = match rolled_it.next() {
         Some(ReloadEffect::RunTurn { permit, event: 20 }) => {
             assert_eq!(permit.generation(), 1);
@@ -690,12 +1055,130 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
         other => panic!("expected RunTurn(30) on gen 1, got {other:?}"),
     };
 
+    assert!(rolled_it.is_empty());
+    assert!(rolled_it.next().is_none());
+
     // Drain all 3 permits cleanly.
     let _ = host.step(ReloadEvent::TurnFinished { permit: permit_10 }).expect("finish 10");
     let _ = host.step(ReloadEvent::TurnFinished { permit: p20 }).expect("finish 20");
     let _ = host.step(ReloadEvent::TurnFinished { permit: p30 }).expect("finish 30");
     assert_eq!(host.in_flight(), 0);
     assert_eq!(host.current(), g1);
+}
+
+#[test]
+fn reload_rejects_inconsistent_synthesis_prompt_before_staging() {
+    let h = heap();
+    let alloc = h.alloc();
+    let current = mk_committed(1, 10);
+    let target = mk_committed(2, 11);
+    let from = SimpleV1::schema_desc(alloc).expect("v1");
+    let to = SimpleV2::schema_desc(alloc).expect("v2");
+    let mut host = ReloadHost::<u32, _>::new(current, from.hash, ReloadLimits::SHIPPED, alloc);
+    for change_count in [true, false] {
+        let mut plan = diff_schemas(&from, &to, alloc).expect("schema diff");
+        let MigrationPlan::NeedsSynthesizedMigration { prompt_spec, .. } = &mut plan else {
+            panic!("expected synthesized migration");
+        };
+        if change_count {
+            prompt_spec.auto_ops_count += 1;
+        } else {
+            prompt_spec.breaking.pop().expect("breaking change").drop_with(alloc);
+        }
+        assert!(matches!(
+            host.step(ReloadEvent::VfsFlipped {
+                target,
+                new_schema: to.clone(),
+                plan,
+                synthesized_code: Some(ContentId([1; 32])),
+            }),
+            Err(ReloadError::State(StateError::InvariantViolation { .. }))
+        ));
+        assert!(matches!(host.phase(), ReloadPhase::Running { .. }));
+        assert_eq!(host.current(), current);
+    }
+}
+
+#[test]
+fn reload_only_completes_the_active_transaction_once() {
+    let h = heap();
+    let alloc = h.alloc();
+    let current = mk_committed(2, 20);
+    let target = mk_committed(3, 21);
+    let schema = SimpleV1::schema_desc(alloc).expect("schema");
+    let mut host = ReloadHost::<u32, _>::new(current, schema.hash, ReloadLimits::SHIPPED, alloc);
+    let snapshot = || StateRoot::with_committed(SimpleV1 { counter: 3, legacy: 1 }, current, alloc)
+        .snapshot_cbor(CborLimits::SHIPPED)
+        .expect("snapshot");
+    let _ = host
+        .step(ReloadEvent::VfsFlipped {
+            target,
+            plan: MigrationPlan::Trivial { schema_hash: schema.hash },
+            new_schema: schema,
+            synthesized_code: None,
+        })
+        .expect("vfs flip");
+    let staged = host.step(ReloadEvent::JitStaged { txn_id: 7 }).expect("jit staged");
+    let Some(ReloadEffect::ExecuteMigration { txn_id, .. }) = staged.first() else {
+        panic!("expected migration");
+    };
+    let txn_id = *txn_id;
+    assert_eq!(txn_id, 7);
+    let active = host.phase();
+    assert!(matches!(
+        host.step(ReloadEvent::MigrationDone { txn_id: 6, result: Ok(snapshot()) }),
+        Err(ReloadError::State(StateError::InvalidPhase { .. }))
+    ));
+    assert_eq!(host.phase(), active);
+    assert_eq!(host.current(), current);
+    let effects = host
+        .step(ReloadEvent::MigrationDone { txn_id, result: Ok(snapshot()) })
+        .expect("active completion");
+    let Some(ReloadEffect::CommitSwap { token, .. }) = effects.into_iter().next() else {
+        panic!("expected commit");
+    };
+    assert_eq!(token.commit(), (txn_id, target));
+    assert!(matches!(
+        host.step(ReloadEvent::MigrationDone { txn_id, result: Ok(snapshot()) }),
+        Err(ReloadError::State(StateError::InvalidPhase { .. }))
+    ));
+    assert_eq!(host.current(), target);
+}
+
+#[test]
+fn reload_rejects_unrelated_uncommitted_snapshot() {
+    let h = heap();
+    let alloc = h.alloc();
+    let current = mk_committed(2, 20);
+    let target = mk_committed(3, 21);
+    let schema = SimpleV1::schema_desc(alloc).expect("schema");
+    let mut host = ReloadHost::<u32, _>::new(current, schema.hash, ReloadLimits::SHIPPED, alloc);
+    let _ = host
+        .step(ReloadEvent::VfsFlipped {
+            target,
+            plan: MigrationPlan::Trivial { schema_hash: schema.hash },
+            new_schema: schema,
+            synthesized_code: None,
+        })
+        .expect("vfs flip");
+    let _ = host.step(ReloadEvent::JitStaged { txn_id: 7 }).expect("jit staged");
+    let stale = StateRoot::new(SimpleV1 { counter: 3, legacy: 1 }, 1, alloc)
+        .snapshot_cbor(CborLimits::SHIPPED)
+        .expect("stale snapshot");
+    let effects = host
+        .step(ReloadEvent::MigrationDone { txn_id: 7, result: Ok(stale) })
+        .expect("migration rollback");
+    assert_eq!(effects.len(), 1);
+    let Some(ReloadEffect::Rollback {
+        token: Some(token),
+        kept,
+        reason: StateError::InvalidCommitProvenance { .. },
+    }) = effects.into_iter().next() else {
+        panic!("expected invalid provenance rollback");
+    };
+    assert_eq!(token.abort(), 7);
+    assert_eq!(kept, current);
+    assert_eq!(host.current(), current);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -760,6 +1243,19 @@ fn harness_err(context: &'static str, err: StateError) -> Broken<StateBroken> {
     Broken::Oracle(StateBroken::HarnessError { context, error: Some(err) })
 }
 
+fn reload_harness_err<A: Allocator>(
+    context: &'static str,
+    err: ReloadError<A>,
+) -> Broken<StateBroken> {
+    match err {
+        ReloadError::State(error) => harness_err(context, error),
+        ReloadError::RejectedTurn(permit) => {
+            let _ = permit.finish();
+            harness_err(context, StateError::invalid_phase("issuing host rejected its turn"))
+        }
+    }
+}
+
 fn harness_msg(context: &'static str) -> Broken<StateBroken> {
     Broken::Oracle(StateBroken::HarnessError { context, error: None })
 }
@@ -804,24 +1300,30 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         3 => (PrimTy::I32, PrimTy::U32),
         _ => (PrimTy::F64, PrimTy::F32),
     };
-    let mut nf1 = OwnVec::new_in(alloc);
-    nf1.push(field("val", TypeDesc::Prim(old_prim), None, None, alloc));
+    let nf1 = [
+        field("val", TypeDesc::Prim(old_prim), None, None, alloc),
+    ];
     let ns1 = mk_schema("NarrowTest", 1, nf1, alloc);
 
-    let mut nf2 = OwnVec::new_in(alloc);
-    nf2.push(field("val", TypeDesc::Prim(new_prim), None, None, alloc));
+    let nf2 = [
+        field("val", TypeDesc::Prim(new_prim), None, None, alloc),
+    ];
     let ns2 = mk_schema("NarrowTest", 2, nf2, alloc);
 
     let narrow_plan = diff_schemas_planted(&ns1, &ns2, alloc, plant)
         .map_err(|e| harness_err("diff_schemas failed", e))?;
     match narrow_plan {
         MigrationPlan::NeedsSynthesizedMigration { report, .. }
-            if report.breaking.iter().any(|b| matches!(
+            if report.breaking().iter().any(|b| matches!(
                 b,
                 BreakingDelta::NarrowingConversion { old_prim: o, new_prim: n, .. }
                     if *o == old_prim && *n == new_prim
             )) => {}
-        _ => return Err(Broken::Oracle(StateBroken::NoLossyAutoMigration)),
+        MigrationPlan::Trivial { .. }
+        | MigrationPlan::AutoMigratable(_)
+        | MigrationPlan::NeedsSynthesizedMigration { .. } => {
+            return Err(Broken::Oracle(StateBroken::NoLossyAutoMigration));
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -833,16 +1335,19 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         .map_err(|e| harness_err("diff v1->v2", e))?
     {
         MigrationPlan::AutoMigratable(p) => p,
-        _ => return Err(harness_msg("expected AutoMigratable for AppStateV1->V2")),
+        MigrationPlan::Trivial { .. } | MigrationPlan::NeedsSynthesizedMigration { .. } => {
+            return Err(harness_msg("expected AutoMigratable for AppStateV1->V2"));
+        }
     };
 
     let mut v1_state = sample_v1();
     v1_state.legacy_tag = legacy_val;
-    let v1_snap = StateRoot::new(v1_state, 1, alloc)
+    let init_gen = mk_committed(2, 40);
+    let v1_snap = StateRoot::new(v1_state, init_gen.generation, alloc)
         .snapshot_cbor(CborLimits::SHIPPED)
         .map_err(|e| harness_err("v1 snap", e))?;
 
-    let mig = migrate_auto_planted(v1_snap.cbor.as_slice(), &auto_plan, CborLimits::SHIPPED, alloc, plant)
+    let mig = migrate_auto_planted(v1_snap.cbor(), &auto_plan, CborLimits::SHIPPED, alloc, plant)
         .map_err(|e| harness_err("migrate_auto", e))?;
     if mig.snapshot.preserved_unknown.get("legacy_tag")
         != Some(&Value::Int(Int::from_u64(u64::from(legacy_val))))
@@ -863,13 +1368,13 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
 
     let mut nondet_nonce = 0u64;
     let nondet_res = verify_synthesized_migration_planted::<SimpleV2, _>(
-        simple_v1_snap.cbor.as_slice(),
+        simple_v1_snap.cbor(),
         |bytes, a| {
             nondet_nonce += 1;
             let r1 = StateRoot::<SimpleV1, _>::restore_cbor(bytes, CborLimits::SHIPPED, a)?;
             let c = u64::from(r1.get().counter) + nondet_nonce;
             let r2 = StateRoot::new(SimpleV2 { counter: c, doubled: c * 2 }, r1.generation(), a);
-            Ok(r2.snapshot_cbor(CborLimits::SHIPPED)?.cbor)
+            r2.snapshot_cbor(CborLimits::SHIPPED)
         },
         CborLimits::SHIPPED,
         alloc,
@@ -923,12 +1428,14 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
                 migration_check_passed = true;
                 next_ev = Some(VfsTxEvent::AutoDryRunDone { result: Ok(plan.plan_digest) });
             }
-            VfsTxEffect::RequestLlmMigration { .. } => {
+            VfsTxEffect::RequestLlmMigration { prompt_tab, .. } => {
+                prompt_tab.drop_with(alloc);
                 next_ev = Some(VfsTxEvent::SynthesizedSourceReady {
-                    source_rust: OwnString::from_str_in("fn migrate() {}", alloc),
+                    source_rust: "fn migrate() {}",
                 });
             }
-            VfsTxEffect::CompileAndVerifyMigration { v2, .. } => {
+            VfsTxEffect::CompileAndVerifyMigration { source_rust, v2, .. } => {
+                source_rust.drop_with(alloc);
                 migration_check_passed = true;
                 next_ev = Some(VfsTxEvent::SynthesizedVerifyDone { result: Ok(v2.0) });
             }
@@ -956,7 +1463,6 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     //    - `AtomicRollbackPreservesV1StateAndCode` (plant: `SkipRollbackOnMigrateErr`)
     //    - `EveryReloadedStateMatchesRealGitCommit` (plant: `SkipCommitProvenance`)
     // ------------------------------------------------------------------------
-    let init_gen = mk_committed(2, 40);
     let mut host = ReloadHost::<u32, _>::new(init_gen, s1.hash, ReloadLimits::SHIPPED, alloc);
 
     // 5a. Stale VFS generation must ALWAYS be refused.
@@ -970,28 +1476,40 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         },
         plant,
     );
-    if !matches!(stale_res, Err(StateError::StaleGeneration { .. })) {
+    if !matches!(stale_res, Err(ReloadError::State(StateError::StaleGeneration { .. }))) {
         return Err(Broken::Oracle(StateBroken::MonotonicVfsGenerationsOnly));
     }
 
     // 5b. Launch `in_flight_count` active turns on V1.
-    let mut active_permits = OwnVec::new_in(alloc);
-    let mut submitted_events = OwnVec::new_in(alloc);
-    let mut executed_events = OwnVec::new_in(alloc);
+    let mut active_permits = LinearGuard::new(
+        cap::Vec::<crate::TurnPermit<Alloc<'_>>>::new(),
+        move |permits| permits.drop_with_fn(&alloc, |permit| {
+            permit.finish();
+        }),
+    );
+    let mut submitted_events = crate::scratch(alloc);
+    let mut executed_events = crate::scratch(alloc);
+    // No growth can unwind between receiving a linear permit and guarding it.
+    with alloc = alloc {
+        active_permits.reserve(in_flight_count.max(queued_count));
+        executed_events.reserve(in_flight_count + queued_count);
+    }
     let mut next_ev_id = 1u32;
 
     for _ in 0..in_flight_count {
         let ev_id = next_ev_id;
         next_ev_id += 1;
-        submitted_events.push(ev_id);
+        with alloc = alloc { submitted_events.push(ev_id) };
         let effs = host
             .step_planted(ReloadEvent::AppEvent(ev_id), plant)
-            .map_err(|e| harness_err("app event", e))?;
+            .map_err(|e| reload_harness_err("app event", e))?;
         for eff in effs {
             match eff {
                 ReloadEffect::RunTurn { permit, event } => {
-                    executed_events.push(event);
-                    active_permits.push(permit);
+                    with alloc = alloc {
+                        executed_events.push(event);
+                        active_permits.push(permit);
+                    }
                 }
                 other => other.discard(),
             }
@@ -1010,7 +1528,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
             },
             plant,
         )
-        .map_err(|e| harness_err("vfs flip", e))?;
+        .map_err(|e| reload_harness_err("vfs flip", e))?;
     if !matches!(stage_effs.first(), Some(ReloadEffect::StageJit { target, .. }) if *target == target_gen)
     {
         return Err(harness_msg("expected StageJit effect"));
@@ -1019,7 +1537,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     // 5d. JIT staging completes while `in_flight_count >= 1` turns are still in flight.
     let staged_effs = host
         .step_planted(ReloadEvent::JitStaged { txn_id: 500 }, plant)
-        .map_err(|e| harness_err("jit staged", e))?;
+        .map_err(|e| reload_harness_err("jit staged", e))?;
     let mut premature_migrate_on_stage = false;
     for eff in staged_effs {
         if matches!(eff, ReloadEffect::ExecuteMigration { .. }) && !active_permits.is_empty() {
@@ -1035,29 +1553,29 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     for _ in 0..queued_count {
         let ev_id = next_ev_id;
         next_ev_id += 1;
-        submitted_events.push(ev_id);
+        with alloc = alloc { submitted_events.push(ev_id) };
         let effs = host
             .step_planted(ReloadEvent::AppEvent(ev_id), plant)
-            .map_err(|e| harness_err("queued app event", e))?;
+            .map_err(|e| reload_harness_err("queued app event", e))?;
         if !effs.is_empty() {
             return Err(Broken::Oracle(StateBroken::NoMigrationWithInFlightTurn));
         }
     }
 
     // 5f. Drain all in-flight V1 turns cleanly -> triggers `ExecuteMigration` ONLY on the last one.
-    let mut saw_execute_migration = false;
+    let mut migration_txn = None;
     while let Some(permit) = active_permits.pop() {
         let remaining = active_permits.len();
         let effs = host
             .step_planted(ReloadEvent::TurnFinished { permit }, plant)
-            .map_err(|e| harness_err("turn finished", e))?;
+            .map_err(|e| reload_harness_err("turn finished", e))?;
         let mut premature_migrate_on_drain = false;
         for eff in effs {
-            if matches!(eff, ReloadEffect::ExecuteMigration { .. }) {
+            if let ReloadEffect::ExecuteMigration { txn_id, .. } = &eff {
                 if remaining > 0 {
                     premature_migrate_on_drain = true;
                 }
-                saw_execute_migration = true;
+                migration_txn = Some(*txn_id);
             }
             eff.discard();
         }
@@ -1065,8 +1583,25 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
             return Err(Broken::Oracle(StateBroken::NoMigrationWithInFlightTurn));
         }
     }
-    if !saw_execute_migration {
+    let Some(txn_id) = migration_txn else {
         return Err(harness_msg("expected ExecuteMigration at quiescence"));
+    };
+
+    // A late failure cannot roll back this edit or flush its queue before the real result.
+    let active = host.phase();
+    let late = ReloadEvent::MigrationDone {
+        txn_id: 499,
+        result: Err(StateError::invariant("late migration failure")),
+    };
+    if txn_id != 500
+        || !matches!(
+            host.step_planted(late, plant),
+            Err(ReloadError::State(StateError::InvalidPhase { .. }))
+        )
+        || host.phase() != active
+        || host.current() != init_gen
+    {
+        return Err(Broken::Oracle(StateBroken::AtomicRollbackPreservesV1StateAndCode));
     }
 
     // 5g. Deliver MigrationDone (Ok or Err) and check rollback / provenance / zero-lost-events.
@@ -1077,8 +1612,8 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     };
 
     let done_effs = host
-        .step_planted(ReloadEvent::MigrationDone { result: mig_result }, plant)
-        .map_err(|e| harness_err("migration done", e))?;
+        .step_planted(ReloadEvent::MigrationDone { txn_id, result: mig_result }, plant)
+        .map_err(|e| reload_harness_err("migration done", e))?;
 
     let mut saw_commit = false;
     let mut saw_rollback = false;
@@ -1117,8 +1652,10 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
                     let _ = permit.finish();
                     return Err(Broken::Oracle(StateBroken::AtomicRollbackPreservesV1StateAndCode));
                 }
-                executed_events.push(event);
-                active_permits.push(permit);
+                with alloc = alloc {
+                    executed_events.push(event);
+                    active_permits.push(permit);
+                }
             }
             ReloadEffect::StageJit { .. } | ReloadEffect::ExecuteMigration { .. } => {
                 return Err(harness_msg("unexpected effect after MigrationDone"));
@@ -1137,7 +1674,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     while let Some(permit) = active_permits.pop() {
         let _ = host
             .step_planted(ReloadEvent::TurnFinished { permit }, plant)
-            .map_err(|e| harness_err("drain flushed turn", e))?;
+            .map_err(|e| reload_harness_err("drain flushed turn", e))?;
     }
 
     // Verify zero lost events & exact FIFO ordering across reload/rollback!
@@ -1198,17 +1735,16 @@ impl HotState for ReflectedStateV1 {
 #[repr(align(16))]
 struct AlignedBuf<const N: usize>([u8; N]);
 
-fn raw_field<A: Allocator + Copy>(
-    name: &str,
+fn raw_field(
+    name: &'static str,
     type_id: TypeLayoutId,
     offset: usize,
     size: usize,
     align: usize,
     flags: FieldFlags,
-    alloc: A,
-) -> LayoutFieldDesc<A> {
+) -> LayoutFieldDesc {
     LayoutFieldDesc {
-        name: OwnString::from_str_in(name, alloc),
+        name,
         type_id,
         offset,
         size,
@@ -1225,22 +1761,25 @@ fn align_up(offset: usize, align: usize) -> usize {
 fn pack_raw_layout<A: Allocator + Copy>(
     name: &str,
     flags: LayoutFlags,
-    specs: &[(&str, TypeLayoutId, usize, usize, FieldFlags)],
+    specs: &[(&'static str, TypeLayoutId, usize, usize, FieldFlags)],
     alloc: A,
 ) -> RawStructLayout<A> {
     let mut max_align = 1usize;
     let mut cursor = 0usize;
-    let mut fields = OwnVec::new_in(alloc);
+    let erased = blaze_own::Erased::new(alloc);
+    let mut fields = crate::scratch(erased.handle());
     for &(fname, type_id, size, align, fflags) in specs {
         if align > max_align {
             max_align = align;
         }
         cursor = align_up(cursor, align);
-        fields.push(raw_field(fname, type_id, cursor, size, align, fflags, alloc));
+        with alloc = erased.handle() {
+            fields.push(raw_field(fname, type_id, cursor, size, align, fflags));
+        }
         cursor += size;
     }
     let total_size = align_up(cursor, max_align);
-    RawStructLayout::try_new(OwnString::from_str_in(name, alloc), total_size, max_align, flags, fields)
+    RawStructLayout::try_new(name, total_size, max_align, flags, fields.as_slice(), alloc)
         .expect("packed raw layout valid")
 }
 
@@ -1251,13 +1790,13 @@ fn comptime_reflection_bridge_builds_schema_and_raw_layout() {
 
     // 1. `HotState::raw_layout` builds verified layout from `ReflectedFieldInfo`.
     let raw = ReflectedStateV1::raw_layout(alloc).expect("raw_layout");
-    assert_eq!(raw.name.as_str(), "ReflectedState");
+    assert_eq!(raw.name(), "ReflectedState");
     assert_eq!(raw.size, core::mem::size_of::<ReflectedStateV1>());
     assert_eq!(raw.align, core::mem::align_of::<ReflectedStateV1>());
-    assert_eq!(raw.fields.len(), 3);
-    assert_eq!(raw.fields[0].offset, core::mem::offset_of!(ReflectedStateV1, tick));
-    assert_eq!(raw.fields[1].offset, core::mem::offset_of!(ReflectedStateV1, score));
-    assert_eq!(raw.fields[2].offset, core::mem::offset_of!(ReflectedStateV1, active));
+    assert_eq!(raw.fields().len(), 3);
+    assert_eq!(raw.fields()[0].offset, core::mem::offset_of!(ReflectedStateV1, tick));
+    assert_eq!(raw.fields()[1].offset, core::mem::offset_of!(ReflectedStateV1, score));
+    assert_eq!(raw.fields()[2].offset, core::mem::offset_of!(ReflectedStateV1, active));
 
     // Deterministic layout_id across repeated builds.
     let raw2 = ReflectedStateV1::raw_layout(alloc).expect("raw_layout 2");
@@ -1281,7 +1820,7 @@ fn comptime_reflection_bridge_builds_schema_and_raw_layout() {
     assert_eq!(slot.get().tick, 2);
     assert_eq!(slot.epoch(), GenEpoch(2));
 
-    // 3. `SchemaDesc::from_reflected_fields` matches `state_schema!` hash byte-for-byte.
+    // 3. The runtime builder agrees with the independently framed compile-time hash.
     let reflected_simple = [
         ReflectedSchemaField {
             name: "counter",
@@ -1309,62 +1848,83 @@ fn comptime_reflection_bridge_builds_schema_and_raw_layout() {
         RawVariantSpec { name: "Running", discriminant: 1, payload_offset: 4, fields: &running_fields },
     ];
     let erased = blaze_own::Erased::new(&alloc);
-    with alloc = blaze_own::Provide::provide(&erased) {
+    let storage = erased.handle();
+    with alloc = storage {
         let enum_layout =
             RawEnumLayout::try_new("AnimState", 8, 4, 0, 1, &variants).expect("enum layout");
+        let enum_layout = LinearGuard::new(enum_layout, move |layout| layout.drop_with(storage));
         assert_ne!(enum_layout.layout_id.0, 0);
-        enum_layout.free();
+        let mut variant = *enum_layout.variants.first().expect("idle variant");
+        assert_eq!(enum_layout.variant_name(&variant).expect("name"), "Idle");
+        assert!(enum_layout.variant_fields(&variant).expect("fields").is_empty());
+        variant.name_end = usize::MAX;
+        variant.fields_end = usize::MAX;
+        assert!(enum_layout.variant_name(&variant).is_err());
+        assert!(enum_layout.variant_fields(&variant).is_err());
+        for width in [3, 1] {
+            if let Ok(unexpected) = RawEnumLayout::try_new("Empty", 8, 4, 0, width, &[]) {
+                unexpected.free();
+                panic!("empty enum accepted");
+            }
+        }
     }
 
     // 5. Malformed layouts refused loudly up front.
     assert!(matches!(
         RawStructLayout::try_new(
-            OwnString::from_str_in("BadAlign", alloc),
+            "BadAlign",
             8,
             3,
             LayoutFlags::NONE,
-            OwnVec::new_in(alloc),
+            &[],
+            alloc,
         ),
         Err(HotReloadRefused::AlignmentUnsupported { align: 3, .. })
     ));
 
-    let mut dup_fields = OwnVec::new_in(alloc);
-    dup_fields.push(raw_field("x", TypeLayoutId::of_prim(PrimTy::U32), 0, 4, 4, FieldFlags::POD, alloc));
-    dup_fields.push(raw_field("x", TypeLayoutId::of_prim(PrimTy::U32), 4, 4, 4, FieldFlags::POD, alloc));
+    let dup_fields = [
+        raw_field("x", TypeLayoutId::of_prim(PrimTy::U32), 0, 4, 4, FieldFlags::POD),
+        raw_field("x", TypeLayoutId::of_prim(PrimTy::U32), 4, 4, 4, FieldFlags::POD),
+    ];
     assert!(matches!(
         RawStructLayout::try_new(
-            OwnString::from_str_in("Dup", alloc),
+            "Dup",
             8,
             4,
             LayoutFlags::NONE,
-            dup_fields,
+            &dup_fields,
+            alloc,
         ),
         Err(HotReloadRefused::DuplicateFieldName { .. })
     ));
 
-    let mut overlap_fields = OwnVec::new_in(alloc);
-    overlap_fields.push(raw_field("a", TypeLayoutId::of_prim(PrimTy::U64), 0, 8, 8, FieldFlags::POD, alloc));
-    overlap_fields.push(raw_field("b", TypeLayoutId::of_prim(PrimTy::U32), 4, 4, 4, FieldFlags::POD, alloc));
+    let overlap_fields = [
+        raw_field("a", TypeLayoutId::of_prim(PrimTy::U64), 0, 8, 8, FieldFlags::POD),
+        raw_field("b", TypeLayoutId::of_prim(PrimTy::U32), 4, 4, 4, FieldFlags::POD),
+    ];
     assert!(matches!(
         RawStructLayout::try_new(
-            OwnString::from_str_in("Overlap", alloc),
+            "Overlap",
             8,
             8,
             LayoutFlags::NONE,
-            overlap_fields,
+            &overlap_fields,
+            alloc,
         ),
         Err(HotReloadRefused::OverlappingFields { .. })
     ));
 
-    let mut oob_fields = OwnVec::new_in(alloc);
-    oob_fields.push(raw_field("big", TypeLayoutId::of_prim(PrimTy::U64), 4, 8, 4, FieldFlags::POD, alloc));
+    let oob_fields = [
+        raw_field("big", TypeLayoutId::of_prim(PrimTy::U64), 4, 8, 4, FieldFlags::POD),
+    ];
     assert!(matches!(
         RawStructLayout::try_new(
-            OwnString::from_str_in("Oob", alloc),
+            "Oob",
             8,
             8,
             LayoutFlags::NONE,
-            oob_fields,
+            &oob_fields,
+            alloc,
         ),
         Err(HotReloadRefused::FieldOutOfBounds { end: 12, struct_size: 8, .. })
     ));
@@ -1501,12 +2061,12 @@ fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
     let mut old_aligned = AlignedBuf([0u8; 64]);
     {
         let old_init = &mut old_aligned.0[..old.size];
-        old_init[old.fields[0].offset] = 0xAB;
-        old_init[old.fields[1].offset..old.fields[1].offset + 8]
+        old_init[old.fields()[0].offset] = 0xAB;
+        old_init[old.fields()[1].offset..old.fields()[1].offset + 8]
             .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-        old_init[old.fields[2].offset..old.fields[2].offset + 4]
+        old_init[old.fields()[2].offset..old.fields()[2].offset + 4]
             .copy_from_slice(&12345u32.to_le_bytes());
-        old_init[old.fields[3].offset..old.fields[3].offset + 8].copy_from_slice(&[7u8; 8]);
+        old_init[old.fields()[3].offset..old.fields()[3].offset + 8].copy_from_slice(&[7u8; 8]);
     }
     let old_buf = &old_aligned.0[..old.size];
 
@@ -1540,16 +2100,16 @@ fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
     assert_eq!(hooks.drop_calls, 1);
     assert_eq!(hooks.dropped_bytes_sum, 56); // 8 * 7
     assert_eq!(
-        &new_buf[new.fields[0].offset..new.fields[0].offset + 8],
+        &new_buf[new.fields()[0].offset..new.fields()[0].offset + 8],
         &0x1122_3344_5566_7788u64.to_le_bytes()
     );
     assert_eq!(
-        &new_buf[new.fields[1].offset..new.fields[1].offset + 8],
+        &new_buf[new.fields()[1].offset..new.fields()[1].offset + 8],
         &12345u64.to_le_bytes()
     );
-    assert_eq!(new_buf[new.fields[2].offset], 0xAB);
-    assert_eq!(&new_buf[new.fields[3].offset..new.fields[3].offset + 4], &[0u8; 4]);
-    assert_eq!(&new_buf[new.fields[4].offset..new.fields[4].offset + 8], &[0x55u8; 8]);
+    assert_eq!(new_buf[new.fields()[2].offset], 0xAB);
+    assert_eq!(&new_buf[new.fields()[3].offset..new.fields()[3].offset + 4], &[0u8; 4]);
+    assert_eq!(&new_buf[new.fields()[4].offset..new.fields()[4].offset + 8], &[0x55u8; 8]);
 
     // Added non-zeroable field without HAS_DEFAULT -> refused loudly!
     let bad_add = pack_raw_layout(
@@ -1604,7 +2164,7 @@ fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
     let mut rb_hooks = TrackingHooks::new(0x33);
     rb_hooks.fail_on_init_idx = Some(1);
     let mut rb_dst = AlignedBuf([0xEEu8; 64]);
-    let old_snapshot = *old_aligned.0.as_slice().first_chunk::<64>().expect("64");
+    let old_snapshot = old_aligned.0;
     let err = migrate_raw_layout(
         old_buf,
         &mut rb_dst.0[..two_inits.size],
@@ -1618,6 +2178,55 @@ fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
     assert_eq!(rb_hooks.drop_calls, 0);
     assert_eq!(old_aligned.0, old_snapshot);
     assert!(rb_dst.0[..two_inits.size].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn staged_migrations_rollback_across_states_before_any_drop() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut session = HotPatchSession::new(HotPatchLimits::SHIPPED, alloc);
+    let mut delta = ReloadDelta::new_in(alloc);
+    let ty = TypeLayoutId::const_from_name("Handle");
+    let flags = FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP);
+    let fields = [("a", ty, 8, 8, flags), ("b", ty, 8, 8, flags)];
+    for (index, name) in ["First", "Second"].iter().enumerate() {
+        let state_id = StateId(u32::try_from(index).expect("small index"));
+        let old = pack_raw_layout(
+            name, LayoutFlags::NONE, &[("old", ty, 8, 8, FieldFlags::NEEDS_DROP)], alloc,
+        );
+        session.register_state(state_id, old).expect("register");
+        let new_layout = pack_raw_layout(name, LayoutFlags::NONE, &fields[..=index], alloc);
+        delta.push_state_update(StateLayoutUpdate { state_id, new_layout }).expect("state update");
+    }
+    let mut hooks = TrackingHooks::new(1);
+    hooks.fail_on_init_idx = Some(1);
+    let mut first = [9; 8];
+    let mut second = [9; 8];
+    let mut a = [7; 8];
+    let mut b = [7; 16];
+    let mut buffers: [(StateId, &mut [u8], &mut [u8]); 2] = [
+        (StateId(0), &mut first, &mut a),
+        (StateId(1), &mut second, &mut b),
+    ];
+    let staged = session.prepare_reload(&delta, &NoConverters, alloc).expect("stage");
+    session.acquire_state_borrow(StateId(1)).expect("late borrow");
+    let policy = AlignmentPolicy::UnalignedSlice;
+    assert!(matches!(
+        session.commit_staged_with_migrations(staged, &mut buffers, policy, &mut hooks, alloc),
+        Err(HotReloadRefused::ActiveBorrowConflict { .. })
+    ));
+    assert_eq!(hooks.init_calls, 0);
+    session.release_state_borrow(StateId(1)).expect("release");
+    let staged = session.prepare_reload(&delta, &NoConverters, alloc).expect("restage");
+    assert!(matches!(
+        session.commit_staged_with_migrations(staged, &mut buffers, policy, &mut hooks, alloc),
+        Err(HotReloadRefused::InitHookFailed { .. })
+    ));
+    assert_eq!(hooks.rollback_calls, 2);
+    assert_eq!(hooks.drop_calls, 0);
+    assert_eq!(a, [0; 8]);
+    assert_eq!(b, [0; 16]);
+    assert_eq!(session.current_epoch(), GenEpoch(0));
 }
 
 #[test]
@@ -1705,13 +2314,33 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
         &[SlotId(1)],
     )
     .expect("push");
-    good.state_updates.push(StateLayoutUpdate { state_id: StateId(0), new_layout: st_v2 });
-    good.blob_updates.push(BlobUpdate {
+    good.push_state_update(StateLayoutUpdate { state_id: StateId(0), new_layout: st_v2 })
+        .expect("state update");
+    good.push_blob_update(BlobUpdate {
         asset_id: AssetId(10),
         new_hash: ContentId([0x20; 32]),
-    });
+    }).expect("blob update");
 
-    let batch = session.plan_reload(&good, &NoConverters, alloc).expect("valid reload");
+    let mut caller = *good.fn_patches().last().expect("caller patch");
+    assert_eq!(good.fn_patch_name(&caller).expect("patch name"), "caller_fn");
+    assert_eq!(good.fn_patch_callees(&caller).expect("callees"), &[SlotId(1)]);
+    caller.name_end = usize::MAX;
+    caller.callees_end = usize::MAX;
+    assert!(good.fn_patch_name(&caller).is_err());
+    assert!(good.fn_patch_callees(&caller).is_err());
+
+    let staged = session.prepare_reload(&good, &NoConverters, alloc).expect("prepare");
+    let mut old = [7u8; 8];
+    let mut new = [1u8; 16];
+    let batch = session.commit_staged_with_migrations(
+        staged,
+        &mut [(StateId(0), &mut old, &mut new)],
+        AlignmentPolicy::UnalignedSlice,
+        &mut crate::PodOnlyHooks,
+        alloc,
+    ).expect("valid reload");
+    assert_eq!(&new[..8], &old);
+    assert_eq!(&new[8..], &[0; 8]);
     assert_eq!(batch.telemetry.generation, GenEpoch(1));
     assert_eq!(batch.telemetry.fns_swapped, 2);
     assert_eq!(batch.telemetry.states_migrated, 1);
@@ -1722,25 +2351,31 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
     assert_eq!(session.page(leaf_page0).expect("leaf page").state, CodePageState::PendingRetire);
 
     // Verify strict action ordering: MapCodePage -> MigrateState -> SwapSlotAtomic* -> UpdateComptimeBlob -> RetireCodePage.
-    assert!(matches!(batch.actions[0], PatchAction::MapCodePage { .. }));
-    assert!(matches!(batch.actions[1], PatchAction::MigrateState { state_id: StateId(0), .. }));
-    assert!(matches!(batch.actions[2], PatchAction::SwapSlotAtomic { slot_id: SlotId(1), .. }));
-    assert!(matches!(batch.actions[3], PatchAction::SwapSlotAtomic { slot_id: SlotId(2), .. }));
-    assert!(matches!(batch.actions[4], PatchAction::UpdateComptimeBlob { asset_id: AssetId(10), .. }));
+    assert!(matches!(batch.actions()[0], PatchAction::MapCodePage { .. }));
+    assert!(matches!(batch.actions()[1], PatchAction::MigrateState { state_id: StateId(0), .. }));
+    assert!(matches!(batch.actions()[2], PatchAction::SwapSlotAtomic { slot_id: SlotId(1), .. }));
+    assert!(matches!(batch.actions()[3], PatchAction::SwapSlotAtomic { slot_id: SlotId(2), .. }));
+    assert!(matches!(batch.actions()[4], PatchAction::UpdateComptimeBlob { asset_id: AssetId(10), .. }));
     assert!(matches!(
-        batch.actions[5],
+        batch.actions()[5],
         PatchAction::RetireCodePage { page_id, .. } if page_id == caller_page0
     ));
 
     // Reclaiming while frame is still active yields 0 retired pages.
-    assert!(session.reclaim_quiescent_pages(alloc).expect("reclaim").is_empty());
+    assert!(session.reclaim_quiescent_pages(alloc).expect("reclaim").actions().is_empty());
 
     // Once active frame exits, `leaf_page0` cleanly retires!
+    let mut foreign = HotPatchSession::new(HotPatchLimits::SHIPPED, alloc);
+    assert!(foreign.prepare_reload(&ReloadDelta::new_in(alloc), &NoConverters, alloc).is_err());
+    foreign.register_slot(SlotId(1), "leaf_fn", sig_leaf, ContentId([1; 32]), 64, &[])
+        .expect("same slot in a different session");
+    let (_, frame) = foreign.exit_frame(frame).expect_err("foreign frame");
+    assert_eq!(session.page(leaf_page0).expect("pinned page").active_callers, 1);
     session.exit_frame(frame).expect("exit frame");
     let reclaimed = session.reclaim_quiescent_pages(alloc).expect("reclaim 2");
-    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed.actions().len(), 1);
     assert!(matches!(
-        reclaimed[0],
+        reclaimed.actions()[0],
         PatchAction::RetireCodePage { page_id, .. } if page_id == leaf_page0
     ));
     assert_eq!(session.page(leaf_page0).expect("leaf page").state, CodePageState::Retired);
@@ -1843,21 +2478,23 @@ fn field_type_for_size(size: usize, needs_drop: bool) -> (TypeLayoutId, usize) {
     }
 }
 
-fn build_model_layout<A: Allocator + Copy>(
+fn build_model_layout<'a>(
     name: &str,
     fields: &[ModelField],
-    alloc: A,
-) -> RawStructLayout<A> {
-    let mut specs: OwnVec<(&str, TypeLayoutId, usize, usize, FieldFlags), A> = OwnVec::new_in(alloc);
-    for mf in fields {
-        specs.push((DST_FIELD_NAMES[mf.name_idx], mf.type_id, mf.size, mf.align, mf.flags));
+    alloc: Alloc<'a>,
+) -> RawStructLayout<Alloc<'a>> {
+    let mut specs = crate::scratch(alloc);
+    with alloc = alloc {
+        for mf in fields {
+            specs.push((DST_FIELD_NAMES[mf.name_idx], mf.type_id, mf.size, mf.align, mf.flags));
+        }
     }
     pack_raw_layout(name, LayoutFlags::NONE, specs.as_slice(), alloc)
 }
 
 fn fill_model_buf<A: Allocator>(layout: &RawStructLayout<A>, fields: &[ModelField], buf: &mut [u8]) {
     buf.fill(0);
-    for (lf, mf) in layout.fields.as_slice().iter().zip(fields.iter()) {
+    for (lf, mf) in layout.fields().iter().zip(fields.iter()) {
         buf[lf.offset..lf.offset + lf.size].copy_from_slice(&mf.bytes[..mf.size]);
     }
 }
@@ -1875,7 +2512,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     // Part A: 20+ Generation Raw-Layout Evolution against Pure Reference Model
     // Proves: surviving bytes exact, exact DropRemoved count (0 leaks, 0 double-drops).
     // ------------------------------------------------------------------------
-    let mut model: OwnVec<ModelField, _> = OwnVec::new_in(alloc);
+    let mut model = crate::scratch::<ModelField>(alloc);
     // Start with 4 deterministic fields (mix of POD + NEEDS_DROP).
     for idx in 0..4usize {
         let needs_drop = idx % 2 == 1;
@@ -1890,7 +2527,9 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         for (bi, slot) in bytes[..size].iter_mut().enumerate() {
             *slot = seed_fill.wrapping_add(u8::try_from((idx * 13 + bi * 7) & 0xff).unwrap_or(1));
         }
-        model.push(ModelField { name_idx: idx, type_id, size, align, flags, bytes });
+        with alloc = alloc {
+            model.push(ModelField { name_idx: idx, type_id, size, align, flags, bytes });
+        }
     }
 
     let mut cur_layout = build_model_layout("EvolvingState", model.as_slice(), alloc);
@@ -1901,7 +2540,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     let mut actual_total_drops = 0usize;
 
     for gen_idx in 0..generations {
-        let mut next_model: OwnVec<ModelField, _> = OwnVec::new_in(alloc);
+        let mut next_model = crate::scratch::<ModelField>(alloc);
         let mut removed_needs_drop = 0usize;
 
         // Decide which existing fields survive vs get removed (keep at least 1 field).
@@ -1912,7 +2551,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
                     removed_needs_drop += 1;
                 }
             } else {
-                next_model.push(*mf);
+                with alloc = alloc { next_model.push(*mf) };
             }
         }
 
@@ -1946,14 +2585,15 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
             } else {
                 FieldFlags::POD
             };
-            next_model.push(ModelField {
+            let field = ModelField {
                 name_idx: cand_idx,
                 type_id,
                 size,
                 align,
                 flags,
                 bytes: [0u8; 8],
-            });
+            };
+            with alloc = alloc { next_model.push(field) };
         }
 
         // Shuffle field declaration order to exercise arbitrary reorderings & padding shifts!
@@ -2007,7 +2647,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         }
 
         // Verify EVERY field's exact bytes in `next_storage` match `next_model`!
-        for (lf, mf) in next_layout.fields.as_slice().iter().zip(next_model.as_slice().iter()) {
+        for (lf, mf) in next_layout.fields().iter().zip(next_model.as_slice().iter()) {
             if &next_storage.0[lf.offset..lf.offset + lf.size] != &mf.bytes[..mf.size] {
                 return Err(Broken::Oracle(HotPatchBroken::SurvivingFieldBytesMustMatchModel));
             }
@@ -2128,7 +2768,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         .register_slot(SlotId(2), "fn_b", sig_b, ContentId([2u8; 32]), 96, &[SlotId(1)])
         .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reg b", error: Some(e) }))?;
     session
-        .register_state(StateId(1), nz_old.clone())
+        .register_state(StateId(1), nz_old)
         .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reg st", error: Some(e) }))?;
 
     // D1. FnSigHash mismatch MUST be refused.
@@ -2171,8 +2811,11 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         alloc,
     );
     partial_fail
-        .state_updates
-        .push(StateLayoutUpdate { state_id: StateId(1), new_layout: bad_state });
+        .push_state_update(StateLayoutUpdate { state_id: StateId(1), new_layout: bad_state })
+        .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError {
+            context: "state update",
+            error: Some(e),
+        }))?;
     let fail_res = session.plan_reload_planted(&partial_fail, &NoConverters, alloc, plant);
     if fail_res.is_ok()
         || session.slot(SlotId(1)).map(|s| s.code_hash) != Some(ContentId([1u8; 32]))
@@ -2183,12 +2826,21 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     }
 
     // D4. Active caller frames prevent premature code-page retirement!
-    let mut held_frames = OwnVec::new_in(alloc);
+    // Keep the issuing session available to release outstanding pins on any oracle failure.
+    let mut pinned = LinearGuard::new(
+        (&mut session, cap::Vec::<crate::CallerFrameToken<Alloc<'_>>>::new()),
+        move |(session, frames)| frames.drop_with_fn(&alloc, |token| {
+            session.exit_frame(token).expect("release pinned frame");
+        }),
+    );
+    let (session, held_frames) = &mut *pinned;
+    // Reserve before acquiring any pins so a failed growth cannot strand a token.
+    with alloc = alloc { held_frames.reserve(active_frames_to_hold) };
     for _ in 0..active_frames_to_hold {
         let tok = session
             .enter_slot_frame(SlotId(1))
             .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "enter", error: Some(e) }))?;
-        held_frames.push(tok);
+        with alloc = alloc { held_frames.push(tok) };
     }
 
     let mut ok_delta = ReloadDelta::new_in(alloc);
@@ -2203,13 +2855,10 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "ok_reload", error: Some(e) }))?;
 
     // Check `page_a0` was NOT retired while `held_frames` are still active!
-    let retired_a0_early = batch.actions.as_slice().iter().any(|act| {
+    let retired_a0_early = batch.actions().iter().any(|act| {
         matches!(act, PatchAction::RetireCodePage { page_id, .. } if *page_id == page_a0)
     });
     if retired_a0_early {
-        while let Some(tok) = held_frames.pop() {
-            let _ = tok.release();
-        }
         return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
     }
 
@@ -2218,17 +2867,17 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         let remaining = held_frames.len();
         session
             .exit_frame(tok)
-            .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "exit", error: Some(e) }))?;
+            .map_err(|(e, _token)| Broken::Oracle(HotPatchBroken::HarnessError {
+                context: "exit",
+                error: Some(e),
+            }))?;
         let reclaimed = session
             .reclaim_quiescent_pages_planted(alloc, plant)
             .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reclaim", error: Some(e) }))?;
-        let retired_now = reclaimed.as_slice().iter().any(|act| {
+        let retired_now = reclaimed.actions().iter().any(|act| {
             matches!(act, PatchAction::RetireCodePage { page_id, .. } if *page_id == page_a0)
         });
         if remaining > 0 && retired_now {
-            while let Some(rem) = held_frames.pop() {
-                let _ = rem.release();
-            }
             return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
         }
         if remaining == 0 && !retired_now {
@@ -2297,5 +2946,5 @@ fn raw_layout_from_type_reflect_derives_zero_copy_v1_to_v2_migration() {
         .expect("v2 layout");
 
     let plan = diff_raw_layout(&v1, &v2, &NoConverters, a).expect("v1 -> v2 raw plan");
-    assert_eq!(plan.ops.len(), 4);
+    assert_eq!(plan.ops().len(), 4);
 }

@@ -11,7 +11,7 @@ pub(crate) struct TokenSet(BitArray<3>);
 /// `TokenSet`s should only include token `SyntaxKind`s, so the discriminant of any passed/included
 /// `SyntaxKind` must *not* be greater than that of the last token `SyntaxKind`.
 /// See #17037.
-const LAST_TOKEN_KIND_DISCRIMINANT: usize = SyntaxKind::SHEBANG as usize;
+const LAST_TOKEN_KIND_DISCRIMINANT: usize = SyntaxKind::SHEBANG.index();
 
 impl TokenSet {
     pub(crate) const EMPTY: TokenSet = TokenSet(BitArray::EMPTY);
@@ -20,7 +20,7 @@ impl TokenSet {
         let mut res: BitArray<3> = BitArray::EMPTY;
         let mut i = 0;
         while i < kinds.len() {
-            let discriminant = kinds[i] as usize;
+            let discriminant = kinds[i].index();
             debug_assert!(
                 discriminant <= LAST_TOKEN_KIND_DISCRIMINANT,
                 "Expected a token `SyntaxKind`"
@@ -36,12 +36,8 @@ impl TokenSet {
     }
 
     pub(crate) const fn contains(&self, kind: SyntaxKind) -> bool {
-        let discriminant = kind as usize;
-        debug_assert!(
-            discriminant <= LAST_TOKEN_KIND_DISCRIMINANT,
-            "Expected a token `SyntaxKind`"
-        );
-        self.0.has_bit(discriminant)
+        let discriminant = kind.index();
+        discriminant <= LAST_TOKEN_KIND_DISCRIMINANT && self.0.has_bit(discriminant)
     }
 }
 

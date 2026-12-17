@@ -50,13 +50,15 @@ pub const KINDS: [(&str, &str); 40] = [
 
 /// The kinds' names, in [`KINDS`]'s order (an error lists them).
 pub const KIND_NAMES: [&str; KINDS.len()] = {
-    let mut out = [""; KINDS.len()];
-    let mut i = 0;
-    while i < KINDS.len() {
-        out[i] = KINDS[i].0;
-        i += 1;
+    let mut names = [""; KINDS.len()];
+    let mut kinds: &[(&str, &str)] = &KINDS;
+    let mut slots: &mut [&str] = &mut names;
+    while let (Some((kind, rest)), Some((slot, tail))) = (kinds.split_first(), slots.split_first_mut()) {
+        *slot = kind.0;
+        kinds = rest;
+        slots = tail;
     }
-    out
+    names
 };
 
 /// The drawing kind `kind` is shown with (plain text's for a kind not in [`KINDS`]).
@@ -191,7 +193,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_drawing_and_a_name() {
-        assert_eq!(KIND_NAMES.len(), KINDS.len());
+        assert_eq!(KIND_NAMES, KINDS.map(|(kind, _)| kind));
         let mut names = KIND_NAMES.to_vec();
         names.sort_unstable();
         names.dedup();

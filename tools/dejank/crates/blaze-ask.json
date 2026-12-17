@@ -1,0 +1,60 @@
+{
+  "crate": "blaze-ask",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Handle board allocation failures and replace format_into! in simulation diagnostics.",
+      "mechanism": "Extend both board buffers fallibly and report the actual slot and task counts in ClaimError::Memory. Format simulation diagnostics with core::fmt.",
+      "files": [
+        "crates/blaze-ask/src/ask.rs",
+        "crates/blaze-ask/src/sim_tests.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Eliminate quadratic dependency cycle traversal, duplicate waiter registration, and cross-task cycle ordering bugs",
+      "mechanism": "Used claim-table ownership to detect cycles in O(1) before stack walking, prevented premature resume from re-enqueuing waiters on running claims, restored dependency ordering across task boundaries, bounded counter arithmetic, and eliminated finite-enum wildcards.",
+      "files": [
+        "crates/blaze-ask/src/ask.rs",
+        "crates/blaze-ask/src/counts.rs",
+        "crates/blaze-ask/src/need.rs",
+        "crates/blaze-ask/src/sim_tests.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked indexing across ask, counts, and need",
+      "mechanism": "Replaced 65 unchecked indexing sites across ask.rs, counts.rs, and need.rs with checked .get/.get_mut accessors.",
+      "files": [
+        "crates/blaze-ask/src/ask.rs",
+        "crates/blaze-ask/src/counts.rs",
+        "crates/blaze-ask/src/need.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live query-cycle/waiter engine consumed by blaze-query and blaze-ladder."
+  },
+  "conclusions": [
+    "All 6 source files audited and cleared of P0/P1 defects; finite-enum wildcards eliminated (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no remaining production `as` casts. Board slots and task tops and GateSet needs use cap::Vec with owner Drop cleanup through the original allocator. The public AskError::Cycle payload and its builders retain blaze_own::Vec.",
+    "Asker<'t, A, F> retains blaze_own::Vec<Frame<'t, A, F>, A> to preserve dropck for borrowed frames. A custom Drop would require 't and F to remain live through destruction. #![forbid(unsafe_code)] rules out the unsafe impl needed for #[may_dangle], and blaze_own provides no safe cap::Vec owner with that guarantee.",
+    "H382 static review only. No source changes, compilation or tests. Kept checked integer conversions and fallible reservations. ClaimError::Memory records both slot and task counts.",
+    "H405 static review. Board, frame and cycle growth now return memory errors and newly refused claims publish failure before stack cleanup. Retained the generic frame Vec for dropck and AskError::Cycle and GateSet::of signatures for blaze-ladder/src/front2/asks.rs, which matches the error exhaustively and relies on infallible gate construction.",
+    "H442 static audit. Ladder still receives ClaimError from Board::new_in and matches the unchanged AskError variants."
+  ]
+}

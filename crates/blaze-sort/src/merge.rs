@@ -16,16 +16,21 @@
 
 use core::ptr;
 
-use blaze_own::{Alloc, AllocFailure, RawBuf};
+use blaze_own::{Alloc, AllocFailure};
 
 /// Runs this long are sorted by insertion before the merges.
 pub(crate) const RUN: usize = 20;
 
 /// Stable insertion sort by `is_less`, by swaps: a panic in `is_less` leaves a permutation.
 pub(crate) fn insertion<T>(v: &mut [T], is_less: &mut impl FnMut(&T, &T) -> bool) {
+    // j starts below len and decreases only when positive, keeping both neighbors in range.
     for i in 1..v.len() {
         let mut j = i;
-        while j > 0 && is_less(&v[j], &v[j - 1]) {
+        while j > 0 {
+            let Some([left, right]) = v.get(j - 1..=j) else { break };
+            if !is_less(right, left) {
+                break;
+            }
             v.swap(j, j - 1);
             j -= 1;
         }
@@ -48,27 +53,25 @@ pub(crate) fn sort<T>(
         // A zero-sized type has one value: every order of it is the same bytes.
         return Ok(());
     }
-    let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(n / 2, alloc)?;
-    for run in v.chunks_mut(RUN) {
-        insertion(run, is_less);
-    }
-    let mut width = RUN;
-    while width < n {
-        let mut start = 0;
-        while start + width < n {
-            let mid = start + width;
-            let end = (mid + width).min(n);
-            if is_less(&v[mid], &v[mid - 1]) {
-                // SAFETY: `scratch` holds `n / 2` values, at least the shorter run's length
-                // (`min(width, end - mid) <= (end - start) / 2 <= n / 2`), and is apart from
-                // `v`.
-                unsafe { merge(&mut v[start..end], width, scratch.ptr(), is_less) };
-            }
-            start = end;
+    crate::sort::with_scratch::<T>(alloc, n / 2, |scratch| {
+        for run in v.chunks_mut(RUN) {
+            insertion(run, is_less);
         }
-        width = width.saturating_mul(2);
-    }
-    Ok(())
+        let mut width = RUN;
+        while width < n {
+            let span = width.saturating_mul(2);
+            for runs in v.chunks_mut(span) {
+                let Some([left, right]) = runs.get(width - 1..=width) else { break };
+                if is_less(right, left) {
+                    // SAFETY: both runs are nonempty and disjoint from scratch.
+                    // The shorter run is at most half of runs.len(), hence at most n / 2.
+                    unsafe { merge(runs, width, scratch.as_mut_ptr(), is_less) };
+                }
+            }
+            width = span;
+        }
+        Ok(())
+    })
 }
 
 /// The values of `[start, end)` of the scratch, owed to the slots from `dest` on: the gap a
@@ -82,13 +85,12 @@ struct Gap<T> {
 
 impl<T> Drop for Gap<T> {
     fn drop(&mut self) {
-        // SAFETY: `[start, end)` holds initialized values moved out of the slice, `[dest,
-        // dest + (end - start))` is the gap they left, and the two are in different
-        // allocations (the merge's invariant).
-        unsafe {
-            let len = self.end.offset_from_unsigned(self.start);
-            ptr::copy_nonoverlapping(self.start, self.dest, len);
-        }
+        // SAFETY: both cursors bound the remaining range of the same non-ZST
+        // scratch allocation, with start <= end even on comparator unwind.
+        let len = unsafe { self.end.offset_from_unsigned(self.start) };
+        // SAFETY: the initialized scratch range exactly fills the disjoint
+        // gap. No comparison runs between moving a value and updating the gap.
+        unsafe { ptr::copy_nonoverlapping(self.start, self.dest, len) };
     }
 }
 
@@ -96,7 +98,8 @@ impl<T> Drop for Gap<T> {
 ///
 /// # Safety
 ///
-/// `scratch` has room for `min(mid, v.len() - mid)` values and does not overlap `v`.
+/// `T` is non-zero-sized and `0 < mid < v.len()`. The caller grants exclusive
+/// access to aligned scratch for `min(mid, v.len() - mid)` values disjoint from `v`.
 unsafe fn merge<T>(
     v: &mut [T],
     mid: usize,
@@ -105,59 +108,58 @@ unsafe fn merge<T>(
 ) {
     let len = v.len();
     let base = v.as_mut_ptr();
+    let end = base.wrapping_add(len);
+    let split = base.wrapping_add(mid);
     if mid <= len - mid {
         // Forward: the left run out to the scratch, merged with the right run into `v` from
         // the front. The gap `[dest, right)` is always the scratch's count of values long.
         // SAFETY: the contract: the scratch holds `mid` values, apart from `v`.
         unsafe { ptr::copy_nonoverlapping(base, scratch, mid) };
-        // SAFETY: in bounds of the scratch's `mid` values and of `v`.
-        let mut gap = Gap { start: scratch, end: unsafe { scratch.add(mid) }, dest: base };
-        // SAFETY: as above.
-        let (mut right, right_end) = unsafe { (base.add(mid), base.add(len)) };
-        while gap.start < gap.end && right < right_end {
-            // SAFETY: both point at initialized values: the right run's unmerged ones and the
-            // scratch's.
-            let take_right = unsafe { is_less(&*right, &*gap.start) };
+        let mut gap = Gap { start: scratch, end: scratch.wrapping_add(mid), dest: base };
+        let mut right = split;
+        while gap.start < gap.end && right < end {
+            // SAFETY: right is before the end of the initialized right run.
+            let right_value = unsafe { &*right };
+            // SAFETY: gap.start still points to an initialized scratch value.
+            let left_value = unsafe { &*gap.start };
+            let take_right = is_less(right_value, left_value);
             let from = if take_right { right } else { gap.start };
             // SAFETY: `gap.dest` is in the gap, which is non-empty while values are owed;
             // `from` is one of them or the right run's next, not in the gap.
             unsafe { ptr::copy_nonoverlapping(from, gap.dest, 1) };
-            // SAFETY: each advance stays within its range's end.
-            unsafe {
-                gap.dest = gap.dest.add(1);
-                if take_right {
-                    right = right.add(1);
-                } else {
-                    gap.start = gap.start.add(1);
-                }
+            gap.dest = gap.dest.wrapping_add(1);
+            if take_right {
+                right = right.wrapping_add(1);
+            } else {
+                gap.start = gap.start.wrapping_add(1);
             }
         }
-        // `gap` drops: the rest of the left run fills `[dest, right_end)`.
+        // `gap` drops: the rest of the left run fills `[dest, right)`.
     } else {
         // Backward: the right run out to the scratch, merged with the left run into `v` from
-        // the back. The gap `[left, back)` is always the scratch's count of values long, so
-        // the guard copies them to `left`.
+        // the back. The gap `[gap.dest, back)` always has as many slots as there are
+        // values left in scratch, so the guard copies them to `gap.dest`.
         let right_len = len - mid;
         // SAFETY: the contract: the scratch holds `right_len` values, apart from `v`.
-        unsafe { ptr::copy_nonoverlapping(base.add(mid), scratch, right_len) };
-        // SAFETY: as above.
-        let mut gap = Gap { start: scratch, end: unsafe { scratch.add(right_len) }, dest: unsafe { base.add(mid) } };
-        // SAFETY: `base + len` is one past `v`'s end.
-        let mut back = unsafe { base.add(len) };
+        unsafe { ptr::copy_nonoverlapping(split, scratch, right_len) };
+        let mut gap = Gap { start: scratch, end: scratch.wrapping_add(right_len), dest: split };
+        let mut back = end;
         while base < gap.dest && gap.start < gap.end {
-            // SAFETY: the last unmerged value of each run, both initialized.
-            let take_left = unsafe { is_less(&*gap.end.sub(1), &*gap.dest.sub(1)) };
-            // SAFETY: `back - 1` is in the gap; the value moved is the left run's last or the
-            // scratch's last, neither in the gap. Then the gap is `[dest, back)` again.
-            unsafe {
-                back = back.sub(1);
-                if take_left {
-                    gap.dest = gap.dest.sub(1);
-                    ptr::copy_nonoverlapping(gap.dest, back, 1);
-                } else {
-                    gap.end = gap.end.sub(1);
-                    ptr::copy_nonoverlapping(gap.end, back, 1);
-                }
+            let right = gap.end.wrapping_sub(1);
+            let left = gap.dest.wrapping_sub(1);
+            // SAFETY: gap.end > gap.start, so right is the final live scratch value.
+            let right_value = unsafe { &*right };
+            // SAFETY: gap.dest > base, so left is the final live left-run value.
+            let left_value = unsafe { &*left };
+            let take_left = is_less(right_value, left_value);
+            back = back.wrapping_sub(1);
+            let from = if take_left { left } else { right };
+            // SAFETY: back is in the nonempty gap, disjoint from both candidates.
+            unsafe { ptr::copy_nonoverlapping(from, back, 1) };
+            if take_left {
+                gap.dest = left;
+            } else {
+                gap.end = right;
             }
         }
         // `gap` drops: what is left of the right run fills `[dest, back)`.

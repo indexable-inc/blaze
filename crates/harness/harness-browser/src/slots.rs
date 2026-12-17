@@ -122,12 +122,12 @@ impl Slots {
             return Some(s) != self.latched && Some(s) != self.newest;
         }
         // Not the newest either: a popup reads the newest while it writes the claimed slot.
-        Some(s) != self.latched && Some(s) != self.newest && self.out[usize::from(s)].is_none()
+        Some(s) != self.latched && Some(s) != self.newest && self.out.get(usize::from(s)).is_some_and(Option::is_none)
     }
 
     /// A slot to write now, or `None`: the paint is dropped, and a later latch asks for it again.
     pub fn claim(&mut self) -> Option<u8> {
-        let s = (0..SLOTS as u8).find(|s| self.writable(*s));
+        let s = (0..=u8::MAX).take(SLOTS).find(|s| self.writable(*s));
         if s.is_none() {
             self.dirty = true;
         }
@@ -137,9 +137,13 @@ impl Slots {
     /// Slot `slot` (from [`Self::claim`]) now holds the newest picture, frame `seq`; `delivered` is false when the
     /// app's queue was full and the frame was not sent.
     pub fn sent(&mut self, slot: u8, seq: u64, delivered: bool) -> After {
+        let Some(entry) = self.out.get_mut(usize::from(slot)) else {
+            self.dirty = true;
+            return After::RepaintLater;
+        };
         self.newest = Some(slot);
         if delivered {
-            self.out[usize::from(slot)] = Some(seq);
+            *entry = Some(seq);
             // This picture carries every change a dropped paint would have.
             self.dirty = false;
             After::Nothing
@@ -159,10 +163,8 @@ impl Slots {
         if generation != self.generation {
             return Ok(After::Nothing);
         }
-        if usize::from(slot) >= SLOTS {
-            return Err(LatchError::OutsideRing { generation, slot });
-        }
-        let Some(seq) = self.out[usize::from(slot)] else {
+        let entry = self.out.get_mut(usize::from(slot)).ok_or(LatchError::OutsideRing { generation, slot })?;
+        let Some(seq) = entry.take() else {
             return Err(LatchError::NotOutstanding { generation, slot });
         };
         for o in &mut self.out {
@@ -173,13 +175,12 @@ impl Slots {
                 *o = None;
             }
         }
-        self.out[usize::from(slot)] = None;
         self.latched = Some(slot);
         #[cfg(test)]
         if self.plant == Plant::NoRepaint {
             return Ok(After::Nothing);
         }
-        if self.dirty && (0..SLOTS as u8).any(|s| self.writable(s)) {
+        if self.dirty && (0..=u8::MAX).take(SLOTS).any(|s| self.writable(s)) {
             self.dirty = false;
             return Ok(After::Repaint);
         }

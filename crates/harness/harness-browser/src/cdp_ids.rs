@@ -16,7 +16,8 @@ use core::alloc::Allocator;
 
 use blaze_data::{Int, Kind, Map, Value};
 use blaze_json::{Duplicates, Event, Limits, Reader, Unwritable, WriteError, WriteOptions};
-use blaze_own::{BTreeMap, String, Vec};
+use blaze_own::{BTreeMap, String};
+use harness_proto::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
 /// The limits every CDP message is read under: the shipped bounds, a later duplicate key winning as serde_json's did.
@@ -84,16 +85,20 @@ pub enum Incoming<A: Allocator> {
     Orphan { id: i64 },
 }
 
-/// Every host id is pending.
+/// The id space is full or its configured size cannot be represented on this host.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
-pub struct IdsPending {
-    pub max: i32,
+pub enum IdsPending {
+    Full { max: i32 },
+    InvalidLimit { max: i32, error: core::num::TryFromIntError },
 }
 
 impl Show for IdsPending {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("every DevTools request id (1..=").int(self.max).str(") is pending");
+        match self {
+            Self::Full { max } => out.str("every DevTools request id (1..=").int(*max).str(") is pending"),
+            Self::InvalidLimit { max, error } => out.str("invalid DevTools request id limit ").int(*max).str(": ").put_display(error),
+        };
     }
 }
 
@@ -235,7 +240,7 @@ impl Show for IncomingError {
 pub struct CdpIds<A: Allocator + Clone> {
     alloc: A,
     next: i32,
-    /// The largest id handed out (i32::MAX: CEF takes a C int; smaller in tests, so ids wrap).
+    /// The largest id handed out, also the limit on pending requests.
     max: i32,
     /// host id -> (view, asker, or `None` once the asker's connection dropped)
     pending: BTreeMap<i32, (u64, Option<Asker>), A>,
@@ -247,9 +252,22 @@ pub struct CdpIds<A: Allocator + Clone> {
 fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i64>, InWhy> {
     let mut r = Reader::new_in(message, LIMITS, scratch.clone()).map_err(InWhy::NotJson)?;
     let mut id = None;
+    let mut first = true;
     // The reader's depth after a top-level key is 1; its value is the next event.
     let mut at_id = false;
     while let Some(item) = r.next().map_err(InWhy::NotJson)? {
+        if core::mem::take(&mut first) {
+            match item.event {
+                Event::StartMap => continue,
+                Event::Null => return Err(InWhy::NotObject(Kind::Null)),
+                Event::Bool(_) => return Err(InWhy::NotObject(Kind::Bool)),
+                Event::Int(_) => return Err(InWhy::NotObject(Kind::Int)),
+                Event::Float(_) => return Err(InWhy::NotObject(Kind::Float)),
+                Event::Text(_) => return Err(InWhy::NotObject(Kind::Text)),
+                Event::StartList => return Err(InWhy::NotObject(Kind::List)),
+                Event::Key(_) | Event::EndList | Event::EndMap => return Err(InWhy::NotObject(Kind::Null)),
+            }
+        }
         if core::mem::take(&mut at_id) {
             id = match item.event {
                 Event::Null => None,
@@ -263,13 +281,14 @@ fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i6
             };
             continue;
         }
-        if let Event::Key(k) = item.event
-            && r.depth() == 1
-        {
-            at_id = match k.as_plain() {
-                Some(plain) => plain == "id",
-                None => k.to_string_in(scratch.clone()).as_str() == "id",
-            };
+        if let Event::Key(k) = item.event {
+            if r.depth() == 1 {
+                at_id = match k.as_plain() {
+                    Some(plain) => plain == "id",
+                    // `"id"` is 2 ASCII bytes; even with `\uXXXX` escapes it is at most 12 raw bytes.
+                    None => k.raw().len() <= 12 && k.to_string_in(scratch.clone()).as_str() == "id",
+                };
+            }
         }
     }
     Ok(id)
@@ -278,7 +297,8 @@ fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i6
 impl<A: Allocator + Clone> CdpIds<A> {
     #[must_use]
     pub fn new(alloc: A) -> Self {
-        Self::with_ids(i32::MAX, alloc)
+        // Disconnected clients can leave ids pending until a view closes.
+        Self::with_ids(65_536, alloc)
     }
 
     fn with_ids(max: i32, alloc: A) -> Self {
@@ -294,6 +314,10 @@ impl<A: Allocator + Clone> CdpIds<A> {
 
     /// A fresh host id: the next of 1..=max not pending. Bounded: at most `max` steps.
     fn take_id(&mut self) -> Result<i32, IdsPending> {
+        let limit = usize::try_from(self.max).map_err(|error| IdsPending::InvalidLimit { max: self.max, error })?;
+        if self.pending.len() >= limit {
+            return Err(IdsPending::Full { max: self.max });
+        }
         for _ in 0..self.max {
             let id = self.next;
             self.next = if self.next >= self.max { 1 } else { self.next + 1 };
@@ -301,7 +325,7 @@ impl<A: Allocator + Clone> CdpIds<A> {
                 return Ok(id);
             }
         }
-        Err(IdsPending { max: self.max })
+        Err(IdsPending::Full { max: self.max })
     }
 
     fn key(&self, k: &str) -> String<A> {
@@ -402,8 +426,8 @@ impl<A: Allocator + Clone> CdpIds<A> {
     }
 
     /// Drop every request pending on view `view` (it closed): the askers, for the driver to answer, in host id order.
-    pub fn forget_view(&mut self, view: u64) -> Vec<Asker, A> {
-        let mut askers = Vec::new_in(self.alloc.clone());
+    pub fn forget_view(&mut self, view: u64) -> OwnedVec<Asker, A> where A: Allocator + Copy {
+        let mut askers = OwnedVec::new_in(self.alloc);
         self.pending.retain(|_, (v, a)| {
             if *v != view {
                 return true;
@@ -433,22 +457,19 @@ mod tests {
 
     type Ids = CdpIds<TestHeap>;
 
-    fn sent_id(text: &str) -> i64 {
-        blaze_json::read_in(text.as_bytes(), LIMITS, TestHeap).unwrap().get("id").and_then(Value::as_i64).unwrap()
-    }
-
-    fn json(text: &str) -> Value<TestHeap> {
-        blaze_json::read_in(text.as_bytes(), LIMITS, TestHeap).unwrap()
+    fn sent_id(text: &str) -> Result<i64, String<TestHeap>> {
+        let item = blaze_json::read_in(text.as_bytes(), LIMITS, TestHeap).map_err(|e| blaze_text::text_in(TestHeap, |out| out.put_display(&e)))?;
+        item.get("id").and_then(Value::as_i64).ok_or_else(|| blaze_text::text_in(TestHeap, |out| out.str("missing integer id in ").str(text)))
     }
 
     fn text_of(e: impl Show) -> String<TestHeap> {
         blaze_text::text_in(TestHeap, |out| out.show(&e))
     }
 
-    fn sent(r: Result<(i32, String<TestHeap>), OutgoingError>) -> String<TestHeap> {
-        let (id, text) = r.unwrap();
-        assert_eq!(i64::from(id), sent_id(&text));
-        text
+    fn sent(r: Result<(i32, String<TestHeap>), OutgoingError>) -> Result<String<TestHeap>, String<TestHeap>> {
+        let (id, text) = r.map_err(text_of)?;
+        assert_eq!(i64::from(id), sent_id(&text)?);
+        Ok(text)
     }
 
     fn answer(id: i64, rest: &str) -> String<TestHeap> {
@@ -460,77 +481,106 @@ mod tests {
     }
 
     #[test]
-    fn two_connections_with_the_same_ids_get_their_own_answers() {
+    fn two_connections_with_the_same_ids_get_their_own_answers() -> Result<(), String<TestHeap>> {
         let mut c = Ids::new(TestHeap);
-        let a = sent(c.outgoing(7, 1, r#"{"id":1,"method":"Runtime.evaluate","params":{"expression":"1"}}"#));
-        let b = sent(c.outgoing(7, 2, r#"{"id":1,"method":"Page.reload"}"#));
-        let (ha, hb) = (sent_id(&a), sent_id(&b));
+        let a = sent(c.outgoing(7, 1, r#"{"id":1,"method":"Runtime.evaluate","params":{"expression":"1"}}"#))?;
+        let b = sent(c.outgoing(7, 2, r#"{"id":1,"method":"Page.reload"}"#))?;
+        let (ha, hb) = (sent_id(&a)?, sent_id(&b)?);
         assert_ne!(ha, hb);
-        let Incoming::Answer { asker, message, .. } = c.incoming(7, answer(hb, r#","result":{}"#).as_bytes()).unwrap() else { panic!() };
+        let Incoming::Answer { asker, message, .. } = c.incoming(7, answer(hb, r#","result":{}"#).as_bytes()).map_err(text_of)? else {
+            return Err(String::from_str_in("expected a CDP answer", TestHeap));
+        };
         assert_eq!(asker, Asker::Conn { conn: 2, id: one() });
-        assert_eq!(sent_id(&message), 1);
-        let Incoming::Answer { asker, .. } = c.incoming(7, answer(ha, r#","result":{"v":1}"#).as_bytes()).unwrap() else { panic!() };
+        assert_eq!(sent_id(&message)?, 1);
+        let Incoming::Answer { asker, .. } = c.incoming(7, answer(ha, r#","result":{"v":1}"#).as_bytes()).map_err(text_of)? else {
+            return Err(String::from_str_in("expected a CDP answer", TestHeap));
+        };
         assert_eq!(asker, Asker::Conn { conn: 1, id: one() });
         assert_eq!(c.pending(), 0);
+        Ok(())
     }
 
     /// The text sent is serde_json's: compact, keys sorted, the client's other fields kept, and on the answer its own
     /// id back as it wrote it.
     #[test]
-    fn the_wire_text_is_compact_with_sorted_keys() {
+    fn the_wire_text_is_compact_with_sorted_keys() -> Result<(), String<TestHeap>> {
         let mut c = Ids::new(TestHeap);
-        let (id, text) = c.outgoing(1, 1, r#"{"params":{"b":1,"a":[true,null]},"method":"X","id":7}"#).unwrap();
+        let (id, text) = c.outgoing(1, 1, r#"{"params":{"b":1,"a":[true,null]},"method":"X","id":7}"#).map_err(text_of)?;
         assert_eq!(text.as_str(), answer(i64::from(id), r#","method":"X","params":{"a":[true,null],"b":1}"#).as_str());
-        let Incoming::Answer { message, .. } = c.incoming(1, answer(i64::from(id), r#","result":{"z":2,"y":"s"}"#).as_bytes()).unwrap() else {
-            panic!()
+        let Incoming::Answer { message, .. } = c.incoming(1, answer(i64::from(id), r#","result":{"z":2,"y":"s"}"#).as_bytes()).map_err(text_of)? else {
+            return Err(String::from_str_in("expected a CDP answer", TestHeap));
         };
         assert_eq!(message.as_str(), r#"{"id":7,"result":{"y":"s","z":2}}"#);
-        let t = c.host_request(2, HostAsk::RuntimeEnable, "Runtime.enable", Value::Map(Map::new_in(TestHeap))).unwrap();
-        assert_eq!(t.as_str(), answer(sent_id(&t), r#","method":"Runtime.enable","params":{}"#).as_str());
+        let t = c.host_request(2, HostAsk::RuntimeEnable, "Runtime.enable", Value::Map(Map::new_in(TestHeap))).map_err(text_of)?;
+        assert_eq!(t.as_str(), answer(sent_id(&t)?, r#","method":"Runtime.enable","params":{}"#).as_str());
+        Ok(())
     }
 
     #[test]
-    fn events_orphans_and_forgetting() {
+    fn events_orphans_and_forgetting() -> Result<(), String<TestHeap>> {
         let mut c = Ids::new(TestHeap);
-        assert!(matches!(c.incoming(3, br#"{"method":"Page.loadEventFired","params":{"id":4}}"#).unwrap(), Incoming::Event));
-        assert!(matches!(c.incoming(3, br#"{"id":null,"method":"X"}"#).unwrap(), Incoming::Event));
-        let a = sent(c.outgoing(3, 9, r#"{"id":5,"method":"DOM.getDocument"}"#));
+        assert!(matches!(c.incoming(3, br#"{"method":"Page.loadEventFired","params":{"id":4}}"#).map_err(text_of)?, Incoming::Event));
+        assert!(matches!(c.incoming(3, br#"{"id":null,"method":"X"}"#).map_err(text_of)?, Incoming::Event));
+        let a = sent(c.outgoing(3, 9, r#"{"id":5,"method":"DOM.getDocument"}"#))?;
         c.forget_conn(9);
-        let id = sent_id(&a);
-        assert!(matches!(c.incoming(3, answer(id, r#","result":{}"#).as_bytes()).unwrap(), Incoming::Orphan { id: i } if i == id));
-        let t = c.host_request(4, HostAsk::TargetInfo, "Target.getTargetInfo", json("{}")).unwrap();
-        assert_eq!(&c.forget_view(4)[..], &[Asker::Host(HostAsk::TargetInfo)]);
-        let id = sent_id(&t);
-        assert!(matches!(c.incoming(4, answer(id, "").as_bytes()).unwrap(), Incoming::Orphan { id: i } if i == id));
+        let id = sent_id(&a)?;
+        assert!(matches!(c.incoming(3, answer(id, r#","result":{}"#).as_bytes()).map_err(text_of)?, Incoming::Orphan { id: i } if i == id));
+        let t = c.host_request(4, HostAsk::TargetInfo, "Target.getTargetInfo", Value::Map(Map::new_in(TestHeap))).map_err(text_of)?;
+        assert_eq!(c.forget_view(4).as_slice(), &[Asker::Host(HostAsk::TargetInfo)]);
+        let id = sent_id(&t)?;
+        assert!(matches!(c.incoming(4, answer(id, "").as_bytes()).map_err(text_of)?, Incoming::Orphan { id: i } if i == id));
+        Ok(())
     }
 
     #[test]
-    fn refuses_what_is_not_a_request_and_crossed_answers() {
+    fn refuses_what_is_not_a_request_and_crossed_answers() -> Result<(), String<TestHeap>> {
+        let refusal = || String::from_str_in("expected a CDP refusal", TestHeap);
         let mut c = Ids::new(TestHeap);
-        assert!(text_of(c.outgoing(1, 1, "[]").unwrap_err()).contains("connection 1"));
-        assert!(text_of(c.outgoing(1, 1, "{").unwrap_err()).contains("not a JSON object"));
-        assert!(text_of(c.outgoing(1, 1, r#"{"method":"X"}"#).unwrap_err()).contains("no \"id\""));
-        assert!(text_of(c.outgoing(1, 1, r#"{"id":"a","method":"X"}"#).unwrap_err()).contains("not a number"));
-        assert!(text_of(c.outgoing(1, 1, r#"{"id":2}"#).unwrap_err()).contains("method"));
-        let a = sent(c.outgoing(1, 1, r#"{"id":2,"method":"X"}"#));
-        let id = sent_id(&a);
-        let e = c.incoming(2, answer(id, "").as_bytes()).unwrap_err();
+        assert!(text_of(c.outgoing(1, 1, "[]").err().ok_or_else(refusal)?).contains("connection 1"));
+        assert!(text_of(c.outgoing(1, 1, "{").err().ok_or_else(refusal)?).contains("not a JSON object"));
+        assert!(text_of(c.outgoing(1, 1, r#"{"method":"X"}"#).err().ok_or_else(refusal)?).contains("no \"id\""));
+        assert!(text_of(c.outgoing(1, 1, r#"{"id":"a","method":"X"}"#).err().ok_or_else(refusal)?).contains("not a number"));
+        assert!(text_of(c.outgoing(1, 1, r#"{"id":2}"#).err().ok_or_else(refusal)?).contains("method"));
+        let a = sent(c.outgoing(1, 1, r#"{"id":2,"method":"X"}"#))?;
+        let id = sent_id(&a)?;
+        let e = c.incoming(2, answer(id, "").as_bytes()).err().ok_or_else(refusal)?;
         assert!(text_of(e).contains("sent to view 1"));
         assert_eq!(c.pending(), 1, "a crossed answer leaves the request pending for its own view");
-        assert!(matches!(c.incoming(1, br#"{"id":"x"}"#).unwrap_err().why, InWhy::BadId(Kind::Text)));
-        assert!(matches!(c.incoming(1, b"{\"id\":").unwrap_err().why, InWhy::NotJson(_)));
+        assert!(matches!(c.incoming(1, br#"{"id":"x"}"#).err().ok_or_else(refusal)?.why, InWhy::BadId(Kind::Text)));
+        assert!(matches!(c.incoming(1, b"{\"id\":").err().ok_or_else(refusal)?.why, InWhy::NotJson(_)));
+        Ok(())
     }
 
     #[test]
-    fn ids_wrap_and_skip_pending() {
+    fn ids_wrap_and_skip_pending() -> Result<(), String<TestHeap>> {
         let mut c = Ids::new(TestHeap);
-        c.next = i32::MAX;
-        let a = sent(c.outgoing(1, 1, r#"{"id":1,"method":"X"}"#));
-        assert_eq!(sent_id(&a), i64::from(i32::MAX));
-        let b = sent(c.outgoing(1, 1, r#"{"id":2,"method":"X"}"#));
-        assert_eq!(sent_id(&b), 1);
-        c.next = i32::MAX;
-        let d = sent(c.outgoing(1, 1, r#"{"id":3,"method":"X"}"#));
-        assert_eq!(sent_id(&d), 2, "skips MAX and 1, both pending");
+        c.next = c.max;
+        let a = sent(c.outgoing(1, 1, r#"{"id":1,"method":"X"}"#))?;
+        assert_eq!(sent_id(&a)?, i64::from(c.max));
+        let b = sent(c.outgoing(1, 1, r#"{"id":2,"method":"X"}"#))?;
+        assert_eq!(sent_id(&b)?, 1);
+        c.next = c.max;
+        let d = sent(c.outgoing(1, 1, r#"{"id":3,"method":"X"}"#))?;
+        assert_eq!(sent_id(&d)?, 2, "skips MAX and 1, both pending");
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_refuses_non_object_json_and_handles_escaped_id() -> Result<(), String<TestHeap>> {
+        let mut c = Ids::new(TestHeap);
+        assert!(matches!(c.incoming(1, b"[]"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::List) })));
+        assert!(matches!(c.incoming(1, b"42"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Int) })));
+        assert!(matches!(c.incoming(1, b"\"hi\""), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Text) })));
+        assert!(matches!(c.incoming(1, b"null"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Null) })));
+        assert!(matches!(c.incoming(1, b"true"), Err(IncomingError { view: 1, why: InWhy::NotObject(Kind::Bool) })));
+
+        let a = sent(c.outgoing(1, 1, r#"{"id":9,"method":"X"}"#))?;
+        let hid = sent_id(&a)?;
+        let escaped = blaze_text::text_in(TestHeap, |out| out.str(r#"{"\u0069d":"#).int(hid).str(r#","result":{}}"#));
+        let Incoming::Answer { asker, .. } = c.incoming(1, escaped.as_bytes()).map_err(text_of)? else {
+            return Err(String::from_str_in("expected escaped id to match pending request", TestHeap));
+        };
+        assert_eq!(asker, Asker::Conn { conn: 1, id: ClientId::Int(Int::from_i64(9)) });
+        Ok(())
     }
 }

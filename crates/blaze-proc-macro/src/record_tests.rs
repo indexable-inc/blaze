@@ -8,12 +8,53 @@ use bstd::cx::Cx;
 use bstd::io::Io;
 use bstd::test::{Given, Seeds, seeded};
 
+use crate::TestValue;
 use super::{DirStore, FilesError, OnDir, RecordPlant};
 
 const KEYS: u32 = 24;
 
+#[test]
+fn loose_count_requires_space_for_origins_and_tail() {
+    let mut bytes = [0u8; 4 + 17 + 8];
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(super::Cursor { bytes: &bytes }.loose_count().required("exact fit"), 1);
+    assert!(matches!(
+        super::Cursor { bytes: &bytes[..bytes.len() - 1] }.loose_count(),
+        Err(super::Corrupt::Shape("the token count"))
+    ));
+    bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(super::Cursor { bytes: &bytes }.loose_count().is_err());
+    assert!(super::Cursor { bytes: &[0; 11] }.loose_count().is_err());
+}
+
 fn key(k: u32) -> ContentId {
     ContentId::of("blaze-proc-macro record test", &k.to_le_bytes())
+}
+
+#[test]
+fn short_reads_do_not_replace_a_valid_list() {
+    let io = Io::sim(17);
+    let dir = io.need_fs().required("filesystem").root();
+    let store = DirStore::on(OnDir { cx: io.spawner(), boot: None, dir }, RecordPlant::None);
+    let id = key(7);
+    let original = b"first complete list";
+    store.put(Kind::List, id, original).required("first publication");
+    let lists = blaze_core::FileName::new("list").required("list directory");
+    io.with_sim(|sim| sim.short_reads(lists, 1)).required("simulated world");
+    assert_eq!(store.get(Kind::List, &id).required("get").as_deref(), Some(original.as_slice()));
+    assert!(matches!(store.put(Kind::List, id, b"other list"), Err(FilesError::OtherBytes { .. })));
+    // A second publisher saw a miss before the first one won. Its locked recheck
+    // must honor the first writer even with split reads.
+    let name = DirStore::name(Kind::List, &id);
+    let lock = super::RecordName::from_ascii(b".record-repair.lock");
+    let other = b"other list";
+    let mut whole = other.to_vec();
+    whole.extend_from_slice(&ContentId::of(super::SEAL, other).0);
+    let result = with alloc = blaze_own::testing::heap().alloc() {
+        store.files.repair_sealed(lock, &name, other, &whole, None, false)
+    };
+    assert!(matches!(result, Err(FilesError::OtherBytes { .. })));
+    assert_eq!(store.get(Kind::List, &id).required("get again").as_deref(), Some(original.as_slice()));
 }
 
 /// The longest value: past two sectors, so a cut can tear one.
@@ -21,9 +62,10 @@ const LONGEST: usize = 1400;
 
 /// Key `k`'s one value (rule 21), written into `into`: from empty to past two sectors.
 fn payload(k: u32, into: &mut [u8; LONGEST]) -> &[u8] {
-    let len = (k as usize * 131) % LONGEST;
+    let k = usize::try_from(k).required("test key fits usize");
+    let len = (k * 131) % LONGEST;
     for (i, byte) in into[..len].iter_mut().enumerate() {
-        *byte = (k as usize * 7 + i * 13 + 1) as u8;
+        *byte = (k * 7 + i * 13 + 1).to_le_bytes()[0];
     }
     &into[..len]
 }
@@ -88,6 +130,7 @@ fn the_oracle_catches_a_read_that_skips_the_seal() {
 /// Durable-state DST for `DirStore::{get_c_probe, put_c_probe}`: verifies crash/failure
 /// whole-or-absent invariant, atomic compare-and-publish conflict detection (`OtherBytes`),
 /// and oversized-record replacement across seeded fault schedules.
+#[cfg(feature = "runtime")]
 fn c_probe_program(io: &Io, plant: RecordPlant) -> Result<(), FilesError> {
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, plant);
@@ -128,6 +171,7 @@ fn c_probe_program(io: &Io, plant: RecordPlant) -> Result<(), FilesError> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_compare_and_publish_survives_crashes_and_rejects_conflicts() {
     match seeded(
         "blaze-proc-macro",
@@ -146,6 +190,7 @@ fn c_probe_compare_and_publish_survives_crashes_and_rejects_conflicts() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_dst_catches_planted_blind_overwrite() {
     match seeded(
         "blaze-proc-macro",
@@ -166,6 +211,7 @@ fn c_probe_dst_catches_planted_blind_overwrite() {
 /// Concurrent corrupted-record repair interleaving: places a corrupted file at `c-probe/<k>`,
 /// races two workers repairing it with conflicting answers (`want_a` vs `want_b`) on a shared
 /// store, and asserts exact-one-winner + `OtherBytes` on the loser + winner intact on disk.
+#[cfg(feature = "runtime")]
 fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
     let dir_path = std::env::temp_dir().join(std::format!(
         "blaze-cprobe-repair-{}-{:?}",
@@ -223,7 +269,11 @@ fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("silent overwrite: both conflicting repairers succeeded");
             }
-            _ => {
+            (Err(_), Err(_))
+            | (Ok(()), Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }))
+            | (Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }), Ok(())) => {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("unexpected repair failure");
             }
@@ -249,11 +299,13 @@ fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_concurrent_repair_serializes_and_rejects_conflicts() {
-    run_concurrent_repair_trial(RecordPlant::None).expect("serialized repair must reject conflict");
+    run_concurrent_repair_trial(RecordPlant::None).required("serialized repair must reject conflict");
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_concurrent_repair_catches_unserialized_repair() {
     let err = run_concurrent_repair_trial(RecordPlant::UnserializedRepair)
         .expect_err("planted UnserializedRepair must be caught");
@@ -264,12 +316,13 @@ fn c_probe_concurrent_repair_catches_unserialized_repair() {
 /// records under `bstd::test::seeded`, drives `put_c_probe` repair (`Effect::Lock` -> protected
 /// bounded re-read -> `publish` -> `Effect::Unlock`) across power cuts and I/O failures, and
 /// exercises the interleaved conflicting repairer after a committed repair.
+#[cfg(feature = "runtime")]
 fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesError> {
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, plant);
     let alloc = blaze_own::testing::heap().alloc();
-    let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).map_err(|_| {
-        FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(0)) }
+    let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).map_err(|cause| {
+        FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(0)), cause: super::RecordStop::Task(cause) }
     })?;
     let fs_root = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let mut value = [0u8; LONGEST];
@@ -290,7 +343,7 @@ fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesEr
     for k in 0..4u32 {
         let want = payload(k, &mut value);
         let name = DirStore::named(b"c-probe/", &key(k));
-        let rel = bstd::path::Path::new(name.as_str()).map_err(|_| FilesError::Name { name })?;
+        let rel = bstd::path::Path::new(name.as_str()).map_err(|cause| FilesError::Name { name, cause })?;
         // If absent, seed a torn/corrupted record so `put_c_probe` enters the repair-lock path
         // (`Effect::Lock` -> bounded re-read -> `publish` -> `Effect::Unlock`) under fault injection.
         if store.get_c_probe(&key(k), alloc)?.is_none() {
@@ -322,6 +375,7 @@ fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesEr
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_repair_lock_survives_crashes_and_failures_in_sim() {
     match seeded(
         "blaze-proc-macro",
@@ -340,6 +394,7 @@ fn c_probe_repair_lock_survives_crashes_and_failures_in_sim() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_repair_lock_sim_catches_unserialized_repair() {
     match seeded(
         "blaze-proc-macro",
@@ -361,6 +416,7 @@ fn c_probe_repair_lock_sim_catches_unserialized_repair() {
 /// `Sim::short_reads`: forces repeated short positional reads (`one_in = 1`) on `c-probe/` and
 /// verifies that a valid sealed record is read whole without triggering false corruption repair,
 /// while a conflicting `put_c_probe` is rejected with `OtherBytes`.
+#[cfg(feature = "runtime")]
 fn run_c_probe_short_reads_dst(plant: RecordPlant) -> Result<(), &'static str> {
     let alloc = blaze_own::testing::heap().alloc();
     for seed in 0..32u32 {
@@ -394,11 +450,13 @@ fn run_c_probe_short_reads_dst(plant: RecordPlant) -> Result<(), &'static str> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_short_reads_dst_preserves_valid_records_without_repair() {
-    run_c_probe_short_reads_dst(RecordPlant::None).expect("short-read loop must preserve valid records");
+    run_c_probe_short_reads_dst(RecordPlant::None).required("short-read loop must preserve valid records");
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_short_reads_dst_catches_planted_single_read() {
     let err = run_c_probe_short_reads_dst(RecordPlant::SingleReadCProbe)
         .expect_err("planted SingleReadCProbe must be caught under Sim::short_reads");
@@ -411,6 +469,7 @@ fn c_probe_short_reads_dst_catches_planted_single_read() {
 /// `put_c_probe` writes on the same missing key across 32 rounds. Proves sibling temporary
 /// filenames include a per-world nonce so independent processes never collide on `.<key>.0.bstd-new`
 /// or corrupt the winning sealed record.
+#[cfg(feature = "runtime")]
 fn run_cross_world_publish_race() -> Result<(), &'static str> {
     let dir_path = std::env::temp_dir().join(std::format!("blaze-cprobe-cross-world-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir_path);
@@ -463,7 +522,11 @@ fn run_cross_world_publish_race() -> Result<(), &'static str> {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("cross-world race allowed both conflicting puts to succeed");
             }
-            _ => {
+            (Err(_), Err(_))
+            | (Ok(()), Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }))
+            | (Err(FilesError::World(_) | FilesError::NoTree | FilesError::Effect(_)
+                | FilesError::Name { .. } | FilesError::Stopped { .. } | FilesError::RepairAndUnlock { .. }), Ok(())) => {
                 let _ = std::fs::remove_dir_all(&dir_path);
                 return Err("unexpected error in cross-world publish race");
             }
@@ -474,8 +537,9 @@ fn run_cross_world_publish_race() -> Result<(), &'static str> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_publish_if_absent_isolates_temp_files() {
-    run_cross_world_publish_race().expect("independent native worlds must never collide on sibling temp files");
+    run_cross_world_publish_race().required("independent native worlds must never collide on sibling temp files");
 }
 
 /// Deterministic simulation (DST) for cross-world `publish_if_absent` under `bstd::test::seeded`:
@@ -489,6 +553,7 @@ fn c_probe_cross_world_publish_if_absent_isolates_temp_files() {
 ///
 /// With `planted_shared_temp == true`, both peers omit the per-world nonce (`None`), reproducing
 /// the pre-fix `.<leaf>.0.bstd-new` collision bug so the oracle must catch it deterministically.
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result<(), FilesError> {
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, RecordPlant::None);
@@ -542,10 +607,10 @@ fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result
         let peer_b = io.peer_world_for_test(nonce_b).ok_or(FilesError::NoTree)?;
         let cx_a = peer_a
             .cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME)
-            .map_err(|_| FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(k)) })?;
+            .map_err(|cause| FilesError::Stopped { name, cause: super::RecordStop::Task(cause) })?;
         let cx_b = peer_b
             .cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME)
-            .map_err(|_| FilesError::Stopped { name: DirStore::named(b"c-probe/", &key(k)) })?;
+            .map_err(|cause| FilesError::Stopped { name, cause: super::RecordStop::Task(cause) })?;
         let dir_a = peer_a.need_fs().map_err(|_| FilesError::NoTree)?.root();
         let dir_b = peer_b.need_fs().map_err(|_| FilesError::NoTree)?.root();
 
@@ -595,6 +660,7 @@ fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_dst_survives_crashes_and_isolates_peers() {
     match seeded(
         "blaze-proc-macro",
@@ -613,6 +679,7 @@ fn c_probe_cross_world_dst_survives_crashes_and_isolates_peers() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_dst_catches_planted_shared_temp_collision() {
     match seeded(
         "blaze-proc-macro",
@@ -639,7 +706,7 @@ fn c_probe_repair_preserves_both_op_and_unlock_errors() {
     let lock_name = super::RecordName::from_ascii(b"c-probe/.repair.lock");
     let combined = super::combine_repair_and_unlock(
         Err(FilesError::OtherBytes { name }),
-        Err(FilesError::Stopped { name: lock_name }),
+        Err(FilesError::Stopped { name: lock_name, cause: super::RecordStop::Limit }),
     )
     .expect_err("combined repair + unlock error");
     assert!(matches!(combined, FilesError::RepairAndUnlock { .. }));
@@ -650,7 +717,7 @@ fn c_probe_repair_preserves_both_op_and_unlock_errors() {
     );
     assert!(super::combine_repair_and_unlock(Ok(()), Ok(())).is_ok());
     assert!(matches!(
-        super::combine_repair_and_unlock(Ok(()), Err(FilesError::Stopped { name: lock_name })),
+        super::combine_repair_and_unlock(Ok(()), Err(FilesError::Stopped { name: lock_name, cause: super::RecordStop::Limit })),
         Err(FilesError::Stopped { .. })
     ));
 }
@@ -744,11 +811,11 @@ fn zero_production_native_world_or_io_native_in_proc_macro_src() {
         "scanner must allow #[cfg(test)] helpers"
     );
 
-    let (src_io, manifest_root) = super::native_world(super::Path::new(env!("CARGO_MANIFEST_DIR"))).expect("manifest dir world");
-    let src_root = manifest_root.subdir(&bstd::path::Path::new("src").expect("src"));
-    let cx = src_io.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME).expect("cx");
+    let (src_io, manifest_root) = super::native_world(super::Path::new(env!("CARGO_MANIFEST_DIR"))).required("manifest dir world");
+    let src_root = manifest_root.subdir(&bstd::path::Path::new("src").required("src"));
+    let cx = src_io.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME).required("cx");
     let alloc = blaze_own::testing::heap().alloc();
-    let mut files = blaze_own::Vec::new_in(alloc);
+    let mut files = with alloc = alloc { crate::guarded::Scratch::new() };
     let limits = bstd::fs::WalkLimits { folders: 256, entries: 4096, depth: 16 };
     src_root
         .walk(&cx, None, limits, cx.frame(), |entries, enter| {
@@ -759,18 +826,18 @@ fn zero_production_native_world_or_io_native_in_proc_macro_src() {
                 }
                 let name = entries.name(i);
                 if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
-                    let rel = entries.path(i).expect("walk rel path");
-                    files.push(rel);
+                    let rel = entries.path(i).required("walk rel path");
+                    with alloc = alloc { files.push(rel); }
                 }
             }
             Ok::<_, bstd::fs::FsError>(())
         })
-        .expect("walk src");
+        .required("walk src");
     let scanned = files.len();
-    for bpath in files.iter() {
+    for bpath in files.as_slice() {
         let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "proc-macro src scan");
-        src_root.read_all(&cx, bpath, &mut bytes).expect("read src file");
-        let text = core::str::from_utf8(bytes.as_slice()).expect("utf8 src file");
+        src_root.read_all(&cx, bpath, &mut bytes).required("read src file");
+        let text = core::str::from_utf8(bytes.as_slice()).required("utf8 src file");
         if let Some(line) = first_prod_native_world_line(text) {
             panic!(
                 "production native_world/Io::native call forbidden in crates/blaze-proc-macro/src/{}:{line} (exhausts Linux RLIMIT_MEMLOCK)",
@@ -787,28 +854,30 @@ fn zero_production_native_world_or_io_native_in_proc_macro_src() {
 /// caller-provided `Sim` `Io` capability with zero real OS/io_uring worlds opened.
 #[test]
 fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
-    use blaze_own::Share as _;
-    use bstd::{fs::Durable, mem::TASK_FRAME, path::Path as BPath};
+    use bstd::mem::TASK_FRAME;
 
     let sim_io = Io::sim(42);
-    let fs = sim_io.need_fs().expect("sim fs");
-    let cx = sim_io.cx(core::time::Duration::from_secs(60), TASK_FRAME).expect("sim cx");
+    let fs = sim_io.need_fs().required("sim fs");
+    let cx = sim_io.cx(core::time::Duration::from_secs(60), TASK_FRAME).required("sim cx");
 
-    let fs_root = super::open_fs_root(&cx, &fs, "/work/run").expect("open_fs_root on Sim");
+    let fs_root = super::open_fs_root(&cx, &fs, "/work/run").required("open_fs_root on Sim");
     assert!(
         fs_root.world().shares_world(&sim_io),
         "open_fs_root must reuse caller's Sim Io world without spawning a second world"
     );
 
-    let store_dir = super::subdir_for_abs(&fs_root, "/store").expect("subdir_for_abs /store");
+    let store_dir = super::subdir_for_abs(&fs_root, "/store").required("subdir_for_abs /store");
     assert!(store_dir.world().shares_world(&sim_io), "subdir_for_abs must share caller Io");
     let dir_store = DirStore::expansions(sim_io.spawner(), sim_io.boot().ok(), &store_dir);
     let _ = dir_store.replaced();
 
     #[cfg(feature = "runtime")]
     {
+        use blaze_own::Share as _;
+        use bstd::{fs::Durable, path::Path as BPath};
+
         let alloc = blaze_own::testing::heap().alloc();
-        let work_dir = super::subdir_for_abs(&fs_root, "/work").expect("subdir_for_abs /work");
+        let work_dir = super::subdir_for_abs(&fs_root, "/work").required("subdir_for_abs /work");
         assert!(work_dir.world().shares_world(&sim_io));
 
         // 1. `native_unit::fresh_folder` + `RunWorkGuard` operate purely on caller's Sim Dir.
@@ -821,22 +890,22 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
             "sim-pkg 0.1.0",
             alloc,
         )
-        .expect("fresh_folder on Sim");
+        .required("fresh_folder on Sim");
         bstd::test::assert_eq!(out_folder.as_str(), "/work/out/k1");
         guard.push_dir("out/k1");
 
         // Write a file under `/work/out/k1/gen.h` through the same Sim Dir.
-        let out_dir = super::subdir_for_abs(&fs_root, "/work/out/k1").expect("out dir");
-        let f = out_dir.create(&cx, &BPath::new("gen.h").expect("rel")).expect("create gen.h");
-        f.write_at(&cx, 0, b"#define SIM_OK 1\n", Durable::No).expect("write gen.h");
-        f.close(&cx, Durable::No).expect("close gen.h");
+        let out_dir = super::subdir_for_abs(&fs_root, "/work/out/k1").required("out dir");
+        let f = out_dir.create(&cx, &BPath::new("gen.h").required("rel")).required("create gen.h");
+        f.write_at(&cx, 0, b"#define SIM_OK 1\n", Durable::No).required("write gen.h");
+        f.close(&cx, Durable::No).required("close gen.h");
 
         // 2. `native_script::listed_under` + `walk_tree` + `store_out_dir` reuse Sim Dir.
-        let listed = crate::native_script::listed_under(&out_dir, "/work/out/k1").expect("listed_under on Sim");
+        let listed = crate::native_script::listed_under(&out_dir, "/work/out/k1", alloc).required("listed_under on Sim");
         bstd::test::assert_eq!(listed.len(), 1);
         bstd::test::assert_eq!(listed[0].name.as_str(), "gen.h");
 
-        let (_dirs, files) = crate::native_script::walk_tree(&out_dir, alloc).expect("walk_tree on Sim");
+        let (_dirs, files) = crate::native_script::walk_tree(&out_dir, alloc).required("walk_tree on Sim");
         bstd::test::assert_eq!(files.len(), 1);
         bstd::test::assert_eq!(files[0].0.as_str(), "gen.h");
 
@@ -850,13 +919,206 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
             blaze_build_script::outputs::FileLimits::DEFAULT,
             alloc,
         )
-        .expect("store_out_dir on Sim");
+        .required("store_out_dir on Sim");
         bstd::test::assert_eq!(stored.files, 1);
         assert!(outputs.stored_file("gen.h").is_some(), "stored file recorded under Sim");
 
         // 3. Drop `RunWorkGuard`: cleans up `/work/out/k1` purely through Sim Dir (zero native_world).
         drop(guard);
-        let after_drop = crate::native_script::listed_under(&out_dir, "/work/out/k1").expect("listed after drop");
+        let after_drop = crate::native_script::listed_under(&out_dir, "/work/out/k1", alloc).required("listed after drop");
         bstd::test::assert_eq!(after_drop.len(), 0);
     }
+}
+
+mod include_reads {
+    use crate::TestValue;
+    use crate::include_reads::{ReadSet, Scope};
+
+    fn encoded(reads: &ReadSet) -> blaze_build_script::guarded::GuardedVec<'static, u8> {
+        let mut wire = blaze_build_script::guarded::GuardedVec::new_in(blaze_own::testing::heap().alloc());
+        reads.encode(|part| wire.extend_from_slice(part));
+        wire
+    }
+
+    #[test]
+    fn capture_and_replay_use_the_compilers_bytes_and_propagate_errors() {
+        use std::io::{Error, ErrorKind};
+        let mut reads = ReadSet::default();
+        let empty = reads.digest();
+        assert_eq!(empty, blaze_sha256::digest(b"blaze compile-time include reads 1\0BZIR01\0\0\0\0"));
+        let data = b"packed bytes".as_slice();
+        let captured = reads.capture(Scope::Pack, "lib/data", |scope, path| {
+            assert_eq!((scope, path), (Scope::Pack, "lib/data"));
+            Ok(Some(data))
+        }).required("capture pack slice");
+        assert_eq!(captured, Some(data));
+        reads.capture(Scope::External, "dep/missing", |_, _| Ok(None::<Vec<u8>>)).required("miss");
+        let key = reads.cache_key(&empty);
+        assert_ne!(key, reads.digest());
+        assert_ne!(key, reads.cache_key(&[0; 32]));
+        assert_ne!(key, ReadSet::default().cache_key(&empty));
+        let error = reads.capture::<Vec<u8>>(Scope::Package, "denied", |_, _| {
+            Err(Error::from(ErrorKind::PermissionDenied))
+        }).expect_err("access failure is not absence");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(key, reads.cache_key(&empty));
+        reads.verify_with(|scope, _| Ok((scope == Scope::Pack).then(|| blaze_sha256::digest(data))))
+            .required("same pack and external inputs");
+        assert!(reads.verify_with(|_, _| Ok(None)).is_err());
+        assert!(reads.verify_with(|_, _| Err(Error::from(ErrorKind::PermissionDenied))).is_err());
+    }
+
+    #[test]
+    fn canonical_observations_preserve_scope_absence_and_contents() {
+        let mut reads = ReadSet::default();
+        reads.record(Scope::Package, "src/z", Some(b"\xff")).required("binary include");
+        reads.record(Scope::Package, "src/a", None).required("missing");
+        reads.record(Scope::Workspace, "src/a", Some(b"")).required("empty");
+        let mut reversed = ReadSet::default();
+        reversed.record(Scope::Workspace, "src/a", Some(b"")).required("empty");
+        for _ in 0..2 {
+            reversed.record(Scope::Package, "src/a", None).required("same miss");
+            reversed.record(Scope::Package, "src/z", Some(b"\xff")).required("same bytes");
+        }
+        let wire = encoded(&reads);
+        assert_eq!(wire, encoded(&reversed));
+        assert_eq!(reads.digest(), reversed.digest());
+        assert_ne!(reads.digest(), blaze_sha256::digest(&wire));
+        assert_eq!(ReadSet::decode(&wire).required("canonical manifest"), reads);
+        assert!(reads.record(Scope::Package, "src/z", Some(b"\xfe")).is_err());
+        assert!(reads.record(Scope::Package, "src/z", None).is_err());
+        assert!(reads.record(Scope::Package, "src/a", Some(b"")).is_err());
+
+        let single = |scope, bytes: Option<&[u8]>| {
+            let mut set = ReadSet::default();
+            set.record(scope, "same", bytes).required("one read");
+            set.digest()
+        };
+        let empty = single(Scope::Package, Some(b""));
+        assert_ne!(empty, single(Scope::Package, None));
+        assert_ne!(empty, single(Scope::Package, Some(b"x")));
+        for scope in [Scope::Workspace, Scope::Pack, Scope::External] {
+            assert_ne!(empty, single(scope, Some(b"")));
+        }
+    }
+
+    #[test]
+    fn decode_refuses_noncanonical_and_unbounded_inputs() {
+        let mut reads = ReadSet::default();
+        for invalid in ["", "/abs", ".", "a/./b", "a//b", "a/", "../x", "a/../../x", "a\0b", "a\\b"] {
+            assert!(reads.record(Scope::Package, invalid, None).is_err(), "{invalid:?}");
+        }
+        reads.record(Scope::Package, "data", Some(b"bytes")).required("valid path");
+        let wire = encoded(&reads);
+        assert_eq!(&wire[..6], b"BZIR01");
+        for end in 0..wire.len() {
+            assert!(ReadSet::decode(&wire[..end]).is_err(), "prefix of length {end}");
+        }
+        // Magic, count, scope, path length, path, presence and digest.
+        for offset in [0, 5, 10, 15, 19] {
+            let mut bad = wire.clone();
+            bad[offset] = 0xff;
+            assert!(ReadSet::decode(&bad).is_err(), "bad byte at {offset}");
+        }
+        for offset in [6, 11] {
+            let mut oversized = wire.clone();
+            oversized[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(ReadSet::decode(&oversized).is_err());
+        }
+        let mut traversal = wire.clone();
+        traversal[15..19].copy_from_slice(b"../x");
+        assert!(ReadSet::decode(&traversal).is_err());
+
+        let mut pair = wire.clone();
+        pair.extend_from_slice(&wire[10..]);
+        assert!(ReadSet::decode(&pair).is_err(), "trailing record");
+        pair[6..10].copy_from_slice(&2u32.to_le_bytes());
+        assert!(ReadSet::decode(&pair).is_err(), "duplicate record");
+        pair[15..19].copy_from_slice(b"zzzz");
+        assert!(ReadSet::decode(&pair).is_err(), "out of order");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_rechecks_optional_sidecar_and_rejects_nonregular_inputs() {
+        use std::{fs, os::unix::fs::symlink, os::unix::net::UnixListener};
+        use crate::include_reads::{SIDECAR, verify_sidecar};
+        use crate::module::{NATIVE_MODULE_FILE, read_module_by_key, sha256_hex};
+
+        let root = std::env::temp_dir().canonicalize().required("temp root")
+            .join(format!("bz-ir-{}", std::process::id()));
+        fs::create_dir(&root).required("private fixture");
+        let dir = root.join("proc-macro/modules/demo");
+        fs::create_dir_all(&dir).required("module");
+        let input = root.join("data");
+        let missing = root.join("optional");
+        fs::write(&input, b"abc").required("input");
+        fs::write(dir.join(NATIVE_MODULE_FILE), b"library").required("library");
+        fs::write(dir.join("module-sha256"), sha256_hex(b"library")).required("digest");
+        fs::write(dir.join("macros"), "").required("exports");
+        fs::write(dir.join("decls"), "decls").required("declarations");
+        let lookup = || read_module_by_key(&root, "demo".to_owned(), "demo", "1");
+        let record = lookup().required("legacy record");
+        record.module_bytes().required("legacy load");
+        let sidecar = dir.join(SIDECAR);
+        symlink("missing-manifest", &sidecar).required("dangling sidecar");
+        assert!(verify_sidecar(&dir).is_err(), "a dangling link is not a legacy record");
+        fs::remove_file(&sidecar).required("unlink sidecar");
+
+        let mut reads = ReadSet::default();
+        reads.record(Scope::Package, "data", Some(b"abc")).required("present");
+        reads.record(Scope::Package, "optional", None).required("absent");
+        reads.verify_at(&root).required("unchanged");
+        reads.write_sidecar(&dir, |_| Ok(root.clone())).required("publish");
+        verify_sidecar(&dir).required("verify");
+        let mut broken = fs::read(dir.join(SIDECAR)).required("read sidecar");
+        let last = broken.last_mut().required("seal");
+        *last ^= 1;
+        fs::write(dir.join(SIDECAR), broken).required("damage seal");
+        assert!(verify_sidecar(&dir).is_err());
+        reads.write_sidecar(&dir, |_| Ok(root.clone())).required("replace sidecar");
+        lookup().required("current record").module_bytes().required("current load");
+
+        fs::write(&input, b"abd").required("same size mutation");
+        assert!(lookup().is_err());
+        assert!(record.module_bytes().is_err());
+        fs::remove_file(&input).required("delete");
+        assert!(reads.verify_at(&root).is_err());
+        fs::write(&input, b"abc").required("restore");
+        fs::write(&missing, b"").required("create empty");
+        assert!(verify_sidecar(&dir).is_err());
+        fs::remove_file(&missing).required("remove empty");
+        symlink("absent", &missing).required("dangling link");
+        assert!(reads.verify_at(&root).is_err());
+        fs::remove_file(&missing).required("unlink");
+        fs::remove_file(&input).required("replace");
+        fs::create_dir(&input).required("directory");
+        assert!(reads.verify_at(&root).is_err());
+        fs::remove_dir(&input).required("remove directory");
+        let socket = UnixListener::bind(&input).required("socket");
+        assert!(reads.verify_at(&root).is_err());
+        drop(socket);
+        fs::remove_file(&input).required("remove socket");
+        fs::write(&input, b"abc").required("restore");
+        verify_sidecar(&dir).required("restored");
+        symlink(".", root.join("alias")).required("intermediate link");
+        let mut alias = ReadSet::default();
+        alias.record(Scope::Package, "alias/data", Some(b"abc")).required("logical path");
+        assert!(alias.verify_at(&root).is_err(), "matching bytes through a symlink");
+        fs::write(dir.join(SIDECAR), b"truncated").required("corrupt manifest");
+        assert!(record.module_bytes().is_err());
+        fs::remove_dir_all(&root).required("remove fixture");
+    }
+}
+
+#[test]
+fn token_of_rejects_noncanonical_flags_and_padding() {
+    assert_eq!(super::token_of([0, 2, 0, 0, 0, 0, 0, 0]), None);
+    assert_eq!(super::token_of([0, 0, 0, 1, 0, 0, 0, 0]), None);
+    assert_eq!(super::token_of([1, 0, 1, 0, b'+', 0, 0, 0]), None);
+    assert_eq!(super::token_of([2, 0, 4, 1, 0, 0, 0, 0]), None);
+    assert_eq!(super::token_of([3, 0, 0, 0, 0, 0, 0, 1]), None);
+    assert_eq!(super::token_of([4, 1, 1, 0, 0, 0, 0, 0]), None);
+    assert!(super::token_of([0, 1, 0, 0, 0, 0, 0, 0]).is_some());
+    assert!(super::token_of([2, 0, 5, 2, 0, 0, 0, 0]).is_some());
 }

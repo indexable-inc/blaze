@@ -12,6 +12,23 @@ use core::{
 
 use crate::error::{AllocFailure, fail_in};
 
+/// Number of groups of nonzero width, including any partial group. Adding
+/// the remainder flag cannot overflow because width one leaves no remainder.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn groups_for(len: usize, width: usize) -> usize {
+    len / width + if len % width == 0 { 0 } else { 1 }
+}
+
+/// Round an address or offset up to a power-of-two layout alignment.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn checked_align_up(value: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    value.checked_add(value.wrapping_neg() & mask)
+}
+
 /// Room for `capacity` values of `T` in `A`, uninitialized.
 ///
 /// # Invariants
@@ -43,17 +60,19 @@ pub(crate) const fn is_zst<T>() -> bool {
     size_of::<T>() == 0
 }
 
-/// The least capacity a buffer grows to first: std's choice, few reallocations for small
-/// buffers without wasting memory on large elements.
+/// Clamp speculative growth, leaving an oversized request for Layout::array to reject.
+/// Each element's size is a multiple of its alignment, so no extra padding is needed.
 #[inline(always)]
-pub(crate) const fn min_non_zero_cap<T>() -> usize {
-    if size_of::<T>() == 1 {
+pub(crate) fn growth_capacity<T>(cap: usize, required: usize) -> usize {
+    let minimum = if size_of::<T>() == 1 {
         8
     } else if size_of::<T>() <= 1024 {
         4
     } else {
         1
-    }
+    };
+    let limit = crate::error::MOST_COUNT / size_of::<T>().max(1);
+    cap.saturating_mul(2).max(minimum).min(limit).max(required)
 }
 
 impl<T, A: Allocator> RawBuf<T, A> {
@@ -139,13 +158,13 @@ impl<T, A: Allocator> RawBuf<T, A> {
         Some(unsafe { Layout::array::<T>(self.cap).unwrap_unchecked() })
     }
 
-    /// Whether `additional` more values fit after `len`.
+    /// Whether fitting `additional` more values after `len` requires growth.
     #[inline]
     pub fn needs_to_grow(&self, len: usize, additional: usize) -> bool {
-        additional > self.cap.wrapping_sub(len)
+        len > self.cap || additional > self.cap - len
     }
 
-    /// Room for `additional` more values after `len`, growing to at least twice the capacity,
+    /// Room for `additional` more values after `len`, doubling up to the layout limit,
     /// so pushes cost amortized constant time.
     #[inline]
     pub fn try_reserve(&mut self, len: usize, additional: usize) -> Result<(), AllocFailure> {
@@ -169,7 +188,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
         let cap = if exact {
             required
         } else {
-            required.max(self.cap.saturating_mul(2)).max(min_non_zero_cap::<T>())
+            growth_capacity::<T>(self.cap, required)
         };
         self.grow_to(cap, overflow)
     }
@@ -227,11 +246,13 @@ impl<T, A: Allocator> RawBuf<T, A> {
             return Ok(());
         }
         if cap == 0 {
-            // SAFETY: `ptr` is a block of `old` from this allocator (the invariant); it is
-            // forgotten at once.
-            unsafe { self.alloc.deallocate(self.ptr.cast(), old) };
+            let old_ptr = self.ptr;
             self.ptr = NonNull::dangling();
             self.cap = 0;
+            // SAFETY: the buffer owned this block for `old` and has detached it before release.
+            unsafe { self.alloc.deallocate(old_ptr.cast(), old) };
+            #[cfg(test)]
+            crate::plant::after_free();
             return Ok(());
         }
         // SAFETY: `cap < self.cap`, whose array layout fit.
@@ -263,6 +284,31 @@ mod tests {
 
     use super::RawBuf;
     use crate::alloc_ref::{Describe, Full, Parent, Who};
+    use crate::testing::{Counting, TestHeap};
+
+    #[test]
+    fn group_counts_and_alignment_at_address_limit() {
+        let max = usize::MAX;
+        assert_eq!(super::groups_for(0, 64), 0);
+        assert_eq!(super::groups_for(max, 1), max);
+        assert_eq!(super::groups_for(max, 64), max / 64 + 1);
+        assert_eq!(super::groups_for(max, max), 1);
+        assert_eq!(super::checked_align_up(max, 1), Some(max));
+        assert_eq!(super::checked_align_up(max - 7, 8), Some(max - 7));
+        assert_eq!(super::checked_align_up(max - 6, 8), None);
+        assert_eq!(super::checked_align_up(9, 8), Some(16));
+    }
+
+    #[test]
+    fn shrink_to_zero_detaches_before_deallocation() {
+        let alloc = Counting::new(TestHeap);
+        let mut buf = RawBuf::<u32, _>::with_capacity_in(8, &alloc);
+        crate::plant::expect_unwind_after_free(|| buf.try_shrink_to(0));
+        assert_eq!(buf.capacity(), 0);
+        assert_eq!(buf.non_null(), NonNull::dangling());
+        drop(buf);
+        alloc.assert_empty();
+    }
 
     /// An allocator that refuses every take and says why, as a full child of a parent would.
     struct FullChild;
@@ -274,6 +320,8 @@ mod tests {
         fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
             Err(AllocError)
         }
+        /// # Safety
+        /// No valid block can be passed here because allocation always fails.
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
     }
 
@@ -298,6 +346,8 @@ mod tests {
         fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
             Err(AllocError)
         }
+        /// # Safety
+        /// No valid block can be passed here because allocation always fails.
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
     }
 
@@ -342,7 +392,8 @@ mod tests {
     }
 }
 
-// SAFETY (`may_dangle`): the drop frees the block and reads no `T`.
+// SAFETY: `may_dangle` applies only to `T`. Drop frees the storage through the live
+// allocator without reading or dropping any element. The container owns element drops.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawBuf<T, A> {
     fn drop(&mut self) {
         if let Some(layout) = self.current() {

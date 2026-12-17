@@ -17,7 +17,10 @@
 //! named: what the builder calls on its own (reach.rs `AMBIENT`: the FnLang fns, drop glue's
 //! `Drop::drop` impls, overloaded index and `poll` impls) is in every test's reach.
 
-use super::*;
+use super::{
+    Alloc, Box, ContentId, EntryShape, Front2Program, Front2Refusal, Global, ItemKey, Names, SourceFile,
+    Starts, Tabled, TestEntryRefusal, Vec, checker_of,
+};
 
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Covariant, dedup_sorted};
@@ -163,11 +166,11 @@ impl<'n> Front2Program<'n> {
             let entry = if bench {
                 Err(SuiteRefusal::Bench)
             } else {
-                let (key, tabled) = made.roots[root];
-                let shape = made.shapes[root].clone();
+                let &(key, tabled) = made.roots.get(root).ok_or(SuiteError::Record(TestsRecordError::Row { row: i, what: "a program root for this test" }))?;
+                let shape = made.shapes.get(root).ok_or(SuiteError::Record(TestsRecordError::Row { row: i, what: "an entry shape for this test" }))?.clone();
                 root += 1;
                 match (tabled, shape) {
-                    (_, Err(e)) => Err(SuiteRefusal::Entry(e)),
+                    (Some(_) | None, Err(e)) => Err(SuiteRefusal::Entry(e)),
                     (None, Ok(_)) => Err(SuiteRefusal::NotTabled { fn_: key }),
                     (Some(row), Ok(EntryShape::Direct)) => Ok(SuiteEntry::Direct { row }),
                     (Some(test), Ok(EntryShape::Report { output, report })) => match program.by_key.get(&report) {
@@ -207,8 +210,8 @@ impl<'n, 'r, 'a> Suite<'n, 'r, 'a> {
     fn roots_of(&self, row: usize) -> Option<(ItemKey, Option<ItemKey>)> {
         let r = self.rows.as_slice().get(row)?;
         Some(match r.entry {
-            Ok(SuiteEntry::Report { report, .. }) => (r.test, Some(self.program.fns[report].key)),
-            _ => (r.test, None),
+            Ok(SuiteEntry::Report { report, .. }) => (r.test, Some(self.program.fns.get(report)?.key)),
+            Ok(SuiteEntry::Direct { .. }) | Err(_) => (r.test, None),
         })
     }
 
@@ -219,7 +222,7 @@ impl<'n, 'r, 'a> Suite<'n, 'r, 'a> {
         let edges = &self.program.edges;
         let index = |k: ItemKey| self.nodes.binary_search(&k).ok();
         let mut seen = with alloc = alloc {
-            let words = self.nodes.len().div_ceil(64);
+            let words = self.nodes.len() / 64 + usize::from(self.nodes.len() % 64 != 0);
             let mut seen = Covariant::new(CapVec::with_capacity(words), alloc);
             seen.resize(words, 0u64);
             seen
@@ -227,38 +230,40 @@ impl<'n, 'r, 'a> Suite<'n, 'r, 'a> {
         let mut work = Covariant::new(CapVec::new(), alloc);
         let mark = |i: usize, seen: &mut [u64], work: &mut CapVec<usize>| {
             let (word, bit) = (i / 64, 1u64 << (i % 64));
-            if seen[word] & bit == 0 {
-                seen[word] |= bit;
+            let slot = seen.get_mut(word)?;
+            if *slot & bit == 0 {
+                *slot |= bit;
                 with alloc = alloc { work.push(i); }
             }
+            Some(())
         };
         for k in [Some(AMBIENT), Some(test), report].into_iter().flatten() {
             if let Some(i) = index(k) {
-                mark(i, &mut seen, &mut work);
+                mark(i, &mut seen, &mut work)?;
             }
         }
         while let Some(i) = work.pop() {
-            let from = self.nodes[i];
+            let from = *self.nodes.as_slice().get(i)?;
             let start = edges.partition_point(|&(f, _)| f < from);
-            for &(f, to) in &edges[start..] {
+            for &(f, to) in edges.iter().skip(start) {
                 if f != from {
                     break;
                 }
                 if let Some(j) = index(to) {
-                    mark(j, &mut seen, &mut work);
+                    mark(j, &mut seen, &mut work)?;
                 }
             }
         }
         let mut fns = Covariant::new(CapVec::new(), alloc);
         let mut h = blaze_ids::Hasher::new(REACH_DOMAIN);
         for (i, &k) in self.nodes.iter().enumerate() {
-            if k == AMBIENT || seen[i / 64] & (1u64 << (i % 64)) == 0 {
+            if k == AMBIENT || *seen.as_slice().get(i / 64)? & (1u64 << (i % 64)) == 0 {
                 continue;
             }
             with alloc = alloc { fns.push(k); }
             h.part(&k.0.to_be_bytes());
             match self.codes.binary_search_by(|(c, _)| c.cmp(&k)) {
-                Ok(at) => h.part(&self.codes[at].1.0),
+                Ok(at) => h.part(&self.codes.as_slice().get(at)?.1.0),
                 // Reached but not tabled (a decided trait fn, a fn left out): its key alone.
                 Err(_) => h.part(&[]),
             };

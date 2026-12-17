@@ -43,7 +43,7 @@ use blaze_own::{ABTreeMap, ABTreeSet, Alloc, DropWith, LinearGuard, cap::{String
 use blaze_text::{Put, PutDisplay, Writes};
 
 /// Render into the card's capability string while the writer has the app's grant.
-struct CardWriter<'a, 'grant> {
+pub(super) struct CardWriter<'a, 'grant> {
     text: &'a mut Said,
     alloc: Alloc<'grant>,
 }
@@ -54,13 +54,13 @@ impl Put for CardWriter<'_, '_> {
     }
 }
 
-fn text_in<'grant>(
+pub(super) fn text_in<'grant>(
     alloc: Alloc<'grant>,
     write: impl for<'a, 'b> FnOnce(&'a mut CardWriter<'b, 'grant>) -> &'a mut CardWriter<'b, 'grant>,
 ) -> Said {
-    let mut text = Said::new();
+    let mut text = LinearGuard::new(Said::new(), move |s: Said| s.drop_with(alloc));
     write(&mut CardWriter { text: &mut text, alloc });
-    text
+    LinearGuard::dismiss(text)
 }
 
 fn said(text: &str, alloc: Alloc<'_>) -> Said {
@@ -257,7 +257,7 @@ impl App {
             c.rect = new.rect;
         }
         if let Some((c, _)) = &st.peek.hot {
-            let hot = InlineHot { tag: c.index as u32, pressed: self.pointer.down };
+            let hot = InlineHot { tag: u32::try_from(c.index).unwrap_or(u32::MAX), pressed: self.pointer.down };
             let e = w.entity_from_id(c.node);
             if e.try_cloned::<&InlineHot>() != Some(hot) {
                 e.set(hot);
@@ -278,10 +278,10 @@ impl App {
             None if on_card => {}
             None => st.peek.open = None,
         }
-        if let Some(open) = &mut st.peek.open
-            && let Some((c, _)) = st.peek.hot.as_ref().filter(|(c, _)| c.node == open.node && c.index == open.index)
-        {
-            open.rect = c.rect;
+        if let (Some(open), Some((c, _))) = (&mut st.peek.open, &st.peek.hot) {
+            if c.node == open.node && c.index == open.index {
+                open.rect = c.rect;
+            }
         }
         if st.peek.open.is_none() {
             st.peek.checks_asked = None;
@@ -291,7 +291,8 @@ impl App {
         let shown = open.as_ref().map(|_| [("anchor", "hn.ChatPeekAnchor", ()), ("card", "hn.ChatPeek", ())]);
         view::for_each_of(slot, shown.into_iter().flatten(), |_, (), _| {});
         let (Some(c), Some(anchor), Some(card)) = (open, slot.part("anchor"), slot.part("card")) else { return };
-        let laid = Laid { x: c.rect[0], y: c.rect[1], w: c.rect[2], h: c.rect[3] };
+        let [x, y, w, h] = c.rect;
+        let laid = Laid { x, y, w, h };
         if anchor.entity().try_cloned::<&Laid>() != Some(laid) {
             anchor.set(laid);
         }
@@ -321,7 +322,9 @@ impl App {
                 // A card's component is asked after as a chip's is.
                 let card = match r {
                     Row::RefCard(src) => Some(Words::at("", src.clone(), true)),
-                    _ => None,
+                    Row::User(..) | Row::Pictures(..) | Row::Prose(_) | Row::Heading(..) | Row::ListItem { .. }
+                    | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. } | Row::Steps(_) | Row::Out(_)
+                    | Row::Grid { .. } | Row::Table(_) | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_) | Row::Error(_) => None,
                 };
                 for Words { src, md, .. } in texts(r, self.inline_cx()).into_iter().chain(card) {
                     if !md {
@@ -334,8 +337,7 @@ impl App {
                             }
                             live.keys.insert(gh, said(&key, live_alloc)).drop_with(live_alloc);
                         } else if let Some((url, key)) = page_ref(w, &tag.tag)
-                            && urls.len() < PAGES_MAX
-                            && !seen_urls.contains(url.as_str())
+                            .filter(|(url, _)| urls.len() < PAGES_MAX && !seen_urls.contains(url.as_str()))
                         {
                             if let Some(old) = live.pages.get_mut(url.as_str()) {
                                 blaze_own::replace_linear(old, said(&key, live_alloc)).drop_with(live_alloc);
@@ -345,7 +347,7 @@ impl App {
                             with alloc = alloc { urls.push(said(&url, alloc)) }
                             seen_urls.insert(url);
                         } else if let Some(place) = vocab::place(w, &tag.tag)
-                            && seen_places.insert(place.0.clone())
+                            .filter(|place| seen_places.insert(place.0.clone()))
                         {
                             with alloc = alloc { places.push(place) }
                         }
@@ -358,16 +360,16 @@ impl App {
             new = !seen_refs.is_empty();
             p.refs = refs;
             // Each page once (the link keeps what it was told): its chip's favicon, its card ready for a hover.
-            let mut asks = with alloc = alloc { CapVec::with_capacity(urls.len()) };
+            let asks = with alloc = alloc { CapVec::with_capacity(urls.len().min(PAGES_MAX)) };
+            let mut asks = LinearGuard::new(asks, move |v: CapVec<&str>| v.drop_with(alloc));
             with alloc = alloc { asks.extend_from_iter(urls.iter().map(Said::as_str)) }
             self.link.pages(&asks);
-            asks.drop_with(alloc);
             drop(live);
             self.sync_places(w, &places);
         }
         let fresh = focused && !p.focused;
         p.focused = focused;
-        let due = p.asked.is_none_or(|at| self.time - at >= REASK);
+        let due = p.asked.map_or(true, |at| self.time - at >= REASK);
         if !p.refs.is_empty() && (fresh || new || due) {
             p.asked = Some(self.time);
             self.link.github(&p.refs, fresh);
@@ -382,15 +384,18 @@ impl App {
         if peeks.rev == live.rev {
             return;
         }
-        live.rev = peeks.rev;
         let alloc = live.alloc;
-        let Some(root) = w.try_lookup(vocab::LIVE) else { panic!("the scene has no {} (inline.flecs)", vocab::LIVE) };
+        let Some(root) = w.try_lookup(vocab::LIVE) else {
+            eprintln!("harness-native: the scene has no {} (inline.flecs)", vocab::LIVE);
+            return;
+        };
+        live.rev = peeks.rev;
         let have = live_entities(root, alloc);
         for (r, it) in &peeks.gh {
             let Some(key) = live.keys.get(r) else { continue };
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
-                None => w.entity().child_of(*root.id()),
+                None => w.entity().child_of(root.id().0),
             };
             let tip = if it.error.is_empty() { it.title.as_str() } else { it.error.as_str() };
             let l = InlineLive { key: key.as_str().into(), tip: tip.into(), picture: "".into() };
@@ -400,12 +405,12 @@ impl App {
             let component = component_of(r.kind);
             let state = it.state.and_then(|s| w.try_lookup(&vocab_path(component, state_name(s), alloc)));
             let mark = it.ci.and_then(|c| w.try_lookup(&vocab_path("marks", ci_name(c), alloc)));
-            for (rel, to) in [(*w.component::<InlineState>().id(), state), (*w.component::<InlineMark>().id(), mark)] {
-                let cur = e.target(rel, 0).map(|t| *t.id());
+            for (rel, to) in [(w.component::<InlineState>().id().0, state), (w.component::<InlineMark>().id().0, mark)] {
+                let cur = e.target(rel, 0).map(|t| t.id().0);
                 match to {
-                    Some(t) if cur != Some(*t.id()) => _ = e.add((rel, *t.id())),
+                    Some(t) if cur != Some(t.id().0) => _ = e.add((rel, t.id().0)),
                     None if cur.is_some() => _ = e.remove((rel, flecs::Wildcard::ID)),
-                    _ => {}
+                    Some(_) | None => {}
                 }
             }
         }
@@ -414,7 +419,7 @@ impl App {
             let Some(key) = live.pages.get(url.as_str()) else { continue };
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
-                None => w.entity().child_of(*root.id()),
+                None => w.entity().child_of(root.id().0),
             };
             let tip = if page.error.is_empty() { page.title.as_str() } else { page.error.as_str() };
             let l = InlineLive { key: key.as_str().into(), tip: tip.into(), picture: page.icon.as_str().into() };
@@ -437,9 +442,12 @@ impl App {
         if fixed.peek().is_none() {
             return;
         }
-        let Some(root) = w.try_lookup(vocab::LIVE) else { panic!("the scene has no {} (inline.flecs)", vocab::LIVE) };
+        let Some(root) = w.try_lookup(vocab::LIVE) else {
+            eprintln!("harness-native: the scene has no {} (inline.flecs)", vocab::LIVE);
+            return;
+        };
         let have = live_entities(root, alloc);
-        let rel = *w.component::<InlineState>().id();
+        let rel = w.component::<InlineState>().id().0;
         for (key, loc, component) in fixed {
             let Ok(path) = harness_native_ui_inline::open_target(loc, None, "/", home) else { continue };
             // AMBIENT: the file system read in place; bstd's `fs` grants a rooted `Dir` and the app holds none (see
@@ -448,24 +456,27 @@ impl App {
                 Ok(m) => (Some(if m.is_dir() { "folder" } else { "file" }), Said::new()),
                 Err(e) => (None, text_in(alloc, |out| out.str(&path).str(": ").put_display(&e))),
             };
-            let to = state.map(|s| {
-                let Some(t) = component.lookup_child(s) else { panic!("{} has no `{s}` state (inline.flecs)", component.path()) };
-                *t.id()
+            let to = state.and_then(|s| match component.lookup_child(s) {
+                Some(t) => Some(t.id().0),
+                None => {
+                    eprintln!("harness-native: {} has no `{s}` state (inline.flecs)", component.path());
+                    None
+                }
             });
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
-                None => w.entity().child_of(*root.id()),
+                None => w.entity().child_of(root.id().0),
             };
             let l = InlineLive { key: key.as_str().into(), tip: tip.as_str().into(), picture: "".into() };
             tip.drop_with(alloc);
             if e.try_cloned::<&InlineLive>() != Some(l.clone()) {
                 e.set(l);
             }
-            let cur = e.target(rel, 0).map(|t| *t.id());
+            let cur = e.target(rel, 0).map(|t| t.id().0);
             match to {
                 Some(t) if cur != Some(t) => _ = e.add((rel, t)),
                 None if cur.is_some() => _ = e.remove((rel, flecs::Wildcard::ID)),
-                _ => {}
+                Some(_) | None => {}
             }
         }
         moving(&w);
@@ -504,12 +515,11 @@ impl App {
                 let size = node.entity().try_cloned::<&TextStyle>().unwrap_or_default().size;
                 let inset = size * CHIP_INSET_EM;
                 for (index, t) in m.tags.iter().enumerate() {
-                    let hit = spans_of(&lay, t.start, t.end).into_iter().find(|r| {
-                        let (x0, y0) = (l.x + r[0] - inset, l.y + r[1]);
-                        x >= x0 && x < x0 + r[2] + 2.0 * inset && y >= y0 && y < y0 + r[3]
+                    let hit = spans_of(&lay, t.start, t.end).into_iter().find_map(|[left, top, width, height]| {
+                        let (x0, y0, w) = (l.x + left - inset, l.y + top, width + 2.0 * inset);
+                        (x >= x0 && x < x0 + w && y >= y0 && y < y0 + height).then_some([x0, y0, w, height])
                     });
-                    if let Some(r) = hit {
-                        let rect = [l.x + r[0] - inset, l.y + r[1], r[2] + 2.0 * inset, r[3]];
+                    if let Some(rect) = hit {
                         found = Some(Chip { node: node.id(), index, tag: t.tag.clone(), rect });
                         break;
                     }
@@ -561,8 +571,9 @@ impl App {
                         page_view = Some(view.unwrap_or(PageView { url: url.as_str().into(), key: 0, ready: false }));
                     }
                     Ok(target) => {
-                        let n = crate::look::width(w, "inline_peek_lines") as usize;
-                        let entries = crate::look::width(w, "inline_peek_entries") as usize;
+                        let limit = |name| usize::try_from(crate::app::whole(crate::look::width(w, name))).unwrap_or(usize::MAX);
+                        let n = limit("inline_peek_lines");
+                        let entries = limit("inline_peek_entries");
                         let file_alloc = st.peek.alloc;
                         let peeked = &*st.peek.files.get_or_insert_with(target.as_str(), |path| {
                             with alloc = file_alloc { (said(path, file_alloc), peek_place(path, n, entries)) }
@@ -587,7 +598,7 @@ impl App {
                             }
                             Peeked::Note(note) => lines.push(("why", "hn.PeekMeta", Line::Words(said(note, alloc)))),
                             Peeked::Folder { entries, more } => {
-                                let mut copy = CapVec::with_capacity(entries.len());
+                                let mut copy = CapVec::with_capacity(entries.len().min(256));
                                 for (k, d, name) in entries.iter() {
                                     copy.push((said(k, alloc), *d, said(name, alloc)));
                                 }
@@ -622,7 +633,7 @@ impl App {
                     c.text(text);
                     let e = c.entity();
                     if harness_native_render::highlight::knows(file) {
-                        if e.try_cloned::<&Highlight>().is_none_or(|h| h.file.as_str() != file.as_str()) {
+                        if e.try_cloned::<&Highlight>().map_or(true, |h| h.file.as_str() != file.as_str()) {
                             e.set(Highlight { file: file.as_str().into() });
                         }
                     } else if e.has(Highlight::id()) {
@@ -719,10 +730,10 @@ impl App {
         if !matches!(it.ci, Some(GhCi::Pending | GhCi::Failure)) {
             return;
         }
-        let stale = it.ci == Some(GhCi::Pending) || known.is_none_or(|c| c.unfinished() || !c.error.is_empty());
+        let stale = it.ci == Some(GhCi::Pending) || known.map_or(true, |c| c.unfinished() || !c.error.is_empty());
         let due = match &st.peek.checks_asked {
             Some((asked, at)) if asked == r => stale && self.time - at >= REASK,
-            _ => stale || known.is_none(),
+            Some(_) | None => stale || known.is_none(),
         };
         if due {
             st.peek.checks_asked = Some((r.clone(), self.time));
@@ -736,7 +747,7 @@ fn under_pointer(w: WorldRef<'_>, v: View<'_>) -> bool {
     let id = v.id();
     w.entity_named(APP)
         .target(Hovered::id(), 0)
-        .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id))
+        .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == id))
 }
 
 impl App {
@@ -769,6 +780,10 @@ enum CheckRow {
 /// The list's rows: each its key, its prefab and its row.
 type CheckRows = CapVec<(Said, &'static str, CheckRow)>;
 
+fn drop_check_rows(#[blaze::consumes] rows: CheckRows, alloc: Alloc<'_>) {
+    rows.drop_with_fn(alloc, |(key, _, row)| (key, row).drop_with(alloc));
+}
+
 impl<'a> DropWith<Alloc<'a>> for CheckRow {
     fn drop_with(self, alloc: Alloc<'a>) {
         match self {
@@ -796,12 +811,12 @@ fn check_prefab(s: GhCheckState) -> &'static str {
 /// The list's rows for `c` at `now`: a row each check not passed (in [`checks::listed`]'s order, keyed by its place in
 /// the answer so a row keeps its node while its state moves), then the folded rest; or why there are none.
 fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
-    let mut rows = CapVec::new();
+    let mut rows = LinearGuard::new(CapVec::new(), move |rows| drop_check_rows(rows, alloc));
     if !c.error.is_empty() {
         rows.push((said("why", alloc), "hn.PeekMeta", CheckRow::Why(said(&c.error, alloc))));
-        return rows;
+        return LinearGuard::dismiss(rows);
     }
-    for (j, k) in checks::listed(&c.checks, alloc).iter() {
+    for (j, k) in checks::listed(c.checks.as_slice(), alloc).iter() {
         let step = if k.state == GhCheckState::Running { k.step.as_str() } else { "" };
         let mut tip = Said::new();
         for part in [k.workflow.as_str(), k.name.as_str(), step] {
@@ -816,16 +831,16 @@ fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
         let row = CheckRow::Check {
             name: said(&k.name, alloc),
             step: said(step, alloc),
-            time: checks::elapsed(k, now).map_or_else(Said::new, |s| said(&checks::clock(s, alloc), alloc)),
+            time: checks::elapsed(k, now).map_or_else(Said::new, |s| checks::clock(s, alloc)),
             tip,
             action: if k.url.is_empty() { Said::new() } else { text_in(alloc, |o| o.str("web:open:").str(&k.url)) },
         };
         rows.push((text_in(alloc, |o| o.str("c").int(*j)), check_prefab(k.state), row));
     }
-    if let Some(words) = checks::folded(&c.checks, c.total, alloc) {
-        rows.push((said("rest", alloc), "hn.PeekChecksFolded", CheckRow::Folded(said(&words, alloc))));
+    if let Some(words) = checks::folded(c.checks.as_slice(), c.total, alloc) {
+        rows.push((said("rest", alloc), "hn.PeekChecksFolded", CheckRow::Folded(words)));
     }
-    rows
+    LinearGuard::dismiss(rows)
 }
 
 /// Fill one row of the checks' list.
@@ -858,13 +873,14 @@ fn breathe(m: View<'_>, on: bool) {
     let e = m.entity();
     match (on, e.has(Breath::id())) {
         (true, false) => {
-            let running = view::prefab(e.world(), "hn.chat_status.running")
-                .and_then(|p| p.try_cloned::<&Breath>())
-                .unwrap_or_else(|| panic!("the scene's hn.chat_status.running has no Breath (scene/widgets/chat_status.flecs)"));
+            let Some(running) = view::prefab(e.world(), "hn.chat_status.running").and_then(|p| p.try_cloned::<&Breath>()) else {
+                eprintln!("harness-native: hn.chat_status.running has no Breath (scene/widgets/chat_status.flecs)");
+                return;
+            };
             m.set(running);
         }
         (false, true) => _ = e.remove(Breath::id()),
-        _ => {}
+        (true, true) | (false, false) => {}
     }
 }
 
@@ -912,7 +928,7 @@ impl<'a> DropWith<Alloc<'a>> for Line {
                     glyph.drop_with(alloc);
                 }
                 checks.drop_with(alloc);
-                rows.drop_with_fn(alloc, |(key, _, row)| (key, row).drop_with(alloc));
+                drop_check_rows(rows, alloc);
             }
             Self::Page(_) => {}
         }
@@ -984,7 +1000,7 @@ fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Che
         // One by one once the daemon has them (asked only while some run or failed); until then the rollup's word.
         let known = at.known.filter(|_| matches!(it.ci, Some(GhCi::Pending | GhCi::Failure)));
         let checks = match (known.filter(|c| c.error.is_empty()), it.ci) {
-            (Some(c), _) => said(&checks::summary(&c.checks, c.total, at.now, alloc), alloc),
+            (Some(c), _) => checks::summary(c.checks.as_slice(), c.total, at.now, alloc),
             (None, Some(GhCi::Success)) => said("All checks passed", alloc),
             (None, Some(GhCi::Failure)) => said("Checks failed", alloc),
             (None, Some(GhCi::Pending)) => said("Checks running", alloc),
@@ -1122,7 +1138,7 @@ fn unread(path: &str, why: &std::io::Error, alloc: Alloc<'_>) -> Peeked {
 
 /// `bytes` as text, each run that is not UTF-8 one U+FFFD (as `String::from_utf8_lossy`).
 fn lossy(bytes: &[u8]) -> Said using alloc: Alloc<'_> {
-    let mut out = Said::with_capacity(bytes.len());
+    let mut out = Said::with_capacity(bytes.len().min(16 << 10));
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -1139,8 +1155,8 @@ fn lossy(bytes: &[u8]) -> Said using alloc: Alloc<'_> {
 /// report's `App.fs`).
 pub(super) fn peek_place(target: &str, n: usize, entries: usize) -> Peeked using alloc: Alloc<'_> {
     let (from, path) = match target.split_once(':') {
-        Some((l, p)) if l.parse::<usize>().is_ok() => (l.parse::<usize>().unwrap_or(1).max(1), p),
-        _ => (1, target),
+        Some((l, p)) => l.parse::<usize>().map_or((1, target), |line| (line.max(1), p)),
+        None => (1, target),
     };
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -1157,7 +1173,7 @@ pub(super) fn peek_place(target: &str, n: usize, entries: usize) -> Peeked using
     // Bounded: FILE_PEEK_BYTES, more for a line further in (a window's worth a 200 lines, at most 64), never the whole of
     // a large file. A std `Vec`: `Read::read_to_end` fills one (the driver seam).
     let mut buf = Vec::new();
-    let limit = FILE_PEEK_BYTES * (1 + from as u64 / 200).min(64);
+    let limit = FILE_PEEK_BYTES * (1 + u64::try_from(from).unwrap_or(u64::MAX) / 200).min(64);
     if let Err(e) = f.take(limit).read_to_end(&mut buf) {
         return unread(path, &e, alloc);
     }
@@ -1204,9 +1220,8 @@ fn folder(path: &str, n: usize) -> Peeked using alloc: Alloc<'_> {
     all.sort_unstable_by(|(fb, b), (fa, a)| fa.cmp(fb).then_with(|| folded(a).cmp(folded(b))).then_with(|| a.cmp(b)));
     let more = all.len().saturating_sub(n);
     let take = all.len().min(n);
-    let mut entries = CapVec::with_capacity(take);
-    for i in 0..take {
-        let (file, name) = all.pop().expect("the first entries fit the directory");
+    let mut entries = CapVec::with_capacity(take.min(256));
+    for (i, (file, name)) in core::iter::from_fn(|| all.pop()).take(take).enumerate() {
         let drawing = files::drawing(files::kind_at(&name, !file));
         entries.push((text_in(alloc, |o| o.str("e").int(i)), drawing, name));
     }

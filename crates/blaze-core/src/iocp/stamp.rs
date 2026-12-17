@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     foundation::{
         ERROR_BAD_PATHNAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
@@ -21,14 +22,14 @@ use blaze_sys::windows::{
     fs::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
         FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx,
     },
 };
 
-use super::sys;
+use super::{sys, word};
 use crate::{FileName, Names, S_IFDIR, S_IFLNK, S_IFREG, Stamp};
 
 /// How many names one thread of a sweep stamps.
@@ -47,23 +48,30 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 
 // `FILE_ID_BOTH_DIR_INFO` as winioctl.h's `FILE_ID_BOTH_DIR_INFORMATION` lays it out, read
 // field by field from the listing's bytes.
-const _: () = {
-    use core::mem::offset_of;
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, NextEntryOffset) == 0);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, LastWriteTime) == 24);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, ChangeTime) == 32);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, EndOfFile) == 40);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes) == 56);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength) == 60);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, EaSize) == 64);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileId) == 96);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName) == 104);
-};
+#[cfg(test)]
+#[test]
+fn record_field_offsets() {
+    use blaze_sys::windows::fs::FILE_ID_BOTH_DIR_INFO;
+    let storage = core::mem::MaybeUninit::<FILE_ID_BOTH_DIR_INFO>::uninit();
+    let base = storage.as_ptr();
+    // SAFETY: form raw field pointers within the allocation without reading it.
+    unsafe {
+        assert_eq!(core::ptr::addr_of!((*base).NextEntryOffset) as usize - base as usize, 0);
+        assert_eq!(core::ptr::addr_of!((*base).LastWriteTime) as usize - base as usize, 24);
+        assert_eq!(core::ptr::addr_of!((*base).ChangeTime) as usize - base as usize, 32);
+        assert_eq!(core::ptr::addr_of!((*base).EndOfFile) as usize - base as usize, 40);
+        assert_eq!(core::ptr::addr_of!((*base).FileAttributes) as usize - base as usize, 56);
+        assert_eq!(core::ptr::addr_of!((*base).FileNameLength) as usize - base as usize, 60);
+        assert_eq!(core::ptr::addr_of!((*base).EaSize) as usize - base as usize, 64);
+        assert_eq!(core::ptr::addr_of!((*base).FileId) as usize - base as usize, 96);
+        assert_eq!(core::ptr::addr_of!((*base).FileName) as usize - base as usize, 104);
+    }
+}
 
 /// Ticks of a `FILETIME` as nanoseconds since 1970, wrapping for a time before it: distinct
 /// times stay distinct, which is all a stamp needs.
 fn ns(ticks: i64) -> u64 {
-    (ticks as u64).wrapping_sub(EPOCH).wrapping_mul(100)
+    u64::from_ne_bytes(ticks.to_ne_bytes()).wrapping_sub(EPOCH).wrapping_mul(100)
 }
 
 /// `st_mode` as a system with none is made to say it: a name-surrogate reparse point is a link,
@@ -106,8 +114,11 @@ fn drive(name: &str) -> Option<(&str, &str)> {
     // The daemon roots a drive at `/` (`/S:/wt/x`); the name may come with that root or without.
     let name = name.strip_prefix('/').unwrap_or(name);
     let bytes = name.as_bytes();
-    let on = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    (on && (bytes.len() == 2 || bytes[2] == b'/')).then(|| (&name[..2], name.get(3..).unwrap_or("")))
+    let [letter, b':', tail @ ..] = bytes else { return None };
+    if !letter.is_ascii_alphabetic() || !(tail.is_empty() || tail.starts_with(b"/")) {
+        return None;
+    }
+    Some((name.get(..2)?, name.get(3..).unwrap_or("")))
 }
 
 /// The stamp of what `handle` is open on.
@@ -124,7 +135,7 @@ fn stamp_of(handle: &OwnedHandle) -> io::Result<Stamp> {
             raw,
             FileBasicInfo,
             (&raw mut basic).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
+            u32::try_from(size_of::<FILE_BASIC_INFO>()).map_err(io::Error::other)?,
         )
     })?;
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
@@ -135,7 +146,7 @@ fn stamp_of(handle: &OwnedHandle) -> io::Result<Stamp> {
                 raw,
                 FileAttributeTagInfo,
                 (&raw mut tag).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).map_err(io::Error::other)?,
             )
         })?;
     }
@@ -177,12 +188,12 @@ fn stamp_name(prefix: &[u16], name: &str, path: &mut Vec<u16>) -> Stamp {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     ) {
         Ok(handle) => stamp_of(&handle).unwrap_or(Stamp::UNKNOWN),
-        Err(error) => match error.raw_os_error().map(|it| it as u32) {
+        Err(error) => match error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
             Some(
                 ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_NAME
                 | ERROR_BAD_PATHNAME,
             ) => Stamp::GONE,
-            _ => Stamp::UNKNOWN,
+            Some(_) | None => Stamp::UNKNOWN,
         },
     }
 }
@@ -191,7 +202,7 @@ fn stamp_name(prefix: &[u16], name: &str, path: &mut Vec<u16>) -> Stamp {
 /// name costs an open, two queries and a close (some 20 µs, most of it the open), so a thread
 /// spawned for 2,048 of them (some 40 ms) costs it under 0.1%.
 fn sweepers(names: usize, cores: usize) -> usize {
-    names.div_ceil(CHUNK).clamp(1, cores.max(1))
+    crate::chunks_for(names, CHUNK).clamp(1, cores.max(1))
 }
 
 /// Every name's stamp, in order, on [`sweepers`] threads at once. Fails only when the root
@@ -208,18 +219,18 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
     let threads =
         sweepers(names.len(), std::thread::available_parallelism().map_or(1, |it| it.get()));
     if threads == 1 {
-        let mut path = Vec::with_capacity(prefix.len() + 256);
+        let mut path = Vec::with_capacity(prefix.len().min(4096) + 256);
         for (at, stamp) in out.iter_mut().enumerate() {
             *stamp = stamp_name(&prefix, names.get(at), &mut path);
         }
         return Ok(out);
     }
-    let each = names.len().div_ceil(threads);
+    let each = crate::chunks_for(names.len(), threads);
     let prefix = &prefix;
     std::thread::scope(|scope| {
         for (n, stamps) in out.chunks_mut(each).enumerate() {
             scope.spawn(move || {
-                let mut path = Vec::with_capacity(prefix.len() + 256);
+                let mut path = Vec::with_capacity(prefix.len().min(4096) + 256);
                 for (at, stamp) in stamps.iter_mut().enumerate() {
                     *stamp = stamp_name(prefix, names.get(n * each + at), &mut path);
                 }
@@ -229,27 +240,26 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
     Ok(out)
 }
 
-fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at + N)?.try_into().ok()
-}
-
 /// One entry of a listing: its name's UTF-16 and its stamp; `None` where the bytes end first.
 fn entry(bytes: &[u8]) -> Option<(&[u8], Stamp)> {
     let i64_at = |at| word::<8>(bytes, at).map(i64::from_le_bytes);
     let u32_at = |at| word::<4>(bytes, at).map(u32::from_le_bytes);
     let attributes = u32_at(56)?;
-    let name_len = u32_at(60)? as usize;
+    let name_len = u32_at(60)?.to_usize();
     // A reparse point's tag is where its extended attributes' size would be (MS-FSCC 2.4.17).
     let tag = match attributes & FILE_ATTRIBUTE_REPARSE_POINT {
         0 => 0,
         _ => u32_at(64)?,
     };
-    let name = bytes.get(104..104 + name_len)?;
+    if name_len % 2 != 0 {
+        return None;
+    }
+    let name = bytes.get(104..)?.get(..name_len)?;
     Some((
         name,
         Stamp {
-            ino: i64_at(96)? as u64,
-            size: i64_at(40)? as u64,
+            ino: u64::from_le_bytes(word::<8>(bytes, 96)?),
+            size: u64::try_from(i64_at(40)?).ok()?,
             mtime_ns: ns(i64_at(24)?),
             ctime_ns: ns(i64_at(32)?),
             // As `stamp_of`'s.
@@ -272,7 +282,7 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
             root = PathBuf::from(format!("{drive}\\"));
             &root
         }
-        _ => dir,
+        Some(_) | None => dir,
     };
     BUFFER.with_borrow_mut(|buffer| list(dir, name, buffer))
 }
@@ -284,6 +294,9 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
     let wide = sys::path(dir).map_err(named)?;
     let handle = sys::open_existing(&wide, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS)
         .map_err(named)?;
+    let buffer = buffer.get_mut(..LISTING / 8).ok_or_else(|| {
+        named(io::Error::new(io::ErrorKind::InvalidInput, "short directory buffer"))
+    })?;
     let mut class = FileIdBothDirectoryRestartInfo;
     // clone: the listing's directory, a refcount.
     let mut found = crate::ListingBuilder::new(name.clone());
@@ -297,7 +310,7 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
                 sys::handle_of(&handle),
                 class,
                 buffer.as_mut_ptr().cast(),
-                LISTING as u32,
+                u32::try_from(LISTING).map_err(io::Error::other)?,
             )
         };
         if !ok.is_true() {
@@ -307,8 +320,8 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
             };
         }
         class = FileIdBothDirectoryInfo;
-        let bytes = &crate::pod::bytes_of_slice(buffer)[..LISTING];
-        let mut at = 0;
+        let bytes = crate::pod::bytes_of_slice(buffer);
+        let mut rest = bytes;
         let malformed = || {
             named(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -316,10 +329,14 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
             ))
         };
         loop {
-            let rest = bytes.get(at..).ok_or_else(malformed)?;
-            let (leaf, stamp) = entry(rest).ok_or_else(malformed)?;
-            let next = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(malformed)? as usize;
-            let units = leaf.chunks_exact(2).map(|it| u16::from_le_bytes([it[0], it[1]]));
+            let next = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(malformed)?.to_usize();
+            let record = match next {
+                0 => rest,
+                n => rest.get(..n).ok_or_else(malformed)?,
+            };
+            let (leaf, stamp) = entry(record).ok_or_else(malformed)?;
+            let units = leaf.chunks_exact(2)
+                .filter_map(|pair| word::<2>(pair, 0).map(u16::from_le_bytes));
             text.clear();
             for unit in char::decode_utf16(units) {
                 let Ok(unit) = unit else {
@@ -335,24 +352,29 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
             if next == 0 {
                 break;
             }
-            at += next;
+            rest = rest.get(next..).ok_or_else(malformed)?;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CHUNK, EPOCH, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, Stamp, entry, sweepers, unnameable,
+    };
 
     fn listing_entry(next: u32, name: &str, attributes: u32, tag: u32, id: i64) -> Vec<u8> {
         let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let Ok(epoch) = i64::try_from(EPOCH) else { panic!("epoch outside i64") };
+        let Ok(len) = u32::try_from(wide.len()) else { panic!("listing name too long") };
         let mut bytes = vec![0u8; 104];
         bytes[0..4].copy_from_slice(&next.to_le_bytes());
-        bytes[24..32].copy_from_slice(&(EPOCH as i64 + 30).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(EPOCH as i64 + 40).to_le_bytes());
+        bytes[24..32].copy_from_slice(&(epoch + 30).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(epoch + 40).to_le_bytes());
         bytes[40..48].copy_from_slice(&7i64.to_le_bytes());
         bytes[56..60].copy_from_slice(&attributes.to_le_bytes());
-        bytes[60..64].copy_from_slice(&(wide.len() as u32).to_le_bytes());
+        bytes[60..64].copy_from_slice(&len.to_le_bytes());
         bytes[64..68].copy_from_slice(&tag.to_le_bytes());
         bytes[96..104].copy_from_slice(&id.to_le_bytes());
         bytes.extend(wide);
@@ -362,7 +384,7 @@ mod tests {
     #[test]
     fn an_entry_is_read_from_its_fields() {
         let bytes = listing_entry(0, "lib.rs", FILE_ATTRIBUTE_READONLY, 0, 42);
-        let (name, stamp) = entry(&bytes).unwrap();
+        let Some((name, stamp)) = entry(&bytes) else { panic!("invalid listing entry") };
         assert_eq!(name, "lib.rs".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
         assert_eq!(
             stamp,
@@ -376,7 +398,7 @@ mod tests {
         let symlink = 0xA000_000C;
         let cloud = 0x9000_001A;
         let link = listing_entry(0, "l", FILE_ATTRIBUTE_REPARSE_POINT, symlink, 1);
-        assert!(entry(&link).unwrap().1.is_link());
+        assert!(entry(&link).is_some_and(|(_, stamp)| stamp.is_link()));
         let junction = listing_entry(
             0,
             "j",
@@ -384,12 +406,12 @@ mod tests {
             0xA000_0003,
             1,
         );
-        assert!(entry(&junction).unwrap().1.is_link());
+        assert!(entry(&junction).is_some_and(|(_, stamp)| stamp.is_link()));
         let placeholder = listing_entry(0, "c", FILE_ATTRIBUTE_REPARSE_POINT, cloud, 1);
-        assert!(entry(&placeholder).unwrap().1.is_file());
+        assert!(entry(&placeholder).is_some_and(|(_, stamp)| stamp.is_file()));
         // The size of extended attributes is not a tag where there is no reparse point.
         let plain = listing_entry(0, "p", 0, symlink, 1);
-        assert!(entry(&plain).unwrap().1.is_file());
+        assert!(entry(&plain).is_some_and(|(_, stamp)| stamp.is_file()));
     }
 
     /// A sweep takes a thread per 2,048 names, never more than the cores and never none; the
@@ -400,12 +422,12 @@ mod tests {
         assert_eq!(sweepers(CHUNK, 16), 1);
         assert_eq!(sweepers(CHUNK + 1, 16), 2);
         assert_eq!(sweepers(50_000, 16), 16);
-        assert_eq!(sweepers(50_000, 64), 50_000usize.div_ceil(CHUNK));
+        assert_eq!(sweepers(50_000, 64), crate::chunks_for(50_000usize, CHUNK));
         assert_eq!(sweepers(50_000, 0), 1);
         for names in [1, CHUNK, CHUNK + 1, 50_000, 1 << 20] {
             for cores in [1, 3, 8, 16, 64, 256] {
                 let threads = sweepers(names, cores);
-                let each = names.div_ceil(threads);
+                let each = crate::chunks_for(names, threads);
                 assert!(threads <= cores.max(1) && (threads - 1) * each < names, "{names} {cores}");
             }
         }

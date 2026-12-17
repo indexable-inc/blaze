@@ -107,12 +107,12 @@ impl Row {
         const EDGES: [u16; Row::COUNT] = {
             let mut edges = [0u16; Row::COUNT];
             let mut i = 0;
+            // Stage-0 has no const get_mut. Both arrays have Row::COUNT elements.
             while i < Row::COUNT {
-                let deps = Row::ALL[i].direct_deps();
-                let mut j = 0;
-                while j < deps.len() {
-                    edges[i] |= 1u16 << deps[j].index();
-                    j += 1;
+                let mut deps = Row::ALL[i].direct_deps();
+                while let [dep, rest @ ..] = deps {
+                    edges[i] |= 1u16 << dep.index();
+                    deps = rest;
                 }
                 i += 1;
             }
@@ -151,7 +151,20 @@ impl Row {
 
     /// The row's place in the table.
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Row::Expander => 0,
+            Row::Lowering => 1,
+            Row::BodyChecker => 2,
+            Row::Names => 3,
+            Row::CodeBuilder => 4,
+            Row::Whole => 5,
+            Row::FileItems => 6,
+            Row::Heads => 7,
+            Row::Units => 8,
+            Row::Scripts => 9,
+            Row::Lint => 10,
+            Row::Native => 11,
+        }
     }
 }
 
@@ -160,7 +173,9 @@ const fn reachable_rows(root: Row, edges: &[u16; Row::COUNT]) -> u16 {
     let mut pending = 1u16 << root.index();
     let mut seen = 0u16;
     while pending != 0 {
-        let i = pending.trailing_zeros() as usize;
+        // Only Row bits enter the worklist, so the low bit is below Row::COUNT.
+        // Stage-0 has no const slice::get.
+        let i = blaze_int::idx(pending.trailing_zeros());
         seen |= 1u16 << i;
         pending = (pending | edges[i]) & !seen;
     }
@@ -176,43 +191,100 @@ mod sealed {
     pub trait Sealed {}
 }
 
-macro_rules! markers {
-    ($($(#[$doc:meta])* $name:ident => $row:ident;)*) => {$(
-        $(#[$doc])*
-        #[derive(Debug)]
-        pub enum $name {}
-        impl sealed::Sealed for $name {}
-        impl Producer for $name {
-            const ROW: Row = Row::$row;
-        }
-    )*};
+/// The expander's marker ([`Row::Expander`]).
+#[derive(Debug)]
+pub enum Expander {}
+impl sealed::Sealed for Expander {}
+impl Producer for Expander {
+    const ROW: Row = Row::Expander;
 }
 
-markers! {
-    /// The expander's marker ([`Row::Expander`]).
-    Expander => Expander;
-    /// The lowering's marker ([`Row::Lowering`]).
-    Lowering => Lowering;
-    /// The body checker's marker ([`Row::BodyChecker`]).
-    BodyChecker => BodyChecker;
-    /// The names solver's marker ([`Row::Names`]).
-    Names => Names;
-    /// The code builder's marker ([`Row::CodeBuilder`]).
-    CodeBuilder => CodeBuilder;
-    /// The whole binary's marker ([`Row::Whole`]).
-    Whole => Whole;
-    /// The file outliner's marker ([`Row::FileItems`]).
-    FileItems => FileItems;
-    /// The heads/impl-bucket stage's marker ([`Row::Heads`]).
-    Heads => Heads;
-    /// The units/graph/fetch stage's marker ([`Row::Units`]).
-    Units => Units;
-    /// The scripts/proc-macros stage's marker ([`Row::Scripts`]).
-    Scripts => Scripts;
-    /// The lint stage's marker ([`Row::Lint`]).
-    Lint => Lint;
-    /// The native linker stage's marker ([`Row::Native`]).
-    Native => Native;
+/// The lowering's marker ([`Row::Lowering`]).
+#[derive(Debug)]
+pub enum Lowering {}
+impl sealed::Sealed for Lowering {}
+impl Producer for Lowering {
+    const ROW: Row = Row::Lowering;
+}
+
+/// The body checker's marker ([`Row::BodyChecker`]).
+#[derive(Debug)]
+pub enum BodyChecker {}
+impl sealed::Sealed for BodyChecker {}
+impl Producer for BodyChecker {
+    const ROW: Row = Row::BodyChecker;
+}
+
+/// The names solver's marker ([`Row::Names`]).
+#[derive(Debug)]
+pub enum Names {}
+impl sealed::Sealed for Names {}
+impl Producer for Names {
+    const ROW: Row = Row::Names;
+}
+
+/// The code builder's marker ([`Row::CodeBuilder`]).
+#[derive(Debug)]
+pub enum CodeBuilder {}
+impl sealed::Sealed for CodeBuilder {}
+impl Producer for CodeBuilder {
+    const ROW: Row = Row::CodeBuilder;
+}
+
+/// The whole binary's marker ([`Row::Whole`]).
+#[derive(Debug)]
+pub enum Whole {}
+impl sealed::Sealed for Whole {}
+impl Producer for Whole {
+    const ROW: Row = Row::Whole;
+}
+
+/// The file outliner's marker ([`Row::FileItems`]).
+#[derive(Debug)]
+pub enum FileItems {}
+impl sealed::Sealed for FileItems {}
+impl Producer for FileItems {
+    const ROW: Row = Row::FileItems;
+}
+
+/// The heads/impl-bucket stage's marker ([`Row::Heads`]).
+#[derive(Debug)]
+pub enum Heads {}
+impl sealed::Sealed for Heads {}
+impl Producer for Heads {
+    const ROW: Row = Row::Heads;
+}
+
+/// The units/graph/fetch stage's marker ([`Row::Units`]).
+#[derive(Debug)]
+pub enum Units {}
+impl sealed::Sealed for Units {}
+impl Producer for Units {
+    const ROW: Row = Row::Units;
+}
+
+/// The scripts/proc-macros stage's marker ([`Row::Scripts`]).
+#[derive(Debug)]
+pub enum Scripts {}
+impl sealed::Sealed for Scripts {}
+impl Producer for Scripts {
+    const ROW: Row = Row::Scripts;
+}
+
+/// The lint stage's marker ([`Row::Lint`]).
+#[derive(Debug)]
+pub enum Lint {}
+impl sealed::Sealed for Lint {}
+impl Producer for Lint {
+    const ROW: Row = Row::Lint;
+}
+
+/// The native linker stage's marker ([`Row::Native`]).
+#[derive(Debug)]
+pub enum Native {}
+impl sealed::Sealed for Native {}
+impl Producer for Native {
+    const ROW: Row = Row::Native;
 }
 
 /// The id of producer `P`: the digest of its code, from [`Producers::get`] alone.
@@ -280,13 +352,15 @@ impl SubsystemCodeIds {
     pub const fn with(mut self, row: Row, code_id: [u8; 32]) -> Self {
         let index = row.index();
         let bit = 1u16 << index;
-        if index == Row::Whole.index() || is_zero_digest(&code_id) {
+        // Every Row discriminant fits this table. Stage-0 const functions
+        // cannot use slice::get_mut.
+        self.entries[index] = if index == Row::Whole.index() || is_zero_digest(&code_id) {
             self.present_mask &= !bit;
-            self.entries[index] = [0u8; 32];
+            [0u8; 32]
         } else {
             self.present_mask |= bit;
-            self.entries[index] = code_id;
-        }
+            code_id
+        };
         self
     }
 
@@ -301,13 +375,12 @@ impl SubsystemCodeIds {
 
     /// Validate the entire set before hashing anything, including in const contexts.
     pub const fn validate(&self) -> Result<(), MissingSubsystem> {
-        let mut i = 0;
-        while i < Row::SUBSYSTEMS.len() {
-            let row = Row::SUBSYSTEMS[i];
+        let mut rows: &[Row] = &Row::SUBSYSTEMS;
+        while let [row, rest @ ..] = rows {
             if self.present_mask & (1u16 << row.index()) == 0 {
-                return Err(MissingSubsystem(row));
+                return Err(MissingSubsystem(*row));
             }
-            i += 1;
+            rows = rest;
         }
         Ok(())
     }
@@ -318,12 +391,12 @@ impl SubsystemCodeIds {
 pub struct MissingSubsystem(pub Row);
 
 const fn is_zero_digest(digest: &[u8; 32]) -> bool {
-    let mut i = 0;
-    while i < 32 {
-        if digest[i] != 0 {
+    let mut bytes: &[u8] = digest;
+    while let [byte, rest @ ..] = bytes {
+        if *byte != 0 {
             return false;
         }
-        i += 1;
+        bytes = rest;
     }
     true
 }
@@ -354,13 +427,13 @@ impl Producers {
             if row == Row::Whole {
                 return row_digest(BUILD_DOMAIN, row, build_id);
             }
-            let mut mask = row.transitive_closure_mask();
+            let mask = row.transitive_closure_mask();
             let mut hasher = Hasher::new(SUBSYSTEM_CODE_DOMAIN);
             hasher.part(row.name().as_bytes()).part(cfg_digest);
-            while mask != 0 {
-                let i = mask.trailing_zeros() as usize;
-                hasher.part(Row::ALL[i].name().as_bytes()).part(&code_ids.entries[i]);
-                mask &= mask - 1;
+            for (dep, id) in Row::ALL.into_iter().zip(&code_ids.entries) {
+                if mask & (1u16 << dep.index()) != 0 {
+                    hasher.part(dep.name().as_bytes()).part(id);
+                }
             }
             hasher.finish()
         });
@@ -372,11 +445,11 @@ impl Producers {
     /// covers the row's entire behavior, including transitive callees and configuration.
     /// [`Row::Whole`] stays keyed by `build_id` unless explicitly overridden in `entries`.
     pub fn of_code(build_id: &[u8], entries: &[(Row, [u8; 32])]) -> Producers {
-        let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
+        let mut producers = Producers { rows: Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id)) };
         for &(row, code_id) in entries {
-            rows[row.index()] = row_digest(CODE_DOMAIN, row, &code_id);
+            *producers.row_mut(row) = row_digest(CODE_DOMAIN, row, &code_id);
         }
-        Producers { rows }
+        producers
     }
 
     /// A fixed table for a test: every row from `seed`. Two tests with one seed agree; nothing
@@ -386,21 +459,30 @@ impl Producers {
     }
 
     /// This table with `row` alone made from `seed`: the causal test's one moved producer.
-    pub fn planted_for_tests(self, row: Row, seed: &[u8]) -> Producers {
-        let mut rows = self.rows;
-        rows[row.index()] = row_digest(TEST_DOMAIN, row, seed);
-        Producers { rows }
+    pub fn planted_for_tests(mut self, row: Row, seed: &[u8]) -> Producers {
+        *self.row_mut(row) = row_digest(TEST_DOMAIN, row, seed);
+        self
+    }
+
+    fn row_mut(&mut self, row: Row) -> &mut ContentId {
+        let Some(id) = self.rows.get_mut(row.index()) else {
+            panic!("missing producer row {row:?}");
+        };
+        id
     }
 
     /// Producer `P`'s id.
     pub fn get<P: Producer>(&self) -> ProducerId<P> {
-        ProducerId { id: self.rows[P::ROW.index()], of: PhantomData }
+        ProducerId { id: *self.row(P::ROW), of: PhantomData }
     }
 
     /// The id of `row`, untyped: for a table that maps another key space onto rows (the drive's
     /// kinds), never for a key of one producer (take [`Producers::get`] there).
     pub fn row(&self, row: Row) -> &ContentId {
-        &self.rows[row.index()]
+        let Some(id) = self.rows.get(row.index()) else {
+            panic!("missing producer row {row:?}");
+        };
+        id
     }
 
     /// The whole table as one digest, rows in order: for a key that every producer's change

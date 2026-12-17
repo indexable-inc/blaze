@@ -32,10 +32,8 @@ extern crate rustc_lexer;
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 mod c_string;
-mod node_schema;
 mod parsing;
 mod ptr;
-#[allow(unsafe_code)]
 mod raw;
 #[expect(unsafe_code, reason = "an inline text is read back as `str` without checking its UTF-8 again")]
 mod small_str;
@@ -56,11 +54,12 @@ pub mod image;
 pub mod utils;
 pub mod view;
 
+#[cfg(test)]
+use core::fmt::Write as _;
 use core::{cell::RefCell, marker::PhantomData};
 
 use blaze_mem::scratch::Scratch;
 
-use crate::util::format_to;
 use std::sync::Arc;
 
 pub use crate::util::Either;
@@ -68,13 +67,17 @@ pub use crate::util::Either;
 pub use crate::{
     ast::{AstNode, AstToken},
     ptr::{AstPtr, SyntaxNodePtr},
+    raw::EditError,
     syntax_error::SyntaxError,
     syntax_node::{
         PreorderWithTokens, RustLanguage, SyntaxElement, SyntaxElementChildren, SyntaxNode,
         SyntaxNodeChildren, SyntaxToken, SyntaxTreeBuilder, Tree,
     },
 };
-pub use parser::{BlazeEdition, Edition, Extensions, LexedStr, SyntaxKind, T, UnknownBlazeEdition};
+pub use parser::{
+    BlazeEdition, Edition, Extensions, LexedStr, SyntaxKind, UnknownBlazeEdition,
+    VerificationEnabled,
+};
 pub use parser::unescape;
 pub use crate::small_str::SmolStr;
 pub use syntax_tree::{
@@ -92,23 +95,27 @@ pub use syntax_tree::{
 pub struct Parse<T> {
     tree: Option<Tree>,
     errors: Option<Arc<[SyntaxError]>>,
-    /// The edition of an outline ([`SourceFile::parse_outline`]), in which its lazy bodies'
-    /// errors are found when asked.
-    outline: Option<Edition>,
+    /// Full parses also depend on the edition, even when the source bytes are unchanged.
+    edition: Edition,
+    /// An outline finds lazy body errors on demand.
+    outline: bool,
     /// The syntax extensions the text was parsed under (its crate's, `edition::Extensions`):
     /// an outline's lazy bodies and every reparse use them too.
     extensions: Extensions,
+    verification: VerificationEnabled,
     _ty: PhantomData<fn() -> T>,
 }
 
 /// What the derived `PartialEq` compares, without bounding the marker `T`: the tree's content
-/// (never its address), the errors, the outline's edition and the extensions.
+/// (never its address), the errors, edition, outline flag, extensions and verification mode.
 impl<T> core::hash::Hash for Parse<T> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.tree.hash(state);
         self.errors.hash(state);
+        self.edition.hash(state);
         self.outline.hash(state);
         self.extensions.hash(state);
+        self.verification.hash(state);
     }
 }
 
@@ -117,8 +124,10 @@ impl<T> Clone for Parse<T> {
         Parse {
             tree: self.tree.clone(),
             errors: self.errors.clone(),
+            edition: self.edition,
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         }
     }
@@ -126,20 +135,27 @@ impl<T> Clone for Parse<T> {
 
 impl<T> Parse<T> {
     fn new(tree: Tree, errors: Vec<SyntaxError>) -> Parse<T> {
-        Parse::with_outline(tree, errors, None, Extensions::NONE)
+        // SyntaxTreeBuilder::finish_as builds with these exact settings.
+        Parse::with_outline(
+            tree, errors, Edition::CURRENT, false, Extensions::NONE, VerificationEnabled::Disabled,
+        )
     }
 
     fn with_outline(
         tree: Tree,
         errors: Vec<SyntaxError>,
-        outline: Option<Edition>,
+        edition: Edition,
+        outline: bool,
         extensions: Extensions,
+        verification: VerificationEnabled,
     ) -> Parse<T> {
         Parse {
             tree: Some(tree),
             errors: if errors.is_empty() { None } else { Some(errors.into()) },
+            edition,
             outline,
             extensions,
+            verification,
             _ty: PhantomData,
         }
     }
@@ -149,18 +165,33 @@ impl<T> Parse<T> {
         self.extensions
     }
 
-    fn take(&mut self) -> Parse<SyntaxNode> {
+    /// Whether `ghost` and `proof` introduce verification blocks in this parse.
+    pub fn verification(&self) -> VerificationEnabled {
+        self.verification
+    }
+
+    fn take<U>(&mut self) -> Parse<U> {
         Parse {
             tree: self.tree.take(),
             errors: self.errors.take(),
+            edition: self.edition,
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         }
     }
 
+    // Only conversion to another Parse takes the tree, consuming the original parse.
+    fn syntax_tree(&self) -> &Tree {
+        let Some(tree) = &self.tree else {
+            panic!("a live parse must hold its syntax tree");
+        };
+        tree
+    }
+
     pub fn syntax_node(&self) -> SyntaxNode {
-        self.tree.as_ref().unwrap().root()
+        self.syntax_tree().root()
     }
 
     /// The heap this parse holds, in bytes, for a query that keeps parses by their bytes: the
@@ -192,10 +223,12 @@ impl<T> Parse<T> {
 
     pub fn downgrade(&self) -> WeakParse<T> {
         WeakParse {
-            tree: std::sync::Arc::downgrade(self.tree.as_ref().unwrap().flat()),
+            tree: std::sync::Arc::downgrade(self.syntax_tree().flat()),
+            edition: self.edition,
             errors: self.errors.clone(),
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         }
     }
@@ -247,11 +280,11 @@ impl<T> Parse<T> {
             errors.extend_from_slice(e);
         }
         let root = self.root();
-        if self.outline.is_none() {
+        if !self.outline {
             validation::validate(root, errors);
             return;
         }
-        let tree = self.tree.as_ref().unwrap().flat();
+        let tree = self.syntax_tree().flat();
         let mut kept = LAZIES.replace(Scratch::new());
         let lazies = kept.take();
         lazies.extend(tree.lazies().map(|at| (tree.range(at), at)));
@@ -284,9 +317,11 @@ thread_local! {
 /// A [`Parse`] that does not keep its tree alive.
 pub struct WeakParse<T> {
     tree: std::sync::Weak<FlatTree>,
+    edition: Edition,
     errors: Option<Arc<[SyntaxError]>>,
-    outline: Option<Edition>,
+    outline: bool,
     extensions: Extensions,
+    verification: VerificationEnabled,
     _ty: PhantomData<fn() -> T>,
 }
 
@@ -296,9 +331,11 @@ impl<T> WeakParse<T> {
         let tree = self.tree.upgrade()?;
         Some(Parse {
             tree: Some(Tree::new(tree)),
+            edition: self.edition,
             errors: self.errors.clone(),
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         })
     }
@@ -317,39 +354,40 @@ impl<T: AstNode> Parse<T> {
     /// Panics if the root node cannot be casted into the typed ast node
     /// (e.g. if it's an `ERROR` node).
     pub fn tree(&self) -> T {
-        T::cast(self.syntax_node()).unwrap()
+        let Some(root) = T::cast(self.syntax_node()) else {
+            panic!("unexpected syntax root for {}", core::any::type_name::<T>());
+        };
+        root
     }
 
     /// Converts from `Parse<T>` to [`Result<T, Vec<SyntaxError>>`].
     pub fn ok(self) -> Result<T, Vec<SyntaxError>> {
-        match self.errors() {
-            errors if !errors.is_empty() => Err(errors),
-            _ => Ok(self.tree()),
+        let errors = self.errors();
+        if !errors.is_empty() {
+            return Err(errors);
         }
+        let root = self.syntax_node();
+        let range = root.text_range();
+        T::cast(root).ok_or_else(|| vec![SyntaxError::new("unexpected syntax root", range)])
     }
 }
 
 impl Parse<SyntaxNode> {
     pub fn cast<N: AstNode>(mut self) -> Option<Parse<N>> {
         if N::cast(self.syntax_node()).is_some() {
-            Some(Parse {
-                tree: self.tree.take(),
-                errors: self.errors.take(),
-                outline: self.outline,
-                extensions: self.extensions,
-                _ty: PhantomData,
-            })
+            Some(self.take())
         } else {
             None
         }
     }
 }
 
+#[cfg(test)]
 impl<T> Parse<T> {
-    pub fn debug_dump(&self) -> String {
+    fn debug_dump(&self) -> String {
         let mut buf = format!("{:#?}", self.syntax_node());
         for err in self.errors() {
-            format_to!(buf, "error {:?}: {}\n", err.range(), err);
+            assert_eq!(writeln!(buf, "error {:?}: {}", err.range(), err), Ok(()));
         }
         buf
     }
@@ -366,47 +404,64 @@ impl Parse<SourceFile> {
     /// The parse of the text with `delete` replaced by `insert`: the smallest token, lazy
     /// body, block or item holding the edit parsed again alone and spliced into the tree, or
     /// the whole text when none can be (`parsing::reparsing` says when). An outline stays an
-    /// outline.
-    pub fn reparse(&self, delete: TextRange, insert: &str, edition: Edition) -> Parse<SourceFile> {
-        self.incremental_reparse(delete, insert, edition)
-            .unwrap_or_else(|| self.full_reparse(delete, insert, edition))
+    /// outline. The range must be on UTF-8 boundaries in this file and the result
+    /// must fit in a `TextSize`. Use [`Self::reparse_onto`] for an untrusted edit hint.
+    pub fn reparse(
+        &self,
+        delete: TextRange,
+        insert: &str,
+        edition: Edition,
+    ) -> Result<Parse<SourceFile>, EditError> {
+        let source = self.syntax_tree().flat().text();
+        if delete.is_empty() && insert.is_empty() && self.edition == edition {
+            if !source.is_char_boundary(usize::from(delete.start())) {
+                return Err(EditError::InvalidRange(delete));
+            }
+            return Ok(self.clone());
+        }
+        let text = raw::spliced(source, &[(delete, insert)])?;
+        if let Some(parse) = self.incremental_reparse(delete, insert, &text, edition) {
+            return Ok(parse);
+        }
+        Ok(self.parse_again(text, edition))
     }
 
     fn incremental_reparse(
         &self,
         delete: TextRange,
         insert: &str,
+        text: &Text,
         edition: Edition,
     ) -> Option<Parse<SourceFile>> {
-        // FIXME: validation errors are not handled here
+        if self.edition != edition {
+            return None;
+        }
         let (tree, errors, _reparsed_range) = parsing::incremental_reparse(
-            self.tree.as_ref().unwrap().flat(),
+            self.syntax_tree().flat(),
             delete,
             insert,
+            text,
             self.errors.as_deref().unwrap_or_default().iter().cloned(),
             edition,
             self.extensions,
-            self.outline,
+            self.verification,
+            self.outline.then_some(self.edition),
         )?;
         let tree = Tree::new(std::sync::Arc::new(tree));
-        Some(Parse::with_outline(tree, errors, self.outline, self.extensions))
-    }
-
-    fn full_reparse(&self, delete: TextRange, insert: &str, edition: Edition) -> Parse<SourceFile> {
-        let source = self.tree.as_ref().unwrap().flat().source();
-        let text = raw::joined(&[
-            &source[..usize::from(delete.start())],
-            insert,
-            &source[usize::from(delete.end())..],
-        ]);
-        self.parse_again(text, edition)
+        Some(Parse::with_outline(
+            tree, errors, edition, self.outline, self.extensions, self.verification,
+        ))
     }
 
     /// A whole parse of `text` of this parse's kind (an outline or not) and extensions.
     fn parse_again(&self, text: Text, edition: Edition) -> Parse<SourceFile> {
         match self.outline {
-            Some(_) => SourceFile::parse_outline_with(text, edition, self.extensions),
-            None => SourceFile::parse_shared_with(text, edition, self.extensions),
+            true => SourceFile::parse_outline_with_verification(
+                text, edition, self.extensions, self.verification,
+            ),
+            false => SourceFile::parse_with_verification(
+                text, edition, self.extensions, self.verification,
+            ),
         }
     }
 
@@ -418,18 +473,21 @@ impl Parse<SourceFile> {
     /// one made in `edition`, as for [`Parse::reparse`].
     pub fn reparse_to(&self, text: impl Into<Text>, edition: Edition) -> Parse<SourceFile> {
         let text = text.into();
-        let tree = self.tree.as_ref().unwrap().flat();
-        let same = tree.source().ptr_eq(&text) || **tree.source() == *text;
-        if same && self.outline.is_none_or(|it| it == edition) {
+        let tree = self.syntax_tree().flat();
+        if self.edition != edition || TextSize::try_from(text.len()).is_err() {
+            return self.parse_again(text, edition);
+        }
+        if tree.source().ptr_eq(&text) {
             return self.clone();
         }
-        let (delete, _insert) = parsing::edit_between(tree.source(), &text);
+        // Equal bytes in a different allocation must still bind the tree to the new source.
+        let (delete, _) = parsing::edit_between(tree.source(), &text);
         self.reparse_onto(delete, text, edition)
     }
 
     /// The parse of `text`, which is this parse's text with `delete` replaced by the bytes of
     /// `text` at `delete.start()`: the edit parsed again as [`Parse::reparse`] parses one, and
-    /// the tree shares `text`. The same parse a whole parse of `text` makes.
+    /// the tree shares `text`. If the hint is stale or invalid, parse `text` in full.
     pub fn reparse_onto(
         &self,
         delete: TextRange,
@@ -437,35 +495,44 @@ impl Parse<SourceFile> {
         edition: Edition,
     ) -> Parse<SourceFile> {
         let text = text.into();
-        let tree = self.tree.as_ref().unwrap().flat();
+        if self.edition != edition {
+            return self.parse_again(text, edition);
+        }
+        let tree = self.syntax_tree().flat();
         let errors = self.errors.as_deref().unwrap_or_default().iter().cloned();
         let (extensions, outline) = (self.extensions, self.outline);
         match parsing::incremental_reparse_onto(
-            tree, delete, &text, errors, edition, extensions, outline,
+            tree, delete, &text, errors, edition, extensions, self.verification,
+            outline.then_some(self.edition),
         ) {
             Some((tree, errors, _reparsed)) => {
                 let tree = Tree::new(std::sync::Arc::new(tree));
-                Parse::with_outline(tree, errors, outline, extensions)
+                Parse::with_outline(tree, errors, edition, outline, extensions, self.verification)
             }
             None => self.parse_again(text, edition),
         }
     }
 
     /// The parse of the text with each of `edits` made (`delete` replaced by `insert`; in order
-    /// of start, none overlapping another, all in this parse's text): the new text made once,
+    /// of start, none overlapping another, all on UTF-8 boundaries in this parse's text,
+    /// with the result fitting in a `TextSize`): the new text made once,
     /// each edit's token, lazy body, block or item chosen and checked as [`Parse::reparse`]
     /// chooses and checks it, and the tree copied once with all of them in it. Edits whose
     /// checks read each other's text are parsed again as one. When one has no such element,
     /// the whole new text is parsed once, as [`Parse::reparse`] does for one edit. The same
     /// parse as [`Parse::reparse`] makes of them one by one.
-    pub fn reparse_all(&self, edits: &[(TextRange, &str)], edition: Edition) -> Parse<SourceFile> {
-        if edits.is_empty() && self.outline.is_none_or(|it| it == edition) {
-            return self.clone();
+    pub fn reparse_all(
+        &self,
+        edits: &[(TextRange, &str)],
+        edition: Edition,
+    ) -> Result<Parse<SourceFile>, EditError> {
+        if edits.is_empty() && self.edition == edition {
+            return Ok(self.clone());
         }
-        let tree = self.tree.as_ref().unwrap().flat();
-        let text = raw::spliced(tree.source(), edits);
+        let tree = self.syntax_tree().flat();
+        let text = raw::spliced(tree.text(), edits)?;
         let errors = self.errors.as_deref().unwrap_or_default().iter().cloned();
-        let reparsed = match edits.is_empty() {
+        let reparsed = match edits.is_empty() || self.edition != edition {
             true => None,
             false => parsing::reparse_all(
                 tree,
@@ -474,21 +541,24 @@ impl Parse<SourceFile> {
                 errors,
                 edition,
                 self.extensions,
-                self.outline,
+                self.verification,
+                self.outline.then_some(self.edition),
             ),
         };
-        match reparsed {
+        Ok(match reparsed {
             Some((tree, errors)) => {
                 let tree = Tree::new(std::sync::Arc::new(tree));
-                Parse::with_outline(tree, errors, self.outline, self.extensions)
+                Parse::with_outline(
+                    tree, errors, edition, self.outline, self.extensions, self.verification,
+                )
             }
             None => self.parse_again(text, edition),
-        }
+        })
     }
 
     /// Whether this is an outline ([`SourceFile::parse_outline`]).
     pub fn is_outline(&self) -> bool {
-        self.outline.is_some()
+        self.outline
     }
 }
 
@@ -508,17 +578,26 @@ impl ast::Expr {
     /// [`ast::Expr::parse`] under `extensions`, the syntax extensions of the crate whose
     /// source `text` is from.
     pub fn parse_with(text: &str, edition: Edition, extensions: Extensions) -> Parse<ast::Expr> {
+        Self::parse_with_verification(text, edition, extensions, VerificationEnabled::Disabled)
+    }
+
+    /// Parses an expression with explicit verification block syntax.
+    pub fn parse_with_verification(
+        text: &str,
+        edition: Edition,
+        extensions: Extensions,
+        verification: VerificationEnabled,
+    ) -> Parse<ast::Expr> {
         let _p = blaze_trace::info_span!(target: "blaze", "Expr::parse").entered();
         let entry = parser::TopEntryPoint::Expr;
-        let (tree, errors) = parsing::parse_text_at(&text.into(), entry, edition, extensions);
+        let (tree, mut errors) =
+            parsing::parse_text_at(text, entry, edition, extensions, verification);
         let root = tree.root();
 
-        assert!(
-            ast::Expr::can_cast(root.kind()) || root.kind() == SyntaxKind::ERROR,
-            "{:?} isn't an expression",
-            root.kind()
-        );
-        Parse::new(tree, errors)
+        if !ast::Expr::can_cast(root.kind()) && errors.is_empty() {
+            errors.push(SyntaxError::new("expected an expression", root.text_range()));
+        }
+        Parse::with_outline(tree, errors, edition, false, extensions, verification)
     }
 }
 
@@ -528,10 +607,13 @@ impl ast::MacroStmts {
     pub fn parse(text: &str, edition: Edition) -> Parse<ast::MacroStmts> {
         let _p = blaze_trace::info_span!(target: "blaze", "MacroStmts::parse").entered();
         let entry = parser::TopEntryPoint::MacroStmts;
-        let (tree, errors) =
-            parsing::parse_text_at(&text.into(), entry, edition, Extensions::NONE);
+        let (tree, errors) = parsing::parse_text_at(
+            text, entry, edition, Extensions::NONE, VerificationEnabled::Disabled,
+        );
         assert_eq!(tree.root().kind(), SyntaxKind::MACRO_STMTS);
-        Parse::new(tree, errors)
+        Parse::with_outline(
+            tree, errors, edition, false, Extensions::NONE, VerificationEnabled::Disabled,
+        )
     }
 }
 
@@ -541,6 +623,12 @@ pub use crate::ast::SourceFile;
 impl SourceFile {
     /// A full parse of `text`, over a shared copy of it.
     pub fn parse(text: &str, edition: Edition) -> Parse<SourceFile> {
+        if TextSize::try_from(text.len()).is_err() {
+            let (tree, errors) = parsing::oversized_source(SyntaxKind::SOURCE_FILE);
+            return Parse::with_outline(
+                tree, errors, edition, false, Extensions::NONE, VerificationEnabled::Disabled,
+            );
+        }
         SourceFile::parse_shared(Text::from(text), edition)
     }
 
@@ -556,12 +644,23 @@ impl SourceFile {
         edition: Edition,
         extensions: Extensions,
     ) -> Parse<SourceFile> {
+        Self::parse_with_verification(text, edition, extensions, VerificationEnabled::Disabled)
+    }
+
+    /// Parses a file with explicit verification block syntax.
+    pub fn parse_with_verification(
+        text: impl Into<Text>,
+        edition: Edition,
+        extensions: Extensions,
+        verification: VerificationEnabled,
+    ) -> Parse<SourceFile> {
         let _p = blaze_trace::info_span!(target: "blaze", "SourceFile::parse").entered();
-        let (tree, errors) = parsing::parse_text(&text.into(), edition, extensions, false);
+        let (tree, errors) =
+            parsing::parse_text(&text.into(), edition, extensions, verification, false);
         let root = tree.root();
 
         assert_eq!(root.kind(), SyntaxKind::SOURCE_FILE);
-        Parse::with_outline(tree, errors, None, extensions)
+        Parse::with_outline(tree, errors, edition, false, extensions, verification)
     }
 
     /// An outline of `text`, for the files of dependency crates (#1294): every `fn` item's body
@@ -580,43 +679,26 @@ impl SourceFile {
         edition: Edition,
         extensions: Extensions,
     ) -> Parse<SourceFile> {
+        Self::parse_outline_with_verification(
+            text, edition, extensions, VerificationEnabled::Disabled,
+        )
+    }
+
+    /// Parses an outline with explicit verification block syntax.
+    pub fn parse_outline_with_verification(
+        text: impl Into<Text>,
+        edition: Edition,
+        extensions: Extensions,
+        verification: VerificationEnabled,
+    ) -> Parse<SourceFile> {
         let _p = blaze_trace::info_span!(target: "blaze", "SourceFile::parse_outline").entered();
-        let (tree, errors) = parsing::parse_text(&text.into(), edition, extensions, true);
+        let (tree, errors) =
+            parsing::parse_text(&text.into(), edition, extensions, verification, true);
         let root = tree.root();
 
         assert_eq!(root.kind(), SyntaxKind::SOURCE_FILE);
-        Parse::with_outline(tree, errors, Some(edition), extensions)
+        Parse::with_outline(tree, errors, edition, true, extensions, verification)
     }
-}
-
-/// Matches a `SyntaxNode` against an `ast` type.
-///
-/// # Example:
-///
-/// ```ignore
-/// match_ast! {
-///     match node {
-///         ast::CallExpr(it) => { ... },
-///         ast::MethodCallExpr(it) => { ... },
-///         ast::MacroCall(it) => { ... },
-///         _ => None,
-///     }
-/// }
-/// ```
-#[macro_export]
-macro_rules! match_ast {
-    (match $node:ident { $($tt:tt)* }) => { $crate::match_ast!(match ($node) { $($tt)* }) };
-
-    (match ($node:expr) {
-        $( $( $path:ident )::+ ($it:pat) $(if $guard:expr)? => $res:expr, )*
-        _ => $catch_all:expr $(,)?
-    }) => {{
-        #[allow(clippy::question_mark, reason = "if `$catch_all` is `return None` Clippy can mark this")]
-        {
-            $( if let Some($it) = $($path::)+cast($node.clone()) $(&& $guard)? { $res } else )*
-            { $catch_all }
-        }
-    }};
 }
 
 /// This test does not assert anything and instead just shows off the crate's
@@ -643,14 +725,9 @@ fn api_walkthrough() {
 
     // `SourceFile` is the root of the syntax tree. We can iterate file's items.
     // Let's fetch the `foo` function.
-    let mut func = None;
-    for item in file.items() {
-        match item {
-            ast::Item::Fn(f) => func = Some(f),
-            _ => unreachable!(),
-        }
-    }
-    let func: ast::Fn = func.unwrap();
+    let Some(ast::Item::Fn(func)) = file.items().next() else {
+        panic!("expected a function");
+    };
 
     // Each AST node has a bunch of getters for children. All getters return
     // `Option`s though, to account for incomplete code. Some getters are common
@@ -658,22 +735,19 @@ fn api_walkthrough() {
     // usually exists. By convention, all ast types should be used with `ast::`
     // qualifier.
     let name: Option<ast::Name> = func.name();
-    let name = name.unwrap();
+    let Some(name) = name else { panic!("missing function name") };
     assert_eq!(name.text(), "foo");
 
     // Let's get the `1 + 1` expression!
-    let body: ast::BlockExpr = func.body().unwrap();
-    let stmt_list: ast::StmtList = body.stmt_list().unwrap();
-    let expr: ast::Expr = stmt_list.tail_expr().unwrap();
+    let Some(body) = func.body() else { panic!("missing function body") };
+    let Some(stmt_list) = body.stmt_list() else { panic!("missing statement list") };
+    let Some(expr) = stmt_list.tail_expr() else { panic!("missing tail expression") };
 
     // Enums are used to group related ast nodes together, and can be used for
     // matching. However, because there are no public fields, it's possible to
     // match only the top level enum: that is the price we pay for increased API
     // flexibility
-    let bin_expr: &ast::BinExpr = match &expr {
-        ast::Expr::BinExpr(e) => e,
-        _ => unreachable!(),
-    };
+    let ast::Expr::BinExpr(bin_expr) = &expr else { unreachable!() };
 
     // Besides the "typed" AST API, there's an untyped CST one as well.
     // To switch from AST to CST, call `.syntax()` method:
@@ -701,7 +775,7 @@ fn api_walkthrough() {
 
     // There's a bunch of traversal methods on `SyntaxNode`:
     assert_eq!(expr_syntax.parent().as_ref(), Some(stmt_list.syntax()));
-    assert_eq!(stmt_list.syntax().first_child_or_token().map(|it| it.kind()), Some(T!['{']));
+    assert_eq!(stmt_list.syntax().first_child_or_token().map(|it| it.kind()), Some(SyntaxKind::L_CURLY));
     assert_eq!(
         expr_syntax.next_sibling_or_token().map(|it| it.kind()),
         Some(SyntaxKind::WHITESPACE)
@@ -710,7 +784,7 @@ fn api_walkthrough() {
     // As well as some iterator helpers:
     let f = expr_syntax.ancestors().find_map(ast::Fn::cast);
     assert_eq!(f, Some(func));
-    assert!(expr_syntax.siblings_with_tokens(Direction::Next).any(|it| it.kind() == T!['}']));
+    assert!(expr_syntax.siblings_with_tokens(Direction::Next).any(|it| it.kind() == SyntaxKind::R_CURLY));
     assert_eq!(
         expr_syntax.descendants_with_tokens().count(),
         8, // 5 tokens `1`, ` `, `+`, ` `, `1`
@@ -728,7 +802,10 @@ fn api_walkthrough() {
                     NodeOrToken::Node(it) => it.text().to_string(),
                     NodeOrToken::Token(it) => it.text().to_owned(),
                 };
-                format_to!(buf, "{:indent$}{:?} {:?}\n", " ", text, node.kind(), indent = indent);
+                assert_eq!(
+                    writeln!(buf, "{:indent$}{:?} {:?}", " ", text, node.kind(), indent = indent),
+                    Ok(())
+                );
                 indent += 2;
             }
             WalkEvent::Leave(_) => indent -= 2,
@@ -750,31 +827,11 @@ fn api_walkthrough() {
         .trim()
     );
 
-    // To recursively process the tree, there are three approaches:
-    // 1. explicitly call getter methods on AST nodes.
-    // 2. use descendants and `AstNode::cast`.
-    // 3. use descendants and `match_ast!`.
-    //
-    // Here's how the first one looks like:
-    let exprs_cast: Vec<String> = file
-        .syntax()
+    // Select expressions by casting descendants to typed AST nodes.
+    let expressions: Vec<String> = expr_syntax
         .descendants()
         .filter_map(ast::Expr::cast)
         .map(|expr| expr.syntax().text().to_string())
         .collect();
-
-    // An alternative is to use a macro.
-    let mut exprs_visit = Vec::new();
-    for node in file.syntax().descendants() {
-        match_ast! {
-            match node {
-                ast::Expr(it) => {
-                    let res = it.syntax().text().to_string();
-                    exprs_visit.push(res);
-                },
-                _ => (),
-            }
-        }
-    }
-    assert_eq!(exprs_cast, exprs_visit);
+    assert_eq!(expressions, ["1 + 1", "1", "1"]);
 }

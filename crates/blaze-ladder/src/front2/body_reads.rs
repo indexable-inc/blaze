@@ -25,7 +25,8 @@ use std::alloc::Global;
 
 use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::SharedVec;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, ReadList};
@@ -56,7 +57,7 @@ fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Co
     let mut h = Hasher::new(READS_DOMAIN);
     let questions = list.questions();
     let answers = list.rows.column::<1>();
-    h.update(&(questions.len() as u64).to_le_bytes());
+    h.update(&u64::try_from(questions.len()).unwrap_or(u64::MAX).to_le_bytes());
     let mut bytes = Covariant::new(CapVec::new(), scratch);
     for (q, answer) in questions.iter().zip(answers) {
         bytes.clear();
@@ -78,7 +79,9 @@ const ROW_DOMAIN: &str = "blaze-ladder kept read-list row 1";
 fn question_print(bytes: &[u8]) -> u64 {
     let id = Hasher::new(ROW_DOMAIN).update(bytes).finish();
     let mut first = [0u8; 8];
-    first.copy_from_slice(&id.0[..8]);
+    for (dst, src) in first.iter_mut().zip(id.0.iter()) {
+        *dst = *src;
+    }
     u64::from_le_bytes(first)
 }
 
@@ -101,8 +104,8 @@ struct KeptRow {
 struct FiledReads {
     digest: ReadsDigest,
     count: u32,
-    /// Its rows in `Digests::rows` (start, count), if the list had at most [`MOST_KEPT_ROWS`].
-    kept: Option<(u32, u32)>,
+    /// Its rows in `Digests::rows` (start, end), if the list had at most [`MOST_KEPT_ROWS`].
+    kept: Option<(usize, usize)>,
 }
 
 /// Where two checks of one body read differently ([`CheckFail::ReadsDiffer`]): the rows of
@@ -117,14 +120,14 @@ pub struct ReadsDiff {
     /// Each second-check row not in the first, in question order: the question, its answer
     /// now, and the first check's answer to the same question (`None`: not asked then). At
     /// most [`MOST_DIFF_ROWS`].
-    pub second_only: Vec<(tc::Question, u64, Option<u64>), Global>,
+    pub second_only: SharedVec<(tc::Question, u64, Option<u64>), Global>,
     /// How many rows of the second check differ in all (`second_only` holds the first ones).
     pub second_differ: u32,
     /// How many of the first check's questions the second did not ask.
     pub first_only: u32,
     /// The checked body, by path, and each `second_only` row's item, by path (rule 19): filled
     /// where the store is at hand ([`check_body_asked`]), else empty.
-    pub shown: Vec<Box<str, Global>, Global>,
+    pub shown: SharedVec<Box<str, Global>, Global>,
 }
 
 /// The most differing rows a [`ReadsDiff`] names.
@@ -135,7 +138,9 @@ pub(super) fn question_item(q: &tc::Question) -> Option<ItemKey> {
     use tc::Question as Q;
     match *q {
         Q::FnSig(k) | Q::Predicates(k) | Q::Adt(k) | Q::ImplsOf(k, _) | Q::ImplHeader(k) | Q::AssocItem(k, _) | Q::Const(k) | Q::Opaque(k) | Q::Attrs(k) | Q::TraitDef(k) | Q::AssocParent(k) => Some(k),
-        Q::ConstHolds(k, _) | Q::ConstParams(k) | Q::Closure(k, _) | Q::Coroutine(k, _) | Q::AssocGenerics(k, _) | Q::TypeAlias(k) | Q::FieldDefaults(k) | Q::MemberVisible(k, _) | Q::MemberUnstable(k, _) | Q::AdtHeader(k) | Q::ConstCall(k) => Some(k),
+        Q::ConstHolds(k, _) | Q::ConstParams(k) | Q::Closure(k, _) | Q::Coroutine(k, _)
+        | Q::AssocGenerics(k, _) | Q::TypeAlias(k) | Q::FieldDefaults(k) | Q::MemberVisible(k, _)
+        | Q::MemberUnstable(k, _) | Q::AdtHeader(k) | Q::ConstCall(k) | Q::SameCrate(k) => Some(k),
         Q::Inherent(tc::Shape::Adt(k), _) => Some(k),
         Q::Inherent(..) | Q::TraitsInScope(_) | Q::Path(..) | Q::Lang(_) | Q::LangPath(_) => None,
     }
@@ -145,9 +150,9 @@ impl ReadsDiff {
     /// Names the body `owner` and each differing row's item by path, as [`super::check::key_shown`] does.
     fn name<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, owner: ItemKey) {
         self.shown.clear();
-        self.shown.push(super::check::key_shown(r, owner));
+        self.shown.push_in(super::check::key_shown(r, owner));
         for (q, _, _) in self.second_only.iter() {
-            self.shown.push(match question_item(q) {
+            self.shown.push_in(match question_item(q) {
                 Some(k) => super::check::key_shown(r, k),
                 None => Box::from("-"),
             });
@@ -170,7 +175,7 @@ impl core::fmt::Display for ReadsDiff {
                 Some(then) => write!(f, "; {q:?} answered {then:#018x} first, {now:#018x} second")?,
                 None => write!(f, "; {q:?} asked only by the second check (answer {now:#018x})")?,
             }
-            if let Some(item) = self.shown.get(at + 1) {
+            if let Some(item) = self.shown.as_slice().get(at + 1) {
                 write!(f, " [{item}]")?;
             }
         }
@@ -210,11 +215,11 @@ impl Digests {
             return Err(CheckFail::ReadsDiffer { owner, diff: Box::new(self.diff(had, list, scratch)) });
         }
         let filed = if count <= MOST_KEPT_ROWS {
-            let start = self.rows.len() as u32;
+            let start = self.rows.len();
             let digest = digest_rows(list, scratch, Some(&mut self.rows));
-            FiledReads { digest, count: count as u32, kept: Some((start, count as u32)) }
+            FiledReads { digest, count: u32::try_from(count).unwrap_or(u32::MAX), kept: Some((start, self.rows.len())) }
         } else {
-            FiledReads { digest: ReadsDigest::of(list, scratch), count: count as u32, kept: None }
+            FiledReads { digest: ReadsDigest::of(list, scratch), count: u32::try_from(count).unwrap_or(u32::MAX), kept: None }
         };
         with alloc = self.by_owner.get().1 { self.by_owner.insert(owner, filed); }
         Ok(())
@@ -223,22 +228,22 @@ impl Digests {
     /// How `list` differs from the first check's rows `had`.
     fn diff(&self, had: FiledReads, list: &ReadList<'_>, scratch: Alloc<'_>) -> ReadsDiff {
         let questions = list.questions();
-        let mut diff = ReadsDiff { first_rows: had.count, second_rows: questions.len() as u32, first_kept: had.kept.is_some(), second_only: Vec::new_in(Global), second_differ: 0, first_only: 0, shown: Vec::new_in(Global) };
-        let Some((start, len)) = had.kept else { return diff };
-        let first = &self.rows[start as usize..(start + len) as usize];
+        let mut diff = ReadsDiff { first_rows: had.count, second_rows: u32::try_from(questions.len()).unwrap_or(u32::MAX), first_kept: false, second_only: SharedVec::new_in(Global), second_differ: 0, first_only: 0, shown: SharedVec::new_in(Global) };
+        let Some(first) = had.kept.and_then(|(start, end)| self.rows.as_slice().get(start..end)) else { return diff };
+        diff.first_kept = true;
         let mut now = Covariant::new(with alloc = scratch { CapVec::with_capacity(questions.len()) }, scratch);
         let _ = digest_rows(list, scratch, Some(&mut now));
-        for (at, row) in now.iter().enumerate() {
+        for (&question, row) in questions.iter().zip(now.iter()) {
             let then = first.iter().find(|r| r.question == row.question);
             if then.is_some_and(|t| t.answer == row.answer) {
                 continue;
             }
-            diff.second_differ += 1;
+            diff.second_differ = diff.second_differ.saturating_add(1);
             if diff.second_only.len() < MOST_DIFF_ROWS {
-                diff.second_only.push((questions[at], row.answer, then.map(|t| t.answer)));
+                diff.second_only.push_in((question, row.answer, then.map(|t| t.answer)));
             }
         }
-        diff.first_only = first.iter().filter(|t| !now.iter().any(|r| r.question == t.question)).count() as u32;
+        diff.first_only = u32::try_from(first.iter().filter(|t| !now.iter().any(|r| r.question == t.question)).count()).unwrap_or(u32::MAX);
         diff
     }
 
@@ -271,7 +276,7 @@ pub fn check_body_asked<'n, S: NamesSource<'n>>(
     count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     asked: Option<&mut super::reads::Asked<'_>>,
 ) -> Result<tc::Checked<'static>, CheckFail> {
-    check_body_keyed(r, body, scope, count, asked, None)
+    check_body_keyed(r, body, scope, count, asked, None).map(|(done, _)| done)
 }
 
 /// Checks whether a body checked while provisional impl headers were active (`provisional_used`)
@@ -287,22 +292,23 @@ fn provisional_pending_assoc_cycle(
     const MOST_WALK: u32 = 1 << 16;
     let matches_pending = |trait_: ItemKey, name: tc::Name| -> Option<blaze_id::ItemKey> {
         for &ck in used {
-            if let Some(p) = store.provisional_impls.get(&ck)
-                && p.head.trait_ == Some(trait_)
-                && p.pending_assoc.iter().any(|&n| n == name)
-            {
-                return Some(p.waiting_const);
+            if let Some(p) = store.provisional_impls.get(&ck) {
+                if p.head.trait_ == Some(trait_) && p.pending_assoc.iter().any(|&n| n == name) {
+                    return Some(p.waiting_const);
+                }
             }
         }
         None
     };
     for proj in done.selected.iter() {
-        if let (Some(name), tc::Selected::Impl { imp, .. }) = (proj.name, proj.selected)
-            && used.iter().any(|&ck| ck == imp)
-            && let Some(p) = store.provisional_impls.get(&imp)
-            && p.pending_assoc.iter().any(|&n| n == name)
-        {
-            return Some(p.waiting_const);
+        if let (Some(name), tc::Selected::Impl { imp, .. }) = (proj.name, proj.selected) {
+            if used.iter().any(|&ck| ck == imp) {
+                if let Some(p) = store.provisional_impls.get(&imp) {
+                    if p.pending_assoc.iter().any(|&n| n == name) {
+                        return Some(p.waiting_const);
+                    }
+                }
+            }
         }
     }
     let Ok(tys) = body.tys.view(&store.tys) else { return None };
@@ -321,7 +327,15 @@ fn provisional_pending_assoc_cycle(
             tc::Expr::Cast { ty, .. } | tc::Expr::OffsetOf { ty, .. } => work.push(ty),
             tc::Expr::Repeat { len, .. } => work.push(len),
             tc::Expr::Closure { ret: Some(ty), .. } => work.push(ty),
-            _ => {}
+            tc::Expr::Closure { ret: None, .. }
+            | tc::Expr::Missing | tc::Expr::Lit(..) | tc::Expr::Local(..) | tc::Expr::Path(..) | tc::Expr::Paren(..) | tc::Expr::Block { .. }
+            | tc::Expr::If { .. } | tc::Expr::Let { .. } | tc::Expr::Match { .. } | tc::Expr::Loop { .. } | tc::Expr::Break { .. }
+            | tc::Expr::Continue { .. } | tc::Expr::Return { .. } | tc::Expr::Become { .. } | tc::Expr::Call { .. } | tc::Expr::MethodCall { .. }
+            | tc::Expr::Field { .. } | tc::Expr::TupleField { .. } | tc::Expr::Unary { .. } | tc::Expr::Binary { .. } | tc::Expr::Assign { .. }
+            | tc::Expr::AssignOp { .. } | tc::Expr::Ref { .. } | tc::Expr::Tuple { .. } | tc::Expr::Array { .. } | tc::Expr::Struct { .. }
+            | tc::Expr::Record { .. } | tc::Expr::Index { .. } | tc::Expr::FormatArgs { .. } | tc::Expr::Await(..) | tc::Expr::Do(..)
+            | tc::Expr::Defer(..) | tc::Expr::AsyncBlock { .. } | tc::Expr::Underscore | tc::Expr::RawRef { .. } | tc::Expr::OutRef { .. }
+            | tc::Expr::ConstBlock { .. } | tc::Expr::Asm { .. } => {}
         }
     }
     for s in body.typeck.stmts.iter() {
@@ -428,14 +442,14 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
     count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     asked: Option<&mut super::reads::Asked<'_>>,
     root_keys: Option<&mut std::vec::Vec<u64, Global>>,
-) -> Result<tc::Checked<'static>, CheckFail> {
+) -> Result<(tc::Checked<'static>, super::check::CallReport), CheckFail> {
     r.store.provisional_used.borrow_mut().clear();
     // Defer auto-trait goals on async futures whose superset interior fails, then decide them on
     // each async block's exact witness interior (stalled_goals.rs, borrows.rs `witness_and_decide`),
     // matching `ProjectWorld::check` and `ProjectWorld::check_borrows`. `check_counted` has no
     // deferring entry and keeps `Stalls::Gap`.
     let stalls = if count.is_none() { super::stalled_goals::Stalls::Decide } else { super::stalled_goals::Stalls::Gap };
-    let mut done = super::check::check_rounds_as(r, body, scope, count, asked, stalls, root_keys)?;
+    let (mut done, report) = super::check::check_rounds_as(r, body, scope, count, asked, stalls, root_keys)?;
     let scratch = r.store.work_alloc();
     let owner = body.typeck.owner;
     let mut used_provisional = false;
@@ -451,7 +465,7 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
             return Err(super::check::const_nested_fail(r, owner, waiting));
         }
     }
-    // Its opaques' hidden types, for an auto trait asked by another body (front2 opaque_auto.rs).
+    // Runtime closures and opaque types use the same projected ordinals.
     super::opaque_auto::file(r, body, &done)?;
     if !done.stalled.is_empty() {
         let mut decision_reads = guard(CapVec::new(), scratch);
@@ -508,10 +522,7 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
         }
     }
     drop(filed);
-    // Its closures, for a body that names one outside its owner (front2 foreign_closures.rs).
-    let store = &mut *r.store;
-    store.closures.file(&body.typeck.view(tc::PTys::EMPTY), &done, &mut store.tys);
-    Ok(done)
+    Ok((done, report))
 }
 
 /// [`check_body_asked`] for the one caller that files a clean check's list whole (`project.rs`:
@@ -538,15 +549,10 @@ pub fn check_body_filed_as<'n, S: NamesSource<'n>>(
     asked: Option<&mut super::reads::Asked<'_>>,
     stalls: super::stalled_goals::Stalls,
 ) -> Result<(tc::Checked<'static>, tc::Filed<'static>), CheckFail> {
-    let mut done = super::check::check_rounds_as(r, body, scope, count, asked, stalls, None)?;
-    // Its opaques' hidden types, for an auto trait asked by another body (front2 opaque_auto.rs).
+    let (mut done, _) = super::check::check_rounds_as(r, body, scope, count, asked, stalls, None)?;
+    // Runtime closures and opaque types use the same projected ordinals.
     super::opaque_auto::file(r, body, &done)?;
     let filed = done.file_out();
-    // Its closures, for a body that names one outside its owner (front2 foreign_closures.rs):
-    // the same filing as `check_body_asked`'s, so a closure is found whichever path checked
-    // its owner, and the owner is never checked again for it (rule 77).
-    let store = &mut *r.store;
-    store.closures.file(&body.typeck.view(tc::PTys::EMPTY), &done, &mut store.tys);
     Ok((done, filed))
 }
 
@@ -573,8 +579,8 @@ mod tests {
         let owner = ItemKey(7);
         let (sig, sized, copy) = (Question::FnSig(ItemKey(9)), Question::Lang(LangItem::Sized), Question::Lang(LangItem::Copy));
         let mut digests = Digests::new_in(blaze_own::testing::heap().alloc());
-        digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc).expect("first filing");
-        digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc).expect("the same list again is the same digest");
+        crate::must_ok(digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc), "first filing");
+        crate::must_ok(digests.file(owner, &list(&[(sig, 1), (sized, 2)], alloc), alloc), "the same list again is the same digest");
         let mut rows = [(sig, 1), (sized, 3), (copy, 4)];
         rows.sort_unstable();
         let Err(CheckFail::ReadsDiffer { diff, .. }) = digests.file(owner, &list(&rows, alloc), alloc) else { panic!("another list under one owner was filed") };

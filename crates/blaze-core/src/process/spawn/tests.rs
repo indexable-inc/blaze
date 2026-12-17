@@ -22,9 +22,9 @@ mod path {
 
         fn tool(&self, name: &str, says: &str) -> PathBuf {
             let path = self.0.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("#!/bin/sh\nprintf '%s' '{says}'\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::ok(std::fs::create_dir_all(crate::some(path.parent())));
+            crate::ok(std::fs::write(&path, format!("#!/bin/sh\nprintf '%s' '{says}'\n")));
+            crate::ok(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)));
             path
         }
     }
@@ -48,11 +48,11 @@ mod path {
         let local = dir.tool("blaze-path-tool", "local");
         for path in ["tools", "missing:tools", "tools:missing"] {
             let env = [("PATH".into(), path.into())];
-            assert_eq!(resolved("blaze-path-tool", &env, &dir.0).unwrap(), nested, "PATH={path}");
+            assert_eq!(crate::ok(resolved("blaze-path-tool", &env, &dir.0)), nested, "PATH={path}");
         }
         for path in ["", ":missing", "missing:", "missing::other"] {
             let env = [("PATH".into(), path.into())];
-            assert_eq!(resolved("blaze-path-tool", &env, &dir.0).unwrap(), local, "PATH={path}");
+            assert_eq!(crate::ok(resolved("blaze-path-tool", &env, &dir.0)), local, "PATH={path}");
         }
     }
 
@@ -64,7 +64,7 @@ mod path {
             error.to_string().contains("PATH is not set in the command's environment"),
             "{error}"
         );
-        assert_eq!(resolved("/bin/sh", &[], Path::new("/")).unwrap(), Path::new("/bin/sh"));
+        assert_eq!(crate::ok(resolved("/bin/sh", &[], Path::new("/"))), Path::new("/bin/sh"));
     }
 
     #[test]
@@ -73,10 +73,10 @@ mod path {
         dir.tool("one/blaze-path-tool", "one");
         dir.tool("two/blaze-path-tool", "two");
         let mut relative = PathBuf::new();
-        for _ in std::env::current_dir().unwrap().components().skip(1) {
+        for _ in crate::ok(std::env::current_dir()).components().skip(1) {
             relative.push("..");
         }
-        relative.push(dir.0.strip_prefix("/").unwrap());
+        relative.push(crate::ok(dir.0.strip_prefix("/")));
         for cwd in [&dir.0, &relative] {
             for (path, expected) in [("one:two", "one"), ("two:one", "two"), ("one:two", "one")] {
                 let command = Box::new(Command {
@@ -88,12 +88,12 @@ mod path {
                     sandbox: Sandbox::Off,
                     memory: None,
                 });
-                let started = crate::process::start(Path::new("/"), command, None).unwrap();
+                let started = crate::ok(crate::process::start(Path::new("/"), command, None));
                 let mut stdout = Vec::new();
-                std::fs::File::from(started.stdout).read_to_end(&mut stdout).unwrap();
+                crate::ok(std::fs::File::from(started.stdout).read_to_end(&mut stdout));
                 let mut stderr = Vec::new();
-                std::fs::File::from(started.stderr).read_to_end(&mut stderr).unwrap();
-                let exit = started.finish.exited(started.pid, stdout, stderr).unwrap();
+                crate::ok(std::fs::File::from(started.stderr).read_to_end(&mut stderr));
+                let exit = crate::ok(started.finish.exited(started.pid, stdout, stderr));
                 assert_eq!((exit.code, exit.signal), (Some(0), None), "{exit:?}");
                 assert_eq!(exit.stdout, expected.as_bytes(), "PATH={path}");
             }
@@ -146,10 +146,10 @@ mod held {
         let dir = crate::temp::TempDir::for_test(&format!("blaze-busy-{what}-"));
         let program = dir.join("sh");
         #[cfg(target_os = "linux")]
-        std::fs::copy("/bin/sh", &program).unwrap();
+        crate::ok(std::fs::copy("/bin/sh", &program));
         #[cfg(not(target_os = "linux"))]
-        std::fs::write(&program, "#!/bin/sh\nexit 7\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::ok(std::fs::write(&program, "#!/bin/sh\nexit 7\n"));
+        crate::ok(std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)));
         (dir, program)
     }
 
@@ -170,12 +170,12 @@ mod held {
         let (opened, open) = crate::chan::bounded(0);
         let program = program.to_path_buf();
         let holder = std::thread::spawn(move || {
-            let file = std::fs::OpenOptions::new().write(true).open(&program).unwrap();
-            opened.send(()).unwrap();
+            let file = crate::ok(std::fs::OpenOptions::new().write(true).open(&program));
+            crate::ok(opened.send(()));
             blaze_spin::busy(held);
             drop(file);
         });
-        open.recv_timeout(Duration::from_secs(60)).expect("the holder opened the program for writing");
+        crate::ok(open.recv_timeout(Duration::from_secs(60)));
         holder
     }
 
@@ -186,13 +186,13 @@ mod held {
     fn a_program_held_open_for_writing_runs_once_it_is_closed() {
         let (dir, program) = written("closed");
         let holder = holding(&program, Duration::from_millis(30));
-        let started = crate::process::start(Path::new("/"), command(&program), None).unwrap();
-        holder.join().unwrap();
+        let started = crate::ok(crate::process::start(Path::new("/"), command(&program), None));
+        crate::ok(holder.join());
         let mut stdout = Vec::new();
-        std::fs::File::from(started.stdout).read_to_end(&mut stdout).unwrap();
+        crate::ok(std::fs::File::from(started.stdout).read_to_end(&mut stdout));
         let mut stderr = Vec::new();
-        std::fs::File::from(started.stderr).read_to_end(&mut stderr).unwrap();
-        let exit = started.finish.exited(started.pid, stdout, stderr).unwrap();
+        crate::ok(std::fs::File::from(started.stderr).read_to_end(&mut stderr));
+        let exit = crate::ok(started.finish.exited(started.pid, stdout, stderr));
         assert_eq!((exit.code, exit.signal), (Some(7), None), "{exit:?}");
         drop(dir);
     }
@@ -210,7 +210,7 @@ mod held {
             Err(error) => error,
         };
         let took = began.elapsed();
-        holder.join().unwrap();
+        crate::ok(holder.join());
         let said = error.to_string();
         assert!(said.contains(&program.display().to_string()), "{said}");
         assert!(said.contains("still open for writing"), "{said}");

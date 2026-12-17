@@ -120,11 +120,13 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         self.start_body();
         let rt = TyD::of(self.expr_ty(block)?);
         self.new_local_with(rt, true, Some(Local(0)), block)?;
-        let (start, n) = self.local_origs[0];
+        let Some(&(start, n)) = self.local_origs.first() else { return self.refuse(Form::Malformed, block) };
         if n > 0 {
             let st = self.universal(Region::Static);
-            for k in start..start + n {
-                let o = self.origs[k as usize];
+            let Some(origins) = Self::indexed_slice(&self.origs, List { start, len: n }) else {
+                return self.refuse(Form::Malformed, block);
+            };
+            for &o in origins {
                 self.b.known(o, st);
                 self.b.known(st, o);
             }

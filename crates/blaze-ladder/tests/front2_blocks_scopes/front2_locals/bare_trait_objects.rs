@@ -19,7 +19,6 @@ use blaze_ladder::front2::source::NamesSource;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, run};
 use blaze_ladder::seam::FrontEnd;
-use blaze_own::Alloc;
 use blaze_scope::graph::Sysroot;
 use blaze_scope::names::{self, Written};
 use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
@@ -281,15 +280,13 @@ fn glob_cause_key(names: &blaze_scope::resolve::Names<'_>) -> (blaze_id::ItemKey
     let mut found = None;
     names.each_item(0, &mut |lib, _module| {
         if names.kind_of_item(lib) == Some(ItemKind::Impl) {
-            if let Some(text) = names.item_text(lib)
-                && text.text.contains("impl Error for GlobError")
-            {
+            if names.item_text(lib).is_some_and(|text| text.text.contains("impl Error for GlobError")) {
                 let ck = checker_of(lib);
                 found = Some((lib, member_key_of(ck, MemberKind::Fn, "cause")));
             }
         }
     });
-    found.expect("`impl Error for GlobError` exists in crate 0")
+    crate::must_some(found, "`impl Error for GlobError` exists in crate 0")
 }
 
 /// Rust 2015 and Rust 2018 build and execute the exact `glob 0.3.3` `impl Error for GlobError {
@@ -313,9 +310,9 @@ fn bare_trait_object_heads_regions_and_lazy_program_succeed_in_2015_and_2018() {
     for edition in ["2015", "2018"] {
         with_minimal(edition, |names, files| {
             let (wf, lf, hf) = (
-                blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
-                blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
-                blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
+                crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
+                crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
+                crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
             );
             let whole = Front2Program::new(names, &wf, files, blaze_own::testing::heap().alloc())
                 .unwrap_or_else(|e| panic!("Front2Program ({edition}): {e}"));
@@ -323,11 +320,12 @@ fn bare_trait_object_heads_regions_and_lazy_program_succeed_in_2015_and_2018() {
             let error_trait = key_of(names, Namespace::Types, "Error");
             let mut lazy = LazyProgram::new(names, &lf, files, Some(main), blaze_own::testing::heap().alloc())
                 .unwrap_or_else(|e| panic!("LazyProgram ({edition}): {e}"));
-            lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main) ({edition}): {e}")).expect("main has a body");
+            crate::must_some(lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main) ({edition}): {e}")), "main has a body");
             let (impl_lib, cause_key) = glob_cause_key(names);
-            lazy.check_one(cause_key)
-                .unwrap_or_else(|e| panic!("check_one(<impl Error for GlobError>::cause) ({edition}): {e}"))
-                .expect("cause has a body");
+            crate::must_some(
+                lazy.check_one(cause_key).unwrap_or_else(|e| panic!("check_one(<impl Error for GlobError>::cause) ({edition}): {e}")),
+                "cause has a body",
+            );
             assert!(whole.object_trait(error_trait).is_some(), "whole built object table for Error ({edition})");
             assert!(lazy.object_trait(error_trait).is_some(), "lazy built object table for Error ({edition})");
 
@@ -362,7 +360,7 @@ fn bare_trait_object_heads_regions_and_lazy_program_succeed_in_2015_and_2018() {
 #[test]
 fn bare_trait_object_refused_in_2021_and_2024_with_head_reason() {
     for edition in ["2021", "2024"] {
-        let err = run_for_edition(edition).expect_err("bare trait object must be refused in 2021/2024");
+        let err = crate::must_err(run_for_edition(edition), "bare trait object must be refused in 2021/2024");
         assert!(err.contains("E0782"), "edition {edition} refusal should name E0782, got: {err}");
         assert!(
             !err.contains("has no head in the store"),
@@ -370,12 +368,12 @@ fn bare_trait_object_refused_in_2021_and_2024_with_head_reason() {
         );
 
         with_minimal(edition, |names, files| {
-            let lf = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let lf = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
             let main = key_of(names, Namespace::Values, "main");
             let mut lazy = LazyProgram::new(names, &lf, files, Some(main), blaze_own::testing::heap().alloc())
                 .unwrap_or_else(|e| panic!("LazyProgram ({edition}): {e}"));
             let (_, cause_key) = glob_cause_key(names);
-            let err = lazy.head_row(cause_key).expect_err("head_row(cause) must fail in 2021/2024");
+            let err = crate::must_err(lazy.head_row(cause_key), "head_row(cause) must fail in 2021/2024");
             let msg = format!("{err}");
             assert!(msg.contains("E0782"), "head_row({edition}) should surface E0782 from fn_gaps, got: {msg}");
             assert!(!msg.contains("has no head in the store"), "head_row({edition}) must not hide fn_gaps behind NoHead, got: {msg}");
@@ -456,7 +454,7 @@ dep::make_bare_fn!({fn_name});
     let files = CrossFiles { root: &root, dep };
     let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump())
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let sources = [SourceFile { path: "src/main.rs", text: &root }];
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
@@ -474,8 +472,10 @@ dep::make_bare_fn!({fn_name});
 fn cross_edition_macro_bare_trait_object_follows_token_edition() {
     cross_edition_check(edition::Edition::Edition2015, edition::Edition::Edition2021, "from_2015_in_2021")
         .unwrap_or_else(|e| panic!("2015 macro emitting bare trait object into 2021 crate must succeed: {e}"));
-    let err = cross_edition_check(edition::Edition::Edition2021, edition::Edition::Edition2015, "from_2021_in_2015")
-        .expect_err("2021 macro emitting bare trait object into 2015 crate must fail with E0782");
+    let err = crate::must_err(
+        cross_edition_check(edition::Edition::Edition2021, edition::Edition::Edition2015, "from_2021_in_2015"),
+        "2021 macro emitting bare trait object into 2015 crate must fail with E0782",
+    );
     assert!(err.contains("E0782"), "expected E0782 for 2021 macro in 2015 crate, got: {err}");
 }
 
@@ -541,13 +541,13 @@ fn takes_defaulted_lt<'x>(_d: &DefaultedLt<'x>) {}
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
     // Finding 2: ordinary type alias `type Obj<'b> = dyn Tr + 'b` must not enter bare-object arm.
     let alias_fn = key_of(&names, Namespace::Values, "alias_ref");
-    let alias_lib = front.keys.library_in(&names, alias_fn).expect("alias_ref lib key");
+    let alias_lib = crate::must_some(front.keys.library_in(&names, alias_fn), "alias_ref lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(alias_lib)).unwrap_or_else(|e| panic!("alias_ref: {e:?}"));
     assert!(store.regions.made(alias_fn).is_some(), "alias_ref regions laid cleanly");
     let alias_life = store.fn_life(&names, &front.keys, alias_fn);
@@ -558,7 +558,7 @@ fn takes_defaulted_lt<'x>(_d: &DefaultedLt<'x>) {}
 
     // Finding 3: `&for<'a> Borrowed<'a>` and `*const for<'a> Borrowed<'a>` align cleanly.
     let hrtb_fn = key_of(&names, Namespace::Values, "hrtb_elide");
-    let hrtb_lib = front.keys.library_in(&names, hrtb_fn).expect("hrtb_elide lib key");
+    let hrtb_lib = crate::must_some(front.keys.library_in(&names, hrtb_fn), "hrtb_elide lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(hrtb_lib)).unwrap_or_else(|e| panic!("hrtb_elide: {e:?}"));
     assert!(store.regions.made(hrtb_fn).is_some(), "hrtb_elide regions laid cleanly");
     let hrtb_life = store.fn_life(&names, &front.keys, hrtb_fn).unwrap_or_else(|e| panic!("hrtb_elide fn_life: {e:?}"));
@@ -568,21 +568,21 @@ fn takes_defaulted_lt<'x>(_d: &DefaultedLt<'x>) {}
         "hrtb_elide: input & + object + elided return all share Anon(0)"
     );
     let hrtb_adt = key_of(&names, Namespace::Types, "HrtbHolder");
-    let hrtb_adt_lib = front.keys.library_in(&names, hrtb_adt).expect("HrtbHolder lib key");
+    let hrtb_adt_lib = crate::must_some(front.keys.library_in(&names, hrtb_adt), "HrtbHolder lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(hrtb_adt_lib)).unwrap_or_else(|e| panic!("HrtbHolder: {e:?}"));
     let hrtb_adt_life = store.adt_life(&names, &front.keys, hrtb_adt_lib).unwrap_or_else(|e| panic!("HrtbHolder adt_life: {e:?}"));
     assert_eq!(hrtb_adt_life.fields.as_slice(), &[Region::Static], "HrtbHolder `*const for<'a> Borrowed<'a>` defaults to 'static");
 
     // Finding 4: plain bare trait object behind `*const Error` defaults to 'static (`Ctx::Other`).
     let raw_adt = key_of(&names, Namespace::Types, "RawHolder");
-    let raw_adt_lib = front.keys.library_in(&names, raw_adt).expect("RawHolder lib key");
+    let raw_adt_lib = crate::must_some(front.keys.library_in(&names, raw_adt), "RawHolder lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(raw_adt_lib)).unwrap_or_else(|e| panic!("RawHolder: {e:?}"));
     let raw_adt_life = store.adt_life(&names, &front.keys, raw_adt_lib).unwrap_or_else(|e| panic!("RawHolder adt_life: {e:?}"));
     assert_eq!(raw_adt_life.fields.as_slice(), &[Region::Static], "RawHolder `*const Error` defaults to 'static");
 
     // Finding 5: `fn fn_sugar_elide(f: &Callable0()) -> &u8` preserves unambiguous output elision.
     let sugar_fn = key_of(&names, Namespace::Values, "fn_sugar_elide");
-    let sugar_lib = front.keys.library_in(&names, sugar_fn).expect("fn_sugar_elide lib key");
+    let sugar_lib = crate::must_some(front.keys.library_in(&names, sugar_fn), "fn_sugar_elide lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(sugar_lib)).unwrap_or_else(|e| panic!("fn_sugar_elide: {e:?}"));
     assert!(store.regions.made(sugar_fn).is_some(), "fn_sugar_elide regions laid cleanly");
     let sugar_life = store.fn_life(&names, &front.keys, sugar_fn).unwrap_or_else(|e| panic!("fn_sugar_elide fn_life: {e:?}"));
@@ -594,7 +594,7 @@ fn takes_defaulted_lt<'x>(_d: &DefaultedLt<'x>) {}
 
     // Finding 6: bare trait alias `trait Alias<'a> = Borrowed<'a>; fn takes_alias<'a>(_: &Alias<'a>)`
     let ta_fn = key_of(&names, Namespace::Values, "takes_alias");
-    let ta_lib = front.keys.library_in(&names, ta_fn).expect("takes_alias lib key");
+    let ta_lib = crate::must_some(front.keys.library_in(&names, ta_fn), "takes_alias lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(ta_lib)).unwrap_or_else(|e| panic!("takes_alias: {e:?}"));
     assert!(store.regions.made(ta_fn).is_some(), "takes_alias regions laid cleanly");
 
@@ -675,13 +675,13 @@ dep::make_dollar_crate_items!();
     let files = CrossFiles { root, dep };
     let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump())
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let sources = [SourceFile { path: "src/main.rs", text: root }];
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
     let fn_key = key_of(&names, Namespace::Values, "via_macro");
-    let fn_lib = front.keys.library_in(&names, fn_key).expect("via_macro lib key");
+    let fn_lib = crate::must_some(front.keys.library_in(&names, fn_key), "via_macro lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(fn_lib)).unwrap_or_else(|e| panic!("via_macro: {e:?}"));
     assert!(store.regions.made(fn_key).is_some(), "via_macro regions laid cleanly");
     let fn_life = store.fn_life(&names, &front.keys, fn_key).unwrap_or_else(|e| panic!("via_macro fn_life: {e:?}"));
@@ -692,7 +692,7 @@ dep::make_dollar_crate_items!();
     );
 
     let adt_key = key_of(&names, Namespace::Types, "ViaMacroPtr");
-    let adt_lib = front.keys.library_in(&names, adt_key).expect("ViaMacroPtr lib key");
+    let adt_lib = crate::must_some(front.keys.library_in(&names, adt_key), "ViaMacroPtr lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(adt_lib)).unwrap_or_else(|e| panic!("ViaMacroPtr: {e:?}"));
     let adt_life = store.adt_life(&names, &front.keys, adt_lib).unwrap_or_else(|e| panic!("ViaMacroPtr adt_life: {e:?}"));
     assert_eq!(adt_life.fields.as_slice(), &[Region::Static], "`*const $crate::Tr` resolves to `dep::Tr` and defaults to 'static");
@@ -734,23 +734,24 @@ fn hrtb_free_arg<'x>(_x: &for<'a> GenTr<&'x u8>) -> &u8 { loop {} }
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
     // Lifetime-free trait alias preserves elision.
     let alias_fn = key_of(&names, Namespace::Values, "alias_elide");
-    let alias_lib = front.keys.library_in(&names, alias_fn).expect("alias_elide lib key");
+    let alias_lib = crate::must_some(front.keys.library_in(&names, alias_fn), "alias_elide lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(alias_lib)).unwrap_or_else(|e| panic!("alias_elide: {e:?}"));
     let alias_life = store.fn_life(&names, &front.keys, alias_fn).unwrap_or_else(|e| panic!("alias_elide fn_life: {e:?}"));
     assert_eq!(alias_life.regions.as_slice(), &[Region::Anon(0), Region::Anon(0), Region::Anon(0)]);
 
     // Trait alias naming `'static` is not quiet (negative control: E0106).
     let static_alias_fn = key_of(&names, Namespace::Values, "static_alias_elide");
-    let static_alias_lib = front.keys.library_in(&names, static_alias_fn).expect("static_alias_elide lib key");
-    let static_alias_err = store
-        .ensure(&names, &mut front.keys, Want::Fn(static_alias_lib))
-        .expect_err("`trait StaticArgAlias = Borrowed<'static>` must not be treated as quiet");
+    let static_alias_lib = crate::must_some(front.keys.library_in(&names, static_alias_fn), "static_alias_elide lib key");
+    let static_alias_err = crate::must_err(
+        store.ensure(&names, &mut front.keys, Want::Fn(static_alias_lib)),
+        "`trait StaticArgAlias = Borrowed<'static>` must not be treated as quiet",
+    );
     let static_alias_msg = format!("{static_alias_err:?}");
     assert!(
         static_alias_msg.contains("E0106"),
@@ -759,17 +760,18 @@ fn hrtb_free_arg<'x>(_x: &for<'a> GenTr<&'x u8>) -> &u8 { loop {} }
 
     // HRTB binder carried into nested type argument `&'a u8` preserves elision.
     let nested_fn = key_of(&names, Namespace::Values, "hrtb_nested_elide");
-    let nested_lib = front.keys.library_in(&names, nested_fn).expect("hrtb_nested_elide lib key");
+    let nested_lib = crate::must_some(front.keys.library_in(&names, nested_fn), "hrtb_nested_elide lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(nested_lib)).unwrap_or_else(|e| panic!("hrtb_nested_elide: {e:?}"));
     let nested_life = store.fn_life(&names, &front.keys, nested_fn).unwrap_or_else(|e| panic!("hrtb_nested_elide fn_life: {e:?}"));
     assert_eq!(nested_life.regions.as_slice(), &[Region::Anon(0), Region::Anon(0), Region::Anon(0)]);
 
     // Negative control: free lifetime `'x` inside `for<'a> GenTr<&'x u8>` still blocks elision (E0106).
     let free_fn = key_of(&names, Namespace::Values, "hrtb_free_arg");
-    let free_lib = front.keys.library_in(&names, free_fn).expect("hrtb_free_arg lib key");
-    let free_err = store
-        .ensure(&names, &mut front.keys, Want::Fn(free_lib))
-        .expect_err("free `'x` inside `for<'a> GenTr<&'x u8>` must block elision");
+    let free_lib = crate::must_some(front.keys.library_in(&names, free_fn), "hrtb_free_arg lib key");
+    let free_err = crate::must_err(
+        store.ensure(&names, &mut front.keys, Want::Fn(free_lib)),
+        "free `'x` inside `for<'a> GenTr<&'x u8>` must block elision",
+    );
     let free_msg = format!("{free_err:?}");
     assert!(
         free_msg.contains("E0106"),
@@ -789,14 +791,14 @@ fn supertrait_self_static_walk_inspects_all_64_queued_and_refuses_overflow() {
     with alloc = alloc {
         src.push_str("#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] trait Sized {}\n");
         for i in 0..64 {
-            writeln!(src, "trait S{i} {{}}").expect("writing source to a string");
+            crate::must_ok(writeln!(src, "trait S{i} {{}}"), "writing source to a string");
         }
         src.push_str("trait StaticTail: 'static {}\n");
         // Wide64 has 62 non-static supertraits + StaticTail = 64 distinct traits total (Wide64 + 63).
         // `work.len()` hits 64 before `StaticTail` is popped, so inspecting all queued items must find `'static`.
         src.push_str("trait Wide64: ");
         for i in 0..62 {
-            write!(src, "S{i} + ").expect("writing source to a string");
+            crate::must_ok(write!(src, "S{i} + "), "writing source to a string");
         }
         src.push_str("StaticTail {}\n");
         // Wide65 has 64 non-static supertraits = 65 distinct traits total (exceeds cap 64 -> must refuse).
@@ -805,7 +807,7 @@ fn supertrait_self_static_walk_inspects_all_64_queued_and_refuses_overflow() {
             if i > 0 {
                 src.push_str(" + ");
             }
-            write!(src, "S{i}").expect("writing source to a string");
+            crate::must_ok(write!(src, "S{i}"), "writing source to a string");
         }
         src.push_str(" {}\n");
         src.push_str("fn takes_wide64<'a>(_x: &'a Wide64) {}\n");
@@ -821,17 +823,17 @@ fn supertrait_self_static_walk_inspects_all_64_queued_and_refuses_overflow() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
     // Wide64: 64th trait (`StaticTail: 'static`) is found -> object lifetime is `'static`, NOT `'a`.
     let k64 = key_of(&names, Namespace::Values, "takes_wide64");
-    let lib64 = front.keys.library_in(&names, k64).expect("takes_wide64 lib key");
+    let lib64 = crate::must_some(front.keys.library_in(&names, k64), "takes_wide64 lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib64)).unwrap_or_else(|e| panic!("takes_wide64: {e:?}"));
-    let r64 = store.regions.made(k64).expect("takes_wide64 regions laid cleanly");
-    let sig64 = r64.regions().sig_view().expect("takes_wide64 sig_view");
-    let input0 = sig64.col.child(0).expect("takes_wide64 input 0");
+    let r64 = crate::must_some(store.regions.made(k64), "takes_wide64 regions laid cleanly");
+    let sig64 = crate::must_some(r64.regions().sig_view(), "takes_wide64 sig_view");
+    let input0 = crate::must_some(sig64.col.child(0), "takes_wide64 input 0");
     assert_eq!(
         input0,
         &[blaze_typeck::regions::Region::Param(0), blaze_typeck::regions::Region::Static],
@@ -842,11 +844,11 @@ fn supertrait_self_static_walk_inspects_all_64_queued_and_refuses_overflow() {
     // pre-filed `trait_super_lifetimes`, wide hierarchies beyond 64 traits are traversed completely
     // without arbitrary truncation, resolving `&'a Wide65` to `[Param(0), Param(0)]`.
     let k65 = key_of(&names, Namespace::Values, "takes_wide65");
-    let lib65 = front.keys.library_in(&names, k65).expect("takes_wide65 lib key");
+    let lib65 = crate::must_some(front.keys.library_in(&names, k65), "takes_wide65 lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib65)).unwrap_or_else(|e| panic!("takes_wide65: {e:?}"));
-    let r65 = store.regions.made(k65).expect("takes_wide65 regions laid cleanly");
+    let r65 = crate::must_some(store.regions.made(k65), "takes_wide65 regions laid cleanly");
     assert_eq!(
-        r65.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+        crate::must_some(crate::must_some(r65.regions().sig_view(), "sig").col.child(0), "input 0"),
         &[blaze_typeck::regions::Region::Param(0), blaze_typeck::regions::Region::Param(0)]
     );
 }
@@ -880,16 +882,17 @@ fn uses_bad_alias(_x: BadAlias) {}
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("edition {edition} Inputs: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("edition {edition} resolve: {e}"));
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("edition {edition} front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
         for name in ["uses_direct", "uses_bad", "uses_bad_alias"] {
             let k = key_of(&names, Namespace::Values, name);
-            let lib = front.keys.library_in(&names, k).expect("lib key");
-            let err = store
-                .ensure(&names, &mut front.keys, Want::Fn(lib))
-                .expect_err(&format!("edition {edition}: `{name}` with `Item = u8` on nominal/alias must be rejected"));
+            let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
+            let err = crate::must_err(
+                store.ensure(&names, &mut front.keys, Want::Fn(lib)),
+                &format!("edition {edition}: `{name}` with `Item = u8` on nominal/alias must be rejected"),
+            );
             let msg = format!("{err:?}");
             assert!(
                 msg.contains("E0229") || msg.contains("associated item constraints"),
@@ -942,27 +945,27 @@ fn diff_lt<'a, 'b>(_x: &'a Tr<'b>) -> &u8 { loop {} }
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
     // Unique bound `'a` on `Tr<'a>: 'a` resolves `*const Tr<'a>` to `'a` (`Region::Named(0)`).
     let uniq_k = key_of(&names, Namespace::Types, "PtrUnique");
-    let uniq_lib = front.keys.library_in(&names, uniq_k).expect("PtrUnique lib key");
+    let uniq_lib = crate::must_some(front.keys.library_in(&names, uniq_k), "PtrUnique lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(uniq_lib)).unwrap_or_else(|e| panic!("PtrUnique: {e:?}"));
     let uniq_life = store.adt_life(&names, &front.keys, uniq_lib).unwrap_or_else(|e| panic!("PtrUnique adt_life: {e:?}"));
     assert_eq!(uniq_life.fields.as_slice(), &[Region::Named(0)]);
 
     // Unbounded `trait Plain<'a> {}` resolves `*const Plain<'a>` to `'static`.
     let unb_k = key_of(&names, Namespace::Types, "PtrUnbounded");
-    let unb_lib = front.keys.library_in(&names, unb_k).expect("PtrUnbounded lib key");
+    let unb_lib = crate::must_some(front.keys.library_in(&names, unb_k), "PtrUnbounded lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(unb_lib)).unwrap_or_else(|e| panic!("PtrUnbounded: {e:?}"));
     let unb_life = store.adt_life(&names, &front.keys, unb_lib).unwrap_or_else(|e| panic!("PtrUnbounded adt_life: {e:?}"));
     assert_eq!(unb_life.fields.as_slice(), &[Region::Static]);
 
     // Ambiguous `trait Two<'a, 'b>: 'a + 'b {}` refuses with `ObjectDefault`.
     let amb_k = key_of(&names, Namespace::Types, "PtrAmbig");
-    let amb_lib = front.keys.library_in(&names, amb_k).expect("PtrAmbig lib key");
+    let amb_lib = crate::must_some(front.keys.library_in(&names, amb_k), "PtrAmbig lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(amb_lib)).unwrap_or_else(|e| panic!("PtrAmbig: {e:?}"));
     let amb_life = store.adt_life(&names, &front.keys, amb_lib);
     assert!(
@@ -972,17 +975,18 @@ fn diff_lt<'a, 'b>(_x: &'a Tr<'b>) -> &u8 { loop {} }
 
     // Matching outer & object lifetime (`&'a Tr<'a> -> &u8`) elides cleanly to `'a`.
     let same_k = key_of(&names, Namespace::Values, "same_lt");
-    let same_lib = front.keys.library_in(&names, same_k).expect("same_lt lib key");
+    let same_lib = crate::must_some(front.keys.library_in(&names, same_k), "same_lt lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(same_lib)).unwrap_or_else(|e| panic!("same_lt: {e:?}"));
     let same_life = store.fn_life(&names, &front.keys, same_k).unwrap_or_else(|e| panic!("same_lt fn_life: {e:?}"));
     assert_eq!(same_life.regions.as_slice(), &[Region::Named(0), Region::Named(0), Region::Named(0)]);
 
     // Negative control: distinct lifetimes (`&'a Tr<'b> -> &u8`) must fail elision (E0106).
     let diff_k = key_of(&names, Namespace::Values, "diff_lt");
-    let diff_lib = front.keys.library_in(&names, diff_k).expect("diff_lt lib key");
-    let diff_err = store
-        .ensure(&names, &mut front.keys, Want::Fn(diff_lib))
-        .expect_err("`fn diff_lt<'a, 'b>(_x: &'a Tr<'b>) -> &u8` must fail elision");
+    let diff_lib = crate::must_some(front.keys.library_in(&names, diff_k), "diff_lt lib key");
+    let diff_err = crate::must_err(
+        store.ensure(&names, &mut front.keys, Want::Fn(diff_lib)),
+        "`fn diff_lt<'a, 'b>(_x: &'a Tr<'b>) -> &u8` must fail elision",
+    );
     let diff_msg = format!("{diff_err:?}");
     assert!(
         diff_msg.contains("E0106"),
@@ -1033,7 +1037,7 @@ fn takes_super_proj<'a>(_x: &'a Sub<'a, A = &'a u8>) {}
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
@@ -1041,41 +1045,41 @@ fn takes_super_proj<'a>(_x: &'a Sub<'a, A = &'a u8>) {}
 
     // `Alias<'a> = Gen<&'a u8>`: &[Param(0) (&'a), Param(0) (dyn obj), Param(0) (&'a u8)].
     let k1 = key_of(&names, Namespace::Values, "takes_nested_alias");
-    let lib1 = front.keys.library_in(&names, k1).expect("takes_nested_alias lib key");
+    let lib1 = crate::must_some(front.keys.library_in(&names, k1), "takes_nested_alias lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib1)).unwrap_or_else(|e| panic!("takes_nested_alias: {e:?}"));
-    let r1 = store.regions.made(k1).expect("takes_nested_alias regions laid cleanly");
+    let r1 = crate::must_some(store.regions.made(k1), "takes_nested_alias regions laid cleanly");
     assert_eq!(
-        r1.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+        crate::must_some(crate::must_some(r1.regions().sig_view(), "sig").col.child(0), "input 0"),
         &[R::Param(0), R::Param(0), R::Param(0)]
     );
 
     // `AliasParam<'a, &'b u8> = Gen<(&'a u8, &'b u8)>`: &[Param(0), Param(0), Param(0), Param(1)].
     let k2 = key_of(&names, Namespace::Values, "takes_param_alias");
-    let lib2 = front.keys.library_in(&names, k2).expect("takes_param_alias lib key");
+    let lib2 = crate::must_some(front.keys.library_in(&names, k2), "takes_param_alias lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib2)).unwrap_or_else(|e| panic!("takes_param_alias: {e:?}"));
-    let r2 = store.regions.made(k2).expect("takes_param_alias regions laid cleanly");
+    let r2 = crate::must_some(store.regions.made(k2), "takes_param_alias regions laid cleanly");
     assert_eq!(
-        r2.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+        crate::must_some(crate::must_some(r2.regions().sig_view(), "sig").col.child(0), "input 0"),
         &[R::Param(0), R::Param(0), R::Param(0), R::Param(1)]
     );
 
     // `IterAlias<'a> = Iter<Item = &'a u8>`: &[Param(0), Param(0), Param(0)].
     let k3 = key_of(&names, Namespace::Values, "takes_iter_alias");
-    let lib3 = front.keys.library_in(&names, k3).expect("takes_iter_alias lib key");
+    let lib3 = crate::must_some(front.keys.library_in(&names, k3), "takes_iter_alias lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib3)).unwrap_or_else(|e| panic!("takes_iter_alias: {e:?}"));
-    let r3 = store.regions.made(k3).expect("takes_iter_alias regions laid cleanly");
+    let r3 = crate::must_some(store.regions.made(k3), "takes_iter_alias regions laid cleanly");
     assert_eq!(
-        r3.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+        crate::must_some(crate::must_some(r3.regions().sig_view(), "sig").col.child(0), "input 0"),
         &[R::Param(0), R::Param(0), R::Param(0)]
     );
 
     // `&'a Sub<'a, A = &'a u8>`: &[Param(0) (&'a), Param(0) (dyn obj), Param(0) (Sub<'a>), Param(0) (Super<'a> ExProj), Param(0) (&'a u8)].
     let k4 = key_of(&names, Namespace::Values, "takes_super_proj");
-    let lib4 = front.keys.library_in(&names, k4).expect("takes_super_proj lib key");
+    let lib4 = crate::must_some(front.keys.library_in(&names, k4), "takes_super_proj lib key");
     store.ensure(&names, &mut front.keys, Want::Fn(lib4)).unwrap_or_else(|e| panic!("takes_super_proj: {e:?}"));
-    let r4 = store.regions.made(k4).expect("takes_super_proj regions laid cleanly");
+    let r4 = crate::must_some(store.regions.made(k4), "takes_super_proj regions laid cleanly");
     assert_eq!(
-        r4.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+        crate::must_some(crate::must_some(r4.regions().sig_view(), "sig").col.child(0), "input 0"),
         &[R::Param(0), R::Param(0), R::Param(0), R::Param(0), R::Param(0)]
     );
 }
@@ -1154,7 +1158,7 @@ fn takes_combo_nested<'a>(_x: &'a ComboNested<'a>) {}
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
@@ -1163,7 +1167,7 @@ fn takes_combo_nested<'a>(_x: &'a ComboNested<'a>) {}
     // Finding 1: omitted lifetime-bearing default (`T = &'static u8`) is NOT quiet in `lifetimes.rs`.
     for fn_name in ["def_elide", "alias_def_elide"] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k);
         assert!(
@@ -1174,7 +1178,7 @@ fn takes_combo_nested<'a>(_x: &'a ComboNested<'a>) {}
     // Positive controls: explicit `Defaulted<u8>` and lifetime-free `PlainDef<T = u8>` still elide.
     for fn_name in ["def_explicit_elide", "plain_def_elide"] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("{fn_name} fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), &[Region::Anon(0), Region::Anon(0), Region::Anon(0)]);
@@ -1184,7 +1188,7 @@ fn takes_combo_nested<'a>(_x: &'a ComboNested<'a>) {}
     // in BOTH orders (`SubAB` and `SubBA`), in both `adt_life` and `store.regions`.
     for adt_name in ["PtrSubAB", "PtrSubBA"] {
         let k = key_of(&names, Namespace::Types, adt_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("{adt_name}: {e:?}"));
         let life = store.adt_life(&names, &front.keys, lib);
         assert!(
@@ -1200,12 +1204,12 @@ fn takes_combo_nested<'a>(_x: &'a ComboNested<'a>) {}
     // Finding 3: `struct PtrUniqueCol<'a> { p: *const UniqueTr<'a> }` records `Param(0)` (`'a`)
     // for the trait object lifetime in the region column (NOT `'static`), agreeing with `adt_life`.
     let uk = key_of(&names, Namespace::Types, "PtrUniqueCol");
-    let ulib = front.keys.library_in(&names, uk).expect("PtrUniqueCol lib key");
+    let ulib = crate::must_some(front.keys.library_in(&names, uk), "PtrUniqueCol lib key");
     store.ensure(&names, &mut front.keys, Want::Adt(ulib)).unwrap_or_else(|e| panic!("PtrUniqueCol: {e:?}"));
     let ulife = store.adt_life(&names, &front.keys, ulib).unwrap_or_else(|e| panic!("PtrUniqueCol adt_life: {e:?}"));
     assert_eq!(ulife.fields.as_slice(), &[Region::Named(0)]);
-    let ureg = store.regions.made(uk).expect("PtrUniqueCol regions laid cleanly");
-    let field_slots = ureg.regions().fields.first().expect("PtrUniqueCol field 0").2.as_slice();
+    let ureg = crate::must_some(store.regions.made(uk), "PtrUniqueCol regions laid cleanly");
+    let field_slots = crate::must_some(ureg.regions().fields.first(), "PtrUniqueCol field 0").2.as_slice();
     assert_eq!(
         field_slots,
         &[R::Param(0), R::Param(0)],
@@ -1220,11 +1224,11 @@ fn takes_combo_nested<'a>(_x: &'a ComboNested<'a>) {}
         ("takes_combo_nested", &[R::Param(0), R::Param(0), R::Param(0)][..]),
     ] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let reg = store.regions.made(k).unwrap_or_else(|| panic!("{fn_name} regions unread: {:?}", store.regions.unread(k)));
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             expected,
             "{fn_name} input 0 regions"
         );
@@ -1281,7 +1285,7 @@ struct PtrAliasLt<'a> {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
@@ -1290,7 +1294,7 @@ struct PtrAliasLt<'a> {
     // Finding 1a: `Holder<'a, Tr>` and `HolderWhere<'a, Tr>` resolve `Tr`'s object default to `'a`.
     for fn_name in ["takes_holder", "takes_holder_where"] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("{fn_name} fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), &[Region::Named(0), Region::Named(0)], "{fn_name} fn_life");
@@ -1299,7 +1303,7 @@ struct PtrAliasLt<'a> {
     // Finding 1b: `Unbounded<'a, Tr>` (no `T: 'a` bound) resolves `Tr` to `'static`.
     {
         let k = key_of(&names, Namespace::Values, "takes_unbounded");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("takes_unbounded: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("takes_unbounded fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), &[Region::Named(0), Region::Static]);
@@ -1308,7 +1312,7 @@ struct PtrAliasLt<'a> {
     // Finding 1c: `Ambig<'a, 'b, Tr>` refuses in both `fn_life` and `store.regions`.
     {
         let k = key_of(&names, Namespace::Values, "takes_ambig");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("takes_ambig: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k);
         assert!(
@@ -1324,18 +1328,18 @@ struct PtrAliasLt<'a> {
         ("takes_alias_ref", &[R::Param(0), R::Param(0), R::Static][..]),
     ] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let reg = store.regions.made(k).unwrap_or_else(|| panic!("{fn_name} regions unread: {:?}", store.regions.unread(k)));
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             expected,
             "{fn_name} input 0 regions"
         );
     }
     {
         let k = key_of(&names, Namespace::Values, "alias_ref_elide");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("alias_ref_elide: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k);
         assert!(
@@ -1347,11 +1351,11 @@ struct PtrAliasLt<'a> {
     // Finding 3: trait alias with explicit lifetime bound (`trait AliasLt<'a> = Tr + 'a;`).
     {
         let k = key_of(&names, Namespace::Values, "takes_alias_lt");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("takes_alias_lt: {e:?}"));
-        let reg = store.regions.made(k).expect("takes_alias_lt regions laid cleanly");
+        let reg = crate::must_some(store.regions.made(k), "takes_alias_lt regions laid cleanly");
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             &[R::Param(0), R::Param(0)]
         );
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("takes_alias_lt fn_life: {e:?}"));
@@ -1359,12 +1363,12 @@ struct PtrAliasLt<'a> {
     }
     {
         let k = key_of(&names, Namespace::Types, "PtrAliasLt");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("PtrAliasLt: {e:?}"));
         let life = store.adt_life(&names, &front.keys, lib).unwrap_or_else(|e| panic!("PtrAliasLt adt_life: {e:?}"));
         assert_eq!(life.fields.as_slice(), &[Region::Named(0)]);
-        let reg = store.regions.made(k).expect("PtrAliasLt regions laid cleanly");
-        let field_slots = reg.regions().fields.first().expect("PtrAliasLt field 0").2.as_slice();
+        let reg = crate::must_some(store.regions.made(k), "PtrAliasLt regions laid cleanly");
+        let field_slots = crate::must_some(reg.regions().fields.first(), "PtrAliasLt field 0").2.as_slice();
         assert_eq!(field_slots, &[R::Param(0)]);
     }
 }
@@ -1425,7 +1429,7 @@ fn takes_sub_alias_proj<'a>(_x: &'a SubAlias<'a, A = &'a u8>) {}
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
@@ -1434,11 +1438,11 @@ fn takes_sub_alias_proj<'a>(_x: &'a SubAlias<'a, A = &'a u8>) {}
     // Finding 1: defaulted const parameter on a bare trait alias (`const N: usize = 3`).
     {
         let k = key_of(&names, Namespace::Values, "takes_alias_const");
-        let lib = front.keys.library_in(&names, k).expect("takes_alias_const lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "takes_alias_const lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("takes_alias_const: {e:?}"));
-        let reg = store.regions.made(k).expect("takes_alias_const regions laid cleanly");
+        let reg = crate::must_some(store.regions.made(k), "takes_alias_const regions laid cleanly");
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             &[R::Param(0), R::Param(0)]
         );
     }
@@ -1447,7 +1451,7 @@ fn takes_sub_alias_proj<'a>(_x: &'a SubAlias<'a, A = &'a u8>) {}
     // while `HolderStaticOnly<Tr>` (`T: 'static` alone) resolves to `Region::Static`.
     {
         let k = key_of(&names, Namespace::Values, "takes_ambig_static");
-        let lib = front.keys.library_in(&names, k).expect("takes_ambig_static lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "takes_ambig_static lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("takes_ambig_static: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k);
         assert!(
@@ -1457,7 +1461,7 @@ fn takes_sub_alias_proj<'a>(_x: &'a SubAlias<'a, A = &'a u8>) {}
     }
     {
         let k = key_of(&names, Namespace::Values, "takes_static_only");
-        let lib = front.keys.library_in(&names, k).expect("takes_static_only lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "takes_static_only lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("takes_static_only: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("takes_static_only fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), &[Region::Static]);
@@ -1473,11 +1477,11 @@ fn takes_sub_alias_proj<'a>(_x: &'a SubAlias<'a, A = &'a u8>) {}
         ("takes_sub_alias_proj", &[R::Param(0), R::Param(0), R::Param(0), R::Param(0), R::Param(0)][..]),
     ] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let reg = store.regions.made(k).unwrap_or_else(|| panic!("{fn_name} regions unread: {:?}", store.regions.unread(k)));
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             expected,
             "{fn_name} input 0 regions"
         );
@@ -1545,7 +1549,7 @@ fn takes_outer_hrtb_ref(_x: &OuterHrtbRef) {}
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("Inputs: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());
 
@@ -1559,20 +1563,20 @@ fn takes_outer_hrtb_ref(_x: &OuterHrtbRef) {}
         ("takes_ptr_alias_omitted", &[Region::Anon(0)][..], &[R::Param(0), R::Param(0)][..]),
     ] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("{fn_name} fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), expected_life, "{fn_name} fn_life");
         let reg = store.regions.made(k).unwrap_or_else(|| panic!("{fn_name} regions unread: {:?}", store.regions.unread(k)));
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             expected_reg,
             "{fn_name} input 0 regions"
         );
     }
     {
         let k = key_of(&names, Namespace::Values, "ret_ptr_omitted");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("ret_ptr_omitted: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("ret_ptr_omitted fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), &[Region::Anon(0), Region::Anon(0)], "ret_ptr_omitted fn_life");
@@ -1581,11 +1585,11 @@ fn takes_outer_hrtb_ref(_x: &OuterHrtbRef) {}
     // Finding 2: nested trait aliases with const arguments (`InnerConst<3>` and `InnerConst<M>`).
     for fn_name in ["takes_outer_const", "takes_outer_const_param"] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let reg = store.regions.made(k).unwrap_or_else(|| panic!("{fn_name} regions unread: {:?}", store.regions.unread(k)));
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             &[R::Param(0), R::Param(0)],
             "{fn_name} input 0 regions"
         );
@@ -1594,18 +1598,18 @@ fn takes_outer_hrtb_ref(_x: &OuterHrtbRef) {}
     // Finding 3: HRTB binders (`for<'a>`) on direct and nested trait aliases match explicit `dyn for<'a>`.
     for fn_name in ["takes_dyn_hrtb", "takes_alias_hrtb", "takes_outer_hrtb", "takes_alias_hrtb_ref", "takes_outer_hrtb_ref"] {
         let k = key_of(&names, Namespace::Values, fn_name);
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("{fn_name}: {e:?}"));
         let reg = store.regions.made(k).unwrap_or_else(|| panic!("{fn_name} regions unread: {:?}", store.regions.unread(k)));
         assert_eq!(
-            reg.regions().sig_view().expect("sig").col.child(0).expect("input 0"),
+            crate::must_some(crate::must_some(reg.regions().sig_view(), "sig").col.child(0), "input 0"),
             &[R::Param(0), R::Param(0), R::Late { binder: 1, var: 0 }],
             "{fn_name} input 0 regions"
         );
     }
     {
         let k = key_of(&names, Namespace::Values, "alias_hrtb_elide");
-        let lib = front.keys.library_in(&names, k).expect("lib key");
+        let lib = crate::must_some(front.keys.library_in(&names, k), "lib key");
         store.ensure(&names, &mut front.keys, Want::Fn(lib)).unwrap_or_else(|e| panic!("alias_hrtb_elide: {e:?}"));
         let life = store.fn_life(&names, &front.keys, k).unwrap_or_else(|e| panic!("alias_hrtb_elide fn_life: {e:?}"));
         assert_eq!(life.regions.as_slice(), &[Region::Anon(0), Region::Anon(0), Region::Anon(0)], "alias_hrtb_elide fn_life");

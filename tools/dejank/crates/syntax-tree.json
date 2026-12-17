@@ -1,0 +1,148 @@
+{
+  "crate": "syntax-tree",
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4185,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace recursive cursor/view traversal with iterative traversal",
+      "mechanism": "Converted cursor and view traversals to explicit iterative loops to eliminate stack overflow risk on deeply nested syntax trees.",
+      "files": [
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/view.rs"
+      ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P0",
+      "summary": "Reject nested lazy expanders in flat/image.rs to prevent stack exhaustion on malformed images",
+      "mechanism": "Rejected nested lazy expanders before recursive decoding in FlatTree image loading.",
+      "files": [
+        "crates/syntax-tree/src/flat/image.rs"
+      ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden flat/image.rs layout/topology/UTF-8 validation, block allocation, flat splices, empty-branch token traversal, pointer search, and SyntaxText slicing",
+      "mechanism": "Validated canonical column layout/alignment/overlap/overflow, complete preorder parent/cycle/subtree topology, ranks/tags/side-tables/UTF-8/error-records in flat/image.rs; enforced aligned checked layouts in flat/block.rs; hardened UTF-8 sourced tokens, release-mode splices, and lazy expander compatibility in flat.rs; fixed empty-branch token traversal in cursor.rs/view.rs, bounded empty-range pointer search in ast.rs, and checked SyntaxText slicing in syntax_text.rs; removed finite-enum wildcards and #[allow] attributes.",
+      "files": [
+        "crates/syntax-tree/src/ast.rs",
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/block.rs",
+        "crates/syntax-tree/src/flat/budget.rs",
+        "crates/syntax-tree/src/flat/image.rs",
+        "crates/syntax-tree/src/lib.rs",
+        "crates/syntax-tree/src/syntax_text.rs",
+        "crates/syntax-tree/src/utility_types.rs",
+        "crates/syntax-tree/src/view.rs",
+        "crates/syntax-tree/src/view/tests.rs"
+      ]
+    },
+    {
+      "pr": 3963,
+      "lane": "H95",
+      "severity": "P1",
+      "summary": "Enforce zero-padded stored columns/extended kinds and verify relative sourced-subtree SyntaxText slicing",
+      "mechanism": "Required zero padding on stored column headers and extended syntax kinds in flat/image.rs and added regression coverage for relative offset preservation on sourced-subtree SyntaxText slices in syntax_text.rs.",
+      "files": [
+        "crates/syntax-tree/src/flat/image.rs",
+        "crates/syntax-tree/src/syntax_text.rs"
+      ]
+    },
+    {
+      "pr": 4049,
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Check packed tree splices, stored image spans and token lookups",
+      "mechanism": "Validate element and byte offsets, splice ordering, source bytes and lazy expanders before returning a tree. Check image alignment and table spans, use bounded token and lazy leaf lookups, and guard out-of-range traversal and text slicing.",
+      "files": [
+        "crates/syntax-tree/src/api.rs",
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/image.rs",
+        "crates/syntax-tree/src/syntax_text.rs",
+        "crates/syntax-tree/src/utility_types.rs",
+        "crates/syntax-tree/src/view.rs"
+      ]
+    },
+    {
+      "pr": 4076,
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Bound deep debug output, avoid lazy parsing on display and preserve checked image alignment",
+      "mechanism": "Show numeric depths beyond 64 levels, display contiguous source for plain cursors, and round image offsets with checked addition and masking. Static review only.",
+      "files": [
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/flat/image.rs",
+        "crates/syntax-tree/src/utility_types.rs",
+        "crates/syntax-tree/src/view/tests.rs"
+      ]
+    },
+    {
+      "pr": 4120,
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Bound kept hash reads and round tree columns safely",
+      "mechanism": "Check kept byte length before copying little-endian hashes, use shared ID word counts and round mark positions by quotient and remainder. Reviewed text ranges, byte views, rank and frame APIs. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/image.rs"
+      ]
+    },
+    {
+      "pr": 4170,
+      "lane": "H286",
+      "severity": "P2",
+      "summary": "Check writable column bounds and lazy expander identity on Stage-0",
+      "mechanism": "Check borrowed alignment with align_offset. Compare the column start to the inclusive range of valid starts after checking its size. Use byte pointer ranges in placement tests and compare lazy function pointers as raw pointers.",
+      "files": [
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/block.rs"
+      ]
+    },
+    {
+      "pr": 4185,
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Check packed element indices, column lengths and record alignment",
+      "mechanism": "Compare long-token indices at pointer width, widen kind and hash-size inputs with From, check column ends with isize::try_from and validate the record pointer with align_offset.",
+      "files": [
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/block.rs",
+        "crates/syntax-tree/src/flat/image.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean low-level packed/cursor/view syntax tree crate; Wave-3 audit and adversarial review complete."
+  },
+  "conclusions": [
+    "Cursor and view traversals in syntax-tree are iterative and stack-safe (#3881, #3926).",
+    "flat/image.rs validates nested lazy expanders, canonical column alignment/overlap/overflow, full preorder topology, ranks/tags, UTF-8 boundaries, and error records before exposing FlatTree (#3926).",
+    "SyntaxText slicing, flat block allocations, sourced tokens, splices, and empty-range pointer lookup are bounds- and UTF-8-checked (#3926).",
+    "Cross-crate seam audit verified flat/image zero-padding invariants alongside syntax/src/image.rs lazy-block framing and sourced-subtree relative SyntaxText slicing (#3963).",
+    "H183 static review found no remaining P0 or P1 issues. Direct infallible builder, splice and indexing APIs retain their preconditions. No compilation or tests ran.",
+    "H286 static review only. No nested vector or box teardown found.",
+    "H337 postfix .match and |> match reuse MATCH_EXPR and existing punctuation. The generic tree preserves source order without a new kind or image layout. Static review covered narrowing, bounds, indexing, unwraps, error handling, dead code and unsafe comments. Packed hash halves, bounded offsets and infallible builder and cursor preconditions remain. No compilation or tests ran.",
+    "H351 Convert offsets and bit fields through integer and byte conversions, match image columns to their indices and use map_or for optional predicates. On 16-bit targets low_word widens the full native count to u32. Static review found no remaining production casts targeted by blaze_edition_as_cast. The tree has no blaze-own dependency. Test-only casts are outside the audit. No compilation or tests.",
+    "H351 P2 files under crates/syntax-tree/src include flat.rs, flat/block.rs, flat/image.rs, view.rs.",
+    "H391 Return ImageError and restore the original output length on refused tree writes. Handle oversized columns before writing. Remove panicking splice, typed pointer and text slice wrappers, use optional replacements and typed subtree casts, and report oversized sources with TryFromIntError from FlatTreeBuilder::sourced. Shift moved part ranges directly after TextRange::at removal. Construct moved OnceLock values directly, restore the borrowed charging cell and handle buffer shelf teardown explicitly.",
+    "H391 Keep impl_typed_cursor, impl_preorder, impl_cursor and impl_view for paired node and token type and trait implementations. SyntaxNodePtr::to_node is used by syntax/examples/trees.rs. Packed builder and cursor preconditions remain. No bstd or blaze-own dependency for migrating std Vec storage. Static review only, no compilation or tests.",
+    "H391 P2 files under crates/syntax-tree/src include ast.rs, cursor.rs, flat.rs, flat/budget.rs, flat/image.rs, syntax_text.rs, view/tests.rs.",
+    "H423 Wrote typed preorder iterators directly. The three remaining macros generate paired node and token implementations. No blaze-own dependency. Static review only, no compilation or tests.",
+    "H449 Removed 85 test casts. impl_typed_cursor, impl_cursor and impl_view each generate paired public node and token methods and trait implementations. Replacing them with extension traits would require caller imports. Other blockers include Deref for Col<T>, unsafe cursor and packed block operations, std Vec storage, production indexing in flat.rs and flat/image.rs, expect calls in flat.rs, flat/block.rs and view.rs, and panics in ast.rs and the flat builder. Static review only.",
+    "H490 Static review of PR #4323 and current sources. Resolve empty siblings at the same byte offset through the same pruned iterative search for owned and borrowed trees. Restrict cloned prefix roots to their source range. Added multibyte prefix and empty-sibling pointer regressions. No compilation or test execution.",
+    "H502 Replaced impl_view!, impl_typed_cursor! and impl_cursor! with explicit node and token implementations for borrowed views and typed and untyped cursors. Zero internal macro_rules! definitions and zero unwrap, expect, unwrap_err or expect_err calls in src and tests. Static review only, no builds or tests."
+  ]
+}

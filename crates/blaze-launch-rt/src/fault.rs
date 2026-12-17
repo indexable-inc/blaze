@@ -22,7 +22,7 @@ use crate::retired::{self, Table};
 ///
 /// # Safety
 ///
-/// Called from a signal handler: `table` must be a `Table` that lives as long as the process
+/// SAFETY: The signal handler must have access to a process-lifetime `table`
 /// (the launcher leaks one), reachable without a lock. Nothing here allocates, locks or
 /// formats through `core::fmt`.
 pub unsafe fn fault<const N: usize>(table: &Table<N>, address: usize) {
@@ -38,6 +38,7 @@ pub unsafe fn fault<const N: usize>(table: &Table<N>, address: usize) {
         Err(_) => buffer.len(),
     };
     // Both operations are async-signal-safe, even if the faulting process holds a lock.
-    let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, &buffer[..wrote]);
+    // A failed or short stderr write has no safe reporting path. Exit unconditionally.
+    let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, buffer.get(..wrote).unwrap_or(&buffer));
     blaze_sys::posix::signal::exit_now(134) // 128 + SIGABRT, as a crash would
 }

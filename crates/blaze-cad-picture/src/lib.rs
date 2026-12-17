@@ -50,13 +50,39 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 mod compare;
 mod mesh;
 mod quad;
 mod shade;
+
+/// Keep scratch storage paired with its grant through early returns and unwinding.
+fn work_vec<'a, T: Copy + 'a>(
+    capacity: usize,
+    scratch: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a>, AllocFailure> {
+    let values = with alloc = scratch { cap::Vec::try_with_capacity(capacity) }?;
+    Ok(LinearGuard::new(values, move |v: cap::Vec<T>| v.drop_with(scratch)))
+}
+
+#[inline]
+fn idx(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+#[inline]
+fn narrow(value: f64) -> f32 {
+    let [x, _, _] = blaze_cad_mesh::geom::narrow([value, 0.0, 0.0]);
+    x
+}
+
+// In [2^52, 2^53) adjacent binary64 encodings are exactly one unit apart.
+// Clamp before flooring so NaN and negative coordinates map to zero.
+#[inline]
+fn trunc_u32(value: f64) -> u32 {
+    const BASE: f64 = 4_503_599_627_370_496.0;
+    let whole = blaze_math::floor(value.max(0.0).min(f64::from(u32::MAX)));
+    u32::try_from((BASE + whole).to_bits() - BASE.to_bits()).unwrap_or(u32::MAX)
+}
 
 #[cfg(test)]
 mod tests;
@@ -70,17 +96,21 @@ pub use mesh::{
     render_mesh, render_mesh_scene, render_mesh_scene_planted,
 };
 
-use blaze_cad_field::{Lanes, Points, Scratch, Tape, eval_box, eval_grad, eval_point, eval_points, simplify};
+use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box_with, eval_grad, eval_point, eval_points, simplify};
 use blaze_cad_out::{Image, PngError, PngKind, PngOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_units::{Angle, Length};
 
-use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, shade_hit_sample};
+use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, shade_hit_sample, validate_shading};
 
 /// The least step tolerance, metres: a nanometre, the grid lengths are kept on.
 pub const LEAST_STEP: f64 = 1e-9;
+
+// Callers can lower the limits, but cannot disable them with integer maxima.
+const MAX_FRAME_PIXELS: u64 = 1 << 26;
+const MAX_RAY_STEPS: u32 = 1 << 20;
 
 /// Pixel edge length of each fine frustum-culling and tape-simplification tile.
 const TILE: u32 = 16;
@@ -421,8 +451,9 @@ pub struct PictureOpts<'a, 's> {
     pub scratch: Alloc<'s>,
     /// The step tolerance as a fraction of a pixel's footprint at the depth reached.
     pub pixel_fraction: f64 = 0.5,
-    /// The most steps one ray may take.
+    /// Per-ray budget, capped at 1,048,576 steps.
     pub most_steps: u32 = 4096,
+    /// Frame budget, capped at 67,108,864 pixels.
     pub most_pixels: u64 = 1 << 26,
     /// What a ray that hits nothing shows, RGBA.
     pub background: [u8; 4] = [246, 246, 244, 255],
@@ -451,13 +482,18 @@ pub enum PictureError {
     BadFraction { fraction: f64 },
     /// A supersampling factor other than `1` or `2`.
     BadSupersample { supersample: u8 },
-    /// The tape's box is not finite: rays cannot be clipped to it.
+    /// Recursive reflection and refraction would exceed the per-ray bounce limit.
+    BadBounces { bounces: u8 },
+    /// A mesh part references a parent that has not been resolved.
+    BadParent { part: usize, parent: u32 },
+    /// Geometry, framing or lighting falls outside the supported numeric range.
     Unbounded,
     /// The ray of pixel (`x`, `y`) took `most` steps without settling.
     TooManySteps { x: u32, y: u32, most: u32 },
     /// Two pictures passed to [`diff_pictures`] have different dimensions.
     DimensionMismatch { left: (u32, u32), right: (u32, u32) },
     Alloc(AllocFailure),
+    Simplify(blaze_cad_field::CompileError),
 }
 
 impl From<AllocFailure> for PictureError {
@@ -466,7 +502,33 @@ impl From<AllocFailure> for PictureError {
     }
 }
 
-/// What a render did, in work units.
+// TryFromIntError carries no payload. Frame budgets are checked separately
+// so an oversized image retains its pixel count and limit.
+impl From<core::num::TryFromIntError> for PictureError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::Unbounded
+    }
+}
+
+/// Both the RGBA8 and f64 depth slices must fit, even if the caller lifts its budget.
+fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureError> {
+    if width == 0 || height == 0 {
+        return Err(PictureError::Empty { width, height });
+    }
+    let bytes = usize::try_from(isize::MAX)?;
+    let limit = u64::try_from(bytes / core::mem::size_of::<f64>())?;
+    let most = most.min(MAX_FRAME_PIXELS).min(limit);
+    let pixels = u64::from(width).checked_mul(u64::from(height))
+        .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most })?;
+    if pixels > most {
+        return Err(PictureError::TooManyPixels { pixels, most });
+    }
+    // The depth buffer limit also bounds every four-byte RGBA offset.
+    Ok(usize::try_from(pixels)?)
+}
+
+/// What a render did, in work units. SDF point and box counters saturate
+/// because the product of the frame and per-ray step budgets can exceed u64.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PictureStats {
     pub rays: u64,
@@ -484,26 +546,89 @@ pub struct PictureStats {
     pub tiles_simplified: u64,
 }
 
-/// A rendered picture.
+// Rendered frames and prepared scenes outlive the call that built them. Keep
+// one teardown grant per owner, outside the allocator-free buffers.
+type Storage<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+fn release<T: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] owned: (T, Alloc<'_>)) {
+    let (buffers, alloc) = owned;
+    buffers.drop_with(alloc);
+}
+
+/// The two planes of a rendered picture. Shared access keeps the allocations
+/// together and prevents swapping planes between unrelated allocators.
 #[derive(Debug)]
+struct PictureBuffers {
+    pixels: cap::Vec<u8>,
+    depth: cap::Vec<f64>,
+}
+
+impl DropWith<Alloc<'_>> for PictureBuffers {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        (self.pixels, self.depth).drop_with(alloc);
+    }
+}
+
+/// A rendered picture. The frame owns both planes until it leaves scope.
 pub struct Picture<'a> {
     pub width: u32,
     pub height: u32,
-    /// RGBA8, rows from the top, each left to right.
-    pub pixels: Vec<u8, Alloc<'a>>,
-    /// Each pixel's hit, metres along its ray ([`Camera::ray`]); `+∞` where it hits nothing.
-    pub depth: Vec<f64, Alloc<'a>>,
+    buffers: Storage<'a, PictureBuffers>,
     pub stats: PictureStats,
 }
 
-impl Picture<'_> {
+impl core::fmt::Debug for Picture<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Picture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("pixels", &self.pixels())
+            .field("depth", &self.depth())
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl<'a> Picture<'a> {
+    fn from_planes(
+        width: u32,
+        height: u32,
+        #[blaze::consumes] pixels: cap::Vec<u8>,
+        #[blaze::consumes] depth: cap::Vec<f64>,
+        stats: PictureStats,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        let buffers: Storage<'a, PictureBuffers> = LinearGuard::new((PictureBuffers { pixels, depth }, alloc), release);
+        Self { width, height, buffers, stats }
+    }
+
+    fn reserve(width: u32, height: u32, n: usize, grant: Alloc<'a>) -> Result<Self, PictureError> {
+        let mut picture = Self::from_planes(width, height, cap::Vec::new(), cap::Vec::new(), PictureStats::default(), grant);
+        let planes = &mut picture.buffers.0;
+        with alloc = grant {
+            planes.pixels.try_reserve_exact(n * 4)?;
+            planes.depth.try_reserve_exact(n)?;
+        }
+        Ok(picture)
+    }
+
+    /// RGBA8, rows from the top, each left to right.
+    pub fn pixels(&self) -> &[u8] {
+        &self.buffers.0.pixels
+    }
+
+    /// Each pixel's hit in metres along its ray ([`Camera::ray`]), or `+∞` for a miss.
+    pub fn depth(&self) -> &[f64] {
+        &self.buffers.0.depth
+    }
+
     /// The pixels as blaze-cad-out's image.
     pub fn image(&self) -> Image<'_> {
-        Image { width: self.width, height: self.height, kind: PngKind::Rgba8, pixels: &self.pixels }
+        Image { width: self.width, height: self.height, kind: PngKind::Rgba8, pixels: self.pixels() }
     }
 
     /// The picture as a PNG file's bytes.
-    pub fn png<'b>(&self, o: PngOpts<'b, '_>) -> Result<Vec<u8, Alloc<'b>>, PngError> {
+    pub fn png<'b>(&self, o: PngOpts<'b, '_>) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'b>>, PngError> {
         blaze_cad_out::png(self.image(), o)
     }
 }
@@ -523,7 +648,8 @@ pub struct Camera {
 }
 
 fn metres(p: [Length; 3]) -> Vec3 {
-    Vec3::new(p[0].as_m(), p[1].as_m(), p[2].as_m())
+    let [x, y, z] = p;
+    Vec3::new(x.as_m(), y.as_m(), z.as_m())
 }
 
 impl Camera {
@@ -533,7 +659,8 @@ impl Camera {
         }
         let eye = metres(v.eye);
         let forward = (metres(v.target) - eye).normalized().ok_or(PictureError::EyeAtTarget)?;
-        let hint = Vec3::new(v.up[0], v.up[1], v.up[2]);
+        let [x, y, z] = v.up;
+        let hint = Vec3::new(x, y, z);
         let right = forward.cross(hint).normalized().ok_or(PictureError::UpAlongView { up: v.up })?;
         let up = right.cross(forward);
         let (half, perspective) = match v.projection {
@@ -542,7 +669,11 @@ impl Camera {
                 if !(r > 0.0 && r < core::f64::consts::PI) {
                     return Err(PictureError::BadFov { fov });
                 }
-                (blaze_math::tan(r / 2.0), true)
+                let half = blaze_math::tan(r / 2.0);
+                if !half.is_finite() || half <= 0.0 {
+                    return Err(PictureError::BadFov { fov });
+                }
+                (half, true)
             }
             Projection::Orthographic { height } => {
                 if height <= Length::ZERO {
@@ -555,7 +686,7 @@ impl Camera {
     }
 
     /// The ray through pixel coordinates `(fx, fy)` (`x + 0.5, y + 0.5` is the centre of `(x, y)`):
-    /// its origin and unit direction.
+    /// its origin and unit direction. Unrepresentable rays use the optical axis.
     #[inline]
     pub fn ray_at(&self, fx: f64, fy: f64) -> (Vec3, Vec3) {
         let (w, h) = (f64::from(self.width), f64::from(self.height));
@@ -563,9 +694,14 @@ impl Camera {
         let sy = (1.0 - fy / h * 2.0) * self.half;
         if self.perspective {
             let d = self.forward + self.right * sx + self.up * sy;
-            (self.eye, d * (1.0 / d.length()))
+            (self.eye, d.normalized().unwrap_or(self.forward))
         } else {
-            (self.eye + self.right * sx + self.up * sy, self.forward)
+            let origin = self.eye + self.right * sx + self.up * sy;
+            if origin.to_array().iter().all(|x| x.is_finite()) {
+                (origin, self.forward)
+            } else {
+                (self.eye, self.forward)
+            }
         }
     }
 
@@ -579,7 +715,8 @@ impl Camera {
     pub fn tolerance_at(&self, t: f64, fraction: f64) -> f64 {
         let per = 2.0 * self.half / f64::from(self.height);
         let footprint = if self.perspective { per * t.max(0.0) } else { per };
-        (fraction * footprint).max(LEAST_STEP)
+        let tolerance = fraction * footprint;
+        if tolerance.is_finite() { tolerance.max(LEAST_STEP) } else { LEAST_STEP }
     }
 }
 
@@ -587,20 +724,25 @@ impl Camera {
 pub(crate) fn slab(b: &Aabb3, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
     let (lo, hi, oo, dd) = (b.lo.to_array(), b.hi.to_array(), o.to_array(), d.to_array());
     let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
-    for k in 0..3 {
-        if dd[k] == 0.0 {
-            if oo[k] < lo[k] || oo[k] > hi[k] {
+    for ((lo, hi), (oo, dd)) in lo.into_iter().zip(hi).zip(oo.into_iter().zip(dd)) {
+        if !dd.is_finite() || !oo.is_finite() || !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return None;
+        }
+        if dd == 0.0 {
+            if oo < lo || oo > hi {
                 return None;
             }
             continue;
         }
-        let inv = 1.0 / dd[k];
-        let (a, z) = ((lo[k] - oo[k]) * inv, (hi[k] - oo[k]) * inv);
+        // A subnormal direction can overflow its reciprocal even at a slab boundary.
+        let (a, z) = ((lo - oo) / dd, (hi - oo) / dd);
         let (a, z) = if a <= z { (a, z) } else { (z, a) };
         t0 = t0.max(a);
         t1 = t1.min(z);
     }
-    if t0 <= t1 { Some((t0, t1)) } else { None }
+    // Near-parallel axes may give infinite intermediate bounds. Only a finite
+    // intersection may enter the marcher, which also rejects a zero direction.
+    if t0 <= t1 && t1.is_finite() { Some((t0, t1)) } else { None }
 }
 
 /// The box of the ray's points from `a` to `b`. Each coordinate `o + t d` is computed with
@@ -656,18 +798,18 @@ fn tile_frustum_aabb(cam: &Camera, x0: u32, y0: u32, x1: u32, y1: u32, bounds_pa
             cam.forward + cam.right * sx_min + cam.up * sy_max,
             cam.forward + cam.right * sx_max + cam.up * sy_max,
         ];
-        let v_lo = vs[0].min(vs[1]).min(vs[2]).min(vs[3]).to_array();
-        let v_hi = vs[0].max(vs[1]).max(vs[2]).max(vs[3]).to_array();
+        let [a, b, c, d] = vs;
+        let v_lo = a.min(b).min(c).min(d).to_array();
+        let v_hi = a.max(b).max(c).max(d).to_array();
 
         // Depth range along `cam.forward` across all 8 corners of `bounds_pad`.
         let mut z_min = f64::INFINITY;
         let mut z_max = f64::NEG_INFINITY;
-        for ix in 0..2 {
-            let x = if ix == 0 { blo[0] } else { bhi[0] };
-            for iy in 0..2 {
-                let y = if iy == 0 { blo[1] } else { bhi[1] };
-                for iz in 0..2 {
-                    let z = if iz == 0 { blo[2] } else { bhi[2] };
+        let [lx, ly, lz] = blo;
+        let [hx, hy, hz] = bhi;
+        for x in [lx, hx] {
+            for y in [ly, hy] {
+                for z in [lz, hz] {
                     let proj = (Vec3::new(x, y, z) - cam.eye).dot(cam.forward);
                     z_min = z_min.min(proj);
                     z_max = z_max.max(proj);
@@ -681,37 +823,37 @@ fn tile_frustum_aabb(cam: &Camera, x0: u32, y0: u32, x1: u32, y1: u32, bounds_pa
 
         // Tighten `[z_min, z_max]` with per-axis interval slab bounds on `eye + v * z ∈ bounds_pad`.
         let eye = cam.eye.to_array();
-        for k in 0..3 {
-            let dx_lo = blo[k] - eye[k];
-            let dx_hi = bhi[k] - eye[k];
-            if v_lo[k] > 0.0 {
+        for (((blo, bhi), eye), (v_lo, v_hi)) in blo.into_iter().zip(bhi).zip(eye).zip(v_lo.into_iter().zip(v_hi)) {
+            let dx_lo = blo - eye;
+            let dx_hi = bhi - eye;
+            if v_lo > 0.0 {
                 if dx_hi < 0.0 {
                     return None;
                 }
                 if dx_lo > 0.0 {
-                    z_min = z_min.max(dx_lo / v_hi[k]);
+                    z_min = z_min.max(dx_lo / v_hi);
                 }
-                z_max = z_max.min(dx_hi / v_lo[k]);
-            } else if v_hi[k] < 0.0 {
+                z_max = z_max.min(dx_hi / v_lo);
+            } else if v_hi < 0.0 {
                 if dx_lo > 0.0 {
                     return None;
                 }
                 if dx_hi < 0.0 {
-                    z_min = z_min.max(dx_hi / v_lo[k]);
+                    z_min = z_min.max(dx_hi / v_lo);
                 }
-                z_max = z_max.min(dx_lo / v_hi[k]);
+                z_max = z_max.min(dx_lo / v_hi);
             } else {
                 if dx_lo > 0.0 {
-                    if v_hi[k] <= 0.0 {
+                    if v_hi <= 0.0 {
                         return None;
                     }
-                    z_min = z_min.max(dx_lo / v_hi[k]);
+                    z_min = z_min.max(dx_lo / v_hi);
                 }
                 if dx_hi < 0.0 {
-                    if v_lo[k] >= 0.0 {
+                    if v_lo >= 0.0 {
                         return None;
                     }
-                    z_min = z_min.max(dx_hi / v_lo[k]);
+                    z_min = z_min.max(dx_hi / v_lo);
                 }
             }
         }
@@ -738,22 +880,23 @@ fn tile_frustum_aabb(cam: &Camera, x0: u32, y0: u32, x1: u32, y1: u32, bounds_pa
             cam.eye + cam.right * sx_min + cam.up * sy_max,
             cam.eye + cam.right * sx_max + cam.up * sy_max,
         ];
-        let o_lo = os[0].min(os[1]).min(os[2]).min(os[3]).to_array();
-        let o_hi = os[0].max(os[1]).max(os[2]).max(os[3]).to_array();
+        let [a, b, c, d] = os;
+        let o_lo = a.min(b).min(c).min(d).to_array();
+        let o_hi = a.max(b).max(c).max(d).to_array();
         let d = cam.forward.to_array();
 
         let (mut t_min, mut t_max) = (0.0f64, f64::INFINITY);
-        for k in 0..3 {
-            if d[k] == 0.0 {
-                if o_hi[k] < blo[k] || o_lo[k] > bhi[k] {
+        for (((blo, bhi), d), (o_lo, o_hi)) in blo.into_iter().zip(bhi).zip(d).zip(o_lo.into_iter().zip(o_hi)) {
+            if d == 0.0 {
+                if o_hi < blo || o_lo > bhi {
                     return None;
                 }
-            } else if d[k] > 0.0 {
-                t_min = t_min.max((blo[k] - o_hi[k]) / d[k]);
-                t_max = t_max.min((bhi[k] - o_lo[k]) / d[k]);
+            } else if d > 0.0 {
+                t_min = t_min.max((blo - o_hi) / d);
+                t_max = t_max.min((bhi - o_lo) / d);
             } else {
-                t_min = t_min.max((bhi[k] - o_lo[k]) / d[k]);
-                t_max = t_max.min((blo[k] - o_hi[k]) / d[k]);
+                t_min = t_min.max((bhi - o_lo) / d);
+                t_max = t_max.min((blo - o_hi) / d);
             }
         }
         let t_slack = 64.0 * f64::EPSILON * (t_max.abs() + 1.0);
@@ -797,7 +940,6 @@ enum Refine {
 /// intervals proven strictly outside (`safe_step(f(lo))` or `eval_box([lo, mid]).lo() > 0`), so
 /// no thin wall inside `[at, end]` can ever be skipped while converging accurately to the first
 /// surface crossing before `eval_grad`.
-#[allow(clippy::too_many_arguments)]
 fn refine_hit(
     t: &Tape<'_>,
     o: Vec3,
@@ -808,17 +950,17 @@ fn refine_hit(
     o_mag: f64,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> Refine {
+) -> Result<Refine, AllocFailure> {
     let mut lo = at;
     let mut hi = end;
     let target_f = (eps * 1e-3).max(LEAST_STEP);
     let target_w = (eps * 1e-2).max(LEAST_STEP);
 
     for _ in 0..6 {
-        stats.points += 1;
-        let fa = eval_point(t, o + d * lo, sc);
+        stats.points = stats.points.saturating_add(1);
+        let fa = eval_point(t, o + d * lo, sc)?;
         if !fa.is_finite() || fa <= target_f {
-            return Refine::Hit(lo);
+            return Ok(Refine::Hit(lo));
         }
         let safe = safe_step(fa, o_mag, lo);
         if safe > 0.0 {
@@ -827,16 +969,16 @@ fn refine_hit(
                 if hi == end {
                     // Proved the entire hit segment was empty (grazing interval overestimation).
                     if fa > 0.25 * eps {
-                        return Refine::Advance(next);
+                        return Ok(Refine::Advance(next));
                     }
-                    return Refine::Hit(lo);
+                    return Ok(Refine::Hit(lo));
                 }
                 // `[lo, hi]` was actually empty; resume within `[next, end]`.
                 if next >= end {
                     if fa > 0.25 * eps {
-                        return Refine::Advance(next);
+                        return Ok(Refine::Advance(next));
                     }
-                    return Refine::Hit(lo);
+                    return Ok(Refine::Hit(lo));
                 }
                 lo = next;
                 hi = end;
@@ -848,37 +990,36 @@ fn refine_hit(
             }
         }
         if hi - lo <= target_w {
-            return Refine::Hit(lo);
+            return Ok(Refine::Hit(lo));
         }
-        let mid = 0.5 * (lo + hi);
+        let mid = lo + 0.5 * (hi - lo);
         if !(mid > lo && mid < hi) {
-            return Refine::Hit(lo);
+            return Ok(Refine::Hit(lo));
         }
-        stats.boxes += 1;
-        let (iv, _) = eval_box(t, &segment(o, d, lo, mid), sc);
+        stats.boxes = stats.boxes.saturating_add(1);
+        let (iv, _) = eval_box_with(t, &segment(o, d, lo, mid), sc, NoPlant)?;
         if iv.lo() > 0.0 {
             let s2 = safe_step(iv.lo(), o_mag, mid);
             let next = mid + s2;
             if next >= hi {
                 if hi == end && iv.lo() > 0.25 * eps {
-                    return Refine::Advance(next);
+                    return Ok(Refine::Advance(next));
                 }
-                return Refine::Hit(mid);
+                return Ok(Refine::Hit(mid));
             }
             lo = next;
         } else {
             hi = mid;
         }
     }
-    Refine::Hit(lo)
+    Ok(Refine::Hit(lo))
 }
 
 /// Scalar continuation of ray tracing from `(at, t1)` with `steps` already consumed.
-#[allow(clippy::too_many_arguments)]
 fn trace_from(
     t: &Tape<'_>,
     cam: &Camera,
-    (o, d): (Vec3, Vec3),
+    job: &RayJob,
     mut at: f64,
     t1: f64,
     mut len: f64,
@@ -891,21 +1032,22 @@ fn trace_from(
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
     point_step: bool,
-) -> Result<Option<f64>, u32> {
+) -> Result<Option<f64>, PictureError> {
+    let (o, d) = (job.origin, job.dir);
     let o_mag = o.x.abs() + o.y.abs() + o.z.abs() + 1.0;
 
     let out = loop {
         if !(at < t1) {
             break None;
         }
-        steps += 1;
-        if steps > most_steps {
-            return Err(steps - 1);
+        if steps >= most_steps {
+            return Err(PictureError::TooManySteps { x: job.x, y: job.y, most: steps });
         }
+        steps += 1;
 
         if try_sphere {
-            stats.points += 1;
-            let d_at = eval_point(t, o + d * at, sc);
+            stats.points = stats.points.saturating_add(1);
+            let d_at = eval_point(t, o + d * at, sc)?;
             let eps = cam.tolerance_at(at, fraction);
             let surface_tol = (eps * 1e-4).max(LEAST_STEP);
             if !d_at.is_finite() {
@@ -938,8 +1080,8 @@ fn trace_from(
             // No float between: the segment is a point the walk cannot pass.
             break Some(at);
         }
-        stats.boxes += 1;
-        let (iv, _) = eval_box(t, &segment(o, d, at, end), sc);
+        stats.boxes = stats.boxes.saturating_add(1);
+        let (iv, _) = eval_box_with(t, &segment(o, d, at, end), sc, NoPlant)?;
         if iv.lo() > 0.0 {
             if point_step {
                 at = end;
@@ -959,15 +1101,15 @@ fn trace_from(
         }
         let eps = cam.tolerance_at(end, fraction);
         if point_step {
-            stats.points += 1;
-            if eval_point(t, o + d * end, sc) < 0.0 || end - at <= eps {
+            stats.points = stats.points.saturating_add(1);
+            if eval_point(t, o + d * end, sc)? < 0.0 || end - at <= eps {
                 break Some(at);
             }
             at = end;
             continue;
         }
         if end - at <= eps {
-            match refine_hit(t, o, d, at, end, eps, o_mag, sc, stats) {
+            match refine_hit(t, o, d, at, end, eps, o_mag, sc, stats)? {
                 Refine::Hit(hit) => break Some(hit),
                 Refine::Advance(next_at) => {
                     at = next_at;
@@ -998,7 +1140,6 @@ struct RayJob {
 /// Trace up to [`PACKET`] coherent rays together using `eval_points` (`Lanes::Eight` / `Lanes::Four`)
 /// for bit-exact SIMD distance-bound sphere tracing, handing off grazing or `Bound` rays to
 /// interval-segment marching in [`trace_from`].
-#[allow(clippy::too_many_arguments)]
 fn trace_packet(
     t: &Tape<'_>,
     cam: &Camera,
@@ -1011,16 +1152,17 @@ fn trace_packet(
     hits: &mut [Option<f64>; PACKET],
 ) -> Result<(), PictureError> {
     let n = jobs.len();
+    let most_steps = most_steps.min(MAX_RAY_STEPS);
     if n == 0 {
         return Ok(());
     }
     if point_step || n == 1 {
         for job in jobs {
             let len = ((job.t1 - job.t0) / 8.0).max(LEAST_STEP);
-            hits[job.slot] = trace_from(
+            *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = trace_from(
                 t,
                 cam,
-                (job.origin, job.dir),
+                job,
                 job.t0,
                 job.t1,
                 len,
@@ -1033,28 +1175,43 @@ fn trace_packet(
                 sc,
                 stats,
                 point_step,
-            )
-            .map_err(|most| PictureError::TooManySteps { x: job.x, y: job.y, most })?;
+            )?;
         }
         return Ok(());
     }
 
-    let mut at = [0.0f64; PACKET];
-    let mut o_mag = [0.0f64; PACKET];
-    let mut prev_d = [f64::INFINITY; PACKET];
-    let mut init_len = [LEAST_STEP; PACKET];
-    let mut steps = [0u32; PACKET];
-    // 0 = active sphere tracing, 1 = hand off to interval mode, 2 = finished
-    let mut state = [0u8; PACKET];
-
-    for i in 0..n {
-        at[i] = jobs[i].t0;
-        let o = jobs[i].origin;
-        o_mag[i] = o.x.abs() + o.y.abs() + o.z.abs() + 1.0;
-        init_len[i] = ((jobs[i].t1 - jobs[i].t0) / 8.0).max(LEAST_STEP);
-        if !(at[i] < jobs[i].t1) {
-            state[i] = 2;
-            hits[jobs[i].slot] = None;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Sphere,
+        Interval,
+        Done,
+    }
+    #[derive(Clone, Copy)]
+    struct RayState {
+        at: f64,
+        o_mag: f64,
+        prev_d: f64,
+        init_len: f64,
+        steps: u32,
+        phase: Phase,
+    }
+    let mut rays = [RayState {
+        at: 0.0,
+        o_mag: 0.0,
+        prev_d: f64::INFINITY,
+        init_len: LEAST_STEP,
+        steps: 0,
+        phase: Phase::Sphere,
+    }; PACKET];
+    let rays = rays.get_mut(..n).ok_or(PictureError::Unbounded)?;
+    for (job, ray) in jobs.iter().zip(rays.iter_mut()) {
+        ray.at = job.t0;
+        let o = job.origin;
+        ray.o_mag = o.x.abs() + o.y.abs() + o.z.abs() + 1.0;
+        ray.init_len = ((job.t1 - job.t0) / 8.0).max(LEAST_STEP);
+        if !(ray.at < job.t1) {
+            ray.phase = Phase::Done;
+            *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = None;
         }
     }
 
@@ -1062,119 +1219,112 @@ fn trace_packet(
     let mut ys = [0.0f64; PACKET];
     let mut zs = [0.0f64; PACKET];
     let mut dists = [0.0f64; PACKET];
-    let mut active_idx = [0usize; PACKET];
 
     let mut rounds = 0u32;
     while rounds < 24 {
         let mut active_n = 0usize;
-        for i in 0..n {
-            if state[i] == 0 {
-                if steps[i] >= most_steps {
-                    return Err(PictureError::TooManySteps { x: jobs[i].x, y: jobs[i].y, most: steps[i] });
-                }
-                active_idx[active_n] = i;
-                active_n += 1;
+        let mut coordinates = xs.iter_mut().zip(&mut ys).zip(&mut zs);
+        for (job, ray) in jobs.iter().zip(rays.iter()).filter(|(_, ray)| ray.phase == Phase::Sphere) {
+            if ray.steps >= most_steps {
+                return Err(PictureError::TooManySteps { x: job.x, y: job.y, most: ray.steps });
             }
+            let ((x, y), z) = coordinates.next().ok_or(PictureError::Unbounded)?;
+            let p = job.origin + job.dir * ray.at;
+            (*x, *y, *z) = (p.x, p.y, p.z);
+            active_n += 1;
         }
         if active_n < 2 {
             break;
         }
 
         let (lanes, eval_n) = if active_n > 4 { (Lanes::Eight, 8) } else { (Lanes::Four, 4) };
-        for j in 0..active_n {
-            let i = active_idx[j];
-            let p = jobs[i].origin + jobs[i].dir * at[i];
-            xs[j] = p.x;
-            ys[j] = p.y;
-            zs[j] = p.z;
+        // Repeat the first active point in the unused SIMD lanes.
+        for axis in [&mut xs, &mut ys, &mut zs] {
+            let first = *axis.first().ok_or(PictureError::Unbounded)?;
+            axis.get_mut(active_n..eval_n).ok_or(PictureError::Unbounded)?.fill(first);
         }
-        for j in active_n..eval_n {
-            xs[j] = xs[0];
-            ys[j] = ys[0];
-            zs[j] = zs[0];
+        let x = xs.get(..eval_n).ok_or(PictureError::Unbounded)?;
+        let y = ys.get(..eval_n).ok_or(PictureError::Unbounded)?;
+        let z = zs.get(..eval_n).ok_or(PictureError::Unbounded)?;
+        let distances = dists.get_mut(..eval_n).ok_or(PictureError::Unbounded)?;
+        stats.points = stats.points.saturating_add(u64::try_from(active_n)?);
+        match eval_points(t, Points { x, y, z }, distances, lanes, sc) {
+            Ok(()) => {}
+            Err(EvalError::Alloc(error)) => return Err(PictureError::Alloc(error)),
+            Err(EvalError::NonFinite { .. }) => {
+                // Discard the whole packet on error. At finite coordinates
+                // scalar tracing handles non-finite distances via intervals.
+                if x.iter().chain(y).chain(z).any(|v| !v.is_finite()) {
+                    return Err(PictureError::Unbounded);
+                }
+                break;
+            }
+            Err(EvalError::Lengths { .. } | EvalError::GradLengths { .. }) => return Err(PictureError::Unbounded),
         }
-
-        stats.points += active_n as u64;
-        let _ = eval_points(
-            t,
-            Points { x: &xs[..eval_n], y: &ys[..eval_n], z: &zs[..eval_n] },
-            &mut dists[..eval_n],
-            lanes,
-            sc,
-        );
         rounds += 1;
 
-        for j in 0..active_n {
-            let i = active_idx[j];
-            steps[i] += 1;
-            let d_at = dists[j];
-            let eps = cam.tolerance_at(at[i], fraction);
+        let active = jobs.iter().zip(rays.iter_mut()).filter(|(_, ray)| ray.phase == Phase::Sphere);
+        for ((job, ray), &d_at) in active.zip(distances.iter()) {
+            ray.steps += 1;
+            let eps = cam.tolerance_at(ray.at, fraction);
             let surface_tol = (eps * 1e-4).max(LEAST_STEP);
             if !d_at.is_finite() {
-                state[i] = 1;
-                init_len[i] = ((jobs[i].t1 - at[i]) / 8.0).max(LEAST_STEP);
+                ray.phase = Phase::Interval;
+                ray.init_len = ((job.t1 - ray.at) / 8.0).max(LEAST_STEP);
             } else if d_at <= surface_tol {
-                hits[jobs[i].slot] = Some(at[i]);
-                state[i] = 2;
+                *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = Some(ray.at);
+                ray.phase = Phase::Done;
             } else {
-                let safe = safe_step(d_at, o_mag[i], at[i]);
-                let next = at[i] + safe;
-                let rapid = d_at < prev_d[i] * 0.5;
-                if safe > 0.0 && next > at[i] && (d_at > eps || rapid) {
-                    if !(next < jobs[i].t1) {
-                        hits[jobs[i].slot] = None;
-                        state[i] = 2;
+                let safe = safe_step(d_at, ray.o_mag, ray.at);
+                let next = ray.at + safe;
+                let rapid = d_at < ray.prev_d * 0.5;
+                if safe > 0.0 && next > ray.at && (d_at > eps || rapid) {
+                    if !(next < job.t1) {
+                        *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = None;
+                        ray.phase = Phase::Done;
                     } else {
-                        at[i] = next;
-                        prev_d[i] = d_at;
+                        ray.at = next;
+                        ray.prev_d = d_at;
                     }
                 } else {
-                    state[i] = 1;
-                    init_len[i] = d_at.max(eps).max(LEAST_STEP);
+                    ray.phase = Phase::Interval;
+                    ray.init_len = d_at.max(eps).max(LEAST_STEP);
                 }
             }
         }
     }
 
-    for i in 0..n {
-        if state[i] == 2 {
-            stats.most_steps = stats.most_steps.max(steps[i]);
+    for (job, ray) in jobs.iter().zip(rays.iter()) {
+        if ray.phase == Phase::Done {
+            stats.most_steps = stats.most_steps.max(ray.steps);
             continue;
         }
-        let job = jobs[i];
-        let keep_sphere = state[i] == 0 && rounds < 24;
-        let start_len = if keep_sphere {
-            init_len[i]
-        } else if state[i] == 0 {
-            let eps = cam.tolerance_at(at[i], fraction);
-            prev_d[i].min(job.t1 - at[i]).max(eps).max(LEAST_STEP)
-        } else {
-            init_len[i]
-        };
-        hits[job.slot] = trace_from(
+        // After 24 advances the scalar path still evaluates the new point
+        // before switching to intervals. Keep that decision independent of
+        // how many other rays survived in this packet.
+        let keep_sphere = ray.phase == Phase::Sphere;
+        *hits.get_mut(job.slot).ok_or(PictureError::Unbounded)? = trace_from(
             t,
             cam,
-            (job.origin, job.dir),
-            at[i],
+            job,
+            ray.at,
             job.t1,
-            start_len,
-            steps[i],
+            ray.init_len,
+            ray.steps,
             keep_sphere,
             if keep_sphere { rounds } else { 0 },
-            if keep_sphere { prev_d[i] } else { f64::INFINITY },
+            if keep_sphere { ray.prev_d } else { f64::INFINITY },
             fraction,
             most_steps,
             sc,
             stats,
             false,
-        )
-        .map_err(|most| PictureError::TooManySteps { x: job.x, y: job.y, most })?;
+        )?;
     }
     Ok(())
 }
 
 /// Shade a hit (or miss) for a single-sample pixel.
-#[allow(clippy::too_many_arguments)]
 fn shade_single_pixel(
     full_tape: &Tape<'_>,
     trace_tape: &Tape<'_>,
@@ -1186,38 +1336,41 @@ fn shade_single_pixel(
     hit: Option<f64>,
     sc: &mut Scratch<'_>,
     stats: &mut PictureStats,
-) -> ([u8; 4], f64) {
+) -> Result<([u8; 4], f64), PictureError> {
     let Some(at) = hit else {
-        return (o.background, f64::INFINITY);
+        return Ok((o.background, f64::INFINITY));
     };
     stats.hits += 1;
     let p = origin + dir * at;
     let px = match (o.mode, o.shading) {
         (RenderMode::Shaded, Shading::Classic) => {
             stats.grads += 1;
-            let (_, g) = eval_grad(trace_tape, p, sc);
+            let (_, g) = eval_grad(trace_tape, p, sc)?;
             let n = g.normalized().unwrap_or(dir * -1.0);
             shade_classic_u8(ctx, o.colour, n)
         }
-        (RenderMode::Depth, _) => {
-            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, Vec3::new(0.0, 0.0, 1.0), 0.0, sc, stats);
+        (RenderMode::Depth, Shading::Classic | Shading::Studio(_) | Shading::Pbr(_)) => {
+            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, Vec3::new(0.0, 0.0, 1.0), 0.0, sc, stats)?;
             resolve_samples(sample, 1.0, false)
         }
-        _ => {
+        (RenderMode::Shaded, Shading::Studio(_) | Shading::Pbr(_))
+        | (
+            RenderMode::Normals | RenderMode::Matcap | RenderMode::Zebra(_),
+            Shading::Classic | Shading::Studio(_) | Shading::Pbr(_),
+        ) => {
             stats.grads += 1;
-            let (_, g) = eval_grad(trace_tape, p, sc);
+            let (_, g) = eval_grad(trace_tape, p, sc)?;
             let n = g.normalized().unwrap_or(dir * -1.0);
             let eps = cam.tolerance_at(at, o.pixel_fraction);
-            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats);
+            let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)?;
             resolve_samples(sample, 1.0, ctx.linear_blend)
         }
     };
-    (px, at)
+    Ok((px, at))
 }
 
 /// Trace all pixels inside a tile `[x0, x1) × [y0, y1)` using 8-wide coherent ray packets
 /// against `tile_tape`, and `full_tape` for secondary shading queries (AO, soft shadows).
-#[allow(clippy::too_many_arguments)]
 fn render_tile_pixels(
     full_tape: &Tape<'_>,
     tile_tape: &Tape<'_>,
@@ -1235,7 +1388,9 @@ fn render_tile_pixels(
     stats: &mut PictureStats,
     point_step: bool,
 ) -> Result<(), PictureError> {
-    let w = cam.width as usize;
+    let w = idx(cam.width);
+    let offsets: &[(f64, f64)] = if o.supersample == 1 { &[(0.5, 0.5)] } else { &RGSS_2X2 };
+    let batch = u32::try_from(PACKET / offsets.len())?;
     let dummy_job = RayJob {
         origin: Vec3::new(0.0, 0.0, 0.0),
         dir: Vec3::new(0.0, 0.0, 1.0),
@@ -1246,114 +1401,71 @@ fn render_tile_pixels(
         slot: 0,
     };
 
-    if o.supersample == 1 {
-        let mut origins = [Vec3::new(0.0, 0.0, 0.0); PACKET];
-        let mut dirs = [Vec3::new(0.0, 0.0, 1.0); PACKET];
-        let mut jobs = [dummy_job; PACKET];
-        for y in y0..y1 {
-            let row = y as usize * w;
-            let mut x = x0;
-            while x < x1 {
-                let chunk = ((x1 - x) as usize).min(PACKET);
-                let mut job_n = 0usize;
-                let mut hits = [None; PACKET];
-                for k in 0..chunk {
-                    let px_x = x + k as u32;
-                    stats.rays += 1;
-                    let (origin, dir) = cam.ray(px_x, y);
-                    origins[k] = origin;
-                    dirs[k] = dir;
-                    if let Some((t0, t1)) = slab(bounds, origin, dir) {
-                        jobs[job_n] = RayJob { origin, dir, t0, t1, x: px_x, y, slot: k };
-                        job_n += 1;
-                    }
-                }
-                if job_n > 0 {
-                    trace_packet(tile_tape, cam, &jobs[..job_n], o.pixel_fraction, o.most_steps, sc, stats, point_step, &mut hits)?;
-                }
-                for k in 0..chunk {
-                    let (px, d) = shade_single_pixel(full_tape, tile_tape, cam, ctx, o, origins[k], dirs[k], hits[k], sc, stats);
-                    let idx = row + (x as usize + k);
-                    depth[idx] = d;
-                    let off = idx * 4;
-                    rgba[off] = px[0];
-                    rgba[off + 1] = px[1];
-                    rgba[off + 2] = px[2];
-                    rgba[off + 3] = px[3];
-                }
-                x += chunk as u32;
-            }
-        }
-        return Ok(());
-    }
-
-    // 2×2 deterministic RGSS: batch 2 pixels (8 subpixel rays) per `Lanes::Eight` packet!
     let miss = ctx.miss_sample();
-    let mut origins = [Vec3::new(0.0, 0.0, 0.0); PACKET];
-    let mut dirs = [Vec3::new(0.0, 0.0, 1.0); PACKET];
+    let mut rays = [(dummy_job.origin, dummy_job.dir); PACKET];
     let mut jobs = [dummy_job; PACKET];
     for y in y0..y1 {
-        let row = y as usize * w;
+        let row = idx(y) * w;
         let mut x = x0;
         while x < x1 {
-            let px_chunk = ((x1 - x) as usize).min(2);
+            let end = x.saturating_add(batch).min(x1);
             let mut job_n = 0usize;
             let mut hits = [None; PACKET];
-            for p_idx in 0..px_chunk {
-                let px_x = x + p_idx as u32;
-                for (s_idx, (ox, oy)) in RGSS_2X2.iter().enumerate() {
-                    let slot = p_idx * 4 + s_idx;
+            let mut ray_slots = rays.iter_mut().enumerate();
+            for px_x in x..end {
+                for &(ox, oy) in offsets {
+                    let (slot, ray) = ray_slots.next().ok_or(PictureError::Unbounded)?;
                     stats.rays += 1;
-                    let (origin, dir) = cam.ray_at(f64::from(px_x) + *ox, f64::from(y) + *oy);
-                    origins[slot] = origin;
-                    dirs[slot] = dir;
+                    let (origin, dir) = cam.ray_at(f64::from(px_x) + ox, f64::from(y) + oy);
+                    *ray = (origin, dir);
                     if let Some((t0, t1)) = slab(bounds, origin, dir) {
-                        jobs[job_n] = RayJob { origin, dir, t0, t1, x: px_x, y, slot };
+                        *jobs.get_mut(job_n).ok_or(PictureError::Unbounded)? = RayJob { origin, dir, t0, t1, x: px_x, y, slot };
                         job_n += 1;
                     }
                 }
             }
             if job_n > 0 {
-                trace_packet(tile_tape, cam, &jobs[..job_n], o.pixel_fraction, o.most_steps, sc, stats, point_step, &mut hits)?;
+                let queued = jobs.get(..job_n).ok_or(PictureError::Unbounded)?;
+                trace_packet(tile_tape, cam, queued, o.pixel_fraction, o.most_steps, sc, stats, point_step, &mut hits)?;
             }
-            for p_idx in 0..px_chunk {
-                let mut sum = [0.0f64; 4];
-                let mut min_depth = f64::INFINITY;
-                for s_idx in 0..4 {
-                    let slot = p_idx * 4 + s_idx;
-                    let sample = match hits[slot] {
-                        None => miss,
-                        Some(at) => {
-                            stats.hits += 1;
-                            min_depth = min_depth.min(at);
-                            let origin = origins[slot];
-                            let dir = dirs[slot];
-                            let p = origin + dir * at;
-                            let n = if o.mode == RenderMode::Depth {
-                                Vec3::new(0.0, 0.0, 1.0)
-                            } else {
-                                stats.grads += 1;
-                                let (_, g) = eval_grad(tile_tape, p, sc);
-                                g.normalized().unwrap_or(dir * -1.0)
-                            };
-                            let eps = cam.tolerance_at(at, o.pixel_fraction);
-                            shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)
-                        }
-                    };
-                    for c in 0..4 {
-                        sum[c] += sample[c];
+            let mut samples = rays.iter().copied().zip(hits);
+            for px_x in x..end {
+                let (px, d) = if o.supersample == 1 {
+                    let ((origin, dir), hit) = samples.next().ok_or(PictureError::Unbounded)?;
+                    shade_single_pixel(full_tape, tile_tape, cam, ctx, o, origin, dir, hit, sc, stats)?
+                } else {
+                    let mut sum = [0.0f64; 4];
+                    let mut min_depth = f64::INFINITY;
+                    for _ in offsets {
+                        let ((origin, dir), hit) = samples.next().ok_or(PictureError::Unbounded)?;
+                        let sample = match hit {
+                            None => miss,
+                            Some(at) => {
+                                stats.hits += 1;
+                                min_depth = min_depth.min(at);
+                                let p = origin + dir * at;
+                                let n = if o.mode == RenderMode::Depth {
+                                    Vec3::new(0.0, 0.0, 1.0)
+                                } else {
+                                    stats.grads += 1;
+                                    let (_, g) = eval_grad(tile_tape, p, sc)?;
+                                    g.normalized().unwrap_or(dir * -1.0)
+                                };
+                                let eps = cam.tolerance_at(at, o.pixel_fraction);
+                                shade_hit_sample(full_tape, cam, ctx, o, p, dir, n, eps, sc, stats)?
+                            }
+                        };
+                        shade::accumulate(&mut sum, sample);
                     }
-                }
-                let px = resolve_samples(sum, 0.25, ctx.linear_blend);
-                let idx = row + (x as usize + p_idx);
-                depth[idx] = min_depth;
-                let off = idx * 4;
-                rgba[off] = px[0];
-                rgba[off + 1] = px[1];
-                rgba[off + 2] = px[2];
-                rgba[off + 3] = px[3];
+                    let px = if min_depth.is_finite() { resolve_samples(sum, 0.25, ctx.linear_blend) } else { o.background };
+                    (px, min_depth)
+                };
+                let pixel = row + idx(px_x);
+                *depth.get_mut(pixel).ok_or(PictureError::Unbounded)? = d;
+                let off = pixel * 4;
+                rgba.get_mut(off..off + 4).ok_or(PictureError::Unbounded)?.copy_from_slice(&px);
             }
-            x += px_chunk as u32;
+            x = end;
         }
     }
     Ok(())
@@ -1361,7 +1473,6 @@ fn render_tile_pixels(
 
 /// Render a single fine tile `[x0, x1) × [y0, y1)`, culling via frustum AABB + `eval_box` and
 /// simplifying `parent_tape` over the tile box when choices are decided.
-#[allow(clippy::too_many_arguments)]
 fn render_fine_tile(
     full_tape: &Tape<'_>,
     parent_tape: &Tape<'_>,
@@ -1394,8 +1505,8 @@ fn render_fine_tile(
         return Ok(());
     };
 
-    stats.boxes += 1;
-    let (iv, choices) = eval_box(parent_tape, &tile_box, sc);
+    stats.boxes = stats.boxes.saturating_add(1);
+    let (iv, choices) = eval_box_with(parent_tape, &tile_box, sc, NoPlant)?;
     if iv.lo() > 0.0 {
         stats.tiles_culled += 1;
         stats.rays += tile_pixels * spp;
@@ -1403,13 +1514,9 @@ fn render_fine_tile(
     }
 
     let simplified = if parent_tape.sites() > 0 && parent_tape.len() >= MIN_SIMPLIFY_INSTRS && tile_pixels >= 4 && choices.decided() > 0 {
-        match simplify(parent_tape, choices, o.scratch) {
-            Ok(small) => {
-                stats.tiles_simplified += 1;
-                Some(small)
-            }
-            Err(_) => None,
-        }
+        let small = simplify(parent_tape, choices, o.scratch).map_err(PictureError::Simplify)?;
+        stats.tiles_simplified += 1;
+        Some(small)
     } else {
         None
     };
@@ -1427,10 +1534,9 @@ fn render_core<'a>(
     tiled: bool,
 ) -> Result<Picture<'a>, PictureError> {
     let cam = Camera::new(&view)?;
+    let n = frame_pixels(view.width, view.height, o.most_pixels)?;
+    validate_shading(o.mode, o.shading)?;
     let pixels = u64::from(view.width) * u64::from(view.height);
-    if pixels > o.most_pixels {
-        return Err(PictureError::TooManyPixels { pixels, most: o.most_pixels });
-    }
     if !(o.pixel_fraction > 0.0 && o.pixel_fraction.is_finite()) {
         return Err(PictureError::BadFraction { fraction: o.pixel_fraction });
     }
@@ -1439,57 +1545,54 @@ fn render_core<'a>(
     }
     let b = t.aabb();
     let finite = b.lo.to_array().iter().chain(b.hi.to_array().iter()).all(|x| x.is_finite());
-    if !b.is_empty() && !finite {
+    if !b.is_empty() && (!finite || !(b.hi - b.lo).length().is_finite()) {
         return Err(PictureError::Unbounded);
     }
 
-    // Below `most_pixels`, itself below 2^64; a picture that fits in memory fits in `usize`.
-    let n = pixels as usize;
-    let mut rgba: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, o.alloc)?;
-    let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n, o.alloc)?;
-    for _ in 0..n {
-        depth.try_push(f64::INFINITY).map_err(|r| r.why)?;
-        for c in o.background {
-            rgba.try_push(c).map_err(|r| r.why)?;
+    let mut picture = Picture::reserve(view.width, view.height, n, o.alloc)?;
+    let PictureBuffers { pixels: rgba, depth } = &mut picture.buffers.0;
+    with alloc = o.alloc {
+        depth.try_resize(n, f64::INFINITY)?;
+        for _ in 0..n {
+            rgba.try_extend_from_slice(&o.background)?;
         }
     }
 
-    let mut stats = PictureStats::default();
+    let stats = &mut picture.stats;
     let spp = u64::from(o.supersample) * u64::from(o.supersample);
+    let fine_tiles = |span: u32| u64::from(span / TILE + u32::from(span % TILE != 0));
     if b.is_empty() {
         stats.rays = pixels * spp;
         if tiled {
-            let tx = u64::from(view.width.div_ceil(TILE));
-            let ty = u64::from(view.height.div_ceil(TILE));
-            stats.tiles_culled = tx * ty;
+            stats.tiles_culled = fine_tiles(view.width) * fine_tiles(view.height);
         }
-        return Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats });
+        return Ok(picture);
     }
 
     let ctx = ShadeContext::new(&cam, b, &o);
     let mut sc = Scratch::new(o.scratch);
 
     if !tiled {
-        render_tile_pixels(t, t, &b, &cam, &ctx, &o, 0, 0, view.width, view.height, &mut rgba, &mut depth, &mut sc, &mut stats, point_step)?;
-        return Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats });
+        render_tile_pixels(t, t, &b, &cam, &ctx, &o, 0, 0, view.width, view.height, rgba, depth, &mut sc, stats, point_step)?;
+        return Ok(picture);
     }
 
     let b_pad = pad_bounds(&b, cam.eye);
     let mut my0 = 0u32;
     while my0 < view.height {
-        let my1 = (my0 + MACRO_TILE).min(view.height);
+        let my1 = my0.saturating_add(MACRO_TILE).min(view.height);
         let mut mx0 = 0u32;
         while mx0 < view.width {
-            let mx1 = (mx0 + MACRO_TILE).min(view.width);
+            let mx1 = mx0.saturating_add(MACRO_TILE).min(view.width);
             let single_fine = (mx1 - mx0) <= TILE && (my1 - my0) <= TILE;
             if single_fine {
-                render_fine_tile(t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, &mut rgba, &mut depth, &mut sc, &mut stats, point_step)?;
+                render_fine_tile(t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, rgba, depth, &mut sc, stats, point_step)?;
                 mx0 = mx1;
                 continue;
             }
 
-            let fine_x = u64::from((mx1 - mx0).div_ceil(TILE));
-            let fine_y = u64::from((my1 - my0).div_ceil(TILE));
+            let fine_x = fine_tiles(mx1 - mx0);
+            let fine_y = fine_tiles(my1 - my0);
             let macro_pixels = u64::from(mx1 - mx0) * u64::from(my1 - my0);
 
             let Some(macro_box) = tile_frustum_aabb(&cam, mx0, my0, mx1, my1, &b_pad) else {
@@ -1499,8 +1602,8 @@ fn render_core<'a>(
                 continue;
             };
 
-            stats.boxes += 1;
-            let (iv, choices) = eval_box(t, &macro_box, &mut sc);
+            stats.boxes = stats.boxes.saturating_add(1);
+            let (iv, choices) = eval_box_with(t, &macro_box, &mut sc, NoPlant)?;
             if iv.lo() > 0.0 {
                 stats.tiles_culled += fine_x * fine_y;
                 stats.rays += macro_pixels * spp;
@@ -1509,13 +1612,9 @@ fn render_core<'a>(
             }
 
             let macro_simplified = if t.sites() > 0 && t.len() >= MIN_SIMPLIFY_INSTRS && choices.decided() > 0 {
-                match simplify(t, choices, o.scratch) {
-                    Ok(small) => {
-                        stats.tiles_simplified += 1;
-                        Some(small)
-                    }
-                    Err(_) => None,
-                }
+                let small = simplify(t, choices, o.scratch).map_err(PictureError::Simplify)?;
+                stats.tiles_simplified += 1;
+                Some(small)
             } else {
                 None
             };
@@ -1523,10 +1622,10 @@ fn render_core<'a>(
 
             let mut ty0 = my0;
             while ty0 < my1 {
-                let ty1 = (ty0 + TILE).min(my1);
+                let ty1 = ty0.saturating_add(TILE).min(my1);
                 let mut tx0 = mx0;
                 while tx0 < mx1 {
-                    let tx1 = (tx0 + TILE).min(mx1);
+                    let tx1 = tx0.saturating_add(TILE).min(mx1);
                     render_fine_tile(
                         t,
                         macro_tape,
@@ -1540,10 +1639,10 @@ fn render_core<'a>(
                         ty0,
                         tx1,
                         ty1,
-                        &mut rgba,
-                        &mut depth,
+                        rgba,
+                        depth,
                         &mut sc,
-                        &mut stats,
+                        stats,
                         point_step,
                     )?;
                     tx0 = tx1;
@@ -1556,7 +1655,7 @@ fn render_core<'a>(
         my0 = my1;
     }
 
-    Ok(Picture { width: view.width, height: view.height, pixels: rgba, depth, stats })
+    Ok(picture)
 }
 
 /// The picture of `t`'s solid from `view`.

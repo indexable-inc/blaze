@@ -20,6 +20,8 @@ pub enum DbError {
     CorruptSuperblock { lba: u64, reason: &'static str },
     /// A B+Tree, bitmap, or catalog page failed magic, trailer, LBA, or BLAKE3 verification.
     CorruptPage { page: u64, reason: &'static str },
+    /// The physical page belongs to a different generation than the referencing parent.
+    CorruptGeneration { page: u64, expected: u64, actual: u64 },
     /// A packed row (`BZRW01`) or sortable key failed structural decoding.
     CorruptRecord { reason: &'static str },
     /// The persistent catalog failed structural decoding.
@@ -36,6 +38,16 @@ pub enum DbError {
     TransactionAlreadyActive,
     /// `commit_tx` or `rollback_tx` called with no active transaction.
     NoActiveTransaction,
+    /// The transaction is durable. Only reclamation of superseded pages failed.
+    CommittedWithTrimError { txg: u64, source: StorageError },
+    /// A prepared transaction must finish publication before this operation can run.
+    CommitInProgress,
+    /// `step_commit_phase` called on an active transaction before `prepare_commit`.
+    CommitNotPrepared,
+    /// A superblock write or sync had an ambiguous outcome. Reopen to recover the generation.
+    ReopenRequired,
+    /// Storage driver reported fewer completed batch writes than submitted.
+    ShortBatchWrite { expected: usize, completed: u16 },
     /// Encoded B+Tree key exceeded the single-page maximum.
     KeyTooLarge { len: usize, max: usize },
     /// Encoded B+Tree value exceeded the single-page maximum.
@@ -76,14 +88,26 @@ pub enum DbError {
     DivisionByZero,
     /// Checked signed integer arithmetic overflow during SQL expression evaluation.
     IntegerOverflow,
+    /// A value is outside the range of its destination integer type.
+    IntegerConversion(core::num::TryFromIntError),
     /// Explicit `CAST(x AS type)` could not convert the runtime value losslessly/validly.
     InvalidCast { from: Storage, to: Storage },
     /// Non-finite floating-point value (`NaN` or infinity where disallowed).
     NonFiniteReal,
     /// Negative `LIMIT` or `OFFSET` value.
     LimitNegative { value: i64 },
-    /// Explicit allocator refused memory allocation.
-    AllocFailed,
+    /// The requested layout or capacity could not be allocated.
+    AllocFailed(AllocFailure),
+    /// Formatting a SQL scalar as text failed.
+    Format(fmt::Error),
+    /// Invalid UTF-8 with its position within the encoded field.
+    InvalidUtf8 { field: &'static str, source: core::str::Utf8Error },
+    /// A SQL blob could not be converted to text.
+    BlobUtf8(core::str::Utf8Error),
+    /// SQL text could not be converted to an integer.
+    ParseInteger(core::num::IntErrorKind),
+    /// SQL text was empty or was not a floating-point literal.
+    ParseReal { empty: bool },
 }
 
 impl From<StorageError> for DbError {
@@ -95,8 +119,26 @@ impl From<StorageError> for DbError {
 
 impl From<AllocFailure> for DbError {
     #[inline]
-    fn from(_: AllocFailure) -> Self {
-        DbError::AllocFailed
+    fn from(source: AllocFailure) -> Self {
+        DbError::AllocFailed(source)
+    }
+}
+
+impl<T> From<blaze_own::Refused<T>> for DbError {
+    fn from(refused: blaze_own::Refused<T>) -> Self {
+        DbError::AllocFailed(refused.why)
+    }
+}
+
+impl From<core::num::TryFromIntError> for DbError {
+    fn from(source: core::num::TryFromIntError) -> Self {
+        DbError::IntegerConversion(source)
+    }
+}
+
+impl From<fmt::Error> for DbError {
+    fn from(source: fmt::Error) -> Self {
+        DbError::Format(source)
     }
 }
 
@@ -160,6 +202,9 @@ impl fmt::Display for DbError {
             DbError::CorruptPage { page, reason } => {
                 write!(f, "corrupt page at LBA {page}: {reason}")
             }
+            DbError::CorruptGeneration { page, expected, actual } => {
+                write!(f, "corrupt page at LBA {page}: expected generation {expected}, actual {actual}")
+            }
             DbError::CorruptRecord { reason } => write!(f, "corrupt record: {reason}"),
             DbError::CorruptCatalog { reason } => write!(f, "corrupt catalog: {reason}"),
             DbError::PageOutOfRange { page, capacity } => {
@@ -174,6 +219,16 @@ impl fmt::Display for DbError {
             DbError::ReadOnlyVolume => f.write_str("cannot mutate read-only database volume"),
             DbError::TransactionAlreadyActive => f.write_str("transaction already active"),
             DbError::NoActiveTransaction => f.write_str("no active transaction"),
+            DbError::CommittedWithTrimError { txg, source } => {
+                write!(f, "generation {txg} committed, but trimming retired pages failed: ")?;
+                fmt_storage_error(source, f)
+            }
+            DbError::CommitInProgress => f.write_str("commit in progress"),
+            DbError::CommitNotPrepared => f.write_str("commit not prepared"),
+            DbError::ReopenRequired => f.write_str("commit outcome unknown, reopen the database"),
+            DbError::ShortBatchWrite { expected, completed } => {
+                write!(f, "short storage batch write ({completed} of {expected} blocks completed)")
+            }
             DbError::KeyTooLarge { len, max } => {
                 write!(f, "encoded key too large ({len} bytes, max {max})")
             }
@@ -212,6 +267,7 @@ impl fmt::Display for DbError {
             }
             DbError::DivisionByZero => f.write_str("division by zero"),
             DbError::IntegerOverflow => f.write_str("signed integer overflow"),
+            DbError::IntegerConversion(source) => write!(f, "integer conversion failed: {source}"),
             DbError::InvalidCast { from, to } => {
                 write!(f, "invalid SQL CAST from {from:?} to {to:?}")
             }
@@ -219,7 +275,13 @@ impl fmt::Display for DbError {
             DbError::LimitNegative { value } => {
                 write!(f, "negative LIMIT/OFFSET value: {value}")
             }
-            DbError::AllocFailed => f.write_str("allocator refused memory allocation"),
+            DbError::AllocFailed(source) => fmt::Display::fmt(&source, f),
+            DbError::Format(source) => write!(f, "SQL scalar formatting failed: {source}"),
+            DbError::InvalidUtf8 { field, source } => write!(f, "invalid UTF-8 in {field}: {source}"),
+            DbError::BlobUtf8(source) => write!(f, "cannot cast blob to text: {source}"),
+            DbError::ParseInteger(kind) => write!(f, "cannot cast text to integer: {kind:?}"),
+            DbError::ParseReal { empty: true } => f.write_str("cannot cast empty text to real"),
+            DbError::ParseReal { empty: false } => f.write_str("invalid real literal"),
         }
     }
 }
@@ -230,4 +292,20 @@ impl fmt::Debug for DbError {
     }
 }
 
-impl core::error::Error for DbError {}
+impl core::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::AllocFailed(source) = self {
+            return Some(source);
+        }
+        if let Self::Format(source) = self {
+            return Some(source);
+        }
+        if let Self::IntegerConversion(source) = self {
+            return Some(source);
+        }
+        if let Self::InvalidUtf8 { source, .. } | Self::BlobUtf8(source) = self {
+            return Some(source);
+        }
+        None
+    }
+}

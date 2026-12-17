@@ -310,6 +310,16 @@ pub(crate) enum Ends {
     Watch,
 }
 
+impl Ends {
+    fn is_terminal(self, done: &Done) -> bool {
+        match self {
+            Self::Once => true,
+            Self::Stream => matches!(done, Done::Unlistened | Done::Failed(_)),
+            Self::Watch => matches!(done, Done::Unwatched | Done::Failed(_)),
+        }
+    }
+}
+
 /// Everything behind one [`Io`].
 struct World {
     driver: Backend,
@@ -448,101 +458,108 @@ impl Escape {
     }
 }
 
-/// The table of what a host offers, one flag a root capability, and what is made from it.
-macro_rules! offers {
-    ($($(#[$doc:meta])* $name:ident,)*) => {
-        /// Which capabilities a host offers: a table fixed when the [`Io`] is made, never
-        /// discovered by an op failing halfway through (docs/plan/design/std.md, "When a
-                /// capability is missing"). One flag a root capability; a small `Copy` value.
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub struct Offers {
-            $($(#[$doc])* pub $name: bool,)*
-        }
-
-        impl Offers {
-            /// Every capability.
-            pub const ALL: Offers = Offers { $($name: true,)* };
-
-            /// None: a host that hands its program nothing but its context.
-            pub const NONE: Offers = Offers { $($name: false,)* };
-
-            /// Each capability's name, as its flag is called, in the order of
-            /// [`Offers::bits`].
-            pub const NAMES: &'static [&'static str] = &[$(stringify!($name),)*];
-
-            /// The table as bits, the capability at `at` of [`Offers::NAMES`] being bit `at`.
-            pub fn bits(self) -> u64 {
-                let flags = [$(self.$name,)*];
-                flags.iter().enumerate().fold(0, |bits, (at, on)| bits | (u64::from(*on) << at))
-            }
-
-            /// The table `bits` spell, as [`Offers::bits`] gives them; bits past the last
-            /// capability say nothing.
-            pub fn from_bits(bits: u64) -> Offers {
-                let mut flags = (0..u64::BITS).map(|at| bits & (1 << at) != 0);
-                Offers { $($name: flags.next().unwrap_or(false),)* }
-            }
-
-            /// Whether the capability called `name` is offered; `None` for a name that is no
-            /// capability's.
-            pub fn offers(self, name: &str) -> Option<bool> {
-                match name {
-                    $(stringify!($name) => Some(self.$name),)*
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-offers! {
-    fs,
-    net,
-    env,
-    args,
-    clock,
-    rng,
-    mem,
-    host,
+/// Capabilities fixed when the host creates an [`Io`]. Each flag names a root capability.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Offers {
+    pub fs: bool,
+    pub net: bool,
+    pub env: bool,
+    pub args: bool,
+    pub clock: bool,
+    pub rng: bool,
+    pub mem: bool,
+    pub host: bool,
     /// The terminal as a device ([`Io::term`]).
-    term,
+    pub term: bool,
     /// The keychain ([`Io::keys`]).
-    keys,
+    pub keys: bool,
     /// The machine's trust anchors ([`Io::roots`]).
-    roots,
-    locale,
-    user,
+    pub roots: bool,
+    pub locale: bool,
+    pub user: bool,
     /// Other processes ([`crate::host::Host::procs`]).
-    procs,
+    pub procs: bool,
     /// Executable memory and native modules ([`Io::code`]).
-    code,
-    windows,
-    automation,
-    opener,
-    power,
+    pub code: bool,
+    pub windows: bool,
+    pub automation: bool,
+    pub opener: bool,
+    pub power: bool,
     /// Sound, and playing it ([`Io::audio`]).
-    audio,
+    pub audio: bool,
     /// Recording sound ([`crate::audio::Audio::input`]).
-    audio_in,
-    camera,
-    screen,
-    location,
-    bluetooth,
-    usb,
-    serial,
-    clipboard,
-    notify,
+    pub audio_in: bool,
+    pub camera: bool,
+    pub screen: bool,
+    pub location: bool,
+    pub bluetooth: bool,
+    pub usb: bool,
+    pub serial: bool,
+    pub clipboard: bool,
+    pub notify: bool,
     /// Requests the host makes for the program ([`Io::http`]).
-    http,
+    pub http: bool,
     /// Streams the host carries for the program ([`Io::streams`]).
-    streams,
+    pub streams: bool,
     /// Standard output ([`Io::out`]).
-    out,
+    pub out: bool,
     /// Standard error ([`Io::err`]).
-    err,
+    pub err: bool,
 }
 
 impl Offers {
+    /// Every capability.
+    pub const ALL: Offers = Self::from_flags([true; Self::NAMES.len()]);
+
+    /// A host that hands its program nothing but its context.
+    pub const NONE: Offers = Self::from_flags([false; Self::NAMES.len()]);
+
+    /// Capability names in wire order. The first name denotes the low bit.
+    pub const NAMES: &'static [&'static str] = &[
+        "fs", "net", "env", "args", "clock", "rng", "mem", "host", "term", "keys", "roots", "locale", "user",
+        "procs", "code", "windows", "automation", "opener", "power", "audio", "audio_in", "camera", "screen",
+        "location", "bluetooth", "usb", "serial", "clipboard", "notify", "http", "streams", "out", "err",
+    ];
+
+    fn flags(self) -> [bool; Self::NAMES.len()] {
+        [
+            self.fs, self.net, self.env, self.args, self.clock, self.rng, self.mem, self.host, self.term,
+            self.keys, self.roots, self.locale, self.user, self.procs, self.code, self.windows, self.automation,
+            self.opener, self.power, self.audio, self.audio_in, self.camera, self.screen, self.location,
+            self.bluetooth, self.usb, self.serial, self.clipboard, self.notify, self.http, self.streams, self.out,
+            self.err,
+        ]
+    }
+
+    const fn from_flags(flags: [bool; Self::NAMES.len()]) -> Self {
+        let [
+            fs, net, env, args, clock, rng, mem, host, term, keys, roots, locale, user, procs, code, windows,
+            automation, opener, power, audio, audio_in, camera, screen, location, bluetooth, usb, serial,
+            clipboard, notify, http, streams, out, err,
+        ] = flags;
+        Self {
+            fs, net, env, args, clock, rng, mem, host, term, keys, roots, locale, user, procs, code, windows,
+            automation, opener, power, audio, audio_in, camera, screen, location, bluetooth, usb, serial,
+            clipboard, notify, http, streams, out, err,
+        }
+    }
+
+    /// One bit per capability in [`Offers::NAMES`] order.
+    pub fn bits(self) -> u64 {
+        self.flags().iter().enumerate().fold(0, |bits, (at, on)| bits | (u64::from(*on) << at))
+    }
+
+    /// Decode [`Offers::bits`], ignoring bits past the last capability.
+    pub fn from_bits(bits: u64) -> Offers {
+        Self::from_flags(core::array::from_fn(|at| bits & (1 << at) != 0))
+    }
+
+    /// Whether the host offers `name`, or `None` for an unknown capability.
+    pub fn offers(self, name: &str) -> Option<bool> {
+        let at = Self::NAMES.iter().position(|&candidate| candidate == name)?;
+        self.flags().get(at).copied()
+    }
+
     /// What a native world can offer today: the capabilities blaze-core has effects for. The
     /// rest (see the module's doc) have a simulated provider only.
     pub const NATIVE: Offers = Offers {
@@ -982,29 +999,11 @@ impl World {
     }
 }
 
-macro_rules! require_capability {
-    ($get:ident, $need:ident, $ty:ident) => {
-        pub fn $need(&self) -> Result<$ty, Missing> {
-            self.$get().ok_or(Missing { capability: stringify!($get) })
-        }
-    };
-}
-
-// A simple capability wraps an Io handle only when its matching offer is present.
-macro_rules! io_capabilities {
-    ($($(#[$doc:meta])* $get:ident, $need:ident, $ty:ident;)*) => {
-        $(
-            $(#[$doc])*
-            pub fn $get(&self) -> Option<$ty> {
-                self.offered(|it| it.$get).then(|| $ty::new(self.clone()))
-            }
-
-            require_capability!($get, $need, $ty);
-        )*
-    };
-}
-
 impl Io {
+    fn capability<T>(&self, offered: fn(&Offers) -> bool, make: fn(Io) -> T) -> Option<T> {
+        self.offered(offered).then(|| make(self.clone()))
+    }
+
     /// The bounds this world was made with.
     #[blaze::nopanic]
     #[blaze::noalloc]
@@ -1022,7 +1021,7 @@ impl Io {
         match (&self.reach, &other.reach) {
             (Reach::Shared { world: a, .. }, Reach::Shared { world: b, .. }) => core::ptr::eq(&**a, &**b),
             (Reach::Hosted, Reach::Hosted) => true,
-            _ => false,
+            (Reach::Shared { .. }, Reach::Hosted) | (Reach::Hosted, Reach::Shared { .. }) => false,
         }
     }
 
@@ -1065,7 +1064,7 @@ impl Io {
 
     /// The file tree, if the host offers one.
     pub fn fs(&self) -> Option<Fs> {
-        self.offered(|it| it.fs).then(|| Fs::new(self.clone()))
+        self.capability(|it| it.fs, Fs::new)
     }
 
     /// The file tree, which `main` requires: [`Missing`] names it when the host has none.
@@ -1073,25 +1072,28 @@ impl Io {
         self.fs().ok_or(Missing { capability: "fs" })
     }
 
-    io_capabilities! {
-        /// The driver's clock, if the host offers one.
-        clock, need_clock, Clock;
+    /// The driver's clock, if the host offers one.
+    pub fn clock(&self) -> Option<Clock> {
+        self.capability(|it| it.clock, Clock::new)
+    }
+
+    pub fn need_clock(&self) -> Result<Clock, Missing> {
+        self.clock().ok_or(Missing { capability: "clock" })
     }
 
     /// A generator of its own, forked from the world's: seeded in the simulation. `None` when
     /// the host offers no randomness.
     pub fn rng(&self) -> Option<Rng> {
         self.offered(|it| it.rng).then(|| {
-            let seeded = self.world().lock().rng.is_some();
+            if let Some(rng) = &mut self.world().lock().rng {
+                return Rng::new(rng.next_u64());
+            }
             // The seed is one `Effect::Random` through the driver, drawn at the first ask and
             // kept: every later number is the generator's, so a run is replayed by its seed.
-            let seed = if seeded { None } else { Some(self.draw_seed()) };
+            // Draw outside the lock. Another caller may install the generator meanwhile.
+            let seed = self.draw_seed();
             let mut world = self.world().lock();
-            let rng = match (&mut world.rng, seed) {
-                (Some(rng), _) => rng,
-                (slot @ None, Some(seed)) => slot.insert(SplitMix64::new(seed)),
-                (None, None) => unreachable!("the generator was there under the lock, and nothing takes it away"),
-            };
+            let rng = world.rng.get_or_insert_with(|| SplitMix64::new(seed));
             Rng::new(rng.next_u64())
         })
     }
@@ -1113,7 +1115,9 @@ impl Io {
         }
     }
 
-    require_capability!(rng, need_rng, Rng);
+    pub fn need_rng(&self) -> Result<Rng, Missing> {
+        self.rng().ok_or(Missing { capability: "rng" })
+    }
 
     /// Every variable of the world's environment, if the host offers it; narrow it with
     /// [`Env::only`].
@@ -1129,7 +1133,9 @@ impl Io {
         })
     }
 
-    require_capability!(env, need_env, Env);
+    pub fn need_env(&self) -> Result<Env, Missing> {
+        self.env().ok_or(Missing { capability: "env" })
+    }
 
     /// The command line, if the host hands one over.
     pub fn args(&self) -> Option<Args> {
@@ -1144,13 +1150,26 @@ impl Io {
         })
     }
 
-    require_capability!(args, need_args, Args);
+    pub fn need_args(&self) -> Result<Args, Missing> {
+        self.args().ok_or(Missing { capability: "args" })
+    }
 
-    io_capabilities! {
-        /// The host's facts and its exit, if it offers them.
-        host, need_host, Host;
-        /// Named arenas against the memory budget, if the host offers them.
-        mem, need_mem, Mem;
+    /// The host's facts and its exit, if it offers them.
+    pub fn host(&self) -> Option<Host> {
+        self.capability(|it| it.host, Host::new)
+    }
+
+    pub fn need_host(&self) -> Result<Host, Missing> {
+        self.host().ok_or(Missing { capability: "host" })
+    }
+
+    /// Named arenas against the memory budget, if the host offers them.
+    pub fn mem(&self) -> Option<Mem> {
+        self.capability(|it| it.mem, Mem::new)
+    }
+
+    pub fn need_mem(&self) -> Result<Mem, Missing> {
+        self.mem().ok_or(Missing { capability: "mem" })
     }
 
     /// Standard output, if the host offers it.
@@ -1308,9 +1327,13 @@ impl Io {
         *ttys[at].get_or_insert_with(|| driver.tty(stream))
     }
 
-    io_capabilities! {
-        /// Sockets, if the host offers them (a wasm worker does not).
-        net, need_net, Net;
+    /// Sockets, if the host offers them (a wasm worker does not).
+    pub fn net(&self) -> Option<Net> {
+        self.capability(|it| it.net, Net::new)
+    }
+
+    pub fn need_net(&self) -> Result<Net, Missing> {
+        self.net().ok_or(Missing { capability: "net" })
     }
 
     /// The graphics device, if this world has one: a native macOS world does; the simulation
@@ -1326,11 +1349,22 @@ impl Io {
         self.gpu().ok_or(Missing { capability: "gpu" })
     }
 
-    io_capabilities! {
-        /// The terminal as a device, if the host offers one (the simulation does).
-        term, need_term, Term;
-        /// The keychain, if the host offers one (the simulation does).
-        keys, need_keys, Keys;
+    /// The terminal as a device, if the host offers one (the simulation does).
+    pub fn term(&self) -> Option<Term> {
+        self.capability(|it| it.term, Term::new)
+    }
+
+    pub fn need_term(&self) -> Result<Term, Missing> {
+        self.term().ok_or(Missing { capability: "term" })
+    }
+
+    /// The keychain, if the host offers one (the simulation does).
+    pub fn keys(&self) -> Option<Keys> {
+        self.capability(|it| it.keys, Keys::new)
+    }
+
+    pub fn need_keys(&self) -> Result<Keys, Missing> {
+        self.keys().ok_or(Missing { capability: "keys" })
     }
 
     /// The machine's trust anchors, if the host offers them (the simulation does); narrow
@@ -1344,7 +1378,9 @@ impl Io {
         Some(Roots::new(anchors, self.plant()))
     }
 
-    require_capability!(roots, need_roots, Roots);
+    pub fn need_roots(&self) -> Result<Roots, Missing> {
+        self.roots().ok_or(Missing { capability: "roots" })
+    }
 
     /// The machine's locale, as data, if the host offers it (the simulation does).
     pub fn locale(&self) -> Option<Locale> {
@@ -1355,7 +1391,9 @@ impl Io {
         self.script(|host| host.locale.clone())
     }
 
-    require_capability!(locale, need_locale, Locale);
+    pub fn need_locale(&self) -> Result<Locale, Missing> {
+        self.locale().ok_or(Missing { capability: "locale" })
+    }
 
     /// Who is running, if the host says (the simulation does).
     pub fn user(&self) -> Option<User> {
@@ -1367,37 +1405,134 @@ impl Io {
         Some(User::new(self.clone(), facts))
     }
 
-    require_capability!(user, need_user, User);
+    pub fn need_user(&self) -> Result<User, Missing> {
+        self.user().ok_or(Missing { capability: "user" })
+    }
 
-    io_capabilities! {
-        /// Making memory executable and loading native code, if the host offers it (the simulation does).
-        code, need_code, Code;
-        /// The program's windows, if the host offers them (the simulation does).
-        windows, need_windows, Window;
-        /// Driving other applications, if the host offers it (the simulation does).
-        automation, need_automation, Automation;
-        /// The user's default applications, if the host offers them (the simulation does).
-        opener, need_opener, Opener;
-        /// The machine's power, if the host offers it (the simulation does).
-        power, need_power, Power;
-        /// Sound, if the host offers it (the simulation does): playing, and recording where that is offered too.
-        audio, need_audio, Audio;
-        /// Cameras, if the host offers them (the simulation does).
-        camera, need_camera, Camera;
-        /// The screen's contents, if the host offers them (the simulation does).
-        screen, need_screen, Screen;
-        /// Where the machine is, if the host says (the simulation does).
-        location, need_location, Location;
-        /// Bluetooth, if the host offers it (the simulation does).
-        bluetooth, need_bluetooth, Bluetooth;
-        /// USB devices, if the host offers them (the simulation does).
-        usb, need_usb, Usb;
-        /// Serial ports, if the host offers them (the simulation does).
-        serial, need_serial, Serial;
-        /// The clipboard, if the host offers it (the simulation does).
-        clipboard, need_clipboard, Clipboard;
-        /// Notifications, if the host offers them (the simulation does).
-        notify, need_notify, Notify;
+    /// Making memory executable and loading native code, if the host offers it (the simulation does).
+    pub fn code(&self) -> Option<Code> {
+        self.capability(|it| it.code, Code::new)
+    }
+
+    pub fn need_code(&self) -> Result<Code, Missing> {
+        self.code().ok_or(Missing { capability: "code" })
+    }
+
+    /// The program's windows, if the host offers them (the simulation does).
+    pub fn windows(&self) -> Option<Window> {
+        self.capability(|it| it.windows, Window::new)
+    }
+
+    pub fn need_windows(&self) -> Result<Window, Missing> {
+        self.windows().ok_or(Missing { capability: "windows" })
+    }
+
+    /// Driving other applications, if the host offers it (the simulation does).
+    pub fn automation(&self) -> Option<Automation> {
+        self.capability(|it| it.automation, Automation::new)
+    }
+
+    pub fn need_automation(&self) -> Result<Automation, Missing> {
+        self.automation().ok_or(Missing { capability: "automation" })
+    }
+
+    /// The user's default applications, if the host offers them (the simulation does).
+    pub fn opener(&self) -> Option<Opener> {
+        self.capability(|it| it.opener, Opener::new)
+    }
+
+    pub fn need_opener(&self) -> Result<Opener, Missing> {
+        self.opener().ok_or(Missing { capability: "opener" })
+    }
+
+    /// The machine's power, if the host offers it (the simulation does).
+    pub fn power(&self) -> Option<Power> {
+        self.capability(|it| it.power, Power::new)
+    }
+
+    pub fn need_power(&self) -> Result<Power, Missing> {
+        self.power().ok_or(Missing { capability: "power" })
+    }
+
+    /// Sound, if the host offers it (the simulation does): playing, and recording where that is offered too.
+    pub fn audio(&self) -> Option<Audio> {
+        self.capability(|it| it.audio, Audio::new)
+    }
+
+    pub fn need_audio(&self) -> Result<Audio, Missing> {
+        self.audio().ok_or(Missing { capability: "audio" })
+    }
+
+    /// Cameras, if the host offers them (the simulation does).
+    pub fn camera(&self) -> Option<Camera> {
+        self.capability(|it| it.camera, Camera::new)
+    }
+
+    pub fn need_camera(&self) -> Result<Camera, Missing> {
+        self.camera().ok_or(Missing { capability: "camera" })
+    }
+
+    /// The screen's contents, if the host offers them (the simulation does).
+    pub fn screen(&self) -> Option<Screen> {
+        self.capability(|it| it.screen, Screen::new)
+    }
+
+    pub fn need_screen(&self) -> Result<Screen, Missing> {
+        self.screen().ok_or(Missing { capability: "screen" })
+    }
+
+    /// Where the machine is, if the host says (the simulation does).
+    pub fn location(&self) -> Option<Location> {
+        self.capability(|it| it.location, Location::new)
+    }
+
+    pub fn need_location(&self) -> Result<Location, Missing> {
+        self.location().ok_or(Missing { capability: "location" })
+    }
+
+    /// Bluetooth, if the host offers it (the simulation does).
+    pub fn bluetooth(&self) -> Option<Bluetooth> {
+        self.capability(|it| it.bluetooth, Bluetooth::new)
+    }
+
+    pub fn need_bluetooth(&self) -> Result<Bluetooth, Missing> {
+        self.bluetooth().ok_or(Missing { capability: "bluetooth" })
+    }
+
+    /// USB devices, if the host offers them (the simulation does).
+    pub fn usb(&self) -> Option<Usb> {
+        self.capability(|it| it.usb, Usb::new)
+    }
+
+    pub fn need_usb(&self) -> Result<Usb, Missing> {
+        self.usb().ok_or(Missing { capability: "usb" })
+    }
+
+    /// Serial ports, if the host offers them (the simulation does).
+    pub fn serial(&self) -> Option<Serial> {
+        self.capability(|it| it.serial, Serial::new)
+    }
+
+    pub fn need_serial(&self) -> Result<Serial, Missing> {
+        self.serial().ok_or(Missing { capability: "serial" })
+    }
+
+    /// The clipboard, if the host offers it (the simulation does).
+    pub fn clipboard(&self) -> Option<Clipboard> {
+        self.capability(|it| it.clipboard, Clipboard::new)
+    }
+
+    pub fn need_clipboard(&self) -> Result<Clipboard, Missing> {
+        self.clipboard().ok_or(Missing { capability: "clipboard" })
+    }
+
+    /// Notifications, if the host offers them (the simulation does).
+    pub fn notify(&self) -> Option<Notify> {
+        self.capability(|it| it.notify, Notify::new)
+    }
+
+    pub fn need_notify(&self) -> Result<Notify, Missing> {
+        self.notify().ok_or(Missing { capability: "notify" })
     }
 
     /// Requests the host makes for the program, if it offers that (a wasm worker's `fetch`;
@@ -1419,7 +1554,9 @@ impl Io {
         self.offered(|it| it.streams).then(|| Streams::host(self.clone()))
     }
 
-    require_capability!(streams, need_streams, Streams);
+    pub fn need_streams(&self) -> Result<Streams, Missing> {
+        self.streams().ok_or(Missing { capability: "streams" })
+    }
 
     /// `f` on the simulated host, for a test to script what its devices will say and read
     /// what was done to them, and for the capabilities it answers; `None` in a real world,
@@ -1746,16 +1883,36 @@ impl Io {
         self.lock_urgent().changed.get(name).copied().unwrap_or(0)
     }
 
+    /// A pinned-root worker bypasses effect submission. Invalidate earlier
+    /// flush proofs at dispatch just as a stamped whole-file write would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn stamp_native_publish(&self, name: &FileName, data: &[u8], synced: bool) {
+        let mut world = self.lock_urgent();
+        // Only a recorded trace needs an owned payload. The worker owns the
+        // real write, so stamp the operation without submitting it twice.
+        // alloc: a test's recorded bytes.
+        let bytes = if world.record { data.to_vec() } else { Vec::new() };
+        // clone: the stamped effect's file name, a refcount.
+        let file = name.clone();
+        drop(fast::stamp(&mut world, |tag| {
+            if synced {
+                Effect::Write { file, bytes, tag }
+            } else {
+                Effect::WriteUnsynced { file, bytes, tag }
+            }
+        }));
+    }
+
     /// A number no other call of this world was given: a tag's, taken for a name made beside
     /// another (a publish's temporary file).
     pub(crate) fn fresh(&self) -> u64 {
         let mut world = self.lock_urgent();
-        if let Some(slot) = self.peer_temp
-            && let Some(entry) = world.peer_temps.get_mut(slot)
-        {
-            let fresh = entry.0;
-            entry.0 += 1;
-            return fresh;
+        if let Some(slot) = self.peer_temp {
+            if let Some(entry) = world.peer_temps.get_mut(slot) {
+                let fresh = entry.0;
+                entry.0 += 1;
+                return fresh;
+            }
         }
         let fresh = world.next;
         world.next += 1;
@@ -1958,7 +2115,8 @@ impl Io {
     }
 
     /// Acquires the world lock for a poll up to `until`: if another thread is already blocked
-    /// inside `driver.poll` with a later deadline, wakes it so the shorter deadline is honoured.
+    /// inside `driver.poll` with a later deadline or buffered answers, wake it. Even an
+    /// equal-deadline waiter can have an answer buffered since its last look.
     fn lock_for_poll(&self, until: Deadline) -> LockGuard<'_, World> {
         let lock = self.world();
         if let Some(guard) = lock.try_lock() {
@@ -1974,7 +2132,9 @@ impl Io {
         pw.poll_waiters.fetch_add(1, Ordering::SeqCst);
         let _dec = DecWaiter(&pw.poll_waiters);
         pw.min_waiter_ns.fetch_min(my_ns, Ordering::SeqCst);
-        if pw.polling.load(Ordering::SeqCst) && my_ns < pw.poll_until_ns.load(Ordering::Acquire) {
+        if pw.polling.load(Ordering::SeqCst)
+            && (pw.buffered.load(Ordering::SeqCst) || my_ns < pw.poll_until_ns.load(Ordering::SeqCst))
+        {
             pw.wake();
         }
         let guard = lock.lock();
@@ -2014,6 +2174,8 @@ impl Io {
     ) -> PollStep<T> {
         let mut got_yields = 0u32;
         loop {
+            // Drop after the lock. Returning handles to the driver acquires it again.
+            let mut discarded = DiscardedHandles { io: self, handles: Vec::new() };
             let mut world = self.lock_for_poll(until);
             if let Some(found) = find(&mut world) {
                 return PollStep::Found(found);
@@ -2039,14 +2201,36 @@ impl Io {
                 if world.driver.in_flight() == 0 {
                     return PollStep::Polled(0);
                 }
-                let waiter_cap = pw.min_waiter_ns.swap(u64::MAX, Ordering::AcqRel);
-                let poll_until = if waiter_cap < deadline_ns(until) {
+                // Preserve waiting pollers' deadlines while any waiter is queued on `world`:
+                // only clear `min_waiter_ns` when `poll_waiters == 0` (restoring `prev` if a
+                // waiter raced in concurrently) so an early `driver.poll` return or urgent-waiter
+                // yield never discards another blocked poller's earlier deadline.
+                let waiter_cap: u64 = if pw.poll_waiters.load(Ordering::SeqCst) == 0 {
+                    let prev: u64 = pw.min_waiter_ns.swap(u64::MAX, Ordering::SeqCst);
+                    if prev < u64::MAX && pw.poll_waiters.load(Ordering::SeqCst) > 0 {
+                        pw.min_waiter_ns.fetch_min(prev, Ordering::SeqCst);
+                    }
+                    prev
+                } else {
+                    pw.min_waiter_ns.load(Ordering::SeqCst)
+                };
+                let mut poll_until: Deadline = if waiter_cap < deadline_ns(until) {
                     Deadline::at(Duration::from_nanos(waiter_cap))
                 } else {
                     until
                 };
-                pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::Release);
+                pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::SeqCst);
+                pw.buffered.store(!world.got.is_empty(), Ordering::SeqCst);
                 pw.polling.store(true, Ordering::SeqCst);
+                // Dekker re-check: any waiter that published an earlier deadline before
+                // `polling = true` is observed here; any waiter that publishes after observes
+                // `polling == true` and `poll_until_ns` and wakes the driver if its deadline is
+                // strictly earlier. Shrinking `poll_until_ns` monotonically preserves that invariant.
+                let late_cap: u64 = pw.min_waiter_ns.load(Ordering::SeqCst);
+                if late_cap < deadline_ns(poll_until) {
+                    poll_until = Deadline::at(Duration::from_nanos(late_cap));
+                    pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::SeqCst);
+                }
                 if pw.urgent_waiters.load(Ordering::SeqCst) > 0 {
                     pw.polling.store(false, Ordering::Release);
                     drop(world);
@@ -2056,6 +2240,12 @@ impl Io {
                     }
                     continue;
                 }
+                // Pair with lock_for_poll's publication before testing polling. A waiter
+                // that arrived before publication (or lost the handoff) cannot wake this
+                // poll. Still service the driver, but never sleep on a buffered answer.
+                if !world.got.is_empty() && pw.poll_waiters.load(Ordering::SeqCst) > 0 {
+                    poll_until = Deadline::PASSED;
+                }
                 let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
                 let moved = driver.poll(polled, poll_until);
                 pw.polling.store(false, Ordering::Release);
@@ -2063,7 +2253,7 @@ impl Io {
                     if let Some(disk) = disk.as_deref_mut() {
                         disk.completed(&completion);
                     }
-                    keep(got, abandoned, completion);
+                    keep(got, abandoned, completion, &mut discarded);
                 }
                 let found = find(&mut world);
                 let wake_others = moved > 0 || !world.got.is_empty();
@@ -2084,7 +2274,7 @@ impl Io {
                 if let Some(disk) = disk.as_deref_mut() {
                     disk.completed(&completion);
                 }
-                keep(got, abandoned, completion);
+                keep(got, abandoned, completion, &mut discarded);
             }
             if moved == 0 {
                 driver.idle_until(until);
@@ -2096,9 +2286,25 @@ impl Io {
         }
     }
 
-    /// The tag's waiter is gone: its completions are dropped as they arrive.
+    /// Drop buffered completions and discard future ones until the tag ends.
     pub(crate) fn forget(&self, tag: Tag, ends: Ends) {
-        self.lock_urgent().abandoned.push((tag, ends));
+        let mut discarded = DiscardedHandles { io: self, handles: Vec::new() };
+        let mut world = self.lock_urgent();
+        let World { got, abandoned, .. } = &mut *world;
+        let mut finished = false;
+        got.retain(|completion| {
+            if completion.tag != tag {
+                return true;
+            }
+            finished |= ends.is_terminal(&completion.done);
+            discarded.collect(completion.tag, &completion.done);
+            false
+        });
+        if finished {
+            abandoned.retain(|(id, _)| *id != tag);
+        } else if !abandoned.iter().any(|(id, _)| *id == tag) {
+            abandoned.push((tag, ends));
+        }
     }
 
     /// The next completion of `tag`, if one was polled: taken for its waiter.
@@ -2109,15 +2315,8 @@ impl Io {
     }
 
     /// The first already-polled completion matching any tag in `tags`, returning `(index, done)`.
-    pub(crate) fn take_any(&self, tags: &[Tag]) -> Option<(usize, Done)> {
-        let mut world = self.lock_urgent();
-        for (pos, item) in world.got.iter().enumerate() {
-            if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
-                let done = world.got.remove(pos).done;
-                return Some((idx, done));
-            }
-        }
-        None
+    pub(crate) fn take_any(&self, tags: &[(Tag, usize)]) -> Option<(usize, Done)> {
+        take_indexed(&mut self.lock_urgent(), tags)
     }
 
     /// Checks for an already-polled completion of `tag` and, only if none is waiting, runs one
@@ -2132,16 +2331,8 @@ impl Io {
 
     /// Checks for an already-polled completion matching any tag in `tags` and, only if none is
     /// waiting, runs one poll of the driver under the same world lock.
-    pub(crate) fn take_any_or_poll(&self, tags: &[Tag], until: Deadline) -> PollStep<(usize, Done)> {
-        self.poll_matching(until, |world| {
-            for (pos, item) in world.got.iter().enumerate() {
-                if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
-                    let done = world.got.remove(pos).done;
-                    return Some((idx, done));
-                }
-            }
-            None
-        })
+    pub(crate) fn take_any_or_poll(&self, tags: &[(Tag, usize)], until: Deadline) -> PollStep<(usize, Done)> {
+        self.poll_matching(until, |world| take_indexed(world, tags))
     }
 
     /// One poll of the driver, waiting at most until `until`: what it brought kept for each
@@ -2154,6 +2345,16 @@ impl Io {
             PollStep::Polled(moved) => moved,
         }
     }
+}
+
+/// Preserve completion order, and the first original position for repeated tags.
+fn take_indexed(world: &mut World, tags: &[(Tag, usize)]) -> Option<(usize, Done)> {
+    for (pos, item) in world.got.iter().enumerate() {
+        if let Ok(at) = tags.binary_search_by_key(&item.tag, |pair| pair.0) {
+            return Some((tags[at].1, world.got.remove(pos).done));
+        }
+    }
+    None
 }
 
 /// Outcome of one atomic check-or-poll step on an [`Io`] world.
@@ -2191,18 +2392,64 @@ fn deadline_ns(until: Deadline) -> u64 {
         .map_or(u64::MAX, |d| blaze_int::Int::saturate::<u64>(d.get().as_nanos()))
 }
 
+/// Driver handles have no Drop of their own. A stopped waiter never constructs
+/// the Conn, Datagrams or FileLock that would otherwise release them.
+enum DriverHandle {
+    Stream(blaze_core::Conn),
+    Datagram(blaze_core::Dgram),
+    Lock(Tag),
+}
+
+struct DiscardedHandles<'a> {
+    io: &'a Io,
+    handles: Vec<DriverHandle>,
+}
+
+impl DiscardedHandles<'_> {
+    fn collect(&mut self, tag: Tag, done: &Done) {
+        if let Done::Accepted { conn } | Done::Connected { conn } = done {
+            self.handles.push(DriverHandle::Stream(*conn));
+        } else if let Done::Bound { sock, .. } = done {
+            self.handles.push(DriverHandle::Datagram(*sock));
+        } else if let Done::Locked = done {
+            // The driver keys the lock by the original acquisition tag.
+            self.handles.push(DriverHandle::Lock(tag));
+        }
+    }
+}
+
+impl Drop for DiscardedHandles<'_> {
+    fn drop(&mut self) {
+        for handle in self.handles.drain(..) {
+            let tag = self.io.submit(|tag| match handle {
+                DriverHandle::Stream(conn) => Effect::Hangup { conn, tag },
+                DriverHandle::Datagram(sock) => Effect::Unbind { sock, tag },
+                DriverHandle::Lock(lock) => Effect::Unlock { lock, tag },
+            });
+            self.io.forget(tag, Ends::Once);
+        }
+    }
+}
+
+impl Io {
+    pub(crate) fn discard_settled(&self, tag: Tag, done: Done) {
+        DiscardedHandles { io: self, handles: Vec::new() }.collect(tag, &done);
+    }
+}
+
 /// `completion` kept for its waiter, or dropped when its waiter stopped.
-fn keep(got: &mut Vec<Completion>, abandoned: &mut Vec<(Tag, Ends)>, completion: Completion) {
+fn keep(
+    got: &mut Vec<Completion>,
+    abandoned: &mut Vec<(Tag, Ends)>,
+    completion: Completion,
+    discarded: &mut DiscardedHandles<'_>,
+) {
     let Some(at) = abandoned.iter().position(|(tag, _)| *tag == completion.tag) else {
         got.push(completion);
         return;
     };
-    let last = match abandoned[at].1 {
-        Ends::Once => true,
-        Ends::Stream => matches!(completion.done, Done::Unlistened | Done::Failed(_)),
-        Ends::Watch => matches!(completion.done, Done::Unwatched | Done::Failed(_)),
-    };
-    if last {
+    discarded.collect(completion.tag, &completion.done);
+    if abandoned[at].1.is_terminal(&completion.done) {
         abandoned.swap_remove(at);
     }
 }
@@ -2222,9 +2469,11 @@ fn touch(touched: &mut Vec<(FileName, bool)>, effect: &Effect) {
         | Effect::Map { file, .. } => named(file, false),
         Effect::Append { file, .. }
         | Effect::Sync { file, .. }
+        | Effect::SyncExisting { file, .. }
         | Effect::Barrier { file, .. }
         | Effect::WriteBack { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::TruncateExisting { file, .. }
         | Effect::Allocate { file, .. }
         | Effect::Discard { file, .. }
         | Effect::MapWrite { file, .. }
@@ -2318,6 +2567,7 @@ fn change(changed: &mut BTreeMap<FileName, u64>, effect: &Effect, stamp: u64) {
     match effect {
         Effect::Append { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::TruncateExisting { file, .. }
         | Effect::Allocate { file, .. }
         | Effect::Discard { file, .. }
         | Effect::MapWrite { file, .. }
@@ -2350,7 +2600,7 @@ fn change(changed: &mut BTreeMap<FileName, u64>, effect: &Effect, stamp: u64) {
         // Everything else leaves every file's bytes and names as they were: a barrier orders
         // what was written and a prewarm/read-advise asks the page cache to read ahead, as a sync
         // and a write-back change no byte.
-        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::ReadAdvise { .. } | Effect::Sync { .. } | Effect::Barrier { .. } | Effect::Prewarm { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
+        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::ReadAdvise { .. } | Effect::Sync { .. } | Effect::SyncExisting { .. } | Effect::Barrier { .. } | Effect::Prewarm { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
     }
 }
 
@@ -2362,5 +2612,147 @@ impl fmt::Debug for Io {
             None => "native",
         };
         write!(f, "Io({kind}, at {:?})", world.driver.now())
+    }
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use super::{Completion, DiscardedHandles, Done, Ends, Io, Tag, Vec, World, keep};
+    use blaze_core::{Conn, Effect, IoError};
+
+    #[test]
+    fn cancelled_close_submits_one_cleanup_per_socket() {
+        use crate::net::{Addr, DgramOptions, HostPort};
+        let io = Io::sim(7);
+        let cx = io.cx(core::time::Duration::from_secs(10), crate::mem::TASK_FRAME).expect("root");
+        let net = io.need_net().expect("net");
+        let hp = HostPort::parse("127.0.0.1:7100").expect("address");
+        let udp = net.bind_datagrams(&cx, &hp, &DgramOptions::default()).expect("udp");
+        let addr = Addr::Tcp(hp);
+        let mut listener = net.listen(&cx, &addr).expect("listen");
+        let client = net.connect(&cx, &addr).expect("connect");
+        let server = listener.accept(&cx).expect("accept");
+        listener.close(&cx).expect("unlisten");
+        server.finish(&cx).expect("finish server");
+        let cx = cx.scoped();
+        cx.cancel();
+        io.record();
+        assert!(udp.close(&cx).is_err());
+        assert!(client.finish(&cx).is_err());
+        assert!(matches!(io.asked().as_slice(), [Effect::Unbind { .. }, Effect::Hangup { .. }]));
+    }
+
+    #[test]
+    fn late_accept_and_settled_connect_return_their_handles() {
+        let io = Io::sim(5);
+        io.record();
+        let tag = Tag(101);
+        io.forget(tag, Ends::Stream);
+        {
+            let mut discarded = DiscardedHandles { io: &io, handles: Vec::new() };
+            let mut world = io.lock_urgent();
+            let World { got, abandoned, .. } = &mut *world;
+            keep(got, abandoned, Completion { tag, done: Done::Accepted { conn: Conn(1) } }, &mut discarded);
+            keep(got, abandoned, Completion { tag, done: Done::Unlistened }, &mut discarded);
+            assert!(got.is_empty() && abandoned.is_empty());
+        }
+        io.discard_settled(tag, Done::Connected { conn: Conn(2) });
+        assert!(matches!(io.asked().as_slice(), [
+            Effect::Hangup { conn: Conn(1), .. }, Effect::Hangup { conn: Conn(2), .. }
+        ]));
+    }
+
+    #[test]
+    fn forget_drains_only_the_buffered_once_tag() {
+        let io = Io::sim(1);
+        let tag = Tag(1);
+        {
+            let mut world = io.lock_urgent();
+            world.got.push(Completion { tag, done: Done::Fired });
+            world.got.push(Completion { tag: Tag(2), done: Done::Written });
+        }
+        io.forget(tag, Ends::Once);
+        let world = io.lock_urgent();
+        assert!(world.abandoned.is_empty());
+        assert!(matches!(world.got.as_slice(), [Completion { tag: Tag(2), done: Done::Written }]));
+    }
+
+    #[test]
+    fn forget_tracks_a_pending_once_tag_until_delivery() {
+        let io = Io::sim(2);
+        let tag = Tag(1);
+        io.forget(tag, Ends::Once);
+        io.forget(tag, Ends::Once);
+        let mut discarded = DiscardedHandles { io: &io, handles: Vec::new() };
+        let mut world = io.lock_urgent();
+        let World { got, abandoned, .. } = &mut *world;
+        assert_eq!(abandoned.as_slice(), &[(tag, Ends::Once)]);
+        keep(got, abandoned, Completion { tag, done: Done::Fired }, &mut discarded);
+        assert!(got.is_empty());
+        assert!(abandoned.is_empty());
+    }
+
+    #[test]
+    fn forget_drains_buffered_events_and_tracks_only_open_streams_and_watches() {
+        for (ends, event, terminal) in [
+            (Ends::Stream, Done::Accepted { conn: Conn(1) }, Done::Unlistened),
+            (Ends::Watch, Done::Changed { files: Vec::new(), lost: false }, Done::Unwatched),
+        ] {
+            let io = Io::sim(3);
+            let tag = Tag(101);
+            io.record();
+            io.lock_urgent().got.push(Completion { tag, done: event });
+            io.forget(tag, ends);
+            let cleanup = io.asked();
+            let mut discarded = DiscardedHandles { io: &io, handles: Vec::new() };
+            let mut world = io.lock_urgent();
+            let World { got, abandoned, .. } = &mut *world;
+            if let [Effect::Hangup { tag: closed, .. }] = cleanup.as_slice() {
+                keep(got, abandoned, Completion { tag: *closed, done: Done::HungUp }, &mut discarded);
+            }
+            assert!(got.is_empty());
+            assert_eq!(abandoned.as_slice(), &[(tag, ends)]);
+            keep(got, abandoned, Completion { tag, done: terminal }, &mut discarded);
+            assert!(got.is_empty());
+            assert!(abandoned.is_empty());
+        }
+    }
+
+    #[test]
+    fn forget_drains_ended_and_failed_streams_and_watches() {
+        let accepted = || Done::Accepted { conn: Conn(1) };
+        let changed = || Done::Changed { files: Vec::new(), lost: false };
+        for (ends, event, terminal) in [
+            (Ends::Stream, accepted(), Done::Unlistened),
+            (Ends::Watch, changed(), Done::Unwatched),
+            (Ends::Stream, accepted(), Done::Failed(IoError("listen failed".into()))),
+            (Ends::Watch, changed(), Done::Failed(IoError("watch failed".into()))),
+        ] {
+            let io = Io::sim(4);
+            let tag = Tag(101);
+            io.record();
+            {
+                let mut world = io.lock_urgent();
+                if matches!(&terminal, Done::Failed(_)) {
+                    world.abandoned.push((tag, ends));
+                }
+                world.got.push(Completion { tag, done: event });
+                world.got.push(Completion { tag, done: terminal });
+            }
+            io.forget(tag, ends);
+            let cleanup = io.asked();
+            let world = io.lock_urgent();
+            assert!(world.got.is_empty());
+            match ends {
+                Ends::Stream => {
+                    let [Effect::Hangup { conn: Conn(1), tag: closed }] = cleanup.as_slice() else {
+                        panic!("one buffered accept must be hung up");
+                    };
+                    assert_eq!(world.abandoned.as_slice(), &[(*closed, Ends::Once)]);
+                }
+                Ends::Watch => assert!(world.abandoned.is_empty()),
+                Ends::Once => unreachable!("stream or watch"),
+            }
+        }
     }
 }

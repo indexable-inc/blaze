@@ -9,7 +9,46 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use blaze_rng::SplitMix64;
 
 use crate::tape::{Choice, Int, Note, Plant, Record, Span, Tail, Tape};
-use crate::{Broke, Config, Root};
+#[cfg(feature = "edge-first")]
+use crate::Root;
+use crate::{Broke, Config};
+
+#[test]
+fn seeded_lists_can_take_the_only_optional_element() {
+    let mut seen = [false; 2];
+    for seed in 0..32 {
+        let tape = Tape::seeded(seed);
+        let list = tape.vec(0..=1, "optional", |_| ());
+        seen[list.len()] = true;
+    }
+    assert_eq!(seen, [true, true]);
+}
+
+#[cfg(feature = "edge-first")]
+#[test]
+fn allocated_text_replays_the_same_shapes_and_following_draw() {
+    let tape = Tape::calm();
+    let mut first = Record::new();
+    let mut replay = Record::new();
+    let mut values = crate::tests::scratch_values();
+    for seed in 0..64 {
+        tape.reset(&[], Tail::Seeded(SplitMix64::new(seed)));
+        let expected = tape.any::<String>("text");
+        let after = tape.next_u64("after");
+        tape.finish(&mut first);
+        with alloc = blaze_own::testing::heap().alloc() {
+            first.values_cap(&mut values);
+        }
+        tape.reset(&values, Tail::Calm);
+        let actual: blaze_own::String<Root> =
+            crate::AnyIn::any_in(&tape, "text", Root::default());
+        assert_eq!(actual.as_str(), expected.as_str(), "seed {seed}");
+        assert_eq!(tape.next_u64("after"), after, "seed {seed}");
+        tape.finish(&mut replay);
+        assert_eq!(&first.choices[..], &replay.choices[..]);
+        assert_eq!(&first.spans[..], &replay.spans[..]);
+    }
+}
 
 /// One call of a method `Tape` and `SplitMix64` share, with its arguments.
 #[derive(Clone, Copy, Debug)]
@@ -63,15 +102,21 @@ fn call(tape: &Tape) -> Call {
         0 => Call::NextU64,
         1 => Call::NextU32,
         2 => Call::Below(bound(tape)),
-        3 => Call::Index(usize::try_from(bound(tape)).expect(
-            "a bound is any `u64`, which is a `usize` on the 64-bit targets blaze's tests run on",
-        )),
+        3 => {
+            let Ok(index) = usize::try_from(bound(tape)) else {
+                panic!("a u64 bound must fit usize on 64-bit test targets");
+            };
+            Call::Index(index)
+        }
         4 => {
             let start = bound(tape);
             Call::Range(start, bound(tape))
         }
         5 => Call::OneIn(bound(tape)),
-        6 => Call::Chance(*tape.pick(&CHANCES, "p").expect("CHANCES is not empty")),
+        6 => {
+            let Some(&p) = tape.pick(&CHANCES, "p") else { panic!("CHANCES is not empty") };
+            Call::Chance(p)
+        }
         7 => Call::Coin,
         8 => Call::Unit,
         9 => Call::Pick(size(tape)),
@@ -85,8 +130,7 @@ fn on_tape(call: Call, tape: &Tape) -> Out {
         Call::NextU64 => Out::Number(tape.next_u64("next_u64")),
         Call::NextU32 => Out::Number(u64::from(tape.next_u32("next_u32"))),
         Call::Below(n) => Out::Number(tape.below(n, "below")),
-        #[expect(blaze::as_cast, reason = "an index below a `usize` length, widened to compare")]
-        Call::Index(len) => Out::Number(tape.index(len, "index") as u64),
+        Call::Index(len) => Out::Number(crate::board::u64_of(tape.index(len, "index"))),
         Call::Range(start, end) => Out::Number(tape.range(start..end, "range")),
         Call::OneIn(n) => Out::Flag(tape.one_in(n, "one_in")),
         Call::Chance(p) => Out::Flag(tape.chance(p, "chance")),
@@ -114,8 +158,7 @@ fn on_rng(call: Call, rng: &mut SplitMix64) -> Out {
         Call::NextU64 => Out::Number(rng.next_u64()),
         Call::NextU32 => Out::Number(u64::from(rng.next_u32())),
         Call::Below(n) => Out::Number(rng.below(n)),
-        #[expect(blaze::as_cast, reason = "an index below a `usize` length, widened to compare")]
-        Call::Index(len) => Out::Number(rng.index(len) as u64),
+        Call::Index(len) => Out::Number(crate::board::u64_of(rng.index(len))),
         Call::Range(start, end) => Out::Number(rng.range(start..end)),
         Call::OneIn(n) => Out::Flag(rng.one_in(n)),
         Call::Chance(p) => Out::Flag(rng.chance(p)),
@@ -413,9 +456,16 @@ fn a_prefix_value_above_most_is_lowered_and_counted() {
     assert_eq!(record.clamped, 3);
     assert_eq!(record.unused, 0);
     assert_eq!(record.choices[0], Choice { value: 2, most: 2, label: "below" });
-    let mut values = blaze_own::Vec::from_slice_in(&[9], crate::Root::default());
-    record.values_in(&mut values);
-    assert_eq!(values.as_slice(), &[2, 1, 1, u64::from(u32::MAX)], "trailing zeros are cut");
+    let expected = &[2, 1, 1, u64::from(u32::MAX)];
+    let mut owned = blaze_own::Vec::from_slice_in(&[9], crate::Root::default());
+    record.values_in(&mut owned);
+    assert_eq!(owned.as_slice(), expected, "trailing zeros are cut");
+    let mut values = crate::tests::scratch_values();
+    with alloc = blaze_own::testing::heap().alloc() {
+        values.push(9);
+        record.values_cap(&mut values);
+    }
+    assert_eq!(values.as_slice(), expected, "trailing zeros are cut");
 }
 
 #[test]
@@ -432,8 +482,10 @@ fn a_draw_past_the_bound_overruns() {
     tape.coin("first");
     tape.coin("second");
     let caught = catch_unwind(AssertUnwindSafe(|| tape.coin("third")));
-    let payload = caught.expect_err("the third draw is past the bound");
-    let message = payload.downcast_ref::<String>().expect("the overrun's message is formatted");
+    let Err(payload) = caught else { panic!("the third draw is past the bound") };
+    let Some(message) = payload.downcast_ref::<String>() else {
+        panic!("the overrun's message is formatted");
+    };
     assert_eq!(message, "a case drew more than 2 choices (the last: `third`)");
     let record = finished(&tape);
     assert!(record.overran);
@@ -475,6 +527,50 @@ fn spans_nest_and_finish_closes_one_left_open() {
             Span { label: "open", start: 3, end: 5 },
         ]
     );
+}
+
+#[test]
+fn caught_inner_panic_does_not_extend_outer_span() {
+    let tape = Tape::calm();
+    tape.span("outer", |t| {
+        t.coin("a");
+        let caught = catch_unwind(|| {
+            t.span("inner", |inner| {
+                inner.coin("b");
+                panic!("caught inside outer");
+            });
+        });
+        assert!(caught.is_err());
+        t.coin("c");
+    });
+    tape.coin("outside");
+    assert_eq!(
+        finished(&tape).spans,
+        [
+            Span { label: "outer", start: 0, end: 3 },
+            Span { label: "inner", start: 1, end: 3 },
+        ]
+    );
+}
+
+#[test]
+fn stale_span_cannot_close_a_reused_index_after_reset() {
+    let tape = Tape::calm();
+    let stale = catch_unwind(|| {
+        tape.span("old", |t| {
+            t.reset(&[], Tail::Calm);
+            let caught = catch_unwind(|| {
+                t.span("new", |inner| {
+                    inner.coin("a");
+                    panic!("leave the new span open");
+                });
+            });
+            assert!(caught.is_err());
+        });
+    });
+    assert!(stale.is_err());
+    tape.coin("b");
+    assert_eq!(finished(&tape).spans, [Span { label: "new", start: 0, end: 2 }]);
 }
 
 #[test]
@@ -556,7 +652,7 @@ fn discard_sets_discarded() {
     tape.assume(true);
     assert!(!finished(&tape).discarded);
     let caught = catch_unwind(AssertUnwindSafe(|| tape.assume(false)));
-    let payload = caught.expect_err("assume(false) discards");
+    let Err(payload) = caught else { panic!("assume(false) discards") };
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"discarded"));
     assert!(finished(&tape).discarded);
 }
@@ -590,19 +686,13 @@ fn reset_clears_the_case_and_keeps_the_new_tails_stream() {
     let mut record = before;
     tape.finish(&mut record);
     assert_eq!(
-        record,
-        Record {
-            choices: blaze_own::Vec::from_array_in(
-                [Choice { value: a, most: u64::MAX, label: "a" }, Choice { value: b, most: u64::MAX, label: "b" }],
-                Root::default()
-            ),
-            spans: blaze_own::Vec::new_in(Root::default()),
-            notes: blaze_own::Vec::new_in(Root::default()),
-            reached: blaze_own::Vec::new_in(Root::default()),
-            discarded: false,
-            overran: false,
-            clamped: 0,
-            unused: 0,
-        }
+        record.choices.as_slice(),
+        &[
+            Choice { value: a, most: u64::MAX, label: "a" },
+            Choice { value: b, most: u64::MAX, label: "b" },
+        ]
     );
+    assert!(record.spans.is_empty() && record.notes.is_empty() && record.reached.is_empty());
+    assert!(!record.discarded && !record.overran);
+    assert_eq!((record.clamped, record.unused), (0, 0));
 }

@@ -42,6 +42,7 @@
 //!   borrow rows that `check_borrows` files with `file_borrow_reads` (one row per fact; a fact
 //!   with two answers refuses the list by name).
 
+use blaze_own::blaze_int::idx as u32_idx;
 use std::alloc::Global;
 use std::string::String;
 use std::vec::Vec;
@@ -139,7 +140,11 @@ impl<'a> AsyncInteriors<'a> {
             if !matches!(x, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. }) {
                 continue;
             }
-            let block = tc::ExprId(i as u32);
+            let Ok(index) = u32::try_from(i) else {
+                self.table = Some(tc::CheckError::Unported("the async block's expression index exceeds u32"));
+                return;
+            };
+            let block = tc::ExprId(index);
             match lower_async_witness(view, done, block, facts, alloc) {
                 Ok(w) => self.keep(&w, done, block, alloc),
                 Err(refusal) => with alloc = self.refused.get().1 {
@@ -200,7 +205,7 @@ fn storage_tuple<'a>(
     })?;
     // The witness lays one argument per captured place field (`coroutine.rs::run_async`).
     let rows = done.env_fields_by::<tc::Places>(block).count();
-    if rows != w.args() as usize {
+    if rows != u32_idx(w.args()) {
         return Err(invalid);
     }
     let mut types = guard(CapVec::new(), alloc);
@@ -227,20 +232,20 @@ fn storage_tuple<'a>(
         }
         types.0.push(ty);
     }
-    for l in w.args() + 1..w.locals() {
+    for l in w.args().checked_add(1).ok_or(invalid)?..w.locals() {
         let source = if saved.is_saved(blaze_flow::Local(l)) {
-            match w.identity().get(l as usize).ok_or(invalid)? {
+            match w.identity().get(u32_idx(l)).ok_or(invalid)? {
                 Identity::Binding(p) => Storage::Binding(*p),
                 Identity::Temp(e, Role::Awaitee) => Storage::Awaitee(*e),
-                Identity::Temp(e, _) => Storage::Temporary(*e),
-                _ => return Err(invalid),
+                Identity::Temp(e, Role::Value | Role::Borrow | Role::Pin | Role::Result) => Storage::Temporary(*e),
+                Identity::Return | Identity::Arg(_) => return Err(invalid),
             }
         } else {
             continue;
         };
-        let ty = *w.local_ty().get(l as usize).ok_or(invalid)?;
+        let ty = *w.local_ty().get(u32_idx(l)).ok_or(invalid)?;
         done.types.view().node(ty)?;
-        let ty = match *w.local_wrap().get(l as usize).ok_or(invalid)? {
+        let ty = match *w.local_wrap().get(u32_idx(l)).ok_or(invalid)? {
             Some(m) => out.intern(tc::PNode::Ref(m, ty))?,
             None => ty,
         };
@@ -309,14 +314,17 @@ impl<'a> Decision<'a> {
 pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
-    done: &tc::Checked<'_>,
-    interiors: &AsyncInteriors<'a>,
+    exec: &tc::CheckedExecBody<'_>,
+    interiors: &AsyncInteriors<'_>,
     reads: &mut impl Extend<Read>,
+    scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Decision<'a> {
-    if done.stalled.is_empty() {
+    let done = exec.checked();
+    let written = exec.body();
+    let Some(row) = done.stalled.first() else {
         return Decision::Nothing;
-    }
+    };
     let owner = body.typeck.owner;
     let check = |error: tc::CheckError| Decision::Refused(Refused::Check(CheckFail::Check { owner, error }));
     let gap = |at| check(tc::CheckError::FutureWitness { reason: tc::INTERIOR_GAP, at });
@@ -325,14 +333,17 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     }
     // No block was lowered. Use its own range for a direct future obligation.
     let Some(out) = &interiors.out else {
-        let row = done.stalled[0];
-        let at = match done.types.view().node(row.ty) {
-            Ok(tc::PNode::Future(block, _, _)) => match body.typeck.expr_ranges.get(block.ix()) {
-                Some(&at) => at,
-                None => return check(tc::CheckError::Malformed(tc::Malformed::Expr(block))),
-            },
-            Ok(_) => row.diag.at,
+        let node = match done.types.view().node(row.ty) {
+            Ok(node) => node,
             Err(why) => return check(why),
+        };
+        let at = if let tc::PNode::Future(block, _, _) = node {
+            let Some(&at) = written.expr_ranges.get(block.ix()) else {
+                return check(tc::CheckError::Malformed(tc::Malformed::Expr(block)));
+            };
+            at
+        } else {
+            row.diag.at
         };
         return check(tc::CheckError::FutureWitness { reason: "no lowered async block supplied its captures and saved locals", at });
     };
@@ -349,48 +360,26 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     // decision's own `OpaqueHiddenUnknown` gaps (opaque_auto.rs `after_auto_gap`), each round
     // adding one opaque or ending, so the rounds are bounded by the opaques it can name.
     let mut leaks = r.store.hidden.new_leaks();
-    leaks.extend_from_slice(r.store.hidden.leaking());
+    leaks.extend_from_slice_in(r.store.hidden.leaking());
     for _ in 0..MOST_ROUNDS {
         r.store.hidden.set_leaking(&leaks);
-        let mut failed_fields = guard(CapVec::new(), alloc);
-        let taken = match r.store.round_scratch.take() {
-            Some(frame) => Ok(frame),
-            None => blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Infer),
-        };
-        let round_res = match taken {
-            Ok(mut rf) => {
-                let res = rf.scope(|frame| {
-                    let erased = blaze_own::Erased::new(frame);
-                    let tys = match body.tys.view(&r.store.tys) {
-                        Ok(t) => t,
-                        Err(error) => return Err(error),
-                    };
-                    let view = body.typeck.view(tys);
-                    let world = world_at(r, &scope);
-                    let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, erased.handle(), alloc, |d, block, field| {
-                        with alloc = alloc {
-                            failed_fields.0.push((d, block, field));
-                        }
-                    });
-                    Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
-                });
-                r.store.round_scratch = Some(rf);
-                res
-            }
-            Err(_) => {
-                let tys = match body.tys.view(&r.store.tys) {
-                    Ok(t) => t,
-                    Err(error) => return check(error),
-                };
-                let view = body.typeck.view(tys);
-                let world = world_at(r, &scope);
-                let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, alloc, alloc, |d, block, field| {
-                    with alloc = alloc {
-                        failed_fields.0.push((d, block, field));
-                    }
-                });
-                Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
-            }
+        let mut failed_fields = guard(CapVec::new(), scratch);
+        let mut slot = r.store.round_scratch.take();
+        let round = super::check::with_round_scratch(&mut slot, |round| {
+            let tys = body.tys.view(&r.store.tys)?;
+            let view = tc::BodyView { types: tys, ..written };
+            let world = world_at(r, &scope);
+            let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, round, scratch, |d, block, field| {
+                with alloc = scratch {
+                    failed_fields.0.push((d, block, field));
+                }
+            });
+            Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
+        });
+        r.store.round_scratch = slot;
+        let round_res = match round {
+            Ok(result) => result,
+            Err(error) => return Decision::Refused(Refused::Check(CheckFail::Frame { owner, error })),
         };
         let (got, fills, gaps) = match round_res {
             Ok(triple) => triple,
@@ -408,7 +397,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                     questions.push(q);
                     return Decision::Refused(Refused::Check(CheckFail::NothingToFill { owner, questions }));
                 }
-                made += fills.len() as u64;
+                made += blaze_own::Int::widen_to::<u64>(fills.len());
                 if let Err(fail) = make_all(r, fills, owner) {
                     return Decision::Refused(Refused::Check(fail));
                 }
@@ -419,7 +408,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                 if let Some(&(_, why)) = interiors.refused.iter().find(|&&(b, _)| b == block) {
                     return check(why);
                 }
-                return match body.typeck.expr_ranges.get(block.ix()) {
+                return match written.expr_ranges.get(block.ix()) {
                     Some(&at) => gap(at),
                     None => check(tc::CheckError::Malformed(tc::Malformed::Expr(block))),
                 };
@@ -451,8 +440,8 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                             return check(tc::CheckError::Malformed(tc::Malformed::Expr(block)));
                         };
                         let range = match source {
-                            Storage::Binding(p) | Storage::Capture(p) => body.typeck.pat_ranges.get(p.ix()).ok_or(tc::Malformed::Pat(p)),
-                            Storage::Temporary(e) | Storage::Awaitee(e) => body.typeck.expr_ranges.get(e.ix()).ok_or(tc::Malformed::Expr(e)),
+                            Storage::Binding(p) | Storage::Capture(p) => written.pat_ranges.get(p.ix()).ok_or(tc::Malformed::Pat(p)),
+                            Storage::Temporary(e) | Storage::Awaitee(e) => written.expr_ranges.get(e.ix()).ok_or(tc::Malformed::Expr(e)),
                         };
                         match range {
                             Ok(&at) => Some(at),
@@ -465,7 +454,6 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             Err(tc::StalledError::TableNotExtended { .. }) => return check(tc::CheckError::Unported(STALLED_TABLE)),
         };
         let module = checker_of(body.module);
-        let written = body.typeck.view(tc::PTys::EMPTY);
         // Kept to the crates the body sees: the decision asks in its check world (`world_at`,
         // `Reveal::InBody`: buckets.rs `Seen`).
         let buckets = match r.buckets.as_ref() {
@@ -475,7 +463,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             },
             None => None,
         };
-        match facts_with_buckets(list.questions(), Some(list.rows.column::<1>()), module, written.paths, written.segments, buckets, alloc) {
+        match facts_with_buckets(list.questions(), Some(list.rows.column::<1>()), module, written.paths, written.segments, buckets, scratch) {
             Ok(rows) => reads.extend(rows.iter().copied()),
             Err(why) => return Decision::Reads(why),
         }
@@ -499,7 +487,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             let mut text = with alloc = alloc { Covariant::new(CapString::from_str(&about), alloc) };
             let mut notes = Covariant::new(CapVec::new(), alloc);
             // The places the chain's held values name, as data (rule 19: which value, where).
-            let steps = d.why.and_then(|w| why.get(w.start as usize..(w.start as usize).saturating_add(w.len as usize))).unwrap_or(&[]);
+            let steps = d.why.and_then(|w| why.get(u32_idx(w.start)..u32_idx(w.start).saturating_add(u32_idx(w.len)))).unwrap_or(&[]);
             for step in steps {
                 let tc::WhyReached::CoroutineSlot { coroutine, slot } = step.reached else { continue };
                 let Some(h) = held.iter().find(|h| h.coroutine == coroutine && h.slot == slot) else { continue };
@@ -509,13 +497,15 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                 }
             }
             // With no chain, the failed field's storage as the decision named it.
-            if steps.is_empty()
-                && let Some(&(_, block, field)) = failed_fields.0.iter().find(|(finding, _, _)| finding == d)
-                && let Err(why) = (with alloc = alloc {
-                    interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
-                })
-            {
-                return check(why);
+            if steps.is_empty() {
+                if let Some(&(_, block, field)) = failed_fields.0.iter().find(|(finding, _, _)| finding == d) {
+                    if let Err(why) = (with alloc = alloc {
+                            interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
+                        })
+                    {
+                        return check(why);
+                    }
+                }
             }
             with alloc = alloc {
                 diagnostics.push(BodyDiagnostic { code: d.code.code(), text, start: d.at.start, end: d.at.end, notes });
@@ -538,7 +528,7 @@ impl AsyncInteriors<'_> {
     fn held_slots<'n, S: NamesSource<'n>>(
         &self, r: &Records<'_, 'n, S>, tys: tc::PTys<'_>, body: &tc::BodyView<'_>, item: &str,
     ) -> Result<Vec<HeldSlot>, tc::CheckError> {
-        let snippet = |at: tc::Range| item.get(at.start as usize..at.end as usize);
+        let snippet = |at: tc::Range| item.get(u32_idx(at.start)..u32_idx(at.end));
         let mut out = Vec::new();
         for &(block, interior) in self.exact.iter() {
             let tc::PNode::Tuple(list) = tys.node(interior)? else {
@@ -612,7 +602,7 @@ impl AsyncInteriors<'_> {
         &self, block: tc::ExprId, field: tc::PTy, body: &tc::BodyView<'_>, item: &str, text: &mut CapString,
     ) -> Result<(), tc::CheckError> using alloc: Alloc<'_> {
         let snippet = |at: Option<&tc::Range>, bad| {
-            at.and_then(|r| item.get(r.start as usize..r.end as usize)).ok_or(tc::CheckError::Malformed(bad))
+            at.and_then(|r| item.get(u32_idx(r.start)..u32_idx(r.end))).ok_or(tc::CheckError::Malformed(bad))
         };
         let mut saved = false;
         for &(b, ty, source) in self.fields.iter() {
@@ -656,8 +646,8 @@ pub(crate) mod tests {
     use crate::refusal::SourceFile;
 
     pub(crate) fn fixture_toolchain() -> Toolchain {
-        let home = std::env::var("HOME").expect("HOME");
-        Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("fixture toolchain")
+        let home = crate::must_ok(std::env::var("HOME"), "HOME");
+        crate::must_ok(Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))), "fixture toolchain")
     }
 
     const REFUSED_WITNESS_SOURCE: &str = r#"
@@ -693,20 +683,23 @@ fn main() {}
         let files = [("/refused/src/main.rs".to_owned(), REFUSED_WITNESS_SOURCE.to_owned())];
         let user = UserCrate {
             name: "refused", dir: "/refused/", root: "/refused/src/main.rs", files: &files,
-            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+            edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
         };
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
         let erased = blaze_own::Erased::new(&frame);
-        let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+        let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
         let sources = [SourceFile { path: "src/main.rs", text: REFUSED_WITNESS_SOURCE }];
-        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "fixture world");
         let bodies = world.bodies(alloc);
-        let local = bodies.iter().find_map(|&(body, _)| match body {
-            BodyRef::Free(k) if names.item_text(k)?.name == Some("local_send") => Some(body),
-            _ => None,
-        }).expect("missing fixture function `local_send`");
+        let local = crate::must_some(
+            bodies.iter().find_map(|&(body, _)| {
+                let BodyRef::Free(k) = body else { return None };
+                (names.item_text(k)?.name == Some("local_send")).then_some(body)
+            }),
+            "missing fixture function `local_send`",
+        );
 
         let mut reads = guard(CapVec::new(), alloc);
         let mut decision: Option<Decision<'_>> = None;
@@ -716,23 +709,24 @@ fn main() {}
             let mut interiors = AsyncInteriors::new_in(done, alloc);
             // The record's table forked as `keep` forks it, and no block's interior kept: each
             // block's witness refused by name, as `witness_all` files a refusal.
-            interiors.out = Some(done.types.fork_in(alloc).expect("the record's table"));
+            interiors.out = Some(crate::must_ok(done.types.fork_in(alloc), "the record's table"));
             let view = lowered.typeck.view(tc::PTys::EMPTY);
             for (i, x) in view.exprs.iter().enumerate() {
                 if let tc::Expr::AsyncBlock { .. } = x {
-                    let block = tc::ExprId(i as u32);
-                    let at = *view.expr_ranges.get(block.ix()).expect("the block's range");
+                    let block = tc::ExprId(crate::must_ok(u32::try_from(i), "block index"));
+                    let at = *crate::must_some(view.expr_ranges.get(block.ix()), "the block's range");
                     with alloc = alloc {
                         interiors.refused.push((block, tc::CheckError::FutureWitness { reason: PLANTED_WITNESS_REFUSAL, at }));
                     }
                 }
             }
-            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc));
+            let exec = crate::must_some(tc::CheckedExecBody::from_published(&view, done), "published fixture");
+            decision = Some(decide_stalled_goals(r, lowered, &exec, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc, alloc));
         });
         // The check stalled the block's `Send` on its superset interior: the `Stalls::Gap`
         // entry gave `INTERIOR_GAP` for this body before the witness decided it.
         assert!(stalled > 0, "local_send stalls no goal at the check: {verdict:?}");
-        let decision = decision.expect("the check finished");
+        let decision = crate::must_some(decision, "the check finished");
         assert!(matches!(decision, Decision::Refused(_)), "a refused witness decided the goal: {verdict:?}");
         decision.file(&mut verdict);
         assert!(!verdict.is_clean() && verdict.reads.is_none(), "{verdict:?}");
@@ -790,24 +784,24 @@ fn main() {
             let files = [(root.clone(), source.to_owned())];
             let user = UserCrate {
                 name, dir: &dir, root: &root, files: &files,
-                edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+                edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
             };
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
             let erased = blaze_own::Erased::new(&frame);
-            let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+            let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
             let crates = inputs.crates();
-            let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+            let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
             let sources = [SourceFile { path: "src/main.rs", text: source }];
-            let main_key = names
-                .items(0)
-                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("main")).then_some(checker_of(item)))
-                .expect("fixture `main`");
-            let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(main_key), alloc).expect("lazy program");
+            let main_key = crate::must_some(
+                names.items(0).find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("main")).then_some(checker_of(item))),
+                "fixture `main`",
+            );
+            let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, Some(main_key), alloc), "lazy program");
             lazy.check_one(main_key).map(|_| ())
         };
 
-        check_main("stalled_ok", SEND_OK).expect("dropped-before-await Rc must check clean via LazyProgram::check_one");
-        let err = check_main("stalled_err", NOT_SEND).expect_err("held-across-await Rc must be rejected by LazyProgram::check_one");
+        crate::must_ok(check_main("stalled_ok", SEND_OK), "dropped-before-await Rc must check clean via LazyProgram::check_one");
+        let err = crate::must_err(check_main("stalled_err", NOT_SEND), "held-across-await Rc must be rejected by LazyProgram::check_one");
         let shown = format!("{err:?}");
         assert!(
             shown.contains("E0277") && shown.contains("Send"),
@@ -909,24 +903,24 @@ where
             let files = [(root.clone(), source.to_owned())];
             let user = UserCrate {
                 name, dir: &dir, root: &root, files: &files,
-                edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+                edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "Rust 2024"), panic: blaze_build::Panic::Unwind,
             };
-            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+            let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "fixture frame");
             let erased = blaze_own::Erased::new(&frame);
-            let inputs = Inputs::new(&user, &tc).expect("fixture crate");
+            let inputs = crate::must_ok(Inputs::new(&user, &tc), "fixture crate");
             let crates = inputs.crates();
-            let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+            let names = crate::must_ok(inputs.resolve(&crates, erased.bump()), "fixture names");
             let sources = [SourceFile { path: "src/main.rs", text: source }];
-            let connect_key = names
-                .items(0)
-                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("connect")).then_some(checker_of(item)))
-                .expect("fixture `connect`");
-            let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(connect_key), alloc).expect("lazy program");
+            let connect_key = crate::must_some(
+                names.items(0).find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some("connect")).then_some(checker_of(item))),
+                "fixture `connect`",
+            );
+            let mut lazy = crate::must_ok(LazyProgram::new(&names, &frame, &sources, Some(connect_key), alloc), "lazy program");
             lazy.check_one(connect_key).map(|_| ())
         };
 
-        check_connect("proj_future_ok", &send_ok).expect("projected Send future in HttpsConnector<ServiceFn<closure>> must check clean");
-        let err = check_connect("proj_future_err", &not_send).expect_err("projected !Send future holding Rc across await must fail");
+        crate::must_ok(check_connect("proj_future_ok", &send_ok), "projected Send future in HttpsConnector<ServiceFn<closure>> must check clean");
+        let err = crate::must_err(check_connect("proj_future_err", &not_send), "projected !Send future holding Rc across await must fail");
         let shown = format!("{err:?}");
         assert!(
             shown.contains("E0277") && shown.contains("Send"),

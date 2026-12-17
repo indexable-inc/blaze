@@ -1,9 +1,7 @@
-//! Weak memory and races. Each atomic keeps its stores in modification order, as Miri's
-//! `concurrency/weak_memory.rs` (a port of tsan11 and of "Dynamic Race Detection for C++11",
-//! with Miri's C++20 changes), and a load may read any store coherence and the SC rules leave
-//! it: where Miri picks one at random, every candidate here is a branch of the path. Each
-//! `UnsafeCell`, and each atomic's non-atomic accesses (`get_mut`, `into_inner`), keeps its last
-//! write and each thread's last read, checked against the accessing thread's clock.
+//! Weak memory and races. Each atomic keeps its stores in modification order. A load
+//! branches over existing stores allowed by coherence, SC order and yield progress.
+//! Atomic stores retain the clocks published by their C++20 release sequences. Non-atomic
+//! accesses are checked against the accessing thread's happens-before clock.
 
 use core::sync::atomic::Ordering;
 use std::collections::VecDeque;
@@ -11,35 +9,45 @@ use std::collections::VecDeque;
 use super::{At, Object, Runtime};
 use crate::clock::{Clock, MAX_THREADS, Stamp, Tid};
 
-/// Stores kept per atomic (Miri's `STORE_BUFFER_LIMIT`); older ones can no longer be read.
+/// Each history entry retains the pointer that was actually stored. CAS
+/// compares addresses, but equal addresses can carry different provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Value {
+    Bits(u64),
+    Pointer(*mut ()),
+}
+
+/// Initial scratch capacity. The history grows to retain every coherent candidate.
 pub(crate) const HISTORY: usize = 128;
 
 const UNSEEN: u32 = u32::MAX;
+const _: () = assert!(MAX_THREADS <= core::mem::size_of::<u8>() * 8, "weak CAS needs one bit per thread");
 
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
-    value: u64,
+    value: Value,
     stamp: Stamp,
     /// What a load that reads it acquires.
     sync: Clock,
-    /// SC, or happens before or is coherence-ordered before an SC store.
-    seq_cst: bool,
-    sc_loaded: bool,
+    /// An SC operation observed this store, or an access before an SC fence did.
+    sc_visible: bool,
+    /// First SC fence per thread that constrained later loads to this store or newer.
+    fenced: [u32; MAX_THREADS],
+    /// Threads that have taken a spurious weak CAS failure on this source.
+    spurious: u8,
     /// Each thread's clock at its first load of it.
     loaded: [u32; MAX_THREADS],
 }
 
-/// 88 bytes: a load's scan of the newest stores reads about one and a half lines per store.
-const _: () = assert!(size_of::<Store>() == 88);
-
 impl Store {
-    fn initial(value: u64) -> Store {
+    fn initial(value: Value) -> Store {
         Store {
             value,
             stamp: Stamp::INIT,
             sync: Clock::ZERO,
-            seq_cst: false,
-            sc_loaded: false,
+            sc_visible: false,
+            fenced: [UNSEEN; MAX_THREADS],
+            spurious: 0,
             loaded: [UNSEEN; MAX_THREADS],
         }
     }
@@ -60,6 +68,7 @@ pub(crate) struct Atomic {
     plain_at: Option<At>,
     /// Each thread's last atomic access, and where.
     accessed: Clock,
+    written: Clock,
     accessed_at: [Option<At>; MAX_THREADS],
     /// `get_mut` handed out the value: the next access starts the history again from it.
     pub(crate) dirty: bool,
@@ -67,6 +76,7 @@ pub(crate) struct Atomic {
 
 #[derive(Clone)]
 pub(crate) struct Cell {
+    pub(crate) active: [(u32, u32); MAX_THREADS],
     write: Stamp,
     write_at: Option<At>,
     reads: Clock,
@@ -76,6 +86,7 @@ pub(crate) struct Cell {
 impl Cell {
     pub(crate) fn new() -> Cell {
         Cell {
+            active: [(0, 0); MAX_THREADS],
             write: Stamp::INIT,
             write_at: None,
             reads: Clock::ZERO,
@@ -98,18 +109,20 @@ fn place(at: Option<At>) -> String {
 }
 
 /// Starts the history at `index` again from one initial store, keeping its capacity.
-fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: u64) {
+fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: Value) {
     if histories.len() <= index {
         histories.resize_with(index + 1, VecDeque::new);
     }
-    let stores = &mut histories[index];
+    let Some(stores) = histories.get_mut(index) else {
+        crate::fail("blaze-check: missing history after resize")
+    };
     stores.clear();
     stores.push_back(Store::initial(value));
 }
 
 impl Runtime {
     /// The atomic `id` names, made with the value `initial` holds now if it names none.
-    pub(crate) fn atomic(&mut self, id: &core::sync::atomic::AtomicU64, initial: u64) -> u32 {
+    pub(crate) fn atomic(&mut self, id: &core::sync::atomic::AtomicU64, initial: Value) -> u32 {
         self.object(id, |rt| {
             let index = rt.objects.len();
             restart(&mut rt.histories, index, initial);
@@ -117,24 +130,31 @@ impl Runtime {
                 plain: Stamp::INIT,
                 plain_at: None,
                 accessed: Clock::ZERO,
+                written: Clock::ZERO,
                 accessed_at: [None; MAX_THREADS],
                 dirty: false,
             })
         })
     }
 
-    fn atomic_mut(&mut self, obj: u32) -> &mut Atomic {
-        match &mut self.objects[obj as usize].obj {
-            Object::Atomic(atomic) => atomic,
-            _ => unreachable!("blaze-check: an atomic operation on another object"),
+    fn atomic_mut(&mut self, obj: u32) -> Result<&mut Atomic, String> {
+        match self.object_mut(obj)? {
+            Object::Atomic(atomic) => Ok(atomic),
+            Object::Fence
+            | Object::Park
+            | Object::Cell(_)
+            | Object::Mutex(_)
+            | Object::RwLock(_)
+            | Object::Condvar(_)
+            | Object::Once(_) => Err(String::from("blaze-check: an atomic operation on another object")),
         }
     }
 
     /// Checks an atomic access against the last non-atomic write, records it, and starts the
     /// history again from `real` if `get_mut` changed the value.
-    fn atomic_access(&mut self, obj: u32, thread: Tid, at: At, real: u64) -> Result<(), String> {
-        let clock = self.threads[thread].clock;
-        let atomic = self.atomic_mut(obj);
+    fn atomic_access(&mut self, obj: u32, thread: Tid, at: At, real: Value) -> Result<(), String> {
+        let clock = self.thread(thread)?.clock;
+        let atomic = self.atomic_mut(obj)?;
         if !atomic.plain.before(&clock) {
             let (writer, plain_at) = (atomic.plain.thread, atomic.plain_at);
             // alloc: a finding's or an error's text, made once, when the model stops
@@ -146,9 +166,9 @@ impl Runtime {
         }
         let dirty = core::mem::replace(&mut atomic.dirty, false);
         atomic.accessed.set(thread, clock.get(thread));
-        atomic.accessed_at[thread] = Some(at);
+        *atomic.accessed_at.get_mut(thread).ok_or("invalid atomic access lane")? = Some(at);
         if dirty {
-            restart(&mut self.histories, obj as usize, real);
+            restart(&mut self.histories, crate::index(obj), real);
         }
         Ok(())
     }
@@ -159,113 +179,153 @@ impl Runtime {
         obj: u32,
         ord: Ordering,
         at: At,
-        real: u64,
-    ) -> Result<u64, String> {
+        real: Value,
+    ) -> Result<Value, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
-        let seq_cst = ord == Ordering::SeqCst;
-        if seq_cst {
-            let fence = self.last_sc_fence;
-            self.threads[thread].read_seqcst.join(&fence);
+        let index = self.choose_read(obj, ord, None)?.ok_or("a load has no success branch")?;
+        self.observe(obj, index, ord)
+    }
+
+    /// A successful CAS takes the newest matching store only. A failure is a load, so
+    /// an older coherent mismatch is a candidate even when the newest value matches.
+    pub(crate) fn cas(
+        &mut self,
+        obj: u32,
+        success: Ordering,
+        failure: Ordering,
+        at: At,
+        real: Value,
+        current: Value,
+        new: Value,
+        weak: bool,
+    ) -> Result<Result<Value, Value>, String> {
+        let thread = self.current();
+        self.atomic_access(obj, thread, at, real)?;
+        if let Some(index) = self.choose_read(obj, failure, Some((current, weak)))? {
+            let old = self.observe(obj, index, failure)?;
+            if old == current {
+                let store = self.histories.get_mut(crate::index(obj)).and_then(|stores| stores.get_mut(index))
+                    .ok_or("missing CAS store")?;
+                store.spurious |= 1 << thread;
+            }
+            return Ok(Err(old));
         }
-        let mut candidates = core::mem::take(&mut self.candidates);
-        candidates.clear();
-        let th = &self.threads[thread];
-        let stores = &self.histories[obj as usize];
+        self.rmw(obj, success, failure, at, real, |_| Some(new))
+    }
+
+    /// None selects a successful CAS, the first branch when available.
+    fn choose_read(
+        &mut self,
+        obj: u32,
+        ord: Ordering,
+        cas: Option<(Value, bool)>,
+    ) -> Result<Option<usize>, String> {
+        let thread = self.current();
+        let th = self.threads.get(thread).ok_or("invalid load thread")?;
+        let stores = self.histories.get(crate::index(obj)).ok_or("missing atomic history")?;
+        let latest = stores.back().ok_or("empty atomic history")?;
         let newest = stores.len() - 1;
-        let mut found_sc = false;
+        let success = usize::from(cas.is_some_and(|(expected, _)| latest.value == expected));
+        self.candidates.clear();
         for (index, store) in stores.iter().enumerate().rev() {
-            let include = if seq_cst && store.seq_cst {
-                // An SC load ignores all but the last SC store (stores not SC aren't affected).
-                !core::mem::replace(&mut found_sc, true)
-            } else {
-                true
+            // Bound retries to one spurious failure per source store and thread.
+            let include = match cas {
+                None => true,
+                Some((expected, weak)) => {
+                    store.value != expected || (weak && store.spurious & (1 << thread) == 0)
+                }
             };
-            // A thread that yielded doesn't read again an old store it read before the yield,
-            // so a loop that waits for a newer one ends (loom's `is_seen_before_yield`).
-            let seen = store.loaded[thread];
+            // A yielding spin loop must eventually see a newer store.
+            let seen = *store.loaded.get(thread).ok_or("invalid load lane")?;
             let stale =
                 index != newest && seen != UNSEEN && th.last_yield.is_some_and(|it| seen <= it);
             if include && !stale {
-                candidates.push(index as u16);
+                self.candidates.push(index);
             }
-            // Nothing earlier in modification order may be read past a store that:
-            let hides = store.stamp.before(&th.clock) // happens before the load (CoWR)
-                || store.read_before(&th.clock) // a load before this one read (CoRR)
-                // an SC fence before the load saw (C++17 32.4 [atomics.order] 4)
-                || (store.seq_cst && store.stamp.before(&th.write_seqcst))
-                // was before an SC fence an SC load saw (paragraph 5)
-                || (seq_cst && store.stamp.before(&th.read_seqcst))
-                // an SC load read, for an SC load (C++20 coherence-ordered-before, Miri #2301)
-                || (seq_cst && store.sc_loaded);
-            if hides {
+            // An SC observation constrains the entire earlier modification-order prefix,
+            // including non-SC stores by unrelated threads.
+            if store.stamp.before(&th.clock)
+                || store.read_before(&th.clock)
+                || (ord == Ordering::SeqCst && store.sc_visible)
+                || store.fenced.iter().zip(th.clock.0).any(|(&at, now)| at != UNSEEN && at <= now)
+            {
                 break;
             }
         }
-        let choice = self.path.branch_load(candidates.len()).map_err(|stuck| self.stuck(stuck));
-        let index = choice.map(|choice| candidates[choice] as usize);
-        self.candidates = candidates;
-        let index = index?;
-        let clock = self.threads[thread].clock;
-        let store = &mut self.histories[obj as usize][index];
-        if store.loaded[thread] == UNSEEN {
-            store.loaded[thread] = clock.get(thread);
+        let len = success + self.candidates.len();
+        if len == 0 {
+            return Err(format!("atomic {obj} has no coherent read choice"));
         }
-        store.sc_loaded |= seq_cst;
-        let (value, sync) = (store.value, store.sync);
-        let th = &mut self.threads[thread];
+        let len = u16::try_from(len).map_err(|error| {
+            format!("atomic {obj} has {len} read choices, exceeding the replay format: {error}")
+        })?;
+        let choice = self.path.branch_load(len).map_err(|stuck| self.stuck(stuck))?;
+        match choice.checked_sub(success) {
+            Some(index) => self.candidates.get(index).copied().map(Some)
+                .ok_or_else(|| format!("atomic {obj} has no read choice {choice}")),
+            None => Ok(None),
+        }
+    }
+
+    fn observe(&mut self, obj: u32, index: usize, ord: Ordering) -> Result<Value, String> {
+        let thread = self.current();
+        let th = self.threads.get_mut(thread).ok_or("invalid load thread")?;
+        let store = self.histories.get_mut(crate::index(obj)).and_then(|stores| stores.get_mut(index))
+            .ok_or("missing observed store")?;
+        let loaded = store.loaded.get_mut(thread).ok_or("invalid load lane")?;
+        if *loaded == UNSEEN {
+            *loaded = th.clock.get(thread);
+        }
+        store.sc_visible |= ord == Ordering::SeqCst;
         match acquires(ord) {
-            true => th.clock.join(&sync),
-            false => th.fence_acquire.join(&sync),
+            true => th.clock.join(&store.sync),
+            false => th.fence_acquire.join(&store.sync),
         }
-        Ok(value)
+        Ok(store.value)
     }
 
     /// An atomic store, last in modification order (Miri's `store_impl`).
     pub(crate) fn store(
         &mut self,
         obj: u32,
-        value: u64,
+        value: Value,
         ord: Ordering,
         at: At,
-        real: u64,
+        real: Value,
     ) -> Result<(), String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
-        let th = &self.threads[thread];
-        // C++20: a relaxed store ends a release sequence; it releases only what a release
-        // fence before it did.
-        let sync = if releases(ord) { th.clock } else { th.fence_release };
-        self.push_store(obj, thread, value, sync, ord == Ordering::SeqCst);
-        Ok(())
+        self.push_store(obj, thread, value, ord, false)
     }
 
-    fn push_store(&mut self, obj: u32, thread: Tid, value: u64, sync: Clock, seq_cst: bool) {
-        let clock = self.threads[thread].clock;
-        if seq_cst {
-            self.last_sc_write.set(thread, clock.get(thread));
+    fn push_store(&mut self, obj: u32, thread: Tid, value: Value, ord: Ordering, rmw: bool) -> Result<(), String> {
+        let th = self.thread(thread)?;
+        let clock = th.clock;
+        let mut sync = if releases(ord) { clock } else { th.fence_release };
+        self.atomic_mut(obj)?.written.set(thread, clock.get(thread));
+        let stores = self.histories.get_mut(crate::index(obj)).ok_or("missing atomic history")?;
+        // Rust follows C++20: only an RMW carries forward the release sequences
+        // of the store it read, even when the same thread wrote both values.
+        if rmw {
+            let previous = stores.back().ok_or("empty RMW history")?;
+            sync.join(&previous.sync);
         }
-        let stores = &mut self.histories[obj as usize];
-        if seq_cst {
-            // What happens before or is coherence-ordered before an SC store is SC for later
-            // SC loads.
-            for store in stores.iter_mut() {
-                if store.stamp.before(&clock) || store.read_before(&clock) {
-                    store.seq_cst = true;
-                }
-            }
-        }
-        if stores.len() == HISTORY {
-            stores.pop_front();
+        // Before the first spawn all future threads inherit this store.
+        // Coherence excludes the entire older prefix, including for CAS failure.
+        if self.threads.len() == 1 {
+            stores.clear();
         }
         stores.push_back(Store {
             value,
-            stamp: Stamp { thread: thread as u8, at: clock.get(thread) },
+            stamp: Stamp { thread: super::thread_id(thread), at: clock.get(thread) },
             sync,
-            seq_cst,
-            sc_loaded: false,
+            sc_visible: ord == Ordering::SeqCst,
+            fenced: [UNSEEN; MAX_THREADS],
+            spurious: 0,
             loaded: [UNSEEN; MAX_THREADS],
         });
+        Ok(())
     }
 
     /// A read-modify-write, or a compare-exchange: it reads the newest store. `f` gives the
@@ -276,52 +336,46 @@ impl Runtime {
         success: Ordering,
         failure: Ordering,
         at: At,
-        real: u64,
-        f: impl FnOnce(u64) -> Option<u64>,
-    ) -> Result<Result<u64, u64>, String> {
+        real: Value,
+        f: impl FnOnce(Value) -> Option<Value>,
+    ) -> Result<Result<Value, Value>, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
-        let clock = self.threads[thread].clock;
-        let newest = self.histories[obj as usize].back_mut().expect("an atomic has a store");
+        let stores = self.histories.get(crate::index(obj)).ok_or("missing RMW history")?;
+        let newest = stores.back().ok_or("empty RMW history")?;
+        let index = stores.len() - 1;
         let old = newest.value;
         let new = f(old);
         let ord = if new.is_some() { success } else { failure };
-        let seq_cst = ord == Ordering::SeqCst;
-        if newest.loaded[thread] == UNSEEN {
-            newest.loaded[thread] = clock.get(thread);
-        }
-        newest.sc_loaded |= seq_cst;
-        let sync = newest.sync;
-        if seq_cst {
-            let fence = self.last_sc_fence;
-            self.threads[thread].read_seqcst.join(&fence);
-        }
-        let th = &mut self.threads[thread];
-        match acquires(ord) {
-            true => th.clock.join(&sync),
-            false => th.fence_acquire.join(&sync),
-        }
+        self.observe(obj, index, ord)?;
         let Some(new) = new else { return Ok(Err(old)) };
-        // A release sequence goes on through an RMW: it releases what the store it replaces
-        // did, and its own.
-        let mut released = sync;
-        released.join(if releases(success) { &th.clock } else { &th.fence_release });
-        self.push_store(obj, thread, new, released, seq_cst);
+        self.push_store(obj, thread, new, success, true)?;
         Ok(Ok(old))
     }
 
-    /// A fence (Miri's `atomic_fence`). An SC fence is an AcqRel RMW of one global clock.
+    /// SC order constrains reads without creating happens-before between unrelated fences.
     pub(crate) fn fence(&mut self, ord: Ordering) {
-        let thread = self.current();
-        let th = &mut self.threads[thread];
+        let thread = self.tick();
+        let Some(th) = self.threads.get_mut(thread) else {
+            self.record_failure(String::from("invalid fence thread"));
+            return;
+        };
         if ord != Ordering::Release {
-            let acquired = th.fence_acquire;
-            th.clock.join(&acquired);
+            th.clock.join(&th.fence_acquire);
         }
         if ord == Ordering::SeqCst {
-            self.last_sc_fence.join(&th.clock);
-            th.clock.join(&self.last_sc_fence);
-            th.write_seqcst.join(&self.last_sc_write);
+            for stores in &mut self.histories {
+                for store in stores {
+                    store.sc_visible |= store.stamp.before(&th.clock) || store.read_before(&th.clock);
+                    let Some(fenced) = store.fenced.get_mut(thread) else {
+                        self.finding.get_or_insert_with(|| String::from("invalid fence lane"));
+                        return;
+                    };
+                    if store.sc_visible && *fenced == UNSEEN {
+                        *fenced = th.clock.get(thread);
+                    }
+                }
+            }
         }
         if ord != Ordering::Acquire {
             th.fence_release = th.clock;
@@ -330,65 +384,85 @@ impl Runtime {
 
     /// `get_mut`: a non-atomic write, which every atomic access must happen before. Gives the
     /// newest value, which the caller writes where `&mut` points.
-    pub(crate) fn plain_write(&mut self, obj: u32, at: At) -> Result<u64, String> {
+    pub(crate) fn plain_write(&mut self, obj: u32, at: At, real: Value) -> Result<Value, String> {
         let thread = self.tick();
-        let clock = self.threads[thread].clock;
-        let atomic = self.atomic_mut(obj);
+        let clock = self.thread(thread)?.clock;
+        let atomic = self.atomic_mut(obj)?;
+        if !atomic.plain.before(&clock) {
+            return Err(format!(
+                "data race: get_mut at {at} races with get_mut at {}",
+                place(atomic.plain_at)
+            ));
+        }
         if let Some(other) = clock.behind(&atomic.accessed) {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!(
                 "data race: a non-atomic write (`get_mut`) at {at} by thread {thread} races with an \
                  atomic access at {} by thread {other}",
-                place(atomic.accessed_at[other])
+                place(*atomic.accessed_at.get(other).ok_or("invalid atomic access lane")?)
             ));
         }
-        atomic.plain = Stamp { thread: thread as u8, at: clock.get(thread) };
+        atomic.plain = Stamp { thread: super::thread_id(thread), at: clock.get(thread) };
         atomic.plain_at = Some(at);
-        atomic.dirty = true;
-        Ok(self.histories[obj as usize].back().expect("an atomic has a store").value)
+        if core::mem::replace(&mut atomic.dirty, true) {
+            return Ok(real);
+        }
+        self.histories.get(crate::index(obj)).and_then(|stores| stores.back())
+            .map(|store| store.value).ok_or_else(|| format!("atomic {obj} has no store"))
     }
 
     /// `into_inner`: a non-atomic read of the newest value, which every store must happen
     /// before.
-    pub(crate) fn plain_read(&mut self, obj: u32, at: At, real: u64) -> Result<u64, String> {
+    pub(crate) fn plain_read(&mut self, obj: u32, at: At, real: Value) -> Result<Value, String> {
         let thread = self.tick();
-        let clock = self.threads[thread].clock;
-        if self.atomic_mut(obj).dirty {
-            return Ok(real);
-        }
-        let newest = self.histories[obj as usize].back().expect("an atomic has a store");
-        if !newest.stamp.before(&clock) {
-            // alloc: a finding's or an error's text, made once, when the model stops
+        let clock = self.thread(thread)?.clock;
+        let atomic = self.atomic_mut(obj)?;
+        if !atomic.plain.before(&clock) {
             return Err(format!(
-                "data race: a non-atomic read (`into_inner`) at {at} by thread {thread} races \
-                 with an atomic store by thread {}",
-                newest.stamp.thread
+                "data race: into_inner at {at} races with get_mut at {}",
+                place(atomic.plain_at)
             ));
         }
-        Ok(newest.value)
+        if let Some(writer) = clock.behind(&atomic.written) {
+            return Err(format!(
+                "data race: a non-atomic read (`into_inner`) at {at} by thread {thread} races \
+                 with an atomic store by thread {writer}"
+            ));
+        }
+        if atomic.dirty {
+            return Ok(real);
+        }
+        self.histories.get(crate::index(obj)).and_then(|stores| stores.back())
+            .map(|store| store.value).ok_or_else(|| format!("atomic {obj} has no store"))
     }
 
-    fn cell_mut(&mut self, obj: u32) -> &mut Cell {
-        match &mut self.objects[obj as usize].obj {
-            Object::Cell(cell) => cell,
-            _ => unreachable!("blaze-check: a cell access to another object"),
+    pub(crate) fn cell_mut(&mut self, obj: u32) -> Result<&mut Cell, String> {
+        match self.object_mut(obj)? {
+            Object::Cell(cell) => Ok(cell),
+            Object::Fence
+            | Object::Park
+            | Object::Atomic(_)
+            | Object::Mutex(_)
+            | Object::RwLock(_)
+            | Object::Condvar(_)
+            | Object::Once(_) => Err(String::from("blaze-check: a cell access to another object")),
         }
     }
 
     /// A read of an `UnsafeCell`: the last write must happen before it.
     pub(crate) fn cell_read(&mut self, obj: u32, at: At) -> Result<(), String> {
         let thread = self.tick();
-        let clock = self.threads[thread].clock;
+        let clock = self.thread(thread)?.clock;
         // alloc: called only to report a race
-        self.cell_mut(obj).read(thread, &clock, at, &|| "an `UnsafeCell`".to_owned())
+        self.cell_mut(obj)?.read(thread, &clock, at, &|| "an `UnsafeCell`".to_owned())
     }
 
     /// A write of an `UnsafeCell`: the last write and every read must happen before it.
     pub(crate) fn cell_write(&mut self, obj: u32, at: At) -> Result<(), String> {
         let thread = self.tick();
-        let clock = self.threads[thread].clock;
+        let clock = self.thread(thread)?.clock;
         // alloc: called only to report a race
-        self.cell_mut(obj).write(thread, &clock, at, Bytes::Write, &|| "an `UnsafeCell`".to_owned())
+        self.cell_mut(obj)?.write(thread, &clock, at, Bytes::Write, &|| "an `UnsafeCell`".to_owned())
     }
 
     /// A non-atomic access of the bytes `addr..addr + len` (`cell::read`, `write`, `free`),
@@ -403,21 +477,24 @@ impl Runtime {
         let Some(end) = addr.checked_add(len) else {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!(
-                "`cell::{kind:?}` at {at} of {len} bytes at {addr:#x} wraps the address space"
+                "`cell::{kind:?}` at {at} of {len} bytes wraps the address space"
             ));
         };
         if len == 0 {
             return Ok(());
         }
         let thread = self.tick();
-        let clock = self.threads[thread].clock;
+        let clock = self.thread(thread)?.clock;
         self.bytes.split(addr);
         self.bytes.split(end);
         let (from, to) = self.bytes.range(addr, end);
-        for span in &mut self.bytes.spans[from..to] {
-            let start = span.start;
+        for span in self.bytes.spans.get_mut(from..to).ok_or("invalid byte access range")? {
+            // The splits above confine each span to this access. Report offsets so
+            // replaying in a different address space gives the same diagnostic.
+            let start = span.start - addr;
+            let stop = span.end - addr;
             // alloc: called only to report a race
-            let what = || format!("the bytes at {start:#x}..{:#x}", span.end);
+            let what = || format!("bytes {start}..{stop} of the {len}-byte access");
             if span.freed {
                 let found = match kind {
                     Bytes::Read => "use after free: a read",
@@ -438,18 +515,18 @@ impl Runtime {
             }
         }
         match kind {
-            Bytes::Read => self.bytes.fill(addr, end, thread, &clock, at),
+            Bytes::Read => self.bytes.fill(addr, end, thread, &clock, at)?,
             // A write over freed bytes is a new allocation there: the allocator that reused them
             // ordered it after the free, out of the model's sight.
             Bytes::Write | Bytes::Free => {
                 let mut shadow = Cell::new();
-                shadow.write = Stamp { thread: thread as u8, at: clock.get(thread) };
+                shadow.write = Stamp { thread: super::thread_id(thread), at: clock.get(thread) };
                 shadow.write_at = Some(at);
                 self.bytes.replace(
                     addr,
                     end,
                     Span { start: addr, end, shadow, freed: kind == Bytes::Free },
-                );
+                )?;
             }
         }
         Ok(())
@@ -475,7 +552,7 @@ impl Cell {
             ));
         }
         self.reads.set(thread, clock.get(thread));
-        self.reads_at[thread] = Some(at);
+        *self.reads_at.get_mut(thread).ok_or("invalid cell read lane")? = Some(at);
         Ok(())
     }
 
@@ -500,18 +577,16 @@ impl Cell {
                 self.write.thread
             ));
         }
-        if !self.reads.le(clock) {
-            let other =
-                clock.behind(&self.reads).expect("a read not before the clock has a thread");
+        if let Some(other) = clock.behind(&self.reads) {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!(
                 "data race on {}: a {access} at {at} by thread {thread} races with the read at {} \
                  by thread {other}",
                 what(),
-                place(self.reads_at[other])
+                place(*self.reads_at.get(other).ok_or("invalid cell read lane")?)
             ));
         }
-        self.write = Stamp { thread: thread as u8, at: clock.get(thread) };
+        self.write = Stamp { thread: super::thread_id(thread), at: clock.get(thread) };
         self.write_at = Some(at);
         Ok(())
     }
@@ -557,7 +632,7 @@ impl ByteMap {
     /// The runs that start in `start..end`, as a range of `spans`.
     fn range(&self, start: usize, end: usize) -> (usize, usize) {
         let from = self.spans.partition_point(|it| it.start < start);
-        let to = from + self.spans[from..].partition_point(|it| it.start < end);
+        let to = self.spans.partition_point(|it| it.start < end);
         (from, to)
     }
 
@@ -565,7 +640,7 @@ impl ByteMap {
     fn split(&mut self, at: usize) {
         let after = self.spans.partition_point(|it| it.start < at);
         let Some(before) = after.checked_sub(1) else { return };
-        let span = &mut self.spans[before];
+        let Some(span) = self.spans.get_mut(before) else { return };
         if span.end <= at {
             return;
         }
@@ -577,24 +652,27 @@ impl ByteMap {
     }
 
     /// Puts one run over `start..end`, whose edges are boundaries.
-    fn replace(&mut self, start: usize, end: usize, span: Span) {
-        debug_assert!(span.start == start && span.end == end);
+    fn replace(&mut self, start: usize, end: usize, span: Span) -> Result<(), String> {
+        if span.start != start || span.end != end {
+            return Err(String::from("invalid byte replacement"));
+        }
         let (from, to) = self.range(start, end);
         if from == to {
             self.spans.insert(from, span);
         } else {
-            self.spans[from] = span;
+            *self.spans.get_mut(from).ok_or("invalid byte replacement index")? = span;
             self.spans.drain(from + 1..to);
         }
+        Ok(())
     }
 
     /// Records a read by `thread` over `start..end`, whose edges are boundaries: never-written
     /// gaps get runs of their own first (an initial value happens before everything).
-    fn fill(&mut self, start: usize, end: usize, thread: Tid, clock: &Clock, at: At) {
+    fn fill(&mut self, start: usize, end: usize, thread: Tid, clock: &Clock, at: At) -> Result<(), String> {
         self.scratch.clear();
         let (from, to) = self.range(start, end);
         let mut cursor = start;
-        for span in &self.spans[from..to] {
+        for span in self.spans.get(from..to).ok_or("invalid gap scan range")? {
             if span.start > cursor {
                 self.scratch.push((cursor, span.start));
             }
@@ -611,10 +689,11 @@ impl ByteMap {
             );
         }
         let (from, to) = self.range(start, end);
-        for span in &mut self.spans[from..to] {
+        for span in self.spans.get_mut(from..to).ok_or("invalid shadow range")? {
             span.shadow.reads.set(thread, clock.get(thread));
-            span.shadow.reads_at[thread] = Some(at);
+            *span.shadow.reads_at.get_mut(thread).ok_or("invalid shadow lane")? = Some(at);
         }
+        Ok(())
     }
 }
 

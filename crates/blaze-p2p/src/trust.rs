@@ -37,12 +37,13 @@ const NAMESPACE_HASH_DOMAIN: &[u8] = b"blaze-p2p-ns-v1\0";
 
 /// Maximum encoded length of the canonical Ed25519 signing preimage:
 /// `25 (domain) + 2 (ns_len) + 128 (ns) + 32 (digest) + 8 (byte_len) + 32 (pubkey) = 227`.
-pub const MAX_STATEMENT_SIGNING_BYTES: usize = 25 + 2 + MAX_NAMESPACE_LEN + 32 + 8 + 32;
+pub const MAX_STATEMENT_SIGNING_BYTES: usize =
+    RECORD_STATEMENT_DOMAIN.len() + 2 + MAX_NAMESPACE_LEN + 32 + 8 + 32;
 
 /// Typed errors returned when constructing trust policies or refusing untrusted artifacts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrustError {
-    /// Namespace was empty, exceeded [`MAX_NAMESPACE_LEN`], or was not valid UTF-8.
+    /// Namespace was not a bounded, canonical slash-separated UTF-8 name.
     InvalidNamespace,
     /// Policy `max_record_bytes` must be at least 1 byte.
     ZeroMaxRecordBytes,
@@ -74,7 +75,7 @@ impl fmt::Display for TrustError {
         match self {
             TrustError::InvalidNamespace => write!(
                 f,
-                "blaze-p2p::trust: namespace must be valid non-empty UTF-8 of at most {MAX_NAMESPACE_LEN} bytes"
+                "blaze-p2p::trust: expected a canonical relative UTF-8 namespace of at most {MAX_NAMESPACE_LEN} bytes"
             ),
             TrustError::ZeroMaxRecordBytes => {
                 f.write_str("blaze-p2p::trust: policy max_record_bytes must be non-zero")
@@ -127,20 +128,51 @@ pub fn namespace_hash(namespace: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
+pub(crate) enum NamespaceError {
+    Length(usize),
+    Utf8(core::str::Utf8Error),
+    NonCanonical,
+}
+
+/// Names are signed byte-for-byte. Reject ambiguous components before hashing or signing.
+pub(crate) fn namespace_length(namespace: &[u8]) -> Result<u8, NamespaceError> {
+    let len = match u8::try_from(namespace.len()) {
+        Ok(len) if len != 0 && namespace.len() <= MAX_NAMESPACE_LEN => len,
+        Ok(_) | Err(_) => return Err(NamespaceError::Length(namespace.len())),
+    };
+    let name = core::str::from_utf8(namespace).map_err(NamespaceError::Utf8)?;
+    if name.chars().any(|c| c.is_control() || c == '\\' || c == ':')
+        || name.split('/').any(|part| {
+            part.is_empty() || part == "." || part == ".." || part.trim() != part
+        })
+    {
+        return Err(NamespaceError::NonCanonical);
+    }
+    Ok(len)
+}
+
 fn validate_namespace(namespace: &[u8]) -> Result<u8, TrustError> {
-    if namespace.is_empty() || namespace.len() > MAX_NAMESPACE_LEN {
-        return Err(TrustError::InvalidNamespace);
+    match namespace_length(namespace) {
+        Ok(len) => Ok(len),
+        Err(NamespaceError::Length(_) | NamespaceError::Utf8(_) | NamespaceError::NonCanonical) => {
+            Err(TrustError::InvalidNamespace)
+        }
     }
-    if core::str::from_utf8(namespace).is_err() {
-        return Err(TrustError::InvalidNamespace);
+}
+
+// Both private buffers are immutable copies of validated UTF-8. Keep this display-only
+// conversion total and use an invalid name to signal an internal invariant violation.
+fn display_namespace(bytes: &[u8]) -> &str {
+    match core::str::from_utf8(bytes) {
+        Ok(name) => name,
+        Err(_) => "invalid: namespace UTF-8",
     }
-    u8::try_from(namespace.len()).map_err(|_| TrustError::InvalidNamespace)
 }
 
 /// Encodes the canonical Ed25519 signing preimage for a `CodeRecord` statement into `out`.
 ///
 /// Format:
-/// `RECORD_STATEMENT_DOMAIN || (ns_len as u16 LE) || namespace || record_digest || (byte_len as u64 LE) || publisher_key`
+/// `RECORD_STATEMENT_DOMAIN || u16_le(ns_len) || namespace || record_digest || u64_le(byte_len) || publisher_key`
 pub fn encode_signing_message_parts(
     namespace: &[u8],
     record_digest: &[u8; 32],
@@ -148,30 +180,33 @@ pub fn encode_signing_message_parts(
     publisher_key: &[u8; 32],
     out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES],
 ) -> Result<usize, TrustError> {
-    let ns_len_u8 = validate_namespace(namespace)?;
-    let mut pos = 0usize;
+    let namespace_len = validate_namespace(namespace)?;
+    Ok(write_signing_message(
+        namespace, namespace_len, record_digest, byte_len, publisher_key, out,
+    ))
+}
 
-    let domain_end = pos + RECORD_STATEMENT_DOMAIN.len();
-    out[pos..domain_end].copy_from_slice(RECORD_STATEMENT_DOMAIN);
-    pos = domain_end;
-
-    out[pos..pos + 2].copy_from_slice(&u16::from(ns_len_u8).to_le_bytes());
-    pos += 2;
-
-    let ns_end = pos + namespace.len();
-    out[pos..ns_end].copy_from_slice(namespace);
-    pos = ns_end;
-
-    out[pos..pos + 32].copy_from_slice(record_digest);
-    pos += 32;
-
-    out[pos..pos + 8].copy_from_slice(&byte_len.to_le_bytes());
-    pos += 8;
-
-    out[pos..pos + 32].copy_from_slice(publisher_key);
-    pos += 32;
-
-    Ok(pos)
+// Both callers have validated the namespace. Its length is the only variable
+// contribution to MAX_STATEMENT_SIGNING_BYTES.
+fn write_signing_message(
+    namespace: &[u8],
+    namespace_len: u8,
+    record_digest: &[u8; 32],
+    byte_len: u64,
+    publisher_key: &[u8; 32],
+    out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES],
+) -> usize {
+    let ns_len = u16::from(namespace_len).to_le_bytes();
+    let size = byte_len.to_le_bytes();
+    let fields: [&[u8]; 6] = [
+        RECORD_STATEMENT_DOMAIN, &ns_len, namespace, record_digest, &size, publisher_key,
+    ];
+    let mut written = 0;
+    for (dst, &byte) in out.iter_mut().zip(fields.into_iter().flatten()) {
+        *dst = byte;
+        written += 1;
+    }
+    written
 }
 
 /// Signed metadata statement attesting that `publisher_key` published `record_digest` of
@@ -191,7 +226,7 @@ impl fmt::Debug for SignedRecordStatement {
         f.debug_struct("SignedRecordStatement")
             .field("namespace", &self.namespace_str())
             .field("byte_len", &self.byte_len)
-            .field("publisher_key_prefix", &&self.publisher_key[..4])
+            .field("publisher_key_prefix", &self.publisher_key.get(..4).unwrap_or_default())
             .finish_non_exhaustive()
     }
 }
@@ -207,7 +242,9 @@ impl SignedRecordStatement {
     ) -> Result<Self, TrustError> {
         let namespace_len = validate_namespace(namespace)?;
         let mut ns_buf = [0u8; MAX_NAMESPACE_LEN];
-        ns_buf[..namespace.len()].copy_from_slice(namespace);
+        ns_buf.get_mut(..namespace.len())
+            .ok_or(TrustError::InvalidNamespace)?
+            .copy_from_slice(namespace);
         Ok(Self {
             namespace: ns_buf,
             namespace_len,
@@ -222,27 +259,27 @@ impl SignedRecordStatement {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 
     /// Validated UTF-8 namespace string.
     #[inline]
     #[must_use]
     pub fn namespace_str(&self) -> &str {
-        core::str::from_utf8(self.namespace_bytes()).unwrap_or("")
+        display_namespace(self.namespace_bytes())
     }
 
     /// Writes the exact canonical bytes signed by `ed25519_sig` into `out` and returns the length.
     #[must_use]
     pub fn encode_signing_message(&self, out: &mut [u8; MAX_STATEMENT_SIGNING_BYTES]) -> usize {
-        encode_signing_message_parts(
+        write_signing_message(
             self.namespace_bytes(),
+            self.namespace_len,
             &self.record_digest,
             self.byte_len,
             &self.publisher_key,
             out,
         )
-        .unwrap_or(0)
     }
 }
 
@@ -270,24 +307,29 @@ impl TrustedNamespacePolicy {
         if max_record_bytes == 0 {
             return Err(TrustError::ZeroMaxRecordBytes);
         }
-        if publisher_keys.is_empty() || publisher_keys.len() > MAX_TRUSTED_PUBLISHERS {
-            return Err(TrustError::InvalidPublisherSet);
-        }
+        let first = publisher_keys.first().ok_or(TrustError::InvalidPublisherSet)?;
+        let mut keys = [first; MAX_TRUSTED_PUBLISHERS];
+        let sorted = keys.get_mut(..publisher_keys.len()).ok_or(TrustError::InvalidPublisherSet)?;
 
         let mut ns_buf = [0u8; MAX_NAMESPACE_LEN];
-        ns_buf[..namespace.len()].copy_from_slice(namespace.as_bytes());
+        ns_buf.get_mut(..namespace.len())
+            .ok_or(TrustError::InvalidNamespace)?
+            .copy_from_slice(namespace.as_bytes());
         let ns_hash = namespace_hash(namespace.as_bytes());
 
+        // Sort compact references once, before decoding the larger verification keys.
+        for (slot, key) in sorted.iter_mut().zip(publisher_keys) {
+            *slot = key;
+        }
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
+            return Err(TrustError::DuplicatePublisherKey);
+        }
         let mut publishers: [Option<VerifyingKey>; MAX_TRUSTED_PUBLISHERS] =
             [None; MAX_TRUSTED_PUBLISHERS];
-        for (idx, raw_key) in publisher_keys.iter().enumerate() {
-            for prev in publisher_keys.iter().take(idx) {
-                if prev == raw_key {
-                    return Err(TrustError::DuplicatePublisherKey);
-                }
-            }
+        for (slot, &raw_key) in publishers.iter_mut().zip(sorted.iter()) {
             let vk = VerifyingKey::decode(raw_key).map_err(TrustError::InvalidPublisherKey)?;
-            publishers[idx] = Some(vk);
+            *slot = Some(vk);
         }
 
         Ok(Self {
@@ -304,14 +346,14 @@ impl TrustedNamespacePolicy {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 
     /// Policy namespace string.
     #[inline]
     #[must_use]
     pub fn namespace_str(&self) -> &str {
-        core::str::from_utf8(self.namespace_bytes()).unwrap_or("")
+        display_namespace(self.namespace_bytes())
     }
 
     /// Domain-separated 32-byte BLAKE3 hash of the policy's namespace.
@@ -336,14 +378,13 @@ impl TrustedNamespacePolicy {
     }
 
     fn find_publisher(&self, key: &[u8; 32]) -> Option<&VerifyingKey> {
-        for slot in self.publishers.iter().take(self.publisher_count) {
-            if let Some(vk) = slot
-                && vk.as_bytes() == key
-            {
-                return Some(vk);
-            }
+        let publishers = self.publishers.get(..self.publisher_count)?;
+        match publishers.binary_search_by(|slot| {
+            slot.as_ref().map(VerifyingKey::as_bytes).cmp(&Some(key))
+        }) {
+            Ok(index) => publishers.get(index)?.as_ref(),
+            Err(_) => None,
         }
-        None
     }
 }
 
@@ -385,7 +426,7 @@ impl VerifiedStatement {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 }
 
@@ -428,7 +469,7 @@ impl<'a> VerifiedArtifactBytes<'a> {
     #[inline]
     #[must_use]
     pub fn namespace_bytes(&self) -> &[u8] {
-        &self.namespace[..usize::from(self.namespace_len)]
+        self.namespace.get(..usize::from(self.namespace_len)).unwrap_or_default()
     }
 
     /// Copies the already-verified payload bytes into `dst[..len]` and returns a new proof token
@@ -459,7 +500,8 @@ pub fn verify_statement_only(
     expected_digest: &[u8; 32],
     statement: &SignedRecordStatement,
 ) -> Result<VerifiedStatement, TrustError> {
-    if statement.namespace_bytes() != policy.namespace_bytes() {
+    let namespace = statement.namespace_bytes();
+    if namespace.is_empty() || namespace != policy.namespace_bytes() {
         return Err(TrustError::NamespaceMismatch);
     }
     if statement.record_digest != *expected_digest {
@@ -477,7 +519,8 @@ pub fn verify_statement_only(
 
     let mut msg = [0u8; MAX_STATEMENT_SIGNING_BYTES];
     let msg_len = statement.encode_signing_message(&mut msg);
-    vk.verify(&msg[..msg_len], &statement.ed25519_sig)
+    let message = msg.get(..msg_len).ok_or(TrustError::InvalidNamespace)?;
+    vk.verify(message, &statement.ed25519_sig)
         .map_err(TrustError::InvalidSignature)?;
 
     Ok(VerifiedStatement {
@@ -495,10 +538,7 @@ pub(crate) fn verify_bytes_against_statement<'a>(
     verified_stmt: &VerifiedStatement,
     raw_bytes: &'a [u8],
 ) -> Result<VerifiedArtifactBytes<'a>, TrustError> {
-    let actual_len_u64 = u64::try_from(raw_bytes.len()).map_err(|_| {
-        TrustError::ByteLenMismatch { declared: verified_stmt.byte_len, actual: raw_bytes.len() }
-    })?;
-    if actual_len_u64 != verified_stmt.byte_len {
+    if usize::try_from(verified_stmt.byte_len) != Ok(raw_bytes.len()) {
         return Err(TrustError::ByteLenMismatch {
             declared: verified_stmt.byte_len,
             actual: raw_bytes.len(),

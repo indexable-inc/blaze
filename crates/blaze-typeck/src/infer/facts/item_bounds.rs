@@ -29,10 +29,10 @@
 //! trait's own table; it is converted here with each parameter replaced by the bound's
 //! argument at that index, which is already a solver term.
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec;
 use blaze_solve::term::{AliasKind as SAlias, Def as SDef, List as SList, Polarity, Pred, Rigid, Ty as STy, TyKind as K};
 
-use super::{Conv, FactCache, assoc_def, digest};
+use super::{Conv, FactCache, INITIAL_ARGS, assoc_def, digest, table_index};
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::hash::StableHasher;
 use crate::ids::ItemKey;
@@ -46,7 +46,7 @@ const MAX_ELABORATED: usize = 4096;
 /// The memo table number of a supertrait clause being instantiated: no record table has it
 /// (`FactCache::table` numbers them from 0 by count), and its entries are removed when the
 /// instance is done, since another instance of the same table has other arguments.
-const INSTANCE_TAB: u32 = u32::MAX;
+const INSTANCE_TAB: usize = usize::MAX;
 
 impl<'a> FactCache<'a> {
     /// The item bounds at `self.preds[start..]` of the synthetic associated type `assoc` whose
@@ -62,27 +62,31 @@ impl<'a> FactCache<'a> {
     /// answered "not a future" (a false E0277). A bound whose `Self` is anything else is kept.
     pub(super) fn opaque_self_as_projection(&mut self, start: usize, opaque: ItemKey, assoc: SDef) -> Result<(), Stop> {
         for i in start..self.preds.len() {
-            match self.preds[i] {
+            let pred = *self.preds.get(i).ok_or(CheckError::Limit(Limit::Table))?;
+            match pred {
                 Pred::Trait { trait_, args, polarity } => {
                     if let Some(args) = self.self_swapped(args, opaque, assoc)? {
-                        self.preds[i] = Pred::Trait { trait_, args, polarity };
+                        *self.preds.get_mut(i).ok_or(CheckError::Limit(Limit::Table))? = Pred::Trait { trait_, args, polarity };
                     }
                 }
                 Pred::HostEffect { trait_, args, constness } => {
                     if let Some(args) = self.self_swapped(args, opaque, assoc)? {
-                        self.preds[i] = Pred::HostEffect { trait_, args, constness };
+                        *self.preds.get_mut(i).ok_or(CheckError::Limit(Limit::Table))? = Pred::HostEffect { trait_, args, constness };
                     }
                 }
                 Pred::Projection { alias, term } => {
-                    let node = *self.nodes.get(alias.0 as usize).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: alias.0, child: alias.0 }))?;
+                    let node = *self.nodes.get(crate::u32_to_usize(alias.0)).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: alias.0, child: alias.0 }))?;
                     let K::Alias(rigid, SAlias::Projection, def, l) = node else { continue };
                     if let Some(l) = self.self_swapped(l, opaque, assoc)? {
-                        let alias = STy(self.nodes.len() as u32);
-                        self.nodes.push(K::Alias(rigid, SAlias::Projection, def, l));
-                        self.preds[i] = Pred::Projection { alias, term };
+                        let alias = STy(table_index(self.nodes.len())?);
+                        self.nodes.try_push(K::Alias(rigid, SAlias::Projection, def, l)).map_err(|r| crate::error::table_alloc(r.why))?;
+                        *self.preds.get_mut(i).ok_or(CheckError::Limit(Limit::Table))? = Pred::Projection { alias, term };
                     }
                 }
-                _ => {}
+                Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+                | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+                | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ForFields { .. }
+                | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => {}
             }
         }
         Ok(())
@@ -96,19 +100,21 @@ impl<'a> FactCache<'a> {
             return Ok(None);
         }
         let malformed = || -> Stop { CheckError::Malformed(Malformed::TypeOrder { node: l.start, child: l.start }).into() };
-        let first = *self.lists.get(l.start as usize).ok_or_else(malformed)?;
-        let node = *self.nodes.get(first.0 as usize).ok_or_else(malformed)?;
+        let end = crate::u32_to_usize(l.start.checked_add(l.len).ok_or_else(malformed)?);
+        let original = self.lists.get(crate::u32_to_usize(l.start)..end).ok_or_else(malformed)?;
+        let first = *original.first().ok_or_else(malformed)?;
+        let node = *self.nodes.get(crate::u32_to_usize(first.0)).ok_or_else(malformed)?;
         let K::Alias(rigid, SAlias::Opaque, def, args) = node else { return Ok(None) };
         if def != SDef(opaque.0) {
             return Ok(None);
         }
-        let projection = STy(self.nodes.len() as u32);
-        self.nodes.push(K::Alias(rigid, SAlias::Projection, assoc, args));
-        let start = self.lists.len() as u32;
-        self.lists.push(projection);
-        for j in 1..l.len {
-            let t = *self.lists.get((l.start + j) as usize).ok_or_else(malformed)?;
-            self.lists.push(t);
+        let projection = STy(table_index(self.nodes.len())?);
+        self.nodes.try_push(K::Alias(rigid, SAlias::Projection, assoc, args)).map_err(|r| crate::error::table_alloc(r.why))?;
+        let start = table_index(self.lists.len())?;
+        self.lists.try_push(projection).map_err(|r| crate::error::table_alloc(r.why))?;
+        for j in crate::u32_to_usize(l.start) + 1..end {
+            let t = *self.lists.get(j).ok_or_else(malformed)?;
+            self.lists.try_push(t).map_err(|r| crate::error::table_alloc(r.why))?;
         }
         Ok(Some(SList { start, len: l.len }))
     }
@@ -118,14 +124,17 @@ impl<'a> FactCache<'a> {
     /// clauses with `Tr`'s parameters replaced by `X, args`, each trait bound once. Returns a
     /// digest of the trait definitions read, for the row's digest.
     pub(super) fn elaborate_item_bounds<W: World>(&mut self, start: usize, reads: &mut Reads<'_, '_, W>) -> Result<u64, Stop> {
+        if self.preds.len().checked_sub(start).ok_or(CheckError::Limit(Limit::Table))? > MAX_ELABORATED {
+            return Err(CheckError::Limit(Limit::Supertraits).into());
+        }
         let mut read = 0u64;
-        let mut put: Vec<u32, blaze_own::Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut with: Vec<STy, blaze_own::Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut put = crate::scratch_vec(self.alloc);
+        let mut subst = crate::scratch_vec(self.alloc);
         let mut seen = ListIndex::new_in(self.alloc);
         let mut indexed = start;
         let mut i = start;
         while i < self.preds.len() {
-            let p = self.preds[i];
+            let p = *self.preds.get(i).ok_or(CheckError::Limit(Limit::Table))?;
             i += 1;
             let Pred::Trait { trait_, args, polarity: Polarity::Positive } = p else { continue };
             let k = ItemKey(trait_.0);
@@ -135,26 +144,31 @@ impl<'a> FactCache<'a> {
             if t.supertraits.is_empty() {
                 continue;
             }
-            with.clear();
-            for j in 0..args.len {
-                let a = *self.lists.get((args.start + j) as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
-                with.push(a);
-            }
+            subst.clear();
+            let terms = args.start.checked_add(args.len)
+                .and_then(|end| self.lists.get(crate::u32_to_usize(args.start)..crate::u32_to_usize(end)))
+                .ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
+            with alloc = self.alloc { subst.try_extend_from_slice(terms).map_err(crate::error::table_alloc)?; }
             let c = Conv { q, tab: INSTANCE_TAB, t: t.types };
             put.clear();
-            for cl in t.supertraits {
-                let Some(sp) = self.instantiate(c, k, *cl, &with, &mut put)? else { continue };
-                if self.bound_listed(start, sp, &mut seen, &mut indexed)? {
-                    continue;
+            // A failed substitution must not leave arguments in the next instance's memo.
+            let result = (|| -> Result<(), Stop> {
+                for cl in t.supertraits {
+                    let Some(sp) = self.instantiate(c, k, *cl, &subst, &mut put)? else { continue };
+                    if self.bound_listed(start, sp, &mut seen, &mut indexed)? {
+                        continue;
+                    }
+                    if self.preds.len() - start >= MAX_ELABORATED {
+                        return Err(CheckError::Limit(Limit::Supertraits).into());
+                    }
+                    self.preds.try_push(sp).map_err(|r| crate::error::table_alloc(r.why))?;
                 }
-                if self.preds.len() - start >= MAX_ELABORATED {
-                    return Err(CheckError::Limit(Limit::Supertraits).into());
-                }
-                self.preds.push(sp);
-            }
+                Ok(())
+            })();
             for n in put.iter() {
                 self.memo.remove(&(INSTANCE_TAB, *n));
             }
+            result?;
         }
         Ok(read)
     }
@@ -164,27 +178,36 @@ impl<'a> FactCache<'a> {
     /// terms are made anew): it is listed again, which changes no answer.
     fn bound_listed(&self, from: usize, p: Pred, seen: &mut ListIndex<'a>, indexed: &mut usize) -> Result<bool, CheckError> {
         let Pred::Trait { trait_, args, polarity } = p else { return Ok(false) };
-        let listed = self.preds.get(from..).unwrap_or(&[]);
+        let listed = self.preds.get(from..).ok_or(CheckError::Limit(Limit::Table))?;
+        let terms = |l: SList| l.start.checked_add(l.len)
+            .and_then(|end| self.lists.get(crate::u32_to_usize(l.start)..crate::u32_to_usize(end)));
+        let Some(query) = terms(args) else { return Ok(false) };
         let same = |q: &Pred| match *q {
             Pred::Trait { trait_: t2, args: a2, polarity: p2 } => {
                 t2 == trait_
                     && p2 == polarity
                     && a2.len == args.len
-                    && (0..args.len).all(|j| self.lists.get((args.start + j) as usize) == self.lists.get((a2.start + j) as usize))
+                    && terms(a2) == Some(query)
             }
-            _ => false,
+            Pred::HostEffect { .. } | Pred::Projection { .. }
+            | Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+            | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ForFields { .. }
+            | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => false,
         };
         if listed.len() > crate::machine::NAME_HASH_THRESHOLD {
             // Index only appended predicates, including non-traits so ids stay relative to
             // `from`. A partially written list can change as terms are appended. Keep the
             // linear comparison until the whole prefix and the query have stable hashes.
             while *indexed < self.preds.len() {
-                let Some(hash) = self.bound_hash(self.preds[*indexed]) else { break };
+                let Some(hash) = self.bound_hash(*self.preds.get(*indexed).ok_or(CheckError::Limit(Limit::Table))?) else { break };
                 seen.push(hash)?;
                 *indexed += 1;
             }
-            if *indexed == self.preds.len() && let Some(hash) = self.bound_hash(p) {
-                return Ok(seen.find(hash, |id| same(&listed[id as usize])).is_some());
+            if *indexed == self.preds.len() {
+                if let Some(hash) = self.bound_hash(p) {
+                    return Ok(seen.find(hash, |id| listed.get(crate::u32_to_usize(id)).is_some_and(same)).is_some());
+                }
             }
         }
         Ok(listed.iter().any(same))
@@ -193,7 +216,7 @@ impl<'a> FactCache<'a> {
     fn bound_hash(&self, p: Pred) -> Option<u64> {
         let Pred::Trait { trait_, args, .. } = p else { return Some(0) };
         let end = args.start.checked_add(args.len)?;
-        let terms = self.lists.get(args.start as usize..end as usize)?;
+        let terms = self.lists.get(crate::u32_to_usize(args.start)..crate::u32_to_usize(end))?;
         let mut h = StableHasher::new("blaze-typeck item bound");
         h.u128(trait_.0);
         for term in terms {
@@ -204,29 +227,29 @@ impl<'a> FactCache<'a> {
     }
 
     /// The clause `cl` of `c`'s table (trait `of`'s supertraits) as a solver predicate, `Param(i)`
-    /// and `ConstParam(i)` replaced by `with[i]` (`FactCache::clauses`, substituting). `None`: a
+    /// and `ConstParam(i)` replaced by `subst[i]` (`FactCache::clauses`, substituting). `None`: a
     /// `where const` clause under the planted bug that drops them.
     fn instantiate(
         &mut self,
         c: Conv<'_>,
         of: ItemKey,
         cl: PClause,
-        with: &[STy],
-        put: &mut Vec<u32, blaze_own::Alloc<'a>>,
+        subst: &[STy],
+        put: &mut Vec<u32>,
     ) -> Result<Option<Pred>, Stop> {
         let p = match cl {
             PClause::Trait { trait_, args } => {
                 let site = crate::error::ParamSite::Supertrait { of, super_: trait_ };
-                Pred::Trait { trait_: SDef(trait_.0), args: self.instance_list(c, args, with, put, site)?, polarity: Polarity::Positive }
+                Pred::Trait { trait_: SDef(trait_.0), args: self.instance_list(c, args, subst, put, site)?, polarity: Polarity::Positive }
             }
             PClause::Projection { trait_, args, name, term } => {
                 let site = crate::error::ParamSite::Supertrait { of, super_: trait_ };
                 let d = assoc_def(trait_, name);
-                self.names.insert(d, (trait_, name));
-                let args = self.instance_list(c, args, with, put, site)?;
-                let term = self.instance_ty(c, term, with, put, site)?;
-                let alias = self.nodes.len() as u32;
-                self.nodes.push(K::Alias(Rigid::No, SAlias::Projection, SDef(d), args));
+                self.record_name(d, trait_, name);
+                let args = self.instance_list(c, args, subst, put, site)?;
+                let term = self.instance_ty(c, term, subst, put, site)?;
+                let alias = table_index(self.nodes.len())?;
+                self.nodes.try_push(K::Alias(Rigid::No, SAlias::Projection, SDef(d), args)).map_err(|r| crate::error::table_alloc(r.why))?;
                 Pred::Projection { alias: STy(alias), term }
             }
             PClause::Const { cond, args } => {
@@ -235,14 +258,14 @@ impl<'a> FactCache<'a> {
                     return Ok(None);
                 }
                 let site = crate::error::ParamSite::Supertrait { of, super_: cond };
-                Pred::ConstHolds { cond: SDef(cond.0), args: self.instance_list(c, args, with, put, site)? }
+                Pred::ConstHolds { cond: SDef(cond.0), args: self.instance_list(c, args, subst, put, site)? }
             }
             PClause::ForFields { container, trait_, args } => {
                 let site = crate::error::ParamSite::Supertrait { of, super_: trait_ };
                 Pred::ForFields {
-                    container: self.instance_ty(c, container, with, put, site)?,
+                    container: self.instance_ty(c, container, subst, put, site)?,
                     trait_: SDef(trait_.0),
-                    args_after_self: self.instance_list(c, args, with, put, site)?,
+                    args_after_self: self.instance_list(c, args, subst, put, site)?,
                 }
             }
             // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
@@ -252,69 +275,72 @@ impl<'a> FactCache<'a> {
     }
 
     /// The list `l` of `c`'s table, each term instantiated ([`Self::instance_ty`]); `site` is
-    /// named by a parameter past `with`.
+    /// named by a parameter past `subst`.
     fn instance_list(
         &mut self,
         c: Conv<'_>,
         l: crate::ids::List,
-        with: &[STy],
-        put: &mut Vec<u32, blaze_own::Alloc<'a>>,
+        subst: &[STy],
+        put: &mut Vec<u32>,
         site: crate::error::ParamSite,
     ) -> Result<SList, Stop> {
-        let mut terms: Vec<STy, blaze_own::Alloc<'a>> = Vec::with_capacity_in(l.len as usize, self.alloc);
-        for i in l.range() {
-            let p = c.t.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(c.q)))?;
-            terms.push(self.instance_ty(c, p, with, put, site)?);
+        let items = c.t.list(l)?;
+        let mut terms = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            terms.try_reserve_exact(items.len().min(INITIAL_ARGS)).map_err(crate::error::table_alloc)?;
+            for &p in items {
+                terms.try_push(self.instance_ty(c, p, subst, put, site)?).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
-        let start = self.lists.len() as u32;
-        self.lists.extend_from_slice(&terms);
+        let start = table_index(self.lists.len())?;
+        self.lists.try_extend_from_slice(&terms).map_err(crate::error::table_alloc)?;
         Ok(SList { start, len: l.len })
     }
 
     /// The solver term of `root` of `c`'s table with `Param(i)` and `ConstParam(i)` replaced by
-    /// `with[i]`: `FactCache::ty`'s walk (children first, by a work list; a child comes before
+    /// `subst[i]`: `FactCache::ty`'s walk (children first, by a work list; a child comes before
     /// its parent in the table, so it ends) under the instance's memo number, each node it
-    /// enters there named in `put`. A parameter past `with` is refused by name.
+    /// enters there named in `put`. A parameter past `subst` is refused by name.
     fn instance_ty(
         &mut self,
         c: Conv<'_>,
         root: PTy,
-        with: &[STy],
-        put: &mut Vec<u32, blaze_own::Alloc<'a>>,
+        subst: &[STy],
+        put: &mut Vec<u32>,
         site: crate::error::ParamSite,
     ) -> Result<STy, Stop> {
-        self.work.clear();
-        self.work.push((root.0, false));
-        while let Some((n, expanded)) = self.work.pop() {
+        self.work.value_mut().clear();
+        with alloc = self.alloc { self.work.value_mut().try_push((root.0, false)).map_err(|r| crate::error::table_alloc(r.why))?; }
+        while let Some((n, expanded)) = self.work.value_mut().pop() {
             if self.memo.contains_key(&(c.tab, n)) {
                 continue;
             }
             let node = c.t.node(PTy(n)).map_err(Stop::from)?;
             if let PNode::Param(i) | PNode::ConstParam(i) = node {
-                let Some(&s) = with.get(i as usize) else {
-                    return Err(CheckError::Malformed(Malformed::Param { index: i, args: with.len() as u32, site }).into());
+                let Some(&s) = subst.get(crate::u32_to_usize(i)) else {
+                    return Err(CheckError::Malformed(Malformed::Param { index: i, args: table_index(subst.len())?, site }).into());
                 };
+                with alloc = self.alloc { put.try_push(n).map_err(|r| crate::error::table_alloc(r.why))?; }
                 self.memo.insert((c.tab, n), s);
-                put.push(n);
                 continue;
             }
             if !expanded {
-                self.work.push((n, true));
-                self.kids.clear();
-                crate::portable::node_children(c.t, node, &mut self.kids)?;
-                for &ch in &self.kids {
+                with alloc = self.alloc { self.work.value_mut().try_push((n, true)).map_err(|r| crate::error::table_alloc(r.why))?; }
+                self.kids.value_mut().clear();
+                with alloc = self.alloc { crate::portable::node_children(c.t, node, self.kids.value_mut())?; }
+                for &ch in self.kids.iter() {
                     if ch >= n {
                         return Err(CheckError::Malformed(Malformed::TypeOrder { node: n, child: ch }).into());
                     }
-                    self.work.push((ch, false));
+                    with alloc = self.alloc { self.work.value_mut().try_push((ch, false)).map_err(|r| crate::error::table_alloc(r.why))?; }
                 }
                 continue;
             }
             let k = self.convert(c, PTy(n), node)?;
-            let s = STy(self.nodes.len() as u32);
-            self.nodes.push(k);
+            let s = STy(table_index(self.nodes.len())?);
+            self.nodes.try_push(k).map_err(|r| crate::error::table_alloc(r.why))?;
+            with alloc = self.alloc { put.try_push(n).map_err(|r| crate::error::table_alloc(r.why))?; }
             self.memo.insert((c.tab, n), s);
-            put.push(n);
         }
         self.memo.get(&(c.tab, root.0)).copied().ok_or(CheckError::Malformed(Malformed::TypeOrder { node: root.0, child: root.0 }).into())
     }

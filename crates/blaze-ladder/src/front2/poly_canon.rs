@@ -45,6 +45,7 @@
 //!   - Observed drop glue for `T: Drop` (`needs_drop == true`) keeps the argument concrete.
 //! - [`CanonLevel::Concrete`] -> [`CanonTy::Concrete`]`(arg.ty)`: default whenever uncertain.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use core::fmt;
 
 use blaze_build::abi::Pass;
@@ -134,7 +135,7 @@ impl fmt::Display for PolyError {
     }
 }
 
-impl core::error::Error for PolyError {}
+impl std::error::Error for PolyError {}
 
 // ---------------------------------------------------------------------------
 // ParamUse bitflags & CanonLevel lattice
@@ -438,6 +439,27 @@ pub enum AbiClass {
 }
 
 impl AbiClass {
+    const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Zst => 0,
+            Self::Int8Zext => 1,
+            Self::Int8Sext => 2,
+            Self::Int16Zext => 3,
+            Self::Int16Sext => 4,
+            Self::Int32 => 5,
+            Self::Int64 => 6,
+            Self::Int128 => 7,
+            Self::Float16 => 8,
+            Self::Float32 => 9,
+            Self::Float64 => 10,
+            Self::Float128 => 11,
+            Self::WideSlice => 12,
+            Self::WideDyn => 13,
+            Self::Indirect => 14,
+            Self::Ptr64 => 15,
+        }
+    }
+
     /// Maps a Rust-ABI [`Pass`] from `blaze_build::layout::Layout::rust_pass` to its
     /// canonical [`AbiClass`]. Returns `None` for non-Rust C-ABI passes or unsupported vector
     /// registers (conservatively keeping such types concrete).
@@ -502,7 +524,8 @@ impl NicheShape {
     pub const fn from_niche(n: Niche) -> NicheShape {
         NicheShape {
             offset: n.offset,
-            scalar_bytes: n.scalar.prim.size() as u8,
+            // Prim::Int stores a u8 width. All other primitives are at most 16 bytes.
+            scalar_bytes: blaze_own::blaze_int::Cast::<u64, u8>::truncate(n.scalar.prim.size()),
             valid_start: n.scalar.valid.start,
             valid_end: n.scalar.valid.end,
         }
@@ -511,7 +534,7 @@ impl NicheShape {
     /// Standard non-null 8-byte pointer niche (`offset = 0`, `1..=u64::MAX`), shared by `&T`,
     /// `&mut T`, `NonNull<T>`, `Box<T>`, `fn()`, and `NonZero<u64>` / `NonZero<usize>`.
     pub const NON_NULL_PTR: NicheShape =
-        NicheShape { offset: 0, scalar_bytes: 8, valid_start: 1, valid_end: u64::MAX as u128 };
+        NicheShape { offset: 0, scalar_bytes: 8, valid_start: 1, valid_end: blaze_own::blaze_int::Cast::<u64, u128>::widen(u64::MAX) };
 
     /// Standard `bool` niche (`offset = 0`, `0..=1`, `None` encoded as `2`).
     pub const BOOL: NicheShape = NicheShape { offset: 0, scalar_bytes: 1, valid_start: 0, valid_end: 1 };
@@ -878,7 +901,12 @@ pub enum AdtParamUse {
 impl AdtParamUse {
     #[inline]
     pub const fn join(self, other: AdtParamUse) -> AdtParamUse {
-        if (self as u8) >= (other as u8) { self } else { other }
+        match (self, other) {
+            (Self::Concrete, _) | (_, Self::Concrete) => Self::Concrete,
+            (Self::ByValue, _) | (_, Self::ByValue) => Self::ByValue,
+            (Self::OpaquePtr, _) | (_, Self::OpaquePtr) => Self::OpaquePtr,
+            (Self::Unused, Self::Unused) => Self::Unused,
+        }
     }
 
     #[inline]
@@ -892,6 +920,13 @@ impl AdtParamUse {
 
 /// Read-only facts supplied to the sans-IO polymorphization analyzer (Rule 14, Rule 75).
 pub trait AnalysisFacts {
+    /// True only when resolution proves this expression calls its canonical standard
+    /// library item, including any nested calls or macro arguments. Even `core::mem`
+    /// can be shadowed. Without resolution defer to the checked walk with ItemKeys.
+    fn verified_std_call(&self, _expression: &[(&str, SyntaxKind)]) -> bool {
+        false
+    }
+
     /// Well-known `core::marker::PhantomData` ADT key, if present.
     fn phantom_data(&self) -> Option<ItemKey> {
         None
@@ -1039,8 +1074,8 @@ pub fn analyze_adt_fields<'a>(
     if input.param_count > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: input.param_count });
     }
-    let mut out = Covariant::new(with alloc = alloc { CapVec::with_capacity(input.param_count as usize) }, alloc);
-    with alloc = alloc { out.resize(input.param_count as usize, AdtParamUse::Unused) }
+    let mut out = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(input.param_count)) }, alloc);
+    with alloc = alloc { out.resize(u32_idx(input.param_count), AdtParamUse::Unused) }
     if facts.phantom_data() == Some(input.key) {
         return Ok(out);
     }
@@ -1070,29 +1105,32 @@ pub fn analyze_adt_graph<'a>(
 ) -> Result<AdtGraphSummary<'a>, PolyError> {
     with alloc = alloc {
         let mut keys = Covariant::new(CapVec::with_capacity(adts.len()), alloc);
-        let mut total_params: usize = 0;
+        let mut total_params: u32 = 0;
         for a in adts {
             if a.param_count > MAX_GENERIC_PARAMS {
                 return Err(PolyError::TooManyParams { count: a.param_count });
             }
-            total_params += a.param_count as usize;
+            total_params = total_params.checked_add(a.param_count).ok_or(PolyError::TableFull)?;
         }
-        let mut uses = Covariant::new(CapVec::with_capacity(total_params), alloc);
+        let total_params = u32_idx(total_params);
+        let mut uses = Covariant::new(
+            CapVec::try_with_capacity(total_params).map_err(|_| PolyError::TableFull)?,
+            alloc,
+        );
         uses.resize(total_params, AdtParamUse::Unused);
 
         // Build deterministic index sorted by ItemKey so lookups are O(log N) and order-independent.
         let mut sorted_order = Covariant::new(CapVec::with_capacity(adts.len()), alloc);
-        for (idx, a) in adts.iter().enumerate() {
-            sorted_order.push((a.key, idx));
+        for a in adts {
+            sorted_order.push((a.key, a));
         }
         sorted_order.sort_unstable_by_key(|row| row.0);
 
         let mut offset: u32 = 0;
-        for &(key, orig_idx) in sorted_order.iter() {
-            let a = &adts[orig_idx];
+        for &(key, a) in sorted_order.iter() {
             keys.push((key, offset, a.param_count, a.has_drop_impl));
             if external_facts.non_null() == Some(key) && a.param_count > 0 {
-                uses[offset as usize] = AdtParamUse::OpaquePtr;
+                *uses.get_mut(u32_idx(offset)).ok_or(PolyError::TableFull)? = AdtParamUse::OpaquePtr;
             }
             offset += a.param_count;
         }
@@ -1102,16 +1140,15 @@ pub fn analyze_adt_graph<'a>(
 
         for _iter in 0..MAX_FIXED_POINT_ITERS {
             let mut changed = false;
-            for (pos, &(key, orig_idx)) in sorted_order.iter().enumerate() {
+            for (pos, &(key, a)) in sorted_order.iter().enumerate() {
                 if external_facts.phantom_data() == Some(key) || external_facts.non_null() == Some(key) {
                     continue;
                 }
-                let a = &adts[orig_idx];
-                let (_, start, len, mut has_drop) = keys[pos];
-                let start = start as usize;
-                let len = len as usize;
+                let (_, start, len, mut has_drop) = *keys.as_slice().get(pos).ok_or(PolyError::TableFull)?;
+                let start = u32_idx(start);
+                let len = u32_idx(len);
                 scratch_out.clear();
-                scratch_out.extend_from_slice(&uses[start..start + len]);
+                scratch_out.extend_from_slice(uses.as_slice().get(start..start + len).ok_or(PolyError::TableFull)?);
                 let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
                 for &field_ty in a.field_tys {
                     let target = UsageTarget::Fields {
@@ -1119,12 +1156,14 @@ pub fn analyze_adt_graph<'a>(
                     };
                     walk_usage(field_ty, WalkCtx::ByValue, a.tys, external_facts, target, &mut stack)?;
                 }
-                if has_drop && !keys[pos].3 {
-                    keys[pos].3 = true;
+                let row = keys.get_mut(pos).ok_or(PolyError::TableFull)?;
+                if has_drop && !row.3 {
+                    row.3 = true;
                     changed = true;
                 }
-                for i in 0..len {
-                    if uses[start + i].join_assign(scratch_out[i]) {
+                let slots = uses.as_mut_slice().get_mut(start..start + len).ok_or(PolyError::TableFull)?;
+                for (slot, &next) in slots.iter_mut().zip(scratch_out.iter()) {
+                    if slot.join_assign(next) {
                         changed = true;
                     }
                 }
@@ -1145,8 +1184,8 @@ struct AdtGraphView<'a> {
 impl<'a> AdtGraphView<'a> {
     fn get(&self, adt: ItemKey) -> Option<(&'a [AdtParamUse], bool)> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
-        let (_, start, len, has_drop) = self.keys[idx];
-        Some((&self.uses[start as usize..(start + len) as usize], has_drop))
+        let (_, start, len, has_drop) = *self.keys.get(idx)?;
+        Some((self.uses.get(u32_idx(start)..u32_idx(start.checked_add(len)?))?, has_drop))
     }
 }
 
@@ -1216,8 +1255,9 @@ fn walk_usage(
                 let constant = matches!(node, PNode::ConstParam(_));
                 match &mut target {
                     UsageTarget::Fields { out, .. } => {
-                        let Some(slot) = out.get_mut(index as usize) else {
-                            return Err(PolyError::ParamOutOfRange { index, param_count: out.len() as u32 });
+                        let Some(slot) = out.get_mut(u32_idx(index)) else {
+                            let param_count = u32::try_from(out.len()).map_err(|_| PolyError::TableFull)?;
+                            return Err(PolyError::ParamOutOfRange { index, param_count });
                         };
                         if !constant || ctx != WalkCtx::Phantom {
                             slot.join_assign(if constant { AdtParamUse::Concrete } else { ctx.to_adt_use() });
@@ -1227,8 +1267,9 @@ fn walk_usage(
                         if constant && ctx == WalkCtx::Phantom {
                             continue;
                         }
-                        let Some(slot) = out.get_mut(index as usize) else {
-                            return Err(PolyError::ParamOutOfRange { index, param_count: out.len() as u32 });
+                        let Some(slot) = out.get_mut(u32_idx(index)) else {
+                            let param_count = u32::try_from(out.len()).map_err(|_| PolyError::TableFull)?;
+                            return Err(PolyError::ParamOutOfRange { index, param_count });
                         };
                         *slot |= if constant { ParamUse::CONST_PARAM } else { ctx.to_param_use(*layout, *concrete) };
                     }
@@ -1309,19 +1350,22 @@ fn walk_usage(
                         UsageTarget::Fields { graph: Some(g), .. } => g.get(k).or_else(|| facts.adt_summary(k)),
                         UsageTarget::Fields { graph: None, .. } | UsageTarget::Params { .. } => facts.adt_summary(k),
                     };
-                    if let Some((uses, dropping)) = summary
-                        && uses.len() == args.len()
-                        && !(argument && check_drop && dropping)
-                    {
-                        if check_drop && dropping && let UsageTarget::Fields { has_drop, .. } = &mut target {
-                            **has_drop = true;
+                    if let Some((uses, dropping)) = summary {
+                        if uses.len() == args.len()
+                            && !(argument && check_drop && dropping)
+                        {
+                            if check_drop && dropping {
+                                if let UsageTarget::Fields { has_drop, .. } = &mut target {
+                                    **has_drop = true;
+                                }
+                            }
+                            for (&arg, &pu) in args.iter().zip(uses.iter()) {
+                                let child_drop = check_drop && (pu == AdtParamUse::ByValue
+                                    || (fields && pu == AdtParamUse::Concrete));
+                                stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
+                            }
+                            continue;
                         }
-                        for (&arg, &pu) in args.iter().zip(uses.iter()) {
-                            let child_drop = check_drop && (pu == AdtParamUse::ByValue
-                                || (fields && pu == AdtParamUse::Concrete));
-                            stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
-                        }
-                        continue;
                     }
                     if let UsageTarget::Fields { has_drop, .. } = &mut target {
                         **has_drop |= check_drop;
@@ -1345,12 +1389,13 @@ fn walk_usage(
                         IntrinsicClass::LayoutOnly => WalkCtx::ByValue,
                         IntrinsicClass::Reflection | IntrinsicClass::ValueOp | IntrinsicClass::UnsizedMeta => WalkCtx::Concrete,
                     }
-                } else if !facts.is_trait_method(k) && !items.is_empty()
-                    && let UsageTarget::Params { source: UsageSource::Body(edges), .. } = &mut target
-                {
-                    append_edge(edges, k, l, false);
-                    continue;
                 } else {
+                    if !facts.is_trait_method(k) && !items.is_empty() {
+                        if let UsageTarget::Params { source: UsageSource::Body(edges), .. } = &mut target {
+                            append_edge(edges, k, l, false);
+                            continue;
+                        }
+                    }
                     WalkCtx::Concrete
                 };
                 for &child in items {
@@ -1491,6 +1536,7 @@ impl IntrinsicClass {
             | Which::BlazeVariantName
             | Which::BlazeFieldName
             | Which::BlazeTypeSchemaHash
+            | Which::BlazeFnCodeHash
             | Which::BlazeCodeId
             | Which::FieldRepresentingTypeName
             | Which::TypeIdVariantName
@@ -1586,12 +1632,12 @@ pub struct FnAnalysis<'a> {
 }
 
 impl<'a> FnAnalysis<'a> {
-    /// Generic arguments passed on `edge`.
+    /// Generic arguments passed on `edge`, empty for an invalid range.
     #[inline]
     pub fn edge_arg_slice(&self, edge: &CallEdge) -> &[PTy] {
-        let start = edge.args_start as usize;
-        let end = start + edge.args_len as usize;
-        &self.edge_args[start..end]
+        let start = u32_idx(edge.args_start);
+        let end = start.saturating_add(u32_idx(edge.args_len));
+        self.edge_args.as_slice().get(start..end).unwrap_or_default()
     }
 }
 
@@ -1660,19 +1706,21 @@ pub struct PropagatedUsage<'a> {
 }
 
 impl<'a> PropagatedUsage<'a> {
-    /// Final [`ParamUse`] slice for function `fn_idx` (same index as `analyses[fn_idx]`).
+    /// Final [`ParamUse`] slice for function `fn_idx` (same index as the input analyses).
+    /// Returns an empty slice for an unknown function index.
     #[inline]
     pub fn get_index(&self, fn_idx: usize) -> &[ParamUse] {
-        let (start, len) = self.by_order[fn_idx];
-        &self.usage[start as usize..(start + len) as usize]
+        self.by_order.as_slice().get(fn_idx).and_then(|&(start, len)| {
+            self.usage.as_slice().get(u32_idx(start)..u32_idx(start.checked_add(len)?))
+        }).unwrap_or_default()
     }
 
     /// Final [`ParamUse`] slice for function `item` in `O(log N)`.
     #[inline]
     pub fn get(&self, item: ItemKey) -> Option<&[ParamUse]> {
         let pos = self.index.binary_search_by_key(&item, |row| row.0).ok()?;
-        let (_, start, len) = self.index[pos];
-        Some(&self.usage[start as usize..(start + len) as usize])
+        let (_, start, len) = *self.index.as_slice().get(pos)?;
+        self.usage.as_slice().get(u32_idx(start)..u32_idx(start.checked_add(len)?))
     }
 }
 
@@ -1693,18 +1741,22 @@ pub fn propagate_call_graph<'a, 't>(
     facts: &dyn AnalysisFacts,
     alloc: Alloc<'a>,
 ) -> Result<PropagatedUsage<'a>, PolyError> {
-    let mut total_params: usize = 0;
+    let mut total_params: u32 = 0;
     for a in analyses {
-        total_params += a.local_use.len();
+        let len = u32::try_from(a.local_use.len()).map_err(|_| PolyError::TableFull)?;
+        total_params = total_params.checked_add(len).ok_or(PolyError::TableFull)?;
     }
     with alloc = alloc {
-        let mut usage = Covariant::new(CapVec::with_capacity(total_params), alloc);
+        let mut usage = Covariant::new(
+            CapVec::try_with_capacity(u32_idx(total_params)).map_err(|_| PolyError::TableFull)?,
+            alloc,
+        );
         let mut by_order = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
         let mut index = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
 
         for a in analyses {
-            let start = usage.len() as u32;
-            let len = a.local_use.len() as u32;
+            let start = u32::try_from(usage.len()).map_err(|_| PolyError::TableFull)?;
+            let len = u32::try_from(a.local_use.len()).map_err(|_| PolyError::TableFull)?;
             usage.extend_from_slice(a.local_use.as_slice());
             by_order.push((start, len));
             index.push((a.item, start, len));
@@ -1720,27 +1772,30 @@ pub fn propagate_call_graph<'a, 't>(
                 if caller.call_edges.is_empty() {
                     continue;
                 }
-                let (c_start, c_len) = by_order[caller_idx];
-                let c_start = c_start as usize;
-                let c_len = c_len as usize;
+                let (c_start, c_len) = *by_order.as_slice().get(caller_idx).ok_or(PolyError::TableFull)?;
+                let c_start = u32_idx(c_start);
+                let c_len = u32_idx(c_len);
                 next_caller.clear();
-                next_caller.extend_from_slice(&usage[c_start..c_start + c_len]);
+                next_caller.extend_from_slice(usage.as_slice().get(c_start..c_start + c_len).ok_or(PolyError::TableFull)?);
                 let caller_tys = tys_of(caller_idx);
 
                 for edge in caller.call_edges.iter() {
                     let edge_args = caller.edge_arg_slice(edge);
+                    if edge_args.len() != u32_idx(edge.args_len) {
+                        return Err(PolyError::ArgCountMismatch { expected: u32_idx(edge.args_len), got: edge_args.len() });
+                    }
                     let callee_slice = index
                         .binary_search_by_key(&edge.callee, |row| row.0)
                         .ok()
-                        .map(|pos| {
-                            let (_, s, l) = index[pos];
-                            &usage[s as usize..(s + l) as usize]
+                        .and_then(|pos| {
+                            let (_, s, l) = *index.as_slice().get(pos)?;
+                            usage.as_slice().get(u32_idx(s)..u32_idx(s.checked_add(l)?))
                         });
 
                     // Missing and arity-mismatched callees both force every argument concrete.
                     let known = callee_slice.filter(|uses| uses.len() == edge_args.len());
                     for (i, &arg) in edge_args.iter().enumerate() {
-                        let flags = known.map_or(ParamUse::UNANALYZED_CALLEE, |uses| uses[i]);
+                        let flags = known.and_then(|uses| uses.get(i)).copied().unwrap_or(ParamUse::UNANALYZED_CALLEE);
                         let unknown = ParamUse::UNANALYZED_CALLEE;
                         let (ctx, layout, concrete) = match flags.level() {
                             CanonLevel::Unused => continue,
@@ -1761,8 +1816,9 @@ pub fn propagate_call_graph<'a, 't>(
                     }
                 }
 
-                for i in 0..c_len {
-                    if usage[c_start + i].join_assign(next_caller[i]) {
+                let slots = usage.as_mut_slice().get_mut(c_start..c_start + c_len).ok_or(PolyError::TableFull)?;
+                for (slot, &next) in slots.iter_mut().zip(next_caller.iter()) {
+                    if slot.join_assign(next) {
                         changed = true;
                     }
                 }
@@ -1816,10 +1872,11 @@ fn encode_canonical_args_in(
     out: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     use blaze_format::WriteBuffer;
-    out.extend_from_slice(&(canon.len() as u32).to_le_bytes());
+    let count = u32::try_from(canon.len()).map_err(|_| PolyError::TableFull)?;
+    out.extend_from_slice(&count.to_le_bytes());
 
     // Collect concrete PTys in argument order to share one forest across all concrete args.
-    let mut concrete_tys = Covariant::new(CapVec::new(), alloc);
+    let mut concrete_tys = Covariant::new(CapVec::<PTy>::new(), alloc);
     for &ct in canon {
         match ct {
             CanonTy::Unused => out.extend_from_slice(&[0]),
@@ -1828,7 +1885,7 @@ fn encode_canonical_args_in(
                 out.extend_from_slice(&[2]);
                 out.extend_from_slice(&shape.size.to_le_bytes());
                 out.extend_from_slice(&shape.align.to_le_bytes());
-                out.extend_from_slice(&[shape.abi as u8]);
+                out.extend_from_slice(&[shape.abi.wire_byte()]);
                 out.extend_from_slice(&[u8::from(shape.uninhabited)]);
                 match shape.niche {
                     None => out.extend_from_slice(&[0]),
@@ -1843,7 +1900,7 @@ fn encode_canonical_args_in(
             }
             CanonTy::Concrete(pty) => {
                 out.extend_from_slice(&[3]);
-                let idx = concrete_tys.len() as u32;
+                let idx = u32::try_from(concrete_tys.len()).map_err(|_| PolyError::TableFull)?;
                 out.extend_from_slice(&idx.to_le_bytes());
                 concrete_tys.push(pty);
             }
@@ -1914,8 +1971,9 @@ pub fn witness_fn_symbol(
         if !arg_slice.is_empty() {
             encode_ground_forest(arg_slice, ground, &mut bytes)?;
         }
-        h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
-        h.update(&(bounds.len() as u32).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(bytes.len()).to_le_bytes()).update(bytes.as_slice());
+        let count = u32::try_from(bounds.len()).map_err(|_| PolyError::TableFull)?;
+        h.update(&count.to_le_bytes());
         for b in bounds {
             h.update(&b.param_index.to_le_bytes());
             h.update(&b.principal.0.to_le_bytes());
@@ -1926,7 +1984,7 @@ pub fn witness_fn_symbol(
             if !b_args.is_empty() {
                 encode_ground_forest(b_args, ground, &mut bytes)?;
             }
-            h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+            h.update(&blaze_own::Int::widen_to::<u64>(bytes.len()).to_le_bytes()).update(bytes.as_slice());
         }
         Ok(Symbol(h.finish().0))
     }
@@ -1936,7 +1994,11 @@ pub fn witness_fn_symbol(
 pub fn usage_digest(item: ItemKey, usage: &[ParamUse]) -> ContentId {
     let mut h = Hasher::new("blaze-ladder poly-canon param-use 1");
     h.update(&item.0.to_le_bytes());
-    h.update(&(usage.len() as u32).to_le_bytes());
+    // Preserve existing digests for representable counts, including u32::MAX.
+    match u32::try_from(usage.len()) {
+        Ok(count) => h.update(&count.to_le_bytes()),
+        Err(_) => h.update(&blaze_own::Int::widen_to::<u64>(usage.len()).to_le_bytes()),
+    };
     for &u in usage {
         h.update(&u.bits().to_le_bytes());
     }
@@ -2173,7 +2235,10 @@ fn canonicalize_instance_key_planted<'a>(
         encode_canonical_instance_in(item, out_canon.as_slice(), ground.view(), &mut bytes)?;
         let symbol = canonical_symbol_of_bytes(bytes.as_slice());
         let args_at = item.0.to_le_bytes().len();
-        let shape_key = PolyShapeKey::from_encoded_args(&bytes[args_at..]);
+        let args = bytes.as_slice().get(args_at..).ok_or(PolyError::NotGround {
+            what: "canonical instance shorter than its item prefix",
+        })?;
+        let shape_key = PolyShapeKey::from_encoded_args(args);
         (symbol, shape_key)
     };
     Ok(CanonicalInstance {
@@ -2197,6 +2262,14 @@ pub enum OptTier {
 }
 
 impl OptTier {
+    pub(crate) const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Cold => 0,
+            Self::Baseline => 1,
+            Self::Hot => 2,
+        }
+    }
+
     pub const fn allows_layout_dedup(self) -> bool {
         matches!(self, Self::Cold | Self::Baseline)
     }
@@ -2354,7 +2427,8 @@ pub fn evaluate_poly_dedup_planted<'a>(
     Ok(PolyDedupDecision::Deduplicate { item, shape_key: canonical.shape_key, opt_tier, canonical })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 5";
+// Invalidate callers canonicalized by the old spelling-only intrinsic recognizer.
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 7";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
 /// generic function's item text (without whitespace or comments), its optional enclosing `impl`
@@ -2370,15 +2444,18 @@ pub fn poly_body_text_digest(
     impl_header: Option<&str>,
     sig: &blaze_typeck::FnSig<'_>,
     abi: blaze_build::Abi,
+    verification: Option<parser::VerificationEnabled>,
     scratch: Alloc<'_>,
 ) -> Result<ContentId, PolyError> {
     let mut h = Hasher::new(POLY_TEXT_DOMAIN);
+    h.update(&[super::consts::verification_byte(verification)]);
     h.update(&[abi.to_byte()]);
     h.update(&sig.parent_count.to_le_bytes());
     h.update(&sig.own_count.to_le_bytes());
     h.update(&sig.declared_count.to_le_bytes());
-    h.update(&[u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
-    h.update(&(sig.legacy_const_generics.len() as u32).to_le_bytes());
+    h.update(&[crate::front2::head_record::fn_mode_byte(sig.fn_mode), u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
+    let count = u32::try_from(sig.legacy_const_generics.len()).map_err(|_| PolyError::TableFull)?;
+    h.update(&count.to_le_bytes());
     for &pos in sig.legacy_const_generics {
         h.update(&pos.to_le_bytes());
     }
@@ -2458,7 +2535,7 @@ fn witness_tokens<'t>(
         }
     }
     let mut pos = 0;
-    while pos + 1 < toks.len() && toks[pos].0 == "#" && toks[pos + 1].0 == "[" {
+    while matches!(toks.as_slice().get(pos..), Some([("#", _), ("[", _), ..])) {
         pos = skip_balanced_delim(toks.as_slice(), pos + 1, "[", "]")? + 1;
     }
     Some(pos)
@@ -2572,9 +2649,9 @@ fn witness_text_usage<'a>(
     if param_count_u32 > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
-    let param_count = param_count_u32 as usize;
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let param_count = u32_idx(param_count_u32);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
 
     let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
     let fill_concrete = |u: &mut Covariant<'a, CapVec<ParamUse>>, flag: ParamUse| {
@@ -2600,23 +2677,27 @@ fn witness_text_usage<'a>(
 
     // 1. Walk resolved `FnSig` inputs and output strictly without reading any worker-loaded ADTs.
     let mut walk = WitnessWalk::new(None, phantom_data, scratch, alloc);
-    let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let input_capacity = sig.inputs.len().min(MAX_WITNESS_FREE_TOKENS);
+    let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(input_capacity) }, scratch);
     for &in_ty in sig.inputs {
         let node = sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))?;
         let kind = if let Some((param, is_raw)) = thin_param(sig.types, node, param_count)? {
             SigInputKind::ThinPtr { param, is_raw }
-        } else if let PNode::Adt(k, l) = node && phantom_data == Some(k) {
-            let args = sig.types.list(l).map_err(|_| PolyError::TyList(l))?;
-            if let &[ty] = args
-                && let PNode::Param(p) = sig.types.node(ty).map_err(|_| PolyError::Ty(ty))?
-                && (p as usize) < param_count
-            {
-                SigInputKind::Phantom { param: p as usize }
-            } else {
-                SigInputKind::Other
-            }
         } else {
-            SigInputKind::Other
+            let mut input_kind = SigInputKind::Other;
+            if let PNode::Adt(k, l) = node {
+                if phantom_data == Some(k) {
+                    let args = sig.types.list(l).map_err(|_| PolyError::TyList(l))?;
+                    if let &[ty] = args {
+                        if let PNode::Param(p) = sig.types.node(ty).map_err(|_| PolyError::Ty(ty))? {
+                            if u32_idx(p) < param_count {
+                                input_kind = SigInputKind::Phantom { param: u32_idx(p) };
+                            }
+                        }
+                    }
+                }
+            }
+            input_kind
         };
         with alloc = scratch {
             input_kinds.push(kind);
@@ -2629,7 +2710,7 @@ fn witness_text_usage<'a>(
     // callee's generic type parameter with `T` via return-type inference without naming `T`.
     with alloc = scratch { walk.visit(sig.output, sig.types, false, &mut usage) }?;
 
-    if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+    if !usage.iter().skip(parent_count).any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
     }
 
@@ -2655,14 +2736,14 @@ fn witness_text_usage<'a>(
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     }
-    for (idx, param) in own_params.iter().enumerate() {
+    for (slot, param) in usage.iter_mut().skip(parent_count).zip(own_params) {
         if param.name.is_none() {
-            usage[parent_count + idx] |= ParamUse::CONST_PARAM;
+            *slot |= ParamUse::CONST_PARAM;
         } else if !trivial_generic(param, gen_span, toks, None, None) {
-            usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
+            *slot |= ParamUse::TRAIT_DISPATCH;
         }
     }
-    if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+    if !usage.iter().skip(parent_count).any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
     }
 
@@ -2670,11 +2751,12 @@ fn witness_text_usage<'a>(
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     };
-    for (k, &in_kind) in input_kinds.iter().enumerate() {
-        if matches!(param_pats[k], WitnessParamPat::Complex) {
+    for (&in_kind, &pat) in input_kinds.iter().zip(param_pats) {
+        if matches!(pat, WitnessParamPat::Complex) {
             match in_kind {
                 SigInputKind::ThinPtr { param, .. } | SigInputKind::Phantom { param } => {
-                    usage[param] |= ParamUse::UNANALYZED_CALLEE;
+                    let slot = usage.get_mut(param).ok_or(PolyError::TableFull)?;
+                    *slot |= ParamUse::UNANALYZED_CALLEE;
                 }
                 SigInputKind::Other => {}
             }
@@ -2685,15 +2767,15 @@ fn witness_text_usage<'a>(
     // associated-type projections, or coercion/drop obligations (`I: IntoIterator<Item = P>`,
     // `F: FnOnce() -> C`, `U: Into<T>`, `T: Drop`), so keep it Concrete.
     if let Some(where_toks) = witness_where(header_after_params) {
-        for (idx, param) in own_params.iter().enumerate() {
+        for (slot, param) in usage.iter_mut().skip(parent_count).zip(own_params) {
             let Some(t_name) = param.name else {
                 continue;
             };
             if !where_clause_trivial_for_param(where_toks, t_name) {
-                usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
+                *slot |= ParamUse::TRAIT_DISPATCH;
             }
         }
-        if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+        if !usage.iter().skip(parent_count).any(|u| u.level() != CanonLevel::Concrete) {
             return Ok(usage);
         }
     }
@@ -2705,18 +2787,18 @@ fn witness_text_usage<'a>(
 
     // 5a. First pass: verify every type parameter identifier `T_name` in `body` (before checking
     // value-param cast chains so a disqualified `U` is already `Concrete`).
-    for p in parent_count..param_count {
-        let level = usage[p].level();
+    for ((p, slot), param) in usage.iter_mut().enumerate().skip(parent_count).zip(own_params) {
+        let level = slot.level();
         if level == CanonLevel::Concrete {
             continue;
         }
-        let Some(t_name) = own_params[p - parent_count].name else {
-            usage[p] |= ParamUse::CONST_PARAM;
+        let Some(t_name) = param.name else {
+            *slot |= ParamUse::CONST_PARAM;
             continue;
         };
         // Reject if any value parameter shadows `t_name`.
         if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            *slot |= ParamUse::UNANALYZED_CALLEE;
             continue;
         }
         let mut ok = true;
@@ -2745,28 +2827,26 @@ fn witness_text_usage<'a>(
                         && output_thin_ptr == Some((p, true)))
                         || is_let_discard_prefix(body, j)
                 }
-                _ => false,
+                Some(_) => false,
             };
             if !valid_after {
                 ok = false;
                 break;
             }
         }
-        if !ok
-            && let Some(slot) = usage.get_mut(p)
-        {
+        if !ok {
             *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
     // 5b. Second pass: verify every value parameter bound to each remaining candidate `p`.
     for p in parent_count..param_count {
-        let level = usage[p].level();
+        let level = usage.as_slice().get(p).ok_or(PolyError::TableFull)?.level();
         if level == CanonLevel::Concrete {
             continue;
         }
         let mut ok = true;
-        for (k, &in_kind) in input_kinds.iter().enumerate() {
+        for (&in_kind, &pat) in input_kinds.iter().zip(param_pats) {
             let (bound_p, is_phantom, is_raw) = match in_kind {
                 SigInputKind::ThinPtr { param, is_raw } => (param, false, is_raw),
                 SigInputKind::Phantom { param } => (param, true, false),
@@ -2775,7 +2855,7 @@ fn witness_text_usage<'a>(
             if bound_p != p {
                 continue;
             }
-            let pname = match param_pats[k] {
+            let pname = match pat {
                 WitnessParamPat::Wildcard => continue,
                 WitnessParamPat::Ident(n) => n,
                 WitnessParamPat::Complex => {
@@ -2788,18 +2868,16 @@ fn witness_text_usage<'a>(
                     continue;
                 }
                 // Field access (`x.p`) or path segment (`foo::p`) is not the variable `pname`.
-                if idx > 0
-                    && (body[idx - 1].0 == "."
-                        || (idx >= 2 && body[idx - 2].0 == ":" && body[idx - 1].0 == ":"))
+                let prev = idx.checked_sub(1).and_then(|i| body.get(i)).map(|t| t.0);
+                if prev == Some(".")
+                    || (prev == Some(":") && idx.checked_sub(2).and_then(|i| body.get(i)).map(|t| t.0) == Some(":"))
                 {
                     continue;
                 }
-                if idx > 0
-                    && matches!(
-                        body[idx - 1].0,
-                        "*" | "&" | "mut" | "ref" | "!" | "-" | "let" | "const" | "static" | "fn" | "as"
-                    )
-                {
+                if matches!(
+                    prev,
+                    Some("*" | "&" | "mut" | "ref" | "!" | "-" | "let" | "const" | "static" | "fn" | "as")
+                ) {
                     ok = false;
                     break;
                 }
@@ -2836,10 +2914,10 @@ fn witness_text_usage<'a>(
                 break;
             }
         }
-        if !ok
-            && let Some(slot) = usage.get_mut(p)
-        {
-            *slot |= ParamUse::UNANALYZED_CALLEE;
+        if !ok {
+            if let Some(slot) = usage.get_mut(p) {
+                *slot |= ParamUse::UNANALYZED_CALLEE;
+            }
         }
     }
 
@@ -2949,9 +3027,9 @@ pub fn analyze_witness_free_plan<'a>(
     if param_count_u32 > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
-    let param_count = blaze_own::blaze_int::idx(param_count_u32);
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let param_count = u32_idx(param_count_u32);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
 
     let concrete_plan = |flag: ParamUse| -> WitnessFreePlan<'a> {
         let mut u = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
@@ -2974,7 +3052,8 @@ pub fn analyze_witness_free_plan<'a>(
     let lexed = LexedStr::new(Edition::Edition2024, text);
     let mut tokens = Covariant::new(CapVec::new(), scratch);
     let mut params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
-    let mut patterns = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let input_capacity = sig.inputs.len().min(MAX_WITNESS_FREE_TOKENS);
+    let mut patterns = Covariant::new(with alloc = scratch { CapVec::with_capacity(input_capacity) }, scratch);
     let Some(syntax) = (with alloc = scratch {
         witness_syntax(&lexed, sig.inputs.len(), &mut tokens, &mut params, &mut patterns)
     }) else {
@@ -3010,6 +3089,7 @@ pub fn analyze_witness_free_plan<'a>(
     // 3. Structural recognizers for high-impact pure-layout / pointer-metadata / drop-wrapper /
     //    slice & raw-pointer `impl<T>` helpers.
     if let Some(special) = match_special_witness_free_plan(
+        facts,
         sig,
         is_impl_method,
         parent_params.as_slice(),
@@ -3112,10 +3192,11 @@ fn strip_unsafe_and_semi<'t>(mut body: &'t [(&'t str, parser::SyntaxKind)]) -> &
             && body.get(1).map(|(t, _)| *t) == Some("{")
             && body.last().map(|(t, _)| *t) == Some("}")
             && skip_balanced_delim(body, 1, "{", "}") == Some(body.len() - 1)
-            && let Some(inner) = body.get(2..body.len() - 1)
         {
-            body = inner;
-            continue;
+            if let Some(inner) = body.get(2..body.len() - 1) {
+                body = inner;
+                continue;
+            }
         }
         break;
     }
@@ -3130,7 +3211,7 @@ fn path_last_ident<'t>(toks: &[(&'t str, parser::SyntaxKind)]) -> Option<&'t str
         return None;
     }
     let mut i = 0usize;
-    if toks.len() >= 2 && toks[0].0 == ":" && toks[1].0 == ":" {
+    if matches!(toks, [(":", _), (":", _), ..]) {
         i = 2;
     }
     let mut last: Option<&'t str> = None;
@@ -3152,7 +3233,8 @@ fn path_last_ident<'t>(toks: &[(&'t str, parser::SyntaxKind)]) -> Option<&'t str
 }
 
 /// Splits a call expression `<path> ( <args...> )` into `(last_ident, args_slice)`.
-fn match_simple_call<'t>(
+fn match_verified_std_call<'t>(
+    facts: &dyn AnalysisFacts,
     toks: &'t [(&'t str, parser::SyntaxKind)],
 ) -> Option<(&'t str, &'t [(&'t str, parser::SyntaxKind)])> {
     if toks.len() < 3 || toks.last().map(|(t, _)| *t) != Some(")") {
@@ -3162,6 +3244,9 @@ fn match_simple_call<'t>(
     if skip_balanced_delim(toks, open, "(", ")") != Some(toks.len() - 1) {
         return None;
     }
+    if !facts.verified_std_call(toks) {
+        return None;
+    }
     let ident = path_last_ident(toks.get(..open)?)?;
     Some((ident, toks.get(open + 1..toks.len() - 1)?))
 }
@@ -3169,6 +3254,7 @@ fn match_simple_call<'t>(
 /// Strips a leading `#[cfg(...)]? ub_checks::assert_unsafe_precondition!(...);` statement (if
 /// present), verifying that the precondition block mentions no reflection/type-identity tokens.
 fn strip_leading_ub_precondition<'t>(
+    facts: &dyn AnalysisFacts,
     mut toks: &'t [(&'t str, parser::SyntaxKind)],
 ) -> Option<&'t [(&'t str, parser::SyntaxKind)]> {
     // Skip optional `#[cfg(...)]` attribute directly preceding the UB precondition macro.
@@ -3193,9 +3279,12 @@ fn strip_leading_ub_precondition<'t>(
         Some("(") => ("(", ")"),
         Some("{") => ("{", "}"),
         Some("[") => ("[", "]"),
-        _ => return None,
+        Some(_) | None => return None,
     };
     let close = skip_balanced_delim(toks, open, open_ch, close_ch)?;
+    if !facts.verified_std_call(toks.get(..=close)?) {
+        return None;
+    }
     // Soundness guard: precondition must never inspect TypeId / type_name / variant_count.
     for &(t, _) in toks.get(open + 1..close)? {
         if matches!(t, "TypeId" | "type_id" | "type_name" | "type_name_of_val" | "variant_count") {
@@ -3246,8 +3335,7 @@ fn is_param_pty(tys: PTys<'_>, ty: PTy, param: u32) -> bool {
 }
 
 fn is_param_cast(tokens: WitnessTokens<'_>, j: usize) -> bool {
-    j >= 3 && tokens[j - 3].0 == "as" && tokens[j - 2].0 == "*"
-        && matches!(tokens[j - 1].0, "const" | "mut")
+    matches!(tokens.get(..j), Some([.., ("as", _), ("*", _), ("const" | "mut", _)]))
         && !matches!(tokens.get(j + 1).map(|(t, _)| *t), Some(":" | "<"))
 }
 
@@ -3344,7 +3432,7 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
             Some(")") => paren = paren.saturating_sub(1),
             Some("[") => bracket += 1,
             Some("]") => bracket = bracket.saturating_sub(1),
-            _ => {}
+            Some(_) | None => {}
         }
         i += 1;
     }
@@ -3353,6 +3441,7 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
 
 #[expect(clippy::too_many_arguments, reason = "pure structural recognizer taking parsed header/body token slices")]
 fn match_special_witness_free_plan<'a>(
+    facts: &dyn AnalysisFacts,
     sig: &blaze_typeck::FnSig<'_>,
     is_impl_method: bool,
     parent_params: &[OwnGenericParam<'_>],
@@ -3367,11 +3456,12 @@ fn match_special_witness_free_plan<'a>(
     body: &[(&str, parser::SyntaxKind)],
     alloc: Alloc<'a>,
 ) -> Result<Option<WitnessFreePlan<'a>>, PolyError> {
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
     let param_count = parent_count + own_count;
     let tys = sig.types;
     let inner = strip_unsafe_and_semi(body);
+    let match_simple_call = |tokens| match_verified_std_call(facts, tokens);
 
     let mk_usage = |flags: &[ParamUse], shared_ok: bool| -> WitnessFreePlan<'a> {
         let u = Covariant::new(with alloc = alloc { CapVec::from_slice(flags) }, alloc);
@@ -3386,16 +3476,16 @@ fn match_special_witness_free_plan<'a>(
 
     let fn_where = witness_where(header_after_params);
     let trivial_parent = parent_params.len() == 1
-        && trivial_generic(&parent_params[0], impl_gen_span, impl_toks, impl_where_toks, fn_where);
+        && parent_params.first().is_some_and(|p| trivial_generic(p, impl_gen_span, impl_toks, impl_where_toks, fn_where));
     let trivial_own = own_params.len() == 1
-        && trivial_generic(&own_params[0], gen_span, toks, None, fn_where);
+        && own_params.first().is_some_and(|p| trivial_generic(p, gen_span, toks, None, fn_where));
 
     // Case 0: `impl<T> *const/*mut T` trivial identity casts (`{ self as _ }`, `{ self as usize }`).
     if is_impl_method
         && parent_count == 1
         && own_count <= 1
         && sig.inputs.len() == 1
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
     {
         if parent_params.is_empty() || trivial_parent {
             let is_cast_out = (own_count == 0 && is_ptr_to_param(tys, sig.output, 0))
@@ -3428,25 +3518,27 @@ fn match_special_witness_free_plan<'a>(
         && own_count == 0
         && trivial_parent
         && sig.inputs.len() == 1
-        && is_ref_to_slice_param(tys, sig.inputs[0], 0)
-        && let Some(t_name) = parent_params[0].name
+        && sig.inputs.first().is_some_and(|&ty| is_ref_to_slice_param(tys, ty, 0))
     {
-        // `pub const fn len(&self) -> usize { ptr::metadata(self) }`
-        if is_usize_pty(tys, sig.output)
-            && let Some(("metadata", args)) = match_simple_call(inner)
-            && tokens_are(args, &["self"])
-        {
-            return Ok(Some(WitnessFreePlan::SliceThinElem));
-        }
-        // `pub const fn is_empty(&self) -> bool { self.len() == 0 }` (`==` lexes as `=` `=`).
-        if matches!(tys.node(sig.output), Ok(PNode::Bool))
-            && tokens_are(inner, &["self", ".", "len", "(", ")", "=", "=", "0"])
-        {
-            return Ok(Some(WitnessFreePlan::SliceThinElem));
-        }
-        // `pub const fn as_ptr(&self) -> *const T { self as *const [T] as *const T }` (and `_mut`)
-        if is_ptr_to_param(tys, sig.output, 0) && is_slice_self_as_ptr(inner, t_name) {
-            return Ok(Some(WitnessFreePlan::SliceThinElem));
+        if let Some(t_name) = parent_params.first().and_then(|p| p.name) {
+            // `pub const fn len(&self) -> usize { ptr::metadata(self) }`
+            if is_usize_pty(tys, sig.output) {
+                if let Some(("metadata", args)) = match_simple_call(inner) {
+                    if tokens_are(args, &["self"]) {
+                        return Ok(Some(WitnessFreePlan::SliceThinElem));
+                    }
+                }
+            }
+            // `pub const fn is_empty(&self) -> bool { self.len() == 0 }` (`==` lexes as `=` `=`).
+            if matches!(tys.node(sig.output), Ok(PNode::Bool))
+                && tokens_are(inner, &["self", ".", "len", "(", ")", "=", "=", "0"])
+            {
+                return Ok(Some(WitnessFreePlan::SliceThinElem));
+            }
+            // `pub const fn as_ptr(&self) -> *const T { self as *const [T] as *const T }` (and `_mut`)
+            if is_ptr_to_param(tys, sig.output, 0) && is_slice_self_as_ptr(inner, t_name) {
+                return Ok(Some(WitnessFreePlan::SliceThinElem));
+            }
         }
     }
 
@@ -3457,89 +3549,105 @@ fn match_special_witness_free_plan<'a>(
     // Case 1: `core::ptr::drop_in_place<T: PointeeSized>(to_drop: *mut T) { unsafe { drop_glue(&mut *to_drop) } }`.
     if own_count == 1
         && sig.inputs.len() == 1
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
-        && let WitnessParamPat::Ident(p0) = param_pats[0]
-        && let Some(("drop_glue", args)) = match_simple_call(inner)
-        && tokens_are(args, &["&", "mut", "*", p0])
     {
-        return Ok(Some(WitnessFreePlan::DropInPlaceWrapper));
+        if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
+            if let Some(("drop_glue", args)) = match_simple_call(inner) {
+                if tokens_are(args, &["&", "mut", "*", p0]) {
+                    return Ok(Some(WitnessFreePlan::DropInPlaceWrapper));
+                }
+            }
+        }
     }
 
     // Case 2: `core::ptr::metadata<T: PointeeSized>(ptr: *const T) -> <T as Pointee>::Metadata { ptr_metadata(ptr) }`.
     if own_count == 1
         && sig.inputs.len() == 1
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
         && matches!(tys.node(sig.output), Ok(PNode::Alias { .. }))
-        && let WitnessParamPat::Ident(p0) = param_pats[0]
-        && let Some(("ptr_metadata", args)) = match_simple_call(inner)
-        && tokens_are(args, &[p0])
     {
-        return Ok(Some(WitnessFreePlan::PtrMetadata));
+        if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
+            if let Some(("ptr_metadata", args)) = match_simple_call(inner) {
+                if tokens_are(args, &[p0]) {
+                    return Ok(Some(WitnessFreePlan::PtrMetadata));
+                }
+            }
+        }
     }
 
     // Case 3: `core::ptr::from_raw_parts(_mut)<T: PointeeSized>(data: *const impl Thin, meta: <T as Pointee>::Metadata) -> *const/*mut T`.
     if (own_count == 1 || own_count == 2)
         && sig.inputs.len() == 2
-        && matches!(tys.node(sig.inputs[1]), Ok(PNode::Alias { .. }))
+        && sig.inputs.get(1).is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::Alias { .. })))
         && is_ptr_to_param(tys, sig.output, 0)
-        && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
-        && let Some(("aggregate_raw_ptr", args)) = match_simple_call(inner)
-        && tokens_are(args, &[p0, ",", p1])
     {
-        let u_param = if own_count == 2 && is_ptr_to_param(tys, sig.inputs[0], 1) {
-            Some(1)
-        } else if own_count == 1 && matches!(tys.node(sig.inputs[0]), Ok(PNode::Ptr(_, inner_ty)) if is_unit_pty(tys, inner_ty)) {
-            None
-        } else {
-            return Ok(None);
-        };
-        return Ok(Some(WitnessFreePlan::PtrFromRawParts { t_param: 0, u_param }));
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
+            if let Some(("aggregate_raw_ptr", args)) = match_simple_call(inner) {
+                if tokens_are(args, &[p0, ",", p1]) {
+                    let u_param = if own_count == 2 && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 1)) {
+                        Some(1)
+                    } else if own_count == 1 && sig.inputs.first().is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::Ptr(_, inner_ty)) if is_unit_pty(tys, inner_ty))) {
+                        None
+                    } else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(WitnessFreePlan::PtrFromRawParts { t_param: 0, u_param }));
+                }
+            }
+        }
     }
 
     // Case 4: `core::ptr::slice_from_raw_parts(_mut)<T>(data: *const/*mut T, len: usize) -> *const/*mut [T]`.
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
-        && is_usize_pty(tys, sig.inputs[1])
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_usize_pty(tys, ty))
         && is_ptr_to_slice_param(tys, sig.output, 0)
-        && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
-        && let Some((callee_tok, args)) = match_simple_call(inner)
-        && super::witness_spellings::classify_witness_callee(callee_tok)
-            == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
-        && tokens_are(args, &[p0, ",", p1])
     {
-        return Ok(Some(WitnessFreePlan::PtrSliceFromRawParts));
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
+            if let Some((callee_tok, args)) = match_simple_call(inner) {
+                if super::witness_spellings::classify_witness_callee(callee_tok)
+                        == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
+                    && tokens_are(args, &[p0, ",", p1])
+                {
+                    return Ok(Some(WitnessFreePlan::PtrSliceFromRawParts));
+                }
+            }
+        }
     }
 
     // Case 5: `core::slice::from_raw_parts(_mut)<'a, T>(data: *const/*mut T, len: usize) -> &'a (mut) [T]`.
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
-        && is_usize_pty(tys, sig.inputs[1])
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_usize_pty(tys, ty))
         && is_ref_to_slice_param(tys, sig.output, 0)
-        && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
     {
-        let tail = strip_leading_ub_precondition(inner).unwrap_or(inner);
-        let deref_call = if tail.len() >= 3 && tail[0].0 == "&" && tail[1].0 == "*" {
-            tail.get(2..).map(|rest| (false, rest))
-        } else if tail.len() >= 4 && tail[0].0 == "&" && tail[1].0 == "mut" && tail[2].0 == "*" {
-            tail.get(3..).map(|rest| (true, rest))
-        } else {
-            None
-        };
-        if let Some((is_mut, call_toks)) = deref_call
-            && let Some((callee_tok, args)) = match_simple_call(call_toks)
-            && matches!(
-                (is_mut, super::witness_spellings::classify_witness_callee(callee_tok)),
-                (false, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawParts))
-                    | (true, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawPartsMut))
-            )
-            && tokens_are(args, &[p0, ",", p1])
-        {
-            return Ok(Some(WitnessFreePlan::SliceFromRawParts));
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
+            let tail = strip_leading_ub_precondition(facts, inner).unwrap_or(inner);
+            let deref_call = if let [("&", _), ("*", _), rest @ ..] = tail {
+                Some((false, rest))
+            } else if let [("&", _), ("mut", _), ("*", _), rest @ ..] = tail {
+                Some((true, rest))
+            } else {
+                None
+            };
+            if let Some((is_mut, call_toks)) = deref_call {
+                if let Some((callee_tok, args)) = match_simple_call(call_toks) {
+                    if matches!(
+                            (is_mut, super::witness_spellings::classify_witness_callee(callee_tok)),
+                            (false, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawParts))
+                                | (true, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawPartsMut))
+                        )
+                        && tokens_are(args, &[p0, ",", p1])
+                    {
+                        return Ok(Some(WitnessFreePlan::SliceFromRawParts));
+                    }
+                }
+            }
         }
     }
 
@@ -3549,35 +3657,35 @@ fn match_special_witness_free_plan<'a>(
         && is_ptr_to_param(tys, sig.output, 0)
     {
         // `pub const fn null<T: PointeeSized + Thin>() -> *const T { from_raw_parts(without_provenance::<()>(0), ()) }`
-        if sig.inputs.is_empty()
-            && let Some((callee_tok, args)) = match_simple_call(inner)
-            && super::witness_spellings::classify_witness_callee(callee_tok)
-                == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
-            && args.len() >= 5
-            && !args.iter().any(|(t, _)| Some(*t) == own_params[0].name)
-        {
-            return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+        if sig.inputs.is_empty() {
+            if let Some((callee_tok, args)) = match_simple_call(inner) {
+                if super::witness_spellings::classify_witness_callee(callee_tok)
+                        == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
+                    && args.len() >= 5
+                    && !args.iter().any(|(t, _)| Some(*t) == own_params.first().and_then(|p| p.name))
+                {
+                    return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+                }
+            }
         }
         // `without_provenance(_mut)<T>(addr: usize) -> *const/*mut T { unsafe { mem::transmute(addr) } }`
         if sig.inputs.len() == 1
-            && is_usize_pty(tys, sig.inputs[0])
-            && let WitnessParamPat::Ident(p0) = param_pats[0]
+            && sig.inputs.first().is_some_and(|&ty| is_usize_pty(tys, ty))
         {
-            if let Some(("transmute", args)) = match_simple_call(inner)
-                && tokens_are(args, &[p0])
-            {
-                return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
-            }
-            // `with_exposed_provenance(_mut)<T>(addr: usize) -> *const/*mut T { addr as *const T }`
-            if let Some(t_name) = own_params[0].name
-                && inner.len() == 5
-                && inner[0].0 == p0
-                && inner[1].0 == "as"
-                && inner[2].0 == "*"
-                && matches!(inner[3].0, "const" | "mut")
-                && inner[4].0 == t_name
-            {
-                return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+            if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
+                if let Some(("transmute", args)) = match_simple_call(inner) {
+                    if tokens_are(args, &[p0]) {
+                        return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+                    }
+                }
+                // `with_exposed_provenance(_mut)<T>(addr: usize) -> *const/*mut T { addr as *const T }`
+                if let Some(t_name) = own_params.first().and_then(|p| p.name) {
+                    if matches!(inner, [(addr, _), ("as", _), ("*", _), ("const" | "mut", _), (ty, _)]
+                        if *addr == p0 && *ty == t_name)
+                    {
+                        return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
+                    }
+                }
             }
         }
     }
@@ -3586,7 +3694,7 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && own_params.len() == 1
         && sig.inputs.len() == 1
-        && is_param_pty(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_param_pty(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
         && inner.is_empty()
     {
@@ -3597,57 +3705,37 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 1
-        && is_param_pty(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_param_pty(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
-        && let WitnessParamPat::Ident(p0) = param_pats[0]
-        && inner.len() >= 6
-        && inner[0].0 == "let"
-        && inner[1].0 == "_"
-        && inner[2].0 == "="
-        && let Some(("new", args)) = match_simple_call(&inner[3..])
-        && tokens_are(args, &[p0])
-        && inner[3..].iter().any(|(t, _)| *t == "ManuallyDrop")
     {
-        return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::DROP_GLUE], false)));
+        if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
+            if tokens_are(inner, &["let", "_", "=", "ManuallyDrop", ":", ":", "new", "(", p0, ")"])
+                && inner.get(3..).is_some_and(|call| facts.verified_std_call(call))
+            {
+                return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::DROP_GLUE], false)));
+            }
+        }
     }
 
     // Case 9: `core::mem::size_of<T>() -> usize`, `align_of<T>() -> usize`, `needs_drop<T: ?Sized>() -> bool`.
-    if own_count == 1
-        && trivial_own
-        && sig.inputs.is_empty()
-        && let Some(t_name) = own_params[0].name
-    {
+    if own_count == 1 && trivial_own && sig.inputs.is_empty() {
+        let Some(t_name) = own_params.first().and_then(|p| p.name) else { return Ok(None) };
         if is_usize_pty(tys, sig.output) {
-            // `<T as SizedTypeProperties>::SIZE` or `::ALIGN` (`::` lexes as two `:` tokens).
-            if inner.len() == 8
-                && inner[0].0 == "<"
-                && inner[1].0 == t_name
-                && inner[2].0 == "as"
-                && inner[3].0 == "SizedTypeProperties"
-                && inner[4].0 == ">"
-                && inner[5].0 == ":"
-                && inner[6].0 == ":"
-                && matches!(inner[7].0, "SIZE" | "ALIGN")
-            {
-                return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN], false)));
-            }
-            // `intrinsics::size_of::<T>()` or `intrinsics::align_of::<T>()`
-            if is_zero_arg_intrinsic_of_param(inner, &["size_of", "align_of"], t_name) {
+            // Unresolved associated constants such as SizedTypeProperties::SIZE cannot prove layout use.
+            if is_zero_arg_intrinsic_of_param(facts, inner, &["size_of", "align_of"], t_name) {
                 return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN], false)));
             }
         }
         if matches!(tys.node(sig.output), Ok(PNode::Bool)) {
-            let nd_body = if inner.len() >= 3
-                && inner[0].0 == "const"
-                && inner[1].0 == "{"
-                && inner.last().map(|(t, _)| *t) == Some("}")
-                && let Some(mid) = inner.get(2..inner.len() - 1)
-            {
-                mid
+            let nd_body = if let [("const", _), ("{", _), block @ .., ("}", _)] = inner {
+                if skip_balanced_delim(inner, 1, "{", "}") != Some(inner.len() - 1) {
+                    return Ok(None);
+                }
+                block
             } else {
                 inner
             };
-            if is_zero_arg_intrinsic_of_param(nd_body, &["needs_drop"], t_name) {
+            if is_zero_arg_intrinsic_of_param(facts, nd_body, &["needs_drop"], t_name) {
                 return Ok(Some(mk_usage(&[ParamUse::DROP_GLUE], false)));
             }
         }
@@ -3657,43 +3745,41 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_mut_ref_to_param(tys, sig.inputs[0], 0)
-        && is_mut_ref_to_param(tys, sig.inputs[1], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_mut_ref_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_mut_ref_to_param(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
-        && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
-        && let Some(("typed_swap_nonoverlapping", args)) = match_simple_call(inner)
-        && tokens_are(args, &[p0, ",", p1])
     {
-        return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
+            if let Some(("typed_swap_nonoverlapping", args)) = match_simple_call(inner) {
+                if tokens_are(args, &[p0, ",", p1]) {
+                    return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+                }
+            }
+        }
     }
 
     // Case 11: `core::mem::replace<T>(dest: &mut T, src: T) -> T` (`read_via_copy` + `write_via_move`).
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_mut_ref_to_param(tys, sig.inputs[0], 0)
-        && is_param_pty(tys, sig.inputs[1], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_mut_ref_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_param_pty(tys, ty, 0))
         && is_param_pty(tys, sig.output, 0)
-        && let (WitnessParamPat::Ident(dest), WitnessParamPat::Ident(src)) = (param_pats[0], param_pats[1])
-        && inner.len() >= 10
-        && inner[0].0 == "let"
-        && inner[2].0 == "="
     {
-        let res_ident = inner[1].0;
-        if let Some(semi1) = inner.iter().position(|(t, _)| *t == ";")
-            && let Some(rhs1) = inner.get(3..semi1)
-            && let Some(("read_via_copy", r_args)) = match_simple_call(rhs1)
-            && tokens_are(r_args, &[dest])
-            && let Some(after_semi1) = inner.get(semi1 + 1..)
-            && let Some(semi2_rel) = after_semi1.iter().position(|(t, _)| *t == ";")
-            && let semi2 = semi1 + 1 + semi2_rel
-            && let Some(stmt2) = inner.get(semi1 + 1..semi2)
-            && let Some(("write_via_move", w_args)) = match_simple_call(stmt2)
-            && tokens_are(w_args, &[dest, ",", src])
-            && let Some(&[(tail_ident, _)]) = inner.get(semi2 + 1..)
-            && tail_ident == res_ident
-        {
-            return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+        if let &[WitnessParamPat::Ident(dest), WitnessParamPat::Ident(src), ..] = param_pats {
+            if let [("let", _), (binding, _), ("=", _), ..] = inner {
+                if inner.len() < 10 { return Ok(None); }
+                let matches_replace = || {
+                    let mut stmts = inner.splitn(3, |(t, _)| *t == ";");
+                    let Some(("read_via_copy", r_args)) = match_simple_call(stmts.next()?.get(3..)?) else { return None };
+                    let Some(("write_via_move", w_args)) = match_simple_call(stmts.next()?) else { return None };
+                    let &[(tail_ident, _)] = stmts.next()? else { return None };
+                    Some(tokens_are(r_args, &[dest]) && tokens_are(w_args, &[dest, ",", src]) && tail_ident == *binding)
+                };
+                if matches_replace() == Some(true) {
+                    return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+                }
+            }
         }
     }
 
@@ -3702,46 +3788,53 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
     {
-        let tail = strip_leading_ub_precondition(inner).unwrap_or(inner);
+        let tail = strip_leading_ub_precondition(facts, inner).unwrap_or(inner);
         let tail = strip_unsafe_and_semi(tail);
         if sig.inputs.len() == 1
-            && is_ptr_to_param(tys, sig.inputs[0], 0)
+            && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
             && is_param_pty(tys, sig.output, 0)
-            && let WitnessParamPat::Ident(p0) = param_pats[0]
-            && let Some(("read_via_copy", args)) = match_simple_call(tail)
-            && tokens_are(args, &[p0])
         {
-            return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+            if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
+                if let Some(("read_via_copy", args)) = match_simple_call(tail) {
+                    if tokens_are(args, &[p0]) {
+                        return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+                    }
+                }
+            }
         }
         if sig.inputs.len() == 2
-            && is_ptr_to_param(tys, sig.inputs[0], 0)
-            && is_param_pty(tys, sig.inputs[1], 0)
+            && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+            && sig.inputs.get(1).is_some_and(|&ty| is_param_pty(tys, ty, 0))
             && is_unit_pty(tys, sig.output)
-            && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
-            && let Some(("write_via_move", args)) = match_simple_call(tail)
-            && tokens_are(args, &[p0, ",", p1])
         {
-            return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+            if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
+                if let Some(("write_via_move", args)) = match_simple_call(tail) {
+                    if tokens_are(args, &[p0, ",", p1]) {
+                        return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+                    }
+                }
+            }
         }
         if sig.inputs.len() == 3
-            && is_ptr_to_param(tys, sig.inputs[0], 0)
-            && is_usize_pty(tys, sig.inputs[2])
+            && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+            && sig.inputs.get(2).is_some_and(|&ty| is_usize_pty(tys, ty))
             && is_unit_pty(tys, sig.output)
-            && let (
-                WitnessParamPat::Ident(p0),
-                WitnessParamPat::Ident(p1),
-                WitnessParamPat::Ident(p2),
-            ) = (param_pats[0], param_pats[1], param_pats[2])
-            && let Some((callee_tok, args)) = match_simple_call(tail)
-            && ((super::witness_spellings::classify_witness_callee(callee_tok)
-                == Some(super::witness_spellings::WitnessCalleeSpelling::CopyPtr)
-                && is_ptr_to_param(tys, sig.inputs[1], 0))
-                || (super::witness_spellings::classify_witness_callee(callee_tok)
-                    == Some(super::witness_spellings::WitnessCalleeSpelling::WriteBytes)
-                    && matches!(tys.node(sig.inputs[1]), Ok(PNode::Uint(UintTy::U8)))))
-            && tokens_are(args, &[p0, ",", p1, ",", p2])
         {
-            return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+            if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), WitnessParamPat::Ident(p2), ..] = param_pats
+            {
+                if let Some((callee_tok, args)) = match_simple_call(tail) {
+                    if ((super::witness_spellings::classify_witness_callee(callee_tok)
+                            == Some(super::witness_spellings::WitnessCalleeSpelling::CopyPtr)
+                            && sig.inputs.get(1).is_some_and(|&ty| is_ptr_to_param(tys, ty, 0)))
+                            || (super::witness_spellings::classify_witness_callee(callee_tok)
+                                == Some(super::witness_spellings::WitnessCalleeSpelling::WriteBytes)
+                                && sig.inputs.get(1).is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::Uint(UintTy::U8))))))
+                        && tokens_are(args, &[p0, ",", p1, ",", p2])
+                    {
+                        return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
+                    }
+                }
+            }
         }
     }
 
@@ -3750,12 +3843,12 @@ fn match_special_witness_free_plan<'a>(
 
 /// Checks if `toks` is `<path>::<name>::<<t_name>>()` for one of `allowed_names`.
 fn is_zero_arg_intrinsic_of_param(
+    facts: &dyn AnalysisFacts,
     toks: &[(&str, parser::SyntaxKind)],
     allowed_names: &[&str],
     t_name: &str,
 ) -> bool {
-    let Some((prefix, [(t0, _), (t1, _), (t2, _), (t3, _), (t4, _), (t5, _), (t6, _)])) = toks.split_last_chunk::<7>()
-    else {
+    let [prefix @ .., (t0, _), (t1, _), (t2, _), (t3, _), (t4, _), (t5, _), (t6, _)] = toks else {
         return false;
     };
     if *t0 != ":" || *t1 != ":" || *t2 != "<" || *t3 != t_name || *t4 != ">" || *t5 != "(" || *t6 != ")" {
@@ -3764,7 +3857,12 @@ fn is_zero_arg_intrinsic_of_param(
     let Some(ident) = path_last_ident(prefix) else {
         return false;
     };
+    let path = if let [(":", _), (":", _), rest @ ..] = prefix { rest } else { prefix };
     allowed_names.contains(&ident)
+        && (tokens_are(path, &["core", ":", ":", "mem", ":", ":", ident])
+            || tokens_are(path, &["core", ":", ":", "intrinsics", ":", ":", ident])
+            || tokens_are(path, &["std", ":", ":", "mem", ":", ":", ident]))
+        && facts.verified_std_call(toks)
 }
 
 /// Pure-move `LayoutOnly` witness-free analysis for general unbounded generic functions
@@ -3792,15 +3890,15 @@ fn analyze_witness_free_pure_layout<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<Covariant<'a, CapVec<ParamUse>>>, PolyError> {
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
     let param_count = parent_count + own_count;
 
     if !witness_body_allowed(body, is_impl_method) {
         return Ok(None);
     }
 
-    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
+    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count.min(4096)) }, alloc);
     for i in 0..param_count {
         with alloc = alloc { usage.push(if i < parent_count { ParamUse::UNANALYZED_CALLEE } else { ParamUse::NONE }) }
     }
@@ -3820,15 +3918,15 @@ fn analyze_witness_free_pure_layout<'a>(
             names.entry(token).or_insert(LayoutName { input: None, first_use: None });
         }
         next_use.resize(inner.len(), None);
-        for (idx, &(token, _)) in inner.iter().enumerate().rev() {
+        for (idx, (link, &(token, _))) in next_use.iter_mut().zip(inner.iter()).enumerate().rev() {
             if let Some(entry) = names.get_mut(&token) {
-                next_use[idx] = entry.first_use.replace(idx);
+                *link = entry.first_use.replace(idx);
             }
         }
     }
     let names = &names.get().0;
     let where_toks = witness_where(header_after_params);
-    for (slot, param) in usage[parent_count..].iter_mut().zip(own_params.iter()) {
+    for (slot, param) in usage.iter_mut().skip(parent_count).zip(own_params.iter()) {
         let Some(name) = param.name else {
             *slot |= ParamUse::CONST_PARAM;
             continue;
@@ -3843,19 +3941,21 @@ fn analyze_witness_free_pure_layout<'a>(
     // Walk signature inputs and output to see how each own param appears (direct `Param(p)`,
     // `*const/*mut Param(p)`, or tuple of direct `Param(p)`s). Any other appearance stays Concrete.
     let tys = sig.types;
-    let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len().min(4096)) }, scratch);
     let mut mark_layout = |ty: PTy, node: PNode, allow_ptr: bool| -> Result<Option<(usize, bool)>, PolyError> {
         let raw = allow_ptr && matches!(node, PNode::Ptr(..));
-        let target = if allow_ptr && let PNode::Ptr(_, inner) = node {
+        let target = if let (true, PNode::Ptr(_, inner)) = (allow_ptr, node) {
             tys.node(inner).map_err(|_| PolyError::Ty(inner))?
         } else {
             node
         };
         if let PNode::Param(p) = target {
-            let pi = blaze_own::blaze_int::idx(p);
-            if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
-                *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-                return Ok(Some((pi, raw)));
+            let pi = u32_idx(p);
+            if pi >= parent_count {
+                if let Some(slot) = usage.get_mut(pi) {
+                    *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
+                    return Ok(Some((pi, raw)));
+                }
             }
         }
         mark_all_params_in_ty(ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
@@ -3878,14 +3978,15 @@ fn analyze_witness_free_pure_layout<'a>(
     // Inputs already identify their owning generic. Visit only that input's occurrences.
     for (k, &ip) in input_param.iter().enumerate() {
         let Some((p, is_raw_ptr)) = ip else { continue };
-        if usage[p].level() != CanonLevel::LayoutOnly {
+        let Some(slot) = usage.get_mut(p) else { return Ok(None) };
+        if slot.level() != CanonLevel::LayoutOnly {
             continue;
         }
         let pname = match param_pats.get(k).copied() {
             Some(WitnessParamPat::Wildcard) => continue,
             Some(WitnessParamPat::Ident(n)) => n,
             Some(WitnessParamPat::Complex) | None => {
-                usage[p] |= ParamUse::UNANALYZED_CALLEE;
+                *slot |= ParamUse::UNANALYZED_CALLEE;
                 continue;
             }
         };
@@ -3894,7 +3995,8 @@ fn analyze_witness_free_pure_layout<'a>(
         let mut saw_any = false;
         let mut at = names.get(&pname).and_then(|entry| entry.first_use);
         while let Some(idx) = at {
-            at = next_use[idx];
+            let Some(&next) = next_use.as_slice().get(idx) else { return Ok(None) };
+            at = next;
             let prev1 = idx.checked_sub(1).and_then(|j| inner.get(j)).map(|(t, _)| *t);
             let prev2 = idx.checked_sub(2).and_then(|j| inner.get(j)).map(|(t, _)| *t);
             if prev1 == Some(".") || (prev2 == Some(":") && prev1 == Some(":")) {
@@ -3917,11 +4019,13 @@ fn analyze_witness_free_pure_layout<'a>(
                 if sig.inputs.len() == 2
                     && k == 1
                     && is_unit_pty(tys, sig.output)
-                    && is_ptr_to_param(tys, sig.inputs[0], p_u32)
-                    && let WitnessParamPat::Ident(dst_name) = param_pats[0]
-                    && tokens_are(inner, &["*", dst_name, "=", pname])
+                    && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, p_u32))
                 {
-                    continue;
+                    if let Some(&WitnessParamPat::Ident(dst_name)) = param_pats.first() {
+                        if tokens_are(inner, &["*", dst_name, "=", pname]) {
+                            continue;
+                        }
+                    }
                 }
             } else {
                 // Direct raw-pointer load `{ unsafe { *p } }` (1 param: `*const/*mut T` -> `T`).
@@ -3936,18 +4040,20 @@ fn analyze_witness_free_pure_layout<'a>(
                 if sig.inputs.len() == 2
                     && k == 0
                     && is_unit_pty(tys, sig.output)
-                    && is_param_pty(tys, sig.inputs[1], p_u32)
-                    && let WitnessParamPat::Ident(src_name) = param_pats[1]
-                    && tokens_are(inner, &["*", pname, "=", src_name])
+                    && sig.inputs.get(1).is_some_and(|&ty| is_param_pty(tys, ty, p_u32))
                 {
-                    continue;
+                    if let Some(&WitnessParamPat::Ident(src_name)) = param_pats.get(1) {
+                        if tokens_are(inner, &["*", pname, "=", src_name]) {
+                            continue;
+                        }
+                    }
                 }
             }
             ok = false;
             break;
         }
         if !ok || (!saw_any && is_raw_ptr) {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4006,7 +4112,7 @@ fn parse_impl_header_params<'t>(
         }
         match t {
             "<" if paren == 0 && bracket == 0 => angle += 1,
-            ">" if paren == 0 && bracket == 0 && (i == 0 || !matches!(slice[i - 1].0, "-" | "=")) => {
+            ">" if paren == 0 && bracket == 0 && !matches!(i.checked_sub(1).and_then(|j| slice.get(j)), Some(("-" | "=", _))) => {
                 angle = angle.saturating_sub(1);
             }
             "(" => paren += 1,
@@ -4022,37 +4128,14 @@ fn parse_impl_header_params<'t>(
 
 /// Matches `self as *(const|mut) ([T] | _) as *(const|mut) (T | _)` for `[T]::as_ptr(_mut)`.
 fn is_slice_self_as_ptr(inner: &[(&str, parser::SyntaxKind)], t_name: &str) -> bool {
-    // Form A: `self as *const [T] as *const T` (11 tokens) or `as *mut`
-    if inner.len() == 11
-        && inner[0].0 == "self"
-        && inner[1].0 == "as"
-        && inner[2].0 == "*"
-        && matches!(inner[3].0, "const" | "mut")
-        && inner[4].0 == "["
-        && (inner[5].0 == t_name || inner[5].0 == "_")
-        && inner[6].0 == "]"
-        && inner[7].0 == "as"
-        && inner[8].0 == "*"
-        && matches!(inner[9].0, "const" | "mut")
-        && (inner[10].0 == t_name || inner[10].0 == "_")
-    {
-        return true;
-    }
-    // Form B: `self as *const _ as *const T` (9 tokens)
-    if inner.len() == 9
-        && inner[0].0 == "self"
-        && inner[1].0 == "as"
-        && inner[2].0 == "*"
-        && matches!(inner[3].0, "const" | "mut")
-        && inner[4].0 == "_"
-        && inner[5].0 == "as"
-        && inner[6].0 == "*"
-        && matches!(inner[7].0, "const" | "mut")
-        && (inner[8].0 == t_name || inner[8].0 == "_")
-    {
-        return true;
-    }
-    false
+    let [("self", _), ("as", _), ("*", _), ("const" | "mut", _), slice @ ..,
+        ("as", _), ("*", _), ("const" | "mut", _), (elem, _)] = inner else {
+        return false;
+    };
+    (*elem == t_name || *elem == "_")
+        && (tokens_are(slice, &["_"])
+            || tokens_are(slice, &["[", t_name, "]"])
+            || tokens_are(slice, &["[", "_", "]"]))
 }
 
 enum BodyFormMatch {
@@ -4090,8 +4173,8 @@ fn analyze_witness_free_impl_and_adts<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<(Covariant<'a, CapVec<ParamUse>>, Covariant<'a, CapVec<ItemKey>>)>, PolyError> {
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
     let param_count = parent_count + own_count;
     if param_count == 0 {
         return Ok(None);
@@ -4105,8 +4188,8 @@ fn analyze_witness_free_impl_and_adts<'a>(
 
     // 2. Collect generic parameter names `0..param_count` and validate header bounds.
     let fn_where = witness_where(header_after_params);
-    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
-    let mut param_names = Covariant::new(with alloc = scratch { CapVec::with_capacity(param_count) }, scratch);
+    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count.min(4096)) }, alloc);
+    let mut param_names = Covariant::new(with alloc = scratch { CapVec::with_capacity(param_count.min(4096)) }, scratch);
     let mut by_name = Covariant::new(blaze_hash::cap::Map::new(), scratch);
     for p in 0..param_count {
         let (param, span, toks, impl_where) = if p < parent_count {
@@ -4132,7 +4215,8 @@ fn analyze_witness_free_impl_and_adts<'a>(
         };
         // Each duplicate marks both itself and the preceding occurrence.
         if let Some(prev) = (with alloc = scratch { by_name.insert(name, p) }) {
-            usage[prev] |= ParamUse::UNANALYZED_CALLEE;
+            let Some(slot) = usage.get_mut(prev) else { return Ok(None) };
+            *slot |= ParamUse::UNANALYZED_CALLEE;
             flag |= ParamUse::UNANALYZED_CALLEE;
         }
         with alloc = alloc { usage.push(flag) }
@@ -4140,7 +4224,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
 
     // 3. ADT-aware signature walk over `sig.inputs` (`check_drop = true`) and `sig.output` (`false`).
     let mut walk = WitnessWalk::new(Some(facts), None, scratch, alloc);
-    let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len().min(4096)) }, scratch);
     for (k, &in_ty) in sig.inputs.iter().enumerate() {
         let node = sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))?;
         let (target, mutable) = if let PNode::Ref(mutbl, inner) = node {
@@ -4175,7 +4259,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
         }
     } else if let Some(p_idx) = match_nonnull_transmute_as_ptr(inner, param_pats, param_names.as_slice(), sig, facts) {
         Some(BodyFormMatch::TransmutePtr(p_idx))
-    } else if let Some(p_idx) = match_vec_len_assume_body(inner, param_pats, param_names.as_slice(), sig) {
+    } else if let Some(p_idx) = match_vec_len_assume_body(facts, inner, param_pats, param_names.as_slice(), sig) {
         Some(BodyFormMatch::VecLenAssume { param_idx: p_idx })
     } else if is_pure_field_proj_expr(inner, param_pats, param_names.as_slice())
         || is_pure_ctor_expr(inner, param_pats, param_names.as_slice())
@@ -4197,22 +4281,23 @@ fn analyze_witness_free_impl_and_adts<'a>(
         return Ok(None);
     };
 
-    if let BodyFormMatch::VecLenAssume { param_idx } = form
-        && let Some(slot) = usage.get_mut(param_idx)
-    {
-        *slot |= ParamUse::SIZE_ALIGN;
+    if let BodyFormMatch::VecLenAssume { param_idx } = form {
+        if let Some(slot) = usage.get_mut(param_idx) {
+            *slot |= ParamUse::SIZE_ALIGN;
+        }
     }
 
     // Duplicate names and unnamed parameters are already concrete. Look up each token once.
     for (j, &(tok, _)) in inner.iter().enumerate() {
         let Some(&p) = by_name.get().0.get(&tok) else { continue };
-        let level = usage[p].level();
+        let Some(slot) = usage.get_mut(p) else { return Ok(None) };
+        let level = slot.level();
         if level == CanonLevel::Concrete {
             continue;
         }
         let ok = match form {
             BodyFormMatch::TransmutePtr(tp) if tp == p => {
-                j >= 2 && inner[j - 2].0 == "*" && matches!(inner[j - 1].0, "mut" | "const")
+                matches!(inner.get(..j), Some([.., ("*", _), ("mut" | "const", _)]))
                     && inner.get(j + 1).map(|(t, _)| *t) == Some(">")
             }
             BodyFormMatch::VecLenAssume { param_idx } if param_idx == p => {
@@ -4223,7 +4308,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
             }
         };
         if !ok {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4235,11 +4320,13 @@ fn analyze_witness_free_impl_and_adts<'a>(
 }
 
 fn thin_param(tys: PTys<'_>, node: PNode, count: usize) -> Result<Option<(usize, bool)>, PolyError> {
-    if let PNode::Ref(_, inner) | PNode::Ptr(_, inner) = node
-        && let PNode::Param(p) = tys.node(inner).map_err(|_| PolyError::Ty(inner))?
-        && (p as usize) < count
-    {
-        return Ok(Some((p as usize, matches!(node, PNode::Ptr(..)))));
+    if let PNode::Ref(_, inner) | PNode::Ptr(_, inner) = node {
+        if let PNode::Param(p) = tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
+            let index = u32_idx(p);
+            if index < count {
+                return Ok(Some((index, matches!(node, PNode::Ptr(..)))));
+            }
+        }
     }
     Ok(None)
 }
@@ -4294,7 +4381,7 @@ impl<'f, 's, 'a> WitnessWalk<'f, 's, 'a> {
                 | PNode::Infer
                 | PNode::Error => {}
                 PNode::Param(i) | PNode::ConstParam(i) => {
-                    let Some(slot) = usage.get_mut(blaze_own::blaze_int::idx(i)) else {
+                    let Some(slot) = usage.get_mut(u32_idx(i)) else {
                         return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
                     };
                     let layout = if strict {
@@ -4357,7 +4444,7 @@ impl<'f, 's, 'a> WitnessWalk<'f, 's, 'a> {
                             WalkCtx::Concrete
                         }
                     } else if input && ctx == WalkCtx::ByValue && self.phantom_data == Some(k)
-                        && args.len() == 1 && matches!(tys.node(args[0]), Ok(PNode::Param(_)))
+                        && matches!(args, &[arg] if matches!(tys.node(arg), Ok(PNode::Param(_))))
                     {
                         WalkCtx::Phantom
                     } else {
@@ -4490,18 +4577,18 @@ fn is_pure_field_proj_expr(
                 && inner.get(pos + 1).map(|(t, _)| *t) == Some(")")
             {
                 pos += 2;
-            } else if let Some(&(ty_tok, _)) = inner.get(pos)
-                && (ty_tok == "_"
+            } else if inner.get(pos).is_some_and(|&(ty_tok, _)| {
+                ty_tok == "_"
                     || matches!(ty_tok, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
-                    || param_names.iter().any(|pn| *pn == Some(ty_tok)))
-            {
+                    || param_names.iter().any(|pn| *pn == Some(ty_tok))
+            }) {
                 pos += 1;
             } else {
                 return false;
             }
-        } else if let Some(&(ty_tok, _)) = inner.get(pos)
-            && matches!(ty_tok, "_" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64")
-        {
+        } else if inner.get(pos).is_some_and(|&(ty_tok, _)| {
+            matches!(ty_tok, "_" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64")
+        }) {
             pos += 1;
         } else {
             return false;
@@ -4527,10 +4614,10 @@ fn match_nonnull_transmute_as_ptr(
     let PNode::Param(out_p) = sig.types.node(out_inner).ok()? else {
         return None;
     };
-    let p_idx = blaze_own::blaze_int::idx(out_p);
+    let p_idx = u32_idx(out_p);
     let t_name = (*param_names.get(p_idx)?)?;
     // Input must be an `OpaquePtr` ADT (like `NonNull<T>`).
-    let PNode::Adt(adt_k, args_l) = sig.types.node(sig.inputs[0]).ok()? else {
+    let PNode::Adt(adt_k, args_l) = sig.types.node(*sig.inputs.first()?).ok()? else {
         return None;
     };
     let is_opaque_adt = facts.non_null() == Some(adt_k)
@@ -4551,39 +4638,28 @@ fn match_nonnull_transmute_as_ptr(
     if !is_opaque_adt {
         return None;
     }
-    let WitnessParamPat::Ident(p0) = param_pats[0] else {
+    let &WitnessParamPat::Ident(p0) = param_pats.first()? else {
         return None;
     };
     // Check trailing `(p0)`.
-    if inner.len() < 4
-        || inner[inner.len() - 3].0 != "("
-        || inner[inner.len() - 2].0 != p0
-        || inner[inner.len() - 1].0 != ")"
-    {
+    let [callee @ .., ("(", _), (arg, _), (")", _)] = inner else {
+        return None;
+    };
+    if *arg != p0 || !facts.verified_std_call(inner) {
         return None;
     }
-    let callee = &inner[..inner.len() - 3];
     // Either `<path>::transmute` or `<path>::transmute::<Self, *(mut|const) T>`.
     if let Some(turbo) = callee.iter().position(|(t, _)| *t == "<") {
-        if turbo < 3 || callee[turbo - 1].0 != ":" || callee[turbo - 2].0 != ":" {
+        let [path @ .., (":", _), (":", _)] = callee.get(..turbo)? else {
+            return None;
+        };
+        if path_last_ident(path) != Some("transmute") {
             return None;
         }
-        if path_last_ident(&callee[..turbo - 2]) != Some("transmute") {
+        let [("<", _), ("Self", _), (",", _), ("*", _), ("mut" | "const", _), (ty, _), (">", _)] = callee.get(turbo..)? else {
             return None;
-        }
-        let gen_args = &callee[turbo..];
-        if gen_args.len() == 7
-            && gen_args[0].0 == "<"
-            && gen_args[1].0 == "Self"
-            && gen_args[2].0 == ","
-            && gen_args[3].0 == "*"
-            && matches!(gen_args[4].0, "mut" | "const")
-            && gen_args[5].0 == t_name
-            && gen_args[6].0 == ">"
-        {
-            return Some(p_idx);
-        }
-        None
+        };
+        (*ty == t_name).then_some(p_idx)
     } else if path_last_ident(callee) == Some("transmute") {
         Some(p_idx)
     } else {
@@ -4594,6 +4670,7 @@ fn match_nonnull_transmute_as_ptr(
 /// Matches `alloc::vec::Vec::len`:
 /// `let <id> = self.<field>; unsafe { <path>::assume(<id> <= <T>::MAX_SLICE_LEN) }; <id>`.
 fn match_vec_len_assume_body(
+    facts: &dyn AnalysisFacts,
     inner: &[(&str, parser::SyntaxKind)],
     param_pats: &[WitnessParamPat<'_>],
     param_names: &[Option<&str>],
@@ -4602,43 +4679,29 @@ fn match_vec_len_assume_body(
     if sig.inputs.len() != 1 || !is_usize_pty(sig.types, sig.output) {
         return None;
     }
-    let WitnessParamPat::Ident(p0) = param_pats[0] else {
+    let &WitnessParamPat::Ident(p0) = param_pats.first()? else {
         return None;
     };
     // `let id = p0 . field ;`
-    if inner.len() < 12
-        || inner[0].0 != "let"
-        || inner[1].1 != parser::SyntaxKind::IDENT
-        || inner[2].0 != "="
-        || inner[3].0 != p0
-        || inner[4].0 != "."
-        || !is_field_step(inner[5])
-        || inner[6].0 != ";"
-    {
+    let [("let", _), (var_id, parser::SyntaxKind::IDENT), ("=", _), (base, _), (".", _), field,
+        (";", _), mid @ .., (tail, _)] = inner else {
         return None;
-    }
-    let var_id = inner[1].0;
-    if inner.last().map(|(t, _)| *t) != Some(var_id) {
+    };
+    if inner.len() < 12 || *base != p0 || !is_field_step(*field) || tail != var_id {
         return None;
     }
     // Middle statement: `unsafe { <path>::assume(var_id <= T::MAX_SLICE_LEN) } ;`
-    let mid = inner.get(7..inner.len() - 1)?;
     let mid = strip_unsafe_and_semi(mid);
-    let ("assume", args) = match_simple_call(mid)? else {
+    let ("assume", args) = match_verified_std_call(facts, mid)? else {
         return None;
     };
-    if args.len() == 7
-        && args[0].0 == var_id
-        && args[1].0 == "<"
-        && args[2].0 == "="
-        && args[4].0 == ":"
-        && args[5].0 == ":"
-        && args[6].0 == "MAX_SLICE_LEN"
-    {
-        let t_tok = args[3].0;
-        return param_names.iter().position(|pn| *pn == Some(t_tok));
+    let [(id, _), ("<", _), ("=", _), (t_tok, _), (":", _), (":", _), ("MAX_SLICE_LEN", _)] = args else {
+        return None;
+    };
+    if id != var_id {
+        return None;
     }
-    None
+    param_names.iter().position(|pn| *pn == Some(*t_tok))
 }
 
 /// Matches pure struct/tuple constructors: `Self(a, PhantomData)` or `ManuallyDrop { value }`.
@@ -4654,7 +4717,7 @@ fn is_pure_ctor_expr(
     let (open_ch, close_ch) = match last {
         Some(")") => ("(", ")"),
         Some("}") => ("{", "}"),
-        _ => return false,
+        Some(_) | None => return false,
     };
     let Some(open_idx) = inner.iter().position(|(t, _)| *t == open_ch) else {
         return false;
@@ -4663,8 +4726,8 @@ fn is_pure_ctor_expr(
         return false;
     }
     // Constructor head must be `Self` or a plain path (no turbofish).
-    let head = &inner[..open_idx];
-    let head_ok = (head.len() == 1 && head[0].0 == "Self")
+    let Some(head) = inner.get(..open_idx) else { return false };
+    let head_ok = tokens_are(head, &["Self"])
         || path_last_ident(head).is_some_and(|id| {
             id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
         });
@@ -4675,18 +4738,13 @@ fn is_pure_ctor_expr(
         return false;
     };
     let is_ctor_atom = |expr: &[(&str, parser::SyntaxKind)]| -> bool {
-        if expr.is_empty() {
-            return false;
-        }
-        // Parameter ident (`value`, `raw`, `ptr`)
-        if expr.len() == 1 && find_param_index(expr[0].0, param_pats).is_some() {
-            return true;
-        }
-        // Literal (`0`, `true`, `false`)
-        if expr.len() == 1
-            && (expr[0].1 == parser::SyntaxKind::INT_NUMBER || matches!(expr[0].0, "true" | "false"))
-        {
-            return true;
+        if let &[(name, kind)] = expr {
+            if find_param_index(name, param_pats).is_some()
+                || kind == parser::SyntaxKind::INT_NUMBER
+                || matches!(name, "true" | "false")
+            {
+                return true;
+            }
         }
         // `PhantomData` / `core::marker::PhantomData`
         if path_last_ident(expr) == Some("PhantomData") {
@@ -4697,50 +4755,29 @@ fn is_pure_ctor_expr(
             return true;
         }
         // `<param> as *(const|mut) (T | _)`
-        if expr.len() == 5
-            && find_param_index(expr[0].0, param_pats).is_some()
-            && expr[1].0 == "as"
-            && expr[2].0 == "*"
-            && matches!(expr[3].0, "const" | "mut")
-            && (expr[4].0 == "_" || param_names.iter().any(|pn| *pn == Some(expr[4].0)))
-        {
-            return true;
-        }
-        false
+        matches!(expr, [(p, _), ("as", _), ("*", _), ("const" | "mut", _), (ty, _)]
+            if find_param_index(p, param_pats).is_some()
+                && (*ty == "_" || param_names.iter().any(|pn| *pn == Some(*ty))))
     };
 
     // Split top-level comma-separated items inside `(...)` or `{...}`.
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= body_inside.len() {
-        let at_end = i == body_inside.len();
-        let is_comma = !at_end && body_inside[i].0 == ",";
-        if at_end || is_comma {
-            let item = &body_inside[start..i];
-            if !item.is_empty() {
-                if open_ch == "{" {
-                    // Shorthand `field` (must be param ident) or `field: expr`.
-                    if item.len() == 1 {
-                        if find_param_index(item[0].0, param_pats).is_none() {
-                            return false;
-                        }
-                    } else if item.len() >= 3
-                        && item[0].1 == parser::SyntaxKind::IDENT
-                        && item[1].0 == ":"
-                    {
-                        if !is_ctor_atom(&item[2..]) {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
-                } else if !is_ctor_atom(item) {
+    for item in body_inside.split(|(t, _)| *t == ",").filter(|item| !item.is_empty()) {
+        if open_ch == "{" {
+            // Shorthand `field` (must be param ident) or `field: expr`.
+            if let [(field, _)] = item {
+                if find_param_index(field, param_pats).is_none() {
                     return false;
                 }
+            } else if let [(_, parser::SyntaxKind::IDENT), (":", _), expr @ ..] = item {
+                if expr.is_empty() || !is_ctor_atom(expr) {
+                    return false;
+                }
+            } else {
+                return false;
             }
-            start = i + 1;
+        } else if !is_ctor_atom(item) {
+            return false;
         }
-        i += 1;
     }
     true
 }
@@ -4759,29 +4796,20 @@ fn is_whitelisted_matches_macro(
     } else {
         inner
     };
-    if slice.len() < 6
-        || slice[0].0 != "matches"
-        || slice[1].0 != "!"
-        || slice[2].0 != "("
-        || slice.last().map(|(t, _)| *t) != Some(")")
-        || skip_balanced_delim(slice, 2, "(", ")") != Some(slice.len() - 1)
-    {
+    let [("matches", _), ("!", _), ("(", _), args @ .., (")", _)] = slice else {
+        return false;
+    };
+    if slice.len() < 6 || skip_balanced_delim(slice, 2, "(", ")") != Some(slice.len() - 1) {
         return false;
     }
-    let Some(args) = slice.get(3..slice.len() - 1) else {
+    let mut parts = args.splitn(2, |(t, _)| *t == ",");
+    let (Some(scrut), Some(pat)) = (parts.next(), parts.next()) else {
         return false;
     };
-    let Some(comma) = args.iter().position(|(t, _)| *t == ",") else {
+    let ([(p, _)] | [("*", _), (p, _)]) = scrut else {
         return false;
     };
-    let scrut = &args[..comma];
-    let pat = &args[comma + 1..];
-    let scrut_ok = match scrut {
-        [(p, _)] => find_param_index(p, param_pats).is_some(),
-        [("*", _), (p, _)] => find_param_index(p, param_pats).is_some(),
-        _ => false,
-    };
-    if !scrut_ok {
+    if find_param_index(p, param_pats).is_none() {
         return false;
     }
     let mut bound: [&str; 4] = [""; 4];
@@ -4799,16 +4827,19 @@ fn parse_simple_enum_pat<'t>(
     if pat.is_empty() {
         return false;
     }
-    if pat.len() == 1 && pat[0].0 == "_" {
+    if tokens_are(pat, &["_"]) {
         return true;
     }
     // Split optional payload `(...)` or `{ .. }` from variant path.
     let (head, payload) = if let Some(open) = pat.iter().position(|(t, _)| matches!(*t, "(" | "{")) {
-        let close_ch = if pat[open].0 == "(" { ")" } else { "}" };
-        if skip_balanced_delim(pat, open, pat[open].0, close_ch) != Some(pat.len() - 1) {
+        let Some(&(delim, _)) = pat.get(open) else { return false };
+        let close_ch = if delim == "(" { ")" } else { "}" };
+        if skip_balanced_delim(pat, open, delim, close_ch) != Some(pat.len() - 1) {
             return false;
         }
-        (&pat[..open], Some((pat[open].0, &pat[open + 1..pat.len() - 1])))
+        let Some(head) = pat.get(..open) else { return false };
+        let Some(inside) = pat.get(open + 1..pat.len() - 1) else { return false };
+        (head, Some((delim, inside)))
     } else {
         (pat, None)
     };
@@ -4822,33 +4853,20 @@ fn parse_simple_enum_pat<'t>(
         return true;
     };
     if delim == "{" {
-        return inside.len() == 2 && inside[0].0 == "." && inside[1].0 == ".";
+        return tokens_are(inside, &[".", "."]);
     }
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= inside.len() {
-        let at_end = i == inside.len();
-        let is_comma = !at_end && inside[i].0 == ",";
-        if at_end || is_comma {
-            let elem = &inside[start..i];
-            if !elem.is_empty() {
-                match elem {
-                    [("_", _)] | [(".", _), (".", _)] => {}
-                    [(id, parser::SyntaxKind::IDENT)]
-                    | [("ref", _), (id, parser::SyntaxKind::IDENT)]
-                    | [("ref", _), ("mut", _), (id, parser::SyntaxKind::IDENT)] => {
-                        if *bound_len >= bound.len() {
-                            return false;
-                        }
-                        bound[*bound_len] = id;
-                        *bound_len += 1;
-                    }
-                    _ => return false,
-                }
-            }
-            start = i + 1;
+    for elem in inside.split(|(t, _)| *t == ",") {
+        if matches!(elem, [] | [("_", _)] | [(".", _), (".", _)]) {
+            continue;
         }
-        i += 1;
+        let ([(id, parser::SyntaxKind::IDENT)]
+            | [("ref", _), (id, parser::SyntaxKind::IDENT)]
+            | [("ref", _), ("mut", _), (id, parser::SyntaxKind::IDENT)]) = elem else {
+            return false;
+        };
+        let Some(slot) = bound.get_mut(*bound_len) else { return false };
+        *slot = *id;
+        *bound_len += 1;
     }
     true
 }
@@ -4858,7 +4876,7 @@ fn is_pure_enum_match_expr(
     inner: &[(&str, parser::SyntaxKind)],
     param_pats: &[WitnessParamPat<'_>],
 ) -> bool {
-    if inner.len() < 6 || inner[0].0 != "match" || inner.last().map(|(t, _)| *t) != Some("}") {
+    if inner.len() < 6 || inner.first().map(|t| t.0) != Some("match") || inner.last().map(|(t, _)| *t) != Some("}") {
         return false;
     }
     let (brace_idx, scrut_ok) = if inner.get(1).map(|(t, _)| *t) == Some("*")
@@ -4889,8 +4907,8 @@ fn is_pure_enum_match_expr(
         let mut arrow = None;
         let mut depth = 0usize;
         let mut k = pos;
-        while k < arms_toks.len() {
-            match arms_toks[k].0 {
+        while let Some(&(token, _)) = arms_toks.get(k) {
+            match token {
                 "(" | "{" | "[" => depth += 1,
                 ")" | "}" | "]" => depth = depth.saturating_sub(1),
                 "=" if depth == 0 && arms_toks.get(k + 1).map(|(t, _)| *t) == Some(">") => {
@@ -4905,7 +4923,7 @@ fn is_pure_enum_match_expr(
         let Some(arrow_idx) = arrow else {
             return false;
         };
-        let pat = &arms_toks[pos..arrow_idx];
+        let Some(pat) = arms_toks.get(pos..arrow_idx) else { return false };
         let mut bound: [&str; 4] = [""; 4];
         let mut bound_len = 0usize;
         if !parse_simple_enum_pat(pat, &mut bound, &mut bound_len) {
@@ -4915,8 +4933,8 @@ fn is_pure_enum_match_expr(
         let rhs_start = arrow_idx + 2;
         let mut rhs_end = rhs_start;
         depth = 0;
-        while rhs_end < arms_toks.len() {
-            match arms_toks[rhs_end].0 {
+        while let Some(&(token, _)) = arms_toks.get(rhs_end) {
+            match token {
                 "(" | "{" | "[" => depth += 1,
                 ")" | "}" | "]" => depth = depth.saturating_sub(1),
                 "," if depth == 0 => break,
@@ -4924,12 +4942,13 @@ fn is_pure_enum_match_expr(
             }
             rhs_end += 1;
         }
-        let rhs = &arms_toks[rhs_start..rhs_end];
-        if !is_pure_match_arm_rhs(rhs, &bound[..bound_len], param_pats) {
+        let Some(rhs) = arms_toks.get(rhs_start..rhs_end) else { return false };
+        let Some(bindings) = bound.get(..bound_len) else { return false };
+        if !is_pure_match_arm_rhs(rhs, bindings, param_pats) {
             return false;
         }
         arm_count += 1;
-        pos = if rhs_end < arms_toks.len() && arms_toks[rhs_end].0 == "," {
+        pos = if arms_toks.get(rhs_end).is_some_and(|t| t.0 == ",") {
             rhs_end + 1
         } else {
             rhs_end
@@ -4950,8 +4969,7 @@ fn is_pure_match_arm_rhs(
         bound.contains(&tok) || find_param_index(tok, param_pats).is_some()
     };
     // Bool / int literal or bound/param identifier.
-    if rhs.len() == 1 {
-        let (t, kind) = rhs[0];
+    if let &[(t, kind)] = rhs {
         if matches!(t, "true" | "false")
             || kind == parser::SyntaxKind::INT_NUMBER
             || is_val_ident(t)
@@ -4964,14 +4982,17 @@ fn is_pure_match_arm_rhs(
         return true;
     }
     // 1-arg enum variant ctor (`Some(x)`, `Ok(x)`, `Err(e)`).
-    if let Some(open) = rhs.iter().position(|(t, _)| *t == "(")
-        && open > 0
-        && skip_balanced_delim(rhs, open, "(", ")") == Some(rhs.len() - 1)
-        && path_last_ident(&rhs[..open]).is_some_and(|id| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
-        && let Some([(arg_tok, _)]) = rhs.get(open + 1..rhs.len() - 1)
-        && is_val_ident(arg_tok)
-    {
-        return true;
+    if let Some(open) = rhs.iter().position(|(t, _)| *t == "(") {
+        if open > 0
+            && skip_balanced_delim(rhs, open, "(", ")") == Some(rhs.len() - 1)
+            && rhs.get(..open).and_then(path_last_ident).is_some_and(|id| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
+        {
+            if let Some([(arg_tok, _)]) = rhs.get(open + 1..rhs.len() - 1) {
+                if is_val_ident(arg_tok) {
+                    return true;
+                }
+            }
+        }
     }
     false
 }
@@ -4995,8 +5016,7 @@ fn is_pure_primitive_field_cmp(
         return false;
     };
     if inner.get(1).map(|(t, _)| *t) != Some(".")
-        || !inner.get(2).copied().is_some_and(is_field_step)
-        || !facts.adt_field_is_primitive(adt_k, inner[2].0)
+        || !inner.get(2).copied().is_some_and(|field| is_field_step(field) && facts.adt_field_is_primitive(adt_k, field.0))
     {
         return false;
     }
@@ -5004,7 +5024,7 @@ fn is_pure_primitive_field_cmp(
     let op_and_lit = match inner.get(3..) {
         Some([("<" | ">", _), (_, parser::SyntaxKind::INT_NUMBER)]) => true,
         Some([("=" | "!" | "<" | ">", _), ("=", _), (_, parser::SyntaxKind::INT_NUMBER)]) => true,
-        _ => false,
+        Some(_) | None => false,
     };
     op_and_lit
 }
@@ -5016,18 +5036,18 @@ fn match_pure_field_setter(
     input_adts: &[Option<(ItemKey, bool, bool)>],
     sig: &blaze_typeck::FnSig<'_>,
 ) -> Option<usize> {
-    if !is_unit_pty(sig.types, sig.output) || inner.len() != 5 {
+    let [(dst, _), (".", _), field, ("=", _), (val, _)] = inner else {
+        return None;
+    };
+    if !is_unit_pty(sig.types, sig.output) || !is_field_step(*field) {
         return None;
     }
-    let dst_k = find_param_index(inner[0].0, param_pats)?;
+    let dst_k = find_param_index(dst, param_pats)?;
     let (_, is_mut_ref, has_drop) = input_adts.get(dst_k).copied().flatten()?;
     if !is_mut_ref || has_drop {
         return None;
     }
-    if inner[1].0 != "." || !is_field_step(inner[2]) || inner[3].0 != "=" {
-        return None;
-    }
-    find_param_index(inner[4].0, param_pats)
+    find_param_index(val, param_pats)
 }
 
 /// Matches trivial direct move / copy / discard / empty bodies on ADT/impl params.
@@ -5040,37 +5060,24 @@ fn is_pure_direct_move_or_empty(
         return is_unit_pty(sig.types, sig.output);
     }
     // `let _ = <param>`
-    if inner.len() == 4
-        && inner[0].0 == "let"
-        && inner[1].0 == "_"
-        && inner[2].0 == "="
-        && find_param_index(inner[3].0, param_pats).is_some()
-        && is_unit_pty(sig.types, sig.output)
-    {
-        return true;
+    if let [("let", _), ("_", _), ("=", _), (p, _)] = inner {
+        return find_param_index(p, param_pats).is_some() && is_unit_pty(sig.types, sig.output);
     }
     // `<param>` or `return <param>`
-    if inner.len() == 1
-        && let Some(k) = find_param_index(inner[0].0, param_pats)
-        && sig.inputs.get(k) == Some(&sig.output)
-    {
-        return true;
-    }
-    if inner.len() == 2
-        && inner[0].0 == "return"
-        && let Some(k) = find_param_index(inner[1].0, param_pats)
-        && sig.inputs.get(k) == Some(&sig.output)
-    {
-        return true;
+    if let [(p, _)] | [("return", _), (p, _)] = inner {
+        if let Some(k) = find_param_index(p, param_pats) {
+            return sig.inputs.get(k) == Some(&sig.output);
+        }
     }
     // `*<param>` (e.g. `fn get_copy(&self) -> Self { *self }`)
-    if inner.len() == 2
-        && inner[0].0 == "*"
-        && let Some(k) = find_param_index(inner[1].0, param_pats)
-        && let Some(&in_ty) = sig.inputs.get(k)
-        && matches!(sig.types.node(in_ty), Ok(PNode::Ref(_, target) | PNode::Ptr(_, target)) if target == sig.output)
-    {
-        return true;
+    if let [("*", _), (p, _)] = inner {
+        if let Some(k) = find_param_index(p, param_pats) {
+            if let Some(&in_ty) = sig.inputs.get(k) {
+                if matches!(sig.types.node(in_ty), Ok(PNode::Ref(_, target) | PNode::Ptr(_, target)) if target == sig.output) {
+                    return true;
+                }
+            }
+        }
     }
     false
 }
@@ -5091,7 +5098,7 @@ fn is_direct_tuple_return(
     let Ok(out_elems) = sig.types.list(out_list) else {
         return false;
     };
-    if out_elems.is_empty() || inner.len() < 3 || inner[0].0 != "(" || inner.last().map(|(t, _)| *t) != Some(")") {
+    if out_elems.is_empty() || inner.len() < 3 || inner.first().map(|(t, _)| *t) != Some("(") || inner.last().map(|(t, _)| *t) != Some(")") {
         return false;
     }
     let Some(inside) = inner.get(1..inner.len() - 1) else {
@@ -5144,7 +5151,7 @@ fn mark_all_params_in_ty(
             }
             let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
             if let PNode::Param(i) | PNode::ConstParam(i) = node {
-                let Some(slot) = usage.get_mut(blaze_own::blaze_int::idx(i)) else {
+                let Some(slot) = usage.get_mut(u32_idx(i)) else {
                     return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
                 };
                 *slot |= if matches!(node, PNode::ConstParam(_)) { ParamUse::CONST_PARAM } else { flag };
@@ -5186,8 +5193,8 @@ fn find_matching_open_brace(toks: &[(&str, parser::SyntaxKind)], close_idx: usiz
         return None;
     }
     let mut depth: usize = 0;
-    for i in (0..=close_idx).rev() {
-        match toks[i].0 {
+    for (i, &(tok, _)) in toks.get(..=close_idx)?.iter().enumerate().rev() {
+        match tok {
             "}" => depth += 1,
             "{" => {
                 depth = depth.checked_sub(1)?;
@@ -5214,14 +5221,14 @@ fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
     if suffix.is_empty() {
         return true;
     }
-    if suffix[0].0 != ":" {
+    if suffix.first().map(|t| t.0) != Some(":") {
         return false;
     }
     let mut i = 1usize;
     let mut saw_bound = false;
     while i < suffix.len() {
         if saw_bound {
-            if suffix[i].0 != "+" {
+            if suffix.get(i).map(|t| t.0) != Some("+") {
                 return false;
             }
             i += 1;
@@ -5229,10 +5236,11 @@ fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
                 return true;
             }
         }
-        if suffix[i].1 == SyntaxKind::LIFETIME_IDENT {
+        let Some(&(tok, kind)) = suffix.get(i) else { return false };
+        if kind == SyntaxKind::LIFETIME_IDENT {
             i += 1;
             saw_bound = true;
-        } else if suffix[i].0 == "?" && suffix.get(i + 1).map(|(t, _)| *t) == Some("Sized") {
+        } else if tok == "?" && suffix.get(i + 1).map(|(t, _)| *t) == Some("Sized") {
             i += 2;
             saw_bound = true;
         } else {
@@ -5287,18 +5295,18 @@ fn parse_own_generic_names<'t>(
     let mut at_param_start = true;
     let mut open_last_param: Option<usize> = None;
     let mut i = open_angle + 1;
-    while i < toks.len() {
-        let (t, kind) = toks[i];
+    while let Some(&(t, kind)) = toks.get(i) {
+        let follows_operator = matches!(toks.get(i - 1)?.0, "-" | "=");
         if angle_depth == 1 && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-            if t == ">" && !matches!(toks[i - 1].0, "-" | "=") {
+            if t == ">" && !follows_operator {
                 if let Some(idx) = open_last_param.take() {
-                    out[idx].suffix_end = i;
+                    out.get_mut(idx)?.suffix_end = i;
                 }
                 return Some(i);
             }
             if t == "," {
                 if let Some(idx) = open_last_param.take() {
-                    out[idx].suffix_end = i;
+                    out.get_mut(idx)?.suffix_end = i;
                 }
                 at_param_start = true;
                 i += 1;
@@ -5338,12 +5346,12 @@ fn parse_own_generic_names<'t>(
             "}" => brace_depth = brace_depth.checked_sub(1)?,
             "<" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => angle_depth += 1,
             ">" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0
-                && !matches!(toks[i - 1].0, "-" | "=") =>
+                && !follows_operator =>
             {
                 angle_depth = angle_depth.checked_sub(1)?;
                 if angle_depth == 0 {
                     if let Some(idx) = open_last_param.take() {
-                        out[idx].suffix_end = i;
+                        out.get_mut(idx)?.suffix_end = i;
                     }
                     return Some(i);
                 }
@@ -5379,9 +5387,9 @@ fn extract_param_patterns<'t>(
             && bracket == 0
             && brace == 0
             && angle == 0
-            && params[i].0 == ",";
+            && params.get(i).map(|t| t.0) == Some(",");
         if at_end || is_comma {
-            let slice = &params[start..i];
+            let Some(slice) = params.get(start..i) else { return false };
             if !slice.is_empty() {
                 out.push(classify_param_slice(slice));
             }
@@ -5389,7 +5397,7 @@ fn extract_param_patterns<'t>(
             i += 1;
             continue;
         }
-        let t = params[i].0;
+        let Some(&(t, _)) = params.get(i) else { return false };
         match t {
             "(" => paren += 1,
             ")" => {
@@ -5407,7 +5415,7 @@ fn extract_param_patterns<'t>(
                 brace = next;
             }
             "<" if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-            ">" if paren == 0 && bracket == 0 && brace == 0 && (i == 0 || !matches!(params[i - 1].0, "-" | "=")) => {
+            ">" if paren == 0 && bracket == 0 && brace == 0 && (i == 0 || !matches!(params.get(i - 1).map(|t| t.0), Some("-" | "="))) => {
                 angle = angle.saturating_sub(1);
             }
             _ => {}
@@ -5419,7 +5427,7 @@ fn extract_param_patterns<'t>(
 
 fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessParamPat<'t> {
     let mut k = 0usize;
-    while k + 1 < slice.len() && slice[k].0 == "#" && slice[k + 1].0 == "[" {
+    while matches!(slice.get(k..), Some([("#", _), ("[", _), ..])) {
         let Some(end) = skip_balanced_delim(slice, k + 1, "[", "]") else {
             return WitnessParamPat::Complex;
         };
@@ -5427,16 +5435,15 @@ fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessP
     }
     // Recognize shorthand `self` receivers: `self`, `mut self`, `&self`, `&mut self`, `&'a self`, `&'a mut self`.
     if let Some(rest) = slice.get(k..) {
-        match rest {
+        if matches!(rest,
             [("self", _)]
             | [("mut", _), ("self", _)]
             | [("&", _), ("self", _)]
-            | [("&", _), ("mut", _), ("self", _)] => return WitnessParamPat::Ident("self"),
-            [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("self", _)]
-            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("mut", _), ("self", _)] => {
-                return WitnessParamPat::Ident("self");
-            }
-            _ => {}
+            | [("&", _), ("mut", _), ("self", _)]
+            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("self", _)]
+            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("mut", _), ("self", _)]
+        ) {
+            return WitnessParamPat::Ident("self");
         }
     }
     if slice.get(k).map(|(t, _)| *t) == Some("mut") {
@@ -5458,47 +5465,32 @@ fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessP
 }
 
 fn is_let_discard_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool {
-    idx >= 3
-        && body[idx - 3].0 == "let"
-        && body[idx - 2].0 == "_"
-        && body[idx - 1].0 == "="
+    matches!(body.get(..=idx), Some([.., ("let", _), ("_", _), ("=", _), _]))
         && matches!(body.get(idx + 1).map(|(t, _)| *t), None | Some(";"))
 }
 
 fn is_let_discard_prefix(body: &[(&str, parser::SyntaxKind)], end_idx: usize) -> bool {
     use parser::SyntaxKind;
 
-    if end_idx >= body.len() {
-        return false;
-    }
     // Walk backwards over a strict cast chain `<path> (as (* (const | mut))? <path>)*`
     // and require it to begin immediately after a statement-leading `let _ =`.
-    let mut k = end_idx;
+    let Some(mut prefix) = body.get(..=end_idx) else { return false };
     loop {
-        if body[k].1 != SyntaxKind::IDENT {
-            return false;
+        let [path_prefix @ .., (_, SyntaxKind::IDENT)] = prefix else { return false };
+        let mut rest = path_prefix;
+        while let [path @ .., (_, SyntaxKind::IDENT), (":", _), (":", _)] = rest {
+            rest = path;
         }
-        while k >= 3
-            && body[k - 1].0 == ":"
-            && body[k - 2].0 == ":"
-            && body[k - 3].1 == SyntaxKind::IDENT
-        {
-            k -= 3;
+        if let [path @ .., (":", _), (":", _)] = rest {
+            rest = path;
         }
-        if k >= 2 && body[k - 1].0 == ":" && body[k - 2].0 == ":" {
-            k -= 2;
+        if let [before @ .., ("let", _), ("_", _), ("=", _)] = rest {
+            return matches!(before.last().map(|t| t.0), None | Some(";" | "{" | "}"));
         }
-        if k >= 3 && body[k - 3].0 == "let" && body[k - 2].0 == "_" && body[k - 1].0 == "=" {
-            return k == 3 || matches!(body[k - 4].0, ";" | "{" | "}");
-        }
-        if k >= 4
-            && body[k - 3].0 == "as"
-            && body[k - 2].0 == "*"
-            && matches!(body[k - 1].0, "const" | "mut")
-        {
-            k -= 4;
-        } else if k >= 2 && body[k - 1].0 == "as" {
-            k -= 2;
+        if let [before @ .., ("as", _), ("*", _), ("const" | "mut", _)] = rest {
+            prefix = before;
+        } else if let [before @ .., ("as", _)] = rest {
+            prefix = before;
         } else {
             return false;
         }
@@ -5512,8 +5504,7 @@ fn is_direct_return_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool
     }
     // 2. `{ return p }` or `{ return p ; }`.
     if idx == 1
-        && body[0].0 == "return"
-        && (body.len() == 2 || (body.len() == 3 && body[2].0 == ";"))
+        && matches!(body, [("return", _), _] | [("return", _), _, (";", _)])
     {
         return true;
     }
@@ -5525,15 +5516,12 @@ fn is_direct_return_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool
     {
         // Confirm top-level `if <cond> { x } else { y }` spans the entire body cleanly.
         let then_open = body.iter().position(|(t, _)| *t == "{");
-        if let Some(to) = then_open
-            && to + 7 == body.len()
-            && body[to + 2].0 == "}"
-            && body[to + 3].0 == "else"
-            && body[to + 4].0 == "{"
-            && body[to + 6].0 == "}"
-            && (idx == to + 1 || idx == to + 5)
-        {
-            return true;
+        if let Some(to) = then_open {
+            if matches!(body.get(to..), Some([("{", _), _, ("}", _), ("else", _), ("{", _), _, ("}", _)]))
+                && (idx == to + 1 || idx == to + 5)
+            {
+                return true;
+            }
         }
     }
     false
@@ -5608,7 +5596,8 @@ fn is_safe_ptr_cast_chain(
         let Some(qp) = found_param else {
             return false;
         };
-        if usage[qp].level() == CanonLevel::Concrete {
+        let Some(param_use) = usage.get(qp) else { return false };
+        if param_use.level() == CanonLevel::Concrete {
             return false;
         }
         if matches!(body.get(pos + 5).map(|(t, _)| *t), Some(":" | "<")) {
@@ -5635,7 +5624,7 @@ fn is_safe_ptr_cast_chain(
                 && output_thin_ptr == Some((qp, true)))
                 || is_let_discard_prefix(body, pos)
         }
-        _ => false,
+        Some(_) => false,
     }
 }
 
@@ -5649,6 +5638,9 @@ fn encode_sig_types_structural(
     tys: PTys<'_>,
     out: &mut CapVec<u8>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    if inputs.len() >= MAX_TYPE_WALK_NODES {
+        return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+    }
     let roots_len = u32::try_from(inputs.len() + 1).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
     out.extend_from_slice(&roots_len.to_le_bytes());
     let mut stack = Covariant::new(CapVec::with_capacity(inputs.len() + 1), alloc);
@@ -5740,8 +5732,8 @@ pub fn analyze_checked_body<'a>(
     if param_count > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count });
     }
-    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count as usize) }, alloc);
-    with alloc = alloc { local_use.resize(param_count as usize, ParamUse::NONE) }
+    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(param_count)) }, alloc);
+    with alloc = alloc { local_use.resize(u32_idx(param_count), ParamUse::NONE) }
     let mut call_edges = Covariant::new(CapVec::new(), alloc);
     let mut edge_args = Covariant::new(CapVec::new(), alloc);
 
@@ -5813,8 +5805,8 @@ pub fn analyze_checked_body<'a>(
         {
             let items = checked.callees.column::<1>();
             let arg_lists = checked.callees.column::<2>();
-            for row in 0..checked.callees.len() {
-                cx.visit_callee_item(items[row], arg_lists[row])?;
+            for (&item, &args) in items.iter().zip(arg_lists.iter()) {
+                cx.visit_callee_item(item, args)?;
             }
         }
         cx.pack_edges()?;
@@ -5844,13 +5836,14 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         let mut seen = Covariant::new(blaze_hash::cap::Set::new(), alloc);
         let mut unique = 0;
         for i in 0..self.call_edges.len() {
-            let mut edge = self.call_edges[i];
+            let mut edge = *self.call_edges.as_slice().get(i).ok_or(PolyError::TableFull)?;
             let list = List { start: edge.args_start, len: edge.args_len };
             let args = self.tys.list(list).map_err(|_| PolyError::TyList(list))?;
             if self.call_edges.len() == 1 || seen.insert((edge.callee, edge.is_drop_edge, args)) {
-                edge.args_start = self.edge_args.len() as u32;
+                edge.args_start = u32::try_from(self.edge_args.len()).map_err(|_| PolyError::TableFull)?;
+                edge.args_start.checked_add(edge.args_len).ok_or(PolyError::TableFull)?;
                 self.edge_args.extend_from_slice(args);
-                self.call_edges[unique] = edge;
+                *self.call_edges.get_mut(unique).ok_or(PolyError::TableFull)? = edge;
                 unique += 1;
             }
         }
@@ -5871,7 +5864,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             self.walk_value(ty)?;
         }
         for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-            if witness_callees.is_some_and(|callees| callees[idx])
+            if witness_callees.and_then(|callees| callees.get(idx)) == Some(&true)
                 && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..)))
             {
                 continue;
@@ -5897,7 +5890,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 }
                 blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
                     if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
-                        if matches!(
+                        let comparison = matches!(
                             op,
                             blaze_typeck::BinOp::Eq
                                 | blaze_typeck::BinOp::Ne
@@ -5905,7 +5898,9 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                                 | blaze_typeck::BinOp::Le
                                 | blaze_typeck::BinOp::Gt
                                 | blaze_typeck::BinOp::Ge
-                        ) && let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
+                        );
+                        let lhs_node = comparison.then(|| checked_tys.node(lhs_ty));
+                        if let Some(Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee))) = lhs_node {
                             self.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
                         } else {
                             self.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
@@ -5964,20 +5959,20 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     }
                 }
                 blaze_typeck::Expr::Call { callee, args } => {
-                    if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
-                        && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
-                    {
-                        self.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        if witness_callees.is_none() {
-                            continue;
-                        }
-                        if let Some(ret_ty) = expr_ty {
-                            self.walk_ty(ret_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
-                            for &arg in arg_exprs {
-                                if let Some(&arg_ty) = checked.expr_ty.get(arg.ix()) {
-                                    self.walk_ty(arg_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    if let Some(&callee_ty) = checked.expr_ty.get(callee.ix()) {
+                        if !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..))) {
+                            self.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            if witness_callees.is_none() {
+                                continue;
+                            }
+                            if let Some(ret_ty) = expr_ty {
+                                self.walk_ty(ret_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            }
+                            if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
+                                for &arg in arg_exprs {
+                                    if let Some(&arg_ty) = checked.expr_ty.get(arg.ix()) {
+                                        self.walk_ty(arg_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                                    }
                                 }
                             }
                         }
@@ -6020,22 +6015,23 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         let tys = checked.adjusts.column::<2>();
         let mut row = 0;
         while row < checked.adjusts.len() {
-            let e = exprs[row];
-            let flag = match kinds[row] {
+            let &e = exprs.get(row).ok_or(PolyError::TableFull)?;
+            let &dst_ty = tys.get(row).ok_or(PolyError::TableFull)?;
+            let flag = match kinds.get(row).ok_or(PolyError::TableFull)? {
                 AdjustKind::Unsize => ParamUse::UNSIZED_META,
                 AdjustKind::Deref { overloaded: Some(_) } => ParamUse::TRAIT_DISPATCH,
                 AdjustKind::ReifyFnPointer | AdjustKind::ClosureFnPointer => ParamUse::UNANALYZED_CALLEE,
                 AdjustKind::Deref { overloaded: None } => {
                     let start = row;
                     row += 1;
-                    while row < checked.adjusts.len() && exprs[row] == e
-                        && matches!(kinds[row], AdjustKind::Deref { overloaded: None })
+                    while row < checked.adjusts.len() && exprs.get(row) == Some(&e)
+                        && matches!(kinds.get(row), Some(AdjustKind::Deref { overloaded: None }))
                     {
                         row += 1;
                     }
-                    let borrowed = row < checked.adjusts.len() && exprs[row] == e
-                        && matches!(kinds[row], AdjustKind::Borrow { .. });
-                    for &dst in &tys[start..row] {
+                    let borrowed = row < checked.adjusts.len() && exprs.get(row) == Some(&e)
+                        && matches!(kinds.get(row), Some(AdjustKind::Borrow { .. }));
+                    for &dst in tys.get(start..row).ok_or(PolyError::TableFull)? {
                         if borrowed {
                             self.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
                         } else {
@@ -6052,7 +6048,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 | AdjustKind::UnionWiden
                 | AdjustKind::RecordProject
                 | AdjustKind::UniformityWiden => {
-                    self.walk_ty(tys[row], WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    self.walk_ty(dst_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     row += 1;
                     continue;
                 }
@@ -6060,7 +6056,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             if let Some(&src) = checked.expr_ty.get(e.ix()) {
                 self.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
             }
-            self.walk_ty(tys[row], WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
+            self.walk_ty(dst_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
             row += 1;
         }
 
@@ -6085,8 +6081,8 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
     }
 
     fn mark_param(&mut self, index: u32, flag: ParamUse) -> Result<(), PolyError> {
-        let Some(slot) = self.local_use.get_mut(index as usize) else {
-            return Err(PolyError::ParamOutOfRange { index, param_count: self.local_use.len() as u32 });
+        let Some(slot) = self.local_use.get_mut(u32_idx(index)) else {
+            return Err(PolyError::ParamOutOfRange { index, param_count: u32::try_from(self.local_use.len()).map_err(|_| PolyError::TableFull)? });
         };
         *slot |= flag;
         Ok(())
@@ -6282,9 +6278,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     }
                     if let Some((param_uses, has_drop_impl)) = self.facts.adt_summary(k) {
                         if has_drop_impl {
-                            if self.record_edges
-                                && let Some(drop_fn) = self.facts.adt_drop_fn(k)
-                            {
+                            if let Some(drop_fn) = self.record_edges.then(|| self.facts.adt_drop_fn(k)).flatten() {
                                 self.record_edge(drop_fn, l, true)?;
                             } else {
                                 for &arg in args {
@@ -6375,11 +6369,13 @@ pub struct WitnessPlan<'a> {
 
 impl WitnessPlan<'_> {
     /// Returns the ground trait arguments after `Self` (in `checked.types`) for `bound`.
+    /// A spec outside this plan's argument storage yields an empty slice.
     #[inline]
     pub fn bound_args(&self, bound: WitnessBoundSpec) -> &[PTy] {
-        let start = bound.args_start as usize;
-        let end = start + bound.args_len as usize;
-        &self.bound_arg_tys[start..end]
+        let start = u32_idx(bound.args_start);
+        self.bound_arg_tys.as_slice().get(start..)
+            .and_then(|args| args.get(..u32_idx(bound.args_len)))
+            .unwrap_or_default()
     }
 }
 
@@ -6461,7 +6457,7 @@ fn witness_enum_is_single_payload(
 ) -> bool {
     payloads.iter().filter(|&&payload| match payload {
         WitnessEnumPayload::Empty => true,
-        WitnessEnumPayload::Parameter(i) => args.get(i as usize).is_some_and(|&arg| {
+        WitnessEnumPayload::Parameter(i) => args.get(u32_idx(i)).is_some_and(|&arg| {
             let node = tys.node(arg);
             matches!(node, Ok(PNode::Tuple(List::EMPTY)))
                 || matches!(node, Ok(PNode::Adt(k, List::EMPTY)) if facts.witness_trivial_zst(k))
@@ -6481,9 +6477,11 @@ fn witness_layout_arguments(
     for &arg in cx.tys.list(args).map_err(|_| PolyError::TyList(args))? {
         let mut target = arg;
         let mut node = cx.tys.node(arg).map_err(|_| PolyError::Ty(arg))?;
-        if strip_ptr && let PNode::Ptr(_, p) | PNode::Ref(_, p) = node {
-            target = p;
-            node = cx.tys.node(p).map_err(|_| PolyError::Ty(p))?;
+        if strip_ptr {
+            if let PNode::Ptr(_, p) | PNode::Ref(_, p) = node {
+                target = p;
+                node = cx.tys.node(p).map_err(|_| PolyError::Ty(p))?;
+            }
         }
         let supported = if let PNode::Adt(k, l) = node {
             let inner = cx.tys.list(l).map_err(|_| PolyError::TyList(l))?;
@@ -6521,8 +6519,10 @@ fn mark_compound_embedded_params(
         let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
         match node {
             PNode::Param(p) => {
-                if embedded && let Some(slot) = local_use.get_mut(p as usize) {
-                    slot.join_assign(ParamUse::COMPOUND_EMBED);
+                if embedded {
+                    if let Some(slot) = local_use.get_mut(u32_idx(p)) {
+                        slot.join_assign(ParamUse::COMPOUND_EMBED);
+                    }
                 }
             }
             PNode::Bool
@@ -6556,42 +6556,42 @@ fn mark_compound_embedded_params(
                         pu.len() == args.len()
                             && pu.iter().all(|&u| matches!(u, AdtParamUse::Unused | AdtParamUse::OpaquePtr))
                     });
-                if !embedded
-                    && let Some(payloads) = facts.witness_enum(k)
-                    && (allow_multi || witness_enum_is_single_payload(tys, args, payloads, facts))
-                {
-                    let mut payloads_ok = true;
-                    for &payload in payloads.iter() {
-                        if let WitnessEnumPayload::Parameter(idx) = payload {
-                            let Some(&arg) = args.get(blaze_own::blaze_int::idx(idx)) else {
-                                payloads_ok = false;
-                                break;
-                            };
-                            let ty = tys.node(arg).map_err(|_| PolyError::Ty(arg))?;
-                            if matches!(ty, PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..))
-                                || matches!(ty, PNode::Adt(ak, _) if facts.witness_uninhabited_adt(ak))
-                            {
-                                payloads_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if payloads_ok {
-                        for (i, &arg) in args.iter().enumerate() {
-                            let payload = WitnessEnumPayload::Parameter(i as u32);
-                            if payloads[0] == payload || payloads[1] == payload {
-                                if let Ok(PNode::Param(p)) = tys.node(arg)
-                                    && let Some(slot) = local_use.get_mut(p as usize)
-                                {
-                                    slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
-                                } else {
-                                    // The lowering only recognizes a bare erased payload. It cannot
-                                    // embed another runtime layout inside this enum.
-                                    stack.push((arg, true, false));
+                if !embedded {
+                    if let Some(payloads) = facts.witness_enum(k) {
+                        if allow_multi || witness_enum_is_single_payload(tys, args, payloads, facts) {
+                            let mut payloads_ok = true;
+                            for &payload in payloads.iter() {
+                                if let WitnessEnumPayload::Parameter(idx) = payload {
+                                    let Some(&arg) = args.get(u32_idx(idx)) else {
+                                        payloads_ok = false;
+                                        break;
+                                    };
+                                    let ty = tys.node(arg).map_err(|_| PolyError::Ty(arg))?;
+                                    if matches!(ty, PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..))
+                                        || matches!(ty, PNode::Adt(ak, _) if facts.witness_uninhabited_adt(ak))
+                                    {
+                                        payloads_ok = false;
+                                        break;
+                                    }
                                 }
                             }
+                            if payloads_ok {
+                                for (i, &arg) in args.iter().enumerate() {
+                                    let index = u32::try_from(i).map_err(|_| PolyError::TyList(l))?;
+                                    if payloads.contains(&WitnessEnumPayload::Parameter(index)) {
+                                        let param = if let Ok(PNode::Param(p)) = tys.node(arg) { local_use.get_mut(u32_idx(p)) } else { None };
+                                        if let Some(slot) = param {
+                                            slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
+                                        } else {
+                                            // The lowering only recognizes a bare erased payload. It cannot
+                                            // embed another runtime layout inside this enum.
+                                            stack.push((arg, true, false));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                         }
-                        continue;
                     }
                 }
                 let next_embedded = embedded || !pointer_wrapper;
@@ -6702,8 +6702,8 @@ pub fn analyze_witness_plan<'a>(
         }
     }
 
-    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count as usize) }, alloc);
-    with alloc = alloc { local_use.resize(param_count as usize, ParamUse::NONE) }
+    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(param_count)) }, alloc);
+    with alloc = alloc { local_use.resize(u32_idx(param_count), ParamUse::NONE) }
     let mut call_edges = Covariant::new(CapVec::new(), alloc);
     let mut edge_args = Covariant::new(CapVec::new(), alloc);
     let mut embed_stack = Covariant::new(CapVec::new(), alloc);
@@ -6759,7 +6759,7 @@ pub fn analyze_witness_plan<'a>(
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-            if direct_call_callees[idx] && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+            if direct_call_callees.as_slice().get(idx) == Some(&true) && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
                 continue;
             }
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
@@ -6799,7 +6799,7 @@ pub fn analyze_witness_plan<'a>(
                     // Typeck writeback sorts adjustments by expression.
                     let first = adj_exprs.partition_point(|id| *id < e);
                     let end = adj_exprs.partition_point(|id| *id <= e);
-                    for &adj_ty in &adj_tys[first..end] {
+                    for &adj_ty in adj_tys.get(first..end).ok_or(PolyError::TableFull)? {
                         cx.walk_ty(adj_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
                     Ok(())
@@ -6830,8 +6830,10 @@ pub fn analyze_witness_plan<'a>(
                         mark_expr_concrete(cx, lhs)?;
                     }
                     mark_expr_concrete(cx, rhs)?;
-                } else if !skip_receiver && let Expr::Unary { operand, .. } = expr {
-                    mark_expr_concrete(cx, operand)?;
+                } else if !skip_receiver {
+                    if let Expr::Unary { operand, .. } = expr {
+                        mark_expr_concrete(cx, operand)?;
+                    }
                 }
                 Ok(())
             }
@@ -6880,50 +6882,54 @@ pub fn analyze_witness_plan<'a>(
                 let items = checked_tys
                     .list(arg_list)
                     .map_err(|_| PolyError::TyList(arg_list))?;
-                if items.is_empty() {
+                let Some((&receiver, tail)) = items.split_first() else {
                     walk_call_boundary(cx, call_expr, overloaded_call, false)?;
                     return Ok(());
-                }
+                };
                 if let Some(trait_key) = facts.trait_of_method(callee_item) {
                     let mut witness_ok = false;
-                    if facts.trait_method_direct_witness_ok(callee_item)
-                        && let Ok(PNode::Param(p)) = checked_tys.node(items[0])
-                        && (p as usize) < param_count as usize
-                    {
-                        let mut tail_ground = true;
-                        for &tail_ty in items.iter().skip(1) {
-                            if !is_strictly_ground_ty(checked_tys, tail_ty, &mut ground_stack)? {
-                                tail_ground = false;
-                                break;
+                    if facts.trait_method_direct_witness_ok(callee_item) {
+                        if let Ok(PNode::Param(p)) = checked_tys.node(receiver) {
+                            if p < param_count {
+                                let mut tail_ground = true;
+                                for &tail_ty in tail {
+                                    if !is_strictly_ground_ty(checked_tys, tail_ty, &mut ground_stack)? {
+                                        tail_ground = false;
+                                        break;
+                                    }
+                                }
+                                if tail_ground {
+                                    if let Ok(shape) = blaze_build::vtable::Shape::of(trait_key, |t| facts.object_trait(t), alloc) {
+                                        if let Some((slot, false)) = shape.slot_info(callee_item) {
+                                            if slot < 64 {
+                                                let slot_bit = 1u64 << slot;
+                                                if seen_traits.insert(trait_key) {
+                                                    consulted_traits.push(trait_key);
+                                                }
+                                                let key = (p, trait_key, tail);
+                                                if let Some(&index) = bound_index.get().0.get(&key) {
+                                                    raw_bounds.get_mut(index).ok_or(PolyError::TyList(arg_list))?.slot_mask |= slot_bit;
+                                                } else {
+                                                    let _ = bound_index.insert(key, raw_bounds.len());
+                                                    let start = u32::try_from(bound_arg_tys.len()).map_err(|_| PolyError::TableFull)?;
+                                                    let args_len = u32::try_from(tail.len()).map_err(|_| PolyError::TyList(arg_list))?;
+                                                    start.checked_add(args_len).ok_or(PolyError::TableFull)?;
+                                                    bound_arg_tys.extend_from_slice(tail);
+                                                    raw_bounds.push(WitnessBoundSpec {
+                                                        param_index: p,
+                                                        trait_: trait_key,
+                                                        args_start: start,
+                                                        args_len,
+                                                        slot_mask: slot_bit,
+                                                    });
+                                                }
+                                                cx.mark_param(p, ParamUse::WITNESS_REF)?;
+                                                witness_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        if tail_ground
-                            && let Ok(shape) = blaze_build::vtable::Shape::of(trait_key, |t| facts.object_trait(t), alloc)
-                            && let Some((slot, false)) = shape.slot_info(callee_item)
-                            && slot < 64
-                        {
-                            let slot_bit = 1u64 << slot;
-                            if seen_traits.insert(trait_key) {
-                                consulted_traits.push(trait_key);
-                            }
-                            let tail = &items[1..];
-                            let key = (p, trait_key, tail);
-                            if let Some(&index) = bound_index.get().0.get(&key) {
-                                raw_bounds[index].slot_mask |= slot_bit;
-                            } else {
-                                let _ = bound_index.insert(key, raw_bounds.len());
-                                let start = bound_arg_tys.len() as u32;
-                                bound_arg_tys.extend_from_slice(tail);
-                                raw_bounds.push(WitnessBoundSpec {
-                                    param_index: p,
-                                    trait_: trait_key,
-                                    args_start: start,
-                                    args_len: tail.len() as u32,
-                                    slot_mask: slot_bit,
-                                });
-                            }
-                            cx.mark_param(p, ParamUse::WITNESS_REF)?;
-                            witness_ok = true;
                         }
                     }
                     if !witness_ok {
@@ -6947,17 +6953,17 @@ pub fn analyze_witness_plan<'a>(
                 visit_witness_callee(&mut cx, call_expr, true, item, arg_list)?;
             }
             for &(call_expr, callee_expr) in direct_calls.iter() {
-                if let Some(&ty) = checked.expr_ty.get(callee_expr.ix())
-                    && let Ok(PNode::FnDef(k, l)) = checked_tys.node(ty)
-                {
-                    visit_witness_callee(&mut cx, call_expr, false, k, l)?;
+                if let Some(&ty) = checked.expr_ty.get(callee_expr.ix()) {
+                    if let Ok(PNode::FnDef(k, l)) = checked_tys.node(ty) {
+                        visit_witness_callee(&mut cx, call_expr, false, k, l)?;
+                    }
                 }
             }
         }
     }
 
     // 8. Finalize per-parameter levels and retain witness bounds for `WitnessRef` and `WitnessByVal`.
-    let mut levels = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count as usize) }, alloc);
+    let mut levels = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(param_count)) }, alloc);
     let mut has_witness_param = false;
     for &u in local_use.iter() {
         let lvl = u.level();
@@ -6977,22 +6983,23 @@ pub fn analyze_witness_plan<'a>(
     with alloc = alloc { has_bound.resize(levels.len(), false) }
     let mut kept = 0;
     for read in 0..bounds.len() {
-        let bound = bounds[read];
-        let p = bound.param_index as usize;
-        if matches!(levels[p], CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
-            has_bound[p] = true;
+        let bound = *bounds.as_slice().get(read).ok_or(PolyError::TableFull)?;
+        let p = u32_idx(bound.param_index);
+        let invalid = PolyError::ParamOutOfRange { index: bound.param_index, param_count };
+        if matches!(levels.as_slice().get(p).ok_or(invalid)?, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
+            *has_bound.get_mut(p).ok_or(invalid)? = true;
             if kept != read {
-                bounds[kept] = bound;
+                *bounds.get_mut(kept).ok_or(PolyError::TableFull)? = bound;
             }
             kept += 1;
         }
     }
     bounds.truncate(kept);
-    for (param_index, &level) in levels.iter().enumerate() {
-        if level == CanonLevel::WitnessByVal && !has_bound[param_index] {
+    for (param_index, (&level, &bound)) in levels.iter().zip(has_bound.iter()).enumerate() {
+        if level == CanonLevel::WitnessByVal && !bound {
             with alloc = alloc {
                 bounds.push(WitnessBoundSpec {
-                    param_index: param_index as u32,
+                    param_index: u32::try_from(param_index).map_err(|_| PolyError::TableFull)?,
                     trait_: blaze_build::vtable::WITNESS_LAYOUT_PRINCIPAL,
                     args_start: 0,
                     args_len: 0,
@@ -7036,7 +7043,9 @@ impl CanonStats {
         if self.unique_canonical == 0 {
             100
         } else {
-            (self.total_instances * 100) / self.unique_canonical
+            let total = blaze_own::blaze_int::Cast::<usize, u128>::widen(self.total_instances);
+            let unique = blaze_own::blaze_int::Cast::<usize, u128>::widen(self.unique_canonical);
+            blaze_own::blaze_int::Cast::<u128, usize>::saturate(total * 100 / unique)
         }
     }
 }
@@ -7069,13 +7078,13 @@ impl<'a> CanonTable<'a> {
     ) -> Result<(Symbol, bool), PolyError> {
         let canon = canonicalize_args(usage, args, scratch)?;
         let sym = canonical_fn_symbol(item, canon.as_slice(), ground, scratch)?;
-        self.stats.total_instances += 1;
-        self.stats.collapsed_params += canon.canonicalized_count();
-        let is_new = with alloc = self.alloc { self.insert_symbol(sym) };
+        let is_new = with alloc = self.alloc { self.insert_symbol(sym)? };
+        self.stats.total_instances = self.stats.total_instances.saturating_add(1);
+        self.stats.collapsed_params = self.stats.collapsed_params.saturating_add(canon.canonicalized_count());
         if is_new {
             self.stats.unique_canonical += 1;
         } else {
-            self.stats.deduplicated_instances += 1;
+            self.stats.deduplicated_instances = self.stats.deduplicated_instances.saturating_add(1);
         }
         Ok((sym, is_new))
     }
@@ -7090,41 +7099,47 @@ impl<'a> CanonTable<'a> {
         self.symbols.len()
     }
 
-    fn insert_symbol(&mut self, sym: Symbol) -> bool using alloc: Alloc<'_> {
-        if (self.symbols.len() + 1) * 2 > self.slots.len() {
-            let new_len = (self.slots.len() * 2).max(16);
+    fn insert_symbol(&mut self, sym: Symbol) -> Result<bool, PolyError> using alloc: Alloc<'_> {
+        if self.symbols.len() >= self.slots.len() / 2 {
+            let new_len = self.slots.len().checked_mul(2).ok_or(PolyError::TableFull)?.max(16);
             self.slots.clear();
             self.slots.resize(new_len, 0);
             let mask = new_len - 1;
             for (row, s) in self.symbols.iter().enumerate() {
                 let mut at = sym_slot(*s, mask);
-                while self.slots[at] != 0 {
+                loop {
+                    let slot = self.slots.get_mut(at).ok_or(PolyError::TableFull)?;
+                    if *slot == 0 {
+                        *slot = u32::try_from(row + 1).map_err(|_| PolyError::TableFull)?;
+                        break;
+                    }
                     at = (at + 1) & mask;
                 }
-                self.slots[at] = row as u32 + 1;
             }
         }
         let mask = self.slots.len() - 1;
         let mut at = sym_slot(sym, mask);
         loop {
-            match self.slots[at] {
-                0 => {
-                    let row = self.symbols.len() as u32;
-                    self.symbols.push(sym);
-                    self.slots[at] = row + 1;
-                    return true;
-                }
-                n if self.symbols[n as usize - 1] == sym => return false,
-                _ => at = (at + 1) & mask,
+            let slot = self.slots.get_mut(at).ok_or(PolyError::TableFull)?;
+            if *slot == 0 {
+                let link = u32::try_from(self.symbols.len() + 1).map_err(|_| PolyError::TableFull)?;
+                self.symbols.push(sym);
+                *slot = link;
+                return Ok(true);
             }
+            if self.symbols.as_slice().get(u32_idx(*slot) - 1).ok_or(PolyError::TableFull)? == &sym {
+                return Ok(false);
+            }
+            at = (at + 1) & mask;
         }
     }
 }
 
 #[inline]
 fn sym_slot(s: Symbol, mask: usize) -> usize {
-    let h = u64::from_le_bytes([s.0[0], s.0[1], s.0[2], s.0[3], s.0[4], s.0[5], s.0[6], s.0[7]]);
-    (h as usize) & mask
+    let [a, b, c, d, e, f, g, h, ..] = s.0;
+    // Only the low bits selected by the table mask are part of the slot.
+    blaze_own::Int::truncate_to::<usize>(u64::from_le_bytes([a, b, c, d, e, f, g, h])) & mask
 }
 
 // ---------------------------------------------------------------------------
@@ -7146,7 +7161,10 @@ fn encode_ground_forest(
     out: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     use blaze_format::WriteBuffer;
-    out.extend_from_slice(&(top.len() as u32).to_le_bytes());
+    let top_len = u32::try_from(top.len()).map_err(|_| PolyError::ForestTooLarge {
+        nodes: 0, bytes: top.len().saturating_mul(4),
+    })?;
+    out.extend_from_slice(&top_len.to_le_bytes());
     let count_at = out.len();
     out.extend_from_slice(&0u32.to_le_bytes());
     let base = out.len();
@@ -7159,7 +7177,7 @@ fn encode_ground_forest(
     let mut frames = Covariant::new(CapVec::new(), alloc);
     let mut kids = Covariant::new(CapVec::new(), alloc);
     // Each completed subtree leaves one ID. Completed roots stay below the active frames.
-    let mut done = Covariant::new(CapVec::with_capacity(top.len()), alloc);
+    let mut done = Covariant::new(CapVec::<u32>::with_capacity(top.len().min(u32_idx(MAX_GENERIC_PARAMS))), alloc);
 
     for &root in top {
         if let Some(&existing) = memo.get().0.get(&root) {
@@ -7168,9 +7186,10 @@ fn encode_ground_forest(
         }
         open_forest_node(root, ground, &mut node_buf, &mut frames, &mut kids, &done)?;
         while let Some(&f) = frames.last() {
-            let have = done.len() - f.done_at as usize;
-            if have < f.kids_len as usize {
-                let child = kids[f.kids_at as usize + have];
+            let have = done.len().checked_sub(u32_idx(f.done_at)).ok_or(PolyError::Ty(f.ty))?;
+            if have < u32_idx(f.kids_len) {
+                let at = u32_idx(f.kids_at).checked_add(have).ok_or(PolyError::Ty(f.ty))?;
+                let child = *kids.as_slice().get(at).ok_or(PolyError::Ty(f.ty))?;
                 match memo.get().0.get(&child) {
                     Some(&id) => done.push(id),
                     None => open_forest_node(child, ground, &mut node_buf, &mut frames, &mut kids, &done)?,
@@ -7178,21 +7197,22 @@ fn encode_ground_forest(
                 continue;
             }
             node_buf.extend_from_slice(&f.kids_len.to_le_bytes());
-            for i in f.done_at as usize..done.len() {
-                node_buf.extend_from_slice(&done[i].to_le_bytes());
+            for id in done.as_slice().get(u32_idx(f.done_at)..).ok_or(PolyError::Ty(f.ty))? {
+                node_buf.extend_from_slice(&id.to_le_bytes());
             }
-            let id = write_forest_node(&mut spans, &mut by_bytes, &node_buf[f.head_at..], out, base)?;
+            let bytes = node_buf.as_slice().get(f.head_at..).ok_or(PolyError::Ty(f.ty))?;
+            let id = write_forest_node(&mut spans, &mut by_bytes, bytes, out, base)?;
             memo.insert(f.ty, id);
             node_buf.truncate(f.head_at);
-            kids.truncate(f.kids_at as usize);
-            done.truncate(f.done_at as usize);
+            kids.truncate(u32_idx(f.kids_at));
+            done.truncate(u32_idx(f.done_at));
             done.push(id);
             frames.pop();
         }
     }
 
-    let count = spans.len() as u32;
-    out[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    let count = u32::try_from(spans.len()).map_err(|_| PolyError::TableFull)?;
+    out.as_mut_slice().get_mut(count_at..base).ok_or(PolyError::TableFull)?.copy_from_slice(&count.to_le_bytes());
     for &r in done.iter() {
         out.extend_from_slice(&r.to_le_bytes());
     }
@@ -7216,9 +7236,9 @@ fn open_forest_node(
     frames.push(ForestFrame {
         ty,
         head_at,
-        kids_at: kids_at as u32,
-        kids_len: kids_len as u32,
-        done_at: done.len() as u32,
+        kids_at: u32::try_from(kids_at).map_err(|_| PolyError::TableFull)?,
+        kids_len: u32::try_from(kids_len).map_err(|_| PolyError::TableFull)?,
+        done_at: u32::try_from(done.len()).map_err(|_| PolyError::TableFull)?,
     });
     Ok(())
 }
@@ -7230,14 +7250,14 @@ fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>, ground: bool) -> Result<
         PNode::Char => out.push(1),
         PNode::Int(i) => out.extend_from_slice(&[2, i.code_u8()]),
         PNode::Uint(u) => out.extend_from_slice(&[3, u.code_u8()]),
-        PNode::Float(x) => out.extend_from_slice(&[4, x as u8]),
+        PNode::Float(x) => out.extend_from_slice(&[4, crate::front2::head_record::float_tag(x)]),
         PNode::Str => out.push(5),
         PNode::Never => out.push(6),
         PNode::Tuple(_) => out.push(7),
-        PNode::Ref(m, _) => out.extend_from_slice(&[8, m as u8]),
+        PNode::Ref(m, _) => out.extend_from_slice(&[8, crate::front2::head_record::mutbl_tag(m)]),
         // Ground forests reserve 27 for OutRef. Signature streams use 27 for Param.
         PNode::OutRef(_) => out.push(if ground { 27 } else { 33 }),
-        PNode::Ptr(m, _) => out.extend_from_slice(&[9, m as u8]),
+        PNode::Ptr(m, _) => out.extend_from_slice(&[9, crate::front2::head_record::mutbl_tag(m)]),
         PNode::Array(..) => out.push(10),
         PNode::Slice(_) => out.push(11),
         PNode::Adt(k, _) => {
@@ -7334,21 +7354,24 @@ fn write_forest_node(
     let head = by_bytes.entry(blaze_hash::fnv1a_64(node_bytes)).or_insert(0);
     let mut link = *head;
     while link != 0 {
-        let (start, len, next) = spans[link as usize - 1];
-        let at = base + start as usize;
-        if &out[at..at + len as usize] == node_bytes {
+        let &(start, len, next) = spans.as_slice().get(u32_idx(link) - 1).ok_or(PolyError::TableFull)?;
+        let at = base.checked_add(u32_idx(start)).ok_or(PolyError::TableFull)?;
+        let end = at.checked_add(u32_idx(len)).ok_or(PolyError::TableFull)?;
+        if out.as_slice().get(at..end).ok_or(PolyError::TableFull)? == node_bytes {
             return Ok(link - 1);
         }
         link = next;
     }
-    let row = spans.len() as u32;
-    let start = out.len() - base;
-    let bytes = start + node_bytes.len();
+    let row = u32::try_from(spans.len()).map_err(|_| PolyError::TableFull)?;
+    let start = out.len().checked_sub(base).ok_or(PolyError::TableFull)?;
+    let bytes = start.saturating_add(node_bytes.len());
     if row >= NAME_MOST_NODES || bytes > NAME_MOST_BYTES {
-        return Err(PolyError::ForestTooLarge { nodes: row + 1, bytes });
+        return Err(PolyError::ForestTooLarge { nodes: row.saturating_add(1), bytes });
     }
+    let start = u32::try_from(start).map_err(|_| PolyError::TableFull)?;
+    let len = u32::try_from(node_bytes.len()).map_err(|_| PolyError::TableFull)?;
     out.extend_from_slice(node_bytes);
-    spans.push((start as u32, node_bytes.len() as u32, *head));
+    spans.push((start, len, *head));
     *head = row + 1;
     Ok(row)
 }
@@ -7359,7 +7382,16 @@ fn write_forest_node(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AbiClass, AdtDefInput, AdtGraphSummary, AdtParamUse, Alloc, AnalysisFacts, ArgInfo, CallEdge,
+        CanonLevel, CanonTable, CanonTy, CapVec, CheckedWalkCx, Covariant, FloatTy, FnAnalysis, IntTy, ItemKey,
+        LayoutShape, List, Mutbl, NicheShape, NoFacts, OPAQUE_THIN_FOREIGN_KEY, PNode, PTy, PTys, ParamUse,
+        PolyError, PortableTys, SyntaxKind, UintTy, WalkCtx, Which, WitnessFreePlan, analyze_adt_graph,
+        analyze_witness_free_plan, analyze_witness_free_text, canonical_fn_symbol, canonical_representative_pty,
+        canonical_symbol_of_bytes, canonicalize_args, canonicalize_canon, canonicalize_instance_key,
+        canonicalize_instance_to_ground, combine_adt_ctx, encode_canonical_instance,
+        encode_canonical_instance_in, poly_body_text_digest, propagate_call_graph, tokens_are,
+    };
 
     use blaze_build::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
     use blaze_typeck::{Adt, Name};
@@ -7390,19 +7422,26 @@ mod tests {
         }
 
         fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
-            match adt {
-                VEC => Some((&[AdtParamUse::OpaquePtr], true)),
-                _ => None,
+            if adt == VEC {
+                Some((&[AdtParamUse::OpaquePtr], true))
+            } else {
+                None
             }
         }
     }
 
     fn test_frame() -> blaze_mem::Frame {
-        blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("test frame")
+        crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "test frame")
     }
 
     mod poly_dedup_tests {
-        use super::*;
+        use super::test_frame;
+        use super::super::{
+            AbiClass, Alloc, ArgInfo, CanonTable, CanonTy, ContentId, ItemKey, LayoutShape, List, Mutbl,
+            NicheShape, OptTier, PNode, ParamUse, PolyDedupDecision, PolyError, PolyGuardPlant,
+            PolyOptOutReason, PolyShapeKey, PortableTys, Symbol, UintTy, canonical_fn_symbol,
+            canonical_representative_pty, evaluate_poly_dedup, evaluate_poly_dedup_planted, fmt,
+        };
         use blaze_sim::{Broken, Config, Point, Tape};
 
         blaze_sim::points! {
@@ -7471,13 +7510,13 @@ mod tests {
             plant: PolyGuardPlant,
         ) -> PolyDedupDecision<'a> {
             let decision = if plant == PolyGuardPlant::None {
-                evaluate_poly_dedup(item, args, usage, ground, alloc, tier).unwrap()
+                crate::must_ok(evaluate_poly_dedup(item, args, usage, ground, alloc, tier), "evaluate poly dedup")
             } else {
-                evaluate_poly_dedup_planted(item, args, usage, ground, alloc, tier, plant).unwrap()
+                crate::must_ok(evaluate_poly_dedup_planted(item, args, usage, ground, alloc, tier, plant), "evaluate poly dedup planted")
             };
             if let PolyDedupDecision::Deduplicate { shape_key, canonical, .. } = &decision {
-                assert_eq!(*shape_key, PolyShapeKey::from_canon(canonical.canon.as_slice(), ground.view(), alloc).unwrap());
-                assert_eq!(canonical.symbol, canonical_fn_symbol(item, canonical.canon.as_slice(), ground.view(), alloc).unwrap());
+                assert_eq!(*shape_key, crate::must_ok(PolyShapeKey::from_canon(canonical.canon.as_slice(), ground.view(), alloc), "canonical shape key"));
+                assert_eq!(canonical.symbol, crate::must_ok(canonical_fn_symbol(item, canonical.canon.as_slice(), ground.view(), alloc), "canonical fn symbol"));
             }
             decision
         }
@@ -7490,7 +7529,9 @@ mod tests {
                 {
                     Ok((shape_key, canonical.symbol))
                 }
-                _ => Err(Broken::Oracle(PolyBroken::Decision)),
+                PolyDedupDecision::Deduplicate { .. } | PolyDedupDecision::OptOut { .. } => {
+                    Err(Broken::Oracle(PolyBroken::Decision))
+                }
             }
         }
 
@@ -7503,10 +7544,10 @@ mod tests {
             let mut ground = PortableTys::new_in(alloc);
             let padding = tape.int_in(0..=8u32, "unrelated interned types");
             for i in 0..padding {
-                ground.intern(PNode::Foreign(ItemKey(0x9000 + u128::from(i)))).unwrap();
+                crate::must_ok(ground.intern(PNode::Foreign(ItemKey(0x9000 + u128::from(i)))), "intern type");
             }
-            let a = ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
-            let b = ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+            let a = crate::must_ok(ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)), "intern type");
+            let b = crate::must_ok(ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)), "intern type");
             let item = ItemKey(tape.int_in(0xF001..=0xF010u128, "generic item"));
             let tier = if tape.coin("cold body") { OptTier::Cold } else { OptTier::Baseline };
             let shape = match tape.below(11, "layout class") {
@@ -7547,7 +7588,7 @@ mod tests {
                         return Err(Broken::Oracle(PolyBroken::Sharing));
                     }
                     if scenario == 0 {
-                        let rep = canonical_representative_pty(CanonTy::Layout(shape), &mut ground).unwrap().unwrap();
+                        let rep = crate::must_some(crate::must_ok(canonical_representative_pty(CanonTy::Layout(shape), &mut ground), "canonical representative pty"), "canonical layout representative");
                         let decision = decide(item, &[ArgInfo::sized(rep, shape, false)], &[u], &mut ground, alloc, tier, plant);
                         if let PolyDedupDecision::Deduplicate { canonical, .. } = &decision {
                             assert!(!canonical.rep_changed, "an already canonical representative must still share");
@@ -7578,8 +7619,8 @@ mod tests {
                                 LayoutShape { niche: Some(niche), ..shape }
                             }
                         };
-                        let k1 = PolyShapeKey::from_canon(&[CanonTy::Layout(shape)], ground.view(), alloc).unwrap();
-                        let k2 = PolyShapeKey::from_canon(&[CanonTy::Layout(changed)], ground.view(), alloc).unwrap();
+                        let k1 = crate::must_ok(PolyShapeKey::from_canon(&[CanonTy::Layout(shape)], ground.view(), alloc), "canonical shape key");
+                        let k2 = crate::must_ok(PolyShapeKey::from_canon(&[CanonTy::Layout(changed)], ground.view(), alloc), "canonical shape key");
                         if k1 == k2 {
                             return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
                         }
@@ -7595,21 +7636,21 @@ mod tests {
                 }
                 if scenario == 15 {
                     let mut other = PortableTys::new_in(alloc);
-                    let other_b = other.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
-                    let other_a = other.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
-                    let roots = ground.intern_list(&[a, b, a]).unwrap();
-                    let other_roots = other.intern_list(&[other_a, other_b, other_a]).unwrap();
-                    let tuple = ground.intern(PNode::Tuple(roots)).unwrap();
-                    let other_tuple = other.intern(PNode::Tuple(other_roots)).unwrap();
+                    let other_b = crate::must_ok(other.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)), "intern type");
+                    let other_a = crate::must_ok(other.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)), "intern type");
+                    let roots = crate::must_ok(ground.intern_list(&[a, b, a]), "intern type list");
+                    let other_roots = crate::must_ok(other.intern_list(&[other_a, other_b, other_a]), "intern type list");
+                    let tuple = crate::must_ok(ground.intern(PNode::Tuple(roots)), "intern type");
+                    let other_tuple = crate::must_ok(other.intern(PNode::Tuple(other_roots)), "intern type");
                     let canon = [CanonTy::Concrete(tuple), CanonTy::Concrete(a), CanonTy::Layout(shape)];
                     let other_canon = [CanonTy::Concrete(other_tuple), CanonTy::Concrete(other_a), CanonTy::Layout(shape)];
-                    let k1 = PolyShapeKey::from_canon(&canon, ground.view(), alloc).unwrap();
-                    let k2 = PolyShapeKey::from_canon(&other_canon, other.view(), alloc).unwrap();
+                    let k1 = crate::must_ok(PolyShapeKey::from_canon(&canon, ground.view(), alloc), "canonical shape key");
+                    let k2 = crate::must_ok(PolyShapeKey::from_canon(&other_canon, other.view(), alloc), "canonical shape key");
                     let reordered = [CanonTy::Concrete(a), CanonTy::Concrete(tuple), CanonTy::Layout(shape)];
                     let different = [CanonTy::Concrete(tuple), CanonTy::Concrete(b), CanonTy::Layout(shape)];
                     if k1 != k2
-                        || k1 == PolyShapeKey::from_canon(&reordered, ground.view(), alloc).unwrap()
-                        || k1 == PolyShapeKey::from_canon(&different, ground.view(), alloc).unwrap()
+                        || k1 == crate::must_ok(PolyShapeKey::from_canon(&reordered, ground.view(), alloc), "canonical shape key")
+                        || k1 == crate::must_ok(PolyShapeKey::from_canon(&different, ground.view(), alloc), "canonical shape key")
                     {
                         return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
                     }
@@ -7678,8 +7719,8 @@ mod tests {
                         (PolyOptOutReason::ValueOrCalleeOpaque, PolyPoint::OpaqueOperationGuard, PolyBroken::Decision)
                     }
                     _ => {
-                        let int = ground.intern(PNode::Uint(UintTy::Usize)).unwrap();
-                        let value = ground.intern(PNode::ConstValue { ty: int, bits: 3 }).unwrap();
+                        let int = crate::must_ok(ground.intern(PNode::Uint(UintTy::Usize)), "intern type");
+                        let value = crate::must_ok(ground.intern(PNode::ConstValue { ty: int, bits: 3 }), "intern type");
                         arg = ArgInfo::const_arg(value);
                         use_ = ParamUse::NONE;
                         (PolyOptOutReason::NotGenericOrUnchanged, PolyPoint::UnchangedGuard, PolyBroken::Decision)
@@ -7688,7 +7729,7 @@ mod tests {
                 match decide(item, &[arg], &[use_], &mut ground, alloc, decision_tier, plant) {
                     PolyDedupDecision::OptOut { reason: got } if got == reason => tape.reach(point),
                     PolyDedupDecision::Deduplicate { .. } => return Err(Broken::Oracle(broken)),
-                    _ => return Err(Broken::Oracle(PolyBroken::Decision)),
+                    PolyDedupDecision::OptOut { .. } => return Err(Broken::Oracle(PolyBroken::Decision)),
                 }
             }
             Ok(())
@@ -7704,14 +7745,14 @@ mod tests {
             let erased = blaze_own::Erased::new(&frame);
             let alloc = erased.handle();
             let mut ground = PortableTys::new_in(alloc);
-            let a = ground.intern(PNode::Adt(ItemKey(1), List::EMPTY)).unwrap();
-            let b = ground.intern(PNode::Adt(ItemKey(2), List::EMPTY)).unwrap();
-            let ref_a = ground.intern(PNode::Ref(Mutbl::Not, a)).unwrap();
-            let ref_b = ground.intern(PNode::Ref(Mutbl::Not, b)).unwrap();
-            let a_args = ground.intern_list(&[a]).unwrap();
-            let b_args = ground.intern_list(&[b]).unwrap();
-            let box_c = ground.intern(PNode::Adt(ItemKey(3), a_args)).unwrap();
-            let box_d = ground.intern(PNode::Adt(ItemKey(3), b_args)).unwrap();
+            let a = crate::must_ok(ground.intern(PNode::Adt(ItemKey(1), List::EMPTY)), "intern type");
+            let b = crate::must_ok(ground.intern(PNode::Adt(ItemKey(2), List::EMPTY)), "intern type");
+            let ref_a = crate::must_ok(ground.intern(PNode::Ref(Mutbl::Not, a)), "intern type");
+            let ref_b = crate::must_ok(ground.intern(PNode::Ref(Mutbl::Not, b)), "intern type");
+            let a_args = crate::must_ok(ground.intern_list(&[a]), "intern type list");
+            let b_args = crate::must_ok(ground.intern_list(&[b]), "intern type list");
+            let box_c = crate::must_ok(ground.intern(PNode::Adt(ItemKey(3), a_args)), "intern type");
+            let box_d = crate::must_ok(ground.intern(PNode::Adt(ItemKey(3), b_args)), "intern type");
             let args = [
                 ArgInfo::sized(ref_a, LayoutShape::NON_NULL_PTR, false),
                 ArgInfo::sized(ref_b, LayoutShape::NON_NULL_PTR, false),
@@ -7724,7 +7765,7 @@ mod tests {
                 toolchain: blaze_toolchain::ToolchainId([7; 32]),
                 producer: blaze_ids::producer::Producers::for_tests(b"poly layouts")
                     .get::<blaze_ids::producer::CodeBuilder>(),
-                edition: edition::PackageEdition::of_manifest("2024").unwrap(),
+                edition: crate::must_ok(edition::PackageEdition::of_manifest("2024"), "test edition"),
             };
             for item in [ItemKey(10), ItemKey(11)] { // Vec::get and Option::is_some
                 let usage = [ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN];
@@ -7732,15 +7773,15 @@ mod tests {
                 for tier in [OptTier::Cold, OptTier::Baseline] {
                     let mut first = None;
                     for arg in args {
-                        let decision = evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, tier).unwrap();
-                        let (shape_key, _) = sharing_key(decision, item, tier).unwrap();
+                        let decision = crate::must_ok(evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, tier), "evaluate poly dedup");
+                        let (shape_key, _) = crate::must_ok(sharing_key(decision, item, tier), "sharing key");
                         let key = poly_code_key(&PolyKeyParts {
                             item, shape_key, opt_tier: tier, body: ContentId([5; 32]), sink_variant: 0,
                         }, &builder);
                         assert_eq!(*first.get_or_insert((shape_key, key)), (shape_key, key));
-                        table.intern(item, &usage, &[arg], ground.view(), alloc).unwrap();
+                        crate::must_ok(table.intern(item, &usage, &[arg], ground.view(), alloc), "intern canonical instance");
                         assert!(matches!(
-                            evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Hot).unwrap(),
+                            crate::must_ok(evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Hot), "evaluate poly dedup"),
                             PolyDedupDecision::OptOut { reason: PolyOptOutReason::HotPgoSpecialization },
                         ));
                     }
@@ -7751,14 +7792,14 @@ mod tests {
                 let usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
                 let drop_args = [args[2], ArgInfo::sized(box_d, LayoutShape::NON_NULL_PTR, true)];
                 let mut table = CanonTable::new_in(alloc);
-                let (ref_key, _) = table.intern(item, &usage, &args[..1], ground.view(), alloc).unwrap();
+                let (ref_key, _) = crate::must_ok(table.intern(item, &usage, &args[..1], ground.view(), alloc), "intern canonical instance");
                 let mut last = ref_key;
                 for arg in drop_args {
                     assert!(matches!(
-                        evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Cold).unwrap(),
+                        crate::must_ok(evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Cold), "evaluate poly dedup"),
                         PolyDedupDecision::OptOut { reason: PolyOptOutReason::DistinctDropGlue },
                     ));
-                    let (key, is_new) = table.intern(item, &usage, &[arg], ground.view(), alloc).unwrap();
+                    let (key, is_new) = crate::must_ok(table.intern(item, &usage, &[arg], ground.view(), alloc), "intern canonical instance");
                     assert!(is_new);
                     assert_ne!(key, ref_key);
                     assert_ne!(key, last);
@@ -7782,18 +7823,18 @@ mod tests {
             let erased = blaze_own::Erased::new(&frame);
             let alloc = erased.handle();
             let mut ground = PortableTys::new_in(alloc);
-            let a = ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
-            let b = ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+            let a = crate::must_ok(ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)), "intern type");
+            let b = crate::must_ok(ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)), "intern type");
             let item = ItemKey(0xF001);
             let mut keys = [None, None];
             for (slot, ty) in keys.iter_mut().zip([a, b]) {
                 let arg = ArgInfo::sized(ty, LayoutShape::INT64, needs_drop);
                 assert!(matches!(
-                    evaluate_poly_dedup(item, &[arg], &[usage], &mut ground, alloc, tier).unwrap(),
+                    crate::must_ok(evaluate_poly_dedup(item, &[arg], &[usage], &mut ground, alloc, tier), "evaluate poly dedup"),
                     PolyDedupDecision::OptOut { reason: got } if got == reason
                 ));
-                let planted = evaluate_poly_dedup_planted(item, &[arg], &[usage], &mut ground, alloc, tier, plant).unwrap();
-                *slot = Some(sharing_key(planted, item, tier).unwrap());
+                let planted = crate::must_ok(evaluate_poly_dedup_planted(item, &[arg], &[usage], &mut ground, alloc, tier, plant), "evaluate poly dedup planted");
+                *slot = Some(crate::must_ok(sharing_key(planted, item, tier), "sharing key"));
             }
             assert_eq!(keys[0], keys[1], "removing the guard must cause unsafe sharing");
         }
@@ -7843,7 +7884,7 @@ mod tests {
             let erased = blaze_own::Erased::new(&frame);
             let alloc = erased.handle();
             let mut ground = PortableTys::new_in(alloc);
-            let ty = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
+            let ty = crate::must_ok(ground.intern(PNode::Uint(UintTy::U64)), "intern type");
             let arg = ArgInfo::sized(ty, LayoutShape::INT64, false);
             let item = ItemKey(0xF001);
             assert!(matches!(
@@ -7851,15 +7892,15 @@ mod tests {
                 Err(PolyError::ArgCountMismatch { expected: 0, got: 1 })
             ));
             assert!(matches!(
-                evaluate_poly_dedup(item, &[], &[], &mut ground, alloc, OptTier::Cold).unwrap(),
+                crate::must_ok(evaluate_poly_dedup(item, &[], &[], &mut ground, alloc, OptTier::Cold), "evaluate poly dedup"),
                 PolyDedupDecision::OptOut { reason: PolyOptOutReason::NotGenericOrUnchanged }
             ));
             let mut keys = [None, None];
             for (slot, bits) in keys.iter_mut().zip([3, 4]) {
-                let value = ground.intern(PNode::ConstValue { ty, bits }).unwrap();
+                let value = crate::must_ok(ground.intern(PNode::ConstValue { ty, bits }), "intern type");
                 let decision = decide(item, &[arg, ArgInfo::const_arg(value)], &[ParamUse::BY_VALUE, ParamUse::NONE],
                     &mut ground, alloc, OptTier::Baseline, PolyGuardPlant::None);
-                *slot = Some(sharing_key(decision, item, OptTier::Baseline).unwrap());
+                *slot = Some(crate::must_ok(sharing_key(decision, item, OptTier::Baseline), "sharing key"));
             }
             assert_ne!(keys[0], keys[1], "retained const values must participate in both identities");
         }
@@ -7880,14 +7921,14 @@ mod tests {
         let alloc = erased.handle();
 
         let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let phantom_t = tys.intern(PNode::Adt(PHANTOM_DATA, t0_list)).unwrap();
-        let non_null_t = tys.intern(PNode::Adt(NON_NULL, t0_list)).unwrap();
-        let unique_t = tys.intern(PNode::Adt(UNIQUE, t0_list)).unwrap();
-        let raw_vec_t = tys.intern(PNode::Adt(RAW_VEC, t0_list)).unwrap();
-        let assoc_t = tys.intern(PNode::Alias { trait_: TRAIT_ITERATOR, name: Name(1), args: t0_list }).unwrap();
+        let t0 = crate::must_ok(tys.intern(PNode::Param(0)), "intern type");
+        let usize_ty = crate::must_ok(tys.intern(PNode::Uint(UintTy::Usize)), "intern type");
+        let t0_list = crate::must_ok(tys.intern_list(&[t0]), "intern type list");
+        let phantom_t = crate::must_ok(tys.intern(PNode::Adt(PHANTOM_DATA, t0_list)), "intern type");
+        let non_null_t = crate::must_ok(tys.intern(PNode::Adt(NON_NULL, t0_list)), "intern type");
+        let unique_t = crate::must_ok(tys.intern(PNode::Adt(UNIQUE, t0_list)), "intern type");
+        let raw_vec_t = crate::must_ok(tys.intern(PNode::Adt(RAW_VEC, t0_list)), "intern type");
+        let assoc_t = crate::must_ok(tys.intern(PNode::Alias { trait_: TRAIT_ITERATOR, name: Name(1), args: t0_list }), "intern type");
 
         let view = tys.view();
         let defs = [
@@ -7919,7 +7960,7 @@ mod tests {
         ];
 
         let facts = TestFacts;
-        let summary = analyze_adt_graph(&defs, &facts, alloc).unwrap();
+        let summary = crate::must_ok(analyze_adt_graph(&defs, &facts, alloc), "analyze adt graph");
 
         assert_eq!(summary.get(PHANTOM_DATA), Some((&[AdtParamUse::Unused][..], false)));
         assert_eq!(summary.get(NON_NULL), Some((&[AdtParamUse::OpaquePtr][..], false)));
@@ -7939,21 +7980,21 @@ mod tests {
         let usage = [ParamUse::PHANTOM];
         // Ground instantiations: u64, String (Drop!), str (unsized!) ALL collapse to ONE symbol!
         let mut ground = PortableTys::new_in(alloc);
-        let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_string = ground.intern(PNode::Adt(STRING_ADT, List::EMPTY)).unwrap();
-        let g_str = ground.intern(PNode::Str).unwrap();
+        let g_u64 = crate::must_ok(ground.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let g_string = crate::must_ok(ground.intern(PNode::Adt(STRING_ADT, List::EMPTY)), "intern type");
+        let g_str = crate::must_ok(ground.intern(PNode::Str), "intern type");
 
-        let c_u64 = canonicalize_args(&usage, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc).unwrap();
-        let c_string = canonicalize_args(&usage, &[ArgInfo::sized(g_string, LayoutShape::plain(24, 8, AbiClass::Indirect), true)], alloc).unwrap();
-        let c_str = canonicalize_args(&usage, &[ArgInfo::unsized_ty(g_str, false)], alloc).unwrap();
+        let c_u64 = crate::must_ok(canonicalize_args(&usage, &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)], alloc), "canonicalize args");
+        let c_string = crate::must_ok(canonicalize_args(&usage, &[ArgInfo::sized(g_string, LayoutShape::plain(24, 8, AbiClass::Indirect), true)], alloc), "canonicalize args");
+        let c_str = crate::must_ok(canonicalize_args(&usage, &[ArgInfo::unsized_ty(g_str, false)], alloc), "canonicalize args");
 
         assert_eq!(c_u64.as_slice(), &[CanonTy::Unused]);
         assert_eq!(c_string.as_slice(), &[CanonTy::Unused]);
         assert_eq!(c_str.as_slice(), &[CanonTy::Unused]);
 
-        let s_u64 = canonical_fn_symbol(fn_key, c_u64.as_slice(), ground.view(), alloc).unwrap();
-        let s_string = canonical_fn_symbol(fn_key, c_string.as_slice(), ground.view(), alloc).unwrap();
-        let s_str = canonical_fn_symbol(fn_key, c_str.as_slice(), ground.view(), alloc).unwrap();
+        let s_u64 = crate::must_ok(canonical_fn_symbol(fn_key, c_u64.as_slice(), ground.view(), alloc), "canonical fn symbol");
+        let s_string = crate::must_ok(canonical_fn_symbol(fn_key, c_string.as_slice(), ground.view(), alloc), "canonical fn symbol");
+        let s_str = crate::must_ok(canonical_fn_symbol(fn_key, c_str.as_slice(), ground.view(), alloc), "canonical fn symbol");
         assert_eq!(s_u64, s_string);
         assert_eq!(s_u64, s_str);
     }
@@ -7970,7 +8011,7 @@ mod tests {
         let alloc = erased.handle();
 
         let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
+        let t0 = crate::must_ok(tys.intern(PNode::Param(0)), "intern type");
 
         let fn_rec_a = ItemKey(0x3001);
         let fn_rec_b = ItemKey(0x3002);
@@ -7989,20 +8030,20 @@ mod tests {
             usage_analysis(FN_LOG_DROP, ParamUse::TRAIT_DISPATCH, None, alloc),
             usage_analysis(fn_ext_caller, ParamUse::OPAQUE_PTR, Some((fn_ext_unknown, t0, false)), alloc),
         ];
-        let prop = propagate_call_graph(&analyses, &|_| tys.view(), &NoFacts, alloc).unwrap();
+        let prop = crate::must_ok(propagate_call_graph(&analyses, &|_| tys.view(), &NoFacts, alloc), "propagate call graph");
 
         // 1. Mutually recursive OpaquePtr stays OpaquePtr!
-        assert_eq!(prop.get(fn_rec_a).unwrap()[0].level(), CanonLevel::OpaquePtr);
-        assert_eq!(prop.get(fn_rec_b).unwrap()[0].level(), CanonLevel::OpaquePtr);
+        assert_eq!(crate::must_some(prop.get(fn_rec_a), "propagated parameter uses")[0].level(), CanonLevel::OpaquePtr);
+        assert_eq!(crate::must_some(prop.get(fn_rec_b), "propagated parameter uses")[0].level(), CanonLevel::OpaquePtr);
         // 2. Transitive TypeId taints caller to Concrete!
-        assert_eq!(prop.get(fn_caller_id).unwrap()[0].level(), CanonLevel::Concrete);
-        assert!(prop.get(fn_caller_id).unwrap()[0].contains(ParamUse::REFLECTION));
+        assert_eq!(crate::must_some(prop.get(fn_caller_id), "propagated parameter uses")[0].level(), CanonLevel::Concrete);
+        assert!(crate::must_some(prop.get(fn_caller_id), "propagated parameter uses")[0].contains(ParamUse::REFLECTION));
         // 3. Dropping LogOnDrop<T> follows Drop::drop edge and taints caller to Concrete!
-        assert_eq!(prop.get(fn_drop_caller).unwrap()[0].level(), CanonLevel::Concrete);
-        assert!(prop.get(fn_drop_caller).unwrap()[0].contains(ParamUse::TRAIT_DISPATCH));
+        assert_eq!(crate::must_some(prop.get(fn_drop_caller), "propagated parameter uses")[0].level(), CanonLevel::Concrete);
+        assert!(crate::must_some(prop.get(fn_drop_caller), "propagated parameter uses")[0].contains(ParamUse::TRAIT_DISPATCH));
         // 4. Unanalyzed external callee taints caller to Concrete!
-        assert_eq!(prop.get(fn_ext_caller).unwrap()[0].level(), CanonLevel::Concrete);
-        assert!(prop.get(fn_ext_caller).unwrap()[0].contains(ParamUse::UNANALYZED_CALLEE));
+        assert_eq!(crate::must_some(prop.get(fn_ext_caller), "propagated parameter uses")[0].level(), CanonLevel::Concrete);
+        assert!(crate::must_some(prop.get(fn_ext_caller), "propagated parameter uses")[0].contains(ParamUse::UNANALYZED_CALLEE));
     }
 
     fn usage_analysis<'a>(
@@ -8051,21 +8092,21 @@ mod tests {
 
         // Build two ground tables with different insertion order (different PTy ids).
         let mut g1 = PortableTys::new_in(alloc);
-        let u64_1 = g1.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let foo_1 = g1.intern(PNode::Adt(FOO, List::EMPTY)).unwrap();
-        let pair_1_list = g1.intern_list(&[foo_1, u64_1]).unwrap();
-        let pair_1 = g1.intern(PNode::Tuple(pair_1_list)).unwrap();
+        let u64_1 = crate::must_ok(g1.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let foo_1 = crate::must_ok(g1.intern(PNode::Adt(FOO, List::EMPTY)), "intern type");
+        let pair_1_list = crate::must_ok(g1.intern_list(&[foo_1, u64_1]), "intern type list");
+        let pair_1 = crate::must_ok(g1.intern(PNode::Tuple(pair_1_list)), "intern type");
 
         let mut g2 = PortableTys::new_in(alloc);
         // Insert unrelated noise types first so every PTy index differs!
-        let _ = g2.intern(PNode::Bool).unwrap();
-        let _ = g2.intern(PNode::Char).unwrap();
-        let _ = g2.intern(PNode::Float(FloatTy::F32)).unwrap();
-        let _ = g2.intern(PNode::Str).unwrap();
-        let foo_2 = g2.intern(PNode::Adt(FOO, List::EMPTY)).unwrap();
-        let u64_2 = g2.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let pair_2_list = g2.intern_list(&[foo_2, u64_2]).unwrap();
-        let pair_2 = g2.intern(PNode::Tuple(pair_2_list)).unwrap();
+        let _ = crate::must_ok(g2.intern(PNode::Bool), "intern type");
+        let _ = crate::must_ok(g2.intern(PNode::Char), "intern type");
+        let _ = crate::must_ok(g2.intern(PNode::Float(FloatTy::F32)), "intern type");
+        let _ = crate::must_ok(g2.intern(PNode::Str), "intern type");
+        let foo_2 = crate::must_ok(g2.intern(PNode::Adt(FOO, List::EMPTY)), "intern type");
+        let u64_2 = crate::must_ok(g2.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let pair_2_list = crate::must_ok(g2.intern_list(&[foo_2, u64_2]), "intern type list");
+        let pair_2 = crate::must_ok(g2.intern(PNode::Tuple(pair_2_list)), "intern type");
         assert_ne!(pair_1, pair_2);
 
         let usage = [ParamUse::NONE, ParamUse::OPAQUE_PTR, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH];
@@ -8083,8 +8124,8 @@ mod tests {
         ];
 
         let fn_key = ItemKey(0x4001);
-        let c1 = canonicalize_args(&usage, &args_1, alloc).unwrap();
-        let c2 = canonicalize_args(&usage, &args_2, alloc).unwrap();
+        let c1 = crate::must_ok(canonicalize_args(&usage, &args_1, alloc), "canonicalize args");
+        let c2 = crate::must_ok(canonicalize_args(&usage, &args_2, alloc), "canonicalize args");
 
         // 1. Determinism across distinct PortableTys tables (Rule 25).
         let mut bytes1 = Covariant::new(CapVec::new(), alloc);
@@ -8093,45 +8134,45 @@ mod tests {
         {
             let scratch = test_frame();
             let scratch_alloc = blaze_own::Erased::new(&scratch);
-            encode_canonical_instance(fn_key, c1.as_slice(), g1.view(), scratch_alloc.handle(), &mut bytes1).unwrap();
+            crate::must_ok(encode_canonical_instance(fn_key, c1.as_slice(), g1.view(), scratch_alloc.handle(), &mut bytes1), "encode canonical instance");
         }
         with alloc = alloc {
-            encode_canonical_instance_in(fn_key, c2.as_slice(), g2.view(), &mut bytes2).unwrap();
+            crate::must_ok(encode_canonical_instance_in(fn_key, c2.as_slice(), g2.view(), &mut bytes2), "encode canonical instance in");
         }
         assert_eq!(bytes1.as_slice(), bytes2.as_slice());
         assert_eq!(canonical_symbol_of_bytes(&bytes1), canonical_symbol_of_bytes(&bytes2));
 
         // 2. Idempotency: canonicalize_canon(u, canonicalize_args(u, args)) == canonicalize_args(u, args)
-        let c1_again = canonicalize_canon(&usage, c1.as_slice(), alloc).unwrap();
+        let c1_again = crate::must_ok(canonicalize_canon(&usage, c1.as_slice(), alloc), "canonicalize canon");
         assert_eq!(c1.as_slice(), c1_again.as_slice());
 
         // AND idempotency via ArgInfo::from_canon round-trip!
         let lifted: [ArgInfo; 4] = core::array::from_fn(|i| ArgInfo::from_canon(c1.as_slice()[i], u64_1));
-        let c1_lifted = canonicalize_args(&usage, &lifted, alloc).unwrap();
+        let c1_lifted = crate::must_ok(canonicalize_args(&usage, &lifted, alloc), "canonicalize args");
         assert_eq!(c1.as_slice(), c1_lifted.as_slice());
 
         // 3. Native integration with `blaze_build::layout::Layouts::of` + `canonical_representative_pty`!
         let mut layouts = Layouts::new_in(alloc);
         let mut g3 = PortableTys::new_in(alloc);
-        let l_u64 = g3.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let l_f64 = g3.intern(PNode::Float(FloatTy::F64)).unwrap();
-        let l_ptr = g3.intern(PNode::Ptr(Mutbl::Not, l_u64)).unwrap();
-        let l_ref = g3.intern(PNode::Ref(Mutbl::Not, l_u64)).unwrap();
-        let l_str = g3.intern(PNode::Str).unwrap();
-        let l_ref_str = g3.intern(PNode::Ref(Mutbl::Not, l_str)).unwrap();
+        let l_u64 = crate::must_ok(g3.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let l_f64 = crate::must_ok(g3.intern(PNode::Float(FloatTy::F64)), "intern type");
+        let l_ptr = crate::must_ok(g3.intern(PNode::Ptr(Mutbl::Not, l_u64)), "intern type");
+        let l_ref = crate::must_ok(g3.intern(PNode::Ref(Mutbl::Not, l_u64)), "intern type");
+        let l_str = crate::must_ok(g3.intern(PNode::Str), "intern type");
+        let l_ref_str = crate::must_ok(g3.intern(PNode::Ref(Mutbl::Not, l_str)), "intern type");
 
         let lf = MiniLayoutFacts;
         let shape_of = |g: &mut PortableTys<'_>, ls: &mut Layouts<Alloc<'_>>, ty: PTy| {
             let mut cx = LayoutCx { ground: g, facts: &lf, scratch: alloc };
-            let id = ls.of(ty, &mut cx).unwrap();
+            let id = crate::must_ok(ls.of(ty, &mut cx), "compute type layout");
             LayoutShape::from_layout(ls.get(id), cx.ground.view())
         };
 
-        let sh_u64 = shape_of(&mut g3, &mut layouts, l_u64).unwrap();
-        let sh_ptr = shape_of(&mut g3, &mut layouts, l_ptr).unwrap();
-        let sh_f64 = shape_of(&mut g3, &mut layouts, l_f64).unwrap();
-        let sh_ref = shape_of(&mut g3, &mut layouts, l_ref).unwrap();
-        let sh_ref_str = shape_of(&mut g3, &mut layouts, l_ref_str).unwrap();
+        let sh_u64 = crate::must_some(shape_of(&mut g3, &mut layouts, l_u64), "sized layout");
+        let sh_ptr = crate::must_some(shape_of(&mut g3, &mut layouts, l_ptr), "sized layout");
+        let sh_f64 = crate::must_some(shape_of(&mut g3, &mut layouts, l_f64), "sized layout");
+        let sh_ref = crate::must_some(shape_of(&mut g3, &mut layouts, l_ref), "sized layout");
+        let sh_ref_str = crate::must_some(shape_of(&mut g3, &mut layouts, l_ref_str), "sized layout");
 
         bstd::test::assert_eq!(sh_u64, LayoutShape::INT64);
         bstd::test::assert_eq!(sh_ptr, LayoutShape::PTR64);
@@ -8142,8 +8183,8 @@ mod tests {
 
         // Representative PTy round-trips back to the exact same LayoutShape!
         for sh in [sh_u64, sh_ptr, sh_f64, sh_ref, sh_ref_str, LayoutShape::plain(24, 8, AbiClass::Indirect)] {
-            let rep = canonical_representative_pty(CanonTy::Layout(sh), &mut g3).unwrap().unwrap();
-            let rep_sh = shape_of(&mut g3, &mut layouts, rep).unwrap();
+            let rep = crate::must_some(crate::must_ok(canonical_representative_pty(CanonTy::Layout(sh), &mut g3), "canonical representative pty"), "canonical layout representative");
+            let rep_sh = crate::must_some(shape_of(&mut g3, &mut layouts, rep), "sized layout");
             assert_eq!(rep_sh, sh, "canonical representative PTy must preserve LayoutShape identically");
         }
     }
@@ -8171,21 +8212,21 @@ mod tests {
 
         let n_types: u128 = 50;
         for i in 0..n_types {
-            let adt = ground.intern(PNode::Adt(ItemKey(0x9000 + i), List::EMPTY)).unwrap();
-            let ptr = ground.intern(PNode::Ptr(Mutbl::Not, adt)).unwrap();
-            let rf = ground.intern(PNode::Ref(Mutbl::Not, adt)).unwrap();
+            let adt = crate::must_ok(ground.intern(PNode::Adt(ItemKey(0x9000 + i), List::EMPTY)), "intern type");
+            let ptr = crate::must_ok(ground.intern(PNode::Ptr(Mutbl::Not, adt)), "intern type");
+            let rf = crate::must_ok(ground.intern(PNode::Ref(Mutbl::Not, adt)), "intern type");
             let info_ptr = ArgInfo::sized(ptr, LayoutShape::INT64, false);
             let info_ref = ArgInfo::sized(rf, LayoutShape::NON_NULL_PTR, false);
             let info_val = ArgInfo::sized(adt, LayoutShape::plain(24, 8, AbiClass::Indirect), false);
 
             // 50 instantiations each of 6 polymorphizable functions + 1 concrete trait-dispatched fn:
-            table.intern(fn_vec_len, &[ParamUse::OPAQUE_PTR], &[info_val], ground.view(), alloc).unwrap();
-            table.intern(fn_vec_as_ptr, &[ParamUse::OPAQUE_PTR], &[info_ptr], ground.view(), alloc).unwrap();
-            table.intern(fn_opt_is_some, &[ParamUse::BY_VALUE], &[info_ref], ground.view(), alloc).unwrap();
-            table.intern(fn_swap, &[ParamUse::BY_VALUE], &[info_ptr], ground.view(), alloc).unwrap();
-            table.intern(fn_slice_len, &[ParamUse::OPAQUE_PTR], &[info_val], ground.view(), alloc).unwrap();
-            table.intern(fn_marker, &[ParamUse::PHANTOM], &[info_val], ground.view(), alloc).unwrap();
-            table.intern(fn_display, &[ParamUse::TRAIT_DISPATCH], &[info_val], ground.view(), alloc).unwrap();
+            crate::must_ok(table.intern(fn_vec_len, &[ParamUse::OPAQUE_PTR], &[info_val], ground.view(), alloc), "intern canonical instance");
+            crate::must_ok(table.intern(fn_vec_as_ptr, &[ParamUse::OPAQUE_PTR], &[info_ptr], ground.view(), alloc), "intern canonical instance");
+            crate::must_ok(table.intern(fn_opt_is_some, &[ParamUse::BY_VALUE], &[info_ref], ground.view(), alloc), "intern canonical instance");
+            crate::must_ok(table.intern(fn_swap, &[ParamUse::BY_VALUE], &[info_ptr], ground.view(), alloc), "intern canonical instance");
+            crate::must_ok(table.intern(fn_slice_len, &[ParamUse::OPAQUE_PTR], &[info_val], ground.view(), alloc), "intern canonical instance");
+            crate::must_ok(table.intern(fn_marker, &[ParamUse::PHANTOM], &[info_val], ground.view(), alloc), "intern canonical instance");
+            crate::must_ok(table.intern(fn_display, &[ParamUse::TRAIT_DISPATCH], &[info_val], ground.view(), alloc), "intern canonical instance");
         }
 
         let st = table.stats();
@@ -8204,19 +8245,19 @@ mod tests {
         let len_usage = [ParamUse::OPAQUE_PTR];
         let index_usage = [ParamUse::SIZE_ALIGN];
         let mut ground = PortableTys::new_in(alloc);
-        let g_u8 = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let g_u64 = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let g_u8 = crate::must_ok(ground.intern(PNode::Uint(UintTy::U8)), "intern type");
+        let g_u64 = crate::must_ok(ground.intern(PNode::Uint(UintTy::U64)), "intern type");
         let info_u8 = ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false);
         let info_u64 = ArgInfo::sized(g_u64, LayoutShape::INT64, false);
 
         // slice_len::<u8> == slice_len::<u64>!
-        let c_len_u8 = canonicalize_args(&len_usage, &[info_u8], alloc).unwrap();
-        let c_len_u64 = canonicalize_args(&len_usage, &[info_u64], alloc).unwrap();
+        let c_len_u8 = crate::must_ok(canonicalize_args(&len_usage, &[info_u8], alloc), "canonicalize args");
+        let c_len_u64 = crate::must_ok(canonicalize_args(&len_usage, &[info_u64], alloc), "canonicalize args");
         assert_eq!(c_len_u8.as_slice(), c_len_u64.as_slice());
 
         // slice_index::<u8> != slice_index::<u64> (different stride: 1 vs 8)!
-        let c_idx_u8 = canonicalize_args(&index_usage, &[info_u8], alloc).unwrap();
-        let c_idx_u64 = canonicalize_args(&index_usage, &[info_u64], alloc).unwrap();
+        let c_idx_u8 = crate::must_ok(canonicalize_args(&index_usage, &[info_u8], alloc), "canonicalize args");
+        let c_idx_u64 = crate::must_ok(canonicalize_args(&index_usage, &[info_u64], alloc), "canonicalize args");
         assert_ne!(c_idx_u8.as_slice(), c_idx_u64.as_slice());
     }
 
@@ -8230,9 +8271,9 @@ mod tests {
         let alloc = erased.handle();
 
         let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let vec_t = tys.intern(PNode::Adt(VEC, t0_list)).unwrap();
+        let t0 = crate::must_ok(tys.intern(PNode::Param(0)), "intern type");
+        let t0_list = crate::must_ok(tys.intern_list(&[t0]), "intern type list");
+        let vec_t = crate::must_ok(tys.intern(PNode::Adt(VEC, t0_list)), "intern type");
 
         let fn_caller = ItemKey(0x7001);
         let fn_drop_u = ItemKey(0x7002);
@@ -8245,8 +8286,8 @@ mod tests {
 
         // After propagation: `fn_drop_u` is `LayoutOnly`, and `Vec<T>` has `has_drop_impl = true`,
         // so `fn_caller`'s `T` MUST be promoted to `Concrete`!
-        let prop = propagate_call_graph(&analyses, &|_| tys.view(), &facts, alloc).unwrap();
-        assert_eq!(prop.get(fn_caller).unwrap()[0].level(), CanonLevel::Concrete);
+        let prop = crate::must_ok(propagate_call_graph(&analyses, &|_| tys.view(), &facts, alloc), "propagate call graph");
+        assert_eq!(crate::must_some(prop.get(fn_caller), "propagated parameter uses")[0].level(), CanonLevel::Concrete);
     }
 
     #[test]
@@ -8262,11 +8303,14 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let mut tys = PortableTys::new_in(alloc);
-        let param = tys.intern(PNode::Param(0)).unwrap();
-        let args = tys.intern_list(&[param]).unwrap();
+        let param = crate::must_ok(tys.intern(PNode::Param(0)), "intern type");
+        let args = crate::must_ok(tys.intern_list(&[param]), "intern type list");
         let cases = [
             (Which::PtrMask, ParamUse::OPAQUE_PTR),
             (Which::SizeOf, ParamUse::SIZE_ALIGN),
+            (Which::AlignOf, ParamUse::SIZE_ALIGN),
+            (Which::SizeOfVal, ParamUse::SIZE_ALIGN),
+            (Which::AlignOfVal, ParamUse::SIZE_ALIGN),
             (Which::NeedsDrop, ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN),
             (Which::TypeId, ParamUse::REFLECTION),
             (Which::TypeName, ParamUse::REFLECTION),
@@ -8289,7 +8333,7 @@ mod tests {
                 record_edges: true,
             };
             with alloc = alloc {
-                cx.visit_callee_item(ItemKey(1), args).unwrap();
+                crate::must_ok(cx.visit_callee_item(ItemKey(1), args), "visit callee item");
             }
             assert_eq!(local_use, [usage], "{which:?}");
         }
@@ -8307,14 +8351,14 @@ mod tests {
 
         let build_dag = |g: &mut PortableTys<'_>, depth: u32, noise: bool| {
             if noise {
-                let _ = g.intern(PNode::Bool).unwrap();
-                let _ = g.intern(PNode::Char).unwrap();
-                let _ = g.intern(PNode::Str).unwrap();
+                let _ = crate::must_ok(g.intern(PNode::Bool), "intern type");
+                let _ = crate::must_ok(g.intern(PNode::Char), "intern type");
+                let _ = crate::must_ok(g.intern(PNode::Str), "intern type");
             }
-            let mut t = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+            let mut t = crate::must_ok(g.intern(PNode::Uint(UintTy::U8)), "intern type");
             for _ in 0..depth {
-                let pair = g.intern_list(&[t, t]).unwrap();
-                t = g.intern(PNode::Tuple(pair)).unwrap();
+                let pair = crate::must_ok(g.intern_list(&[t, t]), "intern type list");
+                t = crate::must_ok(g.intern(PNode::Tuple(pair)), "intern type");
             }
             t
         };
@@ -8329,8 +8373,8 @@ mod tests {
         let mut out_a = Covariant::new(CapVec::new(), alloc);
         let mut out_b = Covariant::new(CapVec::new(), alloc);
         with alloc = alloc {
-            encode_canonical_instance_in(fn_key, &[CanonTy::Concrete(d40_a)], g1.view(), &mut out_a).unwrap();
-            encode_canonical_instance_in(fn_key, &[CanonTy::Concrete(d40_b)], g2.view(), &mut out_b).unwrap();
+            crate::must_ok(encode_canonical_instance_in(fn_key, &[CanonTy::Concrete(d40_a)], g1.view(), &mut out_a), "encode canonical instance in");
+            crate::must_ok(encode_canonical_instance_in(fn_key, &[CanonTy::Concrete(d40_b)], g2.view(), &mut out_b), "encode canonical instance in");
         }
 
         assert_eq!(out_a.as_slice(), out_b.as_slice());
@@ -8346,119 +8390,106 @@ mod tests {
         let alloc = erased.handle();
 
         let mut g = PortableTys::new_in(alloc);
-        let t_u8 = g.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let t_u32 = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let t_u64 = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let t_usize = g.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let ref_u32 = g.intern(PNode::Ref(Mutbl::Not, t_u32)).unwrap();
-        let ref_u64 = g.intern(PNode::Ref(Mutbl::Not, t_u64)).unwrap();
-        let const_7 = g.intern(PNode::ConstValue { ty: t_usize, bits: 7 }).unwrap();
+        let t_u8 = crate::must_ok(g.intern(PNode::Uint(UintTy::U8)), "intern type");
+        let t_u32 = crate::must_ok(g.intern(PNode::Uint(UintTy::U32)), "intern type");
+        let t_u64 = crate::must_ok(g.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let t_usize = crate::must_ok(g.intern(PNode::Uint(UintTy::Usize)), "intern type");
+        let ref_u32 = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, t_u32)), "intern type");
+        let ref_u64 = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, t_u64)), "intern type");
+        let const_7 = crate::must_ok(g.intern(PNode::ConstValue { ty: t_usize, bits: 7 }), "intern type");
 
         let layout_use = [ParamUse::BY_VALUE];
         let opaque_use = [ParamUse::OPAQUE_PTR];
         let unused_use = [ParamUse::NONE];
 
         // `&u32` and `&u64` share identical canonical ground representative `&()`.
-        let (c1, l1) = canonicalize_instance_to_ground(
+        let (c1, l1) = crate::must_some(crate::must_ok(canonicalize_instance_to_ground(
             &layout_use,
             &[ArgInfo::sized(ref_u32, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap()
-        .expect("&u32 should canonicalize to &()");
-        let (c2, l2) = canonicalize_instance_to_ground(
+        ), "canonicalize instance to ground"), "&u32 should canonicalize to &()");
+        let (c2, l2) = crate::must_some(crate::must_ok(canonicalize_instance_to_ground(
             &layout_use,
             &[ArgInfo::sized(ref_u64, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap()
-        .expect("&u64 should canonicalize to &()");
+        ), "canonicalize instance to ground"), "&u64 should canonicalize to &()");
         assert_eq!(c1.as_slice(), c2.as_slice());
         assert_eq!(l1, l2);
 
         // `u32` and `u64` are already canonical representatives (no change, distinct).
         assert!(
-            canonicalize_instance_to_ground(
+            crate::must_ok(canonicalize_instance_to_ground(
                 &layout_use,
                 &[ArgInfo::sized(t_u32, LayoutShape::plain(4, 4, AbiClass::Int32), false)],
                 &mut g,
                 alloc,
                 alloc,
-            )
-            .unwrap()
+            ), "canonicalize instance to ground")
             .is_none()
         );
         assert!(
-            canonicalize_instance_to_ground(
+            crate::must_ok(canonicalize_instance_to_ground(
                 &layout_use,
                 &[ArgInfo::sized(t_u64, LayoutShape::INT64, false)],
                 &mut g,
                 alloc,
                 alloc,
-            )
-            .unwrap()
+            ), "canonicalize instance to ground")
             .is_none()
         );
 
         // An observed drop of a `Drop` type stays concrete.
         assert!(
-            canonicalize_instance_to_ground(
+            crate::must_ok(canonicalize_instance_to_ground(
                 &[ParamUse::BY_VALUE | ParamUse::DROP_GLUE],
                 &[ArgInfo::sized(ref_u32, LayoutShape::NON_NULL_PTR, true)],
                 &mut g,
                 alloc,
                 alloc,
-            )
-            .unwrap()
+            ), "canonicalize instance to ground")
             .is_none()
         );
 
         // Exotic alignment (`align = 32`) stays concrete.
         assert!(
-            canonicalize_instance_to_ground(
+            crate::must_ok(canonicalize_instance_to_ground(
                 &layout_use,
                 &[ArgInfo::sized(t_u64, LayoutShape::plain(32, 32, AbiClass::Indirect), false)],
                 &mut g,
                 alloc,
                 alloc,
-            )
-            .unwrap()
+            ), "canonicalize instance to ground")
             .is_none()
         );
 
         // Const generic arg is never replaced with a type node even when `Unused`.
         assert!(
-            canonicalize_instance_to_ground(&unused_use, &[ArgInfo::const_arg(const_7)], &mut g, alloc, alloc)
-                .unwrap()
+            crate::must_ok(canonicalize_instance_to_ground(&unused_use, &[ArgInfo::const_arg(const_7)], &mut g, alloc, alloc), "canonicalize instance to ground")
                 .is_none()
         );
 
         // `OpaquePtr` maps both `u8` and `u64` to the single `OpaqueThin` foreign marker.
-        let (_, op1) = canonicalize_instance_to_ground(
+        let (_, op1) = crate::must_some(crate::must_ok(canonicalize_instance_to_ground(
             &opaque_use,
             &[ArgInfo::sized(t_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap()
-        .expect("u8 behind thin ptr canonicalizes to OpaqueThin");
-        let (_, op2) = canonicalize_instance_to_ground(
+        ), "canonicalize instance to ground"), "u8 behind thin ptr canonicalizes to OpaqueThin");
+        let (_, op2) = crate::must_some(crate::must_ok(canonicalize_instance_to_ground(
             &opaque_use,
             &[ArgInfo::sized(t_u64, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap()
-        .expect("u64 behind thin ptr canonicalizes to OpaqueThin");
+        ), "canonicalize instance to ground"), "u64 behind thin ptr canonicalizes to OpaqueThin");
         assert_eq!(op1, op2);
-        let &[rep_ty] = g.view().list(op1).unwrap() else { panic!("single arg") };
-        assert_eq!(g.view().node(rep_ty).unwrap(), PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY));
+        let &[rep_ty] = crate::must_ok(g.view().list(op1), "read ground type") else { panic!("single arg") };
+        assert_eq!(crate::must_ok(g.view().node(rep_ty), "read ground type"), PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY));
     }
 
     #[test]
@@ -8468,7 +8499,7 @@ mod tests {
         let alloc = erased.handle();
 
         let mut t1 = PortableTys::new_in(alloc);
-        let p0_a = t1.intern(PNode::Param(0)).unwrap();
+        let p0_a = crate::must_ok(t1.intern(PNode::Param(0)), "intern type");
         let sig_a = blaze_typeck::FnSig {
             types: t1.view(),
             parent_count: 0,
@@ -8479,6 +8510,7 @@ mod tests {
             output: p0_a,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -8490,11 +8522,11 @@ mod tests {
 
         // Second PortableTys with extra noise nodes so Param(0) gets a different PTy index.
         let mut t2 = PortableTys::new_in(alloc);
-        let b = t2.intern(PNode::Bool).unwrap();
-        let _ = t2.intern(PNode::Char).unwrap();
-        let p0_b = t2.intern(PNode::Param(0)).unwrap();
-        let u64_b = t2.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let out = t2.intern(PNode::OutRef(b)).unwrap();
+        let b = crate::must_ok(t2.intern(PNode::Bool), "intern type");
+        let _ = crate::must_ok(t2.intern(PNode::Char), "intern type");
+        let p0_b = crate::must_ok(t2.intern(PNode::Param(0)), "intern type");
+        let u64_b = crate::must_ok(t2.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let out = crate::must_ok(t2.intern(PNode::OutRef(b)), "intern type");
         assert_ne!(p0_a, p0_b);
         let sig_b = blaze_typeck::FnSig {
             types: t2.view(),
@@ -8506,6 +8538,7 @@ mod tests {
             output: p0_b,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -8516,14 +8549,20 @@ mod tests {
         };
         let sig_diff = blaze_typeck::FnSig { output: u64_b, ..sig_b };
 
-        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", None, &sig_b, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", None, &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_diff, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::C, alloc).expect("a signature the table holds");
-        let d_impl_hdr = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
-        let d_impl_hdr_bound = poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T: Debug> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let gate = Some(parser::VerificationEnabled::Disabled);
+        let d1 = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust, gate, alloc), "a signature the table holds");
+        let d2 = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", None, &sig_b, blaze_build::Abi::Rust, gate, alloc), "a signature the table holds");
+        let d_body_edit = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", None, &sig_a, blaze_build::Abi::Rust, gate, alloc), "a signature the table holds");
+        let d_sig_edit = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_diff, blaze_build::Abi::Rust, gate, alloc), "a signature the table holds");
+        let d_abi_edit = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::C, gate, alloc), "a signature the table holds");
+        let d_impl_hdr = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, gate, alloc), "a signature the table holds");
+        let d_impl_hdr_bound = crate::must_ok(poly_body_text_digest("fn id<T>(x: T) -> T { x }", Some("impl<T: Debug> Wrap<T>"), &sig_a, blaze_build::Abi::Rust, gate, alloc), "a signature the table holds");
 
+        let enabled = crate::must_ok(poly_body_text_digest(
+            "fn id<T>(x: T) -> T { x }", None, &sig_a, blaze_build::Abi::Rust,
+            Some(parser::VerificationEnabled::Enabled), alloc,
+        ), "the same signature with verification enabled");
+        assert_ne!(d1, enabled);
         assert_eq!(d1, d2, "trivia & PTy table order must not change digest");
         assert_ne!(d1, d_body_edit, "body token edit must change digest");
         assert_ne!(d1, d_sig_edit, "signature type edit must change digest");
@@ -8536,14 +8575,14 @@ mod tests {
         let left = blaze_typeck::FnSig { inputs: &[out, b, b, b, p0_b], ..sig_b };
         let right = blaze_typeck::FnSig { inputs: &[p0_b, out, b, b, b], ..sig_b };
         assert_ne!(
-            poly_body_text_digest("f", None, &left, blaze_build::Abi::Rust, alloc).unwrap(),
-            poly_body_text_digest("f", None, &right, blaze_build::Abi::Rust, alloc).unwrap(),
+            crate::must_ok(poly_body_text_digest("f", None, &left, blaze_build::Abi::Rust, gate, alloc), "poly body text digest"),
+            crate::must_ok(poly_body_text_digest("f", None, &right, blaze_build::Abi::Rust, gate, alloc), "poly body text digest"),
         );
 
         // A signature type its table does not hold is refused, never digested with a sentinel
         // (the cause: remove the unheld handle and the digest comes back, as `d1` above).
         let sig_unheld = blaze_typeck::FnSig { inputs: &[p0_b], output: p0_b, ..sig_a };
-        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_unheld, blaze_build::Abi::Rust, alloc);
+        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", None, &sig_unheld, blaze_build::Abi::Rust, gate, alloc);
         assert_eq!(unheld, Err(PolyError::Ty(p0_b)), "an unheld signature type must be an error");
     }
 
@@ -8563,13 +8602,13 @@ mod tests {
         // custom `Drop` impl (`impl<T, A: Allocator> Drop for Weak<T, A>`). `A` appears only behind
         // `&A`, so `walk_drop_ty` MUST recurse through `PNode::Ref` when `ctx == WalkCtx::Concrete`!
         let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let a1 = tys.intern(PNode::Param(1)).unwrap();
-        let ref_a1 = tys.intern(PNode::Ref(Mutbl::Not, a1)).unwrap();
+        let t0 = crate::must_ok(tys.intern(PNode::Param(0)), "intern type");
+        let a1 = crate::must_ok(tys.intern(PNode::Param(1)), "intern type");
+        let ref_a1 = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, a1)), "intern type");
         let weak_k = ItemKey(0xCAFE_1001);
-        let weak_args = tys.intern_list(&[t0, ref_a1]).unwrap();
-        let weak_ty = tys.intern(PNode::Adt(weak_k, weak_args)).unwrap();
-        let ref_t0 = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
+        let weak_args = crate::must_ok(tys.intern_list(&[t0, ref_a1]), "intern type list");
+        let weak_ty = crate::must_ok(tys.intern(PNode::Adt(weak_k, weak_args)), "intern type");
+        let ref_t0 = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, t0)), "intern type");
 
         let adts = [AdtDefInput {
             key: weak_k,
@@ -8578,7 +8617,7 @@ mod tests {
             has_drop_impl: true,
             tys: tys.view(),
         }];
-        let adt_graph = analyze_adt_graph(&adts, &NoFacts, alloc).unwrap();
+        let adt_graph = crate::must_ok(analyze_adt_graph(&adts, &NoFacts, alloc), "analyze adt graph");
         struct WeakFacts<'a> {
             graph: &'a AdtGraphSummary<'a>,
         }
@@ -8603,7 +8642,7 @@ mod tests {
             record_edges: false,
         };
         with alloc = alloc {
-            cx.walk_drop_ty(weak_ty).unwrap();
+            crate::must_ok(cx.walk_drop_ty(weak_ty), "walk drop ty");
         }
         assert_eq!(local_use[0].level(), CanonLevel::Concrete, "T in Weak<T, &A> must stay Concrete");
         assert_eq!(
@@ -8625,60 +8664,57 @@ mod tests {
         // Ground types: u8, u64, struct A, struct B, Option<&A>, Option<&B>, NonNull<A>, NonNull<B>,
         // HasDropA, HasDropB, Box<A>, Box<B>.
         let mut g = PortableTys::new_in(alloc);
-        let g_u8 = g.intern(PNode::Uint(UintTy::U8)).expect("u8");
-        let g_u64 = g.intern(PNode::Uint(UintTy::U64)).expect("u64");
-        let g_f64 = g.intern(PNode::Float(FloatTy::F64)).expect("f64");
-        let g_adt_a = g.intern(PNode::Adt(ItemKey(0xAA01), List::EMPTY)).expect("A");
-        let g_adt_b = g.intern(PNode::Adt(ItemKey(0xAA02), List::EMPTY)).expect("B");
-        let g_ref_a = g.intern(PNode::Ref(Mutbl::Not, g_adt_a)).expect("&A");
-        let g_ref_b = g.intern(PNode::Ref(Mutbl::Not, g_adt_b)).expect("&B");
-        let g_mut_a = g.intern(PNode::Ref(Mutbl::Mut, g_adt_a)).expect("&mut A");
-        let g_ptr_a = g.intern(PNode::Ptr(Mutbl::Not, g_adt_a)).expect("*const A");
-        let g_ptr_b = g.intern(PNode::Ptr(Mutbl::Mut, g_adt_b)).expect("*mut B");
+        let g_u8 = crate::must_ok(g.intern(PNode::Uint(UintTy::U8)), "u8");
+        let g_u64 = crate::must_ok(g.intern(PNode::Uint(UintTy::U64)), "u64");
+        let g_f64 = crate::must_ok(g.intern(PNode::Float(FloatTy::F64)), "f64");
+        let g_adt_a = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA01), List::EMPTY)), "A");
+        let g_adt_b = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA02), List::EMPTY)), "B");
+        let g_ref_a = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, g_adt_a)), "&A");
+        let g_ref_b = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, g_adt_b)), "&B");
+        let g_mut_a = crate::must_ok(g.intern(PNode::Ref(Mutbl::Mut, g_adt_a)), "&mut A");
+        let g_ptr_a = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Not, g_adt_a)), "*const A");
+        let g_ptr_b = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Mut, g_adt_b)), "*mut B");
         let g_opt_k = ItemKey(0xBB01);
-        let g_opt_ref_a_args = g.intern_list(&[g_ref_a]).expect("list &A");
-        let g_opt_ref_b_args = g.intern_list(&[g_ref_b]).expect("list &B");
-        let g_opt_ref_a = g.intern(PNode::Adt(g_opt_k, g_opt_ref_a_args)).expect("Option<&A>");
-        let g_opt_ref_b = g.intern(PNode::Adt(g_opt_k, g_opt_ref_b_args)).expect("Option<&B>");
+        let g_opt_ref_a_args = crate::must_ok(g.intern_list(&[g_ref_a]), "list &A");
+        let g_opt_ref_b_args = crate::must_ok(g.intern_list(&[g_ref_b]), "list &B");
+        let g_opt_ref_a = crate::must_ok(g.intern(PNode::Adt(g_opt_k, g_opt_ref_a_args)), "Option<&A>");
+        let g_opt_ref_b = crate::must_ok(g.intern(PNode::Adt(g_opt_k, g_opt_ref_b_args)), "Option<&B>");
         let g_nn_k = ItemKey(0xBB02);
-        let g_a_list = g.intern_list(&[g_adt_a]).expect("list A");
-        let g_b_list = g.intern_list(&[g_adt_b]).expect("list B");
-        let g_nn_a = g.intern(PNode::Adt(g_nn_k, g_a_list)).expect("NonNull<A>");
-        let g_nn_b = g.intern(PNode::Adt(g_nn_k, g_b_list)).expect("NonNull<B>");
+        let g_a_list = crate::must_ok(g.intern_list(&[g_adt_a]), "list A");
+        let g_b_list = crate::must_ok(g.intern_list(&[g_adt_b]), "list B");
+        let g_nn_a = crate::must_ok(g.intern(PNode::Adt(g_nn_k, g_a_list)), "NonNull<A>");
+        let g_nn_b = crate::must_ok(g.intern(PNode::Adt(g_nn_k, g_b_list)), "NonNull<B>");
         let g_box_k = ItemKey(0xBB03);
-        let g_box_a = g.intern(PNode::Adt(g_box_k, g_a_list)).expect("Box<A>");
-        let g_box_b = g.intern(PNode::Adt(g_box_k, g_b_list)).expect("Box<B>");
-        let g_drop_a = g.intern(PNode::Adt(ItemKey(0xDD01), List::EMPTY)).expect("HasDropA");
-        let g_drop_b = g.intern(PNode::Adt(ItemKey(0xDD02), List::EMPTY)).expect("HasDropB");
+        let g_box_a = crate::must_ok(g.intern(PNode::Adt(g_box_k, g_a_list)), "Box<A>");
+        let g_box_b = crate::must_ok(g.intern(PNode::Adt(g_box_k, g_b_list)), "Box<B>");
+        let g_drop_a = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xDD01), List::EMPTY)), "HasDropA");
+        let g_drop_b = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xDD02), List::EMPTY)), "HasDropB");
 
         // 2. `fn ptr_addr<T>(p: *const T) -> usize` for `T = u8` vs `T = u64` vs `T = Box<A>` -> SAME canonical key!
-        let k_ptr_u8 = canonicalize_instance_key(
+        let k_ptr_u8 = crate::must_ok(canonicalize_instance_key(
             fn_ptr_addr,
             &ptr_usage,
             &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon ptr u8");
-        let k_ptr_u64 = canonicalize_instance_key(
+        ), "canon ptr u8");
+        let k_ptr_u64 = crate::must_ok(canonicalize_instance_key(
             fn_ptr_addr,
             &ptr_usage,
             &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon ptr u64");
-        let k_ptr_box_a = canonicalize_instance_key(
+        ), "canon ptr u64");
+        let k_ptr_box_a = crate::must_ok(canonicalize_instance_key(
             fn_ptr_addr,
             &ptr_usage,
             &[ArgInfo::sized(g_box_a, LayoutShape::NON_NULL_PTR, true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon ptr Box<A>");
+        ), "canon ptr Box<A>");
         assert!(k_ptr_u8.is_canonicalized && k_ptr_u8.lir_signature_invariant);
         assert_eq!(k_ptr_u8.symbol, k_ptr_u64.symbol, "*const u8 and *const u64 MUST share canonical symbol");
         assert_eq!(k_ptr_u8.rep_list, k_ptr_u64.rep_list, "*const u8 and *const u64 MUST share ground rep");
@@ -8693,101 +8729,91 @@ mod tests {
         let fn_id = ItemKey(0xF00D_0002);
         let layout_usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
 
-        let k_ref_a = canonicalize_instance_key(
+        let k_ref_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ref_a, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon &A");
-        let k_ref_b = canonicalize_instance_key(
+        ), "canon &A");
+        let k_ref_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ref_b, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon &B");
-        let k_mut_a = canonicalize_instance_key(
+        ), "canon &B");
+        let k_mut_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_mut_a, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon &mut A");
-        let k_nn_a = canonicalize_instance_key(
+        ), "canon &mut A");
+        let k_nn_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_nn_a, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon NonNull<A>");
-        let k_nn_b = canonicalize_instance_key(
+        ), "canon NonNull<A>");
+        let k_nn_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_nn_b, LayoutShape::NON_NULL_PTR, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon NonNull<B>");
+        ), "canon NonNull<B>");
         assert_eq!(k_ref_a.symbol, k_ref_b.symbol, "&A and &B MUST share canonical symbol");
         assert_eq!(k_ref_a.symbol, k_mut_a.symbol, "&A and &mut A MUST share canonical symbol");
         assert_eq!(k_ref_a.symbol, k_nn_a.symbol, "&A and NonNull<A> MUST share canonical symbol");
         assert_eq!(k_nn_a.symbol, k_nn_b.symbol, "NonNull<A> and NonNull<B> MUST share canonical symbol");
 
-        let k_opt_a = canonicalize_instance_key(
+        let k_opt_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_opt_ref_a, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon Option<&A>");
-        let k_opt_b = canonicalize_instance_key(
+        ), "canon Option<&A>");
+        let k_opt_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_opt_ref_b, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon Option<&B>");
-        let k_raw_a = canonicalize_instance_key(
+        ), "canon Option<&B>");
+        let k_raw_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ptr_a, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon *const A");
-        let k_raw_b = canonicalize_instance_key(
+        ), "canon *const A");
+        let k_raw_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ptr_b, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon *mut B");
-        let k_u64 = canonicalize_instance_key(
+        ), "canon *mut B");
+        let k_u64 = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon u64");
+        ), "canon u64");
         assert_eq!(k_opt_a.symbol, k_opt_b.symbol, "Option<&A> and Option<&B> MUST share canonical symbol");
         assert_eq!(k_opt_a.symbol, k_raw_a.symbol, "Option<&A> and *const A share nullable 8B Int64");
         assert_eq!(k_raw_a.symbol, k_raw_b.symbol, "*const A and *mut B share nullable 8B Int64");
@@ -8799,113 +8825,103 @@ mod tests {
 
         // 4. Soundness guards: Drop (including Box<A> vs Box<B> by value), TypeId/reflection,
         //    and differing sizes/ABIs MUST stay STRICTLY distinct!
-        let k_box_a_val = canonicalize_instance_key(
+        let k_box_a_val = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_box_a, LayoutShape::NON_NULL_PTR, true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon Box<A> by value");
-        let k_box_b_val = canonicalize_instance_key(
+        ), "canon Box<A> by value");
+        let k_box_b_val = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_box_b, LayoutShape::NON_NULL_PTR, true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon Box<B> by value");
+        ), "canon Box<B> by value");
         assert!(!k_box_a_val.is_canonicalized);
         assert_ne!(k_box_a_val.symbol, k_box_b_val.symbol, "Box<A> and Box<B> (needs_drop) MUST stay distinct");
         assert_ne!(k_box_a_val.symbol, k_ref_a.symbol, "Box<A> (needs_drop) MUST NOT alias &A");
 
-        let k_drop_a = canonicalize_instance_key(
+        let k_drop_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_drop_a, LayoutShape::INT64, true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon HasDropA");
-        let k_drop_b = canonicalize_instance_key(
+        ), "canon HasDropA");
+        let k_drop_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_drop_b, LayoutShape::INT64, true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon HasDropB");
+        ), "canon HasDropB");
         assert_ne!(k_drop_a.symbol, k_drop_b.symbol, "HasDropA and HasDropB MUST stay distinct");
 
-        let k_u8_val = canonicalize_instance_key(
+        let k_u8_val = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon u8");
-        let k_f64_val = canonicalize_instance_key(
+        ), "canon u8");
+        let k_f64_val = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_f64, LayoutShape::FLOAT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon f64");
+        ), "canon f64");
         assert_ne!(k_u8_val.symbol, k_u64.symbol, "differing sizes u8 vs u64 MUST stay distinct");
         assert_ne!(k_f64_val.symbol, k_u64.symbol, "differing ABI classes f64 vs u64 MUST stay distinct");
 
         let fn_type_id = ItemKey(0xF00D_0003);
         let refl_usage = [ParamUse::OPAQUE_PTR | ParamUse::REFLECTION];
-        let k_tid_u8 = canonicalize_instance_key(
+        let k_tid_u8 = crate::must_ok(canonicalize_instance_key(
             fn_type_id,
             &refl_usage,
             &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon type_id u8");
-        let k_tid_u64 = canonicalize_instance_key(
+        ), "canon type_id u8");
+        let k_tid_u64 = crate::must_ok(canonicalize_instance_key(
             fn_type_id,
             &refl_usage,
             &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("canon type_id u64");
+        ), "canon type_id u64");
         assert!(!k_tid_u8.is_canonicalized);
         assert_ne!(k_tid_u8.symbol, k_tid_u64.symbol, "TypeId/type_name reflection MUST stay strictly distinct");
 
         // 5. Planted-bug controls (Rule 23): prove removing any guard produces unsound aliasing
         //    that our assertions immediately catch!
         //    (a) Dropping `needs_drop` guard unsafely aliases HasDropA == HasDropB:
-        let planted_drop_a = canonicalize_instance_key(
+        let planted_drop_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_drop_a, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("planted drop A");
-        let planted_drop_b = canonicalize_instance_key(
+        ), "planted drop A");
+        let planted_drop_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_drop_b, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("planted drop B");
+        ), "planted drop B");
         assert_eq!(
             planted_drop_a.symbol, planted_drop_b.symbol,
             "planted-bug control: clearing needs_drop WOULD alias HasDropA and HasDropB"
@@ -8916,24 +8932,22 @@ mod tests {
         );
 
         //    (b) Dropping `REFLECTION` bit unsafely aliases TypeId<u8> == TypeId<u64>:
-        let planted_refl_u8 = canonicalize_instance_key(
+        let planted_refl_u8 = crate::must_ok(canonicalize_instance_key(
             fn_type_id,
             &[ParamUse::OPAQUE_PTR],
             &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("planted refl u8");
-        let planted_refl_u64 = canonicalize_instance_key(
+        ), "planted refl u8");
+        let planted_refl_u64 = crate::must_ok(canonicalize_instance_key(
             fn_type_id,
             &[ParamUse::OPAQUE_PTR],
             &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .expect("planted refl u64");
+        ), "planted refl u64");
         assert_eq!(
             planted_refl_u8.symbol, planted_refl_u64.symbol,
             "planted-bug control: clearing REFLECTION bit WOULD alias TypeId<u8> and TypeId<u64>"
@@ -8951,120 +8965,111 @@ mod tests {
         let alloc = erased.handle();
 
         let mut g = PortableTys::new_in(alloc);
-        let g_u64 = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_i64 = g.intern(PNode::Int(IntTy::I64)).unwrap();
-        let g_adt_a = g.intern(PNode::Adt(ItemKey(0xAA11), List::EMPTY)).unwrap();
-        let g_adt_b = g.intern(PNode::Adt(ItemKey(0xAA12), List::EMPTY)).unwrap();
-        let g_ref_a = g.intern(PNode::Ref(Mutbl::Not, g_adt_a)).unwrap();
-        let g_ref_b = g.intern(PNode::Ref(Mutbl::Not, g_adt_b)).unwrap();
-        let g_ptr_a = g.intern(PNode::Ptr(Mutbl::Not, g_adt_a)).unwrap();
-        let g_nz_u64 = g.intern(PNode::Adt(ItemKey(0xAA13), List::EMPTY)).unwrap();
-        let g_zst_a = g.intern(PNode::Adt(ItemKey(0xAA14), List::EMPTY)).unwrap();
-        let g_zst_b = g.intern(PNode::Adt(ItemKey(0xAA15), List::EMPTY)).unwrap();
+        let g_u64 = crate::must_ok(g.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let g_i64 = crate::must_ok(g.intern(PNode::Int(IntTy::I64)), "intern type");
+        let g_adt_a = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA11), List::EMPTY)), "intern type");
+        let g_adt_b = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA12), List::EMPTY)), "intern type");
+        let g_ref_a = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, g_adt_a)), "intern type");
+        let g_ref_b = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, g_adt_b)), "intern type");
+        let g_ptr_a = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Not, g_adt_a)), "intern type");
+        let g_nz_u64 = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA13), List::EMPTY)), "intern type");
+        let g_zst_a = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA14), List::EMPTY)), "intern type");
+        let g_zst_b = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA15), List::EMPTY)), "intern type");
 
         let fn_id = ItemKey(0xF00D_0100);
         let layout_usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
 
         // 1. Plain 16B Indirect structs (`Pass::Ref` -> `[u64; 2]` `Pass::Ref`): LIR-invariant!
-        let k_a = canonicalize_instance_key(
+        let k_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_adt_a, LayoutShape::plain(16, 8, AbiClass::Indirect), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
-        let k_b = canonicalize_instance_key(
+        ), "canonicalize instance key");
+        let k_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_adt_b, LayoutShape::plain(16, 8, AbiClass::Indirect), false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_a.is_canonicalized && k_a.lir_signature_invariant);
         assert_eq!(k_a.symbol, k_b.symbol);
 
         // 2. Non-null references (`LirTy::PTR` -> `&()` `LirTy::PTR`): LIR-invariant!
-        let k_ref_a = canonicalize_instance_key(
+        let k_ref_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ref_a, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
-        let k_ref_b = canonicalize_instance_key(
+        ), "canonicalize instance key");
+        let k_ref_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ref_b, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_ref_a.is_canonicalized && k_ref_a.lir_signature_invariant);
         assert_eq!(k_ref_a.symbol, k_ref_b.symbol);
 
         // 3. Plain 64-bit integer scalars (`u64` / `i64`, `LirTy::I64` -> `u64` `LirTy::I64`): LIR-invariant!
-        let k_u64 = canonicalize_instance_key(
+        let k_u64 = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_u64, LayoutShape::INT64, false).with_lir_ptr_scalar(false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
-        let k_i64 = canonicalize_instance_key(
+        ), "canonicalize instance key");
+        let k_i64 = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_i64, LayoutShape::INT64, false).with_lir_ptr_scalar(false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_u64.is_canonicalized && k_u64.lir_signature_invariant);
         assert!(k_i64.is_canonicalized && k_i64.lir_signature_invariant);
         assert_eq!(k_u64.symbol, k_i64.symbol);
 
         // 4. ZST structs (`Pass::Ignore` -> `()` `Pass::Ignore`): LIR-invariant!
-        let k_zst_a = canonicalize_instance_key(
+        let k_zst_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_zst_a, LayoutShape::UNIT, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
-        let k_zst_b = canonicalize_instance_key(
+        ), "canonicalize instance key");
+        let k_zst_b = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_zst_b, LayoutShape::UNIT, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_zst_a.is_canonicalized && k_zst_a.lir_signature_invariant);
         assert_eq!(k_zst_a.symbol, k_zst_b.symbol);
 
         // 5. Nullable raw pointer `*const A` (`LirTy::PTR` -> rep `u64` `LirTy::I64`):
         //    shares machine-code key in JIT, MUST flag `lir_signature_invariant == false` for AOT!
-        let k_ptr_a = canonicalize_instance_key(
+        let k_ptr_a = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_ptr_a, LayoutShape::INT64, false).with_lir_ptr_scalar(true)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_ptr_a.is_canonicalized);
         assert!(
             !k_ptr_a.lir_signature_invariant,
@@ -9073,15 +9078,14 @@ mod tests {
 
         // 6. `NonZero<u64>` (`LirTy::I64` with NON_NULL_PTR niche -> rep `&()` `LirTy::PTR`):
         //    MUST flag `lir_signature_invariant == false` for AOT!
-        let k_nz_u64 = canonicalize_instance_key(
+        let k_nz_u64 = crate::must_ok(canonicalize_instance_key(
             fn_id,
             &layout_usage,
             &[ArgInfo::sized(g_nz_u64, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_nz_u64.is_canonicalized);
         assert!(
             !k_nz_u64.lir_signature_invariant,
@@ -9097,22 +9101,22 @@ mod tests {
 
         let phantom_k = ItemKey(0xFACE_0001);
         let mut t = PortableTys::new_in(alloc);
-        let p0 = t.intern(PNode::Param(0)).unwrap();
-        let p1 = t.intern(PNode::Param(1)).unwrap();
-        let p3 = t.intern(PNode::Param(3)).unwrap();
-        let ref_p0 = t.intern(PNode::Ref(Mutbl::Not, p0)).unwrap();
-        let ref_p1 = t.intern(PNode::Ref(Mutbl::Not, p1)).unwrap();
-        let ptr_p0 = t.intern(PNode::Ptr(Mutbl::Not, p0)).unwrap();
-        let ptr_p1 = t.intern(PNode::Ptr(Mutbl::Not, p1)).unwrap();
-        let u64_ty = t.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let usize_ty = t.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let u8_ty = t.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let ref_u8 = t.intern(PNode::Ref(Mutbl::Not, u8_ty)).unwrap();
-        let bool_ty = t.intern(PNode::Bool).unwrap();
-        let p0_list = t.intern_list(&[p0]).unwrap();
-        let phantom_p0 = t.intern(PNode::Adt(phantom_k, p0_list)).unwrap();
-        let ptr_p0_list = t.intern_list(&[ptr_p0]).unwrap();
-        let phantom_ptr_p0 = t.intern(PNode::Adt(phantom_k, ptr_p0_list)).unwrap();
+        let p0 = crate::must_ok(t.intern(PNode::Param(0)), "intern type");
+        let p1 = crate::must_ok(t.intern(PNode::Param(1)), "intern type");
+        let p3 = crate::must_ok(t.intern(PNode::Param(3)), "intern type");
+        let ref_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, p0)), "intern type");
+        let ref_p1 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, p1)), "intern type");
+        let ptr_p0 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Not, p0)), "intern type");
+        let ptr_p1 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Not, p1)), "intern type");
+        let u64_ty = crate::must_ok(t.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let usize_ty = crate::must_ok(t.intern(PNode::Uint(UintTy::Usize)), "intern type");
+        let u8_ty = crate::must_ok(t.intern(PNode::Uint(UintTy::U8)), "intern type");
+        let ref_u8 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, u8_ty)), "intern type");
+        let bool_ty = crate::must_ok(t.intern(PNode::Bool), "intern type");
+        let p0_list = crate::must_ok(t.intern_list(&[p0]), "intern type list");
+        let phantom_p0 = crate::must_ok(t.intern(PNode::Adt(phantom_k, p0_list)), "intern type");
+        let ptr_p0_list = crate::must_ok(t.intern_list(&[ptr_p0]), "intern type list");
+        let phantom_ptr_p0 = crate::must_ok(t.intern(PNode::Adt(phantom_k, ptr_p0_list)), "intern type");
 
         let t_view = t.view();
         fn mk_sig<'a>(
@@ -9132,6 +9136,7 @@ mod tests {
                 output,
                 header: blaze_typeck::FnPtrHeader::RUST,
                 c_variadic: false,
+                fn_mode: blaze_typeck::FnMode::Exec,
                 legacy_const_generics: &[],
                 using_params: &[],
                 explicit_empty_using: false,
@@ -9146,7 +9151,7 @@ mod tests {
         use blaze_build::Abi;
         let in_tag = [u64_ty];
         let s_tag = mk_sig(t_view, 0, 1, &in_tag, u64_ty);
-        let u_tag = analyze_witness_free_text(
+        let u_tag = crate::must_ok(analyze_witness_free_text(
             &s_tag,
             Abi::Rust,
             false,
@@ -9154,13 +9159,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_tag[0].level(), CanonLevel::Unused);
 
         let in_mark = [phantom_p0, u64_ty];
         let s_mark = mk_sig(t_view, 0, 1, &in_mark, u64_ty);
-        let u_mark = analyze_witness_free_text(
+        let u_mark = crate::must_ok(analyze_witness_free_text(
             &s_mark,
             Abi::Rust,
             false,
@@ -9168,13 +9172,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_mark[0].level(), CanonLevel::Unused);
 
         let in_ptr_addr = [ref_p0];
         let s_ptr_addr = mk_sig(t_view, 0, 1, &in_ptr_addr, usize_ty);
-        let u_ptr_addr = analyze_witness_free_text(
+        let u_ptr_addr = crate::must_ok(analyze_witness_free_text(
             &s_ptr_addr,
             Abi::Rust,
             false,
@@ -9182,13 +9185,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_ptr_addr[0].level(), CanonLevel::OpaquePtr);
 
         let in_raw = [ptr_p0];
         let s_raw = mk_sig(t_view, 0, 1, &in_raw, usize_ty);
-        let u_raw = analyze_witness_free_text(
+        let u_raw = crate::must_ok(analyze_witness_free_text(
             &s_raw,
             Abi::Rust,
             false,
@@ -9196,13 +9198,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_raw[0].level(), CanonLevel::OpaquePtr);
 
         let in_cast = [ptr_p0];
         let s_cast = mk_sig(t_view, 0, 2, &in_cast, ptr_p1);
-        let u_cast = analyze_witness_free_text(
+        let u_cast = crate::must_ok(analyze_witness_free_text(
             &s_cast,
             Abi::Rust,
             false,
@@ -9210,14 +9211,13 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_cast[0].level(), CanonLevel::OpaquePtr);
         assert_eq!(u_cast[1].level(), CanonLevel::OpaquePtr);
 
         let in_id_ref = [ref_p0];
         let s_id_ref = mk_sig(t_view, 0, 1, &in_id_ref, ref_p0);
-        let u_id_ref = analyze_witness_free_text(
+        let u_id_ref = crate::must_ok(analyze_witness_free_text(
             &s_id_ref,
             Abi::Rust,
             false,
@@ -9225,13 +9225,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_id_ref[0].level(), CanonLevel::OpaquePtr);
 
         let in_select = [bool_ty, ref_p0, ref_p0];
         let s_select = mk_sig(t_view, 0, 1, &in_select, ref_p0);
-        let u_select = analyze_witness_free_text(
+        let u_select = crate::must_ok(analyze_witness_free_text(
             &s_select,
             Abi::Rust,
             false,
@@ -9239,13 +9238,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_select[0].level(), CanonLevel::OpaquePtr);
 
         let in_pair = [ref_p0, ref_p1];
         let s_pair = mk_sig(t_view, 0, 2, &in_pair, usize_ty);
-        let u_pair = analyze_witness_free_text(
+        let u_pair = crate::must_ok(analyze_witness_free_text(
             &s_pair,
             Abi::Rust,
             false,
@@ -9253,8 +9251,7 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_pair[0].level(), CanonLevel::Concrete, "a passed to unknown callee stays Concrete");
         assert_eq!(u_pair[1].level(), CanonLevel::OpaquePtr, "unused _b: &U is OpaquePtr");
 
@@ -9271,14 +9268,14 @@ mod tests {
             "fn f<T>(p: &T) -> usize { let c = || p.tag(); c() }",
         ];
         for src in bad_ref_cases {
-            let u = analyze_witness_free_text(&s_ptr_addr, Abi::Rust, false, src, Some(phantom_k), alloc, alloc).unwrap();
+            let u = crate::must_ok(analyze_witness_free_text(&s_ptr_addr, Abi::Rust, false, src, Some(phantom_k), alloc, alloc), "analyze witness free text");
             assert_eq!(u[0].level(), CanonLevel::Concrete, "adversarial case MUST stay Concrete: {src}");
         }
 
         // Deref coercion `&T -> &u8` MUST stay Concrete!
         let in_deref = [ref_p0];
         let s_deref_coerce = mk_sig(t_view, 0, 1, &in_deref, ref_u8);
-        let u_deref = analyze_witness_free_text(
+        let u_deref = crate::must_ok(analyze_witness_free_text(
             &s_deref_coerce,
             Abi::Rust,
             false,
@@ -9286,12 +9283,11 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_deref[0].level(), CanonLevel::Concrete, "auto-deref coercion must stay Concrete");
 
         // Sneaky PhantomData<T> passed to generic helper MUST stay Concrete!
-        let u_sneaky_phantom = analyze_witness_free_text(
+        let u_sneaky_phantom = crate::must_ok(analyze_witness_free_text(
             &s_mark,
             Abi::Rust,
             false,
@@ -9299,12 +9295,11 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_sneaky_phantom[0].level(), CanonLevel::Concrete, "PhantomData param passed to callee must stay Concrete");
 
         // Pointer arithmetic `p.add(1)` MUST stay Concrete!
-        let u_ptr_add = analyze_witness_free_text(
+        let u_ptr_add = crate::must_ok(analyze_witness_free_text(
             &s_raw,
             Abi::Rust,
             false,
@@ -9312,14 +9307,13 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_ptr_add[0].level(), CanonLevel::Concrete, "pointer arithmetic must stay Concrete");
 
         // `T` used by value in signature MUST stay Concrete in witness-free mode (never LayoutOnly)!
         let in_byval = [p0];
         let s_byval = mk_sig(t_view, 0, 1, &in_byval, p0);
-        let u_byval = analyze_witness_free_text(
+        let u_byval = crate::must_ok(analyze_witness_free_text(
             &s_byval,
             Abi::Rust,
             false,
@@ -9327,14 +9321,13 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_byval[0].level(), CanonLevel::Concrete, "by-value param is not witness-free");
 
         // Regression 1: Inline assoc-type bound (`B` bound inline & referenced in `I`'s bound).
         let in_exact = [p1];
         let s_exact = mk_sig(t_view, 0, 2, &in_exact, u64_ty);
-        let u_exact = analyze_witness_free_text(
+        let u_exact = crate::must_ok(analyze_witness_free_text(
             &s_exact,
             Abi::Rust,
             false,
@@ -9342,13 +9335,12 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_exact[0].level(), CanonLevel::Concrete, "inline-bounded B must stay Concrete");
         assert_eq!(u_exact[1].level(), CanonLevel::Concrete, "inline-bounded I must stay Concrete");
 
         // Regression 2: Unbounded `B` referenced in another param's inline bound (`Item = B`).
-        let u_exact2 = analyze_witness_free_text(
+        let u_exact2 = crate::must_ok(analyze_witness_free_text(
             &s_exact,
             Abi::Rust,
             false,
@@ -9356,15 +9348,14 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_exact2[0].level(), CanonLevel::Concrete, "B referenced in I's inline bound must stay Concrete");
         assert_eq!(u_exact2[1].level(), CanonLevel::Concrete, "I with inline bound must stay Concrete");
 
         // Regression 3: `where`-clause assoc-type bound (`I: IntoIterator<Item = P>, P: AsRef<[u8]>`).
         let in_compile = [p0];
         let s_compile = mk_sig(t_view, 0, 2, &in_compile, u64_ty);
-        let u_compile = analyze_witness_free_text(
+        let u_compile = crate::must_ok(analyze_witness_free_text(
             &s_compile,
             Abi::Rust,
             false,
@@ -9372,8 +9363,7 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_compile[0].level(), CanonLevel::Concrete, "where-bounded I must stay Concrete");
         assert_eq!(u_compile[1].level(), CanonLevel::Concrete, "where-bounded P must stay Concrete");
 
@@ -9381,7 +9371,7 @@ mod tests {
         let in_with_ctx = [p0, p3];
         let mut s_with_ctx = mk_sig(t_view, 2, 2, &in_with_ctx, u64_ty);
         s_with_ctx.self_param = true;
-        let u_with_ctx = analyze_witness_free_text(
+        let u_with_ctx = crate::must_ok(analyze_witness_free_text(
             &s_with_ctx,
             Abi::Rust,
             true,
@@ -9389,15 +9379,14 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_with_ctx[2].level(), CanonLevel::Concrete, "where-bounded C in FnOnce() -> C must stay Concrete");
         assert_eq!(u_with_ctx[3].level(), CanonLevel::Concrete, "where-bounded F must stay Concrete");
 
         // Regression 5: `OpaquePtr` + inline `Deref<Target = T>` coercion and `where U: Into<T>, T: Drop`.
         let in_deref_sel = [bool_ty, ref_p0, ref_p1];
         let s_deref_sel = mk_sig(t_view, 0, 2, &in_deref_sel, ref_p0);
-        let u_deref_sel = analyze_witness_free_text(
+        let u_deref_sel = crate::must_ok(analyze_witness_free_text(
             &s_deref_sel,
             Abi::Rust,
             false,
@@ -9405,14 +9394,13 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_deref_sel[0].level(), CanonLevel::Concrete, "T referenced in U: Deref<Target = T> must stay Concrete");
         assert_eq!(u_deref_sel[1].level(), CanonLevel::Concrete, "U: Deref<Target = T> must stay Concrete");
 
         let in_where_drop = [ref_p0, p1];
         let s_where_drop = mk_sig(t_view, 0, 2, &in_where_drop, usize_ty);
-        let u_where_drop = analyze_witness_free_text(
+        let u_where_drop = crate::must_ok(analyze_witness_free_text(
             &s_where_drop,
             Abi::Rust,
             false,
@@ -9420,15 +9408,14 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_where_drop[0].level(), CanonLevel::Concrete, "T in where U: Into<T>, T: Drop must stay Concrete");
         assert_eq!(u_where_drop[1].level(), CanonLevel::Concrete, "U in where U: Into<T> must stay Concrete");
 
         // Regression 6: Nested `PhantomData<*const T>` passed to callee must stay Concrete.
         let in_nested_phantom = [phantom_ptr_p0, u64_ty];
         let s_nested_phantom = mk_sig(t_view, 0, 1, &in_nested_phantom, u64_ty);
-        let u_nested_phantom = analyze_witness_free_text(
+        let u_nested_phantom = crate::must_ok(analyze_witness_free_text(
             &s_nested_phantom,
             Abi::Rust,
             false,
@@ -9436,8 +9423,7 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(
             u_nested_phantom[0].level(),
             CanonLevel::Concrete,
@@ -9445,7 +9431,7 @@ mod tests {
         );
 
         // Regression 7: `let _ = q == p as *const T;` must not be accepted as a discard cast chain.
-        let u_let_eq = analyze_witness_free_text(
+        let u_let_eq = crate::must_ok(analyze_witness_free_text(
             &s_ptr_addr,
             Abi::Rust,
             false,
@@ -9453,12 +9439,11 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_let_eq[0].level(), CanonLevel::Concrete, "let _ = q == p as *const T must stay Concrete");
 
         // Regression 8 (positive control): trivial `?Sized` bound still canonicalizes to `OpaquePtr`.
-        let u_unsized = analyze_witness_free_text(
+        let u_unsized = crate::must_ok(analyze_witness_free_text(
             &s_ptr_addr,
             Abi::Rust,
             false,
@@ -9466,8 +9451,7 @@ mod tests {
             Some(phantom_k),
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free text");
         assert_eq!(u_unsized[0].level(), CanonLevel::OpaquePtr, "trivial T: ?Sized bound must stay OpaquePtr");
     }
 
@@ -9481,27 +9465,26 @@ mod tests {
 
         let phantom_k = ItemKey(0xFACE_0001);
         let mut t = PortableTys::new_in(alloc);
-        let p0 = t.intern(PNode::Param(0)).unwrap();
-        let p1 = t.intern(PNode::Param(1)).unwrap();
-        let unit = t.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let usize_ty = t.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let bool_ty = t.intern(PNode::Bool).unwrap();
-        let ptr_const_p0 = t.intern(PNode::Ptr(Mutbl::Not, p0)).unwrap();
-        let ptr_mut_p0 = t.intern(PNode::Ptr(Mutbl::Mut, p0)).unwrap();
-        let ptr_const_p1 = t.intern(PNode::Ptr(Mutbl::Not, p1)).unwrap();
-        let ref_p0 = t.intern(PNode::Ref(Mutbl::Not, p0)).unwrap();
-        let ref_mut_p0 = t.intern(PNode::Ref(Mutbl::Mut, p0)).unwrap();
-        let slice_p0 = t.intern(PNode::Slice(p0)).unwrap();
-        let ptr_slice_p0 = t.intern(PNode::Ptr(Mutbl::Not, slice_p0)).unwrap();
-        let ref_slice_p0 = t.intern(PNode::Ref(Mutbl::Not, slice_p0)).unwrap();
-        let p0_list = t.intern_list(&[p0]).unwrap();
-        let meta_alias = t
+        let p0 = crate::must_ok(t.intern(PNode::Param(0)), "intern type");
+        let p1 = crate::must_ok(t.intern(PNode::Param(1)), "intern type");
+        let unit = crate::must_ok(t.intern(PNode::Tuple(List::EMPTY)), "intern type");
+        let usize_ty = crate::must_ok(t.intern(PNode::Uint(UintTy::Usize)), "intern type");
+        let bool_ty = crate::must_ok(t.intern(PNode::Bool), "intern type");
+        let ptr_const_p0 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Not, p0)), "intern type");
+        let ptr_mut_p0 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Mut, p0)), "intern type");
+        let ptr_const_p1 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Not, p1)), "intern type");
+        let ref_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, p0)), "intern type");
+        let ref_mut_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Mut, p0)), "intern type");
+        let slice_p0 = crate::must_ok(t.intern(PNode::Slice(p0)), "intern type");
+        let ptr_slice_p0 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Not, slice_p0)), "intern type");
+        let ref_slice_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, slice_p0)), "intern type");
+        let p0_list = crate::must_ok(t.intern_list(&[p0]), "intern type list");
+        let meta_alias = crate::must_ok(t
             .intern(PNode::Alias {
                 trait_: ItemKey(0xDEAD_0001),
                 name: blaze_typeck::Name(1),
                 args: p0_list,
-            })
-            .unwrap();
+            }), "intern type");
         let t_view = t.view();
 
         fn mk_sig<'a>(
@@ -9521,6 +9504,7 @@ mod tests {
                 output,
                 header: blaze_typeck::FnPtrHeader::RUST,
                 c_variadic: false,
+                fn_mode: blaze_typeck::FnMode::Exec,
                 legacy_const_generics: &[],
                 using_params: &[],
                 explicit_empty_using: false,
@@ -9533,6 +9517,11 @@ mod tests {
 
         struct PhantomOnlyFacts(ItemKey);
         impl AnalysisFacts for PhantomOnlyFacts {
+            fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+                matches!(expression.first().map(|t| t.0),
+                    Some("drop_glue" | "ptr_metadata" | "aggregate_raw_ptr" | "from_raw_parts"
+                        | "ub_checks" | "ptr" | "crate"))
+            }
             fn phantom_data(&self) -> Option<ItemKey> {
                 Some(self.0)
             }
@@ -9542,7 +9531,7 @@ mod tests {
         // 1. `core::ptr::drop_in_place` wrapper -> DropInPlaceWrapper
         let in_dip = [ptr_mut_p0];
         let s_dip = mk_sig(t_view, 0, 1, &in_dip, unit);
-        let plan_dip = analyze_witness_free_plan(
+        let plan_dip = crate::must_ok(analyze_witness_free_plan(
             &s_dip,
             Abi::Rust,
             false,
@@ -9551,14 +9540,13 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_dip == WitnessFreePlan::DropInPlaceWrapper);
 
         // 2. `core::ptr::metadata` -> PtrMetadata
         let in_meta = [ptr_const_p0];
         let s_meta = mk_sig(t_view, 0, 1, &in_meta, meta_alias);
-        let plan_meta = analyze_witness_free_plan(
+        let plan_meta = crate::must_ok(analyze_witness_free_plan(
             &s_meta,
             Abi::Rust,
             false,
@@ -9567,14 +9555,13 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_meta == WitnessFreePlan::PtrMetadata);
 
         // 3. `core::ptr::from_raw_parts` -> PtrFromRawParts
         let in_frp = [ptr_const_p1, meta_alias];
         let s_frp = mk_sig(t_view, 0, 2, &in_frp, ptr_const_p0);
-        let plan_frp = analyze_witness_free_plan(
+        let plan_frp = crate::must_ok(analyze_witness_free_plan(
             &s_frp,
             Abi::Rust,
             false,
@@ -9583,14 +9570,13 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_frp == WitnessFreePlan::PtrFromRawParts { t_param: 0, u_param: Some(1) });
 
         // 4. `core::ptr::slice_from_raw_parts` -> PtrSliceFromRawParts
         let in_sfrp = [ptr_const_p0, usize_ty];
         let s_sfrp = mk_sig(t_view, 0, 1, &in_sfrp, ptr_slice_p0);
-        let plan_sfrp = analyze_witness_free_plan(
+        let plan_sfrp = crate::must_ok(analyze_witness_free_plan(
             &s_sfrp,
             Abi::Rust,
             false,
@@ -9599,13 +9585,12 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_sfrp == WitnessFreePlan::PtrSliceFromRawParts);
 
         // 5. `core::slice::from_raw_parts` -> SliceFromRawParts
         let s_slice_raw = mk_sig(t_view, 0, 1, &in_sfrp, ref_slice_p0);
-        let plan_slice_raw = analyze_witness_free_plan(
+        let plan_slice_raw = crate::must_ok(analyze_witness_free_plan(
             &s_slice_raw,
             Abi::Rust,
             false,
@@ -9614,14 +9599,13 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_slice_raw == WitnessFreePlan::SliceFromRawParts);
 
         // 6. `core::ptr::from_ref<T: PointeeSized>` & `(*const T)::cast_mut` -> OpaquePtr
         let in_from_ref = [ref_p0];
         let s_from_ref = mk_sig(t_view, 0, 1, &in_from_ref, ptr_const_p0);
-        let WitnessFreePlan::Usage { usage: u_from_ref, can_canon: c_from_ref, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_from_ref, can_canon: c_from_ref, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_from_ref,
             Abi::Rust,
             false,
@@ -9630,8 +9614,7 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("from_ref must yield Usage");
         };
@@ -9639,7 +9622,7 @@ mod tests {
 
         let in_cast_mut = [ptr_const_p0];
         let s_cast_mut = mk_sig(t_view, 1, 0, &in_cast_mut, ptr_mut_p0);
-        let WitnessFreePlan::Usage { usage: u_cm, can_canon: c_cm, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_cm, can_canon: c_cm, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_cast_mut,
             Abi::Rust,
             true,
@@ -9648,8 +9631,7 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("cast_mut must yield Usage");
         };
@@ -9658,7 +9640,7 @@ mod tests {
         // 7. Pure-layout generic `fn id<T>(x: T) -> T { x }` & `mem::replace` & `ptr::read` -> LayoutOnly!
         let in_id = [p0];
         let s_id = mk_sig(t_view, 0, 1, &in_id, p0);
-        let WitnessFreePlan::Usage { usage: u_id, can_canon: c_id, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_id, can_canon: c_id, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_id,
             Abi::Rust,
             false,
@@ -9667,8 +9649,7 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("id must yield Usage");
         };
@@ -9676,7 +9657,7 @@ mod tests {
 
         let in_repl = [ref_mut_p0, p0];
         let s_repl = mk_sig(t_view, 0, 1, &in_repl, p0);
-        let WitnessFreePlan::Usage { usage: u_repl, can_canon: c_repl, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_repl, can_canon: c_repl, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_repl,
             Abi::Rust,
             false,
@@ -9685,8 +9666,7 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("replace must yield Usage");
         };
@@ -9694,7 +9674,7 @@ mod tests {
 
         let in_read = [ptr_const_p0];
         let s_read = mk_sig(t_view, 0, 1, &in_read, p0);
-        let WitnessFreePlan::Usage { usage: u_read, can_canon: c_read, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_read, can_canon: c_read, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_read,
             Abi::Rust,
             false,
@@ -9703,8 +9683,7 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("read must yield Usage");
         };
@@ -9712,28 +9691,26 @@ mod tests {
 
         // 8. `AbiClass::Ptr64` makes `*const A` and `*const B` LIR-signature-invariant (`*const ()`)!
         let mut g = PortableTys::new_in(alloc);
-        let a_ty = g.intern(PNode::Adt(ItemKey(0xAA01), List::EMPTY)).unwrap();
-        let b_ty = g.intern(PNode::Adt(ItemKey(0xAA02), List::EMPTY)).unwrap();
-        let pa = g.intern(PNode::Ptr(Mutbl::Not, a_ty)).unwrap();
-        let pb = g.intern(PNode::Ptr(Mutbl::Not, b_ty)).unwrap();
-        let k_pa = canonicalize_instance_key(
+        let a_ty = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA01), List::EMPTY)), "intern type");
+        let b_ty = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xAA02), List::EMPTY)), "intern type");
+        let pa = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Not, a_ty)), "intern type");
+        let pb = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Not, b_ty)), "intern type");
+        let k_pa = crate::must_ok(canonicalize_instance_key(
             ItemKey(0xCAFE_0001),
             u_id.as_slice(),
             &[ArgInfo::sized(pa, LayoutShape::PTR64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
-        let k_pb = canonicalize_instance_key(
+        ), "canonicalize instance key");
+        let k_pb = crate::must_ok(canonicalize_instance_key(
             ItemKey(0xCAFE_0001),
             u_id.as_slice(),
             &[ArgInfo::sized(pb, LayoutShape::PTR64, false)],
             &mut g,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "canonicalize instance key");
         assert!(k_pa.is_canonicalized && k_pa.lir_signature_invariant);
         bstd::test::assert_eq!(k_pa.symbol, k_pb.symbol);
         bstd::test::assert_eq!(k_pa.rep_list, k_pb.rep_list);
@@ -9747,7 +9724,7 @@ mod tests {
             "fn vcnt<T>() -> usize { variant_count::<T>() }",
         ] {
             let WitnessFreePlan::Usage { can_canon, .. } =
-                analyze_witness_free_plan(&s_tid, Abi::Rust, false, bad, None, &wf_facts, alloc, alloc).unwrap()
+                crate::must_ok(analyze_witness_free_plan(&s_tid, Abi::Rust, false, bad, None, &wf_facts, alloc, alloc), "analyze witness free plan")
             else {
                 panic!("reflection fn must stay Concrete: {bad}");
             };
@@ -9755,7 +9732,7 @@ mod tests {
         }
         let in_add = [p0, p0];
         let s_add = mk_sig(t_view, 0, 1, &in_add, p0);
-        let WitnessFreePlan::Usage { can_canon: c_add, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { can_canon: c_add, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_add,
             Abi::Rust,
             false,
@@ -9764,8 +9741,7 @@ mod tests {
             &wf_facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("add must stay Concrete");
         };
@@ -9787,6 +9763,9 @@ mod tests {
         outer: ItemKey,
     }
     impl AnalysisFacts for ImplTestFacts {
+        fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+            matches!(expression.first().map(|t| t.0), Some("mem" | "ptr"))
+        }
         fn phantom_data(&self) -> Option<ItemKey> { Some(self.phantom) }
         fn non_null(&self) -> Option<ItemKey> { Some(self.nonnull) }
         fn manually_drop(&self) -> Option<ItemKey> { Some(self.md) }
@@ -9828,6 +9807,7 @@ mod tests {
             output,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -9836,6 +9816,63 @@ mod tests {
             param_regions: &[],
             param_views: &[],
         }
+    }
+
+    #[test]
+    fn layout_intrinsics_require_verified_origin() {
+        struct RejectLookup;
+        impl AnalysisFacts for RejectLookup {
+            fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+                panic!("unexpected resolution request for noncanonical path {expression:?}");
+            }
+        }
+        struct ResolvedSizeOf;
+        impl AnalysisFacts for ResolvedSizeOf {
+            fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+                tokens_are(expression, &["core", ":", ":", "mem", ":", ":", "size_of", ":", ":", "<", "T", ">", "(", ")"])
+                    || tokens_are(expression, &["core", ":", ":", "intrinsics", ":", ":", "size_of", ":", ":", "<", "T", ">", "(", ")"])
+            }
+        }
+
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut types = PortableTys::new_in(alloc);
+        let usize_ty = crate::must_ok(types.intern(PNode::Uint(UintTy::Usize)), "intern type");
+        let bool_ty = crate::must_ok(types.intern(PNode::Bool), "intern type");
+        let unit = crate::must_ok(types.intern(PNode::Tuple(List::EMPTY)), "intern type");
+        let param = crate::must_ok(types.intern(PNode::Param(0)), "intern type");
+        let inputs = [param];
+        let classify = |text: &str, inputs: &[PTy], output: PTy, facts: &dyn AnalysisFacts| {
+            let sig = impl_test_sig(types.view(), 0, 1, false, inputs, output);
+            let plan = crate::must_ok(analyze_witness_free_plan(
+                &sig, blaze_build::Abi::Rust, false, text, None, facts, alloc, alloc,
+            ), "analyze witness free plan");
+            let WitnessFreePlan::Usage { usage, .. } = plan else {
+                panic!("unexpected special plan for {text}");
+            };
+            usage[0]
+        };
+        for text in [
+            "fn f<T>() -> usize { size_of::<T>() }",
+            "fn f<T>() -> usize { other::size_of::<T>() }",
+            "fn f<T>() -> usize { other::align_of::<T>() }",
+            "fn f<T>() -> usize { other::core::mem::size_of::<T>() }",
+            "fn f<T>() -> usize { <T as SizedTypeProperties>::SIZE }",
+        ] {
+            assert_eq!(classify(text, &[], usize_ty, &RejectLookup).level(), CanonLevel::Concrete, "{text}");
+        }
+        for text in [
+            "fn f<T>() -> usize { core::mem::size_of::<T>() }",
+            "fn f<T>() -> usize { core::intrinsics::size_of::<T>() }",
+        ] {
+            assert_eq!(classify(text, &[], usize_ty, &NoFacts).level(), CanonLevel::Concrete, "{text}");
+            assert_eq!(classify(text, &[], usize_ty, &ResolvedSizeOf), ParamUse::SIZE_ALIGN, "{text}");
+        }
+        let fake_drop = "fn f<T>() -> bool { other::needs_drop::<T>() }";
+        assert_eq!(classify(fake_drop, &[], bool_ty, &NoFacts).level(), CanonLevel::Concrete);
+        let fake_forget = "fn f<T>(t: T) { let _ = ManuallyDrop::new(t); }";
+        assert_eq!(classify(fake_forget, &inputs, unit, &NoFacts).level(), CanonLevel::Concrete);
     }
 
     #[test]
@@ -9854,26 +9891,26 @@ mod tests {
         let outer_sneaky_k = ItemKey(0xFACE_0106);
 
         let mut t = PortableTys::new_in(alloc);
-        let p0 = t.intern(PNode::Param(0)).unwrap();
-        let u32_ty = t.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let usize_ty = t.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let bool_ty = t.intern(PNode::Bool).unwrap();
-        let unit = t.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let ptr_const_p0 = t.intern(PNode::Ptr(Mutbl::Not, p0)).unwrap();
-        let ptr_mut_p0 = t.intern(PNode::Ptr(Mutbl::Mut, p0)).unwrap();
-        let slice_p0 = t.intern(PNode::Slice(p0)).unwrap();
-        let ref_slice_p0 = t.intern(PNode::Ref(Mutbl::Not, slice_p0)).unwrap();
-        let p0_list = t.intern_list(&[p0]).unwrap();
-        let idx_p0 = t.intern(PNode::Adt(idx_k, p0_list)).unwrap();
-        let ref_idx_p0 = t.intern(PNode::Ref(Mutbl::Not, idx_p0)).unwrap();
-        let nonnull_p0 = t.intern(PNode::Adt(nonnull_k, p0_list)).unwrap();
-        let vec_p0 = t.intern(PNode::Adt(vec_k, p0_list)).unwrap();
-        let ref_vec_p0 = t.intern(PNode::Ref(Mutbl::Not, vec_p0)).unwrap();
-        let option_p0 = t.intern(PNode::Adt(option_k, p0_list)).unwrap();
-        let ref_option_p0 = t.intern(PNode::Ref(Mutbl::Not, option_p0)).unwrap();
-        let md_p0 = t.intern(PNode::Adt(md_k, p0_list)).unwrap();
-        let outer_p0 = t.intern(PNode::Adt(outer_sneaky_k, p0_list)).unwrap();
-        let ref_outer_p0 = t.intern(PNode::Ref(Mutbl::Not, outer_p0)).unwrap();
+        let p0 = crate::must_ok(t.intern(PNode::Param(0)), "intern type");
+        let u32_ty = crate::must_ok(t.intern(PNode::Uint(UintTy::U32)), "intern type");
+        let usize_ty = crate::must_ok(t.intern(PNode::Uint(UintTy::Usize)), "intern type");
+        let bool_ty = crate::must_ok(t.intern(PNode::Bool), "intern type");
+        let unit = crate::must_ok(t.intern(PNode::Tuple(List::EMPTY)), "intern type");
+        let ptr_const_p0 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Not, p0)), "intern type");
+        let ptr_mut_p0 = crate::must_ok(t.intern(PNode::Ptr(Mutbl::Mut, p0)), "intern type");
+        let slice_p0 = crate::must_ok(t.intern(PNode::Slice(p0)), "intern type");
+        let ref_slice_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, slice_p0)), "intern type");
+        let p0_list = crate::must_ok(t.intern_list(&[p0]), "intern type list");
+        let idx_p0 = crate::must_ok(t.intern(PNode::Adt(idx_k, p0_list)), "intern type");
+        let ref_idx_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, idx_p0)), "intern type");
+        let nonnull_p0 = crate::must_ok(t.intern(PNode::Adt(nonnull_k, p0_list)), "intern type");
+        let vec_p0 = crate::must_ok(t.intern(PNode::Adt(vec_k, p0_list)), "intern type");
+        let ref_vec_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, vec_p0)), "intern type");
+        let option_p0 = crate::must_ok(t.intern(PNode::Adt(option_k, p0_list)), "intern type");
+        let ref_option_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, option_p0)), "intern type");
+        let md_p0 = crate::must_ok(t.intern(PNode::Adt(md_k, p0_list)), "intern type");
+        let outer_p0 = crate::must_ok(t.intern(PNode::Adt(outer_sneaky_k, p0_list)), "intern type");
+        let ref_outer_p0 = crate::must_ok(t.intern(PNode::Ref(Mutbl::Not, outer_p0)), "intern type");
         let t_view = t.view();
 
         let facts = ImplTestFacts {
@@ -9896,6 +9933,7 @@ mod tests {
             output,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -9908,25 +9946,25 @@ mod tests {
 
         // Ground types for canonical symbol equality checks.
         let mut g = PortableTys::new_in(alloc);
-        let g_u8 = g.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let g_i8 = g.intern(PNode::Int(IntTy::I8)).unwrap();
-        let g_u32 = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let g_i32 = g.intern(PNode::Int(IntTy::I32)).unwrap();
-        let g_u64 = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let g_bool = g.intern(PNode::Bool).unwrap();
-        let g_ptr_u8 = g.intern(PNode::Ptr(Mutbl::Not, g_u8)).unwrap();
-        let g_ptr_u64 = g.intern(PNode::Ptr(Mutbl::Not, g_u64)).unwrap();
-        let g_ref_u8 = g.intern(PNode::Ref(Mutbl::Not, g_u8)).unwrap();
-        let g_ref_u64 = g.intern(PNode::Ref(Mutbl::Not, g_u64)).unwrap();
-        let g_drop_a = g.intern(PNode::Adt(ItemKey(0xDD01), List::EMPTY)).unwrap();
-        let g_drop_b = g.intern(PNode::Adt(ItemKey(0xDD02), List::EMPTY)).unwrap();
+        let g_u8 = crate::must_ok(g.intern(PNode::Uint(UintTy::U8)), "intern type");
+        let g_i8 = crate::must_ok(g.intern(PNode::Int(IntTy::I8)), "intern type");
+        let g_u32 = crate::must_ok(g.intern(PNode::Uint(UintTy::U32)), "intern type");
+        let g_i32 = crate::must_ok(g.intern(PNode::Int(IntTy::I32)), "intern type");
+        let g_u64 = crate::must_ok(g.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let g_bool = crate::must_ok(g.intern(PNode::Bool), "intern type");
+        let g_ptr_u8 = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Not, g_u8)), "intern type");
+        let g_ptr_u64 = crate::must_ok(g.intern(PNode::Ptr(Mutbl::Not, g_u64)), "intern type");
+        let g_ref_u8 = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, g_u8)), "intern type");
+        let g_ref_u64 = crate::must_ok(g.intern(PNode::Ref(Mutbl::Not, g_u64)), "intern type");
+        let g_drop_a = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xDD01), List::EMPTY)), "intern type");
+        let g_drop_b = crate::must_ok(g.intern(PNode::Adt(ItemKey(0xDD02), List::EMPTY)), "intern type");
 
         // Helper: canonicalize a batch of concrete instantiations and count unique symbols + hits.
         let measure_sharing = |fn_key: ItemKey, usage: &[ParamUse], args_batch: &[ArgInfo], g: &mut PortableTys<'_>| -> (usize, usize) {
             let mut seen = Covariant::new(CapVec::new(), alloc);
             let mut canonical_hits = 0usize;
             for &arg in args_batch {
-                let ci = canonicalize_instance_key(fn_key, usage, &[arg], g, alloc, alloc).unwrap();
+                let ci = crate::must_ok(canonicalize_instance_key(fn_key, usage, &[arg], g, alloc, alloc), "canonicalize instance key");
                 if seen.contains(&ci.symbol) {
                     canonical_hits += 1;
                 } else {
@@ -9940,7 +9978,7 @@ mod tests {
         let in_idx = [idx_p0];
         let s_idx_raw = impl_test_sig(t_view, 1, 0, true, &in_idx, u32_ty);
         let WitnessFreePlan::Usage { usage: u_idx, adt_deps: deps_idx, can_canon: c_idx, .. } =
-            analyze_witness_free_plan(
+            crate::must_ok(analyze_witness_free_plan(
                 &s_idx_raw,
                 blaze_build::Abi::Rust,
                 true,
@@ -9949,8 +9987,7 @@ mod tests {
                 &facts,
                 alloc,
                 alloc,
-            )
-            .unwrap()
+            ), "analyze witness free plan")
         else {
             panic!("Idx::raw must yield Usage");
         };
@@ -9971,7 +10008,7 @@ mod tests {
 
         let in_u32 = [u32_ty];
         let s_idx_from = impl_test_sig(t_view, 1, 0, false, &in_u32, idx_p0);
-        let WitnessFreePlan::Usage { usage: u_from, can_canon: c_from, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_from, can_canon: c_from, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_idx_from,
             blaze_build::Abi::Rust,
             true,
@@ -9980,8 +10017,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("Idx::from_raw must yield Usage");
         };
@@ -9989,7 +10025,7 @@ mod tests {
 
         let in_ref_idx = [ref_idx_p0];
         let s_idx_zero = impl_test_sig(t_view, 1, 0, true, &in_ref_idx, bool_ty);
-        let WitnessFreePlan::Usage { usage: u_zero, can_canon: c_zero, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_zero, can_canon: c_zero, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_idx_zero,
             blaze_build::Abi::Rust,
             true,
@@ -9998,8 +10034,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("Idx::is_zero must yield Usage");
         };
@@ -10008,7 +10043,7 @@ mod tests {
         // 2. `impl<T> NonNull<T>::as_ptr` & `impl<T> Vec<T>::{len, as_ptr}` (`OpaquePtr`).
         let in_nn = [nonnull_p0];
         let s_nn = impl_test_sig(t_view, 1, 0, true, &in_nn, ptr_mut_p0);
-        let WitnessFreePlan::Usage { usage: u_nn, can_canon: c_nn, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_nn, can_canon: c_nn, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_nn,
             blaze_build::Abi::Rust,
             true,
@@ -10017,8 +10052,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("NonNull::as_ptr must yield Usage");
         };
@@ -10038,7 +10072,7 @@ mod tests {
 
         let in_ref_vec = [ref_vec_p0];
         let s_vec_len = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
-        let WitnessFreePlan::Usage { usage: u_vlen, can_canon: c_vlen, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_vlen, can_canon: c_vlen, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_vec_len,
             blaze_build::Abi::Rust,
             true,
@@ -10047,8 +10081,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("Vec::len must yield Usage");
         };
@@ -10067,7 +10100,7 @@ mod tests {
         assert_eq!(hits_vlen, 2);
 
         let s_vec_ptr = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
-        let WitnessFreePlan::Usage { usage: u_vptr, can_canon: c_vptr, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_vptr, can_canon: c_vptr, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_vec_ptr,
             blaze_build::Abi::Rust,
             true,
@@ -10076,8 +10109,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("Vec::as_ptr must yield Usage");
         };
@@ -10086,7 +10118,7 @@ mod tests {
         // `impl<T> [T]`: `len` / `as_ptr` -> `SliceThinElem` (`&[()]` rep, zero false NOALIAS|READONLY).
         let in_slice = [ref_slice_p0];
         let s_slice_len = impl_test_sig(t_view, 1, 0, true, &in_slice, usize_ty);
-        let plan_sl_len = analyze_witness_free_plan(
+        let plan_sl_len = crate::must_ok(analyze_witness_free_plan(
             &s_slice_len,
             blaze_build::Abi::Rust,
             true,
@@ -10095,11 +10127,10 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_sl_len == WitnessFreePlan::SliceThinElem);
         let s_slice_ptr = impl_test_sig(t_view, 1, 0, true, &in_slice, ptr_const_p0);
-        let plan_sl_ptr = analyze_witness_free_plan(
+        let plan_sl_ptr = crate::must_ok(analyze_witness_free_plan(
             &s_slice_ptr,
             blaze_build::Abi::Rust,
             true,
@@ -10108,8 +10139,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap();
+        ), "analyze witness free plan");
         assert!(plan_sl_ptr == WitnessFreePlan::SliceThinElem);
 
         // 3. `impl<T> Option<T>::is_some` & `impl<T> ManuallyDrop<T>::{new, into_inner}` (`LayoutOnly`).
@@ -10119,7 +10149,7 @@ mod tests {
             "pub const fn is_some(&self) -> bool { matches!(*self, Some(_)) }",
             "pub const fn is_some(&self) -> bool { match self { Some(_) => true, None => false } }",
         ] {
-            let WitnessFreePlan::Usage { usage: u_opt, can_canon: c_opt, .. } = analyze_witness_free_plan(
+            let WitnessFreePlan::Usage { usage: u_opt, can_canon: c_opt, .. } = crate::must_ok(analyze_witness_free_plan(
                 &s_opt_some,
                 blaze_build::Abi::Rust,
                 true,
@@ -10128,8 +10158,7 @@ mod tests {
                 &facts,
                 alloc,
                 alloc,
-            )
-            .unwrap()
+            ), "analyze witness free plan")
             else {
                 panic!("Option::is_some must yield Usage: {body_src}");
             };
@@ -10238,7 +10267,7 @@ mod tests {
         // `ManuallyDrop<T>::new` & `ManuallyDrop<T>::into_inner` -> `LayoutOnly`!
         let in_p0 = [p0];
         let s_md_new = impl_test_sig(t_view, 1, 0, false, &in_p0, md_p0);
-        let WitnessFreePlan::Usage { usage: u_md_new, can_canon: c_md_new, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_md_new, can_canon: c_md_new, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_md_new,
             blaze_build::Abi::Rust,
             true,
@@ -10247,8 +10276,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("ManuallyDrop::new must yield Usage");
         };
@@ -10267,7 +10295,7 @@ mod tests {
 
         let in_md = [md_p0];
         let s_md_into = impl_test_sig(t_view, 1, 0, false, &in_md, p0);
-        let WitnessFreePlan::Usage { usage: u_md_into, can_canon: c_md_into, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_md_into, can_canon: c_md_into, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_md_into,
             blaze_build::Abi::Rust,
             true,
@@ -10276,8 +10304,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("ManuallyDrop::into_inner must yield Usage");
         };
@@ -10286,7 +10313,7 @@ mod tests {
         // 4. Soundness Negative Controls: MUST stay Concrete (`can_canon == false`, `unique_symbols == 2`)!
         // (a) `impl<T>` with `TypeId::of::<T>()` reflection:
         let s_impl_tid = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
-        let WitnessFreePlan::Usage { usage: u_tid, can_canon: c_tid, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_tid, can_canon: c_tid, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_impl_tid,
             blaze_build::Abi::Rust,
             true,
@@ -10295,8 +10322,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("impl TypeId must yield Usage");
         };
@@ -10313,7 +10339,7 @@ mod tests {
         assert_eq!(uniq_tid, 2, "impl<T> with TypeId::of::<T>() MUST stay Concrete");
 
         // (b) `impl<T: MyTrait>` with trait method call on `T`:
-        let WitnessFreePlan::Usage { usage: u_trait, can_canon: c_trait, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_trait, can_canon: c_trait, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_opt_some,
             blaze_build::Abi::Rust,
             true,
@@ -10322,8 +10348,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("impl trait bound must yield Usage");
         };
@@ -10342,7 +10367,7 @@ mod tests {
         // (c) By-value `Vec<T>` (`has_drop_impl == true`) MUST stay Concrete (custom Drop::drop):
         let in_vec_val = [vec_p0];
         let s_vec_consume = impl_test_sig(t_view, 1, 0, true, &in_vec_val, usize_ty);
-        let WitnessFreePlan::Usage { usage: u_vdrop, can_canon: c_vdrop, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_vdrop, can_canon: c_vdrop, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_vec_consume,
             blaze_build::Abi::Rust,
             true,
@@ -10351,8 +10376,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("by-value Vec must yield Usage");
         };
@@ -10361,7 +10385,7 @@ mod tests {
         // (d) Non-primitive field comparison (`Outer<T>(Sneaky<T>)` with `self.0 == 0`):
         let in_outer = [ref_outer_p0];
         let s_outer = impl_test_sig(t_view, 1, 0, true, &in_outer, bool_ty);
-        let WitnessFreePlan::Usage { can_canon: c_outer, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { can_canon: c_outer, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_outer,
             blaze_build::Abi::Rust,
             true,
@@ -10370,8 +10394,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("Sneaky field cmp must yield Usage");
         };
@@ -10380,7 +10403,7 @@ mod tests {
         // (e) `impl<T> Option<T>` drop-by-value with `needs_drop`:
         let in_opt_val = [option_p0];
         let s_opt_drop = impl_test_sig(t_view, 1, 0, true, &in_opt_val, unit);
-        let WitnessFreePlan::Usage { usage: u_odrop, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_odrop, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_opt_drop,
             blaze_build::Abi::Rust,
             true,
@@ -10389,8 +10412,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("Option::discard must yield Usage");
         };
@@ -10410,7 +10432,7 @@ mod tests {
         // on an `OpaquePtr` wrapper MUST stay Concrete (auto-deref through `&Inner<T>` computes
         // `Inner<T>`'s field offset and fails with `Refusal::NoSize` under `OpaqueThin`):
         let s_multi_hop = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
-        let WitnessFreePlan::Usage { usage: u_mhop, can_canon: c_mhop, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage: u_mhop, can_canon: c_mhop, .. } = crate::must_ok(analyze_witness_free_plan(
             &s_multi_hop,
             blaze_build::Abi::Rust,
             true,
@@ -10419,8 +10441,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("multi-hop field projection must yield Usage");
         };
@@ -10453,21 +10474,21 @@ mod tests {
         let guard_k = ItemKey(0xDEAD_1002);
 
         let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Param(0)).unwrap();
-        let u64_ty = tys.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let t0_list = tys.intern_list(&[t0]).unwrap();
-        let lock_t = tys.intern(PNode::Adt(lock_k, t0_list)).unwrap();
-        let ref_lock_t = tys.intern(PNode::Ref(Mutbl::Not, lock_t)).unwrap();
-        let guard_t = tys.intern(PNode::Adt(guard_k, t0_list)).unwrap();
-        let ref_guard_t = tys.intern(PNode::Ref(Mutbl::Not, guard_t)).unwrap();
-        let ref_t0 = tys.intern(PNode::Ref(Mutbl::Not, t0)).unwrap();
+        let t0 = crate::must_ok(tys.intern(PNode::Param(0)), "intern type");
+        let u64_ty = crate::must_ok(tys.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let t0_list = crate::must_ok(tys.intern_list(&[t0]), "intern type list");
+        let lock_t = crate::must_ok(tys.intern(PNode::Adt(lock_k, t0_list)), "intern type");
+        let ref_lock_t = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, lock_t)), "intern type");
+        let guard_t = crate::must_ok(tys.intern(PNode::Adt(guard_k, t0_list)), "intern type");
+        let ref_guard_t = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, guard_t)), "intern type");
+        let ref_t0 = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, t0)), "intern type");
 
         let view = tys.view();
         let defs = [
             AdtDefInput { key: lock_k, param_count: 1, field_tys: &[u64_ty, t0], has_drop_impl: false, tys: view },
             AdtDefInput { key: guard_k, param_count: 1, field_tys: &[ref_lock_t], has_drop_impl: true, tys: view },
         ];
-        let summary = analyze_adt_graph(&defs, &NoFacts, alloc).unwrap();
+        let summary = crate::must_ok(analyze_adt_graph(&defs, &NoFacts, alloc), "analyze adt graph");
         assert_eq!(summary.get(lock_k), Some((&[AdtParamUse::ByValue][..], false)));
         assert_eq!(
             summary.get(guard_k),
@@ -10495,6 +10516,7 @@ mod tests {
             output: ref_t0,
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: blaze_typeck::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,
@@ -10503,7 +10525,7 @@ mod tests {
             param_regions: &[],
             param_views: &[],
         };
-        let WitnessFreePlan::Usage { usage, .. } = analyze_witness_free_plan(
+        let WitnessFreePlan::Usage { usage, .. } = crate::must_ok(analyze_witness_free_plan(
             &sig,
             blaze_build::Abi::Rust,
             true,
@@ -10512,8 +10534,7 @@ mod tests {
             &facts,
             alloc,
             alloc,
-        )
-        .unwrap()
+        ), "analyze witness free plan")
         else {
             panic!("ReentrantLockGuard::deref must yield Usage");
         };

@@ -2,7 +2,12 @@
 //! It is intended to be completely decoupled from the
 //! parser, so as to allow to evolve the tree representation
 //! and the parser algorithm independently.
-use core::{mem, num::NonZeroU32};
+use core::{
+    cell::Cell,
+    mem,
+    num::NonZeroU32,
+    ops::{Deref, DerefMut},
+};
 
 use crate::scratch;
 
@@ -42,7 +47,7 @@ pub(crate) enum Event {
     /// The events for it would look like this:
     ///
     /// ```text
-    /// START(PATH) IDENT('foo') FINISH START(PATH) T![::] IDENT('bar') FINISH
+    /// START(PATH) IDENT('foo') FINISH START(PATH) COLON2 IDENT('bar') FINISH
     ///       |                          /\
     ///       |                          |
     ///       +------forward-parent------+
@@ -91,84 +96,133 @@ impl Event {
     }
 }
 
-/// A buffer a parse needs only while it runs, kept per thread at the most it ever held.
-/// `scratch::lend` or `scratch::with`
-/// hands out the thread's one, empty, and takes it back when done. A parse inside a parse on
-/// the same thread gets a new one, and of two coming back the larger is kept.
-macro_rules! per_thread_buffer {
-    ($(#[$doc:meta])* $name:ident, $shelf:ident: $item:ty) => {
-        $(#[$doc])*
-        #[derive(Default)]
-        pub(crate) struct $name(Vec<$item>);
-
-        ::std::thread_local! {
-            static $shelf: ::core::cell::Cell<Vec<$item>> =
-                const { ::core::cell::Cell::new(Vec::new()) }; // alloc: none, empty
-        }
-
-        impl ::core::ops::Deref for $name {
-            type Target = Vec<$item>;
-
-            #[inline]
-            fn deref(&self) -> &Vec<$item> {
-                &self.0
-            }
-        }
-
-        impl ::core::ops::DerefMut for $name {
-            #[inline]
-            fn deref_mut(&mut self) -> &mut Vec<$item> {
-                &mut self.0
-            }
-        }
-
-        impl $crate::scratch::Shelved for $name {
-            #[inline]
-            fn empty(&mut self) {
-                self.0.clear();
-            }
-
-            #[inline]
-            fn held(&self) -> usize {
-                self.0.capacity()
-            }
-
-            #[inline]
-            fn unshelve() -> Option<Self> {
-                let buffer = $shelf.try_with(::core::cell::Cell::take).ok()?;
-                (buffer.capacity() != 0).then_some($name(buffer))
-            }
-
-            #[inline]
-            fn shelve(self) {
-                // A thread that is ending: the buffer is freed.
-                let _ = $shelf.try_with(|shelf| {
-                    let kept = shelf.take();
-                    shelf.set(if kept.capacity() >= self.0.capacity() { kept } else { self.0 });
-                });
-            }
-        }
-    };
+/// Input, output and mirrored starts each need their own warm buffer even though all
+/// three store u32 words. The slot selects its shelf without storing a key in the buffer.
+pub(crate) trait Slot: 'static {
+    type Item: 'static;
+    const SHELF: BufferShelf<Self::Item>;
 }
 
-pub(crate) use per_thread_buffer;
+type BufferShelf<T> = &'static std::thread::LocalKey<Cell<Vec<T>>>;
 
-per_thread_buffer! {
-    /// The parser's event list: it lives from `Parser::new` to the end of [`process`].
-    Events, EVENTS: Event
+thread_local! {
+    static EVENTS: Cell<Vec<Event>> = const { Cell::new(Vec::new()) };
+    static FORWARD_PARENTS: Cell<Vec<SyntaxKind>> = const { Cell::new(Vec::new()) };
+    static INPUT_WORDS: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+    static WORDS: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+    static MIRRORED_STARTS: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 }
 
-per_thread_buffer! {
-    /// [`process`]'s chain of forward parents, as long as the longest `precede` chain.
-    ForwardParents, FORWARD_PARENTS: SyntaxKind
+impl Slot for Event {
+    type Item = Event;
+    const SHELF: BufferShelf<Event> = &EVENTS;
 }
 
-/// The thread's event list, empty, with room for `tokens` tokens' events: one `Token` each,
+impl Slot for SyntaxKind {
+    type Item = SyntaxKind;
+    const SHELF: BufferShelf<SyntaxKind> = &FORWARD_PARENTS;
+}
+
+pub(crate) enum InputSlot {}
+pub(crate) enum OutputSlot {}
+pub(crate) enum MirrorSlot {}
+
+impl Slot for InputSlot {
+    type Item = u32;
+    const SHELF: BufferShelf<u32> = &INPUT_WORDS;
+}
+
+impl Slot for OutputSlot {
+    type Item = u32;
+    const SHELF: BufferShelf<u32> = &WORDS;
+}
+
+impl Slot for MirrorSlot {
+    type Item = u32;
+    const SHELF: BufferShelf<u32> = &MIRRORED_STARTS;
+}
+
+/// A nested parse gets a fresh buffer. Of two coming back, keep the larger.
+pub(crate) struct Buffer<S: Slot>(Vec<S::Item>);
+
+impl<S: Slot> Default for Buffer<S> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<S: Slot> Deref for Buffer<S> {
+    type Target = Vec<S::Item>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S: Slot> DerefMut for Buffer<S> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<S: Slot> scratch::Shelved for Buffer<S> {
+    fn empty(&mut self) {
+        self.0.clear();
+    }
+
+    fn held(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn unshelve() -> Option<Self> {
+        let Ok(buffer) = S::SHELF.try_with(Cell::take) else {
+            return None; // TLS teardown has already freed the cached buffer.
+        };
+        (buffer.capacity() != 0).then_some(Self(buffer))
+    }
+
+    fn shelve(self) {
+        let Ok(()) = S::SHELF.try_with(|shelf| {
+            let kept = shelf.take();
+            shelf.set(if kept.capacity() >= self.0.capacity() { kept } else { self.0 });
+        }) else {
+            // TLS teardown: dropping the uncalled closure frees the buffer.
+            return;
+        };
+    }
+}
+
+pub(crate) type InputWords = Buffer<InputSlot>;
+pub(crate) type OutputWords = Buffer<OutputSlot>;
+/// Alternate handles for the start events named by the grammar's markers.
+pub(crate) type MirroredStarts = Buffer<MirrorSlot>;
+
+/// The parser's event list, from `Parser::new` to the end of [`process`].
+pub(crate) type Events = Buffer<Event>;
+
+/// [`process`]'s chain of forward parents, as long as the longest `precede` chain.
+type ForwardParents = Buffer<SyntaxKind>;
+
+/// Reserve only representable hints. A speculative estimate can exceed the maximum
+/// vector layout even when the actual events fit, especially on 32-bit hosts.
+pub(crate) fn reserve_hint<T>(buffer: &mut Vec<T>, additional: usize) {
+    let total = buffer.len().saturating_add(additional);
+    if core::alloc::Layout::array::<T>(total).is_ok() {
+        buffer.reserve(additional);
+    }
+}
+
+/// The event list and its mirror each need one slot per event: one `Token` each,
 /// and a `Start` and a `Finish` for each of the 1.05 nodes a token, about 3.1 events, so a
 /// cold list sized at 3.25 seldom doubles. Warm, this allocates nothing.
+pub(crate) fn event_capacity(tokens: usize) -> usize {
+    let scaled = tokens.saturating_mul(13);
+    scaled / 4 + usize::from(scaled % 4 != 0)
+}
+
 pub(crate) fn lend_events(tokens: usize) -> scratch::Lent<Events> {
     let mut events = scratch::lend::<Events>();
-    events.reserve((tokens * 13).div_ceil(4));
+    reserve_hint::<Event>(&mut events, event_capacity(tokens));
     events
 }
 
@@ -263,14 +317,18 @@ fn drive_with<D: EventDrive>(
                 let mut idx = i;
                 let mut fp = forward_parent;
                 while let Some(fwd) = fp {
-                    idx += fwd.get() as usize;
+                    idx += crate::wide(fwd.get());
                     // append `A`'s forward_parent `B`
                     fp = match mem::replace(&mut events[idx], Event::tombstone()) {
                         Event::Start { kind, forward_parent } => {
                             forward_parents.push(kind);
                             forward_parent
                         }
-                        _ => unreachable!(),
+                        Event::Finish
+                        | Event::Token { .. }
+                        | Event::FloatSplitHack { .. }
+                        | Event::Error { .. }
+                        | Event::Lazy { .. } => unreachable!("forward parent must be a start"),
                     };
                     // append `B`'s forward_parent `C` in the next stage.
                 }
@@ -294,7 +352,7 @@ fn drive_with<D: EventDrive>(
                 // Move the message out of the side table; each index is visited
                 // exactly once, so swapping with an empty one is cheap and
                 // avoids any clone.
-                let msg = mem::take(&mut errors[err as usize]);
+                let msg = mem::take(&mut errors[crate::wide(err)]);
                 res.error(msg);
             }
             Event::Lazy { kind, n_input_tokens } => res.lazy(kind, n_input_tokens),

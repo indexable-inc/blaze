@@ -11,10 +11,51 @@
 //! - **Previous-run ledger (`RunRecord` / `RunComparison`)**: deterministic binary persistence
 //!   and run-over-run trend tables (`duration`, `cache hit %`, `memory`, `throughput/core`).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::palette::{Depth, Ground, Token, sgr};
-use crate::render::Caps;
+use crate::render::{Caps, safe};
+
+/// Wrapping accepts already styled lines. Preserve numeric SGR and complete OSC 8
+/// links only. Plain fields go directly through safe() before they are styled.
+fn decorated(text: &str, links: bool) -> std::borrow::Cow<'_, str> {
+    use crate::frame::text::{chunks, is_sgr, needs_escape};
+    if !text.contains('\x1b') {
+        return safe(text);
+    }
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut styled = false;
+    let mut linked = false;
+    for part in chunks(text) {
+        let link = links && part.strip_prefix("\x1b]8;")
+            .and_then(|s| s.strip_suffix("\x1b\\").or_else(|| s.strip_suffix('\x07')))
+            .is_some_and(|s| s.contains(';') && !s.contains(needs_escape));
+        if link {
+            linked = !matches!(part, "\x1b]8;;\x1b\\" | "\x1b]8;;\x07");
+            out.push_str(part);
+        } else if is_sgr(part) {
+            styled = !matches!(part, "\x1b[m" | "\x1b[0m");
+            out.push_str(part);
+        } else {
+            out.push_str(&safe(part));
+        }
+    }
+    if styled {
+        out.push_str("\x1b[0m");
+    }
+    if linked {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+// Each half and its binary scale are exact. Only the final addition rounds.
+fn display_number(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let high = u32::from_le_bytes([e, f, g, h]);
+    let low = u32::from_le_bytes([a, b, c, d]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
 
 /// Formats a byte count cleanly with binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
 pub fn fmt_bytes(bytes: u64) -> String {
@@ -25,13 +66,13 @@ pub fn fmt_bytes(bytes: u64) -> String {
     if bytes < KIB {
         format!("{bytes} B")
     } else if bytes < MIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+        format!("{:.1} KiB", display_number(bytes) / display_number(KIB))
     } else if bytes < GIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+        format!("{:.1} MiB", display_number(bytes) / display_number(MIB))
     } else if bytes < TIB {
-        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+        format!("{:.2} GiB", display_number(bytes) / display_number(GIB))
     } else {
-        format!("{:.2} TiB", bytes as f64 / TIB as f64)
+        format!("{:.2} TiB", display_number(bytes) / display_number(TIB))
     }
 }
 
@@ -39,12 +80,12 @@ pub fn fmt_bytes(bytes: u64) -> String {
 pub fn fmt_count(n: u64) -> String {
     let raw = n.to_string();
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
+    let mut out = String::with_capacity(26); // 20 decimal digits and six separators for u64::MAX.
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
             out.push(',');
         }
-        out.push(b as char);
+        out.push(char::from(b));
     }
     out
 }
@@ -54,11 +95,11 @@ pub fn fmt_duration_ns(ns: u64) -> String {
     if ns < 1_000 {
         format!("{ns} ns")
     } else if ns < 1_000_000 {
-        format!("{:.1} µs", ns as f64 / 1_000.0)
+        format!("{:.1} µs", display_number(ns) / 1_000.0)
     } else if ns < 1_000_000_000 {
-        format!("{:.1} ms", ns as f64 / 1_000_000.0)
+        format!("{:.1} ms", display_number(ns) / 1_000_000.0)
     } else if ns < 60_000_000_000 {
-        format!("{:.2} s", ns as f64 / 1_000_000_000.0)
+        format!("{:.2} s", display_number(ns) / 1_000_000_000.0)
     } else {
         let secs = ns / 1_000_000_000;
         let mins = secs / 60;
@@ -69,9 +110,9 @@ pub fn fmt_duration_ns(ns: u64) -> String {
 
 /// Formats per-core throughput (`MB/s/core` or `GB/s/core`) explicitly naming core count (Rule 84).
 pub fn fmt_rate_per_core(bytes: u64, ns: u64, cores: u32) -> String {
-    let c = cores.max(1) as f64;
-    let secs = (ns.max(1) as f64) / 1_000_000_000.0;
-    let mb_per_s_core = (bytes as f64 / 1_000_000.0) / secs / c;
+    let c = f64::from(cores.max(1));
+    let secs = display_number(ns.max(1)) / 1_000_000_000.0;
+    let mb_per_s_core = (display_number(bytes) / 1_000_000.0) / secs / c;
     if mb_per_s_core >= 1000.0 {
         format!("{:.2} GB/s/core ({} cores)", mb_per_s_core / 1000.0, cores.max(1))
     } else {
@@ -84,7 +125,8 @@ pub fn fmt_delta_pct(prev: u64, cur: u64) -> String {
     if prev == 0 {
         return String::from("n/a");
     }
-    let delta = ((cur as f64 - prev as f64) / prev as f64) * 100.0;
+    let baseline = display_number(prev);
+    let delta = ((display_number(cur) - baseline) / baseline) * 100.0;
     if delta >= 0.0 {
         format!("+{delta:.1}%")
     } else {
@@ -117,7 +159,9 @@ fn wrap_in(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -
     if max_cols == 0 {
         return String::new();
     }
-    let mut out = String::with_capacity(text.len() + 32);
+    let first_prefix = &*decorated(first_prefix, true);
+    let hang_prefix = &*decorated(hang_prefix, true);
+    let mut out = String::with_capacity(text.len().min(4096) + 32);
     let hang_width = columns(hang_prefix);
     let (hang_prefix, rest) = if hang_width >= max_cols {
         ("", max_cols)
@@ -150,7 +194,7 @@ fn wrap_in(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -
     } else {
         text
     };
-    styled_rows(text, first, rest, |line, _| {
+    styled_rows(&decorated(text, true), first, rest, |line, _| {
         if initial {
             out.push_str(first_prefix);
             initial = false;
@@ -175,7 +219,8 @@ impl Theme {
         Theme {
             depth: if caps.color { Depth::True } else { Depth::None },
             ground: Ground::Dark,
-            width: caps.width.map_or(88, usize::from).min(120),
+            // Some terminals report zero before the first resize. Keep notices visible.
+            width: caps.width.filter(|&cols| cols != 0).map_or(Self::PLAIN.width, usize::from).min(120),
         }
     }
 
@@ -183,9 +228,10 @@ impl Theme {
 
     /// Wraps `text` in the ANSI SGR sequence for `token`, or returns plain `text` when `Depth::None`.
     pub fn paint(&self, token: Token, text: &str) -> String {
+        let text = safe(text);
         let code = sgr(token, self.depth, self.ground);
         if code.is_empty() {
-            String::from(text)
+            text.into_owned()
         } else {
             format!("\x1b[{code}m{text}\x1b[0m")
         }
@@ -194,8 +240,8 @@ impl Theme {
     /// Renders a clean compact notice line with semantic badge + word-wrapped body.
     pub fn notice(&self, badge: &str, token: Token, body: &str) -> String {
         let prefix = format!("  {}  ", self.paint(token, badge));
-        let hang = " ".repeat(2 + visible_width(badge) + 2);
-        wrap_words(body, self.width, &prefix, &hang)
+        let hang = " ".repeat(visible_width(&prefix));
+        wrap_words(&safe(body), self.width, &prefix, &hang)
     }
 
     /// Renders a collapsible group of related items (e.g., stale cache stores) as one scannable
@@ -213,7 +259,9 @@ impl Theme {
         out.push_str(&header);
         out.push('\n');
 
-        let max_left = items.iter().map(|(l, _)| visible_width(l)).max().unwrap_or(0);
+        // A single overlong path must not add its length in spaces to every other row.
+        let max_left = items.iter().map(|(l, _)| visible_width(&safe(l)))
+            .filter(|&cols| cols <= self.width.saturating_sub(6)).max().unwrap_or(0);
         let gutter = self.paint(Token::Dim, "│");
         for (idx, (left, right)) in items.iter().enumerate() {
             let branch = if idx + 1 == items.len() && action.is_none() {
@@ -221,20 +269,21 @@ impl Theme {
             } else {
                 gutter.clone()
             };
-            let pad = max_left.saturating_sub(visible_width(left));
-            let _ = write!(
-                out,
-                "  {branch} {}{}  {}\n",
-                self.paint(Token::Path, left),
-                " ".repeat(pad),
-                self.paint(Token::Dim, right)
-            );
+            let pad = max_left.saturating_sub(visible_width(&safe(left)));
+            out.push_str("  ");
+            out.push_str(&branch);
+            out.push(' ');
+            out.push_str(&self.paint(Token::Path, left));
+            out.push_str(&" ".repeat(pad));
+            out.push_str("  ");
+            out.push_str(&self.paint(Token::Dim, right));
+            out.push('\n');
         }
         if let Some(hint) = action {
             let corner = self.paint(Token::Dim, "└");
             let first = format!("  {corner} ");
             let hang = "    ";
-            out.push_str(&wrap_words(hint, self.width, &first, hang));
+            out.push_str(&wrap_words(&safe(hint), self.width, &first, hang));
             out.push('\n');
         }
         out
@@ -255,21 +304,21 @@ impl Theme {
         if compiled > 0 {
             parts.push(format!(
                 "{} {}",
-                self.paint(Token::Number, &fmt_count(compiled as u64)),
+                self.paint(Token::Number, &fmt_count(u64::try_from(compiled).unwrap_or(u64::MAX))),
                 self.paint(Token::Dim, "compiled")
             ));
         }
         if cached > 0 || compiled == 0 {
             parts.push(format!(
                 "{} {}",
-                self.paint(Token::Cached, &fmt_count(cached as u64)),
+                self.paint(Token::Cached, &fmt_count(u64::try_from(cached).unwrap_or(u64::MAX))),
                 self.paint(Token::Dim, "cached")
             ));
         }
         if unkeyed > 0 {
             parts.push(format!(
                 "{} {}",
-                self.paint(Token::Warning, &fmt_count(unkeyed as u64)),
+                self.paint(Token::Warning, &fmt_count(u64::try_from(unkeyed).unwrap_or(u64::MAX))),
                 self.paint(Token::Dim, "unkeyed")
             ));
         }
@@ -280,28 +329,33 @@ impl Theme {
         format!("  {}", parts.join(&sep))
     }
 
+    fn cell<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.depth == Depth::None { safe(text) } else { decorated(text, false) }
+    }
+
     /// Renders an auto-aligned multi-column table (headers + rows), respecting ANSI widths.
     pub fn table(&self, headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
         let cols = headers.len();
         if cols == 0 {
             return String::new();
         }
-        let mut widths = vec![0usize; cols];
-        for (c, h) in headers.iter().enumerate() {
-            widths[c] = visible_width(h);
-        }
+        let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(&safe(h)).min(self.width)).collect();
         for row in rows {
-            for (c, cell) in row.iter().take(cols).enumerate() {
-                widths[c] = widths[c].max(visible_width(cell));
+            for (column, cell) in widths.iter_mut().zip(row) {
+                let width = visible_width(&self.cell(cell));
+                // Keep outliers whole without padding every row to their size.
+                if width <= self.width {
+                    *column = (*column).max(width);
+                }
             }
         }
         let mut out = String::new();
         out.push_str("  ");
-        for (c, h) in headers.iter().enumerate() {
+        for (c, (h, &width)) in headers.iter().zip(&widths).enumerate() {
             if c > 0 {
                 out.push_str("  ");
             }
-            let pad = widths[c].saturating_sub(visible_width(h));
+            let pad = width.saturating_sub(visible_width(&safe(h)));
             if right_align.get(c).copied().unwrap_or(false) {
                 out.push_str(&" ".repeat(pad));
                 out.push_str(&self.paint(Token::Dim, h));
@@ -312,15 +366,17 @@ impl Theme {
         }
         out.push('\n');
         let rule_len: usize = widths.iter().sum::<usize>() + (cols.saturating_sub(1)) * 2;
-        let _ = writeln!(out, "  {}", self.paint(Token::Dim, &"─".repeat(rule_len)));
+        out.push_str("  ");
+        out.push_str(&self.paint(Token::Dim, &"─".repeat(rule_len)));
+        out.push('\n');
         for row in rows {
             out.push_str("  ");
-            for c in 0..cols {
+            for (c, &width) in widths.iter().enumerate() {
                 if c > 0 {
                     out.push_str("  ");
                 }
-                let cell = row.get(c).map(String::as_str).unwrap_or("");
-                let pad = widths[c].saturating_sub(visible_width(cell));
+                let cell = &*self.cell(row.get(c).map(String::as_str).unwrap_or(""));
+                let pad = width.saturating_sub(visible_width(cell));
                 if right_align.get(c).copied().unwrap_or(false) {
                     out.push_str(&" ".repeat(pad));
                     out.push_str(cell);
@@ -356,31 +412,35 @@ impl RunRecord {
     /// Encodes this record as 56 little-endian bytes (fixed-width for O(1) slice indexing).
     pub fn to_bytes(self) -> [u8; Self::WIRE_LEN] {
         let mut b = [0u8; Self::WIRE_LEN];
-        b[0..8].copy_from_slice(&self.run_id.to_le_bytes());
-        b[8..16].copy_from_slice(&self.timestamp_unix_s.to_le_bytes());
-        b[16..24].copy_from_slice(&self.duration_ns.to_le_bytes());
-        b[24..28].copy_from_slice(&self.compiled.to_le_bytes());
-        b[28..32].copy_from_slice(&self.cached.to_le_bytes());
-        b[32..40].copy_from_slice(&self.peak_rss_bytes.to_le_bytes());
-        b[40..48].copy_from_slice(&self.bytes_processed.to_le_bytes());
-        b[48..52].copy_from_slice(&self.cores.to_le_bytes());
+        let fields = self.run_id.to_le_bytes().into_iter()
+            .chain(self.timestamp_unix_s.to_le_bytes())
+            .chain(self.duration_ns.to_le_bytes())
+            .chain(self.compiled.to_le_bytes())
+            .chain(self.cached.to_le_bytes())
+            .chain(self.peak_rss_bytes.to_le_bytes())
+            .chain(self.bytes_processed.to_le_bytes())
+            .chain(self.cores.to_le_bytes());
+        for (slot, byte) in b.iter_mut().zip(fields) {
+            *slot = byte;
+        }
         // 4 bytes reserved (0)
         b
     }
 
+    /// Decode exactly one record, including its four reserved zero bytes.
     pub fn from_bytes(b: &[u8]) -> Option<RunRecord> {
-        if b.len() < Self::WIRE_LEN {
+        if b.len() != Self::WIRE_LEN || b.get(52..)?.iter().any(|&byte| byte != 0) {
             return None;
         }
         Some(RunRecord {
-            run_id: u64::from_le_bytes(b[0..8].try_into().ok()?),
-            timestamp_unix_s: u64::from_le_bytes(b[8..16].try_into().ok()?),
-            duration_ns: u64::from_le_bytes(b[16..24].try_into().ok()?),
-            compiled: u32::from_le_bytes(b[24..28].try_into().ok()?),
-            cached: u32::from_le_bytes(b[28..32].try_into().ok()?),
-            peak_rss_bytes: u64::from_le_bytes(b[32..40].try_into().ok()?),
-            bytes_processed: u64::from_le_bytes(b[40..48].try_into().ok()?),
-            cores: u32::from_le_bytes(b[48..52].try_into().ok()?),
+            run_id: u64::from_le_bytes(b.get(0..8)?.try_into().ok()?),
+            timestamp_unix_s: u64::from_le_bytes(b.get(8..16)?.try_into().ok()?),
+            duration_ns: u64::from_le_bytes(b.get(16..24)?.try_into().ok()?),
+            compiled: u32::from_le_bytes(b.get(24..28)?.try_into().ok()?),
+            cached: u32::from_le_bytes(b.get(28..32)?.try_into().ok()?),
+            peak_rss_bytes: u64::from_le_bytes(b.get(32..40)?.try_into().ok()?),
+            bytes_processed: u64::from_le_bytes(b.get(40..48)?.try_into().ok()?),
+            cores: u32::from_le_bytes(b.get(48..52)?.try_into().ok()?),
         })
     }
 
@@ -390,7 +450,7 @@ impl RunRecord {
         if total == 0 {
             100
         } else {
-            ((u64::from(self.cached) * 100) / total) as u32
+            u32::try_from((u64::from(self.cached) * 100) / total).unwrap_or(100)
         }
     }
 }
@@ -399,17 +459,19 @@ impl RunRecord {
 pub fn render_run_history(theme: &Theme, runs: &[RunRecord]) -> String {
     let headers = ["run", "time", "delta", "cache", "rss", "rate/core"];
     let right_align = [true, true, true, true, true, true];
-    let mut rows = Vec::with_capacity(runs.len());
-    for (idx, r) in runs.iter().enumerate() {
-        let delta = if idx == 0 {
-            theme.paint(Token::Dim, "base")
-        } else {
-            let prev = runs[idx - 1].duration_ns;
+    let mut rows = Vec::with_capacity(runs.len().min(256));
+    let mut previous = None;
+    for r in runs {
+        let delta = if let Some(prev) = previous {
             let text = fmt_delta_pct(prev, r.duration_ns);
             let tok = if r.duration_ns <= prev { Token::Success } else { Token::Failure };
             theme.paint(tok, &text)
+        } else {
+            theme.paint(Token::Dim, "base")
         };
-        let cache = format!("{}% ({}/{})", r.cache_hit_pct(), r.cached, r.compiled + r.cached);
+        previous = Some(r.duration_ns);
+        let total = u64::from(r.compiled) + u64::from(r.cached);
+        let cache = format!("{}% ({}/{total})", r.cache_hit_pct(), r.cached);
         let rate = if r.bytes_processed > 0 {
             fmt_rate_per_core(r.bytes_processed, r.duration_ns, r.cores)
         } else {

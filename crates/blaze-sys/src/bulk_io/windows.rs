@@ -3,19 +3,20 @@
 use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SealedRoMap, SliceWriter,
+    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress,
+    SealedRoMap, SliceWriter,
     validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 use crate::Errno;
 use crate::windows::{
-    Handle, OwnedHandle, WinError,
+    OwnedHandle, WinError,
     foundation::{GENERIC_READ, GENERIC_WRITE},
     fs::{
         CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
         FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_data_sync, flush_file_buffers,
-        get_file_size, read_at, set_end_of_file,
+        OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_file_buffers,
+        read_at, set_end_of_file,
     },
 };
 
@@ -26,10 +27,11 @@ pub(super) fn wide_path<'a>(
     index: usize,
 ) -> Result<WideCStr<'a>, BulkError> {
     let invalid = BulkError::InvalidPath { index };
-    let path = core::str::from_utf8(path).map_err(|_| invalid)?;
-    if path.is_empty() {
-        return Err(invalid);
-    }
+    // Like an embedded NUL, malformed UTF-8 invalidates this batch entry.
+    let path = match core::str::from_utf8(path) {
+        Ok("") | Err(_) => return Err(invalid),
+        Ok(path) => path,
+    };
     let mut len = 0usize;
     for unit in path.encode_utf16() {
         if unit == 0 {
@@ -114,60 +116,30 @@ impl WindowsBulkReader<'_> {
         // SAFETY: CreateFileW returned a new, open file handle.
         let file = unsafe { OwnedHandle::from_raw(raw) };
 
-        let minimum = request.expected_len.unwrap_or(0).min(buffer.len());
+        let mut progress =
+            ReadProgress::new(buffer.len(), request.expected_len, crate::u32_to_usize(u32::MAX));
         let stats = self.stats.get_mut();
-        let mut retries = 0;
-        let mut transferred = 0usize;
-        while let Some(remaining) = buffer.get_mut(transferred..) {
-            if remaining.is_empty() {
-                break;
-            }
-            // ReadFile's byte count is a DWORD. A full DWORD is a completed window.
-            let window = remaining.len().min(u32::MAX as usize);
-            match read_at(file.handle(), transferred as u64, remaining).map_err(WinError::to_errno)
-            {
-                Ok(0) => {
-                    if transferred < minimum {
-                        return Err(BulkError::ShortIoExhausted {
-                            op: BulkOp::ReadFixed,
-                            offset: 0,
-                            transferred,
-                            expected: minimum,
-                        });
-                    }
-                    break;
+        loop {
+            match progress.next_action() {
+                ReadAction::Read { offset, len } => {
+                    let end = offset.saturating_add(len);
+                    let Some(chunk) = buffer.get_mut(offset..end) else {
+                        return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
+                    };
+                    let result = read_at(file.handle(), crate::usize_to_u64(offset), chunk)
+                        .map_err(WinError::to_errno);
+                    progress.on_read(result, stats);
                 }
-                Ok(n) => {
-                    transferred = transferred.saturating_add(n);
-                    if n == window && window < remaining.len() {
-                        continue;
-                    }
-                    if request.expected_len.is_none() && n < remaining.len() {
-                        break;
-                    }
-                    if transferred >= minimum && request.expected_len.is_some() {
-                        break;
-                    }
-                    if n == remaining.len() {
-                        break;
-                    }
+                ReadAction::ProbeCap { offset } => {
+                    let mut probe = [0u8; 1];
+                    let result = read_at(file.handle(), offset, &mut probe)
+                        .map_err(WinError::to_errno);
+                    progress.on_probe(result, stats);
                 }
-                Err(Errno::Intr | Errno::Again) => {}
-                Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Error(err) => return Err(err),
             }
-            let expected = request.expected_len.map_or(buffer.len(), |_| minimum);
-            retry(stats, &mut retries, BulkOp::ReadFixed, 0, transferred, expected)?;
         }
-        let truncated = transferred == request.max_bytes
-            && match request.expected_len {
-                Some(len) => len > request.max_bytes,
-                None => {
-                    get_file_size(file.handle()).map_err(|error| os_error(BulkOp::Stat, error))?
-                        > request.max_bytes as u64
-                }
-            };
-        stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-        Ok(BatchReadOutcome { bytes_read: transferred, truncated })
     }
 }
 
@@ -269,7 +241,7 @@ fn open_output(
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn prepare_len(bytes: u64) -> Result<(), BulkError> {
-    if bytes > i64::MAX as u64 {
+    if bytes > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
         return Err(BulkError::InvalidArg {
             op: BulkOp::Preallocate,
             what: "file length exceeds Windows file size limit",
@@ -296,8 +268,8 @@ fn write_all(
             break;
         }
         // The disjoint-slice validators check the end offset before any write.
-        let at = offset.wrapping_add(transferred as u64);
-        let window = remaining.len().min(u32::MAX as usize);
+        let at = offset.wrapping_add(crate::usize_to_u64(transferred));
+        let window = remaining.len().min(crate::u32_to_usize(u32::MAX));
         match io.write_at(at, remaining).map_err(WinError::to_errno) {
             Ok(0) => {
                 return Err(BulkError::ShortIoExhausted {
@@ -336,8 +308,8 @@ impl WindowsSliceWriter<'_> {
     #[blaze::noalloc]
     pub fn read_positioned_slice(&self, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
         let expected = dst.len();
-        let end = offset.checked_add(expected as u64);
-        if end.is_none_or(|end| end > i64::MAX as u64) {
+        let end = offset.checked_add(crate::usize_to_u64(expected));
+        if !matches!(end, Some(end) if end <= u64::from_ne_bytes(i64::MAX.to_ne_bytes())) {
             return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
         }
         if dst.is_empty() {
@@ -348,12 +320,18 @@ impl WindowsSliceWriter<'_> {
         let mut retries = 0;
         let mut transferred = 0;
         while transferred < expected {
-            let remaining = &mut dst[transferred..];
-            let window = remaining.len().min(u32::MAX as usize);
-            match io.read_at(offset + transferred as u64, remaining).map_err(WinError::to_errno) {
+            let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
+                op: BulkOp::ReadFixed,
+                what: "output read position exceeds buffer",
+            })?;
+            let window = remaining.len().min(crate::u32_to_usize(u32::MAX));
+            match io.read_at(offset + crate::usize_to_u64(transferred), remaining).map_err(WinError::to_errno) {
                 Ok(0) => return Err(BulkError::ShortIoExhausted {
                     op: BulkOp::ReadFixed, offset, transferred, expected,
                 }),
+                Ok(n) if n > window => {
+                    return Err(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow });
+                }
                 Ok(n) => {
                     transferred += n;
                     if n == window {
@@ -411,7 +389,9 @@ impl SliceWriter for WindowsSliceWriter<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn sync_data(&mut self) -> Result<(), BulkError> {
-        flush_data_sync(self.file.handle()).map_err(|error| os_error(BulkOp::SyncData, error))
+        // This handle is overlapped. A native flush could return STATUS_PENDING and
+        // retain the wrapper's stack IO_STATUS_BLOCK. Win32 waits for completion.
+        flush_file_buffers(self.file.handle()).map_err(|error| os_error(BulkOp::SyncData, error))
     }
 
     #[blaze::noalloc]
@@ -498,7 +478,7 @@ pub(super) fn read_host_file_chunked(
     .map_err(|error| os_error(BulkOp::Open, error))?;
     // SAFETY: `create_file` returned a new owned file handle.
     let file = unsafe { OwnedHandle::from_raw(raw) };
-    read_chunks(pool, stats, on_chunk, u32::MAX as usize, |buf, offset| {
+    read_chunks(pool, stats, on_chunk, crate::u32_to_usize(u32::MAX), |buf, offset| {
         read_at(file.handle(), offset, buf).map_err(WinError::to_errno)
     })
 }

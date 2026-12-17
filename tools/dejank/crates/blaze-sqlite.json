@@ -1,0 +1,116 @@
+{
+  "crate": "blaze-sqlite",
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "lane": "H480",
+      "severity": "P1",
+      "summary": "Bound SQLite SQL and payload sizes and prepare schema changes before opening a transaction",
+      "mechanism": "Limit SQL to 16 MiB and aggregate text and blob bytes to 64 MiB per binding set or result row. Account for replaced bindings and failed resets, validate file targets and page sizes, and prepare the complete DDL script before BEGIN with a static rollback command for execution failures.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/driver.rs"
+      ]
+    },
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P0",
+      "summary": "Prevent nested BEGIN from rolling back caller transactions, invalidate stale bindings on failed rebind, distinguish SQLITE_NOMEM from empty text/blob, and isolate FFI unsafe ops",
+      "mechanism": "Guarded transaction rollback ownership so failed nested BEGIN does not abort outer transactions, cleared stale parameter bindings on rebind errors, checked sqlite3_errcode for SQLITE_NOMEM on zero-length text/blob reads, and narrowed unsafe FFI blocks.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/driver.rs",
+        "crates/blaze-sqlite/src/tests/refine.rs"
+      ]
+    },
+    {
+      "pr": 3935,
+      "lane": "H75",
+      "severity": "P1",
+      "summary": "Disable legacy SQLite double-quoted string fallback in DML and DDL so missing quoted identifiers fail cleanly",
+      "mechanism": "Configured SQLITE_DBCONFIG_DQS_DML and SQLITE_DBCONFIG_DQS_DDL to 0 via sqlite3_db_config on connection open so double-quoted identifiers match blaze-sql and PostgreSQL semantics rather than silently degrading to string literals.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/driver.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Harden SQLite FFI unsafe slice bounds, pre-allocations, error formatting, and schema lookup",
+      "mechanism": "Audited every unsafe FFI block in lib.rs, added slice-length validation, bounded error formatting and initial reservations, indexed schema table lookup, preserved reset diagnostics, and enabled explicit allocator_api feature gate.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Order pragma_table_xinfo by cid so positional schema verification follows declared column order.",
+      "files": ["crates/blaze-sqlite/src/lib.rs"]
+    },
+    {
+      "lane": "H260",
+      "summary": "Reject NUL in statement text before SQLite can apply prepare-time pragmas. Use map_or for Stage-0 numbered parameter validation.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H288",
+      "summary": "Replace three C string literals with checked CStr constants.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Remove panic paths from fixed C strings and cap initial allocations for metadata and copied text.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Expand the private Debug macro into a depth-bounded match and handle 14 formatting Results. No blaze-own or blaze-std dependency. Static review only.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/refine.rs"
+      ]
+    },
+    {
+      "lane": "H410",
+      "summary": "Text::push_str now returns Result<(), TryReserveError>. Propagate failures through fmt::Write and Connection::create, and reserve the full NUL-terminated buffer fallibly before copying bytes. Error::Buffer retains the reservation failure and operation for direct appends and C buffers.",
+      "files": ["crates/blaze-sqlite/src/lib.rs"]
+    },
+    {
+      "lane": "H447",
+      "summary": "Replaced test casts with blaze_int::idx and checked placeholder numbers. Static #4279 review found both Connection::create appends and fmt::Write handle Text::push_str failures. No external SQLite callers found. Edition blockers are the external libsqlite3-sys C dependency, std in production and tests, and impl Deref for Text. The FFI retains its unsafe opt-in.",
+      "files": [
+        "crates/blaze-sqlite/src/tests/driver.rs",
+        "crates/blaze-sqlite/src/tests/injection.rs",
+        "crates/blaze-sqlite/src/tests/refine.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained C SQLite driver aligned with blaze-sql dialect and binding contracts; single-crate and cross-crate tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "Numbered placeholders, list expansion, missing and out-of-range bindings, failed-rebind invalidation, reset clearing, nullable storage checks, and explicit-length binding verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
+    "Double-quoted string literal fallback (DQS_DML/DQS_DDL) is disabled on open so quoted identifier resolution cannot silently fall back to string literals (#3935).",
+    "Wave-3 H188 audit verified all unsafe FFI invariants, bounded allocations/formatting, and eliminated quadratic schema lookup (#4066).",
+    "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. Text reads validate UTF-8, NaN binds fail explicitly, and SQLite receives infinities, signed zero and i64::MIN directly.",
+    "H260 static review only. Bound text remains length-delimited. Added regressions for pragma side effects and nested savepoints surviving a failed schema creation. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no remaining listed traps.",
+    "H330 static audit of all six rules. SQLite FFI retains explicit NUL termination and length checks. No builds or tests ran.",
+    "H410 static audit found no external SQLite caller, macro_rules!, production panic!, unwrap(), expect(), unchecked input indexing or legacy blaze_own containers. Text, Statement, Error::Rollback and heap helpers use std strings, vectors and boxes. The manifest has no blaze-own dependency and was outside this lane. Test push_str calls use std::String."
+  ]
+}

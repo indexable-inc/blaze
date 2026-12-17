@@ -21,12 +21,11 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
     path::{Path, PathBuf},
 };
 
 use blaze_own::{Alloc, DropWith};
-use blaze_surface::ItemDetail;
+use blaze_surface::{ItemDetail, Range};
 use blaze_zir::{Bodies, Edition, Extensions};
 
 /// Zero-cost policy seam (rule 78) enabling planted-bug controls in `blaze-sim` DSTs.
@@ -76,11 +75,16 @@ impl ShrinkTarget {
         }
     }
 
-    pub(crate) fn matches<P: ShrinkPolicy, F>(&self, verdict: &OracleVerdict<F>) -> bool {
-        if !verdict.reproduced {
+    fn accepts<P: ShrinkPolicy, F>(
+        &self,
+        verdict: &OracleVerdict<F>,
+        active_deps: &[String],
+    ) -> bool {
+        if !verdict.reproduced || verdict.valid_rust == Some(false) {
             return false;
         }
-        if self.require_valid_rust && verdict.valid_rust != Some(true) {
+        // Dependency pruning can make a previously uncheckable crate standalone.
+        if self.require_valid_rust && active_deps.is_empty() && verdict.valid_rust.is_none() {
             return false;
         }
         if P::ALLOW_DIFFERENT_FAILURE_FINGERPRINT {
@@ -150,6 +154,23 @@ pub(crate) struct ReproHeaderMeta {
     pub(crate) transitive_blocked: usize,
 }
 
+/// Corpus-specific replay metadata. Smith's differential repros have no manifest or stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReproReplay<'a> {
+    pub(crate) stage: &'a str,
+    pub(crate) edition: &'a str,
+    pub(crate) target: &'a str,
+}
+
+impl ReproReplay<'_> {
+    pub(super) fn header(self, comment: &str) -> String {
+        format!(
+            "{comment} stage: {}\n{comment} edition: {}\n{comment} target: {}\n\n",
+            self.stage, self.edition, self.target,
+        )
+    }
+}
+
 /// Extracted `ZIR` item span metadata used by Perses passes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ZirSpanItem {
@@ -217,47 +238,33 @@ pub(crate) fn extract_zir_items_with(
     let mut file_attrs = Vec::new();
     {
         let outline = zir.view().outline();
+        let span = |range: Range| -> Option<(usize, usize)> {
+            let Ok(start) = usize::try_from(range.start) else { return None };
+            let Ok(end) = usize::try_from(range.end) else { return None };
+            source.get(start..end)?;
+            Some((start, end))
+        };
         for attr in outline.file_attrs() {
-            let s = attr.range.start as usize;
-            let e = attr.range.end as usize;
-            if valid_span(source, s, e) {
-                file_attrs.push((s, e));
+            if let Some(bounds) = span(attr.range) {
+                file_attrs.push(bounds);
             }
         }
         let surface: Vec<_> = outline.surface_items().collect();
         for entry in &surface {
             let item = &entry.item;
-            let start = item.range.start as usize;
-            let end = item.range.end as usize;
-            if !valid_span(source, start, end) {
+            let Some((start, end)) = span(item.range) else {
                 continue;
-            }
-            let sig_abs = item.in_file(item.signature);
-            let sig = {
-                let ss = sig_abs.start as usize;
-                let se = sig_abs.end as usize;
-                if valid_span(source, ss, se) { (ss, se) } else { (start, end) }
             };
-            let body = item.body.and_then(|rel| {
-                let abs = item.in_file(rel);
-                let bs = abs.start as usize;
-                let be = abs.end as usize;
-                valid_span(source, bs, be).then_some((bs, be))
-            });
+            let item_span = |rel| item.checked_in_file(rel).and_then(span);
+            let sig = item_span(item.signature).unwrap_or((start, end));
+            let body = item.body.and_then(item_span);
             let parent_range = item.parent.and_then(|parent_idx| {
-                surface.get(parent_idx.at()).and_then(|p| {
-                    let ps = p.item.range.start as usize;
-                    let pe = p.item.range.end as usize;
-                    valid_span(source, ps, pe).then_some((ps, pe))
-                })
+                surface.get(parent_idx.at()).and_then(|p| span(p.item.range))
             });
             let mut attr_spans = Vec::new();
             for attr in outline.attrs(item) {
-                let abs = item.in_file(attr.range);
-                let as_ = abs.start as usize;
-                let ae = abs.end as usize;
-                if valid_span(source, as_, ae) {
-                    attr_spans.push((as_, ae));
+                if let Some(bounds) = item_span(attr.range) {
+                    attr_spans.push(bounds);
                 }
             }
             let is_fn = matches!(item.detail, ItemDetail::Fn { .. });
@@ -301,13 +308,6 @@ pub(crate) fn zir_top_level_item_count_with(
     items.iter().filter(|it| it.is_top_level).count()
 }
 
-fn valid_span(source: &str, start: usize, end: usize) -> bool {
-    start <= end
-        && end <= source.len()
-        && source.is_char_boundary(start)
-        && source.is_char_boundary(end)
-}
-
 /// Removes sorted non-overlapping byte spans from `source`.
 fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
     if spans.is_empty() {
@@ -315,43 +315,35 @@ fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
     }
     let mut sorted = spans.to_vec();
     sorted.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
-    for (s, e) in sorted {
-        if s >= e || !valid_span(source, s, e) {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-            continue;
-        }
-        merged.push((s, e));
-    }
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0usize;
-    for (s, e) in merged {
-        if s > cursor {
-            out.push_str(&source[cursor..s]);
+    for (s, e) in sorted {
+        if s >= e || source.get(s..e).is_none() {
+            continue;
         }
-        cursor = e;
+        // Sorted spans can overlap. Emit only the gap before the next deletion.
+        if let Some(gap) = source.get(cursor..s) {
+            out.push_str(gap);
+        }
+        cursor = cursor.max(e);
     }
-    if cursor < source.len() {
-        out.push_str(&source[cursor..]);
+    if let Some(tail) = source.get(cursor..) {
+        out.push_str(tail);
     }
     out
 }
 
-/// Replaces one byte span `[start..end]` with `replacement`.
-fn replace_span(source: &str, start: usize, end: usize, replacement: &str) -> String {
-    if !valid_span(source, start, end) {
-        return source.to_owned();
+/// Only propose valid, strictly shrinking replacements so a retry always progresses.
+fn replace_span(source: &str, start: usize, end: usize, replacement: &str) -> Option<String> {
+    let removed = source.get(start..end)?;
+    if replacement.len() >= removed.len() {
+        return None;
     }
-    let mut out = String::with_capacity(source.len() - (end - start) + replacement.len());
-    out.push_str(&source[..start]);
+    let mut out = String::with_capacity(source.len());
+    out.push_str(source.get(..start)?);
     out.push_str(replacement);
-    out.push_str(&source[end..]);
-    out
+    out.push_str(source.get(end..)?);
+    Some(out)
 }
 
 /// Generic Zeller `ddmin` over an indexed list of items `0..len`: finds a minimal subset of indices
@@ -361,43 +353,22 @@ where
     F: FnMut(&[usize]) -> bool,
 {
     let mut active: Vec<usize> = (0..len).collect();
-    if active.len() <= 1 {
-        return active;
-    }
     let mut n = 2usize;
     while active.len() >= 2 {
-        let chunk_size = active.len().div_ceil(n);
-        let mut reduced = false;
-
+        let chunk_size = 1 + (active.len() - 1) / n;
         // First try keeping only one chunk (fast binary jump down).
-        for chunk_idx in 0..n {
-            let start = chunk_idx * chunk_size;
-            if start >= active.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(active.len());
-            let subset = &active[start..end];
-            if subset.len() < active.len() && test_keep(subset) {
-                active = subset.to_vec();
-                n = 2;
-                reduced = true;
-                break;
-            }
-        }
-        if reduced {
+        if let Some(subset) = active.chunks(chunk_size).find(|chunk| test_keep(chunk)) {
+            active = subset.to_vec();
+            n = 2;
             continue;
         }
 
         // Next try deleting each chunk (complement).
-        for chunk_idx in 0..n {
-            let start = chunk_idx * chunk_size;
-            if start >= active.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(active.len());
-            let mut complement = Vec::with_capacity(active.len() - (end - start));
-            complement.extend_from_slice(&active[..start]);
-            complement.extend_from_slice(&active[end..]);
+        let mut reduced = false;
+        for start in (0..active.len()).step_by(chunk_size) {
+            let end = start.saturating_add(chunk_size).min(active.len());
+            let complement: Vec<_> =
+                active.iter().take(start).chain(active.iter().skip(end)).copied().collect();
             if complement.len() < active.len() && test_keep(&complement) {
                 active = complement;
                 n = (n - 1).max(2);
@@ -409,7 +380,7 @@ where
             if n >= active.len() {
                 break;
             }
-            n = (n * 2).min(active.len());
+            n = n.saturating_mul(2).min(active.len());
         }
     }
     // Check if even the empty set still reproduces.
@@ -472,8 +443,8 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
 ) -> ShrinkReport<O::FailKind> {
     let extensions = target.extensions;
     let orig_source = files.get(entry_file).cloned().unwrap_or_default();
-    let original_bytes = files.values().map(String::len).sum();
-    let original_lines = files.values().map(|s| s.lines().count()).sum();
+    let original_bytes = files.values().map(String::len).fold(0usize, usize::saturating_add);
+    let original_lines = files.values().map(|s| s.lines().count()).fold(0usize, usize::saturating_add);
     let original_items = zir_top_level_item_count_with(&orig_source, extensions, alloc);
 
     let mut cur_files = files.clone();
@@ -482,13 +453,13 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     let mut syntax_rejected = 0usize;
 
     let initial = oracle.test_crate(&cur_files, &cur_deps);
-    oracle_calls += 1;
+    oracle_calls = oracle_calls.saturating_add(1);
     let mut last_cluster_id = initial.cluster_id.clone();
     let mut last_fail_kind = initial.fail_kind.clone();
     let mut last_elapsed_ms = initial.elapsed_ms;
     let mut last_fuel_used = initial.fuel_used;
     let mut last_peak_rss_kb = initial.peak_rss_kb;
-    if !target.matches::<P, _>(&initial) {
+    if !target.accepts::<P, _>(&initial, &cur_deps) {
         return ShrinkReport {
             entry_file: entry_file.to_owned(),
             files: cur_files,
@@ -521,15 +492,16 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
      -> bool {
         if check_entry_syntax
             && !P::ALLOW_DIFFERENT_FAILURE_FINGERPRINT
-            && let Some(src) = cand_files.get(entry_file)
-            && !zir_is_syntactically_valid_with(src, extensions, alloc)
+            && !cand_files.get(entry_file).is_some_and(|src| {
+                zir_is_syntactically_valid_with(src, extensions, alloc)
+            })
         {
-            syntax_rejected += 1;
+            syntax_rejected = syntax_rejected.saturating_add(1);
             return false;
         }
         let verdict = oracle.test_crate(cand_files, cand_deps);
-        oracle_calls += 1;
-        if target.matches::<P, _>(&verdict) {
+        oracle_calls = oracle_calls.saturating_add(1);
+        if target.accepts::<P, _>(&verdict, cand_deps) {
             last_cluster_id = verdict.cluster_id;
             last_fail_kind = verdict.fail_kind;
             last_elapsed_ms = verdict.elapsed_ms;
@@ -583,8 +555,8 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
     pass4_cleanup(&mut cur_files, entry_file, &cur_deps, extensions, alloc, &mut try_crate);
 
     let final_source = cur_files.get(entry_file).cloned().unwrap_or_default();
-    let minimized_bytes = cur_files.values().map(String::len).sum();
-    let minimized_lines = cur_files.values().map(|s| s.lines().count()).sum();
+    let minimized_bytes = cur_files.values().map(String::len).fold(0usize, usize::saturating_add);
+    let minimized_lines = cur_files.values().map(|s| s.lines().count()).fold(0usize, usize::saturating_add);
     let minimized_items = zir_top_level_item_count_with(&final_source, extensions, alloc);
 
     ShrinkReport {
@@ -656,41 +628,36 @@ fn pass1_prune_files_and_deps<F>(
     let non_entry: Vec<String> =
         cur_files.keys().filter(|k| k.as_str() != entry_file).cloned().collect();
     if !non_entry.is_empty() {
-        let kept = ddmin_indices(non_entry.len(), |keep_idx| {
+        let select_files = |keep_idx: &[usize]| {
             let mut cand = BTreeMap::new();
             if let Some(entry_src) = cur_files.get(entry_file) {
                 cand.insert(entry_file.to_owned(), entry_src.clone());
             }
             for &idx in keep_idx {
-                let key = &non_entry[idx];
-                if let Some(val) = cur_files.get(key) {
-                    cand.insert(key.clone(), val.clone());
-                }
+                let key = non_entry.get(idx)?;
+                cand.insert(key.clone(), cur_files.get(key)?.clone());
             }
-            try_crate(&cand, cur_deps, false)
+            Some(cand)
+        };
+        let kept = ddmin_indices(non_entry.len(), |keep_idx| {
+            select_files(keep_idx).is_some_and(|cand| try_crate(&cand, cur_deps, false))
         });
-        let mut next_files = BTreeMap::new();
-        if let Some(entry_src) = cur_files.get(entry_file) {
-            next_files.insert(entry_file.to_owned(), entry_src.clone());
+        if let Some(next_files) = select_files(&kept) {
+            *cur_files = next_files;
         }
-        for idx in kept {
-            let key = &non_entry[idx];
-            if let Some(val) = cur_files.get(key) {
-                next_files.insert(key.clone(), val.clone());
-            }
-        }
-        *cur_files = next_files;
     }
 
     // 1b. Binary-search active dependencies.
     if !cur_deps.is_empty() {
-        let orig_deps = cur_deps.clone();
-        let kept = ddmin_indices(orig_deps.len(), |keep_idx| {
-            let cand_deps: Vec<String> =
-                keep_idx.iter().map(|&idx| orig_deps[idx].clone()).collect();
-            try_crate(cur_files, &cand_deps, false)
+        let select_deps = |keep_idx: &[usize]| {
+            keep_idx.iter().map(|&idx| cur_deps.get(idx).cloned()).collect::<Option<Vec<_>>>()
+        };
+        let kept = ddmin_indices(cur_deps.len(), |keep_idx| {
+            select_deps(keep_idx).is_some_and(|deps| try_crate(cur_files, &deps, false))
         });
-        *cur_deps = kept.into_iter().map(|idx| orig_deps[idx].clone()).collect();
+        if let Some(deps) = select_deps(&kept) {
+            *cur_deps = deps;
+        }
     }
 
     // 1c. Inline surviving local `mod foo;` files into `mod foo { ... }` inside entry_file.
@@ -756,15 +723,7 @@ fn pass2_zir_item_ddmin<F>(
         }
         let orig_len = top_spans.len();
         let kept = ddmin_indices(orig_len, |keep_idx| {
-            let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-            let mut k = 0usize;
-            for (i, &span) in top_spans.iter().enumerate() {
-                if k < keep_idx.len() && keep_idx[k] == i {
-                    k += 1;
-                } else {
-                    drop_spans.push(span);
-                }
-            }
+            let drop_spans = complement_spans(&top_spans, keep_idx);
             let candidate_src = excise_spans(&src, &drop_spans);
             let mut cand_files = cur_files.clone();
             cand_files.insert(entry_file.to_owned(), candidate_src);
@@ -773,15 +732,7 @@ fn pass2_zir_item_ddmin<F>(
         if kept.len() == orig_len {
             break;
         }
-        let mut drop_spans = Vec::new();
-        let mut k = 0usize;
-        for (i, &span) in top_spans.iter().enumerate() {
-            if k < kept.len() && kept[k] == i {
-                k += 1;
-            } else {
-                drop_spans.push(span);
-            }
-        }
+        let drop_spans = complement_spans(&top_spans, &kept);
         cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
     }
 
@@ -795,10 +746,9 @@ fn pass2_zir_item_ddmin<F>(
         let (fresh_items, _) = extract_zir_items_with(&cur_src, extensions, alloc);
         let containers: Vec<(usize, usize)> =
             fresh_items.iter().filter(|it| it.is_container).map(|it| (it.start, it.end)).collect();
-        if container_idx >= containers.len() {
+        let Some(&container_range) = containers.get(container_idx) else {
             break;
-        }
-        let container_range = containers[container_idx];
+        };
         let child_spans: Vec<(usize, usize)> = fresh_items
             .iter()
             .filter(|it| it.parent_range == Some(container_range))
@@ -807,30 +757,14 @@ fn pass2_zir_item_ddmin<F>(
         if child_spans.len() >= 2 {
             let orig_len = child_spans.len();
             let kept = ddmin_indices(orig_len, |keep_idx| {
-                let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                let mut k = 0usize;
-                for (i, &span) in child_spans.iter().enumerate() {
-                    if k < keep_idx.len() && keep_idx[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&child_spans, keep_idx);
                 let candidate_src = excise_spans(&cur_src, &drop_spans);
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), candidate_src);
                 try_crate(&cand_files, cur_deps, true)
             });
             if kept.len() < orig_len {
-                let mut drop_spans = Vec::new();
-                let mut k = 0usize;
-                for (i, &span) in child_spans.iter().enumerate() {
-                    if k < kept.len() && kept[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&child_spans, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&cur_src, &drop_spans));
             }
         }
@@ -860,19 +794,17 @@ fn pass3_body_hollowing_and_stmts<F>(
         let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let fn_bodies: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
-        if fn_index >= fn_bodies.len() {
+        let Some(&(bs, be)) = fn_bodies.get(fn_index) else {
             break;
-        }
-        let (bs, be) = fn_bodies[fn_index];
-        let body_text = &src[bs..be];
+        };
+        let Some(body_text) = src.get(bs..be) else { break };
         let trimmed = body_text.trim();
         let mut hollowed = false;
         if trimmed != "{ loop {} }" && trimmed != "{ todo!() }" && trimmed != "{}" {
             for replacement in ["{ loop {} }", "{ todo!() }", "{}"] {
-                if replacement.len() >= body_text.len() {
+                let Some(cand_src) = replace_span(&src, bs, be, replacement) else {
                     continue;
-                }
-                let cand_src = replace_span(&src, bs, be, replacement);
+                };
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src.clone());
                 if try_crate(&cand_files, cur_deps, true) {
@@ -888,30 +820,14 @@ fn pass3_body_hollowing_and_stmts<F>(
             if stmt_spans.len() >= 2 {
                 let orig_len = stmt_spans.len();
                 let kept = ddmin_indices(orig_len, |keep_idx| {
-                    let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                    let mut k = 0usize;
-                    for (i, &span) in stmt_spans.iter().enumerate() {
-                        if k < keep_idx.len() && keep_idx[k] == i {
-                            k += 1;
-                        } else {
-                            drop_spans.push(span);
-                        }
-                    }
+                    let drop_spans = complement_spans(&stmt_spans, keep_idx);
                     let cand_src = excise_spans(&src, &drop_spans);
                     let mut cand_files = cur_files.clone();
                     cand_files.insert(entry_file.to_owned(), cand_src);
                     try_crate(&cand_files, cur_deps, true)
                 });
                 if kept.len() < orig_len {
-                    let mut drop_spans = Vec::new();
-                    let mut k = 0usize;
-                    for (i, &span) in stmt_spans.iter().enumerate() {
-                        if k < kept.len() && kept[k] == i {
-                            k += 1;
-                        } else {
-                            drop_spans.push(span);
-                        }
-                    }
+                    let drop_spans = complement_spans(&stmt_spans, &kept);
                     cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
                 }
             }
@@ -947,11 +863,10 @@ where
         let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let fn_bodies: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_fn).filter_map(|it| it.body).collect();
-        if fn_index >= fn_bodies.len() {
+        let Some(&(bs, be)) = fn_bodies.get(fn_index) else {
             break;
-        }
-        let (bs, be) = fn_bodies[fn_index];
-        let trimmed = src[bs..be].trim();
+        };
+        let Some(trimmed) = src.get(bs..be).map(str::trim) else { break };
         if trimmed != "{ loop {} }" && trimmed != "{ todo!() }" && trimmed != "{}" {
             let arm_spans = super::slicer::match_arm_spans(&src, bs, be, extensions, alloc);
             if !arm_spans.is_empty() {
@@ -966,7 +881,7 @@ where
                 if kept.len() < orig_len {
                     let drop_spans = complement_spans(&arm_spans, &kept);
                     cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
-                    reductions += orig_len - kept.len();
+                    reductions = reductions.saturating_add(orig_len - kept.len());
                 }
             }
         }
@@ -997,22 +912,19 @@ where
                 break;
             };
             let spans = super::slicer::rhs_expr_spans(&cur_src, fbs, fbe, extensions, alloc);
-            if expr_idx >= spans.len() {
+            let Some(&(es, ee)) = spans.get(expr_idx) else {
                 break;
-            }
-            let (es, ee) = spans[expr_idx];
-            let expr_len = ee.saturating_sub(es);
+            };
             let mut simplified = false;
             for replacement in ["0", "Default::default()", "todo!()", "loop {}"] {
-                if replacement.len() >= expr_len {
+                let Some(cand_src) = replace_span(&cur_src, es, ee, replacement) else {
                     continue;
-                }
-                let cand_src = replace_span(&cur_src, es, ee, replacement);
+                };
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src.clone());
                 if try_crate(&cand_files, cur_deps, true) {
                     cur_files.insert(entry_file.to_owned(), cand_src);
-                    reductions += 1;
+                    reductions = reductions.saturating_add(1);
                     simplified = true;
                     break;
                 }
@@ -1036,10 +948,9 @@ where
             .filter(|it| it.is_struct)
             .filter_map(|it| it.body)
             .collect();
-        if struct_idx >= structs.len() {
+        let Some(&(ss, se)) = structs.get(struct_idx) else {
             break;
-        }
-        let (ss, se) = structs[struct_idx];
+        };
         let field_spans = super::slicer::struct_field_spans(&src, ss, se, extensions, alloc);
         if !field_spans.is_empty() {
             let orig_len = field_spans.len();
@@ -1053,7 +964,7 @@ where
             if kept.len() < orig_len {
                 let drop_spans = complement_spans(&field_spans, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
-                reductions += orig_len - kept.len();
+                reductions = reductions.saturating_add(orig_len - kept.len());
             }
         }
         struct_idx += 1;
@@ -1068,10 +979,9 @@ where
         let (items, _) = extract_zir_items_with(&src, extensions, alloc);
         let top_sigs: Vec<(usize, usize)> =
             items.iter().filter(|it| it.is_top_level).map(|it| it.sig).collect();
-        if item_idx >= top_sigs.len() {
+        let Some(&(ss, se)) = top_sigs.get(item_idx) else {
             break;
-        }
-        let (ss, se) = top_sigs[item_idx];
+        };
         if let Some((angle_span, param_spans)) =
             super::slicer::generic_param_spans(&src, ss, se, extensions, alloc)
         {
@@ -1081,7 +991,7 @@ where
             cand_files.insert(entry_file.to_owned(), drop_all.clone());
             if try_crate(&cand_files, cur_deps, true) {
                 cur_files.insert(entry_file.to_owned(), drop_all);
-                reductions += param_spans.len();
+                reductions = reductions.saturating_add(param_spans.len());
             } else if param_spans.len() >= 2 {
                 let orig_len = param_spans.len();
                 let kept = ddmin_indices(orig_len, |keep_idx| {
@@ -1103,7 +1013,7 @@ where
                         excise_spans(&src, &drop_spans)
                     };
                     cur_files.insert(entry_file.to_owned(), next_src);
-                    reductions += orig_len - kept.len();
+                    reductions = reductions.saturating_add(orig_len - kept.len());
                 }
             }
         }
@@ -1114,10 +1024,10 @@ where
 }
 
 fn complement_spans(spans: &[(usize, usize)], keep_idx: &[usize]) -> Vec<(usize, usize)> {
-    let mut drop_spans = Vec::with_capacity(spans.len().saturating_sub(keep_idx.len()));
+    let mut drop_spans = Vec::new();
     let mut k = 0usize;
     for (i, &span) in spans.iter().enumerate() {
-        if k < keep_idx.len() && keep_idx[k] == i {
+        if keep_idx.get(k) == Some(&i) {
             k += 1;
         } else {
             drop_spans.push(span);
@@ -1130,15 +1040,18 @@ fn complement_spans(spans: &[(usize, usize)], keep_idx: &[usize]) -> Vec<(usize,
 /// byte ranges in `source` (respecting strings, char literals, line/block comments, and nesting).
 fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> Vec<(usize, usize)> {
     let bytes = source.as_bytes();
-    if body_start + 2 >= body_end
-        || body_end > bytes.len()
-        || bytes[body_start] != b'{'
-        || bytes[body_end - 1] != b'}'
-    {
+    let Some(body) = bytes.get(body_start..body_end) else {
+        return Vec::new();
+    };
+    if body.len() <= 2 || body.first() != Some(&b'{') || body.last() != Some(&b'}') {
         return Vec::new();
     }
     let inner_start = body_start + 1;
     let inner_end = body_end - 1;
+    // Keep absolute source offsets, but exclude the closing brace from lookahead.
+    let Some(bytes) = bytes.get(..inner_end) else {
+        return Vec::new();
+    };
     let mut spans = Vec::new();
     let mut i = inner_start;
     let mut stmt_start = inner_start;
@@ -1146,25 +1059,25 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
 
-    while i < inner_end {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         // Line comment.
-        if b == b'/' && i + 1 < inner_end && bytes[i + 1] == b'/' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < inner_end && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&byte| byte != b'\n') {
                 i += 1;
             }
             continue;
         }
         // Block comment (nested).
-        if b == b'/' && i + 1 < inner_end && bytes[i + 1] == b'*' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut comment_depth = 1usize;
-            while i + 1 < inner_end && comment_depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            while comment_depth > 0 {
+                let Some(pair) = bytes.get(i..i + 2) else { break };
+                if pair == b"/*" {
                     comment_depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                } else if pair == b"*/" {
                     comment_depth -= 1;
                     i += 2;
                 } else {
@@ -1176,10 +1089,10 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
         // String literal.
         if b == b'"' {
             i += 1;
-            while i < inner_end {
-                if bytes[i] == b'\\' {
+            while let Some(&byte) = bytes.get(i) {
+                if byte == b'\\' {
                     i = (i + 2).min(inner_end);
-                } else if bytes[i] == b'"' {
+                } else if byte == b'"' {
                     i += 1;
                     break;
                 } else {
@@ -1198,7 +1111,7 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
                 brace_depth = brace_depth.saturating_sub(1);
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
                     let end = i + 1;
-                    if !source[stmt_start..end].trim().is_empty() {
+                    if source.get(stmt_start..end).is_some_and(|stmt| !stmt.trim().is_empty()) {
                         spans.push((stmt_start, end));
                     }
                     stmt_start = end;
@@ -1206,7 +1119,7 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
             }
             b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                 let end = i + 1;
-                if !source[stmt_start..end].trim().is_empty() {
+                if source.get(stmt_start..end).is_some_and(|stmt| !stmt.trim().is_empty()) {
                     spans.push((stmt_start, end));
                 }
                 stmt_start = end;
@@ -1215,7 +1128,7 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
         }
         i += 1;
     }
-    if stmt_start < inner_end && !source[stmt_start..inner_end].trim().is_empty() {
+    if stmt_start < inner_end && source.get(stmt_start..inner_end).is_some_and(|stmt| !stmt.trim().is_empty()) {
         spans.push((stmt_start, inner_end));
     }
     spans
@@ -1254,30 +1167,14 @@ fn pass4_cleanup<F>(
             // Fall back to ddmin over attributes.
             let orig_len = all_attrs.len();
             let kept = ddmin_indices(orig_len, |keep_idx| {
-                let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                let mut k = 0usize;
-                for (i, &span) in all_attrs.iter().enumerate() {
-                    if k < keep_idx.len() && keep_idx[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&all_attrs, keep_idx);
                 let cand_src = excise_spans(&src, &drop_spans);
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src);
                 try_crate(&cand_files, cur_deps, true)
             });
             if kept.len() < orig_len {
-                let mut drop_spans = Vec::new();
-                let mut k = 0usize;
-                for (i, &span) in all_attrs.iter().enumerate() {
-                    if k < kept.len() && kept[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&all_attrs, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
             }
         }
@@ -1291,30 +1188,14 @@ fn pass4_cleanup<F>(
         if !use_spans.is_empty() {
             let orig_len = use_spans.len();
             let kept = ddmin_indices(orig_len, |keep_idx| {
-                let mut drop_spans = Vec::with_capacity(orig_len - keep_idx.len());
-                let mut k = 0usize;
-                for (i, &span) in use_spans.iter().enumerate() {
-                    if k < keep_idx.len() && keep_idx[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&use_spans, keep_idx);
                 let cand_src = excise_spans(&src, &drop_spans);
                 let mut cand_files = cur_files.clone();
                 cand_files.insert(entry_file.to_owned(), cand_src);
                 try_crate(&cand_files, cur_deps, true)
             });
             if kept.len() < orig_len {
-                let mut drop_spans = Vec::new();
-                let mut k = 0usize;
-                for (i, &span) in use_spans.iter().enumerate() {
-                    if k < kept.len() && kept[k] == i {
-                        k += 1;
-                    } else {
-                        drop_spans.push(span);
-                    }
-                }
+                let drop_spans = complement_spans(&use_spans, &kept);
                 cur_files.insert(entry_file.to_owned(), excise_spans(&src, &drop_spans));
             }
         }
@@ -1360,25 +1241,22 @@ fn compact_lines(source: &str) -> String {
 
 /// Formats a standalone minimized `.rs` repro file with a provenance & shrink-ratio header.
 pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHeaderMeta) -> String {
-    let mut out = String::new();
-    drop(writeln!(out, "//! Minimized corpus regression repro"));
-    drop(writeln!(out, "//! original_crate: {}", meta.original_crate));
-    drop(writeln!(
-        out,
-        "//! cluster_id: {} (final: {})",
+    let mut out = format!(
+        "//! Minimized corpus regression repro\n\
+         //! original_crate: {}\n\
+         //! cluster_id: {} (final: {})\n\
+         //! fail_layer: {}\n\
+         //! fail_kind: {}\n\
+         //! blast_radius: {} (direct={}, blocked={})\n\
+         //! shrink_ratio: {} -> {} lines, {} -> {} bytes ({} -> {} ZIR items, {}% reduction, {} oracle calls, {} syntax rejected, pass0_1hop={}, pass3c_edits={}, last={}ms/{}fuel/{}KiB)\n\n",
+        meta.original_crate,
         meta.cluster_id,
         report.final_cluster_id.as_deref().unwrap_or(&report.cluster_id),
-    ));
-    drop(writeln!(out, "//! fail_layer: {}", meta.fail_layer));
-    drop(writeln!(out, "//! fail_kind: {}", meta.fail_kind_tag));
-    drop(writeln!(
-        out,
-        "//! blast_radius: {} (direct={}, blocked={})",
-        meta.blast_radius, meta.direct_failures, meta.transitive_blocked
-    ));
-    drop(writeln!(
-        out,
-        "//! shrink_ratio: {} -> {} lines, {} -> {} bytes ({} -> {} ZIR items, {}% reduction, {} oracle calls, {} syntax rejected, pass0_1hop={}, pass3c_edits={}, last={}ms/{}fuel/{}KiB)",
+        meta.fail_layer,
+        meta.fail_kind_tag,
+        meta.blast_radius,
+        meta.direct_failures,
+        meta.transitive_blocked,
         report.original_lines,
         report.minimized_lines,
         report.original_bytes,
@@ -1393,8 +1271,7 @@ pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHe
         report.last_elapsed_ms,
         report.last_fuel_used,
         report.last_peak_rss_kb,
-    ));
-    out.push('\n');
+    );
     out.push_str(report.source.trim_start_matches('\n'));
     if !out.ends_with('\n') {
         out.push('\n');
@@ -1402,40 +1279,185 @@ pub(crate) fn format_minimized_repro<F>(report: &ShrinkReport<F>, meta: &ReproHe
     out
 }
 
-/// Persists a winning minimized repro under `<repro_dir>/<cluster_id>.rs` when standalone
-/// (single file, zero dependencies), or under `<repro_dir>/<cluster_id>/` preserving `Cargo.toml`
-/// and all surviving source files when multiple files or dependencies remain required.
+// Standalone replay synthesizes a package with a new name and version, and
+// writes only src/lib.rs or src/main.rs. Preserve other paths and manifest settings.
+fn standalone_replay<F>(report: &ShrinkReport<F>, manifest: &str, replay: ReproReplay<'_>) -> bool {
+    matches!((report.entry_file.as_str(), replay.target), ("src/lib.rs", "lib") | ("src/main.rs", "bin"))
+        && !report.source.contains("CARGO_")
+        && manifest.lines().all(|raw| {
+            let line = raw.split('#').next().unwrap_or_default().trim();
+            line.is_empty() || line == "[package]" || line.split_once('=').is_some_and(|(key, _)| {
+                matches!(key.trim().trim_matches(['"', '\'']), "name" | "version" | "edition")
+            })
+        })
+}
+
+/// Save a standalone repro as `<cluster_id>.rs`, otherwise preserve the project tree.
 pub(crate) fn write_minimized_repro<F>(
     repro_dir: &Path,
     report: &ShrinkReport<F>,
     meta: &ReproHeaderMeta,
-    filtered_manifest: Option<&str>,
+    project: Option<(&str, ReproReplay<'_>)>,
 ) -> Result<PathBuf, String> {
+    let cluster = Path::new(&meta.cluster_id);
+    if cluster.file_name() != Some(cluster.as_os_str()) {
+        return Err(format!("invalid repro cluster ID {:?}", meta.cluster_id));
+    }
     std::fs::create_dir_all(repro_dir)
         .map_err(|e| format!("create repro dir {}: {e}", repro_dir.display()))?;
-    let entry_contents = format_minimized_repro(report, meta);
-    if report.files.len() == 1 && report.active_deps.is_empty() {
-        let path = repro_dir.join(format!("{}.rs", meta.cluster_id));
-        std::fs::write(&path, entry_contents)
+    let mut entry_contents = format_minimized_repro(report, meta);
+    if let Some((_, replay)) = project {
+        entry_contents.insert_str(0, &replay.header("//"));
+    }
+    let path = repro_dir.join(format!("{}.rs", meta.cluster_id));
+    let dir = repro_dir.join(cluster);
+    // Both formats replace each other. Hold one lock through stale-artifact
+    // removal, including early returns. File::drop releases the lock. Keep the
+    // sidecar so queued and new writers always lock the same inode.
+    let lock_path = repro_dir.join(format!(".{}.publish.lock", meta.cluster_id));
+    let publication = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open repro lock {}: {e}", lock_path.display()))?;
+    publication.lock().map_err(|e| format!("lock repro {}: {e}", lock_path.display()))?;
+    let remove_tree = || match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove stale repro tree {}: {e}", dir.display())),
+    };
+    if report.files.len() == 1 && report.active_deps.is_empty()
+        && project.is_none_or(|(manifest, replay)| standalone_replay(report, manifest, replay))
+    {
+        super::atomic::write(&path, entry_contents.as_bytes())
             .map_err(|e| format!("write minimized repro {}: {e}", path.display()))?;
+        remove_tree()?;
         return Ok(path);
     }
-    let dir = repro_dir.join(&meta.cluster_id);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("create multi-file repro dir {}: {e}", dir.display()))?;
-    if let Some(manifest) = filtered_manifest {
-        std::fs::write(dir.join("Cargo.toml"), manifest)
-            .map_err(|e| format!("write repro Cargo.toml in {}: {e}", dir.display()))?;
-    }
-    for (rel, content) in &report.files {
-        let dest = dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    // Reject existing symlinks before descending into any archive-derived subdirectory.
+    let ensure_dir = |path: &Path| -> Result<(), String> {
+        match std::fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = std::fs::symlink_metadata(path)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if !metadata.is_dir() {
+                    return Err(format!("expected a repro directory at {}", path.display()));
+                }
+                Ok(())
+            }
+            Err(e) => Err(format!("create {}: {e}", path.display())),
         }
-        let body = if rel == &report.entry_file { entry_contents.as_str() } else { content.as_str() };
-        std::fs::write(&dest, body)
-            .map_err(|e| format!("write repro file {}: {e}", dest.display()))?;
+    };
+    // Validate every path before replacing the previous tree. Reusing it could
+    // silently retain modules or a manifest pruned by this run.
+    for rel in report.files.keys() {
+        if rel.is_empty()
+            || !Path::new(rel).components().all(|p| matches!(p, std::path::Component::Normal(_)))
+        {
+            return Err(format!("invalid repro file path {rel:?}"));
+        }
     }
-    Ok(dir)
+    let staging = repro_dir.join(format!(".{}.publish", meta.cluster_id));
+    replace_repro_tree(&dir, &staging, |tree| {
+        if let Some((manifest, replay)) = project {
+            let manifest = replay.header("#") + manifest;
+            super::atomic::write(&tree.join("Cargo.toml"), manifest.as_bytes())
+                .map_err(|e| format!("write repro Cargo.toml in {}: {e}", tree.display()))?;
+        }
+        for (rel, content) in &report.files {
+            let mut dest = tree.to_path_buf();
+            let mut parts = Path::new(rel).iter().peekable();
+            while let Some(part) = parts.next() {
+                dest.push(part);
+                if parts.peek().is_some() {
+                    ensure_dir(&dest)?;
+                }
+            }
+            let body = if rel == &report.entry_file { &entry_contents } else { content };
+            super::atomic::write(&dest, body.as_bytes())
+                .map_err(|e| format!("write repro file {}: {e}", dest.display()))?;
+        }
+        Ok(())
+    })?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+        Err(e) => Err(format!("remove stale repro file {}: {e}", path.display())),
+    }
+}
+
+/// Exclusively claim a sibling so both renames stay on one filesystem and a
+/// previous interrupted publication (possibly holding the only backup) is never reused.
+fn replace_repro_tree(
+    dir: &Path,
+    staging: &Path,
+    populate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::{fs, io::ErrorKind};
+
+    fs::create_dir(staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
+    let tree = staging.join("new");
+    let backup = staging.join("old");
+    let prepare = || {
+        fs::create_dir(&tree).map_err(|e| format!("create {}: {e}", tree.display()))?;
+        populate(&tree)?;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => fs::rename(dir, &backup)
+                .map(|()| Some(backup))
+                .map_err(|e| format!("back up {}: {e}", dir.display())),
+            Ok(_) => Err(format!("expected a repro directory at {}", dir.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("stat {}: {e}", dir.display())),
+        }
+    };
+    let result = match prepare() {
+        Err(e) => Err(e),
+        Ok(previous) => match fs::rename(&tree, dir) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let error = format!("publish {}: {e}", dir.display());
+                if let Some(old) = previous
+                    && let Err(restore) = fs::rename(&old, dir)
+                {
+                    // Keep the backup for manual recovery.
+                    return Err(format!("{error}; restore from {} failed: {restore}", old.display()));
+                }
+                Err(error)
+            }
+        },
+    };
+    if let Err(e) = fs::remove_dir_all(staging) {
+        let cleanup = format!("clean up {}: {e}", staging.display());
+        return Err(match result {
+            Ok(()) => cleanup,
+            Err(error) => format!("{error}; {cleanup}"),
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn failed_repro_publication_preserves_previous_tree() -> std::io::Result<()> {
+    let tmp = blaze_script::TempDir::new("repro-publication-")?;
+    let dir = tmp.path().join("fixture");
+    let staging = tmp.path().join(".fixture.publish");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("lib.rs"), "original")?;
+    let failed = replace_repro_tree(&dir, &staging, |tree| {
+        std::fs::write(tree.join("lib.rs"), "partial").map_err(|e| e.to_string())?;
+        Err("injected write failure".to_owned())
+    });
+    assert_eq!(failed, Err("injected write failure".to_owned()));
+    assert_eq!(std::fs::read_to_string(dir.join("lib.rs"))?, "original");
+    // Remove the staged directory immediately before rename to force rollback.
+    let failed = replace_repro_tree(&dir, &staging, |tree| {
+        std::fs::remove_dir(tree).map_err(|e| e.to_string())
+    });
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read_to_string(dir.join("lib.rs"))?, "original");
+    assert!(!staging.exists());
+    Ok(())
 }

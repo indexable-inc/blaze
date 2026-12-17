@@ -12,8 +12,9 @@
 
 use blaze_lir::{AtomicRmw, Flags, IntCond, Op, Ordering, Ty, builder::MemAttrs, func::BlockKind};
 
+use crate::test_support::must_ok;
 use crate::{
-    EmitError, Isa, Os,
+    EmitError, Isa,
     pass::WIDE_OFF,
     tests::{emitted_for, one, run},
 };
@@ -32,8 +33,8 @@ fn wide() -> MemAttrs {
 struct Cell16(u128);
 
 /// A `u128` as its two words, low first: what AAPCS64 passes in an `x` pair.
-const fn split(v: u128) -> (u64, u64) {
-    (v as u64, (v >> 64) as u64)
+fn split(v: u128) -> (u64, u64) {
+    (crate::tests::low_u64(v), must_ok(u64::try_from(v >> 64)))
 }
 
 /// What `rmw` stores, of `old` and `v`.
@@ -46,8 +47,8 @@ fn apply(rmw: AtomicRmw, old: u128, v: u128) -> u128 {
         AtomicRmw::Nand => !(old & v),
         AtomicRmw::Or => old | v,
         AtomicRmw::Xor => old ^ v,
-        AtomicRmw::Max => (old as i128).max(v as i128) as u128,
-        AtomicRmw::Min => (old as i128).min(v as i128) as u128,
+        AtomicRmw::Max => old.cast_signed().max(v.cast_signed()).cast_unsigned(),
+        AtomicRmw::Min => old.cast_signed().min(v.cast_signed()).cast_unsigned(),
         AtomicRmw::Umax => old.max(v),
         AtomicRmw::Umin => old.min(v),
     }
@@ -57,7 +58,7 @@ fn apply(rmw: AtomicRmw, old: u128, v: u128) -> u128 {
 const VALUES: [u128; 7] = [
     0,
     1,
-    u64::MAX as u128,
+    (1u128 << 64) - 1,
     1 << 64,
     (1 << 127) | 5,
     u128::MAX,
@@ -79,9 +80,10 @@ fn wide_loads_and_stores_run() {
         let exec = run::place(&code, |_| unreachable!("no literal word"));
         // SAFETY: an emitted C function of a pointer returning an `i128` in x0:x1 (AAPCS64
         // C.9), mapped while `exec` lives; the pointer is a live 16-aligned cell.
-        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(*mut Cell16) -> u128>(exec.code_address() as usize) };
+        let f = unsafe { exec.as_fn::<unsafe extern "C" fn(*mut Cell16) -> u128>() };
         let mut cell = Cell16(0x1111_2222_3333_4444_5555_6666_7777_8888);
-        assert_eq!(f(&mut cell), 0x1111_2222_3333_4444_5555_6666_7777_8888, "a {ordering:?} load of i128");
+        // SAFETY: the exclusive load loop can write back to this aligned cell.
+        assert_eq!(unsafe { f(&mut cell) }, 0x1111_2222_3333_4444_5555_6666_7777_8888, "a {ordering:?} load of i128");
         assert_eq!(cell.0, 0x1111_2222_3333_4444_5555_6666_7777_8888, "a load leaves the cell as it was");
     }
     for ordering in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
@@ -92,10 +94,11 @@ fn wide_loads_and_stores_run() {
         let code = emitted_for(store.view(), &[], isa(true)).unwrap_or_else(|e| panic!("an i128 store emits: {e}"));
         println!("atomic_store i128 {ordering:?}: {} bytes", code.bytes.len());
         let exec = run::place(&code, |_| unreachable!("no literal word"));
-        // SAFETY: an emitted C function of a pointer (x0) and an `i128` (x2:x3, AAPCS64 C.8).
-        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(*mut Cell16, u128) -> u64>(exec.code_address() as usize) };
+        // SAFETY: the C store takes a pointer and u128 (x1:x2 on macOS, x2:x3 on Linux).
+        let f = unsafe { exec.as_fn::<unsafe extern "C" fn(*mut Cell16, u128) -> u64>() };
         let mut cells = [Cell16(u128::MAX), Cell16(u128::MAX), Cell16(u128::MAX)];
-        f(&mut cells[1], 0xaaaa_bbbb_cccc_dddd_0000_1111_2222_3333);
+        // SAFETY: the middle cell is exclusively borrowed and 16-aligned.
+        unsafe { f(&mut cells[1], 0xaaaa_bbbb_cccc_dddd_0000_1111_2222_3333) };
         assert_eq!(cells[1].0, 0xaaaa_bbbb_cccc_dddd_0000_1111_2222_3333, "a {ordering:?} store of i128: both halves");
         assert_eq!((cells[0].0, cells[2].0), (u128::MAX, u128::MAX), "a {ordering:?} store of i128: nothing beside it");
     }
@@ -115,13 +118,13 @@ fn every_wide_rmw_kind_stores_what_rust_computes() {
                 });
                 let code = emitted_for(func.view(), &[], isa(lse)).unwrap_or_else(|e| panic!("{rmw:?} {ordering:?}: {e}"));
                 let exec = run::place(&code, |_| unreachable!("no literal word"));
-                // SAFETY: an emitted C function of a pointer (x0) and an `i128` (x2:x3)
-                // returning an `i128` (x0:x1); the pointer is a live 16-aligned cell.
-                let f = unsafe { std::mem::transmute::<usize, extern "C" fn(*mut Cell16, u128) -> u128>(exec.code_address() as usize) };
+                // SAFETY: the live C fixture takes a pointer and u128 and returns u128.
+                let f = unsafe { exec.as_fn::<unsafe extern "C" fn(*mut Cell16, u128) -> u128>() };
                 for old in VALUES {
                     for v in VALUES {
                         let mut cell = Cell16(old);
-                        let got = f(&mut cell, v);
+                        // SAFETY: the entire aligned cell is available for read and write.
+                        let got = unsafe { f(&mut cell, v) };
                         let what = format!("{rmw:?} {ordering:?} lse {lse}: old {old:#x}, operand {v:#x}");
                         assert_eq!(got, old, "{what}: the returned old value");
                         assert_eq!(cell.0, apply(rmw, old, v), "{what}: the stored value");
@@ -171,6 +174,10 @@ fn wide_cmpxchg_compares_both_halves() {
             let flags = Flags::NONE.with_ordering(success).with_failure(failure);
             let func = exchanger(flags);
             let code = emitted_for(func.view(), &[], isa(lse)).unwrap_or_else(|e| panic!("an i128 cmpxchg emits: {e}"));
+            // Still exercise emission on ARMv8.0, but CASP requires FEAT_LSE.
+            if lse && !crate::atomic_tests::host_lse() {
+                continue;
+            }
             if i == 0 {
                 println!("cmpxchg i128 lse {lse}: {} bytes", code.bytes.len());
             }
@@ -178,12 +185,13 @@ fn wide_cmpxchg_compares_both_halves() {
             // SAFETY: an emitted C function of two pointers (x0, x1) and two `i128`s (x2:x3,
             // x4:x5) returning an `i128` (x0:x1); both pointers are live and aligned.
             let f = unsafe {
-                std::mem::transmute::<usize, extern "C" fn(*mut Cell16, *mut u64, u128, u128) -> u128>(exec.code_address() as usize)
+                exec.as_fn::<unsafe extern "C" fn(*mut Cell16, *mut u64, u128, u128) -> u128>()
             };
             for (expected, new, ok, what) in cases {
                 let mut cell = Cell16(old);
                 let mut flag = 0xffu64;
-                let got = f(&mut cell, &mut flag, expected, new);
+                // SAFETY: both outputs are disjoint, aligned and exclusively borrowed.
+                let got = unsafe { f(&mut cell, &mut flag, expected, new) };
                 let what = format!("{success:?}/{failure:?} lse {lse}: {what}");
                 assert_eq!(got, old, "{what}: the old value");
                 assert_eq!(flag, u64::from(ok), "{what}: the flag");
@@ -227,19 +235,18 @@ fn two_threads_racing_wide_fetch_adds_cross_the_carry() {
             let func = wide_adder(ordering);
             let code = emitted_for(func.view(), &[], isa(lse)).unwrap_or_else(|e| panic!("the i128 adder emits: {e}"));
             let exec = run::place(&code, |_| unreachable!("no literal word"));
-            let entry = exec.code_address() as usize;
             let mut counter = Cell16((1u128 << 64) - u128::from(N));
-            let at = &mut counter as *mut Cell16 as usize;
+            let at = std::sync::atomic::AtomicPtr::new(&raw mut counter);
+            // SAFETY: the C adder and its 16-aligned counter outlive both workers.
+            // Only the emitted exclusive loops access the counter until both join.
+            let f = unsafe { exec.as_fn::<unsafe extern "C" fn(*mut Cell16, u64) -> u64>() };
             let gate = std::sync::Barrier::new(2);
             std::thread::scope(|s| {
                 for _ in 0..2 {
                     s.spawn(|| {
-                        // SAFETY: an emitted C function of a pointer and a count; the pointer is
-                        // `counter`, alive until the scope ends, written only by the emitted
-                        // exclusive loop and read after the scope.
-                        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(usize, u64) -> u64>(entry) };
                         gate.wait();
-                        f(at, N);
+                        // SAFETY: the pointer stays fixed and both workers use 128-bit atomics.
+                        unsafe { f(at.load(std::sync::atomic::Ordering::Relaxed), N) };
                     });
                 }
             });
@@ -272,7 +279,8 @@ fn the_wide_path_off_refuses_by_name() {
             }),
         ),
     ];
-    WIDE_OFF.with(|off| off.set(true));
+    let previous = WIDE_OFF.with(|off| off.replace(true));
+    let _restore = blaze_own::LinearGuard::new(previous, |saved| WIDE_OFF.with(|off| off.set(saved)));
     for (op, func) in funcs.iter() {
         for lse in [true, false] {
             let got = emitted_for(func.view(), &[], isa(lse)).map(|_| ());
@@ -284,6 +292,5 @@ fn the_wide_path_off_refuses_by_name() {
     }
     let cmpxchg = exchanger(Flags::NONE.with_ordering(Ordering::SeqCst).with_failure(Ordering::SeqCst));
     let got = emitted_for(cmpxchg.view(), &[], isa(true)).map(|_| ());
-    WIDE_OFF.with(|off| off.set(false));
     assert!(matches!(got, Err(EmitError::Unsupported { op: Op::Cmpxchg, why, .. }) if why == OLD), "cmpxchg with the wide path off: {got:?}");
 }

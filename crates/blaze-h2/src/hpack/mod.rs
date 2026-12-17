@@ -24,6 +24,18 @@ pub use decoder::{Decoded, Decoder};
 pub use encoder::{Encoder, Strings};
 pub use int::{get_int, put_int};
 
+/// Local memory ceiling per dynamic table, independent of peer SETTINGS.
+pub(crate) const MAX_TABLE_SIZE: u32 = 64 << 10;
+
+/// Local caps independent of the configured list budget, using section 4.1 sizes.
+pub(crate) const MAX_FIELD_SIZE: u64 = 64 << 10;
+pub(crate) const MAX_FIELDS: usize = 256;
+
+fn low_byte(value: impl Into<u64>) -> u8 {
+    let [low, ..] = value.into().to_le_bytes();
+    low
+}
+
 /// Why a field block could not be decoded: a COMPRESSION_ERROR (RFC 9113 section 4.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HpackFault {
@@ -34,6 +46,8 @@ pub enum HpackFault {
     /// An integer past 2^32 - 1, or with more continuation bytes than one that fits (section
     /// 5.1: "implementations MUST limit").
     IntegerOverflow,
+    /// A decoded value does not fit the destination type.
+    Conversion(core::num::TryFromIntError),
     /// The block ended inside a representation.
     Truncated,
     /// A Huffman string holding the EOS symbol (section 5.2).
@@ -61,6 +75,7 @@ impl fmt::Display for HpackFault {
                 write!(f, "index {index} past the {entries} entries (RFC 7541 section 2.3.3)")
             }
             HpackFault::IntegerOverflow => f.write_str("an integer past 2^32 - 1 (RFC 7541 section 5.1)"),
+            HpackFault::Conversion(error) => write!(f, "HPACK integer conversion: {error}"),
             HpackFault::Truncated => f.write_str("the block ends inside a representation (RFC 7541 section 6)"),
             HpackFault::HuffmanEos => f.write_str("a Huffman string holds EOS (RFC 7541 section 5.2)"),
             HpackFault::HuffmanPadding => f.write_str("a Huffman string's padding is not 0 to 7 one bits (RFC 7541 section 5.2)"),

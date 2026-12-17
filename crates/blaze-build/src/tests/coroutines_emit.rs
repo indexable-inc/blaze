@@ -32,8 +32,10 @@
 //! `Pending` the host stores `Unresumed` back over the tag, which is what such a suspend
 //! leaves; the oracle (three polls, `twice()` called once) must then fail.
 
+use crate::tests::fixture_ok;
 use core::cell::{Cell, RefCell};
-use std::{alloc::Global, println, thread_local, vec::Vec as StdVec};
+use alloc::{alloc::Global, vec::Vec as StdVec};
+use std::{println, thread_local};
 
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, RefKind, SlotKind};
@@ -131,6 +133,7 @@ thread_local! {
 
 /// `D`'s `Drop::drop(&mut self)` on the host: counts one drop of a LIVE `D` (its `x` is 5: a
 /// `D` whose bytes the state did not keep fails here).
+#[expect(unsafe_code, reason = "inspect the live value passed to drop glue")]
 extern "C" fn host_drop_d(p: *const u64) {
     // SAFETY: the glue passes the D's address, a live u64 (its `x`).
     assert_eq!(unsafe { p.read() }, 5, "a drop of a value that is not a live D");
@@ -138,6 +141,7 @@ extern "C" fn host_drop_d(p: *const u64) {
 }
 
 /// `mk_d()`: `D { x: 5 }` through the result pointer (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "initialize the drop fixture in the return slot")]
 extern "C" fn host_mk_d(out: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one D.
     unsafe { out.write(5) };
@@ -150,6 +154,7 @@ extern "C" fn host_consume_d(p: *const u64) {
 }
 
 /// `mk_big()`: writes a 32-byte `Copy` `Big { 10, 10, 10, 10 }` through the result pointer.
+#[expect(unsafe_code, reason = "write the four-word fixture into the return slot")]
 extern "C" fn host_mk_big(out: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one `Big` (four u64s).
     unsafe {
@@ -160,6 +165,7 @@ extern "C" fn host_mk_big(out: *mut u64) {
 }
 
 /// `sum_big(b: Big) -> u64`: reads a `Big` passed by address and returns the sum of its four fields.
+#[expect(unsafe_code, reason = "sum the four words passed by pointer")]
 extern "C" fn host_sum_big(p: *const u64) -> u64 {
     // SAFETY: `p` points to a live `Big` (four u64s).
     unsafe { p.read() + p.add(1).read() + p.add(2).read() + p.add(3).read() }
@@ -167,6 +173,7 @@ extern "C" fn host_sum_big(p: *const u64) -> u64 {
 
 /// `tag_plus(t: Tag, n: u64) -> u64`: reads a 1-byte unit enum `Tag` passed by address and returns
 /// `discriminant * 10 + n`.
+#[expect(unsafe_code, reason = "read the fixture tag through the argument pointer")]
 extern "C" fn host_tag_plus(p: *const u8, n: u64) -> u64 {
     // SAFETY: `p` points to a live 1-byte `Tag` enum discriminant.
     u64::from(unsafe { p.read() }) * 10 + n
@@ -181,6 +188,7 @@ extern "C" fn host_zst_fut() {
 
 /// `<ZstFut as Future>::poll(self: Pin<&mut ZstFut>, cx) -> Poll<u64>`: verifies the dangling
 /// pointer is non-null, returns `Pending` once, then `Ready(77)`.
+#[expect(unsafe_code, reason = "write the zero-sized future poll result using the fixture ABI")]
 extern "C" fn host_poll_zst_fut(out: *mut u8, pin: *const *mut u8, _cx: *mut u8) {
     let l = POLL.with(Cell::get);
     // SAFETY: `pin` is the caller's `Pin<&mut ZstFut>`, holding a non-null dangling pointer;
@@ -201,6 +209,7 @@ extern "C" fn host_poll_zst_fut(out: *mut u8, pin: *const *mut u8, _cx: *mut u8)
 
 /// `twice()`: a `Twice` whose two words are both 2 (so no field order matters here: the
 /// builder never reads them, the host's `poll` takes word 0 as `left`, word 1 as `value`).
+#[expect(unsafe_code, reason = "initialize the future in the return slot")]
 extern "C" fn host_twice(out: *mut u64) {
     MADE.with(|m| m.set(m.get() + 1));
     // SAFETY: `out` is the caller's result slot of one `Twice`, two u64s.
@@ -214,6 +223,7 @@ extern "C" fn host_twice(out: *mut u64) {
 ///
 /// # Safety
 /// `out` is a `Poll<u64>`'s memory, writable.
+#[expect(unsafe_code, reason = "write the tag at the supplied poll layout offset")]
 unsafe fn write_tag(out: *mut u8, l: PollLayout, value: u64) {
     // SAFETY: the tag's `tag_bytes` (at most 8) lie inside the `Poll` at `tag_at`.
     unsafe { core::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), out.add(l.tag_at), l.tag_bytes) };
@@ -223,6 +233,7 @@ unsafe fn write_tag(out: *mut u8, l: PollLayout, value: u64) {
 ///
 /// # Safety
 /// `out` is a `Poll<u64>`'s memory, written.
+#[expect(unsafe_code, reason = "read the tag at the supplied poll layout offset")]
 unsafe fn read_tag(out: *const u8, l: PollLayout) -> u64 {
     let mut bytes = [0u8; 8];
     // SAFETY: as `write_tag`.
@@ -232,6 +243,7 @@ unsafe fn read_tag(out: *const u8, l: PollLayout) -> u64 {
 
 /// `<Twice as Future>::poll(self: Pin<&mut Twice>, cx) -> Poll<u64>`: `Pending` while `left`
 /// is not 0 (counting it down), then `Ready(value)`.
+#[expect(unsafe_code, reason = "update the pinned future and write its poll result")]
 extern "C" fn host_poll_twice(out: *mut u8, pin: *const *mut u64, _cx: *mut u8) {
     let l = POLL.with(Cell::get);
     // SAFETY: `pin` is the caller's `Pin<&mut Twice>`, one pointer to a live `Twice` (two
@@ -252,6 +264,7 @@ extern "C" fn host_poll_twice(out: *mut u8, pin: *const *mut u64, _cx: *mut u8) 
 /// The executor: polls the future at `state` through `poll` (`Future::poll` at the coroutine)
 /// as [`SCRIPT`] says, then drops it through `drop_state` (`drop_in_place` at the coroutine).
 /// Returns the `Ready` value, or `u64::MAX` when it never was ready.
+#[expect(unsafe_code, reason = "drive mapped poll and drop entries using the fixture state layout")]
 extern "C" fn host_drive(state: *mut u8, poll: usize, drop_state: usize) -> u64 {
     // SAFETY: `main` passes the addresses of the two emitted, mapped functions, whose
     // parameters are these: (result pointer, the address of a `Pin`, a context) and (state).
@@ -283,7 +296,7 @@ extern "C" fn host_drive(state: *mut u8, poll: usize, drop_state: usize) -> u64 
                 // SAFETY: the state's tag is `bytes` bytes at `at` (its `StateShape`).
                 unsafe { core::ptr::write_bytes(state.add(at), 0, bytes) };
             }
-            _ => {}
+            Script::Complete | Script::CancelAfter(_) | Script::TagNotAdvanced => {}
         }
     }
     drop_state(state);
@@ -463,10 +476,7 @@ impl LayoutFacts for FxAdts<'_> {
                 .ok_or(BuildError::Projection { trait_, name });
         }
         if name == Name::of("Output") && (trait_ == self.w.into_future_tr || trait_ == self.w.future) {
-            return ground
-                .intern(PNode::Uint(UintTy::U64))
-                .map(crate::NormStep::Reduced)
-                .map_err(|_| BuildError::Malformed { what: "the ground table is full" });
+            return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
         }
         Err(BuildError::Projection { trait_, name })
     }
@@ -523,10 +533,7 @@ impl Adts for FxAdts<'_> {
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        Ok(match ground.view().node(ty) {
-            Ok(PNode::Adt(k, _)) if k == self.w.d => Some(self.w.drop_d),
-            _ => None,
-        })
+        Ok(matches!(ground.view().node(ty), Ok(PNode::Adt(k, _)) if k == self.w.d).then_some(self.w.drop_d))
     }
 
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
@@ -666,18 +673,26 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     };
     let views: StdVec<_> = progs.iter().map(|p| p.b.view(p.item, p.root)).collect();
     let checked: StdVec<_> = views.iter().map(|view| check(view)).collect();
+    let mut execs: StdVec<blaze_typeck::CheckedExecBody<'_>> = StdVec::with_capacity(views.len());
+    for (view, facts) in views.iter().zip(checked.iter()) {
+        execs.push(crate::exec_body(view, facts, Alloc::global())?);
+    }
     let mut table = PortableTys::new_in(Alloc::global());
     let mut rows = StdVec::new();
-    for ((p, view), c) in progs.iter().zip(views.iter()).zip(checked.iter()) {
-        let s = w.fx.sig_of(p.item).expect("the fn's signature");
+    for (i, p) in progs.iter().enumerate() {
+        let Some(s) = w.fx.sig_of(p.item) else {
+            panic!("the fn's signature");
+        };
         // The root (the fn's own block) first: `opaque_hidden` takes an owner's first row as its
         // fn's future. A body may hold more `async` blocks, nested in the root.
-        let mut blocks: StdVec<(u32, ExprId)> = crate::coroutines_in(view).collect();
-        let root_at = blocks.iter().position(|c| c.1 == p.root).expect("the body's root is its async block");
+        let mut blocks: StdVec<(u32, ExprId)> = crate::coroutines_in(&execs[i]).collect();
+        let Some(root_at) = blocks.iter().position(|c| c.1 == p.root) else {
+            panic!("the body's root is its async block");
+        };
         let root = blocks.remove(root_at);
         blocks.insert(0, root);
         for &(ordinal, _) in blocks.iter() {
-            let (env, output) = crate::coroutine_facts(view, c, ordinal, s.parent_count + s.own_count, &mut table, Alloc::global())
+            let (env, output) = crate::coroutine_facts(&execs[i], ordinal, s.parent_count + s.own_count, &mut table, Alloc::global())
                 .unwrap_or_else(|e| panic!("coroutine {ordinal}'s facts: {e}"));
             rows.push((p.item, ordinal, env, output));
         }
@@ -685,26 +700,32 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     let states = RefCell::new(StdVec::new());
     let adts = FxAdts { w, progs, rows: &rows, table: table.view(), states: &states };
     let mut ground = PortableTys::new_in(Alloc::global());
-    let none = ground.intern_list(&[]).expect("the empty list");
-    let u64g = ground.intern(PNode::Uint(UintTy::U64)).expect("u64");
+    let none = fixture_ok(ground.intern_list(&[]), "the empty list");
+    let u64g = fixture_ok(ground.intern(PNode::Uint(UintTy::U64)), "u64");
 
     // `Poll<u64>` as the builder lays it out, for the host.
-    let poll_args = ground.intern_list(&[u64g]).expect("a list");
-    let poll_u64 = ground.intern(PNode::Adt(w.poll, poll_args)).expect("`Poll<u64>`");
+    let poll_args = fixture_ok(ground.intern_list(&[u64g]), "a list");
+    let poll_u64 = fixture_ok(ground.intern(PNode::Adt(w.poll, poll_args)), "`Poll<u64>`");
     let mut ls = Layouts::new_in(Global);
     let id = ls
         .of(poll_u64, &mut LayoutCx { ground: &mut ground, facts: &adts, scratch: Alloc::global() })
         .unwrap_or_else(|e| panic!("`Poll<u64>` has no layout: {e}"));
-    let ready = ls.tag_write(id, 0).expect("`Poll<u64>` stores a tag for `Ready`");
-    let pending = ls.tag_write(id, 1).expect("`Poll<u64>` stores a tag for `Pending`");
-    let payload = ls.variant(id, 0).and_then(|v| ls.field_offset(v, 0)).expect("`Ready`'s field has an offset");
+    let Some(ready) = ls.tag_write(id, 0) else {
+        panic!("`Poll<u64>` stores a tag for `Ready`");
+    };
+    let Some(pending) = ls.tag_write(id, 1) else {
+        panic!("`Poll<u64>` stores a tag for `Pending`");
+    };
+    let Some(payload) = ls.variant(id, 0).and_then(|v| ls.field_offset(v, 0)) else {
+        panic!("`Ready`'s field has an offset");
+    };
     POLL.with(|p| {
         p.set(PollLayout {
-            tag_at: ready.offset as usize,
+            tag_at: fixture_ok(usize::try_from(ready.offset), "fixture offset"),
             tag_bytes: 1usize << ready.scalar.prim.align(),
-            ready: ready.value as u64,
-            pending: pending.value as u64,
-            payload_at: payload as usize,
+            ready: fixture_ok(u64::try_from(ready.value), "Poll tag"),
+            pending: fixture_ok(u64::try_from(pending.value), "Poll tag"),
+            payload_at: fixture_ok(usize::try_from(payload), "fixture offset"),
         })
     });
 
@@ -712,34 +733,39 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     let mut bodies: StdVec<(ItemKey, List, Built<Global>)> = StdVec::new();
     let mut driven = None;
     for (i, p) in progs.iter().enumerate() {
-        let ordinal = crate::coroutines_in(&views[i]).find(|c| c.1 == p.root).map(|c| c.0).expect("the body's root is its async block");
+        let Some(ordinal) = crate::coroutines_in(&execs[i]).find(|c| c.1 == p.root).map(|c| c.0) else {
+            panic!("the body's root is its async block");
+        };
         // Each NESTED block first, by ascending expression id: a fixture body makes an inner
         // block before the block holding it, so a state held by value in another's is laid
         // out and built before it (as `progs` orders awaited fns first). Its poll, resume and
         // drop are placed like a fn's future's: the root polls it by `.await`.
-        let mut nested: StdVec<(u32, ExprId)> = crate::coroutines_in(&views[i]).filter(|c| c.1 != p.root).collect();
+        let mut nested: StdVec<(u32, ExprId)> = crate::coroutines_in(&execs[i]).filter(|c| c.1 != p.root).collect();
         nested.sort_by_key(|c| c.1.0);
         for &(inner, _) in nested.iter() {
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
             let co = crate::build_coroutine(&views[i], &checked[i], inner, &mut subst, &adts, None, Global)?;
             states.borrow_mut().push((p.item, inner, co.state));
             let ty = crate::coroutine_identity(&mut ground, p.item, inner, none).unwrap_or_else(|e| panic!("the nested coroutine's type: {e}"));
-            let at = ground.intern_list(&[ty]).expect("a list");
+            let at = fixture_ok(ground.intern_list(&[ty]), "a list");
             bodies.push((w.resume, at, co.resume));
             bodies.push((w.poll_fn, at, co.poll));
             bodies.push((w.dip, at, co.drop));
         }
-        let mut reference_ground = ground.fork_in(Alloc::global()).expect("coroutine ground");
+        let mut reference_ground = fixture_ok(ground.fork_in(Alloc::global()), "coroutine ground");
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
         let plan = laid.filter(|_| i + 1 == progs.len()).map(state_names::Laid::plan);
         crate::lowering_counts::reset();
         let co = crate::build_coroutine(&views[i], &checked[i], ordinal, &mut subst, &adts, plan, Global)?;
         super::direct_lir::assert_direct();
         let mut subst = Subst { args: &[], ground: &mut reference_ground, scratch: Alloc::global() };
-        let reference = crate::coroutine::build_ready(
-            &views[i], &checked[i], p.root, ordinal, &mut subst, &adts, plan, Global,
-            crate::coroutine::Stage::Owned,
-        ).expect("owned coroutine");
+        let reference = fixture_ok(
+            crate::coroutine::build_ready(
+                &execs[i], p.root, ordinal, &mut subst, &adts, plan, Global,
+                crate::coroutine::Stage::Owned,
+            ),
+            "owned coroutine",
+        );
         assert_eq!(crate::lowering_counts::snapshot().owned_air_materializations, 1);
         assert_eq!(ground, reference_ground);
         assert_eq!((co.state, co.niche), (reference.state, reference.niche));
@@ -749,8 +775,10 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
         super::direct_lir::assert_built(&co.drop, &reference.drop);
         states.borrow_mut().push((p.item, ordinal, co.state));
         let ty = crate::coroutine_identity(&mut ground, p.item, ordinal, none).unwrap_or_else(|e| panic!("the coroutine's type: {e}"));
-        let at = ground.intern_list(&[ty]).expect("a list");
-        let sig = w.fx.sig_of(p.item).expect("the fn's signature");
+        let at = fixture_ok(ground.intern_list(&[ty]), "a list");
+        let Some(sig) = w.fx.sig_of(p.item) else {
+            panic!("the fn's signature");
+        };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
         let made = crate::build(&views[i], &checked[i], &sig, &mut subst, &adts, Global).unwrap_or_else(|e| panic!("the build of {:?} failed: {e}", p.item));
         driven = Some((p.item, at, co.state));
@@ -759,11 +787,11 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
         bodies.push((w.dip, at, co.drop));
         bodies.push((p.item, none, made));
     }
-    let twice_t = ground.intern(PNode::Adt(w.twice_adt, none)).expect("`Twice`");
-    let twice_at = ground.intern_list(&[twice_t]).expect("a list");
+    let twice_t = fixture_ok(ground.intern(PNode::Adt(w.twice_adt, none)), "`Twice`");
+    let twice_at = fixture_ok(ground.intern_list(&[twice_t]), "a list");
     bodies.push((w.poll_fn, twice_at, forward3(w.twice_poll)));
-    let zst_t = ground.intern(PNode::Adt(w.zst_fut_adt, none)).expect("`ZstFut`");
-    let zst_at = ground.intern_list(&[zst_t]).expect("a list");
+    let zst_t = fixture_ok(ground.intern(PNode::Adt(w.zst_fut_adt, none)), "`ZstFut`");
+    let zst_at = fixture_ok(ground.intern_list(&[zst_t]), "a list");
     bodies.push((w.poll_fn, zst_at, forward3(w.zst_fut_poll)));
     for (_, _, built) in bodies.iter() {
         super::emits(built, &[]);
@@ -787,13 +815,17 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
         if bodies.iter().any(|(i, a, _)| *i == item && *a == args) {
             continue;
         }
-        let gargs = ground.view().list(args).expect("the instance's arguments").to_vec();
+        let gargs = fixture_ok(ground.view().list(args), "the instance's arguments").to_vec();
         let built = if item == w.dip {
-            let sig = w.fx.sig_of(w.dip).expect("`drop_in_place`'s signature");
+            let Some(sig) = w.fx.sig_of(w.dip) else {
+                panic!("`drop_in_place`'s signature");
+            };
             let mut subst = Subst { args: &gargs, ground: &mut ground, scratch: Alloc::global() };
             crate::build_drop_glue(&gview, &gchecked, &sig, &mut subst, &adts, Global).unwrap_or_else(|e| panic!("the glue at {gargs:?} failed: {e}"))
         } else if item == w.into_future_fn {
-            let sig = w.fx.sig_of(w.identity).expect("`identity`'s signature");
+            let Some(sig) = w.fx.sig_of(w.identity) else {
+                panic!("`identity`'s signature");
+            };
             let mut subst = Subst { args: &gargs, ground: &mut ground, scratch: Alloc::global() };
             crate::build(&iview, &ichecked, &sig, &mut subst, &adts, Global).unwrap_or_else(|e| panic!("`into_future` at {gargs:?} failed: {e}"))
         } else {
@@ -805,8 +837,13 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
         bodies.push((item, args, built));
     }
 
-    let (item, at, state) = driven.expect("one `async fn` to drive");
-    TAG.with(|t| t.set((state.tag_offset as usize, (state.tag_ty.bits(64) / 8) as usize)));
+    let Some((item, at, state)) = driven else {
+        panic!("one `async fn` to drive");
+    };
+    TAG.with(|t| t.set((
+        fixture_ok(usize::try_from(state.tag_offset), "fixture offset"),
+        crate::u32_to_usize(state.tag_ty.bits(64) / 8),
+    )));
     let main = main_lir(
         state,
         [Instance { item, args: none }, Instance { item: w.poll_fn, args: at }, Instance { item: w.dip, args: at }, Instance { item: w.drive, args: none }],
@@ -828,17 +865,17 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     assert!(placed.iter().all(|&p| p), "a cycle among the built bodies");
     fns.push((w.main, None, &main));
     let host = [
-        (w.drop_d, host_drop_d as *const () as usize as u64),
-        (w.mk_d, host_mk_d as *const () as usize as u64),
-        (w.consume_d, host_consume_d as *const () as usize as u64),
-        (w.twice, host_twice as *const () as usize as u64),
-        (w.twice_poll, host_poll_twice as *const () as usize as u64),
-        (w.zst_fut, host_zst_fut as *const () as usize as u64),
-        (w.zst_fut_poll, host_poll_zst_fut as *const () as usize as u64),
-        (w.mk_big, host_mk_big as *const () as usize as u64),
-        (w.sum_big, host_sum_big as *const () as usize as u64),
-        (w.tag_plus, host_tag_plus as *const () as usize as u64),
-        (w.drive, host_drive as *const () as usize as u64),
+        (w.drop_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_drop_d)),
+        (w.mk_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_d)),
+        (w.consume_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_consume_d)),
+        (w.twice, crate::tests::host_address::<extern "C" fn(_) -> _>(host_twice)),
+        (w.twice_poll, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_poll_twice)),
+        (w.zst_fut, crate::tests::host_address::<extern "C" fn() -> _>(host_zst_fut)),
+        (w.zst_fut_poll, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_poll_zst_fut)),
+        (w.mk_big, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_big)),
+        (w.sum_big, crate::tests::host_address::<extern "C" fn(_) -> _>(host_sum_big)),
+        (w.tag_plus, crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_tag_plus)),
+        (w.drive, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_drive)),
     ];
     DROPS.with(|d| d.set(0));
     MADE.with(|m| m.set(0));

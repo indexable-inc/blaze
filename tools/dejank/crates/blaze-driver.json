@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-driver",
+  "status": "clean",
+  "wave": 7,
+  "last_pr": null,
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H554",
+      "severity": "P1",
+      "summary": "Share the sans-IO unit driver across ladder and CLI.",
+      "mechanism": "Use the caller edition to select CTFE policy and the defining edition to resolve unmarked effects. Preserve open effect rows and typed witnesses. Isolate cfg and single-file transforms from host IO.",
+      "files": [
+        "crates/blaze-driver/Cargo.toml",
+        "crates/blaze-driver/src/diag_witness.rs",
+        "crates/blaze-driver/src/edition.rs",
+        "crates/blaze-driver/src/lib.rs",
+        "crates/blaze-driver/src/plan_cfg.rs",
+        "crates/blaze-driver/src/single_file.rs",
+        "crates/blaze-driver/src/world_hooks.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Policy and source transforms have no dependency on CLI, ladder or host IO."
+  },
+  "conclusions": [
+    "H554 verification was static only. Driver unit tests and ladder E2E tests were not executed."
+  ]
+}

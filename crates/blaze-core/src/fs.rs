@@ -2,7 +2,7 @@
 //! [`crate::uring::Uring`] does where it is submitted; and [`Mapped`], every crate's read-only
 //! file mapping.
 
-#[allow(unsafe_code, reason = "mmap and MapViewOfFile, and the byte view of what they map")]
+#[expect(unsafe_code, reason = "mmap and MapViewOfFile, and the byte view of what they map")]
 mod mapped;
 
 pub(crate) mod beneath;
@@ -37,6 +37,11 @@ use std::{
 
 use blaze_own::Share;
 use crate::{FileName, Meta};
+#[cfg(test)]
+use crate::ok;
+#[cfg(all(test, unix))]
+use crate::some;
+use crate::threads::inline::LentRead;
 #[cfg(unix)]
 use crate::{Names, Stamp};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -71,7 +76,7 @@ fn temporary_into(path: &Path, into: &mut PathBuf) {
 /// What tells this process's temporary names from every other's: its id.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn writer() -> u32 {
-    blaze_sys::posix::thread::getpid().cast_unsigned()
+    u32::from_ne_bytes(blaze_sys::posix::thread::getpid().to_ne_bytes())
 }
 
 /// What tells this process's temporary names from every other's on Windows: its id (no
@@ -89,7 +94,7 @@ fn with_c_path<R>(path: &Path, f: impl FnOnce(&core::ffi::CStr) -> io::Result<R>
         bytes.extend_from_slice(path.as_os_str().as_bytes());
         bytes.push(0);
         let path = core::ffi::CStr::from_bytes_with_nul(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         f(path)
     })
 }
@@ -137,7 +142,7 @@ fn root_child(name: &std::ffi::OsStr, path: impl FnOnce() -> PathBuf) -> io::Res
 pub(crate) fn make_parent_unsynced(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -160,7 +165,8 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     for depth in (0..missing).rev() {
-        let dir = parent.ancestors().nth(depth).expect("counted above");
+        let dir = parent.ancestors().nth(depth)
+            .ok_or_else(|| io::Error::other("missing directory ancestor"))?;
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             // Made by another effect meanwhile: still synced below so this effect's durability
@@ -172,7 +178,7 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
     if missing > 0 {
         match parent.parent() {
             Some(grand) if !grand.as_os_str().is_empty() => sync_dir(grand)?,
-            _ => sync_dir(parent)?,
+            Some(_) | None => sync_dir(parent)?,
         }
     }
     Ok(())
@@ -196,7 +202,8 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     for depth in (0..missing).rev() {
-        let dir = parent.ancestors().nth(depth).expect("counted above");
+        let dir = parent.ancestors().nth(depth)
+            .ok_or_else(|| io::Error::other("missing directory ancestor"))?;
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             // Made by another effect meanwhile: it is there, and its name is synced below
@@ -281,6 +288,14 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
         })
 }
 
+/// Resize the file opened by name, leaving a missing file or parent missing.
+pub(crate) fn truncate_existing(path: &Path, len: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::truncate_existing(path, len);
+    #[cfg(not(target_os = "linux"))]
+    return OpenOptions::new().write(true).open(path)?.set_len(len);
+}
+
 /// `bytes` as the whole of `path`: written to a temporary file next to it, synced, renamed over
 /// it, and the directory synced, so the new name survives a crash. On macOS, orders the temp
 /// file with `F_BARRIERFSYNC` before `commit_rename` issues a single `F_FULLFSYNC` on the
@@ -289,30 +304,53 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
-        let written = (|| {
-            let open = || OpenOptions::new().write(true).create_new(true).open(&*temporary);
-            let mut file = making_parent_synced(path, open)?;
-            file.write_all(bytes)?;
+        write_via_temporary(path, temporary, bytes, true)
+    })
+}
+
+/// Only a successful exclusive create gives this writer a temporary name to clean up.
+/// In particular a collision can belong to a different writer or a prior process.
+#[cfg(unix)]
+fn write_via_temporary(path: &Path, temporary: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let open = || OpenOptions::new().write(true).create_new(true).open(temporary);
+    let mut file = if sync {
+        making_parent_synced(path, open)?
+    } else {
+        making_parent_unsynced(path, open)?
+    };
+    let written = file.write_all(bytes).and_then(|()| {
+        if sync {
             // durable: `write_atomically` is `Effect::Write` carried out: the bytes are ordered
             // before the rename on macOS (`F_BARRIERFSYNC`), then `commit_rename` flushes with
             // one `F_FULLFSYNC`.
             #[cfg(target_os = "macos")]
             {
                 use std::os::fd::AsRawFd as _;
-                sys_io::barrier_fsync(Fd::new(file.as_raw_fd()))
+                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(file.as_raw_fd())))
                     .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
             }
             #[cfg(not(target_os = "macos"))]
             {
-                file.sync_all()
+                crate::raw::retry_io(|| file.sync_all())
             }
-        })();
-        if let Err(error) = written {
-            _ = std::fs::remove_file(&*temporary);
-            return Err(error);
+        } else {
+            Ok(())
         }
+    });
+    drop(file);
+    if let Err(error) = written {
+        _ = std::fs::remove_file(temporary);
+        return Err(error);
+    }
+    if sync {
         commit_rename(temporary, path)
-    })
+    } else {
+        let renamed = std::fs::rename(temporary, path);
+        if renamed.is_err() {
+            _ = std::fs::remove_file(temporary);
+        }
+        renamed
+    }
 }
 
 /// [`crate::Effect::WriteUnsynced`]: `bytes` as the whole of `path`, written to a temporary
@@ -323,15 +361,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     blaze_mem::scratch::with_path(|temporary| {
         temporary_into(path, temporary);
-        let written = (|| {
-            let open = || OpenOptions::new().write(true).create_new(true).open(&*temporary);
-            making_parent_unsynced(path, open)?.write_all(bytes)
-        })();
-        let renamed = written.and_then(|()| std::fs::rename(&*temporary, path));
-        if renamed.is_err() {
-            _ = std::fs::remove_file(&*temporary);
-        }
-        renamed
+        write_via_temporary(path, temporary, bytes, false)
     })
 }
 
@@ -371,14 +401,13 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let (Some(was), Some(is)) = (from.parent(), to.parent())
-            && was != is
-            && !was.as_os_str().is_empty()
-        {
-            use std::os::fd::AsRawFd as _;
-            let dir = File::open(was)?;
-            sys_io::barrier_fsync(Fd::new(dir.as_raw_fd()))
-                .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+        if let (Some(was), Some(is)) = (from.parent(), to.parent()) {
+            if was != is && !was.as_os_str().is_empty() {
+                use std::os::fd::AsRawFd as _;
+                let dir = File::open(was)?;
+                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(dir.as_raw_fd())))
+                    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+            }
         }
         sync_dir_of(to)
     }
@@ -387,28 +416,37 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
         sync_dir_of(to)?;
         match (from.parent(), to.parent()) {
             (Some(was), Some(is)) if was != is => sync_dir_of(from),
-            _ => Ok(()),
+            (Some(_), Some(_)) | (None, _) | (Some(_), None) => Ok(()),
         }
     }
+}
+
+/// Initialize a prefix of the caller's spare capacity, stopping only at EOF or a full buffer.
+fn read_spare_at(file: &std::fs::File, spare: &mut [core::mem::MaybeUninit<u8>], at: u64) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < spare.len() {
+        let pos = at
+            .checked_add(crate::wide_len(filled))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
+        let dst = spare.get_mut(filled..).ok_or_else(|| io::Error::other("invalid read cursor"))?;
+        let n = beneath::read_at_uninit(file, dst, pos)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
 }
 
 /// Up to `len` bytes of the already-opened `file` from `at`, fewer only at its end.
 /// Reads directly into uninitialized spare capacity via `pread` (zero `memset(0)` on Unix).
 pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Result<Vec<u8>> {
     // alloc: the read's payload (uninitialized until kernel `pread` fills it).
-    let mut bytes = Vec::with_capacity(len);
-    let spare = &mut bytes.spare_capacity_mut()[..len];
-    let mut filled = 0;
-    while filled < len {
-        let pos = at
-            .checked_add(filled as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
-        let n = beneath::read_at_uninit(file, &mut spare[filled..], pos)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    let spare = bytes.spare_capacity_mut().get_mut(..len).ok_or_else(|| io::Error::other("short read buffer"))?;
+    let filled = read_spare_at(file, spare, at)?;
+    // SAFETY: each read initialized its returned prefix of the remaining spare capacity.
     #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes within reserved capacity `len`")]
     unsafe {
         bytes.set_len(filled);
@@ -431,6 +469,128 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
     read_file_at(&file, at, len)
 }
 
+/// The payload and its growth probe must both fit in the destination.
+fn whole_read_len(stated: u64) -> Option<usize> {
+    match usize::try_from(stated.checked_add(1)?) {
+        Ok(asked) if isize::try_from(asked).is_ok() => Some(asked),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+/// Read through the probe or an explicit EOF. A short positive read, including a
+/// syscall capped exactly at the stated length, says nothing about the next byte.
+fn read_stated<T>(
+    stated: u64,
+    room: &mut [T],
+    mut read_at: impl FnMut(&mut [T], u64) -> io::Result<usize>,
+) -> io::Result<LentRead> {
+    let Some(into) = whole_read_len(stated).and_then(|asked| room.get_mut(..asked)) else {
+        return Ok(LentRead::NoRoom { len: stated });
+    };
+    let mut filled = 0;
+    while filled < into.len() {
+        let count = (into.len() - filled).min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
+        let dst = into.get_mut(filled..filled + count).ok_or_else(|| io::Error::other("short read buffer"))?;
+        let n = read_at(dst, crate::wide_len(filled))?;
+        if n == 0 {
+            break;
+        }
+        if n > count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "read exceeded destination"));
+        }
+        filled += n;
+    }
+    let read = crate::wide_len(filled);
+    if read != stated {
+        return Ok(LentRead::Moved { stated, read });
+    }
+    Ok(LentRead::Read { len: stated })
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn whole_read_probes_after_the_syscall_limit() {
+    // Unit elements exercise the actual chunk boundary without allocating payload bytes.
+    let stated = ok(u64::try_from(i32::MAX));
+    let mut room = [(); 1_usize << 31];
+    for extra in [0_usize, 1] {
+        let mut calls = 0;
+        let outcome = ok(read_stated(stated, &mut room, |dst, at| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(at, 0);
+                assert_eq!(crate::wide_len(dst.len()), stated);
+                return Ok(dst.len());
+            }
+            assert_eq!(at, stated);
+            assert_eq!(dst.len(), 1);
+            Ok(extra)
+        }));
+        assert_eq!(calls, 2);
+        let expected = if extra == 0 {
+            LentRead::Read { len: stated }
+        } else {
+            LentRead::Moved { stated, read: stated + 1 }
+        };
+        assert_eq!(outcome, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_read_probes_after_exact_and_short_chunks() {
+    // Positive short reads can also land exactly on the stated size.
+    for stated in [0_u64, 3, 4, 8] {
+        for extra in [0_usize, 1] {
+            let mut room = [0_u8; 10];
+            let mut offset = 0;
+            let mut probes = 0;
+            let outcome = ok(read_stated(stated, &mut room, |dst, at| {
+                assert_eq!(at, offset);
+                assert_eq!(crate::wide_len(dst.len()), stated + 1 - at);
+                if at == stated {
+                    probes += 1;
+                    dst[..extra].fill(2);
+                    return Ok(extra);
+                }
+                let n = (stated - at).min(4);
+                offset += n;
+                let n = ok(usize::try_from(n));
+                dst[..n].fill(1);
+                Ok(n)
+            }));
+            assert_eq!(probes, 1);
+            let expected = if extra == 0 {
+                LentRead::Read { len: stated }
+            } else {
+                LentRead::Moved { stated, read: stated + 1 }
+            };
+            assert_eq!(outcome, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_read_requires_probe_room_and_propagates_probe_errors() {
+    assert_eq!(whole_read_len(ok(u64::try_from(isize::MAX))), None);
+    assert_eq!(whole_read_len(u64::MAX), None);
+    let mut room = [0_u8; 5];
+    for stated in [5, u64::MAX] {
+        let outcome = ok(read_stated(stated, &mut room, |_, _| panic!("no probe room")));
+        assert_eq!(outcome, LentRead::NoRoom { len: stated });
+    }
+    let shrank = ok(read_stated(4, &mut room, |_, at| Ok(if at == 0 { 2 } else { 0 })));
+    assert_eq!(shrank, LentRead::Moved { stated: 4, read: 2 });
+    let failed = read_stated(4, &mut room, |_, at| {
+        if at == 0 {
+            return Ok(4);
+        }
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
 /// [`crate::Effect::ReadAll`] into the asker's memory
 /// ([`crate::threads::inline::Inline::read_all_lent`]): open, one `fstat` for the length, the
 /// room asked of `room` for the length and ONE byte more, `pread` into it, close. No `Vec` is
@@ -438,15 +598,11 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
 ///
 /// The byte past the stated length says the file grew between the `fstat` and the read; a
 /// read that ends short of it says it shrank: either is [`LentRead::Moved`], never the bytes as
-/// they happened to be (see `LentRead::Moved` for why not a second read). A read of a regular
-/// file returns fewer bytes than asked only at its end (or at the kernel's cap on one call,
-/// `INT_MAX` on macOS, where the loop goes on), so a whole file is one `pread` and the length's
-/// check costs no call. A missing file is an empty read, as `ReadAll`'s queued route answers it.
+/// they happened to be. A missing file is an empty read, as `ReadAll`'s queued route answers it.
 pub(crate) fn read_whole_into<'b>(
     path: &Path,
     room: impl FnOnce(u64) -> Option<&'b mut [u8]>,
 ) -> io::Result<crate::threads::inline::LentRead> {
-    use crate::threads::inline::LentRead;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LentRead::Read { len: 0 }),
@@ -454,24 +610,12 @@ pub(crate) fn read_whole_into<'b>(
     };
     let stated = file.metadata()?.len();
     let Some(into) = room(stated) else { return Ok(LentRead::NoRoom { len: stated }) };
-    let mut filled = 0usize;
-    while filled < into.len() {
-        let n = read_at(&file, &mut into[filled..], filled as u64)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-        // Short of the room after reaching the stated length: the file's end (the room is one
-        // byte longer, so a full room says it grew).
-        if filled as u64 >= stated && filled < into.len() {
-            break;
-        }
-    }
-    let read = filled as u64;
-    if read != stated {
-        return Ok(LentRead::Moved { stated, read });
-    }
-    Ok(LentRead::Read { len: stated })
+    read_stated(stated, into, |dst, at| {
+        #[cfg(unix)]
+        return crate::raw::retry_io(|| read_at(&file, dst, at));
+        #[cfg(not(unix))]
+        return read_at(&file, dst, at);
+    })
 }
 
 /// [`crate::Effect::Append`]: `bytes` at the end of the file at `path`, made with its
@@ -493,9 +637,30 @@ pub(crate) fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn sync(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     return linux::sync(path);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let file = to_sync(path)?;
+        // durable: retry on the same open file even if the name is replaced.
+        return crate::raw::retry_io(|| file.sync_all());
+    }
+    #[cfg(not(unix))]
     // durable: the effect is the sync its caller asked for.
     return to_sync(path)?.sync_all();
+}
+
+/// Sync the file currently named by `path`, propagating a missing name to the caller.
+pub(crate) fn sync_existing(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::sync_existing(path);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let file = File::open(path)?;
+        // durable: the caller requested a full sync.
+        return crate::raw::retry_io(|| file.sync_all());
+    }
+    #[cfg(not(unix))]
+    // durable: Windows and WASI need write access for the requested full sync.
+    return OpenOptions::new().append(true).open(path)?.sync_all();
 }
 
 /// The file at `path` opened to be synced ([`sync`], [`barrier`]). On a Unix read-only where
@@ -541,7 +706,7 @@ pub(crate) fn barrier(path: &Path) -> io::Result<()> {
 pub(crate) fn barrier(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let file = to_sync(path)?;
-    sys_io::barrier_fsync(Fd::new(file.as_raw_fd()))
+    crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(file.as_raw_fd())))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
@@ -568,7 +733,7 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
 pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let file = File::open(path)?;
-    sys_io::fsync(Fd::new(file.as_raw_fd()))
+    crate::raw::retry_intr(|| sys_io::fsync(Fd::new(file.as_raw_fd())))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
@@ -597,8 +762,8 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     };
     // What both hold: a range past either's end is no page of `like` to ask about or no byte
     // of `file` to read.
-    let len = like.metadata()?.len().min(file.metadata()?.len());
-    let Ok(len) = usize::try_from(len) else {
+    let common = like.metadata()?.len().min(file.metadata()?.len());
+    let Ok(len) = usize::try_from(common) else {
         return Err(io::Error::other("a file longer than this machine's address space"));
     };
     if len == 0 {
@@ -611,13 +776,14 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     }
     .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
     // alloc: a byte a page of the file, once a prewarm (10 KiB for 158 MB of 16 KiB pages)
-    let mut held = vec![0u8; len.div_ceil(page)];
+    let mut held = vec![0u8; crate::chunks_for(len, page)];
     // SAFETY: the whole mapping is live and `held` has one writable byte per page.
     let asked = unsafe { sys_io::mincore(at, len, &mut held) }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
     // SAFETY: the mapping made above, whole, used by nothing after this.
-    let _ = unsafe { sys_io::munmap(at, len) };
-    asked?;
+    let unmapped = unsafe { sys_io::munmap(at, len) }
+        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
+    asked.and(unmapped)?;
     // Each run of pages the cache holds, asked for in `file`, inside `like`'s data extents
     // only: a hole of `like` is a hole of its clone, which reads as zeros with no read of the
     // device, so a read-ahead of it only fills the cache with zero pages. Measured
@@ -625,42 +791,31 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     // read ahead 158 MB, the whole file, of which 134 MB are its two 64 MiB reserves of
     // zeros, holes on the disk. Bounded: one turn a page of the data, and one an extent.
     let mut bytes = 0u64;
-    data_extents(&like, len as u64, |data, hole| {
-        let (mut next, end) = ((data as usize) / page, (hole as usize).div_ceil(page).min(held.len()));
+    data_extents(&like, common, |data, hole| {
+        let data = usize::try_from(data).map_err(io::Error::other)?;
+        let hole = usize::try_from(hole).map_err(io::Error::other)?;
+        let (mut next, end) = (data / page, crate::chunks_for(hole, page).min(held.len()));
+        let resident = |index: usize| {
+            held.get(index).map(|byte| byte & 1 != 0).ok_or_else(|| io::Error::other("missing page status"))
+        };
         while next < end && bytes < most {
-            if held[next] & 1 == 0 {
+            if !resident(next)? {
                 next += 1;
                 continue;
             }
             let first = next;
-            while next < end && held[next] & 1 != 0 {
+            while next < end && resident(next)? {
                 next += 1;
             }
-            let (from, to) = ((first * page).max(data as usize), (next * page).min(hole as usize));
-            // One call takes a count that fits its integer, and no more than is left of `most`.
-            let run = ((to - from) as u64).min(most - bytes).min(1 << 30);
-            read_ahead(file.as_raw_fd(), from as u64, run)?;
+            let from = (first * page).max(data);
+            let to = next.saturating_mul(page).min(hole);
+            let run = crate::wide_len(to - from).min(most - bytes);
+            read_advise_fd(&file, crate::wide_len(from), run)?;
             bytes += run;
         }
         Ok(())
     })?;
     Ok(bytes)
-}
-
-/// The system's read-ahead asked for `len` bytes of `fd` at `at`: begun, not waited for.
-#[cfg(target_os = "macos")]
-fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
-    // The only caller caps each run at 1 GiB.
-    sys_io::read_advise(Fd::new(fd), at, len as u32)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
-}
-
-/// The system's read-ahead asked for `len` bytes of `fd` at `at`: begun, not waited for.
-#[cfg(target_os = "linux")]
-fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
-    use blaze_sys::linux::task::{fadvise64, FileAdvice};
-    fadvise64(Fd::new(fd), at as i64, len as i64, FileAdvice::WillNeed)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
 /// [`crate::Effect::Prewarm`] where no call that says which ranges of a file the cache holds
@@ -683,8 +838,7 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
 /// is `F_FULLFSYNC` on Apple's systems).
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
-    // durable: the effect is the sync its caller asked for.
-    File::open(path)?.sync_all()
+    sync_existing(path)
 }
 
 /// [`crate::Effect::SyncDir`] on Windows: not built. A directory's names are flushed there
@@ -713,21 +867,7 @@ pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
-    #[cfg(unix)]
-    return std::os::unix::fs::FileExt::write_all_at(&file, bytes, at);
-    #[cfg(windows)]
-    {
-        let mut done = 0;
-        while done < bytes.len() {
-            let n =
-                std::os::windows::fs::FileExt::seek_write(&file, &bytes[done..], at + done as u64)?;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
-            done += n;
-        }
-        Ok(())
-    }
+    write_from(&file, bytes, at)
 }
 
 /// [`crate::Effect::Allocate`] on an already-opened writable descriptor: preallocates disk
@@ -752,7 +892,7 @@ pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
             length,
             bytes_alloc: 0,
         };
-        sys_io::preallocate(Fd::new(file.as_raw_fd()), &mut store)
+        crate::raw::retry_intr(|| sys_io::preallocate(Fd::new(file.as_raw_fd()), &mut store))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         file.set_len(len)?;
     }
@@ -768,7 +908,7 @@ pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    sys_io::fallocate(Fd::new(file.as_raw_fd()), sys_io::FallocateFlags::NONE, 0, len)
+    crate::raw::retry_intr(|| sys_io::fallocate(Fd::new(file.as_raw_fd()), sys_io::FallocateFlags::NONE, 0, len))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -798,7 +938,7 @@ pub(crate) fn discard_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    sys_io::punch_hole(Fd::new(file.as_raw_fd()), offset, len)
+    crate::raw::retry_intr(|| sys_io::punch_hole(Fd::new(file.as_raw_fd()), offset, len))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -811,7 +951,7 @@ pub(crate) fn discard_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
         return Ok(());
     }
     let flags = sys_io::FallocateFlags::PUNCH_HOLE | sys_io::FallocateFlags::KEEP_SIZE;
-    sys_io::fallocate(Fd::new(file.as_raw_fd()), flags, offset, len)
+    crate::raw::retry_intr(|| sys_io::fallocate(Fd::new(file.as_raw_fd()), flags, offset, len))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -839,13 +979,13 @@ pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<(
     let fd = Fd::new(file.as_raw_fd());
     let mut done = 0u64;
     while done < len {
-        let chunk = (len - done).min(1 << 30);
+        let chunk = u32::try_from((len - done).min(1 << 30)).map_err(io::Error::other)?;
         let at = offset.checked_add(done).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset overflow")
         })?;
-        sys_io::read_advise(fd, at, chunk as u32)
+        crate::raw::retry_intr(|| sys_io::read_advise(fd, at, chunk))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
-        done += chunk;
+        done += u64::from(chunk);
     }
     Ok(())
 }
@@ -905,9 +1045,9 @@ pub(crate) fn swap(a: &Path, b: &Path) -> io::Result<()> {
         bytes.push(0);
         let (a_bytes, b_bytes) = bytes.split_at(split);
         let ca = core::ffi::CStr::from_bytes_with_nul(a_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let cb = core::ffi::CStr::from_bytes_with_nul(b_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         sys_proc::rename_at_ex(
             sys_io::CWD,
             blaze_sys::Path::new(ca),
@@ -945,7 +1085,7 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
     let mut chunk_off = 0usize;
     let mut interrupted = 0u32;
     while chunk_idx < chunks.len() {
-        while chunk_idx < chunks.len() && chunk_off >= chunks[chunk_idx].len() {
+        while chunks.get(chunk_idx).is_some_and(|chunk| chunk_off >= chunk.len()) {
             chunk_idx += 1;
             chunk_off = 0;
         }
@@ -954,27 +1094,32 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
         }
         let mut iov = [sys_io::IoSlice::new(&[]); BATCH];
         let mut count = 0usize;
-        let mut idx = chunk_idx;
         let mut off = chunk_off;
-        while idx < chunks.len() && count < BATCH {
-            let slice = &chunks[idx][off..];
-            if !slice.is_empty() {
-                iov[count] = sys_io::IoSlice::new(slice);
-                count += 1;
-            }
-            idx += 1;
+        let remaining = chunks.get(chunk_idx..).ok_or_else(|| io::Error::other("invalid chunk index"))?;
+        for chunk in remaining {
+            let slice = chunk.get(off..).ok_or_else(|| io::Error::other("invalid chunk offset"))?;
             off = 0;
+            if !slice.is_empty() {
+                let slot = iov.get_mut(count).ok_or_else(|| io::Error::other("full write batch"))?;
+                *slot = sys_io::IoSlice::new(slice);
+                count += 1;
+                if count == BATCH {
+                    break;
+                }
+            }
         }
         let pos = at.checked_add(total).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "write_many offset overflow")
         })?;
-        match sys_io::pwritev(fd, &iov[..count], pos) {
+        let batch = iov.get(..count).ok_or_else(|| io::Error::other("invalid write batch"))?;
+        match sys_io::pwritev(fd, batch, pos) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(mut wrote) => {
                 interrupted = 0;
-                total += wrote as u64;
+                total += crate::wide_len(wrote);
                 while wrote > 0 {
-                    let rem = chunks[chunk_idx].len() - chunk_off;
+                    let rem = chunks.get(chunk_idx).and_then(|chunk| chunk.len().checked_sub(chunk_off))
+                        .ok_or_else(|| io::Error::other("pwritev exceeded source"))?;
                     if wrote < rem {
                         chunk_off += wrote;
                         wrote = 0;
@@ -1022,7 +1167,7 @@ pub(crate) fn open_positional(path: &Path, write: bool, cache: crate::Cache) -> 
     #[cfg(target_os = "linux")]
     if bypass {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(blaze_sys::linux::OpenFlags::DIRECT.bits() as i32);
+        options.custom_flags(i32::from_ne_bytes(blaze_sys::linux::OpenFlags::DIRECT.bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     if bypass {
@@ -1047,6 +1192,9 @@ pub(crate) fn open_positional(path: &Path, write: bool, cache: crate::Cache) -> 
 /// How many times one read or write at an offset is asked again after the system cut it short
 /// with `EINTR` before it fails: a bound on the loop (rule bounded-progress), far past what a
 /// signal storm makes of a regular file's read.
+#[cfg(unix)]
+pub(crate) use crate::raw::INTERRUPTS_MOST as INTERRUPTS;
+#[cfg(not(unix))]
 pub(crate) const INTERRUPTS: u32 = 64;
 
 /// `into` filled from `at` of `file` (opened by [`open_positional`]): how many bytes were read,
@@ -1058,13 +1206,17 @@ pub(crate) fn read_into(
     at: u64,
     cache: crate::Cache,
 ) -> io::Result<usize> {
+    if !crate::valid_positional_span(at, into.len()) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let (mut read, mut interrupted) = (0, 0);
     while read < into.len() {
-        match read_at(file, &mut into[read..], at + read as u64) {
+        let dst = into.get_mut(read..).ok_or_else(|| io::Error::other("invalid read cursor"))?;
+        match read_at(file, dst, at + crate::wide_len(read)) {
             Ok(0) => break,
             Ok(n) => {
                 read += n;
-                if cache == crate::Cache::Bypassed && read as u64 % crate::DIRECT_ALIGN != 0 {
+                if cache == crate::Cache::Bypassed && crate::wide_len(read) % crate::DIRECT_ALIGN != 0 {
                     break;
                 }
             }
@@ -1079,9 +1231,13 @@ pub(crate) fn read_into(
 
 /// All of `from` written at `at` of `file` (opened by [`open_positional`] to write).
 pub(crate) fn write_from(file: &std::fs::File, from: &[u8], at: u64) -> io::Result<()> {
+    if !crate::valid_positional_span(at, from.len()) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let (mut done, mut interrupted) = (0, 0);
     while done < from.len() {
-        match write_at_once(file, &from[done..], at + done as u64) {
+        let src = from.get(done..).ok_or_else(|| io::Error::other("invalid write cursor"))?;
+        match write_at_once(file, src, at + crate::wide_len(done)) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(n) => done += n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted && interrupted < INTERRUPTS => {
@@ -1129,7 +1285,7 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let flags = sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits() as i32;
+    let flags = i32::from_ne_bytes(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes());
     let loop_code = i32::from(Errno::Loop.raw());
     // alloc: an error path.
     let named = |error: io::Error| {
@@ -1186,7 +1342,7 @@ pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
             ),
         ));
     };
-    let time = crate::raw::timespec(seconds, (modified_ns % 1_000_000_000) as u32);
+    let time = crate::raw::timespec(seconds, u32::try_from(modified_ns % 1_000_000_000).map_err(io::Error::other)?);
     with_c_path(path, |c| crate::raw::utimens(c, &[time, time]))
         // alloc: an error path.
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
@@ -1203,8 +1359,8 @@ pub use crate::iocp::files::write_unsynced;
 fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
-        Some(parent) if !parent.as_os_str().is_empty() => File::open(parent)?.sync_all(),
-        _ => Ok(()),
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -1222,12 +1378,17 @@ pub(crate) fn stat(path: &Path, follow: bool) -> io::Result<Option<Meta>> {
     }
 }
 
+/// Preserve the kernel's wrapping timestamp bits, including times before the epoch.
+#[cfg(unix)]
+fn stamp_ns(seconds: i64, nanos: i64) -> u64 {
+    u64::from_ne_bytes(seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos).to_ne_bytes())
+}
+
 fn meta_of(meta: &std::fs::Metadata) -> Meta {
     #[cfg(unix)]
     let (changed_ns, ino, dev) = {
         use std::os::unix::fs::MetadataExt as _;
-        let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
-        (ns(meta.ctime(), meta.ctime_nsec()), meta.ino(), meta.dev())
+        (stamp_ns(meta.ctime(), meta.ctime_nsec()), meta.ino(), meta.dev())
     };
     // Windows' file index and volume serial are not on std's stable `Metadata`, nor WASI's.
     #[cfg(not(unix))]
@@ -1272,20 +1433,28 @@ pub(crate) fn list(dir: &Path, name: &crate::DirName) -> io::Result<Vec<(FileNam
     while let Some(at) = todo.pop() {
         let parent = match at {
             // clone: the directory's name, a refcount: `found` grows under it.
-            Some(at) => crate::DirName::Named(found[at].0.share()),
+            Some(at) => {
+                let (file, _) = found.get(at).ok_or_else(|| io::Error::other("missing directory"))?;
+                crate::DirName::Named(file.share())
+            }
             None => name.share(),
         };
         let first = found.len();
         blaze_mem::scratch::with_path(|path| {
             path.push(dir);
-            if let crate::DirName::Named(inner) = &parent
-                && at.is_some()
-            {
-                path.push(&inner.as_str()[name.start()..]);
+            if let (crate::DirName::Named(inner), Some(_)) = (&parent, at) {
+                let relative = inner.as_str().get(name.start()..)
+                    .ok_or_else(|| io::Error::other("invalid directory prefix"))?;
+                path.push(relative);
             }
             listed(path, &parent, &mut found)
         })?;
-        todo.extend((first..found.len()).filter(|it| found[*it].1.dir).map(Some));
+        let added = found.get(first..).ok_or_else(|| io::Error::other("listing shrank"))?;
+        for (index, (_, meta)) in (first..).zip(added) {
+            if meta.dir {
+                todo.push(Some(index));
+            }
+        }
     }
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
@@ -1364,9 +1533,8 @@ fn listed(dir: &Path, parent: &crate::DirName, out: &mut Vec<(FileName, Meta)>) 
         };
         // alloc: the name, the listing's payload.
         let file = name_under(parent, &leaf, || entry.path())?;
-        #[allow(clippy::unnecessary_cast, reason = "st_dev is u64 on Linux, narrower on other Unixes")]
-        let dev = stat.st_dev as u64;
-        out.push((file, Meta::of(&stamp_of(&stat), dev)));
+        let stamp = stamp_of(&stat);
+        out.push((file, Meta::of(&stamp, stamp.dev)));
     }
     Ok(())
 }
@@ -1396,7 +1564,7 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(path) {
                 Ok(meta) if meta.is_dir() => std::fs::remove_dir(path),
-                _ => Err(error),
+                Ok(_) | Err(_) => Err(error),
             }
         }
         other => other,
@@ -1427,7 +1595,7 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
                 volume_of(from)
             ),
         ),
-        _ => error,
+        Some(_) | None => error,
     })
 }
 
@@ -1549,7 +1717,7 @@ fn copy_extent(from: &File, to: &File, data: u64, hole: u64) -> io::Result<u64> 
                     "it ended at {at}, inside data that ran to {hole}: it was cut while it was copied"
                 )));
             }
-            Ok(copied) => (at, interrupted) = (at + copied as u64, 0),
+            Ok(copied) => (at, interrupted) = (at + crate::wide_len(copied), 0),
             Err(blaze_sys::Errno::Intr) if interrupted < linux::INTERRUPTS_MOST => interrupted += 1,
             Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
         }
@@ -1569,7 +1737,7 @@ fn copy_extent(
     scratch: &mut Vec<u8>,
 ) -> io::Result<u64> {
     use std::os::unix::fs::FileExt as _;
-    let need = ((hole - data) as usize).min(COPY_BUFFER);
+    let need = usize::try_from(hole - data).unwrap_or(usize::MAX).min(COPY_BUFFER);
     if scratch.capacity() < need {
         scratch.clear();
         // alloc: grows at most once to `COPY_BUFFER` across all extents of one `copy_data`.
@@ -1579,9 +1747,9 @@ fn copy_extent(
     let mut at = data;
     // Bounded: each pass copies at least one byte or ends.
     while at < hole {
-        let want = ((hole - at) as usize).min(cap);
+        let want = usize::try_from(hole - at).unwrap_or(usize::MAX).min(cap);
         scratch.clear();
-        let spare = &mut scratch.spare_capacity_mut()[..want];
+        let spare = scratch.spare_capacity_mut().get_mut(..want).ok_or_else(|| io::Error::other("short copy buffer"))?;
         let read = beneath::read_at_uninit(from, spare, at)?;
         if read == 0 {
             // alloc: an error path.
@@ -1589,12 +1757,13 @@ fn copy_extent(
                 "it ended at {at}, inside data that ran to {hole}: it was cut while it was copied"
             )));
         }
+        // SAFETY: the read initialized the prefix of `spare` and the vector was cleared.
         #[expect(unsafe_code, reason = "read_at_uninit initialized exactly `read` bytes within reserved capacity")]
         unsafe {
             scratch.set_len(read);
         }
         to.write_all_at(scratch, at)?;
-        at += read as u64;
+        at += crate::wide_len(read);
     }
     Ok(hole - data)
 }
@@ -1626,7 +1795,13 @@ pub(crate) fn volume_of(path: &Path) -> String {
     // alloc: an error path.
     let device = match std::fs::metadata(path) {
         Ok(meta) => {
-            format!("device {}:{}", major(meta.dev() as _), minor(meta.dev() as _))
+            #[cfg(target_os = "linux")]
+            let dev = meta.dev();
+            #[cfg(not(target_os = "linux"))]
+            let [a, b, c, d, ..] = meta.dev().to_le_bytes();
+            #[cfg(not(target_os = "linux"))]
+            let dev = i32::from_le_bytes([a, b, c, d]);
+            format!("device {}:{}", major(dev), minor(dev))
         }
         Err(error) => format!("device unknown: {error}"),
     };
@@ -1639,7 +1814,7 @@ pub(crate) fn volume_of(path: &Path) -> String {
 #[cfg(target_os = "macos")]
 fn file_system(stat: &sys_proc::statfs) -> String {
     let text = |chars: &[blaze_sys::posix::types::c_char]| {
-        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect(); // alloc: an error path.
+        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| u8::from_ne_bytes(c.to_ne_bytes())).collect(); // alloc: an error path.
         String::from_utf8_lossy(&bytes).into_owned()
     };
     // alloc: an error path.
@@ -1649,7 +1824,7 @@ fn file_system(stat: &sys_proc::statfs) -> String {
 #[cfg(target_os = "linux")]
 fn file_system(stat: &sys_proc::statfs) -> String {
     // `f_type`'s magic numbers, of `linux/magic.h`.
-    let magic = stat.kind as u32;
+    let magic = stat.kind & i64::from(u32::MAX);
     let name = match magic {
         0x9123_683e => "btrfs",
         0x5846_5342 => "xfs",
@@ -1688,7 +1863,7 @@ fn open_source(from: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits() as i32)
+        .custom_flags(i32::from_ne_bytes(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes()))
         .open(from)
         .map_err(|error| match error.raw_os_error() {
             // alloc: an error path.
@@ -1822,8 +1997,11 @@ fn created_mode() -> io::Result<u32> {
         .write(true)
         .create_new(true)
         .open(&probe)
-        .and_then(|file| file.metadata());
-    _ = std::fs::remove_file(&probe);
+        .and_then(|file| {
+            let metadata = file.metadata();
+            std::fs::remove_file(&probe)?;
+            metadata
+        });
     let mode = made
         .map_err(|error| {
             // alloc: an error path.
@@ -1841,16 +2019,19 @@ fn created_mode() -> io::Result<u32> {
 /// The [`Stamp`] of a `stat` of a name, not followed through a symlink.
 #[cfg(unix)]
 pub(crate) fn stamp_of(stat: &sys_proc::stat) -> Stamp {
-    let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
     Stamp {
-        ino: stat.st_ino as u64,
-        size: stat.st_size as u64,
-        mtime_ns: ns(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
-        ctime_ns: ns(stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        ino: stat.st_ino,
+        size: u64::from_ne_bytes(stat.st_size.to_ne_bytes()),
+        mtime_ns: stamp_ns(stat.st_mtime, stat.st_mtime_nsec),
+        ctime_ns: stamp_ns(stat.st_ctime, stat.st_ctime_nsec),
         // As `meta_of` (std's `MetadataExt::dev`) and the listing's `Meta` widen it.
-        #[allow(clippy::unnecessary_cast, reason = "st_dev is u64 on Linux, narrower on other Unixes")]
-        dev: stat.st_dev as u64,
-        #[allow(clippy::useless_conversion, reason = "st_mode is u16 on macOS, u32 on Linux")]
+        #[cfg(target_os = "linux")]
+        dev: stat.st_dev,
+        #[cfg(not(target_os = "linux"))]
+        dev: u64::from_ne_bytes(i64::from(stat.st_dev).to_ne_bytes()),
+        #[cfg(target_os = "linux")]
+        mode: stat.st_mode,
+        #[cfg(not(target_os = "linux"))]
         mode: u32::from(stat.st_mode),
     }
 }
@@ -1870,7 +2051,7 @@ pub(crate) fn stamp_at(dir: std::os::fd::BorrowedFd<'_>, name: &core::ffi::CStr)
         Ok(stat) => stamp_of(&stat),
         Err(error) => match error.raw_os_error() {
             Some(code) if code == i32::from(Errno::NoEnt.raw()) || code == i32::from(Errno::NotDir.raw()) => Stamp::GONE,
-            _ => Stamp::UNKNOWN,
+            Some(_) | None => Stamp::UNKNOWN,
         },
     }
 }
@@ -1885,7 +2066,7 @@ const SWEEP_CHUNK: usize = 256;
 /// spawns costing back much of the split, for about three times the CPU.
 #[cfg(unix)]
 fn sweepers(names: usize, cores: usize) -> usize {
-    names.div_ceil(SWEEP_CHUNK).clamp(1, cores.max(1))
+    crate::chunks_for(names, SWEEP_CHUNK).clamp(1, cores.max(1))
 }
 
 /// Every name's stamp, in order: [`crate::Effect::Stamp`] where the system has no batched
@@ -1906,7 +2087,7 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
         }
         return Ok(out);
     }
-    let each = names.len().div_ceil(threads);
+    let each = crate::chunks_for(names.len(), threads);
     std::thread::scope(|scope| {
         for (n, stamps) in out.chunks_mut(each).enumerate() {
             scope.spawn(move || {
@@ -1952,18 +2133,21 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
 #[cfg(all(test, unix))]
 pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: &Path) {
     use crate::{Done, Effect, IoError, Tag};
-    let name = |it: &str| FileName::new(it).unwrap();
+    let name = |it: &str| some(FileName::new(it));
     let mut one = |effect: Effect| {
         let mut seen = Vec::new();
-        crate::run_until_idle(&mut *driver, &mut vec![effect], |done, _| seen.push(done.done))
-            .expect("the effect ends");
+        if let Err(error) = crate::run_until_idle(&mut *driver, &mut vec![effect], |done, _| {
+            seen.push(done.done)
+        }) {
+            panic!("the effect ends: {error:?}");
+        }
         let [done] = &seen[..] else { panic!("{seen:?}") };
         done.clone()
     };
-    std::fs::create_dir_all(root.join("sealed")).unwrap();
+    ok(std::fs::create_dir_all(root.join("sealed")));
     let sealed = root.join("sealed/out");
-    std::fs::write(&sealed, b"placed").unwrap();
-    seal(&sealed, 0o444).unwrap();
+    ok(std::fs::write(&sealed, b"placed"));
+    ok(seal(&sealed, 0o444));
     let out = name("sealed/out");
     assert_eq!(one(Effect::Sync { file: out.clone(), tag: Tag(1) }), Done::Synced);
     assert_eq!(one(Effect::Barrier { file: out.clone(), tag: Tag(2) }), Done::Ordered);
@@ -1989,31 +2173,63 @@ pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: 
         true => assert_eq!(append, Done::Appended),
     }
     if !root_user {
-        assert_eq!(std::fs::read(&sealed).unwrap(), b"placed");
+        assert_eq!(ok(std::fs::read(&sealed)), b"placed");
     }
 
     // Missing: made, as a sync and a barrier always made it.
     assert_eq!(one(Effect::Sync { file: name("sealed/new"), tag: Tag(5) }), Done::Synced);
-    assert_eq!(std::fs::read(root.join("sealed/new")).unwrap(), b"");
+    assert_eq!(ok(std::fs::read(root.join("sealed/new"))), b"");
     assert_eq!(one(Effect::Barrier { file: name("sealed/barrier"), tag: Tag(6) }), Done::Ordered);
     assert!(root.join("sealed/barrier").is_file());
 
     // A writable file a sync opened first is appended to after it, through a descriptor that
     // can write.
-    std::fs::write(root.join("sealed/plain"), b"plain").unwrap();
+    ok(std::fs::write(root.join("sealed/plain"), b"plain"));
     let plain = name("sealed/plain");
     assert_eq!(one(Effect::Sync { file: plain.clone(), tag: Tag(7) }), Done::Synced);
     let more = Effect::Append { file: plain.clone(), bytes: b" more".to_vec(), tag: Tag(8) };
     assert_eq!(one(more), Done::Appended);
     assert_eq!(one(Effect::Sync { file: plain, tag: Tag(9) }), Done::Synced);
-    assert_eq!(std::fs::read(root.join("sealed/plain")).unwrap(), b"plain more");
+    assert_eq!(ok(std::fs::read(root.join("sealed/plain"))), b"plain more");
     // Writable again, so the test's directory can be removed.
-    set_mode(&sealed, 0o644).unwrap();
+    ok(set_mode(&sealed, 0o644));
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::{
+        Names, OpenOptions, SWEEP_CHUNK, Stamp, barrier, io, link, making_parent_unsynced,
+        open_dir, remove, rename, seal, set_mode, stamp_at, stamps, stat, sweepers, sync,
+        sync_existing, truncate_existing, write_atomically, write_back, write_via_temporary,
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::{open_source, prewarm};
+    use crate::{ok, some};
+
+    #[test]
+    fn failed_exclusive_create_preserves_the_other_writers_file() {
+        let root = dir("write-collision");
+        let target = root.join("target");
+        let temporary = root.join("temporary");
+        ok(std::fs::write(&target, b"old"));
+        ok(std::fs::write(&temporary, b"other"));
+        for sync in [true, false] {
+            let error = write_via_temporary(&target, &temporary, b"new", sync).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(ok(std::fs::read(&temporary)), b"other");
+            assert_eq!(ok(std::fs::read(&target)), b"old");
+        }
+    }
+
+    #[test]
+    fn existing_operations_never_create_a_missing_name_or_parent() {
+        let root = dir("existing-only");
+        for path in [root.join("file"), root.join("missing/file")] {
+            assert_eq!(truncate_existing(&path, 3).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(sync_existing(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        assert!(ok(std::fs::read_dir(&root)).next().is_none());
+    }
 
     /// The invariant ([`assert_syncs_a_sealed_file`]'s, on the file calls every driver but the
     /// ring's makes): [`sync`] and [`barrier`] of a file sealed read-only succeed, and of a
@@ -2022,11 +2238,12 @@ mod tests {
     fn a_sync_of_a_file_sealed_read_only_succeeds() {
         let root = dir("sync-sealed");
         let sealed = root.join("sealed");
-        std::fs::write(&sealed, b"placed").unwrap();
-        seal(&sealed, 0o444).unwrap();
-        sync(&sealed).unwrap();
-        barrier(&sealed).unwrap();
-        write_back(&sealed).unwrap();
+        ok(std::fs::write(&sealed, b"placed"));
+        ok(seal(&sealed, 0o444));
+        ok(sync(&sealed));
+        ok(sync_existing(&sealed));
+        ok(barrier(&sealed));
+        ok(write_back(&sealed));
         let before = OpenOptions::new().append(true).create(true).open(&sealed);
         match crate::raw::euid() {
             // Root, whom the kernel lets write any file.
@@ -2037,12 +2254,12 @@ mod tests {
                 "the control: the write-open a sync made before is refused"
             ),
         }
-        sync(&root.join("made")).unwrap();
-        assert_eq!(std::fs::read(root.join("made")).unwrap(), b"");
-        barrier(&root.join("ordered")).unwrap();
+        ok(sync(&root.join("made")));
+        assert_eq!(ok(std::fs::read(root.join("made"))), b"");
+        ok(barrier(&root.join("ordered")));
         assert!(root.join("ordered").is_file());
-        set_mode(&sealed, 0o644).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        ok(set_mode(&sealed, 0o644));
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A new empty directory for the test `name`, removed when the guard drops.
@@ -2058,17 +2275,17 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let root = dir("seal-link");
         let target = root.join("target");
-        std::fs::write(&target, b"bytes").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ok(std::fs::write(&target, b"bytes"));
+        ok(std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)));
         let link = root.join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        ok(std::os::unix::fs::symlink(&target, &link));
         let refused = seal(&link, 0o444).unwrap_err().to_string();
         assert!(refused.contains(crate::SEAL_THROUGH_A_LINK), "{refused}");
         assert!(refused.contains(&*link.to_string_lossy()), "{refused}");
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
-        seal(&target, 0o444).unwrap();
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o444);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ok(std::fs::metadata(&target)).permissions().mode() & 0o777, 0o644);
+        ok(seal(&target, 0o444));
+        assert_eq!(ok(std::fs::metadata(&target)).permissions().mode() & 0o777, 0o444);
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// [`prewarm`] asks for what the cache holds of `like`, and no more than `most`: a file
@@ -2081,20 +2298,20 @@ mod tests {
     fn a_prewarm_asks_for_what_the_cache_holds_up_to_its_most() {
         let root = dir("prewarm");
         let (like, file) = (root.join("like"), root.join("file"));
-        let bytes: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
-        std::fs::write(&like, &bytes).unwrap();
-        std::fs::write(&file, &bytes).unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), bytes.len() as u64);
-        assert_eq!(prewarm(&like, &file, 4096).unwrap(), 4096);
+        let bytes: Vec<u8> = (0..251).cycle().take(1 << 20).collect();
+        ok(std::fs::write(&like, &bytes));
+        ok(std::fs::write(&file, &bytes));
+        assert_eq!(ok(prewarm(&like, &file, u64::MAX)), crate::wide_len(bytes.len()));
+        assert_eq!(ok(prewarm(&like, &file, 4096)), 4096);
         // What both hold: a shorter `file` is asked for no more than its length.
-        std::fs::write(&file, &bytes[..12345]).unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), 12345);
-        std::fs::write(&file, b"").unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), 0);
+        ok(std::fs::write(&file, &bytes[..12345]));
+        assert_eq!(ok(prewarm(&like, &file, u64::MAX)), 12345);
+        ok(std::fs::write(&file, b""));
+        assert_eq!(ok(prewarm(&like, &file, u64::MAX)), 0);
         // A `like` that is not there holds nothing; a `file` that is not there fails.
-        assert_eq!(prewarm(&root.join("none"), &file, u64::MAX).unwrap(), 0);
+        assert_eq!(ok(prewarm(&root.join("none"), &file, u64::MAX)), 0);
         assert!(prewarm(&like, &root.join("none"), u64::MAX).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A seal of a FIFO is refused as no regular file, without blocking on its open
@@ -2104,13 +2321,13 @@ mod tests {
         let root = dir("seal-fifo");
         let fifo = root.join("fifo");
         // std's `mkfifo` is unstable, and this module makes no raw calls.
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(ok(std::process::Command::new("mkfifo").arg(&fifo).status()).success());
         let refused = seal(&fifo, 0o444).unwrap_err().to_string();
         assert!(
             refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a FIFO"),
             "{refused}"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Pins C1 of review 5: a socket fails its open before any `fstat` (`ENXIO`, `EOPNOTSUPP`);
@@ -2121,7 +2338,7 @@ mod tests {
     fn a_socket_is_refused_as_no_regular_file_by_a_clone_and_a_seal() {
         let root = dir("socket");
         let socket = root.join("sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _listener = ok(std::os::unix::net::UnixListener::bind(&socket));
         let refused = open_source(&socket).unwrap_err().to_string();
         assert!(
             refused.contains(crate::CLONE_OF_NO_FILE) && refused.contains("a socket"),
@@ -2132,7 +2349,7 @@ mod tests {
             refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a socket"),
             "{refused}"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// Pins C3 of review 4: a stat that does not follow ([`crate::Effect::Lstat`]) gives a
@@ -2141,14 +2358,14 @@ mod tests {
     fn a_stat_not_followed_gives_the_link_its_own_length() {
         let root = dir("lstat");
         let target = root.join("target");
-        std::fs::write(&target, vec![7u8; 100_000]).unwrap();
+        ok(std::fs::write(&target, vec![7u8; 100_000]));
         let link = root.join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let own = stat(&link, false).unwrap().expect("there");
-        assert_eq!(own.len, target.as_os_str().len() as u64, "the link's own length");
+        ok(std::os::unix::fs::symlink(&target, &link));
+        let own = some(ok(stat(&link, false)));
+        assert_eq!(own.len, crate::wide_len(target.as_os_str().len()), "the link's own length");
         assert!(!own.dir);
-        assert_eq!(stat(&link, true).unwrap().expect("there").len, 100_000);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(some(ok(stat(&link, true))).len, 100_000);
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A write, rename or link whose directories are missing makes them and is done; one
@@ -2158,14 +2375,14 @@ mod tests {
     #[test]
     fn missing_directories_are_made_where_a_call_needs_them() {
         let root = dir("parents");
-        write_atomically(&root.join("a/b/whole"), b"whole").unwrap();
-        assert_eq!(std::fs::read(root.join("a/b/whole")).unwrap(), b"whole");
-        write_atomically(&root.join("a/b/whole"), b"again").unwrap();
-        assert_eq!(std::fs::read(root.join("a/b/whole")).unwrap(), b"again");
-        rename(&root.join("a/b/whole"), &root.join("c/d/moved")).unwrap();
-        assert_eq!(std::fs::read(root.join("c/d/moved")).unwrap(), b"again");
-        link(&root.join("c/d/moved"), &root.join("e/linked")).unwrap();
-        assert_eq!(std::fs::read(root.join("e/linked")).unwrap(), b"again");
+        ok(write_atomically(&root.join("a/b/whole"), b"whole"));
+        assert_eq!(ok(std::fs::read(root.join("a/b/whole"))), b"whole");
+        ok(write_atomically(&root.join("a/b/whole"), b"again"));
+        assert_eq!(ok(std::fs::read(root.join("a/b/whole"))), b"again");
+        ok(rename(&root.join("a/b/whole"), &root.join("c/d/moved")));
+        assert_eq!(ok(std::fs::read(root.join("c/d/moved"))), b"again");
+        ok(link(&root.join("c/d/moved"), &root.join("e/linked")));
+        assert_eq!(ok(std::fs::read(root.join("e/linked"))), b"again");
         let missing = rename(&root.join("nothing"), &root.join("f/to")).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(!root.join("f").exists(), "a rename of nothing made its target's directory");
@@ -2173,11 +2390,11 @@ mod tests {
         let opened = making_parent_unsynced(&appended, || {
             OpenOptions::new().create(true).append(true).open(&appended)
         });
-        std::io::Write::write_all(&mut opened.unwrap(), b"line").unwrap();
-        assert_eq!(std::fs::read(root.join("g/h")).unwrap(), b"line");
+        ok(std::io::Write::write_all(&mut ok(opened), b"line"));
+        assert_eq!(ok(std::fs::read(root.join("g/h"))), b"line");
         let under_a_file = write_atomically(&root.join("e/linked/under"), b"x").unwrap_err();
         assert_eq!(under_a_file.raw_os_error(), Some(i32::from(blaze_sys::Errno::NotDir.raw())));
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A remove unlinks a file or symbolic link, removes an empty directory, is done when
@@ -2185,17 +2402,17 @@ mod tests {
     #[test]
     fn a_remove_takes_files_links_and_empty_directories() {
         let root = dir("remove");
-        std::fs::write(root.join("file"), b"x").unwrap();
-        std::fs::create_dir(root.join("empty")).unwrap();
-        std::fs::create_dir_all(root.join("full/in")).unwrap();
-        std::os::unix::fs::symlink(root.join("full"), root.join("link")).unwrap();
+        ok(std::fs::write(root.join("file"), b"x"));
+        ok(std::fs::create_dir(root.join("empty")));
+        ok(std::fs::create_dir_all(root.join("full/in")));
+        ok(std::os::unix::fs::symlink(root.join("full"), root.join("link")));
         for it in ["file", "empty", "link", "missing"] {
-            remove(&root.join(it)).unwrap();
+            ok(remove(&root.join(it)));
             assert!(std::fs::symlink_metadata(root.join(it)).is_err(), "{it}");
         }
         assert!(remove(&root.join("full")).is_err());
         assert!(root.join("full/in").is_dir());
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// A sweep takes a thread per [`SWEEP_CHUNK`] names, never more than the cores and never
@@ -2206,12 +2423,12 @@ mod tests {
         assert_eq!(sweepers(SWEEP_CHUNK, 16), 1);
         assert_eq!(sweepers(SWEEP_CHUNK + 1, 16), 2);
         assert_eq!(sweepers(50_000, 16), 16);
-        assert_eq!(sweepers(50_000, 256), 50_000usize.div_ceil(SWEEP_CHUNK));
+        assert_eq!(sweepers(50_000, 256), crate::chunks_for(50_000usize, SWEEP_CHUNK));
         assert_eq!(sweepers(50_000, 0), 1);
         for names in [1, SWEEP_CHUNK, SWEEP_CHUNK + 1, 50_000, 1 << 20] {
             for cores in [1, 3, 8, 16, 64, 256] {
                 let threads = sweepers(names, cores);
-                let each = names.div_ceil(threads);
+                let each = crate::chunks_for(names, threads);
                 assert!(threads <= cores.max(1) && (threads - 1) * each < names, "{names} {cores}");
             }
         }
@@ -2228,21 +2445,21 @@ mod tests {
         for at in 0..count {
             let name = format!("f{at}");
             if at % 3 == 0 {
-                std::fs::write(root.join(&name), vec![b'x'; at % 7]).unwrap();
+                ok(std::fs::write(root.join(&name), vec![b'x'; at % 7]));
             }
             assert!(names.push_str(&name));
         }
-        let swept = stamps(&root, &names).unwrap();
+        let swept = ok(stamps(&root, &names));
         assert_eq!(swept.len(), count);
-        let one = open_dir(&root).unwrap();
+        let one = ok(open_dir(&root));
         for (at, stamp) in swept.iter().enumerate() {
             assert_eq!(*stamp, stamp_at(one.as_fd(), names.c_str(at)), "name {at}");
             match at % 3 {
-                0 => assert_eq!(stamp.size, (at % 7) as u64, "name {at}"),
+                0 => assert_eq!(stamp.size, crate::wide_len(at % 7), "name {at}"),
                 _ => assert_eq!(*stamp, Stamp::GONE, "name {at}"),
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
+        ok(std::fs::remove_dir_all(root));
     }
 
     /// `write_atomically` (macOS `F_BARRIERFSYNC` + single `F_FULLFSYNC` in `commit_rename`)
@@ -2253,25 +2470,24 @@ mod tests {
         let root = dir("atomic-roundtrip");
         let target = root.join("deep/nested/file.bin");
         let first = vec![0x42u8; 32 << 10];
-        write_atomically(&target, &first).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), first);
+        ok(write_atomically(&target, &first));
+        assert_eq!(ok(std::fs::read(&target)), first);
 
         let second = b"replaced atomically".to_vec();
-        write_atomically(&target, &second).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), second);
+        ok(write_atomically(&target, &second));
+        assert_eq!(ok(std::fs::read(&target)), second);
 
         // No leftover temp files next to `target`.
-        let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let names: Vec<_> = ok(std::fs::read_dir(some(target.parent())))
+            .map(|e| ok(e).file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["file.bin"]);
 
         // Cross-directory durable rename.
         let moved = root.join("other/place/moved.bin");
-        rename(&target, &moved).unwrap();
+        ok(rename(&target, &moved));
         assert!(!target.exists());
-        assert_eq!(std::fs::read(&moved).unwrap(), second);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ok(std::fs::read(&moved)), second);
+        ok(std::fs::remove_dir_all(root));
     }
 }

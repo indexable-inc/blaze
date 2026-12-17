@@ -1,0 +1,94 @@
+{
+  "crate": "blaze-ecs-explorer",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4098,
+  "fixed": [
+    {
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Stream reflected query rows, retain serialization errors and report graph and rendering failures.",
+      "mechanism": "handle_query feeds World::for_each_entity_value directly into Value::List storage. The sparse batch test uses guarded cap::Vec and checks early error propagation. Error responses preserve JSON and TAB diagnostics. ui::graph::step_and_pack returns Result<(), EcsError> to ExplorerApp::step_graph and graph tests. ui::icons::write_icon<W: core::fmt::Write>(&mut W, Icon, u8, &str) returns core::fmt::Result to ui/mod.rs. ExplorerApp exposes graph_error and render_error. HTML streams attachment options directly. Refused icon writes and malformed graph labels have regression cases. HTTP formatting checks writer allocation and formatter results before publishing bytes.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/tests.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs",
+        "crates/blaze-ecs-explorer/src/ui/icons.rs",
+        "crates/blaze-ecs-explorer/src/ui/mod.rs"
+      ]
+    },
+    {
+      "pr": 4098,
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Validate query filters in either order and restore Stage-0 compatibility",
+      "mechanism": "Continue validating filters after an unknown required term so ambiguous names and malformed percent encoding still return HTTP 400. Use map_or for generation checks and picking ties. Check adjacent hit slots before binary search, preserving duplicates and sorting only unsorted inputs.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/tests.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs"
+      ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing in HTTP trimming, snapshot lookups and graph rendering.",
+      "mechanism": "Trim with slice splits, check sorted lookups and hierarchy flag writes, retain collapsed slots by generation and compare adjacent graph hits with iterators.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs",
+        "crates/blaze-ecs-explorer/src/ui/mod.rs"
+      ]
+    },
+    {
+      "lane": "H496",
+      "severity": "P1",
+      "summary": "Removed 181 expect calls from explorer and graph tests.",
+      "mechanism": "Explorer fixtures and graph setup report failures through test results and assertions.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/tests.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Coordinate Result returns for WASM rendering and graph stepping.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/ui/mod.rs"
+      ],
+      "blocked_by": "crates/blaze-ecs-wasm/src/lib.rs consumes ExplorerApp methods directly. The following extern C functions each take (h: *mut Handle) -> usize and call (&mut self) -> &str using alloc: Alloc<'_> methods respectively. explorer_render_sidebar calls render_sidebar, explorer_render_main calls render_main, explorer_render_status calls render_status_json and explorer_fit_graph calls fit_graph_json. explorer_graph_step(h: *mut Handle, dt: f32) calls step_graph(&mut self, dt: f32) using alloc: Alloc<'a>. explorer_load_world(h: *mut Handle, ptr: *const u8, len: usize) -> i32 and explorer_action(h: *mut Handle, ptr: *const u8, len: usize) -> i32 use load_world_json and apply_action_json respectively, both (&mut self, bytes: &[u8]) -> bool using alloc: Alloc<'a>. These signatures are unchanged."
+    },
+    {
+      "severity": "P2",
+      "summary": "Sparse reflected components are inspectable but read-only in Explorer. Legacy slot-only snapshots lack generation protection.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/ui/mod.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H193 gives blaze-ecs-explorer sole ownership of explorer.rs (sans-IO HTTP API and embedded HTML) and ui/** (relational UI, icons, logo and WebGPU graph layout). Both modules use public blaze-ecs APIs. H464 edition readiness is true by static inspection."
+  },
+  "conclusions": [
+    "H464 static review. Kept explicit derives for Stage-0 and typed map insertion and tree removal results. Reviewed #4296 explorer, graph, icon and UI callers, allocator arguments and teardown with no mismatch found. edition_2026_11_ready = true.",
+    "The explorer module and crate root expose the HTTP handlers, ExplorerResponse and EXPLORER_HTML.",
+    "blaze-ecs-wasm imports ExplorerApp from blaze_ecs_explorer::ui and MAX_NODE_RADIUS from blaze_ecs_explorer::ui::graph.",
+    "Ten tests moved with the API, including HTTP framing, generation checks, reflection and WebGPU buffer coverage. Two more tests moved with ui/graph.rs.",
+    "H237 reviewed blaze-data, blaze-ecs, blaze-hex, blaze-int, blaze-json, blaze-math, blaze-own and blaze-tab calls. Query results sort by entity slot and reflected maps retain insertion order. Source review only. No compilation or tests ran.",
+    "H265 after #4098. Replaced two graph lint expectations and one slice trim_ascii call. Both ends use the same ASCII whitespace predicate, including the empty-body case. No mismatch found in ECS query and reflection APIs, JSON, data, formatting, UI, math or allocation contracts. Static source review against origin/main only. No compilation or tests ran.",
+    "H298 static review. Query results sort by entity slot. Reflection maps, graph buffers and UI output showed no hash-order leak. No mismatch found with public ECS APIs or listed Stage-0 trap. No compilation or tests ran.",
+    "H321 after H298 (#4152). Wildcard arms match strings, string pairs or HTTP status codes. Fallible capacity requests use existing data lengths. No remaining listed panic constructs at runtime, narrowing casts, unordered hash iteration, partial comparison unwraps or listed Stage-0 traps found in production Rust. Static review only. No compilation or tests ran.",
+    "H375 static review. Handled failed graph record writes and search allocations, removed redundant lint allowances and kept the owned query result vector required by Value::List. No compilation or tests ran.",
+    "H419 static review. crates/harness/harness-native-flecs/src/world.rs WorldRef::handle_explorer_http<'b>(self, raw_http: &[u8], alloc: Alloc<'b>) -> Result<blaze_own::Vec<u8, Alloc<'b>>, blaze_own::AllocFailure> calls handle_http_request<'a>(&mut World<'a>, &[u8]) -> Result<CapVec<u8>, AllocFailure> using alloc: Alloc<'a>. The API is preserved. Value::List and map keys require blaze-data owned buffers. Map::try_insert is crate-private, and blaze-json::to_string_in and blaze-tab::write_pretty report encoding errors but lack fallible allocation APIs. No builds or tests ran.",
+    "H496 static review. All affected calls were in test code. Production APIs are unchanged. No builds or tests ran."
+  ]
+}

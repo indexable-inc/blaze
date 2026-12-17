@@ -1,6 +1,6 @@
 //! A lookup through glob edges ([`through_in`]) with its working memory owned by the caller
 //! ([`ThroughScratch`]): the same walk and the same least fixpoint as [`crate::through`], with
-//! two changes of cost and none of answer.
+//! reusable storage and a frontier of importers whose inputs changed.
 //!
 //! - Slots, not searches. A source reached is numbered (its slot) once, when the walk first
 //!   meets it; each edge is resolved to its target's slot once, when its node is walked; the
@@ -20,19 +20,18 @@
 //!   ends), so a scratch is kept across walks, sources and worlds with no lifetime of a world
 //!   in its type.
 //!
-//! Output is the old function's exactly: the sources are read in the same order (breadth
-//! first, each once, by key), each node's edges are merged in the same order, and the rounds
-//! and their bound are the same. A map's order never reaches an answer: the key index is a
+//! Sources are read breadth first, each once by key. Each importer still merges edges in
+//! declaration order. A map's order never reaches an answer: the key index is a
 //! lookup only. The memo lives for one call; the scratch holds no answer between calls.
 
-use core::ptr;
+use crate::column::wide;
 
 use blaze_id::ItemKey;
-use blaze_own::{Alloc, cap::Vec, swap_linear};
+use blaze_own::{Alloc, Int, cap::Vec, swap_linear};
 
 use crate::scratch::{ScratchMap, ScratchVec, scratch_map};
 
-use crate::kind::{Def, Visibility};
+use crate::kind::{AmbiguityKind, Def, Visibility};
 use crate::through::{Asker, MAX_REACHED, Node, Passed, SeenFrom, Sources, Through, merge};
 
 /// Up to this many reached sources a key is found by a linear scan of them (a few cache lines,
@@ -45,6 +44,11 @@ const LINEAR: usize = 16;
 struct Reached<'w> {
     node: Node<'w>,
     first_edge: u32,
+    /// Reverse CSR row start, initially the count, then the end during filling.
+    first_importer: u32,
+    queued: bool,
+    /// One cell of the FIFO ring, indexed by queue position independently of node identity.
+    queue_slot: u32,
 }
 
 /// The working memory of [`through_in`], owned by its caller and passed in by `&mut`: cleared
@@ -65,6 +69,10 @@ pub struct ThroughScratch<'a> {
     /// The slot of each walked edge's source, node after node, resolved once when its node is
     /// walked (node `i`'s edges from `reached[i].first_edge`).
     edge_slots: ScratchVec<'a, u32>,
+    /// Target -> importers, one importer slot per forward edge.
+    rev_edges: ScratchVec<'a, u32>,
+    #[cfg(test)]
+    pops: usize,
     /// Slot -> its value so far in the fixpoint.
     vals: ScratchVec<'a, Option<Passed>>,
     /// How many times a key was looked up among the reached sources, over the scratch's life:
@@ -86,6 +94,9 @@ impl<'a> ThroughScratch<'a> {
             index: scratch_map(alloc),
             reached: ScratchVec::new_in(alloc),
             edge_slots: ScratchVec::new_in(alloc),
+            rev_edges: ScratchVec::new_in(alloc),
+            #[cfg(test)]
+            pops: 0,
             vals: ScratchVec::new_in(alloc),
             finds: 0,
             walks: 0,
@@ -118,6 +129,11 @@ impl<'a> ThroughScratch<'a> {
         self.keys.clear();
         self.index.0.clear();
         self.edge_slots.clear();
+        self.rev_edges.clear();
+        #[cfg(test)]
+        {
+            self.pops = 0;
+        }
         if !self.stale_values {
             self.vals.clear();
         }
@@ -127,20 +143,19 @@ impl<'a> ThroughScratch<'a> {
     /// world's edges and chains through it, and gives the block back, empty, when it ends.
     fn walk<'s, 'w>(&'s mut self) -> Walk<'s, 'a, 'w> {
         self.clear();
-        self.walks += 1;
+        self.walks = self.walks.saturating_add(1);
         let mut walk = Walk { reached: ScratchVec::new_in(self.alloc), edges: 0, scratch: self };
         walk.swap_empty_nodes();
         walk
     }
 
-    /// The capacities of every buffer: a second walk of a graph no larger than the first does
-    /// not grow them (the reuse test reads it).
+    /// Capacities by role. Edge slots include both directions of the graph.
     pub fn capacities(&self) -> [usize; 5] {
         [
             self.keys.capacity(),
             self.index.0.capacity(),
             self.reached.capacity(),
-            self.edge_slots.capacity(),
+            self.edge_slots.capacity() + self.rev_edges.capacity(),
             self.vals.capacity(),
         ]
     }
@@ -166,17 +181,22 @@ impl<'w> Walk<'_, '_, 'w> {
     /// Lend or return only the empty backing block. Each guard keeps its typed cleanup.
     fn swap_empty_nodes(&mut self) {
         self.reached.clear();
-        let stored = ptr::from_mut(&mut *self.scratch.reached).cast::<Vec<Reached<'w>>>();
-        // SAFETY: The stored list starts empty and only receives an empty list here.
-        // Both use scratch.alloc, have identical layouts and are exclusively borrowed.
-        // No reference to this walk's world can reach the 'static list.
+        debug_assert!(self.scratch.reached.is_empty());
+        let stored = with alloc = self.scratch.alloc {
+            core::ptr::addr_of_mut!(*self.scratch.reached).cast::<Vec<Reached<'w>>>()
+        };
+        // SAFETY: the cast preserves the exclusive borrow of the disjoint stored
+        // vector and changes only a lifetime. Both vectors use scratch.alloc.
+        // Storage starts empty and only receives empty vectors here. Even on
+        // unwind, clear removes all Reached values (Copy, no destructors) before
+        // the non-panicking mem::swap, so no world borrow becomes 'static.
         unsafe { swap_linear(&mut *stored, &mut *self.reached) };
     }
 
     /// The slot of `key`, if the walk has reached it.
     fn find(&mut self, key: ItemKey) -> Option<u32> {
         let scratch = &mut *self.scratch;
-        scratch.finds += 1;
+        scratch.finds = scratch.finds.saturating_add(1);
         if scratch.keys.len() <= LINEAR {
             let at = scratch.keys.iter().position(|k| *k == key)?;
             // Below MAX_REACHED, so it fits.
@@ -208,7 +228,7 @@ impl<'w> Walk<'_, '_, 'w> {
                 scratch.vals.push(None);
             }
         }
-        self.reached.push(Reached { node, first_edge });
+        self.reached.push(Reached { node, first_edge, first_importer: 0, queued: false, queue_slot: 0 });
         Some(slot)
     }
 }
@@ -276,38 +296,107 @@ fn walk_sources<'w, W: Sources<'w>>(
     }
     // Every edge was walked once, in the order the nodes and their edges were reached:
     // `edge_slots[reached[i].first_edge + j]` is node i's edge j's.
-    debug_assert_eq!(walk.scratch.edge_slots.len(), walk.edges as usize);
-    let reached = &walk.reached;
-    let ThroughScratch { edge_slots, vals, .. } = &mut *walk.scratch;
+    debug_assert_eq!(walk.scratch.edge_slots.len(), wide(walk.edges));
+    let reached = &mut walk.reached;
+    let scratch = &mut *walk.scratch;
+    let ThroughScratch { edge_slots, rev_edges, vals, .. } = scratch;
     let n = reached.len();
-    // Every round either settles or raises some value one step in a lattice of height 4 per
-    // source (none, one item, wider, ambiguous), so the bound is never reached by a sound walk.
+
+    // Prefix sums give exclusive row ends. Fill backwards so the cursors finish
+    // at row starts, without a second array of offsets. The total fits walk.edges.
+    rev_edges.resize(edge_slots.len(), 0);
+    for &target in edge_slots.iter() {
+        reached[wide(target)].first_importer += 1;
+    }
     let bound = 4 * n + 2;
-    for _ in 0..bound {
-        let mut changed = false;
-        for i in 0..n {
-            let Reached { node: Node::Edges { edges, krate, chain }, first_edge } = reached[i] else { continue };
-            let asker = Asker { krate, chain };
-            let mut acc = None;
-            // Each edge read where the world holds it (a record's row decodes its 48 bytes).
-            for (j, e) in edges.iter().enumerate() {
-                let Some(p) = vals[edge_slots[first_edge as usize + j] as usize] else { continue };
-                if !p.vis.visible_from(asker) {
-                    continue;
-                }
-                let p = Passed { vis: Visibility::narrower(e.vis, p.vis, asker), ..p };
-                acc = Some(merge(acc, p, asker));
-            }
-            if acc != vals[i] {
-                vals[i] = acc;
-                changed = true;
+    let mut end = 0;
+    // Each importer has at most chain.len() + 2 visibility levels (its
+    // ancestors including itself, its crate and Public). Count acquisition
+    // in those levels, then budget separately for each possible decrease
+    // in definition key (at most one per terminal) and ambiguity tag.
+    let mut terminals = 0u64;
+    let mut updates = 0u64;
+    for row in reached.iter_mut() {
+        end += row.first_importer;
+        row.first_importer = end;
+        match row.node {
+            Node::Value(Some(_)) => terminals += 1,
+            Node::Value(None) => {}
+            Node::Edges { chain, .. } => {
+                // A slot is popped at most once per wave, even for a longer chain.
+                updates += (chain.len().min(bound) + 2 + AmbiguityKind::ALL.len()).widen_to::<u64>();
             }
         }
-        if !changed {
+    }
+    updates += terminals * n.widen_to::<u64>();
+    let mut head = 0;
+    let mut pending = 0;
+    for i in 0..n {
+        let importer = u32::try_from(i).map_err(|_| Through::Unbounded)?;
+        let start = wide(reached[i].first_edge);
+        let stop = wide(reached.get(i + 1).map_or(walk.edges, |r| r.first_edge));
+        let mut seeded = false;
+        for &target in &edge_slots[start..stop] {
+            let row = &mut reached[wide(target)];
+            row.first_importer -= 1;
+            rev_edges[wide(row.first_importer)] = importer;
+            seeded |= matches!(row.node, Node::Value(Some(_)));
+        }
+        if seeded {
+            reached[i].queued = true;
+            reached[pending].queue_slot = importer;
+            pending += 1;
+        }
+    }
+
+    // One frontier per propagation step. Each slot occurs at most once per
+    // frontier. Keep the original round limit even for inconsistent sources.
+    for _ in 0..bound {
+        if pending == 0 {
             return match (vals[0], open) {
                 (None, Some(stop)) => Err(Through::Stop(stop)),
                 (v, _) => Ok(v),
             };
+        }
+        for _ in 0..pending {
+            let i = wide(reached[head].queue_slot);
+            head = (head + 1) % n;
+            pending -= 1;
+            // Clear before recomputing so even a self-loop can requeue.
+            reached[i].queued = false;
+            #[cfg(test)]
+            {
+                scratch.pops += 1;
+            }
+            let row = &reached[i];
+            let Node::Edges { edges, krate, chain } = row.node else {
+                return Err(Through::Unbounded);
+            };
+            let asker = Asker { krate, chain };
+            let mut acc = None;
+            for (j, e) in edges.iter().enumerate() {
+                let Some(p) = vals[wide(edge_slots[wide(row.first_edge) + j])] else { continue };
+                // A re-export must be visible to its own importer. Keeping both
+                // scopes on the importer's ancestor chain (or crate or Public)
+                // makes narrowing and joining monotone on a module tree, so
+                // the least fixpoint is independent of the worklist order.
+                if e.vis.visible_from(asker) && p.vis.visible_from(asker) {
+                    let p = Passed { vis: Visibility::narrower(e.vis, p.vis, asker), ..p };
+                    acc = Some(merge(acc, p, asker));
+                }
+            }
+            if acc != vals[i] {
+                updates = updates.checked_sub(1).ok_or(Through::Unbounded)?;
+                vals[i] = acc;
+                let stop = wide(reached.get(i + 1).map_or(walk.edges, |r| r.first_importer));
+                for &importer in &rev_edges[wide(row.first_importer)..stop] {
+                    if !reached[wide(importer)].queued {
+                        reached[wide(importer)].queued = true;
+                        reached[(head + pending) % n].queue_slot = importer;
+                        pending += 1;
+                    }
+                }
+            }
         }
     }
     Err(Through::Unbounded)

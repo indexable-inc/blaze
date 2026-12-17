@@ -1,0 +1,91 @@
+{
+  "crate": "blaze-memchr",
+  "edition_2026_11_ready": false,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Enforce linear worst-case Two-Way substring search and conditional forbid(unsafe_code)",
+      "mechanism": "Hardened Two-Way substring search in lib.rs for linear worst-case time and exhausted-iterator handling, added conditional #![cfg_attr(..., forbid(unsafe_code))] for pure-safe targets, audited SIMD unsafe loads/bounds, fixed no_std test imports, and added regression tests.",
+      "files": [
+        "crates/blaze-memchr/src/lib.rs",
+        "crates/blaze-memchr/src/simd/tests.rs",
+        "crates/blaze-memchr/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Replace unsupported slice and sign conversions across SIMD backends.",
+      "mechanism": "Checked full-width prefixes before loads and reinterpreted x86 masks as u32 and extracted lanes as u64 via native-endian bytes.",
+      "files": [
+        "crates/blaze-memchr/src/simd/mod.rs",
+        "crates/blaze-memchr/src/simd/neon.rs",
+        "crates/blaze-memchr/src/simd/scan.rs",
+        "crates/blaze-memchr/src/simd/swar.rs",
+        "crates/blaze-memchr/src/simd/tests.rs",
+        "crates/blaze-memchr/src/simd/x86.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Remove unchecked Two-Way and AVX2 indexing.",
+      "mechanism": "Use checked search windows and destructure the four AVX2 result words.",
+      "files": [
+        "crates/blaze-memchr/src/lib.rs",
+        "crates/blaze-memchr/src/simd/x86.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Remove four internal SIMD macros.",
+      "mechanism": "Share scanner functions across native and SWAR modules, retain AVX2 target-feature boundaries in explicit methods and compare test results with typed helpers.",
+      "files": [
+        "crates/blaze-memchr/src/simd/mod.rs",
+        "crates/blaze-memchr/src/simd/scan.rs",
+        "crates/blaze-memchr/src/simd/swar.rs",
+        "crates/blaze-memchr/src/simd/tests.rs",
+        "crates/blaze-memchr/src/simd/x86.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Allocation-free NEON/AVX2/SSE2/SWAR byte scanner shared across 10 workspace crates; audited clean in H49 (#3909) and synced in H75 (#3935)."
+  },
+  "conclusions": [
+    "Deep H49 audit (#3909) found zero P0/P1 alignment, pointer-bounds, SIMD mask, or fallback defects in crates/blaze-memchr/src/**; ledger synced in H75 (#3935).",
+    "Wave-3 H188 audit hardened Two-Way substring complexity, audited SIMD unsafe blocks, and enforced conditional forbid(unsafe_code) (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static review found no workspace signature mismatch and preserved load bounds across SWAR, NEON, SSE2 and AVX2."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review of full-width loads, lane masks, reverse scans and scalar tails found no listed Stage-0 calls or parity defects. Existing scalar, SWAR and native comparisons span lengths 0 through 513 at every alignment modulo 64. Tests not run."
+    },
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. Search bounds are checked and SIMD dispatch is unchanged.",
+    "H376 static review. Test vectors use alloc. No blaze-own or blaze-std dependency.",
+    {
+      "lane": "H410",
+      "summary": "Static audit found no stored-allocator containers, panicking production APIs or macro_rules definitions to migrate. Two-Way search checks windows, SIMD loads require full prefixes and reverse scans bound both slice lengths before splitting. The chunk_parity expectations and alloc::vec::Vec uses are test-only. No external callers block a migration."
+    },
+    {
+      "lane": "H447",
+      "summary": "Static review found src ready, including the SIMD unsafe opt-in. #4279 changed no memchr signatures and no caller mismatch was found. The package remains blocked by examples/cost.rs, which uses std::time::Instant and print!/println!."
+    },
+    {
+      "lane": "H480",
+      "summary": "Static review found no numeric casts or unchecked indexing in cost.rs. It still uses std timing and console output. Added tests for callback offset overflow and early errors in vector and scalar newline scans. No builds or tests run."
+    }
+  ]
+}

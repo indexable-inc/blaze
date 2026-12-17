@@ -10,16 +10,20 @@ use blaze_own::AllocFailure;
 pub enum PathWhy {
     /// No name at all (or only `.` and `/`), for an entry other than the top directory.
     Empty,
-    /// Starts at `/`: outside any destination.
+    /// Starts at `/` or names a Windows drive.
     Absolute,
     /// A `..` component.
     Parent,
-    /// A NUL byte (only a pax or GNU long name can hold one).
+    /// An embedded NUL byte before the end of the name.
     Nul,
     /// A `\`, which some readers take as a separator.
     Backslash,
+    /// A line separator in a source tree listing.
+    Newline,
+    /// A component reserved for repository metadata.
+    Repository,
     /// Not UTF-8: cargo's names are, and a path is handed out as text.
-    NotUtf8,
+    NotUtf8(core::str::Utf8Error),
     /// Longer than the caller allows.
     TooLong { len: u32, most: u32 },
     /// A path the writer was given that is not already in normal form (`a//b`, `./a`, `a/`).
@@ -42,7 +46,7 @@ pub enum Field {
 pub enum Why {
     /// The header's checksum is not the sum of its bytes.
     Checksum { stored: u64, computed: u64 },
-    /// A number field that is no octal or base-256 number, or overflows.
+    /// A malformed, overflowing or inapplicable numeric field.
     Number(Field),
     /// One zero block then a block that is not zero: no end, and no header.
     EndBlock,
@@ -50,7 +54,7 @@ pub enum Why {
     Truncated,
     /// A pax header or GNU long name bigger than the caller allows.
     MetaOver { size: u64, most: u32 },
-    /// A pax record that is no `<len> <key>=<value>\n`.
+    /// Malformed, conflicting or misplaced pax or GNU extensions.
     PaxRecord,
     /// An entry of a type tar has but this reader does not take (sparse, volume, multi-volume...).
     Kind(u8),
@@ -62,7 +66,7 @@ pub enum Why {
     Path(PathWhy),
     /// A link's target is refused.
     Target(PathWhy),
-    /// A symbolic link whose target, read from the link's directory, leaves the destination.
+    /// A symbolic link whose target contains a parent step.
     TargetEscapes,
     /// A path that runs through (or is) an earlier symbolic link: writing it would follow
     /// the link.
@@ -70,6 +74,12 @@ pub enum Why {
     /// A symbolic link at a directory an earlier link's target runs through: it would move
     /// where that target points.
     UnderTarget,
+    /// Two entries name the same normalized path.
+    Duplicate,
+    /// A non-directory also serves as a directory.
+    PathConflict,
+    /// A hard link must name a file already present in this archive.
+    HardLinkTarget,
     /// A file bigger than the caller allows.
     EntryOver { size: u64, most: u64 },
     /// The files together are bigger than the caller allows.
@@ -92,15 +102,18 @@ impl Name {
     pub const NONE: Name = Name { bytes: [0; 96], len: 0, cut: false };
 
     pub(crate) fn of(raw: &[u8]) -> Name {
-        let len = raw.len().min(96);
         let mut bytes = [0; 96];
-        bytes[..len].copy_from_slice(&raw[..len]);
-        Name { bytes, len: len as u8, cut: raw.len() > 96 }
+        let mut len = 0u8;
+        for (dst, &byte) in bytes.iter_mut().zip(raw) {
+            *dst = byte;
+            len += 1;
+        }
+        Name { bytes, len, cut: raw.len() > bytes.len() }
     }
 
     /// The name's bytes as kept.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes)
     }
 }
 
@@ -141,11 +154,13 @@ impl fmt::Display for PathWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PathWhy::Empty => f.write_str("is empty"),
-            PathWhy::Absolute => f.write_str("is absolute"),
+            PathWhy::Absolute => f.write_str("is absolute or contains a Windows drive prefix"),
             PathWhy::Parent => f.write_str("has a `..` component"),
             PathWhy::Nul => f.write_str("holds a NUL byte"),
             PathWhy::Backslash => f.write_str("holds a backslash"),
-            PathWhy::NotUtf8 => f.write_str("is not UTF-8"),
+            PathWhy::Newline => f.write_str("holds a newline"),
+            PathWhy::Repository => f.write_str("contains a reserved `.git` component"),
+            PathWhy::NotUtf8(error) => write!(f, "is not UTF-8: {error}"),
             PathWhy::TooLong { len, most } => write!(f, "is {len} bytes long, past the most allowed, {most}"),
             PathWhy::NotNormal => f.write_str("is not in normal form (no empty or `.` components, no trailing `/`)"),
         }
@@ -170,21 +185,24 @@ impl fmt::Display for Why {
             Why::Checksum { stored, computed } => {
                 write!(f, "the header's checksum is {stored}, its bytes sum to {computed}")
             }
-            Why::Number(field) => write!(f, "the {field:?} field is no number"),
+            Why::Number(field) => write!(f, "invalid or overflowing {field:?} field"),
             Why::EndBlock => f.write_str("a zero block followed by one that is not zero"),
             Why::Truncated => f.write_str("the input ended inside the archive"),
             Why::MetaOver { size, most } => {
                 write!(f, "a pax header or long name of {size} bytes, past the most allowed, {most}")
             }
-            Why::PaxRecord => f.write_str("a pax record that is no `<len> <key>=<value>\\n`"),
+            Why::PaxRecord => f.write_str("malformed, conflicting or misplaced pax or GNU extension"),
             Why::Kind(kind) => write!(f, "an entry of type {:?}, which is not read", char::from(kind)),
             Why::Device(kind) => write!(f, "a device or FIFO entry (type {:?})", char::from(kind)),
             Why::LinksRefused => f.write_str("a link, and this archive may hold none"),
             Why::Path(why) => write!(f, "its path {why}"),
             Why::Target(why) => write!(f, "its link target {why}"),
-            Why::TargetEscapes => f.write_str("a symbolic link whose target leaves the destination"),
+            Why::TargetEscapes => f.write_str("a symbolic link whose target contains a parent step"),
             Why::ThroughLink => f.write_str("its path runs through an earlier symbolic link"),
             Why::UnderTarget => f.write_str("a symbolic link where an earlier link's target runs"),
+            Why::Duplicate => f.write_str("its path was already declared"),
+            Why::PathConflict => f.write_str("a non-directory is used as a directory"),
+            Why::HardLinkTarget => f.write_str("a hard link must name an earlier file"),
             Why::EntryOver { size, most } => write!(f, "a file of {size} bytes, past the most allowed, {most}"),
             Why::TotalOver { most } => write!(f, "the files pass the most bytes allowed in all, {most}"),
             Why::EntriesOver { most } => write!(f, "more than the most entries allowed, {most}"),

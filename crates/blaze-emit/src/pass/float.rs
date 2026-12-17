@@ -31,7 +31,7 @@ mod math;
 
 use blaze_lir::{FloatCond, Op, Ty, Value};
 
-use super::{EmitError, Pass, unsupported};
+use super::{FloatOp, EmitError, Pass, unsupported};
 use super::float_width::FloatWidth;
 use crate::enc::{self, Cond, X9, X10};
 
@@ -77,12 +77,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.fld(v, value, double);
     }
 
-    pub(super) fn float(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
+    pub(super) fn float(&mut self, inst: usize, kind: FloatOp) -> Result<(), EmitError> {
+        let op = self.view.op(inst);
         let view = self.view;
         let mut o = view.operands(inst);
-        let result = || Self::float_ty(view.ty(Value(inst as u32)));
-        match op {
-            Op::Fconst => {
+        let result_ty = view.ty(super::inst_value(inst)?);
+        let result = || Self::float_ty(result_ty);
+        match kind {
+            FloatOp::Fconst => {
                 let double = result().ok_or(unsupported(inst, op, "a float constant of other than `f32`"))?;
                 if double {
                     return Err(unsupported(inst, op, "an `f64` constant in one word"));
@@ -90,36 +92,21 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.mov_imm(X9, u64::from(o.imm()));
                 self.st(X9, inst);
             }
-            Op::FconstWide => {
-                let words = o.constant();
-                if result() != Some(true) || words.len() != 2 {
+            FloatOp::FconstWide => {
+                let (Some(true), &[a, b]) = (result(), o.constant()) else {
                     return Err(unsupported(inst, op, "a wide float constant of other than `f64` (`f16`, `f128`)"));
-                }
-                self.mov_imm(X9, u64::from(words[0]) | (u64::from(words[1]) << 32));
+                };
+                self.mov_imm(X9, u64::from(a) | (u64::from(b) << 32));
                 self.st(X9, inst);
             }
-            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv => {
-                let (a, b) = (o.value(), o.value());
-                let double = self.float_of(inst, op, a)?;
-                self.fld(V0, a, double);
-                self.fld(V1, b, double);
-                let opcode = match op {
-                    Op::Fadd => 0b0010,
-                    Op::Fsub => 0b0011,
-                    Op::Fmul => 0b0000,
-                    _ => 0b0001,
-                };
-                self.put(enc::fbin(opcode, double, V0, V0, V1));
-                self.fst(V0, inst, double);
-            }
-            Op::Fneg => {
+            FloatOp::Fneg => {
                 let a = o.value();
                 let double = self.float_of(inst, op, a)?;
                 self.fld(V0, a, double);
                 self.put(enc::fneg(double, V0, V0));
                 self.fst(V0, inst, double);
             }
-            Op::Fcmp => {
+            FloatOp::Fcmp => {
                 let cond = o.float_cond();
                 let (a, b) = (o.value(), o.value());
                 let double = self.float_of(inst, op, a)?;
@@ -153,7 +140,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.st(X9, inst);
             }
-            Op::Fpext | Op::Fptrunc => {
+            FloatOp::Fpext | FloatOp::Fptrunc => {
                 let a = o.value();
                 let from = self.float_of(inst, op, a)?;
                 let to = result().ok_or(unsupported(inst, op, "a float conversion to other than `f32` or `f64`"))?;
@@ -165,9 +152,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.fst(V0, inst, to);
             }
             // To and from `i128`: the runtime's routines (pass/runtime.rs).
-            Op::FptoSi | Op::FptoUi if Self::is_wide(view.ty(Value(inst as u32))) => return self.float_to_wide(inst, op),
-            Op::SitoFp | Op::UitoFp if Self::is_wide(view.ty(view.operands(inst).value())) => return self.wide_to_float(inst, op),
-            Op::FptoSi | Op::FptoUi => {
+            FloatOp::FptoSi | FloatOp::FptoUi if Self::is_wide(result_ty) => return self.float_to_wide(inst, op),
+            FloatOp::SitoFp | FloatOp::UitoFp if Self::is_wide(view.ty(view.operands(inst).value())) => return self.wide_to_float(inst, op),
+            FloatOp::FptoSi | FloatOp::FptoUi => {
                 let a = o.value();
                 let double = self.float_of(inst, op, a)?;
                 let width = self.result_width(inst, op)?;
@@ -179,13 +166,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::fcvtz(signed, width == 64, double, X9, V0));
                 if width < 32 {
                     // Saturated at 32 bits; clamped again to the narrower type's range.
-                    let max = (1u64 << (width - signed as u32)) - 1;
+                    let max = (1u64 << (width - u32::from(signed))) - 1;
                     if signed {
                         self.put(enc::sext(X9, X9, 32));
                         self.mov_imm(X10, max);
                         self.put(enc::cmp(X9, X10));
                         self.put(enc::csel(X9, X10, X9, Cond::Gt));
-                        self.mov_imm(X10, (-(max as i64) - 1) as u64);
+                        self.mov_imm(X10, !max);
                         self.put(enc::cmp(X9, X10));
                         self.put(enc::csel(X9, X10, X9, Cond::Lt));
                     } else {
@@ -197,7 +184,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.narrow(X9, width);
                 self.st(X9, inst);
             }
-            Op::SitoFp | Op::UitoFp => {
+            FloatOp::SitoFp | FloatOp::UitoFp => {
                 let a = o.value();
                 let width = self.width_of(inst, op, a)?;
                 let double = result().ok_or(unsupported(inst, op, "an integer to other than `f32` or `f64`"))?;
@@ -210,29 +197,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.fst(V0, inst, double);
             }
             // The same bits under another type of their width: the cell is already right.
-            Op::Bitcast => {
+            FloatOp::Bitcast => {
                 let a = o.value();
-                let (from, to) = (view.ty(a), view.ty(Value(inst as u32)));
+                let (from, to) = (view.ty(a), result_ty);
                 let bits = |t: Ty| match Self::float_ty(t) {
                     Some(d) => Some(if d { 64 } else { 32 }),
                     None => self.width(t),
                 };
-                match (bits(from), bits(to)) {
-                    (Some(f), Some(t)) if f == t => {
-                        self.ld(X9, a);
-                        self.st(X9, inst);
-                    }
-                    _ => return Err(unsupported(inst, op, "a bitcast of other than a float and an integer of its width")),
+                let width = bits(from);
+                if width.is_none() || width != bits(to) {
+                    return Err(unsupported(inst, op, "a bitcast of other than a float and an integer of its width"));
                 }
+                self.ld(X9, a);
+                self.st(X9, inst);
             }
-            Op::Load => {
+            FloatOp::Load => {
                 let double = result().ok_or(unsupported(inst, op, "a float load of other than `f32` or `f64`"))?;
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X9, ptr);
                 self.mem(true, if double { enc::Size::X } else { enc::Size::W }, X9, X9, off);
                 self.st(X9, inst);
             }
-            Op::Store => {
+            FloatOp::Store => {
                 let (value, ptr, off) = (o.value(), o.value(), o.offset());
                 let double = self.float_of(inst, op, value)?;
                 self.ld(X9, value);
@@ -240,23 +226,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.mem(false, if double { enc::Size::X } else { enc::Size::W }, X9, X10, off);
             }
             // A call of `fmod`/`fmodf` (pass/runtime.rs).
-            Op::Frem => return self.frem(inst, op),
-            // pass/float/math.rs.
-            Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fma
-            | Op::Fmuladd => return self.float_math(inst, op),
-            _ => return Err(unsupported(inst, op, "this float operation (none other is routed here: a router bug)")),
+            FloatOp::Frem => return self.frem(inst, op),
+            FloatOp::Math(math) => return self.float_math(inst, math),
         }
         Ok(())
     }

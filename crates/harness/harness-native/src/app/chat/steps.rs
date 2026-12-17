@@ -246,7 +246,7 @@ pub(super) fn run_line(key: &str, run: &wire::Run, t: &Transcript, open: bool) -
     let words = now.unwrap_or_else(|| run.summary(t.allocator()).as_str().to_owned());
     let ms: Vec<u64> = details().filter_map(|d| d.ms).collect();
     let tip = if run.running() || ms.is_empty() { String::new() } else { took(Some(ms.iter().sum())) };
-    let why = run.why(t.allocator()).join("\n");
+    let why = run.why(t.allocator()).as_slice().join("\n");
     Line { key: key.to_owned(), tally: tally(run.calls.iter().map(|(_, c)| c)), live: run.running().then(|| now_kind(run.calls.iter().map(|(_, c)| c))), words, why, tip, open }
 }
 
@@ -414,7 +414,7 @@ fn value_outs(key: &str, v: &blaze_own::Arc<Value, wire::Al>, al: wire::Al, fold
 /// One line of a table, record or list: a list's items, a record's fields, a table's size and first column.
 fn preview(v: &Value) -> String {
     let rows: &[Value] = v.get("rows").and_then(Value::as_list).unwrap_or(&[]);
-    let total = v.get("total").and_then(Value::as_u64).map_or(rows.len(), |t| t as usize);
+    let total = v.get("total").and_then(Value::as_u64).map_or(rows.len(), |t| usize::try_from(t).unwrap_or(usize::MAX));
     let one = |x: &Value| {
         let s = cell_text(x).split_whitespace().collect::<Vec<_>>().join(" ");
         if s.is_empty() { "\u{2014}".to_owned() } else { s }
@@ -439,7 +439,7 @@ fn preview(v: &Value) -> String {
         }
     };
     match s.char_indices().nth(PREVIEW_CHARS) {
-        Some((i, _)) => format!("{}\u{2026}", &s[..i]),
+        Some((i, _)) => format!("{}\u{2026}", s.get(..i).unwrap_or(&s)),
         None => s,
     }
 }
@@ -455,27 +455,28 @@ fn results(v: &Value) -> Vec<(String, Vec<view::table::Result>, usize)> {
     let mut groups: Vec<(String, Vec<view::table::Result>, usize)> = Vec::new();
     for r in rows {
         let q = get(r, query);
-        let i = match groups.iter().position(|(g, ..)| *g == q) {
-            Some(i) => i,
-            None => {
-                groups.push((q, Vec::new(), 0));
-                groups.len() - 1
+        let group = groups.iter_mut().find(|(g, ..)| *g == q);
+        let items = match group {
+            Some((_, items, more)) if items.len() >= RESULTS => {
+                *more += 1;
+                continue;
             }
+            Some((_, items, _)) => Some(items),
+            None => None,
         };
-        let g = &mut groups[i];
-        if g.1.len() >= RESULTS {
-            g.2 += 1;
-            continue;
-        }
         let url = get(r, url);
         let host = if url.contains("google.") || url.is_empty() {
             get(r, site).split(['\u{203A}', ' ']).next().unwrap_or("").to_owned()
         } else {
             view::table::host(&url).to_owned()
         };
-        g.1.push(view::table::Result { title: get(r, title), url, host, snippet: String::new() });
+        let result = view::table::Result { title: get(r, title), url, host, snippet: String::new() };
+        match items {
+            Some(items) => items.push(result),
+            None => groups.push((q, vec![result], 0)),
+        }
     }
-    let total = v.get("total").and_then(Value::as_u64).map_or(rows.len(), |t| t as usize);
+    let total = v.get("total").and_then(Value::as_u64).map_or(rows.len(), |t| usize::try_from(t).unwrap_or(usize::MAX));
     if let Some(last) = groups.last_mut() {
         last.2 += total.saturating_sub(rows.len());
     }
@@ -497,7 +498,10 @@ fn glyph(world: WorldRef<'_>, kind: &str) -> String {
     view::prefab(world, &format!("hn.StepKind.{kind}"))
         .and_then(|e| e.try_cloned::<&Icon>())
         .map(|i| i.glyph.as_str().to_owned())
-        .unwrap_or_else(|| panic!("the scene's hn.StepKind has no {kind}"))
+        .unwrap_or_else(|| {
+            eprintln!("harness-native: the scene's hn.StepKind has no {kind}");
+            String::new()
+        })
 }
 
 /// Fill a line's look (`hn.StepLook`): its kind's icon and its words.
@@ -577,7 +581,7 @@ pub(super) fn fill(row: View<'_>, o: &Out) {
                 look(l, "net", verb);
                 tooltip(l, tip);
                 let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
-                let path = rest.find('/').map_or("", |i| &rest[i..]);
+                let path = rest.find('/').and_then(|i| rest.get(i..)).unwrap_or("");
                 if let Some(k) = l.part("link") {
                     k.text(view::table::host(url));
                     // The view the page opened in, with its address: a view gone since (closed, or its host

@@ -9,10 +9,11 @@
 //!   another wrote it in this boot (the page cache holds what a write handed it, and a process
 //!   crash loses none of it), or an open of this boot checked it in full and recorded the
 //!   boot by a flip, or a fetch of this boot checked its statement and digest before writing
-//!   it and adopted it with this boot. No byte is read for it.
+//!   it and adopted it with this boot. The framing and index still need checking.
 //! - [`ProofKind::Sealed`]: a segment of an earlier boot its row names sealed: a barrier
 //!   covered its file before the flip that said so (the exit tail, store-next.md), so the
-//!   generation that names it is proof its bytes reached the media first. No byte is read.
+//!   generation that names it is proof its bytes reached the media first. As with a
+//!   recorded segment, the framing must match the row and the index must be valid.
 //! - [`Verified::check`]: a segment of an earlier boot not sealed, checked in full once (its length, its
 //!   layout, the BLAKE3 digest of every byte, the digest, namespace and count its row names),
 //!   consuming the [`Unverified`]. The open's next flip records the boot, so no later process
@@ -31,10 +32,10 @@ use core::alloc::Allocator;
 
 use blaze_core::{FileName, Mapping};
 use blaze_int::Int;
-use blaze_keyed::store::{ALIGN, ENTRY, Generation, HEADER, SegmentId, SegmentProof, StoreError};
+use blaze_keyed::store::{ALIGN, ENTRY, FOOTER, Generation, HEADER, SegmentId, SegmentProof, StoreError};
 use blaze_own::Share;
 
-use super::extent::{ExtentError, ExtentLend, ExtentLoc};
+use super::extent::{ExtentError, ExtentLend, ExtentLoc, checked_record};
 use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
 use super::sidecar::{self, SIDECAR_ALLOC, SealedAccel};
@@ -121,7 +122,7 @@ impl Unverified {
     /// Its length on the disk (from the mapping, not a byte of it): what its row names, or the
     /// file is not the one named.
     pub(crate) fn len(&self) -> u64 {
-        self.map.bytes().len() as u64
+        self.map.bytes().len().widen_to::<u64>()
     }
 
     pub(crate) fn length_error(&self, kind: ProofKind) -> StoreError {
@@ -138,7 +139,7 @@ impl Unverified {
     /// the length was compared with the row, and the search stays inside the run.
     pub(crate) fn names(&self, key: &Key) -> bool {
         let bytes = self.map.bytes();
-        if bytes.len() as u64 != self.seg.file_len() {
+        if bytes.len().widen_to::<u64>() != self.seg.file_len() {
             return false;
         }
         format::find(self.seg.run(bytes), &key.0).is_some()
@@ -186,13 +187,26 @@ impl Verified {
         Self { seg: it.seg, file: it.file, map: it.map, boot }
     }
 
-    /// The generation proves this file only if its length matches and the row
-    /// records a known current boot or a local seal. Otherwise return it unread.
-    pub(crate) fn from_row(it: Unverified, boot: Boot) -> Result<Verified, Unverified> {
+    /// A recorded boot or local seal can skip payload hashing. Return an unproved
+    /// mapping for length recovery or a full check, and propagate validation errors.
+    pub(crate) fn from_row(it: Unverified, boot: Boot) -> Result<Result<Verified, Unverified>, StoreError> {
         if boot.proof(&it.seg) == ProofKind::Check || it.len() != it.seg.file_len() {
-            return Err(it);
+            return Ok(Err(it));
         }
-        Ok(Self::from_proof(it, boot))
+        // Equal lengths do not rule out a swapped file or a damaged index.
+        // Bind both ends to the manifest before trusting its index geometry.
+        let bytes = it.map.bytes();
+        let claimed = SegmentId(it.seg.digest);
+        let described = bytes.get(..HEADER).zip(bytes.get(bytes.len().saturating_sub(FOOTER)..))
+            .and_then(|(head, foot)| format::describe(head, foot, it.len()));
+        let run = it.seg.run(bytes);
+        if described != Some(format::Described {
+            digest: it.seg.digest, namespace: it.seg.namespace, count: it.seg.count, index_at: it.seg.index_at,
+        }) || format::temperature(bytes) != Some(it.seg.temperature) || run.len() / ENTRY != it.seg.count.widen_to::<usize>() {
+            return Err(StoreError::Layout { segment: claimed, what: "mapped segment framing disagrees with its manifest row", at: 0 });
+        }
+        format::check_index(run, it.seg.index_at, claimed, &Serial, SIDECAR_ALLOC)?;
+        Ok(Ok(Self::from_proof(it, boot)))
     }
 
     /// The one full check of a segment of an earlier boot: its length, layout and the digest of
@@ -218,10 +232,10 @@ impl Verified {
             let why = it.length_error(ProofKind::Check);
             return Err((it.seg, it.file, why));
         }
-        checks.full += 1;
+        checks.full = checks.full.saturating_add(1);
         let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
             (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count
-                && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == it.seg.temperature)
+                && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == Some(it.seg.temperature))
                 .then_some(())
                 .ok_or(StoreError::Layout { segment, what: "it is a whole segment, but not the one its generation names", at: 0 })
         });
@@ -283,13 +297,16 @@ impl Verified {
         self.seg.run(self.map.bytes())
     }
 
+    /// Check the mapped envelope before the caller chooses its failure policy.
+    pub(super) fn checked_extent_location(&self, entry: Entry) -> Option<ExtentLoc> {
+        let record = self.checked_payload(&entry)?;
+        checked_record(&self.seg, entry, record)
+    }
+
     pub(super) fn extent_location(&self, entry: Entry) -> Result<ExtentLoc, ExtentError> {
-        let Ok(start) = entry.at.narrow::<usize>() else {
-            return Err(ExtentError::LengthOverflow);
-        };
-        let len = entry.len.widen_to::<usize>();
-        let record = self.bytes().get(start..).and_then(|tail| tail.get(..len)).ok_or(ExtentError::CorruptEnvelope)?;
-        ExtentLoc::from_record(&self.seg, entry, record)
+        self.checked_extent_location(entry).ok_or_else(|| {
+            if entry.at > usize::MAX.widen_to::<u64>() { ExtentError::LengthOverflow } else { ExtentError::CorruptEnvelope }
+        })
     }
 
     pub(super) fn lend_extent(&self, loc: ExtentLoc, generation: u64) -> Result<ExtentLend<'_>, ExtentError> {
@@ -300,65 +317,120 @@ impl Verified {
         sidecar::probe_segment(accel, self.run(), key)
     }
 
-    /// The payload `entry` (of this segment's index) places: no check, the segment is proved.
+    fn checked_payload(&self, entry: &Entry) -> Option<&[u8]> {
+        let Ok(start) = usize::try_from(entry.at) else { return None };
+        self.bytes().get(start..)?.get(..entry.len.widen_to::<usize>())
+    }
+
+    /// The segment proof covers every entry span. As in `Plain::got`, an
+    /// incompatible entry lends no bytes. Scrub reports a bad span separately.
     pub(crate) fn payload(&self, entry: &Entry) -> &[u8] {
-        &self.map.bytes()[entry.at as usize..(entry.at + u64::from(entry.len)) as usize]
+        self.checked_payload(entry).unwrap_or_default()
     }
 
     /// The caller's explicit ask, never a read's: every record's CRC-32C evaluated against its
     /// bytes as they lie now, naming each that changed on the disk after its proof was made.
-    /// Findings go to `out`, the caller's list in its allocator.
-    pub(crate) fn scrub_into<B: Allocator>(&self, out: &mut Vec<Corrupt, B>) {
-        self.scrub_from(0, u64::MAX, out);
+    /// Report findings in index order.
+    pub(crate) fn scrub_into(&self, report: impl FnMut(Corrupt)) {
+        self.scrub_from(0, u64::MAX, report);
     }
 
     /// [`Verified::scrub_into`] from entry `from`, stopping after the entry that takes the payload
     /// bytes walked to `budget` or more (at least one entry): the background pass's slice
-    /// (store-next.md). Findings go to `out`; returns the next entry and the bytes walked.
-    pub(crate) fn scrub_from<B: Allocator>(&self, from: usize, budget: u64, out: &mut Vec<Corrupt, B>) -> (usize, u64) {
+    /// (store-next.md). Returns the next entry and the bytes walked.
+    pub(crate) fn scrub_from(&self, from: usize, budget: u64, mut report: impl FnMut(Corrupt)) -> (usize, u64) {
         let run = self.run();
-        let count = (run.len() / ENTRY).min(self.seg.count as usize);
+        let count = self.seg.count.widen_to::<usize>();
         let mut walked = 0u64;
         let mut i = from;
-        while i < count && (i == from || walked < budget) {
-            self.scrub_entry(run, i, out);
-            walked = walked
-                .saturating_add(u64::from(u32::from_le_bytes(run[i * ENTRY + 40..i * ENTRY + 44].try_into().expect("4 bytes"))))
-                .saturating_add(ENTRY as u64);
+        for row in run.chunks_exact(ENTRY).take(count).skip(from) {
+            if i > from && walked >= budget {
+                break;
+            }
+            let len = self.scrub_entry(row, &mut report);
+            walked = walked.saturating_add(u64::from(len)).saturating_add(ENTRY.widen_to::<u64>());
             i += 1;
         }
         (i, walked)
     }
 
-    /// One entry of the index checked against its payload's CRC-32C, a finding to `out` when
-    /// it fails.
-    fn scrub_entry<B: Allocator>(&self, run: &[u8], i: usize, out: &mut Vec<Corrupt, B>) {
-        let entry = match Entry::decode(&run[i * ENTRY..(i + 1) * ENTRY]) {
+    /// Check one index entry against its payload's CRC-32C and report any failure.
+    fn scrub_entry(&self, row: &[u8], report: &mut impl FnMut(Corrupt)) -> u32 {
+        let entry = match Entry::decode(row) {
             Ok(entry) => entry,
             Err(what) => {
-                out.push(Corrupt { key: Key(blaze_ids::ContentId(run[i * ENTRY..i * ENTRY + 32].try_into().expect("32 bytes"))), pack: self.file.share(), what: CorruptWhy::Entry(what) });
-                return;
+                // The row is exactly ENTRY bytes. Even a damaged place leaves the
+                // key and declared length available for reporting and accounting.
+                let raw = Entry::read(row);
+                report(Corrupt { key: Key(raw.key), pack: self.file.share(), what: CorruptWhy::Entry(what) });
+                return raw.len;
             }
         };
         // Reject rotted offsets that overlap the header, violate alignment, overflow, or run past
         // the index BEFORE slicing payload bytes (prevents OOB panic or hashing header bytes).
-        let valid_span = entry.at >= HEADER as u64
-            && entry.at.is_multiple_of(ALIGN)
+        let valid_span = entry.at >= HEADER.widen_to::<u64>()
+            && entry.at % ALIGN == 0
             && entry.at.checked_add(u64::from(entry.len)).is_some_and(|end| end <= self.seg.index_at);
-        if !valid_span {
-            out.push(Corrupt {
+        let Some(payload) = self.checked_payload(&entry).filter(|_| valid_span) else {
+            report(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
                 what: CorruptWhy::Entry("a rotted index entry's payload span lies outside the segment's payload area"),
             });
-            return;
-        }
-        if record_crc(&entry.key, entry.tag, self.payload(&entry)) != entry.crc {
-            out.push(Corrupt {
+            return entry.len;
+        };
+        if record_crc(&entry.key, entry.tag, payload) != entry.crc {
+            report(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
                 what: CorruptWhy::Crc { len: entry.len, at: entry.at, crc: entry.crc },
             });
+        }
+        entry.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Boot, ENTRY, FileName, Mapping, SIDECAR_ALLOC, Segment, StoreError, Unverified, Verified, format};
+    use crate::{must_ok, must_some};
+    use blaze_ids::ContentId;
+    use blaze_keyed::{exec::RecordRef, kind::{Namespace, Tag}};
+
+    #[test]
+    fn recorded_and_sealed_rows_reject_substituted_files_and_damaged_indexes() {
+        let first = RecordRef { key: ContentId([1; 32]), tag: Tag(1) };
+        let second = RecordRef { key: ContentId([2; 32]), tag: Tag(1) };
+        let mut bytes = Vec::new_in(SIDECAR_ALLOC);
+        let desc = must_ok(
+            format::seal_segment(Namespace::LOCAL, &[(first, b"a"), (second, b"b")], &mut bytes),
+            "seal original segment",
+        );
+        let mut seg = Segment::of(&desc, must_ok(u64::try_from(bytes.len()), "segment length"));
+        seg.boot = 1;
+        seg.sealed = true;
+        let mut swapped = Vec::new_in(SIDECAR_ALLOC);
+        must_ok(
+            format::seal_segment(Namespace::LOCAL, &[(first, b"x"), (second, b"y")], &mut swapped),
+            "seal substituted segment",
+        );
+        assert_eq!(bytes.len(), swapped.len());
+        let at = must_ok(usize::try_from(desc.index_at), "index offset");
+        with (alloc = super::sidecar::SIDECAR_OWNER.handle()) {
+            let mut duplicate = blaze_own::cap::Vec::from_slice(bytes.as_slice());
+            duplicate.copy_within(at..at + 32, at + ENTRY);
+            let mut overlap = blaze_own::cap::Vec::from_slice(bytes.as_slice());
+            overlap.copy_within(at + 32..at + 40, at + ENTRY + 32);
+            for boot in [Boot(1), Boot(2)] {
+                let prove = |data: &[u8]| {
+                    let file = must_some(FileName::new("seg"), "segment file name");
+                    Verified::from_row(Unverified::new(seg, file, Mapping::copy(data)), boot)
+                };
+                assert!(matches!(prove(&bytes), Ok(Ok(_))));
+                for bad in [swapped.as_slice(), duplicate.as_slice(), overlap.as_slice()] {
+                    assert!(matches!(prove(bad), Err(StoreError::Layout { .. })));
+                }
+            }
         }
     }
 }

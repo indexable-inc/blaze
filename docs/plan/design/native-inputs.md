@@ -83,5 +83,5 @@ who pins the same bytes; no path, host or time in it.
 4. **Streaming download and unpack.** `Machine` holds whole bodies; a 1.5 GB LLVM archive wants
    the hash and decode fed from the wire into a store reservation.
 5. **llvm.json in this shape.** Add `size`, `top`, `tree`; move `repo`/`ref`/`commit` under
-   `source`; port `blaze-pins`, `vendor/llvm-sys/pin.rs`, `.github/scripts/llvm.py`.
+   `source`; port `blaze-pins` (the old llvm-sys pin and Python fetcher were removed).
 6. **blaze.lock** (lock-policy.md): every input's per-target digests recorded there.

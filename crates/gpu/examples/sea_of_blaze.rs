@@ -39,15 +39,24 @@
 //! - `R`: Start New Voyage
 //! - `Esc` / `Q`: Unlock cursor / Quit
 
+#[path = "support/numeric.rs"]
+pub mod numeric;
+
 use blaze_silicon::{
     FRAME_RING_LEN, LiveMetalWindow, MTL_INSTANCE_OPTION_OPAQUE, MetalAccelStruct, MetalBuf,
-    MetalBuffer, MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
+    MetalDevice, MetalLanguageVersion, MetalTexFormat, MetalTexture2d,
     MtlInstanceDescriptor, RtComputePass,
 };
 use core::f32::consts::{PI, TAU};
 use gpu::diff::{EvalVal, emit_msl_symbolic_grad, eval_symbolic_grad_fn};
 use gpu::emit::{IrEntry, IrTy, ShaderModule, emit_msl};
-use gpu::prelude::*;
+use gpu::math::to_usize;
+use gpu::prelude::{
+    RtHit, Texture2d, Texture2dWrite, Thread, Tlas, UVec3, UVec4, Vec2, Vec3, Vec4, abs, asfloat,
+    asuint, at, cos, cross, dot, exp, floor, fract, length, mix, normalize, pow, reflect, refract,
+    sin, smoothstep, sqrt, to_f32, to_u32, uvec2, uvec4, vec2, vec3, vec4,
+};
+use numeric::{f32_from_usize, f64_from_usize};
 use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -537,7 +546,7 @@ pub fn shade_rt_hit(
     emissive_meta: Vec4,
     mat_shadow: Vec4,
 ) -> Vec3 {
-    let mat_kind: u32 = mat_shadow.x as u32;
+    let mat_kind: u32 = to_u32(mat_shadow.x);
     let shadow: f32 = mat_shadow.y;
     let time: f32 = mat_shadow.z;
 
@@ -1200,17 +1209,25 @@ pub fn overlay_nautical_hud(
 // =============================================================================
 
 fn grad_caribbean_ocean_p(p: Vec3) -> Vec3 {
-    eval_symbolic_grad_fn(&caribbean_ocean::IR, "p", &[("p", EvalVal::Vec3(p))])
-        .ok()
-        .and_then(EvalVal::as_vec3)
-        .unwrap_or(Vec3::splat(0.0))
+    match eval_symbolic_grad_fn(&caribbean_ocean::IR, "p", &[("p", EvalVal::Vec3(p))]) {
+        Ok(value) => match value.as_vec3() {
+            Some(grad) => return grad,
+            None => eprintln!("caribbean_ocean gradient expected Vec3, got {value:?}"),
+        },
+        Err(e) => eprintln!("caribbean_ocean gradient failed at {p:?}: {e}"),
+    }
+    Vec3::splat(0.0)
 }
 
 fn grad_island_height_xz(xz: Vec2) -> Vec2 {
-    eval_symbolic_grad_fn(&island_height::IR, "xz", &[("xz", EvalVal::Vec2(xz))])
-        .ok()
-        .and_then(EvalVal::as_vec2)
-        .unwrap_or(Vec2::splat(0.0))
+    match eval_symbolic_grad_fn(&island_height::IR, "xz", &[("xz", EvalVal::Vec2(xz))]) {
+        Ok(value) => match value.as_vec2() {
+            Some(grad) => return grad,
+            None => eprintln!("island_height gradient expected Vec2, got {value:?}"),
+        },
+        Err(e) => eprintln!("island_height gradient failed at {xz:?}: {e}"),
+    }
+    Vec2::splat(0.0)
 }
 
 // =============================================================================
@@ -1272,7 +1289,7 @@ pub fn sea_world_pass(
     if underwater {
         let uw_max: f32 = t_rt.min(78.0);
         let uw_res: Vec4 = march_underwater(ro, rd, uw_max, root.splash0, root.splash1, time);
-        let uw_kind: u32 = uw_res.w as u32;
+        let uw_kind: u32 = to_u32(uw_res.w);
         let uw_p: Vec3 = uw_res.xyz();
         let mut surf_col: Vec3 = vec3(0.008, 0.10, 0.17);
         let mut uw_dist: f32 = uw_max;
@@ -1342,7 +1359,7 @@ pub fn sea_world_pass(
     } else {
         // Above-water hybrid trace: march symbolic ocean & 5 islands up to hardware-RT distance `t_rt`!
         let m_res: Vec4 = march_above_water(ro, rd, t_rt, root.splash0, root.splash1, time);
-        let m_kind: u32 = m_res.w as u32;
+        let m_kind: u32 = to_u32(m_res.w);
         let mp: Vec3 = m_res.xyz();
 
         if m_kind == 1u32 {
@@ -1459,8 +1476,8 @@ pub fn sea_world_pass(
     }
 
     // Add shimmering vertical golden treasure glint beacons for all active Island & Captain's Chests!
-    for i in 0u32..8u32 {
-        let b: Vec4 = root.beacons[i as usize];
+    for i in 0..8 {
+        let b: Vec4 = root.beacons[i];
         col += eval_treasure_beacon(ro, rd, final_dist, b, time);
     }
 
@@ -1636,8 +1653,9 @@ fn oct_encode(n: Vec3) -> u32 {
         ox = tx;
         oy = ty;
     }
-    let qx = ((ox.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
-    let qy = ((oy.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
+    // Round before biasing, keeping both packed lanes in 384..=32384.
+    let qx = to_u32((ox.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0);
+    let qy = to_u32((oy.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0);
     qx | (qy << 16)
 }
 
@@ -1690,6 +1708,18 @@ fn make_transform_quat_scale3(pos: [f32; 3], q: Vec4, scale: [f32; 3]) -> [[f32;
     ]
 }
 
+fn mesh_offset(len: usize) -> Result<u32, String> {
+    u32::try_from(len).map_err(|_| format!("mesh offset {len} exceeds the GPU u32 range"))
+}
+
+fn finish_mesh(v0: u32, i0: u32, index_end: usize) -> Result<MeshRange, String> {
+    let count = mesh_offset(index_end)?.checked_sub(i0).ok_or("invalid mesh index range")?;
+    if count == 0 || count % 3 != 0 {
+        return Err(format!("invalid triangle index count {count} at {i0}"));
+    }
+    Ok(MeshRange { offsets: uvec4(v0, i0, count / 3, 0) })
+}
+
 fn push_quad(
     verts: &mut Vec<RtVertex>,
     idxs: &mut Vec<u32>,
@@ -1698,18 +1728,19 @@ fn push_quad(
     p1: [f32; 3],
     p2: [f32; 3],
     p3: [f32; 3],
-) {
+) -> Result<(), String> {
     let a = vec3(p0[0], p0[1], p0[2]);
     let b = vec3(p1[0], p1[1], p1[2]);
     let c = vec3(p2[0], p2[1], p2[2]);
     let n = cross(b - a, c - a);
     let na = [n.x, n.y, n.z];
-    let lb = (verts.len() as u32) - base_v;
+    let lb = mesh_offset(verts.len())? - base_v;
     verts.push(make_vertex(p0, na));
     verts.push(make_vertex(p1, na));
     verts.push(make_vertex(p2, na));
     verts.push(make_vertex(p3, na));
     idxs.extend_from_slice(&[lb, lb + 1, lb + 2, lb, lb + 2, lb + 3]);
+    Ok(())
 }
 
 fn push_box(
@@ -1718,7 +1749,7 @@ fn push_box(
     base_v: u32,
     center: [f32; 3],
     half: [f32; 3],
-) {
+) -> Result<(), String> {
     let [cx, cy, cz] = center;
     let [hx, hy, hz] = half;
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
@@ -1730,12 +1761,13 @@ fn push_box(
         ([-1.0, 0.0, 0.0], [[cx - hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz + hz], [cx - hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz - hz]]),
     ];
     for (n, corners) in faces {
-        let lb = (verts.len() as u32) - base_v;
+        let lb = mesh_offset(verts.len())? - base_v;
         for c in corners {
             verts.push(make_vertex(c, n));
         }
         idxs.extend_from_slice(&[lb, lb + 1, lb + 2, lb, lb + 2, lb + 3]);
     }
+    Ok(())
 }
 
 /// Pushes a tapered smooth cylinder/spar between endpoints `p0` and `p1` with radii `r0` and `r1`.
@@ -1747,38 +1779,42 @@ fn push_tapered_cyl(
     p1: Vec3,
     r0: f32,
     r1: f32,
-    segs: usize,
-) {
+    segs: u8,
+) -> Result<(), String> {
+    if segs < 3 {
+        return Err("a cylinder needs at least three segments".into());
+    }
     let axis = p1 - p0;
     let axis_n = normalize(axis);
     let up_ref = if axis_n.y.abs() < 0.92 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) };
     let u = normalize(cross(axis_n, up_ref));
     let v = normalize(cross(axis_n, u));
-    let lb = (verts.len() as u32) - base_v;
+    let lb = mesh_offset(verts.len())? - base_v;
     for k in 0..=segs {
-        let a = TAU * (k as f32) / (segs as f32);
+        let a = TAU * f32::from(k) / f32::from(segs);
         let dir = u * a.cos() + v * a.sin();
         let q0 = p0 + dir * r0;
         let q1 = p1 + dir * r1;
         verts.push(make_vertex([q0.x, q0.y, q0.z], [dir.x, dir.y, dir.z]));
         verts.push(make_vertex([q1.x, q1.y, q1.z], [dir.x, dir.y, dir.z]));
     }
-    for k in 0..segs as u32 {
+    for k in 0..u32::from(segs) {
         let a = lb + k * 2;
         idxs.extend_from_slice(&[a, a + 1, a + 2, a + 2, a + 1, a + 3]);
     }
+    Ok(())
 }
 
 /// Mesh 0 — CAD-Lofted Wooden Pirate Sloop Hull (local `-Z` = Bow, `+Z` = Stern, `+Y` = Up):
 /// smooth curved tapered bow & raised stern quarterdeck with tumblehome, sheerline, main deck,
 /// gunwale rails, angled bowsprit spar, tall mainmast, crow's nest & horizontal yardarm!
-fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
 
     // 1. CAD-lofted outer hull shell across 18 stations (`s = 0` stern `+4.7m` -> `s = 1` pointed bow `-5.1m`)!
-    const STATIONS: usize = 18;
-    const PROFILE: usize = 12; // 0 = keel -> 6 = port gunwale -> 12 = starboard gunwale (symmetric!)
+    const STATIONS: u32 = 18;
+    const PROFILE: u32 = 12; // 0 = keel -> 6 = port gunwale -> 12 = starboard gunwale (symmetric!)
 
     let hull_point = |s: f32, u_side: f32| -> [f32; 3] {
         // z goes from +4.65 (stern) to -5.15 (bow)
@@ -1802,11 +1838,10 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         [x, y, z]
     };
 
-    let lb_hull = (verts.len() as u32) - v0;
     for is in 0..=STATIONS {
-        let s = (is as f32) / (STATIONS as f32);
+        let s = to_f32(is) / to_f32(STATIONS);
         for ip in 0..=PROFILE {
-            let u = -1.0 + 2.0 * (ip as f32) / (PROFILE as f32);
+            let u = -1.0 + 2.0 * to_f32(ip) / to_f32(PROFILE);
             let p = hull_point(s, u);
             let ps1 = hull_point((s + 0.015).min(1.0), u);
             let ps0 = hull_point((s - 0.015).max(0.0), u);
@@ -1821,10 +1856,10 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
             verts.push(make_vertex(p, [n.x, n.y, n.z]));
         }
     }
-    let row = (PROFILE + 1) as u32;
-    for is in 0..STATIONS as u32 {
-        for ip in 0..PROFILE as u32 {
-            let a = lb_hull + is * row + ip;
+    let row = PROFILE + 1;
+    for is in 0..STATIONS {
+        for ip in 0..PROFILE {
+            let a = is * row + ip;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
@@ -1832,8 +1867,8 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
 
     // 2. Main Deck floor (`y = 0.68`) + Raised Stern Quarterdeck (`y = 1.24`, where Captain's Wheel stands!)
     for is in 0..STATIONS {
-        let s0 = (is as f32) / (STATIONS as f32);
-        let s1 = ((is + 1) as f32) / (STATIONS as f32);
+        let s0 = to_f32(is) / to_f32(STATIONS);
+        let s1 = to_f32(is + 1) / to_f32(STATIONS);
         let p0_l = hull_point(s0, -0.82);
         let p0_r = hull_point(s0, 0.82);
         let p1_l = hull_point(s1, -0.82);
@@ -1848,15 +1883,15 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
             [p1_l[0], deck_y1, p1_l[2]],
             [p1_r[0], deck_y1, p1_r[2]],
             [p0_r[0], deck_y0, p0_r[2]],
-        );
+        )?;
     }
 
     // 3. Stern transom wall & quarterdeck bulkhead step + stern rail posts!
-    push_box(verts, idxs, v0, [0.0, 0.55, 4.62], [1.38, 1.48, 0.14]);
-    push_box(verts, idxs, v0, [0.0, 0.96, 1.38], [1.75, 0.32, 0.12]);
+    push_box(verts, idxs, v0, [0.0, 0.55, 4.62], [1.38, 1.48, 0.14])?;
+    push_box(verts, idxs, v0, [0.0, 0.96, 1.38], [1.75, 0.32, 0.12])?;
     // Stern taffrail & helm pedestal box
-    push_box(verts, idxs, v0, [0.0, 2.02, 4.52], [1.42, 0.08, 0.10]);
-    push_box(verts, idxs, v0, [0.0, 1.56, 2.38], [0.22, 0.36, 0.20]);
+    push_box(verts, idxs, v0, [0.0, 2.02, 4.52], [1.42, 0.08, 0.10])?;
+    push_box(verts, idxs, v0, [0.0, 1.56, 2.38], [0.22, 0.36, 0.20])?;
 
     // 4. Angled Carved Bowsprit Spar pointing forward & up over the bow (`-Z`)!
     push_tapered_cyl(
@@ -1868,7 +1903,7 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         0.16,
         0.075,
         8,
-    );
+    )?;
 
     // 5. Tall Tapered Mainmast + Crow's Nest Basket + Horizontal Yardarm + Lower Boom!
     push_tapered_cyl(
@@ -1880,7 +1915,7 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         0.24,
         0.10,
         10,
-    );
+    )?;
     // Horizontal Yardarm (`y = 6.75`, `z = -0.68`, spans `x = -3.2 .. +3.2`)
     push_tapered_cyl(
         verts,
@@ -1891,7 +1926,7 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         0.08,
         0.08,
         8,
-    );
+    )?;
     // Lower Boom spar (`y = 2.48`, `z = -0.68`)
     push_tapered_cyl(
         verts,
@@ -1902,7 +1937,7 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         0.07,
         0.07,
         8,
-    );
+    )?;
     // Crow's Nest wooden basket at `y = 7.85`
     push_tapered_cyl(
         verts,
@@ -1913,24 +1948,23 @@ fn build_pirate_sloop_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         0.54,
         0.64,
         12,
-    );
-    push_box(verts, idxs, v0, [0.0, 7.60, -0.45], [0.52, 0.07, 0.52]);
+    )?;
+    push_box(verts, idxs, v0, [0.0, 7.60, -0.45], [0.52, 0.07, 0.52])?;
 
     // 6. Masthead Crimson Pennant Flag waving aft (`+Z`) at top of mainmast!
-    push_box(verts, idxs, v0, [0.0, 10.0, 0.45], [0.03, 0.24, 0.90]);
+    push_box(verts, idxs, v0, [0.0, 10.0, 0.45], [0.03, 0.24, 0.90])?;
 
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 /// Mesh 1 — Billowing Wind-Filled Cloth Sail (`20 x 16` smooth doubly-arched canvas sheet!).
 /// Origin `(0, 0, 0)` sits at the TOP yardarm attachment so scaling `Y` smoothly unfurls downward
 /// and scaling `Z` controls wind belly (`-Z` forward billowing!).
-fn build_billowing_sail(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
-    const SEG_U: usize = 20;
-    const SEG_V: usize = 16;
+fn build_billowing_sail(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
+    const SEG_U: u32 = 20;
+    const SEG_V: u32 = 16;
 
     let sail_pt = |u: f32, v: f32| -> Vec3 {
         // u in [-1, 1], v in [0 (top yardarm), 1 (bottom clew)]
@@ -1945,9 +1979,9 @@ fn build_billowing_sail(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (Mesh
     };
 
     for iv in 0..=SEG_V {
-        let v = (iv as f32) / (SEG_V as f32);
+        let v = to_f32(iv) / to_f32(SEG_V);
         for iu in 0..=SEG_U {
-            let u = -1.0 + 2.0 * (iu as f32) / (SEG_U as f32);
+            let u = -1.0 + 2.0 * to_f32(iu) / to_f32(SEG_U);
             let p = sail_pt(u, v);
             let pu = sail_pt((u + 0.03).min(1.0), v) - sail_pt((u - 0.03).max(-1.0), v);
             let pv = sail_pt(u, (v + 0.03).min(1.0)) - sail_pt(u, (v - 0.03).max(0.0));
@@ -1955,34 +1989,32 @@ fn build_billowing_sail(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (Mesh
             verts.push(make_vertex([p.x, p.y, p.z], [n.x, n.y, n.z]));
         }
     }
-    let row = (SEG_U + 1) as u32;
-    for iv in 0..SEG_V as u32 {
-        for iu in 0..SEG_U as u32 {
+    let row = SEG_U + 1;
+    for iv in 0..SEG_V {
+        for iu in 0..SEG_U {
             let a = iv * row + iu;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 /// Mesh 2 — 8-Spoke Captain's Helm Wheel centered at `(0, 0, 0)` in XY plane (spins around Z!).
-fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
 
     // Outer turned wooden wheel rim torus (`R = 0.56`, `tube = 0.055`, `24 x 8`)
-    const SEG_U: usize = 24;
-    const SEG_V: usize = 8;
+    const SEG_U: u32 = 24;
+    const SEG_V: u32 = 8;
     let r_maj = 0.56_f32;
     let r_min = 0.055_f32;
-    let lb_rim = (verts.len() as u32) - v0;
     for iu in 0..=SEG_U {
-        let a = TAU * (iu as f32) / (SEG_U as f32);
+        let a = TAU * to_f32(iu) / to_f32(SEG_U);
         let (sa, ca) = a.sin_cos();
         for iv in 0..=SEG_V {
-            let b = TAU * (iv as f32) / (SEG_V as f32);
+            let b = TAU * to_f32(iv) / to_f32(SEG_V);
             let (sb, cb) = b.sin_cos();
             let rad = r_maj + r_min * cb;
             let p = [rad * ca, rad * sa, r_min * sb];
@@ -1990,34 +2022,33 @@ fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRang
             verts.push(make_vertex(p, n));
         }
     }
-    let row = (SEG_V + 1) as u32;
-    for iu in 0..SEG_U as u32 {
-        for iv in 0..SEG_V as u32 {
-            let a = lb_rim + iu * row + iv;
+    let row = SEG_V + 1;
+    for iu in 0..SEG_U {
+        for iv in 0..SEG_V {
+            let a = iu * row + iv;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
 
     // Center hub cylinder
-    push_tapered_cyl(verts, idxs, v0, vec3(0.0, 0.0, -0.14), vec3(0.0, 0.0, 0.14), 0.13, 0.13, 10);
+    push_tapered_cyl(verts, idxs, v0, vec3(0.0, 0.0, -0.14), vec3(0.0, 0.0, 0.14), 0.13, 0.13, 10)?;
 
     // 8 radial turned spokes with grip handles extending past the rim!
-    for k in 0..8 {
-        let ang = (k as f32) * (TAU / 8.0);
+    for k in 0u8..8 {
+        let ang = f32::from(k) * (TAU / 8.0);
         let dir = vec3(ang.sin(), ang.cos(), 0.0);
         let len = if k == 0 { 0.86 } else { 0.78 };
-        push_tapered_cyl(verts, idxs, v0, dir * 0.10, dir * len, 0.036, 0.028, 6);
+        push_tapered_cyl(verts, idxs, v0, dir * 0.10, dir * len, 0.036, 0.028, 6)?;
     }
 
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 /// Mesh 3 — Turned Brass & Iron Pirate Cannon on wooden naval gun carriage (muzzle points `-Z`!).
-fn build_pirate_cannon(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_pirate_cannon(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
 
     // 1. Lathe-turned tapered cannon barrel centered at `y = 0.24` (`z = +0.65` breech -> `-1.05` muzzle!)
     let profile: [(f32, f32); 10] = [
@@ -2032,57 +2063,55 @@ fn build_pirate_cannon(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshR
         (-0.98, 0.205),
         (-1.05, 0.165),
     ];
-    const RAD_S: usize = 14;
-    let lb_bar = (verts.len() as u32) - v0;
+    const RAD_S: u32 = 14;
     for &(pz, pr) in &profile {
         for ir in 0..=RAD_S {
-            let a = TAU * (ir as f32) / (RAD_S as f32);
+            let a = TAU * to_f32(ir) / to_f32(RAD_S);
             let (sa, ca) = a.sin_cos();
             verts.push(make_vertex([pr * ca, 0.24 + pr * sa, pz], [ca, sa, 0.0]));
         }
     }
-    let row = (RAD_S + 1) as u32;
-    for ip in 0..(profile.len() - 1) as u32 {
-        for ir in 0..RAD_S as u32 {
-            let a = lb_bar + ip * row + ir;
+    let row = RAD_S + 1;
+    for ip in 0..mesh_offset(profile.len() - 1)? {
+        for ir in 0..RAD_S {
+            let a = ip * row + ir;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
 
     // 2. Heavy wooden naval carriage cheeks & truck wheels (`y < 0.04` shaded as wood in shader!)
-    push_box(verts, idxs, v0, [-0.24, -0.08, 0.06], [0.06, 0.16, 0.56]);
-    push_box(verts, idxs, v0, [0.24, -0.08, 0.06], [0.06, 0.16, 0.56]);
-    push_box(verts, idxs, v0, [0.0, -0.16, 0.06], [0.28, 0.07, 0.54]);
+    push_box(verts, idxs, v0, [-0.24, -0.08, 0.06], [0.06, 0.16, 0.56])?;
+    push_box(verts, idxs, v0, [0.24, -0.08, 0.06], [0.06, 0.16, 0.56])?;
+    push_box(verts, idxs, v0, [0.0, -0.16, 0.06], [0.28, 0.07, 0.54])?;
 
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 /// Mesh 4 — Ornate Brass-Banded Gold Treasure Chest (base + curved arched domed lid!).
-fn build_treasure_chest(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_treasure_chest(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
 
     // Box base resting cleanly on `y = 0.0` (`y = 0.0 .. 0.50`)
-    push_box(verts, idxs, v0, [0.0, 0.25, 0.0], [0.54, 0.25, 0.36]);
+    push_box(verts, idxs, v0, [0.0, 0.25, 0.0], [0.54, 0.25, 0.36])?;
     // Front gold lockplate
-    push_box(verts, idxs, v0, [0.0, 0.48, -0.37], [0.11, 0.14, 0.03]);
+    push_box(verts, idxs, v0, [0.0, 0.48, -0.37], [0.11, 0.14, 0.03])?;
 
     // Smooth curved domed chest lid (`y = 0.50 .. 0.86`, `10` arch segments along Z, extruded along X!)
-    const ARCH: usize = 10;
-    let lb_lid = (verts.len() as u32) - v0;
+    const ARCH: u32 = 10;
+    let lb_lid = mesh_offset(verts.len())? - v0;
     for ix in 0..=1 {
         let x = if ix == 0 { -0.55 } else { 0.55 };
         for ia in 0..=ARCH {
-            let ang = PI * (ia as f32) / (ARCH as f32);
+            let ang = PI * to_f32(ia) / to_f32(ARCH);
             let z = -0.37 * ang.cos();
             let y = 0.50 + 0.34 * ang.sin();
             verts.push(make_vertex([x, y, z], [0.0, ang.sin(), -ang.cos()]));
         }
     }
-    let row = (ARCH + 1) as u32;
-    for ia in 0..ARCH as u32 {
+    let row = ARCH + 1;
+    for ia in 0..ARCH {
         let a = lb_lid + ia;
         let b = a + row;
         idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
@@ -2090,13 +2119,13 @@ fn build_treasure_chest(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (Mesh
     // End-caps on the curved lid
     for side in [-1.0_f32, 1.0] {
         let x = side * 0.55;
-        let center_idx = (verts.len() as u32) - v0;
+        let center_idx = mesh_offset(verts.len())? - v0;
         verts.push(make_vertex([x, 0.50, 0.0], [side, 0.0, 0.0]));
         for ia in 0..=ARCH {
-            let ang = PI * (ia as f32) / (ARCH as f32);
+            let ang = PI * to_f32(ia) / to_f32(ARCH);
             verts.push(make_vertex([x, 0.50 + 0.34 * ang.sin(), -0.37 * ang.cos()], [side, 0.0, 0.0]));
         }
-        for ia in 0..ARCH as u32 {
+        for ia in 0..ARCH {
             if side > 0.0 {
                 idxs.extend_from_slice(&[center_idx, center_idx + 1 + ia, center_idx + 2 + ia]);
             } else {
@@ -2105,44 +2134,43 @@ fn build_treasure_chest(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (Mesh
         }
     }
 
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 /// Mesh 5 — Stylized Tropical Palm Tree (curved leaning ringed trunk + 7 arching lush palm fronds!).
-fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> Result<MeshRange, String> {
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
 
     // 1. Curved leaning segmented trunk (`y = 0.0 -> 4.95`, curving toward `+X = 0.82`)
-    const TRUNK_SEGS: usize = 8;
+    const TRUNK_SEGS: u8 = 8;
     let trunk_center = |t: f32| -> Vec3 {
         vec3(0.82 * (t * t * 0.7 + t * 0.3), t * 4.95, 0.14 * (t * PI).sin())
     };
     for s in 0..TRUNK_SEGS {
-        let t0 = (s as f32) / (TRUNK_SEGS as f32);
-        let t1 = ((s + 1) as f32) / (TRUNK_SEGS as f32);
+        let t0 = f32::from(s) / f32::from(TRUNK_SEGS);
+        let t1 = f32::from(s + 1) / f32::from(TRUNK_SEGS);
         let r0 = 0.30 * (1.0 - 0.52 * t0);
         let r1 = 0.30 * (1.0 - 0.52 * t1);
-        push_tapered_cyl(verts, idxs, v0, trunk_center(t0), trunk_center(t1), r0, r1, 7);
+        push_tapered_cyl(verts, idxs, v0, trunk_center(t0), trunk_center(t1), r0, r1, 7)?;
     }
 
     // 2. 7 lush arching V-folded tropical palm fronds radiating from crown `(0.82, 4.90, 0.0)`!
     let crown = vec3(0.82, 4.90, 0.0);
-    for f in 0..7 {
-        let yaw = (f as f32) * (TAU / 7.0) + 0.25;
+    for f in 0u8..7 {
+        let yaw = f32::from(f) * (TAU / 7.0) + 0.25;
         let dir = vec3(yaw.cos(), 0.0, yaw.sin());
         let side = vec3(-yaw.sin(), 0.0, yaw.cos());
-        let frond_len = 2.65 + 0.45 * ((f as f32) * 1.9).sin().abs();
+        let frond_len = 2.65 + 0.45 * (f32::from(f) * 1.9).sin().abs();
 
         let frond_spine = |t: f32| -> Vec3 {
             let horiz = t * frond_len;
             let arch_y = 0.92 * (t * PI * 0.72).sin() - 1.15 * t * t;
             crown + dir * horiz + vec3(0.0, arch_y, 0.0)
         };
-        for seg in 0..5 {
-            let t0 = (seg as f32) / 5.0;
-            let t1 = ((seg + 1) as f32) / 5.0;
+        for seg in 0u8..5 {
+            let t0 = f32::from(seg) / 5.0;
+            let t1 = f32::from(seg + 1) / 5.0;
             let s0 = frond_spine(t0);
             let s1 = frond_spine(t1);
             let w0 = 0.52 * (t0 * PI).sin().max(0.08);
@@ -2152,48 +2180,46 @@ fn build_palm_tree(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange
             // Left leaflet blade
             let l0 = s0 - side * w0 + drop0;
             let l1 = s1 - side * w1 + drop1;
-            push_quad(verts, idxs, v0, [s0.x, s0.y, s0.z], [s1.x, s1.y, s1.z], [l1.x, l1.y, l1.z], [l0.x, l0.y, l0.z]);
+            push_quad(verts, idxs, v0, [s0.x, s0.y, s0.z], [s1.x, s1.y, s1.z], [l1.x, l1.y, l1.z], [l0.x, l0.y, l0.z])?;
             // Right leaflet blade
             let r0 = s0 + side * w0 + drop0;
             let r1 = s1 + side * w1 + drop1;
-            push_quad(verts, idxs, v0, [s0.x, s0.y, s0.z], [r0.x, r0.y, r0.z], [r1.x, r1.y, r1.z], [s1.x, s1.y, s1.z]);
+            push_quad(verts, idxs, v0, [s0.x, s0.y, s0.z], [r0.x, r0.y, r0.z], [r1.x, r1.y, r1.z], [s1.x, s1.y, s1.z])?;
         }
     }
 
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 /// Mesh 6 — Smooth UV Sphere (`20 x 12`) reused for flying iron cannonballs, explosions & lanterns!
 fn build_uv_sphere(
     verts: &mut Vec<RtVertex>,
     idxs: &mut Vec<u32>,
-    seg_u: usize,
-    seg_v: usize,
-) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
-    for iv in 0..=seg_v {
-        let phi = PI * (iv as f32) / (seg_v as f32);
+) -> Result<MeshRange, String> {
+    const SEG_U: u32 = 20;
+    const SEG_V: u32 = 12;
+    let v0 = mesh_offset(verts.len())?;
+    let i0 = mesh_offset(idxs.len())?;
+    for iv in 0..=SEG_V {
+        let phi = PI * to_f32(iv) / to_f32(SEG_V);
         let (sp, cp) = phi.sin_cos();
-        for iu in 0..=seg_u {
-            let theta = TAU * (iu as f32) / (seg_u as f32);
+        for iu in 0..=SEG_U {
+            let theta = TAU * to_f32(iu) / to_f32(SEG_U);
             let x = sp * theta.cos();
             let y = cp;
             let z = sp * theta.sin();
             verts.push(make_vertex([x, y, z], [x, y, z]));
         }
     }
-    let row = (seg_u + 1) as u32;
-    for iv in 0..seg_v as u32 {
-        for iu in 0..seg_u as u32 {
+    let row = SEG_U + 1;
+    for iv in 0..SEG_V {
+        for iu in 0..SEG_U {
             let a = iv * row + iu;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
+    finish_mesh(v0, i0, idxs.len())
 }
 
 // =============================================================================
@@ -2419,11 +2445,13 @@ fn run() -> Result<(), String> {
     let mut smoke_frames: u64 = 0;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--smoke-frames" {
-            if let Some(v) = args.next() {
-                smoke_frames =
-                    v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
-            }
+        if arg != "--smoke-frames" {
+            return Err(format!("unknown argument: {arg}"));
+        }
+        let v = args.next().ok_or("missing --smoke-frames count")?;
+        smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
+        if smoke_frames == 0 {
+            return Err("--smoke-frames must be positive".into());
         }
     }
 
@@ -2466,13 +2494,13 @@ fn run() -> Result<(), String> {
     let mut vertices: Vec<RtVertex> = Vec::with_capacity(12_000);
     let mut indices: Vec<u32> = Vec::with_capacity(32_000);
 
-    let (m_hull, t_hull) = build_pirate_sloop_hull(&mut vertices, &mut indices);
-    let (m_sail, t_sail) = build_billowing_sail(&mut vertices, &mut indices);
-    let (m_wheel, t_wheel) = build_helm_wheel(&mut vertices, &mut indices);
-    let (m_cannon, t_cannon) = build_pirate_cannon(&mut vertices, &mut indices);
-    let (m_chest, t_chest) = build_treasure_chest(&mut vertices, &mut indices);
-    let (m_palm, t_palm) = build_palm_tree(&mut vertices, &mut indices);
-    let (m_sphere, t_sphere) = build_uv_sphere(&mut vertices, &mut indices, 20, 12);
+    let m_hull = build_pirate_sloop_hull(&mut vertices, &mut indices)?;
+    let m_sail = build_billowing_sail(&mut vertices, &mut indices)?;
+    let m_wheel = build_helm_wheel(&mut vertices, &mut indices)?;
+    let m_cannon = build_pirate_cannon(&mut vertices, &mut indices)?;
+    let m_chest = build_treasure_chest(&mut vertices, &mut indices)?;
+    let m_palm = build_palm_tree(&mut vertices, &mut indices)?;
+    let m_sphere = build_uv_sphere(&mut vertices, &mut indices)?;
     let meshes = [m_hull, m_sail, m_wheel, m_cannon, m_chest, m_palm, m_sphere];
 
     let vtx_stride = core::mem::size_of::<RtVertex>();
@@ -2486,29 +2514,35 @@ fn run() -> Result<(), String> {
         .new_typed_buffer_from_slice(&meshes)
         .map_err(|e| format!("mesh buffer alloc failed: {e}"))?;
 
-    let build_blas = |mr: MeshRange, tris: usize| -> Result<(MetalAccelStruct, usize), String> {
-        let i_start = mr.offsets.y as usize;
-        let i_end = i_start + tris * 3;
-        let v_start = mr.offsets.x as usize;
-        let max_v = indices[i_start..i_end].iter().copied().max().unwrap_or(0) as usize + 1;
+    let build_blas = |mr: MeshRange| -> Result<(MetalAccelStruct, usize), String> {
+        let tris = to_usize(mr.offsets.z);
+        let i_start = to_usize(mr.offsets.y);
+        let mesh_indices = tris.checked_mul(3)
+            .and_then(|n| indices.get(i_start..)?.get(..n))
+            .ok_or_else(|| format!("invalid BLAS index range at {i_start} for {tris} triangles"))?;
+        let v_start = to_usize(mr.offsets.x);
+        let max_v = to_usize(*mesh_indices.iter().max().ok_or("empty BLAS mesh")?);
+        let mesh_vertices = vertices.get(v_start..)
+            .and_then(|vs| vs.get(..=max_v))
+            .ok_or_else(|| format!("invalid BLAS vertex {max_v} relative to {v_start}"))?;
         let vb = metal
-            .new_typed_buffer_from_slice(&vertices[v_start..v_start + max_v])
+            .new_typed_buffer_from_slice(mesh_vertices)
             .map_err(|e| format!("BLAS vb alloc failed: {e}"))?;
         let ib = metal
-            .new_typed_buffer_from_slice(&indices[i_start..i_end])
+            .new_typed_buffer_from_slice(mesh_indices)
             .map_err(|e| format!("BLAS ib alloc failed: {e}"))?;
         metal
             .build_compacted_triangle_blas(vb.raw_buffer_ref(), vtx_stride, ib.raw_buffer_ref(), tris)
             .map_err(|e| format!("build_compacted_triangle_blas failed: {e}"))
     };
 
-    let (blas_hull, raw_0) = build_blas(m_hull, t_hull)?;
-    let (blas_sail, raw_1) = build_blas(m_sail, t_sail)?;
-    let (blas_wheel, raw_2) = build_blas(m_wheel, t_wheel)?;
-    let (blas_cannon, raw_3) = build_blas(m_cannon, t_cannon)?;
-    let (blas_chest, raw_4) = build_blas(m_chest, t_chest)?;
-    let (blas_palm, raw_5) = build_blas(m_palm, t_palm)?;
-    let (blas_sphere, raw_6) = build_blas(m_sphere, t_sphere)?;
+    let (blas_hull, raw_0) = build_blas(m_hull)?;
+    let (blas_sail, raw_1) = build_blas(m_sail)?;
+    let (blas_wheel, raw_2) = build_blas(m_wheel)?;
+    let (blas_cannon, raw_3) = build_blas(m_cannon)?;
+    let (blas_chest, raw_4) = build_blas(m_chest)?;
+    let (blas_palm, raw_5) = build_blas(m_palm)?;
+    let (blas_sphere, raw_6) = build_blas(m_sphere)?;
     let blas_refs = [
         &blas_hull,
         &blas_sail,
@@ -2518,14 +2552,15 @@ fn run() -> Result<(), String> {
         &blas_palm,
         &blas_sphere,
     ];
-    let total_raw = raw_0 + raw_1 + raw_2 + raw_3 + raw_4 + raw_5 + raw_6;
-    let total_comp = blas_hull.size_bytes()
-        + blas_sail.size_bytes()
-        + blas_wheel.size_bytes()
-        + blas_cannon.size_bytes()
-        + blas_chest.size_bytes()
-        + blas_palm.size_bytes()
-        + blas_sphere.size_bytes();
+    let total_raw = [raw_0, raw_1, raw_2, raw_3, raw_4, raw_5, raw_6]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or("uncompacted BLAS byte count overflow")?;
+    let total_comp = blas_refs
+        .iter()
+        .map(|blas| blas.size_bytes())
+        .try_fold(0usize, usize::checked_add)
+        .ok_or("compacted BLAS byte count overflow")?;
 
     // 3. Allocate triple-buffered zero-bubble 64-instance TLAS & uniform rings!
     let mut inst_desc_ring: [MetalBuf<MtlInstanceDescriptor>; FRAME_RING_LEN] = [
@@ -2554,10 +2589,10 @@ fn run() -> Result<(), String> {
         intersection_function_table_offset: 0,
         acceleration_structure_index: 6,
     };
-    for slot in 0..FRAME_RING_LEN {
-        for d in inst_desc_ring[slot].as_mut_slice().iter_mut() {
-            *d = hidden_desc;
-        }
+    for (slot, buffer) in inst_desc_ring.iter_mut().enumerate() {
+        buffer.try_as_mut_slice()
+            .map_err(|e| format!("inst_desc[{slot}] init failed: {e}"))?
+            .fill(hidden_desc);
     }
 
     let (tlas0, scratch0) = metal
@@ -2587,8 +2622,8 @@ fn run() -> Result<(), String> {
         "SEA OF BLAZE opened on {gpu_name} | {msl_bytes}B Metal 3.2 MSL ({diff_bytes}B gpu::diff) | \
          7 Compacted BLASes {:.1}KB -> {:.1}KB | {MAX_INSTANCES} live TLAS instances | \
          W/S=Sails, A/D=Steer, Click/Space=Fire Cannons, E=Overboard/Board, V=1st/3rd Cam, R=New Voyage",
-        (total_raw as f64) / 1024.0,
-        (total_comp as f64) / 1024.0,
+        f64_from_usize(total_raw) / 1024.0,
+        f64_from_usize(total_comp) / 1024.0,
     );
 
     // 5. Initial Voyage State — Start right at the helm of your Pirate Sloop in 3rd-Person Chase View!
@@ -2654,7 +2689,6 @@ fn run() -> Result<(), String> {
     let mut last_tick = Instant::now();
     let mut hud_timer = Instant::now();
     let mut hud_frames: u32 = 0;
-    let mut last_cursor_locked = smoke_frames == 0;
 
     let spawn_splash = |pos_xz: Vec2, strength: f32, s0: &mut Vec4, s1: &mut Vec4, turn: &mut usize| {
         let v = vec4(pos_xz.x, pos_xz.y, 0.0, strength);
@@ -2689,9 +2723,11 @@ fn run() -> Result<(), String> {
 
         let input = window.poll_events();
         if input.should_close {
+            if total_frames < smoke_frames {
+                return Err(format!("window closed after {total_frames}/{smoke_frames} smoke frames"));
+            }
             break;
         }
-        last_cursor_locked = input.cursor_locked;
 
         // Free 360° mouse look / cannon aiming!
         let look_x = if input.look_dx != 0.0 { input.look_dx } else { input.drag_dx };
@@ -3097,14 +3133,14 @@ fn run() -> Result<(), String> {
             }
             if *collected {
                 chests_plundered += 1;
-                progress_bits |= 1u32 << (i as u32);
+                progress_bits |= 1u32 << i;
             }
         }
         let mut ships_sunk: u32 = 0;
         for (j, g) in galleons.iter_mut().enumerate() {
             if g.sunk {
                 ships_sunk += 1;
-                progress_bits |= 1u32 << (8u32 + j as u32);
+                progress_bits |= 1u32 << (8 + j);
             }
             if g.captain_chest_active {
                 let d_cap = length(vec2(
@@ -3192,8 +3228,10 @@ fn run() -> Result<(), String> {
 
         // Populate all 64 Hardware-RT TLAS Instance Descriptors + Material Metadata for this ring slot!
         {
-            let descs = inst_desc_ring[slot].as_mut_slice();
-            let metas = inst_meta_ring[slot].as_mut_slice();
+            let descs = inst_desc_ring[slot].try_as_mut_slice()
+                .map_err(|e| format!("inst_desc[{slot}] mapping failed: {e}"))?;
+            let metas = inst_meta_ring[slot].try_as_mut_slice()
+                .map_err(|e| format!("inst_meta[{slot}] mapping failed: {e}"))?;
             descs.fill(hidden_desc);
             metas.fill(InstanceMeta::default());
 
@@ -3257,9 +3295,9 @@ fn run() -> Result<(), String> {
                 [0.36, 0.68, -1.55],
             ];
             for k in 0..5 {
-                if (k as u32) < chests_plundered {
+                if k < to_usize(chests_plundered) {
                     let dp = ship_pos + quat_rotate(ship_q, vec3(deck_slots[k][0], deck_slots[k][1], deck_slots[k][2]));
-                    let dq = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), (k as f32) * 0.35 - 0.5)));
+                    let dq = normalize(quat_mul(ship_q, quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(k) * 0.35 - 0.5)));
                     put_inst(6 + k, 4, [dp.x, dp.y, dp.z], dq, [0.76, 0.76, 0.76], [0.92, 0.70, 0.22], 0.18, [0.0; 3], 0.0, 3);
                 }
             }
@@ -3285,7 +3323,7 @@ fn run() -> Result<(), String> {
             // 20..25: 5 Island Beach Gold Treasure Chests
             for (i, &(c_pos, collected)) in island_chests.iter().enumerate() {
                 if !collected {
-                    let cq = quat_axis_angle(vec3(0.0, 1.0, 0.0), (i as f32) * 1.1 + 0.4);
+                    let cq = quat_axis_angle(vec3(0.0, 1.0, 0.0), f32_from_usize(i) * 1.1 + 0.4);
                     put_inst(20 + i, 4, [c_pos.x, c_pos.y, c_pos.z], cq, [1.18, 1.18, 1.18], [0.96, 0.74, 0.24], 0.16, [0.0; 3], 0.0, 3);
                 }
             }
@@ -3294,14 +3332,14 @@ fn run() -> Result<(), String> {
             for (j, g) in galleons.iter().enumerate() {
                 if g.captain_chest_active {
                     let cy = caribbean_ocean(vec3(g.captain_chest_pos.x, g.captain_chest_pos.z, sim_time)) - 0.10;
-                    let cq = quat_from_ypr(sim_time * 0.7 + j as f32, 0.12 * (sim_time * 2.0).sin(), 0.12 * (sim_time * 1.7).cos());
+                    let cq = quat_from_ypr(sim_time * 0.7 + f32_from_usize(j), 0.12 * (sim_time * 2.0).sin(), 0.12 * (sim_time * 1.7).cos());
                     put_inst(25 + j, 4, [g.captain_chest_pos.x, cy, g.captain_chest_pos.z], cq, [1.28, 1.28, 1.28], [0.98, 0.78, 0.26], 0.14, [0.15, 0.65, 0.35], 0.0, 3);
                 }
             }
 
             // 28..46: 18 Stylized Tropical Palm Trees gently swaying in the Caribbean trade winds!
             for (i, palm) in palms.iter().enumerate() {
-                let sway = 0.038 * (sim_time * 1.45 + (i as f32) * 0.9).sin();
+                let sway = 0.038 * (sim_time * 1.45 + f32_from_usize(i) * 0.9).sin();
                 let pq = quat_from_ypr(palm.yaw, sway, sway * 0.7);
                 put_inst(28 + i, 5, palm.pos, pq, [palm.scale, palm.scale, palm.scale], [0.22, 0.52, 0.16], 0.62, [0.0; 3], 0.0, 4);
             }
@@ -3346,9 +3384,12 @@ fn run() -> Result<(), String> {
 
         let cam_water_y = caribbean_ocean(vec3(cam_pos.x, cam_pos.z, sim_time));
         let is_underwater_f = if cam_pos.y < cam_water_y { 1.0_f32 } else { 0.0 };
-        let aspect = (w as f32) / (h as f32);
+        let aspect = to_f32(w) / to_f32(h);
 
-        root_ring[slot].as_mut_slice()[0] = SeaFrameRoot {
+        let root = root_ring[slot].try_as_mut_slice()
+            .map_err(|e| format!("root_ring[{slot}] mapping failed: {e}"))?
+            .first_mut().ok_or("empty frame root buffer")?;
+        *root = SeaFrameRoot {
             cam_pos: vec4(cam_pos.x, cam_pos.y, cam_pos.z, 0.56),
             cam_right: vec4(cam_right.x, cam_right.y, cam_right.z, aspect),
             cam_up: vec4(cam_up.x, cam_up.y, cam_up.z, edr_headroom),
@@ -3364,7 +3405,7 @@ fn run() -> Result<(), String> {
             beacons,
         };
 
-        let tg = [((w as usize) + 7) / 8, ((h as usize) + 7) / 8, 1];
+        let tg = [to_usize(w.div_ceil(8)), to_usize(h.div_ceil(8)), 1];
         let p1_bufs = [
             (sea_world_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
             (sea_world_pass::typed::vertices.index(), vtx_buf.raw_buffer_ref()),
@@ -3422,14 +3463,14 @@ fn run() -> Result<(), String> {
 
         let hud_dt = hud_timer.elapsed().as_secs_f64();
         if hud_dt >= 0.25 && hud_frames > 0 {
-            let fps = (hud_frames as f64) / hud_dt;
-            let knots = (ship_speed * 1.94384).round() as u32;
+            let fps = f64::from(hud_frames) / hud_dt;
+            let knots = to_u32((ship_speed * 1.94384).round());
             let gold_str = format_gold(gold);
             let mode_tag = if victory_cooldown > 0.0 {
                 " | LEGENDARY PIRATE VICTORY!"
             } else if overboard {
                 " | SWIMMING (E=Board)"
-            } else if !last_cursor_locked && smoke_frames == 0 {
+            } else if !input.cursor_locked && smoke_frames == 0 {
                 " | Click/Tab=Lock Mouse"
             } else {
                 ""

@@ -15,7 +15,8 @@
 #![blaze::host_glue]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_arch = "aarch64")]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The bytes of one stub.
 pub const LEN: usize = 40;
@@ -42,17 +43,18 @@ pub const fn code(stub: u32) -> [u8; LEN] {
         // brk #0: never run; the literal words are 8-aligned after it.
         0xd420_0000,
     ];
-    let mut out = [0u8; LEN];
-    let mut i = 0;
-    while i < words.len() {
-        let bytes = words[i].to_le_bytes();
-        out[i * 4] = bytes[0];
-        out[i * 4 + 1] = bytes[1];
-        out[i * 4 + 2] = bytes[2];
-        out[i * 4 + 3] = bytes[3];
-        i += 1;
-    }
-    out
+    let [a, b, c, d, e, f] = words;
+    let [a0, a1, a2, a3] = a.to_le_bytes();
+    let [b0, b1, b2, b3] = b.to_le_bytes();
+    let [c0, c1, c2, c3] = c.to_le_bytes();
+    let [d0, d1, d2, d3] = d.to_le_bytes();
+    let [e0, e1, e2, e3] = e.to_le_bytes();
+    let [f0, f1, f2, f3] = f.to_le_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3,
+        d0, d1, d2, d3, e0, e1, e2, e3, f0, f1, f2, f3,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
 }
 
 /// What [`enter`] keeps of its caller for [`leave`]: `x19` to `x28`, `x29`, `x30`, `sp`, `d8`
@@ -158,14 +160,20 @@ pub const OTHER_THREAD_STATUS: i32 = 101;
 pub struct Stops {
     jump: UnsafeCell<Jump>,
     /// The thread [`Stops::run`] is on (`pthread_self`, as an integer); 0 before a run.
-    thread: AtomicUsize,
+    #[cfg(target_arch = "aarch64")]
+    thread: AtomicU64,
     /// By stub number: the refusal, for the one case that cannot go back to the runner.
     said: Box<[Box<str>]>,
 }
 
 impl Stops {
     pub fn new(said: Box<[Box<str>]>) -> Stops {
-        Stops { jump: UnsafeCell::new(Jump([0; 21])), thread: AtomicUsize::new(0), said }
+        Stops {
+            jump: UnsafeCell::new(Jump([0; 21])),
+            #[cfg(target_arch = "aarch64")]
+            thread: AtomicU64::new(0),
+            said,
+        }
     }
 
     /// The buffer [`leave`] returns through: crate::trap's handler resumes a trapped run's
@@ -208,7 +216,12 @@ impl Stops {
 /// thread the program is left and [`Stops::run`] returns the stub's number. On any other
 /// thread of the program the entry's thread cannot be stopped from here, so the process
 /// ends, after the refusal is written to standard error by name.
-pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
+///
+/// # Safety
+/// `stops` must point to the live, unmoved `Stops` of the current run. On
+/// the entry thread its jump buffer must belong to the active `enter`,
+/// and leaving must not skip any Rust frames requiring drop.
+pub unsafe extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     // SAFETY: `stops` is the first literal word of a stub, which placement filled with the
     // address of the `Stops` the placed program owns (place.rs `Placed`), alive as long as
     // its code is mapped; only its `Sync` parts are read from another thread.
@@ -224,7 +237,10 @@ pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
             unsafe { leave(stops.jump.get(), stub) }
         }
     }
-    let said = stops.said.get(stub as usize).map_or("a stub this run did not make", |s| &**s);
+    let said = match usize::try_from(stub) {
+        Ok(index) => stops.said.get(index),
+        Err(_) => None,
+    }.map_or("a stub this run did not make", |s| &**s);
     let parts: [&[u8]; 3] = [b"blaze run: the program called a function that is not built yet, on a thread it started: ", said.as_bytes(), b"\n"];
     for part in parts {
         #[cfg(unix)]
@@ -258,23 +274,27 @@ pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     // any lock, so nothing is flushed or unwound.
     blaze_sys::posix::signal::exit_now(OTHER_THREAD_STATUS);
     #[cfg(windows)]
-    blaze_sys::windows::threading::exit_process(OTHER_THREAD_STATUS.cast_unsigned());
+    blaze_sys::windows::threading::exit_process(u32::from_ne_bytes(OTHER_THREAD_STATUS.to_ne_bytes()));
 }
 
-fn thread_token() -> usize {
+#[cfg(target_arch = "aarch64")]
+fn thread_token() -> u64 {
     #[cfg(target_os = "macos")]
-    { blaze_sys::posix::thread::pthread_self() as usize }
+    { blaze_own::Int::widen_to::<u64>(blaze_sys::posix::thread::pthread_self().addr()) }
     #[cfg(target_os = "linux")]
-    { blaze_sys::posix::thread::thread_id() as usize }
+    { blaze_sys::posix::thread::thread_id() }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { 0 }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "aarch64")]
     use core::ffi::c_void;
 
-    use super::*;
+    use super::{LEN, STOPS_AT, STOP_AT, code};
+    #[cfg(target_arch = "aarch64")]
+    use super::{Stops, stopped};
 
     /// The words of `code`, decoded: the stub number is split over `movz`/`movk`, and each
     /// literal load points at its word.
@@ -287,7 +307,7 @@ mod tests {
         assert_eq!((word(1) >> 5) & 0xffff, 0x3456);
         assert_eq!((word(2) >> 5) & 0xffff, 0x0012);
         assert_eq!(12 + ((word(3) >> 5) & 0x7ffff) * 4, STOP_AT);
-        assert_eq!(STOP_AT as usize + 8, LEN);
+        assert_eq!(blaze_own::blaze_int::idx(STOP_AT) + 8, LEN);
         println!("STUB: number 0x123456 in movz/movk, literal words at {STOPS_AT} and {STOP_AT}");
     }
 
@@ -299,16 +319,23 @@ mod tests {
         extern "C" fn returns(_: *const c_void) -> i32 {
             7
         }
-        extern "C" fn stops_at_41(stops: *const c_void) -> i32 {
-            stopped(stops.cast::<Stops>(), 41)
+        unsafe extern "C" fn stops_at_41(stops: *const c_void) -> i32 {
+            // SAFETY: the run below passes its own live Stops as the first
+            // argument and this entry holds no values requiring drop.
+            unsafe { stopped(stops.cast::<Stops>(), 41) }
         }
         let stops = Stops::new(Box::from([]));
         // SAFETY: both are C-convention functions of one pointer argument (the second word is
         // not read); `stops_at_41` is given this `Stops`, which it passes to `stopped` under
         // this `run`.
-        let (plain, stub) = unsafe { (stops.run(returns as usize, 0, 0), stops.run(stops_at_41 as usize, (&raw const stops) as usize, 0)) };
-        let (plain, stub) = (plain.expect("an AArch64 host"), stub.expect("an AArch64 host"));
-        assert_eq!((plain.value as i32, plain.stopped), (7, 0));
+        let (plain, stub) = unsafe {
+            (
+                stops.run((returns as *const ()).expose_provenance(), 0, 0),
+                stops.run((stops_at_41 as *const ()).expose_provenance(), core::ptr::addr_of!(stops).expose_provenance(), 0),
+            )
+        };
+        let (plain, stub) = (crate::must_some(plain, "an AArch64 host"), crate::must_some(stub, "an AArch64 host"));
+        assert_eq!((blaze_own::Int::truncate_to::<i32>(plain.value), plain.stopped), (7, 0));
         assert_eq!((stub.value, stub.stopped), (41, 1));
         println!("STOPS: a returning entry gave 7; a stopped one gave stub 41");
     }
@@ -321,12 +348,12 @@ mod tests {
     #[test]
     fn an_entry_of_two_words_gets_both_in_order() {
         extern "C" fn tens_and_ones(argc: i32, argv: usize) -> i32 {
-            argc * 10 + argv as i32
+            argc * 10 + blaze_own::Int::truncate_to::<i32>(argv)
         }
         let stops = Stops::new(Box::from([]));
         // SAFETY: a C-convention function of two integer-class parameters that calls no stub.
-        let left = unsafe { stops.run(tens_and_ones as usize, 4, 2) }.expect("an AArch64 host");
-        assert_eq!((left.value as i32, left.stopped), (42, 0));
+        let left = crate::must_some(unsafe { stops.run((tens_and_ones as *const ()).expose_provenance(), 4, 2) }, "an AArch64 host");
+        assert_eq!((blaze_own::Int::truncate_to::<i32>(left.value), left.stopped), (42, 0));
         println!("TWO WORDS: 4 and 2 reached the entry in order: 42");
     }
 }

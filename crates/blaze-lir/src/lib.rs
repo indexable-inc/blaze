@@ -39,6 +39,7 @@
 //! - [`verify`]: the structure every reader relies on, then types, flags and dominance.
 //! - [`print`] and [`parse`]: the text form, which round-trips byte for byte.
 //! - [`persist`]: the blaze-format record, the columns as one buffer read in place.
+//! - [`pack_wire`]: the compressed BZLP01 record decoded into owned columns.
 //! - [`coroutine`]: the pass that splits a coroutine body, the one place `suspend` and
 //!   `cancelled` are taken.
 //!
@@ -55,11 +56,54 @@ extern crate alloc;
 
 use blaze_own::{Alloc, cap, replace_linear};
 
+/// Zero-extend a LIR word to a host index.
+#[inline]
+const fn index(word: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes(word.to_le_bytes())
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = word.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// Keep the low word of a host index, truncating any high bits.
+#[inline]
+const fn low32(value: usize) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+/// Zero-extend a host size to a 64-bit field.
+#[inline]
+const fn size64(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        u64::from_le_bytes(value.to_le_bytes())
+    }
+}
+
 /// Release scratch columns on every exit, including failed verification.
 struct GuardedVec<'a, T>(cap::Vec<T>, Alloc<'a>);
 
 fn guard_vec<'a, T>(#[blaze::consumes] v: cap::Vec<T>, alloc: Alloc<'a>) -> GuardedVec<'a, T> {
     GuardedVec(v, alloc)
+}
+
+fn guard_filled<'a, T: Clone>(len: usize, value: T, alloc: Alloc<'a>) -> GuardedVec<'a, T> {
+    guard_vec(with alloc = alloc { cap::Vec::from_elem(value, len) }, alloc)
+}
+
+fn scratch_vec<T>(capacity: usize, alloc: Alloc<'_>) -> GuardedVec<'_, T> {
+    guard_vec(with alloc = alloc { cap::Vec::with_capacity(capacity) }, alloc)
 }
 
 impl<T> core::ops::Deref for GuardedVec<'_, T> {
@@ -77,6 +121,40 @@ impl<T> core::ops::DerefMut for GuardedVec<'_, T> {
 }
 
 impl<T> GuardedVec<'_, T> {
+    fn try_reserve(&mut self, additional: usize) -> Result<(), blaze_own::AllocFailure> {
+        with alloc = self.1 { self.0.try_reserve(additional) }
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), blaze_own::AllocFailure> {
+        with alloc = self.1 { self.0.try_reserve_exact(additional) }
+    }
+
+    fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), blaze_own::Refused<T>> {
+        with alloc = self.1 { self.0.try_push(value) }
+    }
+
+    fn push(&mut self, #[blaze::consumes] value: T) {
+        with alloc = self.1 { self.0.push(value) }
+    }
+
+    fn extend_from_slice(&mut self, other: &[T])
+    where
+        T: Clone,
+    {
+        with alloc = self.1 { self.0.extend_from_slice(other) }
+    }
+
+    fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>) {
+        with alloc = self.1 { self.0.extend_from_iter(iter) }
+    }
+
+    fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+    {
+        with alloc = self.1 { self.0.resize(len, value) }
+    }
+
     fn into_inner(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.0, cap::Vec::new())
     }
@@ -86,15 +164,6 @@ impl<T> Drop for GuardedVec<'_, T> {
     fn drop(&mut self) {
         with alloc = self.1 { self.0.clear_and_free() }
     }
-}
-
-/// A test's expected returned values in the test heap: `vals![a, b]` is `[a, b]` as the
-/// `Vec<Val, TestHeap>` an `Outcome::Returned` of a run in `TestHeap` holds.
-#[cfg(test)]
-macro_rules! vals {
-    ($($value:expr),* $(,)?) => {
-        [$($value),*].to_vec_in(blaze_own::testing::TestHeap)
-    };
 }
 
 /// LIR's integer arithmetic, one home: what the evaluator runs and the simplify stage folds by.
@@ -117,6 +186,8 @@ pub mod defunc;
 /// backend's tests through the `eval` feature. Never in a build.
 #[cfg(any(test, feature = "eval"))]
 pub mod eval;
+/// Outline frame-requiring paths after module inlining.
+pub mod fastpath;
 pub mod flags;
 /// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
 pub mod fuel;
@@ -141,13 +212,14 @@ pub mod lto;
 /// Numeric contract lowering, promise-drop refinement, and float-flag verification.
 pub mod numeric;
 pub mod op;
+pub mod pack_wire;
 pub mod parse;
 pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
 pub mod polyhedral;
 /// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
-pub mod portable_pgo;
+pub use blaze_portable_pgo as portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
 pub mod pre;
 pub mod print;
@@ -166,11 +238,11 @@ pub use builder::{
     RequestsOnly, RequestsSink, Sink,
 };
 pub use func::PositionField;
-pub use flags::{AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
+pub use flags::{AlgebraicLaws, AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
 pub use func::{Block, BlockKind, Func, Head, LirTables, LirTablesView, Value, View};
 pub use op::{
-    End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind,
-    TexSampleKind, gpu_barrier,
+    ALL_OPS, ConversionOp, End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, LegalOp, NonCpuOp,
+    Op, Operands, RayQueryKind, Res, SubgroupKind, TexSampleKind, gpu_barrier,
 };
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
@@ -180,8 +252,11 @@ pub use simplify::{
     cert_validate, certified_opt, validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
 };
 pub use simplify::{
-    ParamProof, SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs,
-    apply_semantic_proofs_auto, bce, bce_hoist, coldsplit, coro_opt, devirt, escape, gemm,
+    ALGEBRAIC_LAW_CERT_DOMAIN, AlgebraicLawTable, CallAlgebraicSpec, algebraic_law_cert_digest,
+    ParamProof, SemProofOutput, SemProofStats,
+    VtableMethodOffset, VtableSlotOffset,
+    aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto, bce, bce_hoist,
+    coldsplit, coro_opt, devirt, escape, find_vtable_load_slot, gemm,
     ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
     rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
     unroll, unswitch, vectorize,

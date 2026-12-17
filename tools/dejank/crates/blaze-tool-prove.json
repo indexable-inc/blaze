@@ -1,0 +1,138 @@
+{
+  "crate": "blaze-tool-prove",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3885,
+  "fixed": [
+    {
+      "pr": 3870,
+      "lane": "H7A",
+      "severity": "P0",
+      "summary": "Enforce full k-induction base certificate sealing in prove_command",
+      "mechanism": "Wired full 0..k base certificate verification into prove_command.rs.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    },
+    {
+      "pr": 3885,
+      "lane": "H22",
+      "severity": "P0",
+      "summary": "Harden shift/negation/div overflow checks, eager initializer lowering, arithmetic domains, and loop-havoc width preservation",
+      "mechanism": "Added shift bounds, signed negation, div-by-zero, and INT_MIN/-1 overflow checks plus eager initializer evaluation and width preservation (prove_command.rs), enforced compatible arithmetic domains and wrapping termination checks (verification_body.rs, lower.rs), and preserved word width across loop havoc (ackermann.rs).",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
+        "crates/blaze-tool-prove/src/verification_body/lower.rs"
+      ]
+    },
+    {
+      "lane": "H198",
+      "severity": "P0",
+      "summary": "Refuse incomplete verification, malformed source and unsupported lowering.",
+      "mechanism": "Check parse completeness, fixed-width safety and vacuity, unsafe operations, recursion, symbol resolution, word literals and application arity. Replay typed certificates before reuse, bind exported digests, verify scan coverage and receipt integrity, and fail on skipped targets, unproven sites and empty proof runs. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
+        "crates/blaze-tool-prove/src/verification_body/lower.rs"
+      ]
+    },
+    {
+      "lane": "H240",
+      "severity": "P1",
+      "summary": "Keep bitvector counterexamples and proof attribute checks compatible with Stage-0.",
+      "mechanism": "Replace three signed casts with one bit-preserving byte conversion after sign extension. Guard zero and full widths before shifting. Use map_or(true, ...) for both missing proof predicates. Reviewed all six source files against origin/main, including parser, verification, certificate, LIR, allocation, CLI and filesystem APIs. No signature mismatches or other requested Stage-0 constructs found. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    },
+    {
+      "lane": "H274",
+      "severity": "P0",
+      "summary": "Prove shift counts in their own type before converting them to the operand width.",
+      "mechanism": "Compare the full count against the actual left operand width and refuse ambiguous count arithmetic. Reviewed nonzero and signed minimum guards for division and remainder. No Stage-0 replacements. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked prover parsing/workspace access and capped preallocations across 3 modules.",
+      "mechanism": "Replaced unchecked token/expression/branch/workspace accesses and capped input-derived Vec preallocations in main.rs, prove_command.rs, and verification_body/ackermann.rs; replaced newly added is_some_and calls for Stage-0 compatibility (preserving the intentional core::ptr::from_ref Rust source-string prover fixture). Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs"
+      ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Removed five stored-vector sites and three numeric casts from prover code.",
+      "mechanism": "Iterated manifest components directly and used guarded scratch storage for layout entries and arguments. Preserved causes at eleven CLI error sites. Kept the structural proof_syntax! and append_suite! macros and the intentional prover source fixtures, including embedded casts. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    },
+    {
+      "lane": "H441",
+      "summary": "Removed proof_syntax! and append_suite! and the implicit Box allocation for manifest errors.",
+      "mechanism": "Classified all 383 parser kinds for binary operators, preserved ordered syntax tests and dispatched four certificate suites explicitly. Kept TOML errors typed and copied full layout diagnostics across frame teardown. Allocation failure reports the cause and a marked diagnostic prefix. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    },
+    {
+      "lane": "H485",
+      "summary": "Refuse unsupported field and local refinements, missing control witnesses and blank certificate wires.",
+      "mechanism": "Invalidate earlier clean receipts and pass the command heap to layout diagnostics. Added tests for unhandled refinements, missing or blank control evidence and mixed verdict aggregation. Static review only; zero local builds/checks/tests",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use blaze_own::text::format for frame text and guarded cap::String for saved diagnostics. Removed eight redundant attributes and replaced three numeric casts in fixtures.",
+      "mechanism": "Replaced 128 unwrap/expect calls. Replaced 2 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
+        "crates/blaze-tool-prove/src/verification_body/lower.rs",
+        "crates/blaze-tool-prove/src/verification_body/tests.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H556",
+      "summary": "Share a guarded proof database fixture and release single-body reports explicitly.",
+      "mechanism": "Use one branded ProofDb fixture at eight test call sites. Copy the first report before releasing the vector and consume unexpected success results in error tests.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/tests.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean prove CLI/lowering crate; Wave-2 H22 audit complete (#3885)."
+  },
+  "conclusions": [
+    "prove_command verifies all k-induction base certificates 0..k (#3870).",
+    "Wave-2 H22 audit cleared all P0/P1 arithmetic, overflow, initializer, and width-preservation soundness bugs (#3885).",
+    "H312 safe-by-default audit hardened 3 prover modules and capped input-derived preallocations (static review only).",
+    "H373 preserved the prover fixtures and CLI diagnostics while removing temporary stored vectors.",
+    "H441 found no remaining source blockers in this bstd driver. The three numeric casts and pointer conversion are embedded prover inputs. No public stored Vec API was found."
+  ]
+}

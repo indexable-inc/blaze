@@ -2,14 +2,16 @@
 //! cache hit. Every request still goes through the ordinary command's verifier.
 
 mod client;
+mod env;
 mod protocol;
 mod server;
 #[cfg(test)]
 mod tests;
 mod watch;
+pub(crate) use watch::Shipped;
 
 use std::fs::{self, DirBuilder, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -20,7 +22,7 @@ use bstd::boot::{DAEMONIZED_MARKER_VALUE, DEFAULT_DAEMONIZED_MARKER_ENV as RESID
 use bstd::entry::{Error, Status};
 use bstd::out::Out;
 use bstd::{Cx, Io};
-use protocol::{Frame, FrameDecoder, ProtocolError, encode_frame};
+use protocol::{Frame, Decoder, ProtocolError, encode_frame};
 
 const REFUSED: &str = "blazed: incompatible request context, execute locally";
 
@@ -42,9 +44,9 @@ fn current_exe_build_id(version: &str) -> io::Result<String> {
     let file = fs::metadata(std::env::current_exe()?)?;
     let mut hash = blaze_blake3::Hasher::new_derive_key("blazed executable v1");
     hash.update(version.as_bytes());
-    if let Some(id) = bstd::host::build_id_self() {
-        hash.update(id.as_bytes());
-    }
+    let id = bstd::host::build_id_self().ok_or_else(|| io::Error::other("missing mapped executable build ID"))?;
+    hash.update(id.as_bytes());
+    hash.update(&protocol::PROTOCOL_VERSION.to_le_bytes());
     hash.update(&file.dev().to_le_bytes()).update(&file.ino().to_le_bytes())
         .update(&file.len().to_le_bytes()).update(&file.ctime().to_le_bytes())
         .update(&file.ctime_nsec().to_le_bytes());
@@ -115,7 +117,8 @@ impl Endpoint {
         let build_id = current_exe_build_id(version)?;
         let mut hash = blaze_blake3::Hasher::new_derive_key("blazed socket v1");
         let id = hex(&hash.update(store_id.as_bytes()).update(build_id.as_bytes()).finalize());
-        let socket = run.join(format!("{}.sock", &id[..ID_LEN]));
+        let prefix = id.get(..ID_LEN).ok_or_else(|| io::Error::other("short daemon socket digest"))?;
+        let socket = run.join(format!("{prefix}.sock"));
         Ok(Self { socket, store, build_id, store_id })
     }
 }
@@ -160,6 +163,8 @@ fn invalid(error: ProtocolError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+// Bounded control traffic only. Committed requests use Output for every
+// frame, including the terminal reply queued behind buffered output.
 fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
     let bytes = encode_frame(frame).map_err(invalid)?;
     let mut left = bytes.as_slice();
@@ -174,114 +179,175 @@ fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        left = &left[n..];
+        left = left.get(n..).ok_or(io::ErrorKind::InvalidData)?;
     }
     Ok(())
 }
 
-fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
+// Keep cancellation independent of a blocked command or output sink. The
+// sender lives inside the scope so even an unwinding worker wakes its monitor
+// before the implicit join. A probe returns true once it has signalled stop.
+fn monitored<T>(
+    mut probe: impl FnMut() -> io::Result<bool> + Send,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    std::thread::scope(|scope| {
+        let (done, wake) = channel::<()>();
+        let monitor = std::thread::Builder::new().name("blazed-cancel".into()).spawn_scoped(scope, move || {
+            while !probe()? {
+                match wake.recv_timeout(Duration::from_millis(10)) {
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            Ok::<(), io::Error>(())
+        })?;
+        let result = work();
+        drop(done);
+        monitor.join().map_err(|_| io::Error::other("blazed cancellation monitor panicked"))??;
+        result
+    })
+}
+
+fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<Frame> {
+    use blaze_sys::posix::io::{PollEvents, PollFd, poll};
+    use blaze_sys::posix::net::{MsgFlags, recv};
+    use blaze_sys::{Errno, Fd, Timespec};
+
+    // Darwin rejects SO_RCVTIMEO after peer close even when a complete
+    // reply is queued. Drain readable bytes, including on hangup, and
+    // wait only for missing bytes under the original frame deadline.
+    let socket = Fd::new(stream.as_raw_fd());
+    let mut ready = [PollFd::new(socket, PollEvents::IN)];
     let start = Instant::now();
-    let mut decoder = FrameDecoder::default();
+    let mut decoder = Decoder::new_in(std::alloc::Global);
     let mut buffer = [0; 8192];
     loop {
         let budget = timeout.saturating_sub(start.elapsed());
         if budget.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(budget))?;
         let limit = decoder.remaining().min(buffer.len());
-        let n = stream.read(&mut buffer[..limit])?;
+        let n = match recv(socket, &mut buffer[..limit], MsgFlags::DONT_WAIT) {
+            Ok(n) => n,
+            Err(Errno::Intr) => continue,
+            Err(Errno::Again) => match poll(&mut ready, Some(Timespec::from_duration(budget))) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) | Err(Errno::Intr) => continue,
+                Err(error) => return Err(io::Error::other(error)),
+            },
+            Err(error) => return Err(io::Error::other(error)),
+        };
         if n == 0 {
             return Err(invalid(ProtocolError::UnexpectedEof));
         }
-        if let (_, Some(frame)) = decoder.feed(&buffer[..n]).map_err(invalid)? {
+        if let (_, Some(frame)) = decoder.feed(buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?).map_err(invalid)? {
             return Ok(frame);
         }
     }
 }
 
-// Guest programs, raw terminal owners, stdin consumers and process-exiting
-// helpers stay on the direct path. Check both sides of the wire.
-fn eligible(argv: &[String]) -> bool {
-    matches!(argv.first().map(String::as_str), Some("check" | "build" | "explain" | "version" | "--version" | "-V" | "help" | "--help" | "-h"))
-        && !argv.iter().any(|s| {
-            let flag = s.split_once('=').map_or(s.as_str(), |(name, _)| name);
-            s.trim_start().starts_with('{') || matches!(flag,
-                "-" | "@-" | "--live" | "--hot" | "--watch" | "--interactive" | "--stats" |
-                "--fix" | "--grant" | "--grants" | "--jit" | "--api")
-        })
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Workspace,
+    Remote,
 }
 
-// Keep secrets off the wire. Only overlay shell-local presentation and
-// directory variables. All other inputs must agree with the resident process
-// (including values a proc macro or native library may read directly).
-const OVERLAY: &[&str] = &["PWD", "OLDPWD", "_", "COLUMNS", "LINES", "TERM", "NO_COLOR", "CLICOLOR_FORCE", "BLAZE_DAEMON"];
-const ENV_ID: &str = "BLZD_ENV_DIGEST";
-
-// Hash and materialize the fixed entries from the same snapshot. A second
-// walk could expose a different environment than the one we authenticated.
-struct Environment {
-    wire: Vec<(String, String)>,
-    fixed: std::collections::BTreeMap<String, String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvKind {
+    Compiler,
+    Guest,
 }
 
-fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> io::Result<Environment> {
-    let mut pairs = Vec::new();
-    let mut fixed = std::collections::BTreeMap::new();
-    let mut left = protocol::MAX_FRAME_BYTES;
-    for (key, value) in entries {
-        if key == RESIDENT {
-            continue;
-        }
-        left = left.checked_sub(key.len()).and_then(|n| n.checked_sub(value.len()))
-            .ok_or_else(|| invalid(ProtocolError::FrameTooLarge))?;
-        let key = key.into_string().map_err(|_| io::Error::other("non-UTF8 environment key"))?;
-        // Vars::given holds text only. Refuse before submission if it cannot
-        // reproduce the native world's byte-valued get_os lookups.
-        let value = value.into_string().map_err(|_| io::Error::other("non-UTF8 environment value"))?;
-        if OVERLAY.contains(&key.as_str()) {
-            pairs.push((key, value));
-        } else if fixed.insert(key, value).is_some() {
-            return Err(io::Error::other("duplicate environment key"));
-        }
-        if fixed.len() + pairs.len() >= protocol::MAX_ENV_ENTRIES {
-            return Err(invalid(ProtocolError::TooManyItems));
-        }
-    }
-    let mut hash = blaze_blake3::Hasher::new_derive_key("blazed native environment v1");
-    for (key, value) in &fixed {
-        hash.update(key.as_bytes()).update(&[0]).update(value.as_bytes()).update(&[0]);
-    }
-    pairs.push((ENV_ID.into(), hex(&hash.finalize())));
-    Ok(Environment { wire: pairs, fixed })
+#[derive(Debug, PartialEq, Eq)]
+struct Route {
+    target: Target,
+    env_kind: EnvKind,
 }
 
-fn request_env(local: Environment, subset: &[(String, String)]) -> io::Result<bstd::env::Vars> {
-    let Some((digest, overlay)) = subset.split_last() else {
-        return Err(io::Error::other(REFUSED));
+// Both peers classify the same command words. Only the parser can distinguish
+// a remote positional from e.g. an --origin value. Leave guest words untouched.
+fn route(argv: &[String]) -> io::Result<Option<Route>> {
+    let env_kind = match argv.first().map(String::as_str) {
+        Some("check" | "build") => EnvKind::Compiler,
+        Some("run" | "test") => EnvKind::Guest,
+        Some(_) | None => return Ok(None),
     };
-    if Some(digest) != local.wire.last() || overlay.len() > OVERLAY.len() {
-        return Err(io::Error::other(REFUSED));
+    let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
+    let command = &argv[..end];
+    if command.len() == 1 {
+        return Ok(Some(Route { target: Target::Workspace, env_kind }));
     }
-    let mut vars: Vec<_> = local.fixed.into_iter().collect();
-    let mut seen = std::collections::BTreeSet::new();
-    for (key, value) in overlay {
-        if !OVERLAY.contains(&key.as_str()) || !seen.insert(key) || value.contains('\0') {
-            return Err(io::Error::other(REFUSED));
+    // Only a leading JSON object is a command spec. A --grants value can
+    // itself be JSON and belongs to the ordinary flag parser.
+    if command.get(1).map_or(false, |word| word.trim_start().starts_with('{')) {
+        return Ok(None);
+    }
+    // --stats arms the invoking runtime's exit report before dispatch.
+    // run_io has no such report, so forwarding would profile the client wait.
+    for word in command.iter().skip(1) {
+        let flag = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+        if flag.starts_with("--internal") || flag.starts_with("--__")
+            || matches!(flag,
+                "--no-daemon" | "--help" | "-h" | "--version" | "-V" | "--open" |
+                "-" | "@-" | "--live" | "--hot" | "--watch" | "--interactive" |
+                "--fix" | "--jit" | "--api" | "--stats")
+        {
+            return Ok(None);
         }
-        vars.push((key.clone(), value.clone()));
     }
-    vars.push((RESIDENT.into(), DAEMONIZED_MARKER_VALUE.into()));
-    Ok(bstd::env::Vars::given(vars))
+    // Parse the prefix alone so a missing option value cannot consume the
+    // separator and expose unchecked command flags. Diagnose errors locally.
+    let frame = crate::flags_frame(command.len()).map_err(|error| {
+        let failure = io::Error::other(error.to_string());
+        bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
+        failure
+    })?;
+    let mut words = blaze_run::guarded::GuardedVec::with_capacity_in(command.len(), frame.arena().alloc());
+    words.extend(command.iter().map(String::as_str));
+    let flags = match crate::parse_command_words(words.as_slice(), &frame, |_| {}) {
+        Ok(flags) => flags,
+        Err(error) => {
+            bstd::error::ignored(error, crate::Ignore::ParseLocally);
+            return Ok(None);
+        }
+    };
+    if flags.jit || (flags.subcommand == "run" && flags.dir.and_then(crate::pkg_picker::parse_tilde_query).is_some()) {
+        return Ok(None);
+    }
+    if flags.dir.map_or(false, blaze_fetch::remote_spec::is_any_remote_spec) {
+        use crate::grant_spec::{GrantsInput, classify_grants_input};
+        if flags.grants_specs.iter().any(|spec| !matches!(
+            classify_grants_input(spec), Ok(GrantsInput::FilePath(_) | GrantsInput::InlineJson(_))
+        )) {
+            return Ok(None);
+        }
+        return Ok(Some(Route { target: Target::Remote, env_kind }));
+    }
+    Ok((flags.raw_grants.is_empty() && flags.grants_specs.is_empty())
+        .then_some(Route { target: Target::Workspace, env_kind }))
 }
 
 struct Request {
+    route: Route,
     cwd: PathBuf,
     argv: Vec<String>,
     env_subset: Vec<(String, String)>,
     tty_cols: Option<u16>,
     color: bool,
-    workers: bstd::workers::Workers,
+    coverage: Option<std::sync::Arc<std::sync::Mutex<watch::Coverage>>>,
+}
+
+impl Request {
+    fn verify_env(
+        &self,
+        entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> io::Result<bstd::env::Vars> {
+        env::RequestEnv::verify(self.route.env_kind, entries, &self.env_subset)
+            .map(env::RequestEnv::into_vars)
+            .map_err(io::Error::other)
+    }
 }
 
 enum ClientDispatch {
@@ -294,46 +360,69 @@ enum ClientDispatch {
 pub(super) fn dispatch(
     os: &'static bstd::entry::Os,
     io: &Io,
+    args: &bstd::args::Args,
     heap: bstd::mem::Heap,
     version: &str,
-    run: impl Fn(&Cx, Io, bstd::mem::Heap, (&Out, &Out)) -> Result<Status, Error>,
+    run: impl Fn(&Cx, Io, bstd::args::Args, bstd::mem::Heap, (&Out, &Out)) -> Result<Status, Error>,
 ) -> Result<Option<Status>, Error> {
-    let args = io.need_args()?;
     if args.get(1) != Some("daemon") {
-        return match client::try_run_via_daemon(&args, version)? {
+        return match client::try_run_via_daemon(args, version)? {
             ClientDispatch::Direct => Ok(None),
             ClientDispatch::Exit(code) => Ok(Some(Status(u8::try_from(code)?))),
         };
     }
-    client::control(&args, version, |endpoint, idle| {
+    client::control(args, version, |endpoint, idle| {
         let host = io.need_host().map_err(io::Error::other)?;
-        server::serve(endpoint, idle, |request, output| {
-            let argv = core::iter::once("blaze".to_owned()).chain(request.argv.iter().cloned()).collect();
+        server::serve(os, bstd::procs::CancelToken::active(), endpoint, idle, |mut request, output, descriptors| protocol::with_stdio(descriptors, || {
             let world = bstd::io::NativeWorld {
                 root: &request.cwd,
                 threads: host.cores().get().clamp(1, 8),
-                env: environment(std::env::vars_os())
-                    .and_then(|local| request_env(local, &request.env_subset))
-                    .map_err(|_| io::Error::other(server::Refused))?,
-                args: bstd::args::ArgList::given(argv),
+                env: request.verify_env(std::env::vars_os())?,
+                args: bstd::args::ArgList::given(core::mem::take(&mut request.argv)),
                 host_name: host.name(),
                 seed: None,
                 above: u8::MAX,
                 limits: io.limits(),
             };
-            let child = Io::native_in_on_heap(os, world, request.workers.clone(), heap)
-                .map_err(io::Error::other)?;
-            let cx = child.cx(bstd::entry::MAIN_BUDGET, bstd::entry::MAIN_SCRATCH)
-                .map_err(|e| io::Error::other(format!("blazed request context: {e:?}")))?;
-            let (out, err) = output.sinks(request, heap);
-            let result = run(&cx, child, heap, (&out, &err));
-            out.flush(&cx).map_err(io::Error::other)?;
-            if let Err(error) = &result {
-                err.write_all(&cx, format!("error: {error}\n").as_bytes()).map_err(io::Error::other)?;
-            }
-            err.flush(&cx).map_err(io::Error::other)?;
-            Ok(i32::from(result.unwrap_or(Status::FAILED).0))
-        })
+            let child = Io::native_in_heap(os, world, heap)
+                .map_err(|_| io::Error::other(server::Refused))?;
+            let (out, err) = output.sinks(&request, heap);
+            let args = child.need_args().map_err(|_| io::Error::other(server::Refused))?;
+            // The sandbox resolves relative checkout names with realpath.
+            // Only the serialized command may own the process cwd. On unwind
+            // serve discards the entire daemon before accepting another client.
+            std::env::set_current_dir(&request.cwd).map_err(|_| io::Error::other(server::Refused))?;
+            let code = watch::in_request(request, || {
+                run_request(child, &out, &err, &output.token(), |cx, child| run(cx, child, args, heap, (&out, &err)))
+            });
+            std::env::set_current_dir("/").map_err(|error| io::Error::other(format!("blazed cannot release request cwd: {error}")))?;
+            code.map(i32::from)
+        }))
     })?;
     Ok(Some(Status::OK))
+}
+
+// Each command owns a threaded root and drains it before releasing its
+// cwd and descriptors. Io::cx alone always runs scopes inline.
+fn run_request(
+    child: Io,
+    out: &Out,
+    err: &Out,
+    token: &bstd::cx::CancelToken,
+    command: impl FnOnce(&Cx, Io) -> Result<Status, Error>,
+) -> u8 {
+    let bstd::entry::Exit(Status(code)) = bstd::entry::run_io(Ok(child), |root, child| -> io::Result<Status> {
+        let cx = &root.with_cancel_token(token);
+        if cx.cancelled() {
+            return Ok(Status::FAILED);
+        }
+        let result = command(cx, child);
+        out.flush(cx).map_err(io::Error::other)?;
+        if let Err(error) = &result {
+            err.write_all(cx, format!("error: {error}\n").as_bytes()).map_err(io::Error::other)?;
+        }
+        err.flush(cx).map_err(io::Error::other)?;
+        Ok(result.unwrap_or(Status::FAILED))
+    });
+    code
 }

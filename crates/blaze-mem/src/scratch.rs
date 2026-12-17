@@ -42,9 +42,11 @@ pub struct Shelf<B: Shelved, const N: usize = DEPTH> {
 }
 
 impl<B: Shelved, const N: usize> Shelf<B, N> {
+    const EMPTY: Option<B> = None;
+
     /// An empty shelf: buffers join it as they come back.
     pub const fn new() -> Self {
-        Shelf { buffers: [const { None }; N], free: 0 }
+        Shelf { buffers: [Self::EMPTY; N], free: 0 }
     }
 
     /// The top buffer, if the shelf has one.
@@ -53,23 +55,23 @@ impl<B: Shelved, const N: usize> Shelf<B, N> {
             return None;
         }
         self.free -= 1;
-        self.buffers[self.free].take()
+        self.buffers.get_mut(self.free)?.take()
     }
 
     /// Shelves `buffer` on top. A full shelf (a buffer lent on another thread coming back
     /// here) keeps its `N` largest and frees the smallest.
     pub fn give(&mut self, buffer: B) {
-        if self.free < N {
-            self.buffers[self.free] = Some(buffer);
+        if let Some(slot) = self.buffers.get_mut(self.free) {
+            *slot = Some(buffer);
             self.free += 1;
             return;
         }
         let held = |slot: &Option<B>| slot.as_ref().map_or(0, Shelved::held);
-        let Some(smallest) = (0..N).min_by_key(|&at| held(&self.buffers[at])) else {
+        let Some(smallest) = self.buffers.iter_mut().min_by_key(|slot| held(slot)) else {
             return;
         };
-        if buffer.held() > held(&self.buffers[smallest]) {
-            self.buffers[smallest] = Some(buffer);
+        if buffer.held() > held(smallest) {
+            *smallest = Some(buffer);
         }
     }
 }
@@ -157,73 +159,147 @@ impl<B: Shelved + fmt::Debug> fmt::Debug for Lent<B> {
     }
 }
 
-macro_rules! shelves {
-    ($($(#[$doc:meta])* $with:ident, $lend:ident, $shelf:ident: $buffer:ty;)*) => {
-        #[expect(
-            blaze::process_static,
-            reason = "per-thread shelves of at most DEPTH emptied buffers each; a buffer's capacity is uncapped"
-        )]
-        thread_local! {
-            $(
-                static $shelf: RefCell<Shelf<$buffer>> = const {
-                    RefCell::new(Shelf::new())
-                };
-            )*
-        }
-
-        $(
-            impl Shelved for $buffer {
-                fn empty(&mut self) {
-                    self.clear();
-                }
-
-                fn held(&self) -> usize {
-                    self.capacity()
-                }
-
-                fn unshelve() -> Option<Self> {
-                    $shelf.try_with(|shelf| shelf.borrow_mut().take()).ok().flatten()
-                }
-
-                fn shelve(self) {
-                    // A thread that is ending: the buffer is freed.
-                    let _ = $shelf.try_with(|shelf| shelf.borrow_mut().give(self));
-                }
-            }
-
-            $(#[$doc])*
-            pub fn $with<R>(f: impl FnOnce(&mut $buffer) -> R) -> R {
-                with::<$buffer, R>(f)
-            }
-
-            $(#[$doc])*
-            ///
-            /// Until the returned [`Lent`] is dropped, on any thread.
-            pub fn $lend() -> Lent<$buffer> {
-                lend::<$buffer>()
-            }
-        )*
-    };
-}
-
-shelves! {
-    /// Lends the thread's byte buffer, empty.
-    with_bytes, lend_bytes, BYTES: Vec<u8>;
-    /// Lends the thread's `u32` buffer, empty.
-    with_u32s, lend_u32s, U32S: Vec<u32>;
-    /// Lends the thread's `u64` buffer, empty.
-    with_u64s, lend_u64s, U64S: Vec<u64>;
-    /// Lends the thread's string buffer, empty: formatting at the edge.
-    with_string, lend_string, STRINGS: String;
-}
-
 #[expect(
     blaze::process_static,
-    reason = "a per-thread shelf of at most DEPTH emptied paths; a path's capacity is uncapped"
+    reason = "per-thread shelves of at most DEPTH emptied buffers each; a buffer's capacity is uncapped"
 )]
 thread_local! {
-    static PATHS: RefCell<Shelf<PathBuf>> =
-        const { RefCell::new(Shelf::new()) };
+    static BYTES: RefCell<Shelf<Vec<u8>>> = const { RefCell::new(Shelf::new()) };
+    static U32S: RefCell<Shelf<Vec<u32>>> = const { RefCell::new(Shelf::new()) };
+    static U64S: RefCell<Shelf<Vec<u64>>> = const { RefCell::new(Shelf::new()) };
+    static STRINGS: RefCell<Shelf<String>> = const { RefCell::new(Shelf::new()) };
+    static PATHS: RefCell<Shelf<PathBuf>> = const { RefCell::new(Shelf::new()) };
+}
+
+// Stage 0 lowers thread_local! to its own key type. Call try_with directly
+// on each static and share the handling of teardown results.
+impl<B: Shelved> Shelf<B> {
+    fn take_local<E>(result: Result<Option<B>, E>) -> Option<B> {
+        match result {
+            Ok(buffer) => buffer,
+            Err(_destroyed) => None, // No shelf remains during thread teardown.
+        }
+    }
+}
+
+impl Shelved for Vec<u8> {
+    fn empty(&mut self) {
+        self.clear();
+    }
+
+    fn held(&self) -> usize {
+        self.capacity()
+    }
+
+    fn unshelve() -> Option<Self> {
+        Shelf::take_local(BYTES.try_with(|shelf| shelf.borrow_mut().take()))
+    }
+
+    fn shelve(self) {
+        if let Err(_destroyed) = BYTES.try_with(|shelf| shelf.borrow_mut().give(self)) {
+            // TLS teardown drops the unused closure and frees its buffer.
+        }
+    }
+}
+
+/// Lends the thread's byte buffer, empty.
+pub fn with_bytes<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    with::<Vec<u8>, R>(f)
+}
+
+/// Lends the thread's byte buffer, empty, until the returned [`Lent`] is dropped.
+pub fn lend_bytes() -> Lent<Vec<u8>> {
+    lend()
+}
+
+impl Shelved for Vec<u32> {
+    fn empty(&mut self) {
+        self.clear();
+    }
+
+    fn held(&self) -> usize {
+        self.capacity()
+    }
+
+    fn unshelve() -> Option<Self> {
+        Shelf::take_local(U32S.try_with(|shelf| shelf.borrow_mut().take()))
+    }
+
+    fn shelve(self) {
+        if let Err(_destroyed) = U32S.try_with(|shelf| shelf.borrow_mut().give(self)) {
+            // TLS teardown drops the unused closure and frees its buffer.
+        }
+    }
+}
+
+/// Lends the thread's `u32` buffer, empty.
+pub fn with_u32s<R>(f: impl FnOnce(&mut Vec<u32>) -> R) -> R {
+    with::<Vec<u32>, R>(f)
+}
+
+/// Lends the thread's `u32` buffer, empty, until the returned [`Lent`] is dropped.
+pub fn lend_u32s() -> Lent<Vec<u32>> {
+    lend()
+}
+
+impl Shelved for Vec<u64> {
+    fn empty(&mut self) {
+        self.clear();
+    }
+
+    fn held(&self) -> usize {
+        self.capacity()
+    }
+
+    fn unshelve() -> Option<Self> {
+        Shelf::take_local(U64S.try_with(|shelf| shelf.borrow_mut().take()))
+    }
+
+    fn shelve(self) {
+        if let Err(_destroyed) = U64S.try_with(|shelf| shelf.borrow_mut().give(self)) {
+            // TLS teardown drops the unused closure and frees its buffer.
+        }
+    }
+}
+
+/// Lends the thread's `u64` buffer, empty.
+pub fn with_u64s<R>(f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
+    with::<Vec<u64>, R>(f)
+}
+
+/// Lends the thread's `u64` buffer, empty, until the returned [`Lent`] is dropped.
+pub fn lend_u64s() -> Lent<Vec<u64>> {
+    lend()
+}
+
+impl Shelved for String {
+    fn empty(&mut self) {
+        self.clear();
+    }
+
+    fn held(&self) -> usize {
+        self.capacity()
+    }
+
+    fn unshelve() -> Option<Self> {
+        Shelf::take_local(STRINGS.try_with(|shelf| shelf.borrow_mut().take()))
+    }
+
+    fn shelve(self) {
+        if let Err(_destroyed) = STRINGS.try_with(|shelf| shelf.borrow_mut().give(self)) {
+            // TLS teardown drops the unused closure and frees its buffer.
+        }
+    }
+}
+
+/// Lends the thread's string buffer, empty.
+pub fn with_string<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    with::<String, R>(f)
+}
+
+/// Lends the thread's string buffer, empty, until the returned [`Lent`] is dropped.
+pub fn lend_string() -> Lent<String> {
+    lend()
 }
 
 impl Shelved for PathBuf {
@@ -236,23 +312,24 @@ impl Shelved for PathBuf {
     }
 
     fn unshelve() -> Option<Self> {
-        PATHS.try_with(|shelf| shelf.borrow_mut().take()).ok().flatten()
+        Shelf::take_local(PATHS.try_with(|shelf| shelf.borrow_mut().take()))
     }
 
     fn shelve(self) {
-        // A thread that is ending: the buffer is freed.
-        let _ = PATHS.try_with(|shelf| shelf.borrow_mut().give(self));
+        if let Err(_destroyed) = PATHS.try_with(|shelf| shelf.borrow_mut().give(self)) {
+            // TLS teardown drops the unused closure and frees its buffer.
+        }
     }
 }
 
-/// Lends the thread's path buffer, empty: paths joined to probe or stat.
+/// Lends the thread's path buffer, empty.
 pub fn with_path<R>(f: impl FnOnce(&mut PathBuf) -> R) -> R {
     with::<PathBuf, R>(f)
 }
 
 /// Lends the thread's path buffer, empty, until the returned [`Lent`] is dropped.
 pub fn lend_path() -> Lent<PathBuf> {
-    lend::<PathBuf>()
+    lend()
 }
 
 /// A buffer of `T`s a worker keeps across calls: [`Scratch::take`] lends it empty, keeping

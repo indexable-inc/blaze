@@ -6,13 +6,10 @@
 //! description from the manifest of your package" (cargo sets it `""` when unstated); "The
 //! `[workspace.package]` table ... keys can be inherited by members with `key.workspace =
 //! true`" (the cargo book, "Workspaces").
-//!
-//! Expected (`cargo test -p blaze-manifest --lib -- layout::meta_tests`): 3 passed, printing
-//! "a: authors `A <a@x>:B`, description ``; b inherits `W <w@x>`, readme `../../README.md`".
 
 use blaze_mem::{Root, RootOpts};
 
-use super::{Entry, Layout, LayoutError, Need, Pass, PackageMetaVars, Units};
+use super::{Layout, LayoutError, Need, Pass, PackageMetaVars, Units};
 
 /// The test's root heap, made at its top; every table read borrows it.
 fn root() -> Root {
@@ -33,24 +30,7 @@ fn read<'r>(root: &'r Root, files: &[(&'static str, &'static str)], start: &str)
                             let text = files.iter().find(|(p, _)| *p == path.as_str()).map(|(_, t)| *t);
                             layout.manifest(path, text)?;
                         }
-                        Need::Listing(dir) => {
-                            let mut out: std::vec::Vec<Entry<'static>> = std::vec::Vec::new();
-                            for &(path, _) in files {
-                                let rest: Option<&'static str> = match dir.is_empty() {
-                                    true => Some(path),
-                                    false => path.strip_prefix(dir.as_str()).and_then(|rest| rest.strip_prefix('/')),
-                                };
-                                let Some(rest) = rest else { continue };
-                                let (name, is_dir) = match rest.find('/') {
-                                    Some(i) => (&rest[..i], true),
-                                    None => (rest, false),
-                                };
-                                if !out.iter().any(|entry| entry.name == name) {
-                                    out.push(Entry { name, is_dir });
-                                }
-                            }
-                            layout.listing(dir, if out.is_empty() { None } else { Some(out.as_slice()) });
-                        }
+                        Need::Listing(dir) => super::tests::answer_listing(&mut layout, files, dir),
                     }
                 }
             }
@@ -108,7 +88,6 @@ fn metadata_is_the_manifest_s_joined_empty_or_inherited() {
     let pairs = a.pairs();
     assert_eq!(pairs[0], ("CARGO_PKG_AUTHORS", "A <a@x>:B"));
     assert_eq!(pairs[1], ("CARGO_PKG_DESCRIPTION", ""));
-    println!("a: authors `{}`, description `{}`; b inherits `{}`, readme `{}`", a.authors, a.description, b.authors, b.readme);
 }
 
 /// A key inherited from a root that does not offer it is refused by name, never `""`.
@@ -142,4 +121,46 @@ fn an_authors_edit_moves_only_the_authors_value() {
     other[2] = ("crates/a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"1.2.3-rc.1\"\nauthors = [\"A <a@x>\", \"B\"]\nreadme = false\ndescription = \"new\"\n");
     let described = read(&root, &other, "crates/a").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(vars_of(&described, "a").authors, was.authors, "a description edit leaves the authors' value");
+}
+
+#[test]
+fn metadata_paths_normalize_from_the_declaring_directory() {
+    let root = root();
+    let mut files = workspace();
+    files[2] = ("crates/a/Cargo.toml", "[package]\nname = 'a'\nreadme = '../../docs/./x/../README'\n");
+    let units = read(&root, &files, "crates/a").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(vars_of(&units, "a").readme, "../../docs/README");
+    for manifest in [
+        "[package]\nname = 'a'\nreadme = '../../../README'\n",
+        "[package]\nname = 'a'\nlicense-file = 'C:/LICENSE'\n",
+        "[package]\nname = 'a'\nreadme = 'docs\\README'\n",
+        "[package]\nname = 'a'\nreadme = \"x\\u0000y\"\n",
+        "[package]\nname = 'a'\n[dependencies]\nb = { path = 'foo\\bar' }\n",
+    ] {
+        files[2] = ("crates/a/Cargo.toml", manifest);
+        assert!(read(&root, &files, "crates/a").is_err(), "{manifest}");
+    }
+    let mut files = workspace();
+    for (manifest, key) in [
+        ("[workspace]\nmembers = ['crates/b']\n[workspace.package]\nreadme = 'crates/b'\nlicense-file = 'LICENSE'", "readme"),
+        ("[workspace]\nmembers = ['crates/b']\n[workspace.package]\nreadme = false\nlicense-file = 'crates'", "license-file"),
+    ] {
+        files[0] = ("Cargo.toml", manifest);
+        files[4] = ("crates/b/Cargo.toml", "[package]\nname = 'b'\nreadme.workspace = true\nlicense-file.workspace = true\n");
+        assert!(matches!(read(&root, &files, "crates/b"), Err(LayoutError::Expected { key: actual, .. }) if actual == key));
+    }
+}
+
+#[test]
+fn exclusions_match_segments_and_literal_members_win() {
+    let root = root();
+    let mut files = workspace();
+    files[0] = (
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/*', 'crates/*', 'crates/a']\nexclude = ['crates/[ab]', 'crates/[ab]']\n",
+    );
+    let units = read(&root, &files, "").unwrap_or_else(|e| panic!("{e}"));
+    assert!(units.members.iter().map(|member| member.name.as_str()).eq(["a", "c"]));
+    files[0] = ("Cargo.toml", "[workspace]\nexclude = ['../*']\n");
+    assert!(matches!(read(&root, &files, ""), Err(LayoutError::OutsideAnchor { .. })));
 }

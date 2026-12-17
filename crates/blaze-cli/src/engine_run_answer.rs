@@ -108,7 +108,7 @@ pub(crate) trait Records: Sync {
 
 /// Whether `place` is a features-skipped target's file (engine_check.rs `PLACE_SKIPPED`).
 fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
-    place.is_some_and(|place| place.flags & crate::engine_check::PLACE_SKIPPED != 0)
+    place.map_or(false, |place| place.flags & crate::engine_check::PLACE_SKIPPED != 0)
 }
 
 /// The answer read in place: a row's record is in the records section of its own page (the page
@@ -181,8 +181,15 @@ impl<'q, 'a, 's, 'm> EngineAnswer<'q, 'a, 's, 'm> {
 
 impl Today for EngineAnswer<'_, '_, '_, '_> {
     /// The row's `out`.
-    fn out(&self, name: Name) -> Option<ContentId> {
-        self.answer.row_facts(name).ok().flatten().map(|row| row.out)
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
+        match self.answer.row_facts(name) {
+            Ok(Some(row)) => Ok(Some(row.out)),
+            Ok(None) => match LastAnswer::refusal(self.answer) {
+                Some(why) => Err(why),
+                None => Ok(None),
+            },
+            Err(why) => Err(why),
+        }
     }
 
     /// The row's `defines` entry for `cell`: its digest today. `None`: no row, or it defines no
@@ -286,9 +293,9 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             }
             Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
-        let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = match self.answer.observations(scope) {
+        let mut rows: blaze_run::guarded::GuardedVec<'_, (Name, Cell, ContentId)> = match self.answer.observations(scope) {
             Ok(Some(seen)) => {
-                let mut v = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
+                let mut v = blaze_run::guarded::GuardedVec::with_capacity_in(seen.len(), alloc);
                 for (id, saw) in seen {
                     v.push((id.of, id.cell, saw));
                 }
@@ -297,7 +304,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             Ok(None) => match self.answer.read_cells(scope) {
                 Ok(Some(reads)) => {
                     let row_serial = blaze_answer::Serial(row.serial.0);
-                    let mut v = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
+                    let mut v = blaze_run::guarded::GuardedVec::with_capacity_in(reads.len(), alloc);
                     for id in reads {
                         let now = self.answer.cell(&id);
                         let saw = if LastAnswer::moved(self.answer, id) <= row_serial {
@@ -326,7 +333,9 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
         for (of, cell, saw) in rows {
             h.part(of.kind.name().as_bytes()).id(&of.subject).update(&cell.0).id(&saw);
             if of.kind == blaze_drive::Kind::FileItems {
-                let whole = self.out(of).unwrap_or(blaze_drive::key::ABSENT);
+                let whole = self.out(of)
+                    .map_err(|why| RunIdsError::EngineAnswer { name: of, why })?
+                    .unwrap_or(blaze_drive::key::ABSENT);
                 let data = self.cell(of, crate::engine_tasks::DATA).unwrap_or(blaze_drive::key::ABSENT);
                 h.id(&whole).id(&data);
             }
@@ -478,8 +487,12 @@ impl SyncAnswer for SyncEngineAnswer<'_, '_> {
 /// `ctor_facts`). A head payload with no trailer is refused by name.
 pub(crate) fn facts_of(check: Name, payload: &[u8]) -> Result<&[u8], &'static str> {
     match check.kind {
-        blaze_drive::Kind::Signature => crate::engine_seeds::runs_from(payload).map(|(_, facts)| facts),
-        _ => Ok(payload),
+        Kind::Signature => crate::engine_seeds::runs_from(payload).map(|(_, facts)| facts),
+        Kind::BodyCheck => Ok(payload),
+        Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
+        | Kind::Group | Kind::Expansion | Kind::ImplBucket | Kind::Code | Kind::Test
+        | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links
+        | Kind::Native | Kind::Given | Kind::Lint | Kind::CrateScope => Err("task has no run facts"),
     }
 }
 

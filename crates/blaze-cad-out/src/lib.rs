@@ -29,6 +29,9 @@
 //!
 //! Every function that allocates takes the allocator of its output (`alloc`) and of its scratch
 //! (`scratch`) and returns a typed error naming a refusal; nothing allocates through `Global`.
+//! Keep the output allocator alive until the result is consumed. Release `cap::Vec` outputs,
+//! decoded images and loaded OBJ, STL and GLB records with `drop_with(alloc)` or guard them
+//! with `blaze_own::LinearGuard` before subsequent fallible work.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
@@ -40,36 +43,37 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
-macro_rules! alloc_error {
-    ($error:ident) => {
-        impl From<blaze_own::AllocFailure> for $error {
-            fn from(e: blaze_own::AllocFailure) -> Self {
-                Self::Alloc(e)
-            }
-        }
-    };
+fn guard<'a, T: DropWith<Alloc<'a>> + 'a>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(value, move |owned: T| owned.drop_with(alloc))
+}
+
+/// Release scratch or unfinished output storage through its original allocator on every exit path.
+fn work_vec<'a, T: 'a>(
+    capacity: usize,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a>, AllocFailure> {
+    let buf = with alloc = alloc { cap::Vec::try_with_capacity(capacity)? };
+    Ok(guard(buf, alloc))
+}
+
+// TryFromIntError carries only the range failure. Name it in the caller's error domain.
+fn checked_int<T, U, E>(value: T, overflow: E) -> Result<U, E>
+where
+    U: TryFrom<T, Error = core::num::TryFromIntError>,
+{
+    match U::try_from(value) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(overflow),
+    }
 }
 
 const MM_PER_M: f64 = 1000.0;
 const MM_PER_INCH: f64 = 25.4;
-
-// OBJ, STEP and blueprint expose distinct unit types but use the same three scales.
-macro_rules! metre_scale {
-    ($method:ident) => {
-        /// Multiplier converting metres to this unit.
-        #[inline]
-        pub const fn $method(self) -> f64 {
-            match self {
-                Self::Millimeter => $crate::MM_PER_M,
-                Self::Meter => 1.0,
-                Self::Inch => $crate::MM_PER_M / $crate::MM_PER_INCH,
-            }
-        }
-    };
-}
 
 pub mod blueprint;
 pub mod flecs;

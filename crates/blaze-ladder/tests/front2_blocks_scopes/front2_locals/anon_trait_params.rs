@@ -355,16 +355,16 @@ fn rust_2015_heads_lifetimes_dyn_and_lazy_program_succeed() {
     with_crate("2015", RUST_2015_PROGRAM, true, |names, files| {
         let alloc = blaze_own::testing::heap().alloc();
         let (wf, lf, hf) = (
-            blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
-            blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
-            blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
+            crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
+            crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
+            crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
         );
         let whole = Front2Program::new(names, &wf, files, alloc)
             .unwrap_or_else(|e| panic!("Front2Program (2015): {e}"));
         let main = checker_of(lib_key_of(names, Namespace::Values, "main"));
         let mut lazy = LazyProgram::new(names, &lf, files, Some(main), alloc)
             .unwrap_or_else(|e| panic!("LazyProgram (2015): {e}"));
-        lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")).expect("main has a body");
+        crate::must_some(lazy.check_one(main).unwrap_or_else(|e| panic!("check_one(main): {e}")), "main has a body");
 
         // `DynAnon` (anonymous `u8`) is dyn-compatible; `HashWord` (anonymous `Self`) is not.
         let dyn_anon = checker_of(lib_key_of(names, Namespace::Types, "DynAnon"));
@@ -418,8 +418,8 @@ fn rust_2018_2021_2024_reject_anonymous_trait_params() {
     for edition in ["2018", "2021", "2024"] {
         with_crate(edition, MINIMAL_ANON_TRAIT, false, |names, files| {
             let (wf, hf) = (
-                blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
-                blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"),
+                crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
+                crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame"),
             );
             assert!(
                 Front2Program::new(names, &wf, files, alloc).is_err(),
@@ -450,7 +450,7 @@ fn rust_2015_rejects_anonymous_params_in_free_fn_impl_and_bodied_trait_method() 
         ("trait method with body", TRAIT_DEFAULT_BODY_ANON),
     ] {
         with_crate("2015", text, false, |names, files| {
-            let wf = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let wf = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
             assert!(
                 Front2Program::new(names, &wf, files, alloc).is_err(),
                 "Rust 2015 {label}: anonymous parameter must be rejected",
@@ -513,7 +513,7 @@ fn bodiless_trait_methods_reject_patterns_e0642() {
             ("mut self", BODILESS_MUT_SELF),
         ] {
             with_crate(edition, text, false, |names, files| {
-                let wf = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+                let wf = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
                 assert!(
                     Front2Program::new(names, &wf, files, alloc).is_err(),
                     "edition {edition} bodiless trait method ({label}): pattern must be rejected (E0642)",

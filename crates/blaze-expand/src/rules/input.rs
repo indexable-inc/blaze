@@ -1,19 +1,22 @@
 //! A borrowed view of the call. Delimiter validation indexes the groups once, and fragment
 //! parses build parser words only for the windows they read.
 
+use crate::atoms::wide;
 use crate::frame::Frame;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
-use parser::{PrefixEntryPoint, Step, SyntaxKind, T, Tokens};
+use parser::{PrefixEntryPoint, Step, SyntaxKind, Tokens};
 
 use super::{At, CallError, Def, DefTok, Engine, First, Msg, SITE};
 use crate::{
     call::{Call, CallKind, Checked},
     error::{ExpandError, Stream, StreamError, Table},
     expansion::TokenOrigin,
-    tokens::{Delim, Edition, LitKind, Raw, Spacing, TokenKind, TokenStream, WholeText, parser_edition},
+    tokens::{Delim, Edition, Ident, LitKind, Raw, Spacing, Token, TokenKind, TokenStream, WholeText, parser_edition},
 };
+
+const JOINT_QUOTE: TokenKind = TokenKind::Punct { char: '\'', spacing: Spacing::Joint };
 
 /// Where a token of the view is from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,9 +34,10 @@ struct Position {
     suffix: u32,
 }
 
-fn record_pair(positions: &mut [Position], open: u32, close: u32) {
-    positions[open as usize].close = close;
-    positions[close as usize].suffix = 0;
+fn record_pair(positions: &mut [Position], open: u32, close: u32) -> Option<()> {
+    positions.get_mut(wide(open))?.close = close;
+    positions.get_mut(wide(close))?.suffix = 0;
+    Some(())
 }
 
 /// One level of the view: the tokens `at..end`, the inside of one group.
@@ -57,6 +61,7 @@ pub(crate) struct View<'c, 'f> {
     args: Option<&'c TokenStream<'c>>,
     input_start: u32,
     len: u32,
+    pub(super) depth: usize,
     positions: Guarded<'f, CapVec<Position>>,
     site: Edition,
     /// The parser's words of the window a fragment is parsed in, then [`Tokens::PAD`] words
@@ -81,39 +86,60 @@ impl<'c, 'f> View<'c, 'f> {
     ) -> Result<View<'c, 'f>, ExpandError> using alloc: Alloc<'f> {
         let input = call.input();
         let args = call.attr_args();
-        let extra = match call.kind {
-            CallKind::Attr { .. } => 4 + args.map_or(0, TokenStream::len) as u64,
-            CallKind::FnLike { .. } | CallKind::Derive { .. } => 0,
-        };
         // Each stream fits separately. A combined attribute view must fit as well.
-        let Ok(len) = u32::try_from(input.len() as u64 + extra) else {
+        let total = match call.kind {
+            CallKind::Attr { .. } => input.len().checked_add(4)
+                .and_then(|n| n.checked_add(args.map_or(0, TokenStream::len))),
+            CallKind::FnLike { .. } | CallKind::Derive { .. } => Some(input.len()),
+        };
+        let Some(len) = total.and_then(|n| u32::try_from(n).ok()) else {
             call.check()?;
             return Err(ExpandError::Stream {
                 stream: None,
                 error: StreamError::TooLarge { table: Table::Tokens },
             });
         };
-        let input_start = (extra as u32).saturating_sub(1);
+        crate::limit::check_table::<Position>(0, wide(len), Table::Tokens)?;
+        let input_start = (len - crate::tokens::index(input.len())).saturating_sub(1);
         let row = Position { close: super::NONE, suffix: 1 };
-        let mut positions = guard(CapVec::from_elem(row, len as usize), alloc);
+        let mut positions = guard(CapVec::from_elem(row, wide(len)), alloc);
         // Check the input first, even though the arguments precede it in the logical view.
         // Answers are validated in order too, but are never visible to the matcher.
+        let mut invalid = None;
         let checked = call.check_groups(|stream, open, close| {
             let base = match stream {
                 Stream::Input => input_start,
                 Stream::AttrArgs => 1,
                 Stream::Answer(_) => return,
-                Stream::Def | Stream::Params | Stream::Produced => unreachable!("not call streams"),
+                Stream::Def | Stream::Params | Stream::Produced => {
+                    invalid = Some(ExpandError::Unbalanced { stream, token: open });
+                    return;
+                }
             };
-            record_pair(&mut positions.0, base + open, base + close);
+            if record_pair(&mut positions.0, base + open, base + close).is_none() {
+                invalid = Some(ExpandError::Unbalanced { stream, token: open });
+            }
         })?;
+        if let Some(error) = invalid {
+            return Err(error);
+        }
         if input_start != 0 {
-            record_pair(&mut positions.0, 0, input_start - 2);
-            record_pair(&mut positions.0, input_start - 1, len - 1);
+            record_pair(&mut positions.0, 0, input_start - 2)
+                .ok_or(ExpandError::Unbalanced { stream: Stream::AttrArgs, token: 0 })?;
+            record_pair(&mut positions.0, input_start - 1, len - 1)
+                .ok_or(ExpandError::Unbalanced { stream: Stream::Input, token: 0 })?;
         }
         // Non-close tokens count once. Subtracting two suffixes counts any nested level.
         let mut suffix = 0;
+        let (mut depth, mut nesting) = (0usize, 0usize);
         for pos in positions.0.iter_mut().rev() {
+            // Reverse order opens a level at a close and leaves it at the paired open.
+            if pos.suffix == 0 {
+                nesting += 1;
+                depth = depth.max(nesting);
+            } else if pos.close != super::NONE {
+                nesting -= 1;
+            }
             suffix += pos.suffix;
             pos.suffix = suffix;
         }
@@ -124,6 +150,7 @@ impl<'c, 'f> View<'c, 'f> {
             input_start,
             len,
             positions,
+            depth,
             site: call.site.edition,
             window: guard(CapVec::new(), alloc),
         })
@@ -135,9 +162,9 @@ impl<'c, 'f> View<'c, 'f> {
 
     pub(crate) fn remaining(&self, level: Level) -> usize {
         let suffix = |at: u32| {
-            if at == self.len { 0 } else { self.positions.0[at as usize].suffix }
+            self.positions.0.get(wide(at)).map_or(0, |pos| pos.suffix)
         };
-        if level.is_empty() { 0 } else { (suffix(level.at) - suffix(level.end)) as usize }
+        if level.is_empty() { 0 } else { wide(suffix(level.at).saturating_sub(suffix(level.end))) }
     }
 
     fn src(&self, at: u32) -> Src {
@@ -157,70 +184,59 @@ impl<'c, 'f> View<'c, 'f> {
         Level { at: 0, end: self.len() }
     }
 
+    fn source(&self, at: u32) -> Option<(&'c TokenStream<'c>, &'c Token)> {
+        let (stream, i) = match self.src(at) {
+            Src::Input(i) => (self.input, i),
+            Src::Args(i) => (self.args?, i),
+            Src::Made => return None,
+        };
+        Some((stream, stream.tokens().get(wide(i))?))
+    }
+
     pub(crate) fn kind(&self, at: u32) -> TokenKind {
-        match self.src(at) {
-            Src::Input(i) => self.input.tokens()[i as usize].kind,
-            Src::Args(i) => self.args().tokens()[i as usize].kind,
-            Src::Made if at == 0 || at == self.input_start - 1 => TokenKind::Open(Delim::Paren),
-            Src::Made => TokenKind::Close(Delim::Paren),
+        match self.source(at) {
+            Some((_, token)) => token.kind,
+            None if at >= self.len => TokenKind::Close(Delim::Invisible),
+            None if at == 0 || at + 1 == self.input_start => TokenKind::Open(Delim::Paren),
+            None => TokenKind::Close(Delim::Paren),
         }
     }
 
     /// The close of the group opened at `at`.
     pub(crate) fn close_of(&self, at: u32) -> u32 {
-        self.positions.0[at as usize].close
+        self.positions.0.get(wide(at)).map_or(self.len, |pos| pos.close.min(self.len))
     }
 
     /// The inside of the group opened at `at`.
     pub(crate) fn inside(&self, at: u32) -> Level {
-        Level { at: at + 1, end: self.close_of(at) }
+        Level { at: at.saturating_add(1), end: self.close_of(at) }
     }
 
     /// The token after the tree at `at`.
     pub(crate) fn after_tree(&self, at: u32) -> u32 {
         match self.kind(at) {
-            TokenKind::Open(_) => self.close_of(at) + 1,
-            _ => at + 1,
+            TokenKind::Open(_) => self.close_of(at).saturating_add(1),
+            TokenKind::Ident { .. } | TokenKind::Literal { .. }
+            | TokenKind::Punct { .. } | TokenKind::Close(_) => at.saturating_add(1),
         }
     }
 
     pub(crate) fn text(&self, at: u32) -> &'c str {
-        match self.src(at) {
-            Src::Input(i) => self.input.text_at(i as usize),
-            Src::Args(i) => self.args().text_at(i as usize),
-            Src::Made => "",
-        }
+        self.source(at).map_or("", |(stream, token)| stream.text_of(token))
     }
 
-    /// [`View::text`] as bytes: what a match compares (a copy writes [`View::whole`]).
+    /// The bytes a match compares.
     pub(crate) fn bytes(&self, at: u32) -> &'c [u8] {
-        match self.src(at) {
-            Src::Input(i) => self.input.bytes_at(i as usize),
-            Src::Args(i) => self.args().bytes_at(i as usize),
-            Src::Made => b"",
-        }
+        self.text(at).as_bytes()
     }
 
-    /// [`View::text`] as a [`WholeText`]: what a copy writes, with no UTF-8 check.
+    /// The spelling a copy writes.
     pub(crate) fn whole(&self, at: u32) -> WholeText<'c> {
-        match self.src(at) {
-            Src::Input(i) => self.input.whole_at(i as usize),
-            Src::Args(i) => self.args().whole_at(i as usize),
-            Src::Made => WholeText::of(""),
-        }
-    }
-
-    fn args(&self) -> &'c TokenStream<'c> {
-        self.args.expect("a token of the arguments is of an attribute call")
+        WholeText::of(self.text(at))
     }
 
     pub(crate) fn edition(&self, at: u32) -> Edition {
-        let (stream, i) = match self.src(at) {
-            Src::Input(i) => (self.input, i),
-            Src::Args(i) => (self.args(), i),
-            Src::Made => return self.site,
-        };
-        stream.edition_of(stream.tokens()[i as usize].ctx)
+        self.source(at).map_or(self.site, |(stream, token)| stream.edition_of(token.ctx))
     }
 
     /// The origin of the token at `at` where an output token or a diagnostic names it.
@@ -236,7 +252,8 @@ impl<'c, 'f> View<'c, 'f> {
     pub(crate) fn char(&self, at: u32) -> Option<char> {
         match self.kind(at) {
             TokenKind::Punct { char, .. } => Some(char),
-            _ => None,
+            TokenKind::Ident { .. } | TokenKind::Literal { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => None,
         }
     }
 
@@ -246,20 +263,26 @@ impl<'c, 'f> View<'c, 'f> {
         match first {
             First::Any => true,
             First::Empty => top.is_empty(),
-            _ if top.is_empty() => false,
+            First::Crate | First::Group(_) | First::Token(_) if top.is_empty() => false,
             First::Crate => {
                 matches!(self.kind(0), TokenKind::Ident { .. }) && self.bytes(0) == b"$crate"
             }
             First::Group(delim) => self.kind(0) == TokenKind::Open(delim),
             First::Token(tok) => match (def.kind(tok), self.kind(0)) {
-                (TokenKind::Ident { .. }, TokenKind::Ident { .. })
-                | (TokenKind::Literal { .. }, TokenKind::Literal { .. }) => {
-                    def.bytes(tok) == self.bytes(0)
+                (TokenKind::Ident { .. }, TokenKind::Ident { .. }) => {
+                    Ident(def.text(tok)) == Ident(self.text(0))
+                }
+                (TokenKind::Literal { suffix_len: a, .. }, TokenKind::Literal { suffix_len: b, .. }) => {
+                    Ident::literal(def.text(tok), a) == Ident::literal(self.text(0), b)
                 }
                 (TokenKind::Punct { char: a, .. }, TokenKind::Punct { char: b, .. }) => a == b,
                 // An invisible group may hold what an earlier expansion matched.
                 (_, TokenKind::Open(Delim::Invisible)) => true,
-                _ => false,
+                (TokenKind::Open(_) | TokenKind::Close(_), _)
+                | (_, TokenKind::Close(_) | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace))
+                | (TokenKind::Ident { .. }, TokenKind::Literal { .. } | TokenKind::Punct { .. })
+                | (TokenKind::Literal { .. }, TokenKind::Ident { .. } | TokenKind::Punct { .. })
+                | (TokenKind::Punct { .. }, TokenKind::Ident { .. } | TokenKind::Literal { .. }) => false,
             },
         }
     }
@@ -267,6 +290,11 @@ impl<'c, 'f> View<'c, 'f> {
     /// How many tokens of punctuation from `at` glue into one, within `level`.
     pub(crate) fn glued(&self, at: u32, end: u32) -> u8 {
         super::glued_len(|i| (i < end).then(|| self.kind(i)), at)
+    }
+
+    pub(super) fn lifetime_at(&self, at: u32, end: u32) -> bool {
+        end.saturating_sub(at) >= 2 && self.kind(at) == JOINT_QUOTE
+            && matches!(self.kind(at + 1), TokenKind::Ident { .. })
     }
 
     /// The parser's words of the tokens `from..to` in `self.window`, padded: what [`words_of`]
@@ -277,9 +305,8 @@ impl<'c, 'f> View<'c, 'f> {
             let mut storage = blaze_own::replace_linear(&mut self.window, guard(CapVec::new(), alloc));
             let window = &mut storage.0;
             window.clear();
-            window.reserve((to - from) as usize + Tokens::PAD);
-            let lifetime = lifetime_name_at(|at| self.kind(at), from);
-            words_range(from, to, lifetime, |at| (self.kind(at), self.text(at), self.edition(at)),
+            window.reserve(wide(to - from) + Tokens::PAD);
+            words_range(from, to, self.len(), |at| (self.kind(at), self.text(at), self.edition(at)),
                 |word| window.push(word), |_| {});
             for _ in 0..Tokens::PAD {
                 window.push(Tokens::EOF_WORD);
@@ -327,20 +354,30 @@ impl<'c, 'f> View<'c, 'f> {
                         PrefixEntryPoint::Expr | PrefixEntryPoint::Pat | PrefixEntryPoint::PatTop
                     )
             }
-            _ => false,
+            TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Punct { .. } => false,
         }
     }
 
     /// Parses a fragment of `entry` at the start of `level`: where the input goes on after it,
     /// and the first error, as mbe's `expect_fragment` gives them; and whether it [`Joins`].
+    #[cfg(test)]
     pub(crate) fn parse_fragment(
         &mut self,
         engine: &mut Engine<'_, '_, 'f>,
         entry: PrefixEntryPoint,
         level: Level,
     ) -> (u32, Option<CallError>, Joins) {
+        crate::ok(self.try_parse_fragment(engine, entry, level))
+    }
+
+    pub(super) fn try_parse_fragment(
+        &mut self,
+        engine: &mut Engine<'_, '_, 'f>,
+        entry: PrefixEntryPoint,
+        level: Level,
+    ) -> Result<(u32, Option<CallError>, Joins), super::Bound> {
         if self.one_token_fragment(entry, level) {
-            return (level.at + 1, None, Joins::No);
+            return Ok((level.at + 1, None, Joins::No));
         }
         // The parser reads the level's first tokens, a window doubled until it provably read
         // nothing past it: its position only moves forward, and it reads at most
@@ -351,7 +388,6 @@ impl<'c, 'f> View<'c, 'f> {
         // past `cap` tokens is left out unless the parse before asked for it (`least`): a
         // large group after a short fragment is not read. Its words are made for it alone, so
         // a parse costs by the fragment's length, not by the trees after it or the input's.
-        const LOOKAHEAD: usize = 6;
         const FIRST_TREES: usize = 8;
         const FIRST_TOKENS: u32 = 16;
         let (mut trees, mut cap, mut least) = (FIRST_TREES, FIRST_TOKENS, 1usize);
@@ -377,6 +413,7 @@ impl<'c, 'f> View<'c, 'f> {
                 taken += 1;
             }
             let whole = end >= level.end;
+            engine.budget.charge(u64::from(end - start))?;
             self.make_window(start, end);
             let tokens = Tokens::new(&self.window.0, true);
             let tokens = if first_counts { tokens } else { tokens.without_first_fragment() };
@@ -412,18 +449,18 @@ impl<'c, 'f> View<'c, 'f> {
                 Step::Token { kind, n_input_tokens } => {
                     // `A + B`, `dyn A + B`, `impl A + B`: a `+` of the type's bounds.
                     if depth == 2
-                        && kind == T![+]
+                        && kind == SyntaxKind::PLUS
                         && second == Some(SyntaxKind::TYPE_BOUND_LIST)
                         && matches!(root, Some(SyntaxKind::DYN_TRAIT_TYPE | SyntaxKind::IMPL_TRAIT_TYPE))
                     {
                         joins = Joins::Yes;
                     }
-                    let n = match kind {
-                        SyntaxKind::LIFETIME_IDENT => 2,
-                        _ => n_input_tokens,
-                    };
-                    for _ in 0..n {
+                    for _ in 0..n_input_tokens {
                         cursor.skip_invisible(self);
+                        // Count source tokens, even when recovery remaps the parser word.
+                        if self.lifetime_at(cursor.at, cursor.end) {
+                            cursor.bump_or_end(self);
+                        }
                         cursor.bump_or_end(self);
                     }
                 }
@@ -436,7 +473,7 @@ impl<'c, 'f> View<'c, 'f> {
                 Step::Error { msg } => {
                     if error.is_none() {
                         let at = cursor.tree_origin(self);
-                        error = Some(CallError::Binding(at, engine.keep_text(msg)));
+                        error = Some(CallError::Binding(at, engine.keep_text(msg)?));
                     }
                 }
             }
@@ -452,7 +489,7 @@ impl<'c, 'f> View<'c, 'f> {
         while cursor.depth != 0 {
             cursor.bump_or_end(self);
         }
-        (cursor.at, error, joins)
+        Ok((cursor.at, error, joins))
     }
 }
 
@@ -526,13 +563,15 @@ impl Cursor {
     }
 }
 
-/// The input tokens a parse consumed.
+/// Unconsumed words needed to prove a prefix parse never saw the window's end.
+pub(crate) const LOOKAHEAD: usize = 6;
+
 /// The parser's words a parse took.
 pub(crate) fn consumed(output: &parser::Output) -> usize {
     output
         .iter()
         .map(|step| match step {
-            Step::Token { n_input_tokens, .. } => n_input_tokens as usize,
+            Step::Token { n_input_tokens, .. } => usize::from(n_input_tokens),
             Step::FloatSplit { .. } => 1,
             Step::Enter { .. } | Step::Exit | Step::Error { .. } => 0,
         })
@@ -566,7 +605,7 @@ pub(crate) fn words_of<'s>(
     mut push_word: impl FnMut(u32),
     mut push_at: impl FnMut(u32),
 ) -> u32 {
-    let len = words_range(0, n, false, token, &mut push_word, &mut push_at);
+    let len = words_range(0, n, n, token, &mut push_word, &mut push_at);
     push_at(len);
     for _ in 0..Tokens::PAD {
         push_word(Tokens::EOF_WORD);
@@ -574,32 +613,22 @@ pub(crate) fn words_of<'s>(
     len
 }
 
-/// Whether the token at `at` is a lifetime's name to [`words_of`]: the tokens just before it
-/// are an odd number of `'`. A `'` makes the next token its name whatever that is, and a name
-/// (another `'` too) makes nothing of the token after it, so the conversion's state before a
-/// token is the parity of the run of `'` that ends there.
-pub(crate) fn lifetime_name_at(kind: impl Fn(u32) -> TokenKind, at: u32) -> bool {
-    let mut run = 0u32;
-    while run < at && matches!(kind(at - 1 - run), TokenKind::Punct { char: '\'', .. }) {
-        run += 1;
-    }
-    run % 2 == 1
-}
-
 /// [`words_of`] for the tokens `from..to` alone, appended to `words` with no padding: the same
-/// words the whole conversion gives those tokens, given `lifetime`
-/// ([`lifetime_name_at`] of `from`), but for one flag: a word right after an invisible group
+/// words the whole conversion gives those tokens, looking one token either side for split
+/// lifetimes, but for one flag: a word right after an invisible group
 /// that ends at `from` is not flagged [`parser::FRAGMENT`] here (a reader of a window does not
 /// count its first token's flag: `Tokens::without_first_fragment`).
 fn words_range<'s>(
     from: u32,
     to: u32,
-    mut lifetime: bool,
+    n: u32,
     token: impl Fn(u32) -> (TokenKind, &'s str, Edition),
     mut push_word: impl FnMut(u32),
     mut push_at: impl FnMut(u32),
 ) -> u32 {
     let mut len = 0;
+    let mut lifetime = from > 0 && from < to && matches!(token(from).0, TokenKind::Ident { .. })
+        && token(from - 1).0 == JOINT_QUOTE;
     // Invisible delimiters take no space. Mark the next emitted word at the source.
     let mut fragment = 0;
     for at in from..to {
@@ -609,11 +638,14 @@ fn words_range<'s>(
         let plain = |kind: SyntaxKind| parser::word(kind, SyntaxKind::EOF, edition);
         let word = match kind {
             TokenKind::Ident { .. } if lifetime => plain(SyntaxKind::LIFETIME_IDENT),
-            TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_)
-            | TokenKind::Literal { .. } if lifetime => plain(SyntaxKind::ERROR),
             TokenKind::Punct { char: '\'', .. } => {
-                lifetime = true;
-                continue;
+                // Only a name can complete a lifetime. In particular, swallowing an
+                // invisible opener here would erase its FRAGMENT bit and unpair its close.
+                if kind == JOINT_QUOTE && at + 1 < n && matches!(token(at + 1).0, TokenKind::Ident { .. }) {
+                    lifetime = true;
+                    continue;
+                }
+                plain(SyntaxKind::ERROR)
             }
             TokenKind::Punct { char, spacing } => {
                 let mut word = plain(SyntaxKind::from_char(char).unwrap_or(SyntaxKind::ERROR));
@@ -624,7 +656,7 @@ fn words_range<'s>(
             }
             TokenKind::Ident { raw, .. } => {
                 if text == "_" {
-                    plain(T![_])
+                    plain(SyntaxKind::UNDERSCORE)
                 } else if raw == Raw::Yes {
                     plain(match text.starts_with('\'') {
                         true => SyntaxKind::LIFETIME_IDENT,
@@ -644,22 +676,24 @@ fn words_range<'s>(
                 let syntax = literal_kind(kind);
                 let mut word = plain(syntax);
                 if syntax == SyntaxKind::FLOAT_NUMBER
-                    && !text[..text.len() - suffix_len as usize].ends_with('.')
+                    && text.len().checked_sub(wide(suffix_len))
+                        .and_then(|end| text.get(..end))
+                        .map_or(false, |number| !number.ends_with('.'))
                 {
                     word |= parser::JOINT;
                 }
                 word
             }
-            TokenKind::Open(Delim::Paren) => plain(T!['(']),
-            TokenKind::Open(Delim::Brace) => plain(T!['{']),
-            TokenKind::Open(Delim::Bracket) => plain(T!['[']),
+            TokenKind::Open(Delim::Paren) => plain(SyntaxKind::L_PAREN),
+            TokenKind::Open(Delim::Brace) => plain(SyntaxKind::L_CURLY),
+            TokenKind::Open(Delim::Bracket) => plain(SyntaxKind::L_BRACK),
             TokenKind::Open(Delim::Invisible) => {
                 fragment = parser::FRAGMENT;
                 continue;
             }
-            TokenKind::Close(Delim::Paren) => plain(T![')']),
-            TokenKind::Close(Delim::Brace) => plain(T!['}']),
-            TokenKind::Close(Delim::Bracket) => plain(T![']']),
+            TokenKind::Close(Delim::Paren) => plain(SyntaxKind::R_PAREN),
+            TokenKind::Close(Delim::Brace) => plain(SyntaxKind::R_CURLY),
+            TokenKind::Close(Delim::Bracket) => plain(SyntaxKind::R_BRACK),
             TokenKind::Close(Delim::Invisible) => continue,
         };
         lifetime = false;
@@ -692,18 +726,22 @@ pub(crate) fn same_puncts(view: &View<'_, '_>, at: u32, len: u8, def: Def<'_>, t
 mod tests {
     use blaze_id::{ContentId, CrateItemKey};
 
-    use super::*;
+    use super::{
+        Call, CapVec, Def, Delim, Edition, Engine, ExpandError, Level, PrefixEntryPoint, Raw, SITE,
+        Spacing, Stream, TokenKind, TokenOrigin, TokenStream, Tokens, View, guard, wide, words_of,
+        words_range,
+    };
     use crate::{CallSite, Ctx, DefAt, DefSite, Export, LocalInner, MacroDefinition, lex};
 
     #[test]
     fn attribute_segments_keep_stream_indices_and_count_each_non_close_once() {
         let alloc = blaze_own::testing::heap().alloc();
-        let args = lex("[x]", Edition::E2021, alloc).expect("arguments lex");
-        let item = lex("{y}", Edition::E2021, alloc).expect("item lexes");
+        let args = crate::ok(lex("[x]", Edition::E2021, alloc));
+        let item = crate::ok(lex("{y}", Edition::E2021, alloc));
         let site = CallSite::root(Edition::E2021);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             let call = Call::attr(Some(&args), &item, site);
-            let view = View::new_in(&call, frame).expect("balanced streams");
+            let view = crate::ok(View::new_in(&call, frame));
             assert_eq!(view.len(), 10);
             assert_eq!((view.close_of(0), view.close_of(1)), (4, 3));
             assert_eq!((view.close_of(5), view.close_of(6)), (9, 8));
@@ -720,7 +758,7 @@ mod tests {
                 }
             }
             let bare = Call::attr(None, &item, site);
-            let bare = View::new_in(&bare, frame).expect("empty arguments");
+            let bare = crate::ok(View::new_in(&bare, frame));
             assert_eq!(bare.close_of(0), 1);
             assert_eq!(bare.origin(4), TokenOrigin::Input(1));
         });
@@ -731,10 +769,10 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let site = CallSite::root(Edition::E2021);
         let mut args = TokenStream::new_in(alloc);
-        args.push(TokenKind::Close(Delim::Brace), "", site.ctx).expect("token fits");
+        crate::ok(args.push(TokenKind::Close(Delim::Brace), "", site.ctx));
         let mut item = TokenStream::new_in(alloc);
-        item.push(TokenKind::Open(Delim::Bracket), "", site.ctx).expect("token fits");
-        item.push(TokenKind::Close(Delim::Paren), "", site.ctx).expect("token fits");
+        crate::ok(item.push(TokenKind::Open(Delim::Bracket), "", site.ctx));
+        crate::ok(item.push(TokenKind::Close(Delim::Paren), "", site.ctx));
         let call = Call::attr(Some(&args), &item, site);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             assert_eq!(
@@ -749,9 +787,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let site = CallSite::root(Edition::E2021);
         let input = TokenStream::new_in(alloc);
-        let good = lex("([x])", site.edition, alloc).expect("answer lexes");
+        let good = crate::ok(lex("([x])", site.edition, alloc));
         let mut bad = TokenStream::new_in(alloc);
-        bad.open(Delim::Brace, site.ctx).expect("token fits");
+        crate::ok(bad.open(Delim::Brace, site.ctx));
         let answers = [&good, &bad];
         let mut call = Call::fn_like(&input, site);
         call.eager.answers = &answers;
@@ -782,9 +820,9 @@ mod tests {
                 text.0.extend_from_slice(b"x , ");
             }
         }
-        let text = core::str::from_utf8(&text.0).expect("the text is ASCII");
-        let input = lex(text, Edition::E2021, alloc).expect("the input lexes");
-        let body = lex("() => {}", Edition::E2021, alloc).expect("the rules lex");
+        let text = crate::ok(core::str::from_utf8(&text.0));
+        let input = crate::ok(lex(text, Edition::E2021, alloc));
+        let body = crate::ok(lex("() => {}", Edition::E2021, alloc));
         let at = DefAt {
             site: DefSite { krate: CrateItemKey(ContentId([1; 32])), module: None },
             edition: Edition::E2021,
@@ -793,12 +831,12 @@ mod tests {
             transparency: None,
         };
         let def = MacroDefinition::rules(body, at);
-        let program = super::super::compile(&def).expect("the rules compile");
+        let program = crate::ok(super::super::compile(&def));
         let site = CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) };
         let call = Call::fn_like(&input, site);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             let mut engine = Engine::new_in(&program, Def::of(&def), frame);
-            let mut view = View::new_in(&call, frame).expect("balanced input");
+            let mut view = crate::ok(View::new_in(&call, frame));
             let top = view.top();
             let (end, error, _) = view.parse_fragment(&mut engine, PrefixEntryPoint::Vis, top);
             assert_eq!((end, error.is_none()), (4, true), "`pub(crate)` is the `vis`");
@@ -819,7 +857,7 @@ mod tests {
         let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
         let (open, close) = (TokenKind::Open(Delim::Invisible), TokenKind::Close(Delim::Invisible));
         let toks: [(TokenKind, &str); 22] = [
-            (punct('\''), ""),
+            (joint('\''), ""),
             (ident, "a"),
             (punct('\''), ""),
             (punct('\''), ""),
@@ -842,25 +880,28 @@ mod tests {
             (ident, "union"),
             (punct('\''), ""),
         ];
-        let n = toks.len() as u32;
-        let token = |at: u32| (toks[at as usize].0, toks[at as usize].1, Edition::E2021);
+        let n = crate::ok(u32::try_from(toks.len()));
+        let token = |at: u32| {
+            let (kind, text) = toks[wide(at)];
+            (kind, text, Edition::E2021)
+        };
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut words = guard(CapVec::<u32>::new(), alloc);
             let mut offsets = guard(CapVec::<u32>::new(), alloc);
             let (whole, word_at) = (&mut words.0, &mut offsets.0);
             words_of(n, token, |word| whole.push(word), |at| word_at.push(at));
+            assert_eq!(&word_at[..5], &[0, 0, 1, 2, 3], "only the joint quote shares its name's word");
             let mut windows = 0;
             for from in 0..n {
                 for to in from..=n {
                     let mut window = guard(CapVec::<u32>::new(), alloc);
                     let window = &mut window.0;
-                    let lifetime = lifetime_name_at(|at| toks[at as usize].0, from);
-                    words_range(from, to, lifetime, token, |word| window.push(word), |_| {});
+                    words_range(from, to, n, token, |word| window.push(word), |_| {});
                     let mut expected = guard(CapVec::<u32>::new(), alloc);
                     let expected = &mut expected.0;
-                    expected.extend_from_slice(&whole[word_at[from as usize] as usize..word_at[to as usize] as usize]);
-                    if toks[from as usize].0 != open {
+                    expected.extend_from_slice(&whole[wide(word_at[wide(from)])..wide(word_at[wide(to)])]);
+                    if toks[wide(from)].0 != open {
                         if let Some(first) = window.first_mut() {
                             *first &= !parser::FRAGMENT;
                         }

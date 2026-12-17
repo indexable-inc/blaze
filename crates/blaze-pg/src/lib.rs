@@ -82,14 +82,12 @@
 //! [`BackendKey`] is kept for them), `COPY`, `LISTEN`, and the simple query protocol.
 
 #![no_std]
-#![feature(allocator_ext)]
+#![forbid(unsafe_code)]
+#![feature(allocator_api, allocator_ext, btreemap_alloc)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
 extern crate alloc;
-
-#[cfg(test)]
-extern crate std;
 
 pub mod codec;
 mod conn;

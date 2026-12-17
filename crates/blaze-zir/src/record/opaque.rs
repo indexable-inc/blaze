@@ -1,6 +1,7 @@
 //! Parser events hidden under an opaque macro or attribute instruction. The outer
 //! instruction owns the token span. The events keep only kinds and token counts.
 
+use crate::syntax::wide;
 use blaze_own::{Alloc, cap::Vec};
 use parser::{Step, SyntaxKind};
 
@@ -24,26 +25,29 @@ pub(crate) enum OpaqueEvent {
 impl OpaqueEvent {
     /// Most tokens in an opaque input keep their raw kind and consume one word.
     /// Keep a count for those runs and the exact parser event for all other cases.
-    pub(crate) fn push(events: &mut Vec<u32>, step: &Step<'_>, raw: Option<u32>) using alloc: Alloc<'_> {
+    pub(crate) fn push(
+        events: &mut Vec<u32>, step: &Step<'_>, raw: Option<u32>,
+    ) -> Result<(), blaze_own::AllocFailure> using alloc: Alloc<'_> {
         if matches!(*step, Step::Token { kind, n_input_tokens: 1 }
-            if raw.is_some_and(|word| parser::word_kind(word) == kind)) {
+            if raw.is_some_and(|word| crate::body::valid_word(word) && parser::word_kind(word) == kind)) {
             if let Some(last) = events.last_mut().filter(|word| {
                 (**word & !PAYLOAD) == RAW_RUN && (**word & PAYLOAD) < PAYLOAD
             }) {
                 *last += 1;
             } else {
-                events.push(RAW_RUN | 1);
+                events.try_push(RAW_RUN | 1).map_err(|r| r.why)?;
             }
         } else {
-            events.push(Self::encode(step));
+            events.try_push(Self::encode(step)).map_err(|r| r.why)?;
         }
+        Ok(())
     }
 
     pub(crate) fn encode(step: &Step<'_>) -> u32 {
         match *step {
-            Step::Enter { kind } => u32::from(kind as u16),
+            Step::Enter { kind } => u32::from(u16::from(kind)),
             Step::Token { kind, n_input_tokens } => {
-                (1 << 24) | (u32::from(n_input_tokens) << 16) | u32::from(kind as u16)
+                (1 << 24) | (u32::from(n_input_tokens) << 16) | u32::from(u16::from(kind))
             }
             Step::Exit => 2 << 24,
             Step::FloatSplit { ends_in_dot } => (3 << 24) | u32::from(ends_in_dot),
@@ -52,13 +56,14 @@ impl OpaqueEvent {
     }
 
     pub(crate) fn decode(word: u32) -> Option<Self> {
-        let kind = word as u16;
+        let [lo, hi, width, _] = word.to_le_bytes();
+        let kind = u16::from_le_bytes([lo, hi]);
         match word >> 24 {
-            0 if word == u32::from(kind) && kind < SyntaxKind::__LAST as u16 => {
+            0 if word == u32::from(kind) && kind < u16::from(SyntaxKind::__LAST) => {
                 Some(Self::Enter(SyntaxKind::from(kind)))
             }
-            1 if kind < SyntaxKind::__LAST as u16 && (word >> 16) as u8 != 0 => {
-                Some(Self::Token(SyntaxKind::from(kind), (word >> 16) as u8))
+            1 if kind < u16::from(SyntaxKind::__LAST) && width != 0 => {
+                Some(Self::Token(SyntaxKind::from(kind), width))
             }
             2 if word == 2 << 24 => Some(Self::Exit),
             3 if (word & PAYLOAD) <= 1 => Some(Self::FloatSplit(word & 1 != 0)),
@@ -87,7 +92,7 @@ pub(crate) fn valid(events: &[u32], tokens: &[u32]) -> bool {
             OpaqueEvent::FloatSplit(ends_in_dot) => {
                 if tokens
                     .get(at)
-                    .is_none_or(|&word| parser::word_kind(word) != SyntaxKind::FLOAT_NUMBER)
+                    .map_or(true, |&word| !crate::body::valid_word(word) || parser::word_kind(word) != SyntaxKind::FLOAT_NUMBER)
                 {
                     return false;
                 }
@@ -96,7 +101,7 @@ pub(crate) fn valid(events: &[u32], tokens: &[u32]) -> bool {
             OpaqueEvent::Error => continue,
         };
         let Some(next_depth) = depth.checked_sub(closes) else { return false };
-        let Some(next) = at.checked_add(consumes as usize).filter(|&next| next <= tokens.len())
+        let Some(next) = at.checked_add(wide(consumes)).filter(|&next| next <= tokens.len())
         else {
             return false;
         };

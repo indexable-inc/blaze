@@ -94,14 +94,14 @@
 
 use blaze_drive::key::{self, Name};
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, Vec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
 
 use crate::code_pool::{Time, Worker};
 use crate::engine::{Answer, CellId, Engine, Planned, SVec, Scope, Task};
 use crate::kinds::{Ask, Kinds, Out, Outcome, Ran, Refusal};
 #[cfg(doc)]
 use crate::kinds::{Failure, Recorded, TaskKind};
-use crate::last::LastAnswer;
+use crate::last::{LastAnswer, guard_column};
 use crate::readers::{Paired, ReaderIndex};
 use crate::ready::{Action, Error, Event, Facts, Host, Learned, Quiet, Ready, ReadyPlant, Returned, Stepped};
 use blaze_own::planted::Planted;
@@ -132,7 +132,7 @@ pub struct Job<'a> {
     worker: Worker,
     task: Task,
     end: End<'a>,
-    began: Time,
+    began: Option<Time>,
     ended: Time,
 }
 
@@ -144,7 +144,7 @@ enum End<'a> {
 
 impl<'a> Job<'a> {
     fn new(worker: Worker, task: Task) -> Job<'a> {
-        Job { worker, task, end: End::Unrun, began: Time(0), ended: Time(0) }
+        Job { worker, task, end: End::Unrun, began: None, ended: Time(0) }
     }
 
     pub fn task(&self) -> &Task {
@@ -158,7 +158,7 @@ impl<'a> Job<'a> {
 
     /// When the run started and ended on the pool's clock.
     pub fn timed(&mut self, began: Time, ended: Time) {
-        self.began = began;
+        self.began = Some(began);
         self.ended = ended;
     }
 
@@ -178,11 +178,17 @@ impl<'a> Job<'a> {
         !matches!(self.end, End::Unrun)
     }
 
+    // A worker can be interrupted between returning its result and stamping it.
+    // Zero is a valid clock reading, so it cannot stand in for a missing stamp.
+    fn duration(&self) -> Option<Time> {
+        self.ended.0.checked_sub(self.began?.0).map(Time)
+    }
+
     /// The cells the run said it needs, when it parked: what a pool's tracing names.
     pub fn needs(&self) -> Option<&[CellId]> {
         match &self.end {
             End::Ran { ran: Ran::Need(needs), .. } => Some(needs.cells()),
-            _ => None,
+            End::Ran { ran: Ran::Done(_) | Ran::Failed(_), .. } | End::Unrun | End::Panicked => None,
         }
     }
 
@@ -190,11 +196,11 @@ impl<'a> Job<'a> {
     /// `panicked`.
     fn returned(self, alloc: SharedAlloc<'a>, panicked: &mut SVec<'a, Name>) -> Result<Returned<'a>, Error<'a>> {
         let name = self.task.planned.name;
-        let took = Time(self.ended.0.saturating_sub(self.began.0));
+        let took = self.duration().ok_or(Error::Unrun { name })?;
         let (ran, out, learned) = match self.end {
             End::Ran { ran, out, learned } => (ran, out, learned),
             End::Panicked => {
-                panicked.push(name);
+                panicked.try_push(name).map_err(|refused| refused.why)?;
                 let (ran, out) = fault(alloc);
                 (ran, out, Learned::nothing(alloc))
             }
@@ -244,11 +250,11 @@ where
     P: Pool<'a>,
     Engine<'a, S, L, R>: Sync,
 {
-    let mut actions: SVec<'a, Action> = Vec::new_in(alloc);
-    let mut jobs: SVec<'a, Job<'a>> = Vec::new_in(alloc);
+    let mut actions = guard_column(CapVec::new(), alloc.local());
+    let mut jobs = LinearGuard::new(CapVec::new(), |v: CapVec<Job<'a>>| v.drop_with(alloc.local()));
     let mut panicked: SVec<'a, Name> = Vec::new_in(alloc);
     let mut clock = pool.now();
-    let mut stepped = ready.step(clock, Event::Start, &mut actions)?;
+    let mut stepped = with alloc = alloc.local() { ready.step(clock, Event::Start, &mut actions)? };
     loop {
         let ready = match stepped {
             Stepped::Going(ready) => ready,
@@ -258,19 +264,22 @@ where
             }
         };
         let mut grow = None;
-        for action in actions.drain(..) {
+        for &action in actions.iter() {
             match action {
-                Action::Run { worker, task } => jobs.push(Job::new(worker, task)),
+                Action::Run { worker, task } => with alloc = alloc.local() {
+                    jobs.try_push(Job::new(worker, task)).map_err(|refused| refused.why)?
+                },
                 Action::Grow { by } => grow = Some(by),
             }
         }
+        actions.clear();
         // R4: a growth is asked with nothing running (the core gives a Grow alone).
         if let Some(by) = grow {
             let Some(kind) = kinds.get(by.kind) else { return Err(Error::NoKind { name: by }) };
             let mut planned: SVec<'a, Planned> = Vec::new_in(alloc);
             kind.plan(Ask::Grown { by }, &mut planned).map_err(|refusal| Error::Refused { name: by, refusal })?;
             clock = later(clock, pool.now());
-            stepped = ready.step(clock, Event::Grown { by, planned: &planned }, &mut actions)?;
+            stepped = with alloc = alloc.local() { ready.step(clock, Event::Grown { by, planned: &planned }, &mut actions)? };
             continue;
         }
         if jobs.is_empty() {
@@ -285,21 +294,30 @@ where
         }
         // A job left unrun: the deadline passed before it could start (the core names the wait
         // once the runs that happened are stepped), else the pool broke its contract.
-        let unrun = jobs.iter().find(|job| !job.ran()).map(|job| job.task.planned.name);
-        jobs.retain(|job| job.ran());
-        // Completion order on the pool's clock; R3 makes it no matter to the answer.
-        jobs.sort_unstable_by(|a, b| (a.ended.0, a.began.0, a.task.planned.name).cmp(&(b.ended.0, b.began.0, b.task.planned.name)));
+        let mut unrun: Option<Name> = None;
+        jobs.retain_mut(|job| {
+            let complete = job.ran() && job.duration().is_some();
+            if !complete {
+                let name = job.task.planned.name;
+                unrun = Some(unrun.map_or(name, |first| first.min(name)));
+            }
+            complete
+        });
+        // Tied refusals are observable. Break ties by name regardless of worker starts.
+        jobs.sort_unstable_by(|b, a| (a.ended.0, a.task.planned.name).cmp(&(b.ended.0, b.task.planned.name)));
         let mut going = Stepped::Going(ready);
-        for job in jobs.drain(..) {
+        // Pop in completion order, leaving unprocessed jobs owned by the guard on error.
+        while let Some(job) = jobs.pop() {
             let Stepped::Going(ready) = going else { return Err(Error::Idle) };
             clock = later(clock, job.ended);
             let returned = job.returned(alloc, &mut panicked)?;
-            going = ready.step(clock, Event::Ran(returned), &mut actions)?;
+            going = with alloc = alloc.local() { ready.step(clock, Event::Ran(returned), &mut actions)? };
         }
         if let Some(name) = unrun {
             let Stepped::Going(ready) = going else { return Err(Error::Unrun { name }) };
             clock = later(clock, pool.now());
-            return match ready.step(clock, Event::Tick, &mut actions) {
+            let tick = with alloc = alloc.local() { ready.step(clock, Event::Tick, &mut actions) };
+            return match tick {
                 Err(error) => Err(error),
                 Ok(_) => Err(Error::Unrun { name }),
             };
@@ -328,8 +346,7 @@ where
         Some(kind) => {
             let src = host.recorded(name);
             let ran = kind.run(cx, &src, &job.task, &mut out);
-            drop(src);
-            ran
+            src.finish_run(ran)
         }
         None => Ran::Failed(Refusal::Unknown { name }),
     };

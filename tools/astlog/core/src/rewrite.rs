@@ -15,18 +15,37 @@ pub use edit_applier::{Edit, FileRewrite};
 pub(crate) fn collect(
     corpus: &Corpus,
     planned: &[Planned<'_, NodeRef, Action>],
+    replacement_bytes: usize,
 ) -> Result<Vec<Edit>, Error> {
+    // The source corpus is bounded separately. Limit the additional bytes
+    // retained by unique edits before copying them out of the engine's plans.
+    let mut remaining = replacement_bytes;
     let mut edits = Vec::new();
+    // Borrow the planned replacements. A long run of distinct insertions at
+    // one offset must not rescan all preceding insertions for each new one.
+    let mut seen = std::collections::BTreeSet::new();
     for plan in planned {
         match &plan.action {
             PlannedAction::Text { kind, node, text, .. } => {
-                let info = corpus.node_info(*node);
+                let (_, info, _) = corpus.lookup(*node).ok_or_else(|| Error::Internal {
+                    what: format!(
+                        "rules:{}: rewrite `{}` has invalid target or UTF-8 span at {node:?}",
+                        plan.line, plan.rule
+                    ),
+                })?;
                 let (start, end) = match kind {
                     TextKind::Replace | TextKind::Delete => (info.start, info.end),
                     TextKind::InsertBefore => (info.start, info.start),
                     TextKind::InsertAfter => (info.end, info.end),
                 };
-                edits.push(Edit { file: node.file, start, end, replacement: text.clone() });
+                if seen.insert((node.file, start, end, text.as_str())) {
+                    remaining = remaining.checked_sub(text.len()).ok_or(Error::Limit {
+                        line: plan.line,
+                        resource: "rewrite replacement bytes",
+                        cap: replacement_bytes,
+                    })?;
+                    edits.push(Edit { file: node.file, start, end, replacement: text.clone() });
+                }
             }
             PlannedAction::Source { value, .. } => match **value {},
         }
@@ -34,17 +53,7 @@ pub(crate) fn collect(
     // `planned` is in rewrite order (the rules file's), then binding, then action order. The
     // sort is stable and by place alone, so insertions at one offset keep that order rather
     // than their text's; the same edit from two rules is kept once, at its first place.
-    let place = |edit: &Edit| (edit.file, edit.start, edit.end);
-    edits.sort_by_key(place);
-    let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
-    for edit in edits {
-        // Equal edits share a place, so only the run of that place is looked at.
-        let mut same_place = kept.iter().rev().take_while(|it| place(it) == place(&edit));
-        if !same_place.any(|it| *it == edit) {
-            kept.push(edit);
-        }
-    }
-    let edits = kept;
+    edits.sort_by_key(|edit| (edit.file, edit.start, edit.end));
     let paths: Vec<PathBuf> = corpus.files.iter().map(|file| file.path.clone()).collect();
     edit_applier::check_overlaps(&paths, &edits).map_err(|error| {
         Error::from(

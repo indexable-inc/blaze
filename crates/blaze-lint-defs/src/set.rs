@@ -1,42 +1,39 @@
 //! Sets of lints as bitsets over [`LintId`]: a group's members, the lints some level is set
 //! for in a crate, the command line's lints at one level.
 
-use blaze_ids::bits::{BitArray, BitIndex, Ones};
+use blaze_ids::bits::BitArray;
 
 use super::{LintId, index::LINT_COUNT};
 
-const WORDS: usize = LINT_COUNT.div_ceil(64);
+// Reserve the 24th word for new registrations. Only registered bits decode to LintId.
+const WORDS: usize = 24;
+const _: () = assert!(LINT_COUNT <= WORDS * 64);
 
-impl BitIndex for LintId {
-    #[inline]
-    fn to_bit(self) -> usize {
-        usize::from(self.0)
-    }
-
-    #[inline]
-    fn from_bit(bit: usize) -> LintId {
-        LintId(u16::from_bit(bit))
+impl LintId {
+    /// Decode an external bit index without admitting the last word's padding.
+    pub fn from_bit(bit: usize) -> Option<Self> {
+        if bit < LINT_COUNT { Some(Self(super::low_u16(bit))) } else { None }
     }
 }
 
-/// A set of lints: 8 bytes for every block of 64 registered or declared lints. A test, an
-/// insert or a removal is one load and one bit operation. Its own type, not a [`BitArray`],
-/// for a `Debug` that names its lints.
+/// A set with room for 1,536 lints. A membership test, insertion or removal takes
+/// one load and one bit operation. The wrapper gives [`BitArray`] a `Debug`
+/// implementation that names its lints.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LintSet(BitArray<WORDS, LintId>);
+pub struct LintSet(BitArray<WORDS>);
 
 const _: () = assert!(size_of::<LintSet>() == 8 * WORDS);
 
 impl LintSet {
-    pub const EMPTY: LintSet = LintSet(BitArray::<WORDS, LintId>::EMPTY);
+    pub const EMPTY: LintSet = LintSet(BitArray::<WORDS>::EMPTY);
 
     /// The set of `ids`, made at compile time for a pass's lints.
     pub const fn of(ids: &[LintId]) -> LintSet {
-        let mut set = BitArray::<WORDS, LintId>::EMPTY;
-        let mut at = 0;
-        while at < ids.len() {
-            set = set.with_bit(ids[at].index());
-            at += 1;
+        let mut set = BitArray::<WORDS>::EMPTY;
+        let mut rest = ids;
+        while let [id, tail @ ..] = rest {
+            set = set.with_bit(id.index());
+            rest = tail;
         }
         LintSet(set)
     }
@@ -55,19 +52,19 @@ impl LintSet {
 
     #[inline]
     pub fn contains(&self, id: LintId) -> bool {
-        self.0.contains(id)
+        self.0.contains(id.index())
     }
 
     /// Adds `id`; whether it was not a member.
     #[inline]
     pub fn insert(&mut self, id: LintId) -> bool {
-        self.0.insert(id)
+        self.0.insert(id.index())
     }
 
     /// Takes `id` out; whether it was a member.
     #[inline]
     pub fn remove(&mut self, id: LintId) -> bool {
-        self.0.remove(id)
+        self.0.remove(id.index())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -75,8 +72,8 @@ impl LintSet {
     }
 
     /// The lints of the set, in the order of their ids.
-    pub fn iter(&self) -> Ones<'_, LintId> {
-        self.0.iter()
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = LintId> + '_ {
+        self.0.iter().filter_map(LintId::from_bit)
     }
 }
 
@@ -96,7 +93,7 @@ impl FromIterator<LintId> for LintSet {
     fn from_iter<I: IntoIterator<Item = LintId>>(ids: I) -> Self {
         let mut set = LintSet::EMPTY;
         for id in ids {
-            set.insert(id);
+            let _was_new = set.insert(id);
         }
         set
     }

@@ -80,7 +80,7 @@ use crate::CliError;
 use crate::body_types::{PackDirs, PackHome, open_row};
 use crate::engine_native::ScriptIn;
 use crate::guarded::{Guarded, Scratch, guard};
-use crate::native_cc_cache::{
+use blaze_cli_core::native_cc_cache::{
     self, Cacheability, CcArtifactKind, CcCachePlant, CcObjectKey, CcRoots, OsCcCache,
 };
 use crate::run_ids::{CrateTable, Place};
@@ -189,8 +189,8 @@ pub(crate) type LinuxSysrootResolver<'e> = &'e (dyn Fn() -> Result<Option<crate:
 /// non-Darwin cross-sysroot (`BLAZE_SYSROOT_<TRIPLE>` / `~/.blaze/sysroots/<triple>`).
 #[derive(Clone, Copy)]
 pub(crate) enum TargetSdk<'e> {
-    Macos(blaze_apple_sdk::Sdk<'e>),
-    PinnedDarwin(blaze_apple_sdk::Sdk<'e>),
+    Macos(blaze_apple_sdk::Sdk<'e>, &'e std::sync::OnceLock<std::io::Result<ContentId>>),
+    PinnedDarwin(blaze_apple_sdk::Sdk<'e>, &'e std::sync::OnceLock<std::io::Result<ContentId>>),
     LinuxHost(LinuxSysrootResolver<'e>),
     PinnedCross { env_override: Option<&'e str> },
 }
@@ -198,17 +198,27 @@ pub(crate) enum TargetSdk<'e> {
 /// Target sysroot identity bytes hashed into `Toolchain::sdk` and `Setup::sdk_digest`.
 #[derive(Clone, Copy)]
 enum SdkKey {
-    Macos([u8; blaze_apple_sdk::SdkId::KEY_LEN]),
-    LinuxHost([u8; 32]),
-    Pinned([u8; 32]),
+    Digest([u8; 32]),
+    // run_tasks verifies the version/build pin before independently hashing the tree.
+    // A built-record hit skips run_tasks, so it must already bind the tree here.
+    PinnedDarwin { digest: [u8; 32], identity: [u8; blaze_apple_sdk::SdkId::KEY_LEN] },
 }
 
 impl SdkKey {
+    fn darwin_digest<'s>(
+        folder: &str,
+        snapshot: &std::sync::OnceLock<std::io::Result<ContentId>>,
+        identity: &[u8; blaze_apple_sdk::SdkId::KEY_LEN],
+        scratch: &'s Frame,
+    ) -> Result<[u8; 32], CTaskWhy<'s>> {
+        let tree = snapshot.get_or_init(|| crate::sdk::darwin_tree_digest(folder)).as_ref()
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(folder), e) })?;
+        Ok(Hasher::new("blaze-cli Darwin C task SDK 1").part(identity).id(tree).finish().0)
+    }
+
     fn as_bytes(&self) -> &[u8] {
         match self {
-            SdkKey::Macos(bytes) => bytes,
-            SdkKey::LinuxHost(bytes) => bytes,
-            SdkKey::Pinned(bytes) => bytes,
+            SdkKey::Digest(bytes) | SdkKey::PinnedDarwin { digest: bytes, .. } => bytes,
         }
     }
 }
@@ -296,7 +306,7 @@ impl<'e, 'f> CTasks<'e, 'f> {
         if self.setup.is_none() {
             self.setup = Some(set_up(cx, self.fs, self.home, self.home_root, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
-        Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
+        self.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })
     }
 }
 
@@ -322,28 +332,25 @@ impl bstd::error::Why for Ignore {
 }
 
 fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
-    crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
+    crate::work::held_str(blaze_own::text::format(scratch, core::format_args!("{words}")).as_str(), scratch)
 }
 
 fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl Display) -> &'s str {
-    let text = blaze_text::text_in(scratch, |out| {
-        if let Some(p) = prefix {
-            out.push_str(p);
-            out.push_str(": ");
-        }
-        blaze_text::PutDisplay::put_display(out, value)
-    });
-    crate::work::held_str(text.as_str(), scratch)
+    let mut text = blaze_own::String::new_in(scratch);
+    if let Some(p) = prefix {
+        text.push_str(p);
+        text.push_str(": ");
+    }
+    text.put_display(value);
+    text.into_bump_str()
 }
 
 fn kept_parts<'s>(scratch: &'s Frame, parts: &[&str]) -> &'s str {
-    let text = blaze_text::text_in(scratch, |out| {
-        for part in parts {
-            out.push_str(part);
-        }
-        out
-    });
-    crate::work::held_str(text.as_str(), scratch)
+    let mut text = blaze_own::String::new_in(scratch);
+    for part in parts {
+        text.push_str(part);
+    }
+    text.into_bump_str()
 }
 
 #[expect(clippy::too_many_arguments, reason = "one-time C task toolchain and capability setup")]
@@ -369,7 +376,7 @@ fn set_up<'e, 'w>(
     )
     .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
     let (setting, sdk_key, linux_pin) = match sdk {
-        TargetSdk::Macos(apple_sdk) => {
+        TargetSdk::Macos(apple_sdk, snapshot) => {
             let setting = command_native_setting_with_link(
                 home,
                 apple_sdk.folder(),
@@ -379,9 +386,10 @@ fn set_up<'e, 'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Macos(apple_sdk.identity().key()), None)
+            let digest = SdkKey::darwin_digest(setting.sdk.as_str(), snapshot, &apple_sdk.identity().key(), scratch)?;
+            (setting, SdkKey::Digest(digest), None)
         }
-        TargetSdk::PinnedDarwin(apple_sdk) => {
+        TargetSdk::PinnedDarwin(apple_sdk, snapshot) => {
             let id_key = apple_sdk.identity().key();
             let sha256 = blaze_sha256::digest(&id_key);
             let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
@@ -400,7 +408,8 @@ fn set_up<'e, 'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Macos(id_key), None)
+            let digest = SdkKey::darwin_digest(setting.sdk.as_str(), snapshot, &id_key, scratch)?;
+            (setting, SdkKey::PinnedDarwin { digest, identity: id_key }, None)
         }
         TargetSdk::LinuxHost(resolve) => {
             let (sdk_folder, link) = match resolve().map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })? {
@@ -422,10 +431,10 @@ fn set_up<'e, 'w>(
                     words: kept_parts(scratch, &["Linux host sysroot digest is malformed: ", setting.sdk_version.as_str()]),
                 })?;
             let pin = LinuxSysrootPin { dir: sdk_folder, link, expected_digest: bytes };
-            (setting, SdkKey::LinuxHost(bytes), Some(pin))
+            (setting, SdkKey::Digest(bytes), Some(pin))
         }
         TargetSdk::PinnedCross { env_override } => {
-            if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
+            if env_override.map_or(true, |v| v.trim_end_matches('/').is_empty())
                 && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target.as_str()).is_ok()
             {
                 blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
@@ -463,7 +472,7 @@ fn set_up<'e, 'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Pinned(sha256), None)
+            (setting, SdkKey::Digest(sha256), None)
         }
     };
     let mut clang = Covariant::new(String::new(), alloc);
@@ -733,7 +742,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let cx = cx.span("native: a crate's deferred C requests");
     let Some((ran, record)) = crate::scripts::payload_parts(script.payload) else { return Err(CTaskWhy::Outputs) };
     let outputs = OutputsRef::open(record).map_err(|_| CTaskWhy::Outputs)?;
-    let requests = outputs.c_requests().count() as u32;
+    let requests = u32::try_from(outputs.c_requests().count()).map_err(|_| CTaskWhy::Outputs)?;
     if requests == 0 {
         return Ok((script, None));
     }
@@ -818,10 +827,8 @@ pub(crate) fn built_for<'s, 'm: 's>(
             return Err(CTaskWhy::Built { words: kept(scratch, format_args!("the record at {key:?} is no built record (c_tasks_built.rs `BUILT_MAGIC`)")) });
         };
         if built_stored_files_present(c.home_root, payload) {
-            let setup = c.setup.as_ref().expect("native_runner_c: set up above");
-            if let Some(pin) = setup.linux_pin.as_ref()
-                && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
-            {
+            let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
+            if let Some(why) = setup.linux_pin.as_ref().and_then(|pin| pin.verify_unchanged(crate::graph::TRIPLE, alloc).err()) {
                 return Err(CTaskWhy::Built { words: kept_display(scratch, None, &why) });
             }
             let report = Report { requests, built_hit: true, ..Report::default() };
@@ -833,7 +840,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let (package_dir, package_digest) = match &pkg_source {
         PkgSource::Fetched { files, .. } => lay_package(&cx, c, list, r, *files, scratch)?,
         PkgSource::Checkout { host_dir, walk, .. } => {
-            let work = c.setup.as_ref().expect("native_runner_c: set up before a package is laid").setting.work.as_str();
+            let work = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?.setting.work.as_str();
             let host = lay_checkout_snapshot(work, host_dir, walk, alloc, scratch)?;
             (host, walk.digest.0)
         }
@@ -855,14 +862,14 @@ pub(crate) fn built_for<'s, 'm: 's>(
                 (host, "a `links` dependency's package")
             }
             DepSource::CheckoutTree { host_dir, walk } => {
-                let work = c.setup.as_ref().expect("native_runner_c: set up before a dependency is laid").setting.work.as_str();
+                let work = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?.setting.work.as_str();
                 let host = lay_checkout_snapshot(work, host_dir, walk, alloc, scratch)?;
                 (host, "a `links` dependency's package")
             }
         };
         with alloc = alloc { sources.push(Laid { guest: dep.guest, host, digest: dep.digest, name }); }
     }
-    let setup = c.setup.as_ref().expect("native_runner_c: set up above");
+    let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
     let setup_shelf = setup.setting.shelf.as_str();
     let sdk_name = match setup.sysroot {
         blaze_build_script::toolchain::Sysroot::MacosSdk => "the macOS SDK",
@@ -921,9 +928,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         heap: c.heap,
         fs_root: &setup.fs_root,
     };
-    if let Some(pin) = setup.linux_pin.as_ref()
-        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
-    {
+    if let Some(why) = setup.linux_pin.as_ref().and_then(|pin| pin.verify_unchanged(crate::graph::TRIPLE, alloc).err()) {
         let text = blaze_text::text_in(scratch, |out| {
             out.put_display(&why)
         });
@@ -932,6 +937,10 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let cc_cache = cc_cache_for(c.home_root, &outputs, roots);
     let mut on = OnCStore::new(store, &cx, cc_cache, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
+    let toolchain = match &sdk_key {
+        SdkKey::Digest(_) => toolchain,
+        SdkKey::PinnedDarwin { identity, .. } => Toolchain { sdk: identity, ..toolchain },
+    };
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, demand_text.as_slice(), &toolchain, &trees, &mut on, alloc);
     let run = match ran_tasks {
         Ok(run) => run,
@@ -952,9 +961,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     // Revalidate the live Linux host sysroot after deferred C/process-tree execution and BEFORE
     // flushing buffered intermediate C records or committing the built record so mid-run sysroot
     // edits cannot persist stale bytes under the earlier key (Codex #4730283373, Rule 21, Rule 25).
-    if let Some(pin) = setup.linux_pin.as_ref()
-        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
-    {
+    if let Some(why) = setup.linux_pin.as_ref().and_then(|pin| pin.verify_unchanged(crate::graph::TRIPLE, alloc).err()) {
         on.discard();
         let text = blaze_text::text_in(scratch, |out| {
             out.put_display(&why)
@@ -975,7 +982,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         let mut encoded = Scratch::new();
         built.encode(&mut encoded);
         let mut body = Scratch::with_capacity(1 + encoded.len());
-        body.push(ran as u8);
+        body.push(ran.wire_byte());
         body.extend_from_slice(&encoded);
         c_tasks_built::encode_built(&body, &mut encoded);
         (encoded, body)
@@ -1215,13 +1222,13 @@ fn lay_dep_out<'s>(c: &CTasks<'_, '_>, script: ScriptIn<'_>, key: [u8; 32], scra
     let lay = |what: fmt::Arguments<'_>| CTaskWhy::Lay { words: kept(scratch, what) };
     let hex = crate::fetch::key_hex(&ContentId(key));
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
-    let setup = c.setup.as_ref().expect("native_runner_c: set up before a dependency is laid");
-    let folder = bstd::mem::format_in!(scratch, "{}/dep/{hex}", setup.setting.work.as_str());
+    let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
+    let folder = blaze_own::text::format(scratch, core::format_args!("{}/dep/{hex}", setup.setting.work.as_str()));
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if !std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         let (opened, area) = crate::native_image::script_outputs(script.payload, c.home_root).map_err(|why| lay(format_args!("a `links` dependency's record: {why:?}")))?;
         let opened = opened.with_area(&area);
-        let part = bstd::mem::format_in!(scratch, "{folder}.part-{}", std::process::id());
+        let part = blaze_own::text::format(scratch, core::format_args!("{folder}.part-{}", std::process::id()));
         match std::fs::remove_dir_all(part.as_str()) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1233,7 +1240,7 @@ fn lay_dep_out<'s>(c: &CTasks<'_, '_>, script: ScriptIn<'_>, key: [u8; 32], scra
                 return Err(lay(format_args!("a `links` dependency's record names `{name}`, which is not a path under OUT_DIR")));
             }
             let bytes = opened.bytes_of(file).map_err(|e| lay(format_args!("{}/{name}: {e}", opened.out_dir())))?;
-            let path = bstd::mem::format_in!(scratch, "{}/{name}", part.as_str());
+            let path = blaze_own::text::format(scratch, core::format_args!("{}/{name}", part.as_str()));
             if let Some((parent, _)) = path.as_str().rsplit_once('/') {
                 std::fs::create_dir_all(parent).map_err(|e| lay(format_args!("{parent}: {e}")))?;
             }
@@ -1257,7 +1264,7 @@ fn package_digest(list: &CrateList<'_>, r: usize, files: [u8; 32]) -> ContentId 
     let shown = list.shown_from(r);
     let dir = shown.strip_prefix('/').and_then(|rest| rest.split_once('/')).map_or("", |(_, dir)| dir.trim_end_matches('/'));
     let mut digest = Hasher::new("blaze-cli c tasks laid package 1");
-    digest.update(&files).update(&(dir.len() as u64).to_le_bytes()).update(dir.as_bytes());
+    digest.update(&files).update(&(bstd::int::Cast::<usize, u64>::widen(dir.len())).to_le_bytes()).update(dir.as_bytes());
     digest.finish()
 }
 
@@ -1275,8 +1282,8 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     let digest = package_digest(list, r, files);
     let hex = crate::fetch::key_hex(&digest);
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
-    let setup = c.setup.as_ref().expect("native_runner_c: set up before a package is laid");
-    let folder = bstd::mem::format_in!(scratch, "{}/pkg/{hex}", setup.setting.work.as_str());
+    let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
+    let folder = blaze_own::text::format(scratch, core::format_args!("{}/pkg/{hex}", setup.setting.work.as_str()));
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Ok((folder, digest.0));
@@ -1286,7 +1293,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     if view.tree().0 != files {
         return Err(lay(format_args!("its pack holds other files than its crate list row names")));
     }
-    let part = bstd::mem::format_in!(scratch, "{folder}.part-{}", std::process::id());
+    let part = blaze_own::text::format(scratch, core::format_args!("{folder}.part-{}", std::process::id()));
     match std::fs::remove_dir_all(part.as_str()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1306,7 +1313,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
             return Err(lay(format_args!("its pack names `{}`, which is not a path in a folder", entry.path)));
         }
         let bytes = entry.read_in(scratch).map_err(|e| lay(format_args!("{}: {}", entry.path, blaze_text::Shown(&e))))?;
-        let path = bstd::mem::format_in!(scratch, "{}/{rest}", part.as_str());
+        let path = blaze_own::text::format(scratch, core::format_args!("{}/{rest}", part.as_str()));
         if let Some((parent, _)) = path.as_str().rsplit_once('/') {
             std::fs::create_dir_all(parent).map_err(|e| lay(format_args!("{parent}: {e}")))?;
         }
@@ -1469,20 +1476,21 @@ impl<'b> CheckoutHasher<'b> {
             if n == 0 {
                 break;
             }
-            let chunk = &self.buf[..n];
-            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-            self.total_bytes = self.total_bytes.saturating_add(n_u64);
+            let chunk = self.buf.get(..n).ok_or_else(|| lay(format_args!("{src_path}: invalid read length {n}")))?;
+            let overflow = || lay(format_args!("{src_path}: checkout byte count overflow"));
+            let n_u64 = u64::try_from(n).map_err(|_| overflow())?;
+            self.total_bytes = self.total_bytes.checked_add(n_u64).ok_or_else(overflow)?;
             if self.total_bytes > self.max_bytes {
                 return Err(lay(format_args!("{src_path}: checkout package exceeds byte budget of {} bytes", self.max_bytes)));
             }
-            file_len = file_len.saturating_add(n_u64);
+            file_len = file_len.checked_add(n_u64).ok_or_else(overflow)?;
             file_hasher.update(chunk);
             if let Some((dst_path, dst_file)) = dest.as_mut() {
                 dst_file.write_all(chunk).map_err(|e| lay(format_args!("{dst_path}: {e}")))?;
             }
         }
         #[cfg(unix)]
-        if executable && let Some((dst_path, dst_file)) = dest.as_mut() {
+        if let (true, Some((dst_path, dst_file))) = (executable, dest.as_mut()) {
             use std::os::unix::fs::PermissionsExt as _;
             let mut perms = dst_file.metadata().map_err(|e| lay(format_args!("{dst_path}: {e}")))?.permissions();
             perms.set_mode(perms.mode() | 0o111);
@@ -1697,11 +1705,11 @@ fn lay_checkout_snapshot<'s>(work: &str, pkg_dir: &str, walk: &CheckoutWalk<'_>,
     let lay = |what: fmt::Arguments<'_>| CTaskWhy::Lay { words: kept(scratch, what) };
     let hex = crate::fetch::key_hex(&walk.digest);
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
-    let folder = bstd::mem::format_in!(scratch, "{work}/pkg/{hex}");
+    let folder = blaze_own::text::format(scratch, core::format_args!("{work}/pkg/{hex}"));
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if !std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         let seq = SNAPSHOT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let part = bstd::mem::format_in!(scratch, "{folder}.part-{}-{seq}", std::process::id());
+        let part = blaze_own::text::format(scratch, core::format_args!("{folder}.part-{}-{seq}", std::process::id()));
         let part_str = part.as_str();
         match std::fs::remove_dir_all(part_str) {
             Ok(()) => {}
@@ -1739,7 +1747,10 @@ mod dep_out_tests {
     use blaze_build_script::outputs::{FileLimits, Outputs};
     use blaze_drive::{Kind, Name};
 
-    use super::*;
+    use super::{
+        CTasks, ContentId, DepOut, Frame, OutputsRef, ProducerIndex, Producers, ScriptIn,
+        ShelfMode, TargetSdk, TlsCertPlaces, dep_out,
+    };
 
     const OUT: &str = "/target/debug/build/zstd-sys-1/out";
 
@@ -1755,7 +1766,7 @@ mod dep_out_tests {
         }
         let mut record = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         outputs.encode_into(&mut record);
-        let mut bytes = std::vec![crate::scripts::RanAs::Native as u8];
+        let mut bytes = std::vec![crate::scripts::RanAs::Native.wire_byte()];
         bytes.extend_from_slice(&record);
         std::boxed::Box::leak(bytes.into_boxed_slice())
     }
@@ -1849,7 +1860,12 @@ mod dep_out_tests {
 mod checkout_tests {
     use std::path::{Path, PathBuf};
 
-    use super::*;
+    use super::{
+        AtomicU64, CStore, CcObjectKey, CheckoutLimits, CliError, CompilerKind, ContentId, Cx,
+        Frame, Key, OnCStore, Ordering, OsCcCache, Pinned, Scratch, SdkKey, ShelfMode, Store,
+        TargetSdk, TlsCertPlaces, Toolchain, c_tasks_built, checkout_rel_dir, lay_checkout_snapshot,
+        set_up, validate_rel_path, walk_checkout_pkg,
+    };
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1885,6 +1901,35 @@ mod checkout_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn darwin_built_key_tracks_headers_before_task_lookup() {
+        let sdk = TempDir::new("darwin");
+        let settings = r#"{"Version":"26.5"}"#;
+        let version = "<key>ProductBuildVersion</key><string>25F70</string>";
+        sdk.write(blaze_apple_sdk::SETTINGS, settings.as_bytes());
+        sdk.write(blaze_apple_sdk::SYSTEM_VERSION, version.as_bytes());
+        let (_, id) = blaze_apple_sdk::identity_of(settings, version).expect("SDK identity");
+        let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
+        let built = |key: SdkKey| {
+            let toolchain = Toolchain {
+                kind: CompilerKind::ShelfClang, compiler: [1; 32], sdk: key.as_bytes(), target: "aarch64-apple-darwin",
+            };
+            let pinned = Pinned { source: [2; 32], files: [3; 32] };
+            c_tasks_built::built_key(ContentId([4; 32]), &toolchain, pinned, &[], &[], None)
+        };
+        let keys = || {
+            let identity = id.key();
+            let digest = SdkKey::darwin_digest(sdk.path_str(), &std::sync::OnceLock::new(), &identity, &scratch).expect("SDK tree");
+            (built(SdkKey::Digest(digest)), built(SdkKey::PinnedDarwin { digest, identity }))
+        };
+        sdk.write("usr/include/api.h", b"#define API 1");
+        let first = keys();
+        sdk.write("usr/include/api.h", b"#define API 2");
+        let second = keys();
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
     }
 
     #[test]

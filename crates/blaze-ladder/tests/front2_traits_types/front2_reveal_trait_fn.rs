@@ -23,6 +23,7 @@
 //! NOT YET RUN (written 2026-11-21 by a write-only lane).
 
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
@@ -195,21 +196,21 @@ fn check_bodies(bodies: &[&str]) -> Vec<(bool, String)> {
 /// Each named body of `text` checked: (clean, verdict as printed).
 fn check_program(text: &str, bodies: &[&str]) -> Vec<(bool, String)> {
     let alloc = blaze_own::testing::heap().alloc();
-    let home = std::env::var("HOME").expect("HOME");
-    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
+    let home = std::env::var("HOME").must("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).must("installed toolchain");
     let root = "/rtf/src/main.rs";
     let files = [(root.to_owned(), text.to_owned())];
     let program = UserCrate {
         name: "rtf", dir: "/rtf/", root, files: &files,
-        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
+        edition: edition::PackageEdition::of_manifest("2024").must("Rust 2024"), panic: blaze_build::Panic::Unwind,
     };
-    let inputs = Inputs::new(&program, &tc).expect("fixture crate");
+    let inputs = Inputs::new(&program, &tc).must("fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).must("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
-    let key_of = |name: &str| names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect(name);
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).must("body checker");
+    let key_of = |name: &str| names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).must(name);
     bodies
         .iter()
         .map(|&name| {

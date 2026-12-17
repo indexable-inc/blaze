@@ -18,9 +18,9 @@
 //! Each case has its twin: the same goal with the member filed answers (yes by its bound; No
 //! where its bounds are known and none matches, rustc's E0277).
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 
@@ -78,7 +78,7 @@ fn solve(case: &str, forget: &[(&str, &str)]) -> Result<Answer, Stop> {
         }
         let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let env = solver.env(&mut tys, &world, &env_cl, &mut reads).map_err(|s| format!("the env: {s:?}"))?;
-        let [c]: [Clause; 1] = cl.try_into().map_err(|_| format!("line {}: a goal is one predicate", g.line))?;
+        let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
         Ok(solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads))
     })();
     r.unwrap_or_else(|e| panic!("{e}"))

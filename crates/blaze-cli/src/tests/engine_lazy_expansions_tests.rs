@@ -9,7 +9,7 @@
 //! keeps it in its `seen` memo), so the stage's demands are one per opening of the member's
 //! records that reads the text, never one per body.
 
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 fn library(io: &Io, source: &str) {
     write(io, "Cargo.toml", "[package]\nname = \"lazy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ntest = false\n");
@@ -147,7 +147,7 @@ fn two_bodies_one_call_wrote_demand_its_text_once_per_records_opening() {
     assert_eq!(expansion_reads(&io), (2 * units, units), "each unit's listing fetches its own expansion record of the call once, and each unit's stretch, every holder checking (D191), fetches it once more ({units} unit(s))");
 
     let rows = body_reads(&io);
-    assert_eq!(rows.len(), units as usize, "the call's entry is one task checking both written bodies, a row a holding unit (D191): {rows:?}");
+    assert_eq!(rows.len(), usize::try_from(units).expect("fixture index fits usize"), "the call's entry is one task checking both written bodies, a row a holding unit (D191): {rows:?}");
     let row = &rows[0];
     let cell_reads: std::vec::Vec<_> = row
         .iter()

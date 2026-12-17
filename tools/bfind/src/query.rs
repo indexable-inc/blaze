@@ -12,14 +12,17 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
-use bfind_expr::QueryHints;
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use bfind_expr::{GuardedVec, ParseError, QueryHints};
+use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::normalize::{ScriptKind, dominant_script, fold_text_in};
 
 use crate::tokenize::{TokenIter, is_compound_identifier, pick_rarest_byte_index, to_ascii_lowercase_in};
 
 /// Maximum positive terms tracked in bitmasks (`u64`) for O(1) multi-term coverage tracking.
 pub const MAX_TERMS: usize = 64;
+
+/// Extension filters are copied into every compiled search branch.
+pub(crate) const MAX_EXT_FILTERS: usize = 1024;
 
 /// A single normalized search term with precomputed SIMD anchor metadata.
 #[derive(Clone, Debug)]
@@ -55,7 +58,11 @@ pub struct QueryTerm<'a> {
 }
 
 impl<'a> QueryTerm<'a> {
-    pub fn new(raw_str: &str, clause_id: u16, alloc: SharedAlloc<'a>) -> Option<Self> {
+    pub fn new(
+        raw_str: &str,
+        clause_id: u16,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Option<Self>, AllocFailure> {
         Self::new_with_boost_and_fuzzy(raw_str, clause_id, 1.0, 0, alloc)
     }
 
@@ -64,7 +71,7 @@ impl<'a> QueryTerm<'a> {
         clause_id: u16,
         boost: f32,
         alloc: SharedAlloc<'a>,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, AllocFailure> {
         Self::new_with_boost_and_fuzzy(raw_str, clause_id, boost, 0, alloc)
     }
 
@@ -74,35 +81,30 @@ impl<'a> QueryTerm<'a> {
         boost: f32,
         fuzzy_max_dist: u8,
         alloc: SharedAlloc<'a>,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, AllocFailure> {
         if raw_str.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut raw = OwnString::new_in(alloc);
-        let _ = raw.try_push_str(raw_str);
+        let raw = OwnString::try_from_str_in(raw_str, alloc)?;
         // Cross-script Unicode/diacritic/Kana/Hanzi folding via `blaze-search`:
         // pure ASCII takes the zero-overhead ASCII lowercase fast path (identical result).
         let lower = if raw_str.is_ascii() {
-            to_ascii_lowercase_in(raw_str, alloc)
+            to_ascii_lowercase_in(raw_str, alloc)?
         } else {
             fold_text_in(raw_str, alloc)
         };
         if lower.is_empty() {
-            return None;
+            return Ok(None);
         }
         let bytes = lower.as_bytes();
         let anchor_idx = pick_rarest_byte_index(bytes);
-        let anchor_lo = bytes[anchor_idx];
-        let anchor_hi = if anchor_lo.is_ascii_lowercase() {
-            anchor_lo - 32
-        } else {
-            anchor_lo
-        };
+        let Some(&anchor_lo) = bytes.get(anchor_idx) else { return Ok(None) };
+        let anchor_hi = anchor_lo.to_ascii_uppercase();
         let is_non_ascii = !lower.is_ascii();
         let script = dominant_script(raw_str);
         let is_stopword = !is_non_ascii && is_english_stopword(lower.as_str());
         let is_compound_ident = !is_non_ascii && is_compound_identifier(raw_str.as_bytes());
-        Some(Self {
+        Ok(Some(Self {
             raw,
             lower,
             anchor_idx,
@@ -115,7 +117,7 @@ impl<'a> QueryTerm<'a> {
             script,
             fuzzy_max_dist,
             is_compound_ident,
-        })
+        }))
     }
 
     #[inline(always)]
@@ -143,17 +145,17 @@ pub struct Query<'a> {
     /// Raw query string as entered by the user.
     pub raw: OwnString<SharedAlloc<'a>>,
     /// Positive terms (each belongs to a `clause_id`; capped at `MAX_TERMS`).
-    pub terms: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
+    pub terms: GuardedVec<'a, QueryTerm<'a>>,
     /// Number of distinct positive clauses (space-separated groups).
     pub clause_count: u16,
-    /// Exact quoted phrases (ASCII-lowercased), each checked for strong phrase bonus.
-    pub phrases: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    /// Exact quoted phrases, ASCII-lowercased only for case-insensitive searches.
+    pub phrases: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     /// Negated terms (`-install`): paths/files matching these are penalized or excluded.
-    pub excludes: OwnVec<QueryTerm<'a>, SharedAlloc<'a>>,
+    pub excludes: GuardedVec<'a, QueryTerm<'a>>,
     /// Extension allow-list from `ext:rs,ts` or `--ext`.
-    pub ext_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    pub ext_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     /// Path substring filters from `in:foo` / `path:foo`.
-    pub path_filters: OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>>,
+    pub path_filters: GuardedVec<'a, OwnString<SharedAlloc<'a>>>,
     /// Optional `type:dir` / `type:file` filter.
     pub type_filter: TypeFilter,
     /// Optional `depth:N` filter embedded in query.
@@ -166,45 +168,48 @@ pub struct Query<'a> {
 
 impl<'a> Query<'a> {
     /// Parses a free-form Google-style search query string into a normalized [`Query`].
-    pub fn parse(input: &str, case_sensitive: bool, alloc: SharedAlloc<'a>) -> Self {
-        let mut raw = OwnString::new_in(alloc);
-        let _ = raw.try_push_str(input);
+    pub fn parse(
+        input: &str,
+        case_sensitive: bool,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, ParseError> {
+        bfind_expr::parser::check_query_input(input)?;
+        Self::parse_bounded(input, case_sensitive, alloc)
+            .map_err(|source| ParseError::AllocationFailed { offset: 0, source })
+    }
 
-        let mut terms = OwnVec::new_in(alloc);
-        let mut phrases = OwnVec::new_in(alloc);
-        let mut excludes = OwnVec::new_in(alloc);
-        let mut ext_filters = OwnVec::new_in(alloc);
-        let mut path_filters = OwnVec::new_in(alloc);
+    fn parse_bounded(
+        input: &str,
+        case_sensitive: bool,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, AllocFailure> {
+        let raw = OwnString::try_from_str_in(input, alloc)?;
+
+        let mut terms = GuardedVec::new_in(alloc);
+        let mut phrases = GuardedVec::new_in(alloc);
+        let mut excludes = GuardedVec::new_in(alloc);
+        let mut ext_filters = GuardedVec::new_in(alloc);
+        let mut path_filters = GuardedVec::new_in(alloc);
         let mut type_filter = TypeFilter::Any;
         let mut inline_max_depth = None;
         let mut clause_count: u16 = 0;
 
-        let bytes = input.as_bytes();
-        let n = bytes.len();
-        let mut i = 0usize;
-
-        while i < n {
-            while i < n && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= n {
-                break;
-            }
+        let whitespace = |ch: char| ch.is_ascii_whitespace();
+        let mut rest = input.trim_start_matches(whitespace);
+        while !rest.is_empty() {
 
             // 1. Quoted phrase: `"post an instagram story"`
-            if bytes[i] == b'"' {
-                i += 1;
-                let start = i;
-                while i < n && bytes[i] != b'"' {
-                    i += 1;
-                }
-                let phrase_raw = input[start..i].trim();
-                if i < n && bytes[i] == b'"' {
-                    i += 1;
-                }
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let (phrase, tail) = quoted.split_once('"').unwrap_or((quoted, ""));
+                rest = tail.trim_start_matches(whitespace);
+                let phrase_raw = phrase.trim();
                 if !phrase_raw.is_empty() {
-                    let phrase_lower = to_ascii_lowercase_in(phrase_raw, alloc);
-                    let _ = phrases.try_push(phrase_lower);
+                    let phrase = if case_sensitive {
+                        OwnString::try_from_str_in(phrase_raw, alloc)?
+                    } else {
+                        to_ascii_lowercase_in(phrase_raw, alloc)?
+                    };
+                    phrases.try_push(phrase).map_err(|e| e.why)?;
                     // Also add each non-empty word inside the phrase as a positive clause
                     // so BM25F + path matching also leverage the phrase's terms!
                     for span in TokenIter::new(phrase_raw.as_bytes()) {
@@ -212,9 +217,9 @@ impl<'a> Query<'a> {
                             break;
                         }
                         if let Ok(tok_str) = core::str::from_utf8(span.slice(phrase_raw.as_bytes())) {
-                            if let Some(qt) = QueryTerm::new(tok_str, clause_count, alloc) {
-                                let _ = terms.try_push(qt);
-                                clause_count = clause_count.saturating_add(1);
+                            if let Some(qt) = QueryTerm::new(tok_str, clause_count, alloc)? {
+                                terms.try_push(qt).map_err(|e| e.why)?;
+                                clause_count += 1;
                             }
                         }
                     }
@@ -223,21 +228,15 @@ impl<'a> Query<'a> {
             }
 
             // 2. Unquoted token up to next whitespace.
-            let start = i;
-            while i < n && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let tok = &input[start..i];
-            if tok.is_empty() {
-                continue;
-            }
+            let (tok, tail) = rest.split_once(whitespace).unwrap_or((rest, ""));
+            rest = tail.trim_start_matches(whitespace);
 
             // Check structured operators: `ext:`, `in:`, `path:`, `type:`, `depth:`.
             if let Some(rest) = strip_prefix_ignore_ascii_case(tok, "ext:") {
                 for ext in rest.split(',') {
                     let ext = ext.trim().trim_start_matches('.');
                     if !ext.is_empty() {
-                        let _ = ext_filters.try_push(to_ascii_lowercase_in(ext, alloc));
+                        ext_filters.try_push(to_ascii_lowercase_in(ext, alloc)?).map_err(|e| e.why)?;
                     }
                 }
                 continue;
@@ -247,16 +246,16 @@ impl<'a> Query<'a> {
             {
                 let p = rest.trim();
                 if !p.is_empty() {
-                    let _ = path_filters.try_push(to_ascii_lowercase_in(p, alloc));
+                    path_filters.try_push(to_ascii_lowercase_in(p, alloc)?).map_err(|e| e.why)?;
                 }
                 continue;
             }
             if let Some(rest) = strip_prefix_ignore_ascii_case(tok, "type:") {
-                let v = to_ascii_lowercase_in(rest.trim(), alloc);
-                match v.as_str() {
-                    "d" | "dir" | "dirs" | "folder" => type_filter = TypeFilter::DirsOnly,
-                    "f" | "file" | "files" => type_filter = TypeFilter::FilesOnly,
-                    _ => {}
+                let value = rest.trim();
+                if ["d", "dir", "dirs", "folder"].iter().any(|s| value.eq_ignore_ascii_case(s)) {
+                    type_filter = TypeFilter::DirsOnly;
+                } else if ["f", "file", "files"].iter().any(|s| value.eq_ignore_ascii_case(s)) {
+                    type_filter = TypeFilter::FilesOnly;
                 }
                 continue;
             }
@@ -270,8 +269,8 @@ impl<'a> Query<'a> {
             // Negated term: `-install` (only when followed by non-empty text)
             if let Some(neg) = tok.strip_prefix('-') {
                 if !neg.is_empty() {
-                    if let Some(qt) = QueryTerm::new(neg, 0, alloc) {
-                        let _ = excludes.try_push(qt);
+                    if let Some(qt) = QueryTerm::new(neg, 0, alloc)? {
+                        excludes.try_push(qt).map_err(|e| e.why)?;
                     }
                     continue;
                 }
@@ -283,14 +282,14 @@ impl<'a> Query<'a> {
                 for alt in tok.split('|') {
                     let alt = alt.trim();
                     if !alt.is_empty() && terms.len() < MAX_TERMS {
-                        if let Some(qt) = QueryTerm::new(alt, clause_count, alloc) {
-                            let _ = terms.try_push(qt);
+                        if let Some(qt) = QueryTerm::new(alt, clause_count, alloc)? {
+                            terms.try_push(qt).map_err(|e| e.why)?;
                             added_any = true;
                         }
                     }
                 }
                 if added_any {
-                    clause_count = clause_count.saturating_add(1);
+                    clause_count += 1;
                 }
                 continue;
             }
@@ -301,9 +300,9 @@ impl<'a> Query<'a> {
                 continue;
             }
             if terms.len() < MAX_TERMS {
-                if let Some(qt) = QueryTerm::new(cleaned, clause_count, alloc) {
-                    let _ = terms.try_push(qt);
-                    clause_count = clause_count.saturating_add(1);
+                if let Some(qt) = QueryTerm::new(cleaned, clause_count, alloc)? {
+                    terms.try_push(qt).map_err(|e| e.why)?;
+                    clause_count += 1;
                 }
             }
         }
@@ -317,7 +316,7 @@ impl<'a> Query<'a> {
             }
         }
 
-        Self {
+        Ok(Self {
             raw,
             terms,
             clause_count,
@@ -329,7 +328,7 @@ impl<'a> Query<'a> {
             inline_max_depth,
             case_sensitive,
             hints: QueryHints::DEFAULT,
-        }
+        })
     }
 
     /// True if the query has at least one positive search term or structured filter.
@@ -345,11 +344,11 @@ impl<'a> Query<'a> {
     pub fn significant_clause_count(&self) -> u16 {
         let mut mask = 0u64;
         for t in self.terms.iter() {
-            if !t.is_stopword && (t.clause_id as usize) < 64 {
+            if !t.is_stopword && t.clause_id < 64 {
                 mask |= 1u64 << t.clause_id;
             }
         }
-        let count = mask.count_ones() as u16;
+        let count = u16::try_from(mask.count_ones()).unwrap_or(self.clause_count);
         if count == 0 { self.clause_count } else { count }
     }
 
@@ -390,7 +389,7 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix_lower: &str) -> Option<
     s.as_bytes()
         .get(..pb.len())
         .filter(|head| head.eq_ignore_ascii_case(pb))
-        .map(|_| &s[pb.len()..])
+        .and_then(|_| s.get(pb.len()..))
 }
 
 /// Small list of ultra-common English function words that dilute multi-word natural queries

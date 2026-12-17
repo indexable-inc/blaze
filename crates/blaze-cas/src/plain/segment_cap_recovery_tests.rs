@@ -35,7 +35,7 @@ use blaze_keyed::{
     store::{HEADER, RowRefused, StoreError},
 };
 use blaze_mem::Frame;
-use blaze_own::Share;
+use blaze_own::{Alloc, Share, cap};
 use blaze_sim::{
     Broken, Config as SimConfig, PointId, SimLimits, StorageFault,
     StorageFaultPoint, StorageFaultState, StorageFaultSwarm, StorageFaultTarget, Tape, TearGranularity,
@@ -49,7 +49,7 @@ use super::{
     format::record_crc,
     Temperature, test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok};
 
 const TAG: Tag = Tag(1);
 const CAP: u64 = 64 << 10;
@@ -92,7 +92,7 @@ fn key_of(domain: &'static str, id: u32) -> Key {
 fn payload_of(id: u32, len: usize) -> std::vec::Vec<u8> {
     let mut out = std::vec::Vec::with_capacity(len);
     for i in 0..len {
-        out.push(((id as usize).wrapping_mul(37).wrapping_add(i).wrapping_mul(13) ^ 0xa5) as u8);
+        out.push((blaze_int::idx(id).wrapping_mul(37).wrapping_add(i).wrapping_mul(13) ^ 0xa5).to_le_bytes()[0]);
     }
     out
 }
@@ -369,7 +369,11 @@ impl StorageFaultTarget for GcFaultTarget<'_, '_> {
             (Self::Head { sim, file, prior }, StorageFault::StaleManifestRoot { lag_generations: 1 }) => {
                 sim.change(file, prior);
             }
-            _ => return Err(bad_history("fault has no such target in the GC history")),
+            (
+                Self::Segment { .. } | Self::PausedCommit { .. } | Self::GcFlip { .. } | Self::Head { .. },
+                StorageFault::MissingArtifact { .. } | StorageFault::TornTail { .. } | StorageFault::ReorderedSync { .. }
+                | StorageFault::CrashMidGc { .. } | StorageFault::StaleManifestRoot { .. },
+            ) => return Err(bad_history("fault has no such target in the GC history")),
         }
         Ok(())
     }
@@ -410,7 +414,8 @@ impl GcRecoveryOracle {
             ReservedTag::Root => "blaze plain store root 1",
             ReservedTag::Index => "blaze plain store index 1",
             ReservedTag::IndexedRoot => "blaze plain store indexed root 1",
-            _ => unreachable!("GC oracle models only roots and indexes"),
+            ReservedTag::Image | ReservedTag::Drive | ReservedTag::Code | ReservedTag::Pointer
+            | ReservedTag::StartList | ReservedTag::Floor | ReservedTag::Expansion => unreachable!("GC oracle models only roots and indexes"),
         };
         let key = Key(ContentId::of(domain, &bytes));
         self.records.push(GcRecoveryRecord { key, tag: tag.tag(), bytes, leaf_id: None });
@@ -488,7 +493,7 @@ fn run_gc_recovery(tape: &Tape, control: GcRecoveryPlant) -> RecoveryResult<()> 
 
     let mut cold = recover_gc(&mut sim, d, 1, 1, Plant::None, cap, &frame)?;
     cold.set_temperature(Temperature::Cold);
-    let cold_len = (cap / 2) as usize;
+    let cold_len = must_ok(usize::try_from(cap / 2), "half the cap fits usize");
     for id in 0..4 {
         put(&mut cold, id, cold_len)?;
     }
@@ -529,7 +534,8 @@ fn run_gc_recovery(tape: &Tape, control: GcRecoveryPlant) -> RecoveryResult<()> 
     warm.set_temperature(Temperature::Warm);
     let mut order = [4, 5, 6];
     for pos in 0..2 {
-        let next = pos + tape.below((order.len() - pos) as u64, "put order") as usize;
+        let offset = tape.below(blaze_int::Cast::<usize, u64>::widen(order.len() - pos), "put order");
+        let next = pos + must_ok(usize::try_from(offset), "put order offset fits usize");
         order.swap(pos, next);
     }
     for id in order {
@@ -814,7 +820,7 @@ fn verify_all_segments_under_cap(
         if len > CAP {
             return Err(Broken::Oracle(CapBroken::SegmentOverCap { id: seg.id, len, cap: CAP }));
         }
-        let disk_len = sim.contents(&seg_file(d, seg.id)).len() as u64;
+        let disk_len = blaze_int::Cast::<usize, u64>::widen(sim.contents(&seg_file(d, seg.id)).len());
         if disk_len > CAP {
             return Err(Broken::Oracle(CapBroken::SegmentOverCap { id: seg.id, len: disk_len, cap: CAP }));
         }
@@ -838,10 +844,10 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
     // 1. Oversized streamed commit (`LayoutSink::Borrowed`): ~160 KiB under a 64 KiB cap -> rotates
     //    into >= 3 segments atomically in one generation.
     let mut expected_streamed: std::vec::Vec<(u32, std::vec::Vec<u8>)> = std::vec::Vec::new();
-    {
+    with alloc = Alloc::of(&root) {
         let mut s = open_capped(&mut sim, d, &mut next_id, boot, durable, plant, true, &root)?;
         let count = tape.int_in(18..=24u32, "streamed records");
-        let mut keys = Vec::new_in(Global);
+        let mut keys = cap::Vec::with_capacity(blaze_int::idx(count));
         for i in 0..count {
             let k = key_of("cap streamed", i);
             let v = payload_of(i, 8 << 10);
@@ -867,11 +873,11 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
     // 2. Oversized non-streamed batch commit (`LayoutSink::Owned`): ~144 KiB via external Batch ->
     //    rotates into >= 2 segments atomically.
     let mut expected_laid: std::vec::Vec<(u32, std::vec::Vec<u8>)> = std::vec::Vec::new();
-    {
+    with alloc = Alloc::of(&root) {
         let mut s = open_capped(&mut sim, d, &mut next_id, boot, durable, plant, false, &root)?;
         let mut batch = Batch::new(Namespace::LOCAL);
         let count = tape.int_in(16..=20u32, "laid records");
-        let mut keys = Vec::new_in(Global);
+        let mut keys = cap::Vec::with_capacity(blaze_int::idx(count));
         for i in 1000..1000 + count {
             let k = key_of("cap laid", i);
             let v = payload_of(i, 8 << 10);
@@ -900,9 +906,9 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
     //    them, drop `carry.root` in another writer, run GC to sweep their segments, then commit
     //    `stale` -> `carry()` MUST split the carried records across >= 2 segments <= CAP!
     let mut carry_expected: std::vec::Vec<(u32, std::vec::Vec<u8>)> = std::vec::Vec::new();
-    {
+    with alloc = Alloc::of(&root) {
         let mut s = open_capped(&mut sim, d, &mut next_id, boot, durable, Plant::None, true, &root)?;
-        let mut keys = Vec::new_in(Global);
+        let mut keys = cap::Vec::with_capacity(12);
         for i in 2000..2012u32 {
             let k = key_of("cap carry", i);
             let v = payload_of(i, 8 << 10);
@@ -968,7 +974,7 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
     {
         let mut s = open_capped(&mut sim, d, &mut next_id, boot, durable, plant, true, &root)?;
         let big_k = key_of("cap single too big", 9999);
-        let big_v = payload_of(9999, (CAP as usize) + 64);
+        let big_v = payload_of(9999, must_ok(usize::try_from(CAP), "segment cap fits usize") + 64);
         s.put(big_k, Namespace::LOCAL, TAG, &big_v)
             .map_err(|why| Broken::Oracle(CapBroken::Store { doing: "put single too big", why: why.into_store(TAG) }))?;
         let mut fx = Vec::new_in(Global);
@@ -977,7 +983,7 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
             Err(StoreError::Shape { why: RowRefused::TooLong { .. }, .. }) => {
                 tape.reached("single_record_refused");
             }
-            _ => return Err(Broken::Oracle(CapBroken::ExpectedRefusal { step: "single oversized record" })),
+            Ok(_) | Err(_) => return Err(Broken::Oracle(CapBroken::ExpectedRefusal { step: "single oversized record" })),
         }
     }
 
@@ -1426,7 +1432,7 @@ fn run_recovery_history(tape: &Tape, rec_plant: RecoveryPlant) -> Result<(), Bro
                 Err(StoreError::IndexGone { index, .. }) if index == idx_miss.0 => {
                     tape.reached("new_broken_root_refused");
                 }
-                _ => return Err(Broken::Oracle(RecoveryBroken::ExpectedIndexGone { step: "new broken root" })),
+                Ok(_) | Err(_) => return Err(Broken::Oracle(RecoveryBroken::ExpectedIndexGone { step: "new broken root" })),
             }
         }
     }
@@ -1673,24 +1679,25 @@ fn run_commit_keys_recheck(tape: &Tape, control: CommitKeysRecheckPlant) -> Reco
     writer.release_lease();
 
     let mut batch = Batch::new(Namespace::LOCAL);
-    let mut lent_records = blaze_own::Vec::new_in(&frame);
-    if use_lent {
-        lent_records.push(LentRecord {
+    let lent_records;
+    let records_slice: &[LentRecord<'_>] = if use_lent {
+        lent_records = [LentRecord {
             key: fresh_leaf,
             namespace: Namespace::LOCAL,
             tag: TAG,
             bytes: fresh_bytes.as_slice(),
             crc: record_crc(&fresh_leaf.0, TAG, fresh_bytes.as_slice()),
             refresh: false,
-        });
+        }];
+        &lent_records
     } else {
         batch
             .put(fresh_leaf, TAG, fresh_bytes.as_slice())
             .map_err(|why| recovery_error("batch put fresh leaf", why.into_store(TAG)))?;
-    }
+        &[]
+    };
     let batch_refs: [&Batch; 1] = [&batch];
     let batches_slice: &[&Batch] = if use_lent { &[] } else { &batch_refs };
-    let records_slice: &[LentRecord<'_>] = if use_lent { lent_records.as_slice() } else { &[] };
 
     let mut fx: EffectList = Default::default();
     writer
@@ -1861,9 +1868,7 @@ fn run_phase_commit_relied_cratescope(tape: &Tape, control: PhaseReliedPlant) ->
             return Err(bad_history("gc compact could not start"));
         }
         settle(&mut sim, &mut gc, &mut fx, "gc sweep dead phase segment", recovery_error, bad_history)?;
-        if let Some(sliced) = gc.take_sliced()
-            && sliced.dropped > 0
-        {
+        if gc.take_sliced().is_some_and(|sliced| sliced.dropped > 0) {
             swept = true;
             break;
         }
@@ -1977,9 +1982,10 @@ fn the_oracle_catches_phase_commit_dropping_relied_reads() {
 
 #[derive(Debug)]
 enum HostileFaultBroken {
+    Recovery { doing: &'static str, why: RecoveryBroken },
     TornPullAdopted,
     CorruptSegmentServed { id: u32 },
-    RottedScrubMissed,
+    RottedIndexMissed,
     PlainStoreMismatch { id: u32 },
     Store { doing: &'static str, why: StoreError },
     BadHistory(&'static str),
@@ -1994,12 +2000,13 @@ impl fmt::Display for HostileFaultBroken {
             HostileFaultBroken::CorruptSegmentServed { id } => {
                 write!(f, "corrupted earlier-boot unsealed segment served bytes for record {id}")
             }
-            HostileFaultBroken::RottedScrubMissed => {
-                write!(f, "scrub_next failed to flag a rotted sealed index entry pointing into HEADER")
+            HostileFaultBroken::RottedIndexMissed => {
+                write!(f, "open failed to report and retire a sealed index pointing into HEADER")
             }
             HostileFaultBroken::PlainStoreMismatch { id } => {
                 write!(f, "PlainStore Ribbon-accelerated read returned wrong bytes for record {id}")
             }
+            HostileFaultBroken::Recovery { doing, why } => write!(f, "{doing}: {why}"),
             HostileFaultBroken::Store { doing, why } => write!(f, "{doing}: {why}"),
             HostileFaultBroken::BadHistory(what) => write!(f, "{what}"),
         }
@@ -2017,7 +2024,7 @@ blaze_sim::plants! {
 blaze_sim::points! {
     enum HostileFaultPoint {
         BrokenPullRefused,
-        RottedHeaderIndexScrubbed,
+        RottedHeaderIndexRejected,
         TornBootRejected,
         MidGcEvictionRecovered,
         PlainStoreRibbonCompactRead,
@@ -2026,7 +2033,7 @@ blaze_sim::points! {
 
 const HOSTILE_FAULT_REACH: &[PointId] = &[
     HostileFaultPoint::BrokenPullRefused.id(),
-    HostileFaultPoint::RottedHeaderIndexScrubbed.id(),
+    HostileFaultPoint::RottedHeaderIndexRejected.id(),
     HostileFaultPoint::TornBootRejected.id(),
     HostileFaultPoint::MidGcEvictionRecovered.id(),
     HostileFaultPoint::PlainStoreRibbonCompactRead.id(),
@@ -2068,20 +2075,20 @@ impl blaze_keyed::store::Source for MemSegmentSource {
                 wanted: range.end.saturating_sub(range.start),
             });
         }
-        let start = range.start as usize;
-        let end = range.end as usize;
+        let start = must_ok(usize::try_from(range.start), "range start fits usize");
+        let end = must_ok(usize::try_from(range.end), "range end fits usize");
         let Some(slice) = self.bytes.get(start..end) else {
             return Err(StoreError::Fetched {
                 segment: segment.digest(),
-                len: self.bytes.len() as u64,
+                len: blaze_int::Cast::<usize, u64>::widen(self.bytes.len()),
                 wanted: range.end,
             });
         };
         if out.len() != slice.len() {
             return Err(StoreError::Fetched {
                 segment: segment.digest(),
-                len: out.len() as u64,
-                wanted: slice.len() as u64,
+                len: blaze_int::Cast::<usize, u64>::widen(out.len()),
+                wanted: blaze_int::Cast::<usize, u64>::widen(slice.len()),
             });
         }
         out.copy_from_slice(slice);
@@ -2189,6 +2196,13 @@ fn hostile_err(doing: &'static str, why: StoreError) -> Broken<HostileFaultBroke
     Broken::Oracle(HostileFaultBroken::Store { doing, why })
 }
 
+fn hostile_recovery(doing: &'static str, error: Broken<RecoveryBroken>) -> Broken<HostileFaultBroken> {
+    match error {
+        Broken::Oracle(why) => Broken::Oracle(HostileFaultBroken::Recovery { doing, why }),
+        Broken::Harness(why) => Broken::Harness(why),
+    }
+}
+
 fn hostile_bad(what: &'static str) -> Broken<HostileFaultBroken> {
     Broken::Oracle(HostileFaultBroken::BadHistory(what))
 }
@@ -2226,7 +2240,7 @@ fn run_hostile_proof_and_fault_dst(
             &mut raw,
         )
         .map_err(|why| hostile_err("seal pull fixture", why))?;
-        let raw_len = raw.len() as u64;
+        let raw_len = blaze_int::Cast::<usize, u64>::widen(raw.len());
         let seg_len = SegmentLen::new(raw_len)
             .map_err(|why| hostile_err("pull seg len", StoreError::Wire { what: "pull fixture", why }))?;
         let seg_ref = SegmentRef::new(SegmentId(described.digest), raw_len, described.index_at, described.count)
@@ -2268,7 +2282,7 @@ fn run_hostile_proof_and_fault_dst(
     }
 
     // 2. Hostile-cap store with ReorderedSync, TornTail, corrupted unsealed boot segment (catches
-    //    `Plant::TrustBoot`), rotted sealed-segment HEADER-overlapping index (`scrub_next` bounds),
+    //    `Plant::TrustBoot`), rotted sealed-segment HEADER-overlapping index (mapping bounds),
     //    and CrashMidGc + eviction + PlainStore Ribbon-accelerated reads.
     let mut sim = Sim::new(seed.wrapping_add(1), Faults::default());
     let d = "hostile-proof";
@@ -2308,7 +2322,7 @@ fn run_hostile_proof_and_fault_dst(
     let mut fx = Vec::new_in(Global);
     w1.commit(&[], sim.wall_ns(), &mut fx).map_err(|why| hostile_err("start w1 commit", why))?;
     run_until_with(&mut sim, &mut w1, &mut fx, &[], &[], |e| matches!(e, Effect::Barrier { .. } | Effect::Sync { .. }))
-        .map_err(|_| hostile_bad("w1 did not reach barrier"))?;
+        .map_err(|why| hostile_recovery("w1 did not reach barrier", why))?;
     let reorder = recovery_fault(
         swarm,
         tape,
@@ -2317,7 +2331,7 @@ fn run_hostile_proof_and_fault_dst(
     );
     reorder
         .apply(&mut GcFaultTarget::PausedCommit { sim: &mut sim, later: &mut w2 }, tape)
-        .map_err(|_| hostile_bad("reordered sync failed"))?;
+        .map_err(|why| hostile_recovery("reordered sync failed", why))?;
     settle(&mut sim, &mut w1, &mut fx, "finish w1 commit", hostile_err, hostile_bad)?;
     match w1.take_committed() {
         Some(Ok(_)) => {}
@@ -2383,17 +2397,17 @@ fn run_hostile_proof_and_fault_dst(
     );
     torn_fault
         .apply(&mut GcFaultTarget::Segment { sim: &mut sim, file: &torn_file }, tape)
-        .map_err(|_| hostile_bad("torn tail fault failed"))?;
+        .map_err(|why| hostile_recovery("torn tail fault failed", why))?;
 
     // Inject index-offset rot in sealed `rot_seg_id`: clear the low 40 offset bits of entry 0 so
-    // `entry.at == 0 < HEADER` (must be caught by `Verified::scrub_entry` without panicking).
+    // `entry.at == 0 < HEADER` (must be caught by `Verified::from_row` without panicking).
     {
         let rot_file = seg_file(d, rot_seg_id);
         let mut rot_bytes = sim.contents(&rot_file);
         let described = super::format::check_segment(&rot_bytes)
             .map_err(|why| hostile_err("describe rot-hdr", why))?;
-        let place_off = described.index_at as usize + 32;
-        let orig_place = u64::from_le_bytes(rot_bytes[place_off..place_off + 8].try_into().expect("8 bytes"));
+        let place_off = must_ok(usize::try_from(described.index_at), "index offset fits usize") + 32;
+        let orig_place = u64::from_le_bytes(must_ok(rot_bytes[place_off..place_off + 8].try_into(), "8 bytes"));
         let rotted_place = orig_place & !((1u64 << 40) - 1);
         rot_bytes[place_off..place_off + 8].copy_from_slice(&rotted_place.to_le_bytes());
         sim.change(&rot_file, &rot_bytes);
@@ -2415,23 +2429,15 @@ fn run_hostile_proof_and_fault_dst(
     }
     tape.reach(HostileFaultPoint::TornBootRejected);
 
-    // Run `scrub_next` on boot 2: MUST flag `rot_seg_id`'s header-overlapping rotted index entry
-    // cleanly as `CorruptWhy::Entry(_)` without panicking and drop `rot-hdr`.
-    let mut caught_header_rot = false;
-    for _ in 0..8u32 {
-        fx.clear();
-        let Some(scrubbed) = boot2.scrub_next(1 << 20, &mut fx) else { break };
-        if scrubbed.segment == rot_seg_id
-            && matches!(scrubbed.rot.as_ref().map(|c| c.what), Some(crate::CorruptWhy::Entry(_)))
-        {
-            caught_header_rot = true;
-        }
-        settle(&mut sim, &mut boot2, &mut fx, "scrub rotted header index", hostile_err, hostile_bad)?;
+    // The mapping proof must reject this segment before any background scrub.
+    if !boot2.report().lost.iter().any(|loss| loss.segment == Some(rot_seg_id) && !loss.why.is_empty())
+        || boot2.segment(rot_seg_id).is_some()
+        || boot2.get(&key(12)).is_some()
+        || boot2.root_named("rot-hdr").is_some()
+    {
+        return Err(Broken::Oracle(HostileFaultBroken::RottedIndexMissed));
     }
-    if !caught_header_rot || boot2.get(&key(12)).is_some() {
-        return Err(Broken::Oracle(HostileFaultBroken::RottedScrubMissed));
-    }
-    tape.reach(HostileFaultPoint::RottedHeaderIndexScrubbed);
+    tape.reach(HostileFaultPoint::RottedHeaderIndexRejected);
 
     // 2d. Mid-GC crash + eviction via `StorageFault::CrashMidGc`: evict `evict-b`, crash before
     //     reclaiming its segment, recover on boot 3 and finish GC.
@@ -2442,7 +2448,7 @@ fn run_hostile_proof_and_fault_dst(
         return Err(hostile_bad("could not start eviction slice"));
     }
     run_until_with(&mut sim, &mut boot2, &mut fx, &[], &[], |e| matches!(e, Effect::Lock { .. }))
-        .map_err(|_| hostile_bad("eviction did not reach flip lock"))?;
+        .map_err(|why| hostile_recovery("eviction did not reach flip lock", why))?;
     let crash = recovery_fault(
         swarm,
         tape,
@@ -2451,7 +2457,7 @@ fn run_hostile_proof_and_fault_dst(
     );
     crash
         .apply(&mut GcFaultTarget::GcFlip { sim: &mut sim, effects: &mut fx }, tape)
-        .map_err(|_| hostile_bad("crash mid gc failed"))?;
+        .map_err(|why| hostile_recovery("crash mid gc failed", why))?;
     drop(boot2);
 
     let mut boot3 = open_plain(&mut sim, 7, 3, true, Plant::None)?;
@@ -2517,7 +2523,7 @@ fn run_hostile_proof_and_fault_dst(
 /// Hostile-cap `StorageFaultSwarm` DST proving:
 /// - `Driven::pull` rejects `Done::Broken` writes without adopting corrupted segments;
 /// - `Verified::check_par` rejects corrupted earlier-boot unsealed segments and `TornTail`;
-/// - `Verified::scrub_entry` flags rotted sealed index entries pointing inside `HEADER` safely;
+/// - the open reports and retires a sealed segment whose index points inside `HEADER`;
 /// - `StorageFault::ReorderedSync` + `CrashMidGc` recover cleanly; and
 /// - `PlainStore` lock-free Ribbon-accelerated reads stay exact across compaction.
 #[test]

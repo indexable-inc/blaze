@@ -22,7 +22,7 @@ const SEEDS: u64 = 64;
 const KEPT: &[u8] = b"synced bytes, synced name, in a directory whose own name was not";
 
 fn name(it: &str) -> FileName {
-    FileName::new(it).unwrap()
+    crate::some(FileName::new(it))
 }
 
 /// A simulation on `seed` with no faults injected, `plant` planted.
@@ -238,7 +238,7 @@ fn a_removed_dir_comes_back_empty_or_with_its_synced_names() {
     let mut first: [Option<u64>; 3] = [None; 3];
     for seed in 0..SEEDS {
         let back = removed_with_a_name(seed).unwrap_or_else(|why| panic!("{why}"));
-        let at = back as usize;
+        let at = match back { Back::Gone => 0, Back::Empty => 1, Back::WithItsName => 2 };
         first[at] = first[at].or(Some(seed));
     }
     println!("first seed of each (gone, back empty, back with d/f): {first:?}");

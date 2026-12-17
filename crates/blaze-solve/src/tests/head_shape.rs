@@ -20,19 +20,21 @@
 //!     self type and argument: the impl candidates assembled (each one header imported and
 //!     fresh arguments made, `Stats::impl_candidates`) are the matching impl and the ANY one.
 
+use blaze_own::Int as _;
 use std::collections::HashMap;
-use std::format;
-use std::string::{String, ToString};
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap};
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::assembly::{Clause, Goal};
 use crate::error::SolveError;
 use crate::eval::{Answer, Solver};
 use crate::facts::{Portable, Read};
-use crate::prefilter::{self, Columns, Fingerprint};
+use crate::guarded::guard;
+use crate::prefilter::{self, Columns, Fingerprint, LANES};
 use crate::term::{Def, FloatTy, IntTy, List, Mutbl, Ty, TyKind, TypingMode, UintTy, ValTy, VarKind};
 use crate::testing::parse::{CaseA, CheckA, DeclA, parse_file};
 use crate::testing::run::PRELUDE;
@@ -113,10 +115,10 @@ fn leaf(t: &Tape, side: Side) -> Leaf {
         Side::Impl => 4,
     };
     match t.below(kinds, "leaf") {
-        0 => Leaf::Prim(t.below(PRIMS.len() as u64, "primitive") as u8),
+        0 => Leaf::Prim(t.below(crate::len64(PRIMS.len()), "primitive").truncate_to::<u8>()),
         1 => Leaf::Unit,
-        2 => Leaf::Adt0(t.below(3, "struct") as u8),
-        3 => Leaf::Param(t.below(3, "parameter") as u8),
+        2 => Leaf::Adt0(t.below(3, "struct").truncate_to::<u8>()),
+        3 => Leaf::Param(t.below(3, "parameter").truncate_to::<u8>()),
         4 => Leaf::Var,
         5 => Leaf::IntVar,
         6 => Leaf::FloatVar,
@@ -126,9 +128,9 @@ fn leaf(t: &Tape, side: Side) -> Leaf {
 
 fn len(t: &Tape, side: Side) -> Len {
     match (side, t.below(3, "length")) {
-        (_, 0) => Len::Lit(t.below(2, "length value") as u8),
+        (_, 0) => Len::Lit(t.below(2, "length value").truncate_to::<u8>()),
         (Side::Goal, 1) => Len::Var,
-        _ => Len::Param(t.below(2, "const parameter") as u8),
+        (Side::Goal | Side::Impl, _) => Len::Param(t.below(2, "const parameter").truncate_to::<u8>()),
     }
 }
 
@@ -142,13 +144,13 @@ fn term(t: &Tape, side: Side, ops: &mut Vec<Op>) {
             2 => Op::Slice,
             3 => Op::Array(len(t, side)),
             4 => {
-                let n = 1 + t.below(3, "tuple arity") as u8;
+                let n = 1 + t.below(3, "tuple arity").truncate_to::<u8>();
                 for _ in 1..n {
                     ops.push(Op::Leaf(leaf(t, side)));
                 }
                 Op::Tuple(n)
             }
-            _ => Op::Adt1(t.below(2, "struct with a parameter") as u8),
+            _ => Op::Adt1(t.below(2, "struct with a parameter").truncate_to::<u8>()),
         };
         ops.push(op);
     }
@@ -177,13 +179,13 @@ struct PortMk {
 impl Mk for PortMk {
     fn node(&mut self, k: TyKind) -> Result<Ty, Broke> {
         self.nodes.push(k);
-        Ok(Ty(self.nodes.len() as u32 - 1))
+        Ok(Ty(self.nodes.len().truncate_to::<u32>() - 1))
     }
 
     fn list(&mut self, items: &[Ty]) -> Result<List, Broke> {
-        let start = self.lists.len() as u32;
+        let start = self.lists.len().truncate_to::<u32>();
         self.lists.extend_from_slice(items);
-        Ok(List { start, len: items.len() as u32 })
+        Ok(List { start, len: items.len().truncate_to::<u32>() })
     }
 
     fn param(&mut self, i: u8) -> Result<Ty, Broke> {
@@ -227,7 +229,7 @@ impl Mk for TysMk<'_> {
         if self.rigid {
             return self.node(TyKind::Param(u32::from(i)));
         }
-        let slot = self.params.get_mut(i as usize).ok_or_else(|| Broke::Harness(format!("parameter {i} past three")))?;
+        let slot = self.params.get_mut(usize::from(i)).ok_or_else(|| Broke::Harness(format!("parameter {i} past three")))?;
         if *slot == Ty::NONE {
             *slot = self.tys.fresh(VarKind::Ty).map_err(solve_err)?;
         }
@@ -238,7 +240,7 @@ impl Mk for TysMk<'_> {
         if self.rigid {
             return self.node(TyKind::ConstParam(u32::from(i)));
         }
-        let slot = self.consts.get_mut(i as usize).ok_or_else(|| Broke::Harness(format!("const parameter {i} past three")))?;
+        let slot = self.consts.get_mut(usize::from(i)).ok_or_else(|| Broke::Harness(format!("const parameter {i} past three")))?;
         if *slot == Ty::NONE {
             *slot = self.tys.fresh(VarKind::Const).map_err(solve_err)?;
         }
@@ -260,7 +262,7 @@ fn build<M: Mk>(m: &mut M, ops: &[Op]) -> Result<Ty, Broke> {
     for &op in ops {
         let t = match op {
             Op::Leaf(l) => match l {
-                Leaf::Prim(i) => m.node(PRIMS[i as usize])?,
+                Leaf::Prim(i) => m.node(PRIMS[usize::from(i)])?,
                 Leaf::Unit => {
                     let l = m.list(&[])?;
                     m.node(TyKind::Tuple(l))?
@@ -300,7 +302,7 @@ fn build<M: Mk>(m: &mut M, ops: &[Op]) -> Result<Ty, Broke> {
             Op::Tuple(n) => {
                 let at = stack
                     .len()
-                    .checked_sub(n as usize)
+                    .checked_sub(usize::from(n))
                     .ok_or_else(|| Broke::Harness(format!("a tuple of {n} without its children in {ops:?}")))?;
                 let l = m.list(&stack[at..])?;
                 stack.truncate(at);
@@ -352,7 +354,7 @@ fn unifies(
 fn head_shape_case(t: &Tape, head: Head) -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     // One to five arguments: the fingerprint reads four, the fifth is never filtered on.
-    let arity = 1 + t.below(5, "trait arguments") as usize;
+    let arity = 1 + t.index(5, "trait arguments");
     let mut tys = TestTys::new();
     let mut goal_ops: Vec<Vec<Op>> = Vec::new();
     for _ in 0..arity {
@@ -370,7 +372,7 @@ fn head_shape_case(t: &Tape, head: Head) -> Result<(), Broke> {
     let glist = tys.mk_list(&gargs).map_err(solve_err)?;
     let gfp = prefilter::fingerprint_goal(&tys, glist);
 
-    let count = 1 + t.below(40, "impls") as usize;
+    let count = 1 + t.index(40, "impls");
     let mut impl_ops: Vec<Vec<Vec<Op>>> = Vec::new();
     let mut port = PortMk::default();
     let mut lists: Vec<List> = Vec::new();
@@ -408,13 +410,18 @@ fn head_shape_case(t: &Tape, head: Head) -> Result<(), Broke> {
         fps.push(fp);
     }
 
-    let mut cols: blaze_own::Vec<u8, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let stride = prefilter::columns_of(&fps, &mut cols);
-    let mut keep: blaze_own::Vec<u32, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    prefilter::filter(&gfp, Columns { bytes: &cols, stride, len: count as u32 }, &mut keep);
+    let mut keep = guard(cap::Vec::new(), alloc);
+    with alloc = alloc {
+        let mut cols = guard(cap::Vec::new(), alloc);
+        let stride = prefilter::columns_into(&fps, &mut cols.0);
+        let columns = Columns { bytes: &cols.0, stride, len: count.truncate_to::<u32>() };
+        prefilter::filter_n::<LANES, _>(&gfp, columns, |i| {
+            keep.0.try_push(i).map_err(|e| solve_err(SolveError::Allocation(e.why)))
+        })?;
+    }
     let mut deferred: blaze_own::Vec<(Ty, Ty), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     for (i, header) in impl_ops.iter().enumerate() {
-        if keep.iter().any(|&k| k as usize == i) {
+        if keep.0.iter().any(|&k| crate::index(k) == i) {
             continue;
         }
         let snap = tys.snapshot();
@@ -485,7 +492,7 @@ fn impl_candidates(world: &World, case: &CaseA, goal: usize) -> Result<(Answer, 
     let sc = Scope { params: &case.params, bound: &[] };
     let mut cl: Vec<Clause> = Vec::new();
     world.names.pred(&mut Arena { tys: &mut tys, vars: &mut vars }, sc, g.line, p, &mut cl).map_err(|e| format!("{e}"))?;
-    let [c]: [Clause; 1] = cl.try_into().map_err(|_| "a goal is one predicate".to_string())?;
+    let [c] = cl.as_slice() else { return Err("a goal is one predicate".to_string()) };
     let a = solver
         .evaluate(&mut tys, world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
         .map_err(|s| format!("the solver stopped: {s:?}"))?;

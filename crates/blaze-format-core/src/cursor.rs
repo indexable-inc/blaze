@@ -2,11 +2,9 @@
 //! journal, report, blob and object-file reader in blaze reads its fields with, and [`Put`],
 //! what their writers append them with.
 //!
-//! A [`Reader`] holds the whole input and what is left of it. Each read is one length compare
-//! and one unaligned little-endian load, and moves past what it read; a read that fails leaves
-//! the reader where it was and says, in an [`Error`], at which byte and what it wanted. The
-//! error is built out of line (`#[cold]`), so the inlined read is the compare, the load and the
-//! move. Lengths and counts read from the bytes are checked against what is left before anything
+//! A [`Reader`] holds the whole input and the next byte offset. A failed read leaves
+//! the reader where it was and says, in an [`Error`], at which byte and what it wanted.
+//! The error is built out of line (`#[cold]`). Lengths and counts are checked before anything
 //! is sliced or allocated for them.
 //!
 //! A caller with its own error type writes one `impl From<cursor::Error> for ItsError` and uses
@@ -19,7 +17,7 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
-use core::alloc::Allocator;
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 use core::{fmt, mem::size_of};
 
 use crate::leb::{self, LebError};
@@ -28,8 +26,12 @@ use crate::leb::{self, LebError};
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
     whole: &'a [u8],
-    rest: &'a [u8],
+    // Only advances past bytes already checked to exist, or seeks within whole.
+    at: usize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Reader<'static>>() == 24);
 
 /// Why a read failed: at which byte the read started, and what it wanted there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,7 +109,7 @@ impl From<Error> for alloc::string::String {
 impl<'a> Reader<'a> {
     #[inline]
     pub const fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { whole: bytes, rest: bytes }
+        Reader { whole: bytes, at: 0 }
     }
 
     /// A reader of `bytes` whose next read is at `at`, counted from the start of `bytes`.
@@ -121,19 +123,19 @@ impl<'a> Reader<'a> {
     /// Where the next read is, from the start of the bytes.
     #[inline]
     pub const fn at(&self) -> usize {
-        self.whole.len() - self.rest.len()
+        self.at
     }
 
     /// How many bytes are left.
     #[inline]
     pub const fn left(&self) -> usize {
-        self.rest.len()
+        self.whole.len() - self.at
     }
 
     /// Whether every byte was read.
     #[inline]
     pub const fn is_done(&self) -> bool {
-        self.rest.is_empty()
+        self.at == self.whole.len()
     }
 
     /// All the bytes, read or not.
@@ -145,31 +147,31 @@ impl<'a> Reader<'a> {
     /// The bytes left, not moving past them.
     #[inline]
     pub const fn remaining(&self) -> &'a [u8] {
-        self.rest
+        self.whole.split_at(self.at).1
     }
 
     /// The bytes left, moving past them all.
     #[inline]
     pub fn take_rest(&mut self) -> &'a [u8] {
-        core::mem::take(&mut self.rest)
+        let rest = self.remaining();
+        self.at = self.whole.len();
+        rest
     }
 
     /// Moves the next read to `at`, from the start of the bytes; at most their length.
     #[inline]
     pub fn seek(&mut self, at: usize) -> Result<(), Error> {
-        match self.whole.get(at..) {
-            Some(rest) => {
-                self.rest = rest;
-                Ok(())
-            }
-            None => Err(self.past(at)),
+        if at > self.whole.len() {
+            return Err(self.past(at));
         }
+        self.at = at;
+        Ok(())
     }
 
     /// Every byte was read; [`Wanted::End`] when some are left.
     #[inline]
     pub fn finish(&self) -> Result<(), Error> {
-        match self.rest.len() {
+        match self.left() {
             0 => Ok(()),
             left => Err(self.fail(Wanted::End { left })),
         }
@@ -178,9 +180,9 @@ impl<'a> Reader<'a> {
     /// The next `len` bytes.
     #[inline]
     pub fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
-        match self.rest.split_at_checked(len) {
-            Some((taken, rest)) => {
-                self.rest = rest;
+        match self.remaining().get(..len) {
+            Some(taken) => {
+                self.at += len;
                 Ok(taken)
             }
             None => Err(self.short(len)),
@@ -196,20 +198,21 @@ impl<'a> Reader<'a> {
     /// The next `N` bytes, as an array a caller can copy or read in place.
     #[inline]
     pub fn array<const N: usize>(&mut self) -> Result<&'a [u8; N], Error> {
-        match self.rest.split_first_chunk::<N>() {
-            Some((taken, rest)) => {
-                self.rest = rest;
-                Ok(taken)
-            }
-            None => Err(self.short(N)),
-        }
+        let Some(bytes) = self.remaining().get(..N) else {
+            return Err(self.short(N));
+        };
+        let Ok(array) = bytes.try_into() else {
+            return Err(self.short(N));
+        };
+        self.at += N;
+        Ok(array)
     }
 
     #[inline]
     pub fn u8(&mut self) -> Result<u8, Error> {
-        match self.rest.split_first() {
-            Some((&byte, rest)) => {
-                self.rest = rest;
+        match self.whole.get(self.at) {
+            Some(&byte) => {
+                self.at += 1;
                 Ok(byte)
             }
             None => Err(self.short(1)),
@@ -238,7 +241,7 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn i8(&mut self) -> Result<i8, Error> {
-        self.u8().map(u8::cast_signed)
+        self.u8().map(|byte| i8::from_ne_bytes([byte]))
     }
 
     #[inline]
@@ -289,7 +292,7 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes.
     #[inline]
     pub fn bytes_u32(&mut self) -> Result<&'a [u8], Error> {
-        let start = *self;
+        let start = self.at;
         let len = self.u32()?;
         self.prefixed(start, u64::from(len))
     }
@@ -297,7 +300,7 @@ impl<'a> Reader<'a> {
     /// A `u64` length, then that many bytes.
     #[inline]
     pub fn bytes_u64(&mut self) -> Result<&'a [u8], Error> {
-        let start = *self;
+        let start = self.at;
         let len = self.u64()?;
         self.prefixed(start, len)
     }
@@ -305,7 +308,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 length, then that many bytes.
     #[inline]
     pub fn bytes_uleb(&mut self) -> Result<&'a [u8], Error> {
-        let start = *self;
+        let start = self.at;
         let len = self.uleb()?;
         self.prefixed(start, len)
     }
@@ -313,7 +316,7 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u32(&mut self) -> Result<&'a str, Error> {
-        let start = *self;
+        let start = self.at;
         let bytes = self.bytes_u32()?;
         self.utf8(start, bytes)
     }
@@ -321,7 +324,7 @@ impl<'a> Reader<'a> {
     /// A `u64` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u64(&mut self) -> Result<&'a str, Error> {
-        let start = *self;
+        let start = self.at;
         let bytes = self.bytes_u64()?;
         self.utf8(start, bytes)
     }
@@ -329,7 +332,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_uleb(&mut self) -> Result<&'a str, Error> {
-        let start = *self;
+        let start = self.at;
         let bytes = self.bytes_uleb()?;
         self.utf8(start, bytes)
     }
@@ -337,13 +340,13 @@ impl<'a> Reader<'a> {
     /// The bytes up to the next NUL, moving past the NUL too.
     #[inline]
     pub fn cstr(&mut self) -> Result<&'a [u8], Error> {
-        match self.rest.iter().position(|&byte| byte == 0) {
+        let rest = self.remaining();
+        match rest.iter().position(|&byte| byte == 0) {
             Some(len) => {
-                let (taken, rest) = self.rest.split_at(len);
-                self.rest = rest.split_first().map_or(&[], |(_, tail)| tail);
-                Ok(taken)
+                self.at += len + 1;
+                Ok(rest.split_at(len).0)
             }
-            None => Err(self.fail(Wanted::Nul { left: self.rest.len() })),
+            None => Err(self.fail(Wanted::Nul { left: rest.len() })),
         }
     }
 
@@ -352,7 +355,7 @@ impl<'a> Reader<'a> {
     /// bytes that are not there.
     #[inline]
     pub fn count_u32(&mut self, each: usize) -> Result<usize, Error> {
-        let start = *self;
+        let start = self.at;
         let count = self.u32()?;
         self.counted(start, u64::from(count), each)
     }
@@ -360,7 +363,7 @@ impl<'a> Reader<'a> {
     /// A `u64` count, as [`Reader::count_u32`].
     #[inline]
     pub fn count_u64(&mut self, each: usize) -> Result<usize, Error> {
-        let start = *self;
+        let start = self.at;
         let count = self.u64()?;
         self.counted(start, count, each)
     }
@@ -368,7 +371,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 count, as [`Reader::count_u32`].
     #[inline]
     pub fn count_uleb(&mut self, each: usize) -> Result<usize, Error> {
-        let start = *self;
+        let start = self.at;
         let count = self.uleb()?;
         self.counted(start, count, each)
     }
@@ -378,34 +381,26 @@ impl<'a> Reader<'a> {
         &mut self,
         read: impl FnOnce(&[u8], &mut usize) -> Result<T, LebError>,
     ) -> Result<T, Error> {
-        let mut len = 0;
-        match read(self.rest, &mut len) {
-            Ok(value) => {
-                self.rest = self.rest.get(len..).unwrap_or(&[]);
-                Ok(value)
-            }
-            Err(error) => Err(self.fail(Wanted::Leb(error))),
-        }
+        read(self.whole, &mut self.at).map_err(|error| self.fail(Wanted::Leb(error)))
     }
 
     /// The `len` bytes after a length read from `start`; on an error, back at `start`.
     #[inline]
-    fn prefixed(&mut self, start: Reader<'a>, len: u64) -> Result<&'a [u8], Error> {
-        let taken = usize::try_from(len).ok().and_then(|len| self.rest.split_at_checked(len));
-        match taken {
-            Some((taken, rest)) => {
-                self.rest = rest;
-                Ok(taken)
-            }
-            None => {
-                let len = usize::try_from(len).unwrap_or(usize::MAX);
-                Err(self.reset(start, Wanted::Bytes { len, left: self.rest.len() }))
+    fn prefixed(&mut self, start: usize, len: u64) -> Result<&'a [u8], Error> {
+        let Ok(len) = usize::try_from(len) else {
+            return Err(self.reset(start, Wanted::Bytes { len: usize::MAX, left: self.left() }));
+        };
+        match self.take(len) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                self.at = start;
+                Err(error)
             }
         }
     }
 
     #[inline]
-    fn utf8(&mut self, start: Reader<'a>, bytes: &'a [u8]) -> Result<&'a str, Error> {
+    fn utf8(&mut self, start: usize, bytes: &'a [u8]) -> Result<&'a str, Error> {
         match core::str::from_utf8(bytes) {
             Ok(text) => Ok(text),
             Err(_) => Err(self.reset(start, Wanted::Utf8 { len: bytes.len() })),
@@ -413,19 +408,19 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn counted(&mut self, start: Reader<'a>, count: u64, each: usize) -> Result<usize, Error> {
-        if let Ok(n) = usize::try_from(count)
-            && n.checked_mul(each.max(1)).is_some_and(|need| need <= self.rest.len())
-        {
-            return Ok(n);
+    fn counted(&mut self, start: usize, count: u64, each: usize) -> Result<usize, Error> {
+        if let Ok(n) = usize::try_from(count) {
+            if n.checked_mul(each.max(1)).is_some_and(|need| need <= self.left()) {
+                return Ok(n);
+            }
         }
-        Err(self.reset(start, Wanted::Count { count, left: self.rest.len() }))
+        Err(self.reset(start, Wanted::Count { count, left: self.left() }))
     }
 
     #[cold]
     #[inline(never)]
     fn short(&self, len: usize) -> Error {
-        self.fail(Wanted::Bytes { len, left: self.rest.len() })
+        self.fail(Wanted::Bytes { len, left: self.left() })
     }
 
     #[cold]
@@ -439,9 +434,9 @@ impl<'a> Reader<'a> {
 
     #[cold]
     #[inline(never)]
-    fn reset(&mut self, start: Reader<'a>, wanted: Wanted) -> Error {
+    fn reset(&mut self, start: usize, wanted: Wanted) -> Error {
         let error = self.fail(wanted);
-        *self = start;
+        self.at = start;
         error
     }
 
@@ -451,269 +446,241 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Appends little-endian fields: what a [`Reader`] reads, written.
-pub trait Put {
-    fn put_u8(&mut self, value: u8);
-    fn put_u16(&mut self, value: u16);
-    fn put_u32(&mut self, value: u32);
-    fn put_u64(&mut self, value: u64);
-    fn put_u128(&mut self, value: u128);
-    fn put_i8(&mut self, value: i8);
-    fn put_i16(&mut self, value: i16);
-    fn put_i32(&mut self, value: i32);
-    fn put_i64(&mut self, value: i64);
-    /// An unsigned LEB128 ([`leb::write_u64_in`]).
-    fn put_uleb(&mut self, value: u64);
-    /// A signed LEB128 ([`leb::write_i64_in`]).
-    fn put_sleb(&mut self, value: i64);
-    /// `bytes` as they are, no length.
-    fn put_bytes(&mut self, bytes: &[u8]);
-    /// A `u32` length, then `bytes`. Panics past `u32::MAX` bytes: the format can't say so.
-    fn put_bytes_u32(&mut self, bytes: &[u8]);
-    /// A `u64` length, then `bytes`.
-    fn put_bytes_u64(&mut self, bytes: &[u8]);
-    /// An unsigned LEB128 length, then `bytes`.
-    fn put_bytes_uleb(&mut self, bytes: &[u8]);
-    /// `bytes`, then a NUL. Panics when `bytes` holds one: [`Reader::cstr`] would stop there.
-    fn put_cstr(&mut self, bytes: &[u8]);
-    /// Zeros up to the next multiple of `multiple` bytes (not 0) of what is written.
-    fn pad_to(&mut self, multiple: usize);
-    /// Writes `value` over the 4 bytes at `at`, written before: a length or an offset known
-    /// only once what follows it is. Panics past the end.
-    fn patch_u32(&mut self, at: usize, value: u32);
-    /// [`Put::patch_u32`] of 8 bytes.
-    fn patch_u64(&mut self, at: usize, value: u64);
+/// Why a cursor write failed. The buffer is unchanged on error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutError {
+    Length { len: usize },
+    EmbeddedNul { at: usize },
+    Padding { len: usize, multiple: usize },
+    Allocation(AllocFailure),
+    Patch { at: usize, width: usize },
 }
 
-/// [`Put`] for blaze's own `blaze_own::Vec<u8, A>`, the buffer in the caller's allocator that
-/// replaces `alloc`'s `Vec<u8>` (the bstd move): field for field, the same bytes.
-impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
+/// Appends little-endian fields: what a [`Reader`] reads, written.
+pub trait Put {
+    fn put_u8(&mut self, value: u8) using alloc: Alloc<'_>;
+    fn put_u16(&mut self, value: u16) using alloc: Alloc<'_>;
+    fn put_u32(&mut self, value: u32) using alloc: Alloc<'_>;
+    fn put_u64(&mut self, value: u64) using alloc: Alloc<'_>;
+    fn put_u128(&mut self, value: u128) using alloc: Alloc<'_>;
+    fn put_i8(&mut self, value: i8) using alloc: Alloc<'_>;
+    fn put_i16(&mut self, value: i16) using alloc: Alloc<'_>;
+    fn put_i32(&mut self, value: i32) using alloc: Alloc<'_>;
+    fn put_i64(&mut self, value: i64) using alloc: Alloc<'_>;
+    /// An unsigned LEB128 ([`leb::write_u64_in`]).
+    fn put_uleb(&mut self, value: u64) using alloc: Alloc<'_>;
+    /// A signed LEB128 ([`leb::write_i64_in`]).
+    fn put_sleb(&mut self, value: i64) using alloc: Alloc<'_>;
+    /// `bytes` as they are, no length.
+    fn put_bytes(&mut self, bytes: &[u8]) using alloc: Alloc<'_>;
+    /// A `u32` length, then `bytes`. Leaves the output unchanged on error.
+    fn put_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_>;
+    /// A `u64` length, then `bytes`.
+    fn put_bytes_u64(&mut self, bytes: &[u8]) using alloc: Alloc<'_>;
+    /// An unsigned LEB128 length, then `bytes`.
+    fn put_bytes_uleb(&mut self, bytes: &[u8]) using alloc: Alloc<'_>;
+    /// `bytes`, then a NUL. Leaves the output unchanged on error.
+    fn put_cstr(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_>;
+    /// Zeros up to the next multiple of `multiple` bytes (not 0) of what is written.
+    fn pad_to(&mut self, multiple: usize) -> Result<(), PutError> using alloc: Alloc<'_>;
+    /// Writes `value` over the 4 bytes at `at`, written before: a length or an offset known
+    /// only once what follows it is. Leaves the output unchanged past the end.
+    fn patch_u32(&mut self, at: usize, value: u32) -> Result<(), PutError>;
+    /// [`Put::patch_u32`] of 8 bytes.
+    fn patch_u64(&mut self, at: usize, value: u64) -> Result<(), PutError>;
+}
+
+/// Growth uses the same capability as the caller uses for teardown.
+impl Put for Vec<u8> {
     #[inline]
-    fn put_u8(&mut self, value: u8) {
+    fn put_u8(&mut self, value: u8) using alloc: Alloc<'_> {
         self.push(value);
     }
 
     #[inline]
-    fn put_u16(&mut self, value: u16) {
+    fn put_u16(&mut self, value: u16) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_u32(&mut self, value: u32) {
+    fn put_u32(&mut self, value: u32) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_u64(&mut self, value: u64) {
+    fn put_u64(&mut self, value: u64) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_u128(&mut self, value: u128) {
+    fn put_u128(&mut self, value: u128) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_i8(&mut self, value: i8) {
-        self.push(value.cast_unsigned());
+    fn put_i8(&mut self, value: i8) using alloc: Alloc<'_> {
+        self.extend_from_slice(&value.to_ne_bytes());
     }
 
     #[inline]
-    fn put_i16(&mut self, value: i16) {
+    fn put_i16(&mut self, value: i16) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_i32(&mut self, value: i32) {
+    fn put_i32(&mut self, value: i32) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_i64(&mut self, value: i64) {
+    fn put_i64(&mut self, value: i64) using alloc: Alloc<'_> {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
-    fn put_uleb(&mut self, value: u64) {
+    fn put_uleb(&mut self, value: u64) using alloc: Alloc<'_> {
         leb::write_u64_in(self, value);
     }
 
     #[inline]
-    fn put_sleb(&mut self, value: i64) {
+    fn put_sleb(&mut self, value: i64) using alloc: Alloc<'_> {
         leb::write_i64_in(self, value);
     }
 
     #[inline]
-    fn put_bytes(&mut self, bytes: &[u8]) {
+    fn put_bytes(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         self.extend_from_slice(bytes);
     }
 
     #[inline]
-    fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len());
-        assert!(len.is_ok(), "at most u32::MAX bytes behind a u32 length");
-        if let Ok(len) = len {
-            self.put_u32(len);
-            self.extend_from_slice(bytes);
-        }
+    fn put_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_> {
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return Err(PutError::Length { len: bytes.len() });
+        };
+        let need = bytes.len().checked_add(size_of::<u32>())
+            .ok_or(PutError::Length { len: bytes.len() })?;
+        self.try_reserve(need).map_err(PutError::Allocation)?;
+        self.put_u32(len);
+        self.put_bytes(bytes);
+        Ok(())
     }
 
     #[inline]
-    fn put_bytes_u64(&mut self, bytes: &[u8]) {
+    fn put_bytes_u64(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         self.put_u64(crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
     }
 
     #[inline]
-    fn put_bytes_uleb(&mut self, bytes: &[u8]) {
+    fn put_bytes_uleb(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         leb::write_u64_in(self, crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
     }
 
     #[inline]
-    fn put_cstr(&mut self, bytes: &[u8]) {
-        assert!(!bytes.contains(&0), "a C string holding a NUL");
-        self.extend_from_slice(bytes);
-        self.push(0);
+    fn put_cstr(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_> {
+        if let Some(at) = bytes.iter().position(|&byte| byte == 0) {
+            return Err(PutError::EmbeddedNul { at });
+        }
+        let need = bytes.len().checked_add(1).ok_or(PutError::Length { len: bytes.len() })?;
+        self.try_reserve(need).map_err(PutError::Allocation)?;
+        self.put_bytes(bytes);
+        self.put_u8(0);
+        Ok(())
     }
 
     #[inline]
-    fn pad_to(&mut self, multiple: usize) {
-        self.resize(self.len().next_multiple_of(multiple), 0);
+    fn pad_to(&mut self, multiple: usize) -> Result<(), PutError> using alloc: Alloc<'_> {
+        let len = self.len();
+        let error = PutError::Padding { len, multiple };
+        let end = crate::writer::padded_len(len, multiple).ok_or(error)?;
+        self.try_reserve(end - len).map_err(PutError::Allocation)?;
+        self.resize(end, 0);
+        Ok(())
     }
 
     #[inline]
-    fn patch_u32(&mut self, at: usize, value: u32) {
+    fn patch_u32(&mut self, at: usize, value: u32) -> Result<(), PutError> {
         let dst = at.checked_add(4).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u32 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        let bytes = value.to_le_bytes();
+        let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
+        slot.copy_from_slice(&bytes);
+        Ok(())
     }
 
     #[inline]
-    fn patch_u64(&mut self, at: usize, value: u64) {
+    fn patch_u64(&mut self, at: usize, value: u64) -> Result<(), PutError> {
         let dst = at.checked_add(8).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u64 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        let bytes = value.to_le_bytes();
+        let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
+        slot.copy_from_slice(&bytes);
+        Ok(())
     }
 }
 
-/// DEPRECATED (the `alloc` feature): [`Put`] for `alloc`'s `Vec<u8>`, on the global heap, until
-/// its callers hold a `blaze_own::Vec<u8, A>`.
-#[cfg(feature = "alloc")]
-impl Put for alloc::vec::Vec<u8> {
-    #[inline]
-    fn put_u8(&mut self, value: u8) {
-        self.push(value);
-    }
+#[cfg(test)]
+#[test]
+fn failed_reads_restore_the_offset_and_remaining_bytes() {
+    let mut reader = Reader::new(b"x\0\x02\x80");
+    assert_eq!(reader.cstr(), Ok(&b"x"[..]));
+    assert_eq!(
+        reader.bytes_uleb(),
+        Err(Error { at: 3, wanted: Wanted::Bytes { len: 2, left: 1 } }),
+    );
+    assert_eq!(reader.at(), 2);
+    assert_eq!(reader.uleb(), Ok(2));
+    assert_eq!(reader.uleb(), Err(Error { at: 3, wanted: Wanted::Leb(LebError::Truncated) }));
+    assert_eq!(reader.take_rest(), &b"\x80"[..]);
+    assert!(reader.is_done());
+    assert_eq!(reader.seek(2), Ok(()));
+    assert!(reader.seek(usize::MAX).is_err());
+    assert_eq!(reader.remaining(), &b"\x02\x80"[..]);
+}
 
-    #[inline]
-    fn put_u16(&mut self, value: u16) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
+#[cfg(test)]
+#[test]
+fn allocation_refusal_keeps_complete_fields_only() {
+    use blaze_own::{Erased, Inline};
 
-    #[inline]
-    fn put_u32(&mut self, value: u32) {
-        self.extend_from_slice(&value.to_le_bytes());
+    let inline = Inline::<64>::new();
+    let erased = Erased::new(&inline);
+    with alloc = erased.handle() {
+        let mut bytes = Vec::<u8>::new();
+        assert_eq!(bytes.try_reserve(64), Ok(()));
+        bytes.put_u8(42);
+        assert!(matches!(
+            bytes.put_bytes_u32(&[1; 64]),
+            Err(PutError::Allocation(AllocFailure::Refused { .. }))
+        ));
+        assert_eq!(bytes.as_slice(), &[42]);
+        assert!(matches!(
+            bytes.put_cstr(&[1; 63]),
+            Err(PutError::Allocation(AllocFailure::Refused { .. }))
+        ));
+        assert_eq!(bytes.as_slice(), &[42]);
     }
+}
 
-    #[inline]
-    fn put_u64(&mut self, value: u64) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
+#[cfg(test)]
+#[test]
+fn capability_writes_round_trip_and_failed_padding_keeps_the_bytes() {
+    use blaze_own::{Erased, Inline};
 
-    #[inline]
-    fn put_u128(&mut self, value: u128) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    #[inline]
-    fn put_i8(&mut self, value: i8) {
-        self.push(value.cast_unsigned());
-    }
-
-    #[inline]
-    fn put_i16(&mut self, value: i16) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    #[inline]
-    fn put_i32(&mut self, value: i32) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    #[inline]
-    fn put_i64(&mut self, value: i64) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    #[inline]
-    fn put_uleb(&mut self, value: u64) {
-        leb::write_u64(self, value);
-    }
-
-    #[inline]
-    fn put_sleb(&mut self, value: i64) {
-        leb::write_i64(self, value);
-    }
-
-    #[inline]
-    fn put_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-
-    #[inline]
-    fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len());
-        assert!(len.is_ok(), "at most u32::MAX bytes behind a u32 length");
-        if let Ok(len) = len {
-            self.put_u32(len);
-            self.extend_from_slice(bytes);
-        }
-    }
-
-    #[inline]
-    fn put_bytes_u64(&mut self, bytes: &[u8]) {
-        self.put_u64(crate::derive_record::usize_to_u64(bytes.len()));
-        self.extend_from_slice(bytes);
-    }
-
-    #[inline]
-    fn put_bytes_uleb(&mut self, bytes: &[u8]) {
-        leb::write_u64(self, crate::derive_record::usize_to_u64(bytes.len()));
-        self.extend_from_slice(bytes);
-    }
-
-    #[inline]
-    fn put_cstr(&mut self, bytes: &[u8]) {
-        assert!(!bytes.contains(&0), "a C string holding a NUL");
-        self.extend_from_slice(bytes);
-        self.push(0);
-    }
-
-    #[inline]
-    fn pad_to(&mut self, multiple: usize) {
-        self.resize(self.len().next_multiple_of(multiple), 0);
-    }
-
-    #[inline]
-    fn patch_u32(&mut self, at: usize, value: u32) {
-        let dst = at.checked_add(4).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u32 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
-    }
-
-    #[inline]
-    fn patch_u64(&mut self, at: usize, value: u64) {
-        let dst = at.checked_add(8).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u64 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+    let inline = Inline::<64>::new();
+    let erased = Erased::new(&inline);
+    with alloc = erased.handle() {
+        let mut bytes = Vec::<u8>::new();
+        bytes.put_uleb(u64::MAX);
+        bytes.put_sleb(i64::MIN);
+        assert_eq!(bytes.put_bytes_u32(b"abc"), Ok(()));
+        assert!(matches!(
+            bytes.pad_to(128),
+            Err(PutError::Allocation(AllocFailure::Refused { .. }))
+        ));
+        let mut reader = Reader::new(bytes.as_slice());
+        assert_eq!(reader.uleb(), Ok(u64::MAX));
+        assert_eq!(reader.sleb(), Ok(i64::MIN));
+        assert_eq!(reader.bytes_u32(), Ok(&b"abc"[..]));
+        assert_eq!(reader.finish(), Ok(()));
     }
 }

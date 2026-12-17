@@ -19,6 +19,8 @@
 //!   zero-allocation encoder unifying compute `dispatch`, `draw_indirect`, `kick_meshlets`,
 //!   split timeline signals, and TDR-safe bounded `spawn_wave`.
 
+use bstd::int::Int;
+use bstd::safety::{Align, SliceSafeExt};
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -34,25 +36,27 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 ///
 /// # Safety
 ///
-/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and `Self` has no padding.
+/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and every byte of every value
+/// must be initialized, including after moves and copies. This excludes padding, `MaybeUninit`,
+/// references, pointers, enums, `bool`, `char`, and nonzero integers. All fields must be Pod.
 pub unsafe trait Pod: Copy + 'static {
     /// Views `self` as its exact byte representation (zero copy, no uninitialized padding).
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        let ptr = (&raw const *self).cast::<u8>();
+        let ptr = core::ptr::from_ref(self).cast::<u8>();
         let len = size_of::<Self>();
-        // SAFETY: `Self: Pod` has no padding, so all `size_of::<Self>()` bytes starting at `ptr`
-        // are initialized and valid for reading for the lifetime of `&self`.
+        // SAFETY: The reference supplies non-null storage even for a ZST.
+        // Pod has no padding, so its full extent is readable for this borrow.
         unsafe { core::slice::from_raw_parts(ptr, len) }
     }
 
     /// Views `self` as a mutable byte slice.
     #[inline]
     fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = (&raw mut *self).cast::<u8>();
+        let ptr = core::ptr::from_mut(self).cast::<u8>();
         let len = size_of::<Self>();
-        // SAFETY: `Self: Pod` accepts every bit pattern and has no padding, so mutating any byte
-        // within `size_of::<Self>()` preserves validity of `Self`.
+        // SAFETY: The exclusive reference supplies non-null storage even for a ZST.
+        // Pod initializes all bytes and every replacement bit pattern is valid.
         unsafe { core::slice::from_raw_parts_mut(ptr, len) }
     }
 
@@ -64,7 +68,7 @@ pub unsafe trait Pod: Copy + 'static {
             return None;
         }
         let ptr = bytes.as_ptr().cast::<Self>();
-        if !ptr.is_aligned() {
+        if !Align::new(align_of::<Self>())?.is_aligned(ptr.addr()) {
             return None;
         }
         // SAFETY: `bytes.len() == size_of::<Self>()`, `ptr` is aligned to `align_of::<Self>()`,
@@ -84,15 +88,21 @@ pub unsafe trait Pod: Copy + 'static {
     }
 }
 
-macro_rules! impl_pod_prim {
-    ($($t:ty),+) => {$(
-        // SAFETY: Plain numeric primitive or transparent/packed ABI wrapper with no padding and
-        // every bit pattern valid.
-        unsafe impl Pod for $t {}
-    )+};
-}
-
-impl_pod_prim!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64, GpuAddr, TexId, TexDesc256);
+// SAFETY: These numeric primitives have no padding and accept every bit pattern.
+unsafe impl Pod for u8 {}
+unsafe impl Pod for i8 {}
+unsafe impl Pod for u16 {}
+unsafe impl Pod for i16 {}
+unsafe impl Pod for u32 {}
+unsafe impl Pod for i32 {}
+unsafe impl Pod for u64 {}
+unsafe impl Pod for i64 {}
+unsafe impl Pod for u128 {}
+unsafe impl Pod for i128 {}
+unsafe impl Pod for usize {}
+unsafe impl Pod for isize {}
+unsafe impl Pod for f32 {}
+unsafe impl Pod for f64 {}
 
 // SAFETY: An array of `Pod` has no padding between its elements and every bit pattern is valid.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
@@ -105,6 +115,9 @@ unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GpuAddr(pub u64);
+
+// SAFETY: Transparent over a Pod u64.
+unsafe impl Pod for GpuAddr {}
 
 impl GpuAddr {
     /// The null GPU address (`0`).
@@ -227,6 +240,12 @@ pub enum FrameAllocError {
     AddressOverflow,
 }
 
+impl From<core::num::TryFromIntError> for FrameAllocError {
+    fn from(_overflow: core::num::TryFromIntError) -> Self {
+        Self::AddressOverflow
+    }
+}
+
 impl FrameAllocError {
     /// Static diagnostic label without `core::fmt`.
     pub const fn describe(&self) -> &'static str {
@@ -239,6 +258,13 @@ impl FrameAllocError {
     }
 }
 
+// A live frame cannot retain a mutable slice while a command accesses its bytes. Keep
+// the buffer itself borrowed and map only for individual host operations.
+enum FrameStorage<'frame> {
+    Slice(&'frame mut [u8]),
+    Metal(&'frame mut crate::metal::MetalBuffer),
+}
+
 /// Deterministic per-frame bump allocator over caller-owned memory paired with its GPU base
 /// virtual address.
 ///
@@ -246,7 +272,7 @@ impl FrameAllocError {
 /// whole when the allocator (and every [`RootPtr`] referencing `'frame`) goes out of scope at
 /// frame end — zero heap allocations, zero per-object frees.
 pub struct GpuFrameAlloc<'frame> {
-    storage: &'frame mut [u8],
+    storage: FrameStorage<'frame>,
     base_gpu_addr: GpuAddr,
     cursor: usize,
 }
@@ -258,7 +284,30 @@ impl<'frame> GpuFrameAlloc<'frame> {
     /// Creates a new frame bump allocator over `storage` mapped at `base_gpu_addr` on the GPU.
     #[inline]
     pub fn new(storage: &'frame mut [u8], base_gpu_addr: GpuAddr) -> Self {
-        Self { storage, base_gpu_addr, cursor: 0 }
+        Self { storage: FrameStorage::Slice(storage), base_gpu_addr, cursor: 0 }
+    }
+
+    pub(crate) fn from_metal(
+        buffer: &'frame mut crate::metal::MetalBuffer,
+    ) -> Result<Self, crate::error::SiliconError> {
+        // Validate the mapping before handing out an infallible frame view.
+        // The exclusive borrow prevents new async leases until the frame ends.
+        buffer.try_as_mut_slice::<u8>()?;
+        Ok(Self { base_gpu_addr: buffer.gpu_addr(), storage: FrameStorage::Metal(buffer), cursor: 0 })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_buffer(&self) -> Option<&crate::metal::MetalBuffer> {
+        match &self.storage {
+            FrameStorage::Slice(_) => None,
+            FrameStorage::Metal(buffer) => Some(buffer),
+        }
+    }
+
+    pub(crate) fn reclaim_for_gpu(&mut self) {
+        if let FrameStorage::Metal(buffer) = &mut self.storage {
+            buffer.reclaim_for_gpu();
+        }
     }
 
     /// Base virtual GPU address of byte `0` of the backing slice.
@@ -276,22 +325,28 @@ impl<'frame> GpuFrameAlloc<'frame> {
     /// Total byte capacity of the backing slice.
     #[inline]
     pub const fn capacity(&self) -> usize {
-        self.storage.len()
+        match &self.storage {
+            FrameStorage::Slice(bytes) => bytes.len(),
+            FrameStorage::Metal(buffer) => buffer.len_bytes(),
+        }
     }
 
     /// Remaining unallocated bytes in the backing slice.
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.storage.len() - self.cursor
+        self.capacity() - self.cursor
     }
 
     /// Slice of all bytes written so far in this frame.
     #[inline]
     pub fn written_bytes(&self) -> &[u8] {
-        match self.storage.get(..self.cursor) {
-            Some(s) => s,
-            None => self.storage,
-        }
+        let bytes: &[u8] = match &self.storage {
+            FrameStorage::Slice(bytes) => bytes,
+            FrameStorage::Metal(buffer) => buffer.as_slice(),
+        };
+        // Only successful writes advance the cursor. Metal frame ownership
+        // excludes async submission and the mapping length cannot change.
+        bytes.get(..self.cursor).unwrap_or_default()
     }
 
     /// Bump-allocates a [`Pod`] root struct from its raw bytes at the requested power-of-two
@@ -299,25 +354,23 @@ impl<'frame> GpuFrameAlloc<'frame> {
     ///
     /// Alignment is computed against the actual GPU virtual address (`base_gpu_addr + cursor`)
     /// so the resulting [`GpuAddr`] is guaranteed aligned even if `base_gpu_addr` is not a
-    /// multiple of `align`. Padding bytes are deterministically zeroed.
+    /// multiple of `align`. Padding bytes are deterministically zeroed. A zero-sized root
+    /// reserves one zero byte so its binding lies inside the used frame even when allocated last.
     pub fn alloc_aligned<T: Pod>(
         &mut self,
         align: usize,
         value_bytes: &[u8],
     ) -> Result<RootPtr<'frame, T>, FrameAllocError> {
-        if !align.is_power_of_two() {
-            return Err(FrameAllocError::InvalidAlignment { align });
-        }
+        let requested = Align::new(align).ok_or(FrameAllocError::InvalidAlignment { align })?;
         let size = size_of::<T>();
         if value_bytes.len() != size {
             return Err(FrameAllocError::SizeMismatch { expected: size, actual: value_bytes.len() });
         }
+        let root_bytes: &[u8] = if size == 0 { &[0] } else { value_bytes };
 
-        let effective_align = align.max(align_of::<T>());
-        let cursor_u64 =
-            u64::try_from(self.cursor).map_err(|_| FrameAllocError::AddressOverflow)?;
-        let align_u64 =
-            u64::try_from(effective_align).map_err(|_| FrameAllocError::AddressOverflow)?;
+        let effective_align = requested.get().max(align_of::<T>());
+        let cursor_u64 = self.cursor.widen_to::<u64>();
+        let align_u64 = effective_align.widen_to::<u64>();
         let cur_gpu = self
             .base_gpu_addr
             .checked_add(cursor_u64)
@@ -328,11 +381,10 @@ impl<'frame> GpuFrameAlloc<'frame> {
             .checked_add(mask)
             .ok_or(FrameAllocError::AddressOverflow)?
             & !mask;
-        let pad = usize::try_from(aligned_gpu - cur_gpu.0)
-            .map_err(|_| FrameAllocError::AddressOverflow)?;
+        let pad = usize::try_from(aligned_gpu - cur_gpu.0)?;
 
         let available = self.remaining();
-        let total = pad.checked_add(size).ok_or(FrameAllocError::OutOfMemory {
+        let total = pad.checked_add(root_bytes.len()).ok_or(FrameAllocError::OutOfMemory {
             requested: usize::MAX,
             available,
         })?;
@@ -340,21 +392,26 @@ impl<'frame> GpuFrameAlloc<'frame> {
             requested: total,
             available,
         })?;
-        if end > self.storage.len() {
+        if end > self.capacity() {
             return Err(FrameAllocError::OutOfMemory { requested: total, available });
         }
 
-        let start = self.cursor + pad;
-        if pad > 0
-            && let Some(pad_slice) = self.storage.get_mut(self.cursor..start)
-        {
-            pad_slice.fill(0);
-        }
-        let dst = self
-            .storage
-            .get_mut(start..end)
+        // Checking the aligned start alone misses roots spanning the end of GPU VA space.
+        let last = (root_bytes.len() - 1).widen_to::<u64>();
+        aligned_gpu.checked_add(last).ok_or(FrameAllocError::AddressOverflow)?;
+        let bytes: &mut [u8] = match &mut self.storage {
+            FrameStorage::Slice(bytes) => bytes,
+            FrameStorage::Metal(buffer) => buffer.as_mut_slice(),
+        };
+        let (padding, root) = bytes
+            .try_subslice_mut(self.cursor, end)
+            .and_then(|region| region.try_split_mut(pad))
             .ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
-        dst.copy_from_slice(value_bytes);
+        root.try_copy_from(root_bytes).map_err(|len| FrameAllocError::SizeMismatch {
+            expected: len.expected,
+            actual: len.actual,
+        })?;
+        padding.fill(0);
         self.cursor = end;
 
         Ok(RootPtr::from_addr(GpuAddr(aligned_gpu)))
@@ -391,6 +448,9 @@ impl<'frame> GpuFrameAlloc<'frame> {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TexId(pub u32);
 
+// SAFETY: Transparent over a Pod u32, including the invalid descriptor sentinel.
+unsafe impl Pod for TexId {}
+
 impl TexId {
     /// Sentinel invalid descriptor index.
     pub const INVALID: Self = Self(u32::MAX);
@@ -407,6 +467,16 @@ impl TexId {
         self.0
     }
 
+    fn slot(self) -> Option<usize> {
+        if self == Self::INVALID {
+            return None;
+        }
+        match usize::try_from(self.0) {
+            Ok(index) => Some(index),
+            Err(_) => None,
+        }
+    }
+
     /// Advances this index by `delta` slots (e.g. `tex_base.offset(1)`), returning `None` on
     /// 32-bit overflow.
     #[inline]
@@ -419,10 +489,10 @@ impl TexId {
 
     /// Advances this index by `delta` slots (e.g. `tex_base.offset(0/1/2)`).
     ///
-    /// Wraps/traps on overflow in debug builds; prefer [`Self::checked_offset`] for fallible sums.
+    /// Returns [`Self::INVALID`] on overflow instead of wrapping to an unrelated slot.
     #[inline]
     pub const fn offset(self, delta: u32) -> Self {
-        Self(self.0 + delta)
+        Self(self.0.saturating_add(delta))
     }
 }
 
@@ -431,7 +501,11 @@ impl TexId {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TexDesc256(pub [u8; 32]);
 
-const _: () = assert!(size_of::<TexDesc256>() == 32 && align_of::<TexDesc256>() == 32);
+// SAFETY: The 32 bytes of Pod data fill the entire aligned object as asserted below.
+unsafe impl Pod for TexDesc256 {}
+
+const _: [(); 32] = [(); size_of::<TexDesc256>()];
+const _: [(); 32] = [(); align_of::<TexDesc256>()];
 
 impl TexDesc256 {
     /// Byte stride of one descriptor in the GPU heap.
@@ -470,14 +544,6 @@ pub struct DescriptorHeap<'a> {
     gpu_base: GpuAddr,
 }
 
-#[inline]
-fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    let lo = usize::from(u16::from_le_bytes([b0, b1]));
-    let hi = usize::from(u16::from_le_bytes([b2, b3]));
-    lo | (hi << 16)
-}
-
 impl<'a> DescriptorHeap<'a> {
     /// Wraps a caller-owned descriptor array mapped at `gpu_base` on the GPU.
     #[inline]
@@ -501,7 +567,7 @@ impl<'a> DescriptorHeap<'a> {
     #[inline]
     pub fn write(&mut self, id: TexId, desc: TexDesc256) -> Result<(), HeapOutOfBounds> {
         let capacity = self.slots.len();
-        let idx = u32_to_usize(id.0);
+        let idx = id.slot().ok_or(HeapOutOfBounds { id, capacity })?;
         let slot = self.slots.get_mut(idx).ok_or(HeapOutOfBounds { id, capacity })?;
         *slot = desc;
         Ok(())
@@ -510,18 +576,21 @@ impl<'a> DescriptorHeap<'a> {
     /// Reads the descriptor stored at slot `id`, or `None` if out of bounds.
     #[inline]
     pub fn read(&self, id: TexId) -> Option<&TexDesc256> {
-        self.slots.get(u32_to_usize(id.0))
+        self.slots.get(id.slot()?)
     }
 
     /// Computes the GPU virtual address of slot `id` (`gpu_base + id * 32`), or `None` if out
-    /// of bounds or on 64-bit address overflow.
+    /// of bounds, on a misaligned GPU base or on 64-bit address overflow.
     #[inline]
     pub fn gpu_addr_of(&self, id: TexId) -> Option<GpuAddr> {
-        if u32_to_usize(id.0) >= self.slots.len() {
+        self.read(id)?;
+        if !self.gpu_base.is_aligned(TexDesc256::SIZE_U64) {
             return None;
         }
         let byte_offset = u64::from(id.0).checked_mul(TexDesc256::SIZE_U64)?;
-        self.gpu_base.checked_add(byte_offset)
+        let start = self.gpu_base.checked_add(byte_offset)?;
+        start.checked_add(TexDesc256::SIZE_U64 - 1)?;
+        Some(start)
     }
 
     /// Views all slots in the heap as a read-only slice.
@@ -529,6 +598,21 @@ impl<'a> DescriptorHeap<'a> {
     pub fn as_slice(&self) -> &[TexDesc256] {
         self.slots
     }
+}
+
+#[test]
+fn gpu_allocations_require_addressable_last_byte() {
+    let mut storage = [0xa5; 4];
+    let mut frame = GpuFrameAlloc::new(&mut storage, GpuAddr::new(u64::MAX - 2));
+    assert!(matches!(
+        frame.alloc_with_align(1, &[0u8; 4]),
+        Err(FrameAllocError::AddressOverflow)
+    ));
+    assert_eq!(frame.used(), 0);
+    assert!(frame.alloc_with_align(1, &[0u8; 3]).is_ok());
+    let mut slots = [TexDesc256::ZERO];
+    let heap = DescriptorHeap::new(&mut slots, GpuAddr::new(u64::MAX - 30));
+    assert!(heap.gpu_addr_of(TexId::new(0)).is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +1009,7 @@ impl HazardTracker {
 
         let mut before = StageFlags::NONE;
         let mut hazards = HazardFlags::NONE;
+        let mut host_read = false;
 
         for &read in reads {
             match read {
@@ -943,34 +1028,18 @@ impl HazardTracker {
                 StageReadKind::DepthTarget => {
                     self.drain_domain(StageWriteKind::DepthTarget, &mut before, &mut hazards);
                 }
-                StageReadKind::HostRead => {
-                    let mut any_host = false;
-                    let all_kinds = [
-                        StageWriteKind::ComputeBuffer,
-                        StageWriteKind::IndirectArgs,
-                        StageWriteKind::DescriptorHeap,
-                        StageWriteKind::ColorTarget,
-                        StageWriteKind::DepthTarget,
-                    ];
-                    for kind in all_kinds {
-                        let writers = self.pending_for(kind);
-                        if !writers.is_empty() {
-                            before |= writers;
-                            if matches!(
-                                kind,
-                                StageWriteKind::ColorTarget | StageWriteKind::DepthTarget
-                            ) {
-                                hazards |= kind.read_hazard();
-                            }
-                            *self.slot_mut(kind) = StageFlags::NONE;
-                            any_host = true;
-                        }
-                    }
-                    if any_host {
-                        hazards |= HazardFlags::HOST_READ;
-                    }
-                }
+                StageReadKind::HostRead => host_read = true,
             }
+        }
+
+        // Host readback covers every domain. Drain it last so it cannot hide
+        // descriptor/indirect invalidations or lose HOST_READ to an earlier drain.
+        if host_read {
+            before |= self.compute_buffer | self.indirect_args | self.descriptor_heap;
+            self.drain_domain(StageWriteKind::ColorTarget, &mut before, &mut hazards);
+            self.drain_domain(StageWriteKind::DepthTarget, &mut before, &mut hazards);
+            self.clear();
+            hazards |= HazardFlags::HOST_READ;
         }
 
         if before.is_empty() {
@@ -1104,10 +1173,8 @@ impl ThinRasterDesc {
     /// Convenience constructor for a single color target plus optional depth target.
     #[inline]
     pub const fn single_color(color: PixelFormat, depth_format: Option<DepthFormat>) -> Self {
-        let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
-        color_formats[0] = Some(color);
         Self {
-            color_formats,
+            color_formats: [Some(color), None, None, None, None, None, None, None],
             color_count: 1,
             depth_format,
             msaa_samples: 1,
@@ -1653,7 +1720,7 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
         root: RootPtr<'frame, T>,
         groups: [u32; 3],
     ) -> Result<(), CmdError> {
-        if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
+        if groups.contains(&0) {
             return Err(CmdError::ZeroDispatchGrid { groups });
         }
         if root.is_null() {

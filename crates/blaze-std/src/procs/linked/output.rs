@@ -48,10 +48,6 @@ pub const SLICE: Duration = Duration::from_millis(2);
 /// The span a wait of [`Spawner::output`] is named by in a [`Stopped`].
 const OUTPUT_SPAN: &str = "bstd::procs output";
 
-/// `SIGKILL`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const SIGKILL: i32 = 9;
-
 /// What becomes of one of the child's standard output and error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Collect {
@@ -340,12 +336,12 @@ impl<'a> OutputSpec<'a> {
         }
         let mut at = 0usize;
         while let Some(arg) = opts.args.get(at) {
-            no_nul(arg.as_bytes(), Part::Arg(at as u32)).map_err(refuse)?;
+            no_nul(arg.as_bytes(), Part::Arg(u32::try_from(at).unwrap_or(u32::MAX))).map_err(refuse)?;
             at = at.wrapping_add(1);
         }
         let mut at = 0usize;
         while let Some((name, value)) = opts.env.get(at) {
-            let idx = at as u32;
+            let idx = u32::try_from(at).unwrap_or(u32::MAX);
             let name = name.as_bytes();
             if name.is_empty() {
                 return Err(refuse(part(Part::EnvName(idx), PartFault::Empty)));
@@ -520,7 +516,7 @@ impl<P: Planted<CollectPlant>> Collector<P> {
         let [_, err_open] = self.open;
         self.turn = match (stream, err_open) {
             (OutStream::Stdout, true) => 1,
-            _ => 2,
+            (OutStream::Stdout, false) | (OutStream::Stderr, _) => 2,
         };
     }
 
@@ -591,27 +587,6 @@ impl<P: Planted<CollectPlant>> Collector<P> {
     }
 }
 
-/// `SIGKILL` to the group `group` of a child already reaped. A group already gone (`ESRCH`; on
-/// macOS also `EPERM` for a group whose members all ended) is the end the kill asks for; any
-/// other answer is named, with its errno.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn kill_reaped_group(group: i32) -> Result<(), RunError> {
-    #[cfg(target_os = "macos")]
-    let killed = blaze_sys::seatbelt::kill_group(group, SIGKILL);
-    #[cfg(target_os = "linux")]
-    let killed = blaze_sys::linux::kill_group(group, SIGKILL as u32);
-    match killed {
-        Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
-        #[cfg(target_os = "macos")]
-        Err(blaze_sys::Errno::Perm) => Ok(()),
-        Err(errno) => Err(RunError {
-            step: super::run::RunStep::Kill,
-            proc: Some(crate::procs::ProcId(group as u32)),
-            fault: super::run::RunFault::Host { what: "killpg (what the ended child left in its group)", os: i32::from(errno.raw()) },
-        }),
-    }
-}
-
 impl Spawner {
     /// `spec` run to its end: started linked ([`Spawner::start`]), its kept streams read until
     /// closed into `alloc`, its end waited for, all by `cx`'s deadline. How it ended and what it
@@ -666,7 +641,6 @@ impl Spawner {
         plant: P,
     ) -> Result<Collected, OutputFault> using alloc: Alloc<'_> {
         let Started { child, pipes: Pipes { stdout, stderr } } = started;
-        let group = child.id().0 as i32;
         let task = cx.deadline();
         let mut core = Collector::new(spec.stdout, spec.stderr, spec.own_group, plant);
         let mut kept = LinearGuard::new((Vec::new(), Vec::new()), |streams| streams.drop_with(alloc));
@@ -721,10 +695,8 @@ impl Spawner {
                     }
                 }
                 Step::KillGroup => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    kill_reaped_group(group).map_err(OutputFault::Run)?;
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    let _ = group;
+                    // Run::wait already killed the group before reaping its leader.
+                    // Its numeric id could now identify an unrelated group.
                     core.killed();
                 }
                 Step::Done(exit) => {
@@ -741,7 +713,7 @@ fn texts<'p>(out: &mut Vec<&'p str>, parts: &[&'p OsStr]) -> Result<(), OutputFa
     out.try_reserve(parts.len())
         .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: parts.len() * size_of::<&str>() }))?;
     for (at, arg) in parts.iter().enumerate() {
-        out.push(text(arg, Part::Arg(at as u32))?);
+        out.push(text(arg, Part::Arg(u32::try_from(at).unwrap_or(u32::MAX)))?);
     }
     Ok(())
 }
@@ -753,7 +725,7 @@ using alloc: Alloc<'_>
     out.try_reserve(pairs.len())
         .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: pairs.len() * size_of::<(&str, &str)>() }))?;
     for (at, (name, value)) in pairs.iter().enumerate() {
-        let at = at as u32;
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
         out.push((text(name, Part::EnvName(at))?, text(value, Part::EnvValue(at))?));
     }
     Ok(())

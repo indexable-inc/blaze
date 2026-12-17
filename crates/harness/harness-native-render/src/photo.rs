@@ -29,26 +29,36 @@ pub struct Photo {
 /// What kind of picture file `path` holds, by its first bytes: PNG or JPEG, else an error naming what it is not.
 fn format(path: &Path) -> Result<bool, String> {
     use std::io::Read;
-    let mut head = [0u8; 8];
+    let mut prefix = [0u8; 3];
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let n = f.read(&mut head).map_err(|e| format!("{}: {e}", path.display()))?;
-    if n >= 8 && head == *b"\x89PNG\r\n\x1a\n" {
+    // A single read can return a short prefix or EINTR. read_exact retries both.
+    f.read_exact(&mut prefix).map_err(|e| format!("{}: reading image signature: {e}", path.display()))?;
+    if prefix == [0xFF, 0xD8, 0xFF] {
+        return Ok(false);
+    }
+    let mut suffix = [0u8; 5];
+    f.read_exact(&mut suffix).map_err(|e| format!("{}: reading image signature: {e}", path.display()))?;
+    if prefix == *b"\x89PN" && suffix == *b"G\r\n\x1a\n" {
         Ok(true)
-    } else if n >= 3 && head[..3] == [0xFF, 0xD8, 0xFF] {
-        Ok(false)
     } else {
         Err(format!("{}: not a PNG or JPEG file (the photos an Image shows)", path.display()))
     }
 }
 
 #[cfg(target_vendor = "apple")]
-fn open(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>, String> {
-    use objc2_core_graphics::{CGColorRenderingIntent, CGDataProvider, CGImage};
+fn provider(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGDataProvider>, String> {
+    use objc2_core_graphics::CGDataProvider;
     use std::os::unix::ffi::OsStrExt;
-    let png = format(path)?;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{}: a path with a NUL in it", path.display()))?;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     // SAFETY: `c` is a NUL-terminated path that outlives the call; the provider keeps its own copy.
-    let provider = unsafe { CGDataProvider::with_filename(c.as_ptr()) }.ok_or_else(|| format!("{}: CoreGraphics cannot read it", path.display()))?;
+    unsafe { CGDataProvider::with_filename(c.as_ptr()) }.ok_or_else(|| format!("{}: CoreGraphics cannot read it", path.display()))
+}
+
+#[cfg(target_vendor = "apple")]
+fn open(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>, String> {
+    use objc2_core_graphics::{CGColorRenderingIntent, CGImage};
+    let png = format(path)?;
+    let provider = provider(path)?;
     let intent = CGColorRenderingIntent::RenderingIntentDefault;
     // SAFETY: a null decode array is CoreGraphics's documented "no decode mapping".
     let img = unsafe {
@@ -70,7 +80,7 @@ fn open(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_grap
 pub fn size(path: &Path) -> Result<(u32, u32), String> {
     use objc2_core_graphics::CGImage;
     let img = open(path)?;
-    let dim = |n: usize| u32::try_from(n).map_err(|_| format!("{}: {n} pixels across", path.display()));
+    let dim = |n: usize| u32::try_from(n).map_err(|e| format!("{}: {n} pixels across: {e}", path.display()));
     Ok((dim(CGImage::width(Some(&img)))?, dim(CGImage::height(Some(&img)))?))
 }
 
@@ -80,12 +90,14 @@ pub fn size(path: &Path) -> Result<(u32, u32), String> {
 mod imageio {
     use objc2_core_foundation::{CFDictionary, CFString, CFType};
     use objc2_core_graphics::{CGDataProvider, CGImage};
+    // SAFETY: ImageIO borrows CF objects, takes a size_t index and returns nullable +1 pointers.
+    // Optional references have the C pointer ABI, including a null value for absent options.
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
         pub fn CGImageSourceCreateWithDataProvider(provider: &CGDataProvider, options: Option<&CFDictionary>) -> *mut CFType;
         pub fn CGImageSourceCreateImageAtIndex(source: &CFType, index: usize, options: Option<&CFDictionary>) -> *mut CGImage;
-        pub static kCGImageSourceDecodeRequest: &'static CFString;
-        pub static kCGImageSourceDecodeToHDR: &'static CFString;
+        pub static kCGImageSourceDecodeRequest: Option<&'static CFString>;
+        pub static kCGImageSourceDecodeToHDR: Option<&'static CFString>;
     }
 }
 
@@ -94,15 +106,14 @@ mod imageio {
 #[cfg(target_vendor = "apple")]
 fn open_hdr(path: &Path) -> Result<Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>>, String> {
     use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
-    use objc2_core_graphics::{CGDataProvider, CGImage};
-    use std::os::unix::ffi::OsStrExt;
+    use objc2_core_graphics::CGImage;
     use core::ptr::NonNull;
     format(path)?;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{}: a path with a NUL in it", path.display()))?;
-    // SAFETY: `c` is a NUL-terminated path that outlives the call; the provider keeps its own copy.
-    let provider = unsafe { CGDataProvider::with_filename(c.as_ptr()) }.ok_or_else(|| format!("{}: CoreGraphics cannot read it", path.display()))?;
-    // SAFETY: ImageIO's static option strings.
+    let provider = provider(path)?;
+    // SAFETY: ImageIO exports immutable, process-lifetime CFString pointers.
     let (key, value) = unsafe { (imageio::kCGImageSourceDecodeRequest, imageio::kCGImageSourceDecodeToHDR) };
+    let key = key.ok_or("ImageIO has no decode request key")?;
+    let value = value.ok_or("ImageIO has no HDR decode option")?;
     let opts = CFDictionary::<CFString, CFString>::from_slices(&[key], &[value]);
     // SAFETY: a live provider and options dictionary; both calls follow the Create rule (+1 or null), taken by
     // CFRetained::from_raw.
@@ -129,7 +140,11 @@ pub fn decode(path: &Path, aspect: Option<f32>, hdr: bool) -> Result<Photo, Stri
         Some(img) => img.clone(),
         None => open(path)?,
     };
-    let (w, h) = (CGImage::width(Some(&img)) as f64, CGImage::height(Some(&img)) as f64);
+    use crate::numeric::{to_f64, to_u32};
+    let (w, h) = (to_f64(CGImage::width(Some(&img))), to_f64(CGImage::height(Some(&img))));
+    if w == 0.0 || h == 0.0 {
+        return Err(format!("{}: a picture with no pixels", path.display()));
+    }
     // The part kept: all of it, or the middle of it in the asked shape.
     let (cw, ch) = match aspect.filter(|a| a.is_finite() && *a > 0.0).map(f64::from) {
         Some(a) if w / h > a => (h * a, h),
@@ -137,10 +152,16 @@ pub fn decode(path: &Path, aspect: Option<f32>, hdr: bool) -> Result<Photo, Stri
         None => (w, h),
     };
     let k = (f64::from(MAX_EDGE) / cw.max(ch)).min(1.0);
-    let (ow, oh) = ((cw * k).round().max(1.0) as usize, (ch * k).round().max(1.0) as usize);
+    let dimension = |d: f64| to_u32((d * k).round()).clamp(1, MAX_EDGE);
+    let (w_out, h_out) = (dimension(cw), dimension(ch));
+    let ow = usize::try_from(w_out).map_err(|e| format!("{}: photo width {w_out}: {e}", path.display()))?;
+    let oh = usize::try_from(h_out).map_err(|e| format!("{}: photo height {h_out}: {e}", path.display()))?;
+    let bytes_per_pixel = if extended.is_some() { 8 } else { 4 };
+    let stride = ow.checked_mul(bytes_per_pixel).ok_or("photo row size overflow")?;
+    let bytes = stride.checked_mul(oh).filter(|&n| isize::try_from(n).is_ok()).ok_or("photo bitmap size overflow")?;
     let rect = CGRect { origin: CGPoint { x: -(w - cw) * 0.5 * k, y: -(h - ch) * 0.5 * k }, size: CGSize { width: w * k, height: h * k } };
     if extended.is_some() {
-        let mut buf = vec![0u16; ow * oh * 4];
+        let mut buf = vec![0u16; bytes / 2];
         // SAFETY: a static colour space name.
         let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearSRGB }))
             .ok_or("CoreGraphics has no extended linear sRGB colour space")?;
@@ -148,7 +169,7 @@ pub fn decode(path: &Path, aspect: Option<f32>, hdr: bool) -> Result<Photo, Stri
         const HALF_RGBA: u32 = 1 | (1 << 8) | (1 << 12);
         // SAFETY: `buf` is ow*oh*4 halves, 8 bytes a pixel as HALF_RGBA lays them; the context is dropped before the
         // buffer is read.
-        let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), ow, oh, 16, ow * 8, Some(&space), HALF_RGBA) }
+        let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), ow, oh, 16, stride, Some(&space), HALF_RGBA) }
             .ok_or_else(|| format!("{}: CoreGraphics made no {ow}x{oh} half-float bitmap", path.display()))?;
         CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
         CGContext::draw_image(Some(&ctx), rect, Some(&img));
@@ -157,33 +178,35 @@ pub fn decode(path: &Path, aspect: Option<f32>, hdr: bool) -> Result<Photo, Stri
         let peak = buf
             .chunks_exact(4)
             .filter_map(|px| {
-                let a = crate::gpu::half_to_f32(px[3]);
-                let m = px[..3].iter().map(|c| crate::gpu::half_to_f32(*c)).fold(0.0f32, f32::max);
+                let (&alpha, rgb) = px.split_last()?;
+                let a = crate::gpu::half_to_f32(alpha);
+                let m = rgb.iter().map(|c| crate::gpu::half_to_f32(*c)).fold(0.0f32, f32::max);
                 (a > 0.0 && m.is_finite()).then_some(m / a)
             })
             .fold(1.0f32, f32::max);
         let bytes: Vec<u8> = buf.iter().flat_map(|h| h.to_le_bytes()).collect();
-        return Ok(Photo { w: ow as u32, h: oh as u32, rgba: bytes.into(), peak: Some(peak) });
+        return Ok(Photo { w: w_out, h: h_out, rgba: bytes.into(), peak: Some(peak) });
     }
-    let mut buf = vec![0u8; ow * oh * 4];
+    let mut buf = vec![0u8; bytes];
     let space = CGColorSpace::new_device_rgb().ok_or("CoreGraphics has no device RGB colour space")?;
     // SAFETY: `buf` is ow*oh*4 bytes, 4 bytes a pixel (RGBA, kCGImageAlphaPremultipliedLast = 1); the context is dropped
     // before the buffer is read.
-    let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), ow, oh, 8, ow * 4, Some(&space), 1) }
+    let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), ow, oh, 8, stride, Some(&space), 1) }
         .ok_or_else(|| format!("{}: CoreGraphics made no {ow}x{oh} bitmap", path.display()))?;
     CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
     CGContext::draw_image(Some(&ctx), rect, Some(&img));
     drop(ctx);
     // CoreGraphics premultiplies; the image shader takes straight colour.
     for px in buf.chunks_exact_mut(4) {
-        let a = u32::from(px[3]);
+        let (alpha, rgb) = px.split_last_mut().ok_or("missing photo alpha channel")?;
+        let a = u32::from(*alpha);
         if a != 0 && a != 255 {
-            for c in &mut px[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            for c in rgb {
+                *c = u8::try_from((u32::from(*c) * 255 + a / 2) / a).unwrap_or(u8::MAX);
             }
         }
     }
-    Ok(Photo { w: ow as u32, h: oh as u32, rgba: buf.into(), peak: None })
+    Ok(Photo { w: w_out, h: h_out, rgba: buf.into(), peak: None })
 }
 
 #[cfg(not(target_vendor = "apple"))]

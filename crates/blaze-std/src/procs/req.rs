@@ -393,6 +393,9 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
             return Err(ProcsReqError::TableFull { max_children: self.max_children });
         }
         let generation = NonZeroU32::MIN;
+        // Every live slot needs one infallible return, including a discarded
+        // wait. The free list is empty here, so reserve for all slots.
+        self.free_list.try_reserve(self.slots.len() + 1).map_err(|_| ProcsReqError::OutOfMemory)?;
         self.slots
             .try_push(ChildSlot {
                 generation,
@@ -452,7 +455,7 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
             Some(next_gen) => {
                 entry.generation = next_gen;
                 entry.state = SlotState::Vacant;
-                let _ = self.free_list.try_push(slot);
+                self.free_list.push(slot);
             }
             None => {
                 entry.state = SlotState::Retired;
@@ -466,10 +469,10 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
 impl<'io> Handler<SpawnReq<'io, '_>> for SimProcsHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: SpawnReq<'io, '_>,
-        deliver: impl FnOnce(Perform<Outcome<ChildHandle<'io>>>) -> Out,
+        #[blaze::consumes] request: SpawnReq<'io, '_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Outcome<ChildHandle<'io>>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.handle_spawn(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -479,10 +482,17 @@ impl<'io> Handler<SpawnReq<'io, '_>> for SimProcsHandler<'io, '_> {
 impl<'io> Handler<WaitExitReq<'io>> for SimProcsHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: WaitExitReq<'io>) -> Result<(), Self::Error> {
+        // The wait owns the only handle. Release the simulated slot without
+        // delivering an exit. A stale generation has no live slot to release.
+        let _ = self.handle_wait_exit(request);
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: WaitExitReq<'io>,
-        deliver: impl FnOnce(Perform<Outcome<ExitCode>>) -> Out,
+        #[blaze::consumes] request: WaitExitReq<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Outcome<ExitCode>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.handle_wait_exit(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -492,10 +502,10 @@ impl<'io> Handler<WaitExitReq<'io>> for SimProcsHandler<'io, '_> {
 impl<'io> Handler<KillReq<'io>> for SimProcsHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: KillReq<'io>,
-        deliver: impl FnOnce(Perform<Outcome<()>>) -> Out,
+        #[blaze::consumes] request: KillReq<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<Outcome<()>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = self.handle_kill(request);
         Ok(deliver(Perform::Answered(ans)))
@@ -505,10 +515,18 @@ impl<'io> Handler<KillReq<'io>> for SimProcsHandler<'io, '_> {
 impl<'io> Handler<ProcsReq<'io, '_>> for SimProcsHandler<'io, '_> {
     type Error = core::convert::Infallible;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: ProcsReq<'io, '_>) -> Result<(), Self::Error> {
+        match request {
+            ProcsReq::Spawn(req) => self.discard(req),
+            ProcsReq::WaitExit(req) => self.discard(req),
+            ProcsReq::Kill(req) => self.discard(req),
+        }
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: ProcsReq<'io, '_>,
-        deliver: impl FnOnce(Perform<ProcsAns<'io>>) -> Out,
+        #[blaze::consumes] request: ProcsReq<'io, '_>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<ProcsAns<'io>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let ans = match request {
             ProcsReq::Spawn(req) => ProcsAns::Spawned(self.handle_spawn(req)),

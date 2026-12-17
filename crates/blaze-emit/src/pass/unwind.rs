@@ -30,6 +30,7 @@
 //! The literal-word form refuses all of it by name: it places no unwind entry.
 
 use core::alloc::Allocator;
+use core::num::NonZeroU32;
 use blaze_own::{Erased, cap::Vec};
 
 use blaze_code::unwind::{Action, Frame, INST, Row};
@@ -47,8 +48,12 @@ use crate::{
 #[derive(Clone, Copy)]
 struct Call {
     at: u32,
-    landing: Option<Block>,
+    /// One-based block index. Zero is reserved for calls without a landing.
+    landing: Option<NonZeroU32>,
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<Call>() == 8);
 
 /// The rows a function's calls make, kept in the record form's `Form`.
 #[blaze::linear]
@@ -58,14 +63,15 @@ pub(crate) struct Rows<A: Allocator> {
     cleanup: Vec<bool>,
     /// The resolved rows, in the order of their calls.
     rows: Vec<Row>,
-    alloc: Erased<A>,
-    /// The block being lowered ([`Pass::block_entry`]).
-    current: usize,
+    pub(super) alloc: Erased<A>,
 }
 
-impl<A: Allocator + Clone> Rows<A> {
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Rows<blaze_own::Alloc<'static>>>() == 88);
+
+impl<A: Allocator> Rows<A> {
     pub(crate) fn new_in(alloc: A) -> Rows<A> {
-        Rows { calls: Vec::new(), cleanup: Vec::new(), rows: Vec::new(), alloc: Erased::new(alloc), current: 0 }
+        Rows { calls: Vec::new(), cleanup: Vec::new(), rows: Vec::new(), alloc: Erased::new(alloc) }
     }
 }
 
@@ -82,7 +88,10 @@ impl<A: Allocator> Rows<A> {
 
 /// Writes the frame word and the rows into `record` (emit_record's one hook).
 pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>) -> Result<(), EmitError> using alloc: blaze_own::Alloc<'_> {
-    record.frame = Frame::PLAIN.word().map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })?;
+    let Ok(word) = Frame::PLAIN.word() else {
+        return Err(EmitError::Record { why: "the plain frame sets unused register-pair bits in its unwind word" });
+    };
+    record.frame = word;
     record.unwind_frame = Some(Frame::PLAIN);
     for &row in rows.rows.iter() {
         record.unwind.push(row);
@@ -91,49 +100,20 @@ pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>
     Ok(())
 }
 
-/// Calls `f` with each block `at`, a terminator, leads to by an ordinary edge.
-fn successors(view: &blaze_lir::View<'_>, at: usize, mut f: impl FnMut(Block)) {
-    let mut o = view.operands(at);
-    match view.op(at) {
-        Op::Jump => f(o.target().block),
-        Op::Br => {
-            o.value();
-            f(o.target().block);
-            f(o.target().block);
-        }
-        Op::Switch => {
-            let scrutinee = o.value();
-            f(o.target().block);
-            for (_, target) in o.cases(scrutinee) {
-                f(target.block);
-            }
-        }
-        Op::Invoke => {
-            o.reference();
-            o.sig();
-            f(o.block());
-        }
-        Op::InvokeIndirect => {
-            o.value();
-            o.sig();
-            f(o.block());
-        }
-        _ => {}
-    }
-}
-
 impl<A: Allocator> Pass<'_, '_, A> {
     /// Before any block: finds the cleanup code. A function with a landing block is refused in
     /// the literal-word form.
     pub(super) fn unwind_begin(&mut self) -> Result<(), EmitError> {
         let view = self.view;
         let blocks = view.blocks();
-        let landing = (0..blocks).find(|&b| view.block_kind(Block(b as u32)).is_landing());
+        let Ok(count) = u32::try_from(blocks) else {
+            return Err(EmitError::TooLarge { what: "the unwind block count (u32)" });
+        };
         let Some(rows) = self.record.as_deref_mut().map(|form| &mut form.unwind) else {
-            return match landing {
+            return match (0..count).map(Block).find(|&b| view.block_kind(b).is_landing()) {
                 None => Ok(()),
                 Some(b) => {
-                    let inst = view.block(Block(b as u32)).start;
+                    let inst = view.block(b).start;
                     Err(unsupported(inst, view.op(inst), "unwinding in the literal-word form (the record form carries landing pads)"))
                 }
             };
@@ -144,30 +124,35 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut todo = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<Block>::new(), |v| {
             with alloc = scratch { v.free(); }
         });
-        for b in 0..blocks {
-            if matches!(view.block_kind(Block(b as u32)), BlockKind::Cleanup | BlockKind::Terminate) {
-                rows.cleanup[b] = true;
-                with alloc = scratch { todo.push(Block(b as u32)); }
+        for (block, cleanup) in (0..count).map(Block).zip(rows.cleanup.iter_mut()) {
+            if matches!(view.block_kind(block), BlockKind::Cleanup | BlockKind::Terminate) {
+                *cleanup = true;
+                with alloc = scratch { todo.push(block); }
             }
         }
         while let Some(block) = todo.pop() {
-            successors(&view, view.terminator(block), |next| {
-                if !rows.cleanup[next.index()] {
-                    rows.cleanup[next.index()] = true;
+            let mut successors = Ok(());
+            blaze_lir::cfg::for_each_succ(&view, block.0, |to| {
+                let next = Block(to);
+                // Verified LIR reserves landing blocks for unwind edges.
+                let Some(cleanup) = rows.cleanup.get_mut(next.index()) else {
+                    successors = Err(EmitError::Record { why: "cleanup successor outside the function" });
+                    return;
+                };
+                if !*cleanup && !view.block_kind(next).is_landing() {
+                    *cleanup = true;
                     with alloc = scratch { todo.push(next); }
                 }
             });
+            successors?;
         }
         Ok(())
     }
 
-    /// At each block's first byte: the block is noted for its calls' rows; a landing block's one
-    /// parameter, the exception pointer the unwinder put in `x0`, is stored to its cell.
-    pub(super) fn block_entry(&mut self, block: Block) {
+    /// At a landing block's first byte, store the exception pointer from `x0` to its cell.
+    pub(super) fn block_entry(&mut self) {
         let view = self.view;
-        if let Some(form) = self.record.as_deref_mut() {
-            form.unwind.current = block.index();
-        }
+        let block = self.block;
         if view.block_kind(block).is_landing() {
             // `sp` as at the call, lower when it had stacked arguments: put back first
             // (pass/stack.rs); `x0` is untouched by it.
@@ -180,9 +165,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Reads an `invoke`'s two blocks between its signature and its arguments (`call` reads the
     /// rest); `None` for a `call`.
     pub(super) fn invoke_blocks(&mut self, op: Op, o: &mut Operands<'_>) -> Option<(Block, Block)> {
-        match op {
-            Op::Invoke | Op::InvokeIndirect => Some((o.block(), o.block())),
-            _ => None,
+        if matches!(op, Op::Invoke | Op::InvokeIndirect) {
+            Some((o.block(), o.block()))
+        } else {
+            None
         }
     }
 
@@ -191,28 +177,29 @@ impl<A: Allocator> Pass<'_, '_, A> {
     pub(super) fn call_row(&mut self, at: u32, blocks: Option<(Block, Block)>) {
         let Some(form) = self.record.as_deref_mut() else { return };
         let rows = &mut form.unwind;
-        with alloc = rows.alloc.handle() { match blocks {
-            Some((_, landing)) => rows.calls.push(Call { at, landing: Some(landing) }),
-            None if rows.cleanup.get(rows.current).copied().unwrap_or(false) => {}
-            None => rows.calls.push(Call { at, landing: None }),
-        } }
+        let landing = match blocks {
+            Some((_, landing)) => {
+                let Some(index) = landing.0.checked_add(1).and_then(NonZeroU32::new) else {
+                    self.fail(EmitError::Record { why: "unwind landing block outside the function" });
+                    return;
+                };
+                Some(index)
+            }
+            None => match rows.cleanup.get(self.block.index()) {
+                Some(true) => return,
+                Some(false) => None,
+                None => {
+                    self.fail(EmitError::Record { why: "call outside the unwind block table" });
+                    return;
+                }
+            },
+        };
+        with alloc = rows.alloc.handle() { rows.calls.push(Call { at, landing }); }
     }
 
     /// After an `invoke`'s call and its results: the edge to the block it returns to.
-    pub(super) fn invoke_normal(&mut self, inst: usize, op: Op, next: Option<u32>) {
-        let mut o = self.view.operands(inst);
-        match op {
-            Op::Invoke => {
-                let _ = o.reference();
-            }
-            _ => {
-                let _ = o.value();
-            }
-        }
-        o.sig();
-        if let Some((normal, _)) = self.invoke_blocks(op, &mut o)
-            && next != Some(normal.0)
-        {
+    pub(super) fn invoke_normal(&mut self, normal: Block, next: Option<u32>) {
+        if next != Some(normal.0) {
             self.put_to(enc::b(0), Field::Imm26, Label::Block(normal.0));
         }
     }
@@ -246,7 +233,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         for call in rows.calls.iter() {
             let row = match call.landing {
                 None => Row { start: call.at, len: INST, landing: 0, action: Action::Continue },
-                Some(block) => {
+                Some(index) => {
+                    let block = Block(index.get() - 1);
                     let action = match view.block_kind(block) {
                         BlockKind::Cleanup => Action::Cleanup,
                         BlockKind::Catch => Action::Catch,
@@ -255,7 +243,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                             return Err(EmitError::Record { why: "an unwind edge to a block that is not a landing block" });
                         }
                     };
-                    let landing = self.block_at[block.index()];
+                    let &landing = self.block_at.get(block.index())
+                        .ok_or(EmitError::Record { why: "unwind landing block outside the function" })?;
                     if landing == blaze_lir::func::NONE {
                         return Err(EmitError::Record { why: "an unwind edge to a block never placed" });
                     }

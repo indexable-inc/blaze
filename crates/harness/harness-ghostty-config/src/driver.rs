@@ -14,11 +14,12 @@
 //! versions of one name under a granted root), and no thread is spawned through bstd from a
 //! caller with no `Cx` (the report lists them as signatures).
 
-use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc, Vec};
+use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
-use bstd::env::Env;
+use bstd::env::{Env, EnvVar};
 
-use crate::config::{Cadence, Config, Forced, PathBytes, Places, Sources, join_in};
+use crate::OwnedVec;
+use crate::config::{Cadence, Config, Forced, Places, Sources};
 use crate::load::{Event, Load, LoadError, Loaded, Need};
 
 /// A variable of the environment this crate reads.
@@ -33,28 +34,32 @@ pub enum Var {
 }
 
 impl Var {
+    const fn env_var(self) -> EnvVar<'static> {
+        const HOME: EnvVar<'static> = EnvVar::new("HOME");
+        const XDG_CONFIG_HOME: EnvVar<'static> = EnvVar::new("XDG_CONFIG_HOME");
+        const HARNESS_HOME: EnvVar<'static> = EnvVar::new("HARNESS_HOME");
+        const GHOSTTY_RESOURCES_DIR: EnvVar<'static> = EnvVar::new("GHOSTTY_RESOURCES_DIR");
+        const HARNESS_NATIVE_APPEARANCE: EnvVar<'static> = EnvVar::new("HARNESS_NATIVE_APPEARANCE");
+
+        match self {
+            Var::Home => HOME,
+            Var::XdgConfigHome => XDG_CONFIG_HOME,
+            Var::HarnessHome => HARNESS_HOME,
+            Var::GhosttyResourcesDir => GHOSTTY_RESOURCES_DIR,
+            Var::NativeAppearance => HARNESS_NATIVE_APPEARANCE,
+        }
+    }
+
     /// The variable's name in the environment.
     #[must_use]
     pub const fn name(self) -> &'static str {
-        match self {
-            Var::Home => "HOME",
-            Var::XdgConfigHome => "XDG_CONFIG_HOME",
-            Var::HarnessHome => "HARNESS_HOME",
-            Var::GhosttyResourcesDir => "GHOSTTY_RESOURCES_DIR",
-            Var::NativeAppearance => "HARNESS_NATIVE_APPEARANCE",
-        }
+        self.env_var().as_str()
     }
 
     /// Its value in `env` as the host spells it, `None` when unset; [`EnvError::NotAllowed`]
     /// when `env` was narrowed away from it.
     fn read(self, env: &Env) -> Result<Option<&[u8]>, EnvError> {
-        let name = match self {
-            Var::Home => bstd::var!("HOME"),
-            Var::XdgConfigHome => bstd::var!("XDG_CONFIG_HOME"),
-            Var::HarnessHome => bstd::var!("HARNESS_HOME"),
-            Var::GhosttyResourcesDir => bstd::var!("GHOSTTY_RESOURCES_DIR"),
-            Var::NativeAppearance => bstd::var!("HARNESS_NATIVE_APPEARANCE"),
-        };
+        let name = self.env_var().to_var_name();
         match env.get_os(&name) {
             Ok(value) => Ok(value.map(blaze_own::OsStr::as_bytes)),
             Err(_) => Err(EnvError::NotAllowed { var: self }),
@@ -139,12 +144,12 @@ pub struct EnvPlaces {
 impl EnvPlaces {
     /// `$HOME`, `$XDG_CONFIG_HOME` (when not empty), `$HARNESS_HOME`, `$GHOSTTY_RESOURCES_DIR`.
     pub fn read() -> Result<EnvPlaces, EnvError> {
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or(EnvError::NoHome)?;
+        let home = std::env::var_os(Var::Home.name()).filter(|h| !h.is_empty()).ok_or(EnvError::NoHome)?;
         Ok(EnvPlaces {
             home,
-            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()),
-            harness_home: std::env::var_os("HARNESS_HOME"),
-            ghostty_resources_dir: std::env::var_os("GHOSTTY_RESOURCES_DIR"),
+            xdg_config_home: std::env::var_os(Var::XdgConfigHome.name()).filter(|v| !v.is_empty()),
+            harness_home: std::env::var_os(Var::HarnessHome.name()),
+            ghostty_resources_dir: std::env::var_os(Var::GhosttyResourcesDir.name()),
         })
     }
 
@@ -175,15 +180,32 @@ fn host(path: &HostPath) -> &std::path::Path {
 
 /// Reads every file `src` names and its includes and themes; prints each warning to stderr.
 pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveError> {
+    use std::io::{Read, Write};
+
     let mut machine = Load::new(src, alloc);
+    let max = u64::from(crate::load::MAX_CONFIG_BYTES);
     while let Some(Need::Read(path)) = machine.next_effect()? {
-        // Not there, a directory, unreadable: all "not read", as Ghostty treats them.
-        let bytes = std::fs::read(host(path)).ok();
+        // Missing candidates are routine. Preserve Ghostty's skip semantics for
+        // unreadable files, but report why an existing layer was skipped.
+        // One extra byte lets the machine reject an oversized file without parsing a prefix.
+        let bytes = match std::fs::File::open(host(path)).and_then(|file| {
+            let mut data = std::vec::Vec::new();
+            file.take(max + 1).read_to_end(&mut data)?;
+            Ok(data)
+        }) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                // A closed stderr must not prevent loading the remaining layers.
+                let _ = writeln!(std::io::stderr(), "harness-ghostty-config: cannot read {}: {e}", host(path).display());
+                None
+            }
+        };
         machine.step(Event::Read(bytes.as_deref()))?;
     }
     let Loaded { config, warnings } = machine.finish()?;
-    for w in warnings.iter() {
-        std::eprintln!("{}", Shown(w));
+    for w in warnings.as_slice() {
+        let _ = writeln!(std::io::stderr(), "{}", Shown(w));
     }
     Ok(config)
 }
@@ -191,26 +213,30 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
 /// What a watched file looked like: where its links led, when it changed and how long it was.
 #[derive(PartialEq, Eq)]
 pub struct Stat<'a> {
-    real: PathBytes<'a>,
+    real: OwnedVec<'a, u8>,
     modified: std::time::SystemTime,
     len: u64,
 }
 
 /// Each watched file's [`Stat`], `None` where it is not there.
-type Prints<'a> = Vec<Option<Stat<'a>>, Alloc<'a>>;
+type Prints<'a> = OwnedVec<'a, Option<Stat<'a>>>;
 
 fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, AllocFailure> {
     use std::os::unix::ffi::OsStrExt;
-    let mut out = Vec::try_with_capacity_in(config.watched.len(), alloc)?;
+    let mut out = OwnedVec::new(alloc);
+    with alloc = alloc { out.values.try_reserve_exact(config.watched.as_slice().len().min(1024)) }?;
     for p in config.watched() {
         let stat = match std::fs::canonicalize(host(p)) {
             Ok(real) => match std::fs::metadata(&real).and_then(|m| Ok((m.modified()?, m.len()))) {
-                Ok((modified, len)) => Some(Stat { real: join_in(b"", real.as_os_str().as_bytes(), alloc)?, modified, len }),
+                Ok((modified, len)) => {
+                    let real = OwnedVec::try_from_bytes(real.as_os_str().as_bytes(), alloc)?;
+                    Some(Stat { real, modified, len })
+                }
                 Err(_) => None,
             },
             Err(_) => None,
         };
-        out.push(stat);
+        out.try_push(stat)?;
     }
     Ok(out)
 }
@@ -218,7 +244,6 @@ fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, Alloc
 /// The config, re-read when a file it read (or looked for) changed. Checks at most every
 /// [`Cadence::CONFIG`].
 pub struct Live<'a> {
-    alloc: Alloc<'a>,
     config: Config<'a>,
     src: Sources<'a>,
     prints: Prints<'a>,
@@ -240,7 +265,7 @@ impl<'a> Live<'a> {
     pub fn with(src: Sources<'a>, alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
         let config = load(&src, alloc)?;
         let prints = prints(&config, alloc)?;
-        Ok(Live { alloc, config, src, prints, cadence: Cadence::CONFIG })
+        Ok(Live { config, src, prints, cadence: Cadence::CONFIG })
     }
 
     #[must_use]
@@ -254,11 +279,12 @@ impl<'a> Live<'a> {
         if !self.cadence.due(now_ns) {
             return Ok(false);
         }
-        if prints(&self.config, self.alloc)? == self.prints {
+        let alloc = self.prints.alloc;
+        if prints(&self.config, alloc)? == self.prints {
             return Ok(false);
         }
-        let config = load(&self.src, self.alloc)?;
-        self.prints = prints(&config, self.alloc)?;
+        let config = load(&self.src, alloc)?;
+        self.prints = prints(&config, alloc)?;
         let changed = config != self.config;
         self.config = config;
         Ok(changed)
@@ -333,6 +359,11 @@ fn watch_live(
 /// Why the system appearance could not be read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AppearanceError {
+    /// Only macOS provides the system preference this driver reads.
+    #[cfg(not(target_os = "macos"))]
+    Unsupported,
+    /// The global preferences domain could not be synchronized.
+    Synchronize,
     /// CoreFoundation would not make the `AppleInterfaceStyle` key string.
     KeyString,
 }
@@ -340,6 +371,13 @@ pub enum AppearanceError {
 impl Show for AppearanceError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            #[cfg(not(target_os = "macos"))]
+            AppearanceError::Unsupported => {
+                out.str("system appearance requires macOS. Set HARNESS_NATIVE_APPEARANCE to light or dark");
+            }
+            AppearanceError::Synchronize => {
+                out.str("the system appearance: CoreFoundation could not synchronize global preferences");
+            }
             AppearanceError::KeyString => {
                 out.str("the system appearance: CoreFoundation would not make the AppleInterfaceStyle key string");
             }
@@ -353,7 +391,7 @@ impl Show for AppearanceError {
 pub struct Appearance {
     forced: Forced,
     cadence: Cadence,
-    last: bool,
+    last: Result<bool, AppearanceError>,
 }
 
 impl Appearance {
@@ -361,7 +399,7 @@ impl Appearance {
     /// [`Appearance::from_grant`], which goes when its callers hand down their `Env` grant.
     #[must_use]
     pub fn from_env() -> Appearance {
-        let v = std::env::var_os("HARNESS_NATIVE_APPEARANCE");
+        let v = std::env::var_os(Var::NativeAppearance.name());
         Appearance::new(Forced::from_var(v.as_deref().map(std::ffi::OsStr::as_encoded_bytes)))
     }
 
@@ -372,7 +410,7 @@ impl Appearance {
 
     #[must_use]
     pub fn new(forced: Forced) -> Appearance {
-        Appearance { forced, cadence: Cadence::APPEARANCE, last: true }
+        Appearance { forced, cadence: Cadence::APPEARANCE, last: Ok(true) }
     }
 
     /// Whether the appearance is dark at `now_ns` (the caller's clock).
@@ -383,54 +421,80 @@ impl Appearance {
             Forced::System => {}
         }
         if self.cadence.due(now_ns) {
-            self.last = mac::interface_style_dark()?;
+            #[cfg(target_os = "macos")]
+            {
+                self.last = mac::interface_style_dark();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.last = Err(AppearanceError::Unsupported);
+            }
         }
-        Ok(self.last)
+        self.last
     }
 }
 
 /// Driver over CoreFoundation's preferences.
+#[cfg(target_os = "macos")]
 mod mac {
-    use core::ffi::{CStr, c_char, c_void};
+    use core::ffi::{c_char, c_void};
 
     use super::AppearanceError;
 
     type CFStringRef = *const c_void;
+    // SAFETY: CFPreferences.h and CFString.h use opaque object pointers, pointer-sized
+    // CFIndex/CFTypeID, UInt32 string encodings and unsigned-byte Boolean on macOS.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFPreferencesAnyApplication: CFStringRef;
+        static kCFPreferencesCurrentUser: CFStringRef;
+        static kCFPreferencesAnyHost: CFStringRef;
         fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFStringRef;
-        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, len: isize, enc: u32) -> u8;
+        fn CFStringGetLength(s: CFStringRef) -> isize;
         fn CFGetTypeID(v: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
-        fn CFPreferencesCopyAppValue(key: CFStringRef, app: CFStringRef) -> *const c_void;
-        fn CFPreferencesAppSynchronize(app: CFStringRef) -> bool;
+        fn CFPreferencesCopyValue(key: CFStringRef, app: CFStringRef, user: CFStringRef, host: CFStringRef) -> *const c_void;
+        fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
         fn CFRelease(v: *const c_void);
     }
     const UTF8: u32 = 0x0800_0100;
 
+    use bstd::safety::ScopeGuard;
+
     /// True when the global `AppleInterfaceStyle` is "Dark", false when it is unset (light) or
     /// anything else.
     pub fn interface_style_dark() -> Result<bool, AppearanceError> {
-        // SAFETY: CoreFoundation calls on objects created and released here; the global domain constant is static.
+        // SAFETY: CoreFoundation exports non-null, immortal domain constants. Only
+        // the explicit-domain APIs accept AnyApplication (CFPreferences.h).
+        // The key uses the default allocator and a static NUL-terminated C string.
+        // Both guards outlive all uses. Short-circuiting checks the copied object's
+        // type before string operations and conversion success before comparing
+        // bytes. The exclusive buffer's capacity includes the terminating NUL.
         unsafe {
             let any = kCFPreferencesAnyApplication;
-            CFPreferencesAppSynchronize(any);
+            let user = kCFPreferencesCurrentUser;
+            let host = kCFPreferencesAnyHost;
+            if CFPreferencesSynchronize(any, user, host) == 0 {
+                return Err(AppearanceError::Synchronize);
+            }
             let key = CFStringCreateWithCString(core::ptr::null(), c"AppleInterfaceStyle".as_ptr(), UTF8);
             if key.is_null() {
                 return Err(AppearanceError::KeyString);
             }
-            let v = CFPreferencesCopyAppValue(key, any);
-            CFRelease(key);
+            // Each non-null Create/Copy result owns one reference until scope exit.
+            let key = ScopeGuard::new(key, |p| CFRelease(p));
+            let v = CFPreferencesCopyValue(*key, any, user, host);
             if v.is_null() {
                 return Ok(false);
             }
-            let mut buf = [0 as c_char; 32];
-            let dark = CFGetTypeID(v) == CFStringGetTypeID()
-                && CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, UTF8)
-                && CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Dark";
-            CFRelease(v);
-            Ok(dark)
+            let value = ScopeGuard::new(v, |p| CFRelease(p));
+            let mut buf = [0u8; 5];
+            let capacity = isize::try_from(buf.len()).unwrap_or(0);
+            Ok(CFGetTypeID(*value) == CFStringGetTypeID()
+                && CFStringGetLength(*value) == 4
+                && CFStringGetCString(*value, buf.as_mut_ptr().cast(), capacity, UTF8) != 0
+                && &buf == b"Dark\0")
         }
     }
 }

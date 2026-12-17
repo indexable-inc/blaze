@@ -15,6 +15,31 @@
 
 use core::fmt;
 
+/// Whether `ghost` and `proof` introduce blocks in expression position.
+/// This is a parse-wide choice, separate from per-token syntax extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerificationEnabled {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl VerificationEnabled {
+    pub const fn from_bool(enabled: bool) -> Self {
+        match enabled {
+            false => Self::Disabled,
+            true => Self::Enabled,
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Enabled => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Edition {
@@ -30,13 +55,169 @@ impl Edition {
     pub const LATEST: Edition = Edition::Edition2024;
     pub const CURRENT: Edition = Edition::Edition2024;
 
+    /// Rust syntax alone never opts in to Blaze safety. Use [`PackageEdition`] for
+    /// a manifest's policy, since Blaze editions also use Rust 2024 syntax.
+    pub const fn is_blaze_safe_by_default(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether crates default to `#![forbid(unsafe_code)]`.
+    pub const fn forbids_unsafe_by_default(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether production code denies `unwrap`, `expect`, `todo!`, `unimplemented!`,
+    /// `unreachable!`, `panic!`, unchecked indexing and narrowing `as` casts.
+    pub const fn denies_prod_panics(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether matches on finite enums must name every variant explicitly.
+    pub const fn denies_finite_enum_wildcards(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether observable or hashed output requires deterministic collection order.
+    pub const fn requires_deterministic_collections(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether wire parsers must bound allocation counts and recursion depth.
+    pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates deny `macro_rules!` and procedural macros.
+    pub const fn denies_macros(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates enable `comptime fn(...) -> type` and synthesis of structs
+    /// and enums from reflected type information.
+    pub const fn enables_comptime_type_fns(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether the default prelude imports `Vec`, `String`, `Map`, `Set`, `Box` and `Soa`
+    /// with 0-byte allocator storage via `using alloc`, plus macro-free `fmt` and `out::println`.
+    pub const fn forces_cap_prelude(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether the compiler inserts `DropWith<Alloc<'_>>` for `#[blaze::linear]` values
+    /// at lexical scope exit, eliminating manual `LinearGuard` and `GuardedVec` wrappers.
+    pub const fn forces_auto_drop_with(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether the compiler lowers `fn main() using ...` and `#[blaze::test]` directly
+    /// without entry or test macros.
+    pub const fn forces_native_entry_and_test(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether `comptime fn(...) -> type` runs directly in type position without
+    /// generator macros such as `bitflags!`, `soa!`, `row!`, `columns!` or `define_*!`.
+    pub const fn forces_comptime_type_position(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether conversions must be checked or fallible and finite enum matches exhaustive.
+    /// This rules out panicking `unwrap` and `expect`, unchecked `as` casts, `macro_rules!`
+    /// and procedural macros.
+    pub const fn forces_safe_defaults(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether functions are pure by default and runtime capabilities are disjoint
+    /// from intrinsic compile-time effects.
+    ///
+    /// * `using (...)` carries only runtime capabilities (`alloc`, `fs`, `net`, `clock`,
+    ///   `out`, `env`, `rand`, `cx` and trait witnesses). These handles pass in registers
+    ///   and can be rebound with `with`. There is no ambient I/O or other global capability.
+    /// * `/ { ... }` carries only intrinsic effects (`panic`, `block`, `diverge`, `state`,
+    ///   `suspend`, `device`, `convergent`). The `FnHeader` bits cost 0 bytes at runtime
+    ///   and form a join-semilattice with subset subtyping (`e1 ⊆ e2`) and row
+    ///   polymorphism (`/ e`). `EffectSet` has no `ALLOC`, `FS` or `NET` bits.
+    /// * Omitting both `using` and `/` means zero external capabilities and `/ {}`.
+    ///   The function is pure, terminates, cannot panic or suspend, and has no shared
+    ///   interior mutability.
+    pub const fn forces_explicit_effects(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether the edition requires one canonical syntax per concept.
+    ///
+    /// Once compiler lowering lands, `blaze-2026.11` and later reject redundant
+    /// effect forms `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`,
+    /// `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
+    /// They drop inferred enum variants (`.Variant`), Elvis (`?:`) and string
+    /// interpolation (`f"..."`). They retain macro-free `bstd::fmt::format` and
+    /// `println`, the `|>` pipe and postfix `.match`.
+    ///
+    /// `bstd::Vec`, `bstd::Box` and `bstd::Soa` form the single container family
+    /// replacing `ABox`, `CapVec`, `blaze_own::Vec<T, A>` and `LinearGuard`.
+    pub const fn forces_single_canonical_syntax(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether this edition requires checked integer arithmetic in both debug and release builds.
+    /// Integer `+`, `-` and `*` require a `T is lo..=hi` refinement proof or a runtime
+    /// check that traps on overflow. Request wrapping explicitly with `.wrapping_*`
+    /// and saturation explicitly with `.saturating_*`.
+    pub const fn forces_checked_arith(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether callers must name arguments when two or more adjacent parameters
+    /// share a type.
+    pub const fn forces_named_ambiguous_args(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether the edition bans glob imports (`use foo::*`) outside its prelude.
+    pub const fn denies_glob_imports(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether diagnostics emit typed witnesses and machine-applicable fixes by default.
+    pub const fn forces_witness_diagnostics(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Decode a syntax-context discriminant. Unknown values use the default
+    /// edition so they cannot enable newer syntax.
     pub fn from_u32(u32: u32) -> Edition {
         match u32 {
             0 => Edition::Edition2015,
             1 => Edition::Edition2018,
             2 => Edition::Edition2021,
             3 => Edition::Edition2024,
-            _ => panic!("invalid edition"),
+            _ => Self::DEFAULT,
         }
     }
 
@@ -235,6 +416,142 @@ impl BlazeEdition {
         "view_types",
     ];
 
+    /// Whether this edition opts in to the safety defaults introduced in `blaze-2026.11`.
+    pub const fn is_blaze_safe_by_default(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether crates default to `#![forbid(unsafe_code)]`.
+    pub const fn forbids_unsafe_by_default(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether production code denies `unwrap`, `expect`, `todo!`, `unimplemented!`,
+    /// `unreachable!`, `panic!`, unchecked indexing and narrowing `as` casts.
+    pub const fn denies_prod_panics(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether matches on finite enums must name every variant explicitly.
+    pub const fn denies_finite_enum_wildcards(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether observable or hashed output requires deterministic collection order.
+    pub const fn requires_deterministic_collections(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether wire parsers must bound allocation counts and recursion depth.
+    pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates deny `macro_rules!` and procedural macros.
+    pub const fn denies_macros(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates enable `comptime fn(...) -> type` and synthesis of structs
+    /// and enums from reflected type information.
+    pub const fn enables_comptime_type_fns(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether the default prelude imports `Vec`, `String`, `Map`, `Set`, `Box` and `Soa`
+    /// with 0-byte allocator storage via `using alloc`, plus macro-free `fmt` and `out::println`.
+    pub const fn forces_cap_prelude(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether the compiler inserts `DropWith<Alloc<'_>>` for `#[blaze::linear]` values
+    /// at lexical scope exit, eliminating manual `LinearGuard` and `GuardedVec` wrappers.
+    pub const fn forces_auto_drop_with(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether the compiler lowers `fn main() using ...` and `#[blaze::test]` directly
+    /// without entry or test macros.
+    pub const fn forces_native_entry_and_test(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether `comptime fn(...) -> type` runs directly in type position without
+    /// generator macros such as `bitflags!`, `soa!`, `row!`, `columns!` or `define_*!`.
+    pub const fn forces_comptime_type_position(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether conversions must be checked or fallible and finite enum matches exhaustive.
+    /// This rules out panicking `unwrap` and `expect`, unchecked `as` casts, `macro_rules!`
+    /// and procedural macros.
+    pub const fn forces_safe_defaults(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether functions are pure by default and runtime capabilities are disjoint
+    /// from intrinsic compile-time effects. See [`Edition::forces_explicit_effects`].
+    pub const fn forces_explicit_effects(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether each concept has one canonical syntax.
+    /// See [`Edition::forces_single_canonical_syntax`].
+    pub const fn forces_single_canonical_syntax(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether this edition requires checked integer arithmetic in both debug and release builds.
+    /// Integer `+`, `-` and `*` require a `T is lo..=hi` refinement proof or a runtime
+    /// check that traps on overflow. Request wrapping explicitly with `.wrapping_*`
+    /// and saturation explicitly with `.saturating_*`.
+    /// See [`Edition::forces_checked_arith`].
+    pub const fn forces_checked_arith(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether callers must name arguments for adjacent parameters of the same type.
+    /// See [`Edition::forces_named_ambiguous_args`].
+    pub const fn forces_named_ambiguous_args(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether glob imports are banned outside the edition prelude.
+    /// See [`Edition::denies_glob_imports`].
+    pub const fn denies_glob_imports(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether diagnostics emit typed witnesses and machine-applicable fixes by default.
+    /// See [`Edition::forces_witness_diagnostics`].
+    pub const fn forces_witness_diagnostics(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
     /// Whether functions in this edition have closed (declared) effects by default.
     pub const fn closed_effects_by_default(self) -> bool {
         match self {
@@ -299,7 +616,10 @@ impl BlazeEdition {
     /// Deprecated: use [`BlazeEdition::of_manifest`]. Its one caller today: blaze-new (lib.rs,
     /// which drops the error).
     pub fn from_manifest(written: &str) -> Result<Option<BlazeEdition>, UnknownBlazeEdition<'_>> {
-        BlazeEdition::of_manifest(written).map_err(|_| UnknownBlazeEdition { written })
+        match BlazeEdition::of_manifest(written) {
+            Ok(edition) => Ok(edition),
+            Err(NoEdition::UnknownBlaze | NoEdition::Unknown) => Err(UnknownBlazeEdition { written }),
+        }
     }
 }
 
@@ -349,6 +669,154 @@ impl PackageEdition {
     /// Whether this package uses a Blaze edition.
     pub const fn is_blaze(self) -> bool {
         self.blaze.is_some()
+    }
+
+    /// Whether the package's resolved edition enables Blaze safety defaults.
+    pub const fn is_blaze_safe_by_default(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.is_blaze_safe_by_default(),
+            None => self.syntax.is_blaze_safe_by_default(),
+        }
+    }
+
+    /// Whether crates default to `#![forbid(unsafe_code)]`.
+    pub const fn forbids_unsafe_by_default(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether production code denies `unwrap`, `expect`, `todo!`, `unimplemented!`,
+    /// `unreachable!`, `panic!`, unchecked indexing and narrowing `as` casts.
+    pub const fn denies_prod_panics(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether matches on finite enums must name every variant explicitly.
+    pub const fn denies_finite_enum_wildcards(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether observable or hashed output requires deterministic collection order.
+    pub const fn requires_deterministic_collections(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether wire parsers must bound allocation counts and recursion depth.
+    pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates deny `macro_rules!` and procedural macros.
+    pub const fn denies_macros(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether crates enable `comptime fn(...) -> type` and synthesis of structs
+    /// and enums from reflected type information.
+    pub const fn enables_comptime_type_fns(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether the default prelude imports `Vec`, `String`, `Map`, `Set`, `Box` and `Soa`
+    /// with 0-byte allocator storage via `using alloc`, plus macro-free `fmt` and `out::println`.
+    pub const fn forces_cap_prelude(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_cap_prelude(),
+            None => self.syntax.forces_cap_prelude(),
+        }
+    }
+
+    /// Whether the compiler inserts `DropWith<Alloc<'_>>` for `#[blaze::linear]` values
+    /// at lexical scope exit, eliminating manual `LinearGuard` and `GuardedVec` wrappers.
+    pub const fn forces_auto_drop_with(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_auto_drop_with(),
+            None => self.syntax.forces_auto_drop_with(),
+        }
+    }
+
+    /// Whether the compiler lowers `fn main() using ...` and `#[blaze::test]` directly
+    /// without entry or test macros.
+    pub const fn forces_native_entry_and_test(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_native_entry_and_test(),
+            None => self.syntax.forces_native_entry_and_test(),
+        }
+    }
+
+    /// Whether `comptime fn(...) -> type` runs directly in type position without
+    /// generator macros such as `bitflags!`, `soa!`, `row!`, `columns!` or `define_*!`.
+    pub const fn forces_comptime_type_position(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_comptime_type_position(),
+            None => self.syntax.forces_comptime_type_position(),
+        }
+    }
+
+    /// Whether conversions must be checked or fallible and finite enum matches exhaustive.
+    /// This rules out panicking `unwrap` and `expect`, unchecked `as` casts, `macro_rules!`
+    /// and procedural macros.
+    pub const fn forces_safe_defaults(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_safe_defaults(),
+            None => self.syntax.forces_safe_defaults(),
+        }
+    }
+
+    /// Whether functions are pure by default and runtime capabilities are disjoint
+    /// from intrinsic compile-time effects. See [`Edition::forces_explicit_effects`].
+    pub const fn forces_explicit_effects(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_explicit_effects(),
+            None => self.syntax.forces_explicit_effects(),
+        }
+    }
+
+    /// Whether each concept has one canonical syntax.
+    /// See [`Edition::forces_single_canonical_syntax`].
+    pub const fn forces_single_canonical_syntax(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_single_canonical_syntax(),
+            None => self.syntax.forces_single_canonical_syntax(),
+        }
+    }
+
+    /// Whether this edition requires checked integer arithmetic in both debug and release builds.
+    /// Integer `+`, `-` and `*` require a `T is lo..=hi` refinement proof or a runtime
+    /// check that traps on overflow. Request wrapping explicitly with `.wrapping_*`
+    /// and saturation explicitly with `.saturating_*`.
+    /// See [`Edition::forces_checked_arith`].
+    pub const fn forces_checked_arith(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_checked_arith(),
+            None => self.syntax.forces_checked_arith(),
+        }
+    }
+
+    /// Whether callers must name arguments for adjacent parameters of the same type.
+    /// See [`Edition::forces_named_ambiguous_args`].
+    pub const fn forces_named_ambiguous_args(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_named_ambiguous_args(),
+            None => self.syntax.forces_named_ambiguous_args(),
+        }
+    }
+
+    /// Whether glob imports are banned outside the edition prelude.
+    /// See [`Edition::denies_glob_imports`].
+    pub const fn denies_glob_imports(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.denies_glob_imports(),
+            None => self.syntax.denies_glob_imports(),
+        }
+    }
+
+    /// Whether diagnostics emit typed witnesses and machine-applicable fixes by default.
+    /// See [`Edition::forces_witness_diagnostics`].
+    pub const fn forces_witness_diagnostics(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forces_witness_diagnostics(),
+            None => self.syntax.forces_witness_diagnostics(),
+        }
     }
 
     /// Whether the manifest must reject build scripts and proc-macro targets.
@@ -482,12 +950,9 @@ impl Extensions {
         Extensions::ENUM_LITERALS,
     ];
     /// How many low bits the set takes: one per extension.
-    pub const BITS: u32 = {
-        let bytes = Self::ALL.len().to_le_bytes();
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    };
+    pub const BITS: u32 = Self::KNOWN.count_ones();
     /// Every bit some extension has.
-    const KNOWN: u8 = (1 << Self::BITS) - 1;
+    const KNOWN: u8 = Self::ALL_BLAZE.bits;
 
     /// The set as one byte, for a key or an encoding, as [`Extensions::from_bits`] reads it
     /// back.
@@ -619,8 +1084,27 @@ mod blaze_edition_tests {
 
     use super::{
         BlazeEdition, Edition, Extensions, FileEdition, KnownBlazeEditions, NoEdition, PackageEdition,
-        ParseEditionError,
+        ParseEditionError, VerificationEnabled,
     };
+
+    #[test]
+    fn edition_discriminants() {
+        for (raw, edition) in (0u32..).zip(Edition::iter()) {
+            assert_eq!(Edition::from_u32(raw), edition);
+        }
+        assert_eq!(Edition::from_u32(4), Edition::DEFAULT);
+        assert_eq!(Edition::from_u32(u32::MAX), Edition::DEFAULT);
+    }
+
+    #[test]
+    fn verification_is_separate_from_token_extensions() {
+        assert_eq!(Extensions::BITS, 7);
+        assert_eq!(VerificationEnabled::default(), VerificationEnabled::Disabled);
+        assert_eq!(VerificationEnabled::from_bool(false), VerificationEnabled::Disabled);
+        assert_eq!(VerificationEnabled::from_bool(true), VerificationEnabled::Enabled);
+        assert!(!VerificationEnabled::Disabled.is_enabled());
+        assert!(VerificationEnabled::Enabled.is_enabled());
+    }
 
     /// What `args` prints, inline: no test here prints past 128 bytes, and one that did is
     /// refused by name rather than cut.
@@ -654,6 +1138,150 @@ mod blaze_edition_tests {
         assert_eq!(BlazeEdition::NEXT, *BlazeEdition::ALL.last().unwrap());
         assert_eq!(BlazeEdition::Blaze2026_11.rust(), Edition::Edition2024);
         assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
+    }
+
+    #[test]
+    fn only_blaze_editions_enable_safety_defaults() {
+        const fn syntax_policy(edition: Edition) -> [bool; 8] {
+            [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+                edition.denies_macros(),
+                edition.enables_comptime_type_fns(),
+            ]
+        }
+
+        const fn blaze_policy(edition: BlazeEdition) -> [bool; 8] {
+            [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+                edition.denies_macros(),
+                edition.enables_comptime_type_fns(),
+            ]
+        }
+
+        const fn package_policy(edition: PackageEdition) -> [bool; 8] {
+            [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+                edition.denies_macros(),
+                edition.enables_comptime_type_fns(),
+            ]
+        }
+
+        const RUST_2024: [bool; 8] = syntax_policy(Edition::Edition2024);
+        const BLAZE_2026_11: [bool; 8] = blaze_policy(BlazeEdition::Blaze2026_11);
+        const RUST_DEFAULT: [bool; 8] = package_policy(PackageEdition::DEFAULT);
+        const BLAZE_DEFAULT: [bool; 8] = package_policy(PackageEdition::BLAZE_DEFAULT);
+        assert_eq!(RUST_2024, [false; 8]);
+        assert_eq!(BLAZE_2026_11, [true; 8]);
+        assert_eq!(RUST_DEFAULT, [false; 8]);
+        assert_eq!(BLAZE_DEFAULT, [true; 8]);
+
+        for syntax in Edition::iter() {
+            let package = PackageEdition { syntax, blaze: None };
+            assert_eq!(syntax_policy(syntax), [false; 8], "{syntax:?}");
+            assert_eq!(package_policy(package), [false; 8], "{package:?}");
+        }
+        for blaze in BlazeEdition::ALL {
+            let package = PackageEdition::of_manifest(blaze.manifest()).expect("blaze edition");
+            assert_eq!(blaze_policy(blaze), [true; 8], "{blaze:?}");
+            assert_eq!(package_policy(package), [true; 8], "{package:?}");
+        }
+    }
+
+    #[test]
+    fn only_blaze_editions_force_the_good_way() -> Result<(), NoEdition> {
+        const fn syntax_capabilities(edition: Edition) -> [bool; 11] {
+            [
+                edition.forces_cap_prelude(),
+                edition.forces_auto_drop_with(),
+                edition.forces_native_entry_and_test(),
+                edition.forces_comptime_type_position(),
+                edition.forces_safe_defaults(),
+                edition.forces_explicit_effects(),
+                edition.forces_single_canonical_syntax(),
+                edition.forces_checked_arith(),
+                edition.forces_named_ambiguous_args(),
+                edition.denies_glob_imports(),
+                edition.forces_witness_diagnostics(),
+            ]
+        }
+
+        const fn blaze_capabilities(edition: BlazeEdition) -> [bool; 11] {
+            [
+                edition.forces_cap_prelude(),
+                edition.forces_auto_drop_with(),
+                edition.forces_native_entry_and_test(),
+                edition.forces_comptime_type_position(),
+                edition.forces_safe_defaults(),
+                edition.forces_explicit_effects(),
+                edition.forces_single_canonical_syntax(),
+                edition.forces_checked_arith(),
+                edition.forces_named_ambiguous_args(),
+                edition.denies_glob_imports(),
+                edition.forces_witness_diagnostics(),
+            ]
+        }
+
+        const fn package_capabilities(edition: PackageEdition) -> [bool; 11] {
+            [
+                edition.forces_cap_prelude(),
+                edition.forces_auto_drop_with(),
+                edition.forces_native_entry_and_test(),
+                edition.forces_comptime_type_position(),
+                edition.forces_safe_defaults(),
+                edition.forces_explicit_effects(),
+                edition.forces_single_canonical_syntax(),
+                edition.forces_checked_arith(),
+                edition.forces_named_ambiguous_args(),
+                edition.denies_glob_imports(),
+                edition.forces_witness_diagnostics(),
+            ]
+        }
+
+        const RUST: [[bool; 11]; 4] = [
+            syntax_capabilities(Edition::Edition2015),
+            syntax_capabilities(Edition::Edition2018),
+            syntax_capabilities(Edition::Edition2021),
+            syntax_capabilities(Edition::Edition2024),
+        ];
+        const BLAZE: [[bool; 11]; 2] = [
+            blaze_capabilities(BlazeEdition::Blaze2026_11),
+            blaze_capabilities(BlazeEdition::Blaze2027),
+        ];
+        const RUST_DEFAULT: [bool; 11] = package_capabilities(PackageEdition::DEFAULT);
+        const BLAZE_DEFAULT: [bool; 11] = package_capabilities(PackageEdition::BLAZE_DEFAULT);
+        assert_eq!(RUST, [[false; 11]; 4]);
+        assert_eq!(BLAZE, [[true; 11]; 2]);
+        assert_eq!(RUST_DEFAULT, [false; 11]);
+        assert_eq!(BLAZE_DEFAULT, [true; 11]);
+
+        for syntax in Edition::iter() {
+            assert_eq!(syntax_capabilities(syntax), [false; 11], "{syntax:?}");
+        }
+        for year in ["2015", "2018", "2021", "2024"] {
+            let package = PackageEdition::of_manifest(year)?;
+            assert_eq!(package_capabilities(package), [false; 11], "{year}");
+        }
+        for blaze in BlazeEdition::ALL {
+            assert_eq!(blaze_capabilities(blaze), [true; 11], "{blaze:?}");
+            let package = PackageEdition::of_manifest(blaze.manifest())?;
+            assert_eq!(package_capabilities(package), [true; 11], "{package:?}");
+        }
+        Ok(())
     }
 
     #[test]

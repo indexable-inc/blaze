@@ -16,6 +16,11 @@
 //! 4. Measured monomorphization dedup ratio on a realistic multi-type fixture.
 
 
+use crate::test_assert::Must;
+#[path = "../support/count.rs"]
+mod count;
+use count::len_f64;
+
 use std::collections::HashMap;
 
 use blaze_emit::{Isa, Os};
@@ -53,7 +58,7 @@ fn builder() -> Builder {
         settings: Settings::baseline(OVERFLOW, blaze_build::Panic::Unwind),
         toolchain: ToolchainId([7; 32]),
         producer: producer(),
-        edition: edition::PackageEdition::of_manifest("2024").expect("2024 is an edition"),
+        edition: edition::PackageEdition::of_manifest("2024").must("2024 is an edition"),
     }
 }
 
@@ -119,7 +124,7 @@ struct Fixture {
 fn fixture(text: &str) -> Fixture {
     let a = alloc();
     let files = [(String::from(ROOT), String::from(text))];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "poly", dir: DIR, root: ROOT, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
@@ -140,7 +145,7 @@ fn fixture(text: &str) -> Fixture {
 
 fn reader(f: &Fixture) -> NamesRecords<'static> {
     let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("reader frame")));
+    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("reader frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
     let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
@@ -197,7 +202,7 @@ fn ids_of(f: &Fixture) -> TextIds {
     }
     assert!(records.errors().is_empty(), "records errors: {:?}", records.errors());
     rows.sort_by_key(|r| r.0);
-    TextIds { rows, entry: entry.expect("program has main") }
+    TextIds { rows, entry: entry.must("program has main") }
 }
 
 fn fn_named(f: &Fixture, name: &str) -> ItemKey {
@@ -442,16 +447,16 @@ pub extern "C-unwind" fn main() -> u64 {
     );
 
     // Verify `main`'s stored `EntryView` in `MemoryStore` is readable and valid!
-    let main_key = summary.walk.key(0).expect("main has CodeKey");
-    let main_entry_bytes = store.get(main_key).expect("store lookup").expect("main stored in MemoryStore");
-    let main_view = EntryView::read(main_entry_bytes).expect("main EntryView valid");
+    let main_key = summary.walk.key(0).must("main has CodeKey");
+    let main_entry_bytes = store.get(main_key).must("store lookup").must("main stored in MemoryStore");
+    let main_view = EntryView::read(main_entry_bytes).must("main EntryView valid");
     let mut declared_count = 0usize;
     main_view
         .each_declared::<()>(|_| {
             declared_count += 1;
             Ok(())
         }, |e| panic!("malformed declared row: {e}"))
-        .unwrap();
+        .must("visit declarations");
     assert!(declared_count >= 10, "main declares canonical callees, got {declared_count}");
     assert!(
         summary.poly_stats.canonicalized_calls >= 10,
@@ -712,7 +717,7 @@ pub extern "C-unwind" fn main() -> u64 {
         + instances_of(&summary, fn_named(&f, "id")).len()
         + instances_of(&summary, fn_named(&f, "pick")).len();
 
-    let ratio = pre_poly_generic_instances as f64 / post_poly_generic_instances as f64;
+    let ratio = len_f64(pre_poly_generic_instances) / len_f64(post_poly_generic_instances);
     println!(
         "poly_canon multi-type fixture: generic instances {pre_poly_generic_instances} -> {post_poly_generic_instances} ({ratio:.2}x reduction), total reached={}, poly_stats={:?}",
         summary.counts.reached, summary.poly_stats
@@ -1037,7 +1042,7 @@ pub extern "C-unwind" fn main() -> u64 {
 "#;
 
     struct CapturingMaker<'n> {
-        inner: Maker<'n>,
+        inner: Maker<'n, GrantFixture>,
         captured: HashMap<Vec<u8>, Vec<u8>>,
     }
 
@@ -1211,7 +1216,7 @@ pub extern "C-unwind" fn main() -> u64 {
         }
 
         // Cross-check EVERY direct `Op::Call` / `Op::Invoke` in `main` against its callee's LIR signature!
-        let main_built = by_sym.get(&walk.symbol(0)).expect("main captured LIR");
+        let main_built = by_sym.get(&walk.symbol(0)).must("main captured LIR");
         let main_v = main_built.func.view();
         let mut checked_calls = 0usize;
         for at in 0..main_v.len() {
@@ -1219,17 +1224,17 @@ pub extern "C-unwind" fn main() -> u64 {
             if op != Op::Call && op != Op::Invoke {
                 continue;
             }
-            let start = main_v.data[at] as usize;
+            let start = usize::try_from(main_v.data[at]).must("LIR index or count");
             let words = &main_v.extra[start..];
-            let ref_id = words[0] as usize;
+            let ref_id = usize::try_from(words[0]).must("LIR index or count");
             let (count_idx, args_start) = if op == Op::Call { (2, 3) } else { (4, 5) };
-            let arg_count = words[count_idx] as usize;
+            let arg_count = usize::try_from(words[count_idx]).must("LIR index or count");
             let call_args = &words[args_start..args_start + arg_count];
             let r = main_v.refs[ref_id];
-            if r.kind != RefKind::Func as u32 {
+            if RefKind::from_word(r.kind) != Some(RefKind::Func) {
                 continue;
             }
-            let BuiltCallee::Symbol(callee_sym) = main_built.funcs[r.place as usize] else {
+            let BuiltCallee::Symbol(callee_sym) = main_built.funcs[usize::try_from(r.place).must("LIR index or count")] else {
                 continue;
             };
             let Some(callee_built) = by_sym.get(&callee_sym) else {
@@ -1244,7 +1249,7 @@ pub extern "C-unwind" fn main() -> u64 {
             );
             for (k, param_inst) in callee_params.enumerate() {
                 let want = Ty(callee_v.tys[param_inst]);
-                let has = Ty(main_v.tys[call_args[k] as usize]);
+                let has = Ty(main_v.tys[usize::try_from(call_args[k]).must("LIR index or count")]);
                 assert_eq!(
                     want, has,
                     "LIR param {k} Ty mismatch at main inst v{at} (lir_only={lir_only}): callee expects {want:?}, caller passed {has:?}"
@@ -1365,7 +1370,7 @@ pub fn main() -> usize {
     let mut maker_t0 = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
     maker_t0.share_front(std::sync::Arc::clone(&sf));
     let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc())
-        .expect("Tier-0 walk");
+        .must("Tier-0 walk");
 
     let mut declared_syms = std::collections::BTreeSet::new();
     let mut outer_rows = Vec::new();
@@ -1394,7 +1399,7 @@ pub fn main() -> usize {
         let mut lir_decl = DeclaredList::new_in(alloc());
         let built = maker_t1
             .build_lir_with_reach_in(&LocalGrant, outer_key, walk.name(row), Some(&mut lir_decl), shared_alloc)
-            .expect("build_lir_with_reach_in for outer<T>");
+            .must("build_lir_with_reach_in for outer<T>");
         for callee in built.funcs.iter() {
             if let BuiltCallee::Symbol(sym) = *callee {
                 assert!(

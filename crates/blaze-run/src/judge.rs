@@ -178,18 +178,18 @@ impl fmt::Display for JudgeError {
                 write!(
                     f,
                     "the {side}'s tests are not sorted by item and each once at item {}: the judge takes them so (rule 25)",
-                    Hex(&item.0[..8])
+                    Hex(item.0.first_chunk::<8>().ok_or(fmt::Error)?)
                 )
             }
             JudgeError::MovedOrder { name } => write!(
                 f,
                 "the moved functions are not sorted by name and each once at function {}: the judge takes them so (rule 25)",
-                Hex(&name.0[..8])
+                Hex(name.0.first_chunk::<8>().ok_or(fmt::Error)?)
             ),
             JudgeError::ExpectationOrder { read } => write!(
                 f,
                 "the moved expectations are not sorted by name and each once at read {}: the judge takes them so (rule 25)",
-                Hex(&read.0[..8])
+                Hex(read.0.first_chunk::<8>().ok_or(fmt::Error)?)
             ),
         }
     }
@@ -222,7 +222,7 @@ impl Kind {
     }
 
     pub const fn rule(self) -> u16 {
-        JUDGE_RULE_FIRST + self.code() as u16
+        JUDGE_RULE_FIRST + blaze_own::blaze_int::Cast::<u8, u16>::widen(self.code())
     }
 
     /// Whether CI refuses a merge with it unless the pull request carries `Judge-changed: <test
@@ -432,7 +432,7 @@ impl JudgeFinding {
     /// where "in the change .." is `in the change that moved function 0700000000000000 it
     /// entered`, or `in a change the head cannot place: it has no last run of the test`.
     pub fn message(&self, out: &mut dyn fmt::Write) -> fmt::Result {
-        let test = Hex(&self.test.0[..8]);
+        let test = Hex(self.test.0.first_chunk::<8>().ok_or(fmt::Error)?);
         match self.changed {
             Changed::TestDeleted { last } => {
                 write!(out, "test {test} was deleted; ")?;
@@ -457,7 +457,7 @@ impl JudgeFinding {
                 }
             }
             Changed::ExpectationChanged { read, more } => {
-                write!(out, "test {test} read expectation {}, which changed", Hex(&read.0[..8]))?;
+                write!(out, "test {test} read expectation {}, which changed", Hex(read.0.first_chunk::<8>().ok_or(fmt::Error)?))?;
                 if more > 0 {
                     write!(out, " (and {more} more)")?;
                 }
@@ -465,7 +465,7 @@ impl JudgeFinding {
             Changed::JudgeAndCodeMoved => write!(out, "test {test}'s own body moved")?,
         }
         match self.reach {
-            Reach::Entered(function) => write!(out, " in the change that moved function {} it entered", Hex(&function.0[..8])),
+            Reach::Entered(function) => write!(out, " in the change that moved function {} it entered", Hex(function.0.first_chunk::<8>().ok_or(fmt::Error)?)),
             Reach::Unknown => out.write_str(" in a change the head cannot place: it has no last run of the test"),
             // Only a deletion is gone, and it returned above.
             Reach::Gone => Ok(()),
@@ -501,10 +501,10 @@ impl JudgeFinding {
                 out[DETAIL_AT + 1] = to.code();
             }
             Changed::BudgetLowered { from, to } => {
-                put_budget(&mut out, 0, from);
+                put_budget::<0>(&mut out, from);
                 if let Some(to) = to {
                     out[DETAIL_AT] = 1;
-                    put_budget(&mut out, 1, to);
+                    put_budget::<1>(&mut out, to);
                 }
             }
             Changed::ExpectationChanged { read, more } => {
@@ -534,38 +534,27 @@ fn budget(out: &mut dyn fmt::Write, budget: Budget) -> fmt::Result {
 }
 
 /// Writes a budget into side 0 (base) or 1 (tree) of the record's budget words.
-fn put_budget(out: &mut [u8; RECORD], side: usize, budget: Budget) {
-    let cases = CASES_AT + side * 4;
-    let seeds = SEEDS_AT + side * 8;
-    let time = TIME_AT + side * 8;
+fn put_budget<const SIDE: usize>(out: &mut [u8; RECORD], budget: Budget) {
+    const { assert!(SIDE < 2) };
+    let cases = CASES_AT + SIDE * 4;
+    let seeds = SEEDS_AT + SIDE * 8;
+    let time = TIME_AT + SIDE * 8;
     out[cases..cases + 4].copy_from_slice(&budget.cases.to_le_bytes());
     out[seeds..seeds + 8].copy_from_slice(&budget.seeds.to_le_bytes());
     out[time..time + 8].copy_from_slice(&budget.time.0.to_le_bytes());
 }
 
-fn get_budget(bytes: &[u8], side: usize) -> Budget {
-    let cases = CASES_AT + side * 4;
-    let seeds = SEEDS_AT + side * 8;
-    let time = TIME_AT + side * 8;
-    Budget { cases: le32(bytes, cases), seeds: le64(bytes, seeds), time: Nanos(le64(bytes, time)) }
+fn get_budget<const SIDE: usize>(bytes: &[u8; RECORD]) -> Result<Budget, JudgeRecordError> {
+    const { assert!(SIDE < 2) };
+    Ok(Budget {
+        cases: u32::from_le_bytes(word(bytes, CASES_AT + SIDE * 4)?),
+        seeds: u64::from_le_bytes(word(bytes, SEEDS_AT + SIDE * 8)?),
+        time: Nanos(u64::from_le_bytes(word(bytes, TIME_AT + SIDE * 8)?)),
+    })
 }
 
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0u8; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
-}
-
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(word)
-}
-
-fn word32(bytes: &[u8], at: usize) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word.copy_from_slice(&bytes[at..at + 32]);
-    word
+fn word<const N: usize>(bytes: &[u8; RECORD], at: usize) -> Result<[u8; N], JudgeRecordError> {
+    bytes.get(at..).and_then(|tail| tail.first_chunk::<N>()).copied().ok_or(JudgeRecordError::Word { at })
 }
 
 fn panics(byte: u8, at: usize) -> Result<Panics, JudgeRecordError> {
@@ -580,12 +569,10 @@ fn panics(byte: u8, at: usize) -> Result<Panics, JudgeRecordError> {
 /// Opens one finding's record: the length, magic, version, kind code, reach tag and detail
 /// bytes checked, then the value encoded again and compared, so stray bytes are refused.
 pub fn open(bytes: &[u8]) -> Result<JudgeFinding, JudgeRecordError> {
-    if bytes.len() < 8 || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
+    if !bytes.starts_with(&MAGIC) || !bytes.get(4..).is_some_and(|tail| tail.starts_with(&VERSION.to_le_bytes())) {
         return Err(JudgeRecordError::NotThisRecord);
     }
-    if bytes.len() != RECORD {
-        return Err(JudgeRecordError::Length { len: bytes.len() });
-    }
+    let bytes: &[u8; RECORD] = bytes.try_into().map_err(|_| JudgeRecordError::Length { len: bytes.len() })?;
     let detail = bytes[DETAIL_AT];
     let changed = match bytes[KIND_AT] {
         0 => Changed::TestDeleted {
@@ -603,26 +590,26 @@ pub fn open(bytes: &[u8]) -> Result<JudgeFinding, JudgeRecordError> {
             to: panics(bytes[DETAIL_AT + 1], DETAIL_AT + 1)?,
         },
         3 => Changed::BudgetLowered {
-            from: get_budget(bytes, 0),
+            from: get_budget::<0>(bytes)?,
             to: match detail {
                 0 => None,
-                1 => Some(get_budget(bytes, 1)),
+                1 => Some(get_budget::<1>(bytes)?),
                 _ => return Err(JudgeRecordError::Word { at: DETAIL_AT }),
             },
         },
-        4 => Changed::ExpectationChanged { read: ReadName(word32(bytes, READ_AT)), more: le32(bytes, MORE_AT) },
+        4 => Changed::ExpectationChanged { read: ReadName(word(bytes, READ_AT)?), more: u32::from_le_bytes(word(bytes, MORE_AT)?) },
         7 => Changed::JudgeAndCodeMoved,
         code => return Err(JudgeRecordError::Kind { code }),
     };
     let reach = match bytes[REACH_AT] {
         0 => Reach::Gone,
-        1 => Reach::Entered(FnName(word32(bytes, ENTERED_AT))),
+        1 => Reach::Entered(FnName(word(bytes, ENTERED_AT)?)),
         2 => Reach::Unknown,
         tag => return Err(JudgeRecordError::Reach { tag }),
     };
     let now = match bytes[HAS_NOW_AT] {
         0 => None,
-        1 => Some(TestId(word32(bytes, NOW_AT))),
+        1 => Some(TestId(word(bytes, NOW_AT)?)),
         _ => return Err(JudgeRecordError::Word { at: HAS_NOW_AT }),
     };
     // A deletion, and only a deletion, has no tree test and is gone.
@@ -634,15 +621,15 @@ pub fn open(bytes: &[u8]) -> Result<JudgeFinding, JudgeRecordError> {
         return Err(JudgeRecordError::Word { at: REACH_AT });
     }
     let finding = JudgeFinding {
-        test: TestId(word32(bytes, TEST_AT)),
+        test: TestId(word(bytes, TEST_AT)?),
         now,
-        item: TestItem(word32(bytes, ITEM_AT)),
-        base: CheckoutKey(word32(bytes, BASE_AT)),
-        tree: CheckoutKey(word32(bytes, TREE_AT)),
+        item: TestItem(word(bytes, ITEM_AT)?),
+        base: CheckoutKey(word(bytes, BASE_AT)?),
+        tree: CheckoutKey(word(bytes, TREE_AT)?),
         reach,
         changed,
     };
-    if finding.encode()[..] != *bytes {
+    if finding.encode() != *bytes {
         return Err(JudgeRecordError::NotCanonical);
     }
     Ok(finding)
@@ -654,21 +641,21 @@ pub fn open(bytes: &[u8]) -> Result<JudgeFinding, JudgeRecordError> {
 pub fn judge(change: &Change<'_>, out: &mut Vec<JudgeFinding>) -> Result<(), JudgeError> using alloc: Alloc<'_> {
     rows_in_order(change.base, Side::Base)?;
     rows_in_order(change.tree, Side::Tree)?;
-    for pair in change.moved.windows(2) {
-        if pair[0] >= pair[1] {
-            return Err(JudgeError::MovedOrder { name: pair[1] });
+    for (a, b) in change.moved.iter().zip(change.moved.iter().skip(1)) {
+        if a >= b {
+            return Err(JudgeError::MovedOrder { name: *b });
         }
     }
-    for pair in change.expectations.windows(2) {
-        if pair[0] >= pair[1] {
-            return Err(JudgeError::ExpectationOrder { read: pair[1] });
+    for (a, b) in change.expectations.iter().zip(change.expectations.iter().skip(1)) {
+        if a >= b {
+            return Err(JudgeError::ExpectationOrder { read: *b });
         }
     }
     // One merge walk over both sides by item: a tree row before the base row is an added test,
     // which has no judge to weaken.
     let mut at = 0;
     for base in change.base {
-        while at < change.tree.len() && change.tree[at].item < base.item {
+        while change.tree.get(at).is_some_and(|tree| tree.item < base.item) {
             at += 1;
         }
         let last = change.head.row(base.asked.test);
@@ -692,9 +679,9 @@ pub fn judge(change: &Change<'_>, out: &mut Vec<JudgeFinding>) -> Result<(), Jud
 }
 
 fn rows_in_order(rows: &[JudgeRow<'_>], side: Side) -> Result<(), JudgeError> {
-    for pair in rows.windows(2) {
-        if pair[0].item >= pair[1].item {
-            return Err(JudgeError::RowOrder { side, item: pair[1].item });
+    for (a, b) in rows.iter().zip(rows.iter().skip(1)) {
+        if a.item >= b.item {
+            return Err(JudgeError::RowOrder { side, item: b.item });
         }
     }
     Ok(())
@@ -748,9 +735,8 @@ fn both_sides(
     let mut read = None;
     let mut more = 0u32;
     for ask in change.head.asks(row) {
-        if let Ask::Read(name) = ask
-            && change.expectations.binary_search(&name).is_ok()
-        {
+        let Ask::Read(name) = ask else { continue };
+        if change.expectations.binary_search(&name).is_ok() {
             match read {
                 None => read = Some(name),
                 Some(_) => more = more.saturating_add(1),

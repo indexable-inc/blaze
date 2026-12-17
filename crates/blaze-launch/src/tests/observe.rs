@@ -112,13 +112,13 @@ impl Sim {
         Sim {
             overlay: Observe::planted(SLOTS, alloc, plant),
             out: Vec::new_in(alloc),
-            word: vec![Slotword::Lazy; SLOTS as usize],
-            bodyword: vec![None; SLOTS as usize],
+            word: vec![Slotword::Lazy; crate::index(SLOTS)],
+            bodyword: vec![None; crate::index(SLOTS)],
             pending: VecDeque::new(),
-            published: vec![Vec::new(); SLOTS as usize],
-            fast: vec![None; SLOTS as usize],
-            opt: vec![None; SLOTS as usize],
-            observed: vec![None; SLOTS as usize],
+            published: vec![Vec::new(); crate::index(SLOTS)],
+            fast: vec![None; crate::index(SLOTS)],
+            opt: vec![None; crate::index(SLOTS)],
+            observed: vec![None; crate::index(SLOTS)],
             threads: [Thread::Idle; THREADS],
             next_addr: 1000,
         }
@@ -131,7 +131,7 @@ impl Sim {
         };
         let any_observed = inlined
             .iter()
-            .any(|&c| c as usize != slot && self.observed[c as usize].is_some());
+            .any(|&c| crate::index(c) != slot && self.observed[crate::index(c)].is_some());
         if any_observed { Some(fast) } else { Some(opt_addr) }
     }
 
@@ -146,8 +146,8 @@ impl Sim {
     fn apply_one(&mut self) {
         if let Some(write) = self.pending.pop_front() {
             match write {
-                ObserveWrite::Body { slot, body } => self.bodyword[slot.0 as usize] = Some(body),
-                ObserveWrite::Slot { slot, to } => self.word[slot.0 as usize] = to,
+                ObserveWrite::Body { slot, body } => self.bodyword[crate::index(slot.0)] = Some(body),
+                ObserveWrite::Slot { slot, to } => self.word[crate::index(slot.0)] = to,
             }
         }
     }
@@ -155,15 +155,15 @@ impl Sim {
     fn publish(&mut self, slot: Slot) {
         let body = self.next_addr;
         self.next_addr += 1;
-        self.published[slot.0 as usize].push(body);
-        self.fast[slot.0 as usize] = Some(body);
-        self.opt[slot.0 as usize] = None;
+        self.published[crate::index(slot.0)].push(body);
+        self.fast[crate::index(slot.0)] = Some(body);
+        self.opt[crate::index(slot.0)] = None;
         self.overlay.publish(slot, body, &mut self.out);
         self.queue();
     }
 
     fn publish_optimized(&mut self, slot: Slot, inlined_mask: u8) {
-        if self.fast[slot.0 as usize].is_none() {
+        if self.fast[crate::index(slot.0)].is_none() {
             return;
         }
         let body = self.next_addr;
@@ -176,8 +176,8 @@ impl Sim {
                 callee_slots.push(Slot(c));
             }
         }
-        self.published[slot.0 as usize].push(body);
-        self.opt[slot.0 as usize] = Some((body, callees));
+        self.published[crate::index(slot.0)].push(body);
+        self.opt[crate::index(slot.0)] = Some((body, callees));
         self.overlay.publish_optimized(slot, body, &callee_slots, &mut self.out);
         self.queue();
     }
@@ -186,30 +186,42 @@ impl Sim {
         self.overlay.observe(&[slot], kind, stub_at, &mut self.out);
         self.queue();
         if self.overlay.body(slot).is_some() {
-            self.observed[slot.0 as usize] = Some(kind);
+            self.observed[crate::index(slot.0)] = Some(kind);
         }
     }
 
     fn plain(&mut self, slot: Slot) {
         self.overlay.plain(&[slot], &mut self.out);
         self.queue();
-        self.observed[slot.0 as usize] = None;
+        self.observed[crate::index(slot.0)] = None;
     }
 
     /// A thread loads the slot word, to call through it.
     fn load_word(&mut self, thread: usize, slot: Slot) {
         if let Thread::Idle = self.threads[thread] {
             self.threads[thread] =
-                Thread::InCall { slot, word: self.word[slot.0 as usize], body: None };
+                Thread::InCall { slot, word: self.word[crate::index(slot.0)], body: None };
         }
     }
 
-    /// A thread whose slot word was a stub loads the body word.
-    fn load_body(&mut self, thread: usize) {
-        if let Thread::InCall { slot, word: Slotword::Stub { .. }, body } = &mut self.threads[thread]
+    fn stub_target(&self, thread: usize, slot: Slot) -> Result<u64, Found> {
+        self.bodyword[crate::index(slot.0)].ok_or_else(|| {
+            found(
+                Broke::Unset,
+                format!("thread {thread} followed a stub of slot {} to an unset body word", slot.0),
+            )
+        })
+    }
+
+    /// A thread whose slot word was a stub loads the body word once.
+    fn load_body(&mut self, thread: usize) -> Result<(), Found> {
+        if let Thread::InCall { slot, word: word @ Slotword::Stub { .. }, body: None } =
+            self.threads[thread]
         {
-            *body = Some(self.bodyword[slot.0 as usize].unwrap_or(0));
+            let body = Some(self.stub_target(thread, slot)?);
+            self.threads[thread] = Thread::InCall { slot, word, body };
         }
+        Ok(())
     }
 
     /// A thread finishes its call and reaches a body. The oracle checks where.
@@ -218,24 +230,16 @@ impl Sim {
             return Ok(());
         };
         self.threads[thread] = Thread::Idle;
-        let published = &self.published[slot.0 as usize];
+        let published = &self.published[crate::index(slot.0)];
         let reached = match word {
             // Not yet resolved: a lazy slot's call does not reach a body here.
             Slotword::Lazy => return Ok(()),
             Slotword::Body(addr) => addr,
             Slotword::Stub { .. } => match body {
-                // Loaded the stub but not the body word: reaches wherever the body word points
-                // when it jumps; take the memory now (a later load is no weaker a check).
-                None => self.bodyword[slot.0 as usize].unwrap_or(0),
                 Some(addr) => addr,
+                None => self.stub_target(thread, slot)?,
             },
         };
-        if reached == 0 {
-            return Err(found(
-                Broke::Unset,
-                format!("thread {thread} followed a stub of slot {} to an unset body word", slot.0),
-            ));
-        }
         if !published.contains(&reached) {
             return Err(found(
                 Broke::Wrong,
@@ -251,7 +255,7 @@ impl Sim {
             self.apply_one();
         }
         for slot in 0..SLOTS {
-            let s = slot as usize;
+            let s = crate::index(slot);
             let Some(expected) = self.expected_body(s) else {
                 continue;
             };
@@ -260,7 +264,7 @@ impl Sim {
             if let Some((opt_addr, ref inlined)) = self.opt[s] {
                 let any_observed = inlined
                     .iter()
-                    .any(|&c| c as usize != s && self.observed[c as usize].is_some());
+                    .any(|&c| crate::index(c) != s && self.observed[crate::index(c)].is_some());
                 if any_observed && self.bodyword[s] == Some(opt_addr) {
                     return Err(found(
                         Broke::InlinedBypass,
@@ -329,11 +333,11 @@ fn pick(tape: &Tape, max: usize, label: &'static str) -> usize {
 }
 
 fn op(tape: &Tape) -> Op {
-    let slot = pick(tape, SLOTS as usize - 1, "slot") as u32;
+    let slot = u32::try_from(pick(tape, crate::index(SLOTS) - 1, "slot")).expect("bounded draw");
     let thread = pick(tape, THREADS - 1, "thread");
     match pick(tape, 10, "op") {
         0 | 1 => Op::Publish(slot),
-        2 => Op::PublishOptimized(slot, pick(tape, (1 << SLOTS) - 1, "inlined") as u8),
+        2 => Op::PublishOptimized(slot, u8::try_from(pick(tape, (1 << SLOTS) - 1, "inlined")).expect("bounded draw")),
         3 => Op::Observe(
             slot,
             match pick(tape, 3, "kind") {
@@ -380,10 +384,7 @@ fn run(ops: &[Op], plant: Plant) -> Result<(), Found> {
                 sim.load_word(thread, Slot(slot));
                 Ok(())
             }
-            Op::LoadBody(thread) => {
-                sim.load_body(thread);
-                Ok(())
-            }
+            Op::LoadBody(thread) => sim.load_body(thread),
             Op::Finish(thread) => sim.finish(thread),
             Op::Settle => sim.settle(),
         };
@@ -394,6 +395,32 @@ fn run(ops: &[Op], plant: Plant) -> Result<(), Found> {
         sim.finish(thread).map_err(at(format!(" (settling thread {thread})")))?;
     }
     sim.settle().map_err(at(String::from(" (settling)")))
+}
+
+#[test]
+fn callers_retreat_before_the_callee_stub_is_visible() {
+    let mut sim = Sim::new(Plant::None);
+    sim.publish(Slot(0));
+    sim.publish(Slot(1));
+    sim.publish_optimized(Slot(0), 0b10);
+    sim.settle().expect("caller promoted");
+    sim.observe(Slot(1), Kind::Span);
+    while !sim.pending.is_empty() {
+        sim.apply_one();
+        if matches!(sim.word[1], Slotword::Stub { .. }) {
+            assert_eq!(sim.bodyword[0], sim.fast[0]);
+            assert_eq!(sim.word[0], Slotword::Body(sim.fast[0].expect("published")));
+        }
+    }
+    sim.settle().expect("callee observed");
+}
+
+#[test]
+fn an_unset_stub_target_is_reported_at_load() {
+    let mut sim = Sim::new(Plant::None);
+    sim.word[0] = Slotword::Stub { kind: Kind::Count, at: stub_at(Slot(0)) };
+    sim.load_word(0, Slot(0));
+    assert_eq!(sim.load_body(0).unwrap_err().broke, Broke::Unset);
 }
 
 /// The invariant: under every interleaving of the control thread and program threads, observe stubs keep observed slots on their stubs, publish body words before stubs, and never execute stale or inlined observed callees.

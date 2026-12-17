@@ -18,8 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use blaze_cas::plain::check_segment;
 use blaze_ids::ContentId;
-use blaze_own::{SharedAlloc, Vec as OwnVec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::Vec as CapVec};
 
+use crate::write_stderr_line;
 use crate::bootstrap_stream::{
     BOOTSTRAP_USAGE, BootstrapArgs, BootstrapCliOutcome, BootstrapEffect, BootstrapError,
     BootstrapSummary, BootstrapUnpacker, LocalStoreView, BundleDirEntry, parse_bootstrap_args,
@@ -35,20 +36,20 @@ const STDIN_CHUNK_BYTES: usize = 65_536;
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn next_staging_nonce() -> u64 {
+    // Only the sequence number is shared. It publishes no staging data.
     let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = u64::from(std::process::id());
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0u128, |d| d.as_nanos());
     let mut seed = [0u8; 32];
-    seed[0..8].copy_from_slice(&pid.to_le_bytes());
-    seed[8..16].copy_from_slice(&seq.to_le_bytes());
-    seed[16..32].copy_from_slice(&nanos.to_le_bytes());
+    let (process, timestamp) = seed.split_at_mut(16);
+    let (process_id, sequence) = process.split_at_mut(8);
+    process_id.copy_from_slice(&pid.to_le_bytes());
+    sequence.copy_from_slice(&seq.to_le_bytes());
+    timestamp.copy_from_slice(&nanos.to_le_bytes());
     let mixed = ContentId::of("blaze-launcher bootstrap staging nonce v1", &seed);
-    u64::from_le_bytes([
-        mixed.0[0], mixed.0[1], mixed.0[2], mixed.0[3], mixed.0[4], mixed.0[5], mixed.0[6],
-        mixed.0[7],
-    ])
+    crate::bootstrap_stream::segment_id_of(mixed)
 }
 
 /// Typed driver failure wrapping sans-IO unpacker errors and host IO errors without lossy erasure.
@@ -84,10 +85,13 @@ fn ensure_no_symlink_components(
     rel: &str,
     action: &'static str,
 ) -> Result<PathBuf, DriverError> {
-    if let Ok(meta) = fs::symlink_metadata(home)
-        && meta.file_type().is_symlink()
-    {
-        return Err(DriverError::SymlinkRefused { action });
+    match fs::symlink_metadata(home) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(DriverError::SymlinkRefused { action });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(detail) => return Err(DriverError::Io { action, detail }),
     }
     let mut current = home.to_path_buf();
     for segment in rel.split('/') {
@@ -187,10 +191,28 @@ fn verify_existing_release_matches(src_dir: &Path, dst_dir: &Path) -> Result<(),
         action: "reading staged release manifest for comparison",
         detail,
     })?;
-    let dst_manifest = fs::read(&dst_manifest_path).map_err(|detail| DriverError::Io {
-        action: "reading existing release manifest for comparison",
+    // Read at most one byte past the staged manifest, even if the existing file grows.
+    let expected_len = u64::try_from(src_manifest.len()).map_err(|cause| DriverError::Io {
+        action: "representing staged manifest length",
+        detail: io::Error::new(io::ErrorKind::InvalidData, cause),
+    })?;
+    if dst_manifest_meta.len() != expected_len {
+        return Err(DriverError::ExistingReleaseMismatch {
+            action: "checking existing release manifest length",
+        });
+    }
+    let existing = File::open(&dst_manifest_path).map_err(|detail| DriverError::Io {
+        action: "opening existing release manifest for comparison",
         detail,
     })?;
+    let mut dst_manifest = std::vec::Vec::new();
+    existing
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut dst_manifest)
+        .map_err(|detail| DriverError::Io {
+            action: "reading existing release manifest for comparison",
+            detail,
+        })?;
     if src_manifest != dst_manifest {
         return Err(DriverError::ExistingReleaseMismatch {
             action: "verifying existing immutable release directory",
@@ -222,6 +244,27 @@ fn ensure_owned_staging_dir(
     })?;
     owned.staging_dir_created = true;
     Ok(())
+}
+
+// No check-then-rename: another publisher can occupy the name between calls.
+// Exclusive rename also works on volumes that cannot create hard links.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::{RenameFlags, rename_at_ex};
+
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    rename_at_ex(
+        CWD,
+        blaze_sys::Path::new(&src),
+        CWD,
+        blaze_sys::Path::new(&dst),
+        RenameFlags::EXCL,
+    )
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
 fn execute_effect<A: Allocator>(
@@ -268,31 +311,58 @@ fn execute_effect<A: Allocator>(
                 "promoting verified BLPS segment",
             )?;
             ensure_parent_dir(&dst)?;
-            match fs::rename(&src, &dst) {
-                Ok(()) => sync_parent_dir(&dst)?,
-                Err(rename_err) => {
-                    // Concurrent writer may have already promoted the exact identical segment on
-                    // Windows where replacing a mapped file can fail; verify non-symlink regular
-                    // file AND full BLAKE3 digest before accepting, otherwise fail loudly.
-                    let existing_meta = fs::symlink_metadata(&dst).ok();
-                    let is_real_file = existing_meta
-                        .as_ref()
-                        .is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
-                    let verified_existing = is_real_file
-                        && fs::read(&dst)
-                            .ok()
-                            .and_then(|bytes| check_segment(&bytes).ok())
-                            .is_some_and(|desc| desc.digest == digest);
-                    if verified_existing {
-                        remove_file_if_present(&src)?;
-                    } else {
+            // Store names contain only 64 digest bits. Publish the synced inode
+            // without replacing an occupied name, even if another writer wins.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let published = rename_exclusive(&src, &dst);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let published = fs::hard_link(&src, &dst);
+            match published {
+                Ok(()) => {
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    remove_file_if_present(&src)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&dst).map_err(|detail| DriverError::Io {
+                        action: "inspecting occupied BLPS segment path",
+                        detail,
+                    })?;
+                    let staged = fs::metadata(&src).map_err(|detail| DriverError::Io {
+                        action: "reading staged BLPS segment length",
+                        detail,
+                    })?;
+                    if !meta.is_file() || meta.len() != staged.len() {
                         return Err(DriverError::Io {
-                            action: "promoting verified BLPS segment into store",
-                            detail: rename_err,
+                            action: "occupied BLPS path is not a regular file of the expected length",
+                            detail: err,
                         });
                     }
+                    let bytes = fs::read(&dst).map_err(|detail| DriverError::Io {
+                        action: "reading occupied BLPS segment",
+                        detail,
+                    })?;
+                    let existing = check_segment(&bytes).map_err(|why| {
+                        DriverError::Core(BootstrapError::Bundle(
+                            blaze_remote::store_bundle::StoreBundleError::Segment(why),
+                        ))
+                    })?;
+                    if existing.digest != digest {
+                        return Err(DriverError::Core(BootstrapError::DuplicateSegmentId {
+                            segment_id: crate::bootstrap_stream::segment_id_of(digest),
+                            first: existing.digest,
+                            second: digest,
+                        }));
+                    }
+                    remove_file_if_present(&src)?;
+                }
+                Err(detail) => {
+                    return Err(DriverError::Io {
+                        action: "publishing verified BLPS segment into store",
+                        detail,
+                    });
                 }
             }
+            sync_parent_dir(&dst)?;
         }
         BootstrapEffect::WriteStagedReleaseFile { staged_path, bytes } => {
             let dst = ensure_no_symlink_components(
@@ -338,19 +408,24 @@ fn execute_effect<A: Allocator>(
                     verify_existing_release_matches(&src, &dst)?;
                     remove_dir_if_present(&src)?;
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::rename(&src, &dst) {
-                    Ok(()) => sync_parent_dir(&dst)?,
-                    Err(rename_err) => {
-                        if verify_existing_release_matches(&src, &dst).is_ok() {
-                            remove_dir_if_present(&src)?;
-                        } else {
-                            return Err(DriverError::Io {
-                                action: "promoting immutable release directory",
-                                detail: rename_err,
-                            });
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let promoted = rename_exclusive(&src, &dst);
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let promoted = fs::rename(&src, &dst);
+                    if let Err(rename_err) = promoted {
+                        match verify_existing_release_matches(&src, &dst) {
+                            Ok(()) => remove_dir_if_present(&src)?,
+                            Err(DriverError::Io { detail, .. }) if detail.kind() == io::ErrorKind::NotFound => {
+                                return Err(DriverError::Io {
+                                    action: "promoting immutable release directory",
+                                    detail: rename_err,
+                                });
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
-                },
+                }
                 Err(detail) => {
                     return Err(DriverError::Io {
                         action: "inspecting release destination",
@@ -358,6 +433,8 @@ fn execute_effect<A: Allocator>(
                     });
                 }
             }
+            owned.staging_dir_created = false;
+            sync_parent_dir(&dst)?;
         }
         BootstrapEffect::FlipCurrentPointer {
             temp_pointer_path,
@@ -401,6 +478,7 @@ fn execute_effect<A: Allocator>(
                 action: "flipping current-release pointer",
                 detail,
             })?;
+            owned.temp_pointer_created = false;
             sync_parent_dir(&cur)?;
         }
         BootstrapEffect::RemoveStagingDir { staging_dir } => {
@@ -447,12 +525,12 @@ fn remove_dir_if_present(path: &Path) -> Result<(), DriverError> {
     }
 }
 
-fn drain_effects<A: Allocator>(
+fn drain_effects<A: Allocator + Copy>(
     home: &Path,
-    effects: &mut OwnVec<BootstrapEffect<A>, A>,
+    unpacker: &mut BootstrapUnpacker<A>,
     owned: &mut OwnedArtifacts,
 ) -> Result<(), DriverError> {
-    for effect in effects.drain(..) {
+    while let Some(effect) = unpacker.next_effect() {
         execute_effect(home, effect, owned)?;
     }
     Ok(())
@@ -460,16 +538,14 @@ fn drain_effects<A: Allocator>(
 
 fn cleanup_on_error<A: Allocator + Copy>(
     home: &Path,
-    unpacker: &BootstrapUnpacker<A>,
+    unpacker: &mut BootstrapUnpacker<A>,
     owned: &mut OwnedArtifacts,
-    alloc: A,
 ) {
-    let mut cleanup = OwnVec::new_in(alloc);
-    if let Err(err) = unpacker.abort_effects(&mut cleanup) {
+    if let Err(err) = unpacker.abort_effects() {
         write_stderr_line("blaze-launcher bootstrap cleanup warning: ", &err);
         return;
     }
-    for effect in cleanup.drain(..) {
+    while let Some(effect) = unpacker.next_effect() {
         if let Err(err) = execute_effect(home, effect, owned) {
             write_stderr_line("blaze-launcher bootstrap cleanup warning: ", &err);
         }
@@ -478,7 +554,7 @@ fn cleanup_on_error<A: Allocator + Copy>(
 
 /// Streams a `BZEX01` byte stream from `reader` through [`BootstrapUnpacker`] into `args.home`.
 pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
-    args: &BootstrapArgs<A>,
+    args: &BootstrapArgs<'_>,
     mut reader: R,
     alloc: A,
 ) -> Result<BootstrapSummary, DriverError> {
@@ -488,7 +564,6 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
     let mut unpacker =
         BootstrapUnpacker::try_new(args.expected_digest, args.limits, staging_nonce, alloc)
             .map_err(DriverError::Core)?;
-    let mut effects: OwnVec<BootstrapEffect<A>, A> = OwnVec::new_in(alloc);
     let mut owned = OwnedArtifacts::default();
     let mut buf = [0u8; STDIN_CHUNK_BYTES];
 
@@ -496,18 +571,25 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Err(err) = unpacker.feed(&buf[..n], &local_store, &mut effects) {
-                    cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                let Some(chunk) = buf.get(..n) else {
+                    cleanup_on_error(home_path, &mut unpacker, &mut owned);
+                    return Err(DriverError::Io {
+                        action: "reading BZEX01 stream from stdin",
+                        detail: io::Error::new(io::ErrorKind::InvalidData, "read exceeded buffer size"),
+                    });
+                };
+                if let Err(err) = unpacker.feed(chunk, &local_store) {
+                    cleanup_on_error(home_path, &mut unpacker, &mut owned);
                     return Err(DriverError::Core(err));
                 }
-                if let Err(err) = drain_effects(home_path, &mut effects, &mut owned) {
-                    cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                if let Err(err) = drain_effects(home_path, &mut unpacker, &mut owned) {
+                    cleanup_on_error(home_path, &mut unpacker, &mut owned);
                     return Err(err);
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(detail) => {
-                cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+                cleanup_on_error(home_path, &mut unpacker, &mut owned);
                 return Err(DriverError::Io {
                     action: "reading BZEX01 stream from stdin",
                     detail,
@@ -516,36 +598,36 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
         }
     }
 
-    let summary = match unpacker.finish(&mut effects) {
+    let summary = match unpacker.finish() {
         Ok(summary) => summary,
         Err(err) => {
-            cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+            cleanup_on_error(home_path, &mut unpacker, &mut owned);
             return Err(DriverError::Core(err));
         }
     };
-    if let Err(err) = drain_effects(home_path, &mut effects, &mut owned) {
-        cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
+    if let Err(err) = drain_effects(home_path, &mut unpacker, &mut owned) {
+        cleanup_on_error(home_path, &mut unpacker, &mut owned);
         return Err(err);
     }
     Ok(summary)
 }
 
-fn write_stderr_line(prefix: &str, body: &dyn fmt::Display) {
-    let mut stderr = io::stderr().lock();
-    if writeln!(stderr, "{prefix}{body}").is_err() {
-        // Process exits immediately after reporting its final diagnostic.
-    }
-}
-
 /// Entry point for `blaze-launcher bootstrap ...`. Never returns.
 pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
-    let mut owned_args: OwnVec<std::string::String, SharedAlloc<'static>> = OwnVec::new_in(alloc);
+    std::process::exit(bootstrap_status(alloc));
+}
+
+// Return before exiting so every path runs the argument and unpacker destructors.
+fn bootstrap_status(alloc: SharedAlloc<'static>) -> i32 {
+    let local = alloc.local();
+    let mut owned_args = LinearGuard::new(CapVec::new(), |args| args.drop_with(local));
     for raw in std::env::args_os().skip(2) {
         match raw.into_string() {
             Ok(text) => {
-                if owned_args.try_push(text).is_err() {
-                    write_stderr_line("blaze-launcher bootstrap error: ", &"argument allocation failed");
-                    std::process::exit(EXIT_FAILED);
+                let pushed = with alloc = local { owned_args.try_push(text) };
+                if let Err(refused) = pushed {
+                    write_stderr_line("blaze-launcher bootstrap argument allocation failed: ", &refused.why);
+                    return EXIT_FAILED;
                 }
             }
             Err(_) => {
@@ -553,26 +635,24 @@ pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
                     "blaze-launcher bootstrap error: ",
                     &"non-UTF-8 CLI argument is unsupported",
                 );
-                std::process::exit(EXIT_BAD_ARGS);
+                return EXIT_BAD_ARGS;
             }
         }
     }
 
-    let parsed = match parse_bootstrap_args(
-        owned_args.as_slice().iter().map(std::string::String::as_str),
-        alloc,
-    ) {
+    let parsed = parse_bootstrap_args(owned_args.as_slice().iter().map(std::string::String::as_str));
+    let parsed = match parsed {
         Ok(BootstrapCliOutcome::Help) => {
             let mut stdout = io::stdout().lock();
             if stdout.write_all(BOOTSTRAP_USAGE.as_bytes()).is_err() {
-                std::process::exit(EXIT_FAILED);
+                return EXIT_FAILED;
             }
-            std::process::exit(0);
+            return 0;
         }
         Ok(BootstrapCliOutcome::Run(args)) => args,
         Err(err) => {
             write_stderr_line("blaze-launcher bootstrap error: ", &err);
-            std::process::exit(EXIT_BAD_ARGS);
+            return EXIT_BAD_ARGS;
         }
     };
 
@@ -593,13 +673,13 @@ pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
             )
             .is_err()
             {
-                std::process::exit(EXIT_FAILED);
+                return EXIT_FAILED;
             }
-            std::process::exit(0);
+            0
         }
         Err(err) => {
             write_stderr_line("blaze-launcher bootstrap error: ", &err);
-            std::process::exit(EXIT_FAILED);
+            EXIT_FAILED
         }
     }
 }
@@ -689,7 +769,7 @@ mod tests {
 
         let args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(home_str, alloc).expect("home"),
+            home: ValidatedHome::try_new(home_str).expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
 
@@ -717,12 +797,26 @@ mod tests {
         assert_eq!(r2.segments_reused, 2);
         assert_eq!(r2.bytes_written, 0);
 
+        // An occupied store name must never be overwritten during publication.
+        let occupied = TempHome::new("occupied");
+        let path = occupied.0.join(p1.as_str());
+        fs::create_dir_all(path.parent().expect("store directory")).expect("create store");
+        fs::write(&path, seg2.as_slice()).expect("occupy segment path");
+        let occupied_args = BootstrapArgs {
+            expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
+            home: ValidatedHome::try_new(occupied.0.to_str().expect("utf8")).expect("home"),
+            limits: StoreBundleLimits::DEFAULT,
+        };
+        assert!(run_bootstrap_reader(&occupied_args, bundle.as_slice(), alloc).is_err());
+        assert_eq!(fs::read(&path).expect("original segment").as_slice(), seg2.as_slice());
+        assert!(!occupied.0.join(RELEASE_CURRENT_REL).exists());
+
         // 3. Corrupted stream into a second fresh home fails loudly, leaves no current pointer,
         // and cleans up all private staging dirs!
         let bad_home = TempHome::new("corrupt");
         let bad_args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(bad_home.0.to_str().expect("utf8"), alloc).expect("home"),
+            home: ValidatedHome::try_new(bad_home.0.to_str().expect("utf8")).expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
         let mut corrupt = bundle.as_slice().to_vec();
@@ -741,7 +835,7 @@ mod tests {
         fs::write(rel_dir.join("manifest.txt"), b"forged-manifest\n").expect("forged manifest");
         let tampered_args = BootstrapArgs {
             expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-            home: ValidatedHome::try_new(tampered_home.0.to_str().expect("utf8"), alloc)
+            home: ValidatedHome::try_new(tampered_home.0.to_str().expect("utf8"))
                 .expect("home"),
             limits: StoreBundleLimits::DEFAULT,
         };
@@ -763,7 +857,7 @@ mod tests {
                 .expect("plant symlink");
             let sym_args = BootstrapArgs {
                 expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
-                home: ValidatedHome::try_new(sym_home.0.to_str().expect("utf8"), alloc)
+                home: ValidatedHome::try_new(sym_home.0.to_str().expect("utf8"))
                     .expect("home"),
                 limits: StoreBundleLimits::DEFAULT,
             };

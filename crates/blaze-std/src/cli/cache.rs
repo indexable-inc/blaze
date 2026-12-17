@@ -339,8 +339,10 @@ pub fn cache_filename_in<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
     let mut hasher = crate::digest::Blake3::new();
+    hasher.update(b"blaze-completion-cache-v2\0");
+    hasher.update(&u64::try_from(kind.len()).unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(kind.as_bytes());
-    hasher.update(b"\0");
+    hasher.update(&u64::try_from(query.len()).unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(query.as_bytes());
     let digest = hasher.finalize();
 
@@ -485,6 +487,19 @@ mod tests {
     }
 
     #[test]
+    fn cache_filename_distinguishes_embedded_nuls() {
+        let h = heap();
+        let left = cache_filename_in("a\0b", "c", h.alloc()).expect("NUL in kind");
+        let right = cache_filename_in("a", "b\0c", h.alloc()).expect("NUL in query");
+        assert_ne!(left, right);
+        // The sanitized kind prefixes already differ, so compare the digests too.
+        assert_ne!(
+            left.as_str().strip_prefix("a_b-").expect("sanitized kind"),
+            right.as_str().strip_prefix("a-").expect("plain kind"),
+        );
+    }
+
+    #[test]
     fn cache_filename_is_deterministic_and_traversal_safe() {
         let h = heap();
         let f1 = cache_filename_in("github-repo", "BurntSushi/ripgrep", h.alloc()).expect("f1");
@@ -512,7 +527,7 @@ mod tests {
         let h = heap();
         const ALPHABET: &[char] = &['a', 'Z', '0', '/', ':', '\\', '\t', '\n', '\r', ' ', '-'];
         check(Config::cases(128), |tape| {
-            let mut draw_str = |tag: &'static str| {
+            let draw_str = |tag: &'static str| {
                 let len = tape.int_in(0usize..=16, tag);
                 let mut s = OwnString::new_in(h.alloc());
                 for _ in 0..len {

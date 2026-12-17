@@ -41,8 +41,8 @@ fn plan(tape: &Tape) -> Plan {
     let capacity = NonZero::new(*tape.one_of(&[1usize, 4, 16, 64], "capacity")).expect("a test's capacity is not zero");
     let acts = (0..tape.int_in(1..=40u64, "acts"))
         .map(|_| match tape.coin("write") {
-            true => Act::Write { by_first: tape.coin("by first"), len: tape.int_in(0..=24u64, "len") as usize },
-            false => Act::Read { by_first: tape.coin("by first"), most: tape.int_in(0..=24u64, "most") as usize },
+            true => Act::Write { by_first: tape.coin("by first"), len: tape.int_in(0..=24usize, "len") },
+            false => Act::Read { by_first: tape.coin("by first"), most: tape.int_in(0..=24usize, "most") },
         })
         .collect();
     Plan { seed, capacity, acts }

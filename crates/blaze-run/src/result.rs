@@ -34,8 +34,10 @@
 use core::fmt;
 
 use blaze_own::Alloc;
+use blaze_own::blaze_int::{idx, Cast};
 
 use crate::guarded::GuardedVec;
+use crate::head::{le32, le64, word as key};
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
 use crate::{CheckoutKey, Hex, Nanos, TestId};
@@ -160,13 +162,16 @@ impl<'r> Captured<'r> {
 
     /// All of a run's output, kept as its last [`OUTPUT_CAP`] bytes.
     pub fn of(digest: [u8; 32], all: &'r [u8]) -> Captured<'r> {
-        let from = all.len().saturating_sub(OUTPUT_CAP);
-        Captured { digest, total: all.len() as u64, tail: &all[from..] }
+        let tail = match all.last_chunk::<OUTPUT_CAP>() {
+            Some(tail) => tail.as_slice(),
+            None => all,
+        };
+        Captured { digest, total: Cast::<usize, u64>::widen(all.len()), tail }
     }
 
     /// How many of the first bytes are not kept here.
     pub const fn cut(&self) -> u64 {
-        self.total.saturating_sub(self.tail.len() as u64)
+        self.total.saturating_sub(Cast::<usize, u64>::widen(self.tail.len()))
     }
 }
 
@@ -332,7 +337,7 @@ fn check_output(tail: usize, total: u64) -> Result<(), ResultError> {
     if tail > OUTPUT_CAP {
         return Err(ResultError::TooLong { field: Capped::Output, len: tail, cap: OUTPUT_CAP });
     }
-    if tail as u64 != total.min(OUTPUT_CAP as u64) {
+    if Cast::<usize, u64>::widen(tail) != total.min(Cast::<usize, u64>::widen(OUTPUT_CAP)) {
         return Err(ResultError::Output { tail, total });
     }
     Ok(())
@@ -366,6 +371,12 @@ impl<'r> Verdict<'r> {
                     return Err(ResultError::TooLong { field: Capped::Text, len: w.text.len(), cap: TEXT_CAP });
                 }
                 check_output(fail.output.tail.len(), fail.output.total)?;
+                let text_len = u32::try_from(w.text.len()).map_err(|_| ResultError::TooLong {
+                    field: Capped::Text, len: w.text.len(), cap: TEXT_CAP,
+                })?;
+                let tail_len = u32::try_from(fail.output.tail.len()).map_err(|_| ResultError::TooLong {
+                    field: Capped::Output, len: fail.output.tail.len(), cap: OUTPUT_CAP,
+                })?;
                 let len = FAIL_FIXED + w.text.len() + fail.output.tail.len();
                 let mut out = with alloc = alloc { GuardedVec::with_capacity(len) };
                 out.extend_from_slice(&MAGIC);
@@ -386,10 +397,10 @@ impl<'r> Verdict<'r> {
                 };
                 out.extend_from_slice(&item);
                 out.extend_from_slice(&offset.to_le_bytes());
-                out.extend_from_slice(&(w.text.len() as u32).to_le_bytes());
+                out.extend_from_slice(&text_len.to_le_bytes());
                 out.extend_from_slice(&fail.output.digest);
                 out.extend_from_slice(&fail.output.total.to_le_bytes());
-                out.extend_from_slice(&(fail.output.tail.len() as u32).to_le_bytes());
+                out.extend_from_slice(&tail_len.to_le_bytes());
                 out.extend_from_slice(&[0; 4]);
                 out.extend_from_slice(w.text.as_bytes());
                 out.extend_from_slice(fail.output.tail);
@@ -402,14 +413,12 @@ impl<'r> Verdict<'r> {
 /// A result record, checked once and read in place. Truncated records are refused.
 pub fn open(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     let len = bytes.len();
-    if len < HEADER {
-        return Err(ResultError::Short { len, least: HEADER });
-    }
-    if bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
+    let header = bytes.first_chunk::<HEADER>().ok_or(ResultError::Short { len, least: HEADER })?;
+    if !header.starts_with(&MAGIC) || le32(header, 4) != VERSION {
         return Err(ResultError::NotThisRecord);
     }
-    match bytes[8] {
-        PASS => open_pass(bytes),
+    match header[8] {
+        PASS => open_pass(bytes, header),
         FAIL => {
             zero(bytes, 9, HEADER)?;
             open_fail(bytes)
@@ -418,11 +427,11 @@ pub fn open(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     }
 }
 
-fn open_pass(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
+fn open_pass<'a>(bytes: &'a [u8], header: &[u8; HEADER]) -> Result<Verdict<'a>, ResultError> {
     let len = bytes.len();
     zero(bytes, 11, PASS_LEN)?;
-    let Some(kept) = not_kept_of(bytes[9]) else { return Err(ResultError::Tag { at: 9, byte: bytes[9] }) };
-    let output = match bytes[10] {
+    let Some(kept) = not_kept_of(header[9]) else { return Err(ResultError::Tag { at: 9, byte: header[9] }) };
+    let output = match header[10] {
         0 if len == PASS_LEN => None,
         0 => return Err(ResultError::Length { want: PASS_LEN, len }),
         1 if len == PASS_OUTPUT_LEN => Some(key(bytes, PASS_LEN)),
@@ -434,11 +443,9 @@ fn open_pass(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
 
 fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     let len = bytes.len();
-    if len < FAIL_FIXED {
-        return Err(ResultError::Short { len, least: FAIL_FIXED });
-    }
-    let text_len = le32(bytes, 108) as usize;
-    let tail_len = le32(bytes, 152) as usize;
+    let (bytes, payload) = bytes.split_first_chunk::<FAIL_FIXED>().ok_or(ResultError::Short { len, least: FAIL_FIXED })?;
+    let text_len = idx(le32(bytes, 108));
+    let tail_len = idx(le32(bytes, 152));
     let total = le64(bytes, 144);
     if text_len > TEXT_CAP {
         return Err(ResultError::TooLong { field: Capped::Text, len: text_len, cap: TEXT_CAP });
@@ -489,42 +496,28 @@ fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     if !uses_text && text_len != 0 {
         return Err(ResultError::NotZero { at: 108 });
     }
-    let text = core::str::from_utf8(&bytes[FAIL_FIXED..FAIL_FIXED + text_len])
-        .map_err(|_| ResultError::NotUtf8 { at: FAIL_FIXED })?;
+    let (text, tail) = payload.split_at_checked(text_len).ok_or(ResultError::Length { want, len })?;
+    let text = core::str::from_utf8(text)
+        .map_err(|error| ResultError::NotUtf8 { at: FAIL_FIXED + error.valid_up_to() })?;
     let ended = match tag {
         0 => Ended::Panicked { message: text, at: place },
         1 => Ended::DidNotPanic,
         2 => Ended::PanicTextMissing { message: text, at: place },
-        3 => Ended::Signal { number: le32(bytes, 60) as i32 },
+        3 => Ended::Signal { number: i32::from_le_bytes(le32(bytes, 60).to_le_bytes()) },
         4 => Ended::TimedOut { after: Nanos(le64(bytes, 64)) },
         5 => Ended::Refused { refusal, what: text },
-        _ => Ended::NoReport { code: le32(bytes, 60) as i32, torn: le64(bytes, 64) },
+        _ => Ended::NoReport { code: i32::from_le_bytes(le32(bytes, 60).to_le_bytes()), torn: le64(bytes, 64) },
     };
-    let output = Captured { digest: key(bytes, 112), total, tail: &bytes[FAIL_FIXED + text_len..] };
+    let output = Captured { digest: key(bytes, 112), total, tail };
     Ok(Verdict::Fail(Failed { run: CheckoutKey(key(bytes, 16)), micros: le64(bytes, 48), ended, output }))
 }
 
 fn zero(bytes: &[u8], from: usize, to: usize) -> Result<(), ResultError> {
-    match bytes[from..to].iter().position(|byte| *byte != 0) {
+    let padding = bytes.get(from..to).ok_or(ResultError::Short { len: bytes.len(), least: to })?;
+    match padding.iter().position(|byte| *byte != 0) {
         None => Ok(()),
         Some(at) => Err(ResultError::NotZero { at: from + at }),
     }
-}
-
-fn key(bytes: &[u8], at: usize) -> [u8; 32] {
-    let mut out = [0; 32];
-    out.copy_from_slice(&bytes[at..at + 32]);
-    out
-}
-
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    let mut out = [0; 8];
-    out.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(out)
 }
 
 /// An address's two slots. Each is written once; neither is written over the other.
@@ -584,7 +577,7 @@ impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             FileError::NotKept { test, why } => {
-                write!(f, "test {}'s pass is not kept ({}), so it is not filed", Hex(&test.0[..8]), NotKeptWords(why))
+                write!(f, "test {}'s pass is not kept ({}), so it is not filed", Hex(test.0.first_chunk::<8>().ok_or(fmt::Error)?), NotKeptWords(why))
             }
         }
     }
@@ -652,11 +645,11 @@ impl Finding {
         write!(
             out,
             "test {} passed and failed at address {}: it passed on checkout {} and {} on checkout {}, so its result rests on something its asks do not name",
-            Hex(&flaky.test.0[..8]),
-            Hex(&flaky.address.0[..8]),
-            Hex(&flaky.passed.0[..8]),
+            Hex(flaky.test.0.first_chunk::<8>().ok_or(fmt::Error)?),
+            Hex(flaky.address.0.first_chunk::<8>().ok_or(fmt::Error)?),
+            Hex(flaky.passed.0.first_chunk::<8>().ok_or(fmt::Error)?),
             Why(flaky.why),
-            Hex(&flaky.failed.0[..8]),
+            Hex(flaky.failed.0.first_chunk::<8>().ok_or(fmt::Error)?),
         )
     }
 }
@@ -752,7 +745,7 @@ impl fmt::Display for NotKeptWords {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
+    use blaze_own::testing::heap;
 
     use super::{
         AtAddress, Captured, Ended, FLAKY_RULE, Failed, Filing, PASS_LEN, PASS_OUTPUT_LEN, Passed, ResultError, Slot, VERSION, Verdict,
@@ -778,8 +771,8 @@ mod tests {
             kept: Ok(()),
             output: None,
         });
-        let Ok(bytes_a) = pass_wt_a.encode(Alloc::global()) else { panic!("wt_a pass must encode") };
-        let Ok(bytes_b) = pass_wt_b.encode(Alloc::global()) else { panic!("wt_b pass must encode") };
+        let Ok(bytes_a) = pass_wt_a.encode(heap().alloc()) else { panic!("wt_a pass must encode") };
+        let Ok(bytes_b) = pass_wt_b.encode(heap().alloc()) else { panic!("wt_b pass must encode") };
 
         assert_eq!(bytes_a.len(), PASS_LEN);
         assert_eq!(PASS_LEN, 16);
@@ -806,8 +799,8 @@ mod tests {
         ] {
             let v1 = Verdict::Pass(Passed { run: CheckoutKey([0x11; 32]), micros: 10, kept: Err(why), output: None });
             let v2 = Verdict::Pass(Passed { run: CheckoutKey([0x22; 32]), micros: 99, kept: Err(why), output: None });
-            let Ok(b1) = v1.encode(Alloc::global()) else { panic!("v1 encode") };
-            let Ok(b2) = v2.encode(Alloc::global()) else { panic!("v2 encode") };
+            let Ok(b1) = v1.encode(heap().alloc()) else { panic!("v1 encode") };
+            let Ok(b2) = v2.encode(heap().alloc()) else { panic!("v2 encode") };
             assert_eq!(b1.len(), 16);
             assert_eq!(b1.as_slice(), b2.as_slice());
             assert_eq!(open(b1.as_slice()), Ok(Verdict::Pass(Passed::canonical(Err(why)))));
@@ -823,7 +816,7 @@ mod tests {
 
     #[test]
     fn bztr_pass_validates_prefixes_padding_tags_and_length() {
-        let Ok(pass) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else { panic!("encode pass") };
+        let Ok(pass) = Verdict::Pass(Passed::KEPT).encode(heap().alloc()) else { panic!("encode pass") };
         let slice = pass.as_slice();
         for len in 0..slice.len() {
             assert_eq!(open(&slice[..len]), Err(ResultError::Short { len, least: 16 }));
@@ -860,7 +853,7 @@ mod tests {
         let test = TestId([0x0B; 32]);
         let address = Address([0x2A; 32]);
         let Ok(pass_bytes) = Verdict::Pass(Passed { run: CheckoutKey([0x11; 32]), micros: 55, kept: Ok(()), output: None })
-            .encode(Alloc::global())
+            .encode(heap().alloc())
         else {
             panic!("pass encode");
         };
@@ -873,7 +866,7 @@ mod tests {
             ended: Ended::Panicked { message: "boom", at: None },
             output: Captured::of([0x33; 32], b"stderr"),
         };
-        let Ok(fail_bytes) = Verdict::Fail(fail).encode(Alloc::global()) else { panic!("fail encode") };
+        let Ok(fail_bytes) = Verdict::Fail(fail).encode(heap().alloc()) else { panic!("fail encode") };
         assert_eq!(open(fail_bytes.as_slice()), Ok(Verdict::Fail(fail)));
 
         let at = AtAddress { pass: Some(decoded_pass), failure: None };
@@ -889,7 +882,7 @@ mod tests {
     fn bztr_pass_round_trips_capture_digest_and_refuses_truncation() {
         let output = [0x81; 32];
         let verdict = Verdict::Pass(Passed { output: Some(output), ..Passed::KEPT });
-        let Ok(bytes) = verdict.encode(Alloc::global()) else { panic!("encode captured pass") };
+        let Ok(bytes) = verdict.encode(heap().alloc()) else { panic!("encode captured pass") };
         assert_eq!(bytes.len(), PASS_OUTPUT_LEN);
         assert_eq!(&bytes.as_slice()[PASS_LEN..], &output);
         assert_eq!(open(bytes.as_slice()), Ok(verdict));
@@ -899,7 +892,7 @@ mod tests {
             kept: Ok(()),
             output: Some(output),
         });
-        let Ok(other_bytes) = other_checkout.encode(Alloc::global()) else { panic!("encode other checkout") };
+        let Ok(other_bytes) = other_checkout.encode(heap().alloc()) else { panic!("encode other checkout") };
         assert_eq!(other_bytes.as_slice(), bytes.as_slice());
         assert_eq!(
             open(&bytes[..bytes.len() - 1]),
@@ -911,7 +904,7 @@ mod tests {
     /// [`ResultError::NotThisRecord`] (rule persisted-state-round-trips).
     #[test]
     fn rejects_previous_version() {
-        let Ok(mut bytes) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else {
+        let Ok(mut bytes) = Verdict::Pass(Passed::KEPT).encode(heap().alloc()) else {
             panic!("encode pass");
         };
         assert_eq!(bytes.len(), PASS_LEN);

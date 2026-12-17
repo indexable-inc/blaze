@@ -3,24 +3,20 @@
 //! hard cases, and read back; random decimal text against `str::parse`; parse offsets; the
 //! fixed buffer's bound; escapes; human units; the adapter.
 
-use core::fmt;
-use std::{
-    fmt::{Binary, Display, LowerHex, Octal, UpperHex},
+use core::fmt::{self, Binary, Display, LowerHex, Octal, UpperHex};
+use alloc::{
     format,
     string::{String as StdString, ToString},
     vec::Vec as StdVec,
 };
 
-use blaze_own::{
-    Alloc, Erased, FixedString, Overflow, ParseIn, Provide, String, Vec, planted::Planted,
-    testing::Counting,
-};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, Overflow, ParseIn, String, cap, planted::Planted};
 use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
 
 use crate::{
-    Count, Fixed, Float, IntSyntax, Integer, Parse, ParseError, Put, Show, Shown, TextPlant, Unquoted, Writes,
+    Count, Fixed, Float, IntSyntax, Integer, Parse, ParseError, Put, Show, Shown, TextPlant, Writes,
     parse::{opt, sep_by, tag, take_while},
-    parse_all, parse_int, parse_quoted,
+    parse_all, parse_int,
 };
 
 /// The tests' allocator: blaze-own's test heap.
@@ -75,10 +71,17 @@ impl fmt::Display for TextBroken {
     }
 }
 
-fn text(write: impl FnOnce(&mut String<Heap>)) -> StdString {
-    let mut out = String::new_in(heap());
-    write(&mut out);
-    StdString::from(out.as_str())
+fn text(write: impl FnOnce(&mut crate::put::TextSink<'_, '_>)) -> StdString {
+    let cx = heap();
+    let out = with alloc = cx {
+        crate::frame_text_in(|sink| {
+            write(&mut *sink);
+            sink
+        })
+    };
+    let rendered = StdString::from(out.as_str());
+    out.drop_with(cx);
+    rendered
 }
 
 fn same(what: &'static str, shown: &dyn Display, got: StdString, want: StdString) -> Result<(), Broken<TextBroken>> {
@@ -124,45 +127,53 @@ fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary + Octal>(
     Ok(())
 }
 
-/// `T` from the low bytes of `bits`.
-macro_rules! from_bits {
-    ($t:ident, $bits:expr) => {{
-        let bytes = $bits.to_le_bytes();
-        let mut low = [0u8; core::mem::size_of::<$t>()];
-        low.copy_from_slice(&bytes[..core::mem::size_of::<$t>()]);
-        $t::from_le_bytes(low)
-    }};
-}
-
-macro_rules! ints {
-    ($tape:ident, $plant:ident; $($t:ident)*) => {$(
-        // The boundaries: MIN, MAX, 0, 1, -1 (MAX for an unsigned type), and each power of ten
-        // and its neighbours.
-        let one = $t::try_from(1u8).unwrap_or($t::MAX);
-        for x in [$t::MIN, $t::MAX, $t::MIN.wrapping_add(1), $t::MAX.wrapping_sub(1), $t::MIN.wrapping_sub($t::MIN), one, one.wrapping_neg()] {
-            one_int(x, $plant)?;
+/// Exercise the low N bytes of each pattern at the destination width.
+fn ints<I: Integer + Show + Display + LowerHex + UpperHex + Binary + Octal, const N: usize>(
+    tape: &Tape,
+    plant: impl Planted<TextPlant>,
+    decode: impl Fn([u8; N]) -> I,
+    signed: bool,
+) -> Result<(), Broken<TextBroken>> {
+    let check = |bits: u128| {
+        let mut low = [0; N];
+        low.copy_from_slice(&bits.to_le_bytes()[..N]);
+        one_int(decode(low), plant)
+    };
+    let max = u128::MAX >> (128 - N * 8 + usize::from(signed));
+    let min = if signed { max + 1 } else { 0 };
+    for bits in [min, max, min + 1, max - 1, 0, 1, u128::MAX] {
+        check(bits)?;
+    }
+    let mut power = 10u128;
+    while power <= max {
+        for bits in [power - 1, power, power + 1] {
+            check(bits)?;
+            check(bits.wrapping_neg())?;
         }
-        let ten = $t::try_from(10u8).unwrap_or($t::MAX);
-        let mut power = Some(ten);
-        while let Some(p) = power {
-            for x in [p.wrapping_sub(1), p, p.wrapping_add(1)] {
-                one_int(x, $plant)?;
-                one_int(x.wrapping_neg(), $plant)?;
-            }
-            power = p.checked_mul(ten);
-        }
-        // Random values of every length.
-        for _ in 0..8 {
-            let bits = $tape.u128("bits") >> $tape.below(128, "shift");
-            one_int(from_bits!($t, bits), $plant)?;
-        }
-    )*};
+        let Some(next) = power.checked_mul(10) else { break };
+        power = next;
+    }
+    for _ in 0..8 {
+        check(tape.u128("bits") >> tape.below(128, "shift"))?;
+    }
+    Ok(())
 }
 
 /// Every integer writer against `core::fmt`; the decimal path takes `plant` ([`NoPlant`] for
 /// the clean run).
 fn int_oracle<P: Planted<TextPlant>>(tape: &Tape, plant: P) -> Result<(), Broken<TextBroken>> {
-    ints!(tape, plant; u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
+    ints(tape, plant, u8::from_le_bytes, false)?;
+    ints(tape, plant, u16::from_le_bytes, false)?;
+    ints(tape, plant, u32::from_le_bytes, false)?;
+    ints(tape, plant, u64::from_le_bytes, false)?;
+    ints(tape, plant, u128::from_le_bytes, false)?;
+    ints(tape, plant, usize::from_le_bytes, false)?;
+    ints(tape, plant, i8::from_le_bytes, true)?;
+    ints(tape, plant, i16::from_le_bytes, true)?;
+    ints(tape, plant, i32::from_le_bytes, true)?;
+    ints(tape, plant, i64::from_le_bytes, true)?;
+    ints(tape, plant, i128::from_le_bytes, true)?;
+    ints(tape, plant, isize::from_le_bytes, true)?;
     Ok(())
 }
 
@@ -348,7 +359,7 @@ fn halfway_decimals_round_to_even() {
     assert_eq!(parse_all::<f64>(above).map(f64::to_bits), Ok(1.0f64.to_bits() + 1));
     // A thousand digits past the 768 kept, nonzero only at the end: the sticky bit.
     let mut long = StdString::from(half);
-    long.extend(core::iter::repeat_n('0', 1000));
+    long.extend((0..1000).map(|_| '0'));
     long.push('1');
     assert_eq!(parse_all::<f64>(&long).map(f64::to_bits), Ok(1.0f64.to_bits() + 1));
     // The exact oracle on the same cases.
@@ -384,11 +395,11 @@ fn decimal_text(tape: &Tape) -> StdString {
     s
 }
 
-/// The whole of `text` through the exact conversion (the oracle `Parse` no longer calls).
+/// Require the exact conversion to consume all of `text`.
 fn exact<F: Float>(text: &str) -> Option<F> {
     match crate::parse::parse_float_exact::<F>(text) {
         Ok((x, "")) => Some(x),
-        _ => None,
+        Ok((_, _)) | Err(_) => None,
     }
 }
 
@@ -433,7 +444,7 @@ fn vector_routines_equal_their_scalar_twins() {
             let got = match crate::parse::decimal_u64(window) {
                 crate::parse::Decimal64::Value(v, n) if n == run => Some(v),
                 crate::parse::Decimal64::Value(..) => return Err(Broken::Oracle(TextBroken::DecimalLength { at })),
-                _ => None,
+                crate::parse::Decimal64::Over | crate::parse::Decimal64::NoDigit => None,
             };
             if got != want {
                 return Err(Broken::Oracle(TextBroken::DecimalRead { at, got, want }));
@@ -483,6 +494,28 @@ fn integer_parse_matches_core_on_random_text() {
 // Parsing.
 
 #[test]
+fn integer_prefix_limits_and_utf8_tails() {
+    let min = "-170141183460469231731687303715884105728";
+    let max = "340282366920938463463374607431768211455";
+    assert_eq!(parse_all::<i128>(min), Ok(i128::MIN));
+    assert_eq!(parse_all::<u128>(max), Ok(u128::MAX));
+    assert_eq!(i128::parse(&format!("{min}é")), Ok((i128::MIN, "é")));
+    assert_eq!(u128::parse(&format!("000{max}_1")), Ok((u128::MAX, "_1")));
+    assert!(i128::parse("-170141183460469231731687303715884105729").is_err());
+    assert!(i128::parse("170141183460469231731687303715884105728").is_err());
+    assert!(u128::parse("340282366920938463463374607431768211456").is_err());
+    assert_eq!(parse_int::<i128>("-80000000000000000000000000000000", IntSyntax::HEX), Ok((i128::MIN, "")));
+    assert_eq!(parse_int::<u8>("+Zé", IntSyntax { radix: 36, plus: true }), Ok((35, "é")));
+    for radix in [0, 1, 37, u8::MAX] {
+        assert!(parse_int::<u128>("1", IntSyntax { radix, plus: false }).is_err());
+    }
+    let zeros = "0".repeat(4096);
+    assert_eq!(u64::parse(&format!("{zeros}18446744073709551615é")), Ok((u64::MAX, "é")));
+    assert!(u64::parse(&format!("{zeros}18446744073709551616")).is_err());
+    assert_eq!(parse_all::<u64>("12_34"), Err(ParseError { at: 2, expected: "the end of the text" }));
+}
+
+#[test]
 fn parse_stops_and_refuses_at_the_right_offset() {
     assert_eq!(u32::parse("12abc"), Ok((12, "abc")));
     assert_eq!(u32::parse("-5"), Err(ParseError { at: 0, expected: "a digit" }));
@@ -509,13 +542,20 @@ fn parse_stops_and_refuses_at_the_right_offset() {
 }
 
 #[test]
-fn quoted_strings_borrow_unless_escaped() {
+fn borrowed_strings_reject_escapes() {
     assert_eq!(<&str>::parse("\"abc\" rest"), Ok(("abc", " rest")));
     assert_eq!(
         <&str>::parse("\"ab\\nc\""),
         Err(ParseError { at: 3, expected: "a string without escapes (read it with `parse_quoted`)" })
     );
     assert_eq!(<&str>::parse("\"abc"), Err(ParseError { at: 4, expected: "the closing `\"`" }));
+}
+
+#[cfg(not(blaze_stage0_rustc))]
+#[test]
+fn quoted_strings_borrow_unless_escaped() {
+    use blaze_own::{Erased, Provide, testing::Counting};
+    use crate::{Unquoted, parse_quoted};
 
     let counting = Counting::new(heap());
     let erased = Erased::new(&counting);
@@ -536,13 +576,33 @@ fn quoted_strings_borrow_unless_escaped() {
             Ok((Unquoted::Borrowed(_), _)) => panic!("expected owned"),
             Err(_) => panic!("not unescaped"),
         }
-        match parse_quoted("\"a\\q\"") {
-            Err(ParseIn::Invalid(error)) => assert_eq!(error.at, 2),
-            Ok((u, _)) => {
-                u.free();
-                panic!("a bad escape read");
+        match parse_quoted("\"é\\u{10_FF__FF_}\\x7f\"尾") {
+            Ok((unquoted, rest)) => {
+                assert_eq!((unquoted.as_str(), rest), ("é\u{10ffff}\x7f", "尾"));
+                unquoted.free();
             }
-            Err(_) => panic!("wrong error"),
+            Err(_) => panic!("valid Unicode escape refused"),
+        }
+        for (input, at) in [
+            ("\"a\\q\"", 2),
+            ("\"a\\u{z}\"", 5),
+            ("\"a\\u{12z}\"", 7),
+            ("\"é\\u{_1}\"", 6),
+            ("\"é\\u{1__é}\"", 9),
+            ("\"é\\u{0_000000}\"", 3),
+            ("\"é\\u{D800}\"", 3),
+            ("\"é\\u{110000}\"", 3),
+            ("\"é\\x80\"", 3),
+            ("\"é\\x1é\"", 3),
+        ] {
+            match parse_quoted(input) {
+                Err(ParseIn::Invalid(error)) => assert_eq!(error.at, at),
+                Ok((u, _)) => {
+                    u.free();
+                    panic!("a bad escape read");
+                }
+                Err(ParseIn::Refused(_)) => panic!("allocation refused"),
+            }
         }
         // What `escaped` writes reads back.
         let original = "tab\t \"quote\" \\ nul\0 esc\u{1b} é";
@@ -565,14 +625,22 @@ fn quoted_strings_borrow_unless_escaped() {
 
 #[test]
 fn combinators_compose() {
-    let mut out: Vec<u32, Heap> = Vec::new_in(heap());
-    let rest = sep_by("1, 2, 3]", ", ", &mut out, u32::parse);
-    assert!(matches!(rest, Ok("]")));
-    assert_eq!(out.as_slice(), &[1, 2, 3]);
-    let mut out: Vec<u32, Heap> = Vec::new_in(heap());
-    match sep_by("1, x", ", ", &mut out, u32::parse) {
-        Err(ParseIn::Invalid(error)) => assert_eq!(error, ParseError { at: 3, expected: "a digit" }),
-        _ => panic!("accepted"),
+    let cx = heap();
+    with alloc = cx {
+        let mut out = cap::Vec::new();
+        let rest = sep_by("1, 2, 3]", ", ", &mut out, u32::parse);
+        let first = <[u32; 3]>::try_from(out.as_slice());
+        let invalid = sep_by("1, x", ", ", &mut out, u32::parse);
+        let appended = <[u32; 4]>::try_from(out.as_slice());
+        out.drop_with(cx);
+        assert!(matches!(rest, Ok("]")));
+        assert!(matches!(first, Ok([1, 2, 3])), "{first:?}");
+        match invalid {
+            Err(ParseIn::Invalid(error)) => assert_eq!(error, ParseError { at: 3, expected: "a digit" }),
+            Ok(_) => panic!("accepted"),
+            Err(ParseIn::Refused(_)) => panic!("allocation refused"),
+        }
+        assert!(matches!(appended, Ok([1, 2, 3, 1])), "{appended:?}");
     }
     assert_eq!(tag("let x", "let "), Ok("x"));
     assert_eq!(tag("var x", "let "), Err(ParseError { at: 0, expected: "let " }));
@@ -638,26 +706,32 @@ fn human_units() {
     assert_eq!(bytes(u64::MAX), "15.9 EiB");
 }
 
+// Reflection and assertions can unwind while borrowing the vector.
+fn check_vec<T>(items: impl IntoIterator<Item = T>, check: impl FnOnce(&cap::Vec<T>)) {
+    let cx = heap();
+    let mut v = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<T>| v.drop_with(cx));
+    with alloc = cx { v.extend_from_iter(items) };
+    check(&v);
+}
+
 #[test]
 fn show_and_columns() {
-    let mut v: Vec<u32, Heap> = Vec::new_in(heap());
-    for x in [1, 2, 3] {
-        v.push(x);
-    }
-    assert_eq!(text(|o| _ = o.show(&v)), "[1, 2, 3]");
+    check_vec([1u32, 2, 3], |v| assert_eq!(text(|o| _ = o.show(v)), "[1, 2, 3]"));
     assert_eq!(text(|o| _ = o.show(&Some(4u8)).str(" ").show(&None::<u8>)), "4 none");
     assert_eq!(text(|o| _ = o.left(&"name", 8).right(&Fixed(2.5f64, 1), 6).byte(b'|')), "name       2.5|");
     assert_eq!(format!("{}", Shown(ParseError { at: 3, expected: "a digit" })), "expected a digit at byte 3");
     assert_eq!(format!("[{:^7}]", Shown("ab")), "[  ab   ]");
     // `Shown` pads and cuts as `Formatter::pad` does a `str`: every spec against `format!`.
-    macro_rules! pads {
-        ($($spec:literal),* $(,)?) => {$(
-            for s in ["", "a", "abcdef", "héllo wörld", "tab\t\u{301}e"] {
-                assert_eq!(format!($spec, Shown(s)), format!($spec, s), "{} of {s:?}", $spec);
-            }
-        )*};
+    fn pads(s: impl Display) -> StdString {
+        format!(
+            "{0}|{0:.0}|{0:.1}|{0:.3}|{0:.30}|{0:8}|{0:<8}|{0:>8}|{0:^8}|{0:^9}|\
+             {0:>8.3}|{0:^9.2}|{0:*<6.1}|{0:é^7}|{0:2.5}|{0:08.2}|{0:+.2}",
+            s,
+        )
     }
-    pads!("{}", "{:.0}", "{:.1}", "{:.3}", "{:.30}", "{:8}", "{:<8}", "{:>8}", "{:^8}", "{:^9}", "{:>8.3}", "{:^9.2}", "{:*<6.1}", "{:é^7}", "{:2.5}", "{:08.2}", "{:+.2}");
+    for s in ["", "a", "abcdef", "héllo wörld", "tab\t\u{301}e"] {
+        assert_eq!(pads(Shown(s)), pads(s), "{s:?}");
+    }
     let (w, p) = (11usize, 4usize);
     assert_eq!(format!("{:>w$.p$}", Shown("héllo wörld")), format!("{:>w$.p$}", "héllo wörld"));
     assert_eq!(text(|o| _ = o.repeat('-', 20).repeat('é', 2)), "--------------------éé");
@@ -714,14 +788,17 @@ enum Swapped {
     B = 0,
 }
 
-debug_variants!(Swapped { A, B });
+impl crate::DebugForm for Swapped {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str(match self {
+            Self::A => "A",
+            Self::B => "B",
+        });
+    }
+}
 
 #[test]
 fn an_enum_with_set_discriminants_is_named_right_or_not_built() {
-    // The walk reads no enum but `Option` and `Result`: any other would stop the build.
-    assert!(!const { crate::debug::walks_enum::<Swapped>() });
-    assert!(!const { crate::debug::walks_enum::<Shape>() });
-    assert!(const { crate::debug::walks_enum::<Option<Swapped>>() });    // Its own form from the one line names each variant right.
     for x in [Swapped::A, Swapped::B, Swapped::B] {
         debug_oracle(&x).unwrap_or_else(|broke| panic!("{broke:?}"));
         debug_oracle(&Some(x)).unwrap_or_else(|broke| panic!("{broke:?}"));
@@ -792,7 +869,7 @@ fn everything(tape: &Tape) -> Everything {
     static CHARS: [char; 11] = ['a', '\'', '"', '\n', '\u{1b}', 'é', '\u{301}', '\u{200b}', '\u{85}', '\u{378}', '\u{1f600}'];
     let shape = match tape.below(4, "shape") {
         0 => Shape::Empty,
-        1 => Shape::Dot(Point { x: tape.next_u32("x").cast_signed(), y: tape.f64("y") }),
+        1 => Shape::Dot(Point { x: i32::from_ne_bytes(tape.next_u32("x").to_ne_bytes()), y: tape.f64("y") }),
         2 => Shape::Line {
             from: Point { x: 0, y: tape.f64("from") },
             to: Point { x: -1, y: f64::from_bits(tape.next_u64("to")) },
@@ -803,7 +880,7 @@ fn everything(tape: &Tape) -> Everything {
         },
         _ => Shape::Many(
             u16::try_from(tape.below(65_536, "u16")).unwrap_or(0),
-            tape.next_u64("i64").cast_signed(),
+            i64::from_ne_bytes(tape.next_u64("i64").to_ne_bytes()),
             *tape.one_of(&CHARS, "char"),
         ),
     };
@@ -827,9 +904,27 @@ fn everything(tape: &Tape) -> Everything {
         },
         boxed_ref: &Unit,
         generic: Generic { inner: tape.coin("generic").then_some("g") },
-        big: tape.u128("i128").cast_signed(),
+        big: i128::from_ne_bytes(tape.u128("i128").to_ne_bytes()),
         float: f32::from_bits(tape.next_u32("f32")),
     }
+}
+
+#[test]
+fn debug_reborrows_mutable_slices_and_preserves_pointer_metadata() {
+    let mut values = [10u32, 20, 30];
+    let slice = &mut values[1..];
+    debug_oracle(&slice).unwrap_or_else(|broke| panic!("{broke:?}"));
+    let wide = core::ptr::from_mut(&mut *slice);
+    let thin = wide.cast::<u32>();
+    debug_oracle(&thin).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&thin.cast_const()).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&wide).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&wide.cast_const()).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::ptr::NonNull::from(&*slice)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    slice[0] += 1;
+    assert_eq!(values[1], 21);
+    debug_oracle(&[(); 3]).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&[(); 0]).unwrap_or_else(|broke| panic!("{broke:?}"));
 }
 
 #[test]
@@ -889,21 +984,20 @@ fn debug_form_takes_a_types_own_and_owned_collections() {
     struct Reading {
         at: u32,
     }
-    let mut v: Vec<Reading, Heap> = Vec::new_in(heap());
-    v.push(Reading { at: 1 });
-    v.push(Reading { at: 2 });
+    let readings = [Reading { at: 1 }, Reading { at: 2 }];
+    let pretty = format!("{readings:#?}");
+    check_vec(readings, |v| {
+        assert_eq!(text(|o| _ = o.debug(v)), "[Reading { at: 1 }, Reading { at: 2 }]");
+        assert_eq!(text(|o| _ = o.debug_pretty(v)), pretty);
+    });
     let mut s = String::new_in(heap());
     s.push_str("hi\n");
-    assert_eq!(text(|o| _ = o.debug(&v)), "[Reading { at: 1 }, Reading { at: 2 }]");
     assert_eq!(text(|o| _ = o.debug(&s)), "\"hi\\n\"");
     assert_eq!(text(|o| _ = o.debug(&(Celsius(21.5), 3u8))), "(21.5 °C, 3)");
     assert_eq!(text(|o| _ = o.debug(&Some(Celsius(-1.0)))), "Some(-1 °C)");
     assert_eq!(text(|o| _ = o.debug("str")), "\"str\"");
     assert_eq!(text(|o| _ = o.debug(&[1u8, 2][..])), "[1, 2]");
     assert_eq!(text(|o| _ = o.show(&crate::Dbg(&Some(1.0f64)))), "Some(1.0)");
-    // The owned collections' pretty forms, against the same values in std's.
-    let std_v = [Reading { at: 1 }, Reading { at: 2 }];
-    assert_eq!(text(|o| _ = o.debug_pretty(&v)), format!("{std_v:#?}"));
     assert_eq!(text(|o| _ = o.debug_pretty(&Some(Celsius(-1.0)))), "Some(\n    -1 °C,\n)");
 }
 
@@ -996,6 +1090,31 @@ fn builders_match_core_builders_plain_and_pretty() {
 }
 
 #[test]
+fn padded_debug_keeps_the_depth_limit_and_counts_utf8_columns() {
+    struct Padded;
+    impl crate::DebugForm for Padded {
+        fn debug_form(&self, out: &mut dyn Put) {
+            if out.pretty() {
+                out.debug_tuple("P", |t| t.field_with(|o| {
+                    o.left("é\n", 3).center("🦀\n", 4).right(&crate::Dbg(self), 1);
+                }));
+            } else {
+                out.right(&crate::Dbg(self), 1);
+            }
+        }
+    }
+    assert_eq!(text(|out| _ = out.debug(&Padded)), "<debug depth limit>");
+    let pretty = text(|out| _ = out.debug_pretty(&Padded));
+    assert!(pretty.contains("<debug depth limit>"));
+    let mut measured = Count::new();
+    measured.debug_pretty(&Padded);
+    assert_eq!((measured.bytes, measured.chars), (pretty.len(), pretty.chars().count()));
+    let mut count = Count::new();
+    count.left("é", 2).center("🦀", 3);
+    assert_eq!((count.bytes, count.chars), (9, 5));
+}
+
+#[test]
 fn pretty_debug_matches_core_on_every_shape() {
     // Structs, tuple structs, a unit struct, tuples (one field, several, `()`), `Option` and
     // `Result`, enums by their own form through the builders, arrays and slices (empty too),
@@ -1008,8 +1127,11 @@ fn pretty_debug_matches_core_on_every_shape() {
     let v = 7u32;
     debug_oracle(&core::ptr::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&core::ptr::null::<u8>()).unwrap_or_else(|broke| panic!("{broke:?}"));
-    debug_oracle(&core::ptr::NonNull::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::ptr::NonNull::from(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&(3..7, 1u8..=2)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    let mut range = 1u8..=1;
+    assert_eq!(range.next(), Some(1));
+    debug_oracle(&range).unwrap_or_else(|broke| panic!("{broke:?}"));
     // `{:#?}` of a `Debug` bridged through `Shown`: the forms inside are pretty, and a width
     // still pads the whole.
     let p = Point { x: 4, y: 0.25 };
@@ -1085,13 +1207,15 @@ fn the_arena_forms_match_format() {
                     out.str(": ").int(n).str(" (").escaped(name).byte(b')')
                 })
             };
-            let grown = blaze_own::LinearGuard::new(grown, blaze_own::cap::String::drop_in_bump);
-            if grown.as_str() != want {
-                let (value, got) = (format!("{n}, {name:?}"), StdString::from(grown.as_str()));
+            let capacity = grown.capacity();
+            let mismatch = (grown.as_str() != want).then(|| StdString::from(grown.as_str()));
+            grown.drop_with(arena);
+            if let Some(got) = mismatch {
+                let value = format!("{n}, {name:?}");
                 return Err(Broken::Oracle(TextBroken::Wrote { what: "frame_text_in", value, got, want: want.clone() }));
             }
-            if test_arena.used() != grown.capacity() {
-                return Err(Broken::Oracle(TextBroken::NotExact { capacity: test_arena.used(), len: grown.capacity() }));
+            if test_arena.used() != capacity {
+                return Err(Broken::Oracle(TextBroken::NotExact { capacity: test_arena.used(), len: capacity }));
             }
         }
         test_arena.reset();

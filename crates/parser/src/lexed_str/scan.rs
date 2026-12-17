@@ -19,7 +19,7 @@
 //! second set of rules: the tests check both agree at every offset of every test file.
 
 use blaze_phf::{name_hash_finish, name_hash_start, name_hash_word};
-use crate::unescape::{Mode, unescape_byte, unescape_byte_str, unescape_char, unescape_str};
+use crate::unescape::{Mode, check_for_errors, unescape_byte, unescape_char};
 
 use super::{
     CHECKPOINT, KIND_BITS, LONG, LexedStr, can_be_raw,
@@ -28,15 +28,18 @@ use super::{
     },
     err_to_msg,
 };
-use crate::{Edition, SyntaxKind, T, syntax_kind::keywords};
+use crate::{Edition, SyntaxKind, syntax_kind::keywords};
+
+#[path = "pmull_outline.rs"]
+mod pmull_outline;
 
 /// A simple token's kind by its first byte: `IDENT` for an identifier run (the keyword probe
 /// decides), `WHITESPACE`, or the punctuation's kind; `EOF` for every special first byte.
 const FIRST: [SyntaxKind; 256] = {
     let mut table = [SyntaxKind::EOF; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
-        let c = b as u8;
+        let c = b.to_le_bytes()[0];
         if c.is_ascii_alphabetic() || c == b'_' {
             table[b] = SyntaxKind::IDENT;
         } else if matches!(c, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ') {
@@ -45,35 +48,35 @@ const FIRST: [SyntaxKind; 256] = {
         b += 1;
     }
     let punct: [SyntaxKind; 25] = [
-        T![;],
-        T![,],
-        T![.],
-        T!['('],
-        T![')'],
-        T!['{'],
-        T!['}'],
-        T!['['],
-        T![']'],
-        T![@],
-        T![~],
-        T![?],
-        T![:],
-        T![$],
-        T![=],
-        T![!],
-        T![<],
-        T![>],
-        T![-],
-        T![&],
-        T![|],
-        T![+],
-        T![*],
-        T![^],
-        T![%],
+        SyntaxKind::SEMICOLON,
+        SyntaxKind::COMMA,
+        SyntaxKind::DOT,
+        SyntaxKind::L_PAREN,
+        SyntaxKind::R_PAREN,
+        SyntaxKind::L_CURLY,
+        SyntaxKind::R_CURLY,
+        SyntaxKind::L_BRACK,
+        SyntaxKind::R_BRACK,
+        SyntaxKind::AT,
+        SyntaxKind::TILDE,
+        SyntaxKind::QUESTION,
+        SyntaxKind::COLON,
+        SyntaxKind::DOLLAR,
+        SyntaxKind::EQ,
+        SyntaxKind::BANG,
+        SyntaxKind::L_ANGLE,
+        SyntaxKind::R_ANGLE,
+        SyntaxKind::MINUS,
+        SyntaxKind::AMP,
+        SyntaxKind::PIPE,
+        SyntaxKind::PLUS,
+        SyntaxKind::STAR,
+        SyntaxKind::CARET,
+        SyntaxKind::PERCENT,
     ];
     let mut i = 0;
     while i < punct.len() {
-        table[SIMPLE_PUNCT[i] as usize] = punct[i];
+        table[crate::wide(u32::from_le_bytes([SIMPLE_PUNCT[i], 0, 0, 0]))] = punct[i];
         i += 1;
     }
     table
@@ -85,13 +88,13 @@ const SPACE_RUN: u8 = 2;
 
 const FLAGS: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
-        table[b] = match FIRST[b] {
-            SyntaxKind::IDENT => IDENT_RUN,
-            SyntaxKind::WHITESPACE => SPACE_RUN,
-            _ => 0,
-        };
+        if matches!(FIRST[b], SyntaxKind::IDENT) {
+            table[b] = IDENT_RUN;
+        } else if matches!(FIRST[b], SyntaxKind::WHITESPACE) {
+            table[b] = SPACE_RUN;
+        }
         b += 1;
     }
     table
@@ -103,11 +106,11 @@ const FLAGS: [u8; 256] = {
 /// bytes is a special start, so only the run before a block's first special start is tested.
 const STOPS: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
         if b >= 0x80 {
             table[b] = IDENT_RUN | SPACE_RUN;
-        } else if matches!(b as u8, b'#' | b'"' | b'\'') {
+        } else if matches!(b.to_le_bytes()[0], b'#' | b'"' | b'\'') {
             table[b] = IDENT_RUN;
         }
         b += 1;
@@ -130,21 +133,25 @@ fn kind_of<const HASH: bool>(
     names: &mut Names,
 ) -> SyntaxKind {
     let bytes = text.as_bytes();
-    match FIRST[bytes[p] as usize] {
+    match FIRST[usize::from(bytes[p])] {
         SyntaxKind::IDENT if len <= 8 => {
             let window = keywords::ident_window(bytes, p, len);
-            if HASH && let Some(names) = names.as_deref_mut() {
-                names.push(name_hash_finish(name_hash_word(name_hash_start(len), window)));
+            if HASH {
+                if let Some(names) = names.as_deref_mut() {
+                    names.push(name_hash_finish(name_hash_word(name_hash_start(len), window)));
+                }
             }
             match len {
-                1 if window == b'_' as u64 => SyntaxKind::UNDERSCORE,
+                1 if window == u64::from(b'_') => SyntaxKind::UNDERSCORE,
                 _ => keywords::strict_by_window(window, len, edition).unwrap_or(SyntaxKind::IDENT),
             }
         }
         // Longer than every keyword.
         SyntaxKind::IDENT => {
-            if HASH && let Some(names) = names.as_deref_mut() {
-                names.push(blaze_phf::name_hash(&bytes[p..p + len]));
+            if HASH {
+                if let Some(names) = names.as_deref_mut() {
+                    names.push(blaze_phf::name_hash(&bytes[p..p + len]));
+                }
             }
             SyntaxKind::IDENT
         }
@@ -160,14 +167,14 @@ fn pack<const HASH: bool>(
     (p, e): (usize, usize),
     edition: Edition,
     index: usize,
-    (long, names): (&mut Vec<(u32, u32)>, &mut Names),
+    (long, names): (&mut Vec<(usize, usize)>, &mut Names),
 ) -> u32 {
     let len = e - p;
-    let kind = kind_of::<HASH>(text, p, len, edition, names) as u16 as u32;
-    if len < LONG as usize {
-        kind | (len as u32) << KIND_BITS
+    let kind = kind_of::<HASH>(text, p, len, edition, names).bits();
+    if len < crate::wide(LONG) {
+        kind | super::offset(len) << KIND_BITS
     } else {
-        long.push((index as u32, len as u32));
+        long.push((index, len));
         kind | LONG << KIND_BITS
     }
 }
@@ -183,8 +190,8 @@ fn pack_short<const HASH: bool>(
 ) -> u32 {
     let len = e - p;
     debug_assert!(len < 64);
-    let kind = kind_of::<HASH>(text, p, len, edition, names) as u16 as u32;
-    kind | (len as u32) << KIND_BITS
+    let kind = kind_of::<HASH>(text, p, len, edition, names).bits();
+    kind | super::offset(len) << KIND_BITS
 }
 
 /// How a block's window of tokens closed in [`simple`].
@@ -213,6 +220,8 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
 ) -> usize {
     let text: &str = res.text;
     let bytes = text.as_bytes();
+    // lex_with bounds the source to u32::MAX bytes before scanning. Each start
+    // is strictly below its end, so the checkpoint casts below are lossless.
     let mut starts = [0u32; 64];
     let mut block = p / 64;
     let blk = *classes.block(block);
@@ -235,7 +244,7 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
         // A window ends at most 64 tokens: each at a start bit of the block, its own, or (a
         // special one) in the block past the start bit it began at.
         tokens.resize(base + 64, 0);
-        let window: &mut [u32; 64] = (&mut tokens[base..base + 64]).try_into().expect("64 tokens");
+        let window = &mut tokens[base..base + 64];
         let mut n = 0;
         let closed = 'window: loop {
             let hard = bits & cur_special;
@@ -247,10 +256,10 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                     break 'window Closed::Stop;
                 }
                 // The token carried in from a block before, the one that may be long.
-                let e = at + run.trailing_zeros() as usize;
+                let e = at + crate::wide(run.trailing_zeros());
                 run &= run - 1;
                 window[0] = pack::<HASH>(text, (p, e), edition, base, (&mut *long, &mut *names));
-                starts[0] = p as u32;
+                starts[0] = super::offset(p);
                 n = 1;
                 p = e;
             }
@@ -258,26 +267,26 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                 if OUTLINE && bytes[p] == b'{' {
                     break 'window Closed::Stop;
                 }
-                let e = at + run.trailing_zeros() as usize;
+                let e = at + crate::wide(run.trailing_zeros());
                 run &= run - 1;
                 window[n & 63] = pack_short::<HASH>(text, p, e, edition, names);
-                starts[n & 63] = p as u32;
+                starts[n & 63] = super::offset(p);
                 n += 1;
                 p = e;
             }
             if first_hard == 0 {
                 break Closed::Block;
             }
-            let e = at + first_hard.trailing_zeros() as usize;
+            let e = at + crate::wide(first_hard.trailing_zeros());
             let after = bytes.get(e).copied().unwrap_or(0);
-            if STOPS[after as usize] & FLAGS[bytes[p] as usize] != 0
+            if STOPS[usize::from(after)] & FLAGS[usize::from(bytes[p])] != 0
                 || OUTLINE && bytes[p] == b'{'
             {
                 break Closed::Stop;
             }
             window[n & 63] =
                 pack::<HASH>(text, (p, e), edition, base + n, (&mut *long, &mut *names));
-            starts[n & 63] = p as u32;
+            starts[n & 63] = super::offset(p);
             n += 1;
             p = e;
             // The special tokens from `p` that end in the block, up to a simple first byte.
@@ -294,26 +303,25 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                 if p + len >= at + 64 {
                     break 'window Closed::Past(kind, len);
                 }
-                if let Some(names) = names.as_deref_mut()
-                    && LexedStr::has_name_hash(kind)
-                {
+                if let Some(names) = names.as_deref_mut().filter(|_| LexedStr::has_name_hash(kind)) {
                     // A raw identifier, as `LexedStr::push` hashes it.
                     let name = &text[p..p + len];
                     names.push(blaze_phf::name_hash(
                         name.strip_prefix("r#").unwrap_or(name).as_bytes(),
                     ));
                 }
-                window[n & 63] = kind as u16 as u32 | (len as u32) << KIND_BITS;
-                starts[n & 63] = p as u32;
+                window[n & 63] = kind.bits() | super::offset(len) << KIND_BITS;
+                starts[n & 63] = super::offset(p);
                 n += 1;
                 p += len;
             }
             bits = cur_start & ((!0u64 << (p % 64)) << 1);
         };
         tokens.truncate(base + n);
-        let mut i = base.next_multiple_of(CHECKPOINT);
-        while i < base + n {
-            checkpoints.push(starts[(i - base) & 63]);
+        // Walk checkpoint positions relative to this window without rounding base up.
+        let mut i = base.wrapping_neg() % CHECKPOINT;
+        while i < n {
+            checkpoints.push(starts[i & 63]);
             i += CHECKPOINT;
         }
         match closed {
@@ -359,24 +367,24 @@ pub(super) fn special(
                 let kind = match byte(at + 2) {
                     Some(b'!') => SyntaxKind::INNER_DOC_COMMENT,
                     Some(b'/') if byte(at + 3) != Some(b'/') => SyntaxKind::OUTER_DOC_COMMENT,
-                    _ => SyntaxKind::COMMENT,
+                    Some(_) | None => SyntaxKind::COMMENT,
                 };
                 let end = classes.next_bit(NEWLINE, at + 2);
                 // A doc comment's bare CR is the converter's error to report.
                 (kind == SyntaxKind::COMMENT || !classes.bare_cr(bytes, at..end)).then_some((kind, end - at))
             }
             Some(b'*') => block_comment(bytes, at, classes),
-            _ => Some((T![/], 1)),
+            Some(_) | None => Some((SyntaxKind::SLASH, 1)),
         },
         b'#' => match byte(at + 1) {
             Some(b'"' | b'#') => None,
-            _ => Some((T![#], 1)),
+            Some(_) | None => Some((SyntaxKind::POUND, 1)),
         },
         b'"' => {
             let (close, escaped) = close_quote(bytes, at + 1, classes)?;
             let end = suffix_end(bytes, close + 1, classes)?;
             let clean = match escaped {
-                true => clean_str(&text[at + 1..close], Mode::Str),
+                true => clean_str(text.get(at + 1..close)?, Mode::Str),
                 // A bare CR is the converter's error to report; a CR LF is a line break.
                 false => !classes.bare_cr(bytes, at + 1..close),
             };
@@ -406,59 +414,73 @@ pub(super) fn special(
 /// The refusals are `lazy_block_len`'s, in the order it meets them: an outer attribute or doc
 /// comment right before a `}`, a `#` or `<` right before a brace, and an attribute opened 64
 /// brackets deep; "right before" is of the next token that is not whitespace or a comment.
-#[inline(always)]
-const fn swar_has_byte(word: u64, byte: u8) -> u64 {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let x = word ^ u64::from_ne_bytes([byte; 8]);
-    x.wrapping_sub(LO) & !x & HI
-}
-
 pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<usize> {
     let bytes = text.as_bytes();
     debug_assert_eq!(bytes[at], b'{');
     let ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let (mut depth, mut brackets) = (0usize, 0usize);
-    // `lazy_block_len`'s attribute stack, a bit per bracket depth.
-    let mut attributes: u64 = 0;
+    let mut depth = pmull_outline::Depth::default();
+    let mut brackets = 0usize;
+    let mut attributes = 0u64;
+    // Keep the last token end across blocks. A prefix can start in the previous block.
     let mut p = at;
-    loop {
-        let s = classes.next_bit(SPECIAL, p);
-        let mut i = p;
-        while i < s {
-            // SWAR 8-byte fast-skip over plain body bytes containing none of `{`, `}`, `[`, `]`, `<`, `b`.
-            while i + 8 <= s {
-                let w = u64::from_le_bytes([
-                    bytes[i],
-                    bytes[i + 1],
-                    bytes[i + 2],
-                    bytes[i + 3],
-                    bytes[i + 4],
-                    bytes[i + 5],
-                    bytes[i + 6],
-                    bytes[i + 7],
-                ]);
-                let hit = swar_has_byte(w, b'{')
-                    | swar_has_byte(w, b'}')
-                    | swar_has_byte(w, b'[')
-                    | swar_has_byte(w, b']')
-                    | swar_has_byte(w, b'<')
-                    | swar_has_byte(w, b'b');
-                if hit == 0 {
-                    i += 8;
-                    continue;
+    let mut base = at & !63;
+    while base < bytes.len() {
+        let chunk = &bytes[base..bytes.len().min(base + 64)];
+        let active = (u64::MAX << (p.max(base) - base)) & (u64::MAX >> (64 - chunk.len()));
+        let cr = classes.cr;
+        let block = classes.block(base / 64);
+        let special_bits = block[SPECIAL] & active;
+        let masks = pmull_outline::Masks::read::<true>(chunk);
+        let mut bits = special_bits | (masks.events & active);
+        if special_bits != 0 && !cr && special_bits & !block[QUOTE] == 0 {
+            bits &= !pmull_outline::plain_strings(bytes, base, special_bits);
+        }
+        while bits != 0 {
+            let s = base + crate::wide(bits.trailing_zeros());
+            if bits & bits.wrapping_neg() & special_bits != 0 {
+                // A quote or `#` right after an identifier: the token is the prefixed one from the
+                // identifier's start, whose bytes were read above as the simple ones they are.
+                let mut start = s;
+                if s > p && matches!(bytes[s], b'"' | b'\'' | b'#') && ident_byte(bytes[s - 1]) {
+                    while start > p && ident_byte(bytes[start - 1]) {
+                        start -= 1;
+                    }
                 }
-                i += (hit.trailing_zeros() >> 3) as usize;
-                break;
+                let (kind, len) = special(text, start, classes)?;
+                #[cfg(test)]
+                if kind == SyntaxKind::CHAR
+                    && &text[start..start + len] == "'}'"
+                    && plant::on(plant::Plant::CharCloses)
+                {
+                    // The planted bug: the char's `}` taken for a close.
+                    if depth.brace(b'}', start + 1).is_some() {
+                        return Some(start + 2 - at);
+                    }
+                }
+                if kind == SyntaxKind::POUND {
+                    match next_token_byte(text, start + 1, classes)? {
+                        b'[' if brackets < 64 => attributes |= 1 << brackets,
+                        b'[' => return None,
+                        b'{' | b'}' => return None,
+                        _ => (),
+                    }
+                } else if kind == SyntaxKind::OUTER_DOC_COMMENT
+                    && next_token_byte(text, start + len, classes)? == b'}'
+                {
+                    return None;
+                }
+                p = start + len;
+                if p >= base + 64 {
+                    break;
+                }
+                bits &= u64::MAX << (p - base);
+                continue;
             }
-            if i >= s {
-                break;
-            }
+            bits &= bits - 1;
+            let i = s;
             match bytes[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
+                b'{' | b'}' => {
+                    if depth.brace(bytes[i], i).is_some() {
                         return Some(i + 1 - at);
                     }
                 }
@@ -480,53 +502,16 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                 }
                 b'b' if !ident_byte(bytes[i - 1])
                     && bytes[i..].starts_with(b"builtin")
-                    && bytes.get(i + 7).is_none_or(|&b| !ident_byte(b)) =>
+                    && bytes.get(i + 7).map_or(true, |&b| !ident_byte(b)) =>
                 {
                     return None;
                 }
                 _ => (),
             }
-            i += 1;
         }
-        if s >= bytes.len() {
-            return None;
-        }
-        // A quote or `#` right after an identifier: the token is the prefixed one from the
-        // identifier's start, whose bytes were read above as the simple ones they are.
-        let mut start = s;
-        if s > p && matches!(bytes[s], b'"' | b'\'' | b'#') && ident_byte(bytes[s - 1]) {
-            while start > p && ident_byte(bytes[start - 1]) {
-                start -= 1;
-            }
-        }
-        let (kind, len) = special(text, start, classes)?;
-        #[cfg(test)]
-        if kind == SyntaxKind::CHAR
-            && &text[start..start + len] == "'}'"
-            && plant::on(plant::Plant::CharCloses)
-        {
-            // The planted bug: the char's `}` taken for a close.
-            depth -= 1;
-            if depth == 0 {
-                return Some(start + 2 - at);
-            }
-        }
-        match kind {
-            T![#] => match next_token_byte(text, start + 1, classes)? {
-                b'[' if brackets < 64 => attributes |= 1 << brackets,
-                b'[' => return None,
-                b'{' | b'}' => return None,
-                _ => (),
-            },
-            SyntaxKind::OUTER_DOC_COMMENT => {
-                if next_token_byte(text, start + len, classes)? == b'}' {
-                    return None;
-                }
-            }
-            _ => (),
-        }
-        p = start + len;
+        base = (base + 64).max(p & !63);
     }
+    None
 }
 
 /// The first byte of the token at or after `at` that is not whitespace or a comment, as the
@@ -552,7 +537,7 @@ fn next_token_byte(text: &str, mut at: usize, classes: &mut Classes<'_>) -> Opti
 }
 
 /// `rustc_lexer`'s `number` and literal suffix at the digit at `at`: an integer or a float, or
-/// `None` for an empty integer or exponent (errors) or a byte of 0x80 or more where an
+/// `None` for invalid digits, nondecimal floats, an empty integer or exponent, or a byte of 0x80 or more where an
 /// identifier character could continue it.
 fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     // `rustc_lexer` reads the end of the text as `\0`, which no test below matches either.
@@ -577,12 +562,20 @@ fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         any.then_some(end)
     };
     let mut i = at + 1;
+    let mut decimal = true;
     if bytes[at] == b'0' {
         match byte(i) {
             base @ (b'b' | b'o' | b'x') => {
+                decimal = false;
                 let (end, any) = digits(i + 1, base == b'x');
                 if !any {
                     return None;
+                }
+                if base != b'x' {
+                    let max = if base == b'b' { b'1' } else { b'7' };
+                    if bytes[i + 1..end].iter().any(|&b| b != b'_' && b > max) {
+                        return None;
+                    }
                 }
                 i = end;
             }
@@ -616,6 +609,9 @@ fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         }
         _ => SyntaxKind::INT_NUMBER,
     };
+    if !decimal && kind == SyntaxKind::FLOAT_NUMBER {
+        return None;
+    }
     Some((kind, suffix_end(bytes, i, classes)? - at))
 }
 
@@ -626,10 +622,10 @@ fn suffix_end(bytes: &[u8], i: usize, classes: &mut Classes<'_>) -> Option<usize
     match bytes.get(i).copied() {
         Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
             let end = classes.next_start(i);
-            bytes.get(end).is_none_or(|&b| b < 0x80).then_some(end)
+            bytes.get(end).map_or(true, |&b| b < 0x80).then_some(end)
         }
         Some(b) if b >= 0x80 => None,
-        _ => Some(i),
+        Some(_) | None => Some(i),
     }
 }
 
@@ -641,8 +637,14 @@ fn block_comment(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(
         Some(b'!') => SyntaxKind::INNER_DOC_COMMENT,
         // `/***` and `/**/` are not doc comments.
         Some(b'*') if !matches!(byte(at + 3), Some(b'*' | b'/')) => SyntaxKind::OUTER_DOC_COMMENT,
-        _ => SyntaxKind::COMMENT,
+        Some(_) | None => SyntaxKind::COMMENT,
     };
+    let end = block_end(bytes, at, classes)?;
+    (kind == SyntaxKind::COMMENT || !classes.bare_cr(bytes, at..end)).then_some((kind, end - at))
+}
+
+fn block_end(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<usize> {
+    let byte = |i: usize| bytes.get(i).copied();
     let (mut from, mut depth) = (at + 2, 1usize);
     loop {
         let found = classes.next_bit(SLASH_STAR, from);
@@ -655,9 +657,7 @@ fn block_comment(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(
                 depth -= 1;
                 from = found + 2;
                 if depth == 0 {
-                    // A doc comment's bare CR is the converter's error to report.
-                    return (kind == SyntaxKind::COMMENT || !classes.bare_cr(bytes, at..from))
-                        .then_some((kind, from - at));
+                    return Some(from);
                 }
             }
             _ => from = found + 1,
@@ -678,7 +678,7 @@ fn close_quote(bytes: &[u8], mut from: usize, classes: &mut Classes<'_>) -> Opti
             // A `\`: the byte after it is never the end (a byte, so a UTF-8 lead at most; the
             // rest of its character has no quote bit).
             Some(_) if found + 1 < bytes.len() => (from, escaped) = (found + 2, true),
-            _ => return None,
+            Some(_) | None => return None,
         }
     }
 }
@@ -704,7 +704,7 @@ fn close_char(bytes: &[u8], mut i: usize) -> Option<usize> {
 fn close_single(bytes: &[u8], i: usize) -> Option<usize> {
     let first = *bytes.get(i)?;
     // `i` is a character boundary, so `first` is ASCII or a UTF-8 lead.
-    let len = if first < 0x80 { 1 } else { first.leading_ones() as usize };
+    let len = if first < 0x80 { 1 } else { crate::wide(first.leading_ones()) };
     if first != b'\\' && bytes.get(i + len) == Some(&b'\'') {
         return Some(i + len);
     }
@@ -715,13 +715,7 @@ fn close_single(bytes: &[u8], i: usize) -> Option<usize> {
 /// would report has no message.
 fn clean_str(text: &str, mode: Mode) -> bool {
     let mut clean = true;
-    let mut check = |error: Option<crate::unescape::EscapeError>| {
-        clean &= error.is_none_or(|e| err_to_msg(&e, mode).is_empty());
-    };
-    match mode {
-        Mode::ByteStr => unescape_byte_str(text, |_, it| check(it.err())),
-        _ => unescape_str(text, |_, it| check(it.err())),
-    }
+    check_for_errors(text, mode, |_, error| clean &= err_to_msg(&error, mode).is_empty());
     clean
 }
 
@@ -734,7 +728,7 @@ fn lifetime_or_char(
     let bytes = text.as_bytes();
     // A lone `'` at the end is an unterminated char.
     let first = *bytes.get(at + 1)?;
-    let first_len = if first < 0x80 { 1 } else { first.leading_ones() as usize };
+    let first_len = if first < 0x80 { 1 } else { crate::wide(first.leading_ones()) };
     if bytes.get(at + 1 + first_len) != Some(&b'\'') {
         if first >= 0x80 {
             // Whether it is a lifetime is Unicode's `XID_Start`.
@@ -754,15 +748,15 @@ fn lifetime_or_char(
                 // A char of more than one character, an unknown prefix, or a longer name.
                 Some(b'\'' | b'#') => None,
                 Some(b) if b >= 0x80 => None,
-                _ => Some((SyntaxKind::LIFETIME_IDENT, end - at)),
+                Some(_) | None => Some((SyntaxKind::LIFETIME_IDENT, end - at)),
             };
         }
     }
     let close = close_single(bytes, at + 1)?;
     let end = suffix_end(bytes, close + 1, classes)?;
-    unescape_char(&text[at + 1..close])
+    unescape_char(text.get(at + 1..close)?)
         .err()
-        .is_none_or(|e| err_to_msg(&e, Mode::Char).is_empty())
+        .map_or(true, |e| err_to_msg(&e, Mode::Char).is_empty())
         .then_some((SyntaxKind::CHAR, end - at))
 }
 
@@ -776,28 +770,28 @@ fn prefixed(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         (b"r", Some(b'#')) => match bytes.get(run + 1).copied() {
             Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
                 let end = classes.next_start(run + 1);
-                let name = &text[run + 1..end];
-                (bytes.get(end).is_none_or(|&b| b < 0x80) && can_be_raw(name))
+                let name = text.get(run + 1..end)?;
+                (bytes.get(end).map_or(true, |&b| b < 0x80) && can_be_raw(name))
                     .then_some((SyntaxKind::IDENT, end - at))
             }
             // Whether it is a raw identifier is Unicode's `XID_Start`.
             Some(b) if b >= 0x80 => None,
-            _ => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
+            Some(_) | None => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
         },
         (b"r", Some(b'"')) => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
         (b"br", Some(b'#' | b'"')) => raw_string(bytes, at, run, SyntaxKind::BYTE_STRING, classes),
         (b"b", Some(b'"')) => {
             let (close, _) = close_quote(bytes, run + 1, classes)?;
             let end = suffix_end(bytes, close + 1, classes)?;
-            clean_str(&text[run + 1..close], Mode::ByteStr)
+            clean_str(text.get(run + 1..close)?, Mode::ByteStr)
                 .then_some((SyntaxKind::BYTE_STRING, end - at))
         }
         (b"b", Some(b'\'')) => {
             let close = close_single(bytes, run + 1)?;
             let end = suffix_end(bytes, close + 1, classes)?;
-            unescape_byte(&text[run + 1..close])
+            unescape_byte(text.get(run + 1..close)?)
                 .err()
-                .is_none_or(|e| err_to_msg(&e, Mode::Byte).is_empty())
+                .map_or(true, |e| err_to_msg(&e, Mode::Byte).is_empty())
                 .then_some((SyntaxKind::BYTE, end - at))
         }
         _ => None,
@@ -833,8 +827,10 @@ fn raw_string(
             Some(_) => from = found + 1,
         }
     };
-    // A bare CR is the converter's error to report.
-    if classes.bare_cr(bytes, open + 1..close) {
+    // The suffix is an identifier, so only bytes inside the quotes must be ASCII.
+    if classes.bare_cr(bytes, open + 1..close)
+        || (kind == SyntaxKind::BYTE_STRING && !bytes[open + 1..close - 1 - n].is_ascii())
+    {
         return None;
     }
     Some((kind, suffix_end(bytes, close, classes)? - at))
@@ -896,11 +892,11 @@ mod tests {
             for at in (0..text.len()).filter(|&at| text.is_char_boundary(at)) {
                 let Some((kind, len)) = special(text, at, &mut classes) else { continue };
                 let rest = &text[at..];
-                let reference = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
-                    .next()
-                    .expect("a token where text is left");
+                let Some(reference) = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No).next() else {
+                    panic!("expected a token at {at}");
+                };
                 let mut conv = Converter::new(Edition::CURRENT, rest);
-                conv.extend_token(&reference.kind, &rest[..reference.len as usize]);
+                conv.extend_token(&reference.kind, &rest[..crate::wide(reference.len)]);
                 assert!(
                     (kind, len) == (conv.res.raw_kind(0), conv.offset)
                         && conv.res.tokens.len() == 1

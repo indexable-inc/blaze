@@ -11,6 +11,7 @@
 //! Run with: `lanecheck.sh blaze-emit test quad_tests` (filter) — prints
 //! `test blaze-emit: exit 0; 4 passed, 0 failed` on an arm64 Mac.
 
+use crate::test_support::{must_ok_msg, must_some_msg};
 use std::alloc::Global;
 
 use blaze_lir::builder::{Param, Variadic};
@@ -32,7 +33,7 @@ fn add_f128() -> Func<Global> {
     let (x, y) = (b.param(Ty::F128), b.param(Ty::F128));
     let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
     b.ret(&[sum]);
-    b.finish_checked().expect("the f128 add is valid LIR")
+    must_ok_msg(b.finish_checked(), "the f128 add is valid LIR")
 }
 
 /// `fn(x: from) -> to { op x }` for a float conversion `op`.
@@ -46,7 +47,7 @@ fn convert(op: Op, from: Ty, to: Ty) -> Func<Global> {
     let x = b.param(from);
     let out = b.convert(op, Flags::NONE, to, x);
     b.ret(&[out]);
-    b.finish_checked().expect("the float conversion is valid LIR")
+    must_ok_msg(b.finish_checked(), "the float conversion is valid LIR")
 }
 
 /// The code's words, in order (the literal words after the code read as two each).
@@ -91,7 +92,7 @@ fn quad_and_half_encodings() {
 fn unlegalized_f128_arithmetic_is_refused_by_name() {
     let mut code = Code::new_in(Global);
     let func = add_f128();
-    let refused = emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], ISA, &mut code);
+    let refused = emit(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &[], ISA, &mut code);
     assert!(
         matches!(refused, Err(EmitError::Legalize(blaze_lir::legalize::LegalizeError::NoRoutine(r))) if r.symbol() == "__addtf3"),
         "an unlegalized f128 add: {refused:?}"
@@ -124,9 +125,9 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
     let (legal, called) =
         legalized(func.view(), &places, alloc).unwrap_or_else(|why| panic!("an f128 add with `__addtf3` bound legalizes: {why}"));
     assert!(called.contains(SoftFloat::AddTf3), "{called:?}");
-    let legal = legal.expect("an f128 add is rewritten");
+    let legal = must_some_msg(legal, "an f128 add is rewritten");
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(legal.view()).expect("the legalized function is LIR"), &[Via::Address], ISA, &mut code)
+    emit(must_ok_msg(blaze_lir::verify(legal.view()), "the legalized function is LIR"), &[Via::Address], ISA, &mut code)
         .unwrap_or_else(|why| panic!("the legalized f128 add emits on the Reference tier: {why:?}"));
     assert_eq!(code.fixups.len(), 1, "one literal word: __addtf3's");
     assert_eq!(code.fixups[0].place, 0);
@@ -137,8 +138,8 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
     let is = |word: u32, form: u32| word & !imm_mask == form;
     let str_q = |v: u32| enc::str_q(v, 31, 0);
     let ldr_q = |v: u32| enc::ldr_q(v, 31, 0);
-    let blr = w.iter().position(|&it| it == enc::blr(16)).expect("a `blr x16`: the call");
-    let ret = w.iter().position(|&it| it == enc::ret()).expect("a `ret`");
+    let blr = must_some_msg(w.iter().position(|&it| it == enc::blr(16)), "a `blr x16`: the call");
+    let ret = must_some_msg(w.iter().position(|&it| it == enc::ret()), "a `ret`");
     // Parameters 0 and 1 (cells at 0 and 16) stored from q0 and q1.
     assert!(w[..blr].contains(&enc::str_q(0, 31, 0)), "str q0, [sp] in the prologue");
     assert!(w[..blr].contains(&enc::str_q(1, 31, 1)), "str q1, [sp, #16] in the prologue");
@@ -156,14 +157,15 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
     use core::arch::{asm, naked_asm};
 
     /// The stand-in: `q0 = q0 - q1`, each 64-bit lane apart.
+    // SAFETY: the naked body consumes q0 and q1, returns q0 and preserves all callee saves.
     #[unsafe(naked)]
-    extern "C" fn stand_in() {
+    extern "C" fn stand_in(_a: f128, _b: f128) -> f128 {
         naked_asm!("sub v0.2d, v0.2d, v1.2d", "ret")
     }
 
     let exec = crate::tests::run::place(&code, |fixup| {
         assert_eq!(fixup.place, 0);
-        stand_in as usize as u64
+        crate::tests::addr_u64(stand_in as *const ())
     });
     let at = exec.code_address();
     let cases: [([u64; 2], [u64; 2]); 3] = [
@@ -213,13 +215,30 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn f16_moves_and_converts_in_h_registers() {
-    let call = |func: &Func<Global>, x: f32| -> f32 {
+    let call = |func: &Func<Global>, bits: u32, half_result: bool| -> u32 {
         let code = crate::tests::emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why:?}"));
         let exec = crate::tests::run::place(&code, |_| unreachable!("no literal word"));
-        // SAFETY: the code is an emitted C function of one float parameter and one float
-        // result, both in v0 (AAPCS64 C.1), mapped executable while `exec` lives.
-        let f = unsafe { std::mem::transmute::<usize, extern "C" fn(f32) -> f32>(exec.code_address() as usize) };
-        f(x)
+        let result: u32;
+        // SAFETY: the live executable consumes h0 or s0 and returns s0 or h0 respectively.
+        // Use the register ABI directly to seed the unspecified high half of a half argument.
+        // Read only the defined bits of each result. The C call may clobber caller saves.
+        unsafe {
+            core::arch::asm!(
+                "fmov s0, {input:w}",
+                "blr {entry}",
+                "cbz w20, 2f",
+                "umov w9, v0.h[0]",
+                "b 3f",
+                "2: fmov w9, s0",
+                "3:",
+                input = in(reg) bits,
+                entry = in(reg) exec.code_address(),
+                in("x20") u64::from(half_result),
+                out("x9") result,
+                clobber_abi("C"),
+            );
+        }
+        result
     };
     let ext = convert(Op::Fpext, Ty::F16, Ty::F32);
     for (half, want) in [
@@ -228,8 +247,8 @@ fn f16_moves_and_converts_in_h_registers() {
         (0xfe55, f32::from_bits(0xffca_a000)),
     ] {
         // Garbage above the 16 bits: AAPCS64 leaves them unspecified.
-        let got = call(&ext, f32::from_bits(half | 0x5a5a_0000));
-        assert_eq!(got.to_bits(), want.to_bits(), "fpext {half:#06x}");
+        let got = call(&ext, half | 0x5a5a_0000, false);
+        assert_eq!(got, want.to_bits(), "fpext {half:#06x}");
     }
     let trunc = convert(Op::Fptrunc, Ty::F32, Ty::F16);
     for (x, want) in [
@@ -238,7 +257,7 @@ fn f16_moves_and_converts_in_h_registers() {
         (f32::from_bits(0x3f80_3000), 0x3c02),
         (f32::from_bits(0xffca_a000), 0xfe55),
     ] {
-        let got = call(&trunc, x).to_bits() & 0xffff;
+        let got = call(&trunc, x.to_bits(), true);
         assert_eq!(got, want, "fptrunc {x}");
     }
 }

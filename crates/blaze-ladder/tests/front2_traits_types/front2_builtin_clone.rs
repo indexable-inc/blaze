@@ -18,6 +18,7 @@
 //! are the arithmetic the comments give.
 
 
+use crate::test_assert::MustErr;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
 
@@ -257,7 +258,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ");
     println!("NOT CLONE: {got:?}");
-    let said = got.expect_err("a tuple with a non-`Clone` field is not `Clone`");
+    let said = got.must_err("a tuple with a non-`Clone` field is not `Clone`");
     assert!(said.contains("E0277") || said.contains("Unsatisfied"), "{said}");
 }
 

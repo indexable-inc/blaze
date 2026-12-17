@@ -35,6 +35,9 @@ use blaze_script::{
     run_within, toml,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 const SCRIPT: &str = "toolchain_pins";
 const DIST: &str = "https://static.rust-lang.org/dist";
 
@@ -105,12 +108,10 @@ fn parse_toolchain_text(text: &str) -> Result<(String, String, String), String> 
         return Err(format!("pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
     };
     let valid_date = date.len() == 10
-        && date.as_bytes()[4] == b'-'
-        && date.as_bytes()[7] == b'-'
         && date
             .bytes()
             .enumerate()
-            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+            .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
     if text != format!("{name}\n") || channel != "nightly" || !valid_date {
         return Err(format!("pins/toolchain:1: is `{text:?}`, not one `nightly-YYYY-MM-DD` line"));
     }
@@ -120,21 +121,21 @@ fn parse_toolchain_text(text: &str) -> Result<(String, String, String), String> 
 /// Extracts `Content-Length` strictly from the final HTTP response block of a `curl -fsSIL` reply.
 fn parse_content_length(headers: &str) -> Result<u64, String> {
     let mut found: Option<u64> = None;
-    for raw_line in headers.lines() {
+    for raw_line in headers.lines().rev() {
         let line = raw_line.trim_end_matches('\r');
         if line.starts_with("HTTP/") {
-            // Reset at each redirect response so an earlier hop's length is never returned if
-            // the final response omits Content-Length.
-            found = None;
-            continue;
+            // A redirect's headers are unrelated to the final resource.
+            break;
         }
-        if let Some((key, val)) = line.split_once(':')
-            && key.trim().eq_ignore_ascii_case("content-length")
-        {
+        let Some((key, val)) = line.split_once(':') else { continue };
+        if key.trim().eq_ignore_ascii_case("content-length") {
             let trimmed = val.trim();
             let parsed = trimmed
                 .parse::<u64>()
                 .map_err(|e| format!("invalid Content-Length `{trimmed}`: {e}"))?;
+            if found.is_some_and(|prior| prior != parsed) {
+                return Err("conflicting Content-Length headers".to_owned());
+            }
             found = Some(parsed);
         }
     }
@@ -142,7 +143,7 @@ fn parse_content_length(headers: &str) -> Result<u64, String> {
 }
 
 fn http_get_bytes(url: &str, cwd: &Path) -> Result<Vec<u8>, String> {
-    let ran = run_within(&["curl", "-fsSL", "--max-time", "60", url], cwd, HTTP_GET_TIMEOUT)?
+    let ran = run_within(&["curl", "-q", "--globoff", "-fsSL", "--max-time", "60", "--", url], cwd, HTTP_GET_TIMEOUT)?
         .ok_or_else(|| format!("curl GET {url}: timed out after {}s", HTTP_GET_TIMEOUT.as_secs()))?;
     if ran.status != 0 {
         return Err(format!("curl GET {url} exited {}: {}", ran.status, ran.err().trim()));
@@ -151,7 +152,7 @@ fn http_get_bytes(url: &str, cwd: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn http_head_content_length(url: &str, cwd: &Path) -> Result<u64, String> {
-    let ran = run_within(&["curl", "-fsSIL", "--max-time", "30", url], cwd, HTTP_HEAD_TIMEOUT)?
+    let ran = run_within(&["curl", "-q", "--globoff", "-fsSIL", "--max-time", "30", "--", url], cwd, HTTP_HEAD_TIMEOUT)?
         .ok_or_else(|| format!("curl HEAD {url}: timed out after {}s", HTTP_HEAD_TIMEOUT.as_secs()))?;
     if ran.status != 0 {
         return Err(format!("curl HEAD {url} exited {}: {}", ran.status, ran.err().trim()));
@@ -208,14 +209,14 @@ fn render_rust_txt(
         .and_then(|t| t.get("version"))
         .and_then(toml::Value::as_str)
         .ok_or_else(|| "channel manifest missing `pkg.cargo.version`".to_owned())?;
-    let paren_idx = cargo_raw
-        .find('(')
+    let (_, commit_tail) = cargo_raw
+        .split_once('(')
         .ok_or_else(|| format!("the manifest's cargo version `{cargo_raw}` names no commit"))?;
     let rustc_head = rustc
         .split_whitespace()
         .next()
         .ok_or_else(|| format!("the manifest's rustc version `{rustc}` is empty"))?;
-    let cargo = format!("{rustc_head} {}", &cargo_raw[paren_idx..]);
+    let cargo = format!("{rustc_head} ({commit_tail}");
 
     let mut out = String::new();
     push_line(&mut out, "# The Rust nightly blaze downloads as its own toolchain: written by");
@@ -255,7 +256,7 @@ fn render_rust_txt(
             let available = built
                 .get("available")
                 .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
+                .ok_or_else(|| format!("{package} for {target} is missing a boolean `available`"))?;
             if !available {
                 return Err(format!("{package} is not built for {target} in Rust {release}"));
             }
@@ -271,7 +272,13 @@ fn render_rust_txt(
                 .get("xz_hash")
                 .and_then(toml::Value::as_str)
                 .ok_or_else(|| format!("{package} for {target} is missing `xz_hash`"))?;
+            if xz_hash.len() != 64 || !xz_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{package} for {target} has invalid xz_hash {xz_hash:?}"));
+            }
             let bytes = fetch_size(url)?;
+            if bytes == 0 {
+                return Err(format!("{url} has zero length"));
+            }
             push_line(&mut out, &format!("{host} {package} {target} {xz_hash} {bytes}"));
         }
     }
@@ -316,12 +323,12 @@ fn run_main(args: &Args) -> Result<(), String> {
     )?;
 
     if args.write {
-        fs::write(&rust_path, &written).map_err(|e| format!("writing pins/rust.txt: {e}"))?;
+        atomic::write(&rust_path, written.as_bytes()).map_err(|e| format!("writing pins/rust.txt: {e}"))?;
         write_stdout_line(&format!("wrote pins/rust.txt for Rust {release}"));
         return Ok(());
     }
 
-    let have = fs::read_to_string(&rust_path).unwrap_or_default();
+    let have = fs::read_to_string(&rust_path).map_err(|e| format!("reading pins/rust.txt: {e}"))?;
     if data_lines(&have) != data_lines(&written) {
         return Err(format!(
             "pins/rust.txt is not what Rust {release}'s manifest says: \
@@ -379,7 +386,7 @@ fn selftest() {
                 push_line(
                     &mut manifest,
                     &format!(
-                        "[pkg.{pkg}.target.\"{target}\"]\navailable = true\nxz_url = \"{DIST}/2026-10-27/{pkg}-nightly-{target}.tar.xz\"\nxz_hash = \"aaa111\""
+                        "[pkg.{pkg}.target.\"{target}\"]\navailable = true\nxz_url = \"{DIST}/2026-10-27/{pkg}-nightly-{target}.tar.xz\"\nxz_hash = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
                     ),
                 );
             }
@@ -403,7 +410,7 @@ fn selftest() {
         );
         expect(
             SCRIPT,
-            text.contains("aarch64-apple-darwin rust-std wasm32-wasip1 aaa111 1234\n"),
+            text.contains("aarch64-apple-darwin rust-std wasm32-wasip1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1234\n"),
             "wasm32-wasip1 archive row rendered",
         );
     }
@@ -420,7 +427,9 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     match args.first().map(String::as_str) {
         Some("selftest") if args.len() == 1 => {
             selftest();
@@ -430,11 +439,11 @@ fn main() {
             write_stdout_line(DOC);
             return;
         }
-        _ if args.len() > 1 => {
+        Some(_) if args.len() > 1 => {
             write_stderr_line(DOC);
             fail(SCRIPT, "expected at most one JSON argument or `selftest`");
         }
-        _ => {}
+        Some(_) | None => {}
     }
     let raw = args.first().map_or("{}", String::as_str);
     let parsed: Args = input::parse(raw, SCRIPT);
@@ -445,7 +454,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     #[test]
     fn selftest_passes() {

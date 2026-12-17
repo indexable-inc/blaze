@@ -5,7 +5,13 @@ use blaze_ladder::run::special::{EntryLine, SpecialMade, StartHead};
 use blaze_mem::ArenaLocal;
 use bstd::procs::Scripted;
 
-use super::*;
+use super::{
+    Alloc, BodyIds, Bounds, Builder, ByHash, CapVec, CasKey, Chosen, CodeStore, CodeSymbol, CompileDone,
+    CompileMade, CompileResult, ContentId, Covariant, Deadline, Driver, Duration, EntryError, EntryForm,
+    ExportLtoMachine, Form, Frame, Front, ItemKey, JitWorkerId, Lazy, LoopError, ParentError, Publication,
+    SharedAlloc, TierUpDispatch, TierUpFront, TierUpOutcome, TierUpWorkerId, TieredPool, Vec, WireOut, WireSymbol,
+    run_parent, tiered_jit_error, wire_out,
+};
 use crate::code_pool::compile_blzlir_to_opt_in;
 use crate::run_ids::{Checked, NotRunnable, Runnable};
 use crate::run_parent::{Gate, Start};
@@ -254,7 +260,7 @@ impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, SimFront, StoreD
         // Seeded per-symbol delay so worker 1 can finish before worker 0 across seeds.
         let delay = (self.seed ^ u64::from(job.symbol[0]) ^ u64::from(worker.0)) % 3 + 1;
         let delay = u8::try_from(delay).expect("simulated delay is one to three ticks");
-        self.in_flight_compiles.push((worker, job, delay));
+        with alloc = self.in_flight_compiles.get().1 { self.in_flight_compiles.push((worker, job, delay)); }
         if self.in_flight_compiles.len() > self.max_concurrent_compiles {
             self.max_concurrent_compiles = self.in_flight_compiles.len();
         }
@@ -282,7 +288,7 @@ impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, SimFront, StoreD
                 return Ok(Some(CompileDone {
                     worker,
                     symbol: job.symbol,
-                    result: Ok(CompileResult::Made(CompileMade { entry, lir, poly_artifact: None, make_ns, sizes: None })),
+                    result: Ok(CompileResult::Made(CompileMade { entry, lir, wave_calls: None, poly_artifact: None, quotient_hits: 0, make_ns, sizes: None })),
                 }));
             }
         }
@@ -296,7 +302,7 @@ impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, SimFront, StoreD
         _lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, SimFront, StoreD>, Chosen<'r, 'a>>,
     ) -> Result<bool, LoopError> {
         self.tier_up_dispatches += 1;
-        self.in_flight_tier_ups.push((worker, job));
+        with alloc = self.in_flight_tier_ups.get().1 { self.in_flight_tier_ups.push((worker, job)); }
         Ok(true)
     }
 

@@ -1,5 +1,6 @@
 // Follows `src/tools/rustfmt/src/format_report_formatter.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
+use crate::span::{CharPos, Pos};
 use crate::{ErrorKind, FormatReport};
 use core::fmt::{self, Display};
 use core::ops::Range;
@@ -238,7 +239,7 @@ fn render_diagnostic<M: Display, P: Display>(
 
     let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
     let last_line = diag.line.saturating_add(line_count - 1);
-    let gutter_width = last_line.max(1).ilog10() as usize + 1;
+    let gutter_width = CharPos::from_u32(last_line.max(1).ilog10() + 1).to_usize();
 
     let id = diag.is_internal.then_some("internal");
     styled.write_title(f, diag.level, id, diag.message)?;
@@ -274,15 +275,16 @@ fn render_diagnostic<M: Display, P: Display>(
                 clamped_start < line_byte_end && clamped_end > line_byte_start
             };
             if overlaps {
-                let local_start =
-                    line.floor_char_boundary(clamped_start.saturating_sub(line_byte_start));
-                let local_end = line.ceil_char_boundary(
-                    clamped_end
-                        .saturating_sub(line_byte_start)
-                        .max(local_start),
-                );
-                let lead = display_width(&line[..local_start]);
-                let width = display_width(&line[local_start..local_end]).max(1);
+                let mut local_start = clamped_start.saturating_sub(line_byte_start).min(line.len());
+                while !line.is_char_boundary(local_start) {
+                    local_start -= 1;
+                }
+                let mut local_end = clamped_end.saturating_sub(line_byte_start).min(line.len());
+                while !line.is_char_boundary(local_end) {
+                    local_end += 1;
+                }
+                let lead = line.get(..local_start).map_or(0, display_width);
+                let width = line.get(local_start..local_end).map_or(1, display_width).max(1);
 
                 styled.write_gutter(f, gutter_width)?;
                 f.write_str(" ")?;
@@ -318,7 +320,7 @@ fn write_padding(f: &mut fmt::Formatter<'_>, chunk: &str, mut count: usize) -> f
         count -= chunk.len();
     }
     if count > 0 {
-        f.write_str(&chunk[..count])?;
+        f.write_str(chunk.get(..count).unwrap_or(chunk))?;
     }
     Ok(())
 }
@@ -348,7 +350,8 @@ fn display_width(s: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Diagnostic, FormatReport, FormatReportFormatterBuilder, Level, Styled, render_diagnostic};
+    use core::fmt::{self, Display};
     use crate::{Config, EmitMode, Input, Session, Verbosity};
 
     fn render_diag<'a>(diag: Diagnostic<'a, &'a str, &'a str>, colors: bool) -> String {
@@ -539,9 +542,12 @@ mod tests {
         let report = {
             let alloc = blaze_own::testing::heap().alloc();
             let mut session = Session::new(config, Some(&mut out), alloc);
-            session
+            let Ok(report) = session
                 .format(Input::Text("#[rustfmt_skip]\nfn f() {}\n".to_owned()), alloc)
-                .expect("formatting runs")
+            else {
+                panic!("formatting runs");
+            };
+            report
         };
         let rendered = FormatReportFormatterBuilder::new(&report).build().to_string();
         assert_eq!(

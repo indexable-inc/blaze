@@ -2,13 +2,47 @@
 //! (`tests/data/mod.rs` says where each byte comes from), the eight points of small order, the
 //! keys of mixed order, S's range at its boundaries, and the base point's order.
 
-use std::vec;
-use std::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::point::{BASEPOINT, BASEPOINT_BYTES, Point, double_scalar_mul_basepoint};
 use crate::{Encoding, Refused, VerifyingKey, scalar, sha512, verify, verify_parts};
 
 use super::data::{self, EDGE, MIXED_KEYS, PRIME_KEY, RFC, TORSION};
+
+#[test]
+fn sha512_last_whole_byte() {
+    let max = u128::MAX / 8;
+    assert_eq!(sha512::updated_byte_count(max - 1, 1), max);
+    assert_eq!(sha512::updated_byte_count(max, 0), max);
+}
+
+#[test]
+fn sha512_wraps_bit_count_modulo_two_to_128() {
+    let max = u128::MAX / 8;
+    assert_eq!(sha512::updated_byte_count(max, 1), 0);
+    assert_eq!(sha512::updated_byte_count(max, 3), 2);
+}
+
+#[test]
+fn sha512_family_split_at_padding_and_block_edges() {
+    let mut input = [0u8; 257];
+    for (byte, value) in input.iter_mut().zip((0u8..=255).cycle()) {
+        *byte = value;
+    }
+    for len in [111, 112, 127, 128, 129, 239, 240, 255, 256, 257] {
+        let message = &input[..len];
+        let mut full = sha512::Sha512::new();
+        let mut short = sha512::Sha384::new();
+        for piece in message.chunks(17) {
+            full.update(piece);
+            full.update(&[]);
+            short.update(piece);
+            short.update(&[]);
+        }
+        assert_eq!(full.finalize(), sha512::hash(message));
+        assert_eq!(short.finalize(), sha512::hash_384(message));
+    }
+}
 
 /// T1: each `MIXED_KEYS[i - 1]` is `PRIME_KEY` + `TORSION[i]` by this crate's arithmetic too,
 /// and each is refused as of mixed order; (0, -1) is not the identity.
@@ -155,6 +189,7 @@ fn the_eight_points_of_small_order() {
 
 #[test]
 fn the_base_point_has_order_l() {
+    assert!(matches!(Point::decode(&BASEPOINT_BYTES), Ok(point) if point.equals(&BASEPOINT)));
     assert_eq!(BASEPOINT.encode(), BASEPOINT_BYTES);
     assert!(!BASEPOINT.is_identity() && !BASEPOINT.is_small_order());
     assert!(BASEPOINT.is_torsion_free(), "[L]B is the identity");
@@ -170,6 +205,13 @@ fn the_base_point_has_order_l() {
 /// 255-bit value; and the sign-bit encodings of the two points with x = 0.
 #[test]
 fn every_noncanonical_encoding_is_refused() {
+    let check_both_roles = |bytes: &[u8; 32], why: Encoding| {
+        let vector = &RFC[0];
+        assert_eq!(verify(bytes, vector.message, &vector.signature), Err(Refused::KeyEncoding(why)));
+        let mut signature = vector.signature;
+        signature.split_at_mut(32).0.copy_from_slice(bytes);
+        assert_eq!(verify(&vector.public, vector.message, &signature), Err(Refused::REncoding(why)));
+    };
     let p: [u8; 32] = data::hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
     for y in 0u8..19 {
         for sign in [0u8, 0x80] {
@@ -177,6 +219,7 @@ fn every_noncanonical_encoding_is_refused() {
             bytes[0] += y;
             bytes[31] |= sign;
             assert_eq!(Point::decode(&bytes).map(|_| ()), Err(Encoding::YNotReduced), "p + {y}, sign {sign:#x}");
+            check_both_roles(&bytes, Encoding::YNotReduced);
         }
     }
     assert_eq!(Point::decode(&[0xff; 32]).map(|_| ()), Err(Encoding::YNotReduced));
@@ -184,5 +227,6 @@ fn every_noncanonical_encoding_is_refused() {
         let mut bytes = x_zero;
         bytes[31] |= 0x80;
         assert_eq!(Point::decode(&bytes).map(|_| ()), Err(Encoding::NegativeZero));
+        check_both_roles(&bytes, Encoding::NegativeZero);
     }
 }

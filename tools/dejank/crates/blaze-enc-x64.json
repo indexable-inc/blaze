@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-enc-x64",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [
+    {
+      "lane": "H359",
+      "severity": "P2",
+      "summary": "Remove eight production casts and decouple the private VEX3 encoder from the output allocator.",
+      "mechanism": "Same-width little-endian conversions preserve displacement and immediate bits. The private emit_vex3 helper now accepts a ByteSink.",
+      "files": [
+        "crates/blaze-enc-x64/src/enc_x64.rs"
+      ]
+    },
+    {
+      "lane": "H427",
+      "severity": "P2",
+      "summary": "Use capability buffers for x86-64 instruction output.",
+      "mechanism": "113 public encoder functions borrow cap::Vec<u8> and 36 accept impl ByteSink.",
+      "files": [
+        "crates/blaze-enc-x64/src/enc_x64.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The streaming and optimizing selectors share x86-64 instruction encoding through caller-provided buffers and ByteSink."
+  },
+  "conclusions": [
+    "H318 moved enc_x64 and its byte-level unit tests. Instruction selection and native execution stay in blaze-emit.",
+    "Production dependencies include only blaze-code and blaze-own. Static review only.",
+    "H359 found no internally owned Vec to migrate. Public functions still borrow caller-provided vectors. Existing operand assertions remain in place.",
+    "H384 static review of x86-64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed.",
+    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Already on blaze-2026.11.",
+    "H486 static review of PR #4318. Reviewed capability buffers, byte sinks, prefixes, SIB and displacement widths. Typed sized ALU and BMI2 shift operations exclude invalid opcodes. Added byte-level and overflow tests.",
+    "H521 production and tests. Glob imports (use ...::*) remained at 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls remained at 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
+  ]
+}

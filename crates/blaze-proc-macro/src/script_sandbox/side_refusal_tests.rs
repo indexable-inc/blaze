@@ -13,7 +13,7 @@ use super::SpawnRefusal;
 fn side_a_probe_no_row_answers_names_the_target_it_was_asked_for() {
     let refusal = SpawnRefusal::CannotAnswerYet {
         key: ContentId::default(),
-        args: vec!["--crate-type=lib".to_owned(), "-".to_owned()],
+        args: std::sync::Arc::from(["--crate-type=lib".to_owned(), "-".to_owned()]),
         snippet: "fn main() {}\n".to_owned(),
         target: "wasm32-wasip1".to_owned(),
     };

@@ -74,7 +74,7 @@ impl Child {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Child, Life, NoChild};
 
     fn child(life: Life) -> Child {
         Child { life }

@@ -52,11 +52,14 @@ pub struct GenFeel {
     pub shape_zeta: f32,
 }
 
-/// The scene's [`GenFeel`]. The scene always has one (scenes_load checks it loads).
+/// Missing scene tuning disables springs and drag slop.
 pub(super) fn feel(world: WorldRef<'_>) -> GenFeel {
     view::prefab(world, "hn.GenUniversal")
         .and_then(|p| p.try_cloned::<&GenFeel>())
-        .unwrap_or_else(|| panic!("the scene has no hn.GenUniversal with a GenFeel (widgets/genui.flecs)"))
+        .unwrap_or_else(|| {
+            eprintln!("harness-native: hn.GenUniversal has no GenFeel, disabling springs and drag slop");
+            GenFeel::default()
+        })
 }
 
 /// An element's pointer, key and focus handlers and the cell they go to, as JSON (`{"cell": .., "down": "h3", ..}`).
@@ -95,7 +98,7 @@ struct Trans {
 }
 
 fn num(v: &Value) -> Option<f32> {
-    v.as_f64().filter(|x| x.is_finite()).map(|x| x as f32)
+    v.as_f64().filter(|x| x.is_finite()).map(crate::app::scalar)
 }
 
 fn trans(v: &Value) -> Option<Trans> {
@@ -162,7 +165,9 @@ pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
             Value::Null => {}
             v @ Value::Map(_) if trans(v).is_some() => {}
             Value::Map(_) => return bad(k, "a transition: its kind is fly, fade, scale or slide"),
-            _ => return bad(k, "a transition {kind, x, y, start, opacity, axis, ms, delay}"),
+            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) => {
+                return bad(k, "a transition {kind, x, y, start, opacity, axis, ms, delay}");
+            }
         }
     }
     match at(p, "hover") {
@@ -179,7 +184,9 @@ pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
                 }
             }
         }
-        _ => return bad("hover", "a record {x, y, scale, rotate, opacity, fill, stroke, tone}"),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) => {
+            return bad("hover", "a record {x, y, scale, rotate, opacity, fill, stroke, tone}");
+        }
     }
     None
 }
@@ -313,7 +320,7 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
             None => {
                 let start = match enter {
                     Some(t) if b.playing && exit.is_none() => from_of(t, rest),
-                    _ => to,
+                    Some(_) | None => to,
                 };
                 let hold = b.now + enter.map_or(0.0, |t| t.delay / 1000.0);
                 e.set(Posing::at(start, hold));
@@ -333,7 +340,7 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     match (flip, e.has(Flip::id())) {
         (true, false) => drop(e.set(Flip::default())),
         (false, true) => drop(e.remove(Flip::id())),
-        _ => {}
+        (true, true) | (false, false) => {}
     }
     if hp.set != 0 {
         if e.try_cloned::<&HoverPose>() != Some(hp) {
@@ -510,16 +517,15 @@ impl App {
         let w = self.world.world_ref();
         let h = w.entity_named(APP).target(Hovered::id(), 0)?;
         let a = self.shared;
-        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (*n.id(), o)))
+        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (n.id().0, o)))
     }
 
     /// Send element `el`'s handler `key` (one of [`HANDLERS`]'s) with `value`, when it has one and is still there.
     fn gen_emit(&self, el: u64, key: &str, value: Value) {
         let w = self.world.world_ref();
         let Some(e) = live(w, el) else { return };
-        if let Some(on) = On::of(e, self.shared)
-            && let Some(h) = on.by.get(key).and_then(Value::as_str)
-        {
+        let Some(on) = On::of(e, self.shared) else { return };
+        if let Some(h) = on.by.get(key).and_then(Value::as_str) {
             self.link.ui_event(&on.cell, h, value);
         }
     }
@@ -621,7 +627,7 @@ impl App {
         if k.mods.cmd || k.composing {
             return false;
         }
-        if live(self.world.world_ref(), el).is_none_or(|e| On::of(e, self.shared).is_none_or(|o| !o.keys())) {
+        if live(self.world.world_ref(), el).map_or(true, |e| On::of(e, self.shared).map_or(true, |o| !o.keys())) {
             self.gen_prims.borrow_mut().keys = None;
             return false;
         }
@@ -666,12 +672,13 @@ impl App {
             }
         }
         let at = (self.pointer.x, self.pointer.y);
-        if !self.pointer.down
-            && let Some((el, _)) = self.gen_on_under(|o| o.has("moved"))
-            && self.gen_prims.borrow().moved_at != Some(at)
-        {
-            self.gen_prims.borrow_mut().moved_at = Some(at);
-            self.gen_emit(el, "moved", point_value(self.gen_rect(el), at.0, at.1, self.shared));
+        if !self.pointer.down {
+            if let Some((el, _)) = self.gen_on_under(|o| o.has("moved")) {
+                if self.gen_prims.borrow().moved_at != Some(at) {
+                    self.gen_prims.borrow_mut().moved_at = Some(at);
+                    self.gen_emit(el, "moved", point_value(self.gen_rect(el), at.0, at.1, self.shared));
+                }
+            }
         }
         self.gen_drag_flush();
     }

@@ -5,12 +5,11 @@
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
 //! committed just before the frame's, so the frame samples them finished (Metal orders tracked textures on one queue).
-use crate::gpu::PIXEL_FORMAT;
+use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, emitted_library, entry, slot_index, texture_2d};
 use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
 use bytemuck::{Pod, Zeroable};
-use crate::gpu::{ShaderError, ShaderWhy, entry, library};
 use harness_native_shaders::mascot as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -23,18 +22,13 @@ const SAMPLES: usize = 4;
 /// Frames a mascot may go undrawn before its picture is let go.
 const FORGET: u64 = 300;
 
-type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
-type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
-type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
-type Pso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
-
 /// `MascotQuad` in `harness-native-shaders::mascot`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct QuadParams {
-    rect: [f32; 4],
-    shape: [f32; 4],
-    color: [f32; 4],
+pub(crate) struct QuadParams {
+    pub(crate) rect: [f32; 4],
+    pub(crate) shape: [f32; 4],
+    pub(crate) color: [f32; 4],
 }
 
 struct Picture {
@@ -42,7 +36,7 @@ struct Picture {
     msaa: Tex,
     depth: Tex,
     /// What it holds, once rendered.
-    shown: Option<harness_native_kip::Uniforms>,
+    shown: Option<(u64, harness_native_kip::Uniforms)>,
     seen: u64,
 }
 
@@ -59,13 +53,11 @@ pub struct Mascots {
     serial: u64,
 }
 
-const fn slot_index(index: u32) -> usize {
-    index as usize
-}
-
 fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
-    let b = bytemuck::bytes_of(v);
-    (NonNull::new(b.as_ptr().cast_mut().cast()).expect("live bytes"), b.len())
+    const {
+        assert!(core::mem::size_of::<T>() > 0 && core::mem::size_of::<T>() <= 4096, "Metal inline uniform size");
+    }
+    (NonNull::from(v).cast(), core::mem::size_of::<T>())
 }
 
 impl Mascots {
@@ -75,10 +67,10 @@ impl Mascots {
     /// MSL emission failure, MSL that Metal does not compile, an entry missing from it, or a pipeline Metal does not make ([`ShaderError`]).
     pub fn new(dev: &Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, ShaderError> {
         const SHADER: &str = "mascot";
-        let mut msl = blaze_own::String::new_in(scratch);
-        harness_native_shaders::emit_msl(&shaders::MODULE, &mut msl)
-            .map_err(|_| ShaderError { shader: SHADER, why: ShaderWhy::Emit })?;
-        let lib = library(dev, SHADER, msl.as_str())?;
+        if !dev.supportsTextureSampleCount(SAMPLES) {
+            return Err(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot 4x MSAA") });
+        }
+        let lib = emitted_library(dev, SHADER, scratch, |out| harness_native_shaders::emit_msl(&shaders::MODULE, out))?;
         let made = |desc: &MTLRenderPipelineDescriptor, vs: &'static str, fs: &'static str| {
             dev.newRenderPipelineStateWithDescriptor_error(desc)
                 .map_err(|error| ShaderError { shader: SHADER, why: ShaderWhy::Pipeline { vs, fs, error } })
@@ -112,24 +104,31 @@ impl Mascots {
         let dd = MTLDepthStencilDescriptor::new();
         dd.setDepthCompareFunction(MTLCompareFunction::Less);
         dd.setDepthWriteEnabled(true);
-        let depth = dev.newDepthStencilStateWithDescriptor(&dd).expect("mascot depth state");
+        let depth = dev.newDepthStencilStateWithDescriptor(&dd)
+            .ok_or(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot depth state") })?;
 
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("mascot sampler");
+        let sampler = dev.newSamplerStateWithDescriptor(&sd)
+            .ok_or(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot sampler") })?;
         let memoryless = dev.supportsFamily(MTLGPUFamily::Apple1);
         Ok(Self { dev: dev.clone(), mesh, composite, depth, sampler, memoryless, meshes: HashMap::new(), pictures: HashMap::new(), serial: 0 })
     }
 
     fn texture(&self, format: MTLPixelFormat, (w, h): (usize, usize), samples: usize) -> Option<Tex> {
-        // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w.max(1), h.max(1), false) };
+        if !TEXTURE_EDGE.contains(&w) || !TEXTURE_EDGE.contains(&h) {
+            return None;
+        }
+        let d = texture_2d(format, w, h);
         if samples > 1 {
             d.setTextureType(MTLTextureType::Type2DMultisample);
-            // SAFETY: 4 samples, which every Metal GPU supports for these formats.
+            if !self.dev.supportsTextureSampleCount(samples) {
+                return None;
+            }
+            // SAFETY: this multisample texture uses a device-supported count.
             unsafe { d.setSampleCount(samples) };
             d.setUsage(MTLTextureUsage::RenderTarget);
             d.setStorageMode(if self.memoryless { MTLStorageMode::Memoryless } else { MTLStorageMode::Private });
@@ -145,8 +144,18 @@ impl Mascots {
             return Some(m.clone());
         }
         let bytes: &[u8] = bytemuck::cast_slice::<Vertex, u8>(&q.mesh);
-        // SAFETY: the bytes are live for the call and Metal copies them into the new buffer.
-        let buf = unsafe { self.dev.newBufferWithBytes_length_options(NonNull::new(bytes.as_ptr().cast_mut().cast())?, bytes.len().max(16), MTLResourceOptions::StorageModeShared) }?;
+        if bytes.is_empty() || bytes.len() > self.dev.maxBufferLength() || u32::try_from(q.mesh.len()).is_err() {
+            return None;
+        }
+        // SAFETY: Metal copies the nonempty Pod slice synchronously, within the device limit.
+        let buf = unsafe {
+            self.dev.newBufferWithBytes_length_options(
+                NonNull::from(bytes).cast(), bytes.len(), MTLResourceOptions::StorageModeShared,
+            )
+        }?;
+        if buf.length() < bytes.len() {
+            return None;
+        }
         self.meshes.insert(q.mesh_key, (buf.clone(), q.mesh.len()));
         Some((buf, q.mesh.len()))
     }
@@ -154,11 +163,12 @@ impl Mascots {
     /// Before a frame that draws `quads`: render each picture whose uniforms changed, in a command buffer of its own on
     /// `queue` committed now (before the frame's).
     pub fn prepare(&mut self, queue: &ProtocolObject<dyn MTLCommandQueue>, quads: &[MascotQuad]) {
-        self.serial += 1;
+        self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
         let mut cmd = None;
         for q in quads {
-            let size = (q.pixels[0] as usize, q.pixels[1] as usize);
+            let [Ok(width), Ok(height)] = q.pixels.map(usize::try_from) else { continue };
+            let size = (width, height);
             let fits = self.pictures.get(&q.id).is_some_and(|p| (p.tex.width(), p.tex.height()) == size);
             if !fits {
                 let (Some(tex), Some(msaa), Some(depth)) = (self.texture(PIXEL_FORMAT, size, 1), self.texture(PIXEL_FORMAT, size, SAMPLES), self.texture(MTLPixelFormat::Depth32Float, size, SAMPLES))
@@ -169,7 +179,8 @@ impl Mascots {
             }
             let Some(p) = self.pictures.get_mut(&q.id) else { continue };
             p.seen = serial;
-            if p.shown == Some(q.uniforms) {
+            let requested = (q.mesh_key, q.uniforms);
+            if p.shown.as_ref() == Some(&requested) {
                 continue;
             }
             let Some((verts, count)) = self.mesh_of(q) else { continue };
@@ -203,9 +214,9 @@ impl Mascots {
                 enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, count);
             }
             enc.endEncoding();
-            p.shown = Some(q.uniforms);
+            p.shown = Some(requested);
         }
-        self.pictures.retain(|_, p| serial - p.seen < FORGET);
+        self.pictures.retain(|_, p| serial.wrapping_sub(p.seen) < FORGET);
         if let Some(cb) = cmd {
             cb.commit();
         }
@@ -215,7 +226,13 @@ impl Mascots {
     pub fn draw(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &Frame, quads: &[MascotQuad]) {
         let mut bound = false;
         for q in quads {
-            let Some(p) = self.pictures.get(&q.id).filter(|p| p.shown.is_some()) else { continue };
+            // A failed resize, upload or render can leave the previous picture in this slot.
+            let Some(p) = self.pictures.get(&q.id) else { continue };
+            if p.shown.as_ref() != Some(&(q.mesh_key, q.uniforms))
+                || [p.tex.width(), p.tex.height()].map(u32::try_from) != q.pixels.map(Ok)
+            {
+                continue;
+            }
             if !bound {
                 enc.setRenderPipelineState(&self.composite);
                 let (ptr, len) = bytes(frame);

@@ -35,7 +35,8 @@ impl Tags {
 mod tests {
     use blaze_sim::Config;
 
-    use super::*;
+    use super::Tags;
+    use crate::Tag;
 
     /// blaze-cas's and blaze-global's copy as it was, the reference.
     struct Reference {

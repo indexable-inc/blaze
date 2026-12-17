@@ -19,7 +19,8 @@
 //!   - A frame skipped by an exception / `longjmp` / unwind has `top.caller_sp < caller_sp`
 //!     (strict `<`), so [`ShadowStack::enter`] and [`ShadowStack::leave`] pop and report every
 //!     entry with `entry.caller_sp < sp` as unwound without touching tail calls at `==`.
-//! - **Bounded depth (rule 18):** at [`SHADOW_DEPTH`], [`ShadowStack::enter`] returns
+//! - **Bounded depth and span IDs (rule 18):** at [`SHADOW_DEPTH`] or when the next span ID
+//!   can no longer advance, [`ShadowStack::enter`] returns
 //!   [`EnterOutcome::Overflow`] and increments [`ShadowStack::overflows`] without overwriting
 //!   any saved return address; the trampoline leaves `x30` untouched so the call runs normally.
 //! - **Panic unwinding:** [`ShadowStack::unwind_all`] drains every active entry top-to-bottom
@@ -70,6 +71,22 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::SpanEnter => 1,
+            Self::SpanExit => 2,
+            Self::SpanUnwound => 3,
+            Self::HookHit => 4,
+            Self::Alloc => 5,
+            Self::Free => 6,
+            Self::Io => 7,
+            Self::SyncWait => 8,
+            Self::ThreadBirth => 9,
+            Self::ThreadEnd => 10,
+            Self::Sample => 11,
+        }
+    }
+
     /// Decodes a raw byte from shared memory; unknown tags are refused (`None`).
     pub const fn from_raw(raw: u8) -> Option<EventKind> {
         match raw {
@@ -106,6 +123,22 @@ pub enum AllocOp {
     RustRealloc = 8,
     /// Rust `__rust_alloc_zeroed` / `__rdl_alloc_zeroed`.
     RustAllocZeroed = 9,
+}
+
+impl AllocOp {
+    const fn tag(self) -> u32 {
+        match self {
+            Self::Malloc => 1,
+            Self::Calloc => 2,
+            Self::Realloc => 3,
+            Self::Free => 4,
+            Self::PosixMemalign => 5,
+            Self::RustAlloc => 6,
+            Self::RustDealloc => 7,
+            Self::RustRealloc => 8,
+            Self::RustAllocZeroed => 9,
+        }
+    }
 }
 
 /// Which of the 4 Rust global-allocator entry slots an `AllocHook` stub wraps
@@ -151,6 +184,20 @@ pub enum IoOp {
     Connect = 5,
     Getenv = 6,
     MutexLock = 7,
+}
+
+impl IoOp {
+    const fn tag(self) -> u32 {
+        match self {
+            Self::Open => 1,
+            Self::Close => 2,
+            Self::Read => 3,
+            Self::Write => 4,
+            Self::Connect => 5,
+            Self::Getenv => 6,
+            Self::MutexLock => 7,
+        }
+    }
 }
 
 /// Unique per-thread span identifier (`SpanId(0)` means no parent span).
@@ -236,7 +283,7 @@ impl Event {
         parent: SpanId,
     ) -> Event {
         Event {
-            kind: kind as u8,
+            kind: kind.tag(),
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
@@ -296,29 +343,30 @@ impl Event {
         bytes: u64,
         caller_frames: [u64; 3],
     ) -> Event {
+        let [c, d, e] = caller_frames;
         let kind = match op {
-            AllocOp::Free | AllocOp::RustDealloc => EventKind::Free as u8,
+            AllocOp::Free | AllocOp::RustDealloc => EventKind::Free.tag(),
             AllocOp::Malloc
             | AllocOp::Calloc
             | AllocOp::Realloc
             | AllocOp::PosixMemalign
             | AllocOp::RustAlloc
             | AllocOp::RustRealloc
-            | AllocOp::RustAllocZeroed => EventKind::Alloc as u8,
+            | AllocOp::RustAllocZeroed => EventKind::Alloc.tag(),
         };
         Event {
             kind,
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
-            slot_or_op: op as u32,
+            slot_or_op: op.tag(),
             _pad2: 0,
             ts_ns,
             a: ptr,
             b: bytes,
-            c: caller_frames[0],
-            d: caller_frames[1],
-            e: caller_frames[2],
+            c,
+            d,
+            e,
         }
     }
 
@@ -332,15 +380,17 @@ impl Event {
         caller_lr: u64,
     ) -> Event {
         let kind = match op {
-            IoOp::MutexLock => EventKind::SyncWait as u8,
-            _ => EventKind::Io as u8,
+            IoOp::MutexLock => EventKind::SyncWait.tag(),
+            IoOp::Open | IoOp::Close | IoOp::Read | IoOp::Write | IoOp::Connect | IoOp::Getenv => {
+                EventKind::Io.tag()
+            }
         };
         Event {
             kind,
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
-            slot_or_op: op as u32,
+            slot_or_op: op.tag(),
             _pad2: 0,
             ts_ns,
             a: duration_ns,
@@ -353,7 +403,7 @@ impl Event {
 
     pub const fn thread_lifecycle(thread: u32, birth: bool, ts_ns: u64) -> Event {
         Event {
-            kind: if birth { EventKind::ThreadBirth as u8 } else { EventKind::ThreadEnd as u8 },
+            kind: if birth { EventKind::ThreadBirth.tag() } else { EventKind::ThreadEnd.tag() },
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
@@ -375,19 +425,20 @@ impl Event {
         parent_thread: u32,
         spawn_frames: [u64; 3],
     ) -> Event {
+        let [c, d, e] = spawn_frames;
         Event {
-            kind: EventKind::ThreadBirth as u8,
+            kind: EventKind::ThreadBirth.tag(),
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
             slot_or_op: 0,
             _pad2: 0,
             ts_ns,
-            a: parent_thread as u64,
+            a: blaze_own::blaze_int::Cast::<u32, u64>::widen(parent_thread),
             b: 0,
-            c: spawn_frames[0],
-            d: spawn_frames[1],
-            e: spawn_frames[2],
+            c,
+            d,
+            e,
         }
     }
 
@@ -403,17 +454,17 @@ impl Event {
         holder_pc: u64,
     ) -> Event {
         Event {
-            kind: EventKind::SyncWait as u8,
+            kind: EventKind::SyncWait.tag(),
             flags: 0,
             cpu: CPU_UNKNOWN,
             thread,
-            slot_or_op: IoOp::MutexLock as u32,
+            slot_or_op: IoOp::MutexLock.tag(),
             _pad2: 0,
             ts_ns,
             a: wait_ns,
             b: mutex_ptr,
             c: waiter_pc,
-            d: holder_thread as u64,
+            d: blaze_own::blaze_int::Cast::<u32, u64>::widen(holder_thread),
             e: holder_pc,
         }
     }
@@ -446,7 +497,7 @@ impl ShadowEntry {
 pub enum EnterOutcome {
     /// Entry was pushed; the trampoline should replace `x30` with `span_exit`.
     Hooked { span: SpanId, parent: SpanId },
-    /// The shadow stack is at [`SHADOW_DEPTH`]; the trampoline must leave `x30` untouched.
+    /// The stack is full or the span ID counter cannot advance. Leave `x30` untouched.
     Overflow,
 }
 
@@ -527,6 +578,23 @@ impl Default for ShadowStack<NoPlant> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn exhausted_span_ids_leave_the_last_hook_intact() {
+    let mut stack = ShadowStack::new();
+    stack.next_span = u64::MAX - 1;
+    assert_eq!(
+        stack.enter(Slot(1), 42, 64, 0, |_| {}),
+        EnterOutcome::Hooked { span: SpanId(u64::MAX - 1), parent: SpanId::NONE }
+    );
+    for ts in 1..=2 {
+        assert_eq!(stack.enter(Slot(2), 43, 48, ts, |_| {}), EnterOutcome::Overflow);
+        assert_eq!(stack.overflows(), ts);
+        assert_eq!(stack.depth(), 1);
+    }
+    assert_eq!(stack.leave(64, 3, |_| {}).map(|frame| frame.real_lr), Ok(42));
+}
+
 impl<P: Planted<ShadowPlant>> ShadowStack<P> {
     pub const fn planted(plant: P) -> ShadowStack<P> {
         ShadowStack {
@@ -551,9 +619,14 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         self.unwound
     }
 
+    fn top(&self) -> Option<(usize, ShadowEntry)> {
+        let top = self.len.checked_sub(1)?;
+        Some((top, *self.entries.get(top)?))
+    }
+
     pub fn current_span(&self) -> SpanId {
-        match self.len.checked_sub(1) {
-            Some(top) => self.entries[top].span,
+        match self.top() {
+            Some((_, entry)) => entry.span,
             None => SpanId::NONE,
         }
     }
@@ -562,8 +635,7 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
     /// an unwind), invoking `on_unwound` for each.
     fn heal(&mut self, sp: u64, ts_ns: u64, on_unwound: &mut impl FnMut(UnwoundSpan)) {
         let heal_equal = self.plant.has(ShadowPlant::HealOnEqualSp);
-        while let Some(top) = self.len.checked_sub(1) {
-            let entry = self.entries[top];
+        while let Some((top, entry)) = self.top() {
             let stale = if heal_equal { entry.caller_sp <= sp } else { entry.caller_sp < sp };
             if !stale {
                 break;
@@ -591,27 +663,30 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         mut on_unwound: impl FnMut(UnwoundSpan),
     ) -> EnterOutcome {
         self.heal(caller_sp, ts_ns, &mut on_unwound);
-        let parent = self.current_span();
-        if self.len >= SHADOW_DEPTH {
+        let Some(next_span) = self.next_span.checked_add(1) else {
             self.overflows = self.overflows.saturating_add(1);
-            if self.plant.has(ShadowPlant::OverwriteOnFull) {
-                let span = SpanId(self.next_span);
-                if !self.plant.has(ShadowPlant::ReuseSpanId) {
-                    self.next_span = self.next_span.saturating_add(1);
-                }
-                self.entries[SHADOW_DEPTH - 1] =
-                    ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
-                return EnterOutcome::Hooked { span, parent };
-            }
             return EnterOutcome::Overflow;
-        }
+        };
+        let parent = self.current_span();
+        let index = if self.len >= SHADOW_DEPTH {
+            self.overflows = self.overflows.saturating_add(1);
+            if !self.plant.has(ShadowPlant::OverwriteOnFull) {
+                return EnterOutcome::Overflow;
+            }
+            SHADOW_DEPTH - 1
+        } else {
+            self.len
+        };
+        let Some(entry) = self.entries.get_mut(index) else {
+            self.overflows = self.overflows.saturating_add(1);
+            return EnterOutcome::Overflow;
+        };
         let span = SpanId(self.next_span);
         if !self.plant.has(ShadowPlant::ReuseSpanId) {
-            self.next_span = self.next_span.saturating_add(1);
+            self.next_span = next_span;
         }
-        self.entries[self.len] =
-            ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
-        self.len += 1;
+        *entry = ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
+        self.len = index + 1;
         EnterOutcome::Hooked { span, parent }
     }
 
@@ -623,10 +698,7 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         mut on_unwound: impl FnMut(UnwoundSpan),
     ) -> Result<LeftSpan, ShadowError> {
         self.heal(current_sp, ts_ns, &mut on_unwound);
-        let Some(top) = self.len.checked_sub(1) else {
-            return Err(ShadowError::Empty { current_sp });
-        };
-        let entry = self.entries[top];
+        let (top, entry) = self.top().ok_or(ShadowError::Empty { current_sp })?;
         self.len = top;
         Ok(LeftSpan {
             slot: entry.slot,
@@ -640,8 +712,7 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
     /// Drains every active entry top-to-bottom when unwinding begins (`_Unwind_RaiseException`),
     /// so the driver can restore every `span_exit` saved on the machine stack back to `real_lr`.
     pub fn unwind_all(&mut self, ts_ns: u64, mut on_unwound: impl FnMut(UnwoundSpan)) {
-        while let Some(top) = self.len.checked_sub(1) {
-            let entry = self.entries[top];
+        while let Some((top, entry)) = self.top() {
             self.len = top;
             self.unwound = self.unwound.saturating_add(1);
             on_unwound(UnwoundSpan {

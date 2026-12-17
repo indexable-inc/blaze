@@ -11,8 +11,7 @@
 //! Expected: `blaze run` exits non-zero; its `error: ` line contains `E0733` and `::f -> `.
 
 use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Waker};
 
 async fn f(n: u32) {
     if n > 0 {

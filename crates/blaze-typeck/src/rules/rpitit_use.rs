@@ -12,7 +12,7 @@
 //!
 //! Here a trait fn's signature keeps the opaque `Opaque(o, ident)` (front2 rpitit.rs: the world's
 //! hidden type of `o` is the projection, which auto traits read). At a call that instantiates
-//! the signature at a concrete `Self`, [`Machine::rpitit_rows`] names each such opaque with its
+//! the signature at a concrete `Self`, [`Machine::with_rpitit_rows`] names each such opaque with its
 //! trait and synthetic name (the trait's `TraitDef::assoc_types` row whose item is `o`), and
 //! `lower` makes it the projection (machine.rs `lowered_projection`): a fresh variable that the
 //! impl's associated-type row normalizes. Before, the opaque stayed rigid and `let a: [u8; 3] =
@@ -26,70 +26,77 @@
 //! use that needs the impl's type is E0308 (a deferred obligation that projects once `Self` is
 //! known would close it).
 
-use blaze_own::{Alloc, Vec};
-
-use crate::error::Stop;
-use crate::ids::{ItemKey, Name};
+use blaze_own::cap::Vec;
+use crate::error::{Stop, table_alloc};
+use crate::ids::ItemKey;
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
-use crate::ty::{TyList, TyView, TypeCtx};
+use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
+use crate::zir::Guarded;
 
-/// The most type nodes one walk of a signature's output visits (rule 18): a signature's
-/// output is far smaller.
-const MOST_NODES: usize = 1 << 16;
+pub(crate) enum RpititSite {
+    Impl(ItemKey),
+    Call { method: ItemKey, args: TyList },
+}
 
-impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
-    /// The rows [`Machine::rpitit`] holds while trait fn `k`'s output `output` (of `types`) is
-    /// lowered at `args`: (opaque, trait, synthetic name) per `impl Trait` of the output that
-    /// is one of the trait's synthetic associated types, when `Self` (`args[0]`) is concrete.
-    /// Empty (asking the world nothing) when the output names no opaque or `Self` is not
-    /// concrete; empty when `k` is no trait's fn.
-    pub(crate) fn rpitit_rows(&mut self, k: ItemKey, types: PTys<'_>, output: PTy, args: TyList) -> Result<Vec<(ItemKey, ItemKey, Name), Alloc<'a>>, Stop> {
-        let mut rows: Vec<(ItemKey, ItemKey, Name), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut opaques: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(output);
-        let mut seen = 0usize;
+impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
+    /// Lower one output with its synthetic projections. Restore any enclosing
+    /// signature's rows before returning, including when lowering fails.
+    pub(crate) fn with_rpitit_rows(
+        &mut self,
+        site: RpititSite,
+        types: PTys<'_>,
+        output: PTy,
+        lower: impl FnOnce(&mut Self) -> Result<Ty, Stop>,
+    ) -> Result<Ty, Stop> {
+        let alloc = self.alloc;
+        let mut rows = Guarded::new(Vec::new(), alloc);
+        let mut opaques = Guarded::new(blaze_hash::cap::Set::<ItemKey>::new(), alloc);
+        let mut work = crate::selected::TypeStack::new(&[output], alloc)?;
         while let Some(t) = work.pop() {
-            seen += 1;
-            if seen > MOST_NODES {
-                let limit = crate::error::Limit::LowerSteps { owner: self.body.owner, node: output, steps: seen, limit: MOST_NODES };
-                return Err(crate::error::CheckError::Limit(limit).into());
-            }
             let node = types.node(t)?;
-            if let PNode::Opaque(o, _) = node
-                && !opaques.contains(&o)
-            {
-                opaques.push(o);
+            if let PNode::Opaque(o, _) = node {
+                let _ = with alloc = alloc { opaques.value_mut().try_insert(o) }.map_err(|r| table_alloc(r.why))?;
             }
-            types.children_of(node, &mut work)?;
+            work.children(types, t, node)?;
         }
-        if opaques.is_empty() || self.ty.list_len(args) == 0 {
-            return Ok(rows);
+        // Avoid reading any trait metadata for ordinary results.
+        if !opaques.is_empty() {
+            let trait_ = match site {
+                RpititSite::Impl(key) => Some(key),
+                RpititSite::Call { method, args } => {
+                    if self.ty.list_len(args) == 0 {
+                        None
+                    } else {
+                        let receiver = self.ty.list_get(args, 0);
+                        let receiver = self.ty.shallow_resolve(receiver);
+                        if matches!(self.ty.view(receiver),
+                            TyView::Param(_) | TyView::Alias { .. } | TyView::Opaque(..)
+                            | TyView::Infer(_) | TyView::Dynamic(_) | TyView::ExTrait(..)
+                            | TyView::ExProj { .. } | TyView::ExAuto(_) | TyView::Error
+                        ) {
+                            None
+                        } else {
+                            self.reads.assoc_parent(method)?.map(|parent| parent.container)
+                        }
+                    }
+                }
+            };
+            if let Some(key) = trait_ {
+                if let Some(def) = self.reads.trait_def(key)? {
+                    for a in def.assoc_types.iter().filter(|a| opaques.contains(&a.item)) {
+                        with alloc = alloc { rows.value_mut().try_push((a.item, key, a.name)) }
+                            .map_err(|r| table_alloc(r.why))?;
+                    }
+                }
+            }
         }
-        let self_ty = self.ty.list_get(args, 0);
-        let self_ty = self.ty.shallow_resolve(self_ty);
-        let concrete = !matches!(
-            self.ty.view(self_ty),
-            TyView::Param(_)
-                | TyView::Alias { .. }
-                | TyView::Opaque(..)
-                | TyView::Infer(_)
-                | TyView::Dynamic(_)
-                | TyView::ExTrait(..)
-                | TyView::ExProj { .. }
-                | TyView::ExAuto(_)
-                | TyView::Error
-        );
-        if !concrete {
-            return Ok(rows);
-        }
-        let Some(parent) = self.reads.assoc_parent(k)? else { return Ok(rows) };
-        let Some(def) = self.reads.trait_def(parent.container)? else { return Ok(rows) };
-        for a in def.assoc_types.iter().filter(|a| opaques.contains(&a.item)) {
-            rows.push((a.item, parent.container, a.name));
-        }
-        Ok(rows)
+        drop(work);
+        drop(opaques);
+        let saved = core::mem::replace(&mut self.rpitit, rows);
+        let result = lower(self);
+        self.rpitit = saved;
+        result
     }
 }

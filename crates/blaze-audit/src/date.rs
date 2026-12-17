@@ -29,7 +29,7 @@ impl fmt::Display for NotADate {
 }
 
 fn leap(year: u16) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 fn days_in(year: u16, month: u8) -> u8 {
@@ -46,25 +46,27 @@ impl Date {
     /// `YYYY-MM-DD`, exactly: four, two and two digits, a real day.
     pub fn parse(text: &str) -> Result<Date, NotADate> {
         let refused = || NotADate { text: text.to_owned() };
-        let bytes = text.as_bytes();
-        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-            return Err(refused());
-        }
-        let digits = |range: core::ops::Range<usize>| -> Option<u16> {
-            let part = text.get(range)?;
-            part.bytes().all(|it| it.is_ascii_digit()).then(|| part.parse().ok()).flatten()
-        };
-        let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
+        let &[a, b, c, d, b'-', e, f, b'-', g, h] = text.as_bytes() else {
             return Err(refused());
         };
-        let (month, day) = (month as u8, day as u8);
+        // Each pair fits directly in u8, including leading zeroes.
+        let pair = |tens: u8, ones: u8| {
+            if tens.is_ascii_digit() && ones.is_ascii_digit() {
+                Ok((tens - b'0') * 10 + (ones - b'0'))
+            } else {
+                Err(refused())
+            }
+        };
+        let year = u16::from(pair(a, b)?) * 100 + u16::from(pair(c, d)?);
+        let month = pair(e, f)?;
+        let day = pair(g, h)?;
         if year == 0 || !(1..=12).contains(&month) || day == 0 || day > days_in(year, month) {
             return Err(refused());
         }
         Ok(Date { year, month, day })
     }
 
-    /// The day after this one.
+    /// The day after this one, saturating at the last representable year.
     pub fn next(self) -> Date {
         if self.day < days_in(self.year, self.month) {
             return Date { day: self.day + 1, ..self };
@@ -72,7 +74,10 @@ impl Date {
         if self.month < 12 {
             return Date { month: self.month + 1, day: 1, ..self };
         }
-        Date { year: self.year + 1, month: 1, day: 1 }
+        match self.year.checked_add(1) {
+            Some(year) if year <= 9999 => Date { year, month: 1, day: 1 },
+            Some(_) | None => self,
+        }
     }
 
     /// Days since 0001-01-01: what an age is counted in.
@@ -97,14 +102,21 @@ impl Date {
             left -= year_len;
             date.year += 1;
         }
-        while left > 0 && date.year <= 9999 {
+        while left > 0 {
             let month_left = u64::from(days_in(date.year, date.month) - date.day) + 1;
             if left < month_left {
-                date.day += left as u8;
+                // At most 30 steps remain within this month.
+                for _ in 0..left {
+                    date = date.next();
+                }
                 break;
             }
             left -= month_left;
-            date = Date { day: days_in(date.year, date.month), ..date }.next();
+            date.day = days_in(date.year, date.month);
+            if date.year == 9999 && date.month == 12 {
+                break;
+            }
+            date = date.next();
         }
         date
     }

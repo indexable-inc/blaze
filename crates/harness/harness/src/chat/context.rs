@@ -28,7 +28,7 @@ const REST: &str = ContextPart::REST;
 /// `text`'s tokens under o200k_base.
 #[must_use]
 pub fn count(text: &str) -> u64 {
-    tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len() as u64
+    u64::try_from(tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len()).unwrap_or(u64::MAX)
 }
 
 /// The harness note's topics, each a split of the part `of` (claude's `system_prompt`, codex's `note`), in `a`.
@@ -91,7 +91,7 @@ pub fn claude_parts(answer: J<'_>, a: H) -> List<ContextPart> {
         ("messages.tool_calls", "Tool calls", n("toolCallTokens")),
         ("messages.tool_results", "Tool results", n("toolResultTokens")),
     ];
-    let said: u64 = split.iter().map(|s| s.2).sum();
+    let said = split.iter().map(|s| s.2).fold(0, u64::saturating_add);
     if messages.is_none() && said > 0 {
         out.push(part("messages", "Messages", said, "", "", a));
     }
@@ -157,7 +157,21 @@ impl Ledger {
             // The input's compact JSON text, keys sorted (as serde_json wrote it before the input was blaze-data's).
             Body::ToolCall { name, input, .. } => self.calls += count(name) + count(&json::line(input, a)),
             Body::ToolResult { text, .. } => self.results += count(text),
-            _ => {}
+            Body::Session { .. }
+            | Body::Models { .. }
+            | Body::Choice { .. }
+            | Body::Context(_)
+            | Body::Plan { .. }
+            | Body::User { .. }
+            | Body::Busy { .. }
+            | Body::BlockStart { .. }
+            | Body::Delta { .. }
+            | Body::ToolStart { .. }
+            | Body::ToolDelta { .. }
+            | Body::ToolDetail(_)
+            | Body::Note { .. }
+            | Body::Error { .. }
+            | Body::TurnEnd { .. } => {}
         }
     }
 

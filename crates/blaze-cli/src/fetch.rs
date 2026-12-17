@@ -187,7 +187,7 @@ impl<'f> Lockfile<'f> {
     pub fn read(text: &'f [u8], heap: &'static blaze_own::Heap, frame: &'f Frame) -> Result<Lockfile<'f>, bstd::mem::String<&'f Frame>> {
         let lock = match Lock::read(text, heap.alloc()) {
             Ok(lock) => lock,
-            Err(refused) => return Err(bstd::mem::format_in!(frame, "{refused}")),
+            Err(refused) => return Err(blaze_own::text::format(frame, core::format_args!("{refused}"))),
         };
         let lock: &'f Lock<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(lock, frame));
         let planned = match plan::plan(lock, heap.alloc()) {
@@ -332,6 +332,58 @@ impl<'f> FetchEnv<'f> {
     }
 }
 
+impl blaze_cli_source::toolchain::ToolchainEnsureEnv for FetchEnv<'_> {
+    type ExeDirError = ExeDirWhy;
+
+    fn shelf_mode(&self) -> blaze_proc_macro::clang_shelf::ShelfMode {
+        self.shelf_mode
+    }
+
+    fn start(&self) -> Option<&str> {
+        self.start
+    }
+
+    fn checkout(&self) -> &str {
+        self.checkout
+    }
+
+    fn exe_dir(&self) -> Result<&str, Self::ExeDirError> {
+        self.exe_dir
+    }
+
+    fn toolchain(&self) -> blaze_toolchain::ToolchainId {
+        self.toolchain
+    }
+
+    fn target_triple(&self) -> &str {
+        self.target.as_str()
+    }
+
+    fn cargo_home(&self) -> Option<&str> {
+        self.cargo_home
+    }
+
+    fn cert_file(&self) -> Option<&str> {
+        self.cert_file
+    }
+
+    fn cert_dir(&self) -> Option<&str> {
+        self.cert_dir
+    }
+
+    fn heap(&self) -> &'static blaze_own::Heap {
+        self.heap
+    }
+
+    fn clock(&self) -> &bstd::clock::Clock {
+        &self.clock
+    }
+
+    fn fs(&self) -> &bstd::fs::Fs {
+        &self.fs
+    }
+}
+
 /// Configuration for optional parallel LAN UDP peer-to-peer `.crate` racing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LanPeerConfig {
@@ -399,7 +451,8 @@ pub(crate) fn run<'b>(
     let Some(at) = fetch_task::unit_of(&lockfile.index, name) else {
         return Ok(Did::Failed(TaskFailure { name, why: Why::Refused { what: "a `Fetch` name no unit of the lock has", rule: "fetch_task::unit_of" } }));
     };
-    let unit = &lockfile.units[at as usize];
+    let index = usize::try_from(at).map_err(|_| CliError::Text { what: "fetch index exceeds address space" })?;
+    let unit = lockfile.units.get(index).ok_or(CliError::Text { what: "fetch index outside lockfile units" })?;
     // The sources store, where every place's record is looked for and written.
     let root: &Dir<ReadWrite> = match &mut lockfile.sources {
         Some(sources) => &*sources,
@@ -419,22 +472,17 @@ pub(crate) fn run<'b>(
         match net.outcome(&cx, root, &mut lockfile.cargo, env, units, &lockfile.index, at)? {
             Ok(outcome) => {
                 let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or_else(|| CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
-                if let fetch_task::Made::Failed { message, .. } = &mut made
-                    && let Some(info) = net.unauthorized(at)
-                {
-                    message.str("; ");
-                    blaze_text::Show::show(info, message);
-                }
-                if let fetch_task::Made::Failed { message, .. } = &mut made
-                    && let Some(tried) = net.tried(at)
-                {
-                    message.str("; before the network: ").str(tried);
-                }
-                // The LAN race, once off, is said beside every unit that fails after it.
-                if let fetch_task::Made::Failed { message, .. } = &mut made
-                    && let Some(off) = net.peer_off()
-                {
-                    _ = core::fmt::Write::write_fmt(message, format_args!("; {off}"));
+                if let fetch_task::Made::Failed { message, .. } = &mut made {
+                    if let Some(info) = net.unauthorized(at) {
+                        message.str("; ");
+                        blaze_text::Show::show(info, message);
+                    }
+                    if let Some(tried) = net.tried(at) {
+                        message.str("; before the network: ").str(tried);
+                    }
+                    if let Some(off) = net.peer_off() {
+                        _ = core::fmt::Write::write_fmt(message, format_args!("; {off}"));
+                    }
                 }
                 made
             }
@@ -447,7 +495,7 @@ pub(crate) fn run<'b>(
                 if let Some(off) = net.peer_off() {
                     _ = core::fmt::Write::write_fmt(&mut words, format_args!(" ({off})"));
                 }
-                let words = bstd::mem::format_in!(held, "{}: {untrusted}", words.as_str());
+                let words = blaze_own::text::format(held, core::format_args!("{}: {untrusted}", words.as_str()));
                 return Ok(Did::Hole(TaskFailure { name, why: Why::Refused { what: "its sources were not fetched now; the next command asks again", rule: "fetch_task::made" } }, held_str(words.as_str(), held)));
             }
         }
@@ -492,8 +540,11 @@ fn local_only(
     unit: &Unit<'_, '_>,
     reason: &str,
 ) -> Result<fetch_task::Made<'static>, CliError> {
-    let mut tries = blaze_own::Vec::new_in(env.heap.alloc());
-    tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+    let mut tries = with alloc = env.heap.alloc() {
+        let mut tries = crate::guarded::Scratch::new();
+        tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+        tries
+    };
     if held_record(cx, root, unit)? || adopt_local(cx, root, cargo, env, unit, &mut tries)? {
         return Ok(fetch_task::Made::Held { out: fetch_task::source(unit), down: 0 });
     }
@@ -529,7 +580,7 @@ fn record_path(key: &ContentId) -> Result<Path, CliError> {
 /// (rule 74: checked once, never on each read).
 pub(crate) fn holds(cx: &Cx, root: &Dir<ReadWrite>, key: &ContentId) -> Result<bool, CliError> {
     let path = record_path(key)?;
-    Ok(root.stat(cx, &path)?.is_some_and(|meta| !meta.dir))
+    Ok(root.stat(cx, &path)?.map_or(false, |meta| !meta.dir))
 }
 
 /// Whether the sources store `root` ([`sources_dir`]) holds `unit`'s record whole: read and
@@ -620,7 +671,7 @@ enum Looked {
     /// (`local::crates_io_folder`), sorted by the names' bytes so every machine tries them in one
     /// order: each as the person knows it (`<cargo home>/registry/cache/<folder>`) with where its
     /// own name starts.
-    Open { registry: Dir<ReadOnly>, folders: blaze_own::Vec<(blaze_own::String<Alloc<'static>>, usize), Alloc<'static>> },
+    Open { registry: Dir<ReadOnly>, folders: crate::guarded::Scratch<'static, (blaze_own::String<Alloc<'static>>, usize)> },
 }
 
 /// Why a local cargo cache folder could not be searched (Copy so borrowing never calls `.clone()`).
@@ -645,7 +696,7 @@ enum LookedGit {
     Open {
         git: Dir<ReadOnly>,
         shown: blaze_own::String<Alloc<'static>>,
-        folders: blaze_own::Vec<GitDbFolder, Alloc<'static>>,
+        folders: crate::guarded::Scratch<'static, GitDbFolder>,
     },
 }
 
@@ -665,14 +716,14 @@ struct GitPackEntry {
     /// Relative path `db/<folder>/objects/pack/pack-<40hex>.pack` beneath `<cargo home>/git`.
     pack_path: Path,
     /// Raw `.idx` bytes (loaded once per matching repo via `read_all_confined`).
-    idx_bytes: blaze_own::Vec<u8, Alloc<'static>>,
+    idx_bytes: crate::guarded::Scratch<'static, u8>,
     /// Verified `.pack` file byte length from `entries_confined`.
     pack_len: u64,
 }
 
 enum GitDbOdb {
     Unreadable,
-    Ready { packs: blaze_own::Vec<GitPackEntry, Alloc<'static>> },
+    Ready { packs: crate::guarded::Scratch<'static, GitPackEntry> },
 }
 
 impl CargoCache {
@@ -702,7 +753,7 @@ fn load_git_folder_odb(
     let pack_dir = db.join(&folder_path).join(&objects).join(&pack);
     match git.entries_confined(cx, &pack_dir) {
         Ok(Some(entries)) => {
-            let mut packs = blaze_own::Vec::new_in(global);
+            let mut packs = with alloc = global { crate::guarded::Scratch::new() };
             let mut folder_packs: usize = 0;
             let mut folder_idx_bytes: u64 = 0;
             let mut failed = false;
@@ -714,7 +765,7 @@ fn load_git_folder_odb(
                         break;
                     }
                     let Some(stem) = name.strip_suffix(".pack") else { continue };
-                    let idx_name_str = bstd::mem::format_in!(cx.frame(), "{stem}.idx");
+                    let idx_name_str = blaze_own::text::format(cx.frame(), core::format_args!("{stem}.idx"));
                     if entries.find(idx_name_str.as_str()).is_none() {
                         failed = true;
                         break;
@@ -739,7 +790,7 @@ fn load_git_folder_odb(
                     break;
                 }
                 let Some(stem) = name.strip_suffix(".idx") else { continue };
-                let pack_name_str = bstd::mem::format_in!(cx.frame(), "{stem}.pack");
+                let pack_name_str = blaze_own::text::format(cx.frame(), core::format_args!("{stem}.pack"));
                 let Some(pack_i) = entries.find(pack_name_str.as_str()) else {
                     failed = true;
                     break;
@@ -781,15 +832,19 @@ fn load_git_folder_odb(
                     failed = true;
                     break;
                 }
-                let mut idx_bytes = blaze_own::Vec::new_in(global);
-                idx_bytes
-                    .try_extend_from_slice(raw.as_slice())
-                    .map_err(|_| CliError::Text { what: "a cargo git pack .idx could not be allocated" })?;
+                let mut idx_bytes = with alloc = global { crate::guarded::Scratch::new() };
+                with alloc = global {
+                    idx_bytes
+                        .try_extend_from_slice(raw.as_slice())
+                        .map_err(|_| CliError::Text { what: "a cargo git pack .idx could not be allocated" })?;
+                }
                 folder_packs = folder_packs.saturating_add(1);
                 folder_idx_bytes = actual_total;
-                packs
-                    .try_push(GitPackEntry { pack_path, idx_bytes, pack_len })
-                    .map_err(|_| CliError::Text { what: "a cargo git pack entry could not be allocated" })?;
+                with alloc = global {
+                    packs
+                        .try_push(GitPackEntry { pack_path, idx_bytes, pack_len })
+                        .map_err(|_| CliError::Text { what: "a cargo git pack entry could not be allocated" })?;
+                }
             }
             if failed {
                 Ok(GitDbOdb::Unreadable)
@@ -798,7 +853,7 @@ fn load_git_folder_odb(
             }
         }
         // No `objects/pack` directory yet: loose objects under `objects/` may still hold the commit.
-        Ok(None) => Ok(GitDbOdb::Ready { packs: blaze_own::Vec::new_in(global) }),
+        Ok(None) => Ok(GitDbOdb::Ready { packs: with alloc = global { crate::guarded::Scratch::new() } }),
         Err(error) if error.stopped().is_some() => Err(CliError::Fs(error)),
         Err(_) => Ok(GitDbOdb::Unreadable),
     }
@@ -832,7 +887,7 @@ impl LookedGit {
                 return Ok(LookedGit::Closed { shown, miss: ClosedMiss::Unreadable });
             }
         };
-        let mut folders = blaze_own::Vec::new_in(global);
+        let mut folders = with alloc = global { crate::guarded::Scratch::new() };
         for (name, kind) in entries.iter() {
             // Only real directories under `git/db`: symlinks are never traversed.
             if kind != bstd::fs::EntryKind::Dir {
@@ -842,7 +897,7 @@ impl LookedGit {
             place.str(shown.as_str()).str("/");
             let name_at = place.as_str().len();
             place.str(name);
-            folders.push(GitDbFolder { shown: place, name_at });
+            with alloc = global { folders.push(GitDbFolder { shown: place, name_at }); }
         }
         if folders.is_empty() {
             shown.str(" (no repository folder in it)");
@@ -880,14 +935,14 @@ impl Looked {
                 return Ok(Looked::Closed { shown, miss: Miss::Unreadable });
             }
         };
-        let mut folders = blaze_own::Vec::new_in(global);
+        let mut folders = with alloc = global { crate::guarded::Scratch::new() };
         // In the listing's order: sorted by the names' bytes (`Dir::entries`).
         for (name, _) in entries.iter().filter(|(name, _)| local::crates_io_folder(name)) {
             let mut place = blaze_own::String::new_in(global);
             place.str(shown.as_str()).str("/");
             let at = place.as_str().len();
             place.str(name);
-            folders.push((place, at));
+            with alloc = global { folders.push((place, at)); }
         }
         if folders.is_empty() {
             shown.str(" (no crates.io folder in it)");
@@ -914,7 +969,7 @@ fn adopt_local<'c>(
     cargo: &'c mut CargoCache,
     env: &FetchEnv<'_>,
     unit: &Unit<'_, '_>,
-    tries: &mut blaze_own::Vec<Try<'c>, Alloc<'static>>,
+    tries: &mut blaze_own::cap::Vec<Try<'c>>,
 ) -> Result<bool, CliError> {
     match unit {
         Unit::Crate { .. } => adopt_local_crate(cx, root, cargo, env, unit, tries),
@@ -928,12 +983,12 @@ fn adopt_local_crate<'c>(
     cargo: &'c mut CargoCache,
     env: &FetchEnv<'_>,
     unit: &Unit<'_, '_>,
-    tries: &mut blaze_own::Vec<Try<'c>, Alloc<'static>>,
+    tries: &mut blaze_own::cap::Vec<Try<'c>>,
 ) -> Result<bool, CliError> {
     let looked: &'c Looked = cargo.looked(cx, env)?;
     let (registry, folders) = match looked {
         Looked::Closed { shown, miss } => {
-            tries.push(Try { place: shown.as_str(), miss: miss.clone() });
+            with alloc = env.heap.alloc() { tries.push(Try { place: shown.as_str(), miss: miss.clone() }) };
             return Ok(false);
         }
         Looked::Open { registry, folders } => (registry, folders),
@@ -941,7 +996,7 @@ fn adopt_local_crate<'c>(
     let archive = match local::archive_name(unit) {
         Ok(archive) => archive,
         Err(refused) => {
-            tries.push(Try { place: local::CARGO_CACHE, miss: Miss::Refused(refused) });
+            with alloc = env.heap.alloc() { tries.push(Try { place: local::CARGO_CACHE, miss: Miss::Refused(refused) }) };
             return Ok(false);
         }
     };
@@ -949,27 +1004,28 @@ fn adopt_local_crate<'c>(
     let cache = Path::new(CARGO_CACHE_IN_REGISTRY)?;
     for (shown, at) in folders.iter() {
         let place = shown.as_str();
-        let path = cache.join(&Path::new(&place[*at..])?).join(&archive);
+        let folder = place.get(*at..).ok_or(CliError::Text { what: "invalid registry cache folder offset" })?;
+        let path = cache.join(&Path::new(folder)?).join(&archive);
         let len = match registry.stat(cx, &path) {
             Ok(Some(meta)) if !meta.dir => meta.len,
             Ok(_) => {
-                tries.push(Try { place, miss: Miss::Absent });
+                with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Absent }) };
                 continue;
             }
             Err(_) => {
-                tries.push(Try { place, miss: Miss::Unreadable });
+                with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Unreadable }) };
                 continue;
             }
         };
         let Ok(len) = usize::try_from(len) else {
-            tries.push(Try { place, miss: Miss::Unreadable });
+            with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Unreadable }) };
             continue;
         };
         let scratch = Frame::with_reserve(len.max(1 << 16).saturating_add(1 << 16), bstd::mem::Tag::Other)
             .map_err(|_| CliError::Text { what: "the frame a cargo archive is read in could not be reserved" })?;
         let mut bytes = Bytes::new_in(&scratch, "an archive in cargo's cache, checked against the lock");
         if registry.read_all(cx, &path, &mut bytes).is_err() {
-            tries.push(Try { place, miss: Miss::Unreadable });
+            with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Unreadable }) };
             continue;
         }
         match local::adopt(unit, bytes.as_slice(), &blaze_fetch::fetch::Limits::REAL.unpack, env.heap.alloc()) {
@@ -977,7 +1033,7 @@ fn adopt_local_crate<'c>(
                 write_record(cx, root, &record_path(&unit.key())?, record.as_slice())?;
                 return Ok(true);
             }
-            Err(refused) => tries.push(Try { place, miss: Miss::Refused(refused) }),
+            Err(refused) => with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Refused(refused) }) },
         }
     }
     Ok(false)
@@ -1078,7 +1134,7 @@ impl local::GitObjectSource<Alloc<'static>> for CargoGitSource<'_> {
                 self.alloc_failed = Some("a cargo git pack range read stopped");
                 Err(local::GitStoreWhy::IdxShort)
             }
-            _ => {
+            Ok(_) | Err(_) => {
                 self.io_failed = true;
                 Err(local::GitStoreWhy::IdxShort)
             }
@@ -1093,7 +1149,7 @@ fn adopt_local_git<'c>(
     env: &FetchEnv<'_>,
     unit: &Unit<'_, '_>,
     repo: &str,
-    tries: &mut blaze_own::Vec<Try<'c>, Alloc<'static>>,
+    tries: &mut blaze_own::cap::Vec<Try<'c>>,
 ) -> Result<bool, CliError> {
     if cargo.git.is_none() {
         cargo.git = Some(LookedGit::open(cx, env)?);
@@ -1103,7 +1159,7 @@ fn adopt_local_git<'c>(
     };
     let (git, db_shown, folders) = match looked {
         LookedGit::Closed { shown, miss } => {
-            tries.push(Try { place: shown.as_str(), miss: miss.to_miss() });
+            with alloc = env.heap.alloc() { tries.push(Try { place: shown.as_str(), miss: miss.to_miss() }) };
             return Ok(false);
         }
         LookedGit::Open { git, shown, folders } => (git, shown, folders),
@@ -1130,12 +1186,12 @@ fn adopt_local_git<'c>(
         let packs = match cached_odb.as_ref() {
             Some((_, GitDbOdb::Ready { packs })) => packs.as_slice(),
             Some((_, GitDbOdb::Unreadable)) | None => {
-                tries.push(Try { place, miss: Miss::Unreadable });
+                with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Unreadable }) };
                 continue;
             }
         };
         let Ok(folder_path) = Path::new(folder_name) else {
-            tries.push(Try { place, miss: Miss::Unreadable });
+            with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Unreadable }) };
             continue;
         };
         let objects_dir = db.join(&folder_path).join(&objects);
@@ -1185,12 +1241,12 @@ fn adopt_local_git<'c>(
             Err(refused) if refused.is_alloc() => {
                 return Err(CliError::Text { what: "a cargo git record could not be allocated" });
             }
-            Err(_) if source.io_failed => tries.push(Try { place, miss: Miss::Unreadable }),
-            Err(refused) => tries.push(Try { place, miss: Miss::Refused(refused) }),
+            Err(_) if source.io_failed => with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Unreadable }) },
+            Err(refused) => with alloc = env.heap.alloc() { tries.push(Try { place, miss: Miss::Refused(refused) }) },
         }
     }
     if !matched {
-        tries.push(Try { place: db_shown.as_str(), miss: Miss::Absent });
+        with alloc = env.heap.alloc() { tries.push(Try { place: db_shown.as_str(), miss: Miss::Absent }) };
     }
     Ok(false)
 }
@@ -1259,13 +1315,10 @@ fn open_cargo_home_dir(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let Some(slash) = trimmed.rfind(['/', '\\']) else {
+    let Some((parent, leaf)) = trimmed.rsplit_once(['/', '\\']) else {
         return Ok(None);
     };
-    let (parent, leaf) = match trimmed.split_at_checked(slash) {
-        Some((head, tail)) => (if head.is_empty() { "/" } else { head }, tail.strip_prefix(['/', '\\']).unwrap_or("")),
-        None => return Ok(None),
-    };
+    let parent = if parent.is_empty() { "/" } else { parent };
     if leaf.is_empty() {
         return Ok(None);
     }
@@ -1390,43 +1443,40 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                 if c.tag != tag {
                     continue;
                 }
-                match c.done {
-                    Done::Exited(exit) => {
-                        if exit.stdout.len() > max_output_bytes {
-                            return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
-                        }
-                        let Some(code) = exit.code else {
-                            return Err(ProcessFailure::Signaled { signal: exit.signal });
-                        };
-                        let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
-                        let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
-                        let stderr_str = match core::str::from_utf8(stderr_slice) {
-                            Ok(s) => s,
-                            Err(e) => match stderr_slice.get(..e.valid_up_to()) {
-                                Some(valid) => match core::str::from_utf8(valid) {
-                                    Ok(s) => s,
-                                    Err(err) => {
-                                        bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
-                                        ""
-                                    }
-                                },
-                                None => "",
-                            },
-                        };
-                        let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
-                        match stderr.try_push_str(stderr_str) {
-                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
-                        }
-                        // ProcessOutput scrubs stdout on teardown.
-                        return Ok(ProcessOutput {
-                            exit_code: code,
-                            stdout: blaze_own::cap::Vec::from_slice(exit.stdout.as_slice()),
-                            stderr,
-                        });
-                    }
-                    Done::Failed(_) => return Err(ProcessFailure::SpawnFailed),
-                    _ => {}
+                let Done::Exited(exit) = c.done else {
+                    return Err(ProcessFailure::SpawnFailed);
+                };
+                if exit.stdout.len() > max_output_bytes {
+                    return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
                 }
+                let Some(code) = exit.code else {
+                    return Err(ProcessFailure::Signaled { signal: exit.signal });
+                };
+                let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
+                let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
+                let stderr_str = match core::str::from_utf8(stderr_slice) {
+                    Ok(s) => s,
+                    Err(e) => match stderr_slice.get(..e.valid_up_to()) {
+                        Some(valid) => match core::str::from_utf8(valid) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
+                                ""
+                            }
+                        },
+                        None => "",
+                    },
+                };
+                let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+                match stderr.try_push_str(stderr_str) {
+                    Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                }
+                // ProcessOutput scrubs stdout on teardown.
+                return Ok(ProcessOutput {
+                    exit_code: code,
+                    stdout: blaze_own::cap::Vec::from_slice(exit.stdout.as_slice()),
+                    stderr,
+                });
             }
         }
         let mut kill = core::iter::once(Effect::Kill { tag }).collect();
@@ -1522,6 +1572,9 @@ thread_local! {
     /// cannot break the client by its environment).
     pub(crate) static NETWORK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
 }
+
+#[cfg(feature = "fetch")]
+pub(crate) use net::http_failure;
 
 #[cfg(feature = "fetch")]
 mod net {
@@ -1629,9 +1682,9 @@ mod net {
     #[cfg(test)]
     impl super::Lockfile<'_> {
         /// A registry failure alone cannot prove the peer was exercised.
-        pub(crate) fn peer_result(&self, ip: core::net::IpAddr) -> (u64, bool) {
-            let machine = &self.net.as_ref().expect("peer fetch must start the network machine").machine;
-            (machine.peer_wins(), machine.is_peer_banned(ip))
+        pub(crate) fn peer_result(&self, ip: core::net::IpAddr) -> Option<(u64, bool)> {
+            let machine = &self.net.as_ref()?.machine;
+            Some((machine.peer_wins(), machine.is_peer_banned(ip)))
         }
     }
 
@@ -1676,7 +1729,7 @@ mod net {
                     sources,
                     cert_file: env.cert_file.map(std::ffi::OsString::from),
                     cert_dir: env.cert_dir.map(std::ffi::OsString::from),
-                    tried: blaze_own::Vec::new_in(alloc),
+                    tried: HashMap::new(),
                     peer_off: None,
                 },
             }
@@ -1695,7 +1748,7 @@ mod net {
         /// The places on this machine tried for unit `at` before the network, and what each gave
         /// (`local::Tried`'s words), when its `lookup` found none that held it.
         pub(super) fn tried(&self, at: u32) -> Option<&str> {
-            self.io.tried.iter().find(|(unit, _)| *unit == at).map(|(_, words)| words.as_str())
+            self.io.tried.get(&at).map(|words| words.as_str())
         }
 
         /// Structured, secret-free 401 diagnostic for unit `at` when its request returned HTTP 401.
@@ -1828,7 +1881,7 @@ mod net {
         cert_dir: Option<std::ffi::OsString>,
         /// For each unit whose `lookup` found it on no place of this machine: the places tried
         /// and what each gave, in words, for its finding if the network does not give it either.
-        tried: blaze_own::Vec<(u32, blaze_own::String<Alloc<'static>>), Alloc<'static>>,
+        tried: HashMap<u32, blaze_own::String<Alloc<'static>>>,
         /// Why the LAN peer race is off, once it was turned off ([`PeerOff`]).
         peer_off: Option<PeerOff>,
     }
@@ -1906,7 +1959,7 @@ mod net {
 
     impl FetchIo for Scope<'_, '_> {
         fn now(&self) -> u64 {
-            self.io.clock.now().since_start().as_nanos() as u64
+            u64::try_from(self.io.clock.now().since_start().as_nanos()).unwrap_or(u64::MAX)
         }
 
         /// fetch.md's order of places, each checked against the unit's one key (D78): the sources
@@ -1918,7 +1971,7 @@ mod net {
             // By the plan's sorted index: a scan would hash every unit's key at each lookup.
             let (units, index) = (self.units, self.index);
             let Some(at) = fetch_task::unit_of(index, Name::new(TaskKind::Fetch, *key)) else { return false };
-            let Some(unit) = units.get(at as usize) else { return false };
+            let Some(unit) = units.get(bstd::int::idx(at)) else { return false };
             match held_record(self.cx, self.root, unit) {
                 Ok(true) => return true,
                 Ok(false) => {}
@@ -1927,16 +1980,18 @@ mod net {
                     return false;
                 }
             }
-            let mut tries = blaze_own::Vec::new_in(self.env.heap.alloc());
-            tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+            let mut tries = with alloc = self.env.heap.alloc() {
+                let mut tries = crate::guarded::Scratch::new();
+                tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+                tries
+            };
             match adopt_local(self.cx, self.root, &mut *self.cargo, self.env, unit, &mut tries) {
                 Ok(true) => true,
                 Ok(false) => {
                     let mut words = blaze_own::String::new_in(self.env.heap.alloc());
                     blaze_text::Writes::show(&mut words, &Tried { unit, tries: tries.as_slice() });
                     drop(tries);
-                    self.io.tried.retain(|(unit, _)| *unit != at);
-                    self.io.tried.push((at, words));
+                    self.io.tried.insert(at, words);
                     false
                 }
                 Err(error) => {
@@ -1959,7 +2014,10 @@ mod net {
             match write_record(self.cx, self.root, &path, record) {
                 Ok(_) => Ok(()),
                 Err(error) if matches!(error.kind, FsKind::OverQuota(_)) => Err(StoreFailure::Full),
-                Err(_) => Err(StoreFailure::Io),
+                Err(error) => {
+                    self.keep_first(error.into());
+                    Err(StoreFailure::Io)
+                }
             }
         }
 
@@ -2073,13 +2131,14 @@ mod net {
             };
             match mailbox::answer("a dependency's HTTPS answer", &self.io.answers, wait) {
                 Ok(Some(FetchEvent::Http { key, fetched })) => {
-                    let ask = Ask { unit: (key >> 32) as u32, seq: key as u32 };
+                    use bstd::safety::IntNarrowExt;
+                    let ask = Ask { unit: (key >> 32).trunc_u32(), seq: key.trunc_u32() };
                     let reply = match fetched {
                         Fetched::Answered { status, body, .. } => {
                             let (_, body) = self.io.last.insert((ask.unit, body));
                             Reply::Body { status, bytes: body.as_slice() }
                         }
-                        Fetched::Failed(error) => Reply::Failed(failure(&error.kind)),
+                        Fetched::Failed(error) => Reply::Failed(http_failure(&error.kind)),
                         Fetched::TimedOut => Reply::Failed(NetFailure::Timeout),
                     };
                     Woke::Answer { ask, reply }
@@ -2107,10 +2166,10 @@ mod net {
         }
 
         fn keep(&mut self, unit: u32) {
-            if let Some((of, body)) = self.io.last.take()
-                && of == unit
-            {
-                self.io.kept.insert(unit, body);
+            if let Some((of, body)) = self.io.last.take() {
+                if of == unit {
+                    self.io.kept.insert(unit, body);
+                }
             }
         }
 
@@ -2123,14 +2182,12 @@ mod net {
         ) -> Reserved {
             // Harmless: no body is kept for a local archive's reserve (blaze-fetch drive.rs
             // `Effect::Local`), whose `write` ignores this one and copies the archive's bytes.
-            let body = match self.io.kept.remove(&unit) {
-                Some(body) => body,
-                None => blaze_own::Vec::new_in(self.io.heap.shared()),
-            };
+            let kept = self.io.kept.remove(&unit);
+            let body = kept.as_ref().map_or(&[][..], |bytes| bytes.as_slice());
             let made = match &mut self.io.disk {
                 Some(disk) => Ok(disk),
-                _ if self.io.sources.is_empty() => Err(()),
-                none => {
+                None if self.io.sources.is_empty() => Err(()),
+                none @ None => {
                     let folder = std::path::Path::new(self.io.sources.as_str());
                     match std::fs::create_dir_all(folder).and_then(|()| blaze_core::native(folder, 2)) {
                         Ok(disk) => Ok(none.insert(disk)),
@@ -2139,11 +2196,11 @@ mod net {
                 }
             };
             let Ok(disk) = made else {
-                _ = write(&body, Err(StoreFailure::Io));
+                _ = write(body, Err(StoreFailure::Io));
                 return Reserved::Abandoned;
             };
             let Some(name) = FileName::new(&hex(key)) else {
-                _ = write(&body, Err(StoreFailure::Io));
+                _ = write(body, Err(StoreFailure::Io));
                 return Reserved::Abandoned;
             };
             let tag = Tag((u64::from(process::id()) << 32) | u64::from(unit));
@@ -2156,7 +2213,7 @@ mod net {
                     break Reserved::Unkept(StoreFailure::Io);
                 };
                 match reserve.answer(answer) {
-                    Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
+                    Ok(Next::Write(mut mapping)) => match write(body, Ok(mapping.bytes_mut())) {
                         Some(len) => match reserve.finish(mapping, len) {
                             Ok(effect) => done = ask_disk(disk, effect),
                             Err(_) => break Reserved::Unkept(StoreFailure::Io),
@@ -2185,7 +2242,7 @@ mod net {
                 _ = ask_disk(disk, effect);
             }
             if notify_write_err {
-                _ = write(&body, Err(StoreFailure::Io));
+                _ = write(body, Err(StoreFailure::Io));
             }
             outcome
         }
@@ -2238,14 +2295,14 @@ mod net {
             peer_cfg.proxies = Proxies::none(alloc);
             Handle::spawn_with_peer(
                 blaze_http::Client::new(wan_cfg),
-                Limits::REAL.in_flight_most as usize,
+                bstd::int::idx(Limits::REAL.in_flight_most),
                 PeerDriver { client: blaze_http::Client::new(peer_cfg), udp_bind, events },
             )
         };
         let udp_bind = if lan.enabled {
             let bind_ip = match lan.unicast_target {
                 Some(SocketAddr::V4(v4)) if v4.ip().is_loopback() => Ipv4Addr::LOCALHOST,
-                _ => Ipv4Addr::UNSPECIFIED,
+                Some(SocketAddr::V4(_) | SocketAddr::V6(_)) | None => Ipv4Addr::UNSPECIFIED,
             };
             Some(SocketAddr::from((bind_ip, 0)))
         } else {
@@ -2268,14 +2325,16 @@ mod net {
 
     /// What a blaze-http error is to the machine: only no connection, a broken one and no
     /// answer in time are transient.
-    fn failure(kind: &Kind<'_>) -> NetFailure {
+    pub(crate) fn http_failure(kind: &Kind<'_>) -> NetFailure {
         match kind {
             Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
             Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,
-            Kind::Io { .. } => NetFailure::Reset,
+            Kind::Io { step: Step::Send | Step::Head | Step::Body, .. } => NetFailure::Reset,
             Kind::NoAnswer { .. } | Kind::Stalled { .. } => NetFailure::Timeout,
             Kind::TooBig { said, .. } => NetFailure::TooBig { said: *said },
-            _ => NetFailure::Refused,
+            Kind::Url(_) | Kind::Header(_) | Kind::NotHttps | Kind::Downgraded { .. }
+            | Kind::Redirects { .. } | Kind::RedirectsNowhere { .. } | Kind::Gzip(_)
+            | Kind::InUse => NetFailure::Refused,
         }
     }
 

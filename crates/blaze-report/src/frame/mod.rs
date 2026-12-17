@@ -55,8 +55,18 @@ use blaze_own::cap::{String, Vec};
 use blaze_text::Writes;
 
 use crate::Severity;
+pub use crate::witness::{PatchEdit, PatchRef, WitnessChain, WitnessKind, WitnessStep, WitnessStepRef};
 use text::{Ink, Pen, Plant, Sink, Style};
 pub use text::{Buffer, Output};
+
+// Frame positions and display widths saturate at the u32 wire limit.
+fn frame_size(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn index_of(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
 
 /// How many colours the terminal draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,7 +134,7 @@ pub fn tint(caps: Caps) -> Option<[u8; 3]> {
         (Colour::True, Background::Dark) => Some(TINT_DARK),
         (Colour::True, Background::Light) => Some(TINT_LIGHT),
         (Colour::True, Background::Unknown) => Some(TINT_UNKNOWN),
-        _ => None,
+        (Colour::None | Colour::Ansi16 | Colour::Ansi256, _) => None,
     }
 }
 
@@ -178,11 +188,12 @@ pub fn detect<'v>(var: &dyn Fn(&str) -> Option<&'v str>, terminal: bool, width: 
     let set = |name: &str| var(name).is_some_and(|it| !it.is_empty());
     let term = var("TERM").unwrap_or("");
     let program = var("TERM_PROGRAM").unwrap_or("");
-    let forced = var("CLICOLOR_FORCE").is_some_and(|it| !it.is_empty() && it != "0");
+    let ci = crate::terminal::in_ci(var("CI"), var("TF_BUILD"));
+    let forced = !set("NO_COLOR") && var("CLICOLOR_FORCE").is_some_and(|it| !it.is_empty() && it != "0");
     let frames = match choice {
         Choice::Always => true,
-        Choice::Never => terminal && term != "dumb" && !set("CI"),
-        Choice::Auto => forced || (terminal && term != "dumb" && !set("CI")),
+        Choice::Never => terminal && term != "dumb" && !ci,
+        Choice::Auto => forced || (terminal && term != "dumb" && !ci),
     };
     if !frames {
         return Caps::LINES;
@@ -310,7 +321,8 @@ pub enum FrameError {
     /// Finding `finding` names file `file`, and there are only `sources`.
     NoSource { finding: usize, file: u32, sources: usize },
     /// A range of finding `finding` (`start..end`) is not within its file's `len` bytes, or
-    /// ends before it starts.
+    /// ends before it starts. For overlapping or unsorted edits the range is the reversed
+    /// gap from the previous edit's end to the next edit's start.
     OutOfRange { finding: usize, start: u32, end: u32, len: usize },
 }
 
@@ -350,25 +362,23 @@ impl Counts {
     /// one at a time; it counts the files itself).
     pub fn add(&mut self, severity: Severity, fixable: bool) {
         match severity {
-            Severity::Error => self.errors += 1,
-            Severity::Warning => self.warnings += 1,
-            Severity::Note => self.notes += 1,
+            Severity::Error => self.errors = self.errors.saturating_add(1),
+            Severity::Warning => self.warnings = self.warnings.saturating_add(1),
+            Severity::Note => self.notes = self.notes.saturating_add(1),
         }
-        self.fixable += u32::from(fixable);
+        self.fixable = self.fixable.saturating_add(u32::from(fixable));
     }
 
     /// Of `findings`.
     pub fn of(findings: &[Finding<'_>]) -> Counts {
         let mut counts = Counts::default();
-        for (at, finding) in findings.iter().enumerate() {
-            match finding.severity {
-                Severity::Error => counts.errors += 1,
-                Severity::Warning => counts.warnings += 1,
-                Severity::Note => counts.notes += 1,
-            }
-            counts.fixable += u32::from(!finding.fix.is_empty());
-            counts.files += u32::from(!findings[..at].iter().any(|it| it.file == finding.file));
+        // This standalone summary accepts unsorted findings and has no scratch argument.
+        let mut files = std::collections::BTreeSet::new();
+        for finding in findings {
+            counts.add(finding.severity, !finding.fix.is_empty());
+            files.insert(finding.file);
         }
+        counts.files = frame_size(files.len());
         counts
     }
 }
@@ -381,6 +391,86 @@ pub fn render(out: &mut String, input: &Input<'_>, caps: Caps) -> Result<(), Fra
 /// [`render`] for a caller-supplied text sink.
 pub fn render_into(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) -> Result<(), FrameError> {
     render_planted(out, input, caps, alloc, Plant::Clean)
+}
+
+/// Append the evidence beneath a frame, in the order supplied by its producer.
+pub fn render_witness(out: &mut String, steps: &[WitnessStepRef<'_>], caps: Caps) using alloc: Alloc<'_> {
+    render_witness_into(&mut Sink(out, alloc), steps, caps);
+}
+
+/// Draw one unwrapped line per step in pipes. On a terminal, wrap under the tree branch.
+pub fn render_witness_into<'a>(out: &mut impl Output<'a>, steps: &[WitnessStepRef<'_>], caps: Caps) {
+    let mut pen = Pen::new(out, if caps.form == Form::Lines { Caps::LINES } else { caps });
+    if caps.form == Form::Lines {
+        for step in steps {
+            pen.put(Style::PLAIN, "  ", 2);
+            witness_line(&mut pen, step);
+            pen.end();
+        }
+        return;
+    }
+
+    let room = index_of(caps.width() - 5);
+    with alloc = pen.out.scratch() {
+        let mut line = Buffer::new(alloc);
+        for (index, step) in steps.iter().enumerate() {
+            line.clear();
+            witness_line(&mut Pen::new(&mut line, caps), step);
+            let last = index + 1 == steps.len();
+            let mut first = true;
+            text::styled_rows(line.as_str(), room, room, |row, cols| {
+                let branch = match (first, last, caps.unicode) {
+                    (true, false, true) => "  ├─ ",
+                    (true, true, true) => "  └─ ",
+                    (true, false, false) => "  +- ",
+                    (true, true, false) => "  `- ",
+                    (false, false, true) => "  │  ",
+                    (false, false, false) => "  |  ",
+                    (false, true, _) => "     ",
+                };
+                pen.put(Style::DIM, branch, 5);
+                pen.put(Style::PLAIN, row, frame_size(cols));
+                pen.end();
+                first = false;
+            });
+        }
+    }
+}
+
+fn witness_line(pen: &mut Pen<'_, '_>, step: &WitnessStepRef<'_>) {
+    pen.safe(Style::BOLD, step.kind.prefix());
+    pen.put(Style::PLAIN, ": ", 2);
+    pen.safe(Style::PLAIN, step.detail);
+    if let Some(at) = step.at {
+        pen.put(Style::DIM, " via ", 5);
+        pen.safe(Style::DIM, at);
+    }
+    pen.style(Style::PLAIN);
+}
+
+#[test]
+fn witness_frames_wrap_and_escape_untrusted_text() {
+    let steps = [
+        WitnessStepRef { kind: WitnessKind::EffectCall, detail: "callee adds / {state}", at: Some("Foo::bar:42") },
+        WitnessStepRef { kind: WitnessKind::Counterexample, detail: "idx=0, len=0", at: None },
+        WitnessStepRef { kind: WitnessKind::Note, detail: "bad\x1b[31m", at: Some("x\ny") },
+    ];
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    for caps in [Caps::LINES, Caps::FRAMES, Caps::ANSI, Caps::RICH] {
+        out.clear();
+        render_witness_into(&mut out, &steps, caps);
+        let text = out.as_str();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("bad␛[31m") && text.contains("x␊y"));
+        assert!(text.contains("callee adds / {state}") && text.contains("Foo::bar:42"));
+        assert!(text.contains("SMT counterexample") && text.contains("idx=0, len=0"));
+        assert_eq!(text.contains('\x1b'), caps.colour != Colour::None);
+        assert_eq!(text.contains('└'), caps.form == Form::Frames);
+    }
+    out.clear();
+    render_witness_into(&mut out, &steps, Caps { width: MIN_WIDTH, unicode: false, ..Caps::FRAMES });
+    assert!(out.as_str().lines().count() > steps.len());
+    assert!(out.as_str().lines().all(|row| row.len() <= usize::from(MIN_WIDTH)));
 }
 
 pub(crate) fn render_planted(
@@ -399,29 +489,26 @@ pub(crate) fn render_planted(
 
 fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant: Plant) using alloc: Alloc<'_> {
     // Source order: by file, then where the primary span starts, then as given.
-    let mut order = Vec::with_capacity(input.findings.len());
-    for at in 0..input.findings.len() {
-        order.push(at as u32);
-    }
-    order.sort_unstable_by_key(|&at| {
-        let finding = &input.findings[at as usize];
-        (finding.file, finding.primary.start, finding.primary.end, at)
-    });
-    let counts = Counts::of(input.findings);
+    let mut order = Vec::with_capacity(input.findings.len().min(256));
+    order.extend_from_iter(input.findings.iter().enumerate());
+    order.sort_unstable_by_key(|&(at, finding)| (finding.file, finding.primary.start, finding.primary.end, at));
     match caps.form {
         Form::Lines => {
-            for &at in order.iter() {
-                let Ok(finding_idx) = usize::try_from(at) else {
-                    continue;
-                };
-                let Some(finding) = input.findings.get(finding_idx) else {
-                    continue;
-                };
-                lines_into(out, input, finding);
+            let mut file = None;
+            let mut position = Position::START;
+            for &(finding_idx, finding) in order.iter() {
+                if file != Some(finding.file) {
+                    file = Some(finding.file);
+                    position = Position::START;
+                }
+                lines_into(out, input, finding, &mut position);
                 // The id where a fix can be applied by it (D70), on its own line.
                 if input.fixes == Fixes::Command && !finding.fix.is_empty() {
                     if let Some(id) = input.ids.get(finding_idx).filter(|id| !id.is_empty()) {
-                        out.str("  fix: blaze check --fix ").str(id).str("\n");
+                        out.str("  fix: blaze check --fix ");
+                        let mut pen = Pen::new(out, Caps::LINES);
+                        pen.safe(Style::PLAIN, id);
+                        pen.end();
                     }
                 }
                 if let Some(callout) = lint_fix_box(finding.rule) {
@@ -429,23 +516,24 @@ fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant
                 }
             }
         }
-        Form::Frames => draw::frames(out, input, &order, caps, counts, plant),
+        Form::Frames => draw::frames(out, input, &order, caps, plant),
     }
     order.free();
 }
 
 fn check(input: &Input<'_>) -> Result<(), FrameError> {
     for (at, finding) in input.findings.iter().enumerate() {
-        let Some(source) = input.sources.get(finding.file as usize) else {
+        let Some(source) = input.sources.get(index_of(finding.file)) else {
             return Err(FrameError::NoSource { finding: at, file: finding.file, sources: input.sources.len() });
         };
         let len = source.text.len();
         let ranges = core::iter::once((finding.primary.start, finding.primary.end))
             .chain(finding.secondary.iter().map(|it| (it.start, it.end)))
             .chain(finding.fix.iter().map(|it| (it.start, it.end)))
+            .chain(finding.fix.iter().zip(finding.fix.iter().skip(1)).map(|(prev, next)| (prev.end, next.start)))
             .chain(finding.item.map(|it| (it, it)));
         for (start, end) in ranges {
-            if start > end || end as usize > len {
+            if start > end || index_of(end) > len {
                 return Err(FrameError::OutOfRange { finding: at, start, end, len });
             }
         }
@@ -453,19 +541,50 @@ fn check(input: &Input<'_>) -> Result<(), FrameError> {
     Ok(())
 }
 
+/// Advance once through findings sorted by byte. A target inside a scalar counts that
+/// scalar once, even if the next target lies inside the same scalar.
+struct Position {
+    at: usize,
+    line: u32,
+    col: u32,
+}
+
+impl Position {
+    const START: Self = Self { at: 0, line: 1, col: 1 };
+
+    fn advance(&mut self, text: &[u8], byte: u32) -> (u32, u32) {
+        let end = index_of(byte).min(text.len());
+        while self.at < end {
+            let Some(&first) = text.get(self.at) else { break };
+            if first == b'\n' {
+                self.line = self.line.saturating_add(1);
+                self.col = 1;
+            } else {
+                self.col = self.col.saturating_add(1);
+            }
+            let len = index_of(first.leading_ones());
+            self.at += if (2..=4).contains(&len)
+                && text.get(self.at..self.at + len).is_some_and(|bytes| core::str::from_utf8(bytes).is_ok())
+            {
+                len
+            } else {
+                1
+            };
+        }
+        (self.line, self.col)
+    }
+}
+
 /// The 1-based line and column (in characters, a byte that is not UTF-8 one) of `byte`.
 pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
-    let before = &text[..(byte as usize).min(text.len())];
-    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-    let line = before.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-    let col = before[line_start..].iter().filter(|&&b| b & 0xc0 != 0x80).count() as u32 + 1;
-    (line, col)
+    let mut position = Position::START;
+    position.advance(text, byte)
 }
 
 /// `path:line:col: level[rule]: message`, every control a stand-in.
-fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>) {
-    let source = &input.sources[finding.file as usize];
-    let (line, col) = line_col(source.text, finding.primary.start);
+fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>, position: &mut Position) {
+    let Some(source) = input.sources.get(index_of(finding.file)) else { return };
+    let (line, col) = position.advance(source.text, finding.primary.start);
     let line = line.saturating_add(source.first_line);
     let mut pen = Pen::new(out, Caps::LINES);
     pen.safe(Style::PLAIN, source.shown);
@@ -567,29 +686,33 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
             continue;
         }
         let word = if count == 1 { one } else { many };
-        fits = part(&mut pen, digits(count) + 1 + word.len() as u32, &|pen| {
+        fits = part(&mut pen, digits(count) + 1 + frame_size(word.len()), &|pen| {
             let style = Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } };
             pen.style(style);
             pen.out.int(count).str(" ").str(word);
-            pen.cols += digits(count) + 1 + word.len() as u32;
+            pen.cols += digits(count) + 1 + frame_size(word.len());
         });
     }
     // A stage missing: never `ok`, and each list said (the first word `incomplete`).
-    let joined = |items: &[&str]| items.iter().map(|item| item.chars().count() as u32).sum::<u32>() + 2 * (items.len() as u32).saturating_sub(1);
+    let joined = |items: &[&str]| {
+        items.iter().enumerate().fold(0u32, |cols, (i, item)| {
+            cols.saturating_add(if i == 0 { 0 } else { 2 }).saturating_add(text::safe_width(item, caps.unicode)).min(width)
+        })
+    };
     let list = |pen: &mut Pen<'_, '_>, lead: &str, items: &[&str]| {
-        pen.put(Style::DIM, lead, lead.chars().count() as u32);
+        pen.put(Style::DIM, lead, frame_size(lead.chars().count()));
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 pen.put(Style::DIM, ", ", 2);
             }
-            pen.put(Style::DIM, item, item.chars().count() as u32);
+            pen.safe(Style::DIM, item);
         }
     };
+    let clean = counts.failures == 0 && counts.errors == 0 && counts.warnings == 0 && counts.notes == 0;
     match closing.coverage {
         Some(coverage) => {
             // What was NOT checked comes first: a narrow line drops the tail, and the tail must
             // never be the stages a reader would take as passed.
-            let clean = counts.failures + counts.errors + counts.warnings + counts.notes == 0;
             if clean {
                 part(&mut pen, 10, &|pen| pen.put(Style { bold: true, ..Style { fg: Ink::Warning.colour(), ..Style::PLAIN } }, "incomplete", 10));
             }
@@ -598,14 +721,14 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
                 fits = fits && part(&mut pen, 14 + joined(coverage.ran), &|pen| list(pen, "no errors in: ", coverage.ran));
             }
         }
-        None if counts.failures + counts.errors + counts.warnings + counts.notes == 0 => {
+        None if clean => {
             part(&mut pen, 2, &|pen| pen.put(Style { bold: true, ..Style::fg(2) }, "ok", 2));
         }
         None => {}
     }
     // A fix is claimed only where this command can apply it.
     if counts.fixable > 0 && closing.fixes == Fixes::Command && fits {
-        let with = closing.fix_with.len() as u32 + u32::from(!closing.fix_with.is_empty());
+        let with = text::safe_width(closing.fix_with, caps.unicode).min(width) + u32::from(!closing.fix_with.is_empty());
         fits = part(&mut pen, digits(counts.fixable) + 27 + with, &|pen| {
             pen.style(Style::DIM);
             pen.out.int(counts.fixable);
@@ -613,20 +736,20 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
             pen.put(Style::DIM, " fixable: blaze check --fix", 27);
             if !closing.fix_with.is_empty() {
                 pen.put(Style::DIM, " ", 1);
-                pen.put(Style::DIM, closing.fix_with, with - 1);
+                pen.safe(Style::DIM, closing.fix_with);
             }
         });
     }
     let files = if closing.checked == 1 { " file checked" } else { " files checked" };
     fits = fits
-        && part(&mut pen, digits(closing.checked) + files.len() as u32, &|pen| {
+        && part(&mut pen, digits(closing.checked) + frame_size(files.len()), &|pen| {
             pen.style(Style::DIM);
             pen.out.int(closing.checked).str(files);
-            pen.cols += digits(closing.checked) + files.len() as u32;
+            pen.cols += digits(closing.checked) + frame_size(files.len());
         });
-    let mut time = [0u8; 24];
-    let time = duration(&mut time, closing.nanos);
-    fits = fits && part(&mut pen, time.len() as u32, &|pen| pen.put(Style::DIM, time, time.len() as u32));
+    let time = duration(closing.nanos);
+    let time = time.as_str();
+    fits = fits && part(&mut pen, frame_size(time.len()), &|pen| pen.put(Style::DIM, time, frame_size(time.len())));
     if let Some(changed) = closing.changed.filter(|_| fits) {
         match changed {
             0 => part(&mut pen, 15, &|pen| pen.put(Style::DIM, "nothing changed", 15)),
@@ -657,17 +780,17 @@ fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: 
     let style = Style { fg: ink.colour(), ..Style::BOLD };
     let width = usize::from(pen.caps.width.max(1));
     if label.len() + 5 <= width {
-        pen.put(style, label, label.len() as u32);
+        pen.put(style, label, frame_size(label.len()));
         pen.put(punctuation, ":", 1);
         return;
     }
-    while label.len() >= width {
+    while label.is_char_boundary(width) {
         let (line, rest) = label.split_at(width);
-        pen.put(style, line, width as u32);
+        pen.put(style, line, frame_size(width));
         pen.end();
         label = rest;
     }
-    pen.put(style, label, label.len() as u32);
+    pen.put(style, label, frame_size(label.len()));
     pen.put(punctuation, ":", 1);
     pen.end();
 }
@@ -720,8 +843,10 @@ pub(crate) fn message_into(out: &mut dyn Output<'_>, severity: Severity, headlin
 pub enum HelpError {
     /// The edit's range is not in the text, or is not on one line.
     NotOneLine { start: u32, end: u32, len: usize },
-    /// The line is not UTF-8.
+    /// The edit splits a character on the line.
     NotText { line: u32 },
+    /// UTF-8 decoding failed on the given line.
+    InvalidUtf8 { line: u32, source: core::str::Utf8Error },
 }
 
 /// Advice attached to an error (the error stands either way): `help: words`, then, for a fix,
@@ -744,46 +869,46 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
     let mut lines = None;
     if let Some(e) = fix {
         let bad = HelpError::NotOneLine { start: e.start, end: e.end, len: text.len() };
-        let (s, x) = (e.start as usize, e.end as usize);
-        if s > x || x > text.len() || text[s..x].contains(&b'\n') {
+        let (s, x) = (index_of(e.start), index_of(e.end));
+        if text.get(s..x).ok_or(bad)?.contains(&b'\n') || e.insert.contains('\n') {
             return Err(bad);
         }
-        let first = text[..s].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let last = text[x..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
-        let number = text[..s].iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-        let line = core::str::from_utf8(&text[first..last]).map_err(|_| HelpError::NotText { line: number })?;
-        let (before, after) = (s - first, x - first);
-        if !line.is_char_boundary(before) || !line.is_char_boundary(after) {
-            return Err(HelpError::NotText { line: number });
+        let prefix = text.get(..s).ok_or(bad)?;
+        let first = prefix.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let last = text.get(x..).ok_or(bad)?.iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
+        // A CR is part of the line ending only when immediately followed by LF.
+        let last = if last < text.len() && last > first && text.get(last - 1) == Some(&b'\r') {
+            last - 1
+        } else {
+            last
+        };
+        if x > last {
+            return Err(bad);
         }
-        lines = Some((number, line, before, after, e.insert));
+        let number = frame_size(prefix.iter().filter(|&&b| b == b'\n').count()).saturating_add(1);
+        let invalid = HelpError::NotText { line: number };
+        let line = core::str::from_utf8(text.get(first..last).ok_or(bad)?)
+            .map_err(|source| HelpError::InvalidUtf8 { line: number, source })?;
+        let before = line.get(..s - first).ok_or(invalid)?;
+        let removed = line.get(s - first..x - first).ok_or(invalid)?;
+        let after = line.get(x - first..).ok_or(invalid)?;
+        lines = Some((number, before, removed, after, e.insert));
     }
     let mut pen = Pen::new(out, caps);
     command_label(&mut pen, "help", Ink::Note, Style::PLAIN);
     pen.prose(words, Style::PLAIN, Style::BOLD, u32::from(pen.cols != 0));
     pen.end();
-    if let Some((number, line, before, after, insert)) = lines {
-        let mut digits = [0u8; 10];
-        let mut n = number;
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        let number = core::str::from_utf8(&digits[at..]).unwrap_or("?");
-        let width = |s: &str| s.chars().count() as u32;
-        for (sign, ink, middle) in [("-", Ink::Error, &line[before..after]), ("+", Ink::Note, insert)] {
-            pen.put(Style::DIM, number, width(number));
+    if let Some((number, before, removed, after, insert)) = lines {
+        for (sign, ink, middle) in [("-", Ink::Error, removed), ("+", Ink::Note, insert)] {
+            pen.style(Style::DIM);
+            pen.out.int(number);
+            pen.cols = pen.cols.saturating_add(digits(number));
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, " ", 1);
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, sign, 1);
             pen.put(Style::PLAIN, " ", 1);
-            pen.put(Style::PLAIN, &line[..before], width(&line[..before]));
-            pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, middle, width(middle));
-            pen.put(Style::PLAIN, &line[after..], width(&line[after..]));
+            pen.safe(Style::PLAIN, before);
+            pen.safe(Style { fg: ink.colour(), ..Style::PLAIN }, middle);
+            pen.safe(Style::PLAIN, after);
             pen.end();
         }
     }
@@ -791,40 +916,21 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
 }
 
 /// `0.5 ms`, `1.1 ms`, `312 ms`, `2.4 s`, `95 s`: two or three figures.
-fn duration(buf: &mut [u8; 24], nanos: u64) -> &str {
+fn duration(nanos: u64) -> blaze_own::FixedString<24> {
     let (tenths, unit) = match nanos {
         ..100_000_000 => ((nanos + 50_000) / 100_000, " ms"),
         100_000_000..1_000_000_000 => ((nanos + 500_000) / 1_000_000 * 10, " ms"),
-        _ => ((nanos + 50_000_000) / 100_000_000, " s"),
+        _ => (nanos / 100_000_000 + u64::from(nanos % 100_000_000 >= 50_000_000), " s"),
     };
     let whole = tenths / 10;
-    let mut len = 0;
-    let mut put = |byte: u8| {
-        buf[len] = byte;
-        len += 1;
-    };
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-    let mut n = whole;
-    loop {
-        digits[count] = b'0' + (n % 10) as u8;
-        count += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for at in (0..count).rev() {
-        put(digits[at]);
-    }
+    // At most 20 decimal digits and a three-byte unit. Only single digits get a fraction.
+    let mut buf = blaze_own::FixedString::<24>::new();
+    buf.int(whole);
     if whole < 10 {
-        put(b'.');
-        put(b'0' + (tenths % 10) as u8);
+        buf.str(".").int(tenths % 10);
     }
-    for &byte in unit.as_bytes() {
-        put(byte);
-    }
-    core::str::from_utf8(&buf[..len]).unwrap_or("")
+    buf.str(unit);
+    buf
 }
 
 pub(crate) fn digits(n: u32) -> u32 {
@@ -1181,9 +1287,9 @@ pub(crate) fn fix_box_into(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Cap
                     pen.safe(Style::PLAIN, line);
                     pen.end();
                 }
-            } else if opt.code_lines.len() == 1 {
+            } else if let [line] = opt.code_lines {
                 pen.out.str(": ");
-                pen.safe(Style::PLAIN, opt.code_lines[0]);
+                pen.safe(Style::PLAIN, line);
                 pen.end();
             } else {
                 pen.out.str(":");

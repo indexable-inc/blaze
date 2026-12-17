@@ -41,6 +41,7 @@
 //! a function of the impl table and the names: any worker writes equal bytes.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_own::cap::{Soa, Vec};
 use crate::guarded::{GuardedVec, guard};
@@ -63,10 +64,11 @@ pub(crate) const F_UNFILED_COUNT: usize = 33;
 pub(crate) const F_UNFILED_AT: usize = 34;
 /// An unfiled row: impl row u32, why u8, 3 zero bytes.
 pub(crate) const UNFILED_ROW: usize = 8;
+const KEY_LEN: u8 = 68;
 /// A whole bucket key: kind 1, trait key 32, head code 1, arity 2, head key 32.
-pub const KEY: usize = 68;
+pub const KEY: usize = blaze_own::blaze_int::Cast::<u8, usize>::widen(KEY_LEN);
 /// A key's prefix naming every head of one trait: kind and trait key.
-const TRAIT_PREFIX: usize = 33;
+const TRAIT_PREFIX: u8 = 33;
 
 const KIND_INHERENT: u8 = 0;
 const KIND_TRAIT: u8 = 1;
@@ -135,7 +137,7 @@ impl BucketKey {
         bytes[33] = code;
         bytes[34..36].copy_from_slice(&arity.to_be_bytes());
         bytes[36..68].copy_from_slice(&key);
-        BucketKey { bytes, len: KEY as u8 }
+        BucketKey { bytes, len: KEY_LEN }
     }
 
     /// The inherent impls whose self type has `head`.
@@ -151,8 +153,8 @@ impl BucketKey {
     /// Every negative impl of `trait_` (`impl !Tr for X`), whatever its self type.
     pub fn negatives(trait_: ItemKey) -> BucketKey {
         let mut key = BucketKey::whole(KIND_NEGATIVE, Some(trait_), Head::Any);
-        key.bytes[TRAIT_PREFIX..].fill(0);
-        key.len = TRAIT_PREFIX as u8;
+        key.bytes[usize::from(TRAIT_PREFIX)..].fill(0);
+        key.len = TRAIT_PREFIX;
         key
     }
 
@@ -218,6 +220,22 @@ pub const NOT_FILED: [&str; 11] = [
 ];
 
 impl NotFiled {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::HeaderUnread => 0,
+            Self::TraitNotPath => 1,
+            Self::TraitNotRead => 2,
+            Self::TraitNotFound => 3,
+            Self::TraitNotTrait => 4,
+            Self::SelfOther => 5,
+            Self::SelfNotPath => 6,
+            Self::SelfNotRead => 7,
+            Self::SelfAlias => 8,
+            Self::SelfKindNotHeld => 9,
+            Self::RefusedCall => 10,
+        }
+    }
+
     fn from_byte(byte: u8) -> Option<NotFiled> {
         Some(match byte {
             0 => NotFiled::HeaderUnread,
@@ -249,14 +267,15 @@ pub trait HeadNames {
     /// `written` in `module`, its last segment in the type namespace: [`crate::names::path`].
     fn type_path(&self, module: ItemKey, written: Written<'_, &str>, alloc: Alloc<'_>) -> Result<Resolved, PathError>;
     /// The kind of the item `key`, or `None` when its crate's items are not held.
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind>;
+    /// A corrupt record aborts filing instead of reporting an unheld item.
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError>;
 }
 
 /// The kind of `key`, an item with text of `c`.
 fn kind_in(c: &CrateNames<'_>, key: ItemKey) -> Option<ItemKind> {
     let (it, at) = c.tables.texts.get(&key)?;
     let (_, outline) = c.outline_at(*at)?;
-    Some(outline.items().get(it.item.0 as usize)?.detail.kind())
+    Some(outline.items().get(it.item.at())?.detail.kind())
 }
 
 /// The names of every crate of the graph: every path is walked to its end.
@@ -265,8 +284,8 @@ impl HeadNames for Names<'_> {
         self.path(module, Namespace::Types, written, alloc)
     }
 
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
-        kind_in(self.crates().get(self.crate_of(key)?)?, key)
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError> {
+        Ok(self.crate_of(key).and_then(|i| self.crates().get(i)).and_then(|c| kind_in(c, key)))
     }
 }
 
@@ -313,7 +332,7 @@ impl<'n, 'a> World<&'a str> for OwnNames<'n, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.0.chains.get(&module) else { return false };
-        chain.iter().any(|m| self.0.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.0.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
@@ -330,11 +349,11 @@ impl HeadNames for OwnNames<'_, '_> {
         walk(self.0, module, written, alloc)
     }
 
-    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
+    fn item_kind(&self, key: ItemKey) -> Result<Option<ItemKind>, ItemsRecordError> {
         if !self.own(key) {
-            return None;
+            return Ok(None);
         }
-        kind_in(self.0, key)
+        Ok(kind_in(self.0, key))
     }
 }
 
@@ -374,9 +393,9 @@ pub(super) fn filing<H: HeadNames>(
     trait_root: Option<CrateItemKey>,
     self_root: Option<CrateItemKey>,
     alloc: Alloc<'_>,
-) -> Filing {
+) -> Result<Filing, ItemsRecordError> {
     let head = match head {
-        SelfHead::Other => return Filing::Not(NotFiled::SelfOther),
+        SelfHead::Other => return Ok(Filing::Not(NotFiled::SelfOther)),
         SelfHead::Param => Head::Any,
         SelfHead::Ref => Head::Ref,
         SelfHead::RefMut => Head::RefMut,
@@ -388,7 +407,7 @@ pub(super) fn filing<H: HeadNames>(
         SelfHead::Tuple(n) => Head::Tuple(n),
         SelfHead::Path => {
             let Some((found, len)) = self_path.and_then(|text| walked(heads, krate, module, text, self_root, alloc)) else {
-                return Filing::Not(NotFiled::SelfNotPath);
+                return Ok(Filing::Not(NotFiled::SelfNotPath));
             };
             match found {
                 // `u64` where every nearer layer is read and binds no type of the name, and only
@@ -396,34 +415,38 @@ pub(super) fn filing<H: HeadNames>(
                 // named like a builtin, and its contents are the toolchain's, which every key
                 // covers. A glob not held (`use dep::*;`) may bind the name, so stays not read.
                 Err(PathError { at: 0, why: Why::NotRead { layer: Unheld::Prelude { builtin: Some(builtin) }, .. }, .. }) if len == 1 => Head::Named(builtin),
-                Err(PathError { why: Why::NotRead { .. }, .. }) => return Filing::Not(NotFiled::SelfNotRead),
+                Err(PathError { why: Why::NotRead { .. }, .. }) => return Ok(Filing::Not(NotFiled::SelfNotRead)),
                 Err(_) => Head::Any,
                 Ok(r) if r.consumed != len => Head::Any,
                 Ok(r) => match r.def.kind {
                     DefKind::Enum => Head::Named(r.def.key),
                     DefKind::Other if is_builtin_type(r.def.key) => Head::Named(r.def.key),
-                    DefKind::Other => match heads.item_kind(r.def.key) {
-                        None => return Filing::Not(NotFiled::SelfKindNotHeld),
+                    DefKind::Other => match heads.item_kind(r.def.key)? {
+                        None => return Ok(Filing::Not(NotFiled::SelfKindNotHeld)),
                         Some(ItemKind::Struct | ItemKind::Enum | ItemKind::Union) => Head::Named(r.def.key),
-                        Some(ItemKind::TypeAlias) => return Filing::Not(NotFiled::SelfAlias),
-                        Some(_) => Head::Any,
+                        Some(ItemKind::TypeAlias) => return Ok(Filing::Not(NotFiled::SelfAlias)),
+                        Some(ItemKind::Function | ItemKind::Trait | ItemKind::Impl | ItemKind::Const
+                            | ItemKind::Static | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+                            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+                            | ItemKind::TraitAlias | ItemKind::ExternBlock | ItemKind::MacroCall
+                            | ItemKind::Error | ItemKind::Unhandled) => Head::Any,
                     },
                     DefKind::Module | DefKind::Trait | DefKind::Macro(_) => Head::Any,
                 },
             }
         }
     };
-    let Some(trait_) = trait_ else { return Filing::At(BucketKey::inherent(head)) };
+    let Some(trait_) = trait_ else { return Ok(Filing::At(BucketKey::inherent(head))) };
     let (text, _) = path_and_bare(trait_);
-    let Some((found, len)) = walked(heads, krate, module, text, trait_root, alloc) else { return Filing::Not(NotFiled::TraitNotPath) };
-    match found {
+    let Some((found, len)) = walked(heads, krate, module, text, trait_root, alloc) else { return Ok(Filing::Not(NotFiled::TraitNotPath)) };
+    Ok(match found {
         Ok(r) if r.def.kind == DefKind::Trait && r.consumed == len => {
             Filing::At(if negative { BucketKey::negative(r.def.key, head) } else { BucketKey::of_trait(r.def.key, head) })
         }
         Ok(_) => Filing::Not(NotFiled::TraitNotTrait),
         Err(PathError { why: Why::NotRead { .. }, .. }) => Filing::Not(NotFiled::TraitNotRead),
         Err(_) => Filing::Not(NotFiled::TraitNotFound),
-    }
+    })
 }
 
 /// Columnar bucket table opened once in [`ItemsRecord::open`]: packed `(kind, head_code, arity)`,
@@ -492,7 +515,7 @@ impl<'a> BucketsCols<'a> {
                 return ord;
             }
         }
-        if want.len() <= TRAIT_PREFIX {
+        if want.len() <= usize::from(TRAIT_PREFIX) {
             return Ordering::Equal;
         }
         let head_code = u8::try_from((m >> 8) & 0xff).unwrap_or(0);
@@ -550,11 +573,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
     let not = not.0.as_slice();
     // By key, then by impl row: the impl table is sorted, so the order is the record's own.
     filed.sort_unstable_by(|a, b| (a.0.bytes, a.1).cmp(&(b.0.bytes, b.1)));
-    fn set(out: &mut RecordBytes<'_>, field: usize, value: u32) {
-        let at = 8 + 4 * field;
-        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the bucket table")?;
     if !filed.is_empty() {
         let dir_at = out.len();
@@ -573,23 +592,21 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
             buf.0.push((kind | (head_code << 8) | (arity << 16), trait_key, head_key, u64::from(*row)));
         }
         let (metas, trait_keys, head_keys, impl_rows) = buf.0.columns();
-        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(filed.len()), alloc);
-        let l0 = encode_opt_u64(metas, 0, "the bucket table's meta", alloc, &mut scratch, out)?;
-        let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", alloc, &mut scratch, out)?;
-        let l2 = encode_opt_id(head_keys, "the bucket table's head keys", alloc, &mut scratch, out)?;
-        let l3 = encode_opt_u64(impl_rows, 0, "the bucket table's impl rows", alloc, &mut scratch, out)?;
-        patch_dir(out, dir_at, [l0, l1, l2, l3]);
+        let mut scratch = guard(Vec::with_capacity(id_col_bound(filed.len())), alloc);
+        let l0 = encode_opt_u64(metas, 0, "the bucket table's meta", &mut scratch.0, out)?;
+        let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", &mut scratch.0, out)?;
+        let l2 = encode_opt_id(head_keys, "the bucket table's head keys", &mut scratch.0, out)?;
+        let l3 = encode_opt_u64(impl_rows, 0, "the bucket table's impl rows", &mut scratch.0, out)?;
+        patch_dir(out, dir_at, [l0, l1, l2, l3])?;
     }
-    set(out, F_BUCKETS_COUNT, u32_of(filed.len(), "the bucket table's rows")?);
-    set(out, F_BUCKETS_AT, at);
-    pad(out);
+    patch_dir(out, 8 + 4 * F_BUCKETS_COUNT, [u32_of(filed.len(), "the bucket table's rows")?, at])?;
+    pad(out)?;
     let at = u32_of(out.len(), "the unfiled list")?;
     for (row, why) in not.iter() {
         put32(out, *row);
-        out.extend_from_slice(&[*why as u8, 0, 0, 0]);
+        out.extend_from_slice(&[why.byte(), 0, 0, 0]);
     }
-    set(out, F_UNFILED_COUNT, u32_of(not.len(), "the unfiled list's rows")?);
-    set(out, F_UNFILED_AT, at);
+    patch_dir(out, 8 + 4 * F_UNFILED_COUNT, [u32_of(not.len(), "the unfiled list's rows")?, at])?;
     Ok(())
 }
 
@@ -613,8 +630,8 @@ pub struct BucketImpl {
 impl<'a> ItemsRecord<'a> {
     /// A fixed-width table of this section: its offset and row count, checked to lie in the record.
     fn bucket_table(&self, what: &'static str, at: usize, count: usize, width: usize) -> Result<(usize, usize), ItemsRecordError> {
-        let (base, count) = (self.field(at) as usize, self.field(count) as usize);
-        if count.checked_mul(width).and_then(|len| base.checked_add(len)).is_none_or(|end| end > self.bytes.len()) {
+        let (base, count) = (idx(self.field(at)), idx(self.field(count)));
+        if count.checked_mul(width).and_then(|len| base.checked_add(len)).map_or(true, |end| end > self.bytes.len()) {
             return Err(ItemsRecordError::Short { what, at: base });
         }
         Ok((base, count))
@@ -685,7 +702,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// How many impls the writer filed under no bucket.
     pub fn unfiled(&self) -> usize {
-        self.field(F_UNFILED_COUNT) as usize
+        idx(self.field(F_UNFILED_COUNT))
     }
 
     /// Row `i` of the unfiled list: the impl and why the writer did not file it.
@@ -696,7 +713,7 @@ impl<'a> ItemsRecord<'a> {
         }
         let r = base + i * UNFILED_ROW;
         let why = NotFiled::from_byte(self.bytes[r + 4]).ok_or(ItemsRecordError::Byte { what: "why an impl is unfiled", byte: self.bytes[r + 4] })?;
-        Ok(Some((self.filed_impl("an unfiled row's impl row", le32(self.bytes, r) as usize)?, why)))
+        Ok(Some((self.filed_impl("an unfiled row's impl row", idx(le32(self.bytes, r)))?, why)))
     }
 
     /// The digest of the unfiled list (each impl's key and why): part of every question the
@@ -706,7 +723,7 @@ impl<'a> ItemsRecord<'a> {
         let mut i = 0;
         while let Some((it, why)) = self.unfiled_at(i)? {
             bytes.extend_from_slice(&it.key.0.0);
-            bytes.push(why as u8);
+            bytes.push(why.byte());
             i += 1;
         }
         Ok(ContentId::of(UNFILED_DOMAIN, &bytes))

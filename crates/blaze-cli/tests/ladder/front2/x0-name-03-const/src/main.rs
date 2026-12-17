@@ -11,7 +11,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 const LIMIT: u32 = 10;
 const ZERO: u32 = 0;

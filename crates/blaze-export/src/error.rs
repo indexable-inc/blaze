@@ -9,12 +9,46 @@ use blaze_code::place::PlaceError;
 use blaze_code::record::{Symbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
-#[cfg(feature = "native")]
-use blaze_native::unwind::UnwindInfoError;
+use blaze_unwind::UnwindInfoError;
 
 use crate::input::Platform;
 #[cfg(feature = "native")]
 use crate::native_merge::MergeError;
+
+/// Task failure independent of the host's threading runtime.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RunnerError {
+    pub scope: &'static str,
+    pub task: &'static str,
+    pub kind: RunnerErrorKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunnerErrorKind {
+    Failed,
+    Panicked,
+    OutOfMemory,
+    Unended,
+    Cancelled,
+}
+
+impl fmt::Display for RunnerErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "failed",
+            Self::Panicked => "panicked",
+            Self::OutOfMemory => "ran out of memory",
+            Self::Unended => "did not end",
+            Self::Cancelled => "was cancelled",
+        })
+    }
+}
+
+impl fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task {} in scope {} {}", self.task, self.scope, self.kind)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportError {
@@ -24,9 +58,6 @@ pub enum ExportError {
     FunctionOffset { symbol: Symbol, at: u64, what: &'static str, cause: core::num::TryFromIntError },
     /// A placed function has no entry in the sorted slot offsets.
     MissingSlot { symbol: Symbol, at: u64, insertion: usize },
-    /// A Rust Mach-O unwind index exceeds the format or has overlapping rows.
-    #[cfg(not(feature = "native"))]
-    UnwindIndex { what: &'static str, at: u64 },
     /// The chosen output platform cannot represent this input.
     UnsupportedPlatform,
     /// The source line table could not describe the placed code.
@@ -101,6 +132,7 @@ pub enum ExportError {
     /// A second pass wrote `what` at `written` bytes where its first pass measured `measured`:
     /// a bug in the writer, refused in every build (never a debug assertion).
     Remeasured { what: &'static str, measured: u64, written: u64 },
+    Runner { what: &'static str, error: RunnerError },
     /// The parallel runner returned before reporting every result.
     IncompleteWorker { what: &'static str },
     /// The image grew past what one of its encodings can say (`what`).
@@ -121,8 +153,7 @@ pub enum ExportError {
 #[cfg(feature = "native")]
     Native(MergeError),
     /// The file's one `__unwind_info` (Rust rows and the native image's) was refused by its
-    /// writer (blaze-native unwind.rs).
-#[cfg(feature = "native")]
+    /// writer in `blaze-unwind`.
     NativeUnwind { error: UnwindInfoError },
     /// An exported symbol requested for a dylib (`export_dylib`) is neither a placed function nor
     /// a placed static/vtable.
@@ -155,14 +186,10 @@ fn copy_inline_utf8(raw: &[u8]) -> ([u8; 64], u8) {
         },
         None => 0,
     };
-    if let (Some(dst), Some(src)) = (buf.get_mut(..len), raw.get(..len)) {
-        dst.copy_from_slice(src);
-    }
     let mut len_u8 = 0u8;
-    let mut rem = len;
-    while rem > 0 && len_u8 < 64 {
+    for (dst, &byte) in buf.iter_mut().zip(raw).take(len) {
+        *dst = byte;
         len_u8 += 1;
-        rem -= 1;
     }
     (buf, len_u8)
 }
@@ -181,7 +208,7 @@ fn inline_name_str(name: &[u8; 64], name_len: u8) -> &str {
             } else {
                 match bytes.get(..valid).map(core::str::from_utf8) {
                     Some(Ok(s)) => s,
-                    _ => "<non-utf8>",
+                    Some(Err(_)) | None => "<non-utf8>",
                 }
             }
         }
@@ -382,6 +409,7 @@ impl fmt::Display for ExportError {
                 f,
                 "export: the unwind tables need {need} bytes after the code and the layout kept {room} (a bug in blaze-export eh_out.rs `eh_room`)"
             ),
+            ExportError::Runner { what, error } => write!(f, "{what}: {error}"),
             ExportError::IncompleteWorker { what } => write!(f, "parallel worker did not finish {what}"),
             ExportError::Remeasured { what, measured, written } => write!(
                 f,
@@ -402,11 +430,8 @@ impl fmt::Display for ExportError {
                 target.symbol
             ),
             ExportError::UnsupportedPlatform => write!(f, "export: input is unsupported on the output platform"),
-            #[cfg(not(feature = "native"))]
-            ExportError::UnwindIndex { what, at } => write!(f, "export: {what} in the Mach-O unwind index at {at:#x}"),
             #[cfg(feature = "native")]
             ExportError::Native(error) => write!(f, "export: {error} (NATIVE.md 3.9)"),
-#[cfg(feature = "native")]
             ExportError::NativeUnwind { error } => {
                 write!(f, "export: the unwind index over the program's and the native image's rows is refused: {error:?} (NATIVE.md 3.9)")
             }
@@ -453,3 +478,38 @@ impl fmt::Display for ExportError {
 }
 
 impl core::error::Error for ExportError {}
+
+/// Round an image offset up without wrapping into a preceding segment.
+pub(crate) fn aligned(n: u64, to: u64) -> Option<u64> {
+    if !to.is_power_of_two() {
+        return None;
+    }
+    let mask = to - 1;
+    Some(n.checked_add(mask)? & !mask)
+}
+
+pub(crate) fn up(n: u64, to: u64) -> Result<u64, ExportError> {
+    aligned(n, to).ok_or_else(|| if to.is_power_of_two() {
+        ExportError::TooLarge { what: "aligned image offset", len: n }
+    } else {
+        ExportError::TooLarge { what: "invalid image alignment", len: to }
+    })
+}
+
+pub(crate) fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
+    u64::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: u64::MAX })
+}
+
+pub(crate) fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
+    usize::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: n })
+}
+
+#[test]
+fn image_alignment_checks_mask_and_overflow() {
+    assert_eq!(aligned(1, 0), None);
+    assert_eq!(aligned(1, 3), None);
+    assert_eq!(aligned(9, 8), Some(16));
+    assert_eq!(aligned(u64::MAX, 1), Some(u64::MAX));
+    assert_eq!(aligned(u64::MAX - 7, 8), Some(u64::MAX - 7));
+    assert_eq!(aligned(u64::MAX - 6, 8), None);
+}

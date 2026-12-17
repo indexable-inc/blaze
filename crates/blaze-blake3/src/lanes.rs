@@ -13,8 +13,25 @@ use crate::{BLOCK_LEN, IV};
 /// `x` rotated right by `by` in each lane: a shift and a shift-insert on NEON (`ushr`, `sli`),
 /// `vprord` on AVX-512.
 #[inline(always)]
-pub(crate) fn rotate<const N: usize>(x: Simd<u32, N>, by: u32) -> Simd<u32, N> {
+fn rotate<const N: usize>(x: Simd<u32, N>, by: u32) -> Simd<u32, N> {
     (x >> Simd::<u32, N>::splat(by)) | (x << Simd::<u32, N>::splat(32u32.wrapping_sub(by)))
+}
+
+#[inline(always)]
+pub(crate) fn lane_mix<const N: usize>(
+    [a, b, c, d]: [Simd<u32, N>; 4],
+    x: Simd<u32, N>,
+    y: Simd<u32, N>,
+) -> [Simd<u32, N>; 4] {
+    let a = a + b + x;
+    let d = rotate(d ^ a, 16);
+    let c = c + d;
+    let b = rotate(b ^ c, 12);
+    let a = a + b + y;
+    let d = rotate(d ^ a, 8);
+    let c = c + d;
+    let b = rotate(b ^ c, 7);
+    [a, b, c, d]
 }
 
 /// BLAKE3's compression of one block in each of `N` lanes: each lane its own chaining value,
@@ -101,55 +118,30 @@ pub(crate) fn compress_in_registers<const N: usize>(
     block_len: Simd<u32, N>,
     flags: Simd<u32, N>,
 ) -> [Simd<u32, N>; 8] {
-    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = cv;
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = cv;
     let [i0, i1, i2, i3, ..] = IV;
-    let mut s8 = Simd::<u32, N>::splat(i0);
-    let mut s9 = Simd::<u32, N>::splat(i1);
-    let mut s10 = Simd::<u32, N>::splat(i2);
-    let mut s11 = Simd::<u32, N>::splat(i3);
-    let mut s12 = counter_low;
-    let mut s13 = counter_high;
-    let mut s14 = block_len;
-    let mut s15 = flags;
-    let [
-        mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
-        mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
-    ] = *m;
-    macro_rules! lane_mix {
-        ($a:ident, $b:ident, $c:ident, $d:ident, $x:ident, $y:ident) => {{
-            $a = $a + $b + $x;
-            $d = rotate::<N>($d ^ $a, 16);
-            $c = $c + $d;
-            $b = rotate::<N>($b ^ $c, 12);
-            $a = $a + $b + $y;
-            $d = rotate::<N>($d ^ $a, 8);
-            $c = $c + $d;
-            $b = rotate::<N>($b ^ $c, 7);
-        }};
-    }
-    word_rounds!(lane_mix,
-        [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15],
-        [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15]
-    );
+    let state = [
+        c0, c1, c2, c3, c4, c5, c6, c7,
+        Simd::splat(i0), Simd::splat(i1), Simd::splat(i2), Simd::splat(i3),
+        counter_low, counter_high, block_len, flags,
+    ];
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] =
+        crate::word_rounds(state, *m, lane_mix::<N>);
     [s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15]
 }
 
-/// Read up to one block in little-endian words, padding only the final partial word.
+/// Read the first block in little-endian words, zero-padding short inputs.
+/// Bytes beyond the first block belong to the next call.
 #[inline(always)]
 pub fn padded_words(bytes: &[u8]) -> [u32; 16] {
-    assert!(bytes.len() <= BLOCK_LEN, "a last block of {} bytes", bytes.len());
-    if let Some(block) = bytes.first_chunk::<BLOCK_LEN>() {
+    if let Ok(block) = <&[u8; BLOCK_LEN]>::try_from(bytes) {
         return block_words(block);
     }
     let mut words = [0u32; 16];
-    let (whole, rest) = bytes.as_chunks::<4>();
-    for (chunk, word) in whole.iter().zip(words.iter_mut()) {
-        *word = u32::from_le_bytes(*chunk);
-    }
-    if let Some(word) = words.get_mut(whole.len()) {
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
         let mut tail = [0u8; 4];
-        for (byte, src) in tail.iter_mut().zip(rest) {
-            *byte = *src;
+        for (dst, src) in tail.iter_mut().zip(chunk) {
+            *dst = *src;
         }
         *word = u32::from_le_bytes(tail);
     }
@@ -213,14 +205,14 @@ pub fn columns<const S: usize>(rows: &[[u32; 16]; S]) -> [[u32; S]; 16] {
         return scalar_transpose::<S, 16>(rows);
     }
     let mut out = [[0u32; S]; 16];
-    let (tiles, _) = out.as_chunks_mut::<S>();
-    for (at, tile) in tiles.iter_mut().enumerate() {
+    for (at, tile) in out.chunks_exact_mut(S).enumerate() {
         let mut input = [Simd::<u32, S>::splat(0); S];
         for (lane, row) in input.iter_mut().zip(rows) {
-            let (groups, _) = row.as_chunks::<S>();
-            if let Some(group) = groups.get(at) {
-                *lane = Simd::from_array(*group);
+            let mut words = [0u32; S];
+            for (dst, src) in words.iter_mut().zip(row.iter().skip(at * S)) {
+                *dst = *src;
             }
+            *lane = Simd::from_array(words);
         }
         for (dst, column) in tile.iter_mut().zip(transpose::<S>(input).iter()) {
             *dst = column.to_array();
@@ -235,18 +227,18 @@ pub fn columns<const S: usize>(rows: &[[u32; 16]; S]) -> [[u32; S]; 16] {
 pub(crate) fn message_columns<const S: usize>(blocks: &[&[u8; BLOCK_LEN]; S]) -> [Simd<u32, S>; 16] {
     const { assert!(S.is_power_of_two() && S <= 16) };
     let mut out = [Simd::<u32, S>::splat(0); 16];
-    let (tiles, _) = out.as_chunks_mut::<S>();
-    for (at, tile) in tiles.iter_mut().enumerate() {
+    for (at, tile) in out.chunks_exact_mut(S).enumerate() {
         let mut input = [Simd::<u32, S>::splat(0); S];
         for (lane, block) in input.iter_mut().zip(blocks) {
-            let (chunks, _) = (*block).as_chunks::<4>();
             let mut words = [0u32; S];
-            for (word, bytes) in words.iter_mut().zip(chunks.iter().skip(at * S)) {
-                *word = u32::from_le_bytes(*bytes);
+            for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4).skip(at * S)) {
+                if let [a, b, c, d] = bytes {
+                    *word = u32::from_le_bytes([*a, *b, *c, *d]);
+                }
             }
             *lane = Simd::from_array(words);
         }
-        *tile = transpose::<S>(input);
+        tile.copy_from_slice(&transpose::<S>(input));
     }
     out
 }
@@ -282,11 +274,10 @@ pub fn rows_of<const S: usize>(columns: &[[u32; S]; 8]) -> [[u32; 8]; S] {
 fn transpose<const S: usize>(mut v: [Simd<u32, S>; S]) -> [Simd<u32, S>; S] {
     for _ in 0..S.trailing_zeros() {
         let mut next = v;
-        let (pairs, _) = next.as_chunks_mut::<2>();
         let halves = v.iter().zip(v.iter().skip(S / 2));
-        for (pair, (left, right)) in pairs.iter_mut().zip(halves) {
+        for (pair, (left, right)) in next.chunks_exact_mut(2).zip(halves) {
             let (lo, hi) = (*left).interleave(*right);
-            *pair = [lo, hi];
+            pair.copy_from_slice(&[lo, hi]);
         }
         v = next;
     }

@@ -42,6 +42,7 @@ pub fn should_authenticate(index_url: &str, auth_required: bool, has_credential:
 /// The longest crate name asked for: crates.io's limit is 64; another registry's names are held
 /// to this.
 pub const MOST_NAME: usize = 256;
+pub(crate) const MAX_URL_BYTES: usize = 16 << 10;
 
 /// The folder, under blaze's home (`<home>/.blaze/`), the index records are kept in:
 /// beside the sources store (`sources`), one folder a registry.
@@ -52,6 +53,7 @@ pub const INDEX_FOLDER: &str = "index";
 pub enum NameRefused {
     Empty,
     TooLong { len: usize },
+    UrlTooLong,
     /// A character no crate name has (only ASCII letters, digits, `-` and `_`).
     Char { at: usize, ch: char },
 }
@@ -61,6 +63,7 @@ impl Show for NameRefused {
         match *self {
             NameRefused::Empty => out.str("an empty crate name"),
             NameRefused::TooLong { len } => out.str("a crate name of ").int(len).str(" bytes, past ").int(MOST_NAME),
+            NameRefused::UrlTooLong => out.str("a crate download URL past ").int(MAX_URL_BYTES).str(" bytes"),
             NameRefused::Char { at, ch } => out.str("a crate name with ").put_display(&ch.escape_debug()).str(" at byte ").int(at),
         };
     }
@@ -86,22 +89,21 @@ pub fn check_name(name: &str) -> Result<(), NameRefused> {
 pub fn index_path_in(name: &str, out: &mut String<Alloc<'_>>) -> Result<(), NameRefused> {
     check_name(name)?;
     let start = out.len();
-    dep_path_in(name, false, out);
-    out.as_mut_str()[start..].make_ascii_lowercase();
+    for part in dep_prefix(name) {
+        out.push_str(part);
+    }
+    out.str("/").str(name);
+    out.as_mut_str().get_mut(start..).ok_or(NameRefused::UrlTooLong)?.make_ascii_lowercase();
     Ok(())
 }
 
-/// cargo-util's `make_dep_path` of a checked name, as given: with `prefix_only`, the folder
-/// alone (a `dl` template's `{prefix}`).
-fn dep_path_in(name: &str, prefix_only: bool, out: &mut String<Alloc<'_>>) {
+/// The folder of a checked name, preserving case for a `dl` template's `{prefix}`.
+fn dep_prefix(name: &str) -> [&str; 3] {
     match name.len() {
-        1 => out.str("1"),
-        2 => out.str("2"),
-        3 => out.str("3/").str(&name[..1]),
-        _ => out.str(&name[..2]).str("/").str(&name[2..4]),
-    };
-    if !prefix_only {
-        out.str("/").str(name);
+        1 => ["1", "", ""],
+        2 => ["2", "", ""],
+        3 => ["3", "/", name.get(..1).unwrap_or_default()],
+        _ => [name.get(..2).unwrap_or_default(), "/", name.get(2..4).unwrap_or_default()],
     }
 }
 
@@ -118,11 +120,10 @@ pub fn condition(validator: Validator<'_>) -> Option<(&'static str, &str)> {
 /// What to keep of a 200 answer to ask with next time: its `ETag`, else its `Last-Modified`
 /// (cargo's order), each as sent less the blanks around it.
 pub fn validator_of<'h>(etag: Option<&'h str>, last_modified: Option<&'h str>) -> Validator<'h> {
-    match (etag.map(str::trim), last_modified.map(str::trim)) {
-        (Some(tag), _) if !tag.is_empty() => Validator::Etag(tag),
-        (_, Some(time)) if !time.is_empty() => Validator::LastModified(time),
-        _ => Validator::None,
+    if let Some(tag) = etag.map(str::trim).filter(|tag| !tag.is_empty()) {
+        return Validator::Etag(tag);
     }
+    last_modified.map(str::trim).filter(|time| !time.is_empty()).map_or(Validator::None, Validator::LastModified)
 }
 
 /// An answer's header by its name, in any case (HTTP's names are caseless).
@@ -171,7 +172,9 @@ impl RegistryKey {
     pub fn of(index_url: &str) -> RegistryKey {
         let full = crate::Blake3::of(index_url.as_bytes()).0;
         let mut key = [0; 16];
-        key.copy_from_slice(&full[..16]);
+        for (dst, src) in key.iter_mut().zip(full) {
+            *dst = src;
+        }
         RegistryKey(key)
     }
 }
@@ -179,7 +182,16 @@ impl RegistryKey {
 /// Where the record of an index file is kept, under blaze's home (`<home>/.blaze/`):
 /// `index/<registry, 32 hex>/<index path>`, appended to `out`. One record a (registry, file):
 /// replaced whole (the directory grant's `publish`) each time the registry's file changes.
+/// An invalid path leaves `out` unchanged. Only accept paths produced by `index_path_in`.
 pub fn cache_path_in(registry: &RegistryKey, index_path: &str, out: &mut String<Alloc<'_>>) {
+    let Some((prefix, name)) = index_path.rsplit_once('/') else { return };
+    if check_name(name).is_err() || name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return;
+    }
+    let [a, b, c] = dep_prefix(name);
+    if prefix.strip_prefix(a).and_then(|s| s.strip_prefix(b)) != Some(c) {
+        return;
+    }
     out.str(INDEX_FOLDER).str("/").hex_bytes(&registry.0).str("/").str(index_path);
 }
 
@@ -255,7 +267,10 @@ pub fn config_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<RegistryConfig<'a
                 let found = match value {
                     Event::Text(text) => Some(text.to_string_in(alloc)),
                     Event::Null => None,
-                    _ => return Err(ConfigRefused::WrongType { field: "api" }),
+                    Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Key(_)
+                    | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
+                        return Err(ConfigRefused::WrongType { field: "api" });
+                    }
                 };
                 if api.replace(found).is_some() {
                     return Err(ConfigRefused::Twice { field: "api" });
@@ -304,40 +319,81 @@ pub fn crate_url_in(
     sha256: &[u8; 32],
     out: &mut String<Alloc<'_>>,
 ) -> Result<(), NameRefused> {
-    const MARKERS: [&str; 5] = ["{crate}", "{version}", "{prefix}", "{lowerprefix}", "{sha256-checksum}"];
     check_name(name)?;
-    if !MARKERS.iter().any(|marker| template.contains(marker)) {
-        out.str(template).str("/").str(name).str("/").str(version).str("/download");
+    let start = out.len();
+    let result = render_crate_url(template, name, version, sha256, out, |url, part| {
+        if (url.len() - start).saturating_add(part.len()) > MAX_URL_BYTES {
+            return Err(NameRefused::UrlTooLong);
+        }
+        url.push_str(part);
+        Ok(())
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+/// Render a checked name through the caller's append operation. A marker can occur
+/// any number of times, so each expansion must use that same operation.
+pub(crate) fn render_crate_url<'a, E>(
+    template: &str,
+    name: &str,
+    version: &str,
+    sha256: &[u8; 32],
+    out: &mut String<Alloc<'a>>,
+    mut append: impl FnMut(&mut String<Alloc<'a>>, &str) -> Result<(), E>,
+) -> Result<(), E> {
+    enum Marker {
+        Crate,
+        Version,
+        Prefix,
+        LowerPrefix,
+        Sha256,
+    }
+    const MARKERS: [(&str, Marker); 5] = [
+        ("{crate}", Marker::Crate),
+        ("{version}", Marker::Version),
+        ("{prefix}", Marker::Prefix),
+        ("{lowerprefix}", Marker::LowerPrefix),
+        ("{sha256-checksum}", Marker::Sha256),
+    ];
+    if !MARKERS.iter().any(|(text, _)| template.contains(*text)) {
+        for part in [template, "/", name, "/", version, "/download"] {
+            append(out, part)?;
+        }
         return Ok(());
     }
     let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.str(&rest[..open]);
-        rest = &rest[open..];
-        let Some(marker) = MARKERS.iter().find(|marker| rest.starts_with(**marker)) else {
-            out.str("{");
-            rest = &rest[1..];
+    while let Some((literal, after_open)) = rest.split_once('{') {
+        append(out, literal)?;
+        let Some((tail, marker)) = MARKERS.iter().find_map(|(text, marker)| {
+            after_open.strip_prefix(text.strip_prefix('{')?).map(|tail| (tail, marker))
+        }) else {
+            append(out, "{")?;
+            rest = after_open;
             continue;
         };
-        match *marker {
-            "{crate}" => {
-                out.str(name);
-            }
-            "{version}" => {
-                out.str(version);
-            }
-            "{prefix}" => dep_path_in(name, true, out),
-            "{lowerprefix}" => {
+        match marker {
+            Marker::Crate => append(out, name)?,
+            Marker::Version => append(out, version)?,
+            Marker::Prefix | Marker::LowerPrefix => {
                 let start = out.len();
-                dep_path_in(name, true, out);
-                out.as_mut_str()[start..].make_ascii_lowercase();
+                for part in dep_prefix(name) {
+                    append(out, part)?;
+                }
+                if matches!(marker, Marker::LowerPrefix) {
+                    if let Some(prefix) = out.as_mut_str().get_mut(start..) {
+                        prefix.make_ascii_lowercase();
+                    }
+                }
             }
-            _ => {
-                out.hex_bytes(sha256);
+            Marker::Sha256 => {
+                let mut encoded = [0; 64];
+                append(out, blaze_hex::encode_array_str::<32, 64>(sha256, &mut encoded))?;
             }
         }
-        rest = &rest[marker.len()..];
+        rest = tail;
     }
-    out.str(rest);
-    Ok(())
+    append(out, rest)
 }

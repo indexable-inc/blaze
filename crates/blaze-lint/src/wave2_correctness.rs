@@ -2,46 +2,135 @@
 
 use super::Anchor;
 use crate::engine::{K, NO_MATCH_POS};
-use crate::wave1::Tokens;
-use blaze_hash::HashMap;
+use crate::wave1::{CheckSpec, Tokens, check_spec};
+use blaze_hash::{FixedState, cap::Map};
 use blaze_own::{Alloc, cap::Vec};
 use crate::{Span, SyntaxFinding};
 
-syntax_checks! {
-    AsyncYieldsAsync => "clippy::async_yields_async" @ Anchor::Word("async"),
-    OptionEnvUnwrap => "clippy::option_env_unwrap" @ Anchor::Word("option_env"),
-    UninitAssumedInit => "clippy::uninit_assumed_init" @ Anchor::Word("MaybeUninit"),
-    MemReplaceWithUninit => "clippy::mem_replace_with_uninit" @ Anchor::Word("replace"),
-    NonOctalUnixPermissions => "clippy::non_octal_unix_permissions" @ Anchor::Word("from_mode"),
-    MistypedLiteralSuffixes => "clippy::mistyped_literal_suffixes" @ Anchor::Int,
-    ModuloOne => "clippy::modulo_one" @ Anchor::Punct(b'%'),
-    UnitCmp => "clippy::unit_cmp" @ Anchor::Punct(b'='),
-    SuspiciousSplitn => "clippy::suspicious_splitn" @ Anchor::Word("splitn"),
-    IteratorStepByZero => "clippy::iterator_step_by_zero" @ Anchor::Word("step_by"),
-    IterSkipZero => "clippy::iter_skip_zero" @ Anchor::Word("skip"),
-    PossibleMissingComma => "clippy::possible_missing_comma" @ Anchor::Punct(b'['),
-    MinMax => "clippy::min_max" @ Anchor::Word("min"),
-    PanickingOverflowChecks => "clippy::panicking_overflow_checks" @ Anchor::Punct(b'<'),
-    NonsensicalOpenOptions => "clippy::nonsensical_open_options" @ Anchor::Word("OpenOptions"),
-    VecResizeToZero => "clippy::vec_resize_to_zero" @ Anchor::Word("resize"),
-    MutFromRef => "clippy::mut_from_ref" @ Anchor::Word("unsafe"),
-    MatchStrCaseMismatch => "clippy::match_str_case_mismatch" @ Anchor::Word("match"),
-    TransmutingNull => "clippy::transmuting_null" @ Anchor::Word("transmute"),
-    TransmuteNullToFn => "clippy::transmute_null_to_fn" @ Anchor::Word("transmute"),
-    WrongTransmute => "clippy::wrong_transmute" @ Anchor::Word("transmute"),
-    InvisibleCharacters => "clippy::invisible_characters" @ Anchor::Lit,
-    EagerTransmute => "clippy::eager_transmute" @ Anchor::Word("transmute"),
-    UnitHash => "clippy::unit_hash" @ Anchor::Word("hash"),
-    InvalidRegex => "clippy::invalid_regex" @ Anchor::Word("Regex"),
-    DeriveOrd => "clippy::derive_ord_xor_partial_ord" @ Anchor::Word("impl"),
-    DeriveHash => "clippy::derived_hash_with_manual_eq" @ Anchor::Word("impl"),
-    UnportableVariant => "clippy::enum_clike_unportable_variant" @ Anchor::Punct(b'='),
-    HashBorrow => "clippy::impl_hash_borrow_with_str_and_bytes" @ Anchor::Word("impl"),
-    ShadowDisplay => "clippy::inherent_to_string_shadow_display" @ Anchor::Word("impl"),
-    RecursiveFormat => "clippy::recursive_format_impl" @ Anchor::Punct(b'!'),
-    SerdeVisitor => "clippy::serde_api_misuse" @ Anchor::Word("impl"),
-    PrintInFormat => "clippy::print_in_format_impl" @ Anchor::Punct(b'!'),
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    AsyncYieldsAsync,
+    OptionEnvUnwrap,
+    UninitAssumedInit,
+    MemReplaceWithUninit,
+    NonOctalUnixPermissions,
+    MistypedLiteralSuffixes,
+    ModuloOne,
+    UnitCmp,
+    SuspiciousSplitn,
+    IteratorStepByZero,
+    IterSkipZero,
+    PossibleMissingComma,
+    MinMax,
+    PanickingOverflowChecks,
+    NonsensicalOpenOptions,
+    VecResizeToZero,
+    MutFromRef,
+    MatchStrCaseMismatch,
+    TransmutingNull,
+    TransmuteNullToFn,
+    WrongTransmute,
+    InvisibleCharacters,
+    EagerTransmute,
+    UnitHash,
+    InvalidRegex,
+    DeriveOrd,
+    DeriveHash,
+    UnportableVariant,
+    HashBorrow,
+    ShadowDisplay,
+    RecursiveFormat,
+    SerdeVisitor,
+    PrintInFormat,
 }
+
+const SPECS: [CheckSpec<Check>; 33] = [
+    check_spec(Check::AsyncYieldsAsync, "clippy::async_yields_async", Anchor::Word("async")),
+    check_spec(Check::OptionEnvUnwrap, "clippy::option_env_unwrap", Anchor::Word("option_env")),
+    check_spec(
+        Check::UninitAssumedInit,
+        "clippy::uninit_assumed_init",
+        Anchor::Word("MaybeUninit"),
+    ),
+    check_spec(
+        Check::MemReplaceWithUninit,
+        "clippy::mem_replace_with_uninit",
+        Anchor::Word("replace"),
+    ),
+    check_spec(
+        Check::NonOctalUnixPermissions,
+        "clippy::non_octal_unix_permissions",
+        Anchor::Word("from_mode"),
+    ),
+    check_spec(Check::MistypedLiteralSuffixes, "clippy::mistyped_literal_suffixes", Anchor::Int),
+    check_spec(Check::ModuloOne, "clippy::modulo_one", Anchor::Punct(b'%')),
+    check_spec(Check::UnitCmp, "clippy::unit_cmp", Anchor::Punct(b'=')),
+    check_spec(Check::SuspiciousSplitn, "clippy::suspicious_splitn", Anchor::Word("splitn")),
+    check_spec(Check::IteratorStepByZero, "clippy::iterator_step_by_zero", Anchor::Word("step_by")),
+    check_spec(Check::IterSkipZero, "clippy::iter_skip_zero", Anchor::Word("skip")),
+    check_spec(Check::PossibleMissingComma, "clippy::possible_missing_comma", Anchor::Punct(b'[')),
+    check_spec(Check::MinMax, "clippy::min_max", Anchor::Word("min")),
+    check_spec(
+        Check::PanickingOverflowChecks,
+        "clippy::panicking_overflow_checks",
+        Anchor::Punct(b'<'),
+    ),
+    check_spec(
+        Check::NonsensicalOpenOptions,
+        "clippy::nonsensical_open_options",
+        Anchor::Word("OpenOptions"),
+    ),
+    check_spec(Check::VecResizeToZero, "clippy::vec_resize_to_zero", Anchor::Word("resize")),
+    check_spec(Check::MutFromRef, "clippy::mut_from_ref", Anchor::Word("unsafe")),
+    check_spec(
+        Check::MatchStrCaseMismatch,
+        "clippy::match_str_case_mismatch",
+        Anchor::Word("match"),
+    ),
+    check_spec(Check::TransmutingNull, "clippy::transmuting_null", Anchor::Word("transmute")),
+    check_spec(Check::TransmuteNullToFn, "clippy::transmute_null_to_fn", Anchor::Word("transmute")),
+    check_spec(Check::WrongTransmute, "clippy::wrong_transmute", Anchor::Word("transmute")),
+    check_spec(Check::InvisibleCharacters, "clippy::invisible_characters", Anchor::Lit),
+    check_spec(Check::EagerTransmute, "clippy::eager_transmute", Anchor::Word("transmute")),
+    check_spec(Check::UnitHash, "clippy::unit_hash", Anchor::Word("hash")),
+    check_spec(Check::InvalidRegex, "clippy::invalid_regex", Anchor::Word("Regex")),
+    check_spec(Check::DeriveOrd, "clippy::derive_ord_xor_partial_ord", Anchor::Word("impl")),
+    check_spec(Check::DeriveHash, "clippy::derived_hash_with_manual_eq", Anchor::Word("impl")),
+    check_spec(
+        Check::UnportableVariant,
+        "clippy::enum_clike_unportable_variant",
+        Anchor::Punct(b'='),
+    ),
+    check_spec(
+        Check::HashBorrow,
+        "clippy::impl_hash_borrow_with_str_and_bytes",
+        Anchor::Word("impl"),
+    ),
+    check_spec(
+        Check::ShadowDisplay,
+        "clippy::inherent_to_string_shadow_display",
+        Anchor::Word("impl"),
+    ),
+    check_spec(Check::RecursiveFormat, "clippy::recursive_format_impl", Anchor::Punct(b'!')),
+    check_spec(Check::SerdeVisitor, "clippy::serde_api_misuse", Anchor::Word("impl")),
+    check_spec(Check::PrintInFormat, "clippy::print_in_format_impl", Anchor::Punct(b'!')),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 pub(super) fn check(
     check: Check,
@@ -85,7 +174,7 @@ pub(super) fn check(
 }
 
 const fn bit(check: Check) -> u128 {
-    1 << check as u8
+    1 << core::intrinsics::discriminant_value(&check)
 }
 
 const TYPE_PAIRS: u128 =
@@ -150,7 +239,7 @@ struct ImplBody {
 pub(crate) struct State<'a> {
     active: u128,
     attrs: PendingAttrs,
-    types: HashMap<(usize, u64), TypeFacts, Alloc<'a>>,
+    types: crate::LintOutput<'a, Map<(usize, u64), TypeFacts>>,
     enumeration: Option<(usize, usize, Repr)>,
     implementation: Option<ImplBody>,
 }
@@ -161,7 +250,7 @@ impl<'a> State<'a> {
         (active != 0).then(|| Self {
             active,
             attrs: PendingAttrs::default(),
-            types: HashMap::new_in(alloc),
+            types: crate::LintOutput::keep(Map::with_hasher(FixedState), alloc),
             enumeration: None,
             implementation: None,
         })
@@ -192,13 +281,14 @@ impl<'a> State<'a> {
             return;
         }
 
-        if let Some((open, end, repr)) = self.enumeration
-            && parent == open && t.k == K::P(b'=')
-            && let Some(range) = unportable_discriminant(v, i, repr)
-        {
-            emit(out, Check::UnportableVariant, range);
-        } else if self.enumeration.is_some_and(|(_, end, _)| end == i) {
-            self.enumeration = None;
+        if let Some((open, end, repr)) = self.enumeration {
+            if end == i {
+                self.enumeration = None;
+            } else if parent == open && t.k == K::P(b'=') {
+                if let Some(range) = unportable_discriminant(v, i, repr) {
+                    emit(out, Check::UnportableVariant, range);
+                }
+            }
         }
 
         if self.implementation.is_some() {
@@ -218,10 +308,10 @@ impl<'a> State<'a> {
         if v.is(i, "pub") {
             self.attrs.next = opens(v, i + 1, "(").map_or(i + 1, |end| end + 1);
         } else if matches!(v.at(i), "struct" | "enum" | "union") && v.word_trigger(i) {
-            if self.runs(Check::UnportableVariant) && v.is(i, "enum") && v.ident(i + 1)
-                && let Some(end) = opens(v, i + 2, "{")
-            {
-                self.enumeration = Some((i + 2, end, self.attrs.repr));
+            if self.runs(Check::UnportableVariant) && v.is(i, "enum") && v.ident(i + 1) {
+                if let Some(end) = opens(v, i + 2, "{") {
+                    self.enumeration = Some((i + 2, end, self.attrs.repr));
+                }
             }
             if self.attrs.derives != 0 && !self.attrs.conditional && v.ident(i + 1) {
                 self.record(v, parent, i + 1, self.attrs.derives, v.span(i, i + 1), out);
@@ -263,7 +353,9 @@ impl<'a> State<'a> {
     ) using alloc: Alloc<'_> {
         let spelling = v.at(name);
         let key = (parent, blaze_hash::fnv1a_64(spelling.as_bytes()));
-        let facts = self.types.entry(key).or_insert(TypeFacts { name: v.span(name, name), seen: 0 });
+        let facts = with alloc = self.types.allocator() {
+            self.types.columns_mut().entry(key).or_insert(TypeFacts { name: v.span(name, name), seen: 0 })
+        };
         if facts.name.of(v.text) != spelling {
             return;
         }
@@ -344,10 +436,8 @@ impl<'a> State<'a> {
         if facts != 0 {
             self.record(v, parent, name, facts, v.span(i, name), out);
         }
-        if let Some(kind) = kind
-            && self.active & IMPL_BODIES != 0 && self.implementation.is_none()
-        {
-            self.implementation = Some(ImplBody {
+        if self.active & IMPL_BODIES != 0 && self.implementation.is_none() {
+            self.implementation = kind.map(|kind| ImplBody {
                 open, end, kind, name, parent, fmt: None, visit_str: false, visit_string: None,
             });
         }
@@ -356,8 +446,10 @@ impl<'a> State<'a> {
     fn impl_token(&mut self, v: Tokens<'_>, i: usize, scope: usize, out: &mut Vec<SyntaxFinding>) using alloc: Alloc<'_> {
         let Some(body) = &mut self.implementation else { return };
         if i == body.end {
-            if let Some(range) = body.visit_string && !body.visit_str {
-                emit(out, Check::SerdeVisitor, range);
+            if !body.visit_str {
+                if let Some(range) = body.visit_string {
+                    emit(out, Check::SerdeVisitor, range);
+                }
             }
             self.implementation = None;
             return;
@@ -376,21 +468,21 @@ impl<'a> State<'a> {
                         self.record(v, parent, name, TO_STRING, range, out);
                     }
                 }
-                _ => {}
+                ImplKind::Display | ImplKind::Debug | ImplKind::Inherent => {}
             }
         }
-        if self.active & FORMAT_CHECKS != 0
-            && let Some(body) = &self.implementation
-            && let Some(fmt) = body.fmt
-            && i > fmt && scope != body.open && v.is(i, "!")
-        {
-            format_macro(v, i, body.kind, self.active, out);
+        if self.active & FORMAT_CHECKS != 0 && v.is(i, "!") {
+            let Some(body) = &self.implementation else { return };
+            if scope != body.open && body.fmt.is_some_and(|fmt| i > fmt) {
+                format_macro(v, i, body.kind, self.active, out);
+            }
         }
     }
 }
 
 fn emit(out: &mut Vec<SyntaxFinding>, check: Check, range: Span) using alloc: Alloc<'_> {
-    out.push(SyntaxFinding { lint: IDS[check as usize], range });
+    let id = usize::from(core::intrinsics::discriminant_value(&check));
+    out.push(SyntaxFinding { lint: IDS[id], range });
 }
 
 fn impl_path<'t>(v: Tokens<'t>, first: usize) -> Option<(&'t str, &'t str, usize)> {
@@ -442,9 +534,9 @@ fn unportable_discriminant(v: Tokens<'_>, i: usize, repr: Repr) -> Option<Span> 
     let magnitude = small_uint(v, value)?;
     let portable = match repr {
         Repr::Isize if negative => magnitude <= 1u128 << 31,
-        Repr::Isize => magnitude <= i32::MAX as u128,
-        Repr::Usize if !negative => magnitude <= u32::MAX as u128,
-        _ => true,
+        Repr::Isize => magnitude < (1u128 << 31),
+        Repr::Usize if !negative => magnitude <= u128::from(u32::MAX),
+        Repr::Usize | Repr::Fixed => true,
     };
     (!portable).then(|| v.span(variant, value))
 }
@@ -474,7 +566,7 @@ fn format_macro(v: Tokens<'_>, i: usize, kind: ImplKind, active: u128, out: &mut
     let recursive = match kind {
         ImplKind::Display => ("\"{}\"", "\"{self}\""),
         ImplKind::Debug => ("\"{:?}\"", "\"{self:?}\""),
-        _ => return,
+        ImplKind::Inherent | ImplKind::Visitor => return,
     };
     if v.is(format, recursive.0) && v.is(format + 1, ",")
         && v.is(format + 2, "self") && end == format + 3
@@ -598,13 +690,14 @@ fn invisible_characters(v: Tokens<'_>, i: usize) -> Option<Span> {
     }
     let offset = text.find(['\u{00ad}', '\u{200b}', '\u{2060}', '\u{feff}'])?;
     let mut span = v.span(i, i);
-    span.start += offset as u32;
-    span.end = span.start + text[offset..].chars().next()?.len_utf8() as u32;
+    span.start += crate::low_u32(offset);
+    span.end = span.start + crate::low_u32(text[offset..].chars().next()?.len_utf8());
     Some(span)
 }
 
 fn expr_boundary(v: Tokens<'_>, i: usize) -> bool {
     matches!(v.prev(i), "" | "=" | "(" | "[" | "{" | ";" | "," | "return" | "if")
+        || i.checked_sub(2).is_some_and(|arrow| v.pair(arrow, "=", ">"))
 }
 
 fn expr_end(v: Tokens<'_>, i: usize) -> bool {
@@ -617,7 +710,7 @@ fn opens(v: Tokens<'_>, i: usize, delim: &str) -> Option<usize> {
 
 fn open_of(v: Tokens<'_>, close: usize) -> Option<usize> {
     let open = *v.links.get(close)?;
-    (open != NO_MATCH_POS && (open as usize) < close).then_some(open as usize)
+    (open != NO_MATCH_POS && crate::index(open) < close).then_some(crate::index(open))
 }
 
 // An absolute ::core/::std prefix excludes paths through arbitrary local modules.
@@ -676,16 +769,38 @@ fn primitive_integer(name: &str) -> bool {
 
 fn uninit_assumed_init(v: Tokens<'_>, i: usize) -> Option<Span> {
     let root = std_item(v, i, "mem")?;
-    let ty = i + 12;
-    if !v.pair(i + 1, ":", ":") || !v.is(i + 3, "<")
-        || std_item(v, ty, "primitive")? != i + 6
-        || !(primitive_integer(v.at(ty)) || matches!(v.at(ty), "bool" | "char" | "f32" | "f64"))
-        || !v.is(ty + 1, ">") || !v.pair(ty + 2, ":", ":")
-        || !v.is(ty + 4, "uninit") || !v.is(ty + 5, "(") || !v.is(ty + 6, ")")
+    if !v.pair(i + 1, ":", ":") || !v.is(i + 3, "<") {
+        return None;
+    }
+    // References require initialization regardless of the pointee. For a named
+    // primitive require a fully qualified path to exclude shadowing.
+    let ty = if v.is(i + 4, "&") {
+        let after_lifetime = i + 5 + usize::from(v.is_kind(i + 5, K::Life));
+        let pointee = after_lifetime + usize::from(v.is(after_lifetime, "mut"));
+        if !v.ident(pointee) {
+            return None;
+        }
+        pointee
+    } else {
+        let primitive = i + 12;
+        if std_item(v, primitive, "primitive")? != i + 6
+            || !(primitive_integer(v.at(primitive)) || matches!(v.at(primitive), "bool" | "char" | "f32" | "f64"))
+        {
+            return None;
+        }
+        primitive
+    };
+    let close = ty + 1 + usize::from(v.is(ty + 1, ","));
+    if !v.is(close, ">") || !v.pair(close + 1, ":", ":")
+        || !v.is(close + 3, "uninit") || !v.is(close + 4, "(") || !v.is(close + 5, ")")
     {
         return None;
     }
-    let end = method_end(v, ty + 7, "assume_init")?;
+    let method = v.at(close + 7);
+    if !matches!(method, "assume_init" | "assume_init_read" | "assume_init_ref" | "assume_init_mut") {
+        return None;
+    }
+    let end = method_end(v, close + 6, method)?;
     Some(v.span(root - 2, end))
 }
 
@@ -811,8 +926,8 @@ fn possible_missing_comma(v: Tokens<'_>, i: usize) -> Option<Span> {
     {
         return None;
     }
-    let opening_gap = v.text.get(v.toks[i].end as usize..v.toks[i + 1].start as usize)?;
-    let binary_gap = v.text.get(v.toks[i + 1].end as usize..v.toks[i + 2].start as usize)?;
+    let opening_gap = v.text.get(crate::index(v.toks[i].end)..crate::index(v.toks[i + 1].start))?;
+    let binary_gap = v.text.get(crate::index(v.toks[i + 1].end)..crate::index(v.toks[i + 2].start))?;
     // Equal short, newline-prefixed indent gaps prove the operator appears at
     // the same column as the preceding element.
     (opening_gap.len() <= 17 && opening_gap.starts_with('\n')
@@ -919,7 +1034,12 @@ fn mut_from_ref(v: Tokens<'_>, i: usize) -> Option<Span> {
 }
 
 fn match_str_case_mismatch(v: Tokens<'_>, i: usize) -> Option<Span> {
-    let recv = i + 1;
+    // The literal and the two zero-argument calls occupy exactly nine tokens.
+    let operator = v.match_operator(i);
+    let recv = match operator {
+        Some(op) => op.checked_sub(9)?,
+        None => i + 1,
+    };
     let first = recv + 1;
     let method = v.at(first + 1);
     if !v.is_kind(recv, K::Lit) || !v.at(recv).starts_with('"')
@@ -929,8 +1049,9 @@ fn match_str_case_mismatch(v: Tokens<'_>, i: usize) -> Option<Span> {
         return None;
     }
     let end = method_end(v, first + 4, "as_str")?;
-    let pat = end + 2;
-    if end != first + 7 || !v.is(end + 1, "{")
+    let open = if operator.is_some() { i + 1 } else { end + 1 };
+    let pat = open + 1;
+    if end != first + 7 || !v.is(open, "{")
         || !v.is_kind(pat, K::Lit) || !v.at(pat).starts_with('"') || !v.pair(pat + 1, "=", ">")
     {
         return None;

@@ -43,8 +43,7 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    // The external scope driver owns this allocator-typed output buffer.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -55,15 +54,15 @@ impl Par for Bodies {
 
 /// `up`'s one surface body `f`, solved under `Bodies` from `text`: its record.
 fn f_scope(text: &'static str, alloc: Alloc<'static>) -> &'static BodyScope<'static> {
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
-    let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest("2021"), "a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/up/src/main.rs".to_string(), text.to_string())].into_boxed_slice());
     let up: &'static UserCrate<'static> = Box::leak(Box::new(UserCrate { name: "up", dir: "/up/", root: "/up/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(up, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
-    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
+    let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(crate::must_ok(u32::try_from(i), "few crates")));
     let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let bump = blaze_own::testing::bump();
     let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, &inputs.texts, &Bodies, bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"))));

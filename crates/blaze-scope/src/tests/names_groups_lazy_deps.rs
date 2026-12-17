@@ -127,7 +127,7 @@ fn names_on_demand_across_crates_solve_the_closure_of_what_the_root_reads() {
     // (a solve that walked again would count here: `NamesPart::TreeAgain`).
     std::println!("NAMES ON DEMAND dep: {} one-group solves, {} walks", lazy.one_group_solves[0], lazy.walks[0]);
     assert_eq!(lazy.walks[0], 1, "dep was walked more than once: a one-group solve did not take the tree record");
-    assert!(lazy.trees[0].is_some_and(|t| t == dep.tree_record), "the tree record the driver kept is not the whole solve's");
+    assert!(lazy.trees[0].map_or(false, |t| t == dep.tree_record), "the tree record the driver kept is not the whole solve's");
     let by_first: BTreeMap<ItemKey, &crate::NameGroup<'_>> = dep.groups.iter().map(|g| (g.members[0], g)).collect();
     for g in got.groups.iter() {
         let w = by_first[&g.members[0]];

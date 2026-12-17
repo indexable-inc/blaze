@@ -37,8 +37,7 @@
 
 mod future;
 mod prelude;
-use future::*;
-use prelude::*;
+use future::{Context, Future, Pin, Poll};
 
 /// Pending `left` more times, then ready with `value`.
 struct Twice {

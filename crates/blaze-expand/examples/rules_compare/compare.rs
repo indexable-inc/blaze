@@ -5,11 +5,42 @@
 //! baselines are mbe's output, so the engine is still compared with the one it replaced.
 //! Shared by `tests/rules_diff.rs` and the `rules_core` example.
 
+#[track_caller]
+pub fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
+pub fn wide(index: u32) -> usize {
+    ok(usize::try_from(index))
+}
+
+/// Convert benchmark counters without rounding either 32-bit half.
+pub fn count<T: TryInto<u64>>(value: T) -> f64
+where
+    T::Error: fmt::Debug,
+{
+    let n: u64 = ok(value.try_into());
+    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+    let high = u32::from_le_bytes([e, f, g, h]);
+    let low = u32::from_le_bytes([a, b, c, d]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
 use std::fmt;
 
 use blaze_expand::{
     Ctx, Diagnostic, ExpandError, Expanded, Expansion, Mark, Text, TokenStream,
 };
+
+#[test]
+fn benchmark_counts_round_only_at_the_final_sum() {
+    assert_eq!(count(wide(u32::MAX)), 4_294_967_295.0);
+    assert_eq!(count((1_u64 << 32) + 1), 4_294_967_297.0);
+    assert_eq!(count((1_u64 << 53) + 1), 9_007_199_254_740_992.0);
+}
 
 /// The first place two expansions differ: `then` the expected, `now` the one checked.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -71,7 +102,16 @@ pub fn diagnostic(exp: &Expansion<'_>, d: &Diagnostic) -> String {
         ),
         Diagnostic::Binding { message, at } => format!("binding at {at:?}: {}", text(exp, message)),
         Diagnostic::BadDefinition { message } => format!("bad definition: {}", text(exp, message)),
-        other => format!("{other:?}"),
+        Diagnostic::LeftoverTokens { .. }
+        | Diagnostic::LimitExceeded
+        | Diagnostic::UnexpectedToken { .. }
+        | Diagnostic::CompileError { .. }
+        | Diagnostic::EnvNotDefined { .. }
+        | Diagnostic::Include { .. }
+        | Diagnostic::Derive { .. }
+        | Diagnostic::Builtin { .. }
+        | Diagnostic::ProcMacro { .. }
+        | Diagnostic::ProcMacroPanicked { .. } => format!("{d:?}"),
     }
 }
 
@@ -91,7 +131,12 @@ pub fn compare(
     let (a, b) = match (then, now) {
         (Ok(Expanded::Expansion(a)), Ok(Expanded::Expansion(b))) => (a, b),
         (Err(a), Err(b)) if a == b => return None,
-        _ => return Some(Difference::Outcome { then: outcome(then), now: outcome(now) }),
+        (Err(_), Err(_) | Ok(_))
+        | (Ok(_), Err(_))
+        | (Ok(Expanded::NeedsExpanded(_)), Ok(_))
+        | (Ok(Expanded::Expansion(_)), Ok(Expanded::NeedsExpanded(_))) => {
+            return Some(Difference::Outcome { then: outcome(then), now: outcome(now) });
+        }
     };
     let words = |exp: &Expansion<'_>| {
         exp.diagnostics.iter().map(|d| diagnostic(exp, d)).collect::<Vec<_>>().join("; ")
@@ -139,7 +184,7 @@ pub fn render(result: &Result<Expanded<'_>, ExpandError>) -> String {
     use std::fmt::Write as _;
     let exp = match result {
         Ok(Expanded::Expansion(exp)) => exp,
-        other => return format!("{}\n", outcome(other)),
+        Ok(Expanded::NeedsExpanded(_)) | Err(_) => return format!("{}\n", outcome(result)),
     };
     let mut out = String::new();
     for d in exp.diagnostics.iter() {

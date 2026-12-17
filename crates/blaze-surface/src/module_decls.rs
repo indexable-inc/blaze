@@ -12,23 +12,22 @@
 //! and the path columns are laid out in the record's own order as it is written.
 
 use core::fmt;
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
-use crate::scratch::ScratchVec;
+use crate::scratch::scoped_vec;
 
 use crate::column::{
-    Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count, finish_with,
+    Column, NONE, RecordBytes, Strings, Text, at_of_record, check_text, count, finish_with,
     key_of_word, key_word, text_of, wide,
 };
 use crate::error::BuildError;
 use crate::kind::{
     CallRole, CallShape, Def, DefKind, DefKindTag, MacroShapes, Namespace, Range, WrittenVis,
-    WrittenVisTag, byte_enum,
+    WrittenVisTag, check_byte_enum,
 };
 use crate::path::{
     ExternTarget, MacroUse, MacroUseTag, NameListView, Path, PathRow, PathTable, PathView, Paths,
@@ -131,6 +130,9 @@ unsafe impl<N: Portable> Portable for ModuleInfo<N> {}
 /// `cfg` already decided: an item `cfg`'d out is not here), or one macro call's expansion.
 /// [`DeclsBuilder::write`] writes it as a [`ModuleDecls`] record and [`DeclsBuilder::from`]
 /// reads it back, equal.
+///
+/// Use one live allocator for growth and teardown of all fields, including
+/// visibility paths, use paths, macro calls and extern macro allowlists.
 #[blaze::linear]
 #[derive(PartialEq, Debug)]
 pub struct DeclsBuilder<N> {
@@ -183,19 +185,135 @@ impl<N> DeclsBuilder<N> {
     }
 }
 
-byte_enum! {
-    /// [`UseForm`]'s byte in a record.
-    pub(crate) enum UseTag, refused as "a byte that is no use form" {
-        Named = 0 => "named",
-        Glob = 1 => "glob",
+/// [`UseForm`]'s byte in a record.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum UseTag {
+    Named = 0,
+    Glob = 1,
+}
+
+impl UseTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 2] = [Self::Named, Self::Glob];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Named),
+            1 => Some(Self::Glob),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Named => 0,
+            Self::Glob => 1,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Named => "named",
+            Self::Glob => "glob",
+        }
     }
 }
 
-byte_enum! {
-    /// [`ExternTarget`]'s byte in a record.
-    pub(crate) enum ExternTargetTag, refused as "a byte that is no extern crate target" {
-        Dep = 0 => "dependency",
-        SelfCrate = 1 => "self",
+impl fmt::Display for UseTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for UseTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for UseTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("UseTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Named"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Glob"),
+        blaze_format::Part::U64(1),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no use form")
+    }
+}
+
+/// [`ExternTarget`]'s byte in a record.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum ExternTargetTag {
+    Dep = 0,
+    SelfCrate = 1,
+}
+
+impl ExternTargetTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 2] = [Self::Dep, Self::SelfCrate];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Dep),
+            1 => Some(Self::SelfCrate),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Dep => 0,
+            Self::SelfCrate => 1,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Dep => "dependency",
+            Self::SelfCrate => "self",
+        }
+    }
+}
+
+impl fmt::Display for ExternTargetTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for ExternTargetTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for ExternTargetTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("ExternTargetTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Dep"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("SelfCrate"),
+        blaze_format::Part::U64(1),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no extern crate target")
     }
 }
 
@@ -302,20 +420,25 @@ blaze_format::record! {
     }
 }
 
+type ModuleDeclsRootOffsets = crate::RecordOffsets<
+    ModuleDeclsRoot, { blaze_format::declared::Reflected::<ModuleDeclsRoot>::COUNT },
+>;
+
 const TABLE: &str = "ModuleDecls";
 
 /// No text: what a row holds where its value has none, so two builders write equal bytes.
 pub(crate) const NO_TEXT: Text = Text { at: 0, len: 0 };
 
 /// A written visibility as a row holds it: its byte and its path's row, [`NONE`] for none.
-pub(crate) fn vis_row<N: AsRef<str>>(
+pub(crate) fn vis_row<'id, N: AsRef<str>>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
     vis: &WrittenVis<Path<N>>,
-    paths: &mut PathTable<'_>,
+    paths: &mut PathTable<'id>,
     strings: &mut Strings<'_>,
     table: &'static str,
 ) -> Result<(WrittenVisTag, u32), BuildError> {
     let (tag, path) = vis.as_ref().split();
-    Ok((tag, paths.push_opt(path, strings, table)?))
+    Ok((tag, paths.push_opt(cx, path, strings, table)?))
 }
 
 /// Whether a row's visibility names a path exactly when its byte has one.
@@ -362,36 +485,36 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
         info: &ModuleInfo<N>,
         alloc: Alloc<'b>,
     ) -> Result<RecordBytes<'b>, BuildError> {
-        with alloc = alloc {
-            self.write_record(module, info)
-        }
+        BrandedAlloc::scope(alloc, |cx| self.write_record(module, info, cx))
     }
 
     fn write_record<'b>(
         &self,
         module: ItemKey,
         info: &ModuleInfo<N>,
-    ) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
+        cx: &BrandedAlloc<'_, Alloc<'b>>,
+    ) -> Result<RecordBytes<'b>, BuildError> {
+        let alloc = *cx.alloc();
         let mut strings = Strings::new_in(alloc);
-        let mut paths = PathTable::new_in(alloc);
+        let mut paths = PathTable::new_in(cx);
         let name = text_or_none(info.name.as_ref(), &mut strings)?;
 
-        let mut items = ScratchVec::with_capacity_in(self.items.len(), alloc);
+        let mut items = scoped_vec(cx, self.items.len());
         for it in self.items.iter() {
             let name = strings.push(it.name.as_ref(), TABLE)?;
-            let (vis, vis_path) = vis_row(&it.vis, &mut paths, &mut strings, TABLE)?;
+            let (vis, vis_path) = vis_row(cx, &it.vis, &mut paths, &mut strings, TABLE)?;
             let (kind, shapes) = it.def.kind.to_record();
-            items.push(ItemRow { name, vis_path, key: it.def.key.0, ns: it.ns, kind, shapes, vis });
+            items.push(cx, ItemRow { name, vis_path, key: it.def.key.0, ns: it.ns, kind, shapes, vis });
         }
-        let mut mods = ScratchVec::with_capacity_in(self.mods.len(), alloc);
+        let mut mods = scoped_vec(cx, self.mods.len());
         for m in self.mods.iter() {
             let name = strings.push(m.name.as_ref(), TABLE)?;
-            let (vis, vis_path) = vis_row(&m.vis, &mut paths, &mut strings, TABLE)?;
-            mods.push(ModRow { name, vis_path, pos: m.pos, module: m.module.0, vis, macro_use: m.macro_use, pad: 0 });
+            let (vis, vis_path) = vis_row(cx, &m.vis, &mut paths, &mut strings, TABLE)?;
+            mods.push(cx, ModRow { name, vis_path, pos: m.pos, module: m.module.0, vis, macro_use: m.macro_use, pad: 0 });
         }
-        let mut uses = ScratchVec::with_capacity_in(self.uses.len(), alloc);
+        let mut uses = scoped_vec(cx, self.uses.len());
         for u in self.uses.iter() {
-            let path = paths.push(&u.path, &mut strings, TABLE)?;
+            let path = paths.push(cx, &u.path, &mut strings, TABLE)?;
             let (form, rename_tag, rename, types_only) = match u.leaf {
                 UseForm::Glob => (UseTag::Glob, RenameTag::Same, NO_TEXT, false),
                 UseForm::Named { ref rename, types_only } => {
@@ -399,11 +522,11 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
                     (UseTag::Named, tag, text_or_none(name, &mut strings)?, types_only)
                 }
             };
-            let (vis, vis_path) = vis_row(&u.vis, &mut paths, &mut strings, TABLE)?;
-            uses.push(UseRow { rename, path, vis_path, pos: u.pos, form, rename_tag, types_only, vis });
+            let (vis, vis_path) = vis_row(cx, &u.vis, &mut paths, &mut strings, TABLE)?;
+            uses.push(cx, UseRow { rename, path, vis_path, pos: u.pos, form, rename_tag, types_only, vis });
         }
-        let mut externs = ScratchVec::with_capacity_in(self.extern_crates.len(), alloc);
-        let mut macro_use_names = ScratchVec::new_in(alloc);
+        let mut externs = scoped_vec(cx, self.extern_crates.len());
+        let mut macro_use_names = scoped_vec(cx, 0);
         for ec in self.extern_crates.iter() {
             let (target_tag, target) = match &ec.target {
                 ExternTarget::Dep(name) => (ExternTargetTag::Dep, strings.push(name.as_ref(), TABLE)?),
@@ -411,20 +534,20 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
             };
             let (rename_tag, name) = ec.rename.as_ref().split();
             let rename = text_or_none(name, &mut strings)?;
-            let (vis, vis_path) = vis_row(&ec.vis, &mut paths, &mut strings, TABLE)?;
+            let (vis, vis_path) = vis_row(cx, &ec.vis, &mut paths, &mut strings, TABLE)?;
             let (macro_use, range) = match &ec.macro_use {
                 MacroUse::None => (MacroUseTag::None, Range::new(0, 0)),
                 MacroUse::All => (MacroUseTag::All, Range::new(0, 0)),
                 MacroUse::Only(names) => {
                     let start = count(macro_use_names.len(), TABLE)?;
                     for name in names.iter() {
-                        macro_use_names.push(strings.push(name.as_ref(), TABLE)?);
+                        macro_use_names.push(cx, strings.push(name.as_ref(), TABLE)?);
                     }
                     let end = count(macro_use_names.len(), TABLE)?;
                     (MacroUseTag::Only, Range::new(start, end))
                 }
             };
-            externs.push(ExternCrateRow {
+            externs.push(cx, ExternCrateRow {
                 target,
                 rename,
                 vis_path,
@@ -436,20 +559,20 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
                 macro_use,
             });
         }
-        let mut rules = ScratchVec::with_capacity_in(self.macro_rules.len(), alloc);
+        let mut rules = scoped_vec(cx, self.macro_rules.len());
         for mr in self.macro_rules.iter() {
             let name = strings.push(mr.name.as_ref(), TABLE)?;
-            rules.push(RulesRow { name, pos: mr.pos, def: mr.def.0, export: mr.export, shapes: mr.shapes, pad2: 0 });
+            rules.push(cx, RulesRow { name, pos: mr.pos, def: mr.def.0, export: mr.export, shapes: mr.shapes, pad2: 0 });
         }
-        let mut calls = ScratchVec::with_capacity_in(self.calls.len(), alloc);
+        let mut calls = scoped_vec(cx, self.calls.len());
         for c in self.calls.iter() {
-            let path = paths.push(&c.path, &mut strings, TABLE)?;
+            let path = paths.push(cx, &c.path, &mut strings, TABLE)?;
             let item = match c.item {
                 Some(NONE) => return Err(BuildError::BadIndex { table: "ModuleDecls calls", index: NONE }),
                 Some(item) => item,
                 None => NONE,
             };
-            calls.push(CallRow { path, pos: c.pos, item, call: c.call.0, kind: c.kind, role: c.role, pad2: 0 });
+            calls.push(cx, CallRow { path, pos: c.pos, item, call: c.call.0, kind: c.kind, role: c.role, pad2: 0 });
         }
 
         let mut out = Writer::new(WriterOpts { schema: <ModuleDeclsRoot as Record>::SCHEMA, alloc: alloc, capacity: None });
@@ -463,21 +586,21 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
         let path_rows = Column::push(&mut out, &paths.rows);
         let segments = Column::push(&mut out, &paths.segments);
         let macro_use_names = Column::push(&mut out, &macro_use_names);
-        Ok(finish_with(out, |at| ModuleDeclsRoot {
+        finish_with(out, "ModuleDeclsRoot", |at| Ok(ModuleDeclsRoot {
             module: module.0,
             krate: info.krate.0,
             parent: key_word(info.parent),
             name,
-            items: items.slice(at, offset_of!(ModuleDeclsRoot, items)),
-            mods: mods.slice(at, offset_of!(ModuleDeclsRoot, mods)),
-            uses: uses.slice(at, offset_of!(ModuleDeclsRoot, uses)),
-            externs: externs.slice(at, offset_of!(ModuleDeclsRoot, externs)),
-            rules: rules.slice(at, offset_of!(ModuleDeclsRoot, rules)),
-            calls: calls.slice(at, offset_of!(ModuleDeclsRoot, calls)),
-            paths: path_rows.slice(at, offset_of!(ModuleDeclsRoot, paths)),
-            segments: segments.slice(at, offset_of!(ModuleDeclsRoot, segments)),
-            macro_use_names: macro_use_names.slice(at, offset_of!(ModuleDeclsRoot, macro_use_names)),
-            strings: text.slice(at, offset_of!(ModuleDeclsRoot, strings)),
+            items: items.try_slice(at, const { ModuleDeclsRootOffsets::field("items") })?,
+            mods: mods.try_slice(at, const { ModuleDeclsRootOffsets::field("mods") })?,
+            uses: uses.try_slice(at, const { ModuleDeclsRootOffsets::field("uses") })?,
+            externs: externs.try_slice(at, const { ModuleDeclsRootOffsets::field("externs") })?,
+            rules: rules.try_slice(at, const { ModuleDeclsRootOffsets::field("rules") })?,
+            calls: calls.try_slice(at, const { ModuleDeclsRootOffsets::field("calls") })?,
+            paths: path_rows.try_slice(at, const { ModuleDeclsRootOffsets::field("paths") })?,
+            segments: segments.try_slice(at, const { ModuleDeclsRootOffsets::field("segments") })?,
+            macro_use_names: macro_use_names.try_slice(at, const { ModuleDeclsRootOffsets::field("macro_use_names") })?,
+            strings: text.try_slice(at, const { ModuleDeclsRootOffsets::field("strings") })?,
             has_name: info.name.is_some(),
             no_implicit_prelude: info.no_implicit_prelude,
             pad: 0,

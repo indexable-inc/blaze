@@ -13,7 +13,10 @@
 //! A child of main.rs's tests: its helpers are theirs, and engine_check_tests.rs's are named from
 //! there. Every fixture text is a `&'static str` (made by `concat!`), so no line here allocates.
 
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, MANIFEST, Path, Phases, SHELF_CFG, SimWorld, TASK_FRAME, engine_check,
+    graph, stdout, toolchain, write,
+};
 
 use super::engine_check_tests::{entries, engine_opts, opts};
 use blaze_engine::Stage;
@@ -90,14 +93,14 @@ pub(super) fn entered_existing(checked: &engine_check::Checked, stage: Stage) ->
 
 /// The printed finding lines (`error[..]`, `warning[..]`: each holds its file, line and column).
 pub(super) fn findings(lines: &[std::string::String]) -> impl Iterator<Item = &str> {
-    lines.iter().map(std::string::String::as_str).filter(|line| line.contains("error[") || line.contains("warning["))
+    lines.iter().map(|line| line.as_str()).filter(|line| line.contains("error[") || line.contains("warning["))
 }
 
 /// The printed answer lines: [`findings`] and each body's `note:` line. A body's note is compared
 /// as printed, never by `Checked::bodies`, which holds only the notes of the bodies checked IN
 /// THAT request (a certificate's is empty while it prints every standing note: run 213126-RX5).
 fn answer_lines(lines: &[std::string::String]) -> impl Iterator<Item = &str> {
-    lines.iter().map(std::string::String::as_str).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:"))
+    lines.iter().map(|line| line.as_str()).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:"))
 }
 
 /// How many times `line` is among `lines`' [`answer_lines`].
@@ -269,56 +272,69 @@ pub(super) const C_MANIFEST: &str ="[package]\nname = \"c\"\nversion = \"0.1.0\"
 /// [`C_MANIFEST`] re-formatted (R15): the same keys and values, other whitespace.
 const C_MANIFEST_REFORMATTED: &str = "[package]\nname    = \"c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\n[dependencies]\nb = {path=\"../b\"}\n";
 
-/// `a/src/lib.rs` with its slots: what is above `base`, `base`'s body, `twice`'s parameter
-/// type, `pick`'s body, an item added after `pick`, the first test's body, and a tail.
-macro_rules! a_lib {
-    ($above_base:literal, $base_body:literal, $twice_param:literal, $pick_body:literal, $added:literal, $test_body:literal, $tail:literal) => {
-        concat!(
-            "pub mod shapes;\n\n",
-            $above_base,
-            "pub fn base() -> u32 {\n",
-            $base_body,
-            "}\n\npub fn twice(_x: ",
-            $twice_param,
-            ") -> u32 {\n    14\n}\n\npub fn pick<T>(x: T) -> T {\n",
-            $pick_body,
-            "}\n\n",
-            $added,
-            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn base_is_seven() {\n",
-            $test_body,
-            "    }\n\n    #[test]\n    fn twice_is_fourteen() {\n        let _y: u32 = super::twice(2);\n    }\n}\n",
-            $tail
-        )
-    };
+const BASE_BODY: &str = "    7\n";
+pub(super) const A_LIB: &str = "pub mod shapes;\n\npub fn base() -> u32 {\n    7\n}\n\npub fn twice(_x: u32) -> u32 {\n    14\n}\n\npub fn pick<T>(x: T) -> T {\n    x\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn base_is_seven() {\n        let _x: u32 = super::base();\n    }\n\n    #[test]\n    fn twice_is_fourteen() {\n        let _y: u32 = super::twice(2);\n    }\n}\n";
+
+/// R2: a comment inside `base`'s body.
+fn a_lib_comment() -> std::string::String {
+    A_LIB.replacen(BASE_BODY, "    // the base is seven\n    7\n", 1)
 }
 
-const BASE_BODY: &str = "    7\n";
-pub(super) const A_LIB: &str = a_lib!("", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "");
-/// R2: a comment inside `base`'s body.
-const A_LIB_COMMENT: &str = a_lib!("", "    // the base is seven\n    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "");
 /// R3: [`A_LIB`] with one wrong body at its end (one type error, whose line R3 moves).
-pub(super) const A_LIB_WRONG: &str = a_lib!("", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "\npub fn wrong() -> u32 {\n    true\n}\n");
-/// R3: [`A_LIB_WRONG`] with a blank line above `base`: every later item's line moves by one.
-const A_LIB_WRONG_BLANK: &str = a_lib!("\n", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "\npub fn wrong() -> u32 {\n    true\n}\n");
-/// Keys from tokens (engine_token_keys_tests.rs): [`A_LIB_WRONG`] with a comment line inside
+pub(super) fn a_lib_wrong() -> std::string::String {
+    [A_LIB, "\npub fn wrong() -> u32 {\n    true\n}\n"].concat()
+}
+
+/// R3: [`a_lib_wrong`] with a blank line above `base`: every later item's line moves by one.
+fn a_lib_wrong_blank() -> std::string::String {
+    a_lib_wrong().replacen("pub fn base", "\npub fn base", 1)
+}
+
+/// Keys from tokens (engine_token_keys_tests.rs): [`a_lib_wrong`] with a comment line inside
 /// `wrong`, above its one error: the body's key stands and the error's line moves by one.
-pub(super) const A_LIB_WRONG_INSIDE: &str = a_lib!("", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "\npub fn wrong() -> u32 {\n    // the error is below\n    true\n}\n");
+pub(super) fn a_lib_wrong_inside() -> std::string::String {
+    a_lib_wrong().replacen("    true", "    // the error is below\n    true", 1)
+}
+
 /// Keys from tokens: `base`'s doc comment added (a doc is a token: `base` and its readers).
-pub(super) const A_LIB_DOC: &str = a_lib!("/// The base.\n", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "");
+pub(super) fn a_lib_doc() -> std::string::String {
+    A_LIB.replacen("pub fn base", "/// The base.\npub fn base", 1)
+}
+
 /// Keys from tokens: a fn added above `base`: no existing key moves.
-pub(super) const A_LIB_ABOVE: &str = a_lib!("pub fn above() -> u32 {\n    3\n}\n\n", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "");
+pub(super) fn a_lib_above() -> std::string::String {
+    A_LIB.replacen("pub fn base", "pub fn above() -> u32 {\n    3\n}\n\npub fn base", 1)
+}
+
 /// R5, R12: a literal of `base`'s body changed.
-const A_LIB_LITERAL: &str = a_lib!("", "    8\n", "u32", "    x\n", "", "        let _x: u32 = super::base();\n", "");
+fn a_lib_literal() -> std::string::String {
+    A_LIB.replacen(BASE_BODY, "    8\n", 1)
+}
+
 /// R6: a private fn added.
-const A_LIB_PRIVATE: &str = a_lib!("", "    7\n", "u32", "    x\n", "fn helper() -> u32 {\n    5\n}\n\n", "        let _x: u32 = super::base();\n", "");
+fn a_lib_private() -> std::string::String {
+    A_LIB.replacen("#[cfg(test)]", "fn helper() -> u32 {\n    5\n}\n\n#[cfg(test)]", 1)
+}
+
 /// R7: `twice`'s parameter type changed (its callers' literal `3` and `2` still fit).
-const A_LIB_PARAM: &str = a_lib!("", "    7\n", "u16", "    x\n", "", "        let _x: u32 = super::base();\n", "");
+fn a_lib_param() -> std::string::String {
+    A_LIB.replacen("twice(_x: u32)", "twice(_x: u16)", 1)
+}
+
 /// R8: a pub fn added that nothing uses.
-const A_LIB_PUB: &str = a_lib!("", "    7\n", "u32", "    x\n", "pub fn spare() -> u32 {\n    9\n}\n\n", "        let _x: u32 = super::base();\n", "");
+fn a_lib_pub() -> std::string::String {
+    A_LIB.replacen("#[cfg(test)]", "pub fn spare() -> u32 {\n    9\n}\n\n#[cfg(test)]", 1)
+}
+
 /// R9: the generic fn's body edited.
-const A_LIB_GENERIC: &str = a_lib!("", "    7\n", "u32", "    let y = x;\n    y\n", "", "        let _x: u32 = super::base();\n", "");
+fn a_lib_generic() -> std::string::String {
+    A_LIB.replacen("    x\n", "    let y = x;\n    y\n", 1)
+}
+
 /// R13: the first `#[cfg(test)]` test's body edited.
-const A_LIB_TEST: &str = a_lib!("", "    7\n", "u32", "    x\n", "", "        let _x: u32 = super::base() + 0;\n", "");
+fn a_lib_test() -> std::string::String {
+    A_LIB.replacen("super::base();", "super::base() + 0;", 1)
+}
 
 pub(super) const A_SHAPES: &str = "pub struct Square {\n    pub side: u32,\n}\n\npub struct Marker {\n    pub tag: u8,\n}\n\npub trait Area {\n    fn area(&self) -> u32;\n}\n\nimpl Area for Square {\n    fn area(&self) -> u32 {\n        self.side * self.side\n    }\n}\n\npub fn unit() -> Square {\n    Square { side: 1 }\n}\n\npub fn scaled(n: u32) -> u32 {\n    n + 1\n}\n";
 /// R4: [`A_SHAPES`] re-indented and re-wrapped: the same tokens in the same order.
@@ -328,34 +344,19 @@ const A_SHAPES_FIELD: &str = "pub struct Square {\n    pub side: u32,\n}\n\npub 
 
 pub(super) const B_LIB: &str ="pub mod wrap;\n\npub fn doubled() -> u32 {\n    a::twice(3)\n}\n\npub fn from_base() -> u32 {\n    a::base() + 1\n}\n\npub fn first<T>(x: T) -> T {\n    a::pick(x)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubled_runs() {\n        let _x: u32 = super::doubled();\n    }\n\n    #[test]\n    fn first_runs() {\n        let _y: u8 = super::first(1u8);\n    }\n}\n";
 
-/// `b/src/wrap.rs` with a tail (R11's impl).
-macro_rules! b_wrap {
-    ($tail:literal) => {
-        concat!(
-            "pub struct Boxed {\n    pub inner: u32,\n}\n\npub trait Measure {\n    fn measure(&self) -> u32;\n}\n\nimpl Measure for Boxed {\n    fn measure(&self) -> u32 {\n        self.inner\n    }\n}\n\npub fn holds(_m: &a::shapes::Marker) -> u32 {\n    3\n}\n\npub fn area_of(s: &a::shapes::Square) -> u32 {\n    a::shapes::Area::area(s)\n}\n",
-            $tail
-        )
-    };
-}
+const B_WRAP: &str = "pub struct Boxed {\n    pub inner: u32,\n}\n\npub trait Measure {\n    fn measure(&self) -> u32;\n}\n\nimpl Measure for Boxed {\n    fn measure(&self) -> u32 {\n        self.inner\n    }\n}\n\npub fn holds(_m: &a::shapes::Marker) -> u32 {\n    3\n}\n\npub fn area_of(s: &a::shapes::Square) -> u32 {\n    a::shapes::Area::area(s)\n}\n";
 
-const B_WRAP: &str = b_wrap!("");
 /// R11: an impl of `Measure` added for a new type no body asks about.
-pub(super) const B_WRAP_IMPL: &str =b_wrap!("\npub struct Fresh;\n\nimpl Measure for Fresh {\n    fn measure(&self) -> u32 {\n        0\n    }\n}\n");
-
-/// `c/src/lib.rs` declaring its second module as `$module`.
-macro_rules! c_lib {
-    ($module:literal) => {
-        concat!(
-            "pub mod ",
-            $module,
-            ";\n\npub fn total() -> u32 {\n    b::doubled() + b::from_base()\n}\n\npub fn one() -> u32 {\n    1\n}\n\npub fn same<T>(x: T) -> T {\n    b::first(x)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn total_runs() {\n        let _x: u32 = super::total();\n    }\n\n    #[test]\n    fn one_runs() {\n        let _y: u32 = super::one();\n    }\n}\n"
-        )
-    };
+pub(super) fn b_wrap_impl() -> std::string::String {
+    [B_WRAP, "\npub struct Fresh;\n\nimpl Measure for Fresh {\n    fn measure(&self) -> u32 {\n        0\n    }\n}\n"].concat()
 }
 
-pub(super) const C_LIB: &str = c_lib!("use_b");
+pub(super) const C_LIB: &str = "pub mod use_b;\n\npub fn total() -> u32 {\n    b::doubled() + b::from_base()\n}\n\npub fn one() -> u32 {\n    1\n}\n\npub fn same<T>(x: T) -> T {\n    b::first(x)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn total_runs() {\n        let _x: u32 = super::total();\n    }\n\n    #[test]\n    fn one_runs() {\n        let _y: u32 = super::one();\n    }\n}\n";
+
 /// R14: the module file moved to `counting.rs`, its `mod` line changed to match.
-const C_LIB_MOVED: &str = c_lib!("counting");
+fn c_lib_moved() -> std::string::String {
+    C_LIB.replacen("pub mod use_b;", "pub mod counting;", 1)
+}
 pub(super) const C_MODULE: &str ="pub struct Count {\n    pub n: u32,\n}\n\npub trait Bump {\n    fn bump(&self) -> u32;\n}\n\nimpl Bump for Count {\n    fn bump(&self) -> u32 {\n        self.n + 1\n    }\n}\n\npub fn start() -> u32 {\n    0\n}\n\npub fn measured() -> u32 {\n    b::wrap::Measure::measure(&b::wrap::Boxed { inner: 2 })\n}\n";
 
 /// The fixture's world, with `a/src/lib.rs` as `a_lib`.
@@ -427,7 +428,7 @@ fn r1_nothing_changed_is_the_certificate() {
 fn r2_a_comment_in_a_body_enters_its_outline_alone() {
     let io = world(A_LIB);
     let _ = cold(&io, "R2");
-    write(&io, "a/src/lib.rs", A_LIB_COMMENT);
+    write(&io, "a/src/lib.rs", &a_lib_comment());
     let now = request(&io, false);
     let row = settle(&io, "R2 a comment inside a fn body", &now, Oracle::Equal);
     // FLOOR (1, 0, 0, 0): a comment is not a token (X4, token-keys.md). Since lane K1 the outline's
@@ -444,11 +445,11 @@ fn r2_a_comment_in_a_body_enters_its_outline_alone() {
 /// the one planted error.
 #[test]
 fn r3_a_blank_line_moves_printed_lines_and_no_body() {
-    let io = world(A_LIB_WRONG);
+    let io = world(&a_lib_wrong());
     let first = cold(&io, "R3");
     let errors_before = findings(&first.lines).filter(|line| line.contains("error[")).count();
     assert_eq!(errors_before, 1, "R3 CONTROL: the cold request prints the planted error once: {:?}", first.lines);
-    write(&io, "a/src/lib.rs", A_LIB_WRONG_BLANK);
+    write(&io, "a/src/lib.rs", &a_lib_wrong_blank());
     let now = request(&io, false);
     let moved = !findings(&first.lines).eq(findings(&now.lines));
     for line in findings(&first.lines) {
@@ -488,7 +489,7 @@ fn r4_a_reformatted_file_enters_no_head_or_body() {
 fn r5_a_literal_edited_enters_its_body_alone() {
     let io = world(A_LIB);
     let _ = cold(&io, "R5");
-    write(&io, "a/src/lib.rs", A_LIB_LITERAL);
+    write(&io, "a/src/lib.rs", &a_lib_literal());
     let now = request(&io, false);
     let base = seen(&io, "R5", "a/src/lib.rs::base");
     let row = settle(&io, "R5 one fn body edited", &now, Oracle::Equal);
@@ -620,7 +621,7 @@ fn r5_a_block_impl_reaches_its_caller_through_names() {
 fn r6_a_private_fn_added_enters_its_head_and_body() {
     let io = world(A_LIB);
     let _ = cold(&io, "R6");
-    write(&io, "a/src/lib.rs", A_LIB_PRIVATE);
+    write(&io, "a/src/lib.rs", &a_lib_private());
     let now = request(&io, false);
     let helper = seen(&io, "R6", "a/src/lib.rs::helper");
     let from_base = seen(&io, "R6", "b/src/lib.rs::from_base");
@@ -650,7 +651,7 @@ fn r6_a_private_fn_added_enters_its_head_and_body() {
 fn r7_a_parameter_type_changed_enters_its_callers() {
     let io = world(A_LIB);
     let _ = cold(&io, "R7");
-    write(&io, "a/src/lib.rs", A_LIB_PARAM);
+    write(&io, "a/src/lib.rs", &a_lib_param());
     let now = request(&io, false);
     let twice = seen(&io, "R7", "a/src/lib.rs::twice");
     let doubled = seen(&io, "R7", "b/src/lib.rs::doubled");
@@ -675,7 +676,7 @@ fn r7_a_parameter_type_changed_enters_its_callers() {
 fn r8_an_unused_pub_fn_added_enters_its_head_and_body() {
     let io = world(A_LIB);
     let _ = cold(&io, "R8");
-    write(&io, "a/src/lib.rs", A_LIB_PUB);
+    write(&io, "a/src/lib.rs", &a_lib_pub());
     let now = request(&io, false);
     let spare = seen(&io, "R8", "a/src/lib.rs::spare");
     let doubled = seen(&io, "R8", "b/src/lib.rs::doubled");
@@ -701,7 +702,7 @@ fn r8_an_unused_pub_fn_added_enters_its_head_and_body() {
 fn r9_a_generic_body_edited_enters_that_body_alone() {
     let io = world(A_LIB);
     let _ = cold(&io, "R9");
-    write(&io, "a/src/lib.rs", A_LIB_GENERIC);
+    write(&io, "a/src/lib.rs", &a_lib_generic());
     let now = request(&io, false);
     let pick = seen(&io, "R9", "a/src/lib.rs::pick");
     let first = seen(&io, "R9", "b/src/lib.rs::first");
@@ -747,7 +748,7 @@ fn r10_a_private_field_added_enters_no_body_that_names_the_type() {
 fn r11_an_unrelated_impl_added_enters_no_existing_body() {
     let io = world(A_LIB);
     let _ = cold(&io, "R11");
-    write(&io, "b/src/wrap.rs", B_WRAP_IMPL);
+    write(&io, "b/src/wrap.rs", &b_wrap_impl());
     let now = request(&io, false);
     let existing = entered_existing(&now.checked, Stage::Bodies);
     let measured = seen(&io, "R11", "c/src/use_b.rs::measured");
@@ -776,7 +777,7 @@ fn r11_an_unrelated_impl_added_enters_no_existing_body() {
 fn r12_switched_away_and_back_makes_no_record() {
     let io = world(A_LIB);
     let _ = cold(&io, "R12");
-    write(&io, "a/src/lib.rs", A_LIB_LITERAL);
+    write(&io, "a/src/lib.rs", &a_lib_literal());
     let away = request(&io, false);
     println!("row R12: away: entered {}, puts {}; {}", away.checked.entered, away.checked.puts, entries(&away.checked));
     write(&io, "a/src/lib.rs", A_LIB);
@@ -796,7 +797,7 @@ fn r12_switched_away_and_back_makes_no_record() {
 fn r13_a_test_body_edited_enters_that_body_alone() {
     let io = world(A_LIB);
     let _ = cold(&io, "R13");
-    write(&io, "a/src/lib.rs", A_LIB_TEST);
+    write(&io, "a/src/lib.rs", &a_lib_test());
     let now = request(&io, false);
     let test = seen(&io, "R13", "a/src/lib.rs::tests::base_is_seven");
     let base = seen(&io, "R13", "a/src/lib.rs::base");
@@ -891,7 +892,7 @@ fn r14_a_moved_file_is_printed() {
     let _ = cold(&io, "R14");
     remove(&io, "c/src/use_b.rs");
     write(&io, "c/src/counting.rs", C_MODULE);
-    write(&io, "c/src/lib.rs", C_LIB_MOVED);
+    write(&io, "c/src/lib.rs", &c_lib_moved());
     let now = request(&io, false);
     let existing = entered_existing(&now.checked, Stage::Bodies);
     let total = seen(&io, "R14", "c/src/lib.rs::total");
@@ -919,15 +920,15 @@ fn r15_a_reformatted_manifest_enters_no_names_or_body() {
 /// base text) and `BASE_BODY` is the body R5 edits. A guard on the fixture, not the engine.
 #[test]
 fn edit_rows_fixture_edits_differ() {
-    for edited in [A_LIB_COMMENT, A_LIB_LITERAL, A_LIB_PRIVATE, A_LIB_PARAM, A_LIB_PUB, A_LIB_GENERIC, A_LIB_TEST] {
+    for edited in [a_lib_comment(), a_lib_literal(), a_lib_private(), a_lib_param(), a_lib_pub(), a_lib_generic(), a_lib_test()] {
         assert_ne!(edited, A_LIB, "an edit of a/src/lib.rs changes its text");
     }
-    assert_ne!(A_LIB_WRONG, A_LIB_WRONG_BLANK);
-    assert!(A_LIB.contains(BASE_BODY) && !A_LIB_LITERAL.contains(BASE_BODY));
+    assert_ne!(a_lib_wrong(), a_lib_wrong_blank());
+    assert!(A_LIB.contains(BASE_BODY) && !a_lib_literal().contains(BASE_BODY));
     assert_ne!(A_SHAPES, A_SHAPES_REFORMATTED);
     assert_ne!(A_SHAPES, A_SHAPES_FIELD);
-    assert_ne!(B_WRAP, B_WRAP_IMPL);
-    assert_ne!(C_LIB, C_LIB_MOVED);
+    assert_ne!(B_WRAP, b_wrap_impl());
+    assert_ne!(C_LIB, c_lib_moved());
     assert_ne!(C_MANIFEST, C_MANIFEST_REFORMATTED);
 }
 

@@ -132,9 +132,11 @@ impl SignatureSuite {
     #[inline]
     const fn rank(self) -> u8 {
         match self {
-            SignatureSuite::Ed25519SlhDsaShake128s => 3,
-            SignatureSuite::Ed25519MlDsa87 => 2,
-            SignatureSuite::Ed25519MlDsa65 => 1,
+            // Hash-based diversity is a separate policy constraint, not a
+            // higher signature strength category.
+            SignatureSuite::Ed25519MlDsa87 => 3,
+            SignatureSuite::Ed25519MlDsa65 => 2,
+            SignatureSuite::Ed25519SlhDsaShake128s => 1,
             SignatureSuite::LegacyEd25519Only
             | SignatureSuite::LegacyEcdsaP256Only
             | SignatureSuite::LegacyRsaPkcs1Sha256
@@ -281,12 +283,9 @@ impl core::error::Error for CryptoError {}
 /// ([`Self::attenuate`]) exist — there is no legacy fallback or downgrade method.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CryptoSuitePolicy {
-    min_kex_rank: u8,
-    min_sig_rank: u8,
-    min_aead_rank: u8,
-    require_cascaded_aead: bool,
-    require_hash_based_sig: bool,
-    require_max_skeptic_kex: bool,
+    // Both presets enforce the baseline. The three extra requirements
+    // always travel together and cannot disagree with a numeric rank.
+    require_max_skeptic: bool,
 }
 
 impl CryptoSuitePolicy {
@@ -301,14 +300,7 @@ impl CryptoSuitePolicy {
     #[inline]
     #[must_use]
     pub const fn pqc_strict() -> Self {
-        Self {
-            min_kex_rank: 1,
-            min_sig_rank: 1,
-            min_aead_rank: 1,
-            require_cascaded_aead: false,
-            require_hash_based_sig: false,
-            require_max_skeptic_kex: false,
-        }
+        Self { require_max_skeptic: false }
     }
 
     /// Maximal-skepticism policy hedging against both classical AND structured-lattice breaks:
@@ -316,14 +308,7 @@ impl CryptoSuitePolicy {
     #[inline]
     #[must_use]
     pub const fn max_skeptic() -> Self {
-        Self {
-            min_kex_rank: 3,
-            min_sig_rank: 3,
-            min_aead_rank: 3,
-            require_cascaded_aead: true,
-            require_hash_based_sig: true,
-            require_max_skeptic_kex: true,
-        }
+        Self { require_max_skeptic: true }
     }
 
     /// Monotone policy intersection: produces a policy at least as strict as BOTH `self` and
@@ -331,37 +316,35 @@ impl CryptoSuitePolicy {
     #[inline]
     #[must_use]
     pub const fn attenuate(&self, other: &Self) -> Self {
-        const fn max_u8(a: u8, b: u8) -> u8 {
-            if a >= b { a } else { b }
-        }
         Self {
-            min_kex_rank: max_u8(self.min_kex_rank, other.min_kex_rank),
-            min_sig_rank: max_u8(self.min_sig_rank, other.min_sig_rank),
-            min_aead_rank: max_u8(self.min_aead_rank, other.min_aead_rank),
-            require_cascaded_aead: self.require_cascaded_aead || other.require_cascaded_aead,
-            require_hash_based_sig: self.require_hash_based_sig || other.require_hash_based_sig,
-            require_max_skeptic_kex: self.require_max_skeptic_kex || other.require_max_skeptic_kex,
+            require_max_skeptic: self.require_max_skeptic || other.require_max_skeptic,
         }
     }
 
     /// Validate a single peer offer against this policy and mint a verified [`NegotiatedSuite`].
     pub fn negotiate(&self, offered: OfferedSuite) -> Result<NegotiatedSuite, CryptoError> {
-        if !offered.kex.is_pqc_hybrid() || offered.kex.rank() < self.min_kex_rank {
+        if !offered.kex.is_pqc_hybrid()
+            || (self.require_max_skeptic
+                && !matches!(offered.kex, KeyExchangeSuite::MaxSkeptic5Family))
+        {
             return Err(CryptoError::DowngradeRefused {
                 dimension: PolicyDimension::KeyExchange,
                 offered: offered.kex.as_str(),
-                required: if self.require_max_skeptic_kex {
+                required: if self.require_max_skeptic {
                     "BlazeMaxSkeptic5Family"
                 } else {
                     "X25519MLKEM768+"
                 },
             });
         }
-        if !offered.sig.is_pqc_dual() || offered.sig.rank() < self.min_sig_rank {
+        if !offered.sig.is_pqc_dual()
+            || (self.require_max_skeptic
+                && !matches!(offered.sig, SignatureSuite::Ed25519SlhDsaShake128s))
+        {
             return Err(CryptoError::DowngradeRefused {
                 dimension: PolicyDimension::Signature,
                 offered: offered.sig.as_str(),
-                required: if self.require_hash_based_sig {
+                required: if self.require_max_skeptic {
                     "Ed25519+SLH-DSA-SHAKE-128s"
                 } else {
                     "Ed25519+ML-DSA-65+ or Ed25519+SLH-DSA-SHAKE-128s"
@@ -369,14 +352,13 @@ impl CryptoSuitePolicy {
             });
         }
         if !offered.aead.is_256bit_pqc_safe()
-            || offered.aead.rank() < self.min_aead_rank
-            || (self.require_cascaded_aead
+            || (self.require_max_skeptic
                 && !matches!(offered.aead, AeadSuite::CascadedChaCha20Aes256Gcm))
         {
             return Err(CryptoError::DowngradeRefused {
                 dimension: PolicyDimension::Aead,
                 offered: offered.aead.as_str(),
-                required: if self.require_cascaded_aead {
+                required: if self.require_max_skeptic {
                     "Cascaded(ChaCha20-Poly1305+AES-256-GCM)"
                 } else {
                     "256-bit AEAD (Cascaded / AES-256-GCM / ChaCha20-Poly1305)"
@@ -391,7 +373,7 @@ impl CryptoSuitePolicy {
         })
     }
 
-    /// Select the highest-strength acceptable suite from `peer_offers`.
+    /// Prefer acceptable suites by KEX, then signature strength, then AEAD.
     ///
     /// If no offered suite satisfies the policy, returns the exact [`CryptoError::DowngradeRefused`]
     /// from the peer's first rejected offer rather than silently falling back.
@@ -404,16 +386,13 @@ impl CryptoSuitePolicy {
         }
 
         let mut best: Option<NegotiatedSuite> = None;
-        let mut best_score: u16 = 0;
+        let mut best_score = (0u8, 0u8, 0u8);
         let mut first_err: Option<CryptoError> = None;
 
         for &offer in peer_offers {
             match self.negotiate(offer) {
                 Ok(suite) => {
-                    let score = u16::from(suite.kex.rank())
-                        .saturating_mul(16)
-                        .saturating_add(u16::from(suite.sig.rank()).saturating_mul(4))
-                        .saturating_add(u16::from(suite.aead.rank()));
+                    let score = (suite.kex.rank(), suite.sig.rank(), suite.aead.rank());
                     if best.is_none() || score > best_score {
                         best = Some(suite);
                         best_score = score;

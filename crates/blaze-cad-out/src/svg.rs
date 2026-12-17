@@ -31,7 +31,7 @@ use core::cmp::Ordering;
 
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
 use crate::Limits;
@@ -96,10 +96,14 @@ pub enum SvgError {
     Alloc(AllocFailure),
 }
 
-alloc_error!(SvgError);
+impl From<AllocFailure> for SvgError {
+    fn from(e: AllocFailure) -> Self {
+        Self::Alloc(e)
+    }
+}
 
 /// Render `grid`'s zero-level cross-section as standalone SVG 1.1 UTF-8 bytes in `opts.alloc`.
-pub fn svg<'a>(grid: &SectionGrid<'_>, opts: SvgOpts<'a, '_, '_>) -> Result<Vec<u8, Alloc<'a>>, SvgError> {
+pub fn svg<'a>(grid: &SectionGrid<'_>, opts: SvgOpts<'a, '_, '_>) -> Result<Vec<u8>, SvgError> {
     svg_planted(grid, opts, NoPlant)
 }
 
@@ -133,19 +137,18 @@ struct Seg {
 #[derive(Clone, Copy)]
 struct ContourRec {
     start: usize,
-    len: usize,
+    end: usize,
     closed: bool,
 }
 
 #[inline]
-fn cmp_pt(a: [f64; 2], b: [f64; 2]) -> Ordering {
-    a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1]))
+fn cmp_pt([ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> Ordering {
+    ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by))
 }
 
 fn cmp_pts(a: &[[f64; 2]], b: &[[f64; 2]]) -> Ordering {
-    let n = a.len().min(b.len());
-    for i in 0..n {
-        let ord = cmp_pt(a[i], b[i]);
+    for (&left, &right) in a.iter().zip(b) {
+        let ord = cmp_pt(left, right);
         if ord != Ordering::Equal {
             return ord;
         }
@@ -154,34 +157,46 @@ fn cmp_pts(a: &[[f64; 2]], b: &[[f64; 2]]) -> Ordering {
 }
 
 #[inline]
-fn sample(grid: &SectionGrid<'_>, x: u32, y: u32) -> f64 {
-    grid.values[idx(y) * idx(grid.nx) + idx(x)]
+fn sample(grid: &SectionGrid<'_>, x: u32, y: u32) -> Result<f64, SvgError> {
+    let pos = idx(y).checked_mul(idx(grid.nx)).and_then(|row| row.checked_add(idx(x))).ok_or(SvgError::BadGrid)?;
+    grid.values.get(pos).copied().ok_or(SvgError::BadGrid)
 }
 
 #[inline]
 fn interp(va: f64, vb: f64, wrong_interp: bool) -> f64 {
-    if wrong_interp {
+    if wrong_interp || !va.is_finite() || !vb.is_finite() || va == vb {
         return 0.5;
     }
+    // Crossing samples straddle zero. Rescale both together if their
+    // difference overflows or is subnormal, preserving the crossing ratio.
     let d = va - vb;
-    let t = if d.is_finite() { va / d } else { (va * 0.5) / (va * 0.5 - vb * 0.5) };
+    let t = if !d.is_finite() {
+        (va * 0.5) / (va * 0.5 - vb * 0.5)
+    } else if d.abs() < f64::MIN_POSITIVE {
+        // Multiplication by 2^52 makes even the smallest subnormal normal.
+        const SCALE: f64 = 4_503_599_627_370_496.0;
+        (va * SCALE) / (d * SCALE)
+    } else {
+        va / d
+    };
     t.clamp(0.0, 1.0)
 }
 
 #[inline]
-fn edge_point_mm(grid: &SectionGrid<'_>, edge: EdgeKey, wrong_interp: bool) -> [f64; 2] {
+fn edge_point_mm(grid: &SectionGrid<'_>, edge: EdgeKey, wrong_interp: bool) -> Result<[f64; 2], SvgError> {
+    let [ox, oy] = grid.origin;
     let (px, py) = if edge.kind == 0 {
-        let va = sample(grid, edge.x, edge.y);
-        let vb = sample(grid, edge.x + 1, edge.y);
+        let va = sample(grid, edge.x, edge.y)?;
+        let vb = sample(grid, edge.x.checked_add(1).ok_or(SvgError::BadGrid)?, edge.y)?;
         let t = interp(va, vb, wrong_interp);
-        (grid.origin[0] + (f64::from(edge.x) + t) * grid.step, grid.origin[1] + f64::from(edge.y) * grid.step)
+        (ox + (f64::from(edge.x) + t) * grid.step, oy + f64::from(edge.y) * grid.step)
     } else {
-        let va = sample(grid, edge.x, edge.y);
-        let vb = sample(grid, edge.x, edge.y + 1);
+        let va = sample(grid, edge.x, edge.y)?;
+        let vb = sample(grid, edge.x, edge.y.checked_add(1).ok_or(SvgError::BadGrid)?)?;
         let t = interp(va, vb, wrong_interp);
-        (grid.origin[0] + f64::from(edge.x) * grid.step, grid.origin[1] + (f64::from(edge.y) + t) * grid.step)
+        (ox + f64::from(edge.x) * grid.step, oy + (f64::from(edge.y) + t) * grid.step)
     };
-    [canon(px * MM_PER_M), canon(py * MM_PER_M)]
+    Ok([canon(px * MM_PER_M), canon(py * MM_PER_M)])
 }
 
 /// Pick a deterministic 1-2-5 step size near `target` using only IEEE basic ops.
@@ -223,7 +238,7 @@ fn nice_step(target: f64) -> f64 {
 }
 
 #[inline]
-fn put_num(out: &mut Bytes<'_>, x: f64) {
+fn put_num(out: &mut Bytes<'_, '_>, x: f64) {
     out.float(canon(x));
 }
 
@@ -232,7 +247,7 @@ pub fn svg_planted<'a>(
     grid: &SectionGrid<'_>,
     opts: SvgOpts<'a, '_, '_>,
     plant: impl Planted<SvgPlant>,
-) -> Result<Vec<u8, Alloc<'a>>, SvgError> {
+) -> Result<Vec<u8>, SvgError> {
     // 1. Validate inputs.
     if grid.nx < 2 || grid.ny < 2 {
         return Err(SvgError::EmptyGrid { nx: grid.nx, ny: grid.ny });
@@ -245,18 +260,21 @@ pub fn svg_planted<'a>(
     if grid.values.len().widen_to::<u64>() != want {
         return Err(SvgError::Length { want, got: grid.values.len() });
     }
-    if !(grid.origin[0].is_finite()
-        && grid.origin[1].is_finite()
+    let [ox, oy] = grid.origin;
+    if !(ox.is_finite()
+        && oy.is_finite()
         && grid.step.is_finite()
         && grid.step > 0.0)
     {
         return Err(SvgError::BadGrid);
     }
-    let grid_min_x = grid.origin[0] * MM_PER_M;
-    let grid_min_y = grid.origin[1] * MM_PER_M;
-    let grid_max_x = (grid.origin[0] + f64::from(grid.nx - 1) * grid.step) * MM_PER_M;
-    let grid_max_y = (grid.origin[1] + f64::from(grid.ny - 1) * grid.step) * MM_PER_M;
-    if !(grid_min_x.is_finite() && grid_min_y.is_finite() && grid_max_x.is_finite() && grid_max_y.is_finite()) {
+    let grid_min_x = ox * MM_PER_M;
+    let grid_min_y = oy * MM_PER_M;
+    let grid_max_x = (ox + f64::from(grid.nx - 1) * grid.step) * MM_PER_M;
+    let grid_max_y = (oy + f64::from(grid.ny - 1) * grid.step) * MM_PER_M;
+    if !(grid_max_x > grid_min_x && grid_max_y > grid_min_y
+        && (grid_max_x - grid_min_x).is_finite() && (grid_max_y - grid_min_y).is_finite())
+    {
         return Err(SvgError::BadGrid);
     }
     if !(opts.stroke_width.is_finite() && opts.stroke_width >= 0.0) {
@@ -271,18 +289,18 @@ pub fn svg_planted<'a>(
     let s = opts.scratch;
 
     // 2. Marching Squares: extract directed segments with inside (< 0) on the left.
-    let mut segs: Vec<Seg, Alloc<'_>> = Vec::new_in(s);
+    let mut segs = crate::work_vec::<Seg>(0, s)?;
     let wrong_saddle = plant.has(SvgPlant::WrongSaddle);
     let mut push_seg = |start: EdgeKey, end: EdgeKey| -> Result<(), SvgError> {
-        segs.try_push(Seg { start, end }).map_err(|r| r.why)?;
+        with alloc = s { segs.try_push(Seg { start, end }) }.map_err(|r| r.why)?;
         Ok(())
     };
     for cy in 0..(grid.ny - 1) {
         for cx in 0..(grid.nx - 1) {
-            let v0 = sample(grid, cx, cy);
-            let v1 = sample(grid, cx + 1, cy);
-            let v2 = sample(grid, cx + 1, cy + 1);
-            let v3 = sample(grid, cx, cy + 1);
+            let v0 = sample(grid, cx, cy)?;
+            let v1 = sample(grid, cx + 1, cy)?;
+            let v2 = sample(grid, cx + 1, cy + 1)?;
+            let v3 = sample(grid, cx, cy + 1)?;
             let mask = u8::from(v0 < 0.0)
                 | (u8::from(v1 < 0.0) << 1)
                 | (u8::from(v2 < 0.0) << 2)
@@ -337,94 +355,100 @@ pub fn svg_planted<'a>(
     // 3. Deterministic polyline chaining via sorted start EdgeKeys (no hashing).
     segs.sort_unstable_by_key(|seg| seg.start);
     let n_segs = segs.len();
-    let mut next_of: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    let mut has_pred: Vec<bool, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    let mut visited: Vec<bool, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    for _ in 0..n_segs {
-        next_of.try_push(u32::MAX).map_err(|r| r.why)?;
-        has_pred.try_push(false).map_err(|r| r.why)?;
-        visited.try_push(false).map_err(|r| r.why)?;
+    // Use the one-past-end index for an open contour, even when a caller
+    // raises most_svg_cells enough to exceed the u32 index range.
+    let mut next_of = crate::work_vec::<usize>(n_segs, s)?;
+    let mut has_pred = crate::work_vec::<bool>(n_segs, s)?;
+    let mut visited = crate::work_vec::<bool>(n_segs, s)?;
+    with alloc = s {
+        next_of.try_resize(n_segs, n_segs)?;
+        has_pred.try_resize(n_segs, false)?;
+        visited.try_resize(n_segs, false)?;
     }
-    for i in 0..n_segs {
-        if let Ok(j) = segs.binary_search_by_key(&segs[i].end, |seg| seg.start) {
-            next_of[i] = j.narrow_or_stop();
-            has_pred[j] = true;
+    for (seg, next) in segs.iter().zip(next_of.iter_mut()) {
+        if let Ok(j) = segs.binary_search_by_key(&seg.end, |seg| seg.start) {
+            *next = j;
+            *has_pred.get_mut(j).ok_or(SvgError::BadGrid)? = true;
         }
     }
 
     let wrong_interp = plant.has(SvgPlant::WrongInterp);
-    let mut pts: Vec<[f64; 2], Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    let mut contours: Vec<ContourRec, Alloc<'_>> = Vec::new_in(s);
+    let mut pts = crate::work_vec::<[f64; 2]>(n_segs, s)?;
+    let mut contours = crate::work_vec::<ContourRec>(0, s)?;
 
     // Pass A: open polylines starting on grid boundaries (no predecessor).
-    for i in 0..n_segs {
-        if has_pred[i] || visited[i] {
+    for (i, seg) in segs.iter().enumerate() {
+        if *has_pred.get(i).ok_or(SvgError::BadGrid)? || *visited.get(i).ok_or(SvgError::BadGrid)? {
             continue;
         }
         let start = pts.len();
-        pts.try_push(edge_point_mm(grid, segs[i].start, wrong_interp)).map_err(|r| r.why)?;
+        with alloc = s { pts.try_push(edge_point_mm(grid, seg.start, wrong_interp)?) }.map_err(|r| r.why)?;
         let mut cur = i;
-        loop {
-            visited[cur] = true;
-            let p = edge_point_mm(grid, segs[cur].end, wrong_interp);
+        for _ in 0..n_segs {
+            *visited.get_mut(cur).ok_or(SvgError::BadGrid)? = true;
+            let p = edge_point_mm(grid, segs.get(cur).ok_or(SvgError::BadGrid)?.end, wrong_interp)?;
             if pts.last() != Some(&p) {
-                pts.try_push(p).map_err(|r| r.why)?;
+                with alloc = s { pts.try_push(p) }.map_err(|r| r.why)?;
             }
-            let nxt = next_of[cur];
-            if nxt == u32::MAX || visited[idx(nxt)] {
+            let nxt = *next_of.get(cur).ok_or(SvgError::BadGrid)?;
+            if nxt == n_segs || *visited.get(nxt).ok_or(SvgError::BadGrid)? {
                 break;
             }
-            cur = idx(nxt);
+            cur = nxt;
         }
         let len = pts.len() - start;
         if len >= 2 {
-            contours.try_push(ContourRec { start, len, closed: false }).map_err(|r| r.why)?;
+            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: false }) }.map_err(|r| r.why)?;
         }
     }
 
     // Pass B: closed loops.
     for i in 0..n_segs {
-        if visited[i] {
+        if *visited.get(i).ok_or(SvgError::BadGrid)? {
             continue;
         }
         let start = pts.len();
         let mut cur = i;
-        loop {
-            visited[cur] = true;
-            let p = edge_point_mm(grid, segs[cur].start, wrong_interp);
+        for _ in 0..n_segs {
+            *visited.get_mut(cur).ok_or(SvgError::BadGrid)? = true;
+            let p = edge_point_mm(grid, segs.get(cur).ok_or(SvgError::BadGrid)?.start, wrong_interp)?;
             if pts.len() == start || pts.last() != Some(&p) {
-                pts.try_push(p).map_err(|r| r.why)?;
+                with alloc = s { pts.try_push(p) }.map_err(|r| r.why)?;
             }
-            let nxt = next_of[cur];
-            if nxt == u32::MAX || visited[idx(nxt)] {
+            let nxt = *next_of.get(cur).ok_or(SvgError::BadGrid)?;
+            if nxt == n_segs || *visited.get(nxt).ok_or(SvgError::BadGrid)? {
                 break;
             }
-            cur = idx(nxt);
+            cur = nxt;
         }
-        if pts.len() > start + 1 && pts[pts.len() - 1] == pts[start] {
+        if pts.len() - start > 1 && pts.last() == pts.get(start) {
             pts.pop();
         }
         let len = pts.len() - start;
         if len >= 3 {
             // Canonical start vertex: rotate cyclically (preserving orientation) to the
             // lexicographically smallest (x, y) point.
-            let slice = &mut pts[start..start + len];
-            let mut best = 0usize;
-            for k in 1..len {
-                if cmp_pt(slice[k], slice[best]) == Ordering::Less {
-                    best = k;
-                }
-            }
+            let slice = pts.get_mut(start..).ok_or(SvgError::BadGrid)?;
+            let (best, _) = slice.iter().enumerate()
+                .min_by(|(_, a), (_, b)| cmp_pt(**a, **b))
+                .ok_or(SvgError::BadGrid)?;
             slice.rotate_left(best);
-            contours.try_push(ContourRec { start, len, closed: true }).map_err(|r| r.why)?;
+            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: true }) }.map_err(|r| r.why)?;
         }
     }
 
+    let points = |c: &ContourRec| pts.get(c.start..c.end).ok_or(SvgError::BadGrid);
     // Canonical contour ordering: closed loops first, then open polylines, ordered by vertices.
     contours.sort_unstable_by(|a, b| {
         b.closed
             .cmp(&a.closed)
-            .then_with(|| cmp_pts(&pts[a.start..a.start + a.len], &pts[b.start..b.start + b.len]))
+            .then_with(|| match (points(a), points(b)) {
+                (Ok(left), Ok(right)) => cmp_pts(left, right),
+                // Keep the ordering total. Invalid ranges fail the bounds pass below.
+                (Err(_), Ok(_)) => Ordering::Less,
+                (Ok(_), Err(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => Ordering::Equal,
+            })
     });
 
     // 4. Compute tight bounding box in mm and viewBox layout.
@@ -433,18 +457,18 @@ pub fn svg_planted<'a>(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for c in contours.iter() {
-        for &p in &pts[c.start..c.start + c.len] {
-            if p[0] < min_x {
-                min_x = p[0];
+        for &[x, y] in points(c)? {
+            if x < min_x {
+                min_x = x;
             }
-            if p[0] > max_x {
-                max_x = p[0];
+            if x > max_x {
+                max_x = x;
             }
-            if p[1] < min_y {
-                min_y = p[1];
+            if y < min_y {
+                min_y = y;
             }
-            if p[1] > max_y {
-                max_y = p[1];
+            if y > max_y {
+                max_y = y;
             }
         }
     }
@@ -464,6 +488,11 @@ pub fn svg_planted<'a>(
     let vb_y = -(max_y + pad);
     let vb_w = w_mm + 2.0 * pad;
     let vb_h = h_mm + 2.0 * pad;
+    if !(vb_x.is_finite() && vb_y.is_finite() && (vb_x + vb_w).is_finite() && (vb_y + vb_h).is_finite()
+        && (max_x + pad).is_finite() && (min_y - pad).is_finite())
+    {
+        return Err(SvgError::BadGrid);
+    }
     let stroke_w = if opts.stroke_width > 0.0 { opts.stroke_width } else { span * 0.006 };
     let font_size = span * 0.04;
     let thin = span * 0.0025;
@@ -472,7 +501,8 @@ pub fn svg_planted<'a>(
     let svg_y = |y_mm: f64| -> f64 { if no_y_flip { canon(y_mm) } else { canon(-y_mm) } };
 
     // 5. Emit standalone SVG 1.1 via blaze-text (zero core::fmt).
-    let mut out = Bytes::new(opts.alloc);
+    let mut bytes = crate::work_vec(0, opts.alloc)?;
+    let mut out = Bytes::new(&mut bytes, opts.alloc);
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"");
     put_num(&mut out, vb_w);
@@ -550,11 +580,11 @@ pub fn svg_planted<'a>(
             if i > 0 {
                 out.byte(b' ');
             }
-            for (k, &p) in pts[c.start..c.start + c.len].iter().enumerate() {
+            for (k, &[x, y]) in points(c)?.iter().enumerate() {
                 out.str(if k == 0 { "M " } else { " L " });
-                put_num(&mut out, p[0]);
+                put_num(&mut out, x);
                 out.byte(b' ');
-                put_num(&mut out, svg_y(p[1]));
+                put_num(&mut out, svg_y(y));
             }
             if close {
                 out.str(" Z");
@@ -600,7 +630,7 @@ pub fn svg_planted<'a>(
         emit_line(&mut out, min_x - tick, top_y + tick, min_x + tick, top_y - tick);
         emit_line(&mut out, max_x - tick, top_y + tick, max_x + tick, top_y - tick);
         out.str("    <text x=\"");
-        put_num(&mut out, 0.5 * (min_x + max_x));
+        put_num(&mut out, 0.5 * min_x + 0.5 * max_x);
         out.str("\" y=\"");
         put_num(&mut out, top_y - font_size * 0.35);
         out.str("\" text-anchor=\"middle\" stroke=\"none\">");
@@ -613,7 +643,7 @@ pub fn svg_planted<'a>(
         emit_line(&mut out, right_x, -min_y, right_x, -max_y);
         emit_line(&mut out, right_x - tick, -min_y + tick, right_x + tick, -min_y - tick);
         emit_line(&mut out, right_x - tick, -max_y + tick, right_x + tick, -max_y - tick);
-        let mid_y = -0.5 * (min_y + max_y);
+        let mid_y = -0.5 * min_y - 0.5 * max_y;
         let label_x = right_x + font_size * 0.45;
         out.str("    <text x=\"");
         put_num(&mut out, label_x);
@@ -654,16 +684,17 @@ pub fn svg_planted<'a>(
     }
 
     out.str("</svg>\n");
-    out.finish().map_err(SvgError::Alloc)
+    out.finish().map_err(SvgError::Alloc)?;
+    Ok(LinearGuard::dismiss(bytes))
 }
 
-fn emit_line(out: &mut Bytes<'_>, x1: f64, y1: f64, x2: f64, y2: f64) {
+fn emit_line(out: &mut Bytes<'_, '_>, x1: f64, y1: f64, x2: f64, y2: f64) {
     out.str("    <line x1=\"");
     line_coords(out, [x1, y1, x2, y2], put_num);
     out.str("\"/>\n");
 }
 
-pub(crate) fn line_coords(out: &mut Bytes<'_>, [x1, y1, x2, y2]: [f64; 4], put: impl Fn(&mut Bytes<'_>, f64)) {
+pub(crate) fn line_coords(out: &mut Bytes<'_, '_>, [x1, y1, x2, y2]: [f64; 4], put: impl Fn(&mut Bytes<'_, '_>, f64)) {
     put(out, x1);
     out.str("\" y1=\"");
     put(out, y1);
@@ -673,7 +704,7 @@ pub(crate) fn line_coords(out: &mut Bytes<'_>, [x1, y1, x2, y2]: [f64; 4], put: 
     put(out, y2);
 }
 
-fn emit_grid_lines(out: &mut Bytes<'_>, lo: f64, hi: f64, cross_lo: f64, cross_hi: f64, step: f64, vertical: bool) {
+fn emit_grid_lines(out: &mut Bytes<'_, '_>, lo: f64, hi: f64, cross_lo: f64, cross_hi: f64, step: f64, vertical: bool) {
     if !(step > 0.0 && step.is_finite()) {
         return;
     }
@@ -681,12 +712,13 @@ fn emit_grid_lines(out: &mut Bytes<'_>, lo: f64, hi: f64, cross_lo: f64, cross_h
     if !(ratio.is_finite() && ratio.abs() < 4.5e15) {
         return;
     }
-    let mut k = ratio as i64;
-    if (k as f64) * step < lo {
-        k += 1;
+    // The guard keeps all 64 successive integer grid positions exact in f64.
+    let mut k = ratio - ratio % 1.0;
+    if k * step < lo {
+        k += 1.0;
     }
     for _ in 0..64 {
-        let coord = (k as f64) * step;
+        let coord = k * step;
         if coord > hi {
             break;
         }
@@ -695,6 +727,6 @@ fn emit_grid_lines(out: &mut Bytes<'_>, lo: f64, hi: f64, cross_lo: f64, cross_h
         } else {
             emit_line(out, cross_lo, coord, cross_hi, coord);
         }
-        k += 1;
+        k += 1.0;
     }
 }

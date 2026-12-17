@@ -1,31 +1,49 @@
 //! A small toolchain shelf for tests, here and in the driver's: core, alloc, std, proc_macro
 //! (one pack) and bstd (another), all target-side, cut for one triple. The one home of the
 //! fixture: blaze-world's tests open it from memory, blaze-cli's write it into a home.
+//!
+//! The fixture API signals refusal with empty bytes or an empty shelf. Neither
+//! can be opened as a valid record. Packs allow 64 files, 1 MiB and 256 bytes
+//! per path.
 
 use std::string::{String as StdString, ToString};
 use std::vec::Vec as StdVec;
 
 use blaze_fetch::Mode;
 use blaze_fetch::pack::{Builder, Kind, Limits};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn};
 use blaze_toolchain::{ToolchainId, ToolchainView};
 
 pub(crate) fn manifest_bytes(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>) -> StdVec<u8> {
-    let bytes = record::write(crates, targets, alloc).expect("a toolchain record");
-    let bytes = LinearGuard::new(bytes, move |bytes| bytes.drop_with(alloc));
-    bytes.as_slice().to_vec()
+    let Ok(bytes) = record::write(crates, targets, alloc) else { return StdVec::new() };
+    crate::Scoped::new(bytes, alloc).as_slice().to_vec()
 }
 
 /// A tree pack of `files` (path, text), built in `alloc` (a test's, from
-/// `blaze_own::testing::heap()`).
+/// `blaze_own::testing::heap()`). Returns empty bytes if construction fails.
 pub fn pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
+    pack_with_source(Kind::Tree, [7; 32], files, alloc)
+}
+
+/// Registry fixtures use the zero SHA-256 written in the synthetic locks.
+#[cfg(test)]
+pub(crate) fn registry_pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
+    pack_with_source(Kind::Crate, [0; 32], files, alloc)
+}
+
+fn pack_with_source(kind: Kind, source: [u8; 32], files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-    let mut builder = Builder::new(Kind::Tree, [7; 32], limits, 0, alloc).expect("a builder");
+    let Ok(mut builder) = Builder::new(kind, source, limits, 0, alloc) else { return StdVec::new() };
     for (path, text) in files {
-        builder.file(path, Mode::File, text.as_bytes()).expect("a file");
+        if builder.file(path, Mode::File, text.as_bytes()).is_err() {
+            return StdVec::new();
+        }
     }
-    builder.finish().expect("a pack").to_vec()
+    match builder.finish() {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => StdVec::new(),
+    }
 }
 
 /// The text of the fixture's core: its prelude modules, and two items with heads a member body
@@ -43,30 +61,21 @@ pub fn pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
 /// reads it must quote (the same file).
 pub const CORE: &str = "#![no_core]\n#![feature(rustc_attrs)]\n#![rustc_coherence_is_core]\npub mod prelude { pub mod rust_2021 {} pub mod rust_2024 {} }\npub fn fixture_one() -> u8 {\n    1\n}\npub struct FixtureCell(pub u8);\nimpl FixtureCell {\n    pub fn get(&self) -> u8 {\n        self.0\n    }\n}\nimpl u32 {\n    pub const fn wrapping_add(self, rhs: u32) -> u32 {\n        self + rhs\n    }\n}\npub const FIXTURE_LEN: usize = 2;\npub fn fixture_len(_x: [u8; FIXTURE_LEN]) -> u8 {\n    1\n}\npub const FIXTURE_BAD: usize = 0 - 1;\npub struct FixtureBad {\n    pub x: [u8; FIXTURE_BAD],\n}\n";
 
-// Some refusal tests need a core without Sized. Both shelves use the same borrow-checking items.
-macro_rules! core_with_langs {
-    ($features:literal, $markers:literal, $items:literal) => {
-        concat!(
-            $features,
-            "#![no_core]\n#![feature(rustc_attrs, lang_items)]\n#![rustc_coherence_is_core]\npub mod prelude { pub mod rust_2021 {} pub mod rust_2024 {} }\npub mod marker {\n    #[lang = \"copy\"]\n    pub trait Copy {}\n",
-            $markers,
-            "}\npub mod ops {\n    #[lang = \"drop\"]\n    pub trait Drop {\n        fn drop(&mut self);\n    }\n}\npub mod boxed {\n    #[lang = \"owned_box\"]\n    pub struct Box<T>(*mut T);\n}\n",
-            $items,
-            "pub fn fixture_one() -> u8 {\n    1\n}\npub struct FixtureCell(pub u8);\nimpl FixtureCell {\n    pub fn get(&self) -> u8 {\n        self.0\n    }\n}\nimpl u32 {\n    pub const fn wrapping_add(self, rhs: u32) -> u32 {\n        self + rhs\n    }\n}\npub const FIXTURE_LEN: usize = 2;\npub fn fixture_len(_x: [u8; FIXTURE_LEN]) -> u8 {\n    1\n}\npub const FIXTURE_BAD: usize = 0 - 1;\npub struct FixtureBad {\n    pub x: [u8; FIXTURE_BAD],\n}\n",
-        )
-    };
-}
-
 /// [`CORE`] with the three lang items the borrow check's facts ask for (blaze-ladder front2
 /// borrows.rs `BorrowLangs::of`: `copy`, `drop`, `owned_box`), declared as the real core and
 /// alloc declare them (`core::marker::Copy`, `core::ops::Drop`, `alloc::boxed::Box`; the
 /// fixture's `Box` is in core so every program links it). Without `copy`, a body naming an ADT
 /// is not borrow-checked (`FactUnknown { fact: "Copy", why: NoLangItem }`); [`CORE`] keeps that
 /// state for the tests that show the refusal (blaze-cli engine_check_tests.rs).
-pub const CORE_WITH_LANGS: &str = core_with_langs!("", "", "");
+pub const CORE_WITH_LANGS: &str = concat!(
+    "#![no_core]\n#![feature(rustc_attrs, lang_items)]\n#![rustc_coherence_is_core]\npub mod prelude { pub mod rust_2021 {} pub mod rust_2024 {} }\npub mod marker {\n    #[lang = \"copy\"]\n    pub trait Copy {}\n",
+    "}\npub mod ops {\n    #[lang = \"drop\"]\n    pub trait Drop {\n        fn drop(&mut self);\n    }\n}\npub mod boxed {\n    #[lang = \"owned_box\"]\n    pub struct Box<T>(*mut T);\n}\n",
+    "pub fn fixture_one() -> u8 {\n    1\n}\npub struct FixtureCell(pub u8);\nimpl FixtureCell {\n    pub fn get(&self) -> u8 {\n        self.0\n    }\n}\nimpl u32 {\n    pub const fn wrapping_add(self, rhs: u32) -> u32 {\n        self + rhs\n    }\n}\npub const FIXTURE_LEN: usize = 2;\npub fn fixture_len(_x: [u8; FIXTURE_LEN]) -> u8 {\n    1\n}\npub const FIXTURE_BAD: usize = 0 - 1;\npub struct FixtureBad {\n    pub x: [u8; FIXTURE_BAD],\n}\n",
+);
 
-const CORE_WITH_ASYNC_LANGS: &str = core_with_langs!(
+const CORE_WITH_ASYNC_LANGS: &str = concat!(
     "#![feature(auto_traits, negative_impls)]\n",
+    "#![no_core]\n#![feature(rustc_attrs, lang_items)]\n#![rustc_coherence_is_core]\npub mod prelude { pub mod rust_2021 {} pub mod rust_2024 {} }\npub mod marker {\n    #[lang = \"copy\"]\n    pub trait Copy {}\n",
     r#"    #[lang = "sized"]
     pub trait Sized {}
     pub unsafe auto trait Send {}
@@ -74,6 +83,7 @@ const CORE_WITH_ASYNC_LANGS: &str = core_with_langs!(
     #[lang = "sync"]
     pub unsafe auto trait Sync {}
 "#,
+    "}\npub mod ops {\n    #[lang = \"drop\"]\n    pub trait Drop {\n        fn drop(&mut self);\n    }\n}\npub mod boxed {\n    #[lang = \"owned_box\"]\n    pub struct Box<T>(*mut T);\n}\n",
     r#"pub mod future {
     #[lang = "future_trait"]
     pub trait Future {
@@ -92,7 +102,8 @@ const CORE_WITH_ASYNC_LANGS: &str = core_with_langs!(
         fn into_future(self) -> F { self }
     }
 }
-"#
+"#,
+    "pub fn fixture_one() -> u8 {\n    1\n}\npub struct FixtureCell(pub u8);\nimpl FixtureCell {\n    pub fn get(&self) -> u8 {\n        self.0\n    }\n}\nimpl u32 {\n    pub const fn wrapping_add(self, rhs: u32) -> u32 {\n        self + rhs\n    }\n}\npub const FIXTURE_LEN: usize = 2;\npub fn fixture_len(_x: [u8; FIXTURE_LEN]) -> u8 {\n    1\n}\npub const FIXTURE_BAD: usize = 0 - 1;\npub struct FixtureBad {\n    pub x: [u8; FIXTURE_BAD],\n}\n",
 );
 
 /// The text of the fixture's std when a test does not give its own.
@@ -149,7 +160,17 @@ pub fn shelf_with_bstd_naming_std(
     cfg: &'static [(&'static str, Option<&'static str>)],
     alloc: Alloc<'_>,
 ) -> (ToolchainId, StdVec<(StdString, StdVec<u8>)>) {
-    shelf_of(&[(triple, cfg)], CORE, std, Shape::BstdNamesStd, alloc)
+    shelf_of(&[(triple, cfg)], CORE, std, Shape::BstdNamesStd { own: false }, alloc)
+}
+
+/// As above, with a feature-enabled blaze_own in place of blaze_ids.
+#[cfg(test)]
+pub(crate) fn shelf_with_own(
+    triple: &'static str,
+    cfg: &'static [(&'static str, Option<&'static str>)],
+    alloc: Alloc<'_>,
+) -> (ToolchainId, StdVec<(StdString, StdVec<u8>)>) {
+    shelf_of(&[(triple, cfg)], CORE, STD, Shape::BstdNamesStd { own: true }, alloc)
 }
 
 /// Which units the fixture's shelf holds.
@@ -159,8 +180,8 @@ enum Shape {
     Plain,
     /// And std on `cfg_if`.
     StdDep,
-    /// And bstd on `blaze_ids`, which names std.
-    BstdNamesStd,
+    /// And bstd on blaze_ids or blaze_own, which names std.
+    BstdNamesStd { own: bool },
 }
 
 /// [`shelf`] whose std depends on a crate of library/ beneath it, `cfg_if` (`Role::Library`,
@@ -211,15 +232,22 @@ fn shelf_of(
         ],
         alloc,
     );
+    let own = matches!(shape, Shape::BstdNamesStd { own: true });
     let bstd = pack(
         &[
-            ("crates/blaze-ids/src/lib.rs", "pub struct Bits<S = Vec<u64>>(S);"),
+            if own {
+                ("crates/blaze-own/src/lib.rs", "pub trait DropWith {}")
+            } else {
+                ("crates/blaze-ids/src/lib.rs", "pub struct Bits<S = Vec<u64>>(S);")
+            },
             ("crates/blaze-std/src/lib.rs", "#![no_std]\npub mod prelude { pub mod blaze_2026_11 {} }"),
         ],
         alloc,
     );
-    let digest = |p: &[u8]| blaze_toolchain::shelf::pack_digest(p).expect("a pack's footer");
-    let row = |name: &'static str, lib: &'static str, dir: &'static str, role: Role, p: &[u8]| CrateIn {
+    let (Some(library_id), Some(bstd_id)) = (blaze_toolchain::shelf::pack_digest(&library), blaze_toolchain::shelf::pack_digest(&bstd)) else {
+        return (ToolchainView::id_of_bytes(&[]), StdVec::new());
+    };
+    let row = |name: &'static str, lib: &'static str, dir: &'static str, role: Role, (pack_len, pack)| CrateIn {
         name,
         version: "1.0.0",
         edition: "2024",
@@ -228,24 +256,24 @@ fn shelf_of(
         dir,
         role,
         pack_kind: 3,
-        pack_len: p.len() as u64,
-        pack: digest(p),
+        pack_len,
+        pack,
     };
+    let lib_pack = (u64::from_le_bytes(crate::len_bytes(library.len())), library_id);
+    let std_pack = (u64::from_le_bytes(crate::len_bytes(bstd.len())), bstd_id);
     let crates = [
-        row("core", "core", "core", Role::Core, &library),
-        row("alloc", "alloc", "alloc", Role::Alloc, &library),
-        row("std", "std", "std", Role::Std, &library),
-        row("proc_macro", "proc_macro", "proc_macro", Role::ProcMacro, &library),
-        row("blaze-std", "bstd", "crates/blaze-std", Role::Bstd, &bstd),
-        row("cfg_if", "cfg_if", "cfg_if", Role::Library, &library),
-        row("blaze-ids", "blaze_ids", "crates/blaze-ids", Role::Blaze, &bstd),
+        row("core", "core", "core", Role::Core, lib_pack),
+        row("alloc", "alloc", "alloc", Role::Alloc, lib_pack),
+        row("std", "std", "std", Role::Std, lib_pack),
+        row("proc_macro", "proc_macro", "proc_macro", Role::ProcMacro, lib_pack),
+        row("blaze-std", "bstd", "crates/blaze-std", Role::Bstd, std_pack),
+        row("cfg_if", "cfg_if", "cfg_if", Role::Library, lib_pack),
+        if own {
+            row("blaze-own", "blaze_own", "crates/blaze-own", Role::Blaze, std_pack)
+        } else {
+            row("blaze-ids", "blaze_ids", "crates/blaze-ids", Role::Blaze, std_pack)
+        },
     ];
-    // Plain: the five crates it always was.
-    let crates = match shape {
-        Shape::Plain => &crates[..5],
-        Shape::StdDep => &crates[..6],
-        Shape::BstdNamesStd => &crates[..],
-    };
     let lib = |krate: u32, deps: &'static [(&'static str, u32)]| UnitIn {
         krate,
         kind: blaze_toolchain::UnitKind::Lib,
@@ -269,29 +297,38 @@ fn shelf_of(
         lib(4, &[("alloc", 1), ("core", 0)]),
         lib(5, &[("core", 0)]),
     ];
-    // With `BstdNamesStd`: bstd (unit 4) also on `blaze_ids` (unit 6), whose root uses std's
+    // With `BstdNamesStd`: bstd (unit 4) also on a Blaze library (unit 6), whose root uses std's
     // prelude, so its row holds the edges the cutter writes: `core` and `std`.
     let names_std = [
         lib(0, &[]),
         lib(1, &[("core", 0)]),
         lib(2, &[("alloc", 1), ("cfg_if", 5), ("core", 0)]),
         lib(3, &[("core", 0), ("std", 2)]),
-        lib(4, &[("alloc", 1), ("blaze_ids", 6), ("core", 0)]),
+        if own {
+            lib(4, &[("alloc", 1), ("blaze_own", 6), ("core", 0)])
+        } else {
+            lib(4, &[("alloc", 1), ("blaze_ids", 6), ("core", 0)])
+        },
         lib(5, &[("core", 0)]),
-        lib(6, &[("core", 0), ("std", 2)]),
+        UnitIn { features: if own { &["default"] } else { &[] }, ..lib(6, &[("core", 0), ("std", 2)]) },
     ];
     let units: &[UnitIn<'_>] = match shape {
         Shape::Plain => &plain,
         Shape::StdDep => &with_dep,
-        Shape::BstdNamesStd => &names_std,
+        Shape::BstdNamesStd { .. } => &names_std,
     };
     let cut: StdVec<TargetIn<'_>> = targets.iter().map(|(triple, cfg)| TargetIn { triple, units, cfg }).collect();
+    // Each shape has one unit per crate, in the same order.
+    let Some(crates) = crates.get(..units.len()) else { return (ToolchainView::id_of_bytes(&[]), StdVec::new()) };
     let manifest = manifest_bytes(crates, &cut, alloc);
     let id = ToolchainView::id_of_bytes(&manifest);
     let mut files = StdVec::new();
+    if manifest.is_empty() {
+        return (id, files);
+    }
     files.push((blaze_toolchain::Hex::of(&id.0).as_str().to_string(), manifest));
-    for p in [library, bstd] {
-        files.push((blaze_toolchain::Hex::of(&digest(&p)).as_str().to_string(), p));
+    for (digest, p) in [(library_id, library), (bstd_id, bstd)] {
+        files.push((blaze_toolchain::Hex::of(&digest).as_str().to_string(), p));
     }
     (id, files)
 }

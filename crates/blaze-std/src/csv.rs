@@ -547,7 +547,7 @@ mod tests {
                 let parts = usize::try_from(tape.int_in(0..=3, "parts")).unwrap_or(0);
                 let mut cell = OwnString::new_in(alloc);
                 for _ in 0..parts {
-                    let pick = usize::try_from(tape.below(PIECES.len() as u64, "piece")).unwrap_or(0);
+                    let pick = tape.index(PIECES.len(), "piece");
                     cell.push_str(PIECES[pick]);
                 }
                 row.push(cell);

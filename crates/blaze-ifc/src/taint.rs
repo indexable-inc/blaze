@@ -74,7 +74,7 @@ pub enum TaintError {
     AbsolutePathEscape { source: TaintSource },
     /// Relative path contained a Windows/mixed backslash separator (`\`).
     BackslashSeparator { source: TaintSource, byte_offset: usize },
-    /// Relative path contained a directory traversal segment (`..` or `.`).
+    /// Relative path contained a traversal segment or reserved device alias.
     PathTraversalSegment { source: TaintSource, byte_offset: usize },
     /// Relative path contained an empty segment (`//` or trailing `/`).
     EmptyPathSegment { source: TaintSource, byte_offset: usize },
@@ -125,7 +125,7 @@ impl fmt::Display for TaintError {
             ),
             TaintError::PathTraversalSegment { source, byte_offset } => write!(
                 f,
-                "blaze-ifc::taint({}): traversal segment (`..`/`.`) at offset {byte_offset} rejected by PathJailSink",
+                "blaze-ifc::taint({}): unsafe path segment at offset {byte_offset} rejected by PathJailSink",
                 source.as_str()
             ),
             TaintError::EmptyPathSegment { source, byte_offset } => write!(
@@ -225,6 +225,13 @@ impl SinkKind for RangeSink {
 /// Deliberately omits `Deref`, `AsRef`, `Display`, `Into<T>`, and `Index`. Tainted values cannot
 /// be passed to host sinks or used as slice lengths without passing through a typed validation
 /// gate returning [`Sanitized<T, Sink>`].
+/// Arbitrary callbacks cannot inspect the payload before validation.
+///
+/// ```compile_fail
+/// use blaze_ifc::taint::Untrusted;
+/// let mut observed = false;
+/// let _ = Untrusted::new(1u32).map_tainted(|raw| observed = raw != 0);
+/// ```
 #[must_use = "Untrusted<T> must pass through a typed validation gate before reaching any sink"]
 pub struct Untrusted<T> {
     value: T,
@@ -250,12 +257,6 @@ impl<T> Untrusted<T> {
     pub const fn source(&self) -> TaintSource {
         self.source
     }
-
-    /// Transform a tainted value while preserving its taint wrapper and origin.
-    #[inline]
-    pub fn map_tainted<U>(self, f: impl FnOnce(T) -> U) -> Untrusted<U> {
-        Untrusted { value: f(self.value), source: self.source }
-    }
 }
 
 impl<T> fmt::Debug for Untrusted<T> {
@@ -266,12 +267,12 @@ impl<T> fmt::Debug for Untrusted<T> {
 
 /// Proof-carrying value validated specifically for sink `S`.
 ///
-/// The sink type parameter `S` is invariant (`PhantomData<fn() -> S>`), preventing cross-sink
+/// The sink type parameter `S` is invariant (`PhantomData<fn(S) -> S>`), preventing cross-sink
 /// substitution (e.g. passing HTML-validated text to [`SqlQueryBuilder`]).
 #[must_use = "Sanitized<T, S> carries a sink-specific validation proof"]
 pub struct Sanitized<T, S: SinkKind> {
     value: T,
-    _sink: PhantomData<fn() -> S>,
+    _sink: PhantomData<fn(S) -> S>,
 }
 
 impl<T, S: SinkKind> Sanitized<T, S> {
@@ -360,6 +361,13 @@ impl<'a> Untrusted<&'a str> {
                     byte_offset: idx,
                 });
             }
+            if b == b'\\' {
+                return Err(TaintError::UnsafeSqlSequence {
+                    source: self.source,
+                    kind: "backslash-escape `\\`",
+                    byte_offset: idx,
+                });
+            }
             if let Some(&next) = bytes.get(idx.saturating_add(1)) {
                 if b == b'-' && next == b'-' {
                     return Err(TaintError::UnsafeSqlSequence {
@@ -395,7 +403,8 @@ impl<'a> Untrusted<&'a str> {
     /// - leading `/` or `\` or Windows drive prefixes (`C:...`),
     /// - any `\` separator,
     /// - any `.` or `..` traversal segment (`../../etc/passwd`, `a/../b`, `./x`),
-    /// - any empty segment (`//` or trailing `/`).
+    /// - any empty segment (`//` or trailing `/`),
+    /// - Windows device aliases, streams, and components subject to trailing dot/space trimming.
     pub fn validate_rel_path(self) -> Result<Sanitized<&'a str, PathJailSink>, TaintError> {
         let s = self.value;
         let bytes = s.as_bytes();
@@ -416,12 +425,6 @@ impl<'a> Untrusted<&'a str> {
         if matches!(bytes.first(), Some(b'/' | b'\\')) {
             return Err(TaintError::AbsolutePathEscape { source: self.source });
         }
-        if let (Some(&first), Some(&b':')) = (bytes.first(), bytes.get(1))
-            && first.is_ascii_alphabetic()
-        {
-            return Err(TaintError::AbsolutePathEscape { source: self.source });
-        }
-
         for (idx, &b) in bytes.iter().enumerate() {
             if b == 0 {
                 return Err(TaintError::NullByte {
@@ -447,36 +450,39 @@ impl<'a> Untrusted<&'a str> {
         }
 
         let mut seg_start = 0usize;
-        for (idx, &b) in bytes.iter().enumerate() {
-            if b == b'/' {
-                let seg = bytes.get(seg_start..idx).unwrap_or(&[]);
-                if seg.is_empty() {
-                    return Err(TaintError::EmptyPathSegment {
-                        source: self.source,
-                        byte_offset: seg_start,
-                    });
-                }
-                if seg == b"." || seg == b".." {
-                    return Err(TaintError::PathTraversalSegment {
-                        source: self.source,
-                        byte_offset: seg_start,
-                    });
-                }
-                seg_start = idx.saturating_add(1);
+        for segment in s.split('/') {
+            if segment.is_empty() {
+                return Err(TaintError::EmptyPathSegment {
+                    source: self.source,
+                    byte_offset: seg_start,
+                });
             }
-        }
-        let tail = bytes.get(seg_start..).unwrap_or(&[]);
-        if tail.is_empty() {
-            return Err(TaintError::EmptyPathSegment {
-                source: self.source,
-                byte_offset: seg_start,
-            });
-        }
-        if tail == b"." || tail == b".." {
-            return Err(TaintError::PathTraversalSegment {
-                source: self.source,
-                byte_offset: seg_start,
-            });
+            if segment.contains(':') {
+                return Err(TaintError::AbsolutePathEscape { source: self.source });
+            }
+            // Win32 recognizes devices even with an extension or a space before the dot.
+            let stem = match segment.split_once('.') {
+                Some((name, _)) => name.trim_end_matches(' '),
+                None => segment,
+            };
+            let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+                .iter()
+                .any(|name| stem.eq_ignore_ascii_case(name));
+            let port = match (stem.get(..3), stem.get(3..)) {
+                (Some(prefix), Some(number)) => {
+                    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                        && (matches!(number.as_bytes(), [b'0'..=b'9'])
+                            || matches!(number, "¹" | "²" | "³"))
+                }
+                (None, _) | (_, None) => false,
+            };
+            if device || port || segment.ends_with('.') || segment.ends_with(' ') {
+                return Err(TaintError::PathTraversalSegment {
+                    source: self.source,
+                    byte_offset: seg_start,
+                });
+            }
+            seg_start += segment.len() + 1;
         }
 
         Ok(Sanitized::mint(s))
@@ -496,12 +502,22 @@ impl<'a> Untrusted<&'a str> {
             });
         }
         for (idx, ch) in s.char_indices() {
-            if ch == '\0' {
-                return Err(TaintError::NullByte {
-                    source: self.source,
-                    sink: HtmlSink::NAME,
-                    byte_offset: idx,
-                });
+            if let Ok(b) = u8::try_from(u32::from(ch)) {
+                if b == 0 {
+                    return Err(TaintError::NullByte {
+                        source: self.source,
+                        sink: HtmlSink::NAME,
+                        byte_offset: idx,
+                    });
+                }
+                if (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7f {
+                    return Err(TaintError::ControlByte {
+                        source: self.source,
+                        sink: HtmlSink::NAME,
+                        byte: b,
+                        byte_offset: idx,
+                    });
+                }
             }
             if matches!(ch, '<' | '>' | '&' | '"' | '\'') {
                 return Err(TaintError::UnescapedHtmlChar {
@@ -522,26 +538,41 @@ impl<'a> Untrusted<&'a str> {
     ) -> Result<Sanitized<BoundedBuf<N>, HtmlSink>, TaintError> {
         let mut out = BoundedBuf::<N>::new();
         for (idx, ch) in self.value.char_indices() {
-            if ch == '\0' {
-                return Err(TaintError::NullByte {
-                    source: self.source,
-                    sink: HtmlSink::NAME,
-                    byte_offset: idx,
-                });
+            if let Ok(b) = u8::try_from(u32::from(ch)) {
+                if b == 0 {
+                    return Err(TaintError::NullByte {
+                        source: self.source,
+                        sink: HtmlSink::NAME,
+                        byte_offset: idx,
+                    });
+                }
+                if (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7f {
+                    return Err(TaintError::ControlByte {
+                        source: self.source,
+                        sink: HtmlSink::NAME,
+                        byte: b,
+                        byte_offset: idx,
+                    });
+                }
             }
+            let mut utf8 = [0u8; 4];
             let escaped: &str = match ch {
                 '&' => "&amp;",
                 '<' => "&lt;",
                 '>' => "&gt;",
                 '"' => "&quot;",
                 '\'' => "&#x27;",
-                _ => {
-                    let mut utf8 = [0u8; 4];
-                    let piece = ch.encode_utf8(&mut utf8);
-                    out.push_str(piece, HtmlSink::NAME)?;
-                    continue;
-                }
+                _ => ch.encode_utf8(&mut utf8),
             };
+            let got = out.len() + escaped.len();
+            if got > MAX_HTML_LEN {
+                return Err(TaintError::ExceedsMaxLen {
+                    source: self.source,
+                    sink: HtmlSink::NAME,
+                    got,
+                    max: MAX_HTML_LEN,
+                });
+            }
             out.push_str(escaped, HtmlSink::NAME)?;
         }
         Ok(Sanitized::mint(out))
@@ -734,18 +765,18 @@ impl<const N: usize> BoundedBuf<N> {
         self.len == 0
     }
 
+    fn end_after(&self, needed: usize, sink: &'static str) -> Result<usize, TaintError> {
+        let remaining = N.saturating_sub(self.len);
+        if needed > remaining {
+            return Err(TaintError::SinkBufferOverflow { sink, needed, remaining });
+        }
+        Ok(self.len.saturating_add(needed))
+    }
+
     /// Append a UTF-8 string slice, failing loudly on capacity overflow.
     pub fn push_str(&mut self, s: &str, sink_name: &'static str) -> Result<(), TaintError> {
         let src = s.as_bytes();
-        let remaining = N.saturating_sub(self.len);
-        if src.len() > remaining {
-            return Err(TaintError::SinkBufferOverflow {
-                sink: sink_name,
-                needed: src.len(),
-                remaining,
-            });
-        }
-        let end = self.len.saturating_add(src.len());
+        let end = self.end_after(src.len(), sink_name)?;
         if let Some(dst) = self.bytes.get_mut(self.len..end) {
             dst.copy_from_slice(src);
             self.len = end;
@@ -754,7 +785,7 @@ impl<const N: usize> BoundedBuf<N> {
             Err(TaintError::SinkBufferOverflow {
                 sink: sink_name,
                 needed: src.len(),
-                remaining,
+                remaining: N.saturating_sub(self.len),
             })
         }
     }
@@ -772,8 +803,9 @@ impl<const N: usize> fmt::Debug for BoundedBuf<N> {
     }
 }
 
-/// Typed SQL sink that accepts ONLY compile-time `&'static str` query fragments and
-/// [`Sanitized<&str, SqlSink>`] bound parameters (refusing [`Untrusted`] at compile time).
+/// SQL literal renderer. Static clauses must be trusted SQL, with each binding
+/// at a complete string-literal position. A static lifetime alone does not
+/// establish provenance. Use standard SQL single-quote escaping and UTF-8.
 pub struct SqlQueryBuilder<const CAP: usize> {
     query: BoundedBuf<CAP>,
     param_count: u32,
@@ -782,13 +814,29 @@ pub struct SqlQueryBuilder<const CAP: usize> {
 impl<const CAP: usize> SqlQueryBuilder<CAP> {
     /// Start a new typed SQL query from a static SQL template prefix.
     pub fn new(static_prefix: &'static str) -> Result<Self, TaintError> {
-        let mut query = BoundedBuf::new();
-        query.push_str(static_prefix, SqlSink::NAME)?;
-        Ok(Self { query, param_count: 0 })
+        let mut builder = Self { query: BoundedBuf::new(), param_count: 0 };
+        builder.push_static(static_prefix)?;
+        Ok(builder)
     }
 
-    /// Append a compile-time static SQL clause.
+    /// Append an unquoted clause. Only bind_param may introduce a literal.
     pub fn push_static(&mut self, fragment: &'static str) -> Result<(), TaintError> {
+        // Keep every bind point outside quoted identifiers, strings and comments,
+        // including a comment opener split over two consecutive fragments.
+        let mut previous = self.query.as_str().as_bytes().last().copied();
+        for (byte_offset, byte) in fragment.bytes().enumerate() {
+            if matches!(byte, 0 | b'\'' | b'"' | b'`' | b'\\' | b'$' | b'#' | b'[')
+                || (previous == Some(b'-') && byte == b'-')
+                || (previous == Some(b'/') && byte == b'*')
+            {
+                return Err(TaintError::UnsafeSqlSequence {
+                    source: TaintSource::External,
+                    kind: "unsupported SQL clause delimiter",
+                    byte_offset,
+                });
+            }
+            previous = Some(byte);
+        }
         self.query.push_str(fragment, SqlSink::NAME)
     }
 
@@ -796,8 +844,19 @@ impl<const CAP: usize> SqlQueryBuilder<CAP> {
     ///
     /// Passing [`Untrusted<&str>`] or [`Sanitized<&str, HtmlSink>`] fails at compile time.
     pub fn bind_param(&mut self, param: &Sanitized<&str, SqlSink>) -> Result<(), TaintError> {
+        let value = *param.as_inner();
+        let quotes = value.bytes().filter(|&byte| byte == b'\'').count();
+        // Both summands are bounded by MAX_SQL_PARAM_LEN. Check the counter
+        // before mutating the query so every failure leaves the builder intact.
+        let needed = value.len() + quotes + 2;
+        let next_count = self.param_count.checked_add(1).ok_or(TaintError::SinkBufferOverflow {
+            sink: SqlSink::NAME,
+            needed: 1,
+            remaining: 0,
+        })?;
+        self.query.end_after(needed, SqlSink::NAME)?;
         self.query.push_str("'", SqlSink::NAME)?;
-        for ch in param.as_inner().chars() {
+        for ch in value.chars() {
             if ch == '\'' {
                 self.query.push_str("''", SqlSink::NAME)?;
             } else {
@@ -806,7 +865,7 @@ impl<const CAP: usize> SqlQueryBuilder<CAP> {
             }
         }
         self.query.push_str("'", SqlSink::NAME)?;
-        self.param_count = self.param_count.saturating_add(1);
+        self.param_count = next_count;
         Ok(())
     }
 
@@ -826,6 +885,7 @@ impl<const CAP: usize> SqlQueryBuilder<CAP> {
 }
 
 impl PathJailSink {
+    /// This is a lexical join. The filesystem opener must enforce confinement across symlinks.
     /// Join a static jail root directory with a [`Sanitized<&str, PathJailSink>`] relative path.
     ///
     /// Passing [`Untrusted<&str>`] fails at compile time.
@@ -833,7 +893,22 @@ impl PathJailSink {
         jail_root: &'static str,
         rel_path: &Sanitized<&str, PathJailSink>,
     ) -> Result<BoundedBuf<CAP>, TaintError> {
+        if jail_root.is_empty() {
+            return Err(TaintError::EmptyInput {
+                source: TaintSource::External,
+                sink: PathJailSink::NAME,
+            });
+        }
         let mut out = BoundedBuf::new();
+        for (byte_offset, byte) in jail_root.bytes().enumerate() {
+            if byte == 0 {
+                return Err(TaintError::NullByte {
+                    source: TaintSource::External,
+                    sink: PathJailSink::NAME,
+                    byte_offset,
+                });
+            }
+        }
         let trimmed_root = jail_root.trim_end_matches('/');
         out.push_str(trimmed_root, PathJailSink::NAME)?;
         out.push_str("/", PathJailSink::NAME)?;
@@ -848,15 +923,7 @@ impl HtmlSink {
         tag: &'static str,
         body: &Sanitized<&str, HtmlSink>,
     ) -> Result<BoundedBuf<CAP>, TaintError> {
-        let mut out = BoundedBuf::new();
-        out.push_str("<", HtmlSink::NAME)?;
-        out.push_str(tag, HtmlSink::NAME)?;
-        out.push_str(">", HtmlSink::NAME)?;
-        out.push_str(body.as_inner(), HtmlSink::NAME)?;
-        out.push_str("</", HtmlSink::NAME)?;
-        out.push_str(tag, HtmlSink::NAME)?;
-        out.push_str(">", HtmlSink::NAME)?;
-        Ok(out)
+        Self::render_text(tag, body.as_inner())
     }
 
     /// Render a static HTML tag wrapping an escaped [`Sanitized<BoundedBuf<M>, HtmlSink>`] node.
@@ -864,11 +931,44 @@ impl HtmlSink {
         tag: &'static str,
         body: &Sanitized<BoundedBuf<M>, HtmlSink>,
     ) -> Result<BoundedBuf<CAP>, TaintError> {
+        Self::render_text(tag, body.as_inner().as_str())
+    }
+
+    fn render_text<const CAP: usize>(
+        tag: &str,
+        text: &str,
+    ) -> Result<BoundedBuf<CAP>, TaintError> {
+        let Some(first) = tag.chars().next() else {
+            return Err(TaintError::EmptyInput {
+                source: TaintSource::External,
+                sink: HtmlSink::NAME,
+            });
+        };
+        // HTML text escaping cannot establish safety in a script or stylesheet.
+        if !first.is_ascii_alphabetic()
+            || tag.eq_ignore_ascii_case("script")
+            || tag.eq_ignore_ascii_case("style")
+        {
+            return Err(TaintError::UnescapedHtmlChar {
+                source: TaintSource::External,
+                ch: first,
+                byte_offset: 0,
+            });
+        }
+        for (byte_offset, ch) in tag.char_indices() {
+            if !ch.is_ascii_alphanumeric() && ch != '-' {
+                return Err(TaintError::UnescapedHtmlChar {
+                    source: TaintSource::External,
+                    ch,
+                    byte_offset,
+                });
+            }
+        }
         let mut out = BoundedBuf::new();
         out.push_str("<", HtmlSink::NAME)?;
         out.push_str(tag, HtmlSink::NAME)?;
         out.push_str(">", HtmlSink::NAME)?;
-        out.push_str(body.as_inner().as_str(), HtmlSink::NAME)?;
+        out.push_str(text, HtmlSink::NAME)?;
         out.push_str("</", HtmlSink::NAME)?;
         out.push_str(tag, HtmlSink::NAME)?;
         out.push_str(">", HtmlSink::NAME)?;
@@ -883,6 +983,7 @@ impl ShellArgSink {
         arg: &Sanitized<&str, ShellArgSink>,
     ) -> Result<(), TaintError> {
         if !cmdline.is_empty() {
+            cmdline.end_after(arg.as_inner().len().saturating_add(1), ShellArgSink::NAME)?;
             cmdline.push_str(" ", ShellArgSink::NAME)?;
         }
         cmdline.push_str(arg.as_inner(), ShellArgSink::NAME)
@@ -892,6 +993,17 @@ impl ShellArgSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_range_preserves_origin_and_never_mints_a_proof() {
+        for source in [TaintSource::Http, TaintSource::SfiCompartment] {
+            let input = Untrusted::from_boundary(7u32, source);
+            assert_eq!(
+                input.validate_range(8, 6),
+                Err(TaintError::ValueOutOfRange { source, got: 7, min: 8, max: 6 })
+            );
+        }
+    }
 
     #[test]
     fn path_traversal_and_escapes_rejected_loudly() {
@@ -935,6 +1047,38 @@ mod tests {
         let full: BoundedBuf<128> =
             PathJailSink::join_jailed("/var/lib/blaze-jail", &clean).expect("join succeeds");
         assert_eq!(full.as_str(), "/var/lib/blaze-jail/tenants/42/report.txt");
+    }
+
+    #[test]
+    fn sql_capacity_error_preserves_query_and_count() {
+        let mut query = SqlQueryBuilder::<13>::new("SELECT ").expect("prefix fits");
+        let long = Untrusted::new("alice").validate_sql_param().expect("valid name");
+        assert!(matches!(
+            query.bind_param(&long),
+            Err(TaintError::SinkBufferOverflow { needed: 7, remaining: 6, .. })
+        ));
+        assert_eq!(query.as_sql(), "SELECT ");
+        assert_eq!(query.param_count(), 0);
+        let short = Untrusted::new("dave").validate_sql_param().expect("valid name");
+        query.bind_param(&short).expect("exact fit");
+        assert_eq!(query.as_sql(), "SELECT 'dave'");
+        assert_eq!(query.param_count(), 1);
+    }
+
+    #[test]
+    fn shell_capacity_error_preserves_command() {
+        let mut cmd = BoundedBuf::<8>::new();
+        let first = Untrusted::new("echo").validate_shell_arg().expect("valid command");
+        ShellArgSink::push_arg(&mut cmd, &first).expect("command fits");
+        let long = Untrusted::new("blue").validate_shell_arg().expect("valid word");
+        assert!(matches!(
+            ShellArgSink::push_arg(&mut cmd, &long),
+            Err(TaintError::SinkBufferOverflow { needed: 5, remaining: 4, .. })
+        ));
+        assert_eq!(cmd.as_str(), "echo");
+        let short = Untrusted::new("red").validate_shell_arg().expect("valid word");
+        ShellArgSink::push_arg(&mut cmd, &short).expect("exact fit");
+        assert_eq!(cmd.as_str(), "echo red");
     }
 
     #[test]
@@ -1005,5 +1149,33 @@ mod tests {
             .expect("within bounds");
         let sub = slice_with_bounded_len(&data, good_len).expect("slice");
         assert_eq!(sub, &[10, 20, 30]);
+    }
+
+    #[test]
+    fn sql_backslash_html_control_and_empty_jail_root_are_rejected() {
+        assert!(matches!(
+            Untrusted::from_boundary("o\\' OR 1=1", TaintSource::Http).validate_sql_param(),
+            Err(TaintError::UnsafeSqlSequence { byte_offset: 1, .. })
+        ));
+        assert!(matches!(
+            Untrusted::from_boundary("hello\x07world", TaintSource::Http).validate_html_escaped(),
+            Err(TaintError::ControlByte { byte: 0x07, byte_offset: 5, .. })
+        ));
+        assert!(matches!(
+            Untrusted::from_boundary("hello\x1bworld", TaintSource::Http)
+                .escape_html_into::<64>(),
+            Err(TaintError::ControlByte { byte: 0x1b, byte_offset: 5, .. })
+        ));
+        assert!(Untrusted::from_boundary("line1\n\tline2\r\n", TaintSource::Http)
+            .validate_html_escaped()
+            .is_ok());
+
+        let clean = Untrusted::from_boundary("file.txt", TaintSource::Http)
+            .validate_rel_path()
+            .expect("valid relative path");
+        assert!(matches!(
+            PathJailSink::join_jailed::<64>("", &clean),
+            Err(TaintError::EmptyInput { .. })
+        ));
     }
 }

@@ -111,6 +111,11 @@ impl<'a> Env<'a> {
     /// A native input given (native-inputs.md): `var` set to `guest`, the input's mount
     /// (`/native/<name>`), in its sorted place, so it is in the key as every variable is.
     pub fn give_native<'v>(&mut self, var: &'v str, guest: &str, alloc: Alloc<'a>) -> Result<(), VarTaken<'v>> {
+        // These names belong to the jobserver even before for_run installs them.
+        // Accepting them would key one mount and pass another value to the script.
+        if matches!(var, "NUM_JOBS" | "CARGO_MAKEFLAGS") {
+            return Err(VarTaken { var });
+        }
         match self.vars.binary_search_by(|(n, _)| n.as_str().cmp(var)) {
             Ok(_) => Err(VarTaken { var }),
             Err(at) => {
@@ -124,16 +129,16 @@ impl<'a> Env<'a> {
 impl Env<'_> {
     pub fn get(&self, name: &str) -> Option<&str> {
         let at = self.vars.binary_search_by(|(n, _)| n.as_str().cmp(name)).ok()?;
-        Some(self.vars[at].1.as_str())
+        Some(self.vars.get(at)?.1.as_str())
     }
 
     /// Appends the bytes the key hashes: a count, then each name and value length-prefixed.
     pub fn encode(&self, out: &mut GuardedVec<'_, u8>) {
-        out.extend_from_slice(&(self.vars.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crate::wire_len(self.vars.len()).to_le_bytes());
         for (name, value) in self.vars.iter() {
-            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(&crate::wire_len(name.len()).to_le_bytes());
             out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            out.extend_from_slice(&crate::wire_len(value.len()).to_le_bytes());
             out.extend_from_slice(value.as_bytes());
         }
     }
@@ -147,11 +152,11 @@ impl Env<'_> {
             vars.push((GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(value, alloc)));
         }
         for (name, value) in job_vars(jobs, alloc) {
-            match vars.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
-                // The keyed environment never holds a job variable (`env` sets none); a caller's
-                // own `Env` that did is overridden, as the last `export` would.
-                Ok(at) => vars[at].1 = value,
-                Err(at) => vars.insert_shift(at, (GuardedString::from_str_in(name, alloc), value)),
+            let at = vars.partition_point(|(n, _)| n.as_str() < name);
+            // Override any job variable supplied by the caller.
+            match vars.get_mut(at) {
+                Some((n, previous)) if n.as_str() == name => *previous = value,
+                Some(_) | None => vars.insert_shift(at, (GuardedString::from_str_in(name, alloc), value)),
             }
         }
         RunEnv { vars }
@@ -168,7 +173,7 @@ pub struct RunEnv<'a> {
 impl RunEnv<'_> {
     pub fn get(&self, name: &str) -> Option<&str> {
         let at = self.vars.binary_search_by(|(n, _)| n.as_str().cmp(name)).ok()?;
-        Some(self.vars[at].1.as_str())
+        Some(self.vars.get(at)?.1.as_str())
     }
 }
 
@@ -187,7 +192,7 @@ pub enum Jobs<'s> {
 /// crate's `Client::configure`: both spellings, for old and new make):
 /// `-j --jobserver-fds=fifo:<fifo> --jobserver-auth=fifo:<fifo>`.
 pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
-    let mut out = GuardedString::with_capacity_in(2 * fifo.len() + 48, alloc);
+    let mut out = GuardedString::with_capacity_in(fifo.len().saturating_mul(2).saturating_add(48), alloc);
     out.push_str("-j --jobserver-fds=fifo:");
     out.push_str(fifo);
     out.push_str(" --jobserver-auth=fifo:");
@@ -219,20 +224,28 @@ fn shout(out: &mut CapString, name: &str) using alloc: Alloc<'_> {
     }
 }
 
-/// The 16 hex digits naming a configuration in `OUT_DIR`'s path: of the package's name and
-/// version, the features and the target and its cfgs.
-fn config(given: &Given<'_, '_>) -> [u8; 16] {
-    let mut hasher = Hasher::new("blaze v2 build-script out-dir 1");
-    hasher.part(given.package.name.as_bytes()).part(given.package.version.as_bytes()).part(given.target.as_bytes());
+/// The 16 hex digits naming a configuration in `OUT_DIR`'s path. Frame features
+/// and cfgs separately and use the guest root so host checkout paths stay private.
+fn config<'a>(given: &Given<'_, '_>, digits: &'a mut [u8; 16]) -> &'a str {
+    let mut hasher = Hasher::new("blaze v2 build-script out-dir 2");
+    hasher
+        .part(given.package.name.as_bytes())
+        .part(given.package.version.as_bytes())
+        .part(given.seen.mount().as_bytes())
+        .part(given.seen.folder().as_bytes())
+        .part(given.host.as_bytes())
+        .part(given.target.as_bytes())
+        .update(&crate::wire_len(given.features.len()).to_le_bytes());
     for feature in given.features {
         hasher.part(feature.as_bytes());
     }
+    hasher.update(&crate::wire_len(given.target_cfg.len()).to_le_bytes());
     for atom in given.target_cfg {
         hasher.part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|v| v.as_bytes()));
     }
     let id = hasher.finish();
-    let Some(first) = id.0.first_chunk::<8>() else { unreachable!("a content id is 32 bytes") };
-    blaze_hex::encode_array(first)
+    let [a, b, c, d, e, f, g, h, ..] = id.0;
+    blaze_hex::encode_array_str(&[a, b, c, d, e, f, g, h], digits)
 }
 
 /// `major.minor.patch[-pre][+build]` split as Cargo's `CARGO_PKG_VERSION_*` give it.
@@ -279,16 +292,17 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
     // `CARGO_CFG_*`: atoms of one name joined; the atoms are sorted, so a name's are adjacent.
     let mut at = 0;
     let cfg = given.target_cfg;
-    while at < cfg.len() {
-        let cfg_name = cfg[at].name.as_str();
+    while let Some(first) = cfg.get(at) {
+        let cfg_name = first.name.as_str();
         let mut end = at;
+        let mut separator = "";
         text.0.clear();
-        while end < cfg.len() && cfg[end].name.as_str() == cfg_name {
-            if let Some(value) = &cfg[end].value {
-                if !text.0.is_empty() {
-                    text.0.push(',');
-                }
+        while let Some(atom) = cfg.get(end).filter(|atom| atom.name.as_str() == cfg_name) {
+            if let Some(value) = &atom.value {
+                // An empty string is a value too, including in the first position.
+                text.0.push_str(separator);
                 text.0.push_str(value);
+                separator = ",";
             }
             end += 1;
         }
@@ -301,12 +315,11 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
         at = end;
     }
 
-    let config = config(given);
     text.0.clear();
     text.0.push_str("/target/debug/build/");
     text.0.push_str(given.package.name);
     text.0.push('-');
-    text.0.push_str(core::str::from_utf8(&config).unwrap_or(""));
+    text.0.push_str(config(given, &mut [0; 16]));
     text.0.push_str("/out");
     set("OUT_DIR", text.0.as_str());
     set("TARGET", given.target);

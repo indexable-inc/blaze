@@ -18,7 +18,7 @@ use bstd::mem::Frame;
 
 pub(super) use crate::code_pool::LirKeyCtx;
 use crate::code_pool::{DepBodyIrRecord, PoolGrant, SerialMaker, VerifyCandidate};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::{CliError, run_package};
 
 use super::error::{ExportCliError, Ignore, box_err, owned_fmt, owned_str};
@@ -177,7 +177,7 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
                 }
                 continue;
             }
-            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
+            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, &put.bytes)
                 .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
             match put.class {
                 blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(cas_key) },
@@ -216,17 +216,25 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
             lent.commit()
                 .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
         }
-        let exists = lent
+        let existing_tag = lent
             .tag_of(&put.key)
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
-        let wrote = if exists.is_some() {
+        let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+        let wrote = if let Some(found) = existing_tag {
+            if found != tag {
+                return Err(box_err(ExportCliError::Decode {
+                    symbol: put.key.0.0,
+                    what: "dep/toolchain BZAIR01 body",
+                    shown: owned_str("unexpected store tag on body IR record", heap.alloc()),
+                }, heap));
+            }
             false
         } else {
             let ns = crate::engine_body_record::namespace_for_class(put.class);
             lent.put(
                 &put.key,
                 ns,
-                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                tag,
                 put.bytes.as_slice(),
             )
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
@@ -637,12 +645,12 @@ pub(super) fn is_closed_lir_stub(tabled: ItemKey, name: &[u8], entry: &[u8], ids
     if !decl_ok || !ok {
         return false;
     }
-    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    use blaze_ladder::code_records::reads::ReadKind;
     for row in view.reads() {
         let Ok((question, _)) = row else {
             return false;
         };
-        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let is_drop_impl = question.first().copied().and_then(ReadKind::of) == Some(ReadKind::DropImpl);
         let Some(q_name) = question.get(9..) else {
             return false;
         };
@@ -809,6 +817,13 @@ fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
             },
             heap,
         ));
+    }
+    if walk_edge_cache_rec_key(held.bytes) != rec_key {
+        return Err(box_err(ExportCliError::Decode {
+            symbol: rec_key.0.0,
+            what: "BLZCEG01 walk edge cache",
+            shown: owned_str("walk edge cache bytes do not match the pointed record key", heap.alloc()),
+        }, heap));
     }
     let decoded = WalkEdgeCache::decode(held.bytes, alloc).map_err(|why| {
         box_err(
@@ -1323,7 +1338,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
         cold_flight_key(key, lir_only_instance, lir_key_ctx).map(|flight_key| (key, flight_key))
     });
     let made = if let Some((root, (key, flight_key))) = codes.flight_root().zip(flight_keys) {
-        use crate::code_store::{CodeHandoff, single_flight_code_entry};
+        use blaze_cli_store_ops::code_store::{CodeHandoff, single_flight_code_entry};
         use crate::single_flight::FlightRunError;
         use blaze_ladder::body_ids::WalkError;
         use blaze_ladder::code_records::reads::Verdict;

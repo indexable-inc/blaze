@@ -71,7 +71,24 @@ fn an_unknown_intrinsic_is_named_in_every_root() {
     w.konst("E2", "u8", "g()");
     w.build();
     let item = w.key("an_intrinsic_not_in_the_table");
-    let want = std::format!("{:?}", Refusal::UnknownIntrinsic { item });
+    let want = alloc::format!("{:?}", Refusal::UnknownIntrinsic { item });
     assert_eq!(refusal(&mut w, "E1"), want, "the first root");
     assert_eq!(refusal(&mut w, "E2"), want, "the second root, from the kept code");
+}
+
+#[test]
+fn copied_constants_cannot_publish_writable_temporaries() -> Result<(), crate::ConstError<'static>> {
+    let mut w = world();
+    let cell = w.strukt("UnsafeCell", &[("value", "u8")]);
+    w.unsafe_cell_is(cell);
+    w.strukt("Wrapper", &[("cell", "UnsafeCell")]);
+    w.konst("CELL", "&Wrapper", "&Wrapper { cell: UnsafeCell { value: 1 } }");
+    w.konst("MUTABLE", "&mut u8", "&mut 1u8");
+    w.konst("EMPTY", "&mut ()", "&mut ()");
+    w.build();
+    for name in ["CELL", "MUTABLE"] {
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::WriteToImmutable), "{name}");
+    }
+    w.eval("EMPTY")?;
+    Ok(())
 }

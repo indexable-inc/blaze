@@ -5,8 +5,10 @@
 
 use blaze_math::{Vec3, pow, sqrt};
 
-use crate::brdf::{SurfacePbr, fresnel_schlick_roughness, multi_scatter_boost, specular_ao};
+use crate::brdf::{SurfacePbr, direction, fresnel_schlick_roughness, multi_scatter_boost, specular_ao, unit};
 use crate::texture::fbm3;
+use crate::tonemap::radiance;
+use crate::zip_rgb;
 
 /// Procedural HDRI environment map presets (Z-up world convention by default; caller supplies
 /// world-up vector so both Y-up and Z-up engines work identically).
@@ -36,9 +38,12 @@ pub struct DominantLight {
     pub angular_radius: f64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DominantLight>() == 56);
+
 /// Return the primary shadow-casting light matching `preset` for a world whose up-axis is `up`.
 pub fn dominant_light(preset: EnvironmentPreset, up: Vec3) -> DominantLight {
-    let (right, forward) = basis_from_up(up);
+    let (right, forward, up) = basis_from_up(up);
     let make_dir = |r: f64, f: f64, u: f64| (right * r + forward * f + up * u).normalized().unwrap_or(up);
     match preset {
         EnvironmentPreset::StudioSoftbox => DominantLight {
@@ -64,9 +69,13 @@ pub fn dominant_light(preset: EnvironmentPreset, up: Vec3) -> DominantLight {
     }
 }
 
-/// Sample the procedural HDRI radiance (linear RGB, unbounded HDR) in unit direction `dir`.
+/// Sample the procedural HDRI radiance in direction `dir`. A missing direction
+/// contributes no light. A missing world-up axis uses the Z-up convention.
 pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f64; 3] {
-    let (right, forward) = basis_from_up(up);
+    let (right, forward, up) = basis_from_up(up);
+    let Some(dir) = dir.normalized() else {
+        return [0.0; 3];
+    };
     let u = dir.dot(up).clamp(-1.0, 1.0);
     let r = dir.dot(right);
     let f = dir.dot(forward);
@@ -76,7 +85,7 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
             // High-contrast neutral commercial photography studio (velvety dark-slate cyclorama
             // backdrop + elevated pure-white strip softboxes for dramatic metal/glass contrast!).
             let horizon = pow(1.0 - u.abs(), 5.0);
-            let mut col = if u >= 0.0 {
+            let [mut red, mut green, mut blue] = if u >= 0.0 {
                 let base = 0.042 + 0.045 * u + 0.068 * horizon;
                 [base * 0.97, base * 0.99, base * 1.04]
             } else {
@@ -87,23 +96,20 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
             // Primary overhead strip softbox (creates crisp specular roll-off along curved barrels!).
             if u > 0.54 && r.abs() < 0.65 && f.abs() < 0.34 {
                 let edge = smoothstep(0.54, 0.64, u) * smoothstep(0.65, 0.50, r.abs()) * smoothstep(0.34, 0.20, f.abs());
-                col[0] += 10.2 * edge;
-                col[1] += 10.3 * edge;
-                col[2] += 10.6 * edge;
+                red += 10.2 * edge;
+                green += 10.3 * edge;
+                blue += 10.6 * edge;
             }
             // Crisp neutral-white elevated front-left key softbox (high enough to reflect in glass, never in horizon!).
             let key_dir = (right * -0.46 - forward * 0.58 + up * 0.68).normalized().unwrap_or(up);
             let k = smoothstep(0.87, 0.96, dir.dot(key_dir));
-            col[0] += 8.2 * k;
-            col[1] += 8.1 * k;
-            col[2] += 8.0 * k;
+            red += 8.2 * k;
+            green += 8.1 * k;
+            blue += 8.0 * k;
             // Cool-white sharp front-right rim kicker strip (sculpts silhouette & optical glass reflections!).
             let rim_dir = (right * 0.72 - forward * 0.38 + up * 0.58).normalized().unwrap_or(right);
             let rm = smoothstep(0.86, 0.96, dir.dot(rim_dir));
-            col[0] += 4.6 * rm;
-            col[1] += 5.1 * rm;
-            col[2] += 6.0 * rm;
-            col
+            [red + 4.6 * rm, green + 5.1 * rm, blue + 6.0 * rm]
         }
         EnvironmentPreset::GoldenHour => {
             let sun_dir = (right * -0.78 - forward * 0.52 + up * 0.42).normalized().unwrap_or(up);
@@ -116,18 +122,10 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                 let horizon = [1.45, 0.84, 0.44];
                 let mut col = if t < 0.35 {
                     let k = t / 0.35;
-                    [
-                        horizon[0] + (mid[0] - horizon[0]) * k,
-                        horizon[1] + (mid[1] - horizon[1]) * k,
-                        horizon[2] + (mid[2] - horizon[2]) * k,
-                    ]
+                    zip_rgb(horizon, mid, |a, b| a + (b - a) * k)
                 } else {
                     let k = (t - 0.35) / 0.65;
-                    [
-                        mid[0] + (zenith[0] - mid[0]) * k,
-                        mid[1] + (zenith[1] - mid[1]) * k,
-                        mid[2] + (zenith[2] - mid[2]) * k,
-                    ]
+                    zip_rgb(mid, zenith, |a, b| a + (b - a) * k)
                 };
 
                 // Soft high-altitude wispy golden-hour clouds projected onto a dome plane.
@@ -144,18 +142,14 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                             0.58 + 0.62 * sun_rim,
                             0.54 + 0.28 * sun_rim,
                         ];
-                        col = core::array::from_fn(|i| {
-                            col[i] * (1.0 - cloud * 0.62) + cloud_col[i] * (cloud * 0.62)
-                        });
+                        col = zip_rgb(col, cloud_col, |sky, c| sky * (1.0 - cloud * 0.62) + c * (cloud * 0.62));
                     }
                 }
 
                 // Mie forward scattering halo around the sun + crisp HDR solar disc.
                 let halo = pow(sun_cos.max(0.0), 7.0) * 1.35;
                 let disc = smoothstep(0.994, 0.9992, sun_cos) * 14.0;
-                col[0] += (halo + disc) * 1.28;
-                col[1] += (halo + disc) * 0.86;
-                col[2] += (halo + disc) * 0.44;
+                col = zip_rgb(col, [1.28, 0.86, 0.44], |sky, tint| sky + (halo + disc) * tint);
 
                 // Distant atmospheric alpine mountain range & forested foothills near horizon (`u in [0, 0.18]`).
                 if u < 0.19 {
@@ -164,18 +158,20 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                     let ridge_far = 0.038 + 0.122 * pow(fbm3(az_p, 4), 1.32) + 0.016 * peak_detail;
                     let tree_jagged = fbm3(Vec3::new(r * 26.0 + 3.1, f * 26.0 - 1.4, 3.2), 3);
                     let ridge_near = 0.016 + 0.056 * pow(fbm3(Vec3::new(r * 5.2 + 4.1, f * 5.2 - 2.3, 1.8), 4), 1.35) + 0.012 * tree_jagged;
-                    let haze_col = [0.78 + 0.36 * sun_cos.max(0.0), 0.56 + 0.20 * sun_cos.max(0.0), 0.52];
+                    let haze_red = 0.78 + 0.36 * sun_cos.max(0.0);
+                    let haze_green = 0.56 + 0.20 * sun_cos.max(0.0);
+                    let haze_blue = 0.52;
                     if u < ridge_far {
                         let edge = smoothstep(ridge_far, ridge_far - 0.005, u);
                         // Sun-kissed snowfields along upper alpine ridges!
                         let snow = smoothstep(ridge_far - 0.024, ridge_far - 0.004, u) * smoothstep(0.38, 0.70, peak_detail);
                         let sun_face = 0.35 + 0.65 * sun_cos.max(0.0);
                         let m_far = [
-                            0.14 + 0.34 * haze_col[0] + 0.58 * snow * sun_face,
-                            0.17 + 0.30 * haze_col[1] + 0.44 * snow * sun_face,
-                            0.27 + 0.29 * haze_col[2] + 0.36 * snow * sun_face,
+                            0.14 + 0.34 * haze_red + 0.58 * snow * sun_face,
+                            0.17 + 0.30 * haze_green + 0.44 * snow * sun_face,
+                            0.27 + 0.29 * haze_blue + 0.36 * snow * sun_face,
                         ];
-                        col = core::array::from_fn(|i| col[i] + (m_far[i] - col[i]) * edge * 0.85);
+                        col = zip_rgb(col, m_far, |sky, ridge| sky + (ridge - sky) * edge * 0.85);
                     }
                     if u < ridge_near {
                         let edge = smoothstep(ridge_near, ridge_near - 0.004, u);
@@ -183,11 +179,11 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                         let mist = smoothstep(0.036, 0.0, u);
                         let canopy_var = 0.72 + 0.52 * tree_jagged;
                         let m_near = [
-                            0.055 * canopy_var + 0.22 * haze_col[0] * (0.28 + 0.72 * mist),
-                            0.088 * canopy_var + 0.19 * haze_col[1] * (0.28 + 0.72 * mist),
-                            0.082 * canopy_var + 0.15 * haze_col[2] * (0.28 + 0.72 * mist),
+                            0.055 * canopy_var + 0.22 * haze_red * (0.28 + 0.72 * mist),
+                            0.088 * canopy_var + 0.19 * haze_green * (0.28 + 0.72 * mist),
+                            0.082 * canopy_var + 0.15 * haze_blue * (0.28 + 0.72 * mist),
                         ];
-                        col = core::array::from_fn(|i| col[i] + (m_near[i] - col[i]) * edge * 0.94);
+                        col = zip_rgb(col, m_near, |sky, ridge| sky + (ridge - sky) * edge * 0.94);
                     }
                 }
                 col
@@ -196,7 +192,7 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                 let g = (-u).clamp(0.0, 1.0);
                 let base = [0.24 - 0.12 * g, 0.21 - 0.10 * g, 0.14 - 0.07 * g];
                 let rim = pow(sun_cos.max(0.0), 3.0) * 0.18;
-                [base[0] + rim * 1.2, base[1] + rim * 0.85, base[2] + rim * 0.5]
+                zip_rgb(base, [1.2, 0.85, 0.5], |ground, tint| ground + rim * tint)
             }
         }
         EnvironmentPreset::OvercastSky => {
@@ -204,7 +200,7 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                 let t = pow(u, 0.6);
                 let h = [0.68, 0.72, 0.78];
                 let z = [0.95, 1.00, 1.08];
-                [h[0] + (z[0] - h[0]) * t, h[1] + (z[1] - h[1]) * t, h[2] + (z[2] - h[2]) * t]
+                zip_rgb(h, z, |a, b| a + (b - a) * t)
             } else {
                 let g = (-u).clamp(0.0, 1.0);
                 [0.24 - 0.10 * g, 0.24 - 0.10 * g, 0.25 - 0.10 * g]
@@ -226,18 +222,14 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                 let door_mask = smoothstep(0.24, 0.14, u);
                 let pillar = smoothstep(0.12, 0.24, blaze_math::cos(blaze_math::atan2(f, r) * 8.0).abs());
                 let bay = door_mask * (0.30 + 0.70 * pillar);
-                col[0] += 0.38 * bay;
-                col[1] += 0.44 * bay;
-                col[2] += 0.54 * bay;
+                col = zip_rgb(col, [0.38, 0.44, 0.54], |c, tint| c + tint * bay);
             }
             // High architectural clerestory window band around upper hangar wall (`u in [0.28, 0.42]`).
             if u > 0.28 && u < 0.42 {
                 let cw = smoothstep(0.28, 0.31, u) * smoothstep(0.42, 0.39, u);
                 let mullion = smoothstep(0.18, 0.32, blaze_math::sin(blaze_math::atan2(f, r) * 12.0).abs());
                 let w = cw * mullion;
-                col[0] += 1.35 * w;
-                col[1] += 1.55 * w;
-                col[2] += 1.85 * w;
+                col = zip_rgb(col, [1.35, 1.55, 1.85], |c, tint| c + tint * w);
             }
             // Dual razor-sharp cool-white industrial overhead LED light banks (gleam on fuselage!).
             if u > 0.48 {
@@ -245,17 +237,12 @@ pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f6
                 let strip2 = smoothstep(0.20, 0.09, (r + 0.36).abs()) * smoothstep(0.72, 0.54, f.abs());
                 let truss = 0.25 + 0.75 * smoothstep(0.12, 0.25, blaze_math::sin(f * 18.0).abs());
                 let s = (strip1 + strip2) * smoothstep(0.48, 0.62, u) * truss;
-                col[0] += 8.6 * s;
-                col[1] += 9.4 * s;
-                col[2] += 10.6 * s;
+                col = zip_rgb(col, [8.6, 9.4, 10.6], |c, tint| c + tint * s);
             }
             // Warm sodium hangar work-lamp accent on one flank (orange-teal aerospace color contrast!).
             let lamp_dir = (right * 0.85 - forward * 0.32 + up * 0.22).normalized().unwrap_or(right);
             let l = smoothstep(0.84, 0.96, dir.dot(lamp_dir));
-            col[0] += 6.2 * l;
-            col[1] += 3.0 * l;
-            col[2] += 0.85 * l;
-            col
+            zip_rgb(col, [6.2, 3.0, 0.85], |c, tint| c + tint * l)
         }
     }
 }
@@ -279,7 +266,6 @@ pub fn eval_ibl(
 /// 1-bounce hemisphere GI with sky visibility and emissive bounce) replaces the unoccluded
 /// environment diffuse irradiance while keeping roughness-filtered GGX specular, clearcoat,
 /// sheen, and dielectric transmission.
-#[allow(clippy::too_many_arguments)]
 pub fn eval_ibl_with_irradiance(
     preset: EnvironmentPreset,
     surface: &SurfacePbr,
@@ -291,85 +277,83 @@ pub fn eval_ibl_with_irradiance(
     intensity: f64,
     override_irradiance: Option<[f64; 3]>,
 ) -> [f64; 3] {
-    let ndotv = n.dot(v).clamp(1e-4, 1.0);
-    let rough = surface.roughness.clamp(0.04, 1.0);
+    let (Some(n), Some(v)) = (direction(n), direction(v)) else {
+        return [0.0; 3];
+    };
+    let (t, b) = match (direction(t), direction(b)) {
+        (Some(t), Some(b)) => (t, b),
+        (None, _) | (Some(_), None) => {
+            let (right, forward, _) = basis_from_up(n);
+            (right, forward)
+        }
+    };
+    let surface = surface.bounded();
+    let intensity = radiance(intensity);
+    let ndotv = unit(n.dot(v)).max(1e-4);
+    let rough = surface.roughness;
     let f0 = surface.f0();
     let f = fresnel_schlick_roughness(ndotv, f0, rough);
     let ms = multi_scatter_boost(f0, rough, ndotv);
-    let ao = surface.ao.clamp(0.0, 1.0);
+    let ao = surface.ao;
     let spec_ao = specular_ao(ndotv, ao, rough);
 
     // 1. Diffuse irradiance: either caller-supplied GI (already includes sky visibility!) or
     //    deterministic 5-direction environment quadrature modulated by `ao`.
     let (irr, diff_ao) = match override_irradiance {
-        Some(gi) => (gi, 1.0),
+        Some(gi) => (gi.map(radiance), 1.0),
         None => (sample_irradiance(preset, n, t, b, up), ao),
     };
-    let kd_scale = (1.0 - surface.metallic.clamp(0.0, 1.0)) * (1.0 - surface.transmission.clamp(0.0, 1.0));
-    let diff = [
-        irr[0] * surface.base_colour[0] * (1.0 - f[0]) * kd_scale * diff_ao,
-        irr[1] * surface.base_colour[1] * (1.0 - f[1]) * kd_scale * diff_ao,
-        irr[2] * surface.base_colour[2] * (1.0 - f[2]) * kd_scale * diff_ao,
-    ];
+    let kd_scale = (1.0 - surface.metallic) * (1.0 - surface.transmission);
+    let diffuse_input = zip_rgb(irr, surface.base_colour, |light, base| light * base);
+    let diff = zip_rgb(diffuse_input, f, |c, fresnel| c * (1.0 - fresnel) * kd_scale * diff_ao);
 
     // 2. Roughness-filtered GGX specular reflection along reflected vector `r`.
     let r_dir = (n * (2.0 * ndotv) - v).normalized().unwrap_or(n);
     let prefiltered = sample_prefiltered_env(preset, r_dir, t, b, rough, surface.anisotropy, up);
     // Analytic split-sum BRDF LUT approximation (Karis 2013 / Lazarov).
     let (brdf_scale, brdf_bias) = env_brdf_approx(rough, ndotv);
-    let spec = [
-        prefiltered[0] * (f[0] * brdf_scale + brdf_bias) * ms[0] * spec_ao,
-        prefiltered[1] * (f[1] * brdf_scale + brdf_bias) * ms[1] * spec_ao,
-        prefiltered[2] * (f[2] * brdf_scale + brdf_bias) * ms[2] * spec_ao,
-    ];
+    let reflected = zip_rgb(prefiltered, f, |c, fresnel| c * (fresnel * brdf_scale + brdf_bias));
+    let spec = zip_rgb(reflected, ms, |c, boost| c * boost * spec_ao);
 
     // 3. Physical dielectric transmission (Snell refraction into environment for glass/canopies).
     let mut trans = [0.0; 3];
-    let tr = surface.transmission.clamp(0.0, 1.0);
+    let tr = surface.transmission;
     if tr > 1e-4 {
         let eta = 1.0 / surface.ior.max(1.0);
         let k = (1.0 - eta * eta * (1.0 - ndotv * ndotv)).max(0.0);
         let refract_dir = ((v * -eta) + n * (eta * ndotv - sqrt(k))).normalized().unwrap_or(v * -1.0);
         let env_t = sample_prefiltered_env(preset, refract_dir, t, b, rough * 0.5, 0.0, up);
-        trans = [
-            env_t[0] * surface.base_colour[0] * (1.0 - f[0]) * tr,
-            env_t[1] * surface.base_colour[1] * (1.0 - f[1]) * tr,
-            env_t[2] * surface.base_colour[2] * (1.0 - f[2]) * tr,
-        ];
+        let tinted = zip_rgb(env_t, surface.base_colour, |light, base| light * base);
+        trans = zip_rgb(tinted, f, |c, fresnel| c * (1.0 - fresnel) * tr);
     }
 
     // 4. Optional clearcoat reflection lobe.
-    let cc = surface.clearcoat.clamp(0.0, 1.0);
+    let cc = surface.clearcoat;
     let (base_atten, cc_col) = if cc > 1e-4 {
-        let cc_r = surface.clearcoat_roughness.clamp(0.04, 1.0);
-        let fc = fresnel_schlick_roughness(ndotv, [0.04; 3], cc_r)[0] * cc;
+        let cc_r = surface.clearcoat_roughness;
+        let [fresnel, _, _] = fresnel_schlick_roughness(ndotv, [0.04; 3], cc_r);
+        let fc = fresnel * cc;
         let cc_env = sample_prefiltered_env(preset, r_dir, t, b, cc_r, 0.0, up);
         let (cs, cb) = env_brdf_approx(cc_r, ndotv);
         let c_ao = specular_ao(ndotv, ao, cc_r);
         let w = (fc * cs + cb * cc) * c_ao;
-        (1.0 - fc, [cc_env[0] * w, cc_env[1] * w, cc_env[2] * w])
+        (1.0 - fc, cc_env.map(|c| c * w))
     } else {
         (1.0, [0.0; 3])
     };
 
     // 5. Optional grazing sheen ambient lift.
-    let sheen_max = surface.sheen_colour[0].max(surface.sheen_colour[1]).max(surface.sheen_colour[2]);
+    let [red, green, blue] = surface.sheen_colour;
+    let sheen_max = red.max(green).max(blue);
     let sheen = if sheen_max > 1e-4 {
         let grazing = pow(1.0 - ndotv, 3.0) * (0.25 + 0.75 * surface.sheen_roughness);
-        [
-            irr[0] * surface.sheen_colour[0] * grazing * ao,
-            irr[1] * surface.sheen_colour[1] * grazing * ao,
-            irr[2] * surface.sheen_colour[2] * grazing * ao,
-        ]
+        zip_rgb(irr, surface.sheen_colour, |light, tint| light * tint * grazing * ao)
     } else {
         [0.0; 3]
     };
 
-    [
-        ((diff[0] + spec[0] + trans[0] + sheen[0]) * base_atten + cc_col[0]) * intensity,
-        ((diff[1] + spec[1] + trans[1] + sheen[1]) * base_atten + cc_col[1]) * intensity,
-        ((diff[2] + spec[2] + trans[2] + sheen[2]) * base_atten + cc_col[2]) * intensity,
-    ]
+    let base = [spec, trans, sheen].into_iter().fold(diff, |sum, layer| zip_rgb(sum, layer, |a, b| a + b));
+    zip_rgb(base, cc_col, |c, coat| radiance((c * base_atten + coat) * intensity))
 }
 
 fn sample_irradiance(preset: EnvironmentPreset, n: Vec3, t: Vec3, b: Vec3, up: Vec3) -> [f64; 3] {
@@ -382,7 +366,7 @@ fn sample_irradiance(preset: EnvironmentPreset, n: Vec3, t: Vec3, b: Vec3, up: V
     ];
     dirs.into_iter().fold([0.0; 3], |acc, (d, w)| {
         let s = sample_environment(preset, d, up);
-        [acc[0] + s[0] * w, acc[1] + s[1] * w, acc[2] + s[2] * w]
+        zip_rgb(acc, s, |sum, sample| sum + sample * w)
     })
 }
 
@@ -401,7 +385,9 @@ fn sample_prefiltered_env(
     if cone < 0.015 {
         return sample_environment(preset, r_dir, up);
     }
-    let helper = if r_dir.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    // Rotate the quadrature directions with the scene, including isotropic lobes.
+    let (right, _, vertical) = basis_from_up(up);
+    let helper = if r_dir.dot(vertical).abs() < 0.9 { vertical } else { right };
     let u_ax = if anisotropy.abs() > 1e-3 {
         (t - r_dir * r_dir.dot(t)).normalized().unwrap_or_else(|| helper.cross(r_dir).normalized().unwrap_or(t))
     } else {
@@ -420,58 +406,90 @@ fn sample_prefiltered_env(
     ];
     taps.into_iter().fold([0.0; 3], |acc, (d, w)| {
         let s = sample_environment(preset, d, up);
-        [acc[0] + s[0] * w, acc[1] + s[1] * w, acc[2] + s[2] * w]
+        zip_rgb(acc, s, |sum, sample| sum + sample * w)
     })
 }
 
 /// Analytic approximation to the GGX split-sum BRDF integration LUT (Lazarov / Unreal Mobile).
 #[inline]
 fn env_brdf_approx(roughness: f64, ndotv: f64) -> (f64, f64) {
-    let c0 = [-1.0, -0.0275, -0.572, 0.022];
-    let c1 = [1.0, 0.0425, 1.04, -0.04];
-    let r = [
-        roughness * c0[0] + c1[0],
-        roughness * c0[1] + c1[1],
-        roughness * c0[2] + c1[2],
-        roughness * c0[3] + c1[3],
-    ];
-    let a004 = (r[0] * r[0]).min(pow(2.0, -9.28 * ndotv)) * r[0] + r[1];
-    let scale = (-1.04 * a004 + r[2]).clamp(0.0, 1.0);
-    let bias = (1.04 * a004 + r[3]).clamp(0.0, 1.0);
+    let r0 = 1.0 - roughness;
+    let r1 = roughness * -0.0275 + 0.0425;
+    let r2 = roughness * -0.572 + 1.04;
+    let r3 = roughness * 0.022 - 0.04;
+    let a004 = (r0 * r0).min(pow(2.0, -9.28 * ndotv)) * r0 + r1;
+    let scale = (-1.04 * a004 + r2).clamp(0.0, 1.0);
+    let bias = (1.04 * a004 + r3).clamp(0.0, 1.0);
     (scale, bias)
 }
 
 #[inline]
-fn basis_from_up(up: Vec3) -> (Vec3, Vec3) {
+fn basis_from_up(up: Vec3) -> (Vec3, Vec3, Vec3) {
     let up = up.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let ref_v = if up.z.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
-    let right = ref_v.cross(up).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    // CAD to glTF maps (x, y, z) to (x, z, -y). Keep +X as right
+    // for both up axes by projecting it onto the horizontal plane.
+    let reference = if up.x.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let right = (reference - up * up.dot(reference)).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let forward = up.cross(right).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    (right, forward)
+    (right, forward, up)
 }
 
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    let span = edge1 - edge0;
+    if !span.is_finite() || span.abs() <= f64::EPSILON {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = unit((x - edge0) / span);
     t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_math::Vec3;
+
+    use super::{EnvironmentPreset, dominant_light, eval_ibl, sample_environment, sample_irradiance, sample_prefiltered_env};
+    use crate::brdf::SurfacePbr;
+
+    #[test]
+    fn cad_to_gltf_rotation_preserves_lighting_and_rough_reflections() {
+        let turn = |v: Vec3| Vec3::new(v.x, v.z, -v.y);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let t = Vec3::new(1.0, 0.0, 0.0);
+        let b = up.cross(t);
+        let surface = SurfacePbr { roughness: 0.75, metallic: 0.9, ..SurfacePbr::DEFAULT };
+        for preset in [
+            EnvironmentPreset::StudioSoftbox,
+            EnvironmentPreset::GoldenHour,
+            EnvironmentPreset::OvercastSky,
+            EnvironmentPreset::HangarBay,
+        ] {
+            let dir = dominant_light(preset, up).direction;
+            assert!(turn(dir).dot(dominant_light(preset, turn(up)).direction) > 1.0 - 1e-10);
+            let sky = sample_environment(preset, dir, up);
+            let turned_sky = sample_environment(preset, turn(dir), turn(up));
+            let light = eval_ibl(preset, &surface, up, t, b, dir, up, 1.0);
+            let turned_light = eval_ibl(preset, &surface, turn(up), turn(t), turn(b), turn(dir), turn(up), 1.0);
+            for c in 0..3 {
+                assert!((sky[c] - turned_sky[c]).abs() < 1e-8);
+                assert!((light[c] - turned_light[c]).abs() < 1e-8);
+            }
+        }
+    }
 
     #[test]
     fn golden_hour_channel_blends_produce_finite_deterministic_radiance() {
         let up = Vec3::new(0.0, 0.0, 1.0);
         // Directions exercising cloud layer (u > 0.04), far alpine ridge, near forest foothill, and ground.
         let dirs = [
-            Vec3::new(0.45, 0.25, 0.35).normalized().unwrap(),
-            Vec3::new(0.70, 0.50, 0.08).normalized().unwrap(),
-            Vec3::new(0.70, 0.50, 0.01).normalized().unwrap(),
-            Vec3::new(-0.78, -0.52, 0.42).normalized().unwrap(),
-            Vec3::new(0.30, -0.40, -0.50).normalized().unwrap(),
+            Vec3::new(0.45, 0.25, 0.35),
+            Vec3::new(0.70, 0.50, 0.08),
+            Vec3::new(0.70, 0.50, 0.01),
+            Vec3::new(-0.78, -0.52, 0.42),
+            Vec3::new(0.30, -0.40, -0.50),
         ];
         for dir in dirs {
+            let Some(dir) = dir.normalized() else { panic!("invalid sky direction") };
             let a = sample_environment(EnvironmentPreset::GoldenHour, dir, up);
             let b = sample_environment(EnvironmentPreset::GoldenHour, dir, up);
             assert!(a.map(f64::to_bits) == b.map(f64::to_bits), "GoldenHour must be bit-deterministic");
@@ -482,9 +500,9 @@ mod tests {
     #[test]
     fn irradiance_and_prefiltered_env_fold_match_manual_sum_bits() {
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let n = Vec3::new(0.3, -0.4, 0.8660254).normalized().unwrap();
-        let t = Vec3::new(0.8, 0.6, 0.0).normalized().unwrap();
-        let b = n.cross(t).normalized().unwrap();
+        let Some(n) = Vec3::new(0.3, -0.4, 0.8660254).normalized() else { panic!("invalid normal") };
+        let Some(t) = Vec3::new(0.8, 0.6, 0.0).normalized() else { panic!("invalid tangent") };
+        let Some(b) = n.cross(t).normalized() else { panic!("invalid bitangent") };
         let presets = [
             EnvironmentPreset::StudioSoftbox,
             EnvironmentPreset::GoldenHour,

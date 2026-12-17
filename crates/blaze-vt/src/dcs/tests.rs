@@ -37,11 +37,27 @@ fn put_all(h: &mut DcsHandler<'_>, bytes: &[u8]) {
 fn keys(cmd: Option<DcsCommand<'_>>) -> StdVec<StdVec<u8>> {
     match cmd {
         Some(DcsCommand::XtGetTcap(x)) => x.keys().map(<[u8]>::to_vec).collect(),
-        other => panic!("not XTGETTCAP: {other:?}"),
+        other @ (None | Some(DcsCommand::Decrqss(_) | DcsCommand::Tmux(_))) => {
+            panic!("not XTGETTCAP: {other:?}")
+        }
     }
 }
 
 // --- dcs.zig ---
+
+#[test]
+fn oversized_dcs_limit_and_refusal_counters_are_bounded() {
+    let mut h = DcsHandler::new_in(
+        DcsOpts { max_bytes: usize::MAX, ..OPTS },
+        testing::heap().alloc(),
+    );
+    assert_eq!(h.opts.max_bytes, DcsOpts::MAX_BYTES);
+    h.stats = DcsStats { over_cap: u64::MAX, alloc_refused: u64::MAX };
+    let full = h.stats();
+    h.refused(Refusal::OverCap { max_bytes: DcsOpts::MAX_BYTES });
+    h.refused(Refusal::Alloc);
+    assert_eq!(h.stats(), full);
+}
 
 #[test]
 fn unknown_dcs_command() {
@@ -239,7 +255,7 @@ fn inventory_8_anything_else_is_ignored() {
     ] {
         assert_eq!(hook(&mut h, inter, params, f), None);
         put_all(&mut h, b"#0;2;0;0;0~~");
-        assert_eq!(h.unhook(), None, "{inter:?} {params:?} {}", f as char);
+        assert_eq!(h.unhook(), None, "{inter:?} {params:?} {}", char::from(f));
     }
 }
 
@@ -322,7 +338,7 @@ fn parser() -> ControlParser<'static> {
 
 fn feed_none(c: &mut ControlParser<'_>, bytes: &[u8]) {
     for &b in bytes {
-        assert_eq!(c.put(b), Ok(None), "byte {:?}", b as char);
+        assert_eq!(c.put(b), Ok(None), "byte {:?}", char::from(b));
     }
 }
 
@@ -637,7 +653,16 @@ fn any_dcs_bytes_hold_the_cap_and_never_panic() {
                 let held = match n {
                     Note::BlockEnd(d) | Note::BlockErr(d) => d.len(),
                     Note::Output { data, .. } => data.len(),
-                    _ => 0,
+                    Note::Enter
+                    | Note::Exit
+                    | Note::SessionChanged { .. }
+                    | Note::SessionsChanged
+                    | Note::LayoutChange { .. }
+                    | Note::WindowAdd { .. }
+                    | Note::WindowRenamed { .. }
+                    | Note::WindowPaneChanged { .. }
+                    | Note::ClientDetached { .. }
+                    | Note::ClientSessionChanged { .. } => 0,
                 };
                 assert!(held <= max, "a notification larger than the cap");
             }

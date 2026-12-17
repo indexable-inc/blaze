@@ -17,13 +17,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let Some(cmd) = osc::parse(data, end) else { return self.unsupported() };
         match cmd {
             Command::SemanticPrompt(sp) => self.semantic_prompt(&sp),
-            Command::ChangeWindowTitle(title) => {
-                // stream.zig: a title that is not UTF-8 is ignored.
-                if core::str::from_utf8(title).is_err() {
-                    return self.unsupported();
-                }
-                self.set_title(title);
-            }
+            Command::ChangeWindowTitle(title) => self.set_title(title),
             Command::ClipboardContents { kind, data } => self.clipboard(kind, data),
             Command::ReportPwd(url) => self.report_pwd(url),
             Command::MouseShape(name) => match MouseShape::from_name(name) {
@@ -75,7 +69,9 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             if !fits {
                 return;
             }
-            if replies.len() + bytes.len() > cap || replies.try_reserve(bytes.len()).is_err() {
+            if bytes.len() > cap.saturating_sub(replies.len())
+                || replies.try_reserve(bytes.len()).is_err()
+            {
                 fits = false;
                 return;
             }
@@ -83,7 +79,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         });
         if !fits {
             self.replies.truncate(start);
-            self.stats.replies_dropped += 1;
+            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
         }
         if fx.palette {
             self.effect(Effect::PaletteChanged);
@@ -99,33 +95,50 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         }
         let engine = blaze_base64::STANDARD;
         let caps = self.opts.caps;
+        let alloc = self.effects.alloc;
         let bytes = &mut self.effects.bytes;
         let mark = bytes.len();
-        let most = engine.decoded_len_most(data.len());
-        if mark + most > caps.effect_bytes || bytes.try_reserve(most).is_err() {
-            self.stats.effects_dropped += 1;
+        // Padding occupies wire bytes but consumes no effect storage.
+        let symbols = data.strip_suffix(b"==").or_else(|| data.strip_suffix(b"=")).unwrap_or(data);
+        let most = engine.decoded_len_most(symbols.len());
+        let Some(end) = mark.checked_add(most).filter(|&end| end <= caps.effect_bytes) else {
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
+            return;
+        };
+        if (with alloc = alloc { bytes.try_resize(end, 0) }).is_err() {
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             return;
         }
-        bytes.resize(mark + most, 0);
-        let n = match engine.decode_into(data, &mut bytes[mark..]) {
-            Ok(n) => n,
-            Err(_) => {
+        let Some(out) = bytes.get_mut(mark..) else {
+            bytes.truncate(mark);
+            return self.unsupported();
+        };
+        let n = match engine.decode_into(data, out) {
+            Ok(n) if n <= most => n,
+            Ok(_) | Err(_) => {
                 bytes.truncate(mark);
                 return self.unsupported();
             }
         };
+        let Some(contents) = super::Span::checked(mark, n, caps.effect_bytes) else {
+            bytes.truncate(mark);
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
+            return;
+        };
         bytes.truncate(mark + n);
-        let contents = super::Span { start: mark as u32, len: n as u32 };
         if !self.effects.push(Effect::ClipboardWrite { clipboard, contents }, caps.effects) {
             self.effects.bytes.truncate(mark);
-            self.stats.effects_dropped += 1;
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
         }
     }
 
     /// OSC 7 (termio `reportPwd`): empty clears the directory; otherwise a `file://` or
     /// `kitty-shell-cwd://` URL naming this host gives its path, percent-decoded for `file`.
     fn report_pwd(&mut self, url: &[u8]) {
-        let url = &url[..url.len().min(self.opts.caps.pwd)];
+        // Truncation can turn a remote authority into a local one or change the path.
+        if url.len() > self.opts.caps.pwd {
+            return self.unsupported();
+        }
         if url.is_empty() {
             self.pwd.clear();
             return self.effect(Effect::PwdChanged);
@@ -133,42 +146,30 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let Some((path, raw)) = local_path(url, self.opts.hostname) else {
             return self.unsupported();
         };
-        self.pwd.clear();
-        let mut fits = self.pwd.try_reserve(path.len()).is_ok();
-        if fits {
-            if raw {
-                self.pwd.extend_from_slice(path);
-            } else {
-                let pwd = &mut self.pwd;
-                let decoded = osc::url_percent_decode(path, &mut |b| {
-                    if pwd.try_push(b).is_err() {
-                        fits = false;
-                    }
-                });
-                if decoded.is_err() {
-                    self.pwd.clear();
-                    return self.unsupported();
-                }
-            }
+        // Stage after the current path so a malformed escape cannot clear a valid cwd.
+        let start = self.pwd.len();
+        if let Err(f) = (with alloc = self.alloc { self.pwd.try_reserve(path.len()) }) {
+            self.primary.note(crate::screen::Refused::Alloc(f));
+            return;
         }
-        if !fits {
-            self.pwd.clear();
-            self.stats.unsupported += 1;
+        if raw {
+            with alloc = self.alloc { self.pwd.extend_from_slice(path); };
+        } else if osc::url_percent_decode(path, &mut |b| with alloc = self.alloc { self.pwd.push(b) }).is_err() {
+            self.pwd.truncate(start);
+            return self.unsupported();
         }
+        if self.pwd.iter().skip(start).any(|&b| b == 0) {
+            self.pwd.truncate(start);
+            return self.unsupported();
+        }
+        let len = self.pwd.len() - start;
+        self.pwd.copy_within(start.., 0);
+        self.pwd.truncate(len);
         self.effect(Effect::PwdChanged);
     }
 
     /// OSC 133 (termio `semanticPrompt`, then Terminal.zig:1736 `semanticPrompt`).
     fn semantic_prompt(&mut self, sp: &osc::SemanticPrompt<'_>) {
-        match sp.action {
-            PromptAction::EndInputStartOutput => self.effect(Effect::CommandStarted),
-            PromptAction::EndCommand => {
-                let raw = sp.exit_code().unwrap_or(0);
-                let exit_code = u8::try_from(raw).unwrap_or(1);
-                self.effect(Effect::CommandFinished { exit_code });
-            }
-            _ => {}
-        }
         match sp.action {
             PromptAction::FreshLine => self.prompt_fresh_line(),
             PromptAction::FreshLineNewPrompt | PromptAction::NewCommand => {
@@ -203,6 +204,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 self.scr().set_semantic_content(SemanticSet::Input { clear_eol: true });
             }
             PromptAction::EndInputStartOutput => {
+                self.effect(Effect::CommandStarted);
                 let s = self.scr();
                 s.set_semantic_content(SemanticSet::Output);
                 // fish: output starting at column 0 of a prompt row overwrites the prompt.
@@ -210,7 +212,12 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     s.cursor_row_mut().prompt = crate::page::RowPrompt::None;
                 }
             }
-            PromptAction::EndCommand => self.scr().set_semantic_content(SemanticSet::Output),
+            PromptAction::EndCommand => {
+                let raw = sp.exit_code().unwrap_or(0);
+                let exit_code = u8::try_from(raw).unwrap_or(1);
+                self.effect(Effect::CommandFinished { exit_code });
+                self.scr().set_semantic_content(SemanticSet::Output);
+            }
         }
     }
 
@@ -243,17 +250,14 @@ fn local_path<'u>(url: &'u [u8], hostname: &[u8]) -> Option<(&'u [u8], bool)> {
         (url.strip_prefix(b"kitty-shell-cwd://")?, true)
     };
     let slash = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
-    let authority = &rest[..slash];
-    let path = &rest[slash..];
-    let host = match authority.iter().rposition(|&b| b == b'@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
+    let authority = rest.get(..slash)?;
+    let path = rest.get(slash..)?;
+    let host = authority.rsplit(|&b| b == b'@').next()?;
     // A MAC address host (uri.zig `mac_address`) keeps its colons; otherwise one is a port.
     let host = if is_mac_address(host) {
         host
     } else {
-        &host[..host.iter().position(|&b| b == b':').unwrap_or(host.len())]
+        host.split(|&b| b == b':').next()?
     };
     if host.is_empty() || !(host == b"localhost" || (!hostname.is_empty() && host == hostname)) {
         return None;
@@ -261,7 +265,7 @@ fn local_path<'u>(url: &'u [u8], hostname: &[u8]) -> Option<(&'u [u8], bool)> {
     let path = if raw {
         path
     } else {
-        &path[..path.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(path.len())]
+        path.split(|&b| b == b'?' || b == b'#').next()?
     };
     Some((path, raw))
 }

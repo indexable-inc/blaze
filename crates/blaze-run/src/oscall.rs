@@ -236,32 +236,31 @@ pub fn resolve_path<'a>(
         None
     };
 
-    // Match `temp_dir` before `checkout_root` so a temp dir under the checkout stays `Where::Temp`.
-    if !temp_dir.is_empty() {
-        let cand = out.as_str();
-        let trimmed_temp = temp_dir.trim_end_matches('/');
-        let temp_match = strip_prefix_dir(cand, trimmed_temp).is_some()
-            || cand
-                .strip_prefix("/private")
-                .is_some_and(|stripped| strip_prefix_dir(stripped, trimmed_temp).is_some())
-            || trimmed_temp
-                .strip_prefix("/private")
-                .is_some_and(|stripped| strip_prefix_dir(cand, stripped).is_some());
-        if temp_match {
-            out.clear();
-            return Where::Temp;
+    // Only the standard macOS aliases refer to the same tree. Treating arbitrary
+    // "/private/..." paths as aliases can omit a host read from a cached result.
+    fn private_alias(path: &str) -> Option<&str> {
+        if !cfg!(target_os = "macos") {
+            return None;
         }
+        let alias = path.strip_prefix("/private")?;
+        let first = alias.strip_prefix('/')?.split('/').next()?;
+        matches!(first, "tmp" | "var" | "etc").then_some(alias)
     }
+    let under = |candidate: &str, base: &str| {
+        strip_prefix_dir(candidate, base)
+            .or_else(|| private_alias(candidate).and_then(|s| strip_prefix_dir(s, base)).map(|off| off + "/private".len()))
+            .or_else(|| private_alias(base).and_then(|s| strip_prefix_dir(candidate, s)))
+    };
 
-    if !checkout_root.is_empty() {
-        let trimmed_root = checkout_root.trim_end_matches('/');
-        let rel_start = strip_prefix_dir(out.as_str(), trimmed_root).or_else(|| {
-            out.as_str()
-                .strip_prefix("/private")
-                .and_then(|s| strip_prefix_dir(s, trimmed_root).map(|off| off + "/private".len()))
-        });
-        if let Some(start) = rel_start {
-            return Where::Root(out.as_str().get(start..).unwrap_or(""));
+    // A temp directory under the checkout stays private.
+    if under(out.as_str(), temp_dir).is_some() {
+        out.clear();
+        return Where::Temp;
+    }
+    if let Some(start) = under(out.as_str(), checkout_root) {
+        // The prefix matched complete UTF-8 components and an optional slash.
+        if let Some(relative) = out.as_str().get(start..) {
+            return Where::Root(relative);
         }
     }
 
@@ -318,7 +317,17 @@ pub fn classify_checkout_op<'p>(op: &Op<'p>, bins: &[(&'p str, &'p str)]) -> Che
             Some((_, bin_name)) => CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: bin_name }),
             None => CheckoutClass::NotKept(NotKept::Foreign),
         },
-        _ => match classify(op) {
+        Op::Open { access: Access::Write, .. }
+        | Op::Open { access: Access::Read, at: Where::Temp | Where::Constant | Where::Random }
+        | Op::Stat { at: Where::Temp | Where::Constant | Where::Random }
+        | Op::ReadDir { at: Where::Temp | Where::Constant | Where::Random }
+        | Op::Change { .. }
+        | Op::Clock(_)
+        | Op::Random
+        | Op::Connect { .. }
+        | Op::Bind { .. }
+        | Op::UnseenDescriptor
+        | Op::Foreign { .. } => match classify(op) {
             Class::Own => CheckoutClass::Own,
             Class::NotKept(why) => CheckoutClass::NotKept(why),
             Class::Refused { refusal, what } => CheckoutClass::Refused { refusal, what },
@@ -654,7 +663,18 @@ fn refused_what<'p>(op: &Op<'p>, text: &'p str) -> &'p str {
         Op::Change { at: Where::Constant } => "/dev/null",
         Op::Change { at: Where::Random } => "/dev/urandom",
         Op::Bind { loopback: false } => "a non-loopback address",
-        _ => text,
+        Op::Change { at: Where::Root(_) | Where::Temp | Where::Outside(_) }
+        | Op::Bind { loopback: true }
+        | Op::Open { .. }
+        | Op::Stat { .. }
+        | Op::ReadDir { .. }
+        | Op::Clock(_)
+        | Op::Env { .. }
+        | Op::Random
+        | Op::Connect { .. }
+        | Op::Spawn { .. }
+        | Op::UnseenDescriptor
+        | Op::Foreign { .. } => text,
     }
 }
 
@@ -682,7 +702,7 @@ pub const fn kind_name(kind: Kind) -> &'static str {
 /// The more telling of two not-kept reasons, so a run's reason does not depend on the order
 /// its calls came in: the lesser by [`NotKept`]'s declaration order.
 pub const fn first_reason(a: NotKept, b: NotKept) -> NotKept {
-    match (a as u8) <= (b as u8) {
+    match crate::result::not_kept_number(a) <= crate::result::not_kept_number(b) {
         true => a,
         false => b,
     }
@@ -691,7 +711,16 @@ pub const fn first_reason(a: NotKept, b: NotKept) -> NotKept {
 #[cfg(test)]
 mod tests {
     use super::{Class, Clock, Kind, Op, RULES, Rule, Site, classify, classify_with, key, key_with, rule};
+    use crate::guarded::GuardedString;
     use crate::plan::NotKept;
+
+    fn binary_path(root: &str, name: &str) -> GuardedString<'static> {
+        let mut path = GuardedString::from_str_in(root, blaze_own::testing::heap().alloc());
+        path.push_str(blaze_paths::home::BINS);
+        path.push_str("/");
+        path.push_str(name);
+        path
+    }
 
     /// test.md, "Not kept, refused, own", and test.md "C.
     /// End-to-end tests": a spawn of the launcher stub a `CARGO_BIN_EXE_<n>` names is traced
@@ -702,8 +731,8 @@ mod tests {
     /// Prints: `test oscall::tests::a_workspace_binary_is_traced_and_another_program_is_not ... ok`
     #[test]
     fn a_workspace_binary_is_traced_and_another_program_is_not() {
-        let stub_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-server", blaze_paths::home::BINS);
-        let cli_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-cli", blaze_paths::home::BINS);
+        let stub_owned = binary_path("/work/shop/", "shop-server");
+        let cli_owned = binary_path("/work/shop/", "shop-cli");
         let stub = stub_owned.as_str();
         let bins: [&str; 2] = [cli_owned.as_str(), stub];
         let ours = Op::Spawn { program: stub };
@@ -731,7 +760,7 @@ mod tests {
     /// Prints: `test oscall::tests::monotonic_and_cpu_clocks_keep_a_test ... ok`
     #[test]
     fn monotonic_and_cpu_clocks_keep_a_test() {
-        let bin_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-server", blaze_paths::home::BINS);
+        let bin_owned = binary_path("/work/shop/", "shop-server");
         let bins: [&str; 1] = [bin_owned.as_str()];
         for clock in [Clock::Monotonic, Clock::Cpu] {
             assert_eq!(classify(&Op::Clock(clock)), Class::Own, "{clock:?}");
@@ -767,6 +796,14 @@ mod tests {
             assert_eq!(resolve_path("/dev/null", cwd, root, temp, &mut buf), Where::Constant);
             assert_eq!(resolve_path("/dev/urandom", cwd, root, temp, &mut buf), Where::Random);
             assert_eq!(resolve_path("/etc/hosts", cwd, root, temp, &mut buf), Where::Outside("/etc/hosts"));
+            let host = "/private/Users/dev/worktrees/wt-a/Cargo.toml";
+            assert_eq!(resolve_path(host, cwd, root, temp, &mut buf), Where::Outside(host));
+            let scratch = "/private/tmp/blaze-test/row-0/scratch.bin";
+            let expected = if cfg!(target_os = "macos") { Where::Temp } else { Where::Outside(scratch) };
+            assert_eq!(resolve_path(scratch, cwd, root, temp, &mut buf), expected);
+            let file = "/tmp/wt/src/a.rs";
+            let expected = if cfg!(target_os = "macos") { Where::Root("src/a.rs") } else { Where::Outside(file) };
+            assert_eq!(resolve_path(file, cwd, "/private/tmp/wt", temp, &mut buf), expected);
         }
     }
 
@@ -776,7 +813,7 @@ mod tests {
         use crate::child::read_name;
         use crate::result::Refusal;
 
-        let helper_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/wt/{}/helper", blaze_paths::home::BINS);
+        let helper_owned = binary_path("/wt/", "helper");
         let bins = [(helper_owned.as_str(), "helper")];
         assert_eq!(
             classify_checkout_op(&Op::Open { at: Where::Root("tests/fixture.txt"), access: Access::Read }, &bins),

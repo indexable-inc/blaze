@@ -51,7 +51,6 @@ impl StorageFaultKind {
     ];
 
     /// Bit flag of this fault class in [`StorageFaultSwarm`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -66,7 +65,6 @@ impl StorageFaultKind {
     }
 
     /// Stable human-readable label for tape draws and failure reports.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -81,7 +79,6 @@ impl StorageFaultKind {
     }
 
     /// The corresponding typed reach point for [`crate::Config::must_reach_points`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -150,7 +147,6 @@ impl StorageFaultSwarm {
     }
 
     /// Returns a copy with `kind` enabled.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -159,7 +155,6 @@ impl StorageFaultSwarm {
     }
 
     /// Whether `kind` is enabled in this swarm.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -168,7 +163,6 @@ impl StorageFaultSwarm {
     }
 
     /// Whether no fault class is enabled.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -177,7 +171,6 @@ impl StorageFaultSwarm {
     }
 
     /// Number of enabled fault classes.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -194,26 +187,26 @@ impl StorageFaultSwarm {
         let mut len = 0usize;
 
         if self.has(StorageFaultKind::MissingArtifact) && state.artifacts > 0 {
-            eligible[len] = StorageFaultKind::MissingArtifact;
+            *eligible.get_mut(len)? = StorageFaultKind::MissingArtifact;
             len += 1;
         }
         if self.has(StorageFaultKind::TornTail)
             && state.artifacts > 0
             && state.unsynced_tail_bytes > 0
         {
-            eligible[len] = StorageFaultKind::TornTail;
+            *eligible.get_mut(len)? = StorageFaultKind::TornTail;
             len += 1;
         }
         if self.has(StorageFaultKind::StaleManifestRoot) && state.prior_generations > 0 {
-            eligible[len] = StorageFaultKind::StaleManifestRoot;
+            *eligible.get_mut(len)? = StorageFaultKind::StaleManifestRoot;
             len += 1;
         }
         if self.has(StorageFaultKind::ReorderedSync) && state.pending_syncs >= 2 {
-            eligible[len] = StorageFaultKind::ReorderedSync;
+            *eligible.get_mut(len)? = StorageFaultKind::ReorderedSync;
             len += 1;
         }
         if self.has(StorageFaultKind::CrashMidGc) && state.gc_phases > 0 {
-            eligible[len] = StorageFaultKind::CrashMidGc;
+            *eligible.get_mut(len)? = StorageFaultKind::CrashMidGc;
             len += 1;
         }
 
@@ -226,7 +219,7 @@ impl StorageFaultSwarm {
         if choice == 0 {
             return None;
         }
-        let kind = eligible[choice - 1];
+        let kind = *eligible.get(choice - 1)?;
         let fault = match kind {
             StorageFaultKind::MissingArtifact => {
                 let artifact_slot = if state.artifacts > 1 {
@@ -311,7 +304,9 @@ pub enum TearGranularity {
 pub struct StorageFaultState {
     /// Number of existing files/segments/indexes eligible to be unlinked or torn.
     pub artifacts: usize,
-    /// Unsynced tail byte length eligible to be torn (`0` if everything is synced).
+    /// Tearable byte count common to every eligible artifact, never a sum across files.
+    /// For heterogeneous tails, select one candidate first and pass its length with
+    /// `artifacts = 1`. Zero disables tears.
     pub unsynced_tail_bytes: usize,
     /// Number of earlier committed manifest/root generations available to revert/lag to.
     pub prior_generations: usize,
@@ -338,7 +333,6 @@ pub enum StorageFault {
 
 impl StorageFault {
     /// The fault class of this concrete fault action.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -353,7 +347,6 @@ impl StorageFault {
     }
 
     /// The typed reach point corresponding to this fault.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -366,10 +359,11 @@ impl StorageFault {
         tape.reach(self.point());
     }
 
-    /// Records reachability on `tape` and injects `self` into `target`.
+    /// Records reachability only after the target confirms the injection.
     pub fn apply<T: StorageFaultTarget>(self, target: &mut T, tape: &Tape) -> Result<(), T::Error> {
+        target.inject_storage_fault(self)?;
         self.record_reach(tape);
-        target.inject_storage_fault(self)
+        Ok(())
     }
 }
 
@@ -379,5 +373,6 @@ pub trait StorageFaultTarget {
     type Error;
 
     /// Injects `fault` into the simulated storage state (or crashes and recovers).
+    /// Return an error if the selected fault could not be applied.
     fn inject_storage_fault(&mut self, fault: StorageFault) -> Result<(), Self::Error>;
 }

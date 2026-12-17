@@ -63,14 +63,21 @@ impl From<QosError> for std::io::Error {
     fn from(error: QosError) -> std::io::Error {
         let why = std::io::Error::from_raw_os_error(error.errno);
         // alloc: an error path.
-        std::io::Error::new(why.kind(), error.to_string())
+        std::io::Error::new(why.kind(), error)
     }
 }
 
 impl Qos {
     /// Its `qos_class_t` value.
     pub const fn raw(self) -> u32 {
-        self as u32
+        match self {
+            Qos::UserInteractive => sys_proc::QOS_CLASS_USER_INTERACTIVE,
+            Qos::UserInitiated => sys_proc::QOS_CLASS_USER_INITIATED,
+            Qos::Default => sys_proc::QOS_CLASS_DEFAULT,
+            Qos::Utility => sys_proc::QOS_CLASS_UTILITY,
+            Qos::Background => sys_proc::QOS_CLASS_BACKGROUND,
+            Qos::Unspecified => sys_proc::QOS_CLASS_UNSPECIFIED,
+        }
     }
 
     /// The class of a `qos_class_t` the system reported; `None` for a value `sys/qos.h` does
@@ -95,7 +102,7 @@ impl Qos {
     pub const fn settable(self) -> Qos {
         match self {
             Qos::Unspecified => Qos::Default,
-            other => other,
+            Qos::UserInteractive | Qos::UserInitiated | Qos::Default | Qos::Utility | Qos::Background => self,
         }
     }
 
@@ -106,7 +113,7 @@ impl Qos {
         const fn rank(class: Qos) -> u32 {
             match class {
                 Qos::Unspecified => u32::MAX,
-                other => other.raw(),
+                Qos::UserInteractive | Qos::UserInitiated | Qos::Default | Qos::Utility | Qos::Background => class.raw(),
             }
         }
         rank(self) > rank(other)
@@ -171,21 +178,18 @@ impl Lowered {
 impl Drop for Lowered {
     fn drop(&mut self) {
         let Some((class, relative)) = self.was else { return };
-        // Giving a thread back a class it had is refused only for a class the system no
-        // longer allows the process (none blaze asks for): a typed failure of this job, unless
-        // the thread is unwinding a panic already, which fails the job itself; a second panic
-        // there would abort the process, and the class left lowered slows only this thread.
-        if let Err(error) = set_this_thread(class, relative)
-            && !std::thread::panicking()
-        {
-            panic!("the class the thread had before a stretch lowered to it was not given back: {error}");
+        // Drop can run during unwinding. A refused restore leaves only this thread
+        // lowered, so report the refusal without panicking even if stderr is closed.
+        if let Err(error) = set_this_thread(class, relative) {
+            use std::io::Write as _;
+            _ = writeln!(std::io::stderr().lock(), "blaze: restoring thread QoS failed: {error}");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AFTER_ANSWER, Lowered, Qos, set_this_thread, this_thread};
 
     /// The after-answer class is `utility` (0x11); an unspecified thread is given back `default`.
     #[test]
@@ -205,32 +209,32 @@ mod tests {
     #[test]
     fn a_lowered_stretch_gives_back_the_class_on_every_way_out() {
         std::thread::scope(|scope| {
-            scope
+            let joined = scope
                 .spawn(|| {
-                    set_this_thread(Qos::UserInitiated, 0).unwrap();
+                    crate::ok(set_this_thread(Qos::UserInitiated, 0));
                     {
-                        let lowered = Lowered::at_most(Qos::Utility).unwrap();
+                        let lowered = crate::ok(Lowered::at_most(Qos::Utility));
                         assert_eq!(lowered.was(), Some(Qos::UserInitiated));
-                        assert_eq!(this_thread().unwrap().0, Qos::Utility, "lowered inside the stretch");
+                        assert_eq!(crate::ok(this_thread()).0, Qos::Utility, "lowered inside the stretch");
                     }
-                    assert_eq!(this_thread().unwrap().0, Qos::UserInitiated, "given back on a return");
+                    assert_eq!(crate::ok(this_thread()).0, Qos::UserInitiated, "given back on a return");
                     let unwound = std::panic::catch_unwind(|| {
-                        let _lowered = Lowered::at_most(Qos::Utility).unwrap();
-                        assert_eq!(this_thread().unwrap().0, Qos::Utility);
+                        let _lowered = crate::ok(Lowered::at_most(Qos::Utility));
+                        assert_eq!(crate::ok(this_thread()).0, Qos::Utility);
                         panic!("a job that fails inside the stretch");
                     });
                     assert!(unwound.is_err());
-                    assert_eq!(this_thread().unwrap().0, Qos::UserInitiated, "given back on a panic");
-                    set_this_thread(Qos::Background, 0).unwrap();
+                    assert_eq!(crate::ok(this_thread()).0, Qos::UserInitiated, "given back on a panic");
+                    crate::ok(set_this_thread(Qos::Background, 0));
                     {
-                        let lowered = Lowered::at_most(Qos::Utility).unwrap();
+                        let lowered = crate::ok(Lowered::at_most(Qos::Utility));
                         assert_eq!(lowered.was(), None);
-                        assert_eq!(this_thread().unwrap().0, Qos::Background, "never raised");
+                        assert_eq!(crate::ok(this_thread()).0, Qos::Background, "never raised");
                     }
-                    assert_eq!(this_thread().unwrap().0, Qos::Background);
+                    assert_eq!(crate::ok(this_thread()).0, Qos::Background);
                 })
-                .join()
-                .unwrap();
+                .join();
+            crate::ok(joined);
         });
     }
 }

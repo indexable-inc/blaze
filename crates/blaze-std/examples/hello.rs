@@ -2,6 +2,7 @@
 //! `#[bstd::main]` makes the process's `main` that hands it over (bstd::entry).
 
 #![feature(macro_attr)]
+#![forbid(unsafe_code)]
 
 use bstd::{Cx, entry::Error, out::Out};
 

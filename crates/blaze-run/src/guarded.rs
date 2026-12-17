@@ -14,7 +14,8 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
+    let release: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    LinearGuard::new((value, alloc), release)
 }
 
 /// An owned sequence. Only the slice is exposed, keeping storage paired with its grant.
@@ -59,12 +60,9 @@ impl<'a, T> GuardedVec<'a, T> {
         self.0.0.pop()
     }
 
-    pub fn insert_shift(&mut self, index: usize, value: T) {
-        with alloc = self.alloc() { self.0.0.insert_shift(index, value) }
-    }
-
-    pub fn remove_shift(&mut self, index: usize) -> T {
-        self.0.0.remove_shift(index)
+    pub fn remove_shift(&mut self, index: usize) -> Option<T> {
+        self.as_slice().get(index)?;
+        Some(self.0.0.remove_shift(index))
     }
 
     pub fn clear(&mut self) {
@@ -75,13 +73,15 @@ impl<'a, T> GuardedVec<'a, T> {
     // elements stay initialized until truncate, including on predicate panic.
     fn compact(&mut self, mut keep: impl FnMut(&T, Option<&T>) -> bool) {
         let mut kept: usize = 0;
-        for i in 0..self.len() {
-            if keep(&self[i], kept.checked_sub(1).map(|last| &self[last])) {
+        let mut i = 0;
+        while let Some(item) = self.get(i) {
+            if keep(item, kept.checked_sub(1).and_then(|last| self.get(last))) {
                 if kept != i {
                     self.swap(kept, i);
                 }
                 kept += 1;
             }
+            i += 1;
         }
         self.truncate(kept);
     }
@@ -228,14 +228,6 @@ impl<'a> GuardedString<'a> {
     }
 }
 
-impl Deref for GuardedString<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
 impl<'a, T> GuardedVec<'a, T> {
     pub fn reserve(&mut self, additional: usize) {
         with alloc = self.alloc() { self.0.0.reserve(additional) }
@@ -249,8 +241,9 @@ impl<'a, T> GuardedVec<'a, T> {
         with alloc = self.alloc() { self.0.0.try_push(value) }
     }
 
-    pub fn remove_swap(&mut self, index: usize) -> T {
-        self.0.0.remove_swap(index)
+    pub fn remove_swap(&mut self, index: usize) -> Option<T> {
+        self.as_slice().get(index)?;
+        Some(self.0.0.remove_swap(index))
     }
 
     pub fn truncate(&mut self, len: usize) {
@@ -284,6 +277,36 @@ impl<T> Drop for Drain<'_, '_, T> {
     }
 }
 
+// Only simulation fixtures may select the test heap implicitly.
+#[cfg(test)]
+impl<T> Default for GuardedVec<'static, T> {
+    fn default() -> Self {
+        Self::new_in(blaze_own::testing::heap().alloc())
+    }
+}
+
+#[cfg(test)]
+impl<T> FromIterator<T> for GuardedVec<'static, T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut values = Self::default();
+        values.extend(iter);
+        values
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_removals_leave_the_sequence_intact() {
+    let mut items = GuardedVec::from_iter([1, 2, 3]);
+    assert_eq!(items.remove_swap(3), None);
+    assert_eq!(items.remove_shift(usize::MAX), None);
+    assert_eq!(items.as_slice(), &[1, 2, 3]);
+    assert_eq!(items.remove_swap(0), Some(1));
+    assert_eq!(items.remove_shift(0), Some(3));
+    assert_eq!(items.pop(), Some(2));
+    assert_eq!(items.remove_swap(0), None);
+}
+
 #[cfg(test)]
 #[test]
 fn dropping_a_partial_drain_releases_only_unread_elements() {
@@ -299,7 +322,7 @@ fn dropping_a_partial_drain_releases_only_unread_elements() {
     let drops = Cell::new(0);
     let mut items = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     items.extend((0..4).map(|i| Item(i, &drops)));
-    let first = items.drain(..).next().expect("first item");
+    let first = crate::test_support::must_some(items.drain(..).next(), "first item");
     assert_eq!(first.0, 0);
     assert_eq!(drops.get(), 3);
     assert!(items.is_empty());

@@ -148,10 +148,8 @@ fn world(with_facts: bool) -> (Fx, Items) {
 }
 
 fn closure_of(c: &crate::Checked<'_>, t: PTy) -> Option<(ItemKey, u32, Vec<PTy>)> {
-    match c.types.view().node(t).ok()? {
-        PNode::Closure { owner, ordinal, args } => Some((owner, ordinal, c.types.view().list(args).ok()?.to_vec())),
-        _ => None,
-    }
+    let PNode::Closure { owner, ordinal, args } = c.types.view().node(t).ok()? else { return None };
+    Some((owner, ordinal, c.types.view().list(args).ok()?.to_vec()))
 }
 
 /// ```text
@@ -294,8 +292,8 @@ fn a_closure_of_a_generic_fn_at_two_instances_is_two_types() {
     assert_eq!(d, Vec::new());
     let (ta, tb) = (c.expr_ty[ga.ix()], c.expr_ty[gb.ix()]);
     assert_ne!(ta, tb, "two instances, two types");
-    let u8_ = c.types.view().nodes().position(|n| *n == PNode::Uint(UintTy::U8)).map(|i| PTy(i as u32));
-    let u16_ = c.types.view().nodes().position(|n| *n == PNode::Uint(UintTy::U16)).map(|i| PTy(i as u32));
+    let u8_ = c.types.view().nodes().position(|n| *n == PNode::Uint(UintTy::U8)).map(|i| PTy(crate::fixture::ordinal(i)));
+    let u16_ = c.types.view().nodes().position(|n| *n == PNode::Uint(UintTy::U16)).map(|i| PTy(crate::fixture::ordinal(i)));
     assert_eq!(closure_of(&c, ta), Some((it.gen_, 0, u8_.into_iter().collect())));
     assert_eq!(closure_of(&c, tb), Some((it.gen_, 0, u16_.into_iter().collect())));
 }
@@ -355,7 +353,7 @@ fn the_kinds_and_captures_are_recorded_by_ordinal() {
     let want: Vec<_> = cls.iter().copied().zip(want_kinds).collect();
     assert_eq!(rows, want, "closures by ordinal: (expression, kind)");
     for (i, &cl) in cls.iter().enumerate() {
-        assert_eq!(closure_of(&c, c.expr_ty[cl.ix()]), Some((it.kinds, i as u32, Vec::new())), "closure #{i}'s type");
+        assert_eq!(closure_of(&c, c.expr_ty[cl.ix()]), Some((it.kinds, crate::fixture::ordinal(i), Vec::new())), "closure #{i}'s type");
     }
     let caps: Vec<_> = (0..c.captures.len())
         .map(|i| (c.captures.column::<0>()[i], c.captures.column::<1>()[i], c.captures.column::<2>()[i]))

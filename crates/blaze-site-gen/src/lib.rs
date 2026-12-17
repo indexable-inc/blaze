@@ -12,11 +12,12 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
+#[expect(blaze::std_use, reason = "in edition = \"blaze-2026.11\", `std` is Blaze's `bstd`; `#![no_std]` omits implicit `std` from the extern prelude")]
 extern crate std;
 
 pub mod css;
 pub mod highlight;
+mod href;
 pub mod html;
 pub mod pages;
 pub mod schema;
@@ -25,7 +26,11 @@ pub mod world;
 use core::fmt;
 
 use blaze_ecs::EcsError;
-use blaze_own::{Alloc, AllocFailure, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
+
+// Bound speculative reservations while allowing rendered output to grow as needed.
+const MAX_INITIAL_BYTES: usize = 64 * 1024;
 
 /// Typed site-generation error (lossless, never collapses causes).
 #[derive(Debug)]
@@ -61,11 +66,81 @@ impl From<AllocFailure> for SiteGenError {
     }
 }
 
+/// HTML, CSS and JSON use chained writes. Keep the first growth failure until
+/// the caller reads or publishes the output. No partial text can escape.
+pub struct RenderBuffer<'a> {
+    state: Result<(String, Alloc<'a>), AllocFailure>,
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RenderBuffer<'static>>() == 40);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<css::CssSheet<'static>>() == 40);
+
+impl<'a> RenderBuffer<'a> {
+    pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
+        let reserved = with alloc = alloc { String::try_with_capacity(cap.min(MAX_INITIAL_BYTES)) };
+        Self { state: reserved.map(|text| (text, alloc)) }
+    }
+
+    fn push_str(&mut self, value: &str) {
+        let Ok((text, alloc)) = &mut self.state else { return };
+        let result = with alloc = *alloc { text.try_push_str(value) };
+        if let Err(err) = result {
+            // Failed writes make the partial text unreachable. Release it now.
+            if let Ok((partial, owner)) = replace_linear(&mut self.state, Err(err)) {
+                partial.drop_with(owner);
+            }
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        self.push_str(ch.encode_utf8(&mut [0; 4]));
+    }
+
+    pub fn as_str(&self) -> Result<&str, AllocFailure> {
+        match &self.state {
+            Ok((text, _)) => Ok(text.as_str()),
+            Err(err) => Err(*err),
+        }
+    }
+
+    fn into_bytes(mut self) -> Result<Vec<u8>, AllocFailure> {
+        match &mut self.state {
+            Ok((text, _)) => Ok(replace_linear(text, String::new()).into_bytes()),
+            Err(err) => Err(*err),
+        }
+    }
+}
+
+impl fmt::Write for RenderBuffer<'_> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        self.push_str(value);
+        Ok(())
+    }
+}
+
+impl Drop for RenderBuffer<'_> {
+    fn drop(&mut self) {
+        if let Ok((text, alloc)) = &mut self.state {
+            replace_linear(text, String::new()).drop_with(*alloc);
+        }
+    }
+}
+
 /// One generated output artifact destined for `site/dist/` or `site/.gen/`.
-pub struct GeneratedFile<'a> {
-    pub rel_path: OwnString<Alloc<'a>>,
-    pub bytes: OwnVec<u8, Alloc<'a>>,
+#[blaze::linear]
+pub struct GeneratedFile {
+    pub rel_path: &'static str,
+    pub bytes: Vec<u8>,
     pub is_gen_meta: bool,
+}
+
+impl<'a> DropWith<Alloc<'a>> for GeneratedFile {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.bytes.drop_with(alloc);
+    }
 }
 
 /// Optional external inputs read by the thin `bstd::fs` edge driver and passed into the pure core.
@@ -81,14 +156,15 @@ pub struct BuildInputs<'a> {
 
 /// One complete pure sans-IO site build: constructs the `blaze-ecs` site world, renders all HTML
 /// pages, typed CSS stylesheets, `search.json`, `sitemap.xml`, and `.gen/` metadata.
+/// Release the result with `files.drop_with_alloc_elems(alloc)`.
 pub fn generate_site<'a>(
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
-) -> Result<OwnVec<GeneratedFile<'a>, Alloc<'a>>, SiteGenError> {
+) -> Result<Vec<GeneratedFile>, SiteGenError> {
     with alloc = alloc {
-        let site_world = world::build_site_world()?;
-        let out = pages::render_all(&site_world, inputs, alloc);
-        site_world.world.free();
-        out
+        let site_world = LinearGuard::new(world::build_site_world()?, |site| {
+            site.world.drop_with(alloc)
+        });
+        pages::render_all(&site_world, inputs, alloc)
     }
 }

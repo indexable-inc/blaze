@@ -28,7 +28,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 mod code {
     pub const OK: u32 = 0;

@@ -21,6 +21,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_char;
 use core::ffi::{c_int, c_uint, c_ulong, c_void};
+use core::mem::{align_of, size_of};
 
 use crate::Errno;
 #[cfg(target_os = "macos")]
@@ -143,6 +144,8 @@ const _: () = {
 };
 
 #[cfg(target_os = "linux")]
+// SAFETY: glibc pthread.h uses the checked opaque layouts above. Only the argument-free
+// pthread_self is safe. Callers own key, lock, callback and thread argument lifetimes.
 unsafe extern "C" {
     /// `pthread_self` (pthread.h, glibc): the calling thread's handle. Declaration only (never
     /// called from blaze-sys itself, so `libblaze_sys.rlib` references no C-library symbol on
@@ -317,7 +320,8 @@ const _: () = {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-#[allow(clashing_extern_declarations, reason = "blaze-sys's own typed signatures; macos_sample.rs declares a few of these with the same types")]
+// SAFETY: Darwin pthread.h uses pointer handles and the checked opaque layouts above.
+// Only pthread_self needs no live handle, valid buffers or synchronization from the caller.
 unsafe extern "C" {
     /// `pthread_self` (pthread.h): the calling thread. Cannot fail.
     ///
@@ -475,8 +479,9 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// pthread.h's contract: `thread` is writable, `attr` null or initialized, and `arg` valid for
-/// what `start` does with it on the new thread.
+/// `thread` is exclusively writable and disjoint from null or initialized `attr`. The new
+/// thread may start before this call returns. Keep its code, stack and argument storage
+/// live and synchronize all shared accesses until it finishes. Join or detach on success.
 ///
 /// replaces libc::pthread_create
 #[cfg(target_os = "macos")]
@@ -493,14 +498,14 @@ pub unsafe fn pthread_create(thread: *mut pthread_t, attr: *const pthread_attr_t
 ///
 /// # Safety
 ///
-/// `attr` was initialized (`pthread_attr_init`) and is not read after.
+/// `attr` is exclusively writable, initialized, and never reused until reinitialized.
 ///
 /// replaces libc::pthread_attr_destroy
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> c_int {
-    // SAFETY: the caller's contract; the cold entry takes the attribute as `*mut c_void`.
+    // SAFETY: the caller provides exclusive access to an initialized attribute. The cast preserves its address.
     unsafe { crate::macos::cold::pthread_attr_destroy(attr.cast()) }
 }
 
@@ -519,6 +524,20 @@ pub use crate::macos::cold::pthread_set_qos_class_self_np;
 
 #[cfg(target_os = "macos")]
 use crate::posix::returned;
+#[cfg(target_os = "macos")]
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// Darwin reserves low TSD indices before its 512 dynamic keys. Cover both banks,
+// checking the actual index even if a future libpthread changes its allocation policy.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn key_bit(key: pthread_key_t) -> Option<(&'static AtomicU64, u64)> {
+    static LIVE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    let Ok(key) = u32::try_from(key) else { return None };
+    let index = crate::u32_to_usize(key >> 6);
+    Some((LIVE.get(index)?, 1u64.wrapping_shl(key)))
+}
 
 /// A new thread key with `destructor`: `pthread_key_create`. [`Errno::Again`] when the
 /// process has used all of its keys. Used by blaze-launch-rt's thread-local tables and
@@ -530,21 +549,33 @@ use crate::posix::returned;
 #[blaze::nopanic]
 pub fn key_create(destructor: pthread_key_destructor) -> Result<pthread_key_t, Errno> {
     let mut key: pthread_key_t = 0;
-    // SAFETY: `key` is a live local the call writes once; the destructor, if any, is a
-    // function the caller gave for this key's values.
-    returned(unsafe { pthread_key_create(&raw mut key, destructor) })?;
+    // SAFETY: the output is exclusive. All values start null, so only an unsafe
+    // setspecific call can enable the C-ABI destructor for a thread.
+    returned(unsafe { pthread_key_create(core::ptr::addr_of_mut!(key), destructor) })?;
+    let Some((word, mask)) = key_bit(key) else {
+        // SAFETY: this newly allocated key has never been published.
+        returned(unsafe { pthread_key_delete(key) })?;
+        return Err(Errno::Range);
+    };
+    word.fetch_or(mask, Ordering::Release);
     Ok(key)
 }
 
 /// `pthread_key_delete`: `key` given back; no destructor runs for values still set.
-/// [`Errno::Inval`] for a key that is not one. macOS only.
+/// Only keys from [`key_create`] may be returned here. Use this function exclusively
+/// to retire them. A reused numeric ID names the current key. macOS only.
 ///
 /// replaces libc::pthread_key_delete (the typed form)
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn key_delete(key: pthread_key_t) -> Result<(), Errno> {
-    // SAFETY: the call takes a number; an unknown key is refused with `EINVAL`.
+    let (word, mask) = key_bit(key).ok_or(Errno::Inval)?;
+    if word.fetch_and(!mask, Ordering::Acquire) & mask == 0 {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: only one caller claims the bit published after creation. Darwin
+    // does not run destructors on deletion and its sole error is an invalid key.
     returned(unsafe { pthread_key_delete(key) })
 }
 
@@ -554,14 +585,15 @@ pub fn key_delete(key: pthread_key_t) -> Result<(), Errno> {
 /// # Safety
 ///
 /// `key` came from [`key_create`] and was not deleted (POSIX leaves any other key undefined),
-/// and `value` is what that key's destructor may be called with as this thread ends.
+/// exclude deletion during the call, and keep the value and destructor valid until replacement,
+/// deletion or completion of all destructor calls on this thread.
 ///
 /// replaces libc::pthread_setspecific (the typed form)
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn set_specific(key: pthread_key_t, value: *const c_void) -> Result<(), Errno> {
-    // SAFETY: the caller's contract; the library keeps the pointer, never reads it.
+    // SAFETY: the caller excludes deletion and supplies a value valid through the last destructor call.
     returned(unsafe { pthread_setspecific(key, value) })
 }
 
@@ -591,21 +623,16 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     // SAFETY: `me` is the calling thread, alive for the call; both read its own record.
     let (top, size) = unsafe { (pthread_get_stackaddr_np(me), pthread_get_stacksize_np(me)) };
     let high = top.addr();
-    Ok(StackRange { low: high.saturating_sub(size), high })
+    let low = high.checked_sub(size).ok_or(Errno::Range)?;
+    if low == high { return Err(Errno::Range); }
+    Ok(StackRange { low, high })
 }
 
 #[cfg(target_os = "linux")]
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == needle {
-            return Some(i);
-        }
-        i = i.saturating_add(1);
-    }
-    None
+    bytes.iter().position(|&byte| byte == needle)
 }
 
 #[cfg(target_os = "linux")]
@@ -616,16 +643,14 @@ fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let mut value = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
+    for &b in bytes {
         let digit = match b {
-            b'0'..=b'9' => b.wrapping_sub(b'0') as usize,
-            b'a'..=b'f' => b.wrapping_sub(b'a').wrapping_add(10) as usize,
-            b'A'..=b'F' => b.wrapping_sub(b'A').wrapping_add(10) as usize,
+            b'0'..=b'9' => usize::from(b.wrapping_sub(b'0')),
+            b'a'..=b'f' => usize::from(b.wrapping_sub(b'a').wrapping_add(10)),
+            b'A'..=b'F' => usize::from(b.wrapping_sub(b'A').wrapping_add(10)),
             _ => return None,
         };
         value = value.checked_mul(16)?.checked_add(digit)?;
-        i = i.saturating_add(1);
     }
     Some(value)
 }
@@ -633,13 +658,13 @@ fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
 #[cfg(target_os = "linux")]
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn parse_maps_line(line: &[u8]) -> Option<StackRange> {
+fn parse_maps_line(line: &[u8], sp: usize) -> Option<StackRange> {
     let dash = find_byte(line, b'-')?;
     let after_dash = line.get(dash.saturating_add(1)..)?;
     let space = find_byte(after_dash, b' ')?;
     let low = parse_hex_usize(line.get(..dash)?)?;
     let high = parse_hex_usize(after_dash.get(..space)?)?;
-    (low < high).then_some(StackRange { low, high })
+    (low <= sp && sp < high).then_some(StackRange { low, high })
 }
 
 /// The calling thread's stack on Linux: `[low, high)` of the mapping in `/proc/self/maps` that
@@ -657,10 +682,10 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     use crate::linux::{CWD, OpenFlags, openat, read};
 
     let local = 0u8;
-    let sp = core::hint::black_box(&raw const local).addr();
+    let sp = core::hint::black_box(core::ptr::addr_of!(local)).addr();
     let file = openat(
         CWD,
-        crate::Path::new(c"/proc/self/maps"),
+        crate::Path::new(const { crate::cstr_from_nul(b"/proc/self/maps\0") }),
         OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC),
         0,
     )?;
@@ -681,13 +706,10 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
             Err(err) => return Err(err),
         };
         if got == 0 {
-            if !skipping_long_line
-                && let Some(line) = buf.get(..filled)
-                && let Some(range) = parse_maps_line(line)
-                && range.low <= sp
-                && sp < range.high
-            {
-                return Ok(range);
+            if !skipping_long_line {
+                if let Some(range) = buf.get(..filled).and_then(|line| parse_maps_line(line, sp)) {
+                    return Ok(range);
+                }
             }
             return Err(Errno::NoEnt);
         }
@@ -700,11 +722,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
             };
             if skipping_long_line {
                 skipping_long_line = false;
-            } else if let Some(line) = rest.get(..nl_offset)
-                && let Some(range) = parse_maps_line(line)
-                && range.low <= sp
-                && sp < range.high
-            {
+            } else if let Some(range) = rest.get(..nl_offset).and_then(|line| parse_maps_line(line, sp)) {
                 return Ok(range);
             }
             start = start.saturating_add(nl_offset).saturating_add(1);
@@ -712,12 +730,10 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
 
         let remaining = filled.saturating_sub(start);
         if remaining == BUF_LEN {
-            if !skipping_long_line
-                && let Some(range) = parse_maps_line(&buf)
-                && range.low <= sp
-                && sp < range.high
-            {
-                return Ok(range);
+            if !skipping_long_line {
+                if let Some(range) = parse_maps_line(&buf, sp) {
+                    return Ok(range);
+                }
             }
             skipping_long_line = true;
             filled = 0;
@@ -749,22 +765,36 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
 #[blaze::nopanic]
 pub fn stack_high_water() -> Result<usize, Errno> {
     let range = this_thread_stack()?;
-    let local = 0usize;
-    // The caller's frame and those above it are live: the scan stops below this local.
-    let below = core::hint::black_box(&raw const local).addr();
-    let word = core::mem::size_of::<usize>();
-    // `low` is page aligned (a mapping's start), so word aligned.
+    let mut words = [0usize; 256];
+    let mut copied = 0u64;
+    let below = words.as_ptr().addr().min(core::ptr::addr_of!(copied).addr());
+    if below < range.low || below >= range.high {
+        return Err(Errno::Range);
+    }
+    let word = size_of::<usize>();
     let mut at = range.low;
-    while at.saturating_add(word) <= below {
-        // SAFETY: `[low, high)` is this thread's own stack, mapped readable for its life
-        // (`this_thread_stack`, the guard page is below `low`); `at` is word aligned and below
-        // the live frames, so no reference covers it and no other thread writes it. A volatile
-        // read of a dead stack word reads what was last written there, or zero if never.
-        let value = unsafe { core::ptr::read_volatile(core::ptr::with_exposed_provenance::<usize>(at)) };
-        if value != 0 {
-            return Ok(range.high.saturating_sub(at));
+    while below.saturating_sub(at) >= word {
+        let count = (below.saturating_sub(at) / word).min(words.len());
+        let bytes = crate::usize_to_u64(count.saturating_mul(word));
+        copied = 0;
+        // SAFETY: Mach samples numeric VM addresses, including dead or uninitialized
+        // stack slots, without a Rust load. Both outputs are exclusive and above the
+        // source. The bounded copy must fill every inspected word before use.
+        let status = unsafe {
+            crate::macos::cold::read_vm(
+                super::mach_task_self(), crate::usize_to_u64(at), bytes,
+                crate::usize_to_u64(words.as_mut_ptr().expose_provenance()), core::ptr::addr_of_mut!(copied),
+            )
+        };
+        if status != 0 || copied != bytes {
+            return Err(Errno::Fault);
         }
-        at = at.saturating_add(word);
+        for &value in words.get(..count).ok_or(Errno::Range)? {
+            if value != 0 {
+                return Ok(range.high.saturating_sub(at));
+            }
+            at = at.saturating_add(word);
+        }
     }
     Ok(range.high.saturating_sub(below))
 }
@@ -782,11 +812,11 @@ pub fn thread_id() -> u64 {
     {
         let mut id = 0u64;
         // SAFETY: a null thread is the calling one; `id` is a live local written once.
-        unsafe { pthread_threadid_np(core::ptr::null_mut(), &raw mut id) };
+        unsafe { pthread_threadid_np(core::ptr::null_mut(), core::ptr::addr_of_mut!(id)) };
         id
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux::sample::gettid() as u64
+        u64::from_ne_bytes(i64::from(crate::linux::sample::gettid()).to_ne_bytes())
     }
 }

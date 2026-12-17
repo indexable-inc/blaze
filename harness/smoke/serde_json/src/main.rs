@@ -30,18 +30,21 @@ fn sample() -> Crate {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let value = sample();
-    let text = serde_json::to_string(&value).unwrap();
+    let text = serde_json::to_string(&value)?;
     println!("{text}");
-    let back: Crate = serde_json::from_str(&text).unwrap();
+    let back: Crate = serde_json::from_str(&text)?;
     println!("round trip {}", back == value);
 
     let parsed: serde_json::Value =
-        serde_json::from_str(r#"{"a": [1, 2.5, "x", null, true], "b": {"c": -3}}"#).unwrap();
-    println!("{}", parsed["a"][1]);
-    println!("{}", parsed["b"]["c"].as_i64().unwrap());
-    println!("{}", serde_json::to_string_pretty(&parsed["a"]).unwrap());
+        serde_json::from_str(r#"{"a": [1, 2.5, "x", null, true], "b": {"c": -3}}"#)?;
+    let a = parsed.get("a").ok_or("missing a")?;
+    println!("{}", a.get(1).ok_or("missing second element of a")?);
+    let c = parsed.get("b").and_then(|b| b.get("c")).and_then(serde_json::Value::as_i64);
+    println!("{}", c.ok_or("expected integer at b.c")?);
+    println!("{}", serde_json::to_string_pretty(a)?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -49,9 +52,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lib_kind() {
-        let kind: Kind = serde_json::from_str(r#"{"type": "lib"}"#).unwrap();
+    fn lib_kind() -> serde_json::Result<()> {
+        let kind: Kind = serde_json::from_str(r#"{"type": "lib"}"#)?;
         assert_eq!(kind, Kind::Lib);
+        Ok(())
     }
 
     #[test]

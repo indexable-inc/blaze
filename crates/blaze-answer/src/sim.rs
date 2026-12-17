@@ -19,8 +19,8 @@ use blaze_own::{Alloc, SharedAlloc};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::{
-    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, Health, LinesKey, Plant, ROW_FIXED_BYTES, RowIn, RunWriter, SegmentKind, Serial, TaskId, TreeDigest, Write,
-    compact, has_findings, nothing_changed, summary_of,
+    AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, Health, LinesKey, Plant, ROW_FIXED_BYTES, RowIn, SegmentKind, Serial, TaskId, TreeDigest, Write,
+    compact, has_findings, must_ok, must_some, nothing_changed, summary_of,
 };
 
 /// The simulation's one heap: what [`alloc`] and [`shared`] hand out.
@@ -57,15 +57,15 @@ const BODIES: usize = 12;
 const TAGS: usize = 3;
 
 fn body(i: usize) -> Name {
-    Name { kind: Kind::BodyCheck, subject: ContentId([u8::try_from(i).expect("body index fits in u8") + 1; 32]) }
+    Name { kind: Kind::BodyCheck, subject: ContentId([must_ok(u8::try_from(i), "body index fits in u8") + 1; 32]) }
 }
 
 fn file(i: usize) -> Name {
-    Name { kind: Kind::FileItems, subject: ContentId([u8::try_from(i).expect("file index fits in u8") + 101; 32]) }
+    Name { kind: Kind::FileItems, subject: ContentId([must_ok(u8::try_from(i), "file index fits in u8") + 101; 32]) }
 }
 
 fn tag(t: usize) -> Cell {
-    Cell([u8::try_from(t).expect("cell tag fits in u8") + 1; 16])
+    Cell([must_ok(u8::try_from(t), "cell tag fits in u8") + 1; 16])
 }
 
 // Every generated value shares its first twenty bytes with absence. A suffix-only change
@@ -160,14 +160,14 @@ fn draw_request(tape: &Tape, model: &Model, serial: u64) -> Request {
         }
         let row = Draft {
             file: tape.index(2, "file"),
-            stage: u8::try_from(tape.below(6, "stage")).expect("stage draw fits in u8"),
-            wave: u16::try_from(tape.below(4, "wave")).expect("wave draw fits in u16"),
+            stage: must_ok(u8::try_from(tape.below(6, "stage")), "stage draw fits in u8"),
+            wave: must_ok(u16::try_from(tape.below(4, "wave")), "wave draw fits in u16"),
             flags,
-            key: u8::try_from(tape.below(250, "key")).expect("key draw fits in u8"),
-            out: u8::try_from(tape.below(250, "out")).expect("output draw fits in u8"),
-            source: u8::try_from(tape.below(250, "source")).expect("source draw fits in u8"),
-            findings: u32::try_from(tape.below(3, "findings")).expect("findings draw fits in u32"),
-            record: 1 + u8::try_from(tape.below(250, "record")).expect("record draw fits in u8"),
+            key: must_ok(u8::try_from(tape.below(250, "key")), "key draw fits in u8"),
+            out: must_ok(u8::try_from(tape.below(250, "out")), "output draw fits in u8"),
+            source: must_ok(u8::try_from(tape.below(250, "source")), "source draw fits in u8"),
+            findings: must_ok(u32::try_from(tape.below(3, "findings")), "findings draw fits in u32"),
+            record: 1 + must_ok(u8::try_from(tape.below(250, "record")), "record draw fits in u8"),
             reads,
             defines,
         };
@@ -175,16 +175,16 @@ fn draw_request(tape: &Tape, model: &Model, serial: u64) -> Request {
     }
     let mut tree = [0u8; 32];
     tree[..8].copy_from_slice(&serial.to_le_bytes());
-    tree[8] = u8::try_from(tape.below(4, "tree")).expect("tree draw fits in u8");
+    tree[8] = must_ok(u8::try_from(tape.below(4, "tree")), "tree draw fits in u8");
     let mut lines = [0u8; 32];
-    lines[0] = u8::try_from(tape.below(256, "lines")).expect("lines draw fits in u8");
-    let summary = (0..u8::try_from(tape.below(9, "summary")).expect("summary draw fits in u8")).collect();
+    lines[0] = must_ok(u8::try_from(tape.below(256, "lines")), "lines draw fits in u8");
+    let summary = (0..must_ok(u8::try_from(tape.below(9, "summary")), "summary draw fits in u8")).collect();
     let owed_cells = match model.cells.is_empty() || !tape.one_in(3, "owe cells") {
         true => None,
         false => {
             let mut set: BTreeMap<u32, u64> = BTreeMap::new();
             for _ in 0..tape.below(4, "owed cells") {
-                let cell = u32::try_from(tape.index(model.cells.len(), "owed cell")).expect("cell index fits in u32");
+                let cell = must_ok(u32::try_from(tape.index(model.cells.len(), "owed cell")), "cell index fits in u32");
                 set.insert(cell, 1 + tape.below(serial, "owed at"));
             }
             Some(set.into_iter().collect())
@@ -234,7 +234,7 @@ impl Model {
     }
 
     fn task_of(&self, name: &Name) -> Option<u32> {
-        self.tasks.iter().position(|one| one == name).map(|at| u32::try_from(at).expect("task index fits in u32"))
+        self.tasks.iter().position(|one| one == name).map(|at| must_ok(u32::try_from(at), "task index fits in u32"))
     }
 
     fn task(&mut self, name: Name) -> u32 {
@@ -242,23 +242,23 @@ impl Model {
             Some(id) => id,
             None => {
                 self.tasks.push(name);
-                u32::try_from(self.tasks.len()).expect("task count fits in u32") - 1
+                must_ok(u32::try_from(self.tasks.len()), "task count fits in u32") - 1
             }
         }
     }
 
     fn cell(&mut self, definer: u32, cell: [u8; 16]) -> u32 {
         match self.cells.iter().position(|one| *one == (definer, cell)) {
-            Some(at) => u32::try_from(at).expect("cell index fits in u32"),
+            Some(at) => must_ok(u32::try_from(at), "cell index fits in u32"),
             None => {
                 self.cells.push((definer, cell));
-                u32::try_from(self.cells.len()).expect("cell count fits in u32") - 1
+                must_ok(u32::try_from(self.cells.len()), "cell count fits in u32") - 1
             }
         }
     }
 
     fn digest(&self, cell: u32) -> [u8; 32] {
-        let (definer, _) = self.cells[usize::try_from(cell).expect("cell index fits in usize")];
+        let (definer, _) = self.cells[must_ok(usize::try_from(cell), "cell index fits in usize")];
         self.rows.get(&definer).and_then(|row| row.defines.get(&cell)).copied().unwrap_or(ABSENT)
     }
 
@@ -282,7 +282,7 @@ impl Model {
             match op {
                 Op::Retire { task } => {
                     let id = self.task(body(*task));
-                    let old = self.rows.remove(&id).expect("a retire is drawn only for a row");
+                    let old = must_some(self.rows.remove(&id), "a retire is drawn only for a row");
                     for (cell, was) in old.defines {
                         if was != ABSENT {
                             self.moved.insert(cell, serial);
@@ -320,7 +320,7 @@ impl Model {
         }
         for id in made {
             let saw = self.rows[&id].reads.iter().map(|cell| self.digest(*cell)).collect();
-            self.rows.get_mut(&id).expect("made above").saw = saw;
+            must_some(self.rows.get_mut(&id), "made above").saw = saw;
         }
         if let Some(cells) = &req.owed_cells {
             self.owed_cells = cells.iter().copied().collect();
@@ -367,25 +367,18 @@ fn same_writes(a: &Effects<'_>, b: &Effects<'_>) -> bool {
         && a.writes().iter().zip(b.writes()).all(|pair| match pair {
             (Write::Segment { at: x, bytes: p }, Write::Segment { at: y, bytes: q }) => x == y && p[..] == q[..],
             (Write::Root { bytes: p }, Write::Root { bytes: q }) => p[..] == q[..],
-            _ => false,
+            (Write::Root { .. }, Write::Segment { .. }) | (Write::Segment { .. }, Write::Root { .. }) => false,
         })
 }
 
-/// The request as the engine would make it: ids on the coordinator, each op's reverse entries on
-/// the worker `split` gives it.
-fn commit_request(view: &AnswerView<'_>, req: &Request, split: &[usize], plant: Plant) -> Result<Effects<'static>, AnswerError> {
+/// The engine supplies rows and tombstones. The commit derives every index.
+fn commit_request(view: &AnswerView<'_>, req: &Request, plant: Plant) -> Result<Effects<'static>, AnswerError> {
     let mut commit = Commit::new(view, plant, alloc());
-    let n = split.iter().max().map_or(1, |most| most + 1);
-    let mut workers: StdVec<RunWriter<'static>> = (0..n).map(|_| RunWriter::new(commit.serial(), alloc())).collect();
-    for (op, worker) in req.ops.iter().zip(split) {
-        let worker = &mut workers[*worker];
+    for op in &req.ops {
         match op {
             Op::Retire { task } => {
                 let id = commit.task(body(*task))?;
                 commit.retire(id)?;
-                if let Some(old) = view.row(id) {
-                    worker.row_retired(id, old);
-                }
             }
             Op::Put { task, row } => {
                 let id = commit.task(body(*task))?;
@@ -404,13 +397,7 @@ fn commit_request(view: &AnswerView<'_>, req: &Request, split: &[usize], plant: 
                     defines.push((commit.cell(id, tag(*t))?, CellDigest::of(&ContentId(bytes))));
                 }
                 commit.put_row(id, &row_in(row, file), &reads, &defines)?;
-                worker.row_reads(id, view.row(id), &reads);
             }
-        }
-    }
-    for worker in workers {
-        if let Some(run) = worker.finish()? {
-            commit.add_run(&run)?;
         }
     }
     if let Some(cells) = &req.owed_cells {
@@ -427,16 +414,16 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
     view.verify().map_err(refused("the answer's keys are out of order"))?;
     oracle(view.serial().0 == model.serial, || format!("{at}: serial {} is not the model's {}", view.serial().0, model.serial))?;
     oracle(view.tree().0 == model.tree && view.lines().0 == model.lines && view.summary() == &model.summary[..], || format!("{at}: the root's tree, lines or summary is not the model's"))?;
-    let tasks = u32::try_from(model.tasks.len()).expect("task count fits in u32");
-    let cells = u32::try_from(model.cells.len()).expect("cell count fits in u32");
+    let tasks = must_ok(u32::try_from(model.tasks.len()), "task count fits in u32");
+    let cells = must_ok(u32::try_from(model.cells.len()), "cell count fits in u32");
     oracle(view.tasks() == tasks, || format!("{at}: {} task ids, the model has {tasks}", view.tasks()))?;
     for (i, name) in model.tasks.iter().enumerate() {
-        let task = TaskId(u32::try_from(i).expect("task index fits in u32"));
+        let task = TaskId(must_ok(u32::try_from(i), "task index fits in u32"));
         oracle(view.name(task) == Some(*name) && view.task(name) == Some(task), || format!("{at}: task {i}'s name does not map both ways"))?;
     }
     oracle(view.cells() == cells, || format!("{at}: {} cells, the model has {cells}", view.cells()))?;
     for (i, (definer, cell)) in model.cells.iter().enumerate() {
-        let no = CellNo(u32::try_from(i).expect("cell index fits in u32"));
+        let no = CellNo(must_ok(u32::try_from(i), "cell index fits in u32"));
         oracle(view.cell_key(no) == Some((TaskId(*definer), Cell(*cell))) && view.cell_of(TaskId(*definer), &Cell(*cell)) == Some(no), || format!("{at}: cell {i} does not map both ways"))?;
     }
     for t in 0..tasks {
@@ -458,12 +445,6 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
                 oracle(head == m.head && row.serial().0 == m.serial, || format!("{at}: row of task {t}: {head:?} at {}, the model's {:?} at {}", row.serial().0, m.head, m.serial))?;
                 let reads: StdVec<u32> = row.reads().map(|cell| cell.0).collect();
                 oracle(reads == m.reads, || format!("{at}: row of task {t} reads {reads:?}, the model's {:?}", m.reads))?;
-                // One read found by search, not by a walk (`AnswerView::reads_cell`, plan row B1):
-                // every cell asked, the row's reads alone answer yes.
-                for c in 0..cells {
-                    let (found, _) = view.reads_cell(CellNo(c), task).map_err(refused("a read found by search"))?;
-                    oracle(found == m.reads.contains(&c), || format!("{at}: task {t}: reads_cell({c}) is {found}, the model's reads {:?}", m.reads))?;
-                }
                 let defines: StdVec<(u32, [u8; 32])> = row.defines().map(|(cell, d)| (cell.0, d.0)).collect();
                 let want: StdVec<(u32, [u8; 32])> = m.defines.iter().map(|(cell, d)| (*cell, *d)).collect();
                 oracle(defines == want, || format!("{at}: row of task {t} defines {defines:?}, the model's {want:?}"))?;
@@ -485,6 +466,11 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
         let readers: StdVec<u32> = view.readers(cell, alloc()).map_err(refused("readers"))?.iter().map(|task| task.0).collect();
         let want = model.readers(c);
         oracle(readers == want, || format!("{at}: readers of cell {c}: {readers:?}, the model's {want:?}"))?;
+        // Point lookups must also agree with the forward rows, including retired tasks.
+        for t in 0..tasks {
+            let (found, _) = view.reads_cell(cell, TaskId(t)).map_err(refused("a read found by search"))?;
+            oracle(found == want.contains(&t), || format!("{at}: task {t}: reads_cell({c}) is {found}, the model's readers {want:?}"))?;
+        }
     }
     // The columns of kinds 5 to 8: each against the model's derivation.
     for t in 0..tasks {
@@ -540,16 +526,13 @@ fn compact_store(store: &mut Store, model: &Model, plant: Plant, at: &str) -> Re
 
 /// One committed request (or a crash in its middle), then the checks.
 fn step(tape: &Tape, store: &mut Store, model: &mut Model, req: &Request, plant: Plant, at: &str) -> Result<(), Broke> {
-    let n = 1 + tape.index(3, "workers");
-    let split: StdVec<usize> = req.ops.iter().map(|_| tape.index(n, "worker")).collect();
-    let other: StdVec<usize> = req.ops.iter().map(|_| tape.index(n, "other worker")).collect();
     let effects = {
         let view = store.open(plant).map_err(refused("open"))?;
         // A history is at most 16 requests of at most eight segments (three runs) each, and compacts when
         // health says so: compaction owed here is a broken cap, not a state to handle.
-        let effects = commit_request(&view, req, &split, plant).map_err(refused("commit"))?;
-        let again = commit_request(&view, req, &other, plant).map_err(refused("commit"))?;
-        oracle(same_writes(&effects, &again), || format!("{at}: two worker splits of one request wrote different bytes (rule 25)"))?;
+        let effects = commit_request(&view, req, plant).map_err(refused("commit"))?;
+        let again = commit_request(&view, req, plant).map_err(refused("commit"))?;
+        oracle(same_writes(&effects, &again), || format!("{at}: replaying one request wrote different bytes (rule 25)"))?;
         effects
     };
     finish_step(tape, store, model, req, effects, plant, at)
@@ -613,23 +596,62 @@ fn move_back(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let at = format!("move back, request {}", i + 1);
         let effects = {
             let view = store.open(plant).map_err(refused("open"))?;
-            commit_request(&view, req, &[0, 0], plant).map_err(refused("commit"))?
+            commit_request(&view, req, plant).map_err(refused("commit"))?
         };
         let all = effects.writes().len();
         store.write(&effects, all);
         model.apply(req);
         compare(&store.open(plant).map_err(refused("open"))?, &model, &at)?;
     }
-    let r = model.task_of(&body(1)).expect("R was named");
+    let r = must_some(model.task_of(&body(1)), "R was named");
     oracle(model.stands(r) == Some(false), || String::from("the model lets R stand after X moved back"))?;
     let retire_reader = request(StdVec::from([Op::Retire { task: 1 }]), 6);
     let effects = {
         let view = store.open(plant).map_err(refused("open before retiring the sole reader"))?;
-        commit_request(&view, &retire_reader, &[0], plant).map_err(refused("retire the sole reader"))?
+        commit_request(&view, &retire_reader, plant).map_err(refused("retire the sole reader"))?
     };
     store.write(&effects, effects.writes().len());
     model.apply(&retire_reader);
     compare(&store.open(plant).map_err(refused("reopen after retiring the sole reader"))?, &model, "sole reader retired")
+}
+
+/// Each step reopens the stored answer. Only a change in membership writes a reader run.
+fn reverse_index_lifecycle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    let owner = tape.index(BODIES, "owner");
+    let reader = tape.index(BODIES, "reader");
+    let t0 = tape.index(TAGS, "first tag");
+    let [a, b, c] = [(owner, t0), (owner, (t0 + 1) % TAGS), (owner, (t0 + 2) % TAGS)];
+    let put = |reads: &[(usize, usize)]| Op::Put { task: reader, row: draft(StdVec::from(reads), StdVec::new()) };
+    let mut store = Store::default();
+    let mut model = Model::default();
+    for (at, op, changed) in [
+        ("insert", put(&[a, b, c]), true),
+        ("add duplicate", put(&[a, b, a, c]), false),
+        ("remove one copy", put(&[a, b, c]), false),
+        ("reorder", put(&[c, a, b]), false),
+        ("remove last copy", put(&[c, b]), true),
+        ("retire", Op::Retire { task: reader }, true),
+        ("reintroduce", put(&[a, b, c]), true),
+    ] {
+        tape.note(format_args!("{at}: {op:?}"));
+        let req = Request {
+            ops: StdVec::from([op]), tree: [(model.serial + 1).to_le_bytes()[0]; 32], lines: [0; 32], summary: StdVec::new(), owed_cells: None,
+        };
+        let view = store.open(plant).map_err(refused("open"))?;
+        let effects = commit_request(&view, &req, plant).map_err(refused("commit"))?;
+        drop(view);
+        store.write(&effects, effects.writes().len());
+        model.apply(&req);
+        compare(&store.open(plant).map_err(refused("reopen"))?, &model, at)?;
+        let wrote_run = effects.written_run().is_some();
+        oracle(wrote_run == changed, || format!("{at}: wrote reader run = {wrote_run}, membership changed = {changed}"))?;
+    }
+    compact_store(&mut store, &model, plant, "compact reintroduced reader")
+}
+
+#[test]
+fn reverse_index_follows_row_membership() {
+    check(SimConfig::cases(16), |tape| reverse_index_lifecycle(tape, Plant::None));
 }
 
 /// The refinement: after every simulated request, compaction, or crash between segments and root, the views over the stored bytes equal the in-memory model for rows, cells, readers, plans, findings, owed tasks, and owed cells.
@@ -649,18 +671,20 @@ fn the_oracle_catches_prefix_padding() {
 }
 
 #[test]
-fn a_prefix_only_answer_reports_its_format_before_fetching_rows() {
-    // BAR1 form 2, empty summary, one 41-byte rows reference. Both a certificate probe and a
+fn obsolete_answers_report_their_format_before_fetching_rows() {
+    // BAR1, empty summary, one 41-byte rows reference. Both a certificate probe and a
     // normal open must report the old home even if its rows have already been reclaimed.
     let mut old = [0u8; 88 + 41];
     old[..4].copy_from_slice(b"BAR1");
-    old[4..8].copy_from_slice(&2u32.to_le_bytes());
     old[84..88].copy_from_slice(&1u32.to_le_bytes());
     old[88] = SegmentKind::Rows.as_u8();
-    let why = AnswerError::Format { segment: crate::ROOT, found: 2 };
-    assert_eq!(nothing_changed(&old, &TreeDigest([0; 32])), Err(why));
-    let opened = AnswerView::open(&old, |_| panic!("opened a form 2 row"), Plant::None, shared());
-    assert_eq!(opened.err(), Some(why));
+    for found in [2u32, 3] {
+        old[4..8].copy_from_slice(&found.to_le_bytes());
+        let why = AnswerError::Format { segment: crate::ROOT, found };
+        assert_eq!(nothing_changed(&old, &TreeDigest([0; 32])), Err(why));
+        let opened = AnswerView::open(&old, |_| panic!("opened an obsolete form {found} row"), Plant::None, shared());
+        assert_eq!(opened.err(), Some(why));
+    }
 }
 
 #[test]
@@ -670,15 +694,15 @@ fn a_scrub_names_the_corrupt_child_of_an_unchanged_root() {
             ops: StdVec::from([Op::Put { task: 0, row: draft(StdVec::new(), StdVec::from([(0, 1)])) }]),
             tree: [1; 32], lines: [0; 32], summary: StdVec::new(), owed_cells: None,
         };
-        let effects = commit_request(&AnswerView::empty(Plant::None, shared()), &request, &[0], Plant::None).map_err(refused("commit"))?;
+        let effects = commit_request(&AnswerView::empty(Plant::None, shared()), &request, Plant::None).map_err(refused("commit"))?;
         let mut store = Store::default();
         store.write(&effects, effects.writes().len());
-        let root = store.root.as_deref().expect("committed root");
+        let root = must_some(store.root.as_deref(), "committed root");
         let directory = crate::RootView::parse(root).map_err(refused("parse root"))?;
         directory.scrub(|one| store.segments.get(&one.id.0).map(|bytes| &bytes[..]), shared()).map_err(refused("scrub intact answer"))?;
         let index = tape.index(directory.segments().len(), "damaged segment");
-        let child = directory.segments().nth(index).expect("chosen directory entry");
-        let bytes = store.segments.get_mut(&child.id.0).expect("committed child");
+        let child = must_some(directory.segments().nth(index), "chosen directory entry");
+        let bytes = must_some(store.segments.get_mut(&child.id.0), "committed child");
         let at = tape.index(bytes.len(), "damaged byte");
         bytes[at] ^= 1 << tape.below(8, "damaged bit");
         let same_tree = nothing_changed(root, &TreeDigest(request.tree)).map_err(refused("read root"))?;
@@ -700,7 +724,8 @@ fn control_cancelled_kept() {
 
 #[test]
 fn the_oracle_catches_a_missing_last_reader_removal() {
-    control(SimConfig::cases(20), Plant::None, Plant::LastReaderRemovalDropped, "readers of cell", move_back);
+    control(SimConfig::cases(20), Plant::None, Plant::LastReaderRemovalDropped, "sole reader retired: readers of cell", move_back);
+    control(SimConfig::cases(8), Plant::None, Plant::LastReaderRemovalDropped, "remove last copy: readers of cell", reverse_index_lifecycle);
 }
 
 #[test]
@@ -752,13 +777,13 @@ impl Mix {
     }
 
     fn below(&mut self, n: usize) -> usize {
-        let value = self.next() % u64::try_from(n).expect("draw bound fits in u64");
-        usize::try_from(value).expect("draw is below the usize bound")
+        let value = self.next() % must_ok(u64::try_from(n), "draw bound fits in u64");
+        must_ok(usize::try_from(value), "draw is below the usize bound")
     }
 }
 
 fn count_as_f64(count: usize) -> f64 {
-    let value = u64::try_from(count).expect("count fits in u64");
+    let value = must_ok(u64::try_from(count), "count fits in u64");
     if value == 0 {
         return 0.0;
     }
@@ -795,17 +820,16 @@ fn size_of_the_answer() {
     let mut tasks = StdVec::with_capacity(ROWS);
     for i in 0..ROWS {
         let mut subject = [0u8; 32];
-        subject[..8].copy_from_slice(&u64::try_from(i).expect("task index fits in u64").to_le_bytes());
-        tasks.push(commit.task(Name { kind: Kind::BodyCheck, subject: ContentId(subject) }).expect("a task id"));
+        subject[..8].copy_from_slice(&must_ok(u64::try_from(i), "task index fits in u64").to_le_bytes());
+        tasks.push(must_ok(commit.task(Name { kind: Kind::BodyCheck, subject: ContentId(subject) }), "a task id"));
     }
-    let file = commit.task(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a file id");
+    let file = must_ok(commit.task(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }), "a file id");
     let mut cells = StdVec::with_capacity(CELLS);
     for c in 0..CELLS {
-        let tag = u8::try_from(c / ROWS).expect("cell tag fits in u8") + 1;
-        cells.push(commit.cell(tasks[c % ROWS], Cell([tag; 16])).expect("a cell number"));
+        let tag = must_ok(u8::try_from(c / ROWS), "cell tag fits in u8") + 1;
+        cells.push(must_ok(commit.cell(tasks[c % ROWS], Cell([tag; 16])), "a cell number"));
     }
-    let mut worker = RunWriter::new(commit.serial(), alloc());
-    let mut seen = StdVec::from_iter(core::iter::repeat_n(false, CELLS));
+    let mut seen = StdVec::from_iter(core::iter::repeat(false).take(CELLS));
     for (t, task) in tasks.iter().enumerate() {
         let mut distinct = StdVec::with_capacity(DISTINCT);
         while distinct.len() < DISTINCT {
@@ -831,16 +855,13 @@ fn size_of_the_answer() {
             defines.push((cells[c], CellDigest(d)));
         }
         let row = RowIn { key: Key(ContentId([1; 32])), out: ContentId([2; 32]), file, stage: 5, wave: 0, flags: Flags(0), source: ContentId([3; 32]), findings: 0, record: Key(ContentId([4; 32])) };
-        commit.put_row(*task, &row, &reads, &defines).expect("a row");
-        worker.row_reads(*task, None, &reads);
+        must_ok(commit.put_row(*task, &row, &reads, &defines), "a row");
     }
-    let run = worker.finish().expect("the run").expect("readers");
-    commit.add_run(&run).expect("the run is taken");
-    let effects = commit.finish(&TreeDigest([9; 32]), b"24000 rows", &LinesKey([8; 32])).expect("the commit");
+    let effects = must_ok(commit.finish(&TreeDigest([9; 32]), b"24000 rows", &LinesKey([8; 32])), "the commit");
     let mut store = Store::default();
     let all = effects.writes().len();
     store.write(&effects, all);
-    let view = store.open(Plant::None).expect("the answer opens");
+    let view = must_ok(store.open(Plant::None), "the answer opens");
     let rows = view.rows_bytes();
     assert_eq!(rows.rows, ROWS);
     assert_eq!(rows.read_count, ROWS * READS);
@@ -859,6 +880,6 @@ fn size_of_the_answer() {
         }
     }
     assert!(total > 0);
-    let r = view.task(&Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("the file");
+    let r = must_some(view.task(&Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }), "the file");
     assert_eq!(r, file);
 }

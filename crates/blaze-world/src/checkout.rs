@@ -1,112 +1,175 @@
-//! A workspace's own files, read from a folder on disk as the names library asks for them (any
-//! thread): the one reader of the three that does IO. Each file is read once and held, whole,
-//! until the checkout is dropped; so is each read that failed for a reason other than the
-//! file's absence, so its cause can cross the seam as a [`Unread`].
+//! A workspace's own files. Every path has a single answer for the checkout's lifetime,
+//! including absence and failed reads. Different files may be read concurrently.
 
-use std::boxed::Box as StdBox;
-use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::vec::Vec as StdVec;
+use std::{
+    alloc::Global,
+    boxed::Box as StdBox,
+    collections::BTreeMap,
+    io::{Error, ErrorKind},
+    path::{Component, Path, PathBuf},
+    sync::OnceLock,
+};
 
 use blaze_core::lock::Lock;
+use blaze_own::SharedSegs;
 use blaze_own::found::{Found, Unread};
 
 use crate::Tree;
 
+type Slot = OnceLock<Found<StdBox<[u8]>, Failed>>;
+
 /// The checkout at `root`: a path asked for is joined to it.
 pub struct Checkout {
     root: PathBuf,
-    /// Every file read, whole; a block is never moved or freed while the checkout lives.
-    held: Lock<StdVec<StdBox<[u8]>>>,
-    /// Every read that failed for a reason other than absence (a permission, the driver), with
-    /// the path asked for; never moved or freed while the checkout lives, as `held`.
-    failed: Lock<StdVec<StdBox<Failed>>>,
+    /// Append-only. The lock protects the index, never a disk read.
+    held: Lock<BTreeMap<StdBox<str>, usize>>,
+    slots: SharedSegs<Slot, Global>,
 }
 
-/// A read of `path` that failed with `error`.
 struct Failed {
     path: StdBox<str>,
-    error: std::io::Error,
+    error: Error,
 }
 
 impl Checkout {
     pub fn new(root: PathBuf) -> Checkout {
         Checkout {
             root,
-            held: Lock::new("world.checkout.files", StdVec::new()),
-            failed: Lock::new("world.checkout.failed", StdVec::new()),
+            held: Lock::new("world.checkout.files", BTreeMap::new()),
+            slots: SharedSegs::new_in(Global),
         }
     }
 
     /// How many files were read, and their bytes.
     pub fn read_so_far(&self) -> (usize, usize) {
-        let held = self.held.lock();
-        (held.len(), held.iter().map(|b| b.len()).sum())
+        let mut count = 0;
+        let mut total = 0;
+        for slot in (0..self.slots.len()).filter_map(|at| self.slots.get(at)) {
+            if let Some(Found::Known(bytes)) = slot.get() {
+                count += 1;
+                total += bytes.len();
+            }
+        }
+        (count, total)
+    }
+
+    // Only indices move when the map rebalances. SharedSegs owns the slots for
+    // the checkout's lifetime, independently of the guard and later appends.
+    fn slot(&self, path: &str) -> Result<&Slot, Unread<'_>> {
+        let mut held = self.held.lock();
+        let at = match held.get(path) {
+            Some(&at) => at,
+            None => {
+                // The index lock serializes all appenders. Publish before indexing.
+                let mut writer = self.slots.appender().ok_or(Unread {
+                    path: "checkout index",
+                    why: &"concurrent slot appender under the index lock",
+                })?;
+                let at = writer.try_push(OnceLock::new()).map_err(|error| {
+                    let why = match error.why {
+                        blaze_own::AllocFailure::CapacityOverflow { .. } => &"file slot capacity overflow",
+                        blaze_own::AllocFailure::Refused { .. } => &"file slot allocation refused",
+                    };
+                    Unread { path: "checkout index", why }
+                })?;
+                held.insert(StdBox::from(path), at);
+                at
+            }
+        };
+        self.slots.get(at).ok_or(Unread { path: "checkout index", why: &"unpublished file slot" })
     }
 }
 
 impl Tree for Checkout {
-    /// The file's bytes; `Absent` when nothing readable is there (not found, a directory, a
-    /// path through a file, or a path with `.` or `..`, which the names library never hands and
-    /// which would leave the root); `Unknown` with the OS's error for any other failure (EACCES,
-    /// EIO), which is never read as "not in the tree".
     fn source(&self, path: &str) -> Found<&[u8], Unread<'_>> {
-        if path.split('/').any(|part| part == ".." || part == ".") {
+        // PathBuf::join replaces the root on absolute paths and Windows prefixes.
+        if path.split('/').any(|part| part.is_empty() || part == ".." || part == ".")
+            || Path::new(path).components().any(|part| !matches!(part, Component::Normal(_)))
+        {
             return Found::Absent;
         }
-        let full = self.root.join(path);
-        let bytes: StdBox<[u8]> = match std::fs::read(&full) {
-            Ok(bytes) => bytes.into_boxed_slice(),
-            Err(error) => {
-                return match error.kind() {
-                    ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory => Found::Absent,
-                    // On Windows, `CreateFileW` on a directory without `FILE_FLAG_BACKUP_SEMANTICS`
-                    // returns `ERROR_ACCESS_DENIED` (`PermissionDenied`) rather than `IsADirectory`.
-                    #[cfg(windows)]
-                    ErrorKind::PermissionDenied if full.is_dir() => Found::Absent,
-                    _ => {
-                        let mut failed = self.failed.lock();
-                        failed.push(StdBox::new(Failed { path: StdBox::from(path), error }));
-                        let held: &Failed = failed.last().expect("pushed above");
-                        // SAFETY: as for the bytes below: the `Failed` is a `Box` held in
-                        // `self.failed` until `self` is dropped and never removed or written, so
-                        // it stays at this address for the borrow of `self`.
-                        let held: &Failed = unsafe { &*(held as *const Failed) };
-                        Found::Unknown(Unread { path: &held.path, why: &held.error })
-                    }
-                };
-            }
+        #[cfg(windows)]
+        if path.contains('\\') {
+            return Found::Absent;
+        }
+        let slot = match self.slot(path) {
+            Ok(slot) => slot,
+            Err(why) => return Found::Unknown(why),
         };
-        let mut held = self.held.lock();
-        held.push(bytes);
-        let block: &[u8] = held.last().expect("pushed above");
-        // SAFETY: the block is a `Box<[u8]>` held in `self.held` until `self` is dropped and
-        // never removed or written; a push may move the `Box` pointers but not the blocks they
-        // own, so the bytes stay at this address for the borrow of `self`.
-        Found::Known(unsafe { core::slice::from_raw_parts(block.as_ptr(), block.len()) })
+        let answer = slot.get_or_init(|| {
+            let full = self.root.join(path);
+            match std::fs::read(&full) {
+                Ok(bytes) => Found::Known(bytes.into_boxed_slice()),
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory) => Found::Absent,
+                #[cfg(windows)]
+                Err(error) if error.kind() == ErrorKind::PermissionDenied && full.is_dir() => Found::Absent,
+                Err(error) => Found::Unknown(Failed { path: StdBox::from(path), error }),
+            }
+        });
+        match answer {
+            Found::Known(bytes) => Found::Known(bytes.as_ref()),
+            Found::Absent => Found::Absent,
+            Found::Unknown(failed) => Found::Unknown(Unread { path: &failed.path, why: &failed.error }),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Checkout;
+    use crate::Tree;
+    use blaze_own::found::{Found, Unread};
+
+    #[test]
+    fn checkout_pins_first_answer_and_rejects_absolute_paths() {
+        let root = std::env::temp_dir().join(std::format!("blaze-world-pinned-{}", std::process::id()));
+        if let Err(err) = std::fs::create_dir_all(&root) {
+            panic!("{}: {err:?}", "a temp folder");
+        }
+        let file = root.join("lib.rs");
+        if let Err(err) = std::fs::write(&file, b"first") {
+            panic!("{}: {err:?}", "initial file");
+        }
+        let checkout = Checkout::new(root.clone());
+        let Some(path) = file.to_str() else { panic!("temp path") };
+        assert!(matches!(checkout.source(path), Found::Absent));
+        let Found::Known(first) = checkout.source("lib.rs") else { panic!("expected initial file") };
+        if let Err(err) = std::fs::write(&file, b"changed") {
+            panic!("{}: {err:?}", "replace file");
+        }
+        // Keep the borrowed bytes alive across both map splits and slot growth.
+        for i in 0..64 {
+            assert!(matches!(checkout.source(&std::format!("missing-{i}")), Found::Absent));
+        }
+        let Found::Known(pinned) = checkout.source("lib.rs") else { panic!("expected pinned file") };
+        assert_eq!(pinned, first);
+        assert_eq!(first, b"first");
+        assert_eq!(checkout.read_so_far(), (1, 5));
+        if let Err(err) = std::fs::remove_dir_all(&root) {
+            panic!("{}: {err:?}", "remove temp folder");
+        }
+    }
 
     /// A file the OS refuses to read is `Unknown`, never `Absent` (the `.ok()?` this replaced
     /// read it as "not in the tree"); a missing file and a directory stay `Absent`. Removing the
-    /// `_ =>` arm's `Unknown` (reading every error as `Absent`) fails the first assertion.
+    /// final `Err` arm's `Unknown` (reading every error as `Absent`) fails the first assertion.
     #[test]
     fn a_refused_read_is_unknown_not_absent() {
         let root = std::env::temp_dir().join(std::format!("blaze-world-checkout-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("dir")).expect("a temp folder");
+        if let Err(err) = std::fs::create_dir_all(root.join("dir")) {
+            panic!("{}: {err:?}", "a temp folder");
+        }
         // The planted refusal is a name too long for the file system (ENAMETOOLONG): a
         // permission bit would not refuse a run as root. A real file system, because the
         // error's kind is the kernel's fact.
-        let long: std::string::String = core::iter::repeat_n('x', 4096).collect();
+        let long: std::string::String = "x".repeat(4096);
         let checkout = Checkout::new(root.clone());
         assert!(matches!(checkout.source(&long), Found::Unknown(Unread { .. })), "a refused read is unknown");
         assert!(matches!(checkout.source("missing.rs"), Found::Absent));
         assert!(matches!(checkout.source("dir"), Found::Absent));
         assert!(matches!(checkout.source("../escape"), Found::Absent));
-        std::fs::remove_dir_all(&root).expect("the temp folder removed");
+        if let Err(err) = std::fs::remove_dir_all(&root) {
+            panic!("{}: {err:?}", "the temp folder removed");
+        }
     }
 }

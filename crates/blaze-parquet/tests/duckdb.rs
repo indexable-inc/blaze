@@ -11,9 +11,9 @@ use blaze_own::Vec;
 use blaze_parquet::{Compression, Encoding, File, Options, write};
 
 fn duckdb() -> Option<PathBuf> {
-    match std::env::var_os("BLAZE_DUCKDB") {
-        Some(it) if !it.is_empty() => Some(PathBuf::from(it)),
-        _ => {
+    match std::env::var_os("BLAZE_DUCKDB").filter(|path| !path.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => {
             eprintln!("skipped: BLAZE_DUCKDB names no DuckDB binary");
             None
         }

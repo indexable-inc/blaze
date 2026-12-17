@@ -27,6 +27,14 @@
 //! `FRONT2_HEADS_OUT` (a file the report is also written to). It needs the installed toolchain
 //! under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+#[path = "support/assertions.rs"]
+pub mod assertions;
+use assertions::{must_ok, must_some};
+
+#[path = "support/count.rs"]
+mod count;
+use count::len_f64;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -178,7 +186,8 @@ fn make(r: &mut Records<'_, '_>, w: Want) -> Result<(), Refusal> {
     loop {
         match r.store.ensure(r.names, r.keys, w) {
             Ok(()) => return Ok(()),
-            Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_LENS => {
+            Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                let c = must_some(error.need_const(), "matched a missing constant");
                 lens += 1;
                 if let Err(e) = eval_len(r, c) {
                     return Err(Refusal { class: format!("const length: {}", cls(&format!("{e:?}"))), file: "check.rs".to_string(), base: None, range: None, owner: None });
@@ -252,11 +261,11 @@ fn head_census() {
     let start = Instant::now();
     let want = std::env::var("FRONT2_HEADS_CRATE").unwrap_or_else(|_| "core".to_string());
     let out_path = std::env::var("FRONT2_HEADS_OUT").ok();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -264,7 +273,7 @@ fn head_census() {
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
     let mut out = format!("head census: names resolved in {:?}\n", start.elapsed());
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
+    let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
@@ -295,16 +304,16 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     let pos = |key: blaze_id::ItemKey, text: &str| -> (u32, u32, u32, String) {
         let mut k = key;
         let mut inner: Option<u32> = None;
-        let mut sub_text = text.as_ptr() as usize;
+        let mut sub_text = text.as_ptr().addr();
         for _ in 0..16 {
             let Some(p) = names.place(k) else { break };
             let Some((base, _)) = cn.outline_at(p.at) else { break };
-            let b = base.as_ptr() as usize;
-            let off = if sub_text >= b && sub_text <= b + base.len() { (sub_text - b) as u32 } else { 0 };
+            let b = base.as_ptr().addr();
+            let off = if sub_text >= b && sub_text <= b + base.len() { must_ok(u32::try_from(sub_text - b), "source offset") } else { 0 };
             match p.at {
                 At::File(f) => {
-                    let line = base.as_bytes()[..off as usize].iter().filter(|c| **c == b'\n').count() + 1;
-                    let path = cn.files.get(f as usize).map_or("?", |s| s.path);
+                    let line = base.as_bytes()[..must_ok(usize::try_from(off), "source offset")].iter().filter(|c| **c == b'\n').count() + 1;
+                    let path = cn.files.get(must_ok(usize::try_from(f), "file index")).map_or("?", |s| s.path);
                     let shown = match inner {
                         Some(i) => format!("{path}:{line} (in a macro expansion, offset {i})"),
                         None => format!("{path}:{line}"),
@@ -314,7 +323,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                 At::Expansion(call) => {
                     inner.get_or_insert(off);
                     k = call;
-                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr() as usize);
+                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr().addr());
                 }
             }
         }
@@ -380,7 +389,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                 ItemDetail::TypeAlias => {
                     let got = make(&mut r, Want::Head(*k)).and_then(|()| match r.store.maps.alias_gaps.get(k) {
                         // Lowered here, never filed from a record: the builder's `Why` is kept.
-                        Some(gap) => Err(why_refusal(*k, gap.why.as_ref().expect("a refusal lowered here keeps its Why"))),
+                        Some(gap) => Err(why_refusal(*k, must_some(gap.why.as_ref(), "a refusal lowered here keeps its Why"))),
                         None => Ok(()),
                     });
                     ("type alias", got, None)
@@ -491,7 +500,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     // The tables.
     let all = rows.len();
     let built = rows.iter().filter(|r| r.got.is_ok()).count();
-    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * len_f64(a) / len_f64(b) };
     out.push_str(&format!("HEADS crate {cname}: heads {all}, built {built} ({:.1}%); {cfg_skipped} members skipped by their container's cfg (not counted); {:?}\n", pct(built, all), start.elapsed()));
     let mut kinds: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for r in &rows {
@@ -516,8 +525,8 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
         if slot.2.len() < EXAMPLES {
             let text = match (base_text(names, x), x.range) {
                 (Some(t), Some(rg)) if rg.end == 0 => format!("(no range; item: {})", short(t, 60)),
-                (Some(t), Some(rg)) => t.get(rg.start as usize..rg.end as usize).map_or_else(|| format!("(range {}..{} past the item's text)", rg.start, rg.end), |s| format!("`{}`", short(s, 80))),
-                _ => "(no range)".to_string(),
+                (Some(t), Some(rg)) => t.get(must_ok(usize::try_from(rg.start), "source offset")..must_ok(usize::try_from(rg.end), "source offset")).map_or_else(|| format!("(range {}..{} past the item's text)", rg.start, rg.end), |s| format!("`{}`", short(s, 80))),
+                (None, _) | (Some(_), None) => "(no range)".to_string(),
             };
             slot.2.push(format!("{} [{}] at {}: {text}", r.path, r.kind, r.at));
         }

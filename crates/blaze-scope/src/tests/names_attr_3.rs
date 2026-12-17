@@ -52,7 +52,8 @@ fn a_tool_the_root_registers_keeps_its_item() {
     let user = names.krate(0);
     let root = names.root(0);
     let decls = &user.decls.get(&root).expect("the root is lowered").1.0;
-    let texts: Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
+    let mut texts: Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
+    texts.sort_unstable();
     assert!(texts.contains(&Some("kept")), "`kept` is declared: {texts:?}; notes {:?}", names.notes(0));
     let calls: Vec<String> = decls.calls.iter().map(|c| c.path.segments.join("::")).collect();
     assert!(calls.is_empty(), "a registered tool's attribute is no call: {calls:?}");

@@ -34,6 +34,102 @@ pub(crate) fn make_crate(name: &str, version: &str, lib_rs: &[u8]) -> blaze_own:
     gz
 }
 
+fn renew_tar_checksum(header: &mut [u8]) {
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    header[148..155].copy_from_slice(alloc::format!("{sum:07o}").as_bytes());
+}
+
+#[test]
+fn stripped_tar_rejects_nonportable_paths_before_emitting_entries() {
+    use crate::unpack::{Limits, TarGzError, UnpackError, stream_tar_gz_strip_first};
+    use blaze_own::Vec as OwnVec;
+    use blaze_tar::{Make, Writer};
+
+    let a = blaze_own::testing::heap().alloc();
+    for (path, kind) in [
+        ("root/..\\escape", Make::File { exec: false }),
+        ("root/file/", Make::File { exec: false }),
+        ("root/link/", Make::Symlink { target: "file" }),
+        ("root/link", Make::Symlink { target: "..\\escape" }),
+    ] {
+        let mut tar = OwnVec::new_in(a);
+        let mut writer = Writer::new();
+        writer.entry("root/link", kind, &[], &mut tar).expect("entry");
+        writer.finish(&mut tar).expect("tar end");
+        // The writer requires a canonical path. Replace the name and renew the ustar checksum.
+        let header = &mut tar.as_mut_slice()[..512];
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        renew_tar_checksum(header);
+        let mut gz = OwnVec::new_in(a);
+        blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, a, &mut gz).expect("gzip");
+        let result = stream_tar_gz_strip_first(gz.as_slice(), &Limits::REAL, a, &mut |_| Err(()));
+        assert!(matches!(
+            result,
+            Err(TarGzError::Unpack(UnpackError::Outside { .. }))
+            | Err(TarGzError::Unpack(UnpackError::Tar(blaze_tar::Error {
+                why: blaze_tar::Why::Path(blaze_tar::PathWhy::Backslash)
+                    | blaze_tar::Why::Target(blaze_tar::PathWhy::Backslash),
+                ..
+            })))
+        ), "{path:?}");
+    }
+}
+
+#[test]
+fn stripped_tar_checks_pax_and_gnu_names_and_allows_directory_slashes() {
+    use crate::unpack::{Limits, TarGzError, TarGzEvent, UnpackError, stream_tar_gz_strip_first};
+    use blaze_own::Vec as OwnVec;
+    use blaze_tar::{Make, Writer};
+
+    let a = blaze_own::testing::heap().alloc();
+    let mut tar = OwnVec::new_in(a);
+    let mut writer = Writer::new();
+    writer.entry("root/dir", Make::Dir, &[], &mut tar).expect("dir");
+    writer.entry("root/dir/first", Make::File { exec: false }, b"abc", &mut tar).expect("first file");
+    // A final component too long for ustar forces a pax path override.
+    let path = alloc::format!("root/dir/{}", "x".repeat(120));
+    writer.entry(&path, Make::File { exec: false }, b"x", &mut tar).expect("file");
+    writer.finish(&mut tar).expect("tar end");
+    // Directory header, file header, then the first file's padded data block.
+    let extension = 3 * 512;
+    assert_eq!(tar[extension + 156], b'x');
+    let pax = tar.windows(path.len()).position(|s| s == path.as_bytes()).expect("pax name");
+    for (gnu, slash) in [(false, false), (false, true), (true, false), (true, true)] {
+        let start = if gnu {
+            // Reuse the pax block as a NUL-terminated GNU long name with spare zero bytes.
+            let header = &mut tar.as_mut_slice()[extension..extension + 512];
+            header[156] = b'L';
+            renew_tar_checksum(header);
+            let body = &mut tar.as_mut_slice()[extension + 512..extension + 1024];
+            body.fill(0);
+            body[..path.len()].copy_from_slice(path.as_bytes());
+            extension + 512
+        } else {
+            pax
+        };
+        if slash {
+            tar[start + path.len() - 1] = b'/';
+        }
+        let mut gz = OwnVec::new_in(a);
+        blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, a, &mut gz).expect("gzip");
+        let mut dirs = 0;
+        let result = stream_tar_gz_strip_first(gz.as_slice(), &Limits::REAL, a, &mut |event| {
+            if let TarGzEvent::Dir { path } = event {
+                assert_eq!(path, "dir");
+                dirs += 1;
+            }
+            Ok::<(), ()>(())
+        });
+        assert_eq!(dirs, 1);
+        if slash {
+            assert!(matches!(result, Err(TarGzError::Unpack(UnpackError::Outside { .. }))));
+        } else {
+            assert_eq!(result.expect("valid long path").files, 2);
+        }
+    }
+}
+
 #[test]
 fn digests_parse_and_print_as_algo_colon_hex() {
     let sha256 = Digest::of(Algo::Sha256, b"abc");
@@ -46,6 +142,20 @@ fn digests_parse_and_print_as_algo_colon_hex() {
     let blake3 = Digest::of(Algo::Blake3, b"abc");
     assert_eq!(blake3.to_string(), format!("blake3:{}", Blake3::of(b"abc").hex()));
     assert_eq!(Digest::parse(&blake3.to_string()), Ok(blake3));
+}
+
+#[test]
+fn digest_text_requires_exactly_two_hex_digits_per_byte() {
+    for algo in Algo::ALL {
+        let digest = Digest::of(algo, b"exact length");
+        let text = alloc::format!("{digest}");
+        let digits = algo.len() * 2;
+        assert_eq!(Digest::parse(&text), Ok(digest));
+        let short = &text[..text.len() - 1];
+        assert_eq!(Digest::parse(short), Err(DigestRefused::Length { algo, digits: digits - 1 }));
+        assert_eq!(Digest::parse(&alloc::format!("{text}0")), Err(DigestRefused::Length { algo, digits: digits + 1 }));
+        assert_eq!(Digest::parse(&alloc::format!("{short}x")), Err(DigestRefused::NotHex { algo }));
+    }
 }
 
 #[test]
@@ -63,7 +173,12 @@ fn weak_unknown_and_malformed_digests_are_refused_by_name() {
 
 #[test]
 fn a_listing_is_sorted_and_refuses_escapes() {
-    let entry = |path: &str, kind| Entry { path: path.to_owned(), kind, blake3: Blake3::of(path.as_bytes()), len: path.len() as u64 };
+    let entry = |path: &str, kind| Entry {
+        path: path.to_owned(),
+        kind,
+        blake3: Blake3::of(path.as_bytes()),
+        len: u64::try_from(path.len()).expect("path length"),
+    };
     let mut one = [entry("b/c", Kind::File), entry("a", Kind::Exec), entry("b/a", Kind::Link)];
     let mut two = [entry("b/a", Kind::Link), entry("b/c", Kind::File), entry("a", Kind::Exec)];
     let listing = tree::listing(&mut one).unwrap();
@@ -71,7 +186,7 @@ fn a_listing_is_sorted_and_refuses_escapes() {
     let text = String::from_utf8(listing.clone()).unwrap();
     let paths: Vec<_> = text.lines().skip(1).map(|it| it.rsplit(' ').next().unwrap()).collect();
     assert_eq!(paths, ["a", "b/a", "b/c"]);
-    assert_eq!(tree::parse(&listing).unwrap().len(), 3);
+    assert_eq!(tree::parse(&listing, blaze_own::testing::heap().alloc()).unwrap().len(), 3);
     for bad in ["../x", "/x", "a//b", ".git/config", "a\nb"] {
         assert!(tree::listing(&mut [entry(bad, Kind::File)]).is_err(), "{bad:?}");
     }
@@ -110,13 +225,50 @@ fn a_listing_is_sorted_and_refuses_escapes() {
         format!("blaze tree 3\nfile {hex} 01 a\n"),
         format!("blaze tree 3\nfile {hex} a\n"),
     ] {
-        assert!(tree::parse(bad.as_bytes()).is_err(), "{bad:?}");
+        assert!(tree::parse(bad.as_bytes(), blaze_own::testing::heap().alloc()).is_err(), "{bad:?}");
     }
-    assert_eq!(tree::parse(format!("blaze tree 3\nfile {hex} 1 a b\n").as_bytes()).unwrap()[0].path, "a b");
-    let sub_parsed = tree::parse(format!("blaze tree 3\nsubmodule {hex} 20 third_party/v8\n").as_bytes()).unwrap();
+    assert_eq!(tree::parse(format!("blaze tree 3\nfile {hex} 1 a b\n").as_bytes(), blaze_own::testing::heap().alloc()).unwrap()[0].path, "a b");
+    let sub_listing = format!("blaze tree 3\nsubmodule {hex} 20 third_party/v8\n");
+    let sub_parsed = tree::parse(sub_listing.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
     assert_eq!(sub_parsed.len(), 1);
     assert_eq!(sub_parsed[0].kind, Kind::Submodule);
     assert_eq!(sub_parsed[0].path, "third_party/v8");
+}
+
+#[test]
+fn listing_and_parse_require_portable_components() {
+    let blake3 = Blake3::of(b"");
+    let hex = blake3.hex();
+    for path in ["a\0b", "dir/a\\b", "C:/file", "c:file", "dir/D:/file", "dir/z:file"] {
+        let entry = Entry { path: path.into(), kind: Kind::File, blake3, len: 0 };
+        assert!(matches!(tree::listing(&mut [entry]), Err(tree::TreeRefused::Path { .. })));
+        let bytes = alloc::format!("blaze tree 3\nfile {hex} 0 {path}\n");
+        assert!(matches!(tree::parse(bytes.as_bytes(), blaze_own::testing::heap().alloc()), Err(tree::TreeRefused::Line { line: 2, .. })));
+    }
+}
+
+#[test]
+fn listing_shares_deep_directories_and_reports_both_sides_of_file_conflicts() {
+    let file = |path| Entry { path, kind: Kind::File, blake3: Blake3::of(b""), len: 0 };
+    let prefix = "ß/".repeat(1024);
+    let mut entries = [
+        file(alloc::format!("{prefix}a/name")),
+        file(alloc::format!("{prefix}b/name")),
+        file(alloc::format!("{prefix}a/other")),
+    ];
+    let bytes = tree::listing(&mut entries).unwrap();
+    let parsed = tree::parse(&bytes, blaze_own::testing::heap().alloc()).unwrap();
+    assert_eq!(parsed.len(), entries.len());
+    for (row, entry) in parsed.iter().zip(&entries) {
+        assert_eq!((row.path, row.kind, row.blake3, row.len), (entry.path.as_str(), entry.kind, entry.blake3, entry.len));
+    }
+
+    for (path, under) in [("x/SS", "x/ß/y"), ("x/ß", "x/SS/y")] {
+        assert_eq!(
+            tree::listing(&mut [file(path.into()), file(under.into())]),
+            Err(tree::TreeRefused::Under { path: path.into(), under: under.into() })
+        );
+    }
 }
 
 #[test]
@@ -155,10 +307,12 @@ fn blzfpk04_compresses_small_and_large_rust_files_and_round_trips() {
         "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{},{}\", self.x, self.y) }\n",
         "}\n",
     );
-    let mut large_rs = blaze_own::Vec::new_in(alloc);
-    for i in 0..900u32 {
-        let line = format!("pub const fn f_{i}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n");
-        large_rs.extend_from_slice(line.as_bytes());
+    let mut large_rs = test_vec::<u8>();
+    with alloc = alloc {
+        for i in 0..900u32 {
+            let line = format!("pub const fn f_{i}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n");
+            large_rs.extend_from_slice(line.as_bytes());
+        }
     }
     let tiny = b"tiny\n";
 
@@ -166,7 +320,7 @@ fn blzfpk04_compresses_small_and_large_rust_files_and_round_trips() {
         crate::pack::Kind::Tree,
         [7u8; 32],
         crate::pack::Limits { most_files: 16, most_bytes: 4 << 20, most_path: 256 },
-        (small_rs.len() + large_rs.len() + tiny.len()) as u64,
+        u64::try_from(small_rs.len() + large_rs.len() + tiny.len()).expect("source length"),
         alloc,
     )
     .expect("builder");
@@ -253,7 +407,23 @@ fn submodule_entries_commit_to_tree_digest_and_fail_closed_on_reads() {
     ));
     let bad_listing = alloc::format!("blaze tree 3\nsubmodule {} 1 v8\n", crate::Blake3::of(&oid_a).hex());
     assert!(matches!(
-        crate::tree::parse(bad_listing.as_bytes()),
+        crate::tree::parse(bad_listing.as_bytes(), blaze_own::testing::heap().alloc()),
         Err(crate::tree::TreeRefused::Line { line: 2, .. })
     ));
+}
+
+// Fixtures can outlive the call that grew them. Use the same static test heap
+// for every growth and for cleanup, including early oracle failures.
+pub(crate) type TestVec<T> = blaze_own::LinearGuard<blaze_own::cap::Vec<T>, fn(blaze_own::cap::Vec<T>)>;
+
+pub(crate) fn test_vec<T>() -> TestVec<T> {
+    use blaze_own::DropWith;
+    let release: fn(blaze_own::cap::Vec<T>) = |v| v.drop_with(blaze_own::testing::heap().alloc());
+    blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), release)
+}
+
+pub(crate) fn test_bytes(src: &[u8]) -> TestVec<u8> {
+    let mut bytes = test_vec();
+    with alloc = blaze_own::testing::heap().alloc() { bytes.extend_from_slice(src); }
+    bytes
 }

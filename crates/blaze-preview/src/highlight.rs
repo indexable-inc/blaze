@@ -3,7 +3,9 @@
 //! and Flecs with zero regexes and zero OS calls.
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
+
+use crate::append_owned;
 
 /// Semantic syntax token class mapped to palette colors by any UI renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,49 +126,53 @@ fn is_keyword(word: &str, lang: &str) -> bool {
 }
 
 /// Tokenize up to `max_lines` of `src` into styled [`CodeLine`]s in `alloc`.
+/// On allocation failure, the error owns only the complete lines. Release either
+/// outcome's vector with `drop_with_alloc_elems` using the same allocator.
 pub fn highlight_code(
     src: &str,
     lang: &str,
     max_lines: usize,
-) -> Vec<CodeLine> using alloc: Alloc<'_> {
+) -> Result<Vec<CodeLine>, Refused<Vec<CodeLine>>> using alloc: Alloc<'_> {
     let style = lang_style(lang);
-    let mut out = Vec::new();
-    for (idx, raw_line) in src.lines().take(max_lines).enumerate() {
-        let mut spans = Vec::new();
-        tokenize_line(raw_line, lang, style, &mut spans);
-        out.push(CodeLine { line_no: (idx + 1) as u32, spans });
+    let mut out = LinearGuard::new(Vec::<CodeLine>::new(), |v| v.drop_with_alloc_elems(alloc));
+    for (line_no, raw_line) in (1..=u32::MAX).zip(src.lines().take(max_lines)) {
+        let mut spans = LinearGuard::new(Vec::<CodeSpan>::new(), |v| v.drop_with_alloc_elems(alloc));
+        if let Err(why) = tokenize_line(raw_line, lang, style, &mut spans) {
+            return Err(Refused { value: LinearGuard::dismiss(out), why });
+        }
+        let line = CodeLine { line_no, spans: LinearGuard::dismiss(spans) };
+        if let Err(why) = append_owned(&mut out, line) {
+            return Err(Refused { value: LinearGuard::dismiss(out), why });
+        }
     }
-    out
+    Ok(LinearGuard::dismiss(out))
 }
 
-fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) using alloc: Alloc<'_> {
+fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+{
     if text.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1))
-        && last.kind == kind
-    {
-        last.text.push_str(text);
-        return;
+    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
+        if last.kind == kind {
+            return last.text.try_push_str(text);
+        }
     }
-    spans.push(CodeSpan { text: String::from_str(text), kind });
+    let text = String::try_from_str(text)?;
+    append_owned(spans, CodeSpan { text, kind })
 }
 
 fn tokenize_line(
-    line: &str,
+    mut line: &str,
     lang: &str,
     style: LangStyle,
     spans: &mut Vec<CodeSpan>,
-) using alloc: Alloc<'_> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     // Leading `#` Rust attribute (`#[...]`, `#![...]`) or TOML `[section]` header.
     let trimmed = line.trim_start();
     if matches!(lang, "Rust") && (trimmed.starts_with("#[") || trimmed.starts_with("#![")) {
-        push_span(spans, line, TokenKind::Attr);
-        return;
+        return push_span(spans, line, TokenKind::Attr);
     }
     if matches!(
         lang,
@@ -174,92 +180,59 @@ fn tokenize_line(
     ) && trimmed.starts_with('[')
         && trimmed.ends_with(']')
     {
-        push_span(spans, line, TokenKind::Attr);
-        return;
+        return push_span(spans, line, TokenKind::Attr);
     }
 
-    while i < len {
-        let b = bytes[i];
-
-        // Line comments
+    let mut chars = line.chars();
+    let mut hash_allowed = true;
+    while let Some(ch) = chars.next() {
+        let rest = chars.as_str();
         let is_comment = match style {
-            LangStyle::CStyle => b == b'/' && i + 1 < len && bytes[i + 1] == b'/',
-            LangStyle::HashComment => {
-                b == b'#'
-                    && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b';')
-            }
-            LangStyle::Sql | LangStyle::Lean => b == b'-' && i + 1 < len && bytes[i + 1] == b'-',
+            LangStyle::CStyle => ch == '/' && rest.starts_with('/'),
+            LangStyle::HashComment => ch == '#' && hash_allowed,
+            LangStyle::Sql | LangStyle::Lean => ch == '-' && rest.starts_with('-'),
         };
         if is_comment {
-            push_span(spans, &line[i..], TokenKind::Comment);
-            return;
+            return push_span(spans, line, TokenKind::Comment);
         }
 
-        // Quoted strings (`"..."` or `'...'`, avoiding Rust lifetimes `'a`).
-        if b == b'"' || (b == b'\'' && !(lang == "Rust" && is_rust_lifetime(bytes, i))) {
-            let quote = b;
-            let start = i;
-            i += 1;
+        let kind = if ch == '"' || (ch == '\'' && !(lang == "Rust" && is_rust_lifetime(rest))) {
             let mut esc = false;
-            while i < len {
-                let c = bytes[i];
-                i += 1;
+            for c in chars.by_ref() {
                 if esc {
                     esc = false;
-                } else if c == b'\\' {
+                } else if c == '\\' {
                     esc = true;
-                } else if c == quote {
+                } else if c == ch {
                     break;
                 }
             }
-            push_span(spans, &line[start..i], TokenKind::String);
-            continue;
-        }
-
-        // Numbers
-        if b.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-            {
-                i += 1;
+            TokenKind::String
+        } else if ch.is_ascii_digit() {
+            while chars.as_str().starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                let _ = chars.next();
             }
-            push_span(spans, &line[start..i], TokenKind::Number);
-            continue;
-        }
-
-        // Identifiers / keywords / types / TOML keys
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                // Don't swallow `-` in C-style expressions like `a-b`.
-                if bytes[i] == b'-' && style != LangStyle::HashComment {
-                    break;
-                }
-                i += 1;
+            TokenKind::Number
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            // Keep '-' in TOML keys, but don't swallow it in expressions like a-b.
+            while chars.as_str().starts_with(|c: char| {
+                c.is_ascii_alphanumeric() || c == '_' || (c == '-' && style == LangStyle::HashComment)
+            }) {
+                let _ = chars.next();
             }
-            let word = &line[start..i];
-            let mut look = i;
-            while look < len && bytes[look] == b' ' {
-                look += 1;
-            }
-            let is_kv_key = style == LangStyle::HashComment
-                && look < len
-                && (bytes[look] == b'=' || bytes[look] == b':');
-            let is_call = look < len && (bytes[look] == b'(' || bytes[look] == b'!');
+            let Some(word) = line.get(..line.len().saturating_sub(chars.as_str().len())) else { break };
+            let look = chars.as_str().trim_start_matches(' ').as_bytes().first().copied();
+            let is_kv_key = style == LangStyle::HashComment && matches!(look, Some(b'=' | b':'));
+            let is_call = matches!(look, Some(b'(' | b'!'));
             let is_primitive_ty = lang == "Rust"
                 && matches!(
                     word,
                     "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
                         | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
                 );
-            let is_pascal_type = word.as_bytes()[0].is_ascii_uppercase()
+            let is_pascal_type = ch.is_ascii_uppercase()
                 && (word.bytes().any(|c| c.is_ascii_lowercase()) || word.len() >= 2);
-            let kind = if is_keyword(word, lang) {
+            if is_keyword(word, lang) {
                 TokenKind::Keyword
             } else if is_kv_key {
                 TokenKind::Key
@@ -269,37 +242,27 @@ fn tokenize_line(
                 TokenKind::Function
             } else {
                 TokenKind::Plain
-            };
-            push_span(spans, word, kind);
-            continue;
-        }
-
-        // Punctuation vs whitespace
-        if b == b' ' || b == b'\t' {
-            let start = i;
-            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                i += 1;
             }
-            push_span(spans, &line[start..i], TokenKind::Plain);
-            continue;
-        }
-
-        // Advance one UTF-8 char safely.
-        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-        let kind = if b.is_ascii_punctuation() { TokenKind::Punct } else { TokenKind::Plain };
-        push_span(spans, &line[i..i + ch_len], kind);
-        i += ch_len;
+        } else if ch == ' ' || ch == '\t' {
+            while chars.as_str().starts_with([' ', '\t']) {
+                let _ = chars.next();
+            }
+            TokenKind::Plain
+        } else if ch.is_ascii_punctuation() {
+            TokenKind::Punct
+        } else {
+            TokenKind::Plain
+        };
+        let Some(token) = line.get(..line.len().saturating_sub(chars.as_str().len())) else { break };
+        hash_allowed = token.ends_with(|c: char| c.is_ascii_whitespace() || c == ';');
+        push_span(spans, token, kind)?;
+        line = chars.as_str();
     }
+    Ok(())
 }
 
-fn is_rust_lifetime(bytes: &[u8], i: usize) -> bool {
-    if i + 1 >= bytes.len() {
-        return false;
-    }
-    let next = bytes[i + 1];
-    if !next.is_ascii_alphabetic() && next != b'_' {
-        return false;
-    }
-    // `'a'` is a char literal, `'a` followed by non-quote is a lifetime.
-    i + 2 >= bytes.len() || bytes[i + 2] != b'\''
+fn is_rust_lifetime(rest: &str) -> bool {
+    let mut bytes = rest.bytes();
+    let Some(next) = bytes.next() else { return false };
+    (next.is_ascii_alphabetic() || next == b'_') && bytes.next() != Some(b'\'')
 }

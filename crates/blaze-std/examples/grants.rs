@@ -4,6 +4,7 @@
 //! folder's `hello.txt`.
 
 #![feature(macro_attr)]
+#![forbid(unsafe_code)]
 
 use bstd::{
     Cx,

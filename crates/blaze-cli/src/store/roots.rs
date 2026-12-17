@@ -47,17 +47,19 @@
 //! made this run (it records every hit and every put as it answers them: the only way code
 //! reaches the store). Nothing else decides what the program root names.
 //!
-//! [`HomeCodeStore`]: crate::code_store::HomeCodeStore
+//! [`HomeCodeStore`]: blaze_cli_store_ops::code_store::HomeCodeStore
 
 use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{IndexedRootUnion, Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
+use blaze_cas::plain::{INDEX_KEYS_MOST, IndexedRootUnion, Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
 use blaze_keyed::kind::{ReservedTag, Tag, TagReach, reach_of};
 use blaze_core::Driver;
+use blaze_hash::cap::Set;
 use blaze_toolchain::ToolchainId;
 
+use crate::guarded::{Scratch, guard};
 use crate::start_list;
 use crate::store::plain_place::StoreAlloc;
 
@@ -190,7 +192,9 @@ impl RootName {
 
     /// The root's name: ASCII by construction.
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).expect("a root's name is ASCII by construction")
+        // The private constructor joins one of the five-byte ASCII literals
+        // above with exactly 64 lowercase hex digits.
+        core::str::from_utf8(&self.0).unwrap_or("")
     }
 }
 
@@ -268,26 +272,26 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
     }
     // The index sorts and dedups (blaze-cas `Plain::index`); its cap is the store's refusal.
     let store = |why| RootError::Store { class: Program::WHAT, root, why };
-    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(1 + today.tables.len(), *lent.alloc());
-    indexes.push(lent.index(&keys).map_err(store)?);
+    let alloc = *lent.alloc();
+    let mut indexes = with alloc = alloc { Scratch::with_capacity(1 + today.tables.len()) };
+    with alloc = alloc { indexes.push(lent.index(&keys).map_err(store)?); }
     // Include any beside-index filed alongside a run table (`BZRM` manifest -> `BZRC` shards)
     // so `Liveness::Reached` follows one level into every referenced radix shard.
     for &table in &today.tables {
         let bkey = beside_key(table);
-        if lent.tag_of(&bkey).map_err(store)?.is_some_and(|tag| ReservedTag::Index.is(tag)) {
-            indexes.push(bkey);
+        if lent.tag_of(&bkey).map_err(store)?.map_or(false, |tag| ReservedTag::Index.is(tag)) {
+            with alloc = alloc { indexes.push(bkey); }
         }
     }
-    indexes.sort_unstable();
+    indexes.as_mut_slice().sort_unstable();
     indexes.dedup();
-    let at = lent.root_through(root.as_str(), &indexes, ROOT_LIFE_NS).map_err(store)?;
+    let at = lent.root_through(root.as_str(), indexes.as_slice(), ROOT_LIFE_NS).map_err(store)?;
     Ok((Rooted::new(at), kept))
 }
 
 /// Pins a `RunIds` delta anchor (`ptr`, `anchor`, `table` manifest) plus the manifest's
 /// `beside_key(table)` shard index (when present) under `rida.<ptr>` for [`ROOT_LIFE_NS`], so
 /// reused `BZRC` radix shards survive `Liveness::Reached` GC sweeps across checkouts and edits.
-#[cfg_attr(not(test), allow(dead_code, reason = "wired from engine_start.rs save_last_body_ids_if_moved by Coordinator"))]
 pub(crate) fn keep_run_ids_anchor<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
@@ -296,15 +300,16 @@ pub(crate) fn keep_run_ids_anchor<D: Driver>(
 ) -> Result<Rooted<RunIdsAnchor>, RootError> {
     let root = RootName::run_ids_anchor(&ptr);
     let store = |why| RootError::Store { class: RunIdsAnchor::WHAT, root, why };
-    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(2, *lent.alloc());
-    indexes.push(lent.index(&[ptr, anchor, table]).map_err(store)?);
+    let alloc = *lent.alloc();
+    let mut indexes = with alloc = alloc { Scratch::with_capacity(2) };
+    with alloc = alloc { indexes.push(lent.index(&[ptr, anchor, table]).map_err(store)?); }
     let bkey = beside_key(table);
-    if lent.tag_of(&bkey).map_err(store)?.is_some_and(|tag| ReservedTag::Index.is(tag)) {
-        indexes.push(bkey);
+    if lent.tag_of(&bkey).map_err(store)?.map_or(false, |tag| ReservedTag::Index.is(tag)) {
+        with alloc = alloc { indexes.push(bkey); }
     }
-    indexes.sort_unstable();
+    indexes.as_mut_slice().sort_unstable();
     indexes.dedup();
-    let at = lent.root_through(root.as_str(), &indexes, ROOT_LIFE_NS).map_err(store)?;
+    let at = lent.root_through(root.as_str(), indexes.as_slice(), ROOT_LIFE_NS).map_err(store)?;
     Ok(Rooted::new(at))
 }
 
@@ -344,8 +349,13 @@ pub(crate) fn collect_code_keys_with_targets<D: Driver, A: core::alloc::Allocato
         out.push(key);
         match lent.pointed(ReservedTag::Code.tag(), &key) {
             Ok(Some(target)) => out.push(target),
-            // Direct content key (`ReservedTag::Code`) or already-evicted entry: no target to add.
-            Err(LentError::PointerTag { .. } | LentError::TargetGone { .. }) | Ok(None) => {}
+            // Direct records have no edge. A pointer whose target is gone must fail publication.
+            Err(LentError::PointerTag { key: direct }) => {
+                if direct != key {
+                    return Err(LentError::PointerTag { key: direct });
+                }
+            }
+            Ok(None) => {}
             Err(why) => return Err(why),
         }
     }
@@ -403,15 +413,125 @@ pub(crate) fn keep_warm_boot_image_with_placed<D: Driver>(
 /// record of its class (decided 2026-11-17).
 pub(crate) const TOOLCHAIN_LIFE_NS: u64 = 2 * ROOT_LIFE_NS;
 
-/// The most index records a toolchain root names before they are folded into one: each command
-/// that makes toolchain code adds one, so the root stays one record of at most this many keys.
+/// Above this many indexes, compact the partial indexes and retain full ones intact.
 pub(crate) const TOOLCHAIN_INDEXES_FOLD: usize = 64;
+
+/// One decoder for the root and its indexes. Missing records are distinct
+/// from malformed records so only the former can trigger a rebuild.
+pub(crate) fn toolchain_keys<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    root: RootName,
+    key: CasKey,
+    reach: TagReach,
+) -> Result<Option<&[[u8; 32]]>, RootError> {
+    let class = Toolchain::WHAT;
+    let Some(record) = lent.get(&key).map_err(|why| RootError::Store { class, root, why })? else {
+        return Ok(None);
+    };
+    let malformed = RootError::NotIndexed { class, root, key, tag: record.tag };
+    if reach_of(record.tag) != reach {
+        return Err(malformed);
+    }
+    blaze_own::pod::cast_slice::<u8, [u8; 32]>(record.bytes).map(Some).map_err(|_| malformed)
+}
+
+/// Only pointers require a newest-first probe. Ordinary leaves use the
+/// indexed lookup, including for records outside the local namespace.
+fn toolchain_target<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    root: RootName,
+    key: CasKey,
+) -> Result<Option<CasKey>, RootError> {
+    let class = Toolchain::WHAT;
+    let missing = RootError::MissingIndexRecord { class, root, key };
+    match lent.tag_of(&key) {
+        Ok(Some(_)) => Ok(None),
+        Ok(None) => Err(missing),
+        Err(LentError::PointerTag { .. }) => match lent.pointed(ReservedTag::Code.tag(), &key) {
+            Ok(Some(target)) => Ok(Some(target)),
+            Ok(None) => Err(missing),
+            Err(why) => Err(RootError::Store { class, root, why }),
+        },
+        Err(why) => Err(RootError::Store { class, root, why }),
+    }
+}
+
+/// A pointer is mutable across roots. Register its current target with every
+/// live toolchain that names it before GC can evict the writer's own root.
+/// Collect unique pointer targets and subtract the indexed keys in one pass.
+/// Already-missing leaves or dangling pointers from pre-fix roots are skipped
+/// here so GC still preserves every remaining live target; `warm-toolchain` and
+/// `sysroot` detect and repair broken roots loudly.
+pub(crate) fn register_toolchain_targets<D: Driver>(lent: &Lent<D, StoreAlloc>) -> Result<(), RootError> {
+    for (name, base, expires) in lent.roots_expiring() {
+        let Some(id) = name.strip_prefix("tool.") else { continue };
+        let Ok(id) = blaze_hex::decode_lower_array::<32>(id.as_bytes()) else { continue };
+        let root = RootName::toolchain(ToolchainId(id));
+        if expires <= lent.wall_ns() {
+            continue;
+        }
+        let store = |why| RootError::Store { class: Toolchain::WHAT, root, why };
+        let Some(root_indexes) = toolchain_keys(lent, root, base, TagReach::Indexes)? else {
+            continue;
+        };
+        let alloc = *lent.alloc();
+        let mut indexes = with alloc = alloc { Scratch::new() };
+        let mut lists = with alloc = alloc { Scratch::new() };
+        for &raw in root_indexes {
+            let index = CasKey(blaze_ids::ContentId(raw));
+            with alloc = alloc { indexes.push(index); }
+            let Some(keys) = toolchain_keys(lent, root, index, TagReach::IndexKeys)? else {
+                continue;
+            };
+            with alloc = alloc { lists.push(keys); }
+        }
+        let mut missing = guard(Set::new(), alloc);
+        for list in lists.as_slice() {
+            for &raw in *list {
+                let key = CasKey(blaze_ids::ContentId(raw));
+                let target = match toolchain_target(lent, root, key) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => continue,
+                    Err(RootError::MissingIndexRecord { .. })
+                    | Err(RootError::Store { why: LentError::TargetGone { .. }, .. }) => continue,
+                    Err(why) => return Err(why),
+                };
+                with alloc = alloc { missing.0.insert(target.0.0) };
+            }
+        }
+        for &list in lists.as_slice() {
+            if missing.0.is_empty() {
+                break;
+            }
+            for raw in list {
+                missing.0.remove(raw);
+            }
+        }
+        let life = expires.saturating_sub(lent.wall_ns());
+        if !missing.0.is_empty() && life > 0 {
+            let mut targets = with alloc = alloc { Scratch::with_capacity(missing.0.len()) };
+            with alloc = alloc { targets.extend_from_iter(missing.0.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw)))); }
+            targets.as_mut_slice().sort_unstable();
+            let mut added = with alloc = alloc { Scratch::new() };
+            for chunk in targets.as_slice().chunks(INDEX_KEYS_MOST) {
+                let idx = lent.index(chunk).map_err(store)?;
+                with alloc = alloc { indexes.push(idx); }
+                with alloc = alloc { added.push(idx); }
+            }
+            let union = IndexedRootUnion { indexes: indexes.as_slice(), added: added.as_slice(), expected_base: Some(base) };
+            lent.root_through_union(root.as_str(), union, life).map_err(store)?;
+            lent.release_lease();
+            lent.commit().map_err(store)?;
+        }
+    }
+    Ok(())
+}
 
 /// The toolchain's code kept for every later command on `toolchain`, whichever program or
 /// project: the root `tool.<id>` ([`RootName::toolchain`]) names the index records it named
 /// before (an expired root names nothing: its records are gone or going) and, when this
-/// command made toolchain code (`made`, the code store's toolchain-class writes), one more
-/// index of those keys; past [`TOOLCHAIN_INDEXES_FOLD`] indexes they are folded into one.
+/// command made toolchain code (`made`, the code store's toolchain-class writes), bounded
+/// indexes of those keys. Past [`TOOLCHAIN_INDEXES_FOLD`] indexes, repack partial indexes.
 /// Set again for [`TOOLCHAIN_LIFE_NS`] by every command that calls it (every `blaze run`: a run
 /// reaches the toolchain's getter and ender at the least): equal bytes within a day of
 /// the last renewal write nothing (blaze-cas `set_root`). Answers `None` when there is nothing
@@ -431,53 +551,65 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
     }
     let store = |why| RootError::Store { class: Toolchain::WHAT, root, why };
     let missing_record = |key| RootError::MissingIndexRecord { class: Toolchain::WHAT, root, key };
-    let not_indexed = |key, tag| RootError::NotIndexed { class: Toolchain::WHAT, root, key, tag };
-    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+    let alloc = *lent.alloc();
+    let mut indexes = with alloc = alloc { Scratch::new() };
     let expected_base = lent.root_named(root.as_str());
     if let Some(key) = expected_base {
-        let Some(held) = lent.get(&key).map_err(store)? else { return Err(missing_record(key)) };
-        if reach_of(held.tag) != TagReach::Indexes {
-            return Err(not_indexed(key, held.tag));
+        let held = toolchain_keys(lent, root, key, TagReach::Indexes)?.ok_or_else(|| missing_record(key))?;
+        with alloc = alloc { indexes.extend_from_iter(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw)))); }
+    }
+    // Partition only after deduplication so repeated keys cannot spill into another index.
+    let append_indexes = |keys: &mut blaze_own::cap::Vec<CasKey>,
+                          out: &mut blaze_own::cap::Vec<CasKey>| -> Result<(), RootError> {
+        keys.as_mut_slice().sort_unstable();
+        keys.dedup();
+        for chunk in keys.as_slice().chunks(INDEX_KEYS_MOST) {
+            with alloc = alloc { out.push(lent.index(chunk).map_err(store)?); }
         }
-        indexes.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
-    }
-    let mut added = blaze_own::Vec::with_capacity_in(usize::from(!made.is_empty()).saturating_add(beside.len()), *lent.alloc());
+        Ok(())
+    };
+    let mut added = with alloc = alloc { Scratch::with_capacity(usize::from(!made.is_empty()).saturating_add(beside.len())) };
     if !made.is_empty() {
-        let idx = lent.index(made).map_err(store)?;
-        indexes.push(idx);
-        added.push(idx);
+        // A caller may have written only a new pointer to previously committed code.
+        // Close this delta before indexing it, including when the pointer was retargeted.
+        let mut keys = with alloc = alloc { Scratch::with_capacity(made.len()) };
+        with alloc = alloc { keys.extend_from_slice(made); }
+        for &key in made {
+            if let Some(target) = toolchain_target(lent, root, key)? {
+                with alloc = alloc { keys.push(target); }
+            }
+        }
+        append_indexes(&mut keys, &mut added)?;
     }
-    indexes.extend_from_slice(beside);
-    added.extend_from_slice(beside);
+    with alloc = alloc { added.extend_from_slice(beside); }
+    with alloc = alloc { indexes.extend_from_slice(added.as_slice()); }
     // An equal index made again (the same keys, the same key) is one index (rule 25).
-    indexes.sort_unstable();
+    indexes.as_mut_slice().sort_unstable();
     indexes.dedup();
-    added.sort_unstable();
-    added.dedup();
     if indexes.is_empty() {
         return Ok(None);
     }
-    if indexes.len() > TOOLCHAIN_INDEXES_FOLD {
-        // One index of every key the indexes hold: its cap is the store's refusal.
-        let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
-        for index in &indexes {
-            let Some(held) = lent.get(index).map_err(store)? else { return Err(missing_record(*index)) };
-            if reach_of(held.tag) != TagReach::IndexKeys {
-                return Err(not_indexed(*index, held.tag));
-            }
-            keys.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
-        }
-        let folded = lent.index(&keys).map_err(store)?;
-        indexes.clear();
-        indexes.push(folded);
-        // If another process updated `tool.<id>` concurrently before our commit flips,
-        // `root_through_union` unions the concurrent root's indexes with `folded` (which already
-        // covers every key we observed + added), so neither process loses any key.
+    let fold = indexes.len() > TOOLCHAIN_INDEXES_FOLD;
+    if fold {
+        // A concurrent commit merges only `added` into its refreshed root. Carry the
+        // complete replacement there, including full indexes supplied by this command.
         added.clear();
-        added.push(folded);
+        let mut keys = with alloc = alloc { Scratch::new() };
+        for &index in indexes.as_slice() {
+            let held = toolchain_keys(lent, root, index, TagReach::IndexKeys)?.ok_or_else(|| missing_record(index))?;
+            if held.len() >= INDEX_KEYS_MOST {
+                with alloc = alloc { added.push(index); }
+            } else {
+                with alloc = alloc { keys.extend_from_iter(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw)))); }
+            }
+        }
+        append_indexes(&mut keys, &mut added)?;
     }
+    added.as_mut_slice().sort_unstable();
+    added.dedup();
+    let candidate = if fold { added.as_slice() } else { indexes.as_slice() };
     let at = lent
-        .root_through_union(root.as_str(), IndexedRootUnion { indexes: &indexes, added: &added, expected_base }, TOOLCHAIN_LIFE_NS)
+        .root_through_union(root.as_str(), IndexedRootUnion { indexes: candidate, added: added.as_slice(), expected_base }, TOOLCHAIN_LIFE_NS)
         .map_err(store)?;
     Ok(Some(Rooted::new(at)))
 }
@@ -535,7 +667,7 @@ impl CleanupLine {
         let named = lent.named();
         let (swept_bytes, slices) = match slice {
             Some(slice) if slice.segments > 0 && !slice.aborted => (slice.bytes_in.saturating_sub(slice.bytes_out), 1),
-            _ => (0, 0),
+            Some(_) | None => (0, 0),
         };
         CleanupLine {
             roots: named.roots,
@@ -629,6 +761,95 @@ mod tests {
 
     fn key(label: &'static str, n: u32) -> CasKey {
         CasKey(ContentId::of(label, &n.to_le_bytes()))
+    }
+
+    #[test]
+    fn toolchain_pins_pointer_target_and_rejects_a_swept_target() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(81, Faults::default())));
+        let tc = ToolchainId([0x53; 32]);
+        let code = ReservedTag::Code.tag();
+        let target = key("tool code", 0);
+        let dead = key("tool code", 1);
+        let ptr = key("tool pointer", 0);
+        let stale = key("tool pointer", 1);
+        let moved = key("tool pointer", 2);
+        let latest = key("tool code", 2);
+        let pinned = key("tool metadata", 0);
+        {
+            let s = open_shared(&sim, 1, alloc);
+            // The control makes this segment sparse enough for an under-budget sweep.
+            s.set_temperature(blaze_cas::plain::Temperature::Cold);
+            s.put(&target, Namespace::LOCAL, code, b"live").expect("target");
+            s.put(&latest, Namespace::LOCAL, code, b"latest").expect("new target");
+            s.put(&dead, Namespace::LOCAL, code, &[1; 4096]).expect("control");
+            s.release_lease();
+            s.commit().expect("commit targets");
+        }
+        {
+            let s = open_shared(&sim, 2, alloc);
+            // Keep the unrooted control pointer in a dense, separate stream so its
+            // missing target is observable even when GC follows every rooted edge.
+            s.set_temperature(blaze_cas::plain::Temperature::Warm);
+            s.put(&pinned, Namespace::LOCAL, code, &[2; 4096]).expect("pinned record");
+            s.point(code, &ptr, &target).expect("live pointer");
+            s.point(code, &stale, &dead).expect("control pointer");
+            s.point(code, &moved, &target).expect("initial pointer");
+            keep_toolchain(&s, tc, &[ptr, moved, pinned], &[]).expect("publish without explicit target");
+            s.release_lease();
+            s.commit().expect("commit pointers");
+            s.point(code, &moved, &latest).expect("retarget without updating the toolchain");
+            s.commit().expect("commit retarget");
+        }
+        sim.borrow_mut().advance(Duration::from_nanos(super::ROOT_LIFE_NS));
+        let gc = open_shared(&sim, 3, alloc);
+        super::register_toolchain_targets(&gc).expect("mark newest targets");
+        gc.compact_foreground(16).expect("sweep");
+        drop(gc);
+        let s = open_shared(&sim, 4, alloc);
+        assert!(s.has_root(super::RootName::toolchain(tc).as_str()));
+        assert!(s.get(&dead).expect("control read").is_none(), "no sweep ran");
+        assert_eq!(s.pointed(code, &ptr).expect("resolve"), Some(target));
+        assert_eq!(s.pointed(code, &moved).expect("resolve latest"), Some(latest));
+        assert_eq!(s.get(&target).expect("read").expect("target").bytes, b"live");
+        match keep_toolchain(&s, tc, &[stale], &[]) {
+            Err(RootError::Store { why: super::LentError::TargetGone { name, target }, .. }) => {
+                assert_eq!(name, stale);
+                assert_eq!(target, dead);
+            }
+            other => panic!("expected a swept pointer target, got {other:?}"),
+        }
+
+        // Plant the legacy index directly, bypassing the publication guard.
+        let root = super::RootName::toolchain(tc);
+        let index = s.index(&[ptr, stale, moved, pinned]).expect("legacy index");
+        s.root_through(root.as_str(), &[index], super::TOOLCHAIN_LIFE_NS).expect("legacy root");
+        s.commit().expect("publish broken root");
+        // GC target registration on a pre-fix broken root must still pin remaining live
+        // targets without aborting on already-swept `stale -> dead`.
+        super::register_toolchain_targets(&s).expect("register targets on pre-fix broken root");
+        assert_eq!(s.pointed(code, &moved).expect("resolve latest after pre-fix register"), Some(latest));
+        let heap = blaze_own::testing::heap();
+        let triple = crate::graph::TargetTriple::Aarch64AppleDarwin;
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(81, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let err = io.need_err().expect("stderr");
+        match crate::sysroot_stream::verify_warm_toolchain(&s, tc, triple, heap) {
+            Err(crate::CliError::Sysroot(why)) => {
+                assert!(matches!(
+                    &*why,
+                    crate::sysroot_stream::SysrootError::WalkStore {
+                        why: super::LentError::TargetGone { name, target }, ..
+                    } if *name == stale && *target == dead
+                ));
+                bstd::error::ignored(why, crate::Ignore::AssertedFailure);
+            }
+            other => panic!("expected sysroot verification to detect the swept target, got {other:?}"),
+        }
+        assert!(crate::sysroot_stream::prepare_warm_toolchain(&s, tc, triple, &cx, &err, heap).expect("repair"));
+        let repaired = open_shared(&sim, 5, alloc);
+        crate::sysroot_stream::verify_warm_toolchain(&repaired, tc, triple, heap).expect("healthy pins");
+        assert!(!crate::sysroot_stream::prepare_warm_toolchain(&repaired, tc, triple, &cx, &err, heap).expect("reuse"));
     }
 
     /// Concurrent `keep_toolchain` across two stale processes MUST monotonically union-merge their
@@ -761,7 +982,7 @@ mod tests {
             let s = open_shared(&sim, 1, alloc);
             let mut valid_indexes = std::vec::Vec::new();
             for i in 0..TOOLCHAIN_INDEXES_FOLD {
-                let k = key("fold item", i as u32);
+                let k = key("fold item", u32::try_from(i).expect("fixture index"));
                 s.put(&k, Namespace::LOCAL, ReservedTag::Code.tag(), &i.to_le_bytes()).expect("put");
                 valid_indexes.push(s.index(&[k]).expect("index"));
             }

@@ -90,6 +90,27 @@ fn qtt_semiring_and_lattice_laws_hold_exhaustively() {
 }
 
 #[test]
+fn repeated_uses_stay_unrestricted_and_a_truncated_body_cannot_pass() {
+    let mut usage = Qty::One;
+    for _ in 0..(crate::MAX_QTT_STMTS * crate::MAX_QTT_CALL_ARGS) {
+        usage = usage.add(Qty::One);
+        assert_eq!(usage, Qty::Many);
+    }
+
+    let mut ir = QttIr::new("full_body");
+    let binding = BindingId(0);
+    ir.add_param(QttParam { id: binding, name: "token", qty: Qty::One, byte_size: 8 }).unwrap();
+    ir.push_stmt(QttStmt::Consume { binding }).unwrap();
+    for _ in 1..crate::MAX_QTT_STMTS {
+        ir.push_stmt(QttStmt::Nop).unwrap();
+    }
+    assert_eq!(check_qtt(&ir).unwrap().linear_bindings, 1);
+    assert_eq!(ir.push_stmt(QttStmt::Consume { binding }), Err(QttError::CapacityExceeded));
+    assert_eq!(check_qtt(&ir), Err(QttError::CapacityExceeded));
+    assert_eq!(erase_ghost(&ir), Err(QttError::CapacityExceeded));
+}
+
+#[test]
 fn ghost_leak_to_runtime_rejected_on_branch_return_store_and_call() {
     // 1. Leak into runtime `if` branch condition.
     let mut ir_branch = QttIr::new("leak_branch");
@@ -731,7 +752,9 @@ fn refutation_produces_verified_counterexample() {
             assert!(verify_counterexample(&arena, &[a1, a2], goal, &cex));
             assert_eq!(cex.get_or_zero(VarId(0)), cex.get_or_zero(VarId(2)));
         }
-        other => panic!("expected Refuted counterexample, got {other:?}"),
+        other @ (DischargeResult::Proved(_) | DischargeResult::NeedsLeanObligation(_)) => {
+            panic!("expected Refuted counterexample, got {other:?}")
+        }
     }
 
     // Misaligned offset: `Aligned(p, 8) && p >= 1 => Aligned(p + 1, 8)` must be refuted with p % 8 == 0!
@@ -748,7 +771,9 @@ fn refutation_produces_verified_counterexample() {
             assert_eq!(cex.get_or_zero(VarId(0)).rem_euclid(8), 0);
             assert!(cex.get_or_zero(VarId(0)) >= 1);
         }
-        other => panic!("expected Refuted misalignment counterexample, got {other:?}"),
+        other @ (DischargeResult::Proved(_) | DischargeResult::NeedsLeanObligation(_)) => {
+            panic!("expected Refuted misalignment counterexample, got {other:?}")
+        }
     }
 }
 
@@ -779,11 +804,13 @@ fn nonlinear_goal_delegates_to_blaze_semantics_lean_obligation() {
             assert!(text.contains("import BlazeSemantics"));
             assert!(text.contains("namespace BlazeSemantics.QttObligations"));
             assert!(text.contains("def blaze_qtt_obligation_"));
-            assert!(text.contains("forall (a b area : Int)"));
-            assert!(text.contains("(a) * (b) = area"));
+            assert!(text.contains("forall (__v0_a __v1_b __v2_area : Int)"));
+            assert!(text.contains("(__v0_a) * (__v1_b) = __v2_area"));
             assert!(text.contains("end BlazeSemantics.QttObligations"));
         }
-        other => panic!("expected NeedsLeanObligation, got {other:?}"),
+        other @ (DischargeResult::Proved(_) | DischargeResult::Refuted(_)) => {
+            panic!("expected NeedsLeanObligation, got {other:?}")
+        }
     }
 
     // Verify PredArena structurally rejects cyclic/dangling PredIds and zero divisors.
@@ -817,11 +844,13 @@ fn nonlinear_goal_delegates_to_blaze_semantics_lean_obligation() {
         DischargeResult::NeedsLeanObligation(lean_goal) => {
             let rendered = lean_goal.render_blaze_semantics(&strict_arena, &[h_pow2, h_align], &k_names);
             let text = rendered.as_str();
-            assert!(text.contains("forall (k b : Int)"));
-            assert!(text.contains("exists (__pow2_k : Nat), k = Int.ofNat (2 ^ __pow2_k)"));
-            assert!(text.contains("(b) % 8 = 0"));
+            assert!(text.contains("forall (__v0_k __v1_b : Int)"));
+            assert!(text.contains("∃ (__pow2_k : Nat), __v0_k = Int.ofNat (2 ^ __pow2_k)"));
+            assert!(text.contains("(__v1_b) % 8 = 0"));
         }
-        other => panic!("expected NeedsLeanObligation for nonlinear pow2/align goal, got {other:?}"),
+        other @ (DischargeResult::Proved(_) | DischargeResult::Refuted(_)) => {
+            panic!("expected NeedsLeanObligation for nonlinear pow2/align goal, got {other:?}")
+        }
     }
 }
 
@@ -1078,4 +1107,644 @@ fn refinement_solver_bridges_into_termination_measure_derivation() {
 
     let report = check_termination(&graph).unwrap();
     assert_eq!(report.cyclic_total_fns_proved, 1);
+}
+
+#[test]
+fn unrestricted_bindings_scale_all_runtime_operands() {
+    let token = BindingId(0);
+    for rhs in [
+        QttRhs::UseVar(token),
+        QttRhs::call(7, &[(token, Qty::One)]).unwrap(),
+    ] {
+        let mut ir = QttIr::new("duplicate");
+        ir.add_param(QttParam { id: token, name: "token", qty: Qty::One, byte_size: 8 }).unwrap();
+        ir.push_stmt(QttStmt::Let {
+            dst: BindingId(1),
+            name: "copy",
+            qty: Qty::Many,
+            byte_size: 8,
+            rhs,
+        }).unwrap();
+        assert_eq!(check_qtt(&ir), Err(QttError::LinearDuplicated { binding: token }));
+    }
+}
+
+#[test]
+fn unreachable_statements_require_valid_references_and_arity_but_no_usage() {
+    let mut ir = QttIr::new("dead");
+    let token = BindingId(0);
+    let ghost = BindingId(1);
+    ir.add_param(QttParam { id: token, name: "token", qty: Qty::One, byte_size: 8 }).unwrap();
+    ir.add_param(QttParam { id: ghost, name: "ghost", qty: Qty::Zero, byte_size: 8 }).unwrap();
+    ir.push_stmt(QttStmt::Return { value: Some(token) }).unwrap();
+    ir.push_stmt(QttStmt::Consume { binding: token }).unwrap();
+    assert!(erase_ghost(&ir).is_ok());
+    ir.push_stmt(QttStmt::Return { value: Some(ghost) }).unwrap();
+    assert_eq!(
+        check_qtt(&ir),
+        Err(QttError::GhostLeakToRuntime { binding: ghost, site: LeakSite::RuntimeReturn })
+    );
+
+    let mut malformed = QttIr::new("dead_call");
+    malformed.push_stmt(QttStmt::Return { value: None }).unwrap();
+    malformed.push_stmt(QttStmt::Let {
+        dst: token,
+        name: "result",
+        qty: Qty::Many,
+        byte_size: 8,
+        rhs: QttRhs::Call {
+            callee_id: 7,
+            args: [token; crate::MAX_QTT_CALL_ARGS],
+            arg_qtys: [Qty::One; crate::MAX_QTT_CALL_ARGS],
+            arg_count: u8::MAX,
+        },
+    }).unwrap();
+    assert_eq!(check_qtt(&malformed), Err(QttError::CapacityExceeded));
+    assert!(matches!(erase_ghost(&malformed), Err(QttError::CapacityExceeded)));
+    assert_eq!(eval_qtt_runtime(&malformed, &[]), Err(QttError::CapacityExceeded));
+}
+
+#[test]
+fn match_requires_distinct_arms_and_a_selected_tag() {
+    let tag = BindingId(0);
+    let token = BindingId(1);
+    for first in [QttStmt::Consume { binding: token }, QttStmt::MatchArm { tag: 1 }] {
+        let mut ir = QttIr::new("invalid_match");
+        ir.add_param(QttParam { id: tag, name: "tag", qty: Qty::Many, byte_size: 8 }).unwrap();
+        ir.add_param(QttParam { id: token, name: "token", qty: Qty::Many, byte_size: 8 }).unwrap();
+        ir.push_stmt(QttStmt::Match { scrutinee: tag }).unwrap();
+        ir.push_stmt(first).unwrap();
+        ir.push_stmt(QttStmt::MatchArm { tag: 1 }).unwrap();
+        ir.push_stmt(QttStmt::EndMatch).unwrap();
+        assert_eq!(check_qtt(&ir), Err(QttError::MalformedControlFlow));
+    }
+
+    let mut ir = QttIr::new("missing_tag");
+    ir.add_param(QttParam { id: tag, name: "tag", qty: Qty::Many, byte_size: 8 }).unwrap();
+    ir.add_param(QttParam { id: token, name: "token", qty: Qty::One, byte_size: 8 }).unwrap();
+    ir.push_stmt(QttStmt::Match { scrutinee: tag }).unwrap();
+    ir.push_stmt(QttStmt::MatchArm { tag: 1 }).unwrap();
+    ir.push_stmt(QttStmt::Consume { binding: token }).unwrap();
+    ir.push_stmt(QttStmt::EndMatch).unwrap();
+    let erased = erase_ghost(&ir).unwrap();
+    let inputs = [(tag, 2), (token, 0)];
+    assert_eq!(eval_qtt_runtime(&ir, &inputs), Err(QttError::MalformedControlFlow));
+    assert_eq!(eval_erased_runtime(&erased, &inputs), Err(QttError::MalformedControlFlow));
+}
+
+#[test]
+fn lexicographic_suffix_matters_only_on_remaining_cycles() {
+    let mut graph = TermGraph::new();
+    let a = FuncId(1);
+    let b = FuncId(2);
+    for id in [a, b] {
+        graph.add_func(FuncTermDecl {
+            id,
+            name: "mutual",
+            mode: FnMode::Proof,
+            decreases: MeasureSpec::pair(MeasureDomain::Nat, MeasureDomain::Nat),
+            has_unbounded_loop: false,
+        }).unwrap();
+    }
+    let weak = (MeasureRel::Leq, true);
+    let unknown = (MeasureRel::Unknown, false);
+    let strict = (MeasureRel::StrictLt, true);
+    graph.add_call(CallEdgeSpec::with_measures(a, b, &[weak, unknown]).unwrap()).unwrap();
+    graph.add_call(CallEdgeSpec::with_measures(b, a, &[strict, unknown]).unwrap()).unwrap();
+    assert_eq!(check_termination(&graph).unwrap().recursive_edges_verified, 2);
+    graph.add_call(CallEdgeSpec::with_measures(b, a, &[weak, weak]).unwrap()).unwrap();
+    assert!(matches!(
+        check_termination(&graph),
+        Err(TerminationError::NonDecreasingCycle { .. })
+    ));
+}
+
+#[test]
+fn final_measure_and_highest_graph_bit_cannot_hide_a_weak_cycle() {
+    let mut graph = TermGraph::new();
+    let decreases = MeasureSpec::from_slice(&[MeasureDomain::Nat; crate::MAX_MEASURE_ARITY]).unwrap();
+    for idx in 0..crate::MAX_TERM_FUNCS {
+        graph.add_func(FuncTermDecl {
+            id: FuncId(u16::try_from(idx).unwrap()),
+            name: "total",
+            mode: FnMode::Proof,
+            decreases,
+            has_unbounded_loop: false,
+        }).unwrap();
+    }
+    let last = FuncId(u16::try_from(crate::MAX_TERM_FUNCS - 1).unwrap());
+    let mut rels = [(MeasureRel::Leq, true); crate::MAX_MEASURE_ARITY];
+    rels[crate::MAX_MEASURE_ARITY - 1] = (MeasureRel::StrictLt, true);
+    graph.add_call(CallEdgeSpec::with_measures(last, last, &rels).unwrap()).unwrap();
+    assert_eq!(check_termination(&graph).unwrap().cyclic_total_fns_proved, 1);
+    rels[crate::MAX_MEASURE_ARITY - 1] = (MeasureRel::Leq, true);
+    graph.add_call(CallEdgeSpec::with_measures(last, last, &rels).unwrap()).unwrap();
+    assert_eq!(check_termination(&graph), Err(TerminationError::NonDecreasingCycle { func_id: last }));
+}
+
+#[test]
+fn failed_predicate_allocation_invalidates_proofs_and_witnesses() -> Result<(), RefineError> {
+    let mut arena = PredArena::new();
+    let truth = arena.alloc(&RefPred::True)?;
+    let falsehood = arena.alloc(&RefPred::False)?;
+    for _ in 2..crate::MAX_PREDS {
+        arena.alloc(&RefPred::True)?;
+    }
+    let names = VarNames::new();
+    let witness = crate::Counterexample::empty();
+    assert!(matches!(discharge(&arena, &[], truth, &names)?, DischargeResult::Proved(_)));
+    assert!(verify_counterexample(&arena, &[], falsehood, &witness));
+    assert_eq!(arena.and(truth, falsehood), Err(RefineError::ArenaFull));
+    assert_eq!(discharge(&arena, &[], truth, &names), Err(RefineError::ArenaFull));
+    assert!(!verify_counterexample(&arena, &[], falsehood, &witness));
+    Ok(())
+}
+
+#[test]
+fn measure_derivation_rejects_dangling_assumptions_and_exhausted_arena() {
+    let mut arena = PredArena::new();
+    let caller = LinExpr::constant(-1);
+    let callee = LinExpr::constant(-2);
+    assert_eq!(
+        derive_nat_measure_rel(&mut arena, &[PredId(0)], &caller, &callee),
+        (MeasureRel::Unknown, false)
+    );
+    for _index in 0..crate::MAX_PREDS {
+        arena.alloc(&RefPred::True).unwrap();
+    }
+    assert_eq!(
+        derive_nat_measure_rel(&mut arena, &[], &LinExpr::constant(1), &LinExpr::zero()),
+        (MeasureRel::Unknown, false)
+    );
+}
+
+#[test]
+fn integral_bounds_round_down_and_large_intervals_remain_reachable() {
+    let x = LinExpr::var(VarId(0));
+    let y = LinExpr::var(VarId(1));
+    let three_x = x.scale(3).unwrap();
+    assert!(matches!(
+        discharge_simple(
+            &[RefPred::Le(three_x, LinExpr::constant(-2))],
+            &RefPred::Le(x, LinExpr::constant(-1)),
+        ),
+        Ok(DischargeResult::Proved(_))
+    ));
+    let large = i128::MAX / 2;
+    assert_eq!(
+        discharge_simple(
+            &[
+                RefPred::Le(x, LinExpr::constant(large)),
+                RefPred::Le(y, LinExpr::constant(1)),
+            ],
+            &RefPred::Le(x.add_expr(&y).unwrap(), LinExpr::constant(large + 1)),
+        ),
+        Ok(DischargeResult::Proved(ProofStep::IntervalArithmetic))
+    );
+}
+
+#[test]
+fn proved_disjunct_cannot_mask_overflow_in_power_of_two_scaling() {
+    let mut arena = PredArena::new();
+    let x = LinExpr::var(VarId(0));
+    let y = LinExpr::var(VarId(1));
+    let base = x.add_expr(&y.scale(i128::MAX).unwrap()).unwrap();
+    let assumption = arena.is_pow2(base).unwrap();
+    let known = arena.alloc(&RefPred::True).unwrap();
+    // Matching the x coefficient requires doubling the base's maximal y coefficient.
+    let candidate = arena.is_pow2(x.scale(2).unwrap().add_expr(&y).unwrap()).unwrap();
+    let goal = arena.or(known, candidate).unwrap();
+    let result = discharge(&arena, &[assumption], goal, &VarNames::new()).unwrap();
+    let DischargeResult::NeedsLeanObligation(lean) = result else {
+        panic!("expected overflow to invalidate the disjunction");
+    };
+    assert_eq!(lean.reason, LeanReason::SolverCapacityFallback);
+}
+
+#[test]
+fn overflow_and_exhausted_fact_tables_cannot_discharge_a_query() {
+    let x = LinExpr::var(VarId(0));
+    let y = LinExpr::var(VarId(1));
+    let identity = RefPred::Eq(x, x);
+    let mut facts = [RefPred::True; crate::MAX_MOD_FACTS + 1];
+    for (idx, fact) in facts.iter_mut().enumerate() {
+        *fact = RefPred::ModEq {
+            expr: x,
+            modulus: i128::try_from(idx).unwrap() + 2,
+            remainder: 0,
+        };
+    }
+    let path = [
+        RefPred::Le(x, LinExpr::constant(-i128::MAX)),
+        RefPred::Le(y, x.add_const(-2).unwrap()),
+    ];
+    let product = [RefPred::MulEq {
+        lhs: LinExpr::constant(i128::MAX),
+        rhs: LinExpr::constant(2),
+        target: LinExpr::constant(1),
+    }];
+    for assumptions in [&facts[..], &path[..], &product[..]] {
+        assert!(matches!(
+            discharge_simple(assumptions, &identity),
+            Ok(DischargeResult::NeedsLeanObligation(_)) | Err(RefineError::ArithmeticOverflow)
+        ));
+    }
+}
+
+#[test]
+fn lean_export_preserves_int_literals_and_rejects_mismatched_obligations() {
+    let mut arena = PredArena::new();
+    let mut names = VarNames::new();
+    names.insert(VarId(0), "match");
+    names.insert(VarId(1), "True");
+    names.insert(VarId(2), "match");
+    let x = LinExpr::var(VarId(0));
+    let y = LinExpr::var(VarId(1));
+    let z = LinExpr::var(VarId(2));
+    let h = arena.ge(x, LinExpr::constant(-5)).unwrap();
+    let goal = arena.mul_eq(x, y, z).unwrap();
+    let DischargeResult::NeedsLeanObligation(lean) = discharge(&arena, &[h], goal, &names).unwrap()
+    else {
+        panic!("expected a nonlinear obligation");
+    };
+    let rendered = lean.render_blaze_semantics(&arena, &[h], &names);
+    assert!(rendered.as_str().contains("forall (__v0_match __v1_True __v2 : Int)"));
+    assert!(rendered.as_str().contains("(-5 : Int)"));
+    let wrong = lean.render_blaze_semantics(&arena, &[goal], &names);
+    assert!(wrong.is_truncated());
+    assert!(wrong.as_str().is_empty());
+
+    let mut dag = h;
+    for _index in 0..30 {
+        dag = arena.and(dag, dag).unwrap();
+    }
+    let DischargeResult::NeedsLeanObligation(large) = discharge(&arena, &[dag], goal, &names).unwrap()
+    else {
+        panic!("expected a bounded fallback for a shared assumption");
+    };
+    let truncated = large.render_blaze_semantics(&arena, &[dag], &names);
+    assert!(truncated.is_truncated());
+    assert!(truncated.as_str().is_empty());
+}
+
+#[test]
+fn dead_branches_still_obey_the_depth_limit() {
+    let mut ir = QttIr::new("deep");
+    let cond = BindingId(0);
+    ir.add_param(QttParam { id: cond, name: "cond", qty: Qty::Many, byte_size: 1 }).unwrap();
+    ir.push_stmt(QttStmt::Return { value: None }).unwrap();
+    for _level in 0..=crate::MAX_QTT_BRANCH_DEPTH {
+        ir.push_stmt(QttStmt::If { cond }).unwrap();
+    }
+    for _level in 0..=crate::MAX_QTT_BRANCH_DEPTH {
+        ir.push_stmt(QttStmt::EndIf).unwrap();
+    }
+    assert_eq!(check_qtt(&ir), Err(QttError::CapacityExceeded));
+}
+
+#[test]
+fn extreme_linear_coefficients_cancel_but_never_wrap() {
+    let min = LinExpr::term(i128::MIN, VarId(0));
+    assert_eq!(min.sub_expr(&min), Ok(LinExpr::zero()));
+    assert_eq!(min.neg_expr(), Err(RefineError::ArithmeticOverflow));
+    assert_eq!(min.scale(2), Err(RefineError::ArithmeticOverflow));
+    assert_eq!(min.scale(0), Ok(LinExpr::zero()));
+    assert_eq!(min.add_expr(&min), Err(RefineError::ArithmeticOverflow));
+}
+
+#[test]
+fn large_congruence_products_and_singleton_powers_are_exact() {
+    let x = LinExpr::var(VarId(0));
+    let modulus = i128::MAX;
+    let residue = modulus - 1;
+    let assumption = RefPred::ModEq { expr: x, modulus, remainder: residue };
+    let square = RefPred::ModEq { expr: x.scale(residue).unwrap(), modulus, remainder: 1 };
+    assert!(matches!(
+        discharge_simple(&[assumption], &square),
+        Ok(DischargeResult::Proved(ProofStep::ModularArithmetic))
+    ));
+    assert!(matches!(
+        discharge_simple(&[RefPred::Eq(x, LinExpr::constant(8))], &RefPred::IsPow2(x)),
+        Ok(DischargeResult::Proved(_))
+    ));
+}
+
+#[test]
+fn only_strict_cycles_prove_contradiction() {
+    let x = LinExpr::var(VarId(0));
+    let y = LinExpr::var(VarId(1));
+    assert!(matches!(
+        discharge_simple(&[RefPred::Le(x, y), RefPred::Lt(y, x)], &RefPred::False),
+        Ok(DischargeResult::Proved(_))
+    ));
+    assert!(matches!(
+        discharge_simple(&[RefPred::Le(x, y), RefPred::Le(y, x)], &RefPred::False),
+        Ok(DischargeResult::Refuted(_))
+    ));
+}
+
+#[test]
+fn lean_export_never_leaves_variables_unbound() {
+    let mut arena = PredArena::new();
+    let names = VarNames::new();
+    let mut assumptions = [PredId(0); crate::MAX_DIFF_VARS + 1];
+    for (idx, id) in assumptions.iter_mut().enumerate() {
+        let x = LinExpr::var(VarId(u16::try_from(idx).unwrap()));
+        *id = arena.ge(x, LinExpr::zero()).unwrap();
+    }
+    let x = LinExpr::var(VarId(0));
+    let goal = arena.mul_eq(x, x, x).unwrap();
+    let result = discharge(&arena, &assumptions, goal, &names).unwrap();
+    let DischargeResult::NeedsLeanObligation(lean) = result else {
+        panic!("expected an obligation after exhausting the variable table");
+    };
+    let rendered = lean.render_blaze_semantics(&arena, &assumptions, &names);
+    assert!(rendered.is_truncated());
+    assert!(rendered.as_str().is_empty());
+}
+
+#[test]
+fn overflow_in_atomic_goal_reduction_requires_an_external_proof() {
+    let x = LinExpr::var(VarId(0));
+    let min_x = LinExpr::term(i128::MIN, VarId(0));
+    assert!(matches!(
+        discharge_simple(
+            &[RefPred::Eq(x, LinExpr::constant(1))],
+            &RefPred::Ne(min_x, LinExpr::zero()),
+        ),
+        Ok(DischargeResult::NeedsLeanObligation(_))
+    ));
+    let wrapped = RefPred::MulEq {
+        lhs: LinExpr::constant(i128::MAX),
+        rhs: LinExpr::constant(2),
+        target: LinExpr::constant(-2),
+    };
+    assert!(matches!(
+        discharge_simple(&[], &wrapped),
+        Ok(DischargeResult::NeedsLeanObligation(_))
+    ));
+}
+
+#[test]
+fn flattened_assumptions_must_fit_without_truncation() {
+    let mut arena = PredArena::new();
+    let names = VarNames::new();
+    let x = LinExpr::var(VarId(0));
+    let mut assumptions = [PredId(0); crate::MAX_ASSUMPTIONS];
+    for (idx, id) in assumptions.iter_mut().enumerate() {
+        *id = arena.le(x, LinExpr::constant(i128::try_from(idx).unwrap())).unwrap();
+    }
+    let extra = arena.ge(x, LinExpr::zero()).unwrap();
+    assumptions[0] = arena.and(assumptions[0], extra).unwrap();
+    let goal = arena.eq(x, x).unwrap();
+    assert_eq!(discharge(&arena, &assumptions, goal, &names), Err(RefineError::ArenaFull));
+}
+
+#[test]
+fn exhausted_disjunction_splits_cannot_prove_a_goal() {
+    let mut arena = PredArena::new();
+    let names = VarNames::new();
+    let x = LinExpr::var(VarId(0));
+    let mut assumptions = [PredId(0); 5];
+    for (idx, id) in assumptions.iter_mut().enumerate() {
+        let bound = LinExpr::constant(i128::try_from(idx).unwrap());
+        let left = arena.lt(x, bound).unwrap();
+        let right = arena.gt(x, bound).unwrap();
+        *id = arena.or(left, right).unwrap();
+    }
+    let goal = arena.eq(x, x).unwrap();
+    let result = discharge(&arena, &assumptions, goal, &names).unwrap();
+    let DischargeResult::NeedsLeanObligation(lean) = result else {
+        panic!("expected a case split limit");
+    };
+    assert_eq!(lean.reason, LeanReason::SolverCapacityFallback);
+}
+
+#[test]
+fn shared_predicate_dag_is_bounded_for_proofs_and_counterexamples() {
+    let mut arena = PredArena::new();
+    let names = VarNames::new();
+    let mut truth = arena.alloc(&RefPred::True).unwrap();
+    for _level in 0..50 {
+        truth = arena.and(truth, truth).unwrap();
+    }
+    let falsehood = arena.alloc(&RefPred::False).unwrap();
+    assert!(matches!(
+        discharge(&arena, &[], truth, &names),
+        Ok(DischargeResult::NeedsLeanObligation(_))
+    ));
+    assert!(verify_counterexample(&arena, &[truth], falsehood, &crate::Counterexample::empty()));
+}
+
+#[test]
+fn implication_can_prove_different_disjuncts_in_each_case() {
+    let mut arena = PredArena::new();
+    let x = LinExpr::var(VarId(0));
+    let negative = arena.lt(x, LinExpr::zero()).unwrap();
+    let positive = arena.gt(x, LinExpr::zero()).unwrap();
+    let premise = arena.or(negative, positive).unwrap();
+    let at_least_one = arena.ge(x, LinExpr::constant(1)).unwrap();
+    let at_most_minus_one = arena.le(x, LinExpr::constant(-1)).unwrap();
+    let conclusion = arena.or(at_least_one, at_most_minus_one).unwrap();
+    let goal = arena.implies(premise, conclusion).unwrap();
+    assert!(matches!(
+        discharge(&arena, &[], goal, &VarNames::new()),
+        Ok(DischargeResult::Proved(_))
+    ));
+}
+
+#[test]
+fn measure_derivation_reuses_the_last_arena_slot() {
+    let mut arena = PredArena::new();
+    let n = LinExpr::var(VarId(1));
+    let positive = arena.gt(n, LinExpr::zero()).unwrap();
+    for _index in 1..(crate::MAX_PREDS - 1) {
+        arena.alloc(&RefPred::True).unwrap();
+    }
+    let smaller = n.add_const(-1).unwrap();
+    for _index in 0..2 {
+        assert_eq!(
+            derive_nat_measure_rel(&mut arena, &[positive], &n, &smaller),
+            (MeasureRel::StrictLt, true)
+        );
+        assert_eq!(
+            derive_nat_measure_rel(&mut arena, &[positive], &n, &n),
+            (MeasureRel::Leq, true)
+        );
+    }
+    let last = arena.alloc(&RefPred::False).unwrap();
+    assert_eq!(usize::from(last.0), crate::MAX_PREDS - 1);
+    assert_eq!(arena.get(last), Some(&RefPred::False));
+}
+
+#[test]
+fn implication_chain_flattens_consequents_without_assuming_the_premise() {
+    let mut arena = PredArena::new();
+    let x = LinExpr::var(VarId(1));
+    let y = LinExpr::var(VarId(2));
+    let p = arena.ne(x, y).unwrap();
+    let q = arena.mul_eq(x, y, x).unwrap();
+    let r = arena.le(x, y).unwrap();
+    let qr = arena.and(q, r).unwrap();
+    let rule = arena.implies(p, qr).unwrap();
+    let truth = arena.alloc(&RefPred::True).unwrap();
+    let seed = arena.implies(truth, p).unwrap();
+    let names = VarNames::new();
+    for goal in [p, q, r] {
+        assert!(matches!(
+            discharge(&arena, &[rule, seed], goal, &names),
+            Ok(DischargeResult::Proved(_))
+        ));
+    }
+    let cycle = arena.implies(q, p).unwrap();
+    assert!(!matches!(
+        discharge(&arena, &[rule, cycle], q, &names),
+        Ok(DischargeResult::Proved(_))
+    ));
+}
+
+#[test]
+fn disequality_strengthens_bounds_and_excludes_forced_equality() {
+    let mut arena = PredArena::new();
+    let x = LinExpr::var(VarId(1));
+    let y = LinExpr::var(VarId(2));
+    let le = arena.le(x, y).unwrap();
+    let ge = arena.ge(x, y).unwrap();
+    let lt = arena.lt(x, y).unwrap();
+    let ne = arena.ne(x, y).unwrap();
+    let eq = arena.eq(x, y).unwrap();
+    let not_eq = arena.not(eq).unwrap();
+    let impossible = arena.alloc(&RefPred::False).unwrap();
+    for premise in [ne, not_eq] {
+        assert!(matches!(
+            discharge(&arena, &[premise, le], lt, &VarNames::new()),
+            Ok(DischargeResult::Proved(_))
+        ));
+        assert_eq!(
+            discharge(&arena, &[le, premise, ge], impossible, &VarNames::new()),
+            Ok(DischargeResult::Proved(ProofStep::ContradictoryAssumptions))
+        );
+    }
+}
+
+#[test]
+fn branch_local_shadow_has_its_own_linear_obligation() {
+    let mut ir = QttIr::new("shadow");
+    let outer = BindingId(0);
+    let inner = BindingId(1);
+    let cond = BindingId(2);
+    ir.add_param(QttParam { id: outer, name: "x", qty: Qty::One, byte_size: 8 }).unwrap();
+    ir.add_param(QttParam { id: cond, name: "cond", qty: Qty::Many, byte_size: 1 }).unwrap();
+    ir.push_stmt(QttStmt::If { cond }).unwrap();
+    ir.push_stmt(QttStmt::Let {
+        dst: inner,
+        name: "x",
+        qty: Qty::One,
+        byte_size: 8,
+        rhs: QttRhs::ConstInt(7),
+    }).unwrap();
+    ir.push_stmt(QttStmt::EndIf).unwrap();
+    ir.push_stmt(QttStmt::Consume { binding: outer }).unwrap();
+    assert_eq!(check_qtt(&ir), Err(QttError::LinearDropped { binding: inner }));
+}
+
+#[test]
+fn early_return_consumes_only_on_its_own_path() {
+    let mut ir = QttIr::new("exit");
+    let token = BindingId(0);
+    let cond = BindingId(1);
+    ir.add_param(QttParam { id: token, name: "token", qty: Qty::One, byte_size: 8 }).unwrap();
+    ir.add_param(QttParam { id: cond, name: "cond", qty: Qty::Many, byte_size: 1 }).unwrap();
+    ir.push_stmt(QttStmt::If { cond }).unwrap();
+    ir.push_stmt(QttStmt::Return { value: Some(token) }).unwrap();
+    ir.push_stmt(QttStmt::EndIf).unwrap();
+    ir.push_stmt(QttStmt::Consume { binding: token }).unwrap();
+    let erased = erase_ghost(&ir).unwrap();
+    for (flag, expected) in [(0, None), (1, Some(42))] {
+        let inputs = [(token, 42), (cond, flag)];
+        let original = eval_qtt_runtime(&ir, &inputs).unwrap();
+        assert_eq!(original.return_value, expected);
+        assert_eq!(eval_erased_runtime(&erased, &inputs).unwrap(), original);
+    }
+}
+
+#[test]
+fn interleaved_ghost_arguments_preserve_runtime_call_order() {
+    let mut ir = QttIr::new("interleave");
+    let a = BindingId(5);
+    let proof = BindingId(2);
+    let b = BindingId(3);
+    let dst = BindingId(4);
+    ir.add_param(QttParam { id: a, name: "a", qty: Qty::Many, byte_size: 8 }).unwrap();
+    ir.add_param(QttParam { id: proof, name: "p", qty: Qty::Zero, byte_size: 8 }).unwrap();
+    ir.add_param(QttParam { id: b, name: "b", qty: Qty::Many, byte_size: 8 }).unwrap();
+    let rhs = QttRhs::call(9, &[(b, Qty::Many), (proof, Qty::Zero), (a, Qty::Many)]).unwrap();
+    ir.push_stmt(QttStmt::Let { dst, name: "out", qty: Qty::Many, byte_size: 8, rhs }).unwrap();
+    ir.push_stmt(QttStmt::Return { value: Some(dst) }).unwrap();
+    let erased = erase_ghost(&ir).unwrap();
+    let crate::ErasedStmt::Let {
+        rhs: crate::ErasedRhs::Call { callee_id, args, arg_count }, ..
+    } = erased.runtime_stmts()[0] else {
+        panic!("expected an erased call");
+    };
+    assert_eq!(callee_id, 9);
+    assert_eq!(&args[..usize::from(arg_count)], &[b, a]);
+    assert_eq!(
+        eval_qtt_runtime(&ir, &[(a, 7), (proof, 13), (b, 11)]).unwrap(),
+        eval_erased_runtime(&erased, &[(a, 7), (b, 11)]).unwrap()
+    );
+}
+
+#[test]
+fn unknown_prefix_blocks_a_guarded_suffix_decrease() {
+    let mut graph = TermGraph::new();
+    let id = FuncId(0);
+    graph.add_func(FuncTermDecl {
+        id,
+        name: "unknown_prefix",
+        mode: FnMode::PureTotal,
+        decreases: MeasureSpec::pair(MeasureDomain::Nat, MeasureDomain::Nat),
+        has_unbounded_loop: false,
+    }).unwrap();
+    let measures = [(MeasureRel::Unknown, false), (MeasureRel::StrictLt, true)];
+    graph.add_call(CallEdgeSpec::with_measures(id, id, &measures).unwrap()).unwrap();
+    assert_eq!(check_termination(&graph), Err(TerminationError::NonDecreasingCycle { func_id: id }));
+}
+
+#[test]
+fn indirect_runtime_dependency_is_rejected_at_the_boundary() {
+    let mut graph = TermGraph::new();
+    let entry = FuncId(0);
+    let helper = FuncId(1);
+    let actor = FuncId(2);
+    for (id, mode) in [(entry, FnMode::Ghost), (helper, FnMode::PureTotal), (actor, FnMode::Runtime)] {
+        graph.add_func(FuncTermDecl {
+            id,
+            name: "chain",
+            mode,
+            decreases: MeasureSpec::none(),
+            has_unbounded_loop: id == actor,
+        }).unwrap();
+    }
+    graph.add_call(CallEdgeSpec::plain(entry, helper)).unwrap();
+    graph.add_call(CallEdgeSpec::plain(helper, actor)).unwrap();
+    assert_eq!(
+        check_termination(&graph),
+        Err(TerminationError::TotalCallsNonTotal { caller: helper, callee: actor })
+    );
+}
+
+#[test]
+fn flat_discharge_rejects_foreign_ids_aliasing_local_assumptions() {
+    let mut foreign = PredArena::new();
+    let id = foreign.alloc(&RefPred::False).unwrap();
+    // Local slot zero would hold True, reversing the meaning of both queries.
+    assert_eq!(
+        discharge_simple(&[RefPred::True], &RefPred::And(id, id)),
+        Err(RefineError::InvalidPredId)
+    );
+    assert_eq!(
+        discharge_simple(&[RefPred::True, RefPred::Not(id)], &RefPred::False),
+        Err(RefineError::InvalidPredId)
+    );
 }

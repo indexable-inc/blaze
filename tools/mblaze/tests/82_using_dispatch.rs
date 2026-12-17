@@ -62,11 +62,18 @@ fn array_calls() {
     let direct = weighted(2u32);
     let raw = pointer();
     let indirect = raw(5u32, [11u32, 13u32]);
+    let mut callback = Some(raw);
+    let Some(borrowed) = callback.as_mut() else { panic!("missing callback") };
+    let through_mut = borrowed(2u32, [3u32, 4u32]);
+    let shared = &borrowed;
+    let through_shared = shared(3u32, [7u32, 8u32]);
     let forward = |n: u32| using weights: [u32; 2] { weighted(n) };
     let via_closure = forward(4u32);
     assert_eq!(direct[0], 6u32);
     assert_eq!(indirect[0], 55u32);
     assert_eq!(indirect[1], 65u32);
+    assert_eq!(through_mut[0], 6u32);
+    assert_eq!(through_shared[1], 24u32);
     assert_eq!(via_closure[1], 28u32);
 }
 

@@ -16,7 +16,6 @@
 use core::{
     fmt,
     hash::{Hash, Hasher},
-    iter::successors,
     marker::PhantomData,
 };
 
@@ -39,11 +38,11 @@ pub trait AstNode {
 
     fn syntax(&self) -> &SyntaxNode<Self::Language>;
 
-    fn clone_subtree(&self) -> Self
+    fn clone_subtree(&self) -> Option<Self>
     where
         Self: Sized,
     {
-        Self::cast(self.syntax().clone_subtree()).unwrap()
+        Self::cast(self.syntax().clone_subtree())
     }
 }
 
@@ -80,19 +79,14 @@ impl<L: Language> SyntaxNodePtr<L> {
     /// Also returns `None` if `root` is not actually a root (i.e. it has a
     /// parent).
     ///
-    /// The complexity is linear in the depth of the tree and logarithmic in
-    /// tree width. As most trees are shallow, thinking about this as
-    /// `O(log(N))` in the size of the tree is not too wrong!
+    /// An empty range can belong to several siblings. If the first descent
+    /// misses, resolving it may visit all nodes touching the offset and
+    /// their immediate children.
     pub fn try_to_node(&self, root: &SyntaxNode<L>) -> Option<SyntaxNode<L>> {
         if root.parent().is_some() {
             return None;
         }
-        if let Some(found) = root.flat_node_at_range(self.range, L::kind_to_raw(self.kind)) {
-            return found;
-        }
-        // clone: the walk's owned first cursor, for an empty range only; a count bump
-        successors(Some(root.clone()), |node| node.child_or_token_at_range(self.range)?.into_node())
-            .find(|it| it.text_range() == self.range && it.kind() == self.kind)
+        root.descendant_at_range(self.range, self.kind)
     }
 
     /// Casts this to an [`AstPtr`] to the given node type if possible.
@@ -123,11 +117,6 @@ impl<N: AstNode> AstPtr<N> {
     /// Returns an [`AstPtr`] for the node.
     pub fn new(node: &N) -> Self {
         Self { raw: SyntaxNodePtr::new(node.syntax()) }
-    }
-
-    /// Like `Self::try_to_node` but panics on failure.
-    pub fn to_node(&self, root: &SyntaxNode<N::Language>) -> N {
-        self.try_to_node(root).unwrap_or_else(|| panic!("can't resolve {self:?} with {root:?}"))
     }
 
     /// Given the root node containing the node `n` that `self` is a pointer to,

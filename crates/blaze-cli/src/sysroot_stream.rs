@@ -14,7 +14,7 @@
 
 #[cfg(feature = "fetch")]
 #[path = "remote_shards.rs"]
-mod remote_shards;
+pub(crate) mod remote_shards;
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +22,7 @@ use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace, seal_segment};
 use blaze_cli_spec::blaze_app::BLAZE_APP;
@@ -30,9 +31,11 @@ use blaze_core::chan;
 use blaze_ids::ContentId;
 use blaze_ids::extent::ExtentId;
 use blaze_keyed::exec::RecordRef;
-use blaze_keyed::kind::{ReservedTag, Tag, TagReach, reach_of};
+use blaze_keyed::kind::{ReservedTag, Tag, TagReach};
 use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, Heap, SharedAlloc, Vec as OwnVec};
+#[cfg(any(feature = "fetch", test))]
+use bstd::int::Cast;
 use blaze_remote::store_bundle::{
     BundleDirEntry, EXECUTABLE_PAGE_TAG, StoreBundleError, StoreBundleExpect, StoreBundleHeader, StoreBundleLimits,
     StoreBundleMeta, StoreBundleSummary, StreamBundleDecoder, pack_startup_store_bundle,
@@ -45,6 +48,7 @@ use blaze_remote::store_bundle::{
     verify_and_decode_range_segment,
 };
 use blaze_sha256::Sha256;
+use blaze_toolchain::shelf::{MOST_MANIFEST, MOST_PACK};
 use blaze_toolchain::{ToolchainId, ToolchainView};
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, format_help_with_path_into, parse_in};
@@ -61,7 +65,7 @@ use crate::CliError;
 use crate::engine_check::global;
 use crate::graph::TargetTriple;
 use crate::store::plain_place::StoreAlloc;
-use crate::store::roots::{RootError, RootName, keep_toolchain};
+use crate::store::roots::{RootError, RootName, toolchain_keys};
 use crate::store::{HomeRoot, open_for_command};
 
 /// Default public R2 base URL serving `sysroot/<pin>/sysroot-<target>.bzex01` bundles.
@@ -137,6 +141,9 @@ enum SysrootIgnore {
     CleanupPartFile,
     #[cfg(feature = "fetch")]
     ProgressLine,
+    #[cfg(feature = "fetch")]
+    SupersededStreamError,
+    RepairingRoot,
     CancelWakeup,
     #[cfg(unix)]
     SymlinkExists,
@@ -150,6 +157,9 @@ impl bstd::error::Why for SysrootIgnore {
             SysrootIgnore::CleanupPartFile => "best-effort removal of a temporary `.part` file after a write error",
             #[cfg(feature = "fetch")]
             SysrootIgnore::ProgressLine => "progress lines on stderr are informational and must not abort a verified fetch",
+            #[cfg(feature = "fetch")]
+            SysrootIgnore::SupersededStreamError => "superseded-stream-error: the signed shard failure takes precedence over the concurrent sysroot stream failure",
+            SysrootIgnore::RepairingRoot => "repairing-root: the missing toolchain edge triggers a rebuild of the root from intact pins",
             SysrootIgnore::CancelWakeup => "worker channel already closed after an earlier decode failure",
             #[cfg(unix)]
             SysrootIgnore::SymlinkExists => "v2/toolchain compatibility symlink already exists",
@@ -167,7 +177,6 @@ pub enum SysrootError {
     EmptyBundle,
     WalkStore { root: RootName, why: LentError },
     WalkMissing { root: RootName, key: CasKey },
-    WalkNotIndexed { root: RootName, key: CasKey },
     GlobalShard(&'static str),
     RemoteShard(blaze_fetch::shard_cas::RemoteShardError),
     ReadExtent(blaze_cas::plain::ExtentError),
@@ -209,12 +218,6 @@ impl fmt::Display for SysrootError {
             Self::WalkMissing { root, key } => write!(
                 f,
                 "sysroot root `{}` references missing record {}",
-                root.as_str(),
-                blaze_hex::Hex(&key.0.0)
-            ),
-            Self::WalkNotIndexed { root, key } => write!(
-                f,
-                "sysroot root `{}` points at non-index record {}",
                 root.as_str(),
                 blaze_hex::Hex(&key.0.0)
             ),
@@ -327,7 +330,7 @@ fn encode_segment_membership(
         .and_then(|n| n.checked_mul(32))
         .and_then(|n| n.checked_add(44))
         .filter(|&n| isize::try_from(n).is_ok())
-        .ok_or(SysrootError::GlobalShard("segment membership length overflow"))?;
+        .ok_or_else(|| SysrootError::GlobalShard("segment membership length overflow"))?;
     let mut buf = Vec::with_capacity(total_bytes);
     buf.extend_from_slice(&seg_digest.0);
     for count in [cas_keys.len(), pointers.len(), shelf_ids.len()] {
@@ -371,24 +374,19 @@ fn decode_segment_membership(
         return None;
     }
     let mut cas_keys = std::vec::Vec::with_capacity(cas_count);
-    let mut cursor = 44usize;
+    let mut words = bytes.get(44..)?.chunks_exact(32);
     for _ in 0..cas_count {
-        cas_keys.push(key_of(&bytes[cursor..cursor + 32]));
-        cursor += 32;
+        cas_keys.push(key_of(words.next()?));
     }
     let mut pointers = std::vec::Vec::with_capacity(ptr_count);
     for _ in 0..ptr_count {
-        let ptr_key = key_of(&bytes[cursor..cursor + 32]);
-        let tgt_key = key_of(&bytes[cursor + 32..cursor + 64]);
+        let ptr_key = key_of(words.next()?);
+        let tgt_key = key_of(words.next()?);
         pointers.push((ptr_key, tgt_key));
-        cursor += 64;
     }
     let mut shelf_ids = std::vec::Vec::with_capacity(shelf_count);
     for _ in 0..shelf_count {
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&bytes[cursor..cursor + 32]);
-        shelf_ids.push(id);
-        cursor += 32;
+        shelf_ids.push(<[u8; 32]>::try_from(words.next()?).ok()?);
     }
     if cas_keys.windows(2).any(|pair| pair[0] >= pair[1])
         || pointers.windows(2).any(|pair| pair[0].0 >= pair[1].0)
@@ -399,37 +397,119 @@ fn decode_segment_membership(
     Some((cas_keys, pointers, shelf_ids))
 }
 
-fn shelf_file_verified_on_disk(dir: &Path, toolchain: ToolchainId, file_id: &[u8; 32]) -> Result<bool, SysrootError> {
-    let name = format!("{}", blaze_hex::Hex(file_id));
-    let path = dir.join(name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(why) => return Err(SysrootError::Io {
-            action: "reading cached shelf file", path: path.display().to_string(), why,
-        }),
-    };
-    if *file_id == toolchain.0 {
-        ToolchainView::open(&bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
-    } else if blaze_toolchain::shelf::pack_digest(&bytes) != Some(*file_id) {
-        return Err(SysrootError::ShelfInvalid {
-            digest: *file_id,
-            what: "cached shelf pack BLAKE3 footer mismatch",
-        });
+fn verify_shelf_pack(digest: [u8; 32], bytes: &[u8]) -> Result<(), SysrootError> {
+    if u64::try_from(bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })? > MOST_PACK {
+        return Err(SysrootError::ShelfInvalid { digest, what: "pack exceeds the shelf size limit" });
     }
-    Ok(true)
+    if blaze_toolchain::shelf::pack_digest(bytes) != Some(digest) {
+        return Err(SysrootError::ShelfInvalid { digest, what: "shelf pack BLAKE3 footer mismatch" });
+    }
+    blaze_fetch::PackView::open_verified(bytes).map_err(|_| SysrootError::ShelfInvalid {
+        digest, what: "malformed shelf pack",
+    })?;
+    Ok(())
 }
 
-/// Checks whether a `BZEX01` segment (identified by its canonical extent ID) is
-/// completely live in `lent` (and `shelf_dir` for any embedded shelf files), returning the keys
-/// that must be pinned under `tool.<toolchain>` when skipping its download via HTTP `Range:`.
+fn read_shelf_file(dir: &Path, digest: [u8; 32], limit: u64) -> Result<Option<Vec<u8>>, SysrootError> {
+    let path = dir.join(format!("{}", blaze_hex::Hex(&digest)));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(why) => return Err(SysrootError::Io {
+            action: "opening shelf file", path: path.display().to_string(), why,
+        }),
+    };
+    let read_error = |why| SysrootError::Io {
+        action: "reading shelf file", path: path.display().to_string(), why,
+    };
+    let oversized = || SysrootError::ShelfInvalid { digest, what: "file exceeds the shelf size limit" };
+    if file.metadata().map_err(read_error)?.len() > limit {
+        return Err(oversized());
+    }
+    // Bound the read itself even if the file grows after the metadata check.
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(read_error)?;
+    if u64::try_from(bytes.len()).map_err(|why| SysrootError::IndexSize { what: "shelf file length", why })? > limit {
+        return Err(oversized());
+    }
+    Ok(Some(bytes))
+}
+
+type VerifiedPacks = std::collections::BTreeMap<[u8; 32], u64>;
+
+fn verified_pack_len(dir: &Path, digest: [u8; 32], verified: &mut VerifiedPacks) -> Result<Option<u64>, SysrootError> {
+    if let Some(&len) = verified.get(&digest) {
+        return Ok(Some(len));
+    }
+    let Some(bytes) = read_shelf_file(dir, digest, MOST_PACK)? else {
+        return Ok(None);
+    };
+    verify_shelf_pack(digest, &bytes)?;
+    let len = u64::try_from(bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?;
+    verified.insert(digest, len);
+    Ok(Some(len))
+}
+
+/// Absence is a cache miss during planning and a hard error at publication.
+fn missing_manifest_pack(
+    dir: &Path,
+    toolchain: ToolchainId,
+    view: ToolchainView<'_>,
+    verified: &mut VerifiedPacks,
+) -> Result<Option<[u8; 32]>, SysrootError> {
+    for row in view.crates() {
+        if row.pack == toolchain.0 {
+            return Err(SysrootError::ShelfInvalid { digest: row.pack, what: "manifest references itself" });
+        }
+        let Some(len) = verified_pack_len(dir, row.pack, verified)? else {
+            return Ok(Some(row.pack));
+        };
+        if len != row.pack_len {
+            return Err(SysrootError::ShelfInvalid { digest: row.pack, what: "pack length disagrees with manifest" });
+        }
+    }
+    Ok(None)
+}
+
+fn missing_shelf_file(
+    dir: &Path,
+    toolchain: ToolchainId,
+    ids: &[[u8; 32]],
+    verified: &mut VerifiedPacks,
+) -> Result<Option<[u8; 32]>, SysrootError> {
+    for &digest in ids {
+        if digest == toolchain.0 {
+            let Some(bytes) = read_shelf_file(dir, digest, MOST_MANIFEST)? else {
+                return Ok(Some(digest));
+            };
+            let view = ToolchainView::open(&bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
+            if let Some(missing) = missing_manifest_pack(dir, toolchain, view, verified)? {
+                return Ok(Some(missing));
+            }
+        } else if verified_pack_len(dir, digest, verified)?.is_none() {
+            return Ok(Some(digest));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn sync_shelf(dir: &Path) -> Result<(), SysrootError> {
+    std::fs::File::open(dir).and_then(|file| file.sync_all()).map_err(|why| SysrootError::Io {
+        action: "syncing toolchain shelf", path: dir.display().to_string(), why,
+    })
+}
+
+/// Recover a segment's members only while its records, pointers and shelf files
+/// are live. A live pointer says nothing about bundle membership of its target.
 #[cfg(any(feature = "fetch", test))]
-fn local_segment_cached_keys<D: Driver>(
+fn local_segment_cached_members<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     toolchain: ToolchainId,
     seg_digest: &ExtentId,
     shelf_dir: Option<&Path>,
-) -> Result<Option<std::vec::Vec<CasKey>>, SysrootError> {
+    verified: &mut VerifiedPacks,
+) -> Result<Option<SegmentMembers>, SysrootError> {
     let root = RootName::toolchain(toolchain);
     let read_error = |why| SysrootError::WalkStore { root, why };
     let receipt_key = segment_membership_key(seg_digest);
@@ -439,31 +519,32 @@ fn local_segment_cached_keys<D: Driver>(
     if rec.tag != ReservedTag::Drive.tag() {
         return Err(SysrootError::GlobalShard("wrong segment receipt tag"));
     }
-    let (mut cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)
-        .ok_or(SysrootError::GlobalShard("malformed segment receipt"))?;
-    for key in &cas_keys {
-        if lent.tag_of(key).map_err(read_error)?.is_none() {
-            return Err(SysrootError::WalkMissing { root, key: *key });
-        }
+    let (cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)
+        .ok_or_else(|| SysrootError::GlobalShard("malformed segment receipt"))?;
+    let mut records = std::vec::Vec::with_capacity(cas_keys.len());
+    for key in cas_keys {
+        let Some(tag) = lent.tag_of(&key).map_err(read_error)? else {
+            return Ok(None);
+        };
+        records.push((key, tag));
     }
     for (ptr_key, tgt_key) in &pointers {
-        let pointed = lent.pointed(ReservedTag::Code.tag(), ptr_key).map_err(read_error)?;
+        let pointed = match lent.pointed(ReservedTag::Code.tag(), ptr_key) {
+            Ok(pointed) => pointed,
+            Err(LentError::TargetGone { .. }) => return Ok(None),
+            Err(why) => return Err(read_error(why)),
+        };
         // A subsequent install can legitimately retarget a mutable code pointer.
         if pointed != Some(*tgt_key) {
             return Ok(None);
         }
-        cas_keys.push(*ptr_key);
-        cas_keys.push(*tgt_key);
     }
     if let Some(dir) = shelf_dir {
-        for file_id in &shelf_ids {
-            if !shelf_file_verified_on_disk(dir, toolchain, file_id)? {
-                return Ok(None);
-            }
+        if missing_shelf_file(dir, toolchain, &shelf_ids, verified)?.is_some() {
+            return Ok(None);
         }
     }
-    cas_keys.push(receipt_key);
-    Ok(Some(cas_keys))
+    Ok(Some(SegmentMembers { records, pointers, shelf_ids, receipt: Some(receipt_key) }))
 }
 
 #[cfg(any(feature = "fetch", test))]
@@ -504,6 +585,14 @@ fn key_of(slice: &[u8]) -> CasKey {
 /// (`create_new(true)` so pre-existing symlinks in shared directories are never followed), syncs,
 /// and renames atomically into `dst`.
 fn write_atomic_exclusive(dst: &Path, bytes: &[u8]) -> Result<(), SysrootError> {
+    publish_file(dst, bytes, |part, path| std::fs::rename(part, path))
+}
+
+fn publish_file(
+    dst: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), SysrootError> {
     if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|why| SysrootError::Io {
             action: "creating directory",
@@ -555,16 +644,244 @@ fn write_atomic_exclusive(dst: &Path, bytes: &[u8]) -> Result<(), SysrootError> 
             why,
         });
     }
-    std::fs::rename(&part_path, dst).map_err(|why| {
+    publish(&part_path, dst).map_err(|why| {
         if let Err(rm_err) = std::fs::remove_file(&part_path) {
             bstd::error::ignored(rm_err, SysrootIgnore::CleanupPartFile);
         }
         SysrootError::Io {
-            action: "renaming file into place",
+            action: "publishing file",
             path: dst.display().to_string(),
             why,
         }
     })
+}
+
+/// A private home is the local compiler's trust boundary. A relocatable
+/// distribution must additionally authenticate its image against local pins.
+pub(crate) struct StdPaths {
+    local: Option<PathBuf>,
+    bundled: Vec<PathBuf>,
+    scope: ContentId,
+    pins: Option<String>,
+}
+
+pub(crate) struct StdImage {
+    pub(crate) bundled: bool,
+    pub(crate) expires: Option<u64>,
+    pub(crate) mapping: blaze_core::Mapping,
+    pub(crate) index: blaze_build::compiled_world::ToolchainShard,
+}
+
+impl StdPaths {
+    const DOMAIN: &'static [u8] = b"blaze std shard 1\0";
+
+    pub(crate) fn discover(triple: &str, compiler: ContentId) -> Result<Self, SysrootError> {
+        use blaze_paths::env_vars::{BLAZE_HOME, HOME};
+        #[cfg(windows)]
+        let roots = [HOME, blaze_paths::env_vars::USERPROFILE, blaze_paths::env_vars::LOCALAPPDATA];
+        #[cfg(not(windows))]
+        let roots = [HOME];
+        let home = std::env::var_os(BLAZE_HOME).filter(|v| !v.is_empty()).map(PathBuf::from)
+            .or_else(|| roots.into_iter().find_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
+                .map(|dir| PathBuf::from(dir).join(blaze_paths::ROOT)));
+        let exe = std::env::current_exe().map_err(|why| SysrootError::Io {
+            action: "locating bundled std shards", path: "current_exe".into(), why,
+        })?;
+        let mut paths = Self::new(home.as_deref(), &exe, triple, compiler)?;
+        paths.pins = match std::env::var_os("BLAZE_SHARD_PUBLIC_KEYS") {
+            Some(keys) => Some(keys.into_string().map_err(|_| SysrootError::GlobalShard("invalid BLAZE_SHARD_PUBLIC_KEYS"))?),
+            None => None,
+        };
+        Ok(paths)
+    }
+
+    pub(crate) fn new(home: Option<&Path>, exe: &Path, triple: &str, compiler: ContentId) -> Result<Self, SysrootError> {
+        let (name, scope) = Self::identity(triple, compiler)?;
+        if home.map_or(false, |dir| !dir.is_absolute()) {
+            return Err(SysrootError::GlobalShard("std shard home must be absolute"));
+        }
+        let local = home.map(|dir| dir.join("toolchain").join(&name));
+        let mut bundled = Vec::new();
+        if let Some(dir) = exe.parent() {
+            for root in dir.parent().into_iter().chain([dir]) {
+                bundled.push(root.join("share/blaze").join(&name));
+            }
+        }
+        Ok(Self { local, bundled, scope, pins: None })
+    }
+
+    fn identity(triple: &str, compiler: ContentId) -> Result<(String, ContentId), SysrootError> {
+        if triple.is_empty() || !triple.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return Err(SysrootError::GlobalShard("invalid std shard target"));
+        }
+        let pin = blaze_toolchain::PINNED;
+        let target = ContentId::of("blaze target triple 1", triple.as_bytes());
+        let scope = blaze_world::ToolchainCrate::shard_scope(pin, target, compiler);
+        Ok((format!("std-{}-{triple}-{}.bzex01", blaze_hex::Hex(&compiler.0), pin.hex().as_str()), scope))
+    }
+
+    /// One artifact, hence one atomic rename. A trailer keeps all shard offsets
+    /// relative to the start of the mapping. A distinct name prevents a truncated
+    /// signed installation in the private home from becoming an unsigned build.
+    #[cfg(feature = "fetch")]
+    fn signed_artifact(
+        triple: &str,
+        compiler: ContentId,
+        rows: &[(ContentId, ContentId, &[u8])],
+        signer: &bstd::crypto::pqc::ed25519_sign::Ed25519SigningKey,
+        expires: u64,
+    ) -> Result<(String, Vec<u8>), SysrootError> {
+        let (name, scope) = Self::identity(triple, compiler)?;
+        let mut bytes = blaze_build::compiled_world::ToolchainShard::encode(scope, rows)
+            .map_err(|_| SysrootError::GlobalShard("cannot encode signed std shard"))?;
+        let expiry = expires.to_le_bytes();
+        let signature = signer.sign_parts(&[Self::DOMAIN, &scope.0, &expiry, &bytes]);
+        bytes.extend_from_slice(&expiry);
+        bytes.extend_from_slice(&signature);
+        Ok((format!("share/blaze/{name}.signed"), bytes))
+    }
+
+    fn read(&self, path: &Path, bundled: bool) -> Result<Option<StdImage>, SysrootError> {
+        let envelope = path.with_extension("bzex01.signed");
+        let signed = Self::regular_file(&envelope)?;
+        let source = if signed {
+            envelope.as_path()
+        } else {
+            // Never interpret an old detached installation as a local build.
+            if Self::regular_file(&path.with_extension("bzex01.sig"))? {
+                return Err(SysrootError::GlobalShard("detached std signature requires repacking as a signed envelope"));
+            }
+            if !Self::regular_file(path)? {
+                return Ok(None);
+            }
+            if bundled {
+                return Err(SysrootError::GlobalShard("bundled std shard is missing its signature"));
+            }
+            path
+        };
+        let mapping = blaze_core::Mapping::map_file(source).map_err(|why| SysrootError::Io {
+            action: "mapping std shard", path: source.display().to_string(), why,
+        })?;
+        // A concurrent rename cannot change either slice of this mapping.
+        let (image, expires) = if signed {
+            let image_len = mapping.bytes().len().checked_sub(72)
+                .ok_or(SysrootError::GlobalShard("truncated signed std shard"))?;
+            let (image, trailer) = mapping.bytes().split_at(image_len);
+            let keys = self.pins.as_deref()
+                .ok_or_else(|| SysrootError::GlobalShard("signed std requires BLAZE_SHARD_PUBLIC_KEYS"))?;
+            let (expiry, signature) = trailer.split_at(8);
+            let expiry: &[u8; 8] = expiry.try_into().map_err(|_| SysrootError::GlobalShard("truncated std shard expiry"))?;
+            let signature = signature.try_into().map_err(|_| SysrootError::GlobalShard("invalid std shard signature length"))?;
+            let mut valid = false;
+            for key in keys.split(',') {
+                let pin = parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key)?;
+                valid = valid || bstd::crypto::ed25519::verify_parts(
+                    &pin, &[Self::DOMAIN, &self.scope.0, expiry, image], &signature,
+                ).is_ok();
+            }
+            if !valid {
+                return Err(SysrootError::GlobalShard("untrusted std shard signature"));
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| SysrootError::GlobalShard("invalid clock for signed std"))?;
+            let expires = u64::from_le_bytes(*expiry);
+            if now.as_secs() >= expires {
+                return Err(SysrootError::GlobalShard("expired std shard"));
+            }
+            (image, Some(expires))
+        } else {
+            (mapping.bytes(), None)
+        };
+        let index = blaze_build::compiled_world::ToolchainShard::open(image, self.scope)
+            .map_err(|_| SysrootError::GlobalShard("std shard manifest, scope or digest mismatch"))?;
+        Ok(Some(StdImage { bundled, expires, mapping, index }))
+    }
+
+    fn regular_file(path: &Path) -> Result<bool, SysrootError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(SysrootError::GlobalShard("std shard and signature must be regular files")),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(why) => Err(SysrootError::Io {
+                action: "checking std shard file", path: path.display().to_string(), why,
+            }),
+        }
+    }
+
+    pub(crate) fn load(&self) -> Result<Option<StdImage>, SysrootError> {
+        if let Some(path) = &self.local {
+            if let Some(image) = self.read(path, false)? {
+                return Ok(Some(image));
+            }
+        }
+        for path in &self.bundled {
+            if let Some(image) = self.read(path, true)? {
+                return Ok(Some(image));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn persist(&self, rows: &[(ContentId, ContentId, &[u8])]) -> Result<(), SysrootError> {
+        let path = self.local.as_deref().ok_or_else(|| SysrootError::GlobalShard("missing home for std shard"))?;
+        if self.read(path, false)?.is_some() {
+            return Ok(());
+        }
+        let bytes = blaze_build::compiled_world::ToolchainShard::encode(self.scope, rows)
+            .map_err(|_| SysrootError::GlobalShard("cannot encode std shard"))?;
+        // Link the synced inode without replacing another publisher's winner.
+        // A crash may leave a .part sibling, never a partial destination.
+        let mut won = false;
+        publish_file(path, &bytes, |part, dst| {
+            match std::fs::hard_link(part, dst) {
+                Ok(()) => won = true,
+                Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(why) => return Err(why),
+            }
+            std::fs::remove_file(part)
+        })?;
+        if !won && self.read(path, false)?.is_none() {
+            return Err(SysrootError::GlobalShard("concurrent std shard publication vanished"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn std_publication_ignores_interrupted_writes_and_preserves_the_winner() {
+    let dir = std::env::temp_dir().join(format!("blaze-std-race-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let paths = StdPaths::new(Some(&dir), &dir.join("bin/blaze"), "test-target", ContentId([7; 32])).unwrap();
+    let path = paths.local.as_ref().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let part = path.with_extension(format!("bzex01.{}.0.part", std::process::id()));
+    std::fs::write(&part, b"interrupted").unwrap();
+    assert!(paths.load().unwrap().is_none());
+    let id = ContentId([4; 32]);
+    let barrier = std::sync::Barrier::new(2);
+    let publish = |value: u8| {
+        barrier.wait();
+        paths.persist(&[(id, ContentId([value; 32]), &[value; 128])]).unwrap();
+        let image = paths.load().unwrap().unwrap();
+        let (generation, range) = image.index.lookup(id).unwrap();
+        assert_eq!(&image.mapping.bytes()[range], &[generation.0[0]; 128]);
+        generation
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| publish(1));
+        let b = scope.spawn(|| publish(2));
+        assert_eq!(a.join().unwrap(), b.join().unwrap());
+    });
+    assert_eq!(std::fs::read(part).unwrap(), b"interrupted");
+    let mut corrupt = std::fs::read(path).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    write_atomic_exclusive(path, &corrupt).unwrap();
+    let Err(error) = paths.load() else { panic!("loaded corrupt std shard") };
+    bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+    let Err(error) = paths.persist(&[(id, id, b"replacement")]) else { panic!("replaced corrupt std shard") };
+    bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Owned verified record extracted from one decoded `BZWC01` segment so worker threads can verify in
@@ -602,6 +919,132 @@ pub(crate) struct FetchReport {
     pub segments_cached: u32,
 }
 
+/// Pack and warm must agree on the whole graph. A pointer's newest target
+/// can differ from the code key originally filed beside it in the index.
+fn walk_toolchain<'a, D: Driver>(
+    lent: &'a Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    mut missing: impl FnMut(SysrootError) -> Result<(), SysrootError>,
+    mut visit: impl FnMut(CasKey, CasKey, blaze_cas::plain::Lend<'a>) -> Result<(), SysrootError>,
+) -> Result<(), SysrootError> {
+    let root = RootName::toolchain(toolchain);
+    let Some(at) = lent.root_named(root.as_str()) else {
+        return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
+    };
+    let Some(indexes) = toolchain_keys(lent, root, at, TagReach::Indexes).map_err(SysrootError::StoreRoot)? else {
+        return missing(SysrootError::WalkMissing { root, key: at });
+    };
+    if indexes.is_empty() {
+        return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
+    }
+    for &raw in indexes {
+        let index = CasKey(ContentId(raw));
+        let Some(keys) = toolchain_keys(lent, root, index, TagReach::IndexKeys).map_err(SysrootError::StoreRoot)? else {
+            missing(SysrootError::WalkMissing { root, key: index })?;
+            continue;
+        };
+        for &raw in keys {
+            let key = CasKey(ContentId(raw));
+            let store = |why| SysrootError::WalkStore { root, why };
+            let (resolved, record) = match lent.get(&key) {
+                Ok(Some(record)) => (key, record),
+                Ok(None) => {
+                    missing(SysrootError::WalkMissing { root, key })?;
+                    continue;
+                }
+                Err(LentError::PointerTag { .. }) => {
+                    let code = match lent.pointed(ReservedTag::Code.tag(), &key) {
+                        Ok(Some(code)) => code,
+                        Ok(None) => {
+                            missing(SysrootError::WalkMissing { root, key })?;
+                            continue;
+                        }
+                        Err(why @ LentError::TargetGone { .. }) => {
+                            missing(store(why))?;
+                            continue;
+                        }
+                        Err(why) => return Err(store(why)),
+                    };
+                    let Some(record) = lent.get(&code).map_err(store)? else {
+                        missing(SysrootError::WalkMissing { root, key: code })?;
+                        continue;
+                    };
+                    (code, record)
+                }
+                Err(why) => return Err(store(why)),
+            };
+            visit(key, resolved, record)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_warm_toolchain<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    cx: &Cx,
+    err: &Out,
+    heap: &'static Heap,
+) -> Result<bool, CliError> {
+    let fail = |why| CliError::Sysroot(blaze_own::Box::new_in(why, heap.alloc()));
+    let root = RootName::toolchain(toolchain);
+    let expected_base = lent.root_named(root.as_str());
+    match walk_toolchain(lent, toolchain, target, Err, |_, _, _| Ok(())) {
+        Ok(()) => return Ok(false),
+        Err(SysrootError::NoToolchainRecords { .. }) => return Ok(true),
+        Err(why @ SysrootError::WalkMissing { .. })
+        | Err(why @ SysrootError::WalkStore { why: LentError::TargetGone { .. }, .. }) => {
+            let reported = err.line(cx, format_args!("sysroot: {why}; rebuilding {}", root.as_str()));
+            bstd::error::ignored(why, SysrootIgnore::RepairingRoot);
+            reported?;
+        }
+        Err(why) => return Err(fail(why)),
+    }
+    // A normal save unions the broken indexes back in. Keep intact pins from
+    // other projects and targets, including the current value of every pointer.
+    // Only the repair pass may skip missing edges. Propagate all other errors.
+    let mut keys = std::vec::Vec::new_in(*lent.alloc());
+    let mut lost = 0usize;
+    walk_toolchain(lent, toolchain, target, |gap| match gap {
+        SysrootError::WalkMissing { .. }
+        | SysrootError::WalkStore { why: LentError::TargetGone { .. }, .. } => {
+            lost += 1;
+            Ok(())
+        }
+        why => Err(why),
+    }, |key, resolved, _| {
+        keys.push(key);
+        if key != resolved {
+            keys.push(resolved);
+        }
+        Ok(())
+    }).map_err(fail)?;
+    keys.sort_unstable();
+    keys.dedup();
+    let mut indexes = std::vec::Vec::new_in(*lent.alloc());
+    for chunk in keys.chunks(blaze_cas::plain::INDEX_KEYS_MOST) {
+        indexes.push(lent.index(chunk).map_err(|why| fail(SysrootError::WalkStore { root, why }))?);
+    }
+    let reset = blaze_cas::plain::IndexedRootUnion { indexes: &indexes, added: &indexes, expected_base };
+    lent.root_through_union(root.as_str(), reset, crate::store::roots::TOOLCHAIN_LIFE_NS)
+        .map_err(|why| fail(SysrootError::WalkStore { root, why }))?;
+    lent.commit().map_err(|why| fail(SysrootError::StoreCommit(why)))?;
+    err.line(cx, format_args!("sysroot: removed {lost} missing references from {}", root.as_str()))?;
+    Ok(true)
+}
+
+pub(crate) fn verify_warm_toolchain<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    heap: &'static Heap,
+) -> Result<(), CliError> {
+    walk_toolchain(lent, toolchain, target, Err, |_, _, _| Ok(()))
+        .map_err(|why| CliError::Sysroot(blaze_own::Box::new_in(why, heap.alloc())))
+}
+
 /// Walks every record reachable from `tool.<toolchain>` in `lent` (deduplicated, preserving code
 /// pointers via `BZPT01`), optionally embeds the verified pinned toolchain shelf (`BZSH01`) from
 /// `shelf_dir`, partitions into ~2 MiB canonical `BLPS` segments, packs into one deterministic
@@ -616,99 +1059,54 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
     alloc: Alloc<'static>,
 ) -> Result<PackReport, SysrootError> {
     let root = RootName::toolchain(toolchain);
-    let Some(at) = lent.root_named(root.as_str()) else {
-        return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
-    };
-    let Some(indexes) = lent.get(&at).map_err(|why| SysrootError::WalkStore { root, why })? else {
-        return Err(SysrootError::WalkMissing { root, key: at });
-    };
-    if reach_of(indexes.tag) != TagReach::Indexes || !indexes.bytes.len().is_multiple_of(32) {
-        return Err(SysrootError::WalkNotIndexed { root, key: at });
-    }
-
     let mut owned_envelopes: std::vec::Vec<(RecordRef, std::vec::Vec<u8>)> = std::vec::Vec::new();
     let mut borrowed_records: std::vec::Vec<(RecordRef, &[u8])> = std::vec::Vec::new();
 
     let mut indexed_keys = std::vec::Vec::new();
     let mut has_shard_pins = false;
-    for index in indexes.bytes.chunks_exact(32).map(key_of) {
-        let Some(keys) = lent.get(&index).map_err(|why| SysrootError::WalkStore { root, why })? else {
-            return Err(SysrootError::WalkMissing { root, key: index });
-        };
-        if reach_of(keys.tag) != TagReach::IndexKeys || !keys.bytes.len().is_multiple_of(32) {
-            return Err(SysrootError::WalkNotIndexed { root, key: index });
+    walk_toolchain(lent, toolchain, target, Err, |key, resolved, record| {
+        indexed_keys.push(key);
+        if key != resolved {
+            let mut env = std::vec::Vec::with_capacity(6 + 32 + 32);
+            env.extend_from_slice(&PTR_RECORD_MAGIC);
+            env.extend_from_slice(&key.0.0);
+            env.extend_from_slice(&resolved.0.0);
+            owned_envelopes.push((
+                RecordRef { key: pointer_record_key(&key.0.0), tag: ReservedTag::Drive.tag() },
+                env,
+            ));
+            borrowed_records.push((RecordRef { key: resolved.0, tag: record.tag }, record.bytes));
+            return Ok(());
         }
-        for key in keys.bytes.chunks_exact(32).map(key_of) {
-            // Select by the index, even for a damaged record whose payload
-            // no longer identifies it as a shard. Export validates active slots.
-            indexed_keys.push(key);
-            match lent.get(&key) {
-                Ok(Some(record)) => {
-                    if record.tag == CAS_EXTENT_TAG {
-                        let extent = lent.get_extent(key).map_err(SysrootError::ReadExtent)?
-                            .ok_or(SysrootError::WalkMissing { root, key })?;
-                        if !global::is_shard_extent(extent.spec) || !extent.verify_bytes() {
-                            return Err(SysrootError::GlobalShard("unsupported or corrupt toolchain extent"));
-                        }
-                        has_shard_pins = true;
-                        continue;
-                    }
-                    if record.tag == ReservedTag::Drive.tag()
-                        && global::is_head_shard(record.bytes).map_err(SysrootError::GlobalShard)?
-                    {
-                        has_shard_pins = true;
-                        continue;
-                    }
-                    if record.tag == SHARD_DIRECTORY_TAG || global::is_directory(record.bytes) {
-                        // Historical imports remain pinned but must still have a valid envelope.
-                        validate_directory(key.0, record.tag, record.bytes)?;
-                        has_shard_pins = true;
-                        continue;
-                    }
-                    if record.tag == ReservedTag::Pointer.tag()
-                        || is_segment_membership_record(key, record.tag, record.bytes)
-                        || is_bundle_sha256_record(key, record.tag, record.bytes)
-                    {
-                        continue;
-                    }
-                    borrowed_records.push((RecordRef { key: key.0, tag: record.tag }, record.bytes));
-                }
-                Ok(None) => return Err(SysrootError::WalkMissing { root, key }),
-                Err(LentError::PointerTag { .. }) => {
-                    match lent.pointed(ReservedTag::Code.tag(), &key) {
-                        Ok(Some(target_key)) => {
-                            let Some(record) = lent
-                                .get(&target_key)
-                                .map_err(|why| SysrootError::WalkStore { root, why })?
-                            else {
-                                return Err(SysrootError::WalkMissing { root, key: target_key });
-                            };
-                            if record.tag != ReservedTag::Pointer.tag() {
-                                borrowed_records.push((
-                                    RecordRef { key: target_key.0, tag: record.tag },
-                                    record.bytes,
-                                ));
-                            }
-                            let mut env = std::vec::Vec::with_capacity(6 + 32 + 32);
-                            env.extend_from_slice(&PTR_RECORD_MAGIC);
-                            env.extend_from_slice(&key.0.0);
-                            env.extend_from_slice(&target_key.0.0);
-                            owned_envelopes.push((
-                                RecordRef {
-                                    key: pointer_record_key(&key.0.0),
-                                    tag: ReservedTag::Drive.tag(),
-                                },
-                                env,
-                            ));
-                        }
-                        Ok(None) => return Err(SysrootError::WalkMissing { root, key }),
-                        Err(why) => return Err(SysrootError::WalkStore { root, why }),
-                    }
-                }
-                Err(why) => return Err(SysrootError::WalkStore { root, why }),
+        if record.tag == CAS_EXTENT_TAG {
+            let extent = lent.get_extent(key).map_err(SysrootError::ReadExtent)?
+                .ok_or_else(|| SysrootError::WalkMissing { root, key })?;
+            if !global::is_shard_extent(extent.spec) || !extent.verify_bytes() {
+                return Err(SysrootError::GlobalShard("unsupported or corrupt toolchain extent"));
             }
+            has_shard_pins = true;
+            return Ok(());
         }
-    }
+        if record.tag == ReservedTag::Drive.tag()
+            && global::is_head_shard(record.bytes).map_err(SysrootError::GlobalShard)?
+        {
+            has_shard_pins = true;
+            return Ok(());
+        }
+        if record.tag == SHARD_DIRECTORY_TAG || global::is_directory(record.bytes) {
+            // Historical imports remain pinned but must still have a valid envelope.
+            validate_directory(key.0, record.tag, record.bytes)?;
+            has_shard_pins = true;
+            return Ok(());
+        }
+        if is_segment_membership_record(key, record.tag, record.bytes)
+            || is_bundle_sha256_record(key, record.tag, record.bytes)
+        {
+            return Ok(());
+        }
+        borrowed_records.push((RecordRef { key: resolved.0, tag: record.tag }, record.bytes));
+        Ok(())
+    })?;
 
     // Intersect the current directory with this toolchain's pins. Neither older
     // retained generations nor another toolchain's records belong in the bundle.
@@ -732,20 +1130,8 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
     // disk so brand-new installs work 100% offline with zero tar/xz and zero loose `.rs` files.
     let mut shelf_files = 0usize;
     if let Some(dir) = shelf_dir {
-        let pin_hex = toolchain.hex();
-        let manifest_path = dir.join(pin_hex.as_str());
-        if manifest_path.try_exists().map_err(|why| SysrootError::Io {
-            action: "checking pinned toolchain manifest", path: manifest_path.display().to_string(), why,
-        })? {
-            let manifest_bytes = std::fs::read(&manifest_path).map_err(|why| SysrootError::Io {
-                action: "reading pinned toolchain manifest",
-                path: manifest_path.display().to_string(),
-                why,
-            })?;
+        if let Some(manifest_bytes) = read_shelf_file(dir, toolchain.0, MOST_MANIFEST)? {
             let view = ToolchainView::open(&manifest_bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
-            let mut pack_ids: std::vec::Vec<[u8; 32]> = view.crates().map(|c| c.pack).collect();
-            pack_ids.sort_unstable();
-            pack_ids.dedup();
 
             let mut manifest_env = std::vec::Vec::with_capacity(6 + 32 + manifest_bytes.len());
             manifest_env.extend_from_slice(&SHELF_RECORD_MAGIC);
@@ -757,20 +1143,15 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
             ));
             shelf_files += 1;
 
-            for pack_id in pack_ids {
-                let pack_hex = format!("{}", blaze_hex::Hex(&pack_id));
-                let pack_path = dir.join(&pack_hex);
-                let pack_bytes = std::fs::read(&pack_path).map_err(|why| SysrootError::Io {
-                    action: "reading pinned toolchain shelf pack",
-                    path: pack_path.display().to_string(),
-                    why,
-                })?;
-                if blaze_toolchain::shelf::pack_digest(&pack_bytes) != Some(pack_id) {
-                    return Err(SysrootError::ShelfInvalid {
-                        digest: pack_id,
-                        what: "shelf pack BLAKE3 footer disagrees with manifest digest",
-                    });
+            let mut packed = VerifiedPacks::new();
+            for pack_id in view.crates().map(|c| c.pack) {
+                if packed.contains_key(&pack_id) {
+                    continue;
                 }
+                let pack_bytes = read_shelf_file(dir, pack_id, MOST_PACK)?
+                    .ok_or(SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
+                verify_shelf_pack(pack_id, &pack_bytes)?;
+                packed.insert(pack_id, u64::try_from(pack_bytes.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
                 let mut pack_env = std::vec::Vec::with_capacity(6 + 32 + pack_bytes.len());
                 pack_env.extend_from_slice(&SHELF_RECORD_MAGIC);
                 pack_env.extend_from_slice(&pack_id);
@@ -780,6 +1161,9 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
                     pack_env,
                 ));
                 shelf_files += 1;
+            }
+            if let Some(digest) = missing_manifest_pack(dir, toolchain, view, &mut packed)? {
+                return Err(SysrootError::ShelfInvalid { digest, what: "required pack missing" });
             }
         }
     }
@@ -1019,9 +1403,7 @@ where
         let wire_bytes = decoder.bytes_fed();
         let header = decoder.finish().map_err(SysrootError::Bundle)?;
         let actual_sha = sha256.finish();
-        if let Some(want_sha) = expected_sha256
-            && actual_sha != want_sha
-        {
+        if let Some(want_sha) = expected_sha256.filter(|want| actual_sha != *want) {
             return Err(SysrootError::Sha256Mismatch { expected: want_sha, actual: actual_sha });
         }
         if header.segment_count == 0 {
@@ -1154,7 +1536,7 @@ fn verify_range_segments_parallel(
         if batches.len() != total {
             return Err(SysrootError::Bundle(StoreBundleError::Malformed {
                 what: "verified range segment count disagrees with missing plan",
-                at: total as u64,
+                at: Cast::<usize, u64>::widen(total),
             }));
         }
         batches.sort_unstable_by_key(|b| b.index);
@@ -1162,7 +1544,112 @@ fn verify_range_segments_parallel(
     })
 }
 
-/// Metadata passed to [`commit_verified_sysroot`] summarizing transfer accounting and cached keys.
+/// Only ordinary code records can satisfy a pointer edge, regardless of cache state.
+struct SegmentMembers {
+    records: std::vec::Vec<(CasKey, Tag)>,
+    pointers: std::vec::Vec<(CasKey, CasKey)>,
+    shelf_ids: Vec<[u8; 32]>,
+    receipt: Option<CasKey>,
+}
+
+mod closed_bundle {
+    use super::{CasKey, Driver, Lent, ReservedTag, SegmentMembers, StoreAlloc, SysrootError, ToolchainId};
+    use crate::store::roots::keep_toolchain;
+
+    pub(super) struct ClosedBundle {
+        pin_keys: std::vec::Vec<CasKey>,
+        fresh_pointers: std::vec::Vec<(CasKey, CasKey)>,
+    }
+
+    impl ClosedBundle {
+        pub(super) fn verify(
+            cached_segments: &[SegmentMembers],
+            fresh_segments: &[SegmentMembers],
+            bundle_receipt: Option<CasKey>,
+        ) -> Result<Self, SysrootError> {
+            let segments = || cached_segments.iter().chain(fresh_segments);
+            let mut tagged_records: std::vec::Vec<_> =
+                segments().flat_map(|seg| seg.records.iter().copied()).collect();
+            tagged_records.sort_unstable();
+            tagged_records.dedup();
+            if tagged_records.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(SysrootError::GlobalShard("conflicting tags for sysroot bundle record"));
+            }
+            if tagged_records.iter().any(|&(_, tag)| tag == ReservedTag::Pointer.tag()) {
+                return Err(SysrootError::GlobalShard("pointer tag in sysroot ordinary records"));
+            }
+            let ordinary_records: std::vec::Vec<_> =
+                tagged_records.iter().map(|&(key, _)| key).collect();
+            let code_records: std::vec::Vec<_> = tagged_records
+                .iter()
+                .filter_map(|&(key, tag)| (tag == ReservedTag::Code.tag()).then_some(key))
+                .collect();
+
+            let edges = || segments().flat_map(|seg| &seg.pointers);
+            let mut names: std::vec::Vec<_> = edges().map(|&(name, _)| name).collect();
+            names.sort_unstable();
+            if names.windows(2).any(|pair| pair[0] == pair[1])
+                || names.iter().any(|name| ordinary_records.binary_search(name).is_ok())
+            {
+                return Err(SysrootError::GlobalShard("duplicate sysroot code pointer"));
+            }
+            for (_, target) in edges() {
+                if code_records.binary_search(target).is_err() {
+                    return Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"));
+                }
+            }
+
+            let mut receipts: std::vec::Vec<_> =
+                segments().filter_map(|seg| seg.receipt).chain(bundle_receipt).collect();
+            receipts.sort_unstable();
+            receipts.dedup();
+            if receipts.iter().any(|key| {
+                ordinary_records.binary_search(key).is_ok() || names.binary_search(key).is_ok()
+            }) {
+                return Err(SysrootError::GlobalShard("sysroot receipt key collides with bundle record or pointer"));
+            }
+
+            // Widen membership to the GC pin set only after checking every edge.
+            let mut pin_keys = ordinary_records;
+            pin_keys.extend(names);
+            pin_keys.extend(receipts);
+            pin_keys.sort_unstable();
+            pin_keys.dedup();
+            let fresh_pointers = fresh_segments.iter().flat_map(|seg| seg.pointers.iter().copied()).collect();
+            Ok(Self { pin_keys, fresh_pointers })
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.pin_keys.is_empty()
+        }
+
+        pub(super) fn pin_count(&self) -> usize {
+            self.pin_keys.len()
+        }
+
+        pub(super) fn install_pointers<D: Driver>(&self, lent: &Lent<D, StoreAlloc>) -> Result<(), SysrootError> {
+            for (name, target) in &self.fresh_pointers {
+                lent.point(ReservedTag::Code.tag(), name, target).map_err(SysrootError::StorePut)?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn publish_toolchain_root<D: Driver>(
+            &self,
+            lent: &Lent<D, StoreAlloc>,
+            toolchain: ToolchainId,
+        ) -> Result<(), SysrootError> {
+            let _root = keep_toolchain(lent, toolchain, &self.pin_keys, &[])
+                .map_err(SysrootError::StoreRoot)?
+                .ok_or_else(|| SysrootError::GlobalShard("missing toolchain root for installed records"))?;
+            Ok(())
+        }
+    }
+}
+
+use closed_bundle::ClosedBundle;
+
+/// Metadata passed to [`commit_verified_sysroot`] summarizing transfer accounting and membership.
 struct CommitSummary {
     header: StoreBundleHeader,
     wire_bytes: u64,
@@ -1170,7 +1657,7 @@ struct CommitSummary {
     segments_fetched: u32,
     segments_cached: u32,
     verified_bundle_receipt: Option<[u8; 32]>,
-    cached_pin_keys: Vec<CasKey>,
+    cached_segments: std::vec::Vec<SegmentMembers>,
     batches: Vec<VerifiedSegmentBatch>,
 }
 
@@ -1215,9 +1702,7 @@ enum ShardPolicy<'a> {
 
 impl ShardPolicy<'_> {
     fn check(self) -> Result<(), SysrootError> {
-        if let Self::Signed { clock, expires: Some(expires) } = self
-            && clock.wall().secs() >= expires
-        {
+        if matches!(self, Self::Signed { clock, expires: Some(expiry) } if clock.wall().secs() >= expiry) {
             use blaze_fetch::shard_cas::{RemoteShardError, RemoteShardSecurityError};
             return Err(SysrootError::RemoteShard(RemoteShardError::Security(RemoteShardSecurityError::Expired)));
         }
@@ -1237,35 +1722,57 @@ fn commit_verified_sysroot<D: Driver>(
     policy: ShardPolicy<'_>,
 ) -> Result<FetchReport, SysrootError> {
     policy.check()?;
-    let mut installed_keys = std::vec::Vec::new();
-    let mut pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
-    let mut shelf_blobs: std::vec::Vec<([u8; 32], &[u8])> = std::vec::Vec::new();
+    let mut fresh_segments = std::vec::Vec::with_capacity(summary.batches.len());
+    let mut fresh_puts: std::vec::Vec<(CasKey, Tag, &[u8])> = std::vec::Vec::new();
+    let mut shelf_manifest = None;
+    let mut shelf_packs: std::vec::Vec<([u8; 32], &[u8])> = std::vec::Vec::new();
     let mut segment_receipts: std::vec::Vec<(CasKey, std::vec::Vec<u8>)> =
         std::vec::Vec::with_capacity(summary.batches.len());
 
     // A range pull can fetch a shard while the segment with its directory is
     // already local, or vice versa. Only receipts for this bundle count.
     let mut shards = ShardRecords::default();
-    // Lent::point deliberately permits retargeting. A portable bundle must
-    // instead give each pointer one meaning across cached and fresh segments.
-    let mut pointer_names = std::collections::BTreeSet::new();
+    let mut installed = VerifiedPacks::new();
     let root = RootName::toolchain(toolchain);
-    for key in &summary.cached_pin_keys {
-        match lent.get(key) {
-            Ok(Some(held)) => shards.observe(key.0, held.tag, held.bytes)?,
-            Err(LentError::PointerTag { .. }) => {
-                if !pointer_names.insert(*key) {
-                    return Err(SysrootError::GlobalShard("duplicate cached sysroot code pointer"));
-                }
+    let read_error = |why| SysrootError::WalkStore { root, why };
+    for seg in &summary.cached_segments {
+        // Planning may precede a network fetch. Recheck the shelf before
+        // publishing even when the entire bundle came from local receipts.
+        if let Some(dir) = shelf_dir {
+            if let Some(digest) = missing_shelf_file(dir, toolchain, &seg.shelf_ids, &mut installed)? {
+                return Err(SysrootError::ShelfInvalid { digest, what: "cached shelf file missing" });
             }
-            Ok(None) => return Err(SysrootError::WalkMissing { root, key: *key }),
-            Err(why) => return Err(SysrootError::WalkStore { root, why }),
+        }
+        for &(key, tag) in &seg.records {
+            let held = match lent.get(&key).map_err(read_error)? {
+                Some(held) => held,
+                None => return Err(SysrootError::WalkMissing { root, key }),
+            };
+            if held.tag != tag {
+                return Err(SysrootError::GlobalShard("cached sysroot record tag changed"));
+            }
+            if is_segment_membership_record(key, held.tag, held.bytes)
+                || is_bundle_sha256_record(key, held.tag, held.bytes)
+            {
+                return Err(SysrootError::GlobalShard("cached sysroot record is a local receipt"));
+            }
+            shards.observe(key.0, held.tag, held.bytes)?;
+        }
+        for (name, target) in &seg.pointers {
+            if lent.pointed(ReservedTag::Code.tag(), name).map_err(read_error)? != Some(*target) {
+                return Err(SysrootError::GlobalShard("cached sysroot code pointer changed"));
+            }
+        }
+        if let Some(key) = seg.receipt {
+            if lent.tag_of(&key).map_err(read_error)? != Some(ReservedTag::Drive.tag()) {
+                return Err(SysrootError::GlobalShard("missing or mistagged cached segment receipt"));
+            }
         }
     }
 
-    // Stage ordinary records privately. No root is published until the entire
-    // directory and every record it references have been verified.
+    // Parse fresh batches purely first so closure rejection writes zero records.
     for batch in &summary.batches {
+        let mut seg_records = std::vec::Vec::with_capacity(batch.records.len());
         let mut seg_cas_keys = std::vec::Vec::with_capacity(batch.records.len());
         let mut seg_pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
         let mut seg_shelf_ids = std::vec::Vec::new();
@@ -1290,14 +1797,15 @@ fn commit_verified_sysroot<D: Driver>(
                 if rec.key == shelf_record_key(&file_id) {
                     let body = &rec.payload[38..];
                     if file_id == toolchain.0 {
-                        ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
-                    } else if blaze_toolchain::shelf::pack_digest(body) != Some(file_id) {
-                        return Err(SysrootError::ShelfInvalid {
-                            digest: file_id,
-                            what: "embedded shelf pack BLAKE3 footer mismatch",
-                        });
+                        if u64::try_from(body.len()).map_err(|why| SysrootError::IndexSize { what: "manifest length", why })? > MOST_MANIFEST {
+                            return Err(SysrootError::ShelfInvalid { digest: file_id, what: "manifest exceeds the shelf size limit" });
+                        }
+                        let view = ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
+                        shelf_manifest = Some((body, view));
+                    } else {
+                        verify_shelf_pack(file_id, body)?;
+                        shelf_packs.push((file_id, body));
                     }
-                    shelf_blobs.push((file_id, body));
                     seg_shelf_ids.push(file_id);
                     continue;
                 }
@@ -1306,43 +1814,50 @@ fn commit_verified_sysroot<D: Driver>(
                 && rec.payload.len() == 70
                 && rec.payload[0..6] == PTR_RECORD_MAGIC
             {
-                let mut ptr_raw = [0u8; 32];
-                let mut tgt_raw = [0u8; 32];
-                ptr_raw.copy_from_slice(&rec.payload[6..38]);
-                tgt_raw.copy_from_slice(&rec.payload[38..70]);
-                if rec.key == pointer_record_key(&ptr_raw) {
-                    let ptr_key = CasKey(ContentId(ptr_raw));
-                    let tgt_key = CasKey(ContentId(tgt_raw));
-                    if !pointer_names.insert(ptr_key) {
-                        return Err(SysrootError::GlobalShard("duplicate sysroot code pointer"));
-                    }
-                    pointers.push((ptr_key, tgt_key));
-                    seg_pointers.push((ptr_key, tgt_key));
+                let ptr_key = key_of(&rec.payload[6..38]);
+                if rec.key == pointer_record_key(&ptr_key.0.0) {
+                    seg_pointers.push((ptr_key, key_of(&rec.payload[38..70])));
                     continue;
                 }
             }
-            // Always file fetched sysroot records under `Namespace::LOCAL`: never admit fetched
-            // network bytes into `Namespace::PUBLIC` even on a `publish`-featured binary.
-            lent.put(&cas_key, Namespace::LOCAL, rec.tag, &rec.payload)
-                .map_err(SysrootError::StorePut)?;
-            installed_keys.push(cas_key);
+            fresh_puts.push((cas_key, rec.tag, rec.payload.as_slice()));
+            seg_records.push((cas_key, rec.tag));
             seg_cas_keys.push(cas_key);
         }
+        seg_records.sort_unstable();
+        seg_records.dedup();
         seg_cas_keys.sort_unstable();
         seg_cas_keys.dedup();
         seg_pointers.sort_unstable();
-        seg_pointers.dedup();
         seg_shelf_ids.sort_unstable();
         seg_shelf_ids.dedup();
-        if !seg_cas_keys.is_empty() || !seg_pointers.is_empty() || !seg_shelf_ids.is_empty() {
+        let receipt = if !seg_cas_keys.is_empty() || !seg_pointers.is_empty() || !seg_shelf_ids.is_empty() {
             let receipt_key = segment_membership_key(&batch.extent);
             let receipt_bytes = encode_segment_membership(batch.extent, &seg_cas_keys, &seg_pointers, &seg_shelf_ids)?;
             segment_receipts.push((receipt_key, receipt_bytes));
-        }
+            Some(receipt_key)
+        } else {
+            None
+        };
+        fresh_segments.push(SegmentMembers { records: seg_records, pointers: seg_pointers, shelf_ids: seg_shelf_ids, receipt });
     }
 
-    installed_keys.extend_from_slice(&summary.cached_pin_keys);
-    // Validate the graph before installing pointers, writing receipts or
+    let bundle_receipt = summary.verified_bundle_receipt.map(|_| bundle_sha256_key(&summary.header.digest));
+    let closed = ClosedBundle::verify(&summary.cached_segments, &fresh_segments, bundle_receipt)?;
+    let has_shelf = shelf_manifest.is_some() || !shelf_packs.is_empty();
+    if closed.is_empty() && !has_shelf {
+        return Err(SysrootError::EmptyBundle);
+    }
+
+    // Stage ordinary records privately only after bundle closure has been proved.
+    // Always file fetched sysroot records under `Namespace::LOCAL`: never admit fetched
+    // network bytes into `Namespace::PUBLIC` even on a `publish`-featured binary.
+    for (cas_key, tag, payload) in fresh_puts {
+        lent.put(&cas_key, Namespace::LOCAL, tag, payload)
+            .map_err(SysrootError::StorePut)?;
+    }
+
+    // Validate the shard graph before installing pointers, writing receipts or
     // touching the shelf. A locally generated receipt cannot supply a shard.
     let imported = match shards.directory {
         Some(bytes) => {
@@ -1354,58 +1869,59 @@ fn commit_verified_sysroot<D: Driver>(
         None => return Err(SysrootError::GlobalShard("missing directory for toolchain shards")),
     };
 
-    installed_keys.sort_unstable();
-    for (_, target) in &pointers {
-        if installed_keys.binary_search(target).is_err() {
-            return Err(SysrootError::GlobalShard("code pointer target is outside the sysroot bundle"));
-        }
-    }
-    for (ptr_key, tgt_key) in pointers {
-        lent.point(ReservedTag::Code.tag(), &ptr_key, &tgt_key)
-            .map_err(SysrootError::StorePut)?;
-        installed_keys.push(ptr_key);
-    }
-
+    closed.install_pointers(lent)?;
     for (receipt_key, receipt_bytes) in &segment_receipts {
         lent.put(receipt_key, Namespace::LOCAL, ReservedTag::Drive.tag(), receipt_bytes)
             .map_err(SysrootError::StorePut)?;
-        installed_keys.push(*receipt_key);
     }
 
-    if let Some(sha) = summary.verified_bundle_receipt {
-        let sha_key = bundle_sha256_key(&summary.header.digest);
+    if let (Some(sha_key), Some(sha)) = (bundle_receipt, summary.verified_bundle_receipt) {
         let mut sha_payload = [0u8; 64];
         sha_payload[0..32].copy_from_slice(&summary.header.digest.0);
         sha_payload[32..64].copy_from_slice(&sha);
         lent.put(&sha_key, Namespace::LOCAL, ReservedTag::Drive.tag(), &sha_payload)
             .map_err(SysrootError::StorePut)?;
-        installed_keys.push(sha_key);
-    }
-
-    if installed_keys.is_empty() && shelf_blobs.is_empty() {
-        return Err(SysrootError::EmptyBundle);
     }
 
     let mut shelf_files_installed = 0usize;
-    if let Some(dir) = shelf_dir
-        && !shelf_blobs.is_empty()
-    {
-        for (file_id, body) in shelf_blobs {
-            let name = format!("{}", blaze_hex::Hex(&file_id));
-            let dst = dir.join(name);
-            if !shelf_file_verified_on_disk(dir, toolchain, &file_id)? {
-                write_atomic_exclusive(&dst, body)?;
+    if let Some(dir) = shelf_dir.filter(|_| has_shelf) {
+        // The wire prioritizes the manifest. On disk it commits the shelf, so
+        // every pack rename must succeed and be durable before it can appear.
+        for (file_id, body) in shelf_packs {
+            if verified_pack_len(dir, file_id, &mut installed)?.is_none() {
+                write_atomic_exclusive(&dir.join(format!("{}", blaze_hex::Hex(&file_id))), body)?;
+                installed.insert(file_id, u64::try_from(body.len()).map_err(|why| SysrootError::IndexSize { what: "pack length", why })?);
             }
             shelf_files_installed += 1;
         }
+        if let Some((body, view)) = shelf_manifest {
+            if let Some(digest) = missing_manifest_pack(dir, toolchain, view, &mut installed)? {
+                return Err(SysrootError::ShelfInvalid { digest, what: "required pack missing" });
+            }
+            #[cfg(unix)]
+            if !installed.is_empty() {
+                sync_shelf(dir)?;
+            }
+            if let Some(bytes) = read_shelf_file(dir, toolchain.0, MOST_MANIFEST)? {
+                ToolchainView::open(&bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
+            } else {
+                write_atomic_exclusive(&dir.join(toolchain.hex().as_str()), body)?;
+            }
+            shelf_files_installed += 1;
+        }
+        #[cfg(unix)]
+        sync_shelf(dir)?;
         #[cfg(not(unix))]
         let _unused_link = v2_toolchain_link;
         #[cfg(unix)]
-        if let Some(link_path) = v2_toolchain_link
-            && !link_path.try_exists().map_err(|why| SysrootError::Io {
+        let needs_link = match v2_toolchain_link {
+            Some(link_path) => !link_path.try_exists().map_err(|why| SysrootError::Io {
                 action: "checking toolchain link", path: link_path.display().to_string(), why,
-            })?
-        {
+            })?,
+            None => false,
+        };
+        #[cfg(unix)]
+        if let (Some(link_path), true) = (v2_toolchain_link, needs_link) {
             if let Some(parent) = link_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|why| SysrootError::Io {
                     action: "creating toolchain link directory", path: parent.display().to_string(), why,
@@ -1426,18 +1942,14 @@ fn commit_verified_sysroot<D: Driver>(
         }
     }
 
-    if !installed_keys.is_empty() {
+    if !closed.is_empty() {
         // A sysroot stream cannot replace signed selections, even on a CAS miss.
-        if matches!(policy, ShardPolicy::Bundled) && let Some(directory) = imported {
+        if let (ShardPolicy::Bundled, Some(directory)) = (policy, imported) {
             directory.publish(lent).map_err(SysrootError::GlobalShard)?;
         }
-        installed_keys.sort_unstable();
-        installed_keys.dedup();
-        let _root = keep_toolchain(lent, toolchain, &installed_keys, &[])
-            .map_err(SysrootError::StoreRoot)?
-            .ok_or(SysrootError::GlobalShard("missing toolchain root for installed records"))?;
+        closed.publish_toolchain_root(lent, toolchain)?;
     }
-    if !installed_keys.is_empty() || lent.has_pending_roots() {
+    if !closed.is_empty() || lent.has_pending_roots() {
         policy.check()?;
         lent.commit().map_err(SysrootError::StoreCommit)?;
     }
@@ -1445,7 +1957,7 @@ fn commit_verified_sysroot<D: Driver>(
     Ok(FetchReport {
         imported_shards: if matches!(policy, ShardPolicy::Bundled) { shards.directory.map(global::transport_key) } else { None },
         header: summary.header,
-        records_installed: installed_keys.len(),
+        records_installed: closed.pin_count(),
         shelf_files_installed,
         wire_bytes: summary.wire_bytes,
         bytes_saved_via_range: summary.bytes_saved_via_range,
@@ -1515,7 +2027,7 @@ fn stage_sysroot_file(
         segments_fetched,
         segments_cached: 0,
         verified_bundle_receipt: Some(actual_sha),
-        cached_pin_keys: Vec::new(),
+        cached_segments: Vec::new(),
         batches,
     })
 }
@@ -1568,8 +2080,7 @@ fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
 }
 
 /// Plans missing segments against `lent` + `shelf_dir` using [`plan_missing_segment_ranges`],
-/// also collecting local `CasKey`s of every cached segment so they are pinned under
-/// `tool.<toolchain>` in the final atomic commit.
+/// preserving cached segment membership for bundle-wide verification at commit.
 #[cfg(any(feature = "fetch", test))]
 fn plan_missing_against_store<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
@@ -1577,37 +2088,32 @@ fn plan_missing_against_store<D: Driver>(
     shelf_dir: Option<&Path>,
     prefix: &BundlePrefix<SharedAlloc<'static>>,
     shared: SharedAlloc<'static>,
-) -> Result<(RangePullPlan<SharedAlloc<'static>>, std::vec::Vec<CasKey>), SysrootError> {
-    let mut cached_pin_keys = std::vec::Vec::new();
-    // The range planner accepts a boolean probe. Stop consulting the store at
-    // the first failed read and propagate that failure before issuing requests.
-    let mut failure = None;
+) -> Result<(RangePullPlan<SharedAlloc<'static>>, std::vec::Vec<SegmentMembers>), SysrootError> {
+    let mut cached_segments = std::vec::Vec::new();
+    // Resolve fallible probes before the planner's infallible lookup. The
+    // checked prefix assigns each entry its position in the directory.
+    let mut cached = GuardedVec::with_capacity_in(prefix.entries.len(), shared.into());
+    let mut verified = VerifiedPacks::new();
+    for (index, entry) in prefix.entries.as_slice().iter().enumerate() {
+        if usize::try_from(entry.index).map_err(|why| SysrootError::IndexSize { what: "segment index", why })? != index {
+            return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                what: "nonsequential bundle segment index", at: entry.wire_offset,
+            }));
+        }
+        let members = local_segment_cached_members(lent, toolchain, &entry.extent.id, shelf_dir, &mut verified)?;
+        cached.push(members.is_some());
+        if let Some(members) = members {
+            cached_segments.push(members);
+        }
+    }
     let plan = plan_missing_segment_ranges(
         prefix.entries.as_slice(),
-        |entry| {
-            if failure.is_some() {
-                return false;
-            }
-            match local_segment_cached_keys(lent, toolchain, &entry.extent.id, shelf_dir) {
-                Ok(Some(keys)) => {
-                    cached_pin_keys.extend_from_slice(&keys);
-                    true
-                }
-                Ok(None) => false,
-                Err(why) => {
-                    failure = Some(why);
-                    false
-                }
-            }
-        },
+        |entry| usize::try_from(entry.index).ok().and_then(|i| cached.as_slice().get(i)).copied().unwrap_or(false),
         RANGE_COALESCE_GAP_BYTES,
         shared,
     )
     .map_err(SysrootError::Bundle)?;
-    if let Some(why) = failure {
-        return Err(why);
-    }
-    Ok((plan, cached_pin_keys))
+    Ok((plan, cached_segments))
 }
 
 #[cfg(any(feature = "fetch", test))]
@@ -1692,7 +2198,7 @@ where
             segments_fetched,
             segments_cached: 0,
             verified_bundle_receipt: Some(actual_sha),
-            cached_pin_keys: Vec::new(),
+            cached_segments: Vec::new(),
             batches,
         })
     };
@@ -1708,14 +2214,13 @@ where
         RangeResponse::FullStream(stream) => return run_full_stream(stream),
         RangeResponse::Partial { bytes, etag, total_len } => (bytes, etag, total_len),
     };
-    let mut wire_bytes_fetched = probe_buf.len() as u64;
+    let tail_start = Cast::<usize, u64>::widen(probe_buf.len());
 
     // Validate the fixed header, coordinates, digest pin, and limits BEFORE any follow-up fetch!
     let probe_hdr = inspect_store_bundle(&probe_buf).map_err(SysrootError::Bundle)?;
     validate_bundle_header(&probe_hdr, Some(expect), StoreBundleLimits::DEFAULT).map_err(SysrootError::Bundle)?;
     let dir_end = bundle_prefix_len(&probe_hdr).map_err(SysrootError::Bundle)?;
-    if (probe_buf.len() as u64) < dir_end {
-        let tail_start = probe_buf.len() as u64;
+    if tail_start < dir_end {
         match fetch_range(tail_start, dir_end)? {
             RangeResponse::FullStream(stream) => return run_full_stream(stream),
             RangeResponse::Partial { bytes, etag, total_len } => {
@@ -1725,9 +2230,7 @@ where
                         detail: "BZEX01 bundle ETag changed or disappeared while fetching segment directory".to_owned(),
                     });
                 }
-                if let (Some(a), Some(b)) = (probe_total_len, total_len)
-                    && a != b
-                {
+                if matches!((probe_total_len, total_len), (Some(a), Some(b)) if a != b) {
                     return Err(SysrootError::Http {
                         url: url_label.to_owned(),
                         detail: "BZEX01 bundle total length changed while fetching segment directory".to_owned(),
@@ -1737,13 +2240,13 @@ where
                     probe_total_len = total_len;
                 }
                 let need = dir_end.saturating_sub(tail_start);
-                if (bytes.len() as u64) != need {
+                let received = Cast::<usize, u64>::widen(bytes.len());
+                if received != need {
                     return Err(SysrootError::Bundle(StoreBundleError::Malformed {
                         what: "bundle directory range response length mismatch",
-                        at: (probe_buf.len() + bytes.len()) as u64,
+                        at: tail_start.saturating_add(received),
                     }));
                 }
-                wire_bytes_fetched = wire_bytes_fetched.saturating_add(bytes.len() as u64);
                 probe_buf.extend_from_slice(&bytes);
             }
         }
@@ -1754,7 +2257,9 @@ where
     if prefix.header.segment_count == 0 {
         return Err(SysrootError::EmptyBundle);
     }
-    if probe_buf.len() as u64 > prefix.total_wire_bytes {
+    let probe_len = Cast::<usize, u64>::widen(probe_buf.len());
+    let mut wire_bytes_fetched = probe_len;
+    if probe_len > prefix.total_wire_bytes {
         return Err(SysrootError::Bundle(StoreBundleError::Malformed {
             what: "trailing bytes after final sysroot extent",
             at: prefix.total_wire_bytes,
@@ -1771,14 +2276,14 @@ where
         }));
     }
 
-    let (plan, cached_pin_keys) = plan_missing_against_store(lent, toolchain, shelf_dir, &prefix, shared)?;
+    let (plan, cached_segments) = plan_missing_against_store(lent, toolchain, shelf_dir, &prefix, shared)?;
 
     // The verified graph root already pins every raw extent. Only an additional
     // wire SHA-256 pin needs a receipt for a previously verified complete stream.
-    if let Some(sha) = expected_sha256
-        && (plan.missing_segments != 0 || !bundle_verified_receipt_matches(lent, toolchain, &prefix.header.digest, sha)?)
-    {
-        return run_full_stream(open_full()?);
+    if let Some(sha) = expected_sha256 {
+        if plan.missing_segments != 0 || !bundle_verified_receipt_matches(lent, toolchain, &prefix.header.digest, sha)? {
+            return run_full_stream(open_full()?);
+        }
     }
 
     on_range_plan(&prefix.header, &plan);
@@ -1791,7 +2296,7 @@ where
             segments_fetched: 0,
             segments_cached: plan.cached_segments,
             verified_bundle_receipt: None,
-            cached_pin_keys,
+            cached_segments,
             batches: Vec::new(),
         });
     }
@@ -1801,12 +2306,12 @@ where
             .map_err(|why| SysrootError::IndexSize { what: "missing segment count", why })?);
     for range in plan.ranges.as_slice() {
         let expected_len = range.byte_len();
-        let fetched_slice: std::vec::Vec<u8> = if range.end_offset <= probe_buf.len() as u64 {
+        let fetched_slice: std::vec::Vec<u8> = if range.end_offset <= probe_len {
             let start = usize::try_from(range.start_offset)
                 .map_err(|why| SysrootError::IndexSize { what: "probe range start", why })?;
             let end = usize::try_from(range.end_offset)
                 .map_err(|why| SysrootError::IndexSize { what: "probe range end", why })?;
-            probe_buf.get(start..end).ok_or(SysrootError::Bundle(StoreBundleError::Malformed {
+            probe_buf.get(start..end).ok_or_else(|| SysrootError::Bundle(StoreBundleError::Malformed {
                 what: "invalid segment range inside probe",
                 at: range.start_offset,
             }))?.to_vec()
@@ -1821,9 +2326,7 @@ where
                                 .to_owned(),
                         });
                     }
-                    if let Some(t) = total_len
-                        && t != prefix.total_wire_bytes
-                    {
+                    if let Some(t) = total_len.filter(|t| *t != prefix.total_wire_bytes) {
                         return Err(SysrootError::Http {
                             url: url_label.to_owned(),
                             detail: format!(
@@ -1832,7 +2335,8 @@ where
                             ),
                         });
                     }
-                    if bytes.len() as u64 != expected_len {
+                    let received = Cast::<usize, u64>::widen(bytes.len());
+                    if received != expected_len {
                         return Err(SysrootError::Http {
                             url: url_label.to_owned(),
                             detail: format!(
@@ -1844,7 +2348,7 @@ where
                             ),
                         });
                     }
-                    wire_bytes_fetched = wire_bytes_fetched.saturating_add(bytes.len() as u64);
+                    wire_bytes_fetched = wire_bytes_fetched.saturating_add(received);
                     bytes
                 }
             }
@@ -1853,7 +2357,7 @@ where
         for &seg_idx in range.segment_indices.as_slice() {
             let entry = prefix.entries.as_slice()[seg_idx];
             let relative = entry.wire_offset.checked_sub(range.start_offset)
-                .ok_or(SysrootError::Bundle(StoreBundleError::Malformed {
+                .ok_or_else(|| SysrootError::Bundle(StoreBundleError::Malformed {
                     what: "segment precedes its range",
                     at: entry.wire_offset,
                 }))?;
@@ -1885,7 +2389,7 @@ where
         segments_fetched: plan.missing_segments,
         segments_cached: plan.cached_segments,
         verified_bundle_receipt: None,
-        cached_pin_keys,
+        cached_segments,
         batches,
     })
 }
@@ -1991,8 +2495,8 @@ fn stage_sysroot_https<D: Driver>(
                     if !quiet && !announced_dir && progress.directory_ready {
                         announced_dir = true;
                         if let (Some(hdr), Some(total_wire)) = (decoder.header(), progress.total_wire_bytes) {
-                            let wire_mib = total_wire as f64 / (1024.0 * 1024.0);
-                            let raw_mib = hdr.total_raw_bytes as f64 / (1024.0 * 1024.0);
+                            let wire_mib = crate::metric(total_wire) / (1024.0 * 1024.0);
+                            let raw_mib = crate::metric(hdr.total_raw_bytes) / (1024.0 * 1024.0);
                             if let Err(out_err) = err_out.line(
                                 cx,
                                 format_args!(
@@ -2033,8 +2537,8 @@ fn stage_sysroot_https<D: Driver>(
         url,
         |hdr, plan| {
             if !quiet {
-                let fetch_mib = plan.range_fetch_bytes as f64 / (1024.0 * 1024.0);
-                let saved_mib = plan.bytes_saved_via_range as f64 / (1024.0 * 1024.0);
+                let fetch_mib = crate::metric(plan.range_fetch_bytes) / (1024.0 * 1024.0);
+                let saved_mib = crate::metric(plan.bytes_saved_via_range) / (1024.0 * 1024.0);
                 if let Err(out_err) = err_out.line(
                     cx,
                     format_args!(
@@ -2157,7 +2661,7 @@ fn stage_sysroot_https<D: Driver>(
                 };
                 match ev {
                     blaze_http::Event::Body { bytes, .. } => {
-                        if body.len().checked_add(bytes.len()).is_none_or(|n| n as u64 > declared_span) {
+                        if body.len().checked_add(bytes.len()).map_or(true, |n| Cast::<usize, u64>::widen(n) > declared_span) {
                             return Err(SysrootError::Http {
                                 url: url.to_owned(),
                                 detail: format!("HTTP 206 range body exceeded Content-Range span {declared_span} bytes"),
@@ -2176,7 +2680,7 @@ fn stage_sysroot_https<D: Driver>(
                     }
                 }
             }
-            if body.len() as u64 != declared_span {
+            if Cast::<usize, u64>::widen(body.len()) != declared_span {
                 return Err(SysrootError::Http {
                     url: url.to_owned(),
                     detail: format!(
@@ -2238,9 +2742,9 @@ pub(crate) fn run(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv = OwnVec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
+    let mut argv = GuardedVec::with_capacity_in(args.len(), erased.handle());
+    argv.extend_from_iter(args.each());
     let help = |command: &bstd::cli::CommandSpec<'_>, path: &[&str]| -> Result<Status, CliError> {
         let mut buf = blaze_own::String::new_in(frame);
         if let Err(fmt_err) = format_help_with_path_into(command, path, out.is_terminal(), &mut buf) {
@@ -2269,7 +2773,7 @@ pub(crate) fn run(
                 .subcommands
                 .iter()
                 .find(|sub| sub.name == "sysroot")
-                .expect("sysroot is in BLAZE_APP");
+                .ok_or(CliError::Usage("sysroot command is missing from BLAZE_APP"))?;
             return help(cmd.spec, path);
         }
         ["blaze", "sysroot", action] => *action,
@@ -2308,7 +2812,7 @@ pub(crate) fn run(
     let shard_error = |why| sysroot_err(SysrootError::RemoteShard(why));
     #[cfg(feature = "fetch")]
     let selection = if let Some(unit_list) = units {
-        let producers = crate::producers::table(host.build_id()?.as_bytes());
+        let producers = crate::producers::table(host.build_id()?.as_bytes()).map_err(|what| CliError::Text { what })?;
         let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
         Some(remote_shards::Selection::new(target.as_str(), crate::engine_seeds::tool_of(&tools), unit_list)
             .map_err(shard_error)?)
@@ -2324,11 +2828,11 @@ pub(crate) fn run(
             #[cfg(feature = "fetch")]
             let signed_output = if let Some(requested) = &selection {
                 let dir = crate::env_var(env, "BLAZE_SHARD_OUT")?
-                    .ok_or(CliError::Usage("signed shard pack requires BLAZE_SHARD_OUT"))?;
+                    .ok_or_else(|| CliError::Usage("signed shard pack requires BLAZE_SHARD_OUT"))?;
                 let key_path = crate::env_var(env, "BLAZE_SHARD_SIGNING_KEY_FILE")?
-                    .ok_or(CliError::Usage("signed shard pack requires BLAZE_SHARD_SIGNING_KEY_FILE"))?;
+                    .ok_or_else(|| CliError::Usage("signed shard pack requires BLAZE_SHARD_SIGNING_KEY_FILE"))?;
                 let expires = crate::env_var(env, "BLAZE_SHARD_EXPIRES")?
-                    .ok_or(CliError::Usage("signed shard pack requires BLAZE_SHARD_EXPIRES"))?
+                    .ok_or_else(|| CliError::Usage("signed shard pack requires BLAZE_SHARD_EXPIRES"))?
                     .parse::<u64>().map_err(|why| shard_error(blaze_fetch::shard_cas::RemoteShardError::Local(
                         format!("invalid BLAZE_SHARD_EXPIRES: {why}"),
                     )))?;
@@ -2396,7 +2900,7 @@ pub(crate) fn run(
                 Some(raw) => Some(parse_hex_32("--sha256", raw).map_err(sysroot_err)?),
                 None => None,
             };
-            let offline = crate::env_var(env, "BLAZE_OFFLINE")?.is_some_and(|raw| {
+            let offline = crate::env_var(env, "BLAZE_OFFLINE")?.map_or(false, |raw| {
                 let value = raw.trim();
                 value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
             });
@@ -2408,6 +2912,9 @@ pub(crate) fn run(
                     "signed shard fetch needs --digest or --sha256 to authenticate the HTTPS sysroot, or a trusted --file",
                 ));
             }
+            // Repair the old pins before a range hit or a full install can union
+            // them into the verified bundle's root.
+            prepare_warm_toolchain(&opened.lent, blaze_toolchain::PINNED, target, cx, err, heap)?;
             let quiet = parsed.flag("quiet");
             let workers = host.cores().get().clamp(1, MAX_DECODE_WORKERS);
 
@@ -2471,18 +2978,21 @@ pub(crate) fn run(
                     (stream(), Some(Err(RemoteShardError::Miss(RemoteShardMiss::Offline))))
                 } else {
                     let base = crate::env_var(env, "BLAZE_SHARD_ORIGIN")?
-                        .ok_or(CliError::Usage("signed shard fetch requires BLAZE_SHARD_ORIGIN"))?;
+                        .ok_or_else(|| CliError::Usage("signed shard fetch requires BLAZE_SHARD_ORIGIN"))?;
                     let keys = crate::env_var(env, "BLAZE_SHARD_PUBLIC_KEYS")?
-                        .ok_or(CliError::Usage("signed shard fetch requires BLAZE_SHARD_PUBLIC_KEYS"))?;
-                    let pins = keys.split(',').map(|key| parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key))
-                        .collect::<Result<Vec<_>, _>>().map_err(sysroot_err)?;
+                        .ok_or_else(|| CliError::Usage("signed shard fetch requires BLAZE_SHARD_PUBLIC_KEYS"))?;
+                    let mut pins = GuardedVec::new_in(erased.handle());
+                    for key in keys.split(',') {
+                        pins.push(parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key).map_err(sysroot_err)?);
+                    }
+                    let pins = pins.as_slice();
                     // Only immutable request inputs cross the thread boundary.
                     // The command retains the store while both streams run.
                     let now = clock.wall().secs();
                     std::thread::scope(|scope| {
                         let worker = scope.spawn(move || {
                             let mut client = ShardHttp::new(base, heap, DEFAULT_IN_FLIGHT)?;
-                            remote_shards::download(&missing, requested, &pins, now, |wave| client.get(wave))
+                            remote_shards::download(&missing, requested, pins, now, |wave| client.get(wave))
                         });
                         let stage = stream();
                         let result = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -2490,18 +3000,28 @@ pub(crate) fn run(
                     })
                 };
                 let batch = match result {
-                    None => None,
-                    Some(Ok(download)) => Some(remote_shards::verify(&opened.lent, requested, frame, download)
-                        .map_err(shard_error)?),
+                    None => Ok(None),
+                    Some(Ok(download)) => remote_shards::verify(&opened.lent, requested, frame, download)
+                        .map(Some).map_err(shard_error),
                     Some(Err(RemoteShardError::Miss(why))) => {
-                        if !quiet {
-                            err.line(cx, format_args!("shard cache miss ({why:?}), leaving missing units for local compilation"))?;
+                        if quiet {
+                            Ok(None)
+                        } else {
+                            err.line(cx, format_args!("shard cache miss ({why:?}), leaving missing units for local compilation"))
+                                .map(|()| None).map_err(CliError::Out)
                         }
-                        None
                     }
-                    Some(Err(why)) => return Err(shard_error(why)),
+                    Some(Err(why)) => Err(shard_error(why)),
                 };
-                (stage?, batch)
+                match (stage, batch) {
+                    (Ok(stage), Ok(batch)) => (stage, batch),
+                    (Err(why), Ok(_)) => return Err(why),
+                    (Ok(_), Err(why)) => return Err(why),
+                    (Err(stream_error), Err(why)) => {
+                        bstd::error::ignored(stream_error, SysrootIgnore::SupersededStreamError);
+                        return Err(why);
+                    }
+                }
             } else {
                 (stream()?, None)
             };
@@ -2604,7 +3124,7 @@ mod signed_shard_tests {
             .expect("open simulated shard store")
     }
 
-    fn fixture(test: impl FnOnce(&Frame, Home, Selection, Ed25519SigningKey, Objects)) {
+    fn fixture(expiry: u64, test: impl FnOnce(&Frame, Home, Selection, Ed25519SigningKey, Objects)) {
         let io = Io::simulated(SimWorld::new(2204, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
@@ -2616,13 +3136,13 @@ mod signed_shard_tests {
         assert!(src.get(&CasKey(generation)).expect("read generation").is_some());
         let wanted = selection(TARGET, TOOL, b"std");
         let signer = Ed25519SigningKey::from_seed(&[17; 32]);
-        let objects = export_signed_shard_bundle(&src, &wanted, &signer, 500, cx.frame()).expect("sign source");
+        let objects = export_signed_shard_bundle(&src, &wanted, &signer, expiry, cx.frame()).expect("sign source");
         test(cx.frame(), dst, wanted, signer, objects);
     }
 
     fn serve(objects: &Objects, requests: &[Request]) -> Result<Vec<Vec<u8>>, Error> {
         requests.iter().map(|request| {
-            objects.get(&request.path).cloned().ok_or(Error::Miss(Miss::NotFound))
+            objects.get(&request.path).cloned().ok_or_else(|| Error::Miss(Miss::NotFound))
         }).collect()
     }
 
@@ -2634,8 +3154,110 @@ mod signed_shard_tests {
     }
 
     #[test]
+    fn bundled_std_checks_both_install_layouts_and_authenticates_before_use() {
+        fixture(u64::MAX, |_, _, _, signer, objects| {
+            let root = std::env::temp_dir().join(format!("blaze-std-layout-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let bin = root.join("bin");
+            let mut paths = super::StdPaths::new(Some(&root), &bin.join("blaze"), TARGET, TOOL.0).unwrap();
+            let name = format!("std-{}-{TARGET}-{}.bzex01", Hex(&TOOL.0.0), blaze_toolchain::PINNED.hex().as_str());
+            assert_eq!(paths.local, Some(root.join("toolchain").join(&name)));
+            let relative = format!("share/blaze/{name}");
+            assert_eq!(paths.bundled, vec![root.join(&relative), bin.join(&relative)]);
+            paths.pins = Some(Hex(signer.public_key()).to_string());
+            let envelope = &objects[&format!("{relative}.signed")];
+            assert!(!objects.contains_key(&relative));
+            assert!(!objects.contains_key(&format!("{relative}.sig")));
+            let (raw, trailer) = envelope.split_at(envelope.len().checked_sub(72).expect("signed std trailer"));
+            for path in &paths.bundled {
+                let signed = path.with_extension("bzex01.signed");
+                super::write_atomic_exclusive(path, raw).unwrap();
+                let Err(error) = paths.load() else { panic!("loaded unsigned bundled std shard") };
+                bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+                std::fs::remove_file(path).unwrap();
+                super::write_atomic_exclusive(&signed, envelope).unwrap();
+                let image = paths.load().unwrap().unwrap();
+                assert!(image.bundled);
+                assert_eq!(image.expires, Some(u64::MAX));
+                assert_eq!(image.mapping.bytes(), envelope.as_slice());
+                drop(image);
+                std::fs::remove_file(signed).unwrap();
+            }
+            let local = paths.local.as_ref().unwrap();
+            let legacy = local.with_extension("bzex01.sig");
+            super::write_atomic_exclusive(&legacy, trailer).unwrap();
+            let Err(error) = paths.persist(&[(TOOL.0, TOOL.0, b"local")]) else {
+                panic!("published over a signature without an image")
+            };
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+            assert!(!local.try_exists().unwrap());
+            super::write_atomic_exclusive(local, raw).unwrap();
+            let Err(error) = paths.load() else { panic!("accepted detached std installation as unsigned") };
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+            std::fs::remove_file(legacy).unwrap();
+            let signed = local.with_extension("bzex01.signed");
+            super::write_atomic_exclusive(&signed, envelope).unwrap();
+            assert_eq!(paths.load().unwrap().unwrap().expires, Some(u64::MAX));
+
+            // Even with a valid unsigned local shard present, fail closed on a
+            // corrupt image, forged signature, missing trailer or short envelope.
+            let mut corrupt = envelope.clone();
+            corrupt[raw.len() - 1] ^= 1;
+            let mut forged = envelope.clone();
+            *forged.last_mut().unwrap() ^= 1;
+            for bad in [corrupt.as_slice(), forged.as_slice(), raw, &trailer[..71]] {
+                super::write_atomic_exclusive(&signed, bad).unwrap();
+                let Err(error) = paths.load() else { panic!("loaded a damaged signed std shard") };
+                bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+                let Err(error) = paths.persist(&[(TOOL.0, TOOL.0, b"local")]) else {
+                    panic!("published over a damaged signed std shard")
+                };
+                bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn signed_std_replacement_keeps_each_reader_on_one_generation() {
+        let root = std::env::temp_dir().join(format!("blaze-signed-std-race-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let signer = Ed25519SigningKey::from_seed(&[13; 32]);
+        let mut paths = super::StdPaths::new(None, &root.join("bin/blaze"), TARGET, TOOL.0).unwrap();
+        paths.pins = Some(Hex(signer.public_key()).to_string());
+        let id = ContentId([4; 32]);
+        let artifact = |value: u8| {
+            super::StdPaths::signed_artifact(
+                TARGET, TOOL.0, &[(id, ContentId([value; 32]), &[value; 128])],
+                &signer, u64::MAX - u64::from(value),
+            ).unwrap()
+        };
+        let (name, old) = artifact(1);
+        let (replacement, new) = artifact(2);
+        assert_eq!(replacement, name);
+        let path = root.join(name);
+        let assert_generation = |image: &super::StdImage, value: u8| {
+            let (generation, range) = image.index.lookup(id).unwrap();
+            assert_eq!(generation, ContentId([value; 32]));
+            assert_eq!(&image.mapping.bytes()[range], &[value; 128]);
+            assert_eq!(image.expires, Some(u64::MAX - u64::from(value)));
+        };
+        super::write_atomic_exclusive(&path, &old).unwrap();
+        let held = paths.load().unwrap().unwrap();
+        super::publish_file(&path, &new, |part, dst| {
+            // The full successor is synced but still invisible to discovery.
+            assert_generation(&paths.load().unwrap().unwrap(), 1);
+            std::fs::rename(part, dst)
+        }).unwrap();
+        assert_generation(&paths.load().unwrap().unwrap(), 2);
+        assert_generation(&held, 1);
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn signed_shard_survives_reopen_and_reexports_identically() {
-        fixture(|frame, home, wanted, signer, objects| {
+        fixture(500, |frame, home, wanted, signer, objects| {
             let dst = open(&home, 2);
             let pins = [*signer.public_key()];
             let prepared = prewarm(&dst, &wanted, &pins, 499, frame, |batch| serve(&objects, batch))
@@ -2649,7 +3271,7 @@ mod signed_shard_tests {
             let key = CasKey(ContentId(data.bytes.try_into().expect("one pinned extent")));
             let extent = reopened.get_extent(key).expect("mapped lookup").expect("published extent");
             assert_eq!(extent.spec.family, ExtentFamily::PrivShard);
-            assert!(extent.file_offset.is_multiple_of(STORE_EXTENT_ALIGNMENT));
+            assert!(extent.file_offset % STORE_EXTENT_ALIGNMENT == 0);
             assert!(extent.verify_bytes());
             let again = reopened.get_extent(key).expect("repeat lookup").expect("still mounted");
             assert!(core::ptr::eq(extent.bytes, again.bytes));
@@ -2662,7 +3284,7 @@ mod signed_shard_tests {
 
     #[test]
     fn signed_shard_refusals_and_misses_leave_store_empty() {
-        fixture(|frame, home, wanted, signer, objects| {
+        fixture(500, |frame, home, wanted, signer, objects| {
             let dst = open(&home, 2);
             let pins = [*signer.public_key()];
             let reject = |request: &Selection, trusted: &[[u8; 32]], now, replies: &Objects| {
@@ -2672,7 +3294,7 @@ mod signed_shard_tests {
             };
             reject(&wanted, &[[3; 32]], 499, &objects);
             reject(&wanted, &pins, 500, &objects);
-            let (path, bundle) = objects.iter().find(|(_, bytes)| bytes.starts_with(b"BZSC01")).expect("manifest");
+            let (path, bundle) = objects.iter().find(|(path, _)| path.starts_with("shard/v1/manifests/")).expect("manifest");
             let mut forged = Some(bundle.clone());
             *forged.as_mut().expect("response").last_mut().expect("signature") ^= 1;
             let signature_error = prewarm(&dst, &wanted, &pins, 499, frame, |batch| {
@@ -2765,10 +3387,10 @@ mod tests {
     use bstd::test::BUDGET;
 
     use super::{
-        Alloc, CasKey, CommitSummary, ContentId, HomeRoot, OwnVec, ParsedContentRange, RangeResponse,
+        Alloc, CasKey, ClosedBundle, CommitSummary, ContentId, HomeRoot, OwnVec, ParsedContentRange, RangeResponse,
         RecordRef, RootName, SHARD_DIRECTORY_TAG, ShardPolicy, StoreBundleLimits, StoreBundleMeta,
-        SysrootError, TargetTriple, ToolchainId, ToolchainView, bundle_prefix_len, commit_verified_sysroot,
-        default_sysroot_url, fetch_sysroot_with_range_probe, global, inspect_store_bundle, keep_toolchain,
+        SegmentMembers, SysrootError, TargetTriple, ToolchainId, ToolchainView, bundle_prefix_len, commit_verified_sysroot,
+        default_sysroot_url, fetch_sysroot_with_range_probe, global, inspect_store_bundle,
         pack_store_bundle, pack_sysroot_from_lent, parse_bundle_prefix_checked, parse_content_range,
         parse_hex_32, plan_missing_against_store, seal_segment, stage_sysroot_file,
     };
@@ -2839,9 +3461,25 @@ mod tests {
         let fs = io.need_fs().expect("fs");
         let target = TargetTriple::Aarch64AppleDarwin;
 
-        // Build a real pinned toolchain manifest on a temp shelf directory.
-        let manifest_bytes = blaze_toolchain::record::write(&[], &[], alloc).expect("toolchain manifest");
-        let tc = ToolchainView::id_of_bytes(&manifest_bytes);
+        // A manifest in the startup segment requires a pack in a later segment.
+        use blaze_fetch::pack::{Builder, Kind, Limits as PackLimits};
+        use blaze_toolchain::record::{CrateIn, Role};
+        let limits = PackLimits { most_files: 8, most_bytes: 1 << 16, most_path: 128 };
+        let mut builder = Builder::new(Kind::Tree, [7; 32], limits, 0, alloc).expect("pack builder");
+        builder.file("core/src/lib.rs", blaze_fetch::Mode::File, b"pub fn f() {}").expect("source");
+        let pack = builder.finish().expect("source pack");
+        let pack_id = blaze_toolchain::shelf::pack_digest(&pack).expect("pack digest");
+        let pack_name = format!("{}", blaze_hex::Hex(&pack_id));
+        let crates = [CrateIn {
+            name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core",
+            role: Role::Core, pack_kind: 3, pack_len: u64::try_from(pack.len()).expect("pack size"), pack: pack_id,
+        }];
+        let manifest = crate::guarded::guard(
+            blaze_toolchain::record::write(&crates, &[], alloc).expect("toolchain manifest"),
+            alloc,
+        );
+        let manifest_bytes = manifest.0.as_slice();
+        let tc = ToolchainView::id_of_bytes(manifest_bytes);
         let tmp_base = std::env::temp_dir().join(format!("blaze-sysroot-test-{}", std::process::id()));
         let src_shelf = tmp_base.join("src-shelf");
         let dst_shelf = tmp_base.join("dst-shelf");
@@ -2850,7 +3488,8 @@ mod tests {
             std::fs::remove_dir_all(&tmp_base).expect("clear previous test directory");
         }
         std::fs::create_dir_all(&src_shelf).expect("mkdir src_shelf");
-        std::fs::write(src_shelf.join(tc.hex().as_str()), &manifest_bytes).expect("write manifest");
+        std::fs::write(src_shelf.join(&pack_name), pack.as_slice()).expect("write source pack");
+        std::fs::write(src_shelf.join(tc.hex().as_str()), manifest_bytes).expect("write manifest");
 
         // 1. Populate source store with CAS records + a Code pointer pinned under `tool.<tc>`.
         let src_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/sysroot-src"))).expect("src home");
@@ -2873,12 +3512,24 @@ mod tests {
 
         src_lent.put(&k_span, Namespace::LOCAL, SpanTable::TAG, &spans).expect("put span");
         src_lent.put(&k_code, Namespace::LOCAL, ReservedTag::Code.tag(), &code_payload).expect("put code");
-        src_lent.point(ReservedTag::Code.tag(), &k_code_ptr, &k_code).expect("point code");
         src_lent.put(&k_code_rec, Namespace::LOCAL, CodeRecord::TAG, &code_payload).expect("put code record");
         src_lent.put(&k_drive, Namespace::LOCAL, ReservedTag::Drive.tag(), &drive_payload).expect("put drive");
         let (generation, directory) = global::seed_toolchain(&src_lent);
-        keep_toolchain(&src_lent, tc, &[k_span, k_code, k_code_ptr, k_code_rec, k_drive, CasKey(generation)], &[])
-            .expect("pin toolchain");
+        let source = SegmentMembers {
+            records: std::vec![
+                (k_span, SpanTable::TAG),
+                (k_code, ReservedTag::Code.tag()),
+                (k_code_rec, CodeRecord::TAG),
+                (k_drive, ReservedTag::Drive.tag()),
+                (CasKey(generation), ReservedTag::Drive.tag()),
+            ],
+            pointers: std::vec![(k_code_ptr, k_code)],
+            shelf_ids: Vec::new(),
+            receipt: None,
+        };
+        let closed = ClosedBundle::verify(&[], &[source], None).expect("closed source bundle");
+        closed.install_pointers(&src_lent).expect("point code");
+        closed.publish_toolchain_root(&src_lent, tc).expect("pin toolchain");
         src_lent.commit().expect("commit src");
 
         // 2. Pack into a real `.bzex01` bundle file on disk (records + pointer + shelf manifest).
@@ -2893,7 +3544,7 @@ mod tests {
             alloc,
         )
         .expect("pack_sysroot_from_lent");
-        assert_eq!(packed.shelf_files, 1);
+        assert_eq!(packed.shelf_files, 2);
         assert!(packed.record_count >= 5);
         assert!(packed.summary.segment_count >= 1);
         let bundle_sha256 = blaze_sha256::digest(&std::fs::read(&bundle_path).expect("read bundle"));
@@ -2914,7 +3565,8 @@ mod tests {
             heap,
         ).and_then(|stage| commit_verified_sysroot(&dst_lent, tc, Some(&dst_shelf), None, &stage, ShardPolicy::Bundled))
         .expect("stage_sysroot_file");
-        assert_eq!(fetched.shelf_files_installed, 1);
+        assert_eq!(fetched.shelf_files_installed, 2);
+        assert_eq!(std::fs::read(dst_shelf.join(&pack_name)).expect("installed pack"), pack.as_slice());
         assert_eq!(fetched.header.startup_segments, 1);
         assert!(fetched.header.segment_count > fetched.header.startup_segments);
         assert_eq!(fetched.header.digest, packed.summary.digest);
@@ -2925,25 +3577,39 @@ mod tests {
         assert_eq!(dst_lent.get(&k_code).expect("get code").expect("code present").bytes, code_payload.as_slice());
         assert_eq!(dst_lent.pointed(ReservedTag::Code.tag(), &k_code_ptr).expect("pointed"), Some(k_code));
         assert_eq!(dst_lent.get(&k_drive).expect("get drive").expect("drive present").bytes, drive_payload.as_slice());
-        assert_eq!(std::fs::read(dst_shelf.join(tc.hex().as_str())).expect("installed manifest"), manifest_bytes.as_slice());
+        assert_eq!(std::fs::read(dst_shelf.join(tc.hex().as_str())).expect("installed manifest"), manifest_bytes);
 
         // The range path can have no decoded batches at all. It must still
         // identify and check the directory in the cached segment receipts.
         let wire = std::fs::read(&bundle_path).expect("read bundle for range plan");
         let prefix = parse_bundle_prefix_checked(&wire, None, StoreBundleLimits::DEFAULT, heap.shared())
             .expect("verified bundle prefix");
-        let (plan, keys) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
+        let (plan, cached_segments) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
             .expect("cached plan");
         assert_eq!(plan.missing_segments, 0);
-        let cached = commit_verified_sysroot(
-            &dst_lent, tc, Some(&dst_shelf), None,
-            &CommitSummary {
-                header: prefix.header, wire_bytes: 0, bytes_saved_via_range: plan.bytes_saved_via_range,
-                segments_fetched: 0, segments_cached: plan.cached_segments,
-                verified_bundle_receipt: None, cached_pin_keys: keys, batches: Vec::new(),
-            },
-            ShardPolicy::Bundled,
-        ).expect("reuse cached directory");
+        let cached_summary = CommitSummary {
+            header: prefix.header, wire_bytes: 0, bytes_saved_via_range: plan.bytes_saved_via_range,
+            segments_fetched: 0, segments_cached: plan.cached_segments,
+            verified_bundle_receipt: None, cached_segments, batches: Vec::new(),
+        };
+        // A manifest alone cannot prove its pack still exists, even when the
+        // pack disappears after the planner has accepted all the receipts.
+        let cached_pack = dst_shelf.join(&pack_name);
+        std::fs::remove_file(&cached_pack).expect("remove cached pack");
+        let (incomplete, _) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
+            .expect("replan without pack");
+        assert!(incomplete.missing_segments >= 2, "both startup manifest and source pack must be fetched");
+        let reuse = || {
+            commit_verified_sysroot(&dst_lent, tc, Some(&dst_shelf), None, &cached_summary, ShardPolicy::Bundled)
+        };
+        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        std::fs::write(&cached_pack, b"corrupt").expect("corrupt cached pack");
+        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        std::fs::File::create(&cached_pack).expect("create oversized pack")
+            .set_len(super::MOST_PACK + 1).expect("extend sparse pack");
+        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        std::fs::write(&cached_pack, pack.as_slice()).expect("restore cached pack");
+        let cached = reuse().expect("reuse cached directory");
         assert_eq!(cached.imported_shards, fetched.imported_shards);
         global::assert_toolchain_hit(&dst_lent, heap);
 
@@ -3018,6 +3684,17 @@ mod tests {
         assert!(bad_lent.get(&k_span).expect("probe span").is_none());
         assert!(!bad_shelf.try_exists().expect("inspect rejected shelf"));
 
+        // A later pack failure must not expose the earlier startup manifest.
+        std::fs::create_dir_all(&bad_shelf).expect("mkdir bad shelf");
+        std::fs::write(bad_shelf.join(&pack_name), b"corrupt pack").expect("damage local pack");
+        let stage = stage_sysroot_file(
+            tc, target, "release", Some(packed.summary.digest), Some(bundle_sha256), &bundle_path, 2, heap,
+        ).expect("stage valid bundle");
+        let failure = commit_verified_sysroot(&bad_lent, tc, Some(&bad_shelf), None, &stage, ShardPolicy::Bundled)
+            .expect_err("corrupt pack must block publication");
+        assert!(matches!(failure, SysrootError::ShelfInvalid { digest, .. } if digest == pack_id));
+        assert!(!bad_shelf.join(tc.hex().as_str()).try_exists().expect("inspect manifest"));
+
         // Valid BLPS and BZEX01 digests cannot rescue a missing generation
         // or modified shard. Re-seal each invalid graph and pin its real digest.
         let pin = tc.hex();
@@ -3049,15 +3726,231 @@ mod tests {
             let mut bundle = OwnVec::new_in(alloc);
             let summary = pack_store_bundle(meta, &[segment.as_slice()], &mut bundle, alloc).expect("pack invalid graph");
             std::fs::write(&bad_path, bundle.as_slice()).expect("write invalid graph");
-            let error = stage_sysroot_file(
+            match stage_sysroot_file(
                 tc, target, "release", Some(summary.digest), None, &bad_path, 2, heap,
-            ).and_then(|stage| commit_verified_sysroot(&rejected, tc, None, None, &stage, ShardPolicy::Bundled)).expect_err("reject invalid shard graph");
-            assert!(matches!(error, SysrootError::GlobalShard(_)), "{error}");
+            ).and_then(|stage| commit_verified_sysroot(&rejected, tc, None, None, &stage, ShardPolicy::Bundled)) {
+                Err(SysrootError::GlobalShard(_)) => {}
+                Err(error) => panic!("unexpected shard graph failure: {error}"),
+                Ok(_) => panic!("accepted invalid shard graph"),
+            }
             assert!(rejected.roots().is_empty());
             assert!(!rejected.has_pending_roots());
         }
 
         std::fs::remove_dir_all(&tmp_base).expect("remove test directory");
+    }
+
+    #[track_caller]
+    fn expect_global_shard<T>(result: Result<T, SysrootError>, expected: &str) {
+        match result {
+            Err(SysrootError::GlobalShard(message)) => assert_eq!(message, expected),
+            Err(error) => panic!("unexpected sysroot error: {error}"),
+            Ok(_) => panic!("expected global shard error: {expected}"),
+        }
+    }
+
+    #[test]
+    fn closed_bundle_checks_pointer_names_and_targets_across_every_cache_split() {
+        let code = CasKey(ContentId([1; 32]));
+        let name = CasKey(ContentId([2; 32]));
+        let receipt = CasKey(ContentId([3; 32]));
+        let bundle = CasKey(ContentId([4; 32]));
+        let non_code = CasKey(ContentId([5; 32]));
+        let segment = |target| SegmentMembers {
+            records: std::vec![(code, ReservedTag::Code.tag()), (non_code, SpanTable::TAG)],
+            pointers: std::vec![(name, target)],
+            shelf_ids: Vec::new(),
+            receipt: Some(receipt),
+        };
+        let duplicate = [segment(code), segment(code)];
+        for split in 0..=duplicate.len() {
+            let (cached, fresh) = duplicate.split_at(split);
+            expect_global_shard(
+                ClosedBundle::verify(cached, fresh, None),
+                "duplicate sysroot code pointer",
+            );
+        }
+        let mut collision = segment(code);
+        collision.records.push((name, ReservedTag::Code.tag()));
+        expect_global_shard(
+            ClosedBundle::verify(&[], &[collision], None),
+            "duplicate sysroot code pointer",
+        );
+        for target in [receipt, bundle, name, non_code] {
+            let segments = [segment(target)];
+            for split in 0..=segments.len() {
+                let (cached, fresh) = segments.split_at(split);
+                expect_global_shard(
+                    ClosedBundle::verify(cached, fresh, Some(bundle)),
+                    "code pointer target is outside the sysroot bundle",
+                );
+            }
+        }
+        for colliding in [receipt, bundle] {
+            let mut rec_collision = segment(code);
+            rec_collision.records.push((colliding, ReservedTag::Drive.tag()));
+            expect_global_shard(
+                ClosedBundle::verify(&[], &[rec_collision], Some(bundle)),
+                "sysroot receipt key collides with bundle record or pointer",
+            );
+            let ptr_collision = SegmentMembers {
+                records: std::vec![(code, ReservedTag::Code.tag())],
+                pointers: std::vec![(colliding, code)],
+                shelf_ids: Vec::new(),
+                receipt: Some(receipt),
+            };
+            expect_global_shard(
+                ClosedBundle::verify(&[], &[ptr_collision], Some(bundle)),
+                "sysroot receipt key collides with bundle record or pointer",
+            );
+        }
+        let closed = ClosedBundle::verify(&[segment(code)], &[], Some(bundle)).expect("closed");
+        assert_eq!(closed.pin_count(), 5);
+    }
+
+    #[test]
+    fn sysroot_pointer_closure_is_independent_of_range_cache() {
+        use super::{Lent, PTR_RECORD_MAGIC, StoreAlloc, pointer_record_key, segment_membership_key};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let io = Io::simulated(SimWorld::new(2042, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let open = |path: &str, nonce| {
+            Home::of(&cx, &fs, Some(HomeRoot::UserHome(path))).expect("home")
+                .open_store(&Settings::default(), Facts { boot: Some(1), nonce }, alloc).expect("store")
+        };
+        let tc = ToolchainId([0x43; 32]);
+        let pin = tc.hex();
+        let target = TargetTriple::Aarch64AppleDarwin;
+        let meta = StoreBundleMeta {
+            namespace: Namespace::PUBLIC, toolchain: pin.as_str(), target: target.as_str(), cfg: "release",
+        };
+        let seal = |records: &[(RecordRef, &[u8])]| {
+            let mut raw = std::vec::Vec::new_in(alloc);
+            seal_segment(Namespace::PUBLIC, records, &mut raw).expect("seal segment");
+            raw
+        };
+        let pack = |segments: &[&[u8]]| {
+            let mut wire = OwnVec::new_in(alloc);
+            pack_store_bundle(meta, segments, &mut wire, alloc).expect("pack bundle");
+            wire
+        };
+        let pointer = |name: ContentId, dest: ContentId| {
+            let mut payload = [0u8; 70];
+            payload[..6].copy_from_slice(&PTR_RECORD_MAGIC);
+            payload[6..38].copy_from_slice(&name.0);
+            payload[38..].copy_from_slice(&dest.0);
+            (RecordRef { key: pointer_record_key(&name.0), tag: ReservedTag::Drive.tag() }, payload)
+        };
+        let code = ContentId::of("sysroot code", b"body");
+        let name = ContentId::of("sysroot pointer", b"entry");
+        let (record, payload) = pointer(name, code);
+        let seg0 = seal(&[(RecordRef { key: code, tag: ReservedTag::Code.tag() }, b"body")]);
+        let span_key = ContentId::of("sysroot metadata", b"span");
+        let seg1 = seal(&[
+            (record, &payload),
+            (RecordRef { key: span_key, tag: SpanTable::TAG }, b"span"),
+        ]);
+        let other_key = ContentId::of("sysroot metadata", b"other");
+        let seg2 = seal(&[
+            (RecordRef { key: other_key, tag: SpanTable::TAG }, b"other"),
+        ]);
+
+        type Store = Lent<bstd::io::LentDriver, StoreAlloc>;
+        let pull = |lent: &Store, segments: &[&[u8]], cached: u32| {
+            let wire = pack(segments);
+            let bytes = wire.as_slice();
+            let header = inspect_store_bundle(bytes).expect("header");
+            let prefix_len = bundle_prefix_len(&header).expect("prefix length");
+            let mut probed = false;
+            let stage = fetch_sysroot_with_range_probe(
+                lent, tc, target, "release", Some(header.digest), None, None, 2, shared,
+                "https://example.test/closure.bzex01",
+                |_, _| probed = true,
+                |start, end| {
+                    let end = if start == 0 { end.min(prefix_len) } else { end };
+                    let start = usize::try_from(start).expect("range start");
+                    let end = usize::try_from(end).expect("range end");
+                    Ok(RangeResponse::Partial {
+                        bytes: bytes[start..end].to_vec(),
+                        etag: None,
+                        total_len: Some(u64::try_from(bytes.len()).expect("wire length")),
+                    })
+                },
+                || Ok(bytes.to_vec()),
+                |body, decoder, sha256, on_raw| {
+                    sha256.update(&body);
+                    decoder.feed_raw_segments(&body, &mut *on_raw).map_err(SysrootError::Bundle)?;
+                    Ok(())
+                },
+            ).expect("verified transfer");
+            assert_eq!(probed, cached != 0);
+            assert_eq!(stage.segments_cached, cached);
+            assert_eq!(stage.segments_fetched, header.segment_count - cached);
+            commit_verified_sysroot(lent, tc, None, None, &stage, ShardPolicy::Bundled)
+        };
+        let reject = |lent: &Store, segments: &[&[u8]], cached| {
+            let generation = lent.generation();
+            let roots = lent.roots();
+            let pending = lent.has_pending_roots();
+            let puts = lent.counts().puts;
+            let commits = lent.counts().commits;
+            expect_global_shard(
+                pull(lent, segments, cached),
+                "code pointer target is outside the sysroot bundle",
+            );
+            assert_eq!(lent.generation(), generation);
+            assert_eq!(lent.roots(), roots);
+            assert_eq!(lent.has_pending_roots(), pending);
+            assert_eq!(lent.counts().puts, puts);
+            assert_eq!(lent.counts().commits, commits);
+        };
+
+        let complete = [seg0.as_slice(), seg1.as_slice()];
+        let warm = open("/closure-warm", 501);
+        pull(&warm, &complete, 0).expect("cold install");
+        pull(&warm, &complete, 2).expect("fully cached install");
+        let partial = open("/closure-partial", 502);
+        pull(&partial, &[&seg0], 0).expect("cache code");
+        pull(&partial, &complete, 1).expect("fresh pointer to cached code");
+        let repacked = seal(&[
+            (RecordRef { key: code, tag: ReservedTag::Code.tag() }, b"body"),
+            (RecordRef { key: ContentId::of("sysroot metadata", b"new"), tag: SpanTable::TAG }, b"new"),
+        ]);
+        pull(&partial, &[&seg1, &repacked], 1).expect("cached pointer to freshly supplied code");
+        for lent in [&warm, &partial] {
+            assert_eq!(lent.pointed(ReservedTag::Code.tag(), &CasKey(name)).expect("pointer"), Some(CasKey(code)));
+        }
+
+        reject(&open("/closure-missing", 503), &[&seg1], 0);
+        reject(&warm, &[&seg1], 1);
+        reject(&warm, &[&seg1, &seg2], 1);
+        assert!(warm.get(&CasKey(other_key)).expect("rejected seg2 record").is_none());
+        let other = open("/closure-other", 504);
+        pull(&other, &[&seg0, &seg2], 0).expect("cache code and unrelated segment");
+        assert!(other.get(&CasKey(code)).expect("local code").is_some());
+        reject(&other, &[&seg1, &seg2], 1);
+
+        // Keep the original edge closed so only the extra edge can cause rejection.
+        let wire = pack(&[&seg1]);
+        let prefix = parse_bundle_prefix_checked(wire.as_slice(), None, StoreBundleLimits::DEFAULT, shared)
+            .expect("pointer segment prefix");
+        let receipt = segment_membership_key(&prefix.entries.as_slice()[0].extent.id);
+        assert_eq!(warm.tag_of(&receipt).expect("receipt"), Some(ReservedTag::Drive.tag()));
+        for (dest, path, nonce) in [
+            (receipt.0, "/closure-receipt", 505),
+            (name, "/closure-name", 506),
+            (span_key, "/closure-noncode", 507),
+        ] {
+            let (edge, body) = pointer(ContentId::of("sysroot pointer", b"extra"), dest);
+            let extra = seal(&[(edge, &body)]);
+            let invalid = [seg0.as_slice(), seg1.as_slice(), extra.as_slice()];
+            reject(&open(path, nonce), &invalid, 0);
+            reject(&warm, &invalid, 2);
+        }
     }
 
     #[test]
@@ -3076,12 +3969,12 @@ mod tests {
         // so that skipping 4 of 5 segments saves >> 50% of wire bytes.
         let mut raw_segments: std::vec::Vec<std::vec::Vec<u8, Alloc<'static>>> = std::vec::Vec::new();
         let mut seg_keys: std::vec::Vec<CasKey> = std::vec::Vec::new();
-        for seg_idx in 0..5usize {
+        for seg_idx in 0..5u32 {
             let mut recs: std::vec::Vec<(RecordRef, std::vec::Vec<u8>)> = std::vec::Vec::new();
-            for rec_i in 0..4usize {
+            for rec_i in 0..4u32 {
                 let mut payload = std::vec::Vec::with_capacity(4096);
                 for b in 0..1024u32 {
-                    payload.extend_from_slice(&((seg_idx as u32) * 100_000 + (rec_i as u32) * 2_000 + b).to_le_bytes());
+                    payload.extend_from_slice(&(seg_idx * 100_000 + rec_i * 2_000 + b).to_le_bytes());
                 }
                 let key = ContentId::of("range sysroot test rec", &payload[..32]);
                 if rec_i == 0 {
@@ -3110,6 +4003,8 @@ mod tests {
         let mut bundle_v2 = OwnVec::new_in(alloc);
         let seg_refs_v2: std::vec::Vec<&[u8]> = raw_segments.iter().map(|s| s.as_slice()).collect();
         let sum_v2 = pack_store_bundle(meta, &seg_refs_v2, &mut bundle_v2, alloc).expect("pack v2");
+        let bundle_len = bstd::int::Cast::<usize, u64>::widen(bundle_v2.len());
+        let offset = |at: u64| usize::try_from(at).expect("bundle offset");
         let header = inspect_store_bundle(bundle_v2.as_slice()).expect("v2 header");
         let dir_len = bundle_prefix_len(&header).expect("v2 prefix");
 
@@ -3178,11 +4073,11 @@ mod tests {
                 } else {
                     end
                 };
-                let slice_end = (cap.min(end) as usize).min(bundle_v2.len());
+                let slice_end = offset(cap.min(end)).min(bundle_v2.len());
                 Ok(RangeResponse::Partial {
-                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    bytes: bundle_v2.as_slice()[offset(start)..slice_end].to_vec(),
                     etag: Some("\"etag-v2\"".to_owned()),
-                    total_len: Some(bundle_v2.len() as u64),
+                    total_len: Some(bundle_len),
                 })
             },
             || {
@@ -3202,7 +4097,7 @@ mod tests {
         assert_eq!(inc.segments_fetched, 1);
         assert!(inc.bytes_saved_via_range > 0, "must report exact bytes saved via HTTP Range");
         assert!(
-            inc.wire_bytes < bundle_v2.len() as u64 / 2,
+            inc.wire_bytes < bundle_len / 2,
             "incremental pull must transfer << full bundle: wire={} full={}",
             inc.wire_bytes,
             bundle_v2.len()
@@ -3225,11 +4120,11 @@ mod tests {
             |_, _| {},
             |start, end| {
                 noop_ranges += 1;
-                let slice_end = (end.min(dir_len) as usize).min(bundle_v2.len());
+                let slice_end = offset(end.min(dir_len)).min(bundle_v2.len());
                 Ok(RangeResponse::Partial {
-                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    bytes: bundle_v2.as_slice()[offset(start)..slice_end].to_vec(),
                     etag: Some("\"etag-v2\"".to_owned()),
-                    total_len: Some(bundle_v2.len() as u64),
+                    total_len: Some(bundle_len),
                 })
             },
             || -> Result<std::vec::Vec<u8>, SysrootError> { unreachable!("up-to-date store must not open full GET") },
@@ -3284,11 +4179,11 @@ mod tests {
             |_, _| {},
             |start, end| {
                 pinned_ranges += 1;
-                let slice_end = (end.min(dir_len) as usize).min(bundle_v2.len());
+                let slice_end = offset(end.min(dir_len)).min(bundle_v2.len());
                 Ok(RangeResponse::Partial {
-                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    bytes: bundle_v2.as_slice()[offset(start)..slice_end].to_vec(),
                     etag: Some("\"etag-v2\"".to_owned()),
-                    total_len: Some(bundle_v2.len() as u64),
+                    total_len: Some(bundle_len),
                 })
             },
             || -> Result<std::vec::Vec<u8>, SysrootError> {
@@ -3345,18 +4240,18 @@ mod tests {
             |start, end| {
                 if start == 0 {
                     Ok(RangeResponse::Partial {
-                        bytes: bundle_v2.as_slice()[..dir_len as usize].to_vec(),
+                        bytes: bundle_v2.as_slice()[..offset(dir_len)].to_vec(),
                         etag: Some("\"etag-v2\"".to_owned()),
-                        total_len: Some(bundle_v2.len() as u64),
+                        total_len: Some(bundle_len),
                     })
                 } else {
-                    let mut slice = bundle_v2.as_slice()[start as usize..end as usize].to_vec();
+                    let mut slice = bundle_v2.as_slice()[offset(start)..offset(end)].to_vec();
                     let last = slice.len() - 1;
                     slice[last] ^= 0x01;
                     Ok(RangeResponse::Partial {
                         bytes: slice,
                         etag: Some("\"etag-v2\"".to_owned()),
-                        total_len: Some(bundle_v2.len() as u64),
+                        total_len: Some(bundle_len),
                     })
                 }
             },
@@ -3402,6 +4297,7 @@ mod shard_http {
 
     const REQUEST: Duration = Duration::from_secs(15);
     const BATCH: Duration = Duration::from_secs(60);
+    type Reply = Result<Vec<u8>, Error>;
 
     /// One dedicated driver for both discovery and payloads. Dropping its last
     /// handle posts Stop, including on early return with other GETs in flight.
@@ -3415,8 +4311,8 @@ mod shard_http {
 
     impl<'a> ShardHttp<'a> {
         pub(super) fn new(base: &'a str, heap: &'static Heap, max_in_flight: usize) -> Result<Self, Error> {
-            let deadline = Instant::now().checked_add(BATCH).ok_or(Error::Miss(Miss::Timeout))?;
-            if base.strip_prefix("https://").is_none_or(|rest| rest.is_empty() || rest.starts_with('/'))
+            let deadline = Instant::now().checked_add(BATCH).ok_or_else(|| Error::Miss(Miss::Timeout))?;
+            if base.strip_prefix("https://").map_or(true, |rest| rest.is_empty() || rest.starts_with('/'))
                 || base.contains(['?', '#', '@', '\\'])
                 || base.bytes().any(|byte| !byte.is_ascii_graphic())
             {
@@ -3446,61 +4342,93 @@ mod shard_http {
         }
 
         pub(super) fn get(&mut self, requests: &[Request]) -> Result<Vec<Vec<u8>>, Error> {
+            self.request_wave(requests, false)?.into_iter().collect()
+        }
+
+        pub(super) fn get_inline(&mut self, requests: &[Request]) -> Result<Vec<Reply>, Error> {
+            self.request_wave(requests, true)
+        }
+
+        fn request_wave(&mut self, requests: &[Request], inline: bool) -> Result<Vec<Reply>, Error> {
             // Keep the connection pool only on success. No other handle may
             // outlive this batch and keep cancelled requests running.
             let handle = self.handle.take().ok_or_else(|| Error::Local("shard CAS driver stopped".into()))?;
-            let bodies = self.collect(&handle, requests)?;
-            self.handle = Some(handle);
+            // Keep every received object for authentication even if another
+            // request times out. Unanswered slots retain the timeout refusal.
+            let mut bodies = vec![Err(Error::Miss(Miss::Timeout)); requests.len()];
+            match self.collect(&handle, requests, inline, &mut bodies) {
+                Ok(()) => self.handle = Some(handle),
+                Err(Error::Miss(Miss::Timeout)) if inline => {}
+                Err(why) => return Err(why),
+            }
             Ok(bodies)
         }
 
-        fn collect(&self, handle: &Handle, requests: &[Request]) -> Result<Vec<Vec<u8>>, Error> {
+        fn collect(&self, handle: &Handle, requests: &[Request], inline: bool, bodies: &mut [Reply]) -> Result<(), Error> {
+            use blaze_fetch::shard_cas::{INLINE_PREFIX, MAX_BATCH_BYTES, MAX_EXTENT_BYTES};
             let (tx, rx) = chan::unbounded();
             let mut next = requests.iter().enumerate();
             let mut active = BTreeMap::new();
-            let mut bodies = Vec::with_capacity(requests.len());
+            let mut remaining_bytes = MAX_BATCH_BYTES;
             loop {
                 // Refill on each completion, including out-of-order completions.
                 while active.len() < self.width {
+                    // Inline lengths are unknown until the reply. Reserve a
+                    // worst-case response per active slot, releasing unused
+                    // capacity on completion instead of waiting for a wave.
+                    if inline && !active.is_empty() && active.len() >= remaining_bytes / MAX_EXTENT_BYTES {
+                        break;
+                    }
                     let Some((index, request)) = next.next() else { break };
                     let url = format!("{}/{}", self.base, request.path);
                     let mut get = blaze_http::Request::get(&url, self.alloc);
                     get.gzip = false;
-                    get.most = u64::try_from(request.limit).map_err(|e| Error::Local(format!("shard limit: {e}")))?;
+                    let limit = if inline { request.limit.min(remaining_bytes + INLINE_PREFIX) } else { request.limit };
+                    get.most = u64::try_from(limit).map_err(|e| Error::Local(format!("shard limit: {e}")))?;
                     get.https_only = true;
                     let now = Instant::now();
-                    let until = self.deadline.min(now.checked_add(REQUEST).ok_or(Error::Miss(Miss::Timeout))?);
+                    let until = self.deadline.min(now.checked_add(REQUEST).ok_or_else(|| Error::Miss(Miss::Timeout))?);
                     let within = remaining(until)?;
                     let id = u64::try_from(index).map_err(|e| Error::Local(format!("shard request ID: {e}")))?;
-                    bodies.push(Vec::new());
                     active.insert(id, until);
                     handle.fetch(get, within, id, &tx);
                 }
                 // Monotone request IDs also order the absolute deadlines.
-                let Some((_, &first)) = active.first_key_value() else { return Ok(bodies) };
+                let Some((_, &first)) = active.first_key_value() else { return Ok(()) };
                 let (id, answer) = rx.recv_timeout_named("signed shard CAS response", remaining(first)?)
                     .map_err(|err| match err {
                         chan::RecvTimeoutError::Timeout => Error::Miss(Miss::Timeout),
                         chan::RecvTimeoutError::Disconnected => Error::Local("shard CAS driver disconnected".into()),
                     })?;
                 let until = active.remove(&id).ok_or_else(|| Error::Local(format!("unexpected shard response {id}")))?;
-                remaining(until)?;
                 let index = usize::try_from(id).map_err(|e| Error::Local(format!("shard response ID: {e}")))?;
-                match answer {
+                let response = match answer {
                     Fetched::Answered { status, body, .. } => {
-                        check_status(status)?;
-                        bodies[index] = body.as_slice().to_vec();
+                        check_status(status).and_then(|()| {
+                            if inline {
+                                let len = body.as_slice().len().checked_sub(INLINE_PREFIX)
+                                    .ok_or_else(|| Error::Security(Security::InvalidLength))?;
+                                remaining_bytes = remaining_bytes.checked_sub(len)
+                                    .ok_or_else(|| Error::Security(Security::InvalidLength))?;
+                            }
+                            Ok(body.as_slice().to_vec())
+                        })
                     }
-                    Fetched::TimedOut => return Err(Error::Miss(Miss::Timeout)),
-                    Fetched::Failed(error) => return Err(classify(&error.kind)),
-                }
-                remaining(self.deadline)?;
+                    Fetched::TimedOut => Err(Error::Miss(Miss::Timeout)),
+                    Fetched::Failed(error) => Err(classify(&error.kind)),
+                };
+                bodies[index] = match response {
+                    Err(why @ Error::Miss(_)) if inline => Err(why),
+                    Err(why) => return Err(why),
+                    Ok(bytes) => Ok(bytes),
+                };
+                remaining(until)?;
             }
         }
     }
 
     fn remaining(deadline: Instant) -> Result<Duration, Error> {
-        deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(Error::Miss(Miss::Timeout))
+        deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| Error::Miss(Miss::Timeout))
     }
 
     fn check_status(status: u16) -> Result<(), Error> {

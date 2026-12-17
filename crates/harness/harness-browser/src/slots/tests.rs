@@ -16,8 +16,8 @@
 //! Controls: each [`Plant`] must be caught on one of the first [`CONTROL_SEEDS`] seeded plans.
 use super::*;
 use blaze_sim::{Broke, Config, Tape};
-use blaze_own::VecDeque;
-use blaze_own::testing::TestHeap;
+use blaze_own::{DropWith, cap, replace_linear};
+use blaze_own::testing::heap;
 
 /// The app's Mach queue limit in the model (harness-mach's is larger; small here so Full is reached).
 const LIMIT: usize = 3;
@@ -52,9 +52,16 @@ struct World {
     damaged: bool,
     /// A repaint timer is armed.
     later: bool,
-    down: VecDeque<Down, TestHeap>,
-    up: VecDeque<(u32, u8), TestHeap>,
+    down: cap::VecDeque<Down>,
+    up: cap::VecDeque<(u32, u8)>,
     app: App,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        replace_linear(&mut self.down, cap::VecDeque::new()).drop_with(heap().alloc());
+        replace_linear(&mut self.up, cap::VecDeque::new()).drop_with(heap().alloc());
+    }
 }
 
 impl World {
@@ -67,11 +74,11 @@ impl World {
             version: 0,
             damaged: true,
             later: false,
-            down: VecDeque::new_in(TestHeap),
-            up: VecDeque::new_in(TestHeap),
+            down: cap::VecDeque::new(),
+            up: cap::VecDeque::new(),
             app: App::default(),
         };
-        w.down.push_back(Down::Ring { generation: 0 });
+        with alloc = heap().alloc() { w.down.push_back(Down::Ring { generation: 0 }); }
         w
     }
 
@@ -109,7 +116,7 @@ impl World {
         self.seq += 1;
         let delivered = !full && self.down.len() < LIMIT;
         if delivered {
-            self.down.push_back(Down::Frame { generation: g, slot: k, seq: self.seq });
+            with alloc = heap().alloc() { self.down.push_back(Down::Frame { generation: g, slot: k, seq: self.seq }); }
         }
         let a = self.slots.sent(k, self.seq, delivered);
         self.after(a);
@@ -140,7 +147,7 @@ impl World {
         self.slots = Slots::planted(g, self.plant);
         self.content = [0; SLOTS];
         self.later = false;
-        self.down.push_back(Down::Ring { generation: g });
+        with alloc = heap().alloc() { self.down.push_back(Down::Ring { generation: g }); }
         self.damaged = true;
     }
 
@@ -158,16 +165,17 @@ impl World {
         }
     }
 
-    fn app_prepare(&mut self) {
+    fn app_prepare(&mut self) -> Result<(), String> {
         let a = &mut self.app;
-        let Some((slot, _)) = a.pending else { return };
+        let Some((slot, _)) = a.pending else { return Ok(()) };
         if a.shown.is_some() && a.busy {
-            return;
+            return Ok(());
         }
         a.shown = Some(slot);
         a.pending = None;
-        let g = a.generation.expect("a pending frame is of the app's ring");
-        self.up.push_back((g, slot));
+        let g = a.generation.ok_or("pending frame has no app ring")?;
+        with alloc = heap().alloc() { self.up.push_back((g, slot)); }
+        Ok(())
     }
 
     fn app_draw(&mut self) {
@@ -184,7 +192,7 @@ impl World {
             4 => Ok(self.change()),
             5 => Ok(if op % 7 == 0 { self.resize() }),
             6 | 7 => Ok(self.app_receive()),
-            8 => Ok(self.app_prepare()),
+            8 => self.app_prepare(),
             _ => Ok(if op % 2 == 0 { self.app_draw() } else { self.app.busy = false }),
         }
     }
@@ -196,7 +204,7 @@ impl World {
                 self.app_receive();
             }
             self.app.busy = false;
-            self.app_prepare();
+            self.app_prepare()?;
             self.app_draw();
             while !self.up.is_empty() {
                 self.host_receive()?;
@@ -242,9 +250,7 @@ fn plan(tape: &Tape) -> Vec<(u8, bool)> {
 fn the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let ops: Vec<(u8, bool)> = tape.vec(0..=150, "ops", |tape| (tape.int::<u8>("actor"), tape.bool("the send fails Full")));
-        if let Err(e) = run(&ops, Plant::None) {
-            panic!("{e}");
-        }
+        run(&ops, Plant::None)
     });
 }
 
@@ -281,7 +287,7 @@ fn a_latch_of_a_frame_never_sent_is_refused_naming_the_slot() {
     let mut s = Slots::new(4);
     let text = |e: LatchError| blaze_text::Shown(e).to_string();
     assert_eq!(s.latched(4, 1), Err(LatchError::NotOutstanding { generation: 4, slot: 1 }));
-    assert!(text(s.latched(4, 1).unwrap_err()).contains("slot 1 of ring generation 4"));
-    assert!(text(s.latched(4, 9).unwrap_err()).contains("a ring has 3"));
+    assert!(s.latched(4, 1).is_err_and(|e| text(e).contains("slot 1 of ring generation 4")));
+    assert!(s.latched(4, 9).is_err_and(|e| text(e).contains("a ring has 3")));
     assert_eq!(s.latched(3, 1), Ok(After::Nothing), "an older ring's latch is ignored");
 }

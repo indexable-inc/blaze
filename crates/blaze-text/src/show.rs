@@ -20,19 +20,6 @@ pub trait Show {
     fn show<P: Put + ?Sized>(&self, out: &mut P);
 }
 
-macro_rules! show_ints {
-    ($($t:ident)*) => {$(
-        impl Show for $t {
-            #[inline]
-            fn show<P: Put + ?Sized>(&self, out: &mut P) {
-                out.int(*self);
-            }
-        }
-    )*};
-}
-
-show_ints!(u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
-
 impl Show for f64 {
     #[inline]
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
@@ -73,7 +60,7 @@ impl Show for str {
 /// ask `to_str` and handle the refusal.
 impl Show for blaze_own::OsStr {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        for chunk in self.utf8_chunks() {
+        for chunk in blaze_own::OsStr::utf8_chunks(self) {
             out.put_str(chunk.valid());
             if !chunk.invalid().is_empty() {
                 out.put_str("\u{FFFD}");
@@ -160,6 +147,13 @@ impl<A: Allocator> Show for String<A> {
 }
 
 impl<T: Show, A: Allocator> Show for Vec<T, A> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.as_slice().show(out);
+    }
+}
+
+impl<T: Show> Show for blaze_own::cap::Vec<T> {
     #[inline]
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         self.as_slice().show(out);

@@ -1,9 +1,10 @@
 //! F3 debug stats overlay native template `hn::Stats` (ported from `scene/widgets/stats.flecs`).
 
 use crate::app::stats::StatsSpark;
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, Overlay, Padding, Size, Sizing};
-use harness_native_ui_look_api::{Fill, Shape, TextStyle};
+use harness_native_ui_look_api::{Shape, TextStyle};
 use harness_native_ui_text_api::Text;
 
 static STATS_PROPS: &[PropDef] = &[
@@ -51,14 +52,14 @@ fn ensure_is_a(e: EntityView<'_>, base: EntityView<'_>) {
 
 fn apply_stats(e: EntityView<'_>, props: &PropValues) {
     let w = e.world();
-    let radius_stats = w.var::<f32>("radius_stats");
-    let size_stats = w.var::<f32>("size_stats");
-    let line_stats = w.var::<f32>("line_stats");
+    let radius_stats = tok(w, "radius_stats");
+    let size_stats = tok(w, "size_stats");
+    let line_stats = tok(w, "line_stats");
 
-    let tone_stats_plate = w.var::<Fill>("tone_stats_plate");
-    let tone_stats_ink = w.var::<Fill>("tone_stats_ink");
-    let tone_stats_bar = w.var::<Fill>("tone_stats_bar");
-    let tone_stats_hot = w.var::<Fill>("tone_stats_hot");
+    let tone_stats_plate = tone(w, "tone_stats_plate");
+    let tone_stats_ink = tone(w, "tone_stats_ink");
+    let tone_stats_bar = tone(w, "tone_stats_bar");
+    let tone_stats_hot = tone(w, "tone_stats_hot");
 
     let ui_column = w.lookup("ui::Column");
     let ui_words = w.lookup("ui::Words");

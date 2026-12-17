@@ -36,7 +36,10 @@ impl Roster<'static> {
             return Ok(());
         };
         let slot = self.slot(worker).ok_or(SamplerError::Enter { worker })?;
-        let every = Timespec { sec: (period.ns() / 1_000_000_000) as i64, nsec: (period.ns() % 1_000_000_000) as i64 };
+        let every = Timespec {
+            sec: crate::int::Cast::<u64, i64>::saturate(period.ns() / 1_000_000_000),
+            nsec: crate::int::Cast::<u64, i64>::saturate(period.ns() % 1_000_000_000),
+        };
         sample::enter(slot, every).map_err(|why| linux(worker, why))
     }
 }
@@ -46,7 +49,7 @@ impl Roster<'static> {
 pub fn stop(roster: Roster<'_>, row: &mut SamplerRow) -> Result<Stopped, SamplerError> {
     for (worker, slot) in roster.slots().iter().enumerate() {
         if let Err(why) = sample::stop(slot) {
-            row.stopped = Some(linux(worker as u32, why));
+            row.stopped = Some(linux(crate::int::Cast::<usize, u32>::truncate(worker), why));
         }
     }
     roster.close()

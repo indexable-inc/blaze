@@ -3,6 +3,7 @@
 //! the root's ([`Socket`], [`Socket::INVALID`]).
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{Bool, GUID, PCSTR, Socket, WinError, io::OVERLAPPED};
 
@@ -40,6 +41,8 @@ pub type LPWSAOVERLAPPED_COMPLETION_ROUTINE = Option<
 >;
 /// `LPFN_CONNECTEX` (mswsock.h): `ConnectEx`, which Winsock hands out per socket through
 /// `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_CONNECTEX)`.
+/// Use only with the supplying provider. Keep the send data and unique `OVERLAPPED`
+/// stable and free from conflicting accesses until completion.
 ///
 /// replaces windows_sys::Win32::Networking::WinSock::LPFN_CONNECTEX
 pub type LPFN_CONNECTEX = Option<
@@ -316,13 +319,14 @@ pub struct SOCKADDR_UN {
 }
 
 /// `WSABUF` (ws2def.h): one buffer of a `WSASend`/`WSARecv`.
+/// `len` counts bytes. Winsock captures the descriptor on submission, but the pointed-to
+/// storage must stay live and untouched until the operation completes, even on cancellation.
 ///
 /// replaces windows_sys::Win32::Networking::WinSock::WSABUF
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct WSABUF {
     pub len: u32,
-    /// windows-sys's `PSTR`, which the root does not declare.
     pub buf: *mut u8,
 }
 
@@ -338,7 +342,6 @@ pub struct WSADATA {
     pub wHighVersion: u16,
     pub iMaxSockets: u16,
     pub iMaxUdpDg: u16,
-    /// windows-sys's `PSTR`, which the root does not declare.
     pub lpVendorInfo: *mut u8,
     pub szDescription: [i8; 257],
     pub szSystemStatus: [i8; 129],
@@ -357,7 +360,6 @@ pub struct WSADATA {
     pub szSystemStatus: [i8; 129],
     pub iMaxSockets: u16,
     pub iMaxUdpDg: u16,
-    /// windows-sys's `PSTR`, which the root does not declare.
     pub lpVendorInfo: *mut u8,
 }
 
@@ -401,49 +403,49 @@ pub struct WSAPROTOCOL_INFOW {
 
 // ws2def.h, inaddr.h, in6addr.h, ws2ipdef.h, afunix.h: the same on every Windows target.
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<SOCKADDR>() == 16 && align_of::<SOCKADDR>() == 2);
-    assert!(offset_of!(SOCKADDR, sa_data) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR, sa_data) == 2);
     assert!(size_of::<IN_ADDR>() == 4 && align_of::<IN_ADDR>() == 4);
     assert!(size_of::<IN_ADDR_0_0>() == 4 && size_of::<IN_ADDR_0_1>() == 4);
     assert!(size_of::<IN6_ADDR>() == 16 && align_of::<IN6_ADDR>() == 2);
     assert!(size_of::<SOCKADDR_IN>() == 16 && align_of::<SOCKADDR_IN>() == 4);
-    assert!(offset_of!(SOCKADDR_IN, sin_family) == 0);
-    assert!(offset_of!(SOCKADDR_IN, sin_port) == 2);
-    assert!(offset_of!(SOCKADDR_IN, sin_addr) == 4);
-    assert!(offset_of!(SOCKADDR_IN, sin_zero) == 8);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_family) == 0);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_port) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_addr) == 4);
+    assert!(core::mem::offset_of!(SOCKADDR_IN, sin_zero) == 8);
     assert!(size_of::<SCOPE_ID>() == 4 && align_of::<SCOPE_ID>() == 4);
     assert!(size_of::<SOCKADDR_IN6>() == 28 && align_of::<SOCKADDR_IN6>() == 4);
-    assert!(offset_of!(SOCKADDR_IN6, sin6_port) == 2);
-    assert!(offset_of!(SOCKADDR_IN6, sin6_flowinfo) == 4);
-    assert!(offset_of!(SOCKADDR_IN6, sin6_addr) == 8);
-    assert!(offset_of!(SOCKADDR_IN6, Anonymous) == 24);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, sin6_port) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, sin6_flowinfo) == 4);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, sin6_addr) == 8);
+    assert!(core::mem::offset_of!(SOCKADDR_IN6, Anonymous) == 24);
     assert!(size_of::<SOCKADDR_STORAGE>() == 128 && align_of::<SOCKADDR_STORAGE>() == 8);
-    assert!(offset_of!(SOCKADDR_STORAGE, ss_family) == 0);
+    assert!(core::mem::offset_of!(SOCKADDR_STORAGE, ss_family) == 0);
     assert!(size_of::<SOCKADDR_UN>() == 110 && align_of::<SOCKADDR_UN>() == 2);
-    assert!(offset_of!(SOCKADDR_UN, sun_path) == 2);
+    assert!(core::mem::offset_of!(SOCKADDR_UN, sun_path) == 2);
     assert!(size_of::<WSAPROTOCOLCHAIN>() == 32);
     assert!(size_of::<WSAPROTOCOL_INFOW>() == 628 && align_of::<WSAPROTOCOL_INFOW>() == 4);
-    assert!(offset_of!(WSAPROTOCOL_INFOW, ProviderId) == 20);
-    assert!(offset_of!(WSAPROTOCOL_INFOW, ProtocolChain) == 40);
-    assert!(offset_of!(WSAPROTOCOL_INFOW, szProtocol) == 116);
+    assert!(core::mem::offset_of!(WSAPROTOCOL_INFOW, ProviderId) == 20);
+    assert!(core::mem::offset_of!(WSAPROTOCOL_INFOW, ProtocolChain) == 40);
+    assert!(core::mem::offset_of!(WSAPROTOCOL_INFOW, szProtocol) == 116);
 };
 
 // winsock2.h and ws2def.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<WSABUF>() == 16 && align_of::<WSABUF>() == 8);
-    assert!(offset_of!(WSABUF, len) == 0);
-    assert!(offset_of!(WSABUF, buf) == 8);
+    assert!(core::mem::offset_of!(WSABUF, len) == 0);
+    assert!(core::mem::offset_of!(WSABUF, buf) == 8);
     assert!(size_of::<WSADATA>() == 408 && align_of::<WSADATA>() == 8);
-    assert!(offset_of!(WSADATA, wVersion) == 0);
-    assert!(offset_of!(WSADATA, wHighVersion) == 2);
-    assert!(offset_of!(WSADATA, lpVendorInfo) == 8);
-    assert!(offset_of!(WSADATA, szDescription) == 16);
-    assert!(offset_of!(WSADATA, szSystemStatus) == 273);
+    assert!(core::mem::offset_of!(WSADATA, wVersion) == 0);
+    assert!(core::mem::offset_of!(WSADATA, wHighVersion) == 2);
+    assert!(core::mem::offset_of!(WSADATA, lpVendorInfo) == 8);
+    assert!(core::mem::offset_of!(WSADATA, szDescription) == 16);
+    assert!(core::mem::offset_of!(WSADATA, szSystemStatus) == 273);
 };
 
+// SAFETY: winsock2.h uses WSAAPI, pointer-sized SOCKET and 32-bit int/DWORD. Callers
+// provide valid buffers for the given lengths and retain pending I/O as described above.
 #[link(name = "ws2_32", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `WSAGetLastError` (winsock2.h).
@@ -454,6 +456,8 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::Networking::WinSock::WSAStartup
     pub fn WSAStartup(wversionrequested: u16, lpwsadata: *mut WSADATA) -> i32;
+    /// Balances a successful WSAStartup. The last release tears down Winsock for the process.
+    fn WSACleanup() -> i32;
     /// `WSASocketW` (winsock2.h).
     ///
     /// replaces windows_sys::Win32::Networking::WinSock::WSASocketW
@@ -545,6 +549,9 @@ unsafe extern "system" {
     pub fn recv(s: Socket, buf: super::PSTR, len: i32, flags: SEND_RECV_FLAGS) -> i32;
 }
 
+// SAFETY: mswsock.h declares WINAPI AcceptEx with two SOCKETs and DWORD byte counts.
+// The caller reserves the sum of all three lengths and retains the exclusive output
+// buffer and distinct OVERLAPPED at stable addresses through completion.
 #[link(name = "mswsock", kind = "raw-dylib")]
 unsafe extern "system" {
     /// `AcceptEx` (mswsock.h): an overlapped accept into a socket made beforehand.
@@ -565,30 +572,41 @@ unsafe extern "system" {
 /// Winsock 2.2, the version [`wsa_startup`] asks for (`MAKEWORD(2, 2)`).
 const WINSOCK_2_2: u16 = 0x0202;
 
-/// `WSAStartup` for Winsock 2.2: what it reported (`WSADATA`), or its error. A process may
-/// start Winsock more than once; each start is counted and none is undone here (blaze never
-/// calls `WSACleanup`: the process's exit ends Winsock). [`WSAVERNOTSUPPORTED`] when the
-/// system gave another version.
+/// Each success starts Winsock 2.2 for the process lifetime. A negotiated version mismatch
+/// releases its startup reference before returning [`WSAVERNOTSUPPORTED`].
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wsa_startup() -> Result<WSADATA, WinError> {
-    // SAFETY: `WSADATA` is integers, byte arrays and a raw pointer: all zeros is a valid value,
-    // and the call overwrites it.
-    let mut data: WSADATA = unsafe { core::mem::zeroed() };
-    // SAFETY: a version number and a live `WSADATA` the call writes; it keeps no pointer.
-    let code = unsafe { WSAStartup(WINSOCK_2_2, &raw mut data) };
+    // Winsock 2 may leave the legacy fields and string tails untouched.
+    let mut data = WSADATA {
+        wVersion: 0,
+        wHighVersion: 0,
+        iMaxSockets: 0,
+        iMaxUdpDg: 0,
+        lpVendorInfo: core::ptr::null_mut(),
+        szDescription: [0; 257],
+        szSystemStatus: [0; 129],
+    };
+    // SAFETY: the exclusive, fully initialized WSADATA has the target's winsock2.h layout.
+    // WSAStartup retains no pointer to it. Only inspect output on success.
+    let code = unsafe { WSAStartup(WINSOCK_2_2, core::ptr::addr_of_mut!(data)) };
     if code != 0 {
-        return Err(WinError(code as u32));
+        return Err(WinError(u32::from_ne_bytes(code.to_ne_bytes())));
     }
     if data.wVersion != WINSOCK_2_2 {
-        return Err(WinError(WSAVERNOTSUPPORTED as u32));
+        // SAFETY: this call owns one successful startup reference and has published no sockets.
+        if unsafe { WSACleanup() } != 0 {
+            // SAFETY: thread-local error query has no arguments and immediately follows failure.
+            return Err(WinError(u32::from_ne_bytes(unsafe { WSAGetLastError() }.to_ne_bytes())));
+        }
+        return Err(WinError(u32::from_ne_bytes(WSAVERNOTSUPPORTED.to_ne_bytes())));
     }
     Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{GUID, SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_CONNECTEX};
 
     #[test]
     fn connect_ex_s_id_is_mswsock_h_s() {

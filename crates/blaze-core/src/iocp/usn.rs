@@ -29,6 +29,7 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use std::alloc::Global;
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle,
     foundation::{
@@ -55,11 +56,10 @@ use blaze_sys::windows::{
         USN_REASON_NAMED_DATA_EXTEND, USN_REASON_NAMED_DATA_OVERWRITE,
         USN_REASON_NAMED_DATA_TRUNCATION, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
         USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE, USN_REASON_STREAM_CHANGE,
-        USN_RECORD_V2, USN_RECORD_V3,
     },
 };
 
-use super::sys;
+use super::{sys::{self, BACKSLASH}, word};
 use crate::{Cursor, FileName, Journaled, Lost, journal::barrier::At};
 
 /// What one read of the journal fills at most.
@@ -70,8 +70,6 @@ const GATHER: usize = 4096;
 /// the watched directory is told anyway, for its cursor: what a restart reads again, and what
 /// the journal must still keep for it.
 const ADVANCE: i64 = 1 << 20;
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// Every reason that changes a file's data, names, attributes, security or links. Not the
 /// object ID, the storage class or a close alone; a close record carries the reasons it closes,
@@ -100,24 +98,39 @@ const REASONS: u32 = USN_REASON_DATA_OVERWRITE
 // The records and requests as winioctl.h lays them out; records are read field by field from
 // the read's bytes at these offsets.
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<READ_USN_JOURNAL_DATA_V1>() == 48);
     assert!(size_of::<USN_JOURNAL_DATA_V1>() == 64);
     assert!(size_of::<FILE_ID_INFO>() == 24);
-    assert!(offset_of!(USN_RECORD_V2, MajorVersion) == 4);
-    assert!(offset_of!(USN_RECORD_V2, FileReferenceNumber) == 8);
-    assert!(offset_of!(USN_RECORD_V2, ParentFileReferenceNumber) == 16);
-    assert!(offset_of!(USN_RECORD_V2, Reason) == 40);
-    assert!(offset_of!(USN_RECORD_V2, FileAttributes) == 52);
-    assert!(offset_of!(USN_RECORD_V2, FileNameLength) == 56);
-    assert!(offset_of!(USN_RECORD_V2, FileNameOffset) == 58);
-    assert!(offset_of!(USN_RECORD_V3, FileReferenceNumber) == 8);
-    assert!(offset_of!(USN_RECORD_V3, ParentFileReferenceNumber) == 24);
-    assert!(offset_of!(USN_RECORD_V3, Reason) == 56);
-    assert!(offset_of!(USN_RECORD_V3, FileAttributes) == 68);
-    assert!(offset_of!(USN_RECORD_V3, FileNameLength) == 72);
-    assert!(offset_of!(USN_RECORD_V3, FileNameOffset) == 74);
 };
+
+#[cfg(test)]
+#[test]
+fn record_field_offsets() {
+    use blaze_sys::windows::io::{USN_RECORD_V2, USN_RECORD_V3};
+    let storage = core::mem::MaybeUninit::<USN_RECORD_V2>::uninit();
+    let base = storage.as_ptr();
+    // SAFETY: form raw field pointers within the allocation without reading it.
+    unsafe {
+        assert_eq!(core::ptr::addr_of!((*base).MajorVersion) as usize - base as usize, 4);
+        assert_eq!(core::ptr::addr_of!((*base).FileReferenceNumber) as usize - base as usize, 8);
+        assert_eq!(core::ptr::addr_of!((*base).ParentFileReferenceNumber) as usize - base as usize, 16);
+        assert_eq!(core::ptr::addr_of!((*base).Reason) as usize - base as usize, 40);
+        assert_eq!(core::ptr::addr_of!((*base).FileAttributes) as usize - base as usize, 52);
+        assert_eq!(core::ptr::addr_of!((*base).FileNameLength) as usize - base as usize, 56);
+        assert_eq!(core::ptr::addr_of!((*base).FileNameOffset) as usize - base as usize, 58);
+    }
+    let storage = core::mem::MaybeUninit::<USN_RECORD_V3>::uninit();
+    let base = storage.as_ptr();
+    // SAFETY: form raw field pointers within the allocation without reading it.
+    unsafe {
+        assert_eq!(core::ptr::addr_of!((*base).FileReferenceNumber) as usize - base as usize, 8);
+        assert_eq!(core::ptr::addr_of!((*base).ParentFileReferenceNumber) as usize - base as usize, 24);
+        assert_eq!(core::ptr::addr_of!((*base).Reason) as usize - base as usize, 56);
+        assert_eq!(core::ptr::addr_of!((*base).FileAttributes) as usize - base as usize, 68);
+        assert_eq!(core::ptr::addr_of!((*base).FileNameLength) as usize - base as usize, 72);
+        assert_eq!(core::ptr::addr_of!((*base).FileNameOffset) as usize - base as usize, 74);
+    }
+}
 
 /// One record of a read, as far as names are made of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,21 +146,17 @@ pub(super) struct Record {
     pub(super) name: (u32, u32),
 }
 
-fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
-}
-
 /// The USN the next read starts at, and each record of a read's bytes into `records`; why not,
 /// where a record runs past the end or is of a version not asked for.
 pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, String> {
     let next = word::<8>(bytes, 0).map(i64::from_le_bytes).ok_or("a read of under 8 bytes")?;
     let mut at = 8;
     while at < bytes.len() {
-        let rest = &bytes[at..];
         // alloc: an error path.
         let bad = |what: &str| format!("the record at byte {at} of the read {what}");
+        let rest = bytes.get(at..).ok_or_else(|| bad("starts past its end"))?;
         let len =
-            word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(|| bad("is cut short"))? as usize;
+            word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(|| bad("is cut short"))?.to_usize();
         let major =
             word::<2>(rest, 4).map(u16::from_le_bytes).ok_or_else(|| bad("is cut short"))?;
         let record = rest.get(..len).ok_or_else(|| bad("runs past its end"))?;
@@ -175,16 +184,17 @@ pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, Stri
         ) else {
             return Err(bad("is shorter than its fields"));
         };
-        let (name_at, name_len) = (usize::from(name_at), usize::from(name_len));
-        if name_len % 2 != 0 || (name_len > 0 && name_at + name_len > len) {
+        let name_at = usize::from(name_at);
+        if name_len % 2 != 0 || (name_len > 0 && name_at + usize::from(name_len) > len) {
             return Err(bad("has a name past its end"));
         }
+        let start = u32::try_from(at + name_at).map_err(|_| bad("has a name offset past u32"))?;
         records.push(Record {
             id,
             parent,
             reason,
             attributes,
-            name: ((at + name_at) as u32, name_len as u32),
+            name: (start, u32::from(name_len)),
         });
         at += len;
     }
@@ -218,9 +228,9 @@ pub(super) trait System {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Place {
     /// The watched directory or under it: its name, in [`Names::paths`].
-    Under(u32),
+    Under(usize),
     /// Under a name that is not UTF-8: the directory that name is in, in [`Names::paths`].
-    Unnameable(u32),
+    Unnameable(usize),
     Outside,
     Gone,
 }
@@ -308,7 +318,7 @@ impl Names {
             (core::mem::take(&mut self.files), core::mem::take(&mut self.lost));
         files.sort_unstable();
         files.dedup();
-        lost.sort_unstable_by(|a, b| a.0.cmp(&b.0).then((a.1 as u8).cmp(&(b.1 as u8))));
+        lost.sort_unstable();
         lost.dedup();
         (files, lost)
     }
@@ -324,8 +334,13 @@ impl Names {
                 if let Place::Under(at) | Place::Unnameable(at) = place {
                     if *at != 0 {
                         // clone: as above.
-                        paths.push(self.paths[*at as usize].clone());
-                        *at = (paths.len() - 1) as u32;
+                        if let Some(path) = self.paths.get(*at) {
+                            paths.push(path.clone());
+                            *at = paths.len() - 1;
+                        } else {
+                            *place = Place::Unnameable(0);
+                            self.lost.push((self.dir.clone(), Lost::Rescan));
+                        }
                     }
                 }
             }
@@ -333,9 +348,9 @@ impl Names {
         }
     }
 
-    fn intern(&mut self, name: FileName) -> u32 {
+    fn intern(&mut self, name: FileName) -> usize {
         self.paths.push(name);
-        (self.paths.len() - 1) as u32
+        self.paths.len() - 1
     }
 
     fn place(&mut self, found: Found) -> Place {
@@ -349,9 +364,12 @@ impl Names {
         }
     }
 
-    fn lose(&mut self, at: u32, lost: Lost) {
+    fn lose(&mut self, at: usize, lost: Lost) {
         // clone: a name the batch owns, as `Journaled::lost` holds them.
-        self.lost.push((self.paths[at as usize].clone(), lost));
+        match self.paths.get(at) {
+            Some(path) => self.lost.push((path.clone(), lost)),
+            None => self.lose_all(Lost::Rescan),
+        }
     }
 
     fn root_changed(&mut self) {
@@ -376,11 +394,12 @@ impl Names {
     }
 
     /// The directory at `at`, a `/`, and `name` (UTF-16, little-endian), if that is a name.
-    fn join(&mut self, at: u32, name: &[u8]) -> Option<FileName> {
+    fn join(&mut self, at: usize, name: &[u8]) -> Option<FileName> {
         self.text.clear();
-        self.text.push_str(self.paths[at as usize].as_str());
+        self.text.push_str(self.paths.get(at)?.as_str());
         self.text.push('/');
-        let units = name.chunks_exact(2).map(|it| u16::from_le_bytes([it[0], it[1]]));
+        let units = name.chunks_exact(2)
+            .filter_map(|pair| word::<2>(pair, 0).map(u16::from_le_bytes));
         for unit in char::decode_utf16(units) {
             match unit {
                 Ok('/' | '\\') | Err(_) => return None,
@@ -395,7 +414,7 @@ impl Names {
         let paths = &self.paths;
         self.dirs.retain(|_, place| match place {
             Place::Under(at) | Place::Unnameable(at) => {
-                *at == 0 || !paths[*at as usize].is_under(path)
+                *at == 0 || paths.get(*at).is_some_and(|known| !known.is_under(path))
             }
             Place::Outside | Place::Gone => true,
         });
@@ -431,7 +450,8 @@ impl Names {
                 Some(named) => Some(named),
                 None => return self.lose(at, Lost::Rescan),
             },
-            _ => None,
+            (Place::Under(_), None)
+            | (Place::Outside | Place::Unnameable(_) | Place::Gone, _) => None,
         };
         if is_dir && (how.gone || how.arrived) {
             // A directory known is named where it was, wherever its parent is now.
@@ -477,8 +497,14 @@ impl Names {
         self.seen.clear();
         let known = match self.dirs.remove(&record.id) {
             // clone: a name the batch owns, once per directory renamed or removed.
-            Some(Place::Under(at)) => Some(self.paths[at as usize].clone()),
-            _ => None,
+            Some(Place::Under(at)) => match self.paths.get(at) {
+                Some(path) => Some(path.clone()),
+                None => {
+                    self.lose_all(Lost::Rescan);
+                    None
+                }
+            },
+            Some(Place::Outside | Place::Unnameable(_) | Place::Gone) | None => None,
         };
         if how.arrived {
             // Come in from elsewhere: what was under it outside may be under the watched one now.
@@ -503,7 +529,7 @@ impl Names {
     fn unnamed(
         &mut self,
         record: &Record,
-        at: u32,
+        at: usize,
         is_dir: bool,
         how: How,
         system: &mut impl System,
@@ -518,10 +544,10 @@ impl Names {
         let found = match is_dir {
             true => match self.dirs.get(&record.id) {
                 // clone: a name the batch owns.
-                Some(&Place::Under(it)) if !how.arrived => {
-                    Found::Under(self.paths[it as usize].clone())
-                }
-                _ => system.find(record.id),
+                Some(&Place::Under(it)) if !how.arrived => self.paths.get(it)
+                    .cloned().map_or_else(|| system.find(record.id), Found::Under),
+                Some(Place::Under(_) | Place::Outside | Place::Unnameable(_) | Place::Gone)
+                | None => system.find(record.id),
             },
             false if !self.seen.insert(record.id) => return,
             false => system.find(record.id),
@@ -561,12 +587,12 @@ struct Volume {
 impl Volume {
     /// What the path in `scratch` is, against the watched directory's.
     fn relative(&mut self) -> Found {
-        let Some(rest) = self.scratch.strip_prefix(&self.root[..]) else { return Found::Outside };
+        let Some(rest) = self.scratch.strip_prefix(self.root.as_slice()) else { return Found::Outside };
         let rest = match rest {
             // clone: a name the batch owns.
             [] => return Found::Under(self.dir.clone()),
             [first, rest @ ..] if *first == BACKSLASH => rest,
-            _ => return Found::Outside,
+            [_, ..] => return Found::Outside,
         };
         let text = &mut self.text;
         text.clear();
@@ -591,7 +617,10 @@ impl Volume {
 impl System for Volume {
     fn find(&mut self, id: u128) -> Found {
         let descriptor = FILE_ID_DESCRIPTOR {
-            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            dwSize: match u32::try_from(size_of::<FILE_ID_DESCRIPTOR>()) {
+                Ok(size) => size,
+                Err(_) => return Found::Unknown,
+            },
             Type: ExtendedFileIdType,
             Anonymous: FILE_ID_DESCRIPTOR_0 {
                 ExtendedFileId: FILE_ID_128 { Identifier: id.to_le_bytes() },
@@ -612,7 +641,7 @@ impl System for Volume {
         let handle = match opened {
             Ok(handle) => handle,
             Err(error) => {
-                return match error.raw_os_error().map(|it| it as u32) {
+                return match error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
                     Some(
                         ERROR_INVALID_PARAMETER
                         | ERROR_FILE_NOT_FOUND
@@ -620,7 +649,7 @@ impl System for Volume {
                         | ERROR_DELETE_PENDING,
                     ) => Found::Gone,
                     Some(ERROR_ACCESS_DENIED | ERROR_CANT_ACCESS_FILE) => Found::Outside,
-                    _ => Found::Unknown,
+                    Some(_) | None => Found::Unknown,
                 };
             }
         };
@@ -641,27 +670,27 @@ impl System for Volume {
 /// The path of what `handle` is open on, as `flags` asks, into `into` (no NUL).
 fn final_path(handle: &OwnedHandle, flags: u32, into: &mut Vec<u16>) -> io::Result<()> {
     loop {
-        let room = into.capacity().max(260);
-        into.resize(room, 0);
+        let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
+        into.resize(room.to_usize(), 0);
         // SAFETY: an open handle and a buffer of the length given.
         let len = unsafe {
             GetFinalPathNameByHandleW(
                 sys::handle_of(handle),
                 into.as_mut_ptr(),
-                room as u32,
+                room,
                 flags,
             )
         };
-        let len = len as usize;
+        let len = len.to_usize();
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
-        if len < room {
+        if len < room.to_usize() {
             into.truncate(len);
             return Ok(());
         }
         // Too short: `len` is the room it needs, its NUL too.
-        into.reserve(len - into.len() + 1);
+        into.try_reserve(len - into.len() + 1).map_err(io::Error::other)?;
     }
 }
 
@@ -675,7 +704,7 @@ fn file_id(handle: &OwnedHandle) -> io::Result<(u64, u128)> {
             sys::handle_of(handle),
             FileIdInfo,
             (&raw mut info).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
+            u32::try_from(size_of::<FILE_ID_INFO>()).map_err(io::Error::other)?,
         )
     })?;
     Ok((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
@@ -694,7 +723,7 @@ fn query(handle: &OwnedHandle) -> io::Result<USN_JOURNAL_DATA_V1> {
             core::ptr::null(),
             0,
             (&raw mut data).cast(),
-            size_of::<USN_JOURNAL_DATA_V1>() as u32,
+            u32::try_from(size_of::<USN_JOURNAL_DATA_V1>()).map_err(io::Error::other)?,
             &mut returned,
             core::ptr::null_mut(),
         )
@@ -788,7 +817,7 @@ impl Journal {
         let shown = String::from_utf16_lossy(&scratch); // alloc: setup.
         // alloc: setup.
         let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
-        let mut root_nt = Vec::with_capacity(scratch.len() + 16);
+        let mut root_nt = Vec::with_capacity(scratch.len().min(4096) + 16);
         final_path(&hint, FILE_NAME_NORMALIZED | VOLUME_NAME_NT, &mut root_nt)
             .map_err(|it| context("its path", it))?;
         let share = r"\Device\Mup\";
@@ -811,7 +840,7 @@ impl Journal {
             .position(|&it| it == BACKSLASH)
             .map_or(scratch.len(), |it| it + 4);
         // alloc: setup.
-        let mut device = scratch[..end].to_vec();
+        let mut device = scratch.iter().take(end).copied().collect::<Vec<_>>();
         device.push(0);
         let querier =
             sys::open_existing(&device, FILE_TRAVERSE, 0).map_err(|it| context("opening its volume", it))?;
@@ -819,7 +848,7 @@ impl Journal {
         let querier = Arc::new(querier);
         let reader = sys::open_existing(&device, FILE_TRAVERSE, FILE_FLAG_OVERLAPPED)
             .map_err(|it| context("opening its volume", it))?;
-        let data = query(&querier).map_err(|error| match error.raw_os_error().map(|it| it as u32) {
+        let data = query(&querier).map_err(|error| match error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
             // alloc: an error path.
             Some(ERROR_JOURNAL_NOT_ACTIVE) => refuse(format!(
                 "the volume of {shown} has no USN journal; `fsutil usn createjournal m=0x2000000 a=0x400000 <drive>` \
@@ -829,7 +858,7 @@ impl Journal {
             Some(ERROR_INVALID_FUNCTION) => refuse(format!("{shown} is on a {system} volume, which keeps no USN journal")),
             // alloc: an error path.
             Some(ERROR_JOURNAL_DELETE_IN_PROGRESS) => refuse(format!("the USN journal of the volume of {shown} is being deleted")),
-            _ => context("querying it", error),
+            Some(_) | None => context("querying it", error),
         })?;
         let now = data.NextUsn;
         let (next, lost) = match since {
@@ -843,7 +872,9 @@ impl Journal {
                 }
             }
             Cursor::None => (now, None),
-            _ => (now, Some(Lost::Reset)),
+            Cursor::Usn { .. } | Cursor::FsEvents { .. } | Cursor::Sim { .. } => {
+                (now, Some(Lost::Reset))
+            }
         };
         // clone: setup.
         let mut names = Names::new(dir.clone(), root_id);
@@ -942,9 +973,9 @@ impl Journal {
                 sys::handle_of(&self.reader),
                 FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
                 (&raw const self.input).cast(),
-                size_of::<READ_USN_JOURNAL_DATA_V1>() as u32,
+                u32::try_from(size_of::<READ_USN_JOURNAL_DATA_V1>()).map_err(io::Error::other)?,
                 self.buffer.as_mut_ptr().cast(),
-                (self.buffer.len() * 8) as u32,
+                u32::try_from(core::mem::size_of_val(self.buffer.as_ref())).map_err(io::Error::other)?,
                 core::ptr::null_mut(),
                 overlapped,
             )
@@ -956,10 +987,12 @@ impl Journal {
     pub(super) fn take(&mut self, result: io::Result<u32>) -> Taken {
         let start = self.next;
         let got = match result {
-            Ok(got) => got as usize,
+            Ok(got) => got.to_usize(),
             Err(error) => return self.failed(error),
         };
-        let bytes = &crate::pod::bytes_of_slice(&self.buffer)[..got.min(BUFFER)];
+        let Some(bytes) = crate::pod::bytes_of_slice(&self.buffer).get(..got) else {
+            return self.end(format_args!("read of {got} bytes exceeds the journal buffer"));
+        };
         let mut records = core::mem::take(&mut self.records);
         records.clear();
         let parsed = parse(bytes, &mut records);
@@ -968,8 +1001,14 @@ impl Journal {
             Err(why) => return self.end(format_args!("reading it: {why}")),
         };
         for record in &records {
-            let (at, len) = (record.name.0 as usize, record.name.1 as usize);
-            let name = (len > 0).then(|| &bytes[at..at + len]);
+            let (at, len) = (record.name.0.to_usize(), record.name.1.to_usize());
+            let name = if len == 0 {
+                None
+            } else if let Some(name) = bytes.get(at..).and_then(|rest| rest.get(..len)) {
+                Some(name)
+            } else {
+                return self.end(format_args!("record name at byte {at} exceeds the read"));
+            };
             self.names.record(record, name, &mut self.volume);
         }
         self.records = records;
@@ -988,7 +1027,7 @@ impl Journal {
             tell = true;
         }
         tell |= match self.caught_up {
-            true => !self.names.is_empty() || self.next - self.told >= ADVANCE,
+            true => !self.names.is_empty() || self.next.saturating_sub(self.told) >= ADVANCE,
             false => self.names.gathered() >= GATHER,
         };
         if self.names.root_changed {
@@ -1040,7 +1079,7 @@ impl Journal {
     }
 
     fn failed(&mut self, error: io::Error) -> Taken {
-        let code = error.raw_os_error().map(|it| it as u32);
+        let code = error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes()));
         match code {
             // Nothing past the start: the end of the history, or of what is there yet.
             Some(ERROR_HANDLE_EOF) => self.after(self.next),
@@ -1059,28 +1098,34 @@ impl Journal {
             ) => match query(&self.querier) {
                 Ok(data) if data.UsnJournalID != self.journal => self.restart(&data, Lost::Reset),
                 Ok(_) => self.end(format_args!("reading it: {error}")),
-                Err(again) => match again.raw_os_error().map(|it| it as u32) {
+                Err(again) => match again.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
                     Some(ERROR_JOURNAL_NOT_ACTIVE | ERROR_JOURNAL_DELETE_IN_PROGRESS) => {
                         self.names.lose_all(Lost::Reset);
                         self.end(format_args!("it was deleted"))
                     }
-                    _ => self.end(format_args!("querying it: {again}")),
+                    Some(_) | None => self.end(format_args!("querying it: {again}")),
                 },
             },
             Some(ERROR_INVALID_FUNCTION) => {
                 self.end(format_args!("reading it unprivileged needs Windows 10 1709 or later"))
             }
-            _ => self.end(format_args!("reading it: {error}")),
+            Some(_) | None => self.end(format_args!("reading it: {error}")),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FILE_ATTRIBUTE_DIRECTORY, FileName, FixedState, Found, Global, How, Lost, Map, Names,
+        Record, System, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
+        USN_REASON_DATA_OVERWRITE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+        USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME, parse,
+    };
 
     fn name(it: &str) -> FileName {
-        FileName::new(it).unwrap()
+        let Some(name) = FileName::new(it) else { panic!("invalid test name {it:?}") };
+        name
     }
 
     /// A volume as a map of where each reference number is now.
@@ -1326,15 +1371,17 @@ mod tests {
 
     fn v2(id: u64, parent: u64, reason: u32, attributes: u32, leaf: &str) -> Vec<u8> {
         let wide: Vec<u8> = leaf.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let len = (60 + wide.len()).next_multiple_of(8);
+        let len = crate::chunks_for(60 + wide.len(), 8) * 8;
         let mut bytes = vec![0u8; len];
-        bytes[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        let Ok(size) = u32::try_from(len) else { panic!("journal record too long") };
+        let Ok(name_len) = u16::try_from(wide.len()) else { panic!("journal name too long") };
+        bytes[0..4].copy_from_slice(&size.to_le_bytes());
         bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
         bytes[8..16].copy_from_slice(&id.to_le_bytes());
         bytes[16..24].copy_from_slice(&parent.to_le_bytes());
         bytes[40..44].copy_from_slice(&reason.to_le_bytes());
         bytes[52..56].copy_from_slice(&attributes.to_le_bytes());
-        bytes[56..58].copy_from_slice(&(wide.len() as u16).to_le_bytes());
+        bytes[56..58].copy_from_slice(&name_len.to_le_bytes());
         bytes[58..60].copy_from_slice(&60u16.to_le_bytes());
         bytes[60..60 + wide.len()].copy_from_slice(&wide);
         bytes
@@ -1355,7 +1402,7 @@ mod tests {
     fn records_of_both_versions_are_read_to_the_end() {
         let mut bytes = 777i64.to_le_bytes().to_vec();
         bytes.extend(v2(5, 1, USN_REASON_FILE_CREATE, DIR, "src"));
-        let second = bytes.len();
+        let Ok(second) = u32::try_from(bytes.len()) else { panic!("journal offset too large") };
         bytes.extend(v3(1 << 70, 5, USN_REASON_DATA_EXTEND));
         let mut records = Vec::new();
         assert_eq!(parse(&bytes, &mut records), Ok(777));
@@ -1374,7 +1421,7 @@ mod tests {
                     parent: 5,
                     reason: USN_REASON_DATA_EXTEND,
                     attributes: 0,
-                    name: (second as u32 + 76, 0)
+                    name: (second + 76, 0)
                 },
             ]
         );

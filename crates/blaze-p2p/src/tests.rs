@@ -558,6 +558,16 @@ fn wire_all_frames_roundtrip_under_1200_mtu_and_adversarial_rejection() {
         assert_eq!(&decoded, frame);
     }
 
+    // Two slices cannot fit into a record only one slice long.
+    let responder = P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 16).expect("valid geometry");
+    let n = responder.encode_data_slice(1, &digest, &[0; 17], 0, 0, &mut pkt).expect("data");
+    let total_offset = FRAME_HEADER_LEN + 8 + 32 + 4 + 2 + 2;
+    pkt[total_offset..total_offset + 4].copy_from_slice(&16u32.to_le_bytes());
+    assert_eq!(
+        decode_frame(&pkt[..n]),
+        Err(WireError::InvalidFieldValue { field: "stripe_data_slices", value: 2 })
+    );
+
     // DataSlice with total_bytes == 0 must be refused.
     let zero_total = Frame::DataSlice(DataSliceFrame {
         transfer_id: 1,
@@ -624,6 +634,38 @@ fn wire_all_frames_roundtrip_under_1200_mtu_and_adversarial_rejection() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn namespace_rules_match_across_policy_signing_and_wire() {
+    let key = Ed25519SigningKey::from_seed(&[0x11; 32]);
+    let mut msg = [0; MAX_STATEMENT_SIGNING_BYTES];
+    let mut packet = [0; MAX_UDP_PACKET_BYTES];
+    let mut statement = RecordStatementFrame {
+        transfer_id: 1,
+        record_digest: [0; 32],
+        byte_len: 1,
+        publisher_key: *key.public_key(),
+        ed25519_sig: [0; 64],
+        namespace: b"a/bc",
+    };
+    let len = encode_frame(1, &Frame::RecordStatement(statement), &mut packet)
+        .expect("canonical namespace");
+    for name in ["/abc", "abc/", "a//b", "a/..", "./ab", "a\\bc", "c:/b", "a/\0b", "a/ b"] {
+        assert!(matches!(
+            TrustedNamespacePolicy::new(name, &[*key.public_key()], 1),
+            Err(TrustError::InvalidNamespace)
+        ));
+        statement.namespace = name.as_bytes();
+        assert_eq!(
+            encode_signing_message_parts(name.as_bytes(), &[0; 32], 1, key.public_key(), &mut msg),
+            Err(TrustError::InvalidNamespace)
+        );
+        let mut scratch = [0; MAX_UDP_PACKET_BYTES];
+        assert!(encode_frame(1, &Frame::RecordStatement(statement), &mut scratch).is_err());
+        packet[len - 4..len].copy_from_slice(name.as_bytes());
+        assert!(matches!(decode_frame(&packet[..len]), Err(WireError::InvalidFieldValue { .. })));
+    }
+}
+
+#[test]
 fn trust_boundary_accepts_valid_and_refuses_all_attack_classes() {
     let pub_sk = Ed25519SigningKey::from_seed(&[0x11u8; 32]);
     let rogue_sk = Ed25519SigningKey::from_seed(&[0x22u8; 32]);
@@ -662,6 +704,16 @@ fn trust_boundary_accepts_valid_and_refuses_all_attack_classes() {
 
     // 4. Untrusted publisher key refused.
     let rogue_stmt = make_signed_statement(&rogue_sk, "acme/ci-prod", &payload);
+    let a = *pub_sk.public_key();
+    let b = *rogue_sk.public_key();
+    let both = TrustedNamespacePolicy::new("acme/ci-prod", &[a.max(b), a.min(b)], 4096)
+        .expect("unsorted keys");
+    assert!(verify_record_bytes(&both, &digest, &stmt, &payload).is_ok());
+    assert!(verify_record_bytes(&both, &digest, &rogue_stmt, &payload).is_ok());
+    assert!(matches!(
+        TrustedNamespacePolicy::new("acme/ci-prod", &[a, b, a], 4096),
+        Err(TrustError::DuplicatePublisherKey)
+    ));
     assert_eq!(
         verify_record_bytes(&policy, &digest, &rogue_stmt, &payload),
         Err(TrustError::UntrustedPublisher)
@@ -869,7 +921,8 @@ impl<'a> SimPeer<'a> {
             bloom.insert(&art.digest);
         }
         Self {
-            responder: P2pPeerResponder::new(peer_id, SIM_SESSION_ID, stripe_k, slice_len),
+            responder: P2pPeerResponder::new(peer_id, SIM_SESSION_ID, stripe_k, slice_len)
+                .expect("valid geometry"),
             one_way_latency_us,
             behavior,
             slices_transmitted: 0,
@@ -930,7 +983,7 @@ impl<'a> SimPeer<'a> {
         }
         match frame {
             Frame::RecordWantBatch(batch) => {
-                let registered = self.responder.register_want_batch(&batch);
+                let registered = self.responder.register_want_batch(&batch).expect("decoded batch");
                 assert!(registered > 0, "responder must have capacity to register want batch");
                 for idx in 0..batch.len() {
                     let Some(digest) = batch.digest(idx) else {
@@ -1534,8 +1587,8 @@ fn dst_straggler_hedging_cancel_before_ack_and_multi_seed_lossy_sweep() {
 
         let mut bloom = RecordBloom::new(1024, BLOOM_DEFAULT_HASH_K, 77, 1, ns_hash).expect("bloom");
         bloom.insert(&art.digest);
-        let r1 = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024);
-        let r2 = P2pPeerResponder::new(2, SIM_SESSION_ID, 4, 1024);
+        let r1 = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024).expect("valid geometry");
+        let r2 = P2pPeerResponder::new(2, SIM_SESSION_ID, 4, 1024).expect("valid geometry");
         let mut pkt = [0u8; MAX_UDP_PACKET_BYTES];
         let mut scratch = [0u8; MAX_SLOT_RECORD_BYTES];
         let l1 = r1.encode_bloom_fragment(&bloom, 0, &mut pkt).expect("b1");
@@ -1678,4 +1731,227 @@ fn dst_straggler_hedging_cancel_before_ack_and_multi_seed_lossy_sweep() {
         assert_eq!(&rec.bytes[..rec.len], artifacts[0].bytes());
         assert!(mesh.stats().fec_recoveries >= 1, "seed {seed} must recover dropped slices");
     }
+}
+
+#[test]
+fn responder_rejects_bad_geometry_and_distinguishes_invalid_batches_from_duplicates() {
+    assert!(matches!(
+        P2pPeerResponder::new(9, SIM_SESSION_ID, 0, 16),
+        Err(WireError::InvalidFieldValue { field: "fec_max_k", value: 0 })
+    ));
+    assert!(matches!(
+        P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 1025),
+        Err(WireError::InvalidFieldValue { field: "max_slice_bytes", value: 1025 })
+    ));
+    let mut peer = P2pPeerResponder::new(9, SIM_SESSION_ID, 4, 16).expect("valid geometry");
+    let mut batch = RecordWantBatchFrame {
+        transfer_id: 1,
+        sent_at_us: 0,
+        want_parity: 0,
+        count: 2,
+        digests_bytes: &[1; 32],
+    };
+    assert_eq!(
+        peer.register_want_batch(&batch),
+        Err(WireError::InvalidFieldValue { field: "digests_bytes_len", value: 32 })
+    );
+    batch.count = 1;
+    assert_eq!(peer.register_want_batch(&batch), Ok(1));
+    assert_eq!(peer.register_want_batch(&batch), Ok(0));
+}
+
+#[test]
+fn fec_bad_last_destination_leaves_all_parity_untouched() {
+    let mut p0 = [9; 2];
+    let mut p1 = [9; 2];
+    let mut q0 = [9; 2];
+    let mut q1 = [9; 1];
+    assert_eq!(
+        fec_encode_stripes(&[1, 2, 3], 2, 1, &mut [&mut p0, &mut p1], &mut [&mut q0, &mut q1]),
+        Err(FecError::SliceLenMismatch { expected: 2, actual: 1 })
+    );
+    assert_eq!((p0, p1, q0, q1), ([9; 2], [9; 2], [9; 2], [9; 1]));
+}
+
+#[test]
+fn mesh_rejects_conflicting_duplicates_early_parity_and_bad_recovered_padding() {
+    let key = Ed25519SigningKey::from_seed(&[7; 32]);
+    let policy = TrustedNamespacePolicy::new("test", &[*key.public_key()], 4096).expect("policy");
+    let payload = [1, 2, 3];
+    let stmt = make_signed_statement(&key, "test", &payload);
+    let digest = stmt.record_digest;
+    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2).expect("valid geometry");
+    let wide = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024).expect("valid geometry");
+    assert_eq!(peer.stripe_geometry(32, 3), Some((4, 4)));
+    assert_eq!(peer.stripe_geometry(33, 0), None);
+    assert_eq!(wide.stripe_geometry(MAX_SLOT_RECORD_BYTES, 1), Some((2, 4)));
+    assert_eq!(wide.stripe_geometry(MAX_SLOT_RECORD_BYTES + 1, 0), None);
+    let mut mesh = P2pMeshCore::new(&policy, MeshConfig::lan_default(9, SIM_SESSION_ID));
+    let mut bloom = RecordBloom::new(
+        BLOOM_FRAGMENT_MAX_BYTES, BLOOM_DEFAULT_HASH_K, 1, 1, *policy.namespace_hash(),
+    ).expect("bloom");
+    bloom.insert(&digest);
+    let mut pkt = [0; MAX_UDP_PACKET_BYTES];
+    let mut out = [0xaa; 3];
+    let n = peer.encode_bloom_fragment(&bloom, 0, &mut pkt).expect("bloom frame");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 0, &mut out), Ok(None)));
+
+    let start = |mesh: &mut P2pMeshCore, now| {
+        while mesh.pop_outbound().is_some() {}
+        assert_eq!(mesh.request_records(&[digest], now).expect("schedule"), 1);
+        let Some(OutboundAction::SendWantBatch { transfer_id, .. }) = mesh.pop_outbound() else {
+            panic!("missing want batch");
+        };
+        transfer_id
+    };
+    // The second stripe starts at the policy ceiling even before a length arrives.
+    let tid = start(&mut mesh, 0);
+    let n = wide.encode_parity_slice(tid, &digest, &[0; 4097], 1, 0, &mut pkt).expect("P");
+    assert!(matches!(
+        mesh.on_packet(1, &pkt[..n], 1, &mut out),
+        Err(MeshError::InconsistentTransferMetadata { .. })
+    ));
+    assert_eq!(mesh.active_slot_count(), 0);
+    for (now, parity) in [(1, false), (4, true)] {
+        let tid = start(&mut mesh, now);
+        let n = if parity {
+            peer.encode_parity_slice(tid, &digest, &payload, 0, 0, &mut pkt)
+        } else {
+            peer.encode_data_slice(tid, &digest, &payload, 0, 0, &mut pkt)
+        }
+        .expect("slice");
+        assert!(matches!(mesh.on_packet(1, &pkt[..n], now + 1, &mut out), Ok(None)));
+        pkt[n - 1] ^= 1;
+        assert!(matches!(
+            mesh.on_packet(1, &pkt[..n], now + 2, &mut out),
+            Err(MeshError::InconsistentTransferMetadata { .. })
+        ));
+        assert_eq!(mesh.active_slot_count(), 0);
+    }
+
+    // K=1 is plausible until the signed length requires two slices.
+    let tid = start(&mut mesh, 7);
+    let n = peer.encode_parity_slice(tid, &digest, &payload[..2], 0, 0, &mut pkt).expect("P");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 8, &mut out), Ok(None)));
+    let n = peer.encode_record_statement(tid, &stmt, &mut pkt).expect("statement");
+    assert!(matches!(
+        mesh.on_packet(1, &pkt[..n], 9, &mut out),
+        Err(MeshError::InconsistentTransferMetadata { .. })
+    ));
+    assert_eq!(mesh.active_slot_count(), 0);
+
+    // Alter only the reconstructed padding byte, leaving the signed digest intact.
+    let tid = start(&mut mesh, 10);
+    let n = peer.encode_record_statement(tid, &stmt, &mut pkt).expect("statement");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 11, &mut out), Ok(None)));
+    let n = peer.encode_data_slice(tid, &digest, &payload, 0, 0, &mut pkt).expect("data");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 12, &mut out), Ok(None)));
+    let n = peer.encode_parity_slice(tid, &digest, &payload, 0, 0, &mut pkt).expect("P");
+    pkt[n - 1] ^= 1;
+    assert!(matches!(
+        mesh.on_packet(1, &pkt[..n], 13, &mut out),
+        Err(MeshError::InconsistentTransferMetadata { .. })
+    ));
+    assert_eq!(mesh.active_slot_count(), 0);
+    assert!(!mesh.is_completed(&digest));
+    assert_eq!(out, [0xaa; 3]);
+
+    // A short destination must not retain a completed leg or block a fresh request.
+    let tid = start(&mut mesh, 14);
+    let n = peer.encode_record_statement(tid, &stmt, &mut pkt).expect("statement");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 15, &mut out), Ok(None)));
+    let n = peer.encode_data_slice(tid, &digest, &payload, 0, 0, &mut pkt).expect("first");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 16, &mut out), Ok(None)));
+    let n = peer.encode_data_slice(tid, &digest, &payload, 0, 1, &mut pkt).expect("last");
+    assert!(matches!(
+        mesh.on_packet(1, &pkt[..n], 17, &mut out[..2]),
+        Err(MeshError::OutputBufferTooSmall { needed: 3, provided: 2 })
+    ));
+    assert_eq!(out, [0xaa; 3]);
+    assert_eq!(mesh.active_slot_count(), 0);
+    assert_eq!(mesh.peer_score(1).expect("peer").inflight_bytes, 0);
+    assert_eq!(mesh.request_records(&[digest], 18).expect("retry"), 1);
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 19, &mut out), Ok(None)));
+    assert_eq!(out, [0xaa; 3]);
+}
+
+#[test]
+fn mesh_replaces_quarantined_racer_without_recycling_timed_out_peers() {
+    let key = Ed25519SigningKey::from_seed(&[9; 32]);
+    let policy = TrustedNamespacePolicy::new("test", &[*key.public_key()], 4096).expect("policy");
+    let mut config = MeshConfig::lan_default(99, SIM_SESSION_ID);
+    config.transfer_timeout_us = 20_000;
+    let mut mesh = P2pMeshCore::new(&policy, config);
+    let mut stmt = make_signed_statement(&key, "test", &[1]);
+    let digest = stmt.record_digest;
+    let mut bloom = RecordBloom::new(
+        BLOOM_FRAGMENT_MAX_BYTES, BLOOM_DEFAULT_HASH_K, 1, 1, *policy.namespace_hash(),
+    ).expect("bloom");
+    bloom.insert(&digest);
+    let mut pkt = [0; MAX_UDP_PACKET_BYTES];
+    for id in 1..=3 {
+        let peer = P2pPeerResponder::new(id, SIM_SESSION_ID, 4, 2).expect("valid geometry");
+        let n = peer.encode_bloom_fragment(&bloom, 0, &mut pkt).expect("bloom frame");
+        assert!(matches!(mesh.on_packet(id, &pkt[..n], 0, &mut []), Ok(None)));
+    }
+    assert_eq!(mesh.request_records(&[digest], 1).expect("schedule"), 1);
+    let Some(OutboundAction::SendWantBatch { to_peer: 1, transfer_id, .. }) = mesh.pop_outbound() else {
+        panic!("missing first want");
+    };
+    assert!(matches!(mesh.pop_outbound(), Some(OutboundAction::SendWantBatch { to_peer: 2, .. })));
+    stmt.ed25519_sig[0] ^= 1;
+    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2).expect("valid geometry");
+    let n = peer.encode_record_statement(transfer_id, &stmt, &mut pkt).expect("statement");
+    assert!(matches!(
+        mesh.on_packet(1, &pkt[..n], 2, &mut []),
+        Err(MeshError::TrustRejected { peer_id: 1, .. })
+    ));
+    assert!(matches!(mesh.pop_outbound(), Some(OutboundAction::SendCancel { to_peer: 1, .. })));
+    assert_eq!(mesh.on_tick(10_000).expect("before hedge"), 0);
+    assert_eq!(mesh.on_tick(10_001).expect("replacement"), 1);
+    assert!(matches!(mesh.pop_outbound(), Some(OutboundAction::SendWantBatch { to_peer: 3, .. })));
+    assert_eq!(mesh.active_slot_count(), 2);
+    // Peer 3 reaches its hedge threshold just as peer 2 expires.
+    assert_eq!(mesh.on_tick(20_001).expect("second timeout"), 1);
+    assert_eq!(mesh.active_slot_count(), 1);
+    assert_eq!(mesh.on_tick(30_001).expect("last timeout"), 1);
+    assert_eq!(mesh.active_slot_count(), 0);
+}
+
+#[test]
+fn mesh_pins_active_peer_and_reserves_timeout_capacity() {
+    use crate::mesh::{MAX_OUTBOUND_ACTIONS, MAX_PEERS};
+
+    let key = Ed25519SigningKey::from_seed(&[8; 32]);
+    let policy = TrustedNamespacePolicy::new("test", &[*key.public_key()], 4096).expect("policy");
+    let mut config = MeshConfig::lan_default(99, SIM_SESSION_ID);
+    config.estimated_record_bytes = 0;
+    config.transfer_timeout_us = 1;
+    let mut mesh = P2pMeshCore::new(&policy, config);
+    let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2).expect("valid geometry");
+    let mut bloom = RecordBloom::new(
+        BLOOM_FRAGMENT_MAX_BYTES, BLOOM_DEFAULT_HASH_K, 1, 1, *policy.namespace_hash(),
+    ).expect("bloom");
+    let digest = [7; 32];
+    bloom.insert(&digest);
+    let mut pkt = [0; MAX_UDP_PACKET_BYTES];
+    let n = peer.encode_bloom_fragment(&bloom, 0, &mut pkt).expect("bloom frame");
+    assert!(matches!(mesh.on_packet(1, &pkt[..n], 0, &mut []), Ok(None)));
+    assert_eq!(mesh.request_records(&[digest], 1).expect("schedule"), 1);
+    for id in 2..=u64::try_from(MAX_PEERS).expect("small table") + 1 {
+        mesh.register_peer(id, 100, 4, id).expect("register");
+    }
+    assert!(mesh.peer_has_bloom(1));
+    assert!(mesh.peer_score(2).is_none());
+    assert_eq!(mesh.on_tick(100).expect("timeout"), 1);
+    // Leave one free action. A new want would strand its own timeout cancel.
+    assert!(mesh.pop_outbound().is_some());
+    for i in 1..MAX_OUTBOUND_ACTIONS / 2 {
+        let now = 100 + u64::try_from(i).expect("small queue");
+        assert_eq!(mesh.request_records(&[digest], now).expect("schedule"), 1);
+        assert_eq!(mesh.on_tick(now + 1).expect("timeout"), 1);
+    }
+    assert_eq!(mesh.outbound_len(), MAX_OUTBOUND_ACTIONS - 1);
+    assert_eq!(mesh.request_records(&[digest], 200).expect("backpressure"), 0);
+    assert_eq!(mesh.active_slot_count(), 0);
 }

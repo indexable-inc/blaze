@@ -135,12 +135,16 @@ impl Size {
         }
     }
 
-    /// Columns and rows, at least one each (ghostty `GridSize.update`, in f32).
+    /// Columns and rows, at least one each. Divide before narrowing so large
+    /// pixel sizes cannot round up to an extra cell.
     fn grid(self) -> Cell {
         let t = self.terminal();
-        let cols = (t.width as f32 / self.cell.width as f32) as u16;
-        let rows = (t.height as f32 / self.cell.height as f32) as u16;
-        Cell { x: cols.max(1), y: rows.max(1) }
+        let cols = t.width / self.cell.width.max(1);
+        let rows = t.height / self.cell.height.max(1);
+        Cell {
+            x: u16::try_from(cols.max(1)).unwrap_or(u16::MAX),
+            y: u16::try_from(rows.max(1)).unwrap_or(u16::MAX),
+        }
     }
 }
 
@@ -187,7 +191,12 @@ fn write(
     opts: &MouseOpts,
     last_cell: Option<&mut Option<Cell>>,
 ) -> Result<(), BufferFull> {
-    if !should_report(event, opts) {
+    let has_cells = opts.size.cell.width != 0 && opts.size.cell.height != 0;
+    if !should_report(event, opts)
+        || !event.pos.x.is_finite()
+        || !event.pos.y.is_finite()
+        || (opts.format != MouseFormat::SgrPixels && !has_cells)
+    {
         return Ok(());
     }
 
@@ -200,17 +209,17 @@ fn write(
         return Ok(());
     }
 
-    let cell = pos_to_cell(event.pos, opts.size);
+    // Pixel reports can precede cell metrics. In that case there is no cell to cache.
+    let cell = if has_cells { pos_to_cell(event.pos, opts.size) } else { Cell::default() };
 
     // Motion only when the cell changed, unless the format reports pixels.
-    if let Some(last) = last_cell {
+    if let Some(last) = last_cell.as_deref() {
         if event.action == MouseAction::Motion
             && opts.format != MouseFormat::SgrPixels
             && *last == Some(cell)
         {
             return Ok(());
         }
-        *last = Some(cell);
     }
 
     let Some(code) = button_code(event, opts) else {
@@ -220,23 +229,30 @@ fn write(
     match opts.format {
         MouseFormat::X10 => {
             // One byte per coordinate, 1-based, offset by 32.
-            if cell.x > 222 || cell.y > 222 {
+            let (Ok(x), Ok(y)) = (
+                u8::try_from(u32::from(cell.x) + 33),
+                u8::try_from(u32::from(cell.y) + 33),
+            ) else {
                 return Ok(());
-            }
+            };
             w.bytes(b"\x1B[M")?;
             w.byte(32 + code)?;
-            w.byte(33 + cell.x as u8)?;
-            w.byte(33 + cell.y as u8)
+            w.byte(x)?;
+            w.byte(y)
         }
         MouseFormat::Utf8 => {
+            // A surrogate cannot encode a coordinate. Drop the whole report before
+            // writing its prefix, just as for an unrepresentable X10 coordinate.
+            let (Some(x), Some(y)) = (
+                char::from_u32(u32::from(cell.x) + 33),
+                char::from_u32(u32::from(cell.y) + 33),
+            ) else {
+                return Ok(());
+            };
             w.bytes(b"\x1B[M")?;
-            w.byte(32 + code)?;
-            // At most 65535 + 33: never a surrogate, always a char.
-            for v in [cell.x, cell.y] {
-                let cp = u32::from(v) + 33;
-                w.char(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER))?;
-            }
-            Ok(())
+            w.char(char::from(32 + code))?;
+            w.char(x)?;
+            w.char(y)
         }
         MouseFormat::Sgr => {
             w.bytes(b"\x1B[<")?;
@@ -266,7 +282,11 @@ fn write(
             w.dec_signed(y)?;
             w.byte(final_byte)
         }
+    }?;
+    if let Some(last) = last_cell {
+        *last = has_cells.then_some(cell);
     }
+    Ok(())
 }
 
 /// Whether the tracking mode reports this event at all (ghostty `mouse_encode.zig:174`).
@@ -291,14 +311,8 @@ fn should_report(event: &MouseEvent, opts: &MouseOpts) -> bool {
 fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
     let mut acc = match event.button {
         // Motion with no button.
-        None => 3,
-        // Legacy formats cannot say which button was released.
-        Some(_)
-            if event.action == MouseAction::Release
-                && !matches!(opts.format, MouseFormat::Sgr | MouseFormat::SgrPixels) =>
-        {
-            3
-        }
+        None if event.action == MouseAction::Motion => 3,
+        None => return None,
         Some(b) => match b {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -312,6 +326,12 @@ fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
             MouseButton::Unknown | MouseButton::Ten | MouseButton::Eleven => return None,
         },
     };
+    // Only a supported button can generate a generic legacy release.
+    if event.action == MouseAction::Release
+        && !matches!(opts.format, MouseFormat::Sgr | MouseFormat::SgrPixels)
+    {
+        acc = 3;
+    }
     // X10 mode carries no modifiers.
     if opts.event != MouseEvents::X10 {
         if event.mods.shift() {
@@ -332,9 +352,10 @@ fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
 
 /// Outside the surface (negative or past its size; exactly at the edge is inside).
 fn pos_out_of_viewport(pos: SurfacePos, size: Size) -> bool {
-    let max_x = size.screen.width as f32;
-    let max_y = size.screen.height as f32;
-    pos.x < 0.0 || pos.y < 0.0 || pos.x > max_x || pos.y > max_y
+    pos.x < 0.0
+        || pos.y < 0.0
+        || f64::from(pos.x) > f64::from(size.screen.width)
+        || f64::from(pos.y) > f64::from(size.screen.height)
 }
 
 /// The cell under a surface position, clamped to the grid (ghostty `Coordinate.convert(.grid)`).
@@ -342,9 +363,11 @@ fn pos_to_cell(pos: SurfacePos, size: Size) -> Cell {
     let term_x = f64::from(pos.x) - f64::from(size.padding.left);
     let term_y = f64::from(pos.y) - f64::from(size.padding.top);
     let grid = size.grid();
-    let col = (term_x.max(0.0) / f64::from(size.cell.width)) as u16;
-    let row = (term_y.max(0.0) / f64::from(size.cell.height)) as u16;
-    Cell { x: col.min(grid.x - 1), y: row.min(grid.y - 1) }
+    // Clamp finite coordinates to the last cell before discarding subpixel offsets.
+    let col = (term_x / f64::from(size.cell.width)).clamp(0.0, f64::from(grid.x - 1));
+    let row = (term_y / f64::from(size.cell.height)).clamp(0.0, f64::from(grid.y - 1));
+    let cell = |v| u16::try_from(crate::kitty::num::trunc_u32(v)).unwrap_or(u16::MAX);
+    Cell { x: cell(col), y: cell(row) }
 }
 
 /// Terminal-space pixels, rounded half away from zero, not clamped (ghostty
@@ -358,17 +381,12 @@ fn pos_to_pixels(pos: SurfacePos, size: Size) -> (i32, i32) {
 /// `@round` then `@intFromFloat`: half away from zero (core has no `f64::round`).
 fn round(v: f64) -> i32 {
     // ghostty traps past i32; this saturates (NaN is 0).
-    let v = v.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-    let t = v as i64;
-    let frac = v - t as f64;
-    let r = if frac >= 0.5 {
-        t + 1
-    } else if frac <= -0.5 {
-        t - 1
+    let magnitude = crate::kitty::num::round_u32(v.abs());
+    if v < 0.0 {
+        i32::try_from(-i64::from(magnitude)).unwrap_or(i32::MIN)
     } else {
-        t
-    };
-    r.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        i32::try_from(magnitude).unwrap_or(i32::MAX)
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +567,12 @@ mod tests {
         let cps: Vec<u32> =
             core::str::from_utf8(&out[4..]).unwrap().chars().map(u32::from).collect();
         assert_eq!(cps, [333, 433]);
+        // Button eight is 128 + 32, also a two-byte UTF-8 scalar.
+        let e = ev(Some(MouseButton::Eight), MouseAction::Press, 0.0, 0.0);
+        assert_eq!(
+            enc(&e, &opts(MouseEvents::Any, MouseFormat::Utf8), &mut last),
+            b"\x1B[M\xC2\xA0!!"
+        );
     }
 
     // ghostty mouse_encode.zig:547 "x10 coordinate limit"
@@ -601,6 +625,9 @@ mod tests {
         let mut last = None;
         let e = ev(Some(MouseButton::Ten), MouseAction::Press, 1.0, 1.0);
         assert!(enc(&e, &opts(MouseEvents::Any, MouseFormat::Sgr), &mut last).is_empty());
+        let release = ev(Some(MouseButton::Ten), MouseAction::Release, 1.0, 1.0);
+        assert!(enc(&release, &opts(MouseEvents::Any, MouseFormat::X10), &mut last).is_empty());
+        assert_eq!(last, None);
     }
 
     // ghostty mouse_encode.zig:633 "sgr pixels uses terminal-space cursor coordinates"
@@ -656,6 +683,25 @@ mod tests {
             enc(&ev(LEFT, MouseAction::Motion, -1.0, -1.0), &o, &mut last),
             b"\x1B[<32;1;1M"
         );
+    }
+
+    #[test]
+    fn only_complete_reports_advance_last_cell() {
+        let mut last = None;
+        let mut o = opts(MouseEvents::Any, MouseFormat::Utf8);
+        o.size.screen.width = 60_000;
+        let invalid = ev(None, MouseAction::Motion, 55_263.0, 0.0);
+        assert!(enc(&invalid, &o, &mut last).is_empty());
+        assert_eq!(last, None);
+        let e = ev(None, MouseAction::Motion, 1.0, 2.0);
+        assert!(encode(&e, &o, Some(&mut last), &mut [0; 4]).is_err());
+        assert_eq!(last, None);
+        assert!(!enc(&e, &o, &mut last).is_empty());
+        assert_eq!(last, Some(Cell { x: 1, y: 2 }));
+        o.size.cell.width = 0;
+        o.format = MouseFormat::SgrPixels;
+        assert_eq!(enc(&e, &o, &mut last), b"\x1B[<35;1;2M");
+        assert_eq!(last, None);
     }
 
     // ghostty mouse_encode.zig:731 "motion is deduped by last cell except sgr pixels"
@@ -731,7 +777,12 @@ mod tests {
             let coord = |t: &blaze_sim::Tape, l| match t.below(3, l) {
                 0 => f32::MAX,
                 1 => -f32::MAX,
-                _ => t.int_in(-100_000..=100_000i32, l) as f32,
+                _ => {
+                    // Both halves and their sum are exact in f32 over this range.
+                    let [a, b, c, d] = t.int_in(-100_000..=100_000i32, l).to_le_bytes();
+                    f32::from(i16::from_le_bytes([c, d])) * 65536.0
+                        + f32::from(u16::from_le_bytes([a, b]))
+                }
             };
             let e = MouseEvent {
                 action: *tape.pick(&ACTIONS, "action").unwrap_or(&MouseAction::Press),

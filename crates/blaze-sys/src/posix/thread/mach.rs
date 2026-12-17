@@ -8,10 +8,11 @@
 //! [`crate::posix::io`]'s.
 
 use core::ffi::{c_int, c_uint, c_void};
+use core::mem::{align_of, size_of};
 
 use crate::Errno;
 use crate::posix::io::TimeValue as time_value_t;
-use crate::posix::signal::errno;
+use crate::posix::signal::{errno, last_errno_or};
 
 /// `mach_port_t` (mach/port.h): a name of a port right in this task, a `natural_t`.
 ///
@@ -59,6 +60,7 @@ pub struct thread_basic_info {
 // mach/thread_info.h, macOS arm64: ten `integer_t`s (`THREAD_BASIC_INFO_COUNT` 10).
 const _: () = {
     assert!(size_of::<thread_basic_info>() == 40);
+    assert!(crate::posix::proc::THREAD_BASIC_INFO_COUNT == 10);
     assert!(align_of::<thread_basic_info>() == 4);
     assert!(core::mem::offset_of!(thread_basic_info, user_time) == 0);
     assert!(core::mem::offset_of!(thread_basic_info, system_time) == 8);
@@ -85,6 +87,7 @@ pub struct mach_task_basic_info {
 // mach/task_info.h, macOS arm64: twelve `natural_t`s (`MACH_TASK_BASIC_INFO_COUNT` 12).
 const _: () = {
     assert!(size_of::<mach_task_basic_info>() == 48);
+    assert!(crate::posix::proc::MACH_TASK_BASIC_INFO_COUNT == 12);
     assert!(align_of::<mach_task_basic_info>() == 4);
     assert!(core::mem::offset_of!(mach_task_basic_info, virtual_size) == 0);
     assert!(core::mem::offset_of!(mach_task_basic_info, resident_size) == 8);
@@ -93,7 +96,8 @@ const _: () = {
     assert!(core::mem::offset_of!(mach_task_basic_info, policy) == 40);
 };
 
-#[allow(clashing_extern_declarations, reason = "blaze-sys's own typed signatures; macos_sample.rs declares `mach_task_self_` with the same type")]
+// SAFETY: libSystem's Mach and libproc declarations use 32-bit port names, flavors
+// and counts, and a 64-bit proc_pidinfo argument. The task port is set before main.
 unsafe extern "C" {
     /// `mach_task_self_` (mach/mach_init.h): this task's port, set by libSystem before `main`
     /// and never changed.
@@ -356,14 +360,14 @@ pub struct tcp_sockinfo {
     pub tcpsi_tp: u64,
 }
 
-/// `socket_info.soi_proto` (sys/proc_info.h): the family's part, which `soi_kind` names. Only
-/// the IP forms are spelled out; the others (unix, kernel control, ...) are its bytes.
+/// `socket_info.soi_proto` (sys/proc_info.h). Model the C union as its TCP prefix
+/// (which starts with the IP record) and opaque storage. A public union would let
+/// safe code pair a short IP initializer with a TCP tag and expose uninitialized fields.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub union soi_proto {
-    pub pri_in: in_sockinfo,
+pub struct soi_proto {
     pub pri_tcp: tcp_sockinfo,
-    pub pri_bytes: [u64; 66],
+    tail: [u64; 51],
 }
 
 /// `struct socket_info` (sys/proc_info.h): a socket's stat, kernel addresses, type, protocol,
@@ -407,10 +411,7 @@ impl socket_info {
         if self.soi_kind != crate::posix::proc::SOCKINFO_TCP {
             return None;
         }
-        // SAFETY: `soi_kind` says the kernel wrote a `tcp_sockinfo` here, and every field of it
-        // is an integer or an array of them, so any initialized bytes are a valid value; the
-        // whole union is initialized (zeroed before the call, see `proc_fd_socket_info`).
-        Some(unsafe { &self.soi_proto.pri_tcp })
+        Some(&self.soi_proto.pri_tcp)
     }
 
     /// The IP part (of a TCP socket too), for a socket whose `soi_kind` is [`SOCKINFO_IN`] or
@@ -421,15 +422,10 @@ impl socket_info {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn inet(&self) -> Option<&in_sockinfo> {
-        if let Some(tcp) = self.tcp() {
-            return Some(&tcp.tcpsi_ini);
-        }
-        if self.soi_kind != crate::posix::proc::SOCKINFO_IN {
+        if self.soi_kind != crate::posix::proc::SOCKINFO_IN && self.soi_kind != crate::posix::proc::SOCKINFO_TCP {
             return None;
         }
-        // SAFETY: as `tcp`: `soi_kind` says an `in_sockinfo` is here, all integers, and the
-        // union is initialized.
-        Some(unsafe { &self.soi_proto.pri_in })
+        Some(&self.soi_proto.pri_tcp.tcpsi_ini)
     }
 }
 
@@ -445,61 +441,53 @@ pub struct socket_fdinfo {
 // sys/proc_info.h, macOS arm64 (and x86-64: no field here differs). The offsets are the ones
 // blaze-core's socket reader and lsof read.
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<proc_fileinfo>() == 24);
-    assert!(offset_of!(proc_fileinfo, fi_offset) == 8);
-    assert!(offset_of!(proc_fileinfo, fi_type) == 16);
+    assert!(core::mem::offset_of!(proc_fileinfo, fi_offset) == 8);
+    assert!(core::mem::offset_of!(proc_fileinfo, fi_type) == 16);
     assert!(size_of::<vinfo_stat>() == 136);
     assert!(align_of::<vinfo_stat>() == 8);
-    assert!(offset_of!(vinfo_stat, vst_ino) == 8);
-    assert!(offset_of!(vinfo_stat, vst_size) == 88);
-    assert!(offset_of!(vinfo_stat, vst_qspare) == 120);
+    assert!(core::mem::offset_of!(vinfo_stat, vst_ino) == 8);
+    assert!(core::mem::offset_of!(vinfo_stat, vst_size) == 88);
+    assert!(core::mem::offset_of!(vinfo_stat, vst_qspare) == 120);
     assert!(size_of::<vnode_info>() == 152);
-    assert!(offset_of!(vnode_info, vi_type) == 136);
-    assert!(offset_of!(vnode_info, vi_fsid) == 144);
+    assert!(core::mem::offset_of!(vnode_info, vi_type) == 136);
+    assert!(core::mem::offset_of!(vnode_info, vi_fsid) == 144);
     assert!(size_of::<vnode_info_path>() == 1176);
-    assert!(offset_of!(vnode_info_path, vip_path) == 152);
+    assert!(core::mem::offset_of!(vnode_info_path, vip_path) == 152);
     assert!(size_of::<vnode_fdinfowithpath>() == 1200);
-    assert!(offset_of!(vnode_fdinfowithpath, pvip) == 24);
+    assert!(core::mem::offset_of!(vnode_fdinfowithpath, pvip) == 24);
     assert!(size_of::<sockbuf_info>() == 24);
     assert!(size_of::<in_sockinfo_v6>() == 12);
     assert!(size_of::<in_sockinfo>() == 80);
     assert!(align_of::<in_sockinfo>() == 8);
-    assert!(offset_of!(in_sockinfo, insi_lport) == 4);
-    assert!(offset_of!(in_sockinfo, insi_gencnt) == 8);
-    assert!(offset_of!(in_sockinfo, insi_vflag) == 24);
-    assert!(offset_of!(in_sockinfo, rfu_1) == 28);
-    assert!(offset_of!(in_sockinfo, insi_faddr) == 32);
-    assert!(offset_of!(in_sockinfo, insi_laddr) == 48);
-    assert!(offset_of!(in_sockinfo, insi_v4_tos) == 64);
-    assert!(offset_of!(in_sockinfo, insi_v6) == 68);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_lport) == 4);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_gencnt) == 8);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_vflag) == 24);
+    assert!(core::mem::offset_of!(in_sockinfo, rfu_1) == 28);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_faddr) == 32);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_laddr) == 48);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_v4_tos) == 64);
+    assert!(core::mem::offset_of!(in_sockinfo, insi_v6) == 68);
     assert!(size_of::<tcp_sockinfo>() == 120);
-    assert!(offset_of!(tcp_sockinfo, tcpsi_state) == 80);
-    assert!(offset_of!(tcp_sockinfo, tcpsi_tp) == 112);
+    assert!(core::mem::offset_of!(tcp_sockinfo, tcpsi_ini) == 0);
+    assert!(core::mem::offset_of!(tcp_sockinfo, tcpsi_state) == 80);
+    assert!(core::mem::offset_of!(tcp_sockinfo, tcpsi_tp) == 112);
     assert!(size_of::<soi_proto>() == 528);
+    assert!(core::mem::offset_of!(soi_proto, pri_tcp) == 0);
     assert!(size_of::<socket_info>() == 768);
-    assert!(offset_of!(socket_info, soi_so) == 136);
-    assert!(offset_of!(socket_info, soi_type) == 152);
-    assert!(offset_of!(socket_info, soi_protocol) == 156);
-    assert!(offset_of!(socket_info, soi_family) == 160);
-    assert!(offset_of!(socket_info, soi_options) == 164);
-    assert!(offset_of!(socket_info, soi_oobmark) == 180);
-    assert!(offset_of!(socket_info, soi_rcv) == 184);
-    assert!(offset_of!(socket_info, soi_snd) == 208);
-    assert!(offset_of!(socket_info, soi_kind) == 232);
-    assert!(offset_of!(socket_info, soi_proto) == 240);
+    assert!(core::mem::offset_of!(socket_info, soi_so) == 136);
+    assert!(core::mem::offset_of!(socket_info, soi_type) == 152);
+    assert!(core::mem::offset_of!(socket_info, soi_protocol) == 156);
+    assert!(core::mem::offset_of!(socket_info, soi_family) == 160);
+    assert!(core::mem::offset_of!(socket_info, soi_options) == 164);
+    assert!(core::mem::offset_of!(socket_info, soi_oobmark) == 180);
+    assert!(core::mem::offset_of!(socket_info, soi_rcv) == 184);
+    assert!(core::mem::offset_of!(socket_info, soi_snd) == 208);
+    assert!(core::mem::offset_of!(socket_info, soi_kind) == 232);
+    assert!(core::mem::offset_of!(socket_info, soi_proto) == 240);
     assert!(size_of::<socket_fdinfo>() == 792);
-    assert!(offset_of!(socket_fdinfo, psi) == 24);
+    assert!(core::mem::offset_of!(socket_fdinfo, psi) == 24);
 };
-
-/// The error of a libproc call that answered 0 or less: `errno`, which the caller cleared
-/// before the call, or [`Errno::Inval`] if the call set none (a refusal libproc did not name).
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn libproc_failed() -> Errno {
-    let error = errno();
-    if error.raw() == 0 { Errno::Inval } else { error }
-}
 
 /// How many [`proc_fdinfo`] entries to hold process `pid`'s descriptor list now:
 /// `proc_pidinfo(PROC_PIDLISTFDS)` with no buffer, which answers the table's length plus 20
@@ -514,9 +502,12 @@ pub fn proc_fd_list_capacity(pid: c_int) -> Result<usize, Errno> {
         proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, core::ptr::null_mut(), 0)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
-    usize::try_from(said / FD_ENTRY_BYTES).map_err(|_| Errno::Inval)
+    if said % FD_ENTRY_BYTES != 0 {
+        return Err(Errno::Inval);
+    }
+    Ok(crate::u32_to_usize((said / FD_ENTRY_BYTES).unsigned_abs()))
 }
 
 /// The bytes of one [`proc_fdinfo`] (the const block above holds it to `size_of`), as the
@@ -543,13 +534,16 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
         proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, into.as_mut_ptr().cast(), bytes)
     };
     if said < 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
     if said == 0 {
         let error = errno();
         return if error.raw() == 0 { Ok(0) } else { Err(error) };
     }
-    usize::try_from(said.min(bytes) / FD_ENTRY_BYTES).map_err(|_| Errno::Inval)
+    if said > bytes || said % FD_ENTRY_BYTES != 0 {
+        return Err(Errno::Inval);
+    }
+    Ok(crate::u32_to_usize((said / FD_ENTRY_BYTES).unsigned_abs()))
 }
 
 /// Descriptor `fd` of process `pid` as a socket: `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`.
@@ -561,19 +555,19 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
 pub fn proc_fd_socket_info(pid: c_int, fd: c_int) -> Result<socket_fdinfo, Errno> {
     // `size_of::<socket_fdinfo>()`, which the const block above holds to 792.
     const SIZE: c_int = 792;
-    // SAFETY: `socket_fdinfo` is all integers, arrays of them and a union of such; all zero
-    // bytes are a valid value, and the zeroing initializes the union's every byte.
+    // SAFETY: all fields are integers or arrays of integers. Zero initializes
+    // even the protocol fields omitted by shorter members of the C union.
     let mut info: socket_fdinfo = unsafe { core::mem::zeroed() };
     crate::posix::signal::set_errno(Errno::from_raw(0));
-    // SAFETY: `info` is a live `socket_fdinfo` of `SIZE` bytes the call writes at most `SIZE`
-    // of.
+    // SAFETY: libproc writes at most SIZE bytes into this exclusive, ABI-checked
+    // record. Every bit pattern is valid for its integer fields.
     let said = unsafe {
-        proc_pidfdinfo(pid, fd, crate::posix::proc::PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), SIZE)
+        proc_pidfdinfo(pid, fd, crate::posix::proc::PROC_PIDFDSOCKETINFO, core::ptr::addr_of_mut!(info).cast(), SIZE)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
-    if said < SIZE {
+    if said != SIZE {
         return Err(Errno::Inval);
     }
     Ok(info)
@@ -586,19 +580,20 @@ pub fn proc_fd_socket_info(pid: c_int, fd: c_int) -> Result<socket_fdinfo, Errno
 pub fn proc_fd_vnode_path(pid: c_int, fd: c_int) -> Result<vnode_fdinfowithpath, Errno> {
     // `size_of::<vnode_fdinfowithpath>()`, which the const block above holds to 1200.
     const SIZE: c_int = 1200;
-    // SAFETY: `vnode_fdinfowithpath` is all integers and arrays of them; all zero bytes are a
-    // valid value.
-    let mut info: vnode_fdinfowithpath = unsafe { core::mem::zeroed() };
+    let mut info = vnode_fdinfowithpath {
+        pfi: proc_fileinfo::default(),
+        pvip: vnode_info_path { vip_vi: vnode_info::default(), vip_path: [0; PROC_VNODE_PATH_BYTES] },
+    };
     crate::posix::signal::set_errno(Errno::from_raw(0));
-    // SAFETY: `info` is a live `vnode_fdinfowithpath` of `SIZE` bytes the call writes at most
-    // `SIZE` of.
+    // SAFETY: the exclusive record holds SIZE bytes including the full path.
+    // libproc writes at most that many bytes, all into integer fields.
     let said = unsafe {
-        proc_pidfdinfo(pid, fd, crate::posix::proc::PROC_PIDFDVNODEPATHINFO, (&raw mut info).cast(), SIZE)
+        proc_pidfdinfo(pid, fd, crate::posix::proc::PROC_PIDFDVNODEPATHINFO, core::ptr::addr_of_mut!(info).cast(), SIZE)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
-    if said < SIZE {
+    if said != SIZE {
         return Err(Errno::Inval);
     }
     Ok(info)
@@ -626,13 +621,15 @@ pub type rusage_info_v4 = crate::macos::RusageInfoV4;
 ///
 /// # Safety
 ///
-/// `buffer` is writable for the struct `flavor` names.
+/// `buffer` must point to exclusive writable storage for the entire record
+/// selected by `flavor` for this call, not just a pointer-sized slot.
 ///
 /// replaces libc::proc_pid_rusage
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut rusage_info_t) -> c_int {
-    // SAFETY: the caller's contract; the cold entry takes the buffer as `*mut c_void`.
+    // SAFETY: the caller supplies the full record. Casting to void preserves
+    // that address and we pass the same flavor to the synchronous cold entry.
     unsafe { crate::macos::cold::proc_pid_rusage(pid, flavor, buffer.cast()) }
 }
 
@@ -645,16 +642,16 @@ pub unsafe fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut rusage_inf
 #[blaze::nopanic]
 pub fn proc_task_info(pid: c_int) -> Result<proc_taskinfo, Errno> {
     let mut info = proc_taskinfo::default();
-    const SIZE: c_int = size_of::<proc_taskinfo>() as c_int;
-    // SAFETY: `info` is a live `proc_taskinfo` of `SIZE` bytes the call writes at most `SIZE`
-    // of.
+    let size = c_int::try_from(size_of::<proc_taskinfo>()).map_err(crate::overflow)?;
+    crate::posix::signal::set_errno(Errno::from_raw(0));
+    // SAFETY: the exclusive output is exactly size bytes (96 above), all integer fields.
     let said = unsafe {
-        proc_pidinfo(pid, crate::posix::proc::PROC_PIDTASKINFO as c_int, 0, (&raw mut info).cast(), SIZE)
+        proc_pidinfo(pid, crate::posix::proc::PROC_PIDTASKINFO, 0, core::ptr::addr_of_mut!(info).cast(), size)
     };
     if said <= 0 {
-        return Err(errno());
+        return Err(last_errno_or(Errno::Inval));
     }
-    if said < SIZE {
+    if said != size {
         return Err(Errno::Inval);
     }
     Ok(info)
@@ -680,14 +677,18 @@ pub fn thread_basic_info_of(thread: thread_act_t) -> Result<thread_basic_info, c
         suspend_count: 0,
         sleep_time: 0,
     };
-    let mut count = crate::posix::proc::THREAD_BASIC_INFO_COUNT as mach_msg_type_number_t;
+    let flavor = thread_flavor_t::from_ne_bytes(crate::posix::proc::THREAD_BASIC_INFO.to_ne_bytes());
+    let mut count = crate::posix::proc::THREAD_BASIC_INFO_COUNT;
     // SAFETY: `info` is a live `thread_basic_info`, `count` `integer_t`s long (its size / 4,
     // asserted above), which the call writes at most `count` of; `count` is a live local.
     let said = unsafe {
-        thread_info(thread, crate::posix::proc::THREAD_BASIC_INFO as thread_flavor_t, (&raw mut info).cast(), &raw mut count)
+        thread_info(thread, flavor, core::ptr::addr_of_mut!(info).cast(), core::ptr::addr_of_mut!(count))
     };
     if said != KERN_SUCCESS {
         return Err(crate::macos_sample::Kern(said));
+    }
+    if count != crate::posix::proc::THREAD_BASIC_INFO_COUNT {
+        return Err(crate::macos_sample::Kern(-300)); // MIG_TYPE_ERROR
     }
     Ok(info)
 }
@@ -710,14 +711,17 @@ pub fn task_basic_info_self() -> Result<mach_task_basic_info, crate::macos_sampl
         policy: 0,
         suspend_count: 0,
     };
-    let mut count = crate::posix::proc::MACH_TASK_BASIC_INFO_COUNT as mach_msg_type_number_t;
+    let mut count = crate::posix::proc::MACH_TASK_BASIC_INFO_COUNT;
     // SAFETY: `info` is a live `mach_task_basic_info`, `count` `natural_t`s long (its size / 4,
     // asserted above; aligned to 4 as the kernel writes it), written at most `count` of.
     let said = unsafe {
-        task_info(mach_task_self(), crate::posix::proc::MACH_TASK_BASIC_INFO as c_uint, (&raw mut info).cast(), &raw mut count)
+        task_info(mach_task_self(), crate::posix::proc::MACH_TASK_BASIC_INFO, core::ptr::addr_of_mut!(info).cast(), core::ptr::addr_of_mut!(count))
     };
     if said != KERN_SUCCESS {
         return Err(crate::macos_sample::Kern(said));
+    }
+    if count != crate::posix::proc::MACH_TASK_BASIC_INFO_COUNT {
+        return Err(crate::macos_sample::Kern(-300)); // MIG_TYPE_ERROR
     }
     Ok(info)
 }

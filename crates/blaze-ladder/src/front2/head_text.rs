@@ -17,16 +17,17 @@ pub fn after_outer_trivia(text: &str) -> &str {
     let b = text.as_bytes();
     let mut i = 0;
     loop {
-        while i < b.len() && b[i].is_ascii_whitespace() {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
-        if b[i..].starts_with(b"//") {
-            while i < b.len() && b[i] != b'\n' {
+        let Some(rest) = b.get(i..) else { return "" };
+        if rest.starts_with(b"//") {
+            while b.get(i).is_some_and(|&c| c != b'\n') {
                 i += 1;
             }
-        } else if b[i..].starts_with(b"/*") {
+        } else if rest.starts_with(b"/*") {
             i = past_block_comment(b, i);
-        } else if b[i..].starts_with(b"#[") {
+        } else if rest.starts_with(b"#[") {
             i = past_attribute(b, i + 1);
         } else {
             return text.get(i..).unwrap_or("");
@@ -36,13 +37,13 @@ pub fn after_outer_trivia(text: &str) -> &str {
 
 /// The index after the block comment opening at `at` (nested, as the Reference's "Comments").
 fn past_block_comment(b: &[u8], at: usize) -> usize {
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     let mut i = at;
-    while i < b.len() {
-        if b[i..].starts_with(b"/*") {
+    while let Some(rest) = b.get(i..i + 2) {
+        if rest.starts_with(b"/*") {
             depth += 1;
             i += 2;
-        } else if b[i..].starts_with(b"*/") {
+        } else if rest.starts_with(b"*/") {
             depth -= 1;
             i += 2;
             if depth == 0 {
@@ -58,10 +59,10 @@ fn past_block_comment(b: &[u8], at: usize) -> usize {
 /// The index after the bracketed group opening at `open` (`b[open] == b'['`): brackets of every
 /// kind balanced, string literals (`"..."` with escapes, raw `r#"..."#`) skipped whole.
 fn past_attribute(b: &[u8], open: usize) -> usize {
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     let mut i = open;
-    while i < b.len() {
-        match b[i] {
+    while let Some(&byte) = b.get(i) {
+        match byte {
             b'[' | b'(' | b'{' => {
                 depth += 1;
                 i += 1;
@@ -84,8 +85,8 @@ fn past_attribute(b: &[u8], open: usize) -> usize {
 /// The index after the string literal whose opening quote is at `q`.
 fn past_string(b: &[u8], q: usize) -> usize {
     let mut i = q + 1;
-    while i < b.len() {
-        match b[i] {
+    while let Some(&byte) = b.get(i) {
+        match byte {
             b'\\' => i += 2,
             b'"' => return i + 1,
             _ => i += 1,
@@ -99,7 +100,7 @@ fn past_string(b: &[u8], q: usize) -> usize {
 fn past_raw_string(b: &[u8], r: usize) -> usize {
     let mut hashes = 0;
     let mut i = r + 1;
-    while i < b.len() && b[i] == b'#' {
+    while b.get(i) == Some(&b'#') {
         hashes += 1;
         i += 1;
     }
@@ -107,8 +108,8 @@ fn past_raw_string(b: &[u8], r: usize) -> usize {
         return r + 1;
     }
     i += 1;
-    while i < b.len() {
-        if b[i] == b'"' && b.len() >= i + 1 + hashes && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#') {
+    while let Some(&byte) = b.get(i) {
+        if byte == b'"' && b.get(i + 1..i + 1 + hashes).is_some_and(|tail| tail.iter().all(|&c| c == b'#')) {
             return i + 1 + hashes;
         }
         i += 1;

@@ -14,7 +14,11 @@ use bstd::path::Path;
 use bstd::test::BUDGET;
 
 use super::tests::{DYN, ECHO, HUB, LEAF, SHOUT, ToyFront, W, builder, frames, need, symbol_of};
-use super::*;
+use super::{
+    Alloc, Built, CapScratch, Cx, Dir, Down, Folder, Lazy, ListHeld, Needed, Needs, ParentError,
+    RECORDS, ReadWrite, RecordId, RecordsDir, StartHead, Symbol, ahead_of, file_name, split,
+    start_list,
+};
 use crate::run_bytes::{Chosen, Delivery, RunBytes, SentWhy};
 use crate::start_list::Line;
 
@@ -58,14 +62,14 @@ fn inline(out: &[u8]) -> Result<Inline, std::string::String> {
                 if id != record.0 || want != total {
                     return Err(std::format!("a part of record {} (total {total}) while record {} (total {want}) is open", short(&record.0), short(&id)));
                 }
-                if from != got.len() as u64 {
+                if from != bstd::int::Cast::<usize, u64>::widen(got.len()) {
                     return Err(std::format!("record {}: a part at {from} after {} bytes", short(&id), got.len()));
                 }
                 got.extend_from_slice(part);
-                if got.len() as u64 > want {
+                if bstd::int::Cast::<usize, u64>::widen(got.len()) > want {
                     return Err(std::format!("record {}: {} bytes, past its total {want}", short(&id), got.len()));
                 }
-                if got.len() as u64 == want {
+                if bstd::int::Cast::<usize, u64>::widen(got.len()) == want {
                     if blaze_blake3::hash(&got) != id {
                         return Err(std::format!("record {}: its bytes are not its digest's", short(&id)));
                     }
@@ -88,7 +92,15 @@ fn inline(out: &[u8]) -> Result<Inline, std::string::String> {
                     Down::PatchSlot { binds, .. } => {
                         names.extend(binds.iter().map(|b| b.record));
                     }
-                    _ => {}
+                    Down::Declare { .. }
+                    | Down::Failed { .. }
+                    | Down::Personality { .. }
+                    | Down::Native { .. }
+                    | Down::ThreadLocals { .. }
+                    | Down::Hooks { .. }
+                    | Down::Bytes { .. }
+                    | Down::SlotSig { .. }
+                    | Down::UpdateBlob { .. } => {}
                 }
             }
         }

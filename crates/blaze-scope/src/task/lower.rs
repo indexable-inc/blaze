@@ -17,6 +17,7 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_zir::{file_items::Outline, syntax_kind};
@@ -24,8 +25,9 @@ use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
+use blaze_own::blaze_int::idx as wide;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, Int};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
     DeclsBuilder, Def, DefKind, Dep, Edition, ExternCrateDecl, ExternTarget, Item, ItemDetail, ItemIndex, ItemKind,
@@ -36,6 +38,7 @@ use blaze_surface::{
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
 use blaze_surface::tool_attrs::TOOLS;
 
+use crate::blocks::ModuleOrigin;
 use crate::guarded::{Guarded, GuardedString, GuardedVec, dedup_sorted, guard};
 
 use super::Variant;
@@ -257,6 +260,8 @@ impl fmt::Display for Target<'_> {
 pub struct Cfg<'s, 'a> {
     atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>,
     cfg_version: bool,
+    // The package policy survives syntax-edition changes in individual files and expansions.
+    blaze_edition: Option<edition::BlazeEdition>,
 }
 
 /// The most nested a predicate this reads may be (`all(any(not(..)))`): past it, unread.
@@ -339,6 +344,11 @@ impl<'s, 'a> Cfg<'s, 'a> {
         self
     }
 
+    pub(crate) fn with_blaze_edition(mut self, edition: Option<edition::BlazeEdition>) -> Self {
+        self.blaze_edition = edition;
+        self
+    }
+
     /// Whether `#![feature(cfg_version)]` is active for this cfg.
     pub fn cfg_version_enabled(&self) -> bool {
         self.cfg_version
@@ -348,14 +358,14 @@ impl<'s, 'a> Cfg<'s, 'a> {
     fn from_owned(mut atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
         atoms.sort_unstable();
         atoms.dedup();
-        Cfg { atoms, cfg_version: false }
+        Cfg { atoms, cfg_version: false, blaze_edition: None }
     }
 
     /// What the configuration is, as a key's part: the sorted atoms, so equal atoms give equal
     /// digests whichever constructor made them.
     pub fn digest(&self) -> ContentId {
         let mut hasher = Hasher::new(CFG_DOMAIN);
-        hasher.update(&(self.atoms.len() as u64).to_le_bytes());
+        hasher.update(&self.atoms.len().widen_to::<u64>().to_le_bytes());
         for (name, value) in self.atoms.iter() {
             hasher.part(name.as_bytes());
             match value {
@@ -375,19 +385,18 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 _ => {}
             }
         }
-        self.has(prefix, name, None)
+        self.has_by(prefix, name, |candidate| candidate.cmp(&None))
     }
 
     /// Whether the key `prefix` `key` is set to `value`.
     fn has_pair(&self, prefix: &str, key: &str, value: &str) -> bool {
-        self.has(prefix, key, Some(value))
+        self.has_by(prefix, key, |candidate| candidate.cmp(&Some(value)))
     }
 
-    /// Whether the atom (`prefix` `name`, `value`) is set: the atoms' own order, the name's
-    /// bytes then the value (`None` first).
-    fn has(&self, prefix: &str, name: &str, value: Option<&str>) -> bool {
+    /// Search in atom order, comparing the value only when the prefixed name matches.
+    fn has_by(&self, prefix: &str, name: &str, cmp_value: impl Fn(Option<&str>) -> Ordering) -> bool {
         self.atoms
-            .binary_search_by(|(n, v)| n.bytes().cmp(prefix.bytes().chain(name.bytes())).then_with(|| v.cmp(&value)))
+            .binary_search_by(|(n, v)| n.bytes().cmp(prefix.bytes().chain(name.bytes())).then_with(|| cmp_value(*v)))
             .is_ok()
     }
 
@@ -417,7 +426,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
             /// Its predicates' names are read with `target_` before them.
             target: bool,
             value: bool,
-            count: u32,
+            count: usize,
         }
         fn finish(frame: Frame) -> Option<bool> {
             match frame.op {
@@ -431,7 +440,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
         let mut lex = CLex { text, at: 0, peeked: None, bad: false };
         'pred: loop {
             let Some(CTok::Ident(name)) = lex.next() else { return CfgEval::Unread };
-            let target = depth > 0 && frames[depth - 1].target;
+            let target = depth.checked_sub(1).and_then(|i| frames.get(i)).map_or(false, |f| f.target);
             let prefix = if target { "target_" } else { "" };
             let mut value = match lex.peek() {
                 Some(CTok::Open) => {
@@ -458,33 +467,42 @@ impl<'s, 'a> Cfg<'s, 'a> {
                             "not" => Op::Not,
                             _ => return CfgEval::Unread,
                         };
-                        if depth == MOST_CFG_DEPTH {
-                            return CfgEval::Unread;
-                        }
-                        frames[depth] = Frame { op, target: target || name == "target", value: matches!(op, Op::All), count: 0 };
+                        let Some(frame) = frames.get_mut(depth) else { return CfgEval::Unread };
+                        *frame = Frame { op, target: target || name == "target", value: matches!(op, Op::All), count: 0 };
                         depth += 1;
                         if lex.peek() != Some(CTok::Close) {
                             continue 'pred;
                         }
                         lex.next();
                         depth -= 1;
-                        let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
+                        let Some(v) = finish(*frame) else { return CfgEval::Unread };
                         v
                     }
                 }
                 Some(CTok::Eq) => {
                     lex.next();
-                    let Some(CTok::Str { body: value, .. }) = lex.next() else { return CfgEval::Unread };
-                    self.has_pair(prefix, name, value)
+                    let Some(CTok::Str { body: value, token }) = lex.next() else { return CfgEval::Unread };
+                    if token.contains(['\\', '\r']) {
+                        // Validate even if the search never reaches a matching key.
+                        if !blaze_expand::decode_str_literal(token, |_| {}) {
+                            return CfgEval::Unread;
+                        }
+                        self.has_by(prefix, name, |candidate| match candidate {
+                            None => Ordering::Less,
+                            Some(candidate) => cmp_str_to_decoded(candidate, token),
+                        })
+                    } else {
+                        self.has_pair(prefix, name, value)
+                    }
                 }
-                _ => self.has_name(prefix, name),
+                Some(CTok::Close | CTok::Comma | CTok::Ident(_) | CTok::Str { .. }) | None => self.has_name(prefix, name),
             };
             // A predicate is read: fold it into the lists it ends.
             loop {
                 if depth == 0 {
                     return if lex.next().is_none() && !lex.bad { CfgEval::Val(value) } else { CfgEval::Unread };
                 }
-                let frame = &mut frames[depth - 1];
+                let Some(frame) = frames.get_mut(depth - 1) else { return CfgEval::Unread };
                 match frame.op {
                     Op::All => frame.value &= value,
                     Op::Any => frame.value |= value,
@@ -499,13 +517,31 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         lex.next();
                     }
                     Some(CTok::Close) => {}
-                    _ => return CfgEval::Unread,
+                    Some(CTok::Open | CTok::Eq | CTok::Ident(_) | CTok::Str { .. }) | None => return CfgEval::Unread,
                 }
                 depth -= 1;
-                let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
+                let Some(v) = finish(*frame) else { return CfgEval::Unread };
                 value = v;
             }
         }
+    }
+
+    /// Normalize the native test marker before both tool checks and test discovery.
+    /// Read the original content since a comment can end the contiguous path in `head`.
+    pub(crate) fn native_attr<'t>(&self, content: &'t str) -> &'t str {
+        let content = unraw(skip_attr_trivia(content));
+        if self.blaze_edition.is_some_and(|edition| edition.forces_native_entry_and_test()) {
+            let relative = skip_attr_trivia(content.strip_prefix("::").unwrap_or(content));
+            if let Some(tail) = relative.strip_prefix("blaze").map(skip_attr_trivia)
+                .and_then(|s| s.strip_prefix("::")).map(skip_attr_trivia)
+                .and_then(|s| s.strip_prefix("test")).map(skip_attr_trivia)
+            {
+                if tail.is_empty() || tail.starts_with('(') {
+                    return "test";
+                }
+            }
+        }
+        head(content)
     }
 
     /// Reads one attribute's content (`cfg(..)`, `path = ".."`, `derive(..)`, ...) into
@@ -516,15 +552,19 @@ impl<'s, 'a> Cfg<'s, 'a> {
         loop {
             let content = match next.take() {
                 Some(it) => it,
-                None if stack.len() > base => stack.pop().expect("the stack is longer than its base"),
+                None if stack.len() > base => match stack.pop() {
+                    Some(it) => it,
+                    None => break,
+                },
                 None => break,
             };
-            let content = skip_attr_trivia(content);
+            let content = unraw(skip_attr_trivia(content));
             if content.is_empty() {
                 continue;
             }
-            let name = prelude_attr(head(content));
-            if let Some(path) = cells_answer(head(content)) {
+            let path = self.native_attr(content);
+            let name = prelude_attr(path);
+            if let Some(path) = cells_answer(path) {
                 attrs.checks.push(path);
             }
             match name {
@@ -537,31 +577,31 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                     CfgEval::UnstableCfgVersion => {
                         attrs.cfg_ok = false;
-                        attrs.cfg_unread += 1;
+                        attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                         attrs.cfg_version_gated = true;
                         stack.truncate(base);
                         break;
                     }
                     CfgEval::Unread => {
                         attrs.cfg_ok = false;
-                        attrs.cfg_unread += 1;
+                        attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                         stack.truncate(base);
                         break;
                     }
                 },
                 "cfg_attr" => {
-                    attrs.cfg_attrs += 1;
+                    attrs.cfg_attrs = attrs.cfg_attrs.saturating_add(1);
                     let mut parts = SplitTop::new(args(content));
                     let Some(predicate) = parts.next() else { continue };
                     let on = match self.eval_detail(predicate) {
                         CfgEval::Val(on) => on,
                         CfgEval::UnstableCfgVersion => {
-                            attrs.cfg_unread += 1;
+                            attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                             attrs.cfg_version_gated = true;
                             false
                         }
                         CfgEval::Unread => {
-                            attrs.cfg_unread += 1;
+                            attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                             false
                         }
                     };
@@ -573,7 +613,9 @@ impl<'s, 'a> Cfg<'s, 'a> {
                                 stack.push(part);
                             }
                         }
-                        stack[start..].reverse();
+                        if let Some(added) = stack.get_mut(start..) {
+                            added.reverse();
+                        }
                     }
                 }
                 "unsafe" => next = Some(args(content).trim()),
@@ -590,7 +632,8 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 }
                 "macro_export" => {
                     attrs.macro_export = true;
-                    attrs.local_inner |= args(content).contains("local_inner_macros");
+                    attrs.local_inner |= SplitTop::new(args(content))
+                        .any(|part| blaze_expand::meta_list_ident(part) == Some("local_inner_macros"));
                 }
                 "macro_use" => {
                     attrs.macro_use = true;
@@ -657,11 +700,11 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // core/src/default.rs): the name, then the helpers as a proc derive writes
                     // them (`ProcAttr::read`'s split).
                     let mut parts = SplitTop::new(args(content));
-                    let arg = parts.next().map_or("", str::trim);
+                    let arg = parts.next().unwrap_or("").trim();
                     if !arg.is_empty() {
                         attrs.builtin_name = Some(arg);
                     }
-                    attrs.builtin_helpers = parts.map(str::trim).find(|part| head(part) == "attributes").map_or("", args);
+                    attrs.builtin_helpers = derive_helpers(parts);
                 }
                 "proc_macro" | "proc_macro_attribute" | "proc_macro_derive" => {
                     if let Some(it) = ProcAttr::read(content) {
@@ -677,7 +720,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     match (attrs.recursion_limit, parsed) {
                         (None, res) => attrs.recursion_limit = Some(res),
                         (Some(Ok(_)), Err(err)) => attrs.recursion_limit = Some(Err(err)),
-                        _ => {}
+                        (Some(Err(_)), _) | (Some(Ok(_)), Ok(_)) => {}
                     }
                 }
                 "feature" => {
@@ -786,6 +829,19 @@ fn tool_segment(path: &str) -> Option<&str> {
     path.split_once("::").map(|(first, _)| first.trim())
 }
 
+/// Compare in UTF-8 lexical order against a validated literal without storing its decoded bytes.
+fn cmp_str_to_decoded(candidate: &str, token: &str) -> Ordering {
+    let mut chars = candidate.chars();
+    let mut order = Ordering::Equal;
+    let valid = blaze_expand::decode_str_literal(token, |ch| {
+        if order == Ordering::Equal {
+            order = chars.next().cmp(&Some(ch));
+        }
+    });
+    debug_assert!(valid);
+    order.then_with(|| chars.next().cmp(&None))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CfgEval {
     Val(bool),
@@ -834,39 +890,22 @@ impl<'a> CLex<'a> {
         if self.bad {
             return None;
         }
-        while self.at < bytes.len() {
-            let c = bytes[self.at];
+        while let Some(&c) = bytes.get(self.at) {
             match c {
                 b' ' | b'\t' | b'\n' | b'\r' => self.at += 1,
                 // A comment is whitespace (the Reference, "Comments": "Non-doc comments are
                 // interpreted as a form of whitespace"); block comments nest.
                 b'/' if bytes.get(self.at + 1) == Some(&b'/') => {
-                    while self.at < bytes.len() && bytes[self.at] != b'\n' {
+                    while bytes.get(self.at).map_or(false, |&ch| ch != b'\n') {
                         self.at += 1;
                     }
                 }
                 b'/' if bytes.get(self.at + 1) == Some(&b'*') => {
-                    let mut open = 0u32;
-                    loop {
-                        if self.at + 1 >= bytes.len() {
-                            self.bad = true;
-                            return None;
-                        }
-                        match (bytes[self.at], bytes[self.at + 1]) {
-                            (b'/', b'*') => {
-                                open += 1;
-                                self.at += 2;
-                            }
-                            (b'*', b'/') => {
-                                open -= 1;
-                                self.at += 2;
-                                if open == 0 {
-                                    break;
-                                }
-                            }
-                            _ => self.at += 1,
-                        }
-                    }
+                    let Some(end) = skip_block_comment(bytes, self.at) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    self.at = end;
                 }
                 b'(' | b')' | b',' | b'=' => {
                     self.at += 1;
@@ -881,8 +920,11 @@ impl<'a> CLex<'a> {
                     let tok_start = self.at;
                     let start = self.at + 1;
                     let mut end = start;
-                    while end < bytes.len() && bytes[end] != b'"' {
-                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    while let Some(&byte) = bytes.get(end) {
+                        if byte == b'"' {
+                            break;
+                        }
+                        end += if byte == b'\\' { 2 } else { 1 };
                     }
                     if end >= bytes.len() {
                         self.bad = true;
@@ -893,7 +935,11 @@ impl<'a> CLex<'a> {
                         self.bad = true;
                         return None;
                     };
-                    return Some(CTok::Str { body: &text[start..end], token });
+                    let Some(body) = text.get(start..end) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    return Some(CTok::Str { body, token });
                 }
                 b'r' if raw_str_open(bytes, self.at).is_some() => {
                     let tok_start = self.at;
@@ -914,10 +960,14 @@ impl<'a> CLex<'a> {
                 }
                 _ if c == b'_' || c.is_ascii_alphanumeric() => {
                     let start = self.at;
-                    while self.at < bytes.len() && (bytes[self.at] == b'_' || bytes[self.at].is_ascii_alphanumeric()) {
+                    while bytes.get(self.at).map_or(false, |&ch| ch == b'_' || ch.is_ascii_alphanumeric()) {
                         self.at += 1;
                     }
-                    return Some(CTok::Ident(&text[start..self.at]));
+                    let Some(ident) = text.get(start..self.at) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    return Some(CTok::Ident(ident));
                 }
                 _ => {
                     self.bad = true;
@@ -934,11 +984,11 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// If `bytes[at..]` starts a Rust raw string literal (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`),
+/// If `bytes[at..]` starts a Rust raw string literal (`r".."`, `r#".."#`, `br#".."#`, raw C strings),
 /// returns `(body_start, hashes)` where `bytes[body_start - 1] == b'"'`. Requires the preceding
 /// byte not to be an identifier byte so identifiers ending in `r`/`br`/`cr` never trigger.
 fn raw_str_open(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
-    if at > 0 && is_ident_byte(bytes[at - 1]) {
+    if at > 0 && is_ident_byte(*bytes.get(at - 1)?) {
         return None;
     }
     let prefix_len = match bytes.get(at)? {
@@ -962,7 +1012,7 @@ fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usiz
         if b == b'"' {
             let after = end + 1;
             let tok_end = after.checked_add(hashes)?;
-            if bytes.get(after..tok_end).is_some_and(|s| s.iter().all(|&x| x == b'#')) {
+            if bytes.get(after..tok_end).map_or(false, |s| s.iter().all(|&x| x == b'#')) {
                 return Some((end, tok_end));
             }
         }
@@ -971,8 +1021,27 @@ fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usiz
     None
 }
 
+/// Given a block comment opener at `at`, return the offset after its matching close.
+fn skip_block_comment(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut depth: usize = 1;
+    let mut i = at + 2;
+    while depth > 0 {
+        let pair = (*bytes.get(i)?, *bytes.get(i + 1)?);
+        if pair == (b'/', b'*') {
+            depth += 1;
+            i += 2;
+        } else if pair == (b'*', b'/') {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
 /// One home for skipping Rust comments (`//..`, nested `/*..*/`), raw string literals
-/// (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`), quoted string literals (`".."`, `b".."`, `c".."`),
+/// (`r".."`, `r#".."#`, `br#".."#`, raw C strings), quoted string literals (`".."`, `b".."`, C strings),
 /// and char/byte literals (`','`, `'"'`, `'\''`, `'\u{..}'`, without confusing lifetimes like `'a`
 /// or `'static`) inside attribute text. Returns the byte index immediately after the skipped token
 /// or comment (`bytes.len()` if unclosed), or `None` if `bytes[at..]` does not begin one.
@@ -982,31 +1051,13 @@ pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
         match bytes.get(at + 1) {
             Some(&b'/') => {
                 let mut i = at + 2;
-                while bytes.get(i).is_some_and(|&ch| ch != b'\n') {
+                while bytes.get(i).map_or(false, |&ch| ch != b'\n') {
                     i += 1;
                 }
                 return Some(i);
             }
-            Some(&b'*') => {
-                let mut open = 1u32;
-                let mut i = at + 2;
-                while open > 0 {
-                    match (bytes.get(i), bytes.get(i + 1)) {
-                        (Some(&b'/'), Some(&b'*')) => {
-                            open += 1;
-                            i += 2;
-                        }
-                        (Some(&b'*'), Some(&b'/')) => {
-                            open -= 1;
-                            i += 2;
-                        }
-                        (Some(_), Some(_)) => i += 1,
-                        _ => return Some(bytes.len()),
-                    }
-                }
-                return Some(i);
-            }
-            _ => return None,
+            Some(&b'*') => return Some(skip_block_comment(bytes, at).unwrap_or(bytes.len())),
+            Some(_) | None => return None,
         }
     }
     if let Some((body_start, hashes)) = raw_str_open(bytes, at) {
@@ -1036,7 +1087,7 @@ pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
             }
             let limit = (at + 16).min(bytes.len());
             while i < limit {
-                match bytes[i] {
+                match *bytes.get(i)? {
                     b'\'' => return Some(i + 1),
                     b'\n' => return None,
                     _ => i += 1,
@@ -1174,6 +1225,16 @@ pub enum ProcDecls<'c> {
     Module { here: &'c [ProcExport<'c>] },
 }
 
+fn derive_helpers<'t>(parts: SplitTop<'t>) -> &'t str {
+    for part in parts {
+        let part = part.trim();
+        if head(part) == "attributes" {
+            return args(part);
+        }
+    }
+    ""
+}
+
 impl<'t> ProcAttr<'t> {
     /// Reads `proc_macro`, `proc_macro_attribute` or `proc_macro_derive(..)` (an attribute's
     /// content); `None` for any other attribute or a derive without a name.
@@ -1192,7 +1253,7 @@ impl<'t> ProcAttr<'t> {
         if name.is_empty() {
             return None;
         }
-        let helpers = parts.map(str::trim).find(|part| head(part) == "attributes").map_or("", args);
+        let helpers = derive_helpers(parts);
         Some(ProcAttr { kind, derive: Some(name), helpers })
     }
 
@@ -1293,52 +1354,25 @@ pub fn is_builtin_attr(name: &str) -> bool {
 /// The attribute's content: `#[a(b)]` and `#![a(b)]` give `a(b)`.
 pub fn strip_attr(raw: &str) -> &str {
     let s = raw.trim();
-    let s = s.strip_prefix('#').unwrap_or(s).trim_start();
-    let s = s.strip_prefix('!').unwrap_or(s).trim_start();
+    let s = skip_attr_trivia(s.strip_prefix('#').unwrap_or(s));
+    let s = skip_attr_trivia(s.strip_prefix('!').unwrap_or(s));
     let s = s.strip_prefix('[').unwrap_or(s);
     let s = s.strip_suffix(']').unwrap_or(s);
     s.trim()
 }
 
-/// Skips leading ASCII whitespace, `// ...` line comments, and nested `/* ... */` block
+/// Skips Rust Pattern_White_Space, `// ...` line comments, and nested `/* ... */` block
 /// comments from attribute text (the Reference, "Comments": comments are whitespace).
-fn skip_attr_trivia(text: &str) -> &str {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        match c {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while b.get(i).is_some_and(|&ch| ch != b'\n') {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut open = 1u32;
-                i += 2;
-                while open > 0 {
-                    match (b.get(i), b.get(i + 1)) {
-                        (Some(&b'/'), Some(&b'*')) => {
-                            open += 1;
-                            i += 2;
-                        }
-                        (Some(&b'*'), Some(&b'/')) => {
-                            open -= 1;
-                            i += 2;
-                        }
-                        (Some(_), Some(_)) => i += 1,
-                        _ => break,
-                    }
-                }
-                if open > 0 {
-                    return "";
-                }
-            }
-            _ => break,
+pub(crate) fn skip_attr_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(|c| matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'));
+        if !text.starts_with('/') {
+            return text;
         }
+        let Some(end) = skip_attr_token_or_comment(text.as_bytes(), 0) else { return text };
+        let Some(rest) = text.get(end..) else { return text };
+        text = rest;
     }
-    text.get(i..).unwrap_or("")
 }
 
 /// The path an attribute's content starts with.
@@ -1349,27 +1383,27 @@ pub fn head(content: &str) -> &str {
     let b = content.as_bytes();
     let path_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b':';
     let (mut i, mut end) = (0, 0);
-    while i < b.len() {
-        if path_byte(b[i]) {
+    while let Some(&byte) = b.get(i) {
+        if path_byte(byte) {
             i += 1;
             end = i;
             continue;
         }
-        if !b[i].is_ascii_whitespace() {
+        if !byte.is_ascii_whitespace() {
             break;
         }
         let mut j = i;
-        while j < b.len() && b[j].is_ascii_whitespace() {
+        while b.get(j).map_or(false, |ch| ch.is_ascii_whitespace()) {
             j += 1;
         }
-        let after_colons = end > 0 && b[end - 1] == b':';
-        let before_colons = j < b.len() && b[j] == b':';
-        if !(j < b.len() && path_byte(b[j]) && (after_colons || before_colons)) {
+        let Some(&next) = b.get(j) else { break };
+        let after_colons = end > 0 && b.get(end - 1) == Some(&b':');
+        if !(path_byte(next) && (after_colons || next == b':')) {
             break;
         }
         i = j;
     }
-    &content[..end]
+    content.get(..end).unwrap_or("")
 }
 
 /// A built-in attribute named by its path in a standard library's prelude
@@ -1392,26 +1426,26 @@ pub fn args(content: &str) -> &str {
     let content = skip_attr_trivia(content);
     let bytes = content.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
             i = next_i;
             continue;
         }
-        if bytes[i] == b'(' {
+        if byte == b'(' {
             let open = i;
-            let mut depth = 1u32;
+            let mut depth = 1usize;
             i += 1;
-            while i < bytes.len() {
+            while let Some(&inner) = bytes.get(i) {
                 if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
                     i = next_i;
                     continue;
                 }
-                match bytes[i] {
+                match inner {
                     b'(' => depth += 1,
                     b')' => {
                         depth -= 1;
                         if depth == 0 {
-                            return &content[open + 1..i];
+                            return content.get(open + 1..i).unwrap_or("");
                         }
                     }
                     _ => {}
@@ -1429,8 +1463,8 @@ pub fn args(content: &str) -> &str {
 pub fn string_value(content: &str) -> Option<&str> {
     let bytes = content.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
             if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
                 i = next_i;
                 continue;
@@ -1440,7 +1474,7 @@ pub fn string_value(content: &str) -> Option<&str> {
             let (body_end, _) = raw_str_close(bytes, body_start, hashes)?;
             return content.get(body_start..body_end);
         }
-        if bytes[i] == b'"' {
+        if byte == b'"' {
             let start = i + 1;
             let mut end = start;
             while let Some(&b) = bytes.get(end) {
@@ -1466,13 +1500,161 @@ pub struct SplitTop<'t> {
     text: &'t str,
     at: usize,
     start: usize,
-    paren_depth: u32,
-    angle_depth: u32,
+    paren_depth: usize,
+    angle_depth: usize,
 }
 
 impl<'t> SplitTop<'t> {
     pub fn new(text: &'t str) -> SplitTop<'t> {
         SplitTop { text, at: 0, start: 0, paren_depth: 0, angle_depth: 0 }
+    }
+
+    /// Read only the signature after the function name. An empty clause still
+    /// selects native entry, so distinguish it from a missing clause.
+    pub(crate) fn using_parameters(signature: &'t str) -> Option<impl Iterator<Item = &'t str>> {
+        let mut scan = Self::new(signature);
+        scan.top_byte(b'(')?;
+        scan.top_byte(b')')?;
+        let tail = skip_attr_trivia(signature.get(scan.at..)?);
+        let tail = if let Some(ret) = tail.strip_prefix("->") {
+            ret.get(Self::new(ret).clause_start(true)?..)?
+        } else {
+            tail
+        };
+        let after_effects = Self::after_effect_row(tail);
+        let tail = after_effects.unwrap_or(tail);
+        let clause = if let Some(bounds) = tail.strip_prefix("where").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue)) {
+            let next = bounds.get(Self::new(bounds).clause_start(true)?..)?;
+            if after_effects.is_none() { Self::after_effect_row(next).unwrap_or(next) } else { next }
+        } else {
+            tail
+        };
+        let rest = clause.strip_prefix("using").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue))?;
+        let rest = skip_attr_trivia(rest);
+        let params = if let Some(inner) = rest.strip_prefix('(') {
+            inner.get(..Self::new(inner).top_byte(b')')?)?
+        } else if let Some(inner) = rest.strip_prefix('{') {
+            inner.get(..Self::new(inner).top_byte(b'}')?)?
+        } else {
+            let end = Self::new(rest).clause_start(false).unwrap_or(rest.len());
+            let bare = rest.get(..end)?;
+            if !bare.is_empty() {
+                capability_name(bare, true)?;
+            }
+            bare
+        };
+        Some(Self::new(params).map_while(|param| capability_name(param, false)))
+    }
+
+    fn after_effect_row(text: &'t str) -> Option<&'t str> {
+        let row = skip_attr_trivia(text.strip_prefix(['/', '!'])?);
+        let tail = if let Some(inner) = row.strip_prefix('{') {
+            let mut scan = Self::new(inner);
+            scan.top_byte(b'}')?;
+            inner.get(scan.at..)?
+        } else {
+            signature_ident(row)?.1
+        };
+        Some(skip_attr_trivia(tail))
+    }
+
+    /// Stop at the first clause, before looking inside any contract predicate.
+    /// A return type or trait bound can itself be named `using`, including a qualified path.
+    fn clause_start(&mut self, scanning_type: bool) -> Option<usize> {
+        let text = self.text;
+        let mut can_end_type = !scanning_type;
+        let mut after_bang = false;
+        let mut after_ampersand = false;
+        let mut after_fn = false;
+        let mut after_fn_params = false;
+        let mut word_end = 0;
+        self.top_matching(|at, byte| {
+            if at < word_end {
+                return false;
+            }
+            if byte == b';' || (byte == b'{' && !after_bang) {
+                return true;
+            }
+            let Some((prefix, rest)) = text.split_at_checked(at) else { return false };
+            if rest.starts_with(char::is_whitespace) || rest.starts_with(['\u{200e}', '\u{200f}']) {
+                return false;
+            }
+            after_bang = byte == b'!';
+            let len = rest.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(rest.len());
+            let Some((word, suffix)) = rest.split_at_checked(len) else { return false };
+            word_end = at + len;
+            let clause = can_end_type && (word == "where"
+                || (scanning_type && (word == "using" || Self::after_effect_row(rest).is_some()))
+                || (!scanning_type && !after_fn_params && rest.starts_with("->"))
+                || (matches!(word, "requires" | "recommends" | "ensures" | "decreases" | "invariant")
+                    && !skip_attr_trivia(suffix).starts_with([':', '<'])));
+            // top_matching skips through the closing ')' after visiting '('.
+            after_fn_params = after_fn && byte == b'(';
+            after_fn = matches!(word, "fn" | "Fn" | "FnMut" | "FnOnce");
+            // A lifetime can finish a bound, but a reference still needs its referent.
+            can_end_type = !(after_ampersand && prefix.ends_with('\'')) && !(byte == b'>' && prefix.ends_with('-'))
+                && !matches!(byte, b':' | b'&' | b'*' | b'+' | b'#' | b'\'')
+                && !matches!(word, "mut" | "const" | "dyn" | "impl");
+            if byte != b'\'' {
+                after_ampersand = byte == b'&';
+            }
+            clause
+        })
+    }
+
+    fn top_byte(&mut self, wanted: u8) -> Option<usize> {
+        self.top_matching(|_, c| c == wanted)
+    }
+
+    fn top_matching(&mut self, mut wanted: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        while self.at < bytes.len() {
+            let at = self.at;
+            if let Some(next_at) = skip_attr_token_or_comment(bytes, at) {
+                self.at = next_at;
+                continue;
+            }
+            let c = *bytes.get(at)?;
+            self.at += 1;
+            if self.paren_depth == 0 && self.angle_depth == 0 && wanted(at, c) {
+                return Some(at);
+            }
+            match c {
+                b'(' | b'[' | b'{' => self.paren_depth += 1,
+                b')' | b']' | b'}' => self.paren_depth = self.paren_depth.saturating_sub(1),
+                b'<' if self.paren_depth == 0 => self.angle_depth += 1,
+                b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes.get(at - 1), Some(b'-' | b'='))) => {
+                    self.angle_depth = self.angle_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+fn signature_ident(text: &str) -> Option<(&str, &str)> {
+    let text = unraw(text);
+    let first = text.chars().next()?;
+    if first != '_' && !blaze_unicode::is_xid_start(first) {
+        return None;
+    }
+    let end = text.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(text.len());
+    text.split_at_checked(end)
+}
+
+/// A capability name, optionally mutable or raw, followed by a type or the
+/// end of a shorthand parameter. Comments may separate any two tokens.
+fn capability_name(param: &str, typed: bool) -> Option<&str> {
+    let param = skip_attr_trivia(param);
+    let param = param.strip_prefix("mut").filter(|s| !s.starts_with(blaze_unicode::is_xid_continue))
+        .map(skip_attr_trivia).unwrap_or(param);
+    let (name, tail) = signature_ident(param)?;
+    let tail = skip_attr_trivia(tail);
+    if (!typed && tail.is_empty()) || (tail.starts_with(':') && !tail.starts_with("::")) {
+        Some(name)
+    } else {
+        None
     }
 }
 
@@ -1481,32 +1663,13 @@ impl<'t> Iterator for SplitTop<'t> {
 
     fn next(&mut self) -> Option<&'t str> {
         let text = self.text;
-        let bytes = text.as_bytes();
-        while self.at < bytes.len() {
-            let at = self.at;
-            if let Some(next_at) = skip_attr_token_or_comment(bytes, at) {
-                self.at = next_at;
-                continue;
-            }
-            let c = bytes[at];
-            self.at += 1;
-            match c {
-                b'(' | b'[' | b'{' => self.paren_depth += 1,
-                b')' | b']' | b'}' => self.paren_depth = self.paren_depth.saturating_sub(1),
-                b'<' if self.paren_depth == 0 => self.angle_depth += 1,
-                b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes[at - 1], b'-' | b'=')) => {
-                    self.angle_depth = self.angle_depth.saturating_sub(1);
-                }
-                b',' if self.paren_depth == 0 && self.angle_depth == 0 => {
-                    let part = &text[self.start..at];
-                    self.start = at + 1;
-                    return Some(part);
-                }
-                _ => {}
-            }
+        if let Some(at) = self.top_byte(b',') {
+            let part = text.get(self.start..at)?;
+            self.start = at + 1;
+            return Some(part);
         }
         if self.start < text.len() {
-            let part = &text[self.start..];
+            let part = text.get(self.start..)?;
             self.start = text.len();
             if !part.trim().is_empty() {
                 return Some(part);
@@ -1638,22 +1801,21 @@ impl<'t> Iterator for PLex<'t> {
     fn next(&mut self) -> Option<Result<PTok<'t>, ()>> {
         let text = self.text;
         let bytes = text.as_bytes();
-        while self.at < bytes.len() {
+        while let Some(&c) = bytes.get(self.at) {
             let at = self.at;
-            let c = bytes[at];
             match c {
                 b' ' | b'\t' | b'\n' | b'\r' => self.at += 1,
                 b'/' if bytes.get(at + 1) == Some(&b'/') => {
-                    while self.at < bytes.len() && bytes[self.at] != b'\n' {
+                    while bytes.get(self.at).map_or(false, |&ch| ch != b'\n') {
                         self.at += 1;
                     }
                 }
                 b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                    let Some(end) = text[at + 2..].find("*/") else {
+                    let Some(end) = skip_block_comment(bytes, at) else {
                         self.at = bytes.len();
                         return Some(Err(()));
                     };
-                    self.at += end + 4;
+                    self.at = end;
                 }
                 b':' if bytes.get(at + 1) == Some(&b':') => {
                     self.at += 2;
@@ -1680,12 +1842,10 @@ impl<'t> Iterator for PLex<'t> {
                     if c == b'r' && bytes.get(self.at) == Some(&b'#') {
                         self.at += 1;
                     }
-                    while self.at < bytes.len()
-                        && (bytes[self.at] == b'_' || bytes[self.at].is_ascii_alphanumeric() || bytes[self.at] >= 0x80)
-                    {
+                    while bytes.get(self.at).map_or(false, |&ch| ch == b'_' || ch.is_ascii_alphanumeric() || ch >= 0x80) {
                         self.at += 1;
                     }
-                    return Some(Ok(PTok::Ident(unraw(&text[at..self.at]))));
+                    return Some(text.get(at..self.at).map(|ident| PTok::Ident(unraw(ident))).ok_or(()));
                 }
                 _ => {
                     self.at = bytes.len();
@@ -1716,7 +1876,10 @@ pub fn to_path<'t>(abs: bool, segments: &[&'t str], krate: CrateItemKey, alloc: 
 /// through the one resolver, [`crate::crate_roots::root_by_mark`].
 pub fn to_path_marked<'t>(abs: bool, segments: &[&'t str], first_mark: Option<blaze_expand::origin_column::TextMark>, krate: CrateItemKey, alloc: Alloc<'_>) -> Path<&'t str> {
     let (kind, taken) = to_path_head(abs, segments, first_mark, krate);
-    Path { kind, segments: with alloc = alloc { Vec::from_slice(&segments[taken..]) } }
+    let rest = segments.iter().skip(taken);
+    let mut path = with alloc = alloc { Vec::with_capacity(rest.len()) };
+    with alloc = alloc { path.extend_from_iter(rest.copied()); }
+    Path { kind, segments: path }
 }
 
 /// The kind of the path of `segments` as written in the crate `krate`, and how many of its
@@ -1735,12 +1898,26 @@ pub fn to_path_head(abs: bool, segments: &[&str], first_mark: Option<blaze_expan
         (Some("crate"), Root::Crate(k)) if k == krate => (PathKind::Crate, 1),
         (_, Root::Here) => (PathKind::DollarCrate(krate), 1),
         (_, Root::Crate(k)) => (PathKind::DollarCrate(k), 1),
-        (Some("self"), _) => (PathKind::SelfMod, 1),
-        (Some("super"), _) => {
-            let n = segments.iter().take_while(|it| **it == "super").count();
-            (PathKind::Super(u8::try_from(n).unwrap_or(u8::MAX)), n)
+        (Some("self"), Root::NotARoot) => (PathKind::SelfMod, 1),
+        (Some("super"), Root::NotARoot) => {
+            // The borrowed path walker can step through remaining `super` segments.
+            // Only consume the steps actually represented by the head.
+            let mut steps = 0u8;
+            while steps < u8::MAX && segments.get(usize::from(steps)) == Some(&"super") {
+                steps += 1;
+            }
+            (PathKind::Super(steps), usize::from(steps))
         }
-        _ => (PathKind::Plain, 0),
+        (Some(_) | None, Root::NotARoot) => (PathKind::Plain, 0),
+    }
+}
+
+// A declaration record's resolver takes all parent steps from its head. Refuse
+// an unrepresentable path before writing a suffix it would treat as a name.
+fn fits_path_head(segments: &[&str]) -> bool {
+    match segments.get(..=usize::from(u8::MAX)) {
+        Some(prefix) => !prefix.iter().all(|&name| name == "super"),
+        None => true,
     }
 }
 
@@ -1816,8 +1993,11 @@ fn parse_path_marked_with<'t>(
         match tokens.next() {
             None => break,
             Some(Ok(PTok::Colons)) => {}
-            Some(_) => return None,
+            Some(Ok(PTok::Ident(_) | PTok::Open | PTok::Close | PTok::Comma | PTok::Star) | Err(())) => return None,
         }
+    }
+    if !fits_path_head(&segments) {
+        return None;
     }
     let first_mark = segments.first().copied().and_then(mark_of);
     let (kind, taken) = match fn_macro {
@@ -1884,21 +2064,27 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<GuardedVec<
                 }
                 Some(PTok::Star) => {
                     at += 1;
+                    if !fits_path_head(&segments) {
+                        return None;
+                    }
                     out.push(UseLeaf { abs, segments: GuardedVec::from_slice_in(&segments, alloc), form: UseForm::Glob });
                     named = false;
                     break;
                 }
-                _ => return None,
+                Some(PTok::Colons | PTok::Close | PTok::Comma) | None => return None,
             }
         }
         if named {
+            if !fits_path_head(&segments) {
+                return None;
+            }
             let mut rename = Rename::Same;
             if t.get(at) == Some(&PTok::Ident("as")) {
                 at += 1;
                 rename = match t.get(at).copied() {
                     Some(PTok::Ident("_")) => Rename::Underscore,
                     Some(PTok::Ident(name)) => Rename::To(name),
-                    _ => return None,
+                    Some(PTok::Colons | PTok::Open | PTok::Close | PTok::Comma | PTok::Star) | None => return None,
                 };
                 at += 1;
             }
@@ -1924,7 +2110,7 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<GuardedVec<
                     at += 1;
                 }
                 Some(PTok::Close) => at += 1,
-                _ => return None,
+                Some(PTok::Colons | PTok::Open | PTok::Ident(_) | PTok::Star) | None => return None,
             }
             groups.pop();
         }
@@ -2005,7 +2191,7 @@ pub enum WalkNote<'t, 'a> {
     NeitherFile { at: Loc, name: &'t str, rs: GuardedString<'a>, mod_rs: GuardedString<'a> },
     /// A `#[path]` names a file the crate does not have.
     PathFileNotFound { at: Loc, path: GuardedString<'a> },
-    /// More than [`MOST_MODULES`] modules: the rest are not walked.
+    /// A cycle, more than [`MOST_MODULES`] modules or a branch past [`crate::MAX_MODULE_DEPTH`].
     TooManyModules { at: Loc },
     /// A `#[path = <macro call>]` that does not read to a string: the module is not walked.
     PathValueRefused { at: Loc, refusal: AttrValueRefusal<'t> },
@@ -2046,7 +2232,7 @@ impl Walked for Tree<'_, '_> {
     }
 
     fn macro_use(&self, module: ItemKey) -> bool {
-        self.by_key.get(&module).and_then(|&i| self.modules.get(i)).is_some_and(|m| m.macro_use)
+        self.by_key.get(&module).and_then(|&i| self.modules.get(i)).map_or(false, |m| m.macro_use)
     }
 }
 
@@ -2078,13 +2264,16 @@ pub fn walk_rows<'t, 'a: 't>(
     out: &mut GuardedVec<'a, WalkRow<'t>>,
     bump: Bump<'a>,
 ) -> Option<(bool, bool, bool)> {
+    if item.map_or(false, |idx| idx.at() >= o.items().len()) {
+        return None;
+    }
     let alloc = bump.alloc();
     // A file whose own `#![cfg]` is false has no `mod` lines to walk ([`walk`]).
     let own = item.is_none().then(|| {
         let f = file_attrs(cfg, o, text, alloc);
         (f.cfg_ok, f.no_implicit_prelude, f.macro_use)
     });
-    if own.is_some_and(|(cfg_ok, _, _)| !cfg_ok) {
+    if own.map_or(false, |(cfg_ok, _, _)| !cfg_ok) {
         return own;
     }
     for (_, child) in o.children(item) {
@@ -2113,16 +2302,29 @@ pub fn walk_rows<'t, 'a: 't>(
 /// name that is inline. A position moves with every item added before it in the file, so the
 /// module tree record keeps a module's name, and a reader of the record finds it here.
 pub fn inline_child(cfg: &Cfg<'_, '_>, o: &Outline<'_>, text: &str, parent: Option<ItemIndex>, name: &str, alloc: Alloc<'_>) -> Option<ItemIndex> {
-    for (at, child) in o.children(parent) {
-        let ItemDetail::Mod { inline: true, .. } = child.detail else { continue };
-        if child.name.map(|r| unraw(child.text(text, r))) != Some(name) {
-            continue;
+    cfg.find_inline_child(o, text, parent, alloc, |child, at| (child == name).then_some(at))
+}
+
+impl Cfg<'_, '_> {
+    /// The enabled inline modules in source order, for one lookup or a whole sibling index.
+    pub(crate) fn find_inline_child<'t>(
+        &self, o: &Outline<'_>, text: &'t str, parent: Option<ItemIndex>, alloc: Alloc<'_>,
+        mut visit: impl FnMut(&'t str, ItemIndex) -> Option<ItemIndex>,
+    ) -> Option<ItemIndex> {
+        if parent.map_or(false, |idx| idx.at() >= o.items().len()) {
+            return None;
         }
-        if item_attrs(cfg, o, child, text, alloc).cfg_ok {
-            return Some(at);
+        for (at, child) in o.children(parent) {
+            let ItemDetail::Mod { inline: true, .. } = child.detail else { continue };
+            let Some(name) = child.name.map(|r| unraw(child.text(text, r))) else { continue };
+            if item_attrs(self, o, child, text, alloc).cfg_ok {
+                if let Some(value) = visit(name, at) {
+                    return Some(value);
+                }
+            }
         }
+        None
     }
-    None
 }
 
 /// The most modules one walk makes.
@@ -2208,12 +2410,19 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
     // its `mod` lines not followed (turso's testing/stress/tests/shuttle_mvcc.rs,
     // `#![cfg(shuttle)]`, was walked and named `shuttle` unresolved, c1814).
     let mut at = if root_attrs.cfg_ok { 0 } else { tree.modules.len() };
-    while at < tree.modules.len() {
-        let m = &tree.modules[at];
+    // This is a breadth-first queue. Its tail at the start of each level
+    // bounds that level, even if #[path] repeatedly selects an ancestor.
+    let mut level_end = tree.modules.len();
+    let mut depth = 0usize;
+    while let Some(m) = tree.modules.get(at) {
+        if at == level_end {
+            depth += 1;
+            level_end = tree.modules.len();
+        }
         let (file, item, key) = (m.file, m.item, m.key);
         let o = files.outline(file);
         let text = files.text(file);
-        for (idx, child) in o.children(item) {
+        'children: for (idx, child) in o.children(item) {
             let ItemDetail::Mod { inline, .. } = child.detail else { continue };
             let mut attrs = item_attrs(cfg, o, child, text, alloc);
             if attrs.cfg_version_gated {
@@ -2233,13 +2442,16 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                     }
                 }
             }
-            if tree.modules.len() >= MOST_MODULES {
+            if depth >= crate::MAX_MODULE_DEPTH || tree.modules.len() >= MOST_MODULES {
                 tree.notes.push(WalkNote::TooManyModules { at: loc });
                 break;
             }
             let ckey = key_of(krate, key, "mod", name, 0);
             // Reborrow for this child only. Inserting a module can move its parent.
-            let parent = &tree.modules[at];
+            let Some(parent) = tree.modules.get(at) else {
+                tree.notes.push(WalkNote::TooManyModules { at: loc });
+                break;
+            };
             let (dir, path_dir) = (&parent.dir, &parent.path_dir);
             let mut cpath = GuardedString::with_capacity_in(parent.path.len() + 2 + name.len(), alloc);
             cpath.push_str(parent.path.as_str());
@@ -2358,6 +2570,22 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 tree.notes.push(WalkNote::PathFileNotFound { at: loc, path: target });
                 continue;
             };
+            // Repeating the same file and lookup directories on this branch
+            // would enqueue the same children forever. Siblings may share files.
+            let mut ancestor = Some(at);
+            while let Some(index) = ancestor {
+                let Some(prior) = tree.modules.get(index) else {
+                    tree.notes.push(WalkNote::TooManyModules { at: loc });
+                    continue 'children;
+                };
+                if prior.item.is_none() && prior.file == cfile
+                    && prior.dir.as_str() == cdir.as_str() && prior.path_dir.as_str() == cpdir.as_str()
+                {
+                    tree.notes.push(WalkNote::TooManyModules { at: loc });
+                    continue 'children;
+                }
+                ancestor = prior.parent;
+            }
             let fattrs = file_attrs(cfg, files.outline(cfile), files.text(cfile), alloc);
             if fattrs.cfg_version_gated {
                 tree.notes.push(WalkNote::UnstableCfgVersion { at: Loc { file: cfile, offset: 0 } });
@@ -2445,8 +2673,7 @@ pub struct CallSrc<'t> {
     pub input: &'t str,
     pub kind: CallShape,
     pub loc: Loc,
-    /// The file (absolute, the reader's path space) the call's text is written in: its `Loc`'s
-    /// file, or the file an `include!` read on the way ([`Fragment::written`]). Where an
+    /// The absolute path of the call's `Loc` file ([`Fragment::written`]). Where an
     /// `include!` call reads from (core `macros/mod.rs`: "relative to the current file").
     pub written: &'t str,
     pub depth: u32,
@@ -2471,9 +2698,7 @@ pub struct CallSrc<'t> {
     pub on: Option<&'t str>,
 }
 
-/// The attribute macro a blaze-edition binary's root `fn main` is the input of when none is
-/// written (D104; blaze-unit-graph `Implicit::entry`): bstd's `#[bstd::main]`, which the edition
-/// names `std`. Absolute, so no item of the program shadows it.
+/// Legacy implicit entry macro (D104). Native Blaze entries bypass this call.
 pub const IMPLICIT_MAIN: &str = "::std::main";
 
 /// The proc-macro harness call's path (D175, [`CallRole::ProcMacroHarness`]): a word no path
@@ -2489,9 +2714,10 @@ pub const PROC_MACRO_DECLS_FN: &str = "__blaze_pm_decls";
 /// The C-ABI symbol exporting the proc-macro crate's `Client` slice length for native Tier-2
 /// proc-macro executables.
 pub const PROC_MACRO_DECLS_LEN_FN: &str = "__blaze_pm_decls_len";
-/// The static's text up to its list (the attributes rustc puts on it).
-const HARNESS_HEAD: &str =
-    "#[rustc_proc_macro_decls]\n#[used]\n#[allow(deprecated)]\npub static _DECLS: &[::proc_macro::bridge::client::Client] = &[";
+/// Both generated lists may name deprecated macros, even under a crate-wide deny.
+const HARNESS_LINT: &str = concat!("#[", "allow(deprecated)", "]\n");
+/// The list of clients exported by each copy of the harness.
+const HARNESS_LIST: &str = ": &[::proc_macro::bridge::client::Client] = &[";
 /// One entry's path up to its constructor.
 const HARNESS_CLIENT: &str = "::proc_macro::bridge::client::Client::";
 
@@ -2530,16 +2756,19 @@ fn push_harness_entries(text: &mut GuardedString<'_>, entries: &[ProcHarnessEntr
 /// in order.
 pub fn proc_macro_harness_text<'a>(entries: &[ProcHarnessEntry<'a>], bump: Bump<'a>) -> &'a str {
     let mut text = GuardedString::new_in(bump.alloc());
-    text.push_str(HARNESS_HEAD);
+    text.push_str("#[rustc_proc_macro_decls]\n#[used]\n");
+    text.push_str(HARNESS_LINT);
+    text.push_str("pub static _DECLS");
+    text.push_str(HARNESS_LIST);
     push_harness_entries(&mut text, entries);
     text.push_str("];\n");
     text.push_str(
         "#[cfg(not(any(target_arch = \"wasm32\", target_arch = \"wasm64\")))]\n\
-         #[unsafe(export_name = \"__blaze_pm_decls\")]\n\
-         #[allow(deprecated)]\n\
-         pub extern \"C\" fn __blaze_pm_decls() -> *const ::proc_macro::bridge::client::Client {\n\
-         \x20   static DECLS: &[::proc_macro::bridge::client::Client] = &[",
+         #[unsafe(export_name = \"__blaze_pm_decls\")]\n",
     );
+    text.push_str(HARNESS_LINT);
+    text.push_str("pub extern \"C\" fn __blaze_pm_decls() -> *const ::proc_macro::bridge::client::Client {\n    static DECLS");
+    text.push_str(HARNESS_LIST);
     push_harness_entries(&mut text, entries);
     text.push_str(
         "];\n\
@@ -2659,83 +2888,44 @@ pub struct BodySrc<'t> {
 }
 
 impl<'t> BodySrc<'t> {
-    /// The entry for an item of `detail` and `text`, if its body or head const blocks may
-    /// write an item or macro block.
+    /// The expression-bearing text and whether it may write an item or macro block.
     ///
     /// For `Impl`, `header` is the impl header without its `{ ... }` assoc-item body; for
     /// `Trait`, `blaze_zir::nested::trait_head(text)` strips its `{ ... }` assoc-item
     /// body; for every other item form (`Fn`, `Const`, `Static`, `TypeAlias`, `TraitAlias`,
     /// `Struct`, `Enum`, `Union`, and associated members), the whole item text is scanned.
-    #[expect(clippy::too_many_arguments, reason = "internal body source constructor forwarding lowering fields")]
     fn of(
         detail: ItemDetail,
         sig: &'t str,
         impl_header: Option<&'t str>,
-        key: ItemKey,
-        module: ItemKey,
         text: &'t str,
-        loc: Loc,
-        written: &'t str,
-        depth: u32,
-        place: (ItemKey, u32),
-        marks: Option<crate::crate_roots::TextMarks<'t>>,
-        tokens: FragmentTokens<'_, 't>,
-    ) -> Option<BodySrc<'t>> {
-        let scan_text: &'t str = match detail {
+    ) -> Option<(&'t str, bool)> {
+        Some(match detail {
             ItemDetail::Fn { body_holds_items }
             | ItemDetail::Const { body_holds_items }
-            | ItemDetail::Static { body_holds_items } => {
-                if (body_holds_items && blaze_zir::nested::may_write_block(text))
-                    || blaze_zir::nested::has_writing_block(sig)
-                {
-                    text
-                } else {
-                    return None;
-                }
-            }
+            | ItemDetail::Static { body_holds_items } => (
+                text,
+                (body_holds_items && blaze_zir::nested::may_write_block(text))
+                    || blaze_zir::nested::has_writing_block(sig),
+            ),
             ItemDetail::TypeAlias | ItemDetail::TraitAlias => {
-                if blaze_zir::nested::has_writing_block(text) {
-                    text
-                } else {
-                    return None;
-                }
+                (text, blaze_zir::nested::has_writing_block(text))
             }
             ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => {
-                if blaze_zir::nested::adt_has_writing_block(text) {
-                    text
-                } else {
-                    return None;
-                }
+                (text, blaze_zir::nested::adt_has_writing_block(text))
             }
             ItemDetail::Trait => {
                 let head = blaze_zir::nested::trait_head(text);
-                if blaze_zir::nested::has_writing_block(head) {
-                    head
-                } else {
-                    return None;
-                }
+                (head, blaze_zir::nested::has_writing_block(head))
             }
             ItemDetail::Impl => {
                 let header = impl_header?;
-                if blaze_zir::nested::has_writing_block(header) {
-                    header
-                } else {
-                    return None;
-                }
+                (header, blaze_zir::nested::has_writing_block(header))
             }
-            _ => return None,
-        };
-        Some(BodySrc {
-            key,
-            module,
-            text: scan_text,
-            loc,
-            written,
-            included_dir: None,
-            depth,
-            place,
-            marks,
-            tokens: tokens.get_for_body(),
+            ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+            | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+            | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+            | ItemDetail::Error | ItemDetail::Unhandled { .. } => return None,
         })
     }
 }
@@ -2750,6 +2940,7 @@ pub struct LangSrc<'t> {
 /// A `mod` item written by a macro, or inside a module one wrote.
 #[derive(Clone, Copy, Debug)]
 pub struct ModMade<'t> {
+    pub origin: ModuleOrigin,
     pub key: ItemKey,
     pub name: &'t str,
     /// The item in the outline it was lowered from.
@@ -2803,6 +2994,8 @@ pub enum LowerNoteKind<'t> {
     DerivePathNotRead,
     UseWithoutTree,
     UseTreeNotRead,
+    /// A user glob in a Blaze package. The note carries the use tree and source offset.
+    WildcardImport { file: &'t str, edition: edition::BlazeEdition },
     PreludeImportNotOneGlob,
     MacroRulesWithoutBody,
     MacroWithoutBody,
@@ -2828,6 +3021,9 @@ impl fmt::Display for LowerNoteKind<'_> {
             LowerNoteKind::DerivePathNotRead => f.write_str("derive path not read"),
             LowerNoteKind::UseWithoutTree => f.write_str("use without a tree"),
             LowerNoteKind::UseTreeNotRead => f.write_str("use tree not read"),
+            LowerNoteKind::WildcardImport { file, edition } => {
+                write!(f, "{} forbids wildcard imports in {file}. Import each name explicitly", edition.manifest())
+            }
             LowerNoteKind::PreludeImportNotOneGlob => f.write_str("#[prelude_import] that is not one glob"),
             LowerNoteKind::MacroRulesWithoutBody => f.write_str("macro_rules! without a body"),
             LowerNoteKind::MacroWithoutBody => f.write_str("macro without a body"),
@@ -2915,10 +3111,8 @@ pub struct LowerCx<'c, 'p, W: ?Sized> {
     pub walked: &'c W,
     /// Where its procedural macros are declared from.
     pub procs: ProcDecls<'p>,
-    /// D104: this is the root module's own fragment of a crate whose `Implicit::entry` is set:
-    /// its top-level `fn main` is [`IMPLICIT_MAIN`]'s input unless an attribute macro is
-    /// written on it or the file exports its own entry ([`exports_entry`]). False for every
-    /// other module and every expansion.
+    /// The root fragment of a crate with `Implicit::entry` set. Only legacy entries use
+    /// [`IMPLICIT_MAIN`], subject to written attributes and [`exports_entry`].
     pub entry: bool,
     /// D175: this is the root module's own fragment of a proc-macro crate
     /// (`Implicit::proc_macro`): it ends with the crate's harness call
@@ -3004,6 +3198,8 @@ impl<'t> FragmentTokens<'_, 't> {
 /// One fragment's text and place.
 #[derive(Clone, Copy)]
 pub struct Fragment<'c, 't> {
+    /// Sorted name offsets emitted by the block renderer in `text`, empty for ordinary source.
+    pub synthetic_blocks: &'c [u32],
     /// The module its names are declared in.
     pub module: ItemKey,
     /// Its key: the module's, or the call's.
@@ -3055,6 +3251,18 @@ pub fn lower_in<'p: 't, 't, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<'_, 'p, 
 /// Like [`lower_in`], with distinct allocators for the returned transient [`Lowered`] vectors
 /// (`out_alloc`) and per-call temporaries (`scratch`).
 pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<'_, 'p, W>, fragment: Fragment<'_, 't>, out_alloc: Alloc<'o>, scratch: Alloc<'s>, bump: Bump<'a>) -> Lowered<'t, 'a, 'o> {
+    lower_with_copies(cx, fragment, None, out_alloc, scratch, bump)
+}
+
+/// A rewritten block retains file positions for the source slices copied into it.
+pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
+    cx: LowerCx<'_, 'p, W>,
+    fragment: Fragment<'_, 't>,
+    copies: Option<(u32, &[crate::crate_roots::Copied])>,
+    out_alloc: Alloc<'o>,
+    scratch: Alloc<'s>,
+    bump: Bump<'a>,
+) -> Lowered<'t, 'a, 'o> {
     let alloc = bump.alloc();
     let entry = cx.entry
         && fragment.items.is_none()
@@ -3062,11 +3270,17 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         && matches!(fragment.at, Where::File(_))
         && !exports_entry(cx.cfg, fragment.outline, fragment.text, scratch);
     let harness = cx.harness && fragment.items.is_none() && fragment.members_of.is_none();
+    let mut tools = guard(Set::new(), scratch);
+    with alloc = scratch {
+        for &tool in cx.tools {
+            tools.0.insert(tool);
+        }
+    }
     let mut low = Lower {
         entry,
         harness,
         krate: cx.krate,
-        tools: cx.tools,
+        tools,
         edition: cx.edition,
         cfg: cx.cfg,
         walked: cx.walked,
@@ -3075,9 +3289,11 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         text: fragment.text,
         outline: fragment.outline,
         at: fragment.at,
+        copies,
         written: fragment.written,
         depth: fragment.depth,
         made: fragment.made,
+        synthetic_blocks: fragment.synthetic_blocks,
         kept: fragment.kept,
         order: cx.order,
         marks: fragment.marks,
@@ -3114,6 +3330,10 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
     // The entries left to lower, each a run of siblings (`at..end`): an extern block's items
     // are lowered in its place, before its next sibling.
     let outline = fragment.outline;
+    if fragment.items.map_or(false, |idx| idx.at() >= outline.items().len()) {
+        low.note(LowerNoteKind::ItemNotRead, 0, "module outside fragment outline");
+        return low.out;
+    }
     if let Some(owner) = fragment.members_of {
         low.assoc(None, owner);
         return low.out;
@@ -3138,6 +3358,19 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         }
     }
     with alloc = scratch {
+        // Body readers reconstruct each generated key at index zero. Reserve just those
+        // sibling slots before any identically named user module can claim one.
+        if !fragment.synthetic_blocks.is_empty() {
+            for (_, child) in outline.children(fragment.items) {
+                if matches!(child.detail, ItemDetail::Mod { inline: true, .. })
+                    && ModuleOrigin::of_item(child, fragment.synthetic_blocks).is_block()
+                {
+                    if let Some(name) = child.name {
+                        low.seen.0.insert((fragment.owner, "mod", child.text(fragment.text, name)), 1);
+                    }
+                }
+            }
+        }
         let mut runs = guard(Vec::new(), scratch);
         runs.0.push(children_run(outline, fragment.items));
         while let Some(run) = runs.0.as_mut_slice().last_mut() {
@@ -3146,9 +3379,20 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
                 continue;
             }
             let at = run.0;
-            let item = &outline.items()[at];
+            let Some(item) = outline.items().get(at) else {
+                low.note(LowerNoteKind::ItemNotRead, 0, "item outside fragment outline");
+                break;
+            };
+            let Ok(index) = u32::try_from(at) else {
+                low.note(LowerNoteKind::ItemNotRead, item.range.start, "item index outside u32");
+                break;
+            };
+            if item.end.at() <= at || item.end.at() > run.1 {
+                low.note(LowerNoteKind::ItemNotRead, item.range.start, "invalid item subtree");
+                break;
+            }
             run.0 = item.end.at();
-            let idx = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
+            let idx = ItemIndex(index);
             if low.item(idx, item) {
                 runs.0.push(children_run(outline, Some(idx)));
             }
@@ -3172,7 +3416,7 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     harness: bool,
     krate: CrateItemKey,
     /// [`LowerCx::tools`].
-    tools: &'c [&'c str],
+    tools: Guarded<'s, Set<&'c str>>,
     edition: Edition,
     cfg: &'c Cfg<'c, 'c>,
     walked: &'c W,
@@ -3181,10 +3425,13 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     text: &'t str,
     outline: &'c Outline<'c>,
     at: Where,
+    /// Physical base and relative ranges in this fragment, sorted by destination.
+    copies: Option<(u32, &'c [crate::crate_roots::Copied])>,
     /// [`Fragment::written`].
     written: &'t str,
     depth: u32,
     made: bool,
+    synthetic_blocks: &'c [u32],
     /// [`Fragment::kept`].
     kept: Option<u32>,
     /// [`LowerCx::order`].
@@ -3223,11 +3470,160 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         }
     }
 
+    fn copied_offset(&self, offset: u32, len: u32) -> Option<u32> {
+        let (base, copies) = self.copies?;
+        let end = copies.partition_point(|copy| copy.to <= offset);
+        let copy = copies.get(end.checked_sub(1)?)?;
+        let within = offset - copy.to;
+        if len > copy.len.checked_sub(within)? {
+            return None;
+        }
+        base.checked_add(copy.from)?.checked_add(within)
+    }
+
     fn loc(&self, offset: u32) -> Loc {
         match self.at {
             Where::File(file) => Loc { file, offset },
-            Where::Expansion(loc) => loc,
+            Where::Expansion(loc) => match self.copied_offset(offset, 1) {
+                Some(offset) => Loc { file: loc.file, offset },
+                // Generated wrappers and ordinary macro output stand at their invocation.
+                None => loc,
+            },
         }
+    }
+
+    fn body(&mut self, item: &Item, key: ItemKey, whole: &'t str, impl_header: Option<&'t str>) {
+        let Some((text, writes)) = BodySrc::of(
+            item.detail, item.text(self.text, item.signature), impl_header, whole,
+        ) else { return };
+        // A block containing only a use does not need a rendered module.
+        if let Some(edition) = self.cfg.blaze_edition
+            && edition.denies_glob_imports()
+            && text.contains("use") && text.contains('*')
+        {
+            self.local_wildcards(text, edition, item.range.start);
+        }
+        if !writes {
+            return;
+        }
+        let mut body = BodySrc {
+            key,
+            module: self.module,
+            text,
+            loc: self.loc(item.range.start),
+            written: self.written,
+            included_dir: None,
+            depth: self.depth,
+            place: (self.owner, self.pos),
+            marks: self.marks,
+            tokens: self.tokens.get_for_body(),
+        };
+        if self.copies.is_some() {
+            // Keep the slice indexed by the writer's marks and tokens. Carry its
+            // physical start separately, including for a trimmed impl header.
+            let Some(start) = crate::expansion_origins::offset_in(self.text, body.text) else {
+                self.note(LowerNoteKind::ItemNotRead, item.range.start, "local body outside fragment");
+                return;
+            };
+            let Ok(len) = u32::try_from(body.text.len()) else {
+                self.note(LowerNoteKind::ItemNotRead, start, "local body too large");
+                return;
+            };
+            let Some(from) = self.copied_offset(start, len) else {
+                self.note(LowerNoteKind::ItemNotRead, start, "local body crosses a block copy boundary");
+                return;
+            };
+            body.loc.offset = from;
+        }
+        self.out.bodies.push(body);
+    }
+
+    fn local_wildcards(&mut self, whole: &'t str, edition: edition::BlazeEdition, item_start: u32) {
+        use blaze_zir::nested::{NestedEnd, NestedKind, scan};
+
+        let mut pending = GuardedVec::new_in(self.scratch);
+        pending.push(whole);
+        while let Some(text) = pending.pop() {
+            let nested = with alloc = self.scratch { scan(text) };
+            if nested.end != NestedEnd::Whole {
+                let at = crate::expansion_origins::offset_in(self.text, text).unwrap_or(item_start);
+                self.note(LowerNoteKind::ItemNotRead, at, "incomplete block scan while checking wildcard imports");
+                self.failed_import(to_path_marked(false, &[], None, self.krate, self.alloc), at);
+                return;
+            }
+            // Written blocks go through ItemDetail::Use with their copied file
+            // offsets. Only inspect items that the renderer will omit.
+            let written = crate::expanded_blocks::written(&nested, self.scratch);
+            for local in nested.items.iter().filter(|local| {
+                written.get(wide(local.block)) == Some(&false)
+                    && matches!(local.kind, NestedKind::Use | NestedKind::Fn | NestedKind::Const | NestedKind::Static)
+            }) {
+                let Some(part) = local.range.get(text).filter(|s| s.contains('*') && s.contains("use")) else { continue };
+                let mut gated = GuardedString::new_in(self.scratch);
+                let mut parent = Some(local.block);
+                while let Some(block) = parent.and_then(|b| nested.blocks.get(wide(b))) {
+                    for range in [block.attrs, block.elem_attrs] {
+                        crate::expanded_blocks::emit_cfg_attrs(text, range, &mut gated, &mut |_| {}, self.scratch);
+                    }
+                    parent = block.parent;
+                }
+                let prefix = gated.len();
+                let source = if gated.is_empty() {
+                    part
+                } else {
+                    gated.push_str(part);
+                    gated.as_str()
+                };
+                let outline = blaze_zir::file_items::outline_item(source, self.edition, self.scratch);
+                let Some(item) = outline.items().first() else { continue };
+                let attrs = item_attrs(self.cfg, &outline, item, source, self.scratch);
+                if !attrs.cfg_ok || attrs.prelude_import {
+                    continue;
+                }
+                if local.kind != NestedKind::Use {
+                    pending.push(part);
+                    continue;
+                }
+                let ItemDetail::Use { tree: Some(tree) } = item.detail else { continue };
+                let Some(at) = crate::expansion_origins::offset_in(self.text, part) else { continue };
+                let range = item.in_file(tree).to_usize();
+                let Some(tree_text) = range.start.checked_sub(prefix)
+                    .and_then(|start| part.get(start..start.checked_add(range.len())?)) else {
+                    self.note(LowerNoteKind::UseTreeNotRead, at, part);
+                    continue;
+                };
+                if let Some(leaves) = use_leaves(tree_text, self.scratch) {
+                    self.reject_wildcard(&leaves, edition, at, tree_text);
+                } else {
+                    self.note(LowerNoteKind::UseTreeNotRead, at, tree_text);
+                }
+            }
+        }
+    }
+
+    /// Keep one failed import site per tree. A refused star is a literal path
+    /// segment, never a glob edge or a binding. Cells fails at that segment
+    /// even if nobody reads the name.
+    fn reject_wildcard(&mut self, leaves: &[UseLeaf<'t, '_>], edition: edition::BlazeEdition, at: u32, tree: &'t str) {
+        let Some(leaf) = leaves.iter().find(|leaf| matches!(leaf.form, UseForm::Glob)) else { return };
+        self.note(LowerNoteKind::WildcardImport { file: self.written, edition }, at, tree);
+        let mark = leaf.segments.first().and_then(|s| self.mark_of(s));
+        self.failed_import(to_path_marked(leaf.abs, &leaf.segments, mark, self.krate, self.alloc), at);
+    }
+
+    fn failed_import(&mut self, mut path: Path<&'t str>, at: u32) {
+        let pos = self.next_pos();
+        with alloc = self.alloc {
+            path.segments.push("*");
+            self.out.decls.0.uses.push(UseDecl {
+                path,
+                leaf: UseForm::Named { rename: Rename::Underscore, types_only: false },
+                vis: WrittenVis::Private,
+                pos,
+            });
+        }
+        let loc = self.loc(at);
+        self.out.use_locs.push(loc);
     }
 
     fn note(&mut self, kind: LowerNoteKind<'t>, offset: u32, what: &'t str) {
@@ -3288,17 +3684,21 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // crate's tools (a tool the root registers included: the Reference, `attributes.tool`).
         // A tool's attribute is inert and the item is kept, never the input of a call the cells
         // then skip (names-attr-3: the item vanished).
-        attrs.attr_macro = attrs.takers.iter().copied().find(|p| tool_segment(p).is_none_or(|t| !self.tools.contains(&t)));
-        // A registered tool's path is inert, never an after-derive call.
-        let mut k = 0;
-        while k < attrs.others.len() {
-            if tool_segment(attrs.others[k]).is_some_and(|t| self.tools.contains(&t)) {
-                attrs.others.remove_shift(k);
-                attrs.derives_before.remove_shift(k);
-            } else {
-                k += 1;
+        attrs.attr_macro = attrs.takers.iter().copied().find(|p| tool_segment(p).map_or(true, |t| !self.tools.0.contains(&t)));
+        // Keep names and their derive counts in lockstep and in source order.
+        let mut kept = 0;
+        for read in 0..attrs.others.len() {
+            if attrs.others.get(read).and_then(|&path| tool_segment(path)).map_or(false, |t| self.tools.0.contains(&t)) {
+                continue;
             }
+            if kept != read {
+                attrs.others.swap(kept, read);
+                attrs.derives_before.swap(kept, read);
+            }
+            kept += 1;
         }
+        attrs.others.truncate(kept);
+        attrs.derives_before.truncate(kept);
         // A value written as a macro call (`#[lang = stringify!(x)]`), read where the crate's
         // edition and the allocator are at hand (task/attr_value.rs); one that does not read
         // is refused by name and leaves the attribute unset.
@@ -3326,8 +3726,11 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
 
     fn vis(&self, item: &Item) -> WrittenVis<Path<&'t str>> {
         let path = |r| {
-            parse_path_marked_in(item.text(self.text, r), self.krate, &|s| self.mark_of(s), self.scratch, self.alloc)
-                .unwrap_or_else(|| to_path(false, &[item.text(self.text, r)], self.krate, self.alloc))
+            let text = item.text(self.text, r);
+            match parse_path_marked_in(text, self.krate, &|s| self.mark_of(s), self.scratch, self.alloc) {
+                Some(path) => path,
+                None => to_path(false, &[text], self.krate, self.alloc),
+            }
         };
         match item.visibility {
             WrittenVis::Private => WrittenVis::Private,
@@ -3366,6 +3769,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// extern block's).
     fn item(&mut self, idx: ItemIndex, item: &Item) -> bool {
         let text = self.text;
+        let Some(whole) = text.get(item.range.to_usize()) else {
+            self.note(LowerNoteKind::ItemNotRead, item.range.start, "item outside fragment text");
+            return false;
+        };
         let attrs = self.attrs(item);
         if attrs.cfg_version_gated {
             self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
@@ -3385,21 +3792,23 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let at = item.range.start;
         let name = item.name.map(|r| unraw(item.text(text, r)));
         let key = self.key(self.owner, kind_tag(item.detail.kind()), name.unwrap_or(""));
-        let whole = &text[item.range.start as usize..item.range.end as usize];
         // A procedural macro's function under another attribute macro (alloy-sol-macro's
         // `#[proc_macro] #[proc_macro_error] pub fn sol`) is declared from its text: the
         // Reference, "Procedural Macros": a proc-macro crate exports only its procedural
         // macros, so the attribute can change the function's body, which no name outside the
         // crate reads, and not what the crate exports. Its call is not made.
         let proc_fn = attrs.proc_macro.is_some() && matches!(item.detail, ItemDetail::Fn { .. });
-        // D104: a blaze binary's root `fn main` with no attribute macro written is the input of
-        // `std::main`, as if `#[::std::main]` stood outermost: the same call as a written one.
+        // Blaze builds the host wrapper directly only for a native capability
+        // signature. A plain main still supplies the implicit attribute's input.
         let implicit = self.entry
             && !proc_fn
             && attrs.attr_macro.is_none()
             && item.parent.is_none()
             && name == Some("main")
-            && matches!(item.detail, ItemDetail::Fn { .. });
+            && matches!(item.detail, ItemDetail::Fn { .. })
+            && !(self.cfg.blaze_edition.is_some_and(|edition| edition.forces_native_entry_and_test()) && item.name.is_some_and(|r| {
+                SplitTop::using_parameters(item.text(text, Range::new(r.end, item.signature.end))).is_some()
+            }));
         // rustc's `take_first_attr` takes attributes in written order, a derive among them: the
         // first taker written after a derive (a path `::derive_where::derive_where_visited` is
         // always one) runs after that derive, on the item the derive saw. And in an expansion a
@@ -3413,8 +3822,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // back when the `derive` stood after it, attr-order-1): the cells answer it first.
         let derive_target = matches!(item.detail, ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union);
         let after_derive = derive_target
-            && attrs.attr_macro.is_some_and(|taker| {
-                let derived_first = attrs.others.iter().position(|&o| o == taker).is_some_and(|k| attrs.derives_before[k] > 0);
+            && attrs.attr_macro.map_or(false, |taker| {
+                let derived_first = attrs.others.iter().position(|&o| o == taker)
+                    .and_then(|k| attrs.derives_before.get(k))
+                    .map_or(false, |&count| count > 0);
                 let underived = attrs.derives.is_empty() || self.order == AttrOrder::Written;
                 derived_first || (self.depth > 0 && underived && !taker.contains("::"))
             });
@@ -3453,10 +3864,27 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // (attr-order-1): the derives before the next name, the names up to the next derive, the
         // keep call; the keep call's own fragment (`kept`) goes on from there, and once every
         // name is answered the item is lowered here with the derives written after the last.
-        let answered = self.kept.map_or(0, |n| n as usize);
+        let answered = self.kept.map_or(0, wide);
+        if answered > attrs.others.len() {
+            self.note(LowerNoteKind::ItemNotRead, at, "kept attribute count exceeds item attributes");
+            return false;
+        }
+        // Earlier fragments ran the derives preceding the last answered attribute.
+        let Some(previous) = attrs.derives_before.get(..answered) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "missing kept attribute counts");
+            return false;
+        };
+        let run = match (self.kept, self.order) {
+            (Some(_), AttrOrder::DerivesAtOnce) => attrs.derives.len(),
+            (None, AttrOrder::DerivesAtOnce) | (_, AttrOrder::Written) => previous.last().copied().unwrap_or(0),
+        };
+        let Some(remaining) = attrs.derives.get(run..) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "invalid kept derive count");
+            return false;
+        };
         let staged = derive_target && (after_derive || (!attrs.derives.is_empty() && !attrs.others.is_empty()));
         if staged && answered < attrs.others.len() && (self.kept.is_none() || self.order == AttrOrder::Written) {
-            self.after_derive_takers(idx, item, &attrs, whole, answered);
+            self.after_derive_takers(idx, item, &attrs, whole, answered, run);
             return false;
         }
         // The item's own text, only now: an item an attribute macro takes is replaced by the
@@ -3470,16 +3898,14 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let tokens = self.call_tokens(call.expr, crate::nested_input::InputCut::Whole);
             let loc = self.loc(at);
             let place = (self.owner, self.pos);
-            self.out.values.push(crate::attr_values::ValueSite { item: key, attr, module: self.module, place, loc, written: self.written, value: call.expr, tokens });
+            self.out.values.push(crate::attr_values::ValueSite {
+                item: key, attr, module: self.module, depth: self.depth, place, loc, written: self.written, value: call.expr, tokens,
+            });
         }
         self.attr_checks(idx, at, &attrs.checks);
         // The derives the stages before this fragment did not send: all of them on an item no
         // name stands after; none in a keep call's fragment under the planted order.
-        let run = match (self.kept, self.order) {
-            (Some(_), AttrOrder::DerivesAtOnce) => attrs.derives.len(),
-            _ => helper_checks::ran_before(&attrs, answered),
-        };
-        self.derive_calls(idx, item, at, &attrs.derives[run..], whole);
+        self.derive_calls(idx, item, at, remaining, whole);
         self.helper_checks(idx, item, &attrs, run);
         // A `#[lang]` on an item of an `extern` block naming a WEAK lang item is a use of the
         // item another crate defines, not a declaration of it: rustc's lang item collector takes
@@ -3490,7 +3916,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // `panic_fmt`'s and `panic_nounwind_fmt`'s bodies: filed as rows, two keys for one name
         // stopped every check that links core (front2 index.rs `LangTwice`) once those bodies'
         // blocks were written as modules.
-        let foreign = item.parent.is_some_and(|p| matches!(self.outline.item(p).detail, ItemDetail::ExternBlock { .. }));
+        let foreign = item.parent.and_then(|p| self.outline.items().get(p.at()))
+            .map_or(false, |parent| matches!(parent.detail, ItemDetail::ExternBlock { .. }));
         let declared_lang = attrs.lang.filter(|lang| !(foreign && WEAK_LANG_ITEMS.contains(lang)));
         if let Some(lang) = declared_lang {
             let loc = self.loc(at);
@@ -3503,9 +3930,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             self.out.langs.push(LangSrc { name: "blaze_provide", key, loc });
         }
         let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
-        if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), impl_header, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
-            self.out.bodies.push(body);
-        }
+        self.body(item, key, whole, impl_header);
         match item.detail {
             ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. } => {
                 if let Some(name) = name.filter(|it| *it != "_") {
@@ -3561,7 +3986,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                         continue;
                     }
                     let Some(vname) = v.name.map(|r| unraw(v.text(text, r))) else { continue };
-                    let record = v.body.is_some_and(|r| v.text(text, r).trim_start().starts_with('{'));
+                    let record = v.body.map_or(false, |r| v.text(text, r).trim_start().starts_with('{'));
                     let vkey = self.key(key, "variant", vname);
                     // `#[lang]` on a variant (core's `ControlFlow::{Continue, Break}`, `Option::{Some,
                     // None}`, `Result::{Ok, Err}`, `Poll::{Ready, Pending}`): `?` desugars to them.
@@ -3590,9 +4015,14 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 if self.made || matches!(self.at, Where::Expansion(_)) {
                     // Keyed by the fragment it is written in (the call, or the made module).
                     let pos = self.next_pos();
-                    let key = self.key(self.owner, "mod", name);
+                    let origin = ModuleOrigin::of_item(item, self.synthetic_blocks);
+                    let key = match origin {
+                        ModuleOrigin::Named => self.key(self.owner, "mod", name),
+                        ModuleOrigin::AnonBlock => key_of(self.krate, self.owner, "mod", name, 0),
+                    };
                     let loc = self.loc(at);
                     self.out.mods_made.push(ModMade {
+                        origin,
                         key,
                         name,
                         item: idx,
@@ -3623,7 +4053,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     return false;
                 };
                 let tree_text = item.text(text, tree);
-                let Some(leaves) = use_leaves(tree_text, self.scratch) else {
+                let Some(mut leaves) = use_leaves(tree_text, self.scratch) else {
                     self.note(LowerNoteKind::UseTreeNotRead, at, tree_text);
                     return false;
                 };
@@ -3633,9 +4063,21 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                             let loc = self.loc(at);
                             self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
                         }
-                        _ => self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text),
+                        [] | [UseLeaf { form: UseForm::Named { .. }, .. }] | [_, _, ..] => {
+                            self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text);
+                        }
                     }
                     return false;
+                }
+                // Only the renderer's leading lexical edge is exempt. A second
+                // identical use written by the caller is still a wildcard.
+                let lexical = self.out.decls.0.uses.is_empty()
+                    && item.parent.and_then(|p| self.outline.items().get(p.at()))
+                        .is_some_and(|parent| ModuleOrigin::of_item(parent, self.synthetic_blocks).is_block())
+                    && tree_text == "super::*";
+                if let Some(edition) = self.cfg.blaze_edition.filter(|edition| !lexical && edition.denies_glob_imports()) {
+                    self.reject_wildcard(&leaves, edition, at, tree_text);
+                    leaves.retain(|leaf| !matches!(leaf.form, UseForm::Glob));
                 }
                 for leaf in leaves {
                     let pos = self.next_pos();
@@ -3850,6 +4292,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let written_by = parent.is_none().then_some(self.owner);
         let mut members = GuardedVec::new_in(self.alloc);
         for (idx, item) in outline.children(parent) {
+            let Some(whole) = text.get(item.range.to_usize()) else {
+                self.note(LowerNoteKind::ItemNotRead, item.range.start, "member outside fragment text");
+                continue;
+            };
             let attrs = self.attrs(item);
             if attrs.cfg_version_gated {
                 self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
@@ -3858,7 +4304,6 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 continue;
             }
             let name = item.name.map(|r| unraw(item.text(text, r)));
-            let whole = &text[item.range.start as usize..item.range.end as usize];
             if let Some(path) = attrs.attr_macro {
                 // The item is the call's input: what it declares is the expansion's (any later
                 // attribute macros too, lowered from the expansion with `members_of = Some(parent_key)`).
@@ -3880,14 +4325,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let is_call = matches!(item.detail, ItemDetail::MacroCall { .. });
             let key_owner = match written_by {
                 Some(call) if is_call => call,
-                _ => parent_key,
+                Some(_) | None => parent_key,
             };
             let key = self.key(key_owner, "assoc", name.unwrap_or(""));
             members.push(Member { key, name, item: idx, detail: item.detail, text: whole, written_by });
             self.attr_checks(idx, item.range.start, &attrs.checks);
-            if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), None, key, self.module, whole, self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
-                self.out.bodies.push(body);
-            }
+            self.body(item, key, whole, None);
             if is_call {
                 self.fn_like_call(idx, item, key, Some(parent_key));
             }
@@ -3912,7 +4355,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
 /// The inside of a delimited token tree's text: `{ a }` gives ` a `.
 pub fn inside(text: &str) -> &str {
     let t = text.trim();
-    if t.len() >= 2 && matches!(t.as_bytes()[0], b'(' | b'[' | b'{') { &t[1..t.len() - 1] } else { t }
+    t.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        .or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .or_else(|| t.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .unwrap_or(t)
 }
 
 /// The call shapes a macro's rules (`body`, inside its braces) are written for, as the pinned
@@ -3931,7 +4377,7 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
     let tokens = stream.tokens();
     let ident = |at: usize| match tokens.get(at) {
         Some(t) if matches!(t.kind, TokenKind::Ident { .. }) => Some(stream.text_of(t)),
-        _ => None,
+        Some(_) | None => None,
     };
     let mut shapes: Option<MacroShapes> = None;
     let mut at = 0;
@@ -3941,17 +4387,17 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
         let shape = match ident(head) {
             Some("attr") if opens => CallShape::Attr,
             Some("derive") if opens => CallShape::Derive,
-            _ => CallShape::FnLike,
+            Some(_) | None => CallShape::FnLike,
         };
         shapes = Some(shapes.map_or(MacroShapes::of(shape), |s| s.with(shape)));
-        while at < tokens.len() {
-            match tokens[at].kind {
+        while let Some(token) = tokens.get(at) {
+            match token.kind {
                 TokenKind::Open(_) => at = stream.close_of(at).map_or(tokens.len(), |close| close + 1),
                 TokenKind::Punct { char: ';', .. } => {
                     at += 1;
                     break;
                 }
-                _ => at += 1,
+                TokenKind::Punct { .. } | TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Close(_) => at += 1,
             }
         }
     }
@@ -3961,7 +4407,7 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
 /// The first line of `text` that is not blank, trimmed, at most 80 characters.
 pub fn first_line(text: &str) -> &str {
     let line = text.lines().find(|it| !it.trim().is_empty()).unwrap_or("").trim();
-    line.char_indices().nth(80).map_or(line, |(at, _)| &line[..at])
+    line.char_indices().nth(80).and_then(|(at, _)| line.get(..at)).unwrap_or(line)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4048,12 +4494,12 @@ pub fn crate_root<'t, 'a>(
 ) -> CrateRootBuilder<&'t str> {
     let attrs = input.attrs;
     let tree = input.tree;
-    let root = tree.modules[0].key;
+    let root = tree.modules.first().map_or_else(|| root_key(input.krate), |module| module.key);
     let prelude = match input.prelude_import {
         Some(PreludeImport { abs: false, segments, loc }) => {
             // `use prelude::rust_2024::*` at the root: a path of modules from the root.
             let mut at = 0usize;
-            let mut found = true;
+            let mut found = !tree.modules.is_empty();
             for segment in segments.iter() {
                 if *segment == "self" || *segment == "crate" {
                     continue;
@@ -4066,8 +4512,8 @@ pub fn crate_root<'t, 'a>(
                     }
                 }
             }
-            if found {
-                Some(tree.modules[at].key)
+            if let Some(module) = tree.modules.get(at).filter(|_| found) {
+                Some(module.key)
             } else {
                 notes.push(RootNote::PreludeNotModules { at: *loc, segments: GuardedVec::from_slice_in(segments, alloc) });
                 None
@@ -4115,7 +4561,9 @@ pub fn crate_root<'t, 'a>(
         // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
         // declarations win over later ones (including the injected `std`/`core` item appended last
         // in 2015). Carry insertion order so an in-place sort needs no global scratch allocation.
-        let mut externs = GuardedVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
+        let mut externs = GuardedVec::<(&'t str, usize, ItemKey)>::with_capacity_in(
+            input.extern_crates.len() + plan.extern_prelude.len(), alloc,
+        );
         for e in input.extern_crates {
             let target = match e.target {
                 ExternTarget::SelfCrate => Some(root),
@@ -4161,7 +4609,7 @@ pub fn crate_root<'t, 'a>(
             }
         }
         {
-            let mut seen = guard(Set::new(), alloc);
+            let mut seen = guard(Set::<&'t str>::new(), alloc);
             for &(name, def, shapes) in input.macro_exports {
                 if seen.0.insert(name) {
                     cr.macro_exports.push((name, def, shapes));
@@ -4189,4 +4637,98 @@ pub fn crate_tools<'t, 'a>(root: &Attrs<'t, '_>, alloc: Alloc<'a>) -> GuardedVec
     tools.sort_unstable();
     tools.dedup();
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cfg, skip_attr_token_or_comment, use_leaves};
+
+    #[test]
+    fn inside_requires_matching_ascii_delimiters() {
+        assert_eq!(super::inside(" (é) "), "é");
+        assert_eq!(super::inside("(é"), "(é");
+        assert_eq!(super::inside("[é}"), "[é}");
+    }
+
+    #[test]
+    fn path_cycle_stops_before_enqueuing_the_root_again() {
+        const TEXT: &str = r#"#[path = "lib.rs"] mod cycle;"#;
+        struct Source(super::Outline<'static>);
+        impl super::Files<'static> for Source {
+            fn find(&self, path: &str) -> Option<u32> {
+                (path == "/src/lib.rs").then_some(0)
+            }
+            fn text(&self, _file: u32) -> &'static str { TEXT }
+            fn outline(&self, _file: u32) -> &super::Outline<'_> { &self.0 }
+        }
+        let bump = blaze_own::testing::bump();
+        let edition = super::Edition::E2021;
+        let files = Source(blaze_zir::file_items::outline(TEXT, edition, bump.alloc()));
+        let cfg = Cfg::from_atoms(&[], bump.alloc());
+        let krate = super::CrateItemKey(super::ContentId([1; 32]));
+        let tree = super::walk(&files, &cfg, krate, "root", 0, "/src", edition, bump);
+        assert_eq!(tree.modules.len(), 1);
+        assert!(matches!(tree.notes.as_slice(), [super::WalkNote::TooManyModules { .. }]));
+    }
+
+    #[test]
+    fn parent_steps_are_never_discarded() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = super::CrateItemKey(super::ContentId([1; 32]));
+        let supers = ["super"; 256];
+        let (kind, taken) = super::to_path_head(false, &supers, None, krate);
+        assert_eq!(kind, super::PathKind::Super(255));
+        assert_eq!(&supers[taken..], &["super"]);
+        let mut path = super::GuardedString::new_in(alloc);
+        for _ in 0..256 {
+            path.push_str("super::");
+        }
+        path.push_str("X");
+        let limit = &path["super::".len()..];
+        assert!(use_leaves(limit, alloc).is_some());
+        let parsed = super::guard(super::parse_path(limit, krate, alloc).expect("255 steps"), alloc);
+        assert_eq!(parsed.0.kind, super::PathKind::Super(255));
+        assert!(use_leaves(&path, alloc).is_none());
+        assert!(super::parse_path(&path, krate, alloc).is_none());
+    }
+
+    #[test]
+    fn use_path_skips_only_closed_nested_comments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let leaves = use_leaves("a::/* outer /* inner */ still */X", alloc).expect("valid use path");
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].segments.as_slice(), &["a", "X"]);
+
+        let unclosed = "a::/* outer /* inner */X";
+        assert!(use_leaves(unclosed, alloc).is_none());
+        assert_eq!(skip_attr_token_or_comment(unclosed.as_bytes(), 3), Some(unclosed.len()));
+    }
+
+    #[test]
+    fn macro_export_uses_only_the_named_option() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = Cfg::from_atoms(&[], alloc);
+        for (content, local) in [
+            ("macro_export(/* local_inner_macros */)", false),
+            ("macro_export(/* ( */ local_inner_macros,)", true),
+            ("r#macro_export(r#local_inner_macros)", true),
+        ] {
+            let mut attrs = super::Attrs::new_in(alloc);
+            cfg.attr(&mut attrs, content, &mut super::GuardedVec::new_in(alloc));
+            assert!(attrs.macro_export);
+            assert_eq!(attrs.local_inner, local);
+        }
+    }
+
+    #[test]
+    fn cfg_compares_decoded_string_values() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let atoms = [("feature", None), ("feature", Some("fo")), ("feature", Some("foo")), ("feature", Some("food"))];
+        let cfg = Cfg::from_atoms(&atoms, alloc);
+        assert_eq!(cfg.eval(r#"feature = "\x66oo""#), Some(true));
+        assert_eq!(cfg.eval(r#"feature = r"foo""#), Some(true));
+        assert_eq!(cfg.eval(r#"feature = "\x66ooo""#), Some(false));
+        assert_eq!(cfg.eval(r#"feature = "\q""#), None);
+        assert_eq!(cfg.eval(r#"missing = "\q""#), None);
+    }
 }

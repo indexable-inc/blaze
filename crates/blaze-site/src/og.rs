@@ -4,15 +4,16 @@
 //! + our ACTUAL Rust GPU Slug + SDF fragment shader (`gpu::slug::slug_site_fs`).
 //!
 //! - Zero `&PageModel` access — ALL text, glyphs, roles, icons, and metadata are queried directly
-//!   from `blaze_ecs::World` via `ecs_query!` and `world.singleton::<SiteMeta<A>>()`.
+//!   from `blaze_ecs::World` via `World::query` and `world.singleton::<SiteMeta<A>>()`.
 //! - Zero hardcoded pixel coordinates — layout is solved by `blaze_ui::LayoutEngine` over SwiftUI-
 //!   style ECS entities.
 //! - Zero headless browser, zero external image crates, zero `as` casts, zero stops, zero recursion!
 
 use core::alloc::Allocator;
 
-use blaze_ecs::{ChildOf, World, ecs_query};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_ecs::{ChildOf, Entity, World, guarded::{GuardedIn, guard_in}};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased, String as OwnString};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::slug_shader::{SiteInst, SiteUniform, SlugSiteVaryings, slug_site_fs};
 use blaze_ui::{
@@ -42,30 +43,29 @@ pub struct OgStats {
     pub glyph_count: u32,
 }
 
-struct ShapedRun<A: Allocator + Copy> {
-    glyphs: OwnVec<ShapedGlyph, A>,
+struct ShapedRun<'a> {
+    glyphs: GuardedIn<'a, Vec<ShapedGlyph>>,
     adv_em: f32,
 }
 
-impl<A: Allocator + Copy> ShapedRun<A> {
-    fn empty_in(alloc: A) -> Self {
-        Self { glyphs: OwnVec::new_in(alloc), adv_em: 0.0 }
+impl<'a> ShapedRun<'a> {
+    fn empty_in(alloc: Alloc<'a>) -> Self {
+        Self { glyphs: guard_in(Vec::new(), alloc), adv_em: 0.0 }
     }
 
     fn is_empty(&self) -> bool {
-        self.glyphs.is_empty()
+        self.glyphs.0.is_empty()
     }
 }
 
 /// Convert a slice of ECS-stored [`Word`]s into a [`ShapedRun`] ready for SwiftUI `ShapedText`.
-fn pack_words_run<A: Allocator + Copy>(
+fn pack_words_run<'a, A: Allocator + Copy>(
     words: &[Word<A>],
     theme: SiteTheme,
     override_ink: Option<Rgba>,
     keep_role_colors: bool,
-    alloc: A,
-) -> Result<ShapedRun<A>, SiteError> {
-    let mut glyphs: OwnVec<ShapedGlyph, A> = OwnVec::new_in(alloc);
+) -> Result<ShapedRun<'a>, SiteError> using alloc: Alloc<'a> {
+    let mut glyphs = guard_in(Vec::new(), alloc);
     let mut x_em = 0.0f32;
     let mut last_drawn_end = 0.0f32;
 
@@ -85,7 +85,7 @@ fn pack_words_run<A: Allocator + Copy>(
             }
             let gid = u32::try_from(g).unwrap_or(0);
             let gx = x_em + w.xs.get(k).copied().unwrap_or(0.0);
-            glyphs
+            glyphs.0
                 .try_push(ShapedGlyph { glyph_id: gid, x_em: gx, color: col })
                 .map_err(|r| SiteError::Alloc(r.why))?;
         }
@@ -98,16 +98,36 @@ fn pack_words_run<A: Allocator + Copy>(
     Ok(ShapedRun { glyphs, adv_em: last_drawn_end })
 }
 
-/// Query ALL card content directly from `blaze_ecs::World` (`ecs_query!` + `singleton`), compose
+/// Typed queries have infallible callbacks. Preserve the first shaping error and
+/// stop visiting further words while the query finishes its traversal.
+fn visit_tagged_words<'a, Tag: 'static, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
+    queried: &mut u32,
+    mut visit: impl FnMut(&EcsWords<A>) -> Result<(), SiteError>,
+) -> Result<(), SiteError>
+using alloc: Alloc<'a> {
+    let mut result = Ok(());
+    world.query::<&EcsWords<A>>().with_tag::<Tag>()?.each(|words| {
+        if result.is_ok() {
+            *queried = queried.saturating_add(1);
+            result = visit(words);
+        }
+    })?;
+    result
+}
+
+/// Query ALL card content directly from `blaze_ecs::World` (`World::query` + `singleton`), compose
 /// the `1200×630` card using SwiftUI-style ECS primitives (`ViewScope`), lay it out with
 /// `blaze_ui::LayoutEngine`, and extract Rust GPU Slug/SDF [`SiteInst`] quads.
-pub fn build_og_scene<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
+/// Use `storage` for every growth and release of `insts`.
+pub fn build_og_scene<'a, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
     table: &SlugFontTable<A>,
     dark: bool,
-    insts: &mut OwnVec<SiteInst, A>,
-    alloc: A,
-) -> Result<OgStats, SiteError> {
+    insts: &mut Vec<SiteInst>,
+    storage: A,
+) -> Result<OgStats, SiteError>
+using alloc: Alloc<'a> {
     insts.clear();
     let theme = if dark { SiteTheme::dark() } else { SiteTheme::light() };
     let mut queried: u32 = 0;
@@ -116,134 +136,124 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
     // 1. Query ALL text, glyph runs, icons, and metadata strictly FROM the ECS!
     // -------------------------------------------------------------------------
     let mut wordmark_run = ShapedRun::empty_in(alloc);
-    ecs_query!(world, &EcsWords<A>, tag(SiteWordmark) => |w| {
-        queried = queried.saturating_add(1);
+    visit_tagged_words::<SiteWordmark, A>(world, &mut queried, |w| {
         if wordmark_run.is_empty() {
-            if let Ok(run) = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_1), false, alloc) {
-                wordmark_run = run;
-            }
+            wordmark_run = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_1), false)?;
         }
+        Ok(())
     })?;
 
     // Backed-by stream (e.g. `Backed by [yc.svg] Y Combinator`): split cleanly at `ImageName::Yc`!
     let mut backed_before = ShapedRun::empty_in(alloc);
     let mut backed_after = ShapedRun::empty_in(alloc);
     let mut has_yc_badge = false;
-    let mut yc_letter = OwnString::new_in(alloc);
-    ecs_query!(world, &EcsWords<A>, tag(SiteBacked) => |w| {
-        queried = queried.saturating_add(1);
+    let mut yc_letter = OwnString::new_in(storage);
+    visit_tagged_words::<SiteBacked, A>(world, &mut queried, |w| {
         let slice = w.0.as_slice();
         let yc_pos = slice.iter().position(|wd| wd.image == Some(ImageName::Yc));
         if let Some(pos) = yc_pos {
             has_yc_badge = true;
             if let Some(before) = slice.get(..pos) {
-                if let Ok(run) = pack_words_run(before, theme, Some(theme.ink_3), false, alloc) {
-                    backed_before = run;
-                }
+                backed_before = pack_words_run(before, theme, Some(theme.ink_3), false)?;
             }
             if let Some(after) = slice.get(pos + 1..) {
                 // Extract the single-letter monogram from the ECS words (e.g. `"Y"` in `"Backed by Y Combinator"`).
                 if let Some(mono) = after.iter().find(|wd| wd.text.as_str().chars().count() == 1) {
                     if let Some(ch) = mono.text.as_str().chars().next() {
-                        let _ = yc_letter.try_push(ch);
+                        yc_letter.try_push(ch)?;
                     }
                 } else if let Some(first_after) = after.first() {
                     if let Some(ch) = first_after.text.as_str().chars().next() {
-                        let _ = yc_letter.try_push(ch);
+                        yc_letter.try_push(ch)?;
                     }
                 }
-                if let Ok(run) = pack_words_run(after, theme, Some(theme.ink_3), false, alloc) {
-                    backed_after = run;
-                }
+                backed_after = pack_words_run(after, theme, Some(theme.ink_3), false)?;
             }
-        } else if let Ok(run) = pack_words_run(slice, theme, Some(theme.ink_3), false, alloc) {
-            backed_before = run;
+        } else {
+            backed_before = pack_words_run(slice, theme, Some(theme.ink_3), false)?;
         }
+        Ok(())
     })?;
 
     // Domain string from Flecs-style ECS singleton `SiteMeta<A>`
     let domain_str = match world.singleton::<SiteMeta<A>>()? {
         Some(meta) => {
             queried = queried.saturating_add(1);
-            OwnString::try_from_str_in(meta.domain.as_str(), alloc)?
+            OwnString::try_from_str_in(meta.domain.as_str(), storage)?
         }
-        None => OwnString::new_in(alloc),
+        None => OwnString::new_in(storage),
     };
 
     // Hero headline from `SiteHeroTitle` (automatically stripping trailing superscript footnote mark)
     let mut hero_run = ShapedRun::empty_in(alloc);
-    ecs_query!(world, &EcsWords<A>, tag(SiteHeroTitle) => |w| {
-        queried = queried.saturating_add(1);
+    visit_tagged_words::<SiteHeroTitle, A>(world, &mut queried, |w| {
         if hero_run.is_empty() {
             let slice = w.0.as_slice();
             let mut end = slice.len();
-            if slice.last().is_some_and(|wd| wd.role == RoleName::TitleMark || wd.raise > 0.0) {
+            if slice.last().map_or(false, |wd| wd.role == RoleName::TitleMark || wd.raise > 0.0) {
                 end = end.saturating_sub(1);
             }
             if let Some(trimmed) = slice.get(..end) {
-                if let Ok(run) = pack_words_run(trimmed, theme, Some(theme.ink_1), false, alloc) {
-                    hero_run = run;
-                }
+                hero_run = pack_words_run(trimmed, theme, Some(theme.ink_1), false)?;
             }
         }
+        Ok(())
     })?;
 
     // Install command from `SiteInstallCmd` (preserving role syntax colors!)
     let mut cmd_run = ShapedRun::empty_in(alloc);
-    ecs_query!(world, &EcsWords<A>, tag(SiteInstallCmd) => |w| {
-        queried = queried.saturating_add(1);
+    visit_tagged_words::<SiteInstallCmd, A>(world, &mut queried, |w| {
         if cmd_run.is_empty() {
-            if let Ok(run) = pack_words_run(w.0.as_slice(), theme, None, true, alloc) {
-                cmd_run = run;
-            }
+            cmd_run = pack_words_run(w.0.as_slice(), theme, None, true)?;
         }
+        Ok(())
     })?;
 
     // Copy button label from `SiteCopyLabel`
     let mut copy_run = ShapedRun::empty_in(alloc);
-    ecs_query!(world, &EcsWords<A>, tag(SiteCopyLabel) => |w| {
-        queried = queried.saturating_add(1);
+    visit_tagged_words::<SiteCopyLabel, A>(world, &mut queried, |w| {
         if copy_run.is_empty() {
-            if let Ok(run) = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_2), false, alloc) {
-                copy_run = run;
-            }
+            copy_run = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_2), false)?;
         }
+        Ok(())
     })?;
 
     // Top 3 feature headlines queried via `(ChildOf, list_ent)` + `SiteFeatureItem` ordered by `ChildOrder`!
-    let mut bullet_runs: OwnVec<(u32, ShapedRun<A>), A> = OwnVec::new_in(alloc);
-    let list_ent = ecs_query!(world, &ChildOrder, tag(SiteFeatureList))?.first_entity()?;
+    let mut bullet_runs = [None, None, None];
+    let list_ent = world.query::<&ChildOrder>().with_tag::<SiteFeatureList>()?.first_entity()?;
     if let Some(list_e) = list_ent {
         queried = queried.saturating_add(1);
-        ecs_query!(world, &EcsWords<A>, &ChildOrder, tag(SiteFeatureItem), (ChildOf, list_e) => |w, ord| {
-            queried = queried.saturating_add(1);
-            if let Ok(run) = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_2), false, alloc) {
-                let _ = bullet_runs.try_push((ord.0, run));
-            }
-        })?;
-        // Insertion sort by `ChildOrder` (stable, deterministic, zero stops)
-        let mut i = 1usize;
-        while i < bullet_runs.len() {
-            let mut j = i;
-            while j > 0 {
-                let swap = match (bullet_runs.get(j - 1), bullet_runs.get(j)) {
-                    (Some(a), Some(b)) => a.0 > b.0,
-                    _ => false,
-                };
-                if !swap {
+        // Retain only the first three in stable sibling order, then shape those three.
+        let mut first: [Option<(u32, Entity)>; 3] = [None; 3];
+        world.query::<(&EcsWords<A>, &ChildOrder)>()
+            .with_tag::<SiteFeatureItem>()?
+            .with_relation::<ChildOf>(list_e)?
+            .each_with_entity(|entity, (_, ord)| {
+                queried = queried.saturating_add(1);
+                let mut slots = first.iter_mut();
+                while let Some(slot) = slots.next() {
+                    if slot.as_ref().map_or(false, |current| current.0 <= ord.0) {
+                        continue;
+                    }
+                    let mut displaced = slot.replace((ord.0, entity));
+                    for later in slots {
+                        core::mem::swap(later, &mut displaced);
+                    }
                     break;
                 }
-                bullet_runs.as_mut_slice().swap(j - 1, j);
-                j -= 1;
+            })?;
+        for (run, item) in bullet_runs.iter_mut().zip(first) {
+            if let Some((_, entity)) = item {
+                let words = world.get::<EcsWords<A>>(entity)?.ok_or(SiteError::InvalidModel)?;
+                *run = Some(pack_words_run(words.0.as_slice(), theme, Some(theme.ink_2), false)?);
             }
-            i += 1;
         }
     }
 
     // -------------------------------------------------------------------------
     // 2. Compose the 1200×630 card with SwiftUI-style ECS primitives!
     // -------------------------------------------------------------------------
-    let mut view_world = World::new_in(alloc)?;
+    let mut view_world = guard_in(World::new()?, alloc);
     let card_inner_w = 1200.0 - 2.0 * 28.0 - 2.0 * 56.0; // 1032px
     let title_size = if hero_run.adv_em > 0.01 {
         (card_inner_w / hero_run.adv_em).min(64.0)
@@ -258,7 +268,7 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
     };
     let yc_orange = Rgba::new(251.0 / 255.0, 101.0 / 255.0, 30.0 / 255.0, 1.0);
 
-    let mut scope = ViewScope::root(&mut view_world, alloc);
+    let mut scope = ViewScope::root(&mut view_world.0, storage);
     let card_root = scope
         .z_stack(|outer| {
             // Main obsidian card container (`VStack`)
@@ -267,13 +277,13 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
                     // Header row (`HStack`): wordmark | [Y] Backed by Y Combinator  <Spacer>  domain
                     col.h_stack(16.0, |hdr| {
                         if !wordmark_run.is_empty() {
-                            hdr.shaped_text(wordmark_run.glyphs, 30.0, wordmark_run.adv_em)?;
+                            hdr.shaped_text(wordmark_run.glyphs.0.as_slice(), 30.0, wordmark_run.adv_em)?;
                         }
                         if !backed_before.is_empty() || has_yc_badge || !backed_after.is_empty() {
                             hdr.divider(1.5, 22.0, theme.line_2)?;
                             hdr.h_stack(9.0, |bk| {
                                 if !backed_before.is_empty() {
-                                    bk.shaped_text(backed_before.glyphs, 20.0, backed_before.adv_em)?;
+                                    bk.shaped_text(backed_before.glyphs.0.as_slice(), 20.0, backed_before.adv_em)?;
                                 }
                                 if has_yc_badge {
                                     bk.z_stack(|badge| {
@@ -297,7 +307,7 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
                                     .corner_radius(5.0)?;
                                 }
                                 if !backed_after.is_empty() {
-                                    bk.shaped_text(backed_after.glyphs, 20.0, backed_after.adv_em)?;
+                                    bk.shaped_text(backed_after.glyphs.0.as_slice(), 20.0, backed_after.adv_em)?;
                                 }
                                 Ok(())
                             })?;
@@ -323,7 +333,7 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
 
                     // Hero headline (`ShapedText` queried straight from ECS `SiteHeroTitle`)
                     if !hero_run.is_empty() {
-                        col.shaped_text(hero_run.glyphs, title_size, hero_run.adv_em)?;
+                        col.shaped_text(hero_run.glyphs.0.as_slice(), title_size, hero_run.adv_em)?;
                     }
 
                     // Fixed gap before install command box
@@ -332,13 +342,13 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
                     // Install command box (`HStack` with rounded plate + stroke + `Spacer` + Copy pill)
                     col.h_stack(16.0, |cmd_box| {
                         if !cmd_run.is_empty() {
-                            cmd_box.shaped_text(cmd_run.glyphs, cmd_size, cmd_run.adv_em)?;
+                            cmd_box.shaped_text(cmd_run.glyphs.0.as_slice(), cmd_size, cmd_run.adv_em)?;
                         }
                         cmd_box.spacer()?;
                         if !copy_run.is_empty() {
                             cmd_box
                                 .z_stack(|pill| {
-                                    pill.shaped_text(copy_run.glyphs, 18.5, copy_run.adv_em)?;
+                                    pill.shaped_text(copy_run.glyphs.0.as_slice(), 18.5, copy_run.adv_em)?;
                                     Ok(())
                                 })?
                                 .padding_xy(22.0, 10.0)?
@@ -360,18 +370,13 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
 
                     // Top 3 ECS feature items (`VStack` of `HStack { Circle, ShapedText }`)
                     col.v_stack(16.0, |list_v| {
-                        let take_n = bullet_runs.len().min(3);
-                        bullet_runs.truncate(take_n);
-                        bullet_runs.as_mut_slice().reverse();
-                        let mut idx = 0usize;
-                        while let Some((_, run)) = bullet_runs.pop() {
+                        for (idx, run) in bullet_runs.into_iter().flatten().enumerate() {
                             let dot_col = if idx == 0 { theme.fire } else { theme.ink_4 };
                             list_v.h_stack(16.0, |row| {
                                 row.circle(8.0, dot_col)?;
-                                row.shaped_text(run.glyphs, 25.0, run.adv_em)?;
+                                row.shaped_text(run.glyphs.0.as_slice(), 25.0, run.adv_em)?;
                                 Ok(())
                             })?;
-                            idx += 1;
                         }
                         Ok(())
                     })?
@@ -401,15 +406,15 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
     // -------------------------------------------------------------------------
     // 3. Run `blaze_ui::LayoutEngine` on our SwiftUI ECS view tree & extract Slug quads!
     // -------------------------------------------------------------------------
-    let mut layout = LayoutEngine::new_in(alloc);
-    let mut draw = DrawList::new_in(alloc);
+    let mut layout = LayoutEngine::new_in(storage);
+    let mut draw = DrawList::new_in(storage);
     let view_nodes = layout.compute(
-        &mut view_world,
+        &mut view_world.0,
         card_root,
         Rect::new(0.0, 0.0, f32::from(u16::try_from(OG_WIDTH).unwrap_or(1200)), f32::from(u16::try_from(OG_HEIGHT).unwrap_or(630))),
         &mut draw,
     )?;
-    let glyph_count = extract_slug_insts(&view_world, layout.paint_order.as_slice(), table, insts)?;
+    let glyph_count = extract_slug_insts(&view_world.0, layout.paint_order(), table, insts, storage)?;
 
     Ok(OgStats {
         width: OG_WIDTH,
@@ -423,41 +428,45 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
 
 /// Render the `1200×630` Open Graph card into an `RGBA8` pixel buffer by executing our **actual
 /// Rust GPU fragment shader** (`gpu::slug::slug_site_fs`) directly on the CPU!
-pub fn render_og_card_rgba<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
+/// Use `storage` for every growth and release of `rgba_out`.
+pub fn render_og_card_rgba<'a, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
     table: &SlugFontTable<A>,
     dark: bool,
-    rgba_out: &mut OwnVec<u8, A>,
-    alloc: A,
-) -> Result<OgStats, SiteError> {
-    let mut insts: OwnVec<SiteInst, A> = OwnVec::new_in(alloc);
-    let stats = build_og_scene(world, table, dark, &mut insts, alloc)?;
+    rgba_out: &mut Vec<u8>,
+    storage: A,
+) -> Result<OgStats, SiteError>
+using alloc: Alloc<'a> {
+    let erased = Erased::new(storage);
+    let scratch = erased.handle();
+    let mut insts = guard_in(Vec::new(), scratch);
+    let stats = build_og_scene(world, table, dark, &mut insts.0, storage)?;
 
     let w = usize::try_from(OG_WIDTH).unwrap_or(1200);
     let h = usize::try_from(OG_HEIGHT).unwrap_or(630);
     let total_bytes = w.saturating_mul(h).saturating_mul(4);
-    rgba_out.clear();
-    rgba_out.try_reserve(total_bytes)?;
-
     let theme = if dark { SiteTheme::dark() } else { SiteTheme::light() };
-    let bg_r = float_to_u8(theme.bg.0[0]);
-    let bg_g = float_to_u8(theme.bg.0[1]);
-    let bg_b = float_to_u8(theme.bg.0[2]);
-    for _ in 0..w.saturating_mul(h) {
-        rgba_out.try_push(bg_r).map_err(|r| SiteError::Alloc(r.why))?;
-        rgba_out.try_push(bg_g).map_err(|r| SiteError::Alloc(r.why))?;
-        rgba_out.try_push(bg_b).map_err(|r| SiteError::Alloc(r.why))?;
-        rgba_out.try_push(255).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-
-    let mut curves_v4: OwnVec<Vec4, A> = OwnVec::try_with_capacity_in(table.curves.len(), alloc)?;
-    for c in table.curves.as_slice() {
-        curves_v4.try_push(vec4(c[0], c[1], c[2], c[3])).map_err(|r| SiteError::Alloc(r.why))?;
+    let [red, green, blue, _] = theme.bg.0;
+    let bg_r = float_to_u8(red);
+    let bg_g = float_to_u8(green);
+    let bg_b = float_to_u8(blue);
+    let mut curves_v4 = guard_in(Vec::new(), scratch);
+    with alloc = scratch {
+        curves_v4.0.try_reserve_exact(table.curves().len().min(crate::MAX_INITIAL_CAPACITY))?;
+        for &[x, y, z, w] in table.curves() {
+            curves_v4.0.try_push(vec4(x, y, z, w)).map_err(|r| SiteError::Alloc(r.why))?;
+        }
+        rgba_out.try_reserve(total_bytes.saturating_sub(rgba_out.len()))?;
+        rgba_out.clear();
+        for _ in 0..w.saturating_mul(h) {
+            rgba_out.try_extend_from_slice(&[bg_r, bg_g, bg_b, 255])?;
+        }
     }
     let tex_px = [Vec4::splat(1.0)];
     let tex = Texture2d::from_rgba32f(1, 1, &tex_px);
     let smp = Sampler::LINEAR_CLAMP;
 
+    let [ink_r, ink_g, ink_b, _] = theme.ink_1.0;
     let uniform = SiteUniform {
         view_origin: vec4(
             f32::from(u16::try_from(OG_WIDTH).unwrap_or(1200)),
@@ -466,20 +475,15 @@ pub fn render_og_card_rgba<A: Allocator + Copy + 'static>(
             0.0,
         ),
         pulse: vec4(0.0, 0.0, 1.0, 0.0),
-        pulse_ink: vec4(
-            theme.ink_1.0[0],
-            theme.ink_1.0[1],
-            theme.ink_1.0[2],
-            if dark { 1.0 } else { 0.0 },
-        ),
+        pulse_ink: vec4(ink_r, ink_g, ink_b, if dark { 1.0 } else { 0.0 }),
         slug: vec4(0.008, 0.88, 1.12, 0.22),
     };
 
     let fb = rgba_out.as_mut_slice();
-    let bands = table.bands.as_slice();
-    let curves = curves_v4.as_slice();
+    let bands = table.bands();
+    let curves = curves_v4.0.as_slice();
 
-    for inst in insts.as_slice() {
+    for inst in insts.0.as_slice() {
         let rx = inst.rect.x;
         let ry = inst.rect.y;
         let rw = inst.rect.z;

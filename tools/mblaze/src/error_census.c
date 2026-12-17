@@ -66,7 +66,7 @@ typedef struct Worker {
     size_t crate_index;
     size_t records;
     size_t phase_start_records;
-    time_t start_sec;
+    struct timespec start;
     bool clang;
     bool timed_out;
     char tmp_c[96];
@@ -179,7 +179,9 @@ static char *join_path(const char *dir, const char *tail)
 {
     const size_t a = strlen(dir);
     const size_t b = strlen(tail);
-    char *path = malloc(a + b + 2u);
+    char *path;
+    if (b > SIZE_MAX - 2u || a > SIZE_MAX - 2u - b) return NULL;
+    path = malloc(a + b + 2u);
     if (path == NULL) return NULL;
     memcpy(path, dir, a);
     path[a] = '/';
@@ -342,7 +344,7 @@ static bool discover(Census *census, const CensusOptions *opts)
                 break;
             }
         }
-        if (ferror(stream)) {
+        if (ferror(stream) || (ok && !feof(stream))) {
             perror("error census graph read");
             ok = false;
         }
@@ -515,7 +517,8 @@ static void set_owner(Error *error, const char *fallback)
     }
     end = dir == NULL ? NULL : strchr(dir, '/');
     if (end == NULL || end == dir) {
-        (void)snprintf(error->owner, sizeof(error->owner), "%s", fallback);
+        (void)snprintf(error->owner, sizeof(error->owner), "%.*s",
+                       (int)sizeof(error->owner) - 1, fallback);
         return;
     }
     n = (size_t)(end - dir);
@@ -535,7 +538,8 @@ static bool add_error(Census *census, Error *error, bool driver)
         mb_diag_normalize(error->diag.raw_msg, error->diag.normalized_key, sizeof(error->diag.normalized_key));
     }
     if (driver) {
-        (void)snprintf(error->owner, sizeof(error->owner), "%s", census->crates[error->crate_index].name);
+        (void)snprintf(error->owner, sizeof(error->owner), "%.*s",
+                       (int)sizeof(error->owner) - 1, census->crates[error->crate_index].name);
     } else {
         set_owner(error, census->crates[error->crate_index].name);
     }
@@ -562,8 +566,10 @@ static bool clang_record(const char *line, const char *lib_path, MbDiagRecord *d
         diag->stage = MB_DIAG_CLANG;
         diag->line = (uint32_t)row;
         diag->col = (uint32_t)col;
-        (void)snprintf(diag->file, sizeof(diag->file), "%s", lib_path);
-        (void)snprintf(diag->raw_msg, sizeof(diag->raw_msg), "%s", location);
+        (void)snprintf(diag->file, sizeof(diag->file), "%.*s",
+                       (int)sizeof(diag->file) - 1, lib_path);
+        (void)snprintf(diag->raw_msg, sizeof(diag->raw_msg), "%.*s",
+                       (int)sizeof(diag->raw_msg) - 1, location);
         return true;
     }
     return false;
@@ -581,7 +587,8 @@ static bool process_line(Census *census, Worker *worker)
         error.ordinal = worker->records++;
         if (!add_error(census, &error, false)) return false;
     } else if (worker->raw[0] == '\0' && *skip_space(worker->line) != '\0') {
-        (void)snprintf(worker->raw, sizeof(worker->raw), "%s", worker->line);
+        (void)snprintf(worker->raw, sizeof(worker->raw), "%.*s",
+                       (int)sizeof(worker->raw) - 1, worker->line);
     }
     worker->line_len = 0u;
     return true;
@@ -610,7 +617,8 @@ static bool consume(Census *census, Worker *worker, const char *buf, size_t len)
     return true;
 }
 
-static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *args)
+static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *args,
+                          size_t timeout_sec)
 {
     int pipefd[2];
     pid_t pid;
@@ -621,6 +629,12 @@ static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *a
     /* Later workers must not inherit the parent's open pipe ends. */
     if (fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0) {
         perror("error census worker fcntl");
+        (void)close(pipefd[0]);
+        (void)close(pipefd[1]);
+        return false;
+    }
+    if (timeout_sec != 0u && clock_gettime(CLOCK_MONOTONIC, &worker->start) != 0) {
+        perror("error census worker start time");
         (void)close(pipefd[0]);
         (void)close(pipefd[1]);
         return false;
@@ -654,14 +668,6 @@ static bool start_process(Worker *worker, struct pollfd *poll_fd, char *const *a
     worker->pid = pid;
     worker->phase_start_records = worker->records;
     worker->timed_out = false;
-    {
-        struct timespec ts;
-        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-            worker->start_sec = ts.tv_sec;
-        } else {
-            worker->start_sec = time(NULL);
-        }
-    }
     worker->line_len = 0u;
     worker->raw[0] = '\0';
     poll_fd->fd = pipefd[0];
@@ -697,8 +703,13 @@ static bool start_worker(Worker *worker, struct pollfd *poll_fd, const CensusOpt
         const char *output = "/dev/null";
         if (opts->emit_partial) {
             int fd;
-            (void)snprintf(worker->tmp_c, sizeof(worker->tmp_c), "/tmp/mblaze_census_%jd_%zu.c",
-                           (intmax_t)getpid(), crate_index);
+            int n = snprintf(worker->tmp_c, sizeof(worker->tmp_c), "/tmp/mblaze_census_%jd_%zu.c",
+                             (intmax_t)getpid(), crate_index);
+            if (n < 0 || (size_t)n >= sizeof(worker->tmp_c)) {
+                worker->tmp_c[0] = '\0';
+                (void)fputs("error census: cannot format temporary path\n", stderr);
+                return false;
+            }
             fd = open(worker->tmp_c, O_WRONLY | O_CREAT | O_EXCL, 0600);
             if (fd < 0) {
                 perror(worker->tmp_c);
@@ -714,7 +725,7 @@ static bool start_worker(Worker *worker, struct pollfd *poll_fd, const CensusOpt
     }
     if (crate->pal_path != NULL) args[argc++] = crate->pal_path;
     args[argc] = NULL;
-    return start_process(worker, poll_fd, args);
+    return start_process(worker, poll_fd, args, opts->timeout_sec);
 }
 
 static bool start_clang(Worker *worker, struct pollfd *poll_fd, const CensusOptions *opts)
@@ -722,7 +733,7 @@ static bool start_clang(Worker *worker, struct pollfd *poll_fd, const CensusOpti
     char *args[] = {"clang", "-std=c99", "-fsyntax-only", "-ferror-limit=64", "-I",
                     (char *)opts->runtime_dir, worker->tmp_c, NULL};
     worker->clang = true;
-    return start_process(worker, poll_fd, args);
+    return start_process(worker, poll_fd, args, opts->timeout_sec);
 }
 
 static bool finish_worker(Census *census, Worker *worker, int status)
@@ -760,7 +771,8 @@ static bool finish_worker(Census *census, Worker *worker, int status)
     error.crate_index = worker->crate_index;
     error.ordinal = worker->records;
     error.diag.stage = CENSUS_DRIVER_STAGE;
-    (void)snprintf(error.diag.file, sizeof(error.diag.file), "%s", crate->lib_path);
+    (void)snprintf(error.diag.file, sizeof(error.diag.file), "%.*s",
+                   (int)sizeof(error.diag.file) - 1, crate->lib_path);
     return add_error(census, &error, true);
 }
 
@@ -778,20 +790,28 @@ static bool remove_output(Worker *worker)
 static bool run_workers(Census *census, const CensusOptions *opts)
 {
     const size_t jobs = opts->jobs < census->crate_count ? opts->jobs : census->crate_count;
-    Worker *workers = calloc(jobs, sizeof(*workers));
-    struct pollfd *poll_fds = calloc(jobs, sizeof(*poll_fds));
+    Worker *workers;
+    struct pollfd *poll_fds;
     size_t i;
     size_t launched = 0u;
     size_t finished = 0u;
     bool ok = false;
 
-    if (workers == NULL || poll_fds == NULL || (size_t)(nfds_t)jobs != jobs) {
+    if ((size_t)(nfds_t)jobs != jobs || jobs > SIZE_MAX / sizeof(*workers) ||
+        jobs > SIZE_MAX / sizeof(*poll_fds)) {
+        (void)fputs("error census: too many worker slots\n", stderr);
+        return false;
+    }
+    workers = calloc(jobs, sizeof(*workers));
+    poll_fds = calloc(jobs, sizeof(*poll_fds));
+    if (workers == NULL || poll_fds == NULL) {
         (void)fputs("error census: cannot allocate worker slots\n", stderr);
         free(workers);
         free(poll_fds);
         return false;
     }
     for (i = 0u; i < jobs; ++i) {
+        workers[i].line = NULL;
         poll_fds[i].fd = -1;
         poll_fds[i].events = POLLIN;
     }
@@ -822,11 +842,19 @@ static bool run_workers(Census *census, const CensusOptions *opts)
         }
         if (opts->timeout_sec > 0u) {
             struct timespec now_ts;
-            time_t now_sec = (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) ? now_ts.tv_sec : time(NULL);
+            if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0) {
+                perror("error census worker elapsed time");
+                goto done;
+            }
             for (i = 0u; i < jobs; ++i) {
+                const struct timespec *start = &workers[i].start;
+                uintmax_t elapsed;
                 if (workers[i].pid == 0 || workers[i].timed_out) continue;
-                if (now_sec >= workers[i].start_sec &&
-                    (size_t)(now_sec - workers[i].start_sec) >= opts->timeout_sec) {
+                if (now_ts.tv_sec <= start->tv_sec) continue;
+                /* Subtract in the unsigned domain before discounting a partial second. */
+                elapsed = (uintmax_t)now_ts.tv_sec - (uintmax_t)start->tv_sec;
+                if (now_ts.tv_nsec < start->tv_nsec) --elapsed;
+                if (elapsed >= opts->timeout_sec) {
                     workers[i].timed_out = true;
                     (void)kill(workers[i].pid, SIGKILL);
                     if (poll_fds[i].fd >= 0) {

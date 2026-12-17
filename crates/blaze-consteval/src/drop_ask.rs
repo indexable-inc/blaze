@@ -26,9 +26,8 @@ enum Ask {
 pub(crate) fn needs_drop<W: ConstWorld>(world: &W, ty: PTy, ground: &mut PortableTys<'_>, alloc: Alloc<'_>) -> Result<bool, Refusal<'static>> {
     let manually_drop = world.manually_drop();
     let mut ask = |t: PTy, g: &mut PortableTys<'_>| -> Result<Option<ItemKey>, Ask> {
-        let adt = match g.view().node(t) {
-            Ok(PNode::Adt(k, _)) => k,
-            _ => return Err(Ask::Build(BuildError::Malformed { what: "a `Drop` impl asked of a type that is not an ADT" })),
+        let Ok(PNode::Adt(adt, _)) = g.view().node(t) else {
+            return Err(Ask::Build(BuildError::Malformed { what: "a `Drop` impl asked of a type that is not an ADT" }));
         };
         // Without the `ManuallyDrop` answer an ADT's fields cannot be judged (its value's drop
         // is inhibited): refused here, before its fields are read.
@@ -49,12 +48,8 @@ pub(crate) fn needs_drop<W: ConstWorld>(world: &W, ty: PTy, ground: &mut Portabl
 /// elsewhere (pending: the front end makes the impls and asks again), a missing definition or
 /// answer as [`Refusal::Missing`], the rest by name as [`Refusal::NeedsDrop`].
 fn refusal(e: NeedsDropError<Ask>) -> Refusal<'static> {
-    let build = |e: BuildError, what: &'static str| match e {
-        BuildError::Projection { trait_, name } => Refusal::Projection { trait_, name },
-        BuildError::OpaqueOwnerUnchecked { owner, .. } => Refusal::Missing { what: "opaque defining body", item: owner },
-        BuildError::ClosureOwnerUnchecked { owner, .. } => Refusal::Missing { what: "closure facts", item: owner },
-        BuildError::CoroutineOwnerUnchecked { owner, .. } => Refusal::Missing { what: "coroutine facts", item: owner },
-        _ => Refusal::NeedsDrop { what },
+    let build = |e: BuildError, what: &'static str| {
+        crate::layout::ground_refusal(&e, None, Refusal::NeedsDrop { what })
     };
     match e {
         NeedsDropError::Ask(Ask::NotAnswered(adt)) => Refusal::Missing { what: "`Drop` impl or `ManuallyDrop` answer (`needs_drop`)", item: adt },

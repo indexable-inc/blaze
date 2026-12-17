@@ -84,6 +84,13 @@ impl core::error::Error for BootstrapError<'_> {}
 /// Formats an arbitrary `core::fmt::Arguments` into a caller-allocated `Text`.
 pub fn fmt_msg<'a>(args: fmt::Arguments<'_>, alloc: blaze_own::Alloc<'a>) -> Text<'a> {
     let mut out = Text::new_in(alloc);
-    fmt::Write::write_fmt(&mut out, args).expect("formatting into Text cannot fail");
+    append_msg(&mut out, args);
     out
+}
+
+/// Text accepts every string, but a diagnostic's Display implementation can fail.
+pub fn append_msg(out: &mut Text<'_>, args: fmt::Arguments<'_>) {
+    if fmt::Write::write_fmt(out, args).is_err() {
+        out.push_str(" [diagnostic formatting failed]");
+    }
 }

@@ -22,8 +22,8 @@
 //!   Not from memory: the planner's list in INTRINSICS.md 2.6 (`sha3, fp16, ..`) is a summary.
 //!
 //! A [`Features`] is a set over ONE arch's table: bit `i` is row `i` of [`table`]. Sets of two
-//! arches never mix: [`Features::union`] and [`Features::is_subset`] refuse that by a panic (a
-//! caller's bug, never data), so a set is correct by construction.
+//! arches never mix: [`Features::union`] requires matching arches and [`Features::is_subset`]
+//! returns false across arches.
 //!
 //! No allocation, no recursion: the implication closure of every row is computed once, at
 //! compile time, by a fixpoint over bit sets.
@@ -296,27 +296,28 @@ const fn internal(arch: Arch) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-const fn same(a: &[u8], b: &[u8]) -> bool {
+const fn same(mut a: &[u8], mut b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
+    while let ([x, xs @ ..], [y, ys @ ..]) = (a, b) {
+        if *x != *y {
             return false;
         }
-        i += 1;
+        a = xs;
+        b = ys;
     }
     true
 }
 
 /// The row of `rust` in `rows`, by its Rust name.
-const fn row_of(rows: &[Feature], rust: &[u8]) -> Option<usize> {
+const fn row_of(mut rows: &[Feature], rust: &[u8]) -> Option<usize> {
     let mut i = 0;
-    while i < rows.len() {
-        if same(rows[i].rust.as_bytes(), rust) {
+    while let [row, tail @ ..] = rows {
+        if same(row.rust.as_bytes(), rust) {
             return Some(i);
         }
+        rows = tail;
         i += 1;
     }
     None
@@ -329,14 +330,13 @@ const fn closures(rows: &[Feature]) -> [u128; MAX_FEATURES] {
     let mut i = 0;
     while i < rows.len() {
         let mut bits = 1u128 << i;
-        let implies = rows[i].implies;
-        let mut k = 0;
-        while k < implies.len() {
-            match row_of(rows, implies[k].as_bytes()) {
+        let mut implies = rows[i].implies;
+        while let [name, tail @ ..] = implies {
+            match row_of(rows, name.as_bytes()) {
                 Some(j) => bits |= 1u128 << j,
                 None => panic!("a feature implies a name its table does not have"),
             }
-            k += 1;
+            implies = tail;
         }
         closed[i] = bits;
         i += 1;
@@ -380,15 +380,14 @@ fn closed(arch: Arch) -> &'static [u128; MAX_FEATURES] {
 }
 
 /// The set of the rows named in `names`; a name the table lacks fails the build.
-const fn named(rows: &[Feature], names: &[&str]) -> u128 {
+const fn named(rows: &[Feature], mut names: &[&str]) -> u128 {
     let mut bits = 0u128;
-    let mut k = 0;
-    while k < names.len() {
-        match row_of(rows, names[k].as_bytes()) {
+    while let [name, tail @ ..] = names {
+        match row_of(rows, name.as_bytes()) {
             Some(i) => bits |= 1u128 << i,
             None => panic!("a base feature its table does not have"),
         }
-        k += 1;
+        names = tail;
     }
     bits
 }
@@ -412,25 +411,18 @@ const BASE_X86_64_MACOS: &[&str] =
 /// x86_64-unknown-linux-gnu: rustc.json's `cfg` and `nightly_cfg` for it.
 const BASE_X86_64_LINUX: &[&str] = &["fxsr", "sse", "sse2", "x87"];
 
-const BASE: [[u128; 2]; 2] = [
-    [named(AARCH64, BASE_ARM64_MACOS), named(AARCH64, BASE_ARM64_LINUX)],
-    [named(X86_64, BASE_X86_64_MACOS), named(X86_64, BASE_X86_64_LINUX)],
-];
-
 /// The features the target's default CPU has, as the pinned rustc gives them with no
 /// `-C target-cpu` and no `-C target-feature` (see the module's sources).
 pub fn base(arch: Arch, os: Os) -> Features {
-    let a = match arch {
-        Arch::Arm64 => 0,
-        Arch::X86_64 => 1,
-        Arch::Nvptx64 | Arch::Amdgpu => return Features::empty(arch),
+    let bits = match (arch, os) {
+        (Arch::Arm64, Os::MacOs) => const { named(AARCH64, BASE_ARM64_MACOS) },
+        (Arch::Arm64, Os::Linux) => const { named(AARCH64, BASE_ARM64_LINUX) },
+        (Arch::X86_64, Os::MacOs) => const { named(X86_64, BASE_X86_64_MACOS) },
+        (Arch::X86_64, Os::Linux) => const { named(X86_64, BASE_X86_64_LINUX) },
+        (Arch::Arm64 | Arch::X86_64, Os::Device)
+        | (Arch::Nvptx64 | Arch::Amdgpu, Os::MacOs | Os::Linux | Os::Device) => 0,
     };
-    let o = match os {
-        Os::MacOs => 0,
-        Os::Linux => 1,
-        Os::Device => return Features::empty(arch),
-    };
-    Features { arch, bits: BASE[a][o] }
+    Features { arch, bits }
 }
 
 /// Enables `list`, the form of `#[target_feature(enable = "..")]`: Rust names separated by
@@ -446,10 +438,10 @@ pub fn parse(arch: Arch, list: &str) -> Result<Features, FeatureError> {
         let Some(name) = names.next() else {
             return Ok(Features { arch, bits });
         };
-        let Some(i) = row_of(rows, name.as_bytes()) else {
+        let Some(&implied) = row_of(rows, name.as_bytes()).and_then(|i| closed.get(i)) else {
             break name;
         };
-        bits |= closed[i];
+        bits |= implied;
         at += name.len() + 1;
     };
     // Diagnose only the first rejected name, consulting the internal table once per list.
@@ -495,16 +487,14 @@ impl Features {
         row_of(table(self.arch), rust.as_bytes()).map(|i| self.bits & (1u128 << i) != 0)
     }
 
-    /// Both sets. Panics on two arches: a caller's bug, never data.
-    pub fn union(self, other: Features) -> Features {
-        assert_eq!(self.arch, other.arch, "a union of two arches' feature sets");
-        Features { arch: self.arch, bits: self.bits | other.bits }
+    /// Both sets, or `None` if their bits refer to different architecture tables.
+    pub fn union(self, other: Features) -> Option<Features> {
+        (self.arch == other.arch).then_some(Features { arch: self.arch, bits: self.bits | other.bits })
     }
 
-    /// Whether every feature of `self` is in `other`. Panics on two arches.
+    /// Whether the arches match and every feature of `self` is in `other`.
     pub fn is_subset(self, other: Features) -> bool {
-        assert_eq!(self.arch, other.arch, "a comparison of two arches' feature sets");
-        self.bits & !other.bits == 0
+        self.arch == other.arch && self.bits & !other.bits == 0
     }
 
     /// The set with everything its members imply, transitively.
@@ -513,9 +503,12 @@ impl Features {
         let mut bits = self.bits;
         let mut rest = self.bits;
         while rest != 0 {
-            let i = usize::try_from(rest.trailing_zeros()).expect("feature bit index fits in usize");
+            // A nonzero u128 has 0..=127 trailing zeros, exactly the closure table's domain.
+            let [i, ..] = rest.trailing_zeros().to_le_bytes();
             rest &= rest - 1;
-            bits |= closed[i];
+            if let Some(&deps) = closed.get(usize::from(i)) {
+                bits |= deps;
+            }
         }
         Features { arch: self.arch, bits }
     }
@@ -551,14 +544,22 @@ impl FeatureName {
             end -= 1;
         }
         let mut bytes = [0u8; Self::KEPT];
-        bytes[..end].copy_from_slice(&name.as_bytes()[..end]);
-        FeatureName { bytes, len: u8::try_from(end).expect("kept feature name is at most 48 bytes"), cut: end < name.len() }
+        for (dst, src) in bytes.iter_mut().zip(name.bytes().take(end)) {
+            *dst = src;
+        }
+        // The prefix fits in a byte by construction.
+        const _: () = assert!(FeatureName::KEPT <= 255);
+        let [len, ..] = end.to_le_bytes();
+        FeatureName { bytes, len, cut: end < name.len() }
     }
 
     /// The kept text.
     pub fn as_str(&self) -> &str {
         // The bytes are a prefix of a `&str` cut at a char boundary.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        match core::str::from_utf8(&self.bytes) {
+            Ok(text) => text.get(..usize::from(self.len)).unwrap_or("<invalid feature name length>"),
+            Err(_) => "<invalid feature name encoding>",
+        }
     }
 }
 

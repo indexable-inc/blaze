@@ -32,13 +32,13 @@ impl<A: Allocator> Version<A> {
     where
         A: Clone,
     {
-        let mut cursor = Cursor::new(text, limits)?;
+        let mut cursor = Cursor::new(text, limits, Part::Major)?;
         let version = parse(&mut cursor, alloc)?;
         match cursor.peek() {
             None => Ok(version),
             Some(_) => {
                 let part = match (version.pre.is_empty(), version.build.is_empty()) {
-                    (_, false) => Part::Build,
+                    (true | false, false) => Part::Build,
                     (false, true) => Part::Pre,
                     (true, true) => Part::Patch,
                 };

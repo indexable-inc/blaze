@@ -422,11 +422,9 @@ impl TransitionSystem for RegAllocMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let v1_live = state[0];
-        let v2_live = state[1];
-        let reg1 = state[2];
-        let reg2 = state[3];
-        let clobbered = state[4];
+        let &[v1_live, v2_live, reg1, reg2, clobbered] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let p0 = b.cmp(BvCmp::Eq, v1_live, c0);
@@ -438,11 +436,9 @@ impl TransitionSystem for RegAllocMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let v1_live = state[0];
-        let v2_live = state[1];
-        let reg1 = state[2];
-        let reg2 = state[3];
-        let clobbered = state[4];
+        let &[v1_live, v2_live, reg1, reg2, clobbered] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -470,20 +466,17 @@ impl TransitionSystem for RegAllocMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let v1_live = state[0];
-        let v2_live = state[1];
-        let reg1 = state[2];
-        let reg2 = state[3];
-        let clobbered = state[4];
+        let &[v1_live, v2_live, reg1, reg2, clobbered] = state else {
+            return b.invalid_pred();
+        };
 
-        let op = event[0];
-        let reg = event[1];
+        let &[op, reg] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_v1_live = next_state[0];
-        let n_v2_live = next_state[1];
-        let n_reg1 = next_state[2];
-        let n_reg2 = next_state[3];
-        let n_clobbered = next_state[4];
+        let &[n_v1_live, n_v2_live, n_reg1, n_reg2, n_clobbered] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -672,11 +665,9 @@ impl TransitionSystem for StoreAtomicityMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let seg_written = state[0];
-        let seg_synced = state[1];
-        let gen_committed = state[2];
-        let committed_valid = state[3];
-        let torn_exposed = state[4];
+        let &[seg_written, seg_synced, gen_committed, committed_valid, torn_exposed] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -690,11 +681,9 @@ impl TransitionSystem for StoreAtomicityMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let seg_written = state[0];
-        let seg_synced = state[1];
-        let gen_committed = state[2];
-        let committed_valid = state[3];
-        let torn_exposed = state[4];
+        let &[seg_written, seg_synced, gen_committed, committed_valid, torn_exposed] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -719,19 +708,17 @@ impl TransitionSystem for StoreAtomicityMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let seg_written = state[0];
-        let seg_synced = state[1];
-        let gen_committed = state[2];
-        let committed_valid = state[3];
-        let torn_exposed = state[4];
+        let &[seg_written, seg_synced, gen_committed, committed_valid, torn_exposed] = state else {
+            return b.invalid_pred();
+        };
 
-        let op = event[0];
+        let &[op] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_seg_written = next_state[0];
-        let n_seg_synced = next_state[1];
-        let n_gen_committed = next_state[2];
-        let n_committed_valid = next_state[3];
-        let n_torn_exposed = next_state[4];
+        let &[n_seg_written, n_seg_synced, n_gen_committed, n_committed_valid, n_torn_exposed] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -886,9 +873,9 @@ impl TransitionSystem for SchedulerMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let pending = state[0];
-        let ticks_left = state[1];
-        let watchdog_tripped = state[2];
+        let &[pending, ticks_left, watchdog_tripped] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c16 = b.bv_const(16, 8);
@@ -900,9 +887,9 @@ impl TransitionSystem for SchedulerMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let pending = state[0];
-        let ticks_left = state[1];
-        let watchdog_tripped = state[2];
+        let &[pending, ticks_left, watchdog_tripped] = state else {
+            return b.invalid_pred();
+        };
 
         let c1 = b.bv_const(1, 8);
         let c16 = b.bv_const(16, 8);
@@ -920,14 +907,16 @@ impl TransitionSystem for SchedulerMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let pending = state[0];
-        let ticks_left = state[1];
-        let watchdog_tripped = state[2];
-        let work_done = event[0];
+        let &[pending, ticks_left, watchdog_tripped] = state else {
+            return b.invalid_pred();
+        };
+        let &[work_done] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_pending = next_state[0];
-        let n_ticks_left = next_state[1];
-        let n_watchdog = next_state[2];
+        let &[n_pending, n_ticks_left, n_watchdog] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -963,8 +952,9 @@ impl TransitionSystem for SchedulerMachine {
 
 impl LivenessSpec for SchedulerMachine {
     fn done(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let pending = state[0];
-        let watchdog_tripped = state[2];
+        let &[pending, _, watchdog_tripped] = state else {
+            return b.invalid_pred();
+        };
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
 
@@ -974,8 +964,9 @@ impl LivenessSpec for SchedulerMachine {
     }
 
     fn rank(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> BvId {
-        let ticks_left = state[1];
-        let watchdog_tripped = state[2];
+        let &[_, ticks_left, watchdog_tripped] = state else {
+            return b.invalid_term();
+        };
         let c1 = b.bv_const(1, 8);
 
         // `rank = ticks_left + (1 - watchdog_tripped)`:
@@ -1127,7 +1118,9 @@ pub fn verify_planted_scheduler_unbounded_wait_hang<'a>() -> BackendRuntimeRepor
                 counterexample: Some(ce_str),
             }
         }
-        other => failed_report(
+        other @ (LivenessVerdict::Proved { .. }
+        | LivenessVerdict::BudgetExceeded { .. }
+        | LivenessVerdict::Refused { .. }) => failed_report(
             name,
             BackendRuntimeKind::PlantedBugControl,
             format_scratch(
@@ -1149,14 +1142,14 @@ pub fn verify_backend_and_runtime_suite<'a>() -> Guarded<'a, Vec<BackendRuntimeR
     using alloc: Alloc<'a>
 {
     let mut reports = guard(Vec::with_capacity(8), alloc);
-    reports.0.push(prove_arm64_subs_nzcv_flags());
-    reports.0.push(prove_arm64_isel_identities());
-    reports.0.push(prove_regalloc_interference_safety());
-    reports.0.push(prove_store_crash_recovery_atomicity());
-    reports.0.push(prove_scheduler_zero_hang_liveness());
-    reports.0.push(verify_planted_regalloc_missing_interference());
-    reports.0.push(verify_planted_store_unsynced_gen_flip());
-    reports.0.push(verify_planted_scheduler_unbounded_wait_hang());
+    reports.get_mut().push(prove_arm64_subs_nzcv_flags());
+    reports.get_mut().push(prove_arm64_isel_identities());
+    reports.get_mut().push(prove_regalloc_interference_safety());
+    reports.get_mut().push(prove_store_crash_recovery_atomicity());
+    reports.get_mut().push(prove_scheduler_zero_hang_liveness());
+    reports.get_mut().push(verify_planted_regalloc_missing_interference());
+    reports.get_mut().push(verify_planted_store_unsynced_gen_flip());
+    reports.get_mut().push(verify_planted_scheduler_unbounded_wait_hang());
     reports
 }
 

@@ -1,6 +1,6 @@
 //! [`Table`]: a vector indexed only by its own typed id, with [`TableSet`] (a bit per id) and
 //! [`TableMap`] (a dense side table that grows with the id), and [`Branded`] reads for hot
-//! loops: an index proven in range once, read with no bounds check after.
+//! loops that reuse the same position without calling [`Id::index`] again.
 //!
 //! An id of one table cannot index another: `Table<Local, _, _>` takes a `Local` and nothing
 //! else, where `Vec<T>[usize]` accepts any integer (`refusals/wrong_table_index.txt`).
@@ -19,7 +19,8 @@
 //!
 //! [`Table::checked`] lends the table's entries to a closure as a [`Branded`] view with a fresh
 //! brand `'b`. [`Branded::check`] turns an id into an [`Ix<'b, I>`] after one compare against
-//! the length, and [`Branded::get`] reads through it with no compare. Soundness, in full:
+//! the length. [`Branded::get`] looks up that saved position with a checked slice read.
+//! Three properties keep it in range.
 //!
 //! 1. `'b` is a higher-ranked lifetime of the closure, invariant (`fn(&'b ()) -> &'b ()`), so
 //!    it equals no other brand and no lifetime outside the closure: an `Ix<'b, _>` cannot be
@@ -27,29 +28,24 @@
 //!    result type and every captured variable cannot) — GhostCell's argument (Yanovski et al.,
 //!    ICFP 2021).
 //! 2. `Ix` has private fields; the only ways to make one are `check` (which compares the index
-//!    with the view's length) and `ids` (which yields indices below it).
+//!    with the view's length) and `ids` (which yields indices below it). Each stores that
+//!    position independently of the id. A safe `Id` implementation can change its answer.
 //! 3. The view holds `&'t [T]`, a shared borrow of the table's entries for the whole closure, so
 //!    the length cannot change while any `Ix<'b, _>` exists.
-//!
-//! So every `Ix<'b, _>` is below the length of the one slice its `Branded<'b>` reads, and the
-//! read is in bounds.
-//!
-//! # Measured (`examples/table.rs`, release, one Mac run, 2026-11-15)
-//!
-//! ns per branded read at three sizes: 0.24, 0.57, 3.34, against a checked slice index's 0.39,
-//! 0.65, 3.61 and `Table::at`'s 0.47, 0.70, 4.31.
+
+#![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
 use core::{
     any::type_name,
     fmt,
     marker::PhantomData,
-    ops::{Index, IndexMut},
+    ops::Index,
     slice,
 };
 
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Refused, Vec};
+use blaze_own::{AllocFailure, DropWith, Erased, Refused, Vec, cap, replace_linear};
 
 use crate::{
     error::{fail, overflow},
@@ -57,8 +53,8 @@ use crate::{
     plant::{self, Plant},
 };
 
-/// The most entries a table (or the ids of a set or map) holds: ids are `0..MOST`, so the
-/// largest is `u32::MAX - 2` and `u32::MAX` stays free for `Option`'s niche.
+/// The most entries a table holds. Its exclusive end must fit below `u32::MAX`.
+/// Sets and maps accept externally supplied ids up to and including `MOST`.
 pub const MOST: u32 = u32::MAX - 1;
 
 /// The raw id of position `at`, which is below a table's length and so below [`MOST`].
@@ -69,12 +65,12 @@ fn raw_of(at: usize) -> u32 {
     at.truncate_to::<u32>()
 }
 
-/// Stops on an id past the end of a table, naming the table's type, the id and the length.
+/// Reports an invalid index or parent chain when the caller requires an entry.
 #[cold]
 #[inline(never)]
 #[track_caller]
-fn out_of_range(table: &'static str, id: u32, len: usize) -> ! {
-    panic!("blaze_kit: id {id} is past the end of `{table}`, which has {len} entries")
+pub(crate) fn out_of_range(table: &'static str, id: usize, len: usize) -> ! {
+    panic!("blaze_kit: invalid index or parent chain at {id} for `{table}` with domain 0..{len}")
 }
 
 /// A vector of `T` in `A`, indexed only by its id type `I`.
@@ -92,12 +88,15 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
 
     /// An empty table with room for `capacity` entries.
     pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Table<I, T, A>, AllocFailure> {
+        if capacity > blaze_int::idx(MOST) {
+            return Err(overflow(type_name::<Self>(), 0, capacity));
+        }
         Ok(Table { values: Vec::try_with_capacity_in(capacity, alloc)?, _id: PhantomData })
     }
 
     /// [`Table::try_with_capacity_in`], panicking with the refusal.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Table<I, T, A> {
-        match Table::try_with_capacity_in(capacity, alloc) {
+        match Self::try_with_capacity_in(capacity, alloc) {
             Ok(table) => table,
             Err(failure) => fail(failure),
         }
@@ -126,12 +125,15 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
         let len = self.values.len();
         match len.narrow::<u32>() {
             Ok(raw) if raw < MOST => Some(I::from_u32(raw)),
-            _ => None,
+            Ok(_) | Err(_) => None,
         }
     }
 
     /// Room for `additional` more entries.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        if additional > blaze_int::idx(MOST) - self.values.len() {
+            return Err(overflow(type_name::<Self>(), self.values.len(), additional));
+        }
         self.values.try_reserve(additional)
     }
 
@@ -174,20 +176,10 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
     #[inline]
     #[track_caller]
     pub fn at(&self, id: I) -> &T {
-        match self.values.get(id.index()) {
+        let at = id.index();
+        match self.values.get(at) {
             Some(value) => value,
-            None => out_of_range(type_name::<Self>(), id.to_u32(), self.values.len()),
-        }
-    }
-
-    /// As [`Table::at`], mutably.
-    #[inline]
-    #[track_caller]
-    pub fn at_mut(&mut self, id: I) -> &mut T {
-        let len = self.values.len();
-        match self.values.get_mut(id.index()) {
-            Some(value) => value,
-            None => out_of_range(type_name::<Self>(), id.to_u32(), len),
+            None => out_of_range(type_name::<Self>(), at, self.values.len()),
         }
     }
 
@@ -220,7 +212,7 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
     }
 
     /// Every id the table has, in order.
-    pub fn ids(&self) -> impl ExactSizeIterator<Item = I> + DoubleEndedIterator + use<I, T, A> {
+    pub fn ids(&self) -> core::iter::Map<core::ops::Range<u32>, fn(u32) -> I> {
         (0..raw_of(self.values.len())).map(I::from_u32)
     }
 
@@ -233,8 +225,7 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
         self.values.as_mut_slice()
     }
 
-    /// Runs `read` with a [`Branded`] view of the entries: ids checked once against the length
-    /// become [`Ix`]s that read with no bounds check (see the module).
+    /// Runs `read` with a [`Branded`] view of the entries. Checked [`Ix`]s belong to this view.
     #[inline]
     pub fn checked<'t, R>(&'t self, read: impl for<'b> FnOnce(Branded<'b, 't, I, T>) -> R) -> R {
         read(Branded { values: self.values.as_slice(), _brand: PhantomData, _id: PhantomData })
@@ -251,14 +242,6 @@ impl<I: Id, T, A: Allocator> Index<I> for Table<I, T, A> {
     }
 }
 
-impl<I: Id, T, A: Allocator> IndexMut<I> for Table<I, T, A> {
-    #[inline]
-    #[track_caller]
-    fn index_mut(&mut self, id: I) -> &mut T {
-        self.at_mut(id)
-    }
-}
-
 impl<I: Id + fmt::Debug, T: fmt::Debug, A: Allocator> fmt::Debug for Table<I, T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter_with_ids()).finish()
@@ -271,6 +254,7 @@ type Brand<'b> = PhantomData<fn(&'b ()) -> &'b ()>;
 /// An id proven below the length of the [`Branded`] view of brand `'b` (see the module).
 pub struct Ix<'b, I> {
     id: I,
+    position: u32,
     _brand: Brand<'b>,
 }
 
@@ -325,23 +309,28 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
     /// `id`, proven in range for this view; `None` past the end.
     #[inline(always)]
     pub fn check(self, id: I) -> Option<Ix<'b, I>> {
-        if id.index() < self.values.len() { Some(Ix { id, _brand: PhantomData }) } else { None }
+        let at = id.index();
+        if at < self.values.len() {
+            Some(Ix { id, position: raw_of(at), _brand: PhantomData })
+        } else {
+            None
+        }
     }
 
-    /// The entry `ix` names, with no bounds check.
+    /// The entry at the position captured by [`Self::check`] or [`Self::ids`].
     #[inline(always)]
     pub fn get(self, ix: Ix<'b, I>) -> &'t T {
-        // SAFETY: `ix` carries this view's brand, so it was made by `check` or `ids` of this
-        // view (the brand is fresh per `Table::checked` and invariant), each of which gives
-        // only indices below `values.len()`, and `values` is a shared borrow that cannot
-        // change length while the brand lives (the module's argument, points 1 to 3).
-        unsafe { self.values.get_unchecked(ix.id.index()) }
+        let at = blaze_int::idx(ix.position);
+        match self.values.get(at) {
+            Some(value) => value,
+            None => out_of_range(type_name::<Self>(), at, self.values.len()),
+        }
     }
 
     /// Every id of the view, each already proven in range.
     #[inline]
     pub fn ids(self) -> impl ExactSizeIterator<Item = Ix<'b, I>> + DoubleEndedIterator {
-        (0..raw_of(self.values.len())).map(|raw| Ix { id: I::from_u32(raw), _brand: PhantomData })
+        (0..raw_of(self.values.len())).map(|position| Ix { id: I::from_u32(position), position, _brand: PhantomData })
     }
 
     /// The entries as a slice.
@@ -353,24 +342,43 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
 
 /// A set of the ids of a table: one bit per id, up to the largest inserted.
 pub struct TableSet<I: Id, A: Allocator> {
-    words: Vec<u64, A>,
+    storage: TableWords<A>,
     _id: PhantomData<fn(I) -> I>,
+}
+
+// Keep the id brand out of drop checking. Only the integer buffer needs cleanup.
+pub(crate) struct TableWords<A: Allocator> {
+    pub(crate) words: cap::Vec<u64>,
+    pub(crate) alloc: A,
+}
+
+impl<A: Allocator> Drop for TableWords<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.words, cap::Vec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<I: Id, A: Allocator> TableSet<I, A> {
     pub const fn new_in(alloc: A) -> TableSet<I, A> {
-        TableSet { words: Vec::new_in(alloc), _id: PhantomData }
+        TableSet { storage: TableWords { words: cap::Vec::new(), alloc }, _id: PhantomData }
     }
 
     /// An empty set with room for ids below `ids` without growing.
     pub fn try_with_capacity_in(ids: usize, alloc: A) -> Result<TableSet<I, A>, AllocFailure> {
-        Ok(TableSet { words: Vec::try_with_capacity_in(ids.div_ceil(64), alloc)?, _id: PhantomData })
+        if ids > blaze_int::idx(u32::MAX) {
+            return Err(overflow(type_name::<Self>(), 0, ids));
+        }
+        let words = ids / 64 + usize::from(ids % 64 != 0);
+        let erased = Erased::new(&alloc);
+        let words = with alloc = erased.handle() { cap::Vec::try_with_capacity(words) }?;
+        Ok(TableSet { storage: TableWords { words, alloc }, _id: PhantomData })
     }
 
     #[inline]
     pub fn contains(&self, id: I) -> bool {
         let at = id.index();
-        match self.words.get(at / 64) {
+        match self.storage.words.get(at / 64) {
             Some(word) => word >> (at % 64) & 1 != 0,
             None => false,
         }
@@ -380,13 +388,19 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
     #[inline]
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
         let at = id.index();
+        // The set must be enumerable as 32-bit ids, with u32::MAX reserved.
+        if at >= blaze_int::idx(u32::MAX) {
+            return Err(overflow(type_name::<Self>(), at, 1));
+        }
         let word = at / 64;
-        if word >= self.words.len() {
-            self.words.try_reserve(word + 1 - self.words.len())?;
-            self.words.resize(word + 1, 0);
+        if word >= self.storage.words.len() {
+            let erased = Erased::new(&self.storage.alloc);
+            with alloc = erased.handle() { self.storage.words.try_resize(word + 1, 0) }?;
         }
         let bit = 1u64 << (at % 64);
-        let slot = &mut self.words[word];
+        let Some(slot) = self.storage.words.get_mut(word) else {
+            return Err(overflow(type_name::<Self>(), at, 1));
+        };
         let new = *slot & bit == 0;
         *slot |= bit;
         Ok(new)
@@ -405,7 +419,7 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
     #[inline]
     pub fn remove(&mut self, id: I) -> bool {
         let at = id.index();
-        match self.words.get_mut(at / 64) {
+        match self.storage.words.get_mut(at / 64) {
             Some(slot) => {
                 let bit = 1u64 << (at % 64);
                 let was = *slot & bit != 0;
@@ -418,21 +432,21 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
 
     /// Empties the set, keeping its room.
     pub fn clear(&mut self) {
-        self.words.clear();
+        self.storage.words.clear();
     }
 
     /// How many ids are in: a popcount of every word.
     pub fn count(&self) -> usize {
-        self.words.iter().map(|w| blaze_int::idx(w.count_ones())).sum()
+        self.storage.words.iter().map(|w| blaze_int::idx(w.count_ones())).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.iter().all(|w| *w == 0)
+        self.storage.words.iter().all(|w| *w == 0)
     }
 
     /// The ids in, ascending.
     pub fn iter(&self) -> impl Iterator<Item = I> + '_ {
-        self.words.iter().enumerate().flat_map(|(at, &word)| {
+        self.storage.words.iter().enumerate().flat_map(|(at, &word)| {
             let base = at * 64;
             Bits(word).map(move |bit| I::from_u32(raw_of(base + bit)))
         })
@@ -470,6 +484,9 @@ impl<I: Id, V, A: Allocator> TableMap<I, V, A> {
 
     /// An empty map with room for ids below `ids` without growing.
     pub fn try_with_capacity_in(ids: usize, alloc: A) -> Result<TableMap<I, V, A>, AllocFailure> {
+        if ids > blaze_int::idx(u32::MAX) {
+            return Err(overflow(type_name::<Self>(), 0, ids));
+        }
         Ok(TableMap { slots: Vec::try_with_capacity_in(ids, alloc)?, len: 0, _id: PhantomData })
     }
 
@@ -503,12 +520,20 @@ impl<I: Id, V, A: Allocator> TableMap<I, V, A> {
     pub fn try_insert(&mut self, id: I, value: V) -> Result<Option<V>, Refused<V>> {
         let at = id.index();
         if at >= self.slots.len() {
-            if let Err(why) = self.slots.try_reserve(at + 1 - self.slots.len()) {
+            // Bound both the slot count (even on 32-bit targets) and the id yielded by iter.
+            if at >= blaze_int::idx(u32::MAX) {
+                return Err(Refused { value, why: overflow(type_name::<Self>(), at, 1) });
+            }
+            let needed = at + 1;
+            if let Err(why) = self.slots.try_reserve(needed - self.slots.len()) {
                 return Err(Refused { value, why });
             }
-            self.slots.resize_with(at + 1, || None);
+            self.slots.resize_with(needed, || None);
         }
-        let before = self.slots[at].replace(value);
+        let Some(slot) = self.slots.get_mut(at) else {
+            return Err(Refused { value, why: overflow(type_name::<Self>(), at, 1) });
+        };
+        let before = slot.replace(value);
         if before.is_none() {
             self.len += 1;
         }
@@ -535,8 +560,8 @@ impl<I: Id, V, A: Allocator> TableMap<I, V, A> {
 
     /// Empties the map, keeping its room.
     pub fn clear(&mut self) {
-        self.slots.clear();
         self.len = 0;
+        self.slots.clear();
     }
 
     /// Each id with a value, ascending.

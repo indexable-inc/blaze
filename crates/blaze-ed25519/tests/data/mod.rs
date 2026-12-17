@@ -1,7 +1,7 @@
 //! The vectors the tests hold verification to, shared by the crate's tests (`#[path]` from
 //! `src/tests.rs`) and `examples/cost.rs`. The including module has `Refused` and `Encoding` in
 //! scope. The published vectors (the paper's 12 and Wycheproof's) are not here: they are
-//! `published.txt`, read by `src/tests/published.rs` (README.md in this folder).
+//! `published.txt`, read by `tests/published.rs` (README.md in this folder).
 //!
 //! Where every byte comes from:
 //! - `RFC`: RFC 8032 section 7.1, all five Ed25519 vectors (TEST 1, 2, 3, 1024 and SHA(abc)),
@@ -17,32 +17,32 @@
 //! - `MIXED_KEYS`: `PRIME_KEY` + `TORSION[i]` for i = 1..8 (orders 8L, 4L, 8L, 2L, 8L, 4L, 8L),
 //!   from the same script.
 
-#![allow(dead_code, unreachable_pub)]
+#![cfg_attr(not(test), expect(dead_code, reason = "examples/cost.rs uses only the second RFC vector without its name"))]
 
 use super::{Encoding, Refused};
 
 /// Bytes from hex, at compile time.
-pub const fn hex<const N: usize>(text: &str) -> [u8; N] {
+pub(super) const fn hex<const N: usize>(text: &str) -> [u8; N] {
     match blaze_hex::decode_lower_array::<N>(text.as_bytes()) {
         Ok(bytes) => bytes,
         Err(_) => panic!("not N bytes of lowercase hex"),
     }
 }
 
-pub struct Rfc {
-    pub name: &'static str,
-    pub public: [u8; 32],
-    pub message: &'static [u8],
-    pub signature: [u8; 64],
+pub(super) struct Rfc {
+    pub(super) name: &'static str,
+    pub(super) public: [u8; 32],
+    pub(super) message: &'static [u8],
+    pub(super) signature: [u8; 64],
 }
 
 /// SHA-512("abc"), FIPS 180-4's example, which is TEST SHA(abc)'s message.
-pub const SHA512_ABC: [u8; 64] = hex(
+const SHA512_ABC: [u8; 64] = hex(
     "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
 );
 
 /// TEST 1024's message, 1023 bytes.
-pub const TEST_1024_MESSAGE: [u8; 1023] = hex(concat!(
+const TEST_1024_MESSAGE: [u8; 1023] = hex(concat!(
     "08b8b2b733424243760fe426a4b54908632110a66c2f6591eabd3345e3e4eb98fa6e264bf09efe12ee50f8f54e9f77b1",
     "e355f6c50544e23fb1433ddf73be84d879de7c0046dc4996d9e773f4bc9efe5738829adb26c81b37c93a1b270b20329d",
     "658675fc6ea534e0810a4432826bf58c941efb65d57a338bbd2e26640f89ffbc1a858efcb8550ee3a5e1998bd177e93a",
@@ -67,7 +67,7 @@ pub const TEST_1024_MESSAGE: [u8; 1023] = hex(concat!(
     "c60c905c15fc910840b94c00a0b9d0",
 ));
 
-pub const RFC: [Rfc; 5] = [
+pub(super) const RFC: [Rfc; 5] = [
     Rfc {
         name: "TEST 1",
         public: hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
@@ -110,29 +110,29 @@ pub const RFC: [Rfc; 5] = [
     },
 ];
 
-pub struct Edge {
-    pub name: &'static str,
+pub(super) struct Edge {
+    pub(super) name: &'static str,
     /// What the case is, and why the verdict is the right one for the reader.
-    pub why: &'static str,
-    pub key: [u8; 32],
-    pub message: &'static [u8],
-    pub signature: [u8; 64],
-    pub want: Result<(), Refused>,
+    pub(super) why: &'static str,
+    pub(super) key: [u8; 32],
+    pub(super) message: &'static [u8],
+    pub(super) signature: [u8; 64],
+    pub(super) want: Result<(), Refused>,
     /// Whether the cofactorless equation holds (None: a point does not decode).
-    pub cofactorless: Option<bool>,
+    pub(super) cofactorless: Option<bool>,
     /// Whether the cofactored equation, [8][S]B = [8]R + [8k]A, holds.
-    pub cofactored: Option<bool>,
+    pub(super) cofactored: Option<bool>,
 }
 
 const SMALL_KEY: [u8; 32] = hex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
 const MIXED_KEY: [u8; 32] = hex("54c93ff608438333d09359d9491a4340652a71efb0a22f5aa279373793a075d1");
-pub const PRIME_KEY: [u8; 32] = hex("822606c583d99440ffc6b7989eea79945d728de7e250d2c5684e786bea99ee80");
+pub(super) const PRIME_KEY: [u8; 32] = hex("822606c583d99440ffc6b7989eea79945d728de7e250d2c5684e786bea99ee80");
 /// The identity, y = 1, written as y = p + 1.
 const IDENTITY_NONCANONICAL: [u8; 32] = hex("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
 /// The identity with its sign bit set: x = 0 and "negative".
 const IDENTITY_NEGATIVE_ZERO: [u8; 32] = hex("0100000000000000000000000000000000000000000000000000000000000080");
 
-pub const EDGE: [Edge; 14] = [
+pub(super) const EDGE: [Edge; 14] = [
     Edge {
         name: "small_key_small_r_s_zero",
         why: "S = 0, A and R of small order; both equations hold, so a verifier \
@@ -321,7 +321,7 @@ pub const EDGE: [Edge; 14] = [
 ];
 
 /// The eight points of small order, [i]T for i = 0..8 and T of order 8.
-pub const TORSION: [[u8; 32]; 8] = [
+pub(super) const TORSION: [[u8; 32]; 8] = [
     hex("0100000000000000000000000000000000000000000000000000000000000000"),
     hex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
     hex("0000000000000000000000000000000000000000000000000000000000000080"),
@@ -335,7 +335,7 @@ pub const TORSION: [[u8; 32]; 8] = [
 /// `PRIME_KEY` + `TORSION[i]` for i = 1..8: `MIXED_KEYS[i - 1]` has order L times the order of
 /// `TORSION[i]` (8, 4, 8, 2, 8, 4, 8), so each is refused as `KeyMixedOrder`; the key of order
 /// 2L is the one a torsion check of [4L]A, or an identity test of X alone, lets through.
-pub const MIXED_KEYS: [[u8; 32]; 7] = [
+pub(super) const MIXED_KEYS: [[u8; 32]; 7] = [
     hex("54c93ff608438333d09359d9491a4340652a71efb0a22f5aa279373793a075d1"),
     hex("77a439c03f79b27e3760540d0e38548df65364c352d34e39f921a0a3d6c7debc"),
     hex("242c54be362c22546562822a00126584488589af8303b309be402d8f9e207138"),

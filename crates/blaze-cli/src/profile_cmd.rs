@@ -10,7 +10,8 @@ use blaze_core::Driver;
 use blaze_ids::ContentId;
 use blaze_ids::extent::{ExtentId, MANIFEST_MAGIC};
 use blaze_keyed::kind::{ReservedTag, Tag};
-use blaze_own::{BrandedAlloc, Heap, LinearGuard, Vec, with_brand};
+use blaze_build_script::guarded::GuardedVec;
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, Vec};
 use blaze_profile::{
     AUXILIARY_CHIP, SEGMENT_CHIP, AppHash, CodeRecordContext, CodeRecordIdentity, CodeRecordInput, DefHash, GenerationId,
     GcPolicy, MAX_CODE_RECORD_BYTES,
@@ -126,7 +127,7 @@ fn cli_error(error: ProfileCliError, heap: &'static Heap) -> CliError {
 }
 
 fn generation_path(cx: &Cx, generation: GenerationId) -> Result<Path, ProfileCliError> {
-    let path = bstd::mem::format_in!(cx.frame(), "generations/gen-{}.bzex01", generation.raw());
+    let path = blaze_own::text::format(cx.frame(), core::format_args!("generations/gen-{}.bzex01", generation.raw()));
     Ok(Path::new(path.as_str())?)
 }
 
@@ -145,13 +146,14 @@ fn reconcile_profile(
         ensure_dir(cx, home, "generations")?;
         home.publish_new_synced(cx, &snapshot, Content::bytes(wire))?;
     }
-    let pointer = bstd::mem::format_in!(
-        cx.frame(), "gen={}\nroot={}\n", active.id.raw(), blaze_hex::Hex(&active.root_hash.0)
+    let pointer = blaze_own::text::format(
+        cx.frame(),
+        core::format_args!("gen={}\nroot={}\n", active.id.raw(), blaze_hex::Hex(&active.root_hash.0)),
     );
     let current = Path::new(CURRENT_FILE)?;
     let mut previous = Bytes::new_in(cx.frame(), "profile current");
     if home.stat(cx, &current)?.is_some() {
-        home.read_all(cx, &current, &mut previous)?;
+        home.read_all_confined(cx, &current, &mut previous)?;
     }
     if previous.as_slice() != pointer.as_bytes() {
         home.publish_synced(cx, &current, Content::bytes(pointer.as_bytes()))?;
@@ -176,7 +178,7 @@ pub(crate) fn with_profile<'id, T>(
             let mut profile = LinearGuard::new(ProfileStore::new(), |profile| profile.free(alloc));
             return action(&mut profile);
         }
-        home.read_all(cx, &path, &mut wire)?;
+        home.read_all_confined(cx, &path, &mut wire)?;
         let mut decoded = LinearGuard::new(ProfileStore::decode_wire(alloc, wire.as_slice())?, |profile| profile.free(alloc));
         reconcile_profile(cx, home, &decoded.store, wire.as_slice())?;
         action(&mut decoded.store)
@@ -258,19 +260,19 @@ fn page_key(digest: ExtentId) -> Key {
 pub(crate) fn bundle_records(
     entry: BundleDirEntry,
     raw: &[u8],
-) -> Result<impl Iterator<Item = (ContentId, Tag, &[u8])>, ProfileCliError> {
-    let index_len = usize::try_from(entry.record_count).ok()
-        .and_then(|n| n.checked_mul(ENTRY))
-        .ok_or_else(|| ProfileCliError::Input("bundle index size overflow"))?;
-    let end = raw.len().checked_sub(FOOTER)
-        .ok_or_else(|| ProfileCliError::Input("bundle segment missing footer"))?;
-    let start = end.checked_sub(index_len)
-        .ok_or_else(|| ProfileCliError::Input("bundle segment missing index"))?;
-    Ok(raw[start..end].chunks_exact(ENTRY).map(move |row| {
-        let record = Entry::decode(row).expect("verified BLPS index entry");
-        let at = usize::try_from(record.at).expect("verified BLPS offset fits the slice");
-        let len = usize::try_from(record.len).expect("verified BLPS payload fits the slice");
-        (record.key, record.tag, &raw[at..at + len])
+) -> Result<impl Iterator<Item = Result<(ContentId, Tag, &[u8]), ProfileCliError>>, ProfileCliError> {
+    let count = usize::try_from(entry.record_count).map_err(|_| ProfileCliError::Input("bundle record count overflow"))?;
+    let index_len = count.checked_mul(ENTRY).ok_or(ProfileCliError::Input("bundle index size overflow"))?;
+    let end = raw.len().checked_sub(FOOTER).ok_or(ProfileCliError::Input("bundle segment missing footer"))?;
+    let start = end.checked_sub(index_len).ok_or(ProfileCliError::Input("bundle segment missing index"))?;
+    let index = raw.get(start..end).ok_or(ProfileCliError::Input("invalid bundle index range"))?;
+    Ok(index.chunks_exact(ENTRY).map(move |row| {
+        let record = Entry::decode(row).map_err(ProfileCliError::Input)?;
+        let at = usize::try_from(record.at).map_err(|_| ProfileCliError::Input("bundle record offset overflow"))?;
+        let len = usize::try_from(record.len).map_err(|_| ProfileCliError::Input("bundle record length overflow"))?;
+        let limit = at.checked_add(len).ok_or(ProfileCliError::Input("bundle record end overflow"))?;
+        let payload = raw.get(at..limit).filter(|_| limit <= start).ok_or(ProfileCliError::Input("bundle record outside payload"))?;
+        Ok((record.key, record.tag, payload))
     }))
 }
 
@@ -323,7 +325,7 @@ fn segment_context() -> CodeRecordContext {
 }
 
 struct InstallPage {
-    bytes: OwnedBytes,
+    bytes: GuardedVec<'static, u8>,
     def: DefHash,
     digest: ExtentId,
     executable_index: Option<u32>,
@@ -334,7 +336,7 @@ impl InstallPage {
     fn payload(payload: &[u8], executable_index: Option<u32>, alloc: StoreAlloc) -> Self {
         let chip = if executable_index.is_some() { EXECUTABLE_CHIP } else { AUXILIARY_CHIP };
         Self {
-            bytes: Vec::from_slice_in(payload, alloc),
+            bytes: GuardedVec::from_slice_in(payload, alloc),
             def: compute_def_hash(payload),
             digest: record_payload_digest(chip, payload),
             executable_index,
@@ -344,7 +346,7 @@ impl InstallPage {
 
     fn segment(entry: &BundleDirEntry, raw: &[u8], alloc: StoreAlloc) -> Self {
         Self {
-            bytes: Vec::from_slice_in(raw, alloc),
+            bytes: GuardedVec::from_slice_in(raw, alloc),
             def: DefHash(entry.extent.id.0),
             digest: entry.extent.id,
             executable_index: None,
@@ -360,7 +362,7 @@ fn install_pages<'id, D: Driver>(
     alloc: &BrandedAlloc<'id, StoreAlloc>,
     profile: &mut ProfileStore<'id>,
     options: InstallOptions<'_>,
-    mut pages: Vec<InstallPage, StoreAlloc>,
+    mut pages: GuardedVec<'static, InstallPage>,
     stats: RangeStats,
 ) -> Result<InstallReport, ProfileCliError> {
     let heap = *alloc.alloc();
@@ -378,21 +380,14 @@ fn install_pages<'id, D: Driver>(
     pages.dedup_by(|a, b| a.executable_index.is_none() && a.chip == b.chip && a.def == b.def);
 
     // Repeated executable pages are legal, and their occurrence number is stable across apps.
-    let mut seen = Vec::<(DefHash, u32), StoreAlloc>::new_in(heap);
-    let mut occurrences = Vec::with_capacity_in(pages.len(), heap);
+    let mut seen = blaze_own::BTreeMap::<DefHash, u32, StoreAlloc>::new_in(heap);
+    let mut occurrences = GuardedVec::with_capacity_in(pages.len(), heap);
     for page in &pages {
         let occurrence = if page.executable_index.is_some() {
-            match seen.binary_search_by_key(&page.def, |(def, _)| *def) {
-                Ok(index) => {
-                    let count = &mut seen[index].1;
-                    *count = count.saturating_add(1);
-                    *count
-                }
-                Err(index) => {
-                    seen.insert_shift(index, (page.def, 0));
-                    0
-                }
-            }
+            let next = seen.entry(page.def).or_insert(0);
+            let occurrence = *next;
+            *next = occurrence.saturating_add(1);
+            occurrence
         } else {
             0
         };
@@ -401,7 +396,7 @@ fn install_pages<'id, D: Driver>(
             cache_payload(lent, page.digest, &page.bytes)?;
         }
     }
-    let mut records = Vec::with_capacity_in(pages.len(), heap);
+    let mut records = GuardedVec::with_capacity_in(pages.len(), heap);
     let target = page_context(options.target.as_bytes());
     let segment = segment_context();
     for (page, occurrence) in pages.iter().zip(&occurrences) {
@@ -427,7 +422,7 @@ pub(crate) fn install_local_binary<'id, D: Driver>(
     options: InstallOptions<'_>,
     bytes: &[u8],
 ) -> Result<InstallReport, ProfileCliError> {
-    let mut pages = Vec::new_in(*alloc.alloc());
+    let mut pages = GuardedVec::new_in(*alloc.alloc());
     for (index, page) in bytes.chunks(PAGE_BYTES).enumerate() {
         let index = u32::try_from(index).map_err(|_| ProfileCliError::Input("executable has too many pages"))?;
         pages.push(InstallPage::payload(page, Some(index), *alloc.alloc()));
@@ -495,16 +490,17 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
     if prefix.header.target.as_str() != options.target {
         return Err(ProfileCliError::Input("BZEX01 bundle target does not match the requested install target"));
     }
-    let mut pages = Vec::new_in(heap);
+    let mut pages = GuardedVec::new_in(heap);
     let mut executable_len = 0u64;
     let mut collect = |entry: BundleDirEntry, raw: &[u8]| -> Result<(), ProfileCliError> {
-        for (key, tag, payload) in bundle_records(entry, raw)? {
+        for row in bundle_records(entry, raw)? {
+            let (key, tag, payload) = row?;
             let executable_index = executable_page_index(key, tag);
             if tag == EXECUTABLE_PAGE_TAG {
                 if executable_index.is_none() || payload.is_empty() {
                     return Err(ProfileCliError::Input("invalid BZEX01 executable page"));
                 }
-                executable_len = executable_len.checked_add(payload.len() as u64)
+                executable_len = executable_len.checked_add(bstd::int::Cast::<usize, u64>::widen(payload.len()))
                     .ok_or_else(|| ProfileCliError::Input("BZEX01 executable length overflow"))?;
             }
             pages.push(InstallPage::payload(payload, executable_index, heap));
@@ -517,7 +513,7 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
     };
     // Materialize verified hits once. Release the profile lock before any
     // transport read, then commit against the latest generation.
-    let mut digests = Vec::new_in(heap);
+    let mut digests = GuardedVec::new_in(heap);
     with_profile(cx, home, alloc, |profile| {
         for entry in &prefix.entries {
             let cached = cached_bundle_segment(lent, entry)?;
@@ -558,7 +554,7 @@ fn ensure_dir(cx: &Cx, home: &Dir<ReadWrite>, path: &str) -> Result<(), ProfileC
     let path = Path::new(path)?;
     match home.make_dir(cx, &path, Durable::Yes) {
         Ok(_) => Ok(()),
-        Err(error) if error.kind == FsKind::Exists && home.stat(cx, &path)?.is_some_and(|meta| meta.dir) => Ok(()),
+        Err(error) if error.kind == FsKind::Exists && home.stat(cx, &path)?.map_or(false, |meta| meta.dir) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
@@ -585,7 +581,7 @@ pub(crate) struct GenerationEntry {
 }
 
 pub(crate) enum ProfileOutput {
-    Generations(Vec<GenerationEntry, StoreAlloc>),
+    Generations(GuardedVec<'static, GenerationEntry>),
     Generation(GenerationId),
     Pin,
     Resolved(Option<ResolvedCommand>),
@@ -614,7 +610,7 @@ fn absolute_dir<'f>(cx: &'f Cx, cwd: &str, path: &str) -> blaze_own::String<&'f 
     if blaze_paths::strip_absolute_prefix(path).is_some() {
         blaze_own::String::from_str_in(path, cx.frame())
     } else {
-        bstd::mem::format_in!(cx.frame(), "{}/{}", cwd.trim_end_matches('/'), path)
+        blaze_own::text::format(cx.frame(), core::format_args!("{}/{}", cwd.trim_end_matches('/'), path))
     }
 }
 
@@ -629,8 +625,8 @@ pub(crate) fn execute_profile_command<'id>(
         let output = match action {
             ProfileAction::List => {
                 let active = profile.generations().active_generation_id();
-                let mut entries = Vec::new_in(*alloc.alloc());
-                entries.extend(profile.generations().generations().map(|g| GenerationEntry {
+                let mut entries = GuardedVec::new_in(*alloc.alloc());
+                entries.extend_from_iter(profile.generations().generations().map(|g| GenerationEntry {
                     id: g.id, parent: g.parent, pinned: g.pinned, active: active == Some(g.id),
                 }));
                 return Ok(ProfileOutput::Generations(entries));
@@ -660,7 +656,9 @@ pub(crate) fn execute_profile_command<'id>(
                         let id = generation_id(target)?;
                         if unpin { profile.unpin_generation(id)?; } else { profile.pin_generation(id)?; }
                     }
-                    _ => return Err(ProfileCliError::Input("directory pins require both --dir and --command")),
+                    (None, Some(_)) | (Some(_), None) => {
+                        return Err(ProfileCliError::Input("directory pins require both --dir and --command"));
+                    }
                 }
                 ProfileOutput::Pin
             }
@@ -758,10 +756,9 @@ pub(crate) fn try_resolve_installed_command(
         return Ok(None);
     }
     let profile_dir = home.dir().subdir(&rel);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap.alloc(), brand);
-        with_profile(cx, &profile_dir, &alloc, |profile| {
-            let Some(found) = profile.resolve_command(&alloc, cwd, command)? else { return Ok(None) };
+    BrandedAlloc::scope(heap.alloc(), |alloc| {
+        with_profile(cx, &profile_dir, alloc, |profile| {
+            let Some(found) = profile.resolve_command(alloc, cwd, command)? else { return Ok(None) };
             let app = profile.registry().resolve_app(&found.app_hash)
                 .ok_or_else(|| ProfileCliError::Input("resolved profile app is missing"))?;
             if app.target_triple != crate::prebuilt_run::host_target_triple() {
@@ -790,9 +787,9 @@ fn with_cli_args<'args>(
     run: impl for<'alloc> FnOnce(Matches<'args, blaze_own::Alloc<'alloc>>) -> Result<Status, CliError>,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each().skip(1));
     let erased = blaze_own::Erased::new(frame);
+    let mut argv = GuardedVec::with_capacity_in(args.len(), erased.handle());
+    argv.extend_from_iter(args.each().skip(1));
     match parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle())
         .map_err(crate::parse_error_to_cli)?
     {
@@ -820,9 +817,9 @@ fn print_profile(cx: &Cx, out: &Out, result: ProfileOutput, json: bool) -> Resul
                 let parent = entry.parent.map(GenerationId::raw);
                 if json {
                     if index != 0 { out.write_all(cx, b",")?; }
-                    let mut parent_json = bstd::mem::format_in!(cx.frame(), "null");
+                    let mut parent_json = blaze_own::text::format(cx.frame(), core::format_args!("null"));
                     if let Some(parent) = parent {
-                        parent_json = bstd::mem::format_in!(cx.frame(), "{parent}");
+                        parent_json = blaze_own::text::format(cx.frame(), core::format_args!("{parent}"));
                     }
                     out.line(cx, format_args!(
                         "{{\"generation\":{id},\"parent\":{parent_json},\"active\":{},\"pinned\":{}}}",
@@ -890,14 +887,13 @@ pub(crate) fn run_profile(
                     .map_err(|_| CliError::Usage("--keep-ancestors expects an unsigned integer"))?,
                 dry_run: matches.flag("dry-run"),
             },
-            _ => return Err(CliError::Usage("blaze profile expects list, switch, rollback, pin, gc, or resolve")),
+            Some(_) | None => return Err(CliError::Usage("blaze profile expects list, switch, rollback, pin, gc, or resolve")),
         };
         let cwd = profile_cwd(cx, env)?;
         let home = Home::of_env(cx, fs, env)?;
         let profile_dir = open_profile_dir(cx, &home).map_err(|error| cli_error(error, heap))?;
-        let output = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
-            execute_profile_command(cx, &profile_dir, &alloc, cwd.as_str(), action)
+        let output = BrandedAlloc::scope(heap.alloc(), |alloc| {
+            execute_profile_command(cx, &profile_dir, alloc, cwd.as_str(), action)
         }).map_err(|error| cli_error(error, heap))?;
         print_profile(cx, out, output, matches.flag("json"))
     })
@@ -943,11 +939,10 @@ pub(crate) fn run_install(
         let boot = crate::store::boot_or_said(cx, host, err)?;
         let nonce = crate::store::nonce(rng);
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot, nonce }, heap.alloc())?;
-        let result = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        let result = BrandedAlloc::scope(heap.alloc(), |alloc| {
             if remote {
                 let mut transport = HttpStreamTransport::new(clock, heap);
-                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
+                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, alloc, options, |range| {
                     read_http_range(&mut transport, source, range, heap.alloc())
                 });
             }
@@ -956,7 +951,7 @@ pub(crate) fn run_install(
             dir.read_range_confined(cx, &path, 0, MANIFEST_MAGIC.len(), &mut magic)?;
             // The prefix parser checks InlineStream and StoreBundle before issuing payload reads.
             if magic.as_slice() == MANIFEST_MAGIC {
-                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
+                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, alloc, options, |range| {
                     let len = usize::try_from(range.end - range.start)
                         .map_err(|_| ProfileCliError::Input("local bundle range is too large"))?;
                     let mut bytes = Bytes::new_in(cx.frame(), "profile bundle range");
@@ -966,7 +961,7 @@ pub(crate) fn run_install(
             }
             let mut bytes = Bytes::new_in(cx.frame(), "profile binary");
             dir.read_all_confined(cx, &path, &mut bytes)?;
-            install_local_binary(cx, &profile_dir, &lent, &alloc, options, bytes.as_slice())
+            install_local_binary(cx, &profile_dir, &lent, alloc, options, bytes.as_slice())
         }).map_err(|error| cli_error(error, heap));
         let cleanup = crate::store::after_answer_printed(cx, lent, &home, false, clock, err);
         let report = match result {

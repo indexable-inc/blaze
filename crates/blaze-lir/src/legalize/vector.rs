@@ -23,7 +23,7 @@ impl Out<'_, '_, '_> {
     /// Input `inst`, an operation with a vector result or a vector operand, unrolled.
     pub(super) fn vector(&mut self, inst: usize, op: Op, ty: Ty) -> Result<(), LegalizeError> {
         let view = self.view;
-        let flags = view.flags[inst];
+        let flags = view.flags(inst).0;
         let n = ty.lanes();
         let lane = ty.lane();
         match lowering(op) {
@@ -36,7 +36,7 @@ impl Out<'_, '_, '_> {
             }
             Lowering::Vconst => self.vconst(inst, ty)?,
             Lowering::Splat => {
-                let scalar = self.get(view.data[inst], 0);
+                let scalar = self.get(view.operands(inst).value().0, 0);
                 self.begin_lanes(inst);
                 for _ in 0..n {
                     self.push_lane(scalar);
@@ -64,19 +64,18 @@ impl Out<'_, '_, '_> {
                 }
                 let value = self.get(vector, at);
                 self.set(inst, value);
-                self.stats.scalarized += 1;
+                self.count_scalarized(1);
             }
             Lowering::Shuffle => {
-                let start = view.data[inst] as usize;
-                let (a, b) = (view.extra[start], view.extra[start + 1]);
-                let count = view.extra[start + 2];
-                if count != n {
+                let mut operands = view.operands(inst);
+                let (a, b) = (operands.value().0, operands.value().0);
+                let mask = operands.try_mask().ok_or_else(|| self.refuse(inst, "truncated shuffle mask"))?;
+                if mask.len() != crate::index(n) {
                     return Err(self.refuse(inst, "a `shuffle` whose mask is not as long as its result"));
                 }
                 let from_a = self.ty_of(a).lanes();
                 self.begin_lanes(inst);
-                for k in 0..count as usize {
-                    let index = view.extra[start + 3 + k];
+                for &index in mask {
                     let it = match index {
                         index if index < from_a => self.get(a, index),
                         index if index - from_a < self.ty_of(b).lanes() => self.get(b, index - from_a),
@@ -98,7 +97,7 @@ impl Out<'_, '_, '_> {
                     acc = self.lower_scalar(inst, each, flags, 0, ty, ty, &[acc, it])?;
                 }
                 self.set(inst, acc);
-                self.stats.scalarized += 1;
+                self.count_scalarized(1);
             }
             // "The start, then the vector: in lane order, unless `reassoc`" (op.rs): lane order
             // is right with or without it.
@@ -110,7 +109,7 @@ impl Out<'_, '_, '_> {
                     acc = self.lower_scalar(inst, each, flags, 0, ty, ty, &[acc, it])?;
                 }
                 self.set(inst, acc);
-                self.stats.scalarized += 1;
+                self.count_scalarized(1);
             }
             // "An integer of each `<n x i1>` lane's bit, lane 0 lowest" (op.rs).
             Lowering::Bitmask => {
@@ -121,7 +120,7 @@ impl Out<'_, '_, '_> {
                 }
                 let acc = self.pack(inst, vector, 0, ty)?;
                 self.set(inst, acc);
-                self.stats.scalarized += 1;
+                self.count_scalarized(1);
             }
             Lowering::Conditional => {
                 return Err(self.refuse(inst, "a masked or gathered vector access (its lanes are conditional; legalize makes no blocks)"));
@@ -138,18 +137,20 @@ impl Out<'_, '_, '_> {
     /// lanes (a scalar operand, a `select`'s `i1` condition, used by every lane).
     fn lane_by_lane(&mut self, inst: usize, op: Op, flags: u8, ty: Ty) -> Result<(), LegalizeError> {
         let (cond, operands, count) = self.plain_args(inst, op)?;
-        let src = if op == Op::Select { ty.lane() } else { self.ty_of(operands[0]).lane() };
+        let [first, ..] = operands;
+        let src = if op == Op::Select { ty.lane() } else { self.ty_of(first).lane() };
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
             let mut args = [0u32; 3];
-            for j in 0..count {
-                let lane = match self.ty_of(operands[j]).is_vector() {
+            let args = args.get_mut(..count).ok_or_else(|| self.refuse(inst, "too many vector operands"))?;
+            for (arg, operand) in args.iter_mut().zip(operands) {
+                let lane = match self.ty_of(operand).is_vector() {
                     true => k,
                     false => 0,
                 };
-                args[j] = self.get(operands[j], lane);
+                *arg = self.get(operand, lane);
             }
-            let value = self.lower_scalar(inst, op, flags, cond, ty.lane(), src, &args[..count])?;
+            let value = self.lower_scalar(inst, op, flags, cond, ty.lane(), src, args)?;
             self.push_lane(value);
         }
         Ok(())
@@ -162,14 +163,15 @@ impl Out<'_, '_, '_> {
             return Err(self.refuse(inst, "a vector constant of pointers"));
         }
         let width = lane.bits(self.ptr_bits());
-        let start = self.view.data[inst] as usize;
-        let words = &self.view.extra[start..start + ty.const_words() as usize];
+        let words = self.view.operands(inst).try_constant()
+            .ok_or_else(|| self.refuse(inst, "truncated vector constant"))?;
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
             let mut bits = 0u128;
             for i in 0..width {
                 let at = k * width + i;
-                if (words[(at / 32) as usize] >> (at % 32)) & 1 == 1 {
+                let word = words.get(crate::index(at / 32)).ok_or_else(|| self.refuse(inst, "short vector constant"))?;
+                if (*word >> (at % 32)) & 1 == 1 {
                     bits |= 1 << i;
                 }
             }
@@ -192,12 +194,18 @@ impl Out<'_, '_, '_> {
         if !index_lane.is_int() {
             return Err(self.refuse(inst, "a `swizzle` whose indices are not integers"));
         }
-        let zero = match (lane.is_float(), lane.is_int()) {
-            (true, _) => self.fconst(lane, 0),
-            (_, true) => self.iconst(lane, 0),
-            _ => return Err(self.refuse(inst, "a `swizzle` of pointers")),
+        let zero = if lane.is_float() {
+            self.fconst(lane, 0)
+        } else if lane.is_int() {
+            self.iconst(lane, 0)
+        } else {
+            return Err(self.refuse(inst, "a `swizzle` of pointers"));
         };
-        let entries = self.ty_of(table).lanes();
+        // iconst truncates to the index width. An unreachable entry must never
+        // compare equal to a lower one (e.g. entry 2 and index 0 for i1).
+        let bits = index_lane.bits(self.ptr_bits());
+        let lanes = self.ty_of(table).lanes();
+        let entries = if bits < u32::BITS { lanes.min(1u32 << bits) } else { lanes };
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
             let at = self.get(index, k);
@@ -217,17 +225,19 @@ impl Out<'_, '_, '_> {
     fn lane_bytes(&self, inst: usize, ty: Ty) -> Result<u32, LegalizeError> {
         match ty.elem() {
             Scalar::I1 => Err(self.refuse(inst, "a load of a vector of `i1` (its lanes are bits)")),
-            elem => Ok(elem.bits(self.ptr_bits()) / 8),
+            elem @ (Scalar::None | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
+            | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d
+            | Scalar::Sampler | Scalar::Tlas) => Ok(elem.bits(self.ptr_bits()) / 8),
         }
     }
 
     /// The offset of lane `k` from an access at `offset`.
     fn lane_offset(&self, inst: usize, offset: u32, k: u32, size: u32) -> Result<(u32, u32), LegalizeError> {
-        let from = k * size;
-        let Some(at) = i32::try_from(from).ok().and_then(|from| (offset as i32).checked_add(from)) else {
-            return Err(self.refuse(inst, "a vector access whose lane offsets do not fit an `i32`"));
-        };
-        Ok((at as u32, from))
+        let overflow = self.refuse(inst, "a vector access whose lane offsets do not fit an `i32`");
+        let from = k.checked_mul(size).ok_or(overflow)?;
+        let Ok(delta) = i32::try_from(from) else { return Err(overflow) };
+        let at = i32::from_ne_bytes(offset.to_ne_bytes()).checked_add(delta).ok_or(overflow)?;
+        Ok((u32::from_ne_bytes(at.to_ne_bytes()), from))
     }
 
     /// `load <n x T>`: one load per register or scalar lane.
@@ -238,7 +248,7 @@ impl Out<'_, '_, '_> {
         let size = self.lane_bytes(inst, ty)? * part.lanes();
         let (ptr, offset) = (self.word(inst, 0), self.word(inst, 1));
         let ptr = self.get(ptr, 0);
-        let attrs = self.view.attrs[inst];
+        let attrs = *self.view.attrs.get(inst).ok_or_else(|| self.refuse(inst, "missing memory attributes"))?;
         if part.is_vector() {
             self.start_parts(inst);
         } else {
@@ -246,7 +256,7 @@ impl Out<'_, '_, '_> {
         }
         for k in 0..ty.lanes() / part.lanes() {
             let (at, from) = self.lane_offset(inst, offset, k, size)?;
-            let lane_attrs = self.lane_attrs(attrs, from);
+            let lane_attrs = self.lane_attrs(attrs, from)?;
             let start = self.extra_at();
             self.push_value(ptr);
             self.push_word(at);
@@ -265,7 +275,7 @@ impl Out<'_, '_, '_> {
         let (word, size, count) = if ty.elem() == Scalar::I1 {
             let bits = ty.lanes().clamp(8, 64);
             let int = Ty::int(bits).ok_or_else(|| self.refuse(inst, "unsupported packed mask width"))?;
-            (Some(int), bits / 8, ty.lanes().div_ceil(bits))
+            (Some(int), bits / 8, crate::arith::ceil_div_u32(ty.lanes(), bits))
         } else {
             (None, self.lane_bytes(inst, ty)? * part.lanes(), ty.lanes() / part.lanes())
         };
@@ -273,10 +283,10 @@ impl Out<'_, '_, '_> {
             return Err(self.refuse(inst, "a volatile vector access (one access may not become several)"));
         }
         let ptr = self.get(ptr, 0);
-        let attrs = self.view.attrs[inst];
+        let attrs = *self.view.attrs.get(inst).ok_or_else(|| self.refuse(inst, "missing memory attributes"))?;
         for k in 0..count {
             let (at, from) = self.lane_offset(inst, offset, k, size)?;
-            let lane_attrs = self.lane_attrs(attrs, from);
+            let lane_attrs = self.lane_attrs(attrs, from)?;
             let lane = if let Some(int) = word {
                 self.pack(inst, value, from * 8, int)?
             } else if part.is_vector() {
@@ -290,7 +300,7 @@ impl Out<'_, '_, '_> {
             self.push_word(at);
             self.raw(Op::Store, flags, Ty::NONE, start, lane_attrs);
         }
-        self.stats.scalarized += u32::from(!part.is_vector());
+        self.count_scalarized(u32::from(!part.is_vector()));
         Ok(())
     }
 
@@ -335,7 +345,7 @@ impl Out<'_, '_, '_> {
                 false => whole,
             };
             self.set(inst, value);
-            self.stats.scalarized += 1;
+            self.count_scalarized(1);
             return Ok(());
         }
         self.unpack(inst, whole, ty, int)
@@ -401,9 +411,9 @@ impl Out<'_, '_, '_> {
     /// Whether `asm` instruction `inst` takes a vector operand (mod.rs `reads_vector`).
     pub(super) fn asm_reads_vector(&self, inst: usize) -> bool {
         let view = self.view;
-        let at = view.data[inst] as usize + 1;
-        let n = view.extra[at] as usize;
-        view.extra[at + 1..at + 1 + n].iter().any(|&value| self.ty_of(value).is_vector())
+        let mut operands = view.operands(inst);
+        operands.asm();
+        operands.values().iter().any(|value| self.ty_of(value.0).is_vector())
     }
 
     /// An `asm` instruction with vector operands or a vector result (AArch64's `vreg` takes
@@ -416,11 +426,11 @@ impl Out<'_, '_, '_> {
     /// it before this), are refused by name.
     fn asm(&mut self, inst: usize, ty: Ty) -> Result<(), LegalizeError> {
         let view = self.view;
-        let flags = view.flags[inst];
-        let attrs = view.attrs[inst];
-        let at = view.data[inst] as usize;
-        let id = view.extra[at];
-        let n = view.extra[at + 1] as usize;
+        let flags = view.flags(inst).0;
+        let attrs = *view.attrs.get(inst).ok_or_else(|| self.refuse(inst, "missing asm attributes"))?;
+        let mut operands = view.operands(inst);
+        let id = operands.asm().0;
+        let inputs = operands.try_values().ok_or_else(|| self.refuse(inst, "invalid asm operands"))?;
         let whole = |out: &Self, vector: Ty| match vector.bits(out.ptr_bits()) {
             64 => Ok(Ty::I64),
             128 => Ok(Ty::I128),
@@ -428,13 +438,12 @@ impl Out<'_, '_, '_> {
         };
         // The operands first (each pack is instructions of its own), then the block's words.
         let mut renamed = [0u32; 32];
-        if n > renamed.len() {
+        let Some(renamed) = renamed.get_mut(..inputs.0.len()) else {
             return Err(self.refuse(inst, "an `asm!` block of more than 32 inputs"));
-        }
-        for k in 0..n {
-            let value = view.extra[at + 2 + k];
+        };
+        for (slot, &value) in renamed.iter_mut().zip(inputs.0) {
             let vector = self.ty_of(value);
-            renamed[k] = match vector.is_vector() {
+            *slot = match vector.is_vector() {
                 true => {
                     let int = whole(self, vector)?;
                     self.pack(inst, value, 0, int)?
@@ -448,8 +457,11 @@ impl Out<'_, '_, '_> {
         };
         let start = self.extra_at();
         self.push_word(id);
-        self.push_word(n as u32);
-        for &value in &renamed[..n] {
+        let Ok(count) = u32::try_from(renamed.len()) else {
+            return Err(LegalizeError::Full { table: "asm operands" });
+        };
+        self.push_word(count);
+        for &value in renamed.iter() {
             self.push_value(value);
         }
         let made = self.raw(Op::Asm, flags, result, start, attrs);
@@ -457,7 +469,7 @@ impl Out<'_, '_, '_> {
             true => self.unpack(inst, made, ty, result)?,
             false => self.set(inst, made),
         }
-        self.stats.scalarized += 1;
+        self.count_scalarized(1);
         Ok(())
     }
 
@@ -504,7 +516,7 @@ impl Out<'_, '_, '_> {
             Su0,
             Su1,
         }
-        let (kind, arg_ids) = {
+        let (kind, [arg0, arg1, arg2]) = {
             let mut o = self.view.operands(inst);
             let name = self.view.intrinsic_name(o.intrinsic());
             let kind = match name {
@@ -533,10 +545,10 @@ impl Out<'_, '_, '_> {
 
         let out = match kind {
             Kind::H | Kind::H2 => {
-                let (x, y) = if kind == Kind::H { (arg_ids[0], arg_ids[1]) } else { (arg_ids[1], arg_ids[0]) };
+                let (x, y) = if kind == Kind::H { (arg0, arg1) } else { (arg1, arg0) };
                 let [mut a, mut bb, mut c, mut dd] = self.sha_lanes(x);
                 let [mut e, mut ff, mut g, mut h] = self.sha_lanes(y);
-                let w = self.sha_lanes(arg_ids[2]);
+                let w = self.sha_lanes(arg2);
                 for wk in w {
                     let fg = self.sha_bin(Op::Xor, ff, g);
                     let fge = self.sha_bin(Op::And, fg, e);
@@ -559,29 +571,29 @@ impl Out<'_, '_, '_> {
                 if kind == Kind::H { [a, bb, c, dd] } else { [e, ff, g, h] }
             }
             Kind::Su0 => {
-                let dv = self.sha_lanes(arg_ids[0]);
-                let n0 = self.get(arg_ids[1], 0);
-                let t = [dv[1], dv[2], dv[3], n0];
+                let dv = self.sha_lanes(arg0);
+                let n0 = self.get(arg1, 0);
+                let [_, d1, d2, d3] = dv;
+                let t = [d1, d2, d3, n0];
                 let mut res = [0u32; 4];
-                for i in 0..4 {
-                    let s = self.sha_small_sigma(t[i], 7, 18, 3);
-                    res[i] = self.sha_bin(Op::Add, s, dv[i]);
+                for ((slot, input), d) in res.iter_mut().zip(t).zip(dv) {
+                    let s = self.sha_small_sigma(input, 7, 18, 3);
+                    *slot = self.sha_bin(Op::Add, s, d);
                 }
                 res
             }
             Kind::Su1 => {
-                let dv = self.sha_lanes(arg_ids[0]);
-                let nv = self.sha_lanes(arg_ids[1]);
-                let mv = self.sha_lanes(arg_ids[2]);
-                let t0 = [nv[1], nv[2], nv[3], mv[0]];
-                let mut res = [0u32; 4];
-                for i in 0..4 {
-                    let from = if i < 2 { mv[i + 2] } else { res[i - 2] };
+                let [d0, d1, d2, d3] = self.sha_lanes(arg0);
+                let [_, n1, n2, n3] = self.sha_lanes(arg1);
+                let [m0, _, m2, m3] = self.sha_lanes(arg2);
+                let mut step = |from, d, t| {
                     let s = self.sha_small_sigma(from, 17, 19, 10);
-                    let sd = self.sha_bin(Op::Add, s, dv[i]);
-                    res[i] = self.sha_bin(Op::Add, sd, t0[i]);
-                }
-                res
+                    let sd = self.sha_bin(Op::Add, s, d);
+                    self.sha_bin(Op::Add, sd, t)
+                };
+                let r0 = step(m2, d0, n1);
+                let r1 = step(m3, d1, n2);
+                [r0, r1, step(r0, d2, n3), step(r1, d3, m0)]
             }
         };
 
@@ -589,7 +601,7 @@ impl Out<'_, '_, '_> {
         for lane in out {
             self.push_lane(lane);
         }
-        self.stats.scalarized += 1;
+        self.count_scalarized(1);
         Ok(())
     }
 }

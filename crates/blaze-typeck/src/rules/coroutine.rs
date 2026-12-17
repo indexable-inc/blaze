@@ -26,13 +26,13 @@
 //! A failed auto-trait obligation on that superset can be decided only on the saved locals
 //! and captures, including the pending `IntoFuture` at the suspend point.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 use core::ops::Range;
 
 use crate::body::{Capture, Expr, Pat, Stmt};
 use crate::columns::CaptureKind;
-use crate::diag::At;
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::diag::{About, At, DiagCode};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId};
 use crate::machine::{Expectation, Flow, Frame, Machine, PendingFuture, Then};
 use crate::ty::{Goal, Ty, TyView, TypeCtx};
@@ -52,25 +52,39 @@ impl crate::columns::Checked<'_> {
         });
         let types = self.types.view();
         let ty = if ordinal < crate::coroutine_id::CLOSURE_BASE {
-            *self.expr_ty.get(e.0 as usize).ok_or(refused)?
+            *self.expr_ty.get(e.ix()).ok_or(refused)?
         } else {
-            let row = (ordinal - crate::coroutine_id::CLOSURE_BASE) as usize;
+            let row = crate::u32_to_usize(ordinal - crate::coroutine_id::CLOSURE_BASE);
             let sig = *self.closures.column::<2>().get(row).ok_or(refused)?;
             let PNode::FnPtr(io, _) = types.node(sig)? else { return Err(refused) };
             *types.list(io)?.last().ok_or(refused)?
         };
-        match types.node(ty)? {
-            PNode::Future(block, output, interior) if block == e => Ok(Some((ordinal, output, interior))),
-            _ => Err(refused),
+        let PNode::Future(block, output, interior) = types.node(ty)? else { return Err(refused) };
+        if block != e {
+            return Err(refused);
         }
+        Ok(Some((ordinal, output, interior)))
     }
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    pub(crate) fn deny_edition_async(&mut self, at: At) {
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::forces_explicit_effects) {
+            let code = DiagCode::BlazeEditionAsyncDenied;
+            self.diag(code, at, About::Rule {
+                rule: code.code(),
+                says: "Use the suspend effect and .do in place of async and .await.",
+            });
+        }
+    }
+
     /// `async { body }`: `f.t` is the future, `f.u` its output, `f.a` the body's return site,
     /// `f.b` the divergence before it.
     pub(crate) fn expr_async_block(&mut self, mut f: Frame, e: ExprId, body: ExprId, capture: Capture) -> Result<Flow, Stop> {
         if f.state == 0 {
+            if e != self.body.root || self.body.coroutine.is_none() {
+                self.deny_edition_async(At::Expr(e));
+            }
             // The root block of an `async fn` returns the fn's written type (the Reference,
             // "Async functions"; rules/opaque_def.rs `async_fn_output`).
             let written = self.async_fn_output(e)?;
@@ -87,9 +101,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             };
             #[cfg(test)]
-            let fut_out = match self.plant {
-                crate::machine::Plant::AsyncOutputFromFirst => self.fresh()?,
-                _ => output,
+            let fut_out = if self.plant == crate::machine::Plant::AsyncOutputFromFirst {
+                self.fresh()?
+            } else {
+                output
             };
             #[cfg(not(test))]
             let fut_out = output;
@@ -97,7 +112,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.u = output;
             f.a = self.new_coerce_many(output)?;
             f.b = u32::from(self.diverges);
-            self.ret_sites.push(f.a);
+            self.ret_sites.try_push(f.a).map_err(|r| table_alloc(r.why))?;
             self.resume(f, 1)?;
             self.push_expr(body, body_expect, Then::CoerceMany(f.a))?;
             return Ok(Flow::Wait);
@@ -106,11 +121,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.async_sites.pop();
         let actual = self.coerce_many_complete(f.a)?;
         #[cfg(test)]
-        if self.plant == crate::machine::Plant::AsyncOutputFromFirst
-            && let TyView::Future(_, planted, _) = self.view(f.t)
-            && let Some(first) = self.first_stmt_ty(body)?
-        {
-            self.unify(planted, first)?;
+        if self.plant == crate::machine::Plant::AsyncOutputFromFirst {
+            if let TyView::Future(_, planted, _) = self.view(f.t) {
+                if let Some(first) = self.first_stmt_ty(body)? {
+                    self.unify(planted, first)?;
+                }
+            }
         }
         if !self.is_never(actual) && !self.is_err(actual) {
             self.demand_eq(At::Expr(body), f.u, actual)?;
@@ -128,13 +144,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(future) = self.lang(LangItem::Future)? else { return Ok(None) };
         for i in 0..self.ty.list_len(bounds) {
             let predicate = self.ty.list_get(bounds, i);
-            if let TyView::ExProj { trait_, name, args_term } = self.view(predicate)
-                && trait_ == future && name == Name::of("Output")
-            {
-                if self.ty.list_len(args_term) != 1 {
-                    return Err(CheckError::Malformed(crate::error::Malformed::ObjectPreds { node: predicate.0 }).into());
+            if let TyView::ExProj { trait_, name, args_term } = self.view(predicate) {
+                if trait_ == future && name == Name::of("Output") {
+                    if self.ty.list_len(args_term) != 1 {
+                        return Err(CheckError::Malformed(crate::error::Malformed::ObjectPreds { node: predicate.0 }).into());
+                    }
+                    return Ok(Some(self.ty.list_get(args_term, 0)));
                 }
-                return Ok(Some(self.ty.list_get(args_term, 0)));
             }
         }
         Ok(None)
@@ -145,10 +161,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn open_future(&mut self, e: ExprId, body: ExprId, output: Ty, capture: Capture) -> Result<Ty, Stop> {
         let interior = self.fresh()?;
         let fut = self.mk(TyView::Future(e, output, interior))?;
-        self.async_sites.push(true);
-        self.futures.push(PendingFuture {
+        self.async_sites.try_push(true).map_err(|r| table_alloc(r.why))?;
+        self.futures.try_push(PendingFuture {
             expr: e, body, interior, capture, initial: None, witness: crate::CoroutineWitness::NeedsCapturePlaces,
-        });
+        }).map_err(|r| table_alloc(r.why))?;
         Ok(fut)
     }
 
@@ -160,7 +176,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(match self.body.stmt(s)? {
             Stmt::Expr { expr, .. } => Some(self.expr_ty[expr.ix()]),
             Stmt::Let { init: Some(i), .. } => Some(self.expr_ty[i.ix()]),
-            _ => None,
+            Stmt::Let { init: None, .. } | Stmt::Item => None,
         })
     }
 
@@ -170,15 +186,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.futures.is_empty() {
             return Ok(());
         }
-        let mut seen_expr: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.exprs.len(), self.alloc);
-        let mut bound: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.pats.len(), self.alloc);
-        let mut exprs: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut locals: Vec<(PatId, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut held: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        let bound_steps = self.body.exprs.len() + self.body.pats.len() + self.body.stmts.len() + 1;
+        let mut seen_expr = blaze_hash::HashSet::new_in(self.alloc);
+        let mut bound = blaze_hash::HashSet::new_in(self.alloc);
+        let mut exprs = crate::scratch_vec::<ExprId>(self.alloc);
+        let mut pats = crate::scratch_vec::<PatId>(self.alloc);
+        let mut locals = crate::scratch_vec::<(PatId, Ty)>(self.alloc);
+        let mut held = crate::scratch_vec::<Ty>(self.alloc);
+        let bound_steps = self.body.exprs.len().saturating_add(self.body.pats.len())
+            .saturating_add(self.body.stmts.len()).saturating_add(1);
         for fi in 0..self.futures.len() {
-            let future = self.futures[fi];
+            let future = *self.futures.get(fi).ok_or(CheckError::Limit(Limit::Table))?;
             let PendingFuture { expr, body, interior, capture, .. } = future;
             if future.witness == crate::CoroutineWitness::Complete {
                 continue;
@@ -189,66 +206,63 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Err(CheckError::Malformed(Malformed::Expr(expr)).into());
                 };
                 for i in 0..self.ty.list_len(fields) {
-                    held.push(self.ty.list_get(fields, i));
+                    with alloc = self.alloc { held.try_push(self.ty.list_get(fields, i)) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
-            if future.witness == crate::CoroutineWitness::NeedsSavedLocals
-                && let Some(pending) = self.forwarded_await(expr, body)?
-            {
-                held.push(pending);
-                let state = self.witness_tuple(&mut held)?;
-                self.demand_eq(At::Expr(expr), interior, state)?;
-                self.futures[fi].witness = crate::CoroutineWitness::Complete;
-                continue;
+            if future.witness == crate::CoroutineWitness::NeedsSavedLocals {
+                if let Some(pending) = self.forwarded_await(expr, body)? {
+                    with alloc = self.alloc { held.try_push(pending) }.map_err(|r| table_alloc(r.why))?;
+                    let state = self.witness_tuple(&mut held)?;
+                    self.demand_eq(At::Expr(expr), interior, state)?;
+                    self.futures.get_mut(fi).ok_or(CheckError::Malformed(Malformed::Expr(expr)))?.witness =
+                        crate::CoroutineWitness::Complete;
+                    continue;
+                }
             }
             seen_expr.clear();
-            seen_expr.resize(self.body.exprs.len(), false);
             bound.clear();
-            bound.resize(self.body.pats.len(), false);
             locals.clear();
             exprs.clear();
-            exprs.push(body);
+            with alloc = self.alloc { exprs.try_push(body) }.map_err(|r| table_alloc(r.why))?;
             let mut steps = 0usize;
             while let Some(x) = exprs.pop() {
                 steps += 1;
-                if steps > bound_steps {
+                if steps > bound_steps || exprs.len() > bound_steps.saturating_sub(steps) {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                if let Some(s) = seen_expr.get_mut(x.ix()) {
-                    *s = true;
-                }
-                held.push(self.expr_ty[x.ix()]);
+                seen_expr.insert(x);
+                let expr_ty = self.checked_expr_ty(x)?;
+                with alloc = self.alloc { held.try_push(expr_ty) }.map_err(|r| table_alloc(r.why))?;
                 if let Expr::Local(p) = self.body.expr(x)? {
-                    locals.push((p, self.expr_ty[x.ix()]));
+                    with alloc = self.alloc { locals.try_push((p, expr_ty)) }.map_err(|r| table_alloc(r.why))?;
                 }
                 pats.clear();
                 self.expr_children(x, &mut exprs, &mut pats)?;
                 // Every pattern under this expression: its type, and each binding's.
                 while let Some(p) = pats.pop() {
                     steps += 1;
-                    if steps > bound_steps {
+                    if steps > bound_steps || pats.len() > bound_steps.saturating_sub(steps) {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
-                    if let Some(b) = bound.get_mut(p.ix()) {
-                        *b = true;
-                    }
-                    held.push(self.pat_ty[p.ix()]);
-                    held.push(self.local_ty[p.ix()]);
+                    bound.insert(p);
+                    with alloc = self.alloc { held.try_push(self.checked_pat_ty(p)?) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = self.alloc { held.try_push(self.checked_local_ty(p)?) }.map_err(|r| table_alloc(r.why))?;
                     self.pat_children(p, &mut pats)?;
                 }
             }
             // A capture by reference holds `&T` (module doc: `T` is held too).
             if capture == Capture::Ref {
                 for &(p, t) in locals.iter() {
-                    if !bound.get(p.ix()).copied().unwrap_or(true) {
+                    self.body.pat(p)?;
+                    if !bound.contains(&p) {
                         let r = self.mk(TyView::Ref(Mutbl::Not, t))?;
-                        held.push(r);
+                        with alloc = self.alloc { held.try_push(r) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
             for &(aw, t) in self.awaited.iter() {
-                if seen_expr.get(aw.ix()).copied().unwrap_or(false) {
-                    held.push(t);
+                if seen_expr.contains(&aw) {
+                    with alloc = self.alloc { held.try_push(t) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
             let witness = self.witness_tuple(&mut held)?;
@@ -294,10 +308,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     at = tail;
                 }
                 Expr::Await(operand) => {
-                    let args = match self.body.expr(operand)? {
-                        Expr::Local(_) | Expr::AsyncBlock { .. } => &[][..],
+                    let args: &[ExprId] = match self.body.expr(operand)? {
+                        Expr::Local(_) | Expr::AsyncBlock { .. } => &[],
                         Expr::Call { callee, args } => {
-                            let callee_ty = self.ty.shallow_resolve(self.expr_ty[callee.ix()]);
+                            let callee_ty = self.checked_expr_ty(callee)?;
+                            let callee_ty = self.ty.shallow_resolve(callee_ty);
                             if !matches!(self.body.expr(callee)?, Expr::Path(_)) || !matches!(self.view(callee_ty), TyView::FnDef(..)) {
                                 return Ok(None);
                             }
@@ -307,30 +322,50 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             // Borrowing a local receiver needs no backing temporary.
                             // An arbitrary receiver adjustment can create one.
                             let kinds = self.adjust.column::<1>();
-                            let mut adjustments = self.adjust.rows_rev(receiver).map(|i| kinds[i]);
-                            if !matches!(adjustments.next(), None | Some(crate::columns::AdjustKind::Borrow { raw: false, .. }))
+                            let mut adjustments = self.adjust.rows_rev(receiver).map(|i| kinds.get(i));
+                            if !matches!(adjustments.next(), None | Some(Some(crate::columns::AdjustKind::Borrow { raw: false, .. })))
                                 || adjustments.next().is_some()
                             {
                                 return Ok(None);
                             }
                             self.body.expr_list(args)?
                         }
-                        _ => return Ok(None),
+                        Expr::Missing | Expr::Lit(..) | Expr::Path(..) | Expr::Paren(..) | Expr::Block { .. }
+                        | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                        | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+                        | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+                        | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+                        | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. }
+                        | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. }
+                        | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..)
+                        | Expr::Defer(..) | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+                        | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(None),
                     };
                     for &arg in args {
                         if self.adjust.has(arg) {
                             return Ok(None);
                         }
-                        match self.body.expr(arg)? {
-                            Expr::Local(_) | Expr::Lit(_) | Expr::Path(_) => {}
-                            Expr::Ref { operand, .. }
-                                if matches!(self.body.expr(operand)?, Expr::Local(_)) && !self.adjust.has(operand) => {}
-                            _ => return Ok(None),
+                        let expr = self.body.expr(arg)?;
+                        if let Expr::Ref { operand, .. } = expr {
+                            if !matches!(self.body.expr(operand)?, Expr::Local(_)) || self.adjust.has(operand) {
+                                return Ok(None);
+                            }
+                        } else if !matches!(expr, Expr::Local(_) | Expr::Lit(_) | Expr::Path(_)) {
+                            return Ok(None);
                         }
                     }
                     return Ok(self.awaited.iter().find_map(|&(e, ty)| (e == at).then_some(ty)));
                 }
-                _ => return Ok(None),
+                Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Block { .. }
+                | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+                | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+                | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+                | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+                | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+                | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+                | Expr::FormatArgs { .. } | Expr::Do(..) | Expr::Defer(..) | Expr::AsyncBlock { .. }
+                | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. }
+                | Expr::ConstBlock { .. } | Expr::Asm { .. } => return Ok(None),
             }
         }
         Err(CheckError::Limit(Limit::Steps).into())
@@ -343,8 +378,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     pub(super) fn stored_capture(&mut self, row: usize) -> Result<Ty, Stop> {
-        let (_, p, kind) = self.captures[row];
-        let t = self.local_ty[p.ix()];
+        let &(_, p, kind) = self.captures.get(row).ok_or(CheckError::Malformed(Malformed::List {
+            column: "captures", start: u32::try_from(row).unwrap_or(u32::MAX), len: 1,
+        }))?;
+        let t = self.checked_local_ty(p)?;
         match kind {
             CaptureKind::ByValue => Ok(t),
             CaptureKind::ByRef => self.mk(TyView::Ref(Mutbl::Not, t)),
@@ -361,43 +398,52 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         capture: Capture,
         rows: &Range<usize>,
         inherited: &[(PatId, CaptureKind)],
-        exprs: &mut Vec<ExprId, Alloc<'a>>,
-        pats: &mut Vec<PatId, Alloc<'a>>,
+        exprs: &mut Vec<ExprId>,
+        pats: &mut Vec<PatId>,
         whole: &mut super::closure::PatEpochSet<'a>,
     ) -> Result<Option<bool>, Stop> {
         exprs.clear();
         pats.clear();
         if !rows.is_empty() {
             whole.clear();
+            let captures = self.captures.get(rows.clone()).ok_or(CheckError::Malformed(Malformed::Expr(body)))?;
             for &(p, mode) in inherited {
-                if let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat)
-                    && self.captures[rows.start + i].2 == mode
-                {
-                    whole.insert(p);
+                if let Ok(i) = captures.binary_search_by_key(&p, |&(_, pat, _)| pat) {
+                    if captures.get(i).ok_or(CheckError::Malformed(Malformed::Pat(p)))?.2 == mode && !whole.insert_checked(p) {
+                        return Err(CheckError::Malformed(Malformed::Pat(p)).into());
+                    }
                 }
             }
             self.mark_whole_capture(capture, rows, body, None, whole)?;
         }
-        let needs_places = self.captures[rows.clone()].iter().any(|&(_, p, _)| !whole.contains(p));
-        exprs.push(body);
+        let needs_places = self.captures.get(rows.clone()).ok_or(CheckError::Malformed(Malformed::Expr(body)))?
+            .iter().any(|&(_, p, _)| !whole.contains(p));
+        with alloc = self.alloc { exprs.try_push(body) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0;
         let mut suspends = false;
         while let Some(e) = exprs.pop() {
             steps += 1;
-            if steps > self.body.exprs.len() {
+            if steps > self.body.exprs.len() || exprs.len() > self.body.exprs.len().saturating_sub(steps) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
+            if self.body.verification_block(e) {
+                continue;
+            }
             let node = self.body.expr(e)?;
-            match node {
-                Expr::Await(_) | Expr::Do(_) => suspends = true,
-                Expr::Missing => return Ok(None),
+            if matches!(node, Expr::Await(_) | Expr::Do(_)) {
+                suspends = true;
+            } else if matches!(node, Expr::Missing) {
+                return Ok(None);
+            } else if matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. }) {
                 // Creating a nested coroutine or closure does not poll or call it.
-                Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. } => continue,
-                _ => {}
+                continue;
             }
             if needs_places {
                 if let Expr::Block { stmts, .. } = node {
                     for &s in self.body.stmt_list(stmts)? {
+                        if self.body.ghost_let(s) {
+                            continue;
+                        }
                         match self.body.stmt(s)? {
                             Stmt::Expr { expr, .. } => self.mark_whole_capture(capture, rows, expr, None, whole)?,
                             // An async fn moves each argument into its root block with a
@@ -407,7 +453,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             {
                                 self.mark_whole_capture(capture, rows, init, None, whole)?;
                             }
-                            _ => {}
+                            Stmt::Let { .. } | Stmt::Item => {}
                         }
                     }
                 }
@@ -467,7 +513,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | Expr::Become { ref value }
                     | Expr::Await(ref value)
                     | Expr::Do(ref value) => core::slice::from_ref(value),
-                    _ => &[],
+                    Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
+                    | Expr::Block { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                    | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Field { .. }
+                    | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Cast { .. } | Expr::Repeat { .. }
+                    | Expr::Index { .. } | Expr::Closure { .. } | Expr::Defer(..) | Expr::AsyncBlock { .. }
+                    | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. }
+                    | Expr::ConstBlock { .. } | Expr::Asm { .. } => &[],
                 };
                 for &value in values {
                     self.mark_whole_capture(capture, rows, value, None, whole)?;
@@ -476,8 +528,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             pats.clear();
             self.expr_children(e, exprs, pats)?;
         }
-        for i in rows.clone() {
-            let p = self.captures[i].1;
+        for &(_, p, _) in self.captures.get(rows.clone()).ok_or(CheckError::Malformed(Malformed::Expr(body)))? {
             if !whole.contains(p) {
                 return Ok(None);
             }
@@ -497,27 +548,36 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if capture == Capture::Move {
             // The use may be written through parentheses or explicit dereferences.
             // A field reached without dereferencing its base can be disjoint.
-            for _ in 0..=self.body.exprs.len() {
-                place = match self.body.expr(place)? {
-                    Expr::Paren(inner) | Expr::Unary { op: crate::body::UnOp::Deref, operand: inner } => inner,
-                    Expr::Field { base, .. } | Expr::TupleField { base, .. }
-                        if {
-                            let kinds = self.adjust.column::<1>();
-                            self.adjust.rows_rev(base).any(|i| matches!(kinds[i], crate::columns::AdjustKind::Deref { .. }))
-                        } => base,
-                    _ => break,
-                };
+            for step in 0..=self.body.exprs.len() {
+                if step == self.body.exprs.len() {
+                    return Err(CheckError::Limit(Limit::Steps).into());
+                }
+                let expr = self.body.expr(place)?;
+                if let Expr::Paren(inner) | Expr::Unary { op: crate::body::UnOp::Deref, operand: inner } = expr {
+                    place = inner;
+                } else if let Expr::Field { base, .. } | Expr::TupleField { base, .. } = expr {
+                    let kinds = self.adjust.column::<1>();
+                    if !self.adjust.rows_rev(base).any(|i| matches!(kinds.get(i), Some(crate::columns::AdjustKind::Deref { .. }))) {
+                        break;
+                    }
+                    place = base;
+                } else {
+                    break;
+                }
             }
         }
         let Expr::Local(p) = self.body.expr(place)? else { return Ok(()) };
-        let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat) else { return Ok(()) };
+        let malformed = CheckError::Malformed(Malformed::Pat(p));
+        let captures = self.captures.get(rows.clone()).ok_or(malformed)?;
+        let Ok(i) = captures.binary_search_by_key(&p, |&(_, pat, _)| pat) else { return Ok(()) };
+        let actual = captures.get(i).ok_or(malformed)?.2;
         // A move capture ends before the first dereference. The receiver of
         // `move || shared.lock()` is the owned smart pointer, even though the
         // method expects a reference to its target. The same holds for a
         // by-value argument that undergoes a coercion.
         if capture == Capture::Move {
-            if self.captures[rows.start + i].2 == CaptureKind::ByValue {
-                whole.insert(p);
+            if actual == CaptureKind::ByValue && !whole.insert_checked(p) {
+                return Err(malformed.into());
             }
             return Ok(());
         }
@@ -526,30 +586,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // precision proof. Builtin reborrows through references do too.
         let is_deref_borrow = {
             let kinds = self.adjust.column::<1>();
-            let mut rev_steps = self.adjust.rows_rev(value).map(|idx| kinds[idx]);
-            matches!(rev_steps.next(), Some(crate::columns::AdjustKind::Borrow { raw: false, mutbl: Mutbl::Not, .. }))
-                && matches!(rev_steps.last(), Some(crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) }))
+            let mut rev_steps = self.adjust.rows_rev(value).map(|idx| kinds.get(idx));
+            matches!(rev_steps.next(), Some(Some(crate::columns::AdjustKind::Borrow { raw: false, mutbl: Mutbl::Not, .. })))
+                && matches!(rev_steps.last(), Some(Some(crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) })))
         };
         if is_deref_borrow && borrow.is_none() {
-            let ty = self.ty.shallow_resolve(self.local_ty[p.ix()]);
-            if let TyView::Adt(adt, _) = self.view(ty)
-                && self.lang(LangItem::OwnedBox)? != Some(adt)
-                && self.captures[rows.start + i].2 == CaptureKind::ByRef
-            {
-                whole.insert(p);
+            let local = self.checked_local_ty(p)?;
+            let ty = self.ty.shallow_resolve(local);
+            if let TyView::Adt(adt, _) = self.view(ty) {
+                if self.lang(LangItem::OwnedBox)? != Some(adt) && actual == CaptureKind::ByRef && !whole.insert_checked(p) {
+                    return Err(malformed.into());
+                }
             }
             return Ok(());
         }
         let kinds = self.adjust.column::<1>();
         for idx in self.adjust.rows_rev(value) {
-            let adjustment = kinds[idx];
+            let &adjustment = kinds.get(idx).ok_or(CheckError::Malformed(Malformed::Expr(value)))?;
             // Borrowing the unprojected receiver still uses the entire binding. An
             // autoderef, unsizing, or other coercion needs the adjusted place instead.
-            match adjustment {
-                crate::columns::AdjustKind::Borrow { mutbl, raw: false, .. }
-                    if borrow.is_none() || borrow == Some(mutbl) => borrow = Some(mutbl),
-                _ => return Ok(()),
+            let crate::columns::AdjustKind::Borrow { mutbl, raw: false, .. } = adjustment else { return Ok(()) };
+            if borrow.is_some() && borrow != Some(mutbl) {
+                return Ok(());
             }
+            borrow = Some(mutbl);
         }
         let mode = match (capture, borrow) {
             (Capture::Move, _) => CaptureKind::ByValue,
@@ -558,7 +618,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             (Capture::Ref, None) if self.block_moved_out(value)? => CaptureKind::ByValue,
             (Capture::Ref, None) => CaptureKind::ByRef,
         };
-        if self.captures[rows.start + i].2 == mode {
+        if actual == mode {
             if !whole.insert_checked(p) {
                 return Err(CheckError::Malformed(Malformed::Pat(p)).into());
             }
@@ -577,12 +637,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(!self.ty.may_hold(Goal::Trait { trait_, args }, &mut self.reads)?)
     }
 
-    pub(super) fn witness_tuple(&mut self, held: &mut Vec<Ty, Alloc<'a>>) -> Result<Ty, Stop> {
+    pub(super) fn witness_tuple(&mut self, held: &mut Vec<Ty>) -> Result<Ty, Stop> {
         for t in held.iter_mut() {
             *t = self.ty.resolve(*t)?;
         }
         let err = self.common.err;
-        held.retain(|&t| t != err);
+        held.retain_mut(|t| *t != err);
         held.sort_unstable_by_key(|t| t.0);
         held.dedup();
         let list = self.mk_list(held)?;
@@ -590,7 +650,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// The direct child expressions of `x` into `exprs`, and the patterns it binds into `pats`.
-    pub(crate) fn expr_children(&self, x: ExprId, exprs: &mut Vec<ExprId, Alloc<'a>>, pats: &mut Vec<PatId, Alloc<'a>>) -> Result<(), Stop> {
+    pub(crate) fn expr_children(&self, x: ExprId, exprs: &mut Vec<ExprId>, pats: &mut Vec<PatId>) -> Result<(), Stop> {
+        self.collect_expr_children(x, exprs, pats, false)
+    }
+
+    pub(crate) fn collect_expr_children(
+        &self,
+        x: ExprId,
+        exprs: &mut Vec<ExprId>,
+        pats: &mut Vec<PatId>,
+        include_logical: bool,
+    ) -> Result<(), Stop> {
+        if !include_logical && self.body.verification_block(x) {
+            return Ok(());
+        }
         let b = self.body;
         match b.expr(x)? {
             Expr::Missing
@@ -600,104 +673,107 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | Expr::Continue { .. }
             | Expr::Underscore
             | Expr::OffsetOf { .. } => {}
-            Expr::Paren(i) | Expr::Loop { body: i } | Expr::Await(i) | Expr::Do(i) | Expr::Defer(i) | Expr::OutRef { operand: i } => exprs.push(i),
+            Expr::Paren(i) | Expr::Loop { body: i } | Expr::Await(i) | Expr::Do(i) | Expr::Defer(i) | Expr::OutRef { operand: i } => with alloc = self.alloc { exprs.try_push(i) }.map_err(|r| table_alloc(r.why))?,
             Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
                 for &s in b.stmt_list(stmts)? {
+                    if !include_logical && b.ghost_let(s) {
+                        continue;
+                    }
                     match b.stmt(s)? {
                         Stmt::Let { pat, init, else_, .. } => {
-                            pats.push(pat);
-                            exprs.extend(init);
-                            exprs.extend(else_);
+                            with alloc = self.alloc { pats.try_push(pat) }.map_err(|r| table_alloc(r.why))?;
+                            with alloc = self.alloc { exprs.try_extend_from_iter(init) }.map_err(table_alloc)?;
+                            with alloc = self.alloc { exprs.try_extend_from_iter(else_) }.map_err(table_alloc)?;
                         }
-                        Stmt::Expr { expr, .. } => exprs.push(expr),
+                        Stmt::Expr { expr, .. } => with alloc = self.alloc { exprs.try_push(expr) }.map_err(|r| table_alloc(r.why))?,
                         Stmt::Item => {}
                     }
                 }
-                exprs.extend(tail);
+                with alloc = self.alloc { exprs.try_extend_from_iter(tail) }.map_err(table_alloc)?;
             }
             Expr::If { cond, then, else_ } => {
-                exprs.push(cond);
-                exprs.push(then);
-                exprs.extend(else_);
+                with alloc = self.alloc { exprs.try_push(cond) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_push(then) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_extend_from_iter(else_) }.map_err(table_alloc)?;
             }
             Expr::Let { pat, init } => {
-                pats.push(pat);
-                exprs.push(init);
+                with alloc = self.alloc { pats.try_push(pat) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_push(init) }.map_err(|r| table_alloc(r.why))?;
             }
             Expr::Match { scrutinee, arms } => {
-                exprs.push(scrutinee);
+                with alloc = self.alloc { exprs.try_push(scrutinee) }.map_err(|r| table_alloc(r.why))?;
                 for arm in b.arm_list(arms)? {
-                    pats.push(arm.pat);
-                    exprs.extend(arm.guard);
-                    exprs.push(arm.body);
+                    with alloc = self.alloc { pats.try_push(arm.pat) }.map_err(|r| table_alloc(r.why))?;
+                    with alloc = self.alloc { exprs.try_extend_from_iter(arm.guard) }.map_err(table_alloc)?;
+                    with alloc = self.alloc { exprs.try_push(arm.body) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
-            Expr::Break { value, .. } | Expr::Return { value } => exprs.extend(value),
-            Expr::Become { value } => exprs.push(value),
+            Expr::Break { value, .. } | Expr::Return { value } => with alloc = self.alloc { exprs.try_extend_from_iter(value) }.map_err(table_alloc)?,
+            Expr::Become { value } => with alloc = self.alloc { exprs.try_push(value) }.map_err(|r| table_alloc(r.why))?,
             Expr::Call { callee, args } => {
-                exprs.push(callee);
-                exprs.extend_from_slice(b.expr_list(args)?);
+                with alloc = self.alloc { exprs.try_push(callee) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_extend_from_slice(b.expr_list(args)?) }.map_err(table_alloc)?;
             }
             Expr::MethodCall { receiver, args, .. } => {
-                exprs.push(receiver);
-                exprs.extend_from_slice(b.expr_list(args)?);
+                with alloc = self.alloc { exprs.try_push(receiver) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_extend_from_slice(b.expr_list(args)?) }.map_err(table_alloc)?;
             }
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } => exprs.push(base),
+            Expr::Field { base, .. } | Expr::TupleField { base, .. } => with alloc = self.alloc { exprs.try_push(base) }.map_err(|r| table_alloc(r.why))?,
             Expr::Unary { operand, .. }
             | Expr::Ref { operand, .. }
             | Expr::RawRef { operand, .. }
-            | Expr::Cast { operand, .. } => exprs.push(operand),
+            | Expr::Cast { operand, .. } => with alloc = self.alloc { exprs.try_push(operand) }.map_err(|r| table_alloc(r.why))?,
             Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
-                exprs.push(lhs);
-                exprs.push(rhs);
+                with alloc = self.alloc { exprs.try_push(lhs) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_push(rhs) }.map_err(|r| table_alloc(r.why))?;
             }
-            Expr::Tuple { elems } | Expr::Array { elems } => exprs.extend_from_slice(b.expr_list(elems)?),
-            Expr::FormatArgs { args, .. } => exprs.extend_from_slice(b.expr_list(args)?),
+            Expr::Tuple { elems } | Expr::Array { elems } => with alloc = self.alloc { exprs.try_extend_from_slice(b.expr_list(elems)?) }.map_err(table_alloc)?,
+            Expr::FormatArgs { args, .. } => with alloc = self.alloc { exprs.try_extend_from_slice(b.expr_list(args)?) }.map_err(table_alloc)?,
             Expr::Asm { operands, .. } => {
                 for o in b.asm_operand_list(operands)? {
-                    exprs.push(o.expr);
+                    with alloc = self.alloc { exprs.try_push(o.expr) }.map_err(|r| table_alloc(r.why))?;
                     if let Some(x) = o.out_expr {
-                        exprs.push(x);
+                        with alloc = self.alloc { exprs.try_push(x) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
-            Expr::Repeat { elem, .. } => exprs.push(elem),
+            Expr::Repeat { elem, .. } => with alloc = self.alloc { exprs.try_push(elem) }.map_err(|r| table_alloc(r.why))?,
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 for fi in b.field_init_list(fields)? {
-                    exprs.push(fi.expr);
+                    with alloc = self.alloc { exprs.try_push(fi.expr) }.map_err(|r| table_alloc(r.why))?;
                 }
-                exprs.extend(base.expr());
+                with alloc = self.alloc { exprs.try_extend_from_iter(base.expr()) }.map_err(table_alloc)?;
             }
             Expr::Index { base, index } => {
-                exprs.push(base);
-                exprs.push(index);
+                with alloc = self.alloc { exprs.try_push(base) }.map_err(|r| table_alloc(r.why))?;
+                with alloc = self.alloc { exprs.try_push(index) }.map_err(|r| table_alloc(r.why))?;
             }
             Expr::Closure { params, body, .. } => {
-                pats.extend_from_slice(b.pat_list(params)?);
-                exprs.push(body);
+                with alloc = self.alloc { pats.try_extend_from_slice(b.pat_list(params)?) }.map_err(table_alloc)?;
+                with alloc = self.alloc { exprs.try_push(body) }.map_err(|r| table_alloc(r.why))?;
             }
-            Expr::AsyncBlock { body, .. } => exprs.push(body),
+            Expr::AsyncBlock { body, .. } => with alloc = self.alloc { exprs.try_push(body) }.map_err(|r| table_alloc(r.why))?,
         }
         Ok(())
     }
 
     /// The direct sub-patterns of `p` into `pats`.
-    fn pat_children(&self, p: PatId, pats: &mut Vec<PatId, Alloc<'a>>) -> Result<(), Stop> {
+    pub(super) fn pat_children(&self, p: PatId, pats: &mut Vec<PatId>) -> Result<(), Stop> {
         let b = self.body;
         match b.pat(p)? {
             Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
-            Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => pats.push(s),
+            Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => with alloc = self.alloc { pats.try_push(s) }.map_err(|r| table_alloc(r.why))?,
             Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Or { alts: elems } | Pat::Slice { elems, .. } => {
-                pats.extend_from_slice(b.pat_list(elems)?);
+                with alloc = self.alloc { pats.try_extend_from_slice(b.pat_list(elems)?) }.map_err(table_alloc)?;
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                 for fp in b.field_pat_list(fields)? {
-                    pats.push(fp.pat);
+                    with alloc = self.alloc { pats.try_push(fp.pat) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
             Pat::Range { lo, hi, .. } => {
-                pats.extend(lo);
-                pats.extend(hi);
+                with alloc = self.alloc { pats.try_extend_from_iter(lo) }.map_err(table_alloc)?;
+                with alloc = self.alloc { pats.try_extend_from_iter(hi) }.map_err(table_alloc)?;
             }
         }
         Ok(())

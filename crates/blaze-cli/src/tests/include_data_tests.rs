@@ -11,7 +11,9 @@
 //! `LITERAL_BUILTINS`): the body is their one reader. A body's `include!` is read by both
 //! (tests 4 and 5).
 
-use super::*;
+use super::{
+    BUDGET, Checked, Content, Durable, Io, Limits, MANIFEST, Path, SimWorld, TASK_FRAME, check, stdout, write,
+};
 
 /// core `macros/mod.rs`: `include_str!` "Includes a UTF-8 encoded file as a string. The file is
 /// located relative to the current file"; `include_bytes!` "Includes a file as a reference to a

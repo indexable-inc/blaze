@@ -1,13 +1,18 @@
 //! The registered glyphs (ghostty's apc/glyph/Glossary.zig): private-use code points to
 //! outlines, at most [`MAX_ENTRIES`], the oldest registration evicted first.
 
-use blaze_own::{ABTreeMap, Alloc};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap::BTreeMap, replace_linear};
+use core::fmt;
 
 use super::glyf::Outline;
 use super::request::{Horizontal, PayloadError, Register, Size, Vertical, Width};
 
 /// The most glyphs held (`max_entries`).
 pub const MAX_ENTRIES: usize = 1024;
+
+// Repeated flags can expand a 526-byte glyph into 65,536 points. Apply the
+// aggregate payload budget to retained allocations, too.
+const MAX_OUTLINE_BYTES: usize = MAX_ENTRIES * super::request::MAX_PAYLOAD_SIZE;
 
 /// A glyph's design metrics, in font units (font/Glyph.zig `DesignMetrics`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -73,6 +78,11 @@ pub struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
+    fn outline_bytes(&self) -> usize {
+        let Glyph::Glyf(outline) = &self.glyph;
+        outline.capacity_bytes()
+    }
+
     /// The entry a register request describes (`Entry.init`).
     pub fn new(req: &Register<'_>, alloc: Alloc<'a>) -> Result<Entry<'a>, EntryError> {
         let fmt = req.fmt().ok_or(EntryError::InvalidOptions)?;
@@ -134,49 +144,102 @@ pub enum GlossaryError {
     OutOfMemory,
 }
 
+impl From<AllocFailure> for GlossaryError {
+    fn from(failure: AllocFailure) -> Self {
+        match failure {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Self::OutOfMemory,
+        }
+    }
+}
+
 /// The registered glyphs, oldest first.
-#[derive(Debug)]
 pub struct Glossary<'a> {
     /// Code point to (registration stamp, entry).
-    entries: ABTreeMap<'a, u32, (u64, Entry<'a>)>,
+    entries: BTreeMap<u32, (u64, Entry<'a>)>,
     /// Registration stamp to code point: the eviction order.
-    order: ABTreeMap<'a, u64, u32>,
+    order: BTreeMap<u64, u32>,
+    alloc: Alloc<'a>,
     next_stamp: u64,
+    outline_bytes: usize,
+}
+
+impl fmt::Debug for Glossary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Map<'m, K, V>(&'m BTreeMap<K, V>);
+        impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Map<'_, K, V> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_map().entries(self.0.iter()).finish()
+            }
+        }
+        f.debug_struct("Glossary")
+            .field("entries", &Map(&self.entries))
+            .field("order", &Map(&self.order))
+            .field("next_stamp", &self.next_stamp)
+            .field("outline_bytes", &self.outline_bytes)
+            .finish()
+    }
+}
+
+impl Drop for Glossary<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, BTreeMap::new()).drop_with(self.alloc);
+        replace_linear(&mut self.order, BTreeMap::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Glossary<'a> {
     pub fn new(alloc: Alloc<'a>) -> Glossary<'a> {
         Glossary {
-            entries: ABTreeMap::new_in(alloc),
-            order: ABTreeMap::new_in(alloc),
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            alloc,
             next_stamp: 0,
+            outline_bytes: 0,
         }
     }
 
     /// Register `entry` at `cp` (`register`): a code point already held is replaced and
-    /// becomes the newest; past [`MAX_ENTRIES`] the oldest goes.
+    /// becomes the newest. Evict oldest first to stay within both limits.
     pub fn register(&mut self, cp: u32, entry: Entry<'a>) -> Result<(), GlossaryError> {
+        self.register_with_budget(cp, entry, MAX_OUTLINE_BYTES)
+    }
+
+    fn register_with_budget(
+        &mut self,
+        cp: u32,
+        entry: Entry<'a>,
+        budget: usize,
+    ) -> Result<(), GlossaryError> {
         if !is_private_use(cp) {
             return Err(GlossaryError::OutOfNamespace);
         }
+        let bytes = entry.outline_bytes();
+        if bytes > budget {
+            return Err(GlossaryError::OutOfMemory);
+        }
         let stamp = self.next_stamp;
-        self.order.try_insert(stamp, cp).map_err(|_| GlossaryError::OutOfMemory)?;
-        match self.entries.try_insert(cp, (stamp, entry)) {
-            Ok(None) => {}
-            Ok(Some((old, _))) => {
-                self.order.remove(&old);
+        let next = stamp.checked_add(1).ok_or(GlossaryError::OutOfMemory)?;
+        with alloc = self.alloc {
+            self.order.try_insert(stamp, cp).map_err(|r| r.why)?;
+            match self.entries.try_insert(cp, (stamp, entry)) {
+                Ok(None) => {}
+                Ok(Some((old, replaced))) => {
+                    self.outline_bytes -= replaced.outline_bytes();
+                    self.order.remove(&old);
+                }
+                Err(refused) => {
+                    self.order.remove(&stamp);
+                    return Err(GlossaryError::from(refused.why));
+                }
             }
-            Err(_) => {
-                self.order.remove(&stamp);
-                return Err(GlossaryError::OutOfMemory);
+            self.next_stamp = next;
+            self.outline_bytes += bytes;
+            while self.entries.len() > MAX_ENTRIES || self.outline_bytes > budget {
+                let (_, oldest) = self.order.pop_first().ok_or(GlossaryError::OutOfMemory)?;
+                let (_, removed) = self.entries.remove(&oldest).ok_or(GlossaryError::OutOfMemory)?;
+                self.outline_bytes -= removed.outline_bytes();
             }
-        }
-        self.next_stamp += 1;
-        if self.entries.len() > MAX_ENTRIES {
-            if let Some((_, oldest)) = self.order.pop_first() {
-                self.entries.remove(&oldest);
-            }
-        }
+        };
         Ok(())
     }
 
@@ -185,16 +248,23 @@ impl<'a> Glossary<'a> {
         if !is_private_use(cp) {
             return Err(GlossaryError::OutOfNamespace);
         }
-        if let Some((stamp, _)) = self.entries.remove(&cp) {
-            self.order.remove(&stamp);
-        }
+        with alloc = self.alloc {
+            if let Some((stamp, entry)) = self.entries.remove(&cp) {
+                self.outline_bytes -= entry.outline_bytes();
+                self.order.remove(&stamp);
+            }
+        };
         Ok(())
     }
 
     /// Remove every glyph (`clearAndFree`).
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        with alloc = self.alloc {
+            self.entries.clear();
+            self.order.clear();
+        };
+        self.outline_bytes = 0;
+        self.next_stamp = 0;
     }
 
     pub fn contains(&self, cp: u32) -> bool {
@@ -238,10 +308,8 @@ pub(crate) mod tests {
     pub(crate) fn register_req(data: &[u8]) -> Register<'static> {
         let mut p = Parser::new(1024 * 1024, alloc());
         p.feed_slice(data).unwrap();
-        match p.complete().unwrap() {
-            Request::Register(r) => r,
-            other => panic!("not a register: {other:?}"),
-        }
+        let Request::Register(r) = p.complete().unwrap() else { panic!("not a register") };
+        r
     }
 
     fn triangle_req(cp: u32) -> Register<'static> {
@@ -259,6 +327,21 @@ pub(crate) mod tests {
         g.codepoints().collect()
     }
 
+    #[test]
+    fn expanded_outline_budget_tracks_replacement_eviction_and_deletion() {
+        let mut g = Glossary::new(alloc());
+        let bytes = entry(0xE000).outline_bytes();
+        for cp in [0xE000, 0xE001, 0xE000, 0xE002] {
+            g.register_with_budget(cp, entry(cp), 2 * bytes).unwrap();
+        }
+        assert_eq!(order(&g), [0xE000, 0xE002]);
+        assert_eq!(g.outline_bytes, 2 * bytes);
+        g.delete(0xE000).unwrap();
+        assert_eq!(g.outline_bytes, bytes);
+        g.clear();
+        assert_eq!(g.outline_bytes, 0);
+    }
+
     // ghostty Glossary.zig:297 "Entry init decodes glyf payload and applies register fields"
     #[test]
     fn entry_init_decodes_glyf_payload_and_applies_register_fields() {
@@ -274,7 +357,7 @@ pub(crate) mod tests {
         let c = e.constraint;
         assert_eq!((c.pad_top, c.pad_right, c.pad_bottom, c.pad_left), (0.1, 0.2, 0.3, 0.4));
         let Glyph::Glyf(outline) = &e.glyph;
-        assert_eq!((outline.points.len(), outline.contours.len()), (3, 1));
+        assert_eq!((outline.points().len(), outline.contours().len()), (3, 1));
     }
 
     // ghostty Glossary.zig:323 "Entry init rejects invalid register payload"
@@ -320,13 +403,14 @@ pub(crate) mod tests {
     #[test]
     fn glossary_register_evicts_oldest_entry() {
         let mut g = Glossary::new(alloc());
-        for i in 0..=MAX_ENTRIES as u32 {
+        let limit = u32::try_from(MAX_ENTRIES).expect("entry limit fits u32");
+        for i in 0..=limit {
             g.register(0xE000 + i, entry(0xE000 + i)).unwrap();
         }
         assert_eq!(g.len(), MAX_ENTRIES);
         assert!(!g.contains(0xE000));
         assert!(g.contains(0xE001));
-        assert!(g.contains(0xE000 + MAX_ENTRIES as u32));
+        assert!(g.contains(0xE000 + limit));
     }
 
     // ghostty Glossary.zig:367 "Glossary register rejects non-PUA codepoint"

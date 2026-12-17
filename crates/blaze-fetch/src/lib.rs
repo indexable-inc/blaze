@@ -31,34 +31,12 @@
 //! made, and only a made record is put.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
 
 extern crate alloc;
-
-// Types whose diagnostic representation is exactly their user-facing text.
-macro_rules! debug_via_show {
-    ($ty:ty) => {
-        impl blaze_text::DebugForm for $ty {
-            fn debug_form(&self, out: &mut dyn blaze_text::Put) {
-                blaze_text::Show::show(self, out);
-            }
-        }
-    };
-}
-
-macro_rules! branded_drop {
-    ($ty:ident) => {
-        impl<'a, 'id, A: core::alloc::Allocator> blaze_own::DropWith<&'a blaze_own::BrandedAlloc<'id, A>> for $ty<'id> {
-            #[inline]
-            #[blaze::consumes]
-            fn drop_with(self, cx: &'a blaze_own::BrandedAlloc<'id, A>) {
-                self.free(cx);
-            }
-        }
-    };
-}
 
 pub mod attested;
 pub mod auth;

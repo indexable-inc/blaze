@@ -119,6 +119,10 @@ const _: () = {
 
 // ---- C-library GOT/PLT forwarding targets ----
 
+// SAFETY: These declarations bind the host libc ABI. Callers must supply the
+// target's struct layouts, valid buffers and C strings, and the promoted mode
+// argument when open flags require it. Registered callbacks must remain callable
+// with their associated context for the full registration and all in-flight calls.
 unsafe extern "C" {
     // -- Heap allocators (`bind.rs` traced allocators, `bin_remap.rs` `MallocBuf`) --
     pub fn malloc(size: usize) -> *mut c_void;
@@ -165,8 +169,8 @@ unsafe extern "C" {
     #[cfg(target_os = "linux")]
     pub fn execvpe(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     #[cfg(target_os = "macos")]
-    #[allow(non_snake_case, reason = "matches Darwin libSystem symbol name `execvP`")]
-    pub fn execvP(file: *const c_char, search_path: *const c_char, argv: *const *const c_char) -> c_int;
+    #[link_name = "execvP"]
+    pub(crate) fn execv_p(file: *const c_char, search_path: *const c_char, argv: *const *mut c_char) -> c_int;
     pub fn posix_spawn(
         pid: *mut pid_t,
         path: *const c_char,

@@ -26,7 +26,7 @@ use crate::{
     cx::Cx,
     fs::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly},
     mem::{Bytes, Frame, Tag},
-    path::Path,
+    path::{Path, RelPath},
 };
 
 /// Errors produced by [`Repo::open`] or [`Repo::status`].
@@ -60,7 +60,7 @@ impl fmt::Display for RepoError {
 
 impl core::error::Error for RepoError {}
 
-crate::enum_from!(RepoError { Fs(FsError), Git(GitError) });
+blaze_own::enum_from!(RepoError { Fs(FsError), Git(GitError) });
 
 /// Capability handle to an opened Git repository (normal, linked worktree, or bare).
 pub struct Repo {
@@ -92,9 +92,9 @@ impl Repo {
     /// whose `.git` file points to a relative path beneath `dir`, or bare repo containing `HEAD`
     /// and `objects/`).
     pub fn open(cx: &Cx, dir: &Dir<ReadOnly>) -> Result<Repo, RepoError> {
-        let dot_git = Path::new(".git").expect("valid path");
-        let head = Path::new("HEAD").expect("valid path");
-        let objects = Path::new("objects").expect("valid path");
+        let dot_git = Path::from_rel(RelPath::new(".git"));
+        let head = Path::from_rel(RelPath::new("HEAD"));
+        let objects = Path::from_rel(RelPath::new("objects"));
         let looks = dir.looks(cx, [&dot_git, &head, &objects])?;
 
         match looks.get(0).map(|l| l.kind) {
@@ -114,7 +114,7 @@ impl Repo {
                 let rel_git = Path::new(target).map_err(|_| RepoError::GitDirOutsideGrant)?;
                 let gd = dir.subdir(&rel_git);
                 // Check optional `commondir` file inside `gd`.
-                let common_path = Path::new("commondir").expect("valid path");
+                let common_path = Path::from_rel(RelPath::new("commondir"));
                 let common = if gd.stat(cx, &common_path)?.is_some() {
                     let mut cb = Bytes::new_in(cx.frame(), "bstd::git");
                     gd.read_all(cx, &common_path, &mut cb)?;
@@ -137,7 +137,7 @@ impl Repo {
                     kind: WorktreeKind::LinkedWorktree,
                 });
             }
-            _ => {}
+            Some(EntryKind::Link | EntryKind::Other | EntryKind::Unknown | EntryKind::Gone) | None => {}
         }
 
         // Check for bare repository (`HEAD` file + `objects` dir).
@@ -182,52 +182,36 @@ impl Repo {
             .map_err(|_| RepoError::OutOfMemory)?;
         let mut machine = StatusMachine::new(opts, self.kind, alloc, NoPlant);
         let mut timing = StatusTiming::default();
+        let elapsed_us = |start: crate::clock::Instant| {
+            let micros = clock.now().since(start).unwrap_or_default().as_micros();
+            u64::try_from(micros).unwrap_or(u64::MAX)
+        };
         loop {
             let t0 = clock.now();
             let step = machine.poll()?;
-            let t1 = clock.now();
-            timing.machine_us += t1.since(t0).unwrap_or_default().as_micros() as u64;
+            timing.machine_us = timing.machine_us.saturating_add(elapsed_us(t0));
             match step {
                 Step::Done(status) => return Ok((status, timing)),
                 Step::Need(want) => {
-                    timing.rounds += 1;
-                    let kind_tag = match &want {
-                        Want::ReadFiles(v) => (0u8, v.len() as u32),
-                        Want::ReadWithStat(v) => (1, v.len() as u32),
-                        Want::ListDirs(v) => (2, v.len() as u32),
-                        Want::StatPaths(v) => (3, v.len() as u32),
-                        Want::ReadLinks(v) => (4, v.len() as u32),
-                        Want::ReadRanges(v) => (5, v.len() as u32),
+                    timing.rounds = timing.rounds.saturating_add(1);
+                    let (total_us, batch) = match &want {
+                        Want::ReadFiles(v) => (&mut timing.read_files_us, Some((&mut timing.read_files_count, v.len()))),
+                        Want::ReadWithStat(v) => (&mut timing.read_with_stat_us, Some((&mut timing.read_with_stat_count, v.len()))),
+                        Want::ListDirs(v) => (&mut timing.list_dirs_us, Some((&mut timing.list_dirs_count, v.len()))),
+                        Want::StatPaths(v) => (&mut timing.stat_paths_us, Some((&mut timing.stat_paths_count, v.len()))),
+                        Want::ReadLinks(_) => (&mut timing.read_links_us, None),
+                        Want::ReadRanges(_) => (&mut timing.read_ranges_us, None),
                     };
+                    if let Some((count, len)) = batch {
+                        *count = count.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+                    }
                     let io0 = clock.now();
                     let got = with alloc = alloc { self.execute(cx, &scratch, want) }?;
                     scratch.reset();
-                    let io1 = clock.now();
-                    let us = io1.since(io0).unwrap_or_default().as_micros() as u64;
-                    match kind_tag.0 {
-                        0 => {
-                            timing.read_files_us += us;
-                            timing.read_files_count += kind_tag.1;
-                        }
-                        1 => {
-                            timing.read_with_stat_us += us;
-                            timing.read_with_stat_count += kind_tag.1;
-                        }
-                        2 => {
-                            timing.list_dirs_us += us;
-                            timing.list_dirs_count += kind_tag.1;
-                        }
-                        3 => {
-                            timing.stat_paths_us += us;
-                            timing.stat_paths_count += kind_tag.1;
-                        }
-                        4 => timing.read_links_us += us,
-                        _ => timing.read_ranges_us += us,
-                    }
+                    *total_us = total_us.saturating_add(elapsed_us(io0));
                     let f0 = clock.now();
                     machine.feed(got)?;
-                    let f1 = clock.now();
-                    timing.machine_us += f1.since(f0).unwrap_or_default().as_micros() as u64;
+                    timing.machine_us = timing.machine_us.saturating_add(elapsed_us(f0));
                 }
             }
         }
@@ -411,11 +395,16 @@ impl Repo {
             }
             let listings = base.entries_many(cx, &refs, scratch)?;
             for (k, &slot) in slots.iter().enumerate() {
-                let Some(entries) = &listings[k] else {
+                let Some(entries) = listings.get(k).ok_or(GitError {
+                    file: GitFile::Worktree,
+                    at: 0,
+                    kind: ErrorKind::UnexpectedReply,
+                })? else {
                     continue;
                 };
                 // Flat packed DirListing: zero per-entry String heap allocations!
-                let mut dl = DirListing::with_capacity(entries.len(), entries.len() * 16, alloc);
+                let name_bytes = entries.len().checked_mul(16).ok_or(RepoError::OutOfMemory)?;
+                let mut dl = DirListing::with_capacity(entries.len(), name_bytes, alloc);
                 for j in 0..entries.len() {
                     let look = entries.look(j);
                     let mode = entries.mode(j);
@@ -453,21 +442,49 @@ impl Repo {
                 .windows(2)
                 .all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes());
             if strictly_sorted && parsed_paths.len() >= 16 {
-                let facts = dir.facts_of(cx, &parsed_paths, scratch).map_err(|e| match e {
-                    crate::fs::FactsError::Fs(fs) => RepoError::Fs(fs),
-                    _ => RepoError::OutOfMemory,
-                })?;
-                for (k, &slot) in slot_indices.iter().enumerate() {
-                    if let Some(look) = facts.get(k) {
-                        out[slot] = StatEntry { stat: look_to_file_stat(look, facts.mode(k)) };
+                let mut offset: usize = 0;
+                while offset < parsed_paths.len() {
+                    let end: usize = offset.saturating_add(blaze_core::STAMP_MOST).min(parsed_paths.len());
+                    let path_chunk: &[Path] = &parsed_paths[offset..end];
+                    let slot_chunk: &[usize] = &slot_indices[offset..end];
+                    let facts: crate::fs::Facts<'_> =
+                        dir.facts_of(cx, path_chunk, scratch).map_err(|e| match e {
+                        crate::fs::FactsError::Fs(fs) => RepoError::Fs(fs),
+                        crate::fs::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
+                        crate::fs::FactsError::Unsorted { .. } => RepoError::Git(GitError {
+                            file: GitFile::Worktree,
+                            at: 0,
+                            kind: ErrorKind::Malformed,
+                        }),
+                        crate::fs::FactsError::TooMany { asked, most } => RepoError::Git(GitError {
+                            file: GitFile::Worktree,
+                            at: 0,
+                            kind: ErrorKind::TooManyEntries {
+                                count: u32::try_from(asked).unwrap_or(u32::MAX),
+                                most: u32::try_from(most).unwrap_or(u32::MAX),
+                            },
+                        }),
+                    })?;
+                    for (k, &slot) in slot_chunk.iter().enumerate() {
+                        if let Some(look) = facts.get(k) {
+                            out[slot] = StatEntry { stat: look_to_file_stat(look, facts.mode(k)) };
+                        }
                     }
+                    offset = end;
                 }
             } else {
-                let looks = dir.looks(cx, parsed_paths.iter())?;
-                for (k, &slot) in slot_indices.iter().enumerate() {
-                    if let Some(look) = looks.get(k) {
-                        out[slot] = StatEntry { stat: look_to_file_stat(look, looks.mode(k)) };
+                let mut offset: usize = 0;
+                while offset < parsed_paths.len() {
+                    let end: usize = offset.saturating_add(blaze_core::STAMP_MOST).min(parsed_paths.len());
+                    let path_chunk: &[Path] = &parsed_paths[offset..end];
+                    let slot_chunk: &[usize] = &slot_indices[offset..end];
+                    let looks: crate::fs::Looks = dir.looks(cx, path_chunk.iter())?;
+                    for (k, &slot) in slot_chunk.iter().enumerate() {
+                        if let Some(look) = looks.get(k) {
+                            out[slot] = StatEntry { stat: look_to_file_stat(look, looks.mode(k)) };
+                        }
                     }
+                    offset = end;
                 }
             }
         }
@@ -522,7 +539,7 @@ impl Repo {
             };
             match dir.open_read(cx, &p) {
                 Ok(file) => {
-                    let len = usize::try_from(rr.len).unwrap_or(usize::MAX);
+                    let len = usize::try_from(rr.len).map_err(|_| RepoError::OutOfMemory)?;
                     let mut buf = Bytes::new_in(scratch, "bstd::git");
                     file.read_at(cx, rr.offset, len, &mut buf)?;
                     let slice = buf.as_slice();
@@ -573,19 +590,19 @@ mod tests {
 
     use blaze_git::ObjectKind;
 
-    use super::*;
+    use super::{Divergence, Oid, Path, PromptStyle, Repo, StatusOpts, format_status};
     use crate::{
         fs::{Content, Durable},
         io::{Io, Limits as IoLimits, SimWorld},
         mem::TASK_FRAME,
-        test::BUDGET,
+        test::{BUDGET, expect_ok},
     };
 
     fn make_v2_index(entries: &[(&str, Oid, u32, u32, u32)], root_tree: Option<Oid>) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"DIRC");
         out.extend_from_slice(&2u32.to_be_bytes());
-        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&expect_ok(u32::try_from(entries.len())).to_be_bytes());
         for (path, oid, size, mtime_sec, ino) in entries {
             let start = out.len();
             out.extend_from_slice(&mtime_sec.to_be_bytes());
@@ -599,7 +616,7 @@ mod tests {
             out.extend_from_slice(&0u32.to_be_bytes());
             out.extend_from_slice(&size.to_be_bytes());
             out.extend_from_slice(&oid.0);
-            let flags = (path.len().min(0x0fff)) as u16;
+            let flags = expect_ok(u16::try_from(path.len().min(0x0fff)));
             out.extend_from_slice(&flags.to_be_bytes());
             out.extend_from_slice(path.as_bytes());
             out.push(0);
@@ -613,7 +630,7 @@ mod tests {
             ext.extend_from_slice(format!("{} 0\n", entries.len()).as_bytes());
             ext.extend_from_slice(&rt.0);
             out.extend_from_slice(b"TREE");
-            out.extend_from_slice(&(ext.len() as u32).to_be_bytes());
+            out.extend_from_slice(&expect_ok(u32::try_from(ext.len())).to_be_bytes());
             out.extend_from_slice(&ext);
         }
         out.extend_from_slice(&[0u8; 20]);
@@ -658,13 +675,13 @@ mod tests {
     #[test]
     fn simulated_world_starship_status_end_to_end() {
         let io = Io::simulated(SimWorld::new(7, IoLimits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
+        let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
+        let fs = expect_ok(io.need_fs());
         let root = fs.root();
 
         let put = |rel: &str, bytes: &[u8]| {
-            let p = Path::new(rel).expect("path");
-            root.publish(&cx, &p, Content::bytes(bytes), Durable::No).expect("publish");
+            let p = expect_ok(Path::new(rel));
+            expect_ok(root.publish(&cx, &p, Content::bytes(bytes), Durable::No));
         };
 
         let a_oid = Oid::of(ObjectKind::Blob, b"alpha\n");
@@ -698,13 +715,13 @@ mod tests {
         );
         put(".git/index", &idx);
 
-        let repo = Repo::open(&cx, &root.read_only()).expect("open repo");
+        let repo = expect_ok(Repo::open(&cx, &root.read_only()));
         let alloc = blaze_own::testing::heap().alloc();
-        let status = repo.status(&cx, StatusOpts::STARSHIP, alloc).expect("status");
+        let status = expect_ok(repo.status(&cx, StatusOpts::STARSHIP, alloc));
 
         assert_eq!(status.head.branch_name(), Some("main"));
         assert_eq!(status.head.oid(), Some(commit_oid));
-        assert_eq!(status.upstream.as_ref().unwrap().divergence, Divergence::Equal);
+        assert_eq!(status.upstream.as_ref().map(|u| &u.divergence), Some(&Divergence::Equal));
         assert_eq!(status.counts.modified, 1, "b.txt edited");
         assert_eq!(status.counts.deleted, 1, "gone.txt missing");
         assert_eq!(status.counts.untracked, 1, "new.rs untracked, skip.ignored ignored");
@@ -712,7 +729,7 @@ mod tests {
         assert_eq!(status.counts.staged(), 0);
 
         let mut rendered = String::new();
-        format_status(&status, &PromptStyle::STARSHIP, &mut rendered).unwrap();
+        expect_ok(format_status(&status, &PromptStyle::STARSHIP, &mut rendered));
         assert_eq!(rendered, "main [$✘!?]");
     }
 
@@ -723,13 +740,13 @@ mod tests {
         blaze_sim::check(blaze_sim::Config::cases(32), |tape| {
             let sim_seed = tape.next_u64("sim seed");
             let io = Io::simulated(SimWorld::new(sim_seed, IoLimits::USUAL));
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-            let fs = io.need_fs().expect("fs");
+            let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
+            let fs = expect_ok(io.need_fs());
             let root = fs.root();
 
             let put = |rel: &str, bytes: &[u8]| {
-                let p = Path::new(rel).expect("path");
-                root.publish(&cx, &p, Content::bytes(bytes), Durable::No).expect("publish");
+                let p = expect_ok(Path::new(rel));
+                expect_ok(root.publish(&cx, &p, Content::bytes(bytes), Durable::No));
             };
 
             let tree_oid = Oid([0x33; 20]);
@@ -740,8 +757,8 @@ mod tests {
             put(".git/objects/info/commit-graph", &make_single_commit_graph(commit_oid, tree_oid));
             put(".gitignore", b"*.bak\n");
 
-            let n_tracked = tape.int_in(1..=6, "tracked") as usize;
-            let n_untracked = tape.int_in(0..=4, "untracked") as usize;
+            let n_tracked: usize = tape.int_in(1..=6, "tracked");
+            let n_untracked: usize = tape.int_in(0..=4, "untracked");
             let mut idx_rows: Vec<(String, Oid, u32)> = Vec::new();
             idx_rows.push((String::from(".gitignore"), Oid::of(ObjectKind::Blob, b"*.bak\n"), 6));
 
@@ -751,7 +768,7 @@ mod tests {
                 let name = format!("f{i}.txt");
                 let orig = format!("orig_{i}");
                 let oid = Oid::of(ObjectKind::Blob, orig.as_bytes());
-                idx_rows.push((name.clone(), oid, orig.len() as u32));
+                idx_rows.push((name.clone(), oid, expect_ok(u32::try_from(orig.len()))));
                 match tape.below(3, "tracked op") {
                     0 => put(&name, orig.as_bytes()),
                     1 => {
@@ -779,9 +796,9 @@ mod tests {
                 idx_rows.iter().map(|(p, o, sz)| (p.as_str(), *o, *sz, 0, 0)).collect();
             put(".git/index", &make_v2_index(&borrowed, Some(tree_oid)));
 
-            let repo = Repo::open(&cx, &root.read_only()).expect("open");
+            let repo = expect_ok(Repo::open(&cx, &root.read_only()));
             let alloc = blaze_own::testing::heap().alloc();
-            let status = repo.status(&cx, StatusOpts::STARSHIP, alloc).expect("status");
+            let status = expect_ok(repo.status(&cx, StatusOpts::STARSHIP, alloc));
 
             assert_eq!(status.counts.modified, expect_mod, "modified mismatch");
             assert_eq!(status.counts.deleted, expect_del, "deleted mismatch");

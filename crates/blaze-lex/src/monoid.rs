@@ -1,7 +1,13 @@
 //! Ordered summaries of delimiters after cancelling matching open/close pairs.
 
+use blaze_int::{Cast, idx};
+
 use crate::lexer::{Cursor, Plant};
-use crate::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+use crate::{Cpu, TokenKind};
+
+/// A summary count or resulting depth would exceed its representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackOverflow;
 
 /// Unmatched closes followed by unmatched opens for one delimiter kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,28 +21,54 @@ impl StackMonoid {
     pub const OPEN: Self = Self { close: 0, open: 1 };
     pub const CLOSE: Self = Self { close: 1, open: 0 };
 
+    pub const fn checked_combine(self, rhs: Self) -> Result<Self, StackOverflow> {
+        let cancelled = if self.open < rhs.close { self.open } else { rhs.close };
+        let Some(close) = self.close.checked_add(rhs.close - cancelled) else {
+            return Err(StackOverflow);
+        };
+        let Some(open) = rhs.open.checked_add(self.open - cancelled) else {
+            return Err(StackOverflow);
+        };
+        Ok(Self { close, open })
+    }
+
+    /// Saturate unmatched counts. Use checked_combine when composing
+    /// unbounded inputs, since saturation loses associativity.
     pub const fn combine(self, rhs: Self) -> Self {
         Self {
-            close: self.close + rhs.close.saturating_sub(self.open),
-            open: rhs.open + self.open.saturating_sub(rhs.close),
+            close: self.close.saturating_add(rhs.close.saturating_sub(self.open)),
+            open: rhs.open.saturating_add(self.open.saturating_sub(rhs.close)),
         }
     }
 
     pub const fn from_byte(byte: u8, open: u8, close: u8) -> Self {
-        Self { close: ((byte != open) & (byte == close)) as u32, open: (byte == open) as u32 }
+        Self {
+            close: if byte != open && byte == close { 1 } else { 0 },
+            open: if byte == open { 1 } else { 0 },
+        }
     }
 
-    /// Apply this summary when the depth stays strictly positive throughout.
+    /// A close reaches depth zero exactly when the result is Ok(None).
+    pub const fn checked_apply_depth(self, depth: usize) -> Result<Option<usize>, StackOverflow> {
+        if depth <= idx(self.close) {
+            return Ok(None);
+        }
+        match (depth - idx(self.close)).checked_add(idx(self.open)) {
+            Some(after) => Ok(Some(after)),
+            None => Err(StackOverflow),
+        }
+    }
+
+    /// Saturate positive depth at usize::MAX. None still means a close reached zero.
     pub const fn apply_depth(self, depth: usize) -> Option<usize> {
-        if depth > self.close as usize {
-            Some(depth - self.close as usize + self.open as usize)
-        } else {
-            None
+        match self.checked_apply_depth(depth) {
+            Ok(after) => after,
+            Err(StackOverflow) => Some(usize::MAX),
         }
     }
 
     pub const fn net_delta(self) -> i64 {
-        self.open as i64 - self.close as i64
+        Cast::<u32, i64>::widen(self.open) - Cast::<u32, i64>::widen(self.close)
     }
 }
 
@@ -100,30 +132,24 @@ pub fn classify_brace_lanes_16(chunk: &[u8; 16]) -> u32 {
 /// Each mask stores one byte per lane, with values of zero or one.
 pub fn classify_brace_masks_16(chunk: &[u8; 16]) -> ([u8; 16], [u8; 16], [u8; 16]) {
     (
-        core::array::from_fn(|lane| (chunk[lane] == b'{') as u8),
-        core::array::from_fn(|lane| (chunk[lane] == b'}') as u8),
-        core::array::from_fn(|lane| hazard(chunk[lane]) as u8),
+        chunk.map(|byte| u8::from(byte == b'{')),
+        chunk.map(|byte| u8::from(byte == b'}')),
+        chunk.map(|byte| u8::from(hazard(byte))),
     )
 }
 
 /// Summarize the raw brace prefix ending at each lane, including that lane.
 pub fn prefix_scan_braces_16(chunk: &[u8; 16]) -> [StackMonoid; 16] {
-    let (opens, closes, _) = classify_brace_masks_16(chunk);
-    let lanes = core::array::from_fn(|lane| StackMonoid {
-        close: u32::from(closes[lane]),
-        open: u32::from(opens[lane]),
-    });
+    let lanes = chunk.map(|byte| StackMonoid::from_byte(byte, b'{', b'}'));
 
     // Each Hillis–Steele stage reads only the previous stage. Combine earlier
     // lanes first because delimiter cancellation depends on order.
     fn stage<const STRIDE: usize>(previous: [StackMonoid; 16]) -> [StackMonoid; 16] {
-        core::array::from_fn(|lane| {
-            if lane < STRIDE {
-                previous[lane]
-            } else {
-                previous[lane - STRIDE].combine(previous[lane])
-            }
-        })
+        let mut next = previous;
+        for (lane, &earlier) in next.iter_mut().skip(STRIDE).zip(&previous) {
+            *lane = earlier.combine(*lane);
+        }
+        next
     }
 
     stage::<8>(stage::<4>(stage::<2>(stage::<1>(lanes))))
@@ -157,35 +183,53 @@ fn fold_braces(bytes: &[u8]) -> StackMonoid {
         .fold(StackMonoid::IDENTITY, StackMonoid::combine)
 }
 
+/// Summarize raw bytes, failing if an intermediate summary is too large.
+pub fn checked_reduce_braces_chunks(bytes: &[u8]) -> Result<StackMonoid, StackOverflow> {
+    // Only the outer fold can overflow. Each inner fold counts at most 16 bytes.
+    bytes.chunks(16).map(fold_braces).try_fold(StackMonoid::IDENTITY, StackMonoid::checked_combine)
+}
+
 /// Summarize raw bytes, including delimiters inside literals or comments.
+/// Saturate only the final unmatched counts. Use checked_reduce_braces_chunks
+/// to detect overflow of any intermediate summary.
 pub fn reduce_braces_chunks(bytes: &[u8]) -> StackMonoid {
-    let chunks = bytes.chunks_exact(16);
-    let remainder = chunks.remainder();
-    chunks.map(fold_braces).fold(StackMonoid::IDENTITY, StackMonoid::combine).combine(fold_braces(remainder))
+    // Both counters are bounded by the number of bytes consumed. A later
+    // close can still cancel an open beyond u32::MAX.
+    let mut open = 0usize;
+    let mut close = 0usize;
+    for chunk in bytes.chunks(16) {
+        let summary = fold_braces(chunk);
+        let closes = idx(summary.close);
+        close += closes.saturating_sub(open);
+        open = open.saturating_sub(closes) + idx(summary.open);
+    }
+    StackMonoid {
+        close: u32::try_from(close).unwrap_or(u32::MAX),
+        open: u32::try_from(open).unwrap_or(u32::MAX),
+    }
 }
 
 /// The summary is meaningful when the chunk has no lexical hazard.
 pub fn classify_all_brackets_16(chunk: &[u8; 16]) -> (bool, MultiStackMonoid) {
-    summarize_brackets(chunk, |_, _, _| {})
+    summarize_brackets(chunk, |_, _, _| true)
 }
 
 fn summarize_brackets(
     chunk: &[u8; 16],
-    mut observe: impl FnMut(usize, BracketKind, bool),
+    mut accept: impl FnMut(usize, BracketKind, bool) -> bool,
 ) -> (bool, MultiStackMonoid) {
     let (hazard, brackets) = classify_bracket_lanes(chunk);
-    let summary = if hazard || !brackets {
-        MultiStackMonoid::IDENTITY
-    } else {
-        chunk.iter().enumerate().fold(MultiStackMonoid::IDENTITY, |summary, (index, &byte)| {
+    let mut summary = MultiStackMonoid::IDENTITY;
+    if !hazard && brackets {
+        for (index, &byte) in chunk.iter().enumerate() {
             if let Some((kind, open)) = delimiter(byte) {
-                observe(index, kind, open);
-                summary.combine(MultiStackMonoid::from_byte(byte))
-            } else {
-                summary
+                if !accept(index, kind, open) {
+                    break;
+                }
+                summary = summary.combine(MultiStackMonoid::from_byte(byte));
             }
-        })
-    };
+        }
+    }
     (hazard, summary)
 }
 
@@ -210,8 +254,7 @@ pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &m
     // Track the last chunk that contains braces. Net cancellation can make
     // a pair's summary the identity, so use the classification counts.
     let mut last_brace_chunk = None;
-    for chunk in bytes[at..].chunks_exact(16) {
-        let chunk = <&[u8; 16]>::try_from(chunk).expect("exact chunk");
+    while let Some(chunk) = crate::vector::block_at::<16>(bytes, at) {
         let (summary, has_braces) = summarize_braces(chunk);
         if summary.hazard {
             break;
@@ -221,10 +264,13 @@ pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &m
                 *depth = after;
                 last_brace_chunk = Some((at, chunk));
             } else {
-                let index = prefix_scan_braces_16(chunk)
+                let Some(index) = prefix_scan_braces_16(chunk)
                     .iter()
-                    .position(|prefix| *depth <= prefix.close as usize)
-                    .expect("chunk summary reaches the closing depth");
+                    .position(|prefix| *depth <= idx(prefix.close))
+                else {
+                    // Leave this chunk for the exact scanner.
+                    break;
+                };
                 *depth = 0;
                 return at + index;
             }
@@ -247,6 +293,15 @@ pub enum BracketKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BracketScanError {
+    SourceTooLong,
+    NestingLimit { at: usize },
+}
+
+/// Delimiter statistics for the accepted input. On `NestingLimit { at }`,
+/// the summary, matches, first mismatch and peak depths cover `text[..at]`,
+/// excluding the opener that exceeded the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BracketScanResult {
     /// Matching closes. A wrong-kind close consumes the top opener for recovery.
     pub matched: usize,
@@ -257,7 +312,15 @@ pub struct BracketScanResult {
     /// Independent peak depths in brace, parenthesis, square bracket order.
     pub max_depths: [usize; 3],
     pub summary: MultiStackMonoid,
+    /// Number of complete 16-byte chunks accepted by the fast path.
     pub fast_chunks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckedBracketScan {
+    pub result: BracketScanResult,
+    /// On failure the scan is incomplete and `result.balanced` is false.
+    pub error: Option<BracketScanError>,
 }
 
 fn delimiter(byte: u8) -> Option<(BracketKind, bool)> {
@@ -273,44 +336,54 @@ fn delimiter(byte: u8) -> Option<(BracketKind, bool)> {
     }
 }
 
-// Cache the top block of the mixed-delimiter stack. If nesting exceeds the
-// cache, recover older entries from the exact token prefix on demand.
-const STACK_BLOCK: usize = 64;
+// Four two-bit kinds per byte keep 4096 levels in 1 KiB. Each live depth
+// owns its slot until popped, even when crossing a byte boundary repeatedly.
+const STACK_CAPACITY: usize = 4096;
 
 struct Nesting {
-    stack: [BracketKind; STACK_BLOCK],
-    block: usize,
-    depth: usize,
-    depths: [usize; 3],
+    depth: u32,
+    // Mismatched closes can leave a kind deeper than the mixed stack.
+    // Each increment still consumes one byte of the u32-checked source.
+    depths: [u32; 3],
+    stack: [u8; STACK_CAPACITY / 4],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Nesting>() == 1040);
 
 impl Nesting {
     fn observe(
         &mut self,
-        result: &mut BracketScanResult,
-        cpu: Cpu,
-        text: &str,
+        scan: &mut CheckedBracketScan,
         at: usize,
         kind: BracketKind,
         open: bool,
     ) {
-        let index = kind as usize;
+        let result = &mut scan.result;
+        let [brace, paren, bracket] = &mut self.depths;
+        let [max_brace, max_paren, max_bracket] = &mut result.max_depths;
+        let (code, depth, peak) = match kind {
+            BracketKind::Brace => (0u8, brace, max_brace),
+            BracketKind::Paren => (1, paren, max_paren),
+            BracketKind::Bracket => (2, bracket, max_bracket),
+        };
         if open {
-            self.depths[index] += 1;
-            result.max_depths[index] = result.max_depths[index].max(self.depths[index]);
-            self.block = self.depth / STACK_BLOCK;
-            self.stack[self.depth % STACK_BLOCK] = kind;
+            let Some(slot) = self.stack.get_mut(idx(self.depth) / 4) else {
+                scan.error = Some(BracketScanError::NestingLimit { at });
+                return;
+            };
+            let shift = (self.depth % 4) * 2;
+            *slot = (*slot & !(3 << shift)) | (code << shift);
+            *depth += 1;
+            *peak = (*peak).max(idx(*depth));
             self.depth += 1;
             return;
         }
-        self.depths[index] = self.depths[index].saturating_sub(1);
+        *depth = depth.saturating_sub(1);
         if self.depth != 0 {
             self.depth -= 1;
-            let block = self.depth / STACK_BLOCK;
-            if self.block != block {
-                self.reload(cpu, text, at, block);
-            }
-            if self.stack[self.depth % STACK_BLOCK] == kind {
+            let shift = (self.depth % 4) * 2;
+            if self.stack.get(idx(self.depth) / 4).is_some_and(|&slot| (slot >> shift) & 3 == code) {
                 result.matched += 1;
                 return;
             }
@@ -319,55 +392,49 @@ impl Nesting {
             result.first_mismatch = Some(at);
         }
     }
-
-    fn reload(&mut self, cpu: Cpu, text: &str, until: usize, block: usize) {
-        let mut depth = 0usize;
-        let mut at = 0;
-        for token in tokenize(text, FrontmatterAllowed::No, cpu) {
-            if at >= until {
-                break;
-            }
-            if token.len == 1 {
-                match delimiter(text.as_bytes()[at]) {
-                    Some((kind, true)) => {
-                        if depth / STACK_BLOCK == block {
-                            self.stack[depth % STACK_BLOCK] = kind;
-                        }
-                        depth += 1;
-                    }
-                    Some((_, false)) => depth = depth.saturating_sub(1),
-                    None => {}
-                }
-            }
-            at += token.len as usize;
-        }
-        self.block = block;
-    }
 }
 
 /// Scan Rust delimiters, with the exact lexer's handling of literals and comments.
 pub fn scan_brackets(cpu: Cpu, text: &str) -> BracketScanResult {
+    scan_brackets_checked(cpu, text).result
+}
+
+/// Report source and nesting limits separately from delimiter mismatches.
+pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
     let bytes = text.as_bytes();
-    let mut result = BracketScanResult {
-        matched: 0,
-        first_mismatch: None,
-        balanced: false,
-        max_depths: [0; 3],
-        summary: MultiStackMonoid::IDENTITY,
-        fast_chunks: 0,
+    let mut scan = CheckedBracketScan {
+        error: None,
+        result: BracketScanResult {
+            matched: 0,
+            first_mismatch: None,
+            balanced: false,
+            max_depths: [0; 3],
+            summary: MultiStackMonoid::IDENTITY,
+            fast_chunks: 0,
+        },
     };
-    let mut nesting = Nesting { stack: [BracketKind::Brace; STACK_BLOCK], block: 0, depth: 0, depths: [0; 3] };
+    // Each token length and each per-kind summary is bounded by the source.
+    if u32::try_from(bytes.len()).is_err() {
+        scan.error = Some(BracketScanError::SourceTooLong);
+        return scan;
+    }
+    let mut nesting = Nesting { stack: [0; STACK_CAPACITY / 4], depth: 0, depths: [0; 3] };
     let mut at = 0;
     let mut boundary = 0;
     while at < bytes.len() {
-        if let Some(chunk) = bytes.get(at..at + 16).and_then(|chunk| <&[u8; 16]>::try_from(chunk).ok()) {
+        if let Some(chunk) = crate::vector::block_at::<16>(bytes, at) {
             let (hazard, summary) = summarize_brackets(chunk, |index, kind, open| {
-                nesting.observe(&mut result, cpu, text, at + index, kind, open);
+                nesting.observe(&mut scan, at + index, kind, open);
                 boundary = at + index + 1;
+                scan.error.is_none()
             });
             if !hazard {
-                result.fast_chunks += 1;
-                result.summary = result.summary.combine(summary);
+                // Even on overflow the accepted lanes precede the failing opener.
+                scan.result.summary = scan.result.summary.combine(summary);
+                if scan.error.is_some() {
+                    return scan;
+                }
+                scan.result.fast_chunks += 1;
                 at += 16;
                 continue;
             }
@@ -381,10 +448,16 @@ pub fn scan_brackets(cpu: Cpu, text: &str) -> BracketScanResult {
                 if matches!(token.kind, TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenParen
                     | TokenKind::CloseParen | TokenKind::OpenBracket | TokenKind::CloseBracket)
                 {
-                    let byte = bytes[offset];
-                    if let Some((kind, open)) = delimiter(byte) {
-                        nesting.observe(&mut result, cpu, text, offset, kind, open);
-                        result.summary = result.summary.combine(MultiStackMonoid::from_byte(byte));
+                    if let Some((byte, (kind, open))) = bytes
+                        .get(offset)
+                        .copied()
+                        .and_then(|byte| delimiter(byte).map(|pair| (byte, pair)))
+                    {
+                        nesting.observe(&mut scan, offset, kind, open);
+                        if scan.error.is_some() {
+                            return scan;
+                        }
+                        scan.result.summary = scan.result.summary.combine(MultiStackMonoid::from_byte(byte));
                     }
                 }
                 at = cursor.pos();
@@ -393,16 +466,85 @@ pub fn scan_brackets(cpu: Cpu, text: &str) -> BracketScanResult {
             }
         }
     }
-    result.balanced = nesting.depth == 0 && result.first_mismatch.is_none();
-    result
+    scan.result.balanced = nesting.depth == 0 && scan.result.first_mismatch.is_none();
+    scan
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, STACK_CAPACITY,
+        StackMonoid, StackOverflow, checked_reduce_braces_chunks, classify_all_brackets_16,
+        classify_brace_lanes_16, classify_brace_masks_16, classify_hazard_and_braces_16, fold_braces,
+        prefix_scan_braces_16, reduce_braces_chunks, scan_brackets, scan_brackets_checked,
+    };
     use crate::classify::{Structure, select_at};
-    use crate::{SkipError, skip_body};
-    use rustc_lexer::{FrontmatterAllowed as ReferenceFrontmatter, TokenKind as ReferenceKind};
+    use crate::{Cpu, SkipError, skip_body};
+    use blaze_int::idx;
+    use rustc_lexer::FrontmatterAllowed as ReferenceFrontmatter;
+
+    fn fixture_text(bytes: &[u8]) -> &str {
+        match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => panic!("invalid UTF-8 fixture: {error}"),
+        }
+    }
+
+    #[test]
+    fn checked_counts_distinguish_overflow_from_cancellation_and_closure() {
+        let mut s = StackMonoid::OPEN;
+        for _ in 0..31 {
+            let Ok(doubled) = s.checked_combine(s) else {
+                panic!("up to 2^31 opens must fit");
+            };
+            s = doubled;
+        }
+        assert_eq!(s.checked_combine(s), Err(StackOverflow));
+        let closes = StackMonoid { close: u32::MAX, open: 0 };
+        assert_eq!(closes.checked_combine(StackMonoid::CLOSE), Err(StackOverflow));
+        assert_eq!(StackMonoid::OPEN.checked_combine(closes), Ok(StackMonoid { close: u32::MAX - 1, open: 0 }));
+        assert_eq!(StackMonoid::OPEN.checked_apply_depth(usize::MAX), Err(StackOverflow));
+        assert_eq!(StackMonoid::CLOSE.checked_apply_depth(1), Ok(None));
+        assert_eq!(checked_reduce_braces_chunks(&[b'{'; 17]), Ok(StackMonoid { close: 0, open: 17 }));
+    }
+
+    #[test]
+    fn nesting_overflow_keeps_the_accepted_prefix_in_every_lane() {
+        for lane in 0..16 {
+            let mut bytes = [b' '; STACK_CAPACITY + 16 + 32];
+            let end = lane + STACK_CAPACITY + 1;
+            bytes[lane..end].fill(b'(');
+            let text = fixture_text(&bytes);
+            let short = scan_brackets_checked(Cpu::SCALAR, &text[..end]);
+            assert_eq!(short.error, Some(BracketScanError::NestingLimit { at: end - 1 }));
+            assert_eq!(idx(short.result.summary.paren.open), STACK_CAPACITY);
+            assert_eq!(short.result.max_depths, [0, STACK_CAPACITY, 0]);
+            assert_eq!(short, scan_brackets_checked(Cpu::SCALAR, &text[..end + 32]));
+        }
+    }
+
+    #[test]
+    fn mixed_stack_reuses_depth_slots_until_the_explicit_limit() {
+        let mut fixture = [b'('; 64 + 4 * 256 + 64];
+        for group in fixture[64..64 + 4 * 256].chunks_exact_mut(4) {
+            group.copy_from_slice(b"())(");
+        }
+        fixture[64 + 4 * 256..].fill(b')');
+        let CheckedBracketScan { result, error } = scan_brackets_checked(Cpu::SCALAR, fixture_text(&fixture));
+        assert_eq!(error, None);
+        assert!(result.balanced);
+        assert_eq!(result.matched, 64 + 2 * 256);
+        assert_eq!(result.max_depths, [0, 65, 0]);
+
+        let opens = [b'['; STACK_CAPACITY + 16];
+        let text = fixture_text(&opens);
+        assert_eq!(scan_brackets_checked(Cpu::SCALAR, &text[..STACK_CAPACITY]).error, None);
+        for extra in [1, 16] {
+            let scan = scan_brackets_checked(Cpu::SCALAR, &text[..STACK_CAPACITY + extra]);
+            assert_eq!(scan.error, Some(BracketScanError::NestingLimit { at: STACK_CAPACITY }));
+            assert!(!scan.result.balanced);
+        }
+    }
 
     #[test]
     fn monoid_laws_and_ordered_chunk_reduction() {
@@ -507,13 +649,12 @@ mod tests {
             source[0] = b'{';
             source[1 + lane] = b'}';
             source[17 + lane] = b'}';
-            let text = core::str::from_utf8(&source).expect("ASCII fixture");
+            let text = fixture_text(&source);
             assert_eq!(skip_body(Cpu::BASELINE, text), Ok(1 + lane));
         }
     }
 
     fn reference(text: &str) -> (BracketScanResult, Result<usize, SkipError>) {
-        use ReferenceKind::*;
         let mut stack = [0; 240];
         let mut depth = 0;
         let mut matched = 0;
@@ -525,21 +666,21 @@ mod tests {
         let mut at = 0;
         for token in rustc_lexer::tokenize(text, ReferenceFrontmatter::No) {
             let offset = at;
-            at += token.len as usize;
-            let (index, open) = match token.kind {
-                OpenBrace => (0, true),
-                CloseBrace => (0, false),
-                OpenParen => (1, true),
-                CloseParen => (1, false),
-                OpenBracket => (2, true),
-                CloseBracket => (2, false),
+            at += idx(token.len);
+            let (index, open) = match &text[offset..at] {
+                "{" => (0, true),
+                "}" => (0, false),
+                "(" => (1, true),
+                ")" => (1, false),
+                "[" => (2, true),
+                "]" => (2, false),
                 _ => continue,
             };
             if open {
                 stack[depth] = index;
                 depth += 1;
                 opens[index] += 1;
-                max_depths[index] = max_depths[index].max(opens[index] as usize);
+                max_depths[index] = max_depths[index].max(idx(opens[index]));
             } else {
                 let top = if depth == 0 {
                     None
@@ -579,6 +720,7 @@ mod tests {
         let fast_chunks = actual.fast_chunks;
         actual.fast_chunks = 0;
         assert_eq!(actual, expected, "{text:?}");
+        // The token oracle keeps guarded prefixes, C strings and raw lifetimes whole.
         assert_eq!(skip_body(Cpu::SCALAR, text), skip, "{text:?}");
         fast_chunks
     }
@@ -606,7 +748,7 @@ mod tests {
                 fixture[start..end].copy_from_slice(piece.as_bytes());
                 let suffix = b" } } ([)]";
                 fixture[end..end + suffix.len()].copy_from_slice(suffix);
-                assert_parity(core::str::from_utf8(&fixture[..end + suffix.len()]).expect("UTF-8 fixture"));
+                assert_parity(fixture_text(&fixture[..end + suffix.len()]));
             }
         }
     }
@@ -614,7 +756,7 @@ mod tests {
     #[test]
     fn fast_chunks_and_exact_mixed_nesting() {
         let text = "{ let accumulator = input.iter().map(|value| [value, value + 1]);\n\
-                    match accumulator.next() { Some([first, second]) => { first + second } _ => 0 } }";
+                    match accumulator.next() { Some([first, second]) => { first + second } None => 0 } }";
         assert!(assert_parity(text) > 0);
         assert_parity("([)]");
         for suffix in [b"])}", b")}]"] {
@@ -626,7 +768,7 @@ mod tests {
             for chunk in closing.chunks_exact_mut(3) {
                 chunk.copy_from_slice(suffix);
             }
-            assert_parity(core::str::from_utf8(&fixture).expect("ASCII fixture"));
+            assert_parity(fixture_text(&fixture));
         }
     }
 }

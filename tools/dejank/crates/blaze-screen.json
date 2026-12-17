@@ -1,0 +1,239 @@
+{
+  "crate": "blaze-screen",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4286,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Prevent terminal control injection across command, status, test, process, and themed output boundaries",
+      "mechanism": "Escaped or filtered raw control characters before writing untrusted labels, paths, and arguments into ANSI/OSC output.",
+      "files": [
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Preserve grapheme-cluster boundaries and column accounting during wide-char and suffix clipping",
+      "mechanism": "Measured and emitted whole grapheme clusters via shared width and fitting_tail helpers in encode.rs.",
+      "files": [
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Eliminate fixed-buffer exhaustion mid-DEC-2026 sync update, telemetry/timer overflow, and sparse cursor-up mismatch",
+      "mechanism": "Streamed long command/verb text, sized numeric buffers for max representable values, used checked/bounded telemetry and timer math, counted actual emitted status rows, and removed Stage-0 let-chains/wildcards.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 3949,
+      "lane": "H77",
+      "severity": "P2",
+      "summary": "Unify OSC 9;4 progress and terminal detection with blaze-report, defer split-pane redraws across fragmented PTY sequences, widen sparkline counters, fix long test-name slot removal, and prevent top-view border clipping",
+      "mechanism": "Re-exported blaze_report::terminal::{Progress as OscProgress, write_osc_progress} and shared terminal/tmux/GNU-screen detection; added UTF-8/CSI/DCS/OSC fragment state tracking in split_pane.rs to defer dock redraws safely and widened sparkline counters; fixed long-name executing-slot removal and elapsed timing in test_tui.rs; cleared rows before painting right borders in top_view.rs; consolidated DEC-2026 sync framing and progress arithmetic.",
+      "files": [
+        "crates/blaze-screen/src/caps.rs",
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/osc_progress.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Bound dashboard counters and UTF-8 rendering.",
+      "mechanism": "Limit snapshot slices to available entries, truncate at character boundaries and skip zero-sized frames.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/lib.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Filter untrusted terminal control characters and remove split_at_checked.",
+      "mechanism": "Sanitize C0/C1/ANSI control sequences in FixedStr::fmt and SlotStr::fmt with regression tests, and replace split_at_checked in live_slot.rs.",
+      "files": [
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/dashboard_tests.rs",
+        "crates/blaze-screen/src/live_slot.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Remove Stage-0 method dependencies from rendering.",
+      "mechanism": "Count partial groups with arithmetic or slice chunks, walk UTF-8 boundaries, use map_or for optional times and rows, and convert color channels through bytes.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/lib.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Remove direct production indexing and match remote status variants explicitly.",
+      "mechanism": "Use checked access for telemetry, throughput buckets, UTF-8 text, ring buffers, worker slots and test rows. Shift test slots and name keys together, destructure numeric bytes, pair palette coordinates with intensities and enumerate Stage and Answered variants.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/lib.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Active crates could report 100% alongside a partial bar.",
+      "mechanism": "Use the same worker holdback for both values in render_crate_row.",
+      "files": [
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/dashboard_tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Zero-column draws could erase, scroll or set progress.",
+      "mechanism": "Skip remote, line and block draws in encode_status while retaining explicit clears.",
+      "files": [
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/run_line.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Clipped paths could start with an orphan combining mark.",
+      "mechanism": "Skip only whole separator clusters in fitting_tail.",
+      "files": [
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/run_line.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Unmatched worker completions could retire visible workers from the count.",
+      "mechanism": "Bound unmatched decrements in ActiveWorkerSlots::end_worker by the untracked count.",
+      "files": [
+        "crates/blaze-screen/src/split_pane.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Narrow docks lost the suffix of previously clipped symbols.",
+      "mechanism": "Apply fit_symbol_tail to the stored suffix even when its byte buffer was full.",
+      "files": [
+        "crates/blaze-screen/src/split_pane.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Empty ASCII fleet frames contained Unicode punctuation.",
+      "mechanism": "Use an ASCII sentence break in render_empty_fleet_row.",
+      "files": [
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Tall test panes omitted overflow totals or hid recent results.",
+      "mechanism": "Reserve one summary row per overflow and count omissions after the last visible entry in render_wide_body, render_suite_slot and render_executing_slot.",
+      "files": [
+        "crates/blaze-screen/src/test_tui.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Double rounding selected a brighter ANSI gray below the midpoint.",
+      "mechanism": "Round the RGB sum once in Rgb::to_ansi256.",
+      "files": [
+        "crates/blaze-screen/src/theme.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Cohesive sans-IO terminal rendering crate; shared display-width/clipping primitives live in encode.rs and shared OSC/terminal detection is unified with blaze-report."
+  },
+  "conclusions": [
+    "Preserves #![no_std], #![forbid(unsafe_code)], public APIs, and Stage-0 mblaze compatibility with zero let-chains or finite-enum wildcards (#3894, #3949).",
+    "All four Wave-1 P2 findings (split-pane fragmented PTY interleaving, sparkline counter width in split_pane.rs, long test-name slot removal, and top-view right-border clipping) were resolved in H77 (#3949; source-only review pending runtime execution).",
+    "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949).",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility.",
+    "H241 found no signature drift in blaze-report, blaze-unicode or blaze-sim by static review.",
+    "H278 source review, 14 files. Report, Unicode and simulation APIs match. No Stage-0 changes needed.",
+    "H317 source-only sign-off for all 13 production files, excluding dashboard_tests.rs and cfg(test) code. No remaining violations found for panic paths, indexing and narrowing, untrusted Vec capacity, deterministic hash iteration, float ordering, exhaustive enum matches or Stage-0 compatibility. No builds or tests ran.",
+    "H368 source review. Top view rendering now propagates formatting errors from summary, row and detail writes.",
+    "H407 source review. Top view uses the shared blaze-unicode based columns and fitting helpers for separator and title widths, clipping, centering and padding. Clipping reports emitted columns and space writes propagate invalid ranges. Added coverage for controls, wide glyphs and zero width. No stored blaze-own containers or public panic paths found. Cargo.toml lacks blaze-std, so direct bstd Pack 3–4 imports require a future dependency change.",
+    "H428 source audit of all 14 files on blaze-2026.11. Removed four lossy map_err closures from dashboard, split pane and top view. Percentages are bounded by 100 and sparkline conversion still reports formatting failure. Tests use alloc and std paths occur only in display strings. Kept explicit Stage-0 derives because RedundantAutoDerive is advisory. No mandatory or default-deny blockers found. No build or tests ran.",
+    "H456 reviewed all four #4286 hunks by source inspection. Split-pane gauges use 7 cells and top-view callers pass 5 to 16 cells, so percentage products fit usize and the low byte holds the full result. CPU heat clamps to 100. Sparkline scaling guards zero and uses 5 or 8 levels with a u64 product. No public signature changes or source fixes needed. No builds or tests run.",
+    "H479 reviewed all 14 sources for zero and tiny viewports, UTF-8 and display widths, progress arithmetic, slot accounting and resize behavior. Added regressions for clipping, progress, overflow rows, worker counts, ASCII mode and palette selection. Static review only."
+  ]
+}

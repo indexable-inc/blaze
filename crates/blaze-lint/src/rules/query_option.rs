@@ -39,7 +39,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::QueryOption,
     name: "query-option",
     lint: "query_option",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &KINDS,
 };
@@ -106,7 +106,7 @@ impl Stream {
                     fact(v, i, sink);
                     self.root_next = usize::MAX;
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             }
         }
         match &mut self.marked_trait {
@@ -123,9 +123,9 @@ impl Stream {
                     let mut trait_sink = Sink { cands, template: Template::QueryOption, alloc: sink.alloc };
                     fact(v, i, &mut trait_sink);
                 }
-                _ => {}
+                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             },
-            _ => {}
+            Trait::Search | Trait::Header | Trait::Body { .. } | Trait::Unclosed => {}
         }
     }
 }
@@ -157,7 +157,8 @@ pub(crate) fn marks_query(v: &View<'_, '_>, at: usize) -> bool {
                 }
                 j = hash;
             }
-            _ => return false,
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other)
+            | None => return false,
         }
     }
 }
@@ -175,11 +176,11 @@ fn fact(v: &View<'_, '_>, f: usize, sink: &mut Sink<'_, '_>) {
 }
 
 /// The tokens `from..=to` of the return type of the fn at `f` (`fn name<..>(..) -> T`), up to
-/// its body, its `;` or its `where`.
+/// its body, semicolon, effects, contracts or where clause.
 fn return_type(v: &View<'_, '_>, f: usize) -> Option<(usize, usize)> {
     let mut j = f + 2;
     if v.punct(j, b'<') {
-        j = closing_angle(v, j)? + 1;
+        j = crate::rules::scope_track::matching_angle_close(v, j)? + 1;
     }
     if !v.punct(j, b'(') {
         return None;
@@ -202,35 +203,15 @@ fn return_type(v: &View<'_, '_>, f: usize) -> Option<(usize, usize)> {
                 continue;
             }
             Some(K::P(b'{' | b';') | K::Hole) if angle == 0 => break,
-            Some(K::Ident) if angle == 0 && v.is_ident(k, "where") => break,
-            _ => {}
+            Some(K::Ident) if angle == 0 && k > from && !v.colons(k - 2)
+                && matches!(v.ident(k), Some("where" | "using" | "requires" | "ensures" | "decreases" | "expect")) => break,
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other)
+            | None => {}
         }
         k += 1;
     }
     let to = k.checked_sub(1)?;
     (to >= from).then_some((from, to))
-}
-
-/// The `>` that closes the `<` at `open`, a `->` inside passed over.
-fn closing_angle(v: &View<'_, '_>, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut j = open;
-    // Bounded: each turn moves `j` forward.
-    while j < v.len() {
-        match v.kind(j) {
-            Some(K::P(b'<')) => depth += 1,
-            Some(K::P(b'>')) if !(v.punct(j.wrapping_sub(1), b'-') && v.touching(j - 1)) => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            Some(K::P(b'(' | b'[')) => j = v.closing(j)?,
-            _ => {}
-        }
-        j += 1;
-    }
-    None
 }
 
 /// The kind of the type `from..=to`, if it is one this rule reports.
@@ -246,10 +227,7 @@ fn shape(v: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
             if v.is_ident(first, "bool") && (v.punct(first + 1, b',') || v.punct(first + 1, b'>')) {
                 return Some(RESULT_BOOL);
             }
-            match path_head(v, first) {
-                Some(("Option", _)) => Some(RESULT_OPTION),
-                _ => None,
-            }
+            (path_head(v, first)?.0 == "Option").then_some(RESULT_OPTION)
         }
         _ => None,
     }
@@ -303,6 +281,15 @@ mod tests {
     /// a body are read right; a path to `Option` is still `Option`.
     #[test]
     fn signatures_read_right() {
+        let facts = "#[blaze::reflect] #[blaze::query] trait Facts {
+            fn has(&self) -> bool using alloc: Alloc<'_>;
+            fn get(&self) -> Option<Key> requires valid(self);
+            comptime fn ty(&self) -> type;
+            fn ok(&self) -> bool ensures ready(self);
+        }";
+        assert_eq!(found(R, facts, FILE.in_blaze_edition()), [
+            ("bool", "bool"), ("option", "Option<Key>"), ("bool", "bool"),
+        ]);
         none(
             R,
             &[

@@ -13,7 +13,7 @@ pub(in crate::app) fn view_id(v: &Value) -> Option<u64> {
     let n = match v {
         Value::Int(n) => n.as_u64()?,
         Value::Text(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
-        _ => return None,
+        Value::Null | Value::Bool(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => return None,
     };
     (n > 0).then_some(n)
 }
@@ -35,17 +35,21 @@ pub(super) fn check(node: &Value) -> Option<String> {
             let said: String = s.chars().take(48).collect();
             Some(format!("<Browser> src \u{201C}{said}\u{201D} is not an http(s) URL"))
         }
-        (Value::Null, _) => Some("<Browser> src is not a string: src=\"https://…\"".into()),
-        _ => Some("<Browser> takes view or src, not both".into()),
+        (Value::Null, Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
+            Some("<Browser> src is not a string: src=\"https://…\"".into())
+        }
+        (Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_), _) => {
+            Some("<Browser> takes view or src, not both".into())
+        }
     }
 }
 
 /// Set the card's `page` to the view (or page) it names.
 pub(super) fn element(v: View<'_>, node: &Value) {
     let want = BrowserView { view: view_id(prop(node, "view")).unwrap_or(0), src: words(node, "src").as_str().into() };
-    if let Some(page) = v.part("page")
-        && page.entity().try_cloned::<&BrowserView>().as_ref() != Some(&want)
-    {
-        page.set(want);
+    if let Some(page) = v.part("page") {
+        if page.entity().try_cloned::<&BrowserView>().as_ref() != Some(&want) {
+            page.set(want);
+        }
     }
 }

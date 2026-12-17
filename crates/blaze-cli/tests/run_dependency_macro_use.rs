@@ -24,6 +24,8 @@
 //!
 //! Run: `cargo test -p blaze-cli --test run_dependency_macro_use`.
 
+#![cfg(target_os = "macos")]
+
 mod support;
 
 use std::path::Path;
@@ -81,6 +83,7 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
         .current_dir(dir)
         .env("PWD", dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&stdout).expect("capture blaze's standard output"))
@@ -109,7 +112,6 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
 
 /// 1 and 2: `check`, then `test`: the dependency's `vec!` and the root's own both run.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_no_std_dependencys_macro_use_vec_runs_after_a_check() {
     let files = [("Cargo.toml", WORKSPACE), ("app/Cargo.toml", APP), ("app/src/lib.rs", APP_LIB), ("dep/Cargo.toml", DEP), ("dep/src/lib.rs", DEP_LIB)];
     fixture("run_dependency_macro_use", &files, |dir, home| {
@@ -125,7 +127,6 @@ fn a_no_std_dependencys_macro_use_vec_runs_after_a_check() {
 
 /// 3. CONTROL: no `#[macro_use]`, no `vec!`: never a pass.
 #[test]
-#[cfg(target_os = "macos")]
 fn control_without_macro_use_the_dependencys_vec_is_refused_by_name() {
     let files = [("Cargo.toml", WORKSPACE), ("app/Cargo.toml", APP), ("app/src/lib.rs", APP_LIB), ("dep/Cargo.toml", DEP), ("dep/src/lib.rs", DEP_LIB_NO_MACRO_USE)];
     fixture("run_dependency_macro_use_control", &files, |dir, home| {

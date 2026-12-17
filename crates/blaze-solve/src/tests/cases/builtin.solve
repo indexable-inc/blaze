@@ -74,6 +74,32 @@ case meta_sized_foreign_no = structural_traits.rs::instantiate_constituent_tys_f
 foreign Ext
 goal Ext: MetaSized => no
 
+# Remove the parameter's implicit Sized before supplying the clause under test.
+case meta_sized_negative_param = trait_goals.rs::assemble_env
+params E
+env E: ?Sized
+env E: !Sized
+goal E: MetaSized => no
+
+case meta_sized_positive_param = trait_goals.rs::assemble_env
+params E
+env E: ?Sized
+env E: Sized
+goal E: MetaSized => yes
+
+# A foreign tail defeats the builtin proof, so the ground goal reaches the deferred env.
+case meta_sized_negative_ground = trait_goals.rs::assemble_deferred_global_env
+foreign Ext
+struct E(Ext)
+env E: !Sized
+goal E: MetaSized => no
+
+case meta_sized_positive_ground = trait_goals.rs::assemble_deferred_global_env
+foreign Ext
+struct E(Ext)
+env E: Sized
+goal E: MetaSized => yes
+
 case meta_sized_str_yes = structural_traits.rs::instantiate_constituent_tys_for_sizedness_trait
 goal str: MetaSized => yes
 

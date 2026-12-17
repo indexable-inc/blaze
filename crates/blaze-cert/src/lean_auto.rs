@@ -40,7 +40,7 @@ use crate::opt_gate::splitmix64;
 use crate::guarded::{Guarded, guard};
 
 use crate::lean_kernel::{
-    Decl, DeclKind, Expr, ExprId, KernelEnv, KernelError, LevelId, NameId, VerifiedTheorem,
+    Decl, DeclKind, Expr, ExprId, KernelEnv, KernelError, LevelId, NameId, VerifiedTheorem, kernel_index,
 };
 
 /// Default deterministic fuel budget for [`AutoConfig::default`].
@@ -73,7 +73,7 @@ pub struct AutoConfig {
     /// Deterministic PRNG seed (`SplitMix64`) for tie-breaking equally-scored candidates.
     /// `0` selects canonical priority order; non-zero seeds deterministically explore variants.
     pub seed: u64,
-    /// Maximum proof-search depth.
+    /// Maximum proof-search depth, capped at 64 to bound recursive stack use.
     pub max_depth: u32,
     /// Maximum equational rewrite steps along a single branch.
     pub max_rewrite_steps: u32,
@@ -402,7 +402,7 @@ pub fn auto_prove_portfolio<'a>(
     let mut cumulative_used: u32 = 0;
     let mut last_failure: Option<AutoFailure<'a>> = None;
 
-    for i in 0..count {
+    for (i, strategy) in (0..count).zip(strategies.into_iter().cycle()) {
         if remaining == 0 {
             break;
         }
@@ -412,7 +412,6 @@ pub fn auto_prove_portfolio<'a>(
         } else {
             (remaining / slices_left).max(1)
         };
-        let strategy = strategies[idx(i) % strategies.len()];
         let seed = if i == 0 { base_seed } else { splitmix64(&mut prng) | 1 };
         let cfg = AutoConfig::new(slice_fuel, seed).with_strategy(strategy);
 
@@ -515,10 +514,8 @@ impl<'a> SearchState<'a> {
     #[inline]
     fn record(&mut self, step: ProofStep) {
         self.tactic_steps = self.tactic_steps.saturating_add(1);
-        if self.trace.0.len() < 256 {
-            with alloc = self.trace.1 {
-                self.trace.0.push(step);
-            }
+        if self.trace.len() < 256 {
+            self.trace.push(step);
         }
     }
 
@@ -552,29 +549,25 @@ impl<'a> LocalCtx<'a> {
     }
 
     fn snapshot(&self) -> usize {
-        self.hyps.0.len()
+        self.hyps.len()
     }
 
     fn restore(&mut self, mark: usize) {
-        self.hyps.0.truncate(mark);
+        self.hyps.get_mut().truncate(mark);
     }
 
     fn push_fvar(&mut self, fvar_id: u32, expr: ExprId, ty: ExprId) {
-        with alloc = self.hyps.1 {
-            self.hyps.0.push(Hyp { expr, ty, fvar_id: Some(fvar_id) });
-        }
+        self.hyps.push(Hyp { expr, ty, fvar_id: Some(fvar_id) });
     }
 
     fn push_derived(&mut self, expr: ExprId, ty: ExprId) {
         // Avoid exact duplicate derived types so forward saturation stays compact.
-        for h in self.hyps.0.as_slice() {
+        for h in self.hyps.as_slice() {
             if h.ty == ty {
                 return;
             }
         }
-        with alloc = self.hyps.1 {
-            self.hyps.0.push(Hyp { expr, ty, fvar_id: None });
-        }
+        self.hyps.push(Hyp { expr, ty, fvar_id: None });
     }
 }
 
@@ -630,9 +623,7 @@ impl<'a> EnvIndex<'a> {
             }
             match env.decl_kind(name) {
                 Some(DeclKind::Def { is_theorem: true }) => {
-                    with alloc = lemmas.1 {
-                        lemmas.0.push(name);
-                    }
+                    lemmas.push(name);
                 }
                 Some(DeclKind::Recursor { ind_name, .. }) => {
                     recursors.entry(ind_name).or_insert(name);
@@ -750,13 +741,13 @@ fn mk_eq_subst(
     let eq_rec_n = idx_env.eq_rec_n?;
 
     // Construct `motive = fun (x : α) (_ : Eq.{u} α a x) => motive_fn x`.
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let eq_c = env.mk_const(eq_n, &[u]);
     let eq_a_x = env.mk_apps(eq_c, &[alpha, a, x_fv]);
     let m_x = env.mk_app(motive_fn, x_fv);
     let m_x_whnf = env.whnf(m_x).unwrap_or(m_x);
     // Keep body closed under the dummy `_ : Eq α a x` binder.
-    let (_h_id, _h_fv) = env.mk_fresh_fvar(eq_a_x);
+    let Ok((_h_id, _h_fv)) = env.try_mk_fresh_fvar(eq_a_x) else { return None };
     let body_under_h = env.abstract_fvar(m_x_whnf, _h_id).ok()?;
     let inner_lam = env.mk_lam(eq_a_x, body_under_h);
     let body_under_x = env.abstract_fvar(inner_lam, x_id).ok()?;
@@ -778,7 +769,7 @@ fn mk_eq_symm(
 ) -> Option<ExprId> {
     let eq_n = idx_env.eq_n?;
     let prop_lvl = env.level_zero();
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let eq_c = env.mk_const(eq_n, &[u]);
     let eq_x_a = env.mk_apps(eq_c, &[alpha, x_fv, a]);
     let abs = env.abstract_fvar(eq_x_a, x_id).ok()?;
@@ -801,7 +792,7 @@ fn mk_eq_trans(
 ) -> Option<ExprId> {
     let eq_n = idx_env.eq_n?;
     let prop_lvl = env.level_zero();
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let eq_c = env.mk_const(eq_n, &[u]);
     let eq_a_x = env.mk_apps(eq_c, &[alpha, a, x_fv]);
     let abs = env.abstract_fvar(eq_a_x, x_id).ok()?;
@@ -826,7 +817,7 @@ fn mk_congr_arg(
     let v = env.infer_sort(beta).ok()?;
     let prop_lvl = env.level_zero();
 
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let fx = env.mk_app(f, x_fv);
     let eq_c = env.mk_const(eq_n, &[v]);
     let eq_fa_fx = env.mk_apps(eq_c, &[beta, fa, fx]);
@@ -853,7 +844,7 @@ fn mk_congr_fun(
     let v = env.infer_sort(beta).ok()?;
     let prop_lvl = env.level_zero();
 
-    let (fn_id, fn_fv) = env.mk_fresh_fvar(fn_ty);
+    let Ok((fn_id, fn_fv)) = env.try_mk_fresh_fvar(fn_ty) else { return None };
     let fn_a = env.mk_app(fn_fv, a);
     let eq_c = env.mk_const(eq_n, &[v]);
     let eq_fa_fna = env.mk_apps(eq_c, &[beta, fa, fn_a]);
@@ -874,7 +865,7 @@ fn mk_false_elim(
     let false_rec_n = idx_env.false_rec_n?;
     let v = env.infer_sort(target_ty).ok()?;
     let false_c = env.mk_const(false_n, &[]);
-    let (fv_id, _fv) = env.mk_fresh_fvar(false_c);
+    let Ok((fv_id, _fv)) = env.try_mk_fresh_fvar(false_c) else { return None };
     let body = env.abstract_fvar(target_ty, fv_id).ok()?;
     let motive = env.mk_lam(false_c, body);
     let rec_c = env.mk_const(false_rec_n, &[v]);
@@ -939,7 +930,7 @@ fn mk_ctor_ne_false(
     let false_c = env.mk_const(false_n, &[]);
 
     let Expr::ForallE { body: after_motive, .. } = env.expr(rec_ty_inst) else { return None };
-    let (m_fv_id, _) = env.mk_fresh_fvar(ind_ty);
+    let Ok((m_fv_id, _)) = env.try_mk_fresh_fvar(ind_ty) else { return None };
     let const_prop_body = env.abstract_fvar(prop, m_fv_id).ok()?;
     let const_prop = env.mk_lam(ind_ty, const_prop_body);
     rec_ty_inst = env.instantiate(after_motive, const_prop).ok()?;
@@ -947,9 +938,7 @@ fn mk_ctor_ne_false(
     // Build each minor premise: wrap `True` (for `ci`) or `False` (for others) in lambdas matching
     // that minor's binder telescope!
     let mut rec_args = guard(Vec::new(), env.alloc());
-    with alloc = rec_args.1 {
-        rec_args.0.push(const_prop);
-    }
+    rec_args.push(const_prop);
 
     for m_idx in 0..num_minors {
         let Expr::ForallE { binder_ty: minor_ty, body: rest } = env.expr(rec_ty_inst) else {
@@ -957,19 +946,15 @@ fn mk_ctor_ne_false(
         };
         let target_prop = if m_idx == ci { true_c } else { false_c };
         let minor_val = wrap_const_for_telescope(env, minor_ty, target_prop)?;
-        with alloc = rec_args.1 {
-            rec_args.0.push(minor_val);
-        }
+        rec_args.push(minor_val);
         rec_ty_inst = env.instantiate(rest, minor_val).ok()?;
     }
 
     // Build `M = fun (x : ind_ty) => @T.rec.{1} (fun _ => Prop) minor_0 ... minor_{k-1} x`.
     let rec_c = env.mk_const(rec_n, &[type0_lvl]);
-    let (x_id, x_fv) = env.mk_fresh_fvar(ind_ty);
-    with alloc = rec_args.1 {
-        rec_args.0.push(x_fv);
-    }
-    let app = env.mk_apps(rec_c, rec_args.0.as_slice());
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(ind_ty) else { return None };
+    rec_args.push(x_fv);
+    let app = env.mk_apps(rec_c, rec_args.as_slice());
     let abs = env.abstract_fvar(app, x_id).ok()?;
     let disc_motive = env.mk_lam(ind_ty, abs);
 
@@ -989,14 +974,12 @@ fn wrap_const_for_telescope(
     loop {
         let w = env.whnf(ty).ok()?;
         let Expr::ForallE { binder_ty, body } = env.expr(w) else { break };
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
-        with alloc = binders.1 {
-            binders.0.push((fv_id, binder_ty));
-        }
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return None };
+        binders.push((fv_id, binder_ty));
         ty = env.instantiate(body, fv).ok()?;
     }
     let mut term = result;
-    while let Some((fv_id, bty)) = binders.0.pop() {
+    while let Some((fv_id, bty)) = binders.get_mut().pop() {
         let abs = env.abstract_fvar(term, fv_id).ok()?;
         term = env.mk_lam(bty, abs);
     }
@@ -1096,14 +1079,14 @@ impl<'a> CcGraph<'a> {
         }
     }
 
-    fn intern(&mut self, env: &KernelEnv<'a>, e: ExprId, depth: u32) -> u32 {
+    fn intern(&mut self, env: &KernelEnv<'a>, e: ExprId, depth: u32) -> Result<u32, StepAbort> {
         if let Some(&id) = self.expr_to_node.get(&e) {
-            return id;
+            return Ok(id);
         }
         let app = if depth < 24 {
             if let Expr::App(f, a) = env.expr(e) {
-                let fn_id = self.intern(env, f, depth + 1);
-                let arg_id = self.intern(env, a, depth + 1);
+                let fn_id = self.intern(env, f, depth + 1)?;
+                let arg_id = self.intern(env, a, depth + 1)?;
                 Some((fn_id, arg_id))
             } else {
                 None
@@ -1111,57 +1094,56 @@ impl<'a> CcGraph<'a> {
         } else {
             None
         };
-        let id = self.nodes.0.len() as u32;
-        with alloc = self.nodes.1 {
-            self.nodes.0.push(CcNode {
-                expr: e,
-                app,
-                uf_parent: id,
-                uf_rank: 0,
-                proof_parent: None,
-            });
-        }
+        // Node IDs are private to this append-only graph. Never let a new
+        // expression alias an existing proof node on index overflow.
+        let id = kernel_index(self.nodes.len()).map_err(StepAbort::Kernel)?;
+        self.nodes.push(CcNode {
+            expr: e,
+            app,
+            uf_parent: id,
+            uf_rank: 0,
+            proof_parent: None,
+        });
         self.expr_to_node.insert(e, id);
-        id
+        Ok(id)
     }
 
-    fn find(&mut self, mut x: u32) -> u32 {
-        while self.nodes.0[idx(x)].uf_parent != x {
-            let p = self.nodes.0[idx(x)].uf_parent;
-            let gp = self.nodes.0[idx(p)].uf_parent;
-            self.nodes.0[idx(x)].uf_parent = gp;
+    fn find(&mut self, mut x: u32) -> Result<u32, StepAbort> {
+        loop {
+            let p = self.nodes.as_slice().get(idx(x)).ok_or(StepAbort::NoProof)?.uf_parent;
+            if p == x {
+                return Ok(x);
+            }
+            let gp = self.nodes.as_slice().get(idx(p)).ok_or(StepAbort::NoProof)?.uf_parent;
+            self.nodes.get_mut().get_mut(idx(x)).ok_or(StepAbort::NoProof)?.uf_parent = gp;
             x = gp;
         }
-        x
     }
 
     fn enqueue(&mut self, u: u32, v: u32, justify: CcJustify) {
         if u != v {
-            with alloc = self.pending.1 {
-                self.pending.0.push((u, v, justify));
-            }
+            self.pending.push((u, v, justify));
         }
     }
 
     /// Re-root the proof tree containing `u` so that `u` becomes its root (`proof_parent = None`).
-    fn reroot_proof_tree(&mut self, alloc: Alloc<'a>, u: u32) {
+    fn reroot_proof_tree(&mut self, alloc: Alloc<'a>, u: u32) -> Result<(), StepAbort> {
         let mut chain = guard(Vec::new(), alloc);
         let mut cur = u;
-        while let Some(edge) = self.nodes.0[idx(cur)].proof_parent {
-            with alloc = chain.1 {
-                chain.0.push((cur, edge));
-            }
+        while let Some(edge) = self.nodes.as_slice().get(idx(cur)).ok_or(StepAbort::NoProof)?.proof_parent {
+            chain.push((cur, edge));
             cur = edge.to;
         }
-        self.nodes.0[idx(u)].proof_parent = None;
-        for (child, edge) in chain.0.as_slice() {
+        self.nodes.get_mut().get_mut(idx(u)).ok_or(StepAbort::NoProof)?.proof_parent = None;
+        for (child, edge) in chain.as_slice() {
             // Reverse `child -> edge.to` into `edge.to -> child` with flipped direction.
-            self.nodes.0[idx(edge.to)].proof_parent = Some(CcEdge {
+            self.nodes.get_mut().get_mut(idx(edge.to)).ok_or(StepAbort::NoProof)?.proof_parent = Some(CcEdge {
                 to: *child,
                 forward: !edge.forward,
                 justify: edge.justify,
             });
         }
+        Ok(())
     }
 
     fn saturate(
@@ -1171,75 +1153,78 @@ impl<'a> CcGraph<'a> {
     ) -> Result<(), StepAbort> {
         let alloc = env.alloc();
         // Add whnf definitional bridges for all interned nodes.
-        let initial_len = self.nodes.0.len();
+        let initial_len = self.nodes.len();
         for i in 0..initial_len {
             state.tick()?;
-            let e = self.nodes.0[i].expr;
+            let e = self.nodes.as_slice().get(i).ok_or(StepAbort::NoProof)?.expr;
             let Ok(w) = env.whnf(e) else { continue };
             if w == e {
                 continue;
             }
             let Ok(ty) = env.infer_type(e) else { continue };
             let Ok(u) = env.infer_sort(ty) else { continue };
-            let wn = self.intern(env, w, 0);
-            self.enqueue(i as u32, wn, CcJustify::DefEq { u, ty });
+            let wn = self.intern(env, w, 0)?;
+            let node = kernel_index(i).map_err(StepAbort::Kernel)?;
+            self.enqueue(node, wn, CcJustify::DefEq { u, ty });
         }
 
         // Fixed-point congruence saturation bounded by fuel.
         let mut changed = true;
         while changed {
             changed = false;
-            while let Some((u, v, justify)) = self.pending.0.pop() {
+            while let Some((u, v, justify)) = self.pending.get_mut().pop() {
                 state.tick()?;
-                let ru = self.find(u);
-                let rv = self.find(v);
+                let ru = self.find(u)?;
+                let rv = self.find(v)?;
                 if ru == rv {
                     continue;
                 }
                 // Connect proof spanning trees (always acyclic because `ru != rv`).
-                self.reroot_proof_tree(alloc, u);
-                self.nodes.0[idx(u)].proof_parent = Some(CcEdge {
+                self.reroot_proof_tree(alloc, u)?;
+                self.nodes.get_mut().get_mut(idx(u)).ok_or(StepAbort::NoProof)?.proof_parent = Some(CcEdge {
                     to: v,
                     forward: true,
                     justify,
                 });
                 // Union by rank.
-                let rank_u = self.nodes.0[idx(ru)].uf_rank;
-                let rank_v = self.nodes.0[idx(rv)].uf_rank;
+                let rank_u = self.nodes.as_slice().get(idx(ru)).ok_or(StepAbort::NoProof)?.uf_rank;
+                let rank_v = self.nodes.as_slice().get(idx(rv)).ok_or(StepAbort::NoProof)?.uf_rank;
                 if rank_u < rank_v {
-                    self.nodes.0[idx(ru)].uf_parent = rv;
+                    self.nodes.get_mut().get_mut(idx(ru)).ok_or(StepAbort::NoProof)?.uf_parent = rv;
                 } else if rank_u > rank_v {
-                    self.nodes.0[idx(rv)].uf_parent = ru;
+                    self.nodes.get_mut().get_mut(idx(rv)).ok_or(StepAbort::NoProof)?.uf_parent = ru;
                 } else {
-                    self.nodes.0[idx(rv)].uf_parent = ru;
-                    self.nodes.0[idx(ru)].uf_rank = rank_u.saturating_add(1);
+                    self.nodes.get_mut().get_mut(idx(rv)).ok_or(StepAbort::NoProof)?.uf_parent = ru;
+                    self.nodes.get_mut().get_mut(idx(ru)).ok_or(StepAbort::NoProof)?.uf_rank =
+                        rank_u.saturating_add(1);
                 }
                 changed = true;
             }
 
             // Rebuild signature table and discover new congruences.
             self.sig_table.clear();
-            let n = self.nodes.0.len();
+            let n = self.nodes.len();
             for i in 0..n {
                 state.tick()?;
-                if let Some((f, a)) = self.nodes.0[i].app {
-                    let rf = self.find(f);
-                    let ra = self.find(a);
+                if let Some((f, a)) = self.nodes.as_slice().get(i).ok_or(StepAbort::NoProof)?.app {
+                    let node = kernel_index(i).map_err(StepAbort::Kernel)?;
+                    let rf = self.find(f)?;
+                    let ra = self.find(a)?;
                     let key = (rf, ra);
                     if let Some(&prev) = self.sig_table.get(&key) {
-                        if self.find(prev) != self.find(i as u32) {
-                            let Some((pf, pa)) = self.nodes.0[idx(prev)].app else { continue };
-                            with alloc = self.pending.1 {
-                                self.pending.0.push((
-                                    prev,
-                                    i as u32,
-                                    CcJustify::Congr { f1: pf, f2: f, a1: pa, a2: a },
-                                ));
-                            }
+                        if self.find(prev)? != self.find(node)? {
+                            let (pf, pa) = self.nodes.as_slice().get(idx(prev))
+                                .and_then(|node| node.app)
+                                .ok_or(StepAbort::NoProof)?;
+                            self.pending.push((
+                                prev,
+                                node,
+                                CcJustify::Congr { f1: pf, f2: f, a1: pa, a2: a },
+                            ));
                             changed = true;
                         }
                     } else {
-                        self.sig_table.insert(key, i as u32);
+                        self.sig_table.insert(key, node);
                     }
                 }
             }
@@ -1247,7 +1232,7 @@ impl<'a> CcGraph<'a> {
         Ok(())
     }
 
-    /// Reconstruct a real CIC equality proof of `Eq.{u} α nodes[src].expr nodes[dst].expr`
+    /// Reconstruct a real CIC equality proof of `Eq.{u} α src_expr dst_expr`
     /// from the proof spanning forest (if `src` and `dst` are in the same E-class).
     fn explain(
         &mut self,
@@ -1260,11 +1245,14 @@ impl<'a> CcGraph<'a> {
         if depth > 32 {
             return None;
         }
-        if self.find(src) != self.find(dst) {
+        let (Ok(src_root), Ok(dst_root)) = (self.find(src), self.find(dst)) else {
+            return None;
+        };
+        if src_root != dst_root {
             return None;
         }
-        let src_expr = self.nodes.0[idx(src)].expr;
-        let dst_expr = self.nodes.0[idx(dst)].expr;
+        let src_expr = self.nodes.as_slice().get(idx(src))?.expr;
+        let dst_expr = self.nodes.as_slice().get(idx(dst))?.expr;
         let alpha = env.infer_type(src_expr).ok()?;
         let u = env.infer_sort(alpha).ok()?;
 
@@ -1278,12 +1266,10 @@ impl<'a> CcGraph<'a> {
         let mut src_pos: ABTreeMap<'a, u32, usize> = ABTreeMap::new_in(alloc);
         let mut cur = src;
         loop {
-            let pos = src_anc.0.len();
+            let pos = src_anc.len();
             src_pos.insert(cur, pos);
-            let edge = self.nodes.0[idx(cur)].proof_parent;
-            with alloc = src_anc.1 {
-                src_anc.0.push((cur, edge));
-            }
+            let edge = self.nodes.as_slice().get(idx(cur))?.proof_parent;
+            src_anc.push((cur, edge));
             match edge {
                 Some(e) => cur = e.to,
                 None => break,
@@ -1298,10 +1284,8 @@ impl<'a> CcGraph<'a> {
                 lca_idx_in_src = pos;
                 break;
             }
-            let edge = self.nodes.0[idx(cur)].proof_parent?;
-            with alloc = dst_path.1 {
-                dst_path.0.push((cur, edge));
-            }
+            let edge = self.nodes.as_slice().get(idx(cur))?.proof_parent?;
+            dst_path.push((cur, edge));
             cur = edge.to;
         }
 
@@ -1309,8 +1293,7 @@ impl<'a> CcGraph<'a> {
         let mut current_node = src;
         let mut acc_proof: Option<ExprId> = None;
 
-        for i in 0..lca_idx_in_src {
-            let (from_n, edge_opt) = src_anc.0[i];
+        for &(from_n, edge_opt) in src_anc.as_slice().get(..lca_idx_in_src)? {
             let edge = edge_opt?;
             let step_pf =
                 self.explain_edge(env, idx_env, from_n, edge.to, edge.forward, edge.justify, depth + 1)?;
@@ -1321,9 +1304,9 @@ impl<'a> CcGraph<'a> {
                     idx_env,
                     u,
                     alpha,
-                    self.nodes.0[idx(src)].expr,
-                    self.nodes.0[idx(from_n)].expr,
-                    self.nodes.0[idx(edge.to)].expr,
+                    src_expr,
+                    self.nodes.as_slice().get(idx(from_n))?.expr,
+                    self.nodes.as_slice().get(idx(edge.to))?.expr,
                     prev,
                     step_pf,
                 )?,
@@ -1331,7 +1314,7 @@ impl<'a> CcGraph<'a> {
             current_node = edge.to;
         }
 
-        while let Some((child_n, edge)) = dst_path.0.pop() {
+        while let Some((child_n, edge)) = dst_path.get_mut().pop() {
             // Traversing `edge.to -> child_n` (opposite direction of `edge`).
             let step_pf = self.explain_edge(
                 env,
@@ -1349,9 +1332,9 @@ impl<'a> CcGraph<'a> {
                     idx_env,
                     u,
                     alpha,
-                    self.nodes.0[idx(src)].expr,
-                    self.nodes.0[idx(current_node)].expr,
-                    self.nodes.0[idx(child_n)].expr,
+                    src_expr,
+                    self.nodes.as_slice().get(idx(current_node))?.expr,
+                    self.nodes.as_slice().get(idx(child_n))?.expr,
                     prev,
                     step_pf,
                 )?,
@@ -1373,8 +1356,8 @@ impl<'a> CcGraph<'a> {
         justify: CcJustify,
         depth: u32,
     ) -> Option<ExprId> {
-        let from_e = self.nodes.0[idx(from)].expr;
-        let to_e = self.nodes.0[idx(to)].expr;
+        let from_e = self.nodes.as_slice().get(idx(from))?.expr;
+        let to_e = self.nodes.as_slice().get(idx(to))?.expr;
         match justify {
             CcJustify::Hyp { u, ty, proof } => {
                 if forward {
@@ -1390,10 +1373,10 @@ impl<'a> CcGraph<'a> {
                 } else {
                     (f2, a2, f1, a1)
                 };
-                let f_expr = self.nodes.0[idx(fa_f)].expr;
-                let g_expr = self.nodes.0[idx(gb_f)].expr;
-                let a_expr = self.nodes.0[idx(fa_a)].expr;
-                let b_expr = self.nodes.0[idx(gb_a)].expr;
+                let f_expr = self.nodes.as_slice().get(idx(fa_f))?.expr;
+                let g_expr = self.nodes.as_slice().get(idx(gb_f))?.expr;
+                let a_expr = self.nodes.as_slice().get(idx(fa_a))?.expr;
+                let b_expr = self.nodes.as_slice().get(idx(gb_a))?.expr;
 
                 let mut steps: Option<(ExprId, ExprId)> = None; // (mid_expr, proof_from_fa_to_mid)
                 // Step 1: `f a = g a` (if `f != g`)
@@ -1576,22 +1559,21 @@ fn prove_goal<'a>(
     rw_steps: u32,
 ) -> Result<ExprId, StepAbort> {
     state.tick()?;
-    if depth > state.config.max_depth {
+    if depth > state.config.max_depth.min(64) {
         state.hit_depth = true;
         state.note_open(goal, depth);
         return Err(StepAbort::Depth);
     }
-    let goal_key = (goal, ctx.hyps.0.len());
-    if state.active_goals.0.as_slice().contains(&goal_key) {
+    let goal_key = (goal, ctx.hyps.len());
+    if state.active_goals.as_slice().contains(&goal_key) {
         return Err(StepAbort::NoProof);
     }
 
-    with alloc = state.active_goals.1 {
-        state.active_goals.0.push(goal_key);
-    }
+    state.active_goals.push(goal_key);
     let result = prove_goal_inner(env, idx_env, ctx, goal, state, depth, rw_steps);
-    let popped = state.active_goals.0.pop();
-    debug_assert_eq!(popped, Some(goal_key));
+    if state.active_goals.get_mut().pop() != Some(goal_key) {
+        return Err(StepAbort::NoProof);
+    }
     if result.is_err() {
         state.note_open(goal, depth);
     }
@@ -1620,7 +1602,7 @@ fn prove_goal_inner<'a>(
     let goal_whnf = env.whnf(goal).map_err(StepAbort::Kernel)?;
     if let Expr::ForallE { binder_ty, body } = env.expr(goal_whnf) {
         state.tick()?;
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
+        let (fv_id, fv) = env.try_mk_fresh_fvar(binder_ty).map_err(StepAbort::Kernel)?;
         let inst_body = env.instantiate(body, fv).map_err(StepAbort::Kernel)?;
         let mark = ctx.snapshot();
         ctx.push_fvar(fv_id, fv, binder_ty);
@@ -1797,7 +1779,7 @@ fn try_direct_close<'a>(
 
     // 3. Direct hypothesis match (`is_def_eq(h.ty, goal)`), or `False` hypothesis, or `P` + `P → False`
     let mut false_proof: Option<ExprId> = None;
-    for h in ctx.hyps.0.as_slice() {
+    for h in ctx.hyps.as_slice() {
         state.tick()?;
         if env.is_def_eq(h.ty, goal).unwrap_or(false) {
             state.record(ProofStep::Assumption);
@@ -1810,11 +1792,11 @@ fn try_direct_close<'a>(
 
     // Check direct `h_p : P` and `h_np : P → False` (or `Not P`).
     if false_proof.is_none() && idx_env.false_n.is_some() {
-        'outer: for h_neg in ctx.hyps.0.as_slice() {
+        'outer: for h_neg in ctx.hyps.as_slice() {
             let Ok(hw) = env.whnf(h_neg.ty) else { continue };
             let Expr::ForallE { binder_ty, body } = env.expr(hw) else { continue };
             if is_const_named(env, body, idx_env.false_n) {
-                for h_pos in ctx.hyps.0.as_slice() {
+                for h_pos in ctx.hyps.as_slice() {
                     if env.is_def_eq(h_pos.ty, binder_ty).unwrap_or(false) {
                         false_proof = Some(env.mk_app(h_neg.expr, h_pos.expr));
                         break 'outer;
@@ -1826,7 +1808,7 @@ fn try_direct_close<'a>(
 
     // Check direct absurd constructor equality `h : ctor_i ... = ctor_j ...` in context.
     if false_proof.is_none() {
-        for h in ctx.hyps.0.as_slice() {
+        for h in ctx.hyps.as_slice() {
             if let Some((u, alpha, lhs, rhs)) = decompose_eq(env, idx_env, h.ty) {
                 let lw = env.whnf(lhs).unwrap_or(lhs);
                 let rw = env.whnf(rhs).unwrap_or(rhs);
@@ -1858,12 +1840,12 @@ fn saturate_context<'a>(
     state: &mut SearchState<'a>,
 ) -> Result<(), StepAbort> {
     let mut round = 0u32;
-    while round < 4 && ctx.hyps.0.len() < 48 {
-        let before = ctx.hyps.0.len();
-        let snapshot_len = ctx.hyps.0.len();
+    while round < 4 && ctx.hyps.len() < 48 {
+        let before = ctx.hyps.len();
+        let snapshot_len = ctx.hyps.len();
         for i in 0..snapshot_len {
             state.tick()?;
-            let h = ctx.hyps.0[i];
+            let &h = ctx.hyps.as_slice().get(i).ok_or(StepAbort::NoProof)?;
             // Unpack `And A B`
             if let Some((a, b)) = decompose_binary(env, idx_env.and_n, h.ty) {
                 if let Some(left_n) = idx_env.and_left_n {
@@ -1909,10 +1891,10 @@ fn saturate_context<'a>(
                 continue;
             }
             for j in 0..snapshot_len {
-                if ctx.hyps.0.len() >= 48 {
+                if ctx.hyps.len() >= 48 {
                     break;
                 }
-                let arg = ctx.hyps.0[j];
+                let &arg = ctx.hyps.as_slice().get(j).ok_or(StepAbort::NoProof)?;
                 if !env.is_def_eq(arg.ty, binder_ty).unwrap_or(false) {
                     continue;
                 }
@@ -1922,7 +1904,7 @@ fn saturate_context<'a>(
                 }
             }
         }
-        if ctx.hyps.0.len() == before {
+        if ctx.hyps.len() == before {
             break;
         }
         round += 1;
@@ -1941,8 +1923,8 @@ fn mk_and_proj_via_rec(
 ) -> Option<ExprId> {
     let target = if pick_left { a } else { b };
     let v = env.infer_sort(target).ok()?;
-    let (fa_id, fa) = env.mk_fresh_fvar(a);
-    let (fb_id, fb) = env.mk_fresh_fvar(b);
+    let Ok((fa_id, fa)) = env.try_mk_fresh_fvar(a) else { return None };
+    let Ok((fb_id, fb)) = env.try_mk_fresh_fvar(b) else { return None };
     let chosen = if pick_left { fa } else { fb };
     let abs_b = env.abstract_fvar(chosen, fb_id).ok()?;
     let lam_b = env.mk_lam(b, abs_b);
@@ -1950,7 +1932,7 @@ fn mk_and_proj_via_rec(
     let minor = env.mk_lam(a, abs_a);
     // And.rec.{u} : ∀ {a b : Prop} {motive : And a b → Sort u} (intro : a → b → motive ...) (t : And a b), motive t
     let and_ty = env.infer_type(h).ok()?;
-    let (ft_id, _) = env.mk_fresh_fvar(and_ty);
+    let Ok((ft_id, _)) = env.try_mk_fresh_fvar(and_ty) else { return None };
     let m_body = env.abstract_fvar(target, ft_id).ok()?;
     let motive = env.mk_lam(and_ty, m_body);
     let rec_c = env.mk_const(and_rec_n, &[v]);
@@ -1974,34 +1956,32 @@ fn try_congruence_closure<'a>(
 
     // Collect equality hypotheses in `ctx`.
     let mut eq_hyps = guard(Vec::new(), env.alloc());
-    for h in ctx.hyps.0.as_slice() {
+    for h in ctx.hyps.as_slice() {
         if let Some((u, alpha, a, b)) = decompose_eq(env, idx_env, h.ty) {
-            with alloc = eq_hyps.1 {
-                eq_hyps.0.push((u, alpha, a, b, h.expr));
-            }
+            eq_hyps.push((u, alpha, a, b, h.expr));
         }
     }
-    if eq_hyps.0.is_empty() {
+    if eq_hyps.is_empty() {
         return Ok(None);
     }
 
     let mut cc = CcGraph::new(env.alloc());
-    for &(u, alpha, a, b, pf) in eq_hyps.0.as_slice() {
-        let na = cc.intern(env, a, 0);
-        let nb = cc.intern(env, b, 0);
+    for &(u, alpha, a, b, pf) in eq_hyps.as_slice() {
+        let na = cc.intern(env, a, 0)?;
+        let nb = cc.intern(env, b, 0)?;
         cc.enqueue(na, nb, CcJustify::Hyp { u, ty: alpha, proof: pf });
     }
 
     // Intern goal sides (if equality) and predicate hypotheses for transport.
     let goal_eq = decompose_eq(env, idx_env, goal);
     let goal_nodes = if let Some((_, _, gl, gr)) = goal_eq {
-        let nl = cc.intern(env, gl, 0);
-        let nr = cc.intern(env, gr, 0);
+        let nl = cc.intern(env, gl, 0)?;
+        let nr = cc.intern(env, gr, 0)?;
         Some((nl, nr))
     } else {
-        let _ = cc.intern(env, goal, 0);
-        for h in ctx.hyps.0.as_slice() {
-            let _ = cc.intern(env, h.ty, 0);
+        cc.intern(env, goal, 0)?;
+        for h in ctx.hyps.as_slice() {
+            cc.intern(env, h.ty, 0)?;
         }
         None
     };
@@ -2010,7 +1990,7 @@ fn try_congruence_closure<'a>(
 
     // 1. Direct equality closure: `goal = (lhs = rhs)` and `find(lhs) == find(rhs)`!
     if let Some((nl, nr)) = goal_nodes {
-        if cc.find(nl) == cc.find(nr) {
+        if cc.find(nl)? == cc.find(nr)? {
             if let Some(pf) = cc.explain(env, idx_env, nl, nr, 0) {
                 state.record(ProofStep::CongruenceClosure);
                 return Ok(Some(pf));
@@ -2022,23 +2002,24 @@ fn try_congruence_closure<'a>(
     if idx_env.false_rec_n.is_some() {
         let mut rep_to_ctor: ABTreeMap<'a, u32, (u32, NameId, u32)> =
             ABTreeMap::new_in(env.alloc());
-        let n = cc.nodes.0.len();
+        let n = cc.nodes.len();
         for i in 0..n {
-            let e = cc.nodes.0[i].expr;
+            let e = cc.nodes.as_slice().get(i).ok_or(StepAbort::NoProof)?.expr;
             let (head, _) = env.unpack_app_spine(e);
             let Expr::Const { name: c_name, .. } = env.expr(head) else { continue };
             let Some(DeclKind::Ctor { ind_name, ctor_idx, num_params: 0, .. }) =
                 env.decl_kind(c_name) else { continue };
-            let r = cc.find(i as u32);
+            let node = kernel_index(i).map_err(StepAbort::Kernel)?;
+            let r = cc.find(node)?;
             let Some(&(other_node, other_ind, other_idx)) = rep_to_ctor.get(&r) else {
-                rep_to_ctor.insert(r, (i as u32, ind_name, ctor_idx));
+                rep_to_ctor.insert(r, (node, ind_name, ctor_idx));
                 continue;
             };
             if other_ind != ind_name || other_idx == ctor_idx {
                 continue;
             }
-            let Some(eq_pf) = cc.explain(env, idx_env, other_node, i as u32, 0) else { continue };
-            let lhs = cc.nodes.0[idx(other_node)].expr;
+            let Some(eq_pf) = cc.explain(env, idx_env, other_node, node, 0) else { continue };
+            let lhs = cc.nodes.as_slice().get(idx(other_node)).ok_or(StepAbort::NoProof)?.expr;
             let Ok(ind_ty) = env.infer_type(lhs) else { continue };
             let Ok(u) = env.infer_sort(ind_ty) else { continue };
             let Some(false_pf) = mk_ctor_ne_false(env, idx_env, u, ind_ty, lhs, e, eq_pf) else { continue };
@@ -2055,13 +2036,13 @@ fn try_congruence_closure<'a>(
     }
     let Expr::App(g_pred, g_arg) = env.expr(goal) else { return Ok(None) };
     let Some(&g_arg_node) = cc.expr_to_node.get(&g_arg) else { return Ok(None) };
-    for h in ctx.hyps.0.as_slice() {
+    for h in ctx.hyps.as_slice() {
         let Expr::App(h_pred, h_arg) = env.expr(h.ty) else { continue };
         if !env.is_def_eq(h_pred, g_pred).unwrap_or(false) {
             continue;
         }
         let Some(&h_arg_node) = cc.expr_to_node.get(&h_arg) else { continue };
-        if cc.find(h_arg_node) != cc.find(g_arg_node) {
+        if cc.find(h_arg_node)? != cc.find(g_arg_node)? {
             continue;
         }
         let Some(eq_pf) = cc.explain(env, idx_env, h_arg_node, g_arg_node, 0) else { continue };
@@ -2097,22 +2078,22 @@ fn try_exists_elim<'a>(
         return Ok(None);
     }
 
-    let len = ctx.hyps.0.len();
+    let len = ctx.hyps.len();
     for i in 0..len {
-        let h = ctx.hyps.0[i];
+        let &h = ctx.hyps.as_slice().get(i).ok_or(StepAbort::NoProof)?;
         let Some((u, alpha, pred)) = decompose_exists(env, idx_env, h.ty) else { continue };
         // Check if we already unpacked this `Exists` (avoid infinite re-elimination).
-        let already = ctx.hyps.0.as_slice().iter().any(|other| {
+        let already = ctx.hyps.as_slice().iter().any(|other| {
             matches!(env.expr(other.ty), Expr::App(p, _) if p == pred)
         });
         if already {
             continue;
         }
         state.tick()?;
-        let (w_id, w_fv) = env.mk_fresh_fvar(alpha);
+        let (w_id, w_fv) = env.try_mk_fresh_fvar(alpha).map_err(StepAbort::Kernel)?;
         let pw_raw = env.mk_app(pred, w_fv);
         let pw = env.whnf(pw_raw).unwrap_or(pw_raw);
-        let (hw_id, hw_fv) = env.mk_fresh_fvar(pw);
+        let (hw_id, hw_fv) = env.try_mk_fresh_fvar(pw).map_err(StepAbort::Kernel)?;
 
         let mark = ctx.snapshot();
         ctx.push_fvar(w_id, w_fv, alpha);
@@ -2125,7 +2106,7 @@ fn try_exists_elim<'a>(
             let abs_w = env.abstract_fvar(lam_hw, w_id).map_err(StepAbort::Kernel)?;
             let minor = env.mk_lam(alpha, abs_w);
 
-            let (t_id, _) = env.mk_fresh_fvar(h.ty);
+            let (t_id, _) = env.try_mk_fresh_fvar(h.ty).map_err(StepAbort::Kernel)?;
             let m_body = env.abstract_fvar(goal, t_id).map_err(StepAbort::Kernel)?;
             let motive = env.mk_lam(h.ty, m_body);
             let rec_c = env.mk_const(ex_rec_n, &[u]);
@@ -2151,14 +2132,13 @@ fn try_or_elim<'a>(
         return Ok(None);
     }
 
-    let len = ctx.hyps.0.len();
+    let len = ctx.hyps.len();
     for i in 0..len {
-        let h = ctx.hyps.0[i];
+        let &h = ctx.hyps.as_slice().get(i).ok_or(StepAbort::NoProof)?;
         let Some((a, b)) = decompose_binary(env, idx_env.or_n, h.ty) else { continue };
         // Skip if either disjunct is already in context (prevents infinite splitting).
         let already = ctx
-            .hyps.0
-            .as_slice()
+            .hyps.as_slice()
             .iter()
             .any(|o| o.ty == a || o.ty == b);
         if already {
@@ -2166,14 +2146,14 @@ fn try_or_elim<'a>(
         }
         state.tick()?;
 
-        let (ha_id, ha_fv) = env.mk_fresh_fvar(a);
+        let (ha_id, ha_fv) = env.try_mk_fresh_fvar(a).map_err(StepAbort::Kernel)?;
         let mark_a = ctx.snapshot();
         ctx.push_fvar(ha_id, ha_fv, a);
         let res_a = prove_goal(env, idx_env, ctx, goal, state, depth + 1, rw_steps);
         ctx.restore(mark_a);
         let Ok(pf_a) = res_a else { continue };
 
-        let (hb_id, hb_fv) = env.mk_fresh_fvar(b);
+        let (hb_id, hb_fv) = env.try_mk_fresh_fvar(b).map_err(StepAbort::Kernel)?;
         let mark_b = ctx.snapshot();
         ctx.push_fvar(hb_id, hb_fv, b);
         let res_b = prove_goal(env, idx_env, ctx, goal, state, depth + 1, rw_steps);
@@ -2185,7 +2165,7 @@ fn try_or_elim<'a>(
         let abs_b = env.abstract_fvar(pf_b, hb_id).map_err(StepAbort::Kernel)?;
         let lam_b = env.mk_lam(b, abs_b);
 
-        let (t_id, _) = env.mk_fresh_fvar(h.ty);
+        let (t_id, _) = env.try_mk_fresh_fvar(h.ty).map_err(StepAbort::Kernel)?;
         let m_body = env.abstract_fvar(goal, t_id).map_err(StepAbort::Kernel)?;
         let motive = env.mk_lam(h.ty, m_body);
         let rec_c = env.mk_const(or_rec_n, &[]);
@@ -2233,32 +2213,28 @@ fn try_logical_non_invertible<'a>(
         (decompose_exists(env, idx_env, goal_whnf), idx_env.exists_intro_n)
     {
         let mut witnesses = guard(Vec::new(), env.alloc());
-        for h in ctx.hyps.0.as_slice() {
-            if env.is_def_eq(h.ty, alpha).unwrap_or(false) && !witnesses.0.as_slice().contains(&h.expr)
+        for h in ctx.hyps.as_slice() {
+            if env.is_def_eq(h.ty, alpha).unwrap_or(false) && !witnesses.as_slice().contains(&h.expr)
             {
-                with alloc = witnesses.1 {
-                    witnesses.0.push(h.expr);
-                }
+                witnesses.push(h.expr);
             }
         }
         // Add nullary constructors of `alpha` (e.g. `Nat.zero`, `Bool.true`, `Bool.false`, `True.intro`).
         let (alpha_head, alpha_args_storage) = env.unpack_app_spine(alpha);
-        let alpha_args = &alpha_args_storage.0;
+        let alpha_args = alpha_args_storage.get();
         if alpha_args.is_empty() {
             if let Expr::Const { name: ind_n, .. } = env.expr(alpha_head) {
                 if let Some(ctors) = env.inductive_ctors(ind_n) {
                     let ctor_copy = with alloc = env.alloc() {
                         guard(Vec::from_slice(ctors), alloc)
                     };
-                    for &c_name in ctor_copy.0.as_slice() {
+                    for &c_name in ctor_copy.as_slice() {
                         if let Some(DeclKind::Ctor { num_params: 0, num_fields: 0, .. }) =
                             env.decl_kind(c_name)
                         {
                             let ce = env.mk_const(c_name, &[]);
-                            if !witnesses.0.as_slice().contains(&ce) {
-                                with alloc = witnesses.1 {
-                                    witnesses.0.push(ce);
-                                }
+                            if !witnesses.as_slice().contains(&ce) {
+                                witnesses.push(ce);
                             }
                         }
                     }
@@ -2266,13 +2242,13 @@ fn try_logical_non_invertible<'a>(
             }
         }
         // Deterministic seeded ordering of witnesses (arena-ID independent).
-        if state.config.seed != 0 && witnesses.0.len() > 1 {
+        if state.config.seed != 0 && witnesses.len() > 1 {
             let mut rng = state.config.seed ^ (u64::from(depth) << 32)
                 ^ u64::from(state.tactic_steps) ^ 0xE715_7500;
-            shuffle(witnesses.0.as_mut_slice(), &mut rng);
+            shuffle(witnesses.get_mut().as_mut_slice(), &mut rng);
         }
 
-        for &w in witnesses.0.as_slice() {
+        for &w in witnesses.as_slice() {
             state.tick()?;
             let pw_raw = env.mk_app(pred, w);
             let pw = env.whnf(pw_raw).unwrap_or(pw_raw);
@@ -2314,43 +2290,39 @@ fn try_equational_rewrite<'a>(
 
     // Collect candidate rewrite rules: local hypotheses first (including `ih`!), then env theorems.
     let mut rules = guard(Vec::new(), env.alloc());
-    for h in ctx.hyps.0.as_slice() {
-        with alloc = rules.1 {
-            rules.0.push(RewriteRule {
-                source_name: None,
-                expr: h.expr,
-                ty: h.ty,
-                is_local: true,
-            });
-        }
+    for h in ctx.hyps.as_slice() {
+        rules.push(RewriteRule {
+            source_name: None,
+            expr: h.expr,
+            ty: h.ty,
+            is_local: true,
+        });
     }
     if state.config.enable_lemmas {
-        for &lem in idx_env.lemmas.0.as_slice() {
+        for &lem in idx_env.lemmas.as_slice() {
             if !env.decl_level_params(lem).is_empty() {
                 continue;
             }
             if let Some(ty) = env.decl_ty(lem) {
-                with alloc = rules.1 {
-                    rules.0.push(RewriteRule {
-                        source_name: Some(lem),
-                        expr: env.mk_const(lem, &[]),
-                        ty,
-                        is_local: false,
-                    });
-                }
+                rules.push(RewriteRule {
+                    source_name: Some(lem),
+                    expr: env.mk_const(lem, &[]),
+                    ty,
+                    is_local: false,
+                });
             }
         }
     }
 
     // Score & deterministically sort rules (local rules first, tie-broken by seed).
-    if state.config.seed != 0 && rules.0.len() > 1 {
+    if state.config.seed != 0 && rules.len() > 1 {
         // Keep local hypotheses ahead of global lemmas, tie-breaking within each group.
-        let mut local_end = 0usize;
-        while local_end < rules.0.len() && rules.0[local_end].is_local {
-            local_end += 1;
-        }
+        let local_end = rules.as_slice().iter().take_while(|rule| rule.is_local).count();
         let mut rng = state.config.seed ^ (u64::from(depth) << 32) ^ u64::from(rw_steps) ^ 0x5257_0000;
-        let (local, global) = rules.0.as_mut_slice().split_at_mut(local_end);
+        if local_end > rules.len() {
+            return Err(StepAbort::NoProof);
+        }
+        let (local, global) = rules.get_mut().as_mut_slice().split_at_mut(local_end);
         shuffle(local, &mut rng);
         shuffle(global, &mut rng);
     }
@@ -2360,22 +2332,22 @@ fn try_equational_rewrite<'a>(
     let mut lhs_subs = guard(Vec::new(), env.alloc());
     let g_lhs_w = env.whnf(g_lhs).unwrap_or(g_lhs);
     with alloc = env.alloc() {
-        collect_subterms(env, g_lhs, &mut lhs_subs.0, 0);
+        collect_subterms(env, g_lhs, lhs_subs.get_mut(), 0);
     }
     if g_lhs != g_lhs_w {
         with alloc = env.alloc() {
-            collect_subterms(env, g_lhs_w, &mut lhs_subs.0, 0);
+            collect_subterms(env, g_lhs_w, lhs_subs.get_mut(), 0);
         }
     }
 
     let mut rhs_subs = guard(Vec::new(), env.alloc());
     let g_rhs_w = env.whnf(g_rhs).unwrap_or(g_rhs);
     with alloc = env.alloc() {
-        collect_subterms(env, g_rhs, &mut rhs_subs.0, 0);
+        collect_subterms(env, g_rhs, rhs_subs.get_mut(), 0);
     }
     if g_rhs != g_rhs_w {
         with alloc = env.alloc() {
-            collect_subterms(env, g_rhs_w, &mut rhs_subs.0, 0);
+            collect_subterms(env, g_rhs_w, rhs_subs.get_mut(), 0);
         }
     }
 
@@ -2388,11 +2360,11 @@ fn try_equational_rewrite<'a>(
     // Pass 1: reverse rewrites (`rhs -> lhs`) only for non-permutative rules when pass 0 didn't close.
     for pass in 0u8..2 {
         let forward = pass == 0;
-        for &rule in rules.0.as_slice() {
+        for &rule in rules.as_slice() {
             state.tick()?;
             // Open quantified binders `∀ x1 ... xk, Eq α pat_l pat_r`.
             let Some(opened) = open_eq_rule(env, idx_env, rule.ty) else { continue };
-            let permutative = is_permutative_rule(env, opened.lhs, opened.rhs, opened.mvar_ids.0.as_slice());
+            let permutative = is_permutative_rule(env, opened.lhs, opened.rhs, opened.mvar_ids.as_slice());
             if permutative && !forward {
                 // Commutative/symmetric rules are already covered in the canonical forward pass.
                 continue;
@@ -2405,9 +2377,9 @@ fn try_equational_rewrite<'a>(
 
             for rewrite_on_lhs in [true, false] {
                 let (orig_side, whnf_side, subs) = if rewrite_on_lhs {
-                    (g_lhs, g_lhs_w, lhs_subs.0.as_slice())
+                    (g_lhs, g_lhs_w, lhs_subs.as_slice())
                 } else {
-                    (g_rhs, g_rhs_w, rhs_subs.0.as_slice())
+                    (g_rhs, g_rhs_w, rhs_subs.as_slice())
                 };
                 let (pat, repl_pat) = if forward {
                     (opened.lhs, opened.rhs)
@@ -2415,24 +2387,22 @@ fn try_equational_rewrite<'a>(
                     (opened.rhs, opened.lhs)
                 };
                 // Avoid matching bare variable pattern against everything (prevents pointless loops!).
-                if matches!(env.expr(pat), Expr::FVar { id, .. } if opened.mvar_ids.0.as_slice().contains(&id)) {
+                if matches!(env.expr(pat), Expr::FVar { id, .. } if opened.mvar_ids.as_slice().contains(&id)) {
                     continue;
                 }
 
                 for &sub in subs {
                     state.tick()?;
                     let mut assign = ABTreeMap::new_in(env.alloc());
-                    if !match_pattern(env, pat, sub, opened.mvar_ids.0.as_slice(), &mut assign, 0) {
+                    if !match_pattern(env, pat, sub, opened.mvar_ids.as_slice(), &mut assign, 0) {
                         continue;
                     }
                     // Every non-Prop binder must be assigned (Prop premises can be proved as subgoals!).
                     let mut inst_args = guard(Vec::new(), env.alloc());
                     let mut all_ok = true;
-                    for &(mv_id, mv_ty) in opened.binders.0.as_slice() {
+                    for &(mv_id, mv_ty) in opened.binders.as_slice() {
                         if let Some(&val) = assign.get(&mv_id) {
-                            with alloc = inst_args.1 {
-                                inst_args.0.push(val);
-                            }
+                            inst_args.push(val);
                             continue;
                         }
                         let Some(pty) = subst_mvars(env, mv_ty, &assign, 0) else {
@@ -2448,9 +2418,7 @@ fn try_equational_rewrite<'a>(
                             break;
                         };
                         assign.insert(mv_id, prem_pf);
-                        with alloc = inst_args.1 {
-                            inst_args.0.push(prem_pf);
-                        }
+                        inst_args.push(prem_pf);
                     }
                     if !all_ok {
                         continue;
@@ -2467,7 +2435,7 @@ fn try_equational_rewrite<'a>(
                     }
 
                     // Construct `sub_eq : sub = new_sub` using the instantiated rule.
-                    let raw_rule_pf = env.mk_apps(rule.expr, inst_args.0.as_slice());
+                    let raw_rule_pf = env.mk_apps(rule.expr, inst_args.as_slice());
                     let sub_eq = if forward {
                         raw_rule_pf
                     } else {
@@ -2487,7 +2455,7 @@ fn try_equational_rewrite<'a>(
 
                     // Build context function `ctx_fn = fun (x : opened.eq_alpha) => base_side[x / sub]`
                     // and lift `sub_eq` to `side_eq : base_side = new_side`!
-                    let (hole_id, hole_fv) = env.mk_fresh_fvar(opened.eq_alpha);
+                    let (hole_id, hole_fv) = env.try_mk_fresh_fvar(opened.eq_alpha).map_err(StepAbort::Kernel)?;
                     let (base_side, side_with_hole) =
                         if let Some((h, true)) = replace_first_subterm(env, orig_side, sub, hole_fv, 0)
                         {
@@ -2574,9 +2542,9 @@ fn try_equational_rewrite<'a>(
 /// identical arity of pattern variables, just reordered).
 fn is_permutative_rule(env: &KernelEnv<'_>, lhs: ExprId, rhs: ExprId, mvars: &[u32]) -> bool {
     let (lh, la_storage) = env.unpack_app_spine(lhs);
-    let la = &la_storage.0;
+    let la = la_storage.get();
     let (rh, ra_storage) = env.unpack_app_spine(rhs);
-    let ra = &ra_storage.0;
+    let ra = ra_storage.get();
     if lh != rh || la.len() != ra.len() || la.is_empty() {
         return false;
     }
@@ -2620,16 +2588,12 @@ fn open_eq_rule<'a>(
 ) -> Option<OpenedEqRule<'a>> {
     let mut binders = guard(Vec::new(), env.alloc());
     let mut mvar_ids = guard(Vec::new(), env.alloc());
-    while binders.0.len() < 12 {
+    while binders.len() < 12 {
         let w = env.whnf(ty).ok()?;
         let Expr::ForallE { binder_ty, body } = env.expr(w) else { break };
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
-        with alloc = binders.1 {
-            binders.0.push((fv_id, binder_ty));
-        }
-        with alloc = mvar_ids.1 {
-            mvar_ids.0.push(fv_id);
-        }
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return None };
+        binders.push((fv_id, binder_ty));
+        mvar_ids.push(fv_id);
         ty = env.instantiate(body, fv).ok()?;
     }
     let (eq_u, eq_alpha, lhs, rhs) = decompose_eq(env, idx_env, ty)?;
@@ -2662,24 +2626,24 @@ fn try_backward_chain<'a>(
     let mut candidates = guard(Vec::new(), env.alloc());
 
     // 1. Local quantified hypotheses (`h : ∀ ..., conclusion`).
-    for (hyp_idx, h) in ctx.hyps.0.as_slice().iter().enumerate() {
+    for (hyp_idx, h) in ctx.hyps.as_slice().iter().enumerate() {
         state.tick()?;
         collect_backward_candidates(
             env,
             ctx,
             None,
-            hyp_idx as u64,
+            hyp_idx.widen_to::<u64>(),
             h.expr,
             h.ty,
             goal_whnf,
             state.config.seed,
-            &mut candidates.0,
+            candidates.get_mut(),
         );
     }
 
     // 2. Environment theorems (and nullary/simple constructors of goal's inductive head).
     if state.config.enable_lemmas {
-        for &lem in idx_env.lemmas.0.as_slice() {
+        for &lem in idx_env.lemmas.as_slice() {
             state.tick()?;
             if !env.decl_level_params(lem).is_empty() {
                 continue;
@@ -2695,18 +2659,18 @@ fn try_backward_chain<'a>(
                     ty,
                     goal_whnf,
                     state.config.seed,
-                    &mut candidates.0,
+                    candidates.get_mut(),
                 );
             }
         }
     }
 
     // Preserve input order on ties (especially seed zero) without global sort scratch.
-    candidates.0.as_mut_slice().sort_unstable_by_key(|c| {
+    candidates.get_mut().as_mut_slice().sort_unstable_by_key(|c| {
         (c.unassigned_premises, c.source_name.is_some(), c.tie_score, c.insertion_order)
     });
 
-    for cand in candidates.0.as_slice() {
+    for cand in candidates.as_slice() {
         state.tick()?;
         let mut assign = ABTreeMap::new_in(env.alloc());
         for (&k, &v) in cand.assign.iter() {
@@ -2714,19 +2678,15 @@ fn try_backward_chain<'a>(
         }
         let mut args = guard(Vec::new(), env.alloc());
         let mut ok = true;
-        for &(mv_id, mv_ty) in cand.binders.0.as_slice() {
+        for &(mv_id, mv_ty) in cand.binders.as_slice() {
             if let Some(&val) = assign.get(&mv_id) {
-                with alloc = args.1 {
-                    args.0.push(val);
-                }
+                args.push(val);
             } else if let Some(prem_ty) = subst_mvars(env, mv_ty, &assign, 0) {
                 if let Ok(prem_pf) =
                     prove_goal(env, idx_env, ctx, prem_ty, state, depth + 1, rw_steps)
                 {
                     assign.insert(mv_id, prem_pf);
-                    with alloc = args.1 {
-                        args.0.push(prem_pf);
-                    }
+                    args.push(prem_pf);
                 } else {
                     ok = false;
                     break;
@@ -2737,7 +2697,7 @@ fn try_backward_chain<'a>(
             }
         }
         if ok {
-            let pf = env.mk_apps(cand.expr, args.0.as_slice());
+            let pf = env.mk_apps(cand.expr, args.as_slice());
             if verify_proof_term(env, pf, goal_whnf).unwrap_or(false) {
                 state.record(match cand.source_name {
                     Some(n) => ProofStep::ApplyConst(n),
@@ -2764,24 +2724,20 @@ fn collect_backward_candidates<'a>(
 ) {
     let mut binders = guard(Vec::new(), env.alloc());
     let mut mvar_ids = guard(Vec::new(), env.alloc());
-    while binders.0.len() < 10 {
+    while binders.len() < 10 {
         let Ok(w) = env.whnf(ty) else { return };
         let Expr::ForallE { binder_ty, body } = env.expr(w) else { break };
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
-        with alloc = binders.1 {
-            binders.0.push((fv_id, binder_ty));
-        }
-        with alloc = mvar_ids.1 {
-            mvar_ids.0.push(fv_id);
-        }
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return };
+        binders.push((fv_id, binder_ty));
+        mvar_ids.push(fv_id);
         let Ok(next) = env.instantiate(body, fv) else { return };
         ty = next;
     }
-    if binders.0.is_empty() {
+    if binders.is_empty() {
         return;
     }
     let mut base_assign = ABTreeMap::new_in(env.alloc());
-    if !match_pattern(env, ty, goal_whnf, mvar_ids.0.as_slice(), &mut base_assign, 0) {
+    if !match_pattern(env, ty, goal_whnf, mvar_ids.as_slice(), &mut base_assign, 0) {
         return;
     }
 
@@ -2789,7 +2745,7 @@ fn collect_backward_candidates<'a>(
     // remains unassigned after matching the conclusion.
     let mut has_unassigned_non_prop = false;
     let mut unassigned_props = 0u32;
-    for &(mv_id, mv_ty) in binders.0.as_slice() {
+    for &(mv_id, mv_ty) in binders.as_slice() {
         if !base_assign.contains_key(&mv_id) {
             let Some(pty) = subst_mvars(env, mv_ty, &base_assign, 0) else { return };
             let Ok(sort) = env.infer_sort(pty) else { return };
@@ -2818,7 +2774,7 @@ fn collect_backward_candidates<'a>(
 
     // Premise-guided pivot resolution: match any Prop premise against local hypotheses `ctx.hyps`
     // to bind existential pivot variables without blind guessing!
-    for &(prem_mv_id, prem_ty) in binders.0.as_slice() {
+    for &(prem_mv_id, prem_ty) in binders.as_slice() {
         if base_assign.contains_key(&prem_mv_id) {
             continue;
         }
@@ -2827,19 +2783,19 @@ fn collect_backward_candidates<'a>(
         if !env.level_eq(sort, env.level_zero()) {
             continue;
         }
-        for (h_idx, h) in ctx.hyps.0.as_slice().iter().enumerate() {
+        for (h_idx, h) in ctx.hyps.as_slice().iter().enumerate() {
             let mut assign = ABTreeMap::new_in(env.alloc());
             for (&k, &v) in base_assign.iter() {
                 assign.insert(k, v);
             }
-            if !match_pattern(env, prem_pat, h.ty, mvar_ids.0.as_slice(), &mut assign, 0) {
+            if !match_pattern(env, prem_pat, h.ty, mvar_ids.as_slice(), &mut assign, 0) {
                 continue;
             }
             assign.insert(prem_mv_id, h.expr);
             // Verify all remaining unassigned binders are Props.
             let mut still_non_prop = false;
             let mut rem_props = 0u32;
-            for &(mv_id, mv_ty) in binders.0.as_slice() {
+            for &(mv_id, mv_ty) in binders.as_slice() {
                 if !assign.contains_key(&mv_id) {
                     let Some(pty) = subst_mvars(env, mv_ty, &assign, 0) else {
                         still_non_prop = true;
@@ -2859,7 +2815,7 @@ fn collect_backward_candidates<'a>(
             }
             if !still_non_prop {
                 let binders_copy = with alloc = env.alloc() {
-                    guard(Vec::from_slice(binders.0.as_slice()), alloc)
+                    guard(Vec::from_slice(binders.as_slice()), alloc)
                 };
                 with alloc = env.alloc() {
                     out.push(BackwardCandidate {
@@ -2896,17 +2852,15 @@ fn try_cases_and_induction<'a>(
     let mut finite_vars = guard(Vec::new(), env.alloc());
     let mut nat_vars = guard(Vec::new(), env.alloc());
 
-    for h in ctx.hyps.0.as_slice() {
+    for h in ctx.hyps.as_slice() {
         let Some(fv_id) = h.fvar_id else { continue };
-        if !env.contains_fvar(goal, Some(fv_id), 0) {
+        if !env.contains_fvar(goal, Some(fv_id), 0).map_err(StepAbort::Kernel)? {
             continue;
         }
         let Ok(ty_w) = env.whnf(h.ty) else { continue };
         let Expr::Const { name: ind_n, .. } = env.expr(ty_w) else { continue };
         if Some(ind_n) == idx_env.nat_n {
-            with alloc = nat_vars.1 {
-                nat_vars.0.push((fv_id, h.expr, ty_w));
-            }
+            nat_vars.push((fv_id, h.expr, ty_w));
         } else if let Some(DeclKind::Inductive { num_params: 0, num_ctors }) = env.decl_kind(ind_n) {
             if !(2..=8).contains(&num_ctors) || !idx_env.recursors.contains_key(&ind_n) {
                 continue;
@@ -2921,15 +2875,13 @@ fn try_cases_and_induction<'a>(
                 })
             });
             if all_nullary {
-                with alloc = finite_vars.1 {
-                    finite_vars.0.push((fv_id, h.expr, ind_n, ty_w));
-                }
+                finite_vars.push((fv_id, h.expr, ind_n, ty_w));
             }
         }
     }
 
     // 1. Finite inductive case-splitting (`Bool`, enums) — always terminating!
-    for &(fv_id, fv_expr, ind_n, ind_ty) in finite_vars.0.as_slice() {
+    for &(fv_id, fv_expr, ind_n, ind_ty) in finite_vars.as_slice() {
         state.tick()?;
         if let Some(pf) = try_finite_enum_cases(
             env, idx_env, ctx, goal, g_sort, fv_id, fv_expr, ind_n, ind_ty, state, depth, rw_steps,
@@ -2939,7 +2891,7 @@ fn try_cases_and_induction<'a>(
     }
 
     // 2. Structural induction on `Nat` (`Nat.rec`) — try candidates in heuristic / seeded order!
-    if !nat_vars.0.is_empty()
+    if !nat_vars.is_empty()
         && idx_env.nat_rec_n.is_some()
         && idx_env.nat_zero_n.is_some()
         && idx_env.nat_succ_n.is_some()
@@ -2947,16 +2899,14 @@ fn try_cases_and_induction<'a>(
         // Order candidates: prefer variables appearing in recursive (first-arg) position of `Nat.*`
         // applications, with deterministic seeded tie-breaking.
         let mut scored = guard(Vec::new(), env.alloc());
-        for (pos, &(fv_id, fv_expr, ind_ty)) in nat_vars.0.as_slice().iter().enumerate() {
+        for (pos, &(fv_id, fv_expr, ind_ty)) in nat_vars.as_slice().iter().enumerate() {
             let rec_score = score_nat_induction_var(env, goal, fv_id);
             let tie = tie_break(state.config.seed, pos.widen_to::<u64>() ^ 0x1D0C_7104);
-            with alloc = scored.1 {
-                scored.0.push((rec_score, tie, pos, fv_id, fv_expr, ind_ty));
-            }
+            scored.push((rec_score, tie, pos, fv_id, fv_expr, ind_ty));
         }
-        scored.0.as_mut_slice().sort_unstable_by_key(|&(score, tie, pos, _, _, _)| (score, tie, pos));
+        scored.get_mut().as_mut_slice().sort_unstable_by_key(|&(score, tie, pos, _, _, _)| (score, tie, pos));
 
-        for &(_, _, _, fv_id, fv_expr, nat_ty) in scored.0.as_slice() {
+        for &(_, _, _, fv_id, fv_expr, nat_ty) in scored.as_slice() {
             state.tick()?;
             // First try direct induction on `fv_id`.
             if let Some(pf) = try_nat_induction(
@@ -2966,7 +2916,7 @@ fn try_cases_and_induction<'a>(
             }
             // If direct induction failed and there are other `Nat` variables in `ctx`, try
             // generalizing one other `Nat` variable so the IH is universally quantified!
-            for &(_, _, _, other_id, other_expr, other_ty) in scored.0.as_slice() {
+            for &(_, _, _, other_id, other_expr, other_ty) in scored.as_slice() {
                 if other_id == fv_id {
                     continue;
                 }
@@ -3001,18 +2951,20 @@ fn try_cases_and_induction<'a>(
 fn score_nat_induction_var(env: &KernelEnv<'_>, goal: ExprId, fv_id: u32) -> u32 {
     let mut subs = guard(Vec::new(), env.alloc());
     with alloc = env.alloc() {
-        collect_subterms(env, goal, &mut subs.0, 0);
+        collect_subterms(env, goal, subs.get_mut(), 0);
     }
     let mut last_arg_hits = 0u32;
     let mut first_arg_hits = 0u32;
-    for &s in subs.0.as_slice() {
+    for &s in subs.as_slice() {
         let (head, args_storage) = env.unpack_app_spine(s);
-        let args = &args_storage.0;
+        let args = args_storage.get();
         let Expr::Const { name, .. } = env.expr(head) else { continue };
-        if matches!(env.decl_kind(name), Some(DeclKind::Def { is_theorem: false })) && !args.is_empty() {
-            if matches!(env.expr(args[args.len() - 1]), Expr::FVar { id, .. } if id == fv_id) {
+        if matches!(env.decl_kind(name), Some(DeclKind::Def { is_theorem: false })) {
+            let Some((&first, rest)) = args.as_slice().split_first() else { continue };
+            let last = rest.last().copied().unwrap_or(first);
+            if matches!(env.expr(last), Expr::FVar { id, .. } if id == fv_id) {
                 last_arg_hits = last_arg_hits.saturating_add(1);
-            } else if matches!(env.expr(args[0]), Expr::FVar { id, .. } if id == fv_id) {
+            } else if matches!(env.expr(first), Expr::FVar { id, .. } if id == fv_id) {
                 first_arg_hits = first_arg_hits.saturating_add(1);
             }
         }
@@ -3051,11 +3003,9 @@ fn try_finite_enum_cases<'a>(
     let motive = env.mk_lam(ind_ty, abs);
 
     let mut rec_args = guard(Vec::new(), env.alloc());
-    with alloc = rec_args.1 {
-        rec_args.0.push(motive);
-    }
+    rec_args.push(motive);
 
-    for &ctor_n in ctors_copy.0.as_slice() {
+    for &ctor_n in ctors_copy.as_slice() {
         let ctor_e = env.mk_const(ctor_n, &[]);
         let case_goal_raw = env.instantiate(abs, ctor_e).map_err(StepAbort::Kernel)?;
         let case_goal = env.whnf(case_goal_raw).unwrap_or(case_goal_raw);
@@ -3066,14 +3016,10 @@ fn try_finite_enum_cases<'a>(
         else {
             return Ok(None);
         };
-        with alloc = rec_args.1 {
-            rec_args.0.push(case_pf);
-        }
+        rec_args.push(case_pf);
     }
 
-    with alloc = rec_args.1 {
-        rec_args.0.push(fv_expr);
-    }
+    rec_args.push(fv_expr);
     let rec_lps = env.decl_level_params(rec_n);
     let rec_c = if rec_lps.len() == 1 {
         env.mk_const(rec_n, &[g_sort])
@@ -3082,7 +3028,7 @@ fn try_finite_enum_cases<'a>(
     } else {
         return Ok(None);
     };
-    let pf = env.mk_apps(rec_c, rec_args.0.as_slice());
+    let pf = env.mk_apps(rec_c, rec_args.as_slice());
     if verify_proof_term(env, pf, goal).unwrap_or(false) {
         state.record(ProofStep::Cases(ind_n));
         return Ok(Some(pf));
@@ -3121,9 +3067,9 @@ fn try_nat_induction<'a>(
     };
 
     // Inductive step: `∀ (k : Nat) (ih : motive k), motive (Nat.succ k)`
-    let (k_id, k_fv) = env.mk_fresh_fvar(nat_ty);
+    let (k_id, k_fv) = env.try_mk_fresh_fvar(nat_ty).map_err(StepAbort::Kernel)?;
     let ih_ty = env.instantiate(abs, k_fv).map_err(StepAbort::Kernel)?;
-    let (ih_id, ih_fv) = env.mk_fresh_fvar(ih_ty);
+    let (ih_id, ih_fv) = env.try_mk_fresh_fvar(ih_ty).map_err(StepAbort::Kernel)?;
     let succ_k = env.mk_app(succ_c, k_fv);
     let step_goal = env.instantiate(abs, succ_k).map_err(StepAbort::Kernel)?;
 
@@ -3221,7 +3167,7 @@ mod tests {
             ty: prop,
             ctors: &[true_intro_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: true_intro_n,
             ind_name: true_n,
@@ -3231,7 +3177,7 @@ mod tests {
             level_params: &[],
             ty: true_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- False, False.rec ---
         let false_n = env.intern_name("False");
@@ -3244,8 +3190,8 @@ mod tests {
             ty: prop,
             ctors: &[],
         })
-        .unwrap();
-        let false_motive_ty = env.mk_arrow(false_c, sort_u).unwrap();
+        .expect("check fixture declaration");
+        let false_motive_ty = env.mk_arrow(false_c, sort_u).expect("construct arrow type");
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
         let b2 = env.mk_bvar(2);
@@ -3265,12 +3211,12 @@ mod tests {
             ty: false_rec_ty,
             rules: &[],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- Not : Prop → Prop := fun p => p → False ---
         let not_n = env.intern_name("Not");
-        let not_ty = env.mk_arrow(prop, prop).unwrap();
-        let p_to_false = env.mk_arrow(b0, false_c).unwrap();
+        let not_ty = env.mk_arrow(prop, prop).expect("construct arrow type");
+        let p_to_false = env.mk_arrow(b0, false_c).expect("construct arrow type");
         let not_val = env.mk_lam(prop, p_to_false);
         env.check_decl(Decl::Def {
             name: not_n,
@@ -3279,7 +3225,7 @@ mod tests {
             value: not_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- And : Prop → Prop → Prop ---
         let and_n = env.intern_name("And");
@@ -3289,8 +3235,8 @@ mod tests {
         let and_rec_n = env.intern_name("And.rec");
         let and_c = env.mk_const(and_n, &[]);
         let p_p_p = {
-            let p_p = env.mk_arrow(prop, prop).unwrap();
-            env.mk_arrow(prop, p_p).unwrap()
+            let p_p = env.mk_arrow(prop, prop).expect("construct arrow type");
+            env.mk_arrow(prop, p_p).expect("construct arrow type")
         };
         env.check_decl(Decl::Inductive {
             name: and_n,
@@ -3299,7 +3245,7 @@ mod tests {
             ty: p_p_p,
             ctors: &[and_intro_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // And.intro : ∀ (a b : Prop), a → b → And a b
         let and_intro_ty = {
             let and_ab = env.mk_apps(and_c, &[b3, b2]);
@@ -3317,14 +3263,14 @@ mod tests {
             level_params: &[],
             ty: and_intro_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // And.rec.{u} : ∀ (a b : Prop) (motive : And a b → Sort u)
         //   (intro : ∀ (ha : a) (hb : b), motive (And.intro a b ha hb)) (t : And a b), motive t
         let and_intro_c = env.mk_const(and_intro_n, &[]);
         let and_rec_ty = {
             // Under (a=b1, b=b0): motive_ty = And a b → Sort u
             let and_ab_m = env.mk_apps(and_c, &[b1, b0]);
-            let motive_ty = env.mk_arrow(and_ab_m, sort_u).unwrap();
+            let motive_ty = env.mk_arrow(and_ab_m, sort_u).expect("construct arrow type");
             // Under (a=b2, b=b1, motive=b0):
             //   intro_ty = ∀ (ha : a [b2]) (hb : b [b2]), motive [b2] (And.intro a [b4] b [b3] ha [b1] hb [b0])
             let app_intro = env.mk_apps(and_intro_c, &[b4, b3, b1, b0]);
@@ -3343,7 +3289,7 @@ mod tests {
         // Rule for And.intro: λ a b motive intro ha hb => intro ha hb
         let and_rec_rhs = {
             let and_ab_m = env.mk_apps(and_c, &[b1, b0]);
-            let motive_ty = env.mk_arrow(and_ab_m, sort_u).unwrap();
+            let motive_ty = env.mk_arrow(and_ab_m, sort_u).expect("construct arrow type");
             let app_intro = env.mk_apps(and_intro_c, &[b4, b3, b1, b0]);
             let m_intro = env.mk_app(b2, app_intro);
             let intro_inner = env.mk_forall(b2, m_intro);
@@ -3368,7 +3314,7 @@ mod tests {
             ty: and_rec_ty,
             rules: &[RecRule { ctor_name: and_intro_n, nfields: 2, rhs: and_rec_rhs }],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // And.left / And.right via Proj!
         let and_left_ty = {
@@ -3391,7 +3337,7 @@ mod tests {
             value: and_left_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         let and_right_ty = {
             let and_ab = env.mk_apps(and_c, &[b1, b0]);
@@ -3413,7 +3359,7 @@ mod tests {
             value: and_right_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- Or : Prop → Prop → Prop ---
         let or_n = env.intern_name("Or");
@@ -3428,7 +3374,7 @@ mod tests {
             ty: p_p_p,
             ctors: &[or_inl_n, or_inr_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         let or_inl_ty = {
             let or_ab = env.mk_apps(or_c, &[b2, b1]);
             let t2 = env.mk_forall(b1, or_ab);
@@ -3450,7 +3396,7 @@ mod tests {
             level_params: &[],
             ty: or_inl_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: or_inr_n,
             ind_name: or_n,
@@ -3460,15 +3406,15 @@ mod tests {
             level_params: &[],
             ty: or_inr_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // Or.rec : ∀ (a b : Prop) (motive : Or a b → Prop)
         //   (inl : ∀ h : a, motive (Or.inl a b h)) (inr : ∀ h : b, motive (Or.inr a b h))
         //   (t : Or a b), motive t
         let or_inl_c = env.mk_const(or_inl_n, &[]);
         let or_inr_c = env.mk_const(or_inr_n, &[]);
-        let or_rec_ty = {
+        let (or_rec_ty, inl_rhs, inr_rhs) = {
             let or_ab_m = env.mk_apps(or_c, &[b1, b0]);
-            let motive_ty = env.mk_arrow(or_ab_m, prop).unwrap();
+            let motive_ty = env.mk_arrow(or_ab_m, prop).expect("construct arrow type");
             // inl under (a=b2, b=b1, motive=b0): ∀ (h : a [b2]), motive [b1] (Or.inl a [b3] b [b2] h [b0])
             let inl_app = env.mk_apps(or_inl_c, &[b3, b2, b0]);
             let m_inl = env.mk_app(b1, inl_app);
@@ -3485,7 +3431,19 @@ mod tests {
             let s3 = env.mk_forall(inl_ty, s4);
             let s2 = env.mk_forall(motive_ty, s3);
             let s1 = env.mk_forall(prop, s2);
-            env.mk_forall(prop, s1)
+            let ty = env.mk_forall(prop, s1);
+
+            // λ a b motive inl inr h => inl h (or inr h)
+            let mut rule = |field_ty, minor| {
+                let body = env.mk_app(minor, b0);
+                let field = env.mk_lam(field_ty, body);
+                let right = env.mk_lam(inr_ty, field);
+                let left = env.mk_lam(inl_ty, right);
+                let motive = env.mk_lam(motive_ty, left);
+                let b = env.mk_lam(prop, motive);
+                env.mk_lam(prop, b)
+            };
+            (ty, rule(b4, b2), rule(b3, b1))
         };
         env.check_decl(Decl::Recursor {
             name: or_rec_n,
@@ -3496,9 +3454,12 @@ mod tests {
             num_minors: 2,
             level_params: &[],
             ty: or_rec_ty,
-            rules: &[],
+            rules: &[
+                RecRule { ctor_name: or_inl_n, nfields: 1, rhs: inl_rhs },
+                RecRule { ctor_name: or_inr_n, nfields: 1, rhs: inr_rhs },
+            ],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- Exists.{u} : ∀ (α : Sort u), (α → Prop) → Prop ---
         let ex_n = env.intern_name("Exists");
@@ -3506,7 +3467,7 @@ mod tests {
         let ex_rec_n = env.intern_name("Exists.rec");
         let ex_u = env.mk_const(ex_n, &[u_lvl]);
         let ex_ty = {
-            let pred_ty = env.mk_arrow(b0, prop).unwrap();
+            let pred_ty = env.mk_arrow(b0, prop).expect("construct arrow type");
             let inner = env.mk_forall(pred_ty, prop);
             env.mk_forall(sort_u, inner)
         };
@@ -3517,10 +3478,10 @@ mod tests {
             ty: ex_ty,
             ctors: &[ex_intro_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // Exists.intro.{u} : ∀ (α : Sort u) (p : α → Prop) (w : α) (h : p w), Exists.{u} α p
         let ex_intro_ty = {
-            let pred_ty = env.mk_arrow(b0, prop).unwrap();
+            let pred_ty = env.mk_arrow(b0, prop).expect("construct arrow type");
             // Under (α=b2, p=b1, w=b0): h_ty = p w
             let pw = env.mk_app(b1, b0);
             let ex_ap = env.mk_apps(ex_u, &[b3, b2]);
@@ -3538,14 +3499,14 @@ mod tests {
             level_params: &[u_name],
             ty: ex_intro_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         // Exists.rec.{u} : ∀ (α : Sort u) (p : α → Prop) (motive : Exists α p → Prop)
         //   (intro : ∀ (w : α) (h : p w), motive (Exists.intro α p w h)) (t : Exists α p), motive t
         let ex_intro_u = env.mk_const(ex_intro_n, &[u_lvl]);
-        let ex_rec_ty = {
-            let pred_ty = env.mk_arrow(b0, prop).unwrap();
+        let (ex_rec_ty, ex_rhs) = {
+            let pred_ty = env.mk_arrow(b0, prop).expect("construct arrow type");
             let ex_ap_m = env.mk_apps(ex_u, &[b1, b0]);
-            let motive_ty = env.mk_arrow(ex_ap_m, prop).unwrap();
+            let motive_ty = env.mk_arrow(ex_ap_m, prop).expect("construct arrow type");
             // Under (α=b2, p=b1, motive=b0):
             //   ∀ (w : α [b2]) (h : p [b2] w [b0]), motive [b2] (Exists.intro α [b4] p [b3] w [b1] h [b0])
             let pw = env.mk_app(b2, b0);
@@ -3559,7 +3520,17 @@ mod tests {
             let s3 = env.mk_forall(intro_ty, t_ty);
             let s2 = env.mk_forall(motive_ty, s3);
             let s1 = env.mk_forall(pred_ty, s2);
-            env.mk_forall(sort_u, s1)
+            let ty = env.mk_forall(sort_u, s1);
+
+            // λ α p motive intro w h => intro w h
+            let body = env.mk_apps(b2, &[b1, b0]);
+            let proof_ty = env.mk_app(b3, b0);
+            let proof = env.mk_lam(proof_ty, body);
+            let witness = env.mk_lam(b3, proof);
+            let intro = env.mk_lam(intro_ty, witness);
+            let motive = env.mk_lam(motive_ty, intro);
+            let pred = env.mk_lam(pred_ty, motive);
+            (ty, env.mk_lam(sort_u, pred))
         };
         env.check_decl(Decl::Recursor {
             name: ex_rec_n,
@@ -3570,9 +3541,9 @@ mod tests {
             num_minors: 1,
             level_params: &[u_name],
             ty: ex_rec_ty,
-            rules: &[],
+            rules: &[RecRule { ctor_name: ex_intro_n, nfields: 2, rhs: ex_rhs }],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- Eq.{u}, Eq.refl.{u}, Eq.rec.{v, u} ---
         let eq_n = env.intern_name("Eq");
@@ -3590,7 +3561,7 @@ mod tests {
             ty: eq_ty,
             ctors: &[eq_refl_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         let eq_u = env.mk_const(eq_n, &[u_lvl]);
         let eq_refl_ty = {
             let eq_aa = env.mk_apps(eq_u, &[b1, b0, b0]);
@@ -3606,7 +3577,7 @@ mod tests {
             level_params: &[u_name],
             ty: eq_refl_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         let eq_refl_u = env.mk_const(eq_refl_n, &[u_lvl]);
         let eq_a_x = env.mk_apps(eq_u, &[b2, b1, b0]);
         let eq_motive_inner = env.mk_forall(eq_a_x, sort_v);
@@ -3640,7 +3611,7 @@ mod tests {
             ty: eq_rec_ty,
             rules: &[RecRule { ctor_name: eq_refl_n, nfields: 0, rhs: eq_rec_rhs }],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- Bool, Bool.false, Bool.true, Bool.rec, Bool.not, Bool.and, Bool.or ---
         let bool_n = env.intern_name("Bool");
@@ -3657,7 +3628,7 @@ mod tests {
             ty: type0,
             ctors: &[bf_n, bt_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: bf_n,
             ind_name: bool_n,
@@ -3667,7 +3638,7 @@ mod tests {
             level_params: &[],
             ty: bool_c,
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: bt_n,
             ind_name: bool_n,
@@ -3677,8 +3648,8 @@ mod tests {
             level_params: &[],
             ty: bool_c,
         })
-        .unwrap();
-        let bm_ty = env.mk_arrow(bool_c, sort_u).unwrap();
+        .expect("check fixture declaration");
+        let bm_ty = env.mk_arrow(bool_c, sort_u).expect("construct arrow type");
         let bf_case = env.mk_app(b0, bf_c);
         let bt_case = env.mk_app(b1, bt_c);
         let b_ret = env.mk_app(b3, b0);
@@ -3712,14 +3683,14 @@ mod tests {
                 RecRule { ctor_name: bt_n, nfields: 0, rhs: bt_rhs },
             ],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Bool.not, Bool.and, Bool.or
         let lvl1 = env.mk_level_nat(1);
         let brec1 = env.mk_const(bool_rec_n, &[lvl1]);
         let const_bool = env.mk_lam(bool_c, bool_c);
         let bnot_n = env.intern_name("Bool.not");
-        let bnot_ty = env.mk_arrow(bool_c, bool_c).unwrap();
+        let bnot_ty = env.mk_arrow(bool_c, bool_c).expect("construct arrow type");
         let bnot_body = env.mk_apps(brec1, &[const_bool, bt_c, bf_c, b0]);
         let bnot_val = env.mk_lam(bool_c, bnot_body);
         env.check_decl(Decl::Def {
@@ -3729,12 +3700,12 @@ mod tests {
             value: bnot_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         let band_n = env.intern_name("Bool.and");
         let bb_b = {
-            let b_b = env.mk_arrow(bool_c, bool_c).unwrap();
-            env.mk_arrow(bool_c, b_b).unwrap()
+            let b_b = env.mk_arrow(bool_c, bool_c).expect("construct arrow type");
+            env.mk_arrow(bool_c, b_b).expect("construct arrow type")
         };
         // fun a b => Bool.rec (fun _ => Bool) false b a
         let band_body = env.mk_apps(brec1, &[const_bool, bf_c, b0, b1]);
@@ -3747,7 +3718,7 @@ mod tests {
             value: band_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         let bor_n = env.intern_name("Bool.or");
         // fun a b => Bool.rec (fun _ => Bool) b true a
@@ -3761,7 +3732,7 @@ mod tests {
             value: bor_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // --- Nat, Nat.zero, Nat.succ, Nat.rec, Nat.add ---
         let nat_n = env.intern_name("Nat");
@@ -3780,7 +3751,7 @@ mod tests {
             ty: type0,
             ctors: &[zero_n, succ_n],
         })
-        .unwrap();
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
             name: zero_n,
             ind_name: nat_n,
@@ -3790,8 +3761,8 @@ mod tests {
             level_params: &[],
             ty: nat_c,
         })
-        .unwrap();
-        let succ_ty = env.mk_arrow(nat_c, nat_c).unwrap();
+        .expect("check fixture declaration");
+        let succ_ty = env.mk_arrow(nat_c, nat_c).expect("construct arrow type");
         env.check_decl(Decl::Ctor {
             name: succ_n,
             ind_name: nat_n,
@@ -3801,9 +3772,9 @@ mod tests {
             level_params: &[],
             ty: succ_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
-        let nm_ty = env.mk_arrow(nat_c, sort_u).unwrap();
+        let nm_ty = env.mk_arrow(nat_c, sort_u).expect("construct arrow type");
         let nz_case = env.mk_app(b0, zero_c);
         let ns_case = {
             let m_n = env.mk_app(b2, b0);
@@ -3848,7 +3819,7 @@ mod tests {
                 RecRule { ctor_name: succ_n, nfields: 1, rhs: ns_rhs },
             ],
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Nat.add a b := Nat.rec.{1} (fun _ => Nat) a (fun _ acc => Nat.succ acc) b
         // Note: `add a 0 ≡ a`, `add a (succ b) ≡ succ (add a b)` definitionally!
@@ -3863,8 +3834,8 @@ mod tests {
         let add_l1 = env.mk_lam(nat_c, add_body);
         let add_val = env.mk_lam(nat_c, add_l1);
         let add_ty = {
-            let n_n = env.mk_arrow(nat_c, nat_c).unwrap();
-            env.mk_arrow(nat_c, n_n).unwrap()
+            let n_n = env.mk_arrow(nat_c, nat_c).expect("construct arrow type");
+            env.mk_arrow(nat_c, n_n).expect("construct arrow type")
         };
         env.check_decl(Decl::Def {
             name: add_n,
@@ -3873,14 +3844,14 @@ mod tests {
             value: add_val,
             is_theorem: false,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         env
     }
 
     fn mk_eq_nat(env: &mut KernelEnv<'static>, lhs: ExprId, rhs: ExprId) -> ExprId {
-        let eq_n = env.lookup_name("Eq").unwrap();
-        let nat_n = env.lookup_name("Nat").unwrap();
+        let eq_n = env.lookup_name("Eq").expect("fixture declares Eq");
+        let nat_n = env.lookup_name("Nat").expect("fixture declares Nat");
         let lvl1 = env.mk_level_nat(1);
         let eq_c = env.mk_const(eq_n, &[lvl1]);
         let nat_c = env.mk_const(nat_n, &[]);
@@ -3888,8 +3859,8 @@ mod tests {
     }
 
     fn mk_eq_bool(env: &mut KernelEnv<'static>, lhs: ExprId, rhs: ExprId) -> ExprId {
-        let eq_n = env.lookup_name("Eq").unwrap();
-        let bool_n = env.lookup_name("Bool").unwrap();
+        let eq_n = env.lookup_name("Eq").expect("fixture declares Eq");
+        let bool_n = env.lookup_name("Bool").expect("fixture declares Bool");
         let lvl1 = env.mk_level_nat(1);
         let eq_c = env.mk_const(eq_n, &[lvl1]);
         let bool_c = env.mk_const(bool_n, &[]);
@@ -3900,28 +3871,28 @@ mod tests {
     fn propositional_and_first_order_auto_prove() {
         let mut env = mk_std_env();
         let prop = env.mk_prop();
-        let and_c = env.mk_const(env.lookup_name("And").unwrap(), &[]);
-        let or_c = env.mk_const(env.lookup_name("Or").unwrap(), &[]);
+        let and_c = env.mk_const(env.lookup_name("And").expect("fixture declares And"), &[]);
+        let or_c = env.mk_const(env.lookup_name("Or").expect("fixture declares Or"), &[]);
         let lvl1 = env.mk_level_nat(1);
-        let ex_n = env.lookup_name("Exists").unwrap();
+        let ex_n = env.lookup_name("Exists").expect("fixture declares Exists");
         let ex_c = env.mk_const(ex_n, &[lvl1]);
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
 
         // 1. ∀ (P Q R : Prop), (P ∧ Q) → (Q → R) → (R ∨ P) ∧ Q
         let (p_id, p) = env.mk_fresh_fvar(prop);
         let (q_id, q) = env.mk_fresh_fvar(prop);
         let (r_id, r) = env.mk_fresh_fvar(prop);
         let p_and_q = env.mk_apps(and_c, &[p, q]);
-        let q_to_r = env.mk_arrow(q, r).unwrap();
+        let q_to_r = env.mk_arrow(q, r).expect("construct arrow type");
         let r_or_p = env.mk_apps(or_c, &[r, p]);
         let concl = env.mk_apps(and_c, &[r_or_p, q]);
-        let t1 = env.mk_arrow(q_to_r, concl).unwrap();
-        let t2 = env.mk_arrow(p_and_q, t1).unwrap();
-        let a_r = env.abstract_fvar(t2, r_id).unwrap();
+        let t1 = env.mk_arrow(q_to_r, concl).expect("construct arrow type");
+        let t2 = env.mk_arrow(p_and_q, t1).expect("construct arrow type");
+        let a_r = env.abstract_fvar(t2, r_id).expect("abstract fixture variable");
         let f_r = env.mk_forall(prop, a_r);
-        let a_q = env.abstract_fvar(f_r, q_id).unwrap();
+        let a_q = env.abstract_fvar(f_r, q_id).expect("abstract fixture variable");
         let f_q = env.mk_forall(prop, a_q);
-        let a_p = env.abstract_fvar(f_q, p_id).unwrap();
+        let a_p = env.abstract_fvar(f_q, p_id).expect("abstract fixture variable");
         let goal1 = env.mk_forall(prop, a_p);
 
         let res1 = auto_prove(&mut env, goal1, AutoConfig::default());
@@ -3932,10 +3903,10 @@ mod tests {
         let (q_id, q) = env.mk_fresh_fvar(prop);
         let p_or_q = env.mk_apps(or_c, &[p, q]);
         let q_or_p = env.mk_apps(or_c, &[q, p]);
-        let imp = env.mk_arrow(p_or_q, q_or_p).unwrap();
-        let a_q = env.abstract_fvar(imp, q_id).unwrap();
+        let imp = env.mk_arrow(p_or_q, q_or_p).expect("construct arrow type");
+        let a_q = env.abstract_fvar(imp, q_id).expect("abstract fixture variable");
         let f_q = env.mk_forall(prop, a_q);
-        let a_p = env.abstract_fvar(f_q, p_id).unwrap();
+        let a_p = env.abstract_fvar(f_q, p_id).expect("abstract fixture variable");
         let goal2 = env.mk_forall(prop, a_p);
 
         let res2 = auto_prove(&mut env, goal2, AutoConfig::default());
@@ -3944,7 +3915,7 @@ mod tests {
         // 3. Existential witness synthesis: ∃ n : Nat, n = n
         let (n_id, n) = env.mk_fresh_fvar(nat_c);
         let eq_nn = mk_eq_nat(&mut env, n, n);
-        let abs_n = env.abstract_fvar(eq_nn, n_id).unwrap();
+        let abs_n = env.abstract_fvar(eq_nn, n_id).expect("abstract fixture variable");
         let pred = env.mk_lam(nat_c, abs_n);
         let goal3 = env.mk_apps(ex_c, &[nat_c, pred]);
 
@@ -3955,13 +3926,13 @@ mod tests {
     #[test]
     fn congruence_closure_and_ctor_discrimination() {
         let mut env = mk_std_env();
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
-        let zero_c = env.mk_const(env.lookup_name("Nat.zero").unwrap(), &[]);
-        let succ_c = env.mk_const(env.lookup_name("Nat.succ").unwrap(), &[]);
-        let false_c = env.mk_const(env.lookup_name("False").unwrap(), &[]);
-        let nat_to_nat = env.mk_arrow(nat_c, nat_c).unwrap();
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
+        let zero_c = env.mk_const(env.lookup_name("Nat.zero").expect("fixture declares Nat.zero"), &[]);
+        let succ_c = env.mk_const(env.lookup_name("Nat.succ").expect("fixture declares Nat.succ"), &[]);
+        let false_c = env.mk_const(env.lookup_name("False").expect("fixture declares False"), &[]);
+        let nat_to_nat = env.mk_arrow(nat_c, nat_c).expect("construct arrow type");
         let prop = env.mk_prop();
-        let nat_to_prop = env.mk_arrow(nat_c, prop).unwrap();
+        let nat_to_prop = env.mk_arrow(nat_c, prop).expect("construct arrow type");
 
         // 1. Deep congruence + transitivity + symmetry:
         //    ∀ (f g : Nat → Nat) (a b c d : Nat),
@@ -3977,7 +3948,7 @@ mod tests {
         let eq_ab = mk_eq_nat(&mut env, a, b);
         let eq_cb = mk_eq_nat(&mut env, c, b);
         let eq_fg = {
-            let eq_n = env.lookup_name("Eq").unwrap();
+            let eq_n = env.lookup_name("Eq").expect("fixture declares Eq");
             let lvl1 = env.mk_level_nat(1);
             let eq_c = env.mk_const(eq_n, &[lvl1]);
             env.mk_apps(eq_c, &[nat_to_nat, f, g])
@@ -3989,12 +3960,12 @@ mod tests {
         let gd = env.mk_app(g, d);
         let concl = mk_eq_nat(&mut env, ffa, gd);
 
-        let mut g1 = env.mk_arrow(eq_gcd, concl).unwrap();
-        g1 = env.mk_arrow(eq_fg, g1).unwrap();
-        g1 = env.mk_arrow(eq_cb, g1).unwrap();
-        g1 = env.mk_arrow(eq_ab, g1).unwrap();
+        let mut g1 = env.mk_arrow(eq_gcd, concl).expect("construct arrow type");
+        g1 = env.mk_arrow(eq_fg, g1).expect("construct arrow type");
+        g1 = env.mk_arrow(eq_cb, g1).expect("construct arrow type");
+        g1 = env.mk_arrow(eq_ab, g1).expect("construct arrow type");
         for &(id, ty) in &[(d_id, nat_c), (c_id, nat_c), (b_id, nat_c), (a_id, nat_c), (g_id, nat_to_nat), (f_id, nat_to_nat)] {
-            let abs = env.abstract_fvar(g1, id).unwrap();
+            let abs = env.abstract_fvar(g1, id).expect("abstract fixture variable");
             g1 = env.mk_forall(ty, abs);
         }
 
@@ -4010,11 +3981,11 @@ mod tests {
         let pc = env.mk_app(p, c);
         let eq_ab = mk_eq_nat(&mut env, a, b);
         let eq_bc = mk_eq_nat(&mut env, b, c);
-        let mut g2 = env.mk_arrow(pa, pc).unwrap();
-        g2 = env.mk_arrow(eq_bc, g2).unwrap();
-        g2 = env.mk_arrow(eq_ab, g2).unwrap();
+        let mut g2 = env.mk_arrow(pa, pc).expect("construct arrow type");
+        g2 = env.mk_arrow(eq_bc, g2).expect("construct arrow type");
+        g2 = env.mk_arrow(eq_ab, g2).expect("construct arrow type");
         for &(id, ty) in &[(c_id, nat_c), (b_id, nat_c), (a_id, nat_c), (p_id, nat_to_prop)] {
-            let abs = env.abstract_fvar(g2, id).unwrap();
+            let abs = env.abstract_fvar(g2, id).expect("abstract fixture variable");
             g2 = env.mk_forall(ty, abs);
         }
         let res2 = auto_prove(&mut env, g2, AutoConfig::default());
@@ -4027,10 +3998,10 @@ mod tests {
         let sb = env.mk_app(succ_c, b);
         let eq_a0 = mk_eq_nat(&mut env, a, zero_c);
         let eq_asb = mk_eq_nat(&mut env, a, sb);
-        let mut g3 = env.mk_arrow(eq_asb, false_c).unwrap();
-        g3 = env.mk_arrow(eq_a0, g3).unwrap();
+        let mut g3 = env.mk_arrow(eq_asb, false_c).expect("construct arrow type");
+        g3 = env.mk_arrow(eq_a0, g3).expect("construct arrow type");
         for &(id, ty) in &[(b_id, nat_c), (a_id, nat_c)] {
-            let abs = env.abstract_fvar(g3, id).unwrap();
+            let abs = env.abstract_fvar(g3, id).expect("abstract fixture variable");
             g3 = env.mk_forall(ty, abs);
         }
         let res3 = auto_prove(&mut env, g3, AutoConfig::default());
@@ -4040,10 +4011,10 @@ mod tests {
     #[test]
     fn boolean_algebra_by_case_splitting() {
         let mut env = mk_std_env();
-        let bool_c = env.mk_const(env.lookup_name("Bool").unwrap(), &[]);
-        let bnot = env.mk_const(env.lookup_name("Bool.not").unwrap(), &[]);
-        let band = env.mk_const(env.lookup_name("Bool.and").unwrap(), &[]);
-        let bor = env.mk_const(env.lookup_name("Bool.or").unwrap(), &[]);
+        let bool_c = env.mk_const(env.lookup_name("Bool").expect("fixture declares Bool"), &[]);
+        let bnot = env.mk_const(env.lookup_name("Bool.not").expect("fixture declares Bool.not"), &[]);
+        let band = env.mk_const(env.lookup_name("Bool.and").expect("fixture declares Bool.and"), &[]);
+        let bor = env.mk_const(env.lookup_name("Bool.or").expect("fixture declares Bool.or"), &[]);
 
         // De Morgan: ∀ a b : Bool, not (and a b) = or (not a) (not b)
         let (a_id, a) = env.mk_fresh_fvar(bool_c);
@@ -4054,9 +4025,9 @@ mod tests {
         let nb = env.mk_app(bnot, b);
         let rhs = env.mk_apps(bor, &[na, nb]);
         let eq = mk_eq_bool(&mut env, lhs, rhs);
-        let abs_b = env.abstract_fvar(eq, b_id).unwrap();
+        let abs_b = env.abstract_fvar(eq, b_id).expect("abstract fixture variable");
         let f_b = env.mk_forall(bool_c, abs_b);
-        let abs_a = env.abstract_fvar(f_b, a_id).unwrap();
+        let abs_a = env.abstract_fvar(f_b, a_id).expect("abstract fixture variable");
         let goal = env.mk_forall(bool_c, abs_a);
 
         let name = env.intern_name("bool_demorgan");
@@ -4069,23 +4040,23 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("De Morgan on Bool should auto-prove");
-        assert!(vt.used_axioms.0.is_empty(), "proof must use zero axioms");
+        assert!(vt.used_axioms.is_empty(), "proof must use zero axioms");
         assert!(ap.fuel_used > 0);
     }
 
     #[test]
     fn peano_arithmetic_by_induction_and_rewriting() {
         let mut env = mk_std_env();
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
-        let zero_c = env.mk_const(env.lookup_name("Nat.zero").unwrap(), &[]);
-        let succ_c = env.mk_const(env.lookup_name("Nat.succ").unwrap(), &[]);
-        let add_c = env.mk_const(env.lookup_name("Nat.add").unwrap(), &[]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
+        let zero_c = env.mk_const(env.lookup_name("Nat.zero").expect("fixture declares Nat.zero"), &[]);
+        let succ_c = env.mk_const(env.lookup_name("Nat.succ").expect("fixture declares Nat.succ"), &[]);
+        let add_c = env.mk_const(env.lookup_name("Nat.add").expect("fixture declares Nat.add"), &[]);
 
         // Theorem 1: zero_add : ∀ n : Nat, Nat.add 0 n = n  (requires induction on n!)
         let (n_id, n) = env.mk_fresh_fvar(nat_c);
         let lhs = env.mk_apps(add_c, &[zero_c, n]);
         let eq = mk_eq_nat(&mut env, lhs, n);
-        let abs = env.abstract_fvar(eq, n_id).unwrap();
+        let abs = env.abstract_fvar(eq, n_id).expect("abstract fixture variable");
         let zero_add_ty = env.mk_forall(nat_c, abs);
         let zero_add_n = env.intern_name("Nat.zero_add");
         let (_, vt1) = auto_prove_and_register(
@@ -4097,7 +4068,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.zero_add should auto-prove by induction");
-        assert!(vt1.used_axioms.0.is_empty());
+        assert!(vt1.used_axioms.is_empty());
 
         // Theorem 2: succ_add : ∀ a b : Nat, Nat.add (succ a) b = succ (Nat.add a b)
         let (a_id, a) = env.mk_fresh_fvar(nat_c);
@@ -4107,9 +4078,9 @@ mod tests {
         let ab = env.mk_apps(add_c, &[a, b]);
         let rhs = env.mk_app(succ_c, ab);
         let eq = mk_eq_nat(&mut env, lhs, rhs);
-        let abs_b = env.abstract_fvar(eq, b_id).unwrap();
+        let abs_b = env.abstract_fvar(eq, b_id).expect("abstract fixture variable");
         let f_b = env.mk_forall(nat_c, abs_b);
-        let abs_a = env.abstract_fvar(f_b, a_id).unwrap();
+        let abs_a = env.abstract_fvar(f_b, a_id).expect("abstract fixture variable");
         let succ_add_ty = env.mk_forall(nat_c, abs_a);
         let succ_add_n = env.intern_name("Nat.succ_add");
         let (_, vt2) = auto_prove_and_register(
@@ -4121,7 +4092,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.succ_add should auto-prove by induction");
-        assert!(vt2.used_axioms.0.is_empty());
+        assert!(vt2.used_axioms.is_empty());
 
         // Theorem 3: add_comm : ∀ a b : Nat, Nat.add a b = Nat.add b a
         // Automatically combines induction + rewriting with registered `zero_add` & `succ_add` + CC!
@@ -4130,9 +4101,9 @@ mod tests {
         let ab = env.mk_apps(add_c, &[a, b]);
         let ba = env.mk_apps(add_c, &[b, a]);
         let eq = mk_eq_nat(&mut env, ab, ba);
-        let abs_b = env.abstract_fvar(eq, b_id).unwrap();
+        let abs_b = env.abstract_fvar(eq, b_id).expect("abstract fixture variable");
         let f_b = env.mk_forall(nat_c, abs_b);
-        let abs_a = env.abstract_fvar(f_b, a_id).unwrap();
+        let abs_a = env.abstract_fvar(f_b, a_id).expect("abstract fixture variable");
         let add_comm_ty = env.mk_forall(nat_c, abs_a);
         let add_comm_n = env.intern_name("Nat.add_comm");
         let (_, vt3) = auto_prove_and_register(
@@ -4144,7 +4115,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.add_comm should auto-prove by induction + lemma rewriting");
-        assert!(vt3.used_axioms.0.is_empty());
+        assert!(vt3.used_axioms.is_empty());
 
         // Theorem 4: add_assoc : ∀ a b c : Nat, add (add a b) c = add a (add b c)
         let (a_id, a) = env.mk_fresh_fvar(nat_c);
@@ -4157,7 +4128,7 @@ mod tests {
         let eq = mk_eq_nat(&mut env, ab_c, a_bc);
         let mut assoc_ty = eq;
         for &(id, ty) in &[(c_id, nat_c), (b_id, nat_c), (a_id, nat_c)] {
-            let abs = env.abstract_fvar(assoc_ty, id).unwrap();
+            let abs = env.abstract_fvar(assoc_ty, id).expect("abstract fixture variable");
             assoc_ty = env.mk_forall(ty, abs);
         }
         let add_assoc_n = env.intern_name("Nat.add_assoc");
@@ -4170,16 +4141,16 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.add_assoc should auto-prove by induction");
-        assert!(vt4.used_axioms.0.is_empty());
+        assert!(vt4.used_axioms.is_empty());
     }
 
     #[test]
     fn determinism_fuel_seed_portfolio_and_sorry_rejection() {
         let mut env = mk_std_env();
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
-        let zero_c = env.mk_const(env.lookup_name("Nat.zero").unwrap(), &[]);
-        let add_c = env.mk_const(env.lookup_name("Nat.add").unwrap(), &[]);
-        let false_c = env.mk_const(env.lookup_name("False").unwrap(), &[]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
+        let zero_c = env.mk_const(env.lookup_name("Nat.zero").expect("fixture declares Nat.zero"), &[]);
+        let add_c = env.mk_const(env.lookup_name("Nat.add").expect("fixture declares Nat.add"), &[]);
+        let false_c = env.mk_const(env.lookup_name("False").expect("fixture declares False"), &[]);
 
         // Register a rogue `sorryAx` axiom to confirm the auto-prover NEVER touches it!
         let sorry_n = env.intern_name("sorryAx");
@@ -4193,7 +4164,7 @@ mod tests {
             level_params: &[u_n],
             ty: sorry_ty,
         })
-        .unwrap();
+        .expect("check fixture declaration");
 
         // Unprovable goal `False` must fail even when `sorryAx` is in `env`!
         let fail_false = auto_prove(&mut env, false_c, AutoConfig::new(500, 42));
@@ -4203,15 +4174,17 @@ mod tests {
         let (n_id, n) = env.mk_fresh_fvar(nat_c);
         let lhs = env.mk_apps(add_c, &[zero_c, n]);
         let eq = mk_eq_nat(&mut env, lhs, n);
-        let abs = env.abstract_fvar(eq, n_id).unwrap();
+        let abs = env.abstract_fvar(eq, n_id).expect("abstract fixture variable");
         let goal = env.mk_forall(nat_c, abs);
 
         // 1. Tight fuel deterministically fails with `OutOfFuel`.
         let tight1 = auto_prove(&mut env, goal, AutoConfig::new(3, 77));
         let tight2 = auto_prove(&mut env, goal, AutoConfig::new(3, 77));
-        assert_eq!(tight1.failure().unwrap().reason, FailureReason::OutOfFuel);
-        assert_eq!(tight2.failure().unwrap().reason, FailureReason::OutOfFuel);
-        assert_eq!(tight1.failure().unwrap().fuel_used, tight2.failure().unwrap().fuel_used);
+        let fail1 = tight1.failure().expect("tight budget must fail");
+        let fail2 = tight2.failure().expect("tight budget must fail");
+        assert_eq!(fail1.reason, FailureReason::OutOfFuel);
+        assert_eq!(fail2.reason, FailureReason::OutOfFuel);
+        assert_eq!(fail1.fuel_used, fail2.fuel_used);
 
         // 2. Identical `(goal, fuel, seed)` yields bit-for-bit identical proof term, fuel_used, and trace!
         let r1 = auto_prove(&mut env, goal, AutoConfig::new(2_000, 12345));
@@ -4221,22 +4194,24 @@ mod tests {
         assert_eq!(p1.proof, p2.proof);
         assert_eq!(p1.fuel_used, p2.fuel_used);
         assert_eq!(p1.tactic_steps, p2.tactic_steps);
-        assert_eq!(p1.trace.0.as_slice(), p2.trace.0.as_slice());
+        assert_eq!(p1.trace.as_slice(), p2.trace.as_slice());
 
         // 3. Portfolio mode deterministically proves and reports cumulative fuel.
         let port1 = auto_prove_portfolio(&mut env, goal, 4_000, 99, 4);
         let port2 = auto_prove_portfolio(&mut env, goal, 4_000, 99, 4);
         assert!(port1.is_proved());
-        assert_eq!(port1.proof().unwrap().proof, port2.proof().unwrap().proof);
-        assert_eq!(port1.proof().unwrap().fuel_used, port2.proof().unwrap().fuel_used);
+        let proof1 = port1.proof().expect("portfolio must prove the goal");
+        let proof2 = port2.proof().expect("portfolio must prove the goal again");
+        assert_eq!(proof1.proof, proof2.proof);
+        assert_eq!(proof1.fuel_used, proof2.fuel_used);
     }
 
     #[test]
     fn seed_controls_branch_order_and_backward_chaining_solves_chains() {
         let mut env = mk_std_env();
         let prop = env.mk_prop();
-        let or_c = env.mk_const(env.lookup_name("Or").unwrap(), &[]);
-        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
+        let or_c = env.mk_const(env.lookup_name("Or").expect("fixture declares Or"), &[]);
+        let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
 
         // 1. Seed sensitivity on `∀ (A B : Prop), A → B → A ∨ B`:
         //    canonical seed 0 picks `Or.inl`; exploring seeds 1..32 deterministically hits BOTH
@@ -4244,11 +4219,11 @@ mod tests {
         let (a_id, a) = env.mk_fresh_fvar(prop);
         let (b_id, b) = env.mk_fresh_fvar(prop);
         let a_or_b = env.mk_apps(or_c, &[a, b]);
-        let mut g_or = env.mk_arrow(b, a_or_b).unwrap();
-        g_or = env.mk_arrow(a, g_or).unwrap();
-        let abs_b = env.abstract_fvar(g_or, b_id).unwrap();
+        let mut g_or = env.mk_arrow(b, a_or_b).expect("construct arrow type");
+        g_or = env.mk_arrow(a, g_or).expect("construct arrow type");
+        let abs_b = env.abstract_fvar(g_or, b_id).expect("abstract fixture variable");
         let f_b = env.mk_forall(prop, abs_b);
-        let abs_a = env.abstract_fvar(f_b, a_id).unwrap();
+        let abs_a = env.abstract_fvar(f_b, a_id).expect("abstract fixture variable");
         let g_or = env.mk_forall(prop, abs_a);
 
         let mut saw_left = false;
@@ -4259,11 +4234,11 @@ mod tests {
             let p1 = r1.proof().expect("must prove");
             let p2 = r2.proof().expect("must prove");
             assert_eq!(p1.proof, p2.proof, "same seed must produce identical proof");
-            assert_eq!(p1.trace.0.as_slice(), p2.trace.0.as_slice());
-            if p1.trace.0.as_slice().contains(&ProofStep::OrLeft) {
+            assert_eq!(p1.trace.as_slice(), p2.trace.as_slice());
+            if p1.trace.as_slice().contains(&ProofStep::OrLeft) {
                 saw_left = true;
             }
-            if p1.trace.0.as_slice().contains(&ProofStep::OrRight) {
+            if p1.trace.as_slice().contains(&ProofStep::OrRight) {
                 saw_right = true;
             }
         }
@@ -4273,8 +4248,8 @@ mod tests {
         //    ∀ (R : Nat → Nat → Prop),
         //      (∀ x y z, R x y → R y z → R x z) →
         //      ∀ a b c d, R a b → R b c → R c d → R a d
-        let nat_to_prop = env.mk_arrow(nat_c, prop).unwrap();
-        let rel_ty = env.mk_arrow(nat_c, nat_to_prop).unwrap();
+        let nat_to_prop = env.mk_arrow(nat_c, prop).expect("construct arrow type");
+        let rel_ty = env.mk_arrow(nat_c, nat_to_prop).expect("construct arrow type");
         let (r_id, r) = env.mk_fresh_fvar(rel_ty);
         let (x_id, x) = env.mk_fresh_fvar(nat_c);
         let (y_id, y) = env.mk_fresh_fvar(nat_c);
@@ -4282,10 +4257,10 @@ mod tests {
         let rxy = env.mk_apps(r, &[x, y]);
         let ryz = env.mk_apps(r, &[y, z]);
         let rxz = env.mk_apps(r, &[x, z]);
-        let mut trans_ty = env.mk_arrow(ryz, rxz).unwrap();
-        trans_ty = env.mk_arrow(rxy, trans_ty).unwrap();
+        let mut trans_ty = env.mk_arrow(ryz, rxz).expect("construct arrow type");
+        trans_ty = env.mk_arrow(rxy, trans_ty).expect("construct arrow type");
         for &(id, ty) in &[(z_id, nat_c), (y_id, nat_c), (x_id, nat_c)] {
-            let abs = env.abstract_fvar(trans_ty, id).unwrap();
+            let abs = env.abstract_fvar(trans_ty, id).expect("abstract fixture variable");
             trans_ty = env.mk_forall(ty, abs);
         }
 
@@ -4297,15 +4272,15 @@ mod tests {
         let rbc = env.mk_apps(r, &[b, c]);
         let rcd = env.mk_apps(r, &[c, d]);
         let rad = env.mk_apps(r, &[a, d]);
-        let mut g_chain = env.mk_arrow(rcd, rad).unwrap();
-        g_chain = env.mk_arrow(rbc, g_chain).unwrap();
-        g_chain = env.mk_arrow(rab, g_chain).unwrap();
+        let mut g_chain = env.mk_arrow(rcd, rad).expect("construct arrow type");
+        g_chain = env.mk_arrow(rbc, g_chain).expect("construct arrow type");
+        g_chain = env.mk_arrow(rab, g_chain).expect("construct arrow type");
         for &(id, ty) in &[(d_id, nat_c), (c_id, nat_c), (b_id, nat_c), (a_id, nat_c)] {
-            let abs = env.abstract_fvar(g_chain, id).unwrap();
+            let abs = env.abstract_fvar(g_chain, id).expect("abstract fixture variable");
             g_chain = env.mk_forall(ty, abs);
         }
-        g_chain = env.mk_arrow(trans_ty, g_chain).unwrap();
-        let abs_r = env.abstract_fvar(g_chain, r_id).unwrap();
+        g_chain = env.mk_arrow(trans_ty, g_chain).expect("construct arrow type");
+        let abs_r = env.abstract_fvar(g_chain, r_id).expect("abstract fixture variable");
         g_chain = env.mk_forall(rel_ty, abs_r);
 
         let chain_res = auto_prove(&mut env, g_chain, AutoConfig::new(2_000, 0));

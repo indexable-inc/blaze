@@ -58,8 +58,8 @@ fn check_blazesmith_2024_valid(alloc: Alloc<'_>) -> Result<(), String> {
 
     for seed in 1u64..=32 {
         let (prog, _rec) = generate_from_seed(seed, &cfg);
-        if prog.seed != seed || prog.edition != EditionMode::Blaze202611 {
-            return Err(format!("BlazeSmith Blaze 2026.11 seed={seed} provenance mismatch"));
+        if prog.seed != seed || prog.edition != EditionMode::Rust2024 {
+            return Err(format!("BlazeSmith Rust 2024 seed={seed} provenance mismatch"));
         }
         if !zir_is_syntactically_valid_with(&prog.source, Extensions::NONE, alloc) {
             return Err(format!("BlazeSmith Rust 2024 seed={seed} failed ZIR syntax check"));
@@ -208,7 +208,7 @@ pub struct UnrelatedNoise {
         include_tests: false,
     };
     let leaves = extract_slices_from_crate(&files, &leaf_cfg, alloc);
-    if leaves.len() != 1 || leaves[0].target_fn != "pure_leaf" || leaves[0].depth != 0 {
+    if !matches!(leaves.as_slice(), [leaf] if leaf.target_fn == "pure_leaf" && leaf.depth == 0) {
         return Err(format!("expected 1 leaf slice `pure_leaf`, got {leaves:?}"));
     }
 
@@ -497,8 +497,44 @@ fn check_canary_export_valid(alloc: Alloc<'_>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn smith_full_selftest_suite() {
     let alloc = blaze_own::testing::heap().alloc();
-    run_all_selftests(alloc).expect("smith selftest suite passed");
+    must_ok(run_all_selftests(alloc), "smith selftest suite");
+}
+
+#[test]
+fn source_budget_skips_generated_files_and_rejects_archive_only_mirrors() {
+    let tmp = must_ok(blaze_script::TempDir::new("smith-inputs-"), "temporary source tree");
+    let root = tmp.path();
+    must_ok(std::fs::create_dir(root.join("target")), "target");
+    must_ok(std::fs::write(root.join("target/generated.rs"), "generated"), "generated");
+    must_ok(std::fs::write(root.join("mirror.crate"), "archive"), "mirror");
+    assert!(super::sources::read(root, 1).is_err());
+    must_ok(std::fs::write(root.join("z.rs"), "last"), "z.rs");
+    must_ok(std::fs::write(root.join("a.rs"), "first"), "a.rs");
+    #[cfg(unix)]
+    must_ok(std::os::unix::fs::symlink(root, root.join("0-loop")), "loop");
+    let files = must_ok(super::sources::read(root, 1), "bounded read");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.get("a.rs").map(String::as_str), Some("first"));
+}
+
+#[test]
+fn canary_export_is_idempotent() {
+    let tmp = must_ok(blaze_script::TempDir::new("smith-canary-"), "temporary canary");
+    let path = tmp.path().join("canary.rs");
+    let snippet = "#[test]\nfn unique_canary() {\n}\n";
+    assert!(must_ok(super::append_canary_to_file(&path, snippet), "publish"));
+    assert!(!must_ok(super::append_canary_to_file(&path, snippet), "repeat"));
+    assert_eq!(must_ok(std::fs::read_to_string(path), "read"), format!("\n{snippet}\n"));
 }

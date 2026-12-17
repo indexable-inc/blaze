@@ -82,16 +82,19 @@ impl<'a> WarmSlotIndex<'a> {
 
     pub fn row(symbol: [u8; 32], slot: u32, key: [u8; 32]) -> [u8; 68] {
         let mut row = [0; 68];
-        row[..32].copy_from_slice(&symbol);
-        row[32..36].copy_from_slice(&slot.to_le_bytes());
-        row[36..].copy_from_slice(&key);
+        let (name, rest) = row.split_at_mut(32);
+        let (number, digest) = rest.split_at_mut(4);
+        name.copy_from_slice(&symbol);
+        number.copy_from_slice(&slot.to_le_bytes());
+        digest.copy_from_slice(&key);
         row
     }
 
     pub fn lookup(self, symbol: &[u8; 32]) -> Option<(u32, [u8; 32])> {
-        let pos = self.0.binary_search_by(|row| row[..32].cmp(symbol)).ok()?;
-        let row = self.0.get(pos)?;
-        Some((u32::from_le_bytes(row[32..36].try_into().ok()?), row[36..].try_into().ok()?))
+        let Ok(pos) = self.0.binary_search_by(|row| row.split_at(32).0.cmp(symbol)) else { return None };
+        let (_, rest) = self.0.get(pos)?.split_first_chunk::<32>()?;
+        let (slot, key) = rest.split_first_chunk::<4>()?;
+        Some((u32::from_le_bytes(*slot), *key.first_chunk::<32>()?))
     }
 
     /// The index records base keys only. Never infer optimized code from an index hit.
@@ -183,6 +186,7 @@ pub struct PlannedSlot {
 
 /// Error returned by [`plan_warm_launch`] when input slot manifests are malformed or allocation fails.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum WarmReuseError {
     DuplicatePrevSymbol { symbol_digest: [u8; 32] },
     DuplicateCurrentSymbol { symbol_digest: [u8; 32] },
@@ -445,7 +449,7 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
 
         let (bucket, tier, disposition) = match matched_prev {
             Some(p) if p.code_key == cur.code_key => match (p.tier, cur.desired_tier) {
-                (PlacedTier::Sota, _) if epoch_matches => {
+                (PlacedTier::Sota, PlacedTier::Fast | PlacedTier::Sota) if epoch_matches => {
                     (&mut carry_forward, PlacedTier::Sota, SlotDisposition::CarryForwardFromPrevImage)
                 }
                 (PlacedTier::Sota | PlacedTier::Fast, PlacedTier::Sota) => {
@@ -520,19 +524,14 @@ fn ensure_unique_current(sorted: &[CurrentSlotSpec]) -> Result<(), WarmReuseErro
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_some};
     use core::fmt;
     use std::collections::BTreeMap;
 
     use blaze_own::testing::{Counting, heap};
-    use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+    use crate::guarded::GuardedVec;
+    use blaze_own::{BrandedAlloc, LinearGuard};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
-
-    fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
-        match res {
-            Ok(v) => v,
-            Err(_) => panic!("{msg}"),
-        }
-    }
 
     use super::{
         CertMatch, CurrentSlotSpec, PlacedSlotRecord, PlacedTier, PlannedSlot, PrevWarmImage,
@@ -599,19 +598,19 @@ mod tests {
         current_slots: &[CurrentSlotSpec],
         current_identity: WarmImageIdentity,
     ) -> (
-        std::vec::Vec<PlannedSlot>,
-        std::vec::Vec<PlannedSlot>,
-        std::vec::Vec<PlannedSlot>,
+        GuardedVec<'static, PlannedSlot>,
+        GuardedVec<'static, PlannedSlot>,
+        GuardedVec<'static, PlannedSlot>,
     ) {
         let epoch_matches = prev.identity.sota_tier_epoch == current_identity.sota_tier_epoch;
         let prev_map: BTreeMap<[u8; 32], PlacedSlotRecord> =
             prev.slots.iter().copied().map(|r| (r.symbol_digest, r)).collect();
-        let mut sorted_cur = current_slots.to_vec();
+        let mut sorted_cur = GuardedVec::from_iter(current_slots.iter().copied());
         sorted_cur.sort_by_key(|c| c.symbol_digest);
 
-        let mut carry = std::vec::Vec::new();
-        let mut recomp = std::vec::Vec::new();
-        let mut promo = std::vec::Vec::new();
+        let mut carry = GuardedVec::default();
+        let mut recomp = GuardedVec::default();
+        let mut promo = GuardedVec::default();
         for cur in sorted_cur {
             match prev_map.get(&cur.symbol_digest).copied() {
                 Some(p) if p.code_key == cur.code_key => match (p.tier, cur.desired_tier) {
@@ -646,7 +645,7 @@ mod tests {
                         disposition: SlotDisposition::PromoteToSota,
                     }),
                 },
-                _ => recomp.push(PlannedSlot {
+                Some(_) | None => recomp.push(PlannedSlot {
                     symbol_digest: cur.symbol_digest,
                     code_key: cur.code_key,
                     tier: cur.desired_tier,
@@ -661,7 +660,7 @@ mod tests {
         tape: &Tape,
         plant: WarmReusePlant,
     ) -> Result<(), Broken<WarmReuseBroken>> {
-        let n_slots = usize::try_from(tape.range(1..20, "n_slots")).expect("small");
+        let n_slots = must_ok(usize::try_from(tape.range(1..20, "n_slots")), "small");
         let abi_same = tape.below(4, "abi_same") != 0;
         let pgo_same = tape.below(3, "pgo_same") != 0;
         let epoch_same = tape.below(3, "epoch_same") != 0;
@@ -695,10 +694,10 @@ mod tests {
             },
         };
 
-        let mut prev_slots = std::vec::Vec::with_capacity(n_slots);
-        let mut cur_slots = std::vec::Vec::with_capacity(n_slots);
+        let mut prev_slots = GuardedVec::with_capacity_in(n_slots, blaze_own::testing::heap().alloc());
+        let mut cur_slots = GuardedVec::with_capacity_in(n_slots, blaze_own::testing::heap().alloc());
         for i in 0..n_slots {
-            let idx = u32::try_from(i).expect("small");
+            let idx = must_ok(u32::try_from(i), "small");
             let sym = digest_u32(0xAA, idx);
             let old_key = digest_u32(0xBB, idx);
             let prev_tier = if all_fast_prev || tape.coin("prev_fast") {
@@ -732,14 +731,13 @@ mod tests {
 
         let prev = PrevWarmImage { identity: prev_identity, slots: &prev_slots };
         let counting = Counting::new(heap().alloc());
-        let outcome = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let outcome = BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch_planted(Some(prev), cert, &cur_slots, cur_identity, &alloc, plant),
+                    plan_warm_launch_planted(Some(prev), cert, &cur_slots, cur_identity, alloc, plant),
                     "plan_warm_launch",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
 
             // 1. Incompatible ABI MUST yield ColdBuild.
@@ -758,7 +756,11 @@ mod tests {
                         skip_sota_cas_rescan: true,
                         skip_image_rewrite: true,
                     } => return Ok(()),
-                    _ => return Err(Broken::Oracle(WarmReuseBroken::ExpectedDirectMmapOnMatchingToday)),
+                    WarmLaunchAction::DirectMmap { .. }
+                    | WarmLaunchAction::ColdBuild
+                    | WarmLaunchAction::PatchImage { .. } => {
+                        return Err(Broken::Oracle(WarmReuseBroken::ExpectedDirectMmapOnMatchingToday));
+                    }
                 }
             }
 
@@ -798,12 +800,12 @@ mod tests {
                         cert,
                         &cur_rev,
                         cur_identity,
-                        &alloc,
+                        alloc,
                         plant,
                     ),
                     "rev plan",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             let WarmLaunchAction::PatchImage {
                 carry_forward: cf2,
@@ -859,14 +861,13 @@ mod tests {
         assert!(prev_zero_sota.sota_slot_count() == 0);
 
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev_zero_sota), CertMatch::Today, &[], id, &alloc),
+                    plan_warm_launch(Some(prev_zero_sota), CertMatch::Today, &[], id, alloc),
                     "zero sota direct mmap",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(matches!(
                 plan.action,
@@ -894,14 +895,13 @@ mod tests {
         assert!(prev_with_sota.sota_slot_count() == 1);
 
         let counting_b = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting_b, brand);
+        BrandedAlloc::scope(&counting_b, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev_with_sota), CertMatch::Today, &[], id, &alloc),
+                    plan_warm_launch(Some(prev_with_sota), CertMatch::Today, &[], id, alloc),
                     "nonzero sota direct mmap",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(matches!(
                 plan.action,
@@ -919,16 +919,16 @@ mod tests {
     #[test]
     fn sparse_index_only_proves_baseline_keys() {
         use super::WarmSlotIndex;
-        let mut rows: std::vec::Vec<_> = (0..4096u32)
+        let mut rows: GuardedVec<'static, _> = (0..4096u32)
             .map(|i| WarmSlotIndex::row(digest_u32(1, i), i, digest_u32(2, i)))
             .collect();
         rows.sort_unstable();
         let bytes = rows.as_slice().as_flattened();
         assert!(WarmSlotIndex::read(&bytes[1..]).is_none());
-        let index = WarmSlotIndex::read(bytes).expect("complete rows");
+        let index = must_some(WarmSlotIndex::read(bytes), "complete rows");
         let edited = digest_u32(1, 2049);
         assert_eq!(index.lookup(&edited), Some((2049, digest_u32(2, 2049))));
-        let row = index.baseline(edited).expect("indexed");
+        let row = must_some(index.baseline(edited), "indexed");
         assert_eq!(row.code_key, digest_u32(2, 2049));
         assert!(row.tier == PlacedTier::Fast && !row.sota_scanned);
         assert!(index.baseline(digest_u32(1, 4096)).is_none());
@@ -941,8 +941,8 @@ mod tests {
             pgo_digest: digest_u32(2, 7),
             sota_tier_epoch: 9,
         };
-        let mut prev_slots = std::vec::Vec::with_capacity(500);
-        let mut cur_slots = std::vec::Vec::with_capacity(500);
+        let mut prev_slots = GuardedVec::with_capacity_in(500, blaze_own::testing::heap().alloc());
+        let mut cur_slots = GuardedVec::with_capacity_in(500, blaze_own::testing::heap().alloc());
         for i in 0..500u32 {
             let sym = digest_u32(0x10, i);
             let key = digest_u32(0x20, i);
@@ -963,14 +963,13 @@ mod tests {
 
         let prev = PrevWarmImage { identity: id, slots: &prev_slots };
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev), CertMatch::Other, &cur_slots, id, &alloc),
+                    plan_warm_launch(Some(prev), CertMatch::Other, &cur_slots, id, alloc),
                     "1/500 edit patch",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(plan.carry_forward_count() == 499);
             assert!(plan.recompile_count() == 1);
@@ -1050,14 +1049,13 @@ mod tests {
 
         let prev = PrevWarmImage { identity: old_id, slots: &prev_slots };
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev), CertMatch::Today, &cur_slots, new_id, &alloc),
+                    plan_warm_launch(Some(prev), CertMatch::Today, &cur_slots, new_id, alloc),
                     "fresh blzpgo patch",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(plan.carry_forward_count() == 2);
             assert!(plan.recompile_count() == 0);
@@ -1086,12 +1084,11 @@ mod tests {
             sota_tier_epoch: 1,
         };
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             // None -> ColdBuild.
             let cold = LinearGuard::new(
-                must_ok(plan_warm_launch(None, CertMatch::Today, &[], id, &alloc), "cold"),
-                |p| p.free(&alloc),
+                must_ok(plan_warm_launch(None, CertMatch::Today, &[], id, alloc), "cold"),
+                |p| p.free(alloc),
             );
             assert!(cold.is_cold_build());
 
@@ -1110,9 +1107,9 @@ mod tests {
                     desired_tier: PlacedTier::Fast,
                 },
             ];
-            match plan_warm_launch(Some(prev), CertMatch::Other, &cur_dups, id, &alloc) {
+            match plan_warm_launch(Some(prev), CertMatch::Other, &cur_dups, id, alloc) {
                 Ok(plan) => {
-                    plan.free(&alloc);
+                    plan.free(alloc);
                     panic!("expected DuplicateCurrentSymbol error");
                 }
                 Err(err) => {

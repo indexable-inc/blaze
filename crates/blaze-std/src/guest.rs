@@ -62,7 +62,10 @@ impl fmt::Display for WireError {
             Refusal::NoSuchCode(code) => {
                 write!(f, "bstd hosted: the host's `{}` answered code {code}, which wire {} does not have", self.entry, wire::VERSION)
             }
-            refusal => write!(f, "bstd hosted: the host's `{}` refused: {}", self.entry, refusal.says()),
+            Refusal::Unknown | Refusal::OutOfRange | Refusal::Refused | Refusal::Failed
+            | Refusal::End | Refusal::BadBytes | Refusal::TooSmall => {
+                write!(f, "bstd hosted: the host's `{}` refused: {}", self.entry, self.refusal.says())
+            }
         }
     }
 }
@@ -72,13 +75,13 @@ impl core::error::Error for WireError {}
 /// Why a hosted start did not run `main`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StartError {
-    /// The table pointer is null.
+    /// The table pointer is null or misaligned.
     NoTable,
     /// The table is of another wire version.
     Version { found: u32 },
     /// The table is smaller than this version's.
     Size { found: u32 },
-    /// The exchange is null or smaller than [`EXCHANGE_LEAST`].
+    /// The exchange is null, smaller than [`EXCHANGE_LEAST`], or too large for a slice.
     Exchange { len: usize },
     /// An argument is not UTF-8.
     ArgNotUtf8 { index: u64 },
@@ -397,7 +400,7 @@ fn arg_of(table: &HostTable, index: u64) -> Result<Option<String>, StartError> {
 /// Whether the run grants the parameter `name` of kind `kind`.
 pub(crate) fn grant_of(table: &HostTable, kind: &str, name: &str) -> Result<(), WireError> {
     let (kind, name) = (kind.as_bytes(), name.as_bytes());
-    if kind.len() + name.len() > table.exchange_len {
+    if kind.len() > table.exchange_len || name.len() > table.exchange_len - kind.len() {
         return Err(WireError { entry: "grant", refusal: Refusal::TooSmall });
     }
     // SAFETY: both fit in the exchange, checked above; the entry as in `flush`.
@@ -473,10 +476,12 @@ impl Guest {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.table.exchange, bytes.len());
             let answer = (self.table.effect)(self.table.host, 0, bytes.len(), budget);
             match Refusal::of(answer) {
-                Ok(len) if len <= self.table.exchange_len as u64 => {
-                    Ok(codec::done(core::slice::from_raw_parts(self.table.exchange, len as usize)))
-                }
-                Ok(_) => Err(Refusal::TooSmall),
+                Ok(len) => match usize::try_from(len) {
+                    Ok(n) if n <= self.table.exchange_len => {
+                        Ok(codec::done(core::slice::from_raw_parts(self.table.exchange, n)))
+                    }
+                    Ok(_) | Err(_) => Err(Refusal::TooSmall),
+                },
                 Err(refusal) => Err(refusal),
             }
         };
@@ -520,6 +525,7 @@ pub(crate) mod codec {
 
     use blaze_cbor::Reader;
     use blaze_core::{Done, Effect, FileName, IoError, RANDOM_MOST, Tag};
+    use crate::int::Int;
 
     pub const TIMER: u64 = 1;
     pub const RANDOM: u64 = 2;
@@ -561,7 +567,7 @@ pub(crate) mod codec {
             Effect::Random { len, tag } => {
                 blaze_cbor::array(out, 2);
                 blaze_cbor::uint(out, RANDOM);
-                blaze_cbor::uint(out, *len as u64);
+                blaze_cbor::uint(out, (*len).widen_to::<u64>());
                 Some((*tag, 0))
             }
             Effect::ReadAll { file, tag } => named(out, READ_ALL, &[file], None, *tag),
@@ -570,13 +576,74 @@ pub(crate) mod codec {
             Effect::Remove { file, tag } => named(out, REMOVE, &[file], None, *tag),
             Effect::Rename { from, to, tag } => named(out, RENAME, &[from, to], None, *tag),
             Effect::MakeDir { dir, tag } => named(out, MAKE_DIR, &[dir], None, *tag),
-            _ => None,
+            Effect::Read { .. }
+            | Effect::ReadInto { .. }
+            | Effect::ReadMany { .. }
+            | Effect::WriteFrom { .. }
+            | Effect::ReadLink { .. }
+            | Effect::Sync { .. }
+            | Effect::Barrier { .. }
+            | Effect::WriteBack { .. }
+            | Effect::SyncDir { .. }
+            | Effect::Truncate { .. }
+            | Effect::WriteUnsynced { .. }
+            | Effect::List { .. }
+            | Effect::WriteAt { .. }
+            | Effect::RenameUnsynced { .. }
+            | Effect::Mode { .. }
+            | Effect::Seal { .. }
+            | Effect::Private { .. }
+            | Effect::Times { .. }
+            | Effect::Clone { .. }
+            | Effect::CopyData { .. }
+            | Effect::Prewarm { .. }
+            | Effect::Link { .. }
+            | Effect::Stat { .. }
+            | Effect::Lstat { .. }
+            | Effect::Lock { .. }
+            | Effect::Unlock { .. }
+            | Effect::Watch { .. }
+            | Effect::Journal { .. }
+            | Effect::Unwatch { .. }
+            | Effect::Stamp { .. }
+            | Effect::Entries { .. }
+            | Effect::Flush { .. }
+            | Effect::Map { .. }
+            | Effect::MapWrite { .. }
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. }
+            | Effect::Listen { .. }
+            | Effect::Unlisten { .. }
+            | Effect::Connect { .. }
+            | Effect::Recv { .. }
+            | Effect::Send { .. }
+            | Effect::Hangup { .. }
+            | Effect::Pressure { .. }
+            | Effect::Bind { .. }
+            | Effect::SendTo { .. }
+            | Effect::RecvFrom { .. }
+            | Effect::Unbind { .. }
+            | Effect::Resolve { .. }
+            | Effect::ReadStdin { .. }
+            | Effect::WriteOut { .. }
+            | Effect::Now { .. }
+            | Effect::Roots { .. }
+            | Effect::RemoveDir { .. }
+            | Effect::Ancestors { .. }
+            | Effect::Above { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. }
+            | Effect::Swap { .. }
+            | Effect::WriteMany { .. }
+            | Effect::TruncateExisting { .. }
+            | Effect::SyncExisting { .. } => None,
         }
     }
 
     /// A file effect: `[kind, name.., bytes?]`.
     fn named<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, kind: u64, names: &[&FileName], bytes: Option<&[u8]>, tag: Tag) -> Option<(Tag, u64)> {
-        blaze_cbor::array(out, 1 + names.len() as u64 + u64::from(bytes.is_some()));
+        blaze_cbor::array(out, 1 + names.len().widen_to::<u64>() + u64::from(bytes.is_some()));
         blaze_cbor::uint(out, kind);
         for name in names {
             blaze_cbor::text(out, name.as_str());
@@ -595,18 +662,9 @@ pub(crate) mod codec {
     impl Escaped {
         /// The effect, under `tag`.
         pub fn under(self, tag: Tag) -> Effect {
-            match self.0 {
-                Effect::Timer { after, .. } => Effect::Timer { after, tag },
-                Effect::Random { len, .. } => Effect::Random { len, tag },
-                Effect::ReadAll { file, .. } => Effect::ReadAll { file, tag },
-                Effect::Write { file, bytes, .. } => Effect::Write { file, bytes, tag },
-                Effect::Append { file, bytes, .. } => Effect::Append { file, bytes, tag },
-                Effect::Remove { file, .. } => Effect::Remove { file, tag },
-                Effect::Rename { from, to, .. } => Effect::Rename { from, to, tag },
-                Effect::MakeDir { dir, .. } => Effect::MakeDir { dir, tag },
-                // `read_effect` makes none other; the tag of one would be its own placeholder.
-                other => other,
-            }
+            let mut effect = self.0;
+            *effect.tag_mut() = tag;
+            effect
         }
 
         /// The effect, as its placeholder-tagged view: what the layers judge.
@@ -632,8 +690,8 @@ pub(crate) mod codec {
         let effect = match kind {
             TIMER => Effect::Timer { after: Duration::from_nanos(reader.uint()?), tag },
             RANDOM => {
-                let len = reader.uint_most(RANDOM_MOST as u64, "random bytes asked")?;
-                Effect::Random { len: len as usize, tag }
+                let len = reader.uint_most(RANDOM_MOST.widen_to::<u64>(), "random bytes asked")?;
+                Effect::Random { len: len.truncate_to::<usize>(), tag }
             }
             READ_ALL => Effect::ReadAll { file: name(&mut reader)?, tag },
             WRITE => Effect::Write { file: name(&mut reader)?, bytes: Vec::from(reader.bytes(FILE_MOST, "a file's bytes")?), tag },
@@ -656,38 +714,85 @@ pub(crate) mod codec {
 
     /// `done` written to `out`; `None` for a completion this version does not carry.
     pub fn write_done<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, done: &Done) -> Option<()> {
-        match done {
-            Done::Fired => {
-                blaze_cbor::array(out, 1);
-                blaze_cbor::uint(out, FIRED);
-            }
+        let kind = match done {
+            Done::Fired => FIRED,
             Done::Random(bytes) => {
                 blaze_cbor::array(out, 2);
                 blaze_cbor::uint(out, DRAWN);
                 blaze_cbor::bytes(out, bytes);
+                return Some(());
             }
             Done::Failed(IoError(why)) => {
                 blaze_cbor::array(out, 2);
                 blaze_cbor::uint(out, FAILED);
                 blaze_cbor::text(out, why);
+                return Some(());
             }
             Done::Read(bytes) => {
                 blaze_cbor::array(out, 2);
                 blaze_cbor::uint(out, READ);
                 blaze_cbor::bytes(out, bytes);
+                return Some(());
             }
-            Done::Written | Done::Appended | Done::Removed | Done::Renamed | Done::MadeDir => {
-                blaze_cbor::array(out, 1);
-                blaze_cbor::uint(out, match done {
-                    Done::Written => WRITTEN,
-                    Done::Appended => APPENDED,
-                    Done::Removed => REMOVED,
-                    Done::Renamed => RENAMED,
-                    _ => MADE_DIR,
-                });
-            }
-            _ => return None,
-        }
+            Done::Written => WRITTEN,
+            Done::Appended => APPENDED,
+            Done::Removed => REMOVED,
+            Done::Renamed => RENAMED,
+            Done::MadeDir => MADE_DIR,
+            Done::ReadInto { .. }
+            | Done::ReadMany(_)
+            | Done::Synced
+            | Done::Ordered
+            | Done::WrittenBack
+            | Done::Truncated
+            | Done::Listed(_)
+            | Done::Moded
+            | Done::Private(_)
+            | Done::Timed
+            | Done::Cloned
+            | Done::Copied { .. }
+            | Done::Prewarmed { .. }
+            | Done::Linked
+            | Done::Stat(_)
+            | Done::Locked
+            | Done::Contended
+            | Done::Unlocked
+            | Done::Changed { .. }
+            | Done::Journaled(_)
+            | Done::Stamped(_)
+            | Done::Entries(_)
+            | Done::Unwatched
+            | Done::Pressed { .. }
+            | Done::Flushed
+            | Done::Mapped(_)
+            | Done::MappedWrite(_)
+            | Done::Exited(_)
+            | Done::Accepted { .. }
+            | Done::Connected { .. }
+            | Done::Unlistened
+            | Done::Sent(_)
+            | Done::HungUp
+            | Done::Broken { .. }
+            | Done::Bound { .. }
+            | Done::Datagrams(_)
+            | Done::SentDatagrams(_)
+            | Done::DatagramsFailed { .. }
+            | Done::Unbound
+            | Done::Resolved(_)
+            | Done::Unresolved(_)
+            | Done::Wall(_)
+            | Done::Roots(_)
+            | Done::Untrusted(_)
+            | Done::RemovedDir
+            | Done::Ancestors(_)
+            | Done::Allocated
+            | Done::Discarded
+            | Done::Advised
+            | Done::Swapped
+            | Done::WrittenMany { .. } => return None,
+        };
+        blaze_cbor::array(out, 1);
+        blaze_cbor::uint(out, kind);
         Some(())
     }
 
@@ -717,22 +822,22 @@ pub(crate) mod codec {
 
 /// The run over `table`, checked: its version, size and exchange; its allocations in `heap`.
 fn checked(table: *const HostTable, heap: crate::mem::Heap) -> Result<Run, StartError> {
-    if table.is_null() {
+    if table.is_null() || !table.is_aligned() {
         return Err(StartError::NoTable);
     }
-    // SAFETY: non-null, and a `HostTable` of this version for the run by
+    // SAFETY: aligned, non-null, and a `HostTable` of this version for the run by
     // `bstd_hosted_start`'s contract; its version and size are checked before any entry is
     // called. Only the fields every version has are read before that check.
     let (version, size) = unsafe { ((*table).version, (*table).size) };
     if version != wire::VERSION {
         return Err(StartError::Version { found: version });
     }
-    if (size as usize) < size_of::<HostTable>() {
+    if crate::int::idx(size) < size_of::<HostTable>() {
         return Err(StartError::Size { found: size });
     }
     // SAFETY: as above, now known to be this version's whole table.
     let table = unsafe { *table };
-    if table.exchange.is_null() || table.exchange_len < EXCHANGE_LEAST {
+    if table.exchange.is_null() || table.exchange_len < EXCHANGE_LEAST || table.exchange_len > isize::MAX.unsigned_abs() {
         return Err(StartError::Exchange { len: table.exchange_len });
     }
     Ok(Run { table, limits: Limits::USUAL, heap, later: UnsafeCell::new(MaybeUninit::uninit()), made: Cell::new(false) })
@@ -749,6 +854,10 @@ const MAIN_UNBOUNDED: bool = MAIN_BUDGET.as_secs() == Duration::MAX.as_secs() &&
 /// What it builds is what a hello uses, all in this frame and none on the heap: the run, a
 /// hosted [`Io`] (a marker), and the root context, whose placement the run holds. The command
 /// line, the escape's world and the root's frame are made at their first use.
+///
+/// The host must supply a readable header and, for a matching version and size, a valid
+/// table with live callbacks and an exclusive writable exchange for the entire call.
+/// Checking the header cannot establish pointer validity or the lifetime of the exchange.
 pub fn start(table: *const HostTable, run: fn(&Cx, Io) -> Status) -> i32 {
     // The hosted program's entry: its heap is taken from bstd's entry (D120), as the native
     // start's is.
@@ -804,14 +913,14 @@ pub fn finish<R: Outcome>(io: &Io, ran: R) -> Status {
         Err(error) => {
             let after = if said.wrote { "; " } else { "" };
             let _ = core::fmt::Write::write_fmt(&mut said, format_args!("{after}{error}"));
-            Status::FAILED
+            status.output_failed()
         }
     };
     if said.wrote && !said.failed && io.write_out(Stream::Err, &[b"\n"]).is_err() {
-        return Status::FAILED;
+        return status.output_failed();
     }
     if said.failed {
-        return Status::FAILED;
+        return status.output_failed();
     }
     status
 }

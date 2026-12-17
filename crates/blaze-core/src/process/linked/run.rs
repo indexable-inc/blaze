@@ -83,9 +83,8 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     if link.parent_death == ParentDeath::Kernel {
         return Err(refuse(LinkOp::NoParentDeathSignal, 0));
     }
-    if link.inherit.len() > MOST_INHERITED {
-        return Err(refuse(LinkOp::TooManyDescriptors, 0));
-    }
+    let mut extra: [(RawFd, RawFd); MOST_INHERITED] = [(-1, -1); MOST_INHERITED];
+    let extra = extra.get_mut(..link.inherit.len()).ok_or_else(|| refuse(LinkOp::TooManyDescriptors, 0))?;
     // No confinement can be made here (the type has no value).
     #[cfg(not(target_os = "linux"))]
     if let Some(confine) = link.confine {
@@ -94,22 +93,22 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     // Every target past 2 and named once; the copies go past the highest, so no `dup2` in the
     // child lands on a source a later one still reads (`spawn_with`).
     let mut highest: RawFd = 2;
-    for (at, &(_, target)) in link.inherit.iter().enumerate() {
+    for (at, (slot, &(_, target))) in extra.iter_mut().zip(link.inherit.iter()).enumerate() {
         let Ok(target) = RawFd::try_from(target) else { return Err(refuse(LinkOp::Target, 0)) };
-        let twice = link.inherit[..at].iter().any(|&(_, it)| RawFd::try_from(it) == Ok(target));
+        let twice = link.inherit.iter().take(at).any(|&(_, it)| RawFd::try_from(it) == Ok(target));
         if target < 3 || twice {
             return Err(refuse(LinkOp::Target, 0));
         }
+        slot.1 = target;
         highest = highest.max(target);
     }
     // The parent's copies, closed on exec and when this returns: the child has its own by then.
+    let lowest = highest.checked_add(1).ok_or_else(|| refuse(LinkOp::Target, 0))?;
     let mut copies: [Option<OwnedFd>; MOST_INHERITED] = Default::default();
-    let mut extra: [(RawFd, RawFd); MOST_INHERITED] = [(-1, -1); MOST_INHERITED];
-    for (at, (fd, target)) in link.inherit.iter().enumerate() {
-        let copy = copy_past(*fd, highest + 1).map_err(|error| refuse(LinkOp::Copy, os_of(&error)))?;
-        // `target` was checked to fit a `RawFd` above.
-        extra[at] = (copy.as_raw_fd(), *target as RawFd);
-        copies[at] = Some(copy);
+    for ((slot, saved), (fd, _)) in extra.iter_mut().zip(&mut copies).zip(link.inherit.iter()) {
+        let copy = copy_past(*fd, lowest).map_err(|error| refuse(LinkOp::Copy, os_of(&error)))?;
+        slot.0 = copy.as_raw_fd();
+        *saved = Some(copy);
     }
     let program = super::super::spawn::Program {
         program: &command.program,
@@ -120,7 +119,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     let start = super::super::spawn::streams::Start {
         arg0: link.arg0,
         streams: link.streams,
-        extra: &extra[..link.inherit.len()],
+        extra,
         group: link.own_group,
         session: false,
         parent_death: link.parent_death == ParentDeath::Kernel,
@@ -244,7 +243,10 @@ mod tests {
 
     use std::{ffi::OsString, os::fd::AsFd as _, path::PathBuf, time::Duration};
 
-    use super::*;
+    use super::{
+        BorrowedFd, Command, Exit, Input, LinkOp, LinkedChild, Monotonic, Output, ParentDeath,
+        RunLink, Sandbox, Streams, start_detached, start_run,
+    };
     use crate::{
         linked::{
             Waited,
@@ -255,7 +257,7 @@ mod tests {
 
     /// The end `child` came to by `bound`; a child still running then fails the test.
     fn ended(child: LinkedChild, bound: Deadline) -> Exit {
-        match child.wait_until(bound).expect("a wait") {
+        match crate::ok(child.wait_until(bound)) {
             Waited::Ended(exit) => exit,
             Waited::Running(_) => panic!("still running at the test's bound"),
         }
@@ -285,39 +287,39 @@ mod tests {
         let null = Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null };
         let bound = Deadline::at(Duration::from_secs(20));
 
-        let started = start_run(&sh("exit 7"), &link(&[], null)).expect("sh starts");
+        let started = crate::ok(start_run(&sh("exit 7"), &link(&[], null)));
         assert!(started.stdout.is_none(), "Output::Null gives the caller no pipe");
         assert_eq!(ended(started.child, bound), Exit::Exited(7));
 
-        let started = start_run(&sh("kill -s KILL $$"), &link(&[], null)).expect("sh starts");
+        let started = crate::ok(start_run(&sh("kill -s KILL $$"), &link(&[], null)));
         assert_eq!(ended(started.child, bound), Exit::Signaled(blaze_sys::posix::signal::SIGKILL));
 
-        let child = start_run(&sh("exec sleep 30"), &link(&[], null)).expect("sh starts").child;
+        let child = crate::ok(start_run(&sh("exec sleep 30"), &link(&[], null))).child;
         let soon = Deadline::after(child.clock().now(), Duration::from_millis(100));
-        let Waited::Running(child) = child.wait_until(soon).expect("a wait") else { panic!("it still runs") };
-        assert_eq!(child.kill_now().expect("a kill"), Exit::Signaled(blaze_sys::posix::signal::SIGKILL));
+        let Waited::Running(child) = crate::ok(child.wait_until(soon)) else { panic!("it still runs") };
+        assert_eq!(crate::ok(child.kill_now()), Exit::Signaled(blaze_sys::posix::signal::SIGKILL));
 
         // A two-byte message "hi" behind its four-byte big-endian length, on descriptor 3.
-        let (mut parent, end) = channel::pair().expect("a socket pair");
+        let (mut parent, end) = crate::ok(channel::pair());
         let given = [(end.as_fd(), channel::CHILD_FD)];
-        let child = start_run(&sh("printf '\\000\\000\\000\\002hi' >&3"), &link(&given, null)).expect("sh starts").child;
+        let child = crate::ok(start_run(&sh("printf '\\000\\000\\000\\002hi' >&3"), &link(&given, null))).child;
         drop(end);
         let clock = Monotonic::new();
         let mut inbox = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         let got = parent.recv_message(&mut inbox, 64, Deadline::after(clock.now(), Duration::from_secs(20)), &clock);
-        assert_eq!(got.expect("a message"), Message::Whole { len: 6 });
+        assert_eq!(crate::ok(got), Message::Whole { len: 6 });
         assert_eq!(&inbox[..], b"\0\0\0\x02hi");
         assert_eq!(ended(child, bound), Exit::Exited(0));
         inbox.clear();
         let after = parent.recv_message(&mut inbox, 64, Deadline::after(clock.now(), Duration::from_secs(20)), &clock);
-        assert_eq!(after.expect("the end"), Message::Closed, "the child's end closed at its exit");
+        assert_eq!(crate::ok(after), Message::Closed, "the child's end closed at its exit");
 
         let piped = Streams { stdin: Input::Null, stdout: Output::Pipe, stderr: Output::Null };
-        let started = start_run(&sh("printf out"), &link(&[], piped)).expect("sh starts");
-        let out = channel::DeadlineFd::new(started.stdout.expect("a pipe"), "its stdout").expect("nonblocking");
+        let started = crate::ok(start_run(&sh("printf out"), &link(&[], piped)));
+        let out = crate::ok(channel::DeadlineFd::new(crate::some(started.stdout), "its stdout"));
         assert_eq!(ended(started.child, bound), Exit::Exited(0));
         let mut buf = [0u8; 16];
-        let read = out.read_some(&mut buf, Deadline::after(clock.now(), Duration::from_secs(20)), &clock).expect("a read");
+        let read = crate::ok(out.read_some(&mut buf, Deadline::after(clock.now(), Duration::from_secs(20)), &clock));
         assert_eq!(read, channel::Read::Bytes(3));
         assert_eq!(&buf[..3], b"out");
         println!("linked run: exit 7, signal 9, deadline then killed, a message on 3, stdout piped");
@@ -325,11 +327,11 @@ mod tests {
 
     #[test]
     fn start_detached_starts_child_in_new_session_with_null_stdio() {
-        let pid = start_detached(&sh("exec sleep 30")).expect("detached child starts");
+        let pid = crate::ok(start_detached(&sh("exec sleep 30")));
         assert!(pid > 0, "detached child has a positive pid: {pid}");
-        let child_pid = blaze_sys::posix::types::pid_t::try_from(pid).expect("pid fits pid_t");
-        let sid = blaze_sys::posix::thread::getsid(child_pid).expect("getsid(child)");
-        let own_sid = blaze_sys::posix::thread::getsid(0).expect("getsid(0)");
+        let child_pid = crate::ok(blaze_sys::posix::types::pid_t::try_from(pid));
+        let sid = crate::ok(blaze_sys::posix::thread::getsid(child_pid));
+        let own_sid = crate::ok(blaze_sys::posix::thread::getsid(0));
         // Clean up the test child immediately before asserting so no process is leaked on failure.
         // `child_pid` is our unreaped child process.
         _ = blaze_sys::posix::signal::kill(child_pid, blaze_sys::posix::signal::SIGKILL);
@@ -341,7 +343,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn open_fd_count() -> usize {
         // `F_GETFD` inspects descriptor existence without side effects; a closed number is EBADF.
-        (0..1024).filter(|&fd| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd)).is_ok()).count()
+        (0..1024)
+            .filter(|&fd| crate::raw::retry_intr(|| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd))).is_ok())
+            .count()
     }
 
     /// Spawning many linked children (piped stdout/stderr, channel on fd 3, own process group)
@@ -352,7 +356,7 @@ mod tests {
         let bound = Deadline::at(Duration::from_secs(30));
         let before_fds = open_fd_count();
         for _ in 0..64 {
-            let (parent, end) = channel::pair().expect("a socket pair");
+            let (parent, end) = crate::ok(channel::pair());
             let given = [(end.as_fd(), channel::CHILD_FD)];
             let run_link = RunLink {
                 inherit: &given,
@@ -362,7 +366,7 @@ mod tests {
                 parent_death: ParentDeath::DropOnly,
                 confine: None,
             };
-            let started = start_run(&sh("exit 0"), &run_link).expect("sh starts");
+            let started = crate::ok(start_run(&sh("exit 0"), &run_link));
             drop(end);
             assert_eq!(ended(started.child, bound), Exit::Exited(0));
             drop(started.stdout);
@@ -380,7 +384,7 @@ mod tests {
         missing.program = PathBuf::from("/nonexistent/blaze-spawn-errno-check");
         missing.args.clear();
         missing.env.clear();
-        let err = start_run(&missing, &link(&[], Streams::PIPED)).err().expect("missing binary must fail");
+        let err = crate::some(start_run(&missing, &link(&[], Streams::PIPED)).err());
         assert_eq!(err.op, LinkOp::Spawn);
         assert_eq!(err.os, i32::from(blaze_sys::Errno::NoEnt.raw()), "expected ENOENT, got {err}");
     }

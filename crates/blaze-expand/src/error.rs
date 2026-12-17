@@ -7,7 +7,7 @@ use core::fmt;
 use crate::{
     call::CallShape,
     cx::HostError,
-    def::{BuiltinAttr, BuiltinFn},
+    def::{BuiltinAttr, BuiltinFn, ProcKind},
     expansion::TokenOrigin,
     tokens::Edition,
 };
@@ -20,6 +20,13 @@ pub enum Table {
     Contexts,
     Notes,
     Reads,
+}
+
+impl Table {
+    /// Check a table offset or length before storing it in a stream.
+    pub(crate) fn index(self, at: usize) -> Result<u32, StreamError> {
+        u32::try_from(at).map_err(|_| StreamError::TooLarge { table: self })
+    }
 }
 
 /// Which stream of a call an error is about.
@@ -55,8 +62,13 @@ impl fmt::Display for Stream {
 /// A token stream refused an operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StreamError {
-    /// A table cannot represent an index or byte offset. For [`Table::Text`]
-    /// this includes suffixes starting outside a literal or inside a UTF-8 character.
+    /// An outer attribute starts at this token but its bracket group is malformed.
+    MalformedAttribute { token: u32 },
+    /// A forced keyword cannot be represented by the plain/raw identifier bit.
+    ForcedKeyword,
+    /// A table exceeds its size or index limit. For [`Table::Text`]
+    /// this includes exceeding a punctuation or delimiter's zero-byte text limit
+    /// and suffixes starting outside a literal or inside a UTF-8 character.
     TooLarge { table: Table },
     /// A context names no context of its stream: a parent not yet pushed, or a token's context
     /// from another stream.
@@ -66,11 +78,13 @@ pub enum StreamError {
 impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StreamError::MalformedAttribute { token } => write!(f, "malformed outer attribute at token {token}"),
+            StreamError::ForcedKeyword => f.write_str("a forced keyword cannot be a single macro identifier"),
             StreamError::TooLarge { table: Table::Text } => {
-                f.write_str("token text exceeds the 32-bit offset limit or has an invalid literal suffix boundary")
+                f.write_str("token text exceeds its size limit (zero for punctuation and delimiters) or has an invalid literal suffix boundary")
             }
             StreamError::TooLarge { table } => {
-                write!(f, "the {table:?} table of a token stream passed 2^32 entries")
+                write!(f, "the {table:?} table exceeds its size limit")
             }
             StreamError::NoSuchContext { ctx } => {
                 write!(f, "the syntax context {ctx} is none of its token stream's contexts")
@@ -88,10 +102,20 @@ pub enum Unbuilt {
     BuiltinAttr(BuiltinAttr),
 }
 
+/// The Rust construct refused by the calling crate's edition.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ForbiddenMacroKind {
+    MacroRules,
+    Macro2,
+    ProcMacro(ProcKind),
+}
+
 /// Why the expansion function stopped. A macro's own error is not one of these: it is a
 /// [`crate::Diagnostic`] in the expansion.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandError {
+    /// The call would execute or introduce a Rust macro in a Blaze crate.
+    MacrosForbiddenInBlazeEdition { edition: parser::BlazeEdition, kind: ForbiddenMacroKind },
     /// This kind of macro is not built here yet.
     NotBuilt { what: Unbuilt },
     /// A stream refused a token, context or table length.
@@ -149,6 +173,19 @@ impl From<StreamError> for ExpandError {
 impl fmt::Display for ExpandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ExpandError::MacrosForbiddenInBlazeEdition { edition, kind } => {
+                let construct = match kind {
+                    ForbiddenMacroKind::MacroRules => "`macro_rules!`",
+                    ForbiddenMacroKind::Macro2 => "a `macro` definition (macros 2.0)",
+                    ForbiddenMacroKind::ProcMacro(ProcKind::Derive) => "a `#[derive(...)]` proc macro",
+                    ForbiddenMacroKind::ProcMacro(ProcKind::Attr) => "a proc-macro attribute",
+                    ForbiddenMacroKind::ProcMacro(ProcKind::FnLike) => "a function-like proc macro",
+                };
+                write!(
+                    f,
+                    "{edition} forbids {construct}. Use `#[blaze::reflect]` with `inline for` to iterate over fields or variants, or use `comptime fn(...) -> type` to generate a type."
+                )
+            }
             ExpandError::NotBuilt { what: Unbuilt::BuiltinFn(it) } => {
                 write!(f, "the builtin macro `{}!` is not built in blaze-expand yet", it.name())
             }

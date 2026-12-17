@@ -232,7 +232,7 @@ fn carries<'n, S: NamesSource<'n>>(names: S, krate: usize, text: &str, role: Rol
     let atoms = names.cfg_atoms(krate).ok_or(())?;
     let sig = blaze_zir::body::lower_signature(text, names.edition_of(krate).ok_or(())?, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| ())?;
     let v = sig.view();
-    if role == Role::Definition && v.head[head::FLAGS] & blaze_zir::body::machine::sig::HAS_BODY == 0 {
+    if role == Role::Definition && *v.head.get(head::FLAGS).ok_or(())? & blaze_zir::body::machine::sig::HAS_BODY == 0 {
         return Ok(false);
     }
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| ())? {
@@ -283,7 +283,7 @@ fn runtime_attr(text: &str, outline: &blaze_zir::file_items::Outline<'_>) -> boo
         if !a.inner {
             return false;
         }
-        let Some(written) = text.get(a.range.start as usize..a.range.end as usize) else { return false };
+        let Some(written) = text.get(blaze_own::blaze_int::idx(a.range.start)..blaze_own::blaze_int::idx(a.range.end)) else { return false };
         let inside = written.trim().strip_prefix("#!").map(str::trim_start).and_then(|s| s.strip_prefix('[')).and_then(|s| s.strip_suffix(']'));
         inside.is_some_and(|s| s.trim() == PANIC_RUNTIME)
     })
@@ -348,7 +348,7 @@ pub fn definition<'n, S: NamesSource<'n>>(names: S, name: &str, panic: Panic, al
                     found = Some(key);
                 }
                 Some(_) => {
-                    if second.is_none_or(|s| key < s) {
+                    if second.map_or(true, |s| key < s) {
                         second = Some(key);
                     }
                 }
@@ -488,7 +488,7 @@ pub fn reached(r: &mut Records<'_, '_>, k: ItemKey, panic: Panic, alloc: Alloc<'
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{InternalRefused, Panic, START_PANIC, Shim, is_runtime_name, runtime_crate};
 
     /// The two runtime names, and only they, pick a runtime crate; each strategy names its
     /// library crate; alloc's names are alloc_shim's, never this file's.

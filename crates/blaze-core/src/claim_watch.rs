@@ -28,7 +28,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
 
 use crate::claim_table::{At, TaskId};
 
@@ -95,8 +95,15 @@ struct Watched {
     by: TaskId,
     kind: u16,
     since: Nanos,
-    /// Named as hung by a tick already.
-    named: bool,
+    report: Report,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    Waiting,
+    /// Staged for this tick only. Recompute on retry if the tick is refused.
+    Due,
+    Named,
 }
 
 /// An index bucket holding no claim.
@@ -105,12 +112,20 @@ const NO_ENTRY: u32 = u32::MAX;
 /// The watch. See the module's doc.
 pub struct ClaimWatch<A: Allocator> {
     /// The claims in flight, in no order.
-    live: Vec<Watched, A>,
+    live: cap::Vec<Watched>,
     /// Open-addressed by slot, linear probing: each bucket `NO_ENTRY` or a position in `live`.
     /// Its length is a power of two at least twice `cap`, so a probe meets an empty bucket.
-    index: Vec<u32, A>,
+    index: cap::Vec<u32>,
+    alloc: Erased<A>,
     cap: u32,
     plant: WatchPlant,
+}
+
+impl<A: Allocator> Drop for ClaimWatch<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.live, cap::Vec::new()).drop_with(self.alloc.handle());
+        replace_linear(&mut self.index, cap::Vec::new()).drop_with(self.alloc.handle());
+    }
 }
 
 impl<A: Allocator> ClaimWatch<A> {
@@ -130,50 +145,54 @@ impl<A: Allocator> ClaimWatch<A> {
     {
         let refused = WatchError::Memory { wanted: cap };
         let buckets = cap.max(1).checked_mul(2).and_then(u32::checked_next_power_of_two).ok_or(refused)?;
-        let live = Vec::try_with_capacity_in(cap as usize, alloc).map_err(|_| refused)?;
-        let mut index = Vec::try_with_capacity_in(buckets as usize, alloc).map_err(|_| refused)?;
-        for _ in 0..buckets {
-            index.try_push(NO_ENTRY).map_err(|_| refused)?;
+        let mut watch = Self {
+            alloc: Erased::new(alloc), live: cap::Vec::new(), index: cap::Vec::new(), cap, plant,
+        };
+        with alloc = watch.alloc.handle() {
+            watch.live.try_reserve_exact(usize::try_from(cap).map_err(|_| refused)?).map_err(|_| refused)?;
+            let len = usize::try_from(buckets).map_err(|_| refused)?;
+            watch.index.try_reserve_exact(len).map_err(|_| refused)?;
+            watch.index.resize(len, NO_ENTRY);
         }
-        Ok(ClaimWatch { live, index, cap, plant })
+        Ok(watch)
     }
 
     /// The claims in flight.
     pub fn live(&self) -> u32 {
-        self.live.len() as u32
+        u32::try_from(self.live.len()).unwrap_or(u32::MAX)
     }
 
     /// Task `by` claimed slot `at`, for a record of `kind`, at `now`.
     pub fn claimed(&mut self, at: At, by: TaskId, kind: u16, now: Nanos) -> Result<(), WatchError> {
-        let bucket = match self.find(at) {
+        let bucket = match self.find(at)? {
             Found::At(_) => return Err(WatchError::AlreadyWatched { at, by }),
             Found::Empty(bucket) => bucket,
         };
-        if self.live.len() as u32 >= self.cap {
+        let position = self.live();
+        if position >= self.cap {
             return Err(WatchError::Full { cap: self.cap, at });
         }
-        let position = self.live.len() as u32;
-        self.live
-            .try_push(Watched { at, by, kind, since: now, named: false })
-            .map_err(|_| WatchError::Memory { wanted: self.cap })?;
-        self.index[bucket] = position;
+        let entry = self.index.get_mut(bucket).ok_or(WatchError::Full { cap: self.cap, at })?;
+        with alloc = self.alloc.handle() {
+            self.live.push(Watched { at, by, kind, since: now, report: Report::Waiting });
+        }
+        *entry = position;
         Ok(())
     }
 
     /// Slot `at` was published: its claim leaves the watch.
     pub fn published(&mut self, at: At) -> Result<(), WatchError> {
-        let Found::At(bucket) = self.find(at) else {
+        let Found::At(bucket) = self.find(at)? else {
             return Err(WatchError::NotWatched { at });
         };
-        let kind = self.live[self.index[bucket] as usize].kind;
-        self.remove(bucket);
+        let kind = self.remove(bucket, at)?;
         if self.plant == WatchPlant::ForgetOnPublishOfAnother {
             // The planted bug: every other claim of the kind goes too. Bounded: each round
             // removes one claim, and there are at most `cap`.
             for _ in 0..self.cap {
-                let Some(other) = self.live.iter().position(|w| w.kind == kind) else { break };
-                let Found::At(b) = self.find(self.live[other].at) else { break };
-                self.remove(b);
+                let Some(other) = self.live.iter().find(|w| w.kind == kind).map(|w| w.at) else { break };
+                let Found::At(b) = self.find(other)? else { return Err(WatchError::NotWatched { at: other }) };
+                self.remove(b, other)?;
             }
         }
         Ok(())
@@ -182,101 +201,119 @@ impl<A: Allocator> ClaimWatch<A> {
     /// Names each claim held at least its kind's deadline at `now` and not named before,
     /// appended to `out` sorted by (kind, slot). A refused tick (the clock before a claim's
     /// start, or no room in `out`) pushes and marks nothing.
-    pub fn tick<B: Allocator>(
+    pub fn tick(
         &mut self,
         now: Nanos,
         deadline_of: impl Fn(u16) -> Nanos,
-        out: &mut Vec<Hung, B>,
-    ) -> Result<(), WatchError> {
-        // First pass: the clock is checked against every claim and the findings are counted,
-        // so the room is taken before anything is marked.
+        out: &mut cap::Vec<Hung>,
+    ) -> Result<(), WatchError>
+    using alloc: Alloc<'_>
+    {
+        // A deadline function can consult mutable state. Stage each decision once so
+        // the commit cannot exceed the reservation or lose a report on allocation failure.
         let mut count: u32 = 0;
-        for w in self.live.iter() {
+        for w in self.live.iter_mut() {
             if now < w.since {
                 return Err(WatchError::ClockBack { at: w.at, since: w.since, now });
             }
-            if !w.named && now.0 - w.since.0 >= deadline_of(w.kind).0 {
+            if w.report == Report::Named {
+                continue;
+            }
+            if now.0 - w.since.0 >= deadline_of(w.kind).0 {
+                w.report = Report::Due;
                 count += 1;
+            } else {
+                w.report = Report::Waiting;
             }
         }
         if count == 0 {
             return Ok(());
         }
-        out.try_reserve(count as usize).map_err(|_| WatchError::Memory { wanted: count })?;
+        let len = usize::try_from(count).map_err(|_| WatchError::Memory { wanted: count })?;
+        out.try_reserve(len).map_err(|_| WatchError::Memory { wanted: count })?;
         let start = out.len();
         for w in self.live.iter_mut() {
-            let held = Nanos(now.0 - w.since.0);
-            if !w.named && held.0 >= deadline_of(w.kind).0 {
-                w.named = true;
+            if w.report == Report::Due {
+                let held = Nanos(now.0 - w.since.0);
                 out.try_push(Hung { at: w.at, by: w.by, kind: w.kind, held })
                     .map_err(|_| WatchError::Memory { wanted: count })?;
+                w.report = Report::Named;
             }
         }
-        out[start..].sort_unstable_by_key(|h| (h.kind, h.at.0));
+        out.get_mut(start..).ok_or(WatchError::Memory { wanted: count })?
+            .sort_unstable_by_key(|h| (h.kind, h.at.0));
         Ok(())
     }
 
     /// The bucket a slot's probe starts at.
-    fn home(&self, at: At) -> usize {
+    fn home(&self, at: At) -> Result<usize, WatchError> {
         let mask = self.index.len() - 1;
-        (at.0.wrapping_mul(0x9E37_79B9) as usize) & mask
+        let hash = at.0.wrapping_mul(0x9E37_79B9);
+        let mask = u32::try_from(mask).map_err(|_| WatchError::Memory { wanted: self.cap })?;
+        usize::try_from(hash & mask).map_err(|_| WatchError::Memory { wanted: self.cap })
     }
 
     /// The bucket holding `at`, or the empty bucket its probe ends at. Bounded: the index is at
     /// most half full, so a probe meets an empty bucket within its length.
-    fn find(&self, at: At) -> Found {
+    fn find(&self, at: At) -> Result<Found, WatchError> {
+        let missing = WatchError::NotWatched { at };
         let mask = self.index.len() - 1;
-        let mut bucket = self.home(at);
+        let mut bucket = self.home(at)?;
         for _ in 0..self.index.len() {
-            let position = self.index[bucket];
+            let position = *self.index.get(bucket).ok_or(missing)?;
             if position == NO_ENTRY {
-                return Found::Empty(bucket);
+                return Ok(Found::Empty(bucket));
             }
-            if self.live[position as usize].at == at {
-                return Found::At(bucket);
+            if self.live.get(usize::try_from(position).map_err(|_| missing)?).ok_or(missing)?.at == at {
+                return Ok(Found::At(bucket));
             }
             bucket = (bucket + 1) & mask;
         }
-        unreachable!("the claim watch's index is at most half full, so a probe meets an empty bucket")
+        Err(WatchError::Full { cap: self.cap, at })
     }
 
     /// Removes the claim at `bucket` from the index (backward shift) and from `live` (swap with
     /// the last, whose bucket is then pointed at its new position).
-    fn remove(&mut self, bucket: usize) {
-        let position = self.index[bucket] as usize;
+    fn remove(&mut self, bucket: usize, at: At) -> Result<u16, WatchError> {
+        let missing = WatchError::NotWatched { at };
+        let original = *self.index.get(bucket).ok_or(missing)?;
+        let position = usize::try_from(original).map_err(|_| missing)?;
+        let kind = self.live.get(position).ok_or(missing)?.kind;
         let mask = self.index.len() - 1;
         // Backward shift: each later entry of the probe run that may sit in the hole moves in.
         let mut hole = bucket;
         let mut next = (hole + 1) & mask;
         for _ in 0..self.index.len() {
-            let moving = self.index[next];
+            let moving = *self.index.get(next).ok_or(missing)?;
             if moving == NO_ENTRY {
                 break;
             }
-            let home = self.home(self.live[moving as usize].at);
+            let home = self.home(self.live.get(usize::try_from(moving).map_err(|_| missing)?).ok_or(missing)?.at)?;
             // The entry may move back into the hole when the hole lies on its probe path, from
             // its home up to where it sits.
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
-                self.index[hole] = moving;
+                *self.index.get_mut(hole).ok_or(missing)? = moving;
                 hole = next;
             }
             next = (next + 1) & mask;
         }
-        self.index[hole] = NO_ENTRY;
+        *self.index.get_mut(hole).ok_or(missing)? = NO_ENTRY;
         self.live.remove_swap(position);
-        if position < self.live.len() {
+        if let Some(moved) = self.live.get(position) {
             // The last claim moved into `position`: point its bucket there.
-            let moved = self.live[position].at;
-            let old = self.live.len() as u32;
-            let mut b = self.home(moved);
+            let old = self.live();
+            let mut b = self.home(moved.at)?;
             for _ in 0..self.index.len() {
-                if self.index[b] == old {
-                    self.index[b] = position as u32;
-                    break;
+                let entry = self.index.get_mut(b).ok_or(missing)?;
+                if *entry == old {
+                    *entry = original;
+                    return Ok(kind);
                 }
                 b = (b + 1) & mask;
             }
+            return Err(WatchError::NotWatched { at: moved.at });
         }
+        Ok(kind)
     }
 }
 
@@ -291,9 +328,8 @@ mod tests {
     //! Run: `cargo test -p blaze-core claim_watch` (or blaze's). Every test prints nothing on a
     //! pass; cargo reports `test claim_watch::tests::<name> ... ok` for each of the three.
 
-    use blaze_own::testing::TestHeap;
-
-    use blaze_own::Vec;
+    use blaze_own::testing::{TestHeap, heap};
+    use blaze_own::{DropWith, LinearGuard, cap};
     use blaze_sim::{Broke, Config, check};
 
     use super::{ClaimWatch, Hung, Nanos, WatchError, WatchPlant};
@@ -312,16 +348,36 @@ mod tests {
     /// The planner's scenario: two owners of kind 0 claim at 0; A publishes at 5 ms, B never
     /// does. Returns what the ticks at 49, 50 and 60 ms named.
     fn two_owners(plant: WatchPlant) -> [std::vec::Vec<Hung>; 3] {
-        let mut watch = ClaimWatch::planted_in(4, plant, TestHeap).expect("a small watch");
+        let mut watch = crate::ok(ClaimWatch::planted_in(4, plant, TestHeap));
         let (a, b) = (At(3), At(11));
-        watch.claimed(a, TaskId(0), 0, Nanos(0)).expect("A claims");
-        watch.claimed(b, TaskId(1), 0, Nanos(0)).expect("B claims");
-        watch.published(a).expect("A publishes at 5 ms");
+        crate::ok(watch.claimed(a, TaskId(0), 0, Nanos(0)));
+        crate::ok(watch.claimed(b, TaskId(1), 0, Nanos(0)));
+        crate::ok(watch.published(a));
         [49 * MS, 50 * MS, 60 * MS].map(|now| {
-            let mut out: Vec<Hung, TestHeap> = Vec::new_in(TestHeap);
-            watch.tick(Nanos(now), deadline, &mut out).expect("a tick");
+            let alloc = heap().alloc();
+            let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
+            with alloc = alloc {
+                crate::ok(watch.tick(Nanos(now), deadline, &mut out));
+            }
             out.as_slice().to_vec()
         })
+    }
+
+    #[test]
+    fn tick_commits_the_deadline_it_reserved_for() {
+        let mut watch = crate::ok(ClaimWatch::new_in(1, TestHeap));
+        crate::ok(watch.claimed(At(0), TaskId(0), 0, Nanos(0)));
+        let calls = core::cell::Cell::new(0u64);
+        let alloc = heap().alloc();
+        let mut out = cap::Vec::<Hung>::new();
+        let tick = with alloc = alloc {
+            watch.tick(Nanos(0), |_| Nanos(calls.replace(calls.get() + 1)), &mut out)
+        };
+        let count = out.len();
+        out.drop_with(alloc);
+        crate::ok(tick);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(count, 1);
     }
 
     /// "claim_watch: 1 hung at 50 ms; plant caught" (the scenario half): nothing at 49 ms,
@@ -370,9 +426,9 @@ mod tests {
             let mut watch = ClaimWatch::new_in(cap, TestHeap).map_err(|e| Broke::Harness(format!("{e}")))?;
             let mut named = std::vec![false; plan.len()];
             for ms in 0..=130u64 {
-                for (i, &(at, kind, claim, _)) in plan.iter().enumerate() {
+                for (i, &(at, kind, claim, _)) in (0..owners).zip(&plan) {
                     if claim == ms {
-                        watch.claimed(at, TaskId(i as u32), kind, Nanos(ms * MS)).map_err(|e| Broke::Oracle(format!("claim: {e}")))?;
+                        watch.claimed(at, TaskId(i), kind, Nanos(ms * MS)).map_err(|e| Broke::Oracle(format!("claim: {e}")))?;
                     }
                 }
                 for &(at, kind, claim, publish) in plan.iter() {
@@ -387,16 +443,19 @@ mod tests {
                     continue;
                 }
                 let mut want: std::vec::Vec<Hung> = std::vec::Vec::new();
-                for (i, &(at, kind, claim, publish)) in plan.iter().enumerate() {
-                    let live = claim <= ms && publish.is_none_or(|p| p > ms);
-                    if live && !named[i] && (ms - claim) * MS >= deadline(kind).0 {
-                        named[i] = true;
-                        want.push(Hung { at, by: TaskId(i as u32), kind, held: Nanos((ms - claim) * MS) });
+                for (i, (&(at, kind, claim, publish), named)) in (0..owners).zip(plan.iter().zip(&mut named)) {
+                    let live = claim <= ms && publish.map_or(true, |p| p > ms);
+                    if live && !*named && (ms - claim) * MS >= deadline(kind).0 {
+                        *named = true;
+                        want.push(Hung { at, by: TaskId(i), kind, held: Nanos((ms - claim) * MS) });
                     }
                 }
                 want.sort_by_key(|h| (h.kind, h.at.0));
-                let mut out: Vec<Hung, TestHeap> = Vec::new_in(TestHeap);
-                watch.tick(Nanos(ms * MS), deadline, &mut out).map_err(|e| Broke::Oracle(format!("tick: {e}")))?;
+                let alloc = heap().alloc();
+                let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
+                with alloc = alloc {
+                    watch.tick(Nanos(ms * MS), deadline, &mut out).map_err(|e| Broke::Oracle(format!("tick: {e}")))?;
+                }
                 if !want.is_empty() {
                     tape.reached("a claim was named hung");
                 }

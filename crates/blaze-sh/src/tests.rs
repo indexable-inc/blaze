@@ -1,8 +1,10 @@
 //! End-to-end sans-IO tests and `blaze-sim` property tests for `blaze-sh`.
 
-use std::collections::BTreeMap;
-use std::string::String as StdString;
-use std::vec::Vec as StdVec;
+#![cfg(test)]
+
+use alloc::collections::BTreeMap;
+use alloc::string::String as StdString;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
@@ -18,21 +20,102 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn err<T: core::fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("unexpected success: {value:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(option: Option<T>) -> T {
+    let Some(value) = option else { panic!("expected Some, got None") };
+    value
+}
+
+#[test]
+fn rust_raw_string_delimiters_keep_braces_inside_cell() {
+    let hashes = "#".repeat(66);
+    let src = alloc::format!("rust {{ r{hashes}\"a\" }}; echo hidden \"{hashes} }}");
+    let tokens = ok(crate::lex::tokenize(&src, alloc()));
+    let tokens = tokens.as_slice();
+    assert_eq!(tokens.len(), 2);
+    assert!(matches!(&tokens[0].kind, crate::lex::TokKind::RustCell(_)));
+    assert_eq!(tokens[0].span.slice(&src), src.as_str());
+}
+
+#[test]
+fn invalid_unicode_escape_has_whole_scalar_spans() {
+    let src = r#""\🦀ok""#;
+    let err = err(crate::lex::tokenize(src, alloc()));
+    assert_eq!(err.span, Span::new(1, 6));
+    let spans = highlight(src, alloc());
+    let spans = spans.as_slice();
+    assert_eq!(spans[1].kind, crate::lex::HighlightKind::Error);
+    assert_eq!(spans[1].span, err.span);
+    assert_eq!(spans[2].span.slice(src), "ok\"");
+}
+
+#[test]
+fn unquoted_c1_control_has_a_whole_scalar_span() {
+    let src = "echo \u{9b}31m";
+    let err = err(crate::lex::tokenize(src, alloc()));
+    assert_eq!(err.kind, ErrorKind::Lex);
+    assert_eq!(err.span, Span::new(5, 7));
+    assert!(highlight(src, alloc()).as_slice().iter().any(|s| {
+        s.kind == crate::lex::HighlightKind::Error && s.span == err.span
+    }));
+}
+
+#[test]
+fn interpolation_shares_submission_budget() {
+    use crate::lex::tokenize_with_limit;
+    let src = r#""(1)(2)""#;
+    assert!(tokenize_with_limit(src, 5, alloc()).is_ok());
+    assert_eq!(err(tokenize_with_limit(src, 4, alloc())).kind, ErrorKind::Budget);
+    assert_eq!(err(tokenize_with_limit(r#""()()""#, 2, alloc())).kind, ErrorKind::Budget);
+}
+
+#[test]
+fn chained_path_highlights_stop_at_token_budget() {
+    let path = ".x".repeat(crate::lex::MAX_TOKENS / 2 + 1);
+    assert_eq!(highlight(&path, alloc()).as_slice().len(), crate::lex::MAX_TOKENS);
+    let mut file = StdString::from("data.json");
+    file.push_str(&path);
+    assert_eq!(highlight(&file, alloc()).as_slice().len(), crate::lex::MAX_TOKENS);
+}
+
+#[test]
+fn floating_unit_rejects_two_to_the_63rd() {
+    let err = err(crate::lex::tokenize("9223372036854775808.0ns", alloc()));
+    assert_eq!(err.kind, ErrorKind::Overflow);
+    assert!(crate::lex::tokenize("9223372036854775807ns", alloc()).is_ok());
+}
+
 #[test]
 fn nested_shell_owners_release_on_error_clone_and_cancellation() {
     let counting = blaze_own::testing::Counting::new(alloc());
     let erased = blaze_own::Erased::new(&counting);
     let a = erased.handle();
     {
-        let block = crate::parse("1 + 2 * 3", a).unwrap();
+        let block = ok(crate::parse("1 + 2 * 3", a));
         let mut copy = block.clone();
-        copy.stmts.clear();
-        assert_eq!(block.stmts.len(), 1);
+        copy.stmts.inner_mut().clear();
+        assert_eq!(block.stmts.as_slice().len(), 1);
         assert!(crate::parse("let x = [1 2 3", a).is_err());
         let err = ShellError::new(ErrorKind::User, Span::ZERO, "failed", a)
             .with_help("first", a)
             .with_help("second", a);
-        assert_eq!(err.help.as_ref().unwrap().as_str(), "second");
+        assert_eq!(some(err.help.as_ref()).as_str(), "second");
 
         let mut machine = Machine::new("open hello.txt", EngineState::new("/work", &[], a));
         assert!(matches!(machine.step(), Step::Need(_)));
@@ -76,7 +159,7 @@ impl FakeHost {
         let mut dirs = BTreeMap::new();
         dirs.insert(
             "/work".into(),
-            std::vec![
+            alloc::vec![
                 ("Cargo.toml".into(), FileKind::File, 45),
                 ("big.bin".into(), FileKind::File, 2_500_000),
                 ("data.json".into(), FileKind::File, 74),
@@ -86,7 +169,7 @@ impl FakeHost {
         );
         dirs.insert(
             "/work/src".into(),
-            std::vec![("main.rs".into(), FileKind::File, 4096)],
+            alloc::vec![("main.rs".into(), FileKind::File, 4096)],
         );
 
         Self {
@@ -111,7 +194,7 @@ impl FakeHost {
                         if !show_hidden && name.starts_with('.') {
                             continue;
                         }
-                        out.push(DirEntry {
+                        out.inner_mut().push(DirEntry {
                             name: Scoped::new(String::from_str(name), alloc),
                             kind: *kind,
                             analysis: None,
@@ -132,7 +215,7 @@ impl FakeHost {
                         name: Scoped::new(String::from_str(p), alloc),
                         kind: FileKind::File,
                         analysis: None,
-                        size: Bytes(bytes.len() as i64),
+                        size: Bytes(ok(i64::try_from(bytes.len()))),
                         modified: self.now,
                         readonly: false,
                     })
@@ -247,7 +330,7 @@ impl FakeHost {
             }),
             Request::ProcessList => {
                 let mut procs = Scoped::new(Vec::new(), alloc);
-                procs.push(ProcEntry {
+                procs.inner_mut().push(ProcEntry {
                     pid: 100,
                     ppid: 1,
                     name: Scoped::new(String::from_str("blaze-shell"), alloc),
@@ -263,14 +346,14 @@ impl FakeHost {
                 if program.as_str() == "upper" {
                     if let Some(data) = stdin {
                         for &b in data.as_slice() {
-                            out.push(b.to_ascii_uppercase());
+                            out.inner_mut().push(b.to_ascii_uppercase());
                         }
                     }
                 } else {
-                    out.extend_from_slice(program.as_bytes());
-                    for arg in args.iter() {
-                        out.push(b' ');
-                        out.extend_from_slice(arg.as_bytes());
+                    out.inner_mut().extend_from_slice(program.as_str().as_bytes());
+                    for arg in &args {
+                        out.inner_mut().push(b' ');
+                        out.inner_mut().extend_from_slice(arg.as_str().as_bytes());
                     }
                 }
                 Answer::External(ExternalResult {
@@ -284,7 +367,7 @@ impl FakeHost {
             }
             Request::EvalRust { prior_cells, code, input_json, .. } => {
                 let priors: StdVec<StdString> =
-                    prior_cells.iter().map(|c| StdString::from(c.as_ref())).collect();
+                    prior_cells.as_slice().iter().map(|c| StdString::from(c.as_ref())).collect();
                 self.rust_calls.push((
                     priors,
                     StdString::from(code.as_str()),
@@ -347,6 +430,202 @@ fn base_state() -> EngineState<'static> {
 }
 
 #[test]
+fn diagnostics_round_interior_offsets_to_the_scalar_start() {
+    let pos = crate::line_col("a\nb🦀!", 5);
+    assert_eq!((pos.line, pos.col, pos.line_start, pos.line_end), (2, 2, 2, 8));
+}
+
+#[test]
+fn explicit_returns_stop_defs_and_closures() {
+    let mut host = FakeHost::new();
+    for src in [
+        "def answer [] { 1; return 42; 2 }; answer",
+        "[42] | each {|x| 1; return $x; 2 } | math sum",
+    ] {
+        assert_eq!(host.run(src, base_state()).value, Value::Int(42));
+    }
+}
+
+#[test]
+fn json_lines_never_returns_a_partial_success() {
+    let mut host = FakeHost::new();
+    let bad = b"1\n{\n3\n";
+    host.files.insert("/work/bad.jsonl".into(), bad.to_vec());
+    let out = host.run("open bad.jsonl", base_state());
+    assert!(matches!(out.value, Value::Error(ref e)
+        if e.kind == ErrorKind::Format && e.message.as_str().contains("line 2")));
+    assert!(crate::builtins::parse_open_preview("bad.jsonl", bad, alloc()).is_none());
+    host.files.insert("/work/good.jsonl".into(), b"1\r\n2".to_vec());
+    assert_eq!(host.run("open good.jsonl | length", base_state()).value, Value::Int(2));
+}
+
+#[test]
+fn repeated_streams_share_a_replay_budget() {
+    let mut machine = Machine::new_with_fuel("loop { print 1 }", base_state(), 1024);
+    let mut streams = 0;
+    loop {
+        match machine.step() {
+            Step::Stream(_) => {
+                streams += 1;
+                assert!(streams < 1024);
+            }
+            Step::Need(_) => panic!("print should not request IO"),
+            Step::Done(out) => {
+                assert!(streams > 0);
+                assert!(matches!(out.value, Value::Error(ref e)
+                    if e.kind == ErrorKind::Budget && e.message.as_str().contains("replay")));
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn completed_machine_releases_replay_buffers_and_ignores_late_answers() {
+    let counting = blaze_own::testing::Counting::new(alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let a = erased.handle();
+    for omit_answer in [false, true] {
+        let mut machine = Machine::new("open hello.txt", EngineState::new("/work", &[], a));
+        let before = counting.live_bytes();
+        assert!(matches!(machine.step(), Step::Need(_)));
+        if !omit_answer {
+            let bytes = with alloc = a { Vec::from_slice(b"hello") };
+            machine.answer(Answer::FileBytes(Scoped::new(bytes, a)));
+        }
+        assert!(matches!(machine.step(), Step::Done(_)));
+        machine.answer(Answer::Ok);
+        assert_eq!(counting.live_bytes(), before);
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn host_requests_see_line_local_cwd_and_path_until_catch_rolls_back() {
+    let mut machine = Machine::new(
+        "try { cd src; $env.PATH = '/custom'; ^missing } catch {|e| which example }",
+        base_state(),
+    );
+    let Step::Need(Request::ChangeDir { path }) = machine.step() else {
+        panic!("expected cd");
+    };
+    assert_eq!(path.as_str(), "/work/src");
+    machine.answer(Answer::ChangedDir(path));
+    assert!(matches!(machine.step(), Step::Need(Request::SpawnExternal { .. })));
+    assert_eq!(machine.request_state().get_env("PATH"), Some("/custom"));
+    assert_eq!(machine.request_state().get_env("PWD"), Some("/work/src"));
+    machine.answer_error(ShellError::new(ErrorKind::External, Span::ZERO, "missing", alloc()), 127);
+    assert!(matches!(machine.step(), Step::Need(Request::Which { .. })));
+    assert_eq!(machine.request_state().get_env("PATH"), Some("/usr/bin"));
+    assert_eq!(machine.request_state().get_env("PWD"), Some("/work"));
+    machine.answer(Answer::FoundPath(None));
+    let Step::Done(out) = machine.step() else { panic!("expected catch to finish") };
+    assert_eq!((out.exit_code, out.state.last_exit), (0, 0));
+}
+
+#[test]
+fn invalid_host_paths_and_wrong_lookup_replies_fail_the_line() {
+    let a = alloc();
+    for invalid in ["", "/work/\0src"] {
+        let mut cd = Machine::new("cd src", base_state());
+        assert!(matches!(cd.step(), Step::Need(Request::ChangeDir { .. })));
+        let path = Scoped::new(with alloc = a { String::from_str(invalid) }, a);
+        cd.answer(Answer::ChangedDir(path));
+        let Step::Done(out) = cd.step() else { panic!("expected cd failure") };
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Io));
+        assert_eq!(out.state.get_env("PWD"), Some("/work"));
+        assert_eq!(out.state.get_env("OLDPWD"), None);
+
+        let mut which = Machine::new("which example", base_state());
+        assert!(matches!(which.step(), Step::Need(Request::Which { .. })));
+        let path = Scoped::new(with alloc = a { String::from_str(invalid) }, a);
+        which.answer(Answer::FoundPath(Some(path)));
+        let Step::Done(out) = which.step() else { panic!("expected lookup failure") };
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Io));
+    }
+    let mut which = Machine::new("which example", base_state());
+    assert!(matches!(which.step(), Step::Need(Request::Which { .. })));
+    which.answer(Answer::Ok);
+    let Step::Done(out) = which.step() else { panic!("expected lookup failure") };
+    assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Io));
+}
+
+#[test]
+fn host_error_status_survives_rollback_and_is_visible_in_the_next_line() {
+    let state = EngineState::new("/work", &[("PWD", "/stale"), ("LAST_EXIT", "stale")], alloc());
+    let mut machine = Machine::new("$env.X = 3; ^missing", state.fork());
+    assert!(matches!(machine.step(), Step::Need(Request::SpawnExternal { .. })));
+    let status = crate::ExternalOutcome::SpawnFailed { errno: 2 }.exit_code();
+    machine.answer_error(ShellError::new(ErrorKind::External, Span::ZERO, "missing", alloc()), status);
+    let Step::Done(out) = machine.step() else { panic!("expected error") };
+    assert!(matches!(&out.value, Value::Error(e) if e.kind == ErrorKind::External));
+    assert_eq!((out.exit_code, out.state.last_exit), (127, 127));
+    assert_eq!(out.state.get_env("X"), None);
+    assert_eq!(out.state.get_env("PWD"), Some("/work"));
+    assert_eq!(state.last_exit, 0);
+    let mut host = FakeHost::new();
+    assert_eq!(host.run("$env.LAST_EXIT", out.state).value, Value::Int(127));
+    for src in ["$env.PWD = '/stale'", "$env.LAST_EXIT = 9"] {
+        assert!(matches!(host.run(src, state.fork()).value, Value::Error(e) if e.kind == ErrorKind::Immutable));
+    }
+}
+
+#[test]
+fn caught_failure_restores_exit_tracking_with_the_state() {
+    let mut host = FakeHost::new();
+    let mut state = base_state();
+    state.last_exit = 17;
+    let out = host.run("try { ^upper; 1 / 0 } catch {|e| 42 }", state);
+    assert_eq!(host.spawns.len(), 1);
+    assert_eq!(out.value, Value::Int(42));
+    assert_eq!((out.exit_code, out.state.last_exit), (0, 0));
+}
+
+#[test]
+fn recursive_defaults_consume_the_evaluation_depth_budget() {
+    let mut host = FakeHost::new();
+    let out = host.run("def recurse [x = (recurse)] { $x }; recurse", base_state());
+    assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn copied_payloads_consume_fuel_even_for_short_expressions() {
+    let mut state = base_state();
+    state.set_var("s", Value::string(&"x".repeat(1024), alloc()), false);
+    state.set_var("b", Value::binary(&[0; 1024], alloc()), false);
+    for src in ["$s + $s", "$s ++ $s", "$b ++ $b", "$s * 2", r#""($s)($s)""#, "$env.X = $s"] {
+        let mut machine = Machine::new_with_fuel(src, state.fork(), 12);
+        let Step::Done(out) = machine.step() else { panic!("unexpected effect") };
+        assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Budget));
+        assert_eq!(out.state.get_env("X"), None);
+    }
+}
+
+#[test]
+fn unit_division_and_range_membership_cover_signed_extremes() {
+    let mut host = FakeHost::new();
+    assert_eq!(host.run("(-3ns) // 2", base_state()).value, Value::Duration(Nanos(-2)));
+    let mut state = base_state();
+    state.set_var("divisor", Value::Int(-1), false);
+    state.set_var("factor", Value::Float(1.0), false);
+    state.set_var("unit", Value::Size(Bytes(i64::MAX)), false);
+    assert_eq!(host.run("$unit * $factor", state.fork()).value, Value::Size(Bytes(i64::MAX)));
+    for unit in [Value::Size(Bytes(i64::MIN)), Value::Duration(Nanos(i64::MIN))] {
+        state.set_var("unit", unit, false);
+        state.set_var("factor", Value::Float(-1.0), false);
+        for src in ["$unit / $divisor", "$unit // $divisor", "$unit * $factor", "$unit / $factor"] {
+            let out = host.run(src, state.fork());
+            assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Overflow));
+        }
+    }
+    for (start, step, n) in [(i64::MIN, 1, i64::MAX), (0, i64::MIN, i64::MIN)] {
+        state.set_var("r", Value::Range(crate::RangeVal { start, step, end: None, inclusive: false }), false);
+        state.set_var("n", Value::Int(n), false);
+        assert_eq!(host.run("$n in $r", state.fork()).value, Value::Bool(true));
+    }
+}
+
+#[test]
 fn arithmetic_precedence_and_units() {
     let mut host = FakeHost::new();
     let st = base_state();
@@ -392,7 +671,7 @@ fn cow_fork_and_transactional_rollback() {
     assert_eq!(branch_b.value, Value::Int(999));
     assert_eq!(branch_b.state.cwd.as_ref(), "/work");
     // Original snapshot untouched!
-    assert_eq!(r1.state.get_var("y").unwrap().value, Value::Int(25));
+    assert_eq!(some(r1.state.get_var("y")).value, Value::Int(25));
     assert_eq!(r1.state.cwd.as_ref(), "/work");
 
     // Immutability check + transactional rollback on error.
@@ -400,7 +679,7 @@ fn cow_fork_and_transactional_rollback() {
     assert_ne!(err.exit_code, 0);
     assert!(matches!(err.value, Value::Error(ref e) if e.kind == ErrorKind::Immutable));
     // `$y` rolled back to 25 because the line failed!
-    assert_eq!(err.state.get_var("y").unwrap().value, Value::Int(25));
+    assert_eq!(some(err.state.get_var("y")).value, Value::Int(25));
 }
 
 #[test]
@@ -410,7 +689,7 @@ fn uniq_checks_numeric_collisions_in_input_order() {
     let mut items = crate::PVec::new(alloc());
     let n = 1i64 << 53;
     for v in [
-        Value::Int(n), Value::Int(n + 1), Value::Float(n as f64),
+        Value::Int(n), Value::Int(n + 1), Value::Float(9_007_199_254_740_992.0),
         Value::Float(-0.0), Value::Int(0), Value::Float(f64::NAN), Value::Float(f64::NAN),
     ] {
         items.push(v);
@@ -492,6 +771,87 @@ fn closures_control_flow_defs_and_try_catch() {
 }
 
 #[test]
+fn direct_data_conversion_obeys_the_reader_depth_limit() {
+    let mut data = blaze_data::Value::Null;
+    for _ in 0..=blaze_json::Limits::SHIPPED.most_depth {
+        data = blaze_data::Value::array_from([data], alloc());
+    }
+    assert!(matches!(Value::from_blaze_data(&data, alloc()), Value::Error(e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn outbound_lists_obey_the_reader_depth_limit() {
+    let mut value = Value::Nothing;
+    for _ in 0..blaze_json::Limits::SHIPPED.most_depth {
+        let mut items = crate::PVec::new(alloc());
+        items.push(value);
+        value = Value::List(items);
+    }
+    assert!(value.try_to_blaze_data(Span::ZERO, alloc()).is_ok());
+    let mut items = crate::PVec::new(alloc());
+    items.push(value);
+    let too_deep = Value::List(items);
+    assert!(matches!(too_deep.try_to_blaze_data(Span::ZERO, alloc()),
+        Err(e) if e.kind == ErrorKind::Budget));
+    assert!(matches!(crate::builtins::to_json_string(&too_deep, true, Span::ZERO, alloc()),
+        Err(e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn repeated_assignments_cannot_build_unbounded_lists() {
+    let mut host = FakeHost::new();
+    let out = host.run("mut x = []; for i in 1..=10000 { $x = [$x] }; $x", base_state());
+    assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn mixed_numbers_compare_without_rounding_large_integers() {
+    use core::cmp::Ordering;
+    let n = Value::Int(i64::MAX);
+    let rounded = Value::Float(9_223_372_036_854_775_808.0);
+    assert_ne!(n, rounded);
+    assert_eq!(n.compare(&rounded), Some(Ordering::Less));
+    assert_eq!(rounded.compare(&n), Some(Ordering::Greater));
+    assert_eq!(Value::Int(0).compare(&Value::Float(-0.5)), Some(Ordering::Greater));
+    assert_eq!(n.compare(&Value::Float(f64::NAN)), None);
+
+    let data = blaze_data::Value::Int(blaze_data::Int::from_u64(u64::MAX));
+    assert!(matches!(Value::from_blaze_data(&data, alloc()), Value::Error(e) if e.kind == ErrorKind::Overflow));
+}
+
+#[test]
+fn automatic_tables_bound_padding_and_preserve_column_order() {
+    let mut rows = crate::PVec::new(alloc());
+    assert!(crate::Table::try_from_list(&rows, alloc()).is_none());
+    for i in 0..17 {
+        let mut row = crate::Record::new(alloc());
+        row.insert_str(&alloc::format!("k{i}"), Value::Int(i));
+        rows.push(Value::Record(row));
+        if i == 1 {
+            let table = some(crate::Table::try_from_list(&rows, alloc()));
+            assert_eq!(table.cell(0, 1), Some(&Value::Nothing));
+            assert_eq!(table.cell(1, 1), Some(&Value::Int(1)));
+        }
+    }
+    assert!(crate::Table::try_from_list(&rows, alloc()).is_none());
+}
+
+#[test]
+fn output_cell_decodes_utf8_across_reads() {
+    let mut chunks = crate::PVec::new(alloc());
+    for byte in "é".bytes() {
+        chunks.push(crate::OutputChunk {
+            at: Nanos(0),
+            stream: crate::OutputStream::Stdout,
+            bytes: blaze_own::Rc::from_slice_in(&[byte], alloc()),
+        });
+    }
+    let output = crate::CommandOutput { exit_code: 0, duration: Nanos(0), chunks };
+    let value = Value::Output(blaze_own::Rc::new_in(output, alloc()));
+    assert_eq!(value.to_display_string(alloc()).as_str(), "é");
+}
+
+#[test]
 fn strings_parse_formats_and_builtins() {
     let mut host = FakeHost::new();
     let st = base_state();
@@ -512,6 +872,154 @@ fn strings_parse_formats_and_builtins() {
 
     let help_tbl = host.run("help", st.fork());
     assert!(matches!(help_tbl.value, Value::Table(ref t) if t.nrows() > 20));
+}
+
+#[test]
+fn rust_operators_reach_the_host_as_one_cell() {
+    let mut host = FakeHost::new();
+    for code in [
+        "x |> f(_, 2) |> g",
+        "x |> f.match { Some(v) => v, None => 0 }",
+        "x.match { a => a } |> g",
+        "x\n  |> f\n  |> g",
+        "(x |> Some)\n  .match { Some(n) => n, None => 0 }",
+        "(x |> f(_, 2)).match\n {\n v => v,\n }",
+        "x |> // first stage\n match\n { v => v }",
+        "x.match { a => a.match { v => v } };",
+        r##"r#" } |> .match "# |> f"##,
+        r"('\\', '{', '\'', '}') /* { /* |> */ } */ |> f",
+        "x |> f(\n [1, 2], // )\n 3)",
+        "comptime fn Partial(comptime T: Type)\n -> Type // body follows\n { T }",
+        "comptime // modifier\n fn Partial(T: Type) -> Type\n { T }",
+        "comptime\n // modifier\n /* nested /* note */ */ fn Id(T: type) -> type\n { T }",
+        "pub comptime /* type */ fn Identity(\n T: type\n) -> type\n { T }",
+    ] {
+        for (prefix, suffix) in [("rust { ", " }"), (":rs ", "")] {
+            let mut src = StdString::from(prefix);
+            src.push_str(code);
+            src.push_str(suffix);
+            assert!(!is_incomplete(&src), "{src}");
+            let before = host.rust_calls.len();
+            let result = host.run(&src, base_state());
+            assert_eq!(result.exit_code, 0, "{src}: {:?}", result.value);
+            assert_eq!(host.rust_calls.len(), before + 1);
+            assert_eq!(some(host.rust_calls.last()).1, code);
+            assert!(highlight(&src, alloc()).as_slice().iter().any(|part| {
+                part.kind == crate::lex::HighlightKind::RustCode && part.span.slice(&src).trim() == code
+            }), "{src}");
+        }
+    }
+}
+
+#[test]
+fn comptime_header_waits_for_body_without_swallowing_the_next_command() {
+    use crate::lex::TokKind;
+
+    for src in [
+        ":rs comptime fn", ":rs comptime fn Partial(", ":rs comptime fn(T: type)",
+        ":rs comptime fn Partial(T: Type) ->", ":rs comptime fn Partial(T: Type) -> Type /* { */",
+        ":rs comptime fn Partial(T: Type) -> Type\n { T |> f.match { x =>",
+    ] {
+        assert!(is_incomplete(src), "{src}");
+        assert_eq!(err(crate::lex::tokenize(src, alloc())).kind, ErrorKind::Lex);
+    }
+    for src in [":rs comptime fn_name()", ":rs notcomptime fn", ":rs \"comptime fn\"", ":rs // comptime fn"] {
+        assert!(!is_incomplete(src), "{src}");
+    }
+    let src = ":rs comptime fn Partial(T: Type) -> Type\r\n { T }\r\necho 1";
+    let tokens = ok(crate::lex::tokenize(src, alloc()));
+    assert!(matches!(&tokens.as_slice()[0].kind, TokKind::RustCell(code)
+        if code.as_str() == "comptime fn Partial(T: Type) -> Type\r\n { T }"));
+    assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline));
+    let tokens = ok(crate::lex::tokenize(":rs comptime\n //bin/echo hello", alloc()));
+    assert!(matches!(&tokens.as_slice()[0].kind, TokKind::RustCell(code)
+        if code.as_str() == "comptime"));
+    assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline));
+}
+
+#[test]
+fn malformed_rust_reply_preserves_history_and_next_cell_recovers() {
+    let mut host = FakeHost::new();
+    let prior = host.run(":rs first()", base_state());
+    let a = prior.state.alloc();
+    let mut machine = Machine::new("$env.X = 3; :rs broken()", prior.state);
+    assert!(matches!(machine.step(), Step::Need(Request::EvalRust { .. })));
+    machine.answer(Answer::Rust(RustEvalResult {
+        ok: true,
+        output_json: Some(Scoped::new(with alloc = a { String::from_str("[1,") }, a)),
+        stdout: Scoped::new(String::new(), a),
+        stderr: Scoped::new(String::new(), a),
+        compile_ms: 0,
+        run_ms: 0,
+    }));
+    let Step::Done(out) = machine.step() else { panic!("expected invalid JSON failure") };
+    assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Format));
+    assert_eq!(out.state.get_env("X"), None);
+    assert_eq!(out.state.rust_cells.len(), 1);
+    assert_eq!(out.state.last_exit, 1);
+    let next = host.run(":rs next()", out.state);
+    assert_eq!((next.exit_code, next.state.last_exit), (0, 0));
+    assert_eq!(next.state.rust_cells.len(), 2);
+    assert_eq!(host.rust_calls[1].0.len(), 1);
+    assert_eq!(host.rust_calls[1].0[0], "first()");
+}
+
+#[test]
+fn shorthand_continuation_stops_before_the_next_shell_command() {
+    use crate::lex::TokKind;
+
+    for src in [":rs x |>", ":rs x |> /* ... */", ":rs x |> match", ":rs x.match", ":rs x.match {"] {
+        assert!(is_incomplete(src), "{src}");
+    }
+    for src in [
+        r#":rs "|>""#, ":rs x // |>", ":rs |x| x > 0", ":rs x.matches()",
+        ":rs x.match_foo()", ":rs x /* .match */", ":rs x | y > 0",
+    ] {
+        assert!(!is_incomplete(src), "{src}");
+    }
+    for src in [":rs [x)", ":rs x }", "rust { (x }", "rust { [x) }"] {
+        assert!(!is_incomplete(src), "{src}");
+        let err = err(crate::lex::tokenize(src, alloc()));
+        assert_eq!(err.kind, ErrorKind::Lex);
+        let spans = highlight(src, alloc());
+        assert!(spans.as_slice().windows(2).any(|pair| {
+            pair[0].kind == crate::lex::HighlightKind::RustCode
+                && pair[0].span.slice(src).contains('x')
+                && pair[1].kind == crate::lex::HighlightKind::Error
+                && pair[1].span == err.span
+        }), "{src}");
+    }
+    for (prefix, opener, accepted) in [
+        (":rs ", "(", 256), ("rust { ", "(", 255),
+        (":rs ", "/*", 256), ("rust { ", "/*", 256),
+    ] {
+        let mut src = StdString::from(prefix);
+        src.push_str(&opener.repeat(accepted));
+        let at = src.len();
+        src.push_str(opener);
+        src.push_str("trailing text");
+        let err = err(crate::lex::tokenize(&src, alloc()));
+        assert_eq!(err.kind, ErrorKind::Budget);
+        assert_eq!(err.span, Span::from_usize(at, at + opener.len()));
+        let spans = highlight(&src, alloc());
+        assert!(spans.as_slice().windows(2).any(|pair| {
+            pair[0].kind == crate::lex::HighlightKind::RustCode
+                && pair[0].span.end == err.span.start
+                && pair[1].kind == crate::lex::HighlightKind::Error
+                && pair[1].span == err.span
+        }), "{src}");
+    }
+    for src in [":rs x // |>\recho 1", ":rs x\n.match.name", ":rs x\n.match_foo"] {
+        let tokens = ok(crate::lex::tokenize(src, alloc()));
+        assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline), "{src}");
+    }
+    let src = ":rs x |>\n f\necho 1 | where $it > 0";
+    let tokens = ok(crate::lex::tokenize(src, alloc()));
+    let tokens = tokens.as_slice();
+    assert!(matches!(&tokens[0].kind, TokKind::RustCell(code) if code.as_str() == "x |>\n f"));
+    assert!(matches!(&tokens[1].kind, TokKind::Newline));
+    assert_eq!(tokens.iter().filter(|t| matches!(&t.kind, TokKind::Pipe)).count(), 1);
+    assert_eq!(tokens.iter().filter(|t| matches!(&t.kind, TokKind::Gt)).count(), 1);
 }
 
 #[test]
@@ -541,7 +1049,7 @@ fn rust_cell_and_fork_preserve_session_history() {
 fn highlight_and_incomplete_detection() {
     let a = alloc();
     let spans = highlight(r#"ls -la | where size > 1mb # comment"#, a);
-    assert!(!spans.is_empty());
+    assert!(!spans.as_slice().is_empty());
     assert!(is_incomplete("if true {"));
     assert!(is_incomplete("ls |"));
     assert!(is_incomplete("rust { fn f() {"));
@@ -563,12 +1071,14 @@ fn hostile_input_never_panics_and_stays_bounded() {
         let len = tape.int_in(1..=16usize, "pieces");
         let mut src = StdString::new();
         for _ in 0..len {
-            let idx = tape.below(TOKENS.len() as u64, "tok") as usize;
+            let idx = tape.index(TOKENS.len(), "tok");
             src.push_str(TOKENS[idx]);
         }
         let a = alloc();
-        let _ = highlight(&src, a);
-        let _ = is_incomplete(&src);
+        if highlight(&src, a).as_slice().len() > crate::lex::MAX_TOKENS {
+            return Err(Broken::Oracle("highlight exceeded the token budget"));
+        }
+        is_incomplete(&src);
         let mut host = FakeHost::new();
         let st = base_state();
         let mut m = Machine::new_with_fuel(&src, st, 2_000);
@@ -638,13 +1148,86 @@ fn external_command_returns_structured_timed_output() {
 }
 
 #[test]
+fn csv_validates_attached_and_separate_separators() {
+    let mut host = FakeHost::new();
+    for src in ["'a;b' | from csv -s ';'", "'a;b' | from csv --separator=';'"] {
+        let out = host.run(src, base_state());
+        assert!(matches!(out.value, Value::Table(t) if t.ncols() == 2), "{src}");
+    }
+    for src in ["'a;b' | from csv -s", "'a;b' | from csv --separator ';;'"] {
+        let out = host.run(src, base_state());
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Type), "{src}");
+    }
+}
+
+#[test]
+fn regex_parses_escaped_class_members_and_validates_every_branch() {
+    let mut host = FakeHost::new();
+    for src in [r"']' =~ '^[a\]|]$'", r"'|' =~ '^[a\]|]$'", r"'a|b' =~ '^a\|b$'"] {
+        assert_eq!(host.run(src, base_state()).value, Value::Bool(true), "{src}");
+    }
+    for src in ["'a' =~ 'a|['", "'a' !~ 'a|[z-a]'", r"'a' =~ 'a|\'"] {
+        let out = host.run(src, base_state());
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Format), "{src}");
+    }
+}
+
+#[test]
+fn external_argv_preserves_attached_flag_values_and_separate_words() {
+    let mut machine = Machine::new(
+        "^tool --format='one 二' -f='' --output 'a b' ./dest -- --literal=ok",
+        base_state(),
+    );
+    let Step::Need(Request::SpawnExternal { args, .. }) = machine.step() else {
+        panic!("expected external command");
+    };
+    let argv: StdVec<&str> = args.as_slice().iter().map(|arg| arg.as_str()).collect();
+    assert_eq!(argv, ["--format=one 二", "-f=", "--output", "a b", "./dest", "--", "--literal=ok"]);
+}
+
+#[test]
+fn external_argv_rejects_adjacent_fragments_and_embedded_nul_before_spawn() {
+    for src in ["^tool 'path'--flag", "^tool prefix'path'"] {
+        assert_eq!(err(crate::parse(src, alloc())).kind, ErrorKind::Parse);
+    }
+    let mut machine = Machine::new(r#"^tool "a\0b""#, base_state());
+    let Step::Done(out) = machine.step() else { panic!("unexpected host effect") };
+    assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Format));
+}
+
+#[test]
+fn piped_nothing_delivers_eof_even_to_a_foreground_external() {
+    let mut machine = Machine::new("sleep 1sec | ^cat", base_state());
+    assert!(matches!(machine.step(), Step::Need(Request::Sleep { .. })));
+    machine.answer(Answer::Ok);
+    let Step::Need(Request::SpawnExternal { stdin: Some(bytes), mode, .. }) = machine.step() else {
+        panic!("expected an explicit pipe after sleep");
+    };
+    assert!(bytes.as_slice().is_empty());
+    assert_eq!(mode, ExternalMode::Capture);
+}
+
+#[test]
+fn foreground_pipeline_keeps_stdin_instead_of_attaching_a_pty() {
+    let mut host = FakeHost::new();
+    for (src, expected) in [("'hi' | upper", "HI"), ("'' | upper", "")] {
+        let out = host.run(src, base_state());
+        assert!(!out.terminal_passthrough);
+        let Value::Output(output) = out.value else { panic!("expected captured pipeline output") };
+        assert_eq!(output.stdout_bytes(alloc()).as_slice(), expected.as_bytes());
+    }
+    assert_eq!(host.spawns.len(), 2);
+    assert!(host.spawns.iter().all(|(_, mode)| *mode == ExternalMode::Capture));
+}
+
+#[test]
 fn external_only_the_last_statement_of_a_line_is_in_the_foreground() {
     let mut host = FakeHost::new();
     let st = base_state();
     host.run("make; ./a.out", st.fork());
     assert_eq!(
         host.spawns,
-        std::vec![
+        alloc::vec![
             (StdString::from("make"), ExternalMode::Capture),
             (StdString::from("./a.out"), ExternalMode::Interactive),
         ]
@@ -653,7 +1236,7 @@ fn external_only_the_last_statement_of_a_line_is_in_the_foreground() {
     // A one-statement line keeps its program in the foreground.
     host.spawns.clear();
     host.run("make", st.fork());
-    assert_eq!(host.spawns, std::vec![(StdString::from("make"), ExternalMode::Interactive)]);
+    assert_eq!(host.spawns, alloc::vec![(StdString::from("make"), ExternalMode::Interactive)]);
 }
 
 #[test]
@@ -690,7 +1273,7 @@ fn rm_defaults_to_trash_and_parses_permanent_flag() {
     );
 
     // Spec documents `-P` and `--permanent`.
-    let spec = crate::builtins::find_spec("rm").expect("rm spec");
+    let Some(spec) = crate::builtins::find_spec("rm") else { panic!("missing rm spec") };
     assert!(spec.flags.contains(&"-P"));
     assert!(spec.flags.contains(&"--permanent"));
 }
@@ -701,19 +1284,19 @@ fn tree_builtin_builds_hierarchical_dataframe() {
     // Extend FakeHost with a nested directory under `/work/src/sub` to test 3 levels and connectors.
     host.dirs.insert(
         "/work/src".into(),
-        std::vec![
+        alloc::vec![
             ("main.rs".into(), FileKind::File, 4096),
             ("sub".into(), FileKind::Dir, 64),
         ],
     );
     host.dirs.insert(
         "/work/src/sub".into(),
-        std::vec![("deep.rs".into(), FileKind::File, 512)],
+        alloc::vec![("deep.rs".into(), FileKind::File, 512)],
     );
     let st = base_state();
 
     // Spec registered with all documented flags.
-    let spec = crate::builtins::find_spec("tree").expect("tree spec");
+    let Some(spec) = crate::builtins::find_spec("tree") else { panic!("missing tree spec") };
     assert!(spec.flags.contains(&"-L"));
     assert!(spec.flags.contains(&"--depth"));
     assert!(spec.flags.contains(&"-a"));
@@ -731,11 +1314,10 @@ fn tree_builtin_builds_hierarchical_dataframe() {
         panic!("expected table from `tree`, got {:?}", res.value);
     };
     assert!(!tbl.default_grid);
-    let col_names: StdVec<&str> =
-        (0..tbl.ncols()).map(|c| tbl.columns.get(c).unwrap().as_ref()).collect();
+    let col_names: StdVec<&str> = tbl.columns.iter().map(|name| name.as_ref()).collect();
     assert_eq!(
         col_names,
-        std::vec!["name", "size", "modified", "type", "path", "tree_prefix", "depth"]
+        alloc::vec!["name", "size", "modified", "type", "path", "tree_prefix", "depth"]
     );
     assert_eq!(tbl.col_display(0), crate::ColDisplay::TreeEntry);
     assert_eq!(tbl.col_display(1), crate::ColDisplay::FileSize);
@@ -750,9 +1332,9 @@ fn tree_builtin_builds_hierarchical_dataframe() {
 
     let rows: StdVec<(&str, &str, &str, i64)> = (0..tbl.nrows())
         .map(|r| {
-            let name = tbl.get_by_name(r, "name").and_then(Value::as_str).unwrap();
-            let path = tbl.get_by_name(r, "path").and_then(Value::as_str).unwrap();
-            let prefix = tbl.get_by_name(r, "tree_prefix").and_then(Value::as_str).unwrap();
+            let name = some(tbl.get_by_name(r, "name").and_then(Value::as_str));
+            let path = some(tbl.get_by_name(r, "path").and_then(Value::as_str));
+            let prefix = some(tbl.get_by_name(r, "tree_prefix").and_then(Value::as_str));
             let depth = match tbl.get_by_name(r, "depth") {
                 Some(Value::Int(d)) => *d,
                 other => panic!("expected int depth, got {other:?}"),
@@ -762,7 +1344,7 @@ fn tree_builtin_builds_hierarchical_dataframe() {
         .collect();
     assert_eq!(
         rows,
-        std::vec![
+        alloc::vec![
             ("src", "src", "├── ", 0),
             ("sub", "src/sub", "│   ├── ", 1),
             ("deep.rs", "src/sub/deep.rs", "│   │   └── ", 2),
@@ -937,6 +1519,38 @@ fn schema_infers_nested_lockfile_types_patterns_and_histograms() {
 }
 
 #[test]
+fn builtin_conversions_reject_invalid_or_unrepresentable_values() {
+    let mut host = FakeHost::new();
+    for src in [
+        "'2024-01-0é' | into datetime",
+        "'2023-02-29' | into datetime",
+        "'2024-01-01T00:00:00Zextra' | into datetime",
+        "'9999-01-01' | into datetime",
+        "'9223372036854775807kb' | into size",
+        "'9223372036854775807s' | into duration",
+        "'NaN' | into float | into int",
+        "'1e30' | into float | math round",
+        "[9223372036854775807 1] | math sum",
+    ] {
+        assert_ne!(host.run(src, base_state()).exit_code, 0, "{src}");
+    }
+    let date = host.run("'1970-01-01T01:00:00.25+01:00' | into datetime", base_state());
+    assert_eq!(date.value, Value::Date(DateTime { utc_ns: 250_000_000, offset_secs: 3600 }));
+}
+
+#[test]
+fn freq_and_sort_preserve_typed_values() {
+    let mut host = FakeHost::new();
+    let result = host.run("[1 '1' 1] | freq", base_state());
+    let Value::Table(table) = result.value else { panic!("expected frequency table") };
+    assert_eq!(table.nrows(), 2);
+    assert_eq!(table.get_by_name(0, "count"), Some(&Value::Int(2)));
+    assert_eq!(table.get_by_name(1, "value").and_then(Value::as_str), Some("1"));
+    let sorted = host.run("[9007199254740993 9007199254740992.0] | sort | first", base_state());
+    assert_eq!(sorted.value, Value::Float(9007199254740992.0));
+}
+
+#[test]
 fn modern_data_shell_syntax_leading_pipe_brackets_projection_files_and_verbs() {
     use blaze_own::Share as _;
     let mut host = FakeHost::new();
@@ -1018,4 +1632,28 @@ fn modern_data_shell_syntax_leading_pipe_brackets_projection_files_and_verbs() {
     let mapped = host.run(r#"Cargo.lock.package | map $"(.name)@(.version)" | .0"#, st.fork());
     assert_eq!(mapped.exit_code, 0, "got {:?}", mapped.value);
     assert_eq!(mapped.value, Value::string("adler2@2.0.1", alloc()));
+}
+
+#[test]
+fn parse_bounds_folded_expression_depth_but_allows_wide_lists() {
+    for suffix in [" + 1", "[]"] {
+        let mut src = StdString::from("1");
+        for _ in 0..crate::parse::MAX_PARSE_DEPTH {
+            src.push_str(suffix);
+        }
+        assert_eq!(err(crate::parse(&src, alloc())).kind, ErrorKind::Budget);
+    }
+    let mut wide = StdString::from("[");
+    for _ in 0..crate::parse::MAX_PARSE_DEPTH {
+        wide.push_str("1 + 1, ");
+    }
+    wide.push_str("1]");
+    assert!(crate::parse(&wide, alloc()).is_ok());
+}
+
+#[test]
+fn truncated_negative_match_patterns_report_parse_errors() {
+    for src in ["match 1 { -", "match 1 { 0..-"] {
+        assert_eq!(err(crate::parse(src, alloc())).kind, ErrorKind::Parse);
+    }
 }

@@ -7,6 +7,7 @@
 //! A text is shaped whole to measure where its lines break, and each line is shaped again on its own.
 use super::font::{Font as SystemFont, FontSource};
 use super::{Attrs, FontId, Glyph, Read, breaks, hangs};
+use crate::numeric::{to_f32, to_f64};
 use harfrust::{
     Buffer, BufferFlags, ClusterLevel, Direction, Feature, Script, ShapeOptions, ShapePlan,
     ShaperFont, Tag,
@@ -120,6 +121,11 @@ fn instance(fonts: &mut super::Fonts, system: &SystemFont) -> Option<Rc<Instance
 }
 
 impl Instance {
+    fn features(&self, kerning: bool) -> &[Feature] {
+        let [own, unkerned] = &self.features;
+        if kerning { own } else { unkerned }
+    }
+
     fn plan(&self, script: Script, rtl: bool, kerning: bool) -> Rc<ShapePlan> {
         let key = (script.tag(), rtl, kerning);
         self.plans
@@ -132,7 +138,7 @@ impl Instance {
                     dir,
                     Some(script),
                     None,
-                    &self.features[usize::from(!kerning)],
+                    self.features(kerning),
                 ))
             })
             .clone()
@@ -153,13 +159,15 @@ impl Instance {
             let plan = self.plan(Script::COMMON, false, false);
             let options = ShapeOptions::new()
                 .plan(Some(&plan))
-                .features(&self.features[1])
+                .features(self.features(false))
                 .point_size(Some(self.size));
             if harfrust::shape(font, &mut buf, options).is_err() {
                 return 0;
             }
-            let (info, pos) = (buf.glyph_infos()[0], buf.glyph_positions()[0]);
-            pos.x_advance - font.glyph_h_advance(harfrust::GlyphId::new(info.glyph_id))
+            let (Some(info), Some(pos)) = (buf.glyph_infos().first(), buf.glyph_positions().first()) else {
+                return 0;
+            };
+            pos.x_advance.saturating_sub(font.glyph_h_advance(harfrust::GlyphId::new(info.glyph_id)))
         })
     }
 }
@@ -184,7 +192,7 @@ pub(crate) fn shape_cells(
     cells: &[&str],
 ) -> Vec<RunGlyph> {
     let Some(inst) = instance(fonts, system) else { return Vec::new() };
-    let mut feats = inst.features[1].clone();
+    let mut feats = inst.features(false).to_vec();
     feats.push(Feature::new(Tag::new(b"calt"), 1, ..));
     feats.push(Feature::new(Tag::new(b"liga"), 1, ..));
     let mut buf = Buffer::new();
@@ -197,11 +205,12 @@ pub(crate) fn shape_cells(
             | BufferFlags::DO_NOT_INSERT_DOTTED_CIRCLE,
     );
     for (i, s) in cells.iter().enumerate() {
+        let Ok(cell) = u32::try_from(i) else { return Vec::new() };
         if s.is_empty() {
-            buf.push(u32::from(' '), i as u32);
+            buf.push(u32::from(' '), cell);
         }
         for c in s.chars() {
-            buf.push(u32::from(c), i as u32);
+            buf.push(u32::from(c), cell);
         }
     }
     let plan =
@@ -217,11 +226,11 @@ pub(crate) fn shape_cells(
         .iter()
         .zip(buf.glyph_positions())
         .map(|(i, p)| RunGlyph {
-            id: i.glyph_id as u16,
+            id: u16::try_from(i.glyph_id).unwrap_or(0),
             cell: i.cluster,
-            adv: (f64::from(p.x_advance) * s) as f32,
-            dx: (f64::from(p.x_offset) * s) as f32,
-            dy: (f64::from(p.y_offset) * s) as f32,
+            adv: to_f32(f64::from(p.x_advance) * s),
+            dx: to_f32(f64::from(p.x_offset) * s),
+            dy: to_f32(f64::from(p.y_offset) * s),
         })
         .collect()
 }
@@ -260,20 +269,22 @@ fn owners(
     let nominal = |u: usize| {
         scalars(units, u, end).next().and_then(|(_, c)| cmap.map_unicode(c)).map(|g| g.to_u32())
     };
-    for k in 0..infos.len() {
-        let c = owner[k];
-        if nominal(c) == Some(infos[k].glyph_id) {
+    for (k, info) in infos.iter().enumerate() {
+        let Some(&c) = owner.get(k) else { break };
+        if nominal(c) == Some(info.glyph_id) {
             continue;
         }
         let ahead = scalars(units, (c + 1).min(end), end).take(4).map(|(u, _)| u);
         let behind =
-            (c.saturating_sub(8).max(start)..c).filter(|&u| !(0xDC00..0xE000).contains(&units[u]));
+            (c.saturating_sub(8).max(start)..c).filter(|&u| {
+                units.get(u).is_some_and(|unit| !(0xDC00..0xE000).contains(unit))
+            });
         let near = ahead
             .chain(behind)
-            .filter(|&u| !owner.contains(&u) && nominal(u) == Some(infos[k].glyph_id))
+            .filter(|&u| !owner.contains(&u) && nominal(u) == Some(info.glyph_id))
             .min_by_key(|&u| (u.abs_diff(c), u > c));
-        if let Some(u) = near {
-            owner[k] = u;
+        if let (Some(u), Some(slot)) = (near, owner.get_mut(k)) {
+            *slot = u;
         }
     }
     owner
@@ -288,7 +299,7 @@ const TAB: f64 = 28.0;
 /// The text's scalars from unit `a` to `b`, each with the unit it starts at (a lone surrogate is U+FFFD).
 fn scalars(units: &[u16], a: usize, b: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
     let mut at = a;
-    char::decode_utf16(units[a..b].iter().copied()).map(move |c| {
+    char::decode_utf16(units.get(a..b).unwrap_or_default().iter().copied()).map(move |c| {
         let i = at;
         let c = c.map_or(0xFFFD, u32::from);
         at += if c > 0xFFFF { 2 } else { 1 };
@@ -299,16 +310,16 @@ fn scalars(units: &[u16], a: usize, b: usize) -> impl Iterator<Item = (usize, u3
 /// The script HarfRust shapes `s` as (ISO 15924), Common when it has none.
 fn script_of(s: Uscript) -> Script {
     let name = PropertyNamesShort::<Uscript>::new().get(s);
-    name.and_then(|n| <[u8; 4]>::try_from(n.as_bytes()).ok())
-        .and_then(|t| Script::from_iso15924_tag(Tag::new(&t)))
-        .unwrap_or(Script::COMMON)
+    let Some(name) = name else { return Script::COMMON };
+    let Ok(tag) = <[u8; 4]>::try_from(name.as_bytes()) else { return Script::COMMON };
+    Script::from_iso15924_tag(Tag::new(&tag)).unwrap_or(Script::COMMON)
 }
 
 /// A glyph as shaped, before it is placed: its face, id and unit, its advance (kern included), how much of that is
 /// space set after the glyph's own advance (tracking, kerning, the kern), and its offset, points.
 #[derive(Clone, Copy)]
 struct Shaped {
-    face: u16,
+    face: usize,
     id: u16,
     idx: usize,
     adv: f64,
@@ -321,7 +332,7 @@ struct Shaped {
 pub(super) struct Typesetter {
     units: Vec<u16>,
     /// Each unit's face (an index into `faces`), its fallback chosen, and the kern after it.
-    face: Vec<u16>,
+    face: Vec<usize>,
     faces: Vec<Rc<Instance>>,
     kern: Vec<f32>,
     script: Vec<Script>,
@@ -353,21 +364,19 @@ fn opportunities(units: &[u16], code: &[bool]) -> Vec<bool> {
     let n = units.len();
     let mut opportunity = vec![false; n + 1];
     for p in LineSegmenter::new_dictionary(LineBreakOptions::default()).segment_utf16(units) {
-        opportunity[p] = true;
+        if let Some(slot) = opportunity.get_mut(p) {
+            *slot = p != 0;
+        }
     }
-    opportunity[0] = false;
     type L = LineBreak;
     let classes = CodePointMapData::<LineBreak>::new();
     let at = |i: usize| {
-        char::decode_utf16(units[i..].iter().copied())
-            .next()
-            .and_then(Result::ok)
-            .map_or(0xFFFD, u32::from)
+        scalars(units, i, n).next().map_or(0xFFFD, |(_, c)| c)
     };
     // The scalar that ends before unit `i`.
     let before = |i: usize| match i {
         0 => None,
-        _ if i >= 2 && (0xDC00..0xE000).contains(&units[i - 1]) => Some(at(i - 2)),
+        _ if i >= 2 && units.get(i - 1).is_some_and(|u| (0xDC00..0xE000).contains(u)) => Some(at(i - 2)),
         _ => Some(at(i - 1)),
     };
     let class = |c: Option<u32>| c.map(|c| classes.get32(c));
@@ -377,9 +386,10 @@ fn opportunities(units: &[u16], code: &[bool]) -> Vec<bool> {
         let c = at(p);
         let this = classes.get32(c);
         let prev = before(p);
-        if code.get(p).copied().unwrap_or(false) && code[p - 1] {
+        let Some(slot) = opportunity.get_mut(p) else { break };
+        if code.get(p) == Some(&true) && code.get(p - 1) == Some(&true) {
             let white = |c: Option<u32>| matches!(c, Some(0x20 | 0x09));
-            opportunity[p] = class(prev)
+            *slot = class(prev)
                 .is_some_and(|c| matches!(c, L::BK | L::CR | L::LF | L::NL))
                 || white(prev) && !white(Some(c));
             p += if c > 0xFFFF { 2 } else { 1 };
@@ -387,9 +397,9 @@ fn opportunities(units: &[u16], code: &[bool]) -> Vec<bool> {
         }
         if (class(prev) == Some(L::HY) || prev == Some(0x2010))
             && this == L::AL
-            && class(before(p - 1)).is_none_or(|a| ends(a) || matches!(a, L::GL | L::CB))
+            && class(before(p - 1)).map_or(true, |a| ends(a) || matches!(a, L::GL | L::CB))
         {
-            opportunity[p] = false;
+            *slot = false;
         }
         p += if c > 0xFFFF { 2 } else { 1 };
     }
@@ -402,7 +412,9 @@ impl Typesetter {
         let opportunity = opportunities(&units, &attrs.code);
         let mut grapheme = vec![false; n + 1];
         for p in GraphemeClusterSegmenter::new().segment_utf16(&units) {
-            grapheme[p] = true;
+            if let Some(slot) = grapheme.get_mut(p) {
+                *slot = true;
+            }
         }
         let bidi = unicode_bidi::utf16::BidiInfo::new(&units, None);
         let paras = bidi.paragraphs.iter().map(|p| (p.range.start, p.range.end, p.level)).collect();
@@ -417,60 +429,66 @@ impl Typesetter {
             let w = if c > 0xFFFF { 2 } else { 1 };
             if matches!(s, Uscript::Common | Uscript::Inherited | Uscript::Unknown) {
                 if let Some(l) = last {
-                    script[i..i + w].fill(l);
+                    if let Some(span) = script.get_mut(i..i + w) {
+                        span.fill(l);
+                    }
                 }
                 continue;
             }
             let s = script_of(s);
             if last.is_none() {
-                script[pending..i].fill(s);
+                if let Some(span) = script.get_mut(pending..i) {
+                    span.fill(s);
+                }
             }
             pending = i + w;
             last = Some(s);
-            script[i..i + w].fill(s);
+            if let Some(span) = script.get_mut(i..i + w) {
+                span.fill(s);
+            }
         }
 
         let mut faces: Vec<Rc<Instance>> = Vec::new();
         let index = |fonts: &mut super::Fonts,
                      faces: &mut Vec<Rc<Instance>>,
                      f: &SystemFont|
-         -> Option<u16> {
+         -> Option<usize> {
             let inst = instance(fonts, f)?;
             Some(match faces.iter().position(|f| Rc::ptr_eq(f, &inst)) {
-                Some(k) => k as u16,
+                Some(k) => k,
                 None => {
+                    let id = faces.len();
                     faces.push(inst);
-                    (faces.len() - 1) as u16
+                    id
                 }
             })
         };
-        let spans: Vec<Option<u16>> =
+        let spans: Vec<Option<usize>> =
             attrs.fonts.iter().map(|f| index(fonts, &mut faces, f)).collect();
         let presents = CodePointSetData::new::<EmojiPresentation>();
-        let mut face = vec![0u16; n];
+        let mut face = vec![0usize; n];
         let mut g = 0;
         while g < n {
             let mut h = g + 1;
-            while h < n && !grapheme[h] {
+            while h < n && grapheme.get(h) == Some(&false) {
                 h += 1;
             }
-            let span = usize::from(attrs.font[g]);
-            let base = spans[span];
-            let cluster = &units[g..h];
+            let span = attrs.font.get(g).copied().unwrap_or(0);
+            let base = spans.get(span).copied().flatten();
+            let Some(cluster) = units.get(g..h) else { break };
             let (mut covered, mut emoji, mut text_style) = (true, false, false);
             for (_, c) in scalars(&units, g, h) {
                 emoji |= c == 0xFE0F || presents.contains32(c);
                 text_style |= c == 0xFE0E;
                 if !invisible(c) {
-                    covered &= base.is_some_and(|b| {
-                        faces[usize::from(b)].font.charmap().map_unicode(c).is_some()
+                    covered &= base.and_then(|b| faces.get(b)).is_some_and(|f| {
+                        f.font.charmap().map_unicode(c).is_some()
                     });
                 }
             }
             let chosen = if covered && !(emoji && !text_style) {
                 base
-            } else {
-                let asked = &attrs.fonts[span];
+            } else if let Some(asked) = attrs.fonts.get(span) {
                 let id = fonts.register(asked);
                 let fb = fonts
                     .shaper
@@ -493,8 +511,12 @@ impl Typesetter {
                     })
                     .clone();
                 index(fonts, &mut faces, &fb).or(base)
+            } else {
+                None
             };
-            face[g..h].fill(chosen.unwrap_or(0));
+            if let Some(span) = face.get_mut(g..h) {
+                span.fill(chosen.unwrap_or(0));
+            }
             g = h;
         }
         if faces.is_empty() {
@@ -535,13 +557,11 @@ impl Typesetter {
         rtl: bool,
         out: &mut Vec<Shaped>,
     ) {
-        if self.faces.is_empty() {
+        let (Some(&face), Some(&script)) = (self.face.get(a), self.script.get(a)) else {
             return;
-        }
-        let face = self.face[a];
-        let inst = &self.faces[usize::from(face)];
-        let kerning = self.kern[a] != 0.0;
-        let script = self.script[a];
+        };
+        let Some(inst) = self.faces.get(face) else { return };
+        let kerning = self.kern.get(a).copied().unwrap_or_default() != 0.0;
         let mut buf = Buffer::new();
         buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
         buf.set_script(Some(script));
@@ -556,14 +576,14 @@ impl Typesetter {
         }
         buf.set_flags(flags);
         let pre: Vec<u32> = scalars(&self.units, ctx.0, a).map(|(_, c)| c).collect();
-        buf.set_pre_context_codepoints(&pre[pre.len().saturating_sub(5)..]);
+        buf.set_pre_context_codepoints(pre.get(pre.len().saturating_sub(5)..).unwrap_or_default());
         // Right to left, clusters count down: AAT deletes a glyph with the buffer reversed, and HarfRust merges a deleted
         // glyph's cluster into the glyph before it in the buffer when that one's is larger, so counting up would hand
         // Geeza Pro's lam-alef ligature's spare alef to the letter after it (the khah of للاختبار would stand for the alef).
-        let cluster = |i: usize| if rtl { (b - i) as u32 } else { i as u32 };
         for (i, c) in scalars(&self.units, a, b) {
+            let Ok(cluster) = u32::try_from(if rtl { b - i } else { i }) else { return };
             // CoreText sets a tab and a line end in the font's space (placed in [`SetLine::place`]).
-            buf.push(if c == 9 || breaks_line(c) { 0x20 } else { c }, cluster(i));
+            buf.push(if c == 9 || breaks_line(c) { 0x20 } else { c }, cluster);
         }
         let post: Vec<u32> = scalars(&self.units, b, ctx.1).take(5).map(|(_, c)| c).collect();
         buf.set_post_context_codepoints(&post);
@@ -572,46 +592,53 @@ impl Typesetter {
             ShaperFont::new(&inst.font).with_scale(i32::from(inst.font.units_per_em()) * SUB);
         let options = ShapeOptions::new()
             .plan(Some(&plan))
-            .features(&inst.features[usize::from(!kerning)])
+            .features(inst.features(kerning))
             .point_size(Some(inst.size));
         if harfrust::shape(&font, &mut buf, options).is_err() {
             return;
         }
         let trak = inst.trak(&font);
         let (infos, positions) = (buf.glyph_infos(), buf.glyph_positions());
-        let units: Vec<usize> = infos
-            .iter()
-            .map(|i| if rtl { b - i.cluster as usize } else { i.cluster as usize })
-            .collect();
+        let mut units = Vec::with_capacity(infos.len().min(4096));
+        for info in infos {
+            let Ok(cluster) = usize::try_from(info.cluster) else { return };
+            let idx = if rtl {
+                let Some(idx) = b.checked_sub(cluster) else { return };
+                idx
+            } else {
+                cluster
+            };
+            if !(a..b).contains(&idx) {
+                return;
+            }
+            units.push(idx);
+        }
         let clusters = owners(&inst.font, &self.units, a, b, infos, units);
-        let grapheme = |k: usize| (0..=clusters[k]).rev().find(|&u| self.grapheme[u]).unwrap_or(0);
+        let grapheme = |i: usize| (0..=i).rev().find(|&u| self.grapheme.get(u) == Some(&true)).unwrap_or(0);
         let from = out.len();
         let mut kerned = Vec::new();
-        for (k, (info, pos)) in infos.iter().zip(positions).enumerate() {
-            let idx = clusters[k];
+        for (k, ((info, pos), &idx)) in infos.iter().zip(positions).zip(&clusters).enumerate() {
             // CoreText sets nothing for a character it hides (a joiner, a mark of direction), not even its kern.
             if !keep.contains(&idx) || pos.x_advance == 0 && self.hidden(idx) {
                 continue;
             }
             // A grapheme is kerned once, after its last glyph in visual order (right to left its marks come before its
             // base): a mark sits on its base as though the base were not.
-            let next = Some(k + 1).filter(|&j| j < infos.len());
-            let last = next.is_none_or(|j| grapheme(j) != grapheme(k));
-            let kern = if last { f64::from(self.kern[idx]) } else { 0.0 };
+            let last = clusters.get(k + 1).map_or(true, |&next| grapheme(next) != grapheme(idx));
+            let kern = if last { self.kern.get(idx).copied().map_or(0.0, f64::from) } else { 0.0 };
+            let id = u16::try_from(info.glyph_id).unwrap_or(0);
             // A glyph's own advance is CoreText's; what shaping added to it (kerning, a mark's attachment) is HarfRust's.
             let (adv, space, added) = if pos.x_advance == 0 {
                 (kern, kern, 0.0)
             } else {
-                let added = f64::from(
-                    pos.x_advance
-                        - font.glyph_h_advance(harfrust::GlyphId::new(info.glyph_id))
-                        - trak,
-                ) * inst.scale;
-                (inst.advance(info.glyph_id as u16) + added + kern, added + kern, added)
+                let added = (f64::from(pos.x_advance)
+                    - f64::from(font.glyph_h_advance(harfrust::GlyphId::new(info.glyph_id)))
+                    - f64::from(trak)) * inst.scale;
+                (inst.advance(id) + added + kern, added + kern, added)
             };
             out.push(Shaped {
                 face,
-                id: info.glyph_id as u16,
+                id,
                 idx,
                 adv,
                 space,
@@ -625,22 +652,23 @@ impl Typesetter {
         // where a caret halves it (Geeza Pro's ر before ح, 1.4 points): it goes to the next grapheme's glyph on that
         // side, past the glyph's own marks, which keep their places.
         if rtl {
-            let start = |i: usize| (0..=i).rev().find(|&u| self.grapheme[u]).unwrap_or(0);
-            for k in from + 1..out.len() {
-                let d = out[k].dx;
-                if d == 0.0 || out[k].adv == 0.0 || (kerned[k - from] - d).abs() >= 1.0e-6 {
+            for (k, &added) in (from..out.len()).zip(&kerned).skip(1) {
+                let Some((glyph, prior)) = out.get_mut(from..=k).and_then(|run| run.split_last_mut()) else { break };
+                let d = glyph.dx;
+                if d == 0.0 || glyph.adv == 0.0 || (added - d).abs() >= 1.0e-6 {
                     continue;
                 }
-                let Some(j) = (from..k).rev().find(|&j| start(out[j].idx) != start(out[k].idx))
-                else {
+                let start = grapheme(glyph.idx);
+                let Some(j) = prior.iter().rposition(|g| grapheme(g.idx) != start) else {
                     continue;
                 };
-                out[k].adv -= d;
-                out[k].space -= d;
-                out[k].dx = 0.0;
-                out[j].adv += d;
-                out[j].space += d;
-                for m in &mut out[j + 1..k] {
+                let Some((base, marks)) = prior.get_mut(j..).and_then(|tail| tail.split_first_mut()) else { break };
+                glyph.adv -= d;
+                glyph.space -= d;
+                glyph.dx = 0.0;
+                base.adv += d;
+                base.space += d;
+                for m in marks {
                     m.dx -= d;
                 }
             }
@@ -657,12 +685,13 @@ impl Typesetter {
     /// The levels of the units `s..e` set as a line (UAX #9's L1: the white space before a tab or a paragraph's end
     /// and at the line's end takes the paragraph's level).
     fn line_levels(&self, s: usize, e: usize, para: Level) -> Vec<Level> {
-        let mut levels = self.levels[s..e].to_vec();
+        let mut levels = self.levels.get(s..e).unwrap_or_default().to_vec();
         let mut trailing = true;
-        for i in (s..e).rev() {
-            match self.classes[i] {
+        let classes = self.classes.get(s..e).unwrap_or_default();
+        for (level, class) in levels.iter_mut().zip(classes).rev() {
+            match class {
                 BidiClass::B | BidiClass::S => {
-                    levels[i - s] = para;
+                    *level = para;
                     trailing = true;
                 }
                 BidiClass::WS
@@ -670,12 +699,15 @@ impl Typesetter {
                 | BidiClass::LRI
                 | BidiClass::RLI
                 | BidiClass::PDI
-                | BidiClass::BN
-                    if trailing =>
-                {
-                    levels[i - s] = para
+                | BidiClass::BN => {
+                    if trailing {
+                        *level = para;
+                    }
                 }
-                _ => trailing = false,
+                BidiClass::AL | BidiClass::AN | BidiClass::CS | BidiClass::EN
+                | BidiClass::ES | BidiClass::ET | BidiClass::L | BidiClass::LRE
+                | BidiClass::LRO | BidiClass::NSM | BidiClass::ON | BidiClass::PDF
+                | BidiClass::R | BidiClass::RLE | BidiClass::RLO => trailing = false,
             }
         }
         levels
@@ -690,33 +722,24 @@ impl Typesetter {
         for (k, &l) in levels.iter().enumerate() {
             match runs.last_mut() {
                 Some(r) if r.2 == l => r.1 = s + k + 1,
-                _ => runs.push((s + k, s + k + 1, l)),
+                Some(_) | None => runs.push((s + k, s + k + 1, l)),
             }
         }
         let max = runs.iter().map(|r| r.2.number()).max().unwrap_or(0);
         let min_odd = runs.iter().map(|r| r.2.number()).filter(|l| l % 2 == 1).min();
         if let Some(min_odd) = min_odd {
             for level in (min_odd..=max).rev() {
-                let mut i = 0;
-                while i < runs.len() {
-                    if runs[i].2.number() >= level {
-                        let mut j = i;
-                        while j < runs.len() && runs[j].2.number() >= level {
-                            j += 1;
-                        }
-                        runs[i..j].reverse();
-                        i = j;
-                    } else {
-                        i += 1;
-                    }
+                for span in runs.split_mut(|r| r.2.number() < level) {
+                    span.reverse();
                 }
             }
         }
         let mut shaped = Vec::new();
         let same = |i: usize, j: usize| {
-            self.face[j] == self.face[i]
-                && self.script[j] == self.script[i]
-                && (self.kern[j] != 0.0) == (self.kern[i] != 0.0)
+            let kerning = |k: usize| self.kern.get(k).copied().unwrap_or_default() != 0.0;
+            self.face.get(j) == self.face.get(i)
+                && self.script.get(j) == self.script.get(i)
+                && kerning(j) == kerning(i)
         };
         let low = |i: usize| self.units.get(i).is_some_and(|u| (0xDC00..0xE000).contains(u));
         for &(a, b, level) in &runs {
@@ -729,7 +752,7 @@ impl Typesetter {
                     Some(it) if same(it.0, i) && self.para(it.0).0 == self.para(i).0 => {
                         it.1 = i + w
                     }
-                    _ => items.push((i, i + w)),
+                    Some(_) | None => items.push((i, i + w)),
                 }
             }
             if rtl {
@@ -741,7 +764,7 @@ impl Typesetter {
                 // (Berkeley Mono's `|>` broken after the `|`) is the paragraph's; the line's start looks back at nothing.
                 let (pa, pb, _) = self.para(x);
                 let mut y1 = y;
-                while y1 < pb && y1 - y < REACH && same(x, y1) && self.levels[y1] == self.levels[x]
+                while y1 < pb && y1 - y < REACH && same(x, y1) && self.levels.get(y1) == self.levels.get(x)
                 {
                     y1 += 1;
                 }
@@ -751,7 +774,23 @@ impl Typesetter {
                 self.shape(x, y1, x..y, (pa, pb), rtl, &mut shaped);
             }
         }
-        SetLine::place(self, s, e, &levels, &shaped)
+        // A malformed shaping result cannot describe a partial line. Keep both line
+        // boundaries available to hit testing, with no glyphs or advance.
+        SetLine::place(self, s, e, &levels, &shaped).unwrap_or_else(|| SetLine {
+            read: Read {
+                glyphs: Vec::new(),
+                xs: Vec::new(),
+                adv: Vec::new(),
+                ltr: para.is_ltr(),
+                width: 0.0,
+                full: 0.0,
+            },
+            start: s,
+            carets: vec![0.0],
+            stops: vec![s, e],
+            alts: Vec::new(),
+            sides: HashMap::new(),
+        })
     }
 
     /// Each unit's advance with each paragraph set whole.
@@ -761,7 +800,9 @@ impl Typesetter {
             for &(a, b, _) in &self.paras {
                 let line = self.whole_line(a, b);
                 for (g, w) in line.read.glyphs.iter().zip(&line.read.adv) {
-                    adv[g.idx] += w;
+                    if let Some(slot) = adv.get_mut(g.idx) {
+                        *slot += w;
+                    }
                 }
             }
             adv
@@ -797,18 +838,18 @@ impl Typesetter {
         let room = width + slack(width);
         let (mut total, mut solid, mut fit) = (0.0, 0.0, None);
         let mut i = start;
-        while i < n {
-            total += adv[i];
-            if !hangs(self.units[i]) {
+        for (&unit, &width) in self.units.iter().zip(adv).skip(start) {
+            total += width;
+            if !hangs(unit) {
                 solid = total;
             }
             i += 1;
             if solid > room {
                 break;
             }
-            if self.opportunity[i] {
+            if self.opportunity.get(i) == Some(&true) {
                 fit = Some(i);
-                if breaks(self.units[i - 1]) {
+                if breaks(unit) {
                     break;
                 }
             }
@@ -823,7 +864,7 @@ impl Typesetter {
         let (mut total, mut cut) = (0.0, None);
         for (j, a) in adv.iter().enumerate().take(n).skip(start) {
             total += a;
-            if self.grapheme[j + 1] {
+            if self.grapheme.get(j + 1) == Some(&true) {
                 if total > room && cut.is_some() {
                     break;
                 }
@@ -835,6 +876,8 @@ impl Typesetter {
 
     /// The `len` units from `start` set as a line.
     pub(super) fn line(&self, start: usize, len: usize) -> Rc<SetLine> {
+        let start = start.min(self.units.len());
+        let len = len.min(self.units.len() - start);
         let (a, b, _) = self.para(start);
         if (start, start + len) == (a, b) {
             return self.whole_line(a, b);
@@ -879,24 +922,25 @@ impl<T> Units<T> {
     }
 
     fn get(&self, u: &usize) -> Option<&T> {
-        self.at[*u - self.from].as_ref()
+        self.at.get(u.checked_sub(self.from)?)?.as_ref()
     }
 
     fn get_mut(&mut self, u: &usize) -> Option<&mut T> {
-        self.at[*u - self.from].as_mut()
+        self.at.get_mut(u.checked_sub(self.from)?)?.as_mut()
     }
 
     fn contains_key(&self, u: &usize) -> bool {
         self.get(u).is_some()
     }
 
-    fn insert(&mut self, u: usize, v: T) {
-        self.at[u - self.from] = Some(v);
+    fn insert(&mut self, u: usize, v: T) -> Option<()> {
+        *self.at.get_mut(u.checked_sub(self.from)?)? = Some(v);
+        Some(())
     }
 
     /// The value at `u`, `v` put there first if it has none.
-    fn or_insert(&mut self, u: usize, v: T) -> &mut T {
-        self.at[u - self.from].get_or_insert(v)
+    fn or_insert(&mut self, u: usize, v: T) -> Option<&mut T> {
+        Some(self.at.get_mut(u.checked_sub(self.from)?)?.get_or_insert(v))
     }
 
     /// The units with a value, in order.
@@ -909,21 +953,14 @@ impl<T> Units<T> {
     }
 }
 
-impl<T> core::ops::Index<&usize> for Units<T> {
-    type Output = T;
-
-    fn index(&self, u: &usize) -> &T {
-        self.get(u).expect("a unit with a value")
-    }
-}
-
 impl SetLine {
     /// The glyphs `shaped` (visual order) of units `s..e` placed from the line's start.
-    fn place(ts: &Typesetter, s: usize, e: usize, levels: &[Level], shaped: &[Shaped]) -> Self {
+    fn place(ts: &Typesetter, s: usize, e: usize, levels: &[Level], shaped: &[Shaped]) -> Option<Self> {
+        let capacity = shaped.len().min(4096);
         let mut read = Read {
-            glyphs: Vec::with_capacity(shaped.len()),
-            xs: Vec::with_capacity(shaped.len()),
-            adv: Vec::with_capacity(shaped.len()),
+            glyphs: Vec::with_capacity(capacity),
+            xs: Vec::with_capacity(capacity),
+            adv: Vec::with_capacity(capacity),
             ltr: levels.iter().all(|l| l.is_ltr()),
             width: 0.0,
             full: 0.0,
@@ -940,34 +977,35 @@ impl SetLine {
         // Where the pen is after each grapheme's last glyph, and where its first glyph with width is drawn.
         let mut after: Units<f64> = Units::new(s, e);
         let mut drawn: Units<f64> = Units::new(s, e);
-        let key = |i: usize| (s..=i).rev().find(|&u| ts.grapheme[u]).unwrap_or(s);
+        let key = |i: usize| (s..=i).rev().find(|&u| ts.grapheme.get(u) == Some(&true)).unwrap_or(s);
+        let rtl_at = |i: usize| -> Option<bool> { Some(levels.get(i.checked_sub(s)?)?.is_rtl()) };
         // Each grapheme's last glyph (visual order), and the space set after its glyphs.
         let mut last: Units<(usize, f64)> = Units::new(s, e);
         // Whether a grapheme's last glyph in the text is its base: right to left, its first glyph in visual order.
         let mut based: Units<bool> = Units::new(s, e);
         for (k, g) in shaped.iter().enumerate() {
-            let c = u32::from(ts.units[g.idx]);
-            let e = last.or_insert(key(g.idx), (k, 0.0));
+            let c = u32::from(*ts.units.get(g.idx)?);
+            let e = last.or_insert(key(g.idx), (k, 0.0))?;
             *e = (k, e.1 + if c == 9 || breaks_line(c) { 0.0 } else { g.space });
-            let rtl = levels[g.idx - s].is_rtl();
+            let rtl = rtl_at(g.idx)?;
             if !rtl || !based.contains_key(&key(g.idx)) {
-                based.insert(key(g.idx), g.idx == key(g.idx));
+                based.insert(key(g.idx), g.idx == key(g.idx))?;
             }
         }
         for (k, g) in shaped.iter().enumerate() {
             let mut g = *g;
-            match u32::from(ts.units[g.idx]) {
+            match u32::from(*ts.units.get(g.idx)?) {
                 // A tab reaches the next stop; a line end takes no room.
                 9 => (g.adv, g.space) = (((pen / TAB).floor() + 1.0) * TAB - pen, 0.0),
                 c if breaks_line(c) => (g.adv, g.space) = (0.0, 0.0),
                 _ => {}
             }
-            let id = ts.faces[usize::from(g.face)].id;
+            let id = ts.faces.get(g.face)?.id;
             read.glyphs.push(Glyph {
                 font: id,
                 id: g.id,
-                x: (pen + g.dx) as f32,
-                y: g.dy as f32,
+                x: to_f32(pen + g.dx),
+                y: to_f32(g.dy),
                 idx: g.idx,
             });
             read.xs.push(pen + g.dx);
@@ -976,32 +1014,30 @@ impl SetLine {
             // Before a glyph with no width (a line end) the caret is at the glyph. The space after a grapheme is
             // halved as after one glyph if its base ends it (a glyph alone, a conjunct after its vowel); a grapheme a
             // mark or a vowel ends has the caret past its space.
-            let space = match last[&key] {
-                (j, space) if j == k && based[&key] => space,
-                _ => 0.0,
-            };
+            let &(j, space) = last.get(&key)?;
+            let space = if j == k && *based.get(&key)? { space } else { 0.0 };
             let from = if g.adv == 0.0 { pen } else { pen - half };
             let to = pen + g.adv - space * 0.5;
-            let e = extent.or_insert(key, (from, to));
+            let e = extent.or_insert(key, (from, to))?;
             e.0 = e.0.min(from);
             e.1 = e.1.max(to);
-            let b = bare.or_insert(key, (pen, pen + g.adv - space));
+            let b = bare.or_insert(key, (pen, pen + g.adv - space))?;
             b.0 = b.0.min(pen);
             b.1 = b.1.max(pen + g.adv - space);
-            let r = raw.or_insert(key, (pen, pen + g.adv));
+            let r = raw.or_insert(key, (pen, pen + g.adv))?;
             r.0 = r.0.min(pen);
             r.1 = r.1.max(pen + g.adv);
             if g.adv > 0.0 {
-                drawn.or_insert(key, pen + g.dx);
+                drawn.or_insert(key, pen + g.dx)?;
             }
             pen += g.adv;
-            after.insert(key, pen);
+            after.insert(key, pen)?;
             half = space * 0.5;
         }
         read.full = pen;
         // A right-to-left grapheme at the line's right end has its leading edge where its glyphs end, as the line's
         // end does: no space set after it.
-        if let Some(g) = shaped.last().filter(|g| levels[g.idx - s].is_rtl()) {
+        if let Some(g) = shaped.last().filter(|g| rtl_at(g.idx) == Some(true)) {
             let k = key(g.idx);
             if let (Some(e), Some(b)) = (extent.get_mut(&k), bare.get(&k)) {
                 e.1 = b.1;
@@ -1009,7 +1045,7 @@ impl SetLine {
         }
         let mut trailing = 0.0;
         let mut t = e;
-        while t > s && hangs(ts.units[t - 1]) {
+        while t > s && hangs(*ts.units.get(t - 1)?) {
             t -= 1;
         }
         for (g, w) in read.glyphs.iter().zip(&read.adv) {
@@ -1017,12 +1053,12 @@ impl SetLine {
                 trailing += w;
             }
         }
-        read.width = (pen - trailing) as f32;
+        read.width = to_f32(pen - trailing);
         // In a right-to-left paragraph the white space a line ends with hangs off its left, before the origin.
         let shift = if ts.para(s).2.is_rtl() { -trailing } else { 0.0 };
         if shift != 0.0 {
             for (g, x) in read.glyphs.iter_mut().zip(&mut read.xs) {
-                g.x += shift as f32;
+                g.x += to_f32(shift);
                 *x += shift;
             }
             for e in extent.values_mut().chain(bare.values_mut()).chain(raw.values_mut()) {
@@ -1042,24 +1078,24 @@ impl SetLine {
         let mut stops = Vec::new();
         for (k, &c) in starts.iter().enumerate() {
             let end = starts.get(k + 1).copied().unwrap_or(e);
-            let (x0, x1) = extent[&c];
-            let (b0, b1) = raw[&c];
-            let rtl = levels[c - s].is_rtl();
+            let &(x0, x1) = extent.get(&c)?;
+            let &(b0, b1) = raw.get(&c)?;
+            let rtl = rtl_at(c)?;
             let bounds: Vec<usize> =
-                (c..end).filter(|&u| u == c || (ts.grapheme[u] && !ts.hidden(u))).collect();
+                (c..end).filter(|&u| u == c || (ts.grapheme.get(u) == Some(&true) && !ts.hidden(u))).collect();
             let n = bounds.len();
-            let step = (b1 - b0) / n as f64;
+            let step = (b1 - b0) / to_f64(n);
             for (j, &u) in bounds.iter().enumerate() {
                 let edge = |j: usize| match (j, rtl) {
                     (0, false) => x0,
                     (0, true) => x1,
                     (j, false) if j == n => x1,
                     (j, true) if j == n => x0,
-                    (j, false) => b0 + step * j as f64,
-                    (j, true) => b1 - step * j as f64,
+                    (j, false) => b0 + step * to_f64(j),
+                    (j, true) => b1 - step * to_f64(j),
                 };
-                carets[u - s] = edge(j);
-                trail.insert(u, edge(j + 1));
+                *carets.get_mut(u - s)? = edge(j);
+                trail.insert(u, edge(j + 1))?;
                 stops.push(u);
             }
         }
@@ -1074,18 +1110,19 @@ impl SetLine {
             if !trail.contains_key(&u) {
                 continue;
             }
-            if let Some(p) = before.filter(|&p| levels[p - s].is_rtl() != levels[u - s].is_rtl()) {
-                let (prtl, urtl) = (levels[p - s].is_rtl(), levels[u - s].is_rtl());
+            let urtl = rtl_at(u)?;
+            if let Some(p) = before.filter(|&p| rtl_at(p) != Some(urtl)) {
+                let prtl = rtl_at(p)?;
                 let ends = match raw.get(&p) {
                     Some(&(x0, x1)) => (if prtl { x0 } else { x1 }, if prtl { 1 } else { -1 }),
-                    None => (trail[&p], if prtl { 1 } else { -1 }),
+                    None => (*trail.get(&p)?, if prtl { 1 } else { -1 }),
                 };
                 let starts = match raw.get(&u) {
                     Some(&(x0, x1)) => (if urtl { x1 } else { x0 }, if urtl { -1 } else { 1 }),
-                    None => (carets[u - s], if urtl { -1 } else { 1 }),
+                    None => (*carets.get(u - s)?, if urtl { -1 } else { 1 }),
                 };
                 let (primary, secondary) = if para_rtl { (starts, ends) } else { (ends, starts) };
-                carets[u - s] = primary.0;
+                *carets.get_mut(u - s)? = primary.0;
                 sides.insert(u, primary.1);
                 alts.push((secondary.0, u, secondary.1));
             }
@@ -1094,27 +1131,30 @@ impl SetLine {
         // The line's end: after its last unit, at that unit's trailing edge, no space set after it (past it, as between
         // graphemes, when a mark ends the grapheme; right to left, where its base is drawn, not where a mark's offset
         // left the pen).
-        carets[e - s] = match starts.last() {
+        let mut following = match starts.last() {
             Some(&c) => {
-                let (x0, x1) = if based[&c] {
-                    bare[&c]
+                let bounds = *bare.get(&c)?;
+                let (x0, x1) = if *based.get(&c)? {
+                    bounds
                 } else {
-                    (drawn.get(&c).copied().unwrap_or(bare[&c].0), after[&c])
+                    (drawn.get(&c).copied().unwrap_or(bounds.0), *after.get(&c)?)
                 };
-                if levels[c - s].is_rtl() { x0 } else { x1 }
+                if rtl_at(c)? { x0 } else { x1 }
             }
             None => 0.0,
         };
         stops.push(e);
         // A unit within a grapheme, or a hidden character, has the caret after it.
-        for u in (s..e).rev() {
-            if carets[u - s].is_nan() {
-                carets[u - s] = carets[u - s + 1];
+        for caret in carets.iter_mut().rev() {
+            if caret.is_nan() {
+                *caret = following;
+            } else {
+                following = *caret;
             }
         }
         stops.sort_unstable();
         stops.dedup();
-        Self { read, start: s, carets, stops, alts, sides }
+        Some(Self { read, start: s, carets, stops, alts, sides })
     }
 }
 
@@ -1126,8 +1166,7 @@ impl SetLine {
 
     /// Where the caret before the unit `index` (counted from the typesetter's start) sits, points from the line's origin.
     pub(super) fn offset(&self, index: usize) -> f64 {
-        let i = index.saturating_sub(self.start).min(self.carets.len() - 1);
-        self.carets[i]
+        self.carets.get(index.saturating_sub(self.start)).or_else(|| self.carets.last()).copied().unwrap_or(0.0)
     }
 
     /// The stop nearest `x`, as CoreText picks it: of stops at one place, the first if `x` is before it and the last

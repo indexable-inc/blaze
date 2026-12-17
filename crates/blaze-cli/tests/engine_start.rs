@@ -31,6 +31,8 @@
 //! Run: `cargo test -p blaze-cli --test engine_start` (needs the toolchain's shelf in the
 //! owner's home, as tests/command_rungs.rs does).
 
+#![cfg(target_os = "macos")]
+
 mod support;
 
 use std::path::Path;
@@ -115,6 +117,7 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
         .current_dir(dir)
         .env("PWD", dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
         .stdout(create(&stdout, "capture blaze's standard output"))
@@ -155,7 +158,6 @@ fn placed(line: &str) -> u32 {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn hello_world_runs_and_the_second_run_replays_its_start_list() {
     fixture("engine_start_hello", &[("Cargo.toml", BIN), ("src/main.rs", HELLO)], |dir, home| {
         let first = blaze(dir, home, "run", &[]);
@@ -190,7 +192,6 @@ const CALLS_LOCAL: &str = "fn main() {\n    fn say() {\n        println!(\"hello
 /// one id for every `main`, the same fn). CONTROL: hello world, whose `main` declares nothing,
 /// runs (`hello_world_runs_and_the_second_run_replays_its_start_list`).
 #[test]
-#[cfg(target_os = "macos")]
 fn a_fn_declared_in_a_body_runs() {
     fixture("engine_start_local", &[("Cargo.toml", BIN), ("src/main.rs", CALLS_LOCAL)], |dir, home| {
         let said = blaze(dir, home, "run", &[]);
@@ -204,7 +205,6 @@ fn a_fn_declared_in_a_body_runs() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn two_passing_tests_run_and_exit_zero() {
     let lib = format!("{PASS}\n{ALSO}");
     fixture("engine_start_two", &[("Cargo.toml", LIB), ("src/lib.rs", &lib)], |dir, home| {
@@ -216,7 +216,6 @@ fn two_passing_tests_run_and_exit_zero() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn a_test_not_run_beside_a_passing_one_exits_nonzero() {
     let lib = format!("{PASS}\n{CALLS_TEST_ONLY_BROKEN}");
     fixture("engine_start_not_run", &[("Cargo.toml", LIB), ("src/lib.rs", &lib)], |dir, home| {
@@ -247,7 +246,6 @@ const EXTRA_BIN: &str = "fn main() {\n    let _ = 1u8;\n}\n";
 /// `a_features_skipped_bin_is_not_walked_over_the_stored_answer`): the skipped word withheld,
 /// the walk refuses that body by name.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_test_after_a_check_walks_past_a_features_skipped_bin() {
     fixture("engine_start_skipped_bin", &[("Cargo.toml", SKIPPING), ("src/lib.rs", PASS), ("src/bin/extra.rs", EXTRA_BIN)], |dir, home| {
         let checked = blaze(dir, home, "check", &[]);
@@ -262,7 +260,6 @@ fn a_test_after_a_check_walks_past_a_features_skipped_bin() {
 /// The failing-assert case: `fails` panics in `assert_eq!(1, 2)`, so it is counted failed and the
 /// command exits 1. Open item D143: the failing-assert path needs code the builder refuses today.
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "D143: the failing assert's code is refused: `NOT RUN fails: core::ptr::read_unaligned (key 5fc05c346c68) [core::core_arch::arm_shared::neon::uint8x16_t] at core/src/ptr/mod.rs:1758:1: ... the const block at expression 1 ...: `offset_of!` (a field's offset from the layout) is not evaluated yet` (t5/cli-start2.txt, 2026-11-19)"]
 fn a_failing_test_beside_a_passing_one_exits_one() {
     let lib = format!("{PASS}\n{FAIL}");
@@ -280,7 +277,6 @@ fn a_failing_test_beside_a_passing_one_exits_one() {
 /// it was under D152's gap, seen 2026-11-19, rounds/wave-1119/t6/cli-start.txt). Needs the
 /// planner's view rows (engine_body_plan.rs) as well as run_ids.rs `workspace_of`'s asks.
 #[test]
-#[cfg(target_os = "macos")]
 fn an_error_no_test_calls_does_not_stop_the_tests() {
     fixture("engine_start_gate", &[("Cargo.toml", LIB), ("src/lib.rs", BROKEN)], |dir, home| {
         let said = blaze(dir, home, "test", &["--", "--deadline", "20s"]);
@@ -317,7 +313,6 @@ const READS_ITS_PACKAGE: &str = "#[test]\nfn runs_in_its_package_root() {\n    l
 /// `CARGO_*` was set, so the asserts fail. The unit test test_drive.rs
 /// `a_members_tests_run_in_its_package_root_told_its_package` holds the in-process control.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_test_runs_in_its_package_root_told_its_package() {
     fixture("engine_start_package_root", &[("Cargo.toml", WORKSPACE), ("pkg/Cargo.toml", PKG), ("pkg/src/lib.rs", READS_ITS_PACKAGE)], |dir, home| {
         let said = blaze(dir, home, "test", &["--", "--deadline", "20s"]);
@@ -345,7 +340,6 @@ const CALLED_BY_MOD_TESTS: &str = "pub fn add(a: u8, b: u8) -> u8 {\n    a + b\n
 /// fn is the test build's key, whose row the walk reads from the stored answer at that unit's
 /// view. Under the old rule it was NOT RUN for "the body ids hold nothing".
 #[test]
-#[cfg(target_os = "macos")]
 fn a_lib_fn_called_by_a_mod_tests_test_runs_after_a_check() {
     fixture("engine_start_mod_tests", &[("Cargo.toml", LIB), ("src/lib.rs", CALLED_BY_MOD_TESTS)], |dir, home| {
         let checked = blaze(dir, home, "check", &[]);
@@ -368,7 +362,6 @@ const CFG_TEST_MAIN: &str = "fn main() {\n    println!(\"{}\", two::f());\n}\n";
 /// for the test unit) the test would run the library's `f`, see 2 and fail; the bin's run is the
 /// control that the library's row says 2.
 #[test]
-#[cfg(target_os = "macos")]
 fn cfg_test_in_a_body_is_true_in_the_test_build_only() {
     fixture("engine_start_cfg_test", &[("Cargo.toml", LIB), ("src/lib.rs", CFG_TEST_LIB), ("src/main.rs", CFG_TEST_MAIN)], |dir, home| {
         let said = blaze(dir, home, "test", &["--", "--deadline", "20s"]);
@@ -390,7 +383,6 @@ const SHARED_MAIN: &str = "mod shared;\n\nfn main() {\n    println!(\"{}\", shar
 /// bin's key: under the old rule only the first holder in rank, the lib, had a row, and the bin
 /// stopped on "the body ids hold nothing").
 #[test]
-#[cfg(target_os = "macos")]
 fn a_file_a_lib_and_a_bin_both_mod_runs_in_the_bin() {
     fixture("engine_start_shared_mod", &[("Cargo.toml", LIB), ("src/lib.rs", SHARED_LIB), ("src/main.rs", SHARED_MAIN), ("src/shared.rs", SHARED)], |dir, home| {
         let said = blaze(dir, home, "run", &[]);
@@ -410,7 +402,6 @@ const TEST_ONLY_ERROR_MAIN: &str = "fn main() {\n    println!(\"{}\", two::g());
 /// clean) still runs. CONTROL of the error's cause: the library's own row is clean, so the run
 /// prints 2.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_type_error_only_under_test_is_reported_and_the_program_still_runs() {
     fixture("engine_start_test_only_error", &[("Cargo.toml", LIB), ("src/lib.rs", TEST_ONLY_ERROR_LIB), ("src/main.rs", TEST_ONLY_ERROR_MAIN)], |dir, home| {
         let checked = blaze(dir, home, "check", &[]);
@@ -440,7 +431,6 @@ const MACRO_METHOD_LIB: &str = "macro_rules! make {\n    () => {\n        pub st
 /// engine_bodies.rs `asked_keys`). CONTROL in the same test: `free()` (a free fn, whose two
 /// keys agree) ran before the fix too; only the method's route changed.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_method_called_by_a_test_and_by_the_bin_runs_after_a_check() {
     fixture("engine_start_method", &[("Cargo.toml", LIB), ("src/lib.rs", METHOD_LIB), ("src/main.rs", METHOD_MAIN)], |dir, home| {
         let checked = blaze(dir, home, "check", &[]);
@@ -460,7 +450,6 @@ fn a_method_called_by_a_test_and_by_the_bin_runs_after_a_check() {
 /// (f) The tempo-hardfork reduction: struct, impl and `mod tests` all from one `macro_rules!`
 /// call. `check`, then `test` in a second command: "ran 1: 1 passed".
 #[test]
-#[cfg(target_os = "macos")]
 fn a_method_a_macro_rules_call_wrote_runs_in_the_test_its_call_wrote() {
     fixture("engine_start_macro_method", &[("Cargo.toml", LIB), ("src/lib.rs", MACRO_METHOD_LIB)], |dir, home| {
         let checked = blaze(dir, home, "check", &[]);
@@ -490,7 +479,6 @@ const CTOR_MAIN: &str = "fn main() {\n    let direct = two::Wrap(2);\n    let ma
 /// called by the bin). CONTROL of the cause: run_ids_tests.rs, the walk with no `Signature`
 /// part, whose constructor has no row.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_tuple_struct_and_a_tuple_variant_constructor_run_after_a_check() {
     fixture("engine_start_ctors", &[("Cargo.toml", LIB), ("src/lib.rs", CTOR_LIB), ("src/main.rs", CTOR_MAIN)], |dir, home| {
         let checked = blaze(dir, home, "check", &[]);
@@ -515,7 +503,6 @@ const BROKEN_CTOR_LIB: &str = "pub struct Wrap(pub Missing);\n\n#[test]\nfn uses
 /// `Untyped`, `TYPES_NOT_CHECKED`, for its constructors: engine_heads.rs `ctor_facts`). The test
 /// that does not touch it runs: the error stops only what reads it.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_constructor_of_an_adt_whose_head_has_an_error_is_not_run() {
     fixture("engine_start_broken_ctor", &[("Cargo.toml", LIB), ("src/lib.rs", BROKEN_CTOR_LIB)], |dir, home| {
         let said = blaze(dir, home, "test", &["--", "--deadline", "20s"]);
@@ -538,7 +525,6 @@ fn a_constructor_of_an_adt_whose_head_has_an_error_is_not_run() {
 /// warm run and a run after deleting `.blaze` while keeping the home store print the edited
 /// output instead of the stale cached `"v1"` expansion.
 #[test]
-#[cfg(target_os = "macos")]
 fn editing_blaze_edition_main_body_rebuilds_warm_and_after_checkout_clean() {
     let main_for = |word: &str| format!("fn main(cx: &Cx, out: Out) -> Result<(), Error> {{\n    out.line(cx, \"{word}\")?;\n    Ok(())\n}}\n");
     fixture("engine_start_blaze_edit_main", &[("Cargo.toml", BLAZE_BIN), ("src/main.rs", &main_for("v1"))], |dir, home| {
@@ -565,7 +551,6 @@ fn editing_blaze_edition_main_body_rebuilds_warm_and_after_checkout_clean() {
 /// cells via `owners.place` instead of recording an unplaced `head_cell_id`). Tested both warm
 /// and after removing `.blaze` while keeping the `home` store.
 #[test]
-#[cfg(target_os = "macos")]
 fn fixing_syntax_error_in_struct_invalidates_stale_failed_bodies() {
     let source = |field: &str| {
         format!(

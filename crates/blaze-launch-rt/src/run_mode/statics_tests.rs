@@ -79,7 +79,7 @@ fn datum(place: Place, bytes: &[u8], words: &[(u32, Option<Target>, i64)], alloc
 
 fn encoded_datum<'a>(sealed: &SealedDatum<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
     let mut out = guard(cap::Vec::new(), alloc);
-    sealed.encode(&mut (&mut *out, alloc));
+    sealed.encode(&mut (&mut out.get_mut().0, alloc));
     out
 }
 
@@ -90,7 +90,7 @@ struct Store {
 
 impl Store {
     fn put(&mut self, bytes: Guarded<'static, cap::Vec<u8>>) -> RecordId {
-        let id = RecordId(blaze_blake3::hash(&bytes));
+        let id = RecordId(blaze_blake3::hash(bytes.as_slice()));
         let alloc = self.records.get().1;
         with alloc = alloc { self.records.get_mut().0.push((id, bytes)); }
         id
@@ -130,6 +130,23 @@ struct Sim {
 /// The simulated writable data area: apart from the reservation, as the native one is.
 const DATA: u64 = 0x9_0000_0000;
 
+impl Sim {
+    fn new(alloc: Alloc<'static>) -> Self {
+        Self {
+            next: AREA,
+            stubbed: guard(cap::Vec::new(), alloc),
+            published: guard(cap::Vec::new(), alloc),
+            copied: guard(cap::Vec::new(), alloc),
+            order: guard(cap::Vec::new(), alloc),
+            written: guard(cap::Vec::new(), alloc),
+            ender: None,
+            data_next: DATA,
+            rooms: guard(cap::Vec::new(), alloc),
+            alloc,
+        }
+    }
+}
+
 impl Memory for Sim {
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
         with alloc = self.alloc { self.stubbed.get_mut().0.push(slot); }
@@ -153,8 +170,9 @@ impl Memory for Sim {
     }
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-        let at = self.next.next_multiple_of(align as u64);
-        self.next = at + len as u64;
+        let at = self.next.checked_next_multiple_of(crate::wide(align))
+            .ok_or(RunModeError::AreaFull { want: crate::wide(len), left: u64::MAX - self.next })?;
+        self.next = at.checked_add(crate::wide(len)).ok_or(RunModeError::AreaFull { want: crate::wide(len), left: u64::MAX - at })?;
         Ok(at)
     }
 
@@ -179,8 +197,8 @@ impl Memory for Sim {
     }
 
     fn reserve_data(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-        let at = self.data_next.next_multiple_of(align as u64);
-        self.data_next = at + len as u64;
+        let at = self.data_next.next_multiple_of(crate::wide(align));
+        self.data_next = at + crate::wide(len);
         Ok(at)
     }
 
@@ -218,7 +236,7 @@ struct Seen {
 /// The entry's stub fired; then the parent's `Declare`, `Data` (when `told` holds any) and
 /// `Publish` of `f`'s record, the acts carried as the native driver does, to the first error.
 fn run(statics: impl IntoIterator<Item = (Symbol, Guarded<'static, cap::Vec<u8>>)>, twice: bool) -> Seen {
-    run_with(code(Alloc::global()), statics, twice, 0)
+    run_with(code(blaze_own::testing::heap().alloc()), statics, twice, 0)
 }
 
 /// [`run`] of the record `code`, with `thread_locals` `ThreadLocals` messages (naming [`DESC`]
@@ -240,54 +258,43 @@ fn run_declaring(
     thread_locals: usize,
     pairs: &[Declared],
 ) -> Seen {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut store = Store { records: guard(cap::Vec::new(), alloc) };
     let f = store.put(code);
     let mut told = guard(cap::Vec::new(), alloc);
     for (symbol, bytes) in statics {
         with alloc = alloc { told.get_mut().0.push(Told { symbol: WireSymbol(symbol.0), record: store.put(bytes) }); }
     }
-    let mut memory = Sim {
-        next: AREA,
-        stubbed: guard(cap::Vec::new(), alloc),
-        published: guard(cap::Vec::new(), alloc),
-        copied: guard(cap::Vec::new(), alloc),
-        order: guard(cap::Vec::new(), alloc),
-        written: guard(cap::Vec::new(), alloc),
-        ender: None,
-        data_next: DATA,
-        rooms: guard(cap::Vec::new(), alloc),
-        alloc,
-    };
+    let mut memory = Sim::new(alloc);
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
     let entry = mode.start(F, &mut acts).expect("the entry is numbered");
     mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
     mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("the entry's stub fires");
     mode.sent();
-    acts.clear();
+    acts.get_mut().0.clear();
 
-    let mut down = std::vec::Vec::new();
-    Down::Declare { pairs: List::of(pairs) }.encode(0, &mut down).expect("Declare encodes");
+    let mut down = guard(cap::Vec::new(), alloc);
+    Down::Declare { pairs: List::of(pairs) }.encode(0, &mut (&mut down.get_mut().0, alloc)).expect("Declare encodes");
     if !told.get().0.is_empty() {
-        Down::Data { data: List::of(told.get().0.as_slice()) }.encode(1, &mut down).expect("Data encodes");
+        Down::Data { data: List::of(told.get().0.as_slice()) }.encode(1, &mut (&mut down.get_mut().0, alloc)).expect("Data encodes");
         if twice {
-            Down::Data { data: List::of(&told.get().0[..1]) }.encode(2, &mut down).expect("Data encodes");
+            Down::Data { data: List::of(&told.get().0[..1]) }.encode(2, &mut (&mut down.get_mut().0, alloc)).expect("Data encodes");
         }
     }
     for n in 0..thread_locals {
         Down::ThreadLocals { descriptor: WireSymbol(DESC.0), ender: WireSymbol(ENDER.0) }
-            .encode(10 + n as u64, &mut down)
+            .encode(10 + crate::wide(n), &mut (&mut down.get_mut().0, alloc))
             .expect("ThreadLocals encodes");
     }
-    Down::Publish { slot: F_WIRE, tier: Tier::Zero, record: f }.encode(4, &mut down).expect("Publish encodes");
-    if let Err(why) = mode.on(Event::Frame(&down), &mut acts) {
+    Down::Publish { slot: F_WIRE, tier: Tier::Zero, record: f }.encode(4, &mut (&mut down.get_mut().0, alloc)).expect("Publish encodes");
+    if let Err(why) = mode.on(Event::Frame(down.as_slice()), &mut acts) {
         return Seen { result: Err(why), memory };
     }
     let mut result = Ok(());
     let mut next = 0;
-    while next < acts.len() && result.is_ok() {
-        let act = acts[next];
+    while next < acts.as_slice().len() && result.is_ok() {
+        let act = acts.as_slice()[next];
         next += 1;
         result = match act {
             Act::Stub { slot } => memory.stub(slot),
@@ -316,7 +323,7 @@ fn run_declaring(
 /// T holds S, itself and f; 2 controls refused".
 #[test]
 fn a_static_is_placed_before_the_record_that_names_it() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let s = datum(Place::ReadOnly, HELLO, &[], alloc);
     let t = datum(
         Place::ReadOnly,
@@ -372,7 +379,7 @@ const ORACLE_G: Symbol = Symbol([2; 32]);
 /// against the same pair of expected addresses each time.
 #[test]
 fn the_oracle_catches_a_wrong_instance_and_a_zero_function_word() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let g = ORACLE_G;
     let pairs = [
         Declared { symbol: WireSymbol(F.0), slot: F_WIRE },
@@ -420,7 +427,7 @@ fn the_oracle_catches_a_wrong_instance_and_a_zero_function_word() {
 /// Prints "run mode: a writable and a zeroed static placed in the data area before f".
 #[test]
 fn a_written_static_is_placed_in_the_data_area() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let zeroed = {
         let sealed = Datum::new_in(Place::Zeroed { len: 64 }, 4, alloc).seal().expect("the zeroed datum seals");
         with alloc = alloc { encoded_datum(&sealed) }
@@ -437,7 +444,7 @@ fn a_written_static_is_placed_in_the_data_area() {
     assert_eq!(&s_bytes[..], &HELLO[..], "S's bytes are its initializer's");
     assert!(t_bytes.is_empty(), "a zeroed static copies nothing");
     assert_eq!(*t_at % 16, 0, "T is aligned as its datum says");
-    assert!(*t_at >= s_at + HELLO.len() as u64, "the two do not overlap");
+    assert!(*t_at >= s_at + crate::wide(HELLO.len()), "the two do not overlap");
     assert_eq!(m.order.get().0.last().copied(), Some("store"), "f's word last: {:?}", m.order.get().0.as_slice());
     let (code_at, code) = &m.copied.get().0[0];
     let code = code.get().0.as_slice();
@@ -478,7 +485,7 @@ fn vtable_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
 /// Prints "run mode: vtable V placed as a datum before h; h's load reads V's word; V holds f's thunk twice and U; 1 control refused".
 #[test]
 fn a_vtable_is_placed_as_a_datum_before_the_record_that_names_it() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let f = Target { space: Space::Func, symbol: F };
     let mut header = [0u8; 40];
     header[8..16].copy_from_slice(&4u64.to_le_bytes());
@@ -518,6 +525,62 @@ const N: Symbol = Symbol([0x77; 32]);
 const ADRP_X1: u32 = 0x9000_0001;
 const LDR_X1: u32 = 0xF940_0021;
 
+#[test]
+fn rejected_tls_descriptor_never_creates_a_pthread_key() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let duplicate = run_with(tls_code(alloc), [(DESC, datum(Place::ReadOnly, HELLO, &[], alloc))], false, 1);
+    assert_eq!(duplicate.result, Err(RunModeError::StaticTwice { symbol: WireSymbol(DESC.0) }));
+    assert_eq!(duplicate.memory.ender, None);
+
+    let mut mode = RunMode::new(alloc);
+    let mut memory = Sim::new(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
+    mode.slots.bound_outside.insert(DESC.0, ());
+    mode.tell_thread_locals(WireSymbol(DESC.0), WireSymbol(ENDER.0), &mut acts).unwrap();
+    assert_eq!(mode.make_thread_locals(&mut memory), Err(RunModeError::DefinedAfterBound { symbol: DESC }));
+    assert_eq!(memory.ender, None);
+
+    let mut mode = RunMode::new(alloc);
+    mode.tell_thread_locals(WireSymbol(DESC.0), WireSymbol(ENDER.0), &mut acts).unwrap();
+    memory.next = u64::MAX - 15;
+    assert!(matches!(mode.make_thread_locals(&mut memory), Err(RunModeError::AreaFull { .. })));
+    assert_eq!(memory.ender, None);
+}
+
+#[test]
+fn tls_words_keep_first_use_indexes_through_table_growth() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut mode = RunMode::new(alloc);
+    let mut memory = Sim::new(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
+    mode.tell_thread_locals(WireSymbol(DESC.0), WireSymbol(ENDER.0), &mut acts).unwrap();
+    mode.make_thread_locals(&mut memory).unwrap();
+    let made = super::thread_locals::made(&mut mode.thread_locals, RecordId([0; 32]), N).unwrap();
+    let mut words = [0u64; 64];
+    for (index, word) in words.iter_mut().enumerate() {
+        let symbol = Symbol([63 - u8::try_from(index).expect("small index"); 32]);
+        let template = super::StaticAt { index: u32::try_from(index).expect("small index"), at: DATA, len: 8, align: 8 };
+        *word = made.index_word(symbol, Ok(template), &mut memory).unwrap();
+        let writes = &memory.written.get().0;
+        let (at, bytes) = &writes[writes.len() - 2];
+        assert_eq!(*at, *word);
+        assert_eq!(bytes.get().0.as_slice(), &crate::wide(index).to_le_bytes());
+        let (count_at, count) = writes.last().unwrap();
+        assert_eq!(*count_at, AREA + u64::try_from(blaze_code::tls::DESC_COUNT).expect("descriptor offset"));
+        assert_eq!(count.get().0.as_slice(), &(crate::wide(index) + 1).to_le_bytes());
+    }
+    let writes = memory.written.get().0.len();
+    for (index, word) in words.iter().enumerate().rev() {
+        let symbol = Symbol([63 - u8::try_from(index).expect("small index"); 32]);
+        assert_eq!(made.index_word(symbol, Err(RunModeError::ThreadLocalsFull), &mut memory), Ok(*word));
+    }
+    assert_eq!(memory.written.get().0.len(), writes);
+    memory.next = u64::MAX - 7;
+    let template = super::StaticAt { index: 64, at: DATA, len: 8, align: 8 };
+    assert!(matches!(made.index_word(N, Ok(template), &mut memory), Err(RunModeError::AreaFull { .. })));
+    assert_eq!(memory.written.get().0.len(), writes, "failed index reservation must not advance the row count");
+}
+
 /// `g`: the access sequence's two loads, `adrp x0, DESC; ldr x0, [x0, DESC]` (the descriptor's
 /// address) and `adrp x1, N; ldr x1, [x1, N]` (`N`'s index), then `ret`.
 fn tls_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
@@ -549,7 +612,7 @@ fn tls_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
 #[test]
 fn a_thread_local_is_numbered_from_its_template_before_the_record_naming_it() {
     use blaze_code::tls::{CAP, DESC_BYTES, DESC_COUNT, descriptor, var_row};
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let template = || datum(Place::ReadOnly, &7u32.to_le_bytes(), &[], alloc);
     let seen = run_with(tls_code(alloc), [(N, template())], false, 1);
     assert_eq!(seen.result, Ok(()), "the run made the descriptor and placed g");
@@ -561,13 +624,14 @@ fn a_thread_local_is_numbered_from_its_template_before_the_record_naming_it() {
     assert_eq!(&n_bytes[..], &7u32.to_le_bytes()[..], "N's template holds its initial value");
     let (desc_index, desc_at, header) = &m.published.get().0[1];
     let header = header.get().0.as_slice();
-    assert_eq!(&header[..], &descriptor(KEY, KEY * 8, 0, CAP, desc_at + DESC_BYTES as u64)[..], "the header");
-    let row_at = desc_at + DESC_BYTES as u64;
+    assert_eq!(&header[..], &descriptor(KEY, KEY * 8, 0, CAP, desc_at + crate::wide(DESC_BYTES))[..], "the header");
+    let row_at = desc_at + crate::wide(DESC_BYTES);
     let row = m.written.get().0.iter().find(|(at, _)| *at == row_at).expect("row 0 written");
     assert_eq!(&row.1.get().0[..], &var_row(4, 8, *n_at, 4)[..], "row 0 is N's template");
-    let count = m.written.get().0.iter().find(|(at, _)| *at == desc_at + DESC_COUNT as u64).expect("count written");
+    let count = m.written.get().0.iter().find(|(at, _)| *at == desc_at + u64::try_from(DESC_COUNT).expect("descriptor offset")).expect("count written");
     assert_eq!(&count.1.get().0[..], &1u64.to_le_bytes()[..], "one row");
-    let index_word = m.written.get().0.last().expect("the index word written");
+    let index_word = &m.written.get().0[1];
+    assert_eq!(m.written.get().0.last().unwrap().0, desc_at + u64::try_from(DESC_COUNT).expect("descriptor offset"));
     assert_eq!(&index_word.1.get().0[..], &0u64.to_le_bytes()[..], "N's index is 0");
     assert_eq!(m.order.get().0.last().copied(), Some("store"), "g's word after every row and word: {:?}", m.order.get().0.as_slice());
     let (code_at, code) = &m.copied.get().0[0];

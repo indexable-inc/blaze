@@ -19,10 +19,12 @@
 //! - **Read**: a run's record is marked in the names stage, whose crate task hands it to
 //!   names/scope.rs `prepare` by its key (the store holds it after the phase's put).
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, StoredPages as _, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
-use blaze_own::{Arena, BTreeMap, FrameSoa, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, SharedAlloc, Vec, cap, replace_linear};
+use bstd::int::Int as _;
 use blaze_proc_macro::patches::{build_scripts, is_registered_build_script};
 use blaze_text::PutDisplay as _;
 use blaze_unit_graph::UnitId;
@@ -101,14 +103,73 @@ fn source_module(Key(key): Key) -> ContentId {
     ContentId::of("blaze-cli build-script source module 1", &key.0)
 }
 
+/// Recheck restored source modules under the same policy as new lookups.
+fn admits_source(
+    handles: &Handles<'_, '_>, graph: &blaze_unit_graph::UnitGraph<'_>,
+    script: UnitId, planned: Option<&PlannedProbe>,
+) -> Result<bool, CliError> {
+    let unit = graph.units.get(script.index())
+        .ok_or_else(|| CliError::Text { what: "build-script module is outside the unit graph" })?;
+    Ok(script_patches_enabled(handles) && planned.is_none()
+        && !build_scripts::requires_archive(unit.name.as_str())
+        && unit.kind == blaze_unit_graph::UnitKind::BuildScript
+        && unit.root.as_str() == "build.rs" && unit.deps.is_empty() && unit.links.is_none()
+        && blaze_proc_macro::script_unit::links_inputs(graph, script).is_empty())
+}
+
 fn patched_script_module(subject: ContentId) -> ContentId {
     ContentId::of("blaze-cli build-script module patched 3", &subject.0)
 }
 
+const RUSTVERSION_ARCHIVE: &str = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f";
+
+/// The version predicate in encoding_rs is the only audited script with a
+/// build dependency. Bind the entire host closure, including the generator
+/// that writes rustversion's version.expr. Never infer purity from its name.
+fn audited_build_deps(
+    handles: &Handles<'_, '_>, made: &crate::names::NamesWorld<'_>,
+    unit: &blaze_unit_graph::Unit<'_>, alloc: blaze_own::Alloc<'_>,
+) -> bool {
+    use blaze_unit_graph::UnitKind;
+    if unit.name.as_str() != "encoding_rs" {
+        return unit.deps.is_empty();
+    }
+    let [edge] = unit.deps.as_slice() else { return false };
+    let graph = made.graph();
+    let Some(dep) = graph.units.get(edge.unit.index()) else { return false };
+    let Some(build_id) = dep.build_script else { return false };
+    let Some(build) = graph.units.get(build_id.index()) else { return false };
+    let Some(lock) = handles.lock else { return false };
+    let Some(parent) = lock.packages.get(unit.package.index()) else { return false };
+    let Some(package) = lock.packages.get(dep.package.index()) else { return false };
+    let blaze_manifest::lock::Checksum::Sha256(sum) = &package.checksum else { return false };
+    edge.name.as_str() == "rustversion" && dep.name.as_str() == "rustversion"
+        && dep.crate_name.as_str() == "rustversion" && dep.version.as_str() == "1.0.23"
+        && lock.entry("rustversion 1.0.23") == Some(dep.package)
+        && parent.deps.contains(&dep.package) && package.deps.is_empty() && package.source.is_crates_io()
+        && sum.as_str() == RUSTVERSION_ARCHIVE
+        && dep.kind == UnitKind::ProcMacro && dep.root.as_str() == "src/lib.rs"
+        && build.package == dep.package && build.name == dep.name && build.version == dep.version
+        && build.kind == UnitKind::BuildScript && build.crate_name.as_str() == "build_script_build"
+        && build.edition == dep.edition && build.feature_side == dep.feature_side
+        && build.root.as_str() == "build/build.rs" && build.build_script.is_none()
+        && [dep, build].iter().all(|u| u.for_host && u.deps.is_empty() && u.features.is_empty() && u.links.is_none())
+        // The generator and macro share the script's host cfg, with only the
+        // macro unit receiving proc_macro. Extra cfgs can disable cfg! or
+        // change the path rustversion uses to include version.expr.
+        && unit.cfg.iter().filter(|atom| atom.name.as_str() != "feature").eq(build.cfg.iter())
+        && dep.cfg.iter().filter(|atom| atom.name.as_str() != "proc_macro").eq(build.cfg.iter())
+        && dep.cfg.iter().any(|atom| atom.name.as_str() == "proc_macro" && atom.value.is_none())
+        && !dep.cfg.iter().any(|atom| matches!(atom.name.as_str(), "cfg_macro_not_allowed" | "host_os"))
+        && blaze_proc_macro::script_unit::served(graph, build_id) == Some(edge.unit)
+        && blaze_proc_macro::script_unit::links_inputs(graph, build_id).is_empty()
+        && !handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == dep.package))
+        && !made.world().corrections.iter().any(|row| row.package == "rustversion" && row.version == "1.0.23")
+        && blaze_fetch::correct::Table::checked_in(alloc).find("rustversion", &package.version).is_none()
+}
+
 struct PatchedScript<'a> {
-    unit: UnitId,
-    served: UnitId,
-    side_cfg: Option<crate::guarded::Scratch<'a, blaze_unit_graph::CfgAtom<'a>>>,
+    env: blaze_build_script::env::Env<'a>,
     output: build_scripts::BuildScriptPatchOutput,
 }
 
@@ -117,6 +178,7 @@ fn try_patched_build_script<'a>(
     world: &crate::names::Names<'_>,
     made: &crate::names::NamesWorld<'_>,
     run: blaze_world::crate_list::RunRow<'_>,
+    verified_packs: &[(ContentId, &str, &str)],
     alloc: blaze_own::Alloc<'a>,
 ) -> Option<PatchedScript<'a>> {
     if !script_patches_enabled(handles) {
@@ -127,15 +189,19 @@ fn try_patched_build_script<'a>(
     let unit = graph.units.get(unit_id.index())?;
     let crate_name = unit.name.as_str();
     let version = unit.version.as_str();
-    let package = handles.lock?.packages.get(unit.package.index())?;
+    let lock = handles.lock?;
+    let package = lock.packages.get(unit.package.index())?;
     let blaze_manifest::lock::Checksum::Sha256(checksum) = &package.checksum else { return None };
     if unit.kind != blaze_unit_graph::UnitKind::BuildScript
+        || !unit.for_host || unit.build_script.is_some() || unit.crate_name.as_str() != "build_script_build"
+        || run.name != crate_name || run.version != version || run.producers().next().is_some()
         || !package.source.is_crates_io()
         || package.name.as_str() != crate_name
         || !build_scripts::matches_audited_archive(crate_name, version, checksum.as_str())
+        || blaze_own::text::format(alloc, core::format_args!("{}", package.version)).as_str() != version
         || unit.root.as_str() != "build.rs"
-        || !unit.deps.is_empty()
-        || handles.members.is_some_and(|members| members.iter().any(|entry| entry.id == unit.package))
+        || !audited_build_deps(handles, made, unit, alloc)
+        || handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == unit.package))
         || unit.links.is_some()
         || !blaze_proc_macro::script_unit::links_inputs(graph, unit_id).is_empty()
         || made.world().corrections.iter().any(|row| row.package == crate_name && row.version == version)
@@ -144,7 +210,13 @@ fn try_patched_build_script<'a>(
     }
     // Standing-list worlds defer opening corrected sources, so the checked-in table also guards
     // eligibility when the world's corrections column has yet to be populated.
-    if !made.has_open_packs()
+    let archive_only = build_scripts::requires_archive(crate_name);
+    if archive_only {
+        let script = Name::new(Kind::Script, ContentId(run.subject));
+        let subject = world.script_module_for_run(script)?.subject;
+        verified_packs.binary_search(&(subject, crate_name, version)).ok()?;
+    }
+    if (archive_only || !made.has_open_packs())
         && blaze_fetch::correct::Table::checked_in(alloc).find(crate_name, &package.version).is_some()
     {
         return None;
@@ -153,7 +225,10 @@ fn try_patched_build_script<'a>(
     let library = graph.units.get(served.index())?;
     // Both units share the resolver's feature side. Refuse an inconsistent graph so the
     // patch and the native script see the same features.
-    if library.features != unit.features {
+    if library.package != unit.package || library.name != unit.name || library.version != unit.version
+        || library.features != unit.features || library.feature_side != unit.feature_side
+        || library.links.is_some() || library.edition != unit.edition
+    {
         return None;
     }
     let target = script_patch_target(handles.env, run.side);
@@ -183,6 +258,45 @@ fn try_patched_build_script<'a>(
         }
     };
     let served_cfg = side_cfg.as_ref().map(|cfg| cfg.as_slice()).unwrap_or(library.cfg.as_slice());
+    if archive_only {
+        // Reconstruct the dev-profile cfg from the target shelf, without
+        // cargo config flags. Even an unrelated extra --cfg adds a variable
+        // to the sandbox. The host of an explicit --target gets no flags.
+        let target_triple = handles.env.target;
+        if target != target_triple.as_str() {
+            return None;
+        }
+        let core = made.world().crates.get(made.world().sysroot.core?.index())?;
+        let mut extra = Vec::with_capacity_in(core.input.cfg.len() + unit.features.len() + 1, alloc);
+        extra.extend(core.input.cfg.iter().copied().filter(|(name, _)| {
+            !matches!(*name, "panic" | "feature" | "debug_assertions")
+        }));
+        extra.push(("debug_assertions", None));
+        extra.extend(unit.features.iter().map(|feature| ("feature", Some(feature.as_str()))));
+        let expected = crate::graph::target_desc_for(target_triple, "unwind", extra.as_slice(), alloc);
+        if served_cfg != expected.cfg.as_slice() {
+            return None;
+        }
+        if !handles.env.target_given {
+            // Build scripts use the host cut's panic strategy independently
+            // of the profile used by the served library.
+            let host = blaze_world::panic::row_panic(target, core.input.cfg.iter().copied()).ok()?;
+            let panic = blaze_world::panic::cfg_value(host);
+            let host_cfg = crate::graph::target_desc_for(target_triple, panic, extra.as_slice(), alloc);
+            if unit.cfg.as_slice() != host_cfg.cfg.as_slice() {
+                return None;
+            }
+        }
+    }
+    let env = blaze_build_script::env(&blaze_build_script::env::Given {
+        package: blaze_build_script::env::PackageFacts {
+            name: crate_name, version,
+            meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: None,
+        },
+        seen: blaze_expand::seen::SeenRoot::Package,
+        features: unit.features.as_slice(), target_cfg: served_cfg, target,
+        host: crate::graph::TRIPLE, deps: &[],
+    }, alloc);
     let differs = |name: &str, expected: &str| {
         let mut values = served_cfg.iter().filter(|atom| atom.name.as_str() == name);
         values.next().and_then(|atom| atom.value.as_ref()).map(|value| value.as_str()) != Some(expected)
@@ -190,10 +304,17 @@ fn try_patched_build_script<'a>(
     };
     // Config-file flags can affect how the build script is compiled or supply extra CARGO_CFG_*
     // values through the served unit, even without rustflags environment variables.
-    let has_custom_env_override = target_cfg.into_iter().any(|(name, expected)| differs(name, expected))
+    let has_custom_env_override = env.get("RUSTC") != Some("rustc")
+        || env.get("TARGET") != Some(target) || env.get("HOST") != Some(crate::graph::TRIPLE)
+        || env.get("OPT_LEVEL") != Some("0") || env.get("CARGO_ENCODED_RUSTFLAGS") != Some("")
+        || ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTC_BOOTSTRAP", "CARGO_CFG_SANITIZE"]
+            .iter().any(|key| env.get(key).is_some())
+        || target_cfg.into_iter().any(|(name, expected)| differs(name, expected))
         || unit.cfg.iter().chain(served_cfg.iter()).any(|atom| {
             let name = atom.name.as_str();
-            name == "procmacro2_semver_exempt" || name == "sanitize" || name.starts_with("libc_unstable_")
+            // env::shout folds ASCII case, so e.g. --cfg SANITIZE="thread"
+            // reaches exactly the same variable as --cfg sanitize="thread".
+            name == "procmacro2_semver_exempt" || name.eq_ignore_ascii_case("sanitize") || name.starts_with("libc_unstable_")
                 || (name == "feature" && !library.features.iter().any(|feature| Some(feature) == atom.value.as_ref()))
         });
     let mut features = Vec::with_capacity_in(library.features.len(), alloc);
@@ -208,7 +329,22 @@ fn try_patched_build_script<'a>(
         features: features.as_slice(),
         has_custom_env_override,
     })?;
-    Some(PatchedScript { unit: unit_id, served, side_cfg, output })
+    Some(PatchedScript { env, output })
+}
+
+fn patched_record(
+    name: Name, package: &str, patched: &build_scripts::BuildScriptPatchOutput,
+    out_dir: &str, alloc: blaze_own::Alloc<'_>,
+) -> Result<Ran, CliError> {
+    let instructions = patched.to_cargo_instructions();
+    let mut outputs = blaze_build_script::outputs::Outputs::read(
+        instructions.as_bytes(), out_dir, blaze_build_script::instr::OutputLimits::DEFAULT, alloc,
+    ).map_err(|_| CliError::Text { what: "invalid Cargo instructions from an audited build-script patch" })?;
+    for (file, contents) in &patched.files {
+        outputs.add_file(file, contents.as_bytes(), blaze_build_script::outputs::FileLimits::DEFAULT, alloc)
+            .map_err(|_| CliError::Text { what: "a patched build script could not record a generated OUT_DIR file" })?;
+    }
+    Ok(crate::scripts::outputs_record(name, &[], crate::scripts::RanAs::Native, &outputs, package).fast_path())
 }
 
 /// Only actual completions release edges. The same frontier computes the publication depths.
@@ -230,13 +366,15 @@ impl<'a> Ready<'a> {
         Self { left, queue }
     }
 
-    fn finish(&mut self, readers: &[usize]) {
+    fn finish(&mut self, readers: &[usize]) -> Result<(), CliError> {
         for &reader in readers {
-            self.left[reader] -= 1;
-            if self.left[reader] == 0 {
+            let left = self.left.get_mut(reader).ok_or(CliError::Text { what: "unknown build script reader" })?;
+            *left = left.checked_sub(1).ok_or(CliError::Text { what: "build script input completed twice" })?;
+            if *left == 0 {
                 self.queue.push(reader);
             }
         }
+        Ok(())
     }
 }
 
@@ -336,6 +474,7 @@ impl ScriptLane {
 /// `get_into` when building its identity table. Its table serves all following lookups.
 struct LookupStore<'a> {
     name: Name,
+    unexpected_list: bool,
     graph: Option<(Key, &'a [u8])>,
 }
 
@@ -359,8 +498,8 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
     fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> { Err(self.refused()) }
     fn map_all_for_maintenance(&mut self, _: &Cx) -> Result<(), CliError> { Err(self.refused()) }
     fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> { Err(self.refused()) }
-    fn public_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no public crate list") }
-    fn toolchain_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no toolchain crate list") }
+    fn public_crates(&mut self, _: &[ContentId]) { self.unexpected_list = true; }
+    fn toolchain_crates(&mut self, _: &[ContentId]) { self.unexpected_list = true; }
     fn keep_with_toolchain(&mut self, _: Key) -> Result<(), CliError> { Err(self.refused()) }
     fn kept(&self) -> crate::store::StoreKept { crate::store::StoreKept::default() }
 }
@@ -436,12 +575,14 @@ impl ModuleJob<'_> {
                 payload: Vec::new_in(heap.shared()),
             })),
             Self::Proc { elided, mut crates, home_root, checkout, graph, scripts_producer, compile } => {
-                let mut handed = LookupStore { name, graph: None };
+                let mut handed = LookupStore { name, graph: None, unexpected_list: false };
                 let mut inputs = Vec::new_in(alloc);
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
                 let place = crate::macros::Place { home_root, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, elided, slot, &drive(inputs), frame, frame)?
+                let did = crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, elided, slot, &drive(inputs), frame, frame)?;
+                if handed.unexpected_list { return Err(handed.refused()); }
+                did
             }
         };
         let answer = match did {
@@ -475,17 +616,25 @@ enum Dispatch<'f, 'j> {
 }
 
 /// Also signals when the pool rejects a job before calling its closure. Joining the handle
-/// then gives the original task error. Each flag is set once. The park token covers a
-/// completion racing the coordinator's scan, including when several wakes coalesce.
-pub(crate) struct Notice<'a> {
-    pub(crate) finished: &'a bstd::sync::Flag,
-    pub(crate) waiter: &'a blaze_core::wait::Parker,
+/// then gives the original task error. Publish before waking so coalesced wakes cannot
+/// hide completed workers. A wave needs only a count when no particular job is awaited.
+pub(crate) enum Notice<'a> {
+    One { finished: &'a bstd::sync::Flag, waiter: &'a blaze_core::wait::Parker },
+    Wave { completed: &'a bstd::sync::Seq, waiter: &'a blaze_core::wait::Parker },
 }
 
 impl Drop for Notice<'_> {
     fn drop(&mut self) {
-        self.finished.set();
-        self.waiter.unpark();
+        match self {
+            Notice::One { finished, waiter } => {
+                finished.set();
+                waiter.unpark();
+            }
+            Notice::Wave { completed, waiter } => {
+                completed.advance();
+                waiter.unpark();
+            }
+        }
     }
 }
 
@@ -514,7 +663,7 @@ pub(crate) fn wait_finished(
         let slice_end = blaze_core::wait::Deadline::after(now, cancel_slice);
         let bounded = match overall {
             Some(limit) if limit < slice_end => Some(limit),
-            _ => Some(slice_end),
+            Some(_) | None => Some(slice_end),
         };
         // Parker retains an unpark token if completion arrives before park.
         let why = match waiter.park(task, bounded, &wait_clock) {
@@ -524,7 +673,7 @@ pub(crate) fn wait_finished(
                 if ready() {
                     return Ok(());
                 }
-                if overall.is_none_or(|limit| !limit.passed(blaze_core::wait::Clock::now(&wait_clock))) {
+                if overall.map_or(true, |limit| !limit.passed(blaze_core::wait::Clock::now(&wait_clock))) {
                     continue;
                 }
                 bstd::task::TaskWhy::Unended {
@@ -584,21 +733,26 @@ impl PoolSlots {
     pub(crate) fn free(&self) -> bool { self.used.get() < self.width }
     pub(crate) fn free_slots(&self) -> usize { self.width - self.used.get() }
     pub(crate) fn used(&self) -> usize { self.used.get() }
-    pub(crate) fn take(&self) { self.take_n(1); }
-    pub(crate) fn take_n(&self, n: usize) {
-        assert!(
-            n != 0 && n <= self.free_slots(),
-            "invalid reservation of {n} worker slot(s) for pool width {} (used {})",
-            self.width,
-            self.used.get(),
-        );
-        self.used.set(self.used.get() + n);
+    pub(crate) fn take(&self) -> Result<(), CliError> {
+        self.take_n(1).then_some(()).ok_or(CliError::Text { what: "no worker slot available for Names" })
     }
-    pub(crate) fn release(&self) { self.release_n(1); }
-    pub(crate) fn release_n(&self, n: usize) {
+    fn take_n(&self, n: usize) -> bool {
+        if n == 0 || n > self.free_slots() {
+            return false;
+        }
+        self.used.set(self.used.get() + n);
+        true
+    }
+    pub(crate) fn release(&self) -> Result<(), CliError> {
+        self.release_n(1).then_some(()).ok_or(CliError::Text { what: "no reserved Names worker slot to release" })
+    }
+    fn release_n(&self, n: usize) -> bool {
         let used = self.used.get();
-        assert!(n != 0 && n <= used, "invalid release of {n} worker slot(s) with {used} reserved");
+        if n == 0 || n > used {
+            return false;
+        }
         self.used.set(used - n);
+        true
     }
 }
 
@@ -613,6 +767,7 @@ pub(crate) struct ScriptQueue<'s> {
     native_running: usize,
     cold_running_by_mode: [usize; 2],
     cold_warmed: [bool; 2],
+    elided_macros: Option<&'s [ContentId]>,
     compile_inputs: Option<crate::native_module_compile::CompileInputs<'s>>,
     /// Strong wave lease holding `NativeWaveCache` alive across sequential and concurrent cold
     /// native compiles in `Stage::Scripts` so the isolated warmup leader's `SharedNativeCodeCache`,
@@ -638,12 +793,13 @@ impl<'s> ScriptQueue<'s> {
         let width = scope.workers();
         #[cfg(test)]
         let width = if runner_clock().is_some() { handles.workers.get() } else { width };
-        let width = width.min(handles.workers.get()) as usize;
+        let width = usize::try_from(width.min(handles.workers.get())).unwrap_or(usize::MAX);
         Self {
             scope, jobs, waiter: jobs.alloc(blaze_core::wait::Parker::new()),
             slots: jobs.alloc(PoolSlots { width, used: core::cell::Cell::new(0) }),
             width, native_running: 0,
             cold_running_by_mode: [0, 0], cold_warmed: [false, false],
+            elided_macros: None,
             compile_inputs: None,
             wave_lease: None,
             unit_weights: Vec::new_in(jobs),
@@ -796,20 +952,22 @@ impl<'s> ScriptQueue<'s> {
         self.cold_waiting.clear();
         let mut failure = None;
         while let Some((_, run)) = self.running.pop_first() {
-            if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
+            if let Err(error) = run.handle.join(cx) { failure.get_or_insert(CliError::Pool(error)); }
             // Frame cells have no destructor. Drop an unconsumed worker result on error.
             drop(run.output.lock().take());
-            self.slots.release_n(run.reserved_slots);
+            if !self.slots.release_n(run.reserved_slots) {
+                failure.get_or_insert(CliError::Text { what: "invalid Scripts reservation during drain" });
+            }
             if let Some(mode) = run.cold_mode {
                 self.cold_running_by_mode[mode.index()] =
                     self.cold_running_by_mode[mode.index()].saturating_sub(1);
             }
         }
         while let Some(handle) = self.joined_later.pop() {
-            if let Err(error) = handle.join(cx) { failure.get_or_insert(error); }
+            if let Err(error) = handle.join(cx) { failure.get_or_insert(CliError::Pool(error)); }
         }
         match failure {
-            Some(error) => Err(CliError::Pool(error)),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -837,7 +995,7 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn urgent(&self) -> bool {
-        self.order.first_key_value().is_some_and(|((leaf, _), _)| !leaf)
+        self.order.first_key_value().map_or(false, |((leaf, _), _)| !leaf)
     }
 
     pub(crate) fn urgent_ready(&self) -> bool {
@@ -874,7 +1032,7 @@ impl<'f> Completed<'f> {
 fn script_answer(name: Name, ran: Ran, frame: &Frame) -> Result<Did<'_>, CliError> {
     match ran {
         Ran::NeedsModule => Err(CliError::Text { what: "a source refusal escaped native module admission" }),
-        Ran::Made(record) => Ok(record.into_held(frame).map_or_else(|_| work::held_refused(name), Did::Done)),
+        Ran::Made(record) | Ran::FastPath(record) => Ok(record.into_held(frame).map_or_else(|_| work::held_refused(name), Did::Done)),
         Ran::Failed { what, words, hole } => {
             let failure = TaskFailure { name, why: Why::Refused { what, rule: crate::scripts::RULE } };
             let said = core::str::from_utf8(&words).map_err(|_| CliError::Text { what: "a build script's failure words are not UTF-8" })?;
@@ -897,8 +1055,11 @@ pub(crate) struct ScriptsStage<'f> {
     ///   proc-macro subjects (distinct feature sets or host-feature sides) each validate against
     ///   their own unit's planned probe state rather than colliding by subject.
     /// - `planned_script_probes` is keyed by `MacroModule` subject for build scripts.
-    planned_macro_probes: Vec<(blaze_unit_graph::UnitId, PlannedProbe), &'f Frame>,
-    planned_script_probes: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    planned_macro_probes: GuardedVec<'f, (blaze_unit_graph::UnitId, PlannedProbe)>,
+    identity_pack: Option<ContentId>,
+    /// Sorted module subjects and exact releases whose complete packs passed at planning.
+    verified_packs: Vec<(ContentId, &'static str, &'static str), &'f Frame>,
+    planned_script_probes: GuardedVec<'f, (ContentId, PlannedProbe)>,
     /// Each planned task's reads, by name, sorted: what its plan hands it.
     reads: Vec<(Name, Vec<Name, &'f Frame>), &'f Frame>,
     runs: Vec<RunPlan<'f>, &'f Frame>,
@@ -909,14 +1070,14 @@ pub(crate) struct ScriptsStage<'f> {
     /// out, `None` when it failed.
     made: Vec<(Name, Option<(Key, ContentId)>), &'f Frame>,
     /// Each task's result, in the order entered.
-    pub(crate) results: Vec<Published<'f>, &'f Frame>,
+    pub(crate) results: GuardedVec<'f, Published<'f>>,
     /// Each planned `Given` cell of a build script's read, by name, sorted, with today's answer
     /// from the sweep's row (engine_script_reads.rs `plan`).
     given: Vec<(Name, ContentId, crate::engine_script_reads::ReadKind), &'f Frame>,
     /// Each newly observed `Given` cell made inline by a script in this request, by name, sorted,
     /// with the answer first merged: a later script observing a different answer for the same cell
     /// is reported as `CliError::Changed` instead of colliding in `engine.rs` `merge` (rule 21).
-    made_given: Vec<(Name, ContentId), &'f Frame>,
+    made_given: BTreeMap<Name, ContentId, &'f Frame>,
     /// Each read of the checkout a run of this request made, with the script that read it: the
     /// leaf rows the answer keeps, and the `Given` records of reads no plan holds.
     fresh: Vec<(Name, crate::engine_script_reads::CheckoutRead), &'f Frame>,
@@ -1044,20 +1205,24 @@ impl PlannedProbe {
 /// Sorted `(subject, PlannedProbe)` and per-unit `(UnitId, PlannedProbe)` tables emitted by
 /// [`plan_dep_probe_tags`].
 pub(crate) struct PlannedDepProbes<'f> {
+    /// Subject whose complete identity-macro pack was authenticated for this graph.
+    identity_pack: Option<ContentId>,
     /// Per-subject aggregated probe tags for `MacroModule` task keying & ready-wake validation.
-    pub(crate) proc_macros: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    pub(crate) proc_macros: GuardedVec<'f, (ContentId, PlannedProbe)>,
     /// Per-unit exact probe tags for `macros::list` (distinguishes duplicate proc-macro subjects
     /// with distinct feature sets or host-feature sides).
-    pub(crate) proc_macro_units: Vec<(blaze_unit_graph::UnitId, PlannedProbe), &'f Frame>,
-    pub(crate) script_modules: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    proc_macro_units: GuardedVec<'f, (blaze_unit_graph::UnitId, PlannedProbe)>,
+    pub(crate) script_modules: GuardedVec<'f, (ContentId, PlannedProbe)>,
 }
 
 impl<'f> PlannedDepProbes<'f> {
     pub(crate) fn empty(frame: &'f Frame) -> Self {
+        let alloc = frame.arena().alloc();
         Self {
-            proc_macros: Vec::new_in(frame),
-            proc_macro_units: Vec::new_in(frame),
-            script_modules: Vec::new_in(frame),
+            proc_macros: GuardedVec::new_in(alloc),
+            proc_macro_units: GuardedVec::new_in(alloc),
+            identity_pack: None,
+            script_modules: GuardedVec::new_in(alloc),
         }
     }
 
@@ -1087,10 +1252,10 @@ impl<'f> PlannedDepProbes<'f> {
     }
 }
 
-pub(crate) struct ScopedModuleSets<'f> {
-    pub(crate) scripts: Vec<Name, &'f Frame>,
-    pub(crate) script_modules: Vec<ContentId, &'f Frame>,
-    pub(crate) macro_modules: Vec<ContentId, &'f Frame>,
+struct ScopedModuleSets<'f> {
+    scripts: &'f [Name],
+    script_modules: &'f [ContentId],
+    macro_modules: &'f [ContentId],
 }
 
 fn scoped_module_sets<'f>(
@@ -1099,10 +1264,14 @@ fn scoped_module_sets<'f>(
     frame: &'f Frame,
 ) -> ScopedModuleSets<'f> {
     let list = world.list();
-    let mut allowed_scripts: Vec<Name, &'f Frame> = Vec::new_in(frame);
-    let mut stack: Vec<Name, &'f Frame> = Vec::new_in(frame);
-    let mut script_modules: Vec<ContentId, &'f Frame> = Vec::new_in(frame);
-    let mut macro_modules: Vec<ContentId, &'f Frame> = Vec::new_in(frame);
+    // Each run enters the work list once, even when several readers need its links.
+    let runs = list.runs().count();
+    let mut seen = blaze_own::BTreeSet::new_in(frame);
+    let mut allowed_scripts = Vec::with_capacity_in(runs, frame);
+    let mut script_modules = Vec::with_capacity_in(list.modules().count() + runs, frame);
+    // The stored macro subjects are deduplicated. Distinct rows can share one.
+    let macro_rows = (0..list.len()).filter(|&at| list.proc_macro(at)).count();
+    let mut macro_modules = Vec::with_capacity_in(macro_rows, frame);
     for at in 0..list.len() {
         if !scoped.allows(at) {
             continue;
@@ -1110,37 +1279,38 @@ fn scoped_module_sets<'f>(
         if list.proc_macro(at) {
             macro_modules.push(crate::macros::subject_of(list.package(at), list.version(at)));
         }
-        if let Some(script) = world.script_of(at)
-            && !allowed_scripts.contains(&script)
-        {
+        if let Some(script) = world.script_of(at).filter(|script| seen.insert(*script)) {
             allowed_scripts.push(script);
-            stack.push(script);
         }
         if let Some(module) = world.script_module_of(at) {
             script_modules.push(module.subject);
         }
     }
-    while let Some(script) = stack.pop() {
+    let mut next = 0;
+    while let Some(&script) = allowed_scripts.get(next) {
+        next += 1;
         if let Some(module) = world.script_module_for_run(script) {
             script_modules.push(module.subject);
         }
         if let Some(run) = world.script_run(script.subject) {
             for producer in run.producers() {
                 let producer = Name::new(Kind::Script, ContentId(producer));
-                if !allowed_scripts.contains(&producer) {
+                if seen.insert(producer) {
                     allowed_scripts.push(producer);
-                    stack.push(producer);
                 }
             }
         }
     }
     allowed_scripts.sort_unstable();
-    allowed_scripts.dedup();
     script_modules.sort_unstable();
     script_modules.dedup();
     macro_modules.sort_unstable();
     macro_modules.dedup();
-    ScopedModuleSets { scripts: allowed_scripts, script_modules, macro_modules }
+    ScopedModuleSets {
+        scripts: allowed_scripts.into_bump_slice(),
+        script_modules: script_modules.into_bump_slice(),
+        macro_modules: macro_modules.into_bump_slice(),
+    }
 }
 
 /// Classifies in-scope proc-macro and build-script units in `graph` against `scoped_sets`,
@@ -1190,9 +1360,7 @@ fn classify_dep_probe_tags<'f>(
             if elided_macros.binary_search(&subj).is_ok() {
                 continue;
             }
-            if let Some(sets) = scoped_sets
-                && sets.macro_modules.binary_search(&subj).is_err()
-            {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.macro_modules.binary_search(&subj).is_err()) {
                 continue;
             }
             let Ok(uid) = u32::try_from(idx) else { continue };
@@ -1218,9 +1386,7 @@ fn classify_dep_probe_tags<'f>(
 
     // 2. Build-script `MacroModule` tasks (filtered to `scoped_sets`).
     for &(subject, script_unit) in script_units {
-        if let Some(sets) = scoped_sets
-            && sets.script_modules.binary_search(&subject).is_err()
-        {
+        if scoped_sets.as_ref().map_or(false, |sets| sets.script_modules.binary_search(&subject).is_err()) {
             continue;
         }
         match crate::native_module_compile::unit_has_dep_build_scripts(graph, script_unit, false, probes.shared()) {
@@ -1285,7 +1451,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
         None => has_unscoped_proc_macros(world.list(), elided_macros),
     };
     let has_scripts = world.script_module_subjects().any(|s| {
-        scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
+        scoped_sets.as_ref().map_or(true, |sets| sets.script_modules.binary_search(&s).is_ok())
     });
     if !has_proc_macros && !has_scripts {
         return Ok(planned);
@@ -1335,9 +1501,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
                 continue;
             }
             last = Some(subject);
-            if let Some(sets) = &scoped_sets
-                && sets.script_modules.binary_search(&subject).is_err()
-            {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.script_modules.binary_search(&subject).is_err()) {
                 continue;
             }
             let Some(module) = world.script_module(subject) else { continue };
@@ -1378,15 +1542,33 @@ pub(crate) fn plan_dep_probe_tags<'f>(
         return Ok(PlannedDepProbes::empty(frame));
     };
     let graph_key = tools.key(Name::unit_graph(), &graph_pub.source);
-    let planned = plan_dep_probe_tags_at(cx, world, store, graph_key, scoped, probes, skip_fixture, elided_macros, frame)?;
+    let mut planned = plan_dep_probe_tags_at(cx, world, store, graph_key, scoped, probes, skip_fixture, elided_macros, frame)?;
+    // The graph source binds the lock, overrides and unit shape. The local pack
+    // can be absent or invalid under the same lock, so bind that fact separately
+    // before the engine can restore a previous synthetic module.
+    if cfg!(feature = "sandbox") && !skip_fixture && reflect_patches == blaze_proc_macro::hook::ComptimePatch::On {
+        planned.identity_pack = world.made().and_then(|made| {
+            let unit = made.graph().units.iter().find(|unit| {
+                unit.kind == blaze_unit_graph::UnitKind::ProcMacro
+                    && blaze_proc_macro::comptime_patch::total_macro_release(unit.name.as_str(), unit.version.as_str())
+            })?;
+            probes.audited_source_pack(unit, blaze_proc_macro::comptime_patch::IDENTITY_ARCHIVE)
+                .then(|| crate::macros::subject(unit))
+        });
+    }
     for part in record.parts.iter_mut() {
         let (Kind::MacroModule, Locate::Source(base)) = (part.name.kind, part.locate) else {
             continue;
         };
         let subject = part.name.subject;
+        let base = if planned.identity_pack == Some(subject) {
+            ContentId::of("blaze-cli verified identity macro pack 1", &base.0)
+        } else {
+            base
+        };
         let elided = elided_macros.binary_search(&subject).is_ok();
         let probe = planned.proc_macros.binary_search_by_key(&subject, |(s, _)| *s)
-            .ok().map(|at| &planned.proc_macros[at].1);
+            .ok().and_then(|at| planned.proc_macros.get(at)).map(|row| &row.1);
         part.locate = Locate::Source(macro_module_task_source(base, reflect_patches, elided, probe));
     }
     Ok(planned)
@@ -1438,7 +1620,7 @@ pub(crate) fn ready_dep_probe_mismatch(
         };
         let today_source = script_module_task_source(closure_source, *subject, planned.script_modules.as_slice());
         let header = stored.header(name).map_err(crate::engine_answer::page_error)?;
-        if header.is_none_or(|h| h.facts.source != today_source) {
+        if header.map_or(true, |h| h.facts.source != today_source) {
             return Ok(Some(name));
         }
     }
@@ -1456,15 +1638,13 @@ pub(crate) fn ready_dep_probe_mismatch(
         // Workspace or `[patch.*]` path-dep proc-macros fold a non-empty `closure_digest` into
         // `header.facts.source`; check the stored `MacroModule` record's 64-byte probe payload
         // written by `macros::run` to verify exact probe-tag agreement without parsing `Cargo.lock`.
-        if let PlannedProbe::Digest(today_hex) = entry
-            && !header.facts.failed
-            && let Some(rec_key) = header.record
-            && let Some(held) = store.get(cx, rec_key)?
-            && let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
-            && view.name == name
-            && view.payload == today_hex.as_str().as_bytes()
-        {
-            continue;
+        if let (PlannedProbe::Digest(today_hex), false, Some(rec_key)) = (entry, header.facts.failed, header.record) {
+            let Some(held) = store.get(cx, rec_key)? else { return Ok(Some(name)) };
+            if matches!(blaze_drive::record::open(held.bytes), Ok(blaze_drive::record::Stored::Whole(view))
+                if view.name == name && view.payload == today_hex.as_str().as_bytes())
+            {
+                continue;
+            }
         }
         return Ok(Some(name));
     }
@@ -1480,13 +1660,15 @@ pub(crate) fn script_module_task_source(
     subject: ContentId,
     script_module_probes: &[(ContentId, PlannedProbe)],
 ) -> ContentId {
-    match script_module_probes.binary_search_by_key(&subject, |(s, _)| *s) {
-        Ok(at) => {
-            let hex = script_module_probes[at].1.source_hex();
+    match script_module_probes.binary_search_by_key(&subject, |(s, _)| *s)
+        .ok().and_then(|at| script_module_probes.get(at))
+    {
+        Some((_, probe)) => {
+            let hex = probe.source_hex();
             crate::script_modules::part_source_with_dep_probes(closure_source, subject, hex.as_str())
         }
         // No dependency probe was planned for this module: the closure-keyed source is its whole key.
-        Err(_) => closure_source,
+        None => closure_source,
     }
 }
 
@@ -1508,19 +1690,22 @@ impl<'f> ScriptsStage<'f> {
         { false }
     }
     pub(crate) fn new(frame: &'f Frame) -> ScriptsStage<'f> {
+        let alloc = frame.arena().alloc();
         ScriptsStage {
             scripts: None,
             macros: None,
-            planned_macro_probes: Vec::new_in(frame),
-            planned_script_probes: Vec::new_in(frame),
+            planned_macro_probes: GuardedVec::new_in(alloc),
+            identity_pack: None,
+            verified_packs: Vec::new_in(frame),
+            planned_script_probes: GuardedVec::new_in(alloc),
             reads: Vec::new_in(frame),
             runs: Vec::new_in(frame),
             completed: BTreeMap::new_in(frame),
             previous: BTreeMap::new_in(frame),
             made: Vec::new_in(frame),
-            results: Vec::new_in(frame),
+            results: GuardedVec::new_in(alloc),
             given: Vec::new_in(frame),
-            made_given: Vec::new_in(frame),
+            made_given: BTreeMap::new_in(frame),
             fresh: Vec::new_in(frame),
             tools: None,
             plant: crate::engine_script_reads::ReadsPlant::None,
@@ -1544,7 +1729,7 @@ impl<'f> ScriptsStage<'f> {
         let mut moved = 0u32;
         for (name, answer, _) in self.given.iter() {
             let was = self.previous.values().find_map(|row| row.reads.iter().find(|(cell, _)| cell.of == *name).map(|(_, digest)| *digest));
-            if was.is_some_and(|was| was != *answer) {
+            if was.map_or(false, |was| was != *answer) {
                 moved = moved.saturating_add(1);
             }
         }
@@ -1556,7 +1741,7 @@ impl<'f> ScriptsStage<'f> {
     fn woke_by(&self, previous: &Previous<'_>) -> Option<(Name, crate::engine_script_reads::ReadKind)> {
         previous.reads.iter().filter(|(cell, _)| cell.of.kind == Kind::Given).find_map(|(cell, digest)| {
             let at = self.given.binary_search_by_key(&cell.of, |(name, _, _)| *name).ok()?;
-            let (name, answer, kind) = self.given[at];
+            let &(name, answer, kind) = self.given.get(at)?;
             (answer != *digest).then_some((name, kind))
         })
     }
@@ -1586,7 +1771,7 @@ impl<'f> ScriptsStage<'f> {
         };
         for (_, unit, package, version, side, why) in &self.unkept {
             let (variant, subject) = why.first_rejected();
-            blaze_own::format_into!(text, "  Scripts: unkept package={package} {version} unit={} side={side:?} subject={subject:?} NoCell={variant}\n", unit.0);
+            blaze_own::text::format_into(text, core::format_args!("  Scripts: unkept package={package} {version} unit={} side={side:?} subject={subject:?} NoCell={variant}\n", unit.0));
         }
         // The floor for an edit that moves no read of a script: 0 cells moved, 0 entered. A cell
         // that moved and woke a script that made the same bytes is named, with its path as the
@@ -1659,7 +1844,7 @@ impl<'f> ScriptsStage<'f> {
     /// reads are known from the previous run. The engine looks up only these named tasks.
     pub(crate) fn producers(&self, name: Name) -> impl Iterator<Item = Name> + '_ {
         let planned = self.reads.binary_search_by_key(&name, |(name, _)| *name).ok()
-            .into_iter().flat_map(|at| self.reads[at].1.iter().copied());
+            .and_then(|at| self.reads.get(at)).into_iter().flat_map(|row| row.1.iter().copied());
         let checkout = self.previous.get(&name).into_iter().flat_map(|row| row.reads.iter())
             .filter(|(cell, _)| cell.of.kind == Kind::Given).map(|(cell, _)| cell.of);
         planned.chain(checkout)
@@ -1669,18 +1854,19 @@ impl<'f> ScriptsStage<'f> {
         let generation = scratch.generation;
         scratch.stack.push((name, false));
         while let Some((at, expanded)) = scratch.stack.pop() {
-            if scratch.visited.get(&at).is_some_and(|(stamp, _)| *stamp == generation) {
+            if scratch.visited.get(&at).map_or(false, |(stamp, _)| *stamp == generation) {
                 continue;
             }
             if expanded {
-                let ready = self.producers(at).all(|dep| !unsettled(dep) && scratch.visited[&dep].1);
+                let ready = self.producers(at).all(|dep| !unsettled(dep)
+                    && scratch.visited.get(&dep).is_some_and(|&(stamp, ready)| stamp == generation && ready));
                 scratch.visited.insert(at, (generation, ready));
             } else {
                 scratch.stack.push((at, true));
                 scratch.stack.extend(self.producers(at).map(|dep| (dep, false)));
             }
         }
-        scratch.visited[&name].1
+        scratch.visited.get(&name).is_some_and(|&(stamp, ready)| stamp == generation && ready)
     }
 
     /// The stage's tasks: the lookups in wave 0, each run after its `links` producers. Nothing
@@ -1693,6 +1879,7 @@ impl<'f> ScriptsStage<'f> {
         discovered: &Discovered<'_>,
         tools: Tools,
         env: &FetchEnv<'_>,
+        script_parts: &[(Name, ContentId)],
         scoped: Option<&crate::engine_check::ScopedUnits>,
         planned_dep_probes: PlannedDepProbes<'f>,
         alloc: SharedAlloc<'h>,
@@ -1701,6 +1888,7 @@ impl<'f> ScriptsStage<'f> {
         let mut planned = SVec::new_in(alloc);
         self.tools = Some(tools);
         self.planned_macro_probes = planned_dep_probes.proc_macro_units;
+        self.identity_pack = planned_dep_probes.identity_pack;
         self.planned_script_probes = planned_dep_probes.script_modules;
         let (Some(names), Some(graph)) = (names.names.as_ref(), discovered.get(Name::unit_graph())) else { return Ok(planned) };
         let Ok(record) = &graph.made else { return Ok(planned) };
@@ -1716,23 +1904,37 @@ impl<'f> ScriptsStage<'f> {
         // (they read nothing: their source holds the module store's listing).
         for part in record.parts.iter() {
             if let (Kind::MacroModule, Locate::Source(source)) = (part.name.kind, part.locate) {
-                if let Some(sets) = &scoped_sets
-                    && sets.macro_modules.binary_search(&part.name.subject).is_err()
-                {
+                if scoped_sets.as_ref().map_or(false, |sets| sets.macro_modules.binary_search(&part.name.subject).is_err()) {
                     continue;
                 }
                 planned.push(Planned { name: part.name, phase: Phase::new(Stage::Scripts, 0), source, file: part.name });
                 self.reads.push((part.name, reads_only(&[unit_graph])));
             }
         }
-        for (subject, _, _) in names.script_module_packages() {
-            if let Some(sets) = &scoped_sets
-                && sets.script_modules.binary_search(&subject).is_err()
-            {
+        for (subject, package, version) in names.script_module_packages() {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.script_modules.binary_search(&subject).is_err()) {
                 continue;
             }
             let name = crate::script_modules::name(subject);
             let closure_source = names.script_module_source(graph.source, subject).map_err(EngineCheckError::ScriptClosure)?;
+            // A changed local record can retain the same lock checksum. Bind
+            // the verification result before restoring the module, and keep
+            // the proof for both admission and every run of this module.
+            let closure_source = if build_scripts::requires_archive(package) {
+                let verified = build_scripts::audited_archive(package, version).map_or(false, |checksum| {
+                    crate::scripts::audited_source_pack(env, package, version, checksum)
+                        && (package != "encoding_rs"
+                            || crate::scripts::audited_source_pack(env, "rustversion", "1.0.23", RUSTVERSION_ARCHIVE))
+                });
+                if verified {
+                    self.verified_packs.push((subject, package, version));
+                }
+                let mut key = blaze_ids::Hasher::new("blaze-cli script package verification 1");
+                key.id(&closure_source).update(&[u8::from(verified)]);
+                key.finish()
+            } else {
+                closure_source
+            };
             let source = script_module_task_source(
                 closure_source,
                 subject,
@@ -1745,10 +1947,8 @@ impl<'f> ScriptsStage<'f> {
         // reads, from the crate list's runs table (names.rs `NamesWorld::script_runs` and its
         // `ListFacts` wrote it from the graph): the runs the world's crates read, never every
         // unit of the graph on both sides, and no graph decoded to plan them.
-        for (name, source) in crate::scripts::parts(names.script_keys(), crate::scripts::sdk_identity(env)) {
-            if let Some(sets) = &scoped_sets
-                && sets.scripts.binary_search(&name).is_err()
-            {
+        for &(name, source) in script_parts {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.scripts.binary_search(&name).is_err()) {
                 continue;
             }
             let mut reads = reads_only(&[unit_graph]);
@@ -1792,31 +1992,36 @@ impl<'f> ScriptsStage<'f> {
         }
         // Every run waits for its own lookup and the scripts whose bytes it receives.
         // The unit graph has already been committed by the Units stage.
-        for (reader, (_, reads)) in self.reads.iter().enumerate() {
+        let missing_run = || CliError::Text { what: "build script reads and run plan disagree" };
+        for (reader, (name, reads)) in self.reads.iter().enumerate() {
+            if self.runs.get(reader).map(|run| run.task.planned.name) != Some(*name) {
+                return Err(missing_run());
+            }
             for producer in reads {
                 if *producer == unit_graph {
                     continue;
                 }
                 let at = self.runs.binary_search_by_key(producer, |run| run.task.planned.name)
-                    .map_err(|_| EngineCheckError::Unseen { task: self.runs[reader].task.planned.name, read: *producer })?;
-                self.runs[at].readers.push(reader);
-                self.runs[reader].inputs += 1;
+                    .map_err(|_| EngineCheckError::Unseen { task: *name, read: *producer })?;
+                self.runs.get_mut(at).ok_or_else(missing_run)?.readers.push(reader);
+                self.runs.get_mut(reader).ok_or_else(missing_run)?.inputs += 1;
             }
         }
         let mut ready = Ready::new(&self.runs, frame);
         while let Some(at) = ready.queue.pop() {
-            let task = self.runs[at].task.planned;
-            planned[at] = task;
-            for i in 0..self.runs[at].readers.len() {
-                let reader = self.runs[at].readers[i];
+            let run = self.runs.get(at).ok_or_else(missing_run)?;
+            let task = run.task.planned;
+            *planned.get_mut(at).ok_or_else(missing_run)? = task;
+            ready.finish(&run.readers)?;
+            for i in 0..run.readers.len() {
+                let reader = *self.runs.get(at).and_then(|run| run.readers.get(i)).ok_or_else(missing_run)?;
                 let depth = task.phase.wave.checked_add(1).ok_or_else(|| CliError::Text { what: "build script links depth exceeds the engine wave limit (engine_scripts.rs)" })?;
-                let wave = &mut self.runs[reader].task.planned.phase.wave;
+                let wave = &mut self.runs.get_mut(reader).ok_or_else(missing_run)?.task.planned.phase.wave;
                 *wave = (*wave).max(depth);
             }
-            ready.finish(&self.runs[at].readers);
         }
         if let Some(stuck) = ready.left.iter().position(|left| *left != 0) {
-            return Err(EngineCheckError::Cycle { krate: self.runs[stuck].task.planned.name }.into());
+            return Err(EngineCheckError::Cycle { krate: self.runs.get(stuck).ok_or_else(missing_run)?.task.planned.name }.into());
         }
         Ok(planned)
     }
@@ -1831,7 +2036,7 @@ impl<'f> ScriptsStage<'f> {
     }
 
     fn output(&self, name: Name) -> Option<Option<(Key, ContentId)>> {
-        self.made.binary_search_by_key(&name, |(name, _)| *name).ok().map(|at| self.made[at].1)
+        self.made.binary_search_by_key(&name, |(name, _)| *name).ok().and_then(|at| self.made.get(at)).map(|row| row.1)
     }
 
     fn drive(&self, task: &EngineTask, heap: blaze_own::Alloc<'static>) -> Result<blaze_drive::Task<'static>, CliError> {
@@ -1839,13 +2044,90 @@ impl<'f> ScriptsStage<'f> {
         let at = self.reads.binary_search_by_key(&name, |(name, _)| *name).map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?;
         let mut inputs = Vec::new_in(heap);
         let mut failed = Vec::new_in(heap);
-        for &read in &self.reads[at].1 {
+        for &read in &self.reads.get(at).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?.1 {
             match self.output(read).ok_or(EngineCheckError::Unseen { task: name, read })? {
                 Some((key, out)) => inputs.push(Input { name: read, at: key, out }),
                 None => failed.push(read),
             }
         }
         Ok(drive_task(name, task.key, task.planned.source, inputs, failed, heap))
+    }
+
+    /// A restored synthetic module may now require a binary. Use the same
+    /// dependency graph, live probe checks and identity as a fresh lookup.
+    fn native_wanted<'j>(
+        cx: &Cx, handles: &Handles<'_, '_>, name: Name, graph: &blaze_unit_graph::UnitGraph<'_>,
+        module: &crate::script_modules::ScriptModule<'_>, script: UnitId,
+        planned_entry: Option<&PlannedProbe>, jobs: &'j Frame, frame: &'f Frame,
+    ) -> Result<crate::script_modules::Wanted<'j>, Did<'f>> {
+        let (deps, expected_probes) = match (
+            crate::native_module_compile::unit_has_dep_build_scripts(graph, script, false, handles.env.heap.shared()),
+            planned_entry,
+        ) {
+            (_, Some(PlannedProbe::Failed(error))) => {
+                let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
+                let words = blaze_own::text::format(frame, core::format_args!("the build script of {} {}: {error}", module.package, module.version));
+                return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
+            }
+            (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
+                Ok(live_hex) if live_hex == *planned_hex => (
+                    Some(crate::native_module_compile::fold_dep_probes_opt(module.deps, planned_hex.as_str(), jobs)),
+                    Some(*planned_hex),
+                ),
+                Ok(live_hex) => {
+                    let failed = TaskFailure { name, why: Why::Refused { what: "the live C-probe or derived-fact pin identity drifted after planning", rule: crate::script_modules::RULE } };
+                    let words = blaze_own::text::format(
+                        frame,
+                        core::format_args!(
+                            "the build script of {} {}: live probe identity drifted after planning (planned {}, now {}); refusing to file under planned task key",
+                            module.package,
+                            module.version,
+                            planned_hex.as_str(),
+                            live_hex.as_str()
+                        ),
+                    );
+                    return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
+                }
+                Err(error) => {
+                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
+                    let words = blaze_own::text::format(frame, core::format_args!("the build script of {} {}: {error}", module.package, module.version));
+                    return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
+                }
+            },
+            (Ok(true), None) => {
+                let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity was not planned", rule: crate::script_modules::RULE } };
+                let words = blaze_own::text::format(
+                    frame,
+                    core::format_args!(
+                        "the build script of {} {}: dependency build scripts found at lookup without a planned probe identity",
+                        module.package,
+                        module.version
+                    ),
+                );
+                return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
+            }
+            (Ok(false), Some(PlannedProbe::Digest(_))) => {
+                let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity drifted after planning", rule: crate::script_modules::RULE } };
+                let words = blaze_own::text::format(
+                    frame,
+                    core::format_args!(
+                        "the build script of {} {}: planned with dependency-probe identity but has no dependency build scripts at lookup",
+                        module.package,
+                        module.version
+                    ),
+                );
+                return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
+            }
+            (Ok(false), None) => (module.deps, None),
+            (Err(error), _) => {
+                let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency graph lookup failed", rule: crate::script_modules::RULE } };
+                let words = blaze_own::text::format(frame, core::format_args!("the build script of {} {}: {error}", module.package, module.version));
+                return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
+            }
+        };
+        let mut wanted = module.wanted(deps, expected_probes, jobs);
+        wanted.script_unit = script;
+        Ok(wanted)
     }
 
     /// Make the immutable worker input from the producer records the driver filed.
@@ -1887,40 +2169,20 @@ impl<'f> ScriptsStage<'f> {
                 .map_err(EngineCheckError::NamesWorld)?;
             let erased = blaze_own::Erased::new(jobs);
             let alloc = erased.handle();
-            let Some(PatchedScript { unit, served, side_cfg, output: patched }) =
-                try_patched_build_script(handles, world, made, run, alloc)
-            else {
-                return Err(CliError::Text { what: "a patched build-script module no longer admits its run" });
-            };
-            let library = &made.graph().units[served.index()];
-            let env = blaze_build_script::env::env(&blaze_build_script::env::Given {
-                package: blaze_build_script::env::PackageFacts {
-                    name: run.name, version: run.version,
-                    meta: made.graph().meta_of(library.package).map(|meta| meta.vars()), links: None,
-                },
-                seen: blaze_expand::seen::SeenRoot::Package,
-                features: made.graph().units[unit.index()].features.as_slice(),
-                target_cfg: side_cfg.as_ref().map(|cfg| cfg.as_slice()).unwrap_or(library.cfg.as_slice()),
-                target: script_patch_target(handles.env, run.side),
-                host: crate::graph::TRIPLE,
-                deps: &[],
-            }, alloc);
-            let Some(out_dir) = env.get("OUT_DIR") else {
-                return Err(CliError::Text {
-                    what: "the environment of a patched build script is missing OUT_DIR",
-                });
-            };
-            let instructions = patched.to_cargo_instructions();
-            let mut outputs = blaze_build_script::outputs::Outputs::read(
-                instructions.as_bytes(), out_dir, blaze_build_script::instr::OutputLimits::DEFAULT, alloc,
-            ).map_err(|_| CliError::Text { what: "invalid Cargo instructions from an audited build-script patch" })?;
-            for (file, contents) in &patched.files {
-                outputs.add_file(file, contents.as_bytes(), blaze_build_script::outputs::FileLimits::DEFAULT, alloc)
-                    .map_err(|_| CliError::Text { what: "a patched build script could not record a generated OUT_DIR file" })?;
+            if let Some(PatchedScript { env, output: patched }) =
+                try_patched_build_script(handles, world, made, run, self.verified_packs.as_slice(), alloc)
+            {
+                let Some(out_dir) = env.get("OUT_DIR") else {
+                    return Err(CliError::Text {
+                        what: "the environment of a patched build script is missing OUT_DIR",
+                    });
+                };
+                let ran = patched_record(name, run.name, &patched, out_dir, alloc)?;
+                let did = script_answer(name, ran, frame)?;
+                return Ok(Dispatch::Answered(Completed::answer(drive, did)?));
             }
-            let ran = crate::scripts::outputs_record(name, &[], crate::scripts::RanAs::Native, &outputs, run.name);
-            let did = script_answer(name, ran, frame)?;
-            return Ok(Dispatch::Answered(Completed::answer(drive, did)?));
+            // The stored module was synthetic. Re-admit it as a native
+            // module below if the current package or environment differs.
         }
         // The `Script` kind's tool keys the library-features records the shared setup reads
         // (scripts.rs `CommandFeatures`); the plan handed the tools with the unit graph.
@@ -1929,7 +2191,7 @@ impl<'f> ScriptsStage<'f> {
         let made = work::unwinding(|| {
             crate::scripts::job(
                 cx, handles.root, store, &mut self.scripts, &mut names.names, handles.env, handles.probes,
-                self.planned_script_probes.as_slice(), tool, scripts_producer,
+                self.planned_script_probes.as_slice(), scripts_producer,
                 handles.workers.get(), handles.lock, handles.members, &drive, frame, jobs,
             )
         });
@@ -1945,26 +2207,37 @@ impl<'f> ScriptsStage<'f> {
                     // against the planned module key on both cold and warm runs.
                     if let Some(input) = drive.inputs.iter().find(|input| {
                         input.name.kind == Kind::MacroModule
-                            && self.runs.binary_search_by_key(&input.name, |run| run.task.planned.name)
-                                .is_ok_and(|at| input.out == source_module(self.runs[at].task.key))
+                            && (input.out == patched_script_module(input.name.subject)
+                                || self.runs.binary_search_by_key(&input.name, |run| run.task.planned.name)
+                                    .is_ok_and(|at| self.runs.get(at).is_some_and(|run| input.out == source_module(run.task.key))))
                     }) {
-                        let world = names.names.as_ref().ok_or(CliError::Text { what: "missing source script world" })?;
+                        let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "missing source script world" })?;
                         let made = world.made_or_make(cx, handles.root, store, handles.env, crate::names::NeededBy::ScriptJob)?
                             .map_err(EngineCheckError::NamesWorld)?;
                         let module = made.script_module(input.name.subject).ok_or(EngineCheckError::MissingEntry {
                             task: name, table: Table::WorldScriptModules, key: input.name,
                         })?;
-                        if !script_patches_enabled(handles)
-                            || self.planned_script_probes.binary_search_by_key(&input.name.subject, |(s, _)| *s).is_ok()
+                        let planned = self.planned_script_probes.binary_search_by_key(&input.name.subject, |(s, _)| *s)
+                            .ok().and_then(|at| self.planned_script_probes.get(at)).map(|row| &row.1);
+                        job.admission = if input.out != patched_script_module(input.name.subject)
+                            && admits_source(handles, made.graph(), job.script, planned)?
                         {
-                            return Err(CliError::Text { what: "restored source module conflicts with the script probe plan" });
-                        }
-                        let mut wanted = module.wanted(module.deps, None, jobs);
-                        // Host and target runs can share a module subject while
-                        // occupying separate graph rows. Resume the actual run.
-                        wanted.script_unit = job.script;
-                        job.admission = crate::scripts::Admission::Source(wanted);
+                            let mut wanted = module.wanted(module.deps, None, jobs);
+                            wanted.script_unit = job.script;
+                            crate::scripts::Admission::Source(wanted)
+                        } else {
+                            match Self::native_wanted(cx, handles, name, made.graph(), module, job.script, planned, jobs, frame) {
+                                Ok(wanted) => crate::scripts::Admission::NeedsNative(wanted),
+                                Err(did) => return Ok(Dispatch::Answered(Completed::answer(drive, did)?)),
+                            }
+                        };
                     }
+                    let Some(Ok(scripts)) = self.scripts.as_mut() else {
+                        return Err(CliError::Text { what: "script has no setup" });
+                    };
+                    job.native_table = job.admission.native_probes(|| {
+                        scripts.native_table(cx, names.names.as_ref(), store, tool, handles.env.heap.alloc(), frame)
+                    });
                     if self.reads_planned {
                         job.checkout = crate::scripts::CheckoutReads::Kept { plant: self.plant, status: self.status_view };
                     }
@@ -1986,14 +2259,14 @@ impl<'f> ScriptsStage<'f> {
     fn submit(&self, names: &NamesStage<'f>, tasks: &[EngineTask], queue: &mut ScriptQueue<'_>) -> Result<(), CliError> {
         for task in tasks {
             let name = task.planned.name;
-            let run = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().map(|at| &self.runs[at]);
-            let leaf = name.kind == Kind::Script && run.is_some_and(|run| run.readers.is_empty());
+            let run = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().and_then(|at| self.runs.get(at));
+            let leaf = name.kind == Kind::Script && run.map_or(false, |run| run.readers.is_empty());
             if queue.order.insert((leaf, name), *task).is_some() {
                 return Err(EngineCheckError::Twice { task: name }.into());
             }
-            let lane = if run.is_some_and(|run| run.native) {
+            let lane = if run.map_or(false, |run| run.native) {
                 ScriptLane::Native
-            } else if name.kind == Kind::MacroModule && names.names.as_ref().is_some_and(|world| world.script_module(name.subject).is_none()) {
+            } else if name.kind == Kind::MacroModule && names.names.as_ref().map_or(false, |world| world.script_module(name.subject).is_none()) {
                 ScriptLane::ProcLookup
             } else {
                 ScriptLane::Other
@@ -2023,11 +2296,10 @@ impl<'f> ScriptsStage<'f> {
                 }
                 (blaze_screen::WorkKind::BuildScript, label)
             }
-            Kind::MacroModule => match job {
-                Some(ScriptWork::Module(ModuleJob::Build { wanted, .. })) => {
+            Kind::MacroModule => {
+                if let Some(ScriptWork::Module(ModuleJob::Build { wanted, .. })) = job {
                     (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::of(wanted.package))
-                }
-                _ => {
+                } else {
                     let label = self.macros.as_ref().and_then(|crates| {
                         let at = crates.binary_search_by_key(&name.subject, |(subject, _)| *subject).ok()?;
                         crates.get(at)?.1.as_ref().ok().map(|listed| crate::engine_status::Label::of(listed.identity.package.as_str()))
@@ -2035,7 +2307,9 @@ impl<'f> ScriptsStage<'f> {
                     (blaze_screen::WorkKind::ProcMacro, label)
                 }
             },
-            _ => (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::debug(&name)),
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope | Kind::Group
+            | Kind::Expansion | Kind::Signature | Kind::ImplBucket | Kind::BodyCheck | Kind::Code | Kind::Test
+            | Kind::CrateScope | Kind::Surface | Kind::Owners | Kind::Links | Kind::Native | Kind::Lint => (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::debug(&name)),
         }
     }
 
@@ -2044,7 +2318,7 @@ impl<'f> ScriptsStage<'f> {
         handles: &Handles<'s, 'f>,
         queue: &mut ScriptQueue<'s>,
         args: SpawnWorkerArgs<'s>,
-    ) where
+    ) -> Result<(), CliError> where
         'f: 's,
     {
         let SpawnWorkerArgs {
@@ -2055,15 +2329,20 @@ impl<'f> ScriptsStage<'f> {
             drive,
             reservation,
         } = args;
+        let blaze_own::btree::Entry::Vacant(slot) = queue.running.entry(name) else {
+            return Err(CliError::Text { what: "Scripts dispatch selected an already running task" });
+        };
         let reserved_slots = reservation.slots();
         let cold_mode = match reservation {
             Reservation::Run => None,
             Reservation::Cold { mode, .. } => Some(mode),
         };
         let (work_kind, label) = self.status_info(name, Some(&job));
-        queue.slots.take_n(reserved_slots);
+        if !queue.slots.take_n(reserved_slots) {
+            return Err(CliError::Text { what: "invalid Scripts worker reservation" });
+        }
         let finished: &'s bstd::sync::Flag = queue.jobs.alloc(bstd::sync::Flag::new());
-        let notice = Notice { finished, waiter: queue.waiter };
+        let notice = Notice::One { finished, waiter: queue.waiter };
         let output: &'s blaze_core::lock::Lock<Option<(WorkerOutput, u64, u64)>> =
             queue.jobs.alloc(blaze_core::lock::Lock::new("scripts.completed-worker", None));
         let clock = &handles.env.clock;
@@ -2080,7 +2359,7 @@ impl<'f> ScriptsStage<'f> {
             queue.calendar.insert((due, name), ());
         }
         let source = match &job {
-            ScriptWork::Script(script) => matches!(script.admission, crate::scripts::Admission::Source(_)).then_some(*script),
+            ScriptWork::Script(script) => script.admission.pending_module().map(|_| *script),
             ScriptWork::Module(..) => None,
             #[cfg(test)]
             ScriptWork::Double(..) => None,
@@ -2095,7 +2374,7 @@ impl<'f> ScriptsStage<'f> {
                 ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap, reservation, clock)) {
                     Ok(result) => result?,
                     Err(work::Panicked) => {
-                        let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
+                        let why = Why::Panicked { used: cx.frame().committed().widen_to::<u64>(), limit: crate::scripts::SCRIPT_FRAME.widen_to::<u64>() };
                         WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
                     }
                 },
@@ -2112,15 +2391,8 @@ impl<'f> ScriptsStage<'f> {
         if let Some(mode) = cold_mode {
             queue.cold_running_by_mode[mode.index()] += 1;
         }
-        // A script runs once: it was just taken from `waiting`/`cold_waiting`, so a running task
-        // under its name is the queue's bug, and its handle is never overwritten (an overwrite
-        // dropped the live task unjoined).
-        match queue.running.entry(name) {
-            blaze_own::btree::Entry::Vacant(slot) => {
-                slot.insert(Running { source, task, drive, finished, output, handle, lane, reserved_slots, cold_mode });
-            }
-            blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
-        }
+        slot.insert(Running { source, task, drive, finished, output, handle, lane, reserved_slots, cold_mode });
+        Ok(())
     }
 
     fn dispatch<'s, 'a: 's>(
@@ -2134,7 +2406,7 @@ impl<'f> ScriptsStage<'f> {
         // A worker waiting for its native child occupies a pool slot and takes no FIFO token.
         // Allow up to half the command's width (at least 4, capped by width) so independent
         // workspace build scripts run concurrently in one wave instead of serializing past 3.
-        let max_native_roots = queue.width.div_ceil(2).max(4).min(queue.width);
+        let max_native_roots = (queue.width / 2 + queue.width % 2).max(4).min(queue.width);
 
         // 1. Classify ALL queued `Kind::Given` and `Kind::MacroModule` tasks independent of
         //    `PoolSlots` fullness and independent of any `Kind::Script` queued ahead of them:
@@ -2148,7 +2420,7 @@ impl<'f> ScriptsStage<'f> {
                 .find(|(_, _, name)| matches!(name.kind, Kind::Given | Kind::MacroModule))
                 .copied();
             let Some((lane, leaf, name)) = candidate else { break };
-            let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected task was waiting");
+            let task = queue.waiting.remove(&(lane, leaf, name)).ok_or(CliError::Text { what: "the selected task is missing from the Scripts queue" })?;
             let began = crate::engine_times::ns(handles.env.clock.now().since_start());
             if name.kind == Kind::Given {
                 let board = handles.board;
@@ -2188,18 +2460,18 @@ impl<'f> ScriptsStage<'f> {
         let pending_reader = !queue.cold_waiting.is_empty() && queue.answered.keys().any(|name| {
             matches!(name.kind, Kind::Script | Kind::MacroModule)
                 && self.runs.binary_search_by_key(name, |run| run.task.planned.name)
-                    .is_ok_and(|at| !self.runs[at].readers.is_empty())
+                    .is_ok_and(|at| self.runs.get(at).is_some_and(|run| !run.readers.is_empty()))
         });
         let fast = FastWork {
             scripts_ready: queue.next_dispatchable(max_native_roots).is_some() || pending_reader,
-            names_ready: names_queue.as_ref().is_some_and(|q| q.active_names() > q.running_len()),
+            names_ready: names_queue.as_ref().map_or(false, |q| q.active_names() > q.running_len()),
             running: queue.running.len() - queue.cold_running_by_mode.iter().sum::<usize>()
                 + names_queue.as_ref().map_or(0, |q| q.running_len()),
         };
         let headroom = loop {
             match queue.cold_admission(fast, max_native_roots) {
                 Admission::Start(key, slots) => {
-                    let cold = queue.cold_waiting.remove(&key).expect("selected cold module is waiting");
+                    let cold = queue.cold_waiting.remove(&key).ok_or(CliError::Text { what: "the selected cold module is missing from the Scripts queue" })?;
                     self.spawn_worker(handles, queue, SpawnWorkerArgs {
                         task: cold.task,
                         lane: cold.lane,
@@ -2207,7 +2479,7 @@ impl<'f> ScriptsStage<'f> {
                         job: ScriptWork::Module(cold.job),
                         drive: cold.drive,
                         reservation: Reservation::Cold { mode: cold.mode, slots },
-                    });
+                    })?;
                 }
                 Admission::Fast(slots) => break slots,
             }
@@ -2215,14 +2487,15 @@ impl<'f> ScriptsStage<'f> {
 
         // Both queues use the same free-slot test. Hold back only the slots that
         // must drain for the next eligible compile, including during Names dispatch.
-        let held = queue.slots.free_slots() - headroom;
-        if held != 0 {
-            queue.slots.take_n(held);
+        let held = queue.slots.free_slots().checked_sub(headroom)
+            .ok_or(CliError::Text { what: "Scripts headroom exceeds free worker slots" })?;
+        if held != 0 && !queue.slots.take_n(held) {
+            return Err(CliError::Text { what: "cannot reserve Scripts headroom" });
         }
         let result = (|| {
             while queue.slots.free() {
                 let Some((lane, leaf, name)) = queue.next_dispatchable(max_native_roots) else { break };
-                let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected script was waiting");
+                let task = queue.waiting.remove(&(lane, leaf, name)).ok_or(CliError::Text { what: "the selected script is missing from the Scripts queue" })?;
                 let began = crate::engine_times::ns(handles.env.clock.now().since_start());
                 match self.prepare_run(cx, store, handles, names, task, frame, queue.jobs)? {
                     Dispatch::Answered(done) => {
@@ -2236,28 +2509,28 @@ impl<'f> ScriptsStage<'f> {
                     Dispatch::Run(job, drive) => {
                         self.spawn_worker(handles, queue, SpawnWorkerArgs {
                             task, lane, name, job, drive, reservation: Reservation::Run,
-                        });
+                        })?;
                     }
-                    Dispatch::ColdCompile { .. } => unreachable!("only a module lookup can require a cold compile"),
+                    Dispatch::ColdCompile { .. } => return Err(CliError::Text { what: "only a module lookup can require a cold compile" }),
                 }
             }
             // A queued lookup must not steal the slot set aside for Names.
             if fast.names_ready && queue.cold_running_by_mode.iter().any(|&n| n != 0) {
                 if let Some(names) = names_queue.take() {
-                    names.dispatch();
+                    names.dispatch()?;
                 }
             }
             while queue.slots.free() {
                 let Some((_, lookup)) = queue.lookups.pop_first() else { break };
-                self.spawn_worker(handles, queue, lookup);
+                self.spawn_worker(handles, queue, lookup)?;
             }
             if let Some(names) = names_queue {
-                names.dispatch();
+                names.dispatch()?;
             }
             Ok(())
         })();
-        if held != 0 {
-            queue.slots.release_n(held);
+        if held != 0 && !queue.slots.release_n(held) {
+            return result.and(Err(CliError::Text { what: "cannot release Scripts headroom" }));
         }
         result
     }
@@ -2277,7 +2550,7 @@ impl<'f> ScriptsStage<'f> {
             wait_finished(cx, &handles.env.clock, queue.waiter,
                 || queue.running.values().any(|run| run.finished.is_set()),
                 "a ready build script to finish", queue.running.len())?;
-            Ok(*queue.running.iter().find(|(_, run)| run.finished.is_set()).expect("a signalled script remains ready").0)
+            Ok(*queue.running.iter().find(|(_, run)| run.finished.is_set()).ok_or(CliError::Text { what: "no script is ready after a Scripts completion signal" })?.0)
         };
         #[cfg(test)]
         let name = match runner_clock() {
@@ -2298,32 +2571,41 @@ impl<'f> ScriptsStage<'f> {
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
         let Running { source, task, drive, handle, output, lane, reserved_slots, cold_mode, .. } = queue.running.remove(&name)
             .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
-        queue.native_running -= usize::from(lane == ScriptLane::Native);
         let join_err = if cold_mode.is_some() || source.is_some() {
             // Join the finished cold-compile worker BEFORE releasing its reserved `PoolSlots` so
             // its physical `bstd::task::Pool` thread is genuinely idle before the next cold
             // compile calls `scope.must_overlap`.
-            let res = handle.join(cx);
-            queue.slots.release_n(reserved_slots);
-            if let Some(mode) = cold_mode {
-                queue.cold_running_by_mode[mode.index()] -= 1;
-            }
-            res.err()
+            handle.join(cx).err()
         } else {
-            queue.slots.release_n(reserved_slots);
             queue.joined_later.push(handle);
             None
         };
         let taken = output.lock().take();
+        let released = queue.slots.release_n(reserved_slots);
+        // The task is no longer in queue.running. Retire its admission even on a join error.
+        queue.native_running = queue.native_running.checked_sub(usize::from(lane == ScriptLane::Native))
+            .ok_or(CliError::Text { what: "native worker finished without admission" })?;
+        if let Some(mode) = cold_mode {
+            let running = &mut queue.cold_running_by_mode[mode.index()];
+            *running = running.checked_sub(1).ok_or(CliError::Text { what: "cold worker finished without admission" })?;
+        }
         if let Some(err) = join_err {
             return Err(CliError::Pool(err));
         }
+        if !released {
+            return Err(CliError::Text { what: "invalid Scripts worker release" });
+        }
         let (answer, start, end) = taken.ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
         if matches!(&answer, WorkerOutput::Run(run) if matches!(&run.did, Ok(Ran::NeedsModule))) {
-            let resume = source.ok_or(CliError::Text { what: "a native script requested another compile" })?;
-            let crate::scripts::Admission::Source(wanted) = resume.admission else {
+            let mut resume = source.ok_or_else(|| CliError::Text { what: "a native script requested another compile" })?;
+            let Some(wanted) = resume.admission.pending_module() else {
                 return Err(CliError::Text { what: "missing source module identity" });
             };
+            let Some(Ok(scripts)) = self.scripts.as_mut() else {
+                return Err(CliError::Text { what: "resuming script has no setup" });
+            };
+            let tool = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
+            resume.native_table = Some(scripts.native_table(cx, names.names.as_ref(), store, tool, handles.env.heap.alloc(), frame));
             let graph_key = self.output(Name::unit_graph()).flatten().map(|(key, _)| key);
             let compile = queue.ensure_compile_inputs(cx, store, graph_key, handles)?;
             let job = ModuleJob::Build {
@@ -2381,7 +2663,7 @@ impl<'f> ScriptsStage<'f> {
     ) -> Result<EngineTask, CliError>
     where 'f: 's,
     {
-        let (task, start, end) = queue.answered.remove(&name).expect("the chosen script has answered");
+        let (task, start, end) = queue.answered.remove(&name).ok_or(CliError::Text { what: "the selected script has no answer" })?;
         times.interval(name, start, end);
         if queue.order.remove(&(false, name)).is_none() && queue.order.remove(&(true, name)).is_none() {
             return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOrder, key: name }.into());
@@ -2389,7 +2671,8 @@ impl<'f> ScriptsStage<'f> {
         if name.kind == Kind::Given {
             let at = self.given.binary_search_by_key(&name, |(name, _, _)| *name)
                 .map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
-            buffer.done.push(crate::engine_script_reads::given_done(&task, self.given[at].1, alloc));
+            let given = self.given.get(at).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
+            buffer.done.push(crate::engine_script_reads::given_done(&task, given.1, alloc));
         } else {
             let task = &task;
             let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
@@ -2398,13 +2681,13 @@ impl<'f> ScriptsStage<'f> {
             // right before filing and publishing a `Kind::Script` record so a sysroot mutation
             // between worker completion and coordinator publication can never publish stale outputs
             // under the earlier SDK key (Rule 21, Rule 25).
-            if name.kind == Kind::Script
-                && made.is_ok()
-                && let Some(Ok(scripts)) = &self.scripts
-                && let Err(why) = scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc())
-            {
-                let text = blaze_text::text_in(frame, |out| out.put_display(&why));
-                let words = work::held_str(text.as_str(), frame);
+            let sysroot = self.scripts.as_ref().and_then(|opened| opened.as_ref().ok())
+                .filter(|_| name.kind == Kind::Script && made.is_ok())
+                .map(|scripts| scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc()));
+            if let Some(Err(why)) = sysroot {
+                let mut text = blaze_own::String::new_in(frame);
+                text.put_display(&why);
+                let words: &str = text.into_bump_str();
                 made = Err(Failure {
                     failure: TaskFailure {
                         name,
@@ -2420,12 +2703,13 @@ impl<'f> ScriptsStage<'f> {
                 self.holes.1.get_or_insert_with(|| words.into());
                 worker = None;
             }
-            let used_unkept = worker.as_ref().is_some_and(|run| run.unkept.is_some());
+            let first_read = self.fresh.len();
+            let used_unkept = worker.as_ref().map_or(false, |run| run.unkept.is_some());
             if let Some(run) = worker {
                 if run.produced {
                     if let Some(why) = run.unkept {
                         let (unit, package, version, side) = self.runs.binary_search_by_key(&name, |run| run.task.planned.name)
-                            .ok().and_then(|at| self.runs[at].script)
+                            .ok().and_then(|at| self.runs.get(at)).and_then(|run| run.script)
                             .ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptRuns, key: name })?;
                         self.unkept.push((name, unit, package, version, side, why));
                     } else {
@@ -2433,7 +2717,7 @@ impl<'f> ScriptsStage<'f> {
                         self.kept_runs += u32::from(self.reads_planned);
                     }
                 }
-                if run.hole && let Err(Failure { words: Some(said), .. }) = &made {
+                if let (true, Err(Failure { words: Some(said), .. })) = (run.hole, &made) {
                     self.holes.0 += 1;
                     self.holes.1.get_or_insert_with(|| std::string::String::from(*said));
                 }
@@ -2465,14 +2749,14 @@ impl<'f> ScriptsStage<'f> {
                         // Each read no task of today's plan defines (new this request) is made by
                         // its reader, at wave 0, keyed as next request's planned task.
                         let tools = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
-                        for (_, read) in self.fresh.iter().filter(|(by, _)| *by == name) {
+                        for (_, read) in self.fresh.iter().skip(first_read) {
                             let cell = read.name();
                             let diverged = match self.given.binary_search_by_key(&cell, |(cell, _, _)| *cell) {
-                                Ok(at) => self.given.get(at).is_some_and(|g| g.1 != read.answer),
-                                Err(_) => match self.made_given.binary_search_by_key(&cell, |(c, _)| *c) {
-                                    Ok(at) => self.made_given.get(at).is_some_and(|g| g.1 != read.answer),
-                                    Err(at) => {
-                                        self.made_given.insert_shift(at, (cell, read.answer));
+                                Ok(at) => self.given.get(at).map_or(false, |g| g.1 != read.answer),
+                                Err(_) => match self.made_given.get(&cell) {
+                                    Some(answer) => *answer != read.answer,
+                                    None => {
+                                        self.made_given.insert(cell, read.answer);
                                         buffer.made.push(crate::engine_script_reads::made(read, name, &tools, alloc));
                                         false
                                     }
@@ -2484,13 +2768,15 @@ impl<'f> ScriptsStage<'f> {
                                     // the profile's rows.
                                     let script = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().and_then(|at| self.runs.get(at)?.script);
                                     let subject = match script {
-                                        Some((_, package, version, side)) => bstd::mem::format_in!(
+                                        Some((_, package, version, side)) => blaze_own::text::format(
                                             frame,
-                                            "the build script of {package} {version} ({side:?} side, {name}) read {:?} {:?}, which changed while it ran",
-                                            read.kind,
-                                            read.path
+                                            core::format_args!(
+                                                "the build script of {package} {version} ({side:?} side, {name}) read {:?} {:?}, which changed while it ran",
+                                                read.kind,
+                                                read.path
+                                            ),
                                         ),
-                                        None => bstd::mem::format_in!(frame, "script {name} {:?} {:?}", read.kind, read.path),
+                                        None => blaze_own::text::format(frame, core::format_args!("script {name} {:?} {:?}", read.kind, read.path)),
                                     };
                                     return Err(CliError::Changed { paths: subject.as_str().to_owned() });
                                 }
@@ -2556,7 +2842,7 @@ impl<'f> ScriptsStage<'f> {
         let name = drive.name;
         let unread = |rule: &'static str, message: core::fmt::Arguments<'_>| {
             let failed = TaskFailure { name, why: Why::Refused { what: "the module store could not be read", rule } };
-            let words = bstd::mem::format_in!(frame, "{message}");
+            let words = blaze_own::text::format(frame, core::format_args!("{message}"));
             Did::Hole(failed, work::held_str(words.as_str(), frame))
         };
         let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "the names world, made by the planner, is gone (engine_scripts.rs `prepare_lookup`)" })?;
@@ -2577,7 +2863,9 @@ impl<'f> ScriptsStage<'f> {
                 .ok()
                 .and_then(|at| self.planned_script_probes.get(at))
                 .map(|(_, entry)| entry);
-            if planned_entry.is_none() && script_patches_enabled(handles) && is_registered_build_script(module.package) {
+            if script_patches_enabled(handles) && is_registered_build_script(module.package)
+                && (planned_entry.is_none() || module.package == "encoding_rs")
+            {
                 let erased = blaze_own::Erased::new(queue.jobs);
                 // Scoped commands share module records. Check the full list too, so another scope
                 // cannot read a synthetic module for a run that still needs a compiled script.
@@ -2586,10 +2874,10 @@ impl<'f> ScriptsStage<'f> {
                         return false;
                     }
                     let script = Name::new(Kind::Script, ContentId(run.subject));
-                    world.script_module_for_run(script).is_some_and(|row| row.subject == name.subject)
+                    world.script_module_for_run(script).map_or(false, |row| row.subject == name.subject)
                 }).peekable();
                 if runs.peek().is_some() && runs.all(|run| {
-                    try_patched_build_script(handles, world, made, run, erased.handle()).is_some()
+                    try_patched_build_script(handles, world, made, run, self.verified_packs.as_slice(), erased.handle()).is_some()
                 })
                 {
                     let mut record = work::Made::new_in(name, frame);
@@ -2597,79 +2885,17 @@ impl<'f> ScriptsStage<'f> {
                     return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(record))?));
                 }
             }
-            let unit = made.graph().units.get(module.script_unit.index())
-                .ok_or(CliError::Text { what: "build-script module is outside the unit graph" })?;
-            if script_patches_enabled(handles) && planned_entry.is_none()
-                && unit.kind == blaze_unit_graph::UnitKind::BuildScript
-                && unit.root.as_str() == "build.rs" && unit.deps.is_empty() && unit.links.is_none()
-                && blaze_proc_macro::script_unit::links_inputs(made.graph(), module.script_unit).is_empty()
-            {
-                // Each side runs outputs_given with its own actual cfg and mounts.
+            if admits_source(handles, made.graph(), module.script_unit, planned_entry)? {
+                // Each side runs source_outputs with its own actual cfg and mounts.
                 // Only a refusal can request native compilation from this point.
                 let mut record = work::Made::new_in(name, frame);
                 record.out = source_module(task.key);
                 return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(record))?));
             }
-            let (deps, expected_probes) = match (
-                crate::native_module_compile::unit_has_dep_build_scripts(made.graph(), module.script_unit, false, handles.env.heap.shared()),
-                planned_entry,
-            ) {
-                (_, Some(PlannedProbe::Failed(error))) => {
-                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
-                    let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                }
-                (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
-                    Ok(live_hex) if live_hex == *planned_hex => (
-                        Some(crate::native_module_compile::fold_dep_probes_opt(module.deps, planned_hex.as_str(), queue.jobs)),
-                        Some(*planned_hex),
-                    ),
-                    Ok(live_hex) => {
-                        let failed = TaskFailure { name, why: Why::Refused { what: "the live C-probe or derived-fact pin identity drifted after planning", rule: crate::script_modules::RULE } };
-                        let words = bstd::mem::format_in!(
-                            frame,
-                            "the build script of {} {}: live probe identity drifted after planning (planned {}, now {}); refusing to file under planned task key",
-                            module.package,
-                            module.version,
-                            planned_hex.as_str(),
-                            live_hex.as_str()
-                        );
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                    }
-                    Err(error) => {
-                        let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
-                        let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                    }
-                },
-                (Ok(true), None) => {
-                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity was not planned", rule: crate::script_modules::RULE } };
-                    let words = bstd::mem::format_in!(
-                        frame,
-                        "the build script of {} {}: dependency build scripts found at lookup without a planned probe identity",
-                        module.package,
-                        module.version
-                    );
-                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                }
-                (Ok(false), Some(PlannedProbe::Digest(_))) => {
-                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity drifted after planning", rule: crate::script_modules::RULE } };
-                    let words = bstd::mem::format_in!(
-                        frame,
-                        "the build script of {} {}: planned with dependency-probe identity but has no dependency build scripts at lookup",
-                        module.package,
-                        module.version
-                    );
-                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                }
-                (Ok(false), None) => (module.deps, None),
-                (Err(error), _) => {
-                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency graph lookup failed", rule: crate::script_modules::RULE } };
-                    let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                }
+            let wanted = match Self::native_wanted(cx, handles, name, made.graph(), module, module.script_unit, planned_entry, queue.jobs, frame) {
+                Ok(wanted) => wanted,
+                Err(did) => return Ok(Dispatch::Answered(Completed::answer(drive, did)?)),
             };
-            let wanted = module.wanted(deps, expected_probes, queue.jobs);
             let compile = queue.ensure_compile_inputs(
                 cx,
                 store,
@@ -2714,10 +2940,9 @@ impl<'f> ScriptsStage<'f> {
             return Ok(Dispatch::Answered(Completed::answer(drive, Did::FailedSaying(failure, "a proc-macro crate's module is looked up by its lock entry, and this command read no lock"))?));
         };
         let graph = drive.inputs.iter().find(|input| input.name == Name::unit_graph()).copied();
-        let elided = handles.elided_macros.binary_search(&name.subject).is_ok();
-        if !elided && self.macros.is_none()
-            && let Some(home_root) = side.place.home_root
-        {
+        let elided_macros = queue.elided_macros.unwrap_or(handles.elided_macros);
+        let elided = elided_macros.binary_search(&name.subject).is_ok();
+        if let Some(home_root) = side.place.home_root.filter(|_| !elided && self.macros.is_none()) {
             let graph = graph.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
             let scratch = Frame::with_reserve(crate::scripts::SCRIPT_FRAME, bstd::mem::Tag::Other)
                 .map_err(|_| CliError::Text { what: "a proc-macro lookup scratch frame could not be reserved" })?;
@@ -2734,13 +2959,13 @@ impl<'f> ScriptsStage<'f> {
                 scripts_producer,
                 Some(handles.probes),
                 Some(self.planned_macro_probes.as_slice()),
-                handles.elided_macros,
+                elided_macros,
                 erased.handle(),
             ) {
                 Ok(listed) => self.macros = Some(std::sync::Arc::new(listed)),
                 Err(error) => {
                     let failed = TaskFailure { name, why: Why::Refused { what: "the macro crates could not be listed", rule: "macros.rs" } };
-                    let words = bstd::mem::format_in!(frame, "the proc-macro crates of the graph could not be listed: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("the proc-macro crates of the graph could not be listed: {error}"));
                     return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                 }
             }
@@ -2749,15 +2974,13 @@ impl<'f> ScriptsStage<'f> {
             queue.ensure_compile_inputs(cx, store, graph_key, handles)?
         };
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
-        if !elided
-            && compile.is_some()
-            && let Some(home_root) = side.place.home_root
-            && let Some(crates) = self.macros.as_ref()
+        if let (true, Some(home_root), Some(crates)) =
+            (!elided && compile.is_some(), side.place.home_root, self.macros.as_ref())
         {
             let at = crates.partition_point(|(subject, _)| *subject < name.subject);
             if let Some((_, Ok(listed))) = crates.get(at).filter(|(subject, _)| *subject == name.subject) {
                 let modules = home_root.store_dir();
-                match listed.identity.with_id(|id| blaze_proc_macro::module::find_module(&modules, id)) {
+                match crate::macros::find_module(&modules, &listed.identity) {
                     Ok((_key, module_sha256)) => {
                         let mut made = work::Made::new_in(name, frame);
                         made.out = crate::macros::module_out(&module_sha256);
@@ -2835,36 +3058,50 @@ const NR_UNSETTLED: u8 = 1 << 2;
 /// (`deps_left`) and cascades finished crates/scripts through reverse CSR `dependents` so
 /// `Pipeline::admit` avoids `O(N^2 * W)` transitive `producers_ready`/`unsettled` scans.
 struct NamesReadiness<'s> {
+    frame: &'s Frame,
     initialized: bool,
     /// Per-crate `(deps_left, flags)` in one SoA slab (`NR_SELF_UNSETTLED | NR_IN_FLIGHT | NR_UNSETTLED`).
-    states: FrameSoa<'s, (u32, u8)>,
+    states: cap::Soa<(u32, u8)>,
     /// Each `(crate_idx, producer_name)` where `producer_name` is `Kind::Script` or `Kind::MacroModule`.
-    script_blocked: Vec<(usize, Name), &'s Frame>,
-    just_finished: Vec<usize, &'s Frame>,
-    need_check: Vec<usize, &'s Frame>,
+    script_blocked: cap::Vec<(usize, Name)>,
+    just_finished: cap::Vec<usize>,
+    need_check: cap::Vec<usize>,
     ready_pending: usize,
     scripts_moved: bool,
-    cascade: Vec<usize, &'s Frame>,
-    asked_ready: Vec<usize, &'s Frame>,
+    cascade: cap::Vec<usize>,
+    asked_ready: cap::Vec<usize>,
+}
+
+impl Drop for NamesReadiness<'_> {
+    fn drop(&mut self) {
+        // All six buffers grow in the jobs frame, which reclaims their storage together.
+        replace_linear(&mut self.states, cap::Soa::new()).drop_in_bump();
+        replace_linear(&mut self.script_blocked, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.just_finished, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.need_check, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.cascade, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.asked_ready, cap::Vec::new()).drop_in_bump();
+    }
 }
 
 impl<'s> NamesReadiness<'s> {
     fn new(frame: &'s Frame) -> Self {
         Self {
+            frame,
             initialized: false,
-            states: FrameSoa::new(),
-            script_blocked: Vec::new_in(frame),
-            just_finished: Vec::new_in(frame),
-            need_check: Vec::new_in(frame),
+            states: cap::Soa::new(),
+            script_blocked: cap::Vec::new(),
+            just_finished: cap::Vec::new(),
+            need_check: cap::Vec::new(),
             ready_pending: 0,
             scripts_moved: false,
-            cascade: Vec::new_in(frame),
-            asked_ready: Vec::new_in(frame),
+            cascade: cap::Vec::new(),
+            asked_ready: cap::Vec::new(),
         }
     }
 
     fn note_crate_finished(&mut self, at: usize) {
-        self.just_finished.push(at);
+        with alloc = self.frame.arena().alloc() { self.just_finished.push(at); }
     }
 
     fn note_script_finished(&mut self) {
@@ -2889,21 +3126,21 @@ impl<'s> NamesReadiness<'s> {
             return;
         }
         self.cascade.clear();
-        for u in self.just_finished.drain(..) {
+        let alloc = self.frame.arena().alloc();
+        for &u in self.just_finished.as_slice() {
             if let Some((left, flags)) = self.states.get_mut(u) {
                 *flags &= !(NR_IN_FLIGHT | NR_SELF_UNSETTLED);
                 if (*flags & NR_UNSETTLED) != 0 && *left == 0 {
                     *flags &= !NR_UNSETTLED;
-                    self.cascade.push(u);
+                    with alloc = alloc { self.cascade.push(u); }
                 }
             }
         }
+        self.just_finished.clear();
         while let Some(u) = self.cascade.pop() {
             for &v_u32 in dag.dependents_of(u) {
                 let Ok(v) = usize::try_from(v_u32) else { continue };
-                if let Some((left, flags)) = self.states.get_mut(v)
-                    && *left > 0
-                {
+                if let Some((left, flags)) = self.states.get_mut(v).filter(|(left, _)| **left > 0) {
                     *left -= 1;
                     if *left == 0 && (*flags & NR_UNSETTLED) != 0 {
                         if (*flags & NR_SELF_UNSETTLED) != 0 {
@@ -2911,7 +3148,7 @@ impl<'s> NamesReadiness<'s> {
                                 self.ready_pending = self.ready_pending.saturating_add(1);
                             }
                         } else {
-                            self.need_check.push(v);
+                            with alloc = alloc { self.need_check.push(v); }
                         }
                     }
                 }
@@ -2922,7 +3159,6 @@ impl<'s> NamesReadiness<'s> {
     /// Initializes once in O(V + E) or resolves script/early-cutoff checks using `unsettled_fn`.
     fn sync_with_engine(
         &mut self,
-        arena: &Arena<'s>,
         names: &NamesStage<'_>,
         scripts: &ScriptsStage<'_>,
         dag: &crate::engine_names::NamesDag,
@@ -2934,39 +3170,30 @@ impl<'s> NamesReadiness<'s> {
         #[cfg(not(test))]
         let drop_scripts = false;
 
+        let alloc = self.frame.arena().alloc();
         if !self.initialized {
             let count = dag.len();
-            self.states.resize(arena, count, (0, 0));
+            with alloc = alloc { self.states.resize(count, (0, 0)); }
             self.script_blocked.clear();
             self.ready_pending = 0;
             for u in 0..count {
-                if let Some(name) = names.crate_name(u)
-                    && let Some((_, flags)) = self.states.get_mut(u)
-                {
+                if let (Some(name), Some((_, flags))) = (names.crate_name(u), self.states.get_mut(u)) {
                     if unsettled_fn(name) {
                         *flags |= NR_SELF_UNSETTLED;
                     } else {
                         *flags &= !NR_SELF_UNSETTLED;
                     }
                 }
-                if !drop_scripts
-                    && let Some(world) = names.names.as_ref()
-                {
-                    if let Some(script) = world.script_of(u)
-                        && (unsettled_fn(script) || !scripts.producers_ready(script, unsettled_fn, script_reads))
-                    {
+                if let Some(world) = names.names.as_ref().filter(|_| !drop_scripts) {
+                    let producers = [world.script_of(u), crate::engine_names::macro_module_of(world.list(), u)];
+                    for producer in producers.into_iter().flatten() {
+                        if !unsettled_fn(producer) && scripts.producers_ready(producer, unsettled_fn, script_reads) {
+                            continue;
+                        }
                         if let Some((left, _)) = self.states.get_mut(u) {
                             *left = left.saturating_add(1);
                         }
-                        self.script_blocked.push((u, script));
-                    }
-                    if let Some(mm) = crate::engine_names::macro_module_of(world.list(), u)
-                        && (unsettled_fn(mm) || !scripts.producers_ready(mm, unsettled_fn, script_reads))
-                    {
-                        if let Some((left, _)) = self.states.get_mut(u) {
-                            *left = left.saturating_add(1);
-                        }
-                        self.script_blocked.push((u, mm));
+                        with alloc = alloc { self.script_blocked.push((u, producer)); }
                     }
                 }
             }
@@ -2974,9 +3201,8 @@ impl<'s> NamesReadiness<'s> {
                 let Ok(u) = usize::try_from(u_u32) else { continue };
                 let mut left = self.states.get(u).map_or(0, |(&l, _)| l);
                 for &g_u32 in dag.deps_of(u) {
-                    if let Ok(g) = usize::try_from(g_u32)
-                        && self.states.get(g).is_some_and(|(_, &f)| (f & NR_UNSETTLED) != 0)
-                    {
+                    let Ok(g) = usize::try_from(g_u32) else { continue };
+                    if self.states.get(g).map_or(false, |(_, &f)| (f & NR_UNSETTLED) != 0) {
                         left = left.saturating_add(1);
                     }
                 }
@@ -3009,7 +3235,7 @@ impl<'s> NamesReadiness<'s> {
             if (flags & NR_UNSETTLED) == 0 || left != 0 {
                 continue;
             }
-            let is_pending = names.crate_name(v).is_some_and(unsettled_fn);
+            let is_pending = names.crate_name(v).map_or(false, unsettled_fn);
             if is_pending {
                 if let Some((_, flags)) = self.states.get_mut(v) {
                     *flags |= NR_SELF_UNSETTLED;
@@ -3024,9 +3250,7 @@ impl<'s> NamesReadiness<'s> {
                 }
                 for &w_u32 in dag.dependents_of(v) {
                     let Ok(w) = usize::try_from(w_u32) else { continue };
-                    if let Some((left, flags)) = self.states.get_mut(w)
-                        && *left > 0
-                    {
+                    if let Some((left, flags)) = self.states.get_mut(w).filter(|(left, _)| **left > 0) {
                         *left -= 1;
                         if *left == 0 && (*flags & NR_UNSETTLED) != 0 {
                             if (*flags & NR_SELF_UNSETTLED) != 0 {
@@ -3034,7 +3258,7 @@ impl<'s> NamesReadiness<'s> {
                                     self.ready_pending = self.ready_pending.saturating_add(1);
                                 }
                             } else {
-                                self.need_check.push(w);
+                                with alloc = alloc { self.need_check.push(w); }
                             }
                         }
                     }
@@ -3055,17 +3279,15 @@ impl<'s> NamesReadiness<'s> {
         self.scripts_moved = false;
         let mut kept = 0usize;
         for i in 0..self.script_blocked.len() {
-            let Some(&(u, producer)) = self.script_blocked.get(i) else { continue };
+            let Some(&(u, producer)) = self.script_blocked.as_slice().get(i) else { continue };
             let still_blocked = !drop_producers
                 && (unsettled_fn(producer) || !scripts.producers_ready(producer, unsettled_fn, script_reads));
             if still_blocked {
-                if let Some(dst) = self.script_blocked.get_mut(kept) {
+                if let Some(dst) = self.script_blocked.get_mut_at(kept) {
                     *dst = (u, producer);
                 }
                 kept = kept.saturating_add(1);
-            } else if let Some((left, flags)) = self.states.get_mut(u)
-                && *left > 0
-            {
+            } else if let Some((left, flags)) = self.states.get_mut(u).filter(|(left, _)| **left > 0) {
                 *left -= 1;
                 if *left == 0 && (*flags & NR_UNSETTLED) != 0 {
                     if (*flags & NR_SELF_UNSETTLED) != 0 {
@@ -3073,7 +3295,7 @@ impl<'s> NamesReadiness<'s> {
                             self.ready_pending = self.ready_pending.saturating_add(1);
                         }
                     } else {
-                        self.need_check.push(u);
+                        with alloc = self.frame.arena().alloc() { self.need_check.push(u); }
                     }
                 }
             }
@@ -3089,24 +3311,78 @@ impl<'s> NamesReadiness<'s> {
             return false;
         }
         for task in entered {
-            if let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(task.planned.name.subject))
-                && let Some((_, flags)) = self.states.get_mut(at)
-                && (*flags & NR_IN_FLIGHT) == 0
-            {
+            let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(task.planned.name.subject)) else { continue };
+            let Some((_, flags)) = self.states.get_mut(at) else { continue };
+            if (*flags & NR_IN_FLIGHT) == 0 {
                 *flags |= NR_IN_FLIGHT;
                 self.ready_pending = self.ready_pending.saturating_sub(1);
             }
         }
         let mut stood_any = false;
-        for at in self.asked_ready.drain(..) {
-            if !self.states.get(at).is_some_and(|(_, &f)| (f & NR_IN_FLIGHT) != 0) {
+        for &at in self.asked_ready.as_slice() {
+            if !self.states.get(at).map_or(false, |(_, &f)| (f & NR_IN_FLIGHT) != 0) {
                 self.ready_pending = self.ready_pending.saturating_sub(1);
-                self.just_finished.push(at);
+                with alloc = self.frame.arena().alloc() { self.just_finished.push(at); }
                 stood_any = true;
             }
         }
+        self.asked_ready.clear();
         stood_any
     }
+}
+
+/// An identity attribute handles even calls generated by include! and macro_rules!.
+/// The ordinary source scan must decline those for partial patches. Verify all
+/// units sharing the subject before extending the plan used by both queues.
+fn complete_macro_elisions<'s>(
+    handles: &Handles<'s, '_>, names: &NamesStage<'_>, identity_pack: Option<ContentId>, jobs: &'s Frame,
+) -> &'s [ContentId] {
+    let prior = handles.elided_macros;
+    if handles.reflect_patches != blaze_proc_macro::hook::ComptimePatch::On {
+        return prior;
+    }
+    let Some(lock) = handles.lock else { return prior };
+    let Some(world) = names.names.as_ref() else { return prior };
+    // A runner already registered against the original plan cannot acquire
+    // new synthetic exports after the fact.
+    if world.procs().is_some() {
+        return prior;
+    }
+    let Some(made) = world.made() else { return prior };
+    let mut candidates = made.graph().units.iter().filter(|unit| {
+        unit.kind == blaze_unit_graph::UnitKind::ProcMacro
+            && blaze_proc_macro::comptime_patch::total_macro_release(unit.name.as_str(), unit.version.as_str())
+    }).peekable();
+    let Some(first) = candidates.peek() else { return prior };
+    let subject = crate::macros::subject(first);
+    let already_elided = prior.binary_search(&subject).is_ok();
+    let corrections = blaze_fetch::correct::Table::checked_in(handles.env.heap.alloc());
+    // The planner verified the entire pack once. Every duplicate unit must
+    // resolve to exactly that archive and the same unmodified host target.
+    let verified = identity_pack == Some(subject) && candidates.all(|unit| {
+        let Some(package) = lock.packages.get(unit.package.index()) else { return false };
+        let blaze_manifest::lock::Checksum::Sha256(sum) = &package.checksum else { return false };
+        package.source.is_crates_io() && package.deps.is_empty()
+            && lock.entry("multiversion_no_op 1.0.0") == Some(unit.package)
+            && blaze_proc_macro::comptime_patch::total_macro_archive(unit.name.as_str(), unit.version.as_str(), sum.as_str())
+            && unit.for_host && unit.links.is_none() && unit.crate_name == unit.name
+            && unit.edition.syntax == edition::Edition::Edition2021 && !unit.edition.is_blaze()
+            && unit.features.is_empty() && unit.deps.is_empty() && unit.build_script.is_none()
+            && unit.root.as_str() == "src/lib.rs"
+            && !handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == unit.package))
+            && corrections.find(unit.name.as_str(), &package.version).is_none()
+            && !made.world().corrections.iter().any(|row| row.package == unit.name.as_str() && row.version == unit.version.as_str())
+    });
+    if already_elided == verified {
+        return prior;
+    }
+    let mut all = Vec::with_capacity_in(prior.len() + 1, jobs);
+    all.extend(prior.iter().copied().filter(|key| *key != subject));
+    if verified {
+        all.push(subject);
+        all.sort_unstable();
+    }
+    all.into_bump_slice()
 }
 
 /// The coordinator owns the mutable engine and store. Both kinds of jobs borrow
@@ -3140,9 +3416,32 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         scripts: &mut ScriptsStage<'f>, names: &mut NamesStage<'f>, store: &mut dyn crate::store::Store<'r>,
         read: &mut crate::engine_records::EngineRecords<'r>, handles: &Handles<'s, 'f>, alloc: SharedAlloc<'a>, frame: &'f Frame,
     ) -> Result<(), CliError> {
+        let jobs = self.scripts.jobs;
+        let elided = *self.scripts.elided_macros.get_or_insert_with(|| {
+            if cfg!(feature = "sandbox") && !scripts.has_runner() && handles.side.is_some() {
+                complete_macro_elisions(handles, names, scripts.identity_pack, jobs)
+            } else {
+                handles.elided_macros
+            }
+        });
+        // Names registers synthetic exports from MacroSide, while lookup uses
+        // the queue's copy. Keep both views identical even on restored tasks.
+        let expanded;
+        let handles = if elided.len() != handles.elided_macros.len() && names.names.as_ref().map_or(false, |n| n.procs().is_none()) {
+            let side = handles.side.ok_or_else(|| CliError::Text { what: "missing macro side for audited exports" })?;
+            let side = self.scripts.jobs.alloc(crate::proc_runner::MacroSide {
+                elided_macros: elided,
+                place: crate::macros::Place { ..side.place },
+                ..*side
+            });
+            expanded = Handles { side: Some(side), elided_macros: elided, ..*handles };
+            &expanded
+        } else {
+            handles
+        };
         self.script_reads.clear();
         while engine.next_phase_in(Stage::Scripts, &mut |name, pending| scripts.producers_ready(name, pending, &mut self.script_reads))?.is_some() {
-            let mark = handles.board.phase_began(Stage::Scripts, engine.tasks().len() as u64, handles.board.now(&handles.env.clock));
+            let mark = handles.board.phase_began(Stage::Scripts, engine.tasks().len().widen_to::<u64>(), handles.board.now(&handles.env.clock));
             scripts.submit(names, engine.tasks(), &mut self.scripts)?;
             handles.board.phase_ended(mark, 0, handles.board.now(&handles.env.clock));
             self.script_reads.clear();
@@ -3181,11 +3480,10 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             self.script_reads.clear();
             self.names_readiness.asked_ready.clear();
             let mut synced = false;
-            let jobs_arena = self.scripts.jobs.arena();
             let phase = engine.next_phase_in(Stage::Names, &mut |name, pending| {
                 if let Some(dag) = names.dag() {
                     if !synced {
-                        self.names_readiness.sync_with_engine(&jobs_arena, names, scripts, dag, pending, &mut self.script_reads);
+                        self.names_readiness.sync_with_engine(names, scripts, dag, pending, &mut self.script_reads);
                         synced = true;
                     }
                     let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(name.subject)) else {
@@ -3193,7 +3491,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                     };
                     let ready = self.names_readiness.is_ready(at);
                     if ready {
-                        self.names_readiness.asked_ready.push(at);
+                        with alloc = self.names_readiness.frame.arena().alloc() { self.names_readiness.asked_ready.push(at); }
                     }
                     ready
                 } else {
@@ -3216,7 +3514,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 }
                 continue;
             }
-            let mark = handles.board.phase_began(Stage::Names, engine.tasks().len() as u64, handles.board.now(&handles.env.clock));
+            let mark = handles.board.phase_began(Stage::Names, engine.tasks().len().widen_to::<u64>(), handles.board.now(&handles.env.clock));
             let view = engine.view();
             self.names_readiness.settle_admitted(engine.tasks(), names);
             for &task in engine.tasks() {
@@ -3235,7 +3533,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     pub(crate) fn first(&self, names: &NamesStage<'_>) -> Option<EngineTask> {
         let script = self.scripts.first();
         let scope = self.names.first();
-        if self.scripts.urgent() || !scope.is_some_and(|task| names.feeds_names(task.planned.name)) {
+        if self.scripts.urgent() || !scope.map_or(false, |task| names.feeds_names(task.planned.name)) {
             script.or(scope)
         } else {
             scope
@@ -3254,7 +3552,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     fn first_ready(&self, names: &NamesStage<'_>) -> Option<EngineTask> {
         let script = self.scripts.first_ready();
         let scope = self.names.first_ready();
-        if self.scripts.urgent_ready() || !scope.is_some_and(|task| names.feeds_names(task.planned.name)) {
+        if self.scripts.urgent_ready() || !scope.map_or(false, |task| names.feeds_names(task.planned.name)) {
             script.or(scope)
         } else {
             scope
@@ -3290,7 +3588,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 (Some(n), Some(s)) => Some(n < s),
                 (Some(_), None) => Some(true),
                 (None, Some(_)) if !self.names.has_completion() => Some(false),
-                _ => None,
+                (None, Some(_)) | (None, None) => None,
             };
             #[cfg(not(test))]
             let virtual_order: Option<bool> = None;
@@ -3552,7 +3850,74 @@ fn cold_admission<K: Copy, V>(
 
 #[cfg(test)]
 mod readiness_tests {
-    use super::*;
+    use super::{
+        Admission, BTreeMap, ContentId, EngineCheckError, EngineTask, FastWork, FetchEnv, Frame,
+        Key, Kind, LookupPlan, ModuleJob, NR_IN_FLIGHT, NR_SELF_UNSETTLED, NR_UNSETTLED, Name,
+        NamesReadiness, Notice, Phase, Planned, PoolSlots, Ran, Reservation, ScopedModuleSets,
+        ScriptLane, ScriptReady, ScriptsStage, Stage, UnitId, build_scripts, check_pipeline_stall,
+        classify_dep_probe_tags, cold_admission, compute_module_weights, has_unscoped_proc_macros,
+        next_dispatchable_from, patched_record,
+    };
+
+    #[test]
+    fn wave_notices_count_coalesced_completions_and_rejected_jobs() {
+        let waiter = blaze_core::wait::Parker::new();
+        let completed = bstd::sync::Seq::new();
+        let accepted = Notice::Wave { completed: &completed, waiter: &waiter };
+        let rejected = Notice::Wave { completed: &completed, waiter: &waiter };
+        let pending = Notice::Wave { completed: &completed, waiter: &waiter };
+        drop(rejected);
+        drop(accepted);
+        // Both notifications can arrive before the coordinator consumes the first wake.
+        assert_eq!(completed.now(), 2);
+        drop(pending);
+        assert_eq!(completed.now(), 3);
+    }
+
+    #[test]
+    fn ripgrep_registry_scripts_publish_fast_path_records() {
+        // rg 16.0.0 on arm64 macOS. The encoding_rs recipe consumes rustversion.
+        let alloc = blaze_own::testing::heap().alloc();
+        let (rustc_minor, is_nightly) = build_scripts::pinned_rustc_info().unwrap();
+        for (crate_name, version, checksum) in [
+            ("anyhow", "1.0.104", "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"),
+            ("crossbeam-deque", "0.8.8", "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"),
+            ("crossbeam-epoch", "0.9.21", "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"),
+            ("crossbeam-utils", "0.8.23", "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"),
+            ("encoding_rs", "0.8.44", "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"),
+            ("libc", "0.2.191", "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"),
+            ("serde", "1.0.229", "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"),
+            ("serde_core", "1.0.229", "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"),
+            ("serde_json", "1.0.154", "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"),
+            ("zmij", "1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"),
+        ] {
+            let name = Name::new(Kind::Script, ContentId::of("script fixture", crate_name.as_bytes()));
+            let features: &[&str] = match crate_name {
+                "encoding_rs" => &["alloc", "default"],
+                "crossbeam-epoch" => &["alloc", "std"],
+                "zmij" => &[],
+                _other => &["default", "std"],
+            };
+            let input = build_scripts::BuildScriptPatchInput {
+                crate_name, version, features, target: "aarch64-apple-darwin",
+                rustc_minor, is_nightly, has_custom_env_override: false,
+            };
+            assert!(build_scripts::matches_audited_archive(crate_name, version, checksum), "{crate_name}");
+            assert!(!build_scripts::matches_audited_archive(crate_name, version, "edited"));
+            let mut samples = [std::time::Duration::ZERO; 7];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                let patched = build_scripts::try_patch_build_script(&input).expect("audited script");
+                let ran = patched_record(name, crate_name, &patched, "/out", alloc).expect("valid Cargo directives");
+                *sample = start.elapsed();
+                assert!(matches!(ran, Ran::FastPath(_)), "{crate_name} requested a native module");
+            }
+            samples.sort_unstable();
+            if !cfg!(debug_assertions) {
+                assert!(samples[3].as_micros() < 1000, "{crate_name} median {:?}", samples[3]);
+            }
+        }
+    }
 
     #[test]
     fn names_readiness_countdown_skips_scans_for_leaves_and_unblocks_dependents_in_o_out_degree() {
@@ -3565,9 +3930,8 @@ mod readiness_tests {
         let dag = crate::engine_names::build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |_| false, &frame).expect("acyclic");
 
         // Cold build: all 5 crates initially pending.
-        let arena = frame.arena();
         let mut r = NamesReadiness::new(&frame);
-        r.states.resize(&arena, 5, (0, NR_SELF_UNSETTLED));
+        with alloc = frame.arena().alloc() { r.states.resize(5, (0, NR_SELF_UNSETTLED)); }
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
             let mut left = 0u32;
@@ -3690,14 +4054,15 @@ mod readiness_tests {
         let mm_both = Name::new(Kind::MacroModule, ContentId::of("readiness-mm", b"pm_with_script"));
         let script_both = Name::new(Kind::Script, ContentId::of("readiness-script", b"pm_with_script"));
 
-        let arena = frame.arena();
         let mut r = NamesReadiness::new(&frame);
-        r.states.resize(&arena, 5, (0, NR_SELF_UNSETTLED));
-        r.states.column_mut::<0>()[1] = 1;
-        r.script_blocked.push((1, mm_pm));
-        r.states.column_mut::<0>()[3] = 2;
-        r.script_blocked.push((3, script_both));
-        r.script_blocked.push((3, mm_both));
+        with alloc = frame.arena().alloc() {
+            r.states.resize(5, (0, NR_SELF_UNSETTLED));
+            r.states.column_mut::<0>()[1] = 1;
+            r.script_blocked.push((1, mm_pm));
+            r.states.column_mut::<0>()[3] = 2;
+            r.script_blocked.push((3, script_both));
+            r.script_blocked.push((3, mm_both));
+        }
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
             let mut left = r.states.column::<0>()[u];
@@ -3876,7 +4241,7 @@ mod readiness_tests {
             deps: &[u32],
             bs: Option<u32>,
         ) -> blaze_unit_graph::Unit<'a> {
-            let mut dep_vec = Vec::new_in(a);
+            let mut dep_vec = blaze_unit_graph::scratch(a);
             for &d in deps {
                 dep_vec.push(blaze_unit_graph::UnitDep {
                     name: blaze_own::String::from_str_in("dep_lib", a),
@@ -3893,14 +4258,14 @@ mod readiness_tests {
                 edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
                 crate_name: blaze_own::String::from_str_in(name, a),
                 root: blaze_own::String::from_str_in("build.rs", a),
-                features: Vec::new_in(a),
-                cfg: Vec::new_in(a),
+                features: blaze_unit_graph::scratch(a),
+                cfg: blaze_unit_graph::scratch(a),
                 deps: dep_vec,
                 build_script: bs.map(UnitId),
                 links: None,
             }
         }
-        let mut units = Vec::new_in(a);
+        let mut units = blaze_unit_graph::scratch(a);
         units.push(make_unit(a, 0, "dep_lib", blaze_unit_graph::UnitKind::BuildScript, &[], None));
         units.push(make_unit(a, 0, "dep_lib", blaze_unit_graph::UnitKind::Lib, &[], Some(0)));
         units.push(make_unit(a, 1, "broken_dev", blaze_unit_graph::UnitKind::BuildScript, &[1], None));
@@ -3908,8 +4273,8 @@ mod readiness_tests {
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V2,
             units,
-            meta: Vec::new_in(a),
-            left_out: Vec::new_in(a),
+            meta: blaze_unit_graph::scratch(a),
+            left_out: blaze_unit_graph::scratch(a),
         };
         let broken_subj = ContentId::of("test-script-module", b"broken_dev");
         let opt_subj = ContentId::of("test-script-module", b"opt_dep");
@@ -3917,11 +4282,7 @@ mod readiness_tests {
 
         // 1. Pruned scope (`ScopedModuleSets` empty): 0 script modules classified and 0 probe init.
         let holder = crate::scripts::SharedCommandProbes::new();
-        let empty_sets = ScopedModuleSets {
-            scripts: Vec::new_in(&frame),
-            script_modules: Vec::new_in(&frame),
-            macro_modules: Vec::new_in(&frame),
-        };
+        let empty_sets = ScopedModuleSets { scripts: &[], script_modules: &[], macro_modules: &[] };
         let pruned = classify_dep_probe_tags(
             &cx,
             &graph,
@@ -3939,13 +4300,7 @@ mod readiness_tests {
         // 2. Negative control: when ONLY `broken_subj` is in `ScopedModuleSets`, only `broken_subj`
         //    is classified and `opt_subj` stays excluded.
         let holder_ctrl = crate::scripts::SharedCommandProbes::new();
-        let mut only_broken = Vec::new_in(&frame);
-        only_broken.push(broken_subj);
-        let ctrl_sets = ScopedModuleSets {
-            scripts: Vec::new_in(&frame),
-            script_modules: only_broken,
-            macro_modules: Vec::new_in(&frame),
-        };
+        let ctrl_sets = ScopedModuleSets { scripts: &[], script_modules: &[broken_subj], macro_modules: &[] };
         let ctrl = classify_dep_probe_tags(
             &cx,
             &graph,
@@ -3969,23 +4324,23 @@ mod readiness_tests {
 
         // Warmup leader reserves all 14 slots so 13 bstd::task::Pool threads stay genuinely idle
         // for `BatchWalkDriver`'s `scope.must_overlap` without Names/Scripts oversubscription.
-        slots.take_n(14);
+        assert!(slots.take_n(14));
         assert!(!slots.free());
         assert_eq!(slots.free_slots(), 0);
         assert_eq!(slots.used(), 14);
-        slots.release_n(14);
+        assert!(slots.release_n(14));
         assert_eq!(slots.free_slots(), 14);
 
         // Steady state on 14 workers: 6 concurrent compiles reserve `steady_worker_budget(14) == 2` each.
         let steady = crate::native_module_compile::steady_worker_budget(14);
         assert_eq!(steady, 2);
-        slots.take_n(steady);
+        assert!(slots.take_n(steady));
         assert_eq!(slots.free_slots(), 12);
-        slots.take_n(steady);
+        assert!(slots.take_n(steady));
         assert_eq!(slots.free_slots(), 10);
-        slots.release_n(steady);
+        assert!(slots.release_n(steady));
         assert_eq!(slots.free_slots(), 12);
-        slots.release_n(steady);
+        assert!(slots.release_n(steady));
         assert_eq!(slots.free_slots(), 14);
     }
 
@@ -4012,7 +4367,7 @@ mod readiness_tests {
                 let leader = width - overlap;
                 if width > 1 {
                     // Stop replacing fast workers once only the overlap slot may stay occupied.
-                    pool.take_n(width);
+                    assert!(pool.take_n(width));
                     for used in (1..=width).rev() {
                         let busy = FastWork { running: used, ..fast };
                         let choice = cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy);
@@ -4021,23 +4376,23 @@ mod readiness_tests {
                         } else {
                             assert_eq!(choice, Admission::Fast(0));
                         }
-                        pool.release();
+                        assert!(pool.release().is_ok());
                     }
                 }
                 assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(0, leader));
                 waiting.remove(&0);
-                pool.take_n(leader);
+                assert!(pool.take_n(leader));
                 running[m] = 1;
                 assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Fast(overlap));
                 if overlap != 0 {
-                    pool.take();
+                    assert!(pool.take().is_ok());
                 }
                 assert_eq!(pool.used(), width);
-                pool.release_n(leader);
+                assert!(pool.release_n(leader));
                 running[m] = 0;
                 warmed[m] = true;
                 if overlap != 0 {
-                    pool.release();
+                    assert!(pool.release().is_ok());
                 }
 
                 // Complete one job per step. Refill before the other workers finish.
@@ -4048,14 +4403,14 @@ mod readiness_tests {
                     ) {
                         assert!(slots > 0 && slots <= pool.free_slots());
                         assert_eq!(waiting.remove(&key), Some(mode));
-                        pool.take_n(slots);
+                        assert!(pool.take_n(slots));
                         running[m] += 1;
                         active.insert(key, slots);
                     }
                     assert_eq!(active.len(), steady_max_compiles(width).min(7 - finished));
                     let (key, slots) = active.pop_first().expect("a worker can always complete");
                     assert_eq!(key, finished);
-                    pool.release_n(slots);
+                    assert!(pool.release_n(slots));
                     running[m] -= 1;
                 }
                 assert!(waiting.is_empty() && active.is_empty());
@@ -4078,16 +4433,16 @@ mod readiness_tests {
         let fast = FastWork::default();
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(2, 8));
         waiting.insert(1, CompileMode::BuildScript);
-        pool.take_n(2);
+        assert!(pool.take_n(2));
         running[pm.index()] = 1;
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(2, 2));
         waiting.remove(&2);
         let names = FastWork { names_ready: true, ..fast };
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, names), Admission::Fast(1));
-        pool.take();
+        assert!(pool.take().is_ok());
         let busy = FastWork { running: 1, ..names };
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy), Admission::Fast(0));
-        pool.release_n(2);
+        assert!(pool.release_n(2));
         running[pm.index()] = 0;
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy), Admission::Start(1, 7));
     }
@@ -4151,7 +4506,7 @@ mod readiness_tests {
         let erased = blaze_own::Erased::new(&frame);
         let a = erased.handle();
         let mk = |pkg: u32, name: &str, kind: blaze_unit_graph::UnitKind<'static>, deps: &[u32]| {
-            let mut dep_vec = Vec::new_in(a);
+            let mut dep_vec = blaze_unit_graph::scratch(a);
             for &d in deps {
                 dep_vec.push(blaze_unit_graph::UnitDep {
                     name: blaze_own::String::from_str_in("dep", a),
@@ -4168,8 +4523,8 @@ mod readiness_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: blaze_own::String::from_str_in(&name.replace('-', "_"), a),
                 root: blaze_own::String::from_str_in("src/lib.rs", a),
-                features: Vec::new_in(a),
-                cfg: Vec::new_in(a),
+                features: blaze_unit_graph::scratch(a),
+                cfg: blaze_unit_graph::scratch(a),
                 deps: dep_vec,
                 build_script: None,
                 links: None,
@@ -4182,7 +4537,7 @@ mod readiness_tests {
         // 4: proc-macro2 (lib)
         // 5: tiny_bs (build script)
         // 6..10: downstream crates depending on serde_derive
-        let mut units = Vec::new_in(a);
+        let mut units = blaze_unit_graph::scratch(a);
         units.push(mk(0, "paste", blaze_unit_graph::UnitKind::ProcMacro, &[]));
         units.push(mk(1, "serde_derive", blaze_unit_graph::UnitKind::ProcMacro, &[2, 3, 4]));
         units.push(mk(2, "syn", blaze_unit_graph::UnitKind::Lib, &[3, 4]));
@@ -4195,8 +4550,8 @@ mod readiness_tests {
         let graph = blaze_unit_graph::UnitGraph {
             resolver: blaze_unit_graph::Resolver::V2,
             units,
-            meta: Vec::new_in(a),
-            left_out: Vec::new_in(a),
+            meta: blaze_unit_graph::scratch(a),
+            left_out: blaze_unit_graph::scratch(a),
         };
         let (unit_weights, macro_weights) = compute_module_weights(&graph, &frame, &frame);
         let paste_subj = crate::macros::subject_of("paste", "1.0.0");

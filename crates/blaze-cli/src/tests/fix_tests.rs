@@ -1,12 +1,17 @@
 //! D70 through the command: ids, the views, and `blaze check --fix` on the simulated file
 //! system (fix.rs). A child of main.rs's tests: its helpers are theirs.
 
+use core::fmt::Write as _;
+
 use blaze_own::Alloc;
 use blaze_report::frame::words::{Area, HelpKind};
 use blaze_typeck::suggest::{Cand, Hole, Suggests, Taken};
 use blaze_typeck::{PTy, PatId, Range};
 
-use super::*;
+use super::{
+    BUDGET, Checked, CliError, Content, Cx, Dir, Durable, Frame, Io, Limits, MANIFEST, Path, ReadWrite, SimWorld,
+    TASK_FRAME, Vec, View, check_view, fix, print, stdout, units, write,
+};
 use crate::fix::{Change, Id, Listed};
 
 /// A package of the blaze edition that names the toolchain's crate again: one finding, with a
@@ -110,7 +115,7 @@ fn the_checkers_fix_in_every_view_and_applied_by_id() {
     suggests.cands.push(cand(15, true));
     suggests.holes.push(Hole { at: Range { start: 36, end: 37 }, expected: Some(PTy(0)), first: 0, len: 2 });
     let mut listed: Vec<Listed<'_>, &Frame> = Vec::new_in(frame);
-    let item = (0, OWNERS.len() as u32 - 1, 0);
+    let item = (0, u32::try_from(OWNERS.len()).expect("fixture size fits u32") - 1, 0);
     fix::checker_findings(&suggests, "src/main.rs", OWNERS.as_bytes(), item, blaze_drive::Name::file(b"src/main.rs"), &|_| "u32", Alloc::global(), &mut listed).expect("the record and the text agree");
     fix::lengths(&mut listed, frame);
     assert_eq!(listed.len(), 1);
@@ -159,8 +164,8 @@ fn fix_deletes_the_toolchain_line_by_id_and_checks_again() {
 }
 
 fn one(path: &'static str, text: &'static str, needle: &str, id: &str) -> Listed<'static> {
-    let start = text.find(needle).expect("in the text") as u32;
-    let end = start + needle.len() as u32;
+    let start = u32::try_from(text.find(needle).expect("in the text")).expect("fixture size fits u32");
+    let end = start + u32::try_from(needle.len()).expect("fixture size fits u32");
     Listed {
         path: Some(path),
         about: blaze_drive::Name::file(path.as_bytes()),

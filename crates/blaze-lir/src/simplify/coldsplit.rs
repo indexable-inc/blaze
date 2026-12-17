@@ -2,8 +2,8 @@
 //!
 //! Identifies cold basic blocks (traps, unreachables, unwind landing pads, cold/panic callees,
 //! unlikely branch targets, blocks post-dominated by cold paths, and blocks reachable only from
-//! cold paths) and packs all hot blocks contiguously at the start of the function with all cold
-//! blocks sunk contiguously to the tail.
+//! cold paths). Packs hot blocks before cold blocks when compatible with dominance and keeping
+//! all reachable blocks before the unreachable tail.
 //!
 //! Packing hot blocks together maximizes L1 instruction-cache density and branch-predictor
 //! locality, while placing all cold blocks in a single trailing region makes `.text.cold`
@@ -17,15 +17,12 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, copy_remapped_checked, each, filled, owners},
+    dce::{NONE, copy_remapped_checked},
     set_at, to_idx,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, Head, Op, Ty, View,
-    cfg::CfgAnalysis,
-    func::{CompoundRec, Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId, SigRec},
-    ty::Form,
-    verify,
+    Block, BlockKind, Flags, Func, Op, View,
+    cfg::{AllPreds, CfgAnalysis},
 };
 
 /// Telemetry returned by [`partition_cold_blocks`].
@@ -38,10 +35,8 @@ pub struct ColdSplitStats {
 /// Output of [`partition_cold_blocks`].
 #[derive(Debug)]
 pub struct ColdSplitOutput<A: Allocator> {
+    /// Non-entry cold blocks have a non-normal kind in the reordered function.
     pub func: Func<A>,
-    /// Per block in `func`'s reordered layout: `true` iff the block was partitioned into the cold
-    /// tail region.
-    pub is_cold: Vec<bool, A>,
     pub stats: ColdSplitStats,
 }
 
@@ -64,11 +59,10 @@ fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
 }
 
-/// Deterministically identifies cold basic blocks in `view` and partitions the function layout so
-/// all hot blocks appear contiguously first (entry block `0` always first, preserving relative
-/// order) and all cold blocks are packed contiguously at the tail.
+/// Stably partitions hot blocks before cold blocks when that order respects dominance
+/// and reachability. Otherwise uses hot-first RPO with unreachable blocks at the tail.
 ///
-/// The resulting function is verified with [`verify`] before being returned.
+/// A changed layout is verified with [`crate::verify_in`] before being returned.
 pub fn partition_cold_blocks<A: Allocator + Copy>(
     view: View<'_>,
     is_cold_callee: impl Fn(u32) -> bool,
@@ -79,27 +73,18 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     if blocks <= 1 {
         return Ok(ColdSplitOutput {
             func: view.to_func_in(alloc),
-            is_cold: filled(blocks, false, &alloc),
             stats: ColdSplitStats::default(),
         });
     }
 
-    // Build canonical flat CSR CFG and count raw incoming edges per block.
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    // Backward propagation also needs edges from unreachable blocks.
     let cfg = CfgAnalysis::build(&view, alloc);
-    let mut in_edges = filled(blocks, 0u32, &alloc);
-    for b in 0..blocks {
-        let term = view.terminator(Block(u32_of(b)));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                if let Some(cnt) = in_edges.get_mut(to_idx(edge.block)) {
-                    *cnt += 1;
-                }
-            }
-        });
-    }
+    let all_preds = AllPreds::from_cfg(&cfg, alloc);
 
     // Step 1: Seed cold blocks (entry block `0` is never cold).
-    let mut cold = filled(blocks, false, &alloc);
+    let mut cold = super::scratch_filled(blocks, false, wave_alloc);
     for b in 1..blocks {
         let blk = Block(u32_of(b));
         let kind = view.block_kind(blk);
@@ -128,7 +113,31 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
                         break;
                     }
                 }
-                _ => {}
+                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+                | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+                | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+                | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+                | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+                | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+                | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
+                | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+                | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+                | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+                | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+                | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd
+                | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+                | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+                | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
+                | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+                | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+                | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+                | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+                | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+                | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
+                | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable
+                | Op::Trap | Op::Resume | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+                | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+                | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
             }
         }
         if at(&cold, b, false) {
@@ -136,9 +145,10 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         }
         // Check unlikely branch hint (`Flags::EXPECT_FALSE` on `then`, `Flags::EXPECT_TRUE` on
         // `otherwise`) when this block has only a single incoming branch edge.
-        if at(&in_edges, b, 0) == 1
-            && let &[pred0] = cfg.preds(u32_of(b))
-        {
+        if !cfg.is_reachable(u32_of(b)) {
+            continue;
+        }
+        if let Some(&[pred0]) = all_preds.get(b) {
             let pred_term = view.terminator(Block(pred0));
             if view.op(pred_term) == Op::Br {
                 let flags = view.flags(pred_term);
@@ -157,26 +167,39 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         }
     }
 
-    // Step 2: Fixed-point backward (all successors cold) and forward (all predecessors cold)
-    // propagation. Bounded by `blocks + 1` iterations (deterministic).
-    for _ in 0..=blocks {
-        let mut changed = false;
-        for b in 1..blocks {
-            if at(&cold, b, false) {
-                continue;
-            }
-            let b_u32 = u32_of(b);
-            let s = cfg.succs(b_u32);
-            let all_succs_cold = !s.is_empty() && s.iter().all(|&x| at(&cold, to_idx(x), false));
-            let p = cfg.preds(b_u32);
-            let all_preds_cold = !p.is_empty() && p.iter().all(|&x| at(&cold, to_idx(x), false));
-            if all_succs_cold || all_preds_cold {
-                set_at(&mut cold, b, true);
-                changed = true;
-            }
+    // Step 2: Retire each cold block once. A nonempty row becomes entirely cold
+    // exactly when its last neighbor retires. Forward propagation, like cfg.preds,
+    // counts only reachable predecessors. Backward propagation counts every successor.
+    let mut remaining_preds = super::scratch_filled(blocks, 0usize, wave_alloc);
+    let mut remaining_succs = super::scratch_filled(blocks, 0usize, wave_alloc);
+    let mut pending = super::scratch_vec(blocks, wave_alloc);
+    for b in 1..blocks {
+        set_at(&mut remaining_preds, b, cfg.preds(u32_of(b)).len());
+        set_at(&mut remaining_succs, b, cfg.succs(u32_of(b)).len());
+        if at(&cold, b, false) {
+            pending.push(b);
         }
-        if !changed {
-            break;
+    }
+    while let Some(b) = pending.pop() {
+        let mut retire = |neighbor: u32, remaining: &mut [usize]| {
+            let i = to_idx(neighbor);
+            if i != 0 && !at(&cold, i, true) {
+                if let Some(count) = remaining.get_mut(i) {
+                    *count -= 1;
+                    if *count == 0 {
+                        set_at(&mut cold, i, true);
+                        pending.push(i);
+                    }
+                }
+            }
+        };
+        for &pred in all_preds.get(b).unwrap_or(&[]) {
+            retire(pred, &mut remaining_succs);
+        }
+        if cfg.is_reachable(u32_of(b)) {
+            for &succ in cfg.succs(u32_of(b)) {
+                retire(succ, &mut remaining_preds);
+            }
         }
     }
 
@@ -185,7 +208,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     // If that order is not dominator-respecting (every reachable non-entry block must have at
     // least one reachable predecessor placed strictly earlier), fall back to hot-first DFS RPO
     // so downstream linear-interval register allocation and back-edge analyses remain sound.
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut order = super::scratch_vec(blocks, wave_alloc);
     for b in 0..blocks {
         if !at(&cold, b, false) {
             order.push(b);
@@ -199,15 +222,10 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         }
     }
     if !is_order_dominator_valid(&cfg, &order, alloc) {
-        order = compute_hot_first_rpo(&cfg, &cold, alloc);
+        order = compute_hot_first_rpo(&cfg, &cold, wave_alloc);
     }
-    let mut out_is_cold: Vec<bool, A> = Vec::with_capacity_in(blocks, alloc);
-    for &old_b in order.iter() {
-        out_is_cold.push(at(&cold, old_b, false));
-    }
-
-    let mut new_block = filled(blocks, NONE, &alloc);
-    let mut new_inst = filled(len, NONE, &alloc);
+    let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
     let mut next_inst = 0u32;
     let mut blocks_sunk = 0u32;
     let mut any_change = false;
@@ -238,7 +256,6 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     if !any_change {
         return Ok(ColdSplitOutput {
             func: view.to_func_in(alloc),
-            is_cold: out_is_cold,
             stats,
         });
     }
@@ -266,7 +283,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         };
         func.block_kinds.push(kind.to_byte());
         for inst in view.block(old_blk) {
-            let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
+            copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
     }
 
@@ -274,7 +291,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
     }
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(ColdSplitOutput { func, is_cold: out_is_cold, stats })
+    Ok(ColdSplitOutput { func, stats })
 }
 
 /// Checks whether `order` (a permutation of `0..blocks` with `order[0] == 0`) is dominator-ordered:
@@ -297,25 +314,19 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
     if order.first().copied() != Some(0) || order.len() != blocks {
         return false;
     }
-    let mut pos = filled(blocks, NONE, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut seen = super::scratch_filled(blocks, false, wave_alloc);
     for (p, &b) in order.iter().enumerate() {
-        set_at(&mut pos, b, u32_of(p));
-    }
-    let mut has_earlier_pred = filled(blocks, false, &alloc);
-    set_at(&mut has_earlier_pred, 0, true);
-    for &b_u32 in cfg.rpo.iter() {
-        let pb = at(&pos, to_idx(b_u32), NONE);
-        for &s in cfg.succs(b_u32) {
-            let si = to_idx(s);
-            if pb < at(&pos, si, 0) {
-                set_at(&mut has_earlier_pred, si, true);
-            }
-        }
-    }
-    for &b_u32 in cfg.rpo.iter().skip(1) {
-        if !at(&has_earlier_pred, to_idx(b_u32), false) {
+        if at(&seen, b, true) || cfg.is_reachable(u32_of(b)) != (p < cfg.rpo.len()) {
             return false;
         }
+        if p != 0 && p < cfg.rpo.len()
+            && !cfg.preds(u32_of(b)).iter().any(|&pred| at(&seen, to_idx(pred), false))
+        {
+            return false;
+        }
+        set_at(&mut seen, b, true);
     }
     true
 }
@@ -325,24 +336,22 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
 /// Cold successors are explored first in post-order so they land last in RPO while strictly
 /// preserving dominator-before-dominated ordering for all reachable blocks (and any unreachable
 /// components appended at the tail).
-fn compute_hot_first_rpo<A: Allocator + Copy>(
+fn compute_hot_first_rpo<'a, A: Allocator + Copy>(
     cfg: &CfgAnalysis<A>,
     is_cold: &[bool],
-    alloc: A,
-) -> Vec<usize, A> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, usize> {
     let blocks = cfg.blocks;
-    let mut visited = filled(blocks, false, &alloc);
+    let mut visited = super::scratch_filled(blocks, false, wave_alloc);
     let mut post = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
     );
     let mut stack = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<(usize, bool)>| with alloc = wave_alloc { v.free() },
+        move |v: blaze_own::cap::Vec<(usize, usize, bool)>| with alloc = wave_alloc { v.free() },
     );
-    let mut rpo: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut rpo = super::scratch_vec(blocks, wave_alloc);
 
     for root in 0..blocks {
         if at(&visited, root, true) {
@@ -350,30 +359,23 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
         }
         post.clear();
         set_at(&mut visited, root, true);
-        with alloc = wave_alloc { stack.push((root, false)) };
-        while let Some((b, done)) = stack.pop() {
-            if done {
+        // Each frame resumes its reverse edge scan after the child finishes.
+        // A pending sibling may itself be reachable through that child.
+        let end = cfg.succs(u32_of(root)).len();
+        with alloc = wave_alloc { stack.push((root, end, true)) };
+        while let Some((b, end, cold_pass)) = stack.pop() {
+            let succs = cfg.succs(u32_of(b));
+            if let Some((&s, rest)) = succs.get(..end).and_then(|row| row.split_last()) {
+                with alloc = wave_alloc { stack.push((b, rest.len(), cold_pass)) };
+                let si = to_idx(s);
+                if !at(&visited, si, true) && at(is_cold, si, false) == cold_pass {
+                    set_at(&mut visited, si, true);
+                    with alloc = wave_alloc { stack.push((si, cfg.succs(s).len(), true)) };
+                }
+            } else if cold_pass {
+                with alloc = wave_alloc { stack.push((b, succs.len(), false)) };
+            } else {
                 with alloc = wave_alloc { post.push(b) };
-                continue;
-            }
-            with alloc = wave_alloc { stack.push((b, true)) };
-            let sb = cfg.succs(u32_of(b));
-            // LIFO stack: items pushed earlier are popped later, finish later in post-order,
-            // and therefore appear EARLIER in RPO. Push hot successors first (in edge order),
-            // then cold successors (in edge order) so cold blocks finish first and sink last.
-            for &s in sb.iter() {
-                let si = to_idx(s);
-                if !at(is_cold, si, false) && !at(&visited, si, true) {
-                    set_at(&mut visited, si, true);
-                    with alloc = wave_alloc { stack.push((si, false)) };
-                }
-            }
-            for &s in sb.iter() {
-                let si = to_idx(s);
-                if at(is_cold, si, false) && !at(&visited, si, true) {
-                    set_at(&mut visited, si, true);
-                    with alloc = wave_alloc { stack.push((si, false)) };
-                }
             }
         }
         for &b in post.iter().rev() {
@@ -401,7 +403,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     }
 
     let cfg = CfgAnalysis::build(&view, alloc);
-    let mut is_cold = filled(blocks, false, &alloc);
+    let mut is_cold = super::scratch_filled(blocks, false, wave_alloc);
     let mut identity = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -418,9 +420,9 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    let order = compute_hot_first_rpo(&cfg, &is_cold, alloc);
-    let mut new_block = filled(blocks, NONE, &alloc);
-    let mut new_inst = filled(len, NONE, &alloc);
+    let order = compute_hot_first_rpo(&cfg, &is_cold, wave_alloc);
+    let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
     let mut old_inst_of_new: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
     let mut next_inst = 0u32;
     for (new_b, &old_b) in order.iter().enumerate() {
@@ -448,7 +450,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         let old_blk = Block(u32_of(old_b));
         func.block_kinds.push(view.block_kind(old_blk).to_byte());
         for inst in view.block(old_blk) {
-            let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
+            copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
     }
 
@@ -463,9 +465,13 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Block, BlockKind, CfgAnalysis, Flags, Op, View, compute_hot_first_rpo, is_order_dominator_valid,
+        partition_cold_blocks, reorder_blocks_rpo,
+    };
     use crate::{
-        IntCond,
+        tests::{must_ok, must_ok_msg},
+        IntCond, Ty, verify,
         body::{Bodies, BodyId},
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Trap, Val},
@@ -497,7 +503,7 @@ mod tests {
         pb.begin(p_entry);
         let _code = pb.param(Ty::I64);
         pb.ret(&[]);
-        let panic_fn = pb.finish_checked().unwrap();
+        let panic_fn = must_ok(pb.finish_checked());
 
         // Hot loop with inline cold `if i == fail_at { call cold_panic(i); trap(1); }` blocks
         // laid out right in the middle of the loop:
@@ -556,14 +562,15 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let split = partition_cold_blocks(func.view(), |r| r == cold_panic_ref.0, TestHeap).unwrap();
+        let split = must_ok(partition_cold_blocks(func.view(), |r| r == cold_panic_ref.0, TestHeap));
         assert_eq!(split.stats.cold_blocks_identified, 2);
         assert_eq!(split.stats.blocks_sunk, 2);
-        assert_eq!(split.is_cold.len(), 7);
-        assert_eq!(&split.is_cold[..5], &[false, false, false, false, false]);
-        assert_eq!(&split.is_cold[5..], &[true, true]);
+        assert_eq!(split.func.view().blocks(), 7);
+        for b in 0..5 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Normal);
+        }
         assert_eq!(split.func.view().block_kind(Block(5)), BlockKind::Cold);
         assert_eq!(split.func.view().block_kind(Block(6)), BlockKind::Cold);
 
@@ -572,8 +579,8 @@ mod tests {
 
         // Hot path: never triggers the cold error branch.
         for &(limit, fail) in &[(0u128, 99u128), (1, 99), (10, 99), (25, 100)] {
-            let orig = eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
-            let part = eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
+            let orig = must_ok(eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
+            let part = must_ok(eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
             assert_eq!(orig, part, "hot path mismatch at limit={limit}");
             let expected = limit * limit.saturating_sub(1) / 2;
             assert!(matches!(part, Outcome::Returned(ref v) if v.as_slice() == [Val::Int(expected)]));
@@ -581,8 +588,8 @@ mod tests {
 
         // Cold path: hits `cold_panic` -> `cold_trap` -> `Trap::Code(1)`.
         for &(limit, fail) in &[(10u128, 0u128), (10, 4), (10, 9)] {
-            let orig = eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
-            let part = eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
+            let orig = must_ok(eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
+            let part = must_ok(eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
             assert_eq!(orig, part, "cold path mismatch at fail={fail}");
             assert!(matches!(part, Outcome::Trapped(Trap::Code(1))));
         }
@@ -627,14 +634,19 @@ mod tests {
         b.begin(hot_done);
         b.ret(&[rv]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let split = partition_cold_blocks(func.view(), |_| false, TestHeap).unwrap();
+        let split = must_ok(partition_cold_blocks(func.view(), |_| false, TestHeap));
         // `unlikely_head`, `unlikely_tail` (forward-propagated), and `cleanup` are all cold and sunk!
         assert_eq!(split.stats.cold_blocks_identified, 3);
         assert_eq!(split.stats.blocks_sunk, 3);
-        assert_eq!(&split.is_cold[..3], &[false, false, false]);
-        assert_eq!(&split.is_cold[3..], &[true, true, true]);
+        assert_eq!(split.func.view().blocks(), 6);
+        for b in 0..3 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Normal);
+        }
+        for b in 3..5 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Cold);
+        }
         assert_eq!(split.func.view().block_kind(Block(5)), BlockKind::Cleanup);
     }
 
@@ -673,23 +685,46 @@ mod tests {
         let ok = b.iconst(Ty::I64, 42);
         b.ret(&[ok]);
 
-        let func = b.finish_checked().unwrap();
-        let split = partition_cold_blocks(func.view(), |_| false, TestHeap).unwrap();
+        let func = must_ok(b.finish_checked());
+        let split = must_ok(partition_cold_blocks(func.view(), |_| false, TestHeap));
 
         assert_eq!(split.stats.cold_blocks_identified, 3);
         assert_eq!(split.stats.blocks_sunk, 3);
-        assert_eq!(&split.is_cold[..2], &[false, false]);
-        assert_eq!(&split.is_cold[2..], &[true, true, true]);
+        assert_eq!(split.func.view().blocks(), 5);
+        for b in 0..2 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Normal);
+        }
+        for b in 2..5 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Cold);
+        }
 
-        let orig = eval::run_in(func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap).unwrap();
-        let part = eval::run_in(split.func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap).unwrap();
+        let orig = must_ok(eval::run_in(func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap));
+        let part = must_ok(eval::run_in(split.func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap));
         assert_eq!(orig, part);
         assert!(matches!(part, Outcome::Returned(ref v) if v.as_slice() == [Val::Int(42)]));
 
-        let orig_t = eval::run_in(func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap).unwrap();
-        let part_t = eval::run_in(split.func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap).unwrap();
+        let orig_t = must_ok(eval::run_in(func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap));
+        let part_t = must_ok(eval::run_in(split.func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap));
         assert_eq!(orig_t, part_t);
         assert!(matches!(part_t, Outcome::Trapped(Trap::Code(7))));
+    }
+
+    #[test]
+    fn rpo_descends_through_pending_siblings_and_places_dead_blocks_last() {
+        // Entry has edges to 2 and 3. The edge 3 -> 2 forces 3 before 2 in RPO.
+        let cfg = CfgAnalysis::build_from_edges(4, 0, |b, emit| {
+            if b == 0 {
+                emit(2);
+                emit(3);
+            } else if b == 3 {
+                emit(2);
+            }
+        }, TestHeap);
+        assert!(!is_order_dominator_valid(&cfg, &[0, 1, 2, 3], TestHeap));
+        let scratch = blaze_own::Erased::new(TestHeap);
+        let order = compute_hot_first_rpo(&cfg, &[false; 4], scratch.handle());
+        assert_eq!(order.as_slice(), &[0, 3, 2, 1]);
+        assert!(is_order_dominator_valid(&cfg, &order, TestHeap));
     }
 
     #[test]
@@ -723,33 +758,33 @@ block3 normal:
 block4 normal:
   return (v6)
 ";
-        let func = crate::parse::parse_in(src, TestHeap).expect("parses non-RPO LIR");
-        verify(func.view()).expect("valid SSA CFG despite non-RPO block order");
+        let func = must_ok_msg(crate::parse::parse_in(src, TestHeap), "parses non-RPO LIR");
+        must_ok_msg(verify(func.view()), "valid SSA CFG despite non-RPO block order");
         assert!(matches!(
-            eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(func.view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
 
-        let reordered = reorder_blocks_rpo(func.view(), TestHeap)
-            .expect("reorder succeeds")
-            .expect("non-RPO CFG must be reordered");
+        let Some(reordered) = must_ok_msg(reorder_blocks_rpo(func.view(), TestHeap), "reorder succeeds") else {
+            panic!("non-RPO CFG must be reordered");
+        };
         assert!(matches!(
-            eval::run_in(reordered.func.view(), &[], 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(reordered.func.view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
         // Once canonicalized into RPO, a second call fast-paths to `Ok(None)`.
         assert!(
-            reorder_blocks_rpo(reordered.func.view(), TestHeap).unwrap().is_none(),
+            must_ok(reorder_blocks_rpo(reordered.func.view(), TestHeap)).is_none(),
             "already dominator-ordered CFG must fast-path to Ok(None)"
         );
         // Also verify `partition_cold_blocks` on the non-RPO input produces dominator-ordered output.
-        let split = partition_cold_blocks(func.view(), |_| false, TestHeap).unwrap();
+        let split = must_ok(partition_cold_blocks(func.view(), |_| false, TestHeap));
         assert!(
-            reorder_blocks_rpo(split.func.view(), TestHeap).unwrap().is_none(),
+            must_ok(reorder_blocks_rpo(split.func.view(), TestHeap)).is_none(),
             "partition_cold_blocks must preserve dominator-first block order"
         );
         assert!(matches!(
-            eval::run_in(split.func.view(), &[], 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(split.func.view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
     }

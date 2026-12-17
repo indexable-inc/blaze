@@ -21,13 +21,10 @@ fn a_panic_in_a_body_is_caught_with_its_place_and_message() {
     });
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     let Origin::Panic { at } = &failed.failure.origin else { panic!("{verdict:?}") };
-    let line: u32 = failed
-        .failure
-        .text
-        .strip_prefix("boom on line ")
-        .expect("the message is kept")
-        .parse()
-        .unwrap();
+    let Some(line) = failed.failure.text.strip_prefix("boom on line ") else {
+        panic!("panic message changed: {}", failed.failure.text);
+    };
+    let Ok(line) = line.parse::<u32>() else { panic!("invalid panic line: {line}") };
     let place = format!("{}:{line}:", file!());
     assert!(at.starts_with(&place), "the panic was kept at `{at}`, not at `{place}<column>`");
     assert!(at[place.len()..].parse::<u32>().is_ok(), "`{at}` does not end in a column");
@@ -78,7 +75,7 @@ fn nested_searches_keep_their_own_panics() {
     });
     let Verdict::Failed(outer) = &outer else { panic!("{outer:?}") };
     assert_eq!(outer.failure.text, "the outer body");
-    let inner = inner.take().expect("the outer body ran the inner search");
+    let Some(inner) = inner.take() else { panic!("the outer body skipped the inner search") };
     let Verdict::Failed(inner) = &inner else { panic!("{inner:?}") };
     assert_eq!(inner.failure.text, "the inner body");
     assert_ne!(inner.failure.origin, outer.failure.origin);
@@ -104,22 +101,19 @@ fn a_discard_and_an_overrun_are_told_from_a_panic() {
 }
 
 #[test]
-fn check_passes_a_passing_body_and_panics_with_the_report_otherwise() {
-    check_given(Config::cases(4), Given::NOTHING, |tape: &Tape| {
+fn check_passes_a_passing_body_and_returns_the_report_otherwise() {
+    let passed = check_given(Config::cases(4), Given::NOTHING, |tape: &Tape| {
         tape.below(2, "x");
     });
-    let failed = std::panic::catch_unwind(|| {
-        check_given(
-            Config::cases(4).shrink_runs(0),
-            Given::NOTHING,
-            |tape: &Tape| -> Result<(), String> {
-                tape.below(2, "x");
-                Err("always".to_owned())
-            },
-        );
-    });
-    let payload = failed.expect_err("a failing check panics");
-    let said = payload.downcast_ref::<String>().expect("the report is the panic's text");
+    assert_eq!(passed, Ok(()));
+    let Err(said) = check_given(
+        Config::cases(4).shrink_runs(0),
+        Given::NOTHING,
+        |tape: &Tape| -> Result<(), String> {
+            tape.below(2, "x");
+            Err("always".to_owned())
+        },
+    ) else { panic!("a failing check returns its report") };
     assert!(said.contains("failed at seed 0 (case 1 of 4): always"), "{said}");
 }
 
@@ -166,7 +160,7 @@ notes:
   [4] killed after the second write
 replay: BLAZE_SIM_TAPE='3 0*2 1 0*2 2'   (the case as found: BLAZE_SIM_SEED=41)
 blaze-sim keep: queue_keeps_messages v{} 3 0*2 1 0*2 2  # ????-??-?? the queue lost a message
-  add it to sim-kept.tapes beside the Cargo.toml of the crate holding {}, with today's date for ????-??-??, and replay it first with `blaze_sim::check_kept(config, blaze_sim::sim_kept!(), body)`",
+  add it to sim-kept.tapes beside the Cargo.toml of the crate holding {}, with today's date for ????-??-??, and pass the file from `blaze_sim::kept::File::embedded` to `blaze_sim::check_kept(config, kept, body)`",
         crate::kept::PRIMITIVES,
         at.file()
     );

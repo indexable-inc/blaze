@@ -51,7 +51,7 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 /// counted, not added twice). `scratch` holds one block's symbols and bytes at a time.
 pub fn certificates<A: Allocator, S: Allocator>(text: &[u8], out: &mut Roots<A>, scratch: S) -> Result<u32, PemError> {
     // The base64 of MOST_DER bytes, padded.
-    const MOST_SYMBOLS: usize = MOST_DER.div_ceil(3) * 4;
+    const MOST_SYMBOLS: usize = crate::chunks_for(MOST_DER, 3) * 4;
     let mut symbols: Vec<u8, &S> = Vec::new_in(&scratch);
     // On the heap: a fiber's stack is small.
     let mut der: Vec<u8, &S> = Vec::new_in(&scratch);
@@ -64,7 +64,8 @@ pub fn certificates<A: Allocator, S: Allocator>(text: &[u8], out: &mut Roots<A>,
             return Err(PemError { at: begin, why: PemWhy::Unterminated });
         };
         symbols.clear();
-        for &byte in &text[body..end] {
+        let block = text.get(body..end).ok_or(PemError { at: begin, why: PemWhy::Unterminated })?;
+        for &byte in block {
             if byte.is_ascii_whitespace() {
                 continue;
             }
@@ -76,8 +77,9 @@ pub fn certificates<A: Allocator, S: Allocator>(text: &[u8], out: &mut Roots<A>,
         let len = blaze_base64::STANDARD
             .decode_into(&symbols, &mut der)
             .map_err(|e| PemError { at: begin, why: PemWhy::Base64(e) })?;
-        out.add(&der[..len]).map_err(|over| PemError { at: begin, why: PemWhy::Over(over) })?;
-        found += 1;
+        let bytes = der.get(..len).ok_or(PemError { at: begin, why: PemWhy::TooLong })?;
+        out.add(bytes).map_err(|over| PemError { at: begin, why: PemWhy::Over(over) })?;
+        found = found.checked_add(1).ok_or(PemError { at: begin, why: PemWhy::Over(Over::Roots) })?;
         at = end + END.len();
     }
     Ok(found)

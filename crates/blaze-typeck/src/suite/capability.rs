@@ -67,7 +67,7 @@ fn direct_and_transitive_capability_in_sans_io_is_rejected() {
     fx.finish();
 
     // 1. Direct violation.
-    let f1 = check_adt_capabilities(&fx, direct_bad, alloc()).expect("direct check");
+    let f1 = check_adt_capabilities(&fx, direct_bad, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("direct check");
     assert_eq!(f1.len(), 1);
     assert_eq!(f1[0].adt, direct_bad);
     assert_eq!(f1[0].capability, cap_alloc);
@@ -77,7 +77,7 @@ fn direct_and_transitive_capability_in_sans_io_is_rejected() {
     assert_eq!(names_of(&f1[0].path), vec![Name::of("scratch")]);
 
     // 2. Transitive violation with full field path `inner.cap`.
-    let f2 = check_adt_capabilities(&fx, trans_bad, alloc()).expect("transitive check");
+    let f2 = check_adt_capabilities(&fx, trans_bad, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("transitive check");
     assert_eq!(f2.len(), 1);
     assert_eq!(f2[0].adt, trans_bad);
     assert_eq!(f2[0].capability, cap_alloc);
@@ -87,8 +87,8 @@ fn direct_and_transitive_capability_in_sans_io_is_rejected() {
     assert_eq!(names_of(&f2[0].path), vec![Name::of("inner"), Name::of("cap")]);
 
     // 3. Driver struct & capability definition itself are clean.
-    assert!(check_adt_capabilities(&fx, driver_ok, alloc()).expect("driver").is_empty());
-    assert!(check_adt_capabilities(&fx, branded_alloc, alloc()).expect("cap def").is_empty());
+    assert!(check_adt_capabilities(&fx, driver_ok, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("driver").is_empty());
+    assert!(check_adt_capabilities(&fx, branded_alloc, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("cap def").is_empty());
 }
 
 #[test]
@@ -122,18 +122,18 @@ fn two_tier_handle_tokens_are_allowed_in_sans_io_but_cannot_smuggle_capabilities
     fx.finish();
 
     // 1. Clean handle itself and sans-IO state holding it both pass.
-    assert!(check_adt_capabilities(&fx, good_handle, alloc()).expect("good_handle").is_empty());
-    assert!(check_adt_capabilities(&fx, machine_state, alloc()).expect("machine_state").is_empty());
+    assert!(check_adt_capabilities(&fx, good_handle, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("good_handle").is_empty());
+    assert!(check_adt_capabilities(&fx, machine_state, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("machine_state").is_empty());
 
     // 2. A `#[blaze::handle]` trying to store an executing capability is caught directly.
-    let fh = check_adt_capabilities(&fx, bad_handle, alloc()).expect("bad_handle");
+    let fh = check_adt_capabilities(&fx, bad_handle, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("bad_handle");
     assert_eq!(fh.len(), 1);
     assert_eq!(fh[0].adt, bad_handle);
     assert_eq!(fh[0].capability, cap_io);
     assert_eq!(fh[0].field, Name::of("io"));
 
     // 3. A `#![blaze::sans_io]` state holding the smuggling handle is also caught with full path.
-    let fs = check_adt_capabilities(&fx, leaky_state, alloc()).expect("leaky_state");
+    let fs = check_adt_capabilities(&fx, leaky_state, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("leaky_state");
     assert_eq!(fs.len(), 1);
     assert_eq!(fs[0].adt, leaky_state);
     assert_eq!(fs[0].capability, cap_io);
@@ -194,20 +194,20 @@ fn borrowed_generic_enum_tuple_and_array_capabilities_are_rejected() {
     fx.finish();
 
     // Borrowed ref + raw ptr both caught with `borrowed == true`.
-    let fb = check_adt_capabilities(&fx, borrowed_bad, alloc()).expect("borrowed");
+    let fb = check_adt_capabilities(&fx, borrowed_bad, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("borrowed");
     assert_eq!(fb.len(), 2);
     assert!(fb.iter().all(|f| f.capability == fs_cap && f.borrowed));
 
     // Generic wrapper `Wrap<Fs>` reports full path `["w", "held"]`; `Wrap<u32>` is clean.
-    let fg = check_adt_capabilities(&fx, gen_bad, alloc()).expect("gen_bad");
+    let fg = check_adt_capabilities(&fx, gen_bad, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("gen_bad");
     assert_eq!(fg.len(), 1);
     assert_eq!(fg[0].capability, fs_cap);
     assert_eq!(fg[0].via_adt, Some(wrap));
     assert_eq!(names_of(&fg[0].path), vec![Name::of("w"), Name::of("held")]);
-    assert!(check_adt_capabilities(&fx, gen_ok, alloc()).expect("gen_ok").is_empty());
+    assert!(check_adt_capabilities(&fx, gen_ok, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("gen_ok").is_empty());
 
     // Enum variants holding tuple and array of capability are both caught with variant names.
-    let fe = check_adt_capabilities(&fx, enum_bad, alloc()).expect("enum_bad");
+    let fe = check_adt_capabilities(&fx, enum_bad, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("enum_bad");
     assert_eq!(fe.len(), 2);
     assert_eq!(fe[0].variant, Some(Name::of("LeakyTuple")));
     assert_eq!(fe[0].field, Name::of("pair"));
@@ -215,7 +215,7 @@ fn borrowed_generic_enum_tuple_and_array_capabilities_are_rejected() {
     assert_eq!(fe[1].field, Name::of("many"));
 
     // Function pointer field is allowed (zero false positives).
-    assert!(check_adt_capabilities(&fx, fn_ptr_ok, alloc()).expect("fn_ptr_ok").is_empty());
+    assert!(check_adt_capabilities(&fx, fn_ptr_ok, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("fn_ptr_ok").is_empty());
 }
 
 #[test]
@@ -240,8 +240,8 @@ fn cyclic_adt_terminates_cleanly_and_catches_sibling_capability() {
 
     fx.finish();
 
-    assert!(check_adt_capabilities(&fx, pure_node, alloc()).expect("pure_node").is_empty());
-    let fl = check_adt_capabilities(&fx, leaky_node, alloc()).expect("leaky_node");
+    assert!(check_adt_capabilities(&fx, pure_node, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("pure_node").is_empty());
+    let fl = check_adt_capabilities(&fx, leaky_node, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("leaky_node");
     assert_eq!(fl.len(), 1);
     assert_eq!(fl[0].capability, cap);
     assert_eq!(fl[0].field, Name::of("clock"));
@@ -310,8 +310,8 @@ fn deep_diamond_dag_terminates_without_subst_blowup() {
     }
     fx.finish();
 
-    let findings = check_adt_capabilities(&fx, top_adt, alloc()).expect("diamond DAG check");
-    assert!(findings.is_empty(), "pure diamond DAG must have 0 findings: {findings:?}");
+    let findings = check_adt_capabilities(&fx, top_adt, alloc()).map(|rows| crate::guard_nested_vec(rows, alloc())).expect("diamond DAG check");
+    assert!(findings.is_empty(), "pure diamond DAG must have 0 findings: {:?}", findings.as_slice());
 }
 
 #[test]
@@ -341,20 +341,10 @@ fn sans_io_effect_and_syscall_sound_check() {
 
     // 1. Pure core (`EffectSet::PURE`, `SyscallSet::EMPTY`) passes `check_sans_io` and body check.
     assert_eq!(check_sans_io(EffectSet::PURE, SyscallSet::EMPTY), Ok(()));
-    assert_eq!(
-        check_sans_io_body(&fx, core_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc()).expect("pure core"),
-        Ok(())
-    );
-    // Allocating, panicking, or diverging pure cores and inert `#[blaze::handle]` methods pass too.
-    let pure_compute = EffectSet::PANIC.union(EffectSet::ALLOC).union(EffectSet::DIVERGE);
-    assert_eq!(
-        check_sans_io_body(&fx, core_fn, pure_compute, SyscallSet::EMPTY, alloc()).expect("pure compute"),
-        Ok(())
-    );
-    assert_eq!(
-        check_sans_io_body(&fx, handle_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc()).expect("handle method"),
-        Ok(())
-    );
+    let compute = EffectSet::PANIC.union(EffectSet::STATE).union(EffectSet::DIVERGE);
+    for (owner, effects) in [(core_fn, EffectSet::PURE), (core_fn, compute), (handle_fn, EffectSet::PURE)] {
+        assert_eq!(check_sans_io_body(&fx, owner, effects, SyscallSet::EMPTY, alloc()), Ok(Ok(())));
+    }
 
     // 2. Any kernel syscall domain (`FS`, `CLOCK`, `NET`, `VM`, `RNG`, `STAT`, `PROC`, `SYNC`)
     //    or `EffectSet::SUSPEND` / `EffectSet::BLOCK` fails `check_sans_io` with `SansIoViolation`.
@@ -371,8 +361,8 @@ fn sans_io_effect_and_syscall_sound_check() {
         let expected_err = SyscallPolicyError::SansIoViolation { effects: EffectSet::PURE, syscalls: domain };
         assert_eq!(check_sans_io(EffectSet::PURE, domain), Err(expected_err));
         assert_eq!(
-            check_sans_io_body(&fx, core_fn, EffectSet::PURE, domain, alloc()).expect("domain check"),
-            Err(SansIoBodyFinding { owner: core_fn, error: expected_err })
+            check_sans_io_body(&fx, core_fn, EffectSet::PURE, domain, alloc()),
+            Ok(Err(SansIoBodyFinding { owner: core_fn, error: expected_err }))
         );
     }
 
@@ -380,19 +370,19 @@ fn sans_io_effect_and_syscall_sound_check() {
         let expected_err = SyscallPolicyError::SansIoViolation { effects: bad_effect, syscalls: SyscallSet::EMPTY };
         assert_eq!(check_sans_io(bad_effect, SyscallSet::EMPTY), Err(expected_err));
         assert_eq!(
-            check_sans_io_body(&fx, core_fn, bad_effect, SyscallSet::EMPTY, alloc()).expect("effect check"),
-            Err(SansIoBodyFinding { owner: core_fn, error: expected_err })
+            check_sans_io_body(&fx, core_fn, bad_effect, SyscallSet::EMPTY, alloc()),
+            Ok(Err(SansIoBodyFinding { owner: core_fn, error: expected_err }))
         );
     }
 
     // Non-sans-IO driver bodies and `#[blaze::capability]` definitions are allowed to perform syscalls.
     assert_eq!(
-        check_sans_io_body(&fx, driver_fn, EffectSet::SUSPEND, SyscallSet::FS, alloc()).expect("driver"),
-        Ok(())
+        check_sans_io_body(&fx, driver_fn, EffectSet::SUSPEND, SyscallSet::FS, alloc()),
+        Ok(Ok(()))
     );
     assert_eq!(
-        check_sans_io_body(&fx, cap_fn, EffectSet::SUSPEND, SyscallSet::NET, alloc()).expect("cap def"),
-        Ok(())
+        check_sans_io_body(&fx, cap_fn, EffectSet::SUSPEND, SyscallSet::NET, alloc()),
+        Ok(Ok(()))
     );
     assert_eq!(
         check_sans_io_effects(driver_fn, TypeAttrs::default(), EffectSet::BLOCK, SyscallSet::PROC),

@@ -169,7 +169,7 @@ const fn normalize_block_size(raw: u32) -> BlockSize {
     }
     match raw.checked_next_power_of_two() {
         Some(pow2) if pow2 <= MAX_BLOCK_SIZE => BlockSize(pow2),
-        _ => BlockSize(MAX_BLOCK_SIZE),
+        Some(_) | None => BlockSize(MAX_BLOCK_SIZE),
     }
 }
 
@@ -675,19 +675,6 @@ pub struct FsCaps {
     case_sensitivity: CaseSensitivity,
 }
 
-macro_rules! capability_queries {
-    ($($(#[$doc:meta])* $method:ident => $flag:ident;)+) => {
-        $(
-            $(#[$doc])*
-            #[inline]
-            #[must_use]
-            pub const fn $method(self) -> bool {
-                self.flags.contains(FsCapFlags::$flag)
-            }
-        )+
-    };
-}
-
 impl FsCaps {
     /// Canonical capability profile for `kind` with standard 4 KiB block and direct-I/O alignment.
     #[inline]
@@ -858,24 +845,61 @@ impl FsCaps {
         matches!(self.case_sensitivity, CaseSensitivity::Sensitive)
     }
 
-    capability_queries! {
-        /// Supports copy-on-write reflink (`clonefile` / `FICLONE` / `FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
-        supports_reflink_cow => REFLINK_COW;
-        /// Supports in-kernel `copy_file_range`.
-        supports_kernel_copy_range => KERNEL_COPY_RANGE;
-        /// Supports sparse hole punching (`F_PUNCHHOLE` / `FALLOC_FL_PUNCH_HOLE` / `FSCTL_SET_ZERO_DATA`).
-        supports_punch_hole => PUNCH_HOLE;
-        /// Supports extent preallocation (`F_PREALLOCATE` / `fallocate` / `FileAllocationInfo`).
-        supports_preallocate => PREALLOCATE;
-        /// Supports ordered barrier sync (`F_BARRIERFSYNC` on APFS).
-        supports_barrier_sync => BARRIER_SYNC;
-        /// Supports atomic directory-entry swap (`RENAME_SWAP` / `RENAME_EXCHANGE`).
-        supports_atomic_swap => ATOMIC_SWAP;
-        /// Supports bulk attribute or typed directory scanning (`getattrlistbulk` / `getdents64+d_type`
-        /// / `NtQueryDirectoryFile`).
-        supports_bulk_dir_scan => BULK_DIR_SCAN;
-        /// Supports uncached direct I/O (`F_NOCACHE` / `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`).
-        supports_direct_io => DIRECT_IO;
+    /// Supports copy-on-write reflink (`clonefile` / `FICLONE` / `FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_reflink_cow(self) -> bool {
+        self.flags.contains(FsCapFlags::REFLINK_COW)
+    }
+
+    /// Supports in-kernel `copy_file_range`.
+    #[inline]
+    #[must_use]
+    pub const fn supports_kernel_copy_range(self) -> bool {
+        self.flags.contains(FsCapFlags::KERNEL_COPY_RANGE)
+    }
+
+    /// Supports sparse hole punching (`F_PUNCHHOLE` / `FALLOC_FL_PUNCH_HOLE` / `FSCTL_SET_ZERO_DATA`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_punch_hole(self) -> bool {
+        self.flags.contains(FsCapFlags::PUNCH_HOLE)
+    }
+
+    /// Supports extent preallocation (`F_PREALLOCATE` / `fallocate` / `FileAllocationInfo`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_preallocate(self) -> bool {
+        self.flags.contains(FsCapFlags::PREALLOCATE)
+    }
+
+    /// Supports ordered barrier sync (`F_BARRIERFSYNC` on APFS).
+    #[inline]
+    #[must_use]
+    pub const fn supports_barrier_sync(self) -> bool {
+        self.flags.contains(FsCapFlags::BARRIER_SYNC)
+    }
+
+    /// Supports atomic directory-entry swap (`RENAME_SWAP` / `RENAME_EXCHANGE`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_atomic_swap(self) -> bool {
+        self.flags.contains(FsCapFlags::ATOMIC_SWAP)
+    }
+
+    /// Supports bulk attribute or typed directory scanning (`getattrlistbulk` / `getdents64+d_type`
+    /// / `NtQueryDirectoryFile`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_bulk_dir_scan(self) -> bool {
+        self.flags.contains(FsCapFlags::BULK_DIR_SCAN)
+    }
+
+    /// Supports uncached direct I/O (`F_NOCACHE` / `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_direct_io(self) -> bool {
+        self.flags.contains(FsCapFlags::DIRECT_IO)
     }
 
     /// Canonical read-only `mmap` page granularity for this filesystem.
@@ -885,7 +909,8 @@ impl FsCaps {
         let bs = self.block_size.bytes();
         let min_page = match self.kind {
             FsKind::Apfs => AlignBytes::PAGE_16K.bytes(),
-            _ => AlignBytes::PAGE_4K.bytes(),
+            FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs | FsKind::Tmpfs
+            | FsKind::Ntfs | FsKind::Refs | FsKind::Unknown => AlignBytes::PAGE_4K.bytes(),
         };
         if bs > min_page {
             AlignBytes(bs)
@@ -939,7 +964,7 @@ impl FsCaps {
                                     None => max_chunk,
                                 }
                             }
-                            _ => max_chunk,
+                            Some(_) | None => max_chunk,
                         }
                     };
                     Ok(CopyPlan::KernelCopyRange { chunk_bytes })

@@ -18,11 +18,23 @@
 //! Run with:
 //! `cargo +nightly-2026-10-27 run --release -p blaze-cad --example pbr_hero -- target/pbr_hero [all|cabin|ship|lens]`
 
+#![forbid(unsafe_code)]
 #![feature(default_field_values)]
 
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Angle, Anisotropy, AssetPreset, Axis, BlendOpts, Bound, BoxOpts, CadError, CircularOpts, Clearcoat, CompileOpts,
+    ConeOpts, CylinderOpts, Density, Detail, EllipsoidOpts, Exact, ExtrudeOpts, FlecsOpts, GBufferPixel, GameAssetOpts,
+    Graph, ImageData, ImageId, Length, LoftOpts, Material, MaterialLook, MaterialRole, Model, ModelError, ModelOpts,
+    NormalTexture, OcclusionTexture, OffsetOpts, OwnedTexture, PartBudget, PartId, PartOpts, PartSocket, PbrMeshOpts,
+    PbrOpts, PbrTextures, Placement, PreparedMeshScene, ProceduralKind, Profile, ProfileOpts, Projection, RepeatOpts,
+    Sheen, SmartMaterial, Solid, SphereOpts, Station, TextureImage, TextureRef, TorusOpts, Transmission, TriangleBudget,
+    Up, UvAxis, UvGrainAxis, UvMode, View, build_game_asset, finish_pbr_frame, mm3, synthesize_cc0_pack,
+};
+use blaze_own::{DropWith, LinearGuard, cap};
+
+const MAX_THREADS: usize = 8;
 
 fn mm(v: f64) -> Length {
     Length::mm(v)
@@ -61,7 +73,7 @@ fn add_part<K: blaze_cad_field::Ex + blaze_cad_field::Weakens<Bound>>(
     Ok(id)
 }
 
-fn save_png(path: &std::path::Path, pic: &blaze_cad_picture::Picture<'_>, alloc: blaze_own::Alloc<'_>) {
+fn save_png(path: &std::path::Path, pic: &blaze_cad_picture::Picture<'_>, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     let bytes = pic
         .png(blaze_cad_out::PngOpts {
             level: blaze_deflate::Level::Fast,
@@ -69,8 +81,8 @@ fn save_png(path: &std::path::Path, pic: &blaze_cad_picture::Picture<'_>, alloc:
             alloc,
             scratch: alloc,
         })
-        .expect("encode png");
-    std::fs::write(path, &*bytes).expect("write png");
+        .map_err(|e| format!("encode {}: {e:?}", path.display()))?;
+    std::fs::write(path, bytes.as_slice()).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Deterministic multi-core parallel HDR + G-buffer PBR renderer over a prebuilt `PreparedMeshScene`.
@@ -84,15 +96,22 @@ fn render_parallel_pbr<'a>(
     supersample: u8,
     threads: usize,
     alloc: blaze_own::Alloc<'a>,
-) -> blaze_cad_picture::Picture<'a> {
+) -> Result<blaze_cad_picture::Picture<'a>, String> {
     let (width, height) = (960u32, 640u32);
-    let w = width as usize;
-    let h = height as usize;
+    let n = usize::try_from(width * height).map_err(|e| format!("frame size: {e}"))?;
     let projection = Projection::Perspective { fov: Angle::degrees(fov) };
-    let n = w * h;
-    let mut hdr = vec![[0.0f64; 3]; n];
-    let mut gbuf = vec![GBufferPixel::SKY; n];
-    let mut depth_raw = vec![f64::INFINITY; n];
+    let mut hdr = LinearGuard::new(
+        with alloc = alloc { cap::Vec::try_from_elem([0.0f64; 3], n) }.map_err(|e| format!("HDR buffer: {e:?}"))?,
+        move |v| v.drop_with(alloc),
+    );
+    let mut gbuf = LinearGuard::new(
+        with alloc = alloc { cap::Vec::try_from_elem(GBufferPixel::SKY, n) }.map_err(|e| format!("G-buffer: {e:?}"))?,
+        move |v| v.drop_with(alloc),
+    );
+    let mut depth = LinearGuard::new(
+        with alloc = alloc { cap::Vec::try_from_elem(f64::INFINITY, n) }.map_err(|e| format!("depth buffer: {e:?}"))?,
+        move |v| v.drop_with(alloc),
+    );
 
     let params = blaze_cad_picture::PbrRenderParams {
         material_looks: looks,
@@ -101,49 +120,53 @@ fn render_parallel_pbr<'a>(
     };
     let scene_ref = scene.as_ref();
 
-    let n_threads = threads.clamp(1, h.max(1));
-    let rows_per = h.div_ceil(n_threads);
+    let workers = u32::try_from(threads.clamp(1, MAX_THREADS)).map_err(|e| format!("thread count: {e}"))?;
+    let rows_per = height / workers + u32::from(height % workers != 0);
+    let band = usize::try_from(rows_per * width).map_err(|e| format!("band size: {e}"))?;
     let mut total_stats = blaze_cad_picture::PictureStats::default();
 
-    std::thread::scope(|scope| {
-        let mut handles = std::vec::Vec::new();
-        let mut hdr_rest = hdr.as_mut_slice();
-        let mut gbuf_rest = gbuf.as_mut_slice();
-        let mut depth_rest = depth_raw.as_mut_slice();
-        let mut y0 = 0usize;
+    std::thread::scope(|scope| -> Result<(), String> {
+        // At most one handle per worker. Reserve every slot before any thread starts.
+        let mut handles: [Option<_>; MAX_THREADS] = Default::default();
+        let bands = hdr
+            .as_mut_slice()
+            .chunks_mut(band)
+            .zip(gbuf.as_mut_slice().chunks_mut(band))
+            .zip(depth.as_mut_slice().chunks_mut(band));
+        let mut y0 = 0;
 
-        while y0 < h {
-            let y1 = (y0 + rows_per).min(h);
-            let count = (y1 - y0) * w;
-            let (hc, hr) = hdr_rest.split_at_mut(count);
-            let (gc, gr) = gbuf_rest.split_at_mut(count);
-            let (dc, dr) = depth_rest.split_at_mut(count);
-            hdr_rest = hr;
-            gbuf_rest = gr;
-            depth_rest = dr;
+        let mut outcome = Ok(());
+        for (slot, ((hc, gc), dc)) in handles.iter_mut().zip(bands) {
+            let y1 = (y0 + rows_per).min(height);
 
-            let y0_u = y0 as u32;
-            let y1_u = y1 as u32;
-            handles.push(scope.spawn(move || {
-                scene_ref
-                    .render_pbr_rows(View { eye, target, projection, width, height, .. }, &params, pbr, y0_u, y1_u, hc, gc, dc)
-                    .expect("render band")
-            }));
+            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                scene_ref.render_pbr_rows(View { eye, target, projection, width, height, .. }, &params, pbr, y0, y1, hc, gc, dc)
+            }) {
+                Ok(worker) => *slot = Some((y0, y1, worker)),
+                Err(e) => {
+                    outcome = Err(format!("spawn renderer for rows {y0}..{y1}: {e}"));
+                    break;
+                }
+            }
             y0 = y1;
         }
-        for hnd in handles {
-            let st = hnd.join().expect("worker join");
-            total_stats.rays += st.rays;
-            total_stats.hits += st.hits;
+        for (start, end, worker) in handles.into_iter().flatten() {
+            let result = match worker.join() {
+                Ok(Ok(st)) => {
+                    total_stats.rays += st.rays;
+                    total_stats.hits += st.hits;
+                    Ok(())
+                }
+                Ok(Err(e)) => Err(format!("render rows {start}..{end}: {e:?}")),
+                Err(_) => Err(format!("renderer panicked for rows {start}..{end}")),
+            };
+            outcome = outcome.and(result);
         }
-    });
+        outcome
+    })?;
 
-    let mut depth_vec = blaze_own::Vec::try_with_capacity_in(n, alloc).expect("depth alloc");
-    for d in depth_raw {
-        depth_vec.try_push(d).expect("push depth");
-    }
-    finish_pbr_frame(&mut hdr, &gbuf, depth_vec, width, height, pbr, total_stats, alloc, alloc)
-        .expect("finish pbr frame")
+    finish_pbr_frame(hdr.as_mut_slice(), gbuf.as_slice(), depth.as_slice(), width, height, pbr, total_stats, alloc, alloc)
+        .map_err(|e| format!("finish pbr frame: {e:?}"))
 }
 
 // =============================================================================
@@ -881,8 +904,22 @@ fn pack_material(name: &'static str, uri: &'static str) -> Material<'static> {
     Material { name, base_colour: [1.0; 4], metallic: 1.0, roughness: 1.0, cc0_pack: Some(uri), .. }
 }
 
+fn texture_image<'a>(name: &'a str, map: &'a OwnedTexture) -> TextureImage<'a> {
+    TextureImage {
+        name,
+        data: ImageData::Rgba8 { width: map.width, height: map.height, pixels: map.pixels.as_slice() },
+    }
+}
+
+fn glb_kib(bytes: &[u8]) -> Result<f64, String> {
+    // The GLB header encodes the file length in a u32.
+    let len = u32::try_from(bytes.len()).map_err(|e| format!("GLB byte length: {e}"))?;
+    Ok(f64::from(len) / 1024.0)
+}
+
 // Each exported pack contributes consecutive albedo, normal, and packed ORM images.
-fn pack_textures(first: u32, scale: f64, occlusion: Option<f64>) -> PbrTextures {
+fn pack_textures(first: u8, scale: f64, occlusion: Option<f64>) -> PbrTextures {
+    let first = u32::from(first);
     let orm = ImageId(first + 2);
     PbrTextures {
         base_colour: Some(TextureRef { image: ImageId(first), .. }),
@@ -893,24 +930,40 @@ fn pack_textures(first: u32, scale: f64, occlusion: Option<f64>) -> PbrTextures 
     }
 }
 
-fn main() {
-    let arg1 = std::env::args().nth(1);
-    let arg2 = std::env::args().nth(2);
-    let (out_dir, filter) = match (arg1.as_deref(), arg2.as_deref()) {
-        (Some(f @ ("all" | "cabin" | "ship" | "lens")), None) => ("target/pbr_hero".to_string(), f.to_string()),
-        (Some(d), Some(f)) => (d.to_string(), f.to_string()),
-        (Some(d), None) => (d.to_string(), "all".to_string()),
-        (None, _) => ("target/pbr_hero".to_string(), "all".to_string()),
+fn main() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let second = args.next();
+    if args.next().is_some() {
+        return Err("usage: pbr_hero [output directory] [all|cabin|ship|lens]".into());
+    }
+    let default_dir = std::ffi::OsStr::new("target/pbr_hero");
+    let scene = |arg: &std::ffi::OsStr| matches!(arg.to_str(), Some("all" | "cabin" | "ship" | "lens"));
+    let dir = first.as_deref().unwrap_or(default_dir);
+    let (out_dir, filter) = match second.as_deref() {
+        Some(arg) if scene(arg) => (dir, arg),
+        Some(arg) => return Err(format!("invalid scene {arg:?}, expected all, cabin, ship or lens")),
+        None if scene(dir) => (default_dir, dir),
+        None => (dir, std::ffi::OsStr::new("all")),
     };
-    let out_path = std::path::Path::new(&out_dir);
-    std::fs::create_dir_all(out_path).expect("create out dir");
+    let out_path = std::path::Path::new(out_dir);
+    std::fs::create_dir_all(out_path).map_err(|e| format!("create out dir: {e:?}"))?;
 
     let alloc = blaze_own::testing::heap().alloc();
     let tex_res = 512u32;
-    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let threads = match std::thread::available_parallelism() {
+        Ok(n) => n.get().min(MAX_THREADS),
+        Err(e) => {
+            eprintln!("available parallelism: {e}, using four threads");
+            4
+        }
+    };
+    let pack = |name: &str, kind, resolution| {
+        synthesize_cc0_pack(kind, resolution, alloc, alloc).map_err(|e| format!("synthesize {name}: {e:?}"))
+    };
     let render = |name: &str, scene: &PreparedMeshScene<'_>, looks: &[MaterialLook<'_>], camera, pbr: PbrOpts| {
-        let picture = render_parallel_pbr(scene, looks, camera, &pbr, 3, threads, alloc);
-        save_png(&out_path.join(name), &picture, alloc);
+        let picture = render_parallel_pbr(scene, looks, camera, &pbr, 3, threads, alloc)?;
+        save_png(&out_path.join(name), &picture, alloc)
     };
 
     // =========================================================================
@@ -919,35 +972,35 @@ fn main() {
     if filter == "all" || filter == "cabin" {
         let t1 = Instant::now();
         let mut cabin_model = Model::new(ModelOpts { alloc, .. });
-        let cabin_ao_solid = build_cabin(&mut cabin_model).expect("build cabin");
+        let cabin_ao_solid = build_cabin(&mut cabin_model).map_err(|e| format!("build cabin: {e:?}"))?;
         let cabin_asm_tape = blaze_cad_field::compile(
             cabin_model.graph_ref(),
             cabin_ao_solid.id(),
             CompileOpts { detail: Detail::Full, alloc, .. },
         )
-        .expect("cabin structural ao tape");
+        .map_err(|e| format!("cabin structural ao tape: {e:?}"))?;
 
-        let wood_pack = synthesize_cc0_pack(ProceduralKind::TimberPlanks { base_rgb: [0.32, 0.165, 0.070], planks: 8 }, tex_res, alloc, alloc).expect("wood");
-        let slate_pack = synthesize_cc0_pack(ProceduralKind::SlateShingles { base_rgb: [0.072, 0.095, 0.130], rows: 9, cols: 6 }, tex_res, alloc, alloc).expect("slate");
-        let stone_pack = synthesize_cc0_pack(ProceduralKind::AshlarStone { base_rgb: [0.23, 0.215, 0.195], rows: 7, cols: 4 }, tex_res, alloc, alloc).expect("stone");
-        let oak_pack = synthesize_cc0_pack(ProceduralKind::MilledWood { base_rgb: [0.13, 0.068, 0.034], roughness: 0.42 }, tex_res, alloc, alloc).expect("oak");
-        let copper_pack = synthesize_cc0_pack(ProceduralKind::AgedCopper { base_rgb: [0.46, 0.22, 0.12], patina: 0.28 }, tex_res, alloc, alloc).expect("copper");
-        let iron_pack = synthesize_cc0_pack(ProceduralKind::WroughtIron { base_rgb: [0.048, 0.052, 0.058], roughness: 0.44 }, tex_res, alloc, alloc).expect("iron");
-        let bark_pack = synthesize_cc0_pack(ProceduralKind::TreeBark { base_rgb: [0.14, 0.09, 0.055] }, tex_res, alloc, alloc).expect("bark");
-        let pine_pack = synthesize_cc0_pack(ProceduralKind::PineFoliage { base_rgb: [0.038, 0.088, 0.042] }, tex_res, alloc, alloc).expect("pine");
-        let warm_wood_pack = synthesize_cc0_pack(ProceduralKind::MilledWood { base_rgb: [0.44, 0.26, 0.12], roughness: 0.52 }, 256, alloc, alloc).expect("interior wood");
-        let rock_pack = synthesize_cc0_pack(ProceduralKind::WeatheredRock { base_rgb: [0.17, 0.165, 0.155], moss: 0.52 }, tex_res, alloc, alloc).expect("rock");
+        let wood_pack = pack("wood", ProceduralKind::TimberPlanks { base_rgb: [0.32, 0.165, 0.070], planks: 8 }, tex_res)?;
+        let slate_pack = pack("slate", ProceduralKind::SlateShingles { base_rgb: [0.072, 0.095, 0.130], rows: 9, cols: 6 }, tex_res)?;
+        let stone_pack = pack("stone", ProceduralKind::AshlarStone { base_rgb: [0.23, 0.215, 0.195], rows: 7, cols: 4 }, tex_res)?;
+        let oak_pack = pack("oak", ProceduralKind::MilledWood { base_rgb: [0.13, 0.068, 0.034], roughness: 0.42 }, tex_res)?;
+        let copper_pack = pack("copper", ProceduralKind::AgedCopper { base_rgb: [0.46, 0.22, 0.12], patina: 0.28 }, tex_res)?;
+        let iron_pack = pack("iron", ProceduralKind::WroughtIron { base_rgb: [0.048, 0.052, 0.058], roughness: 0.44 }, tex_res)?;
+        let bark_pack = pack("bark", ProceduralKind::TreeBark { base_rgb: [0.14, 0.09, 0.055] }, tex_res)?;
+        let pine_pack = pack("pine", ProceduralKind::PineFoliage { base_rgb: [0.038, 0.088, 0.042] }, tex_res)?;
+        let warm_wood_pack = pack("interior wood", ProceduralKind::MilledWood { base_rgb: [0.44, 0.26, 0.12], roughness: 0.52 }, 256)?;
+        let rock_pack = pack("rock", ProceduralKind::WeatheredRock { base_rgb: [0.17, 0.165, 0.155], moss: 0.52 }, tex_res)?;
 
         let cabin_images = [
-            TextureImage { name: "cedar_albedo", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &wood_pack.albedo.pixels } },
-            TextureImage { name: "cedar_normal", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &wood_pack.normal.pixels } },
-            TextureImage { name: "cedar_orm", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &wood_pack.orm.pixels } },
-            TextureImage { name: "slate_albedo", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &slate_pack.albedo.pixels } },
-            TextureImage { name: "slate_normal", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &slate_pack.normal.pixels } },
-            TextureImage { name: "slate_orm", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &slate_pack.orm.pixels } },
-            TextureImage { name: "stone_albedo", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &stone_pack.albedo.pixels } },
-            TextureImage { name: "stone_normal", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &stone_pack.normal.pixels } },
-            TextureImage { name: "stone_orm", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &stone_pack.orm.pixels } },
+            texture_image("cedar_albedo", &wood_pack.textures().albedo),
+            texture_image("cedar_normal", &wood_pack.textures().normal),
+            texture_image("cedar_orm", &wood_pack.textures().orm),
+            texture_image("slate_albedo", &slate_pack.textures().albedo),
+            texture_image("slate_normal", &slate_pack.textures().normal),
+            texture_image("slate_orm", &slate_pack.textures().orm),
+            texture_image("stone_albedo", &stone_pack.textures().albedo),
+            texture_image("stone_normal", &stone_pack.textures().normal),
+            texture_image("stone_orm", &stone_pack.textures().orm),
         ];
 
         let cabin_materials = [
@@ -1027,7 +1080,7 @@ fn main() {
             },
             Some(&mut mesh_cache),
         )
-        .unwrap_or_else(|e| {
+        .map_err(|e| {
             for p in cabin_model.parts() {
                 let mut pc = *p;
                 pc.parent = None;
@@ -1049,10 +1102,11 @@ fn main() {
                 );
                 eprintln!("part '{}' ({:.2}s): {:?}", p.name.as_str(), tp.elapsed().as_secs_f64(), res.as_ref().map(|a| a.triangles()));
             }
-            panic!("build cabin asset: {e:?}");
-        });
+            format!("build cabin asset: {e:?}")
+        })?;
 
-        std::fs::write(out_path.join("cabin_pbr.glb"), &*cabin_asset.glb).expect("write cabin glb");
+        let glb = cabin_asset.get().glb.as_slice();
+        std::fs::write(out_path.join("cabin_pbr.glb"), glb).map_err(|e| format!("write cabin glb: {e:?}"))?;
         let cabin_flecs = cabin_asset
             .export_flecs_prefab(
                 &cabin_materials,
@@ -1067,8 +1121,9 @@ fn main() {
                     scratch: alloc,
                 },
             )
-            .expect("cabin flecs");
-        std::fs::write(out_path.join("cabin_pbr.flecs"), &*cabin_flecs).expect("write cabin flecs");
+            .map_err(|e| format!("cabin flecs: {e:?}"))?;
+        let flecs = cabin_flecs.get().as_slice();
+        std::fs::write(out_path.join("cabin_pbr.flecs"), flecs).map_err(|e| format!("write cabin flecs: {e:?}"))?;
 
         let cabin_looks = [
             MaterialLook {
@@ -1101,7 +1156,7 @@ fn main() {
         ];
 
         let t_ren = Instant::now();
-        let cabin_scene = cabin_asset.prepare_pbr_scene(&cabin_materials, alloc, alloc).expect("prepare cabin scene");
+        let cabin_scene = cabin_asset.prepare_pbr_scene(&cabin_materials, alloc, alloc).map_err(|e| format!("prepare cabin scene: {e:?}"))?;
 
         let cabin_view = (mm3(6850.0, -9150.0, 1980.0), mm3(-180.0, -350.0, 2120.0), 35.0);
         let cabin_closeup = (mm3(2950.0, -5650.0, 1650.0), mm3(460.0, -1720.0, 1820.0), 34.0);
@@ -1109,19 +1164,19 @@ fn main() {
         render(
             "cabin_golden_hour.png", &cabin_scene, &cabin_looks, cabin_view,
             PbrOpts { aperture_radius_mm: 18.0, atmosphere_haze: 0.007, ..PbrOpts::GOLDEN_HOUR },
-        );
+        )?;
 
         render(
             "cabin_porch_closeup.png", &cabin_scene, &cabin_looks, cabin_closeup,
             PbrOpts { aperture_radius_mm: 14.0, atmosphere_haze: 0.005, ..PbrOpts::GOLDEN_HOUR },
-        );
+        )?;
 
         println!(
             "Cabin: {} tris, GLB {:.1} KB, Flecs {} B | build {:.2}s, 2x 960x640 9-SPP parallel GI+DoF+Denoise renders {:.2}s ({} threads)",
             cabin_asset.triangles(),
-            cabin_asset.glb.len() as f64 / 1024.0,
-            cabin_flecs.len(),
-            t1.elapsed().as_secs_f64(),
+            glb_kib(glb)?,
+            flecs.len(),
+            (t_ren - t1).as_secs_f64(),
             t_ren.elapsed().as_secs_f64(),
             threads,
         );
@@ -1133,24 +1188,24 @@ fn main() {
     if filter == "all" || filter == "ship" {
         let t0 = Instant::now();
         let mut ship_model = Model::new(ModelOpts { alloc, .. });
-        build_interceptor(&mut ship_model).expect("build interceptor");
-        let ship_asm_tape = ship_model.assembly_tape(alloc).expect("ship assembly tape");
+        build_interceptor(&mut ship_model).map_err(|e| format!("build interceptor: {e:?}"))?;
+        let ship_asm_tape = ship_model.assembly_tape(alloc).map_err(|e| format!("ship assembly tape: {e:?}"))?;
 
-        let hull_pack = synthesize_cc0_pack(ProceduralKind::HullPlating { base_rgb: [0.34, 0.37, 0.42], metallic: 0.84, roughness: 0.28, panels: 3 }, tex_res, alloc, alloc).expect("hull");
-        let wing_pack = synthesize_cc0_pack(ProceduralKind::HullPlating { base_rgb: [0.10, 0.115, 0.14], metallic: 0.42, roughness: 0.36, panels: 2 }, tex_res, alloc, alloc).expect("wing");
-        let ti_pack = synthesize_cc0_pack(ProceduralKind::BrushedMetal { base_rgb: [0.78, 0.80, 0.84], roughness: 0.22 }, tex_res, alloc, alloc).expect("ti");
-        let carbon_pack = synthesize_cc0_pack(ProceduralKind::CarbonWeave { base_rgb: [0.06, 0.068, 0.078], roughness: 0.34 }, 256, alloc, alloc).expect("carbon");
+        let hull_pack = pack("hull", ProceduralKind::HullPlating { base_rgb: [0.34, 0.37, 0.42], metallic: 0.84, roughness: 0.28, panels: 3 }, tex_res)?;
+        let wing_pack = pack("wing", ProceduralKind::HullPlating { base_rgb: [0.10, 0.115, 0.14], metallic: 0.42, roughness: 0.36, panels: 2 }, tex_res)?;
+        let ti_pack = pack("ti", ProceduralKind::BrushedMetal { base_rgb: [0.78, 0.80, 0.84], roughness: 0.22 }, tex_res)?;
+        let carbon_pack = pack("carbon", ProceduralKind::CarbonWeave { base_rgb: [0.06, 0.068, 0.078], roughness: 0.34 }, 256)?;
 
         let ship_images = [
-            TextureImage { name: "hull_albedo", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &hull_pack.albedo.pixels } },
-            TextureImage { name: "hull_normal", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &hull_pack.normal.pixels } },
-            TextureImage { name: "hull_orm", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &hull_pack.orm.pixels } },
-            TextureImage { name: "wing_albedo", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &wing_pack.albedo.pixels } },
-            TextureImage { name: "wing_normal", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &wing_pack.normal.pixels } },
-            TextureImage { name: "wing_orm", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &wing_pack.orm.pixels } },
-            TextureImage { name: "ti_albedo", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &ti_pack.albedo.pixels } },
-            TextureImage { name: "ti_normal", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &ti_pack.normal.pixels } },
-            TextureImage { name: "ti_orm", data: ImageData::Rgba8 { width: tex_res, height: tex_res, pixels: &ti_pack.orm.pixels } },
+            texture_image("hull_albedo", &hull_pack.textures().albedo),
+            texture_image("hull_normal", &hull_pack.textures().normal),
+            texture_image("hull_orm", &hull_pack.textures().orm),
+            texture_image("wing_albedo", &wing_pack.textures().albedo),
+            texture_image("wing_normal", &wing_pack.textures().normal),
+            texture_image("wing_orm", &wing_pack.textures().orm),
+            texture_image("ti_albedo", &ti_pack.textures().albedo),
+            texture_image("ti_normal", &ti_pack.textures().normal),
+            texture_image("ti_orm", &ti_pack.textures().orm),
         ];
 
         let ship_materials = [
@@ -1232,9 +1287,10 @@ fn main() {
             },
             None,
         )
-        .expect("build ship asset");
+        .map_err(|e| format!("build ship asset: {e:?}"))?;
 
-        std::fs::write(out_path.join("interceptor_pbr.glb"), &*ship_asset.glb).expect("write ship glb");
+        let glb = ship_asset.get().glb.as_slice();
+        std::fs::write(out_path.join("interceptor_pbr.glb"), glb).map_err(|e| format!("write ship glb: {e:?}"))?;
         let ship_flecs = ship_asset
             .export_flecs_prefab(
                 &ship_materials,
@@ -1249,8 +1305,9 @@ fn main() {
                     scratch: alloc,
                 },
             )
-            .expect("export ship flecs");
-        std::fs::write(out_path.join("interceptor_pbr.flecs"), &*ship_flecs).expect("write ship flecs");
+            .map_err(|e| format!("export ship flecs: {e:?}"))?;
+        let flecs = ship_flecs.get().as_slice();
+        std::fs::write(out_path.join("interceptor_pbr.flecs"), flecs).map_err(|e| format!("write ship flecs: {e:?}"))?;
 
         let ship_looks = [
             MaterialLook { textures: hull_pack.view(0.95, false), smart: SmartMaterial::PAINTED_METAL },
@@ -1267,7 +1324,7 @@ fn main() {
         ];
 
         let t_ren = Instant::now();
-        let ship_scene = ship_asset.prepare_pbr_scene(&ship_materials, alloc, alloc).expect("prepare ship scene");
+        let ship_scene = ship_asset.prepare_pbr_scene(&ship_materials, alloc, alloc).map_err(|e| format!("prepare ship scene: {e:?}"))?;
 
         let ship_view_hero = (mm3(3680.0, -2850.0, 1080.0), mm3(180.0, 0.0, 40.0), 35.0);
         let ship_view_rear = (mm3(-3250.0, -1850.0, 720.0), mm3(-420.0, 0.0, 50.0), 35.0);
@@ -1275,24 +1332,24 @@ fn main() {
         render(
             "interceptor_hangar.png", &ship_scene, &ship_looks, ship_view_hero,
             PbrOpts { aperture_radius_mm: 16.0, ..PbrOpts::HANGAR },
-        );
+        )?;
 
         render(
             "interceptor_rear_hangar.png", &ship_scene, &ship_looks, ship_view_rear,
             PbrOpts { aperture_radius_mm: 14.0, ..PbrOpts::HANGAR },
-        );
+        )?;
 
         render(
             "interceptor_studio_pbr.png", &ship_scene, &ship_looks, ship_view_hero,
             PbrOpts { aperture_radius_mm: 14.0, ..PbrOpts::STUDIO },
-        );
+        )?;
 
         println!(
             "Interceptor: {} tris, GLB {:.1} KB, Flecs {} B | build {:.2}s, 3x 960x640 9-SPP parallel renders {:.2}s ({} threads)",
             ship_asset.triangles(),
-            ship_asset.glb.len() as f64 / 1024.0,
-            ship_flecs.len(),
-            t0.elapsed().as_secs_f64(),
+            glb_kib(glb)?,
+            flecs.len(),
+            (t_ren - t0).as_secs_f64(),
             t_ren.elapsed().as_secs_f64(),
             threads,
         );
@@ -1304,12 +1361,12 @@ fn main() {
     if filter == "all" || filter == "lens" {
         let t2 = Instant::now();
         let mut lens_model = Model::new(ModelOpts { alloc, .. });
-        build_camera_lens(&mut lens_model).expect("build camera lens");
-        let lens_asm_tape = lens_model.assembly_tape(alloc).expect("lens assembly tape");
+        build_camera_lens(&mut lens_model).map_err(|e| format!("build camera lens: {e:?}"))?;
+        let lens_asm_tape = lens_model.assembly_tape(alloc).map_err(|e| format!("lens assembly tape: {e:?}"))?;
 
-        let anodized_pack = synthesize_cc0_pack(ProceduralKind::WroughtIron { base_rgb: [0.052, 0.055, 0.062], roughness: 0.34 }, tex_res, alloc, alloc).expect("anodized");
-        let ti_pack = synthesize_cc0_pack(ProceduralKind::BrushedMetal { base_rgb: [0.80, 0.82, 0.85], roughness: 0.18 }, tex_res, alloc, alloc).expect("lens ti");
-        let brass_pack = synthesize_cc0_pack(ProceduralKind::BrushedMetal { base_rgb: [0.88, 0.68, 0.30], roughness: 0.16 }, 256, alloc, alloc).expect("lens brass");
+        let anodized_pack = pack("anodized", ProceduralKind::WroughtIron { base_rgb: [0.052, 0.055, 0.062], roughness: 0.34 }, tex_res)?;
+        let ti_pack = pack("lens ti", ProceduralKind::BrushedMetal { base_rgb: [0.80, 0.82, 0.85], roughness: 0.18 }, tex_res)?;
+        let brass_pack = pack("lens brass", ProceduralKind::BrushedMetal { base_rgb: [0.88, 0.68, 0.30], roughness: 0.16 }, 256)?;
 
         let lens_materials = [
             Material {
@@ -1390,9 +1447,10 @@ fn main() {
             },
             None,
         )
-        .expect("build lens asset");
+        .map_err(|e| format!("build lens asset: {e:?}"))?;
 
-        std::fs::write(out_path.join("camera_lens_pbr.glb"), &*lens_asset.glb).expect("write lens glb");
+        let glb = lens_asset.get().glb.as_slice();
+        std::fs::write(out_path.join("camera_lens_pbr.glb"), glb).map_err(|e| format!("write lens glb: {e:?}"))?;
         let lens_flecs = lens_asset
             .export_flecs_prefab(
                 &lens_materials,
@@ -1407,8 +1465,9 @@ fn main() {
                     scratch: alloc,
                 },
             )
-            .expect("lens flecs");
-        std::fs::write(out_path.join("camera_lens_pbr.flecs"), &*lens_flecs).expect("write lens flecs");
+            .map_err(|e| format!("lens flecs: {e:?}"))?;
+        let flecs = lens_flecs.get().as_slice();
+        std::fs::write(out_path.join("camera_lens_pbr.flecs"), flecs).map_err(|e| format!("write lens flecs: {e:?}"))?;
 
         let lens_looks = [
             MaterialLook {
@@ -1427,7 +1486,7 @@ fn main() {
         ];
 
         let t_ren = Instant::now();
-        let lens_scene = lens_asset.prepare_pbr_scene(&lens_materials, alloc, alloc).expect("prepare lens scene");
+        let lens_scene = lens_asset.prepare_pbr_scene(&lens_materials, alloc, alloc).map_err(|e| format!("prepare lens scene: {e:?}"))?;
 
         let lens_view = (mm3(188.0, -142.0, 70.0), mm3(6.0, 0.0, 2.0), 30.0);
 
@@ -1439,18 +1498,19 @@ fn main() {
                 aperture_radius_mm: 1.8, // crisp macro focus on front bezel, brass ring & knurling, soft rear bokeh!
                 ..PbrOpts::STUDIO
             },
-        );
+        )?;
 
         println!(
             "Camera Lens: {} tris, GLB {:.1} KB, Flecs {} B | build {:.2}s, 960x640 9-SPP macro DoF render {:.2}s ({} threads)",
             lens_asset.triangles(),
-            lens_asset.glb.len() as f64 / 1024.0,
-            lens_flecs.len(),
-            t2.elapsed().as_secs_f64(),
+            glb_kib(glb)?,
+            flecs.len(),
+            (t_ren - t2).as_secs_f64(),
             t_ren.elapsed().as_secs_f64(),
             threads,
         );
     }
 
     println!("Outputs written to {}", out_path.display());
+    Ok(())
 }

@@ -1,52 +1,76 @@
 use core::fmt;
-use std::vec;
-use std::vec::Vec as StdVec;
 
 use blaze_cad::{Model, ModelOpts, PartOpts};
 use blaze_cad_field::BoxOpts;
 use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check as verify_mesh};
 use blaze_cad_out::decode_png;
 use blaze_math::Mat3;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, testing::every_failure};
 use blaze_text::Shown;
 use blaze_units::Length;
 
 use crate::*;
 
-macro_rules! debug_shown {
-    ($($ty:ty),+) => {$(
-        impl fmt::Debug for $ty {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}", Shown(self))
-            }
-        }
-    )+};
+impl fmt::Debug for PrintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", Shown(self))
+    }
 }
 
-debug_shown!(PrintError, DfmSeverity, PrintProcess, FaceIssue);
+impl fmt::Debug for DfmSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", Shown(self))
+    }
+}
 
-macro_rules! x1c_pla {
-    ($($field:ident: $value:expr),*) => {
-        DfmOpts {
-            printer: printer_profile(PrinterId::BambuX1C),
-            material: material_profile(MaterialId::Pla),
-            $($field: $value,)*
-            ..
-        }
-    };
+impl fmt::Debug for PrintProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", Shown(self))
+    }
+}
+
+impl fmt::Debug for FaceIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", Shown(self))
+    }
+}
+
+fn x1c_pla() -> DfmOpts<'static, 'static> {
+    DfmOpts {
+        printer: printer_profile(PrinterId::BambuX1C),
+        material: material_profile(MaterialId::Pla),
+        ..
+    }
 }
 
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-#[derive(Default)]
+type HeapGuard<T> = LinearGuard<T, fn(T)>;
+
+fn on_heap<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T) -> HeapGuard<T> {
+    LinearGuard::new(value, |item: T| item.drop_with(heap()))
+}
+
 struct TestMesh {
-    positions: StdVec<[f32; 3]>,
-    normals: StdVec<[f32; 3]>,
-    triangles: StdVec<[u32; 3]>,
-    parts: StdVec<PartId>,
-    roles: StdVec<MaterialRole>,
+    positions: HeapGuard<Vec<[f32; 3]>>,
+    normals: HeapGuard<Vec<[f32; 3]>>,
+    triangles: HeapGuard<Vec<[u32; 3]>>,
+    parts: HeapGuard<Vec<PartId>>,
+    roles: HeapGuard<Vec<MaterialRole>>,
+}
+
+impl Default for TestMesh {
+    fn default() -> Self {
+        Self {
+            positions: on_heap(Vec::new()),
+            normals: on_heap(Vec::new()),
+            triangles: on_heap(Vec::new()),
+            parts: on_heap(Vec::new()),
+            roles: on_heap(Vec::new()),
+        }
+    }
 }
 
 impl TestMesh {
@@ -74,10 +98,10 @@ impl TestMesh {
     }
 
     fn add_hexahedron(&mut self, verts: [[f32; 3]; 8], part: u32, role: u32) {
-        let base = self.positions.len() as u32;
+        let base = u32::try_from(self.positions.len()).expect("fixture vertex index");
         for v in verts {
-            self.positions.push(v);
-            self.normals.push([0.0, 0.0, 1.0]);
+            push(heap(), &mut self.positions, v).expect("fixture positions");
+            push(heap(), &mut self.normals, [0.0, 0.0, 1.0]).expect("fixture normals");
         }
         // Outward-facing CCW triangles for all 6 faces.
         let tris = [
@@ -101,39 +125,39 @@ impl TestMesh {
             [1, 6, 5],
         ];
         for t in tris {
-            self.triangles.push([base + t[0], base + t[1], base + t[2]]);
-            self.parts.push(PartId(part));
-            self.roles.push(MaterialRole(role));
+            push(heap(), &mut self.triangles, [base + t[0], base + t[1], base + t[2]]).expect("fixture triangles");
+            push(heap(), &mut self.parts, PartId(part)).expect("fixture parts");
+            push(heap(), &mut self.roles, MaterialRole(role)).expect("fixture roles");
         }
     }
 
     /// Build a closed watertight voxelized mesh from a list of `(ix, iy, iz)` integer cells
     /// scaled by `(sx_mm, sy_mm, sz_mm)`, emitting ONLY exterior boundary faces so glued blocks
     /// form a single closed manifold solid!
-    fn from_voxels_mm(cells: &[(i32, i32, i32)], sx_mm: f32, sy_mm: f32, sz_mm: f32, part: u32, role: u32) -> Self {
+    fn from_voxels_mm(cells: &[(i16, i16, i16)], sx_mm: f32, sy_mm: f32, sz_mm: f32, part: u32, role: u32) -> Self {
         let mut mesh = Self::default();
-        let has = |x: i32, y: i32, z: i32| cells.contains(&(x, y, z));
+        let has = |x, y, z| cells.contains(&(x, y, z));
         let s = 1e-3f32;
         for &(cx, cy, cz) in cells {
-            let x0 = cx as f32 * sx_mm * s;
-            let x1 = (cx + 1) as f32 * sx_mm * s;
-            let y0 = cy as f32 * sy_mm * s;
-            let y1 = (cy + 1) as f32 * sy_mm * s;
-            let z0 = cz as f32 * sz_mm * s;
-            let z1 = (cz + 1) as f32 * sz_mm * s;
+            let x0 = f32::from(cx) * sx_mm * s;
+            let x1 = f32::from(cx + 1) * sx_mm * s;
+            let y0 = f32::from(cy) * sy_mm * s;
+            let y1 = f32::from(cy + 1) * sy_mm * s;
+            let z0 = f32::from(cz) * sz_mm * s;
+            let z1 = f32::from(cz + 1) * sz_mm * s;
 
             let mut push_quad = |q: [[f32; 3]; 4], n: [f32; 3]| {
-                let b = mesh.positions.len() as u32;
+                let b = u32::try_from(mesh.positions.len()).expect("fixture vertex index");
                 for v in q {
-                    mesh.positions.push(v);
-                    mesh.normals.push(n);
+                    push(heap(), &mut mesh.positions, v).expect("fixture positions");
+                    push(heap(), &mut mesh.normals, n).expect("fixture normals");
                 }
-                mesh.triangles.push([b, b + 1, b + 2]);
-                mesh.triangles.push([b, b + 2, b + 3]);
-                mesh.parts.push(PartId(part));
-                mesh.parts.push(PartId(part));
-                mesh.roles.push(MaterialRole(role));
-                mesh.roles.push(MaterialRole(role));
+                push(heap(), &mut mesh.triangles, [b, b + 1, b + 2]).expect("fixture triangles");
+                push(heap(), &mut mesh.triangles, [b, b + 2, b + 3]).expect("fixture triangles");
+                push(heap(), &mut mesh.parts, PartId(part)).expect("fixture parts");
+                push(heap(), &mut mesh.parts, PartId(part)).expect("fixture parts");
+                push(heap(), &mut mesh.roles, MaterialRole(role)).expect("fixture roles");
+                push(heap(), &mut mesh.roles, MaterialRole(role)).expect("fixture roles");
             };
 
             if !has(cx, cy, cz - 1) {
@@ -178,7 +202,7 @@ impl TestMesh {
 /// - vertical stem: x=0..10mm, y=0..20mm, z=0..30mm
 /// - horizontal cantilevered arm: x=10..40mm, y=0..20mm, z=20..30mm (huge unsupported flat ceiling at z=20!)
 fn inverted_l_bracket() -> TestMesh {
-    let cells = vec![
+    let cells = [
         // vertical stem (3 cells tall, 1 cell wide, 2 deep)
         (0, 0, 0),
         (0, 1, 0),
@@ -246,7 +270,7 @@ fn clean_cube_passes_all_9_dfm_checks_and_verified_reuse() {
     let m = TestMesh::box_mm([20.0; 3]);
     let view = m.view();
 
-    let rep = audit_dfm(view, x1c_pla!(), heap()).expect("dfm audit succeeds");
+    let rep = audit_dfm(view, x1c_pla(), heap()).expect("dfm audit succeeds");
     assert!(rep.passed(), "expected clean cube to pass: {}", Shown(&rep));
     assert_eq!(rep.fail_count(), 0);
     assert_eq!(rep.warn_count(), 0);
@@ -264,21 +288,47 @@ fn clean_cube_passes_all_9_dfm_checks_and_verified_reuse() {
 
     // Verify-once entry point agrees identically.
     let verified = verify_mesh(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).expect("verified");
-    let rep2 = audit_dfm_verified(&verified, x1c_pla!(), heap()).expect("verified audit succeeds");
+    let rep2 = audit_dfm_verified(&verified, x1c_pla(), heap()).expect("verified audit succeeds");
     assert_eq!(rep.overall, rep2.overall);
     assert_eq!(rep.watertight.components, rep2.watertight.components);
     assert_eq!(rep.ams.filament_swaps, rep2.ams.filament_swaps);
 }
 
 #[test]
+fn unused_vertex_cannot_lift_the_part_or_shrink_its_heatmap() {
+    let mut mesh = TestMesh::box_mm([20.0; 3]);
+    let opts = HeatmapOpts { width: 64, height: 64, .. };
+    let faces = on_heap(classify_faces(mesh.view(), x1c_pla(), heap(), heap()).expect("cube faces"));
+    let before = on_heap(render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("cube"));
+    push(heap(), &mut mesh.positions, [1e20, 0.0, -1.0]).expect("fixture positions");
+    push(heap(), &mut mesh.normals, [0.0, 0.0, 1.0]).expect("fixture normals");
+    let report = audit_dfm(mesh.view(), x1c_pla(), heap()).expect("indexed cube");
+    assert!(report.build_volume.fits_volume);
+    assert_eq!(report.stability.bed_contact_faces, 2);
+    let after = on_heap(render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("indexed cube"));
+    assert_eq!(before.as_slice(), after.as_slice());
+}
+
+#[test]
+fn audit_does_not_misreport_allocator_refusal_as_a_mesh_defect() {
+    let mesh = TestMesh::box_mm([20.0; 3]);
+    let events = every_failure(&heap(), |allocator| {
+        let erased = Erased::new(allocator);
+        audit_dfm(mesh.view(), x1c_pla(), erased.handle())
+    })
+    .expect("every audit allocation must propagate refusal without leaking");
+    assert!(events > 0);
+}
+
+#[test]
 fn check1_non_watertight_mesh_is_caught() {
     let mut m = TestMesh::box_mm([20.0; 3]);
     // Plant an open hole by removing one triangle.
-    let _ = m.triangles.pop();
-    let _ = m.parts.pop();
-    let _ = m.roles.pop();
+    assert!(m.triangles.pop().is_some());
+    assert!(m.parts.pop().is_some());
+    assert!(m.roles.pop().is_some());
 
-    let rep = audit_dfm(m.view(), x1c_pla!(), heap()).expect("dfm audit succeeds even on open mesh");
+    let rep = audit_dfm(m.view(), x1c_pla(), heap()).expect("dfm audit succeeds even on open mesh");
 
     assert_eq!(rep.watertight.severity, DfmSeverity::Fail);
     assert!(!rep.watertight.watertight);
@@ -290,7 +340,7 @@ fn check1_non_watertight_mesh_is_caught() {
 fn check2_build_volume_and_exclusion_zone_caught() {
     // 1) Exceeds Bambu X1C 256 mm build volume.
     let big = TestMesh::box_mm([280.0, 50.0, 50.0]);
-    let rep_big = audit_dfm(big.view(), x1c_pla!(), heap()).expect("audit");
+    let rep_big = audit_dfm(big.view(), x1c_pla(), heap()).expect("audit");
     assert_eq!(rep_big.build_volume.severity, DfmSeverity::Fail);
     assert!(!rep_big.build_volume.fits_volume);
     assert!(rep_big.build_volume.overflow[0] >= Length::mm(23.9));
@@ -298,7 +348,7 @@ fn check2_build_volume_and_exclusion_zone_caught() {
     // 2) Placed inside Bambu X1C front-left filament cutter exclusion zone (0..18 x 0..28 mm).
     let mut excl = TestMesh::default();
     excl.add_box_mm(2.0, 2.0, 0.0, 15.0, 15.0, 15.0, 0, 0);
-    let rep_excl = audit_dfm(excl.view(), x1c_pla!(bed_placement: BedPlacement::AsPlaced), heap()).expect("audit");
+    let rep_excl = audit_dfm(excl.view(), DfmOpts { bed_placement: BedPlacement::AsPlaced, ..x1c_pla() }, heap()).expect("audit");
     assert_eq!(rep_excl.build_volume.severity, DfmSeverity::Fail);
     assert!(rep_excl.build_volume.exclusion_hits > 0);
     assert_eq!(rep_excl.build_volume.first_exclusion, Some("front-left filament cutter"));
@@ -307,7 +357,7 @@ fn check2_build_volume_and_exclusion_zone_caught() {
         auto_orient(
             excl.view(),
             OrientOpts {
-                dfm: x1c_pla!(bed_placement: BedPlacement::AsPlaced),
+                dfm: DfmOpts { bed_placement: BedPlacement::AsPlaced, ..x1c_pla() },
                 weights: OrientWeights { out_of_volume, .. },
                 ..
             },
@@ -337,13 +387,13 @@ fn check3_excessive_overhang_caught_and_planted_bug_control() {
         [-25.0 * s, 25.0 * s, 10.0 * s],
     ];
     m.add_hexahedron(verts, 0, 0);
-    let rep = audit_dfm(m.view(), x1c_pla!(), heap()).expect("audit");
+    let rep = audit_dfm(m.view(), x1c_pla(), heap()).expect("audit");
     assert_eq!(rep.overhang.severity, DfmSeverity::Fail);
     assert!(rep.overhang.severe_overhang_faces >= 8);
     assert!(rep.overhang.worst_angle.as_degrees() > 60.0);
 
     // Planted-bug control: skipping overhang audit misses the 63.4° flare.
-    let planted = audit_dfm_planted(m.view(), Mat3::IDENTITY, None, x1c_pla!(), heap(), DfmPlant::SkipOverhangs).expect("planted");
+    let planted = audit_dfm_planted(m.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipOverhangs).expect("planted");
     assert_eq!(planted.overhang.severity, DfmSeverity::Pass);
 
     // SLS powder bed supports overhangs natively.
@@ -366,7 +416,7 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
     let mut floating = TestMesh::box_mm([20.0, 20.0, 10.0]);
     floating.add_box_mm(5.0, 5.0, 20.0, 15.0, 15.0, 30.0, 0, 0);
 
-    let rep = audit_dfm(floating.view(), x1c_pla!(), heap()).expect("audit");
+    let rep = audit_dfm(floating.view(), x1c_pla(), heap()).expect("audit");
     assert_eq!(rep.floating_islands.severity, DfmSeverity::Fail);
     assert_eq!(rep.floating_islands.island_count, 1);
     let iz = rep.floating_islands.first_island_z.expect("island z");
@@ -374,11 +424,11 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
 
     // Planted-bug control: SkipFloatingIslands misses it.
     let planted =
-        audit_dfm_planted(floating.view(), Mat3::IDENTITY, None, x1c_pla!(), heap(), DfmPlant::SkipFloatingIslands).expect("planted");
+        audit_dfm_planted(floating.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipFloatingIslands).expect("planted");
     assert_eq!(planted.floating_islands.severity, DfmSeverity::Pass);
 
     // 2) Single watertight manifold upside-down J-hook whose hanging tip starts in mid-air at z = 10 mm!
-    let jhook_cells = vec![
+    let jhook_cells = [
         // main column x=0, z=0..3
         (0, 0, 0),
         (0, 0, 1),
@@ -392,7 +442,7 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
         (2, 0, 1),
     ];
     let jhook = TestMesh::from_voxels_mm(&jhook_cells, 10.0, 10.0, 10.0, 0, 0);
-    let rep_j = audit_dfm(jhook.view(), x1c_pla!(), heap()).expect("jhook audit");
+    let rep_j = audit_dfm(jhook.view(), x1c_pla(), heap()).expect("jhook audit");
     assert!(rep_j.watertight.watertight, "J-hook is one closed manifold solid");
     assert_eq!(rep_j.floating_islands.severity, DfmSeverity::Fail);
     assert_eq!(rep_j.floating_islands.island_count, 1);
@@ -401,20 +451,27 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
 #[test]
 fn check5_bridge_span_vs_unsupported_flat_ceiling() {
     // 1) Short 10 mm bridge between two pillars (PLA max bridge = 25 mm -> Pass).
-    let arch = |right: i32| {
-        let mut cells = vec![(0, 0, 0), (0, 0, 1), (0, 0, 2), (right, 0, 0), (right, 0, 1), (right, 0, 2)];
-        cells.extend((1..right).map(|x| (x, 0, 2)));
+    let arch = |right: i16| {
+        let mut cells = on_heap(Vec::new());
+        for x in [0, right] {
+            for z in 0..=2 {
+                push(heap(), &mut cells, (x, 0, z)).expect("arch pillar");
+            }
+        }
+        for x in 1..right {
+            push(heap(), &mut cells, (x, 0, 2)).expect("arch span");
+        }
         TestMesh::from_voxels_mm(&cells, 10.0, 10.0, 10.0, 0, 0)
     };
     let short_arch = arch(2);
-    let rep_short = audit_dfm(short_arch.view(), x1c_pla!(), heap()).expect("short arch");
+    let rep_short = audit_dfm(short_arch.view(), x1c_pla(), heap()).expect("short arch");
     assert_eq!(rep_short.bridges.bridge_patches, 1);
     assert_eq!(rep_short.bridges.unsupported_ceilings, 0);
     assert_eq!(rep_short.bridges.severity, DfmSeverity::Pass);
 
     // 2) Long 40 mm bridge (exceeds PLA 25 mm limit -> Fail).
     let long_arch = arch(5);
-    let rep_long = audit_dfm(long_arch.view(), x1c_pla!(), heap()).expect("long arch");
+    let rep_long = audit_dfm(long_arch.view(), x1c_pla(), heap()).expect("long arch");
     assert_eq!(rep_long.bridges.bridge_patches, 1);
     assert_eq!(rep_long.bridges.unsupported_ceilings, 0);
     assert!(rep_long.bridges.max_bridge_span > Length::mm(25.0));
@@ -422,7 +479,7 @@ fn check5_bridge_span_vs_unsupported_flat_ceiling() {
 
     // 3) Cantilevered inverted L-bracket -> unsupported flat ceiling (Fail).
     let l = inverted_l_bracket();
-    let rep_l = audit_dfm(l.view(), x1c_pla!(), heap()).expect("inverted L");
+    let rep_l = audit_dfm(l.view(), x1c_pla(), heap()).expect("inverted L");
     assert_eq!(rep_l.bridges.unsupported_ceilings, 1);
     assert_eq!(rep_l.bridges.severity, DfmSeverity::Fail);
 }
@@ -431,11 +488,11 @@ fn check5_bridge_span_vs_unsupported_flat_ceiling() {
 fn check6_thin_wall_mesh_and_sdf_integration() {
     // 1) Mesh check: 0.4 mm thin plate vs PLA 0.8 mm min_wall.
     let thin = TestMesh::box_mm([20.0, 0.4, 20.0]);
-    let rep = audit_dfm(thin.view(), x1c_pla!(), heap()).expect("thin wall audit");
+    let rep = audit_dfm(thin.view(), x1c_pla(), heap()).expect("thin wall audit");
     assert_eq!(rep.min_wall.severity, DfmSeverity::Fail);
     assert!(rep.min_wall.min_measured_wall.expect("measured") < Length::mm(0.5));
 
-    let planted = audit_dfm_planted(thin.view(), Mat3::IDENTITY, None, x1c_pla!(), heap(), DfmPlant::SkipMinWall).expect("planted");
+    let planted = audit_dfm_planted(thin.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipMinWall).expect("planted");
     assert_eq!(planted.min_wall.severity, DfmSeverity::Pass);
 
     // 2) Direct blaze_cad::min_wall SDF integration.
@@ -445,7 +502,7 @@ fn check6_thin_wall_mesh_and_sdf_integration() {
             .graph()
             .cuboid(BoxOpts { size: [Length::mm(20.0), Length::mm(width), Length::mm(20.0)], .. })
             .expect("cuboid");
-        let (_, part) = model.add(PartOpts { solid, name, .. }).expect("add");
+        let (_, part) = model.add(PartOpts { solid, name }).expect("add");
         let sdf = audit_min_wall_sdf(model.graph_ref(), &part, material_profile(MaterialId::Pla), heap()).expect("sdf");
         assert_eq!(sdf.severity, expected, "{name}");
     }
@@ -456,7 +513,7 @@ fn wall_sampling_respects_the_ray_budget() {
     let cube = TestMesh::box_mm([20.0; 3]);
     for most_wall_samples in [0, 5, 12, 20] {
         let limits = PrintLimits { most_wall_samples, ..PrintLimits::SHIPPED };
-        let report = audit_dfm(cube.view(), x1c_pla!(limits: limits), heap()).expect("cube audit");
+        let report = audit_dfm(cube.view(), DfmOpts { limits, ..x1c_pla() }, heap()).expect("cube audit");
         assert_eq!(report.min_wall.samples_cast, most_wall_samples.min(12));
     }
 }
@@ -465,18 +522,18 @@ fn wall_sampling_respects_the_ray_budget() {
 fn check7_tip_over_com_stability_caught_and_planted_control() {
     // Tall slender tower: 4x4 mm base, 100 mm tall -> com_height = 50 mm, margin = 2 mm, ratio = 25.0!
     let tower = TestMesh::box_mm([4.0, 4.0, 100.0]);
-    let rep = audit_dfm(tower.view(), x1c_pla!(), heap()).expect("tower");
+    let rep = audit_dfm(tower.view(), x1c_pla(), heap()).expect("tower");
     assert_eq!(rep.stability.severity, DfmSeverity::Fail);
     assert!(rep.stability.tip_over_ratio > 20.0);
 
     // Unbalanced overhanging L-block whose COM projects strictly outside its base footprint!
     let l = inverted_l_bracket();
-    let rep_l = audit_dfm(l.view(), x1c_pla!(), heap()).expect("unbalanced L");
+    let rep_l = audit_dfm(l.view(), x1c_pla(), heap()).expect("unbalanced L");
     assert!(!rep_l.stability.com_inside_base, "COM of inverted L overhangs outside 0..10 mm stem");
     assert_eq!(rep_l.stability.severity, DfmSeverity::Fail);
 
     // Planted-bug control: SkipStability misses it.
-    let planted = audit_dfm_planted(l.view(), Mat3::IDENTITY, None, x1c_pla!(), heap(), DfmPlant::SkipStability).expect("planted");
+    let planted = audit_dfm_planted(l.view(), Mat3::IDENTITY, None, x1c_pla(), heap(), DfmPlant::SkipStability).expect("planted");
     assert_eq!(planted.stability.severity, DfmSeverity::Pass);
 }
 
@@ -485,7 +542,7 @@ fn check8_multi_part_clearance_catches_tight_gap() {
     // Too tight: 0.05 mm gap between part 0 and part 1.
     let mut tight = TestMesh::box_mm([20.0; 3]);
     tight.add_box_mm(20.05, 0.0, 0.0, 40.05, 20.0, 20.0, 1, 0);
-    let rep_tight = audit_dfm(tight.view(), x1c_pla!(), heap()).expect("tight");
+    let rep_tight = audit_dfm(tight.view(), x1c_pla(), heap()).expect("tight");
     assert_eq!(rep_tight.clearance.part_count, 2);
     assert_eq!(rep_tight.clearance.violations, 1);
     assert_eq!(rep_tight.clearance.severity, DfmSeverity::Fail);
@@ -494,7 +551,7 @@ fn check8_multi_part_clearance_catches_tight_gap() {
     // Ample gap: 2.0 mm between part 0 and part 1.
     let mut loose = TestMesh::box_mm([20.0; 3]);
     loose.add_box_mm(22.0, 0.0, 0.0, 42.0, 20.0, 20.0, 1, 0);
-    let rep_loose = audit_dfm(loose.view(), x1c_pla!(), heap()).expect("loose");
+    let rep_loose = audit_dfm(loose.view(), x1c_pla(), heap()).expect("loose");
     assert_eq!(rep_loose.clearance.violations, 0);
     assert_eq!(rep_loose.clearance.severity, DfmSeverity::Pass);
 
@@ -502,7 +559,7 @@ fn check8_multi_part_clearance_catches_tight_gap() {
     let a = TestMesh::box_mm([10.0; 3]);
     let mut b = TestMesh::default();
     b.add_box_mm(10.05, 0.0, 0.0, 20.05, 10.0, 10.0, 0, 0);
-    let asm_clr = audit_assembly_dfm(&[a.view(), b.view()], x1c_pla!(), heap()).expect("assembly clearance");
+    let asm_clr = audit_assembly_dfm(&[a.view(), b.view()], x1c_pla(), heap()).expect("assembly clearance");
     assert_eq!(asm_clr.violations, 1);
     assert_eq!(asm_clr.severity, DfmSeverity::Fail);
 }
@@ -513,7 +570,7 @@ fn check9_ams_multicolor_swaps_purge_mass_and_time() {
     let mut vert = TestMesh::box_mm([10.0, 20.0, 10.0]);
     vert.add_box_mm(12.0, 0.0, 0.0, 22.0, 20.0, 10.0, 1, 1);
 
-    let rep_vert = audit_dfm(vert.view(), x1c_pla!(), heap()).expect("vert ams");
+    let rep_vert = audit_dfm(vert.view(), x1c_pla(), heap()).expect("vert ams");
     assert_eq!(rep_vert.ams.color_count, 2);
     assert!(rep_vert.ams.filament_swaps >= 49, "expected >=49 swaps, got {}", rep_vert.ams.filament_swaps);
     assert!(rep_vert.ams.purge_mass.as_g() > 4.0);
@@ -523,7 +580,7 @@ fn check9_ams_multicolor_swaps_purge_mass_and_time() {
     // Horizontal color stack (bottom role 0, top role 1) -> dramatically fewer swaps!
     let mut horiz = TestMesh::box_mm([20.0, 20.0, 5.0]);
     horiz.add_box_mm(0.0, 0.0, 5.2, 20.0, 20.0, 10.2, 1, 1);
-    let rep_horiz = audit_dfm(horiz.view(), x1c_pla!(), heap()).expect("horiz ams");
+    let rep_horiz = audit_dfm(horiz.view(), x1c_pla(), heap()).expect("horiz ams");
     assert_eq!(rep_horiz.ams.color_count, 2);
     assert!(rep_horiz.ams.filament_swaps <= 2, "expected <=2 swaps, got {}", rep_horiz.ams.filament_swaps);
     assert!(rep_horiz.ams.purge_mass.as_g() < rep_vert.ams.purge_mass.as_g());
@@ -542,7 +599,7 @@ fn check9_ams_multicolor_swaps_purge_mass_and_time() {
 fn auto_orient_strictly_improves_inverted_l_bracket() {
     let l = inverted_l_bracket();
 
-    let res = auto_orient(l.view(), OrientOpts { dfm: x1c_pla!(), .. }, heap()).expect("auto_orient");
+    let res = auto_orient(l.view(), OrientOpts { dfm: x1c_pla(), .. }, heap()).expect("auto_orient");
     assert!(res.candidates_evaluated >= 6);
     assert!(res.improved(), "auto_orient must improve inverted L: {}", Shown(&res));
     assert!(res.best_score < res.original_score);
@@ -556,22 +613,40 @@ fn auto_orient_strictly_improves_inverted_l_bracket() {
     assert_eq!(res.best_unsupported_ceilings, 0);
 
     // Re-auditing under `best_rotation` passes overhangs, ceilings, islands, and stability!
-    let oriented_rep = audit_dfm_oriented(l.view(), res.best_rotation, x1c_pla!(), heap()).expect("oriented audit");
+    let oriented_rep = audit_dfm_oriented(l.view(), res.best_rotation, x1c_pla(), heap()).expect("oriented audit");
     assert_eq!(oriented_rep.overhang.severity, DfmSeverity::Pass);
     assert_eq!(oriented_rep.bridges.severity, DfmSeverity::Pass);
     assert_eq!(oriented_rep.floating_islands.severity, DfmSeverity::Pass);
     assert_eq!(oriented_rep.stability.severity, DfmSeverity::Pass);
 
     // Planted-bug control: IdentityOnly fails to improve.
-    let planted = auto_orient_planted(l.view(), OrientOpts { dfm: x1c_pla!(), .. }, heap(), OrientPlant::IdentityOnly).expect("planted");
+    let planted = auto_orient_planted(l.view(), OrientOpts { dfm: x1c_pla(), .. }, heap(), OrientPlant::IdentityOnly).expect("planted");
     assert!(!planted.improved());
     assert_eq!(planted.best_unsupported_ceilings, 1);
 }
 
 #[test]
+fn heatmap_releases_buffers_on_allocation_failure() {
+    let mesh = TestMesh::box_mm([20.0; 3]);
+    let opts = HeatmapOpts { width: 16, height: 16, .. };
+    let events = every_failure(&heap(), |allocator| -> Result<(), PrintError> {
+        let erased = Erased::new(allocator);
+        let alloc = erased.handle();
+        let faces = classify_faces(mesh.view(), x1c_pla(), alloc, heap())?;
+        let faces = LinearGuard::new(faces, |v| v.drop_with(alloc));
+        face_colors_rgb(&faces, alloc)?.drop_with(alloc);
+        face_colors_rgba(&faces, alloc)?.drop_with(alloc);
+        render_heatmap_png(mesh.view(), &faces, opts, alloc, alloc)?.drop_with(alloc);
+        Ok(())
+    })
+    .expect("all refusals propagate without leaking a heatmap buffer");
+    assert!(events >= 5);
+}
+
+#[test]
 fn heatmap_classification_and_png_determinism() {
     let l = inverted_l_bracket();
-    let audits = classify_faces(l.view(), x1c_pla!(), heap(), heap()).expect("classify_faces");
+    let audits = on_heap(classify_faces(l.view(), x1c_pla(), heap(), heap()).expect("classify_faces"));
     assert_eq!(audits.len(), l.triangles.len());
     assert!(audits.iter().any(|a| a.severity == DfmSeverity::Pass && a.rgba == COLOR_PASS));
     assert!(
@@ -580,8 +655,8 @@ fn heatmap_classification_and_png_determinism() {
             .any(|a| a.severity == DfmSeverity::Fail && a.issue == FaceIssue::UnsupportedCeiling && a.rgba == COLOR_FAIL)
     );
 
-    let rgb = face_colors_rgb(&audits, heap()).expect("rgb");
-    let rgba = face_colors_rgba(&audits, heap()).expect("rgba");
+    let rgb = on_heap(face_colors_rgb(&audits, heap()).expect("rgb"));
+    let rgba = on_heap(face_colors_rgba(&audits, heap()).expect("rgba"));
     assert_eq!(rgb.len(), audits.len());
     assert_eq!(rgba.len(), audits.len());
 
@@ -595,14 +670,14 @@ fn heatmap_classification_and_png_determinism() {
             heap(),
         )
     };
-    let png_a = render().expect("png a");
-    let png_b = render().expect("png b");
+    let png_a = on_heap(render().expect("png a"));
+    let png_b = on_heap(render().expect("png b"));
 
     // Byte-for-byte deterministic PNG encoding!
     assert_eq!(png_a.as_slice(), png_b.as_slice());
     assert_eq!(&png_a[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 
-    let decoded = decode_png(&png_a, blaze_cad_out::Limits::SHIPPED, heap(), heap()).expect("valid PNG");
+    let decoded = on_heap(decode_png(&png_a, blaze_cad_out::Limits::SHIPPED, heap(), heap()).expect("valid PNG"));
     assert_eq!(decoded.width, 96);
     assert_eq!(decoded.height, 96);
     // Verify rendered image contains distinct green-dominant (pass) and red-dominant (fail) pixels!

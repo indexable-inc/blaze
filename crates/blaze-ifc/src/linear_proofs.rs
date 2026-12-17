@@ -24,7 +24,7 @@ use core::marker::PhantomData;
 
 use blaze_blake3::Hasher as Blake3Hasher;
 use blaze_pqc::aes_gcm::{AES_GCM_NONCE_LEN, AesGcmAuthError, CASCADED_TAG_LEN, CascadedAead};
-use blaze_pqc::ct::{ct_eq_bytes, zeroize_bytes};
+use blaze_pqc::ct::{Choice, ct_eq_bytes, zeroize_bytes};
 
 use crate::tenant::TenantId;
 
@@ -155,7 +155,7 @@ pub enum AuthError {
     InvalidOrgId,
     /// Credential cryptographic MAC failed constant-time verification.
     InvalidSignature,
-    /// Credential expired before `now_tick`.
+    /// Tick outside the credential or minted proof's validity window.
     TokenExpired { now_tick: u64, expires_at_tick: u64 },
     /// Subject has been explicitly revoked by the gate.
     RevokedSubject { subject_id: SubjectId },
@@ -179,7 +179,7 @@ impl fmt::Display for AuthError {
             }
             AuthError::TokenExpired { now_tick, expires_at_tick } => write!(
                 f,
-                "blaze-ifc::auth: credential expired (now_tick={now_tick} > expires_at_tick={expires_at_tick})"
+                "blaze-ifc::auth: outside validity window (now_tick={now_tick}, expires_at_tick={expires_at_tick})"
             ),
             AuthError::RevokedSubject { subject_id } => {
                 write!(f, "blaze-ifc::auth: subject {} is revoked", subject_id.as_u64())
@@ -206,7 +206,7 @@ impl fmt::Display for AuthError {
 impl core::error::Error for AuthError {}
 
 /// Signed wire credential presented to [`AuthGate::verify_and_mint`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AuthCredential {
     /// Subject authenticated by this credential.
     pub subject_id: SubjectId,
@@ -222,15 +222,30 @@ pub struct AuthCredential {
     pub mac: [u8; 32],
 }
 
+impl fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The complete signed credential is sufficient to request another proof.
+        f.debug_struct("AuthCredential")
+            .field("subject_id", &self.subject_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("granted_role", &self.granted_role)
+            .field("issued_at_tick", &self.issued_at_tick)
+            .field("expires_at_tick", &self.expires_at_tick)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Linear, non-`Copy`, non-`Clone` authorization proof for role `R`.
 ///
 /// Can ONLY be minted by [`AuthGate::verify_and_mint`] and is consumed by value by privileged
 /// operations such as [`delete_org`].
 #[must_use = "AuthProof<R> is a linear authorization proof that must be consumed"]
+#[blaze::linear]
 pub struct AuthProof<R: Role> {
     subject_id: SubjectId,
     tenant_id: TenantId,
     issued_at_tick: u64,
+    verified_at_tick: u64,
     expires_at_tick: u64,
     _role: PhantomData<fn() -> R>,
 }
@@ -268,11 +283,13 @@ impl<R: Role> AuthProof<R> {
 impl AuthProof<SuperAdmin> {
     /// Monotonically attenuate a `SuperAdmin` proof down to `Admin` (consumes `self`).
     #[inline]
+    #[blaze::consumes]
     pub fn attenuate_to_admin(self) -> AuthProof<Admin> {
         AuthProof {
             subject_id: self.subject_id,
             tenant_id: self.tenant_id,
             issued_at_tick: self.issued_at_tick,
+            verified_at_tick: self.verified_at_tick,
             expires_at_tick: self.expires_at_tick,
             _role: PhantomData,
         }
@@ -282,11 +299,13 @@ impl AuthProof<SuperAdmin> {
 impl AuthProof<Admin> {
     /// Monotonically attenuate an `Admin` proof down to `Editor` (consumes `self`).
     #[inline]
+    #[blaze::consumes]
     pub fn attenuate_to_editor(self) -> AuthProof<Editor> {
         AuthProof {
             subject_id: self.subject_id,
             tenant_id: self.tenant_id,
             issued_at_tick: self.issued_at_tick,
+            verified_at_tick: self.verified_at_tick,
             expires_at_tick: self.expires_at_tick,
             _role: PhantomData,
         }
@@ -294,11 +313,13 @@ impl AuthProof<Admin> {
 
     /// Monotonically attenuate an `Admin` proof down to `Viewer` (consumes `self`).
     #[inline]
+    #[blaze::consumes]
     pub fn attenuate_to_viewer(self) -> AuthProof<Viewer> {
         AuthProof {
             subject_id: self.subject_id,
             tenant_id: self.tenant_id,
             issued_at_tick: self.issued_at_tick,
+            verified_at_tick: self.verified_at_tick,
             expires_at_tick: self.expires_at_tick,
             _role: PhantomData,
         }
@@ -321,7 +342,7 @@ impl<R: Role> fmt::Debug for AuthProof<R> {
 /// [`AuthCredential`]s and minting [`AuthProof<R>`].
 pub struct AuthGate<const MAX_REVOKED: usize = 32> {
     signing_key: [u8; 32],
-    revoked: [Option<SubjectId>; MAX_REVOKED],
+    revoked: [u64; MAX_REVOKED],
     revoked_len: usize,
 }
 
@@ -331,7 +352,7 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
     pub const fn new(signing_key: [u8; 32]) -> Self {
         Self {
             signing_key,
-            revoked: [None; MAX_REVOKED],
+            revoked: [0u64; MAX_REVOKED],
             revoked_len: 0,
         }
     }
@@ -383,21 +404,23 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
 
     /// Revoke `subject_id` so subsequent [`Self::verify_and_mint`] calls refuse it loudly.
     pub fn revoke_subject(&mut self, subject_id: SubjectId) -> Result<(), AuthError> {
-        for existing in self.revoked.iter().take(self.revoked_len) {
-            if *existing == Some(subject_id) {
+        let raw = subject_id.as_u64();
+        for &existing in self.revoked.iter().take(self.revoked_len) {
+            if existing == raw {
                 return Ok(());
             }
         }
         let Some(slot) = self.revoked.get_mut(self.revoked_len) else {
             return Err(AuthError::RevocationTableFull { capacity: MAX_REVOKED });
         };
-        *slot = Some(subject_id);
-        self.revoked_len = self.revoked_len.saturating_add(1);
+        *slot = raw;
+        // The slot lookup proves revoked_len < MAX_REVOKED.
+        self.revoked_len += 1;
         Ok(())
     }
 
-    /// Verify `cred` in constant time against the signing key, `expected_tenant`, explicit
-    /// `now_tick`, revocation table, and required role `R::LEVEL`; mint linear [`AuthProof<R>`].
+    /// Check the MAC, tenant, time window, full revocation table and role before
+    /// disclosing the first failed check or minting a linear [`AuthProof<R>`].
     pub fn verify_and_mint<R: Role>(
         &self,
         cred: &AuthCredential,
@@ -411,33 +434,42 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
             cred.issued_at_tick,
             cred.expires_at_tick,
         );
-        let mac_ok = ct_eq_bytes(&expected_mac, &cred.mac).declassify_bool();
+        let mac_ok = ct_eq_bytes(&expected_mac, &cred.mac);
         zeroize_bytes(&mut expected_mac);
-        if !mac_ok {
+        let tenant_ok = Choice::from_u64_eq(cred.tenant_id.as_u64(), expected_tenant.as_u64());
+        let outside_window = Choice::from_u64_gt(now_tick, cred.expires_at_tick)
+            .or(Choice::from_u64_lt(now_tick, cred.issued_at_tick));
+        let mut is_revoked = Choice::FALSE;
+        let subject_raw = cred.subject_id.as_u64();
+        for &revoked_raw in self.revoked.iter() {
+            is_revoked = is_revoked.or(Choice::from_u64_eq(revoked_raw, subject_raw));
+        }
+        let insufficient_role = Choice::from_u8_lt(cred.granted_role.as_u8(), R::LEVEL.as_u8());
+
+        // The error variant is public. Preserve signature-first error priority.
+        if !mac_ok.declassify_bool() {
             return Err(AuthError::InvalidSignature);
         }
 
-        if cred.tenant_id != expected_tenant {
+        if !tenant_ok.declassify_bool() {
             return Err(AuthError::TenantMismatch {
                 expected: expected_tenant,
                 actual: cred.tenant_id,
             });
         }
 
-        if now_tick > cred.expires_at_tick || now_tick < cred.issued_at_tick {
+        if outside_window.declassify_bool() {
             return Err(AuthError::TokenExpired {
                 now_tick,
                 expires_at_tick: cred.expires_at_tick,
             });
         }
 
-        for revoked in self.revoked.iter().take(self.revoked_len) {
-            if *revoked == Some(cred.subject_id) {
-                return Err(AuthError::RevokedSubject { subject_id: cred.subject_id });
-            }
+        if is_revoked.declassify_bool() {
+            return Err(AuthError::RevokedSubject { subject_id: cred.subject_id });
         }
 
-        if cred.granted_role < R::LEVEL {
+        if insufficient_role.declassify_bool() {
             return Err(AuthError::InsufficientRole {
                 required: R::LEVEL,
                 granted: cred.granted_role,
@@ -448,6 +480,7 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
             subject_id: cred.subject_id,
             tenant_id: cred.tenant_id,
             issued_at_tick: cred.issued_at_tick,
+            verified_at_tick: now_tick,
             expires_at_tick: cred.expires_at_tick,
             _role: PhantomData,
         })
@@ -480,11 +513,12 @@ pub struct OrgDeletionReceipt {
 /// Calling `delete_org` without an [`AuthProof<Admin>`], with an `AuthProof<Viewer>`, or twice
 /// with the same `AuthProof<Admin>` is rejected at compile time.
 pub fn delete_org(
-    proof: AuthProof<Admin>,
+    #[blaze::consumes] proof: AuthProof<Admin>,
     org_id: OrgId,
     now_tick: u64,
 ) -> Result<OrgDeletionReceipt, AuthError> {
-    if now_tick > proof.expires_at_tick || now_tick < proof.issued_at_tick {
+    // A valid credential may predate the proof. Reject backdated receipts.
+    if now_tick > proof.expires_at_tick || now_tick < proof.verified_at_tick {
         return Err(AuthError::TokenExpired {
             now_tick,
             expires_at_tick: proof.expires_at_tick,
@@ -536,6 +570,7 @@ impl core::error::Error for NonceError {}
 ///
 /// Consumed by value in [`seal_once`], making cryptographic nonce reuse a compile-time error.
 #[must_use = "FreshNonce<N> must be consumed by a single sealing operation"]
+#[blaze::linear]
 pub struct FreshNonce<const N: usize> {
     bytes: [u8; N],
     sequence: u64,
@@ -550,6 +585,7 @@ impl<const N: usize> FreshNonce<N> {
     }
 
     #[inline]
+    #[blaze::consumes]
     fn consume_bytes(mut self) -> [u8; N] {
         let out = self.bytes;
         zeroize_bytes(&mut self.bytes);
@@ -573,7 +609,8 @@ impl<const N: usize> fmt::Debug for FreshNonce<N> {
 ///
 /// Derives a static per-key IV mask via keyed BLAKE3 over `(salt, key_id)` and XORs each
 /// strictly increasing 64-bit counter value into the final 8 bytes (RFC 8446 §5.3 construction),
-/// guaranteeing mathematical injectivity (zero collisions) across the entire configured cap.
+/// guaranteeing injectivity within this generator. Use one generator per AEAD key and
+/// rotate the key before restarting the counter.
 pub struct NonceGenerator<const N: usize> {
     iv_mask: [u8; N],
     next_counter: u64,
@@ -595,6 +632,10 @@ impl<const N: usize> NonceGenerator<N> {
         }
         let mut h = Blake3Hasher::new_keyed(&salt);
         h.update(NONCE_DERIVE_DOMAIN);
+        let nonce_len = u64::try_from(N).map_err(|_| NonceError::InvalidConfiguration {
+            reason: "nonce length does not fit the derivation domain",
+        })?;
+        h.update(&nonce_len.to_le_bytes());
         h.update(&key_id.to_le_bytes());
         let mut iv_mask = [0u8; N];
         h.finalize_xof().fill(&mut iv_mask);
@@ -619,16 +660,13 @@ impl<const N: usize> NonceGenerator<N> {
             return Err(NonceError::CounterExhausted { limit: self.max_nonces });
         }
         let seq = self.next_counter;
-        self.next_counter = self.next_counter.saturating_add(1);
-
         let mut bytes = self.iv_mask;
-        let ctr = seq.to_be_bytes();
-        let tail_start = N.saturating_sub(8);
-        for (idx, &cb) in ctr.iter().enumerate() {
-            if let Some(slot) = bytes.get_mut(tail_start.saturating_add(idx)) {
-                *slot ^= cb;
-            }
+        // Construction proves N >= 8. Write the low byte last in wire order.
+        for (slot, cb) in bytes.iter_mut().rev().zip(seq.to_le_bytes()) {
+            *slot ^= cb;
         }
+        // seq < max_nonces, so this cannot wrap.
+        self.next_counter += 1;
         Ok(FreshNonce { bytes, sequence: seq })
     }
 }
@@ -676,16 +714,20 @@ impl SealedPacket {
 
 /// Seal `buf` in place under `aead` (`CascadedAead`), **consuming `nonce: FreshNonce<12>` by
 /// value** so nonce reuse is a compile-time error!
+///
+/// # Errors
+/// The cascaded cipher rejects payloads over 2^36 − 32 bytes or AAD over
+/// 2^36 − 48 bytes before encryption. The nonce is consumed even on error.
 pub fn seal_once(
     aead: &CascadedAead,
     nonce: FreshNonce<AES_GCM_NONCE_LEN>,
     aad: &[u8],
     buf: &mut [u8],
-) -> SealedPacket {
+) -> Result<SealedPacket, AesGcmAuthError> {
     let sequence = nonce.sequence();
     let nonce_wire = nonce.consume_bytes();
-    let tag = aead.seal_in_place(nonce_wire, aad, buf);
-    SealedPacket { nonce_wire, tag, sequence }
+    let tag = aead.try_seal_in_place(nonce_wire, aad, buf)?;
+    Ok(SealedPacket { nonce_wire, tag, sequence })
 }
 
 /// Authenticate and decrypt `buf` in place using the [`SealedPacket`] metadata from [`seal_once`].
@@ -702,6 +744,26 @@ pub fn open_sealed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lower_roles_cannot_mint_higher_proofs_or_change_the_signed_role() {
+        let tenant = TenantId::new(7).expect("tenant");
+        let subject = SubjectId::new(42).expect("subject");
+        let gate = AuthGate::<0>::new([0x5A; 32]);
+        for role in [RoleLevel::Viewer, RoleLevel::Editor, RoleLevel::Admin] {
+            let mut cred = gate.issue_credential(subject, tenant, role, 0, u64::MAX);
+            assert!(matches!(
+                gate.verify_and_mint::<SuperAdmin>(&cred, tenant, u64::MAX),
+                Err(AuthError::InsufficientRole { required: RoleLevel::SuperAdmin, granted })
+                    if granted == role
+            ));
+            cred.granted_role = RoleLevel::SuperAdmin;
+            assert!(matches!(
+                gate.verify_and_mint::<SuperAdmin>(&cred, tenant, 0),
+                Err(AuthError::InvalidSignature)
+            ));
+        }
+    }
 
     #[test]
     fn auth_gate_enforces_mac_expiry_revocation_and_role_before_delete_org() {
@@ -737,7 +799,20 @@ mod tests {
             Err(AuthError::TenantMismatch { .. })
         ));
 
-        // 4. Expired tick rejected.
+        // 4. Both endpoints are inclusive, and a bad signature takes priority.
+        for tick in [100, 200] {
+            let proof = gate.verify_and_mint::<Admin>(&admin_cred, tenant, tick).expect("endpoint");
+            let receipt = delete_org(proof, org, tick).expect("endpoint deletion");
+            assert_eq!(receipt.deleted_at_tick, tick);
+        }
+        assert!(matches!(
+            gate.verify_and_mint::<Admin>(&admin_cred, tenant, 99),
+            Err(AuthError::TokenExpired { now_tick: 99, expires_at_tick: 200 })
+        ));
+        assert!(matches!(
+            gate.verify_and_mint::<Admin>(&forged, other_tenant, 201),
+            Err(AuthError::InvalidSignature)
+        ));
         assert!(matches!(
             gate.verify_and_mint::<Admin>(&admin_cred, tenant, 201),
             Err(AuthError::TokenExpired { now_tick: 201, expires_at_tick: 200 })
@@ -788,8 +863,8 @@ mod tests {
 
         let mut msg0 = *b"blaze-2040-secret-payload";
         let mut msg1 = *b"blaze-2040-secret-payload";
-        let pkt0 = seal_once(&aead, n0, b"aad-0", &mut msg0);
-        let pkt1 = seal_once(&aead, n1, b"aad-1", &mut msg1);
+        let pkt0 = seal_once(&aead, n0, b"aad-0", &mut msg0).expect("seal packet 0");
+        let pkt1 = seal_once(&aead, n1, b"aad-1", &mut msg1).expect("seal packet 1");
         // Note: `seal_once(&aead, n0, ...)` cannot compile because `FreshNonce` is non-Copy/non-Clone.
 
         assert_ne!(pkt0.nonce_wire(), pkt1.nonce_wire());
@@ -809,5 +884,16 @@ mod tests {
         open_sealed(&aead, &pkt1, b"aad-1", &mut msg1).expect("decrypt pkt1");
         assert_eq!(&msg0, b"blaze-2040-secret-payload");
         assert_eq!(&msg1, b"blaze-2040-secret-payload");
+    }
+
+    #[test]
+    fn nonce_generator_domain_separates_nonce_length_n() {
+        let mut gen12 = NonceGenerator::<12>::new(7, [0x42u8; 32], 4).expect("gen12");
+        let mut gen16 = NonceGenerator::<16>::new(7, [0x42u8; 32], 4).expect("gen16");
+        let n12 = gen12.next_nonce().expect("n12");
+        let n16 = gen16.next_nonce().expect("n16");
+        let bytes12 = n12.consume_bytes();
+        let bytes16 = n16.consume_bytes();
+        assert_ne!(bytes12.get(..4), bytes16.get(..4));
     }
 }

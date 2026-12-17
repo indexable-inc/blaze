@@ -14,6 +14,7 @@
 //! typesetter has shown it sets the line exactly so (den:docs/text-layout.md).
 use crate::atlas::Packer;
 use crate::math::{Katex, PathSeg};
+use crate::numeric::to_f32;
 use font::{Font, FontSource};
 use shaper::{SetLine, Typesetter};
 use core::cell::{Cell, OnceCell, RefCell};
@@ -112,7 +113,7 @@ pub fn weigh_code(runs: &[Run], weights: &[(usize, usize, u16)]) -> Vec<Run> {
     if !weights.iter().any(|w| w.2 != 400) {
         return runs.to_vec();
     }
-    let mut out = Vec::with_capacity(runs.len());
+    let mut out = Vec::with_capacity(runs.len().min(4096));
     for r in runs {
         if r.face != Face::Code {
             out.push(*r);
@@ -121,7 +122,7 @@ pub fn weigh_code(runs: &[Run], weights: &[(usize, usize, u16)]) -> Vec<Run> {
         let mut at = r.start;
         // The stretch that starts last before the run may reach into it.
         let first = weights.partition_point(|w| w.0 < r.start).saturating_sub(1);
-        for &(lo, hi, weight) in weights[first..].iter().take_while(|w| w.0 < r.end) {
+        for &(lo, hi, weight) in weights.iter().skip(first).take_while(|w| w.0 < r.end) {
             let (lo, hi) = (lo.max(at), hi.min(r.end));
             if weight == 400 || lo >= hi {
                 continue;
@@ -188,7 +189,7 @@ const CODE_FONTS: [&str; 4] =
 
 /// Code's font at `size` (code's scale already applied), its bold or slanted face when it has one.
 fn code_font(size: f32, weight: u16, italic: bool) -> Font {
-    let env = std::env::var("HARNESS_MONO").ok();
+    let env = std::env::var("HARNESS_MONO");
     let regular = env
         .iter()
         .map(String::as_str)
@@ -294,7 +295,7 @@ pub fn register_term_fonts() {
         let mut paths = Vec::new();
         for (name, bytes) in TERM_BUNDLED {
             let p = dir.join(name);
-            let same = std::fs::metadata(&p).is_ok_and(|m| m.len() == bytes.len() as u64)
+            let same = std::fs::metadata(&p).is_ok_and(|m| u64::try_from(bytes.len()) == Ok(m.len()))
                 && std::fs::read(&p).is_ok_and(|b| b == bytes);
             if !same {
                 if let Err(e) =
@@ -329,11 +330,13 @@ pub struct FaceMetrics {
 
 /// Big-endian reads from a font table.
 fn be_i16(t: &[u8], at: usize) -> Option<f32> {
-    t.get(at..at + 2).map(|b| f32::from(i16::from_be_bytes([b[0], b[1]])))
+    let &[a, b] = t.get(at..at.checked_add(2)?)? else { return None };
+    Some(f32::from(i16::from_be_bytes([a, b])))
 }
 
 fn be_u16(t: &[u8], at: usize) -> Option<u16> {
-    t.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    let &[a, b] = t.get(at..at.checked_add(2)?)? else { return None };
+    Some(u16::from_be_bytes([a, b]))
 }
 
 fn face_metrics(f: &Font) -> FaceMetrics {
@@ -382,7 +385,7 @@ fn face_metrics(f: &Font) -> FaceMetrics {
         let broken = thick == 0.0;
         ((!(broken && pos == 0.0)).then_some(pos * k), (!broken).then_some(thick * k))
     });
-    let advance = (32u8..127).map(|c| f.advance(f.glyph(char::from(c))) as f32).fold(0.0, f32::max);
+    let advance = (32u8..127).map(|c| to_f32(f.advance(f.glyph(char::from(c))))).fold(0.0, f32::max);
     FaceMetrics {
         advance: if advance > 0.0 { advance } else { size * 0.6 },
         ascent,
@@ -402,11 +405,11 @@ impl Fonts {
         let weight = if bold { 700 } else { 400 };
         let fam = &self.term_families;
         // A family the config names for this style, in that style; else the primary family's; else harness's own.
-        let own = match (bold, italic) {
-            (false, false) => &[][..],
-            (true, false) => &fam.bold[..],
-            (false, true) => &fam.italic[..],
-            (true, true) => &fam.bold_italic[..],
+        let own: &[String] = match (bold, italic) {
+            (false, false) => &[],
+            (true, false) => &fam.bold,
+            (false, true) => &fam.italic,
+            (true, true) => &fam.bold_italic,
         };
         let f = first_family(own, size)
             .or_else(|| first_family(&fam.regular, size))
@@ -554,7 +557,7 @@ impl Line {
         for h in mine {
             // A line cut from its paragraph is left to right: a hole's space starts where its glyph is.
             let at = match self.set.get() {
-                Some(set) => Some(set.offset(h.start - self.base) as f32),
+                Some(set) => Some(to_f32(set.offset(h.start.saturating_sub(self.base)))),
                 None => self.glyphs.iter().find(|g| g.idx == h.start).map(|g| g.x),
             };
             if let Some(at) = at {
@@ -567,7 +570,8 @@ impl Line {
     /// The holes of `holes` (in order) the line holds.
     fn holes_in<'h>(&self, holes: &'h [Hole]) -> &'h [Hole] {
         let first = holes.partition_point(|h| h.start < self.start);
-        &holes[first..first + holes[first..].partition_point(|h| h.start < self.end)]
+        let end = holes.partition_point(|h| h.start < self.end);
+        holes.get(first..end).unwrap_or_default()
     }
 
     /// The height and baseline [`Line::fit_holes`] gives the line for the holes it holds, `mine`.
@@ -588,8 +592,9 @@ impl Line {
     }
 
     /// The line `units` further along the text, its box still to be placed.
-    fn moved(&self, units: isize) -> Self {
-        let at = |i: usize| i.wrapping_add_signed(units);
+    fn moved(&self, units: usize) -> Self {
+        // Stored lines use relative offsets. Their context can start before the piece.
+        let at = |i: usize| i.wrapping_add(units);
         Self {
             start: at(self.start),
             end: at(self.end),
@@ -632,7 +637,9 @@ impl Slide {
         let edge = |d: f32, fade: f32| {
             if fade > 0.0 { (d / fade).clamp(0.0, 1.0) } else { f32::from(u8::from(d >= 0.0)) }
         };
-        edge(c - self.clip[0], self.fade[0]) * edge(self.clip[1] - c, self.fade[1])
+        let [left, right] = self.clip;
+        let [fade_in, fade_out] = self.fade;
+        edge(c - left, fade_in) * edge(right - c, fade_out)
     }
 }
 
@@ -787,7 +794,7 @@ impl Fonts {
             Some(f) => self.face_font(size, f),
             None => self.ui_font(size, bold),
         };
-        font.advance(font.glyph(ch)) as f32
+        to_f32(font.advance(font.glyph(ch)))
     }
 
     /// The PostScript name of the font `id` stands for.
@@ -807,7 +814,8 @@ impl Fonts {
         self.ui
             .entry((size.to_bits(), bold))
             .or_insert_with(|| {
-                text_font(TEXT_FONTS[usize::from(bold)][0], size)
+                let [[regular, _], [semibold, _]] = TEXT_FONTS;
+                text_font(if bold { semibold } else { regular }, size)
                     .unwrap_or_else(|| Font::system(size, bold))
             })
             .clone()
@@ -815,7 +823,11 @@ impl Fonts {
 
     /// The size a markdown heading of `level` is set at (4 to 6 as 3).
     fn heading_size(&self, level: u8) -> f32 {
-        [self.look.h1, self.look.h2, self.look.h3][usize::from(level.clamp(1, 3) - 1)]
+        match level {
+            0 | 1 => self.look.h1,
+            2 => self.look.h2,
+            3..=u8::MAX => self.look.h3,
+        }
     }
 
     /// The font a face sets text of `size` in.
@@ -832,7 +844,8 @@ impl Fonts {
             Face::Bold => self.ui_font(size, true),
             Face::Italic | Face::BoldItalic => {
                 let bold = face == Face::BoldItalic;
-                text_font(TEXT_FONTS[usize::from(bold)][1], size).unwrap_or_else(|| {
+                let [[_, italic], [_, semibold_italic]] = TEXT_FONTS;
+                text_font(if bold { semibold_italic } else { italic }, size).unwrap_or_else(|| {
                     let base = self.ui_font(size, bold);
                     base.italic(size, bold).unwrap_or(base)
                 })
@@ -854,7 +867,7 @@ impl Fonts {
 /// also turns the font's own kerning off), and whether it is code (which breaks only after white space).
 struct Attrs {
     fonts: Vec<Font>,
-    font: Vec<u16>,
+    font: Vec<usize>,
     kern: Vec<f32>,
     code: Vec<bool>,
 }
@@ -879,24 +892,33 @@ fn typesetter(
     let units: Vec<u16> = text.encode_utf16().collect();
     for r in runs.iter().filter(|r| r.start < r.end.min(len)) {
         let f = fonts.face_font(style.size, r.face);
-        let i = attrs.fonts.len() as u16;
-        attrs.fonts.push(f);
-        attrs.font[r.start..r.end.min(len)].fill(i);
+        let range = r.start..r.end.min(len);
+        if let Some(span) = attrs.font.get_mut(range.clone()) {
+            span.fill(attrs.fonts.len());
+            attrs.fonts.push(f);
+        }
         if r.face.is_code() {
-            attrs.kern[r.start..r.end.min(len)].fill(0.0);
-            attrs.code[r.start..r.end.min(len)].fill(true);
+            if let Some(kern) = attrs.kern.get_mut(range.clone()) {
+                kern.fill(0.0);
+            }
+            if let Some(code) = attrs.code.get_mut(range.clone()) {
+                code.fill(true);
+            }
         }
         if matches!(r.face, Face::InlineCode | Face::InlineRef) {
             // The chip's room: after the unit before the span and after its last unit (runs come in order, so the
             // unit before is already set).
             let (before, after) = crate::markdown::chip_room(&units, r.start, r.end.min(len), style.size);
-            if r.start > 0 {
-                attrs.kern[r.start - 1] += before;
+            if let Some(kern) = r.start.checked_sub(1).and_then(|i| attrs.kern.get_mut(i)) {
+                *kern += before;
             }
-            attrs.kern[r.end.min(len) - 1] += after;
+            if let Some(last) = attrs.kern.get_mut(range).and_then(|kern| kern.last_mut()) {
+                *last += after;
+            }
         } else if let Face::Heading(level) = r.face {
-            attrs.kern[r.start..r.end.min(len)]
-                .fill(fonts.look.heading_tracking * fonts.heading_size(level));
+            if let Some(kern) = attrs.kern.get_mut(range) {
+                kern.fill(fonts.look.heading_tracking * fonts.heading_size(level));
+            }
         }
     }
     for h in holes.iter().filter(|h| h.start < h.end.min(len)) {
@@ -904,9 +926,11 @@ fn typesetter(
         let face =
             runs.iter().rev().find(|r| r.start <= h.start && h.start < r.end).map(|r| r.face);
         let kern = h.width - fonts.advance_of(style.size, style.bold, face, HOLE);
-        attrs.kern[h.start..h.end.min(len)].fill(kern);
+        if let Some(span) = attrs.kern.get_mut(h.start..h.end.min(len)) {
+            span.fill(kern);
+        }
     }
-    Typesetter::new(fonts, text.encode_utf16().collect(), &attrs)
+    Typesetter::new(fonts, units, &attrs)
 }
 
 /// How much narrower than the width a whole paragraph (trailing space and all) must be to be taken as one line without
@@ -1092,26 +1116,31 @@ impl Para {
         let Read { glyphs, xs, adv, ltr, width, full } = set.read();
         let n = glyphs.len();
         let mut cut = vec![u32::MAX; end - start + 1];
-        let mut least = vec![usize::MAX; n + 1];
-        for k in (0..n).rev() {
-            least[k] = least[k + 1].min(glyphs[k].idx);
+        let mut least = vec![usize::MAX; n];
+        let mut suffix = usize::MAX;
+        for (slot, glyph) in least.iter_mut().zip(&glyphs).rev() {
+            suffix = suffix.min(glyph.idx);
+            *slot = suffix;
         }
         let mut most: Option<usize> = None;
-        for k in 0..n {
-            let at = glyphs[k].idx;
-            if (start..end).contains(&at) && most.is_none_or(|m| m < at) && least[k] == at {
-                cut[at - start] = k as u32;
+        for (k, (glyph, min)) in glyphs.iter().zip(least).enumerate() {
+            let at = glyph.idx;
+            if (start..end).contains(&at) && most.map_or(true, |m| m < at) && min == at {
+                if let Some(slot) = cut.get_mut(at - start) {
+                    *slot = u32::try_from(k).unwrap_or(u32::MAX);
+                }
             }
             most = Some(most.map_or(at, |m| m.max(at)));
         }
-        cut[end - start] = n as u32;
+        if let Some(last) = cut.last_mut() {
+            *last = u32::try_from(n).unwrap_or(u32::MAX);
+        }
         Self { start, end, set, glyphs, xs, adv, width, full, ltr, cut }
     }
 }
 
 impl Shaped {
     /// `text` shaped for [`Layout::wrap`]: as [`Layout::rich_with`] sets it, at any width.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         fonts: &mut Fonts,
         text: &str,
@@ -1126,7 +1155,6 @@ impl Shaped {
 
     /// [`Shaped::new`], keeping each piece `prev` shaped that the text still has as it was (a reply streaming in shapes
     /// only its last paragraph again; a displayed formula's indent moving with the width, only the formula's paragraph).
-    #[allow(clippy::too_many_arguments)]
     pub fn after(
         fonts: &mut Fonts,
         prev: Option<&Shaped>,
@@ -1165,7 +1193,6 @@ impl Shaped {
     }
 
     /// What the text's lines are measured from, its pieces not yet shaped.
-    #[allow(clippy::too_many_arguments)]
     fn unbroken(
         fonts: &mut Fonts,
         text: &str,
@@ -1186,7 +1213,8 @@ impl Shaped {
                     .or_insert_with(|| Metrics::of(&fonts.face_font(style.size, r.face)))
             })
             .collect();
-        let (mut code, mut holes) = (code.to_vec(), holes.to_vec());
+        let mut code = code.to_vec();
+        let mut holes: Vec<_> = holes.iter().copied().filter(|h| h.start < h.end).collect();
         code.sort_unstable();
         holes.sort_by_key(|h| h.start);
         Self {
@@ -1235,11 +1263,11 @@ impl Shaped {
     fn context(&self, a: usize, z: usize) -> (usize, usize) {
         let low = |u: u16| (0xDC00..0xE000).contains(&u);
         let mut x = a.saturating_sub(CONTEXT);
-        while x > 0 && low(self.units[x]) {
+        while x > 0 && self.units.get(x).copied().is_some_and(low) {
             x -= 1;
         }
         let mut y = (z + CONTEXT).min(self.units.len());
-        while y < self.units.len() && low(self.units[y]) {
+        while self.units.get(y).copied().is_some_and(low) {
             y += 1;
         }
         (x, y)
@@ -1253,7 +1281,7 @@ impl Shaped {
         runs: &[Run],
         holes: &[Hole],
     ) -> Typesetter {
-        let text = String::from_utf16(units).expect("no pair of surrogates is split");
+        let text = String::from_utf16_lossy(units);
         let font = fonts.ui_font(self.style.size, self.style.bold);
         typesetter(fonts, &text, units.len(), runs, holes, self.style, &font)
     }
@@ -1267,10 +1295,10 @@ impl Shaped {
         z: usize,
     ) -> Rc<Piece> {
         let (x, y) = self.context(a, z);
-        let units = self.units[x..y].to_vec();
+        let units = self.units.get(x..y).unwrap_or_default().to_vec();
         let (runs, holes) = self.within(x, y);
         let (lead, len) = (a - x, z - a);
-        let key = key_of(&units) ^ lead as u64;
+        let key = key_of(&units) ^ u64::try_from(lead).unwrap_or(u64::MAX);
         // A hole in the context shapes the piece by where it is, not by how wide it is (a displayed formula's indent, which
         // moves with the width, leaves the paragraphs either side as they were).
         let shapes = |h: &Hole| {
@@ -1289,7 +1317,7 @@ impl Shaped {
         let mut paras = Vec::new();
         let mut start = lead;
         while start < lead + len {
-            let n = ts.suggest_line_break(start, 1.0e7).min(lead + len - start);
+            let n = ts.suggest_line_break(start, 1.0e7).max(1).min(lead + len - start);
             paras.push(Para::read(ts.line(start, n), start, start + n));
             start += n;
         }
@@ -1313,6 +1341,7 @@ impl Shaped {
     /// the bands it is broken in ([`Band`]).
     fn breaks_key(&self, at: usize, pc: &Piece, width: f64, bands: &[Band]) -> u64 {
         let z = at + pc.len;
+        let offset = |i: usize| u64::try_from(i.saturating_sub(at)).unwrap_or(u64::MAX);
         let mix = |h: u64, v: u64| blaze_hash::Fnv1a64::from_state(h).word(v).get();
         let mut h = [
             width.to_bits(),
@@ -1322,21 +1351,21 @@ impl Shaped {
         .into_iter()
         .fold(blaze_hash::fnv::FNV64_OFFSET, mix);
         for &(a, b) in self.code.iter().filter(|&&(a, b)| a < z && b > at) {
-            h = mix(mix(h, (a.max(at) - at) as u64), (b.min(z) - at) as u64);
+            h = mix(mix(h, offset(a)), offset(b.min(z)));
         }
         for band in bands.iter().filter(|b| b.lo < z && b.hi > at) {
             h = [
-                (band.lo.max(at) - at) as u64,
-                (band.hi.min(z) - at) as u64,
+                offset(band.lo),
+                offset(band.hi.min(z)),
                 u64::from(band.width.to_bits()),
             ]
             .into_iter()
             .fold(mix(h, 0xb4d), mix);
         }
         let first = self.holes.partition_point(|x| x.start < at);
-        for x in self.holes[first..].iter().take_while(|x| x.start < z) {
+        for x in self.holes.iter().skip(first).take_while(|x| x.start < z) {
             h = [
-                (x.start - at) as u64,
+                offset(x.start),
                 u64::from(x.width.to_bits()),
                 u64::from(x.ascent.to_bits()),
                 u64::from(x.descent.to_bits()),
@@ -1362,14 +1391,15 @@ impl Shaped {
             .runs
             .iter()
             .position(|r| (r.start..r.end).contains(&s))
-            .map_or(self.base, |i| self.faces[i]);
+            .and_then(|i| self.faces.get(i).copied())
+            .unwrap_or(self.base);
         let baseline = top + above + asked.baseline(height);
         (height + above, baseline, baseline - asked.rise)
     }
 
     /// A piece's line as broken before (`l`), `units` further along the text and its top at `top`: its box placed as
     /// [`Shaped::line`] places it.
-    fn placed(&self, l: &Line, units: isize, top: f32) -> Line {
+    fn placed(&self, l: &Line, units: usize, top: f32) -> Line {
         let mut l = l.moved(units);
         l.top = top;
         (l.height, l.baseline, l.mid) = self.frame(l.start, top);
@@ -1386,8 +1416,9 @@ impl Shaped {
             (p.glyphs.clone(), p.width, OnceCell::from(p.set.clone()))
         } else {
             let span = pc.span(p, s, e);
-            if let Some((a, b)) = span.filter(|&(a, b)| pc.trusted(p, s, e, b - a)) {
-                let (glyphs, width) = pc.cut(p, a, b);
+            let cut = span.filter(|&(a, b)| pc.trusted(p, s, e, b - a))
+                .and_then(|(a, b)| pc.cut(p, a, b));
+            if let Some((glyphs, width)) = cut {
                 (glyphs, width, OnceCell::new())
             } else {
                 let set = pc.ts.line(s, e - s);
@@ -1410,7 +1441,7 @@ impl Shaped {
             mid,
             width,
             glyphs,
-            hard_break: pc.units[e - 1] == 10,
+            hard_break: e.checked_sub(1).and_then(|i| pc.units.get(i)) == Some(&10),
             set,
             base,
         };
@@ -1432,7 +1463,7 @@ impl Shaped {
     ) -> Line {
         let len = self.units.len();
         let mut z = end;
-        while z < len && hangs(self.units[z]) && !breaks(self.units[z]) {
+        while self.units.get(z).is_some_and(|&u| hangs(u) && !breaks(u)) {
             z += 1;
         }
         let mut z = (z + 1).min(len);
@@ -1440,9 +1471,9 @@ impl Shaped {
             // From the piece's start: the paragraph's direction is its first strong letter's.
             let (x, y) = self.context(a, z);
             let (runs, holes) = self.within(x, y);
-            let ts = self.typesetter(fonts, &self.units[x..y], &runs, &holes);
+            let ts = self.typesetter(fonts, self.units.get(x..y).unwrap_or_default(), &runs, &holes);
             let from = s - x;
-            let n = ts.suggest_line_break(from, width).min(y - s);
+            let n = ts.suggest_line_break(from, width).max(1).min(y - s);
             let e = s + n;
             if e < y || y == len {
                 let set = ts.line(from, n);
@@ -1460,7 +1491,7 @@ impl Shaped {
                     mid,
                     width: read.width,
                     glyphs: read.glyphs,
-                    hard_break: self.units[e - 1] == 10,
+                    hard_break: e.checked_sub(1).and_then(|i| self.units.get(i)) == Some(&10),
                     set: OnceCell::from(set),
                     base: x,
                 };
@@ -1480,13 +1511,18 @@ impl Piece {
     fn span(&self, p: &Para, s: usize, e: usize) -> Option<(usize, usize)> {
         if !p.ltr
             || e > p.end
-            || (s > p.start && self.units[s..e].contains(&9))
+            || (s > p.start && self.units.get(s..e)?.contains(&9))
             || self.holes.iter().any(|h| (s..e).contains(&h.start))
         {
             return None;
         }
-        let (a, b) = (p.cut[s - p.start], p.cut[e - p.start]);
-        (a != u32::MAX && b != u32::MAX).then_some((a as usize, b as usize))
+        let a = *p.cut.get(s.checked_sub(p.start)?)?;
+        let b = *p.cut.get(e.checked_sub(p.start)?)?;
+        if a > b || b == u32::MAX {
+            return None;
+        }
+        let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b)) else { return None };
+        Some((a, b))
     }
 
     /// Whether the typesetter has shown that it sets a line starting at `s` and one ending at `e` as their paragraph's glyphs cut
@@ -1494,8 +1530,8 @@ impl Piece {
     fn trusted(&self, p: &Para, s: usize, e: usize, glyphs: usize) -> bool {
         (s == p.start || e == p.end || glyphs >= REACH)
             && (s == p.start
-                || self.seams[s].get() & (Seam::STARTS | Seam::STARTS_NOT) == Seam::STARTS)
-            && (e == p.end || self.seams[e].get() & (Seam::ENDS | Seam::ENDS_NOT) == Seam::ENDS)
+                || self.seams.get(s).is_some_and(|v| v.get() & (Seam::STARTS | Seam::STARTS_NOT) == Seam::STARTS))
+            && (e == p.end || self.seams.get(e).is_some_and(|v| v.get() & (Seam::ENDS | Seam::ENDS_NOT) == Seam::ENDS))
     }
 
     /// Remember what line `[s, e)` as the typesetter set it (`read`) shows of its cuts: its paragraph's glyphs `a..b` cut there
@@ -1509,12 +1545,12 @@ impl Piece {
         if !shows_head && !shows_tail {
             return;
         }
-        let (glyphs, width) = self.cut(p, a, b);
+        let Some((glyphs, width)) = self.cut(p, a, b) else { return };
         let key = |g: &Glyph| (g.font, g.id, g.idx, g.x.to_bits(), g.y.to_bits());
         let same = width.to_bits() == read.width.to_bits()
             && glyphs.len() == read.glyphs.len()
             && glyphs.iter().zip(&read.glyphs).all(|(g, h)| key(g) == key(h));
-        let (head, tail) = (&self.seams[s], &self.seams[e]);
+        let (Some(head), Some(tail)) = (self.seams.get(s), self.seams.get(e)) else { return };
         if same {
             if shows_head {
                 head.set(head.get() | Seam::STARTS);
@@ -1538,20 +1574,25 @@ impl Piece {
     }
 
     /// Glyphs `a..b` of paragraph `p` as a line of their own, and the width they take.
-    fn cut(&self, p: &Para, a: usize, b: usize) -> (Vec<Glyph>, f32) {
-        let x0 = p.xs.get(a).copied().unwrap_or(0.0);
-        let glyphs = p.glyphs[a..b]
+    fn cut(&self, p: &Para, a: usize, b: usize) -> Option<(Vec<Glyph>, f32)> {
+        let source = p.glyphs.get(a..b)?;
+        let xs = p.xs.get(a..b)?;
+        let advances = p.adv.get(a..b)?;
+        let x0 = xs.first().copied().unwrap_or(0.0);
+        let glyphs = source
             .iter()
-            .zip(&p.xs[a..b])
-            .map(|(g, &x)| Glyph { x: (x - x0) as f32, ..*g })
+            .zip(xs)
+            .map(|(g, &x)| Glyph { x: to_f32(x - x0), ..*g })
             .collect();
-        let full: f64 = p.adv[a..b].iter().sum();
-        let trailing: f64 = (a..b)
-            .rev()
-            .take_while(|&k| hangs(self.units[p.glyphs[k].idx]))
-            .map(|k| p.adv[k])
-            .sum();
-        (glyphs, (full - trailing) as f32)
+        let full: f64 = advances.iter().sum();
+        let mut trailing = 0.0;
+        for (g, &advance) in source.iter().zip(advances).rev() {
+            if !hangs(*self.units.get(g.idx)?) {
+                break;
+            }
+            trailing += advance;
+        }
+        Some((glyphs, to_f32(full - trailing)))
     }
 }
 
@@ -1590,7 +1631,6 @@ impl Layout {
 
     /// [`Layout::rich`] with room left for each of `holes`: where a hole stands in the text is a no-break space made as wide
     /// as the hole, and a line that holds one is as tall as the hole needs.
-    #[allow(clippy::too_many_arguments)]
     pub fn rich_with(
         fonts: &mut Fonts,
         text: &str,
@@ -1618,17 +1658,16 @@ impl Layout {
         let outer = if max_w > 0.0 { f64::from(max_w) } else { 1.0e7 };
         let len = sh.units.len();
         let mut lines: Vec<Line> = Vec::new();
-        let (mut top, mut start, mut k) = (0.0f32, 0usize, 0usize);
-        while start < len {
+        let (mut top, mut start) = (0.0f32, 0usize);
+        for &(at, ref pc) in &sh.pieces {
             // A line the typesetter ends past its piece moves the next line's start into a later one.
-            while sh.pieces[k].0 + sh.pieces[k].1.len <= start {
-                k += 1;
+            if at + pc.len <= start {
+                continue;
             }
-            let (at, pc) = (sh.pieces[k].0, &*sh.pieces[k].1);
             let key = (start == at).then(|| sh.breaks_key(at, pc, outer, bands));
             if let Some(b) = pc.broken.borrow().as_ref().filter(|b| Some(b.key) == key) {
                 for l in &b.lines {
-                    let l = sh.placed(l, at as isize, top);
+                    let l = sh.placed(l, at, top);
                     top += l.height;
                     lines.push(l);
                 }
@@ -1636,31 +1675,29 @@ impl Layout {
                 continue;
             }
             let base = at - pc.lead;
-            let (first, mut pi, mut crossed) = (lines.len(), 0, false);
-            while start < at + pc.len {
-                let s = start - base;
-                while pc.paras[pi].end <= s {
-                    pi += 1;
+            let (first, mut crossed) = (lines.len(), false);
+            for p in &pc.paras {
+                while start < base + p.end {
+                    let s = start - base;
+                    let width = band_width(bands, start, outer);
+                    let e = if s == p.start && p.full <= width - FITS {
+                        p.end
+                    } else {
+                        (s + pc.ts.suggest_line_break(s, width).max(1)).min(pc.units.len())
+                    };
+                    let l = if e > pc.lead + pc.len {
+                        crossed = true;
+                        sh.across(fonts, at, start, at + pc.len, width, top)
+                    } else {
+                        sh.line(base, pc, p, s, e, top)
+                    };
+                    top += l.height;
+                    start = l.end;
+                    lines.push(l);
                 }
-                let p = &pc.paras[pi];
-                let width = band_width(bands, start, outer);
-                let e = if s == p.start && p.full <= width - FITS {
-                    p.end
-                } else {
-                    (s + pc.ts.suggest_line_break(s, width)).min(pc.units.len())
-                };
-                crossed |= e > pc.lead + pc.len;
-                let l = if e > pc.lead + pc.len {
-                    sh.across(fonts, at, start, at + pc.len, width, top)
-                } else {
-                    sh.line(base, pc, p, s, e, top)
-                };
-                top += l.height;
-                start = l.end;
-                lines.push(l);
             }
             if let Some(key) = key.filter(|_| !crossed) {
-                let lines = lines[first..].iter().map(|l| l.moved(-(at as isize))).collect();
+                let lines = lines.iter().skip(first).map(|l| l.moved(at.wrapping_neg())).collect();
                 *pc.broken.borrow_mut() = Some(Broken { key, lines });
             }
         }
@@ -1757,21 +1794,22 @@ impl Layout {
     /// The typesetter's line for line `li` (none for the empty line after a final newline), made on first use from the
     /// typesetter of the piece it is in.
     fn set_line(&self, li: usize) -> Option<&SetLine> {
-        let l = &self.lines[li];
-        if l.start == l.end {
+        let l = self.lines.get(li)?;
+        if l.start >= l.end {
             return None;
         }
         if let Some(set) = l.set.get() {
             return Some(set);
         }
-        let (at, pc) = &self.shaped.pieces
-            [self.shaped.pieces.partition_point(|(at, _)| *at <= l.start).checked_sub(1)?];
-        Some(&**l.set.get_or_init(|| pc.ts.line(l.start + pc.lead - at, l.end - l.start)))
+        let pieces = &self.shaped.pieces;
+        let i = pieces.partition_point(|(at, _)| *at <= l.start).checked_sub(1)?;
+        let (at, pc) = pieces.get(i)?;
+        let start = l.start.checked_sub(*at)?.checked_add(pc.lead)?;
+        Some(&**l.set.get_or_init(|| pc.ts.line(start, l.end - l.start)))
     }
 
     /// The layout as the typesetter alone sets it, typesetting the text and every line afresh: what [`Layout::wrap`] must match.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn typeset(
         fonts: &mut Fonts,
         text: &str,
@@ -1787,7 +1825,6 @@ impl Layout {
 
     /// [`Layout::typeset`] with `bands`: what [`Layout::wrap_with`] must match.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn typeset_with(
         fonts: &mut Fonts,
         text: &str,
@@ -1862,14 +1899,7 @@ impl Layout {
 
     /// Make room for `h` points under line `li`: the lines after it move down, and the room is the gap between.
     pub fn open_gap(&mut self, li: usize, h: f32) {
-        if li + 1 >= self.lines.len() {
-            self.tail += h;
-            return;
-        }
-        for l in &mut self.lines[li + 1..] {
-            l.top += h;
-            l.baseline += h;
-        }
+        self.open_room_above(li.saturating_add(1), h);
     }
 
     /// Make room for `h` points over line `li`: it and the lines after it move down (the first line too, unlike [`Self::open_gap`]).
@@ -1878,7 +1908,7 @@ impl Layout {
             self.tail += h;
             return;
         }
-        for l in &mut self.lines[li..] {
+        for l in self.lines.iter_mut().skip(li) {
             l.top += h;
             l.baseline += h;
         }
@@ -1894,7 +1924,7 @@ impl Layout {
     pub fn width(&self) -> f32 {
         let slides = self.slides.borrow();
         let reach = |l: &Line| match slides.iter().find(|s| (s.lo..s.hi).contains(&l.start)) {
-            Some(s) => (s.dx + l.width).min(s.clip[1]).max(0.0),
+            Some(Slide { dx, clip: [_, right], .. }) => (*dx + l.width).min(*right).max(0.0),
             None => l.width,
         };
         self.lines.iter().map(reach).fold(0.0, f32::max)
@@ -1929,16 +1959,18 @@ impl Layout {
         self.dx(li) + self.unmoved(li, idx)
     }
 
-    fn unmoved(&self, li: usize, idx: usize) -> f32 {
-        let l = &self.lines[li];
-        if let Some(h) =
-            self.holes.iter().find(|h| h.end == idx && h.start >= l.start && h.start < l.end)
-        {
-            return self.unmoved(li, h.start) + h.width;
+    fn unmoved(&self, li: usize, mut idx: usize) -> f32 {
+        let Some(l) = self.lines.get(li) else { return 0.0 };
+        let mut extra = 0.0;
+        for h in self.holes.iter().rev() {
+            if h.end == idx && h.start >= l.start && h.start < l.end && h.start < idx {
+                extra += h.width;
+                idx = h.start;
+            }
         }
         match self.set_line(li) {
-            Some(set) => set.offset(idx.clamp(l.start, l.end) - l.base) as f32,
-            None => 0.0,
+            Some(set) => to_f32(set.offset(idx.clamp(l.start, l.end).saturating_sub(l.base))) + extra,
+            None => extra,
         }
     }
 
@@ -1949,11 +1981,14 @@ impl Layout {
             return 0;
         }
         let li = self.lines.partition_point(|l| l.top + l.height <= y).min(self.lines.len() - 1);
-        let l = &self.lines[li];
+        let Some(l) = self.lines.get(li) else { return 0 };
         let Some(set) = self.set_line(li) else { return l.start };
         // A slid line answers only where it shows: a point past its cut is at the edge.
-        let x = self.slide(li).map_or(x, |s| x.clamp(s.clip[0], s.clip[1].max(s.clip[0])) - s.dx);
-        let i = set.index_at(f64::from(x)).map_or(l.start, |i| i + l.base);
+        let x = self.slide(li).map_or(x, |s| {
+            let [left, right] = s.clip;
+            x.min(right).max(left) - s.dx
+        });
+        let i = set.index_at(f64::from(x)).map_or(l.start, |i| i.saturating_add(l.base));
         i.clamp(l.start, if l.hard_break { l.end - 1 } else { l.end })
     }
 }
@@ -1966,7 +2001,6 @@ fn optical_rise(font: &Font) -> f32 {
 
 /// The set line `set` as a [`Line`], its baseline and optical middle from `font` ([`Metrics`]).
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn make_line(
     set: Rc<SetLine>,
     font: &Font,
@@ -2015,8 +2049,8 @@ mod wrap_tests {
 
     /// The widths a sidebar's spring passes through a fold, narrowing and then widening.
     fn fold_widths() -> impl Iterator<Item = f32> {
-        let narrowing = (0..60).map(|k| 640.0 - 7.25 * k as f32);
-        let widening = (0..60).map(|k| 212.5 + 7.25 * k as f32);
+        let narrowing = (0u8..60).map(|k| 640.0 - 7.25 * f32::from(k));
+        let widening = (0u8..60).map(|k| 212.5 + 7.25 * f32::from(k));
         narrowing.chain(widening)
     }
 
@@ -2048,7 +2082,7 @@ mod wrap_tests {
         let Some(n) = std::env::var("HARNESS_BENCH_WRAP").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
         let mut fonts = Fonts::default();
         let widths: Vec<f32> = fold_widths().collect();
-        let per_width = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3 / widths.len() as f64;
+        let per_width = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3 / crate::numeric::to_f64(widths.len());
         let t = std::time::Instant::now();
         let shaped: Vec<Rc<Shaped>> =
             (0..n).map(|_| Rc::new(Shaped::new(&mut fonts, PROSE, &BOLD, &[], &[], STYLE, 0.0))).collect();
@@ -2183,10 +2217,10 @@ impl GlyphCache {
     ) -> Option<AtlasGlyph> {
         let key = (font, glyph, scale.to_bits(), sub);
         if let Some(e) = self.map.get(&key) {
-            self.hits += 1;
+            self.hits = self.hits.saturating_add(1);
             return *e;
         }
-        self.misses += 1;
+        self.misses = self.misses.saturating_add(1);
         let e = self.place(
             font::raster_glyph(fonts.font(font)?, glyph, scale, f64::from(sub) / f64::from(SUBPX)),
             upload,
@@ -2201,7 +2235,6 @@ impl GlyphCache {
     /// outline's origin, y down) at `scale` pixels to the em and subpixel step `sub` across, filled or stroked `stroke` ems
     /// wide; `key` names the shape (math.rs `Item::Path`). The entry's `left` and `top` place it from the origin like a
     /// glyph's. Rasterised on first use, like [`GlyphCache::get`].
-    #[allow(clippy::too_many_arguments)]
     pub fn outline(
         &mut self,
         key: u64,
@@ -2216,10 +2249,10 @@ impl GlyphCache {
         // is below SUBPX, a placed glyph's has bit 31 set), the shape, its stroke and whether it is filled all in it.
         let id = (key ^ u64::from(stroke.to_bits()) << 32 ^ 0x7a3d_51c9, u16::MAX, scale.to_bits(), sub | 0x2000_0000 | u32::from(fill) << 28);
         if let Some(e) = self.map.get(&id) {
-            self.hits += 1;
+            self.hits = self.hits.saturating_add(1);
             return *e;
         }
-        self.misses += 1;
+        self.misses = self.misses.saturating_add(1);
         let e = self.place(font::raster_outline(segs, fill, stroke, scale, f64::from(sub) / f64::from(SUBPX)), upload);
         if e.is_some() || !self.full {
             self.map.insert(id, e);
@@ -2240,6 +2273,11 @@ impl GlyphCache {
         if let Some(e) = self.map.get(&key) {
             return *e;
         }
+        let (Ok(width), Ok(height)) = (usize::try_from(w), usize::try_from(h)) else { return None };
+        let pixels = width.checked_mul(height)?;
+        if w == 0 || h == 0 || w > self.size || h > self.size || pixels != alpha.len() {
+            return None;
+        }
         let Some((x, y)) = self.packer.alloc(w, h) else {
             self.full = true;
             return None;
@@ -2254,7 +2292,6 @@ impl GlyphCache {
     /// The atlas entry for `glyph` of `font` drawn scaled `sx` by `sy` pixels a point with its origin at (`tx`, `ty`)
     /// pixels from a cell's bottom-left corner (y up): a glyph constrained into a terminal cell
     /// ([`nerd_rules::Constraint`]). Its `left` and `top` are from that corner.
-    #[allow(clippy::too_many_arguments)]
     pub fn get_placed(
         &mut self,
         fonts: &Fonts,
@@ -2271,25 +2308,22 @@ impl GlyphCache {
             h = (h.rotate_left(13) ^ v.to_bits()).wrapping_mul(0x0100_0000_01b3);
         }
         // Placed glyphs live beside plain ones under a key no plain glyph has (a plain key's last field is below SUBPX).
-        let key = (font ^ 0x5bd1_e995_0000_0000, glyph, (h >> 32) as u32, (h as u32) | 0x8000_0000);
+        let [a, b, c, d, e, f, g, h] = h.to_le_bytes();
+        let high = u32::from_le_bytes([e, f, g, h]);
+        let low = u32::from_le_bytes([a, b, c, d]);
+        let key = (font ^ 0x5bd1_e995_0000_0000, glyph, high, low | 0x8000_0000);
         if let Some(e) = self.map.get(&key) {
             return *e;
         }
         let f = fonts.font(font)?;
         let [bx, by, bw, bh] = f.bounds(glyph);
         let b = if bw <= 0.0 || bh <= 0.0 {
-            font::Bitmap { left: 0, top: 0, w: 0, h: 0, colour: false, rgba: Vec::new() }
+            font::Bitmap::EMPTY
         } else {
-            let colour = f.colour();
-            let x0 = (tx + bx * sx).floor() as i32 - 1;
-            let y0 = (ty + by * sy).floor() as i32 - 1;
-            let x1 = (tx + (bx + bw) * sx).ceil() as i32 + 1;
-            let y1 = (ty + (by + bh) * sy).ceil() as i32 + 1;
-            let (w, hh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            let mut buf = vec![0u8; w * hh * if colour { 4 } else { 1 }];
-            f.draw_placed(glyph, &mut buf, w, hh, x0, y0, sx, sy, tx, ty);
-            let rgba = if colour { buf } else { buf.iter().flat_map(|&c| [c; 4]).collect() };
-            font::Bitmap { left: x0, top: y1, w: w as u32, h: hh as u32, colour, rgba }
+            let bounds = [tx + bx * sx, ty + by * sy, tx + (bx + bw) * sx, ty + (by + bh) * sy];
+            font::Bitmap::raster(bounds, [sx, sy], [tx, ty], self.size, f.colour(), |target| {
+                f.draw(glyph, target)
+            })?
         };
         let e = self.place(b, upload);
         if e.is_some() || !self.full {
@@ -2323,17 +2357,21 @@ mod math_tests {
     /// A bundled KaTeX font loads once and has its letters (and not what it lacks); an outline rasterises into the atlas
     /// solid inside, standing on its origin, and is remembered.
     #[test]
-    fn a_math_font_loads_and_an_outline_rasterises_with_coverage() {
+    fn a_math_font_loads_and_an_outline_rasterises_with_coverage() -> Result<(), &'static str> {
         let mut f = Fonts::default();
-        let id = f.math_font(Katex::MainRegular).expect("the bundled font loads");
+        let id = f.math_font(Katex::MainRegular).ok_or("missing bundled font")?;
         assert!(f.math_glyph(id, 'x').is_some() && f.math_glyph(id, '\u{4e2d}').is_none(), "it has x and has no Han");
         assert_eq!(f.math_font(Katex::MainRegular), Some(id), "loaded once");
         let mut cache = GlyphCache::new(256);
         let square = [PathSeg::Move([0.0, -1.0]), PathSeg::Line([1.0, -1.0]), PathSeg::Line([1.0, 0.0]), PathSeg::Line([0.0, 0.0]), PathSeg::Close];
         let mut got = (0, 0, 0u8);
-        let e = cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, w, h, b| got = (w, h, b.iter().copied().max().unwrap_or(0))).unwrap();
+        let e = cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, w, h, b| got = (w, h, b.iter().copied().max().unwrap_or(0)))
+            .ok_or("missing outline")?;
         assert!(e.w >= 10 && e.h >= 10 && e.top >= 10, "a ten-pixel square standing on its origin: {e:?}");
         assert_eq!(got.2, 255, "solid inside");
-        assert!(cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, _, _, _| panic!("remembered")).is_some());
+        let mut uploaded_again = false;
+        assert!(cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, _, _, _| uploaded_again = true).is_some());
+        assert!(!uploaded_again, "remembered outline should not upload again");
+        Ok(())
     }
 }

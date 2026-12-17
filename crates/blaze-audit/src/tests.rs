@@ -1,22 +1,30 @@
 //! The audit's tests, on fixtures written here: no network, no database fetched.
 
-use std::alloc::Global;
-use std::collections::BTreeMap;
+use alloc::alloc::Global;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use blaze_fetch::{Algo, Digest};
 use blaze_semver::{Limits, Op};
 use blaze_sim::{Config, Tape};
 
-use crate::advisory::{Advisory, AdvisoryRefused, Database, MOST_ADVISORY_BYTES};
-use crate::audit::{DatabaseInput, Index, Input, audit, verify_database};
+use crate::advisory::{Advisory, AdvisoryRefused, Database, MOST_ADVISORIES, MOST_ADVISORY_BYTES, MOST_DATABASE_BYTES};
+use crate::audit::{DatabaseInput, Index, Input, verify_database};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, testing::heap};
+use crate::report::Report;
 use blaze_manifest::lock::Lock;
 use crate::date::Date;
 use crate::fetch::{Effect, Event, Fetch, Refused};
 use crate::pins::{DatabasePin, GitPin, SourcePins};
 use crate::policy::{Settings, Severity};
-use crate::source::{OutsidePath, PinRefused, Trees, check, require_git};
-use crate::tree::{Kind, TreeFile, TreeRefused, digest};
-use crate::version::{admits, affected, fix};
+use crate::source::{OutsidePath, PinRefused, Pinned, Trees, require_git};
+use crate::tree::{Kind, TreeFile, TreeRefused, digest, escapes};
+use crate::version::{admits, affected, fix, within};
+use crate::yanked::{Yanked, yanked};
 use crate::{STALE_ACCEPTANCE, UNMAINTAINED, VULNERABLE, WEAK_SOURCE_PIN, YANKED};
 
 type Version = blaze_semver::Version<Global>;
@@ -166,7 +174,7 @@ fn the_oracle_catches_a_caret_that_keeps_only_the_major() {
     'search: for minor in 0..=MOST_PART {
         for patch in 0..=MOST_PART {
             let c = Cmp { op: "^", parts: vec![0, minor, patch] };
-            let parsed = req(std::slice::from_ref(&c));
+            let parsed = req(core::slice::from_ref(&c));
             for v in [(0, minor + 1, 0), (0, minor, patch + 1), (0, 0, patch)] {
                 let version = Version::new(v.0, v.1, v.2);
                 let planted = parsed.comparators.iter().all(|it| planted_admits(it, &version));
@@ -185,6 +193,47 @@ fn a_pre_release_after_the_fix_has_the_fix() {
     let patched = [version_req(">= 1.2.3")];
     assert!(!affected(&patched, &[], &version("1.3.0-rc.1")));
     assert!(affected(&patched, &[], &version("1.2.3-rc.1")));
+}
+
+#[test]
+fn build_metadata_does_not_change_advisory_precedence() {
+    let locked = version("1.2.3+local.7");
+    assert!(affected(&[version_req("> 1.2.3")], &[], &locked));
+    for range in ["= 1.2.3", "<= 1.2.3", ">= 1.2.3"] {
+        assert!(within(&version_req(range), &locked), "{range}");
+    }
+    let patched = [version_req(">= 1.2.3"), version_req(">= 1.2.4")];
+    assert_eq!(fix(&patched, &locked), Some((version("1.2.4"), true)));
+}
+
+#[test]
+fn less_than_a_release_excludes_its_pre_releases() {
+    for (range, excluded) in [("< 2", "2.0.0-alpha.1"), ("< 1.2", "1.2.0-rc.1"), ("< 1.2.3", "1.2.3-rc.1")] {
+        assert!(!within(&version_req(range), &version(excluded)), "{range}");
+        assert!(within(&version_req(range), &version("1.1.9")), "{range}");
+    }
+    assert!(within(&version_req("< 1.2.3-rc.1"), &version("1.2.3-beta")));
+}
+
+#[test]
+fn bounds_carry_across_maximum_parts_without_wrapping() {
+    let m = u64::MAX;
+    let last = Version::new(m, m, m);
+    for range in [format!("> {m}"), format!("> {m}.{m}")] {
+        let req = version_req(&range);
+        assert!(!within(&req, &last));
+        assert!(!within(&req, &version("0.0.0-0")));
+        assert_eq!(fix(&[req], &version("1.0.0")), None);
+    }
+    for range in [format!("^{m}"), format!("~{m}.{m}"), format!("{m}.*"), format!("<= {m}.{m}")] {
+        assert!(within(&version_req(&range), &last), "{range}");
+    }
+    let next = version("2.0.0-0");
+    assert!(within(&version_req(&format!("> 1.{m}")), &next));
+    assert!(!within(&version_req(&format!("~1.{m}")), &next));
+    let patch = version_req(&format!("^0.0.{m}"));
+    assert!(within(&patch, &Version::new(0, 0, m)));
+    assert!(!within(&patch, &version("0.1.0-0")));
 }
 
 #[test]
@@ -239,25 +288,35 @@ patched = []
 Its author archived it.
 "#;
 
+fn read_advisory(file: &str, bytes: &[u8]) -> Result<Guarded<Advisory>, AdvisoryRefused> {
+    let item = with alloc = heap().alloc() { Advisory::parse(file, bytes)? };
+    Ok(guarded(item))
+}
+
+fn read_database(files: &[(&str, &[u8])]) -> Result<Guarded<Database>, AdvisoryRefused> {
+    let db = with alloc = heap().alloc() { Database::parse(files)? };
+    Ok(guarded(db))
+}
+
 #[test]
 fn an_advisory_reads_back_what_it_renders() {
-    let read = Advisory::parse("crates/foo/RUSTSEC-2026-0101.md", ADVISORY.as_bytes()).unwrap();
+    let read = read_advisory("crates/foo/RUSTSEC-2026-0101.md", ADVISORY.as_bytes()).unwrap();
     assert_eq!(read.title, "Out-of-bounds write in `foo::parse`");
     assert_eq!(read.functions.len(), 1);
     assert_eq!(read.patched, [">= 1.2.4"]);
     let rendered = read.render();
-    let again = Advisory::parse("crates/foo/RUSTSEC-2026-0101.md", rendered.as_bytes()).unwrap();
-    assert_eq!(again, read);
+    let again = read_advisory("crates/foo/RUSTSEC-2026-0101.md", rendered.as_bytes()).unwrap();
+    assert_eq!(*again, *read);
     assert_eq!(again.render(), rendered, "a render is a fixed point");
 
-    let informational = Advisory::parse("crates/bar/RUSTSEC-2025-0007.md", UNMAINTAINED_ADVISORY.as_bytes()).unwrap();
-    let again = Advisory::parse("crates/bar/RUSTSEC-2025-0007.md", informational.render().as_bytes()).unwrap();
-    assert_eq!(again, informational);
+    let informational = read_advisory("crates/bar/RUSTSEC-2025-0007.md", UNMAINTAINED_ADVISORY.as_bytes()).unwrap();
+    let again = read_advisory("crates/bar/RUSTSEC-2025-0007.md", informational.render().as_bytes()).unwrap();
+    assert_eq!(*again, *informational);
 }
 
 fn refused(file: &str, text: &str) -> String {
-    match Advisory::parse(file, text.as_bytes()) {
-        Ok(it) => panic!("`{file}` was read: {it:?}"),
+    match read_advisory(file, text.as_bytes()) {
+        Ok(it) => panic!("`{file}` was read: {:?}", *it),
         Err(why) => why.to_string(),
     }
 }
@@ -284,11 +343,113 @@ fn a_malformed_advisory_is_refused_by_name() {
 }
 
 #[test]
+fn advisory_requires_complete_fields_and_a_nonempty_heading() {
+    let file = "crates/foo/RUSTSEC-2026-0101.md";
+    let (front, _) = ADVISORY.split_once("# Out-of-bounds").unwrap();
+    for partial in [b"".as_slice(), b"\xff", b"```toml\n[advisory]", front.as_bytes()] {
+        assert!(matches!(read_advisory(file, partial), Err(AdvisoryRefused::Bad { .. })));
+    }
+    for invalid in [
+        format!("{front}#  \t\nbody"),
+        format!("{front}# title\0tail"),
+        ADVISORY.replace("[versions]", "[versions"),
+        ADVISORY.replace("id = \"RUSTSEC-2026-0101\"", ""),
+        ADVISORY.replace("package = \"foo\"", ""),
+        ADVISORY.replace("date = \"2026-10-01\"", ""),
+        ADVISORY.replace("RUSTSEC-2026-0101", "RUSTSEC-2026-0é1"),
+        ADVISORY.replace("2026-10-01", "1900-02-29"),
+        ADVISORY.replace("[advisory]", "[advisory]\nwithdrawn = '2026-09-30'"),
+        ADVISORY.replace("[advisory]", "[advisory]\npackage = 'foo'"),
+        ADVISORY.replace("[\"linux\"]", &format!("{}0{}", "[".repeat(256), "]".repeat(256))),
+    ] {
+        assert!(refused(file, &invalid).contains(file));
+    }
+}
+
+#[test]
+fn advisory_validates_every_range_before_indexing() {
+    let file = "crates/foo/RUSTSEC-2026-0101.md";
+    for invalid in ["", "=>1", ">=18446744073709551616", ">=2, <1", ">1.2.3, <=1.2.3"] {
+        for (old, field) in [
+            (">= 1.2.4", "versions.patched"),
+            ("< 1.0.0", "versions.unaffected"),
+            ("< 1.2.4", "affected.functions.foo::parse"),
+        ] {
+            let said = refused(file, &ADVISORY.replace(old, invalid));
+            assert!(said.contains(field), "{said}");
+        }
+    }
+    let all = ADVISORY.replace(">= 1.2.4", "*");
+    assert!(read_advisory(file, all.as_bytes()).is_ok());
+}
+
+#[test]
+fn large_function_table_keeps_each_paths_ranges() {
+    let functions = (1..=1024).rev().map(|n| format!("\"foo::f{n:04}\" = [\"={n}.0.0\"]"))
+        .collect::<Vec<_>>().join(", ");
+    let text = ADVISORY.replace("\"foo::parse\" = [\"< 1.2.4\"]", &functions);
+    let advisory = read_advisory("crates/foo/RUSTSEC-2026-0101.md", text.as_bytes()).unwrap();
+    assert_eq!(advisory.functions.len(), 1024);
+    for (n, (path, ranges)) in (1..).zip(advisory.functions.iter()) {
+        assert_eq!(path, &format!("foo::f{n:04}"));
+        assert_eq!(ranges.as_slice(), &[format!("={n}.0.0")]);
+    }
+}
+
+#[test]
+fn database_indexes_many_ids_and_refuses_duplicate_paths_before_decoding() {
+    let rows: Vec<_> = (1..=1024).rev().map(|n| {
+        let id = format!("RUSTSEC-2026-{n:04}");
+        let file = format!("crates/foo/{id}.md");
+        let text = format!("```toml\n[advisory]\nid='{id}'\npackage='foo'\ndate='2026-01-01'\n[versions]\n```\n# Title");
+        (file, text)
+    }).collect();
+    let mut files: Vec<_> = rows.iter().map(|(file, text)| (file.as_str(), text.as_bytes())).collect();
+    let db = read_database(&files).unwrap();
+    let found = db.of("FOO");
+    assert_eq!(found.len(), 1024);
+    assert!(found.iter().zip(found.iter().skip(1)).all(|(a, b)| a.id < b.id));
+    assert!(db.of("other").is_empty());
+    files.push(("crates/foo/RUSTSEC-2026-0512.md", b"truncated"));
+    assert!(matches!(read_database(&files), Err(AdvisoryRefused::Bad { why, .. }) if why.contains("more than once")));
+    let many = vec![("crates/foo/a.md", b"".as_slice()); MOST_ADVISORIES + 1];
+    assert!(matches!(read_database(&many), Err(AdvisoryRefused::TooMany { .. })));
+}
+
+#[test]
+fn withdrawn_advisories_still_reserve_their_ids() {
+    let foo = "crates/foo/RUSTSEC-2026-0101.md";
+    let bar = "crates/bar/RUSTSEC-2026-0101.md";
+    let withdrawn = ADVISORY.replace("[advisory]", "[advisory]\nwithdrawn = \"2026-10-02\"");
+    let other = withdrawn.replace("foo", "bar");
+    let active = ADVISORY.replace("foo", "bar");
+    let duplicate = read_database(&[(bar, active.as_bytes()), (foo, ADVISORY.as_bytes())]);
+    assert!(matches!(duplicate, Err(AdvisoryRefused::Bad { why, .. }) if why.contains("RUSTSEC-2026-0101")));
+    let db = read_database(&[(bar, other.as_bytes())]).unwrap();
+    assert!(db.advisories.is_empty());
+    assert_eq!(db.withdrawn, ["RUSTSEC-2026-0101"]);
+    for first in [ADVISORY, withdrawn.as_str()] {
+        let result = read_database(&[(foo, first.as_bytes()), (bar, other.as_bytes())]);
+        assert!(matches!(result, Err(AdvisoryRefused::Bad { why, .. }) if why.contains("RUSTSEC-2026-0101")));
+    }
+}
+
+#[test]
+fn database_size_is_checked_before_parsing_files() {
+    let block = vec![0u8; MOST_ADVISORY_BYTES];
+    let files = vec![("crates/foo/test.md", block.as_slice()); MOST_DATABASE_BYTES / block.len() + 1];
+    assert!(matches!(
+        read_database(&files),
+        Err(AdvisoryRefused::DatabaseTooBig { bytes }) if bytes == files.len() * block.len()
+    ));
+}
+
+#[test]
 fn an_oversized_advisory_is_refused_before_it_is_read() {
     let mut text = ADVISORY.to_owned();
     text.push_str(&"x".repeat(MOST_ADVISORY_BYTES));
-    let said = Advisory::parse("crates/foo/RUSTSEC-2026-0101.md", text.as_bytes());
-    assert!(matches!(&said, Err(AdvisoryRefused::TooBig { file, .. }) if file == "crates/foo/RUSTSEC-2026-0101.md"), "{said:?}");
+    let said = read_advisory("crates/foo/RUSTSEC-2026-0101.md", text.as_bytes());
+    assert!(matches!(&said, Err(AdvisoryRefused::TooBig { file, .. }) if file == "crates/foo/RUSTSEC-2026-0101.md"), "{:?}", said.as_ref().err());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -324,8 +485,8 @@ fn lock_of(order: &[usize]) -> Lock<'static> {
     read_lock(&text)
 }
 
-fn database() -> Database {
-    Database::parse(&[
+fn database() -> Guarded<Database> {
+    read_database(&[
         ("crates/foo/RUSTSEC-2026-0101.md", ADVISORY.as_bytes()),
         ("crates/bar/RUSTSEC-2025-0007.md", UNMAINTAINED_ADVISORY.as_bytes()),
         ("README.md", b"not an advisory"),
@@ -350,9 +511,15 @@ fn fork_on_disk(tree: Result<Option<Digest>, String>) -> Fixed {
     Fixed(BTreeMap::from([((FORK.to_owned(), COMMIT.to_owned()), tree)]))
 }
 
-fn pinned_fork(tree: Digest) -> SourcePins {
-    let mut pins = SourcePins::default();
-    pins.set_git(GitPin { url: FORK.to_owned(), commit: COMMIT.to_owned(), tree });
+type Guarded<T> = LinearGuard<T, fn(T)>;
+
+fn guarded<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T) -> Guarded<T> {
+    LinearGuard::new(value, |it: T| it.drop_with(heap().alloc()))
+}
+
+fn pinned_fork(tree: Digest) -> Guarded<SourcePins> {
+    let mut pins = guarded(SourcePins::default());
+    with alloc = heap().alloc() { pins.set_git(GitPin { url: FORK.to_owned(), commit: COMMIT.to_owned(), tree }).expect("insert pin"); }
     pins.advisories = Some(DatabasePin { from: None, tree: tree_of("db") });
     pins
 }
@@ -360,24 +527,29 @@ fn pinned_fork(tree: Digest) -> SourcePins {
 struct NoYanks;
 
 impl Index for NoYanks {
-    fn file(&mut self, _: &str, package: &str) -> Option<Vec<u8, Global>> {
-        let mut out = Vec::new_in(Global);
+    fn file(&mut self, _: &str, package: &str, out: &mut CapVec<u8>) -> bool using alloc: Alloc<'_> {
+        assert!(out.is_empty());
         let line = match package {
             "foo" => "{\"name\":\"foo\",\"vers\":\"1.2.0\",\"yanked\":false}\n",
             "bar" => "{\"name\":\"bar\",\"vers\":\"0.3.1\",\"yanked\":true}\n",
-            _ => return None,
+            _ => return false,
         };
         out.extend_from_slice(line.as_bytes());
-        Some(out)
+        true
     }
 }
 
-fn settings(accept: &str) -> Settings {
+fn settings(accept: &str) -> Guarded<Settings> {
     let table = toml_value(&format!("accept = [{accept}]\n"));
-    Settings::parse(Some(&table)).unwrap()
+    guarded(with alloc = heap().alloc() { Settings::parse(Some(&table)).unwrap() })
 }
 
-fn report_on(order: &[usize], settings: &Settings, today: &str) -> crate::report::Report {
+fn audit(input: Input<'_>) -> Guarded<Report> {
+    let report = with alloc = heap().alloc() { crate::audit(input) };
+    guarded(report)
+}
+
+fn report_on(order: &[usize], settings: &Settings, today: &str) -> Guarded<Report> {
     let lock = lock_of(order);
     let database = database();
     let pins = pinned_fork(tree_of("fork"));
@@ -398,8 +570,109 @@ fn report_on(order: &[usize], settings: &Settings, today: &str) -> crate::report
 }
 
 #[test]
+fn a_dangling_public_lock_id_is_reported_without_losing_valid_chains() {
+    let mut lock = lock_of(&[0, 1, 2, 3, 4]);
+    lock.packages[0].deps.push(blaze_manifest::lock::LockId(u32::MAX));
+    let report = audit(Input {
+        lock: &lock,
+        members: &[],
+        outside: &[],
+        pins: &guarded(SourcePins::default()),
+        settings: &guarded(Settings::default()),
+        database: DatabaseInput::Unset("offline".to_owned()),
+        trees: &mut fork_on_disk(Ok(None)),
+        index: None,
+        today: Date::from_unix_days(0),
+    });
+    assert!(report.not_checked.iter().any(|it| it.contains("absent lock package")));
+    assert!(report.findings.iter().any(|it| it.package == "forked" && it.chain.len() == 2));
+}
+
+#[test]
+fn advisory_scope_agrees_with_the_fetch_plan() {
+    let db = database();
+    for (source, advised) in [
+        ("registry+https://index.crates.io/", true),
+        ("sparse+https://index.crates.io", true),
+        ("registry+https://github.com/rust-lang/crates.io-index/", true),
+        ("sparse+https://index.crates.io.example/", false),
+    ] {
+        let lock = read_lock(&format!(
+            "[[package]]\nname='foo'\nversion='1.2.0+local'\nsource='{source}'\nchecksum='{SUM}'\n"
+        ));
+        let report = audit(Input {
+            lock: &lock,
+            members: &[],
+            outside: &[],
+            pins: &pinned_fork(tree_of("fork")),
+            settings: &guarded(Settings::default()),
+            database: DatabaseInput::Read { path: "db".to_owned(), tree: tree_of("db"), database: &db },
+            trees: &mut fork_on_disk(Ok(None)),
+            index: None,
+            today: Date::parse("2026-11-13").unwrap(),
+        });
+        assert_eq!(report.findings.iter().any(|it| it.rule == VULNERABLE), advised, "{source}");
+    }
+}
+
+#[test]
+fn registry_checksum_conflicts_and_yanks_are_independent() {
+    struct IndexRows;
+    impl Index for IndexRows {
+        fn file(&mut self, _: &str, _: &str, out: &mut CapVec<u8>) -> bool using alloc: Alloc<'_> {
+            out.extend_from_slice(format!(
+                r#"{{"name":"foo","vers":"1.2.0+a","cksum":"{SUM}","yanked":true}}
+{{"name":"foo","vers":"1.2.0+b","cksum":"{}"}}
+{{"name":"foo","vers":"1.2.0+c","cksum":null,"yanked":true}}"#, "A".repeat(64)
+            ).as_bytes());
+            true
+        }
+    }
+    for (build, conflict) in [("a", true), ("b", false), ("c", true)] {
+        let lock = read_lock(&format!(
+            "[[package]]\nname='foo'\nversion='1.2.0+{build}'\nsource='sparse+https://index.crates.io/'\nchecksum='{}'\n",
+            "a".repeat(64)
+        ));
+        let report = audit(Input {
+            lock: &lock, members: &[], outside: &[], pins: &guarded(SourcePins::default()), settings: &guarded(Settings::default()),
+            database: DatabaseInput::Unset("fixture".to_owned()), trees: &mut fork_on_disk(Ok(None)),
+            index: Some(&mut IndexRows), today: Date::parse("2026-11-13").unwrap(),
+        });
+        assert_eq!(report.findings.iter().any(|it| it.rule == WEAK_SOURCE_PIN), conflict);
+        assert_eq!(report.findings.iter().any(|it| it.rule == YANKED), conflict);
+    }
+}
+
+#[test]
+fn malformed_index_rows_never_clear_the_locked_version() {
+    let locked = version("1.2.3");
+    for row in [
+        r#"{"name":"foo","vers":"1.2.3""#,
+        r#"{"vers":"1.2.3"}"#,
+        r#"{"name":"foo","vers":"1.2.3","yanked":"false"}"#,
+        r#"{"name":"foo","vers":"1.2.3","yanked":true,"yanked":false}"#,
+        r#"{"name":"foo","vers":"18446744073709551616.2.3"}"#,
+        r#"{"name":"foo","vers":"1.2.3-01"}"#,
+        r#"{"name":"foo","vers":"1.2.3+bad..build"}"#,
+    ] {
+        assert!(matches!(yanked("foo", &locked, row.as_bytes()), Yanked::NotChecked(why) if why.contains("line 1")));
+    }
+}
+
+#[test]
+fn an_invalid_index_version_invalidates_even_a_matching_line() {
+    let valid = r#"{"name":"foo","vers":"1.2.3","yanked":false}"#;
+    let bad = r#"{"name":"foo","vers":"broken","yanked":false}"#;
+    let locked = version("1.2.3");
+    assert_eq!(yanked("foo", &locked, valid.as_bytes()), Yanked::No);
+    for lines in [format!("{valid}\n{bad}"), format!("{bad}\n{valid}")] {
+        assert!(matches!(yanked("foo", &locked, lines.as_bytes()), Yanked::NotChecked(why) if why.contains("line")));
+    }
+}
+
+#[test]
 fn a_workspace_reports_each_package_once_with_its_chain_and_fix() {
-    let report = report_on(&[0, 1, 2, 3, 4], &Settings::default(), "2026-11-13");
+    let report = report_on(&[0, 1, 2, 3, 4], &guarded(Settings::default()), "2026-11-13");
     let foo = report.findings.iter().find(|it| it.rule == VULNERABLE).unwrap();
     assert_eq!(foo.package, "foo");
     assert_eq!(foo.advisory.as_deref(), Some("RUSTSEC-2026-0101"));
@@ -458,7 +731,9 @@ fn an_acceptance_that_matches_nothing_is_stale() {
 fn an_acceptance_needs_a_reason_and_an_expiry() {
     let parse = |accept: &str| {
         let table = toml_value(&format!("accept = [{accept}]\n"));
-        Settings::parse(Some(&table)).map_err(|it| it.to_string())
+        with alloc = heap().alloc() {
+            Settings::parse(Some(&table)).map(|it| it.drop_with(heap().alloc())).map_err(|it| it.to_string())
+        }
     };
     let said = parse("{ id = \"RUSTSEC-2026-0101\", reason = \" \", until = \"2027-01-01\" }").unwrap_err();
     assert!(said.contains("empty reason"), "{said}");
@@ -471,13 +746,71 @@ fn an_acceptance_needs_a_reason_and_an_expiry() {
 // ---------------------------------------------------------------------------------------
 // Source pins.
 
-fn sources(pins: &SourcePins, trees: &mut Fixed) -> (Vec<PinRefused, Global>, Vec<crate::source::Pinned, Global>) {
-    check(&lock_of(&[0, 1, 2, 3, 4]), &[], pins, &Settings::default(), trees)
+type SourceResults = (CapVec<PinRefused>, CapVec<Pinned>);
+
+fn check(
+    lock: &Lock<'_>,
+    outside: &[OutsidePath],
+    pins: &SourcePins,
+    settings: &Settings,
+    trees: &mut dyn Trees,
+) -> Guarded<SourceResults> {
+    let results = with alloc = heap().alloc() {
+        crate::source::check(lock, outside, pins, settings, trees)
+    };
+    guarded(results)
+}
+
+fn sources(pins: &SourcePins, trees: &mut Fixed) -> Guarded<SourceResults> {
+    check(&lock_of(&[0, 1, 2, 3, 4]), &[], pins, &guarded(Settings::default()), trees)
+}
+
+#[test]
+fn source_findings_bind_versions_only_to_matching_lock_sources() {
+    let blocks = blocks();
+    let registry = blocks[3].replace(&format!("checksum = \"{SUM}\""), "");
+    let lock = read_lock(&format!("version = 4\n{registry}{}", blocks[4]));
+    let report = audit(Input {
+        lock: &lock,
+        members: &[],
+        outside: &[OutsidePath { package: "foo".to_owned(), path: "/local/foo".to_owned() }],
+        pins: &guarded(SourcePins::default()),
+        settings: &guarded(Settings::default()),
+        database: DatabaseInput::Unset("fixture".to_owned()),
+        trees: &mut fork_on_disk(Ok(None)),
+        index: None,
+        today: Date::parse("2026-11-13").unwrap(),
+    });
+    for (rule, package, version) in [
+        (WEAK_SOURCE_PIN, "forked", "0.2.0"),
+        (WEAK_SOURCE_PIN, "foo", "1.2.0"),
+        (crate::UNPINNED_PATH, "foo", ""),
+    ] {
+        assert!(report.findings.iter().any(|it| it.rule == rule && it.package == package && it.version == version));
+    }
+}
+
+#[test]
+fn digest_equality_covers_the_algorithm_and_every_byte() {
+    let zeros = [0; 64];
+    for algo in Algo::ALL {
+        let digest = Digest::new(algo, &zeros[..algo.len()]).unwrap();
+        assert!(crate::ct_eq_digest(&digest, &digest));
+        for i in 0..algo.len() {
+            let mut changed = zeros;
+            changed[i] = 1;
+            let other = Digest::new(algo, &changed[..algo.len()]).unwrap();
+            assert!(!crate::ct_eq_digest(&digest, &other), "{algo:?} byte {i}");
+        }
+    }
+    let blake = Digest::new(Algo::Blake3, &zeros[..32]).unwrap();
+    let sha = Digest::new(Algo::Sha256, &zeros[..32]).unwrap();
+    assert!(!crate::ct_eq_digest(&blake, &sha));
 }
 
 #[test]
 fn a_git_source_without_its_tree_pinned_is_refused() {
-    let (refused, _) = sources(&SourcePins::default(), &mut fork_on_disk(Ok(Some(tree_of("fork")))));
+    let (refused, _) = &*sources(&guarded(SourcePins::default()), &mut fork_on_disk(Ok(Some(tree_of("fork")))));
     assert_eq!(refused.len(), 1);
     let said = refused[0].to_string();
     assert!(matches!(refused[0], PinRefused::Missing { .. }));
@@ -488,16 +821,81 @@ fn a_git_source_without_its_tree_pinned_is_refused() {
 
 #[test]
 fn a_git_tree_that_is_not_its_pin_is_refused_naming_both() {
-    let (refused, _) = sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Ok(Some(tree_of("another")))));
+    let (refused, _) = &*sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Ok(Some(tree_of("another")))));
     let said = refused[0].to_string();
     assert!(said.contains(&tree_of("fork").to_string()) && said.contains(&tree_of("another").to_string()), "{said}");
 }
 
 #[test]
 fn a_git_tree_that_is_its_pin_is_accepted() {
-    let (refused, passed) = sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Ok(Some(tree_of("fork")))));
-    assert_eq!(refused, []);
+    let (refused, passed) = &*sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Ok(Some(tree_of("fork")))));
+    assert!(refused.is_empty());
     assert!(matches!(&passed[..], [crate::source::Pinned::Git { verified: true, .. }]));
+}
+
+#[test]
+fn symlinks_must_stay_inside_the_hashed_tree_at_every_step() {
+    for target in ["", "a\0b", "/abs", "a\\b", "C:rel", ".GiT/../file", "a/../.cargo-ok", ".blaze-ok/../file"] {
+        assert!(escapes("link", target), "{target:?}");
+    }
+    assert!(escapes("/dir/link", "file"));
+    assert!(escapes("dir/C:link", "file"));
+    assert!(!escapes("dir/name:link", "file"));
+    assert!(escapes("dir/../link", "file"));
+    assert!(escapes("dir//./link", "../../file"));
+    assert!(escapes("dir/link", "../.cargo-ok"));
+    assert!(!escapes("dir/link", ".cargo-ok"));
+    assert!(!escapes("dir//./link", "../file"));
+    let invalid = TreeFile { path: "link", kind: Kind::Link, bytes: b"\xff" };
+    assert!(matches!(digest(&[invalid], Algo::Blake3), Err(TreeRefused::Escapes { .. })));
+}
+
+#[test]
+fn link_components_expand_before_the_rest_of_the_target() {
+    let up = TreeFile { path: "dir/up", kind: Kind::Link, bytes: b".." };
+    for target in ["dir/up/../file", "dir/up/.cargo-ok", "dir/up/alias"] {
+        assert!(!escapes("alias", target));
+        let alias = TreeFile { path: "alias", kind: Kind::Link, bytes: target.as_bytes() };
+        assert!(matches!(digest(&[alias, up], Algo::Blake3), Err(TreeRefused::Escapes { .. })), "{target}");
+    }
+    let safe = TreeFile { path: "alias", kind: Kind::Link, bytes: b"dir/up/file" };
+    assert!(digest(&[up, safe], Algo::Blake3).is_ok());
+    let deep = TreeFile { path: "d", kind: Kind::Link, bytes: b"x/y" };
+    let back_in = TreeFile { path: "alias", kind: Kind::Link, bytes: b"d/../../file" };
+    assert!(digest(&[deep, back_in], Algo::Blake3).is_ok());
+}
+
+#[test]
+fn tree_paths_and_link_expansions_are_bounded() {
+    assert!(escapes("link", "./link"));
+    assert!(escapes("dir//./link", "link"));
+    let cycle = [
+        TreeFile { path: "one", kind: Kind::Link, bytes: b"two" },
+        TreeFile { path: "two", kind: Kind::Link, bytes: b"one" },
+    ];
+    assert!(matches!(digest(&cycle, Algo::Blake3), Err(TreeRefused::Escapes { .. })));
+    let repeat = [
+        TreeFile { path: "here", kind: Kind::Link, bytes: b"." },
+        TreeFile { path: "alias", kind: Kind::Link, bytes: b"here/here/file" },
+    ];
+    assert!(digest(&repeat, Algo::Blake3).is_ok());
+    let deep = format!("{}leaf", "d/".repeat(256));
+    let long = "x".repeat(crate::tree::MOST_PATH_BYTES + 1);
+    for path in [deep.as_str(), long.as_str()] {
+        let file = TreeFile { path, kind: Kind::File, bytes: b"" };
+        assert!(matches!(digest(&[file], Algo::Blake3), Err(TreeRefused::Listing(_))));
+        assert!(escapes("link", path));
+    }
+}
+
+#[test]
+fn symlink_resolution_allows_forty_hops() {
+    let paths: Vec<String> = (0..=41).map(|i| format!("link{i}")).collect();
+    let links: Vec<TreeFile<'_>> = paths.windows(2)
+        .map(|pair| TreeFile { path: pair[0].as_str(), kind: Kind::Link, bytes: pair[1].as_bytes() })
+        .collect();
+    assert!(digest(&links[1..], Algo::Blake3).is_ok());
+    assert!(matches!(digest(&links, Algo::Blake3), Err(TreeRefused::Escapes { .. })));
 }
 
 #[test]
@@ -518,15 +916,93 @@ fn a_tree_whose_symlink_escapes_is_refused() {
     assert_eq!(with_marks, digest(&inside[..2], Algo::Blake3).unwrap(), "a .git and a fetcher's mark are not hashed");
 
     let why = digest(&files, Algo::Blake3).unwrap_err().to_string();
-    let (refused, _) = sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Err(why)));
+    let (refused, _) = &*sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Err(why)));
     assert!(matches!(&refused[0], PinRefused::Tree { why, .. } if why.contains("outside the tree")), "{refused:?}");
+}
+
+#[test]
+fn git_pins_distinguish_whole_ids_even_with_the_same_sha1_prefix() {
+    let long = format!("{COMMIT}{}", "ab".repeat(12));
+    let mut pins = pinned_fork(tree_of("fork"));
+    with alloc = heap().alloc() { pins.set_git(GitPin { url: FORK.to_owned(), commit: long.clone(), tree: tree_of("other") }).expect("insert pin"); }
+    for (commit, tree) in [(COMMIT, tree_of("fork")), (long.as_str(), tree_of("other"))] {
+        assert_eq!(require_git(&pins, "forked", FORK, commit), Ok(&tree));
+        let lock = read_lock(&format!("version = 4\n{}", blocks()[4].replace(COMMIT, commit)));
+        let mut trees = Fixed(BTreeMap::from([((FORK.to_owned(), commit.to_owned()), Ok(Some(tree)))]));
+        let (refused, passed) = &*check(&lock, &[], &pins, &guarded(Settings::default()), &mut trees);
+        assert!(refused.is_empty());
+        assert!(matches!(&passed[..], [crate::source::Pinned::Git { verified: true, .. }]));
+    }
 }
 
 #[test]
 fn a_commit_that_is_not_whole_is_no_pin() {
     let pins = pinned_fork(tree_of("fork"));
-    assert!(matches!(require_git(&pins, "forked", FORK, "575ed6b"), Err(PinRefused::NoCommit { .. })));
-    assert_eq!(require_git(&pins, "forked", FORK, COMMIT), Ok(&tree_of("fork")));
+    let tree = tree_of("fork");
+    for commit in [
+        String::new(), "575ed6b".to_owned(), "a".repeat(39), "a".repeat(41), "a".repeat(63), "a".repeat(65),
+        "A".repeat(40), "B".repeat(64), "g".repeat(40), format!("{}#", "a".repeat(63)),
+    ] {
+        assert!(matches!(require_git(&pins, "forked", FORK, &commit), Err(PinRefused::NoCommit { .. })));
+        assert!(matches!(crate::source::verify_git(&tree, &tree, "forked", FORK, &commit), Err(PinRefused::NoCommit { .. })));
+        let mut fetch = Fetch::new(FORK, "main", &pins);
+        fetch.start().unwrap();
+        assert!(matches!(fetch.step(Event::Fetched { commit, tree: tree.clone() }), Err(Refused::NoCommit { .. })));
+    }
+}
+
+#[test]
+fn refused_pin_and_advisory_allocations_keep_the_cause() {
+    let failing = blaze_own::Erased::new(blaze_own::testing::FailAt::at(heap().alloc(), 0));
+    let alloc = failing.handle();
+    let mut pins = LinearGuard::new(SourcePins::default(), |pins: SourcePins| pins.drop_with(alloc));
+    let pin = GitPin { url: FORK.to_owned(), commit: COMMIT.to_owned(), tree: tree_of("fork") };
+    let result = with alloc = alloc { pins.set_git(pin) };
+    assert!(matches!(result, Err(blaze_own::AllocFailure::Refused { .. })));
+    assert!(pins.is_empty());
+
+    let failing = blaze_own::Erased::new(blaze_own::testing::FailAt::at(heap().alloc(), 0));
+    let result = with alloc = failing.handle() { Database::parse(&[("crates/foo/example.md", b"")]) };
+    match result {
+        Err(AdvisoryRefused::Allocation(blaze_own::AllocFailure::Refused { .. })) => {}
+        Err(other) => panic!("unexpected advisory refusal: {other}"),
+        Ok(db) => {
+            db.drop_with(failing.handle());
+            panic!("expected allocation refusal");
+        }
+    }
+}
+
+#[test]
+fn reporting_a_directly_supplied_bad_pin_does_not_slice_through_a_character() {
+    let mut pins = guarded(SourcePins::default());
+    let commit = "12345678901é";
+    with alloc = heap().alloc() { pins.set_git(GitPin { url: FORK.to_owned(), commit: commit.to_owned(), tree: tree_of("fork") }).expect("insert pin"); }
+    let empty = guarded(SourcePins::default());
+    let alloc = heap().alloc();
+    for (new, old) in [(&pins, &empty), (&empty, &pins)] {
+        let moves = with alloc = alloc { new.moves(old) }.expect("render pin moves");
+        let lines = LinearGuard::new(moves, |v: CapVec<String>| v.drop_with(alloc));
+        assert!(matches!(lines.as_slice(), [line] if line.contains(commit)));
+    }
+}
+
+#[test]
+fn pin_tables_reject_malformed_repository_urls_and_ids() {
+    let tree = tree_of("fork");
+    for (url, commit) in [
+        ("https://", COMMIT), ("https://host/r#extra", COMMIT), ("https://host/r?rev=main", COMMIT),
+        (FORK, "abc"), (FORK, "gggggggggggggggggggggggggggggggggggggggg"),
+    ] {
+        let text = format!(
+            "[git.'{url}']\n'{commit}' = '{tree}'\n[advisories]\nurl = '{url}'\ncommit = '{commit}'\ntree = '{tree}'\n"
+        );
+        blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, Global, |doc| {
+            let mut pins = guarded(SourcePins::default());
+            with alloc = heap().alloc() { assert!(pins.parse_git(doc.root().get("git").unwrap(), &|why| why).is_err()); }
+            assert!(pins.parse_advisories(doc.root().get("advisories").unwrap(), &|why| why).is_err());
+        }).unwrap();
+    }
 }
 
 #[test]
@@ -534,20 +1010,44 @@ fn an_outside_path_is_refused_unless_allowed() {
     let outside = [OutsidePath { package: "local".to_owned(), path: "/elsewhere/local".to_owned() }];
     let lock = lock_of(&[0, 1, 2, 3, 4]);
     let pins = pinned_fork(tree_of("fork"));
-    let (refused, _) = check(&lock, &outside, &pins, &Settings::default(), &mut fork_on_disk(Ok(None)));
+    let (refused, _) = &*check(&lock, &outside, &pins, &guarded(Settings::default()), &mut fork_on_disk(Ok(None)));
     assert!(matches!(&refused[..], [PinRefused::OutsidePath { package, .. }] if package == "local"), "{refused:?}");
     let table = toml_value("allow-unpinned-paths = [\"local\"]");
-    let allowed = Settings::parse(Some(&table)).unwrap();
-    let (refused, _) = check(&lock, &outside, &pins, &allowed, &mut fork_on_disk(Ok(None)));
-    assert_eq!(refused, []);
+    let allowed = guarded(with alloc = heap().alloc() { Settings::parse(Some(&table)).unwrap() });
+    let (refused, _) = &*check(&lock, &outside, &pins, &allowed, &mut fork_on_disk(Ok(None)));
+    assert!(refused.is_empty());
 }
 
 #[test]
 fn a_registry_package_without_a_checksum_is_refused() {
     let text = "version = 4\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
-    let lock = read_lock(text);
-    let (refused, _) = check(&lock, &[], &SourcePins::default(), &Settings::default(), &mut fork_on_disk(Ok(None)));
+    let mut lock = read_lock(text);
+    let (refused, _) = &*check(&lock, &[], &guarded(SourcePins::default()), &guarded(Settings::default()), &mut fork_on_disk(Ok(None)));
     assert!(matches!(&refused[..], [PinRefused::NoChecksum { package, .. }] if package == "foo"), "{refused:?}");
+    // Public package fields can also be populated directly. Apply the lock reader's rule there too.
+    lock.packages[0].checksum = blaze_manifest::lock::Checksum::Sha256(
+        blaze_own::String::from_str_in(&"A".repeat(64), blaze_own::testing::heap().alloc())
+    );
+    let (refused, _) = &*check(&lock, &[], &guarded(SourcePins::default()), &guarded(Settings::default()), &mut fork_on_disk(Ok(None)));
+    assert!(matches!(&refused[..], [PinRefused::NoChecksum { .. }]));
+}
+
+#[test]
+fn audit_rechecks_the_database_against_the_current_pins() {
+    let report = audit(Input {
+        lock: &lock_of(&[0, 1, 2, 3, 4]),
+        members: &[],
+        outside: &[],
+        pins: &pinned_fork(tree_of("fork")),
+        settings: &guarded(Settings::default()),
+        database: DatabaseInput::Read { path: "db".to_owned(), tree: tree_of("changed"), database: &database() },
+        trees: &mut fork_on_disk(Ok(None)),
+        index: None,
+        today: Date::from_unix_days(0),
+    });
+    assert!(report.database.is_none());
+    assert!(report.findings.iter().any(|it| it.rule == WEAK_SOURCE_PIN && it.package == "advisory database"));
+    assert!(!report.findings.iter().any(|it| it.rule == VULNERABLE));
 }
 
 #[test]
@@ -556,31 +1056,31 @@ fn the_database_is_read_only_at_its_pin() {
     assert_eq!(verify_database(&pins, "advisory-db", &tree_of("db")), Ok(()));
     let said = verify_database(&pins, "advisory-db", &tree_of("changed")).unwrap_err().said;
     assert!(said.contains(&tree_of("db").to_string()) && said.contains(&tree_of("changed").to_string()), "{said}");
-    assert!(verify_database(&SourcePins::default(), "advisory-db", &tree_of("db")).is_err());
+    assert!(verify_database(&guarded(SourcePins::default()), "advisory-db", &tree_of("db")).is_err());
 }
 
 #[test]
 fn pins_read_back_what_they_render_and_refuse_sha1() {
     let mut pins = pinned_fork(tree_of("fork"));
-    pins.set_git(GitPin { url: FORK.to_owned(), commit: "a".repeat(40), tree: tree_of("older") });
-    pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "b".repeat(40))), tree: tree_of("db") });
+    with alloc = heap().alloc() { pins.set_git(GitPin { url: FORK.to_owned(), commit: "a".repeat(64), tree: tree_of("older") }).expect("insert pin"); }
+    pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "b".repeat(64))), tree: tree_of("db") });
     let mut text = String::new();
     pins.render(&mut text);
-    let mut again = SourcePins::default();
+    let mut again = guarded(SourcePins::default());
     let bad = |why: String| why;
     blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, Global, |doc| {
-        again.parse_git(doc.root().get("git").unwrap(), &bad).unwrap();
+        with alloc = heap().alloc() { again.parse_git(doc.root().get("git").unwrap(), &bad).unwrap(); }
         again.parse_advisories(doc.root().get("advisories").unwrap(), &bad).unwrap();
     })
     .unwrap();
-    assert_eq!(again, pins);
+    assert_eq!(*again, *pins);
     let mut twice = String::new();
     again.render(&mut twice);
     assert_eq!(twice, text, "a render is a fixed point");
 
     let weak = format!("[git.\"{FORK}\"]\n{COMMIT} = \"sha1:{}\"\n", "0".repeat(40));
     let said = blaze_toml::Document::with_parsed(&weak, blaze_toml::Limits::CARGO, Global, |doc| {
-        SourcePins::default().parse_git(doc.root().get("git").unwrap(), &bad).unwrap_err()
+        with alloc = heap().alloc() { guarded(SourcePins::default()).parse_git(doc.root().get("git").unwrap(), &bad).unwrap_err() }
     })
     .unwrap();
     assert!(said.contains("sha1") || said.contains("SHA-1"), "{said}");
@@ -590,9 +1090,21 @@ fn pins_read_back_what_they_render_and_refuse_sha1() {
 // The fetch machine and days.
 
 #[test]
+fn invalid_requests_leave_fetch_at_start_without_an_effect() {
+    let pins = guarded(SourcePins::default());
+    for (url, rev) in [("https:///db", "main"), (FORK, ""), (FORK, "ma\nin"), (FORK, "main\u{85}")] {
+        let mut fetch = Fetch::new(url, rev, &pins);
+        let initial = fetch.clone();
+        assert!(matches!(fetch.start(), Err(Refused::Failed { step: "start", .. })));
+        assert_eq!(fetch, initial);
+    }
+}
+
+#[test]
 fn a_fetch_records_the_tree_it_fetched() {
-    let mut fetch = Fetch::new("https://example.com/db", "main", &SourcePins::default());
-    assert_eq!(fetch.start(), Effect::Fetch { url: "https://example.com/db".to_owned(), rev: "main".to_owned() });
+    let mut fetch = Fetch::new("https://example.com/db", "main", &guarded(SourcePins::default()));
+    assert_eq!(fetch.start(), Ok(Effect::Fetch { url: "https://example.com/db".to_owned(), rev: "main".to_owned() }));
+    assert!(matches!(fetch.start(), Err(Refused::Failed { step: "start", .. })));
     let fetched = Event::Fetched { commit: "c".repeat(40), tree: tree_of("db") };
     assert_eq!(fetch.step(fetched), Ok(Effect::Place));
     let pin = DatabasePin { from: Some(("https://example.com/db".to_owned(), "c".repeat(40))), tree: tree_of("db") };
@@ -601,17 +1113,41 @@ fn a_fetch_records_the_tree_it_fetched() {
 }
 
 #[test]
+fn a_fetch_at_a_whole_revision_requires_that_commit_before_placement() {
+    let pins = guarded(SourcePins::default());
+    for width in [40, 64] {
+        let rev = "A".repeat(width);
+        let mut fetch = Fetch::new(FORK, &rev, &pins);
+        fetch.start().unwrap();
+        let wrong = Event::Fetched { commit: "b".repeat(width), tree: tree_of("db") };
+        assert!(matches!(fetch.step(wrong), Err(Refused::Failed { step: "fetch", .. })));
+        let mut fetch = Fetch::new(FORK, &rev, &pins);
+        fetch.start().unwrap();
+        let right = Event::Fetched { commit: "a".repeat(width), tree: tree_of("db") };
+        assert_eq!(fetch.step(right), Ok(Effect::Place));
+    }
+}
+
+#[test]
 fn a_fetch_of_a_pinned_commit_with_another_tree_is_refused() {
-    let mut pins = SourcePins::default();
+    let mut pins = guarded(SourcePins::default());
     pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "c".repeat(40))), tree: tree_of("db") });
     let mut fetch = Fetch::new("https://example.com/db", "main", &pins);
-    fetch.start();
+    fetch.start().unwrap();
     let said = fetch.step(Event::Fetched { commit: "c".repeat(40), tree: tree_of("other") });
     assert!(matches!(said, Err(Refused::Mismatch { .. })), "{said:?}");
 }
 
 #[test]
 fn days_count_and_turn() {
+    for invalid in ["0000-01-01", "2024-+1-02", "2024-12-+1", "+024-01-01", "é24-01-01", "2024-1-01"] {
+        assert!(matches!(Date::parse(invalid), Err(why) if why.text == invalid));
+    }
+    for valid in ["0001-01-01", "0099-10-31", "2000-02-29", "9999-12-31"] {
+        assert_eq!(Date::parse(valid).map(|date| date.to_string()), Ok(valid.to_owned()));
+    }
+    let last = Date { year: u16::MAX, month: 12, day: 31 };
+    assert_eq!(last.next(), last);
     assert_eq!(Date::from_unix_days(0).to_string(), "1970-01-01");
     assert_eq!(Date::from_unix_days(11016).to_string(), "2000-02-29");
     assert_eq!(Date::from_unix_days(20770).to_string(), "2026-11-13");

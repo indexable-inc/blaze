@@ -19,15 +19,17 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, LinearGuard, Vec, soa, with_brand};
+use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_own::{BrandedAlloc, LinearGuard, soa, with_brand};
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_operand_use, for_each_use},
+    dce::{Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, for_each_operand_use, for_each_use},
     at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
+    op::{IntExtendKind, MemoryRole},
     verify,
 };
 
@@ -100,16 +102,6 @@ fn is_schedulable_pure(op: Op, flags: Flags) -> bool {
     )
 }
 
-#[inline]
-fn op_latency(op: Op) -> u32 {
-    match op {
-        Op::Load => 4,
-        Op::Mul | Op::Umulhi | Op::Smulhi | Op::Fmul | Op::Fadd | Op::Fsub | Op::Fma | Op::Fmuladd => 3,
-        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Icmp | Op::Fcmp => 0,
-        _ => 1,
-    }
-}
-
 /// High-pressure threshold for intra-segment live values.
 /// Leaves headroom for outer-loop live-through values so total live GPRs stay <= 25 on AArch64.
 const REG_PRESSURE_HIGH: usize = 16;
@@ -136,8 +128,7 @@ const LOAD_HOIST_PRESSURE_LIMIT: usize = 27;
 /// remaining non-exit readers.
 const EXIT_ALU_DEFER_PRESSURE: usize = 14;
 
-/// Bounds on whole-function backward CFG liveness (Rule 18). Above these limits,
-/// `seg_live_through` falls back to `0` (`seg_pressure_high == REG_PRESSURE_HIGH`).
+/// Only schedule with complete CFG liveness within these space and iteration bounds.
 const MAX_LIVENESS_BLOCKS: usize = 512;
 const MAX_LIVENESS_INSTS: usize = 8192;
 const MAX_LIVENESS_WORDS: usize = 32_768;
@@ -246,20 +237,18 @@ fn is_gpr_live_pressure(view: &View<'_>, vi: usize) -> bool {
 }
 
 /// Per-block backward CFG liveness over non-constant scalar GPR values (`live_out[b]`).
-struct CfgLiveness<A: Allocator> {
+struct CfgLiveness<'a> {
     words: usize,
-    live_out: Vec<u64, A>,
+    live_out: crate::GuardedVec<'a, u64>,
 }
 
-fn compute_cfg_liveness<A: Allocator + Copy>(
+fn compute_cfg_liveness<'a>(
     view: &View<'_>,
-    alloc: A,
-) -> Option<CfgLiveness<A>> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Option<CfgLiveness<'a>> {
     let blocks = view.blocks();
     let len = view.len();
-    let words = len.div_ceil(64);
+    let words = crate::arith::ceil_div_usize(len, 64);
     if blocks == 0
         || words == 0
         || blocks > MAX_LIVENESS_BLOCKS
@@ -270,13 +259,13 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     }
 
     let total_words = blocks * words;
-    let live_out = with_brand(|_brand| {
+    with_brand(|_brand| {
         let mut sets = LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Soa::<(u64, u64)>::from_elem((0u64, 0u64), total_words) },
             move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
         );
         let (upward_use, live_in) = sets.columns_mut();
-        let mut live_out = filled(total_words, 0u64, &alloc);
+        let mut live_out = crate::simplify::scratch_filled(total_words, 0u64, wave_alloc);
         let mut succ_starts = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks + 1) },
             move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -385,14 +374,13 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                 }
             }
             if !changed {
-                break;
+                // Every successor's live-in was stable throughout this sweep.
+                return Some(CfgLiveness { words, live_out });
             }
         }
 
-        live_out
-    });
-
-    Some(CfgLiveness { words, live_out })
+        None
+    })
 }
 
 #[inline]
@@ -431,9 +419,9 @@ fn is_folded_ptr_add_offset(view: &View<'_>, off: usize) -> bool {
     if off >= view.len() {
         return false;
     }
-    let inner = match view.op(off) {
-        Op::Zext | Op::Sext => to_idx(at_u32(view.data, off)),
-        _ => off,
+    let inner = match view.op(off).int_extend_kind() {
+        IntExtendKind::Zero | IntExtendKind::Sign => to_idx(at_u32(view.data, off)),
+        IntExtendKind::None => off,
     };
     if inner >= view.len() {
         return false;
@@ -722,38 +710,43 @@ impl KillCtx<'_, '_> {
     }
 }
 
-#[inline]
-fn record_replaced_param<A: Allocator>(
-    node: usize,
-    param_vi: usize,
-    rep_head: &mut [usize],
-    rep_edges: &mut Vec<RepEdge, A>,
-) {
-    let mut cur = at_head(rep_head, node);
-    while cur != usize::MAX {
-        let Some(&edge) = rep_edges.get(cur) else {
-            break;
-        };
-        if edge.param == param_vi {
-            return;
-        }
-        cur = edge.next;
-    }
-    let entry = rep_edges.len();
-    rep_edges.push(RepEdge { param: param_vi, next: at_head(rep_head, node) });
-    set_at(rep_head, node, entry);
+/// Index exact pairs while collecting edges. The lists retain deterministic
+/// traversal order without scanning a node's previous replacements on insert.
+struct Replacements<'a, A: Allocator> {
+    seen: Set<(usize, usize), FixedState, A>,
+    edges: crate::GuardedVec<'a, RepEdge>,
 }
 
-fn record_rep_with_converts<A: Allocator>(
+impl<'a, A: Allocator + Copy> Replacements<'a, A> {
+    fn new(alloc: A, wave_alloc: blaze_own::Alloc<'a>) -> Self {
+        Self {
+            seen: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+            edges: super::scratch_vec(0, wave_alloc),
+        }
+    }
+
+    fn record(&mut self, node: usize, param: usize, head: &mut [usize], wave_alloc: blaze_own::Alloc<'_>) -> bool {
+        if !self.seen.insert((node, param)) {
+            return false;
+        }
+        let entry = self.edges.len();
+        with alloc = wave_alloc { self.edges.push(RepEdge { param, next: at_head(head, node) }) };
+        set_at(head, node, entry);
+        true
+    }
+}
+
+fn record_rep_with_converts<A: Allocator + Copy>(
     view: &View<'_>,
     arg_vi: usize,
     param_vi: usize,
     head: &mut [usize],
-    edges: &mut Vec<RepEdge, A>,
+    reps: &mut Replacements<'_, A>,
+    wave_alloc: blaze_own::Alloc<'_>,
 ) -> usize {
     let len = view.len();
     let mut cur_vi = arg_vi;
-    record_replaced_param(cur_vi, param_vi, head, edges);
+    reps.record(cur_vi, param_vi, head, wave_alloc);
     for _ in 0..MAX_CONVERT_CHAIN {
         if !matches!(
             view.op(cur_vi),
@@ -769,7 +762,7 @@ fn record_rep_with_converts<A: Allocator>(
             break;
         }
         cur_vi = src_vi;
-        record_replaced_param(cur_vi, param_vi, head, edges);
+        reps.record(cur_vi, param_vi, head, wave_alloc);
     }
     cur_vi
 }
@@ -777,19 +770,18 @@ fn record_rep_with_converts<A: Allocator>(
 const BLK_VISITED: u8 = 1 << 0;
 const BLK_ACTIVE_DST: u8 = 1 << 1;
 
-fn collect_global_loop_reps<'id, A: Allocator + Copy>(
+fn collect_global_loop_reps<'a, 'id, A: Allocator + Copy>(
     view: &View<'_>,
     func_inst: &mut FuncInstSoa<'id>,
     balloc: &BrandedAlloc<'id, A>,
-) -> Vec<RepEdge, A> {
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, RepEdge> {
     let alloc = *balloc.alloc();
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
 
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 {
-        return Vec::new_in(alloc);
+        return super::scratch_vec(0, wave_alloc);
     }
 
     // Iterative DFS from entry block 0 to compute reverse-postorder indices (`rpo_pos`).
@@ -843,15 +835,12 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
 
     // Scan all reachable terminators once for CFG back-edges replacing loop-header parameters.
     let (_, _, _, _, _, _, head, _, _, _, _, func_flags) = func_inst.columns_mut();
-    let mut edges: Vec<RepEdge, A> = Vec::new_in(alloc);
+    let mut reps = Replacements::new(alloc, wave_alloc);
     let mut pending = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(usize, usize, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let mut seen_pairs = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<(usize, usize)>| with alloc = wave_alloc { v.free() },
-    );
+    let mut seen_pairs = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
 
     for bb in 0..blocks {
         let bb_rpo = at_u32(rpo_pos, bb);
@@ -886,19 +875,15 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                     continue;
                 }
                 set_flag8(func_flags, param_vi, FUNC_LOOP_REPLACED_PARAM, true);
-                let root_vi = record_rep_with_converts(view, arg_vi, param_vi, head, &mut edges);
+                let root_vi = record_rep_with_converts(view, arg_vi, param_vi, head, &mut reps, wave_alloc);
                 if view.op(root_vi) == Op::Param
                     && (root_vi < target_params.start || root_vi >= target_params.end)
                     && seen_pairs.len() < MAX_PARAM_PAIRS
                 {
                     let root_blk = block_of_inst(view, root_vi);
                     let root_rpo = at_u32(rpo_pos, root_blk);
-                    if root_rpo != NONE && root_rpo > target_rpo {
-                        let pair = (root_vi, param_vi);
-                        if !seen_pairs.iter().any(|&p| p == pair) {
-                            with alloc = wave_alloc { seen_pairs.push(pair) };
-                            with alloc = wave_alloc { pending.push((root_vi, param_vi, target_rpo)) };
-                        }
+                    if root_rpo != NONE && root_rpo > target_rpo && seen_pairs.insert((root_vi, param_vi)) {
+                        with alloc = wave_alloc { pending.push((root_vi, param_vi, target_rpo)) };
                     }
                 }
             }
@@ -961,16 +946,12 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                             continue;
                         }
                         let root_vi =
-                            record_rep_with_converts(view, arg_vi, loop_param_vi, head, &mut edges);
+                            record_rep_with_converts(view, arg_vi, loop_param_vi, head, &mut reps, wave_alloc);
                         if view.op(root_vi) == Op::Param && seen_pairs.len() < MAX_PARAM_PAIRS {
                             let root_blk = block_of_inst(view, root_vi);
                             let root_rpo = at_u32(rpo_pos, root_blk);
-                            if root_rpo != NONE && root_rpo > hdr_rpo {
-                                let pair = (root_vi, loop_param_vi);
-                                if !seen_pairs.iter().any(|&p| p == pair) {
-                                    with alloc = wave_alloc { seen_pairs.push(pair) };
-                                    with alloc = wave_alloc { next_pending.push((root_vi, loop_param_vi, hdr_rpo)) };
-                                }
+                            if root_rpo != NONE && root_rpo > hdr_rpo && seen_pairs.insert((root_vi, loop_param_vi)) {
+                                with alloc = wave_alloc { next_pending.push((root_vi, loop_param_vi, hdr_rpo)) };
                             }
                         }
                     }
@@ -980,22 +961,32 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
         }
     }
 
-    edges
+    reps.edges
 }
 
 /// Schedules pure instruction segments inside every basic block using register-pressure-aware
 /// critical-path list scheduling.
 pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<SchedOutput<A>, SimplifyError> {
+    // Both Opt and Opt-LTO enter here. Opt takes the result only if the order
+    // changed, including operand reordering that needs no further list moves.
+    let chains = super::reassoc::try_reassociate(view, alloc)?;
+    let (view, reordered) = match &chains {
+        Some((func, count)) => (func.view(), *count),
+        None => (view, 0),
+    };
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
+    let mut stats = SchedStats { insts_reordered: reordered, ..SchedStats::default() };
     if len < 4 {
-        return Ok(SchedOutput { func: view.to_func_in(alloc), stats: SchedStats::default() });
+        return Ok(SchedOutput { func: view.to_func_in(alloc), stats });
     }
+    let Some(liv) = compute_cfg_liveness(&view, wave_alloc) else {
+        return Ok(SchedOutput { func: view.to_func_in(alloc), stats });
+    };
 
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     // O(N) whole-function state packed into one single-slab SoA: use summary, global loop
     // parameter replacement heads, per-block liveness stamps, per-segment pressure tables,
     // and output value remapping. The walk below keeps `each`'s two arms on purpose: `use_block`/
@@ -1004,7 +995,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // block for `has_loop`. Heuristic only: no instruction moves past the terminator.
     let mut func_inst = LinearGuard::new(
         FuncInstSoa::from_elem_in(
-            &balloc,
+            balloc,
             FuncInstRow {
                 use_block: NONE,
                 last_use_inst: 0,
@@ -1021,7 +1012,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             },
             len,
         ),
-        |s| s.free(&balloc),
+        |s| s.free(balloc),
     );
     let mut has_loop = false;
     {
@@ -1065,15 +1056,11 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     // Whole-function loop-carried block-parameter replacement edges (computed once per function,
     // O(V + E)) so multi-block loop bodies defer exit-only replacements even when the back-edge
     // lives in a later latch block and an earlier exit block also reads the replaced parameter.
-    let global_rep_edges = collect_global_loop_reps(&view, &mut *func_inst, &balloc);
+    let global_rep_edges = collect_global_loop_reps(&view, &mut *func_inst, balloc, wave_alloc);
     if !global_rep_edges.is_empty() {
         has_loop = true;
     }
 
-    // Whole-function backward CFG liveness over non-constant scalar GPR values (bounded by Rule 18)
-    // so each segment's pressure threshold accounts for unread live-through GPRs entering the
-    // segment without double-counting operands already tracked in `region_live`.
-    let liveness = compute_cfg_liveness(&view, alloc);
     let mut blk_used = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -1092,8 +1079,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut stats = SchedStats::default();
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -1140,7 +1126,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             cur_stamp += 1;
             let mut seg = LinearGuard::new(
                 SegInstSoa::from_elem_in(
-                    &balloc,
+                    balloc,
                     SegInstRow {
                         pred_rem: 0,
                         lat: 0,
@@ -1153,11 +1139,11 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     },
                     seg_len,
                 ),
-                |s| s.free(&balloc),
+                |s| s.free(balloc),
             );
-            let mut succs: Vec<Vec<usize, A>, A> = Vec::with_capacity_in(seg_len, alloc);
-            let mut op_starts: Vec<usize, A> = Vec::with_capacity_in(seg_len + 1, alloc);
-            let mut inst_ops: Vec<usize, A> = Vec::with_capacity_in(seg_len * 2, alloc);
+            let mut succs = super::scratch_vec(seg_len, wave_alloc);
+            let mut op_starts = super::scratch_vec(seg_len + 1, wave_alloc);
+            let mut inst_ops = super::scratch_vec(seg_len * 2, wave_alloc);
             let mut region_live = 0usize;
 
             {
@@ -1180,8 +1166,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 for i in 0..seg_len {
                     let orig = seg_start + i;
                     let op = view.op(orig);
-                    succs.push(Vec::new_in(alloc));
-                    set_at(lats, i, op_latency(op));
+                    let row = super::scratch_vec::<usize>(0, wave_alloc);
+                    with alloc = wave_alloc { succs.push(row) };
+                    set_at(lats, i, op.estimated_latency());
                     let mut fl = 0u16;
                     if op == Op::Load {
                         fl |= SEG_IS_LOAD;
@@ -1196,7 +1183,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 for i in 0..seg_len {
                     let inst = seg_start + i;
                     let ops_begin = inst_ops.len();
-                    op_starts.push(ops_begin);
+                    with alloc = wave_alloc { op_starts.push(ops_begin) };
                     // Operand-only: `inst` is a schedulable pure op (never a terminator), so it has
                     // no targets; the terminator's edge args are counted in `use_block`/
                     // `last_use_inst` above and the terminator never moves.
@@ -1208,8 +1195,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                 *slot = slot.saturating_add(1);
                             }
                             if let Some(sp) = succs.get_mut(p) {
-                                if sp.scan_for(&i).is_none() {
-                                    sp.push(i);
+                                // Successors arrive in instruction order, including repeated operands.
+                                if sp.last() != Some(&i) {
+                                    with alloc = wave_alloc { sp.push(i) };
                                     if let Some(pr) = pred_rem.get_mut(i) {
                                         *pr += 1;
                                     }
@@ -1225,7 +1213,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                 }
                             }
                             if !dup {
-                                inst_ops.push(vi);
+                                with alloc = wave_alloc { inst_ops.push(vi) };
                                 if at_u32(seg_stamp, vi) != cur_stamp {
                                     set_at(seg_stamp, vi, cur_stamp);
                                     set_at(seg_rem_uses, vi, 1);
@@ -1249,7 +1237,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     });
                 }
             }
-            op_starts.push(inst_ops.len());
+            with alloc = wave_alloc { op_starts.push(inst_ops.len()) };
 
             // Identify intra-block addressing ops that AArch64 folds directly into same-block
             // `Load`/`Store` instructions (`PtrAdd(base, iconst)` or
@@ -1261,24 +1249,26 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // pressure (`+0` on def, `-0` on any kill inside the segment) keeps `region_live`
             // balanced while preventing phantom `+1/+2` spikes from blocking load hoisting.
             let is_addr_only_consumer = |cons_orig: usize, ptr_orig: usize| -> bool {
-                match view.op(cons_orig) {
-                    Op::Load => {
+                match view.op(cons_orig).memory_role() {
+                    MemoryRole::Load => {
                         let cat = to_idx(at_u32(view.data, cons_orig));
                         to_idx(at_u32(view.extra, cat)) == ptr_orig
                     }
-                    Op::Store => {
+                    MemoryRole::Store => {
                         let cat = to_idx(at_u32(view.data, cons_orig));
                         to_idx(at_u32(view.extra, cat)) != ptr_orig
                             && to_idx(at_u32(view.extra, cat + 1)) == ptr_orig
                     }
-                    _ => false,
+                    MemoryRole::None | MemoryRole::MaskedLoad | MemoryRole::MaskedStore
+                    | MemoryRole::Gather | MemoryRole::Scatter | MemoryRole::Memcpy
+                    | MemoryRole::Memmove | MemoryRole::Memset | MemoryRole::Memcmp
+                    | MemoryRole::AtomicLoad | MemoryRole::AtomicStore | MemoryRole::AtomicRmw
+                    | MemoryRole::Cmpxchg | MemoryRole::Fence | MemoryRole::GpuBarrier
+                    | MemoryRole::SlotLifetime | MemoryRole::FrameAlloc | MemoryRole::CallOrOpaque => false,
                 }
             };
             let is_live_out_of_block = |vi: usize| -> bool {
-                match liveness.as_ref() {
-                    Some(liv) => bit_get(&liv.live_out, b * liv.words, vi),
-                    None => true,
-                }
+                bit_get(&liv.live_out, b * liv.words, vi)
             };
             {
                 let (_, _, intra_val_uses, _, _, _, _, seg_flags) = seg.columns_mut();
@@ -1301,7 +1291,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     let mut saw_use = false;
                     let mut all_addr_uses = true;
                     if let Some(sp) = succs.get(p) {
-                        for &cons in sp {
+                        for &cons in sp.iter() {
                             saw_use = true;
                             if !is_addr_only_consumer(seg_start + cons, orig_p) {
                                 all_addr_uses = false;
@@ -1349,7 +1339,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         continue;
                     }
                     let mut all_folded_ptr = true;
-                    for &cons in ss {
+                    for &cons in ss.iter() {
                         let cons_orig = seg_start + cons;
                         if view.op(cons_orig) != Op::PtrAdd
                             || !has_flag16(seg_flags, cons, SEG_FOLDED_ADDR)
@@ -1373,7 +1363,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // before `seg_start`, still live at/after `seg_end` or out of block `b`, and NOT
             // already counted in `region_live` via `seg_stamp == cur_stamp`).
             let mut seg_live_through = 0usize;
-            if let Some(ref liv) = liveness {
+            {
                 let (_, _, _, _, seg_stamp, _, _, _, blk_last_use, blk_stamp, _, _) =
                     func_inst.columns_mut();
                 if !blk_uses_ready {
@@ -1432,7 +1422,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // updates (`PtrAdd`/`Add`/`Sub` feeding both `Icmp -> Br` and the back-edge) still
             // register in `rep_head` and defer until all earlier readers of the IV parameter run.
             // `SEG_EXIT_LEAF` marks segment-exit-only leaves (`only_feeds_exit && succs[i].is_empty()`).
-            // All ops keep their true `op_latency` height so post-kill loads (`ldrh`) fire
+            // All ops keep their estimated latency height so post-kill loads (`ldrh`) fire
             // immediately with full priority once the dying state is killed!
             let mut term_cond_vi = usize::MAX;
             if view.op(term) == Op::Br {
@@ -1457,7 +1447,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     let mut has_succ = false;
                     if let Some(si) = succs.get(i) {
                         has_succ = !si.is_empty();
-                        for &s in si {
+                        for &s in si.iter() {
                             let sf = at_u16(seg_flags, s);
                             if (sf & SEG_ONLY_FEEDS_EXIT) == 0 {
                                 feeds_block_val = true;
@@ -1491,7 +1481,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // `Load -> Zext`) so replacements wait until the replaced parameter has no other
             // remaining segment readers, then schedule immediately at full priority.
             let is_iv_update_op = |op: Op| matches!(op, Op::Add | Op::Sub | Op::PtrAdd);
-            let mut rep_edges: Vec<RepEdge, A> = Vec::new_in(alloc);
+            let mut reps = Replacements::new(alloc, wave_alloc);
             {
                 let (_, _, _, _, _, rep_head, _, seg_flags) = seg.columns_mut();
                 let (_, _, _, _, seg_stamp, rep_param_stamp, global_rep_head, _, _, _, _, _) =
@@ -1524,7 +1514,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                     set_flag16(seg_flags, node, SEG_IV_TERM_UPDATE, true);
                                 }
                                 set_at(rep_param_stamp, param_vi, cur_stamp);
-                                record_replaced_param(node, param_vi, rep_head, &mut rep_edges);
+                                if !reps.record(node, param_vi, rep_head, wave_alloc) {
+                                    continue;
+                                }
                                 while matches!(
                                     view.op(seg_start + node),
                                     Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast
@@ -1551,12 +1543,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                                 );
                                             }
                                             node = prev;
-                                            record_replaced_param(
-                                                node,
-                                                param_vi,
-                                                rep_head,
-                                                &mut rep_edges,
-                                            );
+                                            if !reps.record(node, param_vi, rep_head, wave_alloc) {
+                                                break;
+                                            }
                                             continue;
                                         }
                                     }
@@ -1598,7 +1587,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         continue;
                     }
                     if let Some(su) = succs.get(u) {
-                        for &v in su {
+                        for &v in su.iter() {
                             let vf = at_u16(seg_flags, v);
                             let feeds_load = direct_load_op
                                 && (vf & SEG_IS_LOAD) != 0
@@ -1650,6 +1639,22 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         }
                     }
                 }
+            }
+
+            // Even ordinary loads can fault. Keep their original fault order while
+            // allowing independent arithmetic to move around them. Add these edges
+            // after computing SSA-use heuristics: ordering is not a value use.
+            let loads = (0..seg_len).filter(|&i| view.op(seg_start + i) == Op::Load);
+            let mut next_load = loads.skip(1);
+            for i in next_load.clone() {
+                let count = seg.pred_rems_mut().get_mut(i).ok_or(SimplifyError::Refused {
+                    inst: seg_start + i,
+                    what: "missing load predecessor count",
+                })?;
+                *count = count.checked_add(1).ok_or(SimplifyError::Refused {
+                    inst: seg_start + i,
+                    what: "load predecessor count overflow",
+                })?;
             }
 
             let mut ready = blaze_own::LinearGuard::new(
@@ -1705,7 +1710,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         func: &*func_inst,
                         op_starts: &op_starts,
                         inst_ops: &inst_ops,
-                        rep_edges: &rep_edges,
+                        rep_edges: &reps.edges,
                         global_rep_edges: &global_rep_edges,
                     };
                     let fam_match = |n: usize| -> bool {
@@ -1880,9 +1885,26 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
 
                 {
                     let (pred_rem, lats, _, _, ready_at, _, _, _) = seg.columns_mut();
+                    // Release the ordering edge at issue. Only actual SSA edges
+                    // below must wait for the load result (e.g. pointer chasing).
+                    if view.op(seg_start + pick) == Op::Load {
+                        if let Some(s) = next_load.next() {
+                            let count = pred_rem.get_mut(s).ok_or(SimplifyError::Refused {
+                                inst: seg_start + s,
+                                what: "missing load successor count",
+                            })?;
+                            *count = count.checked_sub(1).ok_or(SimplifyError::Refused {
+                                inst: seg_start + s,
+                                what: "load ordering edge already released",
+                            })?;
+                            if *count == 0 {
+                                with alloc = wave_alloc { ready.push(s) };
+                            }
+                        }
+                    }
                     let finish = cycle.max(at_u32(ready_at, pick)) + at_u32(lats, pick);
                     if let Some(sp) = succs.get(pick) {
-                        for &s in sp {
+                        for &s in sp.iter() {
                             if let Some(rs) = ready_at.get_mut(s) {
                                 if finish > *rs {
                                     *rs = finish;
@@ -1916,9 +1938,13 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        REG_PRESSURE_HIGH, at_u16, at_u32, counts_for_live_pressure, counts_for_pressure,
+        for_each_operand_use, for_each_use, schedule_dag, select_cmp_info, to_idx,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
-        IntCond,
+        Block, Flags, Func, IntCond, Op, Ty, View, verify,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv, SlotKind},
@@ -1949,9 +1975,9 @@ mod tests {
         let n3 = b.binary(Op::Add, Flags::NONE, n2, d);
         let out = b.binary(Op::Xor, Flags::NONE, m3, n3);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         assert!(sched.stats.blocks_scheduled >= 1);
         assert!(sched.stats.insts_reordered >= 1);
         // Verify first two ops in scheduled block are BOTH independent `Op::Mul`s (interleaved)!
@@ -1962,28 +1988,38 @@ mod tests {
         );
 
         let args = [Val::Int(7), Val::Int(13), Val::Int(19), Val::Int(23)];
-        let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap() else { panic!() };
-        let Outcome::Returned(r1) = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap() else { panic!() };
+        let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 1000, TestHeap)) else { panic!() };
+        let Outcome::Returned(r1) = must_ok(eval::run_in(sched.func.view(), &args, 1000, TestHeap)) else { panic!() };
         assert_eq!(r0, r1);
     }
 
-    fn peak_live_in_block(view: View<'_>, block: Block) -> usize {
+    fn operand_uses<'a>(
+        view: &View<'_>,
+        wave_alloc: blaze_own::Alloc<'a>,
+    ) -> (crate::GuardedVec<'a, u32>, crate::GuardedVec<'a, crate::GuardedVec<'a, usize>>) {
         let len = view.len();
-        let mut rem_uses = filled(len, 0u32, &TestHeap);
-        let mut inst_ops: Vec<Vec<usize, TestHeap>, TestHeap> = Vec::with_capacity_in(len, TestHeap);
+        let mut rem_uses = crate::simplify::scratch_filled(len, 0u32, wave_alloc);
+        let mut inst_ops = crate::simplify::scratch_vec(len, wave_alloc);
         for inst in 0..len {
-            let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            for_each_use(&view, inst, |v| {
+            let mut ops = crate::simplify::scratch_vec::<usize>(0, wave_alloc);
+            for_each_use(view, inst, |v| {
                 let vi = to_idx(v);
-                if ops.scan_for(&vi).is_none() {
-                    ops.push(vi);
+                if !ops.contains(&vi) {
+                    with alloc = wave_alloc { ops.push(vi) };
                     if let Some(slot) = rem_uses.get_mut(vi) {
                         *slot += 1;
                     }
                 }
             });
-            inst_ops.push(ops);
+            with alloc = wave_alloc { inst_ops.push(ops) };
         }
+        (rem_uses, inst_ops)
+    }
+
+    fn peak_live_in_block(view: View<'_>, block: Block) -> usize {
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let (mut rem_uses, inst_ops) = operand_uses(&view, wave_alloc);
 
         let range = view.block(block);
         let mut live = 0usize;
@@ -1994,7 +2030,7 @@ mod tests {
                 live += 1;
             }
             if let Some(ops) = inst_ops.get(inst) {
-                for &vi in ops {
+                for &vi in ops.iter() {
                     if counts_for_pressure(Ty(at_u16(view.tys, vi))) {
                         if let Some(slot) = rem_uses.get_mut(vi) {
                             if *slot > 0 {
@@ -2076,9 +2112,9 @@ mod tests {
         let c01 = b.binary(Op::Xor, Flags::NONE, c0, c1);
         let out = b.binary(Op::Xor, Flags::NONE, c01, c2);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         assert!(sched.stats.blocks_scheduled >= 1);
 
         let peak = peak_live_in_block(sched.func.view(), Block(0));
@@ -2096,10 +2132,10 @@ mod tests {
             Val::Int(13),
             Val::Int(17),
         ];
-        let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
-        let Outcome::Returned(r1) = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r1) = must_ok(eval::run_in(sched.func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
         assert_eq!(r0, r1);
@@ -2158,9 +2194,9 @@ mod tests {
 
         let out = b.binary(Op::Xor, Flags::NONE, match_len, r7);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let peak = peak_live_in_block(sched.func.view(), Block(0));
         assert!(
             peak <= REG_PRESSURE_HIGH + 1,
@@ -2178,10 +2214,10 @@ mod tests {
             Val::Int(19),
             Val::Int(23),
         ];
-        let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
-        let Outcome::Returned(r1) = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r1) = must_ok(eval::run_in(sched.func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
         assert_eq!(r0, r1);
@@ -2189,12 +2225,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_does_not_hoist_backedge_load_above_dying_state_alu() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // 1. Loop body matching `fse_pack_sequences_leaf`: `raw_next = load i16` -> `zext i64`
         //    feeds ONLY the loop back-edge param, while `of_st_bits = and(of_state, mask)` is
         //    the dying use of `of_state`. Even when `load` appears BEFORE `of_st_bits` in input
@@ -2218,7 +2248,7 @@ mod tests {
         let table_vals: [u16; 8] = [3, 5, 1, 7, 2, 6, 0, 4];
         for (k, &tv) in table_vals.iter().enumerate() {
             let v = b.iconst(Ty::I16, u128::from(tv));
-            let off = i32::try_from(k * 2).unwrap();
+            let off = must_ok(i32::try_from(k * 2));
             b.store(Flags::NONE, v, tbl, off, MemAttrs::aligned(1));
         }
         let zero = b.iconst(Ty::I64, 0);
@@ -2251,24 +2281,25 @@ mod tests {
         b.begin(exit_blk);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let mut last_and_pos = None;
         let mut load_pos = None;
         for inst in loop_range {
-            match sv.op(inst) {
-                Op::And => last_and_pos = Some(inst),
-                Op::Load => load_pos = Some(inst),
-                _ => {}
+            let op = sv.op(inst);
+            if op == Op::And {
+                last_and_pos = Some(inst);
+            } else if op == Op::Load {
+                load_pos = Some(inst);
             }
         }
-        let last_and = last_and_pos.unwrap();
-        let load_inst = load_pos.unwrap();
+        let last_and = must_some(last_and_pos);
+        let load_inst = must_some(load_pos);
         assert!(
             last_and < load_inst,
             "expected dying-state Op::And ({last_and}) to run BEFORE back-edge-only Op::Load ({load_inst})"
@@ -2276,10 +2307,10 @@ mod tests {
 
         for &(nv, st, mk) in &[(1u64, 0u64, 0xffu64), (5, 2, 0x3), (12, 7, 0x5)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(st)), Val::Int(u128::from(mk))];
-            let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)) else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r0, r1, "backedge load schedule mismatch on ({nv}, {st}, {mk})");
@@ -2314,34 +2345,29 @@ mod tests {
         b2.begin(out_blk);
         let r_out = b2.param(Ty::I64);
         b2.ret(&[r_out]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
-        let sched2 = schedule_dag(func2.view(), TestHeap).unwrap();
+        let sched2 = must_ok(schedule_dag(func2.view(), TestHeap));
         let sv2 = sched2.func.view();
-        verify(sv2).unwrap();
+        must_ok(verify(sv2));
         let mut add_pos2 = None;
         let mut load_pos2 = None;
         for inst in sv2.block(Block(0)) {
-            match sv2.op(inst) {
-                Op::Add => add_pos2 = Some(inst),
-                Op::Load => load_pos2 = Some(inst),
-                _ => {}
+            let op = sv2.op(inst);
+            if op == Op::Add {
+                add_pos2 = Some(inst);
+            } else if op == Op::Load {
+                load_pos2 = Some(inst);
             }
         }
         assert!(
-            load_pos2.unwrap() < add_pos2.unwrap(),
+            must_some(load_pos2) < must_some(add_pos2),
             "expected Br-cond-feeding Op::Load to still be hoisted above independent Op::Add"
         );
     }
 
     #[test]
     fn schedule_dag_defers_edge_only_select_until_non_edge_kills_shared_operand() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `decode_exec_leaf_single`: `next_r2 = select(rc < 2, r2, r1)` feeds ONLY the
         // loop back-edge (`edge_only`), while `rep_hi = select(rc == 2, r2, r0_m2)` ALSO reads
         // `r2` and feeds non-edge work (`Add` -> `Store`). Even though `next_r2` appears first
@@ -2407,13 +2433,15 @@ mod tests {
         b.begin(exit_blk);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
-        let mut val_uses = filled(sv.len(), 0u32, &TestHeap);
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let mut val_uses = crate::simplify::scratch_filled(sv.len(), 0u32, wave_alloc);
         for inst in 0..sv.len() {
             // Operand-only: separates the non-edge select from the edge-only one.
             for_each_operand_use(&sv, inst, |v| {
@@ -2434,8 +2462,8 @@ mod tests {
                 }
             }
         }
-        let non_edge_pos = non_edge_sel.unwrap();
-        let edge_only_pos = edge_only_sel.unwrap();
+        let non_edge_pos = must_some(non_edge_sel);
+        let edge_only_pos = must_some(edge_only_sel);
         assert!(
             non_edge_pos < edge_only_pos,
             "expected non-edge Op::Select ({non_edge_pos}) killing `r2` to run BEFORE edge-only Op::Select ({edge_only_pos})"
@@ -2449,10 +2477,10 @@ mod tests {
                 Val::Int(29),
                 Val::Int(47),
             ];
-            let Outcome::Returned(r_before) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r_before) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)) else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r_before, r_after, "edge-only select deferral mismatch on rc={rc_v}");
@@ -2461,12 +2489,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_liveout_select_with_cold_exit_store_and_hoists_load_after_kill() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // 1. Mirrors `decode_exec_leaf_single`: `next_r2 = select(rc < 2, r2, r1)` is passed on
         //    the hot loop back-edge AND directly stored to `st.rep[2]` in a cold bail-out block
         //    (so `total_val_uses[next_r2] > 0`, i.e. NOT globally edge-only!). Inside the loop
@@ -2535,14 +2557,16 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, bail_p, 0, MemAttrs::aligned(3));
         let final_res = b.binary(Op::Add, Flags::NONE, res, saved);
         b.ret(&[final_res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
-        let mut same_blk_uses = filled(sv.len(), 0u32, &TestHeap);
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let mut same_blk_uses = crate::simplify::scratch_filled(sv.len(), 0u32, wave_alloc);
         for inst in loop_range.clone() {
             // Operand-only: separates a select with an in-block reader from an edge-only one.
             for_each_operand_use(&sv, inst, |v| {
@@ -2562,8 +2586,8 @@ mod tests {
                 }
             }
         }
-        let rep_hi_pos = rep_hi_sel.unwrap();
-        let next_r2_pos = next_r2_sel.unwrap();
+        let rep_hi_pos = must_some(rep_hi_sel);
+        let next_r2_pos = must_some(next_r2_sel);
         assert!(
             rep_hi_pos < next_r2_pos,
             "expected rep_hi Op::Select ({rep_hi_pos}) killing `r2` to run BEFORE live-out-only next_r2 Op::Select ({next_r2_pos}) even with cold bail store"
@@ -2578,11 +2602,11 @@ mod tests {
                 Val::Int(47),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -2648,26 +2672,28 @@ mod tests {
         b2.begin(exit_blk2);
         let res2 = b2.param(Ty::I64);
         b2.ret(&[res2]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
-        let sched2 = schedule_dag(func2.view(), TestHeap).unwrap();
+        let sched2 = must_ok(schedule_dag(func2.view(), TestHeap));
         let sv2 = sched2.func.view();
-        verify(sv2).unwrap();
+        must_ok(verify(sv2));
 
         let mut and_pos = None;
         let mut load_pos = None;
         let mut xor_pos = None;
         for inst in sv2.block(Block(1)) {
-            match sv2.op(inst) {
-                Op::And => and_pos = Some(inst),
-                Op::Load => load_pos = Some(inst),
-                Op::Xor => xor_pos = Some(inst),
-                _ => {}
+            let op = sv2.op(inst);
+            if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Load {
+                load_pos = Some(inst);
+            } else if op == Op::Xor {
+                xor_pos = Some(inst);
             }
         }
-        let and_i = and_pos.unwrap();
-        let load_i = load_pos.unwrap();
-        let xor_i = xor_pos.unwrap();
+        let and_i = must_some(and_pos);
+        let load_i = must_some(load_pos);
+        let xor_i = must_some(xor_pos);
         assert!(
             and_i < load_i,
             "expected dying-state Op::And ({and_i}) to run BEFORE back-edge Op::Load ({load_i})"
@@ -2685,11 +2711,11 @@ mod tests {
                 Val::Int(u128::from(xv)),
             ];
             let Outcome::Returned(r0) =
-                eval::run_in(func2.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func2.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv2, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv2, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r0, r1, "post-kill load hoist mismatch on ({nv}, {stv}, {mk}, {xv})");
@@ -2698,12 +2724,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_multiblock_loop_exit_select_when_early_exit_reads_param() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // 1. Exact multi-block loop shape of `decode_exec_leaf_single`:
         //    - `loop_hdr` (Block 1) owns param `r2` and has an early exit to `exit_done` reading
         //      `r2` (making `use_block[r2] == MULTI_BLOCK`, so `seg_live_out[r2] == true`).
@@ -2782,14 +2802,16 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, bail_p, 0, MemAttrs::aligned(3));
         let bail_res = b.binary(Op::Add, Flags::NONE, next_acc, saved);
         b.ret(&[bail_res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let body_range = sv.block(Block(2));
-        let mut same_blk_uses = filled(sv.len(), 0u32, &TestHeap);
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let mut same_blk_uses = crate::simplify::scratch_filled(sv.len(), 0u32, wave_alloc);
         for inst in body_range.clone() {
             // Operand-only: separates a select with an in-block reader from an edge-only one.
             for_each_operand_use(&sv, inst, |v| {
@@ -2809,8 +2831,8 @@ mod tests {
                 }
             }
         }
-        let rep_hi_pos = rep_hi_sel.unwrap();
-        let next_r2_pos = next_r2_sel.unwrap();
+        let rep_hi_pos = must_some(rep_hi_sel);
+        let next_r2_pos = must_some(next_r2_sel);
         assert!(
             rep_hi_pos < next_r2_pos,
             "expected rep_hi Op::Select ({rep_hi_pos}) to run BEFORE multi-block back-edge next_r2 Op::Select ({next_r2_pos})"
@@ -2832,11 +2854,11 @@ mod tests {
                 Val::Int(u128::from(r2_v)),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -2901,23 +2923,24 @@ mod tests {
         b2.begin(bail2);
         let bail_res2 = b2.binary(Op::Add, Flags::NONE, next_acc2, next_st);
         b2.ret(&[bail_res2]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
-        let sched2 = schedule_dag(func2.view(), TestHeap).unwrap();
+        let sched2 = must_ok(schedule_dag(func2.view(), TestHeap));
         let sv2 = sched2.func.view();
-        verify(sv2).unwrap();
+        must_ok(verify(sv2));
 
         let mut and_pos = None;
         let mut load_pos = None;
         for inst in sv2.block(Block(2)) {
-            match sv2.op(inst) {
-                Op::And => and_pos = Some(inst),
-                Op::Load => load_pos = Some(inst),
-                _ => {}
+            let op = sv2.op(inst);
+            if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Load {
+                load_pos = Some(inst);
             }
         }
-        let and_i = and_pos.unwrap();
-        let load_i = load_pos.unwrap();
+        let and_i = must_some(and_pos);
+        let load_i = must_some(load_pos);
         assert!(
             and_i < load_i,
             "expected dying-state Op::And ({and_i}) to run BEFORE multi-block back-edge Load->Zext ({load_i})"
@@ -2930,11 +2953,11 @@ mod tests {
                 Val::Int(u128::from(mk)),
             ];
             let Outcome::Returned(r0) =
-                eval::run_in(func2.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func2.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv2, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv2, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(
@@ -2946,12 +2969,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_tracks_transitive_latch_param_loop_replacement() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `decode_exec_leaf_single`:
         // - `hdr(r1, r2, r3, rem)` has an early exit reading `r2` (so `r2` is `MULTI_BLOCK` /
         //   `seg_live_out == true`).
@@ -3059,16 +3076,18 @@ mod tests {
         let done_s1 = b.binary(Op::Add, Flags::NONE, done_acc, done_r1);
         let done_res = b.binary(Op::Add, Flags::NONE, done_s1, done_r2);
         b.ret(&[done_res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let hdr_params = sv.params(Block(1));
         let r2_vi = hdr_params.start + 1;
         let body_range = sv.block(Block(2));
-        let mut same_blk_uses = filled(sv.len(), 0u32, &TestHeap);
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let mut same_blk_uses = crate::simplify::scratch_filled(sv.len(), 0u32, wave_alloc);
         for inst in body_range.clone() {
             // Operand-only: separates a select with an in-block reader from an edge-only one.
             for_each_operand_use(&sv, inst, |v| {
@@ -3097,8 +3116,8 @@ mod tests {
                 }
             }
         }
-        let r2_or_hi_pos = r2_or_hi_sel.unwrap();
-        let next_r2_pos = next_r2_sel.unwrap();
+        let r2_or_hi_pos = must_some(r2_or_hi_sel);
+        let next_r2_pos = must_some(next_r2_sel);
         assert!(
             r2_or_hi_pos < next_r2_pos,
             "expected r2_or_hi Op::Select ({r2_or_hi_pos}) to run BEFORE transitive latch-param next_r2 Op::Select ({next_r2_pos})"
@@ -3120,11 +3139,11 @@ mod tests {
                 Val::Int(47),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3194,9 +3213,9 @@ mod tests {
             move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
         );
         for j in 0..4 {
-            let ka = ks.get(j * 3).copied().unwrap();
-            let kb = ks.get(j * 3 + 1).copied().unwrap();
-            let kc = ks.get(j * 3 + 2).copied().unwrap();
+            let ka = must_some(ks.get(j * 3).copied());
+            let kb = must_some(ks.get(j * 3 + 1).copied());
+            let kc = must_some(ks.get(j * 3 + 2).copied());
             let a = b.binary(Op::Mul, Flags::NONE, x, ka);
             let bv = b.binary(Op::Mul, Flags::NONE, y, kb);
             let c = b.binary(Op::Mul, Flags::NONE, x, kc);
@@ -3204,10 +3223,10 @@ mod tests {
             let w = b.binary(Op::Xor, Flags::NONE, ab, c);
             with alloc = wave_alloc { chain_outs.push(w) };
         }
-        let w0 = chain_outs.get(0).copied().unwrap();
-        let w1 = chain_outs.get(1).copied().unwrap();
-        let w2 = chain_outs.get(2).copied().unwrap();
-        let w3 = chain_outs.get(3).copied().unwrap();
+        let w0 = must_some(chain_outs.get(0).copied());
+        let w1 = must_some(chain_outs.get(1).copied());
+        let w2 = must_some(chain_outs.get(2).copied());
+        let w3 = must_some(chain_outs.get(3).copied());
         let s01 = b.binary(Op::Xor, Flags::NONE, w0, w1);
         let s23 = b.binary(Op::Xor, Flags::NONE, w2, w3);
         let sum = b.binary(Op::Add, Flags::NONE, s01, s23);
@@ -3218,7 +3237,7 @@ mod tests {
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
             move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
         );
-        for &p in &live_params {
+        for &p in live_params.iter() {
             with alloc = wave_alloc { back_args.push(p) };
         }
         with alloc = wave_alloc { back_args.push(x) };
@@ -3231,36 +3250,23 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, out_p, 0, MemAttrs::aligned(3));
         let mut acc = b.binary(Op::Add, Flags::NONE, saved, x);
         acc = b.binary(Op::Add, Flags::NONE, acc, y);
-        for &p in &live_params {
+        for &p in live_params.iter() {
             acc = b.binary(Op::Add, Flags::NONE, acc, p);
         }
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         // Measure peak live intra-segment values inside `loop_blk` (`Block(1)`).
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
         let term = loop_range.end - 1;
-        let mut rem_uses = filled(sv.len(), 0u32, &TestHeap);
-        let mut inst_ops: Vec<Vec<usize, TestHeap>, TestHeap> =
-            Vec::with_capacity_in(sv.len(), TestHeap);
-        for inst in 0..sv.len() {
-            let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            for_each_use(&sv, inst, |v| {
-                let vi = to_idx(v);
-                if ops.scan_for(&vi).is_none() {
-                    ops.push(vi);
-                    if let Some(slot) = rem_uses.get_mut(vi) {
-                        *slot += 1;
-                    }
-                }
-            });
-            inst_ops.push(ops);
-        }
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let (mut rem_uses, inst_ops) = operand_uses(&sv, wave_alloc);
 
         let mut intra_live = 0usize;
         let mut peak_intra = 0usize;
@@ -3270,7 +3276,7 @@ mod tests {
                 intra_live += 1;
             }
             if let Some(ops) = inst_ops.get(inst) {
-                for &vi in ops {
+                for &vi in ops.iter() {
                     if vi >= seg_start
                         && vi < term
                         && counts_for_live_pressure(Ty(at_u16(sv.tys, vi)), sv.op(vi))
@@ -3302,11 +3308,11 @@ mod tests {
         for &(nv, sv_in) in &[(1u64, 7u64), (3, 19), (5, 41)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(sv_in))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3319,12 +3325,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_exit_only_packed_word_extractions_until_non_exit_consumer_runs() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `decode_exec_leaf_single`: a packed-word load `e_of` feeds BOTH a multi-step
         // non-exit compute chain (`ll0 -> ll1 -> ll2 -> of_val -> Store`) and multi-op
         // `only_feeds_exit` extraction chains (`Lshr(56) -> Not`, `Lshr(32) -> And(0xffff) -> Add`).
@@ -3398,11 +3398,11 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, out_p, 0, MemAttrs::aligned(3));
         let res = b.binary(Op::Add, Flags::NONE, s1, saved);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -3423,34 +3423,33 @@ mod tests {
         let mut and_pos = None;
         let mut not_pos = None;
         for inst in seg_start..term {
-            match sv.op(inst) {
-                Op::Add => {
-                    let mut reads_e_of = false;
-                    // Operand-only: an `add` has no targets.
-                    for_each_operand_use(&sv, inst, |v| {
-                        if to_idx(v) == seg_start {
-                            reads_e_of = true;
-                        }
-                    });
-                    if reads_e_of {
-                        of_val_pos = Some(inst);
+            let op = sv.op(inst);
+            if op == Op::Add {
+                let mut reads_e_of = false;
+                // Operand-only: an `add` has no targets.
+                for_each_operand_use(&sv, inst, |v| {
+                    if to_idx(v) == seg_start {
+                        reads_e_of = true;
                     }
+                });
+                if reads_e_of {
+                    of_val_pos = Some(inst);
                 }
-                Op::Lshr => {
-                    lshr_count += 1;
-                    if first_lshr_pos.is_none() {
-                        first_lshr_pos = Some(inst);
-                    }
+            } else if op == Op::Lshr {
+                lshr_count += 1;
+                if first_lshr_pos.is_none() {
+                    first_lshr_pos = Some(inst);
                 }
-                Op::And => and_pos = Some(inst),
-                Op::Not => not_pos = Some(inst),
-                _ => {}
+            } else if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Not {
+                not_pos = Some(inst);
             }
         }
-        let of_val_i = of_val_pos.unwrap();
-        let first_lshr_i = first_lshr_pos.unwrap();
-        let and_i = and_pos.unwrap();
-        let not_i = not_pos.unwrap();
+        let of_val_i = must_some(of_val_pos);
+        let first_lshr_i = must_some(first_lshr_pos);
+        let and_i = must_some(and_pos);
+        let not_i = must_some(not_pos);
         assert_eq!(lshr_count, 2);
         assert!(
             of_val_i < first_lshr_i,
@@ -3466,22 +3465,9 @@ mod tests {
         );
 
         // 3. Peak live intra-segment values stay strictly lower than early hoisting (<= 5 vs 6).
-        let mut rem_uses = filled(sv.len(), 0u32, &TestHeap);
-        let mut inst_ops: Vec<Vec<usize, TestHeap>, TestHeap> =
-            Vec::with_capacity_in(sv.len(), TestHeap);
-        for inst in 0..sv.len() {
-            let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            for_each_use(&sv, inst, |v| {
-                let vi = to_idx(v);
-                if ops.scan_for(&vi).is_none() {
-                    ops.push(vi);
-                    if let Some(slot) = rem_uses.get_mut(vi) {
-                        *slot += 1;
-                    }
-                }
-            });
-            inst_ops.push(ops);
-        }
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let (mut rem_uses, inst_ops) = operand_uses(&sv, wave_alloc);
         let mut intra_live = 0usize;
         let mut peak_intra = 0usize;
         for inst in seg_start..term {
@@ -3490,7 +3476,7 @@ mod tests {
                 intra_live += 1;
             }
             if let Some(ops) = inst_ops.get(inst) {
-                for &vi in ops {
+                for &vi in ops.iter() {
                     if vi >= seg_start
                         && vi < term
                         && counts_for_live_pressure(Ty(at_u16(sv.tys, vi)), sv.op(vi))
@@ -3527,11 +3513,11 @@ mod tests {
                 Val::Int(u128::from(bits_v)),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3628,7 +3614,7 @@ mod tests {
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(17) },
             move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
         );
-        for &p in &live_params {
+        for &p in live_params.iter() {
             with alloc = wave_alloc { back_args.push(p) };
         }
         with alloc = wave_alloc { back_args.push(bits) };
@@ -3652,15 +3638,15 @@ mod tests {
         let mut res = b.binary(Op::Xor, Flags::NONE, out_of, out_nb);
         res = b.binary(Op::Add, Flags::NONE, res, out_val);
         res = b.binary(Op::Add, Flags::NONE, res, saved);
-        for &p in &live_params {
+        for &p in live_params.iter() {
             res = b.binary(Op::Add, Flags::NONE, res, p);
         }
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -3674,41 +3660,41 @@ mod tests {
         let mut not_pos = None;
         let mut next_of_pos = None;
         for inst in seg_start..term {
-            match sv.op(inst) {
-                Op::Load => load_pos = Some(inst),
-                Op::Add => {
-                    if Ty(at_u16(sv.tys, inst)) == Ty::I32 {
-                        of_val_pos = Some(inst);
-                    } else if let Some(and_i) = and_pos {
-                        let mut reads_and = false;
-                        // Operand-only: an `add` has no targets.
-                        for_each_operand_use(&sv, inst, |v| {
-                            if to_idx(v) == and_i {
-                                reads_and = true;
-                            }
-                        });
-                        if reads_and {
-                            next_of_pos = Some(inst);
+            let op = sv.op(inst);
+            if op == Op::Load {
+                load_pos = Some(inst);
+            } else if op == Op::Add {
+                if Ty(at_u16(sv.tys, inst)) == Ty::I32 {
+                    of_val_pos = Some(inst);
+                } else if let Some(and_i) = and_pos {
+                    let mut reads_and = false;
+                    // Operand-only: an `add` has no targets.
+                    for_each_operand_use(&sv, inst, |v| {
+                        if to_idx(v) == and_i {
+                            reads_and = true;
                         }
+                    });
+                    if reads_and {
+                        next_of_pos = Some(inst);
                     }
                 }
-                Op::Lshr => {
-                    lshr_count += 1;
-                    if first_lshr_pos.is_none() {
-                        first_lshr_pos = Some(inst);
-                    }
+            } else if op == Op::Lshr {
+                lshr_count += 1;
+                if first_lshr_pos.is_none() {
+                    first_lshr_pos = Some(inst);
                 }
-                Op::And => and_pos = Some(inst),
-                Op::Not => not_pos = Some(inst),
-                _ => {}
+            } else if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Not {
+                not_pos = Some(inst);
             }
         }
-        let load_i = load_pos.unwrap();
-        let of_val_i = of_val_pos.unwrap();
-        let first_lshr_i = first_lshr_pos.unwrap();
-        let and_i = and_pos.unwrap();
-        let not_i = not_pos.unwrap();
-        let next_of_i = next_of_pos.unwrap();
+        let load_i = must_some(load_pos);
+        let of_val_i = must_some(of_val_pos);
+        let first_lshr_i = must_some(first_lshr_pos);
+        let and_i = must_some(and_pos);
+        let not_i = must_some(not_pos);
+        let next_of_i = must_some(next_of_pos);
         assert_eq!(lshr_count, 2);
         assert!(
             load_i < of_val_i,
@@ -3731,22 +3717,9 @@ mod tests {
             "expected non-exit Add ({of_val_i}) to run BEFORE deferred exit-only next_of Op::Add ({next_of_i})"
         );
 
-        let mut rem_uses = filled(sv.len(), 0u32, &TestHeap);
-        let mut inst_ops: Vec<Vec<usize, TestHeap>, TestHeap> =
-            Vec::with_capacity_in(sv.len(), TestHeap);
-        for inst in 0..sv.len() {
-            let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            for_each_use(&sv, inst, |v| {
-                let vi = to_idx(v);
-                if ops.scan_for(&vi).is_none() {
-                    ops.push(vi);
-                    if let Some(slot) = rem_uses.get_mut(vi) {
-                        *slot += 1;
-                    }
-                }
-            });
-            inst_ops.push(ops);
-        }
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let (mut rem_uses, inst_ops) = operand_uses(&sv, wave_alloc);
         let mut intra_live = 0usize;
         let mut peak_intra = 0usize;
         for inst in seg_start..term {
@@ -3755,7 +3728,7 @@ mod tests {
                 intra_live += 1;
             }
             if let Some(ops) = inst_ops.get(inst) {
-                for &vi in ops {
+                for &vi in ops.iter() {
                     if vi >= seg_start
                         && vi < term
                         && counts_for_live_pressure(Ty(at_u16(sv.tys, vi)), sv.op(vi))
@@ -3791,11 +3764,11 @@ mod tests {
                 Val::Int(u128::from(bits_v)),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3808,12 +3781,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_does_not_hoist_iv_ptr_add_above_loop_loads() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `xxh64`'s 32-byte stripe loop: `ptr_next = ptr_add(ptr, 32)` feeds BOTH the
         // loop back-edge (`ptr`) and the terminator's `icmp(ptr_next, end) -> br`. All 4 loads
         // (`ptr + 0/8/16/24`) must schedule back-to-back at the top of the loop segment for
@@ -3837,7 +3804,7 @@ mod tests {
         for k in 0u128..8 {
             let off_val = b.iconst(Ty::I64, (k + 1) * 0x0102_0304_0506_0708);
             let elem = b.binary(Op::Add, Flags::NONE, seed, off_val);
-            let off = i32::try_from(k * 8).unwrap();
+            let off = must_ok(i32::try_from(k * 8));
             b.store(Flags::NONE, elem, buf, off, MemAttrs::aligned(3));
         }
         let c32 = b.iconst(Ty::I64, 32);
@@ -3903,11 +3870,11 @@ mod tests {
         let s23 = b.binary(Op::Add, Flags::NONE, rv3, rv4);
         let res = b.binary(Op::Xor, Flags::NONE, s01, s23);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -3915,13 +3882,12 @@ mod tests {
         let mut last_load_pos = None;
         let mut ptr_add_pos = None;
         for inst in loop_range {
-            match sv.op(inst) {
-                Op::Load => {
-                    load_count += 1;
-                    last_load_pos = Some(inst);
-                }
-                Op::PtrAdd => ptr_add_pos = Some(inst),
-                _ => {}
+            let op = sv.op(inst);
+            if op == Op::Load {
+                load_count += 1;
+                last_load_pos = Some(inst);
+            } else if op == Op::PtrAdd {
+                ptr_add_pos = Some(inst);
             }
         }
         assert_eq!(load_count, 4);
@@ -3935,8 +3901,8 @@ mod tests {
             [Op::Load, Op::Load, Op::Load, Op::Load],
             "expected all 4 loop loads to schedule back-to-back at the top of the loop segment"
         );
-        let last_load = last_load_pos.unwrap();
-        let ptr_add = ptr_add_pos.unwrap();
+        let last_load = must_some(last_load_pos);
+        let ptr_add = must_some(ptr_add_pos);
         assert!(
             last_load < ptr_add,
             "expected all 4 Op::Load ops (last at {last_load}) to schedule strictly BEFORE IV Op::PtrAdd ({ptr_add})"
@@ -3945,11 +3911,11 @@ mod tests {
         for &(sv_in, ex_in) in &[(0u64, 0u64), (7, 13), (0xdead_beef, 0xcafe_babe)] {
             let args = [Val::Int(u128::from(sv_in)), Val::Int(u128::from(ex_in))];
             let Outcome::Returned(r0) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r0, r1, "xxh64 IV ptr_add schedule mismatch on ({sv_in:#x}, {ex_in:#x})");
@@ -3958,12 +3924,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_hoists_ready_load_ahead_of_zero_delta_alu_under_moderate_pressure() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `lz77_scan_default_leaf` (`inner_scan` Lane 1): under `high_pressure` with
         // `seg_live_through = 14`, `region_live` starts at 9 (`drain` drops it to 8 -> total
         // `22 >= TOTAL_GPR_BUDGET`, `< LOAD_HOIST_PRESSURE_LIMIT`). A strictly draining op
@@ -3996,26 +3956,26 @@ mod tests {
             let or_k2 = b.iconst(Ty::I64, 0x2468_ace1);
             let tbl_init = b.binary(Op::Xor, Flags::NONE, seed, or_k1);
             b.store(Flags::NONE, tbl_init, tbl_p, 0, MemAttrs::aligned(3));
-            let mut init_args: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through + 9, TestHeap);
+            let wave_allocator = blaze_own::Erased::new(TestHeap);
+            let wave_alloc = wave_allocator.handle();
+            let mut init_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
             for i in 0..live_through {
-                let off = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
-                init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+                let off = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
+                with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
-            init_args.push(tbl_p);
+            with alloc = wave_alloc { init_args.push(tbl_p) };
             for i in 0u128..7 {
                 let off = b.iconst(Ty::I64, 100 + i * 7);
-                init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+                with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
-            init_args.push(n);
+            with alloc = wave_alloc { init_args.push(n) };
             let init_slice: &[crate::Value] = &init_args;
             b.jump((loop_blk, init_slice));
 
             b.begin(loop_blk);
-            let mut live_params: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through, TestHeap);
+            let mut live_params = crate::simplify::scratch_vec(live_through, wave_alloc);
             for _ in 0..live_through {
-                live_params.push(b.param(Ty::I64));
+                with alloc = wave_alloc { live_params.push(b.param(Ty::I64)) };
             }
             let tbl_ptr = b.param(Ty::PTR);
             let a0 = b.param(Ty::I64);
@@ -4044,20 +4004,19 @@ mod tests {
             let cont = b.icmp(IntCond::Ne, next_rem, c0);
             b.store(Flags::NONE, final_sum, out_p, 0, MemAttrs::aligned(3));
 
-            let mut back_args: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through + 9, TestHeap);
-            for &p in &live_params {
-                back_args.push(p);
+            let mut back_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
+            for &p in live_params.iter() {
+                with alloc = wave_alloc { back_args.push(p) };
             }
-            back_args.push(tbl_ptr);
-            back_args.push(mix_alu);
-            back_args.push(mix_alu2);
-            back_args.push(mix_load);
-            back_args.push(mix_d);
-            back_args.push(mix_all);
-            back_args.push(final_sum);
-            back_args.push(final_sum);
-            back_args.push(next_rem);
+            with alloc = wave_alloc { back_args.push(tbl_ptr) };
+            with alloc = wave_alloc { back_args.push(mix_alu) };
+            with alloc = wave_alloc { back_args.push(mix_alu2) };
+            with alloc = wave_alloc { back_args.push(mix_load) };
+            with alloc = wave_alloc { back_args.push(mix_d) };
+            with alloc = wave_alloc { back_args.push(mix_all) };
+            with alloc = wave_alloc { back_args.push(final_sum) };
+            with alloc = wave_alloc { back_args.push(final_sum) };
+            with alloc = wave_alloc { back_args.push(next_rem) };
             let back_slice: &[crate::Value] = &back_args;
             b.br(Flags::NONE, cont, (loop_blk, back_slice), (exit_blk, &[final_sum]));
 
@@ -4065,20 +4024,20 @@ mod tests {
             let out_sum = b.param(Ty::I64);
             let saved = b.load(Ty::I64, Flags::NONE, out_p, 0, MemAttrs::aligned(3));
             let mut res = b.binary(Op::Add, Flags::NONE, out_sum, saved);
-            for &p in &live_params {
+            for &p in live_params.iter() {
                 res = b.binary(Op::Add, Flags::NONE, res, p);
             }
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 1. Moderate high pressure (`seg_live_through = 14`, `region_live = 9 -> 8`, total = 22
         //    >= `TOTAL_GPR_BUDGET`, `< LOAD_HOIST_PRESSURE_LIMIT`): `drain` (`delta = -1`) runs
         //    first, then `Op::Load` (`delta = +1`) hoists ahead of all `delta == 0` `And`/`Or`.
         let func = build_loop(14);
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -4109,11 +4068,11 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (3, 0x1234_5678), (5, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -4127,9 +4086,9 @@ mod tests {
         //    < `LOAD_HOIST_PRESSURE_LIMIT`): `Op::Load` still hoists at `total_live == 26` so
         //    dual hash-table probes can both launch before bitwise ALU ops.
         let func_26 = build_loop(18);
-        let sched_26 = schedule_dag(func_26.view(), TestHeap).unwrap();
+        let sched_26 = must_ok(schedule_dag(func_26.view(), TestHeap));
         let sv_26 = sched_26.func.view();
-        verify(sv_26).unwrap();
+        must_ok(verify(sv_26));
         let seg_start_26 = sv_26.params(Block(1)).end;
         assert_eq!(sv_26.op(seg_start_26), Op::Xor);
         assert_eq!(
@@ -4142,37 +4101,32 @@ mod tests {
         //    >= `LOAD_HOIST_PRESSURE_LIMIT`): `Op::Load` must NOT hoist ahead of `delta == 0`
         //    ALU until pressure drops below `LOAD_HOIST_PRESSURE_LIMIT`.
         let func_hi = build_loop(19);
-        let sched_hi = schedule_dag(func_hi.view(), TestHeap).unwrap();
+        let sched_hi = must_ok(schedule_dag(func_hi.view(), TestHeap));
         let sv_hi = sched_hi.func.view();
-        verify(sv_hi).unwrap();
+        must_ok(verify(sv_hi));
 
         let seg_start_hi = sv_hi.params(Block(1)).end;
         let mut load_pos_hi = None;
         let mut first_alu_hi = None;
         for inst in sv_hi.block(Block(1)) {
-            match sv_hi.op(inst) {
-                Op::Load => load_pos_hi = Some(inst),
-                Op::And | Op::Or if first_alu_hi.is_none() => first_alu_hi = Some(inst),
-                _ => {}
+            let op = sv_hi.op(inst);
+            if op == Op::Load {
+                load_pos_hi = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_hi.is_none() {
+                first_alu_hi = Some(inst);
             }
         }
         assert_eq!(sv_hi.op(seg_start_hi), Op::Xor);
         assert!(
-            first_alu_hi.unwrap() < load_pos_hi.unwrap(),
+            must_some(first_alu_hi) < must_some(load_pos_hi),
             "expected delta == 0 ALU ({}) to stay ahead of Op::Load ({}) at total_live >= LOAD_HOIST_PRESSURE_LIMIT",
-            first_alu_hi.unwrap(),
-            load_pos_hi.unwrap()
+            must_some(first_alu_hi),
+            must_some(load_pos_hi)
         );
     }
 
     #[test]
     fn schedule_dag_hoists_load_and_ptradd_ahead_of_zero_delta_alu_under_moderate_pressure() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `lz77_scan_default_leaf`'s `shl -> ptr_add -> load` hash-table lookup under
         // moderate high pressure (`TOTAL_GPR_BUDGET <= total_live < LOAD_HOIST_PRESSURE_LIMIT`)
         // when `Shl` and `PtrAdd` are multi-use (non-folded, so `Shl`, `PtrAdd`, and `Load` each
@@ -4207,31 +4161,31 @@ mod tests {
             for k in 0u128..8 {
                 let off_v = b.iconst(Ty::I64, (k + 1) * 0x0102_0304);
                 let init_v = b.binary(Op::Xor, Flags::NONE, seed, off_v);
-                let off = i32::try_from(k * 8).unwrap();
+                let off = must_ok(i32::try_from(k * 8));
                 b.store(Flags::NONE, init_v, tbl_p, off, MemAttrs::aligned(3));
             }
             let init_idx = b.binary(Op::And, Flags::NONE, seed, c7);
-            let mut init_args: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through + 9, TestHeap);
+            let wave_allocator = blaze_own::Erased::new(TestHeap);
+            let wave_alloc = wave_allocator.handle();
+            let mut init_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
             for i in 0..live_through {
-                let off = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
-                init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+                let off = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
+                with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
-            init_args.push(tbl_p);
-            init_args.push(init_idx);
+            with alloc = wave_alloc { init_args.push(tbl_p) };
+            with alloc = wave_alloc { init_args.push(init_idx) };
             for i in 0u128..6 {
                 let off = b.iconst(Ty::I64, 100 + i * 7);
-                init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+                with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
-            init_args.push(n);
+            with alloc = wave_alloc { init_args.push(n) };
             let init_slice: &[crate::Value] = &init_args;
             b.jump((loop_blk, init_slice));
 
             b.begin(loop_blk);
-            let mut live_params: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through, TestHeap);
+            let mut live_params = crate::simplify::scratch_vec(live_through, wave_alloc);
             for _ in 0..live_through {
-                live_params.push(b.param(Ty::I64));
+                with alloc = wave_alloc { live_params.push(b.param(Ty::I64)) };
             }
             let tbl_ptr = b.param(Ty::PTR);
             let idx = b.param(Ty::I64);
@@ -4262,20 +4216,19 @@ mod tests {
             let cont = b.icmp(IntCond::Ne, next_rem, c0);
             b.store(Flags::NONE, final_sum, elem_ptr, 0, MemAttrs::aligned(3));
 
-            let mut back_args: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through + 9, TestHeap);
-            for &p in &live_params {
-                back_args.push(p);
+            let mut back_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
+            for &p in live_params.iter() {
+                with alloc = wave_alloc { back_args.push(p) };
             }
-            back_args.push(tbl_ptr);
-            back_args.push(idx);
-            back_args.push(mix_alu);
-            back_args.push(mix_alu2);
-            back_args.push(mix_load);
-            back_args.push(mix_d);
-            back_args.push(mix_all);
-            back_args.push(final_sum);
-            back_args.push(next_rem);
+            with alloc = wave_alloc { back_args.push(tbl_ptr) };
+            with alloc = wave_alloc { back_args.push(idx) };
+            with alloc = wave_alloc { back_args.push(mix_alu) };
+            with alloc = wave_alloc { back_args.push(mix_alu2) };
+            with alloc = wave_alloc { back_args.push(mix_load) };
+            with alloc = wave_alloc { back_args.push(mix_d) };
+            with alloc = wave_alloc { back_args.push(mix_all) };
+            with alloc = wave_alloc { back_args.push(final_sum) };
+            with alloc = wave_alloc { back_args.push(next_rem) };
             let back_slice: &[crate::Value] = &back_args;
             b.br(Flags::NONE, cont, (loop_blk, back_slice), (exit_blk, &[final_sum]));
 
@@ -4283,20 +4236,20 @@ mod tests {
             let out_sum = b.param(Ty::I64);
             let saved = b.load(Ty::I64, Flags::NONE, tbl_p, 0, MemAttrs::aligned(3));
             let mut res = b.binary(Op::Add, Flags::NONE, out_sum, saved);
-            for &p in &live_params {
+            for &p in live_params.iter() {
                 res = b.binary(Op::Add, Flags::NONE, res, p);
             }
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 1. Moderate high pressure (`seg_live_through = 14`, `region_live = 9 -> 8`, total = 22
         //    -> 23 -> 24 -> 25, all `< LOAD_HOIST_PRESSURE_LIMIT`): `drain` (`delta = -1`) runs
         //    first, then `Shl`, `PtrAdd`, and `Op::Load` all hoist ahead of `delta == 0` `And`/`Or`.
         let func = build_loop(14);
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -4327,11 +4280,11 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (3, 0x1234_5678), (5, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -4345,9 +4298,9 @@ mod tests {
         //    -> 25 -> 26, all `< LOAD_HOIST_PRESSURE_LIMIT`): `Shl` (at 24), `PtrAdd` (at 25),
         //    and `Op::Load` (at `total_live == 26`) still hoist ahead of `delta == 0` `And`/`Or`.
         let func_26 = build_loop(16);
-        let sched_26 = schedule_dag(func_26.view(), TestHeap).unwrap();
+        let sched_26 = must_ok(schedule_dag(func_26.view(), TestHeap));
         let sv_26 = sched_26.func.view();
-        verify(sv_26).unwrap();
+        must_ok(verify(sv_26));
         let seg_start_26 = sv_26.params(Block(1)).end;
         assert_eq!(
             [
@@ -4364,9 +4317,9 @@ mod tests {
         //    >= `LOAD_HOIST_PRESSURE_LIMIT`): `Shl`, `PtrAdd`, and `Op::Load` must NOT hoist ahead
         //    of `delta == 0` ALU until pressure drops below `LOAD_HOIST_PRESSURE_LIMIT`.
         let func_hi = build_loop(19);
-        let sched_hi = schedule_dag(func_hi.view(), TestHeap).unwrap();
+        let sched_hi = must_ok(schedule_dag(func_hi.view(), TestHeap));
         let sv_hi = sched_hi.func.view();
-        verify(sv_hi).unwrap();
+        must_ok(verify(sv_hi));
 
         let seg_start_hi = sv_hi.params(Block(1)).end;
         let mut shl_pos_hi = None;
@@ -4374,19 +4327,22 @@ mod tests {
         let mut load_pos_hi = None;
         let mut first_alu_hi = None;
         for inst in sv_hi.block(Block(1)) {
-            match sv_hi.op(inst) {
-                Op::Shl => shl_pos_hi = Some(inst),
-                Op::PtrAdd => ptr_add_pos_hi = Some(inst),
-                Op::Load => load_pos_hi = Some(inst),
-                Op::And | Op::Or if first_alu_hi.is_none() => first_alu_hi = Some(inst),
-                _ => {}
+            let op = sv_hi.op(inst);
+            if op == Op::Shl {
+                shl_pos_hi = Some(inst);
+            } else if op == Op::PtrAdd {
+                ptr_add_pos_hi = Some(inst);
+            } else if op == Op::Load {
+                load_pos_hi = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_hi.is_none() {
+                first_alu_hi = Some(inst);
             }
         }
         assert_eq!(sv_hi.op(seg_start_hi), Op::Xor);
-        let first_alu = first_alu_hi.unwrap();
-        let shl_pos = shl_pos_hi.unwrap();
-        let ptr_add_pos = ptr_add_pos_hi.unwrap();
-        let load_pos = load_pos_hi.unwrap();
+        let first_alu = must_some(first_alu_hi);
+        let shl_pos = must_some(shl_pos_hi);
+        let ptr_add_pos = must_some(ptr_add_pos_hi);
+        let load_pos = must_some(load_pos_hi);
         assert!(
             first_alu < shl_pos && shl_pos < ptr_add_pos && ptr_add_pos < load_pos,
             "expected delta == 0 ALU ({first_alu}) to stay ahead of Shl ({shl_pos}) -> PtrAdd ({ptr_add_pos}) -> Load ({load_pos}) at total_live >= LOAD_HOIST_PRESSURE_LIMIT"
@@ -4463,11 +4419,11 @@ mod tests {
         let sum = b.binary(Op::Add, Flags::NONE, s01, er2);
         b.ret(&[sum]);
 
-        let func = b.finish().unwrap();
-        verify(func.view()).unwrap();
-        let out = schedule_dag(func.view(), TestHeap).unwrap();
+        let func = must_ok(b.finish());
+        must_ok(verify(func.view()));
+        let out = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = out.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let mut select_fams = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -4486,11 +4442,11 @@ mod tests {
         );
 
         let args = [Val::Int(12), Val::Int(10), Val::Int(20), Val::Int(30)];
-        let Outcome::Returned(r_before) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+        let Outcome::Returned(r_before) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
         else {
             panic!()
         };
-        let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+        let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
             panic!()
         };
         assert_eq!(r_before, r_after);
@@ -4498,12 +4454,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_folded_shl_ptradd_does_not_inflate_pressure_and_hoists_second_table_load() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `lz77_scan_default_leaf` Lane 0's dual L1/L2 hash-table probes where each
         // single-use `Shl(idx, 2) -> PtrAdd(table, shl) -> Load(ptr)` lowers on AArch64 to a
         // single `[base, idx, lsl #2]` instruction with zero intermediate physical registers.
@@ -4545,36 +4495,36 @@ mod tests {
                 let init_v1 = b.binary(Op::Xor, Flags::NONE, seed32, off_v1);
                 let off_v2 = b.iconst(Ty::I32, (k + 11) * 0x0506_0708);
                 let init_v2 = b.binary(Op::Xor, Flags::NONE, seed32, off_v2);
-                let off = i32::try_from(k * 4).unwrap();
+                let off = must_ok(i32::try_from(k * 4));
                 b.store(Flags::NONE, init_v1, tbl1_p, off, MemAttrs::aligned(2));
                 b.store(Flags::NONE, init_v2, tbl2_p, off, MemAttrs::aligned(2));
             }
             let init_idx1 = b.binary(Op::And, Flags::NONE, seed, c7);
             let shifted_seed = b.binary(Op::Lshr, Flags::NONE, seed, c3);
             let init_idx2 = b.binary(Op::And, Flags::NONE, shifted_seed, c7);
-            let mut init_args: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through + 9, TestHeap);
+            let wave_allocator = blaze_own::Erased::new(TestHeap);
+            let wave_alloc = wave_allocator.handle();
+            let mut init_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
             for i in 0..live_through {
-                let off = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
-                init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+                let off = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
+                with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
-            init_args.push(tbl1_p);
-            init_args.push(tbl2_p);
-            init_args.push(init_idx1);
-            init_args.push(init_idx2);
+            with alloc = wave_alloc { init_args.push(tbl1_p) };
+            with alloc = wave_alloc { init_args.push(tbl2_p) };
+            with alloc = wave_alloc { init_args.push(init_idx1) };
+            with alloc = wave_alloc { init_args.push(init_idx2) };
             for i in 0u128..4 {
                 let off = b.iconst(Ty::I64, 100 + i * 7);
-                init_args.push(b.binary(Op::Add, Flags::NONE, seed, off));
+                with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
-            init_args.push(n);
+            with alloc = wave_alloc { init_args.push(n) };
             let init_slice: &[crate::Value] = &init_args;
             b.jump((loop_blk, init_slice));
 
             b.begin(loop_blk);
-            let mut live_params: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through, TestHeap);
+            let mut live_params = crate::simplify::scratch_vec(live_through, wave_alloc);
             for _ in 0..live_through {
-                live_params.push(b.param(Ty::I64));
+                with alloc = wave_alloc { live_params.push(b.param(Ty::I64)) };
             }
             let long_tbl = b.param(Ty::PTR);
             let short_tbl = b.param(Ty::PTR);
@@ -4608,20 +4558,19 @@ mod tests {
             let cont = b.icmp(IntCond::Ne, next_rem, c0);
             b.store(Flags::NONE, final_sum, out_p, 0, MemAttrs::aligned(3));
 
-            let mut back_args: Vec<crate::Value, TestHeap> =
-                Vec::with_capacity_in(live_through + 9, TestHeap);
-            for &p in &live_params {
-                back_args.push(p);
+            let mut back_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
+            for &p in live_params.iter() {
+                with alloc = wave_alloc { back_args.push(p) };
             }
-            back_args.push(long_tbl);
-            back_args.push(short_tbl);
-            back_args.push(idx1);
-            back_args.push(idx2);
-            back_args.push(mix_alu);
-            back_args.push(mix_alu2);
-            back_args.push(mix_loads);
-            back_args.push(final_sum);
-            back_args.push(next_rem);
+            with alloc = wave_alloc { back_args.push(long_tbl) };
+            with alloc = wave_alloc { back_args.push(short_tbl) };
+            with alloc = wave_alloc { back_args.push(idx1) };
+            with alloc = wave_alloc { back_args.push(idx2) };
+            with alloc = wave_alloc { back_args.push(mix_alu) };
+            with alloc = wave_alloc { back_args.push(mix_alu2) };
+            with alloc = wave_alloc { back_args.push(mix_loads) };
+            with alloc = wave_alloc { back_args.push(final_sum) };
+            with alloc = wave_alloc { back_args.push(next_rem) };
             let back_slice: &[crate::Value] = &back_args;
             b.br(Flags::NONE, cont, (loop_blk, back_slice), (exit_blk, &[final_sum]));
 
@@ -4629,20 +4578,20 @@ mod tests {
             let out_sum = b.param(Ty::I64);
             let saved = b.load(Ty::I64, Flags::NONE, out_p, 0, MemAttrs::aligned(3));
             let mut res = b.binary(Op::Add, Flags::NONE, out_sum, saved);
-            for &p in &live_params {
+            for &p in live_params.iter() {
                 res = b.binary(Op::Add, Flags::NONE, res, p);
             }
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 1. `seg_live_through = 16`, `region_live = 9` -> `total_live = 25`:
         //    `shl1` (25), `shl2` (25), `ptr1` (25), `load1` (25 -> 26), `ptr2` (26),
         //    `load2` (26 -> 27) ALL hoist strictly ahead of every `delta == 0` `And`/`Or` ALU op!
         let func_25 = build_dual_table_loop(16);
-        let sched_25 = schedule_dag(func_25.view(), TestHeap).unwrap();
+        let sched_25 = must_ok(schedule_dag(func_25.view(), TestHeap));
         let sv_25 = sched_25.func.view();
-        verify(sv_25).unwrap();
+        must_ok(verify(sv_25));
 
         let seg_start_25 = sv_25.params(Block(1)).end;
         assert_eq!(
@@ -4674,12 +4623,12 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (3, 0x1234_5678), (5, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func_25.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func_25.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
             let Outcome::Returned(r_after) =
-                eval::run_in(sv_25, &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(sv_25, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -4694,23 +4643,25 @@ mod tests {
         //    while `load2` (`delta == +1` at `total_live == 27`) waits behind `And`/`Or` until
         //    pressure drains back below `LOAD_HOIST_PRESSURE_LIMIT`.
         let func_26 = build_dual_table_loop(17);
-        let sched_26 = schedule_dag(func_26.view(), TestHeap).unwrap();
+        let sched_26 = must_ok(schedule_dag(func_26.view(), TestHeap));
         let sv_26 = sched_26.func.view();
-        verify(sv_26).unwrap();
+        must_ok(verify(sv_26));
         let mut first_load_26 = None;
         let mut second_load_26 = None;
         let mut first_alu_26 = None;
         for inst in sv_26.block(Block(1)) {
-            match sv_26.op(inst) {
-                Op::Load if first_load_26.is_none() => first_load_26 = Some(inst),
-                Op::Load => second_load_26 = Some(inst),
-                Op::And | Op::Or if first_alu_26.is_none() => first_alu_26 = Some(inst),
-                _ => {}
+            let op = sv_26.op(inst);
+            if op == Op::Load && first_load_26.is_none() {
+                first_load_26 = Some(inst);
+            } else if op == Op::Load {
+                second_load_26 = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_26.is_none() {
+                first_alu_26 = Some(inst);
             }
         }
-        let l1_26 = first_load_26.unwrap();
-        let l2_26 = second_load_26.unwrap();
-        let alu_26 = first_alu_26.unwrap();
+        let l1_26 = must_some(first_load_26);
+        let l2_26 = must_some(second_load_26);
+        let alu_26 = must_some(first_alu_26);
         assert!(
             l1_26 < alu_26 && alu_26 < l2_26,
             "expected first folded Load ({l1_26}) to hoist at total_live == 26 ahead of ALU ({alu_26}), and second Load ({l2_26}) to wait at total_live == 27"
@@ -4719,23 +4670,24 @@ mod tests {
         // 3. `seg_live_through = 18`, `region_live = 9` -> `total_live = 27 >=
         //    LOAD_HOIST_PRESSURE_LIMIT`: neither `Load` hoists ahead of the first `And`/`Or`.
         let func_27 = build_dual_table_loop(18);
-        let sched_27 = schedule_dag(func_27.view(), TestHeap).unwrap();
+        let sched_27 = must_ok(schedule_dag(func_27.view(), TestHeap));
         let sv_27 = sched_27.func.view();
-        verify(sv_27).unwrap();
+        must_ok(verify(sv_27));
         let mut first_load_27 = None;
         let mut first_alu_27 = None;
         for inst in sv_27.block(Block(1)) {
-            match sv_27.op(inst) {
-                Op::Load if first_load_27.is_none() => first_load_27 = Some(inst),
-                Op::And | Op::Or if first_alu_27.is_none() => first_alu_27 = Some(inst),
-                _ => {}
+            let op = sv_27.op(inst);
+            if op == Op::Load && first_load_27.is_none() {
+                first_load_27 = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_27.is_none() {
+                first_alu_27 = Some(inst);
             }
         }
         assert!(
-            first_alu_27.unwrap() < first_load_27.unwrap(),
+            must_some(first_alu_27) < must_some(first_load_27),
             "expected delta == 0 ALU ({}) to stay ahead of Op::Load ({}) at total_live >= LOAD_HOIST_PRESSURE_LIMIT",
-            first_alu_27.unwrap(),
-            first_load_27.unwrap()
+            must_some(first_alu_27),
+            must_some(first_load_27)
         );
     }
 
@@ -4825,7 +4777,7 @@ mod tests {
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(23) },
             move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
         );
-        for &p in &live_params {
+        for &p in live_params.iter() {
             with alloc = wave_alloc { back_args.push(p) };
         }
         with alloc = wave_alloc { back_args.push(shared_in) };
@@ -4854,15 +4806,15 @@ mod tests {
         res = b.binary(Op::Add, Flags::NONE, res, out_w2);
         res = b.binary(Op::Add, Flags::NONE, res, saved);
         res = b.binary(Op::Add, Flags::NONE, res, shared_in);
-        for &p in &live_params {
+        for &p in live_params.iter() {
             res = b.binary(Op::Add, Flags::NONE, res, p);
         }
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -4875,22 +4827,27 @@ mod tests {
         let mut ext_hi0_pos = None;
         let mut ext_hi1_pos = None;
         for inst in seg_start..term {
-            match sv.op(inst) {
-                Op::Add => next_bits_pos = Some(inst),
-                Op::Not => next_ml_pos = Some(inst),
-                Op::Or => w0_pos = Some(inst),
-                Op::Umax => w2_pos = Some(inst),
-                Op::Mul => ext_hi0_pos = Some(inst),
-                Op::Lshr => ext_hi1_pos = Some(inst),
-                _ => {}
+            let op = sv.op(inst);
+            if op == Op::Add {
+                next_bits_pos = Some(inst);
+            } else if op == Op::Not {
+                next_ml_pos = Some(inst);
+            } else if op == Op::Or {
+                w0_pos = Some(inst);
+            } else if op == Op::Umax {
+                w2_pos = Some(inst);
+            } else if op == Op::Mul {
+                ext_hi0_pos = Some(inst);
+            } else if op == Op::Lshr {
+                ext_hi1_pos = Some(inst);
             }
         }
-        let next_bits_i = next_bits_pos.unwrap();
-        let next_ml_i = next_ml_pos.unwrap();
-        let w0_i = w0_pos.unwrap();
-        let w2_i = w2_pos.unwrap();
-        let ext_hi0_i = ext_hi0_pos.unwrap();
-        let ext_hi1_i = ext_hi1_pos.unwrap();
+        let next_bits_i = must_some(next_bits_pos);
+        let next_ml_i = must_some(next_ml_pos);
+        let w0_i = must_some(w0_pos);
+        let w2_i = must_some(w2_pos);
+        let ext_hi0_i = must_some(ext_hi0_pos);
+        let ext_hi1_i = must_some(ext_hi1_pos);
 
         assert!(
             next_bits_i < w0_i,
@@ -4908,11 +4865,11 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (4, 0x1234_5678), (7, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };

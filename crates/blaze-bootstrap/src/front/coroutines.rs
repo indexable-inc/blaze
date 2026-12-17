@@ -68,7 +68,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
         while let Some(request) = stack.pop() {
             let Request { owner, ordinal, ref args } = request;
             self.ensure_body_checked(owner, ground, layouts, codes)?;
-            let row = self.checked_bodies[&owner].coroutines.get(&ordinal)
+            let row = self.checked_bodies.get(&owner).and_then(|entry| entry.coroutines.get(&ordinal))
                 .ok_or_else(|| BootstrapError::Build(fmt_msg(
                     format_args!("no coroutine #{ordinal} in {owner:?}"), alloc,
                 )))?;
@@ -81,7 +81,9 @@ impl<'n> BootstrapWorld<'_, 'n> {
             pre_evaluate_body_consts(
                 self, owner, args, ground, layouts, codes, &mut pre_eval, alloc, scratch,
             )?;
-            let entry = &self.checked_bodies[&owner];
+            let entry = self.checked_bodies.get(&owner).ok_or_else(|| BootstrapError::Build(fmt_msg(
+                format_args!("missing checked coroutine owner {owner:?}"), alloc,
+            )))?;
             let zir = entry.zir.view();
             let adts = BodyBuildAdts::new(self, owner, Some(&zir), &pre_eval, arena.bump());
             let mut subst = Subst { args, ground, scratch };
@@ -105,7 +107,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
             if let Err(BuildError::OpaqueOwnerUnchecked { owner: other, .. }
                 | BuildError::CoroutineOwnerUnchecked { owner: other, .. }) = &result {
                 if self.checked_bodies.get(other).is_none()
-                    && self.fn_sigs.get(other).is_some_and(|sig| sig.has_body) {
+                    && self.fn_sigs.get(other).map_or(false, |sig| sig.has_body) {
                     self.ensure_body_checked(*other, ground, layouts, codes)?;
                     stack.push(request);
                     continue;
@@ -117,8 +119,10 @@ impl<'n> BootstrapWorld<'_, 'n> {
                     format_args!("AIR/LIR coroutine #{ordinal} in `{name}`: {err:?}"), alloc,
                 ))
             })?;
-            let entry = self.checked_bodies.get_mut(&owner).expect("checked coroutine owner");
-            let row = entry.coroutines.get_mut(&ordinal).expect("checked coroutine ordinal");
+            let row = self.checked_bodies.get_mut(&owner).and_then(|entry| entry.coroutines.get_mut(&ordinal))
+                .ok_or_else(|| BootstrapError::Build(fmt_msg(
+                    format_args!("missing coroutine #{ordinal} in {owner:?} after lowering"), alloc,
+                )))?;
             row.instances.insert(request.args, BuiltCoroutine {
                 state: split.state, niche: split.niche,
                 poll: split.poll.copy_in(alloc), resume: split.resume.copy_in(alloc), drop: split.drop.copy_in(alloc),

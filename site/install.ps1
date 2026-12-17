@@ -30,7 +30,7 @@
       BLAZE_VERSION         Specific release version (e.g. '0.2' or 'v0.2.0')
       BLAZE_HOME            Installation root (default: %USERPROFILE%\.blaze)
       BLAZE_INSTALL_DIR     Override binary install directory (same as -InstallDir)
-      BLAZE_ARCHIVE         Local .exe.gz, .exe, or legacy .zip/.tar.gz/.tar.xz release asset
+      BLAZE_ARCHIVE         Local .exe.gz, .exe, or legacy .zip/.tar.gz/.tar.xz release asset (same as -Archive)
       BLAZE_NO_TOOLCHAIN    Set to '1' to skip BZEX01 sysroot streaming during install
       BLAZE_NO_COMPLETIONS  Set to '1' to skip installing shell completions
 
@@ -51,7 +51,8 @@ param(
     [switch]$NoToolchain,
     [switch]$NoCompletions,
     [switch]$NoPathUpdate,
-    [switch]$Yes
+    [switch]$Yes,
+    [string]$Archive = $env:BLAZE_ARCHIVE
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,7 +64,6 @@ if (([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType
 
 $Repo = if ($env:BLAZE_REPO) { $env:BLAZE_REPO } else { 'indexable-inc/blaze' }
 $Releases = if ($env:BLAZE_RELEASES) { $env:BLAZE_RELEASES.TrimEnd('/') } else { 'https://blaze-releases.ix.dev' }
-$ArchiveOverride = $env:BLAZE_ARCHIVE
 $SkipToolchain = $NoToolchain.IsPresent -or ($env:BLAZE_NO_TOOLCHAIN -eq '1')
 $SkipCompletions = $NoCompletions.IsPresent -or ($env:BLAZE_NO_COMPLETIONS -eq '1')
 $null = $Yes
@@ -90,9 +90,8 @@ function Step([string]$Msg) {
     }
 }
 
-if ($Source -eq 'releases' -and -not $Releases.StartsWith('https://')) {
-    Fail "BLAZE_RELEASES is '$Releases', which is not an https:// address." `
-        'A release and its checksums come from there together, so they are fetched over HTTPS only.'
+if (-not $Archive -and $Source -eq 'github' -and $Repo -notmatch '\A[a-z0-9_-]+/[a-z0-9_-][a-z0-9_.-]*\z') {
+    Fail 'BLAZE_REPO must be a GitHub owner/repository.'
 }
 
 # Normalize version / channel aliases (matching site/install.sh).
@@ -105,6 +104,10 @@ if (-not $Channel) {
 }
 if ($Channel -notin @('stable', 'canary')) {
     Fail "blaze has no channel '$Channel'." 'The channels are stable (the default) and canary.'
+}
+$Channel = $Channel.ToLowerInvariant()
+if ($Version -and $Version -cnotmatch '\Av?[0-9]+(\.[0-9]+){1,2}\z') {
+    Fail "invalid blaze version '$Version'." 'Use a version such as 0.2 or v0.2.0.'
 }
 
 # Detect native Windows host architecture (including ARM64 under x64/x86 emulation).
@@ -153,7 +156,12 @@ function Parse-Sha256Sums([string]$Text) {
         $trimmed = $line.Trim()
         if (-not $trimmed) { continue }
         if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-            $Table[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+            $Name = $Matches[2].Trim()
+            $Digest = $Matches[1].ToLowerInvariant()
+            if ($Table.ContainsKey($Name) -and $Table[$Name] -ne $Digest) {
+                Fail "conflicting SHA-256 entries for $Name."
+            }
+            $Table[$Name] = $Digest
         }
     }
     return $Table
@@ -168,6 +176,46 @@ function Verify-Sha256([string]$FilePath, [string]$ExpectedHash, [string]$AssetL
     if ($GotHash -ne $ExpectedHash) {
         Fail 'the download is not the file the release published, so it was not installed. Running this again downloads it again.' `
             "${AssetLabel}: sha256 $GotHash, expected $ExpectedHash"
+    }
+}
+
+# Check every hop before issuing its request, including GitHub asset redirects on PS 5.1.
+function Open-ReleaseResponse([Uri]$Uri, [int]$TimeoutSec) {
+    for ($Hop = 0; $Hop -le 10; $Hop++) {
+        if (-not $Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https') {
+            throw "Expected an HTTPS release URL, got $Uri"
+        }
+        $Request = [Net.HttpWebRequest]::Create($Uri)
+        $Request.UserAgent = 'blaze-install-ps1'
+        $Request.Timeout = $Request.ReadWriteTimeout = 1000 * $TimeoutSec
+        $Request.AllowAutoRedirect = $false
+        $Response = $Request.GetResponse()
+        $Status = [int]$Response.StatusCode
+        if ($Status -eq 200) { return $Response }
+        try {
+            $Location = $Response.Headers['Location']
+            if ($Status -notin @(301, 302, 303, 307, 308) -or -not $Location) {
+                throw "Unexpected HTTP status $Status for $Uri"
+            }
+            $Uri = [Uri]::new($Uri, $Location)
+        } finally {
+            $Response.Dispose()
+        }
+    }
+    throw "Too many redirects downloading $Uri"
+}
+
+function Save-ReleaseFile([Uri]$Uri, [string]$OutFile, [int]$TimeoutSec) {
+    $Response = Open-ReleaseResponse $Uri $TimeoutSec
+    try {
+        $OutputFile = [IO.File]::Create($OutFile)
+        try {
+            $Response.GetResponseStream().CopyTo($OutputFile)
+        } finally {
+            $OutputFile.Dispose()
+        }
+    } finally {
+        $Response.Dispose()
     }
 }
 
@@ -196,8 +244,7 @@ function Stream-GzipBinary(
     [string]$WantExeSha256,
     [string]$WantGzSha256,
     [string]$DestPath,
-    [string]$ScratchDir,
-    [hashtable]$Headers
+    [string]$ScratchDir
 ) {
     if ($WantExeSha256) {
         if (-not (Test-Sha256Hex $WantExeSha256)) {
@@ -206,14 +253,7 @@ function Stream-GzipBinary(
         Step "streaming $Label"
         $Resp = $null
         try {
-            $Req = [System.Net.HttpWebRequest]::Create($Url)
-            $Req.Method = 'GET'
-            $Req.UserAgent = 'blaze-install-ps1'
-            $Req.Timeout = 300000
-            $Req.ReadWriteTimeout = 300000
-            $Req.AllowAutoRedirect = $true
-            $Req.AutomaticDecompression = [System.Net.DecompressionMethods]::None
-            $Resp = $Req.GetResponse()
+            $Resp = Open-ReleaseResponse $Url 300
             $RespStream = $Resp.GetResponseStream()
             try {
                 $GzStream = New-Object System.IO.Compression.GZipStream($RespStream, [System.IO.Compression.CompressionMode]::Decompress)
@@ -251,7 +291,7 @@ function Stream-GzipBinary(
     $TmpGz = Join-Path $ScratchDir $Label
     Step "downloading $Label"
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $TmpGz -Headers $Headers -UseBasicParsing -TimeoutSec 300
+        Save-ReleaseFile -Uri $Url -OutFile $TmpGz -TimeoutSec 300
     } catch {
         Fail "downloading $Label stopped before it finished; running this again retries it." `
             "$($_.Exception.Message)`n$Url"
@@ -267,8 +307,7 @@ function Stream-SidecarBinaries(
     [string]$TargetTriple,
     [hashtable]$SumsTable,
     [string]$StagedRoot,
-    [string]$ScratchDir,
-    [hashtable]$Headers
+    [string]$ScratchDir
 ) {
     foreach ($Helper in @('blaze-launcher', 'blaze-fact-shim')) {
         $HelperExeBase = "$Helper-$TagName-$TargetTriple.exe"
@@ -299,8 +338,17 @@ function Stream-SidecarBinaries(
                 -WantExeSha256 $WantExe `
                 -WantGzSha256 $WantGz `
                 -DestPath (Join-Path $StagedRoot "$Helper.exe") `
-                -ScratchDir $ScratchDir `
-                -Headers $Headers
+                -ScratchDir $ScratchDir
+        }
+    }
+}
+
+function Assert-ReleasePath([string]$Name) {
+    $Relative = $Name.Replace('\', '/') -replace '^(\./)+', ''
+    if ($Relative -eq '' -and $Name -eq './') { return }
+    foreach ($Part in ($Relative.TrimEnd('/') -split '/')) {
+        if ($Part -match '[\x00-\x1f:*?"<>|]|[. ]\z|\A(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|\z)' -or -not $Part) {
+            Fail "invalid release archive path '$Name'."
         }
     }
 }
@@ -308,11 +356,30 @@ function Stream-SidecarBinaries(
 function Expand-LegacyArchive([string]$ArchivePath, [string]$ArchiveName, [string]$UnpackRoot) {
     Step "extracting legacy archive $ArchiveName"
     if ($ArchiveName.EndsWith('.zip', [System.StringComparison]::OrdinalIgnoreCase)) {
-        Expand-Archive -LiteralPath $ArchivePath -DestinationPath $UnpackRoot -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        try {
+            foreach ($Entry in $Zip.Entries) { Assert-ReleasePath $Entry.FullName }
+            [IO.Compression.ZipFileExtensions]::ExtractToDirectory($Zip, $UnpackRoot)
+        } finally {
+            $Zip.Dispose()
+        }
     } elseif ($ArchiveName -match '\.(tar\.gz|tgz|tar\.xz)$') {
         $TarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue
         if (-not $TarCmd) {
             Fail 'unpacking a .tar archive requires Windows tar.exe, which was not found on PATH.'
+        }
+        $Names = @(& $TarCmd.Source -tf $ArchivePath)
+        if ($LASTEXITCODE -ne 0) { Fail "tar.exe failed to list $ArchiveName." }
+        foreach ($Name in $Names) { Assert-ReleasePath $Name }
+        $Entries = @(& $TarCmd.Source -tvf $ArchivePath)
+        if ($LASTEXITCODE -ne 0 -or $Entries.Count -ne $Names.Count) {
+            Fail "tar.exe failed to read entry types for $ArchiveName."
+        }
+        foreach ($Entry in $Entries) {
+            if ($Entry -cnotmatch '^[-d]' -or $Entry -match ' link to ') {
+                Fail "expected only regular files and directories in $ArchiveName." $Entry
+            }
         }
         & $TarCmd.Source -xf $ArchivePath -C $UnpackRoot
         if ($LASTEXITCODE -ne 0) {
@@ -337,9 +404,10 @@ function Expand-LegacyArchive([string]$ArchivePath, [string]$ArchiveName, [strin
 # Create isolated temp directory.
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blaze-install-" + [System.Guid]::NewGuid().ToString('N'))
 $StagedDir = Join-Path $TempDir 'staged'
-New-Item -ItemType Directory -Path $StagedDir -Force | Out-Null
+New-Item -ItemType Directory -Path $TempDir | Out-Null
 
 try {
+    New-Item -ItemType Directory -Path $StagedDir | Out-Null
     $Tag = ''
     $Shown = 'blaze'
     $InstallMode = 'stream'
@@ -347,13 +415,14 @@ try {
     $SysrootAsset = ''
     $WantSysrootSha = ''
     $SourceDir = $StagedDir
-    $Headers = @{ 'User-Agent' = 'blaze-install-ps1' }
 
-    if ($ArchiveOverride) {
+    if ($Archive) {
+        $ArchiveOverride = $Archive
         if (-not (Test-Path -LiteralPath $ArchiveOverride -PathType Leaf)) {
             Fail "there is no file '$ArchiveOverride' to install blaze from." `
                 "BLAZE_ARCHIVE names a single-file blaze-<ver>-$Target.exe.gz stream, blaze.exe binary, or legacy .zip/.tar.xz/.tar.gz archive."
         }
+        $ArchiveOverride = (Get-Item -LiteralPath $ArchiveOverride -Force).FullName
         $AssetName = Split-Path -Leaf $ArchiveOverride
         Write-Host "Installing blaze from $AssetName for $Machine..."
         if ($AssetName -match '\.(zip|tar\.gz|tgz|tar\.xz)$') {
@@ -374,6 +443,12 @@ try {
     } else {
         # Resolve release tag + SHA256SUMS from https://blaze-releases.ix.dev (default) or GitHub Releases.
         if ($Source -eq 'releases') {
+            $ReleaseUri = $Releases -as [Uri]
+            if (-not $ReleaseUri -or -not $ReleaseUri.IsAbsoluteUri -or $ReleaseUri.Scheme -ne 'https' -or
+                -not $ReleaseUri.Host -or $ReleaseUri.Query -or $ReleaseUri.Fragment -or $ReleaseUri.UserInfo) {
+                Fail "BLAZE_RELEASES is '$Releases', which is not an https:// address." `
+                    'A release and its checksums come from there together, so they are fetched over HTTPS only.'
+            }
             if ($Version) {
                 $Tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
             } else {
@@ -381,7 +456,7 @@ try {
                 $ChannelPath = Join-Path $TempDir 'channel'
                 Step "reading $ChannelUrl"
                 try {
-                    Invoke-WebRequest -Uri $ChannelUrl -OutFile $ChannelPath -Headers $Headers -UseBasicParsing -TimeoutSec 30
+                    Save-ReleaseFile -Uri $ChannelUrl -OutFile $ChannelPath -TimeoutSec 30
                 } catch {
                     Fail "which release is blaze's $Channel could not be read; is the network up?" `
                         "$($_.Exception.Message)`n$ChannelUrl"
@@ -405,7 +480,9 @@ try {
                 }
                 Step "querying $ApiUrl"
                 try {
-                    $Resp = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -TimeoutSec 30
+                    $ApiPath = Join-Path $TempDir "release.json"
+                    Save-ReleaseFile -Uri $ApiUrl -OutFile $ApiPath -TimeoutSec 30
+                    $Resp = Get-Content -LiteralPath $ApiPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 } catch {
                     Fail "could not query GitHub releases for $Repo." "$($_.Exception.Message)`n$ApiUrl"
                 }
@@ -418,8 +495,8 @@ try {
                 } else {
                     $Tag = [string]$Resp.tag_name
                 }
-                if (-not $Tag) {
-                    Fail "could not determine release tag from $ApiUrl."
+                if ($Tag -cnotmatch '\Av[0-9]+(\.[0-9]+){1,2}\z') {
+                    Fail "invalid blaze release tag '$Tag' from $ApiUrl."
                 }
             }
             $ReleaseBaseUrl = "https://github.com/$Repo/releases/download/$Tag"
@@ -435,7 +512,7 @@ try {
         $Sums = @{}
         $HaveSums = $false
         try {
-            Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
+            Save-ReleaseFile -Uri $SumsUrl -OutFile $SumsPath -TimeoutSec 60
             $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
             $HaveSums = $true
         } catch {
@@ -480,8 +557,7 @@ try {
                 -WantExeSha256 $WantExeSha `
                 -WantGzSha256 $WantGzSha `
                 -DestPath (Join-Path $StagedDir 'blaze.exe') `
-                -ScratchDir $TempDir `
-                -Headers $Headers
+                -ScratchDir $TempDir
 
             Stream-SidecarBinaries `
                 -BaseUrl $ReleaseBaseUrl `
@@ -489,8 +565,7 @@ try {
                 -TargetTriple $Target `
                 -SumsTable $Sums `
                 -StagedRoot $StagedDir `
-                -ScratchDir $TempDir `
-                -Headers $Headers
+                -ScratchDir $TempDir
 
             $SysrootAsset = "sysroot-$Tag-$Target.bzex01"
             if ($Sums.ContainsKey($SysrootAsset)) {
@@ -517,9 +592,9 @@ try {
                 $ShaName = "$AssetName.sha256"
                 $ShaPath = Join-Path $TempDir $ShaName
                 try {
-                    Invoke-WebRequest -Uri "$ReleaseBaseUrl/$ShaName" -OutFile $ShaPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
+                    Save-ReleaseFile -Uri "$ReleaseBaseUrl/$ShaName" -OutFile $ShaPath -TimeoutSec 60
                     $ShaText = (Get-Content -LiteralPath $ShaPath -Raw).Trim()
-                    if ($ShaText -match '^([0-9a-fA-F]{64})\b') {
+                    if ($ShaText -match ('\A([0-9a-f]{64})(?:[ \t]+\*?' + [regex]::Escape($AssetName) + ')?\z')) {
                         $WantArcHash = $Matches[1].ToLowerInvariant()
                     } else {
                         Fail "unexpected SHA-256 file format in $ShaName." $ShaText
@@ -541,7 +616,7 @@ try {
             $AssetPath = Join-Path $TempDir $AssetName
             Step "downloading legacy archive $AssetUrl"
             try {
-                Invoke-WebRequest -Uri $AssetUrl -OutFile $AssetPath -Headers $Headers -UseBasicParsing -TimeoutSec 300
+                Save-ReleaseFile -Uri $AssetUrl -OutFile $AssetPath -TimeoutSec 300
             } catch {
                 Fail 'the download of blaze stopped before it finished; running this again retries it.' `
                     "$($_.Exception.Message)`n$AssetUrl"
@@ -569,46 +644,63 @@ try {
         Fail 'could not determine installation directory: BLAZE_HOME, USERPROFILE, and LOCALAPPDATA are all unset.'
     }
 
-    $BinDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { Join-Path $BlazeHome 'bin' }
+    # Resolve relative paths against PowerShell's location before calling .NET file APIs.
+    $BlazeHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BlazeHome)
+    $BinDir = if ($InstallDir) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    } else { Join-Path $BlazeHome 'bin' }
+    if (-not $NoPathUpdate.IsPresent -and $BinDir.Contains(';')) {
+        Fail "cannot add '$BinDir' to PATH because it contains a semicolon."
+    }
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
     function Install-File([string]$SrcFile, [string]$DestName) {
         $DestPath = Join-Path $BinDir $DestName
-        $Nonce = [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        if (Test-Path -LiteralPath $DestPath -PathType Container) {
+            Fail "cannot replace directory '$DestPath' with a file."
+        }
+        $Nonce = [Guid]::NewGuid().ToString('N')
         $StagingPath = Join-Path $BinDir (".$DestName.$PID.$Nonce.blaze-new")
-        Copy-Item -LiteralPath $SrcFile -Destination $StagingPath -Force
-        # Best-effort sweep of stale `.old` files (> 5 min old) left behind by previously locked processes.
-        $StaleCutoff = [DateTime]::UtcNow.AddMinutes(-5)
-        foreach ($Stale in @(Get-ChildItem -LiteralPath $BinDir -File -Filter "$DestName.*.old" -ErrorAction SilentlyContinue)) {
-            if ($Stale.LastWriteTimeUtc -lt $StaleCutoff) {
-                Remove-Item -LiteralPath $Stale.FullName -Force -ErrorAction SilentlyContinue
+        $BackupPath = "$DestPath.$PID.$Nonce.old"
+        try {
+            [IO.File]::Copy($SrcFile, $StagingPath)
+            # Only reap legacy backups and the two PID/nonce formats used by this installer.
+            # Renaming preserves the executable's timestamp, so age alone cannot rule out a live install.
+            $StaleCutoff = [DateTime]::UtcNow.AddMinutes(-5)
+            $BackupPattern = '\A' + [regex]::Escape($DestName) + '(?:\.([0-9]{1,10})\.(?:[0-9a-f]{8}|[0-9a-f]{32}))?\.old\z'
+            foreach ($Stale in @(Get-ChildItem -LiteralPath $BinDir -File -Filter "$DestName*.old" -ErrorAction SilentlyContinue)) {
+                if ($Stale.LastWriteTimeUtc -lt $StaleCutoff -and $Stale.Name -match $BackupPattern) {
+                    if ($Matches.ContainsKey(1)) {
+                        $OwnerId = 0
+                        if (-not [int]::TryParse($Matches[1], [ref]$OwnerId)) { continue }
+                        if (Get-Process -Id $OwnerId -ErrorAction SilentlyContinue) { continue }
+                    }
+                    Remove-Item -LiteralPath $Stale.FullName -Force -ErrorAction SilentlyContinue
+                }
             }
-        }
-        $LegacyOld = "$DestPath.old"
-        if (Test-Path -LiteralPath $LegacyOld -PathType Leaf) {
-            if ((Get-Item -LiteralPath $LegacyOld).LastWriteTimeUtc -lt $StaleCutoff) {
-                Remove-Item -LiteralPath $LegacyOld -Force -ErrorAction SilentlyContinue
+            if (-not [IO.File]::Exists($DestPath)) {
+                [IO.File]::Move($StagingPath, $DestPath)
+                return
             }
-        }
-        if (Test-Path -LiteralPath $DestPath) {
-            # Windows refuses overwriting a running executable; rename the locked file aside first.
-            $BackupPath = "$DestPath.$PID.$Nonce.old"
+            # A running executable may allow rename but refuse overwrite.
+            [IO.File]::Move($DestPath, $BackupPath)
             try {
-                Move-Item -LiteralPath $DestPath -Destination $BackupPath -Force
+                [IO.File]::Move($StagingPath, $DestPath)
             } catch {
-                Remove-Item -LiteralPath $StagingPath -Force -ErrorAction SilentlyContinue
-                Fail "could not replace $DestPath (is an older $DestName running?)." $_.Exception.Message
+                $InstallError = $_.Exception.Message
+                try {
+                    [IO.File]::Move($BackupPath, $DestPath)
+                } catch {
+                    Fail "could not install $DestPath or restore $BackupPath." "$InstallError`n$($_.Exception.Message)"
+                }
+                Fail "could not finalize installation of $DestPath." $InstallError
             }
-            try {
-                Move-Item -LiteralPath $StagingPath -Destination $DestPath -Force
-                Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
-            } catch {
-                Move-Item -LiteralPath $BackupPath -Destination $DestPath -Force -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $StagingPath -Force -ErrorAction SilentlyContinue
-                Fail "could not finalize installation of $DestPath." $_.Exception.Message
+            # A later install can retry cleanup once the executable is unlocked.
+            Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
+        } finally {
+            if ([IO.File]::Exists($StagingPath)) {
+                Remove-Item -LiteralPath $StagingPath -Force -ErrorAction Continue
             }
-        } else {
-            Move-Item -LiteralPath $StagingPath -Destination $DestPath -Force
         }
     }
 
@@ -677,6 +769,8 @@ try {
     if (-not ($ExeFiles | Where-Object { $_.Name -ieq 'blaze.exe' })) {
         Fail 'staged release is missing required binary blaze.exe.'
     }
+    # Keep installation and verbose output independent of filesystem order and culture.
+    [Array]::Sort([string[]]@($ExeFiles | ForEach-Object { $_.Name }), $ExeFiles, [StringComparer]::Ordinal)
 
     if (-not $Promoted) {
         # Stage a content-addressed immutable release directory under %BLAZE_HOME%\releases\<id>.
@@ -740,10 +834,21 @@ try {
                     $KeptCount++
                     continue
                 }
-                $TmpEntry = Join-Path $DestToolchain (".$($Item.Name).blaze-new")
-                Copy-Item -LiteralPath $Item.FullName -Destination $TmpEntry -Force
-                Move-Item -LiteralPath $TmpEntry -Destination $DestFile -Force
-                $NewCount++
+                $TmpEntry = Join-Path $DestToolchain ('.' + [Guid]::NewGuid().ToString('N') + '.blaze-new')
+                try {
+                    [IO.File]::Copy($Item.FullName, $TmpEntry)
+                    try {
+                        [IO.File]::Move($TmpEntry, $DestFile)
+                        $NewCount++
+                    } catch [IO.IOException] {
+                        if (-not [IO.File]::Exists($DestFile)) { throw }
+                        $KeptCount++
+                    }
+                } finally {
+                    if ([IO.File]::Exists($TmpEntry)) {
+                        Remove-Item -LiteralPath $TmpEntry -Force -ErrorAction Continue
+                    }
+                }
             }
             Step "synced bundled toolchain shelf in $DestToolchain ($NewCount new, $KeptCount already there)"
         }
@@ -757,29 +862,92 @@ try {
     if ($Channel -eq 'canary' -and -not $Version) {
         $ConfigPath = Join-Path $BlazeHome 'config.toml'
         $ConfigText = if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-            Get-Content -LiteralPath $ConfigPath -Raw
+            Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
         } else {
             ''
         }
         if ($null -eq $ConfigText) {
             $ConfigText = ''
         }
-        $HasChannel = ($ConfigText -match '(?m)^[ \t]*update[ \t]*\.[ \t]*channel[ \t]*=') -or
-            ($ConfigText -match '(?ms)^[ \t]*\[[ \t]*update[ \t]*\][ \t]*(#[^\r\n]*)?\r?\n(?:(?![ \t]*\[)[^\r\n]*\r?\n)*?[ \t]*channel[ \t]*=')
-        if (-not $HasChannel) {
-            if ($ConfigText -match '(?m)^[ \t]*\[[ \t]*update[ \t]*\][ \t]*(#[^\r\n]*)?$') {
-                $Updated = [regex]::Replace(
-                    $ConfigText,
-                    '(?m)^([ \t]*\[[ \t]*update[ \t]*\][ \t]*(?:#[^\r\n]*)?)$',
-                    "`$1`nchannel = `"canary`"",
-                    1
-                )
-                Write-Utf8NoBom -FilePath $ConfigPath -Text $Updated
-            } else {
-                $Prefix = if ($ConfigText.Length -gt 0 -and -not $ConfigText.EndsWith("`n")) { "`n" } else { '' }
-                $Sep = if ($ConfigText.Length -gt 0) { "`n" } else { '' }
-                Write-Utf8NoBom -FilePath $ConfigPath -Text ($ConfigText + $Prefix + $Sep + "[update]`nchannel = `"canary`"`n")
+        # Keep each line ending, including in files with mixed CRLF and LF.
+        $Lines = [regex]::Split($ConfigText, '(\r?\n)')
+        $Newline = if ($Lines.Length -gt 1) { $Lines[1] } else { [Environment]::NewLine }
+        $Header = -1
+        $InRoot = $true
+        $InUpdate = $false
+        $Quote = ''
+        $Depth = 0
+        $ValueStart = -1
+        for ($i = 0; $i -lt $Lines.Length; $i += 2) {
+            $Line = $Lines[$i]
+            if (-not $Quote -and $Depth -eq 0) {
+                if ($Line -cmatch '^\s*\[') {
+                    $InRoot = $false
+                    $InUpdate = $Line -cmatch '^\s*\[\s*update\s*\]\s*(#.*)?$'
+                    if ($InUpdate) { $Header = $i }
+                    continue
+                }
+                if (($InRoot -and $Line -cmatch '^\s*update\s*\.\s*channel\s*=\s*') -or
+                    ($InUpdate -and $Line -cmatch '^\s*channel\s*=\s*')) {
+                    $ValueStart = $i
+                    $Prefix = $Matches[0]
+                }
             }
+
+            # Only triple quotes span lines. Ignore comments, escapes and brackets in strings.
+            for ($j = 0; $j -lt $Line.Length; $j++) {
+                $Char = [string]$Line[$j]
+                if ($Quote -and $Quote[0] -eq '"' -and $Char -eq '\') {
+                    $j++
+                } elseif ($Char -eq '"' -or $Char -eq "'") {
+                    $Triple = $j + 2 -lt $Line.Length -and $Line.Substring($j, 3) -eq ($Char * 3)
+                    if (-not $Quote) {
+                        $Quote = $Char
+                        if ($Triple) {
+                            $Quote = $Char * 3
+                            $j += 2
+                        }
+                    } elseif ($Quote -eq $Char) {
+                        $Quote = ''
+                    } elseif ($Triple -and $Quote[0] -eq $Char) {
+                        # Up to two extra quotes can precede the closing delimiter.
+                        $j += 2
+                        while ($j + 1 -lt $Line.Length -and $Line[$j + 1] -eq $Char) { $j++ }
+                        $Quote = ''
+                    }
+                } elseif ($Quote) {
+                    continue
+                } elseif ($Char -eq '#') {
+                    break
+                } elseif ($Char -eq '[' -or $Char -eq '{') {
+                    $Depth++
+                } elseif ($Char -eq ']' -or $Char -eq '}') {
+                    $Depth--
+                }
+            }
+            if ($ValueStart -ge 0 -and -not $Quote -and $Depth -eq 0) {
+                $ValueEnd = $Line.Substring(0, $j).TrimEnd().Length
+                $Lines[$ValueStart] = $Prefix + '"canary"' + $Line.Substring($ValueEnd)
+                for ($k = $ValueStart + 1; $k -le $i; $k++) { $Lines[$k] = '' }
+                break
+            }
+        }
+        if ($Quote -or $Depth -ne 0) {
+            Fail "Unterminated TOML value in $ConfigPath."
+        }
+        if ($ValueStart -lt 0) {
+            if ($Header -ge 0) {
+                if ($Header + 1 -lt $Lines.Length) { $Newline = $Lines[$Header + 1] }
+                $Lines[$Header] += $Newline + 'channel = "canary"'
+            } else {
+                if ($ConfigText -and -not $ConfigText.EndsWith("`n")) { $Lines[-1] += $Newline }
+                if ($ConfigText) { $Lines[-1] += $Newline }
+                $Lines[-1] += '[update]' + $Newline + 'channel = "canary"' + $Newline
+            }
+        }
+        $Updated = $Lines -join ''
+        if ($Updated -cne $ConfigText) {
+            Write-Utf8NoBom -FilePath $ConfigPath -Text $Updated
             Step "blaze update follows canary: [update] channel in $ConfigPath"
         }
     }
@@ -801,7 +969,7 @@ try {
         }
         $ProcEntries = @($env:Path -split ';' | Where-Object { $_ -ne '' })
         if (@($ProcEntries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin }).Count -eq 0) {
-            $env:Path = "$BinDir;$env:Path"
+            $env:Path = if ($env:Path) { "$BinDir;$env:Path" } else { $BinDir }
         }
     }
 
@@ -848,12 +1016,18 @@ try {
                 Fail "invalid SHA-256 entry in SHA256SUMS for $SysrootAsset." $WantSysrootSha
             }
             $SysrootUrl = "$ReleaseBaseUrl/$SysrootAsset"
-            if ($HasExistingStore) {
+            if ($HasExistingStore -and $null -eq $env:BLAZE_SHARD_UNITS) {
                 # Warm store: probe BZEX01 prefix via HTTP Range and fetch ONLY missing BZWC01 segments.
                 $SysrootArgs += @('--url', $SysrootUrl)
             } else {
                 $SysrootArgs += @('--url', $SysrootUrl, '--sha256', $WantSysrootSha)
             }
+        }
+        $SysrootReleaseUri = $Releases -as [Uri]
+        if (-not $SysrootReleaseUri -or -not $SysrootReleaseUri.IsAbsoluteUri -or $SysrootReleaseUri.Scheme -ne 'https' -or
+            -not $SysrootReleaseUri.Host -or $SysrootReleaseUri.Query -or $SysrootReleaseUri.Fragment -or $SysrootReleaseUri.UserInfo) {
+            Fail "BLAZE_RELEASES is '$Releases', which is not an https:// address." `
+                'A release and its checksums come from there together, so they are fetched over HTTPS only.'
         }
         $PrevEap = $ErrorActionPreference
         $PrevBlazeHome = $env:BLAZE_HOME

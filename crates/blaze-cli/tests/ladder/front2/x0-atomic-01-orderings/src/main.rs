@@ -31,7 +31,7 @@
 #![allow(internal_features, incomplete_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Clone, Copy, PartialEq};
 
 /// core::marker::StructuralPartialEq (marker.rs).
 #[lang = "structural_peq"]

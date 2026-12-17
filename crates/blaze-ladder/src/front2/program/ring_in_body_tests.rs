@@ -88,7 +88,7 @@ fn a() -> Alloc<'static> {
 }
 
 fn bump_static() -> blaze_own::Bump<'static> {
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
     let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, a()));
     frame.alloc(blaze_own::Erased::new(frame)).bump()
 }

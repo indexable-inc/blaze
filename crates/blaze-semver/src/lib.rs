@@ -29,9 +29,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 #[cfg(feature = "data")]
@@ -49,8 +46,8 @@ pub use plant::SemverPlant;
 pub use req::{Comparator, Op, VersionReq};
 pub use version::Version;
 
-/// The bounds a parse holds untrusted text to (D165: every cap a parse enforces is a field
-/// here, taken as a value, and drawn by the simulation down to its least legal value).
+/// Caller budgets for untrusted text. Even with larger budgets, a requirement holds at most
+/// 1024 comparators and each pre-release or build list holds at most 128 identifiers in 1 KiB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
     /// The most bytes of a version's or a requirement's text ([`What::TooLong`] past it); at
@@ -61,6 +58,11 @@ pub struct Limits {
 }
 
 impl Limits {
+    // Keep the cost of a single list independent of a larger whole-requirement budget.
+    const LIST_BYTES: usize = Self::SHIPPED.most_len;
+    const LIST_SEGMENTS: usize = 128;
+    const COMPARATORS: usize = 1024;
+
     /// What the crate ships with, for registry indexes and manifests: 1 KiB of text, 32
     /// comparators (the `semver` crate's bound on comparators).
     pub const SHIPPED: Limits = Limits { most_len: 1024, most_comparators: 32 };
@@ -110,7 +112,7 @@ pub enum What {
     EmptyIdentifier,
     /// A requirement of more comparators than the limit.
     TooManyComparators { most: usize },
-    /// A text longer than the limit.
+    /// A text longer than the limit. For a dotted list, `len` counts through the first excess byte.
     TooLong { len: usize, most: usize },
     /// `*` with another comparator: `*, <2`.
     WildcardNotAlone,
@@ -163,11 +165,11 @@ struct Cursor<'t> {
 }
 
 impl<'t> Cursor<'t> {
-    fn new(text: &'t str, limits: Limits) -> Result<Cursor<'t>, Error> {
+    fn new(text: &'t str, limits: Limits, part: Part) -> Result<Cursor<'t>, Error> {
         if text.len() > limits.most_len {
             return Err(Error {
                 at: 0,
-                part: Part::Requirement,
+                part,
                 what: What::TooLong { len: text.len(), most: limits.most_len },
             });
         }
@@ -198,7 +200,7 @@ impl<'t> Cursor<'t> {
 
     /// The error for whatever stands at the cursor: the end, or the character there.
     fn unexpected(&self, part: Part) -> Error {
-        match self.text[self.at..].chars().next() {
+        match self.text.get(self.at..).and_then(|rest| rest.chars().next()) {
             None => self.err(part, What::End),
             Some(ch) => self.err(part, What::Unexpected(ch)),
         }
@@ -209,7 +211,7 @@ impl<'t> Cursor<'t> {
         let start = self.at;
         let mut value: u64 = 0;
         while let Some(b @ b'0'..=b'9') = self.peek() {
-            if self.at > start && self.text.as_bytes()[start] == b'0' {
+            if self.at > start && value == 0 {
                 return Err(Error { at: start, part, what: What::LeadingZero });
             }
             value = match value.checked_mul(10).and_then(|v| v.checked_add(u64::from(b - b'0'))) {
@@ -228,25 +230,35 @@ impl<'t> Cursor<'t> {
     /// pre-release may not have a leading zero. Stops at the first other byte.
     fn identifiers(&mut self, part: Part) -> Result<&'t str, Error> {
         let start = self.at;
+        let mut segments = 1;
         loop {
             let ident = self.at;
             while let Some(b) = self.peek() {
-                if !(b.is_ascii_alphanumeric() || b == b'-') {
+                let in_word = b.is_ascii_alphanumeric() || b == b'-';
+                if self.at - start == Limits::LIST_BYTES && (in_word || b == b'.') {
+                    let most = Limits::LIST_BYTES;
+                    return Err(self.err(part, What::TooLong { len: most + 1, most }));
+                }
+                if !in_word {
                     break;
                 }
                 self.at += 1;
             }
-            let word = &self.text.as_bytes()[ident..self.at];
+            let word = self.text.as_bytes().get(ident..self.at).ok_or_else(|| self.err(part, What::End))?;
             if word.is_empty() {
                 return Err(Error { at: ident, part, what: What::EmptyIdentifier });
             }
-            let numeric = word.iter().all(u8::is_ascii_digit);
-            if part == Part::Pre && numeric && word.len() > 1 && word[0] == b'0' {
+            if part == Part::Pre && word.len() > 1 && word.starts_with(b"0") && word.iter().all(u8::is_ascii_digit) {
                 return Err(Error { at: ident, part, what: What::LeadingZero });
             }
-            if !self.eat(b'.') {
-                return Ok(&self.text[start..self.at]);
+            if self.peek() != Some(b'.') {
+                return self.text.get(start..self.at).ok_or_else(|| self.err(part, What::End));
             }
+            if segments == Limits::LIST_SEGMENTS {
+                return Err(self.err(part, What::Unexpected('.')));
+            }
+            segments += 1;
+            self.at += 1;
         }
     }
 }

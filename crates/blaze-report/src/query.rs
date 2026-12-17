@@ -31,7 +31,7 @@ pub struct Group<'s, 'a> {
 impl Group<'_, '_> {
     /// How many subjects it holds: a subject found twice (a body held by two units) once.
     pub fn count(&self) -> usize {
-        self.findings.iter().enumerate().filter(|(i, one)| *i == 0 || self.findings[i - 1].subject != one.subject).count()
+        crate::adjacent_runs(self.findings, |a, b| a.subject == b.subject).count()
     }
 
     /// Its line of the default view, by [`GROUP_RULE`]'s words: "2 bodies not checked because
@@ -55,10 +55,7 @@ impl Group<'_, '_> {
             2 => out.write_str(of),
             _ => {
                 let mut named = 0usize;
-                for (i, one) in findings.iter().enumerate() {
-                    if (i > 0 && findings[i - 1].subject == one.subject) || named == SHOWN {
-                        continue;
-                    }
+                for one in crate::adjacent_runs(findings, |a, b| a.subject == b.subject).filter_map(|run| run.first()).take(SHOWN) {
                     if named > 0 {
                         out.write_str(", ")?;
                     }
@@ -71,25 +68,14 @@ impl Group<'_, '_> {
                 Ok(())
             }
         })
-        .map_err(|_| SayError::Write)
+        .map_err(|fmt::Error| SayError::Write)
     }
 }
 
 /// The groups of a sorted slice ([`sort`]), in order: every finding with a cause, a group a key.
 pub fn groups<'s, 'a>(findings: &'s [Finding<'a>]) -> impl Iterator<Item = Group<'s, 'a>> {
-    let mut at = 0;
-    core::iter::from_fn(move || {
-        while at < findings.len() {
-            let Some(key) = findings[at].key() else {
-                at += 1;
-                continue;
-            };
-            let end = findings[at..].iter().position(|one| one.key() != Some(key)).map_or(findings.len(), |n| at + n);
-            let group = Group { key, findings: &findings[at..end] };
-            at = end;
-            return Some(group);
-        }
-        None
+    crate::adjacent_runs(findings, |a, b| a.key() == b.key()).filter_map(|run| {
+        Some(Group { key: run.first()?.key()?, findings: run })
     })
 }
 
@@ -118,10 +104,10 @@ impl Counts {
     /// One finding of `kind` counted under `policy`.
     pub fn add(&mut self, kind: Kind, policy: Policy) {
         match kind {
-            Kind::Error => self.errors += 1,
-            Kind::Borrows if policy.borrows_are_errors => self.errors += 1,
-            Kind::Failure => self.failures += 1,
-            Kind::Unchecked | Kind::Grouped => self.unchecked += 1,
+            Kind::Error => self.errors = self.errors.saturating_add(1),
+            Kind::Borrows if policy.borrows_are_errors => self.errors = self.errors.saturating_add(1),
+            Kind::Failure => self.failures = self.failures.saturating_add(1),
+            Kind::Unchecked | Kind::Grouped => self.unchecked = self.unchecked.saturating_add(1),
             Kind::Warning | Kind::BorrowsUnchecked | Kind::Borrows | Kind::Waited | Kind::Told => {}
         }
     }

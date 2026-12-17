@@ -15,9 +15,9 @@ fn arm64() -> Regs {
     for (n, x) in x.iter_mut().enumerate() {
         // Small, middle and full-width words, so every head length of the encoding is met.
         *x = match n % 3 {
-            0 => n as u64,
-            1 => 0x1_0000 + n as u64,
-            _ => u64::MAX - n as u64,
+            0 => crate::wide(n),
+            1 => 0x1_0000 + crate::wide(n),
+            _ => u64::MAX - crate::wide(n),
         };
     }
     Regs::Arm64(Arm64 { x, sp: 0x16f5_ff_e0a0, pc: 0x70_02ae_a76c, pstate: 0x6000_0000 })
@@ -26,7 +26,7 @@ fn arm64() -> Regs {
 fn x86_64() -> Regs {
     let mut gpr = [0u64; 16];
     for (n, g) in gpr.iter_mut().enumerate() {
-        *g = (n as u64) << (4 * n);
+        *g = crate::wide(n) << (4 * n);
     }
     Regs::X86_64(X86_64 { gpr, rip: 0x4010_00, rflags: 0x246 })
 }
@@ -34,7 +34,7 @@ fn x86_64() -> Regs {
 fn around(len: u8) -> Around {
     let mut bytes = [0u8; AROUND];
     for (i, b) in bytes.iter_mut().enumerate().take(usize::from(len)) {
-        *b = 0x40 + i as u8;
+        *b = 0x40 + u8::try_from(i).expect("small index");
     }
     Around { start: 0x70_02ae_a75c, len, bytes }
 }
@@ -50,6 +50,29 @@ fn frame_of(fault: Fault) -> Vec<u8> {
     let (_, took) = split(&frame).expect("a frame").expect("a whole frame");
     assert_eq!(took, frame.len(), "one frame: {fault:?}");
     frame
+}
+
+#[test]
+fn fault_ranges_are_checked_before_writing_and_on_read() {
+    let mut callers = crate::wire::fault::Callers::none(crate::wire::fault::WalkEnd::Top);
+    callers.len = 33;
+    let mut invalid = fault(None, None);
+    invalid.callers = Some(callers);
+    let overflow = Around { start: u64::MAX, ..around(1) };
+    for bad in [invalid, fault(Some(around(33)), None), fault(Some(overflow), None)] {
+        let mut out = vec![7u8];
+        let msg = Up::Fault { fault: bad };
+        assert!(matches!(msg.encode(0, &mut out), Err(WireError::Range { .. })));
+        assert_eq!(out, [7]);
+    }
+
+    let code = Around { start: u64::MAX - 1, ..around(1) };
+    let mut frame = frame_of(fault(Some(code), None));
+    let item = &mut frame[4..];
+    let at = item.windows(6).position(|w| w == b"estart").expect("start key") + 6;
+    assert_eq!(item[at], 0x1b);
+    item[at + 8] = 0xff;
+    assert!(matches!(Up::decode(item), Err(WireError::Range { at: found, .. }) if found == at));
 }
 
 /// Both architectures' registers, the code around the pc whole, clipped and empty, each with

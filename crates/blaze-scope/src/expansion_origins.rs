@@ -19,6 +19,7 @@
 
 use blaze_expand::origin_column::{ColumnError, InputShape, OriginColumn, OriginsRef, TextMark, input_places};
 use blaze_id::{ContentId, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Bump};
 use blaze_own::cap::Vec;
 use crate::guarded::{GuardedVec, guard};
@@ -42,11 +43,12 @@ pub struct CallInText {
 /// Where `part` (a slice of `text`) starts in `text`; `None` when it is not a slice of it. Safe
 /// address arithmetic only: both are borrowed `str`s, compared as addresses, never read through.
 pub fn offset_in(text: &str, part: &str) -> Option<u32> {
-    let (base, at) = (text.as_ptr() as usize, part.as_ptr() as usize);
-    if at < base || at + part.len() > base + text.len() {
+    let (base, at) = (text.as_ptr().addr(), part.as_ptr().addr());
+    let offset = at.checked_sub(base)?;
+    if offset.checked_add(part.len())? > text.len() {
         return None;
     }
-    u32::try_from(at - base).ok()
+    u32::try_from(offset).ok()
 }
 
 /// Why an expansion's origins could not be written or read (rule: blaze-scope expansion_origins.rs).
@@ -71,7 +73,9 @@ pub enum OriginsError {
     /// A tag or word of the head is no value it may hold.
     Head { what: &'static str, word: u32 },
     /// A kept item's text ([`kept`]) does not lex, so its tokens have no places.
-    KeptLex { call: ItemKey },
+    KeptLex { call: ItemKey, error: blaze_expand::LexError },
+    /// The stored macro path is not UTF-8.
+    MacroPath(core::str::Utf8Error),
 }
 
 impl core::fmt::Display for OriginsError {
@@ -92,18 +96,15 @@ impl core::fmt::Display for OriginsError {
                 write!(f, "an expansion's origins of {len} bytes are shorter than the {want} their head says (rule: blaze-scope expansion_origins.rs)")
             }
             OriginsError::Head { what, word } => write!(f, "an expansion's origins hold {word} as its {what} (rule: blaze-scope expansion_origins.rs)"),
-            OriginsError::KeptLex { call } => {
-                write!(f, "the kept item's text of call {call:?} does not lex, so its tokens have no places (rule: blaze-scope expansion_origins.rs `kept`)")
+            OriginsError::MacroPath(error) => write!(f, "invalid expansion macro path: {error}"),
+            OriginsError::KeptLex { call, error } => {
+                write!(f, "the kept item's text of call {call:?} does not lex: {error}")
             }
         }
     }
 }
 
 const FIXED: usize = 4 + 4 + 32 + 4 * 6;
-
-fn pad4(n: usize) -> usize {
-    (n + 3) & !3
-}
 
 /// The origins' bytes for `call`'s expansion, in `alloc`.
 pub fn write_bytes<'a>(
@@ -118,13 +119,22 @@ pub fn write_bytes<'a>(
     // `None`: a check call (never expanded) or an input that is no slice of its text.
     let place = place.ok_or(OriginsError::InputNotInText { call })?;
     let text = place.text.ok_or(OriginsError::Unplaced { call })?;
+    if place.input_start.checked_add(place.input_len).is_none() {
+        return Err(OriginsError::InputNotInText { call });
+    }
     let (tag, file, parent) = match text {
         At::File(file) => (0u32, file, [0u8; 32]),
         At::Expansion(parent) => (1, 0, parent.0.0),
     };
     let name_len = u32::try_from(macro_name.len()).map_err(|_| OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: macro_name.len() } })?;
     with alloc = alloc {
-        let capacity = FIXED + pad4(macro_name.len()) + 4 + column.rows().len() * blaze_expand::origin_column::ROW;
+        let column_at = macro_name.len().checked_add(FIXED + 3)
+            .ok_or(OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: macro_name.len() } })? & !3;
+        let capacity = column.rows().len().checked_mul(blaze_expand::origin_column::ROW)
+            .and_then(|rows| rows.checked_add(column_at))
+            .and_then(|len| len.checked_add(8))
+            .filter(|&len| len <= (usize::MAX >> 1))
+            .ok_or(OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: column.rows().len() } })?;
         let mut out = guard(Vec::with_capacity(capacity), alloc);
         out.0.extend_from_slice(&tag.to_le_bytes());
         out.0.extend_from_slice(&file.to_le_bytes());
@@ -133,7 +143,7 @@ pub fn write_bytes<'a>(
             out.0.extend_from_slice(&word.to_le_bytes());
         }
         out.0.extend_from_slice(macro_name.as_bytes());
-        out.0.resize(FIXED + pad4(macro_name.len()), 0);
+        out.0.resize(column_at, 0);
         column.write(&mut out.0).map_err(|error| OriginsError::Column { call: Some(call), error })?;
         Ok(GuardedVec::from_guard(out))
     }
@@ -175,7 +185,7 @@ pub fn kept<'a>(
     alloc: Bump<'a>,
 ) -> Result<&'a [u8], OriginsError> {
     let a = alloc.alloc();
-    let places = input_places(text, InputShape::Whole, edition, a).map_err(|_| OriginsError::KeptLex { call })?;
+    let places = input_places(text, InputShape::Whole, edition, a).map_err(|error| OriginsError::KeptLex { call, error })?;
     let parent_offset = match parent {
         Some(marks) => Some((marks, offset_in(marks.text, text).ok_or(OriginsError::InputNotInText { call })?)),
         None => None,
@@ -222,8 +232,8 @@ pub fn column_of<'a>(
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut roots = roots.iter().peekable();
     for (place, &(start, end, token)) in places.iter().enumerate() {
-        let (token, start, end) = (token as usize, start as usize, end as usize);
-        let root = roots.next_if(|(at, _)| *at as usize == place).map(|(_, krate)| *krate);
+        let (token, start, end) = (idx(token), idx(start), idx(end));
+        let root = roots.next_if(|(at, _)| idx(*at) == place).map(|(_, krate)| *krate);
         let origin = origins.get(token).and_then(|origin| origin.token_origin())
             .ok_or(OriginsError::Places { call, tokens: count(origins.len()), places: count(places.len()) })?;
         // Paired `$` + `crate` takes the context of the keyword.
@@ -231,7 +241,7 @@ pub fn column_of<'a>(
         let ctx = stream.tokens().get(last)
             .ok_or(OriginsError::Places { call, tokens: count(stream.len()), places: count(places.len()) })?.ctx;
         let mark = if let Some(index) = ctx.node() {
-            let slot = marks.get_mut(index as usize)
+            let slot = marks.get_mut(idx(index))
                 .ok_or(OriginsError::Places { call, tokens: count(stream.len()), places: count(places.len()) })?;
             if slot.is_none() {
                 *slot = stream.text_mark_of(ctx, this);
@@ -311,7 +321,9 @@ fn call_len(bytes: &[u8]) -> Result<usize, OriginsError> {
         return Err(OriginsError::Short { len: bytes.len(), want: FIXED });
     }
     // The path's length is the sixth word after the 40 bytes of tag, file and calling call.
-    let column_at = FIXED + pad4(u32_at(bytes, 40 + 4 * 5) as usize);
+    let path_len = idx(u32_at(bytes, 40 + 4 * 5));
+    let column_at = path_len.checked_add(FIXED + 3)
+        .ok_or(OriginsError::Short { len: bytes.len(), want: usize::MAX })? & !3;
     if bytes.len() < column_at {
         return Err(OriginsError::Short { len: bytes.len(), want: column_at });
     }
@@ -329,7 +341,10 @@ impl<'s> OriginsView<'s> {
     /// [`OriginsView::open`] of the two joined.
     pub fn open_parts(call: &'s [u8], column: &'s [u8]) -> Result<OriginsView<'s>, OriginsError> {
         let CallView { text, item, input_start, input_len, shape, implicit, macro_name } = CallView::open(call)?;
-        let (column, _) = OriginsRef::open(column).map_err(|error| OriginsError::Column { call: None, error })?;
+        let (column, rest) = OriginsRef::open(column).map_err(|error| OriginsError::Column { call: None, error })?;
+        if !rest.is_empty() {
+            return Err(OriginsError::Head { what: "trailing bytes after origin column", word: u32::try_from(rest.len()).unwrap_or(u32::MAX) });
+        }
         Ok(OriginsView { text, item, input_start, input_len, shape, implicit, macro_name, column })
     }
 }
@@ -362,21 +377,42 @@ impl<'s> CallView<'s> {
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes[8..40]);
         let text = match u32_at(bytes, 0) {
+            0 if key != [0; 32] => return Err(OriginsError::Head { what: "file tag with expansion parent", word: 0 }),
             0 => At::File(u32_at(bytes, 4)),
+            1 if u32_at(bytes, 4) != 0 => return Err(OriginsError::Head { what: "file index for an expansion", word: u32_at(bytes, 4) }),
             1 => At::Expansion(ItemKey(ContentId(key))),
             word => return Err(OriginsError::Head { what: "text tag", word }),
         };
         let word = |k: usize| u32_at(bytes, 40 + 4 * k);
+        if word(1).checked_add(word(2)).is_none() {
+            return Err(OriginsError::Head { what: "input length overflowing its item", word: word(2) });
+        }
         let shape = InputShape::of_word(word(3)).ok_or(OriginsError::Head { what: "input shape", word: word(3) })?;
         let implicit = match word(4) {
             0 => false,
             1 => true,
             w => return Err(OriginsError::Head { what: "implicit flag", word: w }),
         };
-        let name_end = FIXED + word(5) as usize;
-        let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(|_| OriginsError::Head { what: "macro path (not UTF-8)", word: word(5) })?;
+        let name_end = FIXED + idx(word(5));
+        let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(OriginsError::MacroPath)?;
         Ok(CallView { text, item: ItemIndex(word(0)), input_start: word(1), input_len: word(2), shape, implicit, macro_name })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn origins_reject_inconsistent_places_and_trailing_column_bytes() {
+    let mut call = [0u8; FIXED];
+    assert!(OriginsView::open_parts(&call, &[0; 8]).is_ok());
+    assert!(OriginsView::open_parts(&call, &[0; 9]).is_err());
+    call[8] = 1;
+    assert!(CallView::open(&call).is_err());
+    call[8] = 0;
+    call[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+    call[48] = 1;
+    assert!(CallView::open(&call).is_err());
+    call[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(split(&call), Err(OriginsError::Short { .. })));
 }
 
 #[cfg(test)]

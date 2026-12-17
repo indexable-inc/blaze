@@ -27,7 +27,7 @@ use blaze_surface::ItemKind;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
 use super::heads::Store;
-use super::item_shown::write_impl_shown;
+use super::item_shown::{shown_segments, write_impl_shown};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::locals::LocalKind;
 use super::source::{MemberWant, NamesSource};
@@ -53,8 +53,8 @@ enum Piece<'a> {
     Path(ItemKey),
     Ty(PTy),
     Text(&'a str),
-    /// A module path with internal `__blaze_block_*` segments omitted.
-    ModPath { path: &'a str, trailing_sep: bool },
+    /// A module path with anonymous scopes omitted.
+    ModPath { module: blaze_id::ItemKey, trailing_sep: bool },
     /// Fallback impl header text formatted as a single-line `<...>` segment.
     ImplHeader(&'a str),
 }
@@ -128,14 +128,14 @@ pub(crate) fn field_name<'n, S: NamesSource<'n>>(
                 let mut n = field;
                 let mut pos = buf.len();
                 loop {
-                    pos -= 1;
-                    buf[pos] = b'0' + (n % 10) as u8;
+                    pos = pos.checked_sub(1)?;
+                    *buf.get_mut(pos)? = b'0' + u8::try_from(n % 10).ok()?;
                     n /= 10;
                     if n == 0 {
                         break;
                     }
                 }
-                let s = core::str::from_utf8(&buf[pos..]).ok()?;
+                let s = core::str::from_utf8(buf.get(pos..)?).ok()?;
                 out(s);
             }
         }
@@ -182,16 +182,15 @@ fn write_item_path<'a, 'n: 'a, S: NamesSource<'n>>(
         }
         match piece {
             Piece::Text(t) => buf.push_str(t),
-            Piece::ModPath { path, trailing_sep } => {
-                let mut any = false;
-                for seg in path.split("::").filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s)) {
-                    if any {
+            Piece::ModPath { module, trailing_sep } => {
+                let Some(segments) = shown_segments(names, module, alloc) else { return false };
+                for (i, seg) in segments.iter().enumerate() {
+                    if i != 0 {
                         buf.push_str("::");
                     }
                     buf.push_str(seg);
-                    any = true;
                 }
-                if any && trailing_sep {
+                if trailing_sep {
                     buf.push_str("::");
                 }
             }
@@ -293,7 +292,7 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
                 stack.push(Piece::Text("::"));
                 stack.push(Piece::Path(local.enclosing));
             }
-            _ if local.kind == LocalKind::Impl => {
+            Some(_) | None if local.kind == LocalKind::Impl => {
                 let Some(header) = local_impl_header(local.text) else {
                     return false;
                 };
@@ -301,7 +300,7 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
                 stack.push(Piece::Text("::"));
                 stack.push(Piece::Path(local.enclosing));
             }
-            _ => {
+            Some(_) | None => {
                 stack.push(Piece::Text("_"));
                 stack.push(Piece::Text("::"));
                 stack.push(Piece::Path(local.enclosing));
@@ -331,53 +330,31 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
         return true;
     }
     if let Some(home) = names.home_of(lib) {
-        if let Some(name) = names.name_of(lib) {
-            return push_in_home(names, store, at, home, Piece::Text(name), stack);
-        }
-        if let Some(header) = names.signature_text_of(lib).and_then(|t| t.impl_header) {
-            return push_in_home(names, store, at, home, Piece::ImplHeader(header), stack);
-        }
-        if names.kind_of_item(lib) == Some(ItemKind::Const) {
-            return push_in_home(names, store, at, home, Piece::Text("_"), stack);
-        }
-        return false;
-    }
-    if let Some(owner) = store.locals.block_owner(lib)
-        && owner != at
-    {
-        stack.push(Piece::Path(owner));
-        return true;
-    }
-    if let Some(path) = names.module_path(lib) {
-        stack.push(Piece::ModPath { path, trailing_sep: false });
-        return true;
-    }
-    false
-}
-
-/// Pushes `leaf` placed in `home`: under the owning body when `home` is a lowered block module,
-/// else under `home`'s module path (with internal block-module segments stripped).
-fn push_in_home<'a, 'n: 'a, S: NamesSource<'n>>(
-    names: S,
-    store: &'a Store<'n>,
-    at: ItemKey,
-    home: blaze_id::ItemKey,
-    leaf: Piece<'a>,
-    stack: &mut Vec<Piece<'a>>,
-) -> bool using alloc: Alloc<'_> {
-    if let Some(owner) = store.locals.block_owner(home)
-        && owner != at
-    {
+        let leaf = if let Some(name) = names.name_of(lib) {
+            Piece::Text(name)
+        } else if let Some(header) = names.signature_text_of(lib).and_then(|t| t.impl_header) {
+            Piece::ImplHeader(header)
+        } else if names.kind_of_item(lib) == Some(ItemKind::Const) {
+            Piece::Text("_")
+        } else {
+            return false;
+        };
         stack.push(leaf);
-        stack.push(Piece::Text("::"));
-        stack.push(Piece::Path(owner));
+        if let Some(owner) = store.locals.block_owner(home).filter(|owner| *owner != at) {
+            stack.push(Piece::Text("::"));
+            stack.push(Piece::Path(owner));
+        } else {
+            stack.push(Piece::ModPath { module: home, trailing_sep: true });
+        }
         return true;
     }
-    let Some(path) = names.module_path(home) else {
+    if let Some(owner) = store.locals.block_owner(lib).filter(|owner| *owner != at) {
+        stack.push(Piece::Path(owner));
+    } else if matches!(names.written_module(lib, 0), Ok(named) if named == lib) {
+        stack.push(Piece::ModPath { module: lib, trailing_sep: false });
+    } else {
         return false;
-    };
-    stack.push(leaf);
-    stack.push(Piece::ModPath { path, trailing_sep: true });
+    }
     true
 }
 
@@ -581,7 +558,14 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                         seq.push(Piece::Path(item));
                         first = false;
                     }
-                    _ => return false,
+                    PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                    | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                    | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+                    | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                    | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                    | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                    | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+                    | PNode::Foreign(..) => return false,
                 }
             }
         }
@@ -611,7 +595,7 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                     }
                     IntTy::Bits(w) => {
                         let shift = 128 - u32::from(w.get());
-                        let v = ((bits << shift) as i128) >> shift;
+                        let v = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
                         format_into(out, format_args!("{v}"));
                     }
                 }
@@ -622,7 +606,15 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                 }
                 None => out.push_str("_"),
             },
-            _ => out.push_str("_"),
+            None | Some(
+                PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+                | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+                | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(..) | PNode::Foreign(..)
+            ) => out.push_str("_"),
         },
         PNode::Foreign(item) => seq.push(Piece::Path(item)),
         PNode::Pat(base, _) => seq.push(Piece::Ty(base)),
@@ -684,7 +676,7 @@ pub(crate) fn local_impl_header(text: &str) -> Option<&str> {
     let at = head.match_indices("impl").map(|(i, _)| i).find(|&i| {
         let before = head.get(..i).and_then(|s| s.chars().next_back());
         let after = head.get(i + 4..).and_then(|s| s.chars().next());
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) && after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        before.map_or(true, |c| !(c.is_alphanumeric() || c == '_')) && after.map_or(true, |c| !(c.is_alphanumeric() || c == '_'))
     })?;
     head.get(at..)
 }

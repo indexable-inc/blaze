@@ -284,13 +284,13 @@ fn run(lib_body: fn(&mut Bb) -> ExprId, drop_rows: bool) -> (Lib, Result<Run, Fo
         Ok(l) => l,
         Err(r) => return (lib, Err(r.form)),
     };
-    let mut out = c.types.fork_in(alloc).expect("fork the record's table");
+    let mut out = crate::must_ok(c.types.fork_in(alloc), "fork the record's table");
     let exact = match interior(&lowered, &c, block, &mut out, alloc) {
         Ok(t) => t,
         Err(r) => panic!("interior refused: {r:?}"),
     };
     let elems = match out.view().node(exact) {
-        Ok(PNode::Tuple(list)) => out.view().list(list).expect("the interior's list").to_vec(),
+        Ok(PNode::Tuple(list)) => crate::must_ok(out.view().list(list), "the interior's list").to_vec(),
         other => panic!("the interior is a tuple, got {other:?}"),
     };
     let got = match decide_stalled(&view, &c, out.view(), &[(block, exact)], &fx, alloc) {
@@ -315,7 +315,7 @@ fn lowered(r: Result<Run, Form>) -> Run {
 fn a_library_future_struct_is_held_and_send() {
     let (lib, r) = run(sleep_awaited, false);
     let k = lowered(r);
-    let sleep = adt_ty(&k.c, lib.sleep).expect("the record names Sleep");
+    let sleep = crate::must_some(adt_ty(&k.c, lib.sleep), "the record names Sleep");
     assert_eq!(k.c.awaited[0].1, sleep, "the held future is the operand's own type: {:?}", k.c.awaited);
     assert!(k.interior.contains(&sleep), "the interior holds the awaited Sleep: {:?}", k.interior);
     assert!(k.found.is_empty(), "Sleep is Send: {:?}", k.found);
@@ -329,7 +329,7 @@ fn a_library_future_struct_is_held_and_send() {
 fn a_non_send_library_future_across_its_await_is_e0277() {
     let (lib, r) = run(local_awaited, false);
     let k = lowered(r);
-    let local = adt_ty(&k.c, lib.local).expect("the record names Local");
+    let local = crate::must_some(adt_ty(&k.c, lib.local), "the record names Local");
     assert!(k.interior.contains(&local), "the interior holds the awaited Local: {:?}", k.interior);
     assert_eq!(k.c.stalled.len(), 1, "the superset holds `Local`: the goal stalls");
     assert_eq!(k.found, vec![DiagCode::Unsatisfied], "Local is not Send");
@@ -345,11 +345,13 @@ fn an_async_fn_future_of_another_module_is_held_and_send() {
     let (lib, r) = run(fetch_awaited, false);
     let k = lowered(r);
     let view = k.c.types.view();
-    let opaque = view
-        .nodes()
-        .position(|n| matches!(*n, PNode::Opaque(o, _) if o == lib.fetch_opaque))
-        .map(|i| PTy(i as u32))
-        .expect("the record names fetch's opaque");
+    let opaque = crate::must_some(
+        view
+            .nodes()
+            .position(|n| matches!(*n, PNode::Opaque(o, _) if o == lib.fetch_opaque))
+            .map(|i| PTy(crate::must_ok(u32::try_from(i), "type index fits u32"))),
+        "the record names fetch's opaque",
+    );
     assert_eq!(k.c.awaited[0].1, opaque, "the held future is the opaque itself: {:?}", k.c.awaited);
     assert!(k.interior.contains(&opaque), "the interior holds fetch's future: {:?}", k.interior);
     assert!(k.found.is_empty(), "fetch's future is Send: {:?}", k.found);

@@ -148,6 +148,15 @@ const VARIADIC: &[&str] = &["text-capture"];
 /// file's pattern takes.
 pub(crate) const MAX_REGEX_INSTRUCTIONS: usize = 1 << 14;
 
+// A tiny counted repeat can consume the full per-pattern instruction allowance.
+const MAX_REGEXES: usize = 128;
+const MAX_REGEX_BYTES: usize = 16 * 1024;
+const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
+const MAX_BODY_ATOMS: usize = 128;
+const MAX_ACTIONS: usize = 128;
+const MAX_COLUMNS: usize = 128;
+const MAX_EDGE_VISITS: usize = 4_000_000;
+
 /// `pattern` compiled within [`MAX_REGEX_INSTRUCTIONS`].
 ///
 /// # Errors
@@ -159,6 +168,9 @@ fn compile_regex<S: core::error::Error + 'static>(
     pattern: &str,
     line: usize,
 ) -> Result<regex::Regex, Error<S>> {
+    if pattern.len() > MAX_REGEX_BYTES {
+        return Err(Error::Dsl { line, message: format!("regex exceeds {MAX_REGEX_BYTES} bytes") });
+    }
     regex::Regex::with_limit(pattern, MAX_REGEX_INSTRUCTIONS)
         .map_err(|source| Error::Regex {
             line,
@@ -323,11 +335,12 @@ impl<L: Language> Program<L> {
         let mut rules = Vec::new();
         let mut rewrites = Vec::new();
         let mut lints = Vec::new();
+        let mut regexes = MAX_REGEXES;
         for form in forms {
             let (head, items) = expect_list(&form, "top-level form")?;
             match head {
-                "rule" => rules.push(parse_rule::<L>(items, form.line())?),
-                "rewrite" => rewrites.push(parse_rewrite::<L>(items, form.line())?),
+                "rule" => rules.push(parse_rule::<L>(items, form.line(), &mut regexes)?),
+                "rewrite" => rewrites.push(parse_rewrite::<L>(items, form.line(), &mut regexes)?),
                 "lint" => lints.push(parse_lint::<L>(items, form.line())?),
                 other => {
                     return Err(Error::Dsl {
@@ -387,8 +400,17 @@ impl<L: Language> Program<L> {
                 check_action(action, &bound)?;
             }
         }
-        for lint in &self.lints {
-            self.check_lint(lint)?;
+        if !self.lints.is_empty() {
+            let mut heads = HashMap::new_in(Global);
+            for rule in &self.rules {
+                heads.entry(rule.name.as_str()).or_insert(rule.head_vars.as_slice());
+            }
+            for lint in &self.lints {
+                let columns = heads.get(lint.relation.as_str()).ok_or_else(|| {
+                    Error::UnknownRelation { name: lint.relation.clone(), line: lint.line }
+                })?;
+                Self::check_lint(lint, columns)?;
+            }
         }
         // Reject negation through recursion: the stratification must exist.
         self.strata()?;
@@ -402,7 +424,8 @@ impl<L: Language> Program<L> {
     /// # Errors
     ///
     /// [`Error::UnstratifiableProgram`] if a relation depends on itself through a negation or a
-    /// count, naming the relations on that cycle.
+    /// count, naming the relations on that cycle. An unchecked dependency can also produce
+    /// [`Error::UnknownRelation`]. [`Error::Dsl`] on level overflow and [`Error::Limit`] on work exhaustion.
     pub fn strata(&self) -> Result<Vec<Vec<usize>>, LError<L>> {
         let edges = self.edges();
         // Relax stratum levels: a positive edge a->b needs level(a) >= level(b); a negative edge
@@ -410,12 +433,29 @@ impl<L: Language> Program<L> {
         // if anything still changes after one pass per relation the program is unstratifiable.
         let mut level: HashMap<&str, usize, Global> =
             self.rules.iter().map(|r| (r.name.as_str(), 0)).collect();
-        let passes = level.len() + 1;
+        let passes = level.len();
+        let mut remaining = MAX_EDGE_VISITS;
+        let unknown = |head: &str, name: &str| Error::<L::Error>::UnknownRelation {
+            name: name.to_owned(),
+            line: self.rules.iter().find(|r| r.name == head).map_or(0, |r| r.line),
+        };
         for pass in 0..=passes {
+            remaining = remaining.checked_sub(edges.len()).ok_or_else(|| Error::Limit {
+                line: self.rules.first().map_or(1, |rule| rule.line),
+                resource: "stratification edge visits",
+                cap: MAX_EDGE_VISITS,
+            })?;
             let mut grew: Option<&str> = None;
             for &(a, b, negative) in &edges {
-                let need = level[b] + usize::from(negative);
-                if level[a] < need {
+                let need = level
+                    .get(b)
+                    .ok_or_else(|| unknown(a, b))?
+                    .checked_add(usize::from(negative))
+                    .ok_or_else(|| Error::Dsl {
+                        line: self.rules.iter().find(|r| r.name == a).map_or(0, |r| r.line),
+                        message: format!("stratum overflow for `{a}`"),
+                    })?;
+                if *level.get(a).ok_or_else(|| unknown(a, a))? < need {
                     level.insert(a, need);
                     grew = Some(a);
                 }
@@ -424,16 +464,27 @@ impl<L: Language> Program<L> {
                 None => break,
                 Some(name) if pass == passes => {
                     let line = self.rules.iter().find(|r| r.name == name).map_or(0, |r| r.line);
-                    let cycle = negative_cycle(&edges).join(", ");
+                    let cycle = negative_cycle(&edges, remaining)
+                        .ok_or(Error::Limit {
+                            line,
+                            resource: "stratification edge visits",
+                            cap: MAX_EDGE_VISITS,
+                        })?
+                        .join(", ");
                     return Err(Error::UnstratifiableProgram { cycle, line });
                 }
                 Some(_) => {}
             }
         }
         let max_level = level.values().copied().max().unwrap_or(0);
-        let mut strata = vec![Vec::new(); max_level + 1];
+        // After convergence every stratum is bounded by the number of relations.
+        let mut strata = (0..=max_level).map(|_| Vec::new()).collect::<Vec<_>>();
         for (index, rule) in self.rules.iter().enumerate() {
-            strata[level[rule.name.as_str()]].push(index);
+            let group = level
+                .get(rule.name.as_str())
+                .and_then(|&n| strata.get_mut(n))
+                .ok_or_else(|| unknown(&rule.name, &rule.name))?;
+            group.push(index);
         }
         Ok(strata)
     }
@@ -464,15 +515,12 @@ impl<L: Language> Program<L> {
 
     /// A lint must name a defined relation, and its message may only splice that relation's
     /// head variables.
-    fn check_lint(&self, lint: &Lint) -> Result<(), LError<L>> {
-        let Some(rule) = self.rules.iter().find(|rule| rule.name == lint.relation) else {
-            return Err(Error::UnknownRelation { name: lint.relation.clone(), line: lint.line });
-        };
+    fn check_lint(lint: &Lint, columns: &[String]) -> Result<(), LError<L>> {
         for segment in &lint.message.segments {
             let Segment::Var(var) = segment else {
                 continue;
             };
-            if !rule.head_vars.contains(var) {
+            if !columns.contains(var) {
                 return Err(Error::LintVar {
                     relation: lint.relation.clone(),
                     var: var.clone(),
@@ -486,34 +534,43 @@ impl<L: Language> Program<L> {
 
 /// The relations on some cycle that passes through a negative edge, sorted by name: the strongly
 /// connected component of a negative edge's two ends.
-fn negative_cycle<'a>(edges: &[(&'a str, &'a str, bool)]) -> Vec<String> {
-    let reaches = |from: &'a str, to: &'a str| {
+fn negative_cycle<'a>(
+    edges: &[(&'a str, &'a str, bool)],
+    mut remaining: usize,
+) -> Option<Vec<String>> {
+    let mut forward: HashMap<&str, Vec<&str>, Global> = HashMap::new_in(Global);
+    let mut reverse: HashMap<&str, Vec<&str>, Global> = HashMap::new_in(Global);
+    for &(a, b, _) in edges {
+        forward.entry(a).or_insert_with(Vec::new).push(b);
+        reverse.entry(b).or_insert_with(Vec::new).push(a);
+    }
+    let mut reachable = |from: &'a str, graph: &HashMap<&'a str, Vec<&'a str>, Global>| {
         let mut seen: HashSet<&str, Global> = HashSet::new_in(Global);
         let mut stack = vec![from];
         while let Some(node) = stack.pop() {
-            if node == to {
-                return true;
-            }
+            remaining = remaining.checked_sub(1)?;
             if seen.insert(node) {
-                stack.extend(edges.iter().filter(|(a, _, _)| *a == node).map(|(_, b, _)| *b));
+                if let Some(next) = graph.get(node) {
+                    stack.extend(next.iter().copied());
+                }
             }
         }
-        false
+        Some(seen)
     };
     for &(a, b, negative) in edges {
-        if negative && reaches(b, a) {
-            let mut members: Vec<String> = edges
+        if negative && reachable(b, &forward)?.contains(a) {
+            let backward = reachable(a, &reverse)?;
+            let mut members: Vec<String> = reachable(a, &forward)?
                 .iter()
-                .flat_map(|(x, y, _)| [*x, *y])
-                .filter(|node| reaches(a, node) && reaches(node, a))
+                .copied()
+                .filter(|node| backward.contains(*node))
                 .map(|node| format!("`{node}`"))
                 .collect();
             members.sort();
-            members.dedup();
-            return members;
+            return Some(members);
         }
     }
-    Vec::new()
+    None
 }
 
 /// A builtin's arity and the arguments it needs bound.
@@ -586,11 +643,14 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
         check_arity(app, arity, true)?;
     }
     if app.name == "case" {
-        return match &app.args[1] {
+        let Some(style_arg) = app.args.get(1) else {
+            return dsl("case requires a style".to_owned());
+        };
+        return match style_arg {
             Term::Text(style) if CASES.contains(&style.as_str()) => Ok(()),
-            other => dsl(format!(
+            Term::Text(_) | Term::Var(_) | Term::Int(_) => dsl(format!(
                 "case style `{}` is none of {}: write one as a string literal",
-                term_display(other),
+                term_display(style_arg),
                 CASES.iter().map(|it| format!("\"{it}\"")).collect::<Vec<_>>().join(", ")
             )),
         };
@@ -602,8 +662,12 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
         return dsl(format!("{} pattern must be a string literal", app.name));
     };
     if app.name == "text-capture" {
-        let groups = regex.captures_len() - 1;
-        let vars = app.args.len() - 2;
+        let Some(groups) = regex.captures_len().checked_sub(1) else {
+            return dsl("missing whole-match capture".to_owned());
+        };
+        let Some(vars) = app.args.len().checked_sub(2) else {
+            return dsl("text-capture requires text and a pattern".to_owned());
+        };
         if groups != vars {
             return dsl(format!(
                 "text-capture pattern `{pattern}` has {groups} capture groups, but {vars} \
@@ -622,36 +686,47 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
     Ok(())
 }
 
+/// Split off the ASCII name shared by replacement groups and dollar templates.
+fn split_name(text: &str) -> Option<(&str, &str)> {
+    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len());
+    Some((text.get(..end)?, text.get(end..)?))
+}
+
 /// Every `$` of a `text-replace` replacement names a group of `regex`, or is `$$`.
 ///
 /// The `regex` crate reads `$name` as the longest run of letters, digits and `_`, and writes
 /// empty text for a name no group has: `$1_suffix` is group `1_suffix`, so the replacement
 /// would silently drop the group. Here it is refused, naming the group and the `${1}` spelling.
 fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), String> {
+    if replacement.len() > MAX_TEMPLATE_BYTES {
+        return Err(format!("replacement exceeds {MAX_TEMPLATE_BYTES} bytes"));
+    }
+    let mut names: HashSet<&str, Global> = HashSet::new_in(Global);
+    names.extend(regex.capture_names().flatten());
     let named = |name: &str| match name.parse::<usize>() {
         Ok(index) => index < regex.captures_len(),
-        Err(_) => regex.capture_names().flatten().any(|it| it == name),
+        Err(_) => names.contains(name),
     };
-    let groups = regex.captures_len() - 1;
+    let groups = regex.captures_len().checked_sub(1)
+        .ok_or_else(|| "missing whole-match capture".to_owned())?;
     let mut rest = replacement;
-    while let Some(at) = rest.find('$') {
-        rest = &rest[at + 1..];
+    while let Some((_, tail)) = rest.split_once('$') {
+        rest = tail;
         if let Some(after) = rest.strip_prefix('$') {
             rest = after;
             continue;
         }
         let (name, after, braced) = match rest.strip_prefix('{') {
             Some(inner) => {
-                let Some(end) = inner.find('}') else {
+                let Some((name, tail)) = inner.split_once('}') else {
                     return Err("`${` has no closing `}`".to_owned());
                 };
-                (&inner[..end], &inner[end + 1..], true)
+                (name, tail, true)
             }
             None => {
-                let end = rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(rest.len());
-                (&rest[..end], &rest[end..], false)
+                let (name, tail) = split_name(rest)
+                    .ok_or_else(|| "invalid group name boundary".to_owned())?;
+                (name, tail, false)
             }
         };
         if name.is_empty() {
@@ -660,9 +735,12 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
         if !named(name) {
             let hint = match name.find(|c: char| !c.is_ascii_digit()) {
                 Some(cut) if !braced && cut > 0 => {
-                    format!(": for group {} followed by `{}`, write `${{{}}}`", &name[..cut], &name[cut..], &name[..cut])
+                    let (Some(group), Some(suffix)) = (name.get(..cut), name.get(cut..)) else {
+                        return Err("invalid group name boundary".to_owned());
+                    };
+                    format!(": for group {group} followed by `{suffix}`, write `${{{group}}}`")
                 }
-                _ => String::new(),
+                Some(_) | None => String::new(),
             };
             return Err(format!(
                 "`${name}` names no group of the pattern, which has {groups} groups{hint}"
@@ -709,44 +787,71 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
         Term::Var(var) => bound.contains(var.as_str()),
         Term::Text(_) | Term::Int(_) => true,
     };
-    for (at, atom) in body.iter().enumerate() {
+    // Index future uses once instead of rescanning the suffix for each local variable.
+    let mut last: HashMap<&str, usize, Global> = HashMap::new_in(Global);
+    if body.iter().any(|atom| matches!(atom, BodyAtom::Count(_))) {
+        for (index, atom) in body.iter().enumerate() {
+            let args = match atom {
+                BodyAtom::Source(source) | BodyAtom::NegatedSource(source) => &source.args,
+                BodyAtom::App(app) | BodyAtom::Negation(app) => &app.args,
+                BodyAtom::Count(count) => {
+                    if let Term::Var(name) = &count.result {
+                        last.insert(name.as_str(), index);
+                    }
+                    &count.inner.args
+                }
+            };
+            for name in vars(args) {
+                last.insert(name, index);
+            }
+        }
+    }
+    for (index, atom) in body.iter().enumerate() {
         match atom {
             BodyAtom::App(app) => {
                 if let Some((_, needs)) = builtin(&app.name) {
                     for &need in needs {
-                        if let Term::Var(var) = &app.args[need]
-                            && !bound.contains(var.as_str())
-                        {
-                            return Err(Error::UnboundBuiltinArg {
-                                line: app.line,
-                                name: app.name.clone(),
-                                arg: var.clone(),
-                            });
+                        let term = app.args.get(need).ok_or_else(|| Error::Dsl {
+                            line: app.line,
+                            message: format!("{} missing required column {need}", app.name),
+                        })?;
+                        if let Term::Var(var) = term {
+                            if !bound.contains(var.as_str()) {
+                                return Err(Error::UnboundBuiltinArg {
+                                    line: app.line,
+                                    name: app.name.clone(),
+                                    arg: var.clone(),
+                                });
+                            }
                         }
                     }
                 }
                 bound.extend(vars(&app.args));
             }
             BodyAtom::Source(source) => {
-                let ok = match source.needs {
-                    Needs::Nothing => true,
-                    Needs::All(cols) => cols.iter().all(|&c| is_bound(&bound, &source.args[c])),
-                    Needs::Any(cols) => cols.iter().any(|&c| is_bound(&bound, &source.args[c])),
+                let cols: &[usize] = match source.needs {
+                    Needs::All(cols) | Needs::Any(cols) => cols,
+                    Needs::Nothing => &[],
                 };
+                let any = matches!(source.needs, Needs::Any(_));
+                let mut ok = !any;
+                for &c in cols {
+                    let term = source.args.get(c).ok_or_else(|| Error::Dsl {
+                        line: source.line,
+                        message: format!("{} missing required column {c}", source.name),
+                    })?;
+                    if any {
+                        ok |= is_bound(&bound, term);
+                    } else {
+                        ok &= is_bound(&bound, term);
+                    }
+                }
                 if !ok {
-                    let cols = match source.needs {
-                        Needs::All(cols) | Needs::Any(cols) => cols,
-                        Needs::Nothing => &[],
-                    };
                     let arg = cols
                         .iter()
-                        .map(|&c| term_display(&source.args[c]))
+                        .filter_map(|&c| source.args.get(c).map(term_display))
                         .collect::<Vec<_>>()
-                        .join(if matches!(source.needs, Needs::Any(_)) {
-                            "` or `"
-                        } else {
-                            "`, `"
-                        });
+                        .join(if any { "` or `" } else { "`, `" });
                     return Err(Error::UnboundSourceArg {
                         line: source.line,
                         name: source.name.clone(),
@@ -773,7 +878,7 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
                 // Unbound inner variables are local to the count; one mentioned again after it
                 // would read as a join with nothing it can join.
                 for var in vars(&count.inner.args) {
-                    if !bound.contains(var) && mentioned(&body[at + 1..], var) {
+                    if !bound.contains(var) && matches!(last.get(var), Some(&at) if at > index) {
                         return Err(Error::Dsl {
                             line: count.line,
                             message: format!(
@@ -801,20 +906,6 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
         }
     }
     Ok(bound)
-}
-
-fn mentioned<A>(body: &[BodyAtom<A>], var: &str) -> bool {
-    body.iter().any(|atom| {
-        let args: &[Term] = match atom {
-            BodyAtom::Source(source) | BodyAtom::NegatedSource(source) => &source.args,
-            BodyAtom::App(app) | BodyAtom::Negation(app) => &app.args,
-            BodyAtom::Count(count) => {
-                return count.result == Term::Var(var.to_owned())
-                    || vars(&count.inner.args).any(|v| v == var);
-            }
-        };
-        vars(args).any(|v| v == var)
-    })
 }
 
 /// The variable names among `args`.
@@ -865,46 +956,70 @@ fn expect_list<'a, S: core::error::Error + 'static>(
     let Sexpr::List { items, line } = form else {
         return Err(Error::Dsl { line: form.line(), message: format!("{what} must be a list") });
     };
-    let Some((Sexpr::Atom { text, .. }, rest)) = items.split_first() else {
-        return Err(Error::Dsl { line: *line, message: format!("{what} must start with an atom") });
+    let Some((first, rest)) = items.split_first() else {
+        return Err(Error::Dsl { line: *line, message: format!("{what} cannot be empty") });
+    };
+    let Sexpr::Atom { text, .. } = first else {
+        return Err(Error::Dsl {
+            line: first.line(),
+            message: format!("{what} must start with an atom"),
+        });
     };
     Ok((text, rest))
 }
 
-fn parse_rule<L: Language>(items: &[Sexpr], line: usize) -> Result<Rule<L::Atom>, LError<L>> {
+fn parse_rule<L: Language>(
+    items: &[Sexpr],
+    line: usize,
+    regexes: &mut usize,
+) -> Result<Rule<L::Atom>, LError<L>> {
     let Some((head, body)) = items.split_first() else {
         return Err(Error::Dsl { line, message: "(rule ...) needs a head".to_owned() });
     };
     let (name, head_args) = expect_list(head, "rule head")?;
+    if let Some(extra) = head_args.get(MAX_COLUMNS) {
+        return Err(Error::Dsl {
+            line: extra.line(),
+            message: format!("rule head exceeds {MAX_COLUMNS} columns"),
+        });
+    }
     let head_vars = head_args
         .iter()
         .map(|arg| match arg {
-            Sexpr::Atom { text, .. } if parse_int(text).is_none() => Ok(text.clone()),
-            other => Err(Error::Dsl {
-                line: other.line(),
+            Sexpr::Atom { text, .. } if !is_integer(text) => Ok(text.clone()),
+            Sexpr::Atom { .. } | Sexpr::Str { .. } | Sexpr::List { .. } => Err(Error::Dsl {
+                line: arg.line(),
                 message: "rule head arguments must be variables".to_owned(),
             }),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Rule { name: name.to_owned(), head_vars, body: parse_body::<L>(body)?, line })
+    let body = parse_body::<L>(body, regexes)?;
+    Ok(Rule { name: name.to_owned(), head_vars, body, line })
 }
 
 fn parse_rewrite<L: Language>(
     items: &[Sexpr],
     line: usize,
+    regexes: &mut usize,
 ) -> Result<Rewrite<L::Atom, L::Action>, LError<L>> {
     let Some((Sexpr::Atom { text: name, .. }, rest)) = items.split_first() else {
         return Err(Error::Dsl { line, message: "(rewrite ...) needs a name".to_owned() });
     };
     // The trailing forms that are actions; everything before them is the body.
     let mut actions = Vec::new();
-    let mut body_end = rest.len();
-    while let Some(form) = body_end.checked_sub(1).map(|at| &rest[at]) {
+    let mut body = rest;
+    while let Some((form, before)) = body.split_last() {
         let Some(action) = parse_action::<L>(form)? else {
             break;
         };
+        if actions.len() == MAX_ACTIONS {
+            return Err(Error::Dsl {
+                line: form.line(),
+                message: format!("rewrite `{name}` exceeds {MAX_ACTIONS} actions"),
+            });
+        }
         actions.push(action);
-        body_end -= 1;
+        body = before;
     }
     if actions.is_empty() {
         return Err(Error::Dsl {
@@ -916,13 +1031,12 @@ fn parse_rewrite<L: Language>(
         });
     }
     actions.reverse();
-    Ok(Rewrite { name: name.clone(), body: parse_body::<L>(&rest[..body_end])?, actions, line })
+    let body = parse_body::<L>(body, regexes)?;
+    Ok(Rewrite { name: name.clone(), body, actions, line })
 }
 
 fn parse_action<L: Language>(form: &Sexpr) -> Result<Option<Action<L::Action>>, LError<L>> {
-    let Ok((head, args)) = expect_list::<L::Error>(form, "action") else {
-        return Ok(None);
-    };
+    let (head, args) = expect_list(form, "rewrite body atom or action")?;
     let kind = match head {
         "replace" => TextKind::Replace,
         "delete" => TextKind::Delete,
@@ -947,7 +1061,7 @@ fn parse_action<L: Language>(form: &Sexpr) -> Result<Option<Action<L::Action>>, 
             TextKind::Replace | TextKind::InsertBefore | TextKind::InsertAfter,
             [Sexpr::Atom { text: target, .. }, Sexpr::Str { text: template, line }],
         ) => (target, parse_template::<L::Error>(L::TEMPLATE, template, *line)?),
-        _ => {
+        (TextKind::Delete | TextKind::Replace | TextKind::InsertBefore | TextKind::InsertAfter, _) => {
             let shape = if kind == TextKind::Delete { "var" } else { "var \"template\"" };
             return Err(Error::Dsl {
                 line: form.line(),
@@ -985,11 +1099,23 @@ fn parse_lint<L: Language>(items: &[Sexpr], line: usize) -> Result<Lint, LError<
     })
 }
 
-fn parse_body<L: Language>(atoms: &[Sexpr]) -> Result<Vec<BodyAtom<L::Atom>>, LError<L>> {
-    atoms.iter().map(parse_body_atom::<L>).collect()
+fn parse_body<L: Language>(
+    atoms: &[Sexpr],
+    regexes: &mut usize,
+) -> Result<Vec<BodyAtom<L::Atom>>, LError<L>> {
+    if let Some(extra) = atoms.get(MAX_BODY_ATOMS) {
+        return Err(Error::Dsl {
+            line: extra.line(),
+            message: format!("body exceeds {MAX_BODY_ATOMS} atoms"),
+        });
+    }
+    atoms.iter().map(|atom| parse_body_atom::<L>(atom, regexes)).collect()
 }
 
-fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LError<L>> {
+fn parse_body_atom<L: Language>(
+    form: &Sexpr,
+    regexes: &mut usize,
+) -> Result<BodyAtom<L::Atom>, LError<L>> {
     let (name, args) = expect_list(form, "body atom")?;
     if name == "not" {
         let [inner] = args else {
@@ -998,10 +1124,10 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
                 message: "not form is (not (<relation> args...))".to_owned(),
             });
         };
-        return match parse_body_atom::<L>(inner)? {
+        return match parse_positive::<L>(inner, regexes)? {
             BodyAtom::App(app) => Ok(BodyAtom::Negation(app)),
             BodyAtom::Source(source) => Ok(BodyAtom::NegatedSource(source)),
-            _ => Err(Error::Dsl {
+            BodyAtom::Negation(_) | BodyAtom::NegatedSource(_) | BodyAtom::Count(_) => Err(Error::Dsl {
                 line: form.line(),
                 message: "(not ...) may only negate a relation or a source atom".to_owned(),
             }),
@@ -1014,36 +1140,58 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
                 message: "count form is (count <var> (<relation> args...))".to_owned(),
             });
         };
-        let BodyAtom::App(app) = parse_body_atom::<L>(inner)? else {
+        let BodyAtom::App(app) = parse_positive::<L>(inner, regexes)? else {
             return Err(Error::Dsl {
                 line: form.line(),
                 message: "(count ...) may only count a relation atom".to_owned(),
             });
         };
-        let [result] = terms::<L::Error>(core::slice::from_ref(result))?.try_into().map_err(
-            |_: Vec<Term>| {
-                Error::Dsl { line: form.line(), message: "count result is one term".to_owned() }
-            },
-        )?;
+        let result = term::<L::Error>(result)?;
         return Ok(BodyAtom::Count(CountAtom { result, inner: app, line: form.line() }));
     }
-    if builtin(name).is_none()
-        && let Some(parsed) = L::parse_atom(name, args, form.line())?
-    {
-        return Ok(BodyAtom::Source(SourceAtom {
-            name: name.to_owned(),
-            value: parsed.value,
-            args: parsed.args,
-            needs: parsed.needs,
-            line: form.line(),
-        }));
+    parse_positive::<L>(form, regexes)
+}
+
+// Negation and counting may wrap a positive atom only. Never recurse into more wrappers.
+fn parse_positive<L: Language>(
+    form: &Sexpr,
+    regexes: &mut usize,
+) -> Result<BodyAtom<L::Atom>, LError<L>> {
+    let (name, args) = expect_list(form, "body atom")?;
+    let line = form.line();
+    if matches!(name, "not" | "count") {
+        return Err(Error::Dsl { line, message: "cannot nest not or count".to_owned() });
+    }
+    if args.len() > MAX_COLUMNS {
+        return Err(Error::Dsl { line, message: format!("atom exceeds {MAX_COLUMNS} columns") });
+    }
+    if builtin(name).is_none() {
+        if let Some(parsed) = L::parse_atom(name, args, form.line())? {
+            if parsed.args.len() > MAX_COLUMNS {
+                return Err(Error::Dsl {
+                    line,
+                    message: format!("source atom exceeds {MAX_COLUMNS} columns"),
+                });
+            }
+            return Ok(BodyAtom::Source(SourceAtom {
+                name: name.to_owned(),
+                value: parsed.value,
+                args: parsed.args,
+                needs: parsed.needs,
+                line: form.line(),
+            }));
+        }
     }
     let args = terms(args)?;
     let regex = match args.get(1) {
         Some(Term::Text(pattern)) if REGEX_BUILTINS.contains(&name) => {
+            *regexes = regexes.checked_sub(1).ok_or_else(|| Error::Dsl {
+                line,
+                message: format!("rules file exceeds {MAX_REGEXES} regexes"),
+            })?;
             Some(compile_regex(name, pattern, form.line())?)
         }
-        _ => None,
+        Some(Term::Var(_) | Term::Text(_) | Term::Int(_)) | None => None,
     };
     Ok(BodyAtom::App(AppAtom { name: name.to_owned(), args, line: form.line(), regex }))
 }
@@ -1053,28 +1201,31 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
 ///
 /// # Errors
 ///
-/// [`Error::Dsl`] for a nested list.
+/// [`Error::Dsl`] for a nested list or an integer outside the signed 64-bit range.
 pub fn terms<S: core::error::Error + 'static>(args: &[Sexpr]) -> Result<Vec<Term>, Error<S>> {
-    args.iter()
-        .map(|arg| match arg {
-            Sexpr::Atom { text, .. } => {
-                Ok(parse_int(text).map_or_else(|| Term::Var(text.clone()), Term::Int))
-            }
-            Sexpr::Str { text, .. } => Ok(Term::Text(text.clone())),
-            Sexpr::List { line, .. } => Err(Error::Dsl {
-                line: *line,
-                message: "atom arguments are variables, numbers or strings".to_owned(),
-            }),
-        })
-        .collect()
+    args.iter().map(term::<S>).collect()
 }
 
-fn parse_int(text: &str) -> Option<i64> {
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+fn term<S: core::error::Error + 'static>(arg: &Sexpr) -> Result<Term, Error<S>> {
+    match arg {
+        Sexpr::Atom { text, line } if is_integer(text) => {
+            text.parse().map(Term::Int).map_err(|error| Error::Dsl {
+                line: *line,
+                message: format!("invalid integer `{text}`: {error}"),
+            })
+        }
+        Sexpr::Atom { text, .. } => Ok(Term::Var(text.clone())),
+        Sexpr::Str { text, .. } => Ok(Term::Text(text.clone())),
+        Sexpr::List { line, .. } => Err(Error::Dsl {
+            line: *line,
+            message: "atom arguments are variables, numbers or strings".to_owned(),
+        }),
     }
-    text.parse().ok()
+}
+
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A template in `syntax`.
@@ -1087,6 +1238,12 @@ pub fn parse_template<S: core::error::Error + 'static>(
     template: &str,
     line: usize,
 ) -> Result<Template, Error<S>> {
+    if template.len() > MAX_TEMPLATE_BYTES {
+        return Err(Error::Dsl {
+            line,
+            message: format!("template exceeds {MAX_TEMPLATE_BYTES} bytes"),
+        });
+    }
     match syntax {
         TemplateSyntax::Braces => parse_braces(template, line),
         TemplateSyntax::Dollar => parse_dollar(template, line),
@@ -1144,39 +1301,37 @@ fn parse_braces<S: core::error::Error + 'static>(
     Ok(Template { segments, line })
 }
 
+fn split_ident(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    split_name(text)
+}
+
 /// `$name`, `${name}` and `$$$name` splice `name`; `$$` is a literal `$`.
 fn parse_dollar<S: core::error::Error + 'static>(
     template: &str,
     line: usize,
 ) -> Result<Template, Error<S>> {
-    // A variable name starts with a letter or `_`, so `$5` is no variable.
-    let ident = |rest: &str| {
-        if !rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-            return 0;
-        }
-        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())
-    };
     let mut segments = Vec::new();
     let mut lit = String::new();
     let mut rest = template;
-    while let Some(at) = rest.find('$') {
-        lit.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
+    while let Some((prefix, tail)) = rest.split_once('$') {
+        lit.push_str(prefix);
+        rest = tail;
         let (var, after) = if let Some(braced) = rest.strip_prefix('{') {
-            let Some(end) = braced.find('}') else {
+            let Some(pair) = braced.split_once('}') else {
                 return Err(Error::Dsl { line, message: "unclosed `${` in template".to_owned() });
             };
-            (&braced[..end], &braced[end + 1..])
-        } else if let Some(run) = rest.strip_prefix("$$")
-            && ident(run) > 0
-        {
-            (&run[..ident(run)], &run[ident(run)..])
+            pair
+        } else if let Some(pair) = rest.strip_prefix("$$").and_then(split_ident) {
+            pair
         } else if let Some(after) = rest.strip_prefix('$') {
             lit.push('$');
             rest = after;
             continue;
-        } else if ident(rest) > 0 {
-            (&rest[..ident(rest)], &rest[ident(rest)..])
+        } else if let Some(pair) = split_ident(rest) {
+            pair
         } else {
             return Err(Error::Dsl {
                 line,

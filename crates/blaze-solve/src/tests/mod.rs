@@ -5,6 +5,7 @@ pub mod plant;
 
 mod auto_copy_pub;
 mod canon_keys;
+mod coherence;
 mod cost;
 mod dbsp_congruence;
 mod dbsp_traits;
@@ -14,14 +15,16 @@ mod head_shape;
 mod hidden_cause;
 mod member_not_filed;
 mod overflow_cache;
+mod projection;
 mod share;
 mod specialized_equal;
 mod why_maybe;
 mod why_no;
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use blaze_own::Int as _;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -64,7 +67,7 @@ fn solve_cases() {
 /// Each declaration must see the arguments of its own application. Losing its final slot
 /// refuses the same program at that declaration, with the goal and the missing slot intact.
 #[test]
-fn control_missing_owner_argument() {
+fn control_missing_owner_argument() -> crate::testing::parse::Parsed<()> {
     for (case, head, emitter) in [
         ("owner_impl_and_gat_args", "ImplValue", "alias.rs"),
         ("owner_alias_bound_args", "AliasBound", "alias.rs"),
@@ -72,17 +75,18 @@ fn control_missing_owner_argument() {
         ("owner_summary_field_args", "Field", "structural.rs"),
         ("owner_adt_field_args", "Field", "builtin.rs"),
     ] {
-        let run = || run_all(&|n| n == case).expect("solver cases parse");
-        let good = run();
+        let run = || run_all(&|n| n == case);
+        let good = run()?;
         assert_eq!(good.cases, 1, "{case}");
         assert_eq!(good.passed, 2, "{case}: {:?}", good.failures);
-        let corrupt = plant::with(Plant::MissingHeadArgument, run);
+        let corrupt = plant::with(Plant::MissingHeadArgument, run)?;
         assert_eq!(corrupt.failures.len(), 2, "{case}: {:?}", corrupt.failures);
         for failure in corrupt.failures {
             assert!(failure.contains(&format!("head: Some({head}")), "{failure}");
             assert!(failure.contains(emitter) && failure.contains("goal: Some("), "{failure}");
         }
     }
+    Ok(())
 }
 
 /// The truth the prefilter must keep: impl `i` survives iff at every set goal byte its byte is
@@ -91,7 +95,7 @@ fn truth(g: &Fingerprint, cols: Columns<'_>) -> Vec<u32> {
     (0..cols.len)
         .filter(|&i| {
             g.iter().enumerate().all(|(p, &gb)| {
-                let b = cols.bytes[p * cols.stride as usize + i as usize];
+                let b = cols.bytes[p * crate::index(cols.stride) + crate::index(i)];
                 gb == 0 || b == gb || b == 0
             })
         })
@@ -102,9 +106,9 @@ fn truth(g: &Fingerprint, cols: Columns<'_>) -> Vec<u32> {
 /// bytes from a small alphabet so matches and wildcards are common.
 fn prefilter_case(t: &Tape) -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
-    let len = t.below(300, "impls") as usize;
+    let len = t.index(300, "impls");
     let alphabet = 1 + t.below(4, "alphabet");
-    let byte = |t: &Tape| -> u8 { t.below(alphabet + 1, "byte") as u8 };
+    let byte = |t: &Tape| -> u8 { t.below(alphabet + 1, "byte").truncate_to::<u8>() };
     let mut fps: Vec<Fingerprint> = Vec::new();
     for _ in 0..len {
         let mut fp = [0u8; WIDTH];
@@ -119,10 +123,10 @@ fn prefilter_case(t: &Tape) -> Result<(), Broke> {
     }
     let mut cols = blaze_own::Vec::new_in(alloc);
     let stride = prefilter::columns_of(&fps, &mut cols);
-    let off = t.below(32, "alignment") as usize;
-    let mut buf: Vec<u8> = std::vec![0xAA; off];
+    let off = t.index(32, "alignment");
+    let mut buf: Vec<u8> = alloc::vec![0xAA; off];
     buf.extend_from_slice(&cols);
-    let c = Columns { bytes: &buf[off..], stride, len: len as u32 };
+    let c = Columns { bytes: &buf[off..], stride, len: len.truncate_to::<u32>() };
     let want = truth(&g, c);
     let got = |f: &dyn Fn(&mut blaze_own::Vec<u32, Alloc<'_>>)| -> Vec<u32> {
         let mut out = blaze_own::Vec::new_in(alloc);
@@ -130,8 +134,8 @@ fn prefilter_case(t: &Tape) -> Result<(), Broke> {
         out.iter().copied().collect()
     };
     let scalar = got(&|o| prefilter::filter_scalar(&g, c, o));
-    let v16 = got(&|o| prefilter::filter_width(&g, c, o, 16));
-    let v32 = got(&|o| prefilter::filter_width(&g, c, o, 32));
+    let v16 = got(&|o| assert_eq!(prefilter::filter_n::<16, _>(&g, c, |i| o.try_push(i).map_err(|e| e.why)), Ok(())));
+    let v32 = got(&|o| assert_eq!(prefilter::filter_n::<32, _>(&g, c, |i| o.try_push(i).map_err(|e| e.why)), Ok(())));
     let auto = got(&|o| prefilter::filter(&g, c, o));
     for (name, have) in [("scalar", &scalar), ("simd16", &v16), ("simd32", &v32), ("filter", &auto)] {
         if *have != want {
@@ -163,33 +167,31 @@ fn old_params_reached(
     out: &mut [bool],
 ) -> Result<(), crate::error::SolveError> {
     let len = p.nodes.len();
-    let Some(top) = roots.iter().map(|t| t.0 as usize).max() else { return Ok(()) };
+    let Some(top) = roots.iter().map(|t| crate::index(t.0)).max() else { return Ok(()) };
     if top >= len {
         return Err(crate::error::SolveError::Malformed(crate::error::Malformed::PortableIndex {
-            node: top as u32,
-            len: len as u32,
+            node: top.truncate_to::<u32>(),
+            len: len.truncate_to::<u32>(),
         }));
     }
-    let mut reach = std::vec![false; top + 1];
+    let mut reach = alloc::vec![false; top + 1];
     for t in roots {
-        reach[t.0 as usize] = true;
+        reach[crate::index(t.0)] = true;
     }
     for i in (0..=top).rev() {
         if !reach[i] {
             continue;
         }
         let k = p.nodes[i];
-        if let Some(x) = which(k)
-            && let Some(slot) = out.get_mut(x as usize)
-        {
+        if let Some(slot) = which(k).and_then(|x| out.get_mut(crate::index(x))) {
             *slot = true;
         }
         let mut mark = |c: Ty| -> Result<(), crate::error::SolveError> {
-            let ci = c.0 as usize;
+            let ci = crate::index(c.0);
             if ci >= i {
                 return Err(crate::error::SolveError::Malformed(crate::error::Malformed::PortableIndex {
                     node: c.0,
-                    len: i as u32,
+                    len: i.truncate_to::<u32>(),
                 }));
             }
             reach[ci] = true;
@@ -197,11 +199,11 @@ fn old_params_reached(
         };
         let list = |l: List, mark: &mut dyn FnMut(Ty) -> Result<(), crate::error::SolveError>| {
             for j in 0..l.len {
-                let at = (l.start + j) as usize;
+                let at = crate::index(l.start + j);
                 let Some(&c) = p.lists.get(at) else {
                     return Err(crate::error::SolveError::Malformed(crate::error::Malformed::PortableIndex {
-                        node: at as u32,
-                        len: p.lists.len() as u32,
+                        node: at.truncate_to::<u32>(),
+                        len: p.lists.len().truncate_to::<u32>(),
                     }));
                 };
                 mark(c)?;
@@ -227,25 +229,25 @@ fn old_params_reached(
 
 fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     plant::with(plant, || {
-        let len = 1 + t.below(48, "portable nodes") as usize;
+        let len = 1 + t.index(48, "portable nodes");
         let mut nodes = Vec::with_capacity(len);
         let mut lists = Vec::new();
         for i in 0..len {
             let kind = if i == 0 || t.below(5, "portable kind") == 0 {
                 match t.below(4, "portable leaf") {
                     0 => TyKind::Bool,
-                    1 => TyKind::Param(t.below(8, "type parameter") as u32),
-                    2 => TyKind::ConstParam(t.below(8, "const parameter") as u32),
+                    1 => TyKind::Param(t.below(8, "type parameter").truncate_to::<u32>()),
+                    2 => TyKind::ConstParam(t.below(8, "const parameter").truncate_to::<u32>()),
                     _ => TyKind::Never,
                 }
             } else {
-                let child = || Ty(t.below(i as u64, "portable child") as u32);
+                let child = || Ty(t.below(crate::len64(i), "portable child").truncate_to::<u32>());
                 match t.below(3, "portable pair") {
                     0 => TyKind::Ref(child(), child(), Mutbl::Not),
                     1 => TyKind::Array(child(), child()),
                     _ => {
-                        let start = lists.len() as u32;
-                        let count = t.below(3, "portable list length") as u32;
+                        let start = lists.len().truncate_to::<u32>();
+                        let count = t.below(3, "portable list length").truncate_to::<u32>();
                         for _ in 0..count {
                             lists.push(child());
                         }
@@ -255,26 +257,26 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
             };
             nodes.push(kind);
         }
-        let roots_len = 1 + t.below(4, "portable roots") as usize;
-        let roots: Vec<Ty> = (0..roots_len).map(|_| Ty(t.below(len as u64, "portable root") as u32)).collect();
+        let roots_len = 1 + t.index(4, "portable roots");
+        let roots: Vec<Ty> = (0..roots_len).map(|_| Ty(t.below(crate::len64(len), "portable root").truncate_to::<u32>())).collect();
         let p = Portable { nodes: &nodes, lists: &lists };
-        let which = |k: TyKind| match k {
-            TyKind::Param(x) | TyKind::ConstParam(x) => Some(x),
-            _ => None,
+        let which = |k: TyKind| {
+            if let TyKind::Param(x) | TyKind::ConstParam(x) = k { Some(x) } else { None }
         };
-        let mut expected = std::vec![false; 8];
+        let mut expected = alloc::vec![false; 8];
         let old = old_params_reached(p, &roots, which, &mut expected);
-        let mut actual = std::vec![false; 8];
+        let mut actual = alloc::vec![false; 8];
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
-        let new = crate::builtin::params_reached(p, &roots, which, &mut actual, scratch.params_work());
+        let (scratch_alloc, _, work) = scratch.params_buffers();
+        let new = with alloc = scratch_alloc { crate::builtin::params_reached(p, &roots, which, &mut actual, work) };
         if format!("{old:?}") != format!("{new:?}") || old.is_ok() && expected != actual {
             return Err(Broke::Oracle(format!("portable reachability differs: old {old:?} {expected:?}, new {new:?} {actual:?}")));
         }
 
-        let bad = [Ty(len as u32)];
+        let bad = [Ty(len.truncate_to::<u32>())];
         let old_bad = old_params_reached(p, &bad, which, &mut expected);
-        let new_bad = crate::builtin::params_reached(p, &bad, which, &mut actual, scratch.params_work());
+        let new_bad = with alloc = scratch_alloc { crate::builtin::params_reached(p, &bad, which, &mut actual, work) };
         if format!("{old_bad:?}") != format!("{new_bad:?}") {
             return Err(Broke::Oracle(format!("malformed portable index differs: old {old_bad:?}, new {new_bad:?}")));
         }
@@ -302,7 +304,7 @@ fn control_params_reached_drops_child() {
 /// chain variable's value.
 fn run_load<S: Strategy>(n: u32, waves: u32, picks: &[u32]) -> Result<(Vec<State>, Vec<u32>, u64), String> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut s = staggered(n, waves, |i| picks[i as usize % picks.len()]).map_err(|e| format!("{e}"))?;
+    let mut s = staggered(n, waves, |i| picks[crate::index(i) % picks.len()]).map_err(|e| format!("{e}"))?;
     let mut solver = Solver::new_in(alloc);
     let mut reads = blaze_own::Vec::new_in(alloc);
     let env = solver.env(&mut s.tys, &s.world, &[], &mut reads).map_err(|e| format!("{e:?}"))?;
@@ -318,9 +320,9 @@ fn run_load<S: Strategy>(n: u32, waves: u32, picks: &[u32]) -> Result<(Vec<State
 #[test]
 fn fulfill_wake_equals_rescan() {
     blaze_sim::check(Config::cases(40), |t: &Tape| -> Result<(), Broke> {
-        let n = 1 + t.below(60, "obligations") as u32;
-        let waves = 1 + t.below(12, "waves") as u32;
-        let picks: Vec<u32> = (0..n).map(|_| t.below(u64::from(waves) + 2, "wave") as u32).collect();
+        let n = 1 + t.below(60, "obligations").truncate_to::<u32>();
+        let waves = 1 + t.below(12, "waves").truncate_to::<u32>();
+        let picks: Vec<u32> = (0..n).map(|_| t.below(u64::from(waves) + 2, "wave").truncate_to::<u32>()).collect();
         let a = run_load::<Wake>(n, waves, &picks).map_err(Broke::Harness)?;
         let b = run_load::<Rescan>(n, waves, &picks).map_err(Broke::Harness)?;
         if a.0 != b.0 || a.1 != b.1 {
@@ -351,7 +353,7 @@ fn cycle_cases(t: &Tape) -> Result<(), Broke> {
 fn named_cases(t: &Tape, names: &[&str]) -> Result<(), Broke> {
     let _ = t.below(2, "draw");
     let r = run_all(&|n: &str| names.contains(&n)).map_err(|e| Broke::Harness(format!("{e}")))?;
-    if r.cases != names.len() as u32 {
+    if r.cases != names.len().truncate_to::<u32>() {
         return Err(Broke::Harness(format!("{} of {} named cases found", r.cases, names.len())));
     }
     if let Some(f) = r.failures.first() {
@@ -401,7 +403,7 @@ fn control_coinductive_cycle_as_inductive() {
 }
 
 #[test]
-fn record_union_tuple_distinct_unification_and_shapes() {
+fn record_union_tuple_distinct_unification_and_shapes() -> Result<(), crate::SolveError> {
     use crate::canon::{Canon, Decode};
     use crate::term::{IntTy, Shape, UintTy, VarKind, shape_of_kind};
     use crate::testing::tys::TestTys;
@@ -411,14 +413,14 @@ fn record_union_tuple_distinct_unification_and_shapes() {
     let mut tys = TestTys::new();
     let mut deferred = blaze_own::Vec::new_in(alloc);
 
-    let i32_ty = tys.mk(TyKind::Int(IntTy::I32)).expect("mk i32");
-    let u8_ty = tys.mk(TyKind::Uint(UintTy::U8)).expect("mk u8");
-    let elems = tys.mk_list(&[i32_ty, u8_ty]).expect("mk list");
+    let i32_ty = tys.mk(TyKind::Int(IntTy::I32))?;
+    let u8_ty = tys.mk(TyKind::Uint(UintTy::U8))?;
+    let elems = tys.mk_list(&[i32_ty, u8_ty])?;
 
-    let tup = tys.mk(TyKind::Tuple(elems)).expect("mk tuple");
-    let rec_a = tys.mk(TyKind::Record(0x1111_2222_3333_4444, 0, elems)).expect("mk record a");
-    let rec_b = tys.mk(TyKind::Record(0x5555_6666_7777_8888, 0, elems)).expect("mk record b");
-    let uni = tys.mk(TyKind::Union(elems)).expect("mk union");
+    let tup = tys.mk(TyKind::Tuple(elems))?;
+    let rec_a = tys.mk(TyKind::Record(0x1111_2222_3333_4444, 0, elems))?;
+    let rec_b = tys.mk(TyKind::Record(0x5555_6666_7777_8888, 0, elems))?;
+    let uni = tys.mk(TyKind::Union(elems))?;
 
     // Distinct Shape buckets.
     assert_eq!(shape_of_kind(tys.kind(tup)), Some(Shape::Tuple(2)));
@@ -431,43 +433,44 @@ fn record_union_tuple_distinct_unification_and_shapes() {
     assert_ne!(shape_of_kind(tys.kind(rec_a)), shape_of_kind(tys.kind(rec_b)));
 
     // Tuple, Record, Union NEVER unify with each other; distinct Record schemas NEVER unify.
-    assert!(!tys.unify(tup, rec_a, Relate::Lazy, &mut deferred).expect("unify"));
-    assert!(!tys.unify(tup, uni, Relate::Lazy, &mut deferred).expect("unify"));
-    assert!(!tys.unify(rec_a, uni, Relate::Lazy, &mut deferred).expect("unify"));
-    assert!(!tys.unify(rec_a, rec_b, Relate::Lazy, &mut deferred).expect("unify"));
+    assert!(!tys.unify(tup, rec_a, Relate::Lazy, &mut deferred)?);
+    assert!(!tys.unify(tup, uni, Relate::Lazy, &mut deferred)?);
+    assert!(!tys.unify(rec_a, uni, Relate::Lazy, &mut deferred)?);
+    assert!(!tys.unify(rec_a, rec_b, Relate::Lazy, &mut deferred)?);
 
     // Same-schema Record unifies element-wise and binds variables.
-    let v1 = tys.fresh(VarKind::Ty).expect("fresh v1");
-    let rec_a_var_list = tys.mk_list(&[v1, u8_ty]).expect("mk list");
-    let rec_a_var = tys.mk(TyKind::Record(0x1111_2222_3333_4444, 0, rec_a_var_list)).expect("mk rec var");
-    assert!(tys.unify(rec_a, rec_a_var, Relate::Lazy, &mut deferred).expect("unify same schema"));
+    let v1 = tys.fresh(VarKind::Ty)?;
+    let rec_a_var_list = tys.mk_list(&[v1, u8_ty])?;
+    let rec_a_var = tys.mk(TyKind::Record(0x1111_2222_3333_4444, 0, rec_a_var_list))?;
+    assert!(tys.unify(rec_a, rec_a_var, Relate::Lazy, &mut deferred)?);
     assert_eq!(tys.shallow_resolve(v1), i32_ty);
 
     // Union unifies element-wise and binds variables.
-    let v2 = tys.fresh(VarKind::Ty).expect("fresh v2");
-    let uni_var_list = tys.mk_list(&[i32_ty, v2]).expect("mk list");
-    let uni_var = tys.mk(TyKind::Union(uni_var_list)).expect("mk union var");
-    assert!(tys.unify(uni, uni_var, Relate::Lazy, &mut deferred).expect("unify union"));
+    let v2 = tys.fresh(VarKind::Ty)?;
+    let uni_var_list = tys.mk_list(&[i32_ty, v2])?;
+    let uni_var = tys.mk(TyKind::Union(uni_var_list))?;
+    assert!(tys.unify(uni, uni_var, Relate::Lazy, &mut deferred)?);
     assert_eq!(tys.shallow_resolve(v2), u8_ty);
 
     // Canonicalization roundtrip preserves Record schema and Union identity.
     let mut canon = Canon::new_in(alloc);
-    let mut words = blaze_own::Vec::new_in(alloc);
+    let mut words = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     let mut dec = Decode::new_in(alloc);
-    canon.term(&tys, &mut words, rec_a).expect("canon rec");
-    dec.run(&mut tys, &words).expect("decode rec");
+    with alloc = alloc { canon.term_into(&tys, &mut words.0, rec_a) }?;
+    assert_eq!(dec.run(&mut tys, &words.0)?, None);
     assert_eq!(tys.kind(rec_a), TyKind::Record(0x1111_2222_3333_4444, 0, elems));
-    words.clear();
+    words.0.clear();
     canon.clear();
-    canon.term(&tys, &mut words, uni).expect("canon uni");
+    with alloc = alloc { canon.term_into(&tys, &mut words.0, uni) }?;
     let mut dec2 = Decode::new_in(alloc);
-    dec2.run(&mut tys, &words).expect("decode uni");
+    assert_eq!(dec2.run(&mut tys, &words.0)?, None);
+    Ok(())
 }
 
 /// A higher-ranked region bound (`for<'s> From<&'s str>`) on an impl's where-clause must reject
 /// `impl From<&'static str> for Bytes` while still accepting `impl<'a> From<&'a str> for Owned`.
 #[test]
-fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() {
+fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() -> Result<(), crate::Stop> {
     use crate::eval::Answer;
     use crate::facts::{
         AdtDef, AssocDef, ConstHolds, Facts, Fetch, FnSigDef, ImplFlags, ImplHeader, ImplPolarity, ImplSet, Missing,
@@ -542,18 +545,18 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
                 assoc: &[],
                 item_bounds: &[],
                 portable: Portable::EMPTY,
-                digest: t.0 as u64,
+                digest: t.0.truncate_to::<u64>(),
             })
         }
 
         fn impls(&self, _: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> {
-            let impls: &[Def] = match (t, shape) {
-                (TR_FROM, Shape::Adt(ADT_BYTES)) => &IMPLS_FROM_BYTES,
-                (TR_FROM, Shape::Adt(ADT_OWNED)) => &IMPLS_FROM_OWNED,
-                (TR_PICK, _) => &IMPLS_PICK,
+            let impls: &[Def] = match t {
+                TR_FROM if shape == Shape::Adt(ADT_BYTES) => &IMPLS_FROM_BYTES,
+                TR_FROM if shape == Shape::Adt(ADT_OWNED) => &IMPLS_FROM_OWNED,
+                TR_PICK => &IMPLS_PICK,
                 _ => &[],
             };
-            Ok(ImplSet { impls, columns: Columns::EMPTY, digest: (t.0 as u64) ^ (impls.len() as u64) })
+            Ok(ImplSet { impls, columns: Columns::EMPTY, digest: t.0.truncate_to::<u64>() ^ crate::len64(impls.len()) })
         }
 
         fn impl_header(&self, _: Seal, i: Def) -> Fetch<ImplHeader<'_>> {
@@ -612,27 +615,207 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
     let mut tys = TestTys::new();
     let mut solver = Solver::new_in(alloc);
     let mut reads = blaze_own::Vec::new_in(alloc);
-    let env = solver.env(&mut tys, &MiniWorld, &[], &mut reads).expect("env");
+    let env = solver.env(&mut tys, &MiniWorld, &[], &mut reads)?;
 
     // Bytes only has `impl From<&'static str>`: MUST NOT satisfy `Pick` (`for<'s> From<&'s str>`).
-    let bytes = tys.mk(TyKind::Adt(ADT_BYTES, List::EMPTY)).expect("bytes");
-    let bytes_args = tys.mk_list(&[bytes]).expect("bytes args");
+    let bytes = tys.mk(TyKind::Adt(ADT_BYTES, List::EMPTY))?;
+    let bytes_args = tys.mk_list(&[bytes])?;
     let bytes_goal = Goal {
         env,
         pred: Pred::Trait { trait_: TR_PICK, args: bytes_args, polarity: Polarity::Positive },
         bound: 0,
     };
-    let ans_bytes = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, bytes_goal, &mut reads).expect("eval bytes");
+    let ans_bytes = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, bytes_goal, &mut reads)?;
     assert_eq!(ans_bytes, Answer::No, "Bytes with only From<&'static str> must not satisfy for<'s> From<&'s str>");
 
     // Owned has `impl<'a> From<&'a str>`: MUST satisfy `Pick` (`for<'s> From<&'s str>`).
-    let owned = tys.mk(TyKind::Adt(ADT_OWNED, List::EMPTY)).expect("owned");
-    let owned_args = tys.mk_list(&[owned]).expect("owned args");
+    let owned = tys.mk(TyKind::Adt(ADT_OWNED, List::EMPTY))?;
+    let owned_args = tys.mk_list(&[owned])?;
     let owned_goal = Goal {
         env,
         pred: Pred::Trait { trait_: TR_PICK, args: owned_args, polarity: Polarity::Positive },
         bound: 0,
     };
-    let ans_owned = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, owned_goal, &mut reads).expect("eval owned");
+    let ans_owned = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, owned_goal, &mut reads)?;
     assert_eq!(ans_owned, Answer::Yes, "Owned with impl<'a> From<&'a str> must satisfy for<'s> From<&'s str>");
+    Ok(())
+}
+
+mod predicate_regressions {
+    use super::{Goal, Solver, TyKind, TypingMode, Tys, Vec};
+    use crate::assembly::Clause;
+    use crate::eval::Answer;
+    use crate::term::{Constness, Polarity, Pred, UintTy, ValTy};
+    use crate::testing::parse::parse_file;
+    use crate::testing::tys::TestTys;
+    use crate::testing::world::{World, def_of};
+
+    fn world(declarations: &str) -> World {
+        let file = match parse_file(declarations) {
+            Ok(file) => file,
+            Err(error) => panic!("invalid declarations: {error}"),
+        };
+        let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+        match World::build(&decls) {
+            Ok(world) => world,
+            Err(error) => panic!("cannot build predicate fixture: {error}"),
+        }
+    }
+
+    fn check(tys: &mut TestTys, facts: &World, assumptions: &[Clause], goal: Clause, expected: Answer) -> Result<(), crate::Stop> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut solver = Solver::new_in(alloc);
+        let mut reads = blaze_own::Vec::new_in(alloc);
+        let env = solver.env(tys, facts, assumptions, &mut reads)?;
+        let query = Goal { env, pred: goal.pred, bound: goal.bound };
+        let answer = solver.evaluate(tys, facts, TypingMode::Analysis, query, &mut reads)?;
+        assert_eq!(answer, expected, "{assumptions:?} |- {goal:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn auto_summary_skips_lifetimes_at_each_adt_boundary() -> Result<(), crate::Stop> {
+        let facts = world(
+            "lang(sized) trait Sized
+             lang(send) auto trait Send
+             struct Local
+             impl !Send for Local
+             struct Second<A, B>(B)
+             struct Outer<A, B>(Second<'static, A, B>)",
+        );
+        let alloc = blaze_own::testing::heap().alloc();
+        for summaries in [false, true] {
+            let mut solver = Solver::new_in(alloc);
+            solver.turn_off(crate::eval::Off { summaries, ..Default::default() });
+            let mut tys = TestTys::new();
+            let mut reads = blaze_own::Vec::new_in(alloc);
+            let env = solver.env(&mut tys, &facts, &[], &mut reads)?;
+            let lifetime = tys.mk(TyKind::ReStatic)?;
+            let byte = tys.mk(TyKind::Uint(UintTy::U8))?;
+            let local = tys.mk(TyKind::Adt(def_of("adt", "Local"), crate::term::List::EMPTY))?;
+            // Reuse the same summary with the negative impl in opposite slots.
+            for (a, b, expected) in [(byte, local, Answer::No), (local, byte, Answer::Yes)] {
+                for name in ["Second", "Outer"] {
+                    let params = if name == "Second" { tys.mk_list(&[lifetime, a, b])? } else { tys.mk_list(&[a, b])? };
+                    let ty = tys.mk(TyKind::Adt(def_of("adt", name), params))?;
+                    let args = tys.mk_list(&[ty])?;
+                    let pred = Pred::Trait { trait_: def_of("trait", "Send"), args, polarity: Polarity::Positive };
+                    let goal = Goal { env, pred, bound: 0 };
+                    let answer = solver.evaluate(&mut tys, &facts, TypingMode::Analysis, goal, &mut reads)?;
+                    assert_eq!(answer, expected, "{name}, summaries disabled: {summaries}");
+                }
+            }
+            assert_eq!(solver.stats().auto_summaries > 0, !summaries);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_bound_regions_must_agree() -> Result<(), crate::Stop> {
+        let facts = world("trait Sized\ntrait Tr\nstruct Pair<A, B>");
+        let mut tys = TestTys::new();
+        let a = tys.mk(TyKind::ReBound(0, 0))?;
+        let b = tys.mk(TyKind::ReBound(0, 1))?;
+        let static_ = tys.mk(TyKind::ReStatic)?;
+        let erased = tys.mk(TyKind::ReErased)?;
+        let mut pair = |first, second, bound| -> Result<Clause, crate::SolveError> {
+            let regions = tys.mk_list(&[first, second])?;
+            let ty = tys.mk(TyKind::Adt(def_of("adt", "Pair"), regions))?;
+            let args = tys.mk_list(&[ty])?;
+            Ok(Clause { pred: Pred::Trait { trait_: def_of("trait", "Tr"), args, polarity: Polarity::Positive }, bound })
+        };
+        let repeated = pair(a, a, 1)?;
+        let separate = pair(a, b, 2)?;
+        let both_static = pair(static_, static_, 0)?;
+        let mixed = pair(a, static_, 1)?;
+        let unconstrained = pair(a, erased, 1)?;
+        check(&mut tys, &facts, &[repeated], separate, Answer::No)?;
+        check(&mut tys, &facts, &[separate], repeated, Answer::Yes)?;
+        check(&mut tys, &facts, &[repeated], repeated, Answer::Yes)?;
+        check(&mut tys, &facts, &[repeated], both_static, Answer::Yes)?;
+        check(&mut tys, &facts, &[repeated], mixed, Answer::No)?;
+        check(&mut tys, &facts, &[repeated], unconstrained, Answer::Yes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_constants_require_consistent_type_evidence() -> Result<(), crate::Stop> {
+        let facts = world("lang(sized) trait Sized");
+        let mut tys = TestTys::new();
+        let n = tys.mk(TyKind::ConstParam(0))?;
+        let m = tys.mk(TyKind::ConstParam(1))?;
+        let placeholder = tys.mk(TyKind::Placeholder(1, crate::term::CONST_SLOT))?;
+        let ordinary = tys.mk(TyKind::Placeholder(1, 0))?;
+        let size = tys.mk(TyKind::Uint(UintTy::Usize))?;
+        let boolean = tys.mk(TyKind::Bool)?;
+        let typed = |ct, ty| Clause { pred: Pred::ConstArgHasType { ct, ty }, bound: 0 };
+        let goal = typed(n, size);
+        let stall = Answer::Maybe(crate::Certainty::Ambiguous);
+        check(&mut tys, &facts, &[], goal, stall)?;
+        check(&mut tys, &facts, &[typed(m, size)], goal, stall)?;
+        check(&mut tys, &facts, &[], typed(placeholder, size), stall)?;
+        check(&mut tys, &facts, &[], typed(ordinary, size), Answer::No)?;
+        check(&mut tys, &facts, &[goal], goal, Answer::Yes)?;
+        check(&mut tys, &facts, &[typed(n, boolean)], goal, Answer::No)?;
+        check(&mut tys, &facts, &[goal, typed(n, boolean)], goal, stall)?;
+        let evaluatable = |t| Clause { pred: Pred::ConstEvaluatable(t), bound: 0 };
+        check(&mut tys, &facts, &[], evaluatable(boolean), Answer::No)?;
+        check(&mut tys, &facts, &[], evaluatable(ordinary), Answer::No)?;
+        check(&mut tys, &facts, &[], evaluatable(placeholder), stall)?;
+        check(&mut tys, &facts, &[], evaluatable(n), Answer::Yes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn array_lengths_require_usize_and_pattern_endpoints_are_well_formed() -> Result<(), crate::Stop> {
+        let facts = world("lang(sized) trait Sized");
+        let mut tys = TestTys::new();
+        let byte = tys.mk(TyKind::Uint(UintTy::U8))?;
+        let size = tys.mk(TyKind::Uint(UintTy::Usize))?;
+        let truth = tys.mk(TyKind::ConstValue(ValTy::Bool, 1))?;
+        let four = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::Usize), 4))?;
+        let bad = tys.mk(TyKind::Array(byte, truth))?;
+        let good = tys.mk(TyKind::Array(byte, four))?;
+        let base = tys.mk(TyKind::Uint(UintTy::U32))?;
+        let lo = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U32), 1))?;
+        let hi = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U32), 10))?;
+        let ranges = tys.mk_list(&[lo, hi])?;
+        let pat = tys.mk(TyKind::Pat(base, ranges))?;
+        let symbolic = tys.mk(TyKind::Pat(size, ranges))?;
+        for (pred, expected) in [
+            (Pred::ConstArgHasType { ct: truth, ty: size }, Answer::No),
+            (Pred::WellFormed(bad), Answer::No),
+            (Pred::WellFormed(good), Answer::Yes),
+            (Pred::WellFormed(pat), Answer::Yes),
+            (Pred::WellFormed(symbolic), Answer::Yes),
+        ] {
+            check(&mut tys, &facts, &[], Clause { pred, bound: 0 }, expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_effect_checks_trait_impl_and_assumption_constness() -> Result<(), crate::Stop> {
+        let facts = world("trait Sized\nconst trait Tr\nimpl Tr for u8\nconst impl Tr for bool\ntrait Plain\nconst impl Plain for bool");
+        let mut tys = TestTys::new();
+        let byte = tys.mk(TyKind::Uint(UintTy::U8))?;
+        let boolean = tys.mk(TyKind::Bool)?;
+        let param = tys.mk(TyKind::Param(0))?;
+        let mut effect = |name, ty, constness| -> Result<Clause, crate::SolveError> {
+            let args = tys.mk_list(&[ty])?;
+            Ok(Clause { pred: Pred::HostEffect { trait_: def_of("trait", name), args, constness }, bound: 0 })
+        };
+        let ordinary = effect("Tr", byte, Constness::Const)?;
+        let constant = effect("Tr", boolean, Constness::Const)?;
+        let plain = effect("Plain", boolean, Constness::Const)?;
+        let maybe = effect("Tr", param, Constness::Maybe)?;
+        let required = effect("Tr", param, Constness::Const)?;
+        check(&mut tys, &facts, &[], ordinary, Answer::No)?;
+        check(&mut tys, &facts, &[], constant, Answer::Yes)?;
+        check(&mut tys, &facts, &[], plain, Answer::No)?;
+        check(&mut tys, &facts, &[maybe], maybe, Answer::Yes)?;
+        check(&mut tys, &facts, &[maybe], required, Answer::No)?;
+        check(&mut tys, &facts, &[required], maybe, Answer::Yes)?;
+        Ok(())
+    }
 }

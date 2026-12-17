@@ -1,0 +1,163 @@
+{
+  "crate": "blaze-radix",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Production code uses std panic recovery (catch_unwind and resume_unwind), OnceLock for ambient workers and parallel results, and std Vec for scratch buffers and CSR storage.",
+    "Production panic in sort_by_key called by crates/blaze-ids/src/names.rs:56.",
+    "Production panic in sort_copy_by_key called by crates/blaze-core/src/uring/flight.rs:676.",
+    "Production panic in sort_copy_by_key_in called by crates/syntax-tree/src/flat.rs:638,1471,1693,1829,1830,2337.",
+    "Production panics in Csr::rebuild and Csr::row called by crates/blaze-ids/src/many.rs:116 and :123,135 respectively."
+  ],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4286,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Prevent partial parallel scatters from publishing uninitialized scratch and preserve permutations on copy-back failure.",
+      "mechanism": "Require every survey, a complete count and all cursors at their ends before publishing. Restore from scratch if copy-back unwinds after some chunks. Create mutable references only at disjoint raw-slice use sites.",
+      "files": [
+        "crates/blaze-radix/src/lib.rs",
+        "crates/blaze-radix/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Bound digit plans for custom keys and avoid overflow at maximal widths and slice lengths.",
+      "mechanism": "Compose stable byte sorts for keys wider than 128 bits, saturate final digit advancement and clamp rounded chunk boundaries for maximal zero-sized slices.",
+      "files": [
+        "crates/blaze-radix/src/lib.rs",
+        "crates/blaze-radix/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Preserve CSR ownership and row boundaries on unwind and handle full-width counts.",
+      "mechanism": "Check the boundary and item counts in scratch before clearing previous rows. Guard initialized row prefixes during placement and repair unread rows on interrupted deduplication. Traverse the full u32 target range without narrowing the node count.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
+    },
+    {
+      "pr": 3945,
+      "lane": "H85",
+      "severity": "P2",
+      "summary": "Honor the once-per-item cached-key contract on singleton slices.",
+      "mechanism": "Evaluate the sole key before returning, matching blaze-sort's sort_by_key_in. Require the existing stable owned-item regression to observe exactly n calls at every size including zero and one.",
+      "files": [
+        "crates/blaze-radix/src/lib.rs",
+        "crates/blaze-radix/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Reject inconsistent scatter and CSR inputs.",
+      "mechanism": "Discard incomplete scatters before permuting items and detect row counts that change between CSR walks.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4071,
+      "lane": "H214",
+      "severity": "P1",
+      "summary": "Eliminate silent quadratic insertion-sort fallback on scratch OOM.",
+      "mechanism": "Fail loudly on scratch reservation error in serial and parallel passes instead of silently degrading to O(N^2) insertion sort.",
+      "files": [
+        "crates/blaze-radix/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Remove Stage-0 rounding and sortedness methods.",
+      "mechanism": "Count partial groups with quotient and remainder arithmetic and compare adjacent values in the sortedness oracle.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/lib.rs",
+        "crates/blaze-radix/src/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Validate cached key storage and tighten radix and CSR bounds.",
+      "mechanism": "Reserve key and scatter buffers before use, report reservation failures, mask digits before conversion and check u32 counts. Iterate bucket columns directly, retain CSR cursors at boundary width and check row and placement access.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P1",
+      "summary": "A panicking destructor during a failed CSR placement leaked the remaining initialized items.",
+      "mechanism": "Compact the disjoint initialized prefixes in spare capacity, clear the row boundaries and hand all placed items to Vec::clear for unwind-safe destruction.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H479",
+      "severity": "P2",
+      "summary": "Fresh and rebuilt zero-row CSRs compared unequal despite having identical rows.",
+      "mechanism": "Treat both empty boundary representations as equal while distinguishing nonzero counts of empty rows.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Named the parent imports used by both test modules and handled fallible sorts, CSR operations and conversions explicitly.",
+      "mechanism": "Static audit only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-radix/src/tests.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "lane": "H520",
+      "summary": "Static audit only. No glob imports, macro_rules! definitions, unwrap/expect calls or numeric as casts remain. All wildcard arms match integers. No builds or tests ran."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Worker-driven stable integer sorting and CSR grouping share counting and prefix-sum logic at the dependency leaf. blaze-std re-exports them alongside blaze-sort."
+  },
+  "conclusions": [
+    "H85 static review found consistent sign-bit bias and high-first tuple packing across the two sorting APIs. Float total ordering is provided by blaze-sort.",
+    "The 256- and 2048-bucket plans preserve stable chunk order. Serial counters widen beyond u32 capacity. Scratch uses typed Vec storage with standard allocation failure behavior.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited ARM64 ordering, worst-case complexity, and Stage-0 compatibility.",
+    "H241 found no workspace API drift in allocation counting, RNG or simulation calls.",
+    "H278 source review, 4 files. Allocation counters, RNG and simulation APIs match. No Stage-0 changes needed.",
+    "H317 source-only sign-off covered all six rules in both production files. Infallible APIs retain explicit failure guards for invalid CSR inputs, allocation failure and incomplete work. No unordered output, float comparison, enum wildcard or listed Stage-0 issue found.",
+    "H368 source review. Reviewed explicit conversions for CSR offsets and radix digits. The public CSR parts and scratch APIs retain allocator-generic vectors.",
+    "H407 source review. Free sort and sort_pairs and all five Radix sort methods return Result with RadixError for reserve failures or incomplete surveys, counts and scatters. Scratch, key pairs, counters and surveys reserve fallibly. Failed scatters restore the previous permutation before returning or unwinding.",
+    "H407 made Csr::build_in, from_parts, graph_in, rebuild_graph and csr::group_into return Result with CsrError. Csr::range returns Option and now serves get directly. Updated local callers and regression cases for invalid parts, endpoints, bounds, allocation, changed walks and worker failures.",
+    "H407 retained Csr::rebuild and row for blaze-ids/src/many.rs and the ambient free functions sort_by_key for blaze-ids, sort_copy_by_key for blaze-core and sort_copy_by_key_in for syntax-tree. blaze-ids re-exports the crate and blaze-std re-exports Csr and Radix. Vectors here are std vectors. This dependency leaf has no blaze-own or blaze-std dependency.",
+    "H428 source review replaced key! with six explicit Key implementations, made Count fallible, and disarmed Pending with ManuallyDrop only after publication. Unsafe sites have documented opt-ins. This is a std crate using OnceLock, unwinding and standard Vec storage. Tests use scoped threads and System. Kept the five externally called panicking APIs. Stage-0 bootstrap.c includes blaze_radix. Surveys use OnceLock::get().copied() and the copy failure flag uses AtomicBool with relaxed access across the Workers::run join. No builds or tests run.",
+    "H456 reviewed every #4286 hunk in the radix and CSR sources and tests. Checked six Key impls, digit bounds, Count propagation, parallel publication and rollback, CSR compaction and prefix cleanup. Public signatures and workspace callers remain compatible. Stage-0 uses MB_RT_ITER_RPOSITION for plain slice iterators, so insertion searches from the end and stops on a match. The generic combinator scan does not apply here. No regression found. Static inspection only, no builds or tests.",
+    "H479 source review covered all four files, including integer digit plans, chunk and prefix bounds, joined scatter publication, ZSTs and CSR rollback. Added signed-extreme and ZST coverage, corrected empty CSR equality and closed the destructor leak on failed placement. No builds or tests run."
+  ]
+}

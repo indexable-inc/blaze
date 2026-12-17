@@ -59,14 +59,28 @@
 /// [`tape::RecordIn`], run in blaze-run's parent) takes its allocator from its caller instead.
 pub type Root = blaze_own::testing::TestHeap;
 
+/// The same test root as [`Root`] for growing and releasing capability vectors.
+#[inline]
+fn root_alloc() -> blaze_own::Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+/// Borrow a capability vector with its concrete usize length index.
+#[blaze::nopanic(trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
+#[blaze::noalloc(trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
+#[blaze::nonblocking(trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
+fn cap_slice<T>(values: &blaze_own::cap::Vec<T>) -> &[T] {
+    values.as_slice()
+}
+
 pub mod any_in;
 pub mod board;
 pub mod check;
 // `#[macro_use]` on the three modules that define D165's exported macros (`plants!`, `kind_test!`,
 // `points!`): the crate's own tests (`mod tests`, declared after them) name the macros by textual
 // scope, since `crate::plants!` is refused inside the defining crate
-// (`macro_expanded_macro_exports_accessed_by_absolute_paths`; kept.rs records the same for
-// `sim_kept!`). Other crates name them as `blaze_sim::plants!`.
+// (`macro_expanded_macro_exports_accessed_by_absolute_paths`).
+// Other crates name them as `blaze_sim::plants!`.
 #[macro_use]
 pub mod control;
 pub mod differ;
@@ -96,6 +110,9 @@ pub mod text;
 mod tests;
 
 pub use check::{Outcome, check, check_given, search};
+/// Run a property in a plain `#[test]` using the same configuration and caller location as `check`.
+/// Name the test `kind_simulation` inside a module named after the property for tier selection.
+pub use check::check as check_prop;
 pub use kept::check_kept;
 pub use control::{
     ControlsFailed, Expect, MOST_PLANTS, NoPlant, Plant, Planted, Plants, Refusal, control,
@@ -113,7 +130,7 @@ pub use any_in::AnyIn;
 pub use draw::Any;
 pub use flight::{Flight, Nanos};
 pub use scaling::{
-    Axis, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, assert_scaling, check_axis,
+    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis,
     check_scaling, check_work_scaling, verify_scaling,
 };
 pub use search::{

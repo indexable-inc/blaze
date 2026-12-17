@@ -38,6 +38,7 @@ use core::fmt;
 
 use blaze_core::DirName;
 use blaze_mem::Frame;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 use super::{Dir, Entries, EntryKind, FsError, FsKind, FsOp, Meta, Rights, stat};
 use crate::{Stopped, cx::Cx, path::Path, path::PathError};
@@ -125,17 +126,21 @@ impl<E: fmt::Display> fmt::Display for WalkError<E> {
 /// What the visitor of one folder marks to walk next: sub-folders by their index in that
 /// folder's [`Entries`]. Nothing marked is nothing entered.
 pub struct Enter<'s, 'f> {
-    chosen: &'s mut blaze_own::Vec<usize, &'f Frame>,
+    chosen: &'s mut cap::Vec<usize>,
+    frame: &'f Frame,
     all: bool,
-    full: bool,
+    failure: Option<AllocFailure>,
 }
 
 impl Enter<'_, '_> {
     /// Enter entry `i` of this folder: it must be a folder ([`EntryKind::Dir`]), or the walk
     /// stops with [`WalkError::NotAFolder`] naming it. Marking one twice enters it once.
     pub fn enter(&mut self, i: usize) {
-        if self.chosen.try_push(i).is_err() {
-            self.full = true;
+        let marked = with alloc = Alloc::of(self.frame) { self.chosen.try_push(i) };
+        if let Err(refused) = marked {
+            if self.failure.is_none() {
+                self.failure = Some(refused.why);
+            }
         }
     }
 
@@ -208,40 +213,54 @@ impl<P: Rights> Dir<P> {
         .map_err(WalkError::Fs)?;
         let Some(first) = first else { return Ok(walked) };
         // The folders still to list, the next on top, each with its level.
-        let mut stack: blaze_own::Vec<(Path, u32), &Frame> = blaze_own::Vec::new_in(frame);
+        let grant = Alloc::of(frame);
+        let mut stack = LinearGuard::new(cap::Vec::<(Path, u32)>::new(), move |v| v.drop_with(grant));
         // One folder's marked indices, reused.
-        let mut chosen: blaze_own::Vec<usize, &Frame> = blaze_own::Vec::new_in(frame);
+        let mut chosen = LinearGuard::new(cap::Vec::<usize>::new(), move |v| v.drop_with(grant));
         let mut current = (first, 0u32);
         loop {
             let (entries, depth) = current;
             let folder = self.folder_name(entries.folder());
             walked.folders += 1;
-            walked.entries += entries.len() as u64;
+            walked.entries += crate::int::Cast::<usize, u64>::widen(entries.len());
             if walked.entries > limits.entries {
                 return Err(WalkError::Limit { folder, limit: WalkLimit::Entries(limits.entries) });
             }
             chosen.clear();
-            let mut enter = Enter { chosen: &mut chosen, all: false, full: false };
+            let mut enter = Enter { chosen: &mut chosen, frame, all: false, failure: None };
             visit(&entries, &mut enter).map_err(WalkError::Visit)?;
-            let (all, mut full) = (enter.all, enter.full);
-            if all || plant == WalkPlant::EntersDeclined {
-                for (i, kind) in entries.kinds().iter().enumerate() {
-                    if *kind == EntryKind::Dir && chosen.try_push(i).is_err() {
-                        full = true;
-                    }
-                }
-            }
-            if full {
-                return Err(out_of_room(&folder, size_of::<usize>()));
+            let all = enter.all || plant == WalkPlant::EntersDeclined;
+            if let Some(error) = enter.failure {
+                return Err(out_of_room(&folder, error));
             }
             chosen.sort_unstable();
+            chosen.dedup();
             let below = stack.len();
-            let mut last = None;
-            for &i in chosen.iter() {
-                if last == Some(i) {
-                    continue;
+            // Merge the sorted marks with directory indices as a stream. In
+            // particular, enter_all never grows a second vector of indices.
+            let mut marks = chosen.iter().copied().peekable();
+            let kinds = if all { entries.kinds() } else { &[] };
+            let needed = if all {
+                kinds.iter().filter(|&&kind| kind == EntryKind::Dir).count()
+            } else {
+                chosen.len()
+            };
+            with alloc = grant { stack.try_reserve(needed) }.map_err(|error| out_of_room(&folder, error))?;
+            let mut dirs = kinds.iter().enumerate()
+                .filter_map(|(i, kind)| (*kind == EntryKind::Dir).then_some(i))
+                .peekable();
+            loop {
+                let i = match (marks.peek().copied(), dirs.peek().copied()) {
+                    (None, None) => break,
+                    (Some(i), None) | (None, Some(i)) => i,
+                    (Some(a), Some(b)) => a.min(b),
+                };
+                if marks.peek() == Some(&i) {
+                    let _ = marks.next();
                 }
-                last = Some(i);
+                if dirs.peek() == Some(&i) {
+                    let _ = dirs.next();
+                }
                 if i >= entries.len() {
                     // clone: the error's name of the folder, a refcount.
                     return Err(WalkError::NoSuchEntry { folder: folder.clone(), index: i });
@@ -254,9 +273,8 @@ impl<P: Rights> Dir<P> {
                 if depth + 1 > limits.depth {
                     return Err(WalkError::Limit { folder: DirName::Named(self.beneath(&sub)), limit: WalkLimit::Depth(limits.depth) });
                 }
-                if stack.try_push((sub, depth + 1)).is_err() {
-                    return Err(out_of_room(&folder, size_of::<(Path, u32)>()));
-                }
+                let pushed = with alloc = grant { stack.try_push((sub, depth + 1)) };
+                pushed.map_err(|refused| out_of_room(&folder, refused.why))?;
             }
             // Pushed in name order; reversed, the first name is on top and is listed next.
             stack[below..].reverse();
@@ -281,8 +299,8 @@ impl<P: Rights> Dir<P> {
     }
 }
 
-/// The walk's frame had no room for `asked` more bytes of its stack, at `folder`.
-fn out_of_room<E>(folder: &DirName, asked: usize) -> WalkError<E> {
-    let stopped = Stopped::OutOfMemory { arena: "bstd::fs walk", asked };
+/// The walk's frame refused a stack or mark allocation at `folder`.
+fn out_of_room<E>(folder: &DirName, error: AllocFailure) -> WalkError<E> {
+    let stopped: Stopped = super::scratch_oom(error, "bstd::fs walk");
     WalkError::Fs(FsError::new(FsOp::Entries, folder, FsKind::Stopped(stopped)))
 }

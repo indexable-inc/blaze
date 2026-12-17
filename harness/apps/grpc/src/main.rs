@@ -36,7 +36,8 @@ impl Books {
         }
         let account = entry.account.clone();
         entries.push(entry);
-        Ok(Balance { account, total, entries: entries.len() as u32 })
+        let [a, b, c, d, ..] = entries.len().to_le_bytes();
+        Ok(Balance { account, total, entries: u32::from_le_bytes([a, b, c, d]) })
     }
 }
 
@@ -93,7 +94,12 @@ fn entry(account: &str, n: i64) -> Entry {
         amount: n * 37 % 101 - 20,
         memo: format!("entry {n} \u{2713}"),
         tags: (0..n % 4).map(|tag| format!("t{tag}")).collect(),
-        source: Some(if n % 2 == 0 { Source::Teller(format!("teller {}", n % 3)) } else { Source::Machine(n as u32) }),
+        source: Some(if n % 2 == 0 {
+            Source::Teller(format!("teller {}", n % 3))
+        } else {
+            let [a, b, c, d, ..] = n.to_le_bytes();
+            Source::Machine(u32::from_le_bytes([a, b, c, d]))
+        }),
     }
 }
 
@@ -106,7 +112,7 @@ fn shown<T: std::fmt::Debug>(result: Result<T, Status>) -> String {
 
 async fn client(port: u16, count: i64) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = LedgerClient::connect(format!("http://127.0.0.1:{port}")).await?;
-    client.deposit(entry("opening", 1000)).await.ok();
+    client.deposit(entry("opening", 1000)).await?;
     for n in 0..count {
         let reply = client.deposit(entry("alice", n)).await.map(Response::into_inner);
         if n < 12 || reply.is_err() {
@@ -149,16 +155,18 @@ async fn client(port: u16, count: i64) -> Result<(), Box<dyn std::error::Error>>
         calls.spawn(async move {
             let mut total = 0;
             for n in 0..count {
-                if let Ok(balance) = client.deposit(entry(&format!("worker{worker}"), n + worker)).await {
-                    total = balance.into_inner().total;
+                match client.deposit(entry(&format!("worker{worker}"), n + worker)).await {
+                    Ok(balance) => total = balance.into_inner().total,
+                    Err(status) if status.code() == Code::FailedPrecondition => {}
+                    Err(status) => return Err(status),
                 }
             }
-            (worker, total)
+            Ok((worker, total))
         });
     }
     let mut totals = Vec::new();
     while let Some(done) = calls.join_next().await {
-        totals.push(done?);
+        totals.push(done??);
     }
     totals.sort();
     println!("16 clients at once: {totals:?}");
@@ -168,13 +176,16 @@ async fn client(port: u16, count: i64) -> Result<(), Box<dyn std::error::Error>>
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let port: u16 = args.get(1).ok_or("usage: grpc serve <port> | grpc client <port> <calls>")?.parse()?;
-    match args[0].as_str() {
+    let [mode, port, rest @ ..] = args.as_slice() else {
+        return Err("usage: grpc serve <port> | grpc client <port> <calls>".into());
+    };
+    let port: u16 = port.parse()?;
+    match mode.as_str() {
         "serve" => {
             let books = Arc::new(Books::default());
             Server::builder().add_service(LedgerServer::new(books)).serve(([127, 0, 0, 1], port).into()).await?;
         }
-        _ => client(port, args.get(2).and_then(|it| it.parse().ok()).unwrap_or(50)).await?,
+        _ => client(port, rest.first().and_then(|it| it.parse().ok()).unwrap_or(50)).await?,
     }
     Ok(())
 }

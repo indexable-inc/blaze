@@ -152,18 +152,13 @@ fn put_reason(w: &mut Wire, reason: Option<Reason>) {
 }
 
 /// Lowercase hexadecimal, no leading zeros (Zig's `{x}`).
-fn put_hex(w: &mut Wire, mut n: u32) {
-    let mut digits = [0u8; 8];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = blaze_hex::digit((n % 16) as u8);
-        n /= 16;
-        if n == 0 {
-            break;
-        }
+fn put_hex(w: &mut Wire, n: u32) {
+    let digits: [u8; 8] = blaze_hex::encode_array(&n.to_be_bytes());
+    let mut text = digits.as_slice();
+    while let Some(rest) = text.strip_prefix(b"0") {
+        text = rest;
     }
-    w.put(&digits[at..]);
+    w.put(if text.is_empty() { b"0" } else { text });
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ terminal or plain text through a pipe. An agent reads JSON or the API's CBOR. Bo
 same record, so they can't drift apart.
 
 It is the one home for what blaze says (`one-concept-one-home`): no ad hoc `error:` strings
-beside it. The target, for the example that started it:
+beside it. This example shows the original diagnostic for the retired LLVM build script.
 
 ```
 error: llvm-sys can't find LLVM  [llvm: pin]
@@ -110,8 +110,7 @@ is never dropped (`no-fallback`). A script's headline, rule and fixes override w
 out from the exit status. Its facts replace blaze's when it gave a headline, and come first
 otherwise.
 
-vendor/llvm-sys's `pin.rs` is the first script to speak it: the pin message in the example above
-comes from its `pin_report`.
+The former llvm-sys build script produced the example above through `pin_report`.
 
 Without these lines, blaze builds the report from the run itself (the rules are in
 `blaze_report::rules::RULES`; the step that applies them on the rebuilt path is not built):

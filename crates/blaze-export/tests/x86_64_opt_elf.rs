@@ -34,7 +34,12 @@ impl Names for TestNames {
         match of {
             Outside::Func(0) => Some(Named::Symbol(self.add_sym)),
             Outside::Func(1) => Some(Named::C("exit")),
-            _ => None,
+            Outside::Func(_)
+            | Outside::Static(_)
+            | Outside::Vtable(_)
+            | Outside::Tls(_)
+            | Outside::TlsDesc
+            | Outside::TlsGetter => None,
         }
     }
 
@@ -128,8 +133,8 @@ fn x86_64_lir_optimizer_to_elf64_export_end_to_end() {
         let main_bytes = encoded(&seal(emitted_main).expect("seal main"), alloc);
 
         let funcs = [
-            RecordFunction { symbol: main_sym, record: read(&main_bytes).expect("read main"), tier: ExportTier::Optimized },
-            RecordFunction { symbol: add_sym, record: read(&add_bytes).expect("read add_one"), tier: ExportTier::Optimized },
+            RecordFunction { symbol: main_sym, record: read(main_bytes.as_slice()).expect("read main"), tier: ExportTier::Optimized },
+            RecordFunction { symbol: add_sym, record: read(add_bytes.as_slice()).expect("read add_one"), tier: ExportTier::Optimized },
         ];
         let funcs_rev = [funcs[1], funcs[0]];
         let prog = RecordsProgramIn {

@@ -23,7 +23,9 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::scratch as scratch_vec;
 use blaze_typeck::{AdtKind, CheckError, ItemKey, PNode, PTy, PortableTys};
 
 use crate::BuildError;
@@ -89,10 +91,10 @@ pub fn needs_drop<'g, E>(
     scratch: Alloc<'_>,
 ) -> Result<bool, NeedsDropError<E>> {
     let malformed = |what: &'static str| move |_: CheckError| NeedsDropError::Malformed { what };
-    let mut todo: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    let mut todo = scratch_vec(CapVec::<PTy>::new(), scratch);
     let mut seen: crate::instance::PtyMap<(), Alloc<'_>> = crate::instance::PtyMap::new_in(scratch);
-    let mut args: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    todo.push(ty);
+    let mut args = scratch_vec(CapVec::<PTy>::new(), scratch);
+    with alloc = scratch { todo.push(ty); }
     while let Some(t) = todo.pop() {
         if seen.get(t).is_some() {
             continue;
@@ -120,16 +122,20 @@ pub fn needs_drop<'g, E>(
             // what it holds is foreign code's to free.
             PNode::Foreign(_) => {}
             // A pattern type's values are its base's (an integer, `char` or raw pointer).
-            PNode::Pat(base, _) => todo.push(base),
+            PNode::Pat(base, _) => with alloc = scratch { todo.push(base) },
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                todo.extend_from_slice(ground_tys.view().list(l).map_err(malformed("a tuple's list past the ground table"))?);
+                with alloc = scratch { todo.extend_from_slice(ground_tys.view().list(l).map_err(malformed("a tuple's list past the ground table"))?); }
             }
-            PNode::Slice(elem) => todo.push(elem),
-            PNode::Array(elem, len) => match ground_tys.view().node(len).map_err(malformed("an array length past the ground table"))? {
-                PNode::ConstValue { bits: 0, .. } => {}
-                PNode::ConstValue { .. } => todo.push(elem),
-                _ => return Err(NeedsDropError::ArrayLength { ty: t }),
-            },
+            PNode::Slice(elem) => with alloc = scratch { todo.push(elem) },
+            PNode::Array(elem, len) => {
+                let length = ground_tys.view().node(len).map_err(malformed("an array length past the ground table"))?;
+                let PNode::ConstValue { bits, .. } = length else {
+                    return Err(NeedsDropError::ArrayLength { ty: t });
+                };
+                if bits != 0 {
+                    with alloc = scratch { todo.push(elem); }
+                }
+            }
             // The underlying type is not known: its destructor may do anything.
             PNode::Dynamic(_) => return Ok(true),
             // A coroutine's drop is its pass's `drop`, which reads the state's tag.
@@ -142,9 +148,9 @@ pub fn needs_drop<'g, E>(
             PNode::Closure { owner, ordinal, args: l } => {
                 let c = facts.closure(owner, ordinal).ok_or(NeedsDropError::NoClosure { owner, ordinal })?;
                 args.clear();
-                args.extend_from_slice(ground_tys.view().list(l).map_err(malformed("a closure's arguments past the ground table"))?);
+                with alloc = scratch { args.extend_from_slice(ground_tys.view().list(l).map_err(malformed("a closure's arguments past the ground table"))?); }
                 let env = ground(c.types, c.env, &args, ground_tys, scratch, facts).map_err(NeedsDropError::Ground)?;
-                todo.push(env);
+                with alloc = scratch { todo.push(env); }
             }
             PNode::Adt(k, l) => {
                 if drop_impl(t, ground_tys).map_err(NeedsDropError::Ask)?.is_some() {
@@ -159,16 +165,17 @@ pub fn needs_drop<'g, E>(
                     continue;
                 }
                 args.clear();
-                args.extend_from_slice(ground_tys.view().list(l).map_err(malformed("an ADT's arguments past the ground table"))?);
-                if adt.generics as usize != args.len() {
+                with alloc = scratch { args.extend_from_slice(ground_tys.view().list(l).map_err(malformed("an ADT's arguments past the ground table"))?); }
+                if usize::try_from(adt.generics) != Ok(args.len()) {
                     return Err(NeedsDropError::Malformed { what: "an ADT type whose argument count is not its ADT's generic count" });
                 }
                 for variant in adt.variants {
-                    let fields = adt.fields.get(variant.fields.range()).ok_or(NeedsDropError::Malformed { what: "an ADT's fields past their column" })?;
-                    for (i, f) in fields.iter().enumerate() {
+                    let fields = crate::checked_lookup::list(adt.fields, variant.fields)
+                        .ok_or(NeedsDropError::Malformed { what: "an ADT's fields past their column" })?;
+                    for (index, f) in (variant.fields.start..=u32::MAX).zip(fields) {
                         let ft = ground(adt.types, f.ty, &args, ground_tys, scratch, facts)
-                            .map_err(|error| NeedsDropError::Ground(error.in_field(k, variant.fields.start + i as u32)))?;
-                        todo.push(ft);
+                            .map_err(|error| NeedsDropError::Ground(error.in_field(k, index)))?;
+                        with alloc = scratch { todo.push(ft); }
                     }
                 }
             }

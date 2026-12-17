@@ -10,7 +10,8 @@ use crate::{Errno, Fd};
 use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SealedRoMap, SliceWriter,
+    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress,
+    SealedRoMap, SliceWriter,
     UNIX_PATH_BYTES, unix_path, validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 
@@ -108,60 +109,26 @@ impl MacosBulkReader<'_> {
         let file = openat(self.dir, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
             .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
         let fd = file.fd();
-        let minimum = request.expected_len.unwrap_or(0).min(buffer.len());
-        let mut progress = IoProgress::new(
-            BulkOp::ReadFixed,
-            0,
-            request.expected_len.map_or(buffer.len(), |_| minimum),
-        );
+        let mut progress =
+            ReadProgress::new(buffer.len(), request.expected_len, crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())));
         let stats = self.stats.get_mut();
-        while let Some(remaining) = buffer.get_mut(progress.transferred..) {
-            if remaining.is_empty() {
-                break;
-            }
-            let window = remaining.len().min(i32::MAX as usize);
-            let Some(chunk) = remaining.get_mut(..window) else {
-                break;
-            };
-            match pread(fd, chunk, progress.transferred as u64) {
-                Ok(0) => {
-                    if progress.transferred < minimum {
-                        return Err(progress.exhausted());
-                    }
-                    break;
+        loop {
+            match progress.next_action() {
+                ReadAction::Read { offset, len } => {
+                    let end = offset.saturating_add(len);
+                    let Some(chunk) = buffer.get_mut(offset..end) else {
+                        return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
+                    };
+                    progress.on_read(pread(fd, chunk, crate::usize_to_u64(offset)), stats);
                 }
-                Ok(count) => {
-                    progress.transferred = progress.transferred.saturating_add(count);
-                    if count == window && window < remaining.len() {
-                        continue;
-                    }
-                    if request.expected_len.is_none() && count < window {
-                        break;
-                    }
-                    if progress.transferred >= minimum && request.expected_len.is_some() {
-                        break;
-                    }
-                    if count == remaining.len() {
-                        break;
-                    }
+                ReadAction::ProbeCap { offset } => {
+                    let mut probe = [0u8; 1];
+                    progress.on_probe(pread(fd, &mut probe, offset), stats);
                 }
-                Err(Errno::Intr | Errno::Again) => {}
-                Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Error(err) => return Err(err),
             }
-            progress.retry(stats)?;
         }
-
-        let bytes_read = progress.transferred;
-        let truncated = if bytes_read < request.max_bytes {
-            false
-        } else if let Some(expected) = request.expected_len {
-            expected > bytes_read
-        } else {
-            let status = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
-            status.st_size > bytes_read as i64
-        };
-        stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-        Ok(BatchReadOutcome { bytes_read, truncated })
     }
 }
 
@@ -180,10 +147,11 @@ impl BulkReader for MacosBulkReader<'_> {
             });
         }
         let mut successes = 0usize;
-        for index in 0..requests.len() {
-            let outcome = &mut outcomes[index];
-            *outcome = self.read_request(&requests[index], index, pool);
+        let mut index = 0usize;
+        while let (Some(request), Some(outcome)) = (requests.get(index), outcomes.get_mut(index)) {
+            *outcome = self.read_request(request, index, pool);
             successes = successes.saturating_add(usize::from(outcome.is_ok()));
+            index = index.saturating_add(1);
         }
         Ok(successes)
     }
@@ -252,7 +220,7 @@ fn open_output(dir: Fd, path: &[u8], flags: OpenFlags) -> Result<OwnedFd, BulkEr
 #[blaze::nopanic]
 fn check_write_range(offset: u64, len: usize) -> Result<(), BulkError> {
     // Disjointness validation has already checked unsigned overflow.
-    if len != 0 && offset.saturating_add(len as u64) > i64::MAX as u64 {
+    if len != 0 && offset.saturating_add(crate::usize_to_u64(len)) > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
         return Err(BulkError::InvalidArg {
             op: BulkOp::WriteFixed,
             what: "write range exceeds Darwin's signed file offset",
@@ -279,11 +247,11 @@ impl MacosSliceWriter<'_> {
         }
         let mut progress = IoProgress::new(BulkOp::WriteFixed, offset, bytes.len());
         while let Some(remaining) = bytes.get(progress.transferred..) {
-            let window = remaining.len().min(i32::MAX as usize);
+            let window = remaining.len().min(crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())));
             let Some(chunk) = remaining.get(..window) else {
                 break;
             };
-            match pwrite(fd, chunk, offset.saturating_add(progress.transferred as u64)) {
+            match pwrite(fd, chunk, offset.saturating_add(crate::usize_to_u64(progress.transferred))) {
                 Ok(0) => return Err(progress.exhausted()),
                 Ok(count) => {
                     progress.transferred = progress.transferred.saturating_add(count);
@@ -474,7 +442,7 @@ pub(super) fn read_host_file_chunked(
     let sys_path = unix_path(path, &mut path_buf, 0)?;
     let file = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
         .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
-    read_chunks(pool, stats, on_chunk, i32::MAX as usize, |buf, offset| {
+    read_chunks(pool, stats, on_chunk, crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())), |buf, offset| {
         pread(file.fd(), buf, offset)
     })
 }

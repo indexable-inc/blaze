@@ -12,7 +12,7 @@ show up as a row naming it, its waiter and its holder.
 
 ## What
 
-1. **One lock home**, `crates/blaze-core/src/lock.rs`: `Lock<T>` (mutex), `ReadLock<T>`
+1. **One lock home**, `crates/blaze-lock/src/lib.rs`, re-exported as `blaze_core::lock`: `Lock<T>` (mutex), `ReadLock<T>`
    (reader-writer) and `Signal` (condition), built on blaze's own word locks (`lock::raw`: a futex
    word on Linux, the wait on an address on macOS). Each takes a `&'static str` name where it is
    made (`Lock::new("store.packs", v)`). `new` is `const`, so statics work. There is no `Default`.
@@ -30,7 +30,7 @@ show up as a row naming it, its waiter and its holder.
    A holder that took the lock without waiting has no acquire time, because reading a clock on
    every acquire would cost the fast path. Its hold is counted from when the first current waiter
    began (`Held::whole` is false).
-3. **The seam.** blaze-core defines `trait Probe` and `lock::install` so a recorder above it
+3. **The seam.** blaze-lock defines `trait Probe` and `install` so a recorder above it
    can take each `LockWait`. No binary installs one today: the profile crate's recorder, its
    `lock_waits` view, its ranking and its gate (one lock's waits over 2% of worker time) went
    with it on 2026-11-27 (end-state.md D178), so a contended wait reaches only
@@ -41,7 +41,7 @@ show up as a row naming it, its waiter and its holder.
    locks and their guards, each naming its `blaze_core::lock` replacement. The crates below
    blaze-core in the graph carry their own `clippy.toml`.
 5. **DST.** `Sim::stall_holders` stalls a lock holder mid critical section on the virtual clock.
-   `crates/blaze-core/src/lock/tests.rs` draws workers, turns, schedules and stalls, and checks
+   `crates/blaze-core/src/lock_tests.rs` draws workers, turns, schedules and stalls, and checks
    that each recorded `LockWait` names the lock, the waiter and the stalled holder with the
    virtual wait. A planted hot lock is the control.
 

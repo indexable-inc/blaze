@@ -1,0 +1,142 @@
+{
+  "crate": "blaze-effects",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4301,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Fix IEEE float equality folding soundness in effect scan",
+      "mechanism": "Prevented unsound NaN/-0.0 float equality folding in scan.rs with regression tests.",
+      "files": [
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3902,
+      "lane": "H45",
+      "severity": "P1",
+      "summary": "Eliminate O(N^2) push_sub cliff in blaze-effects",
+      "mechanism": "Replaced linear push_sub scans in scan.rs with a reusable dense-indexed SubBuf providing O(1) amortized dedup while preserving deterministic insertion order and Shared floor joins.",
+      "files": [
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3943,
+      "lane": "H69",
+      "severity": "P1",
+      "summary": "Fix destructor alias STATE soundness, conservative foreign effect rows, and monotonic pure-policy attenuation",
+      "mechanism": "Propagated destructor-mutated aliases, external-memory write-back, pointer-bearing transmutes, and indirect closure captures into STATE in scan.rs; expanded unannotated foreign effect rows in facts.rs to report BLOCKING/FS/NET, descriptor transfer, system queries, and signal callbacks; enforced monotonic parent-limit attenuation for pure policies and order-independent diagnostic precedence in marks.rs.",
+      "files": [
+        "crates/blaze-effects/src/facts.rs",
+        "crates/blaze-effects/src/marks.rs",
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3943,
+      "lane": "H69",
+      "severity": "P1",
+      "summary": "Eliminate remaining O(N^2) loops and nondeterminism across scan, solve, and check",
+      "mechanism": "Replaced quadratic pointer-flow, SCC, fixpoint, and witness scans with shared worklists, indexed deduplication with explicit budget guards (TooManySubs), indexed instance lookup, resumable SCC traversal, dependency-driven propagation, deterministic witness selection, cached argument judgments, and device-effect enforcement.",
+      "files": [
+        "crates/blaze-effects/src/check.rs",
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/solve.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3965,
+      "lane": "H110",
+      "severity": "P1",
+      "summary": "Include unwind cycles in effect inference, align Flow and Surface with lowering, and prepare the blaze-air split",
+      "mechanism": "Migrated both cap test sites to BrandedAlloc::scope. Consolidated AggregateKind with the typed_body imports, reused air_stmt_succs so reachable cleanup and catch cycles contribute DIVERGE, and pruned impossible unwind edges for statically proven Assert/RefineCheck guards. Flow move analysis and certificate verification now reject moves from Drop-marked union fields encoded as subslices, and FlowBuilder uses blaze_own::BTreeMap to eliminate quadratic sibling lookup. Surface records expect, noalloc, nonblocking and nopanic as checked by Effects and drop_with as checked by Ownership.",
+      "files": [
+        "crates/blaze-effects/src/marks.rs",
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-surface/src/tests.rs",
+        "crates/blaze-surface/src/tool_attrs.rs"
+      ]
+    },
+    {
+      "lane": "H183",
+      "pr": 4049,
+      "severity": "P2",
+      "summary": "Remove byte indexing from trusted reason parsing",
+      "mechanism": "Consume the opening quote, escapes and closing quote through a bounded byte iterator. Reject a trailing escape or any bytes after the closing quote.",
+      "files": [
+        "crates/blaze-effects/src/marks.rs"
+      ]
+    },
+    {
+      "lane": "H215",
+      "pr": 4076,
+      "severity": "P1",
+      "summary": "Include deferred cleanup edges in divergence inference",
+      "mechanism": "Static audit of call, closure, suspension, drop and CFG propagation found that reachability followed Defer but cycle detection omitted it. Include deferred targets in the iterative DFS and add cyclic and acyclic AIR fixtures. No requested Stage-0 patterns found.",
+      "files": [
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H243",
+      "pr": 4120,
+      "severity": "P2",
+      "summary": "Preserve signed scalar bits and checked overflow decisions",
+      "mechanism": "Reinterpret equal-width integers through native bytes and keep missing results conservative. Reviewed typeck expression and successor APIs, policy and effect facts. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-effects/src/marks.rs",
+        "crates/blaze-effects/src/scan.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "blaze_effects::check::chain and blaze_effects::check::check_bound_args use infallible collection growth. Reporting allocation errors separately requires changing the ladder driver's witness and argument diagnostics.",
+      "files": [
+        "crates/blaze-effects/src/check.rs"
+      ],
+      "blocked_by": "crates/blaze-ladder/src/front2/effects_driver.rs"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Effect inference and checking consume verified bodies directly from blaze-air."
+  },
+  "notes": [
+    "H551 requires one ranking across recursive edges. A body ranking covers direct self-calls only. Per-call proofs require a shared ranking ID. Indirect calls retain divergence on recursive cycles. Downcasts alone do not establish descent. Loop and recursion proofs share one per-local write and address summary. Finite iterators require exclusively owned progress state and a single next borrow. Nested cycle proofs stop after 32 levels. Static review only.",
+    "H551 requires a length guard covering the entire slice trim and limits usize right shifts to 1–31 bits. Only direct calls qualify for recursion proofs. Shared rankings take priority over body rankings. The solver intersects masks of decreasing parameters 0–15 across all calls within each SCC. Static review only."
+  ],
+  "conclusions": [
+    "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879).",
+    "SubBuf dense indexing removes push_sub quadratic cliff (#3902).",
+    "Destructor aliases, external write-backs, foreign FFI effects (BLOCKING/FS/NET), monotonic pure-policy attenuation, deterministic witness/error selection, and sub-quadratic scan/solve/check paths verified with Stage-0/no_std compliance (#3943).",
+    "H110 static audit for blaze-air found only blaze_typeck::typed_body definitions, including macro-generated items in typed_body/mod.rs. No re-exports or other blaze_typeck references remain. Production facts.rs imports AirTy, Callee, ItemId. Production scan.rs imports AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Value, VerifiedAirBody, air_stmt_succs. Test-only tests.rs imports AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl, Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind.",
+    "H183 reviewed all production modules without compilation. AIR validation and private worklist invariants guard remaining indexing and assertions. No Stage-0 syntax traps or finite-enum catchalls found.",
+    "H285 verified all 42 AIR imports in facts.rs, scan.rs and tests.rs and removed the direct blaze-typeck dependency. Static review only.",
+    "H319 safe-by-default & Stage-0 audit: eliminated all production .expect(), unreachable!(), and unchecked indexing across scan.rs, solve.rs, and check.rs; added checked arithmetic and fallible/bounded reservations while preserving deterministic ordering, #![no_std], #![forbid(unsafe_code)], and 100% public API. Static review only.",
+    "H377 replaced 14 map_err closures with explicit limit returns, including 12 in scan.rs and two in Solver::node. Solver::node guards via while copying hops fallibly so allocation failure releases both via and the source summary. Static review only.",
+    "H435 reviewed #4268 against blaze-own/src/cap.rs. No new method, type or guard mismatch found. Subsequent scan and solve growth could still panic after fallible initialization. Scan now propagates TooManySubs, solver propagates TooManyInstances, and failed graph updates preserve the retry cursor or roll back partial indexes and summaries.",
+    "H435 removed uncalled Summary::copy_in and moved recorded summaries into the settled table once. Added a recorded-summary fixture for duplicate parameters, strongest mode and witness ordering. External scan and solve signatures remain intact.",
+    "H435 static audit of all seven source files against SAFETY_MASK and DEFAULT_DENY_MASK found no remaining edition blockers, casts, legacy vectors, user macros or production panic expressions. The deferred collection growth in diagnostic APIs is outside those lint masks. No build, lint or test execution.",
+    "H471 reviewed #4301, recursive propagation and capability boundaries. The solver now checks complete, nonoverlapping substitution coverage and retains call dependencies on malformed input. Function items called through locals keep callback bounds. Signed MIN divided by or reduced modulo -1 cannot prune effects during constant folding. Added regression tests for all three cases. Static review only. No builds, compiler checks or tests ran.",
+    "H515 Blaze 2026.11 defaults unmarked bodies to pure and preserves intrinsic bounds for open rows. Device checks validate persisted declarations and reject host effects before separating `using` obligations. Fallible call-chain diagnostics preserve edition-specific fixes and matching witnesses. Policy bridging and the five-byte item row encoding remain intact. Static review only.",
+    "H528 audited EffectSet calls, unified packed witness indexing for scans and unseen summaries, exposed the three-domain legacy capability encoder, and folded open and closed bounds into one MarksReader field. Pinned reader, Op, Cause and scan/summary header sizes. Static review only.",
+    "H545 The `cap` feature adds a CTFE check that reports blocking intrinsic effects and capabilities in one diagnostic. Static review only."
+  ]
+}

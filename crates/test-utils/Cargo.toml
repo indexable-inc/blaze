@@ -18,8 +18,6 @@ blaze-text-size.workspace = true
 # `blaze_core::lock::Lock` around the files `expect!` rewrites under `UPDATE_EXPECT`.
 blaze-core.workspace = true
 
-paths.workspace = true
-
 [dev-dependencies]
 # The round trip of `expect!`'s literals, as a property with its planted-bug control.
 blaze-sim.workspace = true

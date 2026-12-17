@@ -5,11 +5,7 @@
 use core::{num::ParseIntError, ops::Range};
 use std::borrow::Cow;
 
-use parser::unescape::{
-    EscapeError, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,
-    unescape_str,
-};
-use crate::util::always;
+use parser::unescape::{EscapeError, unescape_byte, unescape_char};
 
 use crate::{
     SyntaxKind, TextRange, TextSize,
@@ -21,9 +17,9 @@ pub use crate::ast::{CommentKind, CommentShape, QuoteOffsets, Radix};
 use crate::ast::{
     AttrKind,
     token_ext::{
-        any_string_methods, byte_string_value, c_string_value, character_contents, comment_contents,
-        decoded_value, from_utf8, marked_comment_contents, split_float, split_integer, string_ranges,
-        string_value,
+        byte_string_value, c_string_value, character_contents, check_raw_literal, comment_contents,
+        escape_emitter, from_utf8, marked_comment_contents, split_integer, split_number,
+        string_contents, string_value, unescape_literal,
     },
 };
 
@@ -69,11 +65,12 @@ impl<'t> AnyComment<'t> {
     /// lets in.
     #[inline]
     pub fn doc_kind(self) -> Option<AttrKind> {
-        match self.syntax.kind() {
-            SyntaxKind::COMMENT => None,
-            SyntaxKind::INNER_DOC_COMMENT => Some(AttrKind::Inner),
-            SyntaxKind::OUTER_DOC_COMMENT => Some(AttrKind::Outer),
-            kind => panic!("{kind:?} at {:?} is not a comment", self.syntax.text_range()),
+        if self.syntax.kind() == SyntaxKind::INNER_DOC_COMMENT {
+            Some(AttrKind::Inner)
+        } else if self.syntax.kind() == SyntaxKind::OUTER_DOC_COMMENT {
+            Some(AttrKind::Outer)
+        } else {
+            None
         }
     }
 
@@ -103,70 +100,100 @@ impl<'t> AnyComment<'t> {
     pub fn text(self) -> &'t str {
         let prefix_len = if self.doc_kind().is_some() { 3 } else { 2 };
         marked_comment_contents(self.text_with_markers(), prefix_len, || {
-            self.syntax.next_token().is_some_and(|it| it.text().starts_with('\n'))
+            self.syntax.next_token().map_or(false, |it| it.text().starts_with('\n'))
         })
     }
 }
 
 impl<'t> ast::Whitespace<'t> {
     pub fn spans_multiple_lines(self) -> bool {
-        let text = self.text();
-        text.find('\n').is_some_and(|idx| text[idx + 1..].contains('\n'))
+        self.text().split_once('\n').map_or(false, |(_, rest)| rest.contains('\n'))
     }
 }
 
 pub trait IsString<'t>: AstToken<'t> {
     fn raw_prefix(&self) -> &'static str;
-    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>));
+    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
+        unescape_literal(self.raw_prefix(), s, callback)
+    }
     fn is_raw(&self) -> bool {
         self.text().starts_with(self.raw_prefix())
     }
     fn quote_offsets(&self) -> Option<QuoteOffsets> {
-        let offsets = QuoteOffsets::new(self.text(), |i| TextSize::try_from(i).ok())?;
-        Some(offsets.shifted(self.syntax().text_range().start()))
+        let offsets = QuoteOffsets::new(self.text())?;
+        offsets.shifted(self.syntax().text_range().start())
     }
-    string_ranges!(&'t str);
+    fn text_range_between_quotes(&self) -> Option<TextRange> {
+        Some(self.quote_offsets()?.contents)
+    }
+    fn text_without_quotes(&self) -> &'t str {
+        let text = self.text();
+        self.text_range_between_quotes()
+            .and_then(|range| range.checked_sub(self.syntax().text_range().start()))
+            .and_then(|range| range.checked_slice(text))
+            .unwrap_or(text)
+    }
+    fn open_quote_text_range(&self) -> Option<TextRange> {
+        Some(self.quote_offsets()?.quotes.0)
+    }
+    fn close_quote_text_range(&self) -> Option<TextRange> {
+        Some(self.quote_offsets()?.quotes.1)
+    }
+    fn escaped_char_ranges(&self, cb: impl FnMut(TextRange, Result<char, EscapeError>)) {
+        let Some(range) = self.text_range_between_quotes() else { return };
+        let Some(relative) = range.checked_sub(self.syntax().text_range().start()) else { return };
+        let Some(text) = relative.checked_slice(self.text()) else { return };
+        let emit = escape_emitter(relative.start(), cb);
+        if self.is_raw() {
+            check_raw_literal(self.raw_prefix(), text, emit);
+        } else {
+            self.unescape(text, emit);
+        }
+    }
+    fn map_range_up(&self, range: TextRange) -> Option<TextRange> {
+        let contents = self.text_range_between_quotes()?;
+        range.checked_add(contents.start()).filter(|&r| contents.contains_range(r))
+    }
+    fn map_offset_down(&self, offset: TextSize) -> Option<TextSize> {
+        let contents = self.text_range_between_quotes().filter(|r| r.contains_inclusive(offset))?;
+        offset.checked_sub(contents.start())
+    }
 }
 
 impl<'t> IsString<'t> for ast::String<'t> {
     fn raw_prefix(&self) -> &'static str {
         "r"
     }
-    fn unescape(&self, s: &str, cb: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        unescape_str(s, cb)
-    }
 }
 
 impl<'t> ast::String<'t> {
-    decoded_value!(string_value, Cow<'t, str>);
+    pub fn value(self) -> Result<Cow<'t, str>, EscapeError> {
+        string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 impl<'t> IsString<'t> for ast::ByteString<'t> {
     fn raw_prefix(&self) -> &'static str {
         "br"
     }
-    fn unescape(&self, s: &str, mut callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        unescape_byte_str(s, |range, res| callback(range, res.map(char::from)))
-    }
 }
 
 impl<'t> ast::ByteString<'t> {
-    decoded_value!(byte_string_value, Cow<'t, [u8]>);
+    pub fn value(self) -> Result<Cow<'t, [u8]>, EscapeError> {
+        byte_string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 impl<'t> IsString<'t> for ast::CString<'t> {
     fn raw_prefix(&self) -> &'static str {
         "cr"
     }
-    // NOTE: This method should only be used for highlighting ranges. The unescaped
-    // char/byte is not used. For simplicity, we return an arbitrary placeholder char.
-    fn unescape(&self, s: &str, mut callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        unescape_c_str(s, |range, _res| callback(range, Ok('_')))
-    }
 }
 
 impl<'t> ast::CString<'t> {
-    decoded_value!(c_string_value, Cow<'t, [u8]>);
+    pub fn value(self) -> Result<Cow<'t, [u8]>, EscapeError> {
+        c_string_value(string_contents(self.text())?, self.is_raw())
+    }
 }
 
 impl<'t> ast::IntNumber<'t> {
@@ -182,7 +209,7 @@ impl<'t> ast::IntNumber<'t> {
     /// removed, the same value and the same error, without building the string.
     pub fn value(self) -> Result<u128, ParseIntError> {
         let (_, text, _) = self.split_into_parts();
-        digits_value(text, self.radix() as u32)
+        digits_value(text, self.radix().base())
     }
 
     pub fn suffix(self) -> Option<&'t str> {
@@ -204,37 +231,28 @@ pub(super) fn digits_value(text: &str, radix: u32) -> Result<u128, ParseIntError
     let mut digits = text.bytes().filter(|&b| b != b'_').peekable();
     let signed = digits.next_if_eq(&b'+').is_some();
     if digits.peek().is_none() {
-        return Err(if signed { invalid_digit() } else { empty() });
+        return if signed { "z".parse() } else { "".parse() };
     }
     let mut value: u128 = 0;
     for byte in digits {
-        let digit = char::from(byte).to_digit(radix).ok_or_else(invalid_digit)?;
-        value = value
+        let Some(digit) = char::from(byte).to_digit(radix) else {
+            return "z".parse();
+        };
+        let Some(next) = value
             .checked_mul(u128::from(radix))
             .and_then(|it| it.checked_add(u128::from(digit)))
-            .ok_or_else(pos_overflow)?;
+        else {
+            // Parse 2^128 to obtain the standard positive overflow error.
+            return "340282366920938463463374607431768211456".parse();
+        };
+        value = next;
     }
     Ok(value)
 }
 
-#[cold]
-fn empty() -> ParseIntError {
-    "".parse::<u128>().expect_err("an empty string is no number")
-}
-
-#[cold]
-fn invalid_digit() -> ParseIntError {
-    "z".parse::<u128>().expect_err("`z` is no decimal digit")
-}
-
-#[cold]
-fn pos_overflow() -> ParseIntError {
-    "340282366920938463463374607431768211456".parse::<u128>().expect_err("2^128 overflows u128")
-}
-
 impl<'t> ast::FloatNumber<'t> {
     pub fn split_into_parts(self) -> (&'t str, &'t str) {
-        split_float(self.text())
+        split_number(self.text())
     }
 
     pub fn suffix(self) -> Option<&'t str> {
@@ -302,5 +320,11 @@ impl<'t> AstToken<'t> for AnyString<'t> {
 }
 
 impl<'t> IsString<'t> for AnyString<'t> {
-    any_string_methods!();
+    fn raw_prefix(&self) -> &'static str {
+        match self {
+            Self::ByteString(s) => s.raw_prefix(),
+            Self::CString(s) => s.raw_prefix(),
+            Self::String(s) => s.raw_prefix(),
+        }
+    }
 }

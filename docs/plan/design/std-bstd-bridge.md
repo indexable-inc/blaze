@@ -3,8 +3,7 @@ status: plan
 summary: "One core, dual front door (the Bun arc for Rust): one #![no_std] zero-third-party-dep battery core shared by ordinary Rust editions (std) and edition blaze-2026.11 (bstd), thin bstd::bridge adapters (StdHeap), a single declarative battery registry driving blaze::prefer_bstd_battery and LLM-first diagnostics, and a 4-stage progressive migration ladder."
 date: 2026-12-03
 phase: partial
-built: [crates/blaze-std, crates/blaze-unit-graph/src/implicit.rs, crates/edition/src/lib.rs, crates/blaze-lint, crates/blaze-lint-defs/src/ready.rs, crates/blaze-lint-defs/src/batteries.rs, crates/blaze-lint/src/rules/prefer_bstd_battery.rs, crates/blaze-bstd-convert/src/catalog.rs, crates/blaze-bstd-convert, crates/blaze-codemod]
-unbuilt: [crates/blaze-std/src/bridge]
+built: [crates/blaze-std, crates/blaze-std/src/bridge.rs, crates/blaze-unit-graph/src/implicit.rs, crates/edition/src/lib.rs, crates/blaze-lint, crates/blaze-lint-defs/src/ready.rs, crates/blaze-lint-defs/src/batteries.rs, crates/blaze-lint/src/rules/prefer_bstd_battery.rs, crates/blaze-bstd-convert/src/catalog.rs, crates/blaze-bstd-convert, crates/blaze-codemod]
 ---
 # std and bstd: one core, dual front door
 
@@ -57,13 +56,12 @@ Both front doors execute the exact same audited `#![no_std]` code.
     (`crates/blaze-lint/src/rules/prefer_bstd_battery.rs`) for imports and qualified paths.
   - The converter catalog (`crates/blaze-bstd-convert/src/catalog.rs`)
     and automated converter/codemod crates (`crates/blaze-bstd-convert`, `crates/blaze-codemod`).
+  - The opt-in `std-bridge` module (`crates/blaze-std/src/bridge.rs`) for ordinary Rust.
 - **Not built:**
   - Battery checks for `Cargo.toml` dependency declarations and the structured `tab`/JSON
     migration records described in Pillar 3.
   - Compiler-bundled `bstd` injection into ordinary Rust editions' extern prelude (extending
     `crates/blaze-unit-graph/src/implicit.rs` and toolchain shipping S5d).
-  - The thin `std` bridge module (`crates/blaze-std/src/bridge`, providing `StdHeap` behind an
-    opt-in `std-bridge` feature and subsystem boundary helpers).
   - `blaze codemod std-to-bstd` driver unifying the converter catalog, `astlog`, and structured LLM
     migration output.
 
@@ -124,7 +122,7 @@ gates noted where heavy optional stacks apply):
 | | `jsonwebtoken` | `bstd::jwt` | `crates/blaze-std/src/jwt.rs` |
 | | `rand` (seeded PRNG) | `bstd::rng` | `blaze-rng` |
 | **Search & text** | `memchr` | `bstd::search` | `blaze-memchr` |
-| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `crates/blaze-std/src/regex`, `crates/blaze-std/src/automaton.rs` |
+| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `crates/blaze-regex/src/lib.rs`, `crates/blaze-std/src/automaton.rs` |
 | | `glob`, `globset` | `bstd::glob` | `blaze-glob`, `crates/blaze-std/src/glob.rs` |
 | | `similar`, `diffy` | `bstd::diff` | `crates/blaze-std/src/diff` |
 | | `unicode-width`, `unicode-segmentation`, `unicode-ident` | `bstd::unicode` | `blaze-unicode` |
@@ -173,23 +171,13 @@ Blaze refuses to maintain a parallel `std`-flavored wrapper for every battery fu
    `bstd::semver`, `bstd::url`, `bstd::iter::zip_exact`, `bstd::search`, `bstd::cidr`,
    `bstd::cookie`, `bstd::uuid`, `bstd::crypto` fixed-buffer forms) are called directly from any
    `std` crate with zero glue.
-2. **One zero-sized `StdHeap` adapter for `*_in(alloc, ...)` APIs.** Every allocating battery takes
-   `A: core::alloc::Allocator`. Under the opt-in `std-bridge` feature (exposed only to ordinary
-   Rust-edition crates and **unreachable** in `edition = "blaze-2026.11"` or `#![no_std]` crates),
-   `crates/blaze-std/src/bridge` provides a single zero-sized type:
-   - `bstd::bridge::StdHeap`: implements `core::alloc::Allocator` by delegating to `std`'s global
-     allocator. Any `*_in(alloc, ...)` battery (`bstd::json::parse_in`, `bstd::toml::parse_in`,
-     `bstd::zstd::decode_in`, `bstd::glob::GlobSet::new_in`, etc.) immediately works in `std` code
-     via `StdHeap` with **zero** wrapper functions per battery.
-   - `bstd::bridge` stays strictly opt-in and non-default so `crates/blaze-std` preserves its
-     `#![no_std]` invariant and zero ambient global heap in `edition = "blaze-2026.11"`.
-3. **Subsystem boundary bridges.** `crates/blaze-std/src/bridge` also provides the narrow seam that
-   lets a `std` application carve out pure `#![no_std]` sans-IO `bstd` modules (deterministic and
-   DST-testable under `bstd::test::Sim` / `blaze-sim`) one subsystem at a time:
-   - Construct a scoped `bstd::Cx` + `bstd::mem::Frame` (or narrowed `bstd::fs::Dir` / `bstd::net::Net`
-     capability) at the edge of an existing `std` function without rewriting `main()`.
-   - When the whole crate is ready to flip to `edition = "blaze-2026.11"`, deleting the
-     `bstd::bridge` edge leaves the pure subsystem code completely untouched.
+2. **Explicit allocation.** For ordinary Rust crates the opt-in `std-bridge` feature
+   exposes `bstd::bridge::StdHeap`. The zero-sized adapter delegates to Rust's global
+   allocator. `STD_HEAP.alloc()` supplies an `Alloc` capability at the boundary.
+3. **Subsystem boundaries.** `crates/blaze-std/src/bridge.rs` provides vector and string
+   conversions and `scratch_frame(limit)`. Keep these in the driver. On moving to
+   `blaze-2026.11`, remove the bridge and supply grants from `main`. Replace `macro_rules!`
+   and procedural macros with [typed reflection](comptime.md).
 
 ## Pillar 3: declarative registry, security lints & LLM-first guidance
 
@@ -260,7 +248,7 @@ Every workspace moves at its own pace with zero flag-day rewrites:
 | Stage | Name | Edition | What changes | Payoff |
 | --- | --- | --- | --- | --- |
 | **0** | **Drop-in compile** | `2015`..`2024` | Compile existing `std` workspace with `blaze` unchanged. | Fast incremental builds, lints, trust visibility, zero code edits. |
-| **1** | **Bun mode (supply-chain strip)** | `2015`..`2024` | Follow `blaze::prefer_bstd_battery` to swap crates.io deps for built-in `bstd::*` one crate at a time (zero-alloc direct calls, or `StdHeap` for `*_in`). | Deletes 50–80% of direct third-party crates, trust grants, proc macros, and C build scripts immediately while keeping `std` and `main()`. |
+| **1** | **Replace dependencies** | `2015`..`2024` | Follow `blaze::prefer_bstd_battery` to replace crates.io dependencies with `bstd` one at a time. Use `StdHeap` for `*_in` calls. | Remove unused dependencies and their trust grants while keeping `std` and `main()`. |
 | **2** | **Sans-IO islands** | `2015`..`2024` | Extract critical business logic, storage, and protocol modules into `#![no_std]` `bstd` (`Cx`, `Dir`, `Net`, `bstd::machine`) tested under `bstd::test::Sim` / `blaze-sim`, wired at the `std` boundary via `bstd::bridge`. | Full deterministic simulation testing (DST), explicit memory frames, and capability confinement for core subsystems without rewriting the whole binary. |
 | **3** | **Full Blaze edition** | `blaze-2026.11` | Greenfield default (`blaze new`); existing crates flip their manifest to `edition = "blaze-2026.11"`, remove `bstd::bridge`, and move `main` to explicit grants. | Zero ambient authority, zero global heap, compile-time effect and linearity verification, single-name `std` (`bstd`). |
 
@@ -270,8 +258,9 @@ The Stage 2 to Stage 3 migration uses `crates/blaze-bstd-convert/src/catalog.rs`
 source of truth for converter mappings. The planned driver combines `crates/blaze-bstd-convert`,
 `crates/blaze-codemod`, and `astlog` to handle these kinds of rewrites:
 
-- **`rename` & `add-arg`**: mechanical syntax rewrite (`std::mem::swap` → `core::mem::swap`,
-  `Vec::new()` → `Vec::new_in(alloc)`, `format!` → `format_in!(alloc, ..)`).
+- **`rename` & `add-arg`** handle local rewrites such as `std::mem::swap` → `core::mem::swap`.
+  Port owned buffers to [`cap::Vec<T>`](using-alloc-unification.md) and thread
+  `using alloc: Alloc<'_>` through growing operations.
 - **`thread`**: compiler-guided loop threading `Cx`, `Alloc`, and capabilities (`Dir`, `Net`,
   `Clock`, `Env`, `Rng`) from `main` down through call signatures.
 - **`no-form`**: emitted as a structured `bstd::tab` / JSON LLM checklist (`{ site, path, note }`)
@@ -287,6 +276,6 @@ source of truth for converter mappings. The planned driver combines `crates/blaz
 | 3 | Modernization lints & `blaze::std_use` readiness switches | **Built** | `crates/blaze-lint`, `crates/blaze-lint-defs/src/ready.rs` |
 | 4 | Converter catalog & native converter | **Built** | `crates/blaze-bstd-convert/src/catalog.rs`, `crates/blaze-bstd-convert`, `crates/blaze-codemod` |
 | 5 | Declarative battery registry and `blaze::prefer_bstd_battery` lex-time lint for Rust source | **Built** | `crates/blaze-lint-defs/src/batteries.rs`, `crates/blaze-lint/src/rules/prefer_bstd_battery.rs` |
-| 6 | Thin `bstd::bridge` (`StdHeap` behind opt-in `std-bridge` feature + subsystem boundary helpers) | **Next** | `crates/blaze-std/src/bridge` |
+| 6 | Opt-in `bstd::bridge` for ordinary Rust | Built | `crates/blaze-std/src/bridge.rs` |
 | 7 | Compiler-bundled `bstd` exposed in ordinary Rust editions' extern prelude + toolchain shipping (S5d) | **Next** | `crates/blaze-unit-graph/src/implicit.rs`, `crates/blaze-toolchain` |
 | 8 | `blaze codemod std-to-bstd` CLI subcommand over the converter catalog + `astlog` | **Planned** | unifies `crates/blaze-bstd-convert` into `blaze codemod` |

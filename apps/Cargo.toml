@@ -132,8 +132,8 @@ std-allow-rust = [
     "syntax-tree",
 ]
 
-# The CEF binary distribution harness-browser links: fetched, verified against the pin and
-# mounted read-only for cef-dll-sys's build script (docs/plan/design/native-inputs.md, D232).
+# Native pins must be local to this workspace (D232). The CEF tree digest is
+# still PENDING, so the native input cannot be mounted yet.
 [workspace.metadata.blaze.native.cef]
 pin = "pins/cef.json"
 env = "CEF_PATH"
@@ -282,6 +282,7 @@ blaze-deflate = { path = "../crates/blaze-deflate" }
 blaze-diag-parse = { path = "../crates/blaze-diag-parse" }
 blaze-dust = { path = "../crates/blaze-dust" }
 blaze-ecs = { path = "../crates/blaze-ecs" }
+blaze-ecs-explorer = { path = "../crates/blaze-ecs-explorer" }
 blaze-ecs-wasm = { path = "../crates/blaze-ecs-wasm" }
 blaze-fmt = { path = "../crates/blaze-fmt" }
 blaze-git = { path = "../crates/blaze-git" }
@@ -349,7 +350,6 @@ dispatch2 = "0.3.1"
 edit-applier = { path = "../tools/astlog/edit-applier" }
 edition = { path = "../crates/edition", version = "0.0.0" }
 error-chain = { path = "../tools/astlog/error-chain" }
-flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88" }
 gpu = { path = "../crates/gpu" }
 gpu-macros = { path = "../crates/gpu-macros" }
 harfrust = "=0.14.0"
@@ -567,9 +567,9 @@ match_same_arms = "warn"
 # Listed in clippy's table but not implemented by `blaze check`, so turning them on does nothing
 # until they are: string_slice, missing_assert_message, let_underscore_lock, unused_async,
 # unused_self. wildcard_imports and shadow_unrelated are `blaze::glob_import` and
-# `blaze::shadow_changes_meaning` instead (in `internal`; their levels are in `lints-ratchet`). wildcard_enum_match_arm and
-# match_wildcard_for_single_variants are `blaze::wildcard_arm` instead, which checks the
-# workspace's enums only (clippy's also fires on other crates' enums such as
-# `std::io::ErrorKind`).
+# `blaze::shadow_changes_meaning` instead (in `internal`; their levels are in `lints-ratchet`).
+# `blaze::wildcard_enum_match` covers wildcard_enum_match_arm and
+# match_wildcard_for_single_variants. It checks enums except those declared
+# `#[non_exhaustive]` in another crate, such as `std::io::ErrorKind`.
 
 str_to_string = "warn"

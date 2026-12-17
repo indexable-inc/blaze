@@ -80,34 +80,35 @@ impl<'a> Cover<'a> {
 
     /// Cube `at`'s literals, `(variable, positive)`, in the space's order.
     pub fn cube(&self, at: usize) -> impl Iterator<Item = (Var, bool)> + '_ {
-        let mut next = self.cubes[at];
+        let mut next = self.cubes.get(at).copied().unwrap_or(NONE);
         core::iter::from_fn(move || {
             if next == NONE {
                 return None;
             }
-            let (lit, after) = self.lits[idx(next)];
+            let &(lit, after) = self.lits.get(idx(next))?;
             next = after;
             Some((Var::new((lit >> 1).narrow_or_stop::<u16>()), lit & 1 == 1))
         })
     }
 
-    fn pop(&mut self) -> Cond {
-        let Some(r) = self.results.pop() else { unreachable!("a cover's step leaves its result") };
-        r
+    fn pop(&mut self) -> Result<Cond, CondError> {
+        self.results.pop().ok_or(CondError::MalformedExpr { at: self.frames.len() })
     }
 
     fn prefix(&mut self, arena: Arena<'a>, cubes: core::ops::Range<u32>, x: u16, positive: bool) -> Result<(), CondError> {
         for c in cubes {
-            let head = self.cubes[idx(c)];
+            let head = self.cubes.get_mut(idx(c)).ok_or(CondError::MalformedExpr { at: idx(c) })?;
             let at = self.lits.len().narrow_or_stop::<u32>();
-            spush(arena, &mut self.lits, (u32::from(x) << 1 | u32::from(positive), head))?;
-            self.cubes[idx(c)] = at;
+            spush(arena, &mut self.lits, (u32::from(x) << 1 | u32::from(positive), *head))?;
+            *head = at;
         }
         Ok(())
     }
 
     /// Finds an irredundant cover between `lower` and `upper` (cleared first), in at most `most`
-    /// steps and cubes; returns the cover's function.
+    /// steps and cubes; returns the cover's function. Inconsistent bounds
+    /// have no cover within any budget and immediately exhaust that branch.
+    /// On failure no partially prefixed cubes are observable.
     pub fn compute(
         &mut self,
         arena: Arena<'a>,
@@ -120,24 +121,45 @@ impl<'a> Cover<'a> {
         self.lits.clear();
         self.frames.clear();
         self.results.clear();
+        let result = self.compute_into(arena, bdd, lower, upper, most);
+        if result.is_err() {
+            self.cubes.clear();
+        }
+        result
+    }
+
+    fn compute_into(
+        &mut self,
+        arena: Arena<'a>,
+        bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
+        lower: Cond,
+        upper: Cond,
+        most: u32,
+    ) -> Result<Cond, CondError> {
+        bdd.check_edge(lower)?;
+        bdd.check_edge(upper)?;
         let mut steps = 0u32;
         spush(arena, &mut self.frames, Frame::Call { l: lower, u: upper })?;
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::Call { l, u } => {
-                    steps += 1;
-                    if steps > most || self.cubes.len() >= idx(most) {
+                    if steps == most || self.cubes.len() >= idx(most) {
                         return Err(CondError::CoverCap { most });
                     }
+                    steps += 1;
                     if l.is_false() {
                         spush(arena, &mut self.results, Cond::FALSE)?;
                     } else if u.is_true() {
                         spush(arena, &mut self.cubes, NONE)?;
                         spush(arena, &mut self.results, Cond::TRUE)?;
+                    } else if l.is_true() || u.is_false() {
+                        // In particular (TRUE, FALSE) has no splitting
+                        // variable and would recur unchanged forever.
+                        return Err(CondError::CoverCap { most });
                     } else {
                         let x = bdd.level_of(l).min(bdd.level_of(u));
-                        let (l0, l1) = bdd.cofactors(l, x);
-                        let (u0, u1) = bdd.cofactors(u, x);
+                        let (l0, l1) = bdd.cofactors(l, x)?;
+                        let (u0, u1) = bdd.cofactors(u, x)?;
                         let start = self.cubes.len().narrow_or_stop::<u32>();
                         let a = bdd.and(arena,l0, u1.not())?;
                         spush(arena, &mut self.frames, Frame::After0 { x, l0, l1, u0, u1, start })?;
@@ -145,14 +167,14 @@ impl<'a> Cover<'a> {
                     }
                 }
                 Frame::After0 { x, l0, l1, u0, u1, start } => {
-                    let r0 = self.pop();
+                    let r0 = self.pop()?;
                     let mid = self.cubes.len().narrow_or_stop::<u32>();
                     let b = bdd.and(arena,l1, u0.not())?;
                     spush(arena, &mut self.frames, Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 })?;
                     spush(arena, &mut self.frames, Frame::Call { l: b, u: u1 })?;
                 }
                 Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 } => {
-                    let r1 = self.pop();
+                    let r1 = self.pop()?;
                     let end1 = self.cubes.len().narrow_or_stop::<u32>();
                     let a = bdd.and(arena,l0, r0.not())?;
                     let b = bdd.and(arena,l1, r1.not())?;
@@ -162,7 +184,7 @@ impl<'a> Cover<'a> {
                     spush(arena, &mut self.frames, Frame::Call { l: ls, u: us })?;
                 }
                 Frame::After2 { x, start, mid, end1, r0, r1 } => {
-                    let rs = self.pop();
+                    let rs = self.pop()?;
                     self.prefix(arena, start..mid, x, false)?;
                     self.prefix(arena, mid..end1, x, true)?;
                     let xv = bdd.var(arena, Var::new(x))?;
@@ -172,7 +194,7 @@ impl<'a> Cover<'a> {
                 }
             }
         }
-        Ok(self.pop())
+        self.pop()
     }
 
     /// The cover in Rust's cfg syntax: `false`, `true`, a literal, `all(..)`, `any(..)`. A
@@ -221,15 +243,49 @@ impl<'a> Cover<'a> {
 
 /// A variable as a cfg atom.
 pub fn write_atom(space: &Space<'_>, var: Var, home: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    if usize::from(var.index()) >= space.len() {
+        return Err(fmt::Error);
+    }
     let name = space.name(var);
     if space.kind(var) == VarKind::Feature {
-        let full = name.trim_start_matches("feature:");
+        let full = name.strip_prefix("feature:").ok_or(fmt::Error)?;
         let short = full.strip_prefix(home).and_then(|r| r.strip_prefix('/')).unwrap_or(full);
-        return write!(out, "feature = \"{short}\"");
+        return write_pair("feature", short, out);
     }
-    let atom = name.trim_start_matches("cfg:");
+    let atom = name.strip_prefix("cfg:").ok_or(fmt::Error)?;
     match atom.split_once('=') {
-        Some((key, value)) => write!(out, "{key} = {value}"),
+        Some((key, value)) => {
+            let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(fmt::Error)?;
+            write_pair(key, inner, out)
+        }
         None => out.write_str(atom),
     }
+}
+
+fn write_pair(key: &str, value: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    // Literal CR would normalize or fail lexing. Other controls can stay borrowed.
+    if value.contains('\r') {
+        return write!(out, "{key} = {value:?}");
+    }
+    if !value.contains('"') && !value.contains('\\') {
+        return write!(out, "{key} = \"{value}\"");
+    }
+    // Choose a delimiter longer than every run of hashes after a quote.
+    let mut hashes = 0;
+    for tail in value.split('"').skip(1) {
+        let run = tail.bytes().take_while(|&b| b == b'#').count();
+        hashes = hashes.max(run + 1);
+    }
+    if hashes > 255 {
+        return write!(out, "{key} = {value:?}");
+    }
+    write!(out, "{key} = r")?;
+    for _ in 0..hashes {
+        out.write_str("#")?;
+    }
+    write!(out, "\"{value}\"")?;
+    for _ in 0..hashes {
+        out.write_str("#")?;
+    }
+    Ok(())
 }

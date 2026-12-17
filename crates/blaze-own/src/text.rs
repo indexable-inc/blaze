@@ -240,8 +240,34 @@ impl<A: Allocator> fmt::Debug for FromUtf8Error<A> {
 impl<A: Allocator> core::error::Error for FromUtf8Error<A> {}
 
 impl_str_traits!(A, B: Allocator, String<A>, String<B>);
-impl_str_fmt!(A: Allocator, String<A>);
-impl_mut_string_traits!(A: Allocator, String<A>);
+
+impl<A: Allocator> DerefMut for String<A> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut str {
+        self.as_mut_str()
+    }
+}
+
+impl<A: Allocator> BorrowMut<str> for String<A> {
+    #[inline]
+    fn borrow_mut(&mut self) -> &mut str {
+        self.as_mut_str()
+    }
+}
+
+impl<A: Allocator> PartialEq<String<A>> for str {
+    #[inline]
+    fn eq(&self, other: &String<A>) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl<A: Allocator> PartialEq<String<A>> for &str {
+    #[inline]
+    fn eq(&self, other: &String<A>) -> bool {
+        *self == other.as_str()
+    }
+}
 
 // A bridge for callers still on std (the `std` feature; shipped crates turning it on:
 // blaze-mem, blaze-bstd-convert, blaze-ctx, blaze-zir, blaze-ladder, blaze-launcher,
@@ -249,15 +275,11 @@ impl_mut_string_traits!(A: Allocator, String<A>);
 // this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
 // views carry those calls.
 #[cfg(feature = "std")]
-#[allow(blaze::std_use, reason = "the `std` feature's bridge alone (above)")]
 mod std_paths {
-    // The bridge's own `std` (the crate root names it for tests alone).
-    extern crate std;
-
     use core::alloc::Allocator;
 
-    use self::std::{ffi::OsStr, path::Path};
     use super::String;
+    use crate::host::{OsStr, Path};
 
     impl<A: Allocator> AsRef<OsStr> for String<A> {
         fn as_ref(&self) -> &OsStr {

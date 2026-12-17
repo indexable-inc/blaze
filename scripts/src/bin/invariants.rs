@@ -9,8 +9,10 @@
 //! Where this differed from the Python, on purpose: a `git ls-files` that fails ends the script
 //! with its words, where the Python raised `CalledProcessError` (a traceback, exit status 1).
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints: harness/v2/invariants.py's docstring, with this script's commands.
-const DOC: &str = r#"invariants.py: blaze's invariants, refinements and reference models as a list people and tools
+const DOC: &str = r#"invariants: blaze's invariants, refinements and reference models as a list people and tools
 read (docs/plan.md, "Proof by check"). The code is their one home; this script finds them,
 holds each to its proof, and writes the list, docs/plan/invariants.md.
 
@@ -72,21 +74,26 @@ by crate count; `claims` prints all of them as JSON.
               theorem of lean/theorems.json
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
-    Value, fail, git,
+    Value, fail,
     input::{self, Fields, Input, InputError},
     json,
     pystr::{lstrip, splitlines, strip},
     read_text,
-    regex::Regex,
+    regex::{Captures, Regex},
 };
 
-const SCRIPT: &str = "invariants.py";
+const SCRIPT: &str = "invariants";
 const LIST: &str = "docs/plan/invariants.md";
 const KINDS: [(&str, &str); 3] =
     [("invariant", "Invariants"), ("refinement", "Refinements"), ("model", "Reference models")];
@@ -213,8 +220,8 @@ impl Input for Args {
 
 fn crate_of(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
-    let at = parts.iter().position(|it| *it == "src").unwrap_or(parts.len() - 1);
-    if at >= 1 { parts[at - 1] } else { parts[0] }.to_owned()
+    let at = parts.iter().position(|it| *it == "src").unwrap_or_else(|| parts.len().saturating_sub(1));
+    parts.get(at.saturating_sub(1)).copied().unwrap_or(path).to_owned()
 }
 
 /// The level a file's own machinery gives its statements.
@@ -230,34 +237,41 @@ fn inferred(p: &Patterns, text: &str) -> &'static str {
     "tested"
 }
 
+fn required_capture<'a>(captures: &Captures<'a>, index: usize) -> &'a str {
+    captures.get(index).unwrap_or_else(|| fail(SCRIPT, &format!("missing required group {index} in {captures:?}"))).as_str()
+}
+
 /// The statements and the controls of one file; `Err` is the refusal, the Python's `SystemExit`.
 fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut controls: Vec<String> = Vec::new();
     let lines = splitlines(text);
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].contains("the_oracle_catches_")
-            && let Some(control) = p.control.captures(lines[i])
-        {
-            controls.push(control[1].to_owned());
+    let mut i = 0usize;
+    while let Some(&line) = lines.get(i) {
+        if line.contains("the_oracle_catches_") {
+            if let Some(control) = p.control.captures(line) {
+                controls.push(required_capture(&control, 1).to_owned());
+            }
         }
-        let opened = if lines[i].contains("/// The ") { p.open.captures(lines[i]) } else { None };
-        let Some(opened) = opened.filter(|_| !(i > 0 && lines[i - 1].trim_start().starts_with("///") && p.doc.is_match(lines[i - 1]))) else {
+        let opened = if line.contains("/// The ") { p.open.captures(line) } else { None };
+        let Some(opened) = opened.filter(|_| {
+            !i.checked_sub(1).and_then(|prev| lines.get(prev))
+                .is_some_and(|prev| prev.trim_start().starts_with("///") && p.doc.is_match(prev))
+        }) else {
             i += 1;
             continue;
         };
         let start = i;
         let mut words: Vec<&str> = vec![opened.get(4).map_or("", |m| m.as_str())];
         i += 1;
-        while i < lines.len() {
-            let Some(more) = p.doc.captures(lines[i]) else { break };
+        while let Some(&line) = lines.get(i) {
+            let Some(more) = p.doc.captures(line) else { break };
             words.push(more.get(1).map_or("", |m| m.as_str()));
             i += 1;
         }
         let mut attr_depth: usize = 0;
-        while i < lines.len() {
-            let trimmed = lstrip(lines[i]);
+        while let Some(&line) = lines.get(i) {
+            let trimmed = lstrip(line);
             if attr_depth > 0 {
                 for ch in trimmed.chars() {
                     if ch == '[' {
@@ -286,7 +300,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
             }
             break;
         }
-        let item = if i < lines.len() { p.item.captures(lines[i]) } else { None };
+        let item = lines.get(i).and_then(|line| p.item.captures(line));
         let Some(item) = item else {
             return Err(format!(
                 "{SCRIPT}: {path}:{}: the statement is on no fn, struct, enum, trait or type",
@@ -294,12 +308,12 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
             ));
         };
         let statement: Vec<&str> = words.iter().map(|w| strip(w)).filter(|w| !w.is_empty()).collect();
-        let kind = &opened[1];
+        let kind = required_capture(&opened, 1);
         let kind = kind.strip_prefix("reference ").unwrap_or(kind);
         let level = match opened.get(2) {
             Some(said) if !said.as_str().is_empty() => said.as_str(),
-            _ if kind == "model" => "",
-            _ => inferred(p, text),
+            Some(_) | None if kind == "model" => "",
+            Some(_) | None => inferred(p, text),
         };
         if !level.is_empty() && !LEVELS.contains(&level) {
             return Err(format!(
@@ -311,7 +325,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
         entries.push(Entry {
             kind: kind.to_owned(),
             krate: crate_of(path),
-            item: item[1].to_owned(),
+            item: required_capture(&item, 1).to_owned(),
             statement: statement.join(" "),
             path: path.to_owned(),
             line: start + 1,
@@ -326,7 +340,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
 fn module_of(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     let at = parts.iter().position(|it| *it == "src").map_or(0, |it| it + 1);
-    let mut module: Vec<&str> = parts[at.min(parts.len())..].iter().map(|it| it.strip_suffix(".rs").unwrap_or(it)).collect();
+    let mut module: Vec<&str> = parts.into_iter().skip(at).map(|it| it.strip_suffix(".rs").unwrap_or(it)).collect();
     if module.last().is_some_and(|it| matches!(*it, "lib" | "main" | "mod")) {
         module.pop();
     }
@@ -336,23 +350,23 @@ fn module_of(path: &str) -> String {
 /// How the words of a section's item say it is held: its claim, `evidenced`, `unverified` or
 /// `none`, and its pointers or its reason.
 fn held_by(p: &Patterns, words: &str) -> (String, &'static str, Vec<String>) {
-    if let Some(at) = words.find("Evidence:") {
+    if let Some((claim, evidence)) = words.split_once("Evidence:") {
         let pointers: Vec<String> = p
             .pointer
-            .captures_iter(&words[at..])
+            .captures_iter(evidence)
             .filter_map(|c| match (c.get(1), c.get(2)) {
                 (Some(rust), _) => Some(format!("`{}`", rust.as_str())),
                 (_, Some(lean)) => Some(format!("Lean {}", lean.as_str())),
-                _ => None,
+                (None, None) => None,
             })
             .collect();
         let held = if pointers.is_empty() { "none" } else { "evidenced" };
-        return (strip(&words[..at]).to_owned(), held, pointers);
+        return (strip(claim).to_owned(), held, pointers);
     }
-    if let Some(at) = words.find("Unverified:") {
-        let why = strip(words[at + "Unverified:".len()..].trim_end_matches('.'));
+    if let Some((claim, reason)) = words.split_once("Unverified:") {
+        let why = strip(reason.trim_end_matches('.'));
         let (held, reason) = if why.is_empty() { ("none", vec![]) } else { ("unverified", vec![why.to_owned()]) };
-        return (strip(&words[..at]).to_owned(), held, reason);
+        return (strip(claim).to_owned(), held, reason);
     }
     (strip(words).to_owned(), "none", vec![])
 }
@@ -386,12 +400,12 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
             continue;
         }
         let Some(item) = p.item.captures(line) else { continue };
-        let name = item[1].to_owned();
+        let name = required_capture(&item, 1).to_owned();
         // The attribute and comment lines above the item, then its doc comment.
         let mut top = at;
         let mut attrs: Vec<&str> = Vec::new();
-        while top > 0 {
-            let above = lstrip(lines[top - 1]);
+        while let Some(&above) = top.checked_sub(1).and_then(|prev| lines.get(prev)) {
+            let above = lstrip(above);
             if !(above.starts_with("#[") || (above.starts_with("//") && !above.starts_with("///"))) {
                 break;
             }
@@ -399,11 +413,11 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
             top -= 1;
         }
         let mut doc: Vec<(usize, &str)> = Vec::new();
-        while top > 0 {
-            if !lstrip(lines[top - 1]).starts_with("///") {
+        while let Some(&above) = top.checked_sub(1).and_then(|prev| lines.get(prev)) {
+            if !lstrip(above).starts_with("///") {
                 break;
             }
-            let Some(said) = p.doc.captures(lines[top - 1]) else { break };
+            let Some(said) = p.doc.captures(above) else { break };
             doc.push((top - 1, said.get(1).map_or("", |m| m.as_str())));
             top -= 1;
         }
@@ -432,9 +446,9 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
                 continue;
             }
             let Some(effect) = p.effect.captures(attr) else { continue };
-            let said = format!("`{name}` is {}", &effect[1]);
+            let said = format!("`{name}` is {}", required_capture(&effect, 1));
             match p.trusted.captures(effect.get(2).map_or("", |m| m.as_str())) {
-                Some(why) => claim("trusted", "unverified", said, vec![why[1].to_owned()], at),
+                Some(why) => claim("trusted", "unverified", said, vec![required_capture(&why, 1).to_owned()], at),
                 None => claim("checked", "checked", said, vec![], at),
             }
         }
@@ -615,19 +629,25 @@ fn page(found: &Found) -> String {
 
 /// What a ledger at `base` held: each listed claim's level, and each crate's open count.
 fn base_ledger(p: &Patterns, text: &str) -> Option<(BTreeMap<String, String>, BTreeMap<String, usize>)> {
-    let at = text.find("\n## Claims\n")?;
+    let (_, body) = text.split_once("\n## Claims\n")?;
     let mut levels = BTreeMap::new();
     let mut open = BTreeMap::new();
-    for line in splitlines(&text[at..]) {
+    for line in splitlines(body) {
         if let Some(row) = p.row.captures(line) {
-            levels.insert(row[1].to_owned(), row[2].to_owned());
+            levels.insert(required_capture(&row, 1).to_owned(), required_capture(&row, 2).to_owned());
             continue;
         }
         let cells: Vec<&str> = line.split('|').map(strip).collect();
         // `| crate | none | unverified | ...`: the empty cells either side of the bars.
-        if cells.len() == RUNGS.len() + 3 && cells[1] != "crate" && !cells[1].starts_with("---") {
-            let count = |at: usize| cells[at].parse::<usize>().unwrap_or(0);
-            open.insert(cells[1].to_owned(), count(2) + count(3));
+        let [_, krate, none, unverified, ..] = cells.as_slice() else { continue };
+        if cells.len() == RUNGS.len() + 3 && *krate != "crate" && !krate.starts_with("---") {
+            let count = |cell: &str| cell.parse::<usize>()
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("base {LIST}: invalid count in {line:?}: {e}")));
+            let total = count(none).checked_add(count(unverified))
+                .unwrap_or_else(|| fail(SCRIPT, &format!("base {LIST}: open count overflow in {line:?}")));
+            if open.insert((*krate).to_owned(), total).is_some() {
+                fail(SCRIPT, &format!("base {LIST}: duplicate totals for {krate}"));
+            }
         }
     }
     Some((levels, open))
@@ -652,9 +672,7 @@ fn claim_problems(found: &Found, theorems: &BTreeSet<String>, base: Option<(BTre
     }
     let Some((levels, open)) = base else { return out };
     for c in found.claims.iter().filter(|c| has_row(c)) {
-        if let Some(was) = levels.get(&c.id())
-            && rung(&c.level) < rung(was)
-        {
+        if let Some(was) = levels.get(&c.id()).filter(|was| rung(&c.level) < rung(was)) {
             out.push(format!("{}:{}: {}'s level went down, from {was} to {}", c.path, c.line, c.id(), c.level));
         }
     }
@@ -687,12 +705,9 @@ fn claims_json(found: &Found) -> String {
 }
 
 fn find(p: &Patterns, root: &Path) -> Found {
-    let root_arg = root.to_string_lossy();
-    let listed = match git(root, &["-C", root_arg.as_ref(), "ls-files", "crates/*.rs", "harness/*.rs"]) {
-        Ok(out) => out,
-        Err(e) => fail(SCRIPT, &e),
-    };
-    let mut listed: Vec<&str> = splitlines(&listed);
+    let listed = checkout::git(root, &["ls-files", "-z", "--", "crates/*.rs", "harness/*.rs"])
+        .unwrap_or_else(|e| fail(SCRIPT, &e));
+    let mut listed: Vec<&str> = listed.split_terminator('\0').collect();
     listed.sort_unstable();
     let n = listed.len();
     let workers = std::thread::available_parallelism().map_or(4, |w| w.get()).clamp(1, 4).min(n.max(1));
@@ -706,19 +721,24 @@ fn find(p: &Patterns, root: &Path) -> Found {
     let mut slots: Vec<Option<Result<PerFile, String>>> = (0..n).map(|_| None).collect();
     let slots_mutex = std::sync::Mutex::new(&mut slots);
     std::thread::scope(|scope| {
+        let mut handles = Vec::new();
         for _ in 0..workers {
             let listed_ref = &listed;
             let next_ref = &next;
             let slots_ref = &slots_mutex;
-            scope.spawn(move || {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let mut local: Vec<(usize, Result<PerFile, String>)> = Vec::new();
                 loop {
                     let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let path = listed_ref[idx];
-                    let Some(text) = read_text(&root.join(path)) else { continue };
+                    let Some(&path) = listed_ref.get(idx) else { break };
+                    let text = match std::fs::read_to_string(root.join(path)) {
+                        Ok(raw) => blaze_script::universal_newlines(raw),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            local.push((idx, Err(format!("{SCRIPT}: {path}: {e}"))));
+                            continue;
+                        }
+                    };
                     let test_file = path.ends_with("tests.rs") || path.contains("/tests/");
                     let maybe_claims = test_file
                         || text.contains("test")
@@ -741,12 +761,16 @@ fn find(p: &Patterns, root: &Path) -> Found {
                     let res = scan(p, path, &text).map(|(entries, controls)| PerFile { claims, tests, entries, controls });
                     local.push((idx, res));
                 }
-                if let Ok(mut guard) = slots_ref.lock() {
-                    for (idx, res) in local {
-                        guard[idx] = Some(res);
-                    }
+                let mut guard = slots_ref.lock().unwrap_or_else(|e| fail(SCRIPT, &format!("scan results: {e}")));
+                for (idx, res) in local {
+                    let slot = guard.get_mut(idx).unwrap_or_else(|| fail(SCRIPT, &format!("missing scan slot {idx}")));
+                    *slot = Some(res);
                 }
-            });
+            }).unwrap_or_else(|e| fail(SCRIPT, &format!("start scan worker: {e}")));
+            handles.push(worker);
+        }
+        for worker in handles {
+            worker.join().unwrap_or_else(|_| fail(SCRIPT, "scan worker panicked"));
         }
     });
     let mut entries: Vec<Entry> = Vec::new();
@@ -786,8 +810,9 @@ fn problems(found: &Found, root: Option<&Path>) -> Vec<String> {
             out.push(format!("{}:{}: {}'s proof {} is not a file in the tree", e.path, e.line, e.id(), e.proof));
         }
     }
-    let ids: Vec<String> = found.entries.iter().map(Entry::id).collect();
-    let twice: BTreeSet<&String> = ids.iter().filter(|i| ids.iter().filter(|j| j == i).count() > 1).collect();
+    let mut ids: Vec<String> = found.entries.iter().map(Entry::id).collect();
+    ids.sort_unstable();
+    let twice: BTreeSet<&String> = ids.iter().zip(ids.iter().skip(1)).filter_map(|(a, b)| (a == b).then_some(a)).collect();
     out.extend(twice.iter().map(|i| format!("{i}: two statements have this id; rename one item")));
     let stated: BTreeSet<&str> =
         found.entries.iter().filter(|e| e.kind != "model").map(|e| e.path.as_str()).collect();
@@ -803,11 +828,12 @@ fn problems(found: &Found, root: Option<&Path>) -> Vec<String> {
         }
     }
     for (path, its) in &found.controls {
+        let Some(first) = its.first() else { continue };
         if !stated.contains(path.as_str()) {
             out.push(format!(
                 "{path}: {} controls no stated invariant: open the checked test's doc comment \
                  with `/// The invariant: ...`",
-                its[0]
+                first
             ));
         }
     }
@@ -879,9 +905,8 @@ fn listing(found: &Found) -> String {
 }
 
 fn main_with(p: &Patterns, it: &Args) {
-    // `Path(root).resolve()`: a root that is not there is found out when git is asked.
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let compare = (it.command == "check").then_some(it.base.as_str());
+    let (root, commit) = checkout::resolve(SCRIPT, &it.root, compare);
     let mut found = find(p, &root);
     let (names, contracts) = theorems(&root);
     found.claims.extend(contracts);
@@ -892,19 +917,19 @@ fn main_with(p: &Patterns, it: &Args) {
     }
     let text = page(&found);
     if it.command == "write" {
-        if let Err(e) = std::fs::write(root.join(LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{LIST} is not written: {e}"));
         }
         return;
     }
     let mut wrong = problems(&found, Some(&root));
-    let root_arg = root.to_string_lossy();
-    let shown = format!("{}:{LIST}", it.base);
-    let base = match git(&root, &["-C", root_arg.as_ref(), "show", &shown]) {
+    let Some(commit) = commit else { fail(SCRIPT, "missing comparison commit") };
+    let shown = format!("{commit}:./{LIST}");
+    let base = match checkout::git(&root, &["cat-file", "blob", &shown]) {
         Ok(text) => text,
         Err(e) => fail(SCRIPT, &format!("the base ledger {shown} is not readable: {e}")),
     };
-    let held = base_ledger(p, &base);
+    let held = base_ledger(p, &blaze_script::universal_newlines(base));
     if held.is_none() {
         eprintln!("{SCRIPT}: {shown} has no Claims section: this is the first ledger, nothing to hold the claims to");
     }
@@ -944,8 +969,9 @@ fn selftest(p: &Patterns) {
         shape == [("invariant", "reads_hand_back_what_was_put", 3), ("model", "Model", 11)],
         &format!("two statements: {entries:?}"),
     );
-    expect(entries[0].statement == "a read hands back the bytes put, whatever the faults.", &entries[0].statement);
-    expect(entries[0].id() == "blaze-cas::reads_hand_back_what_was_put", &entries[0].id());
+    let [first, second] = entries.as_slice() else { fail(SCRIPT, "expected two selftest entries") };
+    expect(first.statement == "a read hands back the bytes put, whatever the faults.", &first.statement);
+    expect(first.id() == "blaze-cas::reads_hand_back_what_was_put", &first.id());
     expect(controls == ["the_oracle_catches_a_failed_load_kept"], &format!("{controls:?}"));
     let in_file = |its: Vec<String>| BTreeMap::from([("crates/blaze-cas/src/pool/tests.rs".to_owned(), its)]);
     let found =
@@ -969,7 +995,7 @@ fn selftest(p: &Patterns) {
         "a control with no statement is a problem",
     );
     let twice = Found {
-        entries: vec![entries[0].clone(), entries[0].clone()],
+        entries: vec![first.clone(), first.clone()],
         controls: in_file(controls.clone()),
         claims: vec![],
         tests: BTreeMap::new(),
@@ -992,26 +1018,26 @@ fn selftest(p: &Patterns) {
         Err(e) => expect(e.contains("a.rs:1"), &format!("the refusal names the place: {e}")),
     }
     expect(
-        entries[0].level == "tested" && entries[1].level.is_empty(),
+        first.level == "tested" && second.level.is_empty(),
         &format!("a property test on the tape is tested, a model has no level: {entries:?}"),
     );
     let (plain, _) = scanned(p, "a.rs", "/// The invariant: x.\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n");
-    expect(plain[0].level == "tested", &format!("a plain test is tested: {plain:?}"));
+    expect(plain.first().is_some_and(|it| it.level == "tested"), &format!("a plain test is tested: {plain:?}"));
     let (flight, _) = scanned(
         p,
         "a.rs",
         "use blaze_sim::{Config, Flight};\n\n/// The invariant: x.\n#[test]\nfn t() { blaze_sim::check(Config::cases(64), |tape| { let mut flight = Flight::new(); }); }\n",
     );
-    expect(flight[0].level == "simulated", &format!("a test that holds a `Flight` is simulated: {flight:?}"));
+    expect(flight.first().is_some_and(|it| it.level == "simulated"), &format!("a test that holds a `Flight` is simulated: {flight:?}"));
     let (simmed, _) = scanned(p, "a.rs", "use blaze_core::sim::Sim;\n\n/// The invariant: x.\nfn t() {}\n");
-    expect(simmed[0].level == "simulated", &format!("a file on the simulation is simulated: {simmed:?}"));
+    expect(simmed.first().is_some_and(|it| it.level == "simulated"), &format!("a file on the simulation is simulated: {simmed:?}"));
     let (seeded, _) = scanned(p, "a.rs", "/// The invariant: x.\n#[bstd::test(without(Crashes))]\nfn t(cx: &Cx, io: Io) {}\n");
-    expect(seeded[0].level == "simulated", &format!("a `#[bstd::test]` is simulated: {seeded:?}"));
+    expect(seeded.first().is_some_and(|it| it.level == "simulated"), &format!("a `#[bstd::test]` is simulated: {seeded:?}"));
     let (proved, _) =
         scanned(p, "a.rs", "/// The refinement (proved: proofs/A.lean): the map is the model.\nfn t() {}\n");
     expect(
-        (proved[0].level.as_str(), proved[0].proof.as_str(), proved[0].statement.as_str())
-            == ("proved", "proofs/A.lean", "the map is the model."),
+        proved.first().map(|it| (it.level.as_str(), it.proof.as_str(), it.statement.as_str()))
+            == Some(("proved", "proofs/A.lean", "the map is the model.")),
         &format!("{proved:?}"),
     );
     let (bare, _) = scanned(p, "a.rs", "/// The invariant (proved): x.\nfn t() {}\n");
@@ -1087,8 +1113,9 @@ fn claims_selftest(p: &Patterns) {
         shape.iter().map(|(id, held, level)| (id.as_str(), *held, *level)).eq(want.iter().copied()),
         &format!("each way a claim is held: {shape:?}"),
     );
-    expect(claims[2].text == "Symmetric." && claims[2].evidence == ["`tests::mixes_either_way`"], &format!("{:?}", claims[2]));
-    expect(claims[1].evidence == ["the arena is warm"], &format!("a trusted attribute's reason: {:?}", claims[1]));
+    let [_, trusted, symmetric, ..] = claims.as_slice() else { fail(SCRIPT, "missing selftest claims") };
+    expect(symmetric.text == "Symmetric." && symmetric.evidence == ["`tests::mixes_either_way`"], &format!("{:?}", symmetric));
+    expect(trusted.evidence == ["the arena is warm"], &format!("a trusted attribute's reason: {:?}", trusted));
     let (_, named) = scan_claims(p, "crates/a/src/x.rs", "#[test]\nfn t() {}\nfn helper() {}\n");
     expect(named == ["t"], &format!("a test by its attribute: {named:?}"));
     let (_, oracles) = scan_claims(p, "crates/a/src/tests.rs", "fn mixes_either_way() {}\n");
@@ -1100,9 +1127,9 @@ fn claims_selftest(p: &Patterns) {
     let mut found = Found { entries: vec![], controls: BTreeMap::new(), claims, tests };
     leveled(&mut found, &theorems);
     let levels: Vec<&str> = found.claims.iter().map(|c| c.level.as_str()).collect();
-    expect(levels[2] == "simulated" && levels[3] == "proved" && levels[6] == "none", &format!("levels from pointers: {levels:?}"));
+    expect(levels.get(2).copied() == Some("simulated") && levels.get(3).copied() == Some("proved") && levels.get(6).copied() == Some("none"), &format!("levels from pointers: {levels:?}"));
     let alone = claim_problems(&found, &theorems, None);
-    expect(alone.len() == 1 && alone[0].contains("`tests::gone`"), &format!("a pointer that names nothing: {alone:?}"));
+    expect(alone.len() == 1 && alone.first().is_some_and(|problem| problem.contains("`tests::gone`")), &format!("a pointer that names nothing: {alone:?}"));
     let ledger = format!("# Invariants\n\n{}", claims_listing(&found));
     expect(ledger.contains("| a | 2 | 2 | 1 | 1 | 0 | 1 | 0 | 1 |"), &ledger);
     let held = |text: &str| base_ledger(p, text);
@@ -1110,14 +1137,14 @@ fn claims_selftest(p: &Patterns) {
     let same = claim_problems(&found, &theorems, held(&ledger));
     expect(same.len() == 1, &format!("the same claims hold against their own ledger: {same:?}"));
     let mut down = found.claims.clone();
-    down[3].level = "tested".to_owned();
+    down.get_mut(3).unwrap_or_else(|| fail(SCRIPT, "missing fourth selftest claim")).level = "tested".to_owned();
     let lowered = Found { entries: vec![], controls: BTreeMap::new(), claims: down, tests: BTreeMap::new() };
     expect(
         claim_problems(&lowered, &theorems, held(&ledger)).iter().any(|it| it.contains("a::mix::mix#4's level went down")),
         "a level going down is refused",
     );
     let mut more = found.claims.clone();
-    let mut extra = more[5].clone();
+    let mut extra = more.get(5).unwrap_or_else(|| fail(SCRIPT, "missing sixth selftest claim")).clone();
     extra.n = 8;
     more.push(extra);
     let grown = Found { entries: vec![], controls: BTreeMap::new(), claims: more, tests: BTreeMap::new() };
@@ -1139,15 +1166,17 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Patterns;
 
     /// Every pattern compiles with the regex features the lock builds (a `(?i)` needs
     /// `unicode-case`), so a missing feature fails `blaze test`, not the script's first run.

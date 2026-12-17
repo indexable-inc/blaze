@@ -5,11 +5,11 @@
 //! reclaim promises is one-sided (a grace may pass later than it could, never earlier), so these
 //! check it with asserts and the race check rather than a sequential model.
 
-use std::{ptr, sync::Arc};
+use std::{mem::ManuallyDrop, sync::Arc};
 
 use blaze_check::{cell::UnsafeCell, hint, model, sync::lot::Mutex, thread};
 
-use super::{Grace, Horizon, LOCAL, Limbo, blocks, enter};
+use super::{Grace, Horizon, LOCAL, Limbo, blocks, enter, joined};
 use crate::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 /// A value behind a shared pointer: readers read `n` in their tasks, its drop writes it.
@@ -18,19 +18,20 @@ struct Node {
     drops: Arc<AtomicUsize>,
 }
 
-// SAFETY: `n` is reached only through `with` and `get_mut`, each an access the model tracks. It
-// runs every thread on one OS thread, so no two accesses overlap, and one its clocks do not
-// order is reported as a race.
+// SAFETY: shared accesses only read the tracked cell. Only Drop, with
+// exclusive access, writes it. The shared drop counter is atomic.
 unsafe impl Sync for Node {}
 
 impl Node {
-    fn new(n: u64, drops: &Arc<AtomicUsize>) -> *mut Node {
-        Box::into_raw(Box::new(Node { n: UnsafeCell::new(n), drops: Arc::clone(drops) }))
+    // A failed join or writer panic must leave published nodes alive. Only
+    // transfer ownership into a protected limbo or after joining the reader.
+    fn new(n: u64, drops: &Arc<AtomicUsize>) -> ManuallyDrop<Arc<Node>> {
+        ManuallyDrop::new(Arc::new(Node { n: UnsafeCell::new(n), drops: Arc::clone(drops) }))
     }
 
     fn n(&self) -> u64 {
-        // SAFETY: a `u64` of a live node: the caller loaded it in a task begun before any grace
-        // that covers it.
+        // SAFETY: with supplies the initialized cell's aligned pointer for this
+        // callback. The shared borrow excludes Drop, its only writer.
         self.n.with(|n| unsafe { *n })
     }
 }
@@ -45,28 +46,29 @@ impl Drop for Node {
 /// One task of this thread, reading what `shared` points to.
 fn read(shared: &AtomicPtr<Node>) -> u64 {
     let guard = enter();
-    // SAFETY: what `shared` names is freed only through a limbo, after a grace started once it
-    // was unlinked, and this task holds `guard` until it is done reading.
+    // SAFETY: acquire sees a published Arc::as_ptr. The current owner lives
+    // through join and the retired owner waits for this guard's grace.
     let n = unsafe { &*shared.load(Ordering::Acquire) }.n();
     drop(guard);
     n
 }
 
 /// Links `new` in place of what `shared` points to and retires the old one.
-fn unlink(shared: &AtomicPtr<Node>, new: *mut Node, limbo: &mut Limbo) {
-    let old = shared.swap(new, Ordering::AcqRel);
-    // SAFETY: the swap unlinked `old`, a `Box::into_raw` of `Node::new`; the limbo owns it now.
-    limbo.retire(unsafe { Box::from_raw(old) });
+fn unlink(shared: &AtomicPtr<Node>, old: ManuallyDrop<Arc<Node>>, new: &Arc<Node>, limbo: &mut Limbo) {
+    let previous = shared.swap(Arc::as_ptr(new).cast_mut(), Ordering::AcqRel);
+    assert_eq!(previous, Arc::as_ptr(&old).cast_mut());
+    limbo.hold(Grace::start(), ManuallyDrop::into_inner(old));
 }
 
 /// The writer's side after its reader ended: the grace has passed, the unlinked node was freed
 /// once, and the linked one is freed here.
-fn settle(shared: &AtomicPtr<Node>, mut limbo: Limbo, drops: &AtomicUsize) {
+fn settle(linked: ManuallyDrop<Arc<Node>>, limbo: ManuallyDrop<Limbo>, drops: &AtomicUsize) {
+    let linked = ManuallyDrop::into_inner(linked);
+    let mut limbo = ManuallyDrop::into_inner(limbo);
     limbo.collect();
     assert!(limbo.is_empty(), "a grace outlived every task");
     assert_eq!(drops.load(Ordering::Relaxed), 1, "the unlinked node was freed once");
-    // SAFETY: the reader has ended; the node still linked is owned here.
-    drop(unsafe { Box::from_raw(shared.load(Ordering::Acquire)) });
+    drop(linked);
     assert_eq!(drops.load(Ordering::Relaxed), 2);
 }
 
@@ -76,17 +78,19 @@ fn settle(shared: &AtomicPtr<Node>, mut limbo: Limbo, drops: &AtomicUsize) {
 fn model_a_value_outlives_the_task_that_read_it() {
     model(|| {
         let drops = Arc::new(AtomicUsize::new(0));
-        let shared = Arc::new(AtomicPtr::new(Node::new(1, &drops)));
+        let old = Node::new(1, &drops);
+        let shared = Arc::new(AtomicPtr::new(Arc::as_ptr(&old).cast_mut()));
         let reader = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || read(&shared))
         };
-        let mut limbo = Limbo::new();
-        unlink(&shared, Node::new(2, &drops), &mut limbo);
+        let mut limbo = ManuallyDrop::new(Limbo::new());
+        let linked = Node::new(2, &drops);
+        unlink(&shared, old, &linked, &mut limbo);
         limbo.collect();
-        let n = reader.join().unwrap();
+        let n = joined(reader.join());
         assert!(n == 1 || n == 2, "a reader read {n}");
-        settle(&shared, limbo, &drops);
+        settle(linked, limbo, &drops);
     });
 }
 
@@ -96,7 +100,8 @@ fn model_a_value_outlives_the_task_that_read_it() {
 fn model_a_readers_next_task_keeps_its_last_one_ordered() {
     model(|| {
         let drops = Arc::new(AtomicUsize::new(0));
-        let shared = Arc::new(AtomicPtr::new(Node::new(1, &drops)));
+        let old = Node::new(1, &drops);
+        let shared = Arc::new(AtomicPtr::new(Arc::as_ptr(&old).cast_mut()));
         let reader = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
@@ -105,12 +110,13 @@ fn model_a_readers_next_task_keeps_its_last_one_ordered() {
                 n
             })
         };
-        let mut limbo = Limbo::new();
-        unlink(&shared, Node::new(2, &drops), &mut limbo);
+        let mut limbo = ManuallyDrop::new(Limbo::new());
+        let linked = Node::new(2, &drops);
+        unlink(&shared, old, &linked, &mut limbo);
         limbo.collect();
-        let n = reader.join().unwrap();
+        let n = joined(reader.join());
         assert!(n == 1 || n == 2, "a reader read {n}");
-        settle(&shared, limbo, &drops);
+        settle(linked, limbo, &drops);
     });
 }
 
@@ -122,9 +128,12 @@ fn meet(entered: Arc<AtomicU32>) -> impl FnOnce() -> usize + Send + 'static {
         while entered.load(Ordering::Acquire) < 2 {
             hint::spin_loop();
         }
-        let slot = LOCAL.with(|local| local.slot.get()).map(ptr::from_ref);
+        let slot = LOCAL.with(|local| local.slot.get());
         drop(guard);
-        slot.expect("a thread in a task has a slot").addr()
+        let Some(slot) = slot else {
+            panic!("a thread in a task has a slot");
+        };
+        core::ptr::from_ref(slot).addr()
     }
 }
 
@@ -135,7 +144,7 @@ fn model_threads_in_tasks_at_once_hold_different_slots() {
         let entered = Arc::new(AtomicU32::new(0));
         let a = thread::spawn(meet(Arc::clone(&entered)));
         let b = thread::spawn(meet(Arc::clone(&entered)));
-        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        let (a, b) = (joined(a.join()), joined(b.join()));
         assert_ne!(a, b, "two threads in tasks at once share a slot");
         let taken = blocks()
             .flat_map(|block| &block.slots)
@@ -147,7 +156,7 @@ fn model_threads_in_tasks_at_once_hold_different_slots() {
 
 /// What the writers of tls_cache's tables share: values each retired under the table's lock,
 /// with the grace it started there.
-type Retired = Mutex<Vec<(Grace, Box<Node>)>>;
+type Retired = Mutex<Vec<(Grace, Arc<Node>)>>;
 
 /// T4's fix (v2-spinstuck.md): a writer takes its `Horizon` before it locks the limbo, so the
 /// scan of every slot is out from under the lock, and frees by it under the lock what another
@@ -163,8 +172,12 @@ type Retired = Mutex<Vec<(Grace, Box<Node>)>>;
 fn model_a_horizon_taken_before_a_lock_frees_nothing_retired_after_it() {
     model(|| {
         let drops = Arc::new(AtomicUsize::new(0));
-        let shared = Arc::new(AtomicPtr::new(Node::new(1, &drops)));
-        let retired: Arc<Retired> = Arc::new(Mutex::new(Vec::new()));
+        let old = Node::new(1, &drops);
+        let shared = Arc::new(AtomicPtr::new(Arc::as_ptr(&old).cast_mut()));
+        // Reserve the single entry before publication and keep the list
+        // alive even if the coordinator unwinds before the reader joins.
+        let retired: ManuallyDrop<Arc<Retired>> =
+            ManuallyDrop::new(Arc::new(Mutex::new(Vec::with_capacity(1))));
         let reader = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || read(&shared))
@@ -173,23 +186,61 @@ fn model_a_horizon_taken_before_a_lock_frees_nothing_retired_after_it() {
             let (shared, retired, drops) =
                 (Arc::clone(&shared), Arc::clone(&retired), Arc::clone(&drops));
             thread::spawn(move || {
-                let old = shared.swap(Node::new(2, &drops), Ordering::AcqRel);
+                let linked = Node::new(2, &drops);
+                let previous = shared.swap(Arc::as_ptr(&linked).cast_mut(), Ordering::AcqRel);
+                assert_eq!(previous, Arc::as_ptr(&old).cast_mut());
                 let mut retired = retired.lock();
-                // SAFETY: the swap unlinked `old`, a `Box::into_raw` of `Node::new`; the list owns
-                // it now.
-                retired.push((Grace::start(), unsafe { Box::from_raw(old) }));
+                retired.push((Grace::start(), ManuallyDrop::into_inner(old)));
+                linked
             })
         };
         let horizon = Horizon::now();
         retired.lock().retain(|&(grace, _)| !horizon.passed(grace));
-        let n = reader.join().unwrap();
+        let n = joined(reader.join());
         assert!(n == 1 || n == 2, "a reader read {n}");
-        unlinker.join().unwrap();
+        let linked = ManuallyDrop::into_inner(joined(unlinker.join()));
+        let retired = ManuallyDrop::into_inner(retired);
         // Every task has ended: what is left is freed, and so is the node still linked.
         retired.lock().clear();
         assert_eq!(drops.load(Ordering::Relaxed), 1, "the unlinked node was freed once");
-        // SAFETY: the reader has ended; the node still linked is owned here.
-        drop(unsafe { Box::from_raw(shared.load(Ordering::Acquire)) });
+        drop(linked);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
     });
+}
+
+#[test]
+fn model_guards_survive_both_tls_drop_orders() {
+    struct Last(core::cell::Cell<Option<super::Guard>>);
+
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let Some(outer) = self.0.take() else { return };
+            let grace = Grace::start();
+            let inner = enter();
+            assert!(core::ptr::eq(inner.slot, outer.slot));
+            drop(outer);
+            // SAFETY: suspend the only task and resume immediately on the same thread.
+            let Some(word) = (unsafe { super::park() }) else { panic!("late task is active") };
+            assert!(!super::in_task());
+            assert!(!grace.passed());
+            // SAFETY: the unique word has not been consumed and the thread is idle.
+            unsafe { super::unpark(word) };
+            drop(inner);
+            assert!(grace.passed());
+            assert!(super::pinned(super::in_task));
+        }
+    }
+
+    blaze_check::thread_local! {
+        static LAST: Last = const { Last(core::cell::Cell::new(None)) };
+    }
+    for register_first in [true, false] {
+        model(move || {
+            if register_first {
+                LAST.with(|_| ());
+            }
+            let guard = enter();
+            LAST.with(|last| last.0.set(Some(guard)));
+        });
+    }
 }

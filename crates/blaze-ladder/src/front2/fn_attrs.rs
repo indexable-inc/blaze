@@ -103,12 +103,12 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
 
     loop {
         let at_end = i == bytes.len();
-        let at_comma = !at_end && !in_str && paren == 0 && bytes[i] == b',';
+        let at_comma = !in_str && paren == 0 && bytes.get(i) == Some(&b',');
         if at_end || at_comma {
             if in_str || paren != 0 {
                 return CostContract::INVALID;
             }
-            let clause = inner[start..i].trim();
+            let Some(clause) = inner.get(start..i).map(str::trim) else { return CostContract::INVALID };
             if clause.is_empty() {
                 // Allow a single trailing comma after at least one valid clause, refuse empty middle clauses.
                 if at_end && any_clause {
@@ -118,8 +118,10 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
             }
             any_clause = true;
             if let Some(eq) = find_top_level_eq(clause) {
-                let key = clause[..eq].trim();
-                let val = clause[eq + 1..].trim();
+                let (Some(key), Some(val)) = (clause.get(..eq), clause.get(eq + 1..)) else {
+                    return CostContract::INVALID;
+                };
+                let (key, val) = (key.trim(), val.trim());
                 match key {
                     "time" => {
                         if time.is_some() {
@@ -198,7 +200,7 @@ pub fn parse_fn_cost(args: &str) -> CostContract {
             start = i;
             continue;
         }
-        let b = bytes[i];
+        let Some(&b) = bytes.get(i) else { return CostContract::INVALID };
         if in_str {
             if escaped {
                 escaped = false;
@@ -294,13 +296,13 @@ fn find_top_level_eq(s: &str) -> Option<usize> {
 /// Whether `s` is a single Rust double-quoted string literal with non-whitespace content.
 fn is_nonempty_quoted_str(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'"' {
+    if bytes.first() != Some(&b'"') {
         return false;
     }
     let mut i = 1usize;
     let mut has_non_ws = false;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&b) = bytes.get(i) {
+        match b {
             b'\\' => {
                 i += 1;
                 if i >= bytes.len() {

@@ -1,27 +1,7 @@
-use core::ops::{Deref, DerefMut};
-
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
 // Keep the allocator lifetime covariant and the teardown callback out of caller signatures.
-type Cleanup<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
-
-pub(crate) struct Guarded<'a, T> {
-    inner: Cleanup<'a, T>,
-}
-
-impl<'a, T> Deref for Guarded<'a, T> {
-    type Target = (T, Alloc<'a>);
-
-    fn deref(&self) -> &Self::Target {
-        Deref::deref(&self.inner)
-    }
-}
-
-impl<'a, T> DerefMut for Guarded<'a, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        DerefMut::deref_mut(&mut self.inner)
-    }
-}
+pub(crate) type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
 
 pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
@@ -30,5 +10,6 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    Guarded { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))) }
+    let release_fn: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    LinearGuard::new((value, alloc), release_fn)
 }

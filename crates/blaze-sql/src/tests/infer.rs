@@ -1,14 +1,12 @@
 //! Inference's typing rules, one test per rule (the accepted form with its exact description,
 //! the refused form with its error), and rendering's exact text and slots for both engines.
 
-extern crate std;
-
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use blaze_own::testing::TestHeap;
 use core::any::TypeId;
-use std::format;
-use std::string::String;
-use std::vec;
-use std::vec::Vec;
 
 use blaze_sim::{Config, Tape};
 
@@ -18,10 +16,9 @@ use crate::parse::parse;
 use crate::render::{RenderError, render};
 use crate::schema::{Column, Schema, Table};
 
-#[allow(dead_code, reason = "only its TypeId is used, as a column's Rust type")]
-struct PersonId;
-#[allow(dead_code, reason = "only its TypeId is used, as a column's Rust type")]
-struct OrderId;
+// Only the two distinct TypeIds are needed by the schema.
+enum PersonId {}
+enum OrderId {}
 
 const PERSON_ID: RustTy<'static> = RustTy { name: "PersonId", id: TypeId::of::<PersonId>() };
 const ORDER_ID: RustTy<'static> = RustTy { name: "OrderId", id: TypeId::of::<OrderId>() };
@@ -183,6 +180,39 @@ fn literals_are_their_storage_and_non_null() {
         TypeErrorKind::IntegerTooLarge { magnitude: 9223372036854775808 }
     ));
     says(&error, &["9223372036854775808"]);
+}
+
+#[test]
+fn minimum_integer_magnitude_counts_toward_inference_depth() {
+    use alloc::boxed::Box;
+    use crate::ast::{Expr, ExprKind, ResultColumn, Span, Statement, UnaryOp};
+    use crate::parse::MAX_DEPTH;
+
+    // Build the unary chain after parsing so inference sees even the over-limit tree.
+    let literal = Span { start: 7, end: 26 };
+    let tree = |height: u32| {
+        let mut statement = parse("select 9223372036854775808 as m", TestHeap).unwrap();
+        let Statement::Select(select) = &mut statement else {
+            panic!("expected select");
+        };
+        let Some(ResultColumn::Expr { expr, .. }) = select.columns.first_mut() else {
+            panic!("expected an integer expression");
+        };
+        let mut node = Expr { kind: ExprKind::Integer(i64::MIN.unsigned_abs()), span: literal };
+        for _ in 1..height {
+            node = Expr {
+                kind: ExprKind::Unary { op: UnaryOp::Neg, operand: Box::new_in(node, TestHeap) },
+                span: Span { start: 6, end: literal.end },
+            };
+        }
+        *expr = node;
+        statement
+    };
+    let d = infer(&SCHEMA, &tree(MAX_DEPTH), TestHeap).unwrap();
+    assert_eq!(rows(&d), [col("m", ty(Storage::Integer, I64, false))]);
+    let error = infer(&SCHEMA, &tree(MAX_DEPTH + 1), TestHeap).unwrap_err();
+    assert!(matches!(error.kind, TypeErrorKind::TooDeep { limit: MAX_DEPTH }));
+    assert_eq!(error.span, literal);
 }
 
 #[test]
@@ -367,6 +397,49 @@ fn person_id_and_order_id_do_not_compare() {
 }
 
 #[test]
+fn a_leading_literal_cannot_erase_a_comparison_newtype() {
+    for text in [
+        "select name from person where $p in (1, id)",
+        "select name from person where $p between 1 and id",
+        "select name from person where case $p when 1 then true when id then false end",
+    ] {
+        let d = describe(text);
+        assert_eq!(d.params[..], [scalar("p", ty(Storage::Integer, PERSON_ID, false))]);
+    }
+    let error = refuse(
+        "select p.name from person as p join orders as o on p.id = o.person \
+         where $x in (1, p.id, o.id)",
+    );
+    assert!(matches!(
+        error.kind,
+        TypeErrorKind::CompareTypes { left: "PersonId", right: "OrderId", .. }
+    ));
+}
+
+#[test]
+fn ambiguous_schema_names_do_not_depend_on_declaration_order() {
+    static COLUMNS: [Column<'static>; 2] = [
+        column("id", Storage::Integer, PERSON_ID, false, true),
+        column("ID", Storage::Integer, ORDER_ID, false, false),
+    ];
+    static TABLE: Table<'static> = Table { name: "t", columns: &COLUMNS };
+    static DUPLICATE: Schema<'static> = Schema { tables: &[&PERSON, &PERSON] };
+    static MIXED: Schema<'static> = Schema { tables: &[&TABLE] };
+    let statement = parse("select name from person", TestHeap).unwrap();
+    let error = infer(&DUPLICATE, &statement, TestHeap).unwrap_err();
+    assert!(matches!(error.kind, TypeErrorKind::TableTwice { name: "person" }));
+
+    for text in ["select id from t", "select t.id from t", "update t set id = 1"] {
+        let statement = parse(text, TestHeap).unwrap();
+        let error = infer(&MIXED, &statement, TestHeap).unwrap_err();
+        assert!(matches!(error.kind, TypeErrorKind::ColumnTwice { column: "id" }));
+    }
+    let quoted = parse(r#"select "ID" from t"#, TestHeap).unwrap();
+    let d = infer(&MIXED, &quoted, TestHeap).unwrap();
+    assert_eq!(rows(&d), [col("ID", ty(Storage::Integer, ORDER_ID, false))]);
+}
+
+#[test]
 fn is_is_non_null_and_its_parameter_nullable() {
     let d = describe("select city is $c as m, name is not $n as k from person");
     assert_eq!(
@@ -488,7 +561,15 @@ fn cast_gives_its_type_and_a_parameter_takes_it() {
 }
 
 #[test]
-fn only_a_boolean_or_a_parameter_casts_to_boolean() {
+fn typed_null_takes_the_nullable_boolean_type_on_both_engines() {
+    let text = "select cast(null as boolean) as b";
+    assert_eq!(rows(&describe(text)), [col("b", ty(Storage::Boolean, BOOL, true))]);
+    assert_eq!(text_of(text, Backend::Sqlite, &[]).0, r#"select cast(null as integer) as "b""#);
+    assert_eq!(text_of(text, Backend::Postgres, &[]).0, r#"select cast(null as boolean) as "b""#);
+}
+
+#[test]
+fn a_number_cannot_cast_to_boolean() {
     let error = refuse("select cast(age as boolean) as b from person");
     assert!(matches!(
         error.kind,
@@ -966,6 +1047,10 @@ fn a_list_parameter_is_a_placeholder_per_entry_or_an_array() {
 #[test]
 fn a_list_parameter_is_used_once_on_sqlite_and_its_lengths_match() {
     let text = "select name from person where id in $ids or id in $ids";
+    assert!(matches!(
+        rendered(text, Backend::Sqlite, &[0]),
+        Err(RenderError::ListUsedTwice { .. })
+    ));
     let error = rendered(text, Backend::Sqlite, &[2]).unwrap_err();
     assert!(matches!(&error, RenderError::ListUsedTwice { param, .. } if param.as_str() == "ids"));
     assert!(format!("{error}").contains("$ids"));
@@ -977,6 +1062,24 @@ fn a_list_parameter_is_used_once_on_sqlite_and_its_lengths_match() {
     assert_eq!(slots, [Slot::Array { param: 0 }]);
     let error = rendered(text, Backend::Sqlite, &[]).unwrap_err();
     assert!(matches!(error, RenderError::ListLens { expected: 1, found: 0 }));
+}
+
+#[test]
+fn a_shared_name_prefix_keeps_independent_list_lengths_and_numbers() {
+    let text = "select name from person where id in $ids and age > $id and id in $ids2 and age < $id";
+    let (_, slots) = text_of(text, Backend::Sqlite, &[0, 2]);
+    assert_eq!(
+        slots,
+        [
+            Slot::Scalar { param: 1 },
+            Slot::ListItem { param: 2, index: 0 },
+            Slot::ListItem { param: 2, index: 1 },
+        ]
+    );
+    assert!(matches!(
+        rendered(text, Backend::Sqlite, &[]),
+        Err(RenderError::ListLens { expected: 2, found: 0 })
+    ));
 }
 
 #[test]
@@ -995,19 +1098,99 @@ fn is_is_null_safe_equality_on_both_engines() {
 }
 
 #[test]
+fn zero_divisors_give_null_without_duplicating_bindings() {
+    let text = "select age / $n as d, age % $n as m from person";
+    let (postgres, slots) = text_of(text, Backend::Postgres, &[]);
+    assert_eq!(
+        postgres,
+        r#"select "age" / nullif($1, 0) as "d", "age" % nullif($1, 0) as "m" from "person""#
+    );
+    assert_eq!(slots, [Slot::Scalar { param: 0 }]);
+    assert_eq!(
+        text_of(text, Backend::Sqlite, &[]).0,
+        r#"select "age" / ?1 as "d", "age" % ?1 as "m" from "person""#
+    );
+}
+
+#[test]
+fn postgres_text_blob_round_trip_preserves_literal_backslashes() {
+    let text = r"select cast(cast('\x41' as blob) as text) as t";
+    assert_eq!(
+        text_of(text, Backend::Postgres, &[]).0,
+        r#"select cast(pg_catalog.convert_from(pg_catalog.convert_to(cast(E'\\x41' as text), 'UTF8'), 'UTF8') as text) as "t""#
+    );
+    assert_eq!(
+        text_of(text, Backend::Sqlite, &[]).0,
+        r#"select cast(cast('\x41' as blob) as text) as "t""#
+    );
+}
+
+#[test]
+fn postgres_integer_casts_truncate_and_return_bigint() {
+    let text = "select cast(1.9 as integer) as n, cast(true as integer) as b";
+    assert_eq!(
+        text_of(text, Backend::Postgres, &[]).0,
+        r#"select cast(pg_catalog.trunc(1.9::double precision) as bigint) as "n", cast(cast(true as integer) as bigint) as "b""#
+    );
+    assert_eq!(
+        text_of(text, Backend::Sqlite, &[]).0,
+        r#"select cast(1.9 as integer) as "n", cast((1 = 1) as integer) as "b""#
+    );
+}
+
+#[test]
 fn literals_are_written_as_each_engine_reads_them() {
     let text =
         "select 1 as i, 1.5 as r, 'a''b' as t, x'0aff' as b, true as y, -9223372036854775808 as m";
     let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
     assert_eq!(
         sqlite,
-        r#"select 1 as "i", 1.5 as "r", 'a''b' as "t", x'0aff' as "b", true as "y", -9223372036854775808 as "m""#
+        r#"select 1 as "i", 1.5 as "r", 'a''b' as "t", x'0aff' as "b", (1 = 1) as "y", -9223372036854775808 as "m""#
     );
     let (postgres, _) = text_of(text, Backend::Postgres, &[]);
     assert_eq!(
         postgres,
-        r#"select 1::bigint as "i", 1.5::double precision as "r", 'a''b' as "t", '\x0aff'::bytea as "b", true as "y", (-9223372036854775808)::bigint as "m""#
+        r#"select 1::bigint as "i", 1.5::double precision as "r", 'a''b' as "t", E'\\x0aff'::bytea as "b", true as "y", (-9223372036854775808)::bigint as "m""#
     );
+}
+
+#[test]
+fn backslashes_cannot_change_where_a_literal_ends() {
+    let text = r"select 'é\''; -- $$\' as t";
+    let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
+    assert_eq!(sqlite, r#"select 'é\''; -- $$\' as "t""#);
+    let (postgres, _) = text_of(text, Backend::Postgres, &[]);
+    assert_eq!(postgres, r#"select E'é\\''; -- $$\\' as "t""#);
+}
+
+#[test]
+fn sqlite_false_cannot_resolve_to_a_column_in_a_delete() {
+    let columns = [column("false", Storage::Boolean, BOOL, false, false)];
+    let table = Table { name: "flags", columns: &columns };
+    let tables = [&table];
+    let schema = Schema { tables: &tables };
+    let checked = crate::check(&schema, "delete from flags where false", TestHeap).unwrap();
+    let out = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
+    assert_eq!(out.text.as_slice(), br#"delete from "flags" where (1 = 0)"#);
+}
+
+#[test]
+fn engines_must_preserve_the_entire_identifier() {
+    for (name, backend) in [
+        ("a\0b", Backend::Sqlite),
+        ("a\0b", Backend::Postgres),
+        ("01234567890123456789012345678901234567890123456789012345678901é", Backend::Postgres),
+    ] {
+        let columns = [column(name, Storage::Integer, I64, false, false)];
+        let table = Table { name: "items", columns: &columns };
+        let mut ddl = String::new();
+        assert!(crate::ddl::create_table(&table, backend, &mut ddl).is_err());
+        assert!(ddl.is_empty());
+        let tables = [&table];
+        let schema = Schema { tables: &tables };
+        let checked = crate::check(&schema, "select * from items", TestHeap).unwrap();
+        assert!(render(&checked, backend, &[], TestHeap).is_err());
+    }
 }
 
 #[test]
@@ -1066,7 +1249,7 @@ fn every_result_column_is_written_with_its_name() {
     );
     assert_eq!(
         sqlite,
-        r#"insert into "person" ("name", "age", "active") values (?1, 1, true) returning "id" as "id""#
+        r#"insert into "person" ("name", "age", "active") values (?1, 1, (1 = 1)) returning "id" as "id""#
     );
     assert_eq!(slots, [Slot::Scalar { param: 0 }]);
 }
@@ -1124,7 +1307,7 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
         }
         at += 1 + digits.len();
     }
-    if next - 1 != slots.len() as u64 {
+    if u64::try_from(slots.len()) != Ok(next - 1) {
         return false;
     }
     (0..8).all(|param| {
@@ -1132,10 +1315,10 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
             .iter()
             .filter_map(|slot| match slot {
                 Slot::ListItem { param: p, index } if *p == param => Some(*index),
-                _ => None,
+                Slot::ListItem { .. } | Slot::Scalar { .. } | Slot::Array { .. } => None,
             })
             .collect();
-        indices.iter().copied().eq(0..indices.len() as u32)
+        indices.iter().enumerate().all(|(i, &index)| u32::try_from(i) == Ok(index))
     })
 }
 
@@ -1167,7 +1350,10 @@ fn numbered_in_order_for_any_lists(tape: &Tape) {
             .count()
     };
     match backend {
-        Backend::Sqlite => assert_eq!((items(0), items(2)), (a as usize, b as usize)),
+        Backend::Sqlite => {
+            assert_eq!(u32::try_from(items(0)), Ok(a));
+            assert_eq!(u32::try_from(items(2)), Ok(b));
+        }
         Backend::Postgres => assert_eq!(out.slots.len(), 3),
     }
 }
@@ -1189,6 +1375,7 @@ fn the_oracle_catches_a_skipped_placeholder() {
 // Stack.
 
 /// How many operands the long chains of [`statements_at_the_bound`] have.
+#[cfg(target_thread_local)]
 const LONG_CHAIN: usize = 20_000;
 
 /// Statements whose one expression is exactly [`crate::parse::MAX_DEPTH`] deep, each typing,
@@ -1196,9 +1383,10 @@ const LONG_CHAIN: usize = 20_000;
 /// chain), nested parentheses around `-`, a `not` run over a boolean column, and `case` inside
 /// `case`. Then two flat chains of [`LONG_CHAIN`] operands, 2 deep however long: `long-and`
 /// (comparisons `and`-ed in a `where`) and `long-sum` (additions over an integer column), so
-/// the table shows a chain's length costs no stack.
+/// the stack budget also covers long flat chains.
+#[cfg(target_thread_local)]
 fn statements_at_the_bound() -> [(&'static str, String); 6] {
-    let depth = crate::parse::MAX_DEPTH as usize - 1;
+    let depth = usize::try_from(crate::parse::MAX_DEPTH).unwrap() - 1;
     let mut cases = String::from("active");
     let mut sums = String::from("age");
     for _ in 0..depth {
@@ -1224,48 +1412,25 @@ fn statements_at_the_bound() -> [(&'static str, String); 6] {
     ]
 }
 
+#[cfg(target_thread_local)]
 /// The invariant: checking (parse and inference) and rendering for each engine a statement at
 /// [`crate::parse::MAX_DEPTH`] each use at most [`crate::parse::STACK_MOST`] bytes of stack, as
-/// `tests::stack` measures from the recursive functions' `touch` calls. It runs on a 32 MiB
-/// thread so a wrong bound fails this test, naming each measurement over it, instead of
-/// aborting the process. Prints `name phase bytes bytes_per_level` per measurement.
+/// measured on the current test thread.
 #[test]
 fn inferring_and_rendering_at_the_bound_use_at_most_the_stack_bound() {
-    use crate::parse::{MAX_DEPTH, STACK_MOST};
     use crate::tests::stack;
-    let worker = std::thread::Builder::new()
-        .name(String::from("stack-measure-infer"))
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| -> Result<Vec<String>, String> {
-            let mut over = Vec::new();
-            let mut record = |name: &str, phase: &str, bytes: usize| {
-                let per_level = bytes / MAX_DEPTH as usize;
-                std::eprintln!("{name} {phase} {bytes} {per_level}");
-                if bytes > STACK_MOST {
-                    over.push(format!("{name} {phase}: {bytes} bytes, over {STACK_MOST}"));
-                }
-            };
-            for (name, text) in statements_at_the_bound() {
-                let (checked, bytes) = stack::used(|| crate::check(&SCHEMA, &text, TestHeap));
-                record(name, "check", bytes);
-                let checked =
-                    checked.map_err(|error| format!("{name}: `{text}` did not check: {error}"))?;
-                for (backend, phase) in
-                    [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")]
-                {
-                    let (out, bytes) = stack::used(|| render(&checked, backend, &[], TestHeap));
-                    record(name, phase, bytes);
-                    out.map_err(|error| {
-                        format!("{name}: `{text}` did not render for {backend:?}: {error}")
-                    })?;
-                }
-            }
-            Ok(over)
+    let mut failures = Vec::new();
+    for (name, text) in statements_at_the_bound() {
+        let checked = stack::measure(&mut failures, name, "check", || {
+            crate::check(&SCHEMA, &text, TestHeap)
         })
-        .unwrap_or_else(|error| panic!("the measuring thread did not start: {error}"));
-    match worker.join() {
-        Ok(Ok(over)) => assert!(over.is_empty(), "over STACK_MOST: {}", over.join("; ")),
-        Ok(Err(why)) => panic!("{why}"),
-        Err(_) => panic!("the measuring thread panicked"),
+        .unwrap_or_else(|error| panic!("{name}: `{text}` did not check: {error}"));
+        for (backend, phase) in
+            [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")]
+        {
+            stack::measure(&mut failures, name, phase, || render(&checked, backend, &[], TestHeap))
+                .unwrap_or_else(|error| panic!("{name}: did not render for {backend:?}: {error}"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }

@@ -25,6 +25,7 @@
 //! file then prints what the store holds.
 //! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
+use crate::test_assert::Must;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body};
@@ -199,7 +200,7 @@ fn walks_way<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, target: Lower
                     continue;
                 }
                 shown += 1;
-                let node = tc::Node::Expr(tc::ExprId(i as u32));
+                let node = tc::Node::Expr(tc::ExprId(u32::try_from(i).must("ExprId index")));
                 let at = v.expr_ranges.get(i).copied().unwrap_or_default();
                 print!("  expr #{i} {} at {}..{} (range shared by {}): `", tc::expr_form(x), at.start, at.end, tc::range_shared(&v, node));
                 if tc::sketch(&v, node, &|n| spell.get(n).ok(), &mut Stdout).is_err() {
@@ -220,26 +221,26 @@ fn walks_way<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, target: Lower
 #[test]
 fn core_from_prim_the_walks_way() {
     // The test's one allocator, as RF11's: a frame kept for the process, 32 GiB reserved.
-    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let edition = edition::PackageEdition::of_manifest("2024").must("2024 is an edition");
     let user = UserCrate { name: "probe", dir: "/probe/", root: "/probe/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let core = crates.iter().position(|c| c.name == "core").expect("the toolchain's `core`");
-    let std_ = crates.iter().position(|c| c.name == "std").expect("the toolchain's `std`");
+    let core = crates.iter().position(|c| c.name == "core").must("the toolchain's `core`");
+    let std_ = crates.iter().position(|c| c.name == "std").must("the toolchain's `std`");
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let imp = names
         .items(core)
         .map(|(k, _, _)| k)
         .find(|&k| names.item_text(k).is_some_and(|t| t.impl_header.is_some_and(|h| h.contains("ErrorKind") && !h.contains(" for ")) && t.text.contains("fn from_prim")))
-        .expect("core's `impl ErrorKind` with `from_prim`");
+        .must("core's `impl ErrorKind` with `from_prim`");
     // A free fn of core or std whose text calls `from_prim` (the first run found no
     // `decode_repr` holding it in std, 2026-11-18: the caller is looked for by the call).
     let calls = |k| names.item_text(k).is_some_and(|t| t.impl_header.is_none() && t.text.contains("fn ") && t.text.contains("from_prim("));
@@ -258,8 +259,8 @@ fn core_from_prim_the_walks_way() {
         store.pointers = Pointers::find(&front.index, front.resolver);
         let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
-        let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
-        let eq = front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)");
+        let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").must("`from_prim` filed as a member of `impl ErrorKind`");
+        let eq = front.index.lang("eq").must("core's `eq` lang item (`PartialEq`)");
         store.trace = Some(TraceAsk { trait_: Def(checker_of(eq).0), self_kind: Some(TyKind::Uint(UintTy::U32)), goals: GOALS, cands: CANDS });
         let clean = {
             let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
@@ -320,10 +321,10 @@ fn core_from_prim_the_walks_way() {
             None => {
                 println!("2 the caller's check did NOT file `from_prim`: the impl's head is made here by `Want::Impl`");
                 store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
-                front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`")
+                front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").must("`from_prim` filed as a member of `impl ErrorKind`")
             }
         };
-        let eq = front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)");
+        let eq = front.index.lang("eq").must("core's `eq` lang item (`PartialEq`)");
         store.trace = Some(TraceAsk { trait_: Def(checker_of(eq).0), self_kind: Some(TyKind::Uint(UintTy::U32)), goals: GOALS, cands: CANDS });
         let clean = {
             let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
@@ -381,10 +382,10 @@ fn core_from_prim_in_the_walks_program() {
     use blaze_ladder::program_texts::ProgramTexts;
     use blaze_ladder::run::{NewFront, OverflowChecks};
 
-    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).expect("the test's frame")));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::with_reserve(32 << 30, blaze_mem::tag::Tag::Infer).must("the test's frame")));
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let new = NewFront { package: "entry", edition: "blaze-2026.11", shelf: Some(&shelf), overflow: OverflowChecks::On };
@@ -396,12 +397,12 @@ fn core_from_prim_in_the_walks_program() {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     println!("3 the walk's program: {} crates", names.crates().len());
-    let core = crates.iter().position(|c| c.name == "core").expect("the toolchain's `core`");
+    let core = crates.iter().position(|c| c.name == "core").must("the toolchain's `core`");
     let imp = names
         .items(core)
         .map(|(k, _, _)| k)
         .find(|&k| names.item_text(k).is_some_and(|t| t.impl_header.is_some_and(|h| h.contains("ErrorKind") && !h.contains(" for ")) && t.text.contains("fn from_prim")))
-        .expect("core's `impl ErrorKind` with `from_prim`");
+        .must("core's `impl ErrorKind` with `from_prim`");
     let prepared = Prepares::new_in(blaze_own::testing::bump());
 
     // Every impl header of the program naming both `PartialEq` and `u32`, with its crate (a
@@ -435,8 +436,8 @@ fn core_from_prim_in_the_walks_program() {
         }
         let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
-        let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
-        let eq = front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)");
+        let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").must("`from_prim` filed as a member of `impl ErrorKind`");
+        let eq = front.index.lang("eq").must("core's `eq` lang item (`PartialEq`)");
         let eq_key = checker_of(eq);
         store.trace = Some(TraceAsk { trait_: Def(eq_key.0), self_kind: Some(TyKind::Uint(UintTy::U32)), goals: GOALS, cands: CANDS });
         let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };

@@ -12,11 +12,11 @@
 
 use blaze_drive::{Kind, Name};
 use blaze_ids::ContentId;
-use blaze_own::Vec;
 use bstd::mem::Frame;
 
 use super::CRATES_SHOWN;
 use crate::CliError;
+use crate::guarded::Scratch;
 
 /// The hex digits of a cause's name: its kind's byte, then its subject's 32.
 const NAME_DIGITS: usize = 66;
@@ -29,7 +29,7 @@ pub(crate) fn words<'b>(on: Name, label: Option<(&str, bool)>, held: &'b Frame) 
     let (label, macro_side) = label.unwrap_or(("", false));
     let suffix = if macro_side { " (macro side)" } else { "" };
     let mut words = bstd::mem::String::with_capacity_in(NAME_DIGITS + 1 + label.len() + suffix.len(), held);
-    for byte in core::iter::once(on.kind as u8).chain(on.subject.0) {
+    for byte in core::iter::once(on.kind.wire_byte()).chain(on.subject.0) {
         let [high, low] = blaze_hex::byte(byte);
         words.push(char::from(high));
         words.push(char::from(low));
@@ -74,9 +74,9 @@ pub(crate) struct Group<'f> {
     /// The task whose chain of waits ends here: it failed on its own, or was not filed.
     pub(crate) cause: Name,
     /// The waiting crates, by name, each once.
-    pub(crate) crates: Vec<&'f str, &'f Frame>,
+    pub(crate) crates: Scratch<'f, &'f str>,
     /// The files of the waiting items, each once, in index order.
-    pub(crate) files: Vec<u32, &'f Frame>,
+    pub(crate) files: Scratch<'f, u32>,
     /// The waiting tasks of an item in a file.
     pub(crate) items: u32,
     /// Every waiting task.
@@ -86,13 +86,14 @@ pub(crate) struct Group<'f> {
 /// The waits grouped by the cause their chain ends at, in cause order. A task waiting twice (two
 /// configurations of one name) counts once. A ring of waits is a typed refusal (rule 3): no
 /// cause can be named.
-pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame) -> Result<Vec<Group<'f>, &'f Frame>, CliError> {
+pub(crate) fn groups<'f>(waits: &mut blaze_own::cap::Vec<Wait<'f>>, frame: &'f Frame) -> Result<Scratch<'f, Group<'f>>, CliError> {
     waits.sort_unstable();
-    waits.dedup_by(|a, b| a.name == b.name);
-    let waits: &Vec<Wait<'f>, &'f Frame> = waits;
-    let on_of = |name: Name| waits.binary_search_by(|w| w.name.cmp(&name)).ok().map(|at| waits[at].on);
+    crate::guarded::dedup_sorted_by_key(waits, |wait| wait.name);
+    let waits = waits.as_slice();
+    let on_of = |name: Name| waits.binary_search_by(|w| w.name.cmp(&name)).ok().and_then(|at| waits.get(at)).map(|wait| wait.on);
     // (cause, the wait's index): each chain followed to its end, at most a step a wait.
-    let mut caused: Vec<(Name, usize), &Frame> = Vec::with_capacity_in(waits.len(), frame);
+    let alloc = blaze_own::Alloc::of(frame);
+    let mut caused = with alloc = alloc { Scratch::with_capacity(waits.len()) };
     for (at, wait) in waits.iter().enumerate() {
         let mut cause = wait.on;
         let mut steps = 0usize;
@@ -103,24 +104,23 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
             }
             cause = next;
         }
-        caused.push((cause, at));
+        with alloc = alloc { caused.push((cause, at)); }
     }
     caused.sort_unstable();
-    let mut out: Vec<Group<'f>, &Frame> = Vec::new_in(frame);
-    let mut at = 0usize;
-    while at < caused.len() {
-        let cause = caused[at].0;
-        let end = caused[at..].iter().position(|(c, _)| *c != cause).map_or(caused.len(), |n| at + n);
-        let mut crates: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
-        let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
+    let mut out = with alloc = alloc { Scratch::new() };
+    for group in crate::adjacent_runs(caused.as_slice(), |a, b| a.0 == b.0) {
+        let Some(&(cause, _)) = group.first() else { continue };
+        let tasks = u32::try_from(group.len()).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
+        let mut crates = with alloc = alloc { Scratch::with_capacity(group.len()) };
+        let mut files = with alloc = alloc { Scratch::with_capacity(group.len()) };
         let mut items = 0u32;
-        for &(_, i) in caused[at..end].iter() {
-            let wait = waits[i];
+        for &(_, i) in group {
+            let wait = waits.get(i).ok_or(CliError::Text { what: "waited task index outside the recorded waits" })?;
             if !wait.label.is_empty() {
-                crates.push(wait.label);
+                with alloc = alloc { crates.push(wait.label); }
             }
             if let Some(file) = wait.file {
-                files.push(file);
+                with alloc = alloc { files.push(file); }
                 items += 1;
             }
         }
@@ -128,9 +128,7 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
         crates.dedup();
         files.sort_unstable();
         files.dedup();
-        let tasks = u32::try_from(end - at).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
-        out.push(Group { cause, crates, files, items, tasks });
-        at = end;
+        with alloc = alloc { out.push(Group { cause, crates, files, items, tasks }); }
     }
     Ok(out)
 }
@@ -143,7 +141,7 @@ pub(crate) fn line<'f>(group: &Group<'_>, frame: &'f Frame) -> Result<bstd::mem:
     let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
     let mut words = bstd::mem::String::new_in(frame);
     let n = group.crates.len();
-    for (count, one, many) in [(n, "crate", "crates"), (group.files.len(), "file", "files"), (group.items as usize, "item", "items")] {
+    for (count, one, many) in [(n, "crate", "crates"), (group.files.len(), "file", "files"), (bstd::int::idx(group.items), "item", "items")] {
         if count == 0 {
             continue;
         }
@@ -152,7 +150,7 @@ pub(crate) fn line<'f>(group: &Group<'_>, frame: &'f Frame) -> Result<bstd::mem:
         }
         core::fmt::write(&mut words, format_args!("{count} {}", plural(count, one, many))).map_err(text)?;
     }
-    let tasks = plural(group.tasks as usize, "task", "tasks");
+    let tasks = plural(bstd::int::idx(group.tasks), "task", "tasks");
     if words.is_empty() {
         // No crate or item among them: the tasks alone.
         core::fmt::write(&mut words, format_args!("{} {tasks} not checked because of it", group.tasks)).map_err(text)?;
@@ -178,7 +176,7 @@ mod tests {
     #[test]
     fn every_waited_kind_round_trips_with_a_nonuniform_digest() {
         let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame");
-        let subject = ContentId(core::array::from_fn(|i| (i * 7) as u8));
+        let subject = ContentId(core::array::from_fn(|i| u8::try_from(i * 7).expect("digest byte")));
         for kind in Kind::ALL {
             let cause = Name::new(kind, subject);
             for (label, expected) in [(None, ""), (Some(("a", false)), "a"), (Some(("a", true)), "a (macro side)")] {
@@ -204,7 +202,8 @@ mod tests {
         }
         let scope = |n: u8| Name::new(Kind::CrateScope, ContentId([n; 32]));
         let body = |n: u8| Name::new(Kind::BodyCheck, ContentId([n; 32]));
-        let mut waits = blaze_own::Vec::new_in(&frame);
+        let alloc = frame.arena().alloc();
+        let mut waits = with alloc = alloc { crate::guarded::Scratch::new() };
         for wait in [
             Wait { name: scope(1), on: root, label: "b", file: None },
             Wait { name: scope(2), on: root, label: "a", file: None },
@@ -213,7 +212,7 @@ mod tests {
             Wait { name: body(4), on: scope(1), label: "", file: Some(4) },
             Wait { name: body(5), on: scope(2), label: "", file: Some(5) },
         ] {
-            waits.push(wait);
+            with alloc = alloc { waits.push(wait); }
         }
         let all = groups(&mut waits, &frame).expect("no ring");
         assert_eq!(all.len(), 1, "{all:?}");

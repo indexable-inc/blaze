@@ -35,7 +35,10 @@
 //! request that entered it (blaze-engine pages.rs `Root::serial`, the `causes` section), so a
 //! fresh build's root is another by construction.
 
-use super::*;
+use super::{
+    BUDGET, CliError, Io, Limits, Path, Phases, SHELF_CFG, SimWorld, TASK_FRAME, View, engine_check, graph,
+    install_shelf, print, stdout, write,
+};
 
 use super::engine_check_tests::{engine_opts, opts, profile};
 use crate::engine_answer::StoredKeys;
@@ -1531,7 +1534,7 @@ impl crate::engine_scripts::ScriptRunner for ToggleFailScriptRunner {
             return crate::scripts::PooledScript {
                 did: Ok(crate::scripts::Ran::Failed {
                     what: "simulated build script failure",
-                    words: blaze_own::Vec::new_in(std::alloc::Global),
+                    words: std::vec::Vec::new(),
                     hole: false,
                 }),
                 used: 0,

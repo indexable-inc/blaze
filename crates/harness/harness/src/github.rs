@@ -13,12 +13,11 @@
 //! in the same query, so a card costs one `gh` run however many jobs run.
 //!
 //! Every item, check and ref is held in the allocator [`H`] handed in (the daemon's heap); the caches keep them so.
-use crate::err::{self, bail};
+use crate::err::{self, Error};
 use crate::json::{self, J};
 use crate::proto::{self, H, List, Str, Value};
 use crate::sync::Mutex;
 use blaze_data::value;
-use blaze_own::CollectIn;
 use harness_proto::peek::{BODY_MAX, CHECKS_MAX, GhCheckState, GhCi, GhKind, GhState, REFS_MAX, STEPS_MAX};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -32,7 +31,7 @@ pub const TTL_FAILED: f64 = 15.0;
 /// The most `gh` may take before it is killed and every ref it held fails, naming the wait.
 pub const GH_WAIT: Duration = Duration::from_secs(15);
 /// The most of `gh`'s output read (a hundred refs' answers fit many times over).
-const OUT_MAX: usize = 8 << 20;
+const OUT_MAX: u64 = 8 << 20;
 
 /// The peek types in [`H`].
 pub type GhRef = harness_proto::peek::GhRef<H>;
@@ -59,17 +58,17 @@ pub struct Alias {
 /// (a repo not `owner/name`), each with its error.
 #[must_use]
 pub fn query(refs: &[GhRef]) -> (String, Vec<Option<Alias>>, Vec<(usize, String)>) {
-    let mut repos: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();
-    let mut aliases = Vec::with_capacity(refs.len());
+    let mut repos: BTreeMap<(&str, &str), (usize, Vec<String>)> = BTreeMap::new();
+    let mut aliases = Vec::with_capacity(refs.len().min(1024));
     let mut bad = Vec::new();
     for (j, r) in refs.iter().enumerate() {
-        let Some(_) = owner_name(&r.repo) else {
+        let Some(repo) = owner_name(&r.repo) else {
             bad.push((j, format!("{}#{}: not a GitHub repository (owner/name)", r.repo, r.n)));
             aliases.push(None);
             continue;
         };
         let next = repos.len();
-        let (k, fields) = repos.entry(r.repo.as_str()).or_insert_with(|| (next, Vec::new()));
+        let (k, fields) = repos.entry(repo).or_insert_with(|| (next, Vec::new()));
         let (field, frag) = match r.kind {
             GhKind::Pr => ("pullRequest", "Pr"),
             GhKind::Issue => ("issue", "Is"),
@@ -77,11 +76,10 @@ pub fn query(refs: &[GhRef]) -> (String, Vec<Option<Alias>>, Vec<(usize, String)
         fields.push(format!("i{j}: {field}(number: {}) {{ ...{frag} }}", r.n));
         aliases.push(Some(Alias { repo: format!("r{k}"), item: format!("i{j}") }));
     }
-    let mut by_k: Vec<(&usize, &str, &Vec<String>)> = repos.iter().map(|(repo, (k, f))| (k, *repo, f)).collect();
-    by_k.sort_by_key(|(k, ..)| **k);
+    let mut by_k: Vec<_> = repos.into_iter().collect();
+    by_k.sort_by_key(|(_, (k, _))| *k);
     let mut doc = String::from("query {\n");
-    for (k, repo, fields) in by_k {
-        let (o, n) = owner_name(repo).expect("checked above");
+    for ((o, n), (k, fields)) in by_k {
         doc.push_str(&format!("  r{k}: repository(owner: \"{o}\", name: \"{n}\") {{\n"));
         for f in fields {
             doc.push_str(&format!("    {f}\n"));
@@ -122,15 +120,15 @@ pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)],
             if let Some((_, why)) = bad.iter().find(|(b, _)| *b == j) {
                 return GhItem::failed(r, proto::text(why, a));
             }
-            let Some(at) = &aliases[j] else { return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a)) };
+            let Some(Some(at)) = aliases.get(j) else { return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a)) };
             let node = ans.k("data").k(&at.repo).k(&at.item);
             if let Some(n) = node.get().filter(|v| v.as_map().is_some()) {
                 return item(r, n, a);
             }
             let said = errors
                 .iter()
-                .find(|(p, _)| p.len() >= 2 && p[0] == at.repo && p[1] == at.item)
-                .or_else(|| errors.iter().find(|(p, _)| p.len() == 1 && p[0] == at.repo))
+                .find(|(p, _)| p.first() == Some(&at.repo) && p.get(1) == Some(&at.item))
+                .or_else(|| errors.iter().find(|(p, _)| p.len() == 1 && p.first() == Some(&at.repo)))
                 .or_else(|| errors.iter().find(|(p, _)| p.is_empty()))
                 // No data at all: the query itself was refused (its error's path names no ref, e.g. a fragment).
                 .or_else(|| ans.k("data").is_null().then(|| errors.first()).flatten())
@@ -157,13 +155,13 @@ fn item(r: &GhRef, n: &Value, a: H) -> GhItem {
         (GhKind::Issue, Some("OPEN")) => Some(GhState::Open),
         (GhKind::Issue, Some("CLOSED")) if j.k("stateReason").is("NOT_PLANNED") => Some(GhState::NotPlanned),
         (GhKind::Issue, Some("CLOSED")) => Some(GhState::Closed),
-        _ => None,
+        (GhKind::Pr | GhKind::Issue, Some(_) | None) => None,
     };
     let ci = match j.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("state").str() {
         Some("SUCCESS") => Some(GhCi::Success),
         Some("FAILURE" | "ERROR") => Some(GhCi::Failure),
         Some("PENDING" | "EXPECTED") => Some(GhCi::Pending),
-        _ => None,
+        Some(_) | None => None,
     };
     let mut it = GhItem::of(r, a);
     it.state = state;
@@ -189,7 +187,7 @@ fn cut(s: &str, max: usize) -> &str {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s.get(..end).unwrap_or_default()
 }
 
 /// Answers by ref, each with when (the injected clock's seconds) it was fetched.
@@ -228,7 +226,7 @@ fn now() -> f64 {
 /// [`REFS_MAX`] refs, naming how many. Each item in `a`.
 pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
     if refs.len() > REFS_MAX {
-        bail!("github_status: {} refs asked, at most {REFS_MAX} a request", refs.len());
+        return Err(Error::msg(format!("github_status: {} refs asked, at most {REFS_MAX} a request", refs.len())));
     }
     let t = now();
     let mut out: Vec<Option<GhItem>> = {
@@ -244,11 +242,11 @@ pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
             *o = got.next();
         }
     }
-    Ok(out
-        .into_iter()
-        .zip(refs)
-        .map(|(o, r)| o.unwrap_or_else(|| GhItem::failed(r, proto::text(&format!("{}#{}: not answered", r.repo, r.n), a))))
-        .collect_in(a))
+    let mut items = List::try_with_capacity_in(refs.len(), a)?;
+    items.extend(out.into_iter().zip(refs).map(|(o, r)| {
+        o.unwrap_or_else(|| GhItem::failed(r, proto::text(&format!("{}#{}: not answered", r.repo, r.n), a)))
+    }));
+    Ok(items)
 }
 
 /// `refs` asked of GitHub through `gh`; a failure of the run itself fails each ref, naming it and why. Each item in `a`.
@@ -269,7 +267,7 @@ fn fetch(refs: &[GhRef], a: H) -> Vec<GhItem> {
     // gh prints GitHub's answer on stdout even when it holds errors (and then exits 1): read that first.
     match json::read_bytes(&run.stdout, a) {
         Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => parse(refs, &aliases, &bad, &v, a),
-        _ => {
+        Ok(_) | Err(_) => {
             let err = String::from_utf8_lossy(&run.stderr);
             let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
             fail_all(&format!("gh api graphql failed (exit {}): {line}", run.code.map_or("signal".to_owned(), |c| c.to_string())))
@@ -310,7 +308,8 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
     }
     let contexts = pr.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("contexts");
     let s = |n: J<'_>, k: &str| proto::text(n.k(k).str().unwrap_or_default(), a);
-    let checks: List<GhCheck> = contexts
+    let mut checks = List::new_in(a);
+    checks.extend(contexts
         .k("nodes")
         .items()
         .take(CHECKS_MAX)
@@ -319,9 +318,9 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                 let state = match (n.k("status").str()?, n.k("conclusion").str()) {
                     ("COMPLETED", Some("SUCCESS")) => GhCheckState::Passed,
                     ("COMPLETED", Some("NEUTRAL" | "SKIPPED" | "STALE")) => GhCheckState::Skipped,
-                    ("COMPLETED", _) => GhCheckState::Failed,
-                    ("IN_PROGRESS", _) => GhCheckState::Running,
-                    _ => GhCheckState::Queued,
+                    ("COMPLETED", Some(_) | None) => GhCheckState::Failed,
+                    ("IN_PROGRESS", Some(_) | None) => GhCheckState::Running,
+                    (_, Some(_) | None) => GhCheckState::Queued,
                 };
                 let step = (state == GhCheckState::Running)
                     .then(|| n.k("steps").k("nodes").items().find(|st| st.k("status").is("IN_PROGRESS")).map(|st| s(st, "name")))
@@ -355,9 +354,8 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                 })
             }
             _ => None,
-        })
-        .collect_in(a);
-    let total = contexts.k("totalCount").u64().unwrap_or(0).max(checks.len() as u64);
+        }));
+    let total = contexts.k("totalCount").u64().unwrap_or(0).max(u64::try_from(checks.len()).unwrap_or(u64::MAX));
     GhChecks { checks, total, ..GhChecks::of(r, a) }
 }
 
@@ -365,7 +363,9 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
 #[must_use]
 pub fn unix(s: &str) -> i64 {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !s.ends_with('Z') {
+    if b.len() < 20 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':') || b.get(16) != Some(&b':') || !s.ends_with('Z')
+    {
         return 0;
     }
     let num = |r: core::ops::Range<usize>| s.get(r).and_then(|t| t.parse::<i64>().ok());
@@ -389,10 +389,10 @@ static CHECKS: Mutex<BTreeMap<GhRef, (f64, GhChecks)>> = Mutex::new(BTreeMap::ne
 /// fetch was handed).
 pub fn checks(r: &GhRef, a: H) -> GhChecks {
     let t = now();
-    if let Some((at, c)) = CHECKS.lock().get(r)
-        && t - at < CHECKS_TTL
-    {
-        return c.clone();
+    if let Some((at, c)) = CHECKS.lock().get(r) {
+        if t - at < CHECKS_TTL {
+            return c.clone();
+        }
     }
     let got = fetch_checks(r, a);
     let mut kept = CHECKS.lock();
@@ -415,7 +415,7 @@ fn fetch_checks(r: &GhRef, a: H) -> GhChecks {
     };
     match json::read_bytes(&run.stdout, a) {
         Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => parse_checks(r, &v, a),
-        _ => {
+        Ok(_) | Err(_) => {
             let err = String::from_utf8_lossy(&run.stderr);
             let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
             let code = run.code.map_or("signal".to_owned(), |c| c.to_string());
@@ -434,43 +434,62 @@ pub struct Ran {
 /// Run `cmd` with `input` on its stdin, reading at most [`OUT_MAX`] of each output, killed at `wait`: its outputs and
 /// exit, or an error naming `what` (not installed, could not start, killed at the deadline).
 pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -> Result<Ran, String> {
-    let mut child = cmd
+    use std::os::unix::process::CommandExt;
+    let exec = crate::daemon::PTY_EXEC.lock();
+    let child = cmd
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("{what}: not installed") } else { format!("{what}: {e}") })?;
-    let mut stdin = child.stdin.take().expect("piped");
+    drop(exec);
+    let mut child = crate::daemon::WatchedChild(Box::new(child));
+    let mut stdin = child.0.stdin.take().ok_or_else(|| format!("{what}: no stdin pipe"))?;
+    let stdout = child.0.stdout.take().ok_or_else(|| format!("{what}: no stdout pipe"))?;
+    let stderr = child.0.stderr.take().ok_or_else(|| format!("{what}: no stderr pipe"))?;
     let input = input.to_vec(); // alloc: the request body, handed to the writer thread
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let read = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
+    let writer = std::thread::Builder::new().spawn(move || stdin.write_all(&input))
+        .map_err(|e| format!("{what}: starting stdin writer: {e}"))?;
+    let read = |r: Box<dyn Read + Send>, stream: &str| {
+        std::thread::Builder::new().spawn(move || {
             let mut buf = Vec::new(); // alloc: the child's output, returned
-            if let Some(r) = r {
-                let _ = r.take(OUT_MAX as u64).read_to_end(&mut buf);
-            }
-            buf
-        })
+            r.take(OUT_MAX).read_to_end(&mut buf).map(|_| buf)
+        }).map_err(|e| format!("{what}: starting {stream} reader: {e}"))
     };
-    let out = read(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let deadline = Instant::now() + wait;
+    let out = read(Box::new(stdout), "stdout")?;
+    let err = read(Box::new(stderr), "stderr")?;
+    let deadline = Instant::now().checked_add(wait).ok_or_else(|| format!("{what}: deadline overflow"))?;
     let code = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s.code(),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{what}: no answer in {}s, killed", wait.as_secs()));
+        // A helper can exit while a descendant holds its pipes. Keep the leader unreaped
+        // until all three threads finish so the group number stays reserved through timeout.
+        if writer.is_finished() && out.is_finished() && err.is_finished() {
+            match child.0.try_wait() {
+                Ok(Some(s)) => break s.code(),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("{what}: {e}")),
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{what}: {e}")),
         }
+        if Instant::now() >= deadline {
+            if let Err(e) = crate::daemon::SignalTarget::Group(child.0.id()).send(libc::SIGKILL) {
+                return Err(format!("{what}: deadline exceeded, stopping helper group: {e}"));
+            }
+            return Err(format!("{what}: no answer in {}s, killed", wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let _ = writer.join();
-    Ok(Ran { stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default(), code })
+    if let Err(e) = writer.join().map_err(|p| format!("{what}: stdin writer panicked: {}", err::panic_text(&*p)))? {
+        // A child can exit with a diagnostic before consuming all of its input.
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(format!("{what}: writing stdin: {e}"));
+        }
+    }
+    let stdout = out.join().map_err(|p| format!("{what}: stdout reader panicked: {}", err::panic_text(&*p)))?
+        .map_err(|e| format!("{what}: reading stdout: {e}"))?;
+    let stderr = err.join().map_err(|p| format!("{what}: stderr reader panicked: {}", err::panic_text(&*p)))?
+        .map_err(|e| format!("{what}: reading stderr: {e}"))?;
+    Ok(Ran { stdout, stderr, code })
 }
 
 #[cfg(test)]
@@ -548,9 +567,9 @@ mod tests {
     /// Each check run and status as a check (GitHub's shape, from a real answer), a running job's step the one in
     /// progress; a pull request the answer lacks is its error, by name; an issue or a bad repository is never asked.
     #[test]
-    fn checks_one_by_one() {
+    fn checks_one_by_one() -> Result<(), String> {
         let r = pr("indexable-inc/blaze", 1872);
-        let doc = checks_query(&r).expect("a pull request");
+        let doc = checks_query(&r)?;
         assert!(doc.contains("repository(owner: \"indexable-inc\", name: \"blaze\") { pullRequest(number: 1872)"));
         assert!(doc.contains(&format!("contexts(first: {CHECKS_MAX})")) && doc.contains(&format!("steps(first: {STEPS_MAX})")));
         assert!(checks_query(&issue("o/a", 1)).is_err());
@@ -572,15 +591,16 @@ mod tests {
             ]}}}}]}}}}});
         let c = parse_checks(&r, &answer, a());
         assert_eq!((c.total, c.checks.len(), c.error.as_str()), (60, 5, ""));
-        let run = &c.checks[0];
+        let [run, queued, _, _, status] = c.checks.as_slice() else { return Err("expected five checks".to_owned()) };
         assert_eq!((run.state, run.step.as_str(), run.workflow.as_str()), (GhCheckState::Running, "Perform CodeQL Analysis", "CodeQL"));
         assert_eq!((run.started, run.completed), (1_794_010_534, 0));
         let states: Vec<GhCheckState> = c.checks.iter().map(|c| c.state).collect();
         assert_eq!(states, [GhCheckState::Running, GhCheckState::Queued, GhCheckState::Failed, GhCheckState::Skipped, GhCheckState::Running]);
-        assert_eq!((c.checks[1].step.as_str(), c.checks[4].name.as_str(), c.checks[4].started), ("", "ci/ext", 60));
+        assert_eq!((queued.step.as_str(), status.name.as_str(), status.started), ("", "ci/ext", 60));
         assert!(c.unfinished());
         let gone = parse_checks(&r, &value!(in a(); {"data": {"repository": {"pullRequest": null}}, "errors": [{"message": "Could not resolve"}]}), a());
         assert_eq!(gone.error.as_str(), "indexable-inc/blaze#1872: Could not resolve");
+        Ok(())
     }
 
     /// GitHub's times as Unix seconds; anything else is 0.

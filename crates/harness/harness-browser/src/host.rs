@@ -1,6 +1,5 @@
 //! The host's state, owned by CEF's UI thread (the main thread): every view, every socket connection, the app's port,
-//! the DevTools id table, the configuration. Other threads reach it only through a [`Poster`] (a command on a channel
-//! plus one CEF task that drains it), so nothing here is shared.
+//! the DevTools id table, the configuration. A [`Poster`] hands each command to a single CEF task.
 //!
 //! The one re-entrancy rule: CEF calls back synchronously (creating a browser asks for its view rect and screen info,
 //! closing one may run `OnBeforeClose`, a DevTools message may be answered before the send returns), so no CEF call is
@@ -9,30 +8,28 @@
 //!
 //! The one piece of global state is the thread-local [`HOST`]: CEF's tasks and handlers (`CefTask::Execute`, every
 //! client handler, Core Location's delegate, MapKit's completion block) are called with no user pointer, so a callback
-//! on the UI thread reaches the host only through it. Nothing else is static: the configuration, the command channel
-//! and the stopping flag are the host's fields and the [`Poster`]'s.
+//! on the UI thread reaches the host only through it.
 //!
 //! Errors are typed ([`HostError`], [`PaintError`]); their text is made once, at the wire (an `Error` message, a CDP
 //! error reply, a close reason), in the host's allocator.
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::RwLock;
+use std::sync::mpsc::Sender;
 
 use blaze_data::{Map, Value};
 use blaze_json::{Duplicates, Limits, WriteOptions};
-use blaze_own::{Arc, BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_own::{Arc, BTreeMap, BTreeSet, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use cef::*;
 use harness_mach::{SendError, SendRight, Source};
 use harness_proto::browser::{AppDown, KernelDown, KernelUp, ViewInfo};
-use harness_proto::cbor;
+use harness_proto::{OwnedVec, cbor, frame};
 use objc2_metal::MTLTexture;
 
 use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
 use crate::disk::StdDisk;
-use crate::extensions::Lossy;
-use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS};
+use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, Slot, Tex};
 use crate::slots::{After, LatchError};
 use crate::ui::Origin;
 use crate::{handlers, kernel, manage};
@@ -45,6 +42,14 @@ pub type Text = blaze_own::String<Al>;
 
 /// A view's size when the opener names none, in points.
 pub const DEFAULT_SIZE: [u32; 2] = [1280, 800];
+const MAX_VIEWS: usize = 128;
+// Bound metadata retained by queued opens and copied into view lists.
+pub(crate) const MAX_OPEN_BYTES: usize = 256 * 1024;
+/// Bound page titles copied into view lists on every `on_title_change`.
+pub(crate) const MAX_TITLE_BYTES: usize = 16 * 1024;
+/// Supported device scale factor range for offscreen viewports.
+const MIN_SCALE: f32 = 0.25;
+const MAX_SCALE: f32 = 8.0;
 /// The scale a view renders at until the app says where it draws it (`AppUp::Resize`): CSS pixels, as headless
 /// Chromium screenshots them.
 pub const DEFAULT_SCALE: f32 = 1.0;
@@ -62,10 +67,10 @@ const JSON: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPE
 /// What the host was started with (main reads it from the environment; the process handler carries it to
 /// [`start`]).
 pub struct Config {
-    /// `HARNESS_HOME`, exactly as the daemon passed it (the Mach service name is derived from these bytes).
-    pub home: Vec<u8, Al>,
+    /// Mach service name derived from the exact bytes of `HARNESS_HOME`.
+    pub service: Text,
     /// `$HARNESS_HOME/browser`.
-    pub dir: Vec<u8, Al>,
+    pub dir: harness_proto::frame::Bytes<Al>,
     /// `HARNESS_DAEMON_PID`.
     pub daemon_pid: i32,
     pub alloc: Al,
@@ -76,8 +81,8 @@ pub struct Config {
 /// What other threads (and CEF callbacks that must not act in place) ask of the UI thread.
 pub enum Cmd {
     /// A socket client said hello: its frames go to `tx`.
-    Connected { conn: u64, tx: Sender<Vec<u8, Al>> },
-    Kernel { conn: u64, msg: KernelUp<Al> },
+    Connected { conn: u64, tx: Arc<kernel::Replies, Al> },
+    Kernel { conn: u64, msg: KernelUp<Al>, done: Sender<()> },
     /// A socket client is gone.
     Dropped { conn: u64, why: Text },
     /// A page asked for a new window (window.open, target=_blank): open it as a view of its own.
@@ -89,38 +94,38 @@ pub enum Cmd {
     Quit { why: Text },
 }
 
-struct Shared {
-    tx: Sender<Cmd>,
-    /// The message loop was told to stop: nothing more is posted.
-    stopping: AtomicBool,
-}
-
 /// The one way into the UI thread from elsewhere: a clone goes to each thread that posts (the accept and connection
 /// threads, the daemon watch, location's wait).
 #[derive(Clone)]
-pub struct Poster(Arc<Shared, Al>);
+pub struct Poster(Arc<RwLock<bool>, Al>);
 
 impl Poster {
-    fn new(tx: Sender<Cmd>, alloc: Al) -> Self {
-        Self(Arc::new_in(Shared { tx, stopping: AtomicBool::new(false) }, alloc))
+    fn new(alloc: Al) -> Self {
+        Self(Arc::new_in(RwLock::new(false), alloc))
     }
 
     /// Ask the UI thread to run `cmd`. False once the host is stopping (the caller's thread should end).
     pub fn post(&self, cmd: Cmd) -> bool {
-        if self.0.stopping.load(Ordering::Acquire) {
+        // Keep CEF loaded through post_task *and* the local task's final Release.
+        // Teardown takes the write lock before calling cef_shutdown on the UI thread.
+        let Ok(stopped) = self.0.read() else { return false };
+        if *stopped {
             return false;
         }
-        if self.0.tx.send(cmd).is_err() {
-            return false;
-        }
-        // One drain task per command, so every command has the task that runs it.
-        let mut task = handlers::drain_task();
+        // A rejected task drops its command and any dispatch acknowledgment with it.
+        let mut task = handlers::drain_task(cmd, *Arc::allocator(&self.0));
         post_task(ThreadId::UI, Some(&mut task)) == 1
+    }
+
+    /// Exclude new posters and wait for in-flight CEF calls to release their tasks.
+    fn stop_posting(&self) -> bool {
+        let mut stopped = self.0.write().unwrap_or_else(|poison| poison.into_inner());
+        !core::mem::replace(&mut *stopped, true)
     }
 
     /// Stop the message loop (once).
     pub fn stop_loop(&self, why: &str) {
-        if !self.0.stopping.swap(true, Ordering::AcqRel) {
+        if self.stop_posting() {
             eprintln!("harness-browser: stopping: {why}");
             quit_message_loop();
         }
@@ -128,13 +133,8 @@ impl Poster {
 }
 
 /// Run one queued command (the drain task, on the UI thread), outside the host's borrow.
-pub fn drain() {
-    let next = with("draining the command queue", |h| match h.rx.try_recv() {
-        Ok(cmd) => Some(cmd),
-        // Each command posts its own task; one finding the queue empty ran after teardown took the host.
-        Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-    });
-    if let Some(Some(cmd)) = next {
+pub fn drain(cmd: Cmd) {
+    if with("dispatching a command", |_| ()).is_some() {
         handle(cmd);
     }
 }
@@ -159,7 +159,11 @@ pub enum HostError {
     NoBrowser { view: u64 },
     NoBrowserHost { view: u64 },
     UiView { conn: u64, act: &'static str, view: u64, url: Text },
-    EmptySize { w: u32, h: u32, url: Text },
+    InvalidSize { w: u32, h: u32, url: Text },
+    TooManyViews,
+    OpenTooLong,
+    InvalidUrl,
+    TooManyWaiters { view: u64 },
     /// A UI view's url has no origin it can be held to (ui.rs's words; its error borrows the url).
     UiUrl { shown: Text },
     Quitting { why: Text, url: Text },
@@ -176,7 +180,7 @@ pub enum HostError {
     CdpNone { conn: u64, view: u64 },
     NotAttached { conn: u64, view: u64 },
     Outgoing(OutgoingError),
-    EmptyResize { view: u64, w: u32, h: u32, scale: f32 },
+    InvalidResize { view: u64, w: u32, h: u32, scale: f32 },
     Latch { view: u64, error: LatchError },
     NotUi { view: u64, url: Text },
     PostNotJson { view: u64, url: Text, error: blaze_json::Error },
@@ -200,7 +204,11 @@ impl Show for HostError {
                 .str(" (")
                 .str(url)
                 .str("): it is a UI view, the app's own page"),
-            Self::EmptySize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is empty"),
+            Self::InvalidSize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is outside the texture size range"),
+            Self::TooManyViews => out.str("the host already has ").int(MAX_VIEWS).str(" open views"),
+            Self::OpenTooLong => out.str("view URL and owner exceed ").int(MAX_OPEN_BYTES).str(" bytes"),
+            Self::InvalidUrl => out.str("view URL contains a NUL byte"),
+            Self::TooManyWaiters { view } => out.str("128 requests already await view ").int(*view),
             Self::UiUrl { shown } => out.str(shown),
             Self::Quitting { why, url } => out.str("the host is quitting (").str(why).str("): no view opens for ").str(url),
             Self::OpenNotRunning { url } => out.str("opening ").str(url).str(": the host is not running"),
@@ -216,8 +224,8 @@ impl Show for HostError {
             Self::CdpNone { conn, view } => out.str("connection ").int(*conn).str(" sent a CDP message to view ").int(*view).str(", which does not exist"),
             Self::NotAttached { conn, view } => out.str("connection ").int(*conn).str(" is not attached to view ").int(*view).str(" (send attach first)"),
             Self::Outgoing(e) => out.show(e),
-            Self::EmptyResize { view, w, h, scale } => {
-                out.str("the app resized view ").int(*view).str(" to ").int(*w).str("x").int(*h).str(" points at scale ").float(*scale).str(": empty")
+            Self::InvalidResize { view, w, h, scale } => {
+                out.str("the app resized view ").int(*view).str(" to ").int(*w).str("x").int(*h).str(" points at scale ").float(*scale).str(": invalid texture size")
             }
             Self::Latch { view, error } => out.str("view ").int(*view).str(": ").show(error),
             Self::NotUi { view, url } => out.str("the app posted to view ").int(*view).str(" (").str(url).str("), which is not a UI view"),
@@ -248,6 +256,8 @@ impl Show for ToAppError {
 pub enum PaintError {
     Format { view: u64, format: Text },
     NoSurface { view: u64 },
+    NoRing { view: u64 },
+    BadSlot { view: u64, slot: u8 },
     Gpu { view: u64, doing: &'static str, error: GpuError },
     Port { view: u64, error: harness_mach::Error },
     Ring { view: u64, generation: u32, w: u32, h: u32, error: ToAppError },
@@ -258,7 +268,9 @@ impl Show for PaintError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::Format { view, format } => out.str("view ").int(*view).str(" painted in ").str(format).str("; the ring takes only BGRA_8888"),
-            Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried no IOSurface"),
+            Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried a null or oversized IOSurface"),
+            Self::NoRing { view } => out.str("view ").int(*view).str(" has no ring for its frame"),
+            Self::BadSlot { view, slot } => out.str("view ").int(*view).str(" has no ring slot ").int(*slot),
             Self::Gpu { view, doing, error } => out.str("view ").int(*view).str("'s ").str(doing).str(": ").show(error),
             Self::Port { view, error } => out.str("view ").int(*view).str("'s ring surfaces as ports: ").show(error),
             Self::Ring { view, generation, w, h, error } => out
@@ -299,7 +311,8 @@ pub enum StartError {
     CheckIn { service: Text, error: harness_mach::Error },
     Source { service: Text, error: harness_mach::Error },
     Watch(crate::parent::WatchError),
-    Borrowed,
+    Borrowed(core::cell::BorrowMutError),
+    MissingHost,
 }
 
 impl Show for StartError {
@@ -310,16 +323,13 @@ impl Show for StartError {
             Self::CheckIn { service, error } => out.str("checking in the Mach service ").str(service).str(": ").show(error),
             Self::Source { service, error } => out.str("draining the Mach service ").str(service).str(": ").show(error),
             Self::Watch(e) => out.show(e),
-            Self::Borrowed => out.str("the host was borrowed during start"),
+            Self::Borrowed(error) => out.str("the host was borrowed during start: ").put_display(error),
+            Self::MissingHost => out.str("the host disappeared during start"),
         };
     }
 }
 
 // ---------------------------------------------------------------- the state
-
-struct Conn {
-    tx: Sender<Vec<u8, Al>>,
-}
 
 /// Who waits for a view's `Opened`.
 #[derive(Clone, Copy)]
@@ -339,7 +349,7 @@ pub struct Page {
     keep: bool,
     /// The connections its CDP events go to.
     attached: BTreeSet<u64, Al>,
-    waiters: Vec<Waiter, Al>,
+    waiters: OwnedVec<Waiter, Al>,
     watched: bool,
     frames: Frames,
     /// Why it is closing, once something closed it.
@@ -361,14 +371,14 @@ struct UiPage {
 pub const BINDING: &str = "harnessPost";
 
 pub struct Host {
-    config: Config,
+    dir: harness_proto::frame::Bytes<Al>,
     alloc: Al,
     poster: Poster,
-    /// The other end of the poster's channel: drained one command per drain task.
-    rx: Receiver<Cmd>,
     gpu: Gpu,
-    conns: BTreeMap<u64, Conn, Al>,
+    // A rejected Dropped task must not keep a writer thread or connection permit alive.
+    conns: BTreeMap<u64, blaze_own::arc::Weak<kernel::Replies, Al>, Al>,
     pages: BTreeMap<u64, Page, Al>,
+    queued_popups: usize,
     next_view: u64,
     cdp: CdpIds<Al>,
     app: Option<SendRight>,
@@ -381,6 +391,8 @@ pub struct Host {
     pub searches: BTreeMap<(u64, u64), objc2::rc::Retained<objc2::runtime::AnyObject>, Al>,
     /// The manage window, if open (was manage.rs's `OPEN` thread-local).
     pub manage: Option<manage::Open>,
+    // Last to drop, after the views, Mach source and connections.
+    _socket: kernel::SocketGuard,
 }
 
 thread_local! {
@@ -407,7 +419,7 @@ pub fn answer(conn: u64, msg: &KernelDown<Al>) {
 }
 
 /// A DevTools error reply to the client's `id`, keys in sorted order (serde_json's bytes).
-fn cdp_error(id: ClientId, message: &str, alloc: Al) -> Text {
+pub(crate) fn cdp_error(id: ClientId, message: &str, alloc: Al) -> Text {
     blaze_text::text_in(alloc, |out| out.str(r#"{"error":{"code":-32000,"message":"#).json_str(message).str(r#"},"id":"#).show(&id).str("}"))
 }
 
@@ -416,7 +428,7 @@ fn client_id(message: &str, alloc: Al) -> Option<ClientId> {
     match blaze_json::read_in(message.as_bytes(), JSON, alloc).ok()?.get("id")? {
         Value::Int(n) => Some(ClientId::Int(*n)),
         Value::Float(f) => Some(ClientId::Float(*f)),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
     }
 }
 
@@ -432,7 +444,7 @@ fn json_text(v: &Value<Al>, alloc: Al) -> Text {
 /// Send to the app. A dead port clears it (and posts [`Cmd::AppGone`] for the watches it had).
 fn send_app(app: &mut Option<SendRight>, poster: &Poster, msg: &AppDown<Al>, ports: &[&SendRight], alloc: Al) -> Result<(), ToAppError> {
     let Some(port) = app.as_ref() else { return Err(ToAppError::NoApp) };
-    let r = port.send(&cbor::encode(msg, alloc), ports, alloc.local());
+    let r = port.send(cbor::encode(msg, alloc).as_slice(), ports, alloc.local());
     if let Err(SendError::Dead) = r {
         *app = None;
         poster.post(Cmd::AppGone);
@@ -457,17 +469,26 @@ impl Host {
     }
 
     pub(crate) fn to_conn(&self, conn: u64, msg: &KernelDown<Al>) {
-        if let Some(c) = self.conns.get(&conn) {
-            // A connection whose writer ended is dropping; its Dropped command follows.
-            let _ = c.tx.send(kernel::frame(msg, self.alloc));
+        self.send_kernel(conn, msg, None);
+    }
+
+    fn send_kernel(&self, conn: u64, msg: &KernelDown<Al>, id: Option<ClientId>) {
+        if let Some(tx) = self.conns.get(&conn).and_then(|c| c.upgrade()) {
+            tx.send(kernel::frame(msg, id, self.alloc));
         }
     }
 
     fn to_all(&self, msg: &KernelDown<Al>) {
-        let f = kernel::frame(msg, self.alloc);
-        for c in self.conns.values() {
-            let _ = c.tx.send(f.clone_in(self.alloc));
+        let mut peers = self.conns.values().filter_map(|c| c.upgrade());
+        let Some(first) = peers.next() else { return };
+        let f = kernel::frame(msg, None, self.alloc);
+        for tx in peers {
+            tx.send(match &f {
+                Ok(bytes) => frame::Bytes::try_from_slice_in(bytes.as_slice(), self.alloc).map_err(frame::FrameError::Allocation),
+                Err(error) => Err(*error),
+            });
         }
+        first.send(f);
     }
 
     /// Send a message (no ports) to the app if one is linked; a failure other than "none linked" is reported.
@@ -487,15 +508,15 @@ impl Host {
 
     /// Every view's info, in view order. The proto's `ViewInfo` has no `try_clone_in`: `clone` copies in its own
     /// allocator (the report lists it).
-    fn views(&self) -> Vec<ViewInfo<Al>, Al> {
-        let mut out = Vec::with_capacity_in(self.pages.len(), self.alloc);
+    fn views(&self) -> OwnedVec<ViewInfo<Al>, Al> {
+        let mut out = OwnedVec::with_capacity_in(self.pages.len().min(MAX_VIEWS), self.alloc);
         out.extend(self.pages.values().map(|p| p.info.clone()));
         out
     }
 
     /// The views a socket client sees: all but the UI views, which are the app's alone.
-    fn kernel_views(&self) -> Vec<ViewInfo<Al>, Al> {
-        let mut out = Vec::new_in(self.alloc);
+    fn kernel_views(&self) -> OwnedVec<ViewInfo<Al>, Al> {
+        let mut out = OwnedVec::new_in(self.alloc);
         out.extend(self.pages.values().filter(|p| p.ui.is_none()).map(|p| p.info.clone()));
         out
     }
@@ -533,11 +554,17 @@ impl Host {
         p.browser.clone().ok_or(HostError::NoBrowser { view })
     }
 
-    /// The browser hosts of `views` (those that have one).
-    fn hosts_of(&self, views: &[u64]) -> Vec<BrowserHost, Al> {
-        let mut out = Vec::with_capacity_in(views.len(), self.alloc);
-        out.extend(views.iter().filter_map(|v| self.browser_host(*v).ok()));
-        out
+    /// Reset watches before changing frame rates outside the host borrow.
+    fn reset_watches(&mut self) -> OwnedVec<BrowserHost, Al> {
+        let mut hosts = OwnedVec::new_in(self.alloc);
+        for page in self.pages.values_mut() {
+            if page.watched {
+                page.watched = false;
+                page.frames.ring = None;
+                hosts.extend(page.browser.as_ref().and_then(|browser| browser.host()));
+            }
+        }
+        hosts
     }
 }
 
@@ -580,27 +607,27 @@ pub fn start(cfg: Config) {
         std::process::exit(1);
     }
     use std::io::Write;
-    println!("harness-browser ready pid={}", std::process::id());
-    let _ = std::io::stdout().flush();
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "harness-browser ready pid={}", std::process::id()).and_then(|()| stdout.flush()) {
+        eprintln!("harness-browser: reporting readiness: {error}");
+        std::process::exit(1);
+    }
 }
 
 fn try_start(config: Config) -> Result<(), StartError> {
-    let alloc = config.alloc;
+    let Config { service, dir, daemon_pid, alloc } = config;
     let gpu = Gpu::new().map_err(StartError::Gpu)?;
-    let listener = kernel::bind(&config.dir).map_err(StartError::Kernel)?;
-    let (tx, rx) = channel();
-    let poster = Poster::new(tx, alloc);
-    let service = harness_proto::browser::service_name(blaze_own::HostPath::from_bytes(&config.home), alloc);
-    let daemon_pid = config.daemon_pid;
+    let (listener, socket) = kernel::bind(dir.as_slice()).map_err(StartError::Kernel)?;
+    let poster = Poster::new(alloc);
     HOST.with(|h| {
-        *h.borrow_mut() = Some(Host {
-            config,
+        *h.try_borrow_mut().map_err(StartError::Borrowed)? = Some(Host {
+            dir,
             alloc,
             poster: poster.clone(),
-            rx,
             gpu,
             conns: BTreeMap::new_in(alloc),
             pages: BTreeMap::new_in(alloc),
+            queued_popups: 0,
             next_view: 1,
             cdp: CdpIds::new(alloc),
             app: None,
@@ -609,33 +636,40 @@ fn try_start(config: Config) -> Result<(), StartError> {
             locator: None,
             searches: BTreeMap::new_in(alloc),
             manage: None,
+            _socket: socket,
         });
-    });
+        Ok::<(), StartError>(())
+    })?;
     kernel::serve(listener, poster.clone(), alloc).map_err(StartError::Kernel)?;
     let port = harness_mach::RecvPort::check_in(&service).map_err(|error| StartError::CheckIn { service: service.clone_in(alloc), error })?;
     let handler: harness_mach::Handler = blaze_own::Box::new_in(crate::app_link::on_msg, alloc.local());
     let source = Source::on_main_queue(port, handler, alloc.local()).map_err(|error| StartError::Source { service, error })?;
-    with("start", |h| h._source = Some(source)).ok_or(StartError::Borrowed)?;
+    HOST.with(|h| {
+        let mut state = h.try_borrow_mut().map_err(StartError::Borrowed)?;
+        state.as_mut().ok_or(StartError::MissingHost)?._source = Some(source);
+        Ok::<(), StartError>(())
+    })?;
     crate::parent::watch(daemon_pid, poster, alloc).map_err(StartError::Watch)
 }
 
 /// After the message loop: drop every view and the Mach source, and remove the socket.
 pub fn teardown() {
-    let Some(host) = HOST.with(|h| h.borrow_mut().take()) else { return };
+    let host = HOST.with(|h| h.try_borrow_mut().map(|mut state| state.take()));
+    let host = match host {
+        Ok(Some(host)) => host,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("harness-browser: host borrowed during teardown: {error}");
+            return;
+        }
+    };
+    // The panic path in shutdown_step can bypass Poster::stop_loop.
+    host.poster.stop_posting();
     if !host.pages.is_empty() {
         let open = blaze_text::text_in(host.alloc, |out| host.pages.keys().fold(out, |out, v| out.str(" ").int(*v)));
         eprintln!("harness-browser: {} view(s) still open at teardown:{}", host.pages.len(), open.as_str());
     }
-    let mut sock = host.config.dir.clone_in(host.alloc);
-    sock.extend_from_slice(b"/");
-    sock.extend_from_slice(harness_proto::browser::SOCK.as_bytes());
-    // The views, the Mach source and the connections go first; the socket file after.
     drop(host);
-    if let Err(e) = std::fs::remove_file(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&sock))
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("harness-browser: removing {}: {e}", blaze_text::Shown(&Lossy(&sock)));
-    }
 }
 
 // ---------------------------------------------------------------- commands
@@ -643,16 +677,37 @@ pub fn teardown() {
 fn handle(cmd: Cmd) {
     match cmd {
         Cmd::Connected { conn, tx } => {
+            // A rejected disconnect can leave views behind. Collect only on hello,
+            // then release the host borrow before closing any CEF browsers.
+            let Some(gone) = with("finding disconnected clients", |h| {
+                let mut gone = OwnedVec::new_in(h.alloc);
+                for (id, replies) in h.conns.iter() {
+                    if replies.strong_count() == 0 {
+                        gone.push(*id);
+                    }
+                }
+                gone
+            }) else {
+                return;
+            };
+            for &id in gone.iter() {
+                dropped(id, "its reader ended");
+            }
             with("a connection's hello", |h| {
-                h.conns.insert(conn, Conn { tx });
+                h.conns.insert(conn, Arc::downgrade(&tx));
             });
         }
-        Cmd::Kernel { conn, msg } => kernel_msg(conn, msg),
+        Cmd::Kernel { conn, msg, done } => {
+            kernel_msg(conn, msg);
+            if done.send(()).is_err() {
+                eprintln!("harness-browser: connection {conn} stopped waiting for command dispatch");
+            }
+        }
         Cmd::Dropped { conn, why } => dropped(conn, why.as_str()),
         Cmd::OpenPopup { opener, url } => open_popup(opener, url),
         Cmd::AppGone => app_gone(),
         Cmd::LocationWaited { conn, req } => crate::location::waited(conn, req),
-        Cmd::Quit { why } => quit(why),
+        Cmd::Quit { why } => shutdown_step(|| quit(why)),
     }
 }
 
@@ -680,6 +735,36 @@ fn no_params(alloc: Al) -> Value<Al> {
     Value::Map(Map::new_in(alloc))
 }
 
+/// Truncate `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s.get(..end).unwrap_or("")
+}
+
+/// CEF takes signed point dimensions and the offscreen Metal texture must fit in pixels.
+fn valid_size([w, h]: [u32; 2], scale: f32) -> bool {
+    if !scale.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
+        return false;
+    }
+    let max_dim = crate::ring::MAX_TEXTURE_DIM;
+    let fits = |n: u32| {
+        if n == 0 || n > max_dim || i32::try_from(n).is_err() {
+            return false;
+        }
+        let pixels = (f64::from(n) * f64::from(scale)).ceil();
+        (1.0..=f64::from(max_dim)).contains(&pixels)
+    };
+    let scaled = |n: u32| (f64::from(n) * f64::from(scale)).ceil();
+    let max_pixels = u32::try_from(harness_mach::iosurface::MAX_FRAME_PIXELS).unwrap_or(u32::MAX);
+    fits(w) && fits(h) && scaled(w) * scaled(h) <= f64::from(max_pixels)
+}
+
 /// Open a view: the page goes in the table first (CEF asks for its rect while it creates the browser), then the
 /// browser, its DevTools observer, and the `Target.getTargetInfo` whose answer gives the waiter its `Opened`.
 ///
@@ -693,8 +778,15 @@ fn no_params(alloc: Al) -> Value<Al> {
 /// `http://` or `https://`. The waiter is not answered (the caller answers the error).
 pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
     let Some(alloc) = alloc() else { return Err(HostError::OpenNotRunning { url: spec.url }) };
-    if spec.size[0] == 0 || spec.size[1] == 0 {
-        return Err(HostError::EmptySize { w: spec.size[0], h: spec.size[1], url: spec.url });
+    if spec.url.len().saturating_add(spec.owner.as_ref().map_or(0, |owner| owner.len())) > MAX_OPEN_BYTES {
+        return Err(HostError::OpenTooLong);
+    }
+    if spec.url.as_str().contains('\0') {
+        return Err(HostError::InvalidUrl);
+    }
+    if !valid_size(spec.size, DEFAULT_SCALE) {
+        let [w, h] = spec.size;
+        return Err(HostError::InvalidSize { w, h, url: spec.url });
     }
     let ui = if spec.ui {
         let origin = Origin::of(spec.url.as_str(), alloc).map_err(|e| HostError::UiUrl { shown: blaze_text::text_in(alloc, |out| out.show(&e)) })?;
@@ -708,9 +800,12 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
         if let Some(why) = &h.quitting {
             return Err(HostError::Quitting { why: why.clone_in(alloc), url: spec.url.clone_in(alloc) });
         }
+        if h.pages.len() >= MAX_VIEWS {
+            return Err(HostError::TooManyViews);
+        }
         let view = h.next_view;
-        h.next_view += 1;
-        let mut waiters = Vec::with_capacity_in(1, alloc);
+        h.next_view = h.next_view.wrapping_add(1);
+        let mut waiters = OwnedVec::with_capacity_in(1, alloc);
         match spec.waiter {
             Some(WaiterSpec::Kernel { conn, req }) => waiters.push(Waiter::Kernel { conn, req }),
             Some(WaiterSpec::App { req }) => waiters.push(Waiter::App { req }),
@@ -776,20 +871,21 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
         // A CEF reference: `clone` takes one more.
         page.browser = Some(browser.clone());
         page._observer = Some(reg);
-        let mut asks = Vec::with_capacity_in(3, alloc);
+        let mut enable = None;
+        let mut bind = None;
         if is_ui {
             let mut binding = Map::new_in(alloc);
             binding.insert(Text::from_str_in("name", alloc), Value::Text(Text::from_str_in(BINDING, alloc)));
-            asks.push(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", no_params(alloc))));
-            asks.push(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", Value::Map(binding))));
+            enable = Some(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", no_params(alloc))));
+            bind = Some(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", Value::Map(binding))));
         }
-        asks.push(("Target.getTargetInfo", h.cdp.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", no_params(alloc))));
-        Some(asks)
+        let target = Some(("Target.getTargetInfo", h.cdp.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", no_params(alloc))));
+        Some([enable, bind, target])
     })
     .flatten();
     // Closed while it was being made (its OnBeforeClose already took the page).
     let Some(asks) = asks else { return Err(HostError::ClosedWhileOpening { view, url }) };
-    for (method, ask) in asks {
+    for (method, ask) in asks.into_iter().flatten() {
         let ask = match ask {
             Ok(ask) => ask,
             Err(e) => {
@@ -855,6 +951,9 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
                 let Some(p) = h.pages.get_mut(&view) else {
                     return refuse(h, Some(req), &HostError::AttachNone { conn, view });
                 };
+                if p.info.target.is_empty() && p.waiters.len() >= 128 {
+                    return refuse(h, Some(req), &HostError::TooManyWaiters { view });
+                }
                 p.attached.insert(conn);
                 if p.info.target.is_empty() {
                     p.waiters.push(Waiter::Kernel { conn, req });
@@ -875,10 +974,10 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
                 refuse(h, None, &e);
                 Some(())
             });
-            if let Some(None) = refused
-                && let Some(alloc) = alloc()
-            {
-                close(view, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(" closed it")));
+            if let Some(None) = refused {
+                if let Some(alloc) = alloc() {
+                    close(view, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(" closed it")));
+                }
             }
         }
         KernelUp::Views { req } => {
@@ -888,7 +987,7 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
             });
         }
         KernelUp::Extensions { req } => {
-            with("extensions", |h| match crate::extensions::list(&mut StdDisk, &h.config.dir, h.alloc) {
+            with("extensions", |h| match crate::extensions::list(&mut StdDisk, h.dir.as_slice(), h.alloc) {
                 Ok(extensions) => h.to_conn(conn, &KernelDown::Extensions { req, extensions }),
                 Err(e) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error: h.shown(&e) }),
             });
@@ -912,7 +1011,7 @@ fn cdp(conn: u64, view: u64, message: &str) {
         // CDP-shaped when the client's id can be read, so its client fails that one call.
         let error = h.shown(e);
         match client_id(message, h.alloc) {
-            Some(id) => h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(id, error.as_str(), h.alloc) }),
+            Some(id) => h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(id, error.as_str(), h.alloc) }, Some(id)),
             None => h.to_conn(conn, &KernelDown::Error { req: None, error }),
         }
     };
@@ -940,17 +1039,18 @@ fn cdp(conn: u64, view: u64, message: &str) {
         with("a CDP message CEF refused", |h| {
             if let Some(Asker::Conn { id: client, .. }) = h.cdp.cancel(id) {
                 let why = blaze_text::text_in(h.alloc, |out| out.str("view ").int(view).str("'s browser refused the DevTools message"));
-                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(client, why.as_str(), h.alloc) });
+                h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(client, why.as_str(), h.alloc) }, Some(client));
             }
         });
     }
 }
 
 fn dropped(conn: u64, why: &str) {
-    let Some((close_these, alloc)) = with("a dropped connection", |h| {
-        h.conns.remove(&conn);
+    let Some(Some((close_these, alloc))) = with("a dropped connection", |h| {
+        // A later hello may have already handled this disconnect.
+        h.conns.remove(&conn)?;
         h.cdp.forget_conn(conn);
-        let mut theirs = Vec::new_in(h.alloc);
+        let mut theirs = OwnedVec::new_in(h.alloc);
         for (v, p) in h.pages.iter_mut() {
             p.attached.remove(&conn);
             p.waiters.retain(|w| !matches!(w, Waiter::Kernel { conn: c, .. } if *c == conn));
@@ -958,17 +1058,18 @@ fn dropped(conn: u64, why: &str) {
                 theirs.push(*v);
             }
         }
-        (theirs, h.alloc)
+        Some((theirs, h.alloc))
     }) else {
         return;
     };
-    for v in close_these {
+    for &v in close_these.iter() {
         close(v, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(", which opened it, dropped (").str(why).str(")")));
     }
 }
 
 fn open_popup(opener: u64, url: Text) {
     let spec = with("a page's popup", |h| {
+        h.queued_popups = h.queued_popups.saturating_sub(1);
         let p = h.pages.get(&opener)?;
         Some(OpenSpec {
             url: url.clone_in(h.alloc),
@@ -1000,18 +1101,17 @@ fn app_gone() {
     let hosts = with("the app's port died", |h| {
         eprintln!("harness-browser: the app's Mach port died; its watches are dropped");
         h.app = None;
-        let mut idle = Vec::new_in(h.alloc);
-        for (v, p) in h.pages.iter_mut() {
-            if p.watched {
-                p.watched = false;
-                p.frames.ring = None;
-                idle.push(*v);
-            }
-        }
-        h.hosts_of(&idle)
+        h.reset_watches()
     });
-    for bh in hosts.into_iter().flatten() {
+    for bh in hosts.iter().flatten() {
         bh.set_windowless_frame_rate(FPS_IDLE);
+    }
+}
+
+/// A panic while arming or running the final timer leaves no further chance to stop the loop.
+pub fn shutdown_step(step: impl FnOnce()) {
+    if crate::callback(None, || Some(step())).is_none() {
+        quit_message_loop();
     }
 }
 
@@ -1022,29 +1122,30 @@ pub fn quit(why: Text) {
             return None;
         }
         let alloc = h.alloc;
-        h.quitting = Some(why.clone_in(alloc));
-        let mut browsers = Vec::new_in(alloc);
+        let mut browsers = OwnedVec::new_in(alloc);
         for p in h.pages.values_mut() {
             p.closing.get_or_insert_with(|| blaze_text::text_in(alloc, |out| out.str("the host is stopping: ").str(why.as_str())));
             // CEF references.
             browsers.extend(p.browser.clone());
         }
+        h.quitting = Some(why.clone_in(alloc));
         Some((browsers, h.poster.clone(), alloc))
     })
     .flatten();
     let Some((browsers, poster, alloc)) = browsers else { return };
+    // Either close can reenter the host or panic, even when there are no views.
+    let mut t = handlers::force_quit_task();
+    if post_delayed_task(ThreadId::UI, Some(&mut t), QUIT_GRACE_MS) != 1 {
+        return poster.stop_loop(blaze_text::text_in(alloc, |out| out.str(why.as_str()).str(" (the grace timer could not be posted)")).as_str());
+    }
     manage::close();
     if browsers.is_empty() {
         return poster.stop_loop(why.as_str());
     }
-    for b in browsers {
+    for b in browsers.iter() {
         if let Some(h) = b.host() {
             h.close_browser(1);
         }
-    }
-    let mut t = handlers::force_quit_task();
-    if post_delayed_task(ThreadId::UI, Some(&mut t), QUIT_GRACE_MS) != 1 {
-        poster.stop_loop(blaze_text::text_in(alloc, |out| out.str(why.as_str()).str(" (the grace timer could not be posted)")).as_str());
     }
 }
 
@@ -1107,8 +1208,8 @@ pub fn devtools(view: u64, message: &[u8]) {
                 }
                 None
             }
-            Ok(Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. }) => {
-                h.to_conn(conn, &KernelDown::Cdp { view, message });
+            Ok(Incoming::Answer { asker: Asker::Conn { conn, id }, message, .. }) => {
+                h.send_kernel(conn, &KernelDown::Cdp { view, message }, Some(id));
                 None
             }
             Ok(Incoming::Answer { asker: Asker::Host(ask @ (HostAsk::RuntimeEnable | HostAsk::AddBinding)), value, .. }) => {
@@ -1134,12 +1235,12 @@ pub fn devtools(view: u64, message: &[u8]) {
             Ok(Incoming::Answer { asker: Asker::Host(HostAsk::TargetInfo), value, .. }) => {
                 let target = value.get("result").and_then(|r| r.get("targetInfo")).and_then(|t| t.get("targetId")).and_then(Value::as_str).map(|t| Text::from_str_in(t, alloc));
                 let p = h.pages.get_mut(&view)?;
-                let waiters = core::mem::replace(&mut p.waiters, Vec::new_in(alloc));
+                let waiters = core::mem::replace(&mut p.waiters, OwnedVec::new_in(alloc));
                 match target {
                     Some(t) => {
                         p.info.target = t;
                         let info = p.info.clone();
-                        for w in waiters {
+                        for &w in waiters.iter() {
                             h.answer(w, Ok(info.clone()));
                         }
                         h.views_changed();
@@ -1148,7 +1249,7 @@ pub fn devtools(view: u64, message: &[u8]) {
                     None => {
                         let got = json_text(&value, alloc);
                         let why = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str("'s Target.getTargetInfo gave no targetId: ").str(got.as_str()));
-                        for w in waiters {
+                        for &w in waiters.iter() {
                             h.answer(w, Err(why.clone_in(alloc)));
                         }
                         Some(Then::Close(why))
@@ -1196,10 +1297,10 @@ pub fn closed(view: u64) {
         let alloc = h.alloc;
         let mut page = h.pages.remove(&view)?;
         let why = page.closing.take().unwrap_or_else(|| Text::from_str_in("the page closed itself", alloc));
-        for a in h.cdp.forget_view(view) {
+        for &a in h.cdp.forget_view(view).iter() {
             if let Asker::Conn { conn, id } = a {
                 let words = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str(" closed before answering: ").str(why.as_str()));
-                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(id, words.as_str(), alloc) });
+                h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(id, words.as_str(), alloc) }, Some(id));
             }
         }
         for w in page.waiters.iter().copied() {
@@ -1235,27 +1336,50 @@ pub fn renderer_gone(view: u64, status: TerminationStatus, code: c_int, words: &
     close(view, why);
 }
 
+fn valid_popup_url(url: &str) -> bool {
+    url.len() <= MAX_OPEN_BYTES && !url.contains('\0')
+}
+
 /// A page asked for a new window: it opens as a view of its own (posted, so it is made outside CEF's callback). A UI
 /// view's never opens: it goes to the app as a link ([`ui_link`]).
 pub fn popup_requested(opener: u64, url: &str) {
+    if !valid_popup_url(url) {
+        eprintln!("harness-browser: view {opener}'s popup URL exceeds {MAX_OPEN_BYTES} bytes or contains a NUL byte");
+        return;
+    }
     let Some((alloc, poster)) = with("a popup request", |h| (h.alloc, h.poster.clone())) else { return };
     if is_ui(opener) {
         return ui_link(opener, Text::from_str_in(url, alloc));
     }
+    // CEF may deliver a burst of requests before the first posted task runs.
+    if with("queueing a popup", |h| {
+        if h.pages.len().saturating_add(h.queued_popups) >= MAX_VIEWS {
+            return false;
+        }
+        h.queued_popups = h.queued_popups.saturating_add(1);
+        true
+    }) != Some(true) {
+        eprintln!("harness-browser: view {opener}'s popup exceeds the view limit");
+        return;
+    }
     if !poster.post(Cmd::OpenPopup { opener, url: Text::from_str_in(url, alloc) }) {
+        with("releasing a rejected popup", |h| h.queued_popups = h.queued_popups.saturating_sub(1));
         eprintln!("harness-browser: view {opener}'s popup {url} is not opened: the host is stopping");
     }
 }
 
 /// The view's rect in points (CEF wants it non-empty).
 pub fn view_rect(view: u64) -> Option<Rect> {
-    with("view_rect", |h| h.pages.get(&view).map(|p| Rect { x: 0, y: 0, width: p.info.size[0].max(1) as i32, height: p.info.size[1].max(1) as i32 })).flatten()
+    screen(view).map(|(_, rect)| rect)
 }
 
 /// The view's scale and rect.
 pub fn screen(view: u64) -> Option<(f32, Rect)> {
     with("screen_info", |h| {
-        h.pages.get(&view).map(|p| (p.info.scale, Rect { x: 0, y: 0, width: p.info.size[0].max(1) as i32, height: p.info.size[1].max(1) as i32 }))
+        let p = h.pages.get(&view)?;
+        let [w, h] = p.info.size;
+        let (Ok(width), Ok(height)) = (i32::try_from(w.max(1)), i32::try_from(h.max(1))) else { return None };
+        Some((p.info.scale, Rect { x: 0, y: 0, width, height }))
     })
     .flatten()
 }
@@ -1280,18 +1404,48 @@ pub fn cursor(view: u64, shape: &str) {
     });
 }
 
+/// CEF uses signed integer coordinates. Truncate within range and saturate at either edge.
+pub(crate) fn cef_coordinate(value: f64) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    if value <= f64::from(i32::MIN) {
+        return i32::MIN;
+    }
+    if value >= f64::from(i32::MAX) {
+        return i32::MAX;
+    }
+    // At 2^52 the spacing of f64 values is one, so the fraction bits hold the exact magnitude.
+    const BASE: f64 = 4_503_599_627_370_496.0;
+    let bits = (BASE + value.abs().trunc()).to_bits() - BASE.to_bits();
+    let magnitude = i32::try_from(bits).unwrap_or(i32::MAX);
+    if value < 0.0 { -magnitude } else { magnitude }
+}
+
+// A span of three signed coordinates fits in 34 bits. Accumulate exact
+// 16-bit limbs so rounding to wire precision happens only on the last addition.
+fn points(v: i64) -> f32 {
+    let [a, b, c, d, e, f, g, h] = v.to_be_bytes();
+    let high = f32::from(i16::from_be_bytes([a, b])) * 65_536.0 + f32::from(u16::from_be_bytes([c, d]));
+    let mid = high * 65_536.0 + f32::from(u16::from_be_bytes([e, f]));
+    mid * 65_536.0 + f32::from(u16::from_be_bytes([g, h]))
+}
+
 pub fn ime_rect(view: u64, bounds: &[Rect]) {
     let Some(first) = bounds.first() else { return };
-    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.width, first.y + first.height);
+    // Both the far edges and the span between opposite signed coordinates can exceed i32.
+    let (mut x0, mut y0) = (first.x, first.y);
+    let (mut x1, mut y1) = (i64::MIN, i64::MIN);
     for r in bounds {
         x0 = x0.min(r.x);
         y0 = y0.min(r.y);
-        x1 = x1.max(r.x + r.width);
-        y1 = y1.max(r.y + r.height);
+        x1 = x1.max(i64::from(r.x) + i64::from(r.width));
+        y1 = y1.max(i64::from(r.y) + i64::from(r.height));
     }
     with("an IME range change", |h| {
         if h.pages.get(&view).is_some_and(|p| p.watched) {
-            h.to_app(&AppDown::ImeRect { view, x: x0 as f32, y: y0 as f32, w: (x1 - x0) as f32, h: (y1 - y0) as f32 });
+            let (x, y) = (i64::from(x0), i64::from(y0));
+            h.to_app(&AppDown::ImeRect { view, x: points(x), y: points(y), w: points((x1 - x).max(0)), h: points((y1 - y).max(0)) });
         }
     });
 }
@@ -1318,17 +1472,19 @@ pub fn popup_size(view: u64, r: &Rect) {
     with("a popup's size", |h| {
         if let Some(p) = h.pages.get_mut(&view) {
             let s = p.info.scale;
-            let px = |v: i32| (v as f32 * s).round() as i32;
-            p.frames.popup.rect = (px(r.x), px(r.y), px(r.width).max(0) as u32, px(r.height).max(0) as u32);
+            let px = |v: i32| cef_coordinate(f64::from((points(i64::from(v)) * s).round()));
+            p.frames.popup.rect = (px(r.x), px(r.y), px(r.width).max(0).unsigned_abs(), px(r.height).max(0).unsigned_abs());
         }
     });
 }
 
 /// `OnAcceleratedPaint`: copy CEF's surface into the ring (or the popup texture) and tell the app.
 ///
-/// `surface` is CEF's pool's IOSurface, valid only during this call: every blit reading it completes before this
-/// returns (ring.rs's module doc).
-pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
+/// CEF owns the IOSurface only for this callback. Both blit paths import it on demand and finish synchronously.
+pub fn paint(view: u64, popup: bool, paint: handlers::Paint<'_>) {
+    let info = paint.info();
+    let surface = info.shared_texture_io_surface;
+    let format = info.format;
     let after = with("a paint", |h| {
         let Host { pages, gpu, app, poster, alloc, .. } = h;
         let alloc = *alloc;
@@ -1338,13 +1494,22 @@ pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
         }
         let r = if format != ColorType::BGRA_8888 {
             Err(PaintError::Format { view, format: blaze_text::text_in(alloc, |out| out.put_display(&format_args!("{format:?}"))) })
-        } else if surface.is_null() {
-            Err(PaintError::NoSurface { view })
         } else {
-            // SAFETY: CEF's live IOSurface for this call.
-            let (w, hh) = unsafe { crate::ring::surface_size(surface) };
-            let mut link = Link { app: &mut *app, poster: &*poster, alloc };
-            if popup { paint_popup(gpu, &mut link, view, &mut p.frames, surface, w, hh) } else { paint_view(gpu, &mut link, view, &mut p.frames, surface, w, hh) }
+            // SAFETY: only the CEF handler constructs Paint. CEF lends any non-null
+            // IOSurface through this callback, and retain rejects null before use.
+            match unsafe { harness_mach::iosurface::Surface::retain(surface) } {
+                None => Err(PaintError::NoSurface { view }),
+                Some(surface) => {
+                    let (w, hh) = surface.size();
+                    let mut link = Link { app: &mut *app, poster: &*poster, alloc };
+                    let import = || gpu.wrap(&surface);
+                    if popup {
+                        paint_popup(gpu, &mut link, view, &mut p.frames, import, w, hh)
+                    } else {
+                        paint_view(gpu, &mut link, view, &mut p.frames, import, w, hh)
+                    }
+                }
+            }
         };
         match r {
             Ok(after) => {
@@ -1356,8 +1521,9 @@ pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
                 let error = blaze_text::text_in(alloc, |out| out.show(&e));
                 eprintln!("harness-browser: {}", error.as_str());
                 if app.is_some() {
-                    // The app is told once; a failed send of the error itself leaves the log line above.
-                    let _ = send_app(app, poster, &AppDown::Error { req: None, error }, &[], alloc);
+                    if let Err(why) = send_app(app, poster, &AppDown::Error { req: None, error }, &[], alloc) {
+                        eprintln!("harness-browser: reporting paint failure: {}", blaze_text::Shown(&why));
+                    }
                 }
             }
             Err(_) => {}
@@ -1388,7 +1554,7 @@ const FULL_RETRY_MS: i64 = 16;
 /// Send slot `slot`'s new picture, the `f.seq`th, and record it in the ring's core: what to do next.
 fn send_frame(link: &mut Link<'_>, view: u64, f: &mut Frames, slot: u8) -> Result<After, PaintError> {
     let seq = f.seq;
-    let ring = f.ring.as_mut().expect("a frame is sent only with a ring");
+    let ring = f.ring.as_mut().ok_or(PaintError::NoRing { view })?;
     let generation = ring.state.generation();
     match link.send(&AppDown::Frame { view, generation, slot, seq }, &[]) {
         Ok(()) => Ok(ring.state.sent(slot, seq, true)),
@@ -1398,61 +1564,64 @@ fn send_frame(link: &mut Link<'_>, view: u64, f: &mut Frames, slot: u8) -> Resul
     }
 }
 
-fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, PaintError> {
+fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
-    if f.ring.as_ref().is_none_or(|r| (r.w, r.h) != (w, h)) {
+    if f.ring.as_ref().map_or(true, |r| (r.w, r.h) != (w, h)) {
         f.ring = None;
         let generation = f.next_generation;
         f.next_generation = f.next_generation.wrapping_add(1);
         let ring = Ring::new(gpu, generation, w, h).map_err(gpu_err("new ring"))?;
-        // SLOTS is three (ring.rs asserts it): the ports are inline, as the slots are.
-        let port = |i: usize| ring.slots[i].surface.to_port().map_err(|error| PaintError::Port { view, error });
-        let ports = [port(0)?, port(1)?, port(2)?];
-        let refs = [&ports[0], &ports[1], &ports[2]];
-        link.send(&AppDown::Ring { view, generation, w, h, slots: SLOTS as u8 }, &refs).map_err(|error| PaintError::Ring { view, generation, w, h, error })?;
+        let port = |slot: &Slot| slot.surface.to_port().map_err(|error| PaintError::Port { view, error });
+        let [a, b, c] = &ring.slots;
+        let [first, second, third] = [port(a)?, port(b)?, port(c)?];
+        let refs = [&first, &second, &third];
+        link.send(&AppDown::Ring { view, generation, w, h, slots: 3 }, &refs)
+            .map_err(|error| PaintError::Ring { view, generation, w, h, error })?;
         f.ring = Some(ring);
     }
     // No slot the app cannot sample: this paint is dropped, and the latch that frees one asks for it again.
-    let Some(slot) = f.ring.as_mut().expect("made above").state.claim() else { return Ok(After::Nothing) };
-    // SAFETY: CEF's surface, live for this call; `src` is dropped at the end of this function, after the blit completed.
-    let src = unsafe { gpu.wrap(surface, w, h) }.map_err(gpu_err("paint"))?;
-    let ring = f.ring.as_ref().expect("made above");
-    let dst = &ring.slots[slot as usize].tex;
+    let ring = f.ring.as_mut().ok_or(PaintError::NoRing { view })?;
+    let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
+    let src = import().map_err(gpu_err("paint"))?;
+    let ring = f.ring.as_ref().ok_or(PaintError::NoRing { view })?;
+    let dst = &ring.slots.get(usize::from(slot)).ok_or(PaintError::BadSlot { view, slot })?.tex;
     let main = Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) };
     match f.popup_copy(dst) {
         Some(popup) => gpu.blit(&[main, popup]),
         None => gpu.blit(&[main]),
     }
     .map_err(gpu_err("blit"))?;
-    f.seq += 1;
+    f.seq = f.seq.wrapping_add(1);
     send_frame(link, view, f, slot)
 }
 
-fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, PaintError> {
+fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
-    if f.popup.tex.as_ref().is_none_or(|t| (t.width() as u32, t.height() as u32) != (w, h)) {
-        f.popup.tex = Some(gpu.private(w, h).map_err(gpu_err("popup texture"))?);
-    }
     {
-        // SAFETY: CEF's surface, live for this call; `src` is dropped at the end of this block, after the blit completed.
-        let src = unsafe { gpu.wrap(surface, w, h) }.map_err(gpu_err("popup paint"))?;
-        let dst = f.popup.tex.as_ref().expect("made above");
-        gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
+        // Neither a fresh texture nor a reused one is safe to sample after a failed blit.
+        let dst = match f.popup.tex.take() {
+            Some(t) if (Ok(t.width()), Ok(t.height())) == (usize::try_from(w), usize::try_from(h)) => t,
+            Some(_) | None => gpu.private(w, h).map_err(gpu_err("popup texture"))?,
+        };
+        let src = import().map_err(gpu_err("popup paint"))?;
+        gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst: &dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
+        f.popup.tex = Some(dst);
     }
     // Put it over the newest picture, into a writable slot (never the newest: slots.rs); with no picture yet, the
     // next view paint carries it.
     let Some(ring) = f.ring.as_mut() else { return Ok(After::Nothing) };
     let Some(newest) = ring.state.newest() else { return Ok(After::Nothing) };
     let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
-    let ring = f.ring.as_ref().expect("checked above");
-    let dst = &ring.slots[slot as usize].tex;
-    let under = Blit { src: &ring.slots[newest as usize].tex, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) };
+    let ring = f.ring.as_ref().ok_or(PaintError::NoRing { view })?;
+    let dst = &ring.slots.get(usize::from(slot)).ok_or(PaintError::BadSlot { view, slot })?.tex;
+    let src = &ring.slots.get(usize::from(newest)).ok_or(PaintError::BadSlot { view, slot: newest })?.tex;
+    let under = Blit { src, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) };
     match f.popup_copy(dst) {
         Some(popup) => gpu.blit(&[under, popup]),
         None => gpu.blit(&[under]),
     }
     .map_err(gpu_err("popup over the newest picture"))?;
-    f.seq += 1;
+    f.seq = f.seq.wrapping_add(1);
     send_frame(link, view, f, slot)
 }
 
@@ -1481,18 +1650,10 @@ pub fn repaint(view: u64) {
 
 /// The app said hello with its port: it replaces any earlier one, and every watch starts over. None when the host is
 /// not running.
-pub fn app_hello(port: SendRight) -> Option<Vec<BrowserHost, Al>> {
+pub fn app_hello(port: SendRight) -> Option<OwnedVec<BrowserHost, Al>> {
     with("the app's hello", |h| {
         h.app = Some(port);
-        let mut idle = Vec::new_in(h.alloc);
-        for (v, p) in h.pages.iter_mut() {
-            if p.watched {
-                p.watched = false;
-                p.frames.ring = None;
-                idle.push(*v);
-            }
-        }
-        let hosts = h.hosts_of(&idle);
+        let hosts = h.reset_watches();
         h.to_app(&AppDown::Hello { schema: harness_proto::SCHEMA, pid: std::process::id() });
         h.views_changed();
         hosts
@@ -1513,8 +1674,8 @@ pub fn watch(view: u64, on: bool) -> Result<BrowserHost, HostError> {
 
 /// Resize: the new size in points and scale. Answers the host and whether the scale changed.
 pub fn resize(view: u64, w: u32, hh: u32, scale: f32) -> Result<(BrowserHost, bool), HostError> {
-    if w == 0 || hh == 0 || !(scale > 0.0) {
-        return Err(HostError::EmptyResize { view, w, h: hh, scale });
+    if !valid_size([w, hh], scale) {
+        return Err(HostError::InvalidResize { view, w, h: hh, scale });
     }
     with("a resize", |h| {
         let p = h.pages.get_mut(&view).ok_or(HostError::NoView { view })?;
@@ -1561,8 +1722,8 @@ pub fn exists(view: u64) -> bool {
 ///
 /// # Errors
 /// The profile's extension directories or manifests could not be read, naming the path; the host is not running.
-pub fn extensions() -> Option<Result<Vec<harness_proto::browser::Extension<Al>, Al>, crate::extensions::ListError<Al, crate::disk::DiskError>>> {
-    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, &h.config.dir, h.alloc))
+pub fn extensions() -> Option<Result<OwnedVec<harness_proto::browser::Extension<Al>, Al>, crate::extensions::ListError<Al, crate::disk::DiskError>>> {
+    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, h.dir.as_slice(), h.alloc))
 }
 
 // ---------------------------------------------------------------- UI views (README.md, "UI views")
@@ -1631,4 +1792,63 @@ pub fn ui_post(view: u64, msg: &str) -> Result<(Frame, Text), HostError> {
     // JSON text is a JavaScript expression; a page with no harnessRecv yet (still loading) gets nothing, and says
     // `ready` once it has one.
     Ok((f, blaze_text::text_in(alloc, |out| out.str("window.harnessRecv && window.harnessRecv(").str(msg).str(");"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_size_rejects_extreme_scales_and_point_dimensions() {
+        assert!(valid_size(DEFAULT_SIZE, DEFAULT_SCALE));
+        assert!(valid_size([3840, 2160], 2.0));
+        assert!(valid_size([7680, 4320], 1.0));
+        // Tiny scale with huge point viewport must be refused.
+        assert!(!valid_size([1_000_000_000, 1_000_000_000], 1e-8));
+        // Extreme scale factor must be refused even when pixel area is small.
+        assert!(!valid_size([1, 1], 4096.0));
+        assert!(!valid_size([100, 100], 0.0));
+        assert!(!valid_size([100, 100], -1.0));
+        assert!(!valid_size([100, 100], f32::NAN));
+        assert!(!valid_size([100, 100], f32::INFINITY));
+        assert!(!valid_size([0, 100], 1.0));
+        assert!(!valid_size([100, 0], 1.0));
+        assert!(!valid_size([16_385, 1], 0.5));
+        assert!(!valid_size([8193, 4320], 1.0));
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        assert_eq!(truncate_utf8("hello", 10), "hello");
+        assert_eq!(truncate_utf8("hello", 5), "hello");
+        assert_eq!(truncate_utf8("hello", 3), "hel");
+        assert_eq!(truncate_utf8("hello", 0), "");
+        // 4-byte emoji: cutting mid-sequence backs off to boundary.
+        assert_eq!(truncate_utf8("a😀b", 1), "a");
+        assert_eq!(truncate_utf8("a😀b", 2), "a");
+        assert_eq!(truncate_utf8("a😀b", 4), "a");
+        assert_eq!(truncate_utf8("a😀b", 5), "a😀");
+        assert_eq!(truncate_utf8("a😀b", 6), "a😀b");
+    }
+
+    #[test]
+    fn valid_popup_url_rejects_oversized_and_nul() {
+        assert!(valid_popup_url("https://example.com/"));
+        assert!(!valid_popup_url("https://example.com/\0"));
+        let exact = "a".repeat(MAX_OPEN_BYTES);
+        assert!(valid_popup_url(&exact));
+        let too_long = "a".repeat(MAX_OPEN_BYTES + 1);
+        assert!(!valid_popup_url(&too_long));
+    }
+
+    #[test]
+    fn cef_coordinate_saturates_without_overflow_or_nan() {
+        assert_eq!(cef_coordinate(f64::NAN), 0);
+        assert_eq!(cef_coordinate(f64::INFINITY), i32::MAX);
+        assert_eq!(cef_coordinate(f64::NEG_INFINITY), i32::MIN);
+        assert_eq!(cef_coordinate(f64::from(i32::MIN) - 10.0), i32::MIN);
+        assert_eq!(cef_coordinate(f64::from(i32::MAX) + 10.0), i32::MAX);
+        assert_eq!(cef_coordinate(-42.9), -42);
+        assert_eq!(cef_coordinate(42.9), 42);
+    }
 }

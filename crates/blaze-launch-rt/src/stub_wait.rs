@@ -45,10 +45,8 @@ use blaze_check::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::{num::NonZeroU32, ptr, time::Duration};
 
-use blaze_core::wait::{Clock, Deadline};
-#[cfg(not(blaze_check))]
-use blaze_core::wait::Waited;
-#[cfg(all(unix, not(blaze_check)))]
+use blaze_core::wait::{Clock, Deadline, Waited};
+#[cfg(unix)]
 use blaze_core::wait::{wait_shared, wake_shared};
 #[cfg(unix)]
 use blaze_sys::Fd;
@@ -60,7 +58,6 @@ use blaze_sys::posix::signal::exit_now;
 use crate::sys::SysError;
 
 /// The error of [`wait_word`] on Unix (`blaze_core::wait::WaitError`) or Windows (`WinError`).
-#[cfg(not(blaze_check))]
 pub(crate) struct WordWaitError {
     #[cfg(unix)]
     inner: blaze_core::wait::WaitError,
@@ -70,12 +67,11 @@ pub(crate) struct WordWaitError {
     win: blaze_sys::windows::WinError,
 }
 
-#[cfg(not(blaze_check))]
 impl WordWaitError {
     pub(crate) fn raw_os_error(&self) -> Option<i32> {
         #[cfg(unix)]
         {
-            self.inner.io_error().and_then(std::io::Error::raw_os_error)
+            self.inner.io_error().and_then(|error| error.raw_os_error())
         }
         #[cfg(windows)]
         {
@@ -84,7 +80,6 @@ impl WordWaitError {
     }
 }
 
-#[cfg(not(blaze_check))]
 impl core::fmt::Display for WordWaitError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         #[cfg(unix)]
@@ -98,23 +93,29 @@ impl core::fmt::Display for WordWaitError {
     }
 }
 
-/// Waits on the low 32 bits of `word` while equal to `expected`, bounded by `deadline` on `clock`.
-/// Unix delegates to `blaze_core::wait::wait_shared`; Windows uses `WaitOnAddress`.
-#[cfg(not(blaze_check))]
+/// Unix compares the low 32 bits in `wait_shared`. Windows compares the full word in
+/// `WaitOnAddress`. Table bells remain native atomics even when modelling the ring.
 pub(crate) fn wait_word(
     what: &'static str,
-    word: &AtomicU64,
-    expected: u32,
+    word: &core::sync::atomic::AtomicU64,
+    expected: u64,
     deadline: Deadline,
     clock: &impl Clock,
 ) -> Result<Waited<()>, WordWaitError> {
     #[cfg(unix)]
     {
+        let [a, b, c, d, ..] = expected.to_le_bytes();
+        let expected = u32::from_le_bytes([a, b, c, d]);
         wait_shared(what, word, expected, deadline, clock).map_err(|inner| WordWaitError { inner })
     }
     #[cfg(windows)]
     {
-        const { assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0"); }
+        // Match the width of concurrent atomic stores. A change in either half between
+        // this load and the kernel comparison is a valid early wake.
+        let observed = word.load(core::sync::atomic::Ordering::Acquire);
+        if observed != expected {
+            return Ok(Waited::Ready(()));
+        }
         let left = deadline.left(clock.now());
         if left.is_zero() {
             return Ok(Waited::Deadline);
@@ -122,35 +123,35 @@ pub(crate) fn wait_word(
         let clamped = left.as_millis().clamp(1, u128::from(u32::MAX - 1));
         let [b0, b1, b2, b3, ..] = clamped.to_le_bytes();
         let ms = u32::from_le_bytes([b0, b1, b2, b3]);
-        // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
-        // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
-        let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
-        match blaze_sys::windows::park(low, expected, ms) {
-            Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Waited::Ready(())),
-            Ok(blaze_sys::windows::ParkOutcome::TimedOut) => {
-                if deadline.passed(clock.now()) {
-                    Ok(Waited::Deadline)
-                } else {
-                    Ok(Waited::Ready(()))
-                }
-            }
-            Err(win) => Err(WordWaitError { what, win }),
+        // SAFETY: both arguments are live, aligned eight-byte words for this synchronous
+        // comparison. Only the first is shared and Windows waits on its full atomic width.
+        let woke = unsafe {
+            blaze_sys::windows::threading::WaitOnAddress(
+                word.as_ptr().cast(),
+                ptr::from_ref(&observed).cast(),
+                size_of::<u64>(),
+                ms,
+            )
+        };
+        if woke.is_true() {
+            return Ok(Waited::Ready(()));
         }
+        let win = blaze_sys::windows::WinError::last();
+        if win.code() != blaze_sys::windows::foundation::ERROR_TIMEOUT {
+            return Err(WordWaitError { what, win });
+        }
+        Ok(if deadline.passed(clock.now()) { Waited::Deadline } else { Waited::Ready(()) })
     }
 }
 
 /// Wakes threads parked in [`wait_word`] on `word`.
-#[cfg(not(blaze_check))]
-pub(crate) fn wake_word(word: &AtomicU64) {
+pub(crate) fn wake_word(word: &core::sync::atomic::AtomicU64) {
     #[cfg(unix)]
     wake_shared(word);
     #[cfg(windows)]
     {
-        const { assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0"); }
-        // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
-        // bytes are the exact address passed to `WaitOnAddress` in `wait_word`.
-        let low = unsafe { &*core::ptr::from_ref(word).cast::<AtomicU32>() };
-        blaze_sys::windows::unpark_all(low);
+        // SAFETY: the same live address used for WaitOnAddress. Wake retains no pointer.
+        unsafe { blaze_sys::windows::threading::WakeByAddressAll(word.as_ptr().cast()) }
     }
 }
 
@@ -192,7 +193,7 @@ const STOPPED: i32 = 101;
 #[repr(C, align(64))]
 pub struct Row {
     /// [`FREE`], [`WAITING`], [`BOUND`], [`REFUSED`] or [`LOST`]. The word the stub's thread
-    /// sleeps on (its low half, as the kernel's address wait compares 32 bits).
+    /// sleeps on (Unix compares its low half, Windows compares the whole word).
     state: AtomicU64,
     /// The slot whose code the thread waits for. Written by the claimer before the push.
     slot: AtomicU32,
@@ -213,11 +214,41 @@ struct Cell {
     row: AtomicU32,
 }
 
+impl Cell {
+    // A different row may have freed this cell. Acquiring our row does not
+    // order that pop, so a stale lap alone cannot prove the ring full.
+    // An RMW reads the immediate predecessor in modification order.
+    fn confirm_sequence(&self, pos: u64, observed: u64) -> u64 {
+        if observed < pos {
+            self.seq.fetch_add(0, Ordering::Acquire)
+        } else {
+            observed
+        }
+    }
+}
+
+/// A disjoint part of the waiters mapping. Only Waiters::reserve constructs these,
+/// and Waiters::drop destroys both parts before releasing the single mapping.
+struct Mapped<T>(ptr::NonNull<[T]>);
+
+// SAFETY: moving the owner transfers its exclusive teardown rights and leaves T in place.
+unsafe impl<T: Send> Send for Mapped<T> {}
+// SAFETY: shared access exposes only a shared slice and keeps the owner borrowed.
+unsafe impl<T: Sync> Sync for Mapped<T> {}
+
+impl<T> Mapped<T> {
+    fn as_slice(&self) -> &[T] {
+        // SAFETY: reserve initialized this aligned slice in a single mapping. The borrow
+        // prevents teardown and all mutations are through the elements' atomic fields.
+        unsafe { self.0.as_ref() }
+    }
+}
+
 /// A fixed-capacity lock-free queue of row indices: any thread pushes, the control thread
 /// pops (any number may: a pop claims its position by compare-and-swap). No allocation: its
 /// cells are in the [`Waiters`]' mapping.
 pub struct Ring {
-    cells: &'static [Cell],
+    cells: Mapped<Cell>,
     /// The next position to pop.
     head: AtomicU64,
     /// The next position to push.
@@ -228,28 +259,35 @@ pub struct Ring {
 /// lost race is another thread's finished step, and there are at most `most_waiters` pushers.
 const RACES: u32 = 1 << 20;
 
-/// A push the ring could not take: it held as many indices as it has cells, or lost
-/// [`RACES`] races. Either is the launcher's own fault (the module's "Capacity").
+/// A push refused for a full ring, exhausted sequence space or too many races.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct RingRefused;
 
 impl Ring {
     fn capacity(&self) -> u64 {
-        self.cells.len() as u64
+        crate::wide(self.cells.as_slice().len())
     }
 
     /// The cell of position `pos`.
     fn cell(&self, pos: u64) -> &Cell {
         // `capacity` is not zero (a `NonZeroU32` of rows), and the remainder is below it.
-        &self.cells[(pos % self.capacity()) as usize]
+        match self.cells.as_slice().get(usize::from_ne_bytes((pos % self.capacity()).to_ne_bytes())) {
+            Some(cell) => cell,
+            None => Line::new().text("blaze: invalid waiter ring position ").number(pos).text("\n").stop(),
+        }
     }
 
     fn push(&self, row: u32) -> Result<(), RingRefused> {
         let mut pos = self.tail.load(Ordering::Relaxed);
         for _ in 0..RACES {
+            // A pop must be able to publish the next lap without wrapping. With arbitrary
+            // capacity, wrapping the position can select a different cell.
+            if pos > u64::MAX - self.capacity() {
+                return Err(RingRefused);
+            }
             let cell = self.cell(pos);
-            let seq = cell.seq.load(Ordering::Acquire);
-            match (seq as i64).wrapping_sub(pos as i64) {
+            let seq = cell.confirm_sequence(pos, cell.seq.load(Ordering::Acquire));
+            match seq.wrapping_sub(pos).cast_signed() {
                 0 => match self.tail.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         cell.row.store(row, Ordering::Relaxed);
@@ -272,9 +310,13 @@ impl Ring {
     fn pop(&self) -> Option<u32> {
         let mut pos = self.head.load(Ordering::Relaxed);
         for _ in 0..RACES {
+            if pos > u64::MAX - self.capacity() {
+                // No producer can publish here. Earlier positions have been claimed.
+                return None;
+            }
             let cell = self.cell(pos);
             let seq = cell.seq.load(Ordering::Acquire);
-            match (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64) {
+            match seq.wrapping_sub(pos.wrapping_add(1)).cast_signed() {
                 0 => match self.head.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         let row = cell.row.load(Ordering::Relaxed);
@@ -391,7 +433,9 @@ pub(crate) enum Plant {
 
 /// The rows and the ring: see the module's documentation.
 pub struct Waiters {
-    rows: &'static [Row],
+    most: NonZeroU32,
+    rows: Mapped<Row>,
+    next_probe: AtomicU32,
     ring: Ring,
 }
 
@@ -406,9 +450,16 @@ impl Waiters {
     ///
     /// # Errors
     ///
-    /// The `mmap` failed, with its `errno`.
+    /// The mapping exceeds pointer-offset limits or the OS refused the allocation.
     pub fn reserve(most: NonZeroU32) -> Result<Waiters, SysError> {
-        let count = most.get() as usize;
+        let count = blaze_own::blaze_int::idx(most.get());
+        const {
+            assert!(align_of::<Row>() <= 4096);
+            assert!(align_of::<Cell>() <= align_of::<Row>());
+        }
+        if count > isize::MAX.cast_unsigned() / (size_of::<Row>() + size_of::<Cell>()) {
+            return Err(SysError { call: "stub waiters mapping exceeds isize::MAX", errno: 0, at: 0, len: count });
+        }
         let len = Waiters::bytes(count);
         #[cfg(unix)]
         let at = {
@@ -416,7 +467,6 @@ impl Waiters {
             // nothing else is named or changed.
             unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) }
                 .map_err(|error| SysError { call: "mmap (the stub waiters' rows)", errno: i32::from(error.raw()), at: 0, len })?
-                .as_ptr()
         };
         #[cfg(windows)]
         let at = {
@@ -436,35 +486,35 @@ impl Waiters {
                 at: 0,
                 len,
             })?
-            .as_ptr()
             .cast::<u8>()
         };
         let rows = at.cast::<Row>();
-        // The cells follow the rows: `count * size_of::<Row>()` is a multiple of 64 (a row's
-        // alignment), so the cells' start is aligned for a `Cell` (at most 8).
-        // SAFETY: inside the mapping: `count` rows come first, then `count` cells (`bytes`).
-        let cells = unsafe { at.cast::<u8>().add(count * size_of::<Row>()) }.cast::<Cell>();
+        // SAFETY: the checked mapping fits both arrays. The row stride is a multiple
+        // of the cell alignment, so the first address after the rows is aligned for cells.
+        let cells = unsafe { at.add(count * size_of::<Row>()) }.cast::<Cell>();
         for index in 0..count {
             // SAFETY: `index` < `count`: each write is to a row's or a cell's own bytes in the
             // fresh mapping (page aligned, so aligned for both), which holds no value yet.
             unsafe {
                 rows.add(index).write(Row::new());
-                cells.add(index).write(Cell { seq: AtomicU64::new(index as u64), row: AtomicU32::new(0) });
+                cells.add(index).write(Cell { seq: AtomicU64::new(crate::wide(index)), row: AtomicU32::new(0) });
             }
         }
-        // SAFETY: `count` initialized rows and cells, written above, in a mapping only this
-        // `Waiters` unmaps (`Drop`), and only lent out through `&self`: no reference made
-        // from these slices outlives the `Waiters`, though the type says `'static`.
-        let (rows, cells) = unsafe {
-            (core::slice::from_raw_parts(rows, count), core::slice::from_raw_parts(cells.cast_const(), count))
-        };
-        Ok(Waiters { rows, ring: Ring { cells, head: AtomicU64::new(0), tail: AtomicU64::new(0) } })
+        // Keep the original writable provenance for destruction. No borrow outlives its owner.
+        let rows = Mapped(ptr::NonNull::slice_from_raw_parts(rows, count));
+        let cells = Mapped(ptr::NonNull::slice_from_raw_parts(cells, count));
+        Ok(Waiters {
+            most,
+            rows,
+            next_probe: AtomicU32::new(0),
+            ring: Ring { cells, head: AtomicU64::new(0), tail: AtomicU64::new(0) },
+        })
     }
 
     /// How many rows there are: `most_waiters`.
     pub fn most(&self) -> u32 {
         // At most a `NonZeroU32`'s value (`reserve`).
-        self.rows.len() as u32
+        self.most.get()
     }
 
     /// Claims a free row for a thread that waits for `slot`'s code, writes the slot and the
@@ -481,13 +531,15 @@ impl Waiters {
     /// [`Waiters::claim`], with `plant` for the model test's control.
     pub(crate) fn claim_with(&self, slot: u32, thread: u64, plant: Plant) -> Result<u32, Full> {
         let full = Full { slot, most: self.most() };
-        for (index, row) in self.rows.iter().enumerate() {
+        // Spread a burst across distinct cache lines instead of contending on
+        // every occupied prefix. The ticket is only a hint, even when it wraps.
+        let start = self.next_probe.fetch_add(1, Ordering::Relaxed) % full.most;
+        for index in (start..full.most).chain(0..start) {
+            let row = self.row(index);
             // Acquire: the row's last holder released it after reading its answer.
             if row.state.compare_exchange(FREE, WAITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 continue;
             }
-            // Below `most`, a `u32`.
-            let index = index as u32;
             let pushed = match plant {
                 Plant::None => {
                     row.slot.store(slot, Ordering::Relaxed);
@@ -505,7 +557,11 @@ impl Waiters {
             // "Capacity" proves: as full as no free row, and named the same way.
             return match pushed {
                 Ok(()) => Ok(index),
-                Err(RingRefused) => Err(full),
+                Err(RingRefused) => {
+                    // No index was published, so only this claimer can see the row.
+                    row.state.store(FREE, Ordering::Release);
+                    Err(full)
+                }
             };
         }
         Err(full)
@@ -540,9 +596,7 @@ impl Waiters {
             if state != WAITING {
                 return Ok(answered(row, state));
             }
-            const WAITING_U32: u32 = 1;
-            const { assert!(WAITING == 1); }
-            match wait_word(WHAT, &at.state, WAITING_U32, deadline, clock) {
+            match wait_word(WHAT, &at.state, WAITING, deadline, clock) {
                 // Woken, or the word moved: look again.
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => {
@@ -597,7 +651,7 @@ impl Waiters {
 
     /// Row `row`: one the table has, or the process stops naming it.
     fn row(&self, row: u32) -> &Row {
-        match self.rows.get(row as usize) {
+        match self.rows.as_slice().get(blaze_own::blaze_int::idx(row)) {
             Some(at) => at,
             None => fault(row, "is past the table's end", u64::from(self.most())),
         }
@@ -606,28 +660,29 @@ impl Waiters {
 
 impl Drop for Waiters {
     fn drop(&mut self) {
-        let count = self.rows.len();
-        let at = ptr::NonNull::from(self.rows).cast::<Row>();
-        for index in 0..count {
-            // SAFETY: the rows and cells `reserve` wrote, each dropped once, here, with no
-            // reference to them left (they are lent only through `&self`, and this is `&mut`).
-            unsafe {
-                ptr::drop_in_place(at.as_ptr().add(index));
-                ptr::drop_in_place(self.ring.cells.as_ptr().cast_mut().add(index));
-            }
+        let at = self.rows.0.cast::<u8>();
+        // SAFETY: reserve initialized both nonoverlapping slices. Our exclusive borrow
+        // excludes every slice loan, and both pointers retain their writable provenance.
+        unsafe {
+            ptr::drop_in_place(self.rows.0.as_ptr());
+            ptr::drop_in_place(self.ring.cells.0.as_ptr());
         }
-        // SAFETY: the one mapping `reserve` made, of `bytes(count)` bytes at the rows' start;
-        // nothing refers into it any more. Its failure leaves the pages mapped, which only
-        // holds memory: there is nothing else to undo.
         #[cfg(unix)]
-        let _ = unsafe { munmap(at.cast(), Waiters::bytes(count)) };
+        // SAFETY: original base and length, all elements destroyed, no remaining loans.
+        let released = unsafe { munmap(at, Waiters::bytes(self.rows.0.len())) }
+            .map_err(|error| u64::from(i32::from(error.raw()).unsigned_abs()));
         #[cfg(windows)]
-        let _ = unsafe {
+        // SAFETY: original VirtualAlloc reservation base, all elements destroyed, no loans.
+        let released = unsafe {
             blaze_sys::windows::memory::virtual_free(
                 at.cast(),
                 blaze_sys::windows::memory::MemFree::Release,
             )
-        };
+        }
+        .map_err(|error| u64::from(error.code()));
+        if let Err(code) = released {
+            Line::new().text("blaze: could not release stub waiters mapping, OS error ").number(code).text("\n").say();
+        }
     }
 }
 
@@ -698,12 +753,13 @@ impl Line {
 
     pub(crate) fn text(&mut self, text: &str) -> &mut Line {
         for &byte in text.as_bytes() {
-            if self.len == self.bytes.len() {
-                let end = self.bytes.len() - 4;
-                self.bytes[end..].copy_from_slice(b"...\n");
+            let Some(out) = self.bytes.get_mut(self.len) else {
+                if let Some(end) = self.bytes.last_chunk_mut::<4>() {
+                    *end = *b"...\n";
+                }
                 break;
-            }
-            self.bytes[self.len] = byte;
+            };
+            *out = byte;
             self.len += 1;
         }
         self
@@ -711,19 +767,19 @@ impl Line {
 
     pub(crate) fn number(&mut self, value: u64) -> &mut Line {
         let mut digits = [0u8; 20];
-        let mut at = digits.len();
         let mut left = value;
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (left % 10) as u8;
+        for digit in digits.iter_mut().rev() {
+            let [units, ..] = (left % 10).to_le_bytes();
+            *digit = b'0' + units;
             left /= 10;
             if left == 0 {
                 break;
             }
         }
-        // The digits are ASCII.
-        let text = core::str::from_utf8(&digits[at..]).unwrap_or("?");
-        self.text(text)
+        for &digit in digits.iter().skip_while(|&&d| d == 0) {
+            self.text(char::from(digit).encode_utf8(&mut [0; 4]));
+        }
+        self
     }
 
     /// Writes the line to descriptor 2 and ends the process with status 101.

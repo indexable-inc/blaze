@@ -21,7 +21,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
-use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey};
+use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey, ct_eq_32};
 
 /// Domain separator for Ed25519 release payload threshold signatures.
 pub const RELEASE_SIGN_DOMAIN: &[u8] = b"blaze-release-sig-v1\0";
@@ -39,11 +39,24 @@ pub const MAX_MERKLE_PROOF_HASHES: usize = 64;
 /// the starting subtree hash for non-power-of-two `old_size`).
 pub const MAX_CONSISTENCY_PROOF_HASHES: usize = 65;
 
+// Lengths are public. For matching lengths, compare every record even after a mismatch.
+fn eq_records<T>(a: &[T], b: &[T], equal: impl Fn(&T, &T) -> bool) -> bool {
+    (a.len() == b.len())
+        & a.iter().zip(b).fold(true, |same, (left, right)| same & equal(left, right))
+}
+
 /// One Ed25519 signature paired with its signer's 32-byte public key.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub struct SignerSignature {
     pub signer_pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+impl PartialEq for SignerSignature {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_32(&self.signer_pubkey, &other.signer_pubkey)
+            & bstd::secret::ct_eq_bytes(&self.signature, &other.signature)
+    }
 }
 
 impl fmt::Debug for SignerSignature {
@@ -57,10 +70,17 @@ impl fmt::Debug for SignerSignature {
 /// M-of-N Ed25519 threshold signing policy requiring at least `threshold` distinct valid
 /// signatures from `authorized_keys`.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct ThresholdPolicy {
     pub threshold: u8,
     pub authorized_keys: Vec<[u8; 32]>,
+}
+
+impl PartialEq for ThresholdPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        (self.threshold == other.threshold)
+            & eq_records(self.authorized_keys.as_slice(), other.authorized_keys.as_slice(), ct_eq_32)
+    }
 }
 
 impl fmt::Debug for ThresholdPolicy {
@@ -96,12 +116,20 @@ impl ThresholdPolicy {
 
 /// Sealed proof token minted exclusively when a threshold M-of-N Ed25519 signature set passes
 /// full strict verification.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct ThresholdProof {
     threshold: u8,
     verified_signers: usize,
     message_digest: [u8; 32],
     _sealed: (),
+}
+
+impl PartialEq for ThresholdProof {
+    fn eq(&self, other: &Self) -> bool {
+        (self.threshold == other.threshold)
+            & (self.verified_signers == other.verified_signers)
+            & ct_eq_32(&self.message_digest, &other.message_digest)
+    }
 }
 
 impl ThresholdProof {
@@ -156,25 +184,28 @@ impl fmt::Display for ThresholdError {
                 f,
                 "threshold {threshold} exceeds authorized key count {key_count}"
             ),
-            ThresholdError::DuplicateAuthorizedKey { pubkey } => write!(
+            ThresholdError::DuplicateAuthorizedKey { pubkey: [p0, p1, p2, p3, ..] } => write!(
                 f,
                 "threshold policy contains duplicate authorized key {:02x}{:02x}{:02x}{:02x}..",
-                pubkey[0], pubkey[1], pubkey[2], pubkey[3]
+                p0, p1, p2, p3
             ),
-            ThresholdError::UnknownSigner { signer_pubkey } => write!(
+            ThresholdError::UnknownSigner { signer_pubkey: [p0, p1, p2, p3, ..] } => write!(
                 f,
                 "signature from unauthorized key {:02x}{:02x}{:02x}{:02x}..",
-                signer_pubkey[0], signer_pubkey[1], signer_pubkey[2], signer_pubkey[3]
+                p0, p1, p2, p3
             ),
-            ThresholdError::DuplicateSigner { signer_pubkey } => write!(
+            ThresholdError::DuplicateSigner { signer_pubkey: [p0, p1, p2, p3, ..] } => write!(
                 f,
                 "duplicate signature from signer {:02x}{:02x}{:02x}{:02x}..",
-                signer_pubkey[0], signer_pubkey[1], signer_pubkey[2], signer_pubkey[3]
+                p0, p1, p2, p3
             ),
-            ThresholdError::InvalidSignature { signer_pubkey, refused } => write!(
+            ThresholdError::InvalidSignature {
+                signer_pubkey: [p0, p1, p2, p3, ..],
+                refused,
+            } => write!(
                 f,
                 "invalid Ed25519 signature from signer {:02x}{:02x}{:02x}{:02x}..: {refused}",
-                signer_pubkey[0], signer_pubkey[1], signer_pubkey[2], signer_pubkey[3]
+                p0, p1, p2, p3
             ),
             ThresholdError::InsufficientSignatures { required, verified } => write!(
                 f,
@@ -196,7 +227,7 @@ fn validate_policy_parts(threshold: u8, authorized_keys: &[[u8; 32]]) -> Result<
         });
     }
     for (i, key) in authorized_keys.iter().enumerate() {
-        if authorized_keys[..i].contains(key) {
+        if authorized_keys.iter().take(i).any(|prev| ct_eq_32(prev, key)) {
             return Err(ThresholdError::DuplicateAuthorizedKey { pubkey: *key });
         }
     }
@@ -225,12 +256,15 @@ pub fn verify_threshold_parts(
     let authorized = policy.authorized_keys.as_slice();
     validate_policy_parts(policy.threshold, authorized)?;
 
-    let mut verified_count = 0usize;
     for (idx, sig) in signatures.iter().enumerate() {
-        if !authorized.contains(&sig.signer_pubkey) {
+        if !authorized.iter().any(|key| ct_eq_32(key, &sig.signer_pubkey)) {
             return Err(ThresholdError::UnknownSigner { signer_pubkey: sig.signer_pubkey });
         }
-        if signatures[..idx].iter().any(|prev| prev.signer_pubkey == sig.signer_pubkey) {
+        if signatures
+            .iter()
+            .take(idx)
+            .any(|prev| ct_eq_32(&prev.signer_pubkey, &sig.signer_pubkey))
+        {
             return Err(ThresholdError::DuplicateSigner { signer_pubkey: sig.signer_pubkey });
         }
         let vk = VerifyingKey::decode(&sig.signer_pubkey).map_err(|refused| {
@@ -239,9 +273,9 @@ pub fn verify_threshold_parts(
         vk.verify_parts(message_parts, &sig.signature).map_err(|refused| {
             ThresholdError::InvalidSignature { signer_pubkey: sig.signer_pubkey, refused }
         })?;
-        verified_count += 1;
     }
 
+    let verified_count = signatures.len();
     if verified_count < usize::from(policy.threshold) {
         return Err(ThresholdError::InsufficientSignatures {
             required: policy.threshold,
@@ -318,42 +352,46 @@ impl<'a> DropWith<Alloc<'a>> for LogEntry {
 
 impl LogEntry {
     /// Computes the RFC 6962 domain-separated Merkle leaf hash (`0x00 || canonical_entry`) for
-    /// this log entry with zero heap allocation.
+    /// this log entry with zero heap allocation. Entries exceeding the v1 field length
+    /// limit use a distinct domain and 64-bit lengths to avoid ambiguous framing.
     #[must_use]
     pub fn leaf_hash(&self) -> [u8; 32] {
-        let mut hasher = blaze_blake3::Hasher::new();
-        hasher.update(&[TLOG_LEAF_PREFIX]);
-        hasher.update(TLOG_ENTRY_DOMAIN);
-        hasher.update(
-            &u32::try_from(self.artifact_name.len())
-                .expect("artifact_name length fits u32")
-                .to_le_bytes(),
-        );
-        hasher.update(self.artifact_name.as_bytes());
-        hasher.update(
-            &u32::try_from(self.version.len())
-                .expect("version length fits u32")
-                .to_le_bytes(),
-        );
-        hasher.update(self.version.as_bytes());
-        hasher.update(
-            &u32::try_from(self.target_triple.len())
-                .expect("target_triple length fits u32")
-                .to_le_bytes(),
-        );
-        hasher.update(self.target_triple.as_bytes());
-        hasher.update(&self.artifact_digest);
-        hasher.finalize()
+        let fields = [
+            self.artifact_name.as_bytes(),
+            self.version.as_bytes(),
+            self.target_triple.as_bytes(),
+        ];
+        let wide = fields.iter().any(|field| u32::try_from(field.len()).is_err());
+        let mut hash = crate::ProofHash { inner: blaze_blake3::Hasher::new(), wide };
+        hash.inner.update(&[TLOG_LEAF_PREFIX]);
+        if wide {
+            hash.inner.update(b"blaze-tlog-entry-wide-v1\0");
+        } else {
+            hash.inner.update(TLOG_ENTRY_DOMAIN);
+        }
+        for field in fields {
+            hash.field(field);
+        }
+        hash.inner.update(&self.artifact_digest);
+        hash.inner.finalize()
     }
 }
 
 /// Signed checkpoint (Signed Tree Head) committing to a transparency log's size and Merkle root.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct SignedTreeHead {
     pub tree_size: u64,
     pub root_hash: [u8; 32],
     pub signatures: Vec<SignerSignature>,
+}
+
+impl PartialEq for SignedTreeHead {
+    fn eq(&self, other: &Self) -> bool {
+        (self.tree_size == other.tree_size)
+            & ct_eq_32(&self.root_hash, &other.root_hash)
+            & eq_records(self.signatures.as_slice(), other.signatures.as_slice(), PartialEq::eq)
+    }
 }
 
 impl fmt::Debug for SignedTreeHead {
@@ -377,9 +415,15 @@ impl<'a> DropWith<Alloc<'a>> for SignedTreeHead {
 
 /// RFC 6962 Merkle audit path proving a leaf is included in a tree root.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct InclusionProof {
     pub hashes: Vec<[u8; 32]>,
+}
+
+impl PartialEq for InclusionProof {
+    fn eq(&self, other: &Self) -> bool {
+        eq_records(self.hashes.as_slice(), other.hashes.as_slice(), ct_eq_32)
+    }
 }
 
 impl fmt::Debug for InclusionProof {
@@ -400,9 +444,15 @@ impl<'a> DropWith<Alloc<'a>> for InclusionProof {
 /// RFC 6962 Merkle consistency proof proving a newer tree head is an append-only extension of an
 /// earlier tree head.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct ConsistencyProof {
     pub hashes: Vec<[u8; 32]>,
+}
+
+impl PartialEq for ConsistencyProof {
+    fn eq(&self, other: &Self) -> bool {
+        eq_records(self.hashes.as_slice(), other.hashes.as_slice(), ct_eq_32)
+    }
 }
 
 impl fmt::Debug for ConsistencyProof {
@@ -427,7 +477,7 @@ pub enum TlogError {
     LeafIndexOutOfRange { leaf_idx: u64, tree_size: u64 },
     /// Consistency check saw `old_size > new_size` (log shrank / rolled back).
     TreeShrunk { old_size: u64, new_size: u64 },
-    /// Proof exceeded `MAX_MERKLE_PROOF_HASHES` or had too few / too many sibling hashes.
+    /// Proof exceeded its inclusion or consistency limit, or had the wrong number of hashes.
     InvalidProofLength { len: usize },
     /// Recomputed Merkle root did not match the expected signed root.
     RootMismatch { expected: [u8; 32], computed: [u8; 32] },
@@ -504,32 +554,32 @@ const fn largest_power_of_two_less_than(n: usize) -> usize {
 /// allocation and zero recursion.
 #[must_use]
 pub fn compute_merkle_root(leaf_hashes: &[[u8; 32]]) -> [u8; 32] {
-    if leaf_hashes.is_empty() {
-        return hash_empty_tree();
-    }
-    let mut stack = [[0u8; 32]; MAX_MERKLE_PROOF_HASHES];
-    let mut heights = [0u8; MAX_MERKLE_PROOF_HASHES];
-    let mut len = 0usize;
-
-    for leaf in leaf_hashes {
-        stack[len] = *leaf;
-        heights[len] = 0;
-        len += 1;
-        while len >= 2 && heights[len - 2] == heights[len - 1] {
-            let right = stack[len - 1];
-            let left = stack[len - 2];
-            stack[len - 2] = hash_children(&left, &right);
-            heights[len - 2] += 1;
-            len -= 1;
+    // One peak per set bit of the number of leaves processed. Each occupied
+    // slot carries a complete left subtree into the next level. A slice of
+    // 32-byte leaves cannot fill all 64 levels on any supported target.
+    let mut peaks: [Option<[u8; 32]>; MAX_MERKLE_PROOF_HASHES] = [None; MAX_MERKLE_PROOF_HASHES];
+    for &leaf in leaf_hashes {
+        let mut node = leaf;
+        for peak in &mut peaks {
+            match peak.take() {
+                Some(left) => node = hash_children(&left, &node),
+                None => {
+                    *peak = Some(node);
+                    break;
+                }
+            }
         }
     }
 
-    let mut root = stack[len - 1];
-    while len > 1 {
-        len -= 1;
-        root = hash_children(&stack[len - 1], &root);
+    // The smallest peak is the rightmost subtree.
+    let mut root = None;
+    for left in peaks.iter().flatten() {
+        root = Some(match root {
+            Some(right) => hash_children(left, &right),
+            None => *left,
+        });
     }
-    root
+    root.unwrap_or_else(hash_empty_tree)
 }
 
 /// Generates an RFC 6962 Merkle [`InclusionProof`] for `leaf_idx` in `leaf_hashes` iteratively
@@ -543,24 +593,28 @@ using alloc: Alloc<'_>
     let n = leaf_hashes.len();
     if n == 0 || leaf_idx >= n {
         return Err(TlogError::LeafIndexOutOfRange {
-            leaf_idx: u64::try_from(leaf_idx).expect("usize fits u64"),
-            tree_size: u64::try_from(n).expect("usize fits u64"),
+            leaf_idx: u64::try_from(leaf_idx).unwrap_or(u64::MAX),
+            tree_size: u64::try_from(n).unwrap_or(u64::MAX),
         });
     }
 
     let cap = alloc;
     let mut hashes = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
-    let mut lo = 0usize;
-    let mut hi = n;
-
-    while hi - lo > 1 {
-        let k = largest_power_of_two_less_than(hi - lo);
-        if leaf_idx - lo < k {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo + k..hi]));
-            hi = lo + k;
+    let mut subtree = leaf_hashes;
+    let mut index = leaf_idx;
+    while subtree.len() > 1 {
+        let k = largest_power_of_two_less_than(subtree.len());
+        if k == 0 || k >= subtree.len() {
+            return Err(TlogError::InvalidProofLength { len: hashes.len() });
+        }
+        let (left, right) = subtree.split_at(k);
+        if index < k {
+            hashes.push(compute_merkle_root(right));
+            subtree = left;
         } else {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo..lo + k]));
-            lo += k;
+            hashes.push(compute_merkle_root(left));
+            subtree = right;
+            index -= k;
         }
     }
 
@@ -579,8 +633,8 @@ using alloc: Alloc<'_>
     let new_size = leaf_hashes.len();
     if old_size > new_size {
         return Err(TlogError::TreeShrunk {
-            old_size: u64::try_from(old_size).expect("usize fits u64"),
-            new_size: u64::try_from(new_size).expect("usize fits u64"),
+            old_size: u64::try_from(old_size).unwrap_or(u64::MAX),
+            new_size: u64::try_from(new_size).unwrap_or(u64::MAX),
         });
     }
     if old_size == 0 || old_size == new_size {
@@ -589,26 +643,29 @@ using alloc: Alloc<'_>
 
     let cap = alloc;
     let mut hashes = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
-    let mut lo = 0usize;
-    let mut hi = new_size;
+    let mut subtree = leaf_hashes;
     let mut m = old_size;
     let mut start_from_old_root = true;
 
-    while m < hi - lo {
-        let k = largest_power_of_two_less_than(hi - lo);
+    while m < subtree.len() {
+        let k = largest_power_of_two_less_than(subtree.len());
+        if k == 0 || k >= subtree.len() {
+            return Err(TlogError::InvalidProofLength { len: hashes.len() });
+        }
+        let (left, right) = subtree.split_at(k);
         if m <= k {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo + k..hi]));
-            hi = lo + k;
+            hashes.push(compute_merkle_root(right));
+            subtree = left;
         } else {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo..lo + k]));
-            lo += k;
+            hashes.push(compute_merkle_root(left));
+            subtree = right;
             m -= k;
             start_from_old_root = false;
         }
     }
 
     if !start_from_old_root {
-        hashes.push(compute_merkle_root(&leaf_hashes[lo..hi]));
+        hashes.push(compute_merkle_root(subtree));
     }
 
     hashes.as_mut_slice().reverse();
@@ -659,7 +716,7 @@ pub fn verify_inclusion(
     if sn != 0 {
         return Err(TlogError::InvalidProofLength { len: hashes.len() });
     }
-    if r != *root {
+    if !ct_eq_32(&r, root) {
         return Err(TlogError::RootMismatch { expected: *root, computed: r });
     }
     Ok(())
@@ -687,13 +744,13 @@ pub fn verify_consistency(
 
     if old_size == 0 {
         let empty = hash_empty_tree();
-        if *old_root != empty {
+        if !ct_eq_32(old_root, &empty) {
             return Err(TlogError::OldRootMismatch { expected: empty, computed: *old_root });
         }
         if !hashes.is_empty() {
             return Err(TlogError::InvalidProofLength { len: hashes.len() });
         }
-        if new_size == 0 && *new_root != empty {
+        if new_size == 0 && !ct_eq_32(new_root, &empty) {
             return Err(TlogError::NewRootMismatch { expected: empty, computed: *new_root });
         }
         return Ok(());
@@ -703,15 +760,13 @@ pub fn verify_consistency(
         if !hashes.is_empty() {
             return Err(TlogError::InvalidProofLength { len: hashes.len() });
         }
-        if old_root != new_root {
+        if !ct_eq_32(old_root, new_root) {
             return Err(TlogError::NewRootMismatch { expected: *old_root, computed: *new_root });
         }
         return Ok(());
     }
 
-    if hashes.is_empty() {
-        return Err(TlogError::InvalidProofLength { len: 0 });
-    }
+    let (first, tail) = hashes.split_first().ok_or(TlogError::InvalidProofLength { len: 0 })?;
 
     let mut fn_idx = old_size - 1;
     let mut sn = new_size - 1;
@@ -723,7 +778,7 @@ pub fn verify_consistency(
     let (mut fr, mut sr, rest) = if old_size.is_power_of_two() {
         (*old_root, *old_root, hashes)
     } else {
-        (hashes[0], hashes[0], &hashes[1..])
+        (*first, *first, tail)
     };
 
     for c in rest {
@@ -747,10 +802,10 @@ pub fn verify_consistency(
     if sn != 0 {
         return Err(TlogError::InvalidProofLength { len: hashes.len() });
     }
-    if fr != *old_root {
+    if !ct_eq_32(&fr, old_root) {
         return Err(TlogError::OldRootMismatch { expected: *old_root, computed: fr });
     }
-    if sr != *new_root {
+    if !ct_eq_32(&sr, new_root) {
         return Err(TlogError::NewRootMismatch { expected: *new_root, computed: sr });
     }
     Ok(())
@@ -787,7 +842,7 @@ pub fn verify_signed_tree_head(
 ) -> Result<ThresholdProof, TlogError> {
     if sth.tree_size == 0 {
         let empty = hash_empty_tree();
-        if sth.root_hash != empty {
+        if !ct_eq_32(&sth.root_hash, &empty) {
             return Err(TlogError::RootMismatch { expected: empty, computed: sth.root_hash });
         }
     }

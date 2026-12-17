@@ -42,12 +42,12 @@ struct Plan {
     seed: u64,
     tasks: Vec<Kind>,
     /// The scope is cancelled just before this task is spawned.
-    cancel_at: Option<u64>,
+    cancel_at: Option<usize>,
 }
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let n = tape.int_in(1..=NAMES.len() as u64, "tasks");
+    let n = tape.int_in(1..=NAMES.len(), "tasks");
     let tasks = (0..n)
         .map(|_| match tape.int_in(0..=7u64, "kind") {
             0 => Kind::Fails,
@@ -141,7 +141,7 @@ fn scoped(plan: &Plan, io: &Io, cx: &Cx, clock: &Clock, file: &File<ReadWrite>) 
     let mut wrong: Vec<String> = Vec::new();
     let scope = cx.scope();
     for (at, &kind) in plan.tasks.iter().enumerate() {
-        if plan.cancel_at == Some(at as u64) {
+        if plan.cancel_at == Some(at) {
             scope.cancel();
         }
         let log = &log;

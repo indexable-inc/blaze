@@ -21,14 +21,14 @@ fn spot(byte: u8, offset: u64) -> Spot {
 /// those in no placed code.
 fn callers(len: usize, end: WalkEnd) -> Callers {
     let mut c = Callers::none(end);
-    c.len = len as u8;
+    c.len = u8::try_from(len).expect("small index");
     for i in 0..len {
         c.ret[i] = match i % 2 {
-            0 => 0x70_02ae_0000 + (i as u64) * 0x40,
-            _ => u64::MAX - i as u64,
+            0 => 0x70_02ae_0000 + crate::wide(i) * 0x40,
+            _ => u64::MAX - crate::wide(i),
         };
         if i < NAMED_CALLERS {
-            c.at[i] = (i % 3 != 2).then_some(spot(0x10 + i as u8, 0x54 + i as u64));
+            c.at[i] = (i % 3 != 2).then_some(spot(0x10 + u8::try_from(i).expect("small index"), 0x54 + crate::wide(i)));
         }
     }
     c

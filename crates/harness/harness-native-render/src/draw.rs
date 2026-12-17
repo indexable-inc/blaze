@@ -64,16 +64,18 @@ pub struct Draw {
 
 impl Draw {
     fn push_seg(&mut self, kind: SegKind, index: usize) {
-        if let Some(last) = self.segs.last_mut()
-            && last.kind == kind
-            && kind != SegKind::Image
-            && kind != SegKind::Surface
-            && (last.first + last.count) as usize == index
-        {
+        // The renderer rejects instance arrays too large for Metal's u32 instance IDs.
+        let Ok(first) = u32::try_from(index) else { return };
+        if let Some(last) = self.segs.last_mut().filter(|last| {
+            last.kind == kind
+                && !matches!(kind, SegKind::Image | SegKind::Surface)
+                && last.count < u32::MAX
+                && last.first.checked_add(last.count) == Some(first)
+        }) {
             last.count += 1;
             return;
         }
-        self.segs.push(Seg { kind, first: index as u32, count: 1 });
+        self.segs.push(Seg { kind, first, count: 1 });
     }
 
     pub fn panel(&mut self, p: PanelInst) {
@@ -109,7 +111,7 @@ impl Draw {
 
     /// A picture: `texels` (`size[0]` by `size[1]`: straight RGBA8, or RGBA half floats for an HDR one) over `img.rect`.
     pub fn image(&mut self, img: ImageInst, texels: Rc<[u8]>) {
-        debug_assert_eq!(texels.len(), img.size[0] as usize * img.size[1] as usize * img.texel_bytes());
+        // Renderer::picture validates the dimensions and byte count before the Metal upload.
         self.images.push(img);
         self.texels.push(texels);
         self.push_seg(SegKind::Image, self.images.len() - 1);

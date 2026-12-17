@@ -14,14 +14,16 @@
 //! - [`DropWith<Bump<'_>>`] and [`DropWith<Arena<'_>>`] (drops live entries with zero `deallocate`
 //!   calls, eliding to **0 instructions** when `!needs_drop::<(K, V)>()`).
 
+#[cfg(target_pointer_width = "64")]
+use core::mem::size_of;
 use core::{
     alloc::{Allocator, Layout},
     cell::UnsafeCell,
     hint,
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{self, DropGuard, size_of},
-    ptr::{self, NonNull},
+    mem,
+    ptr::NonNull,
     slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -33,23 +35,39 @@ use blaze_own::{
 use blaze_swiss::{At, Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag, vacant};
 
 use crate::{
-    BuildKeyHasher, Equivalent, FixedState, KeyHash,
+    DropGuard,
+    Equivalent, FixedState, KeyHash,
     raw::{self, Live, SLOTS, WHAT, fail},
 };
 
 type Word = Ctrl<SLOTS>;
 
 /// `SLOTS - 1` as `u32` (7 live/dead slots per 8-slot group).
-pub(crate) const GROUP_LIMIT_U32: u32 = 7;
+const GROUP_LIMIT_U32: u32 = 7;
+
+#[inline]
+pub(crate) fn group_limit(groups: u32) -> Result<u32, AllocFailure> {
+    groups.checked_mul(GROUP_LIMIT_U32).ok_or_else(|| AllocFailure::CapacityOverflow {
+        what: "blaze_hash compact table groups",
+        len: 0,
+        additional: u32_usize(groups),
+    })
+}
 
 /// Zero-cost lossless widening from `u32` to `usize` without an `as` cast.
 #[inline(always)]
-pub(crate) fn u32_usize(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
+pub(crate) const fn u32_usize(v: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_ne_bytes(v.to_ne_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = v.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
 }
 
 /// Zero-stored-allocator capability-threaded hash map of `K` to `V` hashed by `S` (`24 B` on
-/// 64-bit with a zero-sized hasher such as [`FixedState`] or [`BuildKeyHasher`]).
+/// 64-bit with a zero-sized hasher such as [`FixedState`] or [`crate::BuildKeyHasher`]).
 ///
 /// Mutating methods that may allocate or free declare `using alloc: Alloc<'_>`; tear down via
 /// [`Map::free`], [`Map::drop_in_bump`], or [`DropWith`].
@@ -61,11 +79,18 @@ pub(crate) fn u32_usize(v: u32) -> usize {
 #[blaze::linear]
 #[repr(C)]
 pub struct Map<K, V, S = FixedState> {
-    ctrl: NonNull<u64>,
-    groups: u32,
-    items: u32,
-    growth_left: u32,
-    hasher: S,
+    table: Compact<K, V, S, false>,
+}
+
+// One control block for all three owners. Keep destruction and allocation in the
+// owners. FRAME selects only the frame-map simulation's planted removal fault.
+#[repr(C)]
+pub(crate) struct Compact<K, V, S, const FRAME: bool> {
+    pub(crate) ctrl: NonNull<u64>,
+    pub(crate) groups: u32,
+    pub(crate) items: u32,
+    pub(crate) growth_left: u32,
+    pub(crate) hasher: S,
     _owns: PhantomData<(K, V)>,
 }
 
@@ -82,30 +107,31 @@ const _: () = assert!(size_of::<Map<u64, u32>>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Option<Map<u64, u32>>>() == 24);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Map<[u8; 32], u32, BuildKeyHasher>>() == 24);
+const _: () = assert!(size_of::<Map<[u8; 32], u32, crate::BuildKeyHasher>>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Set<u64>>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Option<Set<u64>>>() == 24);
 
-// SAFETY: `Map` uniquely owns its entries and hasher and holds no allocator handle; `&Map` exposes
-// only `&K`, `&V`, and `&S`.
+// SAFETY: ownership of the slab, its Send entries and the Send hasher transfers together.
 unsafe impl<K: Send, V: Send, S: Send> Send for Map<K, V, S> {}
-// SAFETY: as above.
+// SAFETY: shared access reads control words and shares only Sync keys, values and hasher.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for Map<K, V, S> {}
-
-// SAFETY: `Set` delegates uniquely to `Map<T, (), S>`.
-unsafe impl<T: Send, S: Send> Send for Set<T, S> {}
-// SAFETY: as above.
-unsafe impl<T: Sync, S: Sync> Sync for Set<T, S> {}
 
 /// # Safety
 /// `ctrl` points to a raw allocation for `groups` groups of `T`, or is dangling for zero groups.
 #[inline]
 pub(crate) unsafe fn slots_of<T>(ctrl: NonNull<u64>, groups: usize) -> NonNull<T> {
-    let offset = (groups * size_of::<u64>()).next_multiple_of(mem::align_of::<T>());
-    // SAFETY: this is the offset of the slots in raw::layout::<T>(groups).
-    unsafe { ctrl.cast::<u8>().add(offset).cast() }
+    if groups == 0 {
+        return NonNull::dangling();
+    }
+    let offset = match raw::layout::<T>(groups) {
+        Ok((_, offset)) => offset,
+        Err(err) => fail(err),
+    };
+    // SAFETY: raw::layout checked the padded control span and aligned the slab for T.
+    // For ZSTs the offset may point one past the allocation.
+    unsafe { NonNull::new_unchecked(ctrl.cast::<u8>().as_ptr().add(offset).cast()) }
 }
 
 /// Drops all `items` live entries in `(ctrl, groups)` without freeing the slab.
@@ -120,11 +146,9 @@ pub(crate) unsafe fn drop_live_entries<K, V>(ctrl: NonNull<u64>, groups: usize, 
     }
     // SAFETY: the caller guarantees the layout of this slab.
     let slots = unsafe { slots_of::<(K, V)>(ctrl, groups) };
-    let mut live = Live::over(ctrl, groups, items);
-    while let Some(index) = live.next_in(ctrl, groups) {
-        // SAFETY: `index` is a live initialized slot owned by this table and dropped once.
-        unsafe { slots.as_ptr().add(index).drop_in_place() };
-    }
+    let live = Live::over(ctrl, groups, items);
+    // SAFETY: the caller transfers every live slot and retains the slab through cleanup.
+    unsafe { live.drop_remaining(raw::Parts { ctrl, slots, groups }) };
 }
 
 /// Drops all `items` live entries and frees the slab in `alloc` (panic-safe via `DropGuard`).
@@ -135,11 +159,11 @@ pub(crate) unsafe fn drop_live_entries<K, V>(ctrl: NonNull<u64>, groups: usize, 
 #[inline]
 unsafe fn free_parts<K, V>(ctrl: NonNull<u64>, groups: usize, items: usize, alloc: &Alloc<'_>) {
     let _slab = DropGuard::new((ctrl, groups), |(c, g)| {
-        // SAFETY: live entries are dropped (or leaked on panic) before freeing `c`, which was
+        // SAFETY: live entries finish dropping before freeing `c`, which was
         // allocated in `alloc` for `g` groups.
         unsafe { raw::deallocate::<(K, V), _>(c, g, alloc) };
     });
-    // SAFETY: caller's contract.
+    // SAFETY: the caller transfers all tagged pairs. The slab guard only frees the storage.
     unsafe { drop_live_entries::<K, V>(ctrl, groups, items) };
 }
 
@@ -171,209 +195,9 @@ where
     }
 }
 
-// These maps share the same control block and counters. Keep allocator-specific growth,
-// ownership and destruction on the concrete types, without changing their layouts.
-macro_rules! compact_map_methods {
-    ($leave_empty:expr) => {
-        #[inline(always)]
-        fn groups_usize(&self) -> usize {
-            crate::cap::u32_usize(self.groups)
-        }
-
-        #[inline]
-        fn word(&self, group: usize) -> Word {
-            debug_assert!(group < self.groups_usize());
-            // SAFETY: `group < self.groups`, within the allocated control words.
-            Ctrl::<SLOTS>(unsafe { *self.ctrl.as_ptr().add(group) })
-        }
-
-        #[inline]
-        fn set_word(&mut self, group: usize, word: Word) {
-            debug_assert!(group < self.groups_usize());
-            // SAFETY: `group < self.groups`, exclusive access via `&mut self`.
-            unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
-        }
-
-        #[inline]
-        fn slots(&self) -> NonNull<(K, V)> {
-            // SAFETY: the map owns the raw allocation for these groups of pairs.
-            unsafe { crate::cap::slots_of::<(K, V)>(self.ctrl, self.groups_usize()) }
-        }
-
-        #[inline]
-        fn parts(&self) -> raw::Parts<(K, V)> {
-            raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups_usize() }
-        }
-
-        #[inline]
-        fn slot_ptr(&self, index: usize) -> *mut (K, V) {
-            debug_assert!(index < self.groups_usize() * SLOTS);
-            // SAFETY: `index < groups * SLOTS`, within the slots region.
-            unsafe { self.slots().as_ptr().add(index) }
-        }
-
-        #[inline]
-        fn slot_entry(&self, index: usize) -> &(K, V) {
-            // SAFETY: caller passes a live slot index from a probe or `Live` walk.
-            unsafe { &*self.slot_ptr(index) }
-        }
-
-        #[inline]
-        fn slot_entry_mut(&mut self, index: usize) -> &mut (K, V) {
-            // SAFETY: caller passes a live slot index with unique `&mut self`.
-            unsafe { &mut *self.slot_ptr(index) }
-        }
-
-        #[inline]
-        fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<usize> {
-            if self.groups == 0 {
-                return None;
-            }
-            find(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
-                let index = at.index();
-                key.equivalent(&self.slot_entry(index).0).then_some(index)
-            })
-        }
-
-        #[inline]
-        fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
-            debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
-            let index = at.index();
-            // SAFETY: `at` is an EMPTY slot in this table's allocation.
-            unsafe { raw::fill(self.parts(), at, hash, entry) };
-            self.items += 1;
-            self.growth_left -= 1;
-            index
-        }
-
-        #[inline]
-        fn live(&self) -> Live {
-            Live::over(self.ctrl, self.groups_usize(), self.len())
-        }
-
-        /// Takes the entry out of live slot `index`, leaving its tag as `raw`'s removal does.
-        fn take(&mut self, index: usize) -> (K, V) {
-            let (group, slot) = (index / SLOTS, index % SLOTS);
-            let word = self.word(group);
-            debug_assert!(word.tag_at(slot) != DEAD && word.tag_at(slot) != EMPTY);
-            let planted = $leave_empty;
-            let (mut left, room) = raw::removal(word);
-            if room {
-                self.growth_left += 1;
-            } else if planted {
-                // The planted bug leaves the room count alone, so the table keeps an empty slot
-                // per group and a probe still ends: the bug shows as a lookup that stops short.
-                left = EMPTY;
-            }
-            self.set_word(group, word.with(slot, left));
-            self.items -= 1;
-            // SAFETY: the slot was live and its tag no longer is, so the entry is read once.
-            unsafe { self.slot_ptr(index).read() }
-        }
-
-        /// Iterates live `(&K, &V)` entries in slot order.
-        #[inline]
-        pub fn iter(&self) -> Iter<'_, K, V> {
-            Iter {
-                live: self.live(),
-                ctrl: self.ctrl,
-                groups: self.groups_usize(),
-                slots: self.slots(),
-                marker: PhantomData,
-            }
-        }
-
-        /// Drops every entry and resets all control tags to empty, keeping the allocation.
-        pub fn clear(&mut self) {
-            let (ctrl, groups, items) = (self.ctrl, self.groups_usize(), self.len());
-            self.items = 0;
-            // Even if a destructor panics, no tag may still identify a dropped slot.
-            let _untag = core::mem::DropGuard::new(self, |map| {
-                for group in 0..groups {
-                    map.set_word(group, Ctrl::<SLOTS>(0));
-                }
-                map.growth_left = map.groups * crate::cap::GROUP_LIMIT_U32;
-            });
-            // SAFETY: the table owned exactly these live slots before resetting its count.
-            unsafe { crate::cap::drop_live_entries::<K, V>(ctrl, groups, items) };
-        }
-
-        /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
-        pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-            let mut live = self.live();
-            let ctrl = self.ctrl;
-            let groups = self.groups_usize();
-            while let Some(index) = live.next_in(ctrl, groups) {
-                let (key, value) = self.slot_entry_mut(index);
-                if !keep(key, value) {
-                    drop(self.take(index));
-                }
-            }
-        }
-
-        #[inline]
-        fn probe<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Result<usize, blaze_swiss::At<SLOTS>> {
-            find_or_vacant(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
-                let index = at.index();
-                key.equivalent(&self.slot_entry(index).0).then_some(index)
-            })
-        }
-    };
-}
-
-macro_rules! compact_lookup {
-    () => {
-        #[inline]
-        fn hash_of(&self, key: &K) -> u64 {
-            <S as KeyHash<K>>::hash_key(&self.hasher, key)
-        }
-
-        /// The live slot of `key`.
-        #[inline]
-        fn find_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<usize>
-        where
-            S: KeyHash<Q>,
-        {
-            let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-            self.find(hash, key)
-        }
-
-        /// Looks up `key` without requiring an allocator.
-        #[inline]
-        pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
-        where
-            S: KeyHash<Q>,
-        {
-            let index = self.find_key(key)?;
-            Some(&self.slot_entry(index).1)
-        }
-
-        /// Looks up `key` mutably without requiring an allocator.
-        #[inline]
-        pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
-        where
-            S: KeyHash<Q>,
-        {
-            let index = self.find_key(key)?;
-            Some(&mut self.slot_entry_mut(index).1)
-        }
-
-        /// Returns `true` if `key` is present.
-        #[inline]
-        pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
-        where
-            S: KeyHash<Q>,
-        {
-            self.find_key(key).is_some()
-        }
-    };
-}
-
-impl<K, V, S> Map<K, V, S> {
-    /// Creates an empty map on `hasher` with zero allocations (requires no `Alloc`).
-    #[inline]
-    pub const fn with_hasher(hasher: S) -> Map<K, V, S> {
-        Map {
+impl<K, V, S, const FRAME: bool> Compact<K, V, S, FRAME> {
+    pub(crate) const fn new(hasher: S) -> Self {
+        Self {
             ctrl: NonNull::dangling(),
             groups: 0,
             items: 0,
@@ -383,40 +207,262 @@ impl<K, V, S> Map<K, V, S> {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn groups_usize(&self) -> usize {
+        u32_usize(self.groups)
+    }
+
+    #[inline]
+    pub(crate) fn word(&self, group: usize) -> Word {
+        debug_assert!(group < self.groups_usize());
+        // SAFETY: `group < self.groups`, within the allocated control words.
+        Ctrl::<SLOTS>(unsafe { *self.ctrl.as_ptr().add(group) })
+    }
+
+    #[inline]
+    pub(crate) fn set_word(&mut self, group: usize, word: Word) {
+        debug_assert!(group < self.groups_usize());
+        // SAFETY: `group < self.groups`, exclusive access via `&mut self`.
+        unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
+    }
+
+    #[inline]
+    pub(crate) fn slots(&self) -> NonNull<(K, V)> {
+        // SAFETY: the map owns the raw allocation for these groups of pairs.
+        unsafe { slots_of::<(K, V)>(self.ctrl, self.groups_usize()) }
+    }
+
+    #[inline]
+    pub(crate) fn parts(&self) -> raw::Parts<(K, V)> {
+        raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups_usize() }
+    }
+
+    #[inline]
+    pub(crate) fn slot_ptr(&self, index: usize) -> *mut (K, V) {
+        debug_assert!(index < self.groups_usize() * SLOTS);
+        self.slots().as_ptr().wrapping_add(index)
+    }
+
+    #[inline]
+    pub(crate) fn slot_entry(&self, index: usize) -> &(K, V) {
+        // SAFETY: caller passes a live slot index from a probe or `Live` walk.
+        unsafe { &*self.slot_ptr(index) }
+    }
+
+    #[inline]
+    pub(crate) fn slot_entry_mut(&mut self, index: usize) -> &mut (K, V) {
+        // SAFETY: caller passes a live slot index with unique `&mut self`.
+        unsafe { &mut *self.slot_ptr(index) }
+    }
+
+    #[inline]
+    pub(crate) fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<usize> {
+        if self.groups == 0 {
+            return None;
+        }
+        find(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
+            let index = at.index();
+            key.equivalent(&self.slot_entry(index).0).then_some(index)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
+        debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
+        let index = at.index();
+        // SAFETY: `at` is an EMPTY slot in this table's allocation.
+        unsafe { raw::fill(self.parts(), at, hash, entry) };
+        self.items += 1;
+        self.growth_left -= 1;
+        index
+    }
+
+    #[inline]
+    pub(crate) fn live(&self) -> Live {
+        Live::over(self.ctrl, self.groups_usize(), u32_usize(self.items))
+    }
+
+    /// Takes the entry out of live slot `index`, leaving its tag as `raw`'s removal does.
+    pub(crate) fn take(&mut self, index: usize) -> (K, V) {
+        let (group, slot) = (index / SLOTS, index % SLOTS);
+        let word = self.word(group);
+        debug_assert!(word.tag_at(slot) != DEAD && word.tag_at(slot) != EMPTY);
+        #[cfg(test)]
+        let planted = {
+            use crate::frame_map::plant::{self, FrameMapPlant};
+            FRAME && plant::on(FrameMapPlant::RemoveLeavesEmpty)
+        };
+        #[cfg(not(test))]
+        let planted = false;
+        let (mut left, room) = raw::removal(word);
+        if room {
+            self.growth_left += 1;
+        } else if planted {
+            // The planted bug leaves the room count alone, so the table keeps an empty slot
+            // per group and a probe still ends: the bug shows as a lookup that stops short.
+            left = EMPTY;
+        }
+        self.set_word(group, word.with(slot, left));
+        self.items -= 1;
+        // SAFETY: the slot was live and its tag no longer is, so the entry is read once.
+        unsafe { self.slot_ptr(index).read() }
+    }
+
+    /// Iterates live `(&K, &V)` entries in slot order.
+    #[inline]
+    pub(crate) fn iter(&self) -> Iter<'_, K, V> {
+        Iter {
+            live: self.live(),
+            ctrl: self.ctrl,
+            groups: self.groups_usize(),
+            slots: self.slots(),
+            marker: PhantomData,
+        }
+    }
+
+    /// Drops every entry and resets all control tags to empty, keeping the allocation.
+    pub(crate) fn clear(&mut self) {
+        let (ctrl, groups, items) = (self.ctrl, self.groups_usize(), u32_usize(self.items));
+        self.items = 0;
+        // Even if a destructor panics, no tag may still identify a dropped slot.
+        let _untag = DropGuard::new(self, |map| {
+            for group in 0..groups {
+                map.set_word(group, Ctrl::<SLOTS>(0));
+            }
+            map.growth_left = match group_limit(map.groups) {
+                Ok(room) => room,
+                Err(err) => crate::raw::fail(err),
+            };
+        });
+        // SAFETY: the table owned exactly these live slots before resetting its count.
+        unsafe { drop_live_entries::<K, V>(ctrl, groups, items) };
+    }
+
+    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        let mut live = self.live();
+        let ctrl = self.ctrl;
+        let groups = self.groups_usize();
+        while let Some(index) = live.next_in(ctrl, groups) {
+            let (key, value) = self.slot_entry_mut(index);
+            if !keep(key, value) {
+                drop(self.take(index));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn probe<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Result<usize, blaze_swiss::At<SLOTS>> {
+        find_or_vacant(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
+            let index = at.index();
+            key.equivalent(&self.slot_entry(index).0).then_some(index)
+        })
+    }
+}
+
+impl<K: Eq, V, S: KeyHash<K>, const FRAME: bool> Compact<K, V, S, FRAME> {
+    #[inline]
+    pub(crate) fn hash_of(&self, key: &K) -> u64 {
+        self.hasher.hash_for::<K>(key)
+    }
+
+    /// The live slot of `key`.
+    #[inline]
+    pub(crate) fn find_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<usize>
+    where
+        S: KeyHash<Q>,
+    {
+        let hash = self.hasher.hash_for::<K>(key);
+        self.find(hash, key)
+    }
+
+    /// Looks up `key` without requiring an allocator.
+    #[inline]
+    pub(crate) fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
+    where
+        S: KeyHash<Q>,
+    {
+        let index = self.find_key(key)?;
+        Some(&self.slot_entry(index).1)
+    }
+
+    /// Looks up `key` mutably without requiring an allocator.
+    #[inline]
+    pub(crate) fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        S: KeyHash<Q>,
+    {
+        let index = self.find_key(key)?;
+        Some(&mut self.slot_entry_mut(index).1)
+    }
+
+    /// Returns `true` if `key` is present.
+    #[inline]
+    pub(crate) fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.find_key(key).is_some()
+    }
+}
+
+impl<K, V, S> Map<K, V, S> {
+    /// Creates an empty map on `hasher` with zero allocations (requires no `Alloc`).
+    #[inline]
+    pub const fn with_hasher(hasher: S) -> Map<K, V, S> {
+        Map { table: Compact::new(hasher) }
+    }
+
     /// Number of live entries in the map.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        u32_usize(self.items)
+        u32_usize(self.table.items)
     }
 
     /// Returns `true` if the map holds no entries.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
-        self.items == 0
+        self.table.items == 0
     }
 
     /// Number of entries the map can hold without reallocating.
     #[inline(always)]
     pub fn capacity(&self) -> usize {
-        u32_usize(self.items) + u32_usize(self.growth_left)
+        u32_usize(self.table.items) + u32_usize(self.table.growth_left)
     }
 
     /// Borrows the map's hasher.
     #[inline(always)]
     pub const fn hasher(&self) -> &S {
-        &self.hasher
+        &self.table.hasher
     }
 
-    compact_map_methods!(false);
+    /// Iterates live entries in slot order.
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        self.table.iter()
+    }
+
+    /// Drops every entry, keeping the allocation.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
+
+    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
+    #[inline]
+    pub fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
+        self.table.retain(keep);
+    }
 
     /// Iterates live `(&K, &mut V)` entries in slot order.
     #[inline]
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
         IterMut {
-            live: self.live(),
-            ctrl: self.ctrl,
-            groups: self.groups_usize(),
-            slots: self.slots(),
+            live: self.table.live(),
+            ctrl: self.table.ctrl,
+            groups: self.table.groups_usize(),
+            slots: self.table.slots(),
             marker: PhantomData,
         }
     }
@@ -448,10 +494,10 @@ impl<K, V, S> Map<K, V, S> {
         V: Clone,
         S: Clone,
     {
-        if self.groups == 0 {
-            return Ok(Map::with_hasher(S::clone(&self.hasher)));
+        if self.table.groups == 0 {
+            return Ok(Map::with_hasher(S::clone(&self.table.hasher)));
         }
-        let groups = self.groups_usize();
+        let groups = self.table.groups_usize();
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&alloc, groups)?;
         // Non-linear guard holding raw slab state so panic-unwinding during `K::clone`/`V::clone`
         // drops every already-cloned entry and frees the fresh slab without passing a linear `Map`
@@ -461,42 +507,33 @@ impl<K, V, S> Map<K, V, S> {
             // entries tagged in `c`.
             unsafe { free_parts::<K, V>(c, g, u32_usize(cloned_items), &alloc) };
         });
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, groups) {
-            let (k, v) = self.slot_entry(index);
-            // SAFETY: `index` is a slot in the freshly allocated slab with `groups` groups.
-            unsafe { slots.as_ptr().add(index).write((K::clone(k), V::clone(v))) };
-            let group = index / SLOTS;
-            let slot = index % SLOTS;
-            let tag = self.word(group).tag_at(slot);
-            // SAFETY: `group < groups`, within the fresh slab's control words.
-            unsafe {
-                let dst = ctrl.as_ptr().add(group);
-                *dst = Ctrl::<SLOTS>(*dst).with(slot, tag).0;
+        // SAFETY: raw::allocate zeroed these disjoint, exclusively owned control words.
+        let words = unsafe { slice::from_raw_parts_mut(ctrl.as_ptr(), groups) };
+        for (group, word) in words.iter_mut().enumerate() {
+            let source = self.table.word(group);
+            for slot in source.live() {
+                let index = group * SLOTS + slot;
+                let (k, v) = self.table.slot_entry(index);
+                let pair = (K::clone(k), V::clone(v));
+                // SAFETY: the destination has the same slot count and each slot is visited once.
+                unsafe { slots.as_ptr().add(index).write(pair) };
+                // Publish only complete pairs to the unwind guard before the next clone.
+                *word = Ctrl::<SLOTS>(*word).with(slot, source.tag_at(slot)).0;
+                guard.2 += 1;
             }
-            guard.2 += 1;
+            *word = source.0; // Preserve tombstones once all live pairs are in place.
         }
-        for group in 0..groups {
-            let source = self.word(group);
-            // SAFETY: `group < groups`, within the fresh slab's control words.
-            let mut word = Ctrl::<SLOTS>(unsafe { *ctrl.as_ptr().add(group) });
-            for slot in source.full() {
-                if source.tag_at(slot) == DEAD {
-                    word = word.with(slot, DEAD);
-                }
-            }
-            // SAFETY: `group < groups`, exclusive write to the fresh slab.
-            unsafe { *ctrl.as_ptr().add(group) = word.0 };
-        }
-        let hasher = S::clone(&self.hasher);
+        let hasher = S::clone(&self.table.hasher);
         let (ctrl, _, cloned_items) = DropGuard::dismiss(guard);
         Ok(Map {
-            ctrl,
-            groups: self.groups,
-            items: cloned_items,
-            growth_left: self.growth_left,
-            hasher,
-            _owns: PhantomData,
+            table: Compact {
+                ctrl,
+                groups: self.table.groups,
+                items: cloned_items,
+                growth_left: self.table.growth_left,
+                hasher,
+                _owns: PhantomData,
+            },
         })
     }
 
@@ -520,7 +557,7 @@ impl<K, V, S> Map<K, V, S> {
     #[inline]
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
-        let Self { ctrl, groups, items, .. } = self;
+        let Self { table: Compact { ctrl, groups, items, .. } } = self;
         // SAFETY: `ctrl` was allocated in `alloc` for `groups` groups with `items` live entries,
         // and `self` is consumed once.
         unsafe { free_parts::<K, V>(ctrl, u32_usize(groups), u32_usize(items), &alloc) };
@@ -531,7 +568,7 @@ impl<K, V, S> Map<K, V, S> {
     #[inline]
     #[blaze::consumes]
     pub fn drop_in_bump(self) {
-        let Self { ctrl, groups, items, .. } = self;
+        let Self { table: Compact { ctrl, groups, items, .. } } = self;
         // SAFETY: `ctrl` holds `items` live entries and `self` is consumed once.
         unsafe { drop_live_entries::<K, V>(ctrl, u32_usize(groups), u32_usize(items)) };
     }
@@ -541,7 +578,7 @@ impl<'a, K, V, S> DropWith<Alloc<'a>> for Map<K, V, S> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ctrl, groups, items, .. } = self;
+        let Self { table: Compact { ctrl, groups, items, .. } } = self;
         // SAFETY: `ctrl` was allocated in `cx` for `groups` groups with `items` live entries.
         unsafe { free_parts::<K, V>(ctrl, u32_usize(groups), u32_usize(items), &cx) };
     }
@@ -551,7 +588,7 @@ impl<'a, K, V, S> DropWith<Bump<'a>> for Map<K, V, S> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, _cx: Bump<'a>) {
-        let Self { ctrl, groups, items, .. } = self;
+        let Self { table: Compact { ctrl, groups, items, .. } } = self;
         // SAFETY: `ctrl` holds `items` live entries and `self` is consumed once.
         unsafe { drop_live_entries::<K, V>(ctrl, u32_usize(groups), u32_usize(items)) };
     }
@@ -561,7 +598,7 @@ impl<'a, K, V, S> DropWith<Arena<'a>> for Map<K, V, S> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, _cx: Arena<'a>) {
-        let Self { ctrl, groups, items, .. } = self;
+        let Self { table: Compact { ctrl, groups, items, .. } } = self;
         // SAFETY: `ctrl` holds `items` live entries and `self` is consumed once.
         unsafe { drop_live_entries::<K, V>(ctrl, u32_usize(groups), u32_usize(items)) };
     }
@@ -595,14 +632,39 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         }
     }
 
-    compact_lookup!();
+    /// Looks up `key` without requiring an allocator.
+    #[inline]
+    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get(key)
+    }
+
+    /// Looks up `key` mutably without requiring an allocator.
+    #[inline]
+    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get_mut(key)
+    }
+
+    /// Returns `true` if `key` is present.
+    #[inline]
+    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.contains_key(key)
+    }
 
     /// Reserves room for at least `additional` more entries without reallocating.
     #[inline]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
     using alloc: Alloc<'_>
     {
-        match raw::growth_plan(self.len(), u32_usize(self.growth_left), self.groups_usize(), additional)? {
+        match raw::growth_plan(self.len(), u32_usize(self.table.growth_left), self.table.groups_usize(), additional)? {
             None => Ok(()),
             Some(capacity) => self.try_resize(capacity),
         }
@@ -621,9 +683,12 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     pub fn try_shrink_to(&mut self, min: usize) -> Result<(), AllocFailure>
     using alloc: Alloc<'_>
     {
+        if min >= raw::limit(self.table.groups_usize()) {
+            return Ok(());
+        }
         let target = min.max(self.len());
         let groups = raw::groups_for(target)?;
-        if groups < self.groups_usize() {
+        if groups < self.table.groups_usize() {
             self.try_resize(target)?;
         }
         Ok(())
@@ -651,11 +716,11 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         debug_assert!(capacity >= self.len());
         let groups = raw::groups_for(capacity)?;
         if groups == 0 {
-            let old_ctrl = self.ctrl;
-            let old_groups = self.groups_usize();
-            self.ctrl = NonNull::dangling();
-            self.groups = 0;
-            self.growth_left = 0;
+            let old_ctrl = self.table.ctrl;
+            let old_groups = self.table.groups_usize();
+            self.table.ctrl = NonNull::dangling();
+            self.table.groups = 0;
+            self.table.growth_left = 0;
             // SAFETY: `self.len() == 0`, so no live entries remain in `old_ctrl`.
             unsafe { raw::deallocate::<(K, V), _>(old_ctrl, old_groups, &alloc) };
             return Ok(());
@@ -668,9 +733,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         let Ok(groups32) = u32::try_from(groups) else {
             return Err(overflow);
         };
-        let Some(room) = groups32.checked_mul(GROUP_LIMIT_U32) else {
-            return Err(overflow);
-        };
+        let growth_left = group_limit(groups32)?.checked_sub(self.table.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&alloc, groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
@@ -678,23 +741,23 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
             // SAFETY: fresh block allocated above in `alloc`, owns no live values on panic.
             unsafe { raw::deallocate::<(K, V), _>(c, g, &alloc) };
         });
-        // SAFETY: `self.parts()` holds `self.len()` live values; fresh block has
+        // SAFETY: `self.table.parts()` holds `self.len()` live values; fresh block has
         // `limit(groups) >= capacity >= len` and does not overlap `self`.
         let moved = unsafe {
             raw::rehash(
-                self.parts(),
+                self.table.parts(),
                 self.len(),
                 raw::Parts { ctrl, slots, groups },
-                |entry: &(K, V)| self.hash_of(&entry.0),
+                |entry: &(K, V)| self.table.hash_of(&entry.0),
             )
         };
         debug_assert_eq!(moved, self.len());
         let _ = DropGuard::dismiss(fresh_guard);
-        let old_ctrl = self.ctrl;
-        let old_groups = self.groups_usize();
-        self.ctrl = ctrl;
-        self.groups = groups32;
-        self.growth_left = room - self.items;
+        let old_ctrl = self.table.ctrl;
+        let old_groups = self.table.groups_usize();
+        self.table.ctrl = ctrl;
+        self.table.groups = groups32;
+        self.table.growth_left = growth_left;
         // SAFETY: every live value was bitwise-moved into the new slab above; free the old slab.
         unsafe { raw::deallocate::<(K, V), _>(old_ctrl, old_groups, &alloc) };
         Ok(())
@@ -703,28 +766,28 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     fn slot_for(&mut self, hash: u64, key: &K) -> Result<Result<usize, At<SLOTS>>, AllocFailure>
     using alloc: Alloc<'_>
     {
-        if self.growth_left > 0 {
-            return Ok(self.probe(hash, key));
+        if self.table.growth_left > 0 {
+            return Ok(self.table.probe(hash, key));
         }
-        if let Some(index) = self.find(hash, key) {
+        if let Some(index) = self.table.find(hash, key) {
             return Ok(Ok(index));
         }
         self.try_reserve(1)?;
-        Ok(Err(vacant(hash, self.groups_usize(), |group| self.word(group))))
+        Ok(Err(vacant(hash, self.table.groups_usize(), |group| self.table.word(group))))
     }
 
     /// Inserts `(key, value)`, returning the previous value if `key` was present.
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
     using alloc: Alloc<'_>
     {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
         match self.slot_for(hash, &key) {
             Ok(Ok(index)) => {
-                let slot = self.slot_entry_mut(index);
+                let slot = self.table.slot_entry_mut(index);
                 Ok(Some(blaze_own::replace_linear(&mut slot.1, value)))
             }
             Ok(Err(at)) => {
-                self.put(at, hash, (key, value));
+                self.table.put(at, hash, (key, value));
                 Ok(None)
             }
             Err(why) => Err(Refused { value: (key, value), why }),
@@ -746,7 +809,15 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     pub fn try_entry(&mut self, key: K) -> Result<Entry<'_, K, V, S>, Refused<K>>
     using alloc: Alloc<'_>
     {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
+        #[cfg(test)]
+        {
+            use crate::frame_map::plant::{self, FrameMapPlant};
+            if plant::on(FrameMapPlant::EntryMissesHeld) && self.table.growth_left > 0 {
+                let at = vacant(hash, self.table.groups_usize(), |group| self.table.word(group));
+                return Ok(Entry::Vacant(VacantEntry { map: self, key, hash, at }));
+            }
+        }
         match self.slot_for(hash, &key) {
             Ok(Ok(index)) => Ok(Entry::Occupied(OccupiedEntry { map: self, index })),
             Ok(Err(at)) => Ok(Entry::Vacant(VacantEntry { map: self, key, hash, at })),
@@ -774,26 +845,26 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        if self.growth_left == 0 {
-            if let Some(index) = self.find(hash, key) {
-                return Ok(&mut self.slot_entry_mut(index).1);
+        let hash = self.table.hasher.hash_for::<K>(key);
+        if self.table.growth_left == 0 {
+            if let Some(index) = self.table.find(hash, key) {
+                return Ok(&mut self.table.slot_entry_mut(index).1);
             }
             self.try_reserve(1)?;
         }
-        let slot = self.probe(hash, key);
+        let slot = self.table.probe(hash, key);
         let index = match slot {
             Ok(index) => index,
             Err(at) => {
                 let entry = make(key);
                 debug_assert!(
-                    key.equivalent(&entry.0) && self.hash_of(&entry.0) == hash,
+                    key.equivalent(&entry.0) && self.table.hash_of(&entry.0) == hash,
                     "cap::Map::get_or_insert_with: `make` built a key not equal to the queried key"
                 );
-                self.put(at, hash, entry)
+                self.table.put(at, hash, entry)
             }
         };
-        Ok(&mut self.slot_entry_mut(index).1)
+        Ok(&mut self.table.slot_entry_mut(index).1)
     }
 
     /// [`Self::try_get_or_insert_with`], panicking with [`AllocFailure`] on overflow or OOM.
@@ -820,8 +891,8 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let index = self.find_key(key)?;
-        let (k, v) = self.slot_entry(index);
+        let index = self.table.find_key(key)?;
+        let (k, v) = self.table.slot_entry(index);
         Some((k, v))
     }
 
@@ -839,8 +910,8 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let index = self.find_key(key)?;
-        Some(self.take(index))
+        let index = self.table.find_key(key)?;
+        Some(self.table.take(index))
     }
 }
 
@@ -919,37 +990,37 @@ impl<'a, K, V, S> Entry<'a, K, V, S> {
 impl<'a, K, V, S> OccupiedEntry<'a, K, V, S> {
     #[inline]
     pub fn key(&self) -> &K {
-        &self.map.slot_entry(self.index).0
+        &self.map.table.slot_entry(self.index).0
     }
 
     #[inline]
     pub fn get(&self) -> &V {
-        &self.map.slot_entry(self.index).1
+        &self.map.table.slot_entry(self.index).1
     }
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut V {
-        &mut self.map.slot_entry_mut(self.index).1
+        &mut self.map.table.slot_entry_mut(self.index).1
     }
 
     #[inline]
     pub fn into_mut(self) -> &'a mut V {
-        &mut self.map.slot_entry_mut(self.index).1
+        &mut self.map.table.slot_entry_mut(self.index).1
     }
 
     #[inline]
     pub fn insert(&mut self, value: V) -> V {
-        blaze_own::replace_linear(&mut self.map.slot_entry_mut(self.index).1, value)
+        blaze_own::replace_linear(&mut self.map.table.slot_entry_mut(self.index).1, value)
     }
 
     #[inline]
     pub fn remove(self) -> V {
-        self.map.take(self.index).1
+        self.map.table.take(self.index).1
     }
 
     #[inline]
     pub fn remove_entry(self) -> (K, V) {
-        self.map.take(self.index)
+        self.map.table.take(self.index)
     }
 }
 
@@ -966,8 +1037,8 @@ impl<'a, K, V, S> VacantEntry<'a, K, V, S> {
 
     #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
-        let index = self.map.put(self.at, self.hash, (self.key, value));
-        &mut self.map.slot_entry_mut(index).1
+        let index = self.map.table.put(self.at, self.hash, (self.key, value));
+        &mut self.map.table.slot_entry_mut(index).1
     }
 }
 
@@ -1085,22 +1156,34 @@ impl<T, S> Set<T, S> {
     }
 }
 
-macro_rules! set_drop {
-    ($set:ident, $context:ident) => {
-        impl<'a, T, S> DropWith<$context<'a>> for $set<T, S> {
-            #[inline]
-            #[blaze::consumes]
-            fn drop_with(self, cx: $context<'a>) {
-                let Self { map } = self;
-                map.drop_with(cx);
-            }
-        }
-    };
+// Automatic DropWith resolution can delegate a generic context only through a
+// bare type parameter. All three set wrappers delegate through a concrete map.
+impl<'a, T, S> DropWith<Alloc<'a>> for Set<T, S> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { map } = self;
+        map.drop_with(cx);
+    }
 }
 
-set_drop!(Set, Alloc);
-set_drop!(Set, Bump);
-set_drop!(Set, Arena);
+impl<'a, T, S> DropWith<Bump<'a>> for Set<T, S> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { map } = self;
+        map.drop_with(cx);
+    }
+}
+
+impl<'a, T, S> DropWith<Arena<'a>> for Set<T, S> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { map } = self;
+        map.drop_with(cx);
+    }
+}
 
 impl<T: Eq, S: KeyHash<T>> Set<T, S> {
     #[inline]
@@ -1179,10 +1262,17 @@ impl<T: Eq, S: KeyHash<T>> Set<T, S> {
     pub fn try_replace(&mut self, value: T) -> Result<Option<T>, Refused<T>>
     using alloc: Alloc<'_>
     {
-        let old = self.take(&value);
-        match self.map.try_insert(value, ()) {
-            Ok(_) => Ok(old),
-            Err(Refused { value: (v, ()), why }) => Err(Refused { value: v, why }),
+        let hash = self.map.table.hash_of(&value);
+        match self.map.slot_for(hash, &value) {
+            Ok(Ok(index)) => {
+                let slot = self.map.table.slot_entry_mut(index);
+                Ok(Some(blaze_own::replace_linear(&mut slot.0, value)))
+            }
+            Ok(Err(at)) => {
+                self.map.table.put(at, hash, (value, ()));
+                Ok(None)
+            }
+            Err(why) => Err(Refused { value, why }),
         }
     }
 
@@ -1250,38 +1340,38 @@ pub struct Iter<'a, K, V> {
     marker: PhantomData<&'a (K, V)>,
 }
 
-macro_rules! compact_iter {
-    () => {
-        impl<'a, K, V> Iterator for Iter<'a, K, V> {
-            type Item = (&'a K, &'a V);
-
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                let index = self.live.next_in(self.ctrl, self.groups)?;
-                // SAFETY: `index` is live and borrowed for `'a`.
-                let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
-                Some((k, v))
-            }
-
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                let rem = self.live.left();
-                (rem, Some(rem))
-            }
-        }
-
-        impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
-            #[inline]
-            fn len(&self) -> usize {
-                self.live.left()
-            }
-        }
-
-        impl<K, V> FusedIterator for Iter<'_, K, V> {}
-    };
+impl<K, V> Iter<'_, K, V> {
+    pub(crate) fn snapshot(&self) -> Self {
+        Self { live: self.live.clone(), ctrl: self.ctrl, groups: self.groups, slots: self.slots, marker: PhantomData }
+    }
 }
 
-compact_iter!();
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = self.live.next_in(self.ctrl, self.groups)?;
+        // SAFETY: `index` is live and borrowed for `'a`.
+        let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
+        Some((k, v))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.live.left();
+        (rem, Some(rem))
+    }
+}
+
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.live.left()
+    }
+}
+
+impl<K, V> FusedIterator for Iter<'_, K, V> {}
 
 /// Mutable iterator over live `(&K, &mut V)` entries of a [`Map`].
 pub struct IterMut<'a, K, V> {
@@ -1328,30 +1418,56 @@ pub struct Values<'a, K, V>(Iter<'a, K, V>);
 /// Iterator over live `&mut V` values of a [`Map`].
 pub struct ValuesMut<'a, K, V>(IterMut<'a, K, V>);
 
-macro_rules! project_iter {
-    ($name:ident, $item:ty, $project:expr) => {
-        impl<'a, K, V> Iterator for $name<'a, K, V> {
-            type Item = $item;
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
 
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                self.0.next().map($project)
-            }
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(k, _)| k)
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.0.size_hint()
-            }
-        }
-
-        impl<K, V> ExactSizeIterator for $name<'_, K, V> {}
-        impl<K, V> FusedIterator for $name<'_, K, V> {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-project_iter!(Keys, &'a K, |(k, _)| k);
-project_iter!(Values, &'a V, |(_, v)| v);
-project_iter!(ValuesMut, &'a mut V, |(_, v)| v);
+impl<K, V> ExactSizeIterator for Keys<'_, K, V> {}
+impl<K, V> FusedIterator for Keys<'_, K, V> {}
+
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V> ExactSizeIterator for Values<'_, K, V> {}
+impl<K, V> FusedIterator for Values<'_, K, V> {}
+
+impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
+impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
 
 /// Iterator over live `&T` elements of a [`Set`].
 pub struct SetIter<'a, T>(Keys<'a, T, ()>);
@@ -1387,14 +1503,6 @@ struct OrderSlot<K, V> {
     hash: u64,
     key: K,
     value: V,
-}
-
-#[inline]
-fn order_held(at: usize) -> u32 {
-    match u32::try_from(at) {
-        Ok(v) => v,
-        Err(_) => panic!("blaze_hash::cap::OrderMap: exceeds u32::MAX entries"),
-    }
 }
 
 /// Zero-stored-allocator insertion-ordered hash map (**40 B** on 64-bit with a zero-sized hasher,
@@ -1433,9 +1541,6 @@ const _: () = assert!(size_of::<Option<OrderSet<u64>>>() == 40);
 unsafe impl<K: Send, V: Send, S: Send> Send for OrderMap<K, V, S> {}
 // SAFETY: `&OrderMap` exposes only `&K`, `&V`, and `&S`.
 unsafe impl<K: Sync, V: Sync, S: Sync> Sync for OrderMap<K, V, S> {}
-
-unsafe impl<T: Send, S: Send> Send for OrderSet<T, S> {}
-unsafe impl<T: Sync, S: Sync> Sync for OrderSet<T, S> {}
 
 impl<K, V> OrderMap<K, V, FixedState> {
     /// Creates an empty insertion-ordered map on [`FixedState`] with zero allocations.
@@ -1553,67 +1658,46 @@ impl<K, V, S> OrderMap<K, V, S> {
         unsafe { *self.idx_slots().as_ptr().add(slot) = val };
     }
 
-    #[cold]
-    #[inline(never)]
-    fn try_resize_index(&mut self, capacity: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        let groups = raw::groups_for(capacity)?;
-        if groups == 0 {
-            let old_ctrl = self.idx_ctrl;
-            let old_groups = self.idx_groups_usize();
-            self.idx_ctrl = NonNull::dangling();
-            self.idx_groups = 0;
-            self.idx_growth_left = 0;
-            // SAFETY: `idx_items == 0`, old table is empty.
-            unsafe { raw::deallocate::<u32, _>(old_ctrl, old_groups, &alloc) };
-            return Ok(());
-        }
-        let overflow = AllocFailure::CapacityOverflow {
-            what: WHAT,
-            len: self.len(),
-            additional: capacity.saturating_sub(self.len()),
-        };
-        let Ok(groups32) = u32::try_from(groups) else {
-            return Err(overflow);
-        };
-        let Some(room) = groups32.checked_mul(GROUP_LIMIT_U32) else {
-            return Err(overflow);
-        };
-        let (ctrl, slots) = raw::allocate::<u32, _>(&alloc, groups)?;
-        let entries = self.entries.as_slice();
-        // SAFETY: `self.idx_parts()` holds `idx_items` live `u32` indices into `entries`;
-        // fresh table has `limit(groups) >= capacity >= idx_items` and does not overlap.
-        let moved = unsafe {
-            raw::rehash(
-                self.idx_parts(),
-                u32_usize(self.idx_items),
-                raw::Parts { ctrl, slots, groups },
-                |&at: &u32| entries[u32_usize(at)].hash,
-            )
-        };
-        debug_assert_eq!(moved, u32_usize(self.idx_items));
-        let old_ctrl = self.idx_ctrl;
-        let old_groups = self.idx_groups_usize();
-        self.idx_ctrl = ctrl;
-        self.idx_groups = groups32;
-        self.idx_growth_left = room - self.idx_items;
-        // SAFETY: all `u32` indices moved into fresh table; free old slab.
-        unsafe { raw::deallocate::<u32, _>(old_ctrl, old_groups, &alloc) };
-        Ok(())
-    }
-
-    /// Reserves room for at least `additional` more entries in both dense storage and index table.
+    /// Reserves room in both dense storage and the index. A refusal leaves both slabs intact.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
     using alloc: Alloc<'_>
     {
-        self.entries.try_reserve(additional)?;
-        if let Some(cap) = raw::growth_plan(
+        let Some(capacity) = raw::growth_plan(
             u32_usize(self.idx_items),
             u32_usize(self.idx_growth_left),
             self.idx_groups_usize(),
             additional,
-        )? {
-            self.try_resize_index(cap)?;
-        }
+        )? else {
+            return self.entries.try_reserve(additional);
+        };
+        let groups = raw::groups_for(capacity)?;
+        let overflow = AllocFailure::CapacityOverflow {
+            what: WHAT,
+            len: self.len(),
+            additional,
+        };
+        let Ok(groups32) = u32::try_from(groups) else {
+            return Err(overflow);
+        };
+        let room = group_limit(groups32)?;
+        // Reject an impossible dense layout before requesting the index slab.
+        let needed = self.len().checked_add(additional).ok_or(overflow)?;
+        raw::layout_for(Layout::array::<OrderSlot<K, V>>(needed), overflow)?;
+        let (ctrl, _) = raw::allocate::<u32, _>(&alloc, groups)?;
+        let pending = DropGuard::new(ctrl, |fresh| {
+            // SAFETY: the fresh index is empty and unpublished until dense growth succeeds.
+            unsafe { raw::deallocate::<u32, _>(fresh, groups, &alloc) };
+        });
+        self.entries.try_reserve(additional)?;
+        let old_ctrl = self.idx_ctrl;
+        let old_groups = self.idx_groups_usize();
+        self.idx_ctrl = DropGuard::dismiss(pending);
+        self.idx_groups = groups32;
+        self.idx_items = 0;
+        self.idx_growth_left = room;
+        self.link_entries();
+        // SAFETY: the new index was rebuilt from dense entries. The old slab owns only u32s.
+        unsafe { raw::deallocate::<u32, _>(old_ctrl, old_groups, &alloc) };
         Ok(())
     }
 
@@ -1662,23 +1746,24 @@ impl<K, V, S> OrderMap<K, V, S> {
             self.set_idx_word(g, Ctrl::<SLOTS>(0));
         }
         self.idx_items = 0;
-        self.idx_growth_left = self.idx_groups * GROUP_LIMIT_U32;
+        self.idx_growth_left = match group_limit(self.idx_groups) {
+            Ok(room) => room,
+            Err(err) => fail(err),
+        };
     }
 
     fn relink(&mut self) {
         self.idx_clear();
-        let len = self.entries.len();
-        for at in 0..len {
-            let hash = self.entries[at].hash;
-            self.idx_insert_unique(hash, order_held(at));
-        }
+        self.link_entries();
     }
 
-    fn unlink(&mut self, hash: u64, at: u32) {
-        let Some(slot) = self.idx_find_slot(hash, |v| v == at) else {
-            unreachable!("cap::OrderMap: every live entry index must exist in index table");
-        };
-        self.idx_remove_slot(slot);
+    fn link_entries(&mut self) {
+        // Every insertion advances idx_items to the next dense position,
+        // already bounded by the checked u32 capacity of the empty index.
+        while let Some(entry) = self.entries.as_slice().get(u32_usize(self.idx_items)) {
+            let hash = entry.hash;
+            self.idx_insert_unique(hash, self.idx_items);
+        }
     }
 
     /// Removes every entry while keeping allocated memory.
@@ -1734,40 +1819,32 @@ impl<K, V, S> OrderMap<K, V, S> {
 
     /// Removes the last inserted entry in O(1); no other entry's index changes.
     pub fn pop(&mut self) -> Option<(K, V)> {
-        let last = self.entries.pop()?;
-        let at = order_held(self.entries.len());
-        self.unlink(last.hash, at);
-        Some((last.key, last.value))
+        self.swap_remove_index(self.len().checked_sub(1)?)
     }
 
     /// Removes the entry at `index` in O(1) by swapping the last entry into its slot.
     pub fn swap_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
+        let entries = self.entries.as_slice();
+        let hash = entries.get(index)?.hash;
+        let slot = self.idx_find_slot(hash, |v| u32_usize(v) == index)?;
+        let last = self.idx_items.checked_sub(1)?;
+        // Resolve both positions before changing either table.
+        if index != u32_usize(last) {
+            let moved = self.idx_find_slot(entries.last()?.hash, |v| v == last)?;
+            self.idx_slot_set(moved, self.idx_slot_get(slot));
         }
-        let target_hash = self.entries[index].hash;
-        self.unlink(target_hash, order_held(index));
+        self.idx_remove_slot(slot);
         let removed = self.entries.remove_swap(index);
-        if let Some(moved) = self.entries.as_slice().get(index) {
-            let moved_hash = moved.hash;
-            let was = order_held(self.entries.len());
-            let Some(slot) = self.idx_find_slot(moved_hash, |v| v == was) else {
-                unreachable!("cap::OrderMap: moved entry index must exist in index table");
-            };
-            self.idx_slot_set(slot, order_held(index));
-        }
         Some((removed.key, removed.value))
     }
 
     /// Removes the entry at `index` in O(n), preserving insertion order of remaining entries.
     pub fn shift_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        let target_hash = self.entries[index].hash;
-        self.unlink(target_hash, order_held(index));
+        let hash = self.entries.as_slice().get(index)?.hash;
+        let slot = self.idx_find_slot(hash, |v| u32_usize(v) == index)?;
+        let from = self.idx_slot_get(slot);
+        self.idx_remove_slot(slot);
         let removed = self.entries.remove_shift(index);
-        let from = order_held(index);
         let mut live = Live::over(self.idx_ctrl, self.idx_groups_usize(), u32_usize(self.idx_items));
         while let Some(slot) = live.next_in(self.idx_ctrl, self.idx_groups_usize()) {
             let cur = self.idx_slot_get(slot);
@@ -1780,27 +1857,15 @@ impl<K, V, S> OrderMap<K, V, S> {
 
     /// Keeps only entries where `keep(&k, &mut v)` returns `true`, preserving order.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut write = 0usize;
         let len = self.entries.len();
-        let mut changed = false;
-        for read in 0..len {
-            let keep_row = {
-                let slot = &mut self.entries[read];
-                keep(&slot.key, &mut slot.value)
-            };
-            if keep_row {
-                if write != read {
-                    self.entries.as_mut_slice().swap(write, read);
-                }
-                write += 1;
-            } else {
-                changed = true;
+        // CompactVec restores its surviving prefix and unvisited suffix before this
+        // guard runs, including when a predicate or an element destructor panics.
+        let mut map = DropGuard::new(self, |map| {
+            if map.entries.len() != len {
+                map.relink();
             }
-        }
-        if changed {
-            self.entries.truncate(write);
-            self.relink();
-        }
+        });
+        map.entries.retain_mut(|slot| keep(&slot.key, &mut slot.value));
     }
 
     /// Sorts entries by key in ascending order and relinks the index table.
@@ -1808,8 +1873,9 @@ impl<K, V, S> OrderMap<K, V, S> {
     where
         K: Ord,
     {
-        self.entries.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        self.relink();
+        // A panicking comparison can leave a partial permutation.
+        let mut map = DropGuard::new(self, Self::relink);
+        map.entries.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(&b.key));
     }
 
     /// Drops every entry and frees both buffers via `using alloc: Alloc<'_>`.
@@ -1870,10 +1936,12 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = self.hasher.hash_for::<K>(key);
         let entries = self.entries.as_slice();
         let found = self
-            .idx_find_slot(hash, |at| key.equivalent(&entries[u32_usize(at)].key))
+            .idx_find_slot(hash, |at| {
+                entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key))
+            })
             .map(|slot| u32_usize(self.idx_slot_get(slot)));
         (hash, found)
     }
@@ -1887,13 +1955,15 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     {
         let (hash, at) = self.find_entry(&key);
         if let Some(at) = at {
-            return Ok((at, Some(blaze_own::replace_linear(&mut self.entries[at].value, value))));
+            if let Some(entry) = self.entries.as_mut_slice().get_mut(at) {
+                return Ok((at, Some(blaze_own::replace_linear(&mut entry.value, value))));
+            }
         }
         if let Err(why) = self.try_reserve(1) {
             return Err(Refused { value: (key, value), why });
         }
         let at = self.entries.len();
-        let at_u32 = order_held(at);
+        let at_u32 = self.idx_items;
         self.entries.push(OrderSlot { hash, key, value });
         self.idx_insert_unique(hash, at_u32);
         Ok((at, None))
@@ -1926,7 +1996,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        self.find_entry(key).1.map(|at| &self.entries[at].value)
+        self.get_full(key).map(|(_, _, value)| value)
     }
 
     #[inline]
@@ -1935,7 +2005,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
         S: KeyHash<Q>,
     {
         let at = self.find_entry(key).1?;
-        Some(&mut self.entries[at].value)
+        Some(&mut self.entries.as_mut_slice().get_mut(at)?.value)
     }
 
     #[inline]
@@ -1944,7 +2014,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
         S: KeyHash<Q>,
     {
         let at = self.find_entry(key).1?;
-        let slot = &self.entries[at];
+        let slot = self.entries.as_slice().get(at)?;
         Some((at, &slot.key, &slot.value))
     }
 
@@ -2253,9 +2323,32 @@ impl<T: Eq, S: KeyHash<T>> OrderSet<T, S> {
     }
 }
 
-set_drop!(OrderSet, Alloc);
-set_drop!(OrderSet, Bump);
-set_drop!(OrderSet, Arena);
+impl<'a, T, S> DropWith<Alloc<'a>> for OrderSet<T, S> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { map } = self;
+        map.drop_with(cx);
+    }
+}
+
+impl<'a, T, S> DropWith<Bump<'a>> for OrderSet<T, S> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { map } = self;
+        map.drop_with(cx);
+    }
+}
+
+impl<'a, T, S> DropWith<Arena<'a>> for OrderSet<T, S> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { map } = self;
+        map.drop_with(cx);
+    }
+}
 
 impl<T: PartialEq, S> PartialEq for OrderSet<T, S> {
     fn eq(&self, other: &Self) -> bool {
@@ -2275,7 +2368,13 @@ impl<T: Eq, S> Eq for OrderSet<T, S> {}
 /// Each of the [`SHARDS`] shards is isolated on its own 128-byte cache line (Rule 86) and backed
 /// by a zero-stored-allocator [`super::Map<K, V, S>`] guarded by a bounded spinlock (Rule 18).
 pub mod shared {
-    use super::*;
+    #[cfg(target_pointer_width = "64")]
+    use super::size_of;
+    use super::{
+        Alloc, AllocFailure, Allocator, Arena, AtomicBool, AtomicUsize, Bump, Compact, DropGuard,
+        DropWith, Equivalent, FixedState, KeyHash, Layout, NonNull, Ordering, PhantomData, Refused,
+        UnsafeCell, WHAT, fail, hint, mem, raw, slice, u32_usize,
+    };
 
     /// Number of cache-line-isolated shards per concurrent table (power of two).
     pub const SHARDS: usize = 64;
@@ -2284,27 +2383,15 @@ pub mod shared {
     /// Maximum spin iterations before turning a stuck lock into a loud failure (Rule 18).
     const MAX_LOCK_SPINS: u32 = 1_000_000;
 
-    /// Non-linear raw shard state layout-identical to `super::Map<K, V, S>` (`#[repr(C)]`),
-    /// allowing `UnsafeCell` storage inside [`Shard`] while the outer [`Map`] enforces linearity.
-    #[repr(C)]
-    struct ShardState<K, V, S> {
-        ctrl: NonNull<u64>,
-        groups: u32,
-        items: u32,
-        growth_left: u32,
-        hasher: S,
-        _owns: PhantomData<(K, V)>,
-    }
-
     #[repr(align(128))]
     struct Shard<K, V, S> {
         locked: AtomicBool,
-        len: AtomicUsize,
-        map: UnsafeCell<ShardState<K, V, S>>,
+        map: UnsafeCell<Compact<K, V, S, false>>,
     }
 
     struct ShardGuard<'a, K, V, S> {
         shard: &'a Shard<K, V, S>,
+        count: Option<(&'a AtomicUsize, usize)>,
     }
 
     impl<'a, K, V, S> ShardGuard<'a, K, V, S> {
@@ -2316,7 +2403,7 @@ pub mod shared {
                     .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return Self { shard };
+                    return Self { shard, count: None };
                 }
                 hint::spin_loop();
             }
@@ -2325,26 +2412,38 @@ pub mod shared {
 
         #[inline]
         fn map_ref(&self) -> &super::Map<K, V, S> {
-            // SAFETY: `ShardState<K, V, S>` and `super::Map<K, V, S>` are identical `#[repr(C)]`
-            // structs, and this guard holds exclusive ownership of `self.shard.locked`.
+            // SAFETY: super::Map is a single-field repr(C) wrapper around this Compact
+            // at offset zero. The guard holds the shard lock for the borrow.
             unsafe { &*self.shard.map.get().cast::<super::Map<K, V, S>>() }
         }
 
         #[inline]
         fn map_mut(&mut self) -> &mut super::Map<K, V, S> {
-            // SAFETY: identical `#[repr(C)]` layout, exclusive access via lock + `&mut self`.
+            // SAFETY: same layout as in map_ref, exclusive access via lock and `&mut self`.
             unsafe { &mut *self.shard.map.get().cast::<super::Map<K, V, S>>() }
         }
 
         #[inline]
-        fn sync_len(&self) {
-            self.shard.len.store(self.map_ref().len(), Ordering::Relaxed);
+        fn lock_for_update(shard: &'a Shard<K, V, S>, total: &'a AtomicUsize) -> Self {
+            let mut guard = Self::lock(shard);
+            guard.count = Some((total, guard.map_ref().len()));
+            guard
         }
     }
 
     impl<K, V, S> Drop for ShardGuard<'_, K, V, S> {
         #[inline]
         fn drop(&mut self) {
+            // Commit the count before unlocking, including on callback or destructor
+            // unwind. Entry access synchronizes through the shard lock.
+            if let Some((total, before)) = self.count {
+                let after = self.map_ref().len();
+                if after > before {
+                    total.fetch_add(after - before, Ordering::Relaxed);
+                } else if after < before {
+                    total.fetch_sub(before - after, Ordering::Relaxed);
+                }
+            }
             self.shard.locked.store(false, Ordering::Release);
         }
     }
@@ -2375,19 +2474,18 @@ pub mod shared {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(size_of::<Option<Set<u64>>>() == 16);
 
-    // SAFETY: each shard guards its `cap::Map` under mutual exclusion; keys, values, and hasher
-    // move/share across threads under `Send + Sync`.
+    // SAFETY: the array is uniquely owned and all its keys, values and hashers are Send.
     unsafe impl<K: Send + Sync, V: Send + Sync, S: Send + Sync> Send for Map<K, V, S> {}
-    // SAFETY: as above.
+    // SAFETY: Acquire/Release shard locks serialize access to Send contents. The outer
+    // hasher is Sync and the relaxed count is atomic and never authorizes entry access.
     unsafe impl<K: Send + Sync, V: Send + Sync, S: Send + Sync> Sync for Map<K, V, S> {}
 
-    unsafe impl<T: Send + Sync, S: Send + Sync> Send for Set<T, S> {}
-    unsafe impl<T: Send + Sync, S: Send + Sync> Sync for Set<T, S> {}
-
     #[inline]
-    fn shards_layout<K, V, S>() -> Layout {
-        // SAFETY: `SHARDS == 64`, never overflows `Layout::array`.
-        Layout::array::<Shard<K, V, S>>(SHARDS).expect("shard array layout")
+    fn shards_layout<K, V, S>() -> Result<Layout, AllocFailure> {
+        raw::layout_for(
+            Layout::array::<Shard<K, V, S>>(SHARDS),
+            AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: SHARDS },
+        )
     }
 
     impl<K, V> Map<K, V, FixedState> {
@@ -2427,27 +2525,35 @@ pub mod shared {
     impl<K, V, S: Clone> Map<K, V, S> {
         /// Allocates a sharded concurrent map on `hasher` from `using alloc: Alloc<'_>`.
         pub fn try_with_hasher(hasher: S) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-            let layout = shards_layout::<K, V, S>();
+            Self::try_init_shards(hasher, |_| Ok(()))
+        }
+
+        fn try_init_shards(
+            hasher: S,
+            init: impl FnOnce(&[Shard<K, V, S>]) -> Result<(), AllocFailure>,
+        ) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+            let layout = shards_layout::<K, V, S>()?;
             let block = alloc
                 .allocate(layout)
-                .map_err(|_| AllocFailure::Refused { what: WHAT, layout })?;
+                .map_err(|core::alloc::AllocError| AllocFailure::Refused { what: WHAT, layout })?;
             let shards: NonNull<Shard<K, V, S>> = block.cast();
+            let mut initialized = DropGuard::new(0usize, |count| {
+                // SAFETY: this unpublished array belongs to alloc. Only the counted prefix
+                // has initialized shard states if cloning or reserving a shard fails.
+                unsafe { free_shared_shards(shards, count, Some(&alloc)) };
+            });
             for i in 0..SHARDS {
                 let shard = Shard {
                     locked: AtomicBool::new(false),
-                    len: AtomicUsize::new(0),
-                    map: UnsafeCell::new(ShardState {
-                        ctrl: NonNull::dangling(),
-                        groups: 0,
-                        items: 0,
-                        growth_left: 0,
-                        hasher: hasher.clone(),
-                        _owns: PhantomData,
-                    }),
+                    map: UnsafeCell::new(Compact::new(hasher.clone())),
                 };
                 // SAFETY: `i < SHARDS` lies within the freshly allocated shard array.
                 unsafe { shards.as_ptr().add(i).write(shard) };
+                *initialized += 1;
             }
+            // SAFETY: the guard owns all SHARDS initialized above until reservation succeeds.
+            init(unsafe { slice::from_raw_parts(shards.as_ptr(), SHARDS) })?;
+            let _ = DropGuard::dismiss(initialized);
             Ok(Self { shards, approx_len: AtomicUsize::new(0), hasher, _owns: PhantomData })
         }
 
@@ -2469,19 +2575,15 @@ pub mod shared {
             K: Eq,
             S: KeyHash<K>,
         {
-            let map = Self::try_with_hasher(hasher)?;
-            if capacity > 0 {
-                let per_shard = capacity.div_ceil(SHARDS);
-                for shard in map.shard_slice() {
-                    let mut guard = ShardGuard::lock(shard);
-                    if let Err(err) = guard.map_mut().try_reserve(per_shard) {
-                        drop(guard);
-                        map.free();
-                        return Err(err);
+            Self::try_init_shards(hasher, |shards| {
+                if capacity > 0 {
+                    let per_shard = crate::raw::groups_needed(capacity, SHARDS);
+                    for shard in shards {
+                        ShardGuard::lock(shard).map_mut().try_reserve(per_shard)?;
                     }
                 }
-            }
-            Ok(map)
+                Ok(())
+            })
         }
 
         #[inline]
@@ -2508,19 +2610,25 @@ pub mod shared {
 
         #[inline]
         fn shard_for_hash(&self, hash: u64) -> &Shard<K, V, S> {
-            let idx = (hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize;
-            &self.shard_slice()[idx]
+            // The high log2(SHARDS) bits fit in usize on every target.
+            let idx = usize::try_from(hash >> (u64::BITS - SHARDS.trailing_zeros()))
+                .unwrap_or_else(|_| fail(AllocFailure::CapacityOverflow { what: WHAT, len: SHARDS, additional: 1 }));
+            match self.shard_slice().get(idx) {
+                Some(shard) => shard,
+                None => fail(AllocFailure::CapacityOverflow { what: WHAT, len: SHARDS, additional: 1 }),
+            }
         }
 
-        /// Exact entry count summed across all shards.
+        /// Read one snapshot. Summing separately sampled shards can report zero
+        /// even if a concurrent insert precedes removal of the last old entry.
         pub fn len(&self) -> usize {
-            self.shard_slice().iter().map(|s| s.len.load(Ordering::Relaxed)).sum()
+            self.approx_len.load(Ordering::Relaxed)
         }
 
         /// O(1) approximate entry count.
         #[inline]
         pub fn approx_len(&self) -> usize {
-            self.approx_len.load(Ordering::Relaxed)
+            self.len()
         }
 
         #[inline]
@@ -2546,27 +2654,16 @@ pub mod shared {
         /// Keeps only entries where `keep(&k, &mut v)` returns `true`.
         pub fn retain(&self, mut keep: impl FnMut(&K, &mut V) -> bool) {
             for shard in self.shard_slice() {
-                let mut guard = ShardGuard::lock(shard);
-                let before = guard.map_ref().len();
+                let mut guard = ShardGuard::lock_for_update(shard, &self.approx_len);
                 guard.map_mut().retain(&mut keep);
-                let after = guard.map_ref().len();
-                guard.sync_len();
-                if before > after {
-                    self.approx_len.fetch_sub(before - after, Ordering::Relaxed);
-                }
             }
         }
 
         /// Clears all entries from every shard while keeping backing allocations.
         pub fn clear(&self) {
             for shard in self.shard_slice() {
-                let mut guard = ShardGuard::lock(shard);
-                let before = guard.map_ref().len();
+                let mut guard = ShardGuard::lock_for_update(shard, &self.approx_len);
                 guard.map_mut().clear();
-                guard.sync_len();
-                if before > 0 {
-                    self.approx_len.fetch_sub(before, Ordering::Relaxed);
-                }
             }
         }
 
@@ -2576,7 +2673,7 @@ pub mod shared {
         pub fn free(self) using alloc: Alloc<'_> {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; every shard and the array belong to `alloc`.
-            unsafe { free_shared_shards(shards, Some(&alloc)) };
+            unsafe { free_shared_shards(shards, SHARDS, Some(&alloc)) };
         }
 
         /// Drops live entries across shards without freeing backing memory (0 instructions when
@@ -2586,36 +2683,53 @@ pub mod shared {
         pub fn drop_in_bump(self) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; bump arena reclaims slabs in O(1).
-            unsafe { free_shared_shards(shards, None) };
+            unsafe { free_shared_shards(shards, SHARDS, None) };
         }
     }
 
+    /// # Safety
+    /// Transfer exclusive ownership of a full-sized array with exactly its first
+    /// `initialized <= SHARDS` shards live. The array and slabs belong to the supplied
+    /// allocator, or to an arena that will reclaim their storage when `alloc` is None.
     #[inline]
-    unsafe fn free_shared_shards<K, V, S>(shards: NonNull<Shard<K, V, S>>, alloc: Option<&Alloc<'_>>) {
+    unsafe fn free_shared_shards<K, V, S>(
+        shards: NonNull<Shard<K, V, S>>,
+        initialized: usize,
+        alloc: Option<&Alloc<'_>>,
+    ) {
         if alloc.is_none() && !mem::needs_drop::<(K, V)>() && !mem::needs_drop::<S>() {
             return;
         }
         let _array = DropGuard::new(alloc, |alloc| {
             if let Some(a) = alloc {
-                // SAFETY: `shards` was allocated in `a` with `shards_layout::<K, V, S>()`.
-                unsafe { a.deallocate(shards.cast(), shards_layout::<K, V, S>()) };
+                let layout = match shards_layout::<K, V, S>() {
+                    Ok(layout) => layout,
+                    Err(err) => fail(err),
+                };
+                // SAFETY: the caller transfers the full array allocated in a, even for a prefix.
+                unsafe { a.deallocate(shards.cast(), layout) };
             }
         });
-        for i in 0..SHARDS {
-            // SAFETY: `self` was consumed exclusively; each shard `i` is read out once.
-            let shard = unsafe { shards.as_ptr().add(i).read() };
-            let ShardState { ctrl, groups, items, .. } = shard.map.into_inner();
-            match alloc {
-                Some(a) => {
-                    // SAFETY: `ctrl` was allocated in `a` for `groups` groups with `items` live entries.
-                    unsafe { super::free_parts::<K, V>(ctrl, u32_usize(groups), u32_usize(items), a) };
-                }
-                None => {
-                    // SAFETY: `ctrl` holds `items` live entries; bump arena reclaims the slab in O(1).
-                    unsafe { super::drop_live_entries::<K, V>(ctrl, u32_usize(groups), u32_usize(items)) };
-                }
+        raw::finish_on_unwind(initialized, |remaining| {
+            while *remaining != 0 {
+                *remaining -= 1;
+                // SAFETY: this shard just left the exclusively owned initialized prefix.
+                let shard = unsafe { shards.as_ptr().add(*remaining).read() };
+                let Compact { ctrl, groups, items, hasher, .. } = shard.map.into_inner();
+                let slab = DropGuard::new((ctrl, u32_usize(groups), u32_usize(items)), |(c, g, n)| {
+                    // SAFETY: the moved shard owns n live entries in g groups. Its slab
+                    // belongs to the supplied allocator or will be reclaimed by the arena.
+                    unsafe {
+                        match alloc {
+                            Some(a) => super::free_parts::<K, V>(c, g, n, a),
+                            None => super::drop_live_entries::<K, V>(c, g, n),
+                        }
+                    }
+                });
+                drop(hasher);
+                drop(slab);
             }
-        }
+        });
     }
 
     impl<'a, K, V, S> DropWith<Alloc<'a>> for Map<K, V, S> {
@@ -2624,7 +2738,7 @@ pub mod shared {
         fn drop_with(self, cx: Alloc<'a>) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; shards were allocated in `cx`.
-            unsafe { free_shared_shards(shards, Some(&cx)) };
+            unsafe { free_shared_shards(shards, SHARDS, Some(&cx)) };
         }
     }
 
@@ -2634,7 +2748,7 @@ pub mod shared {
         fn drop_with(self, _cx: Bump<'a>) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; bump arena reclaims memory in O(1).
-            unsafe { free_shared_shards(shards, None) };
+            unsafe { free_shared_shards(shards, SHARDS, None) };
         }
     }
 
@@ -2644,7 +2758,7 @@ pub mod shared {
         fn drop_with(self, _cx: Arena<'a>) {
             let Self { shards, .. } = self;
             // SAFETY: `self` is consumed exclusively; arena reclaims memory in O(1).
-            unsafe { free_shared_shards(shards, None) };
+            unsafe { free_shared_shards(shards, SHARDS, None) };
         }
     }
 
@@ -2654,7 +2768,7 @@ pub mod shared {
         where
             S: KeyHash<Q>,
         {
-            <S as KeyHash<Q>>::hash_key(&self.hasher, key)
+            self.hasher.hash_for::<K>(key)
         }
 
         pub fn try_insert(&self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
@@ -2662,13 +2776,8 @@ pub mod shared {
         {
             let hash = self.hash_of(&key);
             let shard = self.shard_for_hash(hash);
-            let mut guard = ShardGuard::lock(shard);
-            let prev = guard.map_mut().try_insert(key, value)?;
-            if prev.is_none() {
-                guard.sync_len();
-                self.approx_len.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(prev)
+            let mut guard = ShardGuard::lock_for_update(shard, &self.approx_len);
+            guard.map_mut().try_insert(key, value)
         }
 
         #[inline]
@@ -2728,15 +2837,9 @@ pub mod shared {
             S: KeyHash<Q>,
         {
             let hash = self.hash_of(key);
-            let mut guard = ShardGuard::lock(self.shard_for_hash(hash));
-            let before = guard.map_ref().len();
+            let mut guard = ShardGuard::lock_for_update(self.shard_for_hash(hash), &self.approx_len);
             let val = guard.map_mut().try_get_or_insert_with(key, make)?;
-            let out = f(val);
-            if guard.map_ref().len() > before {
-                guard.sync_len();
-                self.approx_len.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(out)
+            Ok(f(val))
         }
 
         #[inline]
@@ -2780,13 +2883,8 @@ pub mod shared {
             S: KeyHash<Q>,
         {
             let hash = self.hash_of(key);
-            let mut guard = ShardGuard::lock(self.shard_for_hash(hash));
-            let removed = guard.map_mut().remove_entry(key);
-            if removed.is_some() {
-                guard.sync_len();
-                self.approx_len.fetch_sub(1, Ordering::Relaxed);
-            }
-            removed
+            let mut guard = ShardGuard::lock_for_update(self.shard_for_hash(hash), &self.approx_len);
+            guard.map_mut().remove_entry(key)
         }
     }
 
@@ -2928,18 +3026,42 @@ pub mod shared {
         }
     }
 
-    set_drop!(Set, Alloc);
-    set_drop!(Set, Bump);
-    set_drop!(Set, Arena);
+    impl<'a, T, S> DropWith<Alloc<'a>> for Set<T, S> {
+        #[inline]
+        #[blaze::consumes]
+        fn drop_with(self, cx: Alloc<'a>) {
+            let Self { map } = self;
+            map.drop_with(cx);
+        }
+    }
+
+    impl<'a, T, S> DropWith<Bump<'a>> for Set<T, S> {
+        #[inline]
+        #[blaze::consumes]
+        fn drop_with(self, cx: Bump<'a>) {
+            let Self { map } = self;
+            map.drop_with(cx);
+        }
+    }
+
+    impl<'a, T, S> DropWith<Arena<'a>> for Set<T, S> {
+        #[inline]
+        #[blaze::consumes]
+        fn drop_with(self, cx: Arena<'a>) {
+            let Self { map } = self;
+            map.drop_with(cx);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use core::{cell::Cell, mem::size_of};
 
     use blaze_own::{
         Alloc, AllocFailure, DropWith, Erased, Inline, Provide,
-        testing::{Counting, every_failure, heap},
+        testing::{Counting, FailAt, every_failure, heap},
     };
 
     use crate::{
@@ -2950,12 +3072,12 @@ mod tests {
     fn run_map_roundtrip() -> (bool, usize, u32) using alloc: Alloc<'_> {
         let mut map: Map<u64, u32> = Map::with_capacity(8);
         for i in 0u64..128 {
-            assert_eq!(map.insert(i, (i * 3) as u32), None);
+            assert_eq!(map.insert(i, bounded::<u32>(i * 3)), None);
         }
         for i in 0u64..128 {
-            assert_eq!(map.get(&i), Some(&((i * 3) as u32)));
+            assert_eq!(map.get(&i), Some(&bounded::<u32>(i * 3)));
             if i % 2 == 0 {
-                assert_eq!(map.insert(i, (i * 7) as u32), Some((i * 3) as u32));
+                assert_eq!(map.insert(i, bounded::<u32>(i * 7)), Some(bounded::<u32>(i * 3)));
             }
         }
         // Entry API: existing + vacant.
@@ -3014,7 +3136,7 @@ mod tests {
     fn run_fallible_growth() -> Result<usize, AllocFailure> using alloc: Alloc<'_> {
         let mut map: Map<u64, u32> = Map::new();
         for i in 0u64..48 {
-            if let Err(refused) = map.try_insert(i, i as u32) {
+            if let Err(refused) = map.try_insert(i, bounded::<u32>(i)) {
                 map.free();
                 return Err(refused.why);
             }
@@ -3022,6 +3144,52 @@ mod tests {
         let n = map.len();
         map.free();
         Ok(n)
+    }
+
+    #[test]
+    fn occupied_set_replacement_needs_no_growth() {
+        #[derive(Debug, Eq)]
+        struct Key(usize, bool);
+
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+
+        // Pack the first probe group. Removing key 0 would leave a tombstone
+        // and require growth to put the replacement back.
+        impl core::hash::Hash for Key {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        let failing = FailAt::never(heap().alloc());
+        let erased = Erased::new(&failing);
+        with alloc = erased.provide() {
+            let mut cap: Set<Key> = Set::with_capacity(14);
+            let mut owned: crate::HashSet<Key, _> = crate::Set::with_capacity_in(14, &failing);
+            let n = cap.capacity();
+            assert_eq!(n, owned.capacity());
+            for i in 0..n {
+                assert!(cap.insert(Key(i, false)));
+                assert!(owned.insert(Key(i, false)));
+            }
+            let next = failing.seen();
+            failing.fail_at(next);
+            assert!(matches!(cap.try_replace(Key(0, true)), Ok(Some(Key(_, false)))));
+            assert!(matches!(owned.replace(Key(0, true)), Some(Key(_, false))));
+            assert_eq!(failing.seen(), next);
+            assert!(cap.try_replace(Key(n, true)).is_err());
+            failing.fail_at(failing.seen());
+            assert!(owned.try_replace(Key(n, true)).is_err());
+            assert!(matches!(cap.get(&Key(0, false)), Some(Key(_, true))));
+            assert!(matches!(owned.get(&Key(0, false)), Some(Key(_, true))));
+            assert_eq!(cap.len(), n);
+            assert_eq!(owned.len(), n);
+            cap.free();
+        }
     }
 
     #[test]
@@ -3101,15 +3269,17 @@ mod tests {
     #[test]
     fn cap_map_every_allocation_failure_leaves_zero_leaks() {
         let base = heap().alloc();
-        let events = every_failure(&base, |a| -> Result<(), AllocFailure> {
+        let events = match every_failure(&base, |a| -> Result<(), AllocFailure> {
             let erased = Erased::new(a);
             let n = with alloc = erased.handle() {
                 run_fallible_growth()?
             };
             assert_eq!(n, 48);
             Ok(())
-        })
-        .expect("every allocation failure must leave zero leaks");
+        }) {
+            Ok(events) => events,
+            Err(error) => panic!("every allocation failure must leave zero leaks: {error:?}"),
+        };
         assert!(events >= 3);
     }
 
@@ -3231,7 +3401,7 @@ mod tests {
             with alloc = handle {
                 let map = crate::cap::shared::Map::<u64, u32>::with_capacity(128);
                 for i in 0u64..200 {
-                    assert_eq!(map.insert(i, (i * 4) as u32), None);
+                    assert_eq!(map.insert(i, bounded::<u32>(i * 4)), None);
                 }
                 assert_eq!(map.len(), 200);
                 assert_eq!(map.approx_len(), 200);

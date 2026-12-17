@@ -28,21 +28,15 @@
  * mblaze_intrinsics.h, and mblaze_atomics.h with zero duplicate symbols.
  */
 
-#if !defined(_WIN32)
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE 1
-#endif
-#endif
+/* Establish the host feature macros before any system header. */
+#include "mblaze_sys_state.h"
+#include "mblaze_os_shim.h"
 
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#include "mblaze_os_shim.h"
 #include "mblaze_rt.h"
 #include "mblaze_atomics.h"
 
@@ -162,14 +156,8 @@ void mb_vec_free_with_drop(MbVec *vec, MbDropFn drop_fn);
  * MbString: owned UTF-8 string (always NUL-terminated when allocated)
  * ------------------------------------------------------------------------- */
 
-#if !defined(MBLAZE_CORE_H) && !defined(MBLAZE_MBSTRING_DEFINED)
-#define MBLAZE_MBSTRING_DEFINED 1
-typedef struct MbString {
-    char *ptr;
-    size_t len;
-    size_t cap;
-} MbString;
-#elif !defined(MBLAZE_MBSTRING_DEFINED)
+/* mblaze_rt.h includes the canonical MbString definition in mblaze_core.h. */
+#ifndef MBLAZE_MBSTRING_DEFINED
 #define MBLAZE_MBSTRING_DEFINED 1
 #endif
 
@@ -402,10 +390,28 @@ size_t mb_std_cpu_count(void);
  * on the caller outside this scope. */
 void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(uint8_t *));
 
+#if defined(__APPLE__) || defined(__linux__)
+/* Stage-0 host JIT. On macOS pair begin/publish around every code write,
+ * including empty writes. Linux publishes whole, previously unpublished pages. */
+uint8_t *mb_std_jit_map(size_t len, bool code);
+int32_t mb_std_jit_unmap(uint8_t *p, size_t len);
+void mb_std_jit_begin(void);
+int32_t mb_std_jit_publish(uint8_t *p, size_t len);
+uint8_t *mb_std_dlsym(const uint8_t *name);
+void mb_std_jit_lock(void);
+void mb_std_jit_unlock(void);
+int32_t mb_std_jit_key(size_t *key, size_t ender);
+int32_t mb_std_jit_delete(size_t key);
+#if defined(__linux__)
+size_t mb_std_jit_page_size(void);
+size_t mb_std_jit_root(void);
+#endif
+#endif
+
 /* Filesystem */
 typedef struct MbDirEntry {
     char *name;
-    bool is_dir;
+    bool is_dir; /* False for unavailable metadata, symlinks and Windows reparse points. */
 } MbDirEntry;
 
 typedef struct MbDirEntries {

@@ -12,7 +12,7 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 // Not yet `blaze::std_use` or `blaze::implicit_allocator`: `Scheme`, `Url` and `UrlError` hold
-// global-heap text (`alloc::sync::Arc<str>`, `alloc::string::String`) of unbounded length, made
+// global-heap text (`alloc::sync::Arc<str>`, `alloc::string::String`) of up to 64 KiB, made
 // by constructors that take no allocator, which bstd and blaze-http call; they move as one port
 // with those callers (wave-1124-sansio, W1 group a's report). `HostPort` and its error hold
 // their text inline (`FixedString`).
@@ -21,9 +21,6 @@
 
 // The global heap, until that port: every use says `// alloc:` beside it.
 extern crate alloc;
-
-#[cfg(test)]
-extern crate std;
 
 pub mod host;
 pub mod url;

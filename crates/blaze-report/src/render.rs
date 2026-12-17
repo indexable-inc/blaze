@@ -13,8 +13,32 @@ use blaze_data::{ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
 use blaze_own::{Alloc, cap};
 
+use crate::frame::text::{PATH_PUNCTUATION, encoded, escape_edit, wrap_preserving_spaces};
 use crate::ui::visible_width;
-use crate::{Report, Severity, Span, Text};
+use crate::{PatchEdit, Report, Severity, Span, Text, WitnessChain, WitnessKind};
+
+/// Only the renderer writes terminal instructions. Use the same visible stand-ins
+/// as source frames, borrowing the original field in the common case.
+pub(crate) fn safe(text: &str) -> std::borrow::Cow<'_, str> {
+    use crate::frame::text::{escape, needs_escape};
+    let Some(at) = text.find(needs_escape) else { return std::borrow::Cow::Borrowed(text) };
+    // A char predicate always finds a UTF-8 boundary.
+    let (prefix, rest) = text.split_at(at);
+    let mut out = String::from(prefix);
+    for c in rest.chars() {
+        if needs_escape(c) {
+            let (bytes, len, _) = escape(c, true);
+            if let Some(picture) = bytes.get(..usize::from(len)).and_then(|part| core::str::from_utf8(part).ok()) {
+                out.push_str(picture);
+            } else {
+                out.extend(c.escape_unicode());
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -81,8 +105,200 @@ pub fn render_into(out: &mut String, report: &Report, caps: Caps, roots: &Roots<
     };
     painted(out, caps, style, report.severity.label());
     out.push_str(": ");
-    headline(out, report, caps, roots);
-    body(out, report, caps, roots, 0);
+    // Leave at least half the row for the message, even for a long chain of causes.
+    let limit = crate::ui::Theme::from_caps(&caps).width / 2;
+    let scratch = blaze_own::Erased::new(std::alloc::Global);
+    for (visit, report, depth) in report.walk(scratch.handle()) {
+        let indent = (depth * 2).min(limit);
+        match visit {
+            crate::Visit::Enter => {
+                if depth != 0 {
+                    spaces(out, indent);
+                    painted(out, caps, DIM, "caused by");
+                    out.push_str(": ");
+                }
+                headline(out, report, caps, roots);
+                body(out, report, caps, roots, indent);
+            }
+            crate::Visit::Leave => {
+                fixes(out, report, caps, roots, indent);
+                footer(out, report, caps, roots, indent);
+            }
+        }
+    }
+}
+
+/// Compact lines for agents. Reports have no finding id, so the first
+/// column is the severity and optional rule. Patch ranges are bytes.
+/// Facts use `fact[key]:` so keys cannot impersonate other labels.
+/// A single fix uses `fix:` and `patch:`. With alternatives, choose one
+/// number per report and apply all its `fix[n]:` and `patch[n]:` rows together.
+pub fn render_agent(report: &Report, roots: &Roots<'_>) -> String {
+    let mut out = String::new();
+    let scratch = blaze_own::Erased::new(std::alloc::Global);
+    for (visit, item, depth) in report.walk(scratch.handle()) {
+        if let crate::Visit::Enter = visit {
+            if depth != 0 {
+                out.push_str("caused by: ");
+            }
+            out.push_str(item.severity.label());
+            if let Some(rule) = &item.rule {
+                out.push('[');
+                out.push_str(&safe(rule));
+                out.push(']');
+            }
+            if let Some(at) = &item.at {
+                out.push_str("  ");
+                agent_text(&mut out, at, roots);
+            }
+            out.push_str("  ");
+            agent_text(&mut out, &item.headline, roots);
+            for fact in &item.facts {
+                out.push_str("\n       fact[");
+                out.push_str(&safe(&fact.key));
+                out.push_str("]: ");
+                agent_text(&mut out, &fact.text, roots);
+            }
+            if let Some(blocks) = &item.blocks {
+                out.push_str("\n       ");
+                agent_text(&mut out, &blocks.text(), roots);
+            }
+            if let Some(chain) = &item.witness {
+                witness_lines(&mut out, chain, "\n       ", true);
+            }
+            for (number, fix) in (1_u64..).zip(&item.fixes) {
+                let alternative = (item.fixes.len() > 1).then_some(number);
+                if let Some(note) = &fix.note {
+                    fix_label(&mut out, "\n       ", "fix", alternative);
+                    agent_text(&mut out, note, roots);
+                }
+                for line in &fix.lines {
+                    fix_label(&mut out, "\n       ", "fix", alternative);
+                    out.push_str(&safe(line));
+                }
+                for row in patch_rows(fix.patches(), roots) {
+                    match row {
+                        Ok(patch) => {
+                            fix_label(&mut out, "\n       ", "patch", alternative);
+                            patch_body(&mut out, patch, Caps::PLAIN, roots);
+                        }
+                        Err(error) => {
+                            fix_label(&mut out, "\n       ", "patch-refused", alternative);
+                            out.push_str(&safe(&error.to_string()));
+                        }
+                    }
+                }
+            }
+            if let Some(log) = &item.log {
+                out.push_str("\n       log: ");
+                shown_into(&mut out, log, roots);
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(super) fn fix_label(out: &mut String, indent: &str, kind: &str, alternative: Option<u64>) {
+    out.push_str(indent);
+    out.push_str(kind);
+    if let Some(number) = alternative {
+        out.push('[');
+        crate::push_number(out, number);
+        out.push(']');
+    }
+    out.push_str(": ");
+}
+
+fn agent_text(out: &mut String, text: &Text, roots: &Roots<'_>) {
+    for span in &text.0 {
+        match span {
+            Span::Plain(words) => out.push_str(&safe(words)),
+            Span::Code(_) | Span::Var(_) | Span::Path(_) | Span::Package { .. }
+            | Span::Version(_) | Span::Hash(_) | Span::Command(_) | Span::Strong(_)
+            | Span::Count(_) | Span::Took(_) => piece(out, span, Caps::PLAIN, roots),
+        }
+    }
+}
+
+fn witness_rows(chain: &WitnessChain, agent: bool) -> impl Iterator<Item = String> + '_ {
+    let summary = chain.summary.iter().map(|words| format!("witness: {}", safe(words)));
+    summary.chain(chain.steps.iter().map(move |step| {
+        let mut row = String::new();
+        if agent {
+            row.push_str("witness[");
+            row.push_str(step.kind.label());
+            row.push_str("]: ");
+        }
+        if !agent || step.kind == WitnessKind::Counterexample {
+            row.push_str(step.kind.prefix());
+            row.push_str(": ");
+        }
+        row.push_str(&safe(&step.detail));
+        if let Some(at) = &step.at {
+            row.push_str(" via ");
+            row.push_str(&safe(at));
+        }
+        row
+    }))
+}
+
+pub(crate) fn witness_lines(out: &mut String, chain: &WitnessChain, before: &str, agent: bool) {
+    for row in witness_rows(chain, agent) {
+        out.push_str(before);
+        out.push_str(&row);
+    }
+}
+
+/// Validate the whole fix before exposing even its first edit.
+fn patch_rows<'a>(patches: &'a [PatchEdit], roots: &Roots<'_>)
+    -> impl Iterator<Item = Result<&'a PatchEdit, crate::PatchError>>
+{
+    let (edits, refusal): (&[PatchEdit], _) = match PatchEdit::validate_group_with_root(patches, roots.workspace) {
+        Ok(()) => (patches, None),
+        Err(error) => (&[], Some(Err(error))),
+    };
+    edits.iter().map(Ok).chain(refusal)
+}
+
+fn patch_line(out: &mut String, row: Result<&PatchEdit, crate::PatchError>, caps: Caps, roots: &Roots<'_>) {
+    match row {
+        Ok(patch) => {
+            painted(out, caps, DIM, "patch: ");
+            patch_body(out, patch, caps, roots);
+        }
+        Err(error) => {
+            painted(out, caps, DIM, "patch (refused: ");
+            out.push_str(&safe(&error.to_string()));
+            painted(out, caps, DIM, ")");
+        }
+    }
+}
+
+pub(super) fn patch_body(out: &mut String, patch: &PatchEdit, caps: Caps, roots: &Roots<'_>) {
+    path(out, patch.path(), caps, roots);
+    out.push_str(" [");
+    crate::push_number(out, u64::from(patch.start()));
+    out.push_str("..");
+    crate::push_number(out, u64::from(patch.end()));
+    out.push_str("]: ");
+    if patch.replace().is_empty() {
+        out.push_str("insert ");
+    } else {
+        out.push_str(if patch.with().is_empty() { "delete " } else { "replace " });
+        code(out, caps, |out| escape_edit(patch.replace(), |c| out.push(c)));
+        if !patch.with().is_empty() {
+            out.push_str(" with ");
+        }
+    }
+    if patch.replace().is_empty() || !patch.with().is_empty() {
+        code(out, caps, |out| escape_edit(patch.with(), |c| out.push(c)));
+    }
+    if !patch.reason().is_empty() {
+        out.push_str(" (");
+        out.push_str(&safe(patch.reason()));
+        out.push(')');
+    }
 }
 
 /// How a report is written as JSON: one line, each map's keys in the order its type declares
@@ -110,24 +326,29 @@ pub fn json_message(report: &Report) -> cap::String using alloc: Alloc<'_> {
 fn json_text(value: &Value<Alloc<'_>>) -> cap::String using alloc: Alloc<'_> {
     match blaze_json::to_string_in(value, JSON, alloc) {
         Ok(text) => cap::String::from_str(text.as_str()),
-        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
+        Err(error) => {
+            use blaze_text::Writes;
+            let mut line = crate::frame::Buffer::new(alloc);
+            line.str(r#"{"reason":"blaze-report-error","error":"#).json_str(&error.to_string()).str("}");
+            cap::String::from_str(line.as_str())
+        }
     }
 }
 
 /// The headline, its rule in brackets, and the newline.
 fn headline(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>) {
-    inline(out, &report.headline, caps, roots);
+    text_into(out, &report.headline, caps, roots);
     if let Some(rule) = &report.rule {
         out.push_str("  ");
         styled(out, caps, DIM, |out| {
             out.push('[');
             match rule.split_once(':') {
                 Some((area, name)) => {
-                    out.push_str(area);
+                    out.push_str(&safe(area));
                     out.push_str(": ");
-                    out.push_str(name);
+                    out.push_str(&safe(name));
                 }
-                None => out.push_str(rule),
+                None => out.push_str(&safe(rule)),
             }
             out.push(']');
         });
@@ -135,16 +356,20 @@ fn headline(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>) {
     out.push('\n');
 }
 
-/// The box (where, the facts, what it blocks), the causes, the fixes and the footer, each line
-/// `indent` columns in.
+/// The box (where, the facts, what it blocks), each line `indent` columns in.
 fn body(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent: usize) {
     let blocks = report.blocks.as_ref().map(crate::Blocks::text);
+    let witness: Vec<Text> = report.witness.iter()
+        .flat_map(|chain| witness_rows(chain, false))
+        .map(Text::plain)
+        .collect();
     // alloc: a report's lines, once
     let items: Vec<&Text> = report
         .at
         .iter()
         .chain(report.facts.iter().map(|it| &it.text))
         .chain(blocks.iter())
+        .chain(witness.iter())
         .collect();
     for (at, text) in items.iter().enumerate() {
         let last = at + 1 == items.len();
@@ -156,15 +381,6 @@ fn body(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent
         };
         boxed(out, text, caps, roots, indent, glyph, if last { " " } else { "│" });
     }
-    for cause in &report.causes {
-        spaces(out, indent + 2);
-        painted(out, caps, DIM, "caused by");
-        out.push_str(": ");
-        headline(out, cause, caps, roots);
-        body(out, cause, caps, roots, indent + 2);
-    }
-    fixes(out, report, caps, roots, indent);
-    footer(out, report, caps, roots, indent);
 }
 
 /// One line of the box, `glyph` before it and `rest` before each line it wraps onto.
@@ -180,24 +396,20 @@ fn boxed(
     spaces(out, indent + 2);
     painted(out, caps, DIM, glyph);
     out.push(' ');
-    let Some(width) = caps.width else {
-        inline(out, text, caps, roots);
+    let Some(width) = caps.width.filter(|&cols| cols != 0) else {
+        text_into(out, text, caps, roots);
         out.push('\n');
         return;
     };
-    // The words wrap at the width less the margin, and never below 20 columns.
-    let room = (width as usize).saturating_sub(indent + 4).max(20);
+    // Keep an indivisible word whole even when the margin occupies the entire row.
+    let room = usize::from(width).saturating_sub(indent + 4).max(1);
     let mut atoms = Atoms::default();
     atoms.of(text, caps, roots);
     let mut column = 0;
-    let mut at = 0;
-    while at < atoms.list.len() {
-        // A group: an atom and every one glued to it (no space between), never split.
-        let end = (at + 1..atoms.list.len())
-            .find(|&it| atoms.list[it].space > 0)
-            .unwrap_or(atoms.list.len());
-        let group: usize = atoms.list[at..end].iter().map(|it| it.width).sum();
-        let mut space = atoms.list[at].space;
+    // An atom and every one glued to it (no space between) stay together.
+    for run in crate::adjacent_runs(&atoms.list, |_, next| next.space == 0) {
+        let group: usize = run.iter().map(|it| it.width).sum();
+        let mut space = run.first().map_or(0, |atom| atom.space);
         if column > 0 && column + space + group > room {
             out.push('\n');
             spaces(out, indent + 2);
@@ -210,14 +422,13 @@ fn boxed(
             space = 0;
         }
         spaces(out, space);
-        for atom in &atoms.list[at..end] {
+        for atom in run {
             match atom.what {
-                Piece::Word(word) => out.push_str(word),
+                Piece::Word(word) => out.push_str(&safe(word)),
                 Piece::Span(span) => piece(out, span, Atoms::caps(caps), roots),
             }
         }
         column += space + group;
-        at = end;
     }
     out.push('\n');
 }
@@ -227,14 +438,31 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
     if report.fixes.is_empty() {
         return;
     }
+    let width = caps.width.filter(|&cols| cols != 0).map(usize::from);
+    let prefix = indent + 8;
+    let patch_indent = if width.is_some_and(|cols| cols < prefix + 2) { 0 } else { prefix };
     out.push('\n');
     for (at, fix) in report.fixes.iter().enumerate() {
-        spaces(out, indent + 2);
-        painted(out, caps, DIM, if at == 0 { "fix" } else { " or" });
-        out.push_str("   ");
+        let label = if at == 0 { "fix" } else { " or" };
         let mut first = true;
+        if let Some(cols) = width.filter(|&cols| cols < prefix + 2 && fix.note.is_none()
+            && fix.lines.is_empty() && !fix.patches().is_empty())
+        {
+            let heap = blaze_own::Erased::new(std::alloc::Global);
+            with alloc = heap.handle() {
+                wrap_preserving_spaces(label.trim_start(), cols, |row, _| {
+                    painted(out, caps, DIM, row);
+                    out.push('\n');
+                });
+            }
+            first = false;
+        } else {
+            spaces(out, indent + 2);
+            painted(out, caps, DIM, label);
+            out.push_str("   ");
+        }
         if let Some(note) = &fix.note {
-            inline(out, note, caps, roots);
+            text_into(out, note, caps, roots);
             out.push('\n');
             first = false;
         }
@@ -244,9 +472,34 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
             }
             first = false;
             // A command is pasted: no backticks around it, ever.
-            match caps.color {
-                true => painted(out, caps, CODE, line),
-                false => out.push_str(line),
+            painted(out, caps, CODE, line);
+            out.push('\n');
+        }
+        for patch in patch_rows(fix.patches(), roots) {
+            if first && patch_indent == 0 {
+                out.push('\n');
+            } else if !first {
+                spaces(out, patch_indent);
+            }
+            first = false;
+            if let Some(cols) = width {
+                let mut line = String::new();
+                patch_line(&mut line, patch, caps, roots);
+                let room = cols - patch_indent;
+                let heap = blaze_own::Erased::new(std::alloc::Global);
+                let mut continuation = false;
+                with alloc = heap.handle() {
+                    wrap_preserving_spaces(&line, room, |row, _| {
+                        if continuation {
+                            out.push('\n');
+                            spaces(out, patch_indent);
+                        }
+                        out.push_str(row);
+                        continuation = true;
+                    });
+                }
+            } else {
+                patch_line(out, patch, caps, roots);
             }
             out.push('\n');
         }
@@ -260,10 +513,8 @@ fn fixes(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inden
 fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, indent: usize) {
     // The package's full list of what it blocks when the box names only some, else the rule's
     // long text.
-    let more = match (&report.blocks, report.subject()) {
-        (Some(blocks), Some(subject)) if blocks.more() => Some(subject),
-        _ => report.rule.as_deref(),
-    };
+    let more = report.blocks.as_ref().filter(|blocks| blocks.more())
+        .and_then(|_| report.subject()).or(report.rule.as_deref());
     if report.log.is_none() && more.is_none() {
         return;
     }
@@ -273,7 +524,7 @@ fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inde
     let explain = |out: &mut String, name: &str| {
         styled(out, caps, CODE, |out| {
             out.push_str("blaze explain ");
-            out.push_str(name);
+            out.push_str(&safe(name));
         })
     };
     match (&report.log, more) {
@@ -298,10 +549,13 @@ fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inde
     out.push('\n');
 }
 
-/// `text` on the current line, as it is: nothing wrapped, every space kept.
-fn inline(out: &mut String, text: &Text, caps: Caps, roots: &Roots<'_>) {
-    for span in &text.0 {
-        piece(out, span, caps, roots);
+fn code(out: &mut String, caps: Caps, write: impl FnOnce(&mut String)) {
+    if caps.color {
+        styled(out, caps, CODE, write);
+    } else {
+        out.push('`');
+        write(out);
+        out.push('`');
     }
 }
 
@@ -309,15 +563,16 @@ fn inline(out: &mut String, text: &Text, caps: Caps, roots: &Roots<'_>) {
 /// outside escapes.
 fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
     match span {
-        Span::Plain(words) => out.push_str(words),
-        Span::Code(code) | Span::Var(code) => match caps.color {
-            true => painted(out, caps, CODE, code),
-            false => {
-                out.push('`');
-                out.push_str(code);
-                out.push('`');
+        Span::Plain(words) => {
+            // Legacy words-only reports retain explicit line breaks.
+            for (i, line) in words.split('\n').enumerate() {
+                if i != 0 {
+                    out.push('\n');
+                }
+                out.push_str(&safe(line));
             }
-        },
+        }
+        Span::Code(words) | Span::Var(words) => code(out, caps, |out| out.push_str(&safe(words))),
         Span::Path(it) => path(out, it, caps, roots),
         Span::Package { name, version } => {
             painted(out, caps, BOLD, name);
@@ -328,14 +583,14 @@ fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
         }
         Span::Version(version) => painted(out, caps, DIM, version),
         Span::Hash(hash) => {
-            let cut = hash.char_indices().nth(8).map_or(hash.len(), |(at, _)| at);
-            painted(out, caps, DIM, &hash[..cut]);
+            let cut: usize = blaze_unicode::graphemes(hash).take(8).map(str::len).sum();
+            painted(out, caps, DIM, hash.get(..cut).unwrap_or(hash));
         }
         Span::Command(command) => match caps.color {
             true => painted(out, caps, COMMAND, command),
             false => {
                 out.push('`');
-                out.push_str(command);
+                out.push_str(&safe(command));
                 out.push('`');
             }
         },
@@ -359,15 +614,7 @@ fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
     if let (true, Some(target)) = (link, target) {
         out.push_str("\x1b]8;;file://");
         for byte in target.iter().flat_map(|piece| piece.bytes()) {
-            match byte {
-                b'%' | b' ' | 0..=0x1f | 0x7f.. => {
-                    let [high, low] = blaze_hex::byte_upper(byte);
-                    out.push('%');
-                    out.push(char::from(high));
-                    out.push(char::from(low));
-                }
-                _ => out.push(byte as char),
-            }
+            encoded(byte, PATH_PUNCTUATION, |c| out.push(c));
         }
         out.push_str("\x1b\\");
     }
@@ -381,17 +628,17 @@ fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
 /// at the end of `out`.
 fn shown_into(out: &mut String, path: &str, roots: &Roots<'_>) {
     if let Some(rest) = roots.workspace.and_then(|root| below(path, root)) {
-        return out.push_str(if rest.is_empty() { "." } else { rest });
+        return out.push_str(&safe(if rest.is_empty() { "." } else { rest }));
     }
     if let Some(rest) = roots.home.and_then(|home| below(path, home)) {
         out.push('~');
         if !rest.is_empty() {
             out.push('/');
-            out.push_str(rest);
+            out.push_str(&safe(rest));
         }
         return;
     }
-    out.push_str(path);
+    out.push_str(&safe(path));
 }
 
 /// What of `path` is below `dir`: `""` for `dir` itself, `None` for a path outside it.
@@ -402,7 +649,7 @@ fn below<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
     }
     let rest = path.strip_prefix(dir)?;
     match rest.strip_prefix('/') {
-        Some(rest) => Some(rest),
+        Some(rest) => Some(rest.trim_start_matches('/')),
         None if rest.is_empty() => Some(rest),
         None => None,
     }
@@ -410,20 +657,22 @@ fn below<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
 
 /// A time: `0.12s` below 10 seconds, `38s` below a minute, `1m12s`, `2h05m`.
 pub(crate) fn took_into(out: &mut String, ns: u64) {
-    use core::fmt::Write as _;
+    use blaze_text::Writes;
     let secs = ns / 1_000_000_000;
-    // Writing to a String cannot fail.
-    let _ = match secs {
-        0..10 => write!(out, "{secs}.{:02}s", (ns % 1_000_000_000) / 10_000_000),
-        10..60 => write!(out, "{secs}s"),
-        60..3600 => write!(out, "{}m{:02}s", secs / 60, secs % 60),
-        _ => write!(out, "{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+    // At most 20 decimal digits followed by a unit, two digits and a unit.
+    let mut time = blaze_own::FixedString::<24>::new();
+    match secs {
+        0..10 => time.int(secs).str(".").int_zeros((ns % 1_000_000_000) / 10_000_000, 2).str("s"),
+        10..60 => time.int(secs).str("s"),
+        60..3600 => time.int(secs / 60).str("m").int_zeros(secs % 60, 2).str("s"),
+        _ => time.int(secs / 3600).str("h").int_zeros((secs % 3600) / 60, 2).str("m"),
     };
+    out.push_str(time.as_str());
 }
 
 /// `text` in `style` where there is colour.
 fn painted(out: &mut String, caps: Caps, style: &str, text: &str) {
-    styled(out, caps, style, |out| out.push_str(text));
+    styled(out, caps, style, |out| out.push_str(&safe(text)));
 }
 
 /// What `write` writes, in `style` where there is colour.
@@ -438,7 +687,7 @@ fn styled(out: &mut String, caps: Caps, style: &str, write: impl FnOnce(&mut Str
 }
 
 fn spaces(out: &mut String, count: usize) {
-    out.extend(core::iter::repeat_n(' ', count));
+    out.extend(core::iter::repeat(' ').take(count));
 }
 
 /// A text cut at its spaces for wrapping: each atom a word or a styled span, the spaces
@@ -487,13 +736,15 @@ impl<'t> Atoms<'t> {
                         if word.is_empty() {
                             continue;
                         }
-                        let width = blaze_unicode::str_width(word);
+                        let width = blaze_unicode::str_width(&safe(word));
                         // alloc: a report's atoms, once
                         self.list.push(Atom { space, what: Piece::Word(word), width });
                         space = 0;
                     }
                 }
-                span => {
+                Span::Code(_) | Span::Path(_) | Span::Package { .. } | Span::Version(_)
+                | Span::Hash(_) | Span::Var(_) | Span::Count(_) | Span::Took(_)
+                | Span::Command(_) | Span::Strong(_) => {
                     self.scratch.clear();
                     piece(&mut self.scratch, span, Atoms::caps(caps), roots);
                     let width = visible_width(&self.scratch);
@@ -508,7 +759,168 @@ impl<'t> Atoms<'t> {
 
 #[cfg(test)]
 mod tests {
-    use super::visible_width;
+    use super::{Caps, PatchEdit, Report, Roots, WitnessChain, render, render_agent, visible_width};
+    use crate::{Fix, WitnessStep};
+
+    #[test]
+    fn repeated_slashes_after_workspace_root_render_as_a_relative_path() {
+        let roots = Roots { workspace: Some("/w"), home: None };
+        let mut out = String::new();
+        super::shown_into(&mut out, "/w//src/a.rs", &roots);
+        assert_eq!(out, "src/a.rs");
+    }
+
+    #[test]
+    fn workspace_aliases_refuse_the_entire_patch_group() -> Result<(), crate::PatchError> {
+        let relative = PatchEdit::new("src/lib.rs", 0, 2, "ab", "x", "")?;
+        let absolute = PatchEdit::new("/w/src/lib.rs", 1, 3, "bc", "y", "")?;
+        let report = Report::text("issue", None).fix(Fix::patch(relative)?.with_patch(absolute)?);
+        for text in [render(&report, Caps::PLAIN, &Roots::NONE), render_agent(&report, &Roots::NONE)] {
+            assert_eq!(text.matches("patch: ").count(), 2, "{text}");
+            assert!(!text.contains("refused"), "{text}");
+        }
+        let roots = Roots { workspace: Some("/w"), home: None };
+        for (text, warning) in [
+            (render(&report, Caps::PLAIN, &roots), "patch (refused: overlapping edits in /w/src/lib.rs"),
+            (render_agent(&report, &roots), "patch-refused: overlapping edits in /w/src/lib.rs"),
+        ] {
+            assert_eq!(text.matches(warning).count(), 1, "{text}");
+            assert!(!text.contains("patch: "), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn agent_distinguishes_controls_from_literal_edit_text() -> Result<(), crate::PatchError> {
+        for (insert, expected) in [
+            ("\n", r"insert `\n`"),
+            ("␊", "insert `␊`"),
+            (r"\n", r"insert `\\n`"),
+            ("\r\t", r"insert `\r\t`"),
+        ] {
+            let edit = PatchEdit::new("a", 0, 0, "", insert, "")?;
+            let report = Report::text("issue", None).fix(Fix::patch(edit)?);
+            let agent = render_agent(&report, &Roots::NONE);
+            assert!(agent.contains(expected), "{agent:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_insertion_keeps_its_operand() -> Result<(), crate::PatchError> {
+        let edit = PatchEdit::new("a", 0, 0, "", "", "noop")?;
+        let report = Report::text("issue", None).fix(Fix::patch(edit)?);
+        for text in [render(&report, Caps::PLAIN, &Roots::NONE), render_agent(&report, &Roots::NONE)] {
+            assert!(text.contains("insert `` (noop)"), "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_patch_character_fits_in_nine_columns() -> Result<(), crate::PatchError> {
+        let edit = PatchEdit::new("a", 0, 0, "", "界", "")?;
+        let report = Report::text("issue", None).fix(Fix::patch(edit)?);
+        let caps = Caps { width: Some(9), ..Caps::PLAIN };
+        let mut wrapped = String::new();
+        super::fixes(&mut wrapped, &report, caps, &Roots::NONE, 0);
+        assert!(wrapped.starts_with("\nfix\n"));
+        assert!(wrapped.contains('界'));
+        assert!(wrapped.lines().all(|line| visible_width(line) <= 9), "{wrapped:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn patch_starts_on_a_new_row_when_the_prefix_fills_the_width() -> Result<(), crate::PatchError> {
+        let edit = PatchEdit::new("a", 0, 0, "", "  eight   spaces  ", "")?;
+        let report = Report::text("issue", None).fix(Fix::patch(edit)?);
+        let caps = Caps { width: Some(8), ..Caps::PLAIN };
+        let mut wrapped = String::new();
+        super::fixes(&mut wrapped, &report, caps, &Roots::NONE, 0);
+        assert!(wrapped.lines().all(|line| visible_width(line) <= 8));
+        assert!(wrapped.starts_with("\nfix\npatch: a\n"));
+        let mut full = String::new();
+        super::fixes(&mut full, &report, Caps::PLAIN, &Roots::NONE, 0);
+        assert_eq!(
+            wrapped.lines().skip(2).collect::<String>(),
+            full.trim_start_matches("\n  fix   ").trim_end_matches('\n'),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_patches_preserve_every_space() -> Result<(), crate::PatchError> {
+        for color in [false, true] {
+            let caps = Caps { color, width: Some(24), links: false };
+            let draw = |count| -> Result<String, crate::PatchError> {
+                let edit = PatchEdit::new("a", 0, 0, "", " ".repeat(count), "")?;
+                let report = Report::text("issue", None).fix(Fix::patch(edit)?);
+                let tty = render(&report, caps, &Roots::NONE);
+                assert!(tty.lines().all(|line| visible_width(line) <= 24));
+                let plain = |text: &str| crate::frame::text::chunks(text)
+                    .filter(|part| !part.starts_with('\x1b'))
+                    .collect::<String>();
+                let full = render(&report, Caps { width: None, ..caps }, &Roots::NONE);
+                assert_eq!(plain(&tty).replace("\n        ", ""), plain(&full));
+                Ok(tty)
+            };
+            assert_ne!(draw(16)?, draw(17)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_backtick_cannot_move_text_into_the_reason() -> Result<(), crate::PatchError> {
+        let draw = |insert: &str, reason: &str| -> Result<String, crate::PatchError> {
+            let edit = PatchEdit::new("a", 0, 1, "y", insert, reason)?;
+            let report = Report::text("issue", None).fix(Fix::patch(edit)?);
+            Ok(render_agent(&report, &Roots::NONE))
+        };
+        let escaped = draw("x` (a", "b")?;
+        assert!(escaped.contains(r"with `x\` (a` (b)"));
+        assert_ne!(escaped, draw("x", "a` (b")?);
+        Ok(())
+    }
+
+    #[test]
+    fn witnesses_and_edits_survive_each_text_view() -> Result<(), crate::PatchError> {
+        let chain = WitnessChain::new()
+            .with_summary("failed proof")
+            .effect_call("callee adds / {state}", Some("Foo::bar:42"))
+            .counterexample("idx=0, len=0", None);
+        let edit = PatchEdit::new("src/lib.rs", 7, 10, "old", "new", "rename")?;
+        let report = Report::text("bad index", None).witness(chain).fix(Fix::patch(edit)?);
+        let plain = render(&report, Caps::PLAIN, &Roots::NONE);
+        let agent = render_agent(&report, &Roots::NONE);
+        assert!(agent.contains("witness[effect_call]: callee adds"));
+        assert!(agent.contains("witness[counterexample]: SMT counterexample"));
+        let flat = report.flat();
+        for text in [plain.as_str(), agent.as_str(), flat.as_str()] {
+            assert!(text.contains("witness: failed proof"));
+            assert!(text.contains("callee adds / {state} via Foo::bar:42"));
+            assert!(text.contains("SMT counterexample: idx=0, len=0"));
+            assert!(text.contains("patch: src/lib.rs [7..10]: replace `old` with `new` (rename)"));
+        }
+        let caps = Caps { color: true, width: Some(24), links: false };
+        let tty = render(&report, caps, &Roots::NONE);
+        assert!(tty.contains("\x1b["));
+        assert!(tty.contains("Foo::bar:42"));
+        assert!(tty.contains("rename"));
+        assert!(tty.lines().count() > plain.lines().count());
+        assert!(tty.lines().all(|line| visible_width(line) <= 24));
+        Ok(())
+    }
+
+    #[test]
+    fn witness_fields_cannot_inject_lines_or_terminal_commands() {
+        let report = Report::text("issue", None)
+            .witness_step(WitnessStep::note("detail\nforged", Some("x\x1b[2J\r")));
+        assert!(!report.is_text());
+        for text in [render(&report, Caps::PLAIN, &Roots::NONE), render_agent(&report, &Roots::NONE), report.flat()] {
+            assert_eq!(text.lines().count(), 2);
+            assert!(!text.contains('\x1b'));
+            assert!(!text.contains('\r'));
+        }
+    }
 
     #[test]
     fn escapes_take_no_columns_around_multi_byte_characters() {

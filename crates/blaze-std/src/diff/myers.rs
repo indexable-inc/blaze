@@ -7,7 +7,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
 
 use super::{DiffError, Op};
 
@@ -40,21 +40,21 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
         } else if new_inner_len == 0 {
             push_op(&mut ops, Op::Delete { old_start: prefix, len: old_inner_len })?;
         } else {
-            let max_d = (old_inner_len.saturating_add(new_inner_len)).div_ceil(2);
+            let max_d = crate::chunks_for(old_inner_len.saturating_add(new_inner_len), 2);
             let scratch_len = max_d
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(3))
                 .ok_or(DiffError::BudgetExceeded { steps: budget })?;
-            let mut vf = Vec::new_in(alloc);
-            vf.try_reserve_exact(scratch_len).map_err(DiffError::Alloc)?;
-            for _ in 0..scratch_len {
-                vf.try_push(0isize).map_err(|r| DiffError::Alloc(r.why))?;
-            }
-            let mut vb = Vec::new_in(alloc);
-            vb.try_reserve_exact(scratch_len).map_err(DiffError::Alloc)?;
-            for _ in 0..scratch_len {
-                vb.try_push(0isize).map_err(|r| DiffError::Alloc(r.why))?;
-            }
+            let scratch = Erased::new(alloc);
+            let grant = scratch.handle();
+            let mut vf = LinearGuard::new(
+                with alloc = grant { cap::Vec::try_from_elem(0isize, scratch_len) }.map_err(DiffError::Alloc)?,
+                move |v| v.drop_with(grant),
+            );
+            let mut vb = LinearGuard::new(
+                with alloc = grant { cap::Vec::try_from_elem(0isize, scratch_len) }.map_err(DiffError::Alloc)?,
+                move |v| v.drop_with(grant),
+            );
 
             let mut ctx = MyersCtx {
                 old,
@@ -65,13 +65,9 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
                 budget,
                 ops: &mut ops,
             };
-            ctx.conquer_iter(
-                prefix,
-                prefix + old_inner_len,
-                prefix,
-                prefix + new_inner_len,
-                alloc,
-            )?;
+            with alloc = grant {
+                ctx.conquer_iter(prefix, prefix + old_inner_len, prefix, prefix + new_inner_len)
+            }?;
         }
     }
 
@@ -119,11 +115,12 @@ pub(crate) fn edit_distance_myers<T: Eq, A: Allocator + Copy>(
         .ok_or(DiffError::BudgetExceeded { steps: budget })?;
     let offset = isize::try_from(max_d.saturating_add(1))
         .map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
-    let mut v = Vec::new_in(alloc);
-    v.try_reserve_exact(v_len).map_err(DiffError::Alloc)?;
-    for _ in 0..v_len {
-        v.try_push(0isize).map_err(|r| DiffError::Alloc(r.why))?;
-    }
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut v = LinearGuard::new(
+        with alloc = grant { cap::Vec::try_from_elem(0isize, v_len) }.map_err(DiffError::Alloc)?,
+        move |v| v.drop_with(grant),
+    );
 
     let n_i = isize::try_from(n).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
     let m_i = isize::try_from(m).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
@@ -178,11 +175,11 @@ pub(crate) fn common_suffix_len<T: Eq>(a: &[T], b: &[T]) -> usize {
 /// Push `op` into `ops`, coalescing adjacent runs of the same kind and keeping `Delete` before
 /// `Insert` within an adjacent change block for canonical deterministic output. Non-recursive.
 pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), DiffError> {
-    match op {
-        Op::Equal { len: 0, .. } | Op::Delete { len: 0, .. } | Op::Insert { len: 0, .. } => {
-            return Ok(());
-        }
-        _ => {}
+    let len = match op {
+        Op::Equal { len, .. } | Op::Delete { len, .. } | Op::Insert { len, .. } => len,
+    };
+    if len == 0 {
+        return Ok(());
     }
 
     if let Some(last) = ops.last_mut() {
@@ -212,13 +209,12 @@ pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), 
             (Op::Insert { .. }, Op::Delete { old_start: os2, len: l2 }) => {
                 if let Some(prev_insert) = ops.pop() {
                     // Merge `op` into any Delete now at the back, else push it.
-                    let merged = if let Some(Op::Delete { old_start: os1, len: l1 }) = ops.last_mut()
-                        && *os1 + *l1 == os2
-                    {
-                        *l1 += l2;
-                        true
-                    } else {
-                        false
+                    let merged = match ops.last_mut() {
+                        Some(Op::Delete { old_start: os1, len: l1 }) if *os1 + *l1 == os2 => {
+                            *l1 += l2;
+                            true
+                        }
+                        Some(Op::Equal { .. } | Op::Insert { .. } | Op::Delete { .. }) | None => false,
                     };
                     if !merged {
                         ops.try_push(op).map_err(|r| DiffError::Alloc(r.why))?;
@@ -227,7 +223,8 @@ pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), 
                 }
                 return Ok(());
             }
-            _ => {}
+            (Op::Equal { .. } | Op::Delete { .. }, Op::Equal { .. } | Op::Delete { .. } | Op::Insert { .. })
+            | (Op::Insert { .. }, Op::Equal { .. } | Op::Insert { .. }) => {}
         }
     }
 
@@ -263,9 +260,8 @@ impl<T: Eq, A: Allocator + Copy> MyersCtx<'_, T, A> {
         old_end: usize,
         new_start: usize,
         new_end: usize,
-        alloc: A,
-    ) -> Result<(), DiffError> {
-        let mut stack: Vec<WorkItem, A> = Vec::new_in(alloc);
+    ) -> Result<(), DiffError> using alloc: Alloc<'_> {
+        let mut stack = LinearGuard::new(cap::Vec::<WorkItem>::new(), move |v| v.drop_with(alloc));
         stack
             .try_push(WorkItem::Range { old_start, old_end, new_start, new_end })
             .map_err(|r| DiffError::Alloc(r.why))?;

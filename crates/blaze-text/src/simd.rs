@@ -14,15 +14,10 @@ use core::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 
 type V16 = Simd<u8, 16>;
 
-#[inline(always)]
-fn load16(bytes: &[u8]) -> V16 {
-    V16::from_slice(&bytes[..16])
-}
-
 /// The 16-byte window's escape bits: bit `i` set when byte `i` is `"`, `\`, below 0x20 or DEL.
 #[inline(always)]
-fn special16(bytes: &[u8]) -> u64 {
-    let v = load16(bytes);
+fn special16(bytes: &[u8; 16]) -> u64 {
+    let v = V16::from_array(*bytes);
     let special = v.simd_lt(V16::splat(0x20))
         | v.simd_eq(V16::splat(b'"'))
         | v.simd_eq(V16::splat(b'\\'))
@@ -39,12 +34,12 @@ pub(crate) const fn is_special(b: u8) -> bool {
 /// then byte by byte for the tail.
 #[inline]
 pub(crate) fn next_special(bytes: &[u8], mut from: usize) -> usize {
-    // Under one vector, the byte loop: a short string costs no setup (0.75x measured at 4).
-    if bytes.len() - from < 16 {
-        return next_special_scalar(bytes, from);
-    }
-    while from + 16 <= bytes.len() {
-        let mask = special16(&bytes[from..]);
+    let Some(rest) = bytes.get(from..) else {
+        return bytes.len();
+    };
+    let mut chunks = rest.chunks_exact(16);
+    while let Some(Ok(chunk)) = chunks.next().map(<&[u8; 16]>::try_from) {
+        let mask = special16(chunk);
         if mask != 0 {
             return from + blaze_int::idx(mask.trailing_zeros());
         }
@@ -56,5 +51,8 @@ pub(crate) fn next_special(bytes: &[u8], mut from: usize) -> usize {
 /// The scalar twin of [`next_special`].
 #[inline]
 pub(crate) fn next_special_scalar(bytes: &[u8], from: usize) -> usize {
-    bytes[from..].iter().position(|&b| is_special(b)).map_or(bytes.len(), |at| from + at)
+    let Some(rest) = bytes.get(from..) else {
+        return bytes.len();
+    };
+    rest.iter().position(|&b| is_special(b)).map_or(bytes.len(), |at| from + at)
 }

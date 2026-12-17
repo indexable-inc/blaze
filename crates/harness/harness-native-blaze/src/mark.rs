@@ -10,7 +10,10 @@
 //! of a cell below it (shifted a cell left or right now and then) minus a
 //! little; the cells just above the letters' top edges are the heat source.
 
-const GLYPHS: [&[&str]; 5] = [
+use crate::numeric::{to_f32, to_u32, to_u64, to_usize};
+
+const ROWS: usize = 12;
+const GLYPHS: [&[&str; ROWS]; 5] = [
     // b
     &[
         "XX.....", "XX.....", "XX.....", "XX.....", "XXXXXX.", "XXXXXXX", "XX...XX", "XX...XX",
@@ -54,10 +57,11 @@ pub const IGNITE: f32 = 0.75;
 
 // Timeline, seconds from when Blaze starts.
 /// When each letter starts to fall, and how long the fall takes.
-pub const DROP_START: [f32; 5] = [0.15, 0.31, 0.47, 0.63, 0.79];
+pub const DROP_START: [f32; 5] = [0.15, 0.31, 0.47, 0.63, LAST_DROP];
+const LAST_DROP: f32 = 0.79;
 pub const DROP_DUR: f32 = 0.36;
 /// The fire catches a beat after the last letter lands.
-pub const IGNITE_AT: f32 = DROP_START[4] + DROP_DUR + 0.2;
+pub const IGNITE_AT: f32 = LAST_DROP + DROP_DUR + 0.2;
 /// Each landing kicks the word, decaying over this long.
 const HOP: f32 = 0.22;
 
@@ -164,40 +168,48 @@ impl Blaze {
     pub fn new(dark_bg: bool) -> Self {
         let mut letters = Vec::new();
         let mut x0 = 0;
-        for (i, rows) in GLYPHS.iter().enumerate() {
+        for (i, rows) in (0u8..).zip(GLYPHS) {
+            if i != 0 {
+                x0 += LETTER_GAP;
+            }
             for (y, row) in rows.iter().enumerate() {
                 letters.extend(
                     row.bytes()
                         .enumerate()
                         .filter(|&(_, b)| b == b'X')
-                        .map(|(dx, _)| (x0 + dx, y, i as u8)),
+                        .map(|(dx, _)| (x0 + dx, y, i)),
                 );
             }
-            x0 += rows[0].len() + if i + 1 < GLYPHS.len() { LETTER_GAP } else { 0 };
+            let [first, ..] = rows;
+            x0 += first.len();
         }
-        let (w, h) = (x0 + 2 * SIDE + 1, ABOVE + GLYPHS[0].len() + BELOW);
+        let (w, h) = (x0 + 2 * SIDE + 1, ABOVE + ROWS + BELOW);
         let mut cells = vec![Cell::Air; w * h];
         let mut source = vec![None; w];
         for &(x, y, n) in &letters {
             let (x, y) = (x + SIDE, y + ABOVE);
-            cells[y * w + x] = Cell::Letter(n);
-            source[x] = Some(source[x].map_or(y - 1, |s: usize| s.min(y - 1)));
+            if let (Some(cell), Some(top)) = (cells.get_mut(y * w + x), source.get_mut(x)) {
+                *cell = Cell::Letter(n);
+                *top = Some(top.map_or(y - 1, |s: usize| s.min(y - 1)));
+            }
         }
         for &(x, y, n) in &letters {
             let i = (y + ABOVE + 1) * w + x + SIDE + 1;
-            if cells[i] == Cell::Air {
-                cells[i] = Cell::Shadow(n);
+            if let Some(cell) = cells.get_mut(i).filter(|cell| **cell == Cell::Air) {
+                *cell = Cell::Shadow(n);
             }
         }
-        let rows = GLYPHS[0].len();
-        let burn_at = (0..w * h)
-            .map(|i| {
+        let burn_at = cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
                 let (x, y) = (i % w, i / w);
-                if !matches!(cells[i], Cell::Letter(_)) {
+                if !matches!(cell, Cell::Letter(_)) {
                     return f32::INFINITY;
                 }
-                let up = (ABOVE + rows - 1 - y) as f32 / (rows - 1) as f32;
-                BURN_START + BURN_SPAN * up + BURN_JITTER * noise(3, x, y as u64, 2.5, 2.0)
+                let up = to_f32(ABOVE + ROWS - 1 - y) / to_f32(ROWS - 1);
+                let jitter = noise(3, x, u64::try_from(y).unwrap_or(0), 2.5, 2.0);
+                BURN_START + BURN_SPAN * up + BURN_JITTER * jitter
             })
             .collect();
         Self {
@@ -218,9 +230,8 @@ impl Blaze {
     /// The mouse pointer moved to (`x`, `y`), in cells of a rendered frame
     /// without lead. The flames lean away from it and part around it, and
     /// sweeping it drags them along.
-    #[allow(dead_code)]
     pub fn point(&mut self, x: f32, y: f32) {
-        let y = y + CROP as f32;
+        let y = y + to_f32(CROP);
         if let Some((px, _)) = self.pointer {
             self.gust = (self.gust + 0.15 * (x - px)).clamp(-1.5, 1.5);
         }
@@ -231,7 +242,7 @@ impl Blaze {
     /// cooling where the pointer parts the flames.
     fn wind(&self, x: usize, y: usize) -> (f32, f32) {
         let Some((px, py)) = self.pointer else { return (0.0, 0.0) };
-        let (dx, dy) = (x as f32 + 0.5 - px, y as f32 + 0.5 - py);
+        let (dx, dy) = (to_f32(x) + 0.5 - px, to_f32(y) + 0.5 - py);
         let d2 = dx * dx + dy * dy;
         let breath = 2.3 * dx / BREATH * (-d2 / (BREATH * BREATH)).exp();
         let gust = self.gust * (-d2 / (GUST_REACH * GUST_REACH)).exp();
@@ -249,12 +260,12 @@ impl Blaze {
 
     /// Seconds since cell `i` caught at blaze time `t`, negative before.
     fn burnt(&self, i: usize, t: f32) -> f32 {
-        self.exit.map_or(f32::NEG_INFINITY, |at| t - at - self.burn_at[i])
+        self.exit.zip(self.burn_at.get(i)).map_or(f32::NEG_INFINITY, |(at, &start)| t - at - start)
     }
 
     /// Whether the letters are still falling or shaking at `t`.
     pub fn settling(t: f32) -> bool {
-        t < DROP_START[4] + DROP_DUR + HOP
+        t < LAST_DROP + DROP_DUR + HOP
     }
 
     /// Size of a rendered frame in cells, without lead.
@@ -270,7 +281,7 @@ impl Blaze {
 
     /// Runs the automaton up to `t` seconds after ignition.
     fn advance(&mut self, t: f32) {
-        let target = (t.max(0.0) * FPS) as u64;
+        let target = to_u64(t.max(0.0) * FPS);
         if target < self.steps {
             self.reset();
         }
@@ -285,57 +296,57 @@ impl Blaze {
 
     fn step(&mut self) {
         let (w, h, t) = (self.w, self.h, self.steps);
-        let since = t as f32 / FPS;
+        let since = to_f32(t) / FPS;
         // On the way out the fire roars up as it eats the letters, then
         // starves once they are gone.
         let exit = self.exit.map(|at| since + IGNITE_AT - at);
         let flare = exit.map_or(0.0, |e| (core::f32::consts::PI * (e / 1.6).clamp(0.0, 1.0)).sin());
         let fuel = exit.map_or(1.0, |e| 1.0 - ((e - 0.8) / 0.5).clamp(0.0, 1.0));
         let mut next = vec![0.0; w * h];
-        for y in 0..h - 1 {
-            for x in 0..w {
-                if matches!(self.cells[y * w + x], Cell::Letter(_)) {
+        for (y, row) in next.chunks_exact_mut(w).take(h - 1).enumerate() {
+            let k = t.wrapping_add(u64::try_from(y).unwrap_or(0));
+            for (x, (value, &source)) in row.iter_mut().zip(&self.source).enumerate() {
+                if matches!(self.cells.get(y * w + x), Some(Cell::Letter(_))) {
                     let u = self.burnt(y * w + x, since + IGNITE_AT);
                     if u < 0.0 {
                         continue;
                     }
                     // A burning cell feeds the flames above it; a burnt one is air.
                     if u < CHAR {
-                        next[y * w + x] =
-                            (HEAT * (0.45 + 0.5 * noise(4, x, y as u64 + t, 1.5, 2.0))).round();
+                        *value = (HEAT * (0.45 + 0.5 * noise(4, x, k, 1.5, 2.0))).round();
                         continue;
                     }
                 }
-                if self.source[x] == Some(y) {
+                if source == Some(y) {
                     // The fire catches left to right, each column fading up.
-                    let lit = (since / IGNITE * w as f32 - x as f32) / 4.0;
-                    next[y * w + x] = (source_heat(x, t) * lit.clamp(0.0, 1.0) * fuel).round();
+                    let lit = (since / IGNITE * to_f32(w) - to_f32(x)) / 4.0;
+                    *value = (source_heat(x, t) * lit.clamp(0.0, 1.0) * fuel).round();
                     continue;
                 }
                 // A parcel of heat rises a cell a step, so y + t is constant
                 // along its path: noise keyed by it makes tongues, not sparks.
-                let k = y as u64 + t;
                 // Wind makes the flames lean: heat drifts with it more often
                 // and against it less.
                 let (wind, parted) = self.wind(x, y);
                 let right = 0.16 + 0.7 * wind.max(0.0) - 0.16 * (-wind).max(0.0);
                 let left = 0.16 + 0.7 * (-wind).max(0.0) - 0.16 * wind.max(0.0);
                 let sway = noise(1, x, k, 5.0, 4.0);
-                let dx = if sway < left {
-                    -1
+                let sx = if sway < left {
+                    (x + 1).min(w - 1)
                 } else if sway > 1.0 - right {
-                    1
+                    x.saturating_sub(1)
                 } else {
-                    0
+                    x
                 };
-                let sx = (x as isize - dx).clamp(0, w as isize - 1) as usize;
                 let mut cool = (COOL_MIN
                     + (COOL_MAX - COOL_MIN) * noise(2, x, k, 2.2, 4.0).powf(1.5))
                     * (1.0 - 0.25 * flare)
                     + parted;
                 // Near the top edge, so no flame is cut off flat.
-                cool += 2.5 * 4usize.saturating_sub(y) as f32;
-                next[y * w + x] = (self.heat[(y + 1) * w + sx] - cool).max(0.0);
+                cool += 2.5 * to_f32(4usize.saturating_sub(y));
+                if let Some(&below) = self.heat.get((y + 1) * w + sx) {
+                    *value = (below - cool).max(0.0);
+                }
             }
         }
         self.heat = next;
@@ -346,73 +357,83 @@ impl Blaze {
     /// The frame `t` seconds after Blaze starts, with each cell `s` pixels
     /// square, and `lead` extra rows of cells above it for the letters to
     /// fall through. Fractional sizes stay crisp: cell edges land on whole
-    /// pixels.
+    /// pixels. Frames exceeding the renderer's 8K pixel budget return a transparent pixel.
     pub fn render(&mut self, t: f32, s: f32, lead: u32) -> Image {
         self.advance(t - IGNITE_AT);
         let (cw, ch) = self.cells();
-        let lead = lead as f32;
-        let (pw, ph) = (
-            (cw as f32 * s).round().max(1.0) as usize,
-            ((ch as f32 + lead) * s).round().max(1.0) as usize,
-        );
-        let mut px = vec![[0u8; 4]; pw * ph];
-        let mut lit = vec![[0u8; 4]; pw * ph];
+        let lead = to_f32(lead);
+        let w = to_u32((to_f32(cw) * s).round().max(1.0));
+        let h = to_u32(((to_f32(ch) + lead) * s).round().max(1.0));
+        let pw = usize::try_from(w).unwrap_or(usize::MAX);
+        let ph = usize::try_from(h).unwrap_or(usize::MAX);
+        let Some(pixels) = pw.checked_mul(ph).filter(|&n| n <= 8192 * 4320) else {
+            return Image { w: 1, h: 1, rgba: vec![0; 4], light: vec![0; 4] };
+        };
+        let mut px = vec![[0u8; 4]; pixels];
+        let mut lit = vec![[0u8; 4]; pixels];
         let theme = self.theme;
         // How lit a colour is: a fire colour by its place in the palette, anything else (ink, ash) not at all.
-        let glow = |rgb: Rgb| theme.fire.iter().position(|f| *f == rgb).map_or(0, |k| LIT[k]);
+        let glow = |rgb: Rgb| {
+            theme.fire.iter().zip(LIT).find_map(|(&f, level)| (f == rgb).then_some(level)).unwrap_or(0)
+        };
         // Fills the box from (x0, y0) to (x1, y1), in cells, snapped to whole pixels.
         let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb| {
-            let c = [rgb[0], rgb[1], rgb[2], 255];
-            let l = [rgb[0], rgb[1], rgb[2], glow(rgb)];
-            let snap = |v: f32, max: usize| ((v * s).round().max(0.0) as usize).min(max);
+            let [r, g, b] = rgb;
+            let c = [r, g, b, 255];
+            let l = [r, g, b, glow(rgb)];
+            let snap = |v: f32, max: usize| to_usize((v * s).round().max(0.0)).min(max);
             let (x0, x1) = (snap(x0, pw), snap(x1, pw));
             for py in snap(y0 + lead, ph)..snap(y1 + lead, ph) {
-                px[py * pw + x0..py * pw + x1].fill(c);
-                lit[py * pw + x0..py * pw + x1].fill(l);
+                let span = py * pw + x0..py * pw + x1;
+                if let (Some(row), Some(light)) = (px.get_mut(span.clone()), lit.get_mut(span)) {
+                    row.fill(c);
+                    light.fill(l);
+                }
             }
         };
         // Fire first, then shadows, then letters, so falling letters cover the
         // rest, then the embers of burnt letters over everything.
-        let offsets: Vec<Option<f32>> =
-            (0..GLYPHS.len()).map(|n| drop_offset(n, t, lead + (ABOVE - CROP) as f32)).collect();
+        let offsets = DROP_START.map(|start| drop_offset(start, t, lead + to_f32(ABOVE - CROP)));
+        let offset = |n: u8| offsets.get(usize::from(n)).copied().flatten();
         for pass in 0..3 {
-            for y in 0..ch {
-                for x in 0..cw {
-                    let i = (y + CROP) * self.w + x;
+            let rows = self.cells.chunks_exact(cw).zip(self.heat.chunks_exact(cw));
+            for (y, (cells, levels)) in rows.skip(CROP).enumerate() {
+                let start = (y + CROP) * self.w;
+                for (x, (&cell, &heat)) in cells.iter().zip(levels).enumerate() {
+                    let i = start + x;
                     let u = self.burnt(i, t);
                     let flame = || {
-                        (self.heat[i] >= 1.0).then(|| {
-                            theme.fire[LEVELS[(self.heat[i] as usize).min(LEVELS.len()) - 1]]
-                        })
+                        let level = to_usize(heat).min(LEVELS.len()).checked_sub(1)?;
+                        theme.fire.get(*LEVELS.get(level)?).copied()
                     };
-                    let (rgb, dy) = match (pass, self.cells[i]) {
+                    let (rgb, dy) = match (pass, cell) {
                         (0, Cell::Air | Cell::Shadow(_)) => (flame(), Some(0.0)),
                         (0, Cell::Letter(_)) if u >= CHAR => (flame(), Some(0.0)),
                         // A shadow goes when the letter casting it catches.
                         (1, Cell::Shadow(n)) if self.burnt(i - self.w - 1, t) < 0.0 => {
-                            (Some(theme.shade), offsets[n as usize])
+                            (Some(theme.shade), offset(n))
                         }
-                        (2, Cell::Letter(n)) => (self.letter(u), offsets[n as usize]),
-                        _ => continue,
+                        (2, Cell::Letter(n)) => (self.letter(u), offset(n)),
+                        (_, Cell::Air | Cell::Shadow(_) | Cell::Letter(_)) => continue,
                     };
                     if let (Some(rgb), Some(dy)) = (rgb, dy) {
-                        let y = y as f32 + dy;
-                        rect(x as f32, y, (x + 1) as f32, y + 1.0, rgb);
+                        let y = to_f32(y) + dy;
+                        rect(to_f32(x), y, to_f32(x + 1), y + 1.0, rgb);
                     }
                 }
             }
         }
         if let Some(at) = self.exit {
             for (x, y, rgb, size) in self.embers(t - at) {
-                let y = y - CROP as f32;
+                let y = y - to_f32(CROP);
                 if y + lead >= 0.0 {
                     rect(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0, rgb);
                 }
             }
         }
         Image {
-            w: pw as u32,
-            h: ph as u32,
+            w,
+            h,
             // In place, no copy: a byte-at-a-time flatten was the whole cost of an 8K video's frame.
             rgba: px.into_flattened(),
             light: lit.into_flattened(),
@@ -425,8 +446,8 @@ impl Blaze {
         let fire = &self.theme.fire;
         match u {
             u if u < -0.12 => Some(self.theme.ink),
-            u if u < 0.0 => Some(fire[4]),
-            u if u < 0.6 * CHAR => Some(fire[3 - (u / (0.6 * CHAR) * 4.0) as usize]),
+            u if u < 0.0 => fire.last().copied(),
+            u if u < 0.6 * CHAR => fire.get(3usize.saturating_sub(to_usize(u / (0.6 * CHAR) * 4.0))).copied(),
             u if u < CHAR => Some(self.theme.shade),
             _ => None,
         }
@@ -440,7 +461,7 @@ impl Blaze {
         use core::f32::consts::TAU;
         let mut out = Vec::new();
         for (i, &at) in self.burn_at.iter().enumerate() {
-            let r = |seed: u64| hash(seed, i as u64, 0);
+            let r = |seed: u64| hash(seed, u64::try_from(i).unwrap_or(0), 0);
             if !at.is_finite() || r(4) > 0.28 {
                 continue;
             }
@@ -453,22 +474,23 @@ impl Blaze {
             if f > 0.5 && (TAU * (7.0 + 4.0 * r(9)) * age + TAU * r(10)).sin() < -0.3 {
                 continue;
             }
-            let (x0, y0) = ((i % self.w) as f32 + 0.5, (i / self.w) as f32 + 0.5);
+            let (x0, y0) = (to_f32(i % self.w) + 0.5, to_f32(i / self.w) + 0.5);
             let x = x0
                 + 2.0 * (r(6) - 0.5) * age
                 + 0.6 * (TAU * (0.6 + 0.8 * r(7)) * age + TAU * r(8)).sin();
             let y = y0 - (2.0 + 4.0 * r(11)) * age - 3.0 * age * age;
-            out.push((x, y, self.theme.fire[3 - (f * 4.0).min(3.0) as usize], 1.0 - 0.5 * f));
+            if let Some(&rgb) = self.theme.fire.get(3usize.saturating_sub(to_usize(f * 4.0))) {
+                out.push((x, y, rgb, 1.0 - 0.5 * f));
+            }
         }
         out
     }
 }
 
-/// How far letter `n` sits above its place at `t`, in cells, or `None`
+/// How far a letter sits above its place at `t`, in cells, or `None`
 /// before it starts to fall. It falls `height` cells, accelerating, then
 /// bounces a little.
-fn drop_offset(n: usize, t: f32, height: f32) -> Option<f32> {
-    let start = DROP_START[n];
+fn drop_offset(start: f32, t: f32, height: f32) -> Option<f32> {
     if t < start {
         return None;
     }
@@ -502,8 +524,8 @@ pub fn knock(t: f32) -> (f32, f32) {
 /// standing waves, so some columns feed tall tongues and the gaps breathe.
 fn source_heat(x: usize, t: u64) -> f32 {
     use core::f32::consts::TAU;
-    let p = TAU * (t % 32) as f32 / 32.0;
-    let x = x as f32;
+    let p = TAU * to_f32(t % 32) / 32.0;
+    let x = to_f32(x);
     let w = 0.55 * (TAU * x / 6.0 + 0.7).sin() * p.cos()
         + 0.35 * (TAU * x / 3.7 + 1.9).sin() * (2.0 * p + 0.5).cos()
         + 0.25 * (TAU * x / 9.0 + 0.3).sin() * (3.0 * p).sin();
@@ -512,11 +534,11 @@ fn source_heat(x: usize, t: u64) -> f32 {
 
 /// Smooth value noise over (x, k), in [0, 1].
 pub fn noise(seed: u64, x: usize, k: u64, sx: f32, sk: f32) -> f32 {
-    let (fx, fk) = (x as f32 / sx, k as f32 / sk);
+    let (fx, fk) = (to_f32(x) / sx, to_f32(k) / sk);
     let (x0, k0) = (fx.floor(), fk.floor());
     let smooth = |v: f32| v * v * (3.0 - 2.0 * v);
     let (tx, tk) = (smooth(fx - x0), smooth(fk - k0));
-    let at = |i: f32, j: f32| hash(seed, i as u64, j as u64);
+    let at = |i: f32, j: f32| hash(seed, to_u64(i), to_u64(j));
     let top = at(x0, k0) * (1.0 - tx) + at(x0 + 1.0, k0) * tx;
     let bottom = at(x0, k0 + 1.0) * (1.0 - tx) + at(x0 + 1.0, k0 + 1.0) * tx;
     top * (1.0 - tk) + bottom * tk
@@ -530,5 +552,5 @@ pub fn hash(seed: u64, i: u64, j: u64) -> f32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    (z >> 40) as f32 / (1u64 << 24) as f32
+    to_f32(z >> 40) / 16_777_216.0
 }

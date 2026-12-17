@@ -11,7 +11,7 @@
 //! |---|---|
 //! | [`segment`] | the eight segment kinds: their builders and their views over `&[u8]` |
 //! | [`answer`] | the root, [`AnswerView`] (open, adopt), lookups, validity, readers |
-//! | [`commit`] | a request's [`Commit`], a worker's [`RunWriter`], [`compact`]: operations to effects |
+//! | [`commit`] | [`Commit`] and [`compact`] turn operations into effects |
 //!
 //! Nothing here touches the system, keeps a clock or picks an allocator (rule 75): a request's
 //! operations go in, the bytes of new segments and of the root come out as [`Effects`], and the
@@ -21,9 +21,10 @@
 //!
 //! Inside one answer a task is a [`TaskId`] and a cell a [`CellNo`], dense from 0 and never
 //! reused; the dictionary maps them to the engine's `Name` and `CellId { of, cell }`. A request
-//! writes new segments with only the rows and cells it changed and one run of reverse entries,
-//! then a new root listing every live segment, newest first. A lookup probes newest to oldest;
-//! a newer row of a task (or its tombstone) shadows every older one.
+//! writes the rows and cells it changed. [`Commit`] derives one reverse run from changes in
+//! read membership, omitting it when membership is unchanged. The new root lists every live
+//! segment, newest first. Lookups follow that order so a newer row of a task (or its
+//! tombstone) shadows every older one.
 //!
 //! Every field is little-endian and fixed-width; each column is a run of equal-width fields
 //! (structure of arrays), so a view reads a field at `column + index * width`, no decode step.
@@ -128,10 +129,9 @@
 //! - `readers_of` (755, `readers.get` at 756) and `inline_readers` (913, at 914):
 //!   [`AnswerView::readers`].
 //! - `move_cell` (770-776): the moves [`Commit::put_row`] and [`Commit::retire`] compute.
-//! - `remove_row` (784-786): [`Commit::retire`], and in the worker [`RunWriter::row_retired`].
+//! - `remove_row` (784-786): [`Commit::retire`] removes the row and its reader entries.
 //! - `unread` (796-807) and `apply` (813-900, `rows.get` at 815, `readers` at 833, `cells` at
-//!   846 and 897-900): [`Commit::put_row`] in the merge, [`RunWriter::row_reads`] in the worker
-//!   (the coordinator then only takes each worker's run bytes: [`Commit::add_run`]).
+//!   846 and 897-900): [`Commit::put_row`] updates the row and its reader entries together.
 //! - pages.rs and pages_sim.rs are deleted with the switch.
 //!
 //! blaze-cli: engine_answer.rs `load_answer` (176-205: `pages::decode`, `pages::decode_root`)
@@ -163,19 +163,48 @@ pub mod segment;
 #[cfg(test)]
 mod sim;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 use core::fmt;
 
 use blaze_id::ContentId;
 
 pub use crate::answer::{AnswerView, Health, RootView, SegmentRef, nothing_changed, summary_of};
-pub use crate::commit::{Commit, Effects, RowIn, RunWriter, Write, compact, has_findings};
+pub use crate::commit::{Commit, Effects, RowIn, Write, compact, has_findings};
 pub use crate::segment::{Reads, RowView, RowsBytes, SegmentKind};
 
 /// The form's version: a segment or root of another is refused ([`AnswerError::Format`]); an old
 /// home is reported and rebuilt, never migrated (rule 26).
 /// 2: the record key in the cold column and kinds 5 to 8.
 /// 3: each definition stores the full content ID a task observes.
-pub const FORMAT: u32 = 3;
+/// 4: rows segment reach includes every indirect payload key. Change the segment
+/// bytes too, since its immutable reach index is addressed by the segment ID.
+pub const FORMAT: u32 = 4;
 /// A segment's first bytes.
 pub const SEGMENT_MAGIC: [u8; 4] = *b"BAS1";
 /// A root's first bytes.
@@ -290,8 +319,7 @@ pub enum Plant {
 }
 
 /// Why an answer cannot be read or a request cannot be committed. Each names the thing: the
-/// segment by its index in the root's list (newest first; [`INPUT`] for a run handed to a
-/// commit), the section, the id (rule 19).
+/// segment by its index in the root's list (newest first), the section, the id (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnswerError {
     /// The root ends at `at`, inside a field.
@@ -352,8 +380,6 @@ pub enum AnswerError {
     TwoWhole { kind: SegmentKind, segment: u32 },
 }
 
-/// The segment index an error of a run handed to [`Commit::add_run`] names.
-pub const INPUT: u32 = u32::MAX;
 /// The segment index an error of the root names.
 pub const ROOT: u32 = u32::MAX - 1;
 

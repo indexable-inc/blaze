@@ -1,9 +1,10 @@
 //! Pane list row native template `hn::PaneRow` (ported from `scene/widgets/panes.flecs`).
 
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Pressable};
 use harness_native_ui_layout_api::{Align, Flex, FlexAxis, Justify, Padding, Size, Sizing};
-use harness_native_ui_look_api::{Fill, HoverLook, PressLook, Shape, TextStyle};
+use harness_native_ui_look_api::{HoverLook, PressLook, Shape, TextStyle};
 use harness_native_ui_text_api::Text;
 
 static PANE_ROW_PROPS: &[PropDef] = &[
@@ -26,17 +27,17 @@ fn ensure_is_a(e: EntityView<'_>, base: EntityView<'_>) {
 
 fn apply_pane_row(e: EntityView<'_>, props: &PropValues) {
     let w = e.world();
-    let radius_control = w.var::<f32>("radius_control");
-    let size_caption = w.var::<f32>("size_caption");
+    let radius_control = tok(w, "radius_control");
+    let size_caption = tok(w, "size_caption");
 
-    let tone_selection = w.var::<Fill>("tone_selection");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_success = w.var::<Fill>("tone_success");
-    let tone_warning = w.var::<Fill>("tone_warning");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
+    let tone_selection = tone(w, "tone_selection");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_success = tone(w, "tone_success");
+    let tone_warning = tone(w, "tone_warning");
+    let tone_error = tone(w, "tone_error");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
 
     let obj = props.u64("obj");
     let name_str = props.str("name");

@@ -9,7 +9,7 @@ pub use lexical::split_top_level_chunks;
 
 use crate::{
     SyntaxKind::{self, EOF, LAZY_BODY, SOURCE_FILE},
-    T, Tokens,
+    Tokens,
     event::EventDrive,
     grammar::entry::top::{source_header, source_items},
     parser::{Parser, closed_curlies},
@@ -45,20 +45,20 @@ fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
     let mut last = start;
     let mut depth = 0usize;
     for at in start..input.len() {
-        match input.kind(at) {
-            EOF => break,
-            T!['{'] if input.contextual_kind(at) == LAZY_BODY => (),
-            T!['('] | T!['['] | T!['{'] => {
+        let kind = input.kind(at);
+        if kind == EOF {
+            break;
+        }
+        let lazy = kind == SyntaxKind::L_CURLY && input.contextual_kind(at) == LAZY_BODY;
+        if !lazy {
+            if matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
                 depth += 1;
-                continue;
-            }
-            T![')'] | T![']'] => {
+            } else if matches!(kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
                 depth = depth.saturating_sub(1);
+            }
+            if !matches!(kind, SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON) {
                 continue;
             }
-            T!['}'] => depth = depth.saturating_sub(1),
-            T![;] => (),
-            _ => continue,
         }
         let next = at + 1;
         if depth == 0 && next - last >= target && next < input.len() {
@@ -136,29 +136,28 @@ fn indexed(
     }
     let cuts = cuts(input, cursor, target);
     let count = cuts.len() - 1;
-    // Store in reverse so popping releases each event buffer in source order.
-    let mut chunks = par.map_chunks::<(usize, EventSink)>(count, &|index: usize| {
+    // Store in reverse so iteration releases each event buffer in source order.
+    let chunks = par.map_chunks::<(usize, EventSink)>(count, &|index: usize| {
         let i = count - 1 - index;
         let start = cuts[i];
         let prior = if i == 0 {
             previous
         } else if input.contextual_kind(start - 1) == LAZY_BODY {
-            Some(T!['}'])
+            Some(SyntaxKind::R_CURLY)
         } else {
             Some(input.kind(start - 1))
         };
         parse_chunk(input, outline, closed, start, cuts[i + 1], prior)
     });
     assert_eq!(chunks.len(), count, "ChunkPar must return one result per index");
-    for i in 0..count {
-        let mut chunk = chunks.pop().expect("one result per chunk");
-        let goal = cuts[i + 1];
+    for (bounds, mut chunk) in cuts.windows(2).zip(chunks.into_iter().rev()) {
+        let goal = bounds[1];
         if cursor >= goal || input.kind(cursor) == EOF {
             continue;
         }
         // Inductive certificate: only commit a run from the known next
         // item with the actual last emitted token (including remaps).
-        if cuts[i] != cursor || chunk.1.previous != previous {
+        if bounds[0] != cursor || chunk.1.previous != previous {
             chunk = parse_chunk(input, outline, closed, cursor, goal, previous);
         }
         chunk.1.flush(drive);

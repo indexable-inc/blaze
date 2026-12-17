@@ -2,23 +2,19 @@
 //!
 //! A callee is settled before its callers; the bodies of one cycle are settled together, each
 //! starting from its own scan and taking its callees' rows and `state` through their parameters
-//! until nothing grows (the row only gains words and a parameter's mode only goes from `Excl` to
-//! `Shared`, so the loop ends within `5 + 2 * params` rounds a member). A call inside a cycle is
-//! `diverge`: it may be entered again before it returns, and no measure is proved.
+//! until nothing grows. A recursive edge adds `diverge` unless a termination measure covers it.
 //!
-//! The walk is Tarjan's, kept on an explicit stack. When the [`Source`] cannot answer yet (a
-//! callee's record is not made) the solve returns the need; the scans and summaries it has are
-//! kept, and the next [`Solver::solve`] starts over from the root on top of them (rule 21: a
-//! summary is a per-instance answer keyed by its body, the callees' summaries in `beyond`).
+//! Tarjan's explicit stack pauses at the exact edge that needs another record. Within a cycle,
+//! each word and each parameter mode propagates only to calls that depend on it.
 #![blaze::sans_io]
 
-use blaze_own::cap::Vec;
+use blaze_own::cap::{BTreeMap, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectSet};
 
+use crate::facts::{Answer, Unseen};
 use crate::guard;
-use crate::facts::Answer;
-use crate::scan::{Cause, Root, Scan, Via, Witness, add_via};
+use crate::scan::{Cause, RecursionMeasure, Root, Scan, Sub, Via, Witness};
 
 /// What a body instance's summary says: its words with the first site of each, and `state`
 /// reached through each parameter (judged at the root by the parameter's type).
@@ -33,26 +29,20 @@ pub struct Summary<I> {
 }
 
 impl<I: Copy> Summary<I> {
-    fn word(&mut self, word: EffectSet, w: Witness<I>) -> bool {
-        let mut grew = false;
-        for (i, (_, one)) in EffectSet::WORDS.iter().enumerate() {
-            if word.contains(*one) && !self.row.contains(*one) {
-                self.row = self.row.union(*one);
-                self.witness[i] = Some(w);
-                grew = true;
-            }
-        }
-        grew
+    /// A body unavailable for scanning still needs witnesses at packed word indices.
+    pub fn unseen(row: EffectSet, reason: Unseen) -> Self {
+        let mut summary = Self {
+            row: EffectSet::PURE,
+            witness: [None; EFFECT_BITS],
+            via: Vec::new(),
+            hops: Vec::new(),
+        };
+        summary.word(row, Witness { at: blaze_air::Span::default(), cause: Cause::Unseen(reason) });
+        summary
     }
 
-    /// The summary's copy in `alloc`.
-    pub fn copy_in(&self) -> Summary<I> using alloc: Alloc<'_> {
-        Summary {
-            row: self.row,
-            witness: self.witness,
-            via: Vec::from_slice(&self.via),
-            hops: Vec::from_slice(&self.hops),
-        }
+    fn word(&mut self, word: EffectSet, w: Witness<I>) -> bool {
+        w.record(word, &mut self.row, &mut self.witness)
     }
 }
 
@@ -100,14 +90,16 @@ pub trait Source {
 pub enum SolveError<E> {
     /// The source failed.
     Source(E),
-    /// One solve met more than `u32::MAX` instances.
+    /// The solver could not allocate or address its instance tables.
     TooManyInstances,
 }
 
 #[blaze::linear]
 struct Node<I> {
     inst: I,
-    known: Known<I>,
+    mark: Option<Mark>,
+    // A recorded summary moves directly to Solver::settled.
+    scan: Option<Scan<I>>,
 }
 
 /// Tarjan's numbers of one node in the current walk.
@@ -115,16 +107,19 @@ struct Node<I> {
 struct Mark {
     index: u32,
     low: u32,
-    on_stack: bool,
 }
 
 /// The kept scans and settled summaries, and the walk over them.
 /// Use the same allocator for each solve, including retries, and for teardown.
 #[blaze::linear]
 pub struct Solver<I> {
-    /// Every instance met, its scan or summary; sorted by instance (`by_inst`).
+    /// Append-only node IDs survive source suspension and out-of-order discovery.
     nodes: Vec<Node<I>>,
-    by_inst: Vec<(I, u32)>,
+    by_inst: BTreeMap<I, u32>,
+    via_slot: BTreeMap<(u32, u32), usize>,
+    stack: Vec<u32>,
+    walk: Vec<(u32, usize)>,
+    counter: u32,
     /// The settled summaries by node (`None` until its component is settled).
     settled: Vec<Option<Summary<I>>>,
 }
@@ -132,28 +127,40 @@ pub struct Solver<I> {
 impl<I> DropWith<Alloc<'_>> for Solver<I> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.nodes.drop_with_fn(alloc, |node| node.known.drop_with(alloc));
+        self.nodes.drop_with_fn(alloc, |node| node.scan.drop_with(alloc));
         self.by_inst.drop_with(alloc);
+        self.via_slot.drop_with(alloc);
+        self.stack.drop_with(alloc);
+        self.walk.drop_with(alloc);
         self.settled.drop_with_alloc_elems(alloc);
     }
 }
 
 impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
     pub fn new() -> Solver<I> {
-        Solver { nodes: Vec::new(), by_inst: Vec::new(), settled: Vec::new() }
+        Solver {
+            nodes: Vec::new(),
+            by_inst: BTreeMap::new(),
+            via_slot: BTreeMap::new(),
+            stack: Vec::new(),
+            walk: Vec::new(),
+            counter: 0,
+            settled: Vec::new(),
+        }
     }
 
     /// The settled summary of `inst`, if a solve reached it.
     pub fn summary(&self, inst: I) -> Option<&Summary<I>> {
         let n = self.find(inst)?;
-        self.settled[usize_of(n)].as_ref()
+        self.settled.get(usize_of(n))?.as_ref()
     }
 
     /// The bounded-parameter call arguments recorded in `inst`'s scan, if `inst` was scanned.
     pub fn bound_args(&self, inst: I) -> &[crate::scan::BoundArg<I>] {
-        match self.find(inst).map(|n| &self.nodes[usize_of(n)].known) {
-            Some(Known::Scan(s)) => &s.bound_args,
-            Some(Known::Summary(_)) | None => &[],
+        let node = self.find(inst).and_then(|n| self.nodes.get(usize_of(n)));
+        match node.and_then(|node| node.scan.as_ref()) {
+            Some(s) => &s.bound_args,
+            None => &[],
         }
     }
 
@@ -170,7 +177,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
     }
 
     fn find(&self, inst: I) -> Option<u32> {
-        self.by_inst.binary_search_by(|(i, _)| i.cmp(&inst)).ok().map(|at| self.by_inst[at].1)
+        self.by_inst.get(&inst).copied()
     }
 
     /// The node of `inst`, asking the source the first time it is met.
@@ -179,31 +186,59 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         inst: I,
         source: &mut S,
     ) -> Result<Answer<u32, S::Need>, SolveError<S::Error>> using alloc: Alloc<'_> {
-        let at = match self.by_inst.binary_search_by(|(i, _)| i.cmp(&inst)) {
-            Ok(at) => return Ok(Answer::Have(self.by_inst[at].1)),
-            Err(at) => at,
+        if let Some(n) = self.find(inst) {
+            return Ok(Answer::Have(n));
+        }
+        let Ok(n) = blaze_int::Cast::<usize, u32>::narrow(self.nodes.len()) else {
+            return Err(SolveError::TooManyInstances);
         };
-        let known = guard(match source.ask(inst).map_err(SolveError::Source)? {
+        if n == u32::MAX {
+            return Err(SolveError::TooManyInstances);
+        }
+        let mut known = guard(match source.ask(inst).map_err(SolveError::Source)? {
             Answer::Have(k) => k,
             Answer::Need(n) => return Ok(Answer::Need(n)),
         }, alloc);
-        let n = blaze_int::Cast::<usize, u32>::narrow(self.nodes.len()).map_err(|_| SolveError::TooManyInstances)?;
-        let settled = match &*known {
-            Known::Summary(s) => Some(s.copy_in()),
-            Known::Scan(_) => None,
-        };
-        self.nodes.push(Node { inst, known: LinearGuard::dismiss(known) });
-        self.settled.push(settled);
-        self.by_inst.insert_shift(at, (inst, n));
-        Ok(Answer::Have(n))
-    }
-
-    /// The callees of node `n` (none for a recorded summary).
-    fn callee(&self, n: u32, k: usize) -> Option<I> {
-        match &self.nodes[usize_of(n)].known {
-            Known::Scan(s) => s.calls.get(k).map(|c| c.target),
-            Known::Summary(_) => None,
+        // Reserve both columns before publishing the instance ID. No growth
+        // can fail between transferring ownership and committing the node.
+        if self.nodes.try_reserve(1).is_err() || self.settled.try_reserve(1).is_err() {
+            return Err(SolveError::TooManyInstances);
         }
+        if self.by_inst.try_insert(inst, n).is_err() {
+            return Err(SolveError::TooManyInstances);
+        }
+        // A source may enumerate equivalent sites or parameters in any order.
+        // Normalize ties before taking the first witness of each strongest mode.
+        let via = match &mut *known {
+            Known::Scan(s) => {
+                s.normalize_calls();
+                s.bound_args.sort_unstable_by_key(|a| (a.at.lo, a.at.hi, a.arg, a.bound, a.value));
+                &mut s.via
+            }
+            Known::Summary(s) => &mut s.via,
+        };
+        via.sort_unstable_by_key(|v| crate::check::via_key(*v));
+        let mut last = None;
+        via.retain_mut(|v| last.replace(v.param) != Some(v.param));
+        if let Known::Summary(s) = &*known {
+            for (index, v) in s.via.iter().enumerate() {
+                if self.via_slot.try_insert((n, v.param), index).is_err() {
+                    // A retry may give n to a different instance.
+                    for prior in s.via.iter().take(index) {
+                        let _removed = self.via_slot.remove(&(n, prior.param));
+                    }
+                    let _removed = self.by_inst.remove(&inst);
+                    return Err(SolveError::TooManyInstances);
+                }
+            }
+        }
+        let (scan, settled) = match LinearGuard::dismiss(known) {
+            Known::Scan(s) => (Some(s), None),
+            Known::Summary(s) => (None, Some(s)),
+        };
+        self.nodes.push(Node { inst, mark: None, scan });
+        self.settled.push(settled);
+        Ok(Answer::Have(n))
     }
 
     /// Settles `root` and every instance it reaches, or says what must be made first.
@@ -216,165 +251,362 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             Answer::Have(r) => r,
             Answer::Need(n) => return Ok(Answer::Need(n)),
         };
-        if self.settled[usize_of(r)].is_some() {
+        if self.settled.get(usize_of(r)).ok_or(SolveError::TooManyInstances)?.is_some() {
             return Ok(Answer::Have(()));
         }
-        let mut marks = guard(Vec::<Option<Mark>>::new(), alloc);
-        let mut stack = guard(Vec::<u32>::new(), alloc);
-        // (node, next call to look at)
-        let mut walk = guard(Vec::<(u32, usize)>::new(), alloc);
-        let mut counter = 0u32;
-        mark(&mut marks, r, &mut counter);
-        stack.push(r);
-        walk.push((r, 0));
-
-        while let Some(&(n, k)) = walk.last() {
-            if let Some(callee) = self.callee(n, k) {
-                if let Some(top) = walk.last_mut() {
-                    top.1 += 1;
-                }
+        if self.walk.first().map(|&(n, _)| n) != Some(r) {
+            // A different request interrupted a pending walk. Keep all completed components.
+            while let Some(n) = self.stack.pop() {
+                self.nodes.get_mut(usize_of(n)).ok_or(SolveError::TooManyInstances)?.mark = None;
+            }
+            self.walk.clear();
+            self.counter = 0;
+            self.enter(r).ok_or(SolveError::TooManyInstances)?;
+        }
+        while let Some(&(n, k)) = self.walk.last() {
+            let node = self.nodes.get(usize_of(n)).ok_or(SolveError::TooManyInstances)?;
+            let Some(scan) = &node.scan else {
+                return Err(SolveError::TooManyInstances);
+            };
+            if let Some(callee) = scan.calls.get(k).map(|call| call.target) {
                 let c = match self.node(callee, source)? {
                     Answer::Have(c) => c,
                     Answer::Need(need) => return Ok(Answer::Need(need)),
                 };
-                if self.settled[usize_of(c)].is_some() {
-                    continue;
-                }
-                let seen = marks.get(usize_of(c)).copied().flatten();
-                match seen {
-                    None => {
-                        mark(&mut marks, c, &mut counter);
-                        stack.push(c);
-                        walk.push((c, 0));
+                let parent = self.walk.len().checked_sub(1).ok_or(SolveError::TooManyInstances)?;
+                if self.settled.get(usize_of(c)).ok_or(SolveError::TooManyInstances)?.is_none() {
+                    let mark = self.nodes.get(usize_of(c)).ok_or(SolveError::TooManyInstances)?.mark;
+                    match mark {
+                        None => self.enter(c),
+                        Some(m) => self.lower(n, m.index),
                     }
-                    Some(m) if m.on_stack => lower(&mut marks, n, m.index),
-                    Some(_) => {}
+                    .ok_or(SolveError::TooManyInstances)?;
                 }
-                continue;
-            }
-            walk.pop();
-            let Some(mn) = marks[usize_of(n)] else { continue };
-            if let Some(&(parent, _)) = walk.last() {
-                lower(&mut marks, parent, mn.low);
-            }
-            if mn.low == mn.index {
-                let mut members = guard(Vec::<u32>::new(), alloc);
-                while let Some(m) = stack.pop() {
-                    if let Some(mk) = marks[usize_of(m)].as_mut() {
-                        mk.on_stack = false;
-                    }
-                    members.push(m);
-                    if m == n {
-                        break;
+                // A failed enter must leave the caller poised at this edge.
+                let frame = self.walk.get_mut(parent).ok_or(SolveError::TooManyInstances)?;
+                frame.1 = k.checked_add(1).ok_or(SolveError::TooManyInstances)?;
+            } else {
+                let mn = node.mark.ok_or(SolveError::TooManyInstances)?;
+                if mn.low == mn.index {
+                    let start = self.stack.iter().rposition(|&id| id == n)
+                        .ok_or(SolveError::TooManyInstances)?;
+                    let component = self.stack.get(start..).ok_or(SolveError::TooManyInstances)?;
+                    let Ok(members) = Vec::try_from_slice(component) else {
+                        return Err(SolveError::TooManyInstances);
+                    };
+                    let mut members = guard(members, alloc);
+                    members.reverse();
+                    self.stack.truncate(start);
+                    if self.settle(&members).is_none() {
+                        // Discard the whole component on allocation or index failure.
+                        self.walk.clear();
+                        for &member in members.iter() {
+                            if let Some(node) = self.nodes.get_mut(usize_of(member)) {
+                                node.mark = None;
+                            }
+                            if let Some(slot) = self.settled.get_mut(usize_of(member)) {
+                                replace_linear(slot, None).drop_with(alloc);
+                            }
+                        }
+                        let settled = &self.settled;
+                        self.via_slot.retain(|&(id, _), _| {
+                            matches!(settled.get(usize_of(id)), Some(Some(_)))
+                        });
+                        return Err(SolveError::TooManyInstances);
                     }
                 }
-                self.settle(&members);
+                self.walk.pop().ok_or(SolveError::TooManyInstances)?;
+                if let Some(&(parent, _)) = self.walk.last() {
+                    self.lower(parent, mn.low).ok_or(SolveError::TooManyInstances)?;
+                }
             }
         }
         Ok(Answer::Have(()))
     }
 
-    /// Settles one strongly connected component: every member's callees outside it are settled.
-    fn settle(&mut self, members: &[u32]) using alloc: Alloc<'_> {
-        let mut work = LinearGuard::new(Vec::<Summary<I>>::with_capacity(members.len()), |v| {
-            v.drop_with_alloc_elems(alloc);
-        });
-        for &m in members {
-            let Known::Scan(s) = &self.nodes[usize_of(m)].known else { continue };
-            let mask = s.trusted;
-            let row = s.row.difference(mask);
-            let mut witness = s.witness;
-            if !mask.is_pure() {
-                for (i, (_, one)) in EffectSet::WORDS.iter().enumerate() {
-                    if mask.contains(*one) {
-                        witness[i] = None;
+    fn enter(&mut self, n: u32) -> Option<()> using alloc: Alloc<'_> {
+        if self.stack.try_reserve(1).is_err() || self.walk.try_reserve(1).is_err() {
+            return None;
+        }
+        let index = self.counter;
+        self.counter = index.checked_add(1)?;
+        self.nodes.get_mut(usize_of(n))?.mark = Some(Mark { index, low: index });
+        self.stack.push(n);
+        self.walk.push((n, 0));
+        Some(())
+    }
+
+    fn lower(&mut self, n: u32, to: u32) -> Option<()> {
+        let mark = self.nodes.get_mut(usize_of(n))?.mark.as_mut()?;
+        mark.low = mark.low.min(to);
+        Some(())
+    }
+
+    /// Even a single body needs one measure across all its recursive calls.
+    /// Otherwise a step on one parameter could reset the one decreased by the next call.
+    fn uniform_decrease(&self, members: &[u32]) -> Option<bool> {
+        let mut common = None;
+        for &n in members {
+            let scan = self.nodes.get(usize_of(n))?.scan.as_ref()?;
+            for call in scan.calls.iter() {
+                let callee = self.find(call.target)?;
+                if self.nodes.get(usize_of(callee))?.mark.is_some() {
+                    // A body ranking has no identity outside its own self-edges.
+                    // Shared IDs and parameter positions have distinct namespaces.
+                    let previous = common.unwrap_or(call.measure);
+                    common = Some(match call.measure {
+                        RecursionMeasure::None => return Some(false),
+                        RecursionMeasure::StrictlySmallerParams(call_mask) => {
+                            let RecursionMeasure::StrictlySmallerParams(mask) = previous else {
+                                return Some(false);
+                            };
+                            let intersection = mask & call_mask;
+                            if intersection == 0 {
+                                return Some(false);
+                            }
+                            RecursionMeasure::StrictlySmallerParams(intersection)
+                        }
+                        RecursionMeasure::ExplicitDecreases if members.len() != 1 || callee != n => {
+                            return Some(false);
+                        }
+                        RecursionMeasure::ExplicitDecreases | RecursionMeasure::SharedMeasure(_) => {
+                            if previous != call.measure {
+                                return Some(false);
+                            }
+                            call.measure
+                        }
+                    });
+                }
+            }
+        }
+        Some(common.is_some())
+    }
+
+    /// Every outgoing edge now points to a settled node or to this component. A mark is
+    /// still present exactly for the latter among those targets (Tarjan's root condition).
+    /// A host callee's own `ItemRow::Trusted` settles its summary because it promises `bound` to callers (see `marks.rs`).
+    /// A `DEVICE` body cannot mask `DEVICE_FORBIDDEN` effects from its scan or its callees' settled summaries.
+    fn settle(&mut self, members: &[u32]) -> Option<()> using alloc: Alloc<'_> {
+        let decreasing = self.uniform_decrease(members)?;
+        let mut edges = guard(Vec::<Dependency>::new(), alloc);
+        for &n in members {
+            let scan = self.nodes.get(usize_of(n))?.scan.as_ref()?;
+            let mask = if scan.row.contains(EffectSet::DEVICE) {
+                scan.trusted.difference(EffectSet::DEVICE_FORBIDDEN)
+            } else {
+                scan.trusted
+            };
+            let mut witness = scan.witness;
+            for (slot, (_, one)) in witness.iter_mut().zip(EffectSet::WORDS.iter()) {
+                if mask.contains(*one) {
+                    *slot = None;
+                }
+            }
+            let Ok(hops) = Vec::try_from_slice(&scan.hops) else { return None };
+            let mut summary = guard(Summary {
+                row: scan.row.difference(mask),
+                witness,
+                via: Vec::new(),
+                hops,
+            }, alloc);
+            if !mask.contains(EffectSet::STATE) {
+                for &v in scan.via.iter() {
+                    let _grew = add_via(&mut self.via_slot, n, &mut summary, v)?;
+                }
+            }
+            for (site, call) in scan.calls.iter().enumerate() {
+                let callee = self.find(call.target)?;
+                if !decreasing
+                    && self.nodes.get(usize_of(callee))?.mark.is_some()
+                    && !mask.contains(EffectSet::DIVERGE)
+                {
+                    let w = Witness { at: call.at, cause: Cause::Recursion { callee: call.target } };
+                    let _grew = summary.word(EffectSet::DIVERGE, w);
+                }
+                if edges.try_push(Dependency { callee, caller: n, site, sub: None }).is_err() {
+                    return None;
+                }
+                if !call.allocator && !mask.contains(EffectSet::STATE) {
+                    let subs = scan.subs_of(call)?;
+                    if edges.try_reserve(subs.len()).is_err() {
+                        return None;
+                    }
+                    for &sub in subs {
+                        edges.push(Dependency { callee, caller: n, site, sub: Some(sub) });
                     }
                 }
             }
-            let mut via = Vec::new();
-            if !mask.contains(EffectSet::STATE) {
-                via.extend_from_slice(&s.via);
-            }
-            let hops = Vec::from_slice(&s.hops);
-            work.push(Summary { row, witness, via, hops });
+            let slot = self.settled.get_mut(usize_of(n))?;
+            let previous = replace_linear(slot, Some(LinearGuard::dismiss(summary)));
+            previous.drop_with(alloc);
         }
-        let in_component = |inst: I, nodes: &[Node<I>]| members.iter().position(|&m| nodes[usize_of(m)].inst == inst);
-        loop {
-            let mut grew = false;
-            for (wi, &m) in members.iter().enumerate() {
-                let Known::Scan(scan) = &self.nodes[usize_of(m)].known else { continue };
-                let mask = scan.trusted;
-                for call in scan.calls.iter() {
-                    let at = call.at;
-                    let peer = in_component(call.target, &self.nodes);
-                    if peer.is_some() && !mask.contains(EffectSet::DIVERGE) {
-                        let w = Witness { at, cause: Cause::Recursion { callee: call.target } };
-                        grew |= work[wi].word(EffectSet::DIVERGE, w);
+
+        // Node IDs depend on which root was asked for first. Order competing
+        // witnesses by instance and site instead, including ties at one span.
+        edges.sort_unstable_by_key(|e| e.order(&self.nodes));
+        let mut pending = guard(Vec::<Change>::new(), alloc);
+        for &edge in edges.iter() {
+            self.propagate(edge, &mut pending)?;
+        }
+        edges.retain_mut(|e| {
+            self.nodes.get(usize_of(e.callee)).is_some_and(|node| node.mark.is_some())
+        });
+        edges.sort_unstable_by_key(|e| (e.input(), e.order(&self.nodes)));
+        let mut next = 0;
+        while let Some(&change) = pending.get(next) {
+            next += 1;
+            let start = edges.partition_point(|e| e.input() < change);
+            for &edge in edges.get(start..)? {
+                if edge.input() != change {
+                    break;
+                }
+                self.propagate(edge, &mut pending)?;
+            }
+        }
+        for &n in members {
+            self.nodes.get_mut(usize_of(n))?.mark = None;
+            let summary = self.settled.get_mut(usize_of(n))?.as_mut()?;
+            summary.via.sort_unstable_by_key(|v| v.param);
+            for (slot, v) in summary.via.iter().enumerate() {
+                *self.via_slot.get_mut(&(n, v.param))? = slot;
+            }
+        }
+        Some(())
+    }
+
+    /// One edge reads either the row or one parameter. Each row grows at most EFFECT_BITS
+    /// times and each parameter twice, even on a self-call that permutes the parameters.
+    fn propagate(&mut self, edge: Dependency, pending: &mut Vec<Change>) -> Option<()>
+    using alloc: Alloc<'_> {
+        let Dependency { caller, callee, site, sub } = edge;
+        let scan = self.nodes.get(usize_of(caller))?.scan.as_ref()?;
+        let call = scan.calls.get(site)?;
+        let w = Witness {
+            at: call.at,
+            cause: Cause::Call { callee: call.target, via: sub.map(|s| s.arg) },
+        };
+        let source = self.settled.get(usize_of(callee))?.as_ref()?;
+        let words = match sub {
+            None => {
+                let caller_row = self.settled.get(usize_of(caller))?.as_ref()?.row;
+                let has_device = scan.row.contains(EffectSet::DEVICE)
+                    || source.row.contains(EffectSet::DEVICE)
+                    || caller_row.contains(EffectSet::DEVICE);
+                let mut mask = scan.trusted;
+                if call.allocator {
+                    mask = mask.union(EffectSet::STATE);
+                }
+                if has_device {
+                    mask = mask.difference(EffectSet::DEVICE_FORBIDDEN);
+                }
+                let words = source.row.difference(mask);
+                let hidden = scan.trusted.intersection(EffectSet::DEVICE_FORBIDDEN);
+                if words.contains(EffectSet::DEVICE)
+                    && !caller_row.contains(EffectSet::DEVICE)
+                    && !hidden.is_pure()
+                {
+                    // The first device edge invalidates earlier masking. Restore local
+                    // witnesses first, then revisit calls once, including settled siblings.
+                    // Adding DEVICE below queues the entire change for the caller.
+                    let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
+                    let local = scan.row.intersection(hidden);
+                    target.row = target.row.union(local);
+                    let sites = target.witness.iter_mut().zip(scan.witness.iter());
+                    for ((slot, site), (_, one)) in sites.zip(EffectSet::WORDS.iter()) {
+                        if local.contains(*one) {
+                            *slot = *site;
+                        }
                     }
-                    // The callee's summary: settled outside, or this round's inside.
-                    let (row, via): (EffectSet, &[Via<I>]) = match peer {
-                        Some(p) => (work[p].row, &[]),
-                        None => match self.find(call.target).and_then(|c| self.settled[usize_of(c)].as_ref()) {
-                            Some(s) => (s.row, &s.via),
-                            None => continue,
-                        },
-                    };
-                    // A peer's via is read below through a copy (it is in `work`, which grows).
-                    let mut peer_via = guard(Vec::<Via<I>>::new(), alloc);
-                    if let Some(p) = peer {
-                        peer_via.extend_from_slice(&work[p].via);
-                    }
-                    let via: &[Via<I>] = if peer.is_some() { &peer_via } else { via };
-                    let hide = if call.allocator { mask.union(EffectSet::STATE) } else { mask };
-                    let words = row.difference(hide);
-                    let cw = Witness { at, cause: Cause::Call { callee: call.target, via: None } };
-                    grew |= work[wi].word(words, cw);
-                    if call.allocator || mask.contains(EffectSet::STATE) {
-                        continue;
-                    }
-                    for v in via {
-                        let w = Witness { at, cause: Cause::Call { callee: call.target, via: Some(v.param) } };
-                        for sub in scan.subs_of(call).iter().filter(|s| s.arg == v.param) {
-                            match sub.root {
-                                Root::Global => grew |= work[wi].word(EffectSet::STATE, w),
-                                Root::Param(j) => {
-                                    let mode = sub.floor.join(v.mode);
-                                    grew |= add_via(&mut work[wi].via, Via { param: j, mode, witness: w });
-                                }
-                            }
+                    for sibling in scan.calls.iter() {
+                        let host = self.summary(sibling.target)?.row.intersection(hidden);
+                        if !host.is_pure() {
+                            let witness = Witness {
+                                at: sibling.at,
+                                cause: Cause::Call { callee: sibling.target, via: None },
+                            };
+                            let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
+                            let _grew = target.word(host, witness);
                         }
                     }
                 }
+                words
             }
-            if !grew {
-                break;
+            Some(s) => {
+                let Some(&slot) = self.via_slot.get(&(callee, s.arg)) else { return Some(()) };
+                let mode = source.via.get(slot)?.mode.join(s.floor);
+                match s.root {
+                    Root::Global => EffectSet::STATE,
+                    Root::Param(param) => {
+                        let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
+                        let via = Via { param, mode, witness: w };
+                        if add_via(&mut self.via_slot, caller, target, via)?
+                            && pending.try_push((caller, Some(param))).is_err()
+                        {
+                            return None;
+                        }
+                        return Some(());
+                    }
+                }
             }
+        };
+        let target = self.settled.get_mut(usize_of(caller))?.as_mut()?;
+        if target.word(words, w) && pending.try_push((caller, None)).is_err() {
+            return None;
         }
-        // `work` holds the scanned members in order: hand them out from the back.
-        for &m in members.iter().rev() {
-            if matches!(self.nodes[usize_of(m)].known, Known::Scan(_)) {
-                let previous = replace_linear(&mut self.settled[usize_of(m)], work.pop());
-                previous.drop_with(alloc);
-            }
-        }
+        Some(())
     }
 }
 
-/// Numbers node `n` and puts it on the stack's marks.
-fn mark(marks: &mut Vec<Option<Mark>>, n: u32, counter: &mut u32) using alloc: Alloc<'_> {
-    while marks.len() <= usize_of(n) {
-        marks.push(None);
-    }
-    marks[usize_of(n)] = Some(Mark { index: *counter, low: *counter, on_stack: true });
-    *counter += 1;
+/// A node's row (None) or the strongest mode of one parameter.
+type Change = (u32, Option<u32>);
+
+#[derive(Clone, Copy)]
+struct Dependency {
+    callee: u32,
+    caller: u32,
+    site: usize,
+    sub: Option<Sub>,
 }
 
-fn lower(marks: &mut Vec<Option<Mark>>, n: u32, to: u32) {
-    if let Some(m) = marks[usize_of(n)].as_mut() {
-        if to < m.low {
-            m.low = to;
+impl Dependency {
+    fn order<I: Copy>(
+        self,
+        nodes: &[Node<I>],
+    ) -> Option<(I, u32, u32, I, bool, RecursionMeasure, Option<Sub>)> {
+        let node = nodes.get(usize_of(self.caller))?;
+        let scan = node.scan.as_ref()?;
+        let c = scan.calls.get(self.site)?;
+        Some((node.inst, c.at.lo, c.at.hi, c.target, c.allocator, c.measure, self.sub))
+    }
+
+    fn input(self) -> Change {
+        (self.callee, self.sub.map(|s| s.arg))
+    }
+}
+
+fn add_via<I: Copy>(
+    slots: &mut BTreeMap<(u32, u32), usize>,
+    node: u32,
+    summary: &mut Summary<I>,
+    v: Via<I>,
+) -> Option<bool> using alloc: Alloc<'_> {
+    let key = (node, v.param);
+    match slots.get(&key) {
+        Some(&slot) => {
+            let current = summary.via.get_mut(slot)?;
+            if current.mode >= v.mode {
+                return Some(false);
+            }
+            *current = v;
+        }
+        None => {
+            if summary.via.try_reserve(1).is_err() || slots.try_insert(key, summary.via.len()).is_err() {
+                return None;
+            }
+            summary.via.push(v);
         }
     }
+    Some(true)
 }
 
 fn usize_of(n: u32) -> usize {

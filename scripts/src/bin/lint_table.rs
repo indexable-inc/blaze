@@ -27,6 +27,11 @@
 //! The registry was a hand copy of rustc 1.99's for two weeks after the pin moved to a 1.101
 //! nightly, with nine lints unknown by name (agents row `lang1100-2`).
 
+#![forbid(unsafe_code)]
+
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -81,42 +86,47 @@ fn tokens(text: &str) -> Vec<Tok> {
     let s: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
+    while let Some(&c) = s.get(i) {
         if c.is_whitespace() {
             i += 1;
         } else if c == '/' && s.get(i + 1) == Some(&'/') {
-            while i < s.len() && s[i] != '\n' {
+            while s.get(i).is_some_and(|&ch| ch != '\n') {
                 i += 1;
             }
         } else if c == '/' && s.get(i + 1) == Some(&'*') {
-            let mut depth = 1;
+            let mut depth = 1usize;
             i += 2;
-            while i < s.len() && depth > 0 {
-                if s[i] == '/' && s.get(i + 1) == Some(&'*') {
+            while depth > 0 {
+                let Some(&ch) = s.get(i) else { break };
+                if ch == '/' && s.get(i + 1) == Some(&'*') {
                     depth += 1;
                     i += 2;
-                } else if s[i] == '*' && s.get(i + 1) == Some(&'/') {
+                } else if ch == '*' && s.get(i + 1) == Some(&'/') {
                     depth -= 1;
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
+            if depth != 0 {
+                fail(SCRIPT, "unterminated block comment");
+            }
         } else if c == '"' {
             let (value, end) = cooked(&s, i + 1);
             out.push(Tok::Str(value));
             i = end;
-        } else if (c == 'r' || c == 'b') && raw_start(&s, i).is_some() {
-            let (hashes, start) = raw_start(&s, i).unwrap_or((0, i));
+        } else if let Some((hashes, start)) = raw_start(&s, i) {
             let mut end = start;
-            'find: while end < s.len() {
-                if s[end] == '"' && (0..hashes).all(|k| s.get(end + 1 + k) == Some(&'#')) {
+            'find: while let Some(&ch) = s.get(end) {
+                if ch == '"' && (0..hashes).all(|k| s.get(end + 1 + k) == Some(&'#')) {
                     break 'find;
                 }
                 end += 1;
             }
-            out.push(Tok::Str(s[start..end.min(s.len())].iter().collect()));
+            if end == s.len() {
+                fail(SCRIPT, "unterminated raw string");
+            }
+            out.push(Tok::Str(s.get(start..end).unwrap_or_else(|| fail(SCRIPT, "invalid raw literal span")).iter().collect()));
             i = end + 1 + hashes;
         } else if c == 'b' && s.get(i + 1) == Some(&'"') {
             let (value, end) = cooked(&s, i + 2);
@@ -126,30 +136,37 @@ fn tokens(text: &str) -> Vec<Tok> {
             // A char literal or a lifetime: neither is read, both are stepped over.
             if s.get(i + 1) == Some(&'\\') {
                 i += 2;
-                while i < s.len() && s[i] != '\'' {
+                // An escaped apostrophe is payload, not the closing quote.
+                if s.get(i) == Some(&'\'') {
                     i += 1;
+                }
+                while s.get(i).is_some_and(|&ch| ch != '\'') {
+                    i += 1;
+                }
+                if i == s.len() {
+                    fail(SCRIPT, "unterminated escaped character literal");
                 }
                 i += 1;
             } else if s.get(i + 2) == Some(&'\'') {
                 i += 3;
             } else {
                 i += 1;
-                while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
+                while s.get(i).is_some_and(|&ch| ch.is_alphanumeric() || ch == '_') {
                     i += 1;
                 }
             }
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
+            while s.get(i).is_some_and(|&ch| ch.is_alphanumeric() || ch == '_') {
                 i += 1;
             }
-            out.push(Tok::Ident(s[start..i].iter().collect()));
+            out.push(Tok::Ident(s.get(start..i).unwrap_or_else(|| fail(SCRIPT, "invalid token span")).iter().collect()));
         } else if c.is_ascii_digit() {
             let start = i;
-            while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
+            while s.get(i).is_some_and(|&ch| ch.is_alphanumeric() || ch == '_') {
                 i += 1;
             }
-            out.push(Tok::Num(s[start..i].iter().collect()));
+            out.push(Tok::Num(s.get(start..i).unwrap_or_else(|| fail(SCRIPT, "invalid token span")).iter().collect()));
         } else if matches!(c, '(' | '[' | '{') {
             out.push(Tok::Open(c));
             i += 1;
@@ -185,9 +202,12 @@ fn raw_start(s: &[char], at: usize) -> Option<(usize, usize)> {
 /// The value of the string literal whose text starts at `at`, and the index after its `"`.
 fn cooked(s: &[char], mut at: usize) -> (String, usize) {
     let mut out = String::new();
-    while at < s.len() && s[at] != '"' {
-        if s[at] != '\\' {
-            out.push(s[at]);
+    while let Some(&ch) = s.get(at) {
+        if ch == '"' {
+            break;
+        }
+        if ch != '\\' {
+            out.push(ch);
             at += 1;
             continue;
         }
@@ -197,15 +217,18 @@ fn cooked(s: &[char], mut at: usize) -> (String, usize) {
             Some('t') => out.push('\t'),
             Some('\n') => {
                 // A line continuation: the white space that follows is not of the string.
-                while at < s.len() && s[at].is_whitespace() {
+                while s.get(at).is_some_and(|ch| ch.is_whitespace()) {
                     at += 1;
                 }
                 continue;
             }
             Some(&other) => out.push(other),
-            None => {}
+            None => fail(SCRIPT, "unterminated string escape"),
         }
         at += 1;
+    }
+    if at == s.len() {
+        fail(SCRIPT, "unterminated string");
     }
     (out, at + 1)
 }
@@ -217,15 +240,16 @@ fn closing(toks: &[Tok], open: usize) -> usize {
         match tok {
             Tok::Open(_) => depth += 1,
             Tok::Close(_) => {
-                depth -= 1;
+                depth = depth.checked_sub(1)
+                    .unwrap_or_else(|| fail(SCRIPT, &format!("unexpected closing delimiter at token {i}")));
                 if depth == 0 {
                     return i;
                 }
             }
-            _ => {}
+            Tok::Punct(_) | Tok::Ident(_) | Tok::Str(_) | Tok::Num(_) => {}
         }
     }
-    toks.len()
+    fail(SCRIPT, &format!("unclosed group at token {open}"))
 }
 
 /// The token groups of every `name!( .. )`, `name![ .. ]` and `name!{ .. }` in `toks`.
@@ -233,12 +257,10 @@ fn macro_calls<'t>(toks: &'t [Tok], name: &str) -> Vec<&'t [Tok]> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 2 < toks.len() {
-        if toks[i] == Tok::Ident(name.to_owned())
-            && toks[i + 1] == Tok::Punct('!')
-            && matches!(toks[i + 2], Tok::Open(_))
+        if matches!(toks.get(i..), Some([Tok::Ident(id), Tok::Punct('!'), Tok::Open(_), ..]) if id == name)
         {
             let end = closing(toks, i + 2);
-            out.push(&toks[i + 3..end]);
+            out.push(toks.get(i + 3..end).unwrap_or_else(|| fail(SCRIPT, "invalid macro body span")));
             i = end;
         }
         i += 1;
@@ -250,11 +272,11 @@ fn macro_calls<'t>(toks: &'t [Tok], name: &str) -> Vec<&'t [Tok]> {
 fn without_attrs(toks: &[Tok]) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < toks.len() {
-        if toks[i] == Tok::Punct('#') && toks.get(i + 1) == Some(&Tok::Open('[')) {
+    while let Some(tok) = toks.get(i) {
+        if *tok == Tok::Punct('#') && toks.get(i + 1) == Some(&Tok::Open('[')) {
             i = closing(toks, i + 1) + 1;
         } else {
-            out.push(toks[i].clone());
+            out.push(tok.clone());
             i += 1;
         }
     }
@@ -284,26 +306,24 @@ struct Lint {
 }
 
 fn ident(tok: Option<&Tok>) -> Option<&str> {
-    match tok {
-        Some(Tok::Ident(it)) => Some(it),
-        _ => None,
-    }
+    let Some(Tok::Ident(it)) = tok else { return None };
+    Some(it)
 }
 
 /// `fcw!(..)`'s reason, as a `Reason` of blaze-lint-defs.
 fn reason(toks: &[Tok], lint: &str) -> String {
     let bad = || -> ! { fail(SCRIPT, &format!("{lint}: a `fcw!` this script does not read: {toks:?}")) };
-    let edition = |at: usize| match toks.get(at) {
-        Some(Tok::Num(year)) => format!("Edition::Edition{year}"),
-        _ => bad(),
+    let edition = |at: usize| {
+        let Some(Tok::Num(year)) = toks.get(at) else { bad() };
+        format!("Edition::Edition{year}")
     };
-    let page = |at: usize| match toks.get(at) {
-        Some(Tok::Str(it)) => format!("{it:?}"),
-        _ => bad(),
+    let page = |at: usize| {
+        let Some(Tok::Str(it)) = toks.get(at) else { bad() };
+        format!("{it:?}")
     };
-    let issue = |at: usize| match (toks.get(at), toks.get(at + 1)) {
-        (Some(Tok::Punct('#')), Some(Tok::Num(n))) => n.replace('_', ""),
-        _ => bad(),
+    let issue = |at: usize| {
+        let Some([Tok::Punct('#'), Tok::Num(n), ..]) = toks.get(at..) else { bad() };
+        n.replace('_', "")
     };
     match toks.first() {
         Some(Tok::Str(text)) => format!("Reason::Custom({text:?}, {})", issue(1)),
@@ -315,7 +335,7 @@ fn reason(toks: &[Tok], lint: &str) -> String {
             | "EditionAndFutureReleaseSemanticsChange" => format!("Reason::{kind}({}, {})", edition(1), page(2)),
             _ => bad(),
         },
-        _ => bad(),
+        None | Some(Tok::Open(_) | Tok::Close(_) | Tok::Num(_) | Tok::Punct(_)) => bad(),
     }
 }
 
@@ -369,11 +389,11 @@ fn lint(body: &[Tok]) -> Option<Lint> {
         eval_always: false,
         ignore_deny_warnings: false,
     };
-    let rest = &toks[i + 4..];
+    let rest = toks.get(i + 4..)?;
     let truth = |at: usize| ident(rest.get(at)) == Some("true");
-    let mut j = 0;
-    while j < rest.len() {
-        match &rest[j] {
+    let mut j = 0_usize;
+    while let Some(tok) = rest.get(j) {
+        match tok {
             Tok::Ident(word) => match word.as_str() {
                 // `declare_lint!`'s bare flag, `declare_tool_lint!`'s `report_in_external_macro: true`.
                 "report_in_external_macro" => {
@@ -387,18 +407,18 @@ fn lint(body: &[Tok]) -> Option<Lint> {
                 }
                 "eval_always" => lint.eval_always = truth(j + 2),
                 "feature_gate" => lint.gate = ident(rest.get(j + 2)).map(str::to_owned),
-                "edition" if j > 0 && rest[j - 1] == Tok::Punct('@') => {
-                    let edition = ident(rest.get(j + 1)).unwrap_or_default().to_owned();
-                    // `=>` is two tokens.
-                    let level = ident(rest.get(j + 4)).unwrap_or_default().to_owned();
-                    lint.edition = Some((edition, level));
+                "edition" if rest.get(j.wrapping_sub(1)) == Some(&Tok::Punct('@')) => {
+                    let Some([Tok::Ident(edition), Tok::Punct('='), Tok::Punct('>'), Tok::Ident(level), ..]) = rest.get(j + 1..) else {
+                        fail(SCRIPT, &format!("{}: expected `@edition EditionYYYY => Level`", lint.name))
+                    };
+                    lint.edition = Some((edition.clone(), level.clone()));
                 }
                 "future_incompatible" => {
-                    let Some(open) = (j..rest.len()).find(|&k| rest[k] == Tok::Open('{')) else {
+                    let Some(open) = (j..rest.len()).find(|&k| rest.get(k) == Some(&Tok::Open('{'))) else {
                         fail(SCRIPT, &format!("{}: `@future_incompatible` with no braces", lint.name))
                     };
                     let end = closing(rest, open);
-                    let info = &rest[open + 1..end];
+                    let info = rest.get(open + 1..end).unwrap_or_else(|| fail(SCRIPT, "invalid future_incompatible span"));
                     let fcw = macro_calls(info, "fcw");
                     let Some(fcw) = fcw.first() else {
                         fail(SCRIPT, &format!("{}: a reason that is not `fcw!(..)`", lint.name))
@@ -408,14 +428,14 @@ fn lint(body: &[Tok]) -> Option<Lint> {
                         match ident(Some(tok)) {
                             Some("report_in_deps") => lint.report_in_deps = ident(info.get(k + 2)) == Some("true"),
                             Some("explain_reason") => lint.explain_reason = ident(info.get(k + 2)) != Some("false"),
-                            _ => {}
+                            Some(_) | None => {}
                         }
                     }
                     j = end;
                 }
                 _ => {}
             },
-            _ => {}
+            Tok::Punct(_) | Tok::Str(_) | Tok::Num(_) | Tok::Open(_) | Tok::Close(_) => {}
         }
         j += 1;
     }
@@ -424,13 +444,17 @@ fn lint(body: &[Tok]) -> Option<Lint> {
 
 /// The `.rs` files under `dir`, sorted.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        fail(SCRIPT, &format!("{} is not a directory: is `rust` a checkout with compiler/?", dir.display()))
-    };
-    let mut entries: Vec<PathBuf> = entries.filter_map(|it| it.ok().map(|it| it.path())).collect();
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display())));
+    let mut entries: Vec<PathBuf> = entries
+        .map(|it| it.unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display()))).path())
+        .collect();
     entries.sort();
     for path in entries {
-        if path.is_dir() {
+        let meta = std::fs::symlink_metadata(&path).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
+        if meta.is_symlink() {
+            fail(SCRIPT, &format!("unexpected symlink in compiler source: {}", path.display()));
+        }
+        if meta.is_dir() {
             sources(&path, out);
         } else if path.extension().is_some_and(|it| it == "rs") {
             out.push(path);
@@ -467,7 +491,7 @@ impl Rustc {
                 let Some(pass) = ident(body.first()) else { continue };
                 let Some(open) = body.iter().position(|it| *it == Tok::Open('[')) else { continue };
                 let end = closing(&body, open);
-                let lints = body[open + 1..end]
+                let lints = body.get(open + 1..end).unwrap_or_else(|| fail(SCRIPT, "invalid lint pass span"))
                     .split(|it| *it == Tok::Punct(','))
                     .filter_map(|it| ident(it.last()).map(str::to_owned))
                     .collect();
@@ -483,7 +507,7 @@ impl Rustc {
         let Some(at) = toks.iter().position(|it| *it == Tok::Ident("lint_vec".to_owned())) else {
             fail(SCRIPT, &format!("`{name}` has no `fn lint_vec`"))
         };
-        let Some(list) = macro_calls(&toks[at..], "vec").into_iter().next() else {
+        let Some(list) = macro_calls(toks.get(at..).unwrap_or_else(|| fail(SCRIPT, "invalid lint_vec offset")), "vec").into_iter().next() else {
             fail(SCRIPT, &format!("`{name}::lint_vec` is not a `vec![..]`"))
         };
         let lints =
@@ -493,17 +517,18 @@ impl Rustc {
 
     fn features(&mut self, text: &str) {
         let toks = tokens(text);
-        for i in 0..toks.len() {
-            if toks[i] != Tok::Open('(') || !matches!(ident(toks.get(i + 1)), Some("unstable" | "internal" | "incomplete")) {
+        for (i, tok) in toks.iter().enumerate() {
+            if *tok != Tok::Open('(') || !matches!(ident(toks.get(i + 1)), Some("unstable" | "internal" | "incomplete")) {
                 continue;
             }
             let Some(name) = ident(toks.get(i + 3)) else { continue };
             let end = closing(&toks, i);
-            let issue = toks[i..end].iter().rev().find_map(|it| match it {
+            let feature = toks.get(i..end).unwrap_or_else(|| fail(SCRIPT, "invalid feature span"));
+            let issue = feature.iter().rev().find_map(|it| match it {
                 Tok::Num(n) => Some(n.clone()),
-                _ => None,
+                Tok::Punct(_) | Tok::Str(_) | Tok::Ident(_) | Tok::Open(_) | Tok::Close(_) => None,
             });
-            let none = toks[i..end].iter().any(|it| ident(Some(it)) == Some("None"));
+            let none = feature.iter().any(|it| ident(Some(it)) == Some("None"));
             self.issues.insert(name.to_owned(), if none { None } else { issue });
         }
     }
@@ -512,7 +537,7 @@ impl Rustc {
     fn combined(&self, name: &str) -> Vec<String> {
         // `[pub Name, [Pass: expr, ..]]`: the name, a comma, the list.
         let declared = |i: &usize| {
-            self.lib[*i] == Tok::Ident(name.to_owned())
+            ident(self.lib.get(*i)) == Some(name)
                 && self.lib.get(i + 1) == Some(&Tok::Punct(','))
                 && self.lib.get(i + 2) == Some(&Tok::Open('['))
         };
@@ -524,16 +549,19 @@ impl Rustc {
         let mut out = Vec::new();
         let mut depth = 0usize;
         let mut start = true;
-        for i in open + 1..end {
-            match &self.lib[i] {
+        for (i, tok) in self.lib.iter().enumerate().take(end).skip(open + 1) {
+            match tok {
                 Tok::Open(_) => depth += 1,
-                Tok::Close(_) => depth -= 1,
+                Tok::Close(_) => {
+                    depth = depth.checked_sub(1)
+                        .unwrap_or_else(|| fail(SCRIPT, &format!("unexpected closing delimiter at token {i}")));
+                }
                 Tok::Punct(',') if depth == 0 => start = true,
                 Tok::Ident(pass) if depth == 0 && start => {
                     out.push(pass.clone());
                     start = false;
                 }
-                _ => {}
+                Tok::Punct(_) | Tok::Ident(_) | Tok::Str(_) | Tok::Num(_) => {}
             }
         }
         out
@@ -567,13 +595,13 @@ impl Rustc {
     fn calls(&self, method: &str) -> Vec<Vec<String>> {
         let mut out = Vec::new();
         for i in 0..self.lib.len().saturating_sub(1) {
-            if self.lib[i] == Tok::Ident(method.to_owned()) && self.lib[i + 1] == Tok::Open('(') {
+            if ident(self.lib.get(i)) == Some(method) && self.lib.get(i + 1) == Some(&Tok::Open('(')) {
                 let end = closing(&self.lib, i + 1);
-                let strs: Vec<String> = self.lib[i + 2..end]
+                let strs: Vec<String> = self.lib.get(i + 2..end).unwrap_or_else(|| fail(SCRIPT, "invalid method arguments"))
                     .iter()
                     .filter_map(|it| match it {
                         Tok::Str(s) => Some(s.clone()),
-                        _ => None,
+                        Tok::Punct(_) | Tok::Num(_) | Tok::Ident(_) | Tok::Open(_) | Tok::Close(_) => None,
                     })
                     .collect();
                 if !strs.is_empty() {
@@ -603,23 +631,28 @@ fn table(rustc: &Rustc, commit: &str) -> String {
     let unregistered: Vec<Lint> = rustc.lints.values().filter(|it| !seen.contains(&it.ident)).cloned().collect();
 
     let mut body = String::new();
+    let emit = |result: std::fmt::Result| {
+        if let Err(error) = result {
+            fail(SCRIPT, &format!("format lint table: {error}"));
+        }
+    };
     let lints = |body: &mut String, doc: &str, name: &str, lints: &[Lint]| {
-        _ = writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[Lint] = &[");
+        emit(writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[Lint] = &["));
         for lint in lints {
             // blaze's own lint of the word in a string: say whose text it is.
             if lint.desc.contains("dyn ") {
                 body.push_str("    // dyn: rustc's text of the lint, no trait object\n");
             }
-            _ = write!(body, "    Lint::new({:?}, Level::{}, {:?})", lint.name, lint.level, lint.desc);
+            emit(write!(body, "    Lint::new({:?}, Level::{}, {:?})", lint.name, lint.level, lint.desc));
             if let Some(reason) = &lint.reason {
                 let deps = if lint.report_in_deps { "fcw_deps" } else { "fcw" };
-                _ = write!(body, ".{deps}({reason})");
+                emit(write!(body, ".{deps}({reason})"));
                 if !lint.explain_reason {
                     body.push_str(".unexplained()");
                 }
             }
             if let Some((edition, level)) = &lint.edition {
-                _ = write!(body, ".edition(Edition::{edition}, Level::{level})");
+                emit(write!(body, ".edition(Edition::{edition}, Level::{level})"));
             }
             if let Some(gate) = &lint.gate {
                 let issue = match rustc.issues.get(gate) {
@@ -627,7 +660,7 @@ fn table(rustc: &Rustc, commit: &str) -> String {
                     Some(None) => "None".to_owned(),
                     None => fail(SCRIPT, &format!("{}: no feature `{gate}` in rustc_feature's unstable.rs", lint.name)),
                 };
-                _ = write!(body, ".gate({gate:?}, {issue})");
+                emit(write!(body, ".gate({gate:?}, {issue})"));
             }
             for (flag, method) in [
                 (lint.external, "external"),
@@ -636,7 +669,7 @@ fn table(rustc: &Rustc, commit: &str) -> String {
                 (lint.ignore_deny_warnings, "ignore_deny_warnings"),
             ] {
                 if flag {
-                    _ = write!(body, ".{method}()");
+                    emit(write!(body, ".{method}()"));
                 }
             }
             body.push_str(",\n");
@@ -658,22 +691,22 @@ fn table(rustc: &Rustc, commit: &str) -> String {
     lints(&mut body, "/// `register_internals`: the internal early pass's, then the internal late pass's.", "INTERNAL", &internal);
 
     // The groups: `add_lint_group!("name", A, B, ..)`.
-    _ = writeln!(body, "\n/// `add_lint_group!`, in order.\n#[rustfmt::skip]\npub(super) const GROUPS: &[(&str, &[&str])] = &[");
+    emit(writeln!(body, "\n/// `add_lint_group!`, in order.\n#[rustfmt::skip]\npub(super) const GROUPS: &[(&str, &[&str])] = &["));
     for group in macro_calls(&rustc.lib, "add_lint_group") {
         let Some(Tok::Str(name)) = group.first() else { continue };
         let members: Vec<String> =
-            group[1..].iter().filter_map(|it| ident(Some(it))).map(|it| format!("{:?}", rustc.name_of(it))).collect();
-        _ = writeln!(body, "    ({name:?}, &[{}]),", members.join(", "));
+            group.iter().skip(1).filter_map(|it| ident(Some(it))).map(|it| format!("{:?}", rustc.name_of(it))).collect();
+        emit(writeln!(body, "    ({name:?}, &[{}]),", members.join(", ")));
     }
     body.push_str("];\n");
     let pairs = |body: &mut String, doc: &str, name: &str, method: &str, swap: bool| {
-        _ = writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[(&str, &str)] = &[");
+        emit(writeln!(body, "\n{doc}\n#[rustfmt::skip]\npub(super) const {name}: &[(&str, &str)] = &["));
         for call in rustc.calls(method) {
             let [a, b] = call.as_slice() else {
                 fail(SCRIPT, &format!("`{method}` with other than two strings: {call:?}"))
             };
             let (a, b) = if swap { (b, a) } else { (a, b) };
-            _ = writeln!(body, "    ({a:?}, {b:?}),");
+            emit(writeln!(body, "    ({a:?}, {b:?}),"));
         }
         body.push_str("];\n");
     };
@@ -683,14 +716,15 @@ fn table(rustc: &Rustc, commit: &str) -> String {
 
     // `register_ignored`: the names of the `RUSTDOC_LINTS` list.
     let ignored: Vec<String> = match rustc.lib.iter().position(|it| *it == Tok::Ident("RUSTDOC_LINTS".to_owned())) {
-        Some(at) => match (at..rustc.lib.len()).find(|&i| rustc.lib[i] == Tok::Punct('=')) {
+        Some(at) => match (at..rustc.lib.len()).find(|&i| rustc.lib.get(i) == Some(&Tok::Punct('='))) {
             Some(eq) => {
-                let open = (eq..rustc.lib.len()).find(|&i| rustc.lib[i] == Tok::Open('[')).unwrap_or(eq);
-                rustc.lib[open..closing(&rustc.lib, open)]
+                let open = (eq..rustc.lib.len()).find(|&i| rustc.lib.get(i) == Some(&Tok::Open('[')))
+                    .unwrap_or_else(|| fail(SCRIPT, "RUSTDOC_LINTS has no list"));
+                rustc.lib.get(open..closing(&rustc.lib, open)).unwrap_or_else(|| fail(SCRIPT, "invalid RUSTDOC_LINTS span"))
                     .iter()
                     .filter_map(|it| match it {
                         Tok::Str(s) => Some(format!("{s:?}")),
-                        _ => None,
+                        Tok::Punct(_) | Tok::Num(_) | Tok::Ident(_) | Tok::Open(_) | Tok::Close(_) => None,
                     })
                     .collect()
             }
@@ -698,33 +732,31 @@ fn table(rustc: &Rustc, commit: &str) -> String {
         },
         None => Vec::new(),
     };
-    _ = writeln!(
+    emit(writeln!(
         body,
         "\n/// `register_ignored`: rustdoc's lints of old, before they were `rustdoc::`.\n#[rustfmt::skip]\npub(super) const IGNORED: &[&str] = &[{}];",
         ignored.join(", ")
-    );
+    ));
 
     // `rustc::internal`: `store.register_group(false, \"rustc::internal\", None, vec![LintId::of(X), ..])`.
     let mut members = Vec::new();
-    for i in 0..rustc.lib.len() {
-        if rustc.lib[i] == Tok::Str("rustc::internal".to_owned()) {
-            let Some(open) = (i..rustc.lib.len()).find(|&k| rustc.lib[k] == Tok::Open('[')) else { break };
+    for (i, tok) in rustc.lib.iter().enumerate() {
+        if matches!(tok, Tok::Str(name) if name == "rustc::internal") {
+            let Some(open) = (i..rustc.lib.len()).find(|&k| rustc.lib.get(k) == Some(&Tok::Open('['))) else { break };
             let end = closing(&rustc.lib, open);
             for k in open..end {
-                if ident(rustc.lib.get(k)) == Some("of")
-                    && let Some(lint) = ident(rustc.lib.get(k + 2))
-                {
+                if let Some(lint) = ident(rustc.lib.get(k + 2)).filter(|_| ident(rustc.lib.get(k)) == Some("of")) {
                     members.push(format!("{:?}", rustc.name_of(lint)));
                 }
             }
             break;
         }
     }
-    _ = writeln!(
+    emit(writeln!(
         body,
         "\n/// The lints of the group `rustc::internal`, as `register_internals` lists them.\n#[rustfmt::skip]\npub(super) static INTERNAL_GROUP: &[&str] = &[{}];",
         members.join(", ")
-    );
+    ));
 
     let head = format!(
         "//! rustc's lints, groups and the renamed, removed and ignored names of its lint store, as\n\
@@ -764,7 +796,8 @@ fn generated(root: &Path, rust: &str) -> String {
     let head = std::process::Command::new("git").arg("-C").arg(rust).args(["rev-parse", "HEAD"]).output();
     let head = match head {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        _ => fail(SCRIPT, &format!("{} is not a git checkout (`git rev-parse HEAD` failed)", rust.display())),
+        Ok(out) => fail(SCRIPT, &format!("{}: git rev-parse HEAD: {}: {}", rust.display(), out.status, String::from_utf8_lossy(&out.stderr))),
+        Err(e) => fail(SCRIPT, &format!("{}: git rev-parse HEAD: {e}", rust.display())),
     };
     if head != commit {
         fail(
@@ -807,7 +840,7 @@ fn problems(root: &Path) -> Vec<String> {
                 out.push(format!("{OUT} was edited by hand (its digest is not its text's); {again}"));
             }
         }
-        _ => out.push(format!("{OUT} has no `//! digest` line; {again}")),
+        (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => out.push(format!("{OUT} has no `//! digest` line; {again}")),
     }
     out
 }
@@ -817,7 +850,7 @@ fn main_with(args: &Args) {
     match (args.command.as_str(), &args.rust) {
         ("write", Some(rust)) => {
             let text = generated(&root, rust);
-            if let Err(e) = std::fs::write(root.join(OUT), &text) {
+            if let Err(e) = atomic::write(&root.join(OUT), text.as_bytes()) {
                 fail(SCRIPT, &format!("{OUT}: {e}"));
             }
             println!("{OUT}: written from rustc {}", pinned(&root));
@@ -825,9 +858,7 @@ fn main_with(args: &Args) {
         ("write", None) => fail(SCRIPT, "`write` needs `rust`, a checkout of rust-lang/rust at the pinned commit"),
         (_, rust) => {
             let mut said = problems(&root);
-            if let Some(rust) = rust
-                && said.is_empty()
-                && generated(&root, rust) != read(&root.join(OUT))
+            if said.is_empty() && rust.as_ref().is_some_and(|rust| generated(&root, rust) != read(&root.join(OUT)))
             {
                 said.push(format!("{OUT} is not what rustc's source at {} gives: write it again", pinned(&root)));
             }
@@ -947,9 +978,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

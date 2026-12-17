@@ -25,8 +25,10 @@ use blaze_sys::posix::io::{MapFlags, OpenFlags, OwnedFd, Prot, ftruncate, mmap, 
 use blaze_sys::posix::proc::stat_fd;
 use blaze_sys::{Errno, Fd, Path as SysPath};
 
-use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, check_page_buffer};
-use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, Blocks, Lba, Range};
+use super::io::{BlockIo, BlockIoExt, check_page_buffer};
+use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, BlockSize, Blocks, Lba, Range};
+use crate::int::Int;
+use crate::rt::retry_intr;
 
 /// Maximum syscall retries on `EINTR` or partial `pread`/`pwrite` per call (bounded progress, Rule 18).
 const MAX_IO_ITERS: usize = 64;
@@ -43,6 +45,9 @@ pub struct MappedFileIo {
 impl MappedFileIo {
     /// Opens or creates the container file at `path`, ensuring it is at least `min_blocks` 4 KiB
     /// pages long (preallocated and synced on creation/growth) and mapped read-only.
+    ///
+    /// The container requires exclusive write access. Other handles, including copies of
+    /// the raw descriptor, must not truncate the file or modify borrowed mapped bytes.
     pub fn open_or_create(path: SysPath<'_>, min_blocks: Blocks) -> Result<Self, BlockError> {
         if min_blocks.0 < 2 {
             return Err(errno_err(
@@ -54,13 +59,15 @@ impl MappedFileIo {
         }
 
         let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::CLOSE_ON_EXEC;
-        let fd = open(path, flags, 0o644)
+        let fd = retry_intr(|| open(path, flags, 0o644))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "open", e))?;
 
-        let stat = stat_fd(fd.fd())
+        let stat = retry_intr(|| stat_fd(fd.fd()))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
-        let current_bytes = u64::try_from(stat.st_size).unwrap_or(0);
-        if !current_bytes.is_multiple_of(PAGE_BYTES as u64) {
+        let current_bytes = u64::try_from(stat.st_size).map_err(|_| {
+            errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::InvalidArg { what: "negative file size" })
+        })?;
+        if current_bytes % BlockSize::PAGE.bytes() != 0 {
             return Err(errno_err(
                 &DirName::Root,
                 BlockOp::Open,
@@ -69,7 +76,7 @@ impl MappedFileIo {
             ));
         }
 
-        let min_bytes = min_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
+        let min_bytes = min_blocks.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
             errno_err(
                 &DirName::Root,
                 BlockOp::Open,
@@ -83,7 +90,7 @@ impl MappedFileIo {
             sync_fd(fd.fd(), &DirName::Root, BlockOp::Open)?;
         }
 
-        let total_pages = Blocks(target_bytes / PAGE_BYTES as u64);
+        let total_pages = Blocks(target_bytes / BlockSize::PAGE.bytes());
         let mut io = Self {
             fd,
             map_ptr: None,
@@ -98,11 +105,16 @@ impl MappedFileIo {
     /// Grows the backing container file to at least `new_total_blocks` 4 KiB pages, preallocates
     /// the added range, syncs, and refreshes the read-only `mmap` window.
     pub fn grow(&mut self, new_total_blocks: Blocks) -> Result<(), BlockError> {
+        let old_bytes = self.total_pages.0 * BlockSize::PAGE.bytes();
         if new_total_blocks.0 <= self.total_pages.0 {
+            // A previous extension may have synced successfully but failed to map.
+            // Retry just the mapping, without allocating the same space again.
+            if self.map_ptr.is_none() {
+                return self.remap_read_only(old_bytes, BlockOp::Write);
+            }
             return Ok(());
         }
-        let old_bytes = self.total_pages.0 * PAGE_BYTES as u64;
-        let new_bytes = new_total_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
+        let new_bytes = new_total_blocks.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
             errno_err(
                 &self.device,
                 BlockOp::Write,
@@ -111,7 +123,6 @@ impl MappedFileIo {
             )
         })?;
 
-        self.unmap();
         preallocate_and_extend(self.fd.fd(), old_bytes, new_bytes, &self.device, BlockOp::Write)?;
         sync_fd(self.fd.fd(), &self.device, BlockOp::Write)?;
         self.total_pages = new_total_blocks;
@@ -155,7 +166,7 @@ impl MappedFileIo {
     fn check_range(&self, op: BlockOp, at: Lba, pages: Blocks) -> Result<u64, BlockError> {
         match at.plus(pages) {
             Some(end) if end.0 <= self.total_pages.0 => {
-                at.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| {
+                at.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
                     errno_err(
                         &self.device,
                         op,
@@ -164,7 +175,7 @@ impl MappedFileIo {
                     )
                 })
             }
-            _ => Err(errno_err(
+            Some(_) | None => Err(errno_err(
                 &self.device,
                 op,
                 Some(Range { at, len: pages }),
@@ -197,25 +208,21 @@ impl BlockIo for MappedFileIo {
             if done == buf.len() {
                 return Ok(());
             }
-            match pread(self.fd.fd(), &mut buf[done..], offset + done as u64) {
-                Ok(0) => {
-                    return Err(errno_err(
-                        &self.device,
-                        BlockOp::Read,
-                        Some(Range { at, len: pages }),
-                        BlockKind::Short { moved: done as u64 },
-                    ));
-                }
+            match pread(self.fd.fd(), &mut buf[done..], offset + done.widen_to::<u64>()) {
+                Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
                 Err(e) => return Err(sys_err(&self.device, BlockOp::Read, Some(Range { at, len: pages }), "pread", e)),
             }
         }
+        if done == len {
+            return Ok(());
+        }
         Err(errno_err(
             &self.device,
             BlockOp::Read,
             Some(Range { at, len: pages }),
-            BlockKind::Short { moved: done as u64 },
+            BlockKind::Short { moved: done.widen_to::<u64>() },
         ))
     }
 
@@ -229,25 +236,21 @@ impl BlockIo for MappedFileIo {
             if done == bytes.len() {
                 return Ok(());
             }
-            match pwrite(self.fd.fd(), &bytes[done..], offset + done as u64) {
-                Ok(0) => {
-                    return Err(errno_err(
-                        &self.device,
-                        BlockOp::Write,
-                        Some(Range { at, len: pages }),
-                        BlockKind::Short { moved: done as u64 },
-                    ));
-                }
+            match pwrite(self.fd.fd(), &bytes[done..], offset + done.widen_to::<u64>()) {
+                Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
                 Err(e) => return Err(sys_err(&self.device, BlockOp::Write, Some(Range { at, len: pages }), "pwrite", e)),
             }
         }
+        if done == bytes.len() {
+            return Ok(());
+        }
         Err(errno_err(
             &self.device,
             BlockOp::Write,
             Some(Range { at, len: pages }),
-            BlockKind::Short { moved: done as u64 },
+            BlockKind::Short { moved: done.widen_to::<u64>() },
         ))
     }
 
@@ -265,13 +268,13 @@ impl BlockIoExt for MappedFileIo {
         let ptr = self.map_ptr?;
         let start = usize::try_from(byte_offset).ok()?;
         let end = start.checked_add(len)?;
-        if end > self.map_len {
+        if end > self.map_len || isize::try_from(len).is_err() {
             return None;
         }
-        // SAFETY: `ptr..ptr+map_len` is a valid read-only mapping owned by `self` for the
-        // lifetime of `&self`, and `start..end` is bounds-checked above.
-        let all = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), self.map_len) };
-        all.get(start..end)
+        // SAFETY: the requested range fits the live mapping and the slice size limit.
+        // Writes and unmapping require &mut self. As documented on open_or_create,
+        // external handles must neither truncate the file nor write the borrowed bytes.
+        Some(unsafe { core::slice::from_raw_parts(ptr.as_ptr().wrapping_add(start), len) })
     }
 }
 
@@ -292,21 +295,21 @@ fn preallocate_and_extend(
         #[cfg(target_os = "linux")]
         {
             use blaze_sys::posix::io::{FallocateFlags, fallocate};
-            fallocate(fd, FallocateFlags::NONE, current_bytes, delta)
+            retry_intr(|| fallocate(fd, FallocateFlags::NONE, current_bytes, delta))
                 .map_err(|e| sys_err(device, op, None, "fallocate", e))?;
         }
     }
-    ftruncate(fd, target_bytes).map_err(|e| sys_err(device, op, None, "ftruncate", e))
+    retry_intr(|| ftruncate(fd, target_bytes)).map_err(|e| sys_err(device, op, None, "ftruncate", e))
 }
 
 fn sync_fd(fd: Fd, device: &DirName, op: BlockOp) -> Result<(), BlockError> {
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::io::full_fsync(fd).map_err(|e| sys_err(device, op, None, "F_FULLFSYNC", e))
+        retry_intr(|| blaze_sys::posix::io::full_fsync(fd)).map_err(|e| sys_err(device, op, None, "F_FULLFSYNC", e))
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::linux::fdatasync(fd).map_err(|e| sys_err(device, op, None, "fdatasync", e))
+        retry_intr(|| blaze_sys::linux::fdatasync(fd)).map_err(|e| sys_err(device, op, None, "fdatasync", e))
     }
 }
 

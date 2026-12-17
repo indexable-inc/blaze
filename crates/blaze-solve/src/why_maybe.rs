@@ -23,11 +23,14 @@
 //! that needs a row not kept ends at [`Leaf::NotKept`], named, never a guess.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::SmallVec;
+use blaze_own::{Alloc, DropWith, LenIdx, Vec};
+
+use crate::guarded::{Guarded, guard};
 
 use crate::assembly::Cand;
 use crate::term::Def;
-use crate::why_no::{MAX_WHY_DEPTH, MAX_WHY_ROWS, Reached, WhyStep, fold_tuples};
+use crate::why_no::{MAX_WHY_DEPTH, MAX_WHY_ROWS, Path, Reached, WhyStep, fold_tuples};
 use crate::witness::Choice;
 
 /// Which limit an evaluation met.
@@ -170,31 +173,48 @@ pub(crate) struct Note {
 
 /// The rows of one `why_maybe` evaluation.
 pub(crate) struct MaybeLog<'a> {
-    rows: Vec<Row, Alloc<'a>>,
     index: Map<u32, u32, FixedState, Alloc<'a>>,
+    columns: Guarded<'a, MaybeColumns>,
+}
+
+#[blaze::linear]
+struct MaybeColumns {
+    rows: SmallVec<Row>,
     /// The cause of each candidate response of the frames on the stack, by the response's
     /// index in the solver's `dones`; popped at its frame's merge.
-    cands: Vec<(u32, Choice, Cause), Alloc<'a>>,
+    cands: SmallVec<(u32, Choice, Cause)>,
     /// Per stack index, the candidate's note ([`Note`]).
-    notes: Vec<Note, Alloc<'a>>,
+    notes: SmallVec<Note>,
+}
+
+const _: () = assert!(MAX_WHY_ROWS <= u16::MAX_USIZE);
+const _: () = assert!(MAX_WHY_DEPTH * 4 <= u16::MAX_USIZE);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MaybeColumns>() == 36);
+
+impl<'a> DropWith<Alloc<'a>> for MaybeColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rows.drop_with(alloc);
+        self.cands.drop_with(alloc);
+        self.notes.drop_with(alloc);
+    }
 }
 
 impl<'a> MaybeLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> MaybeLog<'a> {
         MaybeLog {
-            rows: Vec::new_in(alloc),
             index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            cands: Vec::new_in(alloc),
-            notes: Vec::new_in(alloc),
+            columns: guard(MaybeColumns { rows: SmallVec::new(), cands: SmallVec::new(), notes: SmallVec::new() }, alloc),
         }
     }
 
     /// Empty, for the next `why_maybe`.
     pub fn clear(&mut self) {
-        self.rows.clear();
+        self.columns.0.rows.clear();
         self.index.clear();
-        self.cands.clear();
-        self.notes.clear();
+        self.columns.0.cands.clear();
+        self.columns.0.notes.clear();
     }
 
     /// Whether `input` already has a recorded ambiguous verdict in this `why_maybe` evaluation.
@@ -204,7 +224,7 @@ impl<'a> MaybeLog<'a> {
 
     /// Whether `rows` has reached [`MAX_WHY_ROWS`] and can record no further inputs.
     pub fn is_full(&self) -> bool {
-        self.rows.len() >= MAX_WHY_ROWS
+        self.columns.0.rows.len() >= MAX_WHY_ROWS
     }
 
     /// The note of the frame at stack index `top`, made if new.
@@ -212,35 +232,35 @@ impl<'a> MaybeLog<'a> {
         if top >= MAX_WHY_DEPTH * 4 {
             return None;
         }
-        while self.notes.len() <= top {
-            self.notes.push(Note { shallow: Shallow::Rule, rounds: false, limit: None });
+        while self.columns.0.notes.len() <= top {
+            with alloc = self.columns.1 { self.columns.0.notes.push(Note { shallow: Shallow::Rule, rounds: false, limit: None }) };
         }
-        self.notes.get_mut(top)
+        self.columns.0.notes.get_mut(top)
     }
 
     /// The note of the frame at `top` as it stands (`Rule`, no rounds, if never noted).
     pub fn note_of(&self, top: usize) -> Note {
-        self.notes.get(top).copied().unwrap_or(Note { shallow: Shallow::Rule, rounds: false, limit: None })
+        self.columns.0.notes.get(top).copied().unwrap_or(Note { shallow: Shallow::Rule, rounds: false, limit: None })
     }
 
     /// The candidate response at `dones` index `done` is not `Yes`, for `cause`.
     pub fn cand_done(&mut self, done: u32, cand: Choice, cause: Cause) {
-        if self.cands.len() >= MAX_WHY_ROWS {
+        if self.columns.0.cands.len() >= MAX_WHY_ROWS {
             return;
         }
-        self.cands.push((done, cand, cause));
+        with alloc = self.columns.1 { self.columns.0.cands.push((done, cand, cause)) };
     }
 
     /// The cause kept for the response at `dones` index `done` (the latest: an older entry at
     /// the same index is a popped frame's).
     pub fn cause_of(&self, done: u32) -> Option<(Choice, Cause)> {
-        self.cands.iter().rev().find(|(d, _, _)| *d == done).map(|&(_, c, k)| (c, k))
+        self.columns.0.cands.iter().rev().find(|(d, _, _)| *d == done).map(|&(_, c, k)| (c, k))
     }
 
     /// The frame whose responses start at `dones_lo` merged: its entries go.
     pub fn pop_cands(&mut self, dones_lo: u32) {
-        while self.cands.last().is_some_and(|(d, _, _)| *d >= dones_lo) {
-            let _ = self.cands.pop();
+        while self.columns.0.cands.last().is_some_and(|(d, _, _)| *d >= dones_lo) {
+            let _ = self.columns.0.cands.pop();
         }
     }
 
@@ -250,33 +270,27 @@ impl<'a> MaybeLog<'a> {
         if matches!(verdict, Verdict::None) {
             let Some(idx) = self.index.remove(&input) else { return };
             let Ok(i) = usize::try_from(idx) else { return };
-            let Some(last) = self.rows.pop() else { return };
-            if last.input != input
-                && let Some(slot) = self.rows.get_mut(i)
-            {
-                *slot = last;
-                self.index.insert(last.input, idx);
+            if i >= self.columns.0.rows.len() {
+                return;
+            }
+            self.columns.0.rows.remove_swap(i);
+            if let Some(moved) = self.columns.0.rows.get(i) {
+                self.index.insert(moved.input, idx);
             }
             return;
         }
         if let Some(&idx) = self.index.get(&input) {
             let Ok(i) = usize::try_from(idx) else { return };
-            if let Some(r) = self.rows.get_mut(i) {
+            if let Some(r) = self.columns.0.rows.get_mut(i) {
                 r.verdict = verdict;
             }
             return;
         }
-        if self.rows.len() < MAX_WHY_ROWS {
-            let Ok(idx) = u32::try_from(self.rows.len()) else { return };
-            self.rows.push(Row { input, verdict });
+        if self.columns.0.rows.len() < MAX_WHY_ROWS {
+            let Ok(idx) = u32::try_from(self.columns.0.rows.len()) else { return };
+            with alloc = self.columns.1 { self.columns.0.rows.push(Row { input, verdict }) };
             self.index.insert(input, idx);
         }
-    }
-
-    fn row(&self, input: u32) -> Option<&Row> {
-        let &idx = self.index.get(&input)?;
-        let Ok(i) = usize::try_from(idx) else { return None };
-        self.rows.get(i)
     }
 
     /// The chain from `root` (see the module doc). `maybe`: the root's answer was ambiguous.
@@ -287,11 +301,18 @@ impl<'a> MaybeLog<'a> {
             return WhyMaybe { steps, leaf: Leaf::NotMaybe };
         }
         let mut input = root;
+        let mut path = Path::new();
         let leaf = loop {
+            let Some(&idx) = self.index.get(&input) else { break Leaf::NotKept };
+            let Ok(i) = usize::try_from(idx) else { break Leaf::NotKept };
+            let Some(row) = self.columns.0.rows.get(i) else { break Leaf::NotKept };
+            if path.revisit(i) {
+                let _ = steps.pop();
+                break Leaf::Cycle;
+            }
             if steps.len() >= MAX_WHY_DEPTH {
                 break Leaf::NotKept;
             }
-            let Some(row) = self.row(input) else { break Leaf::NotKept };
             match row.verdict {
                 Verdict::Bail(b) => break Leaf::Candidates { first: b.first, second: b.second, count: b.count },
                 Verdict::Limit(l) => break Leaf::Limit(l),
@@ -305,9 +326,6 @@ impl<'a> MaybeLog<'a> {
                     Cause::Limit(l) => break Leaf::Limit(l),
                     Cause::Unknown => break Leaf::NotKept,
                     Cause::Nested { child, reached } => {
-                        if steps.iter().any(|s| s.input == child) {
-                            break Leaf::Cycle;
-                        }
                         steps.push(WhyStep { input: child, reached });
                         input = child;
                     }
@@ -322,7 +340,8 @@ impl<'a> MaybeLog<'a> {
             (Leaf::Unresolved { term: 0, .. }, Some(Reached::Hidden { opaque })) => Leaf::Unopened(Unopened::Hidden { opaque }),
             (leaf, _) => leaf,
         };
-        fold_tuples(&mut steps);
+        let len = fold_tuples(&mut steps);
+        steps.truncate(len);
         WhyMaybe { steps, leaf }
     }
 }

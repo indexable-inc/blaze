@@ -11,7 +11,7 @@ use blaze_keyed::{
 };
 use blaze_own::Share;
 
-use super::{Driven, OWN_TAGS, Probe, Segment, format};
+use super::{Driven, Probe, Segment, format};
 use crate::Key;
 use crate::plain::extent::{
     AdmittedExtent, EXTENT_TAG, ExtentError, ExtentLoc, ExtentSpec, record_len, seal_segment_in_place,
@@ -36,7 +36,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         &mut self, temp: &FileName, len: usize, ns: Namespace, spec: ExtentSpec, data: &[u8],
     ) -> Result<(Key, Segment), ExtentError> {
         let total = len.widen_to::<u64>();
-        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, total).ok_or(ExtentError::LengthOverflow)?;
+        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, total).ok_or_else(|| ExtentError::LengthOverflow)?;
         let large = spec.extent.len >= STORE_EXTENT_ALIGNMENT;
         // Allocate never shrinks a stale inode. Reset before preallocation on
         // Linux, macOS and Sim. Otherwise size the file exactly for WriteAt.
@@ -60,7 +60,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         let second = if large { range.end } else { range.start };
         let mut tail = vec![0; len - second];
         let (key, desc) = if large {
-            let (left, right) = data.split_at(data.len().div_ceil(2).next_multiple_of(4096));
+            let (left, right) = data.split_at(crate::round_up(crate::ceil_ratio(data.len(), 2), 4096));
             let pieces = [
                 (STORE_EXTENT_ALIGNMENT, left.to_vec()),
                 (STORE_EXTENT_ALIGNMENT + left.len().widen_to::<u64>(), right.to_vec()),
@@ -72,8 +72,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             seal_segment_parts(ns, spec, &mut head, payload, footer)?
         };
         let mut seg = Segment::of(&desc, total);
-        seg.temperature = format::temperature(&tail);
-        self.check_record(&seg, key, &head[HEADER..], data)?;
+        seg.temperature = format::temperature(&tail).ok_or(ExtentError::CorruptEnvelope)?;
+        self.check_record(&seg, key, head.get(HEADER..).ok_or(ExtentError::CorruptEnvelope)?, data)?;
         self.write_pair(temp, [(0, head), (second.widen_to::<u64>(), tail)], || ())?;
         Ok((key, seg))
     }
@@ -87,11 +87,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if self.driver.in_flight() != 0 || !self.own.is_empty() || !self.effects.is_empty() {
             return Err(StoreError::Busy { phase: what });
         }
-        let first = if self.core.owns(EffectTag(OWN_TAGS + 3)) || self.core.owns(EffectTag(OWN_TAGS + 4)) {
-            0
-        } else {
-            OWN_TAGS + 3
-        };
+        let first = self.driver_tags() + 3;
         for (tag, (at, bytes)) in [EffectTag(first), EffectTag(first + 1)].into_iter().zip(pieces) {
             self.effects.push(Effect::WriteAt { file: temp.share(), at, bytes, tag });
         }
@@ -101,10 +97,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         let mut pending = [true; 2];
         for completion in self.own.drain(..) {
             let slot = usize::from(completion.tag.0 == first + 1);
-            if completion.tag.0 != first + slot.widen_to::<u64>() || !pending[slot] {
+            let outstanding = pending.get_mut(slot).ok_or(StoreError::Unfinished { what })?;
+            if completion.tag.0 != first + slot.widen_to::<u64>() || !*outstanding {
                 return Err(StoreError::Unfinished { what });
             }
-            pending[slot] = false;
+            *outstanding = false;
             if !matches!(completion.done, Done::Written) {
                 return Err(extent_io(what, temp, completion.done));
             }
@@ -175,12 +172,14 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if bytes.len().widen_to::<u64>() != len {
             return Err(ExtentError::CorruptEnvelope);
         }
-        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, len).ok_or(ExtentError::LengthOverflow)?;
-        fill(&mut bytes[range.start..range.end])?;
+        let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, len).ok_or_else(|| ExtentError::LengthOverflow)?;
+        fill(bytes.get_mut(range.clone()).ok_or(ExtentError::CorruptEnvelope)?)?;
         let (key, described) = seal_segment_in_place(ns, spec, bytes)?;
         let mut seg = Segment::of(&described, len);
-        seg.temperature = format::temperature(bytes);
-        self.check_record(&seg, key, &bytes[HEADER..range.start], &bytes[range])?;
+        seg.temperature = format::temperature(bytes).ok_or(ExtentError::CorruptEnvelope)?;
+        let prefix = bytes.get(HEADER..range.start).ok_or(ExtentError::CorruptEnvelope)?;
+        let payload = bytes.get(range).ok_or(ExtentError::CorruptEnvelope)?;
+        self.check_record(&seg, key, prefix, payload)?;
         drop(map);
         Ok((key, seg))
     }
@@ -196,12 +195,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 Probe::Hit(found) => {
                     let held = self.core.got(found);
                     // A merged record may include exactly one alignment pad.
-                    let len = prefix.len() + payload.len();
+                    let len = prefix.len().checked_add(payload.len()).ok_or(ExtentError::LengthOverflow)?;
                     let padded = record_len(payload.len().widen_to::<u64>(), true).map(|n| n.widen_to::<usize>());
                     if held.tag != EXTENT_TAG || self.core.placed(found).is_none()
                         || (held.bytes.len() != len && Some(held.bytes.len()) != padded)
-                        || !held.bytes.starts_with(prefix) || !held.bytes[prefix.len()..].starts_with(payload)
-                        || held.bytes[len..].iter().any(|&b| b != 0)
+                        || !held.bytes.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(payload))
+                            .is_some_and(|pad| pad.iter().all(|&b| b == 0))
                     {
                         return Err(ExtentError::Conflict);
                     }
@@ -235,11 +234,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// One driver-owned request at a time, disjoint from Plain's completion tags.
     pub(super) fn extent_effect(&mut self, what: &'static str, ask: impl FnOnce(EffectTag) -> Effect) -> Result<Done, StoreError> {
-        let mut tag = EffectTag(OWN_TAGS + 2);
-        if self.core.owns(tag) {
-            // A custom PlainConfig may relocate Plain's entire tag range.
-            tag = EffectTag(0);
-        }
+        let tag = EffectTag(self.driver_tags() + 2);
         // A stalled request can still deliver its mapping. Never accept that
         // mapping as the writable file for a subsequent admission.
         if self.driver.in_flight() != 0 || self.own.iter().any(|c| c.tag == tag) {
@@ -252,10 +247,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // run reports a pre-existing store failure even after completing
         // Remove. The caller already holds that failure and needs Remove's
         // actual result to diagnose a second failure during cleanup.
-        if let Err(error) = result
-            && !(cleaning_broken_store && done.is_some() && self.core.broken() == Some(&error))
-        {
-            return Err(error);
+        if let Err(error) = result {
+            if !(cleaning_broken_store && done.is_some() && self.core.broken() == Some(&error)) {
+                return Err(error);
+            }
         }
         done.ok_or(StoreError::Unfinished { what })
     }

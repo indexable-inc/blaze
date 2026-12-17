@@ -6,18 +6,17 @@
 //! and elides write-only cold field stores while preserving the function's external ABI.
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit
-//! allocator (`blaze_own::Vec<T, A>`) only.
+//! allocation with guarded scratch vectors.
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     counted::{CfgInfo, read_header_edge},
     decode::{IntMode::ZeroIndex, disjoint_field},
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each,
         map_data_val, push_emit_val,
         push_iconst_at, push_inst_at,
     },
@@ -81,14 +80,8 @@ fn decompose_iv_int<A: Allocator + Copy>(
     }
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    let mut frames = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
-        move |v: blaze_own::cap::Vec<IvFrame>| with alloc = wave_alloc { v.free() },
-    );
-    let mut vals = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
-        move |v: blaze_own::cap::Vec<(u64, i64)>| with alloc = wave_alloc { v.free() },
-    );
+    let mut frames = super::scratch_vec::<IvFrame>(16, wave_alloc);
+    let mut vals = super::scratch_vec::<(u64, i64)>(16, wave_alloc);
     with alloc = wave_alloc { frames.push(IvFrame::Eval { val, depth: start_depth }) };
 
     while let Some(frame) = frames.pop() {
@@ -147,10 +140,10 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 let (sr, cr) = vals.pop()?;
                 let (sl, cl) = vals.pop()?;
                 if sr == 0 && cr >= 0 {
-                    let factor = cr.cast_unsigned();
+                    let factor = u64::try_from(cr).ok()?;
                     with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(cr)?)) };
                 } else if sl == 0 && cl >= 0 {
-                    let factor = cl.cast_unsigned();
+                    let factor = u64::try_from(cl).ok()?;
                     with alloc = wave_alloc { vals.push((sr.checked_mul(factor)?, cr.checked_mul(cl)?)) };
                 } else {
                     return None;
@@ -158,7 +151,7 @@ fn decompose_iv_int<A: Allocator + Copy>(
             }
             IvFrame::CombineShl(factor) => {
                 let (sl, cl) = vals.pop()?;
-                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(factor.cast_signed())?)) };
+                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(i64::try_from(factor).ok()?)?)) };
             }
             IvFrame::CombineAdd => {
                 let (sr, cr) = vals.pop()?;
@@ -183,7 +176,8 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 } else {
                     return None;
                 };
-                if field < 0 || !disjoint_field(stride, offset.cast_unsigned(), field.cast_unsigned()) {
+                let offset_bits = u64::from_ne_bytes(offset.to_ne_bytes());
+                if !disjoint_field(stride, offset_bits, u64::try_from(field).ok()?) {
                     return None;
                 }
                 with alloc = wave_alloc { vals.push((stride, offset.checked_add(field)?)) };
@@ -196,10 +190,11 @@ fn decompose_iv_int<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{decompose_iv_int, rewrite_local_aos_to_soa};
     use blaze_own::testing::TestHeap;
     use crate::{
-        IntCond,
+        simplify::sound_tests::must_ok,
+        BlockKind, Flags, IntCond, Op, Ty,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{Conv, SlotKind},
     };
@@ -233,8 +228,8 @@ mod tests {
             b.br(Flags::NONE, again, (body, &[next]), (exit, &[]));
             b.begin(exit);
             b.ret(&[value]);
-            let func = b.finish_checked().unwrap();
-            let result = rewrite_local_aos_to_soa(func.view(), TestHeap).unwrap();
+            let func = must_ok(b.finish_checked());
+            let result = must_ok(rewrite_local_aos_to_soa(func.view(), TestHeap));
             assert_eq!(result.stats.columns_created, columns);
         }
     }
@@ -257,7 +252,7 @@ mod tests {
         let repeated = b.binary(Op::Or, Flags::NONE, base, two);
         let overlap = b.binary(Op::Or, Flags::NONE, base, eight);
         b.ret(&[good]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let index = |v| decompose_iv_int(&func.view(), v, i.0, 0, TestHeap);
         assert_eq!(index(good.0), Some((24, 6)));
         assert_eq!(index(repeated.0), None);
@@ -266,13 +261,13 @@ mod tests {
 }
 
 /// Require a unique latch and entry edge, including their argument lists.
-fn find_counted_loops<A: Allocator + Copy>(
+fn find_counted_loops<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
-    alloc: A,
-) -> Vec<CountedLoop, A> {
-    let mut loops = Vec::new_in(alloc);
-    let mut latches = Vec::new_in(alloc);
+    cfg: &CfgInfo<'_, A>,
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, CountedLoop> {
+    let mut loops = super::scratch_vec(0, wave_alloc);
+    let mut latches = super::scratch_vec(0, wave_alloc);
     for &header in &cfg.graph.rpo {
         if header == 0 || view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
@@ -281,16 +276,17 @@ fn find_counted_loops<A: Allocator + Copy>(
         if params.is_empty() {
             continue;
         }
-        let Some(pre) = cfg.loop_entries(header, &mut latches) else { continue };
+        let Some(pre) = cfg.loop_entries(header, &mut latches, wave_alloc) else { continue };
         let &[latch] = latches.as_slice() else { continue };
-        let Some((initial, _)) = read_header_edge(view, pre, header, params.len(), alloc) else { continue };
-        let Some((back, _)) = read_header_edge(view, latch, header, params.len(), alloc) else { continue };
-        for (pos, param) in params.enumerate() {
-            let ty = Ty(view.tys[param]);
-            if (ty != Ty::I64 && ty != Ty::I32) || ZeroIndex.const_u64(view, to_idx(initial[pos])) != Some(0) {
+        let Some((initial, _)) = read_header_edge(view, pre, header, params.len(), wave_alloc) else { continue };
+        let Some((back, _)) = read_header_edge(view, latch, header, params.len(), wave_alloc) else { continue };
+        for ((param, &init), &step) in params.zip(initial.iter()).zip(back.iter()) {
+            let Some(&ty) = view.tys.get(param) else { break };
+            let ty = Ty(ty);
+            if (ty != Ty::I64 && ty != Ty::I32) || ZeroIndex.const_u64(view, to_idx(init)) != Some(0) {
                 continue;
             }
-            let next = to_idx(back[pos]);
+            let next = to_idx(step);
             if view.op(next) != Op::Add {
                 continue;
             }
@@ -300,7 +296,7 @@ fn find_counted_loops<A: Allocator + Copy>(
             if (a == iv_inst && ZeroIndex.const_u64(view, to_idx(b)) == Some(1))
                 || (b == iv_inst && ZeroIndex.const_u64(view, to_idx(a)) == Some(1))
             {
-                loops.push(CountedLoop { iv_inst, header, latch });
+                with alloc = wave_alloc { loops.push(CountedLoop { iv_inst, header, latch }) };
                 break;
             }
         }
@@ -316,7 +312,7 @@ fn push_bin_emit<A: Allocator>(
     a: EmitVal,
     b: EmitVal,
     loc: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let idx = to_u32(func.extra.len());
     push_emit_val(func, a, fixups);
@@ -331,21 +327,21 @@ fn column_mem_attr<A: Allocator>(
     orig_attr: u32,
     max_align: u8,
     func: &mut Func<A>,
-) -> u32 {
+) -> Option<u32> {
     let Some(row) = orig_attr.checked_sub(1) else {
-        return 0;
+        return Some(0);
     };
-    let rec = view.mem_attrs[to_idx(row)];
+    let rec = *view.mem_attrs.get(to_idx(row))?;
     if rec.align <= max_align {
-        return orig_attr;
+        return Some(orig_attr);
     }
     let mut capped = rec;
     capped.align = max_align;
     if capped == MemAttrsRec::default() {
-        return 0;
+        return Some(0);
     }
     func.mem_attrs.push(capped);
-    to_u32(func.mem_attrs.len())
+    u32::try_from(func.mem_attrs.len()).ok()
 }
 
 /// One matched strided AoS load or store into a local non-escaping stack slot.
@@ -449,7 +445,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             continue;
         }
         let slot_size = u64::from(slot_rec.size);
-        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(i32::MAX.cast_unsigned())) {
+        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(u32::MAX >> 1)) {
             continue;
         }
         let slot_id = to_u32(slot_idx);
@@ -457,21 +453,21 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
 
         let Some(remaining) = scans_left.checked_sub(1) else { break };
         scans_left = remaining;
-        let cfg = CfgInfo::build(&v, alloc);
+        let cfg = CfgInfo::build(&v, alloc, wave_alloc);
         if !cfg.graph.dom_settled {
             break;
         }
-        let v_loops = find_counted_loops(&v, &cfg, alloc);
+        let v_loops = find_counted_loops(&v, &cfg, wave_alloc);
         if v_loops.is_empty() {
             break;
         }
 
         // Reject slots with explicit lifetime markers (`SlotLive`/`SlotDead`) so lifetime
         // semantics never drift, and seed all `Op::SlotAddr(slot_id)` instructions.
-        let mut derived = filled(v_len, false, &alloc);
+        let mut derived = super::scratch_filled(v_len, false, wave_alloc);
         let mut has_slot_addr = false;
         for inst in 0..v_len {
-            if v.data[inst] != slot_id {
+            if v.data.get(inst) != Some(&slot_id) {
                 continue;
             }
             let op = v.op(inst);
@@ -479,7 +475,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 continue 'slots;
             }
             if op == Op::SlotAddr {
-                derived[inst] = true;
+                set_at(&mut derived, inst, true);
                 has_slot_addr = true;
             }
         }
@@ -511,14 +507,8 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         // non-volatile `Load`/`Store` (as address, NEVER stored value!) inside a counted loop
         // with one consistent `struct_stride >= 16` dividing `slot_size`.
         let mut stride: Option<u64> = None;
-        let mut fields = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<LocalFieldSpec>| with alloc = wave_alloc { v.free() },
-        );
-        let mut accesses = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<LocalAosAccess>| with alloc = wave_alloc { v.free() },
-        );
+        let mut fields = super::scratch_vec::<LocalFieldSpec>(0, wave_alloc);
+        let mut accesses = super::scratch_vec::<LocalAosAccess>(0, wave_alloc);
         let mut slot_ok = true;
 
         for inst in 0..v_len {
@@ -576,12 +566,12 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     break;
                 }
                 let p = at(v.extra, idx + 1);
-                let o = at(v.extra, idx + 2).cast_signed();
+                let o = i32::from_ne_bytes(at(v.extra, idx + 2).to_ne_bytes());
                 let t = Ty(at(v.tys, to_idx(val)));
                 (p, o, t)
             } else {
                 let p = at(v.extra, idx);
-                let o = at(v.extra, idx + 1).cast_signed();
+                let o = i32::from_ne_bytes(at(v.extra, idx + 1).to_ne_bytes());
                 let t = Ty(at(v.tys, inst));
                 (p, o, t)
             };
@@ -591,7 +581,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 break;
             };
 
-            let blk = cfg.inst_block[inst];
+            let Some(&blk) = cfg.inst_block.get(inst) else { continue 'slots };
             let mut matched: Option<(u32, u64, u32)> = None;
             for lp in v_loops.iter().rev() {
                 let Some(remaining) = match_work.checked_sub(1) else { break 'slots };
@@ -608,7 +598,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 else {
                     continue;
                 };
-                if scale < 16 || !slot_size.is_multiple_of(scale) || slot_size / scale < 2 {
+                if scale < 16 || slot_size % scale != 0 || slot_size / scale < 2 {
                     continue;
                 }
                 if total_off < 0 {
@@ -686,11 +676,8 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         };
 
         // Partition fields into hot (loaded at least once) vs cold (never loaded -> stores elided).
-        let mut field_to_col = filled(fields.len(), NONE, &alloc);
-        let mut hot_fields = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<LocalFieldSpec>| with alloc = wave_alloc { v.free() },
-        );
+        let mut field_to_col = super::scratch_filled(fields.len(), NONE, wave_alloc);
+        let mut hot_fields = super::scratch_vec::<LocalFieldSpec>(0, wave_alloc);
         let mut hot_bytes = 0u64;
         for (fi, &f) in fields.iter().enumerate() {
             if f.loaded {
@@ -702,6 +689,20 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         if hot_fields.is_empty() {
             continue;
         }
+        // A unit step does not prove a trip bound. An out-of-slot cold
+        // store may be the first fault, even if the loop also touches a
+        // hot field later. Require an earlier retained access to this row.
+        let mut checked_row = super::scratch_filled(v.blocks(), NONE, wave_alloc);
+        for acc in accesses.iter() {
+            let Some(&blk) = cfg.inst_block.get(acc.inst) else { continue 'slots };
+            let Some(field) = fields.get(acc.field_idx) else { continue 'slots };
+            let block = to_idx(blk);
+            if field.loaded {
+                set_at(&mut checked_row, block, acc.iv_inst);
+            } else if at(&checked_row, block) != acc.iv_inst {
+                continue 'slots;
+            }
+        }
         // Only rewrite if we strictly turn strided accesses into narrower contiguous columns.
         let max_field_size = hot_fields.iter().map(|f| u64::from(f.size)).max().unwrap_or(0);
         if struct_stride <= max_field_size {
@@ -709,18 +710,18 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         }
 
         // Verify column sizes fit `u32` before mutating.
-        let mut col_sizes = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(hot_fields.len()) },
-            move |v: blaze_own::cap::Vec<(u32, u8)>| with alloc = wave_alloc { v.free() },
-        );
+        let mut col_sizes = super::scratch_vec::<(u32, u8)>(hot_fields.len(), wave_alloc);
         let mut sizes_ok = true;
         for f in hot_fields.iter() {
             let Some(col_bytes) = elem_count.checked_mul(f.size) else {
                 sizes_ok = false;
                 break;
             };
-            let align_log2 = u8::try_from(f.size.trailing_zeros()).expect("u32 has at most 32 trailing zeros")
-                .min(slot_rec.align);
+            let Ok(align) = u8::try_from(f.size.trailing_zeros()) else {
+                sizes_ok = false;
+                break;
+            };
+            let align_log2 = align.min(slot_rec.align);
             with alloc = wave_alloc { col_sizes.push((col_bytes, align_log2)) };
         }
         if !sizes_ok {
@@ -728,7 +729,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         }
 
         // Map each access instruction to its index in `accesses`.
-        let mut access_map = filled(v_len, NONE, &alloc);
+        let mut access_map = super::scratch_filled(v_len, NONE, wave_alloc);
         for (ai, acc) in accesses.iter().enumerate() {
             set_at(&mut access_map, acc.inst, to_u32(ai));
         }
@@ -757,12 +758,9 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             });
         }
 
-        let mut val_map = filled(v_len, NONE, &alloc);
-        let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-        let mut col_bases = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(hot_fields.len()) },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
+        let mut val_map = super::scratch_filled(v_len, NONE, wave_alloc);
+        let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+        let mut col_bases = super::scratch_vec::<u32>(hot_fields.len(), wave_alloc);
         let mut loads_here = 0u32;
 
         for b in 0..v.blocks() {
@@ -854,7 +852,11 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     loc,
                     &mut fixups,
                 );
-                let mem_attr = column_mem_attr(&v, v.attrs[inst], col_sizes[to_idx(col_idx)].1, &mut func);
+                let Some((&attr, &(_, align))) = v.attrs.get(inst).zip(col_sizes.get(to_idx(col_idx))) else {
+                    return Err(SimplifyError::Refused { inst, what: "invalid local SoA column" });
+                };
+                let mem_attr = column_mem_attr(&v, attr, align, &mut func)
+                    .ok_or(SimplifyError::Refused { inst, what: "invalid local SoA memory attribute" })?;
                 if acc.is_store {
                     let old_val = at(v.extra, to_idx(at(v.data, inst)));
                     let st_at = to_u32(func.extra.len());

@@ -55,7 +55,7 @@
 //! failed by itself keeps its typed reason; a cell that needed one that did not freeze keeps that
 //! DIRECT need, the first of its own demand order not frozen; each keeps the heads its last
 //! attempt read, and its names reads are its own (its owner entered for every attempt). Every ask
-//! of a failed cell, the first too, is answered [`FreezeError::Again`] naming that cell or its
+//! of a failed cell, the first too, is answered [`FreezeFailure::Again`] naming that cell or its
 //! need. So a failure's answer, reason and reads are a function of the cell, whatever order a job
 //! or two workers ask in (rule 25; failed_once_tests.rs, with the old rule as its control).
 
@@ -64,6 +64,7 @@ use blaze_drive::key::{self, ABSENT, Key, Kind, Name, Tool};
 use blaze_engine::CellId;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
+use crate::guarded::{OwnedVec, SharedVec};
 use blaze_own::{Alloc, SharedAlloc, Soa, cap::Vec as CapVec};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use crate::guarded::Covariant;
@@ -78,10 +79,9 @@ use crate::front2::consts::{ConstFail, Consts};
 use crate::front2::fill::FillError;
 use crate::front2::index::Index;
 use crate::front2::receiver::Pointers;
-use crate::front2::types::Why;
 use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError, HeadRef};
 use crate::front2::heads::{HeadError, HeadFrame, SeedFailed, Seeded, Store, Want};
-use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
+use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of, member_kind};
 use crate::front2::project::head_digest::{digest_of_heads, want_heads};
 use crate::front2::keys::Origin;
 use crate::front2::project::head_digest::opaque_origin;
@@ -150,23 +150,23 @@ impl RecordedRegions {
     /// Its bytes in an entry (form 12): the kind byte, then a refusal's detail (zeros else).
     fn bytes(self) -> [u8; RECORDED] {
         let mut b = [0u8; RECORDED];
-        match self {
-            RecordedRegions::None => b[0] = 0,
-            RecordedRegions::Laid => b[0] = 1,
+        let [kind, detail @ ..] = &mut b;
+        *kind = match self {
+            RecordedRegions::None => 0,
+            RecordedRegions::Laid => 1,
             RecordedRegions::Refused(u) => {
-                b[0] = 2 + u.byte();
-                b[1..].copy_from_slice(&u.detail());
+                *detail = u.detail();
+                2 + u.byte()
             }
-        }
+        };
         b
     }
 
     /// What bytes `b` record, or `None` for bytes no answer writes (canonical: no detail
     /// beside `None` or `Laid`).
     fn of_bytes(b: [u8; RECORDED]) -> Option<RecordedRegions> {
-        let mut detail = [0u8; head_record::Unlaid::DETAIL];
-        detail.copy_from_slice(&b[1..]);
-        match b[0] {
+        let [kind, detail @ ..] = b;
+        match kind {
             0 | 1 if detail != [0; head_record::Unlaid::DETAIL] => None,
             0 => Some(RecordedRegions::None),
             1 => Some(RecordedRegions::Laid),
@@ -184,8 +184,63 @@ mod adt_facts_tests;
 mod fn_qualifier_tests;
 
 /// Why a frozen head was not made.
-#[derive(Debug)]
 pub enum FreezeError {
+    /// A dependency to drive first. Keep this normal suspension allocation-free.
+    Unfrozen { need: Want },
+    Failed(Box<FreezeFailure>),
+}
+
+const _: () = assert!(core::mem::size_of::<FreezeError>() <= 64);
+
+impl FreezeError {
+    fn rows(want: Want, error: crate::front2::rows::RowsError) -> Self {
+        Self::failed(FreezeFailure::Head { want, error: HeadError::rows(want, error) })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn failed(mut reason: FreezeFailure) -> Self {
+        // Consumers of frozen failures describe every HeadError::Key as two
+        // conflicting origins. Keep row capacity and reentrancy distinct there.
+        if let FreezeFailure::Head { want, error } = &mut reason {
+            if let HeadError::Key(clash) = error {
+                if let crate::front2::keys::KeyFailure::Rows(rows) = &clash.cause {
+                    *error = HeadError::item(want.key(), crate::front2::types::Why::from(*rows));
+                }
+            }
+        }
+        Self::Failed(Box::new(reason))
+    }
+
+    pub fn failure(&self) -> Option<&FreezeFailure> {
+        match self {
+            Self::Unfrozen { .. } => None,
+            Self::Failed(reason) => Some(reason),
+        }
+    }
+}
+
+impl core::fmt::Debug for FreezeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Failed(reason) => core::fmt::Debug::fmt(reason, f),
+            Self::Unfrozen { need } => f.debug_struct("Unfrozen").field("need", need).finish(),
+        }
+    }
+}
+
+impl core::fmt::Display for FreezeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Failed(reason) => write!(f, "{reason}"),
+            Self::Unfrozen { need } => write!(f, "frozen head: cell {:?} was asked inside another cell's freeze before it was frozen (front2 tables/head.rs `SeededHeads`)", need),
+        }
+    }
+}
+
+/// A terminal refusal, kept off the successful and suspended return paths.
+#[derive(Debug)]
+pub enum FreezeFailure {
     /// The owner could not be opened. This is a request failure, never a failed cell.
     OwnerScope { want: Want, why: &'static str },
     /// `want` is no item's whole want: its cell is `cell` ([`cell_of`]).
@@ -194,11 +249,11 @@ pub enum FreezeError {
     Fill { want: Want, error: FillError },
     /// No want makes checker key `key` (an anonymous constant's, or no item's).
     NoWant { key: ItemKey, error: FillError },
-    /// The head could not be made. A `HeadError::Item(_, Why::NeedConst(..))` is a head whose
+    /// The head could not be made. A `HeadError::Item` with `Why::NeedConst` is a head whose
     /// type holds a constant only the const evaluator answers (an array length), met by
     /// [`freeze`], which has no evaluator ([`freeze_seeded`] asks its source's: [`Const`]).
     ///
-    /// [`Const`]: FreezeError::Const
+    /// [`Const`]: FreezeFailure::Const
     Head { want: Want, error: HeadError },
     /// The head of `want` needs constant `c`'s value (`Why::NeedConst`), which its source's
     /// evaluator did not give ([`ConstSource::eval_const`]).
@@ -211,10 +266,6 @@ pub enum FreezeError {
     Read { want: Want, error: FrozenError },
     /// The names library has no text of cell `want`'s item: the head task has no key from text.
     NoText { want: Want },
-    /// Cell `need` is asked inside another cell's freeze before it is frozen: the driver
-    /// ([`SeededHeads`]) freezes it first and begins the asking freeze again. Only a source
-    /// that drives its freezes by an explicit stack hands it back, and only to that driver.
-    Unfrozen { need: Want },
     /// One ask needed a chain of cells, each needing the next, deeper than [`MOST_MAKING`]:
     /// its outermost cell and its innermost four.
     TooDeep { depth: usize, outermost: Want, innermost: [Want; 4] },
@@ -232,27 +283,26 @@ pub enum FreezeError {
     NotTheirs { want: Want, why: NotTheirs },
 }
 
-impl core::fmt::Display for FreezeError {
+impl core::fmt::Display for FreezeFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            FreezeError::OwnerScope { want, why } => write!(f, "opening the owner of head {want:?}: {why}"),
-            FreezeError::NotACell { want, cell } => write!(f, "frozen head: {want:?} is no item's whole want; its item's is {cell:?}"),
-            FreezeError::Fill { want, error } => write!(f, "frozen head of {want:?}: {error:?}"),
-            FreezeError::NoWant { key, error } => write!(f, "head cell of key {key:?}: no want makes it: {error:?}"),
-            FreezeError::Head { want, error } => write!(f, "frozen head of {want:?}: {error}"),
-            FreezeError::Const { want, c, error } => write!(f, "frozen head of {want:?}: the value of constant {c:?}: {error}"),
-            FreezeError::Record { want, at, error } => write!(f, "frozen head of {want:?}, head {at:?}: {error}"),
-            FreezeError::TooBig { want, what } => write!(f, "frozen head of {want:?}: {what} past what the form holds"),
-            FreezeError::Read { want, error } => write!(f, "frozen head of {want:?}: {error}"),
-            FreezeError::NoText { want } => write!(f, "head task of {want:?}: the names library has no text of its item"),
-            FreezeError::Unfrozen { need } => write!(f, "frozen head: cell {need:?} was asked inside another cell's freeze before it was frozen (front2 tables/head.rs `SeededHeads`)"),
-            FreezeError::TooDeep { depth, outermost, innermost } => {
+            FreezeFailure::OwnerScope { want, why } => write!(f, "opening the owner of head {want:?}: {why}"),
+            FreezeFailure::NotACell { want, cell } => write!(f, "frozen head: {want:?} is no item's whole want; its item's is {cell:?}"),
+            FreezeFailure::Fill { want, error } => write!(f, "frozen head of {want:?}: {error:?}"),
+            FreezeFailure::NoWant { key, error } => write!(f, "head cell of key {key:?}: no want makes it: {error:?}"),
+            FreezeFailure::Head { want, error } => write!(f, "frozen head of {want:?}: {error}"),
+            FreezeFailure::Const { want, c, error } => write!(f, "frozen head of {want:?}: the value of constant {c:?}: {error}"),
+            FreezeFailure::Record { want, at, error } => write!(f, "frozen head of {want:?}, head {at:?}: {error}"),
+            FreezeFailure::TooBig { want, what } => write!(f, "frozen head of {want:?}: {what} past what the form holds"),
+            FreezeFailure::Read { want, error } => write!(f, "frozen head of {want:?}: {error}"),
+            FreezeFailure::NoText { want } => write!(f, "head task of {want:?}: the names library has no text of its item"),
+            FreezeFailure::TooDeep { depth, outermost, innermost } => {
                 write!(f, "frozen head: a chain of {depth} cells, each needing the next, is deeper than {MOST_MAKING}: from {outermost:?} to {innermost:?}")
             }
-            FreezeError::Steps { want, most } => write!(f, "frozen head of {want:?}: more than {most} freeze attempts"),
-            FreezeError::Again { want, failed } if want == failed => write!(f, "frozen head of {want:?}: its freeze failed (its own reason is kept by its source: front2 tables/head.rs `SeededHeads::failure`)"),
-            FreezeError::Again { want, failed } => write!(f, "frozen head of {want:?}: not made, as cell {failed:?} it needs did not freeze"),
-            FreezeError::NotTheirs { why, .. } => write!(f, "{}", why.said()),
+            FreezeFailure::Steps { want, most } => write!(f, "frozen head of {want:?}: more than {most} freeze attempts"),
+            FreezeFailure::Again { want, failed } if want == failed => write!(f, "frozen head of {want:?}: its freeze failed (its own reason is kept by its source: front2 tables/head.rs `SeededHeads::failure`)"),
+            FreezeFailure::Again { want, failed } => write!(f, "frozen head of {want:?}: not made, as cell {failed:?} it needs did not freeze"),
+            FreezeFailure::NotTheirs { why, .. } => write!(f, "{}", why.said()),
         }
     }
 }
@@ -466,7 +516,9 @@ impl core::fmt::Display for FrozenError {
 /// one home of that form (tables/task.rs `cell_id` calls it).
 pub fn signature_name(item: [u8; 16]) -> Name {
     let mut subject = [0u8; 32];
-    subject[..16].copy_from_slice(&item);
+    for (byte, value) in subject.iter_mut().zip(item) {
+        *byte = value;
+    }
     Name::new(Kind::Signature, ContentId(subject))
 }
 
@@ -476,7 +528,7 @@ pub fn signature_name(item: [u8; 16]) -> Name {
 pub fn cell_id(cell: Want) -> CellId {
     let item = match cell {
         Want::MemberFn(_, f) => f,
-        w => checker_of(w.key()),
+        Want::Head(k) | Want::Adt(k) | Want::Members(k) | Want::Impl(k) | Want::Fn(k) => checker_of(k),
     };
     CellId { of: signature_name(item.0.to_be_bytes()), cell: Cell([0; 16]) }
 }
@@ -486,7 +538,7 @@ pub fn cell_id(cell: Want) -> CellId {
 /// impl constant's its impl's), then its [`cell_of`]. A fact's key is not always its cell's
 /// item: the cell's is what the read must name.
 pub fn fact_cell<'n, N: NamesSource<'n>>(names: N, keys: &Keys, key: ItemKey) -> Result<Want, FreezeError> {
-    let fill = |error| FreezeError::NoWant { key, error };
+    let fill = |error| FreezeError::failed(FreezeFailure::NoWant { key, error });
     let kind = by_origin::kind_of_key(names, keys, key).map_err(fill)?;
     cell_of(names, by_origin::key_want(names, keys, key, kind).map_err(fill)?)
 }
@@ -497,7 +549,7 @@ pub fn fact_cell<'n, N: NamesSource<'n>>(names: N, keys: &Keys, key: ItemKey) ->
 pub fn cell_of<'n, N: NamesSource<'n>>(names: N, want: Want) -> Result<Want, FreezeError> {
     match want {
         Want::Head(lib) | Want::Adt(lib) | Want::Members(lib) => {
-            let fill = |error| FreezeError::Fill { want, error };
+            let fill = |error| FreezeError::failed(FreezeFailure::Fill { want, error });
             by_origin::item_want(names, by_origin::kind_of_lib(names, lib).map_err(fill)?).map_err(fill)
         }
         Want::Impl(_) | Want::Fn(_) | Want::MemberFn(..) => Ok(want),
@@ -515,21 +567,20 @@ pub fn want_bytes(want: Want) -> [u8; WANT_BYTES] {
         Want::MemberFn(k, f) => (6, k, Some(f)),
     };
     let mut out = [0; WANT_BYTES];
-    out[0] = tag;
-    out[1..33].copy_from_slice(&lib.0.0);
-    if let Some(f) = member {
-        out[33..].copy_from_slice(&f.0.to_le_bytes());
+    let [kind, bytes @ ..] = &mut out;
+    *kind = tag;
+    let member = member.map_or([0; 16], |f| f.0.to_le_bytes());
+    for (byte, value) in bytes.iter_mut().zip(lib.0.0.iter().chain(member.iter())) {
+        *byte = *value;
     }
     out
 }
 
 fn want_of(b: &[u8; WANT_BYTES]) -> Result<Want, FrozenError> {
-    let mut lib = [0; 32];
-    lib.copy_from_slice(&b[1..33]);
-    let lib = LibKey(ContentId(lib));
-    let mut member = [0; 16];
-    member.copy_from_slice(&b[33..]);
-    Ok(match b[0] {
+    let [tag, bytes @ ..] = b;
+    let lib = LibKey(ContentId(frozen_field(bytes, 0)?));
+    let member = frozen_field(bytes, 32)?;
+    Ok(match *tag {
         1 => Want::Head(lib),
         2 => Want::Adt(lib),
         3 => Want::Impl(lib),
@@ -552,10 +603,15 @@ fn at_bytes(at: HeadAt) -> [u8; AT_BYTES] {
         HeadAt::TraitAlias(k) => (7, KeyOf::Lib(k)),
         HeadAt::Opaque(k) => (8, KeyOf::Checker(k)),
     };
-    out[0] = tag;
+    let [kind, bytes @ ..] = &mut out;
+    *kind = tag;
     match key {
-        KeyOf::Lib(k) => out[1..].copy_from_slice(&k.0.0),
-        KeyOf::Checker(k) => out[1..17].copy_from_slice(&k.0.to_le_bytes()),
+        KeyOf::Lib(k) => *bytes = k.0.0,
+        KeyOf::Checker(k) => {
+            for (byte, value) in bytes.iter_mut().zip(k.0.to_le_bytes()) {
+                *byte = value;
+            }
+        }
     }
     out
 }
@@ -567,14 +623,10 @@ enum KeyOf {
 }
 
 fn at_of(b: &[u8; AT_BYTES]) -> Result<HeadAt, FrozenError> {
-    let mut lib = [0; 32];
-    lib.copy_from_slice(&b[1..]);
-    let lib = LibKey(ContentId(lib));
-    let mut ck = [0; 16];
-    ck.copy_from_slice(&b[1..17]);
-    let ck = ItemKey(u128::from_le_bytes(ck));
-    let checker_only = b[17..].iter().all(|x| *x == 0);
-    let at = match b[0] {
+    let [tag, bytes @ ..] = b;
+    let lib = LibKey(ContentId(*bytes));
+    let ck = ItemKey(u128::from_le_bytes(frozen_field(bytes, 0)?));
+    let at = match *tag {
         1 => HeadAt::Fn(ck),
         2 => HeadAt::Adt(lib),
         3 => HeadAt::Ctor(ck),
@@ -585,8 +637,10 @@ fn at_of(b: &[u8; AT_BYTES]) -> Result<HeadAt, FrozenError> {
         8 => HeadAt::Opaque(ck),
         byte => return Err(FrozenError::Byte { what: "a head's kind", byte }),
     };
-    if matches!(at, HeadAt::Fn(_) | HeadAt::Ctor(_) | HeadAt::Impl(_) | HeadAt::Opaque(_)) && !checker_only {
-        return Err(FrozenError::Byte { what: "a checker key's padding", byte: b[17..].iter().copied().find(|x| *x != 0).unwrap_or(0) });
+    if matches!(at, HeadAt::Fn(_) | HeadAt::Ctor(_) | HeadAt::Impl(_) | HeadAt::Opaque(_)) {
+        if let Some(&byte) = bytes.iter().skip(16).find(|&&x| x != 0) {
+            return Err(FrozenError::Byte { what: "a checker key's padding", byte });
+        }
     }
     Ok(at)
 }
@@ -620,13 +674,13 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
     let heads = want_heads(store, want, alloc);
     // Each head's encoded lifetime part (ADTs, traits, impls; form 22 dropped FnLife), made
     // or refused before it is read.
-    store.make_record_lives(names, keys, &heads);
+    store.make_record_lives(names, keys, &heads).map_err(|error| FreezeError::rows(want, error))?;
     let store: &Store<'n> = store;
-    let count = u32::try_from(heads.len()).map_err(|_| FreezeError::TooBig { want, what: "the head count" })?;
+    let count = u32::try_from(heads.len()).map_err(|_| FreezeError::failed(FreezeFailure::TooBig { want, what: "the head count" }))?;
     // Reserve the directory up front. Append BZHD records to their final buffer,
     // filling each directory entry by offset after the encoder may have grown it.
     let payload = heads.len().checked_mul(ENTRY).and_then(|n| n.checked_add(HEADER))
-        .ok_or(FreezeError::TooBig { want, what: "the directory" })?;
+        .ok_or_else(|| FreezeError::failed(FreezeFailure::TooBig { want, what: "the directory" }))?;
     let mut out = RecordBytes::with_capacity_in(payload, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -634,10 +688,10 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
     out.extend_from_slice(&count.to_le_bytes());
     out.resize(payload, 0);
     for (i, at) in heads.iter().copied().enumerate() {
-        let rec = |error| FreezeError::Record { want, at, error };
+        let rec = |error| FreezeError::failed(FreezeFailure::Record { want, at, error });
         let head = head_record::from_store(store, at).map_err(rec)?;
         let origin = |key| crate::front2::project::head_digest::opaque_origin(names, keys, store, key);
-        let offset = u32::try_from(out.len() - payload).map_err(|_| FreezeError::TooBig { want, what: "the records" })?;
+        let offset = u32::try_from(out.len() - payload).map_err(|_| FreezeError::failed(FreezeFailure::TooBig { want, what: "the records" }))?;
         // Single-pass encoding: appends the record bytes directly into `out` and computes
         // both the erased reader digest (`meaning`) and the regions digest (`regions`, form 22).
         let (meaning, regions) = head_record::encode_with_digests_into(head, store.tys.view(), &origin, enc_scratch, &mut out).map_err(rec)?;
@@ -647,8 +701,9 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
         let regions = match recorded {
             RecordedRegions::Refused(_) => {
                 let mut input = [0u8; 32 + RECORDED];
-                input[..32].copy_from_slice(&regions.0);
-                input[32..].copy_from_slice(&recorded.bytes());
+                for (byte, value) in input.iter_mut().zip(regions.0.iter().chain(recorded.bytes().iter())) {
+                    *byte = *value;
+                }
                 ContentId::of("blaze-ladder frozen head refused regions 2", &input)
             }
             RecordedRegions::None | RecordedRegions::Laid => regions,
@@ -656,16 +711,19 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
         if let (Plant::JobLocalId, HeadRef::Fn { head, .. }) = (plant, head) {
             out.extend_from_slice(&head.output.0.to_le_bytes());
         }
-        let len = u32::try_from(out.len() - payload).map_err(|_| FreezeError::TooBig { want, what: "the records" })? - offset;
+        let len = u32::try_from(out.len() - payload).map_err(|_| FreezeError::failed(FreezeFailure::TooBig { want, what: "the records" }))? - offset;
         let start = HEADER + i * ENTRY;
-        let entry = &mut out[start..start + ENTRY];
-        entry[..AT_BYTES].copy_from_slice(&at_bytes(at));
-        entry[AT_BYTES..AT_BYTES + 32].copy_from_slice(&meaning.0);
-        entry[AT_BYTES + 32..AT_BYTES + 64].copy_from_slice(&regions.0);
-        let tail = &mut entry[AT_BYTES + 64..];
-        tail[..4].copy_from_slice(&offset.to_le_bytes());
-        tail[4..8].copy_from_slice(&len.to_le_bytes());
-        tail[8..].copy_from_slice(&recorded.bytes());
+        let mut at_byte = start;
+        for part in [
+            at_bytes(at).as_slice(), &meaning.0, &regions.0, &offset.to_le_bytes(),
+            &len.to_le_bytes(), &recorded.bytes(),
+        ] {
+            let end = at_byte + part.len();
+            out.get_mut(at_byte..end)
+                .ok_or_else(|| FreezeError::failed(FreezeFailure::TooBig { want, what: "the directory" }))?
+                .copy_from_slice(part);
+            at_byte = end;
+        }
     }
     Ok(out)
 }
@@ -717,13 +775,13 @@ pub fn freeze<'n, 'a, N: NamesSource<'n>>(
 ) -> Result<Frozen<'a>, FreezeError> {
     let cell = cell_of(names, want)?;
     if cell != want {
-        return Err(FreezeError::NotACell { want, cell });
+        return Err(FreezeError::failed(FreezeFailure::NotACell { want, cell }));
     }
     let mut store = Store::new(sized, frame, scratch);
     store.pointers = pointers;
     let mut keys = Keys::new_in(scratch);
     let mut needed = Covariant::new(CapVec::new(), alloc);
-    store.ensure_noting(names, &mut keys, want, &mut |w| with alloc = alloc { needed.push(w); }).map_err(|error| FreezeError::Head { want, error })?;
+    store.ensure_noting(names, &mut keys, want, &mut |w| with alloc = alloc { needed.push(w); }).map_err(|error| FreezeError::failed(FreezeFailure::Head { want, error }))?;
     finish(names, &keys, &mut store, want, &needed, alloc)
 }
 
@@ -767,7 +825,7 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
 ) -> Result<Frozen<'a>, FreezeError> {
     let cell = cell_of(names, want)?;
     if cell != want {
-        return Err(FreezeError::NotACell { want, cell });
+        return Err(FreezeError::failed(FreezeFailure::NotACell { want, cell }));
     }
     // Boxed, made in a frame of its own: this frame stays on the stack under every head the
     // freeze makes (blaze-int notes t29 overflow-bt4.txt: 62,096 bytes, a debug frame giving
@@ -781,7 +839,7 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
     for _ in 0..=MOST_FREEZE_CONSTS {
         let c = match ensure_in(names, want, want, source, &mut *store, &mut keys, needed, scratch) {
             Ok(()) => {
-                let mut frozen = finish(names, &keys, &mut *store, want, &needed[..], alloc)?;
+                let mut frozen = finish(names, &keys, &mut *store, want, needed.as_slice(), alloc)?;
                 frozen.lowered = frozen.lowered.saturating_sub(by_eval);
                 frozen.eval_lowered = by_eval;
                 return Ok(frozen);
@@ -791,7 +849,7 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
         };
         let fresh = with alloc = alloc { asked.insert(c) };
         if !fresh {
-            return Err(FreezeError::Const { want, c, error: ConstRefused::NotFiled });
+            return Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::NotFiled }));
         }
         if asked.len() > MOST_FREEZE_CONSTS {
             break;
@@ -804,20 +862,20 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
         if names.seeded_text_of(c).is_some() && !store.made(Want::Fn(c)) {
             // Its key's origin, which the evaluator lowers its body by (keys.rs `library_in`;
             // `Front2::new` files every item's in a body's keys, a freeze's start empty).
-            keys.item(c).map_err(|clash| FreezeError::Head { want, error: HeadError::Key(clash) })?;
+            keys.item(c).map_err(|clash| FreezeError::failed(FreezeFailure::Head { want, error: HeadError::key(clash) }))?;
             match ensure_in(names, want, Want::Fn(c), source, &mut *store, &mut keys, needed, scratch) {
                 Ok(()) => {}
                 Err(Need::Fail(e)) => return Err(e),
-                Err(Need::Const(of)) => return Err(FreezeError::Const { want, c, error: ConstRefused::TypeNeedsConst { of } }),
+                Err(Need::Const(of)) => return Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::TypeNeedsConst { of } })),
             }
         }
         eval_const_into(names, want, c, source, &mut *store, &mut keys, &mut by_eval, scratch)?;
     }
     let c = last_const;
-    Err(FreezeError::Const { want, c, error: ConstRefused::TooMany { most: MOST_FREEZE_CONSTS } })
+    Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::TooMany { most: MOST_FREEZE_CONSTS } }))
 }
 
-/// One in-progress cell freeze parked on [`SeededHeads::making_frames`] across `Unfrozen` pauses:
+/// One in-progress cell freeze parked on [`SeededHeads::making`] across `Unfrozen` pauses:
 /// keeps the populated `Store`, `Keys`, `HeadFrame` stack (with lowered `FrameLowering`s), and
 /// constant-evaluation progress intact so resuming after a dependency freezes does zero redundant
 /// store creation, re-import, or re-lowering.
@@ -836,36 +894,19 @@ struct MakingFrame<'n, 'a> {
     last_const: LibKey,
 }
 
-/// Pooled empty buffers from a finished [`MakingFrame`] kept in [`SeededHeads::free_stores`] so
-/// repeated per-cell freezes reuse warm `Store`, `Keys`, and vector capacities with zero realloc.
-struct PooledFrame<'n, 'a> {
-    store: blaze_own::Box<Store<'n>, Alloc<'static>>,
-    keys: Keys,
-    stack: Covariant<'static, CapVec<HeadFrame<'n>>>,
-    const_stack: Covariant<'static, CapVec<HeadFrame<'n>>>,
-    asked: Covariant<'a, CapSet<LibKey>>,
-    noted: Covariant<'a, CapVec<Want>>,
+type ActiveFrame<'n, 'a> = blaze_own::Box<MakingFrame<'n, 'a>, Alloc<'a>>;
+
+// Keep the driver buffers at stable addresses. An attempt may recursively ask the
+// same source for a dependency, so it takes ownership while lending them to the step.
+struct DriveScratch<'n, 'a> {
+    encode: head_record::EncodeScratch<'a>,
+    imports: FrozenImportCacheIn<'n, 'a>,
 }
 
-impl<'n, 'a> MakingFrame<'n, 'a> {
-    fn from_pooled(want: Want, mut pooled: PooledFrame<'n, 'a>) -> MakingFrame<'n, 'a> {
-        pooled.stack.push(HeadFrame::new(want));
-        MakingFrame {
-            used_open_head: false,
-            want,
-            store: pooled.store,
-            keys: pooled.keys,
-            stack: pooled.stack,
-            const_stack: pooled.const_stack,
-            in_const: None,
-            pending_seed: None,
-            asked: pooled.asked,
-            by_eval: 0,
-            noted: pooled.noted,
-            last_const: want.key(),
-        }
-    }
-}
+type ScratchBox<'n, 'a> = blaze_own::Box<DriveScratch<'n, 'a>, Alloc<'a>>;
+
+const _: () = assert!(core::mem::size_of::<Option<ActiveFrame<'static, 'static>>>() <= 32);
+const _: () = assert!(core::mem::size_of::<Option<ScratchBox<'static, 'static>>>() <= 32);
 
 /// Resumable step of [`freeze_noting`] operating on a parked [`MakingFrame`].
 fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
@@ -893,7 +934,7 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
                 frame.const_stack.clear();
             }
             Err(Need::Fail(e)) => return Err(e),
-            Err(Need::Const(of)) => return Err(FreezeError::Const { want, c, error: ConstRefused::TypeNeedsConst { of } }),
+            Err(Need::Const(of)) => return Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::TypeNeedsConst { of } })),
         }
         eval_const_into(names, want, c, source, &mut *frame.store, &mut frame.keys, &mut frame.by_eval, scratch)?;
     }
@@ -903,7 +944,7 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
         }
         let c = match ensure_in_stack(names, want, source, &mut *frame.store, &mut frame.keys, &mut frame.stack, &mut frame.noted, &mut frame.pending_seed, import_cache, record_owner_members, scratch) {
             Ok(()) => {
-                let mut frozen = finish_with_scratch(names, &frame.keys, &mut *frame.store, want, &frame.noted[..], alloc, enc_scratch)?;
+                let mut frozen = finish_with_scratch(names, &frame.keys, &mut *frame.store, want, frame.noted.as_slice(), alloc, enc_scratch)?;
                 frozen.lowered = frozen.lowered.saturating_sub(frame.by_eval);
                 frozen.eval_lowered = frame.by_eval;
                 return Ok(frozen);
@@ -913,14 +954,14 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
         };
         let fresh = with alloc = alloc { frame.asked.insert(c) };
         if !fresh {
-            return Err(FreezeError::Const { want, c, error: ConstRefused::NotFiled });
+            return Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::NotFiled }));
         }
         if frame.asked.len() > MOST_FREEZE_CONSTS {
             break;
         }
         frame.last_const = c;
         if names.seeded_text_of(c).is_some() && !frame.store.made(Want::Fn(c)) {
-            frame.keys.item(c).map_err(|clash| FreezeError::Head { want, error: HeadError::Key(clash) })?;
+            frame.keys.item(c).map_err(|clash| FreezeError::failed(FreezeFailure::Head { want, error: HeadError::key(clash) }))?;
             frame.in_const = Some(c);
             frame.const_stack.clear();
             with alloc = scratch { frame.const_stack.push(HeadFrame::new(Want::Fn(c))); }
@@ -930,13 +971,13 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
                     frame.const_stack.clear();
                 }
                 Err(Need::Fail(e)) => return Err(e),
-                Err(Need::Const(of)) => return Err(FreezeError::Const { want, c, error: ConstRefused::TypeNeedsConst { of } }),
+                Err(Need::Const(of)) => return Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::TypeNeedsConst { of } })),
             }
         }
         eval_const_into(names, want, c, source, &mut *frame.store, &mut frame.keys, &mut frame.by_eval, scratch)?;
     }
     let c = frame.last_const;
-    Err(FreezeError::Const { want, c, error: ConstRefused::TooMany { most: MOST_FREEZE_CONSTS } })
+    Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::TooMany { most: MOST_FREEZE_CONSTS } }))
 }
 
 /// Preserve lower_at's edition and cfg reads for each owner, including
@@ -959,18 +1000,23 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
     // A batch may also file siblings or report an infrastructure failure.
     // Leave those transactions intact. Only a standalone ask is independent.
     if store.maps.const_proofs.is_none() && store.maps.qpaths.borrow().is_empty() && store.maps.inherents.borrow().is_empty() {
-        if let [ask] = store.maps.anon_asked.get_mut().as_slice()
-            && ask.need == c && ask.body.is_none() && ask.self_ty.is_none()
-            && let Some(bits) = source.primitive(ask)
+        let primitive = match store.maps.anon_asked.get_mut().as_slice() {
+            [ask] if ask.need == c && ask.body.is_none() && ask.self_ty.is_none() => source.primitive(ask)
                 .or_else(|| crate::front2::consts::literal_cast(names, ask))
-            && has_const_context(names, ask.module)
-        {
-            let ty = ask.ty;
+                .filter(|_| has_const_context(names, ask.module))
+                .map(|bits| (ask.ty, bits)),
+            [] | [_] | [_, _, ..] => None,
+        };
+        if let Some((ty, bits)) = primitive {
             // Preserve the synthetic item's origin, hygiene checks and key
             // collision diagnostics, just as check::eval_len_inner does.
             match crate::front2::anon::file_asked(store, keys) {
                 Ok(_) => file_primitive(store, c, ty, bits),
                 Err(error) => {
+                    if let Some(source) = error.row_error() {
+                        let error = crate::front2::heads::HeadError::rows(want, source);
+                        return Err(FreezeError::failed(FreezeFailure::Head { want, error }));
+                    }
                     let why = format!("constant {:?}: {error}", checker_of(c));
                     store.maps.anon_failed.insert(c, why.into_boxed_str());
                 }
@@ -989,18 +1035,20 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
         Ok(()) => Ok(()),
         Err(ConstRefused::Eval(e)) if e.infra_head_error().is_some() => {
             if let Some(head_err) = e.infra_head_error() {
-                Err(FreezeError::Head { want, error: head_err })
+                Err(FreezeError::failed(FreezeFailure::Head { want, error: head_err }))
             } else {
-                Err(FreezeError::Const { want, c, error: ConstRefused::Eval(e) })
+                Err(FreezeError::failed(FreezeFailure::Const { want, c, error: ConstRefused::Eval(e) }))
             }
         }
         Err(error) if matches!(want, Want::Members(_)) => {
             let mut s = blaze_own::String::new_in(scratch);
-            core::fmt::Write::write_fmt(&mut s, format_args!("{error}")).expect("formatting a constant refusal into a string");
+            if core::fmt::Write::write_fmt(&mut s, format_args!("{error}")).is_err() {
+                return Err(FreezeError::failed(FreezeFailure::Const { want, c, error }));
+            }
             store.maps.anon_failed.insert(c, Box::from(s.as_str()));
             Ok(())
         }
-        Err(error) => Err(FreezeError::Const { want, c, error }),
+        Err(error) => Err(FreezeError::failed(FreezeFailure::Const { want, c, error })),
     }
 }
 
@@ -1040,8 +1088,10 @@ fn ensure_in_stack<'n, 'a, N: NamesSource<'n>, H: HeadSource>(
     match (made, failed) {
         (Ok(()), _) => Ok(()),
         (Err(HeadError::Seed { .. }), Some(e)) => Err(Need::Fail(e)),
-        (Err(HeadError::Item(_, Why::NeedConst(c, _))), _) => Err(Need::Const(c)),
-        (Err(error), _) => Err(Need::Fail(FreezeError::Head { want: own, error })),
+        (Err(error), _) => match error.need_const() {
+            Some(c) => Err(Need::Const(c)),
+            None => Err(Need::Fail(FreezeError::failed(FreezeFailure::Head { want: own, error }))),
+        },
     }
 }
 
@@ -1084,8 +1134,10 @@ fn ensure_in<'n, 'a, N: NamesSource<'n>, H: HeadSource>(
     match (made, failed) {
         (Ok(()), _) => Ok(()),
         (Err(HeadError::Seed { .. }), Some(e)) => Err(Need::Fail(e)),
-        (Err(HeadError::Item(_, Why::NeedConst(c, _))), _) => Err(Need::Const(c)),
-        (Err(error), _) => Err(Need::Fail(FreezeError::Head { want: own, error })),
+        (Err(error), _) => match error.need_const() {
+            Some(c) => Err(Need::Const(c)),
+            None => Err(Need::Fail(FreezeError::failed(FreezeFailure::Head { want: own, error }))),
+        },
     }
 }
 
@@ -1195,11 +1247,9 @@ pub trait VerifiedTextCache: Sync {
 fn text_edge_fingerprint(bytes: &[u8]) -> u64 {
     let mut buf = [0u8; 8];
     let n = bytes.len();
-    if n >= 4 {
-        buf[..4].copy_from_slice(&bytes[..4]);
-        buf[4..].copy_from_slice(&bytes[n - 4..]);
-    } else if n > 0 {
-        buf[..n].copy_from_slice(bytes);
+    let tail = bytes.iter().skip(n.checked_sub(4).unwrap_or(n));
+    for (byte, value) in buf.iter_mut().zip(bytes.iter().take(4).chain(tail)) {
+        *byte = *value;
     }
     u64::from_le_bytes(buf)
 }
@@ -1213,7 +1263,7 @@ struct FrozenImportCacheIn<'n, 'a> {
     // Kept on `#[may_dangle]` `Map`/`Vec` so `FrozenImportCache<'n>` can be borrowed for `'n`
     // inside `BodyFrame<'n>::heads` (`&'n dyn HeadSeed<'n>`) without dropck requiring `'n` to
     // strictly outlive the cache (`MemberText<'n>` is `Copy`).
-    members: core::cell::RefCell<blaze_hash::Map<(ImportScope, (u8, LibKey, ItemKey)), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
+    members: core::cell::RefCell<blaze_hash::Map<(ImportScope, (u8, LibKey, ItemKey)), OwnedVec<'a, MemberText<'n>>, blaze_hash::FixedState, Alloc<'a>>>,
     verified: core::cell::RefCell<blaze_hash::Map<VerifiedTextKey, &'n str, blaze_hash::FixedState, Alloc<'a>>>,
     /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
     /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
@@ -1293,6 +1343,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         names: N,
         cell: Want,
         owner: Option<Want>,
+        imports: Option<&FrozenImportPlans>,
         f: impl FnOnce(&[MemberText<'n>]) -> R,
     ) -> R {
         if !has_member_list(names, cell) {
@@ -1306,7 +1357,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
             }
             return f(list.as_slice());
         }
-        let mut list = container_members(names, cell, self.alloc);
+        let mut list = container_members(names, cell, self.alloc, imports);
         list.sort_unstable_by_key(|m| (m.key, m.kind != MemberKind::Type));
         let result = f(list.as_slice());
         self.members.borrow_mut().insert(key, list);
@@ -1384,7 +1435,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     let mut refused_regions = Covariant::new(CapVec::new(), scratch);
     let origin = |key| opaque_origin(names, src_keys, src, key);
     for at in head_ats.iter().copied() {
-        let rec = |error| FreezeError::Record { want: cell, at, error };
+        let rec = |error| FreezeError::failed(FreezeFailure::Record { want: cell, at, error });
         let head_ref = head_record::from_store(src, at).map_err(rec)?;
         if let RecordedRegions::Refused(kind) = RecordedRegions::of(src, at, head_ref) {
             with alloc = scratch { refused_regions.push((at, kind)); }
@@ -1404,36 +1455,36 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
             },
         )
         .map_err(rec)?;
-        if let (HeadAt::Opaque(k), Head::Opaque { key, fn_, index, .. }) = (at, &*decoded)
-            && k == *key
-        {
-            with alloc = scratch { origins.push((*key, head_record::OpaqueOrigin { want: cell, owner: *fn_, index: *index })); }
+        if let (HeadAt::Opaque(k), Head::Opaque { key, fn_, index, .. }) = (at, &*decoded) {
+            if k == *key {
+                with alloc = scratch { origins.push((*key, head_record::OpaqueOrigin { want: cell, owner: *fn_, index: *index })); }
+            }
         }
         with alloc = scratch { heads.push((at, decoded)); }
     }
-    let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
+    let clash = |error| FreezeError::failed(FreezeFailure::Head { want: cell, error: HeadError::key(error) });
     for &(key, orig) in origins.iter() {
         if !dst.opaques.contains_key(&key) {
             dst_keys.item(orig.want.key()).map_err(clash)?;
             if let Some(Origin::Member { container, kind, name }) = src_keys.origin(orig.owner) {
                 dst_keys.member(*container, *kind, name.as_ref()).map_err(clash)?;
             }
-            dst.opaques.insert(key, (orig.owner, orig.index));
+            dst.opaques.insert(key, (orig.owner, orig.index)).map_err(|error| FreezeError::rows(cell, error))?;
         }
     }
     let needs_members = matches!(cell, Want::MemberFn(..))
         || heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
     let plan = ImportPlan::new(cell, &heads, None, scratch, scratch).map_err(|error| error.at(cell))?;
     if needs_members {
-        cache.0.with_members(names, cell, None, |members| plan.file_keys(cell, members, dst_keys))?;
+        cache.0.with_members(names, cell, None, None, |members| plan.file_keys(cell, members, dst_keys))?;
     } else {
         plan.file_keys(cell, &[], dst_keys)?;
     }
     file_named_items(cell, dst, dst_keys, &plan.items, tys_before, &mut |first| cache.0.key_beginning(names, None, first))?;
     dst.file_heads(cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
-        .map_err(|error| FreezeError::Head { want: cell, error })?;
+        .map_err(|error| FreezeError::failed(FreezeFailure::Head { want: cell, error }))?;
     for &(at, kind) in refused_regions.iter() {
-        dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name());
+        dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name()).map_err(|error| FreezeError::rows(cell, error))?;
     }
     Ok(())
 }
@@ -1442,9 +1493,9 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
 /// can only file it or report a typed error. The expected cell is checked before filing keys.
 pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenHead<'_>, store: &Store<'n>, keys: &Keys, scratch: Alloc<'static>) -> Result<(), FreezeError> {
     if frozen.want() != cell {
-        return Err(FreezeError::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } });
+        return Err(FreezeError::failed(FreezeFailure::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } }));
     }
-    let members = if has_member_list(names, cell) { container_members(names, cell, scratch) } else { blaze_own::Vec::new_in(scratch) };
+    let members = if has_member_list(names, cell) { container_members(names, cell, scratch, frozen.imports) } else { OwnedVec::new_in(scratch) };
     let mut text_of = |at: HeadAt| fn_text(names, cell, &members, at);
     // Where the store's type table stands before the import: the nodes past it are this
     // record's ([`file_named_items`]).
@@ -1454,9 +1505,9 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
         // A record of another form (an old home): its regions read as `RecordForm` while the
         // error goes up, reported, and the cell is made again from text. Never migrated.
         Err(e) => {
-            if let FreezeError::Record { at, error, .. } = &e {
+            if let Some(FreezeFailure::Record { at, error, .. }) = e.failure() {
                 if let Some(found) = head_record::form_of(error) {
-                    store.regions.file_form(head_record::regions_key(*at), found);
+                    store.regions.file_form(head_record::regions_key(*at), found).map_err(|error| FreezeError::rows(cell, error))?;
                 }
             }
             return Err(e);
@@ -1490,9 +1541,9 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
     scratch: Alloc<'static>,
 ) -> Result<(), FreezeError> {
     if frozen.want() != cell {
-        return Err(FreezeError::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } });
+        return Err(FreezeError::failed(FreezeFailure::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } }));
     }
-    cache.with_members(names, cell, owner, |members| {
+    cache.with_members(names, cell, owner, frozen.imports, |members| {
         let mut text_of = |at: HeadAt| fn_text_sorted(names, cell, members, at);
         let mut verify = |key, want_len, text_prefix, want, text| cache.verify_text(key, want_len, text_prefix, want, text);
         let tys_before = store.tys.view().len_now();
@@ -1508,9 +1559,9 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
         ) {
             Ok(heads) => heads,
             Err(e) => {
-                if let FreezeError::Record { at, error, .. } = &e {
+                if let Some(FreezeFailure::Record { at, error, .. }) = e.failure() {
                     if let Some(found) = head_record::form_of(error) {
-                        store.regions.file_form(head_record::regions_key(*at), found);
+                        store.regions.file_form(head_record::regions_key(*at), found).map_err(|error| FreezeError::rows(cell, error))?;
                     }
                 }
                 return Err(e);
@@ -1556,11 +1607,11 @@ fn file_frozen_finish<'n>(
         file_named_items(cell, store, keys, &local.items, tys_before, lookup_beginning)?;
         local.refused.as_slice()
     };
-    store.file_heads(cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h)))).map_err(|error| FreezeError::Head { want: cell, error })?;
+    store.file_heads(cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h)))).map_err(|error| FreezeError::failed(FreezeFailure::Head { want: cell, error }))?;
     // The same step files each soft refusal into the store's regions: a reader is told its
     // kind by name, as in the store that made it, never `NoHead`.
     for &(key, kind) in refused {
-        store.regions.file_unlaid(key, kind, kind.name());
+        store.regions.file_unlaid(key, kind, kind.name()).map_err(|error| FreezeError::rows(cell, error))?;
     }
     Ok(())
 }
@@ -1586,18 +1637,21 @@ fn has_member_list<'n, N: NamesSource<'n>>(names: N, cell: Want) -> bool {
 
 /// The members of a trait or impl identified by [`has_member_list`], filtered to
 /// only the members and texts needed by [`fn_text`] and [`ImportPlan::file_keys`].
-fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
-    let mut out = blaze_own::Vec::new_in(alloc);
+fn container_members<'n, 'a, N: NamesSource<'n>>(
+    names: N, cell: Want, alloc: Alloc<'a>, imports: Option<&FrozenImportPlans>,
+) -> OwnedVec<'a, MemberText<'n>> {
+    let mut out = OwnedVec::new_in(alloc);
     let container = checker_of(cell.key());
+    let key_of = |kind, name: &str| match imports {
+        Some(plans) => plans.member_key(container, kind, name),
+        None => member_key_of(container, kind, name),
+    };
     match cell {
         Want::MemberFn(_, target_fn) => {
             names.each_member_matching(
                 cell.key(),
                 &mut |kind, name| {
-                    if kind == ItemKind::Function
-                        && let Some(n) = name
-                        && member_key_of(container, MemberKind::Fn, n) == target_fn
-                    {
+                    if kind == ItemKind::Function && name.is_some_and(|n| key_of(MemberKind::Fn, n) == target_fn) {
                         MemberWant::WithText
                     } else {
                         MemberWant::Skip
@@ -1605,69 +1659,34 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Al
                 },
                 &mut |m| {
                     let Some(name) = m.name else { return };
-                    out.push(MemberText { key: target_fn, kind: MemberKind::Fn, name, text: m.text });
+                    out.push_in(MemberText { key: target_fn, kind: MemberKind::Fn, name, text: m.text });
                 },
             );
         }
-        Want::Impl(_) => {
+        Want::Impl(_) | Want::Head(_) | Want::Members(_) => {
+            let is_impl = matches!(cell, Want::Impl(_));
+            let signatures = matches!(cell, Want::Members(_));
             names.each_member_matching(
                 cell.key(),
-                &mut |kind, name| match (kind, name) {
-                    (ItemKind::Const, Some(_)) => MemberWant::WithText,
-                    (ItemKind::Function, Some(_)) => MemberWant::NameOnly,
-                    _ => MemberWant::Skip,
+                &mut |kind, name| {
+                    if name.is_none() {
+                        return MemberWant::Skip;
+                    }
+                    match member_kind(kind) {
+                        Some(MemberKind::Const) if is_impl || signatures => MemberWant::WithText,
+                        Some(MemberKind::Fn) if signatures => MemberWant::WithText,
+                        Some(MemberKind::Type) if is_impl => MemberWant::Skip,
+                        Some(MemberKind::Fn | MemberKind::Const | MemberKind::Type) => MemberWant::NameOnly,
+                        Some(MemberKind::Ctor | MemberKind::Anon) | None => MemberWant::Skip,
+                    }
                 },
                 &mut |m| {
-                    let kind = match m.kind {
-                        ItemKind::Function => MemberKind::Fn,
-                        ItemKind::Const => MemberKind::Const,
-                        _ => return,
-                    };
-                    let Some(name) = m.name else { return };
-                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
+                    let (Some(kind), Some(name)) = (member_kind(m.kind), m.name) else { return };
+                    out.push_in(MemberText { key: key_of(kind, name), kind, name, text: m.text });
                 },
             );
         }
-        Want::Head(lib) => {
-            names.each_member_matching(
-                lib,
-                &mut |kind, name| match (kind, name) {
-                    (ItemKind::Function | ItemKind::Const | ItemKind::TypeAlias, Some(_)) => MemberWant::NameOnly,
-                    _ => MemberWant::Skip,
-                },
-                &mut |m| {
-                    let kind = match m.kind {
-                        ItemKind::Function => MemberKind::Fn,
-                        ItemKind::Const => MemberKind::Const,
-                        ItemKind::TypeAlias => MemberKind::Type,
-                        _ => return,
-                    };
-                    let Some(name) = m.name else { return };
-                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
-                },
-            );
-        }
-        Want::Members(_) => {
-            names.each_member_matching(
-                cell.key(),
-                &mut |kind, name| match (kind, name) {
-                    (ItemKind::Function | ItemKind::Const, Some(_)) => MemberWant::WithText,
-                    (ItemKind::TypeAlias, Some(_)) => MemberWant::NameOnly,
-                    _ => MemberWant::Skip,
-                },
-                &mut |m| {
-                    let kind = match m.kind {
-                        ItemKind::Function => MemberKind::Fn,
-                        ItemKind::Const => MemberKind::Const,
-                        ItemKind::TypeAlias => MemberKind::Type,
-                        _ => return,
-                    };
-                    let Some(name) = m.name else { return };
-                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
-                },
-            );
-        }
-        Want::Adt(_) | Want::Fn(_) => unreachable!("only a trait or impl has a member list"),
+        Want::Adt(_) | Want::Fn(_) => {}
     }
     out
 }
@@ -1710,9 +1729,24 @@ pub(crate) fn member_definition<'n, N: NamesSource<'n>>(names: N, keys: &Keys, i
     head.text
 }
 
+// Share only the pure key derivation. Each names view still chooses its own
+// members and text, including cfg alternatives and recorded reads.
+#[derive(PartialEq, Eq, Hash)]
+struct MemberIdentity<S>(ItemKey, MemberKind, S);
+
+type OwnedMember = MemberIdentity<blaze_own::String<SharedAlloc<'static>>>;
+
+impl blaze_hash::Equivalent<OwnedMember> for MemberIdentity<&str> {
+    fn equivalent(&self, other: &OwnedMember) -> bool {
+        self.0 == other.0 && self.1 == other.1 && self.2 == other.2.as_str()
+    }
+}
+
 /// One table per immutable request. A Want identifies a frozen cell, not a source
 /// file. No plan borrows a worker's records, arena, type table or read recorder.
 pub struct FrozenImportPlans {
+    _expansions: blaze_scope::expansions::verification::Request,
+    member_keys: blaze_core::SharedMap<OwnedMember, std::sync::OnceLock<ItemKey>, SharedAlloc<'static>>,
     entries: blaze_core::SharedMap<Want, std::sync::OnceLock<Result<ImportPlan<SharedAlloc<'static>>, PlanError>>, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
     #[cfg(test)]
@@ -1720,8 +1754,18 @@ pub struct FrozenImportPlans {
 }
 
 impl FrozenImportPlans {
+    fn member_key(&self, container: ItemKey, kind: MemberKind, name: &str) -> ItemKey {
+        let keys = self.member_keys.pin();
+        let slot = keys.get_or_insert_with(&MemberIdentity(container, kind, name), |id| {
+            (MemberIdentity(id.0, id.1, blaze_own::String::from_str_in(id.2, self.alloc)), std::sync::OnceLock::new())
+        });
+        *slot.get_or_init(|| member_key_of(container, kind, name))
+    }
+
     pub fn new(alloc: SharedAlloc<'static>) -> Self {
         Self {
+            _expansions: blaze_scope::expansions::verification::Request::new(alloc),
+            member_keys: blaze_core::SharedMap::new_in("ladder.frozen member keys", alloc),
             entries: blaze_core::SharedMap::new_in("ladder.frozen import plans", alloc),
             alloc,
             #[cfg(test)]
@@ -1744,18 +1788,18 @@ struct PlanError {
 
 impl PlanError {
     fn at(self, want: Want) -> FreezeError {
-        FreezeError::Record { want, at: self.at, error: HeadRecordError::Shape { what: self.what } }
+        FreezeError::failed(FreezeFailure::Record { want, at: self.at, error: HeadRecordError::Shape { what: self.what } })
     }
 }
 
 /// Only the frozen head determines these operations. In particular we cache a
 /// prefix *question*, never an answer from the first reader's scope.
-struct ImportPlan<A: core::alloc::Allocator> {
-    members: blaze_own::Vec<(MemberKind, ItemKey), A>,
-    items: blaze_own::Vec<NamedItem, A>,
-    ctor: bool,
-    defaults: blaze_own::Vec<blaze_own::String<A>, A>,
-    refused: blaze_own::Vec<(ItemKey, head_record::Unlaid), A>,
+struct ImportPlan<A: core::alloc::Allocator + Copy> {
+    members: SharedVec<(MemberKind, ItemKey), A>,
+    items: SharedVec<NamedItem, A>,
+    ctor: Option<ItemKey>,
+    defaults: SharedVec<(ItemKey, blaze_own::String<A>), A>,
+    refused: SharedVec<(ItemKey, head_record::Unlaid), A>,
 }
 
 impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
@@ -1767,11 +1811,11 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         alloc: A,
     ) -> Result<Self, PlanError> {
         let mut plan = Self {
-            members: blaze_own::Vec::new_in(alloc),
-            items: blaze_own::Vec::new_in(alloc),
-            ctor: false,
-            defaults: blaze_own::Vec::new_in(alloc),
-            refused: blaze_own::Vec::new_in(alloc),
+            members: SharedVec::new_in(alloc),
+            items: SharedVec::new_in(alloc),
+            ctor: None,
+            defaults: SharedVec::new_in(alloc),
+            refused: SharedVec::new_in(alloc),
         };
         if let Some(frozen) = frozen {
             for ((at, head), e) in heads.iter().zip(frozen.heads()) {
@@ -1780,7 +1824,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                     RecordedRegions::None => !h.holds_regions(),
                     RecordedRegions::Laid => h.regions().is_some(),
                     RecordedRegions::Refused(kind) => {
-                        plan.refused.push((head_record::regions_key(e.at), kind));
+                        plan.refused.push_in((head_record::regions_key(e.at), kind));
                         h.holds_regions() && h.regions().is_none()
                     }
                 };
@@ -1792,21 +1836,21 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         for (at, head) in heads {
             match &**head {
                 Head::Impl { head, preds, .. } => {
-                    plan.members.extend(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
-                    plan.members.extend(head.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
+                    plan.members.extend_in(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
+                    plan.members.extend_in(head.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
                     if let Some(t) = head.trait_ {
-                        plan.items.push(NamedItem::Beginning(t));
+                        plan.items.push_in(NamedItem::Beginning(t));
                     }
                     if let Some(p) = preds {
                         plan.clauses(&p.clauses);
                     }
                 }
                 Head::Trait { head, extra, supers, preds, assoc_side, .. } => {
-                    plan.members.extend(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
-                    plan.items.extend(supers.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
+                    plan.members.extend_in(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
+                    plan.items.extend_in(supers.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
                     if let Some(x) = extra {
-                        plan.members.extend(x.assoc.iter().map(|a| (MemberKind::Type, a.item)));
-                        plan.members.extend(x.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
+                        plan.members.extend_in(x.assoc.iter().map(|a| (MemberKind::Type, a.item)));
+                        plan.members.extend_in(x.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
                         plan.clauses(&x.supertraits);
                     }
                     if let Some(p) = preds {
@@ -1820,9 +1864,9 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                 }
                 Head::Adt { row, preds, field_defaults, .. } => {
                     if row.kind == blaze_typeck::AdtKind::Enum {
-                        plan.items.extend(row.variants.iter().map(|v| NamedItem::Beginning(v.key)));
+                        plan.items.extend_in(row.variants.iter().map(|v| NamedItem::Beginning(v.key)));
                     } else {
-                        plan.ctor = true;
+                        plan.ctor = Some(member_key_of(checker_of(cell.key()), MemberKind::Ctor, ""));
                     }
                     field_defaults_for_plan(*at, checker_of(cell.key()), row, field_defaults, heads, scratch, &mut plan.defaults, alloc)?;
                     if let Some(p) = preds {
@@ -1835,13 +1879,13 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                     }
                 }
                 Head::TraitAlias { head, .. } => {
-                    plan.items.extend(head.traits.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
+                    plan.items.extend_in(head.traits.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
                     plan.clauses(&head.clauses);
                 }
                 Head::Ctor { .. } | Head::Alias { .. } | Head::AliasRefused { .. } | Head::FnRefused { .. } => {}
             }
             if let (Want::MemberFn(..), HeadAt::Fn(k), Head::Fn { .. } | Head::FnRefused { .. }) = (cell, *at, &**head) {
-                plan.members.push((MemberKind::Fn, k));
+                plan.members.push_in((MemberKind::Fn, k));
             }
         }
         plan.members.sort_unstable();
@@ -1853,7 +1897,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         for c in clauses {
             match *c {
                 PClause::Trait { trait_, .. } | PClause::Projection { trait_, .. } | PClause::ForFields { trait_, .. } => {
-                    self.items.push(NamedItem::Beginning(trait_));
+                    self.items.push_in(NamedItem::Beginning(trait_));
                 }
                 PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => {}
             }
@@ -1862,18 +1906,20 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
 
     fn file_keys(&self, cell: Want, members: &[MemberText<'_>], keys: &Keys) -> Result<(), FreezeError> {
         let container = checker_of(cell.key());
-        let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
+        let clash = |error| FreezeError::failed(FreezeFailure::Head { want: cell, error: HeadError::key(error) });
         keys.item(cell.key()).map_err(clash)?;
-        if self.ctor {
-            keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
+        // Replay derived keys into every destination. Keys still checks the full
+        // origin, including when the destination already holds the checker key.
+        if let Some(ctor) = self.ctor {
+            keys.file_member(ctor, container, MemberKind::Ctor, "").map_err(clash)?;
         }
-        for name in self.defaults.iter() {
-            keys.member(container, MemberKind::Anon, name.as_str()).map_err(clash)?;
+        for (key, name) in self.defaults.iter() {
+            keys.file_member(*key, container, MemberKind::Anon, name.as_str()).map_err(clash)?;
         }
         // Retain the importing scope's order and names (including cfg selection).
         for m in members {
             if self.members.binary_search(&(m.kind, m.key)).is_ok() {
-                keys.member(container, m.kind, m.name).map_err(clash)?;
+                keys.file_member(m.key, container, m.kind, m.name).map_err(clash)?;
             }
         }
         Ok(())
@@ -1898,7 +1944,7 @@ fn file_named_items<'n>(
     from: usize,
     lookup_beginning: &mut dyn FnMut([u8; 16]) -> Option<LibKey>,
 ) -> Result<(), FreezeError> {
-    let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
+    let clash = |error| FreezeError::failed(FreezeFailure::Head { want: cell, error: HeadError::key(error) });
     let mut file_key = |k: ItemKey| -> Result<(), FreezeError> {
         // An origin is a memo of the answer, not evidence that this importer
         // read the prefix. In particular, a predicate's trait can already be
@@ -1918,8 +1964,7 @@ fn file_named_items<'n>(
     // PortableTys deduplicates against the receiving store. Only its own new
     // nodes require filing, independent of the first worker's type numbering.
     use blaze_typeck::PNode;
-    for i in from..view.len() {
-        let node = view.get(blaze_typeck::PTy(u32::try_from(i).expect("portable type index"))).expect("node in snapshot");
+    for node in view.nodes().skip(from) {
         let k = match *node {
             PNode::Adt(k, _)
             | PNode::FnDef(k, _)
@@ -1961,7 +2006,7 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
     field_defaults: &[Option<ItemKey>],
     heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
     scratch: Alloc<'static>,
-    defaults: &mut blaze_own::Vec<blaze_own::String<A>, A>,
+    defaults: &mut SharedVec<(ItemKey, blaze_own::String<A>), A>,
     alloc: A,
 ) -> Result<(), PlanError> {
     if field_defaults.is_empty() {
@@ -1983,10 +2028,15 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
             if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
                 return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
             }
-            defaults.push(blaze_own::String::from_str_in(name.as_str(), alloc));
+            defaults.push_in((dk, blaze_own::String::from_str_in(name.as_str(), alloc)));
         }
     }
     Ok(())
+}
+
+fn frozen_field<const N: usize>(bytes: &[u8], start: usize) -> Result<[u8; N], FrozenError> {
+    let short = FrozenError::Short { what: "a frozen head field" };
+    bytes.get(start..).and_then(|rest| rest.get(..N)).ok_or(short)?.try_into().map_err(|_| short)
 }
 
 /// A frozen head read in place: checked once ([`FrozenHead::read`]), then its heads borrowed.
@@ -1994,7 +2044,7 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
 pub struct FrozenHead<'b> {
     bytes: &'b [u8],
     want: Want,
-    count: u32,
+    count: usize,
     imports: Option<&'b FrozenImportPlans>,
 }
 
@@ -2023,29 +2073,26 @@ impl<'b> FrozenHead<'b> {
     /// `bytes` checked as a frozen head: its header, every entry's tag, and the records back
     /// to back to the end. Nothing is copied.
     pub fn read(bytes: &'b [u8]) -> Result<FrozenHead<'b>, FrozenError> {
-        let header: &[u8; HEADER] = bytes.get(..HEADER).and_then(|h| h.try_into().ok()).ok_or(FrozenError::Short { what: "the header" })?;
-        if header[..4] != MAGIC {
+        let header = bytes.get(..HEADER).ok_or(FrozenError::Short { what: "the header" })?;
+        if frozen_field::<4>(header, 0)? != MAGIC {
             return Err(FrozenError::NotThisRecord);
         }
-        let found = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let found = u32::from_le_bytes(frozen_field(header, 4)?);
         if found != VERSION {
             return Err(FrozenError::Version { found });
         }
-        let want_b: &[u8; WANT_BYTES] = header[8..8 + WANT_BYTES].try_into().map_err(|_| FrozenError::Short { what: "the want" })?;
-        let want = want_of(want_b)?;
-        let c = &header[8 + WANT_BYTES..];
-        let count = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        let dir_end = usize::try_from(count).ok().and_then(|n| n.checked_mul(ENTRY)).and_then(|n| n.checked_add(HEADER)).ok_or(FrozenError::Short { what: "the directory" })?;
+        let want = want_of(&frozen_field(header, 8)?)?;
+        let count = u32::from_le_bytes(frozen_field(header, 8 + WANT_BYTES)?);
+        let short = FrozenError::Short { what: "the directory" };
+        let n = usize::try_from(count).map_err(|_| short)?;
+        let dir_end = n.checked_mul(ENTRY).and_then(|n| n.checked_add(HEADER)).ok_or(short)?;
         if dir_end > bytes.len() {
             return Err(FrozenError::Short { what: "the directory" });
         }
-        let frozen = FrozenHead { bytes, want, count, imports: None };
+        let frozen = FrozenHead { bytes, want, count: n, imports: None };
         let mut next = 0u32;
-        for i in 0..count {
-            let (at_b, offset, len) = frozen.entry_raw(i);
-            at_of(at_b)?;
-            let state = frozen.state_raw(i);
-            RecordedRegions::of_bytes(state).ok_or(FrozenError::Byte { what: "a head's recorded regions (its kind byte, or the detail after it)", byte: state[0] })?;
+        for (i, index) in (0..count).zip(0..n) {
+            let (_, offset, len, _) = frozen.entry_raw(index)?;
             if offset != next {
                 return Err(FrozenError::Order { entry: i });
             }
@@ -2062,26 +2109,25 @@ impl<'b> FrozenHead<'b> {
     }
 
     /// Validate the tag and payload span without touching either digest.
-    fn entry_raw(&self, i: u32) -> (&[u8; AT_BYTES], u32, u32) {
-        let at = HEADER + i as usize * ENTRY;
-        let e = &self.bytes[at..at + ENTRY];
-        let tag = e[..AT_BYTES].try_into().expect("fixed-width head tag");
-        let o = &e[AT_BYTES + 64..];
-        (tag, u32::from_le_bytes([o[0], o[1], o[2], o[3]]), u32::from_le_bytes([o[4], o[5], o[6], o[7]]))
+    fn entry_raw(&self, i: usize) -> Result<(HeadAt, u32, u32, RecordedRegions), FrozenError> {
+        // The directory size was checked before iterating indices below count.
+        let start = HEADER + i * ENTRY;
+        let at = at_of(&frozen_field(self.bytes, start)?)?;
+        let tail = start + AT_BYTES + 64;
+        let offset = u32::from_le_bytes(frozen_field(self.bytes, tail)?);
+        let len = u32::from_le_bytes(frozen_field(self.bytes, tail + 4)?);
+        let state = frozen_field::<RECORDED>(self.bytes, tail + 8)?;
+        let [byte, ..] = state;
+        let recorded = RecordedRegions::of_bytes(state).ok_or(FrozenError::Byte {
+            what: "a head's recorded regions (its kind byte, or the detail after it)", byte,
+        })?;
+        Ok((at, offset, len, recorded))
     }
 
     /// Digest-only reads need neither the payload span nor the decoded tag.
-    fn entry_id(&self, i: u32, field: usize) -> ContentId {
-        let at = HEADER + i as usize * ENTRY + field;
-        ContentId(self.bytes[at..at + 32].try_into().expect("fixed-width head digest"))
-    }
-
-    /// Entry `i`'s [`RecordedRegions`] bytes (its last); `i` below the count.
-    fn state_raw(&self, i: u32) -> [u8; RECORDED] {
-        let at = HEADER + i as usize * ENTRY + ENTRY - RECORDED;
-        let mut b = [0u8; RECORDED];
-        b.copy_from_slice(&self.bytes[at..at + RECORDED]);
-        b
+    fn entry_id(&self, i: usize, field: usize) -> Option<ContentId> {
+        let at = HEADER + i * ENTRY + field;
+        Some(ContentId(self.bytes.get(at..at + 32)?.try_into().ok()?))
     }
 
     /// Transfer the proof with an exact copy when the table outlives its producer.
@@ -2103,17 +2149,16 @@ impl<'b> FrozenHead<'b> {
 
     /// Its heads in order.
     pub fn heads(&self) -> impl Iterator<Item = FrozenEntry<'b>> + '_ {
-        let payload = HEADER + self.count as usize * ENTRY;
-        (0..self.count).map(move |i| {
-            let (at_b, offset, len) = self.entry_raw(i);
-            // Checked by `read`: the tag and the range.
-            let at = at_of(at_b).expect("verified frozen head tag");
-            let from = payload + offset as usize;
-            // Checked by `read` too.
-            let recorded = RecordedRegions::of_bytes(self.state_raw(i)).expect("verified frozen head regions");
-            let meaning = self.entry_id(i, AT_BYTES);
-            let regions = self.entry_id(i, AT_BYTES + 32);
-            FrozenEntry { at, meaning, regions, record: &self.bytes[from..from + len as usize], recorded }
+        let payload = HEADER + self.count * ENTRY;
+        // read verified every tag, span and digest width in these immutable bytes.
+        (0..self.count).map_while(move |i| {
+            let (at, offset, len, recorded) = self.entry_raw(i).ok()?;
+            let from = payload.checked_add(usize::try_from(offset).ok()?)?;
+            let end = from.checked_add(usize::try_from(len).ok()?)?;
+            let record = self.bytes.get(from..end)?;
+            let meaning = self.entry_id(i, AT_BYTES)?;
+            let regions = self.entry_id(i, AT_BYTES + 32)?;
+            Some(FrozenEntry { at, meaning, regions, record, recorded })
         })
     }
 
@@ -2121,14 +2166,14 @@ impl<'b> FrozenHead<'b> {
     /// as [`FrozenHead::meaning`]. A lifetime-only edit moves it and not `meaning`; the borrow
     /// verdict of a reader keys on it.
     pub fn regions(&self) -> ContentId {
-        digest_of_heads(self.count as usize, (0..self.count).map(|i| self.entry_id(i, AT_BYTES + 32)))
+        digest_of_heads(self.count, (0..self.count).map_while(|i| self.entry_id(i, AT_BYTES + 32)))
     }
 
     /// What the item's heads mean: their reader digests by the `Signature` out's formula
     /// (head_digest.rs `digest_of_heads`), so equal to `want_digest` of the same item made in
     /// any store. Its cell's digest: what a reader of the cell records.
     pub fn meaning(&self) -> ContentId {
-        digest_of_heads(self.count as usize, (0..self.count).map(|i| self.entry_id(i, AT_BYTES)))
+        digest_of_heads(self.count, (0..self.count).map_while(|i| self.entry_id(i, AT_BYTES)))
     }
 }
 
@@ -2150,9 +2195,10 @@ pub fn import<'n, 'a>(
     for e in frozen.heads() {
         let text = match e.at {
             HeadAt::Fn(_) => text_of(e.at),
-            _ => None,
+            HeadAt::Adt(_) | HeadAt::Ctor(_) | HeadAt::Trait(_) | HeadAt::Impl(_)
+            | HeadAt::Alias(_) | HeadAt::TraitAlias(_) | HeadAt::Opaque(_) => None,
         };
-        let head = head_record::decode(e.record, text, tys, alloc).map_err(|error| FreezeError::Record { want, at: e.at, error })?;
+        let head = head_record::decode(e.record, text, tys, alloc).map_err(|error| FreezeError::failed(FreezeFailure::Record { want, at: e.at, error }))?;
         with alloc = out { heads.push((e.at, head)); }
     }
     Ok(heads)
@@ -2246,7 +2292,7 @@ fn head_result<'a, H: HeadCells>(source: &mut H, want: Want, id: CellId, key: Ke
     let made = if has_text {
         head_task_made(source, want, id, alloc)
     } else {
-        Err(FreezeError::NoText { want })
+        Err(FreezeError::failed(FreezeFailure::NoText { want }))
     };
     match made {
         Ok((out, bytes, defines, reads)) => HeadDone { name: id.of, key, out, bytes, defines, reads, failed: None },
@@ -2298,14 +2344,14 @@ fn head_task_made<'a, H: HeadCells>(
 pub(super) struct OwnedHead<'a> {
     bytes: RecordBytes<'a>,
     want: Want,
-    count: u32,
+    count: usize,
 }
 
 impl<'a> OwnedHead<'a> {
     fn read(want: Want, bytes: RecordBytes<'a>) -> Result<Self, FreezeError> {
-        let frozen = FrozenHead::read(&bytes).map_err(|error| FreezeError::Read { want, error })?;
+        let frozen = FrozenHead::read(&bytes).map_err(|error| FreezeError::failed(FreezeFailure::Read { want, error }))?;
         if frozen.want != want {
-            return Err(FreezeError::Read { want, error: FrozenError::WrongCell { found: frozen.want } });
+            return Err(FreezeError::failed(FreezeFailure::Read { want, error: FrozenError::WrongCell { found: frozen.want } }));
         }
         let count = frozen.count;
         Ok(Self { bytes, want, count })
@@ -2331,7 +2377,7 @@ impl<'a> Kept<'a> {
                 self.cells.len() - 1
             }
         };
-        Ok(self.cells[at].view())
+        self.cells.as_slice().get(at).map(OwnedHead::view).ok_or(FreezeError::Unfrozen { need: want })
     }
 }
 
@@ -2362,7 +2408,7 @@ impl<'n, N: NamesSource<'n>> HeadSource for StoreHeads<'_, 'n, '_, N> {
     fn frozen(&mut self, want: Want) -> Result<FrozenHead<'_>, FreezeError> {
         let (names, keys, store, alloc) = (self.names, &mut *self.keys, &mut *self.store, self.alloc);
         self.kept.get_or_make(want, || {
-            store.ensure(names, keys, want).map_err(|error| FreezeError::Head { want, error })?;
+            store.ensure(names, keys, want).map_err(|error| FreezeError::failed(FreezeFailure::Head { want, error }))?;
             export(names, keys, store, want, Plant::None, alloc)
         })
     }
@@ -2441,20 +2487,17 @@ pub struct SeededHeads<'n, 'a, N> {
     kept: Soa<(Want, KeptHead<'a>, Covariant<'a, CapVec<Want>>, Covariant<'a, CapVec<(LibKey, u128)>>, u32, bool), Alloc<'a>>,
     /// The cells being frozen now, innermost last: the driver's explicit stack ([`MOST_MAKING`]
     /// deep at most) holding `(want, parked MakingFrame, singleflight claim)` in one SoA slab.
-    making: Soa<(Want, Option<MakingFrame<'n, 'a>>, Option<(Want, u64)>), Alloc<'a>>,
+    making: Soa<(Want, Option<ActiveFrame<'n, 'a>>, Option<(Want, u64)>), Alloc<'a>>,
     /// Singleflight claim acquired in `made` for an inner `need` right before parking on
     /// `FreezeError::Unfrozen`, transferred into `making` by `drive` (or released by
     /// `ClearScratchGuard` on error/unwind).
     pending_claim: Option<(Want, u64)>,
-    /// Small LIFO pool of reusable [`PooledFrame`]s (`Box<Store>`, `Keys`, and frame vecs)
+    /// Small LIFO pool of reusable [`MakingFrame`]s (`Box<Store>`, `Keys`, and frame vecs)
     /// reused across freezes in this source (bounded to 16 so deep dependency chains stay warm
     /// without hoarding memory).
-    free_stores: Covariant<'a, CapVec<PooledFrame<'n, 'a>>>,
-    /// Reusable head-record encoding buffers shared across all `export` calls in this source.
-    enc_scratch: head_record::EncodeScratch<'a>,
-    /// Reusable container-member and verified-fn-text cache shared across all frozen imports
-    /// performed while freezing cells in this source (avoids repeating BLAKE3 fn-text hashes).
-    import_cache: FrozenImportCacheIn<'n, 'a>,
+    free_stores: Covariant<'a, CapVec<ActiveFrame<'n, 'a>>>,
+    /// Reusable encoding and import buffers shared across attempts in this source.
+    buffers: Option<ScratchBox<'n, 'a>>,
     /// Each cell whose freeze failed, in the order they failed: why (its own reason, its direct
     /// need, a refusal), and the cells of the heads its last attempt read (sorted by their bytes,
     /// each once, its own left out). Asked again it is refused by that, never frozen twice.
@@ -2499,13 +2542,13 @@ pub struct SeededHeads<'n, 'a, N> {
 #[derive(Clone, Copy, Debug)]
 enum Unmade {
     /// Its OWN freeze failed: the reason at this index of `own`. Asked, it is
-    /// [`FreezeError::Again`] naming itself.
+    /// [`FreezeFailure::Again`] naming itself.
     Own(usize),
     /// It needed this cell, its DIRECT need (the need its last attempt met first that did not
-    /// freeze), which did not freeze. Asked, it is [`FreezeError::Again`] naming that need.
+    /// freeze), which did not freeze. Asked, it is [`FreezeFailure::Again`] naming that need.
     Needs(Want),
     /// A need of it was not the asker's to freeze for an engine's lack ([`NotTheirs::OtherUnits`],
-    /// [`NotTheirs::NoCell`]): asked, it is that same typed refusal ([`FreezeError::NotTheirs`]),
+    /// [`NotTheirs::NoCell`]): asked, it is that same typed refusal ([`FreezeFailure::NotTheirs`]),
     /// never `Again`, so every body that meets it is told the refusal's own words and class
     /// (blaze-cli engine_seeds.rs). A need its knower holds as FAILED ([`NotTheirs::Failed`]) is
     /// [`Unmade::Needs`], as one failed here is.
@@ -2516,9 +2559,9 @@ impl Unmade {
     /// The error an ask of cell `want` is handed: the first ask's and every later one's.
     fn again(self, want: Want) -> FreezeError {
         match self {
-            Unmade::Own(_) => FreezeError::Again { want, failed: want },
-            Unmade::Needs(failed) => FreezeError::Again { want, failed },
-            Unmade::Refused { want, why } => FreezeError::NotTheirs { want, why },
+            Unmade::Own(_) => FreezeError::failed(FreezeFailure::Again { want, failed: want }),
+            Unmade::Needs(failed) => FreezeError::failed(FreezeFailure::Again { want, failed }),
+            Unmade::Refused { want, why } => FreezeError::failed(FreezeFailure::NotTheirs { want, why }),
         }
     }
 }
@@ -2627,7 +2670,7 @@ pub enum KnownClaim<'k> {
     /// Not known: the asker freezes it; `Some(token)` carries a singleflight claim to release via
     /// [`KnownHeads::release_claim`].
     Freeze(Option<u64>),
-    /// Not known, and not the asker's to freeze: refused, typed ([`FreezeError::NotTheirs`]).
+    /// Not known, and not the asker's to freeze: refused, typed ([`FreezeFailure::NotTheirs`]).
     Refused(NotTheirs),
 }
 
@@ -2638,7 +2681,7 @@ pub enum Known<'k> {
     Bytes(&'k [u8]),
     /// Not known: the asker freezes it (a dependency's head: one unit, frozen once a machine).
     Freeze,
-    /// Not known, and not the asker's to freeze: refused, typed ([`FreezeError::NotTheirs`]).
+    /// Not known, and not the asker's to freeze: refused, typed ([`FreezeFailure::NotTheirs`]).
     Refused(NotTheirs),
 }
 
@@ -2706,8 +2749,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             making: Soa::new_in(o.alloc),
             pending_claim: None,
             free_stores: Covariant::new(CapVec::new(), o.alloc),
-            enc_scratch: head_record::EncodeScratch::new_in(o.alloc),
-            import_cache: FrozenImportCacheIn::new_in(o.alloc),
+            buffers: None,
             failed: Covariant::new(CapVec::new(), o.alloc),
             own: Covariant::new(CapVec::new(), o.alloc),
             plant: FailPlant::Rule,
@@ -2734,7 +2776,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
 
     fn scope(&self, want: Want) -> Result<(N, Option<LibKey>, Pointers), FreezeError> {
         match self.owner_scope {
-            Some(scope) => scope(want).map_err(|why| FreezeError::OwnerScope { want, why }),
+            Some(scope) => scope(want).map_err(|why| FreezeError::failed(FreezeFailure::OwnerScope { want, why })),
             None => Ok((self.names, self.sized, self.pointers)),
         }
     }
@@ -2785,7 +2827,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             Unmade::Needs(need) => CellFailure::Needs(*need),
             Unmade::Refused { want, why } => CellFailure::Refused { want: *want, why: *why },
         };
-        Some((*w, failure, &heads[..]))
+        Some((*w, failure, heads.as_slice()))
     }
 
     /// Why cell `want` did not freeze, and the cells of the heads its last attempt read (sorted
@@ -2822,7 +2864,9 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         while let Some((w, unmade, _heads)) = failed.pop() {
             match unmade {
                 Unmade::Own(i) => {
-                    let err = own[i].take().expect("one reason per failed head");
+                    let err = own.get_mut_at(i).and_then(Option::take).unwrap_or_else(|| {
+                        FreezeError::failed(FreezeFailure::Read { want: w, error: FrozenError::Short { what: "a failed head's reason" } })
+                    });
                     out(w, OwnedCellFailure::Own(err));
                 }
                 Unmade::Needs(need) => out(w, OwnedCellFailure::Needs(need)),
@@ -2865,7 +2909,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             return Ok(at);
         }
         if let Some(&at) = self.failed_at.get().0.get(&key) {
-            let unmade = self.failed[at].1;
+            let (_, unmade, _) = self.failed.as_slice().get(at).ok_or(FreezeError::Unfrozen { need: want })?;
             return Err(unmade.again(want));
         }
         // Known already (the request's table, another worker's freeze, or completed by a
@@ -2874,7 +2918,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         let mut claim: Option<(Want, u64)> = None;
         let bytes = match self.known.map(|known| known.known_or_claim(want, self.making.column::<0>())) {
             Some(KnownClaim::Bytes(bytes)) => Some(bytes),
-            Some(KnownClaim::Refused(why)) => return Err(FreezeError::NotTheirs { want, why }),
+            Some(KnownClaim::Refused(why)) => return Err(FreezeError::failed(FreezeFailure::NotTheirs { want, why })),
             Some(KnownClaim::Freeze(tok)) => {
                 claim = tok.map(|t| (want, t));
                 None
@@ -2882,9 +2926,9 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             None => None,
         };
         if let Some(bytes) = bytes {
-            let parsed = FrozenHead::read(bytes).map_err(|error| FreezeError::Read { want, error })?;
+            let parsed = FrozenHead::read(bytes).map_err(|error| FreezeError::failed(FreezeFailure::Read { want, error }))?;
             if parsed.want != want {
-                return Err(FreezeError::Read { want, error: FrozenError::WrongCell { found: parsed.want } });
+                return Err(FreezeError::failed(FreezeFailure::Read { want, error: FrozenError::WrongCell { found: parsed.want } }));
             }
             self.kept.push((want, KeptHead::Known(parsed), Covariant::new(CapVec::new(), self.alloc), Covariant::new(CapVec::new(), self.alloc), 0, true));
             self.index_last(want);
@@ -2908,10 +2952,12 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 // A failed or unwound drive must not serve an unfinished cycle
                 // (or a later cell that imported it) on the next cache hit.
                 if let Some(&first) = self.1.first() {
-                    self.0.import_cache.owner_beginning_reads.get_mut().take();
-                    self.0.import_cache.owner_member_reads.get_mut().take();
+                    if let Some(buffers) = &mut self.0.buffers {
+                        buffers.imports.owner_beginning_reads.get_mut().take();
+                        buffers.imports.owner_member_reads.get_mut().take();
+                    }
                     while self.0.kept.len() > first {
-                        let (cell, ..) = self.0.kept.pop().expect("nonempty head suffix");
+                        let Some((cell, ..)) = self.0.kept.pop() else { break };
                         self.0.at.remove(&want_bytes(cell));
                         if let Some(owners) = self.0.owners {
                             owners.restart(cell);
@@ -2944,47 +2990,50 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         drop(guard);
         driven?;
         // The driver returns once `want`, the stack's bottom, is kept.
-        self.at.get().0.get(&key).copied().ok_or(FreezeError::Unfrozen { need: want })
+        self.at.get().0.get(&key).copied().ok_or_else(|| FreezeError::Unfrozen { need: want })
     }
 
     /// Acquires a clean [`MakingFrame`] from `self.free_stores` or allocates a new one.
     /// A recycled store gets the new owner's language items before its first use.
-    fn take_frame(&mut self, want: Want, sized: Option<LibKey>, pointers: Pointers) -> MakingFrame<'n, 'a> {
-        let pooled = if let Some(mut reused) = self.free_stores.pop() {
+    fn take_frame(&mut self, want: Want, sized: Option<LibKey>, pointers: Pointers) -> ActiveFrame<'n, 'a> {
+        let mut frame = if let Some(mut reused) = self.free_stores.pop() {
             reused.store.reset(sized, pointers);
+            reused.used_open_head = false;
+            reused.want = want;
+            reused.in_const = None;
+            reused.pending_seed = None;
+            reused.by_eval = 0;
+            reused.last_const = want.key();
             reused
         } else {
-            PooledFrame {
+            blaze_own::Box::new_in(MakingFrame {
+                used_open_head: false,
+                want,
                 store: store_boxed(sized, pointers, self.frame, self.scratch),
                 keys: Keys::new_in(self.scratch),
                 stack: Covariant::new(CapVec::new(), self.scratch),
                 const_stack: Covariant::new(CapVec::new(), self.scratch),
+                in_const: None,
+                pending_seed: None,
                 asked: Covariant::new(CapSet::new(), self.alloc),
+                by_eval: 0,
                 noted: Covariant::new(CapVec::new(), self.alloc),
-            }
+                last_const: want.key(),
+            }, self.alloc)
         };
-        MakingFrame::from_pooled(want, pooled)
+        with alloc = self.scratch { frame.stack.push(HeadFrame::new(want)); }
+        frame
     }
 
-    /// Returns a frame to `self.free_stores`
-    /// (up to 16 cached across calls in this `SeededHeads` batch).
-    fn recycle_frame(&mut self, mut frame: MakingFrame<'n, 'a>) {
+    /// Pool the entire allocation, so suspending and resuming only moves its handle.
+    fn recycle_frame(&mut self, mut frame: ActiveFrame<'n, 'a>) {
         if self.free_stores.len() < MAX_POOLED_STORES {
             frame.keys.clear();
             frame.stack.clear();
             frame.const_stack.clear();
             frame.asked.clear();
             frame.noted.clear();
-            with alloc = self.alloc {
-                self.free_stores.push(PooledFrame {
-                    store: frame.store,
-                    keys: frame.keys,
-                    stack: frame.stack,
-                    const_stack: frame.const_stack,
-                    asked: frame.asked,
-                    noted: frame.noted,
-                });
-            }
+            with alloc = self.alloc { self.free_stores.push(frame); }
         }
     }
 
@@ -3000,7 +3049,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         let (scratch, alloc, owners) = (self.scratch, self.alloc, self.owners);
         for _ in 0..MOST_ATTEMPTS {
             let Some(&top) = self.making.column::<0>().last() else {
-                return self.close_cycles(provisional);
+                return self.close_cycles(want, provisional);
             };
             self.attempts += 1;
             let (names, sized, pointers) = self.scope(top)?;
@@ -3010,29 +3059,33 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 owners.enter(top);
             }
             let existing = self.making.column_mut::<1>().last_mut().and_then(Option::take);
-            let mut enc_scratch = core::mem::replace(&mut self.enc_scratch, head_record::EncodeScratch::new_in(alloc));
-            let import_cache = core::mem::replace(&mut self.import_cache, FrozenImportCacheIn::new_in(alloc));
+            let mut buffers = self.buffers.take().unwrap_or_else(|| blaze_own::Box::new_in(DriveScratch {
+                encode: head_record::EncodeScratch::new_in(alloc),
+                imports: FrozenImportCacheIn::new_in(alloc),
+            }, alloc));
+            let DriveScratch { encode, imports } = &mut *buffers;
             let record_owner_members = owners.is_some();
             let before = self.reentered;
             let (mut active, attempt) = match existing {
                 Some(mut frame) => {
-                    let res = freeze_frame_step(names, &mut frame, self, scratch, alloc, &mut enc_scratch, &import_cache, record_owner_members);
+                    let res = freeze_frame_step(names, &mut frame, self, scratch, alloc, encode, imports, record_owner_members);
                     (Some(frame), res)
                 }
                 None => match cell_of(names, top) {
-                    Ok(cell) if cell != top => (None, Err(FreezeError::NotACell { want: top, cell })),
+                    Ok(cell) if cell != top => (None, Err(FreezeError::failed(FreezeFailure::NotACell { want: top, cell }))),
                     Ok(_) => {
                         let mut frame = self.take_frame(top, sized, pointers);
-                        let res = freeze_frame_step(names, &mut frame, self, scratch, alloc, &mut enc_scratch, &import_cache, record_owner_members);
+                        let res = freeze_frame_step(names, &mut frame, self, scratch, alloc, encode, imports, record_owner_members);
                         (Some(frame), res)
                     }
                     Err(e) => (None, Err(e)),
                 },
             };
-            self.import_cache = import_cache;
-            self.enc_scratch = enc_scratch;
-            if self.reentered != before && let Some(frame) = &mut active {
-                frame.used_open_head = true;
+            self.buffers = Some(buffers);
+            if self.reentered != before {
+                if let Some(frame) = &mut active {
+                    frame.used_open_head = true;
+                }
             }
             if let Some(owners) = owners {
                 owners.leave();
@@ -3055,12 +3108,10 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     if replay {
                         with alloc = alloc { provisional.push(self.kept.len()); }
                     }
-                    let early = if provisional.is_empty() && let Some(known) = self.known {
+                    let early = provisional.is_empty() && self.known.is_some_and(|known| {
                         known.publish_frozen(top, &head.bytes, head.view().meaning(), &f.reads, &f.consts)
-                    } else {
-                        false
-                    };
-                    let (_, _, claim) = self.making.pop().expect("active head on the making stack");
+                    });
+                    let (_, _, claim) = self.making.pop().ok_or(FreezeError::Unfrozen { need: top })?;
                     if let (Some((w, tok)), Some(known)) = (claim, self.known) {
                         known.release_claim(w, tok);
                     }
@@ -3088,8 +3139,11 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                             known.release_claim(w, tok);
                         }
                         let m = self.making.column::<0>();
-                        let innermost = [m[m.len() - 4], m[m.len() - 3], m[m.len() - 2], m[m.len() - 1]];
-                        return Err(FreezeError::TooDeep { depth: m.len(), outermost: m[0], innermost });
+                        let [outermost, .., a, b, c, d] = m else {
+                            return Err(FreezeError::Unfrozen { need: top });
+                        };
+                        let innermost = [*a, *b, *c, *d];
+                        return Err(FreezeError::failed(FreezeFailure::TooDeep { depth: m.len(), outermost: *outermost, innermost }));
                     }
                     self.making.push((need, None, next_claim));
                 }
@@ -3121,9 +3175,9 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             }
         }
         if self.making.is_empty() {
-            return self.close_cycles(provisional);
+            return self.close_cycles(want, provisional);
         }
-        Err(FreezeError::Steps { want, most: MOST_ATTEMPTS })
+        Err(FreezeError::failed(FreezeFailure::Steps { want, most: MOST_ATTEMPTS }))
     }
 
     /// A back edge uses a local declaration while its peer is open. That
@@ -3131,10 +3185,10 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// resolves the keys in the peer's record. Only the latter is independent
     /// of the root. Recompute exactly the owners that crossed a back edge,
     /// against the completed records, before exposing them for publication.
-    fn close_cycles(&mut self, indices: &[usize]) -> Result<(), FreezeError> {
+    fn close_cycles(&mut self, root: Want, indices: &[usize]) -> Result<(), FreezeError> {
         let Some(owners) = self.owners else { return Ok(()) };
         for &at in indices {
-            let want = self.kept.column::<0>()[at];
+            let &want = self.kept.column::<0>().get(at).ok_or(FreezeError::Unfrozen { need: root })?;
             let (names, sized, pointers) = self.scope(want)?;
             owners.restart(want);
             owners.enter(want);
@@ -3142,12 +3196,13 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             let result = freeze_seeded(names, sized, pointers, want, self, frame, scratch, alloc);
             owners.leave();
             let complete = result?;
-            if complete.bytes.as_slice() != self.kept.column::<1>()[at].view().bytes() {
-                return Err(FreezeError::Read { want, error: FrozenError::CycleChanged });
+            let (_, head, reads, consts, lowered, _) = self.kept.get_mut(at).ok_or(FreezeError::Unfrozen { need: want })?;
+            if complete.bytes.as_slice() != head.view().bytes() {
+                return Err(FreezeError::failed(FreezeFailure::Read { want, error: FrozenError::CycleChanged }));
             }
-            self.kept.column_mut::<2>()[at] = complete.reads;
-            self.kept.column_mut::<3>()[at] = complete.consts;
-            self.kept.column_mut::<4>()[at] += complete.lowered;
+            *reads = complete.reads;
+            *consts = complete.consts;
+            *lowered += complete.lowered;
             self.lowered += complete.lowered;
             self.eval_lowered += complete.eval_lowered;
         }
@@ -3186,14 +3241,13 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             if let Some(owners) = self.owners {
                 owners.enter(cell);
             }
-            let mut kept = 0;
-            for i in 0..needs.len() {
-                if let Ok(c) = cell_of(names, needs[i]) && c != cell {
-                    needs[kept] = c;
-                    kept += 1;
+            needs.retain_mut(|need| match cell_of(names, *need) {
+                Ok(c) => {
+                    *need = c;
+                    c != cell
                 }
-            }
-            needs.truncate(kept);
+                Err(_) => false,
+            });
             if let Some(owners) = self.owners {
                 owners.leave();
             }
@@ -3201,13 +3255,18 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             crate::guarded::dedup_sorted(needs);
         }
         let heads_by_cell = noted.into_items();
+        let (top_unmade, first) = match e.failure() {
+            Some(FreezeFailure::NotTheirs { want: need, why: NotTheirs::Failed { .. } }) => (Unmade::Needs(*need), *need),
+            Some(FreezeFailure::NotTheirs { want, why }) => (Unmade::Refused { want: *want, why: *why }, *want),
+            Some(FreezeFailure::Again { want: need, failed }) => (Unmade::Needs(*need), *failed),
+            None | Some(FreezeFailure::OwnerScope { .. } | FreezeFailure::NotACell { .. }
+                | FreezeFailure::Fill { .. } | FreezeFailure::NoWant { .. } | FreezeFailure::Head { .. }
+                | FreezeFailure::Const { .. } | FreezeFailure::Record { .. } | FreezeFailure::TooBig { .. }
+                | FreezeFailure::Read { .. } | FreezeFailure::NoText { .. } | FreezeFailure::TooDeep { .. }
+                | FreezeFailure::Steps { .. }) => (Unmade::Own(self.own.len()), top),
+        };
         // PLANTED BUG (tests only): the rule before lane HF1, every cell naming the first failed.
         if self.plant == FailPlant::FirstFailedNamed {
-            let first = match &e {
-                FreezeError::Again { failed, .. } => *failed,
-                FreezeError::NotTheirs { want, .. } => *want,
-                _ => top,
-            };
             for (&w, heads) in making.iter().zip(heads_by_cell) {
                 with alloc = self.alloc {
                     self.failed_at.insert(want_bytes(w), self.failed.len());
@@ -3216,12 +3275,6 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             }
             return e;
         }
-        let top_unmade = match &e {
-            FreezeError::NotTheirs { want: need, why: NotTheirs::Failed { .. } } => Unmade::Needs(*need),
-            FreezeError::NotTheirs { want, why } => Unmade::Refused { want: *want, why: *why },
-            FreezeError::Again { want: need, .. } => Unmade::Needs(*need),
-            _ => Unmade::Own(self.own.len()),
-        };
         let mut asked: Option<Unmade> = None;
         for (at, (&w, heads)) in making.iter().zip(heads_by_cell).enumerate() {
             let unmade = match (making.get(at + 1), top_unmade) {
@@ -3235,8 +3288,8 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 self.failed.push((w, unmade, heads));
             }
         }
-        let answer = match asked {
-            Some(unmade) => unmade.again(making[0]),
+        let answer = match asked.zip(making.first()) {
+            Some((unmade, &first)) => unmade.again(first),
             // No cell on the stack (the driver always has one): `top` alone.
             None => top_unmade.again(top),
         };
@@ -3288,16 +3341,15 @@ pub trait HeadCells: HeadSource {
 impl<'n, N: NamesSource<'n>> HeadCells for SeededHeads<'n, '_, N> {
     fn cell(&mut self, want: Want) -> Result<(FrozenHead<'_>, CellReads<'_>), FreezeError> {
         let at = self.made(want)?;
-        let (_, heads, reads, values, _, _) = self.kept.columns();
-        let frozen = heads[at].view();
-        Ok((frozen, CellReads { heads: &reads[at][..], consts: &values[at][..] }))
+        let (_, head, reads, values, _, _) = self.kept.get(at).ok_or(FreezeError::Unfrozen { need: want })?;
+        Ok((head.view(), CellReads { heads: reads.as_slice(), consts: values.as_slice() }))
     }
 }
 
 impl<'n, N: NamesSource<'n>> HeadSource for SeededHeads<'n, '_, N> {
     fn frozen(&mut self, want: Want) -> Result<FrozenHead<'_>, FreezeError> {
         let at = self.made(want)?;
-        Ok(self.kept.column::<1>()[at].view())
+        self.kept.column::<1>().get(at).map(KeptHead::view).ok_or(FreezeError::Unfrozen { need: want })
     }
 
     fn open(&mut self, want: Want) -> bool {
@@ -3307,116 +3359,406 @@ impl<'n, N: NamesSource<'n>> HeadSource for SeededHeads<'n, '_, N> {
     }
 }
 
-/// Reusable bump scratch frame for `SeededHeads` batches and lazy dependency head freezes:
-/// keeps the single `Alloc<'w>` -> `Alloc<'static>` lifetime extension audited inside `blaze-ladder`
-/// beside [`SeededHeads::made`]'s `ClearScratchGuard` so callers in `blaze-cli` stay 100% safe.
-pub struct FreezeScratch {
-    frame: blaze_mem::Frame,
-    keep: usize,
-}
+pub use freeze_scratch::{FreezeReset, FreezeScratch};
 
-/// Single-threaded reset handle passed into [`FreezeScratch::with_resettable_alloc`].
-pub struct FreezeReset<'k, 'm> {
-    cell: &'k core::cell::RefCell<&'m mut blaze_mem::Frame>,
-    keep: usize,
-}
+mod freeze_scratch {
+    use blaze_mem::Frame;
+    use blaze_own::{Alloc, Erased, ExtendTop};
+    use core::alloc::{AllocError, Allocator, Layout};
+    use core::cell::RefCell;
+    use core::ptr::{self, NonNull};
+    use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering::{Acquire, AcqRel, Release}};
+    use std::boxed::Box;
 
-impl FreezeReset<'_, '_> {
-    /// Resets the backing frame and trims committed memory down to `keep`.
-    /// Callers must ensure every allocation made from the paired scratch `Alloc<'static>`
-    /// (such as `SeededHeads::made`'s transient `MakingFrame`s and pooled `Store`s) has already
-    /// dropped before invoking this.
-    pub fn reset_and_trim(&self) -> Option<(usize, usize)> {
-        let mut frame = self.cell.borrow_mut();
-        let exhausted = frame.take_refusal().map(|full| (full.used, frame.reserved()));
-        frame.reset();
-        if frame.committed() > self.keep {
-            frame.trim(self.keep);
-        }
-        exhausted
-    }
-}
+    const FREE: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const DETACHED: u8 = 2;
+    // Each counted block occupies at least one byte in the frame. The high bit
+    // hands reclamation to the last deallocator without a check-then-store race.
+    const CLOSED: usize = 1 << (usize::BITS - 1);
 
-struct ResettableFrameAlloc<'k, 'm>(&'k core::cell::RefCell<&'m mut blaze_mem::Frame>);
+    #[thread_local]
+    static THREAD_TAG: u8 = 0;
 
-unsafe impl core::alloc::Allocator for ResettableFrameAlloc<'_, '_> {
-    #[inline(never)]
-    fn allocate(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        core::alloc::Allocator::allocate(&**frame, layout)
+    fn current_thread_tag() -> usize {
+        ptr::addr_of!(THREAD_TAG).addr()
     }
 
-    #[inline(never)]
-    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a pointer from this frame.
-        unsafe { core::alloc::Allocator::deallocate(&**frame, ptr, layout) }
+    type Block = Result<NonNull<[u8]>, AllocError>;
+    type Backing<'m> = RefCell<&'m mut Option<Frame>>;
+
+    // The handle can outlive any batch. Only the owning thread can follow
+    // backing, and the guard clears it before the stack cell goes away.
+    struct ScratchSlot {
+        state: AtomicU8,
+        owner_tid: AtomicUsize,
+        live_allocs: AtomicUsize,
+        backing: AtomicPtr<()>,
+        detached: AtomicPtr<Frame>,
     }
 
-    #[inline(never)]
-    unsafe fn grow(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
-        unsafe { core::alloc::Allocator::grow(&**frame, ptr, old_layout, new_layout) }
-    }
+    static SCRATCH_SLOTS: [Erased<ScratchSlot>; 512] =
+        [const { Erased::new(ScratchSlot::new(FREE)) }; 512];
 
-    #[inline(never)]
-    unsafe fn grow_zeroed(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
-        unsafe { core::alloc::Allocator::grow_zeroed(&**frame, ptr, old_layout, new_layout) }
-    }
-
-    #[inline(never)]
-    unsafe fn shrink(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-        let frame = self.0.borrow();
-        // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
-        unsafe { core::alloc::Allocator::shrink(&**frame, ptr, old_layout, new_layout) }
-    }
-}
-
-impl FreezeScratch {
-    pub fn new(reserve: usize, keep: usize, tag: blaze_mem::Tag) -> Result<Self, blaze_mem::MemError> {
-        Ok(Self { frame: blaze_mem::Frame::with_reserve(reserve, tag)?, keep })
-    }
-
-    /// Runs one batch with a scratch `Alloc<'static>` backed by this frame, resetting and trimming
-    /// the frame before and after `f`. Nothing allocated through the handle may escape `f`.
-    pub fn with_batch_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &blaze_mem::Frame) -> R) -> R {
-        if self.frame.used() > 0 {
-            self.frame.reset();
-            if self.frame.committed() > self.keep {
-                self.frame.trim(self.keep);
+    impl ScratchSlot {
+        const fn new(state: u8) -> Self {
+            Self {
+                state: AtomicU8::new(state),
+                owner_tid: AtomicUsize::new(0),
+                live_allocs: AtomicUsize::new(0),
+                backing: AtomicPtr::new(ptr::null_mut()),
+                detached: AtomicPtr::new(ptr::null_mut()),
             }
         }
-        let out = {
-            let erased = blaze_own::Erased::new(&self.frame);
-            // SAFETY: `Alloc<'_>` and `Alloc<'static>` are instantiations of the same handle
-            // differing only in their phantom lifetime marker; `erased` and `self.frame` outlive
-            // `f`, and every scratch-backed local inside `f` drops before `with_batch_alloc`
-            // returns and resets `self.frame`.
-            let scratch_alloc: Alloc<'static> = unsafe { core::mem::transmute::<Alloc<'_>, Alloc<'static>>(erased.handle()) };
-            f(scratch_alloc, &self.frame)
-        };
-        if self.frame.used() > 0 {
-            self.frame.reset();
-            if self.frame.committed() > self.keep {
-                self.frame.trim(self.keep);
+
+        fn acquire() -> &'static Erased<Self> {
+            for slot in &SCRATCH_SLOTS {
+                if slot.inner().state.compare_exchange(FREE, ACTIVE, AcqRel, Acquire).is_ok() {
+                    return slot;
+                }
             }
+            Box::leak(Box::new(Erased::new(Self::new(ACTIVE))))
         }
-        out
+
+        fn release(&self) {
+            let frame = self.detached.swap(ptr::null_mut(), AcqRel);
+            if !frame.is_null() {
+                // SAFETY: only the closer or the last deallocator reaches
+                // release, after all blocks are retired. A non-task Frame
+                // is Send and returns storage through the process cache.
+                unsafe { drop(Box::from_raw(frame)) };
+            }
+            self.live_allocs.store(0, Release);
+            self.state.store(FREE, Release);
+        }
+
+        fn with_frame<T>(&self, f: impl FnOnce(&Frame) -> Result<T, AllocError>) -> Result<T, AllocError> {
+            let tid = current_thread_tag();
+            // A TLS address may be recycled after thread exit. An RMW
+            // checks the current owner even in the presence of an old tag.
+            if self.state.load(Acquire) != ACTIVE
+                || self.owner_tid.compare_exchange(tid, tid, Acquire, Acquire).is_err()
+            {
+                return Err(AllocError);
+            }
+            let raw = self.backing.load(Acquire);
+            if raw.is_null() {
+                return Err(AllocError);
+            }
+            // SAFETY: the slot is published with this thread's TLS address
+            // only while SlotGuard protects the cell. This thread alone can
+            // detach it, and f cannot return a borrow. Reset takes the
+            // exclusive borrow of the very same cell.
+            let cell = unsafe { &*raw.cast::<Backing<'_>>() };
+            let frame = cell.try_borrow().map_err(|_| AllocError)?;
+            f(frame.as_ref().ok_or(AllocError)?)
+        }
+
+        fn empty(layout: Layout) -> Block {
+            // A zero-sized allocation needs only a non-null aligned address.
+            let ptr = NonNull::new(layout.align() as *mut u8).ok_or(AllocError)?;
+            Ok(NonNull::slice_from_raw_parts(ptr, 0))
+        }
     }
 
-    /// Runs one stretch with a resettable scratch `Alloc<'static>` backed by this frame and a
-    /// [`FreezeReset`] handle that callers invoke after each `SeededHeads::made` returns.
-    pub fn with_resettable_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &FreezeReset<'_, '_>) -> R) -> R {
-        let cell = core::cell::RefCell::new(&mut self.frame);
-        let reset = FreezeReset { cell: &cell, keep: self.keep };
-        let erased = blaze_own::Erased::new(ResettableFrameAlloc(&cell));
-        // SAFETY: `erased` and `cell` outlive `f`; callers only invoke `reset.reset_and_trim()`
-        // once all scratch-backed `MakingFrame`s and pooled `Store`s have dropped.
-        let scratch_alloc: Alloc<'static> = unsafe { core::mem::transmute::<Alloc<'_>, Alloc<'static>>(erased.handle()) };
-        f(scratch_alloc, &reset)
+    // SAFETY: the slot has a stable address. Each successful nonempty allocation
+    // pins its frame until deallocation or shrink to zero. Nonzero resizes keep
+    // the same pin. A detached slot can only retire blocks in preserved storage.
+    unsafe impl Allocator for ScratchSlot {
+        fn allocate(&self, layout: Layout) -> Block {
+            if layout.size() == 0 {
+                return Self::empty(layout);
+            }
+            let block = self.with_frame(|frame| frame.allocate(layout))?;
+            self.live_allocs.fetch_add(1, AcqRel);
+            Ok(block)
+        }
+
+        // Allocator's default allocate_zeroed calls allocate, then clears the block.
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            if layout.size() == 0 {
+                return;
+            }
+            // Reclaim the top block when possible. Otherwise the frame
+            // retains the bytes and only the allocation count changes.
+            let _ = self.with_frame(|frame| {
+                // SAFETY: this slot cannot be reused while ptr is live.
+                unsafe { frame.deallocate(ptr, layout) };
+                Ok(())
+            });
+            if self.live_allocs.fetch_sub(1, AcqRel) == CLOSED + 1 {
+                self.release();
+            }
+        }
+
+        unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
+            if old.size() == 0 {
+                return self.allocate(new);
+            }
+            self.with_frame(|frame| {
+                if old.align() == new.align() {
+                    // SAFETY: grow supplies a live, exclusively owned block.
+                    // ExtendTop returns frame provenance for the extended range,
+                    // even if ptr was reborrowed for just the original bytes.
+                    if let Some(block) = unsafe { frame.extend_top(ptr, old, new) }? {
+                        return Ok(block);
+                    }
+                }
+                let block = frame.allocate(new)?;
+                // SAFETY: the new block is disjoint and at least as large.
+                // Its pin replaces the old block's without changing the count.
+                unsafe {
+                    ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast().as_ptr(), old.size());
+                    frame.deallocate(ptr, old);
+                }
+                Ok(block)
+            })
+        }
+
+        unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
+            // SAFETY: grow_zeroed has grow's preconditions for the same live block and layouts.
+            let block = unsafe { self.grow(ptr, old, new) }?;
+            // SAFETY: grow grants exclusive access to the new layout, and
+            // old.size() <= new.size() puts the entire tail within that grant.
+            unsafe { block.cast::<u8>().as_ptr().add(old.size()).write_bytes(0, new.size() - old.size()) };
+            Ok(block)
+        }
+
+        unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
+            if new.size() == 0 {
+                // SAFETY: shrink consumes the caller's live block.
+                unsafe { self.deallocate(ptr, old) };
+                return Self::empty(new);
+            }
+            // SAFETY: as for grow. Detached blocks can still shrink in place
+            // provided the new alignment is satisfied.
+            let result = self.with_frame(|frame| unsafe { frame.shrink(ptr, old, new) });
+            if result.is_err() && ptr.as_ptr().align_offset(new.align()) == 0 {
+                return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+            }
+            result
+        }
+    }
+
+    /// Reusable bump frame for head freezes. Escaping allocations keep their
+    /// original frame until the last deallocation. Later batches start fresh.
+    pub struct FreezeScratch {
+        frame: Option<Frame>,
+        reserve: usize,
+        tag: blaze_mem::Tag,
+        keep: usize,
+    }
+
+    /// Single-threaded reset handle for a dependency head freeze.
+    pub struct FreezeReset<'k, 'm> {
+        cell: &'k Backing<'m>,
+        slot: &'static ScratchSlot,
+        keep: usize,
+    }
+
+    impl FreezeReset<'_, '_> {
+        /// Returns the previous refusal on reset. A live block or a
+        /// conflicting borrow leaves the frame untouched.
+        pub fn reset_and_trim(&self) -> Option<(usize, usize)> {
+            if self.slot.live_allocs.load(Acquire) != 0 {
+                return None;
+            }
+            let Ok(mut backing) = self.cell.try_borrow_mut() else { return None };
+            let frame = backing.as_mut()?;
+            let exhausted = frame.take_refusal().map(|full| (full.used, frame.reserved()));
+            frame.reset();
+            if frame.committed() > self.keep {
+                frame.trim(self.keep);
+            }
+            exhausted
+        }
+    }
+
+    struct SlotGuard<'k, 'm> {
+        reset: FreezeReset<'k, 'm>,
+    }
+
+    impl Drop for SlotGuard<'_, '_> {
+        fn drop(&mut self) {
+            let slot = self.reset.slot;
+            slot.backing.store(ptr::null_mut(), Release);
+            slot.owner_tid.store(0, Release);
+            if slot.live_allocs.load(Acquire) == 0 {
+                let _ = self.reset.reset_and_trim();
+                slot.release();
+            } else {
+                // Publish ownership before closing the counter. From CLOSED
+                // onward the last deallocator may immediately destroy frame.
+                if let Some(frame) = self.reset.cell.borrow_mut().take() {
+                    slot.detached.store(Box::into_raw(Box::new(frame)), Release);
+                }
+                slot.state.store(DETACHED, Release);
+                if slot.live_allocs.fetch_or(CLOSED, AcqRel) == 0 {
+                    slot.release();
+                }
+            }
+        }
+    }
+
+    impl FreezeScratch {
+        pub fn new(reserve: usize, keep: usize, tag: blaze_mem::Tag) -> Result<Self, blaze_mem::MemError> {
+            Ok(Self { frame: Some(Frame::with_reserve(reserve, tag)?), reserve, tag, keep })
+        }
+
+        // with_reserve constructs an empty frame without allocating. If a
+        // future implementation needs memory, use the infallible allocator's
+        // failure path, as for Box::new when detaching the previous frame.
+        fn replacement(reserve: usize, tag: blaze_mem::Tag) -> Frame {
+            Frame::with_reserve(reserve, tag).unwrap_or_else(|_| {
+                std::alloc::handle_alloc_error(Layout::array::<u8>(reserve).unwrap_or(Layout::new::<Frame>()))
+            })
+        }
+
+        /// Both modes use the same backing. The shared borrow lasts for
+        /// the entire batch and ends before the guard attempts a reset.
+        pub fn with_batch_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &Frame) -> R) -> R {
+            let (reserve, tag) = (self.reserve, self.tag);
+            self.with_resettable_alloc(|alloc, reset| loop {
+                let frame = reset.cell.borrow();
+                if let Some(active) = frame.as_ref() {
+                    return f(alloc, active);
+                }
+                drop(frame);
+                **reset.cell.borrow_mut() = Some(Self::replacement(reserve, tag));
+            })
+        }
+
+        /// The guard detaches on both return and unwind, before cell drops.
+        pub fn with_resettable_alloc<R>(&mut self, f: impl FnOnce(Alloc<'static>, &FreezeReset<'_, '_>) -> R) -> R {
+            // An escaped block took the previous frame. Keep replacement
+            // construction out of SlotGuard::drop, which may run on unwind.
+            if self.frame.is_none() {
+                self.frame = Some(Self::replacement(self.reserve, self.tag));
+            }
+            let cell = RefCell::new(&mut self.frame);
+            let erased = ScratchSlot::acquire();
+            let slot = erased.inner();
+            let guard = SlotGuard {
+                reset: FreezeReset { cell: &cell, slot, keep: self.keep },
+            };
+            slot.backing.store(ptr::addr_of!(cell).cast_mut().cast(), Release);
+            slot.owner_tid.store(current_thread_tag(), Release);
+            f(erased.handle(), &guard.reset)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Acquire, Allocator, Box, FreezeScratch, Layout};
+
+        fn scratch() -> FreezeScratch {
+            crate::must_ok(FreezeScratch::new(8 << 20, 0, blaze_mem::Tag::Infer), "reserve scratch")
+        }
+
+        #[test]
+        fn escaped_handle_refuses_new_allocations() {
+            let alloc = scratch().with_batch_alloc(|alloc, _| alloc);
+            assert!(alloc.allocate(Layout::new::<u64>()).is_err());
+        }
+
+        #[test]
+        fn escaped_block_survives_reuse_and_owner_drop() {
+            let mut scratch = scratch();
+            let value = scratch.with_batch_alloc(|alloc, _| Box::new_in(73u64, alloc));
+            scratch.with_resettable_alloc(|alloc, reset| {
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "replacement frame").used(), 0);
+                let _ = reset.reset_and_trim();
+                let other = Box::new_in(29u64, alloc);
+                assert!(!core::ptr::eq(&*value, &*other));
+            });
+            drop(scratch);
+            assert_eq!(*value, 73);
+        }
+
+        #[test]
+        fn only_owner_can_allocate_but_another_thread_can_retire_a_detached_block() {
+            // Alloc itself is thread-local. Exercise the Sync slot directly.
+            let value = scratch().with_resettable_alloc(|_, reset| {
+                let slot = reset.slot;
+                std::thread::scope(|scope| {
+                    scope.spawn(move || assert!(slot.allocate(Layout::new::<u64>()).is_err()));
+                });
+                Box::new_in(73u64, slot)
+            });
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    assert_eq!(*value, 73);
+                    drop(value);
+                });
+            });
+        }
+
+        #[test]
+        fn reset_waits_for_last_live_block() {
+            scratch().with_resettable_alloc(|alloc, reset| {
+                let value = Box::new_in(73u64, alloc);
+                let used = crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used();
+                assert!(used > 0);
+                assert_eq!(reset.reset_and_trim(), None);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), used);
+                let other = Box::new_in(29u64, alloc);
+                assert_eq!(*value, 73);
+                // Drop out of order so the bump cursor cannot rewind to zero on its own.
+                drop(value);
+                drop(other);
+                assert!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used() > 0);
+                let _ = reset.reset_and_trim();
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), 0);
+            });
+        }
+
+        #[test]
+        fn resize_across_zero_pins_only_the_nonempty_block() {
+            scratch().with_resettable_alloc(|alloc, reset| {
+                let empty = Layout::new::<[u64; 0]>();
+                let word = Layout::new::<u64>();
+                let block = crate::must_ok(alloc.allocate(empty), "empty allocation");
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
+                // SAFETY: block is live with layout empty, and word is larger.
+                let grown = crate::must_ok(unsafe { alloc.grow_zeroed(block.cast(), empty, word) }, "grow");
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 1);
+                let used = crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used();
+                assert!(used > 0);
+                assert_eq!(reset.reset_and_trim(), None);
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), used);
+                // SAFETY: grown holds one aligned, zero-initialized u64.
+                assert_eq!(unsafe { grown.cast::<u64>().as_ptr().read() }, 0);
+                // SAFETY: grown is live with layout word, and empty is smaller.
+                let shrunk = crate::must_ok(unsafe { alloc.shrink(grown.cast(), word, empty) }, "shrink");
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
+                let _ = reset.reset_and_trim();
+                assert_eq!(crate::must_some(reset.cell.borrow().as_ref(), "active scratch frame").used(), 0);
+                // SAFETY: the zero-sized grant is independent of the frame.
+                unsafe { alloc.deallocate(shrunk.cast(), empty) };
+                assert_eq!(reset.slot.live_allocs.load(Acquire), 0);
+            });
+        }
+
+        #[cfg(panic = "unwind")]
+        #[test]
+        fn unwind_detaches_without_invalidating_escaped_storage() {
+            let mut value = None;
+            let mut scratch = scratch();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scratch.with_batch_alloc(|alloc, _| {
+                    value = Some(Box::new_in(73u64, alloc));
+                    panic!("unwind through scratch guard");
+                });
+            }));
+            assert!(result.is_err());
+            assert!(scratch.frame.is_none());
+            scratch.with_batch_alloc(|_, frame| assert_eq!(frame.used(), 0));
+            drop(scratch);
+            let value = crate::must_some(value, "escaped block");
+            assert_eq!(*value, 73);
+            assert!(Box::allocator(&value).allocate(Layout::new::<u64>()).is_err());
+        }
     }
 }
 
@@ -3444,19 +3786,19 @@ fn cached_imports_replay_each_distinct_read_once_per_owner() {
             for cell in wants.iter().copied().filter(|w| matches!(w, Want::Impl(_))) {
                 let first = checker_of(cell.key()).0.to_be_bytes();
                 assert_eq!(cache.key_beginning(names, Some(owner), first), Some(cell.key()));
-                cache.with_members(names, cell, Some(owner), |members| assert_eq!(members.len(), 1));
+                cache.with_members(names, cell, Some(owner), None, |members| assert_eq!(members.len(), 1));
             }
         }
         reads.leave();
         assert_eq!(reads.offered() - before, 4, "two prefixes and two containers, each offered once");
         let alloc = a();
         let mut kept = Covariant::new(CapVec::new(), alloc);
-        reads.reads_of(owner, &mut |read| with alloc = alloc { kept.push(read); }).expect("owner reads");
+        crate::must_ok(reads.reads_of(owner, &mut |read| with alloc = alloc { kept.push(read); }), "owner reads");
         assert_eq!(kept.len(), 4);
         kept
     };
-    let cold = import(owners.next().expect("first ADT"));
-    let warm = import(owners.next().expect("second ADT"));
+    let cold = import(crate::must_some(owners.next(), "first ADT"));
+    let warm = import(crate::must_some(owners.next(), "second ADT"));
     assert_eq!(cold.as_slice(), warm.as_slice());
 }
 
@@ -3469,15 +3811,15 @@ fn cached_imports_replay_absence_and_empty_members_into_each_sink() {
     use blaze_scope::names_cells::NameCell;
 
     let (records, _, _) = world_of("#![no_std]\npub trait Empty {}");
-    let owner = cells(records).iter().copied().find(|w| matches!(w, Want::Members(_))).expect("trait").key();
+    let owner = crate::must_some(cells(records).iter().copied().find(|w| matches!(w, Want::Members(_))), "trait").key();
     let cache = FrozenImportCacheIn::new_in(a());
     let first = [0; 16];
     for _ in 0..2 {
         let reads = Recorder::new(RecorderOpts { alloc: a() });
         let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
         assert_eq!(cache.key_beginning(names, None, first), None);
-        cache.with_members(names, Want::Head(owner), None, |members| assert!(members.is_empty()));
-        let kept = reads.finish().expect("import reads");
+        cache.with_members(names, Want::Head(owner), None, None, |members| assert!(members.is_empty()));
+        let kept = crate::must_ok(reads.finish(), "import reads");
         assert_eq!(kept.len(), 3);
         assert!(kept.contains(&TableRead::Names(NameCell::Beginning { first })));
         assert!(kept.contains(&TableRead::Names(NameCell::Item { key: owner })));
@@ -3487,11 +3829,63 @@ fn cached_imports_replay_absence_and_empty_members_into_each_sink() {
 
 #[cfg(test)]
 #[test]
+fn frozen_member_keys_are_derived_once_across_body_caches() {
+    use super::head_tests::{a, cells, world_of};
+    use crate::front2::keys::MEMBER_HASHES;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let (records, sized, frame) = world_of("#![no_std]
+        pub struct Row;
+        impl Row { pub fn read() {} }");
+    let cell = crate::must_some(cells(records).iter().copied().find(|w| matches!(w, Want::Impl(_))), "Row impl");
+    let container = checker_of(cell.key());
+    let expected = member_key_of(container, MemberKind::Fn, "read");
+    let plans = FrozenImportPlans::new(blaze_own::testing::heap().shared());
+    let plans = &plans;
+    let hashes = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let before = MEMBER_HASHES.with(|n| n.get());
+                for _ in 0..3 {
+                    assert_eq!(plans.member_key(container, MemberKind::Fn, "read"), expected);
+                }
+                hashes.fetch_add(MEMBER_HASHES.with(|n| n.get()) - before, Ordering::Relaxed);
+            });
+        }
+    });
+    assert_eq!(hashes.load(Ordering::Relaxed), 1);
+    let frozen = crate::must_ok(freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()), "freeze impl");
+    let head = crate::must_ok(FrozenHead::read(&frozen.bytes), "read impl").with_imports(plans);
+    let before = MEMBER_HASHES.with(|n| n.get());
+    for _ in 0..3 {
+        let keys = Keys::new_in(a());
+        let store = Store::new(sized, frame, a());
+        crate::must_ok(file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()), "import impl");
+        assert_eq!(keys.origin(expected), Some(&Origin::Member { container, kind: MemberKind::Fn, name: Box::from("read") }));
+    }
+    // An unrelated library item can share the member's truncated checker key.
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(&expected.0.to_be_bytes());
+    let other = LibKey(ContentId(bytes));
+    let keys = Keys::new_in(a());
+    crate::must_ok(keys.item(other), "prefile colliding item");
+    let store = Store::new(sized, frame, a());
+    let result = file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a());
+    assert!(matches!(result.as_ref().err().and_then(FreezeError::failure), Some(FreezeFailure::Head { error: HeadError::Key(c), .. })
+        if c.key == expected && c.first() == Some(&Origin::Item(other))));
+    assert_eq!(keys.origin(expected), Some(&Origin::Item(other)));
+    assert_eq!(plans.builds.load(Ordering::Relaxed), 1);
+    assert_eq!(MEMBER_HASHES.with(|n| n.get()), before);
+}
+
+#[cfg(test)]
+#[test]
 fn verified_text_hit_still_checks_the_recorded_extent() {
     let cache = FrozenImportCacheIn::new_in(super::head_tests::a());
     let text = "fn f() {}";
     let digest = ContentId::of("blaze.head-record.text.v1", text.as_bytes()).0;
-    let len = u32::try_from(text.len()).expect("short text");
+    let len = crate::must_ok(u32::try_from(text.len()), "short text");
     assert!(cache.verify_text(ItemKey(1), len, None, digest, text));
     assert!(!cache.verify_text(ItemKey(1), len - 1, None, digest, text));
     assert!(!cache.verify_text(ItemKey(1), len, None, digest, "fn fX) {}"));
@@ -3499,7 +3893,12 @@ fn verified_text_hit_still_checks_the_recorded_extent() {
 
 #[cfg(test)]
 mod singleflight_hook_tests {
-    use super::*;
+    use super::{
+        ConstFail, ConstValues, ContentId, FrozenHead, FrozenImportCache, FrozenImportPlans,
+        HeadCells, Index, Keys, Known, KnownClaim, KnownHeads, LibKey, NamesSource, Pointers,
+        Prepares, SeededHeads, SeededHeadsOpts, Store, StoreConsts, Want, checker_of,
+        file_frozen_cached, freeze,
+    };
 
     #[test]
     fn primitive_lengths_freeze_without_an_evaluator() {
@@ -3513,7 +3912,7 @@ mod singleflight_hook_tests {
         });
         let mut count = 0;
         for want in cells(names).iter().copied().filter(|w| matches!(w, Want::Adt(_))) {
-            let (_, reads) = source.cell(want).expect("a primitive length needs no evaluator");
+            let (_, reads) = crate::must_ok(source.cell(want), "a primitive length needs no evaluator");
             assert_eq!(reads.consts.len(), 1, "32 is already a literal in the type builder");
             assert_eq!(reads.consts[0].1, 1024);
             count += 1;
@@ -3558,9 +3957,9 @@ mod singleflight_hook_tests {
         use crate::front2::{anon::Ask, consts::literal_cast};
         use blaze_typeck::{PNode, UintTy};
         let (names, _, _) = world_of("#![no_std]\npub struct A;");
-        let module = names.root_module(0).expect("app root");
+        let module = crate::must_some(names.root_module(0), "app root");
         let cast = |text: &str, ty| {
-            let ask = Ask::of(module, PNode::Uint(ty), parser::Edition::Edition2021, text).expect("typed expression");
+            let ask = crate::must_some(Ask::of(module, PNode::Uint(ty), parser::Edition::Edition2021, text), "typed expression");
             literal_cast(names, &ask)
         };
         assert_eq!(cast("-1i8 as u16", UintTy::U16), Some(65535));
@@ -3589,7 +3988,7 @@ mod singleflight_hook_tests {
             pub const N: usize = 16;
             pub struct Pair { pub left: [u8; N], pub right: [u8; N] }");
         let wants = cells(records);
-        let pair = wants.iter().copied().find(|w| matches!(w, Want::Adt(_))).expect("Pair");
+        let pair = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Adt(_))), "Pair");
         let reads = Recorder::new(RecorderOpts { alloc: a() });
         let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
         let index = Index::from_source_in(records, &[CORE_AT], a()).unwrap_or_else(|_| panic!("lang index"));
@@ -3599,14 +3998,14 @@ mod singleflight_hook_tests {
             names: records, sized, pointers: Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a(),
             consts: Some(&mut values), known: None, owners: None,
         });
-        let (_, first) = source.cell(pair).expect("freeze Pair");
+        let (_, first) = crate::must_ok(source.cell(pair), "freeze Pair");
         let &[(key, 16)] = first.consts else { panic!("both fields must share N") };
         let attempts = source.attempts;
-        assert_eq!(source.cell(pair).expect("cached Pair").1.consts, &[(key, 16)]);
+        assert_eq!(crate::must_ok(source.cell(pair), "cached Pair").1.consts, &[(key, 16)]);
         assert_eq!(source.attempts, attempts);
         drop(source);
         assert_eq!(values.calls, 1);
-        assert!(reads.finish().expect("evaluation reads").contains(&TableRead::Text { key }));
+        assert!(crate::must_ok(reads.finish(), "evaluation reads").contains(&TableRead::Text { key }));
     }
 
     #[test]
@@ -3621,11 +4020,11 @@ mod singleflight_hook_tests {
             pub struct Row<T: Bound> { pub value: T }";
         let (records, sized, frame) = world_of(APP);
         let wants = cells(records);
-        let cell = wants.iter().copied().find(|w| matches!(w, Want::Adt(_))).expect("Row");
-        let bound = wants.iter().copied().find(|w| matches!(w, Want::Members(_))).expect("Bound").key();
-        let frozen = freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()).expect("freeze Row");
+        let cell = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Adt(_))), "Row");
+        let bound = crate::must_some(wants.iter().copied().find(|w| matches!(w, Want::Members(_))), "Bound").key();
+        let frozen = crate::must_ok(freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()), "freeze Row");
         let plans = FrozenImportPlans::new(blaze_own::testing::heap().shared());
-        let head = FrozenHead::read(&frozen.bytes).expect("read Row");
+        let head = crate::must_ok(FrozenHead::read(&frozen.bytes), "read Row");
         let import = |head: FrozenHead<'_>, prefile: bool| {
             let (records, sized, frame) = world_of(APP);
             let reads = Recorder::new(RecorderOpts { alloc: a() });
@@ -3633,11 +4032,11 @@ mod singleflight_hook_tests {
             let store = Store::new(sized, frame, a());
             let keys = Keys::new_in(a());
             if prefile {
-                keys.item(bound).expect("prefile Bound");
+                crate::must_ok(keys.item(bound), "prefile Bound");
             }
-            file_frozen_cached(names, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()).expect("import Row");
+            crate::must_ok(file_frozen_cached(names, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()), "import Row");
             assert!(keys.origin(checker_of(bound)).is_some());
-            reads.finish().expect("import reads")
+            crate::must_ok(reads.finish(), "import reads")
         };
         let baseline = import(head, false);
         assert!(baseline.contains(&TableRead::Names(NameCell::Beginning { first: checker_of(bound).0.to_be_bytes() })));

@@ -127,6 +127,18 @@ fn underscore_import_brings_a_trait_into_scope() {
     assert!(s.errors(root).is_empty(), "{:?}", s.errors(root));
 }
 
+#[test]
+fn an_anonymous_reexport_cannot_widen_the_traits_visibility() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    w.item(a, "T", Namespace::Types, DefKind::Trait, V::Priv);
+    w.use_leaf(a, "self::T", crate::UseForm::Named { rename: crate::Rename::Underscore, types_only: false }, V::Pub);
+    let s = solved(&w);
+    assert!(s.errors(a).iter().any(|e| matches!(e, ScopeError::WiderReexport { .. })));
+    assert_eq!(s.scope(a).traits[0].vis, Visibility::Restricted(a));
+}
+
 /// Rule: a `#[macro_export]` macro an expansion writes is exported from the crate, listed by
 /// the module it was written in for the crate's records.
 #[test]
@@ -241,17 +253,33 @@ fn builtin_types_are_the_last_layer() {
     let s = solved(&w);
     assert!(s.errors(p).is_empty(), "{:?}", s.errors(p));
     let bool_def = crate::builtin_type("bool").map(|d| d.key);
-    assert!(bool_def.is_some_and(crate::is_builtin_type));
+    assert!(bool_def.map_or(false, crate::is_builtin_type));
     assert_eq!(s.def(p, Namespace::Types, "bool"), bool_def);
     assert_eq!(s.def(root, Namespace::Types, "byte"), Some(u8_mod));
 }
 
-/// Rule: `pub(in path)` names a module by path, an alias of an ancestor included (Reference
-/// `vis.scoped.in`: "`path` must be a simple path which resolves to an ancestor module of the
-/// item"); a path to a module that is no ancestor is an error at that item, which is then
-/// private to its module (`g`: `Restricted(b)`), and the crate still resolves.
 #[test]
-fn pub_in_path_through_an_alias() {
+fn dollar_crate_visibility_requires_the_defining_crate() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    let b = w.module(a, "b", V::Pub);
+    for (name, krate) in [("local", 1), ("foreign", 2)] {
+        w.fun(b, name, V::In("crate::a"));
+        let item = w.d(b).items.last_mut().expect("function");
+        let crate::WrittenVis::In(path) = &mut item.vis else { panic!("restricted function") };
+        path.kind = crate::PathKind::DollarCrate(super::crate_key(krate));
+    }
+    let s = solved(&w);
+    let vis = |name: N| s.scope(b).get(Namespace::Values, name).map(|b| b.vis);
+    assert_eq!(vis("local"), Some(Visibility::Restricted(a)));
+    assert_eq!(vis("foreign"), Some(Visibility::Restricted(b)));
+    assert_eq!(s.errors(b).iter().filter(|e| matches!(e, ScopeError::RestrictedNotAncestor { .. })).count(), 1);
+}
+
+/// A restriction must use each ancestor’s own name, even through chains of aliases.
+#[test]
+fn pub_in_rejects_aliases_for_every_binding_kind() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
     let a = w.module(root, "a", V::Pub);
@@ -259,14 +287,27 @@ fn pub_in_path_through_an_alias() {
     w.module(root, "c", V::Pub);
     w.use_as(root, "a", "x", V::Pub);
     w.use_as(root, "c", "y", V::Pub);
+    w.use_as(root, "crate::x", "again", V::Pub);
+    let src = w.module(root, "src", V::Pub);
+    w.fun(src, "from_glob", V::Pub);
+    w.fun(root, "named", V::Pub);
     w.fun(b, "f", V::In("crate::x"));
     w.fun(b, "g", V::In("crate::y"));
+    w.use_(b, "crate::named", V::In("crate::again"));
+    w.use_as(b, "crate::named", "limited", V::In("crate::y"));
+    w.glob(b, "crate::src", V::In("crate::again"));
+    w.extern_crate(b, crate::ExternTarget::SelfCrate, crate::Rename::To("this"), V::In("crate::x"));
+    w.extern_crate(b, crate::ExternTarget::SelfCrate, crate::Rename::Underscore, V::In("crate::y"));
     let s = solved(&w);
     let vis = |name: N| s.scope(b).get(Namespace::Values, name).map(|b| b.vis);
-    assert_eq!(vis("f"), Some(Visibility::Restricted(a)));
+    assert_eq!(vis("f"), Some(Visibility::Restricted(b)));
     assert_eq!(vis("g"), Some(Visibility::Restricted(b)));
+    assert_eq!(vis("named"), vis("f"));
+    assert_eq!(vis("limited"), vis("g"));
+    assert_eq!(s.binding(b, Namespace::Values, "from_glob").map(|p| p.vis), vis("f"));
+    assert_eq!(s.scope(b).get(Namespace::Types, "this").map(|p| p.vis), vis("f"));
     let bad: Vec<_> =
         s.errors(b).iter().filter(|e| matches!(e, ScopeError::RestrictedNotAncestor { .. })).collect();
-    assert_eq!(bad.len(), 1, "{:?}", s.errors(b));
-    
+    assert_eq!(bad.len(), 7, "{:?}", s.errors(b));
+    assert_eq!(s.errors(b).len(), bad.len(), "{:?}", s.errors(b));
 }

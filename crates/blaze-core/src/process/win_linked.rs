@@ -8,7 +8,7 @@
 use core::time::Duration;
 
 use blaze_mem::{Frame, Tag as MemTag};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap};
 use blaze_sys::windows::{
     Handle, OwnedHandle, WinError,
     confine::{JobLimits, JobObject},
@@ -21,7 +21,7 @@ use blaze_sys::windows::{
     io::{create_pipe_pair, peek_pipe_available},
     threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, SpawnStdio,
-        Wait, process_exit_code, resume_thread, spawn_with_stdio, terminate_process,
+        STILL_ACTIVE, Wait, process_exit_code, resume_thread, spawn_with_stdio, terminate_process,
         wait_for_single_object,
     },
     u32_to_usize,
@@ -49,7 +49,9 @@ const KILL_WAIT_MS: u32 = 5_000;
 /// Bump arena capacity reserved for one spawn's UTF-16 path and `PATH` lookup buffers.
 const SPAWN_FRAME_BYTES: usize = 256 << 10;
 
-type WideBuf<'a> = OwnVec<u16, &'a Frame>;
+fn wide_buf<'a>(alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u16>, impl FnOnce(cap::Vec<u16>) + 'a> {
+    LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc))
+}
 
 /// How a Windows linked child is started.
 pub struct RunLink<'a> {
@@ -99,7 +101,7 @@ impl DeadlinePipe {
                         {
                             Ok(Once::Ready(Read::Closed))
                         }
-                        Err(err) => Err(io::Error::from_raw_os_error(err.code().cast_signed())),
+                        Err(err) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(err.code().to_ne_bytes()))),
                     }
                 }
                 Ok(_) => {
@@ -119,7 +121,7 @@ impl DeadlinePipe {
                 {
                     Ok(Once::Ready(Read::Closed))
                 }
-                Err(err) => Err(io::Error::from_raw_os_error(err.code().cast_signed())),
+                Err(err) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(err.code().to_ne_bytes()))),
             }
         });
         match waited {
@@ -170,15 +172,13 @@ impl LinkedChild {
             clock,
         ) {
             Ok(wait::Waited::Ready(())) => {
-                let exit = self.read_exit_code()?;
-                self.reaped = true;
+                let exit = self.signaled_exit()?;
                 if self.own_group {
                     // Clean up any surviving grandchildren inside the job after reading the
                     // leader's exit code.
-                    if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
-                        let _ = err;
-                    }
+                    self.terminate_job(LinkOp::KillGroup)?;
                 }
+                self.reaped = true;
                 Ok(Waited::Ended(exit))
             }
             Ok(wait::Waited::Deadline) => Ok(Waited::Running(self)),
@@ -188,102 +188,69 @@ impl LinkedChild {
 
     /// Terminates every process in the child's Job Object and returns its exit status.
     /// Refused with [`LinkOp::NotOwnGroup`] when started with `own_group: false`.
-    pub fn kill_group(mut self) -> Result<Exit, LinkError> {
+    pub fn kill_group(self) -> Result<Exit, LinkError> {
         if !self.own_group {
             return Err(self.error(LinkOp::NotOwnGroup, 0));
         }
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => {
-                self.reaped = true;
-                if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
-                    let _ = err;
-                }
-                return Ok(Exit::Exited(code.cast_signed()));
-            }
-            Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
-        }
-        if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
-            return match process_exit_code(self.process.handle()) {
-                Ok(Some(code)) => {
-                    self.reaped = true;
-                    Ok(Exit::Exited(code.cast_signed()))
-                }
-                Ok(None) | Err(_) => Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
-            };
-        }
+        self.terminate_job(LinkOp::KillGroup)?;
         self.wait_and_read_after_kill(LinkOp::KillGroup)
     }
 
     /// Forcibly terminates the child process (and closes its Job Object) and returns its exit.
-    pub fn kill_now(mut self) -> Result<Exit, LinkError> {
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => {
-                self.reaped = true;
-                return Ok(Exit::Exited(code.cast_signed()));
-            }
-            Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
-        }
-        if let Err(err) = terminate_process(self.process.handle(), KILL_EXIT_CODE) {
-            if err.code() == ERROR_ACCESS_DENIED {
-                match process_exit_code(self.process.handle()) {
-                    Ok(Some(code)) => {
-                        self.reaped = true;
-                        return Ok(Exit::Exited(code.cast_signed()));
-                    }
-                    Ok(None) | Err(_) => {
-                        return Err(self.error(LinkOp::KillGroup, err.code().cast_signed()));
-                    }
-                }
-            }
-            return Err(self.error(LinkOp::KillGroup, err.code().cast_signed()));
-        }
+    pub fn kill_now(self) -> Result<Exit, LinkError> {
+        self.terminate_leader(LinkOp::KillGroup)?;
         self.wait_and_read_after_kill(LinkOp::KillGroup)
     }
 
     /// Asks the child (and its job when `own_group` is set) to terminate.
     pub fn terminate(&self) -> Result<(), LinkError> {
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
-        }
-        let res = if self.own_group {
-            self.job.terminate(KILL_EXIT_CODE)
+        if self.own_group {
+            self.terminate_job(LinkOp::Terminate)
         } else {
-            terminate_process(self.process.handle(), KILL_EXIT_CODE)
-        };
-        match res {
+            self.terminate_leader(LinkOp::Terminate)
+        }
+    }
+
+    fn terminate_job(&self, op: LinkOp) -> Result<(), LinkError> {
+        // A signaled leader says nothing about descendants still in the job.
+        self.job.terminate(KILL_EXIT_CODE)
+            .map_err(|err| self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes())))
+    }
+
+    fn terminate_leader(&self, op: LinkOp) -> Result<(), LinkError> {
+        match terminate_process(self.process.handle(), KILL_EXIT_CODE) {
             Ok(()) => Ok(()),
             Err(err) if err.code() == ERROR_ACCESS_DENIED => {
-                match process_exit_code(self.process.handle()) {
-                    Ok(Some(_)) => Ok(()),
-                    Ok(None) | Err(_) => Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+                // TerminateProcess also reports ACCESS_DENIED for an already exited process.
+                match wait_for_single_object(self.process.handle(), 0) {
+                    Ok(Wait::Signaled) => Ok(()),
+                    Ok(Wait::TimedOut | Wait::Abandoned) => Err(self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes()))),
+                    Err(wait) => Err(self.error(LinkOp::Wait, i32::from_ne_bytes(wait.code().to_ne_bytes()))),
                 }
             }
-            Err(err) => Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+            Err(err) => Err(self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes()))),
         }
     }
 
     fn wait_and_read_after_kill(mut self, op: LinkOp) -> Result<Exit, LinkError> {
         match wait_for_single_object(self.process.handle(), KILL_WAIT_MS) {
-            Ok(Wait::Signaled | Wait::Abandoned) => {
-                let exit = self.read_exit_code()?;
+            Ok(Wait::Signaled) => {
+                let exit = self.signaled_exit()?;
                 self.reaped = true;
                 Ok(exit)
             }
-            Ok(Wait::TimedOut) => Err(self.error(op, 0)),
-            Err(err) => Err(self.error(op, err.code().cast_signed())),
+            Ok(Wait::TimedOut | Wait::Abandoned) => Err(self.error(op, 0)),
+            Err(err) => Err(self.error(op, i32::from_ne_bytes(err.code().to_ne_bytes()))),
         }
     }
 
-    fn read_exit_code(&self) -> Result<Exit, LinkError> {
-        match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => Ok(Exit::Exited(code.cast_signed())),
-            Ok(None) => Err(self.error(LinkOp::Reap, 0)),
-            Err(err) => Err(self.error(LinkOp::Reap, err.code().cast_signed())),
-        }
+    fn signaled_exit(&self) -> Result<Exit, LinkError> {
+        // Only called after a successful wait. The process has exited, so the
+        // sentinel that process_exit_code maps to None is the actual code 259.
+        let code = process_exit_code(self.process.handle())
+            .map_err(|err| self.error(LinkOp::Reap, i32::from_ne_bytes(err.code().to_ne_bytes())))?
+            .unwrap_or(STILL_ACTIVE);
+        Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
     }
 
     fn error(&self, op: LinkOp, os: i32) -> LinkError {
@@ -307,51 +274,52 @@ fn refuse_command(command: &Command, op: LinkOp, os: i32) -> LinkError {
     LinkError { program: PathBuf::from(command.program.as_os_str()), op, os }
 }
 
+fn encoding_error(command: &Command, error: io::Error) -> LinkError {
+    let code = match error.raw_os_error() {
+        Some(os) => os,
+        None if error.kind() == io::ErrorKind::OutOfMemory => {
+            i32::from_ne_bytes(ERROR_NOT_ENOUGH_MEMORY.to_ne_bytes())
+        }
+        None => i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes()),
+    };
+    refuse_command(command, LinkOp::Spawn, code)
+}
+
 /// Encodes `os` as a NUL-terminated UTF-16 sequence into `out`, refusing embedded NULs.
-fn encode_wide_nul_into(os: &OsStr, out: &mut WideBuf<'_>) -> Result<(), WinError> {
+fn encode_wide_nul_into(os: &OsStr, out: &mut cap::Vec<u16>) -> Result<(), WinError>
+using alloc: Alloc<'_>
+{
     out.clear();
-    out.reserve(os.len() + 1);
+    out.try_reserve(os.len() + 1).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))?;
     for unit in os.encode_wide() {
         if unit == 0 {
             return Err(WinError(ERROR_INVALID_PARAMETER));
         }
-        out.push(unit);
+        out.try_push(unit).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))?;
     }
-    out.push(0);
-    Ok(())
+    out.try_push(0).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))
 }
 
 /// Returns `true` iff `path` names an existing non-directory file on Windows.
-fn is_existing_file(path: &Path, scratch: &mut WideBuf<'_>) -> bool {
-    match encode_wide_nul_into(path.as_os_str(), scratch) {
-        Ok(()) => {}
-        Err(err) => {
-            let _ = err;
-            return false;
-        }
-    }
-    let Some(cstr) = WideCStr::new(scratch.as_slice()) else {
-        return false;
-    };
-    match get_file_attributes(cstr) {
-        Ok(attrs) => (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0,
-        Err(err) => {
-            let _ = err;
-            false
-        }
-    }
+fn is_existing_file(path: &Path, scratch: &mut cap::Vec<u16>) -> Result<bool, WinError>
+using alloc: Alloc<'_>
+{
+    encode_wide_nul_into(path.as_os_str(), scratch)?;
+    let cstr = WideCStr::new(scratch.as_slice()).ok_or(WinError(ERROR_INVALID_PARAMETER))?;
+    Ok(get_file_attributes(cstr).is_ok_and(|attrs| (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0))
 }
 
 /// Resolves `program` against `dir` and `env`'s `PATH` (case-insensitive) into `out`.
 /// Returns `Ok(true)` when `out` holds a NUL-terminated resolved path, or `Ok(false)` for a bare
 /// name not found in `env`'s `PATH` so `CreateProcessW` uses Windows' standard System32 search.
-fn resolve_program_into<'a>(
+fn resolve_program_into(
     program: &Path,
     env: &[(OsString, OsString)],
     dir: &Path,
-    frame: &'a Frame,
-    out: &mut WideBuf<'a>,
-) -> Result<bool, WinError> {
+    out: &mut cap::Vec<u16>,
+) -> Result<bool, WinError>
+using alloc: Alloc<'_>
+{
     let mut has_sep = false;
     for unit in program.as_os_str().encode_wide() {
         if unit == 0 {
@@ -380,11 +348,9 @@ fn resolve_program_into<'a>(
         return Ok(false);
     };
 
-    let mut path_units: WideBuf<'a> = OwnVec::new_in(frame);
-    for unit in path_val.encode_wide() {
-        path_units.push(unit);
-    }
-    let mut probe_scratch: WideBuf<'a> = OwnVec::new_in(frame);
+    let mut path_units = wide_buf(alloc);
+    path_units.try_extend_from_iter(path_val.encode_wide()).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))?;
+    let mut probe_scratch = wide_buf(alloc);
     let has_ext = program.extension().is_some();
     for part in path_units.as_slice().split(|&u| u == u16::from(b';')) {
         if part.is_empty() {
@@ -397,7 +363,7 @@ fn resolve_program_into<'a>(
         } else {
             dir.join(entry_path).join(program)
         };
-        if is_existing_file(&base, &mut probe_scratch) {
+        if is_existing_file(&base, &mut probe_scratch)? {
             encode_wide_nul_into(base.as_os_str(), out)?;
             return Ok(true);
         }
@@ -405,7 +371,7 @@ fn resolve_program_into<'a>(
             let mut with_exe = base.into_os_string();
             with_exe.push(".exe");
             let candidate = PathBuf::from(with_exe);
-            if is_existing_file(&candidate, &mut probe_scratch) {
+            if is_existing_file(&candidate, &mut probe_scratch)? {
                 encode_wide_nul_into(candidate.as_os_str(), out)?;
                 return Ok(true);
             }
@@ -433,7 +399,7 @@ fn inherit_or_null(stream: StdStream, writable: bool) -> Result<OwnedHandle, Win
 }
 
 fn prepare_streams(command: &Command, streams: Streams) -> Result<PreparedStreams, LinkError> {
-    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, i32::from_ne_bytes(err.code().to_ne_bytes()));
     let mut inherits_console = false;
 
     let child_in = match streams.stdin {
@@ -502,31 +468,33 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     // cleanup for all `ParentDeath` modes.
     let _ = link.parent_death;
 
-    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
-    let map_io = |err: io::Error| {
-        refuse_command(
-            command,
-            LinkOp::Spawn,
-            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER.cast_signed()),
-        )
-    };
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, i32::from_ne_bytes(err.code().to_ne_bytes()));
+    let map_io = |err| encoding_error(command, err);
 
     let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
         .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
-    let mut app_wide: WideBuf<'_> = OwnVec::new_in(&frame);
-    let has_app =
-        resolve_program_into(&command.program, &command.env, &command.dir, &frame, &mut app_wide)
-            .map_err(map_win)?;
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut app_wide = wide_buf(alloc);
+    let has_app = with alloc = alloc {
+        resolve_program_into(&command.program, &command.env, &command.dir, &mut app_wide)
+    }.map_err(map_win)?;
     let argv0 = match link.arg0 {
         Some(arg0) => Path::new(arg0),
         None => command.program.as_path(),
     };
-    let mut cmd_line = crate::create_process::command_line(argv0, &command.args).map_err(map_io)?;
-    let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
-    let mut dir_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    // The environment can exceed the PATH scratch frame's bound.
+    let encoded = Frame::new(MemTag::Frames).map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+    let (mut cmd_line, env_block) = with alloc = Alloc::of(&encoded) {
+        (
+            crate::create_process::command_line(argv0, &command.args).map_err(map_io)?,
+            crate::create_process::environment(&command.env).map_err(map_io)?,
+        )
+    };
+    let mut dir_wide = wide_buf(alloc);
     let has_dir = !command.dir.as_os_str().is_empty();
     if has_dir {
-        encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide).map_err(map_win)?;
+        with alloc = alloc { encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide) }.map_err(map_win)?;
     }
 
     let streams = prepare_streams(command, link.streams)?;
@@ -622,28 +590,28 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
 /// with `NUL` stdio and no Job Object so the child outlives the parent.
 pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
     validate_command(command)?;
-    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
-    let map_io = |err: io::Error| {
-        refuse_command(
-            command,
-            LinkOp::Spawn,
-            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER.cast_signed()),
-        )
-    };
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, i32::from_ne_bytes(err.code().to_ne_bytes()));
+    let map_io = |err| encoding_error(command, err);
 
     let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
         .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
-    let mut app_wide: WideBuf<'_> = OwnVec::new_in(&frame);
-    let has_app =
-        resolve_program_into(&command.program, &command.env, &command.dir, &frame, &mut app_wide)
-            .map_err(map_win)?;
-    let mut cmd_line =
-        crate::create_process::command_line(&command.program, &command.args).map_err(map_io)?;
-    let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
-    let mut dir_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut app_wide = wide_buf(alloc);
+    let has_app = with alloc = alloc {
+        resolve_program_into(&command.program, &command.env, &command.dir, &mut app_wide)
+    }.map_err(map_win)?;
+    let encoded = Frame::new(MemTag::Frames).map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+    let (mut cmd_line, env_block) = with alloc = Alloc::of(&encoded) {
+        (
+            crate::create_process::command_line(&command.program, &command.args).map_err(map_io)?,
+            crate::create_process::environment(&command.env).map_err(map_io)?,
+        )
+    };
+    let mut dir_wide = wide_buf(alloc);
     let has_dir = !command.dir.as_os_str().is_empty();
     if has_dir {
-        encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide).map_err(map_win)?;
+        with alloc = alloc { encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide) }.map_err(map_win)?;
     }
 
     let null_in = open_null_device(false, true).map_err(map_win)?;
@@ -690,7 +658,11 @@ fn wait_os(error: &wait::WaitError) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Clock as _, Command, Deadline, DeadlinePipe, DropWith, Duration, Exit, Input, LinearGuard,
+        OsString, Output, ParentDeath, PathBuf, Read, RunLink, Sandbox, Streams, Waited, cap,
+        start_detached, start_run, wait,
+    };
     use crate::wait::Monotonic;
 
     fn cmd(args: &[&str]) -> Command {
@@ -709,12 +681,13 @@ mod tests {
         pipe: &DeadlinePipe,
         bound: Deadline,
         clock: &Monotonic,
-    ) -> OwnVec<u8, blaze_own::Alloc<'static>> {
-        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
+    ) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>)> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let mut buf = [0u8; 256];
         loop {
-            match pipe.read_some(&mut buf, bound, clock).expect("pipe read") {
-                Read::Bytes(n) => out.extend_from_slice(&buf[..n]),
+            match crate::ok(pipe.read_some(&mut buf, bound, clock)) {
+                Read::Bytes(n) => with alloc = alloc { out.extend_from_slice(&buf[..n]) },
                 Read::Closed => break,
                 Read::Deadline => panic!("pipe read hit deadline before closing"),
             }
@@ -734,34 +707,41 @@ mod tests {
             arg0: None,
             parent_death: ParentDeath::Kernel,
         };
-        let started = start_run(&cmd(&["/C", "echo", "hello"]), &link).expect("cmd.exe starts");
-        let stdout = started.stdout.expect("stdout pipe");
+        let started = crate::ok(start_run(&cmd(&["/C", "echo", "hello"]), &link));
+        let stdout = crate::some(started.stdout);
         let bytes = drain_pipe(&stdout, bound, &clock);
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(0));
-        let text = core::str::from_utf8(bytes.as_slice()).expect("utf8 stdout");
+        let text = crate::ok(core::str::from_utf8(bytes.as_slice()));
         assert!(text.trim() == "hello", "expected 'hello', got {text:?}");
 
         // 2. stderr capture + exit 0
         let started =
-            start_run(&cmd(&["/C", "echo errline 1>&2"]), &link).expect("cmd.exe stderr starts");
-        let stderr = started.stderr.expect("stderr pipe");
+            crate::ok(start_run(&cmd(&["/C", "echo errline 1>&2"]), &link));
+        let stderr = crate::some(started.stderr);
         let err_bytes = drain_pipe(&stderr, bound, &clock);
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(0));
-        let err_text = core::str::from_utf8(err_bytes.as_slice()).expect("utf8 stderr");
+        let err_text = crate::ok(core::str::from_utf8(err_bytes.as_slice()));
         assert!(err_text.trim() == "errline", "expected 'errline', got {err_text:?}");
 
         // 3. non-zero exit code 7
-        let started = start_run(&cmd(&["/C", "exit", "/B", "7"]), &link).expect("cmd.exe exit 7");
-        let Waited::Ended(exit) = started.child.wait_until_on(bound, &clock).expect("wait") else {
+        let started = crate::ok(start_run(&cmd(&["/C", "exit", "/B", "7"]), &link));
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(7));
+
+        // A signaled process may have returned the numeric value of STILL_ACTIVE.
+        let started = crate::ok(start_run(&cmd(&["/C", "exit", "/B", "259"]), &link));
+        let Waited::Ended(exit) = crate::ok(started.child.wait_until_on(bound, &clock)) else {
+            panic!("cmd.exe still running");
+        };
+        assert_eq!(exit, Exit::Exited(259));
     }
 
     #[test]
@@ -775,11 +755,10 @@ mod tests {
         };
         // Pure `cmd.exe` built-in loop (zero external exe / `PATH` / Winsock dependencies); stays
         // alive until `drop(child)` tears down the `KILL_ON_JOB_CLOSE` Job Object.
-        let started = start_run(&cmd(&["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"]), &link)
-            .expect("sleeper starts");
+        let started = crate::ok(start_run(&cmd(&["/C", "for", "/L", "%i", "in", "(1,0,2)", "do", "@rem"]), &link));
         let pid = started.child.pid();
         let soon = Deadline::after(clock.now(), Duration::from_millis(50));
-        let child = match started.child.wait_until_on(soon, &clock).expect("wait") {
+        let child = match crate::ok(started.child.wait_until_on(soon, &clock)) {
             Waited::Running(child) => child,
             Waited::Ended(exit) => {
                 panic!("expected long-running child to still be alive after 50ms, ended with {exit:?}");
@@ -814,7 +793,7 @@ mod tests {
 
     #[test]
     fn windows_start_detached_returns_valid_pid() {
-        let pid = start_detached(&cmd(&["/C", "exit", "/B", "0"])).expect("detached cmd starts");
+        let pid = crate::ok(start_detached(&cmd(&["/C", "exit", "/B", "0"])));
         assert!(pid > 0, "expected positive Windows PID, got {pid}");
     }
 }

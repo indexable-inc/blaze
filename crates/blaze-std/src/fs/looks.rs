@@ -26,10 +26,10 @@ use core::{cmp::Ordering, fmt};
 
 use blaze_core::{DirName, Done, Effect, FileName, Listing, Names, STAMP_MOST, Stamp as Stamped, Tag};
 use blaze_mem::Frame;
-use blaze_own::{Share as _, Vec as OwnVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, Vec as OwnVec, cap::Vec as CapVec};
 
-use super::{Arc, Dir, EntryKind, FsError, FsKind, FsOp, Meta, Rights, Vec, call, unexpected};
-use crate::{Stopped, cx::Cx, io::Ends, mem::Bytes, path::Path};
+use super::{Arc, Dir, EntryKind, FsError, FsKind, FsOp, Meta, Rights, Vec, call, scratch_oom, unexpected};
+use crate::{Stopped, cx::Cx, int::idx, io::Ends, mem::Bytes, path::Path, safety::IntNarrowExt as _};
 
 /// What one path is now, from a batched look ([`Dir::looks`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -313,7 +313,7 @@ impl Facts<'_> {
     pub fn failure(&self, i: usize) -> Option<&FsError> {
         let row = u32::try_from(i).ok()?;
         let at = self.failed.binary_search_by_key(&row, |(row, _)| *row).ok()?;
-        self.errors.get(self.failed[at].1 as usize)
+        self.errors.get(idx(self.failed[at].1))
     }
 
     /// Folders listed whole by this call: one [`Effect::Entries`] each.
@@ -406,35 +406,43 @@ impl<P: Rights> Dir<P> {
 
         // The rows by folder, each folder's in the order asked (so by their names' bytes: one
         // folder's paths share the text before the name). At most STAMP_MOST rows: a `u32`.
-        let mut order: OwnVec<u32, &Frame> = OwnVec::new_in(frame);
-        room(&mut order, n)?;
-        for row in 0..n {
-            order.push(row as u32);
+        // Each group, batch entry and error accounts for at least one row.
+        const _: () = assert!(STAMP_MOST < idx(u32::MAX));
+        let alloc = Alloc::of(frame);
+        let no_room = |error| FactsError::OutOfMemory(scratch_oom(error, COLUMNS));
+        let mut order = LinearGuard::new(CapVec::<u32>::new(), move |v| v.drop_with(alloc));
+        with alloc = alloc {
+            order.try_reserve(n).map_err(no_room)?;
+            for row in 0..n {
+                order.push(row.trunc_u32());
+            }
         }
         order.sort_unstable_by(|a, b| {
-            folder_of(&paths[*a as usize]).cmp(folder_of(&paths[*b as usize])).then(a.cmp(b))
+            folder_of(&paths[idx(*a)]).cmp(folder_of(&paths[idx(*b)])).then(a.cmp(b))
         });
-        let mut groups: OwnVec<Group, &Frame> = OwnVec::new_in(frame);
+        let mut groups = LinearGuard::new(CapVec::<Group>::new(), move |v| v.drop_with(alloc));
         let mut from = 0;
         while from < n {
-            let folder = folder_of(&paths[order[from] as usize]);
+            let folder = folder_of(&paths[idx(order[from])]);
             let mut to = from + 1;
-            while to < n && folder_of(&paths[order[to] as usize]) == folder {
+            while to < n && folder_of(&paths[idx(order[to])]) == folder {
                 to += 1;
             }
-            room(&mut groups, 1)?;
-            groups.push(Group { from: from as u32, to: to as u32, folder_at: FOLDER, dir: None, tag: None });
+            with alloc = alloc {
+                groups.try_reserve(1).map_err(no_room)?;
+                groups.push(Group { from: from.trunc_u32(), to: to.trunc_u32(), folder_at: FOLDER, dir: None, tag: None });
+            }
             from = to;
         }
 
         // The one stamp batch: each stamped path, and each listed folder's own name (whether it
         // is there decides what a failed listing means). `batch[k]` is the row of name `k`.
         let mut names = Names::default();
-        let mut batch: OwnVec<u32, &Frame> = OwnVec::new_in(frame);
+        let mut batch = LinearGuard::new(CapVec::<u32>::new(), move |v| v.drop_with(alloc));
         let mut joined = Bytes::new_in(frame, JOINED);
         for group in groups.iter_mut() {
-            let rows = &order[group.from as usize..group.to as usize];
-            let folder = folder_of(&paths[rows[0] as usize]);
+            let rows = &order[idx(group.from)..idx(group.to)];
+            let folder = folder_of(&paths[idx(rows[0])]);
             if rows.len() >= S::BULK_AT {
                 if folder.is_empty() {
                     // clone: the directory's own name, a refcount.
@@ -445,15 +453,17 @@ impl<P: Rights> Dir<P> {
                 names.push_checked(text);
                 let name = FileName::new(text).expect("a directory's name and a path's folder joined are a name");
                 group.dir = Some(DirName::Named(name));
-                room(&mut batch, 1)?;
-                group.folder_at = batch.len() as u32;
-                batch.push(FOLDER);
+                with alloc = alloc {
+                    batch.try_reserve(1).map_err(no_room)?;
+                    group.folder_at = batch.len().trunc_u32();
+                    batch.push(FOLDER);
+                }
                 continue;
             }
-            room(&mut batch, rows.len())?;
+            with alloc = alloc { batch.try_reserve(rows.len()).map_err(no_room)?; }
             for &row in rows {
-                names.push_checked(beneath(&self.base, &mut joined, paths[row as usize].as_str()).map_err(FactsError::OutOfMemory)?);
-                batch.push(row);
+                names.push_checked(beneath(&self.base, &mut joined, paths[idx(row)].as_str()).map_err(FactsError::OutOfMemory)?);
+                with alloc = alloc { batch.push(row); }
             }
         }
 
@@ -464,11 +474,11 @@ impl<P: Rights> Dir<P> {
         let stop = |op, stopped| FactsError::Fs(FsError::new(op, &self.base, FsKind::Stopped(stopped)));
         cx.stopped_by(self.io.now()).map_err(|stopped| stop(FsOp::Stat, stopped))?;
         let asked = batch.len();
-        facts.stamped = asked as u32;
-        let mut frame_stamps: OwnVec<Stamped, &Frame> = OwnVec::new_in(frame);
+        facts.stamped = asked.trunc_u32();
+        let mut frame_stamps = LinearGuard::new(CapVec::<Stamped>::new(), move |v| v.drop_with(alloc));
         let linux_done = if asked > 0 {
-            room(&mut frame_stamps, asked)?;
-            match self.io.linux_stamp_each(cx, &names, |_, stamp| frame_stamps.push(stamp)) {
+            with alloc = alloc { frame_stamps.try_reserve(asked).map_err(no_room)?; }
+            match self.io.linux_stamp_each(cx, &names, |_, stamp| with alloc = alloc { frame_stamps.push(stamp) }) {
                 Some(Ok(())) => true,
                 Some(Err(stopped)) => return Err(stop(FsOp::Stat, stopped)),
                 None => false,
@@ -527,7 +537,7 @@ impl<P: Rights> Dir<P> {
         if let Some(stamps) = stamps_slice {
             for (at, &row) in batch.iter().enumerate() {
                 if row != FOLDER {
-                    facts.stamps[row as usize] = stamps[at];
+                    facts.stamps[idx(row)] = stamps[at];
                 }
             }
         }
@@ -539,7 +549,7 @@ impl<P: Rights> Dir<P> {
                 }
                 continue;
             }
-            let rows = &order[group.from as usize..group.to as usize];
+            let rows = &order[idx(group.from)..idx(group.to)];
             let outcome = match group.tag {
                 Some(tag) => cx.wait(&self.io, tag, Ends::Once),
                 None => {
@@ -554,7 +564,7 @@ impl<P: Rights> Dir<P> {
                 Ok(Done::Failed(error)) => {
                     let own = match (group.folder_at, stamps_slice) {
                         (FOLDER, _) | (_, None) => None,
-                        (at, Some(stamps)) => Some(stamps[at as usize]),
+                        (at, Some(stamps)) => Some(stamps[idx(at)]),
                     };
                     // The folder is not there (or a file is): nothing beneath it is, so its
                     // rows stay gone, as a stat of each says.
@@ -582,7 +592,7 @@ impl<P: Rights> Dir<P> {
 fn room<T>(column: &mut OwnVec<T, &Frame>, more: usize) -> Result<(), FactsError> {
     column
         .try_reserve(more)
-        .map_err(|_| FactsError::OutOfMemory(Stopped::OutOfMemory { arena: COLUMNS, asked: more.saturating_mul(size_of::<T>()) }))
+        .map_err(|error| FactsError::OutOfMemory(scratch_oom(error, COLUMNS)))
 }
 
 /// The text of `path` beneath `base`, joined in `joined` (the task's frame, reused for every
@@ -618,7 +628,7 @@ fn merge<S: Strategy>(stamps: &mut [Stamped], paths: &[Path], rows: &[u32], list
     let last = rows.len().saturating_sub(1);
     let (mut i, mut j) = (0, 0);
     while i < rows.len() && j < listing.len() {
-        let row = rows[i] as usize;
+        let row = idx(rows[i]);
         match leaf_of(&paths[row]).as_bytes().cmp(listing.leaf(j).as_str().as_bytes()) {
             Ordering::Less => i += 1,
             Ordering::Greater => j += 1,
@@ -637,10 +647,10 @@ fn merge<S: Strategy>(stamps: &mut [Stamped], paths: &[Path], rows: &[u32], list
 fn fail_rows(facts: &mut Facts<'_>, rows: &[u32], error: FsError) -> Result<(), FactsError> {
     room(&mut facts.errors, 1)?;
     room(&mut facts.failed, rows.len())?;
-    let index = facts.errors.len() as u32;
+    let index = facts.errors.len().trunc_u32();
     facts.errors.push(error);
     for &row in rows {
-        facts.stamps[row as usize] = Stamped::UNKNOWN;
+        facts.stamps[idx(row)] = Stamped::UNKNOWN;
         facts.failed.push((row, index));
     }
     Ok(())

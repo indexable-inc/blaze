@@ -47,7 +47,7 @@ use super::{
     },
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok};
 
 const TAG: Tag = Tag(1);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -73,10 +73,10 @@ fn key_of(id: u32) -> Key {
 
 /// Deterministic payload for record `id` (48..303 bytes, non-empty and unique per `id`).
 fn payload_of(id: u32) -> std::vec::Vec<u8> {
-    let len = 48 + ((id as usize).wrapping_mul(29) % 256);
+    let len = 48 + (blaze_int::idx(id).wrapping_mul(29) % 256);
     let mut out = std::vec::Vec::with_capacity(len);
     for i in 0..len {
-        out.push(((id as usize).wrapping_mul(37).wrapping_add(i).wrapping_mul(13) & 0xff) as u8);
+        out.push((blaze_int::idx(id).wrapping_mul(37).wrapping_add(i).wrapping_mul(13) & 0xff).to_le_bytes()[0]);
     }
     out
 }
@@ -304,7 +304,7 @@ fn verify_manifest_oracle(
         match reach_of(got_root.tag) {
             TagReach::Indexes => {
                 for idx_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&raw) = idx_chunk.first_chunk::<32>() else { continue };
+                    let Some(&raw) = crate::prefix::<32>(idx_chunk) else { continue };
                     let idx_key = Key(ContentId(raw));
                     let Some(got_idx) = reader.get(&idx_key) else {
                         return Err(broke(CasBroken::DanglingIndex { step, root: name, index: idx_key.0 }));
@@ -313,7 +313,7 @@ fn verify_manifest_oracle(
                         return Err(broke(CasBroken::BadIndexTag { step, root: name, index: idx_key.0, tag: got_idx.tag }));
                     }
                     for rec_chunk in got_idx.bytes.chunks_exact(32) {
-                        let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                        let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                         let rec_key = Key(ContentId(rec_raw));
                         let Some(got_rec) = reader.get(&rec_key) else {
                             return Err(broke(CasBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
@@ -328,7 +328,7 @@ fn verify_manifest_oracle(
             }
             TagReach::RootKeys => {
                 for rec_chunk in got_root.bytes.chunks_exact(32) {
-                    let Some(&rec_raw) = rec_chunk.first_chunk::<32>() else { continue };
+                    let Some(&rec_raw) = crate::prefix::<32>(rec_chunk) else { continue };
                     let rec_key = Key(ContentId(rec_raw));
                     let Some(got_rec) = reader.get(&rec_key) else {
                         return Err(broke(CasBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
@@ -417,7 +417,7 @@ fn run_f929ac3c_forensic(
 
     if age_past_window {
         // Age `seg-7832e071` & `seg-efe44e34` past `WINDOW=16` via unrelated checkout commits.
-        for g in 0..(WINDOW as u32 + 2) {
+        for g in 0..(must_ok(u32::try_from(WINDOW), "window fits in u32") + 2) {
             let mut s = open_proc(&mut sim, &mut next_id, 1, false, Plant::None, root)?;
             let k = put_record(&mut s, 10_000 + g, &mut model)?;
             if let Err(why) = s.root_for("unrelated.age", &[k], ROOT_LIFE_NS) {
@@ -704,7 +704,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
             // Independently catches `CasPlant::ReachedIgnoresYoung` (even with Fix 1 & Fix 2 on).
             3 => {
                 let mut young_recs: std::vec::Vec<(u32, u64)> = std::vec::Vec::new();
-                for _ in 0..=(TIER_SEGMENTS_MOST as u32) {
+                for _ in 0..=(blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST)) {
                     let id = next_rec;
                     next_rec += 1;
                     let mut s = open_proc(&mut sim, &mut next_id, boot, durable, plant, &root)?;
@@ -718,10 +718,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 let mut gc_fx = Vec::new_in(Global);
                 if gc.compact(&mut gc_fx) {
                     settle_one(&mut sim, &mut gc, &mut gc_fx, "op3 young tier merge")?;
-                    if let Some(sliced) = gc.take_sliced()
-                        && sliced.merged
-                        && !sliced.aborted
-                    {
+                    if gc.take_sliced().is_some_and(|sliced| sliced.merged && !sliced.aborted) {
                         tape.reached("young_tier_merge");
                         let reader = open_proc(&mut sim, &mut next_id, boot, false, Plant::None, &root)?;
                         for &(id, seg_gen) in &young_recs {
@@ -798,7 +795,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 };
                 let mut on_disk: std::vec::Vec<Key> = std::vec::Vec::new();
                 for chunk in got.bytes.chunks_exact(32) {
-                    if let Some(&raw) = chunk.first_chunk::<32>() {
+                    if let Some(&raw) = crate::prefix::<32>(chunk) {
                         on_disk.push(Key(ContentId(raw)));
                     }
                 }
@@ -813,7 +810,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
             }
 
             // Op 5: Crash (power cut on durable / process death on non-durable) + recovery!
-            _ => {
+            5.. => {
                 if durable {
                     sim.crash();
                     boot += 1;
@@ -824,12 +821,10 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
                 tape.reached("crash_recovered");
                 // Sync `current_tool_indexes` from the recovered manifest before checking oracle.
                 let reader = open_proc(&mut sim, &mut next_id, boot, false, Plant::None, &root)?;
-                if let Some(rk) = reader.root_named("tool.0")
-                    && let Some(got) = reader.get(&rk)
-                {
+                if let Some(got) = reader.root_named("tool.0").and_then(|rk| reader.get(&rk)) {
                     current_tool_indexes.clear();
                     for chunk in got.bytes.chunks_exact(32) {
-                        if let Some(&raw) = chunk.first_chunk::<32>() {
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
                             current_tool_indexes.push(Key(ContentId(raw)));
                         }
                     }

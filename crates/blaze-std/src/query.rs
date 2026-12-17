@@ -238,21 +238,23 @@ pub fn percent_encode_into<W: fmt::Write>(bytes: &[u8], out: &mut W) -> fmt::Res
             i += 1;
             continue;
         }
-        if i > seg_start
-            && let Some(chunk) = bytes.get(seg_start..i)
-            && let Ok(s) = core::str::from_utf8(chunk)
-        {
-            out.write_str(s)?;
+        if i > seg_start {
+            if let Some(chunk) = bytes.get(seg_start..i) {
+                if let Ok(s) = core::str::from_utf8(chunk) {
+                    out.write_str(s)?;
+                }
+            }
         }
         write_pct_into(b, out)?;
         i += 1;
         seg_start = i;
     }
-    if i > seg_start
-        && let Some(chunk) = bytes.get(seg_start..i)
-        && let Ok(s) = core::str::from_utf8(chunk)
-    {
-        out.write_str(s)?;
+    if i > seg_start {
+        if let Some(chunk) = bytes.get(seg_start..i) {
+            if let Ok(s) = core::str::from_utf8(chunk) {
+                out.write_str(s)?;
+            }
+        }
     }
     Ok(())
 }
@@ -274,11 +276,12 @@ pub fn percent_encode_in<A: Allocator + Copy>(
             i += 1;
             continue;
         }
-        if i > seg_start
-            && let Some(chunk) = bytes.get(seg_start..i)
-            && let Ok(s) = core::str::from_utf8(chunk)
-        {
-            out.try_push_str(s)?;
+        if i > seg_start {
+            if let Some(chunk) = bytes.get(seg_start..i) {
+                if let Ok(s) = core::str::from_utf8(chunk) {
+                    out.try_push_str(s)?;
+                }
+            }
         }
         let triple = pct_triple(b);
         if let Ok(s) = core::str::from_utf8(&triple) {
@@ -287,11 +290,12 @@ pub fn percent_encode_in<A: Allocator + Copy>(
         i += 1;
         seg_start = i;
     }
-    if i > seg_start
-        && let Some(chunk) = bytes.get(seg_start..i)
-        && let Ok(s) = core::str::from_utf8(chunk)
-    {
-        out.try_push_str(s)?;
+    if i > seg_start {
+        if let Some(chunk) = bytes.get(seg_start..i) {
+            if let Ok(s) = core::str::from_utf8(chunk) {
+                out.try_push_str(s)?;
+            }
+        }
     }
     Ok(out)
 }
@@ -308,10 +312,10 @@ fn percent_decode_impl<A: Allocator>(
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'%' {
-            if i > seg_start
-                && let Some(chunk) = bytes.get(seg_start..i)
-            {
-                out.try_extend_from_slice(chunk).map_err(QueryError::Alloc)?;
+            if i > seg_start {
+                if let Some(chunk) = bytes.get(seg_start..i) {
+                    out.try_extend_from_slice(chunk).map_err(QueryError::Alloc)?;
+                }
             }
             let Some(&hi_byte) = bytes.get(i + 1) else {
                 return Err(QueryError::TruncatedPercent { offset: base_offset + i });
@@ -330,10 +334,10 @@ fn percent_decode_impl<A: Allocator>(
             continue;
         }
         if plus_as_space && b == b'+' {
-            if i > seg_start
-                && let Some(chunk) = bytes.get(seg_start..i)
-            {
-                out.try_extend_from_slice(chunk).map_err(QueryError::Alloc)?;
+            if i > seg_start {
+                if let Some(chunk) = bytes.get(seg_start..i) {
+                    out.try_extend_from_slice(chunk).map_err(QueryError::Alloc)?;
+                }
             }
             out.try_push(b' ').map_err(|r| QueryError::Alloc(r.why))?;
             i += 1;
@@ -342,10 +346,10 @@ fn percent_decode_impl<A: Allocator>(
         }
         i += 1;
     }
-    if i > seg_start
-        && let Some(chunk) = bytes.get(seg_start..i)
-    {
-        out.try_extend_from_slice(chunk).map_err(QueryError::Alloc)?;
+    if i > seg_start {
+        if let Some(chunk) = bytes.get(seg_start..i) {
+            out.try_extend_from_slice(chunk).map_err(QueryError::Alloc)?;
+        }
     }
     Ok(())
 }
@@ -457,10 +461,10 @@ fn form_encode_component_into<W: fmt::Write>(text: &str, out: &mut W) -> fmt::Re
             i += 1;
             continue;
         }
-        if i > seg_start
-            && let Some(chunk) = text.get(seg_start..i)
-        {
-            out.write_str(chunk)?;
+        if i > seg_start {
+            if let Some(chunk) = text.get(seg_start..i) {
+                out.write_str(chunk)?;
+            }
         }
         if b == b' ' {
             out.write_char('+')?;
@@ -470,10 +474,10 @@ fn form_encode_component_into<W: fmt::Write>(text: &str, out: &mut W) -> fmt::Re
         i += 1;
         seg_start = i;
     }
-    if i > seg_start
-        && let Some(chunk) = text.get(seg_start..i)
-    {
-        out.write_str(chunk)?;
+    if i > seg_start {
+        if let Some(chunk) = text.get(seg_start..i) {
+            out.write_str(chunk)?;
+        }
     }
     Ok(())
 }
@@ -490,10 +494,10 @@ fn form_encode_component_string<A: Allocator>(
             i += 1;
             continue;
         }
-        if i > seg_start
-            && let Some(chunk) = text.get(seg_start..i)
-        {
-            out.try_push_str(chunk)?;
+        if i > seg_start {
+            if let Some(chunk) = text.get(seg_start..i) {
+                out.try_push_str(chunk)?;
+            }
         }
         if b == b' ' {
             out.try_push('+')?;
@@ -506,10 +510,10 @@ fn form_encode_component_string<A: Allocator>(
         i += 1;
         seg_start = i;
     }
-    if i > seg_start
-        && let Some(chunk) = text.get(seg_start..i)
-    {
-        out.try_push_str(chunk)?;
+    if i > seg_start {
+        if let Some(chunk) = text.get(seg_start..i) {
+            out.try_push_str(chunk)?;
+        }
     }
     Ok(())
 }
@@ -882,15 +886,15 @@ fn format_multipart_into_planted<A: Allocator>(
         if !is_safe_quoted_header_param(part.name) {
             return Err(QueryError::InvalidHeaderField { part_index: idx });
         }
-        if let Some(filename) = part.filename
-            && !is_safe_quoted_header_param(filename)
-        {
-            return Err(QueryError::InvalidHeaderField { part_index: idx });
+        if let Some(filename) = part.filename {
+            if !is_safe_quoted_header_param(filename) {
+                return Err(QueryError::InvalidHeaderField { part_index: idx });
+            }
         }
-        if let Some(ct) = part.content_type
-            && !is_safe_header_value(ct)
-        {
-            return Err(QueryError::InvalidHeaderField { part_index: idx });
+        if let Some(ct) = part.content_type {
+            if !is_safe_header_value(ct) {
+                return Err(QueryError::InvalidHeaderField { part_index: idx });
+            }
         }
         if !plant_skip_collision_check && memmem::find(part.body, crlf_dash_boundary).is_some() {
             return Err(QueryError::BoundaryCollision { part_index: idx });

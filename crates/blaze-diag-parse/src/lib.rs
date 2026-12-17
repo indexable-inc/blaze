@@ -55,7 +55,7 @@ impl<'a> DropWith<Alloc<'a>> for MdInline {
 /// Unmatched delimiters stay literal text. The guard owns the tokens and their strings.
 pub fn parse_inline_markdown_in<'a>(
     input: &str,
-) -> LinearGuard<Vec<MdInline>, impl FnOnce(Vec<MdInline>) + use<'a>> using alloc: Alloc<'a> {
+) -> LinearGuard<Vec<MdInline>, impl FnOnce(Vec<MdInline>) + 'a> using alloc: Alloc<'a> {
     let mut out = LinearGuard::new(Vec::<MdInline>::new(), move |v| v.drop_with_alloc_elems(alloc));
     let bytes = input.as_bytes();
     let n = bytes.len();
@@ -66,8 +66,9 @@ pub fn parse_inline_markdown_in<'a>(
     // Each candidate holds the opener, the tick width or link split, and the closer.
     let mut candidates = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut link = None;
-    let mut close = n;
-    let mut whitespace = n;
+    let has_links = input.contains("](");
+    let mut closes = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
+    let mut url_end = None;
     let mut chars = input.char_indices().rev().peekable();
     while let Some((i, ch)) = chars.next() {
         if ch == '`' {
@@ -76,25 +77,38 @@ pub fn parse_inline_markdown_in<'a>(
                 start = pos;
             }
             let width = i + 1 - start;
+            // A wider run cannot have a disjoint matching run.
+            if width > n - width {
+                continue;
+            }
             if ticks.len() <= width {
                 ticks.resize(width + 1, n);
             }
-            let end = ticks[width];
-            if end != n {
-                candidates.push((start, width, end));
+            if let Some(slot) = ticks.get_mut(width) {
+                let end = core::mem::replace(slot, start);
+                if end != n {
+                    candidates.push((start, width, end));
+                }
             }
-            ticks[width] = start;
-        } else if ch == ')' {
-            close = i;
-        } else if ch == ']' && bytes.get(i + 1) == Some(&b'(') {
-            link = (close < n && i + 2 < close && close < whitespace).then_some((i, close));
+        } else if has_links && ch == ')' {
+            closes.push(i);
+        } else if has_links && ch == '(' {
+            // Match nested URL parentheses before the enclosing destination.
+            url_end = closes.pop();
+        } else if ch == ']' {
+            link = url_end
+                .filter(|&end| bytes.get(i + 1) == Some(&b'(') && i + 2 < end)
+                .map(|end| (i, end));
         } else if ch == '[' {
-            if let Some((split, end)) = link && i + 1 < split {
-                candidates.push((i, split, end));
+            // Only the nearest opening bracket belongs to this label.
+            if let Some((split, end)) = link.take() {
+                if i + 1 < split {
+                    candidates.push((i, split, end));
+                }
             }
         } else if ch.is_whitespace() {
-            whitespace = i;
-            if ch == '\n' {
+            closes.clear();
+            if ch == '\n' || ch == '\r' {
                 link = None;
             }
         }
@@ -102,51 +116,67 @@ pub fn parse_inline_markdown_in<'a>(
 
     let mut plain = 0;
     let mut i = 0;
-    while i < n {
-        while candidates.last().is_some_and(|&(start, _, _)| start < i) {
-            let _ = candidates.pop();
+    while let Some(&byte) = bytes.get(i) {
+        // Discard delimiters inside the token just consumed in one truncation.
+        let skipped = candidates.iter().rev().take_while(|&&(start, _, _)| start < i).count();
+        if skipped != 0 {
+            let keep = candidates.len() - skipped;
+            candidates.truncate(keep);
         }
         let flush_plain = |out: &mut Vec<MdInline>| {
             out.reserve(2);
-            if plain < i {
-                out.push(MdInline::Text(String::from_str(&input[plain..i])));
+            if let Some(text) = input.get(plain..i).filter(|s| !s.is_empty()) {
+                out.push(MdInline::Text(String::from_str(text)));
             }
         };
-        if let Some(&(start, middle, end)) = candidates.last() && start == i {
-            if bytes[i] == b'`' {
+        if let Some(&(_, middle, end)) = candidates.last().filter(|&&(start, _, _)| start == i) {
+            if byte == b'`' {
                 let width = middle;
-                let code = input[i + width..end].trim();
-                if code.is_empty() {
+                let Some(code) = input
+                    .get(i + width..end)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     i += width;
                     continue;
-                }
+                };
                 flush_plain(&mut out);
                 out.push(MdInline::Code(String::from_str(code)));
                 i = end + width;
-            } else {
+            } else if let (Some(label), Some(url)) =
+                (input.get(i + 1..middle), input.get(middle + 2..end))
+            {
                 flush_plain(&mut out);
-                let label = LinearGuard::new(String::from_str(&input[i + 1..middle]), move |s| {
-                    s.drop_with(alloc)
-                });
-                let url = String::from_str(&input[middle + 2..end]);
+                let label = LinearGuard::new(String::from_str(label), move |s| s.drop_with(alloc));
+                let url = String::from_str(url);
                 out.push(MdInline::Link { label: LinearGuard::dismiss(label), url });
                 i = end + 1;
+            } else {
+                i += 1;
+                continue;
             }
             plain = i;
             continue;
         }
 
-        if bytes[i] == b'*' {
+        if byte == b'*' {
             let bold = bytes.get(i + 1) == Some(&b'*');
             let delimiter = if bold { "**" } else { "*" };
             let start = i + delimiter.len();
-            if let Some(len) = input[start..].find(delimiter) && len != 0 {
-                let inner = &input[start..start + len];
-                if !inner.starts_with(' ') && !inner.ends_with(' ') {
+            if let Some((inner, _)) = input
+                .get(start..)
+                .and_then(|rest| rest.split_once(delimiter))
+                // A lone unmatched star must not steal the first star of
+                // **bold**. A triple run can close italic and open bold.
+                .filter(|(text, rest)| {
+                    !text.is_empty() && (bold || !rest.starts_with('*') || rest.starts_with("**"))
+                })
+            {
+                if !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace) {
                     flush_plain(&mut out);
                     let text = String::from_str(inner);
                     out.push(if bold { MdInline::Bold(text) } else { MdInline::Italic(text) });
-                    i = start + len + delimiter.len();
+                    i = start + inner.len() + delimiter.len();
                     plain = i;
                     continue;
                 }
@@ -158,19 +188,41 @@ pub fn parse_inline_markdown_in<'a>(
         // All delimiters are ASCII. Slice only at their boundaries.
         i += 1;
     }
-    if plain < n {
+    if let Some(text) = input.get(plain..).filter(|s| !s.is_empty()) {
         out.reserve(1);
-        out.push(MdInline::Text(String::from_str(&input[plain..])));
+        out.push(MdInline::Text(String::from_str(text)));
     }
     out
 }
 
 /// True when an inline code token looks like a source file path or `file:line:col` reference.
 pub fn looks_like_file_path(s: &str) -> bool {
-    if s.contains('/') && !s.starts_with("http") && s.len() >= 3 {
+    let base = location_path(s).unwrap_or(s);
+    is_source_path(base)
+}
+
+fn is_source_path(base: &str) -> bool {
+    if base.contains("://") {
+        return false;
+    }
+    if let Some((prefix, tail)) = base.rsplit_once(':') {
+        // A malformed coordinate after a source extension must not turn
+        // into part of the filename just because a directory is present.
+        if has_source_extension(prefix)
+            && !tail.contains('/')
+            && !tail.contains('\\')
+            && !has_source_extension(tail)
+        {
+            return false;
+        }
+    }
+    if (base.contains('/') || base.contains('\\')) && base.len() >= 3 {
         return true;
     }
-    let base = s.split(':').next().unwrap_or(s);
+    has_source_extension(base)
+}
+
+fn has_source_extension(base: &str) -> bool {
     matches!(
         base.rsplit('.').next(),
         Some(
@@ -234,8 +286,7 @@ pub enum ClassifiedLine<'a> {
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    s.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
 fn is_short_tool_prefix(s: &str) -> bool {
@@ -255,27 +306,28 @@ fn is_blaze_diag_id(s: &str) -> bool {
         && !s.contains(':')
 }
 
-/// True when a token looks like `path/file.rs:42:1` or `Cargo.toml:69:1`.
+/// Strip one or two decimal coordinates from the right. Coordinates are
+/// displayed verbatim, so no machine-sized integer conversion is needed.
+fn location_path(tok: &str) -> Option<&str> {
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (prefix, last) = tok.rsplit_once(':')?;
+    if !decimal(last) {
+        return None;
+    }
+    let file = match prefix.rsplit_once(':') {
+        Some((file, line)) if decimal(line) => file,
+        Some(_) | None => prefix,
+    };
+    if let Some((_, tail)) = file.rsplit_once(':') {
+        if tail.is_empty() || decimal(tail) {
+            return None;
+        }
+    }
+    Some(file)
+}
+
 fn looks_like_inline_location(tok: &str) -> bool {
-    let mut parts = tok.split(':');
-    let Some(file) = parts.next() else {
-        return false;
-    };
-    let Some(line) = parts.next() else {
-        return false;
-    };
-    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    if let Some(col) = parts.next()
-        && (col.is_empty() || !col.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
-    }
-    if parts.next().is_some() {
-        return false;
-    }
-    looks_like_file_path(file)
+    location_path(tok).is_some_and(is_source_path)
 }
 
 fn parse_severity_token(tok: &str) -> Option<DiagSeverity> {
@@ -287,6 +339,10 @@ fn parse_severity_token(tok: &str) -> Option<DiagSeverity> {
         || (starts_with_ignore_ascii_case(tok, "warning[") && tok.ends_with(']'))
     {
         Some(DiagSeverity::Warning)
+    } else if tok.eq_ignore_ascii_case("note")
+        || (starts_with_ignore_ascii_case(tok, "note[") && tok.ends_with(']'))
+    {
+        Some(DiagSeverity::Note)
     } else {
         None
     }
@@ -296,25 +352,30 @@ fn parse_severity_token(tok: &str) -> Option<DiagSeverity> {
 /// `u7eys  warning[unused-dependency]  Cargo.toml:69:1  dependency \`serde\` ...`
 /// or `warning[unused-dependency]  Cargo.toml:69:1  dependency \`serde\` ...`
 fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
-    let mut rest = trimmed;
-    let first_end = rest.find(char::is_whitespace)?;
-    let first = &rest[..first_end];
-    rest = rest[first_end..].trim_start();
+    let (first, rest) = trimmed.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
     if rest.is_empty() {
         return None;
     }
 
+    // Plain compiler output puts the location before the badge.
+    if let Some(location) = first.strip_suffix(':').filter(|s| looks_like_inline_location(s)) {
+        let (badge, body) = split_badge(rest)?;
+        return Some(ClassifiedLine::Header {
+            severity: parse_severity_token(badge)?,
+            badge,
+            id: None,
+            location: Some(location),
+            body,
+        });
+    }
+
     let (id, severity, badge, after_sev) = if let Some(sev) = parse_severity_token(first) {
-        // Must have bracketed code (e.g. `warning[foo]`) or inline location so we don't match prose!
-        if !first.contains('[') {
-            return None;
-        }
         (None, sev, first, rest)
     } else if is_blaze_diag_id(first) {
-        let sev_end = rest.find(char::is_whitespace)?;
-        let sev_tok = &rest[..sev_end];
+        let (sev_tok, after) = rest.split_once(char::is_whitespace)?;
         let sev = parse_severity_token(sev_tok)?;
-        let after = rest[sev_end..].trim_start();
+        let after = after.trim_start();
         if after.is_empty() {
             return None;
         }
@@ -324,10 +385,9 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
     };
 
     // Optional inline `file:line:col` location token right after the severity badge.
-    let (location, body) = if let Some(loc_end) = after_sev.find(char::is_whitespace) {
-        let cand = &after_sev[..loc_end];
+    let (location, body) = if let Some((cand, rest)) = after_sev.split_once(char::is_whitespace) {
         if looks_like_inline_location(cand) {
-            (Some(cand), after_sev[loc_end..].trim_start())
+            (Some(cand), rest.trim_start())
         } else {
             (None, after_sev)
         }
@@ -337,6 +397,10 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
         (None, after_sev)
     };
 
+    // A bare severity without a location could just be prose.
+    if id.is_none() && !badge.contains('[') && location.is_none() {
+        return None;
+    }
     Some(ClassifiedLine::Header {
         severity,
         badge,
@@ -346,37 +410,76 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
     })
 }
 
+fn split_badge(line: &str) -> Option<(&str, &str)> {
+    // Colons inside a namespaced lint (clippy::...) belong to the badge.
+    let colon = if starts_with_ignore_ascii_case(line, "error[")
+        || starts_with_ignore_ascii_case(line, "warning[")
+        || starts_with_ignore_ascii_case(line, "note[")
+    {
+        line.find("]:")? + 1
+    } else {
+        line.find(':')?
+    };
+    Some((line.get(..colon)?, line.get(colon + 1..)?.trim_start()))
+}
+
 /// Parse a compact compiler/check summary line like:
 /// `0 errors, 1 warning, 1 fix: blaze check --fix u7eys`
 fn parse_summary_line(trimmed: &str) -> Option<ClassifiedLine<'_>> {
-    let num_end = trimmed.find(|c: char| !c.is_ascii_digit())?;
-    if num_end == 0 {
+    if !trimmed.as_bytes().first()?.is_ascii_digit() {
         return None;
     }
-    let err_count = trimmed[..num_end].parse::<u32>().ok()?;
-    let after_num = trimmed[num_end..].trim_start();
-    if !(after_num.starts_with("error") && after_num.contains("warning")) {
+    let (summary, command) = match trimmed.trim_end().split_once(": ") {
+        Some((counts, cmd)) => {
+            if cmd != "blaze check" {
+                let selector = cmd.strip_prefix("blaze check --fix ")?;
+                if selector.is_empty() || selector.contains(char::is_whitespace) {
+                    return None;
+                }
+            }
+            (counts, Some(cmd))
+        }
+        None => (trimmed.trim_end(), None),
+    };
+
+    // Consume the ordered fields emitted by agent_closing_into. Only sign
+    // matters, so even counts wider than a machine word remain lossless.
+    let mut fields = summary.split(", ").peekable();
+    let mut count = |singular: &str, plural: &str| {
+        let (digits, noun) = fields.peek().copied()?.split_once(' ')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let significant = digits.trim_start_matches('0');
+        let expected = if significant == "1" { singular } else { plural };
+        if noun != expected {
+            return None;
+        }
+        fields.next()?;
+        Some(!significant.is_empty())
+    };
+    let failed = count("failure", "failures") == Some(true);
+    let errors = count("error", "errors")?;
+    // Validate the optional suffix in order. Neither count changes error severity.
+    let _warnings = count("warning", "warnings");
+    let _fixes = count("fix", "fixes");
+    if fields.next().is_some() {
         return None;
-    }
-    if let Some((left, right)) = trimmed.split_once(": ")
-        && !right.trim().is_empty()
-    {
-        return Some(ClassifiedLine::Summary {
-            has_errors: err_count > 0,
-            summary: left.trim(),
-            command: Some(right.trim()),
-        });
     }
     Some(ClassifiedLine::Summary {
-        has_errors: err_count > 0,
-        summary: trimmed,
-        command: None,
+        has_errors: failed || errors,
+        summary,
+        command,
     })
 }
 
 fn looks_like_code_frame(raw: &str) -> bool {
     let trimmed = raw.trim_start();
-    if trimmed.starts_with('|') || trimmed.starts_with("...") {
+    if trimmed.starts_with('|')
+        || trimmed
+            .strip_prefix("...")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
         return true;
     }
     if let Some((num, _)) = trimmed.split_once('|') {
@@ -456,66 +559,38 @@ pub fn classify_line(raw: &str, exit_code: i32) -> ClassifiedLine<'_> {
             return blaze_hdr;
         }
         // Explicit `error[E0308]: ...`, `error: ...`, `fatal: ...`
-        if let Some(colon) = trimmed.find(':') {
-            let head = &trimmed[..colon];
-            let body = trimmed[colon + 1..].trim_start();
-            if !body.is_empty() {
-                if head.eq_ignore_ascii_case("error")
-                    || starts_with_ignore_ascii_case(head, "error[")
-                    || head.eq_ignore_ascii_case("fatal")
-                    || head.eq_ignore_ascii_case("panic")
-                {
-                    return ClassifiedLine::Header {
-                        severity: DiagSeverity::Error,
-                        badge: head,
-                        id: None,
-                        location: None,
-                        body,
-                    };
-                }
-                if head.eq_ignore_ascii_case("warning")
-                    || starts_with_ignore_ascii_case(head, "warning[")
-                    || head.eq_ignore_ascii_case("warn")
-                {
-                    return ClassifiedLine::Header {
-                        severity: DiagSeverity::Warning,
-                        badge: head,
-                        id: None,
-                        location: None,
-                        body,
-                    };
-                }
-                if head.eq_ignore_ascii_case("note") {
-                    return ClassifiedLine::Header {
-                        severity: DiagSeverity::Note,
-                        badge: head,
-                        id: None,
-                        location: None,
-                        body,
-                    };
-                }
-                if head.eq_ignore_ascii_case("help")
-                    || head.eq_ignore_ascii_case("hint")
-                    || head.eq_ignore_ascii_case("suggestion")
-                {
-                    return ClassifiedLine::Header {
-                        severity: DiagSeverity::Help,
-                        badge: head,
-                        id: None,
-                        location: None,
-                        body,
-                    };
-                }
-                // CLI tool prefix like `rg: ripgrep requires ...` or `git: ...` or `blaze: ...`
-                if is_short_tool_prefix(head) && exit_code != 0 {
-                    return ClassifiedLine::Header {
-                        severity: DiagSeverity::Error,
-                        badge: head,
-                        id: None,
-                        location: None,
-                        body,
-                    };
-                }
+        if let Some((head, body)) = split_badge(trimmed).filter(|(_, body)| !body.is_empty()) {
+            let severity = if let Some(sev) = parse_severity_token(head) {
+                Some(sev)
+            } else if head.eq_ignore_ascii_case("fatal") || head.eq_ignore_ascii_case("panic") {
+                Some(DiagSeverity::Error)
+            } else if head.eq_ignore_ascii_case("warn") {
+                Some(DiagSeverity::Warning)
+            } else if head.eq_ignore_ascii_case("help")
+                || head.eq_ignore_ascii_case("hint")
+                || head.eq_ignore_ascii_case("suggestion")
+            {
+                Some(DiagSeverity::Help)
+            } else if is_short_tool_prefix(head)
+                && exit_code != 0
+                && !trimmed.get(head.len()..).is_some_and(|suffix| {
+                    suffix.starts_with("://")
+                        || (head.len() == 1 && (suffix.starts_with(":/") || suffix.starts_with(":\\")))
+                })
+                && (trimmed.contains(char::is_whitespace) || !looks_like_inline_location(trimmed))
+            {
+                Some(DiagSeverity::Error)
+            } else {
+                None
+            };
+            if let Some(severity) = severity {
+                return ClassifiedLine::Header {
+                    severity,
+                    badge: head,
+                    id: None,
+                    location: None,
+                    body,
+                };
             }
         }
         if trimmed.starts_with("thread '") && trimmed.contains("panicked") {
@@ -541,7 +616,7 @@ pub fn looks_like_diagnostic_output(lines: &[(i64, &str)], exit_code: i32) -> bo
         }
         matches!(
             classify_line(raw, exit_code),
-            ClassifiedLine::Header { .. } | ClassifiedLine::Location(_)
+            ClassifiedLine::Header { .. } | ClassifiedLine::Location(_) | ClassifiedLine::Summary { .. }
         )
     })
 }
@@ -550,12 +625,9 @@ pub fn looks_like_diagnostic_output(lines: &[(i64, &str)], exit_code: i32) -> bo
 /// of a diagnostic message so it renders cleanly as a quiet muted tag.
 pub fn split_trailing_source_tag(body: &str) -> (&str, Option<&str>) {
     let trimmed = body.trim_end();
-    if let Some(open) = trimmed.rfind(" (")
-        && trimmed.ends_with(')')
-    {
-        let inner = &trimmed[open + 2..trimmed.len() - 1];
+    if let Some((message, inner)) = trimmed.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
         if !inner.is_empty() && !inner.contains(' ') && looks_like_file_path(inner) {
-            return (trimmed[..open].trim_end(), Some(inner));
+            return (message.trim_end(), Some(inner));
         }
     }
     (body, None)
@@ -563,7 +635,10 @@ pub fn split_trailing_source_tag(body: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ClassifiedLine, DiagSeverity, MdInline, classify_line, looks_like_diagnostic_output,
+        looks_like_file_path, looks_like_inline_location, parse_inline_markdown_in, split_trailing_source_tag,
+    };
 
     fn assert_spans(input: &str, expected: &[(&str, &str, &str)]) {
         with alloc = blaze_own::testing::heap().alloc() {
@@ -623,6 +698,152 @@ mod tests {
                 ("text", " [d](e\u{a0}f) ", ""),
                 ("code", "[x](y)", ""),
             ],
+        );
+    }
+
+    #[test]
+    fn unmatched_italic_does_not_split_bold() {
+        assert_spans("*α**β**", &[("text", "*α", ""), ("bold", "β", "")]);
+        assert_spans("*α***β**", &[("italic", "α", ""), ("bold", "β", "")]);
+    }
+
+    #[test]
+    fn unmatched_brackets_do_not_capture_a_later_link() {
+        assert_spans("[wiki](a(b)c)", &[("link", "wiki", "a(b)c")]);
+        assert_spans("[wiki](a(b)", &[("text", "[wiki](a(b)", "")]);
+        assert_spans(
+            "[unclosed [α](β) [bare] [γ](δ) *\u{a0}literal*",
+            &[
+                ("text", "[unclosed ", ""),
+                ("link", "α", "β"),
+                ("text", " [bare] ", ""),
+                ("link", "γ", "δ"),
+                ("text", " *\u{a0}literal*", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn classify_large_counts_and_preserve_locations_and_namespaced_badges() {
+        let summary = "18446744073709551616 errors, 0 warnings";
+        assert_eq!(
+            classify_line(summary, 1),
+            ClassifiedLine::Summary { has_errors: true, summary, command: None }
+        );
+        for (line, location) in [
+            ("src/β.rs:1:8: warning[clippy::lint]: café", Some("src/β.rs:1:8")),
+            ("warning[clippy::lint]: café", None),
+        ] {
+            assert_eq!(
+                classify_line(line, 1),
+                ClassifiedLine::Header {
+                    severity: DiagSeverity::Warning,
+                    badge: "warning[clippy::lint]",
+                    id: None,
+                    location,
+                    body: "café",
+                }
+            );
+        }
+        assert_eq!(
+            classify_line("error src/β.rs:7 missing item", 1),
+            ClassifiedLine::Header {
+                severity: DiagSeverity::Error,
+                badge: "error",
+                id: None,
+                location: Some("src/β.rs:7"),
+                body: "missing item",
+            }
+        );
+        assert_eq!(classify_line("error rates", 0), ClassifiedLine::Plain("error rates"));
+    }
+
+    #[test]
+    fn recognize_agent_closing_counts_in_order_and_reject_prose() {
+        for (line, summary, command, has_errors) in [
+            ("0 errors: blaze check", "0 errors", "blaze check", false),
+            (
+                "1 error, 1 fix: blaze check --fix e7k2q",
+                "1 error, 1 fix",
+                "blaze check --fix e7k2q",
+                true,
+            ),
+            (
+                "2 failures, 0 errors, 1 warning, 2 fixes: blaze check --fix all",
+                "2 failures, 0 errors, 1 warning, 2 fixes",
+                "blaze check --fix all",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                classify_line(line, 0),
+                ClassifiedLine::Summary { has_errors, summary, command: Some(command) }
+            );
+            assert!(looks_like_diagnostic_output(&[(1, line)], 0));
+        }
+        for line in [
+            "0 errors were found despite a warning",
+            "0 errors: all clear",
+            "1 failure, 1 warning",
+            "0 errors, 1 fix, 2 warnings",
+            "2 errors, many warnings",
+        ] {
+            assert_eq!(classify_line(line, 0), ClassifiedLine::Plain(line));
+        }
+    }
+
+    #[test]
+    fn location_suffix_preserves_colons_and_wide_coordinates() {
+        let location = "gen:β.rs:18446744073709551616:999999999999999999999";
+        assert!(looks_like_file_path(location));
+        assert_eq!(
+            classify_line("error gen:β.rs:18446744073709551616:999999999999999999999 bad", 1),
+            ClassifiedLine::Header {
+                severity: DiagSeverity::Error,
+                badge: "error",
+                id: None,
+                location: Some(location),
+                body: "bad",
+            }
+        );
+        assert_eq!(
+            classify_line(".../src:gen/a.rs:3: warning: bad", 1),
+            ClassifiedLine::Header {
+                severity: DiagSeverity::Warning,
+                badge: "warning",
+                id: None,
+                location: Some(".../src:gen/a.rs:3"),
+                body: "bad",
+            }
+        );
+        for bad in ["src/a.rs::2", "src/a.rs:1:", "src/a.rs:1:2:3", "a.rs:bad:2", "src/a.rs:bad:2"] {
+            assert!(!looks_like_inline_location(bad));
+        }
+    }
+
+    #[test]
+    fn drive_paths_urls_and_coordinates_are_not_tool_errors() {
+        for line in [r"C:\src\β.rs:1:2", "a.rs:3", "https://host/path.rs"] {
+            assert_eq!(classify_line(line, 1), ClassifiedLine::Plain(line));
+        }
+        assert!(!looks_like_file_path("https://host/path.rs"));
+        assert!(looks_like_file_path("http/src"));
+        for line in ["rg: src/a.rs:3", "git: https://host/path.rs"] {
+            assert!(looks_like_diagnostic_output(&[(0, line)], 1));
+        }
+    }
+
+    #[test]
+    fn classify_location_first_note_with_drive_letter() {
+        assert_eq!(
+            classify_line(r"C:\src\β.rs:42:3: note[lint::rule]: see here", 1),
+            ClassifiedLine::Header {
+                severity: DiagSeverity::Note,
+                badge: "note[lint::rule]",
+                id: None,
+                location: Some(r"C:\src\β.rs:42:3"),
+                body: "see here",
+            }
         );
     }
 

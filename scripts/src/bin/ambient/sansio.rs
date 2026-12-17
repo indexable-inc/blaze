@@ -3,11 +3,8 @@
 //! from the tree's TOKENS (blaze-lex's `tokenize`, the lexer blaze compiles with), never from
 //! lines of text: comments, strings, characters and raw strings are tokens the count never reads,
 //! and test code is cut by the token structure of its attribute and item. Each crate is held to
-//! its row of tools/ratchets/sans-io.txt, which only falls, and each crate named in
-//! Each crate is held to its row of tools/ratchets/sans-io.txt, which only falls (a crate with no
-//! row is held to 0 in every column).
-//! its third-party row (tools/ratchets/third-party.txt, thirdparty.rs's, the one home of that
-//! count) at zero, and its root denying the gate's lints.
+//! its row of tools/ratchets/sans-io.txt. Missing rows start at zero. A file moved whole
+//! between crates can transfer its counts at the base to the receiving crate.
 //!
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "sansio-check", "base": "HEAD"}'
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "sansio-write"}'
@@ -20,8 +17,18 @@
 //! `#[..::test]` attribute is cut here by its tokens.
 
 use super::reach::{CALLS, Column as ReachColumn};
-use super::*;
+use super::{INSTEAD_ALLOC, SCRIPT, TreeError, Walked, base_list, crate_root, expect, heap, read_text, walk};
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind};
+use blaze_script::{
+    fail,
+    ratchet::{self, BaseError, Moves, Since, crate_of, test_path},
+    universal_newlines,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+};
 
 /// What ambient.rs's `DOC` says of the sans-IO gate, appended to it in the usage error.
 pub(super) const SANS_DOC: &str = r#"
@@ -92,7 +99,7 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
                              `#![blaze::..]` inner attribute while its library names one of its
                              own `#[macro_export]` macros as `crate::name!` or `$crate::name!`
                              is refused by name (rustc refuses that path under a root tool
-                             attribute; agents/annoyances/crate-root-tool-attribute-hides-macros.json)
+                             attribute)
               sansio-write   writes the list from the tree: the first write takes the tree as
                              it is; after it a column is the lower of the row and the count (a
                              row never rises by a write; raise one by hand, with a comment above
@@ -183,7 +190,31 @@ type SansRow = [usize; WIDTH];
 
 impl Col {
     const fn at(self) -> usize {
-        self as usize
+        match self {
+            Self::Std => 0,
+            Self::Alloc => 1,
+            Self::Global => 2,
+            Self::GlobalTests => 3,
+            Self::AllocGlobal => 4,
+            Self::AllocGlobalTests => 5,
+            Self::Implicit => 6,
+            Self::Statics => 7,
+            Self::Clock => 8,
+            Self::Env => 9,
+            Self::Random => 10,
+            Self::Io => 11,
+            Self::NoStd => 12,
+            Self::Unmarked => 13,
+            Self::Breaks => 14,
+            Self::Bare => 15,
+            Self::Locks => 16,
+            Self::LocksNoReason => 17,
+            Self::StoredAllocAdts => 18,
+        }
+    }
+
+    fn slot(self, row: &mut SansRow) -> &mut usize {
+        row.get_mut(self.at()).unwrap_or_else(|| fail(SCRIPT, &format!("invalid sans-IO column {self:?}")))
     }
 
     const fn name(self) -> &'static str {
@@ -317,7 +348,9 @@ impl What {
         match self {
             What::Global => Some(Col::GlobalTests),
             What::AllocGlobal => Some(Col::AllocGlobalTests),
-            _ => None,
+            What::Std | What::Alloc | What::Implicit | What::Static | What::Clock | What::Env
+            | What::Random | What::Io | What::Blocking | What::ExternStd | What::Lock
+            | What::LockNoReason | What::StoredAllocAdt => None,
         }
     }
 
@@ -345,31 +378,44 @@ struct Tok<'t> {
 impl<'t> Tok<'t> {
     /// The identifier, `r#` taken off a raw one.
     fn word(&self) -> Option<&'t str> {
-        match self.kind {
-            TokenKind::Ident => Some(self.text),
-            TokenKind::RawIdent => self.text.get(2..),
-            _ => None,
+        if self.kind == TokenKind::Ident {
+            Some(self.text)
+        } else if self.kind == TokenKind::RawIdent {
+            self.text.get(2..)
+        } else {
+            None
         }
     }
 }
 
 /// The tokens of `text` that are not whitespace or comments, each with its line.
 fn lex(text: &str) -> Vec<Tok<'_>> {
+    if u32::try_from(text.len()).is_err() {
+        fail(SCRIPT, "source exceeds the lexer's 32-bit byte range");
+    }
     let mut out = Vec::new();
-    let mut at = 0;
+    let mut at = 0usize;
     let mut line = 1;
     // Bounded: the lexer moves forward by at least one byte a token, to the end of the text.
     for token in blaze_lex::tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let end = at + token.len as usize;
-        let piece = &text[at..end];
-        match token.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. } => {}
-            kind => out.push(Tok { kind, text: piece, line, test: false, core: false, main: false }),
+        let len = usize::try_from(token.len)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("invalid token length at byte {at}: {e}")));
+        let end = at.checked_add(len)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("token length overflow at byte {at}")));
+        let piece = text.get(at..end)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid lexer byte range {at}..{end}")));
+        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. }) {
+            out.push(Tok { kind: token.kind, text: piece, line, test: false, core: false, main: false });
         }
         line += piece.bytes().filter(|b| *b == b'\n').count();
         at = end;
     }
     out
+}
+
+fn token_range<'a, 't>(toks: &'a [Tok<'t>], start: usize, end: usize) -> &'a [Tok<'t>] {
+    toks.get(start..end)
+        .unwrap_or_else(|| fail(SCRIPT, &format!("invalid token range {start}..{end} for {} tokens", toks.len())))
 }
 
 fn kind_at(toks: &[Tok<'_>], at: usize) -> Option<TokenKind> {
@@ -462,7 +508,7 @@ fn attr_kind(a: &[Tok<'_>]) -> Attr {
         match w(3) {
             Some("sans_io") => return Attr::SansIo,
             Some("driver") => return Attr::Driver,
-            _ => {}
+            Some(_) | None => {}
         }
     }
     if matches!(w(0), Some("deny" | "forbid")) && k(1) == Some(TokenKind::OpenParen) {
@@ -520,8 +566,7 @@ fn item_end(toks: &[Tok<'_>], from: usize) -> usize {
     }
     let mut depth: usize = 0;
     // Bounded: one turn per token, to the end at most.
-    while at < toks.len() {
-        let kind = toks[at].kind;
+    while let Some(kind) = kind_at(toks, at) {
         if kind == TokenKind::OpenBrace && depth == 0 {
             return matching(toks, at).unwrap_or(last);
         }
@@ -546,12 +591,14 @@ fn body_of(toks: &[Tok<'_>], from: usize) -> Option<usize> {
     let mut depth: usize = 0;
     // Bounded: one turn per token, to the end at most.
     for (n, tok) in toks.iter().enumerate().skip(from) {
-        match tok.kind {
-            TokenKind::OpenBrace if depth == 0 => return Some(n),
-            TokenKind::Semi if depth == 0 => return None,
-            kind if opens(kind) => depth += 1,
-            kind if closes(kind) => depth = depth.checked_sub(1)?,
-            _ => {}
+        if tok.kind == TokenKind::OpenBrace && depth == 0 {
+            return Some(n);
+        } else if tok.kind == TokenKind::Semi && depth == 0 {
+            return None;
+        } else if opens(tok.kind) {
+            depth += 1;
+        } else if closes(tok.kind) {
+            depth = depth.checked_sub(1)?;
         }
     }
     None
@@ -604,42 +651,39 @@ fn mark(toks: &mut [Tok<'_>]) -> Marks {
     let mut blocks: Vec<usize> = Vec::new();
     let mut at = 0;
     // Bounded: every turn moves `at` forward.
-    while at < toks.len() {
-        match toks[at].kind {
-            TokenKind::OpenBrace => {
-                blocks.push(at);
+    while let Some(tok) = toks.get(at) {
+        if tok.kind == TokenKind::OpenBrace {
+            blocks.push(at);
+            at += 1;
+        } else if tok.kind == TokenKind::CloseBrace {
+            blocks.pop();
+            at += 1;
+        } else if tok.kind == TokenKind::Pound {
+            let Some(attr) = attribute(toks, at) else {
                 at += 1;
-            }
-            TokenKind::CloseBrace => {
-                blocks.pop();
-                at += 1;
-            }
-            TokenKind::Pound => {
-                let Some(attr) = attribute(toks, at) else {
-                    at += 1;
-                    continue;
-                };
-                let kind = attr_kind(&toks[attr.from..attr.to]);
-                if attr.inner {
-                    match blocks.last() {
-                        None => marks.add(kind, &toks[attr.from..attr.to]),
-                        Some(&open) if matches!(kind, Attr::Test | Attr::SansIo) => {
-                            ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), kind));
-                        }
-                        Some(_) => {}
+                continue;
+            };
+            let contents = token_range(toks, attr.from, attr.to);
+            let kind = attr_kind(contents);
+            if attr.inner {
+                match blocks.last() {
+                    None => marks.add(kind, contents),
+                    Some(&open) if matches!(kind, Attr::Test | Attr::SansIo) => {
+                        ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), kind));
                     }
-                } else if matches!(kind, Attr::Test | Attr::SansIo) {
-                    ranges.push((at, item_end(toks, attr.after), kind));
+                    Some(_) => {}
                 }
-                at = attr.after;
+            } else if matches!(kind, Attr::Test | Attr::SansIo) {
+                ranges.push((at, item_end(toks, attr.after), kind));
             }
-            TokenKind::Ident if toks[at].text == "fn" && word_at(toks, at + 1) == Some("main") => {
-                if let Some(open) = body_of(toks, at + 2) {
-                    ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), Attr::Main));
-                }
-                at += 1;
+            at = attr.after;
+        } else if tok.kind == TokenKind::Ident && tok.text == "fn" && word_at(toks, at + 1) == Some("main") {
+            if let Some(open) = body_of(toks, at + 2) {
+                ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), Attr::Main));
             }
-            _ => at += 1,
+            at += 1;
+        } else {
+            at += 1;
         }
     }
     for (from, to, kind) in ranges {
@@ -648,7 +692,7 @@ fn mark(toks: &mut [Tok<'_>]) -> Marks {
                 Attr::Test => tok.test = true,
                 Attr::SansIo => tok.core = true,
                 Attr::Main => tok.main = true,
-                _ => {}
+                Attr::Driver | Attr::NoStd | Attr::Deny | Attr::Other => {}
             }
         }
     }
@@ -729,15 +773,16 @@ fn parse_allowed(text: &str) -> Result<AllowedStatics, SansError> {
         let Some(close) = matching(&toks, at + 1) else {
             return Err(SansError::NotAnAllowedRow { line: tok.line });
         };
-        let body = &toks[at + 2..close];
+        let body = toks.get(at + 2..close).ok_or(SansError::NotAnAllowedRow { line: tok.line })?;
         let field = |name: &str| -> Option<String> {
             body.windows(3).find_map(|w| {
-                let is = w[0].word() == Some(name) && w[1].kind == TokenKind::Colon;
-                let text = match w[2].kind {
-                    TokenKind::Literal { kind: blaze_lex::LiteralKind::Str { terminated: true }, .. } => w[2].text.get(1..w[2].text.len() - 1),
-                    _ => None,
-                };
-                if is { text.map(str::to_owned) } else { None }
+                let [key, colon, value] = w else { return None };
+                let is = key.word() == Some(name) && colon.kind == TokenKind::Colon;
+                if is && matches!(value.kind, TokenKind::Literal { kind: blaze_lex::LiteralKind::Str { terminated: true }, .. }) {
+                    value.text.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+                } else {
+                    None
+                }
             })
         };
         let (Some(krate), Some(name)) = (field("krate"), field("name")) else {
@@ -757,18 +802,18 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
     let mut out = BTreeSet::new();
     let mut at = 0;
     // Bounded: each turn moves `at` forward (a `use` to its `;`).
-    while at < toks.len() {
-        match toks[at].word() {
+    while let Some(tok) = toks.get(at) {
+        match tok.word() {
             Some("mod") => {
                 if let Some(name) = word_at(toks, at + 1).and_then(|w| names.iter().find(|n| **n == w)) {
                     out.insert(*name);
                 }
                 at += 1;
             }
-            Some("use") => {
+            Some("use") if tok.kind == TokenKind::Ident && kind_at(toks, at + 1) != Some(TokenKind::Lt) => {
                 let from_std = word_at(toks, at + 1).is_some_and(|w| matches!(w, "std" | "core" | "alloc"))
                     || (sep_at(toks, at + 1) && word_at(toks, at + 3).is_some_and(|w| matches!(w, "std" | "core" | "alloc")));
-                let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len());
+                let end = (at + 1..toks.len()).find(|n| kind_at(toks, *n) == Some(TokenKind::Semi)).unwrap_or(toks.len());
                 for n in at + 1..end {
                     let leaf = matches!(kind_at(toks, n + 1), Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi));
                     if !from_std && leaf {
@@ -779,7 +824,7 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
                 }
                 at = end + 1;
             }
-            _ => at += 1,
+            Some(_) | None => at += 1,
         }
     }
     out
@@ -805,34 +850,6 @@ fn lock_constructs(ty: &str, ctor: &str) -> bool {
     }
 }
 
-/// What a file's tokens say about its locks before the sites are read: each
-/// `#[blaze::lock_exception(..)]`'s reach, and each `use` (to its `;`), as token ranges with
-/// both ends in.
-struct LockSpans {
-    reasons: Vec<(usize, usize)>,
-    uses: Vec<(usize, usize)>,
-}
-
-fn lock_spans(toks: &[Tok<'_>]) -> LockSpans {
-    let mut out = LockSpans { reasons: Vec::new(), uses: Vec::new() };
-    // Bounded: one turn per token.
-    for (at, tok) in toks.iter().enumerate() {
-        if let Some(attr) = attribute(toks, at).filter(|attr| {
-            !attr.inner
-                && attr.to >= attr.from + 4
-                && word_at(toks, attr.from) == Some("blaze")
-                && sep_at(toks, attr.from + 1)
-                && word_at(toks, attr.from + 3) == Some("lock_exception")
-        }) {
-            out.reasons.push((at, reason_end(toks, attr.after)));
-        }
-        if tok.word() == Some("use") && tok.kind == TokenKind::Ident {
-            let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len().saturating_sub(1));
-            out.uses.push((at, end));
-        }
-    }
-    out
-}
 
 /// The last token a `lock_exception` whose `]` is just before `from` covers: blaze-lint's
 /// `reason_end`, kept equal by hand. The first `;` or `,` outside brackets, the `}` that brings
@@ -863,36 +880,18 @@ fn reason_end(toks: &[Tok<'_>], from: usize) -> usize {
 /// allowed, `Lock::<T>::new`) naming one of D179's constructors, not after a `.`, not in a
 /// `use`, and not an associated item of a type (`Outer::Lock::new`: a path before it is of
 /// lowercase modules).
-fn lock_ctor_at(toks: &[Tok<'_>], at: usize, uses: &[(usize, usize)]) -> bool {
+fn lock_ctor_at(toks: &[Tok<'_>], at: usize) -> bool {
     let Some(ty) = word_at(toks, at) else { return false };
     let after_dot = at >= 1 && kind_at(toks, at - 1) == Some(TokenKind::Dot) && !(at >= 2 && kind_at(toks, at - 2) == Some(TokenKind::Dot));
     let under_type = at >= 2
         && sep_at(toks, at - 2)
         && !(at >= 3 && word_at(toks, at - 3).is_some_and(|m| m.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')));
-    if after_dot || under_type || !sep_at(toks, at + 1) || uses.iter().any(|(from, to)| *from <= at && at <= *to) {
+    if after_dot || under_type || !sep_at(toks, at + 1) {
         return false;
     }
     let mut ctor = at + 3;
     if kind_at(toks, ctor) == Some(TokenKind::Lt) {
-        let mut depth: usize = 0;
-        let mut close = None;
-        // Bounded: one turn per token, to the end at most.
-        for (n, tok) in toks.iter().enumerate().skip(ctor) {
-            match tok.kind {
-                TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket => depth += 1,
-                TokenKind::Gt if n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus) => {}
-                TokenKind::Gt | TokenKind::CloseParen | TokenKind::CloseBracket => {
-                    let Some(less) = depth.checked_sub(1) else { return false };
-                    depth = less;
-                    if depth == 0 {
-                        close = Some(n);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else { return false };
+        let Some(close) = matching_angle(toks, ctor) else { return false };
         if !sep_at(toks, close + 1) {
             return false;
         }
@@ -922,17 +921,17 @@ fn matching_angle(toks: &[Tok<'_>], open: usize) -> Option<usize> {
     let mut group: usize = 0;
     // Bounded: one turn per token, to the end at most.
     for (n, tok) in toks.iter().enumerate().skip(open) {
-        match tok.kind {
-            k if opens(k) => group += 1,
-            k if closes(k) => group = group.checked_sub(1)?,
-            TokenKind::Lt if group == 0 => angle += 1,
-            TokenKind::Gt if group == 0 && !(n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus)) => {
-                angle = angle.checked_sub(1)?;
-                if angle == 0 {
-                    return Some(n);
-                }
+        if opens(tok.kind) {
+            group += 1;
+        } else if closes(tok.kind) {
+            group = group.checked_sub(1)?;
+        } else if tok.kind == TokenKind::Lt && group == 0 {
+            angle += 1;
+        } else if tok.kind == TokenKind::Gt && group == 0 && !(n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus)) {
+            angle = angle.checked_sub(1)?;
+            if angle == 0 {
+                return Some(n);
             }
-            _ => {}
         }
     }
     None
@@ -945,24 +944,23 @@ fn split_angle_args<'a, 't>(inner: &'a [Tok<'t>]) -> Vec<&'a [Tok<'t>]> {
     let mut angle: usize = 0;
     let mut group: usize = 0;
     for (i, tok) in inner.iter().enumerate() {
-        match tok.kind {
-            k if opens(k) => group += 1,
-            k if closes(k) => group = group.saturating_sub(1),
-            TokenKind::Lt if group == 0 => angle += 1,
-            TokenKind::Gt if group == 0 && !(i >= 1 && inner[i - 1].kind == TokenKind::Minus) => {
-                angle = angle.saturating_sub(1);
+        if opens(tok.kind) {
+            group += 1;
+        } else if closes(tok.kind) {
+            group = group.saturating_sub(1);
+        } else if tok.kind == TokenKind::Lt && group == 0 {
+            angle += 1;
+        } else if tok.kind == TokenKind::Gt && group == 0 && !(i >= 1 && kind_at(inner, i - 1) == Some(TokenKind::Minus)) {
+            angle = angle.saturating_sub(1);
+        } else if tok.kind == TokenKind::Comma && group == 0 && angle == 0 {
+            let slice = token_range(inner, start, i);
+            if !slice.is_empty() {
+                out.push(slice);
             }
-            TokenKind::Comma if group == 0 && angle == 0 => {
-                let slice = &inner[start..i];
-                if !slice.is_empty() {
-                    out.push(slice);
-                }
-                start = i + 1;
-            }
-            _ => {}
+            start = i + 1;
         }
     }
-    let tail = &inner[start..];
+    let tail = token_range(inner, start, inner.len());
     if !tail.is_empty() {
         out.push(tail);
     }
@@ -987,8 +985,8 @@ fn looks_like_alloc_arg(arg: &[Tok<'_>]) -> bool {
 fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
     let mut i = 0;
     // Bounded: every iteration strictly advances `i`.
-    while i < ty.len() {
-        let Some(word) = ty[i].word() else {
+    while let Some(tok) = ty.get(i) {
+        let Some(word) = tok.word() else {
             i += 1;
             continue;
         };
@@ -1000,24 +998,23 @@ fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
                     i += 2;
                     let mut group: usize = 0;
                     let mut angle: usize = 0;
-                    while i < ty.len() {
-                        match ty[i].kind {
-                            k if opens(k) => group += 1,
-                            k if closes(k) => {
-                                if group == 0 {
-                                    break;
-                                }
-                                group -= 1;
+                    while let Some(kind) = kind_at(ty, i) {
+                        if opens(kind) {
+                            group += 1;
+                        } else if closes(kind) {
+                            if group == 0 {
+                                break;
                             }
-                            TokenKind::Lt if group == 0 => angle += 1,
-                            TokenKind::Gt if group == 0 && !(i >= 1 && ty[i - 1].kind == TokenKind::Minus) => {
-                                if angle == 0 {
-                                    break;
-                                }
-                                angle -= 1;
+                            group -= 1;
+                        } else if kind == TokenKind::Lt && group == 0 {
+                            angle += 1;
+                        } else if kind == TokenKind::Gt && group == 0 && !(i >= 1 && kind_at(ty, i - 1) == Some(TokenKind::Minus)) {
+                            if angle == 0 {
+                                break;
                             }
-                            TokenKind::Comma if group == 0 && angle == 0 => break,
-                            _ => {}
+                            angle -= 1;
+                        } else if kind == TokenKind::Comma && group == 0 && angle == 0 {
+                            break;
                         }
                         i += 1;
                     }
@@ -1037,9 +1034,9 @@ fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
         }
         if matches!(word, "Vec" | "String" | "Box") && kind_at(ty, i + 1) == Some(TokenKind::Lt) {
             if let Some(close) = matching_angle(ty, i + 1) {
-                let args = split_angle_args(&ty[i + 2..close]);
+                let args = split_angle_args(token_range(ty, i + 2, close));
                 let index = usize::from(word != "String");
-                if args.len() == index + 1 && looks_like_alloc_arg(args[index]) {
+                if args.len() == index + 1 && args.last().is_some_and(|arg| looks_like_alloc_arg(arg)) {
                     return true;
                 }
             }
@@ -1053,34 +1050,35 @@ fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
 fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
     let mut i = 0;
     // Bounded: every iteration strictly advances `i`.
-    while i < body.len() {
+    while let Some(kind) = kind_at(body, i) {
         if let Some(attr) = attribute(body, i) {
             i = attr.after;
             continue;
         }
-        if opens(body[i].kind) {
+        if opens(kind) {
             i = matching(body, i).map_or(body.len(), |close| close + 1);
             continue;
         }
-        if body[i].kind == TokenKind::Colon && !sep_at(body, i) && !(i >= 1 && body[i - 1].kind == TokenKind::Colon) {
+        if kind == TokenKind::Colon && !sep_at(body, i) && !(i >= 1 && kind_at(body, i - 1) == Some(TokenKind::Colon)) {
             let start = i + 1;
             let mut end = start;
             let mut group: usize = 0;
             let mut angle: usize = 0;
-            while end < body.len() {
-                match body[end].kind {
-                    k if opens(k) => group += 1,
-                    k if closes(k) => group = group.saturating_sub(1),
-                    TokenKind::Lt if group == 0 => angle += 1,
-                    TokenKind::Gt if group == 0 && !(end >= 1 && body[end - 1].kind == TokenKind::Minus) => {
-                        angle = angle.saturating_sub(1);
-                    }
-                    TokenKind::Comma | TokenKind::Eq if group == 0 && angle == 0 => break,
-                    _ => {}
+            while let Some(kind) = kind_at(body, end) {
+                if opens(kind) {
+                    group += 1;
+                } else if closes(kind) {
+                    group = group.saturating_sub(1);
+                } else if kind == TokenKind::Lt && group == 0 {
+                    angle += 1;
+                } else if kind == TokenKind::Gt && group == 0 && !(end >= 1 && kind_at(body, end - 1) == Some(TokenKind::Minus)) {
+                    angle = angle.saturating_sub(1);
+                } else if matches!(kind, TokenKind::Comma | TokenKind::Eq) && group == 0 && angle == 0 {
+                    break;
                 }
                 end += 1;
             }
-            if type_tokens_store_alloc(&body[start..end]) {
+            if type_tokens_store_alloc(token_range(body, start, end)) {
                 return true;
             }
             // Skip any `= default_value` expression up to the next top-level comma.
@@ -1088,15 +1086,14 @@ fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
             if kind_at(body, i) == Some(TokenKind::Eq) {
                 i += 1;
                 let mut group: usize = 0;
-                while i < body.len() {
-                    match body[i].kind {
-                        k if opens(k) => group += 1,
-                        k if closes(k) => group = group.saturating_sub(1),
-                        TokenKind::Comma if group == 0 => {
-                            i += 1;
-                            break;
-                        }
-                        _ => {}
+                while let Some(kind) = kind_at(body, i) {
+                    if opens(kind) {
+                        group += 1;
+                    } else if closes(kind) {
+                        group = group.saturating_sub(1);
+                    } else if kind == TokenKind::Comma && group == 0 {
+                        i += 1;
+                        break;
                     }
                     i += 1;
                 }
@@ -1123,7 +1120,7 @@ fn tuple_fields_store_alloc(body: &[Tok<'_>]) -> bool {
                 i = attr.after;
                 continue;
             }
-            if slice[i].word() == Some("pub") {
+            if word_at(slice, i) == Some("pub") {
                 i += 1;
                 if kind_at(slice, i) == Some(TokenKind::OpenParen) {
                     i = matching(slice, i).map_or(slice.len(), |close| close + 1);
@@ -1132,66 +1129,64 @@ fn tuple_fields_store_alloc(body: &[Tok<'_>]) -> bool {
             }
             break;
         }
-        type_tokens_store_alloc(&slice[i..])
+        type_tokens_store_alloc(token_range(slice, i, slice.len()))
     };
     for (i, tok) in body.iter().enumerate() {
-        match tok.kind {
-            k if opens(k) => group += 1,
-            k if closes(k) => group = group.saturating_sub(1),
-            TokenKind::Lt if group == 0 => angle += 1,
-            TokenKind::Gt if group == 0 && !(i >= 1 && body[i - 1].kind == TokenKind::Minus) => {
-                angle = angle.saturating_sub(1);
+        if opens(tok.kind) {
+            group += 1;
+        } else if closes(tok.kind) {
+            group = group.saturating_sub(1);
+        } else if tok.kind == TokenKind::Lt && group == 0 {
+            angle += 1;
+        } else if tok.kind == TokenKind::Gt && group == 0 && !(i >= 1 && kind_at(body, i - 1) == Some(TokenKind::Minus)) {
+            angle = angle.saturating_sub(1);
+        } else if tok.kind == TokenKind::Comma && group == 0 && angle == 0 {
+            if check_field(token_range(body, start, i)) {
+                return true;
             }
-            TokenKind::Comma if group == 0 && angle == 0 => {
-                if check_field(&body[start..i]) {
-                    return true;
-                }
-                start = i + 1;
-            }
-            _ => {}
+            start = i + 1;
         }
     }
-    start < body.len() && check_field(&body[start..])
+    start < body.len() && check_field(token_range(body, start, body.len()))
 }
 
 /// Checks enum variants (`{ Unit, Tuple(T), Struct { a: T } }`) for stored allocators.
 fn enum_body_stores_alloc(body: &[Tok<'_>]) -> bool {
     let mut i = 0;
     // Bounded: every iteration strictly advances `i`.
-    while i < body.len() {
+    while let Some(kind) = kind_at(body, i) {
         if let Some(attr) = attribute(body, i) {
             i = attr.after;
             continue;
         }
-        if body[i].kind == TokenKind::Eq {
+        if kind == TokenKind::Eq {
             // Skip discriminant expression up to the next top-level comma.
             i += 1;
             let mut group: usize = 0;
-            while i < body.len() {
-                match body[i].kind {
-                    k if opens(k) => group += 1,
-                    k if closes(k) => group = group.saturating_sub(1),
-                    TokenKind::Comma if group == 0 => {
-                        i += 1;
-                        break;
-                    }
-                    _ => {}
+            while let Some(kind) = kind_at(body, i) {
+                if opens(kind) {
+                    group += 1;
+                } else if closes(kind) {
+                    group = group.saturating_sub(1);
+                } else if kind == TokenKind::Comma && group == 0 {
+                    i += 1;
+                    break;
                 }
                 i += 1;
             }
             continue;
         }
-        if body[i].kind == TokenKind::OpenParen {
+        if kind == TokenKind::OpenParen {
             let Some(close) = matching(body, i) else { return false };
-            if tuple_fields_store_alloc(&body[i + 1..close]) {
+            if tuple_fields_store_alloc(token_range(body, i + 1, close)) {
                 return true;
             }
             i = close + 1;
             continue;
         }
-        if body[i].kind == TokenKind::OpenBrace {
+        if kind == TokenKind::OpenBrace {
             let Some(close) = matching(body, i) else { return false };
-            if braced_fields_store_alloc(&body[i + 1..close]) {
+            if braced_fields_store_alloc(token_range(body, i + 1, close)) {
                 return true;
             }
             i = close + 1;
@@ -1219,19 +1214,21 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
     // Tuple struct: `struct Foo<...>(...) where ...;`
     if kind_word == "struct" && kind_at(toks, pos) == Some(TokenKind::OpenParen) {
         let Some(close) = matching(toks, pos) else { return false };
-        if tuple_fields_store_alloc(&toks[pos + 1..close]) {
+        if tuple_fields_store_alloc(token_range(toks, pos + 1, close)) {
             return true;
         }
         pos = close + 1;
         if word_at(toks, pos) == Some("where") {
             let mut group: usize = 0;
             for tok in toks.iter().skip(pos + 1) {
-                match tok.kind {
-                    TokenKind::Semi if group == 0 => break,
-                    k if opens(k) => group += 1,
-                    k if closes(k) => group = group.saturating_sub(1),
-                    _ if tok.word() == Some("Allocator") => return true,
-                    _ => {}
+                if tok.kind == TokenKind::Semi && group == 0 {
+                    break;
+                } else if opens(tok.kind) {
+                    group += 1;
+                } else if closes(tok.kind) {
+                    group = group.saturating_sub(1);
+                } else if tok.word() == Some("Allocator") {
+                    return true;
                 }
             }
         }
@@ -1241,22 +1238,20 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
     let mut group: usize = 0;
     let mut open_brace = None;
     // Bounded: one turn per token, to the end at most.
-    while pos < toks.len() {
-        match toks[pos].kind {
-            TokenKind::OpenBrace if group == 0 => {
-                open_brace = Some(pos);
-                break;
-            }
-            TokenKind::Semi if group == 0 => return false,
-            k if opens(k) => group += 1,
-            k if closes(k) => {
-                let Some(less) = group.checked_sub(1) else { return false };
-                group = less;
-            }
-            _ => {
-                if word_at(toks, pos) == Some("Allocator") {
-                    return true;
-                }
+    while let Some(kind) = kind_at(toks, pos) {
+        if kind == TokenKind::OpenBrace && group == 0 {
+            open_brace = Some(pos);
+            break;
+        } else if kind == TokenKind::Semi && group == 0 {
+            return false;
+        } else if opens(kind) {
+            group += 1;
+        } else if closes(kind) {
+            let Some(less) = group.checked_sub(1) else { return false };
+            group = less;
+        } else {
+            if word_at(toks, pos) == Some("Allocator") {
+                return true;
             }
         }
         pos += 1;
@@ -1264,9 +1259,9 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
     let Some(open) = open_brace else { return false };
     let Some(close) = matching(toks, open) else { return false };
     if kind_word == "struct" {
-        braced_fields_store_alloc(&toks[open + 1..close])
+        braced_fields_store_alloc(token_range(toks, open + 1, close))
     } else {
-        enum_body_stores_alloc(&toks[open + 1..close])
+        enum_body_stores_alloc(token_range(toks, open + 1, close))
     }
 }
 
@@ -1275,15 +1270,29 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
     let own = own_heads(toks, &["fs"]);
     let own_types = own_heads(toks, &["Vec", "Box", "String", "Rc", "Arc"]);
     let allows = |name: Option<&str>| name.is_some_and(|it| allowed.contains(it));
-    let locks = lock_spans(toks);
+    // Track inclusive spans once in source order instead of searching every span per lock.
+    let mut use_end = None;
+    let mut exception_end = None;
     let mut out = Vec::new();
     // Bounded: one turn per token.
     for (at, tok) in toks.iter().enumerate() {
+        if let Some(attr) = attribute(toks, at).filter(|attr| {
+            !attr.inner
+                && attr.to >= attr.from + 4
+                && word_at(toks, attr.from) == Some("blaze")
+                && sep_at(toks, attr.from + 1)
+                && word_at(toks, attr.from + 3) == Some("lock_exception")
+        }) {
+            exception_end = exception_end.max(Some(reason_end(toks, attr.after)));
+        }
         let Some(word) = tok.word() else { continue };
+        if word == "use" && tok.kind == TokenKind::Ident && kind_at(toks, at + 1) != Some(TokenKind::Lt) && use_end < Some(at) {
+            use_end = Some((at + 1..toks.len()).find(|n| kind_at(toks, *n) == Some(TokenKind::Semi)).unwrap_or(toks.len() - 1));
+        }
         let mut push = |what: What| out.push((tok.line, what, tok.test, tok.core));
-        if LOCK_TYPES.contains(&word) && lock_ctor_at(toks, at, &locks.uses) {
+        if LOCK_TYPES.contains(&word) && use_end < Some(at) && lock_ctor_at(toks, at) {
             push(What::Lock);
-            if !locks.reasons.iter().any(|(from, to)| *from <= at && at <= *to) {
+            if exception_end < Some(at) {
                 push(What::LockNoReason);
             }
         }
@@ -1331,11 +1340,12 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
                     let mut state = false;
                     // Bounded: the type's tokens, to its `=` or `;`.
                     for it in toks.iter().skip(at + 3) {
-                        match it.kind {
-                            TokenKind::Eq | TokenKind::Semi if depth == 0 => break,
-                            kind if opens(kind) => depth += 1,
-                            kind if closes(kind) => depth = depth.saturating_sub(1),
-                            _ => {}
+                        if matches!(it.kind, TokenKind::Eq | TokenKind::Semi) && depth == 0 {
+                            break;
+                        } else if opens(it.kind) {
+                            depth += 1;
+                        } else if closes(it.kind) {
+                            depth = depth.saturating_sub(1);
                         }
                         if let Some(w) = it.word() {
                             state |= stateful(w);
@@ -1488,9 +1498,9 @@ fn scan_tokens_in(text: &str, test: bool, core: bool, allowed: &BTreeSet<String>
         tok.core |= core;
     }
     let marks = mark(&mut toks);
-    let declared = (0..toks.len())
-        .filter(|at| !toks[*at].test && word_at(&toks, *at) == Some("static"))
-        .filter_map(|at| static_name(&toks, at))
+    let declared = toks.iter().enumerate()
+        .filter(|(_, tok)| !tok.test && tok.word() == Some("static"))
+        .filter_map(|(at, _)| static_name(&toks, at))
         .filter(|name| allowed.contains(*name))
         .map(str::to_owned)
         .collect();
@@ -1551,7 +1561,7 @@ impl CrateFacts {
     fn row(&self) -> SansRow {
         let mut row = [0; WIDTH];
         for it in &self.sites {
-            row[it.col.at()] += 1;
+            *it.col.slot(&mut row) += 1;
         }
         row
     }
@@ -1594,7 +1604,8 @@ fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Re
     // Each package's root and what it says (a package under `tests` or `benches` is a fixture).
     for parts in packages.iter().filter(|it| !test_path(it)) {
         let Some(path) = crate_root(root, parts)? else { continue };
-        let krate = parts[1..parts.len() - 1].join("/");
+        let [_, dirs @ .., _] = parts.as_slice() else { return Err(TreeError::NoRoot { manifest: parts.join("/") }) };
+        let krate = dirs.join("/");
         let marks = marks_of(&read_lossy(root, &path)?);
         let facts = out.entry(krate).or_default();
         if !marks.no_std {
@@ -1637,42 +1648,38 @@ fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Re
     }
     let n = crate_of_file.len();
     let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let mut results: Vec<Option<Result<FileScan, TreeError>>> = (0..n).map(|_| None).collect();
-    let slots = std::sync::Mutex::new(&mut results);
+    let chunk = 1 + n.saturating_sub(1) / workers;
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let files_ref = &crate_of_file;
-            let skipped_ref = skipped;
-            let core_ref = &core;
-            let none_ref = &none;
-            let next_ref = &next;
-            let slots_ref = &slots;
-            scope.spawn(move || {
-                let mut local: Vec<(usize, Result<FileScan, TreeError>)> = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let (path, krate, _) = &files_ref[idx];
-                    let test = skipped_ref.contains(path);
-                    let in_core = core_ref.contains(path);
-                    let res = read_lossy(root, path).map(|text| {
-                        scan_tokens_in(&text, test, in_core, allowed.get(krate).unwrap_or(none_ref))
-                    });
-                    local.push((idx, res));
-                }
-                if let Ok(mut guard) = slots_ref.lock() {
-                    for (idx, res) in local {
-                        guard[idx] = Some(res);
-                    }
+        let mut handles = Vec::new();
+        let mut status = Ok(());
+        for (files, slots) in crate_of_file.chunks(chunk).zip(results.chunks_mut(chunk)) {
+            let core = &core;
+            let none = &none;
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for ((path, krate, _), slot) in files.iter().zip(slots) {
+                    *slot = Some(read_lossy(root, path).map(|text| {
+                        scan_tokens_in(&text, skipped.contains(path), core.contains(path), allowed.get(krate).unwrap_or(none))
+                    }));
                 }
             });
+            match worker {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    status = Err(TreeError::ScanWorker { why: e.to_string() });
+                    break;
+                }
+            }
         }
-    });
-    for ((path, krate, _), item) in crate_of_file.into_iter().zip(results.into_iter()) {
-        let found = item.expect("every file index scanned")?;
+        for handle in handles {
+            if handle.join().is_err() {
+                status = Err(TreeError::ScanWorker { why: "sans-IO worker panicked".to_owned() });
+            }
+        }
+        status
+    })?;
+    for ((path, krate, _), item) in crate_of_file.into_iter().zip(results) {
+        let found = item.ok_or_else(|| TreeError::ScanWorker { why: format!("no result for {path}") })??;
         let exempt_stored_alloc = STORED_ALLOC_ADT_EXEMPT.contains(&krate.as_str());
         let facts = out.entry(krate).or_default();
         for name in found.declared {
@@ -1775,51 +1782,45 @@ impl fmt::Display for NotBare {
 
 /// The verdict on each reached crate: `Ok(())` bare, or why not; exempt crates are not in it.
 fn bare_crates(counts: &SansCounts, reached: &BTreeMap<String, ReachedRow>) -> BTreeMap<String, Result<(), NotBare>> {
-    fn judge(
-        krate: &str,
-        counts: &SansCounts,
-        reached: &BTreeMap<String, ReachedRow>,
-        out: &mut BTreeMap<String, Result<(), NotBare>>,
-        open: &mut BTreeSet<String>,
-    ) -> bool {
-        if EXEMPT.iter().any(|(name, _)| *name == krate) {
-            return true;
+    let exempt = |krate: &str| EXEMPT.iter().any(|(name, _)| *name == krate);
+    let mut out: BTreeMap<String, Result<(), NotBare>> = BTreeMap::new();
+    let mut open = BTreeSet::new();
+    // Visit children before judging their parent without recursing on a TSV dependency chain.
+    let mut pending: Vec<(&str, bool)> = reached.keys().rev().map(|name| (name.as_str(), false)).collect();
+    while let Some((krate, finishing)) = pending.pop() {
+        if exempt(krate) || out.contains_key(krate) {
+            continue;
         }
-        if let Some(done) = out.get(krate) {
-            return done.is_ok();
-        }
-        if !open.insert(krate.to_owned()) {
-            return false;
+        let row = reached.get(krate);
+        let deps: &[String] = row.map_or(&[], |r| r.deps.as_slice());
+        if !finishing {
+            if open.insert(krate) {
+                pending.push((krate, true));
+                pending.extend(deps.iter().rev().map(|dep| (dep.as_str(), false)));
+            }
+            continue;
         }
         let facts = counts.get(krate);
-        let row = reached.get(krate).cloned().unwrap_or_default();
+        let third_party = row.map_or(0, |r| r.third_party);
         let first_alloc = facts.and_then(|it| it.sites.iter().find(|s| s.col == Col::Alloc)).map(|s| format!("{}:{}", s.path, s.line));
         let mut verdict = match facts.and_then(|it| it.root.as_ref()) {
             None => Err(NotBare::NoRoot),
             Some((_, marks)) if !marks.no_std => Err(NotBare::NotNoStd),
             Some(_) => match (first_alloc, facts.and_then(|it| it.extern_std.first())) {
-                (Some(first), _) => Err(NotBare::Alloc { first }),
+                (Some(first), Some(_) | None) => Err(NotBare::Alloc { first }),
                 (None, Some(at)) => Err(NotBare::ExternStd { at: at.clone() }),
-                (None, None) if row.third_party > 0 => Err(NotBare::ThirdParty { count: row.third_party }),
+                (None, None) if third_party > 0 => Err(NotBare::ThirdParty { count: third_party }),
                 (None, None) => Ok(()),
             },
         };
-        for dep in &row.deps {
-            let ok = judge(dep, counts, reached, out, open);
-            if verdict.is_ok() && !ok {
+        for dep in deps {
+            if verdict.is_ok() && !exempt(dep) && !out.get(dep).is_some_and(Result::is_ok) {
                 // A dependency judged and refused is named; one still open is a cycle.
                 verdict = Err(if out.contains_key(dep) { NotBare::Dep { krate: dep.clone() } } else { NotBare::Cycle });
             }
         }
         open.remove(krate);
-        let ok = verdict.is_ok();
         out.insert(krate.to_owned(), verdict);
-        ok
-    }
-    let mut out = BTreeMap::new();
-    let mut open = BTreeSet::new();
-    for krate in reached.keys() {
-        judge(krate, counts, reached, &mut out, &mut open);
     }
     out
 }
@@ -1843,7 +1844,7 @@ fn bare_summary(counts: &SansCounts, verdicts: &BTreeMap<String, Result<(), NotB
     format!("{reached} crates reached (and {} exempt), {no_std} no_std, {bare} no_std without alloc", EXEMPT.len())
 }
 
-/// The list, the done list or the third-party list read wrong, or the base not read.
+/// A malformed ratchet or allowed-static row, or a failure to read the base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SansError {
     /// A line (from 1) of `list` that is not a row, a comment or blank.
@@ -1929,12 +1930,11 @@ fn upgrade_prev_sans(counts: &SansCounts, old_rows: &BTreeMap<String, [usize; PR
     for krate in crates {
         let now = counts.get(krate).map_or([0; WIDTH], CrateFacts::row);
         let mut kept = [0; WIDTH];
-        if let Some(old) = old_rows.get(krate) {
-            for (slot, (&prev, &curr)) in kept.iter_mut().zip(old.iter().zip(now.iter())) {
-                *slot = prev.min(curr);
-            }
+        // The appended stored-allocator column has no previous ceiling.
+        let old = old_rows.get(krate).copied().unwrap_or([0; PREV_WIDTH]);
+        for (slot, (prev, curr)) in kept.iter_mut().zip(old.into_iter().chain([usize::MAX]).zip(now)) {
+            *slot = prev.min(curr);
         }
-        kept[Col::StoredAllocAdts.at()] = now[Col::StoredAllocAdts.at()];
         if kept != [0; WIDTH] {
             out.insert(krate.clone(), kept);
         }
@@ -1966,8 +1966,8 @@ fn held_sans(counts: &SansCounts, rows: &BTreeMap<String, SansRow>) -> BTreeMap<
     for (krate, row) in rows {
         let now = counts.get(krate).map_or([0; WIDTH], CrateFacts::row);
         let mut kept = [0; WIDTH];
-        for (at, slot) in kept.iter_mut().enumerate() {
-            *slot = row[at].min(now[at]);
+        for (slot, (&held, current)) in kept.iter_mut().zip(row.iter().zip(now)) {
+            *slot = held.min(current);
         }
         if kept != [0; WIDTH] {
             out.insert(krate.clone(), kept);
@@ -2005,9 +2005,6 @@ fn first_sites(facts: &CrateFacts, col: Col, added: Option<&BTreeMap<String, BTr
     format!("{}{tail}{new}", named.join(", "))
 }
 
-/// The record of the class [`macro_path_problems`] guards.
-const MACRO_PATH_ANNOYANCE: &str = "agents/annoyances/crate-root-tool-attribute-hides-macros.json";
-
 /// Each crate whose root carries a `#![blaze::..]` inner attribute and whose library names one
 /// of its own `#[macro_export]` macros by path (`crate::name!`, `$crate::name!`), refused by
 /// name. A tool attribute at the root makes rustc read the whole crate as macro-expanded, and
@@ -2023,7 +2020,7 @@ fn macro_path_problems(counts: &SansCounts) -> Vec<String> {
         let more = named.len().saturating_sub(3);
         let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
         out.push(format!(
-            "`{krate}`: its root {root} says `#![{tool}]`, so rustc reads the crate as macro-expanded and refuses its own exported macros named by path (\"macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths\"), named at {}{tail}: call it by its bare name after its definition (`{first}!`, the defining module declared first, `#[macro_use]` where it is a module of its own), or move the caller to an integration test under tests/ ({MACRO_PATH_ANNOYANCE})",
+            "`{krate}`: its root {root} says `#![{tool}]`, so rustc reads the crate as macro-expanded and refuses its own exported macros named by path (\"macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths\"), named at {}{tail}: call it by its bare name after its definition (`{first}!`, the defining module declared first, `#[macro_use]` where it is a module of its own), or move the caller to an integration test under tests/",
             sites.join(", ")
         ));
     }
@@ -2046,8 +2043,7 @@ fn sans_problems(
         let facts = counts.get(krate).unwrap_or(&empty);
         let now = facts.row();
         let row = rows.get(krate);
-        for col in COLS {
-            let (n, held) = (now[col.at()], row.map_or(0, |it| it[col.at()]));
+        for ((col, n), held) in COLS.into_iter().zip(now).zip(row.copied().unwrap_or([0; WIDTH])) {
             if n > held {
                 let shown = if row.is_some() { format!("its row's {held}") } else { "0, as a crate with no row is held".to_owned() };
                 over.push(format!(
@@ -2067,8 +2063,8 @@ fn sans_problems(
         for krate in &crates {
             let row = rows.get(krate).copied().unwrap_or([0; WIDTH]);
             let was = base.get(krate).copied().unwrap_or([0; WIDTH]);
-            for col in COLS {
-                over.extend(moves.rise(SANS_LIST, krate, col.at(), Some(col.name()), row[col.at()], was[col.at()], "D170 C7"));
+            for ((col, current), previous) in COLS.into_iter().zip(row).zip(was) {
+                over.extend(moves.rise(SANS_LIST, krate, col.at(), Some(col.name()), current, previous, "D170 C7"));
             }
         }
         over.extend(moves.grown(SANS_LIST, &COLS.map(Col::name), "D170 C7"));
@@ -2078,15 +2074,9 @@ fn sans_problems(
 
 /// The base's list, or `None` when the base has none (the list begins with the change).
 fn base_sans_rows(root: &Path, base: &str) -> Result<Option<BTreeMap<String, SansRow>>, SansError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let failed = |what: &'static str| move |why: String| SansError::Base(BaseError::Git { base: base.to_owned(), what, why });
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", SANS_LIST]).map_err(failed("list its tree"))?;
-    if listed.trim().is_empty() {
+    let Some(text) = base_list::read(root, base, SANS_LIST).map_err(SansError::Base)? else {
         return Ok(None);
-    }
-    let spec = format!("{base}:{SANS_LIST}");
-    let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    };
     if previous_sans_layout(&text) {
         return Ok(None);
     }
@@ -2094,10 +2084,10 @@ fn base_sans_rows(root: &Path, base: &str) -> Result<Option<BTreeMap<String, San
 }
 
 fn totals(counts: &SansCounts) -> SansRow {
-    let mut row = [0; WIDTH];
+    let mut row = [0usize; WIDTH];
     for facts in counts.values() {
         for (sum, n) in row.iter_mut().zip(facts.row()) {
-            *sum += n;
+            *sum = sum.saturating_add(n);
         }
     }
     row
@@ -2105,7 +2095,7 @@ fn totals(counts: &SansCounts) -> SansRow {
 
 fn summary(counts: &SansCounts) -> String {
     let row = totals(counts);
-    let parts: Vec<String> = COLS.iter().map(|col| format!("{} {}", row[col.at()], col.name())).collect();
+    let parts: Vec<String> = COLS.iter().zip(row).map(|(col, n)| format!("{n} {}", col.name())).collect();
     format!("{} in {} crates", parts.join(", "), counts.len())
 }
 
@@ -2145,7 +2135,7 @@ fn counted(root: &Path, at: &str) -> (AllowedStatics, SansCounts, BTreeMap<Strin
 fn sans_files(counts: &SansCounts) -> ratchet::FileCounts<WIDTH> {
     let mut out: ratchet::FileCounts<WIDTH> = BTreeMap::new();
     for it in counts.values().flat_map(|facts| &facts.sites) {
-        out.entry(it.path.clone()).or_insert([0; WIDTH])[it.col.at()] += 1;
+        *it.col.slot(out.entry(it.path.clone()).or_insert([0; WIDTH])) += 1;
     }
     out
 }
@@ -2189,7 +2179,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             let [direct, dev, closure] = third_party.get(package).copied().unwrap_or([0; 3]);
             let cells: Vec<String> = facts.row().iter().map(usize::to_string).collect();
             let why = match (verdicts.get(krate), EXEMPT.iter().find(|(name, _)| *name == krate.as_str())) {
-                (_, Some((_, why))) => format!("exempt: {why}"),
+                (Some(_) | None, Some((_, why))) => format!("exempt: {why}"),
                 (Some(Ok(())), None) => "bare".to_owned(),
                 (Some(Err(not)), None) => not.to_string(),
                 (None, None) => "not reached".to_owned(),
@@ -2206,9 +2196,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         let old_rows = parse_numbers::<PREV_WIDTH>(text, SANS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let upgraded = upgrade_prev_sans(&counts, &old_rows);
         let rendered = render_sans_rows(&upgraded, &super::row_notes(text, SANS_HEADER));
-        if let Err(e) = std::fs::write(root.join(SANS_LIST), rendered) {
-            fail(SCRIPT, &format!("{SANS_LIST} is not written: {e}"));
-        }
+        heap::write_table(SANS_LIST, root, &[], &rendered);
         println!("{SCRIPT}: wrote {SANS_LIST} (upgraded {PREV_WIDTH} -> {WIDTH} columns): {}", summary(&counts));
         return;
     }
@@ -2223,13 +2211,13 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             let (since, moves) = sans_moves(root, base, &counts);
             (Some(since), moves)
         }
-        (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
-        (None, _) => (None, Moves::none()),
+        (Some(base), Some(None) | None) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
+        (None, Some(_) | None) => (None, Moves::none()),
     };
     if command == "sansio-write" {
         // A row never rises, but for a crate files moved into whole, given `base`: it is first
         // held at what they held there (`Moves::raise_rows`), then at the lower of that and its
-        // count. A done crate is held at 0 by the check whatever its row.
+        // count.
         if let Some(Some(base_rows)) = &base_rows {
             moves.raise_rows(&mut rows, base_rows);
         }
@@ -2237,9 +2225,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             Some(text) => render_sans_rows(&held_sans(&counts, &rows), &super::row_notes(text, SANS_HEADER)),
             None => render_sans(&counts),
         };
-        if let Err(e) = std::fs::write(root.join(SANS_LIST), text) {
-            fail(SCRIPT, &format!("{SANS_LIST} is not written: {e}"));
-        }
+        heap::write_table(SANS_LIST, root, &[], &text);
         println!("{SCRIPT}: wrote {SANS_LIST}: {}", summary(&counts));
         return;
     }
@@ -2295,8 +2281,8 @@ pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked
             let (since, moves) = sans_moves(root, base, &counts);
             (Some(since), moves)
         }
-        (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
-        (None, _) => (None, Moves::none()),
+        (Some(base), Some(None) | None) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
+        (None, Some(_) | None) => (None, Moves::none()),
     };
     if let (Some(base), Some(None)) = (base, &base_rows) {
         println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
@@ -2447,8 +2433,8 @@ pub(super) fn selftest() {
     .collect();
     expect(verdicts == want, &format!("the bare verdicts:\n  found  {verdicts:?}\n  wanted {want:?}"));
     add_bare(&mut counts, &verdicts);
-    expect(counts.get("top").is_some_and(|it| it.row()[Col::Bare.at()] == 1), "a crate that is not bare is 1 in `bare`");
-    expect(counts.get("blaze-http").is_some_and(|it| it.row()[Col::Bare.at()] == 0), "an exempt crate is 0 in `bare`");
+    expect(counts.get("top").is_some_and(|it| it.row().get(Col::Bare.at()) == Some(&1)), "a crate that is not bare is 1 in `bare`");
+    expect(counts.get("blaze-http").is_some_and(|it| it.row().get(Col::Bare.at()) == Some(&0)), "an exempt crate is 0 in `bare`");
     expect(
         bare_summary(&counts, &verdicts).starts_with("7 crates reached") && bare_summary(&counts, &verdicts).contains("6 no_std, 2 no_std without alloc"),
         &bare_summary(&counts, &verdicts),
@@ -2545,6 +2531,8 @@ pub(super) fn selftest() {
             == vec![(2, What::Lock), (2, What::LockNoReason), (4, What::Lock), (5, What::Lock), (5, What::LockNoReason), (10, What::Lock), (10, What::Lock)],
         &format!("the lock sites: {lock_sites:?}"),
     );
+    let captured = scan_tokens(concat!("fn f() -> impl Sized + ", "use<> { Lock::new(0) }"), false, false);
+    expect(shipped(&captured).contains(&(1, What::LockNoReason)), "precise captures do not hide lock constructors");
     // A struct literal's field: the reason covers that field alone; an `if`'s `else` is the
     // same statement.
     let fields = scan_tokens(
@@ -2565,7 +2553,7 @@ pub(super) fn selftest() {
     );
     let unreasoned: Vec<usize> = shipped(&fields).into_iter().filter(|it| it.1 == What::LockNoReason).map(|it| it.0).collect();
     expect(unreasoned == vec![5, 11], &format!("the locks a field's and a branch's reason leave: {unreasoned:?}"));
-    // A done crate may hold a lock with its reason, not one without.
+    // The row permits one lock and requires a reason for it.
     let lock_site = |line, col| SansSite { path: "crates/l/src/lib.rs".to_owned(), line, col };
     let marks = Marks { no_std: true, sans_io: true, denied: ["std_use", "implicit_allocator", "process_static", "sans_io_core"].map(str::to_owned).into(), ..Marks::default() };
     let reasoned = CrateFacts {
@@ -2578,7 +2566,7 @@ pub(super) fn selftest() {
         macro_paths: Vec::new(),
     };
     let mut lock_row = [0; WIDTH];
-    lock_row[Col::Locks.at()] = 1;
+    *Col::Locks.slot(&mut lock_row) = 1;
     let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), reasoned)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none());
     expect(over.is_empty(), &format!("a crate with a reasoned lock: {over:?}"));
     let bare = CrateFacts {
@@ -2592,12 +2580,11 @@ pub(super) fn selftest() {
     };
     let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), bare)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none());
     expect(
-        over.len() == 1 && over[0].contains("`locks_without_reason`"),
+        matches!(over.as_slice(), [message] if message.contains("`locks_without_reason`")),
         &format!("a crate with a lock without its reason over its 0 row: {over:?}"),
     );
     // A tool attribute at a crate root and the crate's own exported macro named by path
-    // (agents/annoyances/crate-root-tool-attribute-hides-macros.json): the three shapes of
-    // 2026-11-20, each refused by name, and what is not one.
+    // in three forms, each refused by name, plus examples that should pass.
     let crate_of_files = |files: &[(&str, &str)]| {
         let mut facts = CrateFacts::default();
         for (path, text) in files {
@@ -2616,11 +2603,10 @@ pub(super) fn selftest() {
         ("crates/blaze-phf/src/table.rs", "crate::name_phf_table!(pub static T = WORDS;);\n"),
     ]);
     expect(
-        phf.len() == 1
-            && phf[0].starts_with("`blaze-phf`: its root crates/blaze-phf/src/lib.rs says `#![blaze::sans_io]`")
-            && phf[0].contains("crates/blaze-phf/src/table.rs:1 `name_phf_table!`")
-            && phf[0].contains("bare name")
-            && phf[0].contains("integration test"),
+        matches!(phf.as_slice(), [message] if message.starts_with("`blaze-phf`: its root crates/blaze-phf/src/lib.rs says `#![blaze::sans_io]`")
+            && message.contains("crates/blaze-phf/src/table.rs:1 `name_phf_table!`")
+            && message.contains("bare name")
+            && message.contains("integration test")),
         &format!("a `crate::` call of an exported macro under a root tool attribute: {phf:?}"),
     );
     // blaze-sim: the exported macro names itself, or another of the crate's, by `$crate::`.
@@ -2628,13 +2614,13 @@ pub(super) fn selftest() {
         "crates/blaze-sim/src/lib.rs",
         "#![blaze::sans_io]\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! check {\n    ($x:expr) => { $crate::check_with!($x, 1) };\n}\n#[macro_export]\nmacro_rules! check_with {\n    ($x:expr, $n:expr) => {};\n}\n",
     )]);
-    expect(sim.len() == 1 && sim[0].contains("lib.rs:5 `check_with!`"), &format!("a `$crate::` path in an exported macro's body: {sim:?}"));
+    expect(matches!(sim.as_slice(), [message] if message.contains("lib.rs:5 `check_with!`")), &format!("a `$crate::` path in an exported macro's body: {sim:?}"));
     // blaze-rng: `#![blaze::trust(..)]`, and a unit test in the library names the macro.
     let rng = refused("blaze-rng", &[
         ("crates/blaze-rng/src/lib.rs", "#![blaze::trust(rng)]\n#[macro_export]\nmacro_rules! seeded { () => {}; }\n#[cfg(test)]\nmod tests;\n"),
         ("crates/blaze-rng/src/tests.rs", "#[test]\nfn t() { crate::seeded!(); }\n"),
     ]);
-    expect(rng.len() == 1 && rng[0].contains("`#![blaze::trust]`") && rng[0].contains("src/tests.rs:2 `seeded!`"), &format!("a unit test's `crate::` path: {rng:?}"));
+    expect(matches!(rng.as_slice(), [message] if message.contains("`#![blaze::trust]`") && message.contains("src/tests.rs:2 `seeded!`")), &format!("a unit test's `crate::` path: {rng:?}"));
     // Not one: a bare-name call, no tool attribute at the root, the caller in an integration
     // test or a binary, a macro that is not exported, a longer path, a tool attribute below
     // the root.
@@ -2651,8 +2637,7 @@ pub(super) fn selftest() {
         let found = refused("x", &files);
         expect(found.is_empty(), &format!("refused what is no root tool attribute's macro path: {files:?} -> {found:?}"));
     }
-    // The lists: a crate over its row is refused naming the column and its sites; under is a
-    // note; a done crate with a site, a third-party row or a lint not denied is refused.
+    // A crate over its row is refused naming the column and its sites. A lower count gets a note.
     let site = |line, col| SansSite { path: "crates/a/src/lib.rs".to_owned(), line, col };
     let facts = CrateFacts {
         root: Some(("crates/a/src/lib.rs".to_owned(), Marks { no_std: true, sans_io: true, ..Marks::default() })),
@@ -2665,27 +2650,26 @@ pub(super) fn selftest() {
     };
     let counts: SansCounts = BTreeMap::from([("a".to_owned(), facts)]);
     let mut held = [0; WIDTH];
-    held[Col::Implicit.at()] = 1;
+    *Col::Implicit.slot(&mut held) = 1;
     let rows = BTreeMap::from([("a".to_owned(), held)]);
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
     let (over, under) = sans_problems(&counts, &rows, None, Some(&added), &Moves::none());
     expect(
-        over.len() == 1 && over[0].contains("crates/a/src/lib.rs:9, crates/a/src/lib.rs:3") && over[0].contains("`implicit`") && under.is_empty(),
+        matches!(over.as_slice(), [message] if message.contains("crates/a/src/lib.rs:9, crates/a/src/lib.rs:3") && message.contains("`implicit`") && under.is_empty()),
         &format!("one over its row, the new site first: {over:?}"),
     );
     let mut high = held;
-    high[Col::Implicit.at()] = 5;
+    *Col::Implicit.slot(&mut high) = 5;
     let (over, under) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none());
     expect(over.is_empty() && under.len() == 1, &format!("under its row is a note: {over:?} {under:?}"));
     let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), Some(&rows), None, &Moves::none());
-    expect(over.len() == 1 && over[0].contains("was 1 at the base"), &format!("a row raised since the base: {over:?}"));
+    expect(matches!(over.as_slice(), [message] if message.contains("was 1 at the base")), &format!("a row raised since the base: {over:?}"));
     // A split: crates/x/src/m.rs, with 2 of `x`'s `implicit` sites at the base, moved whole into
-    // `y`. Unchanged it passes and the write moves the row; grown it is refused by name; moved
-    // into a done crate it is refused whatever the credit (a done crate is 0 in every column).
+    // `y`. Unchanged it passes and the write moves the row. Growth is refused by name.
     let (from, to) = ("crates/x/src/m.rs", "crates/y/src/m.rs");
     let implicit = |n: usize| -> SansRow {
         let mut row = [0; WIDTH];
-        row[Col::Implicit.at()] = n;
+        *Col::Implicit.slot(&mut row) = n;
         row
     };
     let (two, three) = (implicit(2), implicit(3));
@@ -2719,7 +2703,7 @@ pub(super) fn selftest() {
     // The list reads back, and a write never raises a row.
     let rendered = render_sans(&counts);
     let mut two = [0; WIDTH];
-    two[Col::Implicit.at()] = 2;
+    *Col::Implicit.slot(&mut two) = 2;
     expect(parse_sans_rows(&rendered) == Ok(BTreeMap::from([("a".to_owned(), two)])), &format!("the list reads back: {rendered}"));
     expect(held_sans(&counts, &rows) == rows, "a write keeps the lower");
     expect(held_sans(&counts, &BTreeMap::new()).is_empty(), "a crate with no row stays without one");
@@ -2796,11 +2780,10 @@ pub(super) fn selftest() {
         &Moves::none(),
     );
     expect(
-        over.len() == 1
-            && over[0].contains("`stored_alloc_adts`")
-            && over[0].contains("blaze_own::cap::{Vec, String, Box}")
-            && over[0].contains("using alloc: Alloc<'_>")
-            && over[0].contains("crates/bad/src/lib.rs:2"),
+        matches!(over.as_slice(), [message] if message.contains("`stored_alloc_adts`")
+            && message.contains("blaze_own::cap::{Vec, String, Box}")
+            && message.contains("using alloc: Alloc<'_>")
+            && message.contains("crates/bad/src/lib.rs:2")),
         &format!("stored_alloc_adts refusal must point to the capability API: {over:?}"),
     );
 }

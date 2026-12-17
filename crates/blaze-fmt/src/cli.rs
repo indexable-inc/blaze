@@ -3,8 +3,7 @@
 
 use io::Error as IoError;
 
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +11,7 @@ use blaze_own::Alloc;
 
 use crate::config::file_lines::FileLinesError;
 use crate::config::{ConfigError, ToTomlError};
+use crate::emitter::ConfigOutput;
 use crate::getopts::{Fail, Matches, Options};
 
 use crate::term;
@@ -23,9 +23,20 @@ use crate::{
 /// Runs rustfmt's command line on `args` (without the program name) and returns its exit code.
 /// A rustfmt.toml is read, `--print-config` written and `required_version` checked in `alloc`.
 pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
+    grouped(args, Sources::Direct, false, alloc)
+}
+
+pub(crate) enum Sources {
+    Direct,
+    Named,
+    Workspace(BTreeMap<Option<edition::Edition>, Vec<String>>),
+}
+
+/// Parse options once and emit a single document even for mixed-edition workspaces.
+pub(crate) fn grouped(args: Vec<String>, sources: Sources, quiet: bool, alloc: Alloc<'_>) -> i32 {
     let opts = make_opts();
 
-    let exit_code = match execute(&opts, args, alloc) {
+    let exit_code = match execute(&opts, args, sources, quiet, alloc) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{e:#}");
@@ -33,7 +44,10 @@ pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
         }
     };
     // Make sure standard output is flushed before we exit.
-    let _ = std::io::stdout().flush();
+    if let Err(error) = stdout().flush() {
+        eprintln!("Error flushing formatter output: {error}");
+        return 1;
+    }
     exit_code
 }
 
@@ -41,8 +55,8 @@ pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
 enum Operation {
     /// Format files and their child modules.
     Format {
-        files: Vec<PathBuf>,
-        minimal_config_path: Option<String>,
+        files: Vec<(PathBuf, Option<Edition>)>,
+        minimal_config_output: Option<ConfigOutput>,
     },
     /// Print the help message.
     Help(HelpOp),
@@ -176,31 +190,45 @@ impl core::error::Error for OperationError<'_> {
             OperationError::FileLines(e) => Some(e),
             OperationError::Config(e) => Some(e),
             // A TOML write error borrows its allocator: no `'static` source; `Display` says it.
-            _ => None,
+            Self::ToToml(_) | Self::UnknownHelpTopic(_) | Self::UnknownPrintConfigTopic(_)
+            | Self::MinimalPathWithStdin | Self::StdinBadEmit(_) | Self::CurrentConfigWithoutPath
+            | Self::VerboseAndQuiet | Self::UnstableWithoutFeatures(_) | Self::InvalidKeyVal(_)
+            | Self::ConfigNotKeyVal(_) | Self::EmitAndCheck | Self::EmitModeConfigAndCheck
+            | Self::EmitModeConfigAndEmit | Self::UnstableEmit | Self::InvalidColor(_)
+            | Self::InvalidEdition | Self::InvalidStyleEdition | Self::InvalidEmit => None,
         }
     }
 }
 
-macro_rules! operation_errors {
-    ($lifetime:lifetime, $($variant:ident($error:ty)),+ $(,)?) => {
-        $(
-            impl<$lifetime> From<$error> for OperationError<$lifetime> {
-                fn from(e: $error) -> Self {
-                    Self::$variant(e)
-                }
-            }
-        )+
-    };
+impl<'a> From<IoError> for OperationError<'a> {
+    fn from(error: IoError) -> Self {
+        Self::IoError(error)
+    }
 }
 
-operation_errors!(
-    'a,
-    IoError(IoError),
-    Getopts(Fail),
-    FileLines(FileLinesError),
-    Config(ConfigError),
-    ToToml(ToTomlError<'a>),
-);
+impl<'a> From<Fail> for OperationError<'a> {
+    fn from(error: Fail) -> Self {
+        Self::Getopts(error)
+    }
+}
+
+impl<'a> From<FileLinesError> for OperationError<'a> {
+    fn from(error: FileLinesError) -> Self {
+        Self::FileLines(error)
+    }
+}
+
+impl<'a> From<ConfigError> for OperationError<'a> {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl<'a> From<ToTomlError<'a>> for OperationError<'a> {
+    fn from(error: ToTomlError<'a>) -> Self {
+        Self::ToToml(error)
+    }
+}
 
 type Result<'a, T, E = OperationError<'a>> = core::result::Result<T, E>;
 
@@ -211,7 +239,7 @@ enum HelpOp {
     FileLines,
 }
 
-fn make_opts() -> Options {
+pub(crate) fn make_opts() -> Options {
     let mut opts = Options::default();
 
     opts.optflag(
@@ -220,7 +248,7 @@ fn make_opts() -> Options {
         "Run in 'check' mode. Exits with 0 if input is formatted correctly. Exits \
          with 1 and prints a diff if formatting is required.",
     );
-    let is_nightly = crate::is_nightly_channel!();
+    let is_nightly = crate::is_nightly_channel();
     let emit_opts = if is_nightly {
         "[files|stdout|coverage|checkstyle|json]"
     } else {
@@ -317,34 +345,43 @@ fn make_opts() -> Options {
 }
 
 // Returned i32 is an exit code
-fn execute<'a>(opts: &Options, args: Vec<String>, alloc: Alloc<'a>) -> Result<'a, i32> {
+fn execute<'a>(
+    opts: &Options,
+    args: Vec<String>,
+    sources: Sources,
+    quiet: bool,
+    alloc: Alloc<'a>,
+) -> Result<'a, i32> {
     let matches = opts.parse(args)?;
     let options = GetOptsOptions::from_matches(&matches)?;
+    let mut sink = io::sink();
+    let mut stdout = stdout();
+    let mut out: &mut dyn Write = if quiet { &mut sink } else { &mut stdout };
 
-    match determine_operation(&matches)? {
+    match determine_operation(&matches, sources, &options, alloc)? {
         Operation::Help(HelpOp::None) => {
-            print_usage_to_stdout(opts, "");
+            let brief = "Format Rust code\n\nusage: rustfmt [options] <file>...";
+            writeln!(out, "{}", opts.usage(brief))?;
             Ok(0)
         }
         Operation::Help(HelpOp::Config) => {
-            Config::print_docs(&mut stdout(), options.unstable_features);
+            Config::print_docs(&mut out, options.unstable_features)?;
             Ok(0)
         }
         Operation::Help(HelpOp::FileLines) => {
-            print_help_file_lines();
+            print_help_file_lines(out)?;
             Ok(0)
         }
         Operation::Version => {
-            print_version();
+            writeln!(out, "rustfmt {}-nightly (blaze, rust-lang/rust 12433c307)", crate::RUSTFMT_VERSION)?;
             Ok(0)
         }
         Operation::ConfigOutputDefault { path } => {
             let toml = Config::default().all_options().to_toml(alloc)?;
             if let Some(path) = path {
-                let mut file = File::create(path)?;
-                file.write_all(toml.as_bytes())?;
+                ConfigOutput::plan(PathBuf::from(path))?.write(&toml)?;
             } else {
-                io::stdout().write_all(toml.as_bytes())?;
+                out.write_all(toml.as_bytes())?;
             }
             Ok(0)
         }
@@ -355,30 +392,42 @@ fn execute<'a>(opts: &Options, args: Vec<String>, alloc: Alloc<'a>) -> Result<'a
             };
 
             let file = PathBuf::from(path);
-            let file = file.canonicalize().unwrap_or(file);
-
-            let (config, _) = load_config(Some(file.parent().unwrap()), Some(options), alloc)?;
+            let file = match file.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => file,
+                Err(error) => return Err(error.into()),
+            };
+            let dir = file.parent().ok_or_else(|| ConfigError::NoParent { file: file.clone() })?;
+            let (config, _) = load_config(Some(dir), Some(options), alloc)?;
             let toml = config.all_options().to_toml(alloc)?;
-            io::stdout().write_all(toml.as_bytes())?;
+            out.write_all(toml.as_bytes())?;
 
             Ok(0)
         }
-        Operation::Stdin { input } => format_string(input, options, alloc),
+        Operation::Stdin { input } => format_string(input, options, out, alloc),
         Operation::Format {
             files,
-            minimal_config_path,
-        } => format(files, minimal_config_path, &options, alloc),
+            minimal_config_output,
+        } => format(files, minimal_config_output, options, out, alloc),
     }
 }
 
-fn format_string<'a>(input: String, options: GetOptsOptions, alloc: Alloc<'a>) -> Result<'a, i32> {
+fn format_string<'a>(
+    input: String,
+    options: GetOptsOptions,
+    mut out: &mut dyn Write,
+    alloc: Alloc<'a>,
+) -> Result<'a, i32> {
     // try to read config from local directory
     let (mut config, _) = load_config(Some(Path::new(".")), Some(options.clone()), alloc)?;
 
     if options.check {
         config.set_cli().emit_mode(EmitMode::Diff);
     } else {
-        match options.emit_mode {
+        let requested = options.emit_mode.or_else(|| {
+            options.inline_config.contains_key("emit_mode").then(|| config.emit_mode())
+        });
+        match requested {
             // Emit modes which work with standard input
             // None means default, which is Stdout.
             None => config.set().emit_mode(EmitMode::Stdout),
@@ -397,15 +446,16 @@ fn format_string<'a>(input: String, options: GetOptsOptions, alloc: Alloc<'a>) -
     for f in config.file_lines().files() {
         match *f {
             FileName::Stdin => {}
-            _ => eprintln!("Warning: Extra file listed in file_lines option '{f}'"),
+            FileName::Real(_) => eprintln!("Warning: Extra file listed in file_lines option '{f}'"),
         }
     }
 
-    let out = &mut stdout();
-    let mut session = Session::new(config, Some(out), alloc);
+    let mut session = Session::new(config, Some(&mut out), alloc);
     format_and_emit_report(&mut session, Input::Text(input), alloc);
 
-    Ok(exit_code(&session, false))
+    let code = exit_code(&session, options.check);
+    session.finish()?;
+    Ok(code)
 }
 
 fn apply_file_lines(config: &mut Config, lines: FileLines) {
@@ -417,24 +467,32 @@ fn apply_file_lines(config: &mut Config, lines: FileLines) {
 }
 
 fn format<'a>(
-    files: Vec<PathBuf>,
-    minimal_config_path: Option<String>,
-    options: &GetOptsOptions,
+    files: Vec<(PathBuf, Option<Edition>)>,
+    minimal_config_output: Option<ConfigOutput>,
+    mut options: GetOptsOptions,
+    mut out: &mut dyn Write,
     alloc: Alloc<'a>,
 ) -> Result<'a, i32> {
-    options.verify_file_lines(&files);
-    let (config, config_path) = load_config(None, Some(options.clone()), alloc)?;
+    // A directory override without a config falls back to each input's
+    // ancestors. Only a resolved override may be reused across files.
+    options.config_path = crate::config::config_path(&options)?;
+    // Start the stream with the first file's actual emit mode. Using the
+    // default here could overwrite a file whose rustfmt.toml selects stdout.
+    let explicit_edition = options.edition;
+    let dir = files.first().and_then(|(file, _)| file.parent());
+    options.edition = explicit_edition.or_else(|| files.first().and_then(|(_, edition)| *edition));
+    let (config, config_path) = load_config(dir, Some(options.clone()), alloc)?;
 
     if config.verbose() == Verbosity::Verbose {
         if let Some(path) = config_path.as_ref() {
-            println!("Using rustfmt config file {}", path.display());
+            eprintln!("Using rustfmt config file {}", path.display());
         }
     }
 
-    let out = &mut stdout();
-    let mut session = Session::new(config, Some(out), alloc);
+    let mut session = Session::new(config, Some(&mut out), alloc);
+    session.minimal_config_target = minimal_config_output.as_ref().map(|output| output.path().to_owned());
 
-    for file in files {
+    for (index, (file, edition)) in files.into_iter().enumerate() {
         if !file.exists() {
             eprintln!("Error: file `{}` does not exist", file.display());
             session.add_operational_error();
@@ -442,13 +500,18 @@ fn format<'a>(
             eprintln!("Error: `{}` is a directory", file.display());
             session.add_operational_error();
         } else {
-            // Check the file directory if the config-path could not be read or not provided
-            if config_path.is_none() {
+            let edition = explicit_edition.or(edition);
+            if index != 0 && (options.config_path.is_none() || options.edition != edition) {
+                options.edition = edition;
+                let dir = file.parent().ok_or_else(|| ConfigError::NoParent { file: file.clone() })?;
                 let (local_config, config_path) =
-                    load_config(Some(file.parent().unwrap()), Some(options.clone()), alloc)?;
+                    load_config(Some(dir), Some(options.clone()), alloc)?;
+                if session.minimal_config_target.is_some() {
+                    local_config.inherit_usage(&session.config);
+                }
                 if local_config.verbose() == Verbosity::Verbose {
                     if let Some(path) = config_path {
-                        println!(
+                        eprintln!(
                             "Using rustfmt config file {} for {}",
                             path.display(),
                             file.display()
@@ -456,24 +519,34 @@ fn format<'a>(
                     }
                 }
 
-                session.override_config(local_config, |sess| {
-                    format_and_emit_report(sess, Input::File(file), alloc)
-                });
-            } else {
-                format_and_emit_report(&mut session, Input::File(file), alloc);
+                if local_config.emit_mode() != session.config.emit_mode() {
+                    return Err(IoError::new(io::ErrorKind::InvalidInput, format!(
+                        "{} selects a different emit mode, specify a common --emit mode",
+                        file.display()
+                    )).into());
+                }
+                // Keep one framed document across the run. Other emitters
+                // capture per-file backup and display settings.
+                if !matches!(local_config.emit_mode(), EmitMode::Json | EmitMode::Checkstyle) {
+                    session.emitter = crate::emitter::Emitter::new(&local_config, alloc);
+                }
+                session.config = local_config;
             }
+            format_and_emit_report(&mut session, Input::File(file), alloc);
         }
     }
 
     // If we were given a path via dump-minimal-config, output any options
     // that were used during formatting as TOML.
-    if let Some(path) = minimal_config_path {
-        let mut file = File::create(path)?;
+    let complete = !session.has_operational_errors() && !session.has_parsing_errors();
+    if let Some(output) = minimal_config_output.filter(|_| complete) {
         let toml = session.config.used_options().to_toml(alloc)?;
-        file.write_all(toml.as_bytes())?;
+        output.write(&toml)?;
     }
 
-    Ok(exit_code(&session, options.check))
+    let code = exit_code(&session, options.check);
+    session.finish()?;
+    Ok(code)
 }
 
 fn exit_code<T: Write>(session: &Session<'_, T>, check: bool) -> i32 {
@@ -519,18 +592,9 @@ fn should_print_with_colors<T: Write>(session: &mut Session<'_, T>) -> bool {
     })
 }
 
-fn print_usage_to_stdout(opts: &Options, reason: &str) {
-    let sep = if reason.is_empty() {
-        String::new()
-    } else {
-        format!("{reason}\n\n")
-    };
-    let msg = format!("{sep}Format Rust code\n\nusage: rustfmt [options] <file>...");
-    println!("{}", opts.usage(&msg));
-}
-
-fn print_help_file_lines() {
-    println!(
+fn print_help_file_lines(out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
         "If you want to restrict reformatting to specific sets of lines, you can
 use the `--file-lines` option. Its argument is a JSON array of objects
 with `file` and `range` properties, where `file` is a file name, and
@@ -549,17 +613,15 @@ rustfmt src/lib.rs src/foo.rs --file-lines '[
 would format lines `7-13` and `21-29` of `src/lib.rs`, and lines `10-11`,
 and `15` of `src/foo.rs`. No other files would be formatted, even if they
 are included as out of line modules from `src/lib.rs`."
-    );
+    )
 }
 
-fn print_version() {
-    println!(
-        "rustfmt {}-nightly (blaze, rust-lang/rust 12433c307)",
-        crate::RUSTFMT_VERSION
-    );
-}
-
-fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
+fn determine_operation<'a>(
+    matches: &Matches,
+    sources: Sources,
+    options: &GetOptsOptions,
+    alloc: Alloc<'a>,
+) -> Result<'a, Operation> {
     if matches.opt_present("h") {
         let Some(topic) = matches.opt_str("h") else {
             return Ok(Operation::Help(HelpOp::None));
@@ -567,7 +629,7 @@ fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
 
         return match topic.as_str() {
             "config" => Ok(Operation::Help(HelpOp::Config)),
-            "file-lines" if crate::is_nightly_channel!() => Ok(Operation::Help(HelpOp::FileLines)),
+            "file-lines" if crate::is_nightly_channel() => Ok(Operation::Help(HelpOp::FileLines)),
             _ => Err(OperationError::UnknownHelpTopic(topic)),
         };
     }
@@ -576,14 +638,20 @@ fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
     let mut minimal_config_path = None;
     if let Some(kind) = matches.opt_str("print-config") {
         let path = free_matches.next().cloned();
+        if matches!(kind.as_str(), "default" | "current") && free_matches.len() != 0 {
+            return Err(IoError::new(
+                io::ErrorKind::InvalidInput,
+                format!("--print-config {kind} takes at most one path"),
+            ).into());
+        }
         match kind.as_str() {
             "default" => return Ok(Operation::ConfigOutputDefault { path }),
             "current" => return Ok(Operation::ConfigOutputCurrent { path }),
             "minimal" => {
-                minimal_config_path = path;
-                if minimal_config_path.is_none() {
-                    eprintln!("WARNING: PATH required for `--print-config minimal`.");
-                }
+                minimal_config_path = Some(path.ok_or_else(|| IoError::new(
+                    io::ErrorKind::InvalidInput,
+                    "PATH required for `--print-config minimal`",
+                ))?);
             }
             _ => {
                 return Err(OperationError::UnknownPrintConfigTopic(kind));
@@ -595,14 +663,47 @@ fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
         return Ok(Operation::Version);
     }
 
-    let files: Vec<_> = free_matches
-        .map(|s| {
-            let p = PathBuf::from(s);
-            // we will do comparison later, so here tries to canonicalize first
-            // to get the expected behavior.
-            p.canonicalize().unwrap_or(p)
-        })
-        .collect();
+    // Only positional arguments left after parsing belong to edition discovery.
+    // In particular, a help topic or minimal-config destination is never a source.
+    let groups = match sources {
+        Sources::Named if options.edition().is_none() => {
+            crate::command::by_edition(free_matches.by_ref(), alloc)?
+        }
+        Sources::Direct | Sources::Named => BTreeMap::new(),
+        Sources::Workspace(groups) => groups,
+    };
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add_file = |path: &str, edition| -> io::Result<()> {
+        let path = Path::new(path).canonicalize().map_err(|error| {
+            IoError::new(error.kind(), format!("resolving {path}: {error}"))
+        })?;
+        if seen.insert(path.clone()) {
+            files.push((path, edition));
+        }
+        Ok(())
+    };
+    // Extra files forwarded after cargo-fmt's separator participate once. A
+    // mixed workspace has no common edition, so defer to each extra file's config.
+    let mut common = None;
+    let single_group = groups.len() == 1;
+    for (edition, paths) in groups {
+        let edition = edition.map(|value| match value {
+            edition::Edition::Edition2015 => Edition::Edition2015,
+            edition::Edition::Edition2018 => Edition::Edition2018,
+            edition::Edition::Edition2021 => Edition::Edition2021,
+            edition::Edition::Edition2024 => Edition::Edition2024,
+        });
+        if single_group {
+            common = edition;
+        }
+        for path in paths {
+            add_file(&path, edition)?;
+        }
+    }
+    for path in free_matches {
+        add_file(path, common)?;
+    }
 
     // if no file argument is supplied, read from stdin
     if files.is_empty() {
@@ -615,9 +716,22 @@ fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
         return Ok(Operation::Stdin { input: buffer });
     }
 
+    let minimal_config_output = if let Some(path) = minimal_config_path {
+        let output = ConfigOutput::plan(PathBuf::from(&path))?;
+        if seen.contains(output.path()) {
+            return Err(IoError::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite input {path} with minimal config"),
+            ).into());
+        }
+        Some(output)
+    } else {
+        None
+    };
+    options.verify_file_lines(&seen);
     Ok(Operation::Format {
         files,
-        minimal_config_path,
+        minimal_config_output,
     })
 }
 
@@ -630,7 +744,7 @@ struct GetOptsOptions {
     quiet: bool,
     verbose: bool,
     config_path: Option<PathBuf>,
-    inline_config: HashMap<String, String>,
+    inline_config: BTreeMap<String, String>,
     emit_mode: Option<EmitMode>,
     backup: bool,
     check: bool,
@@ -652,7 +766,7 @@ impl GetOptsOptions {
             return Err(OperationError::VerboseAndQuiet);
         }
 
-        let rust_nightly = crate::is_nightly_channel!();
+        let rust_nightly = crate::is_nightly_channel();
 
         if rust_nightly {
             options.unstable_features = matches.opt_present("unstable-features");
@@ -699,7 +813,7 @@ impl GetOptsOptions {
                 }
                 Ok((key.to_owned(), val.to_owned()))
             })
-            .collect::<Result<'_, HashMap<_, _>, _>>()?;
+            .collect::<Result<'_, BTreeMap<_, _>, _>>()?;
 
         options.check = matches.opt_present("check");
         if let Some(ref emit_str) = matches.opt_str("emit") {
@@ -747,7 +861,7 @@ impl GetOptsOptions {
         Ok(options)
     }
 
-    fn verify_file_lines(&self, files: &[PathBuf]) {
+    fn verify_file_lines(&self, files: &HashSet<PathBuf>) {
         for f in self.file_lines.files() {
             match *f {
                 FileName::Real(ref f) if files.contains(f) => {}

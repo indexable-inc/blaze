@@ -55,47 +55,49 @@ pub enum Sha3Fn {
 /// A call of a SHA3 intrinsic: the function at a shape. Made only from [`NAMES`]' rows
 /// ([`named`], [`all`]), so every value has its link name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Sha3Call {
+pub struct Sha3Call(&'static Sha3Row);
+
+#[derive(PartialEq, Eq, Debug)]
+struct Sha3Row {
     func: Sha3Fn,
     shape: IntShape,
-    /// The `s` spelling of `eor3`/`bcax` (the same bits as `u`; kept so the link name is exact).
-    signed: bool,
+    name: &'static str,
 }
 
-const fn row(func: Sha3Fn, shape: IntShape, signed: bool) -> Sha3Call {
-    Sha3Call { func, shape, signed }
+const fn row(func: Sha3Fn, shape: IntShape, name: &'static str) -> Sha3Row {
+    Sha3Row { func, shape, name }
 }
 
-/// The set: every call and its link name (one home for the spelling).
-const NAMES: [(Sha3Call, &str); 18] = [
-    (row(Sha3Fn::Eor3, IntShape::V16I8, false), "llvm.aarch64.crypto.eor3u.v16i8"),
-    (row(Sha3Fn::Eor3, IntShape::V8I16, false), "llvm.aarch64.crypto.eor3u.v8i16"),
-    (row(Sha3Fn::Eor3, IntShape::V4I32, false), "llvm.aarch64.crypto.eor3u.v4i32"),
-    (row(Sha3Fn::Eor3, IntShape::V2I64, false), "llvm.aarch64.crypto.eor3u.v2i64"),
-    (row(Sha3Fn::Eor3, IntShape::V16I8, true), "llvm.aarch64.crypto.eor3s.v16i8"),
-    (row(Sha3Fn::Eor3, IntShape::V8I16, true), "llvm.aarch64.crypto.eor3s.v8i16"),
-    (row(Sha3Fn::Eor3, IntShape::V4I32, true), "llvm.aarch64.crypto.eor3s.v4i32"),
-    (row(Sha3Fn::Eor3, IntShape::V2I64, true), "llvm.aarch64.crypto.eor3s.v2i64"),
-    (row(Sha3Fn::Bcax, IntShape::V16I8, false), "llvm.aarch64.crypto.bcaxu.v16i8"),
-    (row(Sha3Fn::Bcax, IntShape::V8I16, false), "llvm.aarch64.crypto.bcaxu.v8i16"),
-    (row(Sha3Fn::Bcax, IntShape::V4I32, false), "llvm.aarch64.crypto.bcaxu.v4i32"),
-    (row(Sha3Fn::Bcax, IntShape::V2I64, false), "llvm.aarch64.crypto.bcaxu.v2i64"),
-    (row(Sha3Fn::Bcax, IntShape::V16I8, true), "llvm.aarch64.crypto.bcaxs.v16i8"),
-    (row(Sha3Fn::Bcax, IntShape::V8I16, true), "llvm.aarch64.crypto.bcaxs.v8i16"),
-    (row(Sha3Fn::Bcax, IntShape::V4I32, true), "llvm.aarch64.crypto.bcaxs.v4i32"),
-    (row(Sha3Fn::Bcax, IntShape::V2I64, true), "llvm.aarch64.crypto.bcaxs.v2i64"),
-    (row(Sha3Fn::Rax1, IntShape::V2I64, false), "llvm.aarch64.crypto.rax1"),
-    (row(Sha3Fn::Xar, IntShape::V2I64, false), "llvm.aarch64.crypto.xar"),
+/// Each row keeps the exact spelling, including the signed and unsigned aliases.
+static NAMES: [Sha3Row; 18] = [
+    row(Sha3Fn::Eor3, IntShape::V16I8, "llvm.aarch64.crypto.eor3u.v16i8"),
+    row(Sha3Fn::Eor3, IntShape::V8I16, "llvm.aarch64.crypto.eor3u.v8i16"),
+    row(Sha3Fn::Eor3, IntShape::V4I32, "llvm.aarch64.crypto.eor3u.v4i32"),
+    row(Sha3Fn::Eor3, IntShape::V2I64, "llvm.aarch64.crypto.eor3u.v2i64"),
+    row(Sha3Fn::Eor3, IntShape::V16I8, "llvm.aarch64.crypto.eor3s.v16i8"),
+    row(Sha3Fn::Eor3, IntShape::V8I16, "llvm.aarch64.crypto.eor3s.v8i16"),
+    row(Sha3Fn::Eor3, IntShape::V4I32, "llvm.aarch64.crypto.eor3s.v4i32"),
+    row(Sha3Fn::Eor3, IntShape::V2I64, "llvm.aarch64.crypto.eor3s.v2i64"),
+    row(Sha3Fn::Bcax, IntShape::V16I8, "llvm.aarch64.crypto.bcaxu.v16i8"),
+    row(Sha3Fn::Bcax, IntShape::V8I16, "llvm.aarch64.crypto.bcaxu.v8i16"),
+    row(Sha3Fn::Bcax, IntShape::V4I32, "llvm.aarch64.crypto.bcaxu.v4i32"),
+    row(Sha3Fn::Bcax, IntShape::V2I64, "llvm.aarch64.crypto.bcaxu.v2i64"),
+    row(Sha3Fn::Bcax, IntShape::V16I8, "llvm.aarch64.crypto.bcaxs.v16i8"),
+    row(Sha3Fn::Bcax, IntShape::V8I16, "llvm.aarch64.crypto.bcaxs.v8i16"),
+    row(Sha3Fn::Bcax, IntShape::V4I32, "llvm.aarch64.crypto.bcaxs.v4i32"),
+    row(Sha3Fn::Bcax, IntShape::V2I64, "llvm.aarch64.crypto.bcaxs.v2i64"),
+    row(Sha3Fn::Rax1, IntShape::V2I64, "llvm.aarch64.crypto.rax1"),
+    row(Sha3Fn::Xar, IntShape::V2I64, "llvm.aarch64.crypto.xar"),
 ];
 
 /// Every call of the set, in [`NAMES`]' order.
 pub fn all() -> impl Iterator<Item = Sha3Call> {
-    NAMES.iter().map(|&(call, _)| call)
+    NAMES.iter().map(Sha3Call)
 }
 
 /// The SHA3 intrinsic whose link name is exactly `link_name`, if any.
 pub fn named(link_name: &str) -> Option<Sha3Call> {
-    NAMES.iter().find(|&&(_, name)| name == link_name).map(|&(call, _)| call)
+    all().find(|call| call.link_name() == link_name)
 }
 
 /// Why a SHA3 call's immediate was refused.
@@ -118,23 +120,22 @@ impl ImmRefused {
 
 impl Sha3Call {
     pub fn func(self) -> Sha3Fn {
-        self.func
+        self.0.func
     }
 
     /// The shape of every vector operand and of the result.
     pub fn shape(self) -> IntShape {
-        self.shape
+        self.0.shape
     }
 
     /// The `link_name` the library declares it by.
     pub fn link_name(self) -> &'static str {
-        // A `Sha3Call` is made only from a row of `NAMES` (its fields are private).
-        NAMES.iter().find(|&&(call, _)| call == self).map(|&(_, name)| name).expect("every call is a row of `NAMES`")
+        self.0.name
     }
 
     /// How many vector operands it takes (each of [`Sha3Call::shape`]).
     pub fn vectors(self) -> usize {
-        match self.func {
+        match self.0.func {
             Sha3Fn::Eor3 | Sha3Fn::Bcax => 3,
             Sha3Fn::Rax1 | Sha3Fn::Xar => 2,
         }
@@ -142,7 +143,7 @@ impl Sha3Call {
 
     /// Whether a scalar `i64` immediate follows the vectors (`xar`'s rotate amount).
     pub fn takes_imm(self) -> bool {
-        self.func == Sha3Fn::Xar
+        self.0.func == Sha3Fn::Xar
     }
 }
 
@@ -161,28 +162,33 @@ pub fn rotate_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: V
     if b.ty(imm) != Ty::I64 {
         return Err(ImmRefused::NotConstant);
     }
-    let mut i = imm.index();
+    let mut value = imm;
     for _ in 0..=MOST_CONVERSIONS {
+        let i = value.index();
         if i >= view.len() {
             return Err(ImmRefused::NotConstant);
         }
-        match view.op(i) {
-            // blaze-lir builder.rs `iconst`: one word, the value itself at 32 bits or fewer, else a
-            // value that fits an `i32`, sign-extended; any other is an `iconst_wide`.
-            Op::Iconst => {
-                let word = view.operands(i).word();
-                let bits = view.ty(Value(i as u32)).bits(64);
-                let amount = if bits <= 32 { u64::from(word) } else { word as i32 as i64 as u64 };
-                if amount >= 64 {
-                    return Err(ImmRefused::PastSixBits);
-                }
-                return Ok(amount as u32);
+        let op = view.op(i);
+        // The walk below excludes casts that change a six-bit amount.
+        if op == Op::Iconst {
+            let word = view.operands(i).word();
+            if word >= 64 {
+                return Err(ImmRefused::PastSixBits);
             }
-            // A constant that does not fit an `i32`: 2^31 or more, or negative.
-            Op::IconstWide => return Err(ImmRefused::PastSixBits),
-            Op::Sext | Op::Zext | Op::Trunc => i = view.operands(i).value().index(),
-            _ => return Err(ImmRefused::NotConstant),
+            return Ok(word);
         }
+        if op == Op::IconstWide {
+            return Err(ImmRefused::PastSixBits);
+        }
+        if !matches!(op, Op::Sext | Op::Zext | Op::Trunc) {
+            return Err(ImmRefused::NotConstant);
+        }
+        let source = view.operands(i).value();
+        // A truncation to i1 can discard amount bits, and sext of i1 can map 1 to -1.
+        if view.ty(value) == Ty::I1 || (op == Op::Sext && view.ty(source) == Ty::I1) {
+            return Err(ImmRefused::NotConstant);
+        }
+        value = source;
     }
     Err(ImmRefused::NotConstant)
 }
@@ -195,30 +201,34 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Sha3
     if ops.len() != call.vectors() {
         return None;
     }
-    let ty = call.shape.ty();
-    let lane = Ty::scalar(call.shape.elem());
+    let ty = call.shape().ty();
+    let lane = Ty::scalar(call.shape().elem());
     let splat = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(lane, bits);
         b.convert(Op::Splat, Flags::NONE, ty, c)
     };
-    Some(match (call.func, ops) {
-        (Sha3Fn::Eor3, &[a, x, c]) => {
+    Some(match call.func() {
+        Sha3Fn::Eor3 => {
+            let &[a, x, c] = ops else { return None };
             let ax = b.binary(Op::Xor, Flags::NONE, a, x);
             b.binary(Op::Xor, Flags::NONE, ax, c)
         }
-        (Sha3Fn::Bcax, &[a, x, c]) => {
+        Sha3Fn::Bcax => {
+            let &[a, x, c] = ops else { return None };
             // `iconst` truncates to the lane: all ones.
             let ones = splat(b, u128::MAX);
             let not_c = b.binary(Op::Xor, Flags::NONE, c, ones);
             let kept = b.binary(Op::And, Flags::NONE, x, not_c);
             b.binary(Op::Xor, Flags::NONE, a, kept)
         }
-        (Sha3Fn::Rax1, &[a, x]) => {
+        Sha3Fn::Rax1 => {
+            let &[a, x] = ops else { return None };
             let one = splat(b, 1);
             let rotated = b.binary(Op::Rotl, Flags::NONE, x, one);
             b.binary(Op::Xor, Flags::NONE, a, rotated)
         }
-        (Sha3Fn::Xar, &[a, x]) => {
+        Sha3Fn::Xar => {
+            let &[a, x] = ops else { return None };
             let mixed = b.binary(Op::Xor, Flags::NONE, a, x);
             if imm == 0 {
                 mixed
@@ -227,7 +237,5 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Sha3
                 b.binary(Op::Rotr, Flags::NONE, mixed, by)
             }
         }
-        // The count was checked above: every function's arm takes its `vectors()` operands.
-        _ => return None,
     })
 }

@@ -9,12 +9,14 @@
 
 #![blaze::sans_io]
 
+use blaze_air::const_eval_seam::ConstUsingCaps;
 use blaze_hash::HashMap;
-use blaze_own::{Alloc, Soa, Vec};
+use blaze_own::{Alloc, Soa, Vec, blaze_int::Cast};
+use blaze_ty::effect_ty::EffectRow;
 
 use crate::asks::{Ask, AskLog, Clock, Cursor, Tally, Tallying, question_kind};
 use crate::body::BodyView;
-use crate::columns::columns_eq;
+use crate::checked_record::{closure_kind_tag, ctor_tag, float_tag, mutbl_tag};
 use crate::error::{CheckError, Malformed, Stop};
 use crate::hash::{ContentHash, StableHasher};
 use crate::ids::{FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PathIdx, ScopeId, UintTy};
@@ -23,6 +25,61 @@ use crate::regions::Region;
 
 #[cfg(test)]
 mod read_digest;
+
+#[cfg(test)]
+#[test]
+fn initializer_kind_is_distinct_from_enum_repr_and_const_check_exemption() {
+    let initializer = TypeAttrs(TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER);
+    assert!(initializer.is_const_initializer());
+    assert!(!initializer.do_not_const_check());
+    assert_eq!(initializer.discr(), DiscrRepr::Unread);
+    let exempt = TypeAttrs(TypeAttrs::CONST_BODY | TypeAttrs::DO_NOT_CONST_CHECK);
+    assert!(!exempt.is_const_initializer());
+    for code in 0u64..=12 {
+        assert!(!TypeAttrs(code << 8).is_const_initializer());
+    }
+
+    let mut fx = crate::fixture::Fx::new();
+    let unit = fx.unit();
+    let item = fx.konst("UNIT", unit);
+    fx.finish();
+    let mut reads = Reads::new_in(&fx, blaze_own::testing::heap().alloc());
+    assert_eq!(reads.attrs(item), Ok(initializer));
+}
+
+#[cfg(test)]
+#[test]
+fn using_caps_replay_with_the_signature() {
+    use crate::Replay;
+    use crate::replay::replay;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut fx = crate::fixture::Fx::new();
+    let unit = fx.unit();
+    let item = fx.func("parse", 0, &[], unit, std::vec::Vec::new());
+    fx.finish();
+    let mut builder = crate::fixture::Bb::new();
+    let root = builder.bool();
+    let body = builder.view(item, root);
+    let question = Question::FnSig(item);
+    let mut reads = Reads::new_in(&fx, alloc);
+    assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+    let (implicit, _) = reads.finish(alloc);
+
+    fx.set_tracks_using_caps(false);
+    assert_eq!(replay(&fx, &body, &implicit, alloc), Ok(Replay::Moved(question)));
+    fx.set_tracks_using_caps(true);
+    fx.set_using_caps(item, ConstUsingCaps::EMPTY);
+    assert_eq!(replay(&fx, &body, &implicit, alloc), Ok(Replay::Moved(question)));
+    let mut reads = Reads::new_in(&fx, alloc);
+    assert_eq!(reads.fn_using_caps(item), Ok(Some(ConstUsingCaps::EMPTY)));
+    assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+    let (explicit, _) = reads.finish(alloc);
+    assert_eq!(explicit.rows.len(), 1);
+    assert_eq!(replay(&fx, &body, &explicit, alloc), Ok(Replay::Holds));
+    fx.set_using_caps(item, ConstUsingCaps::FS);
+    assert_eq!(replay(&fx, &body, &explicit, alloc), Ok(Replay::Moved(question)));
+}
 
 #[cfg(test)]
 #[test]
@@ -184,6 +241,8 @@ pub enum Question {
     /// (`E0015`), or gated by an unenabled `#[rustc_const_unstable]` feature
     /// ([`World::const_call`]).
     ConstCall(ItemKey),
+    /// Whether the item belongs to the checked body's crate ([`World::same_crate`]).
+    SameCrate(ItemKey),
 }
 
 /// Whether a question's record is made from items alone or from another body's check.
@@ -227,7 +286,8 @@ impl Question {
             | Question::MemberVisible(..)
             | Question::MemberUnstable(..)
             | Question::AdtHeader(_)
-            | Question::ConstCall(_) => RecordKind::Item,
+            | Question::ConstCall(_)
+            | Question::SameCrate(_) => RecordKind::Item,
         }
     }
 }
@@ -425,6 +485,8 @@ impl UsingParam {
 /// A fn item's signature (a method's too), in its own portable table.
 #[derive(Clone, Copy, Debug)]
 pub struct FnSig<'w> {
+    /// Determines which callers may use this item, including through method lookup.
+    pub fn_mode: crate::FnMode,
     /// Generic parameters of the parent (impl or trait, `Self` included), which come first.
     pub parent_count: u32,
     /// The fn's own generic parameters.
@@ -483,7 +545,7 @@ impl FnSig<'_> {
     /// Inputs handled by ordinary argument lowering. The caller-location pointer is
     /// supplied by the call ABI.
     pub fn call_inputs(&self) -> impl Iterator<Item = PTy> + '_ {
-        let hidden = self.caller_location_param().map(|param| param.param_index as usize);
+        let hidden = self.caller_location_param().map(|param| crate::u32_to_usize(param.param_index));
         self.inputs.iter().copied().enumerate()
             .filter_map(move |(index, ty)| (hidden != Some(index)).then_some(ty))
     }
@@ -561,6 +623,8 @@ pub struct Variant {
     pub key: ItemKey,
     pub name: Name,
     pub ctor: CtorKind,
+    /// Explicit `#[cold]` on this variant, independent of ABI heuristics.
+    pub is_cold: bool,
     /// Its fields in `Adt::fields`.
     pub fields: List,
 }
@@ -580,6 +644,13 @@ pub struct Adt<'w> {
     pub variants: &'w [Variant],
     pub fields: &'w [Field],
     pub types: PTys<'w>,
+}
+
+impl<'w> Adt<'w> {
+    /// A corrupt declaration must never appear to describe an empty constructor.
+    pub(crate) fn checked_fields(self, v: &Variant) -> Result<&'w [Field], CheckError> {
+        crate::body::slice("variant fields", self.fields, v.fields)
+    }
 }
 
 /// Variant names of an enum's [`AdtHeader`], borrowed either from declaration-only names or
@@ -664,11 +735,14 @@ impl ArgsAfterSelf {
     /// Takes `with_self` (`[Self, A, B]`, a trait reference's whole list) apart: its first
     /// argument must be `self_ty`; the rest is the list after `Self`, the same table's slice.
     pub fn split(types: PTys<'_>, with_self: List, self_ty: PTy) -> Result<ArgsAfterSelf, SplitSelf> {
-        let all = types.list(with_self).map_err(|_| SplitSelf::OutsideTable)?;
+        let all = types.list_slice(with_self).ok_or(SplitSelf::OutsideTable)?;
         match all.first() {
             None => Err(SplitSelf::NoSelf),
             Some(&found) if found != self_ty => Err(SplitSelf::OtherSelf { found, self_ty }),
-            Some(_) => Ok(ArgsAfterSelf(List { start: with_self.start + 1, len: with_self.len - 1 })),
+            Some(_) => Ok(ArgsAfterSelf(List {
+                start: with_self.start.checked_add(1).ok_or(SplitSelf::OutsideTable)?,
+                len: with_self.len.checked_sub(1).ok_or(SplitSelf::NoSelf)?,
+            })),
         }
     }
 
@@ -785,8 +859,12 @@ impl TypeAttrs {
     /// rustc_hir_typeck upvar.rs `restrict_repr_packed_field_ref_capture`). The world sets it
     /// from the type's repr, the one fact layout reads too. Bit 128.
     pub const PACKED: u64 = 128;
-    /// Bits 8..12: an enum's discriminant type ([`DiscrRepr`]); 0 is `Unread`.
+    /// Bits 8..12: enum discriminant codes 1..=12 ([`DiscrRepr`]); 0 is `Unread`.
     const DISCR: u64 = 0xf << 8;
+    /// Const/static initializer. All 64 bits are occupied, including bit 53
+    /// (`DO_NOT_CONST_CHECK`). Initializers cannot be enum definitions, so use
+    /// reserved discriminant code 15 and compare the entire field.
+    pub const CONST_INITIALIZER: u64 = 0xf << 8;
     /// Blaze edition: transparent all-`pub` struct eligible for automatic `Copy`/`Clone`
     /// (`blaze_solve::facts::AdtFlags::AUTO_COPY_PUB`). Bit 12.
     pub const AUTO_COPY_PUB: u64 = 1 << 12;
@@ -943,7 +1021,7 @@ impl TypeAttrs {
     /// Sets `#[repr(align(1 << log2))]` minimum alignment.
     pub const fn with_repr_align_log2(self, log2: Option<u8>) -> Self {
         let code: u64 = match log2 {
-            Some(k) if k < 30 => (k as u64) + 1,
+            Some(k) if k < 30 => Cast::<u8, u64>::widen(k) + 1,
             Some(_) => 30,
             None => 0,
         };
@@ -952,7 +1030,7 @@ impl TypeAttrs {
 
     /// Minimum alignment declared by `#[repr(align(N))]`, or `1` when absent.
     pub const fn repr_min_align(self) -> u32 {
-        let code = ((self.0 & Self::REPR_ALIGN_MASK) >> Self::REPR_ALIGN_SHIFT) as u32;
+        let code = (self.0 & Self::REPR_ALIGN_MASK) >> Self::REPR_ALIGN_SHIFT;
         if code == 0 {
             1
         } else {
@@ -964,7 +1042,7 @@ impl TypeAttrs {
     pub const fn with_repr_packed_log2(self, log2: Option<u8>) -> Self {
         match log2 {
             Some(k) => {
-                let code: u64 = if k < 30 { (k as u64) + 1 } else { 30 };
+                let code: u64 = if k < 30 { Cast::<u8, u64>::widen(k) + 1 } else { 30 };
                 TypeAttrs(((self.0 & !Self::REPR_PACKED_MASK) | Self::PACKED) | (code << Self::REPR_PACKED_SHIFT))
             }
             None => TypeAttrs(self.0 & !Self::REPR_PACKED_MASK),
@@ -973,7 +1051,7 @@ impl TypeAttrs {
 
     /// Maximum field alignment declared by `#[repr(packed(N))]`, or `None` when unpacked.
     pub const fn repr_packed_max_align(self) -> Option<u32> {
-        let code = ((self.0 & Self::REPR_PACKED_MASK) >> Self::REPR_PACKED_SHIFT) as u32;
+        let code = (self.0 & Self::REPR_PACKED_MASK) >> Self::REPR_PACKED_SHIFT;
         if code != 0 {
             Some(1u32 << (code - 1))
         } else if (self.0 & Self::PACKED) != 0 {
@@ -1043,6 +1121,11 @@ impl TypeAttrs {
         (self.0 & Self::CONST_BODY) != 0
     }
 
+    /// Whether this body initializes a constant or static item.
+    pub const fn is_const_initializer(self) -> bool {
+        (self.0 & Self::DISCR) == Self::CONST_INITIALIZER
+    }
+
     /// Whether this item carries `#[rustc_do_not_const_check]`.
     pub const fn do_not_const_check(self) -> bool {
         (self.0 & Self::DO_NOT_CONST_CHECK) != 0
@@ -1071,12 +1154,13 @@ impl TypeAttrs {
 
     /// These attributes with a complexity cost contract set.
     pub const fn with_cost(self, c: CostContract) -> Self {
-        TypeAttrs((self.0 & !Self::COST_MASK) | ((c.bits() as u64 & 0x01ff) << Self::COST_SHIFT))
+        TypeAttrs((self.0 & !Self::COST_MASK) | ((Cast::<u16, u64>::widen(c.bits()) & 0x01ff) << Self::COST_SHIFT))
     }
 
     /// The complexity cost contract carried by this item (`CostContract::NONE` when unannotated).
     pub const fn cost(self) -> CostContract {
-        CostContract(((self.0 & Self::COST_MASK) >> Self::COST_SHIFT) as u16)
+        let [lo, hi, ..] = ((self.0 & Self::COST_MASK) >> Self::COST_SHIFT).to_le_bytes();
+        CostContract(u16::from_le_bytes([lo, hi]))
     }
 
     /// These attributes with an enum's discriminant type set.
@@ -1084,19 +1168,24 @@ impl TypeAttrs {
         let code = match d {
             DiscrRepr::Unread => 0,
             DiscrRepr::Int(IntTy::Bits(_)) | DiscrRepr::Uint(UintTy::Bits(_)) => 0,
-            DiscrRepr::Int(i) => 1 + i.code() as u64,
-            DiscrRepr::Uint(u) => 7 + u.code() as u64,
+            DiscrRepr::Int(i) => 1 + Cast::<u32, u64>::widen(i.code()),
+            DiscrRepr::Uint(u) => 7 + Cast::<u32, u64>::widen(u.code()),
         };
         TypeAttrs((self.0 & !Self::DISCR) | (code << 8))
     }
 
     /// An enum's discriminant type, as the world read it.
     pub const fn discr(self) -> DiscrRepr {
-        const I: [IntTy; 6] = [IntTy::Isize, IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128];
-        const U: [UintTy; 6] = [UintTy::Usize, UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128];
-        match (self.0 & Self::DISCR) >> 8 {
-            c @ 1..=6 => DiscrRepr::Int(I[c as usize - 1]),
-            c @ 7..=12 => DiscrRepr::Uint(U[c as usize - 7]),
+        let [code, ..] = ((self.0 & Self::DISCR) >> 8).to_le_bytes();
+        match Cast::<u8, u32>::widen(code) {
+            c @ 1..=6 => match IntTy::of_code(c - 1) {
+                Some(i) => DiscrRepr::Int(i),
+                None => DiscrRepr::Unread,
+            },
+            c @ 7..=12 => match UintTy::of_code(c - 7) {
+                Some(u) => DiscrRepr::Uint(u),
+                None => DiscrRepr::Unread,
+            },
             _ => DiscrRepr::Unread,
         }
     }
@@ -1125,6 +1214,19 @@ pub enum CostClass {
 }
 
 impl CostClass {
+    pub(crate) const fn bits(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::O1 => 1,
+            Self::AmortizedO1 => 2,
+            Self::OLogN => 3,
+            Self::ON => 4,
+            Self::ONLogN => 5,
+            Self::ON2 => 6,
+            Self::Invalid => 7,
+        }
+    }
+
     /// Human-readable spelling of this complexity class.
     pub const fn name(self) -> &'static str {
         match self {
@@ -1170,6 +1272,15 @@ pub enum SyncCost {
 }
 
 impl SyncCost {
+    const fn bits(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::Local => 1,
+            Self::Atomic => 2,
+            Self::Lock => 3,
+        }
+    }
+
     /// Human-readable spelling of this synchronization cost class.
     pub const fn name(self) -> &'static str {
         match self {
@@ -1205,11 +1316,11 @@ impl CostContract {
     pub const NONE: Self = Self(0);
 
     /// Malformed or duplicate `#[blaze::cost(..)]` contract.
-    pub const INVALID: Self = Self(CostClass::Invalid as u16);
+    pub const INVALID: Self = Self(CostClass::Invalid.bits());
 
     /// Builds a cost contract from its components.
     pub const fn new(time: CostClass, space: CostClass, sync: SyncCost, trusted: bool) -> Self {
-        Self((time as u16) | ((trusted as u16) << 3) | ((space as u16) << 4) | ((sync as u16) << 7))
+        Self(time.bits() | (if trusted { 1 << 3 } else { 0 }) | (space.bits() << 4) | (sync.bits() << 7))
     }
 
     /// Builds a time-only cost contract (`space` defaults to `time`, `sync` is `None`).
@@ -1219,7 +1330,8 @@ impl CostContract {
 
     /// Declared asymptotic time class (`CostClass::None` if omitted).
     pub const fn time(self) -> CostClass {
-        match CostClass::from_u8((self.0 & 0x7) as u8) {
+        let [lo, _] = self.0.to_le_bytes();
+        match CostClass::from_u8(lo & 0x7) {
             Some(c) => c,
             None => CostClass::Invalid,
         }
@@ -1227,7 +1339,8 @@ impl CostContract {
 
     /// Declared asymptotic space class (`CostClass::None` if omitted).
     pub const fn space(self) -> CostClass {
-        match CostClass::from_u8(((self.0 >> 4) & 0x7) as u8) {
+        let [lo, _] = self.0.to_le_bytes();
+        match CostClass::from_u8((lo >> 4) & 0x7) {
             Some(c) => c,
             None => CostClass::Invalid,
         }
@@ -1235,7 +1348,8 @@ impl CostContract {
 
     /// Declared concurrency / synchronization class (`SyncCost::None` if unspecified).
     pub const fn sync(self) -> SyncCost {
-        match SyncCost::from_u8(((self.0 >> 7) & 0x3) as u8) {
+        let [lo, _] = (self.0 >> 7).to_le_bytes();
+        match SyncCost::from_u8(lo & 0x3) {
             Some(s) => s,
             None => SyncCost::None,
         }
@@ -1391,6 +1505,41 @@ pub trait World {
     }
 
     fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>>;
+    /// Names aligned with `FnSig::inputs`, including the receiver and trailing capabilities.
+    /// A missing column means labels are unavailable. Wildcards retain `_` for positional
+    /// opt-out, while unnamed and destructured parameters have no name.
+    fn fn_param_names(&self, _: Seal, _: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(None)
+    }
+
+    /// Explicit positional opt-out flags (`_`-prefixed parameter names) aligned with
+    /// `FnSig::inputs`. `None` means no separate opt-out column is supplied.
+    fn fn_param_positional_opt_out(&self, _: Seal, _: ItemKey) -> Fetch<Option<&[bool]>> {
+        Ok(None)
+    }
+
+    /// Whether this world supplies `fn_effect_row` metadata (when `false`, `Ok(None)` means
+    /// metadata is unavailable rather than an omitted pure `/ {}` signature).
+    fn tracks_effect_rows(&self, _: Seal) -> bool {
+        false
+    }
+
+    /// Declared row before caller-side substitution. Edition policy handles absent rows.
+    fn fn_effect_row(&self, _: Seal, _: ItemKey) -> Fetch<Option<EffectRow>> {
+        Ok(None)
+    }
+
+    /// Whether omitted capability summaries are known to denote an empty `using` list.
+    fn tracks_using_caps(&self, _: Seal) -> bool {
+        false
+    }
+
+    /// The function's `using` capability summary for purity-based constant evaluation.
+    /// `None` means unavailable unless the world explicitly tracks capability summaries.
+    fn fn_using_caps(&self, _: Seal, _: ItemKey) -> Fetch<Option<ConstUsingCaps>> {
+        Ok(None)
+    }
+
     fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>>;
     fn adt(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>>;
     /// The impls of `trait_` whose self type may have `shape`, blanket impls included, in an
@@ -1419,6 +1568,11 @@ pub trait World {
     /// A variant's ctor key answers `fn_sig` as rustc's ctor fn: the ADT's generics as its own,
     /// the fields as inputs, the ADT as output.
     fn lang_path(&self, seal: Seal, item: LangItem) -> Fetch<Option<Def>>;
+    /// Item identity only, independent of whether a numeric value is available.
+    /// Providers that already encode `CONST_INITIALIZER` in `attrs` can omit this.
+    fn const_(&self, _: Seal, _: ItemKey) -> Fetch<Option<()>> {
+        Ok(None)
+    }
     fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>>;
     fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>>;
     /// The facts of closure `ordinal` of `owner`'s body (`Question::Closure`): `Missing` while
@@ -1460,6 +1614,13 @@ pub trait World {
         false
     }
     fn attrs(&self, seal: Seal, item: ItemKey) -> Fetch<TypeAttrs>;
+    /// Whether enum variant keys have their own `Attrs` records, including unit and
+    /// braced variants. This is a property of the world's schema, fixed across all
+    /// snapshots sharing a cache. Worlds supporting variant attributes must return
+    /// true even for unannotated variants so adding an attribute invalidates reads.
+    fn supports_variant_attrs(&self) -> bool {
+        false
+    }
     /// The definition of trait `trait_` (`None`: not a trait).
     fn trait_def(&self, seal: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>>;
     /// The container and name of an associated item (`None`: not an associated item).
@@ -1482,6 +1643,12 @@ pub trait World {
         let (_, _, _) = (seal, trait_, name);
         Ok(None)
     }
+    /// A synthesized alias takes precedence over ordinary aliases. Both are
+    /// one TypeAlias question, including when replaying a checked record.
+    fn comptime_type_nominal(&self, _: Seal, _: ItemKey) -> Fetch<Option<crate::comptime_types::ComptimeAlias<'_>>> {
+        Ok(None)
+    }
+
     /// The definition of type alias `item` ([`AliasDef`], `Question::TypeAlias`): `None` when
     /// `item` is no type alias. The default is the gap (`Missing`): only a world that answers a
     /// path with [`Def::Alias`] is asked it, and that world answers it (blaze-ladder front2).
@@ -1556,6 +1723,11 @@ pub trait World {
         let (_, _, _) = (seal, caller, callee);
         Ok(ConstCallStatus::Allowed)
     }
+    /// Whether `caller` and `item` are in the same crate. Single-crate worlds need no override.
+    fn same_crate(&self, seal: Seal, caller: ItemKey, item: ItemKey) -> Fetch<bool> {
+        let _ = (seal, caller, item);
+        Ok(true)
+    }
     /// The questions the last check of this body asked, before the walk starts: fetch them in
     /// one batch. Answers nothing.
     fn prefetch(&self, seal: Seal, questions: &[Question]) {
@@ -1589,8 +1761,6 @@ pub struct ReadList<'a> {
     pub rows: Soa<(Question, u64), Alloc<'a>>,
 }
 
-columns_eq!(Needs { questions, missing, first });
-
 impl<'a> PartialEq for ReadList<'a> {
     fn eq(&self, other: &ReadList<'a>) -> bool {
         self.rows.column::<0>() == other.rows.column::<0>() && self.rows.column::<1>() == other.rows.column::<1>()
@@ -1614,7 +1784,7 @@ impl<'a> ReadList<'a> {
     /// The hash recorded for `q`, if it was read.
     pub fn hash_of(&self, q: &Question) -> Option<u64> {
         match self.rows.column::<0>().binary_search(q) {
-            Ok(i) => Some(self.rows.column::<1>()[i]),
+            Ok(i) => self.rows.column::<1>().get(i).copied(),
             Err(_) => None,
         }
     }
@@ -1626,7 +1796,7 @@ impl<'a> ReadList<'a> {
 }
 
 /// The questions a check needed: what the next check of the body fetches up front.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Needs<'a> {
     /// Every question the run asked, answered or not, sorted, without duplicates: the hints.
     pub questions: Vec<Question, Alloc<'a>>,
@@ -1662,6 +1832,128 @@ pub struct Hole {
 /// An answer type's stand-in for a hole: the value a rule reads in its place.
 pub trait Holed {
     fn hole() -> Self;
+}
+
+/// One read-list entry covers all projections, regardless of which one is requested first.
+#[derive(Default)]
+struct FnFacts<'w> {
+    sig: Option<FnSig<'w>>,
+    names: Option<&'w [Option<Name>]>,
+    positional_opt_out: Option<&'w [bool]>,
+    effects: Option<EffectRow>,
+    using_caps: Option<ConstUsingCaps>,
+}
+
+impl Holed for FnFacts<'_> {
+    fn hole() -> Self {
+        Self::default()
+    }
+}
+
+/// Extract declaration names without compacting destructured or anonymous parameter slots.
+/// A ZIR signature stores parameter rows, while the body stores just their pattern IDs.
+pub fn extract_param_names_from_zir(
+    view: &blaze_zir::ZirBodyView<'_>,
+) -> Result<blaze_own::cap::Vec<Option<Name>>, crate::zir::Refused> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::Pat;
+    param_column(view, |using_name, pat| {
+        if let Some(index) = using_name {
+            return Ok(Some(Name(view.name(index)?)));
+        }
+        let Some(id) = pat else { return Ok(None) };
+        let pat = view.pat(id)?;
+        if let Pat::Bind { name, .. } = pat {
+            return Ok(Some(Name(view.name(name)?)));
+        }
+        Ok(matches!(pat, Pat::Wild).then(|| Name::of("_")))
+    })
+}
+
+/// Wildcards and underscore-prefixed bindings explicitly permit positional arguments.
+pub fn extract_param_positional_opt_out_from_zir(
+    view: &blaze_zir::ZirBodyView<'_>,
+) -> Result<blaze_own::cap::Vec<bool>, crate::zir::Refused> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::Pat;
+    param_column(view, |_, pat| {
+        let Some(id) = pat else { return Ok(false) };
+        let pat = view.pat(id)?;
+        if let Pat::Bind { name, .. } = pat {
+            let text = view.name_text(name)?;
+            return Ok(crate::rules::named_args::is_positional_opt_out_name(text));
+        }
+        Ok(matches!(pat, Pat::Wild))
+    })
+}
+
+/// Keep anonymous slots, capability inputs and the variadic marker aligned across columns.
+fn param_column<T: Copy>(
+    view: &blaze_zir::ZirBodyView<'_>,
+    project: impl Fn(Option<blaze_zir::body::NameIdx>, Option<crate::PatId>) -> Result<T, crate::zir::Refused>,
+) -> Result<blaze_own::cap::Vec<T>, crate::zir::Refused> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::{NONE, Param, PatId};
+    use blaze_zir::body::view::head;
+
+    let mut column = crate::scratch_vec(alloc);
+    let params = view.list(head::PARAMS);
+    match view.head_opt(head::MODE) {
+        Some(0) => {
+            for &node in view.rows(params)? {
+                let param = Param::decode(node)?;
+                if !param.variadic {
+                    let value = project(param.using_name, param.pat)?;
+                    column.try_push(value).map_err(|r| crate::error::table_alloc(r.why))?;
+                }
+            }
+        }
+        Some(1) => {
+            for &raw in view.ids(params)? {
+                let value = project(None, (raw != NONE).then_some(PatId(raw)))?;
+                column.try_push(value).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
+        }
+        Some(_) | None => return Err(crate::zir::Refused::NoBody),
+    }
+    Ok(blaze_own::LinearGuard::dismiss(column))
+}
+
+#[cfg(test)]
+#[test]
+fn zir_names_preserve_unnamed_slots_in_signatures_and_bodies() -> Result<(), blaze_zir::body::Need<'static>> {
+    use blaze_own::DropWith;
+    use blaze_zir::body::{Cfg, CfgAnswer, NoModule, lower_body, lower_signature};
+
+    struct NoCfg;
+    impl Cfg for NoCfg {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+            CfgAnswer::Need
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = "fn read(offset: usize, _: usize, (x, y): (usize, usize), _checked: bool, r#_offset: usize) {}";
+    let edition = blaze_surface::Edition::E2024;
+    let expected = [
+        Some(Name::of("offset")),
+        Some(Name::of("_")),
+        None,
+        Some(Name::of("_checked")),
+        Some(Name::of("_offset")),
+    ];
+    let signature = lower_signature(src, edition, &mut NoCfg, alloc)?;
+    let body = lower_body(src, edition, &mut NoCfg, &mut NoModule, alloc)?;
+    for view in [signature.view(), body.view()] {
+        let names = with alloc = alloc { extract_param_names_from_zir(&view) };
+        assert_eq!(names.as_ref().map(|v| v.as_slice()), Ok(expected.as_slice()));
+        if let Ok(names) = names {
+            names.drop_with(alloc);
+        }
+        let flags = with alloc = alloc { extract_param_positional_opt_out_from_zir(&view) };
+        assert_eq!(flags.as_ref().map(|v| v.as_slice()), Ok([false, true, false, true, true].as_slice()));
+        if let Ok(flags) = flags {
+            flags.drop_with(alloc);
+        }
+    }
+    Ok(())
 }
 
 impl<T> Holed for Option<T> {
@@ -1762,11 +2054,11 @@ pub struct Reads<'w, 'a, W: World> {
 /// outlives the answers it was read from.
 pub(crate) struct Hashes<'a> {
     alloc: Alloc<'a>,
-    seen: HashMap<(usize, usize), u32, Alloc<'a>>,
+    seen: HashMap<crate::portable::MemoIdentity, u32, Alloc<'a>>,
     memo: HashMap<(u32, u32), u64, Alloc<'a>>,
     roots: Vec<Root, Alloc<'a>>,
-    work: Vec<(u32, bool), Alloc<'a>>,
-    kids: Vec<u32, Alloc<'a>>,
+    work: crate::zir::Guarded<'a, blaze_own::cap::Vec<(u32, bool)>>,
+    kids: crate::zir::Guarded<'a, blaze_own::cap::Vec<u32>>,
 }
 
 impl<'a> Hashes<'a> {
@@ -1776,8 +2068,8 @@ impl<'a> Hashes<'a> {
             seen: HashMap::new_in(alloc),
             memo: HashMap::new_in(alloc),
             roots: Vec::new_in(alloc),
-            work: Vec::new_in(alloc),
-            kids: Vec::new_in(alloc),
+            work: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
+            kids: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
         }
     }
 
@@ -1788,29 +2080,30 @@ impl<'a> Hashes<'a> {
         if let Some(&d) = self.memo.get(&(tab, root)) {
             return Ok(d);
         }
-        self.work.clear();
-        self.work.push((root, false));
-        while let Some((n, expanded)) = self.work.pop() {
+        let work = self.work.value_mut();
+        let kids = self.kids.value_mut();
+        work.clear();
+        with alloc = self.alloc { work.try_push((root, false)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+        while let Some((n, expanded)) = work.pop() {
             if self.memo.contains_key(&(tab, n)) {
                 continue;
             }
             let node = t.node(PTy(n))?;
-            self.kids.clear();
-            crate::portable::node_children(t, node, &mut self.kids)?;
+            kids.clear();
+            with alloc = self.alloc { crate::portable::node_children(t, node, kids) }?;
             // A future's output and interior are terms too, though conversion does not walk
             // them (a head never holds a future: infer/facts.rs refuses one): its digest covers
             // them, by content like every other child.
             if let crate::portable::PNode::Future(_, o, i) = node {
-                self.kids.push(o.0);
-                self.kids.push(i.0);
+                with alloc = self.alloc { kids.try_extend_from_slice(&[o.0, i.0]) }.map_err(crate::error::table_alloc)?;
             }
             if !expanded {
-                self.work.push((n, true));
-                for &c in &self.kids {
+                with alloc = self.alloc { work.try_push((n, true)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+                for &c in kids.iter() {
                     if c >= n {
                         return Err(CheckError::Malformed(Malformed::TypeOrder { node: n, child: c }));
                     }
-                    self.work.push((c, false));
+                    with alloc = self.alloc { work.try_push((c, false)) }.map_err(|r| crate::error::table_alloc(r.why))?;
                 }
                 continue;
             }
@@ -1819,7 +2112,7 @@ impl<'a> Hashes<'a> {
             if matches!(node, crate::portable::PNode::Record(..)) {
                 h.u64(t.record_defaults_tag(PTy(n)));
             }
-            for c in &self.kids {
+            for c in kids.iter() {
                 let d = self.memo.get(&(tab, *c)).copied().ok_or(CheckError::Malformed(Malformed::TypeOrder { node: n, child: *c }))?;
                 h.u64(d);
             }
@@ -1839,16 +2132,15 @@ impl<'a> Hashes<'a> {
         let mut roots = core::mem::replace(&mut self.roots, Vec::new_in(self.alloc));
         let t = v.parts(&mut roots);
         if let Some(t) = t {
-            let id = t.identity();
-            let next = self.seen.len() as u32;
+            let id = t.memo_identity();
+            let next = crate::table_index(self.seen.len())?;
             let tab = *self.seen.entry(id).or_insert(next);
             for r in &roots {
                 match *r {
                     Root::Ty(p) => h.u64(self.term(tab, t, p.0)?),
                     Root::List(l) => {
                         h.u32(l.len);
-                        for i in l.range() {
-                            let p = t.list_slot(i).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: i as u32, child: i as u32 }))?;
+                        for &p in t.list(l)? {
                             h.u64(self.term(tab, t, p.0)?);
                         }
                     }
@@ -1862,7 +2154,7 @@ impl<'a> Hashes<'a> {
 
 /// The ask log being written, with the clock it reads and where the walk is.
 pub(crate) struct AskRecorder<'w, 'a> {
-    pub asks: Vec<Ask, Alloc<'a>>,
+    log: crate::zir::Guarded<'a, AskLog>,
     pub clock: &'w dyn Clock,
     pub start_ns: u64,
     pub cursor: Cursor,
@@ -1911,9 +2203,35 @@ impl<T: Tabled> Tabled for Option<T> {
     }
 }
 
+/// ConstHolds supplies substitution, deep resolution and param-env matching
+/// for row exclusions. Reserve a disjoint key range at both clause inputs.
+const ROW_CONDITION: u128 = 0x524f_574c_4143_4b53_u128 << 64;
+
+pub(crate) fn row_condition(field: Name) -> ItemKey {
+    ItemKey(ROW_CONDITION | u128::from(field.0))
+}
+
+pub(crate) fn row_field(cond: ItemKey) -> Option<Name> {
+    match u64::try_from(cond.0 ^ ROW_CONDITION) {
+        Ok(field) => Some(Name(field)),
+        Err(_) => None,
+    }
+}
+
+fn check_condition_keys(clauses: &[PClause]) -> Result<(), CheckError> {
+    for &clause in clauses {
+        if let PClause::Const { cond, .. } = clause {
+            if row_field(cond).is_some() {
+                return Err(CheckError::Malformed(Malformed::ConditionKey { cond }));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A clause's shape: its kind and keys, never its handles (`Tabled::hash_shape`).
 fn clauses_shape(cs: &[PClause], h: &mut StableHasher) {
-    h.u64(cs.len() as u64);
+    h.u64(Cast::<usize, u64>::widen(cs.len()));
     for c in cs {
         match *c {
             PClause::Trait { trait_, .. } => {
@@ -1984,7 +2302,7 @@ impl Tabled for TraitDef<'_> {
             None => h.tag(0),
         }
         clauses_shape(self.supertraits, h);
-        h.u64(self.assoc_types.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.assoc_types.len()));
         for a in self.assoc_types {
             h.u64(a.name.0);
             h.u128(a.item.0);
@@ -1995,11 +2313,23 @@ impl Tabled for TraitDef<'_> {
             TraitDefaults::NotKnown => h.tag(0),
             TraitDefaults::Known(ds) => {
                 h.tag(1);
-                h.u64(ds.len() as u64);
+                h.u64(Cast::<usize, u64>::widen(ds.len()));
                 for d in ds {
                     h.tag(u8::from(d.is_some()));
                 }
             }
+        }
+    }
+}
+
+// Preserve the existing digest stream for every representable list length.
+// Oversized input must still hash its full length rather than wrap to zero.
+fn hash_list_len(h: &mut StableHasher, len: usize) {
+    match u32::try_from(len) {
+        Ok(n) => h.u32(n),
+        Err(_) => {
+            h.u32(u32::MAX);
+            h.u64(Cast::<usize, u64>::widen(len));
         }
     }
 }
@@ -2010,7 +2340,7 @@ impl Tabled for ConstParams<'_> {
         Some(self.types)
     }
     fn hash_shape(&self, h: &mut StableHasher) {
-        h.u32(self.params.len() as u32);
+        hash_list_len(h, self.params.len());
         for &(i, _) in self.params {
             h.u32(i);
         }
@@ -2028,12 +2358,13 @@ impl Tabled for FnSig<'_> {
         h.u32(self.own_count);
         h.u32(self.declared_count);
         h.tag(u8::from(self.self_param));
+        h.tag(fn_mode_tag(self.fn_mode));
         h.tag(self.header.bits() | if self.c_variadic { 0x40 } else { 0 });
-        h.u64(self.legacy_const_generics.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.legacy_const_generics.len()));
         for &i in self.legacy_const_generics {
             h.u32(i);
         }
-        h.u64(self.using_params.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.using_params.len()));
         for u in self.using_params {
             h.u64(u.name.0);
             h.tag(u8::from(matches!(u.mutbl, Mutbl::Mut)));
@@ -2049,19 +2380,19 @@ impl Tabled for FnSig<'_> {
         }
         if !self.return_regions.is_empty() {
             h.tag(0x52);
-            h.u64(self.return_regions.len() as u64);
+            h.u64(Cast::<usize, u64>::widen(self.return_regions.len()));
             for &r in self.return_regions {
                 h.u64(r.0);
             }
         }
-        h.u64(self.param_regions.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.param_regions.len()));
         for &(idx, r) in self.param_regions {
             h.u32(idx);
             h.u64(r.0);
         }
         if !self.param_views.is_empty() {
             h.tag(0x56);
-            h.u64(self.param_views.len() as u64);
+            h.u64(Cast::<usize, u64>::widen(self.param_views.len()));
             for &(idx, view) in self.param_views {
                 h.u32(u32::from(idx));
                 for w in view.readable.0 {
@@ -2072,41 +2403,80 @@ impl Tabled for FnSig<'_> {
                 }
             }
         }
-        h.u64(self.inputs.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.inputs.len()));
+    }
+}
+
+// Portable nodes omit lifetimes. Read keys and full answer hashes must
+// distinguish the same regions as the solver, including binder identity.
+fn hash_region_slots(slots: &[Region], h: &mut StableHasher) {
+    h.u64(Cast::<usize, u64>::widen(slots.len()));
+    for &r in slots {
+        match r {
+            Region::Static => h.tag(1),
+            Region::Param(index) => {
+                h.tag(2);
+                h.u32(index);
+            }
+            Region::Late { binder, var } => {
+                h.tag(3);
+                h.u32(binder);
+                h.u32(var);
+            }
+        }
     }
 }
 
 fn hash_pred_regions(regions: Option<&dyn crate::region_facts::HeadRegionRead>, h: &mut StableHasher) {
     let Some(hr) = regions else { return };
     let n = hr.clause_count();
-    let mut any = false;
-    for i in 0..n {
-        if let Some((_, binders, col)) = hr.clause(i)
-            && (binders > 0 || col.as_slice().contains(&Region::Static))
-        {
-            any = true;
-            break;
-        }
+    if n == 0 {
+        return;
     }
-    if any {
-        h.tag(1);
-        for i in 0..n {
-            if let Some((nth, binders, col)) = hr.clause(i)
-                && (binders > 0 || col.as_slice().contains(&Region::Static))
-            {
+    h.tag(1);
+    h.u64(Cast::<usize, u64>::widen(n));
+    for i in 0..n {
+        match hr.clause(i) {
+            None => h.tag(0),
+            Some((nth, binders, col)) => {
+                h.tag(1);
                 h.u32(nth);
                 h.u32(binders);
-                for &r in col.as_slice() {
-                    match r {
-                        Region::Static => h.tag(1),
-                        Region::Late { binder: 0, var } if binders > 0 => {
-                            h.tag(2);
-                            h.u32(var);
-                        }
-                        Region::Param(_) | Region::Late { .. } => h.tag(0),
-                    }
-                }
+                hash_region_slots(col.as_slice(), h);
             }
+        }
+    }
+}
+
+fn hash_impl_regions(regions: Option<&dyn crate::region_facts::HeadRegionRead>, h: &mut StableHasher) {
+    let Some((self_col, trait_col)) = regions.and_then(|hr| hr.impl_header()) else { return };
+    h.tag(1);
+    hash_region_slots(self_col.as_slice(), h);
+    h.tag(u8::from(trait_col.is_some()));
+    if let Some(col) = trait_col {
+        hash_region_slots(col.as_slice(), h);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn region_hash_tracks_slot_and_binder_identity() {
+    let digest = |r| {
+        let mut h = StableHasher::new("typeck-region-slots");
+        hash_region_slots(&[r], &mut h);
+        h.finish()
+    };
+    let cases = [
+        Region::Static,
+        Region::Param(0),
+        Region::Param(1),
+        Region::Late { binder: 0, var: 0 },
+        Region::Late { binder: 1, var: 0 },
+        Region::Late { binder: 0, var: 1 },
+    ];
+    for (i, &a) in cases.iter().enumerate() {
+        for &b in &cases[..i] {
+            assert_ne!(digest(a), digest(b));
         }
     }
 }
@@ -2128,10 +2498,10 @@ impl Tabled for Adt<'_> {
         Some(self.types)
     }
     fn hash_shape(&self, h: &mut StableHasher) {
-        h.tag(self.kind as u8);
+        h.tag(adt_kind_tag(self.kind));
         h.u32(self.generics);
         self.variants.hash_into(h);
-        h.u64(self.fields.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.fields.len()));
         for f in self.fields {
             h.u64(f.name.0);
         }
@@ -2148,7 +2518,7 @@ impl Tabled for ImplHeader<'_> {
     fn hash_shape(&self, h: &mut StableHasher) {
         h.u32(self.generics);
         self.trait_.hash_into(h);
-        h.u64(self.assoc_types.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.assoc_types.len()));
         for (n, _) in self.assoc_types {
             h.u64(n.0);
         }
@@ -2157,24 +2527,7 @@ impl Tabled for ImplHeader<'_> {
             ImplPolarity::Negative => 1,
             ImplPolarity::Reservation => 2,
         });
-        if let Some(hr) = self.regions
-            && let Some((self_col, trait_col)) = hr.impl_header()
-        {
-            let has_static = self_col.as_slice().contains(&Region::Static)
-                || trait_col.is_some_and(|c| c.as_slice().contains(&Region::Static));
-            if has_static {
-                h.tag(1);
-                for &r in self_col.as_slice() {
-                    h.tag(u8::from(r == Region::Static));
-                }
-                if let Some(tc) = trait_col {
-                    h.tag(2);
-                    for &r in tc.as_slice() {
-                        h.tag(u8::from(r == Region::Static));
-                    }
-                }
-            }
-        }
+        hash_impl_regions(self.regions, h);
     }
 }
 
@@ -2184,13 +2537,13 @@ impl Tabled for ClosureFacts<'_> {
         Some(self.types)
     }
     fn hash_shape(&self, h: &mut StableHasher) {
-        h.u32(self.kind as u32);
+        h.u32(u32::from(closure_kind_tag(self.kind)));
     }
 }
 
 impl ContentHash for ClosureFacts<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u32(self.kind as u32);
+        h.u32(u32::from(closure_kind_tag(self.kind)));
         h.u32(self.sig.0);
         self.types.hash_into(h);
     }
@@ -2281,7 +2634,7 @@ impl Tabled for AliasDef<'_> {
     }
     fn hash_shape(&self, h: &mut StableHasher) {
         h.u32(self.generics);
-        h.u64(self.defaults.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.defaults.len()));
         for d in self.defaults {
             h.tag(u8::from(d.is_some()));
         }
@@ -2292,7 +2645,7 @@ impl ContentHash for AliasDef<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
         h.u32(self.generics);
         h.u32(self.ty.0);
-        h.u64(self.defaults.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.defaults.len()));
         for d in self.defaults {
             match d {
                 Some(t) => {
@@ -2335,7 +2688,7 @@ impl CoroutineFacts<'_> {
 /// `where const` condition's record with the condition's key ([`Question::ConstHolds`]).
 pub fn ground_args_digest(args: &[PTy], types: PTys<'_>) -> u64 {
     let mut h = StableHasher::new("where const args");
-    h.u32(args.len() as u32);
+    hash_list_len(&mut h, args.len());
     for a in args {
         h.u32(a.0);
     }
@@ -2407,8 +2760,8 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub(crate) fn count_solve(&mut self, at: u64) {
         let end = self.stamp();
         if let Some(t) = self.tally() {
-            t.solve.calls += 1;
-            t.solve.ns += end.saturating_sub(at);
+            t.solve.calls = t.solve.calls.saturating_add(1);
+            t.solve.ns = t.solve.ns.saturating_add(end.saturating_sub(at));
         }
     }
 
@@ -2452,7 +2805,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// The recorder for one run that also writes the ask log, reading `clock`.
     pub(crate) fn logged_in(world: &'w W, clock: &'w dyn Clock, alloc: Alloc<'a>) -> Reads<'w, 'a, W> {
         let start_ns = clock.now_ns();
-        let log = AskRecorder { asks: Vec::new_in(alloc), clock, start_ns, cursor: Cursor::default() };
+        let log = AskRecorder {
+            log: crate::zir::Guarded::new(AskLog {
+                asks: blaze_own::cap::Vec::new(), end_step: 0, end_ns: 0,
+            }, alloc),
+            clock, start_ns, cursor: Cursor::default(),
+        };
         Self::made(world, Some(log), None, alloc)
     }
 
@@ -2470,10 +2828,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     }
 
     /// The ask log of the run, with its end.
-    pub(crate) fn take_log(&mut self) -> Option<AskLog<'a>> {
-        let l = self.log.take()?;
+    pub(crate) fn take_log(&mut self) -> Option<crate::zir::Guarded<'a, AskLog>> {
+        let mut l = self.log.take()?;
         let end_ns = l.clock.now_ns().saturating_sub(l.start_ns);
-        Some(AskLog { asks: l.asks, end_step: l.cursor.step, end_ns })
+        l.log.value_mut().end_step = l.cursor.step;
+        l.log.value_mut().end_ns = end_ns;
+        Some(l.log)
     }
 
     fn seal() -> Seal {
@@ -2531,7 +2891,7 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             self.heard.insert(q);
         }
         if let Some(l) = &mut self.log {
-            l.asks.push(Ask {
+            let ask = Ask {
                 question: q,
                 kind: q.record_kind(),
                 step: l.cursor.step,
@@ -2539,7 +2899,10 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
                 state_bytes: l.cursor.state_bytes,
                 missing: got.is_err(),
                 ground_goal: l.cursor.ground_goal,
-            });
+            };
+            with alloc = self.hashes.alloc {
+                l.log.value_mut().asks.try_push(ask).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
         match got {
             Ok(v) => {
@@ -2571,10 +2934,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     fn count(&mut self, q: Question, missing: bool, asked_at: u64, answered_at: u64) {
         if let Some(t) = &mut self.tally {
             let hashed_at = t.clock.now_ns();
-            t.tally.asks[question_kind(q)] += 1;
-            t.tally.missing += missing as u64;
-            t.tally.world_ns += answered_at.saturating_sub(asked_at);
-            t.tally.hash_ns += hashed_at.saturating_sub(answered_at);
+            if let Some(count) = t.tally.asks.get_mut(question_kind(q)) {
+                *count = count.saturating_add(1);
+            }
+            t.tally.missing = t.tally.missing.saturating_add(u64::from(missing));
+            t.tally.world_ns = t.tally.world_ns.saturating_add(answered_at.saturating_sub(asked_at));
+            t.tally.hash_ns = t.tally.hash_ns.saturating_add(hashed_at.saturating_sub(answered_at));
         }
     }
 
@@ -2584,52 +2949,57 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// as prefetches, so a cold body stops once per round of fetches, not once per signature.
     /// Not reads: nothing enters the read list, and no answer here changes the run.
     pub(crate) fn prefetch_syntactic(&mut self, body: &BodyView<'_>, alloc: Alloc<'a>) {
-        let mut first: Vec<Question, Alloc<'a>> = Vec::new_in(alloc);
-        let mut names: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, bp) in body.paths.iter().enumerate() {
-            first.push(match bp.lang {
+        with alloc = alloc { self.prefetch_paths(body) }
+    }
+
+    fn prefetch_paths(&mut self, body: &BodyView<'_>) using alloc: Alloc<'_> {
+        let mut questions = crate::scratch_vec::<Question>(alloc);
+        let mut names = crate::scratch_vec::<Name>(alloc);
+        // Only paths representable by PathIdx can be requested by the checker.
+        for (i, bp) in (0..=u32::MAX).zip(body.paths.iter()) {
+            questions.push(match bp.lang {
                 Some(l) => Question::LangPath(l),
-                None => Question::Path(bp.scope, PathIdx(i as u32)),
+                None => Question::Path(bp.scope, PathIdx(i)),
             });
         }
-        let mut scopes: Vec<ScopeId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut scopes = blaze_hash::HashSet::new_in(alloc);
         for e in body.exprs {
-            if let crate::body::Expr::MethodCall { scope, .. } = *e
-                && !scopes.contains(&scope)
-            {
-                scopes.push(scope);
-                first.push(Question::TraitsInScope(scope));
+            if let crate::body::Expr::MethodCall { scope, .. } = *e {
+                if !scopes.insert(scope) {
+                    continue;
+                }
+                questions.push(Question::TraitsInScope(scope));
             }
         }
-        self.world.prefetch(Self::seal(), &first);
+        self.world.prefetch(Self::seal(), &questions);
         // The second round: what the answers already there name.
-        let mut second: Vec<Question, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, bp) in body.paths.iter().enumerate() {
+        questions.clear();
+        for (i, bp) in (0..=u32::MAX).zip(body.paths.iter()) {
             let def = match bp.lang {
                 Some(l) => self.ask_ahead(Question::LangPath(l), |w| w.lang_path(Self::seal(), l)),
                 None => {
                     names.clear();
                     let Ok(segs) = body.segment_list(bp.segments) else { continue };
-                    names.extend(segs.iter().map(|s| s.name));
-                    let path = PathIdx(i as u32);
+                    names.extend_from_iter(segs.iter().map(|s| s.name));
+                    let path = PathIdx(i);
                     self.ask_ahead(Question::Path(bp.scope, path), |w| w.resolve_path(Self::seal(), bp.scope, path, &names)).map(|r| r.ok().map(|r| r.def))
                 }
             };
             let Ok(Some(def)) = def else { continue };
             match def {
                 Def::Fn(k) => {
-                    second.push(Question::FnSig(k));
-                    second.push(Question::Predicates(k));
+                    questions.push(Question::FnSig(k));
+                    questions.push(Question::Predicates(k));
                 }
                 Def::Ctor { adt: k, .. } | Def::Adt(k) => {
-                    second.push(Question::Adt(k));
-                    second.push(Question::Predicates(k));
+                    questions.push(Question::Adt(k));
+                    questions.push(Question::Predicates(k));
                 }
-                Def::Trait(k) => second.push(Question::TraitDef(k)),
-                Def::Const(k) | Def::Static(k, _) => second.push(Question::FnSig(k)),
+                Def::Trait(k) => questions.push(Question::TraitDef(k)),
+                Def::Const(k) | Def::Static(k, _) => questions.push(Question::FnSig(k)),
                 Def::Alias(k) => {
-                    second.push(Question::TypeAlias(k));
-                    second.push(Question::ConstParams(k));
+                    questions.push(Question::TypeAlias(k));
+                    questions.push(Question::ConstParams(k));
                 }
                 Def::TyParam(_) | Def::Prim(_) | Def::SelfTy => {}
             }
@@ -2638,13 +3008,13 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             let crate::body::Expr::MethodCall { scope, name, .. } = *e else { continue };
             let Ok(traits) = self.ask_ahead(Question::TraitsInScope(scope), |w| w.traits_in_scope(Self::seal(), scope)) else { continue };
             for &t in traits {
-                second.push(Question::AssocItem(t, name));
-                second.push(Question::TraitDef(t));
+                questions.push(Question::AssocItem(t, name));
+                questions.push(Question::TraitDef(t));
             }
         }
-        second.sort_unstable();
-        second.dedup();
-        self.world.prefetch(Self::seal(), &second);
+        questions.sort_unstable();
+        questions.dedup();
+        self.world.prefetch(Self::seal(), &questions);
     }
 
     /// Hands the last run's questions to the world.
@@ -2656,16 +3026,99 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.world.prefetch(Self::seal(), questions);
     }
 
+    fn fn_facts(&mut self, item: ItemKey) -> Result<FnFacts<'w>, Stop> {
+        let question = Question::FnSig(item);
+        let asked_at = self.ask(question);
+        let world = self.world;
+        let got = world.fn_sig(Self::seal(), item).and_then(|sig| {
+            Ok(FnFacts {
+                sig,
+                names: world.fn_param_names(Self::seal(), item)?,
+                positional_opt_out: world.fn_param_positional_opt_out(Self::seal(), item)?,
+                effects: world.fn_effect_row(Self::seal(), item)?,
+                using_caps: world.fn_using_caps(Self::seal(), item)?,
+            })
+        });
+        let tracks_effects = world.tracks_effect_rows(Self::seal());
+        let tracks_caps = world.tracks_using_caps(Self::seal());
+        self.record_with(question, got, asked_at, |hashes, facts| {
+            let rooted = hashes.rooted(&facts.sig)?;
+            // Only legacy producers without call metadata can reuse the rooted signature.
+            if !tracks_effects
+                && !tracks_caps
+                && facts.names.is_none()
+                && facts.positional_opt_out.is_none()
+                && facts.effects.is_none()
+                && facts.using_caps.is_none()
+            {
+                return Ok(Some(rooted));
+            }
+            let mut hash = StableHasher::new("typeck fn signature and call metadata v4");
+            hash.u64(rooted);
+            hash.tag(u8::from(tracks_effects));
+            hash.tag(u8::from(tracks_caps));
+            hash.tag(u8::from(facts.names.is_some()));
+            if let Some(names) = facts.names {
+                names.hash_into(&mut hash);
+            }
+            hash.tag(u8::from(facts.positional_opt_out.is_some()));
+            if let Some(flags) = facts.positional_opt_out {
+                flags.hash_into(&mut hash);
+            }
+            match facts.effects {
+                None => hash.tag(0),
+                Some(EffectRow::Concrete(set)) => {
+                    hash.tag(1);
+                    hash.u32(u32::from(set.bits()));
+                }
+                Some(EffectRow::Poly { base, var }) => {
+                    hash.tag(2);
+                    hash.u32(u32::from(base.bits()));
+                    hash.u32(var.0);
+                }
+            }
+            hash.tag(u8::from(facts.using_caps.is_some()));
+            if let Some(caps) = facts.using_caps {
+                hash.u32(u32::from(caps.bits()));
+            }
+            Ok(Some(hash.finish()))
+        })
+    }
+
     pub fn fn_sig(&mut self, item: ItemKey) -> Result<Option<FnSig<'w>>, Stop> {
-        let asked_at = self.ask(Question::FnSig(item));
-                let got = self.world.fn_sig(Self::seal(), item);
-        self.record_tabled(Question::FnSig(item), got, asked_at)
+        Ok(self.fn_facts(item)?.sig)
+    }
+
+    pub fn fn_param_names(&mut self, item: ItemKey) -> Result<Option<&'w [Option<Name>]>, Stop> {
+        Ok(self.fn_facts(item)?.names)
+    }
+
+    pub fn fn_param_positional_opt_out(&mut self, item: ItemKey) -> Result<Option<&'w [bool]>, Stop> {
+        Ok(self.fn_facts(item)?.positional_opt_out)
+    }
+
+    pub fn tracks_effect_rows(&self) -> bool {
+        self.world.tracks_effect_rows(Self::seal())
+    }
+
+    pub fn tracks_using_caps(&self) -> bool {
+        self.world.tracks_using_caps(Self::seal())
+    }
+
+    pub fn fn_effect_row(&mut self, item: ItemKey) -> Result<Option<EffectRow>, Stop> {
+        Ok(self.fn_facts(item)?.effects)
+    }
+
+    pub fn fn_using_caps(&mut self, item: ItemKey) -> Result<Option<ConstUsingCaps>, Stop> {
+        Ok(self.fn_facts(item)?.using_caps)
     }
 
     pub fn predicates(&mut self, item: ItemKey) -> Result<Predicates<'w>, Stop> {
         let asked_at = self.ask(Question::Predicates(item));
                 let got = self.world.predicates(Self::seal(), item);
-        self.record_tabled(Question::Predicates(item), got, asked_at)
+        let preds = self.record_tabled(Question::Predicates(item), got, asked_at)?;
+        check_condition_keys(preds.clauses)?;
+        Ok(preds)
     }
 
     pub fn adt(&mut self, item: ItemKey) -> Result<Option<Adt<'w>>, Stop> {
@@ -2850,14 +3303,30 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
 
     pub fn attrs(&mut self, item: ItemKey) -> Result<TypeAttrs, Stop> {
         let asked_at = self.ask(Question::Attrs(item));
-                let got = self.world.attrs(Self::seal(), item);
+        // Record the resolved owner kind so replay notices a change of item kind
+        // even when the provider keeps constant declarations in a separate table.
+        let got = self.world.attrs(Self::seal(), item).and_then(|attrs| {
+            if attrs.is_const_initializer() || self.world.const_(Self::seal(), item)?.is_some() {
+                Ok(TypeAttrs(attrs.0 | TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER))
+            } else {
+                Ok(attrs)
+            }
+        });
         self.record(Question::Attrs(item), got, asked_at)
+    }
+
+    pub(crate) fn supports_variant_attrs(&self) -> bool {
+        self.world.supports_variant_attrs()
     }
 
     pub fn trait_def(&mut self, trait_: ItemKey) -> Result<Option<TraitDef<'w>>, Stop> {
         let asked_at = self.ask(Question::TraitDef(trait_));
                 let got = self.world.trait_def(Self::seal(), trait_);
-        self.record_tabled(Question::TraitDef(trait_), got, asked_at)
+        let def = self.record_tabled(Question::TraitDef(trait_), got, asked_at)?;
+        if let Some(t) = &def {
+            check_condition_keys(t.supertraits)?;
+        }
+        Ok(def)
     }
 
     pub fn assoc_parent(&mut self, item: ItemKey) -> Result<Option<AssocParent>, Stop> {
@@ -2889,8 +3358,22 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// A type alias's definition ([`World::type_alias`]).
     pub fn type_alias(&mut self, item: ItemKey) -> Result<Option<AliasDef<'w>>, Stop> {
         let asked_at = self.ask(Question::TypeAlias(item));
-        let got = self.world.type_alias(Self::seal(), item);
-        self.record_tabled(Question::TypeAlias(item), got, asked_at)
+        let question = Question::TypeAlias(item);
+        let got = match self.world.comptime_type_nominal(Self::seal(), item) {
+            Ok(None) => self.world.type_alias(Self::seal(), item),
+            Err(Missing) => Err(Missing),
+            Ok(Some(alias)) => {
+                let Some(digest) = alias.digest() else {
+                    return self.record_tabled(question, Err(Missing), asked_at);
+                };
+                return self.record_with(question, Ok(Some(alias.definition)), asked_at, |hashes, def| {
+                    let mut hash = StableHasher::new("comptime alias v1").bytes(&digest.0);
+                    hash.u64(hashes.rooted(def)?);
+                    Ok(Some(hash.finish()))
+                });
+            }
+        };
+        self.record_tabled(question, got, asked_at)
     }
 
     /// The default value of each field of ADT `adt` ([`World::field_defaults`]).
@@ -2930,6 +3413,13 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.record(Question::ConstCall(callee), got, asked_at)
     }
 
+    /// Whether `item` is defined in the checked body's crate ([`World::same_crate`]).
+    pub fn same_crate(&mut self, caller: ItemKey, item: ItemKey) -> Result<bool, Stop> {
+        let asked_at = self.ask(Question::SameCrate(item));
+        let got = self.world.same_crate(Self::seal(), caller, item);
+        self.record(Question::SameCrate(item), got, asked_at)
+    }
+
     /// The test build's one backdoor: an ADT read that is not recorded. Only the planted bug
     /// of the read-list property calls it, to show the oracle catches what the seal prevents.
     #[cfg(test)]
@@ -2939,16 +3429,17 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
 
     /// The read list and the needs of the run, sorted and deduplicated (rule 25).
     pub(crate) fn finish<'b>(mut self, alloc: Alloc<'b>) -> (ReadList<'b>, Needs<'b>) {
-        let recorded = self.entries.len() as u64;
+        let recorded = Cast::<usize, u64>::widen(self.entries.len());
         self.entries.sort_unstable();
         self.entries.dedup();
-        let kept = self.entries.len() as u64;
+        let kept = Cast::<usize, u64>::widen(self.entries.len());
         if let Some(t) = self.tally() {
-            t.solve.entries_recorded += recorded;
-            t.solve.entries_kept += kept;
+            t.solve.entries_recorded = t.solve.entries_recorded.saturating_add(recorded);
+            t.solve.entries_kept = t.solve.entries_kept.saturating_add(kept);
         }
-        let mut rows = Soa::with_capacity_in(self.entries.len(), alloc);
-        let mut needs = Vec::with_capacity_in(self.entries.len(), alloc);
+        let capacity = self.entries.len().min(1024);
+        let mut rows = Soa::with_capacity_in(capacity, alloc);
+        let mut needs = Vec::with_capacity_in(capacity, alloc);
         for &(q, h) in self.entries.iter() {
             rows.push((q, h));
             if needs.last() != Some(&q) {
@@ -2964,12 +3455,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// the solver, not by this seam): a hole like the others, the last one met.
     pub(crate) fn finish_need(self, stopped: Option<Question>, alloc: Alloc<'a>) -> Needs<'a> {
         let first = self.holes.first().map(|h| h.question).or(stopped);
-        let mut missing = Vec::with_capacity_in(self.holes.len() + 1, alloc);
+        let mut missing = Vec::with_capacity_in(self.holes.len().min(1024) + 1, alloc);
         missing.extend(self.holes.iter().map(|h| h.question));
         missing.extend(stopped);
         missing.sort_unstable();
         missing.dedup();
-        let mut questions = Vec::with_capacity_in(self.entries.len() + missing.len(), alloc);
+        let mut questions = Vec::with_capacity_in(self.entries.len().saturating_add(missing.len()).min(1024), alloc);
         questions.extend(self.entries.iter().map(|&(q, _)| q));
         questions.extend_from_slice(&missing);
         questions.sort_unstable();
@@ -2985,12 +3476,13 @@ impl ContentHash for FnSig<'_> {
         h.u32(self.parent_count);
         h.u32(self.own_count);
         h.tag(u8::from(self.self_param));
+        h.tag(fn_mode_tag(self.fn_mode));
         h.tag(self.header.bits() | if self.c_variadic { 0x40 } else { 0 });
-        h.u64(self.legacy_const_generics.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.legacy_const_generics.len()));
         for &i in self.legacy_const_generics {
             h.u32(i);
         }
-        h.u64(self.using_params.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.using_params.len()));
         for u in self.using_params {
             h.u64(u.name.0);
             h.tag(u8::from(matches!(u.mutbl, Mutbl::Mut)));
@@ -3006,19 +3498,19 @@ impl ContentHash for FnSig<'_> {
         }
         if !self.return_regions.is_empty() {
             h.tag(0x52);
-            h.u64(self.return_regions.len() as u64);
+            h.u64(Cast::<usize, u64>::widen(self.return_regions.len()));
             for &r in self.return_regions {
                 h.u64(r.0);
             }
         }
-        h.u64(self.param_regions.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.param_regions.len()));
         for &(idx, r) in self.param_regions {
             h.u32(idx);
             h.u64(r.0);
         }
         if !self.param_views.is_empty() {
             h.tag(0x56);
-            h.u64(self.param_views.len() as u64);
+            h.u64(Cast::<usize, u64>::widen(self.param_views.len()));
             for &(idx, view) in self.param_views {
                 h.u32(u32::from(idx));
                 for w in view.readable.0 {
@@ -3083,9 +3575,25 @@ impl ContentHash for PClause {
     }
 }
 
+fn fn_mode_tag(mode: crate::FnMode) -> u8 {
+    match mode {
+        crate::FnMode::Exec => 0,
+        crate::FnMode::Proof => 1,
+        crate::FnMode::Spec => 2,
+    }
+}
+
+fn adt_kind_tag(kind: AdtKind) -> u8 {
+    match kind {
+        AdtKind::Struct => 0,
+        AdtKind::Enum => 1,
+        AdtKind::Union => 2,
+    }
+}
+
 impl ContentHash for ConstHolds {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.tag(*self as u8);
+        h.tag(match self { Self::True => 0, Self::False => 1, Self::Error => 2 });
     }
 }
 
@@ -3093,45 +3601,13 @@ impl ContentHash for Predicates<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
         self.clauses.hash_into(h);
         self.types.hash_into(h);
-        if let Some(hr) = self.regions {
-            let n = hr.clause_count();
-            let mut any = false;
-            for i in 0..n {
-                if let Some((_, binders, col)) = hr.clause(i)
-                    && (binders > 0 || col.as_slice().contains(&Region::Static))
-                {
-                    any = true;
-                    break;
-                }
-            }
-            if any {
-                h.tag(1);
-                for i in 0..n {
-                    if let Some((nth, binders, col)) = hr.clause(i)
-                        && (binders > 0 || col.as_slice().contains(&Region::Static))
-                    {
-                        h.u32(nth);
-                        h.u32(binders);
-                        for &r in col.as_slice() {
-                            match r {
-                                Region::Static => h.tag(1),
-                                Region::Late { binder: 0, var } if binders > 0 => {
-                                    h.tag(2);
-                                    h.u32(var);
-                                }
-                                Region::Param(_) | Region::Late { .. } => h.tag(0),
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        hash_pred_regions(self.regions, h);
     }
 }
 
 impl ContentHash for ConstParams<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u32(self.params.len() as u32);
+        hash_list_len(h, self.params.len());
         for &(i, t) in self.params {
             h.u32(i);
             h.u32(t.0);
@@ -3144,7 +3620,8 @@ impl ContentHash for Variant {
     fn hash_into(&self, h: &mut StableHasher) {
         h.u128(self.key.0);
         h.u64(self.name.0);
-        h.tag(self.ctor as u8);
+        h.tag(ctor_tag(self.ctor));
+        h.tag(u8::from(self.is_cold));
         h.u32(self.fields.start);
         h.u32(self.fields.len);
     }
@@ -3159,7 +3636,7 @@ impl ContentHash for Field {
 
 impl ContentHash for Adt<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.tag(self.kind as u8);
+        h.tag(adt_kind_tag(self.kind));
         h.u32(self.generics);
         self.variants.hash_into(h);
         self.fields.hash_into(h);
@@ -3169,18 +3646,18 @@ impl ContentHash for Adt<'_> {
 
 impl ContentHash for AdtHeader<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.tag(self.kind as u8);
+        h.tag(adt_kind_tag(self.kind));
         h.u32(self.generics);
         h.tag(u8::from(self.always_sized));
         match self.variants {
             AdtVariantNames::Names(ns) => {
-                h.u64(ns.len() as u64);
+                h.u64(Cast::<usize, u64>::widen(ns.len()));
                 for &n in ns {
                     h.u64(n.0);
                 }
             }
             AdtVariantNames::Variants(vs) => {
-                h.u64(vs.len() as u64);
+                h.u64(Cast::<usize, u64>::widen(vs.len()));
                 for v in vs {
                     h.u64(v.name.0);
                 }
@@ -3208,7 +3685,7 @@ impl ContentHash for ImplHeader<'_> {
         self.trait_.hash_into(h);
         h.u32(self.trait_args.list().start);
         h.u32(self.trait_args.list().len);
-        h.u64(self.assoc_types.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.assoc_types.len()));
         for (n, t) in self.assoc_types {
             h.u64(n.0);
             h.u32(t.0);
@@ -3219,24 +3696,7 @@ impl ContentHash for ImplHeader<'_> {
             ImplPolarity::Negative => 1,
             ImplPolarity::Reservation => 2,
         });
-        if let Some(hr) = self.regions
-            && let Some((self_col, trait_col)) = hr.impl_header()
-        {
-            let has_static = self_col.as_slice().contains(&Region::Static)
-                || trait_col.is_some_and(|c| c.as_slice().contains(&Region::Static));
-            if has_static {
-                h.tag(1);
-                for &r in self_col.as_slice() {
-                    h.tag(u8::from(r == Region::Static));
-                }
-                if let Some(tc) = trait_col {
-                    h.tag(2);
-                    for &r in tc.as_slice() {
-                        h.tag(u8::from(r == Region::Static));
-                    }
-                }
-            }
-        }
+        hash_impl_regions(self.regions, h);
     }
 }
 
@@ -3282,13 +3742,13 @@ impl ContentHash for Def {
             Def::Static(k, m) => {
                 h.tag(2);
                 h.u128(k.0);
-                h.tag(m as u8);
+                h.tag(mutbl_tag(m));
             }
             Def::Ctor { adt, variant, kind } => {
                 h.tag(3);
                 h.u128(adt.0);
                 h.u32(variant);
-                h.tag(kind as u8);
+                h.tag(ctor_tag(kind));
             }
             Def::Adt(k) => {
                 h.tag(4);
@@ -3318,7 +3778,7 @@ impl ContentHash for Def {
                     }
                     Prim::Float(f) => {
                         h.tag(5);
-                        h.tag(f as u8);
+                        h.tag(float_tag(f));
                     }
                 }
             }
@@ -3349,7 +3809,7 @@ impl ContentHash for TraitDef<'_> {
             None => h.tag(0),
         }
         self.supertraits.hash_into(h);
-        h.u64(self.assoc_types.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.assoc_types.len()));
         for a in self.assoc_types {
             h.u64(a.name.0);
             h.u128(a.item.0);
@@ -3367,7 +3827,7 @@ impl ContentHash for TraitDef<'_> {
             TraitDefaults::NotKnown => h.tag(0),
             TraitDefaults::Known(ds) => {
                 h.tag(1);
-                h.u64(ds.len() as u64);
+                h.u64(Cast::<usize, u64>::widen(ds.len()));
                 for d in ds {
                     match d {
                         Some(t) => {
@@ -3390,7 +3850,7 @@ impl ContentHash for TraitMembers<'_> {
             TraitMembers::Known(ms) => ms,
         };
         h.tag(1);
-        h.u64(ms.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(ms.len()));
         for m in *ms {
             h.u64(m.name.0);
             match m.shape {

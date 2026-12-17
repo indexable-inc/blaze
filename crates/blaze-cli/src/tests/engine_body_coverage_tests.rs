@@ -14,7 +14,7 @@
 //! false. And "Type coercions": `fn f(x: u8) -> u16 { x }` is one E0308.
 
 use super::engine_check_tests::said;
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, write};
 
 const ON_AND_OFF: &str = "#[cfg(unix)]\npub fn on(x: u8) -> u16 { x }\n\n#[cfg(windows)]\npub fn off(x: u8) -> u16 { x }\n";
 /// The control: the cause of `off`'s absence (its false predicate) removed.

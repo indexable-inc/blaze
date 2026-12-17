@@ -1,0 +1,319 @@
+{
+  "crate": "blaze-sh",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3989,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Bound interpolation, highlighting, and folded expression depth and keep diagnostics on UTF-8 boundaries",
+      "mechanism": "Charged nested interpolations to the submission token budget, capped highlight spans and cell path steps, counted left folds toward parser depth before boxing, and rounded interior diagnostic offsets down to the start of the scalar.",
+      "files": [
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/parse.rs",
+        "crates/blaze-sh/src/span.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Bound recursive evaluation, copied payloads, and repeated work across host suspensions",
+      "mechanism": "Counted live expressions across calls and defaults, charged copied bytes and materialized cells to fuel, capped cumulative replay work at 64 passes, and released replay buffers on completion. Restored exit tracking on caught errors and saturated signal exit codes.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/protocol.rs",
+        "crates/blaze-sh/src/persist_tests.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Prevent runaway value expansion, quadratic table padding, and partial JSON Lines results",
+      "mechanism": "Checked conversion depth and measured shared values before expansion, retained sparse lists when table padding exceeded the field budget, propagated JSON Lines failures, and made schema profiling and formatting matches exhaustive.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/schema.rs",
+        "crates/blaze-sh/src/value.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Preserve numeric precision and typed values in arithmetic, sorting, and frequency counts",
+      "mechanism": "Checked signed division and unit conversions, accumulated integer sums in i128, compared integers to floats without first rounding the integer, and kept distinct values separate even when their display text matched.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/value.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Preserve persistent map entries whose hashes differ only in the top four bits",
+      "mechanism": "Allowed the final HAMT branch at shift 60 and reserved collision leaves for equal full hashes. Added a regression case forcing the last two branches.",
+      "files": [
+        "crates/blaze-sh/src/persist.rs",
+        "crates/blaze-sh/src/persist_tests.rs"
+      ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Align blaze-sh <-> blaze-shell host request state, piped Nothing EOF, transactional fork intent, and schema limits",
+      "mechanism": "Preserved request-time cwd/env and numeric LAST_EXIT across host suspensions, tracked explicit upstream pipeline presence so piped Nothing yields EOF instead of interactive PTY, made deferred fork intent transactional on rollback, and exposed shared schema depth/row/category bounds.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/schema.rs",
+        "crates/blaze-sh/src/state.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P1",
+      "summary": "Share depth and resource limits across shell processing.",
+      "mechanism": "Apply shared depth limits to evaluation, parsing, lexing, alias expansion and interpolation. Enforce byte, cell, item and stream budgets. Bound JSON, TOML, CSV, schema, equality and formatting walks, check arithmetic and narrowing conversions, and match finite enums exhaustively.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/error.rs",
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/lib.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/parse.rs",
+        "crates/blaze-sh/src/persist.rs",
+        "crates/blaze-sh/src/schema.rs",
+        "crates/blaze-sh/src/span.rs",
+        "crates/blaze-sh/src/state.rs",
+        "crates/blaze-sh/src/value.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Preserve shell argument boundaries and reject unsafe control characters.",
+      "mechanism": "Reject touching argument fragments and unexpected unquoted controls, keep separated paths distinct, align :rs completion with CR termination and highlight rejected controls. Escape diagnostic controls and measure the escaped underline. Add argument and control-span regressions.",
+      "files": [
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/parse.rs",
+        "crates/blaze-sh/src/error.rs",
+        "crates/blaze-sh/src/value.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Prevent invalid text, paths and environment entries from reaching host operations.",
+      "mechanism": "Decode complete stdout and binary values strictly for arguments and interpolation and propagate formatting limits. Reject empty or NUL-containing paths before normalization, missing HOME or OLDPWD during expansion, invalid environment names and NUL in OS strings. Charge environment bytes, bound complete flags and cell paths by their rendered lengths and cover pre-spawn rejection.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/value.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P2",
+      "summary": "Reject malformed regex alternatives and ambiguous CSV fields.",
+      "mechanism": "Parse alternation with class and escape handling, reject reversed ranges and validate branches after a match. Reject malformed CSV quoting and missing or invalid separators in attached and separate forms. Add regex and CSV regressions.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep byte charging compatible with Stage-0.",
+      "mechanism": "Replace div_ceil with division by 64 plus one unit for a nonzero remainder. This avoids adding 63 to the byte count and preserves checked narrowing to u32.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P1",
+      "summary": "Prevent invalid later paths from leaving earlier filesystem mutations applied.",
+      "mechanism": "Require exactly two operands for cp and mv. Reject root and final dot or parent components in raw and expanded rm and mv sources. Resolve and charge all rm, mkdir and touch paths and check request capacity, fuel and cumulative replay cost before dispatch. Require an explicit success reply for each filesystem operation.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/machine.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Clarify which signal determines the cancellation exit code.",
+      "mechanism": "Document that final descendant cleanup after leader exit and pipe closure leaves the last cancellation signal unchanged.",
+      "files": [
+        "crates/blaze-sh/src/protocol.rs"
+      ]
+    },
+    {
+      "lane": "H267",
+      "severity": "P2",
+      "summary": "Make ps independent of host enumeration order.",
+      "mechanism": "Sort by PID and break ties with the remaining columns, using total_cmp for CPU percentages.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs"
+      ]
+    },
+    {
+      "lane": "H335",
+      "severity": "P2",
+      "summary": "Remove size casts from shell arithmetic.",
+      "mechanism": "Use checked integer conversions for numeric values and schema statistics. Keep span offsets const by converting bytes and saturating at u32::MAX.",
+      "files": [
+        "crates/blaze-sh/src/lib.rs",
+        "crates/blaze-sh/src/span.rs",
+        "crates/blaze-sh/src/schema.rs"
+      ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Preserve UTF-8 and numeric parse errors and remove test casts.",
+      "mechanism": "Share UTF-8 diagnostics across file and binary conversions. Use Tape::index, checked fixture lengths and exact floating-point boundaries.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/persist_tests.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Reject mismatched sleep replies and share generated column headers.",
+      "mechanism": "Require Answer::Ok for sleep, save and filesystem operations while propagating host errors. Share default names across CSV, transpose and split column. Keep type annotation errors explicit with ?.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/parse.rs"
+      ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Report failed integer conversions and bound every command-name write.",
+      "mechanism": "Share checked conversion diagnostics across the evaluator and builtins with the value, operation, source error and span. Route command separators through BoundedWriter and share byte-limit handling for joins and searches. Match the unit formatting error explicitly.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/value.rs"
+      ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Keep multiline Rust cells intact through shell tokenization.",
+      "mechanism": "Share a bounded delimiter stack across tokenization, highlighting and completion of rust blocks and :rs lines. Reject mismatched closers, skip escaped characters and raw strings, and end line comments at CR or LF. Continue pipe chains and postfix match arms while leaving shell paths such as .match.name on the next line.",
+      "files": [
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H444",
+      "severity": "P2",
+      "summary": "Replace Scoped auto-deref and align Rust cell highlighting with tokenization.",
+      "mechanism": "Borrow the LinearGuard payload through inner and inner_mut or typed string and slice views. Use alloc in tests and name prior map values. Share delimiter highlighting for :rs and braced cells, with regression assertions for the Rust prefix and exact span of mismatched closers. In both the lexer and highlighter, mark the exact opener that exceeds the depth limit for brackets or nested block comments.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/error.rs",
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/lib.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/parse.rs",
+        "crates/blaze-sh/src/persist.rs",
+        "crates/blaze-sh/src/persist_tests.rs",
+        "crates/blaze-sh/src/schema.rs",
+        "crates/blaze-sh/src/tests.rs",
+        "crates/blaze-sh/src/value.rs"
+      ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P2",
+      "summary": "Keep multiline comptime function headers intact and reject malformed host replies.",
+      "mechanism": "Keep :rs input open through the function body even after the parameter list balances. Reject empty and NUL-containing paths from cd and which, distinguish a lookup miss from a wrong answer variant, and decode structured Rust output before adding its source to history.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H504",
+      "severity": "P2",
+      "summary": "Build shell error records without macros and remove test unwrap and expect calls.",
+      "mechanism": "Encode kind and message with Value::record. Use caller-tracked test helpers for expected results, errors and optional values, and iterate over table columns directly.",
+      "files": [
+        "crates/blaze-sh/src/tests.rs",
+        "crates/blaze-sh/src/value.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Use data builders for shell lists, tables and nested test input.",
+      "mechanism": "ArrayBuilder preserves the size hint and element order. Value::array_from builds the depth fixture. Value::Bytes still takes an allocator-backed vector.",
+      "files": [
+        "crates/blaze-sh/src/tests.rs",
+        "crates/blaze-sh/src/value.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Release temporary environment, concatenation and regex buffers directly.",
+      "mechanism": "Drain the environment pairs before release, copy concatenated bytes into shared values and funnel regex exits through one row release. Keep Scoped for shared syntax and protocol owners.",
+      "files": [
+        "crates/blaze-sh/src/state.rs",
+        "crates/blaze-sh/src/machine.rs"
+      ],
+      "verification": "Static exit-path and hygiene audit only."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The structured shell language, persistent values, and evaluator share a sans-IO core. Host requests carry external effects."
+  },
+  "conclusions": [
+    "H40 static review confirmed that folded expressions count toward depth without summing sibling depths and that replay accounting preserves per-pass fuel (#3898).",
+    "Regression cases cover split UTF-8 output, recursive defaults, sparse table padding, and final-branch map lookups (#3898).",
+    "H108 cross-crate seam audit aligned blaze-sh <-> blaze-shell execution, piping, rollback, schema-view bounds, and lexer whitespace boundaries (#3989).",
+    "H190 covered shell input, execution and output under shared resource budgets. No P0 or P1 findings remain.",
+    "H217 static audit tightened argument, path, text, diagnostic, regex and CSV handling. This sans-IO crate delegates PTYs, descriptors and child processes to its host. No targeted Stage-0 incompatibilities found.",
+    "H244 static review found matching signatures for blaze-own, blaze-data, blaze-json, blaze-toml, blaze-glob, blaze-sniff and test-only blaze-sim. The apps workspace does not enable blaze-toml/data for standalone blaze-sh. Document::to_value_in, write_document and DocumentOptions require that feature. Manifest changes were outside this source audit. No targeted Stage-0 constructs remain, including in tests.",
+    "H267 static audit verified ordered environment and ranking outputs, scoped rollback, replay cleanup and Stage-0 usage. Sorted ps and preflighted filesystem batches. The host owns children, descriptors and completed filesystem effects. Clarified in protocol.rs that final descendant cleanup leaves the cancellation signal unchanged.",
+    "H302 static audit removed production panic sites, unchecked indexing and narrowing casts, and capped allocation requests. Reviewed recursion limits, deterministic ordering, exhaustive enum matches and Stage-0 compatibility across all 13 production files.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit found only blaze_data wire containers and the String<B> output required by blaze_toml::write_document. Shell strings and vectors use cap with scoped teardown.",
+    "H361 static audit found no macro definitions or allow attributes. Remaining discards cover infallible in-memory formatting, collection updates and test probes. Both the shell host and the fake host acknowledge sleep with Answer::Ok.",
+    "H392 improved conversion diagnostics and bounded formatting. Static review found no production panic calls or macro definitions. Kept scoped cap containers and the allocator-bearing blaze_data and blaze_toml wire buffers. No public signature changes or blaze-std dependency.",
+    "H413 Rust operators stay inside explicit cells. Ordinary shell | and > retain their Pipe and Gt tokens.",
+    "H444 Static review. No external consumer of Scoped auto-deref beyond blaze-shell was found. The edition flag covers source gates. Independently, standalone builds need blaze-toml/data for builtins.rs (Document::to_value_in, write_document and DocumentOptions). The apps workspace dependency does not request it. Remaining formatting discards use infallible in-memory writers and do not match ignored_fallible_result. No direct blaze-std dependency.",
+    "H465 Static review covered tokenization, highlighting and host replay. Regression cases cover multiline type functions, invalid host paths, wrong lookup replies and recovery after truncated Rust output.",
+    "H504 Static review found no remaining value or fields macros or unwrap or expect calls. Shell error fields retain their names and order. Edition readiness stays true."
+  ]
+}

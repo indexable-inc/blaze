@@ -1,6 +1,18 @@
 use std::path::PathBuf;
+use std::{fs, io};
 
-use super::*;
+use super::{ConfigOutput, Emitter, EmitterResult, FormattedFile, checkstyle};
+use crate::FileName;
+use crate::config::{Config, EmitMode, Verbosity};
+use crate::rustfmt_diff::make_diff;
+
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("emitter operation failed: {error:?}"),
+    }
+}
 
 fn config(mode: EmitMode) -> Config {
     let mut config = Config::default();
@@ -11,19 +23,17 @@ fn config(mode: EmitMode) -> Config {
 fn emit(emitter: &mut Emitter<'_>, original: &str, formatted: &str) -> (EmitterResult, String) {
     let filename = FileName::Real(PathBuf::from("/blaze-fmt-emitter-test/a.rs"));
     let mut out = Vec::new();
-    emitter.emit_header(&mut out).unwrap();
-    let result = emitter
-        .emit_formatted_file(
-            &mut out,
-            FormattedFile {
-                filename: &filename,
-                original_text: original,
-                formatted_text: formatted,
-            },
-        )
-        .unwrap();
-    emitter.emit_footer(&mut out).unwrap();
-    (result, String::from_utf8(out).unwrap())
+    ok(emitter.emit_header(&mut out));
+    let result = ok(emitter.emit_formatted_file(
+        &mut out,
+        FormattedFile {
+            filename: &filename,
+            original_text: original,
+            formatted_text: formatted,
+        },
+    ));
+    ok(emitter.emit_footer(&mut out));
+    (result, ok(String::from_utf8(out)))
 }
 
 #[test]
@@ -35,12 +45,115 @@ fn files_unchanged_writes_nothing() {
     assert_eq!(out, "");
 }
 
+struct BackupDir(PathBuf);
+
+impl BackupDir {
+    fn new() -> Self {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("blaze-fmt-backup-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("creating {}: {error}", dir.display()),
+            }
+        }
+    }
+}
+
+impl Drop for BackupDir {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("removing {}: {error}", self.0.display());
+        }
+    }
+}
+
+const ORIGINAL: &str = "\u{feff}fn café(){}\r\n";
+
+fn check_backup(initial: Option<&str>, expected: io::ErrorKind) {
+    let dir = BackupDir::new();
+    let source = dir.0.join("a.rs");
+    let saved = source.with_extension("bk");
+    let formatted = "\u{feff}fn café() {}\r\n";
+    ok(fs::write(&source, ORIGINAL));
+    if let Some(text) = initial {
+        ok(fs::write(&saved, text));
+    }
+    let output = ok(ConfigOutput::plan(saved.clone()));
+    if initial.is_some() {
+        ok(fs::remove_file(&saved));
+    }
+    let mut emitter = Emitter::Files { print_names: false, backup: true };
+    ok(emitter.emit_formatted_file(&mut io::sink(), FormattedFile {
+        filename: &FileName::Real(source.clone()),
+        original_text: ORIGINAL,
+        formatted_text: formatted,
+    }));
+
+    assert_eq!(output.write("edition = \"2024\"\n").unwrap_err().kind(), expected);
+    assert_eq!(ok(fs::read_to_string(&saved)), ORIGINAL);
+    assert_eq!(ok(fs::read_to_string(&source)), formatted);
+}
+
+#[test]
+fn minimal_config_cannot_replace_a_backup_created_during_formatting() {
+    check_backup(None, io::ErrorKind::AlreadyExists);
+}
+
+#[cfg(unix)]
+#[test]
+fn minimal_config_cannot_replace_a_backup_at_a_removed_config_path() {
+    check_backup(Some("old config"), io::ErrorKind::Other);
+}
+
+#[cfg(unix)]
+#[test]
+fn minimal_config_cannot_replace_an_identical_backup_with_a_new_inode() {
+    check_backup(Some(ORIGINAL), io::ErrorKind::Other);
+}
+
+#[test]
+fn minimal_config_replaces_an_unchanged_file() {
+    let dir = BackupDir::new();
+    let path = dir.0.join("config.toml");
+    ok(fs::write(&path, "before"));
+    let output = ok(ConfigOutput::plan(path.clone()));
+    ok(output.write("new"));
+    assert_eq!(ok(fs::read_to_string(&path)), "new");
+}
+
+#[cfg(windows)]
+#[test]
+fn minimal_config_blocks_removal_while_planned() {
+    let dir = BackupDir::new();
+    let saved = dir.0.join("a.bk");
+    ok(fs::write(&saved, "old config"));
+    let output = ok(ConfigOutput::plan(saved.clone()));
+    assert!(fs::remove_file(&saved).is_err());
+    drop(output);
+    ok(fs::remove_file(&saved));
+}
+
+#[test]
+fn minimal_config_rechecks_bytes_after_an_in_place_edit() {
+    let dir = BackupDir::new();
+    let path = dir.0.join("config.toml");
+    ok(fs::write(&path, "before"));
+    let output = ok(ConfigOutput::plan(path.clone()));
+    ok(fs::write(&path, "edited"));
+    assert_eq!(output.write("new").unwrap_err().kind(), io::ErrorKind::Other);
+    assert_eq!(ok(fs::read_to_string(&path)), "edited");
+}
+
 #[test]
 fn files_with_backup_unchanged_writes_nothing() {
     let mut config = config(EmitMode::Files);
     config.set().make_backup(true);
     let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
-    assert!(matches!(emitter, Emitter::FilesWithBackup));
+    assert!(matches!(emitter, Emitter::Files { backup: true, .. }));
     let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
     assert!(!result.has_diff);
     assert_eq!(out, "");
@@ -106,12 +219,38 @@ fn checkstyle_wraps_in_header_and_footer() {
 }
 
 #[test]
+fn checkstyle_escapes_both_attributes() {
+    let filename = FileName::Real(PathBuf::from("a\"&<\t\n.rs"));
+    let mut out = Vec::new();
+    ok(checkstyle::output_checkstyle_file(&mut out, &filename, make_diff("", "x>\0\u{ffff}\n", 0)));
+    let out = ok(String::from_utf8(out));
+    assert!(out.contains(r#"name="a&quot;&amp;&lt;&#9;&#10;.rs""#));
+    assert!(out.contains("x&gt;\u{fffd}\u{fffd}"));
+}
+
+#[test]
+fn diff_propagates_session_write_failure() {
+    let mut emitter = Emitter::new(&config(EmitMode::Diff), blaze_own::testing::heap().alloc());
+    let mut out: &mut [u8] = &mut [];
+    let file = FormattedFile {
+        filename: &FileName::Stdin,
+        original_text: "a\n",
+        formatted_text: "b\n",
+    };
+    assert_eq!(emitter.emit_formatted_file(&mut out, file).unwrap_err().kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
 fn diff_names_the_misformatted_file() {
     let mut config = config(EmitMode::Diff);
     config.set().print_misformatted_file_names(true);
     let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::Diff(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
+    assert!(result.has_diff);
+    assert_eq!(out, "/blaze-fmt-emitter-test/a.rs\n");
+
+    let (result, out) = emit(&mut emitter, "fn f() {}\r\n", "fn f() {}\n");
     assert!(result.has_diff);
     assert_eq!(out, "/blaze-fmt-emitter-test/a.rs\n");
 

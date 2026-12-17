@@ -46,6 +46,68 @@ fn h(tag: &[u8]) -> [u8; 32] {
 }
 
 #[test]
+fn signing_scrubs_full_buffers_and_preserves_repeated_signatures() {
+    let mut bytes = bstd::Secret::new([0xff; 64]);
+    let mut limbs = bstd::secret::Secret::new([u64::MAX; 8]);
+    bytes.zeroize_now();
+    limbs.zeroize_now();
+    assert_eq!(bytes.expose(), &[0; 64]);
+    limbs.expose_with(|words| assert_eq!(words, &[0; 8]));
+    let key = Ed25519SigningKey::from_seed([7; 32]);
+    let signature = key.sign_parts(&[b"abc", b"def"]);
+    assert_eq!(key.sign(b"abcdef"), signature);
+    assert_eq!(verify(key.public_key(), b"abcdef", &signature), Ok(()));
+}
+
+#[test]
+fn signing_key_debug_emits_only_the_redaction_marker() {
+    use core::fmt;
+
+    struct Expected(&'static str);
+    impl fmt::Write for Expected {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
+    let key = Ed25519SigningKey::from_seed([0xa5; 32]);
+    let mut expected = Expected("Ed25519SigningKey(<redacted>)");
+    fmt::write(&mut expected, format_args!("{key:?}")).expect("unexpected signing key output");
+    assert!(expected.0.is_empty());
+}
+
+#[test]
+fn signer_equality_covers_both_halves_and_the_key() {
+    let key = Ed25519SigningKey::from_seed([0x31; 32]);
+    let signed = sign_release_payload(b"release", &key);
+    assert_eq!(signed, signed);
+    for index in 0..64 {
+        let mut changed = signed;
+        *changed.signature.get_mut(index).expect("signature byte") ^= 1;
+        assert_ne!(changed, signed);
+    }
+    let mut changed = signed;
+    *changed.signer_pubkey.last_mut().expect("public key byte") ^= 1;
+    assert_ne!(changed, signed);
+}
+
+#[test]
+fn key_comparisons_include_every_byte() {
+    use crate::signing::{ct_eq_32, ct_is_zero_32};
+    let zero = [0; 32];
+    assert!(ct_is_zero_32(&zero));
+    for i in 0..32 {
+        let mut changed = zero;
+        changed[i] = 0x80;
+        assert!(ct_eq_32(&changed, &changed));
+        assert!(!ct_eq_32(&zero, &changed));
+        assert!(!ct_is_zero_32(&changed));
+    }
+    assert!(!ct_eq_32(&zero, &[1; 32]));
+}
+
+#[test]
 fn ed25519_rfc8032_vector_1_sign_and_verify() {
     // RFC 8032 section 7.1 TEST 1 (empty message).
     let seed: [u8; 32] = [
@@ -336,6 +398,12 @@ fn sbom_signed_reachability_cve_audit_and_tamper_rejection() {
 
             let mut packages = Vec::<SbomPackage>::new();
             packages.push(SbomPackage {
+                name: String::from_str("a\n\r\t\"\\"),
+                version: String::from_str("1\0\x1f"),
+                source_digest: h(b"escaped"),
+                license: String::from_str("MIT"),
+            });
+            packages.push(SbomPackage {
                 name: String::from_str("xml_parser"),
                 version: String::from_str("2.1.0"),
                 source_digest: h(b"pkg:xml_parser:2.1.0"),
@@ -449,6 +517,8 @@ fn sbom_signed_reachability_cve_audit_and_tamper_rejection() {
             // 4. CycloneDX JSON emission is deterministic and contains zero timestamps/host paths.
             let cdx = LinearGuard::new(emit_cyclonedx_json(&verified), |s| s.drop_with(cap));
             let cdx_str = cdx.as_str();
+            assert!(cdx_str.contains(r#""purl":"pkg:cargo/a%0A%0D%09%22%5C@1%00%1F""#));
+            assert!(!cdx_str.bytes().any(|b| b < 0x20));
             assert!(cdx_str.contains("\"bomFormat\":\"CycloneDX\""));
             assert!(cdx_str.contains("\"specVersion\":\"1.5\""));
             assert!(cdx_str.contains("\"blaze:sbom_digest_blake3\""));
@@ -561,7 +631,7 @@ fn sbom_canonical_encoding_is_order_independent_and_rejects_cycles() {
                 caller_idx: Some(1),
             });
 
-            let in_a = LinearGuard::new(
+            let mut in_a = LinearGuard::new(
                 BuildSbomInput {
                     binary_name: String::from_str("svc"),
                     target_triple: String::from_str("x86_64-unknown-linux-gnu"),
@@ -591,6 +661,20 @@ fn sbom_canonical_encoding_is_order_independent_and_rejects_cycles() {
                 |v| v.drop_with(cap),
             );
             assert_eq!(bytes_a.as_slice(), bytes_b.as_slice());
+
+            // Self-loop and lasso (0 -> 1 -> 2 -> 1).
+            for callers in [[0, 0, 1], [1, 2, 1]] {
+                for (i, caller) in callers.iter().enumerate() {
+                    in_a.reachable_fns.as_mut_slice()[i].caller_idx = Some(*caller);
+                }
+                match encode_canonical_sbom(&in_a) {
+                    Ok(v) => {
+                        v.drop_with(cap);
+                        panic!("accepted cyclic caller graph");
+                    }
+                    Err(e) => assert_eq!(e, SbomBuildError::CallerCycle { fn_index: 0 }),
+                }
+            }
 
             // Caller cycle is refused at build time.
             let mut cyclic_fns = Vec::<ReachableFn>::new();
@@ -967,6 +1051,28 @@ fn tlog_threshold_2_of_3_passes_and_rejects_underquorum_duplicate_unknown_and_fo
                     ThresholdError::DuplicateAuthorizedKey { pubkey: *k1.public_key() }
                 ),
             }
+        }
+    });
+}
+
+#[test]
+fn tlog_rejects_a_changed_root_after_signing() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let key = Ed25519SigningKey::from_seed([0x73; 32]);
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(1, &[*key.public_key()]).expect("one signer"),
+                |p| p.drop_with(cap),
+            );
+            let root = crate::hash_leaf(b"release");
+            let mut head = LinearGuard::new(sign_tree_head(1, root, &[&key]), |s| s.drop_with(cap));
+            assert!(verify_signed_tree_head(&policy, &head).is_ok());
+            *head.root_hash.last_mut().expect("root byte") ^= 1;
+            assert!(matches!(
+                verify_signed_tree_head(&policy, &head),
+                Err(TlogError::Threshold(ThresholdError::InvalidSignature { .. }))
+            ));
         }
     });
 }
@@ -1872,7 +1978,9 @@ fn hop_chain_verify_latest_hop_with_tlog_passes_and_rejects_tampering() {
                 build_inclusion_proof(&leaf_hashes, 2).expect("build inclusion proof"),
                 |p| p.drop_with(cap),
             );
+            assert_eq!(*bad_inclusion, *inclusion);
             bad_inclusion.hashes.as_mut_slice()[0][0] ^= 0xff;
+            assert_ne!(*bad_inclusion, *inclusion);
             assert!(matches!(
                 verify_latest_hop_with_tlog(&latest, &policy, &sth, &bad_inclusion),
                 Err(HopChainError::TlogFailed(TlogError::RootMismatch { .. }))
@@ -1896,7 +2004,7 @@ fn hop_chain_verify_latest_hop_with_tlog_passes_and_rejects_tampering() {
                 Err(HopChainError::ThresholdFailed {
                     hop_index: 2,
                     error: ThresholdError::InvalidSignature { signer_pubkey, .. },
-                }) if signer_pubkey == *k2.public_key()
+                }) if crate::signing::ct_eq_32(&signer_pubkey, k2.public_key())
             ));
 
             // 5. Historical hop rollback (hop 1 against tree_size 3) fails with NotLatestHop.

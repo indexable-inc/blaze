@@ -1000,7 +1000,7 @@ impl MiniList {
         self.b.drop_with(cx);
     }
     // `#[blaze::consumes]` method modifying `self` in place without moving `self` out
-    // (matches `UnmanagedVecIdx::free_elements_with`).
+    // (matches `cap::VecIdx::free_elements_with`).
     #[blaze::consumes]
     fn free_in_place(mut self, cx: &Ctx) {
         self.a.id = 0;
@@ -1012,7 +1012,7 @@ impl MiniList {
 impl<'a> DropWith<&'a Ctx> for MiniList {
     #[blaze::consumes]
     fn drop_with(self, cx: &'a Ctx) {
-        // Direct call moving `self` without destructuring first (matches `UnmanagedVecIdx::drop_with`).
+        // Direct call moving `self` without destructuring first (matches `cap::VecIdx::drop_with`).
         self.free(cx);
     }
 }

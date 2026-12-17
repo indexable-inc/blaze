@@ -11,10 +11,17 @@ fn line_tokenizers_include_only_existing_lines() {
     let wide_text = format!("{wide_line}\n\n終");
     for text in ["", "\n", "\n\n", "a\n", "a\nb", "é\r\n終", &wide_text] {
         let expected = text.split_inclusive('\n').collect::<std::vec::Vec<_>>();
-        let lines = tokenize::split_lines(text, heap().alloc()).expect("line slices");
+        let grant = heap().alloc();
+        let lines = LinearGuard::new(
+            with alloc = grant { tokenize::split_lines(text) }.expect("line slices"),
+            move |v| v.drop_with(grant),
+        );
         assert_eq!(&lines[..], &expected[..]);
 
-        let tokens = tokenize::split_line_tokens(text, heap().alloc()).expect("line tokens");
+        let tokens = LinearGuard::new(
+            with alloc = grant { tokenize::split_line_tokens(text) }.expect("line tokens"),
+            move |v| v.drop_with(grant),
+        );
         let mut start = 0;
         assert_eq!(tokens.len(), expected.len());
         for (token, line) in tokens.iter().zip(expected) {
@@ -118,7 +125,7 @@ fn draw_text<A: Allocator>(tape: &Tape, label: &'static str, alloc: A) -> OwnStr
     let n = usize::try_from(tape.int_in(0..=14, label)).unwrap_or(0);
     let mut out = OwnString::new_in(alloc);
     for i in 0..n {
-        let pick = usize::try_from(tape.below(LINE_POOL.len() as u64, "line")).unwrap_or(0);
+        let pick = tape.index(LINE_POOL.len(), "line");
         out.push_str(LINE_POOL[pick]);
         if i + 1 < n || tape.coin("trailing newline") {
             out.push('\n');
@@ -476,7 +483,7 @@ fn property_parse_patch_hostile_input_never_panics() {
         let count = usize::try_from(tape.int_in(0..=16, "frags")).unwrap_or(0);
         let mut text = OwnString::new_in(h.alloc());
         for _ in 0..count {
-            let idx = usize::try_from(tape.below(FRAGS.len() as u64, "frag")).unwrap_or(0);
+            let idx = tape.index(FRAGS.len(), "frag");
             text.push_str(FRAGS[idx]);
         }
         let limits = ParsePatchLimits { most_bytes: 512, most_hunks: 4, most_lines: 16 };
@@ -607,4 +614,25 @@ fn value_diff_and_rfc6902_patch_round_trip() {
     assert!(!patch_ops.is_empty());
     let applied = apply_value_patch(&old, patch_ops.as_slice(), h.alloc()).expect("apply");
     assert_eq!(applied, new);
+}
+
+#[test]
+fn patch_list_ranks_follow_shifts_and_discard_replaced_subtrees() {
+    let h = heap();
+    let json = |bytes: &[u8]| crate::json::read_in(bytes, crate::json::Limits::SHIPPED, h.alloc()).expect("json");
+    let path = |name: &str| OwnString::from_str_in(name, h.alloc());
+    let old = json(br#"[{"x":[0,1]},[2],3]"#);
+    let ops = [
+        ValuePatchOp::Remove { path: path("/0/x/0") },
+        ValuePatchOp::Add { path: path("/0"), value: json(b"4") },
+        ValuePatchOp::Add { path: path("/1/x/-"), value: json(b"5") },
+        ValuePatchOp::Remove { path: path("/2/0") },
+        ValuePatchOp::Replace { path: path("/2"), value: json(b"[6,7]") },
+        ValuePatchOp::Remove { path: path("/0") },
+        ValuePatchOp::Add { path: path("/1/1"), value: json(b"8") },
+        ValuePatchOp::Remove { path: path("/2") },
+        ValuePatchOp::Add { path: path("/-"), value: json(b"9") },
+    ];
+    let applied = apply_value_patch(&old, &ops, h.alloc()).expect("apply");
+    assert_eq!(applied, json(br#"[{"x":[1,5]},[6,8,7],9]"#));
 }

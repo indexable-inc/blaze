@@ -29,15 +29,19 @@
 
 #![blaze::sans_io]
 
+use blaze_expand::seen::SeenRoot;
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_manifest::lock::Lock;
+use blaze_manifest::lock::{Lock, LockId};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
-use blaze_unit_graph::{StdIs, UnitGraph, UnitId, UnitKind, implicit};
+use blaze_unit_graph::{StdIs, UnitGraph, UnitId, UnitKind};
 
 use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
 
+use super::macro_crate::MacroCrates;
 use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_edition, toolchain_kind_name, toolchain_unit_hasher, unit_key};
 
 /// The target a proc macro is built for (rule 10).
@@ -89,8 +93,9 @@ pub struct RefusedCrate<'a> {
 #[expect(clippy::too_many_arguments, reason = "the parent's inputs, passed through from `unit_crates`")]
 pub(super) fn add_macro_side<'a>(
     graph: &'a UnitGraph<'_>,
+    macro_crates: &MacroCrates<'_>,
     lock: &'a Lock<'_>,
-    members: &[super::Member<'a>],
+    members: &Map<LockId, SeenRoot<'a>>,
     view: ToolchainView<'a>,
     at_of: &[usize],
     crates: &mut GuardedVec<'a, UnitCrate<'a>>,
@@ -98,10 +103,10 @@ pub(super) fn add_macro_side<'a>(
     refused: &mut GuardedVec<'a, RefusedCrate<'a>>,
     built_for_macro: &mut GuardedVec<'a, usize>,
 ) -> Result<(), UnitsError<'a>> using alloc: Alloc<'a> {
-    let units = &graph.units;
+    let units = graph.units.as_slice();
     let mut macros = guard(Vec::new(), alloc);
     for (at, u) in units.iter().enumerate() {
-        if at_of[at] != usize::MAX && super::macro_crate::is_macro_crate(units, at) && members.iter().any(|m| m.id() == u.package) {
+        if at_of[at] != usize::MAX && macro_crates.is_macro_crate(u) && members.contains_key(&u.package) {
             macros.0.push(at);
         }
     }
@@ -123,7 +128,7 @@ pub(super) fn add_macro_side<'a>(
     // kept and not followed.
     let cfg_base = cfg_base.0.as_slice();
     let mut reached = guard(Vec::from_elem(false, units.len()), alloc);
-    let mut todo = guard(Vec::new(), alloc);
+    let mut todo = guard(Vec::<usize>::new(), alloc);
     for &at in macros.iter() {
         todo.0.extend_from_iter(units[at].deps.iter().map(|d| d.unit.index()));
     }
@@ -153,7 +158,7 @@ pub(super) fn add_macro_side<'a>(
         let name = u.crate_name.as_str();
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
-        let implicit = implicit(u.edition, &u.kind);
+        let implicit = macro_crates.unit_implicit(u);
         let mut deps = GuardedVec::new_in(alloc);
         // A dependency's proc macro stays depless: its records come from the module store.
         if u.kind != UnitKind::ProcMacro {
@@ -186,13 +191,15 @@ pub(super) fn add_macro_side<'a>(
         *build_scripts += usize::from(u.build_script.is_some());
         crates.push(UnitCrate {
             name,
-            origin: Origin::Unit(UnitId(at as u32)),
+            origin: Origin::Unit(UnitId(u32::try_from(at).map_err(|_| UnitsError::DependencyNotKept {
+                krate: name, kind: kind_name(&u.kind), dep: u.name.as_str(), dep_kind: "unit outside the u32 index space", dep_for_host: u.for_host,
+            })?)),
             key: side_key(unit_key(u, lock.package(u.package).source_text.as_str())),
             edition: edition_of(u.edition.syntax),
             implicit,
             root,
             shown_from: base,
-            seen: super::seen_of(members, u.package),
+            seen: members.get(&u.package).copied().unwrap_or(SeenRoot::Package),
             features,
             deps,
             cfg,
@@ -239,7 +246,7 @@ pub(super) fn add_macro_side<'a>(
             }
             deps.push((d.name.as_str(), to));
         }
-        add_side_externs(&mut deps, side, super::macro_crate::unit_implicit(units, at).std);
+        add_side_externs(&mut deps, side, macro_crates.unit_implicit(u).std);
         crates[at_of[at]].deps = deps;
     }
     Ok(())
@@ -309,7 +316,7 @@ fn side_toolchain<'a>(
         }
         keep.0[u] = true;
         if all[u].kind != ToolchainKind::ProcMacro {
-            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| d as usize));
+            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| idx(d)));
         }
     }
     let kept = |row: &UnitRow<'_>| row.kind == ToolchainKind::ProcMacro || (row.kind == ToolchainKind::Lib && !row.for_host);
@@ -329,9 +336,10 @@ fn side_toolchain<'a>(
         }
         let krate = view.krate(row.krate);
         let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
-            .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
+            .map_err(|error| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition, error })?;
         let proc_macro_kind = row.kind == ToolchainKind::ProcMacro;
-        let base = numbered(TOOLCHAIN_PREFIX, u as u32, alloc);
+        let unit = u32::try_from(u).map_err(|_| UnitsError::IndexOverflow { krate: krate.lib, index: u })?;
+        let base = numbered(TOOLCHAIN_PREFIX, unit, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
         let mut root = GuardedString::from_str_in(base.as_str(), alloc);
         if !krate.dir.is_empty() && !row.root.starts_with(krate.dir) {
@@ -342,9 +350,9 @@ fn side_toolchain<'a>(
         let mut deps = GuardedVec::new_in(alloc);
         if !proc_macro_kind {
             for (name, d) in row.deps() {
-                let to = at_of[d as usize];
+                let to = at_of[idx(d)];
                 if to == usize::MAX {
-                    let dep = &all[d as usize];
+                    let dep = &all[idx(d)];
                     return Err(UnitsError::DependencyNotKept {
                         krate: krate.lib,
                         kind: "lib",
@@ -364,7 +372,7 @@ fn side_toolchain<'a>(
         let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
         out.push(UnitCrate {
             name: krate.lib,
-            origin: Origin::Toolchain { unit: u as u32, krate: row.krate },
+            origin: Origin::Toolchain { unit, krate: row.krate },
             key: side_key(CrateItemKey(key.finish())),
             edition,
             implicit,

@@ -191,15 +191,17 @@ fn defer_runs_in_lifo_order_on_break_from_labeled_block() {
     let d3 = defer_push_digit(&mut b, log, 3);
     let write_4 = push_digit_stmt(&mut b, log, 4);
     let brk = b.e(Expr::Break { value: None, target: labeled });
-    let start = b.stmt_lists.0.len() as u32;
+    let Ok(start) = u32::try_from(b.stmt_lists.0.len()) else { panic!("fixture fits u32") };
     for s in [d2, d3, write_4, Stmt::Expr { expr: brk, semi: true }] {
-        let id = blaze_typeck::StmtId(b.stmts.0.len() as u32);
+        let Ok(index) = u32::try_from(b.stmts.0.len()) else { panic!("fixture fits u32") };
+        let id = blaze_typeck::StmtId(index);
         with alloc = blaze_own::testing::heap().alloc() {
             b.stmts.0.push(s);
             b.stmt_lists.0.push(id);
         }
     }
-    let stmts = blaze_typeck::List { start, len: b.stmt_lists.0.len() as u32 - start };
+    let Ok(end) = u32::try_from(b.stmt_lists.0.len()) else { panic!("fixture fits u32") };
+    let stmts = blaze_typeck::List { start, len: end - start };
     b.set(labeled, Expr::Block { stmts, tail: None, scope: blaze_typeck::ScopeId(0) });
 
     let write_5 = push_digit_stmt(&mut b, log, 5);
@@ -400,10 +402,7 @@ impl LayoutFacts for DoAdts<'_> {
 
     fn normalize(&self, trait_: ItemKey, name: Name, _: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
         if trait_ == self.w.request_tr && name == Name::of("Answer") {
-            return ground
-                .intern(PNode::Uint(UintTy::U64))
-                .map(crate::NormStep::Reduced)
-                .map_err(|_| BuildError::Malformed { what: "the ground table is full" });
+            return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
         }
         Err(BuildError::Projection { trait_, name })
     }
@@ -477,14 +476,14 @@ fn do_suspension_outside_machine_harness_returns_typed_error() {
     let checked = check_fx(&w.fx, &view);
     assert!(checked.suspends, "`.do` body must mark checked.suspends");
 
-    let sig = w.fx.sig_of(w.workflow).expect("workflow sig");
+    let Some(sig) = w.fx.sig_of(w.workflow) else { panic!("workflow sig") };
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let adts = DoAdts { w: &w, lits: &[] };
-    let err = crate::build(&view, &checked, &sig, &mut subst, &adts, alloc)
-        .err()
-        .expect("plain build without machine harness must reject `.do`");
+    let Err(err) = crate::build(&view, &checked, &sig, &mut subst, &adts, alloc) else {
+        panic!("plain build without machine harness must reject `.do`");
+    };
     match err {
         BuildError::Unsupported { expr, what } => {
             assert_eq!(expr, do_e);
@@ -540,12 +539,14 @@ fn do_suspension_lowers_to_lir_suspend_and_splits_with_zero_pin_proven() {
     let view = b.view(w.workflow, root);
     let checked = check_fx(&w.fx, &view);
     assert!(checked.suspends, "`.do` workflow must set checked.suspends");
-    let sig = w.fx.sig_of(w.workflow).expect("workflow sig");
+    let Some(sig) = w.fx.sig_of(w.workflow) else { panic!("workflow sig") };
     let adts = DoAdts { w: &w, lits: &lits };
 
     // 1. Pre-split LIR contains 2 `Op::Suspend` instructions and passes `blaze_lir::verify_in`.
     let (pre_func, shape) = super::direct_lir::compare_machine(&view, &checked, &sig, &adts, alloc);
-    blaze_lir::verify_in(pre_func.view(), alloc).expect("pre-split `.do` body must verify");
+    if let Err(err) = blaze_lir::verify_in(pre_func.view(), alloc) {
+        panic!("pre-split `.do` body must verify: {err:?}");
+    }
     let suspend_count = (0..pre_func.view().len()).filter(|&i| pre_func.view().op(i) == Op::Suspend).count();
     assert_eq!(suspend_count, 2, "expected 2 Op::Suspend ops in pre-split LIR");
     assert_eq!(shape.state_param, 0);
@@ -563,8 +564,12 @@ fn do_suspension_lowers_to_lir_suspend_and_splits_with_zero_pin_proven() {
         "zero-Pin machine must not pin stack slots in state: {:?}",
         split.layout.fields
     );
-    blaze_lir::verify_in(split.step.view(), alloc).expect("split step function must verify");
-    blaze_lir::verify_in(split.on_cancel.view(), alloc).expect("split on_cancel function must verify");
+    if let Err(err) = blaze_lir::verify_in(split.step.view(), alloc) {
+        panic!("split step function must verify: {err:?}");
+    }
+    if let Err(err) = blaze_lir::verify_in(split.on_cancel.view(), alloc) {
+        panic!("split on_cancel function must verify: {err:?}");
+    }
     let expected_edges = [
         MachineEdge { from_point: None, to_point: None, kind: MachineEdgeKind::Cancel },
         MachineEdge { from_point: None, to_point: Some(0), kind: MachineEdgeKind::Suspend },
@@ -595,7 +600,7 @@ fn do_suspension_with_aggregate_request_kills_temp_slot_for_zero_pin() {
     let view = b.view(w.ask_agg_fn, root);
     let checked = check_fx(&w.fx, &view);
     assert!(checked.suspends);
-    let sig = w.fx.sig_of(w.ask_agg_fn).expect("ask_agg sig");
+    let Some(sig) = w.fx.sig_of(w.ask_agg_fn) else { panic!("ask_agg sig") };
     let adts = DoAdts { w: &w, lits: &[] };
 
     let mut ground = PortableTys::new_in(alloc);
@@ -604,6 +609,10 @@ fn do_suspension_with_aggregate_request_kills_temp_slot_for_zero_pin() {
         .unwrap_or_else(|e| panic!("aggregate `.do` machine split failed: {e}"));
     assert!(split.graph.zero_pin_proven, "aggregate request temporary must be killed before suspend");
     assert_eq!(split.graph.points, 1);
-    blaze_lir::verify_in(split.step.view(), alloc).expect("step must verify");
-    blaze_lir::verify_in(split.on_cancel.view(), alloc).expect("on_cancel must verify");
+    if let Err(err) = blaze_lir::verify_in(split.step.view(), alloc) {
+        panic!("step must verify: {err:?}");
+    }
+    if let Err(err) = blaze_lir::verify_in(split.on_cancel.view(), alloc) {
+        panic!("on_cancel must verify: {err:?}");
+    }
 }

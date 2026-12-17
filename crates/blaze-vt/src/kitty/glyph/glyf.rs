@@ -2,7 +2,7 @@
 //! the part the glyph protocol uses).
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// The 10-byte header every entry starts with (big-endian).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -37,6 +37,14 @@ pub enum GlyfError {
     OutOfMemory,
 }
 
+impl From<AllocFailure> for GlyfError {
+    fn from(failure: AllocFailure) -> Self {
+        match failure {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Self::OutOfMemory,
+        }
+    }
+}
+
 /// A point of a contour, in font units.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Point {
@@ -51,17 +59,9 @@ pub struct Outline<'a> {
 }
 
 #[derive(Debug)]
-pub struct OutlineData {
-    pub contours: Vec<u16>,
-    pub points: Vec<Point>,
-}
-
-impl core::ops::Deref for Outline<'_> {
-    type Target = OutlineData;
-
-    fn deref(&self) -> &OutlineData {
-        &self.storage.0
-    }
+struct OutlineData {
+    contours: Vec<u16>,
+    points: Vec<Point>,
 }
 
 impl core::fmt::Debug for Outline<'_> {
@@ -71,14 +71,25 @@ impl core::fmt::Debug for Outline<'_> {
 }
 
 impl Outline<'_> {
-    /// The points of contour `index`.
+    pub fn points(&self) -> &[Point] {
+        self.storage.0.points.as_slice()
+    }
+
+    pub fn contours(&self) -> &[u16] {
+        self.storage.0.contours.as_slice()
+    }
+
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.storage.0.points.capacity() * core::mem::size_of::<Point>()
+            + self.storage.0.contours.capacity() * core::mem::size_of::<u16>()
+    }
+
+    /// The points of contour `index`, empty for an absent contour.
     pub fn contour(&self, index: usize) -> &[Point] {
-        let start = match index {
-            0 => 0,
-            i => usize::from(self.contours[i - 1]) + 1,
-        };
-        let end = usize::from(self.contours[index]) + 1;
-        &self.points[start..end]
+        let Some(prefix) = self.contours().get(..=index) else { return &[] };
+        let Some((&end, earlier)) = prefix.split_last() else { return &[] };
+        let start = earlier.last().map_or(0, |&prev| usize::from(prev) + 1);
+        self.points().get(start..=usize::from(end)).unwrap_or_default()
     }
 }
 
@@ -135,7 +146,7 @@ impl Reader<'_> {
     }
 
     fn i16(&mut self) -> Result<i16, GlyfError> {
-        Ok(self.u16()? as i16)
+        Ok(i16::from_be_bytes([self.byte()?, self.byte()?]))
     }
 
     fn skip(&mut self, n: usize) -> Result<(), GlyfError> {
@@ -160,7 +171,7 @@ impl<'d> Entry<'d> {
             x_max: r.i16()?,
             y_max: r.i16()?,
         };
-        Ok(Entry { header, data: &data[Header::SIZE..] })
+        Ok(Entry { header, data: data.get(r.pos..).ok_or(GlyfError::EndOfStream)? })
     }
 
     pub fn is_composite(&self) -> bool {
@@ -169,10 +180,9 @@ impl<'d> Entry<'d> {
 
     /// The bytes the entry takes, header included (`size`).
     pub fn size(&self) -> Result<usize, GlyfError> {
-        if self.is_composite() {
+        let Ok(num_contours) = usize::try_from(self.header.number_of_contours) else {
             return Err(GlyfError::CompositeNotSupported);
-        }
-        let num_contours = self.header.number_of_contours as usize;
+        };
         if num_contours == 0 && self.data.len() < 2 {
             return Ok(Header::SIZE);
         }
@@ -214,15 +224,12 @@ impl<'d> Entry<'d> {
 
     /// The outline (`decode`).
     pub fn decode<'a>(&self, alloc: Alloc<'a>) -> Result<Outline<'a>, GlyfError> {
-        with alloc = alloc { self.decode_outline() }
-    }
-
-    fn decode_outline<'a>(&self) -> Result<Outline<'a>, GlyfError> using alloc: Alloc<'a> {
-        if self.is_composite() {
+        // Validate the complete flag and coordinate streams before reserving
+        // storage from attacker-controlled contour and point counts.
+        self.size()?;
+        let Ok(num_contours) = usize::try_from(self.header.number_of_contours) else {
             return Err(GlyfError::CompositeNotSupported);
-        }
-        let oom = |_| GlyfError::OutOfMemory;
-        let num_contours = self.header.number_of_contours as usize;
+        };
         fn release(#[blaze::consumes] (data, alloc): (OutlineData, Alloc<'_>)) {
             data.points.drop_with(alloc);
             data.contours.drop_with(alloc);
@@ -241,7 +248,7 @@ impl<'d> Entry<'d> {
             return Ok(outline);
         }
         let OutlineData { contours, points } = &mut outline.storage.0;
-        contours.try_reserve(num_contours).map_err(oom)?;
+        with alloc = alloc { contours.try_reserve(num_contours)?; };
         let mut prev: i64 = -1;
         for _ in 0..num_contours {
             let index = r.u16()?;
@@ -249,33 +256,34 @@ impl<'d> Entry<'d> {
                 return Err(GlyfError::EndPointsOutOfOrder);
             }
             prev = i64::from(index);
-            contours.try_push(index).map_err(|_| GlyfError::OutOfMemory)?;
+            with alloc = alloc {
+                contours.try_push(index).map_err(|r| r.why)?;
+            };
         }
-        let point_count = usize::from(contours[num_contours - 1]) + 1;
+        let point_count = usize::from(*contours.last().ok_or(GlyfError::EndOfStream)?) + 1;
         if r.u16()? > 0 {
             return Err(GlyfError::InstructionsNotSupported);
         }
         let mut flags = LinearGuard::new(Vec::<Flags>::new(), |v| v.drop_with(alloc));
-        flags.try_reserve(point_count).map_err(oom)?;
+        with alloc = alloc { flags.try_reserve(point_count)?; };
         while flags.len() < point_count {
             let flag = Flags(r.byte()?);
-            flags.push(flag);
-            if flag.has(Flags::REPEAT) {
-                let count = usize::from(r.byte()?);
-                if flags.len() + count > point_count {
-                    return Err(GlyfError::TooManyPoints);
-                }
-                for _ in 0..count {
-                    flags.push(flag);
-                }
+            let repeat = if flag.has(Flags::REPEAT) { usize::from(r.byte()?) } else { 0 };
+            let end = flags.len() + 1 + repeat;
+            if end > point_count {
+                return Err(GlyfError::TooManyPoints);
             }
+            with alloc = alloc { flags.try_resize(end, flag)?; };
         }
-        points.try_reserve(point_count).map_err(oom)?;
+        with alloc = alloc { points.try_reserve(point_count)?; };
         let mut x: i32 = 0;
         for &flag in flags.iter() {
             let dx = delta(&mut r, flag, Flags::X_SHORT, Flags::X_SAME_OR_POSITIVE)?;
             x = x.checked_add(dx).ok_or(GlyfError::CoordinateOverflow)?;
-            points.push(Point { x, y: 0, on_curve: flag.has(Flags::ON_CURVE) });
+            let point = Point { x, y: 0, on_curve: flag.has(Flags::ON_CURVE) };
+            with alloc = alloc {
+                points.try_push(point).map_err(|r| r.why)?;
+            };
         }
         let mut y: i32 = 0;
         for (&flag, point) in flags.iter().zip(points.iter_mut()) {
@@ -355,8 +363,11 @@ mod tests {
         assert!(!entry.is_composite());
         assert_eq!(entry.size(), Ok(data.len()));
         let outline = entry.decode(alloc()).unwrap();
-        assert_eq!(outline.contours.len(), entry.header.number_of_contours as usize);
-        assert_eq!(outline.points.len(), 8);
+        assert_eq!(
+            outline.contours().len(),
+            usize::try_from(entry.header.number_of_contours).expect("simple glyph")
+        );
+        assert_eq!(outline.points().len(), 8);
         // Extra bytes after an entry are allowed: its size is still its own.
         let mut longer = data.clone();
         longer.extend_from_slice(&[0, 0, 0]);
@@ -374,7 +385,7 @@ mod tests {
         let glyph = Entry::new(&b).unwrap();
         let outline = glyph.decode(alloc()).unwrap();
         assert_eq!((glyph.header.x_min, glyph.header.x_max), (100, 900));
-        assert_eq!((outline.contours.len(), outline.points.len()), (1, 3));
+        assert_eq!((outline.contours().len(), outline.points().len()), (1, 3));
         assert_eq!(
             outline.contour(0),
             [pt(500, 900, true), pt(100, 100, true), pt(900, 100, true)]
@@ -390,10 +401,12 @@ mod tests {
         b.extend_from_slice(&[0x01; 4]);
         i16s(&mut b, &[0, 10, 10, 10, 0, 0, 10, 0]);
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
-        assert_eq!(outline.contours.as_slice(), [1, 3]);
-        assert_eq!(outline.points.len(), 4);
-        assert_eq!(outline.contour(0), &outline.points[0..2]);
-        assert_eq!(outline.contour(1), &outline.points[2..4]);
+        assert_eq!(outline.contours(), [1, 3]);
+        assert_eq!(outline.points().len(), 4);
+        assert_eq!(outline.contour(0), &outline.points()[0..2]);
+        assert_eq!(outline.contour(1), &outline.points()[2..4]);
+        assert!(outline.contour(2).is_empty());
+        assert!(outline.contour(usize::MAX).is_empty());
     }
 
     // ghostty glyf.zig:776 "glyf: decode repeat and short vector flags"
@@ -405,7 +418,7 @@ mod tests {
         b.extend_from_slice(&[0x01 | 0x02 | 0x04 | 0x08 | 0x10, 3, 1, 2, 4, 8, 1, 2, 4, 8]);
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
         assert_eq!(
-            outline.points.as_slice(),
+            outline.points(),
             [pt(1, -1, true), pt(3, -3, true), pt(7, -7, true), pt(15, -15, true)]
         );
     }
@@ -418,7 +431,7 @@ mod tests {
         u16s(&mut b, &[1, 0]);
         b.extend_from_slice(&[0x10 | 0x20, 0x01 | 0x02 | 0x04 | 0x10 | 0x20, 7, 9]);
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
-        assert_eq!(outline.points.as_slice(), [pt(0, 0, false), pt(7, 9, true)]);
+        assert_eq!(outline.points(), [pt(0, 0, false), pt(7, 9, true)]);
     }
 
     // ghostty glyf.zig:825 "glyf: decode one-point contour"
@@ -429,7 +442,7 @@ mod tests {
         u16s(&mut b, &[0, 0]);
         b.push(0x01 | 0x10 | 0x20);
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
-        assert_eq!((outline.points.len(), outline.contours.as_slice()), (1, &[0u16][..]));
+        assert_eq!((outline.points().len(), outline.contours()), (1, &[0u16][..]));
         assert_eq!(outline.contour(0)[0], pt(0, 0, true));
     }
 
@@ -446,12 +459,12 @@ mod tests {
             if run == 1 {
                 b.push(flag);
             } else {
-                b.extend_from_slice(&[flag | 0x08, (run - 1) as u8]);
+                b.extend_from_slice(&[flag | 0x08, u8::try_from(run - 1).expect("run at most 256")]);
             }
             remaining -= run;
         }
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
-        assert_eq!((outline.points.len(), outline.contour(0).len()), (65536, 65536));
+        assert_eq!((outline.points().len(), outline.contour(0).len()), (65536, 65536));
     }
 
     // ghostty glyf.zig:879 "glyf: reject glyphs with instructions and composite glyphs"
@@ -515,7 +528,7 @@ mod tests {
         let glyph = Entry::new(&[0; 10]).unwrap();
         assert_eq!(glyph.size(), Ok(Header::SIZE));
         let outline = glyph.decode(alloc()).unwrap();
-        assert_eq!((outline.points.len(), outline.contours.len()), (0, 0));
+        assert_eq!((outline.points().len(), outline.contours().len()), (0, 0));
     }
 
     // ghostty glyf.zig:1014 "glyf: zero-contour glyph can include instruction length"
@@ -524,7 +537,7 @@ mod tests {
         let glyph = Entry::new(&[0; 12]).unwrap();
         assert_eq!(glyph.size(), Ok(Header::SIZE + 2));
         let outline = glyph.decode(alloc()).unwrap();
-        assert_eq!((outline.points.len(), outline.contours.len()), (0, 0));
+        assert_eq!((outline.points().len(), outline.contours().len()), (0, 0));
     }
 
     // ghostty glyf.zig:1033 "glyf: zero-contour glyph rejects instructions"
@@ -546,13 +559,13 @@ mod tests {
         let mut remaining = usize::from(u16::MAX) + 1;
         while remaining > 0 {
             let run = remaining.min(256);
-            b.extend_from_slice(&[0x01 | 0x20 | 0x08, (run - 1) as u8]);
+            b.extend_from_slice(&[0x01 | 0x20 | 0x08, u8::try_from(run - 1).expect("run at most 256")]);
             remaining -= run;
         }
         for _ in 0..65536 {
             b.extend_from_slice(&i16::MIN.to_be_bytes());
         }
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
-        assert_eq!(outline.points[65535].x, i32::MIN);
+        assert_eq!(outline.points()[65535].x, i32::MIN);
     }
 }

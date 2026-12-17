@@ -73,7 +73,7 @@ const PLACE_DOMAIN: &str = "blaze-ladder front2 relative place 1";
 pub const SELF_PREFIX: u64 = u64::MAX;
 
 /// The relative key of the unit's crate itself (a `CrateBucket` fact's key).
-pub const SELF_CRATE: u128 = (SELF_PREFIX as u128) << 64;
+pub const SELF_CRATE: u128 = blaze_own::blaze_int::Cast::<u64, u128>::widen(SELF_PREFIX) << 64;
 /// The relative key of the unit's root module.
 pub const SELF_ROOT: u128 = SELF_CRATE | 1;
 
@@ -93,7 +93,10 @@ pub fn atom_digest(name: &str, value: Option<&str>) -> u64 {
         None => h.part(&[0]),
     };
     let id = h.finish();
-    u64::from_le_bytes([id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7]])
+    u64::from_le_bytes({
+        let [a, b, c, d, e, f, g, h, ..] = id.0;
+        [a, b, c, d, e, f, g, h]
+    })
 }
 
 /// Why an item's cfg reads were not listed: the item is then never shared (its caller files no
@@ -120,7 +123,7 @@ fn close_of(tokens: &[blaze_expand::Token], open: usize) -> Option<usize> {
                     return Some(i);
                 }
             }
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
         }
     }
     None
@@ -133,9 +136,9 @@ pub fn cfg_reads<'a>(text: &str, edition: Edition, cfg: &[(&str, Option<&str>)],
     let stream = lex(text, edition, alloc).map_err(|_| CfgReadError::Lex)?;
     let tokens = stream.tokens();
     let mut out: Covariant<'a, Vec<CfgRead>> = Covariant::new(Vec::new(), alloc);
-    let ident = |i: usize| match tokens.get(i).map(|t| t.kind) {
-        Some(TokenKind::Ident { .. }) => Some(stream.text_of(&tokens[i])),
-        _ => None,
+    let ident = |i: usize| {
+        let token = tokens.get(i)?;
+        matches!(token.kind, TokenKind::Ident { .. }).then(|| stream.text_of(token))
     };
     let open_paren = |i: usize| matches!(tokens.get(i).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)));
     let bang = |i: usize| matches!(tokens.get(i).map(|t| t.kind), Some(TokenKind::Punct { char: '!', .. }));
@@ -159,13 +162,13 @@ pub fn cfg_reads<'a>(text: &str, edition: Edition, cfg: &[(&str, Option<&str>)],
                             end = j;
                             break;
                         }
-                        _ => {}
+                        TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
                     }
                 }
                 Some((i + 2, end))
             }
             Some("cfg_select") if bang(i + 1) => return Err(CfgReadError::Unread { form: "cfg_select!" }),
-            _ => None,
+            Some(_) | None => None,
         };
         if let Some((start, end)) = range {
             let mut atom = |name: &str, value: Option<&str>| -> Result<bool, ()> {
@@ -207,7 +210,7 @@ impl Relative for PrefixSwap {
         if key == self.own_crate {
             return SELF_CRATE;
         }
-        match (key >> 64) as u64 == self.own {
+        match blaze_own::Int::truncate_to::<u64>(key >> 64) == self.own {
             true => (u128::from(SELF_PREFIX) << 64) | (key & u128::from(u64::MAX)),
             false => key,
         }
@@ -228,24 +231,25 @@ impl<'a> ByPlace<'a> {
     /// The places of crate `krate` of `names`.
     pub fn of_names(names: &Names<'_>, krate: usize, alloc: Alloc<'a>) -> ByPlace<'a> {
         let key = names.krate(krate).key;
-        let mut head = [0u8; 16];
-        head.copy_from_slice(&key.0.0[..16]);
-        let own_crate = u128::from_be_bytes(head);
+        let own_crate = u128::from_be_bytes(key.0.fingerprint().0.to_le_bytes());
         let mut rows = Covariant::new(Vec::new(), alloc);
         for (lib, _module, place) in names.items(krate) {
             let At::File(file) = place.at else { continue };
             let Some((text, outline)) = names.outline_at(place.krate, place.at) else { continue };
-            let Some(source) = names.krate(krate).files.get(file as usize) else { continue };
+            let Some(source) = names.krate(krate).files.get(blaze_own::blaze_int::idx(file)) else { continue };
             let chain = blaze_zir::item_chain(outline, outline.item(place.item), text);
             let id = Hasher::new(PLACE_DOMAIN).part(source.path.as_bytes()).id(&chain).finish();
-            let low = u64::from_le_bytes([id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7]]);
+            let low = u64::from_le_bytes({
+                let [a, b, c, d, e, f, g, h, ..] = id.0;
+                [a, b, c, d, e, f, g, h]
+            });
             with alloc = alloc {
                 rows.push((checker_of(lib).0, (u128::from(SELF_PREFIX) << 64) | u128::from(low)));
             }
         }
         rows.sort_unstable();
         dedup_sorted(&mut rows);
-        ByPlace { own: (own_crate >> 64) as u64, own_crate, root: checker_of(names.root(krate)).0, rows }
+        ByPlace { own: blaze_own::Int::truncate_to::<u64>(own_crate >> 64), own_crate, root: checker_of(names.root(krate)).0, rows }
     }
 }
 
@@ -257,11 +261,11 @@ impl Relative for ByPlace<'_> {
         if key == self.root {
             return SELF_ROOT;
         }
-        if (key >> 64) as u64 != self.own {
+        if blaze_own::Int::truncate_to::<u64>(key >> 64) != self.own {
             return key;
         }
         match self.rows.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(at) => self.rows[at].1,
+            Ok(at) => self.rows.as_slice().get(at).map_or(key, |row| row.1),
             // Unmapped: absolute, so never equal to another unit's (module docs).
             Err(_) => key,
         }
@@ -327,7 +331,7 @@ fn moved<'v, V>(filed: &SharedReads<'_>, today: &SharedReads<'_>, replay: &mut i
     }
     for r in filed.facts.iter() {
         let same = match today.facts.binary_search_by(|t| t.fact.cmp(&r.fact)) {
-            Ok(at) => today.facts[at].answer == r.answer,
+            Ok(at) => today.facts.as_slice().get(at).is_some_and(|fact| fact.answer == r.answer),
             Err(_) => replay(r),
         };
         if !same {
@@ -370,7 +374,7 @@ impl<'a, V> SharedRecords<'a, V> {
     pub fn look_with(&self, key: ContentId, today: &SharedReads<'_>, mut replay: impl FnMut(&Read) -> bool) -> Look<'_, V> {
         let start = self.rows.partition_point(|(k, _, _)| k.0 < key.0);
         let mut first: Option<Look<'_, V>> = None;
-        for (k, reads, value) in self.rows[start..].iter() {
+        for (k, reads, value) in self.rows.iter().skip(start) {
             if k.0 != key.0 {
                 break;
             }

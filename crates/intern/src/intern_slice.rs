@@ -26,8 +26,14 @@ use crate::{
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct HeaderSlice<H, S: ?Sized> {
-    pub header: H,
+    header: H,
     pub slice: S,
+}
+
+impl<H, S: ?Sized> HeaderSlice<H, S> {
+    pub fn header(&self) -> &H {
+        &self.header
+    }
 }
 
 /// A header with the length of the slice after it.
@@ -35,7 +41,7 @@ pub struct HeaderSlice<H, S: ?Sized> {
 #[repr(C)]
 pub struct HeaderWithLength<H> {
     pub header: H,
-    pub length: usize,
+    pub(crate) length: usize,
 }
 
 type Pointee<T> =
@@ -56,7 +62,15 @@ impl<T: SliceInternable> InternedSlice<T> {
         header: T::Header,
         slice: &[T::SliceType],
     ) -> InternedSliceRef<'a, T> {
-        let storage = T::storage();
+        Self::new_in(T::storage(), header, slice)
+    }
+
+    #[inline]
+    fn new_in<'a>(
+        storage: &InternSliceStorage<T>,
+        header: T::Header,
+        slice: &[T::SliceType],
+    ) -> InternedSliceRef<'a, T> {
         let hash = storage.key.get().hash_one(&(&header, slice));
         let ptr = storage.get().intern(hash, header, slice);
         InternedSliceRef { ptr, _marker: PhantomData }
@@ -193,10 +207,12 @@ pub struct InternSliceStorage<T: SliceInternable> {
     key: LazyKey,
 }
 
-#[allow(
-    clippy::new_without_default,
-    reason = "this a const fn, so it can't be default yet. See <https://github.com/rust-lang/rust/issues/63065>"
-)]
+impl<T: SliceInternable> Default for InternSliceStorage<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: SliceInternable> InternSliceStorage<T> {
     pub const fn new() -> Self {
         Self { store: OnceLock::new(), key: LazyKey::new() }
@@ -216,16 +232,19 @@ pub trait SliceInternable: Sized + 'static {
 }
 
 /// Implements `SliceInternable` for a given list of types, making them usable with `InternedSlice`.
+/// Tags default to public. Use `pub(crate) Tag` for a tag in a private module.
 /// `gc;` is accepted and means the same: every interned slice lives for the process.
 #[macro_export]
 #[doc(hidden)]
 macro_rules! _impl_slice_internable {
-    ( gc; $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        $crate::_impl_slice_internable!($tag, $h, $t);
+    ( gc; $($args:tt)+ ) => {
+        $crate::_impl_slice_internable!($($args)+);
     };
     ( $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        #[allow(unreachable_pub)]
-        pub struct $tag;
+        $crate::_impl_slice_internable!(pub $tag, $h, $t);
+    };
+    ( $vis:vis $tag:ident, $h:ty, $t:ty $(,)? ) => {
+        $vis struct $tag;
         impl $crate::SliceInternable for $tag {
             type Header = $h;
             type SliceType = $t;
@@ -243,7 +262,7 @@ pub use crate::_impl_slice_internable as impl_slice_internable;
 mod tests {
     use super::*;
 
-    crate::impl_slice_internable!(gc; Numbers, String, u32);
+    crate::impl_slice_internable!(gc; pub(crate) Numbers, String, u32);
     type NumbersSlice = InternedSlice<Numbers>;
 
     const _: () = assert!(size_of::<InternedSlice<Numbers>>() == size_of::<usize>());
@@ -272,22 +291,43 @@ mod tests {
         assert_eq!(longer_life, d);
     }
 
-    crate::impl_slice_internable!(Wide, u8, u128);
+    crate::impl_slice_internable!(pub(crate) Wide, u8, u128);
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn colliding_overaligned_zst_slices_keep_length_and_identity() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(align(4096))]
+        struct Item;
+
+        let store = Slices::<u8, Item>::new();
+        let empty = store.intern(7, 1, &[]);
+        let three = store.intern(7, 1, &[Item; 3]);
+        let other = store.intern(7, 2, &[Item; 3]);
+        assert!(three != empty && three != other);
+        assert!(three == store.intern(7, 1, &[Item; 3]));
+        assert!(empty.get().slice.is_empty());
+        assert_eq!(three.get().slice.len(), 3);
+        for handle in [empty, three, other] {
+            assert_eq!(handle.get().slice.as_ptr().addr() % align_of::<Item>(), 0);
+        }
+        assert_eq!(store.len(), 3);
+    }
 
     /// A header smaller than the slice's alignment: the elements are still aligned.
     #[test]
     fn slices_are_aligned() {
-        for len in 0..64u128 {
-            let slice: Vec<u128> = (0..len).collect();
-            let interned = InternedSlice::<Wide>::from_header_and_slice(len as u8, &slice);
-            assert_eq!(interned.slice.as_ptr().addr() % align_of::<u128>(), 0);
-            assert_eq!(interned.slice, slice[..]);
-            assert_eq!(interned.header.header, len as u8);
+        for len in 0..64u8 {
+            let slice: Vec<u128> = (0..u128::from(len)).collect();
+            let interned = InternedSlice::<Wide>::from_header_and_slice(len, &slice);
+            assert_eq!(interned.get().slice.as_ptr().addr() % align_of::<u128>(), 0);
+            assert_eq!(interned.get().slice, slice[..]);
+            assert_eq!(interned.get().header().header, len);
         }
     }
 
     #[cfg(not(blaze_check))]
-    crate::impl_slice_internable!(Racing, (), u64);
+    crate::impl_slice_internable!(pub(crate) Racing, (), u64);
 
     /// Threads interning overlapping new slices in different orders get pointer-equal handles.
     #[cfg(not(blaze_check))]
@@ -317,8 +357,8 @@ mod tests {
         assert_eq!(<Racing as SliceInternable>::storage().get().len(), distinct.len());
         for (worker, handles) in seen.iter().enumerate() {
             for (i, handle) in handles.iter().enumerate() {
-                let n = (i as u64 + worker as u64 * 331) % VALUES;
-                assert_eq!(handle.slice, slice(n)[..]);
+                let n = (u64::try_from(i).unwrap() + u64::try_from(worker).unwrap() * 331) % VALUES;
+                assert_eq!(handle.as_ref().get().slice, slice(n)[..]);
                 assert_eq!(
                     handle.as_ref(),
                     InternedSlice::<Racing>::from_header_and_slice((), &slice(n))
@@ -328,7 +368,7 @@ mod tests {
     }
 
     #[cfg(not(blaze_check))]
-    crate::impl_slice_internable!(Kept, String, u16);
+    crate::impl_slice_internable!(pub(crate) Kept, String, u16);
 
     /// Enough slices to fill many chunks of every shard: the first still read their contents.
     #[cfg(not(blaze_check))]
@@ -341,11 +381,15 @@ mod tests {
             })
             .collect();
         for n in 0..100_000u32 {
-            InternedSlice::<Kept>::from_header_and_slice(format!("later {n}"), &[n as u16; 5]);
+            let [lo, hi, ..] = n.to_le_bytes();
+            let _ = InternedSlice::<Kept>::from_header_and_slice(
+                format!("later {n}"),
+                &[u16::from_le_bytes([lo, hi]); 5],
+            );
         }
         for (n, handle) in (0..256u16).zip(&early) {
-            assert_eq!(handle.header.header, format!("early {n}"));
-            assert_eq!(handle.slice, [n, n + 1]);
+            assert_eq!(handle.as_ref().get().header().header, format!("early {n}"));
+            assert_eq!(handle.as_ref().get().slice, [n, n + 1]);
             assert_eq!(
                 handle.as_ref(),
                 InternedSlice::<Kept>::from_header_and_slice(format!("early {n}"), &[n, n + 1])
@@ -359,17 +403,10 @@ mod tests {
 /// kept is the first intern's of each value, every other header is dropped once, equal slices
 /// get one handle, and a handle reads its header, length and items whole.
 #[cfg(all(test, blaze_check))]
-#[allow(
-    unsafe_code,
-    reason = "each execution's storage is reached through a pointer the test sets and clears"
-)]
 mod model {
-    use std::{
-        ptr,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed},
-        },
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
     };
 
     use blaze_check::{
@@ -389,7 +426,7 @@ mod model {
     impl Counted {
         fn new(value: u64) -> (Counted, Arc<AtomicBool>) {
             let dropped = Arc::new(AtomicBool::new(false));
-            (Counted { value, dropped: dropped.clone() }, dropped)
+            (Counted { value, dropped: Arc::clone(&dropped) }, dropped)
         }
     }
 
@@ -415,19 +452,13 @@ mod model {
 
     struct Modeled;
 
-    /// This execution's storage. A `static` one would keep the store the first execution made,
-    /// whose atomics each later execution starts again from null while its values stay.
-    static CURRENT: AtomicPtr<InternSliceStorage<Modeled>> = AtomicPtr::new(ptr::null_mut());
-
     impl SliceInternable for Modeled {
         type Header = Counted;
         type SliceType = u64;
 
         fn storage() -> &'static InternSliceStorage<Modeled> {
-            // SAFETY: `model_first_slices_race` points `CURRENT` at a storage it frees only after
-            // joining every thread that interns, and clears it first. The model's threads are
-            // coroutines on its one OS thread, so this `Relaxed` load sees that store.
-            unsafe { CURRENT.load(Relaxed).as_ref() }.expect("a model's storage")
+            static STORAGE: InternSliceStorage<Modeled> = InternSliceStorage::new();
+            &STORAGE
         }
     }
 
@@ -453,16 +484,20 @@ mod model {
         }
     }
 
-    fn intern(history: &History<Set>, value: u64) -> InternedSlice<Modeled> {
+    fn intern(
+        storage: &InternSliceStorage<Modeled>,
+        history: &History<Set>,
+        value: u64,
+    ) -> InternedSlice<Modeled> {
         let mut handle = None;
         history.record(value, |&value| {
             let (header, dropped) = Counted::new(value);
             let items = items(value);
-            let interned = InternedSlice::<Modeled>::from_header_and_slice(header, &items);
+            let interned = InternedSlice::<Modeled>::new_in(storage, header, &items);
             assert!(
-                interned.header.header.value == value
-                    && interned.header.length == items.len()
-                    && interned.slice == items[..],
+                interned.get().header().header.value == value
+                    && interned.get().header().length == items.len()
+                    && interned.get().slice == items[..],
                 "a handle reads its header, length and items whole"
             );
             handle = Some(interned.to_owned());
@@ -474,22 +509,22 @@ mod model {
     #[test]
     fn model_first_slices_race() {
         blaze_check::model(|| {
-            let storage = Box::new(InternSliceStorage::<Modeled>::new());
-            CURRENT.store(ptr::from_ref(&*storage).cast_mut(), Relaxed);
+            // Each execution needs fresh atomics. Both coroutines own the storage
+            // even if one unwinds while the other is suspended inside an intern.
+            let storage = Arc::new(InternSliceStorage::<Modeled>::new());
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let history = history.clone();
-                thread::spawn(move || [1, 2].map(|value| intern(&history, value)))
+                let history = Arc::clone(&history);
+                let storage = Arc::clone(&storage);
+                thread::spawn(move || [1, 2].map(|value| intern(&storage, &history, value)))
             };
-            let two = intern(&history, 2);
-            let one = intern(&history, 1);
+            let two = intern(&storage, &history, 2);
+            let one = intern(&storage, &history, 1);
             let [one_there, two_there] = other.join().unwrap();
             history.check(Set::default());
             assert!(one == one_there && two == two_there, "equal slices, one handle");
             assert!(one != two, "two slices, two handles");
             assert_eq!(storage.get().len(), 2, "one store, made once");
-            CURRENT.store(ptr::null_mut(), Relaxed);
-            drop(storage);
         });
     }
 }

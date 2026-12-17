@@ -91,7 +91,7 @@ impl ConstSelectRefused {
             (SelectWhy::NoImpl, None) | (SelectWhy::Solver(tc::ResolveError::NotGround { .. }), None) => {
                 ConstFail::TraitConstNoSelf { item: self.constant, constant: self.constant }
             }
-            _ => ConstFail::SelectConst { refused: self },
+            (SelectWhy::Solver(_) | SelectWhy::NoLibraryTrait, _) => ConstFail::SelectConst { refused: self },
         }
     }
 }
@@ -198,7 +198,7 @@ pub(super) fn select_made<'n, S: NamesSource<'n>>(
                 return Err(ConstFail::Check { item: constant, error: CheckFail::Gap { owner: constant, gaps } });
             }
             Selection::Asked { fills, .. } => {
-                made += fills.len() as u64;
+                made = made.saturating_add(u64::try_from(fills.len()).unwrap_or(u64::MAX));
                 make_all(r, fills, constant).map_err(|error| ConstFail::Check { item: constant, error })?
             }
         }

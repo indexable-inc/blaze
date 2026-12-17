@@ -5,7 +5,7 @@
 /// Runloop wait timeout for the custom macOS event loop.
 /// Hidden, minimized, or occluded windows never spin at `0.0` even while `dirty` is set, because
 /// painting is skipped until the window is shown again (`0.0` while hidden caused a 100%-CPU spin).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 const fn event_poll_timeout_secs(dirty: bool, is_not_shown: bool) -> f64 {
     if is_not_shown {
         0.1
@@ -16,9 +16,66 @@ const fn event_poll_timeout_secs(dirty: bool, is_not_shown: bool) -> f64 {
     }
 }
 
+/// Yield to AppKit even when a descendant keeps writing after the child exits.
+/// The caller drains any remaining output once the child has been reaped.
+#[cfg(any(target_os = "macos", test))]
+fn poll_pty_frame(mut read_chunk: impl FnMut() -> bool, wait: impl FnOnce() -> Option<i32>) -> Option<i32> {
+    for _ in 0..16 {
+        if !read_chunk() {
+            break;
+        }
+    }
+    // Closing the slave can precede exit. Only waitpid knows the result.
+    wait()
+}
+
+/// EngineState accepts text only. Never panic on an unrelated binary variable,
+/// merge two lossy names or include environment contents in a diagnostic.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn text_environment(
+    entries: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    entries.filter_map(|(key, value)| {
+        match (key.into_string(), value.into_string()) {
+            (Ok(k), Ok(v)) => Some((k, v)),
+            (Err(_), _) | (Ok(_), Err(_)) => {
+                eprintln!("blaze-shell: skipped a non-UTF-8 environment entry");
+                None
+            }
+        }
+    }).collect()
+}
+
 #[cfg(test)]
 mod event_loop_tests {
     use super::event_poll_timeout_secs;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn binary_environment_entry_does_not_lose_valid_siblings() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let entries = vec![
+            ("BAD".into(), OsString::from_vec(vec![255])),
+            ("OK".into(), "二".into()),
+        ];
+        assert_eq!(super::text_environment(entries.into_iter()), vec![("OK".to_owned(), "二".to_owned())]);
+    }
+
+    #[test]
+    fn busy_pty_yields_and_eof_waits_for_status() {
+        let mut chunks = 0;
+        let busy = super::poll_pty_frame(|| {
+            chunks += 1;
+            assert!(chunks <= 16);
+            true
+        }, || None);
+        assert_eq!(busy, None);
+        assert_eq!(chunks, 16);
+        assert_eq!(super::poll_pty_frame(|| true, || Some(17)), Some(17));
+        assert_eq!(super::poll_pty_frame(|| false, || None), None);
+        assert_eq!(super::poll_pty_frame(|| false, || Some(23)), Some(23));
+    }
 
     #[test]
     fn dirty_hidden_window_does_not_busy_spin() {
@@ -31,27 +88,37 @@ mod event_loop_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("api") {
-        std::process::exit(blaze_shell::term_server::run_cli_api(&args[2..]));
-    }
-    macos_app::run();
+    eprintln!("blaze-shell requires Linux or macOS for POSIX process and socket support");
+    std::process::exit(1);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("api") {
-        std::process::exit(blaze_shell::term_server::run_cli_api(&args[2..]));
+    let mut args = Vec::new();
+    for arg in std::env::args_os() {
+        let Ok(text) = arg.into_string() else {
+            eprintln!("blaze-shell: command-line arguments must be UTF-8");
+            std::process::exit(2);
+        };
+        args.push(text);
     }
-    headless_repl();
+    if args.get(1).map(String::as_str) == Some("api") {
+        std::process::exit(blaze_shell::term_server::run_cli_api(args.get(2..).unwrap_or_default()));
+    }
+    #[cfg(target_os = "macos")]
+    macos_app::run(args);
+    #[cfg(target_os = "linux")]
+    if let Err(error) = headless_repl() {
+        eprintln!("blaze-shell: command stream: {error}");
+        std::process::exit(1);
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn headless_repl() {
-    use std::io::{self, BufRead, Write};
+#[cfg(target_os = "linux")]
+fn headless_repl() -> std::io::Result<()> {
+    use std::io::{self, BufRead, Read, Write};
 
     use blaze_own::Heap;
     use blaze_sh::{EngineState, Value};
@@ -61,7 +128,7 @@ fn headless_repl() {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned());
-    let env_owned: Vec<(String, String)> = std::env::vars().collect();
+    let env_owned = text_environment(std::env::vars_os());
     let env_refs: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -73,14 +140,41 @@ fn headless_repl() {
     );
 
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(src) = line else { break };
+    let mut stdout = Some(io::stdout());
+    let mut input = stdin.lock();
+    // Match the lexer budget, allowing a trailing CRLF. Never execute a partial line.
+    const MAX_LINE: u32 = 8 << 20;
+    let read_limit = u64::from(MAX_LINE + 2);
+    let mut bytes = Vec::new();
+    loop {
+        // Keep incomplete cells together under the same byte limit as the editor.
+        let used = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let remaining = read_limit.saturating_sub(used);
+        if input.by_ref().take(remaining).read_until(b'\n', &mut bytes)? == 0 {
+            if bytes.is_empty() {
+                break;
+            }
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete shell command"));
+        }
+        let line = bytes.strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        // At the editor limit is_incomplete stops scanning. Even the first
+        // line could open a cell whose remaining lines must never run as shell.
+        if line.len() >= usize::try_from(MAX_LINE).unwrap_or(usize::MAX) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shell command reached byte limit"));
+        }
+        let src = std::str::from_utf8(line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let trimmed = src.trim();
+        if blaze_sh::is_incomplete(src) {
+            continue;
+        }
         if trimmed == "exit" || trimmed == "quit" {
             break;
         }
         if trimmed.is_empty() {
+            bytes.clear();
             continue;
         }
         let res = run_command_line(
@@ -88,17 +182,31 @@ fn headless_repl() {
             state.fork(),
             RunOpts { allow_interactive_pty: false, watch: None, capture_deadline },
         );
-        for l in &res.streamed_lines {
-            let _ = writeln!(stdout, "{l}");
+        bytes.clear();
+        if let Some(out) = stdout.as_mut() {
+            let result = (|| -> io::Result<()> {
+                for line in &res.streamed_lines {
+                    writeln!(out, "{line}")?;
+                }
+                if !matches!(res.outcome.value, Value::Nothing) {
+                    let mut s = String::new();
+                    res.outcome.value.format_cell(&mut s).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("cannot format shell result: {error}"))
+                    })?;
+                    writeln!(out, "{s}")?;
+                }
+                out.flush()
+            })();
+            if let Err(error) = result {
+                if error.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(error);
+                }
+                stdout = None;
+            }
         }
-        if !matches!(res.outcome.value, Value::Nothing) {
-            let mut s = String::new();
-            let _ = res.outcome.value.format_cell(&mut s);
-            let _ = writeln!(stdout, "{s}");
-        }
-        let _ = stdout.flush();
         state = res.outcome.state;
     }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -141,7 +249,8 @@ mod macos_app {
         AgentHub, AgentHubAction, AgentRecord, AgentStatus, layout_agent_hub_pane,
     };
     use blaze_shell::blocks::{BlockBody, BlockId, BlockStore};
-    use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction};
+    use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction, shell_literal};
+    use blaze_shell::finite_f32 as ui_coord;
     use blaze_shell::font::{FontBook, Metrics};
     use blaze_shell::host::{
         ExternalEnd, InteractiveSpawn, RunOpts, RunWatch, RustCellMeta, run_command_line,
@@ -160,7 +269,7 @@ mod macos_app {
     use blaze_shell::svg_icons::IconAtlas;
     use blaze_shell::theme;
     use blaze_shell::tiling::{
-        CloseOutcome, FocusDir, PaneId, SplitAxis, SplitHandle, TileLayout, TileManager,
+        CloseOutcome, FocusDir, PaneId, SplitAxis, SplitHandle, TabId, TileLayout, TileManager,
     };
     use blaze_shell::view::{
         ActiveDrag, ActivePopover, CursorTrail, DragPayload, HitAction, HitRect, HoverKind,
@@ -219,7 +328,7 @@ mod macos_app {
         sidebar: bool,
     }
 
-    fn parse_cli() -> CliOpts {
+    fn parse_cli(args: Vec<String>) -> CliOpts {
         let mut sidebar = false;
         let mut demo = false;
         let mut demo_popup = false;
@@ -230,7 +339,7 @@ mod macos_app {
         let mut cwd = None;
         let mut cmd = None;
         let mut screenshot = None;
-        let mut args = std::env::args().skip(1);
+        let mut args = args.into_iter().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--demo" => demo = true,
@@ -285,16 +394,99 @@ mod macos_app {
         }
     }
 
+    // Create the waiter first so a failed thread launch never strands a child.
+    fn launch_detached(mut command: std::process::Command) {
+        if let Err(error) = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = blaze_shell::run_to_exit(&mut command) {
+                eprintln!("blaze-shell: failed to run {:?}: {error}", command.get_program());
+            }
+        }) {
+            eprintln!("blaze-shell: cannot start process waiter: {error}");
+        }
+    }
+
+    // Only intercept one complete literal call. Leave expansions, redirects and
+    // compound statements to the shell instead of reinterpreting their source.
+    fn native_words(line: &str, head: &str) -> Option<Vec<String>> {
+        use blaze_sh::ast::{CallArg, ExprKind, Stmt};
+
+        let Ok(block) = blaze_sh::parse(line, Alloc::global()) else { return None };
+        let [Stmt::Expr(expr)] = block.stmts.as_slice() else { return None };
+        let ExprKind::Call(call) = &expr.kind else { return None };
+        if call.forced_external || call.head.as_ref() != head {
+            return None;
+        }
+        let mut words = Vec::new();
+        for arg in &call.args {
+            match arg {
+                CallArg::Positional(value) => {
+                    let ExprKind::String(text) = &value.kind else { return None };
+                    let raw = value.span.slice(line);
+                    if text.contains('\0')
+                        || (raw == text.as_ref() && raw.contains(['<', '>', '&', '$', '`']))
+                    {
+                        return None;
+                    }
+                    words.push(text.as_ref().to_owned());
+                }
+                CallArg::Flag { name, short, value: None, .. }
+                    if matches!(head, "top" | "btop" | "htop" | "sysmon")
+                        || (head == "agent" && words.is_empty() && !*short && name.as_ref() == "host") =>
+                {
+                    words.push(format!("{}{}", if *short { "-" } else { "--" }, name.as_ref()));
+                }
+                CallArg::Flag { .. } => return None,
+            }
+        }
+        Some(words)
+    }
+
+    fn local_path_literal(path: &str) -> String {
+        if path.starts_with('-') || (!path.starts_with('/') && path.contains(':')) {
+            shell_literal(&format!("./{path}"))
+        } else {
+            shell_literal(path)
+        }
+    }
+
+    fn ssh_destination(host: &str) -> bool {
+        !host.is_empty() && !host.starts_with('-')
+            && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
+    }
+
+    fn remote_cd(path: &str) -> String {
+        let (prefix, literal) = if path == "~" || path.starts_with("~/") {
+            ("\"$HOME\"", path.strip_prefix('~').unwrap_or(path))
+        } else if path.starts_with('-') {
+            ("./", path)
+        } else {
+            ("", path)
+        };
+        let escaped = literal.replace('\'', "'\\''");
+        format!("cd {prefix}'{escaped}' && exec \"${{SHELL:-/bin/sh}}\" -l")
+    }
+
+    #[test]
+    fn native_directory_jumps_keep_paths_literal() {
+        let path = "srv:~/a'b; $(pwd)";
+        let line = format!("cd {}", shell_literal(path));
+        assert_eq!(native_words(&line, "cd"), Some(vec![path.to_owned()]));
+        assert!(native_words("cd srv:dir; ls", "cd").is_none());
+        assert!(native_words("cd srv:dir>file", "cd").is_none());
+        assert!(!ssh_destination("-oProxyCommand=bad"));
+        assert!(remote_cd("~/a'b").starts_with("cd \"$HOME\"'/a'\\''b' && "));
+    }
+
     /// Spawn a fresh native macOS `blaze-shell` window inheriting `cwd` (`Cmd+N`).
     fn spawn_new_window(cwd: &str) {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg("--cwd")
+            let mut command = std::process::Command::new(exe);
+            command.arg("--cwd")
                 .arg(cwd)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+                .stderr(std::process::Stdio::null());
+            launch_detached(command);
         }
     }
 
@@ -323,7 +515,6 @@ mod macos_app {
             return;
         }
         *cur = Some(next);
-        #[allow(deprecated)]
         let cursor = match next {
             CursorKind::Arrow => NSCursor::arrowCursor(),
             CursorKind::Pointer => NSCursor::pointingHandCursor(),
@@ -335,7 +526,6 @@ mod macos_app {
         cursor.set();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn cursor_for_point(
         scene: &Scene,
         handles: &[SplitHandle],
@@ -375,7 +565,30 @@ mod macos_app {
                     CursorKind::ResizeEW
                 }
                 HitAction::FocusInlinePty(_) => CursorKind::IBeam,
-                _ => CursorKind::Pointer,
+                HitAction::ForkBlock(_) | HitAction::ToggleFold(_) | HitAction::ToggleTableView(_)
+                | HitAction::ToggleHiddenCols(_) | HitAction::TogglePtyFullscreen
+                | HitAction::FindToggleCase | HitAction::FindNext | HitAction::FindPrev
+                | HitAction::FindClose | HitAction::SysMonToggleTree(_)
+                | HitAction::SysMonToggleCumulative(_) | HitAction::SysMonRequestKill(_)
+                | HitAction::SysMonTogglePause(_) | HitAction::SysMonSort { .. }
+                | HitAction::SysMonSelectRow { .. } | HitAction::SysMonToggleCollapse { .. }
+                | HitAction::SysMonClose(_) | HitAction::FocusPaneBlock { .. }
+                | HitAction::InspectProcessPid(_) | HitAction::KillProcessPid(_)
+                | HitAction::SortTableColumn { .. } | HitAction::ToggleExpandCell { .. }
+                | HitAction::SelectCompletion(_) | HitAction::SelectHistory(_)
+                | HitAction::SelectPalette(_) | HitAction::CycleHistoryScope | HitAction::OpenBranchPicker
+                | HitAction::SwitchGitBranch(_) | HitAction::ChangeDir(_) | HitAction::InsertToken(_)
+                | HitAction::InsertLiveHint { .. } | HitAction::RunCommand(_) | HitAction::OpenLink { .. }
+                | HitAction::CopyText(_)
+                | HitAction::SwitchBranch(_) | HitAction::ForkActiveBranch
+                | HitAction::ResetZoom | HitAction::SwitchTab(_) | HitAction::SwitchTabBranch { .. }
+                | HitAction::ToggleSidebar | HitAction::NewTab | HitAction::CloseTab(_)
+                | HitAction::SplitPane(_) | HitAction::NewWindow | HitAction::FocusPane(_)
+                | HitAction::ClosePane(_) | HitAction::ToggleZoomPane(_) | HitAction::SelectAgent(_)
+                | HitAction::AgentToggleOffline | HitAction::AgentReprobeServers
+                | HitAction::AgentAttachSelected | HitAction::AgentNewTaskSelected
+                | HitAction::AgentRequestKill | HitAction::AgentConfirmKill { .. }
+                | HitAction::AgentCancelKill => CursorKind::Pointer,
             };
         }
         if scene.composer_rect.contains(x, y) {
@@ -390,7 +603,7 @@ mod macos_app {
                     && y >= r.y - 1.0
                     && y <= r.y + 18.0
                     && x >= r.x
-                    && x <= r.x + r.text.chars().count() as f32 * 9.0
+                    && x <= r.x + ui_coord(f64::from(u32::try_from(r.text.chars().count()).unwrap_or(u32::MAX))) * 9.0
             })
         {
             return CursorKind::IBeam;
@@ -398,13 +611,48 @@ mod macos_app {
         CursorKind::Arrow
     }
 
-    struct ActivePty {
+    struct ActivePty<T = Pty> {
         block_id: BlockId,
-        pty: Pty,
+        pty: T,
         started: Instant,
+        agent: Option<AgentRecord>,
     }
 
-    /// Lossless `Send` mirror of `blaze_sh::Value` so background command threads can return
+    impl<T> ActivePty<T> {
+        fn managed_agents(active: &Option<Self>) -> &[AgentRecord] {
+            match active {
+                Some(ap) => ap.agent.as_slice(),
+                None => &[],
+            }
+        }
+
+        fn require_vacant(active: &Option<Self>) -> Result<(), String> {
+            match active {
+                Some(ap) => Err(format!("terminal block {} is still running", ap.block_id.0)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn managed_agent_follows_its_pty_and_prevents_replacement_until_exit() {
+        let mut source = Some(ActivePty {
+            block_id: BlockId(1),
+            pty: (),
+            started: Instant::now(),
+            agent: Some(AgentRecord { pid: Some(42), ..AgentRecord::default() }),
+        });
+        assert!(ActivePty::require_vacant(&source).is_err());
+        let Some(active) = source.take() else { panic!("expected active PTY") };
+        let mut destination = Some(ActivePty { block_id: BlockId(2), ..active });
+        assert!(ActivePty::managed_agents(&source).is_empty());
+        assert_eq!(ActivePty::managed_agents(&destination)[0].pid, Some(42));
+        drop(destination.take());
+        assert!(ActivePty::managed_agents(&destination).is_empty());
+        assert!(ActivePty::require_vacant(&destination).is_ok());
+    }
+
+    /// Owned `Send` mirror of `blaze_sh::Value` so background command threads can return
     /// typed tables, records, paths, sizes, dates, and spanned errors to the UI thread safely.
     enum SendValue {
         Nothing,
@@ -441,9 +689,15 @@ mod macos_app {
         },
     }
 
+    const JOB_DEPTH: usize = 64;
+    const JOB_BYTES: usize = 64 << 20;
+
     impl SendValue {
-        fn from_value(v: &Value<'_>) -> Self {
-            match v {
+        // Charge each occurrence before copying, even when persistent values share storage.
+        fn from_value(v: &Value<'_>, depth: usize, left: &mut usize, binding: bool) -> Option<Self> {
+            let child = depth.checked_sub(1)?;
+            *left = left.checked_sub(core::mem::size_of::<Self>())?;
+            Some(match v {
                 Value::Nothing => Self::Nothing,
                 Value::Bool(b) => Self::Bool(*b),
                 Value::Int(n) => Self::Int(*n),
@@ -451,36 +705,57 @@ mod macos_app {
                 Value::Size(b) => Self::Size(*b),
                 Value::Duration(d) => Self::Duration(*d),
                 Value::Date(dt) => Self::Date(*dt),
-                Value::String(s) => Self::String(s.as_ref().to_owned()),
-                Value::Path { path, kind } => Self::Path(path.as_ref().to_owned(), *kind),
-                Value::Binary(b) => Self::Binary(b.as_ref().to_vec()),
+                Value::String(s) => {
+                    *left = left.checked_sub(s.as_ref().len())?;
+                    Self::String(s.as_ref().to_owned())
+                }
+                Value::Path { path, kind } => {
+                    *left = left.checked_sub(path.as_ref().len())?;
+                    Self::Path(path.as_ref().to_owned(), *kind)
+                }
+                Value::Binary(b) => {
+                    *left = left.checked_sub(b.as_ref().len())?;
+                    Self::Binary(b.as_ref().to_vec())
+                }
                 Value::Output(o) => Self::Output {
                     exit_code: o.exit_code,
                     duration: o.duration,
                     chunks: o
                         .chunks
                         .iter()
-                        .map(|ch| (ch.at.0, ch.stream, ch.bytes.as_ref().to_vec()))
-                        .collect(),
+                        .map(|ch| {
+                            *left = left.checked_sub(core::mem::size_of::<(i64, blaze_sh::OutputStream, Vec<u8>)>())?;
+                            *left = left.checked_sub(ch.bytes.as_ref().len())?;
+                            Some((ch.at.0, ch.stream, ch.bytes.as_ref().to_vec()))
+                        })
+                        .collect::<Option<Vec<_>>>()?,
                 },
-                Value::List(xs) => Self::List(xs.iter().map(Self::from_value).collect()),
+                Value::List(xs) => Self::List(xs.iter()
+                    .map(|x| Self::from_value(x, child, left, binding))
+                    .collect::<Option<Vec<_>>>()?),
                 Value::Record(rec) => Self::Record(
                     rec.iter()
-                        .map(|(k, val)| (k.to_owned(), Self::from_value(val)))
-                        .collect(),
+                        .map(|(k, val)| {
+                            *left = left.checked_sub(core::mem::size_of::<String>())?;
+                            *left = left.checked_sub(k.len())?;
+                            Some((k.to_owned(), Self::from_value(val, child, left, binding)?))
+                        })
+                        .collect::<Option<Vec<_>>>()?,
                 ),
                 Value::Table(t) => {
-                    let columns = t.columns.iter().map(|c| c.as_ref().to_owned()).collect();
+                    *left = left.checked_sub(t.nrows().checked_mul(core::mem::size_of::<Vec<Self>>())?)?;
+                    *left = left.checked_sub(t.col_display.len().checked_mul(core::mem::size_of::<ColDisplay>())?)?;
+                    let columns = t.columns.iter().map(|c| {
+                        *left = left.checked_sub(core::mem::size_of::<String>())?;
+                        *left = left.checked_sub(c.as_ref().len())?;
+                        Some(c.as_ref().to_owned())
+                    }).collect::<Option<Vec<_>>>()?;
                     let displays = t.col_display.iter().copied().collect();
-                    let mut rows = Vec::with_capacity(t.nrows());
+                    let mut rows = Vec::with_capacity(t.nrows().min(4096));
                     for r in 0..t.nrows() {
-                        let mut row = Vec::with_capacity(t.ncols());
+                        let mut row = Vec::with_capacity(t.ncols().min(256));
                         for c in 0..t.ncols() {
-                            row.push(
-                                t.cell(r, c)
-                                    .map(Self::from_value)
-                                    .unwrap_or(Self::Nothing),
-                            );
+                            row.push(Self::from_value(t.cell(r, c)?, child, left, binding)?);
                         }
                         rows.push(row);
                     }
@@ -493,21 +768,32 @@ mod macos_app {
                         rows,
                     }
                 }
-                Value::Error(e) => Self::Error {
-                    kind: e.kind,
-                    span: e.span,
-                    message: e.message.as_str().to_owned(),
-                    help: e.help.as_ref().map(|h| h.as_str().to_owned()),
-                },
+                Value::Error(e) => {
+                    *left = left.checked_sub(e.message.as_str().len())?;
+                    *left = left.checked_sub(e.help.as_ref().map_or(0, |h| h.as_str().len()))?;
+                    Self::Error {
+                        kind: e.kind,
+                        span: e.span,
+                        message: e.message.as_str().to_owned(),
+                        help: e.help.as_ref().map(|h| h.as_str().to_owned()),
+                    }
+                }
                 Value::Range(r) => Self::Range(*r),
                 Value::Closure(_) | Value::CellPath(_) => {
+                    if binding {
+                        return None;
+                    }
                     let mut s = String::new();
-                    let _ = v.format_cell(&mut s);
+                    if v.format_cell(&mut s).is_err() {
+                        return None;
+                    }
+                    *left = left.checked_sub(s.len())?;
                     Self::String(s)
                 }
-            }
+            })
         }
 
+        // Only from_value constructs recursive variants, so restoration and drop share JOB_DEPTH.
         fn into_value(self, alloc: Alloc<'static>) -> Value<'static> {
             match self {
                 Self::Nothing => Value::Nothing,
@@ -576,6 +862,15 @@ mod macos_app {
         }
     }
 
+    fn session_env(state: &EngineState<'_>) -> Vec<(String, String)> {
+        let mut env = Vec::with_capacity(state.env.len().min(4096));
+        state.env.for_each(&mut |k, v| {
+            env.push((k.as_ref().to_owned(), v.as_ref().to_owned()));
+        });
+        env.sort_unstable();
+        env
+    }
+
     struct AsyncJobDone {
         block_id: BlockId,
         source: String,
@@ -592,7 +887,7 @@ mod macos_app {
         /// `ExecResult::external_ends`).
         external_ends: Vec<ExternalEnd>,
         value: SendValue,
-        new_rust_cell: Option<String>,
+        new_rust_cells: Vec<String>,
     }
 
     /// True for full-screen TUI or interactive REPL programs that genuinely need a foreground
@@ -619,46 +914,351 @@ mod macos_app {
         }
     }
 
-    /// True for commands that may take noticeable time (`rust { ... }`, `:rs`, external CLI
-    /// binaries like `git`, `blaze`, `cargo`, `sleep`, etc.) so they run asynchronously while
-    /// the next prompt line appears immediately!
-    fn should_run_async(trimmed: &str) -> bool {
-        if is_interactive_tty_cmd(trimmed) {
-            return false;
+    /// EngineState's Rc storage stays on the UI thread. Copy only bindings the
+    /// parsed job reads from the submission fork, without sharing those Rc handles.
+    struct JobBindings {
+        values: std::collections::BTreeMap<String, (SendValue, bool)>,
+        bytes_left: usize,
+    }
+
+    impl JobBindings {
+        fn capture(&mut self, state: &EngineState<'_>, name: &str) -> bool {
+            if matches!(name, "env" | "in") || self.values.contains_key(name) {
+                return true;
+            }
+            let Some(slot) = state.get_var(name) else {
+                // Preserve an undefined variable as undefined on the worker.
+                return true;
+            };
+            // A closure or cell path has only a display representation in SendValue.
+            let Some(left) = self.bytes_left.checked_sub(core::mem::size_of::<String>())
+                .and_then(|left| left.checked_sub(name.len())) else {
+                return false;
+            };
+            self.bytes_left = left;
+            let Some(value) = SendValue::from_value(&slot.value, JOB_DEPTH, &mut self.bytes_left, true) else {
+                return false;
+            };
+            self.values.insert(name.to_owned(), (value, slot.mutable));
+            true
         }
-        if trimmed.starts_with("rust") || trimmed.starts_with(":rs") {
-            return true;
+
+        fn capture_expr(&mut self, state: &EngineState<'_>, expr: &blaze_sh::ast::Expr<'_>, depth: usize) -> bool {
+            use blaze_sh::ast::{ExprKind, InterpPart};
+            let Some(child) = depth.checked_sub(1) else { return false };
+            match &expr.kind {
+                ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_)
+                | ExprKind::String(_) | ExprKind::Size(_) | ExprKind::Duration(_) => true,
+                ExprKind::Var(name) => self.capture(state, name.as_ref()),
+                ExprKind::DotSubject => self.capture(state, "_"),
+                ExprKind::CellPath { base, .. } | ExprKind::Flatten { base }
+                | ExprKind::Unary { expr: base, .. } => self.capture_expr(state, base.inner(), child),
+                ExprKind::Binary { left, right, .. } | ExprKind::IndexSlice { base: left, index: right } =>
+                    self.capture_expr(state, left.inner(), child) && self.capture_expr(state, right.inner(), child),
+                ExprKind::Interpolated(parts) => parts.as_slice().iter().all(|part| match part {
+                    InterpPart::Literal(_) => true,
+                    InterpPart::Expr(expr) => self.capture_expr(state, expr, child),
+                }),
+                ExprKind::List(items) => items.as_slice().iter().all(|item| self.capture_expr(state, item, child)),
+                ExprKind::Record(fields) => fields.as_slice().iter().all(|(_, v)| self.capture_expr(state, v, child)),
+                ExprKind::Table { .. } | ExprKind::Closure { .. } | ExprKind::Filter { .. }
+                | ExprKind::Project { .. } | ExprKind::BarePath(_) | ExprKind::Range { .. }
+                | ExprKind::Pipeline(_) | ExprKind::Call(_) | ExprKind::If { .. }
+                | ExprKind::Match { .. } | ExprKind::Try { .. } | ExprKind::Block(_)
+                | ExprKind::RustCell { .. } => false,
+            }
         }
-        let first = trimmed
-            .split(['|', ';', '\n'])
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if first.is_empty()
-            || first == "sleep"
-            || first.starts_with('^')
-            || first.starts_with("./")
-            || first.starts_with('/')
+
+        fn restore(self, state: &mut EngineState<'static>) {
+            for (name, (value, mutable)) in self.values {
+                state.set_var(&name, value.into_value(state.alloc()), mutable);
+            }
+        }
+    }
+
+    fn async_bindings(trimmed: &str, state: &EngineState<'_>) -> Option<JobBindings> {
+        use blaze_sh::ast::{CallArg, ExprKind, Stmt};
+
+        let Ok(block) = blaze_sh::parse(trimmed, state.alloc()) else {
+            return None;
+        };
+        let multiple = block.stmts.as_slice().len() > 1;
+        if !multiple && is_interactive_tty_cmd(trimmed) {
+            return None;
+        }
+        // A statement starts a fresh pipeline. Only the last statement can take
+        // the foreground PTY, which the worker hands back to the UI.
+        let pipelines = block.stmts.as_slice().iter().map(|stmt| {
+            let Stmt::Expr(expr) = stmt else {
+                return None;
+            };
+            if let ExprKind::Pipeline(stages) = &expr.kind {
+                Some(stages.as_slice())
+            } else {
+                Some(core::slice::from_ref(expr))
+            }
+        });
+        let mut slow = false;
+        let mut needs_previous = false;
+        for stages in pipelines.clone() {
+            let mut has_input = false;
+            for stage in stages? {
+                let ExprKind::Call(call) = &stage.kind else {
+                    slow |= matches!(&stage.kind, ExprKind::RustCell { .. });
+                    has_input = false;
+                    continue;
+                };
+                let head = call.head.as_ref();
+                if !call.forced_external {
+                    if state.aliases.contains_key(head) || state.defs.contains_key(head)
+                        || matches!(head, "cd" | "z" | "use" | "fork" | "which" | "help")
+                        || (multiple && matches!(head, "save" | "cp" | "mv" | "rm" | "mkdir" | "touch"))
+                    {
+                        return None;
+                    }
+                    if blaze_sh::is_builtin(head) {
+                        // These commands can implicitly read `$_` on Nothing input.
+                        needs_previous |= !has_input && matches!(
+                            head, "length" | "count" | "top" | "freq" | "find" | "schema" | "describe"
+                        );
+                        slow |= head == "sleep"
+                            || (multiple && matches!(head, "ls" | "tree" | "open" | "ps" | "sys"));
+                        has_input = matches!(head, "lines" | "length" | "count");
+                        continue;
+                    }
+                }
+                slow = true;
+                has_input = true; // Captured externals always return Value::Output.
+            }
+        }
+        // Avoid copying any large inputs for commands staying on the UI thread.
+        let mut bindings = JobBindings { values: std::collections::BTreeMap::new(), bytes_left: JOB_BYTES };
+        if !slow || (needs_previous && !bindings.capture(state, "_")) {
+            return None;
+        }
+        for stages in pipelines {
+            for stage in stages? {
+                if matches!(&stage.kind, ExprKind::RustCell { .. }) {
+                    continue;
+                }
+                let ExprKind::Call(call) = &stage.kind else {
+                    if !bindings.capture_expr(state, stage, JOB_DEPTH) {
+                        return None;
+                    }
+                    continue;
+                };
+                for arg in &call.args {
+                    let value = match arg {
+                        CallArg::Positional(value) | CallArg::Flag { value: Some(value), .. } => value,
+                        CallArg::Flag { value: None, .. } => continue,
+                    };
+                    if !bindings.capture_expr(state, value, JOB_DEPTH) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(bindings)
+    }
+
+    #[test]
+    fn worker_rejects_session_writes_and_shadowed_commands_but_captures_reads() {
+        let state = EngineState::new("/", &[], Alloc::global());
+        let mut machine = blaze_sh::Machine::new("def localcmd [] { 1 }\nalias shortcut = echo", state);
+        let blaze_sh::Step::Done(out) = machine.step() else {
+            panic!("definitions need no host effects");
+        };
+        assert_eq!(out.exit_code, 0);
+        let state = &out.state;
+        for line in [
+            "localcmd", "shortcut", "^tool | localcmd", "^tool | shortcut",
+            "^tool; cd /", "^tool | cd /", "sleep $duration | fork branch",
+            "^tool | which shortcut", "try { fork branch } catch { 0 } | ^cat", "vim",
+        ] {
+            assert!(async_bindings(line, state).is_none(), "{line}");
+        }
+        for line in [
+            "^shortcut", "tool --name=abc", "^tool 'a;b' | lines | length",
+            "echo abc | ^tool", "sleep 1sec", "rust { 1 }", ":rs 1",
+            "^tool $x", "^tool --name=$x", "^tool | echo $_", "sleep 1sec | length",
+            "sleep $env.DURATION", "| ^tool",
+        ] {
+            assert!(async_bindings(line, state).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn worker_requires_every_statement_to_be_read_only_and_one_to_block() {
+        let state = EngineState::new("/", &[], Alloc::global());
+        for line in [
+            "sleep 3600; pwd", "pwd; sleep 1sec", "^tool; pwd", "pwd; rust { 1 }",
+            "rust { 1 }; rust { 2 }", "ls; pwd",
+        ] {
+            assert!(async_bindings(line, &state).is_some(), "{line}");
+        }
+        for line in [
+            "pwd; pwd", "sleep 1sec; $env.X = 1", "sleep 1sec; cd /tmp",
+            "sleep 1sec; z /tmp", "sleep 1sec; use foo", "let x = 1; sleep 1sec",
+            "sleep 1sec; fork branch", "sleep 1sec; touch foo",
+        ] {
+            assert!(async_bindings(line, &state).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn worker_captures_reads_across_statements_and_resets_pipeline_input() {
+        let alloc = Alloc::global();
+        let mut state = EngineState::new("/", &[], alloc);
+        state.set_var("before", Value::Int(1), false);
+        state.set_var("after", Value::Int(2), true);
+        state.set_var("_", Value::Int(3), false);
+        let Some(bindings) = async_bindings("echo $before; ^tool; length; echo $after", &state) else {
+            panic!("expected worker bindings");
+        };
+        let mut worker = EngineState::new("/", &[], alloc);
+        bindings.restore(&mut worker);
+        for (name, expected) in [("before", 1), ("after", 2), ("_", 3)] {
+            assert_eq!(worker.get_var(name).map(|slot| &slot.value), Some(&Value::Int(expected)));
+        }
+    }
+
+    #[test]
+    fn worker_captures_expression_pipeline_inputs_from_the_submission() {
+        let alloc = Alloc::global();
+        let mut state = EngineState::new("/", &[], alloc);
+        state.set_var("x", Value::string("named", alloc), false);
+        state.set_var("_", Value::string("previous", alloc), false);
+        for (line, expected) in [("$x | ^cat", "named"), ("| ^cat", "previous"), ("'' | ^cat", "")] {
+            let Some(bindings) = async_bindings(line, &state) else {
+                panic!("expected worker bindings");
+            };
+            let mut worker = EngineState::new("/", &[], alloc);
+            bindings.restore(&mut worker);
+            let mut machine = blaze_sh::Machine::new(line, worker);
+            let blaze_sh::Step::Need(blaze_sh::Request::SpawnExternal { stdin: Some(bytes), .. })
+                = machine.step() else {
+                panic!("expected piped stdin for {line}");
+            };
+            assert_eq!(bytes.as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn worker_sleep_uses_the_submitted_duration_and_watch() {
+        let mut state = EngineState::new("/", &[], Alloc::global());
+        state.set_var("duration", Value::Duration(Nanos(1_000_000_000)), true);
+        let mut nested = blaze_sh::PVec::new(state.alloc());
+        nested.push(Value::CellPath(blaze_own::Rc::from_slice_in(&[], state.alloc())));
+        state.set_var("_", Value::List(nested), false);
+        assert!(async_bindings("sleep $duration | length", &state).is_none());
+        assert!(async_bindings("^tool | length", &state).is_some());
+        let line = "sleep $duration";
+        let Some(bindings) = async_bindings(line, &state.fork()) else {
+            panic!("expected worker bindings");
+        };
+        state.set_var("duration", Value::Int(0), true);
+        let mut worker = EngineState::new("/", &[], Alloc::global());
+        bindings.restore(&mut worker);
+        let mut machine = blaze_sh::Machine::new(line, worker.fork());
+        assert!(matches!(machine.step(), blaze_sh::Step::Need(blaze_sh::Request::Sleep {
+            duration: Nanos(1_000_000_000),
+        })));
+        let watch = RunWatch::new(Instant::now());
+        watch.cancel();
+        let run = run_command_line(line, worker, RunOpts {
+            allow_interactive_pty: true,
+            watch: Some(&watch),
+            capture_deadline: core::time::Duration::from_secs(2),
+        });
+        assert_eq!(run.outcome.exit_code, 130);
+    }
+
+    fn enter_command(editor: &mut Editor, popup_engaged: bool) -> Option<String> {
+        if popup_engaged {
+            if !editor.apply_selected_completion() {
+                editor.dismiss_completions();
+                return None;
+            }
+        } else {
+            editor.try_expand_abbreviation();
+        }
+        Some(editor.take_submitted())
+    }
+
+    #[test]
+    fn enter_with_an_expired_selection_keeps_the_command() {
+        let mut editor = Editor::new();
+        editor.set_text("git st".to_owned());
+        assert_eq!(enter_command(&mut editor, true), None);
+        assert_eq!(editor.text, "git st");
+    }
+
+    fn record_native(
+        store: &mut BlockStore, command: &str, prompt: PromptInfo, started_ms: u64,
+        duration_ns: u64, code: i32, body: BlockBody,
+    ) -> BlockId {
+        let state = store.active_state().fork();
+        let id = store.record_block(
+            command.to_owned(), prompt, state.fork(), state, started_ms,
+            duration_ns / 1_000_000, code, body,
+        );
+        store.finish_run(id, code, duration_ns, |_| {});
+        id
+    }
+
+    #[test]
+    fn native_commands_refresh_historical_and_live_exit_status() {
+        let mut state = EngineState::new("/", &[], Alloc::global());
+        state.last_exit = 12;
+        let mut store = BlockStore::new(state);
+        for (name, code) in [("term", 1), ("sysmon", 0)] {
+            let before = store.active_state().last_exit;
+            let id = record_native(
+                &mut store, name, PromptInfo::from_cwd("/", "/", before, 0),
+                0, 0, code, BlockBody::Value(Value::Nothing),
+            );
+            let Some(block) = store.block(id) else {
+                panic!("expected native command block");
+            };
+            assert_eq!(block.state_before.last_exit, before);
+            assert_eq!(block.state_after.last_exit, code);
+            assert_eq!(store.active_state().last_exit, code);
+        }
+    }
+
+    fn wheel_terminal(store: &BlockStore, id: BlockId) -> Option<&Terminal<'static>> {
+        let BlockBody::Terminal { term, running: true, .. } = &store.block(id)?.body else {
+            return None;
+        };
+        if term.flags().mouse_event != blaze_vt::terminal::MouseEvents::None
+            || store.is_terminal_on_alternate_screen(id)
         {
-            return true;
+            return Some(term);
         }
-        // Fast state-mutating or instant in-process builtins stay synchronous (<1ms) so
-        // `cd`, `let`, `def`, `alias`, `ls`, `pwd`, `sys`, `$_` pipelines update immediately.
-        let instant_or_stateful = matches!(
-            first,
-            "let" | "mut" | "def" | "alias" | "cd" | "pwd" | "ls" | "sys" | "env" | "echo"
-                | "print" | "clear" | "help" | "fork" | "open" | "which" | "if" | "for"
-                | "while" | "match" | "try" | "ps"
-        ) || first.starts_with('$')
-            || first.starts_with('[')
-            || first.starts_with('{')
-            || first.starts_with('(')
-            || first.starts_with('"')
-            || first.starts_with('\'')
-            || first.chars().next().is_some_and(|c| c.is_ascii_digit());
-        !instant_or_stateful && !blaze_sh::is_builtin(first)
+        None
+    }
+
+    #[test]
+    fn wheel_targets_only_a_terminal_requesting_mouse_or_alternate_scroll() {
+        let alloc = Alloc::global();
+        let state = EngineState::new("/", &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let id = store.record_block(
+            "app".to_owned(), PromptInfo::from_cwd("/", "/", 0, 0), state.fork(), state,
+            0, 0, 0, BlockBody::Terminal {
+                term: match Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc) {
+                    Ok(term) => term,
+                    Err(error) => panic!("terminal allocation failed: {error:?}"),
+                },
+                running: true, exit_code: None, pid: None,
+            },
+        );
+        assert!(wheel_terminal(&store, id).is_none());
+        let Some(BlockBody::Terminal { term, .. }) = store.block_mut(id).map(|block| &mut block.body) else {
+            panic!("expected terminal");
+        };
+        term.feed(b"\x1b[?1000h");
+        assert!(wheel_terminal(&store, id).is_some());
     }
 
     fn copy_to_pasteboard(text: &str) {
@@ -676,7 +1276,7 @@ mod macos_app {
     /// folder-process monitor knows which processes belong to which `blaze-shell` pane/TUI.
     fn collect_shell_pane_pids(
         wm: &TileManager<'_>,
-        panes: &std::collections::HashMap<PaneId, ShellApp>,
+        panes: &std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> Vec<blaze_sysmon::ShellPanePid> {
         let mut out = Vec::new();
         let mut pane_num = 0u32;
@@ -685,7 +1285,7 @@ mod macos_app {
             leaves.clear();
             tab.root.collect_leaves(&mut leaves);
             for &pid in &leaves {
-                pane_num += 1;
+                pane_num = pane_num.saturating_add(1);
                 let Some(pane) = panes.get(&pid) else {
                     continue;
                 };
@@ -709,9 +1309,8 @@ mod macos_app {
                     });
                 }
                 for blk in pane.store.active_blocks() {
-                    if let BlockBody::Running { run, .. } = &blk.body
-                        && let Some(p) = run.pid()
-                    {
+                    if let BlockBody::Running { run, .. } = &blk.body {
+                        let Some(p) = run.pid() else { continue };
                         out.push(blaze_sysmon::ShellPanePid {
                             pid: p,
                             pane_id: u64::from(pid.0),
@@ -735,18 +1334,19 @@ mod macos_app {
         path_env: &str,
         home: Option<&str>,
     ) -> Option<HoverKind> {
+        use blaze_cli_spec::explain::TokenRole;
         let alloc = Alloc::global();
-        let tokens = blaze_cli_spec::explain::tokenize_command_spans(source, alloc);
-        let tok = tokens
+        let tokens = blaze_sh::Scoped::new(blaze_cli_spec::explain::tokenize_command_spans(source, alloc), alloc);
+        let tok = tokens.as_slice()
             .iter()
             .find(|t| t.start == token_start && t.end == token_end)?;
         let cmd = tok.cmd_base.as_str();
         let sub = tok.subcmd.as_ref().map(|s| s.as_str());
         let spec = if !cmd.is_empty() {
             let sub_for_spec = match tok.role {
-                blaze_cli_spec::explain::TokenRole::Command
-                | blaze_cli_spec::explain::TokenRole::Subcommand => None,
-                _ => sub,
+                TokenRole::Command | TokenRole::Subcommand => None,
+                TokenRole::Flag | TokenRole::FlagValue | TokenRole::Arg
+                | TokenRole::Operator | TokenRole::Variable | TokenRole::Redir => sub,
             };
             blaze_shell::cli_spec_driver::lookup_nonblocking(cmd, sub_for_spec, path_env, home)
                 .or_else(|| {
@@ -760,16 +1360,18 @@ mod macos_app {
             None
         };
         let man_summary = match tok.role {
-            blaze_cli_spec::explain::TokenRole::Command if !cmd.is_empty() => {
+            TokenRole::Command if !cmd.is_empty() => {
                 blaze_shell::cli_spec_driver::lookup_man_summary_nonblocking(cmd, None)
             }
-            blaze_cli_spec::explain::TokenRole::Subcommand if !cmd.is_empty() => {
+            TokenRole::Subcommand if !cmd.is_empty() => {
                 blaze_shell::cli_spec_driver::lookup_man_summary_nonblocking(cmd, Some(tok.text.as_str()))
             }
-            _ => None,
+            TokenRole::Command | TokenRole::Subcommand | TokenRole::Flag
+            | TokenRole::FlagValue | TokenRole::Arg | TokenRole::Operator
+            | TokenRole::Variable | TokenRole::Redir => None,
         };
         let builtin_summary = match tok.role {
-            blaze_cli_spec::explain::TokenRole::Command => {
+            TokenRole::Command => {
                 if matches!(cmd, "top" | "btop" | "htop" | "sysmon") {
                     Some("Native Metal Activity & Apple Silicon GPU Monitor (process tree + app icons)")
                 } else {
@@ -779,7 +1381,9 @@ mod macos_app {
                         .map(|b| b.summary)
                 }
             }
-            _ => None,
+            TokenRole::Subcommand | TokenRole::Flag
+            | TokenRole::FlagValue | TokenRole::Arg | TokenRole::Operator
+            | TokenRole::Variable | TokenRole::Redir => None,
         };
         let exp = blaze_cli_spec::explain::explain_token_in(
             tok,
@@ -804,26 +1408,109 @@ mod macos_app {
         })
     }
 
+    // Keep physical keys for application and Ctrl shortcuts. For navigation,
+    // let AppKit supply the text for all other keys in the active layout.
+    #[derive(Clone, Copy)]
+    enum EditKey {
+        Backspace, Enter, NumpadEnter, Tab, Delete, End, Home, PageDown, PageUp,
+        ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Escape, Space, Text,
+    }
+
+    fn edit_key(key: Key) -> EditKey {
+        match key {
+            Key::Backspace => EditKey::Backspace,
+            Key::Enter => EditKey::Enter,
+            Key::NumpadEnter => EditKey::NumpadEnter,
+            Key::Tab => EditKey::Tab,
+            Key::Delete => EditKey::Delete,
+            Key::End => EditKey::End,
+            Key::Home => EditKey::Home,
+            Key::PageDown => EditKey::PageDown,
+            Key::PageUp => EditKey::PageUp,
+            Key::ArrowDown => EditKey::ArrowDown,
+            Key::ArrowLeft => EditKey::ArrowLeft,
+            Key::ArrowRight => EditKey::ArrowRight,
+            Key::ArrowUp => EditKey::ArrowUp,
+            Key::Escape => EditKey::Escape,
+            Key::Space => EditKey::Space,
+            Key::BracketLeft | Key::KeyA | Key::KeyB | Key::KeyC | Key::KeyE
+            | Key::KeyF | Key::KeyK | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
+            | Key::KeyW
+            | Key::Unidentified | Key::Backquote | Key::Backslash | Key::BracketRight | Key::Comma
+            | Key::Digit0 | Key::Digit1 | Key::Digit2 | Key::Digit3 | Key::Digit4 | Key::Digit5
+            | Key::Digit6 | Key::Digit7 | Key::Digit8 | Key::Digit9 | Key::Equal | Key::IntlBackslash
+            | Key::IntlRo | Key::IntlYen | Key::KeyD | Key::KeyG | Key::KeyH | Key::KeyI | Key::KeyJ
+            | Key::KeyM | Key::KeyO | Key::KeyQ | Key::KeyS | Key::KeyT | Key::KeyV | Key::KeyX
+            | Key::KeyY | Key::KeyZ | Key::Minus | Key::Period | Key::Quote | Key::Semicolon
+            | Key::Slash | Key::AltLeft | Key::AltRight | Key::CapsLock | Key::ContextMenu
+            | Key::ControlLeft | Key::ControlRight | Key::MetaLeft | Key::MetaRight | Key::ShiftLeft
+            | Key::ShiftRight | Key::Convert | Key::KanaMode | Key::NonConvert | Key::Help
+            | Key::Insert | Key::NumLock | Key::Numpad0 | Key::Numpad1 | Key::Numpad2 | Key::Numpad3
+            | Key::Numpad4 | Key::Numpad5 | Key::Numpad6 | Key::Numpad7 | Key::Numpad8 | Key::Numpad9
+            | Key::NumpadAdd | Key::NumpadBackspace | Key::NumpadClear | Key::NumpadClearEntry
+            | Key::NumpadComma | Key::NumpadDecimal | Key::NumpadDivide | Key::NumpadEqual
+            | Key::NumpadMemoryAdd | Key::NumpadMemoryClear | Key::NumpadMemoryRecall
+            | Key::NumpadMemoryStore | Key::NumpadMemorySubtract | Key::NumpadMultiply
+            | Key::NumpadParenLeft | Key::NumpadParenRight | Key::NumpadSubtract | Key::NumpadSeparator
+            | Key::NumpadUp | Key::NumpadDown | Key::NumpadRight | Key::NumpadLeft | Key::NumpadBegin
+            | Key::NumpadHome | Key::NumpadEnd | Key::NumpadInsert | Key::NumpadDelete
+            | Key::NumpadPageUp | Key::NumpadPageDown | Key::F1 | Key::F2 | Key::F3 | Key::F4 | Key::F5
+            | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12 | Key::F13
+            | Key::F14 | Key::F15 | Key::F16 | Key::F17 | Key::F18 | Key::F19 | Key::F20 | Key::F21
+            | Key::F22 | Key::F23 | Key::F24 | Key::F25 | Key::FnLock | Key::PrintScreen
+            | Key::ScrollLock | Key::Pause | Key::BrowserBack | Key::BrowserFavorites
+            | Key::BrowserForward | Key::BrowserHome | Key::BrowserRefresh | Key::BrowserSearch
+            | Key::BrowserStop | Key::Eject | Key::LaunchApp1 | Key::LaunchApp2 | Key::LaunchMail
+            | Key::MediaPlayPause | Key::MediaSelect | Key::MediaStop | Key::MediaTrackNext
+            | Key::MediaTrackPrevious | Key::Power | Key::Sleep | Key::AudioVolumeDown
+            | Key::AudioVolumeMute | Key::AudioVolumeUp | Key::WakeUp | Key::Copy | Key::Cut
+            | Key::Paste => EditKey::Text,
+        }
+    }
+
+    fn digit_slot(key: Key) -> Option<usize> {
+        [
+            Key::Digit1, Key::Digit2, Key::Digit3, Key::Digit4, Key::Digit5,
+            Key::Digit6, Key::Digit7, Key::Digit8, Key::Digit9,
+        ].iter().position(|&digit| digit == key).map(|i| i + 1)
+    }
+
+    fn focus_direction(key: Key) -> Option<FocusDir> {
+        if matches!(key, Key::ArrowLeft | Key::KeyH) {
+            Some(FocusDir::Left)
+        } else if matches!(key, Key::ArrowRight | Key::KeyL) {
+            Some(FocusDir::Right)
+        } else if matches!(key, Key::ArrowUp | Key::KeyK) {
+            Some(FocusDir::Up)
+        } else if matches!(key, Key::ArrowDown | Key::KeyJ) {
+            Some(FocusDir::Down)
+        } else {
+            None
+        }
+    }
+
     fn to_vim_key(key: Key, text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<VimKeyEvent> {
         let mods = VimMods { ctrl, alt, shift };
-        let code = match key {
-            Key::Escape => VimKeyCode::Escape,
-            Key::Enter | Key::NumpadEnter => VimKeyCode::Enter,
-            Key::Backspace => VimKeyCode::Backspace,
-            Key::Delete => VimKeyCode::Delete,
-            Key::ArrowLeft => VimKeyCode::Left,
-            Key::ArrowRight => VimKeyCode::Right,
-            Key::ArrowUp => VimKeyCode::Up,
-            Key::ArrowDown => VimKeyCode::Down,
-            Key::Home => VimKeyCode::Home,
-            Key::End => VimKeyCode::End,
-            Key::Tab => VimKeyCode::Tab,
-            _ => {
+        let code = match edit_key(key) {
+            EditKey::Escape => VimKeyCode::Escape,
+            EditKey::Enter | EditKey::NumpadEnter => VimKeyCode::Enter,
+            EditKey::Backspace => VimKeyCode::Backspace,
+            EditKey::Delete => VimKeyCode::Delete,
+            EditKey::ArrowLeft => VimKeyCode::Left,
+            EditKey::ArrowRight => VimKeyCode::Right,
+            EditKey::ArrowUp => VimKeyCode::Up,
+            EditKey::ArrowDown => VimKeyCode::Down,
+            EditKey::Home => VimKeyCode::Home,
+            EditKey::End => VimKeyCode::End,
+            EditKey::Tab => VimKeyCode::Tab,
+            EditKey::Text | EditKey::Space | EditKey::PageDown | EditKey::PageUp => {
                 if ctrl {
-                    let ch = match key {
-                        Key::KeyR => 'r',
-                        Key::BracketLeft => '[',
-                        _ => return None,
+                    let ch = if key == Key::KeyR {
+                        'r'
+                    } else if key == Key::BracketLeft {
+                        '['
+                    } else {
+                        return None;
                     };
                     VimKeyCode::Char(ch)
                 } else {
@@ -872,7 +1559,7 @@ mod macos_app {
         last_sysmon_tick: Instant,
         yazi: Option<YaziState>,
         agent_hub: Option<AgentHub>,
-        managed_agents: Vec<AgentRecord>,
+        agent_seq: usize,
         last_scene: Scene,
         job_tx: mpsc::Sender<AsyncJobDone>,
         job_rx: mpsc::Receiver<AsyncJobDone>,
@@ -892,8 +1579,8 @@ mod macos_app {
                         .unwrap_or_else(|_| "/".to_owned())
                 });
             let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-            let _ = blaze_shell::config::ensure_default_config(&home);
-            let env_owned: Vec<(String, String)> = std::env::vars().collect();
+            blaze_shell::config::ensure_default_config(&home);
+            let env_owned = super::text_environment(std::env::vars_os());
             let env_refs: Vec<(&str, &str)> = env_owned
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -930,7 +1617,7 @@ mod macos_app {
                 last_sysmon_tick: Instant::now(),
                 yazi: None,
                 agent_hub: None,
-                managed_agents: Vec::new(),
+                agent_seq: 0,
                 last_scene: Scene::new(),
                 job_tx,
                 job_rx,
@@ -944,13 +1631,16 @@ mod macos_app {
         }
 
         fn pty_accepts_input(&self) -> bool {
-            self.active_pty.is_some() && (self.pty_fullscreen || self.pty_focused)
+            (self.pty_fullscreen || self.pty_focused)
+                && self.active_pty.as_ref().is_some_and(|ap| {
+                    self.store.active_branch().blocks.binary_search(&ap.block_id).is_ok()
+                })
         }
 
         fn send_pty_focus_event(&mut self, focused: bool) {
-            if let Some(ap) = &self.active_pty
-                && let Some(blk) = self.store.block_mut(ap.block_id)
-                && let BlockBody::Terminal { term, running: true, .. } = &mut blk.body
+            let Some(ap) = &self.active_pty else { return };
+            if let Some(BlockBody::Terminal { term, running: true, .. }) =
+                self.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
             {
                 term.set_focused(focused);
                 let seq = blaze_vt::input::focus::encode(
@@ -995,23 +1685,34 @@ mod macos_app {
         /// For `__blaze_schema` meta-cards (e.g. `open Cargo.lock | schema` or `schema $lock`),
         /// binds `$_` and `$last` to the inspected subject value (`__blaze_schema_subject`) so
         /// immediately clicking or typing `.package.source` queries the inspected data!
-        fn bind_output_refs(&mut self, state: &mut EngineState<'static>, val: &Value<'static>) {
+        fn bind_output_refs(seq: &mut u64, state: &mut EngineState<'static>, val: &Value<'static>) {
             if matches!(val, Value::Nothing | Value::Error(_)) {
                 return;
             }
-            self.output_seq += 1;
+            *seq = seq.saturating_add(1);
             let effective_subject = match val {
                 Value::Record(r) if blaze_shell::schema_view::is_schema_record(r) => {
                     r.get(blaze_sh::schema::SCHEMA_SUBJECT_KEY).cloned()
                 }
-                _ => Some(val.clone()),
+                Value::Record(_) | Value::List(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Nothing
+                | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Size(_)
+                | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::String(_)
+                | Value::Path { .. } | Value::Binary(_) | Value::Output(_) | Value::Error(_) => {
+                    Some(val.clone())
+                }
             };
             if let Some(subj) = effective_subject {
                 state.set_var("_", subj.clone(), false);
                 state.set_var("last", subj, false);
             }
-            let numbered = format!("_{}", self.output_seq);
+            let numbered = format!("_{}", *seq);
             state.set_var(&numbered, val.clone(), false);
+        }
+
+        fn fork_branch(&mut self) {
+            self.store.fork_active_branch(None);
+            self.refresh_prompt(self.prompt.last_exit, self.prompt.last_duration_ms);
         }
 
         fn refresh_prompt(&mut self, last_exit: i32, last_duration_ms: u64) {
@@ -1067,51 +1768,50 @@ mod macos_app {
             }
 
             // 1. Native `y` / `y <dir>`: built-in Yazi-class 3-column GPU file manager with previews!
-            if trimmed == "y" || trimmed.starts_with("y ") {
-                let arg = trimmed.strip_prefix("y").unwrap_or("").trim();
-                let target_dir = if arg.is_empty() {
-                    PathBuf::from(&self.prompt.cwd)
-                } else {
-                    let clean = arg.trim_matches(|c| c == '"' || c == '\'');
-                    let p = if let Some(rest) = clean.strip_prefix("~/") {
-                        PathBuf::from(&self.home).join(rest)
-                    } else if clean.starts_with('/') {
-                        PathBuf::from(clean)
-                    } else {
-                        PathBuf::from(&self.prompt.cwd).join(clean)
-                    };
+            let first_tok = trimmed.split([' ', '\t']).next().unwrap_or("");
+            let native = match first_tok {
+                "cd" | "z" | "y" | "agent" | "top" | "btop" | "htop" | "sysmon" =>
+                    native_words(trimmed, first_tok),
+                _ => None,
+            };
+            if let Some(args) = native.as_deref().filter(|args| first_tok == "y" && args.len() <= 1) {
+                let target_dir = if let Some(arg) = args.first() {
+                    let p = blaze_shell::host::resolve_path(arg, &self.prompt.cwd, &self.home);
                     if p.is_dir() { p } else { PathBuf::from(&self.prompt.cwd) }
+                } else {
+                    PathBuf::from(&self.prompt.cwd)
                 };
                 self.yazi = Some(YaziState::open(&target_dir));
                 return;
             }
 
             // 2. Native `agent`: unified multi-server interactive Agent Hub / prompt launcher!
-            if trimmed == "agent" || trimmed.starts_with("agent ") {
-                let arg = trimmed.strip_prefix("agent").unwrap_or("").trim();
-                if arg.is_empty() {
+            if let Some(args) = native.as_deref().filter(|_| first_tok == "agent") {
+                if args.is_empty() {
                     let local_host = self.editor.local_host.clone();
                     let home = self.home.clone();
                     let cwd = self.prompt.cwd.clone();
-                    self.agent_hub = Some(AgentHub::open(&local_host, &home, &cwd, &self.managed_agents));
+                    self.agent_hub = Some(AgentHub::open(
+                        &local_host, &home, &cwd, ActivePty::managed_agents(&self.active_pty),
+                    ));
                     return;
                 }
                 // `agent "<prompt>"` or `agent --host <srv> "<prompt>"`: launch an interactive agent session!
-                let (target_host, is_remote, prompt_text) = if let Some(rest) = arg.strip_prefix("--host ") {
-                    let mut parts = rest.trim().splitn(2, char::is_whitespace);
-                    let h = parts.next().unwrap_or("").to_owned();
-                    let p = parts.next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
-                    (h, true, p)
+                let remote = trimmed.strip_prefix("agent").is_some_and(|rest| {
+                    rest.trim_start().split([' ', '\t']).next() == Some("--host")
+                });
+                let (target_host, prompt_text) = if remote {
+                    let [_, host, prompt @ ..] = args else {
+                        eprintln!("blaze-shell: agent --host requires an SSH destination");
+                        return;
+                    };
+                    (host.clone(), prompt.join(" "))
                 } else {
-                    (
-                        self.editor.local_host.clone(),
-                        false,
-                        arg.trim_matches(|c| c == '"' || c == '\'').to_owned(),
-                    )
+                    (self.editor.local_host.clone(), args.join(" "))
                 };
                 self.launch_agent_session(
                     &target_host,
-                    is_remote,
+                    remote,
                     &self.prompt.cwd.clone(),
                     if prompt_text.is_empty() { None } else { Some(prompt_text) },
                     term_cols,
@@ -1123,25 +1823,16 @@ mod macos_app {
 
             // 2b. Native Metal Activity & GPU Monitor (`top` / `btop` / `htop` / `sysmon`).
             // Use `^top` to bypass and run external `/usr/bin/top` on a PTY if ever needed.
-            let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-            if first_tok == "term"
-                && !trimmed.contains('|')
-                && !trimmed.contains(';')
-                && !trimmed.contains("&&")
-            {
+            if first_tok == "term" {
                 let t0 = Instant::now();
-                let state_before = self.store.active_state().fork();
-                let state_after = state_before.fork();
-                let prompt_snap = self.prompt.clone();
-                let tokens = blaze_shell::term_server::split_shell_tokens(trimmed);
-                let srv = blaze_shell::term_server::start_global(&self.home);
-                let res = blaze_shell::term_server::exec_term_command(
-                    &srv,
-                    &self.prompt.cwd,
-                    tokens.get(1..).unwrap_or(&[]),
-                );
-                let dur_ms = t0.elapsed().as_millis() as u64;
-                let dur_ns = t0.elapsed().as_nanos() as u64;
+                let started_ms = now_ms();
+                let res = blaze_shell::term_server::split_shell_tokens(trimmed).and_then(|tokens| {
+                    let srv = blaze_shell::term_server::start_global(&self.home);
+                    blaze_shell::term_server::exec_term_command(
+                        &srv, &self.prompt.cwd, tokens.get(1..).unwrap_or(&[]),
+                    )
+                });
+                let dur_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let (exit_code, body) = match res {
                     Ok(val) => (0, BlockBody::Value(val)),
                     Err(msg) => (
@@ -1149,39 +1840,27 @@ mod macos_app {
                         BlockBody::Error {
                             err: blaze_sh::ShellError::new(
                                 blaze_sh::ErrorKind::External,
-                                blaze_sh::Span { start: 0, end: trimmed.len() as u32 },
+                                Span::from_usize(0, trimmed.len()),
                                 &msg,
                                 Alloc::global(),
                             ),
                         },
                     ),
                 };
-                let id = self.store.record_block(
-                    trimmed.to_owned(),
-                    prompt_snap,
-                    state_before,
-                    state_after,
-                    0,
-                    dur_ms,
-                    exit_code,
-                    body,
+                record_native(
+                    &mut self.store, trimmed, self.prompt.clone(), started_ms, dur_ns, exit_code, body,
                 );
-                if let Some(blk) = self.store.block_mut(id) {
-                    blk.duration_ns = dur_ns;
-                }
-                self.refresh_prompt(exit_code, dur_ms);
+                self.refresh_prompt(exit_code, dur_ns / 1_000_000);
                 self.auto_scroll_bottom = true;
                 self.scroll_to_block = None;
                 return;
             }
-            if matches!(first_tok, "top" | "btop" | "htop" | "sysmon")
-                && !trimmed.contains('|')
-                && !trimmed.contains(';')
-                && !trimmed.contains("&&")
-            {
+            if let Some(args) = native.as_deref().filter(|_| {
+                matches!(first_tok, "top" | "btop" | "htop" | "sysmon")
+            }) {
                 let mut sm = blaze_shell::sysmon_view::SysMonState::new();
-                for arg in trimmed.split_whitespace().skip(1) {
-                    match arg {
+                for arg in args {
+                    match arg.as_str() {
                         "--gpu" | "-g" => sm.engine.set_sort(blaze_sysmon::SortColumn::Gpu),
                         "--mem" | "-m" => sm.engine.set_sort(blaze_sysmon::SortColumn::Mem),
                         "--pid" | "-p" => sm.engine.set_sort(blaze_sysmon::SortColumn::Pid),
@@ -1198,24 +1877,17 @@ mod macos_app {
                 sm.engine.ingest(snap);
                 sm.refresh_selected_cmdline();
                 // If an earlier sysmon block was still live in this pane, freeze it cleanly.
-                if let Some(prev_id) = self.active_sysmon.take()
-                    && let Some(prev_blk) = self.store.block_mut(prev_id)
-                    && let BlockBody::SysMon(prev_sm) = &mut prev_blk.body
+                if let Some(BlockBody::SysMon(prev_sm)) = self.active_sysmon.take()
+                    .and_then(|id| self.store.block_mut(id)).map(|blk| &mut blk.body)
                 {
                     prev_sm.running = false;
                 }
-                let state_before = self.store.active_state().fork();
                 let prompt_snap = self.prompt.clone();
-                let bid = self.store.record_block(
-                    trimmed.to_owned(),
-                    prompt_snap.clone(),
-                    state_before.fork(),
-                    state_before,
-                    now_ms(),
-                    0,
-                    0,
+                let bid = record_native(
+                    &mut self.store, trimmed, prompt_snap.clone(), now_ms(), 0, 0,
                     BlockBody::SysMon(Box::new(sm)),
                 );
+                self.refresh_prompt(0, 0);
                 self.active_sysmon = Some(bid);
                 self.sysmon_fullscreen = false;
                 // Schedule first delta tick quickly (~220ms) so live CPU % & GPU % appear right away!
@@ -1236,25 +1908,25 @@ mod macos_app {
 
             // 3. Cross-host Zoxide CRDT `cd` / `z`: fuzzy directory jump + remote `host:path` SSH!
             let mut effective_cmd = trimmed.to_owned();
-            if let Some(raw_arg) = trimmed.strip_prefix("cd ").or_else(|| trimmed.strip_prefix("z ")) {
-                let arg = raw_arg.trim().trim_matches(|c| c == '"' || c == '\'');
+            if let Some([argument]) = native.as_deref().filter(|_| matches!(first_tok, "cd" | "z")) {
+                let arg = argument.as_str();
                 if !arg.is_empty() && arg != "-" && arg != "~" && !arg.starts_with("~/") {
                     // Explicit cross-host jump `host:/path` -> open interactive SSH right into that dir!
-                    if let Some((host, rpath)) = arg.split_once(':')
-                        && !host.is_empty()
-                        && !host.contains('/')
-                        && !rpath.is_empty()
+                    if let Some((host, rpath)) = arg.split_once(':').filter(|(host, path)| {
+                        ssh_destination(host) && !path.is_empty()
+                    })
                     {
                         let state_before = self.store.active_state().fork();
                         let prompt_snap = self.prompt.clone();
-                        let remote_cmd = format!("cd {} && exec ${{SHELL:-/bin/sh}} -l", rpath);
+                        let remote_cmd = remote_cd(rpath);
                         let spawn = InteractiveSpawn {
                             program: "ssh".to_owned(),
                             args: vec!["-t".to_owned(), host.to_owned(), remote_cmd],
                             cwd: self.prompt.cwd.clone(),
-                            env: Vec::new(),
+                            env: session_env(&state_before),
                         };
                         self.spawn_pty_block(
+                            None,
                             None,
                             trimmed.to_owned(),
                             prompt_snap,
@@ -1283,24 +1955,21 @@ mod macos_app {
                             .next()
                         {
                             if best.is_local {
-                                effective_cmd = if best.path.contains(' ') {
-                                    format!("cd \"{}\"", best.path)
-                                } else {
-                                    format!("cd {}", best.path)
-                                };
-                            } else {
+                                effective_cmd = format!("cd {}", local_path_literal(&best.path));
+                            } else if ssh_destination(&best.host) {
                                 let state_before = self.store.active_state().fork();
                                 let prompt_snap = self.prompt.clone();
-                                let remote_cmd = format!("cd {} && exec ${{SHELL:-/bin/sh}} -l", best.path);
+                                let remote_cmd = remote_cd(&best.path);
                                 let spawn = InteractiveSpawn {
                                     program: "ssh".to_owned(),
                                     args: vec!["-t".to_owned(), best.host.clone(), remote_cmd],
                                     cwd: self.prompt.cwd.clone(),
-                                    env: Vec::new(),
+                                    env: session_env(&state_before),
                                 };
                                 self.spawn_pty_block(
                                     None,
-                                    format!("cd {}:{}", best.host, best.path),
+                                    None,
+                                    format!("cd {}", shell_literal(&format!("{}:{}", best.host, best.path))),
                                     prompt_snap,
                                     state_before.fork(),
                                     state_before,
@@ -1316,12 +1985,9 @@ mod macos_app {
                             std::path::Path::new(&self.prompt.cwd),
                             arg,
                         ) {
-                            let p = found.to_string_lossy().into_owned();
-                            effective_cmd = if p.contains(' ') {
-                                format!("cd \"{p}\"")
-                            } else {
-                                format!("cd {p}")
-                            };
+                            if let Some(path) = found.to_str() {
+                                effective_cmd = format!("cd {}", local_path_literal(path));
+                            }
                         }
                     }
                 }
@@ -1355,10 +2021,11 @@ mod macos_app {
             let t_git = Instant::now();
             if let Some(git_val) = try_native_git_command(trimmed, &prompt_snap.cwd) {
                 let elapsed = t_git.elapsed();
-                let duration_ms = elapsed.as_millis() as u64;
-                let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+                let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
                 let mut state_after = state_before.fork();
-                self.bind_output_refs(&mut state_after, &git_val);
+                state_after.last_exit = 0;
+                Self::bind_output_refs(&mut self.output_seq, &mut state_after, &git_val);
                 let body = BlockBody::Value(git_val);
                 let bid = self.store.record_block(
                     trimmed.to_owned(),
@@ -1391,7 +2058,7 @@ mod macos_app {
 
             // Non-blocking background execution for `rust { ... }` cells and external commands:
             // immediately record a live `Running` block and return control to the next prompt line!
-            if allow_async && should_run_async(trimmed) {
+            if let Some(bindings) = allow_async.then(|| async_bindings(trimmed, &state_before)).flatten() {
                 let label = if trimmed.starts_with("rust") || trimmed.starts_with(":rs") {
                     "blaze run…".to_owned()
                 } else {
@@ -1408,28 +2075,22 @@ mod macos_app {
                     0,
                     BlockBody::Running { label, run: Arc::clone(&run) },
                 );
-                self.running_jobs += 1;
+                self.running_jobs = self.running_jobs.saturating_add(1);
                 self.auto_scroll_bottom = true;
 
                 let tx = self.job_tx.clone();
                 let src_owned = trimmed.to_owned();
                 let host = prompt_snap.host.clone();
-                let cwd = prompt_snap.cwd.clone();
+                let cwd = state_before.cwd.as_ref().to_owned();
                 let branch = prompt_snap.git_branch.clone();
-                // Snapshot lightweight cwd/env/vars/rust_cells to run on worker thread.
-                let env_owned: Vec<(String, String)> = {
-                    let mut out = Vec::new();
-                    state_before.env.for_each(&mut |k, v| {
-                        out.push((k.as_ref().to_owned(), v.as_ref().to_owned()));
-                    });
-                    out
-                };
+                let env_owned = session_env(&state_before);
+                let last_exit = state_before.last_exit;
                 let prior_rust_cells: Vec<String> = state_before
                     .rust_cells
                     .iter()
                     .map(|c| c.code.as_ref().to_owned())
                     .collect();
-                let _ = std::thread::Builder::new()
+                let worker = std::thread::Builder::new()
                     .name("blaze-shell-job".to_owned())
                     .spawn(move || {
                         let t0 = Instant::now();
@@ -1439,6 +2100,8 @@ mod macos_app {
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect();
                         let mut st = EngineState::new(&cwd, &env_refs, alloc);
+                        bindings.restore(&mut st);
+                        st.last_exit = last_exit;
                         for cell_src in prior_rust_cells {
                             st.push_rust_cell(&cell_src);
                         }
@@ -1457,14 +2120,25 @@ mod macos_app {
                             },
                         );
                         let elapsed = t0.elapsed();
-                        let duration_ms = elapsed.as_millis() as u64;
-                        let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-                        let new_rust_cell = if res.outcome.state.rust_cells.len() > prior_count {
-                            res.outcome.state.rust_cells.last().map(|c| c.code.as_ref().to_owned())
-                        } else {
-                            None
+                        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                        let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                        let new_rust_cells = res.outcome.state.rust_cells.iter()
+                            .skip(prior_count)
+                            .map(|cell| cell.code.as_ref().to_owned())
+                            .collect();
+                        let mut left = JOB_BYTES;
+                        let (value, exit_code) = match SendValue::from_value(
+                            &res.outcome.value, JOB_DEPTH, &mut left, false,
+                        ) {
+                            Some(value) => (value, res.outcome.exit_code),
+                            None => (SendValue::Error {
+                                kind: ErrorKind::Budget,
+                                span: Span::ZERO,
+                                message: "shell worker result exceeds transfer limits".to_owned(),
+                                help: None,
+                            }, 1),
                         };
-                        let value = SendValue::from_value(&res.outcome.value);
+                        // Closing the pane drops the receiver while this worker can still finish.
                         let _ = tx.send(AsyncJobDone {
                             block_id,
                             source: src_owned,
@@ -1473,15 +2147,19 @@ mod macos_app {
                             branch,
                             duration_ms,
                             duration_ns,
-                            exit_code: res.outcome.exit_code,
+                            exit_code,
                             streamed_lines: res.streamed_lines,
                             rust_meta: res.rust_meta,
                             interactive_spawn: res.interactive_spawn,
                             external_ends: res.external_ends,
                             value,
-                            new_rust_cell,
+                            new_rust_cells,
                         });
                     });
+                if let Err(error) = worker {
+                    self.running_jobs = self.running_jobs.saturating_sub(1);
+                    self.fail_job(block_id, 1, &format!("failed to start shell worker: {error}"));
+                }
                 return;
             }
 
@@ -1496,11 +2174,12 @@ mod macos_app {
                 },
             );
             let elapsed = t0.elapsed();
-            let duration_ms = elapsed.as_millis() as u64;
-            let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
 
             if let Some(spawn) = res.interactive_spawn {
                 self.spawn_pty_block(
+                    None,
                     None,
                     trimmed.to_owned(),
                     prompt_snap,
@@ -1537,7 +2216,7 @@ mod macos_app {
             } else {
                 res.outcome.value
             };
-            self.bind_output_refs(&mut state_after, &final_val);
+            Self::bind_output_refs(&mut self.output_seq, &mut state_after, &final_val);
             let body = body_from_result(res.rust_meta, res.streamed_lines, final_val);
 
             let block_id = self.store.record_block(
@@ -1572,7 +2251,9 @@ mod macos_app {
             });
 
             if let Some(label) = res.forked_label {
-                let _ = self.store.fork_from_block(block_id, Some(&label));
+                if self.store.fork_from_block(block_id, Some(&label)).is_none() {
+                    eprintln!("blaze-shell: cannot fork from missing block {}", block_id.0);
+                }
             }
             self.refresh_prompt(exit_code, duration_ms);
             if trimmed.starts_with("open ") && !trimmed.contains('|') && exit_code == 0 {
@@ -1596,21 +2277,44 @@ mod macos_app {
             true
         }
 
+        fn fail_job(&mut self, id: BlockId, code: i32, message: &str) {
+            let Some(block) = self.store.block_mut(id) else {
+                eprintln!("blaze-shell: missing failed job {}: {message}", id.0);
+                return;
+            };
+            let err = blaze_sh::ShellError::new(ErrorKind::External, Span::ZERO, message, Alloc::global());
+            block.body = BlockBody::Error { err };
+            if self.store.finish_run(id, code, 0, |_| {}) {
+                self.refresh_prompt(code, 0);
+            }
+        }
+
         fn poll_async_jobs(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) -> bool {
             let mut updated = false;
             while let Ok(done) = self.job_rx.try_recv() {
                 self.running_jobs = self.running_jobs.saturating_sub(1);
                 updated = true;
 
+                let Some(block) = self.store.block(done.block_id) else {
+                    eprintln!("blaze-shell: missing completed job {}", done.block_id.0);
+                    continue;
+                };
+                let new_rust_cells = done.new_rust_cells;
+                let append_cells = |state: &mut EngineState<'static>| {
+                    for cell_code in &new_rust_cells {
+                        state.push_rust_cell(cell_code);
+                    }
+                };
                 if let Some(spawn) = done.interactive_spawn {
                     // Upgrade the existing `Running` block in-place to a live PTY (never duplicate!).
-                    let state_before = self
-                        .store
-                        .block(done.block_id)
-                        .map(|b| b.state_before.fork())
-                        .unwrap_or_else(|| self.store.active_state().fork());
-                    let prompt_snap = self.prompt.clone();
+                    if matches!(&block.body, BlockBody::Running { run, .. } if run.view(Instant::now()).cancelling) {
+                        self.fail_job(done.block_id, 130, "cancelled before terminal launch");
+                        continue;
+                    }
+                    let state_before = block.state_before.fork();
+                    let prompt_snap = block.prompt_snapshot.clone();
                     self.spawn_pty_block(
+                        None,
                         Some(done.block_id),
                         done.source,
                         prompt_snap,
@@ -1622,6 +2326,12 @@ mod macos_app {
                         rows,
                         cell_px,
                     );
+                    // Commit preceding cells to both snapshots only after a successful handoff.
+                    if !new_rust_cells.is_empty()
+                        && self.active_pty.as_ref().is_some_and(|pty| pty.block_id == done.block_id)
+                    {
+                        self.store.finish_run(done.block_id, done.exit_code, done.duration_ns, append_cells);
+                    }
                     continue;
                 }
 
@@ -1630,17 +2340,17 @@ mod macos_app {
                 let val = done.value.into_value(alloc);
                 let val_for_ref = val.clone();
                 let body = body_from_result(done.rust_meta, done.streamed_lines, val);
-                let mut active = self.store.active_state().fork();
-                self.bind_output_refs(&mut active, &val_for_ref);
-                if let Some(cell_code) = done.new_rust_cell {
-                    active.push_rust_cell(&cell_code);
+                // Allocate the same numbered reference in both snapshots.
+                let seq = self.output_seq;
+                let visible = self.store.finish_run(done.block_id, exit_code, done.duration_ns, |state| {
+                    let mut next = seq;
+                    Self::bind_output_refs(&mut next, state, &val_for_ref);
+                    append_cells(state);
+                });
+                if !matches!(val_for_ref, Value::Nothing | Value::Error(_)) {
+                    self.output_seq = self.output_seq.saturating_add(1);
                 }
-                self.store.set_active_state(active.fork());
                 if let Some(blk) = self.store.block_mut(done.block_id) {
-                    blk.duration_ms = done.duration_ms;
-                    blk.duration_ns = done.duration_ns;
-                    blk.exit_code = exit_code;
-                    blk.state_after = active;
                     blk.body = body;
                     blk.external_end =
                         done.external_ends.into_iter().rev().find(ExternalEnd::needs_statement);
@@ -1655,14 +2365,16 @@ mod macos_app {
                     timestamp_ns: now_ns(),
                     in_session: true,
                 });
-                self.refresh_prompt(exit_code, done.duration_ms);
+                if visible {
+                    self.refresh_prompt(exit_code, done.duration_ms);
+                }
             }
             updated
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn spawn_pty_block(
             &mut self,
+            mut agent: Option<AgentRecord>,
             existing_block: Option<BlockId>,
             source: String,
             prompt_snap: PromptInfo,
@@ -1674,10 +2386,6 @@ mod macos_app {
             rows: u16,
             cell_px: (u32, u32),
         ) {
-            let mut argv_owned = Vec::with_capacity(1 + spawn.args.len());
-            argv_owned.push(spawn.program.clone());
-            argv_owned.extend(spawn.args.iter().cloned());
-            let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
             let (cols, rows) = if self.pty_fullscreen {
                 (cols, rows)
             } else {
@@ -1688,80 +2396,99 @@ mod macos_app {
                 )
             };
             let px = (
-                cols.saturating_mul(cell_px.0 as u16),
-                rows.saturating_mul(cell_px.1 as u16),
+                cols.saturating_mul(u16::try_from(cell_px.0).unwrap_or(u16::MAX)),
+                rows.saturating_mul(u16::try_from(cell_px.1).unwrap_or(u16::MAX)),
             );
 
             let alloc = Alloc::global();
-            match Pty::spawn(&argv_refs, &spawn.cwd, cols, rows, px) {
-                Ok(pty) => {
+            let prepared = ActivePty::require_vacant(&self.active_pty).and_then(|()| {
+                if spawn.args.len() >= 65_536 {
+                    return Err("PTY argument count exceeds 65,536".to_owned());
+                }
+                let argv_refs: Vec<&str> = core::iter::once(spawn.program.as_str())
+                    .chain(spawn.args.iter().map(String::as_str))
+                    .collect();
+                let mut opts = VtOpts::new(cols, rows, 4 << 20);
+                opts.xtversion = b"blaze-shell";
+                opts.device.secondary = blaze_vt::reply::Da2::APP;
+                opts.cell_px = Some(blaze_vt::input::mouse::Pixels {
+                    width: cell_px.0,
+                    height: cell_px.1,
+                });
+                let term = Terminal::new_in(opts, alloc)
+                    .map_err(|e| format!("terminal allocation failed: {e}"))?;
+                let pty = Pty::spawn_with_env(&argv_refs, &spawn.cwd, &spawn.env, cols, rows, px)
+                    .map_err(|error| error.to_string())?;
+                Ok((pty, term))
+            });
+            match prepared {
+                Ok((pty, mut term)) => {
                     let child_pid = Some(pty.pid());
-                    let mut opts = VtOpts::new(cols, rows, 4 << 20);
-                    opts.xtversion = b"blaze-shell";
-                    opts.device.secondary = blaze_vt::reply::Da2::APP;
-                    opts.cell_px = Some(blaze_vt::input::mouse::Pixels {
-                        width: cell_px.0,
-                        height: cell_px.1,
-                    });
-                    if let Ok(mut term) = Terminal::new_in(opts, alloc) {
-                        theme::apply_terminal_colors(term.colors_mut());
-                        // The program inherits the cursor shape the line editor left the
-                        // terminal in, as under Ghostty, where the shell's DECSCUSR (nushell's
-                        // `cursor_shape.vi_insert: line`) persists into `claude`, which never
-                        // sends one. Steady: the owner's Ghostty has `cursor-style-blink = false`.
-                        term.feed(match self.editor.vim_cursor_shape() {
-                            blaze_vim::CursorShape::Block => b"\x1b[2 q",
-                            blaze_vim::CursorShape::Underline => b"\x1b[4 q",
-                            blaze_vim::CursorShape::Beam => b"\x1b[6 q",
-                        });
-                        term.set_focused(true);
-                        let body = BlockBody::Terminal {
-                            term,
-                            pid: child_pid,
-                            running: true,
-                            exit_code: None,
-                        };
-                        let block_id = if let Some(id) = existing_block
-                            && let Some(blk) = self.store.block_mut(id)
-                        {
-                            blk.body = body;
-                            blk.state_after = state_after.fork();
-                            id
-                        } else {
-                            self.store.record_block(
-                                source,
-                                prompt_snap,
-                                state_before,
-                                state_after.fork(),
-                                started_ms,
-                                0,
-                                0,
-                                body,
-                            )
-                        };
-                        self.store.set_active_state(state_after);
-                        self.active_pty = Some(ActivePty {
-                            block_id,
-                            pty,
-                            started: Instant::now(),
-                        });
-                        self.pty_focused = true;
-                        self.pty_inline_rows_override = None;
-                        self.auto_scroll_bottom = true;
+                    if let Some(record) = &mut agent {
+                        record.pid = child_pid;
                     }
+                    theme::apply_terminal_colors(term.colors_mut());
+                    // The program inherits the cursor shape the line editor left the
+                    // terminal in, as under Ghostty, where the shell's DECSCUSR (nushell's
+                    // `cursor_shape.vi_insert: line`) persists into `claude`, which never
+                    // sends one. Steady: the owner's Ghostty has `cursor-style-blink = false`.
+                    term.feed(match self.editor.vim_cursor_shape() {
+                        blaze_vim::CursorShape::Block => b"\x1b[2 q",
+                        blaze_vim::CursorShape::Underline => b"\x1b[4 q",
+                        blaze_vim::CursorShape::Beam => b"\x1b[6 q",
+                    });
+                    term.set_focused(true);
+                    let body = BlockBody::Terminal {
+                        term,
+                        pid: child_pid,
+                        running: true,
+                        exit_code: None,
+                    };
+                    let existing = existing_block.and_then(|id| self.store.block_mut(id));
+                    let block_id = if let Some(blk) = existing {
+                        blk.body = body;
+                        blk.state_after = state_after.fork();
+                        blk.id
+                    } else {
+                        self.store.record_block(
+                            source,
+                            prompt_snap,
+                            state_before,
+                            state_after.fork(),
+                            started_ms,
+                            0,
+                            0,
+                            body,
+                        )
+                    };
+                    if existing_block.is_none() {
+                        self.store.set_active_state(state_after);
+                    }
+                    self.active_pty = Some(ActivePty {
+                        block_id,
+                        pty,
+                        started: Instant::now(),
+                        agent,
+                    });
+                    self.pty_focused = true;
+                    self.pty_inline_rows_override = None;
+                    self.auto_scroll_bottom = true;
                 }
                 Err(msg) => {
+                    let code = blaze_sh::ExternalOutcome::SpawnFailed { errno: 0 }.exit_code();
                     let err = blaze_sh::ShellError::new(
                         blaze_sh::ErrorKind::External,
                         blaze_sh::Span::ZERO,
                         &format!("failed to spawn `{}` on PTY: {msg}", spawn.program),
                         alloc,
                     );
-                    if let Some(id) = existing_block
-                        && let Some(blk) = self.store.block_mut(id)
-                    {
-                        blk.exit_code = 1;
-                        blk.body = BlockBody::Error { err };
+                    let id = if let Some(id) = existing_block {
+                        let Some(block) = self.store.block_mut(id) else {
+                            eprintln!("blaze-shell: missing PTY job {}: {msg}", id.0);
+                            return;
+                        };
+                        block.body = BlockBody::Error { err };
+                        id
                     } else {
                         self.store.record_block(
                             source,
@@ -1770,11 +2497,13 @@ mod macos_app {
                             state_after,
                             started_ms,
                             0,
-                            1,
+                            code,
                             BlockBody::Error { err },
-                        );
+                        )
+                    };
+                    if self.store.finish_run(id, code, 0, |_| {}) {
+                        self.refresh_prompt(code, 0);
                     }
-                    self.refresh_prompt(1, 0);
                     self.auto_scroll_bottom = true;
                 }
             }
@@ -1798,7 +2527,7 @@ mod macos_app {
             self.submit_command("sys", cols, rows, cell_px, false);
 
             // Demonstrate O(1) CoW session fork in the top branch bar.
-            let _ = self.store.fork_active_branch(Some("experiment"));
+            self.store.fork_active_branch(Some("experiment"));
             if rust_cell::find_blaze_binary(None).is_some() {
                 self.submit_command("rust { (1..=10).sum::<i64>() }", cols, rows, cell_px, false);
             }
@@ -1822,7 +2551,6 @@ mod macos_app {
             self.scroll_y = 0.0;
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn launch_agent_session(
             &mut self,
             host: &str,
@@ -1836,38 +2564,44 @@ mod macos_app {
             let state_before = self.store.active_state().fork();
             let prompt_snap = self.prompt.clone();
             let (program, args, display_cmd) = if is_remote {
+                if !ssh_destination(host) {
+                    eprintln!("blaze-shell: invalid SSH destination");
+                    return;
+                }
                 let remote_cmd = match &prompt_text {
                     Some(p) => {
                         let esc = p.replace('\'', "'\\''");
-                        format!("claude '{esc}' || exec ${{SHELL:-/bin/sh}} -l")
+                        format!("claude -- '{esc}' || exec \"${{SHELL:-/bin/sh}}\" -l")
                     }
-                    None => "claude || exec ${SHELL:-/bin/sh} -l".to_owned(),
+                    None => "claude || exec \"${SHELL:-/bin/sh}\" -l".to_owned(),
                 };
                 (
                     "ssh".to_owned(),
                     vec!["-t".to_owned(), host.to_owned(), remote_cmd],
                     match &prompt_text {
-                        Some(p) => format!("agent --host {host} \"{p}\""),
+                        Some(p) => format!("agent --host {host} {}", shell_literal(p)),
                         None => format!("agent --host {host}"),
                     },
                 )
             } else {
                 let mut a = Vec::new();
                 if let Some(p) = &prompt_text {
+                    a.push("--".to_owned());
                     a.push(p.clone());
                 }
                 (
                     "claude".to_owned(),
                     a,
                     match &prompt_text {
-                        Some(p) => format!("agent \"{p}\""),
+                        Some(p) => format!("agent {}", shell_literal(p)),
                         None => "agent".to_owned(),
                     },
                 )
             };
-            let id_num = self.managed_agents.len() + 1;
+            self.agent_seq = self.agent_seq.saturating_add(1);
+            let id_num = self.agent_seq;
             let short_cwd = blaze_shell::prompt::abbreviate_home(cwd, &self.home);
-            self.managed_agents.push(AgentRecord {
+            let agent = AgentRecord {
                 id: format!("agent-{id_num}"),
                 host: host.to_owned(),
                 is_remote,
@@ -1892,7 +2626,7 @@ mod macos_app {
                 ],
                 cmdline: display_cmd.clone(),
                 ..AgentRecord::default()
-            });
+            };
             let spawn_cwd = if !is_remote && std::path::Path::new(cwd).is_dir() {
                 cwd.to_owned()
             } else {
@@ -1902,9 +2636,10 @@ mod macos_app {
                 program,
                 args,
                 cwd: spawn_cwd,
-                env: Vec::new(),
+                env: session_env(&state_before),
             };
             self.spawn_pty_block(
+                Some(agent),
                 None,
                 display_cmd,
                 prompt_snap,
@@ -1916,9 +2651,6 @@ mod macos_app {
                 rows,
                 cell_px,
             );
-            if let (Some(ap), Some(rec)) = (&self.active_pty, self.managed_agents.last_mut()) {
-                rec.pid = Some(ap.pty.pid());
-            }
         }
     }
 
@@ -1951,36 +2683,65 @@ mod macos_app {
     fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0)
     }
 
     fn now_ns() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
             .unwrap_or(0)
+    }
+
+    fn ui_units(value: f64) -> u32 {
+        // At 2^52 the spacing between f64 values is exactly one. Adding the
+        // truncated, bounded count therefore advances the bits by that count.
+        const BASE: f64 = 4_503_599_627_370_496.0;
+        let count = value.max(0.0).min(f64::from(u32::MAX)).trunc();
+        u32::try_from((BASE + count).to_bits().saturating_sub(BASE.to_bits())).unwrap_or(u32::MAX)
+    }
+
+    fn ui_index(value: f32) -> usize {
+        usize::try_from(ui_units(f64::from(value))).unwrap_or(usize::MAX)
+    }
+
+    fn wheel_steps(value: f64) -> i32 {
+        let steps = i32::try_from(ui_units(value.abs()).min(65_536)).unwrap_or(65_536);
+        if value.is_sign_negative() { -steps } else { steps }
+    }
+
+    // Bound both the initial terminal and subsequent resizes to at most 2 Mi cells.
+    fn bounded_grid(w: f64, h: f64) -> (u16, u16) {
+        (
+            u16::try_from(ui_units(w)).unwrap_or(u16::MAX).min(2048),
+            u16::try_from(ui_units(h)).unwrap_or(u16::MAX).min(1024),
+        )
     }
 
     fn grid_for(size: NSSize, m: Metrics, scale: f64) -> (u16, u16) {
         // Account for horizontal padding + unified `TOP_BAR_H` so full-screen TUIs (`claude`, `vim`)
         // never clip below the bottom edge or collide with session tabs!
-        let w = ((size.width - 28.0) * scale / m.cell_w as f64)
+        let (cell_w, cell_h) = cell_px_of(m);
+        let w = ((size.width - 28.0) * scale / f64::from(cell_w))
             .floor()
             .max(20.0);
-        let h = ((size.height - f64::from(TOP_BAR_H) - 20.0) * scale / m.cell_h as f64)
+        let h = ((size.height - f64::from(TOP_BAR_H) - 20.0) * scale / f64::from(cell_h))
             .floor()
             .max(8.0);
-        (w as u16, h as u16)
+        bounded_grid(w, h)
     }
 
     /// Device pixels of one text cell, as a PTY's window size reports them.
     fn cell_px_of(m: Metrics) -> (u32, u32) {
-        (m.cell_w as u32, m.cell_h as u32)
+        (
+            u32::try_from(m.cell_w).unwrap_or(u32::MAX),
+            u32::try_from(m.cell_h).unwrap_or(u32::MAX),
+        )
     }
 
     fn zoom_pct_of(font_points: f64) -> u16 {
-        ((font_points / FONT_POINTS) * 100.0).round() as u16
+        u16::try_from(ui_units(((font_points / FONT_POINTS) * 100.0).round())).unwrap_or(u16::MAX)
     }
 
     /// A pane's text size after one zoom step: `1` larger, `-1` smaller, anything else the default.
@@ -1995,16 +2756,15 @@ mod macos_app {
     /// The focused pane's text size: what key and pointer handling measure its text with.
     fn focused_font_points(
         wm: &TileManager<'static>,
-        panes: &std::collections::HashMap<PaneId, ShellApp>,
+        panes: &std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> f64 {
         panes
             .get(&wm.focused_pane())
-            .expect("focused pane must exist")
-            .font_points
+            .map_or(FONT_POINTS, |pane| pane.font_points)
     }
 
     /// The icon atlas resolution that keeps the most zoomed pane's icons sharp.
-    fn icon_atlas_scale(panes: &std::collections::HashMap<PaneId, ShellApp>, scale: f64) -> f64 {
+    fn icon_atlas_scale(panes: &std::collections::BTreeMap<PaneId, ShellApp>, scale: f64) -> f64 {
         let largest = panes.values().map(|p| p.font_points).fold(FONT_POINTS, f64::max);
         scale * (largest / FONT_POINTS)
     }
@@ -2012,22 +2772,22 @@ mod macos_app {
     fn grid_for_rect(rect: HitRect, m: Metrics, scale: f64) -> (u16, u16) {
         let rw = f64::from((rect.x1 - rect.x0).max(100.0));
         let rh = f64::from((rect.y1 - rect.y0).max(80.0));
-        let w = ((rw - 24.0) * scale / m.cell_w as f64).floor().max(20.0);
-        let h = ((rh - 16.0) * scale / m.cell_h as f64).floor().max(6.0);
-        (w as u16, h as u16)
+        let (cell_w, cell_h) = cell_px_of(m);
+        let w = ((rw - 24.0) * scale / f64::from(cell_w)).floor().max(20.0);
+        let h = ((rh - 16.0) * scale / f64::from(cell_h)).floor().max(6.0);
+        bounded_grid(w, h)
     }
 
     fn sync_pty_sizes(
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         tile_layout: &TileLayout<'_>,
         fonts: &mut FontBook,
         scale: f64,
     ) {
         for pl in &tile_layout.panes {
             let content_rect: HitRect = pl.rect.into();
-            if let Some(pane) = panes.get_mut(&pl.pane)
-                && let Some(ap) = &pane.active_pty
-            {
+            if let Some(pane) = panes.get_mut(&pl.pane) {
+                let Some(ap) = &pane.active_pty else { continue };
                 let m = fonts.metrics(pane.font_points);
                 let (raw_cols, raw_rows) = grid_for_rect(content_rect, m, scale);
                 let (cols, rows) = if pane.pty_fullscreen {
@@ -2041,12 +2801,12 @@ mod macos_app {
                     (raw_cols.saturating_sub(4).max(20), target_rows)
                 };
                 let px = (
-                    cols.saturating_mul(m.cell_w as u16),
-                    rows.saturating_mul(m.cell_h as u16),
+                    cols.saturating_mul(u16::try_from(m.cell_w).unwrap_or(u16::MAX)),
+                    rows.saturating_mul(u16::try_from(m.cell_h).unwrap_or(u16::MAX)),
                 );
                 ap.pty.resize(cols, rows, px);
-                if let Some(blk) = pane.store.block_mut(ap.block_id)
-                    && let BlockBody::Terminal { term, .. } = &mut blk.body
+                if let Some(BlockBody::Terminal { term, .. }) =
+                    pane.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
                 {
                     term.resize(cols, rows);
                 }
@@ -2056,7 +2816,6 @@ mod macos_app {
 
     /// Draw the find bar and its match highlights over the focused pane, measured and set in that
     /// pane's text size (`font_points`) so highlights sit on the text they match.
-    #[allow(clippy::too_many_arguments)]
     fn apply_find_overlay_at(
         scene: &mut Scene,
         fb: &mut blaze_shell::find::FindBar,
@@ -2071,23 +2830,28 @@ mod macos_app {
         let active_hit = blaze_shell::layout::apply_find_overlay(
             scene,
             fb,
-            size.width as f32,
+            ui_coord(size.width),
             TOP_BAR_H,
-            size.height as f32,
+            ui_coord(size.height),
             fonts.cell_metrics(font_points),
             cursor_vis,
             mouse_pt,
         );
-        for run in &mut scene.overlay_text[first_new_run..] {
+        for run in scene.overlay_text.iter_mut().skip(first_new_run) {
             run.font = font_set;
         }
         active_hit
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn offset_selection(selection: TextSelection, dx: f32, dy: f32) -> TextSelection {
+        let [ax, ay] = selection.anchor;
+        let [hx, hy] = selection.head;
+        TextSelection { anchor: [ax + dx, ay + dy], head: [hx + dx, hy + dy] }
+    }
+
     fn build_window_scene(
         wm: &TileManager<'static>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         vw: f32,
         vh: f32,
         fonts: &mut FontBook,
@@ -2168,14 +2932,12 @@ mod macos_app {
                 None
             };
             let local_trail = if pl.focused {
-                active_trail.map(|t| CursorTrail {
-                    prev_rect: [
-                        t.prev_rect[0] - local_dx,
-                        t.prev_rect[1] - local_dy,
-                        t.prev_rect[2] - local_dx,
-                        t.prev_rect[3] - local_dy,
-                    ],
-                    progress: t.progress,
+                active_trail.map(|t| {
+                    let [x0, y0, x1, y1] = t.prev_rect;
+                    CursorTrail {
+                        prev_rect: [x0 - local_dx, y0 - local_dy, x1 - local_dx, y1 - local_dy],
+                        progress: t.progress,
+                    }
                 })
             } else {
                 None
@@ -2185,14 +2947,13 @@ mod macos_app {
                 layout_yazi_pane(yazi, &pane.store, &pane.prompt, pw, sub_vh, metrics, zoom_pct)
             } else if let Some(hub) = &mut pane.agent_hub {
                 layout_agent_hub_pane(hub, &pane.store, &pane.prompt, pw, sub_vh, metrics, zoom_pct)
-            } else if pane.sysmon_fullscreen
-                && let Some(sid) = pane.active_sysmon
-                && let Some(blk) = pane.store.block(sid)
-                && let BlockBody::SysMon(state) = &blk.body
+            } else if let Some((sid, BlockBody::SysMon(state))) = pane.active_sysmon
+                .filter(|_| pane.sysmon_fullscreen)
+                .and_then(|sid| pane.store.block(sid).map(|blk| (sid, &blk.body)))
             {
                 let mut sc = Scene::new();
                 let avail_h = (sub_vh - TOP_BAR_H - 12.0).max(200.0);
-                let _ = blaze_shell::sysmon_view::layout_sysmon_block(
+                blaze_shell::sysmon_view::layout_sysmon_block(
                     &mut sc,
                     sid,
                     state,
@@ -2205,11 +2966,12 @@ mod macos_app {
                     true,
                 );
                 sc
-            } else if pane.pty_fullscreen
-                && pane.store.is_alternate_screen()
-                && let Some(tid) = pane.store.active_running_terminal()
-                && let Some(blk) = pane.store.block(tid)
-                && let BlockBody::Terminal { term, .. } = &blk.body
+            } else if let Some(BlockBody::Terminal { term, .. }) =
+                (pane.pty_fullscreen && pane.store.is_alternate_screen())
+                    .then(|| pane.store.active_running_terminal())
+                    .flatten()
+                    .and_then(|tid| pane.store.block(tid))
+                    .map(|blk| &blk.body)
             {
                 layout_fullscreen_terminal_pane(
                     term,
@@ -2226,10 +2988,7 @@ mod macos_app {
                     if !pl.focused {
                         return None;
                     }
-                    output_selection.map(|s| TextSelection {
-                        anchor: [s.anchor[0] - local_dx, s.anchor[1] - sy - local_dy],
-                        head: [s.head[0] - local_dx, s.head[1] - sy - local_dy],
-                    })
+                    output_selection.map(|s| offset_selection(s, -local_dx, -sy - local_dy))
                 };
                 let first = build_pane_scene(&LayoutInput {
                     store: &pane.store,
@@ -2359,12 +3118,11 @@ mod macos_app {
         }
 
         // 5. Safari/Chrome-style subtle bottom-left URL preview pill when hovering a clickable link.
-        if command_palette.is_none()
-            && let Some([mx, my]) = mouse_pos
-            && let Some(HitAction::OpenLink { href, .. }) = master.hit_test(mx, my)
+        if let Some(HitAction::OpenLink { href, .. }) = mouse_pos
+            .filter(|_| command_palette.is_none())
+            .and_then(|[mx, my]| master.hit_test(mx, my))
         {
-            let max_chars = (((vw * 0.55) / metrics.measure("n", TextFace::UiSmall).max(5.0))
-                .floor() as usize)
+            let max_chars = ui_index((vw * 0.55) / metrics.measure("n", TextFace::UiSmall).max(5.0))
                 .clamp(24, 96);
             let shown = blaze_shell::view::truncate_chars(&href, max_chars);
             let tw = metrics.measure(&shown, TextFace::UiSmall);
@@ -2450,12 +3208,12 @@ mod macos_app {
         origin: PaneId,
         wm: &mut TileManager<'static>,
         tile_layout: &TileLayout<'_>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> Result<PaneId, AltScreenMoveError> {
         if !wm.active_tab_panes().iter().any(|&p| p == origin) {
             return Err(AltScreenMoveError::OriginNotInActiveTab);
         }
-        let Some(src) = panes.get(&origin) else {
+        let Some(src) = panes.get_mut(&origin) else {
             return Err(AltScreenMoveError::NoRunningTerminal);
         };
         let Some(block_id) = src.active_pty.as_ref().map(|ap| ap.block_id) else {
@@ -2472,20 +3230,27 @@ mod macos_app {
         let prev_focus = wm.focused_pane();
         wm.focus_pane(origin);
         let new_pid = wm.split_focused(axis);
-        if wm.focused_pane() != new_pid {
+        if new_pid == origin || wm.focused_pane() != new_pid {
             wm.focus_pane(prev_focus);
             return Err(AltScreenMoveError::SplitFailed);
         }
 
-        let Some(src) = panes.get_mut(&origin) else {
-            unreachable!("origin pane checked above");
-        };
-        let (Some(ap), Some(handoff)) = (
-            src.active_pty.take(),
-            src.store
-                .take_running_terminal(block_id, "↗ moved to its own pane (alternate screen)"),
-        ) else {
-            unreachable!("running terminal checked above");
+        let handoff = src.active_pty.take().and_then(|ap| {
+            if let Some(terminal) = src.store.take_running_terminal(
+                block_id, "↗ moved to its own pane (alternate screen)",
+            ) {
+                Some((ap, terminal))
+            } else {
+                src.active_pty = Some(ap);
+                None
+            }
+        });
+        let Some((ap, handoff)) = handoff else {
+            if !matches!(wm.close_pane(new_pid), CloseOutcome::PaneClosed { .. }) {
+                eprintln!("blaze-shell: cannot undo split of pane {}", origin.0);
+            }
+            wm.focus_pane(prev_focus);
+            return Err(AltScreenMoveError::NoRunningTerminal);
         };
         src.pty_fullscreen = false;
         src.pty_focused = false;
@@ -2500,8 +3265,7 @@ mod macos_app {
         let new_block = dst.store.adopt_terminal(handoff);
         dst.active_pty = Some(ActivePty {
             block_id: new_block,
-            pty: ap.pty,
-            started: ap.started,
+            ..ap
         });
         dst.pty_fullscreen = true;
         dst.pty_focused = true;
@@ -2517,7 +3281,7 @@ mod macos_app {
     /// pane of the window is kept (its prompt is live) instead of quitting.
     fn close_finished_dedicated_panes(
         wm: &mut TileManager<'static>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
     ) -> bool {
         if !panes.values().any(|p| p.dedicated_tui.is_some() && p.active_pty.is_none()) {
             return false;
@@ -2534,10 +3298,10 @@ mod macos_app {
         for (pid, origin) in finished {
             match wm.close_pane(pid) {
                 CloseOutcome::PaneClosed { closed, .. } => {
-                    if let Some(mut p) = panes.remove(&closed)
-                        && let Some(ap) = p.active_pty.take()
-                    {
-                        ap.pty.hangup();
+                    if let Some(mut p) = panes.remove(&closed) {
+                        if let Some(ap) = p.active_pty.take() {
+                            ap.pty.hangup();
+                        }
                     }
                     if panes.contains_key(&origin) {
                         wm.focus_pane(origin);
@@ -2546,10 +3310,10 @@ mod macos_app {
                 }
                 CloseOutcome::TabClosed { closed_panes, .. } => {
                     for cp in closed_panes {
-                        if let Some(mut p) = panes.remove(&cp)
-                            && let Some(ap) = p.active_pty.take()
-                        {
-                            ap.pty.hangup();
+                        if let Some(mut p) = panes.remove(&cp) {
+                            if let Some(ap) = p.active_pty.take() {
+                                ap.pty.hangup();
+                            }
                         }
                     }
                     if panes.contains_key(&origin) {
@@ -2577,12 +3341,11 @@ mod macos_app {
         changed
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_palette_action(
         action: PaletteAction,
         wm: &mut TileManager<'static>,
         tile_layout: &TileLayout<'_>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         zoom_changed: &mut bool,
         pty_sizes_dirty: &mut bool,
         sidebar: &mut SidebarMotion,
@@ -2630,19 +3393,19 @@ mod macos_app {
             }
             PaletteAction::ClosePane => match wm.close_focused() {
                 CloseOutcome::PaneClosed { closed, .. } => {
-                    if let Some(mut p) = panes.remove(&closed)
-                        && let Some(ap) = p.active_pty.take()
-                    {
-                        ap.pty.hangup();
+                    if let Some(mut p) = panes.remove(&closed) {
+                        if let Some(ap) = p.active_pty.take() {
+                            ap.pty.hangup();
+                        }
                     }
                     *pty_sizes_dirty = true;
                 }
                 CloseOutcome::TabClosed { closed_panes, .. } => {
                     for pid in closed_panes {
-                        if let Some(mut p) = panes.remove(&pid)
-                            && let Some(ap) = p.active_pty.take()
-                        {
-                            ap.pty.hangup();
+                        if let Some(mut p) = panes.remove(&pid) {
+                            if let Some(ap) = p.active_pty.take() {
+                                ap.pty.hangup();
+                            }
                         }
                     }
                     *pty_sizes_dirty = true;
@@ -2654,8 +3417,7 @@ mod macos_app {
             },
             PaletteAction::ForkBranch => {
                 if let Some(p) = panes.get_mut(&wm.focused_pane()) {
-                    let _ = p.store.fork_active_branch(None);
-                    p.refresh_prompt(p.prompt.last_exit, p.prompt.last_duration_ms);
+                    p.fork_branch();
                 }
             }
             PaletteAction::OpenYazi => {
@@ -2670,7 +3432,9 @@ mod macos_app {
                     let host = p.editor.local_host.clone();
                     let home = p.home.clone();
                     let c = p.cwd().to_owned();
-                    p.agent_hub = Some(AgentHub::open(&host, &home, &c, &p.managed_agents));
+                    p.agent_hub = Some(AgentHub::open(
+                        &host, &home, &c, ActivePty::managed_agents(&p.active_pty),
+                    ));
                     p.yazi = None;
                 }
             }
@@ -2687,10 +3451,12 @@ mod macos_app {
                 }
             }
             PaletteAction::ZoomIn | PaletteAction::ZoomOut | PaletteAction::ResetZoom => {
-                let dir = match action {
-                    PaletteAction::ZoomIn => 1,
-                    PaletteAction::ZoomOut => -1,
-                    _ => 0,
+                let dir = if matches!(action, PaletteAction::ZoomIn) {
+                    1
+                } else if matches!(action, PaletteAction::ZoomOut) {
+                    -1
+                } else {
+                    0
                 };
                 if let Some(p) = panes.get_mut(&wm.focused_pane()) {
                     p.font_points = zoomed_font_points(p.font_points, dir);
@@ -2833,16 +3599,19 @@ mod macos_app {
         #[name = "BlazeMetalView"]
         struct BlazeMetalView;
 
+        // SAFETY: NSView inherits the full NSObject protocol implementation.
         unsafe impl NSObjectProtocol for BlazeMetalView {}
 
         impl BlazeMetalView {
+            // SAFETY: NSView takes an NSSize by value and returns void.
             #[unsafe(method(setFrameSize:))]
             fn set_frame_size(&self, size: NSSize) {
-                // SAFETY: forwarding the same selector to `NSView`'s superclass implementation.
+                // SAFETY: NSView implements setFrameSize: with the same ABI.
                 let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
                 dispatch_resize_event(ResizeEvent::FrameSize { size, live: self.inLiveResize() });
             }
 
+            // SAFETY: NSView's notification takes no arguments and returns void.
             #[unsafe(method(viewWillStartLiveResize))]
             fn will_start_live_resize(&self) {
                 // SAFETY: forwarding to superclass.
@@ -2850,6 +3619,7 @@ mod macos_app {
                 dispatch_resize_event(ResizeEvent::WillStartLiveResize);
             }
 
+            // SAFETY: NSView's notification takes no arguments and returns void.
             #[unsafe(method(viewDidEndLiveResize))]
             fn did_end_live_resize(&self) {
                 // SAFETY: forwarding to superclass.
@@ -2857,6 +3627,7 @@ mod macos_app {
                 dispatch_resize_event(ResizeEvent::DidEndLiveResize);
             }
 
+            // SAFETY: NSView accepts a nullable NSEvent and returns BOOL.
             #[unsafe(method(acceptsFirstMouse:))]
             fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
                 true
@@ -2884,7 +3655,7 @@ mod macos_app {
     ) -> (R, bool) {
         let (fonts, icon_atlas, image_atlas) = atlases;
 
-        let vh = size.height as f32;
+        let vh = ui_coord(size.height);
         let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
         let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
         fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
@@ -2895,15 +3666,17 @@ mod macos_app {
         for (slot, rgba) in icon_atlas.pending.drain(..) {
             renderer.upload_icon(slot, &rgba);
         }
-        let anim_ms = anim_epoch.map_or(0, |epoch| epoch.elapsed().as_millis() as u64);
+        let anim_ms = anim_epoch.map_or(0, |epoch| {
+            u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
         let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
         let (overlay_images, any_ov_anim) =
             image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
         image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
 
         let vp = ViewportUniform {
-            size: [size.width as f32, size.height as f32],
-            dpr: scale as f32,
+            size: [ui_coord(size.width), ui_coord(size.height)],
+            dpr: ui_coord(scale),
             time: 0.0,
         };
         let frame = FrameDraw {
@@ -2938,19 +3711,39 @@ mod macos_app {
         scene.overlay_text.clear();
     }
 
-    /// Synchronized Metal live-resize & external-resize handler (exact `den-native` protocol):
-    /// updates `CAMetalLayer`'s drawable size with implicit animations disabled, reflows the full
-    /// scene in place using pre-shaped text runs and path-keyed GPU images, and presents inside
-    /// the active CoreAnimation transaction (`presentsWithTransaction`) so window borders and text
-    /// move atomically with zero stretching, black gaps, or lag.
-    #[allow(clippy::too_many_arguments)]
-    fn handle_resize_event(
-        ev: ResizeEvent,
+    fn remember_sidebar_owners(owners: &mut Vec<(TabId, PaneId)>, wm: &TileManager<'_>) {
+        owners.clear();
+        owners.extend(wm.tabs().iter().map(|tab| (tab.id, tab.focused)));
+    }
+
+    #[test]
+    fn sidebar_branch_hit_stays_with_its_rendered_pane() {
+        let (mut wm, tab, first) = TileManager::new(Alloc::global());
+        let mut owners = Vec::new();
+        remember_sidebar_owners(&mut owners, &wm);
+        let second = wm.split_focused(SplitAxis::Horizontal);
+        assert!(!owners.contains(&(tab, second)));
+        assert!(owners.contains(&(tab, first)));
+        remember_sidebar_owners(&mut owners, &wm);
+        assert_eq!(owners, vec![(tab, second)]);
+    }
+
+    // Match the renderer's 128 MiB BGRA frame budget on the onscreen Metal layer.
+    // The viewport stays in logical points even when the backing texture is smaller.
+    fn drawable_size(size: NSSize, scale: f64) -> NSSize {
+        let w = (size.width * scale).round().max(1.0).min(16_384.0);
+        let h = (size.height * scale).round().max(1.0).min(16_384.0);
+        let factor = (33_554_432.0 / (w * h)).sqrt().min(1.0);
+        NSSize::new((w * factor).floor().max(1.0), (h * factor).floor().max(1.0))
+    }
+
+    /// Reflow and present the resized scene inside the active CoreAnimation transaction.
+    fn with_window_resize(
         window: &NSWindow,
         layer: &CAMetalLayer,
         renderer: &Renderer,
         wm: &TileManager<'static>,
-        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        panes: &mut std::collections::BTreeMap<PaneId, ShellApp>,
         fonts: &mut FontBook,
         icon_atlas: &mut IconAtlas,
         image_atlas: &mut ImageAtlas,
@@ -2960,12 +3753,14 @@ mod macos_app {
         has_animated_images: &mut bool,
         tile_layout: &mut TileLayout<'static>,
         composite_scene: &mut Scene,
+        sidebar_owners: &mut Vec<(TabId, PaneId)>,
         pty_sizes_dirty: &mut bool,
         dirty: &mut bool,
         last_pty_sync: &mut Instant,
         chrome: Chrome,
+        dispatch: impl FnOnce(),
     ) {
-        match ev {
+        with_resize_hook(&mut |ev| match ev {
             ResizeEvent::WillStartLiveResize => {
                 layer.setPresentsWithTransaction(true);
             }
@@ -2986,12 +3781,10 @@ mod macos_app {
                     image_atlas.set_scale(*scale);
                 }
                 *size = new_size;
-                let px_w = (size.width * *scale).round().max(1.0);
-                let px_h = (size.height * *scale).round().max(1.0);
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 layer.setContentsScale(*scale);
-                layer.setDrawableSize(NSSize::new(px_w, px_h));
+                layer.setDrawableSize(drawable_size(*size, *scale));
                 CATransaction::commit();
 
                 if !live {
@@ -3002,8 +3795,8 @@ mod macos_app {
                 let (mut scene, next_tl) = build_window_scene(
                     wm,
                     panes,
-                    size.width as f32,
-                    size.height as f32,
+                    ui_coord(size.width),
+                    ui_coord(size.height),
                     fonts,
                     cursor_vis,
                     now_ns(),
@@ -3028,7 +3821,7 @@ mod macos_app {
                 }
                 *has_animated_images = with_frame(
                     &scene, *size, *scale, Some(anim_epoch), renderer,
-                    (fonts, icon_atlas, image_atlas),
+                    (&mut *fonts, &mut *icon_atlas, &mut *image_atlas),
                     |frame| renderer.draw(layer, frame),
                 ).1;
                 if !live {
@@ -3037,9 +3830,10 @@ mod macos_app {
                 }
                 clear_draw_data(&mut scene);
                 *composite_scene = scene;
+                remember_sidebar_owners(sidebar_owners, wm);
                 *dirty = false;
             }
-        }
+        }, dispatch);
     }
 
     /// Where a window's startup time goes: with `BLAZE_SHELL_STARTUP_TRACE` set, each phase's own
@@ -3071,9 +3865,28 @@ mod macos_app {
         }
     }
 
-    pub fn run() {
+    #[derive(Default)]
+    struct WorkspaceOverlays {
+        popover: Option<ActivePopover>,
+        selection: Option<TextSelection>,
+        nav: Option<OutputNav>,
+    }
+
+    impl WorkspaceOverlays {
+        fn workspace_changed(&mut self, pty_sizes_dirty: &mut bool, dirty: &mut bool) {
+            *self = Self::default();
+            *pty_sizes_dirty = true;
+            *dirty = true;
+        }
+    }
+
+    pub fn run(args: Vec<String>) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            eprintln!("blaze-shell must run on the main thread");
+            return;
+        };
         let mut startup = StartupTrace::begin();
-        let cli = parse_cli();
+        let cli = parse_cli(args);
 
         // SAFETY: single-threaded startup before any worker thread is spawned.
         unsafe {
@@ -3083,7 +3896,25 @@ mod macos_app {
             std::env::set_var("TERM_PROGRAM", "blaze-shell");
         }
 
-        let mtm = MainThreadMarker::new().expect("blaze-shell must run on the main thread");
+        // Publish the terminal environment before AppKit can start worker threads.
+        let term_home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+        use blaze_shell::term_server::{ENV_TERM_API, ENV_TERM_SOCK, start_global_with_env};
+        let term_server = start_global_with_env(&term_home, |socket| {
+            // SAFETY: startup is single-threaded. This callback runs before the
+            // listener starts, or after setup/spawn failure with no listener.
+            unsafe {
+                if let Some(path) = socket {
+                    std::env::set_var(ENV_TERM_SOCK, path);
+                    std::env::set_var(ENV_TERM_API, "1");
+                } else {
+                    std::env::remove_var(ENV_TERM_SOCK);
+                    std::env::remove_var(ENV_TERM_API);
+                }
+            }
+        });
+        let mut last_term_rev = term_server.revision();
+        startup.mark("term server");
+
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(if cli.screenshot.is_some() {
             NSApplicationActivationPolicy::Accessory
@@ -3153,7 +3984,11 @@ mod macos_app {
         window.makeFirstResponder(Some(&view));
 
         startup.mark("window and view");
-        let renderer = Renderer::new(MTLCreateSystemDefaultDevice().expect("no Metal GPU device"));
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("blaze-shell: no Metal GPU device");
+            std::process::exit(1);
+        };
+        let renderer = Renderer::new(device);
         startup.mark("metal renderer");
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(renderer.device()));
@@ -3176,7 +4011,6 @@ mod macos_app {
         if cli.screenshot.is_none() {
             window.center();
             window.makeKeyAndOrderFront(None);
-            #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
         }
 
@@ -3190,15 +4024,10 @@ mod macos_app {
         startup.mark("fonts and atlases");
         let mut size = view.bounds().size;
         layer.setContentsScale(scale);
-        layer.setDrawableSize(NSSize::new(size.width * scale, size.height * scale));
-
-        let term_home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-        let term_server = blaze_shell::term_server::start_global(&term_home);
-        let mut last_term_rev = term_server.revision();
-        startup.mark("term server");
+        layer.setDrawableSize(drawable_size(size, scale));
 
         let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
-        let mut panes: std::collections::HashMap<PaneId, ShellApp> = std::collections::HashMap::new();
+        let mut panes: std::collections::BTreeMap<PaneId, ShellApp> = std::collections::BTreeMap::new();
         let mut first_pane = ShellApp::new_in(cli.cwd.as_deref());
         startup.mark("first pane");
         let first_metrics = fonts.metrics(first_pane.font_points);
@@ -3245,8 +4074,9 @@ mod macos_app {
 
             let (_, tab2_pane_id) = wm.new_tab();
             panes.insert(tab2_pane_id, ShellApp::new_in(Some(&demo_cwd)));
-            let _ = wm.select_tab_slot(1);
-            wm.focus_pane(first_pane_id);
+            if !wm.focus_pane_anywhere(first_pane_id) {
+                eprintln!("blaze-shell: first demo pane is missing");
+            }
 
             // Also preview the rich `site/` folder hover popover if present!
             let site_dir = std::path::Path::new(&demo_cwd).join("site");
@@ -3265,8 +4095,8 @@ mod macos_app {
             let (scene, _) = build_window_scene(
                 &wm,
                 &mut panes,
-                size.width as f32,
-                size.height as f32,
+                ui_coord(size.width),
+                ui_coord(size.height),
                 &mut fonts,
                 true,
                 frame_now,
@@ -3279,13 +4109,14 @@ mod macos_app {
                 None,
                 None,
                 if cli.sidebar {
-                    Chrome::docked(size.width as f32)
+                    Chrome::docked(ui_coord(size.width))
                 } else {
-                    Chrome::hidden(size.width as f32)
+                    Chrome::hidden(ui_coord(size.width))
                 },
             );
-            let w_px = (size.width * scale).round().max(1.0) as usize;
-            let h_px = (size.height * scale).round().max(1.0) as usize;
+            let pixels = drawable_size(size, scale);
+            let w_px = usize::try_from(ui_units(pixels.width)).unwrap_or(16_384);
+            let h_px = usize::try_from(ui_units(pixels.height)).unwrap_or(16_384);
             let (capture, _) = with_frame(
                 &scene, size, scale, None, &renderer,
                 (&mut fonts, &mut icon_atlas, &mut image_atlas),
@@ -3311,6 +4142,7 @@ mod macos_app {
         let mut was_key_window = window.isKeyWindow();
         let mut pty_sizes_dirty = false;
         let mut composite_scene = Scene::new();
+        let mut sidebar_owners = Vec::new();
         let mut tile_layout = TileLayout::empty(heap.alloc());
         let mut dragging_split: Option<SplitHandle> = None;
         let mut dragging_agent_sidebar = false;
@@ -3336,9 +4168,7 @@ mod macos_app {
         let mut pending_drag: Option<PendingDrag> = None;
         let mut selecting_composer = false;
         let mut selecting_output = false;
-        let mut output_selection: Option<TextSelection> = None;
-        let mut output_nav: Option<OutputNav> = None;
-        let mut active_popover: Option<ActivePopover> = None;
+        let mut overlays = WorkspaceOverlays::default();
         let mut popup_engaged = false;
         let mut zoom_changed = false;
         let mut cur_cursor: Option<CursorKind> = None;
@@ -3359,22 +4189,12 @@ mod macos_app {
         let mut chrome: Chrome;
         let mut traffic_lights_shown: Option<bool> = None;
 
-        macro_rules! workspace_changed {
-            () => {{
-                active_popover = None;
-                output_selection = None;
-                output_nav = None;
-                pty_sizes_dirty = true;
-                dirty = true;
-            }};
-        }
-
         loop {
             let mut quit = false;
             // Sidebar geometry for this iteration's events and frame; the traffic lights live
             // in the sidebar, so they show only while it does.
             let now_s = anim_epoch.elapsed().as_secs_f64();
-            chrome = sidebar.chrome(size.width as f32, now_s);
+            chrome = sidebar.chrome(ui_coord(size.width), now_s);
             if sidebar.moving(now_s) {
                 dirty = true;
             }
@@ -3391,19 +4211,12 @@ mod macos_app {
                     was_hidden,
                 ));
                 let mut events: Vec<Retained<NSEvent>> = Vec::with_capacity(8);
-                // Recreate the closure at each dispatch so it only borrows state during the hook.
-                macro_rules! resize_handler {
-                    () => {
-                        |rev: ResizeEvent| handle_resize_event(
-                            rev, &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
-                            &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
-                            &mut has_animated_images, &mut tile_layout, &mut composite_scene,
-                            &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
-                        )
-                    };
-                }
-                {
-                    with_resize_hook(&mut resize_handler!(), || {
+                with_window_resize(
+                    &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
+                    &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
+                    &mut has_animated_images, &mut tile_layout, &mut composite_scene,
+                    &mut sidebar_owners, &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
+                    || {
                         if let Some(first) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
                             NSEventMask::Any,
                             Some(&until),
@@ -3411,17 +4224,19 @@ mod macos_app {
                             true,
                         ) {
                             events.push(first);
-                            while let Some(more) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                                NSEventMask::Any,
-                                None,
-                                mode,
-                                true,
-                            ) {
+                            // Leave excess events queued in AppKit for the next frame.
+                            while events.len() < 1024 {
+                                let Some(more) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                                    NSEventMask::Any,
+                                    None,
+                                    mode,
+                                    true,
+                                ) else { break };
                                 events.push(more);
                             }
                         }
-                    });
-                }
+                    },
+                );
                 for ev in events {
                     match ev.r#type() {
                         NSEventType::KeyDown if window.isKeyWindow() => {
@@ -3476,14 +4291,11 @@ mod macos_app {
                             // 0. `Cmd+F` / `Cmd+G` / `Cmd+Shift+G` / `Cmd+E`: native Find in Scrollback & Output!
                             if flags.contains(NSEventModifierFlags::Command) && !ctrl && !alt {
                                 if !shift && (key == Key::KeyF || lower == "f") {
-                                    let initial = output_selection.and_then(|doc_sel| {
+                                    let initial = overlays.selection.and_then(|doc_sel| {
                                         let sy = panes
                                             .get(&wm.focused_pane())
                                             .map_or(0.0, |p| p.scroll_y);
-                                        let screen_sel = TextSelection {
-                                            anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - sy],
-                                            head: [doc_sel.head[0], doc_sel.head[1] - sy],
-                                        };
+                                        let screen_sel = offset_selection(doc_sel, 0.0, -sy);
                                         let (_, txt) = compute_text_selection(
                                             &composite_scene.text_runs,
                                             fonts.cell_metrics(focused_font_points(&wm, &panes)),
@@ -3494,7 +4306,7 @@ mod macos_app {
                                         (!t.is_empty() && !t.contains('\n')).then(|| t.to_owned())
                                     });
                                     command_palette = None;
-                                    active_popover = None;
+                                    overlays.popover = None;
                                     if let Some(fb) = &mut find_bar {
                                         if let Some(init) = initial {
                                             *fb = blaze_shell::find::FindBar::new(Some(&init));
@@ -3508,14 +4320,11 @@ mod macos_app {
                                     continue;
                                 }
                                 if !shift && (key == Key::KeyE || lower == "e") {
-                                    if let Some(doc_sel) = output_selection {
+                                    if let Some(doc_sel) = overlays.selection {
                                         let sy = panes
                                             .get(&wm.focused_pane())
                                             .map_or(0.0, |p| p.scroll_y);
-                                        let screen_sel = TextSelection {
-                                            anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - sy],
-                                            head: [doc_sel.head[0], doc_sel.head[1] - sy],
-                                        };
+                                        let screen_sel = offset_selection(doc_sel, 0.0, -sy);
                                         let (_, txt) = compute_text_selection(
                                             &composite_scene.text_runs,
                                             fonts.cell_metrics(focused_font_points(&wm, &panes)),
@@ -3639,7 +4448,7 @@ mod macos_app {
                                 command_palette = if command_palette.is_some() {
                                     None
                                 } else {
-                                    active_popover = None;
+                                    overlays.popover = None;
                                     Some(CommandPalette::open())
                                 };
                                 dirty = true;
@@ -3689,7 +4498,7 @@ mod macos_app {
                             if ctrl && !flags.contains(NSEventModifierFlags::Command) && key == Key::Tab {
                                 let delta = if shift { -1 } else { 1 };
                                 if wm.cycle_tab(delta).is_some() {
-                                    workspace_changed!();
+                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                 }
                                 continue;
                             }
@@ -3707,14 +4516,14 @@ mod macos_app {
                                     } else {
                                         let new_pid = wm.split_focused(auto_split_axis(&tile_layout));
                                         panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                        workspace_changed!();
+                                        overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                     }
                                     continue;
                                 }
                                 // 2. `Cmd+S`: toggle collapsible left workspace & fork-hierarchy sidebar.
                                 if (key == Key::KeyS || lower == "s") && !ctrl && !alt && !shift {
                                     sidebar.toggle_dock(now_s);
-                                    active_popover = None;
+                                    overlays.popover = None;
                                     pty_sizes_dirty = true;
                                     dirty = true;
                                     continue;
@@ -3727,25 +4536,14 @@ mod macos_app {
                                         .unwrap_or_else(|| "/".to_owned());
                                     let (_, new_pid) = wm.new_tab();
                                     panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                    workspace_changed!();
+                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                     continue;
                                 }
                                 // 3. `Cmd+1..9`: switch directly to workspace tab # (9 = last tab).
-                                let tab_slot = match key {
-                                    Key::Digit1 => Some(1),
-                                    Key::Digit2 => Some(2),
-                                    Key::Digit3 => Some(3),
-                                    Key::Digit4 => Some(4),
-                                    Key::Digit5 => Some(5),
-                                    Key::Digit6 => Some(6),
-                                    Key::Digit7 => Some(7),
-                                    Key::Digit8 => Some(8),
-                                    Key::Digit9 => Some(9),
-                                    _ => None,
-                                };
-                                if let Some(slot) = tab_slot && !ctrl && !alt && !shift {
+                                let unmodified_slot = digit_slot(key).filter(|_| !ctrl && !alt && !shift);
+                                if let Some(slot) = unmodified_slot {
                                     if wm.select_tab_slot(slot).is_some() {
-                                        workspace_changed!();
+                                        overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                     }
                                     continue;
                                 }
@@ -3762,29 +4560,29 @@ mod macos_app {
                                         .unwrap_or_else(|| "/".to_owned());
                                     let new_pid = wm.split_focused(axis);
                                     panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                    workspace_changed!();
+                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                     continue;
                                 }
                                 // 5. `Cmd+W`: close focused pane -> collapse split -> close tab -> quit if last.
                                 if key == Key::KeyW && !ctrl && !alt {
                                     match wm.close_focused() {
                                         CloseOutcome::PaneClosed { closed, .. } => {
-                                            if let Some(mut p) = panes.remove(&closed)
-                                                && let Some(ap) = p.active_pty.take()
-                                            {
-                                                ap.pty.hangup();
-                                            }
-                                            workspace_changed!();
-                                        }
-                                        CloseOutcome::TabClosed { closed_panes, .. } => {
-                                            for pid in closed_panes {
-                                                if let Some(mut p) = panes.remove(&pid)
-                                                    && let Some(ap) = p.active_pty.take()
-                                                {
+                                            if let Some(mut p) = panes.remove(&closed) {
+                                                if let Some(ap) = p.active_pty.take() {
                                                     ap.pty.hangup();
                                                 }
                                             }
-                                            workspace_changed!();
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                        }
+                                        CloseOutcome::TabClosed { closed_panes, .. } => {
+                                            for pid in closed_panes {
+                                                if let Some(mut p) = panes.remove(&pid) {
+                                                    if let Some(ap) = p.active_pty.take() {
+                                                        ap.pty.hangup();
+                                                    }
+                                                }
+                                            }
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                         }
                                         CloseOutcome::LastPaneInLastTab => {
                                             quit = true;
@@ -3800,8 +4598,8 @@ mod macos_app {
                                 // 6. `Cmd+Shift+Enter`: zoom / unzoom focused pane.
                                 if shift && !ctrl && !alt && matches!(key, Key::Enter | Key::NumpadEnter) {
                                     if wm.toggle_zoom() {
-                                        active_popover = None;
-                                        output_selection = None;
+                                        overlays.popover = None;
+                                        overlays.selection = None;
                                         pty_sizes_dirty = true;
                                         dirty = true;
                                     }
@@ -3809,39 +4607,17 @@ mod macos_app {
                                 }
                                 // 7. `Cmd+Opt+Arrow` or `Cmd+Opt+H/J/K/L`: spatial directional pane focus.
                                 if alt && !ctrl {
-                                    let dir = match key {
-                                        Key::ArrowLeft | Key::KeyH => Some(FocusDir::Left),
-                                        Key::ArrowRight | Key::KeyL => Some(FocusDir::Right),
-                                        Key::ArrowUp | Key::KeyK => Some(FocusDir::Up),
-                                        Key::ArrowDown | Key::KeyJ => Some(FocusDir::Down),
-                                        _ => None,
-                                    };
-                                    if let Some(d) = dir {
-                                        let area = HitRect::new(
-                                            0.0,
-                                            TOP_BAR_H,
-                                            size.width as f32,
-                                            size.height as f32,
-                                        );
+                                    if let Some(d) = focus_direction(key) {
+                                        let area = chrome.content(ui_coord(size.width), ui_coord(size.height));
                                         if wm.focus_direction(d, area.into(), TILE_GAP).is_some() {
-                                            active_popover = None;
-                                            output_selection = None;
-                                            output_nav = None;
-                                            dirty = true;
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                         }
                                         continue;
                                     }
                                 }
                                 // 8. `Cmd+Ctrl+Arrow` (resize split) & `Cmd+Ctrl+=` (equalize splits).
                                 if ctrl && !alt {
-                                    let dir = match key {
-                                        Key::ArrowLeft | Key::KeyH => Some(FocusDir::Left),
-                                        Key::ArrowRight | Key::KeyL => Some(FocusDir::Right),
-                                        Key::ArrowUp | Key::KeyK => Some(FocusDir::Up),
-                                        Key::ArrowDown | Key::KeyJ => Some(FocusDir::Down),
-                                        _ => None,
-                                    };
-                                    if let Some(d) = dir {
+                                    if let Some(d) = focus_direction(key) {
                                         if wm.nudge_focused_split(d, 0.05) {
                                             pty_sizes_dirty = true;
                                             dirty = true;
@@ -3864,7 +4640,7 @@ mod macos_app {
                                         wm.cycle_pane(delta).is_some()
                                     };
                                     if changed {
-                                        workspace_changed!();
+                                        overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                     }
                                     continue;
                                 }
@@ -3911,8 +4687,8 @@ mod macos_app {
                                                     HitRect::new(
                                                         0.0,
                                                         TOP_BAR_H,
-                                                        size.width as f32,
-                                                        size.height as f32,
+                                                        ui_coord(size.width),
+                                                        ui_coord(size.height),
                                                     )
                                                 });
                                             let (_, raw_rows) = grid_for_rect(pane_rect, fonts.metrics(pane.font_points), scale);
@@ -3944,9 +4720,7 @@ mod macos_app {
                                         dirty = true;
                                     } else {
                                         // Zoom only the focused pane's text.
-                                        let pane = panes
-                                            .get_mut(&wm.focused_pane())
-                                            .expect("focused pane must exist");
+                                        let Some(pane) = panes.get_mut(&wm.focused_pane()) else { continue };
                                         pane.font_points = zoomed_font_points(pane.font_points, dir);
                                         zoom_changed = true;
                                         dirty = true;
@@ -3959,9 +4733,7 @@ mod macos_app {
                                 }
                             }
 
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
 
                             // Per-pane macOS Command shortcuts (`Cmd+Escape`, `Cmd+K/B/A/C/X/V/Z` & line navigation).
                             if flags.contains(NSEventModifierFlags::Command) {
@@ -3980,46 +4752,52 @@ mod macos_app {
                                 }
                                 // Navigation & editing inside the composer when no PTY accepts input.
                                 if !shell.pty_accepts_input() {
-                                    match key {
-                                        Key::ArrowLeft => {
+                                    match edit_key(key) {
+                                        EditKey::ArrowLeft => {
                                             shell.editor.move_home(shift);
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                             continue;
                                         }
-                                        Key::ArrowRight => {
+                                        EditKey::ArrowRight => {
                                             shell.editor.move_end(shift);
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                             continue;
                                         }
-                                        Key::Backspace => {
+                                        EditKey::Backspace => {
                                             shell.editor.kill_to_line_start();
                                             popup_engaged = false;
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                             continue;
                                         }
-                                        _ => {}
+                                        EditKey::Text | EditKey::Enter | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                        | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                        | EditKey::ArrowDown | EditKey::ArrowUp | EditKey::NumpadEnter
+                                        | EditKey::Escape => {}
                                     }
                                 } else if let Some(ap) = &shell.active_pty {
                                     // Standard macOS terminal Command line-editing shortcuts inside PTYs
                                     // (Claude Code, zsh, vim, etc.): Cmd+Backspace -> Ctrl+U,
                                     // Cmd+Left -> Ctrl+A, Cmd+Right -> Ctrl+E.
-                                    match key {
-                                        Key::Backspace => {
+                                    match edit_key(key) {
+                                        EditKey::Backspace => {
                                             ap.pty.write_all(b"\x15");
                                             continue;
                                         }
-                                        Key::ArrowLeft => {
+                                        EditKey::ArrowLeft => {
                                             ap.pty.write_all(b"\x01");
                                             continue;
                                         }
-                                        Key::ArrowRight => {
+                                        EditKey::ArrowRight => {
                                             ap.pty.write_all(b"\x05");
                                             continue;
                                         }
-                                        _ => {}
+                                        EditKey::Text | EditKey::Enter | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                        | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                        | EditKey::ArrowDown | EditKey::ArrowUp | EditKey::NumpadEnter
+                                        | EditKey::Escape => {}
                                     }
                                 }
 
@@ -4028,13 +4806,12 @@ mod macos_app {
                                         shell.store.clear_active_branch();
                                         shell.scroll_y = 0.0;
                                         shell.auto_scroll_bottom = true;
-                                        output_selection = None;
+                                        overlays.selection = None;
                                         dirty = true;
                                         continue;
                                     }
                                     "b" if !shell.pty_accepts_input() => {
-                                        let _ = shell.store.fork_active_branch(None);
-                                        shell.refresh_prompt(shell.prompt.last_exit, shell.prompt.last_duration_ms);
+                                        shell.fork_branch();
                                         dirty = true;
                                         continue;
                                     }
@@ -4050,7 +4827,7 @@ mod macos_app {
                                         continue;
                                     }
                                     "a" if !shell.pty_accepts_input() => {
-                                        output_selection = None;
+                                        overlays.selection = None;
                                         shell.editor.select_all();
                                         dirty = true;
                                         continue;
@@ -4066,11 +4843,8 @@ mod macos_app {
                                     }
                                     "c" => {
                                         // Copy selected output/scrollback text first, else composer selection, else full line!
-                                        if let Some(doc_sel) = output_selection {
-                                            let screen_sel = TextSelection {
-                                                anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - shell.scroll_y],
-                                                head: [doc_sel.head[0], doc_sel.head[1] - shell.scroll_y],
-                                            };
+                                        if let Some(doc_sel) = overlays.selection {
+                                            let screen_sel = offset_selection(doc_sel, 0.0, -shell.scroll_y);
                                             let (_, selected) = compute_text_selection(
                                                 &composite_scene.text_runs,
                                                 fonts.cell_metrics(shell.font_points),
@@ -4098,11 +4872,9 @@ mod macos_app {
                                         let t = unsafe { NSPasteboardTypeString };
                                         if let Some(s) = pb.stringForType(t) {
                                             let pasted = s.to_string();
-                                            if shell.pty_accepts_input()
-                                                && let Some(ap) = &shell.active_pty
-                                            {
-                                                if let Some(blk) = shell.store.block(ap.block_id)
-                                                    && let BlockBody::Terminal { term, .. } = &blk.body
+                                            if let Some(ap) = shell.active_pty.as_ref().filter(|_| shell.pty_accepts_input()) {
+                                                if let Some(BlockBody::Terminal { term, .. }) =
+                                                    shell.store.block(ap.block_id).map(|blk| &blk.body)
                                                 {
                                                     let mut data = pasted.into_bytes();
                                                     let p = blaze_vt::input::paste::encode(
@@ -4139,7 +4911,7 @@ mod macos_app {
                             if let Some(sid) = shell.active_sysmon {
                                 let vis_rows = if shell.sysmon_fullscreen {
                                     blaze_shell::sysmon_view::visible_rows_for_height(
-                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                        Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                         true,
                                         false,
                                     )
@@ -4147,21 +4919,24 @@ mod macos_app {
                                     blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
                                 };
                                 let mut close_sysmon = false;
-                                if let Some(blk) = shell.store.block_mut(sid)
-                                    && let BlockBody::SysMon(sm) = &mut blk.body
-                                    && sm.running
+                                if let Some(BlockBody::SysMon(sm)) = shell.store.block_mut(sid)
+                                    .filter(|blk| blk.is_pinned_live())
+                                    .map(|blk| &mut blk.body)
                                 {
                                     let handled = if sm.confirm_kill.is_some() {
-                                        match key {
-                                            Key::Escape => {
+                                        match edit_key(key) {
+                                            EditKey::Escape => {
                                                 sm.cancel_kill();
                                                 true
                                             }
-                                            Key::Enter | Key::NumpadEnter => {
+                                            EditKey::Enter | EditKey::NumpadEnter => {
                                                 sm.confirm_kill_selected(false);
                                                 true
                                             }
-                                            _ => {
+                                            EditKey::Text | EditKey::Backspace | EditKey::Space | EditKey::Tab
+                                            | EditKey::Delete | EditKey::End | EditKey::Home | EditKey::PageDown
+                                            | EditKey::PageUp | EditKey::ArrowDown | EditKey::ArrowLeft
+                                            | EditKey::ArrowRight | EditKey::ArrowUp => {
                                                 let txt = keys::text_of(&ev);
                                                 if txt == "y" || txt == "Y" {
                                                     sm.confirm_kill_selected(false);
@@ -4174,17 +4949,17 @@ mod macos_app {
                                             }
                                         }
                                     } else if sm.filter_focused {
-                                        match key {
-                                            Key::Escape => {
+                                        match edit_key(key) {
+                                            EditKey::Escape => {
                                                 sm.filter_focused = false;
                                                 sm.clear_filter();
                                                 true
                                             }
-                                            Key::Enter | Key::NumpadEnter => {
+                                            EditKey::Enter | EditKey::NumpadEnter => {
                                                 sm.filter_focused = false;
                                                 true
                                             }
-                                            Key::Backspace => {
+                                            EditKey::Backspace => {
                                                 if flags.contains(NSEventModifierFlags::Command) {
                                                     sm.clear_filter();
                                                 } else {
@@ -4192,15 +4967,17 @@ mod macos_app {
                                                 }
                                                 true
                                             }
-                                            Key::ArrowUp => {
+                                            EditKey::ArrowUp => {
                                                 sm.move_selection(-1, vis_rows);
                                                 true
                                             }
-                                            Key::ArrowDown => {
+                                            EditKey::ArrowDown => {
                                                 sm.move_selection(1, vis_rows);
                                                 true
                                             }
-                                            _ if !flags.contains(NSEventModifierFlags::Command)
+                                            EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                            | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                            | EditKey::ArrowLeft | EditKey::ArrowRight if !flags.contains(NSEventModifierFlags::Command)
                                                 && !ctrl
                                                 && !alt =>
                                             {
@@ -4214,12 +4991,14 @@ mod macos_app {
                                                 }
                                                 any
                                             }
-                                            _ => false,
+                                            EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                            | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                            | EditKey::ArrowLeft | EditKey::ArrowRight => false,
                                         }
                                     } else if !flags.contains(NSEventModifierFlags::Command) && !alt {
                                         let txt = keys::text_of(&ev);
-                                        match key {
-                                            Key::Escape => {
+                                        match edit_key(key) {
+                                            EditKey::Escape => {
                                                 if !sm.filter_input.is_empty() {
                                                     sm.clear_filter();
                                                 } else {
@@ -4228,40 +5007,41 @@ mod macos_app {
                                                 }
                                                 true
                                             }
-                                            Key::ArrowUp => {
+                                            EditKey::ArrowUp => {
                                                 sm.move_selection(-1, vis_rows);
                                                 true
                                             }
-                                            Key::ArrowDown => {
+                                            EditKey::ArrowDown => {
                                                 sm.move_selection(1, vis_rows);
                                                 true
                                             }
-                                            Key::ArrowLeft => {
+                                            EditKey::ArrowLeft => {
                                                 sm.collapse_or_parent(vis_rows);
                                                 true
                                             }
-                                            Key::ArrowRight => {
+                                            EditKey::ArrowRight => {
                                                 sm.expand_or_child(vis_rows);
                                                 true
                                             }
-                                            Key::PageUp => {
-                                                sm.move_selection(-(vis_rows as isize), vis_rows);
+                                            EditKey::PageUp => {
+                                                sm.move_selection(-(isize::try_from(vis_rows).unwrap_or(isize::MAX)), vis_rows);
                                                 true
                                             }
-                                            Key::PageDown => {
-                                                sm.move_selection(vis_rows as isize, vis_rows);
+                                            EditKey::PageDown => {
+                                                sm.move_selection(isize::try_from(vis_rows).unwrap_or(isize::MAX), vis_rows);
                                                 true
                                             }
-                                            Key::Space | Key::Enter | Key::NumpadEnter => {
+                                            EditKey::Space | EditKey::Enter | EditKey::NumpadEnter => {
                                                 sm.toggle_selected_collapse();
                                                 true
                                             }
-                                            _ if ctrl && key == Key::KeyC => {
+                                            EditKey::Text if ctrl && key == Key::KeyC => {
                                                 sm.running = false;
                                                 close_sysmon = true;
                                                 true
                                             }
-                                            _ if !ctrl => match txt.as_str() {
+                                            EditKey::Text | EditKey::Backspace | EditKey::Tab | EditKey::Delete | EditKey::End
+                                            | EditKey::Home if !ctrl => match txt.as_str() {
                                                 "q" => {
                                                     sm.running = false;
                                                     close_sysmon = true;
@@ -4331,7 +5111,8 @@ mod macos_app {
                                                 }
                                                 _ => false,
                                             },
-                                            _ => false,
+                                            EditKey::Text | EditKey::Backspace | EditKey::Tab | EditKey::Delete | EditKey::End
+                                            | EditKey::Home => false,
                                         }
                                     } else {
                                         false
@@ -4350,15 +5131,16 @@ mod macos_app {
                             // 0a. Native `y` (Yazi 3-column file manager) keyboard handling.
                             if let Some(yazi) = &mut shell.yazi {
                                 let text = keys::text_of(&ev);
-                                let kname = match key {
-                                    Key::Escape => "Escape",
-                                    Key::Enter | Key::NumpadEnter => "Enter",
-                                    Key::Backspace => "Backspace",
-                                    Key::ArrowUp => "Up",
-                                    Key::ArrowDown => "Down",
-                                    Key::ArrowLeft => "Left",
-                                    Key::ArrowRight => "Right",
-                                    _ => "",
+                                let kname = match edit_key(key) {
+                                    EditKey::Escape => "Escape",
+                                    EditKey::Enter | EditKey::NumpadEnter => "Enter",
+                                    EditKey::Backspace => "Backspace",
+                                    EditKey::ArrowUp => "Up",
+                                    EditKey::ArrowDown => "Down",
+                                    EditKey::ArrowLeft => "Left",
+                                    EditKey::ArrowRight => "Right",
+                                    EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete | EditKey::End | EditKey::Home
+                                    | EditKey::PageDown | EditKey::PageUp => "",
                                 };
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
                                 let act = yazi.handle_key(kname, ch);
@@ -4371,16 +5153,9 @@ mod macos_app {
                                         shell.yazi = None;
                                         let dir_s = dir.to_string_lossy().into_owned();
                                         if dir_s != shell.prompt.cwd {
-                                            let cmd = if dir_s.contains(' ') {
-                                                format!("cd \"{dir_s}\"")
-                                            } else {
-                                                format!("cd {dir_s}")
-                                            };
+                                            let cmd = format!("cd {}", local_path_literal(&dir_s));
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, false);
                                         }
                                     }
@@ -4398,15 +5173,16 @@ mod macos_app {
                             // 0b. Native `agent` multi-server interactive fleet hub keyboard handling.
                             if let Some(hub) = &mut shell.agent_hub {
                                 let text = keys::text_of(&ev);
-                                let kname = match key {
-                                    Key::Escape => "Escape",
-                                    Key::Enter | Key::NumpadEnter => "Enter",
-                                    Key::Backspace => "Backspace",
-                                    Key::ArrowUp => "Up",
-                                    Key::ArrowDown => "Down",
-                                    Key::PageUp => "PageUp",
-                                    Key::PageDown => "PageDown",
-                                    _ => "",
+                                let kname = match edit_key(key) {
+                                    EditKey::Escape => "Escape",
+                                    EditKey::Enter | EditKey::NumpadEnter => "Enter",
+                                    EditKey::Backspace => "Backspace",
+                                    EditKey::ArrowUp => "Up",
+                                    EditKey::ArrowDown => "Down",
+                                    EditKey::PageUp => "PageUp",
+                                    EditKey::PageDown => "PageDown",
+                                    EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete | EditKey::End | EditKey::Home
+                                    | EditKey::ArrowLeft | EditKey::ArrowRight => "",
                                 };
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
                                 match hub.handle_key(kname, ch) {
@@ -4423,10 +5199,7 @@ mod macos_app {
                                     } => {
                                         shell.agent_hub = None;
                                         let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                        let cpx = (
-                                            fonts.metrics(shell.font_points).cell_w as u32,
-                                            fonts.metrics(shell.font_points).cell_h as u32,
-                                        );
+                                        let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                         shell.launch_agent_session(
                                             &host, is_remote, &cwd, prompt, cols, rows, cpx,
                                         );
@@ -4437,22 +5210,23 @@ mod macos_app {
                             }
 
                             // 0c. Vim Scrollback / Output Navigation Mode (`h`/`j`/`k`/`l`, `v`/`V`, `y` over outputs!).
-                            if let Some(mut nav) = output_nav {
+                            if let Some(mut nav) = overlays.nav {
                                 let text = keys::text_of(&ev);
                                 let m = fonts.cell_metrics(shell.font_points);
                                 let vlines = extract_visual_lines(
                                     &composite_scene.text_runs,
                                     m,
                                     TOP_BAR_H,
-                                    size.height as f32,
+                                    ui_coord(size.height),
                                 );
-                                if vlines.is_empty() {
-                                    output_nav = None;
+                                nav.line = nav.line.min(vlines.len().saturating_sub(1));
+                                let Some(line) = vlines.get(nav.line) else {
+                                    overlays.nav = None;
                                     dirty = true;
                                     continue;
-                                }
-                                nav.line = nav.line.min(vlines.len() - 1);
-                                let max_col = vlines[nav.line].chars.len().saturating_sub(1);
+                                };
+                                let row = &line.chars;
+                                let max_col = row.len().saturating_sub(1);
                                 nav.col = nav.col.min(max_col);
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
 
@@ -4461,15 +5235,15 @@ mod macos_app {
                                     if ch == Some('g') {
                                         nav.line = 0;
                                         nav.col = 0;
-                                        output_nav = Some(nav);
+                                        overlays.nav = Some(nav);
                                         dirty = true;
                                         continue;
                                     }
                                 }
 
                                 let mut keep = true;
-                                match (key, ch) {
-                                    (Key::Escape, _) => {
+                                match (edit_key(key), ch) {
+                                    (EditKey::Escape, _) => {
                                         if nav.visual.is_some() {
                                             nav.visual = None;
                                         } else {
@@ -4482,13 +5256,13 @@ mod macos_app {
                                             shell.editor.enter_vim_insert();
                                         }
                                     }
-                                    (Key::ArrowLeft, _) | (_, Some('h')) => {
+                                    (EditKey::ArrowLeft, _) | (_, Some('h')) => {
                                         nav.col = nav.col.saturating_sub(1);
                                     }
-                                    (Key::ArrowRight, _) | (_, Some('l')) => {
+                                    (EditKey::ArrowRight, _) | (_, Some('l')) => {
                                         nav.col = (nav.col + 1).min(max_col);
                                     }
-                                    (Key::ArrowUp, _) | (_, Some('k')) => {
+                                    (EditKey::ArrowUp, _) | (_, Some('k')) => {
                                         if nav.line > 0 {
                                             nav.line -= 1;
                                         } else if shell.scroll_y > 0.0 {
@@ -4496,7 +5270,7 @@ mod macos_app {
                                             shell.auto_scroll_bottom = false;
                                         }
                                     }
-                                    (Key::ArrowDown, _) | (_, Some('j')) => {
+                                    (EditKey::ArrowDown, _) | (_, Some('j')) => {
                                         if nav.line + 1 < vlines.len() {
                                             nav.line += 1;
                                         } else if nav.visual.is_none() {
@@ -4509,23 +5283,21 @@ mod macos_app {
                                     (_, Some('g')) => nav.pending_g = true,
                                     (_, Some('G')) => nav.line = vlines.len() - 1,
                                     (_, Some('w')) => {
-                                        let row = &vlines[nav.line].chars;
                                         let mut c = nav.col;
-                                        while c < row.len() && !row[c].1.is_whitespace() {
+                                        while row.get(c).is_some_and(|cell| !cell.1.is_whitespace()) {
                                             c += 1;
                                         }
-                                        while c < row.len() && row[c].1.is_whitespace() {
+                                        while row.get(c).is_some_and(|cell| cell.1.is_whitespace()) {
                                             c += 1;
                                         }
                                         nav.col = c.min(max_col);
                                     }
                                     (_, Some('b')) => {
-                                        let row = &vlines[nav.line].chars;
                                         let mut c = nav.col.saturating_sub(1);
-                                        while c > 0 && row[c].1.is_whitespace() {
+                                        while c > 0 && row.get(c).is_some_and(|cell| cell.1.is_whitespace()) {
                                             c -= 1;
                                         }
-                                        while c > 0 && !row[c - 1].1.is_whitespace() {
+                                        while c > 0 && row.get(c - 1).is_some_and(|cell| !cell.1.is_whitespace()) {
                                             c -= 1;
                                         }
                                         nav.col = c;
@@ -4533,16 +5305,20 @@ mod macos_app {
                                     (_, Some('v')) => {
                                         nav.visual = match nav.visual {
                                             Some((_, _, OutputVisualMode::Char)) => None,
-                                            _ => Some((nav.line, nav.col, OutputVisualMode::Char)),
+                                            None | Some((_, _, OutputVisualMode::Line)) => {
+                                                Some((nav.line, nav.col, OutputVisualMode::Char))
+                                            }
                                         };
                                     }
                                     (_, Some('V')) => {
                                         nav.visual = match nav.visual {
                                             Some((_, _, OutputVisualMode::Line)) => None,
-                                            _ => Some((nav.line, nav.col, OutputVisualMode::Line)),
+                                            None | Some((_, _, OutputVisualMode::Char)) => {
+                                                Some((nav.line, nav.col, OutputVisualMode::Line))
+                                            }
                                         };
                                     }
-                                    (_, Some('y')) | (Key::Enter, _) => {
+                                    (_, Some('y')) | (EditKey::Enter, _) => {
                                         let (_, _, yanked) = output_nav_geometry(&vlines, m, nav);
                                         if !yanked.is_empty() {
                                             copy_to_pasteboard(&yanked);
@@ -4550,19 +5326,22 @@ mod macos_app {
                                         nav.visual = None;
                                         keep = false;
                                     }
-                                    _ => {}
+                                    (
+                                        EditKey::Text | EditKey::Backspace | EditKey::Space | EditKey::Tab
+                                        | EditKey::Delete | EditKey::End | EditKey::Home | EditKey::PageDown
+                                        | EditKey::PageUp | EditKey::NumpadEnter,
+                                        Some(_) | None,
+                                    ) => {}
                                 }
-                                output_nav = if keep { Some(nav) } else { None };
+                                overlays.nav = if keep { Some(nav) } else { None };
                                 dirty = true;
                                 continue;
                             }
 
                             // Forward directly to live PTY when an interactive external command is focused.
-                            if shell.pty_accepts_input()
-                                && let Some(ap) = &shell.active_pty
-                            {
-                                if let Some(blk) = shell.store.block(ap.block_id)
-                                    && let BlockBody::Terminal { term, .. } = &blk.body
+                            if let Some(ap) = shell.active_pty.as_ref().filter(|_| shell.pty_accepts_input()) {
+                                if let Some(BlockBody::Terminal { term, .. }) =
+                                    shell.store.block(ap.block_id).map(|blk| &blk.body)
                                 {
                                     let text = keys::text_of(&ev);
                                     let kev = keys::event(&ev, &text);
@@ -4578,9 +5357,9 @@ mod macos_app {
                             }
 
                             // Interactive shell editor key handling.
-                            output_selection = None;
-                            if active_popover.is_some() {
-                                active_popover = None;
+                            overlays.selection = None;
+                            if overlays.popover.is_some() {
+                                overlays.popover = None;
                                 if key == Key::Escape {
                                     dirty = true;
                                     continue;
@@ -4610,46 +5389,16 @@ mod macos_app {
                                         let cmd = shell.editor.take_submitted();
                                         popup_engaged = false;
                                         let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                        let cpx = (
-                                            fonts.metrics(shell.font_points).cell_w as u32,
-                                            fonts.metrics(shell.font_points).cell_h as u32,
-                                        );
+                                        let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                         shell.submit_command(&cmd, cols, rows, cpx, true);
                                     }
-                                } else if alt
-                                    && matches!(
-                                        key,
-                                        Key::Digit1
-                                            | Key::Digit2
-                                            | Key::Digit3
-                                            | Key::Digit4
-                                            | Key::Digit5
-                                            | Key::Digit6
-                                            | Key::Digit7
-                                            | Key::Digit8
-                                            | Key::Digit9
-                                    )
-                                {
-                                    let offset = match key {
-                                        Key::Digit1 => 1,
-                                        Key::Digit2 => 2,
-                                        Key::Digit3 => 3,
-                                        Key::Digit4 => 4,
-                                        Key::Digit5 => 5,
-                                        Key::Digit6 => 6,
-                                        Key::Digit7 => 7,
-                                        Key::Digit8 => 8,
-                                        Key::Digit9 => 9,
-                                        _ => 0,
-                                    };
+                                } else if let Some(offset) = digit_slot(key).filter(|_| alt) {
                                     let target = shell
                                         .editor
                                         .reverse_search
                                         .as_ref()
                                         .map(|rs| rs.selected + offset);
-                                    if let Some(idx) = target
-                                        && let Some(cmd) = shell.editor.take_reverse_search_index(idx)
-                                    {
+                                    if let Some(cmd) = target.and_then(|idx| shell.editor.take_reverse_search_index(idx)) {
                                         shell.editor.set_text(cmd);
                                         shell.editor.enter_vim_insert();
                                         popup_engaged = false;
@@ -4673,7 +5422,7 @@ mod macos_app {
                                 if ctrl && key == Key::KeyL {
                                     shell.store.clear_active_branch();
                                     shell.scroll_y = 0.0;
-                                    output_selection = None;
+                                    overlays.selection = None;
                                 } else if shell.editor.vim_mode() == VimMode::Normal
                                     && cline == 0
                                     && ((key == Key::ArrowUp && !ctrl && !alt)
@@ -4689,7 +5438,7 @@ mod macos_app {
                                         max_y,
                                     );
                                     if !vlines.is_empty() {
-                                        output_nav = Some(OutputNav {
+                                        overlays.nav = Some(OutputNav {
                                             line: vlines.len() - 1,
                                             col: 0,
                                             visual: None,
@@ -4716,10 +5465,7 @@ mod macos_app {
                                             let cmd = shell.editor.take_submitted();
                                             popup_engaged = false;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
                                         VimOutcome::Handled { mutated, yanked } => {
@@ -4734,121 +5480,100 @@ mod macos_app {
                                     }
                                 }
                             } else if ctrl {
-                                match key {
-                                    Key::KeyR => {
-                                        let cwd = shell.prompt.cwd.clone();
-                                        let host = shell.prompt.host.clone();
-                                        shell.editor.start_reverse_search_for(&host, &cwd);
+                                if key == Key::KeyR {
+                                    let cwd = shell.prompt.cwd.clone();
+                                    let host = shell.prompt.host.clone();
+                                    shell.editor.start_reverse_search_for(&host, &cwd);
+                                } else if key == Key::KeyL {
+                                    shell.store.clear_active_branch();
+                                    shell.scroll_y = 0.0;
+                                    overlays.selection = None;
+                                    overlays.nav = None;
+                                } else if key == Key::Space {
+                                    let st = shell.store.active_state().fork();
+                                    let cols = shell.recent_table_columns();
+                                    shell.editor.trigger_completion_with_cols(&st, &cols);
+                                    popup_engaged = !shell.editor.completions.is_empty();
+                                } else if key == Key::KeyP {
+                                    if !shell.editor.completions.is_empty() {
+                                        popup_engaged = true;
                                     }
-                                    Key::KeyL => {
-                                        shell.store.clear_active_branch();
-                                        shell.scroll_y = 0.0;
-                                        output_selection = None;
-                                        output_nav = None;
+                                    shell.editor.move_up();
+                                    if shell.editor.completions.is_empty() {
+                                        shell.refresh_editor_assist(false);
                                     }
-                                    Key::Space => {
-                                        let st = shell.store.active_state().fork();
-                                        let cols = shell.recent_table_columns();
-                                        shell.editor.trigger_completion_with_cols(&st, &cols);
-                                        popup_engaged = !shell.editor.completions.is_empty();
+                                } else if key == Key::KeyN {
+                                    if !shell.editor.completions.is_empty() {
+                                        popup_engaged = true;
                                     }
-                                    Key::KeyP => {
-                                        if !shell.editor.completions.is_empty() {
-                                            popup_engaged = true;
-                                        }
-                                        shell.editor.move_up();
-                                        if shell.editor.completions.is_empty() {
-                                            shell.refresh_editor_assist(false);
-                                        }
+                                    shell.editor.move_down();
+                                    if shell.editor.completions.is_empty() {
+                                        shell.refresh_editor_assist(false);
                                     }
-                                    Key::KeyN => {
-                                        if !shell.editor.completions.is_empty() {
-                                            popup_engaged = true;
-                                        }
-                                        shell.editor.move_down();
-                                        if shell.editor.completions.is_empty() {
-                                            shell.refresh_editor_assist(false);
-                                        }
+                                } else if key == Key::BracketLeft {
+                                    if !shell.editor.completions.is_empty() {
+                                        shell.editor.suppress_completions();
+                                        popup_engaged = false;
+                                    } else {
+                                        shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
                                     }
-                                    Key::BracketLeft => {
-                                        if !shell.editor.completions.is_empty() {
-                                            shell.editor.suppress_completions();
-                                            popup_engaged = false;
-                                        } else {
-                                            shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
-                                        }
-                                    }
-                                    Key::KeyC => {
-                                        // At an empty prompt Ctrl-C cancels the running command.
-                                        if !shell.editor.text.is_empty() || !shell.cancel_newest_running() {
-                                            shell.editor.dismiss_completions();
-                                            shell.editor.clear_line();
-                                            popup_engaged = false;
-                                        }
-                                    }
-                                    Key::KeyU => {
+                                } else if key == Key::KeyC {
+                                    // At an empty prompt Ctrl-C cancels the running command.
+                                    if !shell.editor.text.is_empty() || !shell.cancel_newest_running() {
+                                        shell.editor.dismiss_completions();
                                         shell.editor.clear_line();
                                         popup_engaged = false;
                                     }
-                                    Key::KeyK => {
-                                        shell.editor.kill_to_end();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyW => {
-                                        shell.editor.kill_word_back();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyA => {
-                                        shell.editor.move_home(shift);
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyE => {
-                                        shell.editor.move_end(shift);
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyF => {
-                                        shell.editor.move_right(shift);
-                                        shell.editor.dismiss_completions();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyB => {
-                                        shell.editor.move_left(shift);
-                                        shell.editor.dismiss_completions();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    _ => {}
+                                } else if key == Key::KeyU {
+                                    shell.editor.clear_line();
+                                    popup_engaged = false;
+                                } else if key == Key::KeyK {
+                                    shell.editor.kill_to_end();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyW {
+                                    shell.editor.kill_word_back();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyA {
+                                    shell.editor.move_home(shift);
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyE {
+                                    shell.editor.move_end(shift);
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyF {
+                                    shell.editor.move_right(shift);
+                                    shell.editor.dismiss_completions();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyB {
+                                    shell.editor.move_left(shift);
+                                    shell.editor.dismiss_completions();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
                                 }
                             } else {
-                                match key {
-                                    Key::Enter | Key::NumpadEnter => {
+                                match edit_key(key) {
+                                    EditKey::Enter | EditKey::NumpadEnter => {
                                         if shift || shell.editor.is_incomplete() {
                                             shell.editor.insert_char('\n');
                                             popup_engaged = false;
                                         } else {
                                             // IntelliJ-style: when a completion item is highlighted in
                                             // the popup, Enter accepts it AND immediately executes!
-                                            if popup_engaged && !shell.editor.completions.is_empty() {
-                                                shell.editor.apply_selected_completion();
-                                            } else {
-                                                // Expand trailing command-position abbreviation (`l`, `gs`, `..`).
-                                                shell.editor.try_expand_abbreviation();
-                                            }
-                                            let cmd = shell.editor.take_submitted();
+                                            let cmd = enter_command(&mut shell.editor, popup_engaged);
                                             popup_engaged = false;
-                                            active_popover = None;
+                                            overlays.popover = None;
+                                            let Some(cmd) = cmd else {
+                                                dirty = true;
+                                                continue;
+                                            };
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
                                     }
-                                    Key::Tab => {
+                                    EditKey::Tab => {
                                         if shift && !shell.editor.completions.is_empty() {
                                             // Shift+Tab cycles backward through the completion popup.
                                             popup_engaged = true;
@@ -4875,7 +5600,7 @@ mod macos_app {
                                             }
                                         }
                                     }
-                                    Key::Escape => {
+                                    EditKey::Escape => {
                                         if !shell.editor.completions.is_empty() {
                                             shell.editor.suppress_completions();
                                             popup_engaged = false;
@@ -4883,7 +5608,7 @@ mod macos_app {
                                             shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
                                         }
                                     }
-                                    Key::Backspace => {
+                                    EditKey::Backspace => {
                                         let keep_open = !shell.editor.completions.is_empty();
                                         if alt {
                                             shell.editor.kill_word_back();
@@ -4893,7 +5618,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(keep_open);
                                     }
-                                    Key::Delete => {
+                                    EditKey::Delete => {
                                         let keep_open = !shell.editor.completions.is_empty();
                                         if alt {
                                             shell.editor.kill_word_forward();
@@ -4903,7 +5628,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(keep_open);
                                     }
-                                    Key::ArrowLeft => {
+                                    EditKey::ArrowLeft => {
                                         if alt {
                                             shell.editor.move_word_left(shift);
                                         } else {
@@ -4913,7 +5638,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::ArrowRight => {
+                                    EditKey::ArrowRight => {
                                         if alt {
                                             shell.editor.move_word_right(shift);
                                         } else {
@@ -4923,7 +5648,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::ArrowUp => {
+                                    EditKey::ArrowUp => {
                                         if !shell.editor.completions.is_empty() {
                                             popup_engaged = true;
                                         }
@@ -4932,7 +5657,7 @@ mod macos_app {
                                             shell.refresh_editor_assist(false);
                                         }
                                     }
-                                    Key::ArrowDown => {
+                                    EditKey::ArrowDown => {
                                         if !shell.editor.completions.is_empty() {
                                             popup_engaged = true;
                                         }
@@ -4941,21 +5666,21 @@ mod macos_app {
                                             shell.refresh_editor_assist(false);
                                         }
                                     }
-                                    Key::Home => {
+                                    EditKey::Home => {
                                         shell.editor.move_home(shift);
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::End => {
+                                    EditKey::End => {
                                         shell.editor.move_end(shift);
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::PageUp => {
+                                    EditKey::PageUp => {
                                         shell.scroll_y = (shell.scroll_y
                                             - shell.last_scene.scroll_viewport_height * 0.75)
                                             .max(0.0);
                                         shell.auto_scroll_bottom = false;
                                     }
-                                    Key::PageDown => {
+                                    EditKey::PageDown => {
                                         let max_s = (shell.last_scene.total_content_height
                                             - shell.last_scene.scroll_viewport_height)
                                             .max(0.0);
@@ -4964,7 +5689,7 @@ mod macos_app {
                                             .min(max_s);
                                         shell.auto_scroll_bottom = false;
                                     }
-                                    _ => {
+                                    EditKey::Text | EditKey::Space => {
                                         if !text.is_empty() {
                                             let keep_open = !shell.editor.completions.is_empty() && text != " ";
                                             if text == " " {
@@ -4986,15 +5711,16 @@ mod macos_app {
                         }
                         NSEventType::ScrollWheel => {
                             let pt = ev.locationInWindow();
-                            let mx = pt.x as f32;
-                            let my = (size.height - pt.y) as f32;
+                            let mx = ui_coord(pt.x);
+                            let my = ui_coord(size.height - pt.y);
                             let dy = ev.scrollingDeltaY();
                             let step_px = if ev.hasPreciseScrollingDeltas() {
-                                dy as f32
+                                ui_coord(dy)
                             } else {
-                                dy as f32 * 24.0
+                                ui_coord(dy) * 24.0
                             };
-                            let rows_delta = (-step_px / 18.0).round() as isize;
+                            let rows = wheel_steps(f64::from((-step_px / 18.0).round()));
+                            let rows_delta = isize::try_from(rows).unwrap_or(0);
 
                             // 1. Scroll active Command Palette (`Cmd+Shift+P`).
                             if let Some(pal) = &mut command_palette {
@@ -5007,7 +5733,7 @@ mod macos_app {
                             if let Some(focused) = panes.get_mut(&wm.focused_pane()) {
                                 if focused.editor.reverse_search.is_some() {
                                     // Bottom-up list: scrolling up (dy > 0) reveals older entries (+scroll).
-                                    let hist_delta = (step_px / 18.0).round() as isize;
+                                    let hist_delta = -rows_delta;
                                     if focused.editor.reverse_search_scroll_by(hist_delta) {
                                         dirty = true;
                                     }
@@ -5031,7 +5757,7 @@ mod macos_app {
                                 .map(|p| p.pane)
                                 .unwrap_or_else(|| wm.focused_pane());
                             let pane_x0 = hovered_pl.map_or(0.0, |p| p.rect.x0);
-                            let pane_w = hovered_pl.map_or(size.width as f32, |p| p.rect.x1 - p.rect.x0);
+                            let pane_w = hovered_pl.map_or(ui_coord(size.width), |p| p.rect.x1 - p.rect.x0);
                             let Some(shell) = panes.get_mut(&scroll_pid) else {
                                 continue;
                             };
@@ -5039,8 +5765,8 @@ mod macos_app {
                                 if yazi.scroll_at(mx - pane_x0, rows_delta) {
                                     dirty = true;
                                 }
-                            } else if let Some(sid) = shell.active_sysmon
-                                && (shell.sysmon_fullscreen
+                            } else if let Some(BlockBody::SysMon(sm)) = shell.active_sysmon.filter(|_| {
+                                shell.sysmon_fullscreen
                                     || matches!(
                                         composite_scene.hit_test(mx, my),
                                         Some(
@@ -5052,20 +5778,19 @@ mod macos_app {
                                                 | HitAction::SysMonRequestKill(_)
                                                 | HitAction::SysMonTogglePause(_)
                                         )
-                                    ))
-                                && let Some(blk) = shell.store.block_mut(sid)
-                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                    )
+                            }).and_then(|sid| shell.store.block_mut(sid)).map(|blk| &mut blk.body)
                             {
                                 let vis_rows = if shell.sysmon_fullscreen {
                                     blaze_shell::sysmon_view::visible_rows_for_height(
-                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                        Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                         true,
                                         sm.filter_focused || !sm.filter_input.is_empty(),
                                     )
                                 } else {
                                     blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
                                 };
-                                sm.scroll_by(rows_delta as isize, vis_rows);
+                                sm.scroll_by(rows_delta, vis_rows);
                                 dirty = true;
                             } else if let Some(hub) = &mut shell.agent_hub {
                                 if step_px.abs() > 0.1
@@ -5073,42 +5798,41 @@ mod macos_app {
                                 {
                                     dirty = true;
                                 }
-                            } else if let Some(ap) = &shell.active_pty
-                                && (shell.pty_fullscreen
-                                    || (shell.pty_focused
-                                        && composite_scene
-                                            .inline_pty_rect
-                                            .is_some_and(|r| r.contains(mx, my))))
-                                && let Some(blk) = shell.store.block(ap.block_id)
-                                && let BlockBody::Terminal { term, .. } = &blk.body
-                                && (term.flags().mouse_event != blaze_vt::terminal::MouseEvents::None
-                                    || shell.store.is_alternate_screen())
+                            } else if let Some((ap, term)) = shell.active_pty.as_ref()
+                                .filter(|_| {
+                                    shell.pty_accepts_input()
+                                        && (shell.pty_fullscreen
+                                            || (shell.pty_focused && composite_scene.inline_pty_rect
+                                                .is_some_and(|r| r.contains(mx, my))))
+                                })
+                                .and_then(|ap| wheel_terminal(&shell.store, ap.block_id).map(|term| (ap, term)))
                             {
                                 // One wheel step per text row of travel. A trackpad sends a few
                                 // pixels many times a second, so its travel is summed and the part
                                 // of a row left over is carried to the next event; a wheel mouse
                                 // sends whole lines, at least one a notch.
                                 let pane_m = fonts.metrics(shell.font_points);
-                                let cw = (pane_m.cell_w as f32 / scale as f32).max(1.0);
-                                let ch = (pane_m.cell_h as f32 / scale as f32).max(1.0);
+                                let (cell_w, cell_h) = cell_px_of(pane_m);
+                                let cw = ui_coord(f64::from(cell_w) / scale).max(1.0);
+                                let ch = ui_coord(f64::from(cell_h) / scale).max(1.0);
                                 let steps = if ev.hasPreciseScrollingDeltas() {
                                     let carried = match pty_wheel_px {
                                         Some((pid, px)) if pid == scroll_pid && (px > 0.0) == (dy > 0.0) => px,
-                                        _ => 0.0,
+                                        Some(_) | None => 0.0,
                                     };
-                                    let travelled = carried + dy as f32;
+                                    let travelled = carried + ui_coord(dy);
                                     let whole = (travelled / ch).trunc();
                                     pty_wheel_px = Some((scroll_pid, travelled - whole * ch));
-                                    whole as i32
+                                    wheel_steps(f64::from(whole))
                                 } else if dy > 0.0 {
-                                    (dy.round() as i32).max(1)
+                                    wheel_steps(dy.round()).max(1)
                                 } else if dy < 0.0 {
-                                    (dy.round() as i32).min(-1)
+                                    wheel_steps(dy.round()).min(-1)
                                 } else {
                                     0
                                 };
                                 // No single event scrolls further than one screen.
-                                let max_steps = term.screen().rows().clamp(1, 1000) as i32;
+                                let max_steps = i32::try_from(term.screen().rows().clamp(1, 1000)).unwrap_or(1000);
                                 let steps = steps.clamp(-max_steps, max_steps);
                                 let up = steps > 0;
                                 if steps == 0 {
@@ -5120,7 +5844,7 @@ mod macos_app {
                                     let pane_rect: HitRect = hovered_pl
                                         .map(|p| p.rect.into())
                                         .unwrap_or_else(|| {
-                                            HitRect::new(0.0, TOP_BAR_H, size.width as f32, size.height as f32)
+                                            HitRect::new(0.0, TOP_BAR_H, ui_coord(size.width), ui_coord(size.height))
                                         });
                                     let target_rect = if !shell.pty_fullscreen {
                                         composite_scene.inline_pty_rect.unwrap_or(pane_rect)
@@ -5129,16 +5853,16 @@ mod macos_app {
                                     };
                                     let rel_x = (mx - target_rect.x0 - 10.0).max(0.0);
                                     let rel_y = (my - target_rect.y0 - 6.0).max(0.0);
-                                    let cols = term.screen().cols() as u32;
-                                    let rows = term.screen().rows() as u32;
+                                    let cols = u32::try_from(term.screen().cols()).unwrap_or(u32::MAX);
+                                    let rows = u32::try_from(term.screen().rows()).unwrap_or(u32::MAX);
                                     let msize = blaze_vt::input::mouse::Size {
                                         screen: blaze_vt::input::mouse::Pixels {
-                                            width: (cols as f32 * cw).round().max(1.0) as u32,
-                                            height: (rows as f32 * ch).round().max(1.0) as u32,
+                                            width: ui_units((f64::from(cols) * f64::from(cw)).round()).max(1),
+                                            height: ui_units((f64::from(rows) * f64::from(ch)).round()).max(1),
                                         },
                                         cell: blaze_vt::input::mouse::Pixels {
-                                            width: cw.round().max(1.0) as u32,
-                                            height: ch.round().max(1.0) as u32,
+                                            width: ui_units(f64::from(cw.round())).max(1),
+                                            height: ui_units(f64::from(ch.round())).max(1),
                                         },
                                         padding: blaze_vt::input::mouse::Padding::default(),
                                     };
@@ -5159,13 +5883,14 @@ mod macos_app {
                                     let mut buf = [0u8; blaze_vt::input::mouse::MAX_LEN];
                                     if let Ok(encoded) =
                                         blaze_vt::input::mouse::encode(&mev, &mopts, None, &mut buf)
-                                        && !encoded.is_empty()
                                     {
-                                        for _ in 0..steps.unsigned_abs() {
-                                            ap.pty.write_all(encoded);
+                                        if !encoded.is_empty() {
+                                            for _ in 0..steps.unsigned_abs() {
+                                                ap.pty.write_all(encoded);
+                                            }
                                         }
                                     }
-                                } else if shell.store.is_alternate_screen()
+                                } else if shell.store.is_terminal_on_alternate_screen(ap.block_id)
                                     && term.mode(blaze_vt::terminal::Mode::MouseAlternateScroll)
                                 {
                                     let seq: &[u8] = if term.mode(blaze_vt::terminal::Mode::CursorKeys)
@@ -5182,25 +5907,25 @@ mod macos_app {
                                 }
                             } else {
                                 let step_y = if ev.hasPreciseScrollingDeltas() {
-                                    dy as f32
+                                    ui_coord(dy)
                                 } else {
-                                    dy as f32 * 24.0
+                                    ui_coord(dy) * 24.0
                                 };
                                 let step_x = if ev.hasPreciseScrollingDeltas() {
-                                    ev.scrollingDeltaX() as f32
+                                    ui_coord(ev.scrollingDeltaX())
                                 } else {
-                                    ev.scrollingDeltaX() as f32 * 24.0
+                                    ui_coord(ev.scrollingDeltaX()) * 24.0
                                 };
-                                if let Some(reg) = composite_scene.scroll_region_at(mx, my)
-                                    && shell.store.scroll_table(
+                                if composite_scene.scroll_region_at(mx, my).is_some_and(|reg| {
+                                    shell.store.scroll_table(
                                         reg.block,
                                         step_y,
                                         step_x,
                                         reg.max_scroll_y,
                                         reg.max_scroll_x,
                                     )
-                                {
-                                    active_popover = None;
+                                }) {
+                                    overlays.popover = None;
                                     dirty = true;
                                 } else {
                                     let max_s = (shell.last_scene.total_content_height
@@ -5208,7 +5933,7 @@ mod macos_app {
                                         .max(0.0);
                                     shell.scroll_y = (shell.scroll_y - step_y).clamp(0.0, max_s);
                                     shell.auto_scroll_bottom = false;
-                                    active_popover = None;
+                                    overlays.popover = None;
                                     dirty = true;
                                 }
                             }
@@ -5217,8 +5942,8 @@ mod macos_app {
                             if ev.windowNumber() == window.windowNumber() =>
                         {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             // Always yield native window resize edges/corners (and traffic lights
                             // on unfocused windows) directly to AppKit via `with_resize_hook` below.
                             let in_traffic_lights = chrome.in_traffic_lights(x, y);
@@ -5228,7 +5953,7 @@ mod macos_app {
                             let window_drag_gesture = ev
                                 .modifierFlags()
                                 .contains(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
-                            let yield_to_appkit = on_resize_edge(x, y, size.width as f32, size.height as f32)
+                            let yield_to_appkit = on_resize_edge(x, y, ui_coord(size.width), ui_coord(size.height))
                                 || (!window.isKeyWindow() && in_traffic_lights)
                                 || window_drag_gesture;
                             if yield_to_appkit {
@@ -5238,30 +5963,29 @@ mod macos_app {
                             // clicked pane, tab, button, or text cursor in a single click (never
                             // requiring two clicks!).
                             if !yield_to_appkit && !window.isKeyWindow() {
-                                #[allow(deprecated)]
                                 app.activateIgnoringOtherApps(true);
                                 window.makeKeyAndOrderFront(None);
                                 dirty = true;
                             }
                             // 0. If the Command Palette is open, handle row clicks or backdrop dismiss!
-                            if !yield_to_appkit && let Some(pal) = &command_palette {
-                                if let Some(HitAction::SelectPalette(idx)) = composite_scene.hit_test(x, y)
-                                    && let Some(act) = pal.action_at(idx)
-                                {
-                                    command_palette = None;
-                                    run_palette_action(
-                                        act,
-                                        &mut wm,
-                                        &tile_layout,
-                                        &mut panes,
-                                        &mut zoom_changed,
-                                        &mut pty_sizes_dirty,
-                                        &mut sidebar,
-                                        now_s,
-                                        &mut quit,
-                                    );
-                                    dirty = true;
-                                    continue;
+                            if let Some(pal) = command_palette.as_ref().filter(|_| !yield_to_appkit) {
+                                if let Some(HitAction::SelectPalette(idx)) = composite_scene.hit_test(x, y) {
+                                    if let Some(act) = pal.action_at(idx) {
+                                        command_palette = None;
+                                        run_palette_action(
+                                            act,
+                                            &mut wm,
+                                            &tile_layout,
+                                            &mut panes,
+                                            &mut zoom_changed,
+                                            &mut pty_sizes_dirty,
+                                            &mut sidebar,
+                                            now_s,
+                                            &mut quit,
+                                        );
+                                        dirty = true;
+                                        continue;
+                                    }
                                 }
                                 command_palette = None;
                                 dirty = true;
@@ -5269,125 +5993,101 @@ mod macos_app {
                             }
                             // Let macOS AppKit handle native window edge/corner resize drags directly!
                             if !yield_to_appkit {
-                                let in_sidebar = chrome.sidebar_contains(x, y, size.height as f32);
-                                let in_header = chrome.header_contains(x, y, size.height as f32);
+                                let in_sidebar = chrome.sidebar_contains(x, y, ui_coord(size.height));
+                                let in_header = chrome.header_contains(x, y, ui_coord(size.height));
                                 // 1. Grabbing a tiled split divider starts live drag resize!
-                                if !in_sidebar
-                                    && let Some(&sh) = tile_layout
-                                        .handles
-                                        .iter()
-                                        .find(|h| h.hit_rect.contains(x, y))
-                                {
-                                    dragging_split = Some(sh);
-                                    active_popover = None;
-                                    apply_cursor(
-                                        &mut cur_cursor,
-                                        match sh.axis {
-                                            SplitAxis::Vertical => CursorKind::ResizeEW,
-                                            SplitAxis::Horizontal => CursorKind::ResizeNS,
-                                        },
-                                    );
-                                    continue;
+                                if !in_sidebar {
+                                    if let Some(&sh) = tile_layout.handles.iter().find(|h| h.hit_rect.contains(x, y)) {
+                                        dragging_split = Some(sh);
+                                        overlays.popover = None;
+                                        apply_cursor(
+                                            &mut cur_cursor,
+                                            match sh.axis {
+                                                SplitAxis::Vertical => CursorKind::ResizeEW,
+                                                SplitAxis::Horizontal => CursorKind::ResizeNS,
+                                            },
+                                        );
+                                        continue;
+                                    }
                                 }
 
                                 // 2. Sidebar header clicks (toggle, `+`); its empty parts drag the
                                 //    window, which has no toolbar.
                                 if in_header {
                                     if let Some(action) = composite_scene.hit_test(x, y) {
-                                        output_selection = None;
-                                        output_nav = None;
-                                        active_popover = None;
-                                        match action {
-                                            HitAction::ToggleSidebar => {
-                                                sidebar.toggle_dock(now_s);
+                                        overlays = WorkspaceOverlays::default();
+                                        if let HitAction::ToggleSidebar = action {
+                                            sidebar.toggle_dock(now_s);
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        } else if let HitAction::SwitchTab(tid) = action {
+                                            if wm.select_tab_by_id(tid).is_some() {
                                                 pty_sizes_dirty = true;
                                                 dirty = true;
                                             }
-                                            HitAction::SwitchTab(tid) => {
-                                                if wm.select_tab_by_id(tid).is_some() {
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
-                                                }
-                                            }
-                                            HitAction::NewTab => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                let (_, new_pid) = wm.new_tab();
-                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                                pty_sizes_dirty = true;
-                                                dirty = true;
-                                            }
-                                            HitAction::CloseTab(tid) => {
-                                                if let CloseOutcome::TabClosed { closed_panes, .. } =
-                                                    wm.close_tab(tid)
-                                                {
-                                                    for pid in closed_panes {
-                                                        if let Some(mut p) = panes.remove(&pid)
-                                                            && let Some(ap) = p.active_pty.take()
-                                                        {
+                                        } else if let HitAction::NewTab = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            let (_, new_pid) = wm.new_tab();
+                                            panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        } else if let HitAction::CloseTab(tid) = action {
+                                            if let CloseOutcome::TabClosed { closed_panes, .. } =
+                                                wm.close_tab(tid)
+                                            {
+                                                for pid in closed_panes {
+                                                    if let Some(mut p) = panes.remove(&pid) {
+                                                        if let Some(ap) = p.active_pty.take() {
                                                             ap.pty.hangup();
                                                         }
                                                     }
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
                                                 }
-                                            }
-                                            HitAction::SplitPane(axis) => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                let new_pid = wm.split_focused(axis);
-                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
                                                 pty_sizes_dirty = true;
                                                 dirty = true;
                                             }
-                                            HitAction::NewWindow => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                spawn_new_window(&cwd);
+                                        } else if let HitAction::SplitPane(axis) = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            let new_pid = wm.split_focused(axis);
+                                            panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        } else if let HitAction::NewWindow = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            spawn_new_window(&cwd);
+                                        } else if let HitAction::ToggleZoomPane(pid) = action {
+                                            if pid == wm.focused_pane() && wm.toggle_zoom() {
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                             }
-                                            HitAction::ToggleZoomPane(_) => {
-                                                if wm.toggle_zoom() {
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
-                                                }
-                                            }
-                                            HitAction::SwitchBranch(bid) => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                                    && shell.store.switch_branch(bid)
-                                                {
+                                        } else if let HitAction::SwitchBranch(bid) = action {
+                                            if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                if shell.store.switch_branch(bid) {
                                                     shell.yazi = None;
                                                     shell.agent_hub = None;
                                                     shell.scroll_y = 0.0;
                                                     shell.auto_scroll_bottom = true;
-                                                    shell.refresh_prompt(0, 0);
+                                                    shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                     dirty = true;
                                                 }
                                             }
-                                            HitAction::ForkActiveBranch => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
-                                                    let _ = shell.store.fork_active_branch(None);
-                                                    shell.refresh_prompt(
-                                                        shell.prompt.last_exit,
-                                                        shell.prompt.last_duration_ms,
-                                                    );
-                                                    dirty = true;
-                                                }
-                                            }
-                                            HitAction::ResetZoom => {
-                                                panes
-                                                    .get_mut(&wm.focused_pane())
-                                                    .expect("focused pane must exist")
-                                                    .font_points = FONT_POINTS;
-                                                zoom_changed = true;
+                                        } else if let HitAction::ForkActiveBranch = action {
+                                            if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                shell.fork_branch();
                                                 dirty = true;
                                             }
-                                            _ => {}
+                                        } else if let HitAction::ResetZoom = action {
+                                            let Some(pane) = panes.get_mut(&wm.focused_pane()) else { continue };
+                                            pane.font_points = FONT_POINTS;
+                                            zoom_changed = true;
+                                            dirty = true;
                                         }
                                         continue;
                                     }
@@ -5401,138 +6101,117 @@ mod macos_app {
                                 //    sidebar tab/fork switches, pane chrome buttons, and focus.
                                 if !in_header {
                                     if let Some(action) = composite_scene.hit_test(x, y) {
-                                        match action {
-                                            HitAction::ToggleSidebar => {
-                                                sidebar.toggle_dock(now_s);
-                                                active_popover = None;
-                                                pty_sizes_dirty = true;
-                                                dirty = true;
+                                        if let HitAction::ToggleSidebar = action {
+                                            sidebar.toggle_dock(now_s);
+                                            overlays.popover = None;
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                            continue;
+                                        } else if let HitAction::SwitchTab(tid) = action {
+                                            if wm.select_tab_by_id(tid).is_some() {
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            }
+                                            continue;
+                                        } else if let HitAction::SwitchTabBranch { tab, branch } = action {
+                                            // A hit can outlive its tab. Branch IDs are local to a pane.
+                                            if !wm.tabs().iter().any(|t| {
+                                                t.id == tab && sidebar_owners.contains(&(tab, t.focused))
+                                            }) {
                                                 continue;
                                             }
-                                            HitAction::SwitchTab(tid) => {
-                                                if wm.select_tab_by_id(tid).is_some() {
-                                                    workspace_changed!();
-                                                }
+                                            let Some(pid) = wm.select_tab_by_id(tab) else {
                                                 continue;
-                                            }
-                                            HitAction::SwitchTabBranch { tab, branch } => {
-                                                let _ = wm.select_tab_by_id(tab);
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                                    && shell.store.switch_branch(branch)
-                                                {
+                                            };
+                                            if let Some(shell) = panes.get_mut(&pid) {
+                                                if shell.store.switch_branch(branch) {
                                                     shell.yazi = None;
                                                     shell.agent_hub = None;
                                                     shell.scroll_y = 0.0;
                                                     shell.auto_scroll_bottom = true;
-                                                    shell.refresh_prompt(0, 0);
+                                                    shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                 }
-                                                workspace_changed!();
-                                                continue;
                                             }
-                                            HitAction::NewTab => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                let (_, new_pid) = wm.new_tab();
-                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                                workspace_changed!();
-                                                continue;
-                                            }
-                                            HitAction::CloseTab(tid) => {
-                                                if let CloseOutcome::TabClosed { closed_panes, .. } =
-                                                    wm.close_tab(tid)
-                                                {
-                                                    for pid in closed_panes {
-                                                        if let Some(mut p) = panes.remove(&pid)
-                                                            && let Some(ap) = p.active_pty.take()
-                                                        {
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            continue;
+                                        } else if let HitAction::NewTab = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            let (_, new_pid) = wm.new_tab();
+                                            panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            continue;
+                                        } else if let HitAction::CloseTab(tid) = action {
+                                            if let CloseOutcome::TabClosed { closed_panes, .. } =
+                                                wm.close_tab(tid)
+                                            {
+                                                for pid in closed_panes {
+                                                    if let Some(mut p) = panes.remove(&pid) {
+                                                        if let Some(ap) = p.active_pty.take() {
                                                             ap.pty.hangup();
                                                         }
                                                     }
-                                                    active_popover = None;
-                                                    output_selection = None;
+                                                }
+                                                overlays.popover = None;
+                                                overlays.selection = None;
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
+                                            }
+                                            continue;
+                                        } else if let HitAction::ForkActiveBranch = action {
+                                            if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                shell.fork_branch();
+                                                dirty = true;
+                                            }
+                                            continue;
+                                        } else if let HitAction::ClosePane(pid) = action {
+                                            match wm.close_pane(pid) {
+                                                CloseOutcome::PaneClosed { closed, .. } => {
+                                                    if let Some(mut p) = panes.remove(&closed) {
+                                                        if let Some(ap) = p.active_pty.take() {
+                                                            ap.pty.hangup();
+                                                        }
+                                                    }
+                                                    overlays.popover = None;
+                                                    overlays.selection = None;
                                                     pty_sizes_dirty = true;
                                                     dirty = true;
                                                 }
-                                                continue;
-                                            }
-                                            HitAction::ForkActiveBranch => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
-                                                    let _ = shell.store.fork_active_branch(None);
-                                                    shell.refresh_prompt(
-                                                        shell.prompt.last_exit,
-                                                        shell.prompt.last_duration_ms,
-                                                    );
-                                                    dirty = true;
-                                                }
-                                                continue;
-                                            }
-                                            HitAction::ClosePane(pid) => {
-                                                match wm.close_pane(pid) {
-                                                    CloseOutcome::PaneClosed { closed, .. } => {
-                                                        if let Some(mut p) = panes.remove(&closed)
-                                                            && let Some(ap) = p.active_pty.take()
-                                                        {
-                                                            ap.pty.hangup();
-                                                        }
-                                                        active_popover = None;
-                                                        output_selection = None;
-                                                        pty_sizes_dirty = true;
-                                                        dirty = true;
-                                                    }
-                                                    CloseOutcome::TabClosed { closed_panes, .. } => {
-                                                        for cid in closed_panes {
-                                                            if let Some(mut p) = panes.remove(&cid)
-                                                                && let Some(ap) = p.active_pty.take()
-                                                            {
+                                                CloseOutcome::TabClosed { closed_panes, .. } => {
+                                                    for cid in closed_panes {
+                                                        if let Some(mut p) = panes.remove(&cid) {
+                                                            if let Some(ap) = p.active_pty.take() {
                                                                 ap.pty.hangup();
                                                             }
                                                         }
-                                                        active_popover = None;
-                                                        output_selection = None;
-                                                        pty_sizes_dirty = true;
-                                                        dirty = true;
                                                     }
-                                                    CloseOutcome::LastPaneInLastTab | CloseOutcome::NotFound => {}
-                                                }
-                                                continue;
-                                            }
-                                            HitAction::ToggleZoomPane(pid) => {
-                                                let prev_pid = wm.focused_pane();
-                                                wm.focus_pane(pid);
-                                                if prev_pid != pid
-                                                    && let Some(prev) = panes.get_mut(&prev_pid)
-                                                {
-                                                    prev.set_pty_focus(false);
-                                                }
-                                                if wm.toggle_zoom() {
-                                                    active_popover = None;
+                                                    overlays.popover = None;
+                                                    overlays.selection = None;
                                                     pty_sizes_dirty = true;
                                                     dirty = true;
                                                 }
-                                                continue;
+                                                CloseOutcome::LastPaneInLastTab | CloseOutcome::NotFound => {}
                                             }
-                                            HitAction::FocusPane(pid) => {
-                                                let prev_pid = wm.focused_pane();
-                                                if wm.focus_pane(pid) {
-                                                    if prev_pid != pid
-                                                        && let Some(prev) = panes.get_mut(&prev_pid)
-                                                    {
-                                                        prev.set_pty_focus(false);
-                                                    }
-                                                    active_popover = None;
-                                                    output_selection = None;
-                                                    output_nav = None;
-                                                    dirty = true;
+                                            continue;
+                                        } else if let HitAction::ToggleZoomPane(pid) = action {
+                                            if pid == wm.focused_pane() && wm.toggle_zoom() {
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            }
+                                            continue;
+                                        } else if let HitAction::FocusPane(pid) = action {
+                                            let prev_pid = wm.focused_pane();
+                                            if wm.focus_pane(pid) {
+                                                if let Some(prev) = panes.get_mut(&prev_pid) {
+                                                    prev.set_pty_focus(false);
                                                 }
-                                                continue;
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                             }
-                                            _ => {}
+                                            continue;
                                         }
                                     }
-                                    if chrome.sidebar_contains(x, y, size.height as f32) {
-                                        active_popover = None;
+                                    if chrome.sidebar_contains(x, y, ui_coord(size.height)) {
+                                        overlays.popover = None;
                                         dirty = true;
                                         continue;
                                     }
@@ -5540,101 +6219,84 @@ mod macos_app {
                                         tile_layout.panes.iter().find(|p| p.rect.contains(x, y))
                                     {
                                         let prev_pid = wm.focused_pane();
-                                        if wm.focus_pane(pl.pane) {
-                                            if prev_pid != pl.pane
-                                                && let Some(prev) = panes.get_mut(&prev_pid)
-                                            {
+                                        if prev_pid != pl.pane {
+                                            // Never dispatch a stale pane's hit to the current shell.
+                                            if !wm.focus_pane(pl.pane) {
+                                                continue;
+                                            }
+                                            if let Some(prev) = panes.get_mut(&prev_pid) {
                                                 prev.set_pty_focus(false);
                                             }
-                                            active_popover = None;
-                                            output_selection = None;
-                                            output_nav = None;
-                                            dirty = true;
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                         }
                                     }
                                 }
                             }
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
                             if !yield_to_appkit
                                 && shell.agent_hub.is_some()
                             {
                                 if let Some(action) = composite_scene.hit_test(x, y) {
-                                    match action {
-                                        HitAction::ResizeAgentSidebar => {
-                                            dragging_agent_sidebar = true;
-                                            apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
-                                        }
-                                        HitAction::SelectAgent(idx) => {
-                                            if let Some(hub) = &mut shell.agent_hub
-                                                && hub.select_index(idx)
-                                            {
+                                    if let HitAction::ResizeAgentSidebar = action {
+                                        dragging_agent_sidebar = true;
+                                        apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
+                                    } else if let HitAction::SelectAgent(idx) = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            if hub.select_index(idx) {
                                                 dirty = true;
                                             }
                                         }
-                                        HitAction::AgentToggleOffline => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.toggle_show_offline();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentToggleOffline = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.toggle_show_offline();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentReprobeServers => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.reprobe_servers();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentReprobeServers = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.reprobe_servers();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentAttachSelected => {
-                                            if let Some(AgentHubAction::EnterAgent {
-                                                host,
-                                                is_remote,
-                                                cwd,
-                                                prompt,
-                                                ..
-                                            }) = shell
-                                                .agent_hub
-                                                .as_ref()
-                                                .and_then(|hub| hub.attach_selected_action())
-                                            {
-                                                shell.agent_hub = None;
-                                                let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                                let cpx = (
-                                                    fonts.metrics(shell.font_points).cell_w as u32,
-                                                    fonts.metrics(shell.font_points).cell_h as u32,
-                                                );
-                                                shell.launch_agent_session(
-                                                    &host, is_remote, &cwd, prompt, cols, rows,
-                                                    cpx,
-                                                );
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentAttachSelected = action {
+                                        if let Some(AgentHubAction::EnterAgent {
+                                            host,
+                                            is_remote,
+                                            cwd,
+                                            prompt,
+                                            ..
+                                        }) = shell
+                                            .agent_hub
+                                            .as_ref()
+                                            .and_then(|hub| hub.attach_selected_action())
+                                        {
+                                            shell.agent_hub = None;
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
+                                            shell.launch_agent_session(
+                                                &host, is_remote, &cwd, prompt, cols, rows,
+                                                cpx,
+                                            );
+                                            dirty = true;
                                         }
-                                        HitAction::AgentNewTaskSelected => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.start_compose_new();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentNewTaskSelected = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.start_compose_new();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentRequestKill => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.begin_kill_selected();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentRequestKill = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.begin_kill_selected();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentConfirmKill { sigkill } => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                let _ = hub.confirm_kill_selected(sigkill);
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentConfirmKill { sigkill } = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.confirm_kill_selected(sigkill);
+                                            dirty = true;
                                         }
-                                        HitAction::AgentCancelKill => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.cancel_kill();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentCancelKill = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.cancel_kill();
+                                            dirty = true;
                                         }
-                                        _ => {}
                                     }
                                 }
                                 continue;
@@ -5644,9 +6306,9 @@ mod macos_app {
                                 && shell.yazi.is_none()
                                 && shell.agent_hub.is_none()
                             {
-                                output_nav = None;
+                                overlays.nav = None;
                                 if let Some(action) = composite_scene.hit_test(x, y) {
-                                    output_selection = None;
+                                    overlays.selection = None;
                                     if !matches!(
                                         action,
                                         HitAction::FocusInlinePty(_) | HitAction::TogglePtyFullscreen
@@ -5661,22 +6323,18 @@ mod macos_app {
                                             if shell.store.switch_branch(bid) {
                                                 shell.scroll_y = 0.0;
                                                 shell.auto_scroll_bottom = true;
-                                                shell.refresh_prompt(0, 0);
+                                                shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::ForkActiveBranch => {
-                                            let _ = shell.store.fork_active_branch(None);
-                                            shell.refresh_prompt(
-                                                shell.prompt.last_exit,
-                                                shell.prompt.last_duration_ms,
-                                            );
+                                            shell.fork_branch();
                                             dirty = true;
                                         }
                                         HitAction::ForkBlock(block_id) => {
                                             if shell.store.fork_from_block(block_id, None).is_some() {
                                                 shell.auto_scroll_bottom = true;
-                                                shell.refresh_prompt(0, 0);
+                                                shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                 dirty = true;
                                             }
                                         }
@@ -5686,12 +6344,12 @@ mod macos_app {
                                         }
                                         HitAction::ToggleTableView(block_id) => {
                                             shell.store.toggle_table_view(block_id);
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             dirty = true;
                                         }
                                         HitAction::ToggleHiddenCols(block_id) => {
                                             shell.store.toggle_hidden_cols(block_id);
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             dirty = true;
                                         }
                                         HitAction::TogglePtyFullscreen => {
@@ -5708,14 +6366,14 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::FocusInlinePty(_) => {
-                                            active_popover = None;
-                                            output_selection = None;
+                                            overlays.popover = None;
+                                            overlays.selection = None;
                                             shell.set_pty_focus(true);
                                             dirty = true;
                                         }
                                         HitAction::SysMonToggleTree(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.toggle_tree_mode();
                                                 sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
@@ -5723,32 +6381,32 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonToggleCumulative(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.cumulative = !sm.cumulative;
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::SysMonRequestKill(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.begin_kill_selected();
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::SysMonTogglePause(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.toggle_pause();
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::SysMonSort { block: bid, col } => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.set_sort(blaze_sysmon::SortColumn::from_u8(col));
                                                 sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
@@ -5756,12 +6414,12 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonSelectRow { block: bid, row } => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 let vis = if shell.sysmon_fullscreen {
                                                     blaze_shell::sysmon_view::visible_rows_for_height(
-                                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                                        Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                                         true,
                                                         sm.filter_focused || !sm.filter_input.is_empty(),
                                                     )
@@ -5773,8 +6431,8 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonToggleCollapse { block: bid, pid } => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.toggle_collapse(pid);
                                                 sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
@@ -5782,8 +6440,8 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonClose(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.running = false;
                                             }
@@ -5794,23 +6452,23 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::FocusPaneBlock { pane: target_pane, block: target_block } => {
-                                            active_popover = None;
-                                            wm.focus_pane_anywhere(target_pane);
-                                            if let Some(tp) = panes.get_mut(&target_pane) {
-                                                tp.scroll_to_block = Some(target_block);
-                                                tp.auto_scroll_bottom = false;
+                                            if wm.focus_pane_anywhere(target_pane) {
+                                                if let Some(tp) = panes.get_mut(&target_pane) {
+                                                    tp.scroll_to_block = Some(target_block);
+                                                    tp.auto_scroll_bottom = false;
+                                                }
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                             }
-                                            dirty = true;
                                         }
                                         HitAction::InspectProcessPid(target_pid) => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             let mut sm = blaze_shell::sysmon_view::SysMonState::new();
                                             let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
                                             sm.engine.ingest(snap);
                                             sm.set_filter(target_pid.to_string());
-                                            if let Some(prev_id) = shell.active_sysmon.take()
-                                                && let Some(prev_blk) = shell.store.block_mut(prev_id)
-                                                && let BlockBody::SysMon(prev_sm) = &mut prev_blk.body
+                                            if let Some(BlockBody::SysMon(prev_sm)) = shell.active_sysmon.take()
+                                                .and_then(|id| shell.store.block_mut(id))
+                                                .map(|blk| &mut blk.body)
                                             {
                                                 prev_sm.running = false;
                                             }
@@ -5835,10 +6493,13 @@ mod macos_app {
                                             let force_sigkill = ev
                                                 .modifierFlags()
                                                 .contains(NSEventModifierFlags::Shift);
-                                            let _ = blaze_shell::sysmon_driver::send_process_signal(
+                                            if let Err(error) = blaze_shell::sysmon_driver::send_process_signal(
                                                 target_pid,
                                                 force_sigkill,
-                                            );
+                                            ) {
+                                                eprintln!("blaze-shell: {error}");
+                                                continue;
+                                            }
                                             blaze_shell::sysmon_driver::notify_folder_proc_killed(
                                                 target_pid,
                                             );
@@ -5862,12 +6523,12 @@ mod macos_app {
                                                     .unwrap_or_default();
                                             };
                                             strip_pid(&mut shell.prompt.folder_procs);
-                                            if let Some(pop) = active_popover.as_mut()
-                                                && let HoverKind::FolderProcs { summary } = &mut pop.kind
+                                            if let Some(HoverKind::FolderProcs { summary }) =
+                                                overlays.popover.as_mut().map(|pop| &mut pop.kind)
                                             {
                                                 strip_pid(summary);
                                                 if summary.items.is_empty() {
-                                                    active_popover = None;
+                                                    overlays.popover = None;
                                                 }
                                             }
                                             dirty = true;
@@ -5899,12 +6560,12 @@ mod macos_app {
                                         }
                                         HitAction::SortTableColumn { block, col } => {
                                             shell.store.toggle_table_sort(block, col);
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             dirty = true;
                                         }
                                         HitAction::ResizeTableColumn { block, col, col_x0 } => {
-                                            dragging_table_col = Some((block, col, col_x0 as f32));
-                                            active_popover = None;
+                                            dragging_table_col = Some((block, col, ui_coord(f64::from(col_x0))));
+                                            overlays.popover = None;
                                             apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                         }
                                         HitAction::ToggleExpandCell { block, row, col } => {
@@ -5939,10 +6600,10 @@ mod macos_app {
                                         }
                                         HitAction::OpenBranchPicker => {
                                             if let Some(reg) = composite_scene.hover_at(x, y) {
-                                                let already_pinned = active_popover
+                                                let already_pinned = overlays.popover
                                                     .as_ref()
                                                     .is_some_and(|p| p.pinned && p.anchor == reg.rect);
-                                                active_popover = if already_pinned {
+                                                overlays.popover = if already_pinned {
                                                     None
                                                 } else {
                                                     Some(ActivePopover {
@@ -5955,33 +6616,23 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SwitchGitBranch(branch) => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
-                                            let cmd = format!("git switch {branch}");
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
+                                            let cmd = format!("git switch -- {}", shell_literal(&branch));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                             dirty = true;
                                         }
                                         HitAction::ChangeDir(dir) => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
-                                            let cmd = if dir.contains(' ') {
-                                                format!("cd \"{dir}\"")
-                                            } else {
-                                                format!("cd {dir}")
-                                            };
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
+                                            let cmd = format!("cd {}", local_path_literal(&dir));
                                             shell.submit_command(&cmd, cols, rows, cpx, false);
                                             dirty = true;
                                         }
                                         HitAction::InsertToken(tok) => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             shell.editor.enter_vim_insert();
                                             shell.editor.insert_dropped_token(&tok);
                                             popup_engaged = false;
@@ -5990,7 +6641,7 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::InsertLiveHint { replace_start, insert } => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             shell.editor.enter_vim_insert();
                                             shell.editor.apply_live_hint(replace_start, &insert);
                                             popup_engaged = false;
@@ -5999,12 +6650,9 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::RunCommand(cmd) => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                            let cpx = (
-                                                fonts.metrics(shell.font_points).cell_w as u32,
-                                                fonts.metrics(shell.font_points).cell_h as u32,
-                                            );
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                             dirty = true;
                                         }
@@ -6016,15 +6664,15 @@ mod macos_app {
                                             apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                         }
                                         HitAction::SelectAgent(idx) => {
-                                            if let Some(hub) = &mut shell.agent_hub
-                                                && idx < hub.agents.len()
-                                            {
-                                                hub.selected = idx;
-                                                dirty = true;
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                if idx < hub.agents.len() {
+                                                    hub.selected = idx;
+                                                    dirty = true;
+                                                }
                                             }
                                         }
                                         HitAction::OpenLink { href, base_dir } => {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                             let trimmed = href.trim();
                                             if let Some(frag) = trimmed.strip_prefix('#') {
                                                 let needle = frag.to_ascii_lowercase();
@@ -6050,9 +6698,9 @@ mod macos_app {
                                                 || trimmed.starts_with("https://")
                                                 || trimmed.starts_with("mailto:")
                                             {
-                                                let _ = std::process::Command::new("/usr/bin/open")
-                                                    .arg(trimmed)
-                                                    .spawn();
+                                                let mut command = std::process::Command::new("/usr/bin/open");
+                                                command.arg(trimmed);
+                                                launch_detached(command);
                                             } else if !trimmed.is_empty() {
                                                 let path_part =
                                                     trimmed.split('#').next().unwrap_or(trimmed);
@@ -6069,21 +6717,14 @@ mod macos_app {
                                                     .unwrap_or(&resolved)
                                                     .to_string_lossy()
                                                     .into_owned();
-                                                let quoted = if disp.contains(' ') {
-                                                    format!("\"{disp}\"")
-                                                } else {
-                                                    disp
-                                                };
+                                                let quoted = local_path_literal(&disp);
                                                 let cmd = if resolved.is_dir() {
                                                     format!("ls -l {quoted}")
                                                 } else {
                                                     format!("open {quoted}")
                                                 };
                                                 let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                                let cpx = (
-                                                    fonts.metrics(shell.font_points).cell_w as u32,
-                                                    fonts.metrics(shell.font_points).cell_h as u32,
-                                                );
+                                                let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                                 shell.submit_command(&cmd, cols, rows, cpx, false);
                                                 dirty = true;
                                             }
@@ -6109,8 +6750,8 @@ mod macos_app {
                                     }
                                     continue;
                                 }
-                                if active_popover.is_some() {
-                                    active_popover = None;
+                                if overlays.popover.is_some() {
+                                    overlays.popover = None;
                                     dirty = true;
                                 }
                                 if shell.active_pty.is_some()
@@ -6125,13 +6766,13 @@ mod macos_app {
 
                                 // Click inside the inline composer: enter Insert mode and position/select cursor.
                                 if composite_scene.composer_rect.contains(x, y) {
-                                    output_selection = None;
+                                    overlays.selection = None;
                                     shell.editor.enter_vim_insert();
                                     let m = fonts.cell_metrics(shell.font_points);
                                     let [ox, oy] = composite_scene.composer_text_origin;
                                     let line_step = (m.ch + 2.0).max(1.0);
-                                    let line = ((y - oy).max(0.0) / line_step).floor() as usize;
-                                    let col = (((x - ox).max(0.0) + m.cw * 0.45) / m.cw).floor() as usize;
+                                    let line = ui_index((y - oy).max(0.0) / line_step);
+                                    let col = ui_index(((x - ox).max(0.0) + m.cw * 0.45) / m.cw);
                                     let clicks = ev.clickCount();
                                     let shift = ev.modifierFlags().contains(NSEventModifierFlags::Shift);
                                     if clicks >= 3 {
@@ -6163,7 +6804,7 @@ mod macos_app {
                                 }
 
                                 // Drag-select (or double/triple click) any rendered block/terminal output text!
-                                if !chrome.sidebar_contains(x, y, size.height as f32) {
+                                if !chrome.sidebar_contains(x, y, ui_coord(size.height)) {
                                     shell.editor.selection_anchor = None;
                                     let m = fonts.cell_metrics(shell.font_points);
                                     let clicks = ev.clickCount();
@@ -6176,16 +6817,13 @@ mod macos_app {
                                             clicks >= 3,
                                             TOP_BAR_H,
                                         ) {
-                                            output_selection = Some(TextSelection {
-                                                anchor: [sel.anchor[0], sel.anchor[1] + shell.scroll_y],
-                                                head: [sel.head[0], sel.head[1] + shell.scroll_y],
-                                            });
+                                            overlays.selection = Some(offset_selection(sel, 0.0, shell.scroll_y));
                                         } else {
-                                            output_selection = None;
+                                            overlays.selection = None;
                                         }
                                         selecting_output = false;
                                     } else {
-                                        output_selection = Some(TextSelection {
+                                        overlays.selection = Some(TextSelection {
                                             anchor: [x, y + shell.scroll_y],
                                             head: [x, y + shell.scroll_y],
                                         });
@@ -6198,14 +6836,14 @@ mod macos_app {
                         }
                         NSEventType::MouseMoved if window.isKeyWindow() => {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
                             // Dia-style peek: resting the pointer on the window's left edge
                             // slides the hidden sidebar in over the content; leaving it slides
                             // it back out.
                             if !sidebar.docked() {
-                                let vh = size.height as f32;
+                                let vh = ui_coord(size.height);
                                 let inside_y = (0.0..=vh).contains(&y);
                                 let peek = if sidebar.peeking() {
                                     inside_y
@@ -6219,18 +6857,16 @@ mod macos_app {
                                 }
                             }
                             let in_traffic_lights = chrome.in_traffic_lights(x, y);
-                            let near_resize_edge = on_resize_edge(x, y, size.width as f32, size.height as f32);
-                            let in_window = x >= 0.0 && y >= 0.0 && x <= size.width as f32 && y <= size.height as f32;
-                            let shell = panes
-                                .get(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let near_resize_edge = on_resize_edge(x, y, ui_coord(size.width), ui_coord(size.height));
+                            let in_window = x >= 0.0 && y >= 0.0 && x <= ui_coord(size.width) && y <= ui_coord(size.height);
+                            let Some(shell) = panes.get(&wm.focused_pane()) else { continue };
                             if in_window && !in_traffic_lights && !near_resize_edge {
                                 // Smooth native hover popover tracking:
                                 // - For interactive prompt menus (branches/dir/changes), keep alive while
                                 //   pointer travels from anchor into the menu.
                                 // - For read-only RHS file/folder previews, ONLY keep alive while still over
                                 //   the hovered row so gliding up & down switches previews instantaneously!
-                                let in_open_popover = active_popover.as_ref().is_some_and(|p| {
+                                let in_open_popover = overlays.popover.as_ref().is_some_and(|p| {
                                     if p.anchor.contains(x, y) {
                                         return true;
                                     }
@@ -6268,9 +6904,7 @@ mod macos_app {
                                     }
                                     false
                                 });
-                                if in_open_popover {
-                                    dirty = true;
-                                } else if !(shell.pty_fullscreen && shell.store.is_alternate_screen())
+                                let can_hover = !(shell.pty_fullscreen && shell.store.is_alternate_screen())
                                     && shell.yazi.is_none()
                                     && shell.agent_hub.is_none()
                                     && shell.editor.reverse_search.is_none()
@@ -6278,10 +6912,12 @@ mod macos_app {
                                     && !selecting_composer
                                     && !selecting_output
                                     && pending_drag.is_none()
-                                    && dragging_split.is_none()
-                                    && let Some(reg) = composite_scene.hover_at(x, y)
+                                    && dragging_split.is_none();
+                                if in_open_popover {
+                                    dirty = true;
+                                } else if let Some(reg) = can_hover.then(|| composite_scene.hover_at(x, y)).flatten()
                                 {
-                                    if active_popover.as_ref().is_none_or(|cur| cur.anchor != reg.rect) {
+                                    if overlays.popover.as_ref().map_or(true, |cur| cur.anchor != reg.rect) {
                                         let hydrated_kind = match &reg.kind {
                                             HoverKind::FileEntry { full_path, name, icon, git_change, .. } => {
                                                 let load = if *git_change {
@@ -6305,30 +6941,42 @@ mod macos_app {
                                                     Some(&shell.home),
                                                 )
                                             }
-                                            other => Some(other.clone()),
+                                            HoverKind::Tooltip { .. }
+                                            | HoverKind::Directory { .. }
+                                            | HoverKind::GitBranch { .. }
+                                            | HoverKind::GitChanges { .. }
+                                            | HoverKind::GitStashes { .. }
+                                            | HoverKind::Toolchains { .. }
+                                            | HoverKind::FilePreview { .. }
+                                            | HoverKind::DirPreview { .. }
+                                            | HoverKind::FolderProcs { .. }
+                                            | HoverKind::CommandExplain { .. } => Some(reg.kind.clone()),
                                         };
                                         if let Some(kind) = hydrated_kind {
-                                            active_popover = Some(ActivePopover {
+                                            overlays.popover = Some(ActivePopover {
                                                 anchor: reg.rect,
                                                 kind,
                                                 pinned: false,
                                             });
                                         } else {
-                                            active_popover = None;
+                                            overlays.popover = None;
                                         }
                                         dirty = true;
                                     }
-                                } else if active_popover.as_ref().is_some_and(|p| !p.pinned) {
-                                    active_popover = None;
+                                } else if overlays.popover.as_ref().is_some_and(|p| !p.pinned) {
+                                    overlays.popover = None;
                                     dirty = true;
                                 }
 
-                                if chrome.sidebar_contains(x, y, size.height as f32) {
+                                if chrome.sidebar_contains(x, y, ui_coord(size.height)) {
                                     dirty = true;
                                 }
-                                let hovered_link = match composite_scene.hit_test(x, y) {
-                                    Some(HitAction::OpenLink { href, .. }) => Some(href),
-                                    _ => None,
+                                let hovered_link = if let Some(HitAction::OpenLink { href, .. }) =
+                                    composite_scene.hit_test(x, y)
+                                {
+                                    Some(href)
+                                } else {
+                                    None
                                 };
                                 if hovered_link != last_hovered_link {
                                     last_hovered_link = hovered_link;
@@ -6348,14 +6996,14 @@ mod macos_app {
                                     selecting_composer || selecting_output,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
                             }
-                            if active_popover.as_ref().is_some_and(|p| !p.pinned) {
-                                active_popover = None;
+                            if overlays.popover.as_ref().is_some_and(|p| !p.pinned) {
+                                overlays.popover = None;
                                 dirty = true;
                             }
                             if near_resize_edge || !in_window {
@@ -6379,8 +7027,8 @@ mod macos_app {
                         }
                         NSEventType::LeftMouseDragged if window.isKeyWindow() => {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
                             if let Some(sh) = dragging_split {
                                 let ratio = match sh.axis {
@@ -6408,8 +7056,8 @@ mod macos_app {
                             }
                             if let Some((block_id, col, col_x0)) = dragging_table_col {
                                 let new_w = x - col_x0 + 11.0;
-                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                    && shell.store.set_table_col_width(block_id, col, new_w)
+                                if panes.get_mut(&wm.focused_pane())
+                                    .is_some_and(|shell| shell.store.set_table_col_width(block_id, col, new_w))
                                 {
                                     dirty = true;
                                 }
@@ -6423,22 +7071,20 @@ mod macos_app {
                                     .find(|p| p.focused)
                                     .map(|p| p.rect.into())
                                     .unwrap_or_else(|| {
-                                        HitRect::new(0.0, 0.0, size.width as f32, size.height as f32)
+                                        HitRect::new(0.0, 0.0, ui_coord(size.width), ui_coord(size.height))
                                     });
                                 let pw = (pane_rect.x1 - pane_rect.x0).max(240.0);
                                 let ratio = (x - pane_rect.x0) / pw;
-                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                    && let Some(hub) = &mut shell.agent_hub
-                                    && hub.set_sidebar_ratio(ratio)
+                                if panes.get_mut(&wm.focused_pane())
+                                    .and_then(|shell| shell.agent_hub.as_mut())
+                                    .is_some_and(|hub| hub.set_sidebar_ratio(ratio))
                                 {
                                     dirty = true;
                                 }
                                 apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                 continue;
                             }
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
                             if let Some(d) = &mut pending_drag {
                                 d.x = x;
                                 d.y = y;
@@ -6448,7 +7094,7 @@ mod macos_app {
                                 if d.active {
                                     let cr = composite_scene.composer_rect;
                                     d.over_composer = cr.contains(x, y)
-                                        || (y >= cr.y0 && y <= size.height as f32 && x >= cr.x0 && x <= cr.x1);
+                                        || (y >= cr.y0 && y <= ui_coord(size.height) && x >= cr.x0 && x <= cr.x1);
                                     apply_cursor(&mut cur_cursor, CursorKind::ClosedHand);
                                     dirty = true;
                                 }
@@ -6458,15 +7104,15 @@ mod macos_app {
                                 let m = fonts.cell_metrics(shell.font_points);
                                 let [ox, oy] = composite_scene.composer_text_origin;
                                 let line_step = (m.ch + 2.0).max(1.0);
-                                let line = ((y - oy).max(0.0) / line_step).floor() as usize;
-                                let col = (((x - ox).max(0.0) + m.cw * 0.45) / m.cw).floor() as usize;
+                                let line = ui_index((y - oy).max(0.0) / line_step);
+                                let col = ui_index(((x - ox).max(0.0) + m.cw * 0.45) / m.cw);
                                 shell.editor.set_cursor_at_line_col(line, col, true);
                                 apply_cursor(&mut cur_cursor, CursorKind::IBeam);
                                 dirty = true;
                                 continue;
                             }
                             if selecting_output {
-                                if let Some(sel) = &mut output_selection {
+                                if let Some(sel) = &mut overlays.selection {
                                     sel.head = [x, y + shell.scroll_y];
                                 }
                                 apply_cursor(&mut cur_cursor, CursorKind::IBeam);
@@ -6476,8 +7122,8 @@ mod macos_app {
                         }
                         NSEventType::LeftMouseUp => {
                             let pt = ev.locationInWindow();
-                            let x = pt.x as f32;
-                            let y = (size.height - pt.y) as f32;
+                            let x = ui_coord(pt.x);
+                            let y = ui_coord(size.height - pt.y);
                             last_mouse = Some((x, y));
                             if dragging_table_col.take().is_some() {
                                 apply_cursor(&mut cur_cursor, CursorKind::Arrow);
@@ -6503,19 +7149,17 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
                             }
-                            let shell = panes
-                                .get_mut(&wm.focused_pane())
-                                .expect("focused pane must exist");
+                            let Some(shell) = panes.get_mut(&wm.focused_pane()) else { continue };
                             if let Some(d) = pending_drag.take() {
                                 let cr = composite_scene.composer_rect;
                                 let dropped_in_prompt = cr.contains(x, y)
-                                    || (y >= cr.y0 && y <= size.height as f32 && x >= cr.x0 && x <= cr.x1);
+                                    || (y >= cr.y0 && y <= ui_coord(size.height) && x >= cr.x0 && x <= cr.x1);
                                 if d.active && dropped_in_prompt {
                                     shell.editor.enter_vim_insert();
                                     shell.editor.insert_dropped_token(&d.payload.insert_text);
@@ -6525,7 +7169,7 @@ mod macos_app {
                                 } else if !d.active {
                                     // Simple click (without dragging) on any file/folder opens its full
                                     // structured table / expandable record / rendered preview immediately!
-                                    let tok = d.payload.insert_text.trim();
+                                    let tok = d.payload.insert_text.as_str();
                                     if !tok.is_empty() {
                                         let is_dir = d.payload.label.ends_with('/')
                                             || composite_scene.hover_at(x, y).is_some_and(|r| {
@@ -6535,22 +7179,15 @@ mod macos_app {
                                                         | HoverKind::DirPreview { .. }
                                                 )
                                             });
-                                        let quoted = if tok.contains(' ') {
-                                            format!("\"{tok}\"")
-                                        } else {
-                                            tok.to_owned()
-                                        };
+                                        let quoted = local_path_literal(tok);
                                         let cmd = if is_dir {
                                             format!("ls -l {quoted}")
                                         } else {
                                             format!("open {quoted}")
                                         };
                                         let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                        let cpx = (
-                                            fonts.metrics(shell.font_points).cell_w as u32,
-                                            fonts.metrics(shell.font_points).cell_h as u32,
-                                        );
-                                        active_popover = None;
+                                        let cpx = cell_px_of(fonts.metrics(shell.font_points));
+                                        overlays.popover = None;
                                         shell.submit_command(&cmd, cols, rows, cpx, true);
                                         shell.auto_scroll_bottom = true;
                                     }
@@ -6564,8 +7201,8 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 dirty = true;
@@ -6582,18 +7219,20 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
                             }
                             if selecting_output {
                                 selecting_output = false;
-                                if let Some(sel) = output_selection
-                                    && (sel.head[0] - sel.anchor[0]).hypot(sel.head[1] - sel.anchor[1]) < 3.0
-                                {
-                                    output_selection = None;
+                                if overlays.selection.as_ref().is_some_and(|sel| {
+                                    let [ax, ay] = sel.anchor;
+                                    let [hx, hy] = sel.head;
+                                    (hx - ax).hypot(hy - ay) < 3.0
+                                }) {
+                                    overlays.selection = None;
                                     dirty = true;
                                 }
                                 let next = cursor_for_point(
@@ -6605,8 +7244,8 @@ mod macos_app {
                                     false,
                                     x,
                                     y,
-                                    size.width as f32,
-                                    size.height as f32,
+                                    ui_coord(size.width),
+                                    ui_coord(size.height),
                                 );
                                 apply_cursor(&mut cur_cursor, next);
                                 continue;
@@ -6614,13 +7253,21 @@ mod macos_app {
                         }
                         _ => {}
                     }
-                    with_resize_hook(&mut resize_handler!(), || {
-                        app.sendEvent(&ev);
-                    });
+                    with_window_resize(
+                        &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
+                        &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
+                        &mut has_animated_images, &mut tile_layout, &mut composite_scene,
+                        &mut sidebar_owners, &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
+                        || app.sendEvent(&ev),
+                    );
                 }
-                with_resize_hook(&mut resize_handler!(), || {
-                    app.updateWindows();
-                });
+                with_window_resize(
+                    &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
+                    &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
+                    &mut has_animated_images, &mut tile_layout, &mut composite_scene,
+                    &mut sidebar_owners, &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
+                    || app.updateWindows(),
+                );
             });
 
             // Run the post-event update and render phase inside its own `autoreleasepool` so
@@ -6663,19 +7310,20 @@ mod macos_app {
                     }
                     // If the user is currently hovering a command token whose `man` / `--help`
                     // probe just completed, re-hydrate the explanation card live!
-                    if let Some(pop) = &mut active_popover
-                        && let HoverKind::CommandExplain { source, token_start, token_end, .. } =
-                            &pop.kind
-                    {
-                        let path_env = shell.store.active_state().get_env("PATH").unwrap_or("");
-                        if let Some(updated) = hydrate_command_explain(
-                            source,
-                            *token_start,
-                            *token_end,
-                            path_env,
-                            Some(&shell.home),
-                        ) {
-                            pop.kind = updated;
+                    if let Some(pop) = &mut overlays.popover {
+                        if let HoverKind::CommandExplain { source, token_start, token_end, .. } =
+                                &pop.kind
+                        {
+                            let path_env = shell.store.active_state().get_env("PATH").unwrap_or("");
+                            if let Some(updated) = hydrate_command_explain(
+                                source,
+                                *token_start,
+                                *token_end,
+                                path_env,
+                                Some(&shell.home),
+                            ) {
+                                pop.kind = updated;
+                            }
                         }
                     }
                     dirty = true;
@@ -6694,12 +7342,12 @@ mod macos_app {
             let cur_remote_rev = blaze_shell::remote_driver::remote_complete_revision();
             if cur_remote_rev != last_remote_rev {
                 last_remote_rev = cur_remote_rev;
-                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                    && !shell.editor.text.is_empty()
-                {
-                    let was_open = !shell.editor.completions.is_empty() || popup_engaged;
-                    shell.refresh_editor_assist(was_open);
-                    dirty = true;
+                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                    if !shell.editor.text.is_empty() {
+                        let was_open = !shell.editor.completions.is_empty() || popup_engaged;
+                        shell.refresh_editor_assist(was_open);
+                        dirty = true;
+                    }
                 }
             }
             let cur_term_rev = term_server.revision();
@@ -6719,10 +7367,10 @@ mod macos_app {
             if cur_agent_probe_rev != last_agent_probe_rev {
                 last_agent_probe_rev = cur_agent_probe_rev;
                 for pane in panes.values_mut() {
-                    if let Some(hub) = &mut pane.agent_hub
-                        && hub.sync_reachability()
-                    {
-                        dirty = true;
+                    if let Some(hub) = &mut pane.agent_hub {
+                        if hub.sync_reachability() {
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -6744,32 +7392,29 @@ mod macos_app {
                         dirty = true;
                     }
                 }
-                if let Some(pop) = &mut active_popover
-                    && let HoverKind::FolderProcs { summary } = &mut pop.kind
-                    && let Some(focused) = panes.get(&wm.focused_pane())
-                    && focused.prompt.cwd == summary.folder
-                    && *summary != focused.prompt.folder_procs
-                {
-                    *summary = focused.prompt.folder_procs.clone();
-                    dirty = true;
+                if let (Some(HoverKind::FolderProcs { summary }), Some(focused)) = (
+                    overlays.popover.as_mut().map(|pop| &mut pop.kind),
+                    panes.get(&wm.focused_pane()),
+                ) {
+                    if focused.prompt.cwd == summary.folder && *summary != focused.prompt.folder_procs {
+                        *summary = focused.prompt.folder_procs.clone();
+                        dirty = true;
+                    }
                 }
             }
             // Live ~900ms native telemetry sampling for any running Activity & GPU Monitor (`top`/`btop`).
             for pane in panes.values_mut() {
-                if let Some(sid) = pane.active_sysmon
-                    && pane.last_sysmon_tick.elapsed() >= core::time::Duration::from_millis(900)
-                {
+                if let Some(sid) = pane.active_sysmon.filter(|_| {
+                    pane.last_sysmon_tick.elapsed() >= core::time::Duration::from_millis(900)
+                }) {
                     pane.last_sysmon_tick = Instant::now();
-                    if let Some(blk) = pane.store.block_mut(sid)
-                        && let BlockBody::SysMon(sm) = &mut blk.body
-                        && sm.running
-                    {
-                        if !sm.engine.paused() {
+                    if let Some(BlockBody::SysMon(sm)) = pane.store.block_mut(sid).map(|blk| &mut blk.body) {
+                        if sm.running && !sm.engine.paused() {
                             let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
                             sm.engine.ingest(snap);
                             let vis = if pane.sysmon_fullscreen {
                                 blaze_shell::sysmon_view::visible_rows_for_height(
-                                    Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                    Some((ui_coord(size.height) - TOP_BAR_H - 12.0).max(200.0)),
                                     true,
                                     sm.filter_focused || !sm.filter_input.is_empty(),
                                 )
@@ -6786,8 +7431,8 @@ mod macos_app {
             let mut any_running_jobs = false;
             let mut alt_screen_entered: Vec<PaneId> = Vec::new();
             for (&pid, pane) in panes.iter_mut() {
-                if let Some((cwd, summary)) = pane.git_worker.poll()
-                    && cwd == pane.prompt.cwd
+                if let Some((_, summary)) = pane.git_worker.poll()
+                    .filter(|(cwd, _)| *cwd == pane.prompt.cwd)
                 {
                     if let Some(st) = summary {
                         pane.prompt.git_branch = Some(st.branch.clone());
@@ -6815,83 +7460,72 @@ mod macos_app {
 
                 let mut pty_finished: Option<(BlockId, i32, u64)> = None;
                 if let Some(ap) = &pane.active_pty {
-                    let mut closed = false;
-                    loop {
-                        match ap.pty.read(&mut pty_buf) {
-                            PtyRead::Bytes(n) => {
-                                if let Some(blk) = pane.store.block_mut(ap.block_id)
-                                    && let BlockBody::Terminal { term, .. } = &mut blk.body
-                                {
-                                    term.feed(&pty_buf[..n]);
-                                    let replies = term.take_replies();
-                                    if !replies.is_empty() {
-                                        ap.pty.write_all(&replies);
-                                    }
-                                    let effects = term.take_effects();
-                                    for eff in effects.iter() {
-                                        match *eff {
-                                            Effect::TitleChanged if pid == focused_pid => {
-                                                let t = String::from_utf8_lossy(term.title()).into_owned();
-                                                window.setTitle(&NSString::from_str(if t.is_empty() {
-                                                    "blaze-shell"
-                                                } else {
-                                                    &t
-                                                }));
-                                            }
-                                            Effect::BlazeTermApi(span) => {
-                                                let (_mutated, reply) =
-                                                    term_server.handle_osc_7770(effects.bytes(span));
-                                                if let Some(osc_reply) = reply {
-                                                    ap.pty.write_all(osc_reply.as_bytes());
-                                                }
-                                            }
-                                            _ => {}
+                    let mut read_chunk = || {
+                        let read = ap.pty.read(&mut pty_buf);
+                        if let PtyRead::Bytes(n) = read {
+                            if let Some(BlockBody::Terminal { term, .. }) =
+                                pane.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
+                            {
+                                let Some(bytes) = pty_buf.get(..n) else {
+                                    eprintln!("blaze-shell: invalid PTY read length {n}");
+                                    return PtyRead::Closed;
+                                };
+                                term.feed(bytes);
+                                let replies = term.take_replies();
+                                if !replies.is_empty() {
+                                    ap.pty.write_all(&replies);
+                                }
+                                let effects = term.take_effects();
+                                for eff in effects.iter() {
+                                    if let Effect::TitleChanged = *eff {
+                                        if pid == focused_pid {
+                                            let t = String::from_utf8_lossy(term.title()).into_owned();
+                                            window.setTitle(&NSString::from_str(if t.is_empty() {
+                                                "blaze-shell"
+                                            } else {
+                                                &t
+                                            }));
+                                        }
+                                    } else if let Effect::BlazeTermApi(span) = *eff {
+                                        let (_mutated, reply) =
+                                            term_server.handle_osc_7770(effects.bytes(span));
+                                        if let Some(osc_reply) = reply {
+                                            ap.pty.write_all(osc_reply.as_bytes());
                                         }
                                     }
                                 }
-                                dirty = true;
                             }
-                            PtyRead::Nothing => break,
-                            PtyRead::Closed => {
-                                closed = true;
-                                break;
-                            }
+                            dirty = true;
                         }
-                    }
-                    if let Some(code) = ap.pty.try_wait() {
-                        pty_finished = Some((ap.block_id, code, ap.started.elapsed().as_millis() as u64));
-                    } else if closed {
-                        pty_finished = Some((ap.block_id, 0, ap.started.elapsed().as_millis() as u64));
-                    }
-                }
-                if let Some((block_id, code, dur_ms)) = pty_finished {
-                    pane.pty_fullscreen = false;
-                    pane.pty_focused = false;
-                    pane.pty_inline_rows_override = None;
-                    if let Some(ap) = pane.active_pty.take() {
+                        read
+                    };
+                    let status = super::poll_pty_frame(
+                        || matches!(read_chunk(), PtyRead::Bytes(_)),
+                        || ap.pty.try_wait(),
+                    );
+                    if let Some(code) = status {
+                        let ns = u64::try_from(ap.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        pty_finished = Some((ap.block_id, code, ns));
                         let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
-                        loop {
-                            match ap.pty.read(&mut pty_buf) {
-                                PtyRead::Bytes(n) => {
-                                    if let Some(blk) = pane.store.block_mut(ap.block_id)
-                                        && let BlockBody::Terminal { term, .. } = &mut blk.body
-                                    {
-                                        term.feed(&pty_buf[..n]);
-                                    }
-                                }
+                        while Instant::now() < drain_deadline {
+                            match read_chunk() {
+                                PtyRead::Bytes(_) => {}
                                 PtyRead::Closed => break,
                                 PtyRead::Nothing => {
-                                    if Instant::now() >= drain_deadline {
-                                        break;
-                                    }
                                     std::thread::sleep(core::time::Duration::from_millis(1));
                                 }
                             }
                         }
                     }
+                }
+                if let Some((block_id, code, dur_ns)) = pty_finished {
+                    pane.pty_fullscreen = false;
+                    pane.pty_focused = false;
+                    pane.pty_inline_rows_override = None;
+                    pane.active_pty = None;
+                    let visible = pane.store.block(block_id).is_some()
+                        && pane.store.finish_run(block_id, code, dur_ns, |_| {});
                     if let Some(blk) = pane.store.block_mut(block_id) {
-                        blk.exit_code = code;
-                        blk.duration_ms = dur_ms;
                         if let BlockBody::Terminal { running, exit_code, .. } = &mut blk.body {
                             *running = false;
                             *exit_code = Some(code);
@@ -6900,7 +7534,9 @@ mod macos_app {
                     if pid == focused_pid {
                         window.setTitle(&NSString::from_str("blaze-shell"));
                     }
-                    pane.refresh_prompt(code, dur_ms);
+                    if visible {
+                        pane.refresh_prompt(code, dur_ns / 1_000_000);
+                    }
                     pane.auto_scroll_bottom = true;
                     pane.alt_screen_settled = None;
                     dirty = true;
@@ -6908,16 +7544,17 @@ mod macos_app {
                 // A program in this pane's PTY just switched to the alternate screen: decide once
                 // (below, outside the pane borrow) whether it moves into a pane of its own.
                 if pane.dedicated_tui.is_none()
-                    && let Some(ap) = &pane.active_pty
-                    && pane.alt_screen_settled != Some(ap.block_id)
-                    && pane.store.is_terminal_on_alternate_screen(ap.block_id)
+                    && pane.active_pty.as_ref().is_some_and(|ap| {
+                        pane.alt_screen_settled != Some(ap.block_id)
+                            && pane.store.is_terminal_on_alternate_screen(ap.block_id)
+                    })
                 {
                     alt_screen_entered.push(pid);
                 }
             }
-            if !alt_screen_entered.is_empty() {
+            if let Some(first) = alt_screen_entered.first() {
                 let home = panes
-                    .get(&alt_screen_entered[0])
+                    .get(first)
                     .map(|p| p.home.as_str().to_owned())
                     .unwrap_or_default();
                 let cfg = blaze_shell::config::load_cached(&home);
@@ -6939,7 +7576,7 @@ mod macos_app {
                     } else if cfg.alt_screen == blaze_shell::config::AltScreenPlacement::Pane {
                         match move_alt_screen_to_new_pane(origin, &mut wm, &tile_layout, &mut panes) {
                             Ok(_) => {
-                                workspace_changed!();
+                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                 continue;
                             }
                             // Not refused: a background tab cannot be split now, so the move
@@ -6957,7 +7594,7 @@ mod macos_app {
                 }
             }
             if close_finished_dedicated_panes(&mut wm, &mut panes) {
-                workspace_changed!();
+                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
             }
             if any_running_jobs && last_running_tick.elapsed().as_millis() >= 80 {
                 last_running_tick = Instant::now();
@@ -6966,7 +7603,9 @@ mod macos_app {
             if has_animated_images
                 && !is_not_shown
                 && last_anim_tick.elapsed().as_millis() >= 15
-                && image_atlas.has_ready_animation_frame(anim_epoch.elapsed().as_millis() as u64)
+                && image_atlas.has_ready_animation_frame(
+                    u64::try_from(anim_epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
             {
                 last_anim_tick = Instant::now();
                 dirty = true;
@@ -6986,7 +7625,7 @@ mod macos_app {
                     zoom_changed = false;
                 }
                 size = new_size;
-                layer.setDrawableSize(NSSize::new(size.width * scale, size.height * scale));
+                layer.setDrawableSize(drawable_size(size, scale));
                 pty_sizes_dirty = true;
                 dirty = true;
             }
@@ -6994,8 +7633,8 @@ mod macos_app {
                 // Size terminals for where the sidebar is heading, not for each frame of its
                 // motion, so programs see one resize per toggle.
                 let area = sidebar
-                    .settled_chrome(size.width as f32)
-                    .content(size.width as f32, size.height as f32);
+                    .settled_chrome(ui_coord(size.width))
+                    .content(ui_coord(size.width), ui_coord(size.height));
                 let next_tl = wm.layout(area.into(), TILE_GAP);
                 sync_pty_sizes(&mut panes, &next_tl, &mut fonts, scale);
                 pty_sizes_dirty = false;
@@ -7022,10 +7661,10 @@ mod macos_app {
                     cur_cursor = None;
                     last_mouse = None;
                 }
-                if let Some(pane) = panes.get_mut(&wm.focused_pane())
-                    && pane.pty_accepts_input()
-                {
-                    pane.send_pty_focus_event(now_key_window);
+                if let Some(pane) = panes.get_mut(&wm.focused_pane()) {
+                    if pane.pty_accepts_input() {
+                        pane.send_pty_focus_event(now_key_window);
+                    }
                 }
                 dirty = true;
             }
@@ -7049,17 +7688,17 @@ mod macos_app {
                 let (mut scene, next_tl) = build_window_scene(
                     &wm,
                     &mut panes,
-                    size.width as f32,
-                    size.height as f32,
+                    ui_coord(size.width),
+                    ui_coord(size.height),
                     &mut fonts,
                     cursor_vis,
                     frame_now,
                     active_drag.as_ref(),
                     active_trail,
-                    output_selection,
-                    active_popover.as_ref(),
+                    overlays.selection,
+                    overlays.popover.as_ref(),
                     mouse_pt,
-                    output_nav,
+                    overlays.nav,
                     dragging_split,
                     command_palette.as_ref(),
                     chrome,
@@ -7083,45 +7722,45 @@ mod macos_app {
                             let delta = blaze_shell::find::scroll_delta_for_match(
                                 &fm,
                                 TOP_BAR_H,
-                                size.height as f32,
+                                ui_coord(size.height),
                             );
-                            if delta.abs() > 1.0
-                                && let Some(pane) = panes.get_mut(&wm.focused_pane())
-                            {
-                                let max_scroll = (scene.total_content_height
-                                    - scene.scroll_viewport_height)
-                                    .max(0.0);
-                                pane.auto_scroll_bottom = false;
-                                pane.scroll_y = (pane.scroll_y + delta).clamp(0.0, max_scroll);
-                                let (mut rescene, next_tl2) = build_window_scene(
-                                    &wm,
-                                    &mut panes,
-                                    size.width as f32,
-                                    size.height as f32,
-                                    &mut fonts,
-                                    cursor_vis,
-                                    frame_now,
-                                    active_drag.as_ref(),
-                                    active_trail,
-                                    output_selection,
-                                    active_popover.as_ref(),
-                                    mouse_pt,
-                                    output_nav,
-                                    dragging_split,
-                                    command_palette.as_ref(),
-                                    chrome,
-                                );
-                                apply_find_overlay_at(
-                                    &mut rescene,
-                                    fb,
-                                    size,
-                                    &mut fonts,
-                                    find_points,
-                                    cursor_vis,
-                                    mouse_pt,
-                                );
-                                scene = rescene;
-                                tile_layout = next_tl2;
+                            if delta.abs() > 1.0 {
+                                if let Some(pane) = panes.get_mut(&wm.focused_pane()) {
+                                    let max_scroll = (scene.total_content_height
+                                        - scene.scroll_viewport_height)
+                                        .max(0.0);
+                                    pane.auto_scroll_bottom = false;
+                                    pane.scroll_y = (pane.scroll_y + delta).clamp(0.0, max_scroll);
+                                    let (mut rescene, next_tl2) = build_window_scene(
+                                        &wm,
+                                        &mut panes,
+                                        ui_coord(size.width),
+                                        ui_coord(size.height),
+                                        &mut fonts,
+                                        cursor_vis,
+                                        frame_now,
+                                        active_drag.as_ref(),
+                                        active_trail,
+                                        overlays.selection,
+                                        overlays.popover.as_ref(),
+                                        mouse_pt,
+                                        overlays.nav,
+                                        dragging_split,
+                                        command_palette.as_ref(),
+                                        chrome,
+                                    );
+                                    apply_find_overlay_at(
+                                        &mut rescene,
+                                        fb,
+                                        size,
+                                        &mut fonts,
+                                        find_points,
+                                        cursor_vis,
+                                        mouse_pt,
+                                    );
+                                    scene = rescene;
+                                    tile_layout = next_tl2;
+                                }
                             }
                         }
                     }
@@ -7129,8 +7768,10 @@ mod macos_app {
 
                 // Detect significant cursor jump to trigger Ghostty eased sweep trail!
                 if let (Some(prev), Some(curr)) = (last_cursor_rect, scene.cursor_rect) {
-                    let dx = (curr[0] + curr[2] * 0.5) - (prev[0] + prev[2] * 0.5);
-                    let dy = (curr[1] + curr[3] * 0.5) - (prev[1] + prev[3] * 0.5);
+                    let [px, py, pw, ph] = prev;
+                    let [x, y, w, h] = curr;
+                    let dx = (x + w * 0.5) - (px + pw * 0.5);
+                    let dy = (y + h * 0.5) - (py + ph * 0.5);
                     if dx.hypot(dy) > 10.0 {
                         trail_prev = Some(prev);
                         trail_start = Some(Instant::now());
@@ -7148,32 +7789,34 @@ mod macos_app {
                 }
                 clear_draw_data(&mut scene);
                 composite_scene = scene;
-                if let Some((mx, my)) = last_mouse
-                    && cur_cursor.is_some()
-                    && window.isKeyWindow()
-                    && mx >= 0.0
-                    && my >= 0.0
-                    && mx <= size.width as f32
-                    && my <= size.height as f32
-                    && !chrome.in_traffic_lights(mx, my)
-                    && !on_resize_edge(mx, my, size.width as f32, size.height as f32)
-                {
-                    let alt_scr = panes
-                        .get(&wm.focused_pane())
-                        .is_some_and(|p| p.pty_fullscreen);
-                    let next = cursor_for_point(
-                        &composite_scene,
-                        &tile_layout.handles,
-                        dragging_split,
-                        alt_scr,
-                        pending_drag.as_ref().is_some_and(|d| d.active),
-                        selecting_composer || selecting_output,
-                        mx,
-                        my,
-                        size.width as f32,
-                        size.height as f32,
-                    );
-                    apply_cursor(&mut cur_cursor, next);
+                remember_sidebar_owners(&mut sidebar_owners, &wm);
+                if let Some((mx, my)) = last_mouse {
+                    if cur_cursor.is_some()
+                        && window.isKeyWindow()
+                        && mx >= 0.0
+                        && my >= 0.0
+                        && mx <= ui_coord(size.width)
+                        && my <= ui_coord(size.height)
+                        && !chrome.in_traffic_lights(mx, my)
+                        && !on_resize_edge(mx, my, ui_coord(size.width), ui_coord(size.height))
+                    {
+                        let alt_scr = panes
+                            .get(&wm.focused_pane())
+                            .is_some_and(|p| p.pty_fullscreen);
+                        let next = cursor_for_point(
+                            &composite_scene,
+                            &tile_layout.handles,
+                            dragging_split,
+                            alt_scr,
+                            pending_drag.as_ref().is_some_and(|d| d.active),
+                            selecting_composer || selecting_output,
+                            mx,
+                            my,
+                            ui_coord(size.width),
+                            ui_coord(size.height),
+                        );
+                        apply_cursor(&mut cur_cursor, next);
+                    }
                 }
                 dirty = trail_start.is_some();
             }

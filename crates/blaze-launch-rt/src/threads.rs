@@ -21,10 +21,8 @@
 
 #[cfg(unix)]
 use core::ffi::c_void;
-#[cfg(target_os = "linux")]
-use core::sync::atomic::AtomicBool;
 #[cfg(unix)]
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -34,54 +32,50 @@ use blaze_sys::posix::thread;
 use crate::table::Birth;
 use crate::table::{Mutator, Shared};
 
-/// Process-wide launcher thread state: the leaked [`Shared`] (`adopt`), the pthread destructor
-/// key (`+ 1`, 0 until `adopt`), and (on Linux) whether the `__cxa_atexit` quiesce hook has been
-/// registered.
+/// The pthread destructor key (encoded as key + 1).
 #[cfg(unix)]
-struct ThreadState {
-    shared: AtomicPtr<Shared>,
-    key: AtomicUsize,
-    #[cfg(target_os = "linux")]
-    exit_quiesce_registered: AtomicBool,
+static KEY: AtomicUsize = AtomicUsize::new(0);
+
+/// Inherit the parent's run at pthread_create, before a detached child can outlive
+/// its parent.
+#[cfg(unix)]
+#[thread_local]
+static RUN: core::cell::RefCell<Option<Arc<crate::unwind_reg::RunRegistry>>> = core::cell::RefCell::new(None);
+
+/// The same mutator's launcher. A concurrent adoption must never redirect
+/// this thread's children to another epoch.
+#[cfg(unix)]
+#[thread_local]
+static LAUNCHER: core::cell::RefCell<Option<Arc<Shared>>> = core::cell::RefCell::new(None);
+
+#[cfg(unix)]
+struct RunScope {
+    previous: Option<Arc<crate::unwind_reg::RunRegistry>>,
+    here: core::marker::PhantomData<*const ()>,
 }
 
 #[cfg(unix)]
-static STATE: ThreadState = ThreadState {
-    shared: AtomicPtr::new(core::ptr::null_mut()),
-    key: AtomicUsize::new(0),
-    #[cfg(target_os = "linux")]
-    exit_quiesce_registered: AtomicBool::new(false),
-};
-
-/// Returns the launcher's adopted [`Shared`] once [`adopt`] has run, or `None` before adoption.
-#[cfg(target_os = "linux")]
-pub(crate) fn adopted_shared() -> Option<&'static Shared> {
-    let ptr = STATE.shared.load(Ordering::Acquire);
-    if ptr.is_null() {
-        return None;
+impl RunScope {
+    fn inherit() -> Option<Arc<crate::unwind_reg::RunRegistry>> {
+        RUN.borrow().clone()
     }
-    // SAFETY: `adopt` stored a leaked `Arc::into_raw` count that lives for the process.
-    Some(unsafe { &*ptr })
+
+    fn enter(run: Arc<crate::unwind_reg::RunRegistry>) -> Self {
+        Self { previous: RUN.replace(Some(run)), here: core::marker::PhantomData }
+    }
 }
 
-/// Claims the one-time Linux `__cxa_atexit` quiesce registration slot.
-#[cfg(target_os = "linux")]
-pub(crate) fn claim_exit_quiesce_registration() -> bool {
-    STATE
-        .exit_quiesce_registered
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-}
-
-/// Releases the one-time Linux `__cxa_atexit` registration slot if `__cxa_atexit` failed.
-#[cfg(target_os = "linux")]
-pub(crate) fn unclaim_exit_quiesce_registration() {
-    STATE.exit_quiesce_registered.store(false, Ordering::Release);
+#[cfg(unix)]
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        drop(RUN.replace(self.previous.take()));
+    }
 }
 
 /// A thread's [`Mutator`] and how many destructor rounds have passed.
 #[cfg(unix)]
 struct Ending {
+    run: Option<RunScope>,
     me: Mutator,
     rounds: u8,
     /// The thread's registration with the sampler (sample/register.rs), given back at its end
@@ -91,51 +85,38 @@ struct Ending {
 
 /// The rounds a thread's end waits through: the program's destructors run in the earlier.
 #[cfg(unix)]
-const ROUNDS: u8 = 4;
+pub(crate) const ROUNDS: u8 = 4;
 
 /// Scoped primary-thread adoption handle returned by [`adopt_scoped`]: leaves the sampler
 /// strictly before dropping its [`Mutator`] (matching [`ended`]), or keeps both alive until
-/// process exit when forgotten via `core::mem::forget` (`End::Exit`).
+/// the non-returning process exit path completes (`End::Exit`).
 pub struct AdoptedMain {
+    #[cfg(unix)]
+    run: Option<RunScope>,
     #[cfg(unix)]
     sampled: Option<crate::sample::register::Entered>,
     mutator: Option<Mutator>,
 }
 
 impl AdoptedMain {
-    /// Transfers this thread's [`Mutator`] and sampler registration onto `STATE.key`'s
+    #[cfg(unix)]
+    pub(crate) fn with_run(mut self, run: Arc<crate::unwind_reg::RunRegistry>) -> Self {
+        self.run = Some(RunScope::enter(run));
+        self
+    }
+
+    /// Transfers this thread's [`Mutator`] and sampler registration onto `KEY`'s
     /// `ROUNDS`-round pthread destructor ([`ended`]) so guest TLS destructors (including the
     /// indexed-TLS `ender` stub) execute while this thread is still an active mutator.
-    /// Drops immediately if `STATE.key` is unset or `pthread_setspecific` fails.
+    /// A failed binding must stop before the mutator can retire under live destructors.
     #[cfg(unix)]
     pub fn defer_until_thread_exit(mut self) {
         let Some(me) = self.mutator.take() else { return };
         let sampled = self.sampled.take();
-        let raw_key = STATE.key.load(Ordering::Acquire);
-        if raw_key == 0 {
-            if let Some(entered) = sampled {
-                crate::sample::register::leave(entered);
-            }
-            drop(me);
-            return;
-        }
-        let key = (raw_key - 1) as thread::pthread_key_t;
-        // alloc: one `Ending` for this thread's exit, freed by `ended` after `ROUNDS` rounds.
-        let ending = Box::into_raw(Box::new(Ending { me, rounds: 0, sampled }));
-        #[cfg(target_os = "macos")]
-        // SAFETY: `adopt_parts` created `key` with `ended` as its destructor; `ending` is owned by this thread.
-        let armed = unsafe { thread::set_specific(key, ending.cast()) }.is_ok();
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `adopt_parts` created `key` with `ended` as its destructor; `ending` is owned by this thread.
-        let armed = unsafe { thread::pthread_setspecific(key, ending.cast()) } == 0;
-        if !armed {
-            // SAFETY: `pthread_setspecific` failed, so `ended` will not run; reclaim `ending` now.
-            let Ending { me, rounds: _, sampled } = *unsafe { Box::from_raw(ending) };
-            if let Some(entered) = sampled {
-                crate::sample::register::leave(entered);
-            }
-            drop(me);
-        }
+        // alloc: kept through the last destructor round.
+        let ending = Box::into_raw(Box::new(Ending { run: self.run.take(), me, rounds: 0, sampled }));
+        // SAFETY: this thread owns the new Ending until its destructor runs.
+        unsafe { arm_ending(ending) };
     }
 }
 
@@ -145,48 +126,79 @@ impl Drop for AdoptedMain {
         if let Some(entered) = self.sampled.take() {
             crate::sample::register::leave(entered);
         }
+        #[cfg(unix)]
+        if self.mutator.is_some() {
+            drop(LAUNCHER.take());
+        }
         drop(self.mutator.take());
     }
 }
 
 #[cfg(unix)]
-fn ensure_thread_key() -> Result<thread::pthread_key_t, i32> {
-    let existing = STATE.key.load(Ordering::Acquire);
+pub(crate) fn published_key(encoded: usize) -> thread::pthread_key_t {
+    let Some(raw) = encoded.checked_sub(1) else {
+        crate::stub_wait::Line::new().text("blaze: missing guest pthread teardown key\n").stop();
+    };
+    match thread::pthread_key_t::try_from(raw) {
+        Ok(key) => key,
+        Err(_) => crate::stub_wait::Line::new().text("blaze: invalid guest pthread key\n").stop(),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_key(
+    slot: &AtomicUsize,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> Result<thread::pthread_key_t, i32> {
+    let existing = slot.load(Ordering::Acquire);
     if existing != 0 {
-        return Ok((existing - 1) as thread::pthread_key_t);
+        return Ok(published_key(existing));
     }
     #[cfg(target_os = "macos")]
-    let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
+    let key = thread::key_create(destructor).map_err(|error| i32::from(error.raw()))?;
     #[cfg(not(target_os = "macos"))]
     let key = {
         let mut key: thread::pthread_key_t = 0;
-        // SAFETY: `key` is a live local the call fills; `ended` has the destructor's signature
+        // SAFETY: `key` is a live local the call fills; `destructor` has the key's signature
         // and lives as long as the process.
-        let refused = unsafe { thread::pthread_key_create(&mut key, Some(ended)) };
+        let refused = unsafe { thread::pthread_key_create(&mut key, destructor) };
         if refused != 0 {
             return Err(refused);
         }
         key
     };
-    match STATE.key.compare_exchange(0, key as usize + 1, Ordering::AcqRel, Ordering::Acquire) {
+    let Ok(raw) = usize::try_from(key) else {
+        crate::stub_wait::Line::new().text("blaze: pthread key exceeds launcher key range\n").stop();
+    };
+    let Some(encoded) = raw.checked_add(1) else {
+        crate::stub_wait::Line::new().text("blaze: pthread key exceeds launcher key range\n").stop();
+    };
+    match slot.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(key),
         Err(winner) => {
             #[cfg(target_os = "macos")]
-            let _ = thread::key_delete(key);
+            thread::key_delete(key).map_err(|error| i32::from(error.raw()))?;
             #[cfg(not(target_os = "macos"))]
-            // SAFETY: `key` was created above and never bound to any thread.
-            unsafe { thread::pthread_key_delete(key) };
-            Ok((winner - 1) as thread::pthread_key_t)
+            {
+                // SAFETY: this losing key was never published or bound to any thread.
+                let refused = unsafe { thread::pthread_key_delete(key) };
+                if refused != 0 {
+                    return Err(refused);
+                }
+            }
+            Ok(published_key(winner))
         }
     }
 }
 
 #[cfg(unix)]
 fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
-    let _ = ensure_thread_key()?;
-    // One count of the `Arc` is leaked: threads announce to it for the life of the process.
-    STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
+    if LAUNCHER.borrow().is_some() {
+        return Err(i32::from(blaze_sys::Errno::Busy.raw()));
+    }
+    ensure_key(&KEY, Some(ended))?;
     let me = shared.birth().begin();
+    *LAUNCHER.borrow_mut() = Some(Arc::clone(shared));
     let sampled = crate::sample::register::enter(me.thread().0);
     Ok((me, sampled))
 }
@@ -197,7 +209,7 @@ fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::r
 #[cfg(unix)]
 pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
     let (me, sampled) = adopt_parts(shared)?;
-    Ok(AdoptedMain { sampled, mutator: Some(me) })
+    Ok(AdoptedMain { run: None, sampled, mutator: Some(me) })
 }
 
 /// Registers the calling thread as an active [`Mutator`] on Windows for the duration of an
@@ -208,43 +220,77 @@ pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
     Ok(AdoptedMain { mutator: Some(me) })
 }
 
-/// Makes this process's launcher the one [`create`] tells of new threads, and gives the
+/// Makes this thread's launcher the one [`create`] tells of new threads, and gives the
 /// calling thread (the program's main thread) its [`Mutator`], which it keeps until the
 /// process ends. Called once, before any of the program's code runs.
 #[cfg(unix)]
 pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
-    let (me, sampled) = adopt_parts(shared)?;
-    // The main thread is sampled for the life of the process (D100 point 4).
-    if let Some(entered) = sampled {
-        core::mem::forget(entered);
-    }
+    // Only an explicit register::leave gives the ticket back. Main stays registered.
+    let (me, _sampled) = adopt_parts(shared)?;
     Ok(me)
+}
+
+/// # Safety
+/// The calling thread owns this boxed Ending and transfers it to the key.
+#[cfg(unix)]
+// SAFETY: callers hand off a unique Box::into_raw value on its owning thread.
+unsafe fn arm_ending(ending: *mut Ending) {
+    let key = published_key(KEY.load(Ordering::Acquire));
+    // SAFETY: adoption published this key with the Ending destructor.
+    unsafe { bind_key(key, ending.cast()) };
+}
+
+/// Returning with an unbound table loses TLS identity. Returning with an unbound
+/// Ending can retire guest code while subsequent destructors still execute it.
+///
+/// # Safety
+/// The key is live and its destructor owns the value on success.
+#[cfg(unix)]
+// SAFETY: the caller transfers a value matching this live key's destructor.
+pub(crate) unsafe fn bind_key(key: thread::pthread_key_t, value: *mut c_void) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the caller supplies a live key and its matching value.
+    let errno = match unsafe { thread::set_specific(key, value) } {
+        Ok(()) => 0,
+        Err(error) => i32::from(error.raw()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the caller supplies a live key and its matching value.
+    let errno = unsafe { thread::pthread_setspecific(key, value) };
+    require_binding(errno, |error| {
+        crate::stub_wait::Line::new()
+            .text("blaze: pthread_setspecific failed with errno ")
+            .text(if error < 0 { "-" } else { "" })
+            .number(u64::from(error.unsigned_abs()))
+            .text("\n")
+            .stop()
+    });
+}
+
+#[cfg(unix)]
+fn require_binding(errno: i32, stop: fn(i32) -> !) {
+    if errno != 0 {
+        stop(errno);
+    }
 }
 
 /// The key's destructor: `ending` is the ending thread's [`Ending`].
 #[cfg(unix)]
+// SAFETY: pthread clears the binding before passing its non-null value back
+// to this callback on the same thread. Only arm_ending installs this key's value.
 unsafe extern "C" fn ended(ending: *mut c_void) {
     let ending = ending.cast::<Ending>();
-    // SAFETY: the key's value is only ever an `Ending` boxed in `run`, owned by the thread
-    // whose destructor this is.
+    // SAFETY: run or defer_until_thread_exit boxed this Ending and transferred
+    // exclusive access to this destructor until the key is rearmed.
     let rounds = unsafe { &mut (*ending).rounds };
     *rounds += 1;
     if *rounds < ROUNDS {
-        let key = STATE.key.load(Ordering::Acquire) - 1;
-        #[cfg(target_os = "macos")]
-        // SAFETY: the key is this module's; the value is this thread's own `Ending`. Set
-        // again, the system calls this destructor again in its next round.
-        let armed = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) }.is_ok();
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: the same live key and its own `Ending`.
-        let armed = unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) } == 0;
-        if armed {
-            return;
-        }
+        // SAFETY: this thread still owns the Ending, now unbound by pthread.
+        unsafe { arm_ending(ending) };
+        return;
     }
-    // SAFETY: boxed in `run` and dropped once, here: the `Mutator`'s drop says the thread
-    // ended.
-    let Ending { me, rounds: _, sampled } = *unsafe { Box::from_raw(ending) };
+    // SAFETY: the box came from arm_ending's caller and is never rebound this round.
+    let Ending { run: _run, me, rounds: _, sampled } = *unsafe { Box::from_raw(ending) };
     // The sampler stops stopping this thread before the core is told it ended.
     if let Some(entered) = sampled {
         crate::sample::register::leave(entered);
@@ -254,12 +300,14 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
         false,
         crate::telemetry::now_ns(),
     ));
+    drop(LAUNCHER.take());
     drop(me);
 }
 
 /// What a new thread is started with.
 #[cfg(unix)]
 struct Born {
+    registry: Option<Arc<crate::unwind_reg::RunRegistry>>,
     birth: Birth,
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
@@ -271,8 +319,9 @@ struct Born {
 #[cfg(unix)]
 extern "C" fn run(born: *mut c_void) -> *mut c_void {
     // SAFETY: `born` is the `Born` `create` boxed for exactly this thread.
-    let Born { birth, start, arg, parent_tid, spawn_frames } = *unsafe { Box::from_raw(born.cast::<Born>()) };
+    let Born { registry, birth, start, arg, parent_tid, spawn_frames } = *unsafe { Box::from_raw(born.cast::<Born>()) };
     let me = birth.begin();
+    *LAUNCHER.borrow_mut() = Some(Arc::clone(me.shared()));
     // Registered with the sampler (its port or CPU timer, its stack bounds) before a byte of the
     // program runs on this thread.
     let sampled = crate::sample::register::enter(me.thread().0);
@@ -283,15 +332,9 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
         spawn_frames,
     ));
     // alloc: one `Ending` a thread, freed by the key's destructor as the thread ends.
-    let ending = Box::into_raw(Box::new(Ending { me, rounds: 0, sampled }));
-    let key = STATE.key.load(Ordering::Acquire) - 1;
-    #[cfg(target_os = "macos")]
-    // SAFETY: adopt created this live key with ended as its destructor for this boxed Ending.
-    let _ = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) };
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: the key was made by `adopt` before any thread could be created through
-    // `create`; the value is this thread's own.
-    unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) };
+    let ending = Box::into_raw(Box::new(Ending { run: registry.map(RunScope::enter), me, rounds: 0, sampled }));
+    // SAFETY: this thread owns the new Ending until its destructor runs.
+    unsafe { arm_ending(ending) };
     start(arg)
 }
 
@@ -301,26 +344,26 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
 /// # Safety
 ///
 /// As `pthread_create`'s: `thread` and `attr` as it takes them, `start` a function the new
-/// thread may run with `arg`. [`adopt`] has been called.
+/// thread may run with `arg` without unwinding across the C boundary. The caller
+/// is an adopted guest thread. Guest destructors must finish before the final
+/// launcher teardown round, including uses of pointers to guest TLS storage.
 #[cfg(unix)]
+// SAFETY: the guest provides pthread_create's output, attributes and callback
+// lifetimes, including ownership of arg on the new thread after success.
 pub unsafe extern "C" fn create(
     thread: *mut thread::pthread_t,
     attr: *const thread::pthread_attr_t,
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
 ) -> core::ffi::c_int {
-    let shared = STATE.shared.load(Ordering::Acquire);
-    // SAFETY: `adopt` leaked a count of the `Arc` this points to (the caller's contract), so
-    // it lives as long as the process; a count is taken for the borrow below and given
-    // back, so the leaked one stays.
-    let shared = unsafe {
-        Arc::increment_strong_count(shared);
-        Arc::from_raw(shared.cast_const())
+    let Some(shared) = LAUNCHER.borrow().clone() else {
+        crate::stub_wait::Line::new().text("blaze: pthread_create outside an adopted guest thread\n").stop();
     };
     // alloc: what the new thread begins with, freed by it.
     let parent_tid = crate::telemetry::current_thread_id();
     let spawn_frames = crate::telemetry::capture_caller_frames(1);
-    let born = Box::into_raw(Box::new(Born { birth: shared.birth(), start, arg, parent_tid, spawn_frames }));
+    let registry = RunScope::inherit();
+    let born = Box::into_raw(Box::new(Born { registry, birth: shared.birth(), start, arg, parent_tid, spawn_frames }));
     // SAFETY: `thread` is writable and `attr` is null or initialized per the caller's contract;
     // `run` takes ownership of `born`.
     let refused = unsafe { thread::pthread_create(thread, attr, run, born.cast()) };
@@ -330,4 +373,59 @@ pub unsafe extern "C" fn create(
         drop(unsafe { Box::from_raw(born) });
     }
     refused
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inherited_run_outlives_parent_until_child_teardown() {
+    let run = crate::unwind_reg::RunRegistry::install(1, blaze_own::testing::heap().shared()).expect("run");
+    let weak = Arc::downgrade(&run);
+    let parent = RunScope::enter(run);
+    // The child has been announced but has not begun when the parent returns.
+    let pending = RunScope::inherit().expect("child inherits the run");
+    drop(parent);
+    assert!(RunScope::inherit().is_none());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let child = RunScope::enter(pending);
+            assert!(RunScope::inherit().is_some());
+            drop(child);
+            assert!(RunScope::inherit().is_none());
+        }).join().expect("child");
+    });
+    assert!(weak.upgrade().is_none());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn refused_binding_cannot_return_to_guest_or_finish_retirement() {
+    fn refused(errno: i32) -> ! {
+        std::panic::panic_any(errno)
+    }
+    require_binding(0, refused);
+    let error = std::panic::catch_unwind(|| require_binding(12, refused)).expect_err("must stop");
+    assert_eq!(error.downcast_ref::<i32>(), Some(&12));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn concurrent_launchers_share_one_tls_key() {
+    let slot = AtomicUsize::new(0);
+    let barrier = std::sync::Barrier::new(2);
+    let acquire = || {
+        barrier.wait();
+        ensure_key(&slot, None).expect("create key")
+    };
+    let key = std::thread::scope(|scope| {
+        let other = scope.spawn(&acquire);
+        let key = acquire();
+        assert_eq!(other.join().expect("concurrent launcher"), key);
+        key
+    });
+    assert_eq!(slot.load(Ordering::Acquire), usize::try_from(key).expect("published key fits") + 1);
+    #[cfg(target_os = "macos")]
+    thread::key_delete(key).expect("delete test key");
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: neither caller bound this test-only key and both have finished.
+    assert_eq!(unsafe { thread::pthread_key_delete(key) }, 0);
 }

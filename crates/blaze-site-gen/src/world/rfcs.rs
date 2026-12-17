@@ -93,7 +93,7 @@ using alloc: Alloc<'a> {
     add_block(w, des, Block::Paragraph("A caller that has a capability passes it on implicitly; one that wants to narrow or replace it says so. A test runs the same code against an in-memory filesystem."))?;
     add_block(w, des, Block::Code {
         lang: CodeLang::Rust,
-        text: "#[test]\nfn reads_defaults() {\n    let fs = MemFs::from([(\"app.toml\", \"port = 80\")]);\n    with fs {\n        assert_eq!(load_config(\"app.toml\".as_ref()).unwrap().port, 80);\n    }\n}",
+        text: "#[test]\nfn reads_defaults() -> Result<(), Error> {\n    let fs = MemFs::from([(\"app.toml\", \"port = 80\")]);\n    with fs {\n        assert_eq!(load_config(\"app.toml\".as_ref())?.port, 80);\n    }\n    Ok(())\n}",
     })?;
     add_block(w, des, Block::Paragraph("`main` receives every capability the platform has. Nothing else is ambient: a function that names no effects cannot reach one, except through `unsafe` (see the open issues)."))?;
 

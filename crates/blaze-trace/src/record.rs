@@ -4,17 +4,13 @@
 //!
 //! - **A site** ([`Site`]) is a `static` the macro writes beside its [`Metadata`]: the metadata
 //!   and one atomic word, its state: its 32-bit id in the process's site table ([`site`]) and
-//!   two bits saying who records it (the rings, a [`Sink`]). Every macro reads that word
-//!   (relaxed) and branches: a site nobody records costs one load and one predictable branch,
-//!   and evaluates no field. The word starts as "unseen" (both bits set, id 0), so a site's
-//!   first call takes the cold path once, which gives it an id and decides its bits; installing
-//!   a recorder decides every known site's bits again.
+//!   its cached ring decision. Each call consults the thread's sink first, so changing
+//!   sinks never requires a scan of the table. The ring filter runs lazily after installation.
 //! - **An entry** is three payload words (the ring adds the stamp): word 0 the kind, a tag, a
 //!   16-bit depth or field index and the 32-bit site id; word 1 the tick; word 2 the span. A
-//!   span is two entries, one as it is entered and one as it is left: two counter reads and two
-//!   slot writes, no allocation, no formatting, no `dyn` call, no lock and no atomic another
-//!   thread writes. A span with fields, an explicit parent or a `record` writes more entries
-//!   (an [`Entry::Open`], then one [`Entry::Field`] a field): numbers as raw words; text
+//!   span has one open entry that gives it a stable id across threads, then two entries per
+//!   scope, one at enter and one at exit. A span with fields or a later `record` writes one
+//!   [`Entry::Field`] per field. Numbers are raw words. Text
 //!   (`%`, `?`, `&str`) is the one thing formatted at the site, into [`Entry::Text`] entries of
 //!   16 bytes, at most [`TraceLimits::most_text`] bytes a field ([`MOST_TEXT`] shipped), the
 //!   rest counted as cut.
@@ -39,7 +35,7 @@
 //! - [`PROFILE`] ([`Profile`]): what the program's entry installed once (the rings' config and the
 //!   entry's sink, the flight recorder), the site table (capped at [`MOST_SITES`] rows, a site
 //!   past it recorded by nobody and counted in [`refused_sites`]), and its counters. Capped: its
-//!   size is fixed at compile time (`MOST_SITES` pointers and seven words), it never allocates.
+//!   size is fixed at compile time and it never allocates.
 //! - [`THREAD`], the ring's per-thread half (`#[thread_local]`): the calling thread's producer of
 //!   one lane of the installed rings (capped by the rings' lanes, [`crate::ring::MOST_LANES`] at
 //!   most), its span depth, and the sink it set for itself. It is part of the profile ring, not a
@@ -53,12 +49,12 @@
 //! [`crate::Event::dispatch`]. The sites are `static`s the macros write, but constant data: their
 //! one word of state is the site's row in [`PROFILE`]'s table and who records it.
 
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use blaze_own::SharedAlloc;
+use blaze_own::{Int as _, SharedAlloc, blaze_int::{Cast, idx}};
 
 use crate::ring::{Emitter, Producer};
 use crate::{Installed, Metadata, Parent, Sink, Value, Values};
@@ -87,7 +83,7 @@ pub const MOST_TEXT: u64 = 256;
 /// installs; a simulation draws them down ([`TraceLimits::SHIPPED`] is the shipped instance).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TraceLimits {
-    /// The most bytes of one text field written into the rings, at least 0; the rest are cut.
+    /// Bytes kept per text field, capped at [`MOST_TEXT`]. The rest are cut.
     pub most_text: u64,
 }
 
@@ -96,12 +92,11 @@ impl TraceLimits {
     pub const SHIPPED: TraceLimits = TraceLimits { most_text: MOST_TEXT };
 }
 
-const RING: u32 = 1;
-const SINK: u32 = 2;
-const WHO: u32 = RING | SINK;
+const UNSEEN: u32 = 0;
+const REFUSED: u32 = 2;
 const ID_SHIFT: u32 = 2;
-/// A site no call has reached yet: both bits set so its first call takes the cold path.
-const UNSEEN: u32 = WHO;
+const RING: u32 = 1;
+const SKIP: u32 = 2;
 
 // --- Sites ------------------------------------------------------------------------------
 
@@ -116,35 +111,43 @@ impl Site {
         Site { meta, state: AtomicU32::new(UNSEEN) }
     }
 
-    /// Who records this call, decided before any field is evaluated: `None` costs one load and
-    /// a branch. The calling thread's own sink comes first (a test's, a simulation's), then the
-    /// rings, then the entry's sink; a sink is asked [`Sink::enabled`] only on the sink paths.
+    /// Only the ring filter is static. A sink's interest can change between calls.
     #[inline(always)]
     pub fn how(&'static self) -> Option<How> {
-        let mut state = self.state.load(Ordering::Relaxed);
-        if state & WHO == 0 {
+        if Callback::active() {
+            PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        let mut state = self.state.load(Ordering::Acquire);
         if state == UNSEEN {
             state = register(self);
         }
-        if state & SINK != 0
-            && let Some(sink) = THREAD.sink.get()
-        {
+        if state == REFUSED {
+            return None;
+        }
+        if let Some(sink) = THREAD.sink.get() {
+            let _guard = Callback::begin();
             return sink.enabled(self.meta).then_some(How::Sink(sink));
         }
-        if state & RING != 0
-            && let Some(config) = PROFILE.rings.get()
-        {
-            return Some(How::Ring(config, state >> ID_SHIFT));
+        if let Some(config) = PROFILE.rings.get() {
+            let id = state >> ID_SHIFT;
+            if state == id << ID_SHIFT {
+                let _guard = Callback::begin();
+                let decision = if (config.wants)(self.meta) { RING } else { SKIP };
+                // Concurrent first calls can both run the filter. Use the first published
+                // decision on both, without holding the registration lock over user code.
+                state = match self.state.compare_exchange(state, state | decision, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(old) => old | decision,
+                    Err(other) => other,
+                };
+            }
+            if state & RING != 0 {
+                return Some(How::Ring(config, id));
+            }
         }
-        if state & SINK != 0
-            && let Some(sink) = crate::entry()
-            && sink.enabled(self.meta)
-        {
-            return Some(How::Sink(sink));
-        }
-        None
+        let sink = crate::entry()?;
+        let _guard = Callback::begin();
+        sink.enabled(self.meta).then_some(How::Sink(sink))
     }
 
     #[inline(always)]
@@ -158,6 +161,15 @@ impl Site {
         self.state.load(Ordering::Relaxed) >> ID_SHIFT
     }
 
+    /// Public dispatch can pair a site's metadata with another site's ring decision.
+    #[inline]
+    pub(crate) fn accepts_id(&self, id: u32) -> bool {
+        if id != 0 && self.id() == id {
+            return true;
+        }
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 /// Who records a site's call ([`Site::how`]).
@@ -179,15 +191,9 @@ pub struct Profile {
     pub(crate) entry: Once<&'static dyn Sink>,
     /// The site table: row `id` is the site of that id, row 0 none.
     sites: [AtomicPtr<Site>; MOST_SITES],
-    next_site: AtomicU32,
     refused_sites: AtomicU64,
-    /// Moved by every change of who records what, so a site registering meanwhile decides again.
-    generation: AtomicU32,
-    /// Threads with a sink of their own ([`crate::set_thread`]): while any has, every site takes
-    /// the sink path, which asks the thread's sink.
-    pub(crate) thread_sinks: AtomicU32,
-    /// Entries not recorded because their thread found every lane held.
-    unrecorded: AtomicU64,
+    /// Entries refused by the recorder.
+    pub(crate) unrecorded: AtomicU64,
     /// Process-wide unique id assigned lazily to each [`crate::capture::Capture`] instance so the
     /// thread-local lane cache never aliases a dropped & reused `Capture` address.
     pub(crate) next_capture_id: AtomicU64,
@@ -201,10 +207,7 @@ impl Profile {
             rings: Once::new(),
             entry: Once::new(),
             sites: [const { AtomicPtr::new(ptr::null_mut()) }; MOST_SITES],
-            next_site: AtomicU32::new(1),
             refused_sites: AtomicU64::new(0),
-            generation: AtomicU32::new(0),
-            thread_sinks: AtomicU32::new(0),
             unrecorded: AtomicU64::new(0),
             next_capture_id: AtomicU64::new(1),
             next_thread_id: AtomicU64::new(1),
@@ -217,7 +220,7 @@ pub static PROFILE: Profile = Profile::new();
 
 /// The site of id `id`, as the entries name it.
 pub fn site(id: u32) -> Option<&'static Metadata<'static>> {
-    let found = PROFILE.sites.get(id as usize)?.load(Ordering::Acquire);
+    let found = PROFILE.sites.get(idx(id))?.load(Ordering::Acquire);
     // SAFETY: only `register` stores here, and only `&'static Site` pointers.
     unsafe { found.as_ref() }.map(|it| it.meta)
 }
@@ -227,68 +230,33 @@ pub fn refused_sites() -> u64 {
     PROFILE.refused_sites.load(Ordering::Relaxed)
 }
 
-/// Who records `meta` now: the rings and a sink's bits.
-fn who(meta: &'static Metadata<'static>) -> u32 {
-    let mut bits = 0;
-    if let Some(config) = PROFILE.rings.get()
-        && (config.wants)(meta)
-    {
-        bits |= RING;
-    }
-    if PROFILE.thread_sinks.load(Ordering::Acquire) > 0 || crate::entry().is_some_and(|it| it.enabled(meta)) {
-        bits |= SINK;
-    }
-    bits
-}
-
-/// A site's first call: its id, and its bits decided.
+/// Rows never move or become empty. Concurrent first calls for the same site follow
+/// the same probe sequence and stop at the same row, even if its owner is suspended.
 #[cold]
 #[inline(never)]
 fn register(site: &'static Site) -> u32 {
-    let id = PROFILE.next_site.fetch_add(1, Ordering::Relaxed);
-    if id as usize >= MOST_SITES {
+    let pointer = ptr::from_ref(site).cast_mut();
+    let mut id = 1 + (pointer.addr() / align_of::<Site>()) % (MOST_SITES - 1);
+    for _ in 1..MOST_SITES {
+        let Some(row) = PROFILE.sites.get(id) else { break };
+        let Ok(site_id) = u32::try_from(id) else { break };
+        let occupant = match row.compare_exchange(ptr::null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => pointer,
+            Err(other) => other,
+        };
+        if occupant == pointer {
+            let state = site_id << ID_SHIFT;
+            return match site.state.compare_exchange(UNSEEN, state, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => state,
+                Err(other) => other,
+            };
+        }
+        id = if id + 1 == MOST_SITES { 1 } else { id + 1 };
+    }
+    if site.state.compare_exchange(UNSEEN, REFUSED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         PROFILE.refused_sites.fetch_add(1, Ordering::Relaxed);
-        _ = site.state.compare_exchange(UNSEEN, 0, Ordering::Relaxed, Ordering::Relaxed);
-        return site.state.load(Ordering::Relaxed);
     }
-    PROFILE.sites[id as usize].store(ptr::from_ref(site).cast_mut(), Ordering::Release);
-    let generation = PROFILE.generation.load(Ordering::Acquire);
-    let state = id << ID_SHIFT | who(site.meta);
-    if let Err(other) = site.state.compare_exchange(UNSEEN, state, Ordering::AcqRel, Ordering::Relaxed) {
-        // Another thread registered it first; this id's table row names the same site.
-        return other;
-    }
-    if PROFILE.generation.load(Ordering::Acquire) != generation {
-        decide(site);
-    }
-    site.state.load(Ordering::Relaxed)
-}
-
-/// Decides `site`'s bits again, keeping its id.
-fn decide(site: &'static Site) {
-    let mut state = site.state.load(Ordering::Relaxed);
-    loop {
-        if state == UNSEEN {
-            return;
-        }
-        let new = (state & !WHO) | (if state >> ID_SHIFT == 0 { 0 } else { who(site.meta) });
-        match site.state.compare_exchange_weak(state, new, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(now) => state = now,
-        }
-    }
-}
-
-/// Decides every known site's bits again: what installing a recorder does.
-pub(crate) fn decide_all() {
-    PROFILE.generation.fetch_add(1, Ordering::AcqRel);
-    let known = (PROFILE.next_site.load(Ordering::Acquire) as usize).min(MOST_SITES);
-    for row in &PROFILE.sites[1..known] {
-        // SAFETY: as in `site`.
-        if let Some(site) = unsafe { row.load(Ordering::Acquire).as_ref() } {
-            decide(site);
-        }
-    }
+    REFUSED
 }
 
 // --- Written once -----------------------------------------------------------------------
@@ -305,6 +273,7 @@ const READY: u8 = 2;
 
 // SAFETY: written once, by the one `set` that moved `state` from EMPTY to WRITING, and read
 // only after `state` is READY (release, then acquire), so no read races the write.
+// Send permits transfer from the setter to the owner, Sync permits shared reads.
 unsafe impl<T: Send + Sync> Sync for Once<T> {}
 
 impl<T> Once<T> {
@@ -341,7 +310,8 @@ impl<T> Once<T> {
 #[derive(Clone, Copy)]
 pub struct RingConfig {
     pub rings: &'static Rings,
-    /// Which sites the rings record, decided once a site.
+    /// Which sites the rings record. Concurrent first calls can evaluate this more than
+    /// once, but all callers use the first published decision.
     pub wants: fn(&'static Metadata<'static>) -> bool,
     pub clock: Clock,
     /// The recording path's caps: [`TraceLimits::SHIPPED`] in a program.
@@ -368,7 +338,14 @@ impl RingConfig {
         match self.clock {
             Clock::Counter => counter(),
             #[cfg(any(test, feature = "sim-clock"))]
-            Clock::Sim(clock) => clock(),
+            Clock::Sim(clock) => {
+                if Callback::active() {
+                    // A callback cannot publish a nested entry or invoke its own clock.
+                    return 0;
+                }
+                let _guard = Callback::begin();
+                clock()
+            }
         }
     }
 }
@@ -400,7 +377,6 @@ pub fn install_rings(config: RingConfig) -> Result<(), RingsRefused> {
         return Err(RingsRefused::NoCounter);
     }
     PROFILE.rings.set(config).map_err(|Installed| RingsRefused::Installed)?;
-    decide_all();
     Ok(())
 }
 
@@ -476,9 +452,10 @@ enum Claim {
 /// lane's producer and its depth.
 pub(crate) struct Thread {
     pub(crate) sink: Cell<Option<&'static dyn Sink>>,
-    producer: UnsafeCell<Option<Producer<'static, RingsAlloc, SLOT>>>,
+    producer: RefCell<Option<Producer<'static, RingsAlloc, SLOT>>>,
     claim: Cell<Claim>,
     depth: Cell<u16>,
+    busy: Cell<bool>,
     /// Lazy per-thread id for [`crate::capture::Capture`] lanes.
     pub(crate) capture_tid: Cell<u64>,
     /// 1-entry cache `(capture_id, lane_ptr)` for O(1), 0-atomic [`crate::capture::Capture`] lookup.
@@ -490,14 +467,34 @@ pub(crate) struct Thread {
 #[thread_local]
 pub(crate) static THREAD: Thread = Thread {
     sink: Cell::new(None),
-    producer: UnsafeCell::new(None),
+    producer: RefCell::new(None),
     claim: Cell::new(Claim::Open),
     depth: Cell::new(0),
+    busy: Cell::new(false),
     capture_tid: Cell::new(0),
     capture_lane: Cell::new((0, ptr::null())),
 };
 
-/// Entries not recorded because their thread found every lane held.
+/// Suppress recursive tracing from callbacks and restore the state on unwind.
+pub(crate) struct Callback(bool, core::marker::PhantomData<*const ()>);
+
+impl Callback {
+    pub(crate) fn active() -> bool {
+        THREAD.busy.get()
+    }
+
+    pub(crate) fn begin() -> Self {
+        Self(THREAD.busy.replace(true), core::marker::PhantomData)
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        THREAD.busy.set(self.0);
+    }
+}
+
+/// Entries refused for lack of a lane, recursive tracing or an unrepresentable value.
 pub fn unrecorded() -> u64 {
     PROFILE.unrecorded.load(Ordering::Relaxed)
 }
@@ -505,18 +502,22 @@ pub fn unrecorded() -> u64 {
 /// The bit a span id's lane starts at: lanes are under 2^12, entries under 2^51.
 const LANE_SHIFT: u32 = 51;
 
-/// The span id of entry `n` of `lane`: never 0. An enter entry naming span 0 opened its span:
-/// the span's id is that entry's.
+/// The span id of entry `n` of `lane`. Zero denotes an unrepresentable id.
 #[inline(always)]
 pub const fn span_id(lane: u32, n: u64) -> u64 {
-    (lane as u64 + 1) << LANE_SHIFT | n
+    if idx(lane) >= crate::ring::MOST_LANES || n >= 1 << LANE_SHIFT {
+        return 0;
+    }
+    (Cast::<u32, u64>::widen(lane) + 1) << LANE_SHIFT | n
 }
 
 /// A span id's lane and entry number.
 pub const fn span_parts(span: u64) -> Option<(u32, u64)> {
     match span >> LANE_SHIFT {
-        0 => None,
-        lane => Some(((lane - 1) as u32, span & ((1 << LANE_SHIFT) - 1))),
+        lane if lane > 0 && lane <= Cast::<usize, u64>::widen(crate::ring::MOST_LANES) => {
+            Some((Cast::<u64, u32>::narrow_or_stop(lane - 1), span & ((1 << LANE_SHIFT) - 1)))
+        }
+        _ => None,
     }
 }
 
@@ -540,48 +541,64 @@ pub fn thread_state() -> *const u8 {
 /// nothing was recorded.
 #[inline(always)]
 fn push(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) -> Option<u64> {
-    // SAFETY: `thread` is the calling thread's own; its producer is borrowed only here and in
-    // `claim_and_push` and `ended`, none of which calls back into any of them.
-    let producer = unsafe { &mut *thread.producer.get() };
-    match producer {
-        Some(producer) => Some(span_id(producer.lane().0, producer.push(payload))),
-        None => claim_and_push(config, thread, producer, payload),
+    if thread.busy.get() {
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        return None;
     }
+    push_part(config, thread, payload)
+}
+
+/// An entry or a text chunk emitted by the active formatter itself.
+#[inline(always)]
+fn push_part(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) -> Option<u64> {
+    // The borrow ends before claim_and_push calls the platform's thread-exit hook.
+    if let Some(producer) = thread.producer.borrow_mut().as_mut() {
+        // How::Ring is public. A manually constructed configuration must not inject its
+        // entries into the thread's existing lane in a different emitter.
+        if !producer.belongs_to(config.rings) {
+            PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        return write_entry(producer, payload);
+    }
+    claim_and_push(config, thread, payload)
+}
+
+#[inline(always)]
+fn write_entry(producer: &mut Producer<'static, RingsAlloc, SLOT>, payload: &[u64; WORDS]) -> Option<u64> {
+    if producer.next() >= 1 << LANE_SHIFT {
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(span_id(producer.lane().0, producer.push(payload)))
 }
 
 #[cold]
 #[inline(never)]
-fn claim_and_push(
-    config: &RingConfig,
-    thread: &Thread,
-    slot: &mut Option<Producer<'static, RingsAlloc, SLOT>>,
-    payload: &[u64; WORDS],
-) -> Option<u64> {
-    if thread.claim.get() == Claim::Refused {
-        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    match config.rings.claim() {
-        Ok(producer) => {
-            at_thread_exit();
-            let producer = slot.insert(producer);
-            Some(span_id(producer.lane().0, producer.push(payload)))
+fn claim_and_push(config: &RingConfig, thread: &Thread, payload: &[u64; WORDS]) -> Option<u64> {
+    if thread.claim.get() == Claim::Open {
+        if let Ok(producer) = config.rings.claim() {
+            let _guard = Callback::begin();
+            if at_thread_exit() {
+                let mut slot = thread.producer.borrow_mut();
+                return write_entry(slot.insert(producer), payload);
+            }
         }
-        Err(_) => {
-            thread.claim.set(Claim::Refused);
-            PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+        thread.claim.set(Claim::Refused);
     }
+    PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+    None
 }
 
 /// Gives the exiting thread's lane back.
-unsafe extern "C" fn ended(_: *mut u8) {
-    // SAFETY: as in `push`: the thread is exiting and records nothing more.
-    drop(unsafe { (*THREAD.producer.get()).take() });
+extern "C" fn ended(_: *mut u8) {
+    // Later TLS destructors may still trace. Do not reacquire a lane during teardown.
+    THREAD.claim.set(Claim::Refused);
+    drop(THREAD.producer.take());
 }
 
 #[cfg(target_os = "macos")]
+// SAFETY: dyld takes a C destructor and forwards the opaque argument unchanged.
 unsafe extern "C" {
     /// dyld's thread-exit hook for thread-locals (what std's `thread_local!` destructors use;
     /// private to the platform, rule 45): `dtor(arg)` runs as the thread exits. The link is the
@@ -590,6 +607,8 @@ unsafe extern "C" {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+// SAFETY: glibc takes a C destructor, its argument and the DSO address, returning
+// a C int. Only the address of the linker symbol is used, never its contents.
 unsafe extern "C" {
     /// glibc's thread-exit hook (what std's `thread_local!` destructors use).
     fn __cxa_thread_atexit_impl(dtor: unsafe extern "C" fn(*mut u8), arg: *mut u8, dso: *mut u8) -> i32;
@@ -598,16 +617,21 @@ unsafe extern "C" {
 
 /// Has the calling thread give its lane back as it exits. On a target with no such hook (wasm,
 /// one thread) the lane is held until the process ends.
-fn at_thread_exit() {
+fn at_thread_exit() -> bool {
     #[cfg(target_os = "macos")]
     // SAFETY: `ended` is a valid destructor for the life of the process and ignores `arg`.
     unsafe {
         _tlv_atexit(ended, ptr::null_mut());
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: as above; `__dso_handle` is this object's, as the C runtime defines it.
+    // SAFETY: glibc invokes ended on this same thread before releasing its TLS.
+    // It ignores the null argument, and the DSO address identifies this object's code.
     unsafe {
-        __cxa_thread_atexit_impl(ended, ptr::null_mut(), (&raw const __dso_handle).cast_mut());
+        __cxa_thread_atexit_impl(ended, ptr::null_mut(), (&raw const __dso_handle).cast_mut()) == 0
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        true
     }
 }
 
@@ -637,8 +661,8 @@ mod tag {
 }
 
 #[inline(always)]
-const fn head(kind: u8, tag: u8, small: u16, site: u32) -> u64 {
-    (site as u64) << 32 | (small as u64) << 16 | (tag as u64) << 8 | kind as u64
+fn head(kind: u8, tag: u8, small: u16, site: u32) -> u64 {
+    u64::from(site) << 32 | u64::from(small) << 16 | u64::from(tag) << 8 | u64::from(kind)
 }
 
 /// A parent as an entry's word 2: 0 the thread's innermost span, `u64::MAX` none.
@@ -651,14 +675,21 @@ fn parent_word(parent: Parent) -> u64 {
     }
 }
 
+// Preserve explicit sink IDs that coincide with the two implicit parent sentinels.
+fn parent_tag(parent: Parent) -> u8 {
+    match parent {
+        Parent::Current | Parent::Root => 0,
+        Parent::Explicit(id) => u8::from(matches!(id.into_u64(), 0 | u64::MAX)),
+    }
+}
+
 /// One entry, as the reader reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Entry {
     /// The thread entered `span` of `site` at `depth` (0 outermost).
     Enter { site: u32, depth: u16, tick: u64, span: u64 },
     Exit { site: u32, depth: u16, tick: u64, span: u64 },
-    /// A span of `site` began with fields or a named parent: its id is this entry's; its fields
-    /// follow.
+    /// A span of `site` began. Its id is this entry's and any fields follow.
     Open { site: u32, tick: u64, parent: Parent },
     /// An event of `site`; its fields follow.
     Event { site: u32, depth: u16, tick: u64, parent: Parent },
@@ -683,12 +714,16 @@ pub enum Raw {
     Bool(bool),
     I128(i128),
     U128(u128),
-    /// The text entries before it held `kept` bytes; `cut` more were not kept.
+    /// The preceding chunks held `kept` bytes. A cut of MAX denotes an unknown or
+    /// saturated omitted length, including formatter failure.
     Text { kept: u64, cut: u64 },
     Unknown { tag: u8 },
 }
 
-fn parent_of_word(word: u64) -> Parent {
+fn parent_of_word(tag: u8, word: u64) -> Parent {
+    if tag == 1 {
+        return Parent::Explicit(crate::Id::from_u64(word));
+    }
     match word {
         0 => Parent::Current,
         u64::MAX => Parent::Root,
@@ -699,33 +734,45 @@ fn parent_of_word(word: u64) -> Parent {
 /// Reads an entry's three payload words.
 pub fn decode(words: [u64; WORDS]) -> Entry {
     let [w0, w1, w2] = words;
-    let (kind, tag, small, site) = (w0 as u8, (w0 >> 8) as u8, (w0 >> 16) as u16, (w0 >> 32) as u32);
+    let [kind, tag, a, b, c, d, e, f] = w0.to_le_bytes();
+    let small = u16::from_le_bytes([a, b]);
+    let site = u32::from_le_bytes([c, d, e, f]);
     match kind {
-        kind::ENTER => Entry::Enter { site, depth: small, tick: w1, span: w2 },
-        kind::EXIT => Entry::Exit { site, depth: small, tick: w1, span: w2 },
-        kind::OPEN => Entry::Open { site, tick: w1, parent: parent_of_word(w2) },
-        kind::EVENT => Entry::Event { site, depth: small, tick: w1, parent: parent_of_word(w2) },
-        kind::RECORD => Entry::Record { site, span: w2 },
-        kind::FIELD => Entry::Field {
+        kind::OPEN | kind::EVENT | kind::ENTER | kind::EXIT | kind::RECORD
+            if site == 0 || idx(site) >= MOST_SITES => Entry::Unknown { word: w0 },
+        // Unlike an explicit parent, these references always name a ring open.
+        kind::ENTER | kind::EXIT | kind::RECORD if span_parts(w2).is_none() => Entry::Unknown { word: w0 },
+        // The writer needs room for the entered depth as well as its parent depth.
+        kind::ENTER | kind::EXIT if small == u16::MAX => Entry::Unknown { word: w0 },
+        kind::OPEN | kind::EVENT if tag > 1 || (tag == 1 && !matches!(w2, 0 | u64::MAX)) => {
+            Entry::Unknown { word: w0 }
+        }
+        kind::ENTER if tag == 0 => Entry::Enter { site, depth: small, tick: w1, span: w2 },
+        kind::EXIT if tag == 0 => Entry::Exit { site, depth: small, tick: w1, span: w2 },
+        kind::OPEN if small == 0 => Entry::Open { site, tick: w1, parent: parent_of_word(tag, w2) },
+        kind::EVENT => Entry::Event { site, depth: small, tick: w1, parent: parent_of_word(tag, w2) },
+        kind::RECORD if tag == 0 && small == 0 && w1 == 0 => Entry::Record { site, span: w2 },
+        kind::FIELD if site == 0 => Entry::Field {
             index: small,
             value: match tag {
-                tag::I64 => Raw::I64(w1 as i64),
-                tag::U64 => Raw::U64(w1),
-                tag::F64 => Raw::F64(f64::from_bits(w1)),
-                tag::BOOL => Raw::Bool(w1 != 0),
-                tag::I128 => Raw::I128((u128::from(w2) << 64 | u128::from(w1)) as i128),
+                tag::I64 if w2 == 0 => Raw::I64(i64::from_le_bytes(w1.to_le_bytes())),
+                tag::U64 if w2 == 0 => Raw::U64(w1),
+                tag::F64 if w2 == 0 => Raw::F64(f64::from_bits(w1)),
+                tag::BOOL if w1 <= 1 && w2 == 0 => Raw::Bool(w1 == 1),
+                tag::I128 => Raw::I128(i128::from_le_bytes((u128::from(w2) << 64 | u128::from(w1)).to_le_bytes())),
                 tag::U128 => Raw::U128(u128::from(w2) << 64 | u128::from(w1)),
-                tag::TEXT => Raw::Text { kept: w1, cut: w2 },
+                tag::TEXT if w1 <= MOST_TEXT => Raw::Text { kept: w1, cut: w2 },
                 tag => Raw::Unknown { tag },
             },
         },
-        kind::TEXT => {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&w1.to_le_bytes());
-            bytes[8..].copy_from_slice(&w2.to_le_bytes());
-            Entry::Text { len: tag.min(16), bytes }
+        kind::TEXT if small == 0 && site == 0 && (1..=16).contains(&tag) => {
+            let bytes = (u128::from(w2) << 64 | u128::from(w1)).to_le_bytes();
+            if bytes.iter().skip(usize::from(tag)).any(|&byte| byte != 0) {
+                return Entry::Unknown { word: w0 };
+            }
+            Entry::Text { len: tag, bytes }
         }
-        kind::CPU => Entry::Cpu { tick: w1, cpu_ns: w2 },
+        kind::CPU if w0 == head(kind::CPU, 0, 0, 0) => Entry::Cpu { tick: w1, cpu_ns: w2 },
         _ => Entry::Unknown { word: w0 },
     }
 }
@@ -740,14 +787,19 @@ struct Text<'c> {
     cut: u64,
 }
 
+/// Each 16-byte payload is stored low word first, independent of host endianness.
+fn payload_words(tag: u8, bytes: [u8; 16]) -> (u8, u64, u64) {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    (tag, u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
+}
+
 impl Text<'_> {
     fn flush(&mut self) {
         if self.len == 0 {
             return;
         }
-        let low = u64::from_le_bytes(self.chunk[..8].try_into().unwrap_or([0; 8]));
-        let high = u64::from_le_bytes(self.chunk[8..].try_into().unwrap_or([0; 8]));
-        push(self.config, &THREAD, &[head(kind::TEXT, self.len as u8, 0, 0), low, high]);
+        let (len, low, high) = payload_words(self.len.saturate::<u8>(), self.chunk);
+        push_part(self.config, &THREAD, &[head(kind::TEXT, len, 0, 0), low, high]);
         self.chunk = [0; 16];
         self.len = 0;
     }
@@ -755,12 +807,14 @@ impl Text<'_> {
 
 impl fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for &byte in text.as_bytes() {
-            if self.kept >= self.config.limits.most_text {
-                self.cut += 1;
-                continue;
-            }
-            self.chunk[self.len] = byte;
+        let room = if self.cut == 0 { self.config.limits.most_text.min(MOST_TEXT) - self.kept } else { 0 };
+        let mut take = room.saturate::<usize>().min(text.len());
+        while !text.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.cut = self.cut.saturating_add((text.len() - take).widen_to::<u64>());
+        for byte in text.bytes().take(take) {
+            *self.chunk.get_mut(self.len).ok_or(fmt::Error)? = byte;
             self.len += 1;
             self.kept += 1;
             if self.len == 16 {
@@ -775,71 +829,85 @@ impl fmt::Write for Text<'_> {
 fn fields(config: &RingConfig, values: Values<'_>) {
     for (index, value) in values.iter().enumerate() {
         if let Some(value) = value {
-            field(config, index as u16, value);
+            match u16::try_from(index) {
+                Ok(index) => field(config, index, value),
+                Err(_) => {
+                    PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
 
+fn formatted(config: &RingConfig, args: fmt::Arguments<'_>) -> (u8, u64, u64) {
+    let _guard = Callback::begin();
+    let mut text = Text { config, chunk: [0; 16], len: 0, kept: 0, cut: 0 };
+    if fmt::write(&mut text, args).is_err() {
+        // No byte count exists for the missing suffix of a failed formatter.
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        text.cut = u64::MAX;
+    }
+    text.flush();
+    (tag::TEXT, text.kept, text.cut)
+}
+
 fn field(config: &RingConfig, index: u16, value: &Value<'_>) {
     let (tag, low, high) = match *value {
-        Value::I64(it) => (tag::I64, it as u64, 0),
+        Value::I64(it) => (tag::I64, u64::from_le_bytes(it.to_le_bytes()), 0),
         Value::U64(it) => (tag::U64, it, 0),
         Value::F64(it) => (tag::F64, it.to_bits(), 0),
         Value::Bool(it) => (tag::BOOL, u64::from(it), 0),
-        Value::I128(it) => (tag::I128, it as u64, (it as u128 >> 64) as u64),
-        Value::U128(it) => (tag::U128, it as u64, (it >> 64) as u64),
-        Value::Str(_) | Value::Debug(_) | Value::Display(_) => {
-            let mut text = Text { config, chunk: [0; 16], len: 0, kept: 0, cut: 0 };
-            _ = match *value {
-                Value::Str(it) => fmt::Write::write_str(&mut text, it),
-                Value::Debug(it) => fmt::write(&mut text, format_args!("{it:?}")),
-                Value::Display(it) => fmt::write(&mut text, format_args!("{it}")),
-                _ => Ok(()),
-            };
-            text.flush();
-            (tag::TEXT, text.kept, text.cut)
-        }
+        Value::I128(it) => payload_words(tag::I128, it.to_le_bytes()),
+        Value::U128(it) => payload_words(tag::U128, it.to_le_bytes()),
+        Value::Str(it) => formatted(config, format_args!("{it}")),
+        Value::Debug(it) => formatted(config, format_args!("{it:?}")),
+        Value::Display(it) => formatted(config, format_args!("{it}")),
     };
     push(config, &THREAD, &[head(kind::FIELD, tag, index, 0), low, high]);
 }
 
-/// The rings' config, when installed.
-#[inline(always)]
-pub(crate) fn config() -> Option<&'static RingConfig> {
-    PROFILE.rings.get()
-}
-
-/// A span begins with fields or a named parent: its open entry and fields; its id.
+/// A span begins. Write the open entry and any fields, returning its id.
 pub(crate) fn open(config: &RingConfig, site: u32, parent: Parent, values: Values<'_>) -> u64 {
-    let id = push(config, &THREAD, &[head(kind::OPEN, 0, 0, site), config.tick(), parent_word(parent)]);
+    let words = [head(kind::OPEN, parent_tag(parent), 0, site), config.tick(), parent_word(parent)];
+    let Some(id) = push(config, &THREAD, &words) else { return 0 };
     fields(config, values);
-    id.unwrap_or(0)
+    id
 }
 
 /// An event: its entry and fields.
 pub(crate) fn event(config: &RingConfig, site: u32, parent: Parent, values: Values<'_>) {
     let thread = &THREAD;
-    push(config, thread, &[head(kind::EVENT, 0, thread.depth.get(), site), config.tick(), parent_word(parent)]);
-    fields(config, values);
+    let words = [head(kind::EVENT, parent_tag(parent), thread.depth.get(), site), config.tick(), parent_word(parent)];
+    if push(config, thread, &words).is_some() {
+        fields(config, values);
+    }
 }
 
 /// `span` was given field `index` its site names.
-pub(crate) fn record(config: &RingConfig, site: u32, span: u64, index: u16, value: &Value<'_>) {
-    push(config, &THREAD, &[head(kind::RECORD, 0, 0, site), 0, span]);
-    field(config, index, value);
+pub(crate) fn record(config: &RingConfig, site: u32, span: u64, index: usize, value: &Value<'_>) {
+    let Ok(index) = u16::try_from(index) else {
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if push(config, &THREAD, &[head(kind::RECORD, 0, 0, site), 0, span]).is_some() {
+        field(config, index, value);
+    }
 }
 
-/// The calling thread enters `span` (0: a span with no entry yet, whose id this entry's
-/// becomes): the span's id, and the thread's state for its exit ([`exit`]).
+/// Returns the thread for a matching exit, or null if no edge was written.
 #[inline(always)]
-pub(crate) fn enter(config: &RingConfig, site: u32, span: u64) -> (u64, *const Thread) {
-    let here = here();
-    // SAFETY: the calling thread's own state, live while the thread is.
-    let thread = unsafe { &*here };
-    let depth = thread.depth.get();
-    thread.depth.set(depth.wrapping_add(1));
-    let id = push(config, thread, &[head(kind::ENTER, 0, depth, site), config.tick(), span]);
-    (if span == 0 { id.unwrap_or(0) } else { span }, here)
+pub(crate) fn enter(config: &RingConfig, site: u32, span: u64) -> *const Thread {
+    let thread = &THREAD;
+    let tick = config.tick();
+    let Some(depth) = thread.depth.get().checked_add(1) else {
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        return ptr::null();
+    };
+    if push(config, thread, &[head(kind::ENTER, 0, depth - 1, site), tick, span]).is_none() {
+        return ptr::null();
+    }
+    thread.depth.set(depth);
+    thread
 }
 
 /// The thread whose state `here` is leaves `span`.
@@ -851,7 +919,10 @@ pub(crate) fn enter(config: &RingConfig, site: u32, span: u64) -> (u64, *const T
 pub(crate) unsafe fn exit(config: &RingConfig, here: *const Thread, site: u32, span: u64) {
     // SAFETY: the caller's promise: the calling thread's own state, live while it is.
     let thread = unsafe { &*here };
-    let depth = thread.depth.get().wrapping_sub(1);
+    let Some(depth) = thread.depth.get().checked_sub(1) else {
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
     thread.depth.set(depth);
     push(config, thread, &[head(kind::EXIT, 0, depth, site), config.tick(), span]);
 }
@@ -871,4 +942,154 @@ pub fn task_boundary(cpu_ns: u64) {
 pub fn emit(words: [u64; WORDS]) -> Option<u64> {
     let config = PROFILE.rings.get()?;
     push(config, &THREAD, &words)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::{
+        Clock, Entry, Parent, Raw, RingConfig, Rings, TraceLimits, decode, head, kind, parent_tag, parent_word, tag,
+    };
+    use crate::ring::{Got, Lane};
+    use crate::tests::ok;
+    use crate::{Id, Value};
+    use core::fmt;
+
+    #[test]
+    fn concurrent_registration_claims_one_row() {
+        static SITE: super::Site = super::Site::new(&crate::Metadata::new(
+            "race",
+            "registration",
+            crate::Level::INFO,
+            None,
+            None,
+            None,
+            crate::field::FieldSet::new(&[]),
+            crate::Kind::EVENT,
+        ));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let state = super::register(&SITE);
+                    assert_eq!(state >> super::ID_SHIFT, SITE.id());
+                });
+            }
+        });
+        let rows = super::PROFILE.sites.iter().filter(|row| {
+            core::ptr::eq(row.load(core::sync::atomic::Ordering::Acquire), &SITE)
+        });
+        assert_eq!(rows.count(), 1);
+    }
+
+    #[test]
+    fn mismatched_ring_decisions_cannot_publish_different_open_and_edge_sites() {
+        static SITE: super::Site = super::Site::new(&crate::Metadata::new(
+            "unregistered", "dispatch", crate::Level::INFO, None, None, None,
+            crate::field::FieldSet::new(&[]), crate::Kind::SPAN,
+        ));
+        let alloc = blaze_own::testing::heap().shared();
+        let rings: &'static Rings =
+            blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(Rings::new_in(1, 8, alloc)), alloc));
+        let config = RingConfig {
+            rings,
+            wants: |_| true,
+            clock: Clock::Sim(|| 1),
+            limits: TraceLimits::SHIPPED,
+        };
+        let config: &'static RingConfig = blaze_own::Box::leak_static(blaze_own::Box::new_in(config, alloc));
+        for id in [0, 1] {
+            let how = super::How::Ring(config, id);
+            assert!(crate::Span::open(&SITE, how, Parent::Root, &[]).is_none());
+            crate::Event::emit(&SITE, how, Parent::Root, &[]);
+        }
+        assert_eq!(rings.head(Lane(0)), 0);
+    }
+
+    #[test]
+    fn impossible_sites_span_references_and_edge_depths_are_unknown() {
+        let span = super::span_id(0, 0);
+        for kind in [kind::OPEN, kind::EVENT, kind::ENTER, kind::EXIT, kind::RECORD] {
+            for site in [0, u32::MAX] {
+                let word = head(kind, 0, 0, site);
+                assert_eq!(decode([word, 0, span]), Entry::Unknown { word });
+            }
+        }
+        for kind in [kind::ENTER, kind::EXIT, kind::RECORD] {
+            let word = head(kind, 0, 0, 1);
+            for id in [0, 1, u64::MAX] {
+                assert_eq!(decode([word, 0, id]), Entry::Unknown { word });
+            }
+            assert_ne!(decode([word, 0, span]), Entry::Unknown { word });
+        }
+        for kind in [kind::ENTER, kind::EXIT] {
+            let word = head(kind, 0, u16::MAX, 1);
+            assert_eq!(decode([word, 0, span]), Entry::Unknown { word });
+        }
+        assert!(matches!(decode([head(kind::EVENT, 0, u16::MAX, 1), 0, 0]), Entry::Event { .. }));
+    }
+
+    #[test]
+    fn explicit_parents_and_invalid_tags() {
+        for id in [0, 1, u64::MAX] {
+            let parent = Parent::Explicit(Id::from_u64(id));
+            let words = [head(kind::OPEN, parent_tag(parent), 0, 1), 2, parent_word(parent)];
+            assert_eq!(decode(words), Entry::Open { site: 1, tick: 2, parent });
+        }
+        for word in [
+            head(kind::OPEN, 2, 0, 1),
+            head(kind::TEXT, 17, 0, 0),
+            head(kind::ENTER, 1, 0, 1),
+            head(kind::FIELD, tag::U64, 0, 1),
+        ] {
+            assert_eq!(decode([word, 0, 0]), Entry::Unknown { word });
+        }
+        let word = head(kind::TEXT, 1, 0, 0);
+        assert_eq!(decode([word, 256, 0]), Entry::Unknown { word });
+        for (tag, low, high) in [(tag::TEXT, super::MOST_TEXT + 1, 0), (tag::U64, 0, 1)] {
+            assert_eq!(
+                decode([head(kind::FIELD, tag, 1, 0), low, high]),
+                Entry::Field { index: 1, value: Raw::Unknown { tag } }
+            );
+        }
+        assert_eq!(
+            decode([head(kind::FIELD, tag::BOOL, 1, 0), 2, 0]),
+            Entry::Field { index: 1, value: Raw::Unknown { tag: tag::BOOL } }
+        );
+    }
+
+    #[test]
+    fn nested_formatting_keeps_one_utf8_prefix() {
+        struct Nested<'a>(&'a RingConfig);
+
+        impl fmt::Display for Nested<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("0123456789abcdef")?;
+                super::event(self.0, 2, Parent::Root, &[]);
+                f.write_str("é")?;
+                f.write_str("x")
+            }
+        }
+
+        ok(std::thread::spawn(|| {
+            let alloc = blaze_own::testing::heap().shared();
+            let rings: &'static Rings =
+                blaze_own::Box::leak_static(blaze_own::Box::new_in(ok(Rings::new_in(1, 8, alloc)), alloc));
+            let config = RingConfig {
+                rings,
+                wants: |_| true,
+                clock: Clock::Sim(|| 1),
+                limits: TraceLimits { most_text: 17 },
+            };
+            super::event(&config, 1, Parent::Root, &[Some(Value::Display(&Nested(&config)))]);
+            let mut entries = [None; 3];
+            let next = ok(rings.drain::<3>(Lane(0), 0, |got| match got {
+                Got::Entry { n, words } => entries[ok(usize::try_from(n))] = Some(decode(words)),
+                Got::Lost { .. } => panic!("three entries fit in eight slots"),
+            }));
+            assert_eq!(next, 3);
+            assert_eq!(entries[1], Some(Entry::Text { len: 16, bytes: *b"0123456789abcdef" }));
+            assert_eq!(entries[2], Some(Entry::Field { index: 0, value: Raw::Text { kept: 16, cut: 3 } }));
+        }).join());
+    }
 }

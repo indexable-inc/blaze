@@ -25,9 +25,6 @@
 //! | `11..32` | the hash of the kind, the subject's stable id and the object ([`fact_id`]) |
 
 #![blaze::sans_io]
-// `blaze_format::record!` writes the `unsafe impl Record` of each root; nothing else here is
-// unsafe.
-#![allow(unsafe_code)]
 
 use alloc::vec::Vec;
 use core::{alloc::Allocator, fmt, mem::offset_of};
@@ -36,6 +33,7 @@ use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_ids::{ContentId, Hasher};
 
 use crate::kind::{Key, Kind, Shape, Tag, UnitChunk, UnitManifest};
+use crate::{index, wide};
 
 blaze_format::record! {
     /// The first field of every root.
@@ -232,18 +230,58 @@ impl HasPayload for Traced {
     }
 }
 
-macro_rules! headed {
-    ($($root:ty),*) => {$(
-        const _: () = assert!(offset_of!($root, head) == 0, "a root's head is its first field");
-        impl Headed for $root {
-            fn head(&self) -> &RecordHead {
-                &self.head
-            }
-        }
-    )*};
+const _: () = {
+    assert!(offset_of!(Traced, head) == 0);
+    assert!(offset_of!(Opaque, head) == 0);
+    assert!(offset_of!(Sections, head) == 0);
+    assert!(offset_of!(ShapeRoot, head) == 0);
+    assert!(offset_of!(MarkRoot, head) == 0);
+    assert!(offset_of!(ChunkRoot, head) == 0);
+    assert!(offset_of!(ManifestRoot, head) == 0);
+};
+
+impl Headed for Traced {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
 }
 
-headed!(Traced, Opaque, Sections, ShapeRoot, MarkRoot, ChunkRoot, ManifestRoot);
+impl Headed for Opaque {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
+}
+
+impl Headed for Sections {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
+}
+
+impl Headed for ShapeRoot {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
+}
+
+impl Headed for MarkRoot {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
+}
+
+impl Headed for ChunkRoot {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
+}
+
+impl Headed for ManifestRoot {
+    fn head(&self) -> &RecordHead {
+        &self.head
+    }
+}
+
 // `PlanPayload` and `ProgramKeptRoot` are payloads inside a headed record, not roots: no head.
 
 /// What an item is across edits: the hash of its path and its kind. Never a position, never a
@@ -350,64 +388,105 @@ pub enum FactKind {
 }
 
 impl FactKind {
-    /// Every kind, at index `byte - 1`, and `None` at a retired byte (42, once `BlockScope`).
-    /// A new kind takes the next byte: an id's byte is persisted, so no kind is ever
-    /// renumbered and no retired byte is ever given again.
-    const ALL: [Option<FactKind>; 46] = [
-        Some(FactKind::Own),
-        Some(FactKind::Signature),
-        Some(FactKind::Fields),
-        Some(FactKind::Layout),
-        Some(FactKind::ImplRows),
-        Some(FactKind::Binding),
-        Some(FactKind::ConstValue),
-        Some(FactKind::InlineCode),
-        Some(FactKind::Late),
-        Some(FactKind::HiddenType),
-        Some(FactKind::Escaped),
-        Some(FactKind::Effects),
-        Some(FactKind::Attrs),
-        Some(FactKind::CrateRoot),
-        Some(FactKind::TraitsInScope),
-        Some(FactKind::WholeScope),
-        Some(FactKind::CrateNames),
-        Some(FactKind::FieldOrder),
-        Some(FactKind::Setting),
-        Some(FactKind::InherentAssocTypes),
-        Some(FactKind::Name),
-        Some(FactKind::Coherence),
-        Some(FactKind::Specializes),
-        Some(FactKind::DropCheck),
-        Some(FactKind::Target),
-        Some(FactKind::RpititTys),
-        Some(FactKind::StepInfer),
-        Some(FactKind::StepMir),
-        Some(FactKind::StepLower),
-        Some(FactKind::MatchCheck),
-        Some(FactKind::Hashes),
-        Some(FactKind::Method),
-        Some(FactKind::Vtable),
-        Some(FactKind::InherentImpls),
-        Some(FactKind::TraitImpls),
-        Some(FactKind::TraitsNamed),
-        Some(FactKind::ScopeTraitsNamed),
-        Some(FactKind::BlockImpls),
-        Some(FactKind::Exports),
-        Some(FactKind::Seen),
-        Some(FactKind::CrateSettings),
-        // 42: retired (once `BlockScope`), never given again.
-        None,
-        Some(FactKind::Modules),
-        Some(FactKind::Maker),
-        Some(FactKind::Mir),
-        Some(FactKind::SpanFile),
-    ];
+    /// The persisted kind byte. Never reuse a retired byte or renumber a kind.
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Own => 1,
+            Self::Signature => 2,
+            Self::Fields => 3,
+            Self::Layout => 4,
+            Self::ImplRows => 5,
+            Self::Binding => 6,
+            Self::ConstValue => 7,
+            Self::InlineCode => 8,
+            Self::Late => 9,
+            Self::HiddenType => 10,
+            Self::Escaped => 11,
+            Self::Effects => 12,
+            Self::Attrs => 13,
+            Self::CrateRoot => 14,
+            Self::TraitsInScope => 15,
+            Self::WholeScope => 16,
+            Self::CrateNames => 17,
+            Self::FieldOrder => 18,
+            Self::Setting => 19,
+            Self::InherentAssocTypes => 20,
+            Self::Name => 21,
+            Self::Coherence => 22,
+            Self::Specializes => 23,
+            Self::DropCheck => 24,
+            Self::Target => 25,
+            Self::RpititTys => 26,
+            Self::StepInfer => 27,
+            Self::StepMir => 28,
+            Self::StepLower => 29,
+            Self::MatchCheck => 30,
+            Self::Hashes => 31,
+            Self::Method => 32,
+            Self::Vtable => 33,
+            Self::InherentImpls => 34,
+            Self::TraitImpls => 35,
+            Self::TraitsNamed => 36,
+            Self::ScopeTraitsNamed => 37,
+            Self::BlockImpls => 38,
+            Self::Exports => 39,
+            Self::Seen => 40,
+            Self::CrateSettings => 41,
+            Self::Modules => 43,
+            Self::Maker => 44,
+            Self::Mir => 45,
+            Self::SpanFile => 46,
+        }
+    }
 
-    /// The kind of byte `byte`, if any: none for 0, a retired byte (42) or a byte past the
-    /// last kind.
+    /// Decode a persisted kind. Zero, retired byte 42 and unknown bytes have no kind.
     pub const fn of_byte(byte: u8) -> Option<FactKind> {
         match byte {
-            1..=46 => FactKind::ALL[byte as usize - 1],
+            1 => Some(Self::Own),
+            2 => Some(Self::Signature),
+            3 => Some(Self::Fields),
+            4 => Some(Self::Layout),
+            5 => Some(Self::ImplRows),
+            6 => Some(Self::Binding),
+            7 => Some(Self::ConstValue),
+            8 => Some(Self::InlineCode),
+            9 => Some(Self::Late),
+            10 => Some(Self::HiddenType),
+            11 => Some(Self::Escaped),
+            12 => Some(Self::Effects),
+            13 => Some(Self::Attrs),
+            14 => Some(Self::CrateRoot),
+            15 => Some(Self::TraitsInScope),
+            16 => Some(Self::WholeScope),
+            17 => Some(Self::CrateNames),
+            18 => Some(Self::FieldOrder),
+            19 => Some(Self::Setting),
+            20 => Some(Self::InherentAssocTypes),
+            21 => Some(Self::Name),
+            22 => Some(Self::Coherence),
+            23 => Some(Self::Specializes),
+            24 => Some(Self::DropCheck),
+            25 => Some(Self::Target),
+            26 => Some(Self::RpititTys),
+            27 => Some(Self::StepInfer),
+            28 => Some(Self::StepMir),
+            29 => Some(Self::StepLower),
+            30 => Some(Self::MatchCheck),
+            31 => Some(Self::Hashes),
+            32 => Some(Self::Method),
+            33 => Some(Self::Vtable),
+            34 => Some(Self::InherentImpls),
+            35 => Some(Self::TraitImpls),
+            36 => Some(Self::TraitsNamed),
+            37 => Some(Self::ScopeTraitsNamed),
+            38 => Some(Self::BlockImpls),
+            39 => Some(Self::Exports),
+            40 => Some(Self::Seen),
+            41 => Some(Self::CrateSettings),
+            43 => Some(Self::Modules),
+            44 => Some(Self::Maker),
+            45 => Some(Self::Mir),
+            46 => Some(Self::SpanFile),
             _ => None,
         }
     }
@@ -462,7 +541,7 @@ impl Owner {
 /// bytes; an id used as a fact's is always [`fact`]'s.
 pub fn fact_id(kind: FactKind, item: &StableId, what: &[u8]) -> ContentId {
     let mut hasher = Hasher::new("blaze-keyed fact id");
-    hasher.update(&[kind as u8]).id(&item.0).part(what);
+    hasher.update(&[kind.byte()]).id(&item.0).part(what);
     hasher.finish()
 }
 
@@ -487,7 +566,7 @@ pub fn fact(kind: FactKind, owner: Owner, code: u16, item: &StableId, what: &[u8
     };
     id.0[..8].copy_from_slice(&owner.0);
     id.0[8..10].copy_from_slice(&code.to_le_bytes());
-    id.0[10] = kind as u8;
+    id.0[10] = kind.byte();
     id
 }
 
@@ -519,7 +598,7 @@ pub fn maker_row_of(id: &ContentId) -> Option<ContentId> {
     }
     let mut row = *id;
     row.0[8..10].copy_from_slice(&MAKER_CODE.to_le_bytes());
-    row.0[10] = FactKind::Maker as u8;
+    row.0[10] = FactKind::Maker.byte();
     Some(row)
 }
 
@@ -601,7 +680,8 @@ pub struct PlanView<'a> {
 impl<'a> PlanView<'a> {
     /// The type arguments of edge `edge`, or `None` past the payload's bytes.
     pub fn args_of(&self, edge: &PlanEdge) -> Option<&'a [u8]> {
-        self.args.get(edge.args_at as usize..(edge.args_at as usize).checked_add(edge.args_len as usize)?)
+        let start = index(edge.args_at);
+        self.args.get(start..start.checked_add(index(edge.args_len))?)
     }
 }
 
@@ -613,7 +693,7 @@ pub fn write_plan_payload<A: Allocator>(edges: &[PlanEdge], args: &[u8], describ
     let args_at = out.push_buffer(args);
     let describe_at = out.push_buffer(describe);
     let at = out.next::<PlanPayload>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + wide(offset);
     let root = PlanPayload {
         edges: Slice::between(field(offset_of!(PlanPayload, edges)), edges_at, edges.len()),
         args: Slice::between(field(offset_of!(PlanPayload, args)), args_at, args.len()),
@@ -633,7 +713,7 @@ pub fn read_plan_payload(payload: &[u8]) -> Result<PlanView<'_>, RecordError> {
         describe: root.describe.follow(payload).map_err(RecordError::Format)?,
     };
     if let Some(at) = view.edges.iter().position(|edge| view.args_of(edge).is_none()) {
-        return Err(RecordError::Malformed { at: at as u32, what: "plan edge arguments" });
+        return Err(RecordError::Malformed { at: row_number(at)?, what: "plan edge arguments" });
     }
     Ok(view)
 }
@@ -735,20 +815,35 @@ pub struct KeptParts<'a> {
     pub linker: &'a [u8],
 }
 
+/// Kept offsets and their endpoints must fit the wire word even on a 64-bit host.
+pub(crate) fn kept_range<T>(rows: &[T], at: u32, len: u32) -> Option<&[T]> {
+    rows.get(index(at)..index(at.checked_add(len)?))
+}
+
 impl<'a> KeptParts<'a> {
     /// The kept span of `anchor` (one binary search).
     pub fn span(&self, anchor: &ContentId) -> Option<&'a KeptSpan> {
-        self.spans.binary_search_by(|span| span.anchor.cmp(anchor)).ok().map(|at| &self.spans[at])
+        match self.spans.binary_search_by(|span| span.anchor.cmp(anchor)) {
+            Ok(at) => self.spans.get(at),
+            Err(_) => None,
+        }
     }
 
-    /// The files `span` read, with the digests seen.
-    pub fn span_reads_of(&self, span: &KeptSpan) -> &'a [Fact] {
-        &self.span_reads[span.read_at as usize..(span.read_at + span.read_len) as usize]
+    /// The files `span` read, or `None` if the range leaves the table.
+    pub fn span_reads_of(&self, span: &KeptSpan) -> Option<&'a [Fact]> {
+        kept_range(self.span_reads, span.read_at, span.read_len)
     }
 
-    /// The ordinals into `spans` of the tables row `r` names.
-    pub fn spans_of_row(&self, r: usize) -> &'a [u32] {
-        &self.row_spans[self.row_span_at[r] as usize..self.row_span_at[r + 1] as usize]
+    /// The span ordinals for row `r`, or `None` for an invalid row or range.
+    pub fn spans_of_row(&self, r: usize) -> Option<&'a [u32]> {
+        self.rows.get(r)?;
+        let start = *self.row_span_at.get(r)?;
+        let end = *self.row_span_at.get(r.checked_add(1)?)?;
+        self.row_spans.get(index(start)..index(end))
+    }
+
+    pub(crate) fn shape(&self, row: &KeptRow) -> Option<&'a [u32]> {
+        kept_range(self.shapes, row.shape_at, row.shape_len)
     }
 }
 
@@ -769,7 +864,7 @@ pub fn write_kept<A: Allocator>(parts: &KeptParts<'_>, alloc: A) -> Vec<u8, A> {
     let row_span_at_at = out.push_slice(parts.row_span_at);
     let linker_at = out.push_buffer(parts.linker);
     let at = out.next::<ProgramKeptRoot>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + wide(offset);
     let root = ProgramKeptRoot {
         program: parts.program,
         manifests: Slice::between(field(offset_of!(ProgramKeptRoot, manifests)), manifests_at, parts.manifests.len()),
@@ -790,12 +885,11 @@ pub fn write_kept<A: Allocator>(parts: &KeptParts<'_>, alloc: A) -> Vec<u8, A> {
     out.finish(root_at)
 }
 
-/// A kept program's payload, opened: every part in bounds, the rows sorted by instance, the
-/// dictionary by id, every ordinal and posting inside its table.
-pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
+/// Reopen the slices of an immutable payload previously validated by [`read_kept`].
+pub(crate) fn kept_slices(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
     let root = blaze_format::open::<ProgramKeptRoot>(payload).map_err(RecordError::Format)?;
     let f = RecordError::Format;
-    let parts = KeptParts {
+    Ok(KeptParts {
         program: root.program,
         manifests: root.manifests.follow(payload).map_err(f)?,
         rows: root.rows.follow(payload).map_err(f)?,
@@ -810,49 +904,77 @@ pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
         row_spans: root.row_spans.follow(payload).map_err(f)?,
         row_span_at: root.row_span_at.follow(payload).map_err(f)?,
         linker: root.linker.follow(payload).map_err(f)?,
-    };
+    })
+}
+
+/// A kept program's payload, opened: every part in bounds, the rows sorted by instance, the
+/// dictionary by id, every ordinal and posting inside its table.
+pub fn read_kept(payload: &[u8]) -> Result<KeptParts<'_>, RecordError> {
+    let parts = kept_slices(payload)?;
     sorted(parts.dictionary)?;
-    if let Some(at) = parts.manifests.windows(2).position(|pair| pair[0] >= pair[1]) {
-        return Err(RecordError::Unsorted { at: at as u32 + 1 });
+    sorted_ids(parts.manifests)?;
+    if let Some(at) = adjacent(parts.rows).position(|(a, b)| a.instance >= b.instance) {
+        return Err(RecordError::Unsorted { at: row_number(at + 1)? });
     }
-    if let Some(at) = parts.rows.windows(2).position(|pair| pair[0].instance >= pair[1].instance) {
-        return Err(RecordError::Unsorted { at: at as u32 + 1 });
-    }
-    let inside = |at: u32, len: u32, of: usize| (at as usize).checked_add(len as usize).is_some_and(|end| end <= of);
     if let Some(at) = parts.rows.iter().position(|row| {
-        !inside(row.shape_at, row.shape_len, parts.shapes.len())
-            || !inside(row.target_at, row.target_len, parts.targets.len())
+        parts.shape(row).is_none()
+            || kept_range(parts.targets, row.target_at, row.target_len).is_none()
             || row.call_len > row.target_len
-            || !inside(row.ask_at, row.ask_len, parts.asks.len())
+            || kept_range(parts.asks, row.ask_at, row.ask_len).is_none()
     }) {
-        return Err(RecordError::Malformed { at: at as u32, what: "kept program row" });
+        return Err(RecordError::Malformed { at: row_number(at)?, what: "kept program row" });
     }
-    if let Some(at) = parts.shapes.iter().position(|&ord| ord as usize >= parts.dictionary.len()) {
-        return Err(RecordError::Malformed { at: at as u32, what: "kept program shape" });
+    if let Some(at) = parts.shapes.iter().position(|&ord| index(ord) >= parts.dictionary.len()) {
+        return Err(RecordError::Malformed { at: row_number(at)?, what: "kept program shape" });
     }
     if parts.posting_at.len() != parts.dictionary.len() + 1
-        || parts.posting_at.windows(2).any(|pair| pair[0] > pair[1])
-        || parts.posting_at.last().is_some_and(|&end| end as usize > parts.postings.len())
-        || parts.postings.iter().any(|&row| row as usize >= parts.rows.len())
+        || parts.posting_at.first() != Some(&0)
+        || parts.posting_at.last().is_some_and(|&end| index(end) != parts.postings.len())
     {
         return Err(RecordError::Malformed { at: 0, what: "kept program postings" });
     }
-    if let Some(at) = parts.spans.windows(2).position(|pair| pair[0].anchor >= pair[1].anchor) {
-        return Err(RecordError::Unsorted { at: at as u32 + 1 });
+    // The driver revisits only posted rows. Each distinct (row, ordinal) in a
+    // shape needs a posting, even when every index in the record is in bounds.
+    let mut remaining = parts.postings.len();
+    for (r, row) in parts.rows.iter().enumerate() {
+        let error = RecordError::Malformed { at: row_number(r)?, what: "kept program shape" };
+        let Some(shape) = parts.shape(row) else { return Err(error) };
+        if shape.len() > remaining || adjacent(shape).any(|(a, b)| a >= b) {
+            return Err(error);
+        }
+        remaining -= shape.len();
+    }
+    if remaining != 0 {
+        return Err(RecordError::Malformed { at: 0, what: "kept program postings" });
+    }
+    for (ord, (&start, &end)) in adjacent(parts.posting_at).enumerate() {
+        let ord = row_number(ord)?;
+        let error = RecordError::Malformed { at: ord, what: "kept program postings" };
+        let Some(rows) = parts.postings.get(index(start)..index(end)) else { return Err(error) };
+        if adjacent(rows).any(|(a, b)| a >= b) || rows.iter().any(|&r| {
+            let shape = parts.rows.get(index(r)).and_then(|row| parts.shape(row));
+            !shape.is_some_and(|ords| ords.binary_search(&ord).is_ok())
+        }) {
+            return Err(error);
+        }
+    }
+    if let Some(at) = adjacent(parts.spans).position(|(a, b)| a.anchor >= b.anchor) {
+        return Err(RecordError::Unsorted { at: row_number(at + 1)? });
     }
     if let Some(at) = parts.spans.iter().position(|span| {
-        !inside(span.read_at, span.read_len, parts.span_reads.len())
-            || parts.span_reads[span.read_at as usize..(span.read_at + span.read_len) as usize]
-                .iter()
-                .any(|read| kind_of(&read.id) != Some(FactKind::SpanFile))
+        let Some(reads) = parts.span_reads_of(span) else { return true };
+        adjacent(reads).any(|(a, b)| a.id >= b.id)
+            || reads.iter().any(|read| kind_of(&read.id) != Some(FactKind::SpanFile))
     }) {
-        return Err(RecordError::Malformed { at: at as u32, what: "kept program span table" });
+        return Err(RecordError::Malformed { at: row_number(at)?, what: "kept program span table" });
     }
     if parts.row_span_at.len() != parts.rows.len() + 1
-        || parts.row_span_at.windows(2).any(|pair| pair[0] > pair[1])
-        || parts.row_span_at.first().is_some_and(|&start| start != 0)
-        || parts.row_span_at.last().is_some_and(|&end| end as usize != parts.row_spans.len())
-        || parts.row_spans.iter().any(|&span| span as usize >= parts.spans.len())
+        || parts.row_span_at.first() != Some(&0)
+        || parts.row_span_at.last().is_some_and(|&end| index(end) != parts.row_spans.len())
+        || parts.row_spans.iter().any(|&span| index(span) >= parts.spans.len())
+        || (0..parts.rows.len()).any(|r| {
+            !parts.spans_of_row(r).is_some_and(|ords| adjacent(ords).all(|(a, b)| a < b))
+        })
     {
         return Err(RecordError::Malformed { at: 0, what: "kept program row spans" });
     }
@@ -875,8 +997,7 @@ pub fn kind_of(id: &ContentId) -> Option<FactKind> {
 /// one name with two values never meet under it. A table that mixed units would need the unit
 /// in the id.
 pub fn late_id(which: u8, name: &[u8]) -> ContentId {
-    let mut what = [0u8; 1];
-    what[0] = which;
+    let what = [which];
     let mut hasher = Hasher::new("blaze-keyed late read");
     hasher.update(&what).part(name);
     fact(FactKind::Late, Owner::OUTSIDE, 0, &StableId(hasher.finish()), b"")
@@ -906,14 +1027,19 @@ pub enum Route {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unrouted {
     pub id: ContentId,
-    /// The byte at 10 that is no [`FactKind`].
+    /// The unknown kind byte, or one incompatible with this owner.
     pub kind: u8,
 }
 
 /// The table that answers `id`: from its bytes alone. Floor: O(1).
 pub fn route(id: &ContentId) -> Result<Route, Unrouted> {
-    let kind = kind_of(id).ok_or(Unrouted { id: *id, kind: id.0[10] })?;
-    Ok(match Owner::of_id(id) {
+    let error = Unrouted { id: *id, kind: id.0[10] };
+    let kind = kind_of(id).ok_or(error)?;
+    let owner = Owner::of_id(id);
+    if (owner == Owner::OUTSIDE) != (kind == FactKind::Late) {
+        return Err(error);
+    }
+    Ok(match owner {
         Owner::ASKER => Route::Asker,
         Owner::OUTSIDE => Route::Outside,
         owner if kind.made_by_body() => Route::Made(owner),
@@ -939,7 +1065,7 @@ pub fn digest(bytes: &[u8]) -> ContentId {
 /// each once) and saw their digests: one hash, no allocation. Floor: O(|reads|).
 pub fn address<K: Kind>(key: Key<K>, reads: &[Fact]) -> Key<K> {
     let mut hasher = Hasher::new("blaze-keyed address 2");
-    hasher.update(&K::TAG.0.to_le_bytes()).id(&key.id()).update(&(reads.len() as u64).to_le_bytes());
+    hasher.update(&K::TAG.0.to_le_bytes()).id(&key.id()).update(&wide(reads.len()).to_le_bytes());
     for read in reads {
         hasher.id(&read.id).id(&read.digest);
     }
@@ -972,7 +1098,7 @@ pub fn result_digest(root: &Traced, buffer: &[u8]) -> Result<ContentId, RecordEr
 /// [`result_digest`] of `facts` and `payload`.
 pub fn result_of(facts: &[Fact], payload: &[u8]) -> ContentId {
     let mut hasher = Hasher::new("blaze-keyed result");
-    hasher.update(&(facts.len() as u64).to_le_bytes());
+    hasher.update(&wide(facts.len()).to_le_bytes());
     for fact in facts {
         hasher.id(&fact.id).id(&fact.digest);
     }
@@ -990,7 +1116,7 @@ pub fn table_digest(facts: &[Fact]) -> ContentId {
 /// dependent can read of the unit or below it moved.
 pub fn universe(surface_result: ContentId, made: ContentId, deps: &[ContentId]) -> ContentId {
     let mut hasher = Hasher::new("blaze-keyed universe");
-    hasher.id(&surface_result).id(&made).update(&(deps.len() as u64).to_le_bytes());
+    hasher.id(&surface_result).id(&made).update(&wide(deps.len()).to_le_bytes());
     deps.iter().for_each(|dep| {
         hasher.id(dep);
     });
@@ -1001,7 +1127,7 @@ pub fn universe(surface_result: ContentId, made: ContentId, deps: &[ContentId]) 
 /// [`FileChunk::keys`] holds.
 pub fn keys_digest<K>(items: &[(StableId, Key<K>)]) -> ContentId {
     let mut hasher = Hasher::new("blaze-keyed file keys");
-    hasher.update(&(items.len() as u64).to_le_bytes());
+    hasher.update(&wide(items.len()).to_le_bytes());
     for (item, key) in items {
         hasher.id(&item.0).id(&key.id());
     }
@@ -1012,7 +1138,7 @@ pub fn keys_digest<K>(items: &[(StableId, Key<K>)]) -> ContentId {
 /// key, what its mark is filed under.
 pub fn view(deps: &[ContentId]) -> ContentId {
     let mut hasher = Hasher::new("blaze-keyed view");
-    hasher.update(&(deps.len() as u64).to_le_bytes());
+    hasher.update(&wide(deps.len()).to_le_bytes());
     deps.iter().for_each(|dep| {
         hasher.id(dep);
     });
@@ -1033,8 +1159,7 @@ pub enum RecordError {
     Address { found: ContentId, wanted: ContentId },
     /// A shape or a table not sorted by id, or holding an id twice, at row `at`.
     Unsorted { at: u32 },
-    /// An index of a manifest or a chunk out of the table it points into, or a fact id that
-    /// routes nowhere, at row `at` of the table `what`.
+    /// Invalid layout, index or fact id at row `at` of the table `what`.
     Malformed { at: u32, what: &'static str },
 }
 
@@ -1059,7 +1184,7 @@ impl fmt::Display for RecordError {
                 write!(f, "a shape or table not sorted by id, each once, at row {at}")
             }
             RecordError::Malformed { at, what } => {
-                write!(f, "row {at} of a record's {what} points outside its table or routes nowhere")
+                write!(f, "invalid row {at} of a record's {what}")
             }
         }
     }
@@ -1082,18 +1207,31 @@ pub fn open<'b, K: Kind>(buffer: &'b [u8], key: &Key<K>) -> Result<&'b K::Root, 
     Ok(root)
 }
 
+pub(crate) fn adjacent<T>(rows: &[T]) -> impl Iterator<Item = (&T, &T)> {
+    rows.iter().zip(rows.iter().skip(1))
+}
+
+fn row_number(at: usize) -> Result<u32, RecordError> {
+    match u32::try_from(at) {
+        Ok(row) => Ok(row),
+        Err(_) => Err(RecordError::Format(FormatError::Bound {
+            at: 0, what: "record row number", found: wide(at), bound: u64::from(u32::MAX),
+        })),
+    }
+}
+
 /// Whether `facts` is sorted by id, each once: the first row out of order if not.
 pub fn sorted(facts: &[Fact]) -> Result<(), RecordError> {
-    match facts.windows(2).position(|pair| pair[0].id >= pair[1].id) {
-        Some(at) => Err(RecordError::Unsorted { at: at as u32 + 1 }),
+    match adjacent(facts).position(|(a, b)| a.id >= b.id) {
+        Some(at) => Err(RecordError::Unsorted { at: row_number(at + 1)? }),
         None => Ok(()),
     }
 }
 
 /// Whether `ids` is sorted, each once: the first id out of order if not.
 pub fn sorted_ids(ids: &[ContentId]) -> Result<(), RecordError> {
-    match ids.windows(2).position(|pair| pair[0] >= pair[1]) {
-        Some(at) => Err(RecordError::Unsorted { at: at as u32 + 1 }),
+    match adjacent(ids).position(|(a, b)| a >= b) {
+        Some(at) => Err(RecordError::Unsorted { at: row_number(at + 1)? }),
         None => Ok(()),
     }
 }
@@ -1112,6 +1250,7 @@ pub fn check_read<'b, K: Kind<Root = Traced>>(buffer: &'b [u8], key: Key<K>) -> 
     let reads = root.reads.follow(buffer).map_err(RecordError::Format)?;
     sorted(reads)?;
     sorted(root.facts.follow(buffer).map_err(RecordError::Format)?)?;
+    root.payload.follow(buffer).map_err(RecordError::Format)?;
     let at = address(key, reads);
     if root.head.key != at.id() {
         return Err(RecordError::Address { found: root.head.key, wanted: at.id() });
@@ -1138,7 +1277,7 @@ pub fn write_traced<K: Kind<Root = Traced>, A: Allocator>(
     // sections, a file image) is opened in place, where the record is mapped.
     let payload_at = out.push_buffer(payload);
     let at = out.next::<Traced>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + wide(offset);
     let root = Traced {
         head: head_of(key),
         reads: Slice::between(field(offset_of!(Traced, reads)), reads_at, reads.len()),
@@ -1173,7 +1312,7 @@ pub fn write_opaque<K: Kind<Root = Opaque>, A: Allocator>(key: &Key<K>, payload:
     let at = out.next::<Opaque>();
     let root = Opaque {
         head: head_of(key),
-        payload: Slice::between(at + offset_of!(Opaque, payload) as u64, payload_at, payload.len()),
+        payload: Slice::between(at + wide(offset_of!(Opaque, payload)), payload_at, payload.len()),
     };
     let root_at = out.push(&root);
     out.finish(root_at)
@@ -1186,7 +1325,7 @@ pub fn write_shape<A: Allocator>(at: &Key<Shape>, ids: &[ContentId], alloc: A) -
     let at_root = out.next::<ShapeRoot>();
     let root = ShapeRoot {
         head: head_of(at),
-        ids: Slice::between(at_root + offset_of!(ShapeRoot, ids) as u64, ids_at, ids.len()),
+        ids: Slice::between(at_root + wide(offset_of!(ShapeRoot, ids)), ids_at, ids.len()),
     };
     let root_at = out.push(&root);
     out.finish(root_at)
@@ -1219,22 +1358,25 @@ pub struct ChunkParts<'a> {
 }
 
 fn hash_u32s(hasher: &mut Hasher, values: &[u32]) {
-    hasher.update(&(values.len() as u64).to_le_bytes());
+    hasher.update(&wide(values.len()).to_le_bytes());
     values.iter().for_each(|value| {
         hasher.update(&value.to_le_bytes());
     });
 }
 
 /// A chunk, filed by content: its address and its bytes in `alloc`. Floor: one pass over its parts.
-pub fn write_chunk<A: Allocator>(parts: &ChunkParts<'_>, alloc: A) -> (Key<UnitChunk>, Vec<u8, A>) {
+pub fn write_chunk<A: Allocator>(parts: &ChunkParts<'_>, alloc: A) -> Result<(Key<UnitChunk>, Vec<u8, A>), RecordError> {
     let mut hasher = Hasher::new("blaze-keyed unit chunk");
-    hasher.id(&parts.unit).id(&parts.file).update(&(parts.entries.len() as u64).to_le_bytes());
-    for entry in parts.entries {
+    hasher.id(&parts.unit).id(&parts.file).update(&wide(parts.entries.len()).to_le_bytes());
+    for (at, entry) in parts.entries.iter().enumerate() {
+        if entry.pad != 0 || entry.pad2 != 0 {
+            return Err(RecordError::Malformed { at: row_number(at)?, what: "chunk entry padding" });
+        }
         hasher.id(&entry.item).id(&entry.key).id(&entry.address).id(&entry.result);
         hasher.update(&entry.shape_at.to_le_bytes()).update(&entry.shape_len.to_le_bytes()).update(&entry.tag.to_le_bytes());
     }
     hash_u32s(&mut hasher, parts.shapes);
-    hasher.update(&(parts.dictionary.len() as u64).to_le_bytes());
+    hasher.update(&wide(parts.dictionary.len()).to_le_bytes());
     parts.dictionary.iter().for_each(|id| {
         hasher.id(id);
     });
@@ -1248,7 +1390,7 @@ pub fn write_chunk<A: Allocator>(parts: &ChunkParts<'_>, alloc: A) -> (Key<UnitC
     let postings_at = out.push_slice(parts.postings);
     let posting_at_at = out.push_slice(parts.posting_at);
     let at = out.next::<ChunkRoot>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + wide(offset);
     let root = ChunkRoot {
         head: head_of(&key),
         unit: parts.unit,
@@ -1260,7 +1402,7 @@ pub fn write_chunk<A: Allocator>(parts: &ChunkParts<'_>, alloc: A) -> (Key<UnitC
         posting_at: Slice::between(field(offset_of!(ChunkRoot, posting_at)), posting_at_at, parts.posting_at.len()),
     };
     let root_at = out.push(&root);
-    (key, out.finish(root_at))
+    Ok((key, out.finish(root_at)))
 }
 
 /// The parts of a unit manifest's root ([`ManifestRoot`]).
@@ -1280,21 +1422,28 @@ pub struct ManifestParts<'a> {
 }
 
 /// A manifest root, filed by content: its address and its bytes in `alloc`. Floor: one pass over its parts.
-pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> (Key<UnitManifest>, Vec<u8, A>) {
+pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> Result<(Key<UnitManifest>, Vec<u8, A>), RecordError> {
+    if parts.made.len() != parts.makers.len() {
+        let at = row_number(parts.made.len().min(parts.makers.len()))?;
+        return Err(RecordError::Malformed { at, what: "manifest fact/maker pairing" });
+    }
     let mut hasher = Hasher::new("blaze-keyed unit manifest");
     hasher.id(&parts.key.id()).id(&parts.surface_key).id(&parts.surface).id(&parts.surface_result);
-    hasher.update(&(parts.files.len() as u64).to_le_bytes());
-    for file in parts.files {
+    hasher.update(&wide(parts.files.len()).to_le_bytes());
+    for (at, file) in parts.files.iter().enumerate() {
+        if file.pad != 0 {
+            return Err(RecordError::Malformed { at: row_number(at)?, what: "manifest file padding" });
+        }
         hasher.id(&file.file).id(&file.chunk).id(&file.keys).update(&file.items.to_le_bytes());
     }
-    hasher.update(&(parts.dictionary.len() as u64).to_le_bytes());
+    hasher.update(&wide(parts.dictionary.len()).to_le_bytes());
     for row in parts.dictionary {
         hasher.id(&row.id).id(&row.digest);
     }
     hash_u32s(&mut hasher, parts.readers);
     hash_u32s(&mut hasher, parts.reader_at);
     hash_u32s(&mut hasher, parts.surface_shape);
-    hasher.update(&(parts.made.len() as u64).to_le_bytes());
+    hasher.update(&wide(parts.made.len()).to_le_bytes());
     for (row, maker) in parts.made.iter().zip(parts.makers) {
         hasher.id(&row.id).id(&row.digest).id(maker);
     }
@@ -1308,7 +1457,7 @@ pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> (Key
     let made_at = out.push_slice(parts.made);
     let makers_at = out.push_slice(parts.makers);
     let at = out.next::<ManifestRoot>();
-    let field = |offset: usize| at + offset as u64;
+    let field = |offset: usize| at + wide(offset);
     let root = ManifestRoot {
         head: head_of(&key),
         key: parts.key.id(),
@@ -1324,5 +1473,103 @@ pub fn write_manifest<A: Allocator>(parts: &ManifestParts<'_>, alloc: A) -> (Key
         makers: Slice::between(field(offset_of!(ManifestRoot, makers)), makers_at, parts.makers.len()),
     };
     let root_at = out.push(&root);
-    (key, out.finish(root_at))
+    Ok((key, out.finish(root_at)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::alloc::Global;
+    use blaze_format::Aligned;
+
+    #[test]
+    fn padding_cannot_change_chunk_bytes_under_one_address() {
+        let id = ContentId([1; 32]);
+        let entry = Entry {
+            item: id, key: id, address: id, result: id, shape_at: 0, shape_len: 0,
+            tag: crate::kind::Body::TAG.0, pad: 1, pad2: 0,
+        };
+        let result = write_chunk(&ChunkParts {
+            unit: id, file: id, entries: &[entry], shapes: &[], dictionary: &[], postings: &[], posting_at: &[0],
+        }, Global);
+        assert!(matches!(result, Err(RecordError::Malformed { at: 0, what: "chunk entry padding" })));
+    }
+
+    #[test]
+    fn padding_cannot_change_manifest_bytes_under_one_address() {
+        let id = ContentId([1; 32]);
+        let file = FileChunk { file: id, chunk: id, keys: id, items: 0, pad: 1 };
+        let result = write_manifest(&ManifestParts {
+            key: Key::from_id(id), surface_key: id, surface: id, surface_result: id,
+            files: &[file], dictionary: &[], readers: &[], reader_at: &[0], surface_shape: &[],
+            made: &[], makers: &[],
+        }, Global);
+        assert!(matches!(result, Err(RecordError::Malformed { at: 0, what: "manifest file padding" })));
+    }
+
+    #[test]
+    fn fact_kind_bytes_round_trip_without_reusing_retired_values() {
+        for byte in 0..=u8::MAX {
+            let decoded = FactKind::of_byte(byte);
+            assert_eq!(decoded.is_some(), matches!(byte, 1..=41 | 43..=46));
+            if let Some(kind) = decoded {
+                assert_eq!(kind.byte(), byte);
+            }
+        }
+    }
+
+    #[test]
+    fn late_reads_can_only_route_outside() {
+        let mut id = late_id(1, b"ENV");
+        assert_eq!(route(&id), Ok(Route::Outside));
+        id.0[0] = 1;
+        assert!(route(&id).is_err());
+        id.0[0] = Owner::OUTSIDE.0[0];
+        id.0[10] = FactKind::Signature.byte();
+        assert!(route(&id).is_err());
+    }
+
+    #[test]
+    fn kept_postings_must_name_the_actual_reader() {
+        let id = ContentId([1; 32]);
+        let reader = KeptRow {
+            instance: id, item: id, plan: id, result: id, code: id,
+            shape_at: 0, shape_len: 1, target_at: 0, target_len: 0, call_len: 0,
+            tier: 0, ask_at: 0, ask_len: 0,
+        };
+        let other = KeptRow { instance: ContentId([2; 32]), shape_at: 1, shape_len: 0, ..reader };
+        let mut parts = KeptParts {
+            program: id, manifests: &[], rows: &[reader, other], targets: &[], asks: &[],
+            shapes: &[0], dictionary: &[Fact { id, digest: id }], postings: &[0], posting_at: &[0, 1],
+            spans: &[], span_reads: &[], row_spans: &[], row_span_at: &[0, 0, 0], linker: &[],
+        };
+        let good = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(read_kept(&good).is_ok());
+        assert!(matches!(parts.spans_of_row(0), Some([])));
+        assert_eq!(parts.spans_of_row(usize::MAX), None);
+        parts.row_span_at = &[0, 1, 0];
+        assert_eq!(parts.spans_of_row(0), None);
+        let wrong_span = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(matches!(read_kept(&wrong_span), Err(RecordError::Malformed { .. })));
+        parts.row_span_at = &[0, 0, 0];
+        parts.postings = &[1];
+        let wrong = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(matches!(read_kept(&wrong), Err(RecordError::Malformed { .. })));
+        parts.postings = &[];
+        parts.posting_at = &[0, 0];
+        let missing = Aligned::copy_from(&write_kept(&parts, Global));
+        assert!(matches!(read_kept(&missing), Err(RecordError::Malformed { .. })));
+    }
+
+    #[test]
+    fn manifest_never_hashes_a_truncated_pairing() {
+        let id = ContentId([1; 32]);
+        let parts = ManifestParts {
+            key: Key::from_id(id), surface_key: id, surface: id, surface_result: id,
+            files: &[], dictionary: &[], readers: &[], reader_at: &[0], surface_shape: &[],
+            made: &[Fact { id, digest: id }], makers: &[],
+        };
+        let result = write_manifest(&parts, Global);
+        assert!(matches!(result, Err(RecordError::Malformed { at: 0, what: "manifest fact/maker pairing" })));
+    }
 }

@@ -1,0 +1,59 @@
+{
+  "crate": "blaze-base-tools",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Preserve hex errors and make environment formatting fallible.",
+      "mechanism": "PinsWhy::Digest carries DecodeError. Report the rejected platform on row overflow. Return formatting errors from step_env and update its tests.",
+      "files": [
+        "crates/blaze-base-tools/src/pins.rs",
+        "crates/blaze-base-tools/src/sandbox.rs",
+        "crates/blaze-base-tools/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Validate public tool-set rows, harden sandbox path/alias/SDK rules, escape untrusted diagnostic fields, and remove finite-enum wildcards",
+      "mechanism": "Applied name, size, pin-consistency, program-count, and answer validation on tool-set construction (set.rs, pins.rs); rejected noncanonical paths, PATH separators, case aliases, overbroad subtree grants, and invalid SDK exceptions (sandbox.rs); escaped untrusted control characters in diagnostics and made finite-enum matching explicit (machine.rs, pins.rs, sandbox.rs, set.rs).",
+      "files": [
+        "crates/blaze-base-tools/src/machine.rs",
+        "crates/blaze-base-tools/src/pins.rs",
+        "crates/blaze-base-tools/src/sandbox.rs",
+        "crates/blaze-base-tools/src/set.rs",
+        "crates/blaze-base-tools/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Bound initial capacity reservation in pins loader",
+      "mechanism": "Capped untrusted initial capacity reservation in pins.rs.",
+      "files": [
+        "crates/blaze-base-tools/src/pins.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live base-tools/sandbox pin crate consumed by blaze-proc-macro."
+  },
+  "conclusions": [
+    "All 6 source files audited and cleared of P0/P1 row-validation, sandbox-path, diagnostic-escaping, and finite-enum wildcard defects (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no remaining production `as` casts. Private buffers already use capability vectors. PinsFile.rows, Row.groups and Group.programs retain blaze_own::Vec throughout parsing to preserve their public field types.",
+    "H382 static review only. No source changes, compilation or tests. The digest decoder reports the offending input through PinsWhy::Digest. Kept the existing diagnostic.",
+    "H405 static review. PinsFile.rows is now inline FixedVec bounded by Platform::ALL. Parsing, sorted programs, paths, profiles and answers propagate allocation failures. Updated tests and kept guards on capability outputs. Row.groups and Group.programs retain their public Vec types for blaze-proc-macro/src/spawn_route.rs. Replaced is_some_and in pin and sandbox validation for Stage-0.",
+    "H442 static audit. Proc-macro reads PinsFile through parse, row and group iteration. No external step_env or PinsWhy::Digest consumer was found."
+  ]
+}

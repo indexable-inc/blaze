@@ -19,6 +19,7 @@ use super::{
     Access, Event, Fault, FilesError, FilesOp, HermeticSpec, Port, ReportParser, ReportSpec, RootFiles, StartView,
     Stream, Usage,
 };
+use crate::int::{Int, idx};
 use crate::procs::Exit;
 
 /// The virtual time one act takes.
@@ -112,7 +113,7 @@ impl<'a> SimOs<'a> {
         for at in 0..self.files.len() {
             if !self.files[at].0.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/')) {
                 if at != kept {
-                    self.files.swap(kept, at);
+                    with alloc = self.alloc { self.files.swap(kept, at); }
                 }
                 kept += 1;
             }
@@ -158,7 +159,7 @@ pub struct SimPort<'s, 'o, 'a> {
     pending: Option<Pending>,
     /// The plan as started: (text at, len, subtree, access).
     rule_text: Vec<u8>,
-    rules: Vec<(u32, u32, bool, Access)>,
+    rules: Vec<(usize, usize, bool, Access)>,
     /// The environment as given, `key=value\n` a pair: what the oracle compares.
     env: Vec<u8>,
     /// Every byte read, and each reported read's spelling, `\n` after each.
@@ -241,9 +242,9 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
         if self.confined.is_none() {
             return true;
         }
-        self.rules.iter().any(|&(at, len, subtree, rule)| {
+        self.rules.iter().any(|&(at, end, subtree, rule)| {
             let granted = matches!((rule, access), (Access::Write, _) | (Access::Exec, Access::Exec | Access::Read) | (Access::Read, Access::Read));
-            granted && super::plan::covers(&self.rule_text[at as usize..(at + len) as usize], subtree, path)
+            granted && super::plan::covers(&self.rule_text[at..end], subtree, path)
         })
     }
 
@@ -302,7 +303,7 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
                 Ok(false)
             }
             other => {
-                self.now += STEP;
+                self.now = self.now.saturating_add(STEP);
                 self.at += 1;
                 match other {
                     Act::Read { path } => {
@@ -364,11 +365,11 @@ impl Port for SimPort<'_, '_, '_> {
         match start.confine {
             Some(plan) => {
                 for rule in plan.rules() {
-                    let at = self.rule_text.len() as u32;
+                    let at = self.rule_text.len();
                     with alloc = self.alloc { self.rule_text.try_extend_from_slice(rule.path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
-                    with alloc = self.alloc { self.rules.try_push((at, rule.path.len() as u32, rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
+                    with alloc = self.alloc { self.rules.try_push((at, self.rule_text.len(), rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
                 }
-                self.confined = Some(plan.len() as u32);
+                self.confined = Some(u32::try_from(plan.len()).map_err(|_| Fault::PlanOver { most: super::plan::MOST_RULES })?);
             }
             None => self.confined = None,
         }
@@ -380,7 +381,7 @@ impl Port for SimPort<'_, '_, '_> {
         if let ReportSpec::Program { file, .. } = start.spec.report() {
             let output = start.spec.roots().output().ok_or(Fault::NoOutputRoot)?;
             let mount = start.spec.mount_of(output).ok_or(Fault::Unmounted { root: output })?;
-            let path = self.report.get_or_insert_with(Vec::new);
+            let path = with alloc = self.alloc { self.report.get_or_insert_with(Vec::new) };
             path.clear();
             for part in [mount, b"/", file.as_str().as_bytes()] {
                 with alloc = self.alloc { path.try_extend_from_slice(part) }.map_err(|_| Fault::OutOfMemory)?;
@@ -449,7 +450,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         for (rest, content) in os.under(mount) {
             let Ok(path) = RelPath::from_bytes(rest, blaze_roots::Limits::SHIPPED.most_path) else { continue };
             if declared.admits_file(path) {
-                each(path, Digest(crate::digest::blake3(content)), content.len() as u64)?;
+                each(path, Digest(crate::digest::blake3(content)), content.len().widen_to::<u64>())?;
             }
         }
         Ok(())
@@ -464,7 +465,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         }
         let os = self.os.borrow();
         Ok(match os.get(&full) {
-            Some(content) => Seen::File { digest: Digest(crate::digest::blake3(content)), len: content.len() as u64 },
+            Some(content) => Seen::File { digest: Digest(crate::digest::blake3(content)), len: content.len().widen_to::<u64>() },
             None => Seen::Absent,
         })
     }
@@ -479,7 +480,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         let os = self.os.borrow();
         // A report the program did not write is an empty one: it read nothing it reports.
         let content = os.get(&full).unwrap_or(&[]);
-        if content.len() > most as usize {
+        if content.len() > idx(most) {
             return Err(Fault::Files(FilesError { op: FilesOp::ReadOutput, root, code: 0 }));
         }
         into.try_extend_from_slice(content).map_err(|_| Fault::OutOfMemory)
@@ -491,7 +492,7 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         for (rest, content) in os.under(mount) {
             let path = RelPath::from_bytes(rest, blaze_roots::Limits::SHIPPED.most_path)
                 .map_err(|_| Fault::Files(FilesError { op: FilesOp::ListOutput, root, code: 0 }))?;
-            each(path, Digest(crate::digest::blake3(content)), content.len() as u64)?;
+            each(path, Digest(crate::digest::blake3(content)), content.len().widen_to::<u64>())?;
         }
         Ok(())
     }

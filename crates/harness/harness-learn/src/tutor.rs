@@ -6,16 +6,41 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::String;
-use blaze_text::{Put, Writes, text_in};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+use blaze_text::{Put, Writes};
 
 use crate::course::{Course, Lesson, OPTIONS_MAX, READ_WORDS_MAX, STEPS_MAX, Step};
+
+// Put chains cannot return errors. Retain the first failure and stop growing the prompt.
+struct Prompt<'s, 'a> {
+    text: &'s mut cap::String,
+    heap: Alloc<'a>,
+    failure: Option<AllocFailure>,
+}
+
+impl Put for Prompt<'_, '_> {
+    fn put_str(&mut self, text: &str) {
+        if self.failure.is_none() {
+            self.failure = with alloc = self.heap { self.text.try_push_str(text).err() };
+        }
+    }
+}
+
+fn prompt(write: impl FnOnce(&mut Prompt<'_, '_>)) -> Result<cap::String, AllocFailure> using alloc: Alloc<'_> {
+    let mut text = LinearGuard::new(cap::String::new(), |s| s.drop_with(alloc));
+    let mut out = Prompt { text: &mut text, heap: alloc, failure: None };
+    write(&mut out);
+    match out.failure {
+        Some(why) => Err(why),
+        None => Ok(LinearGuard::dismiss(text)),
+    }
+}
 
 /// Ask for a course on `topic` with its first lesson written: its title, goal and three to six lessons, the first with
 /// its steps, so the learner starts answering after one wait; the rest are written when opened ([`steps`]). The text
 /// in `alloc`.
-pub fn outline<A: Allocator>(topic: &str, alloc: A) -> String<A> {
-    text_in(alloc, |o| {
+pub fn outline(topic: &str) -> Result<cap::String, AllocFailure> using alloc: Alloc<'_> {
+    prompt(|o| {
         o.str("You are a tutor. A learner asked about:\n\n").str(topic).str(
             "\n\n\
 Plan a short, active course for them: 3 to 6 lessons that build on each other, each teaching ONE idea that fits in \
@@ -35,7 +60,7 @@ Answer with JSON only, no other words:\n\
         .str(
             "}, {\"id\": \"...\", \"title\": \"...\", \"about\": \"...\"}]}\n\
 Every check's `id` is short and unique in the lesson. Do not use tools; answer from what you know.",
-        )
+        );
     })
 }
 
@@ -91,10 +116,14 @@ fn missed_prompt<'c, A: Allocator>(course: &'c Course<A>, lesson: &str, check: &
 
 /// Ask for `lesson`'s steps, the text in `alloc`. `shaky` are earlier checks of `course` the learner keeps missing
 /// ([`crate::Progress::shaky`]): the lesson asks each again in a new way, so the course bends toward them.
-pub fn steps<A: Allocator, B: Allocator>(course: &Course<A>, lesson: &Lesson<A>, shaky: &[(&str, &str)], alloc: B) -> String<B> {
+pub fn steps<A: Allocator>(
+    course: &Course<A>,
+    lesson: &Lesson<A>,
+    shaky: &[(&str, &str)],
+) -> Result<cap::String, AllocFailure> using alloc: Alloc<'_> {
     let at = course.lessons.iter().position(|l| l.id == lesson.id).map_or(0, |i| i + 1);
     let missed = || shaky.iter().take(4).filter_map(|&(l, c)| missed_prompt(course, l, c));
-    text_in(alloc, |o| {
+    prompt(|o| {
         o.str("You are a tutor writing one lesson of the course \"")
             .str(&course.title)
             .str("\" (goal: ")
@@ -129,14 +158,16 @@ wording), early in the lesson:\n",
         o.str("\n\nAnswer with JSON only, no other words:\n{\"steps\": ").str(SHAPE).str(
             "}\n\
 Every check's `id` is short and unique in the lesson. Do not use tools; answer from what you know.",
-        )
+        );
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::Vec;
+    use blaze_own::String;
+    use crate::OwnedVec;
+    use bstd::test::expect_ok;
     use blaze_own::testing::TestHeap;
 
     const H: TestHeap = TestHeap;
@@ -146,28 +177,38 @@ mod tests {
     }
 
     #[test]
-    fn a_lessons_prompt_names_what_came_before_and_what_was_missed() {
-        let fill = Step::Fill { id: s("f"), prompt: s("A value has one ___"), answer: s("owner"), accept: Vec::new_in(H), why: s("w") };
-        let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: Vec::from_array_in([fill], H) };
-        let second = Lesson { id: s("b"), title: s("Borrowing"), about: s("References"), steps: Vec::new_in(H) };
-        let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: Vec::from_array_in([first, second], H) };
-        let p = steps(&c, &c.lessons[1], &[("a", "f")], H);
+    fn a_lessons_prompt_names_what_came_before_and_what_was_missed() -> Result<(), &'static str> {
+        let fill = Step::Fill { id: s("f"), prompt: s("A value has one ___"), answer: s("owner"), accept: OwnedVec::new_in(H), why: s("w") };
+        let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::from_array_in([fill], H) };
+        let second = Lesson { id: s("b"), title: s("Borrowing"), about: s("References"), steps: OwnedVec::new_in(H) };
+        let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: OwnedVec::from_array_in([first, second], H) };
+        let heap = blaze_own::testing::heap().alloc();
+        let lesson = c.lessons.get(1).ok_or("missing lesson")?;
+        let p = with alloc = heap { expect_ok(steps(&c, lesson, &[("a", "f")])) };
+        let p = LinearGuard::new(p, |s| s.drop_with(heap));
         assert!(p.contains("Lesson 2 of 2: \"Borrowing\""));
         assert!(p.contains("- Owning: One owner"));
         assert!(p.contains("- A value has one ___"));
-        assert!(outline("rust lifetimes", H).contains("rust lifetimes"));
+        let intro = with alloc = heap { expect_ok(outline("rust lifetimes")) };
+        assert!(LinearGuard::new(intro, |s| s.drop_with(heap)).contains("rust lifetimes"));
+        Ok(())
     }
 
     /// The first lesson's prompt says none came before, and asks for the JSON shape with each limit named.
     #[test]
-    fn the_first_lessons_prompt_has_no_lessons_before_and_names_the_limits() {
-        let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: Vec::new_in(H) };
-        let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: Vec::from_array_in([first], H) };
-        let p = steps(&c, &c.lessons[0], &[], H);
+    fn the_first_lessons_prompt_has_no_lessons_before_and_names_the_limits() -> Result<(), &'static str> {
+        let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::new_in(H) };
+        let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: OwnedVec::from_array_in([first], H) };
+        let heap = blaze_own::testing::heap().alloc();
+        let lesson = c.lessons.get(0).ok_or("missing lesson")?;
+        let p = with alloc = heap { expect_ok(steps(&c, lesson, &[])) };
+        let p = LinearGuard::new(p, |s| s.drop_with(heap));
         assert!(p.contains("(none: this is the first lesson)\n\nWrite a lesson as steps."));
         assert!(!p.contains("missed these earlier questions"));
         assert!(p.contains("(never more than 16)") && p.contains("(hard limit 90)") && p.contains("(at most 6)"));
         assert!(p.ends_with("answer from what you know."));
-        assert!(outline("x", H).contains("\"steps\": [\n  {\"kind\": \"read\""));
+        let intro = with alloc = heap { expect_ok(outline("x")) };
+        assert!(LinearGuard::new(intro, |s| s.drop_with(heap)).contains("\"steps\": [\n  {\"kind\": \"read\""));
+        Ok(())
     }
 }

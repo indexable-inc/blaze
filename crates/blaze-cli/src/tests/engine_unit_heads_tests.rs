@@ -6,7 +6,7 @@
 
 use super::engine_check_tests::{engine_opts, entries, error_lines, head_reads_of_bodies, opts};
 use super::engine_seeds_tests::seeds_line as heads_lines;
-use super::*;
+use super::{BUDGET, Io, Limits, Path, Phases, SimWorld, TASK_FRAME, engine_check, lang_shelf, stdout, write};
 
 use crate::engine_heads::HeadUnits;
 
@@ -207,7 +207,7 @@ fn bodies_by_cause(checked: &engine_check::Checked) -> (u32, u32) {
         match (group.cause, group.definer.map(|name| name.kind)) {
             ("key moved", None) => key += *count,
             ("read moved", Some(blaze_drive::Kind::Signature)) => head += *count,
-            _ => {}
+            (_, None | Some(_)) => {}
         }
     }
     (key, head)

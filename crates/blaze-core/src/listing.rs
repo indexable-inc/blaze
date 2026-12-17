@@ -23,22 +23,19 @@
 
 use std::{alloc::Global, fmt};
 
-use blaze_own::Share;
+use blaze_own::{LenIdx as _, Share};
 
 use crate::{DirName, FileName, Stamp};
 
 fn slice_text<'a>(bytes: &'a [u8], ends: &[u32], i: usize) -> &'a str {
-    let start = if i == 0 {
-        0
-    } else {
-        usize::try_from(ends[i - 1]).expect("listing name offset fits in usize")
-    };
-    let end = usize::try_from(ends[i]).expect("listing name end fits in usize");
-    core::str::from_utf8(&bytes[start..end]).expect("listing names are UTF-8")
+    let Some(&end) = ends.get(i) else { return "" };
+    let start = i.checked_sub(1).and_then(|at| ends.get(at)).copied().unwrap_or(0);
+    let Some(text) = bytes.get(start.to_usize()..end.to_usize()) else { return "" };
+    core::str::from_utf8(text).unwrap_or_default()
 }
 
-fn names_strictly_sorted(bytes: &[u8], ends: &[u32]) -> bool {
-    (1..ends.len()).all(|i| slice_text(bytes, ends, i - 1) < slice_text(bytes, ends, i))
+fn first_unordered(bytes: &[u8], ends: &[u32]) -> Option<usize> {
+    (1..ends.len()).find(|&i| slice_text(bytes, ends, i - 1) >= slice_text(bytes, ends, i))
 }
 
 /// Entries one listing holds at most: 2^20. A directory past it is a tree to split, not one to
@@ -201,15 +198,16 @@ impl ListingBuilder {
         if self.name_ends.len() >= MOST_ENTRIES {
             return Err(ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES });
         }
-        if self.name_bytes.len() + text.len() > MOST_NAME_BYTES {
-            return Err(ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES });
-        }
+        let too_long = || ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES };
+        let end = self.name_bytes.len().checked_add(text.len())
+            .filter(|&end| end <= MOST_NAME_BYTES)
+            .ok_or_else(too_long)?;
+        let end = u32::try_from(end).map_err(|_| too_long())?;
         let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
         self.stamps.try_reserve(1).map_err(|_| refused(size_of::<Stamp>()))?;
         self.name_ends.try_reserve(1).map_err(|_| refused(size_of::<u32>()))?;
         self.name_bytes.try_reserve(text.len()).map_err(|_| refused(text.len()))?;
         self.name_bytes.extend_from_slice(text.as_bytes());
-        let end = u32::try_from(self.name_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
         self.name_ends.push(end);
         self.stamps.push(stamp);
         Ok(())
@@ -220,7 +218,7 @@ impl ListingBuilder {
     /// systems'). Fails on a name listed twice.
     pub fn finish(self) -> Result<Listing, ListingError> {
         let ListingBuilder { dir, name_bytes, name_ends, stamps } = self;
-        let (name_bytes, name_ends, stamps) = if names_strictly_sorted(&name_bytes, &name_ends) {
+        let (name_bytes, name_ends, stamps) = if first_unordered(&name_bytes, &name_ends).is_none() {
             (name_bytes, name_ends, stamps)
         } else {
             let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
@@ -228,11 +226,12 @@ impl ListingBuilder {
             let mut order: Vec<u32, Global> = Vec::new_in(Global);
             order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<u32>()))?;
             // `n` is at most MOST_ENTRIES, so each index fits.
-            order.extend((0..n).map(|i| u32::try_from(i).expect("MOST_ENTRIES fits in u32")));
+            let count = u32::try_from(n)
+                .map_err(|_| ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES })?;
+            order.extend(0..count);
             order.sort_unstable_by(|&a, &b| {
-                let ai = usize::try_from(a).expect("u32 fits in usize");
-                let bi = usize::try_from(b).expect("u32 fits in usize");
-                slice_text(&name_bytes, &name_ends, ai).cmp(slice_text(&name_bytes, &name_ends, bi))
+                slice_text(&name_bytes, &name_ends, a.to_usize())
+                    .cmp(slice_text(&name_bytes, &name_ends, b.to_usize()))
             });
             let mut sorted_bytes: Vec<u8, Global> = Vec::new_in(Global);
             sorted_bytes.try_reserve_exact(name_bytes.len()).map_err(|_| refused(name_bytes.len()))?;
@@ -241,18 +240,21 @@ impl ListingBuilder {
             let mut in_order: Vec<Stamp, Global> = Vec::new_in(Global);
             in_order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<Stamp>()))?;
             for &at in &order {
-                let idx = usize::try_from(at).expect("u32 fits in usize");
+                let idx = at.to_usize();
                 let text = slice_text(&name_bytes, &name_ends, idx);
                 sorted_bytes.extend_from_slice(text.as_bytes());
-                let end = u32::try_from(sorted_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+                let end = u32::try_from(sorted_bytes.len()).map_err(|_| {
+                    ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES }
+                })?;
                 sorted_ends.push(end);
-                in_order.push(stamps[idx]);
+                let stamp = stamps.get(idx).ok_or_else(|| ListingError::NotAName {
+                    dir: dir.share(),
+                    name: text.to_owned(),
+                })?;
+                in_order.push(*stamp);
             }
-            if !names_strictly_sorted(&sorted_bytes, &sorted_ends) {
-                let twice = (1..sorted_ends.len())
-                    .find(|&i| slice_text(&sorted_bytes, &sorted_ends, i - 1) == slice_text(&sorted_bytes, &sorted_ends, i))
-                    .map(|i| slice_text(&sorted_bytes, &sorted_ends, i))
-                    .expect("sorted strings not strictly increasing hold one twice");
+            if let Some(i) = first_unordered(&sorted_bytes, &sorted_ends) {
+                let twice = slice_text(&sorted_bytes, &sorted_ends, i);
                 // alloc: an error path.
                 return Err(ListingError::Twice { dir, name: twice.to_owned() });
             }
@@ -301,11 +303,7 @@ impl Listing {
         slice_text(&self.name_bytes, &self.name_ends, i)
     }
 
-    /// Entry `i`'s own name.
-    ///
-    /// # Panics
-    ///
-    /// When `i >= len()`.
+    /// Entry `i`'s own name, or empty for an absent row.
     #[track_caller]
     pub fn leaf(&self, i: usize) -> Leaf<'_> {
         Leaf(self.name_at(i))
@@ -313,12 +311,12 @@ impl Listing {
 
     #[track_caller]
     pub fn stamp(&self, i: usize) -> Stamp {
-        self.stamps[i]
+        self.stamps.get(i).copied().unwrap_or(Stamp::UNKNOWN)
     }
 
     #[track_caller]
     pub fn kind(&self, i: usize) -> Kind {
-        self.kinds[i]
+        self.kinds.get(i).copied().unwrap_or(Kind::Unknown)
     }
 
     /// The stamps, in the names' order.
@@ -357,27 +355,30 @@ impl Listing {
     }
 
     /// Entry `i`'s name under the root (`dir/leaf`, or `leaf` in the root), made: for an
-    /// effect, which takes it owned.
+    /// effect, which takes it owned. Missing rows yield an overlength, unopenable component.
     #[track_caller]
     pub fn file(&self, i: usize) -> FileName {
-        let leaf = self.name_at(i);
-        let dir = self.dir.name().map_or("", |dir| dir.as_str());
         // alloc: one name made, the effect's.
-        let mut joined = String::with_capacity(dir.len() + 1 + leaf.len());
+        let mut joined = String::new();
         self.file_into(i, &mut joined);
-        FileName::new(&joined).expect("a directory's name and one part of a name are a name")
+        // An absent row must never name an existing file or its parent directory.
+        FileName::new(&joined).unwrap_or_else(|| FileName("?".repeat(FileName::JOINED_MOST + 1).into()))
     }
 
     /// Entry `i`'s name under the root (`dir/leaf`, or `leaf` in the root), written into
-    /// `into` (cleared first): read with no name made.
+    /// `into` (cleared first). Missing rows leave the buffer empty.
     #[track_caller]
     pub fn file_into<'s>(&self, i: usize, into: &'s mut String) -> &'s str {
         into.clear();
+        let leaf = self.name_at(i);
+        if leaf.is_empty() {
+            return into;
+        }
         if let Some(dir) = self.dir.name() {
             into.push_str(dir.as_str());
             into.push('/');
         }
-        into.push_str(self.name_at(i));
+        into.push_str(leaf);
         into
     }
 
@@ -408,14 +409,15 @@ impl Listing {
         for (i, &keep_row) in kept.iter().enumerate() {
             if keep_row {
                 next_bytes.extend_from_slice(self.name_at(i).as_bytes());
-                let end = u32::try_from(next_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+                // A subset of the bounded original. Leave the listing intact on overflow.
+                let Ok(end) = u32::try_from(next_bytes.len()) else { return };
                 next_ends.push(end);
             }
         }
-        let mut at = 0;
-        self.stamps.retain(|_| (kept[at], at += 1).0);
-        let mut at = 0;
-        self.kinds.retain(|_| (kept[at], at += 1).0);
+        let mut rows = kept.iter();
+        self.stamps.retain(|_| rows.next().copied().unwrap_or(false));
+        let mut rows = kept.iter();
+        self.kinds.retain(|_| rows.next().copied().unwrap_or(false));
         self.name_bytes = next_bytes;
         self.name_ends = next_ends;
     }
@@ -477,10 +479,11 @@ impl fmt::Debug for DebugEntries<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DirName, FileName, Kind, ListingBuilder, ListingError, MOST_ENTRIES, MOST_NAME_BYTES, Stamp};
+    use crate::{ok, some};
 
     fn dir() -> DirName {
-        FileName::new("src").unwrap().into()
+        some(FileName::new("src")).into()
     }
 
     fn file(size: u64) -> Stamp {
@@ -492,27 +495,27 @@ mod tests {
     #[test]
     fn a_listing_is_sorted_by_bytes_with_its_columns_beside() {
         blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
-            let count = tape.below(40, "entries") as usize;
+            let count = tape.index(40, "entries");
             let mut names: Vec<String> = Vec::new();
             for _ in 0..count {
-                let len = 1 + tape.below(4, "length") as usize;
+                let len = 1 + tape.index(4, "length");
                 // Letters of both cases, punctuation that sorts between them, a two-byte letter.
                 let name: String = (0..len)
-                    .map(|_| ['a', 'B', '-', '.', '_', '0', 'é'][tape.below(7, "letter") as usize])
+                    .map(|_| ['a', 'B', '-', '.', '_', '0', 'é'][tape.index(7, "letter")])
                     .collect();
                 if !names.contains(&name) && name != "." && name != ".." {
                     names.push(name);
                 }
             }
             let mut builder = ListingBuilder::new(dir());
-            builder.push(b".", file(0)).unwrap();
-            for (at, name) in names.iter().enumerate() {
-                builder.push(name.as_bytes(), file(at as u64)).unwrap();
+            ok(builder.push(b".", file(0)));
+            for (at, name) in (0u64..).zip(&names) {
+                ok(builder.push(name.as_bytes(), file(at)));
             }
-            builder.push(b"..", file(0)).unwrap();
-            let listing = builder.finish().unwrap();
+            ok(builder.push(b"..", file(0)));
+            let listing = ok(builder.finish());
             let mut sorted: Vec<(&str, u64)> =
-                names.iter().enumerate().map(|(at, it)| (it.as_str(), at as u64)).collect();
+                (0u64..).zip(&names).map(|(at, it)| (it.as_str(), at)).collect();
             sorted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let got: Vec<(&str, u64)> = listing.iter().map(|(leaf, stamp)| (leaf.as_str(), stamp.size)).collect();
             assert_eq!(got, sorted);
@@ -540,9 +543,9 @@ mod tests {
         assert_eq!(refused, ListingError::NotUtf8 { dir: dir(), name: "caf\\xe9".into() });
         assert_eq!(refused.to_string(), "src/caf\\xe9: a name that is not UTF-8; blaze's names are text, rename it");
         let mut twice = ListingBuilder::new(dir());
-        twice.push(b"b", file(0)).unwrap();
-        twice.push(b"a", file(0)).unwrap();
-        twice.push(b"b", file(1)).unwrap();
+        ok(twice.push(b"b", file(0)));
+        ok(twice.push(b"a", file(0)));
+        ok(twice.push(b"b", file(1)));
         assert_eq!(twice.finish().unwrap_err(), ListingError::Twice { dir: dir(), name: "b".into() });
     }
 
@@ -554,7 +557,7 @@ mod tests {
         // pushed again fills them.
         let mut many = ListingBuilder::new(dir());
         for _ in 0..MOST_ENTRIES {
-            many.push(b"a", file(0)).unwrap();
+            ok(many.push(b"a", file(0)));
         }
         assert_eq!(
             many.push(b"one-more", file(0)),
@@ -562,7 +565,7 @@ mod tests {
         );
         let mut long = ListingBuilder::new(dir());
         for _ in 0..MOST_NAME_BYTES / 256 {
-            long.push(&[b'a'; 256], file(0)).unwrap();
+            ok(long.push(&[b'a'; 256], file(0)));
         }
         assert_eq!(
             long.push(b"x", file(0)),
@@ -574,10 +577,10 @@ mod tests {
     #[test]
     fn retain_keeps_the_columns_together() {
         let mut builder = ListingBuilder::new(dir());
-        for (at, name) in ["d", "a", "c", "b"].iter().enumerate() {
-            builder.push(name.as_bytes(), file(at as u64)).unwrap();
+        for (at, name) in (0u64..).zip(["d", "a", "c", "b"]) {
+            ok(builder.push(name.as_bytes(), file(at)));
         }
-        let mut listing = builder.finish().unwrap();
+        let mut listing = ok(builder.finish());
         listing.retain(|leaf, _| leaf.as_str() != "b");
         let got: Vec<_> = listing.iter().map(|(leaf, stamp)| (leaf.as_str(), stamp.size)).collect();
         assert_eq!(got, [("a", 1), ("c", 2), ("d", 0)]);

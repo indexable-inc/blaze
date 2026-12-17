@@ -7,6 +7,7 @@
 //! function only by a route stated before any selector runs (`choose_a64_route`, and
 //! `a64_covers` answering `Covers::No`), and the made record says which (`RecordTier`).
 
+use crate::test_support::{must_err_msg, must_ok_msg, must_some_msg};
 use blaze_lir::{
     Flags, Op, Ty, VerifiedFunc,
     builder::{AsmPiece, Builder, Full, Param, Variadic},
@@ -45,12 +46,10 @@ fn add(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     let y = b.param(Ty::I64);
     let sum = b.binary(Op::Add, Flags::NONE, x, y);
     b.ret(&[sum]);
-    b.finish_verified().expect("add LIR verifies")
+    must_ok_msg(b.finish_verified(), "add LIR verifies")
 }
 
-/// `fn(a: f64, b: f64) -> f64 { a.copysign(b) }`: a `fcopysign` (instruction 2), which neither
-/// `misel`'s subset nor `isel`'s takes, in a function the record path does not route to
-/// Reference (no `asm`, not naked).
+/// Two independent parameters keep the sign transfer live through the mid-end.
 fn copysign(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
@@ -61,7 +60,7 @@ fn copysign(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     let y = b.param(Ty::F64);
     let signed = b.binary(Op::Fcopysign, Flags::NONE, x, y);
     b.ret(&[signed]);
-    b.finish_verified().expect("copysign LIR verifies")
+    must_ok_msg(b.finish_verified(), "copysign LIR verifies")
 }
 
 /// `fn(a0..a11: i64) -> i64 { a0 }`: twelve integer arguments, past the C ABI's eight
@@ -78,7 +77,7 @@ fn wide(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
         let _unused = b.param(Ty::I64);
     }
     b.ret(&[first]);
-    b.finish_verified().expect("wide LIR verifies")
+    must_ok_msg(b.finish_verified(), "wide LIR verifies")
 }
 
 /// `fn() { asm!("nop") }`: inline `asm`, which neither `misel` nor `isel` selects.
@@ -91,7 +90,7 @@ fn with_asm(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     b.begin(entry);
     b.asm(asm_id, Ty::NONE, &[]);
     b.ret(&[]);
-    b.finish_verified().expect("asm LIR verifies")
+    must_ok_msg(b.finish_verified(), "asm LIR verifies")
 }
 
 fn emit(
@@ -122,9 +121,11 @@ fn planted_pass_failure_is_the_emit_error() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
     let opts = OptRecordAbiOpts::for_machine(MAC_ARM64);
-    emit(&func, opts, Plant::None, heap.alloc()).expect("control: nothing planted, the add emits");
-    let err = emit(&func, opts, Plant::PassFails(MidendPass::ScalarReplace), heap.alloc())
-        .expect_err("a failing scalar_replace must fail the emit");
+    must_ok_msg(emit(&func, opts, Plant::None, heap.alloc()), "control: nothing planted, the add emits");
+    let err = must_err_msg(
+        emit(&func, opts, Plant::PassFails(MidendPass::ScalarReplace), heap.alloc()),
+        "a failing scalar_replace must fail the emit",
+    );
     assert!(
         matches!(err, RecordEmitError::Emit(EmitError::Pass { pass: MidendPass::ScalarReplace, .. })),
         "expected EmitError::Pass naming scalar_replace, got {err:?}"
@@ -139,8 +140,10 @@ fn planted_verify_break_is_pass_broke_verify() {
     let func = add(heap.alloc());
     let opts = OptRecordAbiOpts::for_machine(MAC_ARM64);
     for pass in [MidendPass::ScalarReplace, MidendPass::OptOptimizeFixpoint] {
-        let err = emit(&func, opts, Plant::PassBreaksVerify(pass), heap.alloc())
-            .expect_err("an output that does not verify must fail the emit");
+        let err = must_err_msg(
+            emit(&func, opts, Plant::PassBreaksVerify(pass), heap.alloc()),
+            "an output that does not verify must fail the emit",
+        );
         assert!(
             matches!(err, RecordEmitError::Emit(EmitError::PassBrokeVerify { pass: p, .. }) if p == pass),
             "expected PassBrokeVerify naming {}, got {err:?}",
@@ -158,14 +161,18 @@ fn planted_selector_failure_is_the_error_and_the_other_selector_never_runs() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
     for opts in [OptRecordAbiOpts::for_machine(MAC_ARM64), OptRecordAbiOpts::for_machine_fast(MAC_ARM64)] {
-        let err = emit(&func, opts, Plant::SelectorFails(Selector::Misel), heap.alloc())
-            .expect_err("a failing misel must fail the emit, not hand the function to isel");
+        let err = must_err_msg(
+            emit(&func, opts, Plant::SelectorFails(Selector::Misel), heap.alloc()),
+            "a failing misel must fail the emit, not hand the function to isel",
+        );
         assert!(
             matches!(err, RecordEmitError::Emit(EmitError::Selector { selector: Selector::Misel, .. })),
             "expected EmitError::Selector naming misel, got {err:?}"
         );
-        emit(&func, opts, Plant::SelectorFails(Selector::Isel), heap.alloc())
-            .expect("isel was not chosen, so its planted failure must never be reached");
+        must_ok_msg(
+            emit(&func, opts, Plant::SelectorFails(Selector::Isel), heap.alloc()),
+            "isel was not chosen, so its planted failure must never be reached",
+        );
     }
 }
 
@@ -184,12 +191,16 @@ fn asm_routes_up_front_and_internal_fast_refusal_is_an_error() {
         "asm with the C ABI routes to Reference up front"
     );
     assert_eq!(choose_a64_route(view, true), None, "asm under InternalFast stays on the opt route");
-    emit(&func, OptRecordAbiOpts::for_machine(MAC_ARM64), Plant::None, heap.alloc())
-        .expect("C ABI: the Reference record form assembles the asm");
+    must_ok_msg(
+        emit(&func, OptRecordAbiOpts::for_machine(MAC_ARM64), Plant::None, heap.alloc()),
+        "C ABI: the Reference record form assembles the asm",
+    );
 
     let internal_fast = OptRecordAbiOpts { internal_fast: true, ..OptRecordAbiOpts::for_machine_fast(MAC_ARM64) };
-    let err = emit(&func, internal_fast, Plant::None, heap.alloc())
-        .expect_err("InternalFast asm must fail: misel cannot select it and nothing else may");
+    let err = must_err_msg(
+        emit(&func, internal_fast, Plant::None, heap.alloc()),
+        "InternalFast asm must fail: misel cannot select it and nothing else may",
+    );
     assert!(
         matches!(err, RecordEmitError::Emit(EmitError::Selector { selector: Selector::Misel, .. })),
         "expected EmitError::Selector naming misel, got {err:?}"
@@ -203,38 +214,62 @@ fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
     let heap = blaze_own::testing::heap();
     let func = add(heap.alloc());
     let run = |plant| optimize_opt_midend(func.verified(), None, MAC_ARM64, 3, true, None, plant, heap.alloc()).map(|_| ());
-    run(Plant::None).expect("control: nothing planted, the mid-end runs");
-    let err = run(Plant::PassFails(MidendPass::OptOptimizeFixpoint))
-        .map_err(super::MidendError::into_tier)
-        .expect_err("a failing opt_optimize_fixpoint must fail the tier");
+    must_ok_msg(run(Plant::None), "control: nothing planted, the mid-end runs");
+    let err = must_err_msg(
+        run(Plant::PassFails(MidendPass::OptOptimizeFixpoint))
+            .map_err(super::MidendError::into_tier),
+        "a failing opt_optimize_fixpoint must fail the tier",
+    );
     assert!(
         matches!(err, TierError::Pass { tier: TierName::Optimizer, pass: "opt_optimize_fixpoint", .. }),
         "expected TierError::Pass naming opt_optimize_fixpoint, got {err:?}"
     );
 }
 
-/// A function neither selector covers is `Covers::No` in `a64_covers`, asked BEFORE either
-/// selector runs, and goes to the Reference record form as the stated route
-/// `ReferenceRoute::NotCovered` naming `isel`'s refusal (`fcopysign`, instruction 2): a decision,
-/// not a failure caught. A failure planted on the `isel` run is never reached (no selector ran),
-/// so the route is not a reaction to a selector failing. Control: the plain add, with the same
-/// options, is made by the opt pipeline through `misel`. Removing the `Covers::No` arm from
-/// `try_emit_opt_a64_core` (or the `isel::check_subset` call from `a64_covers`) makes this fail.
 #[test]
-fn neither_selector_covers_routes_to_reference_naming_the_reason() {
+fn copysign_routes_through_misel() {
+    let heap = blaze_own::testing::heap();
+    let func = copysign(heap.alloc());
+    for opts in [OptRecordAbiOpts::for_machine_fast(MAC_ARM64), OptRecordAbiOpts::for_machine(MAC_ARM64)] {
+        let tier = must_ok_msg(made(&func, &NoNames, opts, Plant::None, heap.alloc()), "fcopysign emits");
+        assert_eq!(tier, RecordTier::Opt(SelectorChoice::Misel));
+    }
+}
+
+/// Reference encodes `isb sy` in `pass/target.rs`. The coverage check must choose that
+/// route before running the selector, so a failure planted on misel never fires.
+#[test]
+fn uncovered_barrier_routes_to_reference_naming_the_reason() {
     let heap = blaze_own::testing::heap();
     let opts = OptRecordAbiOpts::for_machine_fast(MAC_ARM64);
-    let control = made(&add(heap.alloc()), &NoNames, opts, Plant::None, heap.alloc()).expect("control: the add emits");
+    let control = must_ok_msg(
+        made(&add(heap.alloc()), &NoNames, opts, Plant::None, heap.alloc()),
+        "control: the add emits",
+    );
     assert_eq!(control, RecordTier::Opt(SelectorChoice::Misel), "control: misel covers the add");
-    let func = copysign(heap.alloc());
+    let mut b: Builder<_, Full> = Builder::new_in(64, heap.alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let barrier = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
+    let isb = b.intrinsic("llvm.aarch64.isb", barrier);
+    let sy = b.iconst(Ty::I32, 15);
+    b.target_intrinsic(isb, &[sy]);
+    b.ret(&[]);
+    let func = must_ok_msg(b.finish_verified(), "isb sy LIR verifies");
     for plant in [Plant::None, Plant::SelectorFails(Selector::Misel)] {
-        let tier = made(&func, &NoNames, opts, plant, heap.alloc()).expect("fcopysign goes to the Reference record form");
+        let tier = must_ok_msg(
+            made(&func, &NoNames, opts, plant, heap.alloc()),
+            "isb sy goes to the Reference record form",
+        );
         let RecordTier::Reference(route @ ReferenceRoute::NotCovered(NotCovered { inst, op, what, misel_refused })) = tier else {
             panic!("expected the NotCovered route ({plant:?}), got {tier:?}");
         };
-        assert_eq!((inst, op, what), (Some(2), Some(Op::Fcopysign), "fcopysign"), "misel's refusal, op named ({plant:?})");
+        assert_eq!((inst, op), (Some(1), Some(Op::TargetIntrinsic)), "misel's refusal, op named ({plant:?})");
+        assert_eq!(what, "unsupported target_intrinsic");
         assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Optimizer, .. }), "misel refused: {misel_refused:?}");
-        assert_eq!(route.reason(), "fcopysign", "the reason a build counts per function");
+        assert_eq!(route.reason(), what, "the reason a build counts per function");
     }
 }
 
@@ -256,7 +291,7 @@ fn calls_variadic(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     let int = b.iconst(Ty::I32, 7);
     let written = b.call(Flags::NONE, snprintf, snprintf_sig, &[buf, n, fmt, int, buf]);
     b.ret(&[written]);
-    b.finish_verified().expect("the variadic call verifies")
+    must_ok_msg(b.finish_verified(), "the variadic call verifies")
 }
 
 /// Every reference is the C function `snprintf`.
@@ -279,13 +314,18 @@ fn variadic_call_is_covered_by_misel_and_its_refusal_after_yes_is_an_error() {
     let heap = blaze_own::testing::heap();
     let func = calls_variadic(heap.alloc());
     for opts in [OptRecordAbiOpts::for_machine_fast(MAC_ARM64), OptRecordAbiOpts::for_machine(MAC_ARM64)] {
-        let tier = made(&func, &ByC, opts, Plant::None, heap.alloc()).expect("misel covers a C-variadic call");
+        let tier = must_ok_msg(
+            made(&func, &ByC, opts, Plant::None, heap.alloc()),
+            "misel covers a C-variadic call",
+        );
         assert!(
             matches!(tier, RecordTier::Opt(SelectorChoice::Misel)),
             "expected misel chosen for variadic call, got {tier:?}"
         );
-        let err = made(&func, &ByC, opts, Plant::SelectorFails(Selector::Misel), heap.alloc())
-            .expect_err("a failing misel after Covers::Yes must fail the emit");
+        let err = must_err_msg(
+            made(&func, &ByC, opts, Plant::SelectorFails(Selector::Misel), heap.alloc()),
+            "a failing misel after Covers::Yes must fail the emit",
+        );
         assert!(
             matches!(err, RecordEmitError::Emit(EmitError::Selector { selector: Selector::Misel, .. })),
             "expected EmitError::Selector naming misel, got {err:?}"
@@ -308,7 +348,7 @@ fn variadic_definition_is_not_covered_and_says_why() {
         b.begin(entry);
         let x = b.param(Ty::I64);
         b.ret(&[x]);
-        b.finish_verified().expect("the body verifies")
+        must_ok_msg(b.finish_verified(), "the body verifies")
     };
     let opts = MIseOpts {
         machine: MAC_ARM64,
@@ -438,40 +478,44 @@ fn pre_eliminates_partial_redundancy_in_opt_midend() {
     let res = b.binary(Op::Add, Flags::NONE, acc, m2);
     b.ret(&[res]);
 
-    let func = b.finish_verified().expect("PRE fixture verifies");
+    let func = must_ok_msg(b.finish_verified(), "PRE fixture verifies");
 
     // Causal proof: planting a PRE failure must fail with `MidendPass::EliminatePartialRedundancies`.
-    let err = optimize_opt_midend(
-        func.verified(),
-        None,
-        MAC_ARM64,
-        3,
-        true,
-        None,
-        Plant::PassFails(MidendPass::EliminatePartialRedundancies),
-        alloc,
-    )
-    .err()
-    .expect("PRE must be invoked for 5-block CFG in optimize_opt_midend");
+    let err = must_some_msg(
+        optimize_opt_midend(
+            func.verified(),
+            None,
+            MAC_ARM64,
+            3,
+            true,
+            None,
+            Plant::PassFails(MidendPass::EliminatePartialRedundancies),
+            alloc,
+        )
+        .err(),
+        "PRE must be invoked for 5-block CFG in optimize_opt_midend",
+    );
     assert!(
         matches!(err, super::MidendError::Pass { pass: MidendPass::EliminatePartialRedundancies, .. }),
         "expected MidendError::Pass naming EliminatePartialRedundancies, got {err:?}"
     );
 
-    let staged = optimize_opt_midend(func.verified(), None, MAC_ARM64, 3, true, None, Plant::None, alloc)
-        .expect("optimize_opt_midend succeeds on PRE fixture");
+    let staged = must_ok_msg(
+        optimize_opt_midend(func.verified(), None, MAC_ARM64, 3, true, None, Plant::None, alloc),
+        "optimize_opt_midend succeeds on PRE fixture",
+    );
     let opt_v = staged.view();
 
     // Locate the merge block (containing `Op::Add`): PRE must have eliminated `Op::Mul` from it.
     let mut add_block = None;
     for blk in 0..opt_v.blocks() {
-        let range = opt_v.block(Block(u32::try_from(blk).expect("block fits u32")));
+        let range = opt_v.block(Block(must_ok_msg(u32::try_from(blk), "block fits u32")));
         if range.clone().any(|i| opt_v.op(i) == Op::Add) {
             add_block = Some(range);
             break;
         }
     }
-    let merge_range = add_block.expect("optimized IR retains merge block with Op::Add");
+    let merge_range = must_some_msg(add_block, "optimized IR retains merge block with Op::Add");
     let mul_in_merge = merge_range.filter(|&i| opt_v.op(i) == Op::Mul).count();
     assert_eq!(mul_in_merge, 0, "PRE must eliminate redundant Op::Mul from merge block");
 
@@ -479,8 +523,8 @@ fn pre_eliminates_partial_redundancy_in_opt_midend() {
     for c1 in [0u128, 1] {
         for c2 in [0u128, 1] {
             let args = [Val::Int(c1), Val::Int(c2), Val::Int(17), Val::Int(23)];
-            let before = eval::run_in(func.view(), &args, 10_000, alloc).expect("orig eval");
-            let after = eval::run_in(opt_v, &args, 10_000, alloc).expect("opt eval");
+            let before = must_ok_msg(eval::run_in(func.view(), &args, 10_000, alloc), "orig eval");
+            let after = must_ok_msg(eval::run_in(opt_v, &args, 10_000, alloc), "opt eval");
             assert_eq!(after, before, "PRE changed semantics for c1={c1}, c2={c2}");
         }
     }
@@ -522,13 +566,13 @@ fn pre_skips_functions_over_256_blocks() {
     let y = b.param(Ty::I64);
     let mut cases: OwnVec<(u128, (Block, &[Value])), _> = OwnVec::with_capacity_in(NUM_ARMS, alloc);
     for (k, &arm) in arms.iter().enumerate() {
-        cases.push((u128::try_from(k).expect("k fits u128"), (arm, &[])));
+        cases.push((must_ok_msg(u128::try_from(k), "k fits u128"), (arm, &[])));
     }
     b.switch(x, (default_blk, &[]), cases.as_slice());
 
     for (k, &arm) in arms.iter().enumerate() {
         b.begin(arm);
-        let ck = b.iconst(Ty::I64, u128::try_from(k + 1).expect("k+1 fits u128"));
+        let ck = b.iconst(Ty::I64, must_ok_msg(u128::try_from(k + 1), "k+1 fits u128"));
         let sum = b.binary(Op::Add, Flags::NONE, y, ck);
         b.ret(&[sum]);
     }
@@ -536,33 +580,37 @@ fn pre_skips_functions_over_256_blocks() {
     b.begin(default_blk);
     b.ret(&[y]);
 
-    let func = b.finish_verified().expect("262-block switch verifies");
+    let func = must_ok_msg(b.finish_verified(), "262-block switch verifies");
     assert!(func.view().blocks() > 256, "fixture must exceed 256 blocks");
 
     // 1. Direct PRE call returns unchanged with default (zero) stats immediately.
     let (_unchanged, stats) =
-        eliminate_partial_redundancies_with_opts(func.view(), PreOpts::default(), alloc)
-            .expect("direct PRE over >256 blocks returns Ok");
+        must_ok_msg(
+            eliminate_partial_redundancies_with_opts(func.view(), PreOpts::default(), alloc),
+            "direct PRE over >256 blocks returns Ok",
+        );
     assert_eq!(stats, PreStats::default(), "PRE must immediately skip >256-block functions");
 
     // 2. Causal proof in `optimize_opt_midend`: planted PRE failure must never be reached.
-    let staged = optimize_opt_midend(
-        func.verified(),
-        None,
-        MAC_ARM64,
-        2,
-        false,
-        None,
-        Plant::PassFails(MidendPass::EliminatePartialRedundancies),
-        alloc,
-    )
-    .expect("optimize_opt_midend must skip PRE for >256-block functions");
+    let staged = must_ok_msg(
+        optimize_opt_midend(
+            func.verified(),
+            None,
+            MAC_ARM64,
+            2,
+            false,
+            None,
+            Plant::PassFails(MidendPass::EliminatePartialRedundancies),
+            alloc,
+        ),
+        "optimize_opt_midend must skip PRE for >256-block functions",
+    );
     assert!(staged.view().blocks() > 256);
 
     for &(xv, yv) in &[(0u128, 10u128), (127, 42), (999, 55)] {
         let args = [Val::Int(xv), Val::Int(yv)];
-        let before = eval::run_in(func.view(), &args, 10_000, alloc).expect("orig eval");
-        let after = eval::run_in(staged.view(), &args, 10_000, alloc).expect("opt eval");
+        let before = must_ok_msg(eval::run_in(func.view(), &args, 10_000, alloc), "orig eval");
+        let after = must_ok_msg(eval::run_in(staged.view(), &args, 10_000, alloc), "opt eval");
         assert_eq!(after, before);
     }
 }
@@ -621,87 +669,97 @@ fn hot_superopt_exercises_co_optimize_regions() {
     b.begin(exit);
     b.ret(&[acc]);
 
-    let loop_fn = b.finish_verified().expect("filtered loop verifies");
+    let loop_fn = must_ok_msg(b.finish_verified(), "filtered loop verifies");
 
     // 1. Cold mode (`superopt = None`) skips `CoOptimizeRegions` completely.
-    optimize_opt_midend(
-        loop_fn.verified(),
-        None,
-        MAC_ARM64,
-        3,
-        true,
-        None,
-        Plant::PassFails(MidendPass::CoOptimizeRegions),
-        alloc,
-    )
-    .expect("cold mode (superopt = None) must not invoke CoOptimizeRegions");
+    must_ok_msg(
+        optimize_opt_midend(
+            loop_fn.verified(),
+            None,
+            MAC_ARM64,
+            3,
+            true,
+            None,
+            Plant::PassFails(MidendPass::CoOptimizeRegions),
+            alloc,
+        ),
+        "cold mode (superopt = None) must not invoke CoOptimizeRegions",
+    );
 
     // 2. Loop-free function in hot `superopt` mode skips `CoOptimizeRegions` completely.
     let straight = add(alloc);
-    optimize_opt_midend(
-        straight.verified(),
-        None,
-        MAC_ARM64,
-        3,
-        true,
-        Some(SuperoptOpts::apple_silicon()),
-        Plant::PassFails(MidendPass::CoOptimizeRegions),
-        alloc,
-    )
-    .expect("loop-free function must not invoke CoOptimizeRegions even with superopt");
+    must_ok_msg(
+        optimize_opt_midend(
+            straight.verified(),
+            None,
+            MAC_ARM64,
+            3,
+            true,
+            Some(SuperoptOpts::apple_silicon()),
+            Plant::PassFails(MidendPass::CoOptimizeRegions),
+            alloc,
+        ),
+        "loop-free function must not invoke CoOptimizeRegions even with superopt",
+    );
 
     // 3. Hot `superopt` mode on loop-bearing function invokes `CoOptimizeRegions`.
-    let fail_err = optimize_opt_midend(
-        loop_fn.verified(),
-        None,
-        MAC_ARM64,
-        3,
-        true,
-        Some(SuperoptOpts::apple_silicon()),
-        Plant::PassFails(MidendPass::CoOptimizeRegions),
-        alloc,
-    )
-    .err()
-    .expect("hot superopt mode must invoke CoOptimizeRegions on bounded loop");
+    let fail_err = must_some_msg(
+        optimize_opt_midend(
+            loop_fn.verified(),
+            None,
+            MAC_ARM64,
+            3,
+            true,
+            Some(SuperoptOpts::apple_silicon()),
+            Plant::PassFails(MidendPass::CoOptimizeRegions),
+            alloc,
+        )
+        .err(),
+        "hot superopt mode must invoke CoOptimizeRegions on bounded loop",
+    );
     assert!(
         matches!(fail_err, super::MidendError::Pass { pass: MidendPass::CoOptimizeRegions, .. }),
         "expected MidendError::Pass naming CoOptimizeRegions, got {fail_err:?}"
     );
 
-    let verify_err = optimize_opt_midend(
-        loop_fn.verified(),
-        None,
-        MAC_ARM64,
-        3,
-        true,
-        Some(SuperoptOpts::apple_silicon()),
-        Plant::PassBreaksVerify(MidendPass::CoOptimizeRegions),
-        alloc,
-    )
-    .err()
-    .expect("broken CoOptimizeRegions output must fail verification");
+    let verify_err = must_some_msg(
+        optimize_opt_midend(
+            loop_fn.verified(),
+            None,
+            MAC_ARM64,
+            3,
+            true,
+            Some(SuperoptOpts::apple_silicon()),
+            Plant::PassBreaksVerify(MidendPass::CoOptimizeRegions),
+            alloc,
+        )
+        .err(),
+        "broken CoOptimizeRegions output must fail verification",
+    );
     assert!(
         matches!(verify_err, super::MidendError::BrokeVerify { pass: MidendPass::CoOptimizeRegions, .. }),
         "expected MidendError::BrokeVerify naming CoOptimizeRegions, got {verify_err:?}"
     );
 
     // 4. Unplanted hot `superopt` run succeeds and preserves bit-exact `eval` equivalence.
-    let staged = optimize_opt_midend(
-        loop_fn.verified(),
-        None,
-        MAC_ARM64,
-        3,
-        true,
-        Some(SuperoptOpts::apple_silicon()),
-        Plant::None,
-        alloc,
-    )
-    .expect("hot superopt midend with CoOptimizeRegions succeeds");
+    let staged = must_ok_msg(
+        optimize_opt_midend(
+            loop_fn.verified(),
+            None,
+            MAC_ARM64,
+            3,
+            true,
+            Some(SuperoptOpts::apple_silicon()),
+            Plant::None,
+            alloc,
+        ),
+        "hot superopt midend with CoOptimizeRegions succeeds",
+    );
 
     for &(nv, tv) in &[(0u128, 0u128), (1, 0), (5, 2), (17, 7), (35, 10)] {
         let args = [Val::Int(nv), Val::Int(tv)];
-        let before = eval::run_in(loop_fn.view(), &args, 50_000, alloc).expect("orig eval");
-        let after = eval::run_in(staged.view(), &args, 50_000, alloc).expect("opt eval");
+        let before = must_ok_msg(eval::run_in(loop_fn.view(), &args, 50_000, alloc), "orig eval");
+        let after = must_ok_msg(eval::run_in(staged.view(), &args, 50_000, alloc), "opt eval");
         assert_eq!(after, before, "CoOptimizeRegions changed semantics at n={nv}, thresh={tv}");
     }
 }

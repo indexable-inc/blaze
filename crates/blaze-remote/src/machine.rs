@@ -368,7 +368,7 @@ impl fmt::Display for RemoteCacheError {
 enum State {
     Init,
     HeadChecking,
-    Downloading,
+    Downloading { advertised: u64 },
     CommittingLocal { bytes_len: u64 },
     Uploading { bytes_len: u64 },
 }
@@ -392,6 +392,7 @@ impl RemoteCacheMachine<NoPlant> {
 
 impl<P: Planted<RemoteMachinePlant>> RemoteCacheMachine<P> {
     /// Creates a [`RemoteCacheMachine`] carrying a planted-bug seam for DST controls.
+    #[cfg(test)]
     #[inline]
     pub const fn with_plant(spec: RemoteCacheSpec, plant: P) -> Self {
         Self { spec, state: State::Init, plant }
@@ -430,7 +431,7 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
                 }
             }
             State::HeadChecking
-            | State::Downloading
+            | State::Downloading { .. }
             | State::CommittingLocal { .. }
             | State::Uploading { .. } => Turn::Fail(RemoteCacheError::UnexpectedState(
                 "RemoteCacheMachine::start called on non-Init state",
@@ -483,16 +484,23 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
                             max_bytes,
                             timeout_ns: spec.timeout_ns,
                         },
-                        next: Self { spec, state: State::Downloading, plant },
+                        next: Self { spec, state: State::Downloading { advertised: bytes_len }, plant },
                     }
                 }
-                RemoteCacheOp::Push { .. } => Turn::Done(RemoteCacheOutcome::AlreadyPresent),
+                RemoteCacheOp::Push { bytes_len: expected, .. } => {
+                    if expected != bytes_len {
+                        return Turn::Fail(RemoteCacheError::UnexpectedState(
+                            "existing remote object length differs from upload",
+                        ));
+                    }
+                    Turn::Done(RemoteCacheOutcome::AlreadyPresent)
+                }
             },
-            (State::Downloading, RemoteCacheAnswer::DownloadBundle(DownloadBundleAnswer::Err(err))) => {
+            (State::Downloading { .. }, RemoteCacheAnswer::DownloadBundle(DownloadBundleAnswer::Err(err))) => {
                 Turn::Fail(RemoteCacheError::Transport(err))
             }
             (
-                State::Downloading,
+                State::Downloading { advertised },
                 RemoteCacheAnswer::DownloadBundle(DownloadBundleAnswer::Ok {
                     namespace_hash,
                     bytes,
@@ -518,6 +526,11 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
                         actual: bytes_len,
                         max: max_bytes,
                     });
+                }
+                if bytes_len != advertised {
+                    return Turn::Fail(RemoteCacheError::UnexpectedState(
+                        "download length differs from remote head",
+                    ));
                 }
                 let actual = blaze_ids::b3::hash(raw);
                 if !plant.has(RemoteMachinePlant::AcceptUnverifiedBundle)
@@ -550,7 +563,14 @@ impl<P: Planted<RemoteMachinePlant>> Machine<()> for RemoteCacheMachine<P> {
             (State::Uploading { .. }, RemoteCacheAnswer::UploadBundle(Err(err))) => {
                 Turn::Fail(RemoteCacheError::Transport(err))
             }
-            _ => Turn::Fail(RemoteCacheError::UnexpectedState(
+            (State::Init | State::Downloading { .. } | State::CommittingLocal { .. } | State::Uploading { .. },
+                RemoteCacheAnswer::HeadCheck(_))
+            | (State::Init | State::HeadChecking | State::CommittingLocal { .. } | State::Uploading { .. },
+                RemoteCacheAnswer::DownloadBundle(_))
+            | (State::Init | State::HeadChecking | State::Downloading { .. } | State::Uploading { .. },
+                RemoteCacheAnswer::CommitLocal(_))
+            | (State::Init | State::HeadChecking | State::Downloading { .. } | State::CommittingLocal { .. },
+                RemoteCacheAnswer::UploadBundle(_)) => Turn::Fail(RemoteCacheError::UnexpectedState(
                 "RemoteCacheAnswer did not match active waiting state",
             )),
         }
@@ -735,7 +755,7 @@ mod tests {
             auth_token_hash: AUTH_TOKEN_HASH,
             op: RemoteCacheOp::Push {
                 content_hash: blaze_ids::b3::hash(VALID_BUNDLE),
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             },
             timeout_ns: 15_000_000_000,
         }
@@ -754,7 +774,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             })),
         );
         inner.expect_answer(
@@ -775,7 +795,7 @@ mod tests {
                 namespace_hash: ORG_NS,
                 key: KEY,
                 content_hash: expected_hash,
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::CommitLocal(Ok(()))),
         );
@@ -784,7 +804,7 @@ mod tests {
         let mut recorder = RecordHandler::new(&mut inner);
         let live_res =
             drive(&mut recorder, &mut (), RemoteCacheMachine::new(spec), DriveOpts { max_steps: 8 });
-        assert_eq!(live_res, Ok(RemoteCacheOutcome::Pulled { bytes_len: VALID_BUNDLE.len() as u64 }));
+        assert_eq!(live_res, Ok(RemoteCacheOutcome::Pulled { bytes_len: crate::wide(VALID_BUNDLE.len()) }));
         assert_eq!(recorder.entries().len(), 3);
         assert!(matches!(
             recorder.entries().get(0),
@@ -802,7 +822,7 @@ mod tests {
             drive(&mut replay, &mut (), RemoteCacheMachine::new(spec), DriveOpts { max_steps: 8 });
         assert_eq!(
             replay_res,
-            Ok(RemoteCacheOutcome::Pulled { bytes_len: VALID_BUNDLE.len() as u64 })
+            Ok(RemoteCacheOutcome::Pulled { bytes_len: crate::wide(VALID_BUNDLE.len()) })
         );
         assert_eq!(replay.finish(), Ok(()));
     }
@@ -842,7 +862,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: CORRUPT_BUNDLE.len() as u64,
+                bytes_len: crate::wide(CORRUPT_BUNDLE.len()),
             })),
         );
         script.expect_answer(
@@ -885,7 +905,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: CORRUPT_BUNDLE.len() as u64,
+                bytes_len: crate::wide(CORRUPT_BUNDLE.len()),
             })),
         );
         planted_script.expect_answer(
@@ -916,7 +936,7 @@ mod tests {
                     namespace_hash: ORG_NS,
                     key: KEY,
                     content_hash: corrupt_hash,
-                    bytes_len: CORRUPT_BUNDLE.len() as u64,
+                    bytes_len: crate::wide(CORRUPT_BUNDLE.len()),
                 },
             }))
         );
@@ -969,7 +989,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             })),
         );
         rx_script.expect_answer(
@@ -998,6 +1018,23 @@ mod tests {
     }
 
     #[test]
+    fn remote_cache_push_refuses_inconsistent_existing_length() {
+        let spec = push_spec();
+        let mut script: Script<RemoteCacheReq, ScriptRemoteAnswer> = Script::new();
+        script.expect_answer(
+            RemoteCacheReq::HeadCheck {
+                namespace_hash: ORG_NS,
+                key: KEY,
+                auth_token_hash: AUTH_TOKEN_HASH,
+            },
+            ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found { bytes_len: 0 })),
+        );
+        let result = drive(&mut script, &mut (), RemoteCacheMachine::new(spec), DriveOpts { max_steps: 8 });
+        assert!(matches!(result, Err(DriveError::Machine(RemoteCacheError::UnexpectedState(_)))));
+        assert_eq!(script.finish(), Ok(()));
+    }
+
+    #[test]
     fn remote_cache_push_deduplicates_when_found_and_uploads_once_when_absent() {
         let spec = push_spec();
         let content_hash = blaze_ids::b3::hash(VALID_BUNDLE);
@@ -1012,7 +1049,7 @@ mod tests {
                 auth_token_hash: AUTH_TOKEN_HASH,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::HeadCheck(HeadCheckAnswer::Found {
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
             })),
         );
         let dedup_res = drive(
@@ -1041,7 +1078,7 @@ mod tests {
                 key: KEY,
                 auth_token_hash: AUTH_TOKEN_HASH,
                 content_hash,
-                bytes_len: VALID_BUNDLE.len() as u64,
+                bytes_len: crate::wide(VALID_BUNDLE.len()),
                 timeout_ns: spec.timeout_ns,
             },
             ScriptRemoteAnswer(RemoteCacheAnswer::UploadBundle(Ok(()))),
@@ -1054,7 +1091,7 @@ mod tests {
         );
         assert_eq!(
             upload_res,
-            Ok(RemoteCacheOutcome::Pushed { bytes_len: VALID_BUNDLE.len() as u64 })
+            Ok(RemoteCacheOutcome::Pushed { bytes_len: crate::wide(VALID_BUNDLE.len()) })
         );
         assert_eq!(upload_script.finish(), Ok(()));
     }

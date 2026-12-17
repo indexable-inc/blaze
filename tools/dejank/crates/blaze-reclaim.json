@@ -1,0 +1,120 @@
+{
+  "crate": "blaze-reclaim",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3890,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P0",
+      "summary": "Close forged-pointer/double-release park API soundness holes, TLS teardown UAF/reentrancy bugs, and wrapping epoch reuse",
+      "mechanism": "Marked park/unpark/end_parked unsafe (no external callers) to close forged-pointer and double-release soundness holes; retained Guard slot across TLS teardown; avoided holding TLS borrows across pinned callbacks; checked nesting depth and prevented wrapping epoch reuse.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H74",
+      "severity": "P2",
+      "summary": "Full internal + cross-crate epoch audit and regression test coverage for cross-thread park/resume, destructor unwind during Limbo::collect, and isolated overflow-slot scanning",
+      "mechanism": "Audited all 6 files (1,185 LOC) of blaze-reclaim and every consumer seam across blaze-mem, blaze-hash[shared], and blaze-std; added regression tests for cross-thread park/resume epoch preservation, destructor panic recovery with MinSync restoration and zero double-drop, and isolated overflow-slot epoch pinning (using Arc::clone per workspace clippy rules).",
+      "files": [
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H135",
+      "severity": "P1",
+      "summary": "Miri-grade line-by-line unsafe audit across all 4 files (27 -> 19 unsafe sites, -8 net eliminated)",
+      "mechanism": "Eliminated 8 unnecessary unsafe sites and hardened 3 sites across lib.rs, model.rs, and tests.rs: retained shared Arc ownership across retirement and unwinding in model.rs/tests.rs; added unwind-safe reader stop guard and deterministic reader-ready startup synchronization in tests.rs; tightened 11 SAFETY proofs.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/model.rs",
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H186",
+      "severity": "P1",
+      "summary": "Exhaustive Stage-0 and panic-free production sweep in lib.rs",
+      "mechanism": "Removed 3 avoidable panic sites and hardened diagnostic counter overflow in crates/blaze-reclaim/src/lib.rs while preserving safety-critical guard-depth exhaustion and busy-thread unpark contracts, public signatures, and #4019 Miri/UB hardenings.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H369",
+      "severity": "P2",
+      "summary": "Preserve the provenance of parked slots and remove pointer casts.",
+      "mechanism": "Expose the slot address when parking and recover the pointer with exposed provenance on resume or teardown. Use addresses for alignment assertions. Source counts including tests cover eligible internal legacy containers 0→0, numeric and pointer as casts 7→0, macro_rules! definitions 0→0, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 0→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/model.rs"
+      ]
+    },
+    {
+      "lane": "H409",
+      "severity": "P2",
+      "summary": "Audit reclamation signatures, casts and error handling.",
+      "mechanism": "No source changes were needed. Passed keeps its retirement vector private. No legacy vector or frame container crosses a public signature. Source counts including tests cover eligible internal legacy containers 0→0, numeric and pointer as casts 0→0, macro_rules! definitions 0→0, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 0→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": []
+    },
+    {
+      "lane": "H437",
+      "severity": "P2",
+      "summary": "Handle guard depth overflow and retirement extraction explicitly.",
+      "mechanism": "Production expect calls 2→0, model helper expect calls 1→0. Preserve the overflow panic and move passed values into preallocated storage before removing empty entries. RegionVec 0→0, macro_rules! 0→0, as casts 0→0.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/model.rs"
+      ]
+    },
+    {
+      "lane": "H484",
+      "severity": "P1",
+      "summary": "Allow a late TLS destructor to enter a task after LOCAL teardown without aborting.",
+      "mechanism": "Prefer an outstanding late task over resurrected TLS. Model active tasks by execution and thread through simultaneous key destruction. Diagnostic scan counts end with the modeled counter. Teardown regressions cover nesting, deferred collection, park/resume and release.",
+      "files": [
+        "crates/blaze-reclaim/src/sync.rs",
+        "crates/blaze-reclaim/src/model.rs",
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Process-wide shared epoch/registration domain can retain retired objects during long-lived executor pins and relies on hosted std TLS/statics",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs"
+      ],
+      "blocked_by": "Requires domain-isolation and no_std host-adapter architecture decision across blaze-reclaim, blaze-mem, blaze-hash[shared], and blaze-std executor."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Focused task-boundary epoch memory reclamation crate with optional blaze-check model checking; zero open P0/P1 soundness defects after H17 (#3890), H57 (#3911), and Wave-3 cross-crate audit (H74). Architectural follow-up tracked as P2 for per-domain isolation and no_std separation."
+  },
+  "conclusions": [
+    "O(N^2) limbo list scan was eliminated in #3838.",
+    "park/unpark/end_parked safety contract, Guard TLS-teardown retention, reentrancy-safe pinned callbacks, nesting-depth checks, and non-wrapping epoch reuse are enforced (#3890).",
+    "Epoch protocol ordering is internally consistent: Acquire CAS slot claim, AcqRel CAS overflow-block link, Acquire epoch load + Release pin publish + SeqCst fence on reader entry, SeqCst fence + checked RMW on grace start, SeqCst fence + scan, Release leave, and SeqCst horizon capture (H74).",
+    "Epoch ABA is prevented by checked saturation at u64::MAX (strict comparison holds exhausted graces safely rather than wrapping through OUT); overflow blocks preserve stable slot addresses (H74).",
+    "Nested pins preserve original epoch, Guard is !Send, TLS teardown transfers active depth to slot.parked safely, hold uses ManuallyDrop to avoid reader-visible destruction on retirement OOM, and MinSync restores cached min-grace on unwind (H74).",
+    "Miri-grade unsafe audit (H135): 27 unsafe sites audited across 4 files, 8 net eliminated (27 -> 19), retirement/unwind ownership hardened in model.rs and tests.rs.",
+    "Stage-0 and panic-free sweep (H186): lib.rs hardened (0 Stage-0 traps, 0 finite-enum wildcards, 3 panic sites removed, diagnostic counter overflow hardened); zero open P0/P1 defects.",
+    "H224 static ARM64 review found no ordering or Stage-0 defect. Slot reuse and overflow links synchronize via release/acquire. Pin and scan fences cover store-load reordering. Relaxed parked depth relies on the synchronized handoff contract or same-thread TLS teardown. Horizon bounds, strict grace comparisons and MinSync preserve retirement safety.",
+    "H254 static audit found no #4086 source changes or broken callers. All requested Stage-0 patterns clear. Reviewed pin/scan fences, release/acquire slot reuse, checked epoch increments and grace bounds. No new ordering issue or D180/libSystem change. Hosted TLS constraint remains.",
+    "H269 static audit. Replaced pointer provenance APIs with Stage-0 casts. Limbo::retire_with reserves storage before unlinking and starts grace afterward. collect_passed reserves before removal and compacts survivors in order. Collection restores minimum grace on destructor unwind. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
+    "H313 static six-rule audit. Limbo::collect_passed uses retain_mut and moves passed values into preallocated storage without indexing, retaining the ownership check. Survivor order, minimum grace and deferred destruction are preserved. Kept the guard-depth check to prevent premature reclamation and the busy-thread unpark panic to protect the active task after releasing the rejected park word. Park words use pointer-width casts. No narrowing casts, finite-enum wildcards or listed Stage-0 traps remain. Zero production #[allow( attributes remain. No compilation or tests run.",
+    "H437 static audit of all four source files found no remaining listed blaze-2026.11 blockers. Production expect calls 2→0, RegionVec 0→0, macro_rules! 0→0, as casts 0→0. Remaining unwrap and expect calls are inside tests. No build, lint execution or tests run.",
+    "H484 static audit. No #4316 regression found. Reviewed slot publication, epoch ordering, retirement allocation failures and destructor unwind. Fixed pre-existing TLS re-entry without changing fences or edition readiness. Compilation and tests unchecked in Horde mode.",
+    "H523 LLM-first whole-port: glob imports 2->0, unwrap/expect 19->0 (prod & tests), zero numeric as casts/allows/finite-enum wildcards. Static review only; no builds or tests run.",
+    "H557 Audited legacy owners, guard use and Stage 0 hygiene. No source changes needed. Static review only."
+  ]
+}

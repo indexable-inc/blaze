@@ -286,7 +286,7 @@ impl Decls {
             // declaration names the arguments after `Self` and their slots; `Self` is put in here.
             let trait_col = i.trait_ref.as_ref().map(|(t, args, slots)| {
                 let own = match self.trait_lifetimes(*t) {
-                    Count::Known(n) => n as usize,
+                    Count::Known(n) => crate::index32(n),
                     Count::NotKnown => panic!("{:?}'s trait {t:?} is not declared (`Decls::trait_`)", i.item),
                 };
                 let mut all: vec::Vec<PTy> = vec::Vec::new();
@@ -294,9 +294,10 @@ impl Decls {
                 all.extend(args.iter().map(|&x| import(from, x, into)));
                 let all = into.intern_list(&all).unwrap_or_else(|e| panic!("{:?}'s trait arguments: {e:?}", i.item));
                 let tr = into.intern(PNode::ExTrait(*t, all)).unwrap_or_else(|e| panic!("{:?}'s trait reference: {e:?}", i.item));
-                let Some((theirs, rest)) = slots.split_at_checked(own) else {
+                if own > slots.len() {
                     panic!("{:?}'s trait column {slots:?} is shorter than the trait's {own} lifetimes", i.item)
-                };
+                }
+                let (theirs, rest) = slots.split_at(own);
                 let mut col: vec::Vec<Region> = theirs.to_vec();
                 col.extend_from_slice(&i.self_slots);
                 col.extend_from_slice(rest);
@@ -366,7 +367,7 @@ impl Decls {
     }
 
     fn col(&self, into: &PortableTys<'_>, ty: PTy, slots: &[Region], item: ItemKey) -> RegionCol<Alloc<'static>> {
-        RegionCol::lay(into.view(), ty, self, slots, alloc()).unwrap_or_else(|e| panic!("{item:?}'s column {slots:?} does not fit its type: {e:?}"))
+        RegionCol::lay(&into.view(), ty, self, slots, alloc()).unwrap_or_else(|e| panic!("{item:?}'s column {slots:?} does not fit its type: {e:?}"))
     }
 }
 
@@ -573,6 +574,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn is_future_trait(&self, trait_: ItemKey) -> bool {
         self.base.is_future_trait(trait_)
     }
+    fn is_pin_adt(&self, adt: ItemKey) -> bool {
+        self.base.is_pin_adt(adt)
+    }
     fn is_into_future_trait(&self, trait_: ItemKey) -> bool {
         self.base.is_into_future_trait(trait_)
     }
@@ -705,15 +709,15 @@ pub(crate) fn lower<F: LowerFacts>(fx: &Fx, view: &BodyView<'_>, c: &mut Checked
     let with = WithRegions { base: facts, regions: &regions };
     let lowered = crate::lower::lower_planted(view, c, &with, plant, alloc())?;
     let mut flow = String::new();
-    lowered.flow.print(&mut flow).expect("print");
-    let rec = check(&lowered.flow, alloc()).expect("bounded");
+    crate::must_ok(lowered.flow.print(&mut flow), "print");
+    let rec = crate::must_ok(check(&lowered.flow, alloc()), "bounded");
     // STRICT RELATIONS REFUSE ONLY ON A FINDING (`Lowered::coarse`), as blaze-ladder's
     // borrows.rs applies it: a region finding (any borrow finding; a move reads no region)
     // under a stricter relation refuses the body by that relation's name.
-    if let Some(coarse) = lowered.coarse
-        && !rec.borrows.is_empty()
-    {
-        return Err(coarse);
+    if let Some(coarse) = lowered.coarse {
+        if !rec.borrows.is_empty() {
+            return Err(coarse);
+        }
     }
     let mut lines = vec::Vec::new();
     for m in rec.moves.iter() {
@@ -740,7 +744,7 @@ pub(crate) fn findings<F: LowerFacts>(fx: &Fx, b: &Bb, owner: ItemKey, root: Exp
 mod checks {
     use blaze_typeck::Mutbl;
 
-    use super::*;
+    use super::{Decls, FnHead, Fx, P0, P1, PNode, PortableTys, RegionFacts, RegionsUnread, UnreadWhy, alloc, vec};
 
     /// `fn pick<'a, 'b>(x: &'a S, y: &'b S) -> &'a S`: its column is laid in the CHECKED table
     /// and reads back as declared, the root's children over the record's own `&S`; its
@@ -760,11 +764,13 @@ mod checks {
         // A node of the record's own before the import: the two tables' numberings differ.
         let _ = into.intern(PNode::Bool);
         let regions = decls.lay(fx.t.view(), &mut into);
-        let sig = regions.sig(pick).expect("laid");
+        let sig = crate::must_ok(regions.sig(pick), "laid");
         assert_eq!(sig.col.as_slice(), &[P0, P1, P0]);
         assert_eq!((sig.params.count(), sig.params.is_late(0).ok(), sig.params.is_late(1).ok()), (2, Some(true), Some(true)));
-        let PNode::FnPtr(l, _) = into.view().node(sig.col.ty()).expect("in the record's table") else { panic!("not a signature") };
-        let kids = into.view().list(l).expect("a list");
+        let PNode::FnPtr(l, _) = crate::must_ok(into.view().node(sig.col.ty()), "in the record's table") else {
+            panic!("not a signature");
+        };
+        let kids = crate::must_ok(into.view().list(l), "a list");
         assert!(matches!(into.view().node(kids[0]), Ok(PNode::Ref(Mutbl::Not, _))), "{kids:?}");
         // An item with no declared head: `NoHead`, never a guess.
         assert_eq!(regions.sig(s).map(|r| r.col.len()), Err(RegionsUnread { item: s, why: UnreadWhy::NoHead }));

@@ -104,73 +104,141 @@ pub enum SimdOp {
     Scatter,
 }
 
-/// The `simd_*` rows, sorted by name; each meaning the first sentence of the declaration's doc
-/// comment in the pinned `library/core/src/intrinsics/simd/mod.rs`.
+impl SimdOp {
+    /// The exhaustive reverse lookup also supplies the rows of [`TABLE`].
+    pub(super) const fn entry(self) -> &'static Entry {
+        match self {
+            Self::Add => &const { e("simd_add", Which::Simd(SimdOp::Add), "Adds two simd vectors elementwise.", "per lane: `add` (wrapping) or `fadd`") },
+            Self::And => &const { e("simd_and", Which::Simd(SimdOp::And), "\"And\"s vectors elementwise.", "per lane: `and`") },
+            Self::As => &const { e("simd_as", Which::Simd(SimdOp::As), "Numerically casts a vector, elementwise.", "one vector `sext`/`zext`/`trunc`/`fpext`/`fptrunc`/`sitofp`/`uitofp`/`fptosi`/`fptoui` (saturating)") },
+            Self::Bitmask => &const { e("simd_bitmask", Which::Simd(SimdOp::Bitmask), "Truncates an integer vector to a bitmask.", "`icmp ne 0`, then one `bitmask` (lane 0 lowest)") },
+            Self::Bitreverse => &const { e("simd_bitreverse", Which::Simd(SimdOp::Bitreverse), "Reverses bits of each element.", "one vector `bitrev`") },
+            Self::Bswap => &const { e("simd_bswap", Which::Simd(SimdOp::Bswap), "Swaps bytes of each element.", "one vector `bswap`") },
+            Self::Cast => &const { e("simd_cast", Which::Simd(SimdOp::Cast), "Numerically casts a vector, elementwise.", "one vector conversion; float to integer `in_range` (as `to_int_unchecked`)") },
+            Self::Ceil => &const { e("simd_ceil", Which::Simd(SimdOp::Ceil), "Rounds up each element to the next highest integer-valued float.", "one vector `ceil`") },
+            Self::Ctlz => &const { e("simd_ctlz", Which::Simd(SimdOp::Ctlz), "Counts the leading zeros of each element.", "one vector `clz`") },
+            Self::Ctpop => &const { e("simd_ctpop", Which::Simd(SimdOp::Ctpop), "Counts the number of ones in each element.", "one vector `popcnt`") },
+            Self::Cttz => &const { e("simd_cttz", Which::Simd(SimdOp::Cttz), "Counts the trailing zeros of each element.", "one vector `ctz`") },
+            Self::Div => &const { e("simd_div", Which::Simd(SimdOp::Div), "Divides `lhs` by `rhs` elementwise.", "one vector `udiv`/`sdiv` (`nonzero`, signed `nsw`) or `fdiv`") },
+            Self::Eq => &const { e("simd_eq", Which::Simd(SimdOp::Eq), "Tests elementwise equality of two vectors.", "per lane: `icmp eq` or `fcmp oeq`, then 0 or all ones") },
+            Self::Extract => &const { e("simd_extract", Which::Simd(SimdOp::Extract), "Extracts an element from a vector.", "a `load` of the lane at the constant index") },
+            Self::Fabs => &const { e("simd_fabs", Which::Simd(SimdOp::Fabs), "Returns absolute value of a vector, elementwise.", "one vector `fabs`") },
+            Self::Floor => &const { e("simd_floor", Which::Simd(SimdOp::Floor), "Rounds down each element to the next lowest integer-valued float.", "one vector `floor`") },
+            Self::Fma => &const { e("simd_fma", Which::Simd(SimdOp::Fma), "Computes `(x*y) + z` for each element, but without any intermediate rounding.", "one vector `fma`") },
+            Self::Fsqrt => &const { e("simd_fsqrt", Which::Simd(SimdOp::Fsqrt), "Takes the square root of each element.", "one vector `sqrt`") },
+            Self::Gather => &const { e("simd_gather", Which::Simd(SimdOp::Gather), "Reads a vector of pointers.", "one `gather` on the mask `!= 0`") },
+            Self::Ge => &const { e("simd_ge", Which::Simd(SimdOp::Ge), "Tests if `x` is greater than or equal to `y`, elementwise.", "per lane: `icmp sge`/`uge` or `fcmp oge`, then 0 or all ones") },
+            Self::Gt => &const { e("simd_gt", Which::Simd(SimdOp::Gt), "Tests if `x` is greater than `y`, elementwise.", "per lane: `icmp sgt`/`ugt` or `fcmp ogt`, then 0 or all ones") },
+            Self::Insert => &const { e("simd_insert", Which::Simd(SimdOp::Insert), "Inserts an element into a vector, returning the updated vector.", "every lane copied, the one at the constant index replaced") },
+            Self::Le => &const { e("simd_le", Which::Simd(SimdOp::Le), "Tests if `x` is less than or equal to `y`, elementwise.", "per lane: `icmp sle`/`ule` or `fcmp ole`, then 0 or all ones") },
+            Self::Lt => &const { e("simd_lt", Which::Simd(SimdOp::Lt), "Tests if `x` is less than `y`, elementwise.", "per lane: `icmp slt`/`ult` or `fcmp olt`, then 0 or all ones") },
+            Self::MaskedLoad => &const { e("simd_masked_load", Which::Simd(SimdOp::MaskedLoad), "Reads a vector of pointers.", "one `masked_load` on the mask `!= 0`, aligned to one byte") },
+            Self::MaskedStore => &const { e("simd_masked_store", Which::Simd(SimdOp::MaskedStore), "Writes to a vector of pointers.", "one `masked_store` on the mask `!= 0`, aligned to one byte") },
+            Self::MaximumNumberNsz => &const { e("simd_maximum_number_nsz", Which::Simd(SimdOp::MaximumNumberNsz), "Returns the maximum of two vectors, elementwise.", "one vector `fmax_num nsz`") },
+            Self::MinimumNumberNsz => &const { e("simd_minimum_number_nsz", Which::Simd(SimdOp::MinimumNumberNsz), "Returns the minimum of two vectors, elementwise.", "one vector `fmin_num nsz`") },
+            Self::Mul => &const { e("simd_mul", Which::Simd(SimdOp::Mul), "Multiplies two simd vectors elementwise.", "per lane: `mul` (wrapping) or `fmul`") },
+            Self::Ne => &const { e("simd_ne", Which::Simd(SimdOp::Ne), "Tests elementwise inequality equality of two vectors.", "per lane: `icmp ne` or `fcmp une`, then 0 or all ones") },
+            Self::Neg => &const { e("simd_neg", Which::Simd(SimdOp::Neg), "Negates a vector elementwise.", "per lane: `neg` (wrapping) or `fneg`") },
+            Self::Or => &const { e("simd_or", Which::Simd(SimdOp::Or), "\"Ors\" vectors elementwise.", "per lane: `or`") },
+            Self::ReduceAddOrdered => &const { e("simd_reduce_add_ordered", Which::Simd(SimdOp::ReduceAddOrdered), "Adds elements within a vector from left to right.", "`reduce_add` then `add` of the start, or `reduce_fadd` from the start") },
+            Self::ReduceAddUnordered => &const { e("simd_reduce_add_unordered", Which::Simd(SimdOp::ReduceAddUnordered), "Adds elements within a vector in arbitrary order.", "`reduce_add`, or `reduce_fadd reassoc` from -0.0") },
+            Self::ReduceAll => &const { e("simd_reduce_all", Which::Simd(SimdOp::ReduceAll), "Checks if all mask values are true.", "`reduce_and`, then `!= 0`") },
+            Self::ReduceAnd => &const { e("simd_reduce_and", Which::Simd(SimdOp::ReduceAnd), "Logical \"and\"s all elements together.", "one `reduce_and`") },
+            Self::ReduceAny => &const { e("simd_reduce_any", Which::Simd(SimdOp::ReduceAny), "Checks if any mask value is true.", "`reduce_or`, then `!= 0`") },
+            Self::ReduceMax => &const { e("simd_reduce_max", Which::Simd(SimdOp::ReduceMax), "Returns the maximum element of a vector.", "one `reduce_umax`/`reduce_smax`/`reduce_fmax`") },
+            Self::ReduceMin => &const { e("simd_reduce_min", Which::Simd(SimdOp::ReduceMin), "Returns the minimum element of a vector.", "one `reduce_umin`/`reduce_smin`/`reduce_fmin`") },
+            Self::ReduceMulOrdered => &const { e("simd_reduce_mul_ordered", Which::Simd(SimdOp::ReduceMulOrdered), "Multiplies elements within a vector from left to right.", "`reduce_mul` then `mul` of the start, or `reduce_fmul` from the start") },
+            Self::ReduceMulUnordered => &const { e("simd_reduce_mul_unordered", Which::Simd(SimdOp::ReduceMulUnordered), "Multiplies elements within a vector in arbitrary order.", "`reduce_mul`, or `reduce_fmul reassoc` from 1.0") },
+            Self::ReduceOr => &const { e("simd_reduce_or", Which::Simd(SimdOp::ReduceOr), "Logical \"ors\" all elements together.", "one `reduce_or`") },
+            Self::ReduceXor => &const { e("simd_reduce_xor", Which::Simd(SimdOp::ReduceXor), "Logical \"exclusive ors\" all elements together.", "one `reduce_xor`") },
+            Self::RelaxedFma => &const { e("simd_relaxed_fma", Which::Simd(SimdOp::RelaxedFma), "Computes `(x*y) + z` for each element, non-deterministically executing either a fused multiply-add or two operations with rounding of the intermediate result.", "one vector `fmuladd`") },
+            Self::Rem => &const { e("simd_rem", Which::Simd(SimdOp::Rem), "Returns remainder of two vectors elementwise.", "one vector `urem`/`srem` (`nonzero`, signed `nsw`) or `frem`") },
+            Self::Round => &const { e("simd_round", Which::Simd(SimdOp::Round), "Rounds each element to the closest integer-valued float.", "one vector `fround` (ties away from zero)") },
+            Self::RoundTiesEven => &const { e("simd_round_ties_even", Which::Simd(SimdOp::RoundTiesEven), "Rounds each element to the closest integer-valued float.", "one vector `nearest` (ties to even)") },
+            Self::SaturatingAdd => &const { e("simd_saturating_add", Which::Simd(SimdOp::SaturatingAdd), "Adds two simd vectors elementwise, with saturation.", "one vector `uadd_sat`/`sadd_sat`") },
+            Self::SaturatingSub => &const { e("simd_saturating_sub", Which::Simd(SimdOp::SaturatingSub), "Subtracts two simd vectors elementwise, with saturation.", "one vector `usub_sat`/`ssub_sat`") },
+            Self::Scatter => &const { e("simd_scatter", Which::Simd(SimdOp::Scatter), "Writes to a vector of pointers.", "one `scatter` on the mask `!= 0`") },
+            Self::Select => &const { e("simd_select", Which::Simd(SimdOp::Select), "Selects elements from a mask.", "per lane: `select` on the mask lane `!= 0`") },
+            Self::SelectBitmask => &const { e("simd_select_bitmask", Which::Simd(SimdOp::SelectBitmask), "Selects elements from a bitmask.", "per lane `i`: `select` on bit `i` of the integer mask (of byte `i / 8`, bit `i % 8`, of a `[u8]` mask)") },
+            Self::Shl => &const { e("simd_shl", Which::Simd(SimdOp::Shl), "Shifts vector left elementwise, with UB on overflow.", "one vector `shl in_range`") },
+            Self::Shr => &const { e("simd_shr", Which::Simd(SimdOp::Shr), "Shifts vector right elementwise, with UB on overflow.", "one vector `lshr`/`ashr in_range`") },
+            Self::Shuffle => &const { e("simd_shuffle", Which::Simd(SimdOp::Shuffle), "Shuffles two vectors by const indices.", "one `shuffle` of the const's indices") },
+            Self::Splat => &const { e("simd_splat", Which::Simd(SimdOp::Splat), "Creates a vector where every lane has the provided value.", "a `store` of the value into every lane") },
+            Self::Sub => &const { e("simd_sub", Which::Simd(SimdOp::Sub), "Subtracts `rhs` from `lhs` elementwise.", "per lane: `sub` (wrapping) or `fsub`") },
+            Self::Trunc => &const { e("simd_trunc", Which::Simd(SimdOp::Trunc), "Returns the integer part of each element as an integer-valued float.", "one vector `ftrunc`") },
+            Self::Xor => &const { e("simd_xor", Which::Simd(SimdOp::Xor), "\"Exclusive ors\" vectors elementwise.", "per lane: `xor`") },
+        }
+    }
+}
+
+/// The `simd_*` rows, sorted by name. Each meaning is the first sentence
+/// of the declaration in the pinned `library/core/src/intrinsics/simd/mod.rs`.
 pub const TABLE: &[Entry] = &[
-    e("simd_add", Which::Simd(SimdOp::Add), "Adds two simd vectors elementwise.", "per lane: `add` (wrapping) or `fadd`"),
-    e("simd_and", Which::Simd(SimdOp::And), "\"And\"s vectors elementwise.", "per lane: `and`"),
-    e("simd_as", Which::Simd(SimdOp::As), "Numerically casts a vector, elementwise.", "one vector `sext`/`zext`/`trunc`/`fpext`/`fptrunc`/`sitofp`/`uitofp`/`fptosi`/`fptoui` (saturating)"),
-    e("simd_bitmask", Which::Simd(SimdOp::Bitmask), "Truncates an integer vector to a bitmask.", "`icmp ne 0`, then one `bitmask` (lane 0 lowest)"),
-    e("simd_bitreverse", Which::Simd(SimdOp::Bitreverse), "Reverses bits of each element.", "one vector `bitrev`"),
-    e("simd_bswap", Which::Simd(SimdOp::Bswap), "Swaps bytes of each element.", "one vector `bswap`"),
-    e("simd_cast", Which::Simd(SimdOp::Cast), "Numerically casts a vector, elementwise.", "one vector conversion; float to integer `in_range` (as `to_int_unchecked`)"),
-    e("simd_ceil", Which::Simd(SimdOp::Ceil), "Rounds up each element to the next highest integer-valued float.", "one vector `ceil`"),
-    e("simd_ctlz", Which::Simd(SimdOp::Ctlz), "Counts the leading zeros of each element.", "one vector `clz`"),
-    e("simd_ctpop", Which::Simd(SimdOp::Ctpop), "Counts the number of ones in each element.", "one vector `popcnt`"),
-    e("simd_cttz", Which::Simd(SimdOp::Cttz), "Counts the trailing zeros of each element.", "one vector `ctz`"),
-    e("simd_div", Which::Simd(SimdOp::Div), "Divides `lhs` by `rhs` elementwise.", "one vector `udiv`/`sdiv` (`nonzero`, signed `nsw`) or `fdiv`"),
-    e("simd_eq", Which::Simd(SimdOp::Eq), "Tests elementwise equality of two vectors.", "per lane: `icmp eq` or `fcmp oeq`, then 0 or all ones"),
-    e("simd_extract", Which::Simd(SimdOp::Extract), "Extracts an element from a vector.", "a `load` of the lane at the constant index"),
-    e("simd_fabs", Which::Simd(SimdOp::Fabs), "Returns absolute value of a vector, elementwise.", "one vector `fabs`"),
-    e("simd_floor", Which::Simd(SimdOp::Floor), "Rounds down each element to the next lowest integer-valued float.", "one vector `floor`"),
-    e("simd_fma", Which::Simd(SimdOp::Fma), "Computes `(x*y) + z` for each element, but without any intermediate rounding.", "one vector `fma`"),
-    e("simd_fsqrt", Which::Simd(SimdOp::Fsqrt), "Takes the square root of each element.", "one vector `sqrt`"),
-    e("simd_gather", Which::Simd(SimdOp::Gather), "Reads a vector of pointers.", "one `gather` on the mask `!= 0`"),
-    e("simd_ge", Which::Simd(SimdOp::Ge), "Tests if `x` is greater than or equal to `y`, elementwise.", "per lane: `icmp sge`/`uge` or `fcmp oge`, then 0 or all ones"),
-    e("simd_gt", Which::Simd(SimdOp::Gt), "Tests if `x` is greater than `y`, elementwise.", "per lane: `icmp sgt`/`ugt` or `fcmp ogt`, then 0 or all ones"),
-    e("simd_insert", Which::Simd(SimdOp::Insert), "Inserts an element into a vector, returning the updated vector.", "every lane copied, the one at the constant index replaced"),
-    e("simd_le", Which::Simd(SimdOp::Le), "Tests if `x` is less than or equal to `y`, elementwise.", "per lane: `icmp sle`/`ule` or `fcmp ole`, then 0 or all ones"),
-    e("simd_lt", Which::Simd(SimdOp::Lt), "Tests if `x` is less than `y`, elementwise.", "per lane: `icmp slt`/`ult` or `fcmp olt`, then 0 or all ones"),
-    e("simd_masked_load", Which::Simd(SimdOp::MaskedLoad), "Reads a vector of pointers.", "one `masked_load` on the mask `!= 0`, aligned to one byte"),
-    e("simd_masked_store", Which::Simd(SimdOp::MaskedStore), "Writes to a vector of pointers.", "one `masked_store` on the mask `!= 0`, aligned to one byte"),
-    e("simd_maximum_number_nsz", Which::Simd(SimdOp::MaximumNumberNsz), "Returns the maximum of two vectors, elementwise.", "one vector `fmax_num nsz`"),
-    e("simd_minimum_number_nsz", Which::Simd(SimdOp::MinimumNumberNsz), "Returns the minimum of two vectors, elementwise.", "one vector `fmin_num nsz`"),
-    e("simd_mul", Which::Simd(SimdOp::Mul), "Multiplies two simd vectors elementwise.", "per lane: `mul` (wrapping) or `fmul`"),
-    e("simd_ne", Which::Simd(SimdOp::Ne), "Tests elementwise inequality equality of two vectors.", "per lane: `icmp ne` or `fcmp une`, then 0 or all ones"),
-    e("simd_neg", Which::Simd(SimdOp::Neg), "Negates a vector elementwise.", "per lane: `neg` (wrapping) or `fneg`"),
-    e("simd_or", Which::Simd(SimdOp::Or), "\"Ors\" vectors elementwise.", "per lane: `or`"),
-    e("simd_reduce_add_ordered", Which::Simd(SimdOp::ReduceAddOrdered), "Adds elements within a vector from left to right.", "`reduce_add` then `add` of the start, or `reduce_fadd` from the start"),
-    e("simd_reduce_add_unordered", Which::Simd(SimdOp::ReduceAddUnordered), "Adds elements within a vector in arbitrary order.", "`reduce_add`, or `reduce_fadd reassoc` from -0.0"),
-    e("simd_reduce_all", Which::Simd(SimdOp::ReduceAll), "Checks if all mask values are true.", "`reduce_and`, then `!= 0`"),
-    e("simd_reduce_and", Which::Simd(SimdOp::ReduceAnd), "Logical \"and\"s all elements together.", "one `reduce_and`"),
-    e("simd_reduce_any", Which::Simd(SimdOp::ReduceAny), "Checks if any mask value is true.", "`reduce_or`, then `!= 0`"),
-    e("simd_reduce_max", Which::Simd(SimdOp::ReduceMax), "Returns the maximum element of a vector.", "one `reduce_umax`/`reduce_smax`/`reduce_fmax`"),
-    e("simd_reduce_min", Which::Simd(SimdOp::ReduceMin), "Returns the minimum element of a vector.", "one `reduce_umin`/`reduce_smin`/`reduce_fmin`"),
-    e("simd_reduce_mul_ordered", Which::Simd(SimdOp::ReduceMulOrdered), "Multiplies elements within a vector from left to right.", "`reduce_mul` then `mul` of the start, or `reduce_fmul` from the start"),
-    e("simd_reduce_mul_unordered", Which::Simd(SimdOp::ReduceMulUnordered), "Multiplies elements within a vector in arbitrary order.", "`reduce_mul`, or `reduce_fmul reassoc` from 1.0"),
-    e("simd_reduce_or", Which::Simd(SimdOp::ReduceOr), "Logical \"ors\" all elements together.", "one `reduce_or`"),
-    e("simd_reduce_xor", Which::Simd(SimdOp::ReduceXor), "Logical \"exclusive ors\" all elements together.", "one `reduce_xor`"),
-    e("simd_relaxed_fma", Which::Simd(SimdOp::RelaxedFma), "Computes `(x*y) + z` for each element, non-deterministically executing either a fused multiply-add or two operations with rounding of the intermediate result.", "one vector `fmuladd`"),
-    e("simd_rem", Which::Simd(SimdOp::Rem), "Returns remainder of two vectors elementwise.", "one vector `urem`/`srem` (`nonzero`, signed `nsw`) or `frem`"),
-    e("simd_round", Which::Simd(SimdOp::Round), "Rounds each element to the closest integer-valued float.", "one vector `fround` (ties away from zero)"),
-    e("simd_round_ties_even", Which::Simd(SimdOp::RoundTiesEven), "Rounds each element to the closest integer-valued float.", "one vector `nearest` (ties to even)"),
-    e("simd_saturating_add", Which::Simd(SimdOp::SaturatingAdd), "Adds two simd vectors elementwise, with saturation.", "one vector `uadd_sat`/`sadd_sat`"),
-    e("simd_saturating_sub", Which::Simd(SimdOp::SaturatingSub), "Subtracts two simd vectors elementwise, with saturation.", "one vector `usub_sat`/`ssub_sat`"),
-    e("simd_scatter", Which::Simd(SimdOp::Scatter), "Writes to a vector of pointers.", "one `scatter` on the mask `!= 0`"),
-    e("simd_select", Which::Simd(SimdOp::Select), "Selects elements from a mask.", "per lane: `select` on the mask lane `!= 0`"),
-    e("simd_select_bitmask", Which::Simd(SimdOp::SelectBitmask), "Selects elements from a bitmask.", "per lane `i`: `select` on bit `i` of the integer mask (of byte `i / 8`, bit `i % 8`, of a `[u8]` mask)"),
-    e("simd_shl", Which::Simd(SimdOp::Shl), "Shifts vector left elementwise, with UB on overflow.", "one vector `shl in_range`"),
-    e("simd_shr", Which::Simd(SimdOp::Shr), "Shifts vector right elementwise, with UB on overflow.", "one vector `lshr`/`ashr in_range`"),
-    e("simd_shuffle", Which::Simd(SimdOp::Shuffle), "Shuffles two vectors by const indices.", "one `shuffle` of the const's indices"),
-    e("simd_splat", Which::Simd(SimdOp::Splat), "Creates a vector where every lane has the provided value.", "a `store` of the value into every lane"),
-    e("simd_sub", Which::Simd(SimdOp::Sub), "Subtracts `rhs` from `lhs` elementwise.", "per lane: `sub` (wrapping) or `fsub`"),
-    e("simd_trunc", Which::Simd(SimdOp::Trunc), "Returns the integer part of each element as an integer-valued float.", "one vector `ftrunc`"),
-    e("simd_xor", Which::Simd(SimdOp::Xor), "\"Exclusive ors\" vectors elementwise.", "per lane: `xor`"),
+    *SimdOp::Add.entry(),
+    *SimdOp::And.entry(),
+    *SimdOp::As.entry(),
+    *SimdOp::Bitmask.entry(),
+    *SimdOp::Bitreverse.entry(),
+    *SimdOp::Bswap.entry(),
+    *SimdOp::Cast.entry(),
+    *SimdOp::Ceil.entry(),
+    *SimdOp::Ctlz.entry(),
+    *SimdOp::Ctpop.entry(),
+    *SimdOp::Cttz.entry(),
+    *SimdOp::Div.entry(),
+    *SimdOp::Eq.entry(),
+    *SimdOp::Extract.entry(),
+    *SimdOp::Fabs.entry(),
+    *SimdOp::Floor.entry(),
+    *SimdOp::Fma.entry(),
+    *SimdOp::Fsqrt.entry(),
+    *SimdOp::Gather.entry(),
+    *SimdOp::Ge.entry(),
+    *SimdOp::Gt.entry(),
+    *SimdOp::Insert.entry(),
+    *SimdOp::Le.entry(),
+    *SimdOp::Lt.entry(),
+    *SimdOp::MaskedLoad.entry(),
+    *SimdOp::MaskedStore.entry(),
+    *SimdOp::MaximumNumberNsz.entry(),
+    *SimdOp::MinimumNumberNsz.entry(),
+    *SimdOp::Mul.entry(),
+    *SimdOp::Ne.entry(),
+    *SimdOp::Neg.entry(),
+    *SimdOp::Or.entry(),
+    *SimdOp::ReduceAddOrdered.entry(),
+    *SimdOp::ReduceAddUnordered.entry(),
+    *SimdOp::ReduceAll.entry(),
+    *SimdOp::ReduceAnd.entry(),
+    *SimdOp::ReduceAny.entry(),
+    *SimdOp::ReduceMax.entry(),
+    *SimdOp::ReduceMin.entry(),
+    *SimdOp::ReduceMulOrdered.entry(),
+    *SimdOp::ReduceMulUnordered.entry(),
+    *SimdOp::ReduceOr.entry(),
+    *SimdOp::ReduceXor.entry(),
+    *SimdOp::RelaxedFma.entry(),
+    *SimdOp::Rem.entry(),
+    *SimdOp::Round.entry(),
+    *SimdOp::RoundTiesEven.entry(),
+    *SimdOp::SaturatingAdd.entry(),
+    *SimdOp::SaturatingSub.entry(),
+    *SimdOp::Scatter.entry(),
+    *SimdOp::Select.entry(),
+    *SimdOp::SelectBitmask.entry(),
+    *SimdOp::Shl.entry(),
+    *SimdOp::Shr.entry(),
+    *SimdOp::Shuffle.entry(),
+    *SimdOp::Splat.entry(),
+    *SimdOp::Sub.entry(),
+    *SimdOp::Trunc.entry(),
+    *SimdOp::Xor.entry(),
 ];
 
 /// The row of `name`, when the `simd_*` table has it.
 pub(super) fn named(name: &str) -> Option<Which> {
-    TABLE.binary_search_by(|e| e.name.cmp(name)).ok().map(|i| TABLE[i].which)
+    let i = TABLE.binary_search_by(|e| e.name.cmp(name)).ok()?;
+    Some(TABLE.get(i)?.which)
 }
 
 /// What a lane is to the operations.
@@ -195,23 +263,27 @@ pub(super) fn lanes<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s:
     s.cx.layouts.lanes(t, s.cx.cx)?.ok_or(s.shape("a type that should be a vector is not a `repr(simd)` type"))
 }
 
-/// Lane `i`'s byte offset. A vector is at most 16 bytes (layout/simd.rs), so it fits.
-fn at(l: &Lanes, i: u64) -> i32 {
-    (i * l.stride) as i32
+/// The byte offset of lane `i` in a LIR memory instruction.
+pub(super) fn at(l: &Lanes, i: u64) -> Option<i32> {
+    i32::try_from(i.checked_mul(l.stride)?).ok()
 }
 
-fn load<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, base: Value, i: u64) -> Value {
-    s.b.load(lir(l.elem).0, Flags::NONE, base, at(l, i), MemAttrs::aligned(l.elem.align()))
+fn load<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, base: Value, i: u64) -> Result<Value, IntrinsicError> {
+    let off = at(l, i).ok_or_else(|| s.shape("vector offset overflow"))?;
+    Ok(s.b.load(lir(l.elem).0, Flags::NONE, base, off, MemAttrs::aligned(l.elem.align())))
 }
 
-fn store<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value, base: Value, i: u64) {
-    s.b.store(Flags::NONE, v, base, at(l, i), MemAttrs::aligned(l.elem.align()));
+fn store<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value, base: Value, i: u64) -> Result<(), IntrinsicError> {
+    let off = at(l, i).ok_or_else(|| s.shape("vector offset overflow"))?;
+    s.b.store(Flags::NONE, v, base, off, MemAttrs::aligned(l.elem.align()));
+    Ok(())
 }
 
 /// A fresh temporary of the vector's size and alignment: the result the walk copies out.
-fn temp<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes) -> Value {
-    let slot = s.b.slot(l.size as u32, l.align, SlotKind::Temp);
-    s.b.slot_addr(slot)
+pub(super) fn temp_vec<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes) -> Result<Value, IntrinsicError> {
+    let size = u32::try_from(l.size).map_err(|_| s.shape("vector too large"))?;
+    let slot = s.b.slot(size, l.align, SlotKind::Temp);
+    Ok(s.b.slot_addr(slot))
 }
 
 /// Native 128-bit packed LIR vector chunk type and chunk count (`1` for 128-bit, `2` for 256-bit,
@@ -221,7 +293,7 @@ fn temp<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, 
 /// registers instead of scalarizing to 8/16 scalar ops.
 pub(super) fn native_vec128_chunks(l: &Lanes) -> Option<(Ty, u64)> {
     if !matches!(l.size, 16 | 32 | 64)
-        || l.size != l.count * l.stride
+        || l.size != l.count.checked_mul(l.stride)?
         || !l.count.is_power_of_two()
         || l.stride > 8
     {
@@ -266,13 +338,6 @@ pub(super) fn store_vec128_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocator +
     s.b.store(Flags::NONE, v, at, off, chunk_mem_attrs(l, off));
 }
 
-pub(super) fn temp_vec<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
-    s: &mut B<'_, '_, '_, '_, LA, S, A>,
-    l: &Lanes,
-) -> Value {
-    temp(s, l)
-}
-
 /// The lane index `v` as a constant: "`idx` must be `const`" (`simd_extract`'s and
 /// `simd_insert`'s declarations), read back from the `iconst` the walk built for it (a literal
 /// or a `const { .. }` block, as core_arch's `simd_extract!` writes it). Anything else is
@@ -308,11 +373,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     let shape = move |why: &'static str| IntrinsicError::Shape { which, why };
     let place = |i: usize| match c.args.get(i) {
         Some(Arg::Place(v)) => Ok(*v),
-        _ => Err(shape("a vector argument that is not held in memory")),
+        Some(Arg::None | Arg::Scalar(_)) | None => Err(shape("a vector argument that is not held in memory")),
     };
     let scalar = |i: usize| match c.args.get(i) {
         Some(Arg::Scalar(v)) => Ok(*v),
-        _ => Err(shape("a lane or index argument that is not a scalar")),
+        Some(Arg::None | Arg::Place(_)) | None => Err(shape("a lane or index argument that is not a scalar")),
     };
     let ty = |i: usize| ty_arg(c, i).ok_or(shape("a missing type argument"));
     let not_int_or_float = "`T` must be a vector of integers or floats";
@@ -323,23 +388,28 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         SimdOp::Add | SimdOp::Sub | SimdOp::Mul | SimdOp::And | SimdOp::Or | SimdOp::Xor => {
             let l = lanes(s, ty(0)?)?;
             let (x, y) = (place(0)?, place(1)?);
-            let lop = match (op, kind(l.elem)) {
-                (SimdOp::Add, Kind::Int { .. }) => Op::Add,
-                (SimdOp::Sub, Kind::Int { .. }) => Op::Sub,
-                (SimdOp::Mul, Kind::Int { .. }) => Op::Mul,
-                (SimdOp::Add, Kind::Float) => Op::Fadd,
-                (SimdOp::Sub, Kind::Float) => Op::Fsub,
-                (SimdOp::Mul, Kind::Float) => Op::Fmul,
-                (SimdOp::And, Kind::Int { .. }) => Op::And,
-                (SimdOp::Or, Kind::Int { .. }) => Op::Or,
-                (SimdOp::Xor, Kind::Int { .. }) => Op::Xor,
-                (SimdOp::And | SimdOp::Or | SimdOp::Xor, _) => return Err(shape("`T` must be a vector of integers")),
-                _ => return Err(shape(not_int_or_float)),
+            let (integer, float) = if op == SimdOp::Add {
+                (Op::Add, Some(Op::Fadd))
+            } else if op == SimdOp::Sub {
+                (Op::Sub, Some(Op::Fsub))
+            } else if op == SimdOp::Mul {
+                (Op::Mul, Some(Op::Fmul))
+            } else if op == SimdOp::And {
+                (Op::And, None)
+            } else if op == SimdOp::Or {
+                (Op::Or, None)
+            } else {
+                (Op::Xor, None)
             };
-            if let Some((vt, chunks)) = native_vec128_chunks(&l)
-                && !(op == SimdOp::Mul && matches!(kind(l.elem), Kind::Int { .. }) && l.stride > 4)
-            {
-                let out = temp(s, &l);
+            let lop = match kind(l.elem) {
+                Kind::Int { .. } => integer,
+                Kind::Float | Kind::Ptr if float.is_none() => return Err(shape("`T` must be a vector of integers")),
+                Kind::Float => float.ok_or(shape(not_int_or_float))?,
+                Kind::Ptr => return Err(shape(not_int_or_float)),
+            };
+            let wide_mul = op == SimdOp::Mul && matches!(kind(l.elem), Kind::Int { .. }) && l.stride > 4;
+            if let Some((vt, chunks)) = native_vec128_chunks(&l).filter(|_| !wide_mul) {
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let a = load_vec128_at(s, &l, vt, x, off);
@@ -349,12 +419,12 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 }
                 return Ok(Out::At(out));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let a = load(s, &l, x, i);
-                let b = load(s, &l, y, i);
+                let a = load(s, &l, x, i)?;
+                let b = load(s, &l, y, i)?;
                 let r = s.b.binary(lop, Flags::NONE, a, b);
-                store(s, &l, r, out, i);
+                store(s, &l, r, out, i)?;
             }
             Out::At(out)
         }
@@ -367,10 +437,8 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 Kind::Float => Op::Fneg,
                 Kind::Ptr => return Err(shape(not_int_or_float)),
             };
-            if matches!(kind(l.elem), Kind::Int { .. })
-                && let Some((vt, chunks)) = native_vec128_chunks(&l)
-            {
-                let out = temp(s, &l);
+            if let Some((vt, chunks)) = native_vec128_chunks(&l).filter(|_| matches!(kind(l.elem), Kind::Int { .. })) {
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let a = load_vec128_at(s, &l, vt, x, off);
@@ -379,11 +447,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 }
                 return Ok(Out::At(out));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let a = load(s, &l, x, i);
+                let a = load(s, &l, x, i)?;
                 let r = s.b.unary(lop, Flags::NONE, a);
-                store(s, &l, r, out, i);
+                store(s, &l, r, out, i)?;
             }
             Out::At(out)
         }
@@ -399,23 +467,24 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let (x, y) = (place(0)?, place(1)?);
             let k = kind(l.elem);
-            if let (Kind::Int { signed }, Some((vt, chunks)), Some((mt, m_chunks))) =
-                (k, native_vec128_chunks(&l), native_vec128_chunks(&m))
-                && chunks == m_chunks
-            {
-                let cond = match (op, signed) {
-                    (SimdOp::Eq, _) => IntCond::Eq,
-                    (SimdOp::Ne, _) => IntCond::Ne,
-                    (SimdOp::Lt, true) => IntCond::Slt,
-                    (SimdOp::Lt, false) => IntCond::Ult,
-                    (SimdOp::Le, true) => IntCond::Sle,
-                    (SimdOp::Le, false) => IntCond::Ule,
-                    (SimdOp::Gt, true) => IntCond::Sgt,
-                    (SimdOp::Gt, false) => IntCond::Ugt,
-                    (SimdOp::Ge, true) => IntCond::Sge,
-                    (_, _) => IntCond::Uge,
-                };
-                let out = temp(s, &m);
+            let vectors = native_vec128_chunks(&l).zip(native_vec128_chunks(&m))
+                .filter(|((_, n), (_, m))| n == m);
+            let (signed_cond, unsigned_cond, float_cond) = if op == SimdOp::Eq {
+                (IntCond::Eq, IntCond::Eq, FloatCond::Oeq)
+            } else if op == SimdOp::Ne {
+                (IntCond::Ne, IntCond::Ne, FloatCond::Une)
+            } else if op == SimdOp::Lt {
+                (IntCond::Slt, IntCond::Ult, FloatCond::Olt)
+            } else if op == SimdOp::Le {
+                (IntCond::Sle, IntCond::Ule, FloatCond::Ole)
+            } else if op == SimdOp::Gt {
+                (IntCond::Sgt, IntCond::Ugt, FloatCond::Ogt)
+            } else {
+                (IntCond::Sge, IntCond::Uge, FloatCond::Oge)
+            };
+            let cond = if matches!(k, Kind::Int { signed: true }) { signed_cond } else { unsigned_cond };
+            if let (Kind::Int { .. }, Some(((vt, chunks), (mt, _)))) = (k, vectors) {
+                let out = temp_vec(s, &m)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let a = load_vec128_at(s, &l, vt, x, off);
@@ -429,41 +498,17 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let (mty, _) = lir(m.elem);
             let ones = s.b.iconst(mty, u128::MAX);
             let zero = s.b.iconst(mty, 0);
-            let out = temp(s, &m);
+            let out = temp_vec(s, &m)?;
             for i in 0..l.count {
-                let a = load(s, &l, x, i);
-                let b = load(s, &l, y, i);
+                let a = load(s, &l, x, i)?;
+                let b = load(s, &l, y, i)?;
                 let bit = match k {
-                    Kind::Int { signed } => {
-                        let cond = match (op, signed) {
-                            (SimdOp::Eq, _) => IntCond::Eq,
-                            (SimdOp::Ne, _) => IntCond::Ne,
-                            (SimdOp::Lt, true) => IntCond::Slt,
-                            (SimdOp::Lt, false) => IntCond::Ult,
-                            (SimdOp::Le, true) => IntCond::Sle,
-                            (SimdOp::Le, false) => IntCond::Ule,
-                            (SimdOp::Gt, true) => IntCond::Sgt,
-                            (SimdOp::Gt, false) => IntCond::Ugt,
-                            (SimdOp::Ge, true) => IntCond::Sge,
-                            (_, _) => IntCond::Uge,
-                        };
-                        s.b.icmp(cond, a, b)
-                    }
-                    Kind::Float => {
-                        let cond = match op {
-                            SimdOp::Eq => FloatCond::Oeq,
-                            SimdOp::Ne => FloatCond::Une,
-                            SimdOp::Lt => FloatCond::Olt,
-                            SimdOp::Le => FloatCond::Ole,
-                            SimdOp::Gt => FloatCond::Ogt,
-                            _ => FloatCond::Oge,
-                        };
-                        s.b.fcmp(cond, a, b)
-                    }
+                    Kind::Int { .. } => s.b.icmp(cond, a, b),
+                    Kind::Float => s.b.fcmp(float_cond, a, b),
                     Kind::Ptr => return Err(shape(not_int_or_float)),
                 };
                 let lane = s.b.select(Flags::NONE, bit, ones, zero);
-                store(s, &m, lane, out, i);
+                store(s, &m, lane, out, i)?;
             }
             Out::At(out)
         }
@@ -476,15 +521,15 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             if let Some((vt, chunks)) = native_vec128_chunks(&l) {
                 let r = s.b.convert(Op::Splat, Flags::NONE, vt, v);
-                let out = temp(s, &l);
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     store_vec128_at(s, &l, r, out, chunk_off(c));
                 }
                 return Ok(Out::At(out));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                store(s, &l, v, out, i);
+                store(s, &l, v, out, i)?;
             }
             Out::At(out)
         }
@@ -496,7 +541,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let x = place(0)?;
             let idx = const_index(s, scalar(1)?, &l)?;
-            Out::Scalar(load(s, &l, x, idx))
+            Out::Scalar(load(s, &l, x, idx)?)
         }
         // "`T` must be a vector with element type `U`, and `idx` must be `const`."
         SimdOp::Insert => {
@@ -507,10 +552,10 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if s.b.ty(v) != lir(l.elem).0 {
                 return Err(shape("`T` must be a vector with element type `U`"));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let lane = if i == idx { v } else { load(s, &l, x, i) };
-                store(s, &l, lane, out, i);
+                let lane = if i == idx { v } else { load(s, &l, x, i)? };
+                store(s, &l, lane, out, i)?;
             }
             Out::At(out)
         }
@@ -526,13 +571,12 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 return Err(shape("`M` must be an integer vector with the same length as `T`"));
             }
             let (mask, yes, no) = (place(0)?, place(1)?, place(2)?);
-            if let (Some((mt, m_chunks)), Some((vt, chunks))) =
-                (native_vec128_chunks(&m), native_vec128_chunks(&l))
-                && chunks == m_chunks
-            {
+            let vectors = native_vec128_chunks(&l).zip(native_vec128_chunks(&m))
+                .filter(|((_, n), (_, m))| n == m);
+            if let Some(((vt, chunks), (mt, _))) = vectors {
                 let zero = s.b.iconst(mt.lane(), 0);
                 let zeros = s.b.convert(Op::Splat, Flags::NONE, mt, zero);
-                let out = temp(s, &l);
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let mv = load_vec128_at(s, &m, mt, mask, off);
@@ -545,14 +589,14 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 return Ok(Out::At(out));
             }
             let zero = s.b.iconst(lir(m.elem).0, 0);
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let bits = load(s, &m, mask, i);
+                let bits = load(s, &m, mask, i)?;
                 let set = s.b.icmp(IntCond::Ne, bits, zero);
-                let a = load(s, &l, yes, i);
-                let b = load(s, &l, no, i);
+                let a = load(s, &l, yes, i)?;
+                let b = load(s, &l, no, i)?;
                 let lane = s.b.select(Flags::NONE, set, a, b);
-                store(s, &l, lane, out, i);
+                store(s, &l, lane, out, i)?;
             }
             Out::At(out)
         }
@@ -565,26 +609,26 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         SimdOp::SelectBitmask => {
             let mt = ty(0)?;
             let l = lanes(s, ty(1)?)?;
-            let u8_mask = match s.node(mt) {
-                Some(PNode::Uint(_)) => true,
-                Some(PNode::Array(elem, _)) => s.node(elem) == Some(PNode::Uint(UintTy::U8)),
-                _ => false,
-            };
+            let u8_mask = matches!(s.node(mt), Some(PNode::Uint(_)))
+                || matches!(s.node(mt), Some(PNode::Array(elem, _)) if s.node(elem) == Some(PNode::Uint(UintTy::U8)));
             if !u8_mask {
                 return Err(shape("`M` must be an unsigned integer or array of `u8`"));
             }
             let id = s.layout(mt)?;
             let bytes = s.cx.layouts.get(id).size;
-            if bytes * 8 < l.count {
+            if bytes < l.count / 8 + u64::from(l.count % 8 != 0) {
                 return Err(shape("a mask of fewer bits than the vector's lanes (`M` must match `simd_bitmask`)"));
             }
             let (yes, no) = (place(1)?, place(2)?);
             let mask = c.args.first().copied().ok_or(shape("a missing mask"))?;
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
                 let (word, bit) = match mask {
                     Arg::Scalar(m) => (m, i),
-                    Arg::Place(at) => (s.b.load(Ty::I8, Flags::NONE, at, (i / 8) as i32, MemAttrs::aligned(0)), i % 8),
+                    Arg::Place(at) => {
+                        let off = i32::try_from(i / 8).map_err(|_| shape("mask offset overflow"))?;
+                        (s.b.load(Ty::I8, Flags::NONE, at, off, MemAttrs::aligned(0)), i % 8)
+                    }
                     Arg::None => return Err(shape("a zero-sized mask")),
                 };
                 let wty = s.b.ty(word);
@@ -593,14 +637,24 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 let one = s.b.iconst(wty, 1);
                 let low = s.b.binary(Op::And, Flags::NONE, shifted, one);
                 let set = s.b.icmp(IntCond::Eq, low, one);
-                let a = load(s, &l, yes, i);
-                let b = load(s, &l, no, i);
+                let a = load(s, &l, yes, i)?;
+                let b = load(s, &l, no, i)?;
                 let lane = s.b.select(Flags::NONE, set, a, b);
-                store(s, &l, lane, out, i);
+                store(s, &l, lane, out, i)?;
             }
             Out::At(out)
         }
         // Every other row: one LIR vector operation (intrinsics/simd_vec.rs).
-        _ => return super::simd_vec::build(s, c, op),
+        SimdOp::Div | SimdOp::Rem | SimdOp::Shl | SimdOp::Shr | SimdOp::Cast | SimdOp::As
+        | SimdOp::Fabs | SimdOp::Fsqrt | SimdOp::Floor | SimdOp::Ceil | SimdOp::Round
+        | SimdOp::RoundTiesEven | SimdOp::Trunc | SimdOp::Fma | SimdOp::RelaxedFma
+        | SimdOp::MinimumNumberNsz | SimdOp::MaximumNumberNsz | SimdOp::Bswap | SimdOp::Bitreverse
+        | SimdOp::Ctlz | SimdOp::Ctpop | SimdOp::Cttz | SimdOp::SaturatingAdd | SimdOp::SaturatingSub
+        | SimdOp::Shuffle | SimdOp::ReduceAddOrdered | SimdOp::ReduceAddUnordered
+        | SimdOp::ReduceMulOrdered | SimdOp::ReduceMulUnordered | SimdOp::ReduceAll | SimdOp::ReduceAny
+        | SimdOp::ReduceMax | SimdOp::ReduceMin | SimdOp::ReduceAnd | SimdOp::ReduceOr | SimdOp::ReduceXor
+        | SimdOp::Bitmask | SimdOp::MaskedLoad | SimdOp::MaskedStore | SimdOp::Gather | SimdOp::Scatter => {
+            return super::simd_vec::build(s, c, op);
+        }
     })
 }

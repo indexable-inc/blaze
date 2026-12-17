@@ -20,9 +20,8 @@
 //! (rules/mut_places.rs, rustc's `convert_place_derefs_to_mutable`; `Checked::index_mut`).
 //!
 //! Privacy: autoderef passes a field the body may not name ([`World::member_visible`]) to find
-//! a visible one of the name at a later step; when none is found the first private match is
-//! taken with NO finding (OPEN: rustc's E0616 there). `offset_of!` refuses a private field as
-//! E0616.
+//! a visible one of the name at a later step. If none is found, report E0616 and use the
+//! first private field's type for recovery. `offset_of!` reports E0616 immediately.
 
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Malformed, ParamSite, Stop};
@@ -30,6 +29,17 @@ use crate::ids::{ExprId, ItemKey, LangItem, Name};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx, Var, VarKind};
 use crate::world::{Adt, AdtKind, World};
+
+fn field_error(err: Stop, owner: ItemKey, expr: ExprId, adt: ItemKey, field: Name) -> Stop {
+    if let Stop::Error(CheckError::Malformed(Malformed::Param {
+        index, args, site: ParamSite::Lower { at: Some(at) },
+    })) = err {
+        let site = ParamSite::Field { owner, expr, adt, field, at };
+        Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site }))
+    } else {
+        err
+    }
+}
 
 impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// The ADT a field access reads. Under the planted bug it bypasses the recorder.
@@ -39,7 +49,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             return self
                 .reads
                 .peek_unrecorded_adt(k)
-                .map_err(|_| Stop::Need(crate::world::Question::Adt(k)));
+                .map_err(|crate::world::Missing| Stop::Need(crate::world::Question::Adt(k)));
         }
         self.reads.adt(k)
     }
@@ -65,7 +75,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             return Ok(Flow::Done(self.common.err));
         }
         let (steps, limit) = self.autoderef(base_ty, false)?;
-        let mut first_private: Option<(usize, crate::ids::ItemKey, crate::ty::TyList, usize)> = None;
+        let mut first_private = None;
         for (i, step) in steps.iter().enumerate() {
             let found = match self.view(step.ty) {
                 TyView::Tuple(l) if name.is_none() => {
@@ -73,9 +83,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 }
                 TyView::Record(schema, l) if name.is_some() => {
                     if let Some(want) = name {
-                        if let Some(at) = self.record_field_index(schema, want)
-                            && at < self.ty.list_len(l)
-                        {
+                        if let Some(at) = self.record_field_index(schema, want).filter(|&at| at < self.ty.list_len(l)) {
                             Some((self.ty.list_get(l, at), 0, at, false))
                         } else if let Some((ty, at)) = self.open_record_tail_field(step.ty, want)? {
                             Some((ty, 0, at, false))
@@ -92,10 +100,15 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                         None
                     } else {
                         let want = name.unwrap_or(Name::of_index(index));
-                        let Some(v) = adt.variants.first() else { continue };
-                        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-                        match self.find_adt_field(k, 0, fields, want).map(|idx| idx as usize) {
+                        let v = adt.variants.first().ok_or(CheckError::Malformed(Malformed::List {
+                            column: "ADT variants", start: 0, len: 1,
+                        }))?;
+                        let fields = adt.checked_fields(v)?;
+                        match self.find_adt_field(k, 0, fields, want) {
                             Some(at) => {
+                                let &field = fields.get(crate::u32_to_usize(at)).ok_or(CheckError::Malformed(Malformed::List {
+                                    column: "ADT fields", start: at, len: 1,
+                                }))?;
                                 // Skip inaccessible fields of wrapper structs (e.g.
                                 // `ManuallyDrop<ScopeGuard<T, F>>::value` is private in `core`, so
                                 // autoderef must continue to `ScopeGuard::value: T`). Remember the
@@ -103,26 +116,27 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                                 // field of that name, it is E0616 there.
                                 if !self.reads.member_visible(k, want)? {
                                     if first_private.is_none() {
-                                        first_private = Some((i, k, args, at));
+                                        first_private = Some((i, step.ty, k, args, at, adt, field));
                                     }
                                     None
                                 } else {
-                                    let field = fields[at];
-                                    let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
-                                        Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
-                                            let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
-                                            Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site }))
-                                        }
-                                        other => other,
-                                    })?;
-                                    Some((ty, 0, at as u32, adt.kind == AdtKind::Union))
+                                    let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))
+                                        .map_err(|err| field_error(err, self.body.owner, e, k, field.name))?;
+                                    Some((ty, 0, at, adt.kind == AdtKind::Union))
                                 }
                             }
                             None => None,
                         }
                     }
                 }
-                _ => None,
+                TyView::Tuple(_) | TyView::Record(..) | TyView::Bool | TyView::Char | TyView::Int(_)
+                | TyView::Uint(_) | TyView::Float(_) | TyView::Str | TyView::Never | TyView::Union(_)
+                | TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(_)
+                | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..)
+                | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_)
+                | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(_) | TyView::Error
+                | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::Dynamic(_)
+                | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) | TyView::Foreign(_) => None,
             };
             if let Some((ty, variant, at, union_)) = found {
                 self.adjust_autoderef(base, &steps, i);
@@ -135,25 +149,16 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 return Ok(Flow::Done(ty));
             }
         }
-        if let Some((i, k, args, at)) = first_private
-            && let Some(adt) = self.field_adt(k)?
-            && let Some(v) = adt.variants.first()
-            && let Some(field) = adt.fields.get(v.fields.range()).and_then(|fs| fs.get(at)).copied()
-        {
+        if let Some((i, owner_ty, k, args, at, adt, field)) = first_private {
             // E0616 (rustc's `ban_private_field_access`: "field `{}` of {} `{}` is private"):
             // autoderef found the field only where the body may not name it (the Reference,
             // "Visibility and privacy"). The field's type is still given, so one private
             // access reports once and nothing after it cascades.
-            self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(steps[i].ty, field.name));
-            let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
-                Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
-                    let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
-                    Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site }))
-                }
-                other => other,
-            })?;
+            self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(owner_ty, field.name));
+            let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))
+                .map_err(|err| field_error(err, self.body.owner, e, k, field.name))?;
             self.adjust_autoderef(base, &steps, i);
-            self.fields.push((e, 0, at as u32));
+            self.fields.push((e, 0, at));
             if adt.kind == AdtKind::Union {
                 self.union_fields.push(e);
             }
@@ -190,7 +195,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         let mut cur = self.lower_body_ty(ty, at)?;
         let steps = self.body.segment_list(fields)?;
         // The variant the step before named, when it named one of an enum's.
-        let mut variant: Option<usize> = None;
+        let mut variant: Option<u32> = None;
         for s in steps {
             let want = s.name;
             let here = self.structurally_resolve(cur, at)?;
@@ -215,18 +220,18 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 TyView::Adt(k, args) => match self.field_adt(k)? {
                     Some(adt) if adt.kind == AdtKind::Enum && variant.is_none() => {
                         if let Some(i) = self.find_adt_variant(k, adt.variants, want) {
-                            variant = Some(i as usize);
+                            variant = Some(i);
                             continue;
                         }
                         None
                     }
                     Some(adt) => {
                         let var_idx = variant.unwrap_or(0);
-                        let fs = match adt.variants.get(var_idx) {
-                            Some(v) => adt.fields.get(v.fields.range()).unwrap_or(&[]),
-                            None => &[],
-                        };
-                        match self.find_adt_field(k, var_idx as u32, fs, want).map(|i| i as usize) {
+                        let v = adt.variants.get(crate::u32_to_usize(var_idx)).ok_or(CheckError::Malformed(Malformed::List {
+                            column: "ADT variants", start: var_idx, len: 1,
+                        }))?;
+                        let fs = adt.checked_fields(v)?;
+                        match self.find_adt_field(k, var_idx, fs, want) {
                             Some(_) if adt.kind != AdtKind::Enum && !self.reads.member_visible(k, want)? => {
                                 // E0616: a field the body may not name. Not autoderef's
                                 // case: no later step can have it instead.
@@ -235,14 +240,24 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             }
                             Some(i) => {
                                 variant = None;
-                                Some(self.lower(adt.types, fs[i].ty, Lower::Args(args), Cause::Expr(e))?)
+                                let field = fs.get(crate::u32_to_usize(i)).ok_or(CheckError::Malformed(Malformed::List {
+                                    column: "ADT fields", start: i, len: 1,
+                                }))?;
+                                Some(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))?)
                             }
                             None => None,
                         }
                     }
                     None => None,
                 },
-                _ => None,
+                TyView::Tuple(_) | TyView::Record(..) | TyView::Bool | TyView::Char | TyView::Int(_)
+                | TyView::Uint(_) | TyView::Float(_) | TyView::Str | TyView::Never | TyView::Union(_)
+                | TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(_)
+                | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..)
+                | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(_)
+                | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(_) | TyView::Error
+                | TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::Dynamic(_)
+                | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) | TyView::Foreign(_) => None,
             };
             match next {
                 Some(t) => cur = t,
@@ -279,16 +294,17 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 if self.is_err(base_ty) {
                     return Ok(Flow::Done(self.common.err));
                 }
-                let (mut steps, _limit) = self.autoderef(base_ty, false)?;
+                let (mut steps, limit) = self.autoderef(base_ty, false)?;
                 if let Some(last) = steps.last().copied() {
                     if let TyView::Array(elem, _) = self.view(last.ty) {
                         let slice = self.mk(TyView::Slice(elem))?;
-                        steps.push(crate::machine::Step { ty: slice, overloaded: false });
+                        with alloc = self.alloc {
+                            steps.value_mut().try_push(crate::machine::Step { ty: slice, overloaded: false })
+                        }.map_err(|r| crate::error::table_alloc(r.why))?;
                     }
                 }
                 let index_trait = self.lang(LangItem::Index)?;
-                for i in 0..steps.len() {
-                    let step = steps[i];
+                for (i, step) in steps.iter().enumerate() {
                     if let Some(elem) = self.builtin_index(step.ty, idx)? {
                         // An array is indexed at its own step, so the slice step is never
                         // reached by the builtin case.
@@ -309,6 +325,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             return Ok(Flow::Done(out));
                         }
                     }
+                }
+                if limit {
+                    self.diag(DiagCode::RecursionLimit, At::Expr(e), About::found(base_ty));
+                    return Ok(Flow::Done(self.common.err));
                 }
                 if index_trait.is_none() {
                     self.missing_lang(LangItem::Index, At::Expr(e));
@@ -396,20 +416,19 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// `builtin_index`: an array or slice by `usize`, an integer variable, or a `LenRefinedIdx`
     /// (`usize is 0..LEN` interned as `TyView::Pat`).
     fn builtin_index(&mut self, base: Ty, idx: Ty) -> Result<Option<Ty>, Stop> {
-        let elem = match self.view(base) {
-            TyView::Array(t, _) | TyView::Slice(t) => t,
-            _ => return Ok(None),
-        };
+        let (TyView::Array(elem, _) | TyView::Slice(elem)) = self.view(base) else { return Ok(None) };
         let usize_ = self.common.usize_;
-        let ok = match self.view(idx) {
-            TyView::Uint(crate::ids::UintTy::Usize) => true,
-            TyView::Infer(Var { kind: VarKind::Int, .. }) => self.unify(idx, usize_)?,
-            TyView::Pat(pat_base, _) => {
-                let resolved = self.ty.shallow_resolve(pat_base);
-                self.decode_len_refined_idx(idx).is_some()
-                    && matches!(self.view(resolved), TyView::Uint(crate::ids::UintTy::Usize))
-            }
-            _ => false,
+        let index = self.view(idx);
+        let ok = if let TyView::Uint(crate::ids::UintTy::Usize) = index {
+            true
+        } else if let TyView::Infer(Var { kind: VarKind::Int, .. }) = index {
+            self.unify(idx, usize_)?
+        } else if let TyView::Pat(pat_base, _) = index {
+            let resolved = self.ty.shallow_resolve(pat_base);
+            self.decode_len_refined_idx(idx).is_some()
+                && matches!(self.view(resolved), TyView::Uint(crate::ids::UintTy::Usize))
+        } else {
+            false
         };
         Ok(if ok { Some(elem) } else { None })
     }

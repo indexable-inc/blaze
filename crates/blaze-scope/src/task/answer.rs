@@ -3,6 +3,7 @@
 #![blaze::sans_io]
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_surface::{
@@ -122,9 +123,9 @@ fn entry<N: Name, R: Records<N>>(module: ItemKey, records: &R, alloc: Alloc<'_>)
     };
     match records.held(parent) {
         Held::Scope { scope, .. } => {
-            let len = scope.mark(module).unwrap_or(0) as usize;
+            let len = idx(scope.mark(module).unwrap_or(0));
             let textual = scope.textual();
-            Ok(textual_digest(&textual[..len.min(textual.len())], alloc))
+            Ok(textual_digest(textual.get(..len).unwrap_or(textual), alloc))
         }
         Held::Failed { .. } => Ok(textual_digest::<N>(&[], alloc)),
         Held::Variants { .. } | Held::Unknown => Err(Lack::Wait(parent)),

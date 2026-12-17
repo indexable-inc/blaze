@@ -27,8 +27,14 @@ pub struct PublicApiSlice<'a> {
 
 impl CrateScope<'_> {
     /// Borrow the writer's result without decoding it or walking the crate again.
+    /// If the public record was replaced, an invalid layout yields no declarations
+    /// and iteration stops at the first malformed row. Use [`PublicApiSlice::read`]
+    /// to validate externally supplied bytes and obtain the precise error.
     pub fn public_api(&self) -> PublicApiSlice<'_> {
-        let rows = scope_record::declarations(&self.record).expect("writer produced invalid BZCS layout");
+        let rows = match scope_record::declarations(&self.record) {
+            Ok(rows) => rows,
+            Err(_) => &[],
+        };
         PublicApiSlice { bytes: &self.record, rows }
     }
 
@@ -54,10 +60,7 @@ impl<'a> PublicApiSlice<'a> {
 
     pub fn declarations(self) -> impl Iterator<Item = Declaration<'a>> {
         let mut rows = Cursor(self.rows);
-        core::iter::from_fn(move || {
-            if rows.0.is_empty() { return None }
-            Some(rows.declaration().expect("checked public declaration"))
-        })
+        core::iter::from_fn(move || rows.declaration()).fuse()
     }
 }
 
@@ -87,10 +90,7 @@ pub struct MemberView<'a> {
 impl<'a> Declaration<'a> {
     pub fn members(self) -> impl Iterator<Item = MemberView<'a>> {
         let mut members = Cursor(self.members);
-        core::iter::from_fn(move || {
-            if members.0.is_empty() { return None }
-            Some(members.member().expect("checked public member"))
-        })
+        core::iter::from_fn(move || members.member()).fuse()
     }
 }
 
@@ -106,8 +106,8 @@ struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.0.split_at_checked(n)?;
-        self.0 = tail;
+        let head = self.0.get(..n)?;
+        self.0 = self.0.get(n..)?;
         Some(head)
     }
 
@@ -129,7 +129,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn member(&mut self) -> Option<MemberView<'a>> {
-        let tag = self.take(1)?[0];
+        let tag = *self.take(1)?.first()?;
         let kind = ItemKind::from_byte(tag & !PROVIDED)?;
         if !matches!(kind, ItemKind::Function | ItemKind::TypeAlias | ItemKind::Const | ItemKind::Field | ItemKind::Variant) {
             return None;
@@ -138,8 +138,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn declaration(&mut self) -> Option<Declaration<'a>> {
-        let kind = ItemKind::from_byte(self.take(1)?[0])?;
-        let bits = self.take(1)?[0];
+        let kind = ItemKind::from_byte(*self.take(1)?.first()?)?;
+        let bits = *self.take(1)?.first()?;
         if bits & !(SELF | TRAIT | BLANKET) != 0 {
             return None;
         }
@@ -156,7 +156,9 @@ impl<'a> Cursor<'a> {
             | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::TraitAlias => {
                 bits == SELF && flags.is_empty()
             }
-            _ => false,
+            ItemKind::Module | ItemKind::Field | ItemKind::Variant | ItemKind::Use
+            | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall
+            | ItemKind::ExternCrate | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => false,
         };
         if !valid {
             return None;
@@ -182,7 +184,7 @@ pub(crate) fn validate(bytes: &[u8], base: usize) -> Result<(), RecordRead> {
         let at = end - start.len();
         let row = rows.declaration().ok_or(RecordRead::BadByte { at, what: TABLE })?;
         let encoded = &start[..start.len() - rows.0.len()];
-        if previous.is_some_and(|p| p > encoded) {
+        if previous.map_or(false, |p| p > encoded) {
             return Err(RecordRead::OutOfOrder { table: TABLE, at });
         }
         previous = Some(encoded);
@@ -196,7 +198,10 @@ pub(crate) fn validate(bytes: &[u8], base: usize) -> Result<(), RecordRead> {
                 ItemKind::Trait | ItemKind::Impl => matches!(member.kind, ItemKind::Function | ItemKind::TypeAlias | ItemKind::Const),
                 ItemKind::Struct | ItemKind::Union => member.kind == ItemKind::Field,
                 ItemKind::Enum => member.kind == ItemKind::Variant,
-                _ => false,
+                ItemKind::Function | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias
+                | ItemKind::TraitAlias | ItemKind::Module | ItemKind::Field | ItemKind::Variant
+                | ItemKind::Use | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall
+                | ItemKind::ExternCrate | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => false,
             };
             let can_provide = row.kind == ItemKind::Trait && matches!(member.kind, ItemKind::Function | ItemKind::Const);
             if !valid || member.provided && !can_provide {
@@ -204,7 +209,7 @@ pub(crate) fn validate(bytes: &[u8], base: usize) -> Result<(), RecordRead> {
             }
             // Field position and variant order carry meaning. Only associated
             // items are ordered by their signatures.
-            if matches!(row.kind, ItemKind::Trait | ItemKind::Impl) && last.is_some_and(|p| p > member) {
+            if matches!(row.kind, ItemKind::Trait | ItemKind::Impl) && last.map_or(false, |p| p > member) {
                 return Err(RecordRead::OutOfOrder { table: "public members", at });
             }
             last = Some(member);
@@ -319,14 +324,8 @@ pub(crate) fn project<'a, 'b>(
                     blaze_zir::HeaderError::NoSelfType => "impl outline and header without self type",
                 },
             })?;
-        let resolve = |ty: &'a str| paths::head(names, built, source, ty, &header.params, &reachable);
-        let paths::Head::Visible { key: self_key, parameter: blanket } = resolve(header.self_ty) else {
+        let Some(paths::Heads { self_key, trait_key, blanket }) = paths::heads(names, built, source, &header, &reachable)? else {
             continue;
-        };
-        let trait_key = match header.trait_.map(resolve) {
-            Some(paths::Head::Private) => continue,
-            Some(paths::Head::Visible { key, .. }) => key,
-            None => None,
         };
         if self_key.is_none() && trait_key.is_none() {
             continue;

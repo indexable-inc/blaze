@@ -6,63 +6,69 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, take_option};
+use blaze_own::{Alloc, DropWith, replace_linear};
 
-// A stored fn(T) would make T invariant, preventing a short borrow of
-// nested owners such as Env::vars. A typed destructor keeps it covariant.
-pub(crate) struct Guarded<'a, T: DropWith<Alloc<'a>>> {
-    inner: Option<(T, Alloc<'a>)>,
+// Only reserve a bounded initial buffer. Further growth follows actual writes.
+const INITIAL_BYTES: usize = 64 * 1024;
+
+// An empty container owns no allocation and can replace the live value at teardown.
+pub(crate) trait Container<'a>: DropWith<Alloc<'a>> {
+    fn empty() -> Self;
 }
 
-pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
-    alloc: Alloc<'a>,
-) -> Guarded<'a, T> {
-    Guarded { inner: Some((value, alloc)) }
+impl<'a, T> Container<'a> for Vec<T> {
+    fn empty() -> Self { Self::new() }
+}
+
+impl<'a> Container<'a> for String {
+    fn empty() -> Self { Self::new() }
 }
 
 #[cfg(feature = "runner")]
-impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
+impl<'a, K, V> Container<'a> for blaze_own::cap::BTreeMap<K, V> {
+    fn empty() -> Self { Self::new() }
+}
+
+// A typed destructor keeps T covariant for short borrows such as Env::vars.
+pub(crate) struct Guarded<'a, T: Container<'a>>(pub(crate) T, Alloc<'a>);
+
+pub(crate) fn guard<'a, T: Container<'a>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, T> {
+    Guarded(value, alloc)
+}
+
+#[cfg(feature = "runner")]
+impl<'a, T: Container<'a>> Guarded<'a, T> {
+    pub(crate) fn allocator(&self) -> Alloc<'a> {
+        self.1
+    }
+
     pub(crate) fn dismiss(#[blaze::consumes] mut self) -> (T, Alloc<'a>) {
-        take_option(&mut self.inner).expect("guard owns its value until dismissal")
+        (replace_linear(&mut self.0, T::empty()), self.1)
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
+impl<'a, T: Container<'a>> Drop for Guarded<'a, T> {
     fn drop(&mut self) {
-        if let Some((value, alloc)) = take_option(&mut self.inner) {
-            value.drop_with(alloc);
-        }
+        replace_linear(&mut self.0, T::empty()).drop_with(self.1);
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>>> Deref for Guarded<'a, T> {
-    type Target = (T, Alloc<'a>);
-
-    fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().expect("guard owns its value until dismissal")
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.as_mut().expect("guard owns its value until dismissal")
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>> + fmt::Debug> fmt::Debug for Guarded<'a, T> {
+impl<'a, T: Container<'a> + fmt::Debug> fmt::Debug for Guarded<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.0, f)
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>> + PartialEq> PartialEq for Guarded<'a, T> {
+impl<'a, T: Container<'a> + PartialEq> PartialEq for Guarded<'a, T> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<'a, T: DropWith<Alloc<'a>> + Eq> Eq for Guarded<'a, T> {}
+impl<'a, T: Container<'a> + Eq> Eq for Guarded<'a, T> {}
 
 /// A scratch vector that releases its allocation on every exit path.
 #[cfg(feature = "runner")]
@@ -75,7 +81,7 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        Self(GuardedVec::<T>::with_capacity(capacity).0)
     }
 }
 
@@ -98,15 +104,7 @@ impl<T> DerefMut for Scratch<'_, T> {
 /// Keep the first of each equal run in an already sorted vector.
 #[cfg(feature = "runner")]
 pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
+    values.dedup();
 }
 
 /// An owned sequence. Only the slice is exposed, keeping storage paired with its grant.
@@ -128,7 +126,8 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        let limit = INITIAL_BYTES / core::mem::size_of::<T>().max(1);
+        Self(guard(Vec::with_capacity(capacity.min(limit)), alloc))
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
@@ -176,9 +175,11 @@ impl<'a, T> GuardedVec<'a, T> {
     // Move survivors into the prefix in input order. Truncation drops each
     // discarded owner once, and a panicking predicate leaves all slots valid.
     fn compact(&mut self, mut keep: impl FnMut(&T, Option<&T>) -> bool) {
-        let mut kept = 0;
+        let mut kept = 0usize;
         for i in 0..self.len() {
-            if keep(&self[i], self[..kept].last()) {
+            let Some(value) = self.get(i) else { break };
+            let previous = kept.checked_sub(1).and_then(|at| self.get(at));
+            if keep(value, previous) {
                 if kept != i {
                     self.swap(kept, i);
                 }
@@ -193,7 +194,7 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     pub fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
-        self.compact(|value, previous| previous.is_none_or(|first| !same(value, first)));
+        self.compact(|value, previous| !previous.is_some_and(|first| same(value, first)));
     }
 
     pub fn dedup(&mut self)
@@ -301,15 +302,21 @@ impl<'a> GuardedString<'a> {
     }
 
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(String::with_capacity(capacity), alloc))
+        Self(guard(String::with_capacity(capacity.min(INITIAL_BYTES)), alloc))
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
         with alloc = alloc { Self::with_capacity(capacity) }
     }
 
+    /// Keep at most `len` bytes, ending at the preceding UTF-8 boundary.
     pub fn truncate(&mut self, len: usize) {
-        self.0.0.truncate(len);
+        let text = self.as_str();
+        let mut end = len.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.0.truncate(end);
     }
 
     pub fn new() -> Self using alloc: Alloc<'a> {
@@ -439,7 +446,7 @@ fn filtered_and_unread_owners_are_released_once() {
         rows.dedup_by(|later, first| later.0 == first.0);
         assert_eq!(dropped.get(), 2);
         let mut iter = rows.into_iter();
-        let first = iter.next().expect("first survivor");
+        let Some(first) = iter.next() else { panic!("first survivor") };
         assert_eq!(first.0.as_str(), "a");
         drop(iter);
         assert_eq!(dropped.get(), 4);

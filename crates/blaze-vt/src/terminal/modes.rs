@@ -90,47 +90,47 @@ pub enum Mode {
 
 /// Every mode: itself, its number, whether it is ANSI, its default.
 pub const MODES: [(Mode, u16, bool, bool); 41] = [
-    (Mode::DisableKeyboard, 2, true, false),
-    (Mode::Insert, 4, true, false),
-    (Mode::SendReceive, 12, true, true),
-    (Mode::Linefeed, 20, true, false),
-    (Mode::CursorKeys, 1, false, false),
-    (Mode::Col132, 3, false, false),
-    (Mode::SlowScroll, 4, false, false),
-    (Mode::ReverseColors, 5, false, false),
-    (Mode::Origin, 6, false, false),
-    (Mode::Wraparound, 7, false, true),
-    (Mode::Autorepeat, 8, false, false),
-    (Mode::MouseX10, 9, false, false),
-    (Mode::CursorBlinking, 12, false, false),
-    (Mode::CursorVisible, 25, false, true),
-    (Mode::EnableMode3, 40, false, false),
-    (Mode::ReverseWrap, 45, false, false),
-    (Mode::AltScreenLegacy, 47, false, false),
-    (Mode::KeypadKeys, 66, false, false),
-    (Mode::BackarrowKey, 67, false, false),
-    (Mode::EnableLeftRightMargin, 69, false, false),
-    (Mode::MouseNormal, 1000, false, false),
-    (Mode::MouseButton, 1002, false, false),
-    (Mode::MouseAny, 1003, false, false),
-    (Mode::FocusEvent, 1004, false, false),
-    (Mode::MouseUtf8, 1005, false, false),
-    (Mode::MouseSgr, 1006, false, false),
-    (Mode::MouseAlternateScroll, 1007, false, true),
-    (Mode::MouseUrxvt, 1015, false, false),
-    (Mode::MouseSgrPixels, 1016, false, false),
-    (Mode::IgnoreKeypadWithNumlock, 1035, false, true),
-    (Mode::AltEscPrefix, 1036, false, true),
-    (Mode::AltSendsEscape, 1039, false, false),
-    (Mode::ReverseWrapExtended, 1045, false, false),
-    (Mode::AltScreen, 1047, false, false),
-    (Mode::SaveCursor, 1048, false, false),
-    (Mode::AltScreenSaveCursorClear, 1049, false, false),
-    (Mode::BracketedPaste, 2004, false, false),
-    (Mode::SynchronizedOutput, 2026, false, false),
-    (Mode::GraphemeCluster, 2027, false, false),
-    (Mode::ReportColorScheme, 2031, false, false),
-    (Mode::InBandSizeReports, 2048, false, false),
+    Mode::DisableKeyboard.entry(),
+    Mode::Insert.entry(),
+    Mode::SendReceive.entry(),
+    Mode::Linefeed.entry(),
+    Mode::CursorKeys.entry(),
+    Mode::Col132.entry(),
+    Mode::SlowScroll.entry(),
+    Mode::ReverseColors.entry(),
+    Mode::Origin.entry(),
+    Mode::Wraparound.entry(),
+    Mode::Autorepeat.entry(),
+    Mode::MouseX10.entry(),
+    Mode::CursorBlinking.entry(),
+    Mode::CursorVisible.entry(),
+    Mode::EnableMode3.entry(),
+    Mode::ReverseWrap.entry(),
+    Mode::AltScreenLegacy.entry(),
+    Mode::KeypadKeys.entry(),
+    Mode::BackarrowKey.entry(),
+    Mode::EnableLeftRightMargin.entry(),
+    Mode::MouseNormal.entry(),
+    Mode::MouseButton.entry(),
+    Mode::MouseAny.entry(),
+    Mode::FocusEvent.entry(),
+    Mode::MouseUtf8.entry(),
+    Mode::MouseSgr.entry(),
+    Mode::MouseAlternateScroll.entry(),
+    Mode::MouseUrxvt.entry(),
+    Mode::MouseSgrPixels.entry(),
+    Mode::IgnoreKeypadWithNumlock.entry(),
+    Mode::AltEscPrefix.entry(),
+    Mode::AltSendsEscape.entry(),
+    Mode::ReverseWrapExtended.entry(),
+    Mode::AltScreen.entry(),
+    Mode::SaveCursor.entry(),
+    Mode::AltScreenSaveCursorClear.entry(),
+    Mode::BracketedPaste.entry(),
+    Mode::SynchronizedOutput.entry(),
+    Mode::GraphemeCluster.entry(),
+    Mode::ReportColorScheme.entry(),
+    Mode::InBandSizeReports.entry(),
 ];
 
 impl Mode {
@@ -139,16 +139,68 @@ impl Mode {
         MODES.iter().find(|m| m.1 == value && m.2 == ansi).map(|m| m.0)
     }
 
+    /// Bit position, wire number, ANSI flag and default.
+    const fn properties(self) -> (u32, u16, bool, bool) {
+        match self {
+            Self::DisableKeyboard => (0, 2, true, false),
+            Self::Insert => (1, 4, true, false),
+            Self::SendReceive => (2, 12, true, true),
+            Self::Linefeed => (3, 20, true, false),
+            Self::CursorKeys => (4, 1, false, false),
+            Self::Col132 => (5, 3, false, false),
+            Self::SlowScroll => (6, 4, false, false),
+            Self::ReverseColors => (7, 5, false, false),
+            Self::Origin => (8, 6, false, false),
+            Self::Wraparound => (9, 7, false, true),
+            Self::Autorepeat => (10, 8, false, false),
+            Self::MouseX10 => (11, 9, false, false),
+            Self::CursorBlinking => (12, 12, false, false),
+            Self::CursorVisible => (13, 25, false, true),
+            Self::EnableMode3 => (14, 40, false, false),
+            Self::ReverseWrap => (15, 45, false, false),
+            Self::AltScreenLegacy => (16, 47, false, false),
+            Self::KeypadKeys => (17, 66, false, false),
+            Self::BackarrowKey => (18, 67, false, false),
+            Self::EnableLeftRightMargin => (19, 69, false, false),
+            Self::MouseNormal => (20, 1000, false, false),
+            Self::MouseButton => (21, 1002, false, false),
+            Self::MouseAny => (22, 1003, false, false),
+            Self::FocusEvent => (23, 1004, false, false),
+            Self::MouseUtf8 => (24, 1005, false, false),
+            Self::MouseSgr => (25, 1006, false, false),
+            Self::MouseAlternateScroll => (26, 1007, false, true),
+            Self::MouseUrxvt => (27, 1015, false, false),
+            Self::MouseSgrPixels => (28, 1016, false, false),
+            Self::IgnoreKeypadWithNumlock => (29, 1035, false, true),
+            Self::AltEscPrefix => (30, 1036, false, true),
+            Self::AltSendsEscape => (31, 1039, false, false),
+            Self::ReverseWrapExtended => (32, 1045, false, false),
+            Self::AltScreen => (33, 1047, false, false),
+            Self::SaveCursor => (34, 1048, false, false),
+            Self::AltScreenSaveCursorClear => (35, 1049, false, false),
+            Self::BracketedPaste => (36, 2004, false, false),
+            Self::SynchronizedOutput => (37, 2026, false, false),
+            Self::GraphemeCluster => (38, 2027, false, false),
+            Self::ReportColorScheme => (39, 2031, false, false),
+            Self::InBandSizeReports => (40, 2048, false, false),
+        }
+    }
+
+    const fn entry(self) -> (Self, u16, bool, bool) {
+        let (_, number, ansi, default) = self.properties();
+        (self, number, ansi, default)
+    }
+
     pub const fn bit(self) -> u64 {
-        1 << self as u8
+        1 << self.properties().0
     }
 
     pub fn value(self) -> u16 {
-        MODES[self as usize].1
+        self.properties().1
     }
 
     pub fn is_ansi(self) -> bool {
-        MODES[self as usize].2
+        self.properties().2
     }
 }
 

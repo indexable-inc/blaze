@@ -153,14 +153,14 @@ pub trait CloneIn<B: Allocator> {
     }
 
     /// Copies of `values` written at `dst.add(*count)`, `dst.add(*count + 1)`, .., `*count`
-    /// counting each as it lands, up to the first refusal: what every `clone_in` of a collection
-    /// of values goes through. One at a time here; the `Copy` impl makes it one block copy
-    /// (`spec`'s notes). Not for implementations to override.
+    /// counting each as it lands, up to the first refusal. The `Copy` impl makes one block copy.
     ///
     /// # Safety
     ///
-    /// The `values.len()` slots from `dst.add(*count)` are in one allocation, hold no value and
-    /// do not overlap `values`.
+    /// `dst` must be non-null and aligned even for an empty copy or zero-sized elements.
+    /// The offset to `dst.add(*count)` must be valid, and the next `values.len()` slots
+    /// must be empty and exclusively writable. Any bytes written must lie in one
+    /// allocation and be disjoint from `values`, `count` and `alloc`. The final count must fit in `usize`.
     #[doc(hidden)]
     #[inline]
     unsafe fn try_clone_slice_in(
@@ -173,14 +173,31 @@ pub trait CloneIn<B: Allocator> {
         Self: Sized,
         B: Clone,
     {
-        for value in values {
-            let copy = value.try_clone_in(alloc.clone())?;
-            // SAFETY: slot `*count` is one of the empty slots the caller gave.
-            unsafe { dst.add(*count).write(copy) };
-            *count += 1;
-        }
-        Ok(())
+        // SAFETY: the caller supplies room for all of `values`.
+        unsafe { try_clone_slice_in(values, dst, count, alloc) }
     }
+}
+
+/// Containers must maintain their own initialized length. Even the unsafe
+/// method on the safe `CloneIn` trait can be overridden without unsafe code.
+///
+/// # Safety
+///
+/// As for [`CloneIn::try_clone_slice_in`].
+#[inline]
+pub(crate) unsafe fn try_clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(
+    values: &[T],
+    dst: *mut T::In,
+    count: &mut usize,
+    alloc: &B,
+) -> Result<(), AllocFailure> {
+    for value in values {
+        let copy = value.try_clone_in(alloc.clone())?;
+        // SAFETY: slot `*count` is one of the empty slots the caller gave.
+        unsafe { dst.add(*count).write(copy) };
+        *count += 1;
+    }
+    Ok(())
 }
 
 /// A `Copy` value is its own copy and allocates nothing.
@@ -193,6 +210,9 @@ impl<T: Copy, B: Allocator> CloneIn<B> for T {
     }
 
     /// One block copy: each value's copy is the value itself.
+    ///
+    /// # Safety
+    /// Supply the empty, disjoint slots and representable count required by `CloneIn::try_clone_slice_in`.
     #[inline]
     unsafe fn try_clone_slice_in(values: &[T], dst: *mut T, count: &mut usize, _alloc: &B) -> Result<(), AllocFailure>
     where

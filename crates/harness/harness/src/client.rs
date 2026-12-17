@@ -1,6 +1,6 @@
 //! `harness` client: talks to harnessd (starting it if needed), shows the session tree, and
 //! attaches to a session with raw passthrough. Ctrl-] inside a session returns to the tree.
-use crate::err::{Context, Error, Result, bail, err};
+use crate::err::{Context, Error, Result};
 use crate::frame_io;
 use crate::paths;
 use crate::proto::{self, Down, H, Reply, Request, SessionInfo, Up};
@@ -36,17 +36,20 @@ impl Ctl {
         send(&mut self.stream, &Up::Req(r), a).await?;
         match recv(&mut self.stream, a).await? {
             Down::Reply(reply) => Ok(reply),
-            Down::Error { error } => bail!("{error}"),
-            m => bail!("harnessd answered a request with {}", proto::describe(&m, a)),
+            Down::Error { error } => Err(Error::msg(proto::owned(&error))),
+            m @ (Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+                Err(Error::msg(format!("harnessd answered a request with {}", proto::describe(&m, a))))
+            }
         }
     }
 
     /// `list`'s sessions.
     pub async fn list(&mut self, all: bool, chats: bool) -> Result<proto::List<SessionInfo>> {
-        match self.req(Request::List { all, chats }).await? {
-            Reply::Sessions { sessions, .. } => Ok(sessions),
-            r => bail!("harnessd answered list with {}", proto::describe(&r, self.a)),
-        }
+        let reply = self.req(Request::List { all, chats }).await?;
+        let Reply::Sessions { sessions, .. } = reply else {
+            return Err(Error::msg(format!("harnessd answered list with {}", proto::describe(&reply, self.a))))
+        };
+        Ok(sessions)
     }
 
     /// A request whose reply is an open record (runs, objects), in `self.a`.
@@ -54,24 +57,27 @@ impl Ctl {
         match self.req(r).await? {
             Reply::Record(m) => Ok(proto::Value::Map(m)),
             Reply::Ok => Ok(blaze_data::value!(in self.a; {"ok": true})),
-            r => bail!("harnessd answered with {} where a record belongs", proto::describe(&r, self.a)),
+            r @ (Reply::Spawned { .. } | Reply::Sessions { .. } | Reply::Daemon { .. } | Reply::Last { .. }
+                | Reply::Screen { .. } | Reply::Attached { .. } | Reply::Watching | Reply::Listening
+                | Reply::Browser { .. } | Reply::Github { .. } | Reply::GithubChecks { .. } | Reply::Page { .. }
+                | Reply::Aside { .. }) => Err(Error::msg(format!("harnessd answered with {} where a record belongs", proto::describe(&r, self.a)))),
         }
     }
 }
 
 /// One message to the daemon, its bytes in `a`.
 pub async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
-    frame_io::write(w, T_CBOR, &proto::encode(m, a), a).await?;
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await?;
     Ok(())
 }
 
 /// The daemon's next message (a T_CBOR frame), read into `a`.
 pub async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
-    let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| err!("harnessd closed the connection"))?;
+    let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| Error::msg("harnessd closed the connection"))?;
     if t != T_CBOR {
-        bail!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs");
+        return Err(Error::msg(format!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs")));
     }
-    decode_down(&payload, a)
+    decode_down(payload.as_slice(), a)
 }
 
 fn decode_down(payload: &[u8], a: H) -> Result<Down> {
@@ -110,13 +116,28 @@ pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
     send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a).await?;
     let answer = match tokio::time::timeout(HELLO_WAIT, recv(s, a)).await {
         Ok(answer) => answer?,
-        Err(_) => return Err(NoHello { pid: s.peer_cred().ok().and_then(|c| c.pid()), sock: paths::sock() }.into()),
+        Err(_) => return Err(NoHello { pid: s.peer_cred().context("read daemon peer credentials")?.pid(), sock: paths::sock() }.into()),
     };
     match answer {
         Down::Hello { schema, .. } if schema == harness_proto::SCHEMA => Ok(()),
-        Down::Hello { schema, .. } => bail!("harnessd speaks harness schema {schema}, this client {}", harness_proto::SCHEMA),
-        Down::Error { error } => bail!("harnessd refused the connection: {error}"),
-        m => bail!("harnessd answered the hello with {}", proto::describe(&m, a)),
+        Down::Hello { schema, .. } => Err(Error::msg(format!("harnessd speaks harness schema {schema}, this client {}", harness_proto::SCHEMA))),
+        Down::Error { error } => Err(Error::msg(format!("harnessd refused the connection: {error}"))),
+        m @ (Down::Reply(_) | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+            Err(Error::msg(format!("harnessd answered the hello with {}", proto::describe(&m, a))))
+        }
+    }
+}
+
+/// Only a missing or stale socket means the daemon can be treated as absent.
+async fn connect_daemon(sock: &std::path::Path) -> Result<Option<UnixStream>> {
+    use std::io::ErrorKind;
+    loop {
+        match UnixStream::connect(sock).await {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(None),
+            Err(e) => return Err(Error::msg(format!("connect {}: {e}", sock.display()))),
+        }
     }
 }
 
@@ -125,61 +146,82 @@ pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
 /// a few seconds. The messages are held in `a`.
 pub async fn stop(a: H) -> Result<()> {
     let sock = paths::sock();
-    let Ok(mut s) = UnixStream::connect(&sock).await else {
+    let Some(mut s) = connect_daemon(&sock).await? else {
         println!("harnessd is not running (nothing listens at {})", sock.display());
         return Ok(());
     };
     let refused = match hello(&mut s, a).await {
         Ok(()) => {
-            let _ = Ctl { stream: s, a }.req(Request::Shutdown).await;
-            return Ok(());
+            // Shutdown exits without a reply. Only a clean frame boundary counts as EOF.
+            send(&mut s, &Up::Req(Request::Shutdown), a).await?;
+            return match frame_io::read(&mut s, a).await? {
+                None => Ok(()),
+                Some((T_CBOR, payload)) => match decode_down(payload.as_slice(), a)? {
+                    Down::Error { error } => Err(Error::msg(format!("shutting down harnessd: {error}"))),
+                    m @ (Down::Reply(_) | Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+                        Err(Error::msg(format!("unexpected shutdown response: {}", proto::describe(&m, a))))
+                    }
+                },
+                Some((tag, _)) => Err(Error::msg(format!("unexpected shutdown frame {tag}"))),
+            };
         }
         Err(e) => e,
     };
-    let Some(pid) = s.peer_cred().ok().and_then(|c| c.pid()) else {
+    let Some(pid) = s.peer_cred().context("read daemon peer credentials")?.pid() else {
         return Err(refused.context(format!("stopping harnessd at {}: its pid is unknown, so it cannot be signalled", sock.display())));
     };
-    // SAFETY: kill(2) with a pid and a signal number; no memory is shared.
-    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-        let e = std::io::Error::last_os_error();
+    let peer = crate::daemon::SignalTarget::Process(u32::try_from(pid).context("invalid daemon pid")?);
+    if let Err(e) = peer.send(libc::SIGTERM) {
         return Err(refused.context(format!("stopping harnessd pid {pid} ({}): SIGTERM failed: {e}", sock.display())));
     }
     for _ in 0..60 {
-        // SAFETY: signal 0 only checks that the process exists.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if let Err(e) = peer.send(0) {
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                return Err(refused.context(format!("checking harnessd pid {pid}: {e}")));
+            }
             println!("stopped harnessd pid {pid} with SIGTERM ({refused:#})");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    bail!("harnessd pid {pid} ({}) is still running 3s after SIGTERM; kill it with `kill -9 {pid}`", sock.display())
+    Err(Error::msg(format!("harnessd pid {pid} ({}) is still running 3s after SIGTERM; kill it with `kill -9 {pid}`", sock.display())))
 }
 
 /// Connect to harnessd, starting it detached (own session, log file) if nothing is listening.
 pub async fn ensure_daemon() -> Result<UnixStream> {
     let sock = paths::sock();
-    if let Ok(s) = UnixStream::connect(&sock).await {
+    if let Some(s) = connect_daemon(&sock).await? {
         return Ok(s);
     }
     std::fs::create_dir_all(paths::home())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log())?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    // SAFETY: the child hook captures nothing and calls only async-signal-safe
+    // setsid (no pointer arguments). On failure it copies errno directly into
+    // an OS error without formatting, allocation, locking or unwinding.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
-    cmd.spawn().context("start harnessd")?;
+    let mut child = tokio::process::Command::from(cmd).spawn().context("start harnessd")?;
+    tokio::spawn(async move {
+        if let Err(e) = child.wait().await {
+            eprintln!("waiting for harnessd: {e}");
+        }
+    });
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(s) = UnixStream::connect(&sock).await {
+        if let Some(s) = connect_daemon(&sock).await? {
             return Ok(s);
         }
     }
-    bail!("harnessd did not start; see {}", paths::log().display())
+    Err(Error::msg(format!("harnessd did not start; see {}", paths::log().display())))
 }
 
 fn term_size() -> (u16, u16) {
@@ -196,7 +238,7 @@ enum AttachEnd {
 
 struct Ui {
     ctl: Ctl,
-    keys: mpsc::UnboundedReceiver<Vec<u8>>,
+    keys: mpsc::Receiver<Vec<u8>>,
     winch: tokio::signal::unix::Signal,
     cwd: String,
 }
@@ -209,23 +251,38 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
         Some((kind, args)) => {
             let (cols, rows) = term_size();
             let r = ctl.req(spawn_req(kind, args, &cwd, cols, rows, a)).await?;
-            let Reply::Spawned { id } = r else { bail!("harnessd answered spawn with {}", proto::describe(&r, a)) };
+            let Reply::Spawned { id } = r else { return Err(Error::msg(format!("harnessd answered spawn with {}", proto::describe(&r, a)))) };
             Some(id)
         }
-        None => match ctl.req(Request::Last).await? {
-            Reply::Last { id } => id,
-            r => bail!("harnessd answered last with {}", proto::describe(&r, a)),
+        None => {
+            let reply = ctl.req(Request::Last).await?;
+            let Reply::Last { id } = reply else { return Err(Error::msg(format!("harnessd answered last with {}", proto::describe(&reply, a)))) };
+            id
         },
     };
 
     // One reader owns stdin for the whole run; tree mode and attach mode both consume its bytes.
-    let (ktx, keys) = mpsc::unbounded_channel();
+    // At most 64 KiB queued while the UI waits on the daemon.
+    let (ktx, keys) = mpsc::channel(16);
     std::thread::spawn(move || {
         use std::io::Read;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
-        while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 || ktx.send(buf[..n].to_vec()).is_err() {
+        loop {
+            let n = match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("reading terminal input: {e}");
+                    break;
+                }
+            };
+            let Some(input) = buf.get(..n) else {
+                eprintln!("reading terminal input: invalid byte count {n}");
+                break;
+            };
+            if ktx.blocking_send(input.to_vec()).is_err() {
                 break;
             }
         }
@@ -234,9 +291,8 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let mut ui = Ui { ctl, keys, winch, cwd };
 
     crossterm::terminal::enable_raw_mode()?;
-    let mut out = std::io::stdout();
-    crossterm::execute!(out, crossterm::terminal::EnterAlternateScreen)?;
-    let result = async {
+    let mut result = async {
+        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
         let mut status = String::new();
         loop {
             if let Some(id) = target.take() {
@@ -257,9 +313,19 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     }
     .await;
     let mut out = std::io::stdout();
-    let _ = out.write_all(RESET_MODES);
-    let _ = crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen);
-    let _ = crossterm::terminal::disable_raw_mode();
+    // Attempt every restoration even if entering the alternate screen failed.
+    for (action, restored) in [
+        ("reset terminal modes", out.write_all(RESET_MODES)),
+        ("leave alternate screen", crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen)),
+        ("disable raw mode", crossterm::terminal::disable_raw_mode()),
+    ] {
+        if let Err(e) = restored {
+            result = Err(match result {
+                Ok(()) => Error::msg(format!("{action}: {e}")),
+                Err(prior) => Error::msg(format!("{prior}; {action}: {e}")),
+            });
+        }
+    }
     result
 }
 
@@ -270,38 +336,56 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     let (cols, rows) = term_size();
     send(&mut stream, &Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events: false }), a).await?;
     match recv(&mut stream, a).await? {
-        Down::Reply(Reply::Attached { .. }) => {}
-        Down::Error { error } => bail!("{error}"),
-        m => bail!("harnessd answered attach with {}", proto::describe(&m, a)),
+        Down::Reply(reply) => {
+            if !matches!(reply, Reply::Attached { .. }) {
+                return Err(Error::msg(format!("harnessd answered attach with {}", proto::describe(&Down::Reply(reply), a))))
+            }
+        }
+        Down::Error { error } => return Err(Error::msg(proto::owned(&error))),
+        m @ (Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+            return Err(Error::msg(format!("harnessd answered attach with {}", proto::describe(&m, a))))
+        }
     }
     let (mut r, mut w) = stream.into_split();
     let mut stdout = tokio::io::stdout();
     stdout.write_all(b"\x1b[0m\x1b[H\x1b[2J").await?;
     // Frames arrive through a channel so the select! below stays cancel-safe.
-    let (tx, mut frames) = mpsc::unbounded_channel();
+    // A frame can be MAX_FRAME bytes. Backpressure the socket behind slow stdout.
+    let (tx, mut frames) = mpsc::channel(1);
     let pump = tokio::spawn(async move {
-        while let Ok(Some(f)) = frame_io::read(&mut r, a).await {
-            if tx.send(f).is_err() {
-                break;
+        while let Ok(slot) = tx.reserve().await {
+            match frame_io::read(&mut r, a).await {
+                Ok(Some(f)) => slot.send(Ok(f)),
+                Ok(None) => break,
+                Err(e) => {
+                    slot.send(Err(e));
+                    break;
+                }
             }
         }
     });
     let _abort = AbortOnDrop(pump);
     loop {
         tokio::select! {
-            f = frames.recv() => match f {
-                Some((T_DATA, b)) => { stdout.write_all(&b).await?; stdout.flush().await?; }
-                Some((T_CBOR, b)) => match decode_down(&b, a)? {
-                    Down::Exit { code } => return Ok(AttachEnd::Exited(code)),
-                    m => bail!("harnessd sent {} on an attach stream", proto::describe(&m, a)),
+            f = frames.recv() => match f.transpose()? {
+                Some((T_DATA, b)) => { stdout.write_all(b.as_slice()).await?; stdout.flush().await?; }
+                Some((T_CBOR, b)) => {
+                    let message = decode_down(b.as_slice(), a)?;
+                    let Down::Exit { code } = message else {
+                        return Err(Error::msg(format!("harnessd sent {} on an attach stream", proto::describe(&message, a))))
+                    };
+                    return Ok(AttachEnd::Exited(code));
                 },
-                Some((t, _)) => bail!("harnessd sent a frame of type {t} on a terminal attach stream"),
-                None => bail!("daemon closed the attach stream"),
+                Some((t, _)) => return Err(Error::msg(format!("harnessd sent a frame of type {t} on a terminal attach stream"))),
+                None => return Err(Error::msg("daemon closed the attach stream")),
             },
             k = ui.keys.recv() => {
-                let k = k.ok_or_else(|| err!("stdin closed"))?;
+                let k = k.ok_or_else(|| Error::msg("stdin closed"))?;
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
-                    if pos > 0 { frame_io::write(&mut w, T_DATA, &k[..pos], a).await?; }
+                    if pos > 0 {
+                        let input = k.get(..pos).ok_or_else(|| Error::msg(format!("invalid terminal detach position {pos}")))?;
+                        frame_io::write(&mut w, T_DATA, input, a).await?;
+                    }
                     send(&mut w, &Up::Detach, a).await?;
                     return Ok(AttachEnd::Detached);
                 }
@@ -351,7 +435,7 @@ fn ordered(list: &[SessionInfo]) -> Vec<(&SessionInfo, usize)> {
 }
 
 fn age(ms: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let now = crate::runs::now_ms();
     let s = now.saturating_sub(ms) / 1000;
     match s {
         0..60 => format!("{s}s"),
@@ -398,7 +482,7 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     loop {
         let list = ui.ctl.list(false, false).await?;
-        let rows = tree_lines(&list);
+        let rows = tree_lines(list.as_slice());
         if let Some(sel) = state.selected() {
             if sel >= rows.len() {
                 state.select(rows.len().checked_sub(1));
@@ -429,7 +513,7 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
             );
         })?;
         let key = tokio::select! {
-            k = ui.keys.recv() => k.ok_or_else(|| err!("stdin closed"))?,
+            k = ui.keys.recv() => k.ok_or_else(|| Error::msg("stdin closed"))?,
             _ = tick.tick() => continue,
             _ = ui.winch.recv() => { terminal.autoresize()?; continue }
         };
@@ -448,10 +532,14 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
                 }
             }
             b"c" | b"x" | b"u" | b"s" => {
-                let kind = match key[0] { b'c' => "claude", b'x' => "codex", b'u' => "cursor", _ => "shell" };
+                let kind = match key.as_slice() { b"c" => "claude", b"x" => "codex", b"u" => "cursor", _ => "shell" };
                 match ui.ctl.req(spawn(kind)).await {
-                    Ok(Reply::Spawned { id }) => return Ok(Some(id)),
-                    Ok(r) => *status = format!("spawn {kind}: harnessd answered {}", proto::describe(&r, a)),
+                    Ok(reply) => {
+                        if let Reply::Spawned { id } = reply {
+                            return Ok(Some(id));
+                        }
+                        *status = format!("spawn {kind}: harnessd answered {}", proto::describe(&reply, a));
+                    }
                     Err(e) => *status = format!("spawn {kind}: {e:#}"),
                 }
             }

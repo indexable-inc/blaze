@@ -22,30 +22,81 @@ use crate::{Config, Driver, EditError, Error, Place, Records, Shared, arch};
 /// How long a test waits for another thread before it fails, naming what it waited for.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+#[test]
+fn registration_keeps_slot_words_readable_after_runtime_drop() {
+    let mut opts = crate::EmbedOpts::new(blaze_own::testing::heap().shared());
+    opts.slots = 1;
+    opts.area_bytes = crate::wide(sys::page().expect("system page size"));
+    let runtime = crate::EmbeddedRuntime::empty(opts).expect("empty runtime");
+    let registration = runtime.register_thread();
+    drop(runtime);
+    let reader = registration.begin();
+    assert_eq!(reader.shared().target(Slot(0)), Some(0));
+}
+
+#[test]
+fn mapping_includes_table_even_when_area_alone_fits_u64() {
+    let page = crate::wide(sys::page().expect("system page size"));
+    let area = u64::MAX & !(page - 1);
+    let config = Config { slots: 1, area };
+    let result = Driver::new_in(config, blaze_own::testing::heap().shared());
+    assert!(matches!(result, Err(Error::Reach(_))));
+}
+
+#[test]
+fn explicit_layout_rejects_slots_overlapping_stub_writes() {
+    let page = sys::page().expect("system page size");
+    let layout = crate::drive::DriverLayout {
+        slots: 3,
+        stubs: 16,
+        thunks: 128,
+        area: page,
+        area_len: crate::wide(page),
+    };
+    let result = Driver::new_with_layout(layout, blaze_own::testing::heap().shared());
+    assert!(matches!(result, Err(Error::Reach(_))));
+}
+
+#[test]
+fn failed_stub_installation_preserves_the_write_error() {
+    let page = sys::page().expect("system page size");
+    let layout = crate::drive::DriverLayout {
+        slots: 1,
+        stubs: 2 * page,
+        thunks: 128,
+        area: page,
+        area_len: crate::wide(page),
+    };
+    let result = Driver::new_with_layout(layout, blaze_own::testing::heap().shared());
+    assert!(matches!(result, Err(Error::Sys(why)) if why.call == "write" && why.at == layout.stubs));
+}
+
 /// The code of `extern "C" fn() -> u32 { n }`: `mov w0, #n; ret`.
 #[cfg(target_arch = "aarch64")]
-fn returns(n: u16) -> Vec<u8> {
+fn returns(n: u16) -> [u8; 8] {
     let mov = 0x5280_0000u32 | (u32::from(n) << 5);
     let ret = 0xd65f_03c0u32;
-    [mov.to_le_bytes(), ret.to_le_bytes()].concat()
+    let [a, b, c, d] = mov.to_le_bytes();
+    let [e, f, g, h] = ret.to_le_bytes();
+    [a, b, c, d, e, f, g, h]
 }
 
 /// The code of `extern "C" fn() -> u32 { n }`: `mov eax, n; ret`.
 #[cfg(target_arch = "x86_64")]
-fn returns(n: u16) -> Vec<u8> {
-    let mut code = vec![0xb8];
-    code.extend_from_slice(&u32::from(n).to_le_bytes());
-    code.push(0xc3);
-    code
+fn returns(n: u16) -> [u8; 6] {
+    let [a, b, c, d] = u32::from(n).to_le_bytes();
+    [0xb8, a, b, c, d, 0xc3]
 }
 
 /// Calls the function at `at`.
 fn call_at(at: usize) -> u32 {
+    assert_ne!(at, 0, "null test entry point");
+    let entry = core::ptr::with_exposed_provenance::<()>(at);
     // SAFETY: every caller passes the address of code this file placed, or of a stub or a
     // gate entry that leads to such code: a function `extern "C" fn() -> u32`, in a mapping
     // that is never unmapped (`sys::Code`), whose body the driver gives back to the system
     // only once no thread can be in it (what these tests are about).
-    let function: extern "C" fn() -> u32 = unsafe { core::mem::transmute(at) };
+    let function: extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry) };
     function()
 }
 
@@ -59,14 +110,15 @@ fn call(shared: &Shared, slot: u32) -> u32 {
 /// The records of a test: code by record id.
 #[derive(Default)]
 struct Table {
-    code: BTreeMap<[u8; 32], Vec<u8>>,
+    code: BTreeMap<[u8; 32], Box<[u8]>>,
 }
 
 impl Table {
     /// Adds `code` as a record, and gives the bind of `slot` to it.
-    fn bind(&mut self, slot: u32, code: Vec<u8>, align: u32) -> wire::Bind<'static> {
-        let id = [self.code.len() as u8 + 1; 32];
-        let len = code.len() as u64;
+    fn bind(&mut self, slot: u32, code: impl Into<Box<[u8]>>, align: u32) -> wire::Bind<'static> {
+        let code = code.into();
+        let id = [u8::try_from(self.code.len() + 1).expect("test record id"); 32];
+        let len = crate::wide(code.len());
         self.code.insert(id, code);
         wire::Bind {
             slot: Slot(slot),
@@ -82,7 +134,7 @@ impl Table {
 
 impl Records for Table {
     fn record(&mut self, id: RecordId, bytes: &[u8]) -> Result<(), String> {
-        self.code.insert(id.0, bytes.to_vec());
+        self.code.insert(id.0, bytes.into());
         Ok(())
     }
 
@@ -121,7 +173,7 @@ impl Records for Table {
 
 /// A driver of a few slots and 64 pages of area.
 fn driver(slots: u32) -> Driver {
-    let page = sys::page().expect("a page size") as u64;
+    let page = crate::wide(sys::page().expect("a page size"));
     Driver::new_in(Config { slots, area: 64 * page }, blaze_own::testing::heap().shared()).expect("a driver")
 }
 
@@ -325,7 +377,7 @@ fn an_edit_of_two_functions_switches_them_together_under_a_caller() {
 fn a_gate_entry_runs_the_old_body_until_its_flag_is_set_and_the_new_one_after() {
     let page = sys::page().expect("a page size");
     let mut code = Code::map(page).expect("a mapping");
-    let base = code.base() as u64;
+    let base = crate::wide(code.base());
     // Two bodies, then a gate of one entry: its flag at 32, the entry at 40.
     code.write(0, &returns(7)).expect("the old body");
     code.write(16, &returns(9)).expect("the new body");
@@ -366,9 +418,10 @@ fn a_page_whose_bodies_are_all_freed_is_given_back() {
     let shared = driver.shared();
     assert_eq!(driver.declare(2), Ok(Slot(0)));
     // Slot 0's body is one whole page; slot 1's follows it, so the area's end leaves the page.
-    let mut whole = returns(5);
-    whole.resize(page, 0);
-    let first = [records.bind(0, whole, page as u32)];
+    let body = returns(5);
+    let mut whole = core::iter::repeat_n(0u8, page).collect::<Box<[u8]>>();
+    whole[..body.len()].copy_from_slice(&body);
+    let first = [records.bind(0, whole, u32::try_from(page).expect("alignment fits u32"))];
     driver.edit(Txn(1), &first, false, &mut records).expect("a page of code");
     let second = [records.bind(1, returns(6), 16)];
     driver.edit(Txn(2), &second, false, &mut records).expect("bound");
@@ -379,7 +432,7 @@ fn a_page_whose_bodies_are_all_freed_is_given_back() {
     driver.edit(Txn(3), &third, false, &mut records).expect("replaced");
     assert_eq!(driver.decommitted(), 0);
     assert_eq!(driver.settle(&mut records), Ok(1));
-    assert_eq!(driver.decommitted(), page as u64);
+    assert_eq!(driver.decommitted(), crate::wide(page));
     assert_eq!((call(&shared, 0), call(&shared, 1)), (8, 6));
 }
 
@@ -427,10 +480,12 @@ fn a_walk_of_a_threads_own_stack_reaches_its_end_and_finds_no_frame_in_an_area_i
     let code = Code::map(page).expect("a mapping");
     let area = code.base()..code.base() + page;
     let walked = std::thread::spawn(move || {
-        let mut frames = Vec::new();
-        (crate::table::walk(&area, &mut frames), frames)
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut frames = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let complete = with alloc = alloc { crate::table::walk(&area, &mut frames.get_mut().0) };
+        (complete, frames.as_slice().len())
     });
-    assert_eq!(walked.join().expect("walked"), (true, Vec::new()));
+    assert_eq!(walked.join().expect("walked"), (true, 0));
 }
 
 /// Rule `macos-private-apis`: each symbol `sys` calls beyond POSIX is looked up at run time,

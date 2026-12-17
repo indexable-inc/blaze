@@ -1,6 +1,7 @@
 //! The cell core's tests: one fixture per rule with its planted bug as the control, and the
 //! comparison with the solver on generated crates without macro calls, in shuffled push orders.
 
+use blaze_own::blaze_int::idx;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -30,6 +31,46 @@ fn solved(w: &World, root: ItemKey, plant: CellPlant, order: &[u32]) -> Result<C
 
 fn cells_of(w: &World, root: ItemKey, plant: CellPlant) -> Cells<'static, N> {
     solved(w, root, plant, &[]).expect("the core runs")
+}
+
+#[test]
+fn macro_use_cannot_flatten_its_own_module() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.module_with(root, "child", V::Pub, true, false);
+    let decls = w.decls.get_mut(&root).expect("root declarations");
+    decls.0.mods[0].module = root;
+    let loaded = Cells::load(&w, root, Alloc::global());
+    assert!(matches!(loaded, Err(super::CellError::Facts { module, .. }) if module == root));
+}
+
+#[test]
+fn edit_limits_saturate_at_the_platform_bound() {
+    assert_eq!(super::most_entries(1, 2), 28);
+    assert_eq!(super::most_entries(usize::MAX, 1), usize::MAX);
+    assert_eq!(super::most_entries(0, usize::MAX / 2), usize::MAX);
+}
+
+#[test]
+fn ancestry_jumps_preserve_every_depth_and_exclude_siblings() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let sibling = w.module(root, "sibling", V::Pub);
+    let mut path = Vec::new();
+    let mut at = root;
+    path.push(root);
+    for _ in 0..128 {
+        at = w.module(at, "nested", V::Pub);
+        path.push(at);
+    }
+    let c = cells_of(&w, root, CellPlant::None);
+    let leaf = c.by_key[&at];
+    for (i, key) in path.iter().enumerate() {
+        assert_eq!(c.ancestor_at(leaf, i + 1), Some(c.by_key[key]));
+    }
+    assert_eq!(c.ancestor_at(leaf, 0), None);
+    assert_eq!(c.ancestor_at(leaf, path.len() + 1), None);
+    assert!(!c.is_ancestor(c.by_key[&sibling], leaf));
 }
 
 fn outcome(c: &Cells<'static, N>, m: ItemKey, index: u32) -> Outcome {
@@ -80,6 +121,40 @@ fn two_globs_with_different_items_are_ambiguous_where_used() {
     assert!(matches!(outcome(&ok, root, 0), Outcome::Failed(Unresolved::Ambiguous(_))));
     let bad = cells_of(&w, root, CellPlant::FirstGlobWins);
     assert!(matches!(outcome(&bad, root, 0), Outcome::Named(_)), "the control");
+}
+
+#[test]
+fn glob_ambiguity_keeps_the_same_visibility_in_both_orders() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    let b = w.module(root, "b", V::Pub);
+    w.fun(a, "x", V::Pub);
+    w.fun(b, "x", V::Pub);
+    let left = w.module(root, "left", V::Pub);
+    let right = w.module(root, "right", V::Pub);
+    w.glob(left, "crate::a", V::Pub);
+    w.glob(left, "crate::b", V::Crate);
+    w.glob(right, "crate::b", V::Crate);
+    w.glob(right, "crate::a", V::Pub);
+    let mut cells = cells_of(&w, root, CellPlant::None);
+    let first = cells.ask(left, Namespace::Values, "x").expect("left");
+    assert!(matches!(first, Some(Value::Ambiguous(..))));
+    assert_eq!(first, cells.ask(right, Namespace::Values, "x").expect("right"));
+}
+
+#[test]
+fn an_unread_glob_may_conflict_with_a_known_glob() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    w.fun(a, "x", V::Pub);
+    let b = w.module(root, "b", V::Pub);
+    w.decls.remove(&b);
+    w.glob(root, "crate::a", V::Pub);
+    w.glob(root, "crate::b", V::Pub);
+    let mut cells = cells_of(&w, root, CellPlant::None);
+    assert_eq!(cells.ask(root, Namespace::Values, "x").expect("unread glob"), Some(Value::Outside));
 }
 
 /// R3. RFC 1560, "Changes to the name resolution algorithm": imports are resolved by a work
@@ -342,11 +417,11 @@ fn same_why(a: Unresolved, b: Unresolved) -> bool {
 
 /// The core run with items first pushed in a drawn order.
 fn shuffled(w: &World, root: ItemKey, tape: &Tape) -> Result<Cells<'static, N>, String> {
-    let count = Cells::load(w, root, Alloc::global()).map_err(|e| format!("{e}"))?.items.len() as u32;
+    let count = u32::try_from(Cells::load(w, root, Alloc::global()).map_err(|e| format!("{e}"))?.items.len()).expect("fixture fits u32");
     let mut order: Vec<u32> = (0..count).collect();
     let mut drawn: Vec<u32> = Vec::new();
     while !order.is_empty() {
-        drawn.push(order.remove(tape.below(order.len() as u64, "push order") as usize));
+        drawn.push(order.remove(tape.index(order.len(), "push order")));
     }
     solved(w, root, CellPlant::None, &drawn)
 }
@@ -359,7 +434,7 @@ fn compare(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64; 3], 
     // Imports compared: bound by name, globs, failed.
     let mut seen = [0u64; 3];
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.0.uses.len() as u32 {
+        for i in 0..u32::try_from(d.0.uses.len()).expect("fixture fits u32") {
             let want = reference.get(&(m, i)).copied();
             let got = c.outcome(m, i);
             let ok = match (got, want) {
@@ -371,7 +446,7 @@ fn compare(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64; 3], 
                 _ => false,
             };
             if !ok {
-                let u = &d.0.uses[i as usize];
+                let u = &d.0.uses[idx(i)];
                 let parent = w.modules[&m].parent;
                 return Err(format!(
                     "the reference says {want:?}, the cells {got:?}: import {i} ({:?} {:?} {:?}) of {m:x} (parent {parent:?})",
@@ -403,7 +478,7 @@ fn case_in(tape: &Tape, calls: bool) -> Result<(CellStats, [u64; 3]), Broke> {
         return Err(Broke::Oracle(format!("counters differ by push order: {:?} then {:?}", first.stats, second.stats)));
     }
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.0.uses.len() as u32 {
+        for i in 0..u32::try_from(d.0.uses.len()).expect("fixture fits u32") {
             if first.outcome(m, i) != second.outcome(m, i) {
                 return Err(Broke::Oracle(format!("import {i} of {m:x} differs by push order")));
             }
@@ -457,7 +532,7 @@ fn the_counters_on_the_largest_case() {
     let mut largest: Option<CellStats> = None;
     blaze_sim::check(Config::cases(CASES), |tape| {
         let (s, _) = case(tape)?;
-        if largest.is_none_or(|l| (s.items, s.cells) > (l.items, l.cells)) {
+        if largest.map_or(true, |l| (s.items, s.cells) > (l.items, l.cells)) {
             largest = Some(s);
         }
         Ok::<(), Broke>(())
@@ -473,7 +548,7 @@ fn the_counters_on_the_largest_case() {
         s.waiters,
         s.wakes,
         s.evaluations,
-        s.evaluations as f64 / s.items.max(1) as f64,
+        crate::tests::count_f64(s.evaluations) / crate::tests::count_f64(s.items.max(1)),
         s.max_evaluations,
         s.quiet_points,
         s.cycle_passes,
@@ -706,7 +781,7 @@ fn compare_wide(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64;
     // equal, outside, R6 errors
     let mut seen = [0u64; 3];
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.0.uses.len() as u32 {
+        for i in 0..u32::try_from(d.0.uses.len()).expect("fixture fits u32") {
             let got = c.outcome(m, i);
             if got == Some(Outcome::Outside) {
                 seen[1] += 1;
@@ -724,7 +799,7 @@ fn compare_wide(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64;
                 _ => false,
             };
             if !ok {
-                let u = &d.0.uses[i as usize];
+                let u = &d.0.uses[idx(i)];
                 return Err(format!("the reference says {want:?}, the cells {got:?}: import {i} ({:?} {:?} {:?}) of {m:x}", u.path.kind, u.path.segments, u.leaf));
             }
             seen[0] += 1;
@@ -798,7 +873,7 @@ struct SolvedDep {
 
 impl super::DepNames<N> for SolvedDep {
     fn has_module(&self, module: ItemKey) -> bool {
-        self.cells.borrow().by_key.get(&module).is_some_and(|&m| !self.cells.borrow().modules[m as usize].foreign)
+        self.cells.borrow().by_key.get(&module).map_or(false, |&m| !self.cells.borrow().modules[idx(m)].foreign)
     }
 
     fn name_in(&self, module: ItemKey, ns: Namespace, name: N) -> super::DepAnswer {
@@ -981,11 +1056,20 @@ fn the_macro_use_prelude_reads_the_dependencys_exports() {
     with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
     let call = w.call(root, "mac", crate::CallShape::FnLike);
     let nope = w.call(root, "nope", crate::CallShape::FnLike);
+    let isolated = w.module_with(root, "isolated", V::Priv, false, true);
+    let hidden = w.call(isolated, "mac", crate::CallShape::FnLike);
     let ok = with_dep(&w, root, dep, CellPlant::None);
     assert!(matches!(ok.call_outcome(call), Some(Outcome::Called(d)) if d.key == mac), "{:?}", ok.call_outcome(call));
     assert!(matches!(ok.call_outcome(nope), Some(Outcome::Failed(Unresolved::NotFound))), "{:?}", ok.call_outcome(nope));
+    assert_eq!(ok.call_outcome(hidden), Some(Outcome::Failed(Unresolved::NotFound)));
     let bad = with_dep(&w, root, dep, CellPlant::DepIsOutside);
     assert_eq!(bad.call_outcome(call), Some(Outcome::Outside), "the control DepIsOutside");
+    // Only the earlier dependency is held. The later one might shadow its macro.
+    let later = w.root(3, Edition::E2021);
+    w.dep(root, "later", later);
+    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(later)); }
+    let partial = with_dep(&w, root, dep, CellPlant::None);
+    assert_eq!(partial.call_outcome(call), Some(Outcome::Outside));
 }
 
 /// An `extern crate` item binds its name in its module. The Reference, `items.extern-crate`:
@@ -1293,7 +1377,7 @@ fn written_errors(w: &World, root: ItemKey, plant: CellPlant) -> String {
         w.expanded.borrow_mut().insert(call);
     };
     c.run(w, &expand, &[]).expect("the core runs");
-    let ix = c.write_index(Alloc::global());
+    let ix = c.write_index(Alloc::global()).expect("textual cuts fit");
     let (scope, unknown) = with alloc = Alloc::global() { c.scope(&ix, root) }.expect("the root is written");
     assert_eq!(unknown, 0, "{:?}", scope.0.errors);
     format!("{:?}", scope.0.errors)
@@ -1339,6 +1423,32 @@ fn a_call_at_the_recursion_limit_is_an_error() {
 }
 
 #[test]
+fn generated_modules_inherit_macro_depth_without_counting_lexical_nesting() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.rules(root, "make");
+    let outer = w.call(root, "make", crate::CallShape::FnLike);
+    let child = w.module(outer, "child", V::Priv);
+    let nested = w.module(child, "nested", V::Priv);
+    w.rules(nested, "again");
+    let inner = w.call(nested, "again", crate::CallShape::FnLike);
+    let leaf = w.module(inner, "leaf", V::Priv);
+    w.rules(leaf, "last");
+    let last = w.call(leaf, "last", crate::CallShape::FnLike);
+
+    w.cr(root).head.recursion_limit = 2;
+    let scope = written_scope(&w, root, leaf, CellPlant::None, false);
+    assert!(w.expanded.borrow().contains(&inner));
+    assert!(!w.expanded.borrow().contains(&last));
+    assert!(matches!(&scope.0.errors[..], [blaze_surface::ScopeError::RecursionLimit { call }] if *call == last));
+
+    w.cr(root).head.recursion_limit = 3;
+    let scope = written_scope(&w, root, leaf, CellPlant::None, false);
+    assert!(scope.0.errors.is_empty());
+    assert!(w.expanded.borrow().contains(&last));
+}
+
+#[test]
 fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
@@ -1351,7 +1461,7 @@ fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     let mut c = cells_of(&w, root, CellPlant::None);
     let places = [(root, 0), (root, 1), (root, 2), (root, 3), (root, 4), (call, 0), (call, 1), (child, 0), (child, 1)];
     let mut cuts = GuardedVec::new_in(Alloc::global());
-    c.textual_cuts(&places, &mut cuts);
+    c.textual_cuts(&places, &mut cuts).expect("textual cuts fit");
     // Expansions inherit the enclosing prefix, carried modules start their own.
     assert_eq!(
         &cuts[..],
@@ -1360,9 +1470,9 @@ fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     );
 
     let m = c.by_key[&child];
-    c.modules[m as usize].text = super::FragId::MAX;
+    c.modules[idx(m)].text = super::FragId::MAX;
     cuts.clear();
-    c.textual_cuts(&places, &mut cuts);
+    c.textual_cuts(&places, &mut cuts).expect("textual cuts fit");
     assert_eq!(&cuts[..], &[((root, 0), 0), ((root, 1), 1), ((root, 2), 2), ((call, 0), 1), ((call, 1), 2)]);
 }
 
@@ -1387,7 +1497,7 @@ fn growth_skips_are_local_and_appended_calls_still_run() {
     };
     c.run(&w, &expand, &[]).expect("run");
     assert!(w.expanded.borrow().contains(&nested));
-    assert!(c.modules[c.root as usize].growth_candidates().is_empty());
+    assert!(c.modules[idx(c.root)].growth_candidates().is_empty());
 }
 
 /// Expansion depth is tracked as `u32` (never saturating at `u16::MAX` = 65,535), so limits
@@ -1403,8 +1513,8 @@ fn u32_depth_does_not_saturate_at_u16_max() {
     // reaches 65,536 without saturating at 65,535, and `read_fragment` marks a call at depth
     // 65,536 `deep = true` under limit 65,536 and `deep = false` under limit 65,537.
     let mut c = Cells::load_planted(&w, root, None, CellPlant::None, alloc).expect("load");
-    let mut parent = c.modules[c.root as usize].text;
-    assert_eq!(c.frags[parent as usize].depth, 0);
+    let mut parent = c.modules[idx(c.root)].text;
+    assert_eq!(c.frags[idx(parent)].depth, 0);
     for depth in 1..=65_535u32 {
         let fid = c.frags.len() as super::FragId;
         c.frags.push(super::Frag {
@@ -1419,7 +1529,7 @@ fn u32_depth_does_not_saturate_at_u16_max() {
         });
         parent = fid;
     }
-    assert_eq!(c.frags[parent as usize].depth, 65_535);
+    assert_eq!(c.frags[idx(parent)].depth, 65_535);
 
     let mut decls = guard(crate::DeclsBuilder::new(), alloc);
     let call_key = ItemKey(blaze_id::ContentId([9; 32]));
@@ -1436,13 +1546,13 @@ fn u32_depth_does_not_saturate_at_u16_max() {
 
     // At parent depth 65_535, the new fragment's depth is 65_536 -> deep under limit 65_536.
     let deep_frag = c.read_fragment(c.root, &decls.0, Some((parent, 0))).expect("read_fragment at 65536");
-    assert_eq!(c.frags[deep_frag as usize].depth, 65_536);
+    assert_eq!(c.frags[idx(deep_frag)].depth, 65_536);
     assert!(c.items.last().expect("call pushed").deep, "depth 65_536 must be TooDeep under limit 65_536");
 
     // Under limit 65_537, the exact same depth 65_536 is allowed (`deep == false`).
     c.recursion_limit = 65_537;
     let ok_frag = c.read_fragment(c.root, &decls.0, Some((parent, 0))).expect("read_fragment allowed at 65536");
-    assert_eq!(c.frags[ok_frag as usize].depth, 65_536);
+    assert_eq!(c.frags[idx(ok_frag)].depth, 65_536);
     assert!(!c.items.last().expect("call pushed").deep, "depth 65_536 must be allowed under limit 65_537");
 }
 
@@ -1496,12 +1606,12 @@ fn a_2015_use_path_starts_at_the_crate_root() {
     // `task_info`'s scope (names-G1: an error at the item, never a refused load).
     let alloc = blaze_own::testing::heap().alloc();
     let good = with_dep(&w, root, dep, CellPlant::None);
-    let gix = good.write_index(alloc);
+    let gix = good.write_index(alloc).expect("textual cuts fit");
     let (gscope, _) = with alloc = alloc { good.scope(&gix, ti) }.expect("`task_info` is written");
     let gscope = &gscope.0;
     assert!(!gscope.errors.iter().any(|e| matches!(e, blaze_surface::ScopeError::RestrictedNotAncestor { .. })), "`pub(in task_info)`: {:?}", gscope.errors);
     let bad = with_dep(&w, root, dep, CellPlant::Use2015Lexical);
-    let ix = bad.write_index(alloc);
+    let ix = bad.write_index(alloc).expect("textual cuts fit");
     let (scope, _) = with alloc = alloc { bad.scope(&ix, ti) }.expect("`task_info` is written");
     let scope = &scope.0;
     assert!(
@@ -1854,7 +1964,7 @@ fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backwar
         w.expanded.borrow_mut().insert(call);
     };
     c.run(w, &expand, &[]).expect("the core runs");
-    let ix = c.write_index(Alloc::global());
+    let ix = c.write_index(Alloc::global()).expect("textual cuts fit");
     let (scope, unknown) = with alloc = Alloc::global() { c.scope(&ix, m) }.expect("the module is written");
     assert_eq!(unknown, 0, "{:?}", scope.0.errors);
     scope
@@ -1977,7 +2087,7 @@ fn a_blocks_call_reads_its_modules_named_import_before_the_prelude() {
         if renamed {
             w.use_as(root, "e::other", "format", V::Priv);
         }
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         let call = w.call(block, "format", crate::CallShape::FnLike);
         (w, root, dep, call, format, other)
@@ -2047,7 +2157,7 @@ fn many_mutually_globbed_modules_with_unresolved_calls_converge_quickly() {
     };
     let fwd = run(false);
     let bwd = run(true);
-    let root_use_idx = MODS.len() as u32;
+    let root_use_idx = u32::try_from(MODS.len()).expect("fixture fits u32");
     assert_eq!(named_def(outcome(&fwd, root, root_use_idx), Namespace::Values), Some(ok_fn));
     assert_eq!(named_def(outcome(&bwd, root, root_use_idx), Namespace::Values), Some(ok_fn));
     for &call in &calls {
@@ -2094,7 +2204,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         w.item(unrelated, "Something", Namespace::Types, crate::DefKind::Other, V::Pub);
         w.item(unrelated, "assert_eq", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Priv);
 
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         w.glob(block, "crate::unrelated", V::Priv);
         let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
@@ -2117,7 +2227,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
         w.item(root, "MyEnum", Namespace::Types, crate::DefKind::Enum, V::Pub);
 
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         w.glob(block, "crate::MyEnum", V::Priv);
         let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
@@ -2141,7 +2251,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         let bar = w.module(root, "bar", V::Pub);
         w.use_as(bar, "e::pretty_assert_eq", "assert_eq", V::Pub);
 
-        let block = w.module(root, "__blaze_block_0", V::Priv);
+        let block = w.block(root, "__blaze_block_0");
         w.glob(block, "super", V::Priv);
         w.glob(block, "crate::bar", V::Priv);
         let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
@@ -2264,7 +2374,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     use super::{Edit, EditError, GroupRecords, GroupSolver, MemberRefusal, MemberRefusalOf, NameGroup, NotIncremental, OneGroupRefusal, re_solve};
     use blaze_id::ContentId;
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     enum Fake {
         Member(MemberRefusal),
         Widened,
@@ -2277,7 +2387,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     impl MemberRefusalOf for Fake {
         fn member_refusal(&self) -> Option<MemberRefusal> {
             match self {
-                Fake::Member(r) => Some(*r),
+                Fake::Member(r) => Some(r.clone()),
                 Fake::Widened | Fake::Broken => None,
             }
         }
@@ -2286,7 +2396,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
         type Refusal = OneGroupRefusal<Fake>;
         fn solve(&mut self, _: &[ItemKey], _: &dyn GroupRecords) -> Result<GuardedVec<'static, NameGroup<'static>>, Self::Refusal> {
             self.asked += 1;
-            match self.refusal {
+            match self.refusal.clone() {
                 Some(Fake::Widened) => Err(OneGroupRefusal::Widened { most: super::edit::MOST_WIDENINGS }),
                 Some(r) => Err(OneGroupRefusal::Crate(r)),
                 None => Ok(GuardedVec::new_in(blaze_own::testing::heap().alloc())),
@@ -2313,7 +2423,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
         (MemberRefusal::GlobSource { module: m, source: src }, NotIncremental::GlobSource { module: m, source: src }),
     ];
     for (refusal, want) in limits {
-        let (got, asked) = run(Some(Fake::Member(refusal)));
+        let (got, asked) = run(Some(Fake::Member(refusal.clone())));
         match got {
             Err(EditError::NotIncremental { members, why }) => {
                 assert_eq!(why, want, "{refusal:?} names its construct");
@@ -2325,15 +2435,16 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     }
 
     let failures = [
-        Fake::Member(MemberRefusal::Scope { module: m }),
+        Fake::Member(MemberRefusal::Scope { module: m, error: blaze_format::FormatError::Header("scope") }),
+        Fake::Member(MemberRefusal::IndexLimit { module: m }),
         Fake::Member(MemberRefusal::NoGlobsCell { module: m }),
         Fake::Member(MemberRefusal::DecideCheck),
-        Fake::Member(MemberRefusal::TreeCrateRoot),
+        Fake::Member(MemberRefusal::TreeCrateRoot(blaze_format::FormatError::Header("root"))),
         Fake::Widened,
         Fake::Broken,
     ];
     for refusal in failures {
-        let (got, asked) = run(Some(refusal));
+        let (got, asked) = run(Some(refusal.clone()));
         assert!(matches!(got, Err(EditError::Solve { .. })), "{refusal:?}: want Solve, got {got:?}");
         assert_eq!(asked, 1, "{refusal:?}: asked once");
     }
@@ -2621,7 +2732,7 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
             c.run(&w, &expand, &[]).expect("run");
             let dup_id = c.call_ids[&dup_call];
             assert!(
-                c.r6.get(&dup_id).is_some_and(|e| e.kind == crate::AmbiguityKind::MoreExpandedVsOuter && e.name == "dup"),
+                c.r6.get(&dup_id).map_or(false, |e| e.kind == crate::AmbiguityKind::MoreExpandedVsOuter && e.name == "dup"),
                 "backward={backward}: expected MoreExpandedVsOuter r6 on dup!, got {:?}",
                 c.r6
             );

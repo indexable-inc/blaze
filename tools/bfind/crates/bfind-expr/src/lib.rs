@@ -26,13 +26,11 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod ast;
 pub mod error;
 pub mod eval;
 pub mod explain;
+mod guarded;
 pub mod parser;
 pub mod range;
 pub mod schema;
@@ -48,11 +46,12 @@ pub use ast::{
 pub use blaze_search::engine::DEFAULT_RRF_K;
 pub use error::{ParseError, SchemaError, TabSyntaxError};
 pub use eval::{
-    LeafPred, MAX_DNF_CLAUSES, PositiveLiteral, PositiveTerms, eval_bool_expr,
+    LeafPred, MAX_DNF_CLAUSES, PositiveLiteral, PositiveTerms, ValidatedExpr, eval_bool_expr,
     extract_positive_terms,
 };
 pub use explain::{explain_ast, write_explain_ast};
-pub use parser::{MAX_PARSE_DEPTH, parse_query_str};
+pub use guarded::GuardedVec;
+pub use parser::{MAX_EXPR_NODES, MAX_PARSE_DEPTH, MAX_QUERY_BYTES, MAX_QUERY_TOKENS, parse_query_str};
 pub use range::{
     NumRange, RangeFilter, TimeRange, parse_depth_range, parse_dimension_range,
     parse_duration_range, parse_mtime_range, parse_pages_range, parse_resolution_atom,

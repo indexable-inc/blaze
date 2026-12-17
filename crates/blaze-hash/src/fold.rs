@@ -53,8 +53,8 @@ impl Fold {
 
     #[inline(always)]
     fn fold_word(&self, word: u128) -> u64 {
-        let (lo, hi) = (word as u64, (word >> 64) as u64);
-        folded_multiply(lo ^ self.accumulator, hi ^ SEEDS[0])
+        let (lo, hi) = halves(word);
+        folded_multiply(lo ^ self.accumulator, hi ^ ARBITRARY6)
     }
 }
 
@@ -64,7 +64,8 @@ impl core::hash::Hasher for crate::FixedHasher {
         // A length-dependent rotation of the accumulator, which defeats length extension
         // through the overlapping reads below.
         let len = bytes.len();
-        self.0.accumulator = self.0.accumulator.rotate_right(len as u32);
+        let [low, ..] = len.to_le_bytes();
+        self.0.accumulator = self.0.accumulator.rotate_right(u32::from(low & 63));
         self.0.accumulator = if len <= 16 {
             hash_bytes_short(bytes, self.0.accumulator)
         } else {
@@ -100,9 +101,9 @@ impl core::hash::Hasher for crate::FixedHasher {
     #[inline(always)]
     fn write_usize(&mut self, it: usize) {
         #[cfg(target_pointer_width = "32")]
-        self.0.write_num(u128::from(it as u32), 32);
+        self.0.write_num(u128::from(u32::from_ne_bytes(it.to_ne_bytes())), 32);
         #[cfg(target_pointer_width = "64")]
-        self.0.write_num(u128::from(it as u64), 64);
+        self.0.write_num(u128::from(u64::from_ne_bytes(it.to_ne_bytes())), 64);
     }
 
     #[inline(always)]
@@ -115,105 +116,117 @@ impl core::hash::Hasher for crate::FixedHasher {
     }
 }
 
+/// Low and high words in numeric order, independent of the host's byte order.
+#[inline(always)]
+pub(crate) const fn halves(word: u128) -> (u64, u64) {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = word.to_le_bytes();
+    (u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
+}
+
 /// The full 64 by 64 to 128-bit product, its halves XORed: the middle bits of a product move
 /// most with its inputs, and they are the top of the low half and the bottom of the high.
 #[inline(always)]
 pub(crate) const fn folded_multiply(x: u64, y: u64) -> u64 {
-    let full = (x as u128).wrapping_mul(y as u128);
-    (full as u64) ^ ((full >> 64) as u64)
+    const fn widen(value: u64) -> u128 {
+        let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+        u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    let full = widen(x).wrapping_mul(widen(y));
+    let (lo, hi) = halves(full);
+    lo ^ hi
 }
 
-/// Eight bytes of `bytes` from `at`, in the machine's order (foldhash's unaligned read).
+/// Read one fixed-width block and leave the remaining bytes for the next round.
 #[inline(always)]
-fn load(bytes: &[u8], at: usize) -> u64 {
-    let (word, _) = bytes[at..].split_first_chunk::<8>().expect("eight bytes at a checked offset");
-    u64::from_ne_bytes(*word)
+pub(crate) fn take_block<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
+    let head = bytes.get(..N)?;
+    let mut block = [0; N];
+    block.copy_from_slice(head);
+    Some((block, bytes.get(N..)?))
+}
+
+#[inline(always)]
+fn ends<const N: usize>(bytes: &[u8]) -> Option<([u8; N], [u8; N])> {
+    let (first, _) = take_block::<N>(bytes)?;
+    let (last, _) = take_block::<N>(bytes.get(bytes.len().checked_sub(N)?..)?)?;
+    Some((first, last))
 }
 
 /// At most 16 bytes.
 #[inline(always)]
 fn hash_bytes_short(bytes: &[u8], accumulator: u64) -> u64 {
-    let len = bytes.len();
     let mut s0 = accumulator;
-    let mut s1 = SEEDS[1];
-    if len >= 8 {
-        s0 ^= load(bytes, 0);
-        s1 ^= load(bytes, len - 8);
-    } else if len >= 4 {
-        let word = |at: usize| {
-            let (word, _) = bytes[at..].split_first_chunk::<4>().expect("four bytes");
-            u64::from(u32::from_ne_bytes(*word))
-        };
-        s0 ^= word(0);
-        s1 ^= word(len - 4);
-    } else if len > 0 {
-        let (lo, mid, hi) = (bytes[0], bytes[len / 2], bytes[len - 1]);
+    let mut s1 = ARBITRARY7;
+    if let Some((lo, hi)) = ends::<8>(bytes) {
+        s0 ^= u64::from_ne_bytes(lo);
+        s1 ^= u64::from_ne_bytes(hi);
+    } else if let Some((lo, hi)) = ends::<4>(bytes) {
+        s0 ^= u64::from(u32::from_ne_bytes(lo));
+        s1 ^= u64::from(u32::from_ne_bytes(hi));
+    } else if let (Some(&lo), Some(&mid), Some(&hi)) =
+        (bytes.first(), bytes.get(bytes.len() / 2), bytes.last())
+    {
         s0 ^= u64::from(lo);
         s1 ^= (u64::from(hi) << 8) | u64::from(mid);
     }
     folded_multiply(s0, s1)
 }
 
+/// Fold a pair of equal-sized blocks, one native word per lane.
+#[inline(always)]
+fn fold_lanes(lanes: &mut [u64], mut a: &[u8], mut b: &[u8]) {
+    debug_assert_eq!(lanes.len() * 8, a.len());
+    debug_assert_eq!(a.len(), b.len());
+    for lane in lanes {
+        if let (Some((x, xs)), Some((y, ys))) = (take_block::<8>(a), take_block::<8>(b)) {
+            *lane =
+                folded_multiply(u64::from_ne_bytes(x) ^ *lane, u64::from_ne_bytes(y) ^ ARBITRARY6);
+            a = xs;
+            b = ys;
+        }
+    }
+}
+
 /// More than 16 bytes: six lanes past 256, four past 128, then up to eight words from each end.
 #[cold]
 #[inline(never)]
 fn hash_bytes_long(mut v: &[u8], accumulator: u64) -> u64 {
-    let seeds = &SEEDS;
-    let mut s0 = accumulator;
-    let mut s1 = s0.wrapping_add(seeds[1]);
-
-    if v.len() > 128 {
-        let mut s2 = s0.wrapping_add(seeds[2]);
-        let mut s3 = s0.wrapping_add(seeds[3]);
-
-        if v.len() > 256 {
-            let mut s4 = s0.wrapping_add(seeds[4]);
-            let mut s5 = s0.wrapping_add(seeds[5]);
-            loop {
-                s0 = folded_multiply(load(v, 0) ^ s0, load(v, 48) ^ seeds[0]);
-                s1 = folded_multiply(load(v, 8) ^ s1, load(v, 56) ^ seeds[0]);
-                s2 = folded_multiply(load(v, 16) ^ s2, load(v, 64) ^ seeds[0]);
-                s3 = folded_multiply(load(v, 24) ^ s3, load(v, 72) ^ seeds[0]);
-                s4 = folded_multiply(load(v, 32) ^ s4, load(v, 80) ^ seeds[0]);
-                s5 = folded_multiply(load(v, 40) ^ s5, load(v, 88) ^ seeds[0]);
-                v = &v[96..];
-                if v.len() <= 256 {
-                    break;
-                }
-            }
-            s0 ^= s4;
-            s1 ^= s5;
-        }
-
-        loop {
-            s0 = folded_multiply(load(v, 0) ^ s0, load(v, 32) ^ seeds[0]);
-            s1 = folded_multiply(load(v, 8) ^ s1, load(v, 40) ^ seeds[0]);
-            s2 = folded_multiply(load(v, 16) ^ s2, load(v, 48) ^ seeds[0]);
-            s3 = folded_multiply(load(v, 24) ^ s3, load(v, 56) ^ seeds[0]);
-            v = &v[64..];
-            if v.len() <= 128 {
-                break;
-            }
-        }
-        s0 ^= s2;
-        s1 ^= s3;
+    let mut lanes = SEEDS.map(|seed| accumulator.wrapping_add(seed));
+    let [first, ..] = &mut lanes;
+    *first = accumulator;
+    let wide = v.len() > 256;
+    while v.len() > 256 {
+        let (block, tail) = v.split_at(96);
+        let (left, right) = block.split_at(48);
+        fold_lanes(&mut lanes, left, right);
+        v = tail;
     }
-
-    // At least 16 bytes are left: the loops above stop past 128.
-    let len = v.len();
-    s0 = folded_multiply(load(v, 0) ^ s0, load(v, len - 16) ^ seeds[0]);
-    s1 = folded_multiply(load(v, 8) ^ s1, load(v, len - 8) ^ seeds[0]);
-    if len >= 32 {
-        s0 = folded_multiply(load(v, 16) ^ s0, load(v, len - 32) ^ seeds[0]);
-        s1 = folded_multiply(load(v, 24) ^ s1, load(v, len - 24) ^ seeds[0]);
-        if len >= 64 {
-            s0 = folded_multiply(load(v, 32) ^ s0, load(v, len - 48) ^ seeds[0]);
-            s1 = folded_multiply(load(v, 40) ^ s1, load(v, len - 40) ^ seeds[0]);
-            if len >= 96 {
-                s0 = folded_multiply(load(v, 48) ^ s0, load(v, len - 64) ^ seeds[0]);
-                s1 = folded_multiply(load(v, 56) ^ s1, load(v, len - 56) ^ seeds[0]);
-            }
-        }
+    let [a, b, c, d, e, f] = lanes;
+    let mut four = if wide { [a ^ e, b ^ f, c, d] } else { [a, b, c, d] };
+    let medium = v.len() > 128;
+    while v.len() > 128 {
+        let (block, tail) = v.split_at(64);
+        let (left, right) = block.split_at(32);
+        fold_lanes(&mut four, left, right);
+        v = tail;
     }
-    s0 ^ s1
+    let [a, b, c, d] = four;
+    let mut pair = if medium { [a ^ c, b ^ d] } else { [a, b] };
+
+    // The first and last pairs may overlap. Only 32, 64 and 96 add another pair.
+    let mut front = v;
+    let mut back = v;
+    for threshold in [16, 32, 64, 96] {
+        if v.len() < threshold {
+            break;
+        }
+        // Each threshold guarantees at least one more block at both ends.
+        let (a, rest) = front.split_at(16);
+        let (prefix, b) = back.split_at(back.len() - 16);
+        fold_lanes(&mut pair, a, b);
+        front = rest;
+        back = prefix;
+    }
+    let [a, b] = pair;
+    a ^ b
 }

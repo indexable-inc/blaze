@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Native code in a blaze program (C, C++ and assembly from -sys crates); an inventory of tempo's lock, native objects as records made behind an abstract ToolRun effect, one image per links component built when its first symbol is bound, and blaze's own in-process loader that places an image from a pure load plan, binding TLS, unwind, initializers and system libraries. The readers, resolver and layout are built (crates/blaze-native); the plan, the binding and the driver are not.
+summary: Native code in a blaze program (C, C++ and assembly from -sys crates); an inventory of tempo's lock, native objects as records made behind an abstract ToolRun effect, one image per links component built when its first symbol is bound, and blaze's own in-process loader that places an image from a pure load plan, binding TLS, unwind, initializers and system libraries. The readers, resolver and layout are built (crates/blaze-native and crates/blaze-coff); the plan, the binding and the driver are not.
 date: 2026-11-18
 ---
 # Native code: records, one image, our own loader
@@ -12,9 +12,11 @@ task". What exists in the tree today:
 | Piece | Where |
 | --- | --- |
 | Archive, Mach-O and ELF readers into one object model (`RelocKind` normalized) | `crates/blaze-native/src/{ar,macho,elf,object}.rs` |
+| COFF objects, Windows import libraries and relocations (`VerifiedCoff`, `VerifiedCoffLib`, `apply_relocation`) | `crates/blaze-coff/src/lib.rs`, re-exported as `blaze_native::coff` |
 | Symbol resolution with lld's rules (archive members pulled on demand, weak vs strong, common, duplicates refused) | `crates/blaze-native/src/resolve.rs` |
 | Layout: regions, GOT, stubs, veneers, every pc-relative relocation applied, the rest left as fixups | `crates/blaze-native/src/layout.rs` (`lay`) into `image.rs` (`Image`) |
-| Unwind rows, the BNL2 descriptor, install names | `crates/blaze-native/src/{unwind,descriptor,libraries}.rs` |
+| Unwind rows, the BNL2 descriptor, library resolution | `crates/blaze-unwind/src/lib.rs`, `crates/blaze-native/src/descriptor.rs`, `crates/blaze-native/src/libraries.rs` |
+| macOS install names from TAPI stubs | `crates/blaze-tbd/src/lib.rs`, re-exported as `blaze_native::tbd` |
 | The image written as a dylib or .so | `crates/blaze-export/src/native_{dylib,so,merge}.rs` |
 | `dlopen` of that file in the launcher | `crates/blaze-launch-rt/src/native_lib.rs` |
 | **The load plan and its binding (this doc's new piece)** | not in the tree |

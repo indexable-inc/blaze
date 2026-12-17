@@ -298,8 +298,10 @@ fn park(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, ready: impl FnM
     outlast(cx, pool, tally, task, cx.deadline(), ready);
     let waited = clock.now().saturating_sub(from);
     let joins = tally.joins();
-    joins.parks.fetch_add(1, Ordering::Relaxed);
-    joins.parked_ns.fetch_add(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    // Only the scope thread writes these totals.
+    joins.parks.store(joins.parks.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+    let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    joins.parked_ns.store(joins.parked_ns.load(Ordering::Relaxed).saturating_add(nanos), Ordering::Relaxed);
 }
 
 /// A queued task's outcome for its join: run here if no worker started it; else, while it has
@@ -547,7 +549,7 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         let Batch { live, parent: _, open, inline, next, ring } = self;
         let seat = match (cx.here(), live.cx.pool()) {
             (Here::Outside, Some(pool)) => pool.adopt(),
-            _ => None,
+            (Here::Outside, None) | (Here::Worker(_), _) => None,
         };
         let left = next.widen_to::<usize>();
         let mut run = Run { live, cx, open, left, inline, read: 0, seat, each, ring };
@@ -583,15 +585,23 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, T, A, F> {
         let Some(Entry { index, task }) = entry else {
             panic!("bstd::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
         };
-        let Task { name, held, unfinished, .. } = task;
+        let joined = task.take_ended(index);
+        self.left -= 1;
+        (self.each)(joined);
+    }
+}
+
+impl<T> Task<'_, T> {
+    /// The task ended inline or was reported done by the ring, so no wait is needed.
+    #[blaze::consumes]
+    fn take_ended(self, index: u32) -> Joined<T> {
+        let Task { name, held, unfinished, .. } = self;
         unfinished.finished();
         let result = match held {
             Held::Ended(outcome) => outcome,
-            // Ended (it was in the ring): its result is taken, and the handle's drop finds it so.
             Held::Queued(pending) => Scope::outcome(pending.queued.take()),
         };
-        self.left -= 1;
-        (self.each)(Joined { index, name, result });
+        Joined { index, name, result }
     }
 }
 
@@ -704,7 +714,7 @@ mod tests {
             let mut delivered = 0;
             let mut at = 0;
             while at < self.open.len() {
-                if self.ran[self.open[at] as usize] {
+                if self.ran[crate::int::idx(self.open[at])] {
                     let index = self.open.remove_swap(at);
                     self.delivered.push(index);
                     delivered += 1;
@@ -716,7 +726,7 @@ mod tests {
         }
 
         fn ended(&self) -> u64 {
-            self.ran.iter().filter(|ran| **ran).count() as u64
+            crate::int::Cast::<usize, u64>::widen(self.ran.iter().filter(|ran| **ran).count())
         }
 
         fn help(&mut self) -> Helped {
@@ -829,9 +839,9 @@ mod model {
             let mut delivered = 0;
             let mut at = 0;
             while at < self.open.len() {
-                if self.world.claims[self.open[at] as usize].done() {
+                if self.world.claims[crate::int::idx(self.open[at])].done() {
                     let index = self.open.remove_swap(at);
-                    assert!(self.world.claims[index as usize].done(), "a result was delivered before its task ended");
+                    assert!(self.world.claims[crate::int::idx(index)].done(), "a result was delivered before its task ended");
                     self.delivered.push(index);
                     delivered += 1;
                 } else {
@@ -900,7 +910,7 @@ mod model {
         }
         let mut seen = [0u32; TASKS];
         for index in sim.delivered.iter() {
-            seen[*index as usize] += 1;
+            seen[crate::int::idx(*index)] += 1;
         }
         assert_eq!(seen, [1; TASKS], "an index was delivered other than once");
         sim.helped

@@ -70,7 +70,7 @@ impl Power {
     #[track_caller]
     pub fn keep_awake(&self, cx: &Cx) -> Result<Awake, PowerError> {
         let held = hosted::call(&self.io, cx, |host| {
-            host.awake += 1;
+            host.awake = host.awake.checked_add(1).ok_or(Refused::Host("too many active wake holds"))?;
             Ok(())
         });
         match held {

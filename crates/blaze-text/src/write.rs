@@ -1,6 +1,6 @@
 //! [`Writes`]: the chainable writers, on every [`Put`].
 
-use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple};
+use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple, column_padding};
 use crate::float::Float;
 use crate::int::{Digits, Integer, decimal, nibbles, radix_pow2_into, table};
 use crate::put::{Count, Put};
@@ -159,15 +159,19 @@ pub trait Writes: Put {
     /// `{:p}` writes as `Pointer { addr: .., metadata: .. }`, has no writer: it does not build.
     #[inline]
     fn pointer<T: ?Sized + core::ptr::Pointee<Metadata = ()>>(&mut self, p: *const T) -> &mut Self {
-        self.put_str("0x");
-        self.hex(p.addr())
+        crate::adapt::put_debug(self, &p.cast::<()>(), false);
+        self
     }
 
     #[doc(hidden)]
     #[inline]
     fn radix<I: Integer>(&mut self, x: I, shift: u32, upper: bool, width: usize) -> &mut Self {
+        assert!((1..=4).contains(&shift), "radix shift must address the 16-digit table");
         let mut digits = Digits::at_end();
         radix_pow2_into(x.bits(), shift, table(upper), width, &mut digits);
+        if width > digits.len() {
+            self.repeat('0', width - digits.len());
+        }
         self.put_str(digits.as_str());
         self
     }
@@ -316,6 +320,12 @@ pub trait Writes: Put {
     /// `fill` `n` times.
     #[inline]
     fn repeat(&mut self, fill: char, n: usize) -> &mut Self {
+        // A counting sink can measure even a full-width run without replaying it.
+        let count = Count { bytes: n.saturating_mul(fill.len_utf8()), chars: n };
+        let newlines = if fill == '\n' { n } else { 0 };
+        if n == 0 || self.put_count(count, newlines, newlines != 0) {
+            return self;
+        }
         let mut one = [0u8; 4];
         let one = fill.encode_utf8(&mut one);
         if one.len() == 1 && n > 1 {
@@ -364,10 +374,10 @@ pub trait Writes: Put {
     /// `value` right-aligned in a column of `width` characters, as `{:>width}`.
     #[inline]
     fn right<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
-        let mut count = Count::new();
-        value.show(&mut count);
-        self.repeat(' ', width.saturating_sub(count.chars));
-        value.show(self);
+        if let Some(pad) = column_padding(self, value, width, false) {
+            self.repeat(' ', pad);
+            value.show(self);
+        }
         self
     }
 
@@ -375,24 +385,38 @@ pub trait Writes: Put {
     /// after it, as in `core`.
     #[inline]
     fn center<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
-        let mut count = Count::new();
-        value.show(&mut count);
-        let pad = width.saturating_sub(count.chars);
-        self.repeat(' ', pad / 2);
-        value.show(self);
-        self.repeat(' ', pad - pad / 2);
+        if let Some(pad) = column_padding(self, value, width, true) {
+            self.repeat(' ', pad / 2);
+            value.show(self);
+            self.repeat(' ', pad - pad / 2);
+        }
         self
     }
 
     /// `value` left-aligned in a column of `width` characters, as `{:<width}`.
     #[inline]
     fn left<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
-        let mut count = Count::new();
-        value.show(&mut count);
-        value.show(self);
-        self.repeat(' ', width.saturating_sub(count.chars));
+        if let Some(pad) = column_padding(self, value, width, true) {
+            value.show(self);
+            self.repeat(' ', pad);
+        }
         self
     }
 }
 
 impl<P: Put + ?Sized> Writes for P {}
+
+#[cfg(test)]
+#[test]
+fn repeated_fill_counts_bytes_and_scalars_independently() {
+    let mut count = Count::new();
+    count.repeat('🦀', usize::MAX / 4 + 1);
+    assert_eq!(count.bytes, usize::MAX);
+    assert_eq!(count.chars, usize::MAX / 4 + 1);
+    count.repeat('\n', usize::MAX);
+    assert_eq!(count.chars, usize::MAX);
+
+    let mut width = Count::new();
+    width.int_zeros(i128::MIN, usize::MAX);
+    assert_eq!(width, Count { bytes: usize::MAX, chars: usize::MAX });
+}

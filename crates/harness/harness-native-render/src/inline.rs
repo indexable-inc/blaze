@@ -30,17 +30,10 @@ pub const LIVE: &str = "ui::inline::live";
 /// it); its owner holds it beside its `Formulas`. Read once the scene is loaded; a module missing is a scene bug, named.
 #[must_use]
 pub fn forms(w: WorldRef<'_>) -> Forms {
-    Forms::new(by_name(w))
-}
-
-/// [`forms`] made the process's vocabulary, for the callers of harness-native-ui-inline's old free functions
-/// (`tag`, `from_url`, `known`). Old form: it goes with them, once each holds a [`Forms`].
-pub fn install(w: WorldRef<'_>) {
-    harness_native_ui_inline::install(by_name(w));
-}
-
-fn by_name(w: WorldRef<'_>) -> BTreeMap<String, Form> {
-    let m = w.try_lookup(MODULE).unwrap_or_else(|| panic!("the scene has no {MODULE} (inline.flecs)"));
+    let Some(m) = w.try_lookup(MODULE) else {
+        eprintln!("harness-native: the scene has no {MODULE} (inline.flecs)");
+        return Forms::default();
+    };
     let mut forms = BTreeMap::new(); // alloc: the vocabulary, kept by its owner.
     m.each_child(|c| {
         if let Some(r) = c.try_cloned::<&InlineRef>() {
@@ -54,14 +47,15 @@ fn by_name(w: WorldRef<'_>) -> BTreeMap<String, Form> {
             forms.insert(c.name(), form);
         }
     });
-    forms
+    Forms::new(forms)
 }
 
 /// What every chip shares (`ui.inline.look`): its icon's ink and its corners. Missing is a scene bug, named.
 pub fn look(w: WorldRef<'_>, dark: bool) -> ([f32; 4], Shape) {
-    let e = w.try_lookup(&format!("{MODULE}::look")).unwrap_or_else(|| panic!("the scene has no {MODULE}::look (inline.flecs)"));
-    let fill = e.try_cloned::<&Fill>().unwrap_or_else(|| panic!("{MODULE}::look has no Fill"));
-    (ink_of(fill, dark), e.try_cloned::<&Shape>().unwrap_or_default())
+    let path = format!("{MODULE}::look");
+    let e = w.try_lookup(&path);
+    let fill = crate::paint::scene_component(e, &path);
+    (ink_of(fill, dark), e.and_then(|style| style.try_cloned::<&Shape>()).unwrap_or_default())
 }
 
 /// The plate of the chip the pointer is over (`ui.inline.hover`), or holds down (`ui.inline.pressed`).
@@ -92,11 +86,8 @@ pub fn picture(w: WorldRef<'_>, tag: &Tag) -> Option<String> {
 }
 
 fn fill_of(w: WorldRef<'_>, name: &str, dark: bool) -> [f32; 4] {
-    let fill = w
-        .try_lookup(&format!("{MODULE}::{name}"))
-        .and_then(|e| e.try_cloned::<&Fill>())
-        .unwrap_or_else(|| panic!("the scene has no {MODULE}::{name} with a Fill (inline.flecs)"));
-    ink_of(fill, dark)
+    let path = format!("{MODULE}::{name}");
+    ink_of(crate::paint::scene_component(w.try_lookup(&path), &path), dark)
 }
 
 fn ink_of(fill: Fill, dark: bool) -> [f32; 4] {
@@ -190,10 +181,8 @@ pub enum ChipIcon {
 pub fn icon(w: WorldRef<'_>, tag: &Tag, dark: bool) -> ChipIcon {
     let (quiet, _) = look(w, dark);
     let unknown = || {
-        let r = w
-            .try_lookup(&format!("{MODULE}::unknown"))
-            .and_then(|e| e.try_cloned::<&InlineRef>())
-            .unwrap_or_else(|| panic!("the scene has no {MODULE}::unknown with an InlineRef (inline.flecs)"));
+        let path = format!("{MODULE}::unknown");
+        let r = crate::paint::scene_component::<InlineRef>(w.try_lookup(&path), &path);
         ChipIcon::Glyph(r.glyph.as_str().to_owned(), quiet)
     };
     let Some((e, r)) = component(w, tag) else { return unknown() };
@@ -205,12 +194,15 @@ pub fn icon(w: WorldRef<'_>, tag: &Tag, dark: bool) -> ChipIcon {
     if !r.key.as_str().is_empty() {
         // Its state child, else its own `unknown` child: never a guessed state.
         let state = live(w, tag).and_then(|l| l.target(InlineState::id(), 0)).or_else(|| e.lookup_child("unknown"));
-        let Some(s) = state else { panic!("{} has live state but no `unknown` child (inline.flecs)", e.path()) };
+        let Some(s) = state else {
+            eprintln!("harness-native: {} has live state but no `unknown` child (inline.flecs)", e.path());
+            return unknown();
+        };
         let sr = s.try_cloned::<&InlineRef>().unwrap_or_default();
         return match opens {
             Some(loc) if sr.file_icon => ChipIcon::Drawing(files::drawing(files::kind_at(&loc, sr.folder))),
             None if sr.file_icon => unknown(),
-            _ => ChipIcon::Glyph(sr.glyph.as_str().to_owned(), s.try_cloned::<&Fill>().map_or(quiet, |f| ink_of(f, dark))),
+            Some(_) | None => ChipIcon::Glyph(sr.glyph.as_str().to_owned(), s.try_cloned::<&Fill>().map_or(quiet, |f| ink_of(f, dark))),
         };
     }
     match opens {

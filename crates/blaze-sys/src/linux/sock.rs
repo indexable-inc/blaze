@@ -11,20 +11,15 @@
 //!
 //! Each call returns the kernel's result as `Result<_, Errno>` ([`raw::check`]): no `errno`.
 
+use core::mem::size_of;
+
 use super::{
     fs::{OwnedFd, arg},
-    net::MsgFlags,
+    net::{MSG_ZEROCOPY, MsgFlags},
     nr, raw,
 };
 use crate::posix::net::{mmsghdr, msghdr, sockaddr_storage};
 use crate::{Errno, Fd, Timespec};
-
-/// An `int` argument as the kernel reads it: sign-extended, the kernel takes the low 32 bits.
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn int(value: i32) -> usize {
-    value as isize as usize
-}
 
 /// `socketpair`: two connected sockets of `domain` (`AF_*`), `kind` (`SOCK_*`, with
 /// `SOCK_CLOEXEC` or `SOCK_NONBLOCK` or'd in) and `protocol` (0: the family's default), each
@@ -36,7 +31,7 @@ pub fn socketpair(domain: i32, kind: i32, protocol: i32) -> Result<[OwnedFd; 2],
     let mut ends: [i32; 2] = [-1, -1];
     // SAFETY: `ends` is two live `int`s the kernel writes (`int sv[2]`) and does not keep.
     raw::check(unsafe {
-        raw::syscall4(nr::SOCKETPAIR, int(domain), int(kind), int(protocol), ends.as_mut_ptr() as usize)
+        raw::syscall4(nr::SOCKETPAIR, raw::signed(domain), raw::signed(kind), raw::signed(protocol), ends.as_mut_ptr().expose_provenance())
     })?;
     let [a, b] = ends;
     // SAFETY: the call succeeded, so the kernel wrote two new descriptors, this call's alone.
@@ -51,7 +46,7 @@ pub fn socketpair(domain: i32, kind: i32, protocol: i32) -> Result<[OwnedFd; 2],
 #[blaze::nopanic]
 pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, u32), Errno> {
     let mut at = sockaddr_storage::ZERO;
-    let mut len = size_of::<sockaddr_storage>() as u32;
+    let mut len = u32::try_from(size_of::<sockaddr_storage>()).map_err(raw::overflow)?;
     // SAFETY: `at` is a live `sockaddr_storage` and `len` (an `int` the kernel reads and
     // writes) its size; the kernel writes at most that many bytes of address, and the length,
     // and keeps neither pointer.
@@ -59,8 +54,8 @@ pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, u32), Errno> {
         raw::syscall3(
             nr::GETSOCKNAME,
             arg(socket),
-            core::ptr::from_mut(&mut at) as usize,
-            core::ptr::from_mut(&mut len) as usize,
+            core::ptr::addr_of_mut!(at).expose_provenance(),
+            core::ptr::addr_of_mut!(len).expose_provenance(),
         )
     })?;
     Ok((at, len))
@@ -73,14 +68,18 @@ pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, u32), Errno> {
 ///
 /// # Safety
 ///
-/// `value` is `len` live, initialised bytes for the call.
+/// `value` is `len` initialized bytes. The option must read only these bytes synchronously,
+/// without following embedded pointers or registering memory.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller establishes the selected option's complete input extent and lifetime.
 pub unsafe fn setsockopt_raw(socket: Fd, level: i32, name: i32, value: *const u8, len: u32) -> Result<(), Errno> {
-    // SAFETY: the caller's: `value` is `len` live bytes; the kernel reads them and keeps
-    // nothing.
+    if len > u32::from_ne_bytes(i32::MAX.to_ne_bytes()) {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: the byte count fits Linux's int and the caller guarantees synchronous reads.
     raw::check(unsafe {
-        raw::syscall5(nr::SETSOCKOPT, arg(socket), int(level), int(name), value as usize, len as usize)
+        raw::syscall5(nr::SETSOCKOPT, arg(socket), raw::signed(level), raw::signed(name), value.expose_provenance(), raw::unsigned(len))
     })
     .map(|_| ())
 }
@@ -91,21 +90,27 @@ pub unsafe fn setsockopt_raw(socket: Fd, level: i32, name: i32, value: *const u8
 ///
 /// # Safety
 ///
-/// `into` is `len` live bytes held exclusively for the call.
+/// `into` is `len` live bytes held exclusively for the call. The option must use byte
+/// counts, access only this buffer synchronously, and have any input fields initialized.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller establishes the option's byte-counted in/out buffer contract.
 pub unsafe fn getsockopt_raw(socket: Fd, level: i32, name: i32, into: *mut u8, len: u32) -> Result<u32, Errno> {
+    // SOL_SOCKET/SO_GET_FILTER measures capacity in eight-byte instructions, not bytes.
+    if len > u32::from_ne_bytes(i32::MAX.to_ne_bytes()) || (level == 1 && name == 26) {
+        return Err(Errno::Inval);
+    }
     let mut got = len;
-    // SAFETY: the caller's for `into`'s `len` bytes, of which the kernel writes at most `got`;
-    // `got` is a live `int` it reads and writes; it keeps neither pointer.
+    // SAFETY: the caller supplies exclusive storage for the checked byte extent, and
+    // the kernel synchronously updates the separate live length word.
     raw::check(unsafe {
         raw::syscall5(
             nr::GETSOCKOPT,
             arg(socket),
-            int(level),
-            int(name),
-            into as usize,
-            core::ptr::from_mut(&mut got) as usize,
+            raw::signed(level),
+            raw::signed(name),
+            into.expose_provenance(),
+            core::ptr::addr_of_mut!(got).expose_provenance(),
         )
     })?;
     Ok(got.min(len))
@@ -118,14 +123,18 @@ pub unsafe fn getsockopt_raw(socket: Fd, level: i32, name: i32, into: *mut u8, l
 /// # Safety
 ///
 /// `message`'s pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live for
-/// their lengths across the call.
+/// their lengths across the call and initialized for every kernel read.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller lends readable payloads and ancillary data for this synchronous send.
 pub unsafe fn sendmsg_header(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<usize, Errno> {
-    // SAFETY: `message` is a live `struct user_msghdr` (the module's note); the caller's for
-    // its pointers; the kernel reads them and keeps nothing.
+    if flags.bits() & MSG_ZEROCOPY != 0 {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: the ABI header and caller-provided nested inputs are readable through
+    // return. Rejecting MSG_ZEROCOPY prevents deferred payload reads.
     raw::check(unsafe {
-        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(message).expose_provenance(), raw::unsigned(flags.bits()))
     })
 }
 
@@ -137,14 +146,17 @@ pub unsafe fn sendmsg_header(socket: Fd, message: &msghdr, flags: MsgFlags) -> R
 /// # Safety
 ///
 /// `message`'s pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live and
-/// held exclusively for their lengths across the call.
+/// held exclusively for their lengths across the call. The iovecs are initialized and
+/// output regions do not overlap the header, iovecs or each other. Input MSG_TRUNC
+/// can count discarded bytes and does not prove initialization.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies disjoint writable buffers and a readable iovec table.
 pub unsafe fn recvmsg_header(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Result<usize, Errno> {
     // SAFETY: `message` is a live `struct user_msghdr` held exclusively, whose lengths and
     // flags the kernel writes; the caller's for its pointers; nothing is kept.
     raw::check(unsafe {
-        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::from_mut(message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::from_mut(message).expose_provenance(), raw::unsigned(flags.bits()))
     })
 }
 
@@ -156,18 +168,22 @@ pub unsafe fn recvmsg_header(socket: Fd, message: &mut msghdr, flags: MsgFlags) 
 /// # Safety
 ///
 /// Every header's pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live for
-/// their lengths across the call.
+/// their lengths across the call, initialized for reads and disjoint from `messages`.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: callers lend readable inputs disjoint from all writable headers.
 pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) -> Result<usize, Errno> {
+    if flags.bits() & MSG_ZEROCOPY != 0 {
+        return Err(Errno::Inval);
+    }
     let Ok(count) = u32::try_from(messages.len()) else {
         return Err(Errno::Inval);
     };
-    // SAFETY: `messages` is `count` live `struct mmsghdr`s held exclusively, of which the
-    // kernel writes only the `msg_len`s; the caller's for each header's pointers; nothing is
-    // kept.
+    // SAFETY: `messages` holds exactly `count` exclusive mmsghdr records, of which the
+    // kernel writes only the `msg_len`s. Caller-provided inputs live through the send
+    // and MSG_ZEROCOPY is excluded, so the kernel cannot retain their payloads.
     raw::check(unsafe {
-        raw::syscall4(nr::SENDMMSG, arg(socket), messages.as_mut_ptr() as usize, count as usize, flags.bits() as usize)
+        raw::syscall4(nr::SENDMMSG, arg(socket), messages.as_mut_ptr().expose_provenance(), raw::unsigned(count), raw::unsigned(flags.bits()))
     })
 }
 
@@ -182,9 +198,12 @@ pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) ->
 /// # Safety
 ///
 /// Every header's pointers (`msg_name`, `msg_iov` and each part, `msg_control`) are live and
-/// held exclusively for their lengths across the call.
+/// held exclusively for their lengths across the call. The iovecs are initialized and
+/// output regions are disjoint from each other, headers, iovecs and the timeout.
+/// Input MSG_TRUNC can count discarded bytes without initializing the output.
 #[blaze::noalloc]
 #[blaze::nopanic]
+// SAFETY: the caller supplies readable iovecs and disjoint writable regions for the batch.
 pub unsafe fn recvmmsg(
     socket: Fd,
     messages: &mut [mmsghdr],
@@ -195,7 +214,7 @@ pub unsafe fn recvmmsg(
         return Err(Errno::Inval);
     };
     let timeout = match timeout {
-        Some(timeout) => core::ptr::from_mut(timeout) as usize,
+        Some(timeout) => core::ptr::from_mut(timeout).expose_provenance(),
         None => 0,
     };
     // SAFETY: `messages` is `count` live headers and `timeout` null or a live `Timespec`, all
@@ -205,9 +224,9 @@ pub unsafe fn recvmmsg(
         raw::syscall5(
             nr::RECVMMSG,
             arg(socket),
-            messages.as_mut_ptr() as usize,
-            count as usize,
-            flags.bits() as usize,
+            messages.as_mut_ptr().expose_provenance(),
+            raw::unsigned(count),
+            raw::unsigned(flags.bits()),
             timeout,
         )
     })

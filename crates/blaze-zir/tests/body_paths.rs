@@ -1,10 +1,8 @@
-use blaze_zir::body_paths::*;
-
 mod tests {
     use blaze_surface::PathKind;
 
-    use super::{
-        InputMark, UseBinding, call_path, input_mark, item_name, macro_rules_parts, use_bindings,
+    use blaze_zir::body_paths::{
+        InputMark, UseBinding, WrittenPath, call_path, input_mark, item_name, macro_rules_parts, use_bindings,
     };
     use blaze_zir::nested::{NestedKind, scan};
 
@@ -54,15 +52,15 @@ mod tests {
     /// A call's path after its attributes, and whether they are inert; its input's first mark,
     /// with a nested call proven safe read through and one not proven named by its range.
     #[test]
-    fn a_call_s_path_and_input() {
+    fn a_call_s_path_and_input() -> Result<(), &'static str> {
         let text = "fn f() { #[cfg(x)] a::m!(1); n!(g!(2) + 3); p!(impl X for Y {}); q!(h!(4)); r!(x.union(y)); }";
         let heap = alloc();
         let nested = with alloc = heap { scan(text) };
         let calls = &nested.calls;
-        let (path, inert) = call_path(text, &calls[0], heap).expect("a path");
+        let (path, inert) = call_path(text, &calls[0], heap).ok_or("missing path for a::m!")?;
         assert_eq!((path.kind, path.segments()), (PathKind::Plain, &["a", "m"][..]));
         assert!(inert, "a cfg is inert");
-        let safe = &mut |p: super::WrittenPath<'_>, _: blaze_surface::Range| p.segments() != ["h"];
+        let safe = &mut |p: WrittenPath<'_>, _: blaze_surface::Range| p.segments() != ["h"];
         assert_eq!(input_mark(text, &calls[1], safe, heap), None, "g! is proven safe");
         assert_eq!(input_mark(text, &calls[2], safe, heap), Some(InputMark::ItemWord("impl")));
         assert!(
@@ -74,6 +72,7 @@ mod tests {
             None,
             "a method named union is no item"
         );
+        Ok(())
     }
 
     #[test]

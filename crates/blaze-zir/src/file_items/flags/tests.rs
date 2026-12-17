@@ -119,6 +119,29 @@ fn asm_is_the_call() {
 }
 
 #[test]
+fn rooted_attributes_require_byte_sensitive_digests() {
+    use crate::file_items::outline;
+    use blaze_surface::Edition::E2024;
+
+    check(&[
+        ("#[::m::stamp(a+b)] fn f() {}", MACRO),
+        ("#[:: /* root */ blaze::test] fn f() {}", NONE),
+        ("#[::blaze] fn f() {}", MACRO),
+        ("#[crate::stamp(a + b)] fn f() {}", MACRO),
+        ("#[self::stamp(a+b)] fn f() {}", MACRO),
+        ("#[super::stamp(a+b)] fn f() {}", MACRO),
+        ("#[cfg_attr(test, inline, ::m::stamp(a+b))] fn f() {}", MACRO),
+        ("#[crate::inline] fn f() {}", MACRO),
+        ("#[rustfmt::skip] #[inline] fn f() {}", NONE),
+        ("#[doc(alias = crate::NAME)] fn f() {}", NONE),
+    ]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let tight = outline("#[::m::stamp(a+b)] fn f() {}", E2024, alloc);
+    let spaced = outline("#[::m::stamp(a + b)] fn f() {}", E2024, alloc);
+    assert_ne!(tight.items()[0].hash, spaced.items()[0].hash);
+}
+
+#[test]
 fn a_macro_call_is_one_not_yet_expanded() {
     check(&[
         ("fn f() { println!(\"x\"); }", MACRO),

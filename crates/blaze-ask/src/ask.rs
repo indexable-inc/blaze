@@ -29,10 +29,10 @@ use core::fmt;
 use blaze_core::atomic::{AtomicU64, Ordering::SeqCst};
 use blaze_core::claim_table::{At, Claim, ClaimError, ClaimTable, Claimed, TaskId, Waited};
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use blaze_own::{Erased, Vec, cap};
 
-use crate::counts::Counts;
-use crate::need::{Detail, Fact, Need, Subject};
+use crate::counts::{Counts, increment};
+use crate::need::{Detail, Fact, Need, Subject, padded_words};
 
 /// The top bit of a published word: set, the fact failed and the low bits are the failure's
 /// code; clear, the word is the made record's ordinal.
@@ -111,7 +111,7 @@ pub enum AskError<A: Allocator> {
     StackFull { need: Need, depth: usize },
     /// A maker's step answered a word out of its range.
     Word { need: Need, step: Step },
-    /// The claim table refused.
+    /// The claim table refused, or its ask stack or cycle report ran out of memory.
     Table { need: Need, why: ClaimError },
     /// An ask while an earlier one is not done (parked or yielded): resume it first.
     Busy { need: Need },
@@ -138,6 +138,9 @@ impl<A: Allocator> fmt::Display for AskError<A> {
             AskError::Abandoned { need } => write!(f, "{need}: its maker unwound before it published (rule 20)"),
             AskError::StackFull { need, depth } => write!(f, "{need}: the work stack is {depth} deep, its bound (rule 18)"),
             AskError::Word { need, step } => write!(f, "{need}: the maker answered {step:?}, out of the word's range"),
+            AskError::Table { need, why: ClaimError::Memory { slots, tasks } } => {
+                write!(f, "{need}: insufficient memory for ask storage ({slots} slots, {tasks} task rows)")
+            }
             AskError::Table { need, why } => write!(f, "{need}: {why}"),
             AskError::Busy { need } => write!(f, "{need} asked while an earlier ask is parked or yielded"),
             AskError::Idle => f.write_str("a resume with nothing asked"),
@@ -174,32 +177,32 @@ struct SlotRow {
 /// The claim table every asker of one request shares, and the rows a cycle is named by.
 pub struct Board<A: Allocator> {
     table: ClaimTable<A>,
-    slots: Vec<SlotRow, A>,
+    slots: cap::Vec<SlotRow>,
     /// Each task's top frame's slot plus one; 0 with an empty stack.
-    tops: Vec<AtomicU64, A>,
+    tops: cap::Vec<AtomicU64>,
+    alloc: A,
 }
 
-fn name_words(need: &Need) -> [u64; NAME_WORDS] {
-    let mut b = [0u8; NAME_WORDS * 8];
-    b[0] = need.fact.byte();
-    b[1..33].copy_from_slice(&need.subject.0.0);
-    b[33..49].copy_from_slice(&need.detail.0);
-    core::array::from_fn(|i| {
-        let w = &b[i * 8..i * 8 + 8];
-        u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])
-    })
+impl<A: Allocator> Drop for Board<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.slots.clear_and_free();
+            self.tops.clear_and_free();
+        }
+    }
 }
 
 fn need_of(words: &[u64; NAME_WORDS]) -> Option<Need> {
     let mut b = [0u8; NAME_WORDS * 8];
-    for (i, w) in words.iter().enumerate() {
-        b[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    for (dst, w) in b.chunks_exact_mut(8).zip(words.iter()) {
+        dst.copy_from_slice(&w.to_le_bytes());
     }
-    let fact = Fact::from_u8(b[0])?;
+    let fact = Fact::from_u8(*b.first()?)?;
     let mut subject = [0u8; 32];
-    subject.copy_from_slice(&b[1..33]);
+    subject.copy_from_slice(b.get(1..33)?);
     let mut detail = [0u8; 16];
-    detail.copy_from_slice(&b[33..49]);
+    detail.copy_from_slice(b.get(33..49)?);
     Some(Need { fact, subject: Subject(ContentId(subject)), detail: Detail(detail) })
 }
 
@@ -208,18 +211,27 @@ impl<A: Allocator + Clone> Board<A> {
     /// `alloc` now and never again.
     pub fn new_in(slots: u32, tasks: u32, alloc: A) -> Result<Board<A>, ClaimError> {
         let table = ClaimTable::new_in(slots, tasks, alloc.clone())?;
-        let cap = usize::try_from(table.capacity()).expect("claim capacity fits usize");
-        let mut rows = Vec::new_in(alloc.clone());
-        rows.try_reserve(cap).map_err(|_| ClaimError::Memory { slots, tasks })?;
-        for _ in 0..cap {
-            rows.push(SlotRow { name: core::array::from_fn(|_| AtomicU64::new(0)), sealed: AtomicU64::new(0), parent: AtomicU64::new(0) });
+        // The table rounds up the slot count. Report the actual storage requirement
+        // for either capacity overflow or allocator refusal.
+        let capacity = table.capacity();
+        let memory = ClaimError::Memory { slots: capacity, tasks };
+        // Own both buffers before reserving so a failed second reserve releases the first.
+        let mut board = Board { table, slots: cap::Vec::new(), tops: cap::Vec::new(), alloc };
+        let erased = Erased::new(&board.alloc);
+        with alloc = erased.handle() {
+            let rows = (0..capacity).map(|_| SlotRow {
+                name: core::array::from_fn(|_| AtomicU64::new(0)),
+                sealed: AtomicU64::new(0),
+                parent: AtomicU64::new(0),
+            });
+            if board.slots.try_extend_from_iter(rows).is_err() {
+                return Err(memory);
+            }
+            if board.tops.try_extend_from_iter((0..tasks).map(|_| AtomicU64::new(0))).is_err() {
+                return Err(memory);
+            }
         }
-        let mut tops = Vec::new_in(alloc);
-        tops.try_reserve(usize::try_from(tasks).expect("task count fits usize")).map_err(|_| ClaimError::Memory { slots, tasks })?;
-        for _ in 0..tasks {
-            tops.push(AtomicU64::new(0));
-        }
-        Ok(Board { table, slots: rows, tops })
+        Ok(board)
     }
 }
 
@@ -231,8 +243,9 @@ impl<A: Allocator> Board<A> {
 
     /// Names slot `at` (its owner, once, before it can be on any cycle it names).
     fn name(&self, at: u32, need: &Need, parent: Option<u32>) {
-        let Some(row) = self.slots.get(usize::try_from(at).expect("slot index fits usize")) else { return };
-        for (cell, w) in row.name.iter().zip(name_words(need)) {
+        let Ok(index) = usize::try_from(at) else { return };
+        let Some(row) = self.slots.get(index) else { return };
+        for (cell, w) in row.name.iter().zip(padded_words::<NAME_WORDS>(&need.bytes())) {
             cell.store(w, SeqCst);
         }
         row.parent.store(parent.map_or(0, |p| u64::from(p) + 1), SeqCst);
@@ -240,23 +253,31 @@ impl<A: Allocator> Board<A> {
     }
 
     fn named(&self, at: u32) -> Option<(Need, Option<u32>)> {
-        let row = self.slots.get(usize::try_from(at).expect("slot index fits usize"))?;
+        let row = self.slots.get(usize::try_from(at).ok()?)?;
         if row.sealed.load(SeqCst) == 0 {
             return None;
         }
-        let words: [u64; NAME_WORDS] = core::array::from_fn(|i| row.name[i].load(SeqCst));
-        let parent = row.parent.load(SeqCst);
-        Some((need_of(&words)?, parent.checked_sub(1).map(|p| u32::try_from(p).expect("parent slot is u32"))))
+        let mut words = [0; NAME_WORDS];
+        for (word, cell) in words.iter_mut().zip(row.name.iter()) {
+            *word = cell.load(SeqCst);
+        }
+        let parent = match row.parent.load(SeqCst).checked_sub(1) {
+            Some(index) => Some(u32::try_from(index).ok()?),
+            None => None,
+        };
+        Some((need_of(&words)?, parent))
     }
 
     fn set_top(&self, task: TaskId, top: Option<u32>) {
-        if let Some(row) = self.tops.get(usize::try_from(task.0).expect("task index fits usize")) {
+        let Ok(index) = usize::try_from(task.0) else { return };
+        if let Some(row) = self.tops.get(index) {
             row.store(top.map_or(0, |t| u64::from(t) + 1), SeqCst);
         }
     }
 
     fn top(&self, task: TaskId) -> Option<u32> {
-        self.tops.get(usize::try_from(task.0).expect("task index fits usize"))?.load(SeqCst).checked_sub(1).map(|t| u32::try_from(t).expect("top slot is u32"))
+        let top = self.tops.get(usize::try_from(task.0).ok()?)?.load(SeqCst);
+        u32::try_from(top.checked_sub(1)?).ok()
     }
 }
 
@@ -320,7 +341,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
         if !matches!(self.state, State::Idle) {
             return Err(AskError::Busy { need });
         }
-        self.counts.asked[need.fact.index()] += 1;
+        increment(&mut self.counts.asked, need.fact);
         self.state = State::Busy;
         let met = self.meet(maker, need, wake);
         let out = match met {
@@ -339,12 +360,12 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
     }
 
     /// Goes on after [`Asked::Parked`] (once woken) or [`Asked::Yielded`].
+    /// Always wait for the wake callback after parking. A running claim keeps its
+    /// original waiter link, but the table can show a completed claim before the
+    /// publisher has detached the task's link for reuse.
     pub fn resume<M: Maker<Frame = F>>(&mut self, maker: &mut M, fuel: u32, wake: &mut dyn FnMut(TaskId)) -> Result<Asked, AskError<A>> {
-        let out = match core::mem::replace(&mut self.state, State::Busy) {
-            State::Idle => {
-                self.state = State::Idle;
-                return Err(AskError::Idle);
-            }
+        let out = match self.state {
+            State::Idle => return Err(AskError::Idle),
             State::Busy => self.drive(maker, fuel, wake),
             State::Parked { on } => match self.meet(maker, on, wake) {
                 Ok(Met::Given(g)) => match self.stack.last_mut() {
@@ -357,10 +378,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                         Ok(Asked::Ready(g))
                     }
                 },
-                Ok(Met::Parked) => {
-                    self.state = State::Parked { on };
-                    Ok(Asked::Parked { on })
-                }
+                Ok(Met::Parked) => Ok(Asked::Parked { on }),
                 Ok(Met::Pushed) => self.drive(maker, fuel, wake),
                 Err(e) => Err(e),
             },
@@ -389,6 +407,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
 
     /// Steps the top frame until the stack empties, the asker parks, or the fuel is spent.
     fn drive<M: Maker<Frame = F>>(&mut self, maker: &mut M, fuel: u32, wake: &mut dyn FnMut(TaskId)) -> Result<Asked, AskError<A>> {
+        self.state = State::Busy;
         for _ in 0..fuel {
             let Some(top) = self.stack.last_mut() else {
                 self.state = State::Idle;
@@ -397,12 +416,12 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
             let need = top.need;
             let given = top.given.take();
             let step = maker.step(need, &mut top.state, given);
-            self.counts.steps += 1;
+            self.counts.steps = self.counts.steps.saturating_add(1);
             let word = match step {
                 Step::Made(v) if v < FAILED => Given::Made(v),
                 Step::Failed(code) if code < ASK_REFUSED => Given::Failed(code),
                 Step::Needs(next) => {
-                    self.counts.needed[next.fact.index()] += 1;
+                    increment(&mut self.counts.needed, next.fact);
                     match self.meet(maker, next, wake)? {
                         Met::Given(g) => {
                             if let Some(top) = self.stack.last_mut() {
@@ -417,12 +436,14 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                     }
                     continue;
                 }
-                _ => return Err(AskError::Word { need, step }),
+                Step::Made(_) | Step::Failed(_) => return Err(AskError::Word { need, step }),
             };
             let Some(frame) = self.stack.pop() else { return Err(AskError::Idle) };
             match word {
-                Given::Made(_) => self.counts.made[need.fact.index()] += 1,
-                Given::Failed(_) => self.counts.failed += 1,
+                Given::Made(_) => {
+                    increment(&mut self.counts.made, need.fact);
+                }
+                Given::Failed(_) => self.counts.failed = self.counts.failed.saturating_add(1),
             }
             if let Some(claim) = frame.claim {
                 claim.publish(word.word()).for_each(&mut *wake);
@@ -441,38 +462,47 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
 
     /// Meets `need`: read, pushed to be made here, or parked on.
     fn meet<M: Maker<Frame = F>>(&mut self, maker: &mut M, need: Need, wake: &mut dyn FnMut(TaskId)) -> Result<Met, AskError<A>> {
-        if let Some(pos) = self.stack.iter().position(|f| f.need == need) {
-            return Err(self.local_cycle(pos));
-        }
         let board: &'t Board<A> = self.board;
         let claimed = board.table.claim(need.key().claim_key(), self.me).map_err(|why| AskError::Table { need, why })?;
         match claimed {
             Claimed::Mine(claim) => self.push(maker, need, Some(claim), wake),
             Claimed::Done { value, .. } => {
                 if self.plant == Plant::MakeWhatIsDone {
+                    if let Some(pos) = self.stack.iter().position(|f| f.need == need) {
+                        return Err(self.local_cycle(pos));
+                    }
                     return self.push(maker, need, None, wake);
                 }
-                self.counts.read += 1;
+                self.counts.read = self.counts.read.saturating_add(1);
                 Ok(Met::Given(Given::of(value)))
             }
             Claimed::Running { at, owner } => {
+                if owner == self.me {
+                    // The table already indexes all active frames. Walk the stack only
+                    // to report a cycle, never for each link in an acyclic chain.
+                    if let Some(pos) = self.stack.iter().position(|f| f.need == need) {
+                        return Err(self.local_cycle(pos));
+                    }
+                    // A nested asker can share this task's id.
+                    let mut needs = Vec::new_in(self.alloc.clone());
+                    needs.try_push(need).map_err(|refused| self.memory_error(refused.value))?;
+                    return Err(self.planted_names(needs));
+                }
                 if self.plant == Plant::ReadRunning {
                     return Ok(Met::Given(Given::Made(0)));
                 }
-                if owner == self.me {
-                    // Every slot this task owns is on its stack, and the stack was searched:
-                    // only a frame made without its claim (a plant) gets here.
-                    let mut needs = Vec::new_in(self.alloc.clone());
-                    needs.push(need);
-                    return Err(self.planted_names(needs));
+                // A premature resume still owns its waiter link. Enqueuing again
+                // would link the waiter list back to itself and hang publication.
+                if matches!(self.state, State::Parked { .. }) {
+                    return Ok(Met::Parked);
                 }
                 match board.table.wait(at, self.me).map_err(|why| AskError::Table { need, why })? {
                     Waited::Parked => {
-                        self.counts.parked += 1;
+                        self.counts.parked = self.counts.parked.saturating_add(1);
                         Ok(Met::Parked)
                     }
                     Waited::Ready(v) => {
-                        self.counts.read += 1;
+                        self.counts.read = self.counts.read.saturating_add(1);
                         Ok(Met::Given(Given::of(v)))
                     }
                     Waited::Abandoned { .. } => Err(AskError::Abandoned { need }),
@@ -483,11 +513,23 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
         }
     }
 
+    fn memory_error(&self, need: Need) -> AskError<A> {
+        let slots = self.board.table.capacity();
+        // Board::new_in creates exactly one top per task from a u32 count.
+        let tasks = u32::try_from(self.board.tops.len()).unwrap_or(u32::MAX);
+        AskError::Table { need, why: ClaimError::Memory { slots, tasks } }
+    }
+
     /// Pushes a frame for `need` (its claim, when it has one, named on the board first).
     fn push<M: Maker<Frame = F>>(&mut self, maker: &mut M, need: Need, claim: Option<Claim<'t, A>>, wake: &mut dyn FnMut(TaskId)) -> Result<Met, AskError<A>> {
-        if self.stack.len() >= self.most {
+        // A newly claimed need is not on the stack yet, so ended() cannot publish it.
+        let full = self.stack.len() >= self.most;
+        if full || self.stack.try_reserve(1).is_err() {
             if let Some(claim) = claim {
                 claim.publish(Given::Failed(ASK_REFUSED).word()).for_each(&mut *wake);
+            }
+            if !full {
+                return Err(self.memory_error(need));
             }
             return Err(AskError::StackFull { need, depth: self.stack.len() });
         }
@@ -496,8 +538,13 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
             self.board.set_top(self.me, Some(c.at().index()));
         }
         let state = maker.start(need);
-        self.stack.push(Frame { need, claim, state, given: None });
-        let depth = u32::from_le_bytes(self.stack.len().to_le_bytes()[..4].try_into().expect("four low bytes"));
+        if let Err(refused) = self.stack.try_push(Frame { need, claim, state, given: None }) {
+            if let Some(claim) = refused.value.claim {
+                claim.publish(Given::Failed(ASK_REFUSED).word()).for_each(&mut *wake);
+            }
+            return Err(self.memory_error(need));
+        }
+        let depth = u32::try_from(self.stack.len()).unwrap_or(u32::MAX);
         self.counts.deepest = self.counts.deepest.max(depth);
         Ok(Met::Pushed)
     }
@@ -505,8 +552,10 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
     /// A need on this asker's own stack at `pos`: the frames from the top down to it.
     fn local_cycle(&self, pos: usize) -> AskError<A> {
         let mut needs = Vec::new_in(self.alloc.clone());
-        for f in self.stack[pos..].iter().rev() {
-            needs.push(f.need);
+        for f in self.stack.iter().skip(pos).rev() {
+            if needs.try_push(f.need).is_err() {
+                return self.memory_error(f.need);
+            }
         }
         self.planted_names(needs)
     }
@@ -515,34 +564,40 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
     /// frames, from its top down to the chain's slot (bounded by the board's slots).
     fn chain_cycle(&self, at: At, need: Need) -> AskError<A> {
         let mut needs = Vec::new_in(self.alloc.clone());
-        let most = self.board.slots.len();
+        let mut left = self.board.slots.len();
         for (slot, owner) in self.board.table.chain(at) {
             let mut cur = if owner == self.me { self.top_slot() } else { self.board.top(owner) };
-            let mut left = most;
+            let start = needs.len();
             while let Some(c) = cur {
                 if left == 0 {
                     break;
                 }
                 left -= 1;
                 let Some((n, parent)) = self.board.named(c) else { break };
-                needs.push(n);
+                if needs.try_push(n).is_err() {
+                    return self.memory_error(n);
+                }
                 if c == slot.index() {
                     break;
                 }
                 cur = parent;
             }
+            // Owners are visited in dependency order, frames in reverse order.
+            // Put both in dependency order before reversing the entire cycle.
+            if let Some(frames) = needs.as_mut_slice().get_mut(start..) {
+                frames.reverse();
+            }
         }
-        if needs.is_empty() {
-            needs.push(need);
+        needs.reverse();
+        if needs.is_empty() && needs.try_push(need).is_err() {
+            return self.memory_error(need);
         }
         self.planted_names(needs)
     }
 
     fn planted_names(&self, mut needs: Vec<Need, A>) -> AskError<A> {
         if self.plant == Plant::CycleNamesOne {
-            while needs.len() > 1 {
-                needs.pop();
-            }
+            needs.truncate(1);
         }
         AskError::Cycle { needs }
     }

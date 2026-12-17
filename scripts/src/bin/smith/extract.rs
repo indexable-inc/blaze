@@ -91,9 +91,6 @@ pub(crate) fn extract_slices_from_crate(
     let index = CrateSliceIndex::build(files, config.extensions, alloc);
     let mut slices = Vec::new();
     for i in 0..index.items.len() {
-        if index.items[i].kind != SliceItemKind::Fn {
-            continue;
-        }
         if let Some(slice) = slice_for_fn(&index, i, config) {
             slices.push(slice);
             if config.limit > 0 && slices.len() >= config.limit {
@@ -121,10 +118,8 @@ fn slice_for_fn(
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     selected.insert(root_idx);
 
-    for (i, it) in index.items.iter().enumerate() {
-        if it.file_rel == root.file_rel && it.is_std_use {
-            selected.insert(i);
-        }
+    if let Some(imports) = index.std_uses_by_file.get(&root.file_rel) {
+        selected.extend(imports.iter().copied());
     }
 
     let mut direct_defs: BTreeMap<String, String> = BTreeMap::new();
@@ -138,11 +133,11 @@ fn slice_for_fn(
             let chosen = def_indices
                 .iter()
                 .copied()
-                .find(|&idx| index.items[idx].file_rel == root.file_rel)
+                .find(|&idx| index.items.get(idx).is_some_and(|it| it.file_rel == root.file_rel))
                 .or_else(|| def_indices.first().copied());
             if let Some(def_idx) = chosen {
                 selected.insert(def_idx);
-                direct_defs.insert(ident.clone(), index.items[def_idx].file_rel.clone());
+                direct_defs.insert(ident.clone(), index.items.get(def_idx)?.file_rel.clone());
             }
         } else if is_pascal_case_type(ident) {
             unresolved_types.insert(ident.clone());
@@ -153,7 +148,7 @@ fn slice_for_fn(
         for (def_name, def_file) in &direct_defs {
             if let Some(impl_indices) = index.impls_by_target.get(def_name) {
                 for &impl_idx in impl_indices {
-                    let imp_file = &index.items[impl_idx].file_rel;
+                    let imp_file = &index.items.get(impl_idx)?.file_rel;
                     if imp_file == &root.file_rel || imp_file == def_file {
                         selected.insert(impl_idx);
                     }
@@ -171,7 +166,7 @@ fn slice_for_fn(
     drop(writeln!(
         out,
         "//! Extracted {depth}-hop slice: `{}::{}`",
-        root.file_rel, target_fn
+        root.file_rel.escape_debug(), target_fn
     ));
 
     let mut stubbed_types = Vec::new();
@@ -187,8 +182,10 @@ fn slice_for_fn(
     }
 
     let mut included_items = Vec::new();
+    let mut has_main = false;
     for &idx in &selected {
-        let it = &index.items[idx];
+        let it = index.items.get(idx)?;
+        has_main |= it.kind == SliceItemKind::Fn && it.name.as_deref() == Some("main");
         if let Some(name) = &it.name {
             included_items.push(name.clone());
         } else if it.kind == SliceItemKind::Impl && !it.impl_targets.is_empty() {
@@ -198,12 +195,7 @@ fn slice_for_fn(
         out.push_str("\n\n");
     }
 
-    if target_fn != "main"
-        && !selected.iter().any(|&idx| {
-            index.items[idx].kind == SliceItemKind::Fn
-                && index.items[idx].name.as_deref() == Some("main")
-        })
-    {
+    if !has_main {
         out.push_str("fn main() {}\n");
     }
 
@@ -296,29 +288,27 @@ fn scrub_volatile_tokens(line: &str) -> String {
             }
             continue;
         }
-        if word.starts_with("0x")
-            && word.len() > 2
-            && word[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        if word.strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             out.push_str("<hex>");
             continue;
         }
-        if let Some(rs_pos) = word.find(".rs:") {
-            out.push_str(&word[..rs_pos + 3]);
-            out.push_str(":<loc>");
+        if let Some((stem, _)) = word.split_once(".rs:") {
+            out.push_str(stem);
+            out.push_str(".rs:<loc>");
             continue;
         }
         if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
             out.push_str("<n>");
             continue;
         }
-        if let Some(num_part) = word
+        if word
             .strip_suffix("ms")
             .or_else(|| word.strip_suffix("us"))
             .or_else(|| word.strip_suffix("ns"))
             .or_else(|| word.strip_suffix('s'))
-            && !num_part.is_empty()
-            && num_part.bytes().all(|b| b.is_ascii_digit())
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         {
             out.push_str("<dur>");
             continue;
@@ -362,7 +352,7 @@ impl FailureClusterer {
         let cluster_id = failure_cluster_id(kind_tag, raw_output);
         let signature = normalize_failure_signature(kind_tag, raw_output);
         if let Some(existing) = self.by_id.get_mut(&cluster_id) {
-            existing.hits += 1;
+            existing.hits = existing.hits.saturating_add(1);
             if existing.examples.len() < 8 {
                 existing.examples.push(example_label.to_owned());
             }
@@ -427,17 +417,24 @@ pub(crate) struct CanaryMeta {
 pub(crate) fn format_canary_test(source: &str, meta: &CanaryMeta) -> String {
     let fn_name = sanitize_rust_ident(&meta.test_name);
     let body = adapt_source_for_canary(source, meta.rung);
-    let hashes = raw_string_hashes(&body);
     let mut out = String::new();
     drop(writeln!(out, "// Auto-exported by `blaze-smith` / `perses --add-canary`"));
-    drop(writeln!(out, "// origin: {}", meta.origin));
-    drop(writeln!(out, "// signature: {}", meta.signature));
+    drop(writeln!(out, "// origin: {}", meta.origin.escape_debug()));
+    drop(writeln!(out, "// signature: {}", meta.signature.escape_debug()));
     drop(writeln!(out, "#[test]"));
     drop(writeln!(out, "fn {fn_name}() {{"));
-    drop(writeln!(out, "    const SRC: &str = r{hashes}\""));
-    out.push_str(body.trim_end());
-    out.push('\n');
-    drop(writeln!(out, "\"{hashes};"));
+    let count = body.split('"').skip(1)
+        .map(|suffix| suffix.bytes().take_while(|&b| b == b'#').count())
+        .max().unwrap_or(0).saturating_add(1);
+    if count > 255 || body.contains('\r') {
+        drop(writeln!(out, "    const SRC: &str = {body:?};"));
+    } else {
+        let hashes = "#".repeat(count);
+        drop(writeln!(out, "    const SRC: &str = r{hashes}\""));
+        out.push_str(body.trim_end());
+        out.push('\n');
+        drop(writeln!(out, "\"{hashes};"));
+    }
     match meta.rung {
         CanaryRung::Std => {
             drop(writeln!(out, "    assert_std_pass(\"{fn_name}\", SRC);"));
@@ -509,7 +506,7 @@ fn strip_leading_inner_attrs(source: &str) -> String {
 }
 
 fn sanitize_rust_ident(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 8);
+    let mut out = String::with_capacity(raw.len());
     if !raw.starts_with("canary_") {
         out.push_str("canary_");
     }
@@ -527,16 +524,5 @@ fn sanitize_rust_ident(raw: &str) -> String {
         "canary_minimized_repro".to_owned()
     } else {
         out
-    }
-}
-
-fn raw_string_hashes(body: &str) -> String {
-    let mut count = 1usize;
-    loop {
-        let closing = format!("\"{}", "#".repeat(count));
-        if !body.contains(&closing) {
-            return "#".repeat(count);
-        }
-        count += 1;
     }
 }

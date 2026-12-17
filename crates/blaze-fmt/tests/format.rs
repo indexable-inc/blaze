@@ -9,7 +9,9 @@ fn format(src: &str, options: &[&str]) -> (String, bool) {
     let mut config = Config::default();
     config.override_value("edition", "2021");
     for option in options {
-        let (key, value) = option.split_once('=').expect("key=value");
+        let Some((key, value)) = option.split_once('=') else {
+            panic!("expected key=value, got {option}");
+        };
         config.override_value(key, value);
     }
     config.set().emit_mode(EmitMode::Stdout);
@@ -18,12 +20,15 @@ fn format(src: &str, options: &[&str]) -> (String, bool) {
     let refused = {
         let alloc = blaze_own::testing::heap().alloc();
         let mut session = Session::new(config, Some(&mut out), alloc);
-        session
-            .format(Input::Text(src.to_owned()), alloc)
-            .expect("formatting runs");
+        if let Err(error) = session.format(Input::Text(src.to_owned()), alloc) {
+            panic!("formatting failed: {error:?}");
+        }
         session.has_parsing_errors()
     };
-    (String::from_utf8(out).expect("UTF-8"), refused)
+    match String::from_utf8(out) {
+        Ok(text) => (text, refused),
+        Err(error) => panic!("formatter emitted invalid UTF-8: {error}"),
+    }
 }
 
 fn formats_as(src: &str, options: &[&str], want: &str) {
@@ -104,6 +109,67 @@ fn a_syntax_error_is_refused() {
     assert!(refused);
 }
 
+#[test]
+fn unsupported_blaze_nodes_and_incomplete_pipes_emit_no_partial_file() {
+    for item in [
+        "comptime fn Pair(T: type, U: type) -> type { T }",
+        "fn f() using alloc: Alloc {}",
+        "fn f() { inline for x in r { g(x); } }",
+        "machine Conn { #[entry] state Idle { on Close => Closed, } state Closed; }",
+        "fn f() { x |> }",
+        "fn f() { x ?: y }",
+        "fn f() { f\"hello\" }",
+        "fn f() { .Variant }",
+        "fn f() -> T / {A B} {}",
+    ] {
+        let (out, refused) = format(&format!("fn before(){{}}\n{item}\n"), &[]);
+        assert!(refused && out.is_empty(), "{item} produced {out:?}");
+    }
+}
+
+#[test]
+fn match_headers_keep_comments_before_the_open_brace() {
+    for (src, header) in [
+        ("x.match/* { α */{_=>y}", "x.match /* { α */ {"),
+        ("x|>match// note\n{}", "x |> match // note\n    {}"),
+        ("match x/* keep */{_=>y}", "match x /* keep */ {"),
+    ] {
+        let (out, refused) = format(&format!("fn f(){{{src}}}\n"), &[]);
+        assert!(!refused && out.contains(header), "{out}");
+        assert_eq!(out.matches('/').count(), 2, "{out}");
+        formats_as(&out, &[], &out);
+    }
+}
+
+#[test]
+fn nested_postfix_match_headers_stay_on_the_arm_line() {
+    let depth = 14;
+    let src = format!("fn f(){{{}y{}}}", "x.match{_=>".repeat(depth), "}".repeat(depth));
+    let (out, refused) = format(&src, &[]);
+    assert!(!refused, "{out}");
+    assert_eq!(out.matches("_ => x.match {").count(), depth - 1, "{out}");
+    formats_as(&out, &[], &out);
+}
+
+#[test]
+fn wrapped_match_arms_respect_trailing_comma_never() {
+    for blocks in ["match_arm_blocks=false", "match_arm_blocks=true"] {
+        let options = [
+            blocks, "match_block_trailing_comma=true", "trailing_comma=Never", "max_width=40",
+        ];
+        for src in [
+            "fn f(){x.match{LongPatternName=>long_result_name,}}\n",
+            "fn f(){x.match{_=>// keep\nlong_result_name,}}\n",
+        ] {
+            let (out, refused) = format(src, &options);
+            assert!(!refused && out.contains("\n            long_result_name\n"), "{out}");
+            assert_eq!(out.contains("// keep"), src.contains("// keep"), "{out}");
+            assert!(!out.contains(','), "{out}");
+            formats_as(&out, &options, &out);
+        }
+    }
+}
+
 // rustc's parser takes a prefix range as the end of a range, and leaves a misplaced `self` to
 // name resolution.
 #[test]
@@ -130,6 +196,280 @@ const BLAZE_STYLE: &[&str] = &[
 fn formats_as_fixpoint(src: &str, options: &[&str], want: &str) {
     formats_as(src, options, want);
     formats_as(want, options, want);
+}
+
+#[test]
+fn named_arguments_keep_attributes_before_the_label() {
+    formats_as_fixpoint(
+        "fn f(){foo(offset:x,len:y);recv.bar(offset:x,len:y);foo(#[attr]offset:x,len:y);}\n",
+        BLAZE_STYLE,
+        "fn f() {
+    foo(offset: x, len: y);
+    recv.bar(offset: x, len: y);
+    foo(#[attr] offset: x, len: y);
+}
+",
+    );
+}
+
+#[test]
+fn deeply_nested_named_arguments_keep_multiline_values() {
+    let depth = 20;
+    for suffix in [")", ", y: z)"] {
+        let src = format!(
+            "fn g(){{{}{{ a(); b() }}{};}}",
+            "f(x:".repeat(depth),
+            suffix.repeat(depth),
+        );
+        let (out, refused) = format(&src, BLAZE_STYLE);
+        assert!(!refused, "{out}");
+        assert_eq!(out.matches("x:").count(), depth, "{out}");
+        assert!(out.contains("a();\n") && out.contains("b()"), "{out}");
+        formats_as(&out, BLAZE_STYLE, &out);
+    }
+}
+
+#[test]
+fn nested_named_arguments_keep_two_line_raw_string() {
+    let depth = 20;
+    let raw = "r#\"a\nb\"#";
+    let src = format!("fn g(){{{}{raw}{};}}", "f(x: ".repeat(depth), ")".repeat(depth));
+    let (out, refused) = format(&src, BLAZE_STYLE);
+    assert!(!refused, "{out}");
+    assert_eq!(out.matches("x:").count(), depth, "{out}");
+    assert!(out.contains(raw), "{out}");
+    formats_as(&out, BLAZE_STYLE, &out);
+}
+
+#[test]
+fn attributed_named_argument_keeps_space_before_absolute_path() {
+    let src = r#"fn f(){foo(#[cfg(feature = "a")] offset: ::pkg::f({ a(); b() }));}"#;
+    let (got, refused) = format(src, &[]);
+    assert!(!refused, "refused:\n{src}");
+    assert!(got.contains(r#"#[cfg(feature = "a")]"#), "{got}");
+    assert!(got.contains("offset: ::pkg::f("), "{got}");
+    assert!(!got.contains("offset:::"), "{got}");
+}
+
+#[test]
+fn named_argument_comments_stay_on_each_side_of_a_single_colon() {
+    formats_as_fixpoint(
+        "fn f(){foo(offset /* keep */ : x, len: y);}\n",
+        BLAZE_STYLE,
+        "fn f() {\n    foo(offset /* keep */: x, len: y);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f(){foo(offset /* before */ : /* after */ x);}\n",
+        BLAZE_STYLE,
+        "fn f() {\n    foo(offset /* before */: /* after */ x);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f(){foo(offset: /* keep */ x);}\n",
+        BLAZE_STYLE,
+        "fn f() {\n    foo(offset: /* keep */ x);\n}\n",
+    );
+}
+
+#[test]
+fn effect_tokens_are_preserved_only_inside_macro_calls() {
+    formats_as_fixpoint(
+        "m!(fn() !Io);\nm!(fn() / {Alloc, ..E});\nfn f() -> T !Io {}\n",
+        BLAZE_STYLE,
+        "m!(fn() !Io);\nm!(fn() / {Alloc, ..E});\nfn f() -> T / Io {}\n",
+    );
+    for src in ["m!(g as fn() !Io);\n", "m!(fn() -> Fn() !Io);\n"] {
+        formats_as_fixpoint(src, BLAZE_STYLE, src);
+    }
+}
+
+#[test]
+fn effectful_function_pointer_cast_keeps_the_row_inside_the_type() {
+    formats_as_fixpoint(
+        "fn f() { let _ = g as unsafe<> fn() !Io; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (unsafe<> fn() / Io);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as fn() !Io; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (fn() / Io);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as *const fn() !Io; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (*const fn() / Io);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as *const dyn Fn() -> fn() !Io + Send; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (*const dyn Fn() -> fn() / Io + Send);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as Wrapper<fn() !Io>; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (Wrapper<fn() / Io>);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as *const dyn Iterator<Item = fn() !Io>; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (*const dyn Iterator<Item = fn() / Io>);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as <fn() !Io as Trait>::Output; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (<fn() / Io as Trait>::Output);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as &fn() !Io; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (&fn() / Io);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as Start() -> fn() !Io::End; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (Start() -> fn() / Io::End);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as fn() -> fn() !Io; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as (fn() -> fn() / Io);\n}\n",
+    );
+}
+
+#[test]
+fn post_where_effects_stay_on_the_function() {
+    formats_as_fixpoint(
+        "fn f<T>() where T: Fn() + / Io {}\n",
+        BLAZE_STYLE,
+        "fn f<T>()\nwhere\n    T: Fn(), / Io\n{\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() -> fn() where / Io { loop {} }\n",
+        BLAZE_STYLE,
+        "fn f() -> fn() where / Io {\n    loop {}\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f<T>() -> fn() where T: Copy / Io { loop {} }\n",
+        BLAZE_STYLE,
+        "fn f<T>() -> fn()\nwhere\n    T: Copy / Io\n{\n    loop {}\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f<T>() where T: Fn(), / Io { loop {} }\n",
+        BLAZE_STYLE,
+        "fn f<T>()\nwhere\n    T: Fn(), / Io\n{\n    loop {}\n}\n",
+    );
+}
+
+#[test]
+fn canonical_slash_stays_on_the_outer_callable() {
+    formats_as_fixpoint(
+        "fn f() -> unsafe<> Fn() !Io { loop {} }\n",
+        BLAZE_STYLE,
+        "fn f() -> (unsafe<> Fn()) / Io {\n    loop {}\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() -> Fn() !Io { loop {} }\n",
+        BLAZE_STYLE,
+        "fn f() -> (Fn()) / Io {\n    loop {}\n}\n",
+    );
+    formats_as_fixpoint(
+        "type F = fn() -> Fn() !Io;\n",
+        BLAZE_STYLE,
+        "type F = fn() -> (Fn()) / Io;\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let f = || -> Fn() !Io { loop {} }; }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let f = || -> (Fn()) / Io { loop {} };\n}\n",
+    );
+}
+
+#[test]
+fn nested_effect_row_indents_after_line_comments() {
+    formats_as_fixpoint(
+        "impl S { fn f() -> T / { Alloc, // keep\n Fs // last\n } { T } }\n",
+        BLAZE_STYLE,
+        "impl S {
+    fn f() -> T / {Alloc, // keep
+        Fs // last
+    } {
+        T
+    }
+}
+",
+    );
+}
+
+#[test]
+fn multiline_effect_rows_fit_one_line_at_a_time() {
+    let options = ["edition=2024", "style_edition=2024", "max_width=60"];
+    let row = "/{Alloc, // allocate a buffer\nFs, // read the file into it\nNet}";
+    for src in [
+        format!("type F=fn(){row};\n"),
+        format!("fn f(){{let g=||{row} {{}};}}\n"),
+    ] {
+        let (out, refused) = format(&src, &options);
+        assert!(!refused, "{src}");
+        assert!(out.contains("/ {Alloc, // allocate a buffer\n"), "{out}");
+        assert!(out.contains("Fs, // read the file into it\n"), "{out}");
+        assert!(out.contains("Net}"), "{out}");
+        assert!(out.lines().all(|line| line.len() <= 60), "{out}");
+        formats_as(&out, &options, &out);
+    }
+}
+
+#[test]
+fn closure_effect_rows_follow_the_optional_return_type() {
+    formats_as_fixpoint(
+        "fn f(){let f=|| -> i32 /Io { 1 };let g=|| /{Alloc,Fs} { 1 };}\n",
+        BLAZE_STYLE,
+        "fn f() {
+    let f = || -> i32 / Io { 1 };
+    let g = || / {Alloc, Fs} { 1 };
+}
+",
+    );
+}
+
+#[test]
+fn callable_trait_bounds_keep_their_effect_rows() {
+    formats_as_fixpoint(
+        "fn run(f:impl Fn()->i32 /Io){}\nfn run2(f:&dyn Fn(u32) /{Alloc,Net}){}\n",
+        BLAZE_STYLE,
+        "fn run(f: impl Fn() -> i32 / Io) {}\nfn run2(f: &dyn Fn(u32) / {Alloc, Net}) {}\n",
+    );
+}
+
+#[test]
+fn named_arguments_preserve_borrowed_uniq_calls() {
+    formats_as_fixpoint(
+        "fn f() { let _ = &uniq(x); h(x: y); }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = &uniq(x);\n    h(x: y);\n}\n",
+    );
+}
+
+#[test]
+fn named_arguments_after_tuple_access_and_division() {
+    formats_as_fixpoint(
+        "fn f(){foo(pair.0.0,len:n);}\n",
+        BLAZE_STYLE,
+        "fn f() {\n    foo(pair.0.0, len: n);\n}\n",
+    );
+    formats_as_fixpoint(
+        "fn f() { let _ = g as fn() / divisor; h(x: y); }\n",
+        BLAZE_STYLE,
+        "fn f() {\n    let _ = g as fn() / divisor;\n    h(x: y);\n}\n",
+    );
+}
+
+#[test]
+fn effect_rows_and_named_calls_share_a_signature_and_body() {
+    formats_as_fixpoint(
+        "fn read(x:i32)->i32 /Io{foo(offset:x,len:1)}\n",
+        &[],
+        "fn read(x: i32) -> i32 / Io {\n    foo(offset: x, len: 1)\n}\n",
+    );
 }
 
 // An attribute that is no meta item (`weigh = with_source_map_bytes` names no literal) is kept as

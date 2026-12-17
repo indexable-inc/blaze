@@ -58,7 +58,7 @@ pub const MAX_INDEX_ENTRIES: u32 = 65_536;
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length of one entry field (`u16::MAX`).
-pub const MAX_FIELD_BYTES: usize = u16::MAX as usize;
+pub const MAX_FIELD_BYTES: usize = (1usize << u16::BITS) - 1;
 
 /// One package entry in the index (borrowed directly from either [`BUILTIN_SEED`] or a
 /// verified [`PkgIndexView`]).
@@ -214,7 +214,17 @@ impl Show for PkgIndexError {
     }
 }
 
-debug_via_show!(PkgIndexError);
+impl blaze_text::DebugForm for PkgIndexError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+// The wire format's offset conversions can fail only when the value does
+// not fit the destination integer. TryFromIntError carries no other data.
+fn offset_overflow(_: core::num::TryFromIntError) -> PkgIndexError {
+    PkgIndexError::OffsetOverflow
+}
 
 impl fmt::Display for PkgIndexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -288,8 +298,8 @@ impl<'a> PkgIndexView<'a> {
             return Err(PkgIndexError::TooManyEntries { count: count_u32 });
         }
         let pool_len_u32 = read_u32_le(bytes, 12).ok_or(PkgIndexError::TruncatedHeader { got: bytes.len() })?;
-        let count = usize::try_from(count_u32).map_err(|_| PkgIndexError::OffsetOverflow)?;
-        let pool_len = usize::try_from(pool_len_u32).map_err(|_| PkgIndexError::OffsetOverflow)?;
+        let count = usize::try_from(count_u32).map_err(offset_overflow)?;
+        let pool_len = usize::try_from(pool_len_u32).map_err(offset_overflow)?;
 
         let table_bytes = count.checked_mul(ENTRY_BYTES).ok_or(PkgIndexError::OffsetOverflow)?;
         let pool_start = HEADER_BYTES.checked_add(table_bytes).ok_or(PkgIndexError::OffsetOverflow)?;
@@ -300,11 +310,15 @@ impl<'a> PkgIndexView<'a> {
 
         let table = bytes.get(HEADER_BYTES..pool_start).ok_or(PkgIndexError::OffsetOverflow)?;
         let pool_bytes = bytes.get(pool_start..expected_total).ok_or(PkgIndexError::OffsetOverflow)?;
-        let pool = core::str::from_utf8(pool_bytes).map_err(|_| PkgIndexError::InvalidUtf8Pool)?;
+        // The public refusal identifies the pool as a whole, not a row. A
+        // malformed byte may be shared by several rows or referenced by none.
+        let Ok(pool) = core::str::from_utf8(pool_bytes) else {
+            return Err(PkgIndexError::InvalidUtf8Pool);
+        };
 
         let view = Self { table, pool, count };
         for (idx, row) in table.chunks_exact(ENTRY_BYTES).enumerate() {
-            let index = u32::try_from(idx).map_err(|_| PkgIndexError::OffsetOverflow)?;
+            let index = u32::try_from(idx).map_err(offset_overflow)?;
             let flags = read_u16_le(row, 18).ok_or(PkgIndexError::EntryOutOfBounds { index })?;
             if flags != 0 {
                 return Err(PkgIndexError::NonZeroFlags { index, flags });
@@ -371,8 +385,8 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
     entries: &[PkgEntry<'_>],
     alloc: A,
 ) -> Result<OwnVec<u8, A>, PkgIndexError> {
-    let count_u32 = u32::try_from(entries.len())
-        .map_err(|_| PkgIndexError::TooManyEntries { count: u32::MAX })?;
+    // The public count field is u32. Saturation still exceeds MAX_INDEX_ENTRIES.
+    let count_u32 = u32::try_from(entries.len()).unwrap_or(u32::MAX);
     if count_u32 > MAX_INDEX_ENTRIES {
         return Err(PkgIndexError::TooManyEntries { count: count_u32 });
     }
@@ -392,9 +406,9 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
                 .ok_or(PkgIndexError::PoolTooLarge { bytes: usize::MAX })?;
         }
     }
-    if pool_bytes > (u32::MAX as usize) {
+    let Ok(pool_len_u32) = u32::try_from(pool_bytes) else {
         return Err(PkgIndexError::PoolTooLarge { bytes: pool_bytes });
-    }
+    };
     let table_bytes = entries
         .len()
         .checked_mul(ENTRY_BYTES)
@@ -407,7 +421,6 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
         return Err(PkgIndexError::PoolTooLarge { bytes: total_bytes });
     }
 
-    let pool_len_u32 = u32::try_from(pool_bytes).map_err(|_| PkgIndexError::PoolTooLarge { bytes: pool_bytes })?;
     let mut out = OwnVec::new_in(alloc);
     out.try_reserve_exact(total_bytes).map_err(PkgIndexError::Alloc)?;
 
@@ -522,8 +535,44 @@ pub fn search_builtin(raw_query: &str, out: &mut [PkgMatch<'static>]) -> usize {
 /// Searches a single verified `BZIX01` [`PkgIndexView`] with zero heap allocation.
 #[must_use]
 pub fn search_view<'a>(view: PkgIndexView<'a>, raw_query: &str, out: &mut [PkgMatch<'a>]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
     let q = normalize_query(raw_query);
     let mut len = 0;
+    // When the output can hold the whole index, use it as scratch. Group by
+    // target with the best match first, then rank only the distinct targets.
+    if out.len() >= view.len() {
+        let matches = view.entries().filter_map(|entry| {
+            let score = score_entry(entry, q);
+            (score > 0).then_some(PkgMatch { entry, score })
+        });
+        for (slot, item) in out.iter_mut().zip(matches) {
+            *slot = item;
+            len += 1;
+        }
+        let Some(hits) = out.get_mut(..len) else { return 0 };
+        hits.sort_unstable_by(|a, b| {
+            let folded = |byte: u8| byte.to_ascii_lowercase();
+            a.entry.target.bytes().map(folded)
+                .cmp(b.entry.target.bytes().map(folded))
+                .then_with(|| rank_cmp(*a, *b))
+        });
+        let mut unique = 0usize;
+        let mut previous: Option<&str> = None;
+        for i in 0..len {
+            let Some(&item) = hits.get(i) else { return 0 };
+            if !previous.is_some_and(|target| target.eq_ignore_ascii_case(item.entry.target)) {
+                let Some(slot) = hits.get_mut(unique) else { return 0 };
+                *slot = item;
+                previous = Some(item.entry.target);
+                unique += 1;
+            }
+        }
+        let Some(ranked) = hits.get_mut(..unique) else { return 0 };
+        ranked.sort_unstable_by(|a, b| rank_cmp(*a, *b));
+        return ranked.len();
+    }
     for entry in view.entries() {
         let score = score_entry(entry, q);
         if score > 0 {
@@ -677,12 +726,14 @@ pub const BUILTIN_SEED: &[PkgEntry<'static>] = &[
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(*bytes.get(off..)?.first_chunk::<2>()?))
+    let &[a, b, ..] = bytes.get(off..)? else { return None };
+    Some(u16::from_le_bytes([a, b]))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(off..)?.first_chunk::<4>()?))
+    let &[a, b, c, d, ..] = bytes.get(off..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[inline]
@@ -730,46 +781,37 @@ fn rank_cmp(a: PkgMatch<'_>, b: PkgMatch<'_>) -> Ordering {
         .cmp(&a.score)
         .then_with(|| b.entry.stars.cmp(&a.entry.stars))
         .then_with(|| a.entry.target.cmp(b.entry.target))
+        .then_with(|| a.entry.alias.cmp(b.entry.alias))
+        .then_with(|| a.entry.summary.cmp(b.entry.summary))
 }
 
 /// Inserts `item` into top-K sorted slice `out[..*len]` with zero heap allocation.
 fn insert_ranked<'a>(out: &mut [PkgMatch<'a>], len: &mut usize, item: PkgMatch<'a>) {
-    if out.is_empty() {
+    let Some(&last) = out.last() else { return };
+    if *len == out.len() && rank_cmp(item, last) != Ordering::Less {
         return;
     }
-    // Skip duplicate target already present in `out`.
-    for existing in out.get(..*len).unwrap_or(&[]) {
-        if existing.entry.target.eq_ignore_ascii_case(item.entry.target) {
+    // A later alias may match more strongly. Move it up in place, shifting
+    // only the entries between its new rank and the previous match.
+    let Some(ranked) = out.get(..*len) else { return };
+    let duplicate = ranked.iter().enumerate()
+        .find(|(_, m)| m.entry.target.eq_ignore_ascii_case(item.entry.target));
+    let end = if let Some((i, &existing)) = duplicate {
+        if rank_cmp(item, existing) != Ordering::Less {
             return;
         }
-    }
-    // Find sorted insertion point.
-    let mut pos = *len;
-    while pos > 0 {
-        let Some(&prev) = out.get(pos - 1) else {
-            break;
-        };
-        if rank_cmp(item, prev) == Ordering::Less {
-            pos -= 1;
-        } else {
-            break;
-        }
-    }
-    if pos >= out.len() {
-        return;
-    }
-    let new_len = (*len + 1).min(out.len());
-    let mut shift = new_len - 1;
-    while shift > pos {
-        if let (Some(prev), Some(slot)) = (out.get(shift - 1).copied(), out.get_mut(shift)) {
-            *slot = prev;
-        }
-        shift -= 1;
-    }
-    if let Some(slot) = out.get_mut(pos) {
-        *slot = item;
-    }
-    *len = new_len;
+        i
+    } else {
+        (*len).min(out.len() - 1)
+    };
+    let Some(prefix) = ranked.get(..end) else { return };
+    let pos = prefix.partition_point(|m| rank_cmp(*m, item) != Ordering::Greater);
+    let Some(window) = out.get_mut(pos..=end) else { return };
+    // The inclusive window always contains at least the insertion slot.
+    window.rotate_right(1);
+    let Some(first) = window.first_mut() else { return };
+    *first = item;
+    *len = (*len).max(end + 1);
 }
 
 #[cfg(test)]
@@ -950,6 +992,28 @@ mod tests {
         assert_eq!(out[0].entry.target, "github:denoland/deno");
         for w in out[..k].windows(2) {
             assert!(w[0].entry.stars >= w[1].entry.stars);
+        }
+    }
+
+    #[test]
+    fn best_alias_for_each_target_is_independent_of_output_capacity() {
+        let entries = [
+            PkgEntry::new("toolbox", "github:user/a", 10, ""),
+            PkgEntry::new("tools", "github:user/b", 20, ""),
+            PkgEntry::new("tool", "github:USER/A", 1, ""),
+            PkgEntry::new("toolkit", "github:user/c", 5, ""),
+        ];
+        let encoded = encode_pkg_index_in(&entries, heap().alloc()).expect("encode aliases");
+        let view = PkgIndexView::open(encoded.as_slice()).expect("open aliases");
+        let mut full = [PkgMatch::EMPTY; 4];
+        assert_eq!(search_view(view, "tool", &mut full), 3);
+        assert_eq!(full[0].entry, entries[2]);
+        assert_eq!(full[1].entry, entries[1]);
+        assert_eq!(full[2].entry, entries[3]);
+        for cap in 0..4 {
+            let mut small = [PkgMatch::EMPTY; 4];
+            assert_eq!(search_view(view, "tool", &mut small[..cap]), cap);
+            assert_eq!(&small[..cap], &full[..cap]);
         }
     }
 

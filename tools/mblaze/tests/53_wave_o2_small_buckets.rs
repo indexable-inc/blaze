@@ -194,6 +194,16 @@ impl<T> DerefMut for Guard<T> {
     fn deref_mut(&mut self) -> &mut T { &mut self.inner }
 }
 
+fn parse_number(text: &str) -> Result<u16, ()> {
+    let Ok(value) = text.parse() else { return Err(()) };
+    Ok(value)
+}
+
+fn parse_id(text: &str) -> Result<u32, ()> {
+    if let Ok(value) = text.parse() { return Ok(value); }
+    Err(())
+}
+
 fn main() -> i32 {
     // 1. Primitive operator bounds and ArrayIntoIter's Iterator obligation.
     if arithmetic(12i32, 3i32) != -44 || bits(13u32, 6u32) != 18 {
@@ -232,9 +242,25 @@ fn main() -> i32 {
         return 6;
     }
     let ip: Ipv4Addr = "127.0.0.1".parse().unwrap();
+    if Ipv4Addr::from(0x7f000001u32).to_bits() != ip.to_bits() { return 21; }
+    if let Err(error) = "-129".parse::<i8>() {
+        if !matches!(error.kind(), core::num::IntErrorKind::NegOverflow) { return 22; }
+    } else { return 23; }
     if ip.octets() != [127u8, 0, 0, 1] || ip.to_bits() != 0x7f000001u32
         || "256.0.0.1".parse::<Ipv4Addr>().is_ok() {
         return 7;
+    }
+    if "2001:db8::1".parse::<core::net::Ipv6Addr>().is_err()
+        || "::ffff:192.0.2.1".parse::<core::net::Ipv6Addr>().is_err()
+        || "1::2::3".parse::<core::net::Ipv6Addr>().is_ok()
+        || "1:2:3:4:5:6:7:8::".parse::<core::net::Ipv6Addr>().is_ok()
+        || "1:2:3:4:5:6:7:".parse::<core::net::Ipv6Addr>().is_ok() {
+        return 19;
+    }
+    if parse_id("65536").unwrap_or_default() != 65536
+        || parse_number("65536").unwrap_or_default() != 0
+        || core::str::from_utf8(&[255u8]).unwrap_or_default() != "" {
+        return 20;
     }
     let parsed: Parsed = "token".parse().unwrap();
     let rejected = match "other".parse::<Parsed>() {

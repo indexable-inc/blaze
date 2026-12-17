@@ -1,0 +1,480 @@
+{
+  "crate": "blaze-remote",
+  "status": "clean",
+  "wave": 6,
+  "last_pr": 4105,
+  "fixed": [
+    {
+      "pr": 3938,
+      "lane": "H37",
+      "severity": "P0",
+      "summary": "Harden trust/anchor rotation, CAS BLAKE3 verification, namespace isolation, signed/anonymous cache reads, S3/HTTP/HTTP3 drivers, and atomic staging",
+      "mechanism": "Invalidated cached trust authority on anchor rotation and serial advancement in trust.rs; enforced BLAKE3 CAS verification before insert in compute_driver.rs; blocked private-to-public namespace fallback in privacy.rs; enforced authenticated cache identity and root reauthorization in find.rs; hardened segment, bundle, pull, shard, push, pack, wire_segment, store_bundle (executable-byte validation), rlnc, bundle_sketch, exec, read/{form,machine,publish}, bucket/drive, http, http3, s3 (comment-safe XML parsing), name, settings, cmd (cross-platform exclusive atomic staging), machine, and expire.",
+      "files": [
+        "crates/blaze-remote/src/bucket.rs",
+        "crates/blaze-remote/src/bucket/drive.rs",
+        "crates/blaze-remote/src/bundle.rs",
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/cmd.rs",
+        "crates/blaze-remote/src/compute_driver.rs",
+        "crates/blaze-remote/src/exec.rs",
+        "crates/blaze-remote/src/expire.rs",
+        "crates/blaze-remote/src/fake.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/http3_tests.rs",
+        "crates/blaze-remote/src/machine.rs",
+        "crates/blaze-remote/src/name.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/privacy.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/published/tests.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/machine.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/read/tests.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/s3.rs",
+        "crates/blaze-remote/src/segment.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/store_bundle.rs",
+        "crates/blaze-remote/src/tests.rs",
+        "crates/blaze-remote/src/trust.rs",
+        "crates/blaze-remote/src/wire_segment.rs"
+      ]
+    },
+    {
+      "pr": 4105,
+      "lane": "H194",
+      "severity": "P0",
+      "summary": "Harden canonical path/symlink validation, bounded transport/decompression/pre-allocation caps, digest verification, and panic-free decoding",
+      "mechanism": "Enforced canonical relative paths, reserved Windows device-name checks (including superscript digits), and existing symlink rejection in name.rs, settings.rs, cmd.rs, and published/set.rs; bounded HTTP/HTTP3/S3/XML/segment/bundle/pack/shard/rlnc/sketch/exec frame sizes, decompression expansion, and delayed pre-allocations across 29 files (preserving valid zero-length pack records and isolated HTTP/3 request cancellation); enforced CAS/segment/shard/published digest verification and test-only verification bypasses; removed remaining production expect/panic paths in wire.rs, pull.rs, and exec.rs; confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards.",
+      "files": [
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/cmd.rs",
+        "crates/blaze-remote/src/compute_driver.rs",
+        "crates/blaze-remote/src/exec.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/http3_tests.rs",
+        "crates/blaze-remote/src/machine.rs",
+        "crates/blaze-remote/src/name.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/published/set.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/machine.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/read/tests.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/s3.rs",
+        "crates/blaze-remote/src/segment.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/store_bundle.rs",
+        "crates/blaze-remote/src/tests.rs",
+        "crates/blaze-remote/src/trust.rs",
+        "crates/blaze-remote/src/wire.rs",
+        "crates/blaze-remote/src/wire_segment.rs"
+      ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Replace 25 Stage-0 calls in remote cache reads, writes, transport and inline tests.",
+      "mechanism": "Replaced 11 div_ceil, 7 is_none_or, 3 next_multiple_of, 3 split_at_checked and 1 repeat_n. Count chunks or round by integer division, widen filter lengths before alignment, preserve absent-value behavior with map_or, split at validated boundaries and bound repeat with take.",
+      "files": [
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H310",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing and narrowing conversions from production remote cache paths.",
+      "mechanism": "Used checked slices, iterators and explicit integer conversions for wire fields, offsets and counts. Bounded initial reservations, matched trust refusal variants explicitly and replaced trim_ascii_end with a Stage-0-compatible ASCII whitespace scan.",
+      "files": [
+        "crates/blaze-remote/src/bundle.rs",
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/cmd.rs",
+        "crates/blaze-remote/src/compute_driver.rs",
+        "crates/blaze-remote/src/exec.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/name.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/published/set.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/machine.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/s3.rs",
+        "crates/blaze-remote/src/segment.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/store_bundle.rs",
+        "crates/blaze-remote/src/trust.rs",
+        "crates/blaze-remote/src/wire.rs",
+        "crates/blaze-remote/src/wire_segment.rs"
+      ]
+    },
+    {
+      "lane": "H371",
+      "severity": "P1",
+      "summary": "Migrated 115 internal vector and queue storage sites, removed 266 production numeric casts, and addressed 143 error mappings and one ignored Result.",
+      "mechanism": "Counted distinct owning fields and scratch buffers once per role, excluding reset values and test fixtures. Migrated 112 legacy Vec and 3 VecDeque sites to 111 cap::Vec and 4 cap::VecDeque sites. LinearGuard and DropWith release buffers on errors, replacement, eviction and teardown. Public and dependency-owned vector interfaces remain unchanged, including the IBLT and wire codec sinks. Shared const conversions handle 32-bit and 64-bit targets. Public error types constrain detail and seed diagnostics stay redacted.",
+      "counts": {
+        "legacy_vec_migrated": 112,
+        "legacy_vec_deque_migrated": 3,
+        "migrations_by_source": {
+          "bundle_sketch.rs": 2,
+          "cmd.rs": 3,
+          "exec.rs": 1,
+          "expire.rs": 1,
+          "find.rs": 5,
+          "http.rs": 1,
+          "http3.rs": 2,
+          "pack.rs": 14,
+          "published.rs": 4,
+          "pull.rs": 4,
+          "push.rs": 12,
+          "read/form.rs": 2,
+          "read/machine.rs": 19,
+          "read/origin.rs": 3,
+          "read/publish.rs": 5,
+          "rlnc.rs": 3,
+          "s3.rs": 1,
+          "segment.rs": 1,
+          "settings.rs": 5,
+          "shard.rs": 1,
+          "store_bundle.rs": 2,
+          "trust.rs": 1,
+          "wire_segment.rs": 23
+        },
+        "numeric_as_removed": 266,
+        "pointer_as_removed": 0,
+        "box_unsizing_as_removed": 1,
+        "macro_rules_removed": 0,
+        "allow_removed": 0,
+        "wildcard_map_err_fixed": 137,
+        "additional_map_err_calls_using_shared_handler": 6,
+        "ignored_results_fixed": 1,
+        "rust_files": 29,
+        "files_including_this_record": 30
+      },
+      "verification": "Static review only. No production numeric or pointer casts, wildcard map_err closures, macro_rules!, allow attributes or ignored let _ = Results remain. No builds or tests ran.",
+      "files": [
+        "crates/blaze-remote/src/bucket.rs",
+        "crates/blaze-remote/src/bundle.rs",
+        "crates/blaze-remote/src/bundle_sketch.rs",
+        "crates/blaze-remote/src/cmd.rs",
+        "crates/blaze-remote/src/exec.rs",
+        "crates/blaze-remote/src/expire.rs",
+        "crates/blaze-remote/src/find.rs",
+        "crates/blaze-remote/src/http.rs",
+        "crates/blaze-remote/src/http3.rs",
+        "crates/blaze-remote/src/lib.rs",
+        "crates/blaze-remote/src/name.rs",
+        "crates/blaze-remote/src/pack.rs",
+        "crates/blaze-remote/src/published.rs",
+        "crates/blaze-remote/src/pull.rs",
+        "crates/blaze-remote/src/push.rs",
+        "crates/blaze-remote/src/read/form.rs",
+        "crates/blaze-remote/src/read/machine.rs",
+        "crates/blaze-remote/src/read/origin.rs",
+        "crates/blaze-remote/src/read/publish.rs",
+        "crates/blaze-remote/src/rlnc.rs",
+        "crates/blaze-remote/src/s3.rs",
+        "crates/blaze-remote/src/segment.rs",
+        "crates/blaze-remote/src/settings.rs",
+        "crates/blaze-remote/src/shard.rs",
+        "crates/blaze-remote/src/store_bundle.rs",
+        "crates/blaze-remote/src/tests.rs",
+        "crates/blaze-remote/src/trust.rs",
+        "crates/blaze-remote/src/wire.rs",
+        "crates/blaze-remote/src/wire_segment.rs"
+      ]
+    },
+    {
+      "lane": "H404",
+      "severity": "P1",
+      "summary": "Migrated or removed 53 direct public vector interfaces. Preserved 17 externally used vector interfaces.",
+      "counts": {
+        "public_vec_migrated_or_removed": 53,
+        "public_vec_external": 17,
+        "additional_public_functions_or_fields": 11,
+        "stage0_unsupported_calls_removed": 4,
+        "casts_removed": 195,
+        "wildcard_map_err_removed": 20,
+        "remaining_macro_rules": 0,
+        "remaining_allow_attributes": 0
+      },
+      "mechanism": "Slice inputs, fallible sinks, guarded cap vectors, fixed protocol bounds and owner teardown with DropWith. Bucket message queues retain the first allocation refusal through the step boundary. Bounded::into_vec was unused and removed. PackFetchMachine now reserves work before dispatch. Publishing emits summaries in manifest order before the manifest, head and prefix. Trust diagnostics handle allocation refusals. Shard and wire codecs use Stage-0-compatible slice operations.",
+      "migrated_public_apis": [
+        "blaze_remote::bucket::Asks",
+        "blaze_remote::bucket::Replies",
+        "blaze_remote::bucket::Op::Put.bytes",
+        "blaze_remote::bucket::Op::Part.bytes",
+        "blaze_remote::bucket::Op::Finish.parts",
+        "blaze_remote::bucket::Reply::Got.bytes",
+        "blaze_remote::bucket::Failure::NotConfigured.missing",
+        "blaze_remote::segment::Read::records",
+        "blaze_remote::Bounded::into_vec",
+        "blaze_remote::exec::Batch::new",
+        "blaze_remote::exec::Batch::encode",
+        "blaze_remote::exec::Outcome::encode",
+        "blaze_remote::exec::Outcome::record",
+        "blaze_remote::exec::Records",
+        "blaze_remote::exec::Task",
+        "blaze_remote::exec::run",
+        "blaze_remote::find::Find::new",
+        "blaze_remote::find::Answer::found",
+        "blaze_remote::pull::Remote::find_entries",
+        "blaze_remote::pull::Remote::pull",
+        "blaze_remote::pull::Remote::bundle_ahead",
+        "blaze_remote::expire::toolchains",
+        "blaze_remote::expire::generations",
+        "blaze_remote::cmd::doctor",
+        "blaze_remote::cmd::CmdError::NotRead.reads",
+        "blaze_remote::cmd::CmdError::NotWritten.writes",
+        "blaze_remote::settings::NamespaceSettings::anchors",
+        "blaze_remote::settings::Settings::namespaces",
+        "blaze_remote::settings::Settings::from",
+        "blaze_remote::shard::encode",
+        "blaze_remote::shard::decode_block",
+        "blaze_remote::shard::decode_whole",
+        "blaze_remote::shard::Root::encode",
+        "blaze_remote::shard::Run::new",
+        "blaze_remote::shard::Head::blocks",
+        "blaze_remote::bundle::Bundle::encode",
+        "blaze_remote::push::BundleOut::segments",
+        "blaze_remote::push::Plan::bundles",
+        "blaze_remote::read::form::encode_manifest",
+        "blaze_remote::read::form::decode_manifest",
+        "blaze_remote::read::form::encode_summary",
+        "blaze_remote::read::form::Prefixed::summaries",
+        "blaze_remote::read::Reader::poll",
+        "blaze_remote::read::publish::publish_bound",
+        "blaze_remote::pack::encode_pack_index",
+        "blaze_remote::wire_segment::WireSegmentEncoder::encode",
+        "blaze_remote::s3::Signed::headers",
+        "blaze_remote::s3::complete_body",
+        "blaze_remote::http::reply",
+        "blaze_remote::http::load_tickets",
+        "blaze_remote::http3::H3Bucket::take_tickets",
+        "blaze_remote::http3::decode_tickets",
+        "blaze_remote::http3::encode_tickets"
+      ],
+      "other_public_changes": [
+        "pull::Fetch::new",
+        "trust::Trusted::saw",
+        "read::Reader::with_pending_buffers",
+        "http::Unsigned::detail",
+        "s3::Signed::url",
+        "s3::encode",
+        "s3::sign",
+        "s3::public",
+        "s3::amz_date",
+        "s3::upload_id",
+        "settings::NamespaceSettings::name"
+      ],
+      "external_caller_blocked": [
+        {
+          "item": "blaze_remote::Bounded::new",
+          "legacy": "(items: Vec<T, A>) -> Result<Bounded<T, MOST, A>, Why>",
+          "callers": [
+            "crates/blaze-remote/tests/signed.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::trust::KeyList::encode",
+          "legacy": "(&self, anchor: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>>",
+          "callers": [
+            "crates/blaze-remote/tests/signed.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::segment::make",
+          "legacy": "-> Result<std::vec::Vec<u8, Alloc<'a>>, StoreError>",
+          "callers": [
+            "crates/blaze-cli/src/own_process.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::published::Laid::objects",
+          "legacy": "Vec<Sealed<'a>, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/store/published.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::read::form::Prefixed::rows",
+          "legacy": "Vec<Row, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/store/take.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::read::publish::Sealed::bytes",
+          "legacy": "Vec<u8, Alloc<'a>>",
+          "callers": [
+            "crates/blaze-cli/src/own_process.rs",
+            "crates/blaze-cli/src/store_http_tests.rs",
+            "crates/blaze-remote/examples/seal_origin.rs",
+            "crates/blaze-cli/src/store/published.rs",
+            "crates/blaze-cli/src/store/take.rs",
+            "crates/blaze-cli/src/store/take_tests.rs",
+            "crates/blaze-cli/src/store/published_e2e_tests.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::read::publish::publish",
+          "legacy": "-> Result<Vec<Sealed<'a>, Alloc<'a>>, PublishError>",
+          "callers": [
+            "crates/blaze-cli/src/own_process.rs",
+            "crates/blaze-cli/src/store_http_tests.rs",
+            "crates/blaze-remote/examples/seal_origin.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::pack::PackFetchMachine::poll",
+          "legacy": "out: &mut Vec<PackAction, Alloc<'_>>",
+          "callers": [
+            "crates/blaze-cli/src/store/take.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::wire_segment::encode_wire_segment",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "crates/blaze-cli/src/peer.rs",
+            "crates/blaze-cli/src/store/take.rs",
+            "crates/blaze-cli/src/store/take_tests.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::wire_segment::decode_wire_segment",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "crates/blaze-cli/src/store/take.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::pack_store_bundle",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "scripts-release/src/bin/r2_put.rs",
+            "crates/blaze-launcher/src/bootstrap.rs",
+            "crates/blaze-launcher/src/bootstrap_stream.rs",
+            "crates/blaze-cli/src/profile_cmd/range_tests.rs",
+            "crates/blaze-cli/src/remote_shards.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::pack_startup_store_bundle",
+          "legacy": "out: &mut Vec<u8, A>",
+          "callers": [
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/prebuilt_run/streaming_tests.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::BundleDirEntry::decode_raw",
+          "legacy": "-> Result<Vec<u8, A>, StoreBundleError>",
+          "callers": [
+            "crates/blaze-launcher/src/bootstrap_stream.rs",
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/prebuilt_run/range_race.rs",
+            "crates/blaze-cli/src/profile_cmd.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::StreamBundleDecoder::feed_raw_segments",
+          "legacy": "F: FnMut(BundleDirEntry, Vec<u8, A>) -> Result<(), &'static str>",
+          "callers": [
+            "crates/blaze-launcher/src/bootstrap_stream.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs",
+            "crates/blaze-cli/src/remote_shards.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::BundlePrefix::entries",
+          "legacy": "Vec<BundleDirEntry, A>",
+          "callers": [
+            "crates/blaze-cli/src/profile_cmd.rs",
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/prebuilt_run/streaming_tests.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::RangePullPlan::ranges",
+          "legacy": "Vec<CoalescedSegmentRange<A>, A>",
+          "callers": [
+            "crates/blaze-cli/src/profile_cmd.rs",
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        },
+        {
+          "item": "blaze_remote::store_bundle::CoalescedSegmentRange::segment_indices",
+          "legacy": "Vec<usize, A>",
+          "callers": [
+            "crates/blaze-cli/src/prebuilt_run.rs",
+            "crates/blaze-cli/src/sysroot_stream.rs"
+          ]
+        }
+      ],
+      "other_blockers": [
+        {
+          "item": "blaze_remote::trust::Trusted::anchor",
+          "legacy": "(&mut self, namespace: Namespace, keys: &[PublicKey]) -> ()",
+          "callers": [
+            "crates/blaze-remote/tests/signed.rs"
+          ]
+        }
+      ],
+      "limitations": "Vec denotes blaze_own::Vec unless qualified. Bounded storage still feeds the external constructor. HTTP request and ticket fields, the store segment writer, Fuse8 and codec scratch require dependency-owned buffers. Infallible formatting, cache growth, cloning and dependency allocations remain. Additive allocation error variants and changes to derived traits require compilation to confirm.",
+      "verification": "Static source and diff review only, including feature-gated and test callers. No builds, checks or tests."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical sans-IO shared remote cache (R2/S3 push/pull, signed indices, bundles, remote execution protocol) with thin HTTP/1.1 + HTTP/3 drivers; clean after Wave-2 hardening (#3938 H37) and cross-crate seam audit (#3959 H102)."
+  },
+  "conclusions": [
+    "H127 static audit found zero unsafe code sites in src, including tests. The crate root now enforces #![forbid(unsafe_code)] in place of #![deny(unsafe_code)].",
+    "Wave-2 hardening closed trust rotation, CAS BLAKE3 verification, namespace privacy, authenticated cache identity, XML/wire/bundle framing, and atomic staging across 34 files (#3938).",
+    "H102 cross-crate seam audit across (blaze-remote, blaze-fetch, blaze-p2p) verified digest domains, signed statements, namespaces, framing, and CAS contracts with zero P0/P1 mismatches (#3959).",
+    "#3982 (H123) closed the HTTP/3 duplicate response-header observation on the blaze-http/src/h3/endpoint/requests.rs transport seam by rejecting duplicate singleton headers before delivery.",
+    "H194 path/symlink containment, bounded allocation/decompression/transport caps, digest verification, and panic-free decoding sweep hardened 29 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review found no signature drift in workspace calls, including CAS, keyed storage, format, HTTP, compute and signing APIs. No compilation ran.",
+    "H310 reviewed all 34 production Rust files against the six Safe-by-Default rules and Stage-0 restrictions. Public and crate-visible signatures were preserved. Review was static only."
+  ]
+}

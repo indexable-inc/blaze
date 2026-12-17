@@ -3,6 +3,7 @@
 //!
 //!     cargo run --release -p blaze-kit --example static_search
 
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
 #[expect(dead_code, reason = "the examples share the helper, each using part of it")]
@@ -23,19 +24,19 @@ fn main() {
         let set = StaticSearch::try_new_in(&keys, System).unwrap_or_else(|e| panic!("{e}"));
         let probes: Vec<u32> = (0..1_000_000).map(|_| mix.next().truncate_to::<u32>()).collect();
         let ops = 1_000_000u64;
-        let tree = bench::ns_per_op(ops, || probes.iter().map(|&x| u64::try_from(set.lower_bound(x)).unwrap_or(0)).fold(0, u64::wrapping_add));
+        let tree = bench::ns_per_op(ops, || probes.iter().map(|&x| set.lower_bound(x).widen_to::<u64>()).fold(0, u64::wrapping_add));
         let batched = bench::ns_per_op(ops, || {
             let (eights, _) = probes.as_chunks::<8>();
             let mut sum = 0u64;
             for xs in eights {
                 for at in set.lower_bounds(xs) {
-                    sum = sum.wrapping_add(u64::try_from(at).unwrap_or(0));
+                    sum = sum.wrapping_add(at.widen_to::<u64>());
                 }
             }
             sum
         });
         let binary =
-            bench::ns_per_op(ops, || probes.iter().map(|&x| u64::try_from(keys.partition_point(|&k| k < x)).unwrap_or(0)).fold(0, u64::wrapping_add));
+            bench::ns_per_op(ops, || probes.iter().map(|&x| keys.partition_point(|&k| k < x).widen_to::<u64>()).fold(0, u64::wrapping_add));
         bench::row(keys.len(), &[("StaticSearch", tree), ("lower_bounds x8", batched), ("partition_point", binary), ("bytes", format!("{} vs {}", set.bytes(), keys.len() * 4))]);
     }
 }

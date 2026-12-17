@@ -13,9 +13,11 @@ use core::ops::{BitAnd, BitOr};
 
 use blaze_ids::Hasher;
 use blaze_own::cap::{CompactString, CompactVec, Soa};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 
-use crate::numeric::{u8_to_usize, u32_to_usize, u64_from_u32, usize_to_u16_sat, usize_to_u32_sat};
+use crate::numeric::{
+    u8_to_usize, u32_to_usize, u64_from_u32, u64_low_u32, usize_to_u16_sat, usize_to_u32_sat,
+};
 
 #[path = "gpu_compute.rs"]
 mod gpu_compute;
@@ -25,13 +27,17 @@ pub use gpu_compute::{
 };
 
 /// Contiguous slice `[start .. start + len)` inside one of [`AirGpuModule`]'s flat side tables.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(Default)]
 pub struct RangeU32 {
     pub start: u32,
     pub len: u32,
 }
 
 impl RangeU32 {
+    // Never resolves in a u32-sized pool, including when the pool is full.
+    const INVALID: Self = Self { start: u32::MAX, len: 1 };
+
     pub const EMPTY: Self = Self { start: 0, len: 0 };
 
     #[inline]
@@ -52,7 +58,8 @@ impl RangeU32 {
 }
 
 /// Dense typed handle to a value port in [`AirGpuModule`]'s value SoA table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct ValId(pub u32);
 
@@ -64,7 +71,8 @@ impl ValId {
 }
 
 /// Dense typed handle to an RVSDG node in [`AirGpuModule`]'s node SoA table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct NodeId(pub u32);
 
@@ -76,7 +84,8 @@ impl NodeId {
 }
 
 /// Dense typed handle to an RVSDG region in [`AirGpuModule`]'s region SoA table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct RegionId(pub u32);
 
@@ -88,7 +97,8 @@ impl RegionId {
 }
 
 /// Dense typed handle to a compile-time erased linear async event token in [`EventArray`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct EventId(pub u32);
 
@@ -178,11 +188,20 @@ impl EventArray {
         &mut self,
         producer_node: NodeId,
         proc_kind: ProcKind,
-    ) -> EventId using alloc: Alloc<'_> {
+    ) -> Result<EventId, AllocFailure> using alloc: Alloc<'_> {
+        // The verifier reserves MAX as an invalid count. Publish the new count
+        // only after the signal has been appended.
+        if self.next_event >= u32::MAX - 1 {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "GPU AIR event IDs",
+                len: u32_to_usize(self.next_event),
+                additional: 1,
+            });
+        }
         let event = EventId(self.next_event);
-        self.next_event = self.next_event.saturating_add(1);
-        self.ops.push(EventOp::Signal { event, producer_node, proc_kind });
-        event
+        self.push_op(EventOp::Signal { event, producer_node, proc_kind })?;
+        self.next_event += 1;
+        Ok(event)
     }
 
     /// Records `EventOp::Wait` making `consumer_node` await `event` on `proc_kind`.
@@ -191,13 +210,13 @@ impl EventArray {
         event: EventId,
         consumer_node: NodeId,
         proc_kind: ProcKind,
-    ) using alloc: Alloc<'_> {
-        self.ops.push(EventOp::Wait { event, consumer_node, proc_kind });
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.push_op(EventOp::Wait { event, consumer_node, proc_kind })
     }
 
-    /// Appends a raw [`EventOp`] directly without modifying [`Self::next_event`].
-    pub fn push_op(&mut self, op: EventOp) using alloc: Alloc<'_> {
-        self.ops.push(op);
+    /// Appends a raw event without changing the number of allocated IDs.
+    pub fn push_op(&mut self, op: EventOp) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.ops.try_push(op).map_err(|refused| refused.why)
     }
 
     /// Frees the underlying event buffer in `alloc`.
@@ -324,7 +343,8 @@ impl ScalarTy {
 
     #[inline]
     pub const fn align_log2(self) -> u8 {
-        self.byte_width().trailing_zeros().to_le_bytes()[0]
+        let [log2, ..] = self.byte_width().trailing_zeros().to_le_bytes();
+        log2
     }
 
     /// Scalar formats accepted by the ANE tensor lowering, including formats it converts to FP16.
@@ -459,7 +479,7 @@ impl IndexSpace {
 }
 
 /// Static tensor shape of rank 0..=4.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct Shape {
     pub dims: [u32; 4],
     pub rank: u8,
@@ -499,11 +519,10 @@ impl Shape {
     /// Total number of elements in this shape (1 for a scalar).
     #[inline]
     pub const fn elem_count(self) -> u64 {
-        let rank = if self.rank <= 4 { u8_to_usize(self.rank) } else { 4 };
         let mut total: u64 = 1;
         let mut i = 0;
-        while i < rank {
-            total = total.saturating_mul(u64_from_u32(self.dims[i]));
+        while let Some(extent) = self.dim(i) {
+            total = total.saturating_mul(u64_from_u32(extent));
             i += 1;
         }
         total
@@ -512,40 +531,51 @@ impl Shape {
     /// Extent along `axis`, or `None` if `axis >= self.rank`.
     #[inline]
     pub const fn dim(self, axis: u8) -> Option<u32> {
-        if axis < self.rank && axis < 4 { Some(self.dims[u8_to_usize(axis)]) } else { None }
+        if axis >= self.rank {
+            return None;
+        }
+        let [a, b, c, d] = self.dims;
+        match axis {
+            0 => Some(a),
+            1 => Some(b),
+            2 => Some(c),
+            3 => Some(d),
+            _ => None,
+        }
     }
 
     /// Returns the shape obtained by reducing away `axis`, or `None` if `axis >= self.rank`.
     #[inline]
     pub const fn reduce_axis(self, axis: u8) -> Option<Self> {
-        if axis >= self.rank || self.rank > 4 {
-            return None;
+        let [a, b, c, d] = self.dims;
+        match (self.rank, axis) {
+            (1, 0) => Some(Self::scalar()),
+            (2, 0) => Some(Self::d1(b)),
+            (2, 1) => Some(Self::d1(a)),
+            (3, 0) => Some(Self::d2(b, c)),
+            (3, 1) => Some(Self::d2(a, c)),
+            (3, 2) => Some(Self::d2(a, b)),
+            (4, 0) => Some(Self::d3(b, c, d)),
+            (4, 1) => Some(Self::d3(a, c, d)),
+            (4, 2) => Some(Self::d3(a, b, d)),
+            (4, 3) => Some(Self::d3(a, b, c)),
+            _ => None,
         }
-        let mut out_dims = [1u32; 4];
-        let mut dst = 0usize;
-        let mut src = 0usize;
-        while src < u8_to_usize(self.rank) {
-            if src != u8_to_usize(axis) {
-                out_dims[dst] = self.dims[src];
-                dst += 1;
-            }
-            src += 1;
-        }
-        Some(Self { dims: out_dims, rank: self.rank - 1 })
     }
 
     #[inline]
     fn hash_into(self, h: &mut Hasher) {
         h.update(&[self.rank]);
         let r = if self.rank <= 4 { u8_to_usize(self.rank) } else { 4 };
-        for &d in &self.dims[..r] {
+        for &d in self.dims.iter().take(r) {
             h.update(&d.to_le_bytes());
         }
     }
 }
 
 /// Compact hardware capability bitset matching Blaze's compute target contracts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(Default)]
 #[repr(transparent)]
 pub struct DeviceCap(pub u32);
 
@@ -685,28 +715,36 @@ impl BoundaryMode {
     /// Resolves a signed 1D stencil coordinate `idx` into `[0, extent)` according to `self`.
     #[inline]
     pub const fn resolve_index(self, idx: i32, extent: u32) -> usize {
-        let n = extent.cast_signed();
-        if n <= 1 {
+        let magnitude = i64::from_ne_bytes(u64_from_u32(idx.unsigned_abs()).to_ne_bytes());
+        self.resolve_index_wide(if idx < 0 { -magnitude } else { magnitude }, extent)
+    }
+
+    /// Keep both a displaced coordinate and the reflection period in range for any u32 extent.
+    #[inline]
+    pub(crate) const fn resolve_index_wide(self, idx: i64, extent: u32) -> usize {
+        if extent <= 1 {
             return 0;
         }
-        match self {
+        let n = i64::from_ne_bytes(u64_from_u32(extent).to_ne_bytes());
+        let resolved = match self {
             Self::Clamp => {
                 if idx < 0 {
                     0
                 } else if idx >= n {
-                    u32_to_usize((n - 1).cast_unsigned())
+                    n - 1
                 } else {
-                    u32_to_usize(idx.cast_unsigned())
+                    idx
                 }
             }
-            Self::Wrap => u32_to_usize(idx.rem_euclid(n).cast_unsigned()),
+            Self::Wrap => idx.rem_euclid(n),
             Self::Neumann => {
                 let period = 2 * n;
                 let m = idx.rem_euclid(period);
-                let reflected = if m < n { m } else { period - 1 - m };
-                u32_to_usize(reflected.cast_unsigned())
+                if m < n { m } else { period - 1 - m }
             }
-        }
+        };
+        // Every mode yields a coordinate in [0, extent), so narrowing loses no bits.
+        u32_to_usize(u64_low_u32(resolved.unsigned_abs()))
     }
 }
 
@@ -715,7 +753,7 @@ impl BoundaryMode {
 /// Matches `crates/gpu/src/layout.rs`: coordinates map to the sum of
 /// `coordinate[i] * stride[i]`, and cosize is one past the largest element offset.
 /// Inactive modes use unit shapes and zero strides. Arithmetic saturates at u32::MAX.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct CuteLayoutAnnotation {
     pub rank: u8,
     pub shape: [u32; 4],
@@ -744,22 +782,23 @@ impl CuteLayoutAnnotation {
     /// Evaluates a 2D coordinate in element units; the caller supplies in-bounds coordinates.
     #[inline]
     pub const fn eval_2d(self, row: u32, col: u32) -> u32 {
-        row.saturating_mul(self.stride[0]).saturating_add(col.saturating_mul(self.stride[1]))
+        let [row_stride, col_stride, ..] = self.stride;
+        row.saturating_mul(row_stride).saturating_add(col.saturating_mul(col_stride))
     }
 
     /// Codomain extent: `1 + sum((shape[i] - 1) * stride[i])`, or zero for an empty domain.
     /// A rank-zero scalar has cosize one.
     #[inline]
     pub const fn cosize(self) -> u32 {
-        let rank = if self.rank <= 4 { u8_to_usize(self.rank) } else { 4 };
+        let shape = Shape { dims: self.shape, rank: self.rank };
+        let strides = Shape { dims: self.stride, rank: self.rank };
         let mut max_offset = 0u32;
         let mut i = 0;
-        while i < rank {
-            if self.shape[i] == 0 {
+        while let (Some(extent), Some(stride)) = (shape.dim(i), strides.dim(i)) {
+            if extent == 0 {
                 return 0;
             }
-            max_offset =
-                max_offset.saturating_add((self.shape[i] - 1).saturating_mul(self.stride[i]));
+            max_offset = max_offset.saturating_add((extent - 1).saturating_mul(stride));
             i += 1;
         }
         max_offset.saturating_add(1)
@@ -770,7 +809,8 @@ impl CuteLayoutAnnotation {
 ///
 /// Preserves the low `base` bits and XORs `bits` source bits beginning at
 /// `base + shift` into the field beginning at `base`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(Default)]
 pub struct CuteSwizzleAnnotation {
     pub bits: u8,
     pub base: u8,
@@ -809,7 +849,7 @@ impl CuteSwizzleAnnotation {
 ///
 /// Layout/swizzle offsets are in elements; `shared_bytes` is the declared shared-memory
 /// footprint in bytes and must also cover any padding introduced by the swizzle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct CuteTileAnnotation {
     pub layout: CuteLayoutAnnotation,
     pub swizzle: Option<CuteSwizzleAnnotation>,
@@ -966,7 +1006,8 @@ impl Uniformity {
 }
 
 /// Explicit RVSDG effect bitmask attached to values, nodes, and regions.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(Default)]
 #[repr(transparent)]
 pub struct EffectMask(pub u8);
 
@@ -1014,7 +1055,7 @@ impl BitAnd for EffectMask {
 ///
 /// Controls whether algebraic rewrites that reorder floating-point reductions (such as online
 /// softmax / FlashAttention tiling) are legally permitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct NumericPolicy {
     /// Permit floating-point reassociation (`(a + b) + c == a + (b + c)`).
     pub reassociate: bool,
@@ -1225,7 +1266,7 @@ impl BinaryOp {
 }
 
 /// One switch case arm `(tag_value -> body_region)`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct SwitchArm {
     pub value: u64,
     pub region: RegionId,
@@ -1409,7 +1450,7 @@ pub enum NodeKind {
 }
 
 /// Top-level RVSDG function descriptor stored in [`AirGpuModule::funcs`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct AirGpuFunc {
     /// Byte slice into [`AirGpuModule::names`].
     pub name: RangeU32,
@@ -1435,7 +1476,8 @@ pub type RegionColumns = (RegionKind, RangeU32, RangeU32, RangeU32);
 pub struct AirGpuModule {
     /// Function descriptors.
     pub funcs: CompactVec<AirGpuFunc>,
-    /// CuTe storage contracts for shared-memory root bindings, keyed by parameter value.
+    /// CuTe storage contracts for shared-memory root bindings, strictly increasing by
+    /// parameter ID as required by the module verifier.
     pub shared_tiles: CompactVec<(ValId, CuteTileAnnotation)>,
     /// UTF-8 name pool for function identifiers.
     pub names: CompactString,
@@ -1487,7 +1529,11 @@ impl AirGpuModule {
 
     /// Returns the declared tile storage for a shared-memory parameter.
     pub fn shared_tile(&self, param: ValId) -> Option<CuteTileAnnotation> {
-        self.shared_tiles.as_slice().iter().find_map(|&(id, tile)| (id == param).then_some(tile))
+        let tiles = self.shared_tiles.as_slice();
+        match tiles.binary_search_by_key(&param.0, |(id, _)| id.0) {
+            Ok(index) => tiles.get(index).map(|entry| entry.1),
+            Err(_) => None,
+        }
     }
 
     /// Number of RVSDG nodes across all regions.
@@ -1664,43 +1710,62 @@ impl AirGpuModule {
     /// Interns a function name string and returns its [`RangeU32`].
     pub fn push_name(&mut self, name: &str) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.names.len());
-        self.names.push_str(name);
+        if self.names.try_push_str(name).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(name.len()))
     }
 
     /// Appends a slice of `ValId`s to [`Self::val_pool`] and returns its range.
     pub fn push_val_list(&mut self, vals: &[ValId]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.val_pool.len());
-        self.val_pool.extend_from_slice(vals);
+        if self.val_pool.try_extend_from_slice(vals).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(vals.len()))
     }
 
     /// Appends tuple field types and returns their range.
     pub fn push_type_list(&mut self, types: &[AirGpuTy]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.type_pool.len());
-        self.type_pool.extend_from_slice(types);
+        if self.type_pool.try_extend_from_slice(types).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(types.len()))
     }
 
     /// Appends a slice of `NodeId`s to [`Self::node_pool`] and returns its range.
     pub fn push_node_list(&mut self, nodes: &[NodeId]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.node_pool.len());
-        self.node_pool.extend_from_slice(nodes);
+        if self.node_pool.try_extend_from_slice(nodes).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(nodes.len()))
     }
 
     /// Appends switch arms to [`Self::switch_arms`] and returns their range.
     pub fn push_switch_arms(&mut self, arms: &[SwitchArm]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.switch_arms.len());
-        self.switch_arms.extend_from_slice(arms);
+        if self.switch_arms.try_extend_from_slice(arms).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(arms.len()))
     }
 
     /// Appends fused stages to [`Self::fused_stages`] and returns their range.
     pub fn push_fused_stages(&mut self, stages: &[FusedStage]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.fused_stages.len());
-        self.fused_stages.extend_from_slice(stages);
+        if self.fused_stages.try_extend_from_slice(stages).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(stages.len()))
+    }
+
+    // Reserve both sides before publishing any ports. Index 65535 is representable.
+    fn reserve_ports(&mut self, count: usize) -> bool using alloc: Alloc<'_> {
+        count <= usize::from(u16::MAX) + 1
+            && self.vals.try_reserve(count).is_ok()
+            && self.val_pool.try_reserve(count).is_ok()
     }
 
     /// Allocates a new region slot with formal parameters `(ty, uniformity, effects)`.
@@ -1711,6 +1776,9 @@ impl AirGpuModule {
         kind: RegionKind,
         param_specs: &[(AirGpuTy, Uniformity, EffectMask)],
     ) -> RegionId using alloc: Alloc<'_> {
+        if self.regions.try_reserve(1).is_err() || !self.reserve_ports(param_specs.len()) {
+            return RegionId(u32::MAX);
+        }
         let rid = RegionId(usize_to_u32_sat(self.regions.len()));
         let p_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in param_specs.iter().enumerate() {
@@ -1751,6 +1819,9 @@ impl AirGpuModule {
         policy: NumericPolicy,
         out_specs: &[(AirGpuTy, Uniformity, EffectMask)],
     ) -> NodeId using alloc: Alloc<'_> {
+        if self.nodes.try_reserve(1).is_err() || !self.reserve_ports(out_specs.len()) {
+            return NodeId(u32::MAX);
+        }
         let nid = NodeId(usize_to_u32_sat(self.nodes.len()));
         let out_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in out_specs.iter().enumerate() {
@@ -1773,6 +1844,9 @@ impl AirGpuModule {
         is_gpu_kernel: bool,
         workgroup_size: [u32; 3],
     ) -> usize using alloc: Alloc<'_> {
+        if self.funcs.try_reserve(1).is_err() {
+            return usize::MAX;
+        }
         let name_range = self.push_name(name);
         let idx = self.funcs.len();
         self.funcs.push(
@@ -1793,7 +1867,7 @@ impl AirGpuModule {
         &mut self,
         producer_node: NodeId,
         proc_kind: ProcKind,
-    ) -> EventId using alloc: Alloc<'_> {
+    ) -> Result<EventId, AllocFailure> using alloc: Alloc<'_> {
         self.events.push_signal(producer_node, proc_kind)
     }
 
@@ -1804,8 +1878,8 @@ impl AirGpuModule {
         event: EventId,
         consumer_node: NodeId,
         proc_kind: ProcKind,
-    ) using alloc: Alloc<'_> {
-        self.events.push_wait(event, consumer_node, proc_kind);
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.events.push_wait(event, consumer_node, proc_kind)
     }
 
     /// Recorded asynchronous signal and wait operations, in insertion order.
@@ -1950,4 +2024,31 @@ impl<'a> DropWith<Alloc<'a>> for AirGpuModule {
     fn drop_with(self, cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_tile_lookup_distinguishes_sparse_bindings() {
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut module = AirGpuModule::new();
+        let tile = CuteTileAnnotation {
+            layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1),
+            swizzle: None,
+            shared_bytes: 4,
+        };
+        let padded = CuteTileAnnotation { shared_bytes: 16, ..tile };
+        module.shared_tiles.push((ValId(1), tile));
+        module.shared_tiles.push((ValId(7), padded));
+        assert_eq!(module.shared_tile(ValId(1)), Some(tile));
+        assert_eq!(module.shared_tile(ValId(7)), Some(padded));
+        for id in [0, 4, 8] {
+            assert_eq!(module.shared_tile(ValId(id)), None);
+        }
+        module.free();
+    }
+    counting.assert_empty();
 }

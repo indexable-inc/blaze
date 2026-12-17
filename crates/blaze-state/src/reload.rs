@@ -30,14 +30,42 @@ use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_machine::{DoStep, DoWorkflow, Request};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Vec as OwnVec, VecDeque};
+use blaze_own::cap::VecDeque;
+use blaze_own::{Arc, DropWith, Erased, cap, replace_linear, swap_linear};
 
 use crate::StateError;
-use crate::diff::{MAX_SCHEMA_WALK, MigrationPlan};
+use crate::diff::{BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan};
 use crate::plant::StatePlant;
-use crate::root::StateSnapshot;
-use crate::schema::SchemaDesc;
-use crate::vfs_tx::CommittedGen;
+use crate::root::{StateSnapshot, decode_snapshot_envelope, encode_snapshot_envelope};
+use crate::schema::{SchemaDesc, compute_type_hash};
+use crate::vfs_tx::{CommittedGen, ReceivedSchema};
+
+// A driver may deliver an arbitrarily deep plan even on a stale generation.
+// Release only a verified, depth-bounded plan into the host state machine.
+struct ReceivedPlan<A: Allocator + Copy>(MigrationPlan<A>);
+
+impl<A: Allocator + Copy> Drop for ReceivedPlan<A> {
+    fn drop(&mut self) {
+        if let MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec } = &mut self.0 {
+            prompt_spec.from_schema.clear_iteratively();
+            prompt_spec.to_schema.clear_iteratively();
+            for delta in report.breaking.as_mut_slice().iter_mut()
+                .chain(prompt_spec.breaking.as_mut_slice().iter_mut())
+            {
+                match delta {
+                    BreakingDelta::AddedRequiredFieldNoDefault { ty, .. } => ty.clear_iteratively(),
+                    BreakingDelta::IncompatibleTypeChange { old_ty, new_ty, .. } => {
+                        old_ty.clear_iteratively();
+                        new_ty.clear_iteratively();
+                    }
+                    BreakingDelta::NarrowingConversion { .. }
+                    | BreakingDelta::RemovedEnumVariant { .. }
+                    | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
+                }
+            }
+        }
+    }
+}
 
 /// Bounded progress caps for [`ReloadHost`] (rule 18 `bounded-progress`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,17 +93,36 @@ impl ReloadLimits {
 /// Linear permit proving an active application turn is executing on `generation`.
 ///
 /// Compact, `#[blaze::handle]`, `#[blaze::linear]`, NO `Drop`, NO `Copy`, NO `Clone`: must be
-/// returned to [`ReloadHost`] in [`ReloadEvent::TurnFinished`] (or explicitly consumed via
-/// [`TurnPermit::finish`]).
+/// returned to the issuing [`ReloadHost`] in [`ReloadEvent::TurnFinished`]. A different host
+/// returns it intact in [`ReloadError::RejectedTurn`].
 #[blaze::handle]
 #[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
-pub struct TurnPermit {
+pub struct TurnPermit<A: Allocator> {
+    owner: Arc<(), A>,
     generation: u64,
     turn_id: u64,
 }
 
-impl TurnPermit {
+impl<A: Allocator> fmt::Debug for TurnPermit<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnPermit")
+            .field("generation", &self.generation)
+            .field("turn_id", &self.turn_id)
+            .finish()
+    }
+}
+
+impl<A: Allocator> PartialEq for TurnPermit<A> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+            && self.generation == other.generation
+            && self.turn_id == other.turn_id
+    }
+}
+
+impl<A: Allocator> Eq for TurnPermit<A> {}
+
+impl<A: Allocator> TurnPermit<A> {
     #[inline]
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -89,7 +136,7 @@ impl TurnPermit {
     /// Consume this permit upon clean turn completion, yielding a [`FinishedTurn`] proof.
     #[blaze::consumes]
     #[inline]
-    pub fn finish(self) -> FinishedTurn {
+    pub(crate) fn finish(self) -> FinishedTurn {
         FinishedTurn { generation: self.generation, turn_id: self.turn_id }
     }
 }
@@ -168,13 +215,40 @@ pub enum ReloadPhase {
     },
 }
 
+/// A refused completion returns its linear permit for retry on the issuing host.
+pub enum ReloadError<A: Allocator> {
+    State(StateError),
+    RejectedTurn(TurnPermit<A>),
+}
+
+impl<A: Allocator> fmt::Debug for ReloadError<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(err) => fmt::Debug::fmt(err, f),
+            Self::RejectedTurn(permit) => f.debug_tuple("RejectedTurn").field(permit).finish(),
+        }
+    }
+}
+
+impl<A: Allocator> From<StateError> for ReloadError<A> {
+    fn from(error: StateError) -> Self {
+        Self::State(error)
+    }
+}
+
+impl<A: Allocator> From<blaze_own::AllocFailure> for ReloadError<A> {
+    fn from(error: blaze_own::AllocFailure) -> Self {
+        Self::State(StateError::Alloc(error))
+    }
+}
+
 /// Incoming events fed to [`ReloadHost::step`].
 pub enum ReloadEvent<E, A: Allocator> {
     /// Incoming application event: admitted immediately in `Running`/`ReloadPending`, buffered
     /// in FIFO order during `Quiescing`/`Migrating`.
     AppEvent(E),
     /// An in-flight turn finished cleanly, returning its linear [`TurnPermit`].
-    TurnFinished { permit: TurnPermit },
+    TurnFinished { permit: TurnPermit<A> },
     /// Read-only notification that `vfs.bgws` flipped to a new committed Git generation.
     VfsFlipped {
         target: CommittedGen,
@@ -184,11 +258,13 @@ pub enum ReloadEvent<E, A: Allocator> {
         synthesized_code: Option<ContentId>,
     },
     /// `blaze_launch::Launch::stage(together: true)` succeeded for `target`.
+    /// The driver must not reuse an ID while a result from its previous attempt can still arrive.
     JitStaged { txn_id: u64 },
     /// `blaze_launch::Launch::stage` failed before entering quiescence.
     JitStageFailed { reason: StateError },
     /// Driver finished snapshotting V1, running auto/synthesized migration, and verifying V2.
-    MigrationDone { result: Result<StateSnapshot<A>, StateError> },
+    /// Echo the transaction from `ExecuteMigration` on both success and failure.
+    MigrationDone { txn_id: u64, result: Result<StateSnapshot<A>, StateError> },
     /// Explicit monotonic clock tick (never ambient) enforcing `quiesce_timeout_ns`.
     Tick { now_ns: u64 },
 }
@@ -212,9 +288,11 @@ impl<E: fmt::Debug, A: Allocator> fmt::Debug for ReloadEvent<E, A> {
             ReloadEvent::JitStageFailed { reason } => {
                 f.debug_struct("JitStageFailed").field("reason", reason).finish()
             }
-            ReloadEvent::MigrationDone { result } => {
-                f.debug_struct("MigrationDone").field("result", result).finish()
-            }
+            ReloadEvent::MigrationDone { txn_id, result } => f
+                .debug_struct("MigrationDone")
+                .field("txn_id", txn_id)
+                .field("result", result)
+                .finish(),
             ReloadEvent::Tick { now_ns } => {
                 f.debug_struct("Tick").field("now_ns", now_ns).finish()
             }
@@ -227,7 +305,7 @@ impl<E: fmt::Debug, A: Allocator> fmt::Debug for ReloadEvent<E, A> {
 /// Strictly read-only with respect to `.bgit` / `vfs.bgws` (zero commit/write effects).
 pub enum ReloadEffect<E, A: Allocator> {
     /// Execute one application turn on the active generation, tracked by linear [`TurnPermit`].
-    RunTurn { permit: TurnPermit, event: E },
+    RunTurn { permit: TurnPermit<A>, event: E },
     /// Stage dual-version JIT code via `blaze_launch::Launch::stage(together: true)`.
     StageJit { target: CommittedGen, synthesized_code: Option<ContentId> },
     /// Quiescence reached (`in_flight == 0`): snapshot live V1 state & execute migration plan.
@@ -276,10 +354,12 @@ impl<E, A: Allocator> ReloadEffect<E, A> {
 }
 
 fn push_effect<E, A: Allocator>(
-    out: &mut OwnVec<ReloadEffect<E, A>, A>,
+    out: &mut ReloadBatch<E, A>,
     #[blaze::consumes] effect: ReloadEffect<E, A>,
 ) -> Result<(), StateError> {
-    match out.try_push(effect) {
+    let storage = Erased::new(&out.alloc);
+    let result = with alloc = storage.handle() { out.effects.try_push_back(effect) };
+    match result {
         Ok(()) => Ok(()),
         Err(refused) => {
             let why = refused.why;
@@ -324,8 +404,50 @@ impl<E: fmt::Debug, A: Allocator> fmt::Debug for ReloadEffect<E, A> {
 
 /// Batch of [`ReloadEffect`]s emitted by one [`ReloadHost`] transition, implementing
 /// [`blaze_machine::Request`] for direct [`DoWorkflow`] / `Machine` composition.
+/// Consume effects in FIFO order. Dropping a partial batch discards its remaining
+/// permits and tokens, so only abandon a batch when tearing down the host.
 pub struct ReloadBatch<E, A: Allocator> {
-    pub effects: OwnVec<ReloadEffect<E, A>, A>,
+    effects: VecDeque<ReloadEffect<E, A>>,
+    alloc: A,
+}
+
+impl<E, A: Allocator> ReloadBatch<E, A> {
+    fn new(alloc: A) -> Self {
+        Self { effects: VecDeque::new(), alloc }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.effects.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&ReloadEffect<E, A>> {
+        self.effects.front()
+    }
+}
+
+impl<E, A: Allocator> Iterator for ReloadBatch<E, A> {
+    type Item = ReloadEffect<E, A>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.effects.pop_front()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.effects.len();
+        (len, Some(len))
+    }
+}
+
+impl<E, A: Allocator> core::iter::ExactSizeIterator for ReloadBatch<E, A> {}
+
+impl<E, A: Allocator> Drop for ReloadBatch<E, A> {
+    fn drop(&mut self) {
+        while let Some(effect) = self.effects.pop_front() {
+            effect.discard();
+        }
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.effects, VecDeque::new()).drop_with(storage.handle());
+    }
 }
 
 impl<E, A: Allocator> Request for ReloadBatch<E, A> {
@@ -337,13 +459,13 @@ enum HostState<A: Allocator> {
     ReloadPending {
         target: CommittedGen,
         target_schema: SchemaHash,
-        plan: Option<MigrationPlan<A>>,
+        plan: MigrationPlan<A>,
     },
     Quiescing {
         target: CommittedGen,
         target_schema: SchemaHash,
         txn_id: u64,
-        plan: Option<MigrationPlan<A>>,
+        plan: MigrationPlan<A>,
         started_ns: Option<u64>,
     },
     Migrating {
@@ -362,8 +484,21 @@ pub struct ReloadHost<E, A: Allocator + Copy> {
     next_turn_id: u64,
     last_now_ns: u64,
     state: HostState<A>,
-    queued: VecDeque<E, A>,
+    owner: Option<Arc<(), A>>,
+    queued: VecDeque<(E, Arc<(), A>)>,
+    // Reserve both post-stage batches before handing the transaction to the driver.
+    migration: VecDeque<ReloadEffect<E, A>>,
+    completion: VecDeque<ReloadEffect<E, A>>,
     alloc: A,
+}
+
+impl<E, A: Allocator + Copy> Drop for ReloadHost<E, A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        replace_linear(&mut self.queued, VecDeque::new()).drop_with(storage.handle());
+        replace_linear(&mut self.migration, VecDeque::new()).drop_with(storage.handle());
+        replace_linear(&mut self.completion, VecDeque::new()).drop_with(storage.handle());
+    }
 }
 
 impl<E, A: Allocator + Copy> ReloadHost<E, A> {
@@ -383,7 +518,10 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
             next_turn_id: 1,
             last_now_ns: 0,
             state: HostState::Running,
-            queued: VecDeque::new_in(alloc),
+            owner: None,
+            queued: VecDeque::new(),
+            migration: VecDeque::new(),
+            completion: VecDeque::new(),
             alloc,
         }
     }
@@ -441,27 +579,53 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
         }
     }
 
-    fn issue_turn(&mut self, event: E) -> ReloadEffect<E, A> {
+    fn check_turn_capacity(&self, count: usize) -> Result<(), StateError> {
+        let Ok(count) = u32::try_from(count) else {
+            return Err(StateError::invariant("turn batch exceeds u32"));
+        };
+        if self.in_flight.checked_add(count).is_none()
+            || self.next_turn_id.checked_add(u64::from(count)).is_none()
+        {
+            return Err(StateError::invariant("reload turn counter exhausted"));
+        }
+        Ok(())
+    }
+
+    // Generations and turn numbers can coincide on independent hosts. Allocate
+    // identity on first admission, before either queuing or starting the turn.
+    fn turn_owner(&mut self) -> Result<Arc<(), A>, StateError>
+    where
+        Arc<(), A>: Clone,
+    {
+        if let Some(owner) = &self.owner {
+            return Ok(Arc::clone(owner));
+        }
+        let owner = Arc::try_new_in((), self.alloc).map_err(|r| StateError::Alloc(r.why))?;
+        self.owner = Some(Arc::clone(&owner));
+        Ok(owner)
+    }
+
+    fn issue_turn(&mut self, event: E, owner: Arc<(), A>) -> ReloadEffect<E, A> {
         let turn_id = self.next_turn_id;
-        self.next_turn_id = self.next_turn_id.saturating_add(1);
-        self.in_flight = self.in_flight.saturating_add(1);
+        self.next_turn_id += 1;
+        self.in_flight += 1;
         ReloadEffect::RunTurn {
-            permit: TurnPermit { generation: self.current.generation, turn_id },
+            permit: TurnPermit { owner, generation: self.current.generation, turn_id },
             event,
         }
     }
 
     fn drain_queued_turns(
         &mut self,
-        out: &mut OwnVec<ReloadEffect<E, A>, A>,
+        out: &mut ReloadBatch<E, A>,
         drop_one_bug: bool,
     ) -> Result<(), StateError> {
         if drop_one_bug {
             // Planted bug: silently drop one queued event during reload drain!
             let _ = self.queued.pop_front();
         }
-        while let Some(ev) = self.queued.pop_front() {
-            let effect = self.issue_turn(ev);
+        while let Some((ev, owner)) = self.queued.pop_front() {
+            let effect = self.issue_turn(ev, owner);
             push_effect(out, effect)?;
         }
         Ok(())
@@ -471,7 +635,10 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
     pub fn step(
         &mut self,
         event: ReloadEvent<E, A>,
-    ) -> Result<OwnVec<ReloadEffect<E, A>, A>, StateError> {
+    ) -> Result<ReloadBatch<E, A>, ReloadError<A>>
+    where
+        Arc<(), A>: Clone,
+    {
         self.step_planted(event, NoPlant)
     }
 
@@ -480,41 +647,51 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
         &mut self,
         event: ReloadEvent<E, A>,
         plant: impl Planted<StatePlant>,
-    ) -> Result<OwnVec<ReloadEffect<E, A>, A>, StateError> {
-        let mut out: OwnVec<ReloadEffect<E, A>, A> = OwnVec::new_in(self.alloc);
+    ) -> Result<ReloadBatch<E, A>, ReloadError<A>>
+    where
+        Arc<(), A>: Clone,
+    {
+        let storage = Erased::new(self.alloc);
+        let mut out = ReloadBatch::new(self.alloc);
 
         match event {
             ReloadEvent::AppEvent(ev) => match &self.state {
                 HostState::Running | HostState::ReloadPending { .. } => {
-                    let eff = self.issue_turn(ev);
+                    self.check_turn_capacity(1)?;
+                    with alloc = storage.handle() { out.effects.try_reserve(1) }?;
+                    let owner = self.turn_owner()?;
+                    let eff = self.issue_turn(ev, owner);
                     push_effect(&mut out, eff)?;
                 }
                 HostState::Quiescing { .. } | HostState::Migrating { .. } => {
                     if self.queued.len() >= self.limits.max_queued_events {
-                        return Err(StateError::EventQueueFull {
+                        return Err(ReloadError::State(StateError::EventQueueFull {
                             limit: self.limits.max_queued_events,
-                        });
+                        }));
                     }
-                    self.queued
-                        .try_push_back(ev)
+                    // A timeout can resume every queued turn alongside all active turns.
+                    let pending = self.queued.len() + 1;
+                    self.check_turn_capacity(pending)?;
+                    let batch = pending.checked_add(1)
+                        .ok_or_else(|| StateError::invariant("reload batch too large"))?;
+                    with alloc = storage.handle() { self.completion.try_reserve(batch) }?;
+                    let owner = self.turn_owner()?;
+                    with alloc = storage.handle() { self.queued.try_push_back((ev, owner)) }
                         .map_err(|r| StateError::Alloc(r.why))?;
                 }
             },
             ReloadEvent::TurnFinished { permit } => {
-                let finished = permit.finish();
-                if finished.generation != self.current.generation || self.in_flight == 0 {
-                    return Err(StateError::invalid_phase(
-                        "TurnFinished does not match active generation or in-flight count",
-                    ));
+                let local = self.owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, &permit.owner));
+                if !local || permit.generation != self.current.generation || self.in_flight == 0 {
+                    return Err(ReloadError::RejectedTurn(permit));
                 }
+                let _ = permit.finish();
                 self.in_flight -= 1;
 
                 if self.in_flight == 0 && matches!(self.state, HostState::Quiescing { .. }) {
                     let prev = core::mem::replace(&mut self.state, HostState::Running);
                     if let HostState::Quiescing { target, target_schema, txn_id, plan, .. } = prev {
-                        let Some(migration_plan) = plan else {
-                            return Err(StateError::invalid_phase("missing migration plan"));
-                        };
+                        swap_linear(&mut out.effects, &mut self.migration);
                         self.state = HostState::Migrating { target, target_schema, txn_id };
                         push_effect(
                             &mut out,
@@ -522,52 +699,140 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                                 from: self.current,
                                 target,
                                 txn_id,
-                                plan: migration_plan,
+                                plan,
                             },
                         )?;
                     }
                 }
             }
             ReloadEvent::VfsFlipped { target, new_schema, plan, synthesized_code } => {
+                let new_schema = ReceivedSchema(new_schema);
+                let mut received = ReceivedPlan(plan);
                 if !matches!(self.state, HostState::Running) {
-                    return Err(StateError::invalid_phase(
+                    return Err(ReloadError::State(StateError::invalid_phase(
                         "cannot start reload while another reload is in progress",
-                    ));
+                    )));
                 }
                 if !target.has_real_commit() {
-                    return Err(StateError::invalid_provenance(
+                    return Err(ReloadError::State(StateError::invalid_provenance(
                         "observed VFS generation lacks real Git commit provenance",
-                    ));
+                    )));
                 }
                 if target.generation <= self.current.generation
                     && !plant.has(StatePlant::IgnoreStaleVfsGeneration)
                 {
-                    return Err(StateError::StaleGeneration {
+                    return Err(ReloadError::State(StateError::StaleGeneration {
                         current: self.current.generation,
                         observed: target.generation,
-                    });
+                    }));
                 }
+                let limit = self.limits.max_schema_walk.min(MAX_SCHEMA_WALK);
+                new_schema.0.verify_hash_with_limit(self.alloc, limit)?;
+                let (from, to) = match &received.0 {
+                    MigrationPlan::Trivial { schema_hash } => (*schema_hash, *schema_hash),
+                    MigrationPlan::AutoMigratable(auto) => {
+                        if auto.ops.len() > limit {
+                            return Err(StateError::WalkLimitExceeded { limit }.into());
+                        }
+                        auto.verify(self.alloc)?;
+                        (auto.from_hash, auto.to_hash)
+                    }
+                    MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec } => {
+                        if synthesized_code.map_or(true, |id| id == ContentId::default())
+                            || prompt_spec.from_schema.hash != report.from_hash
+                            || prompt_spec.to_schema.hash != report.to_hash
+                        {
+                            return Err(ReloadError::State(StateError::invariant(
+                                "unverified synthesized migration",
+                            )));
+                        }
+                        prompt_spec.from_schema.verify_hash_with_limit(self.alloc, limit)?;
+                        prompt_spec.to_schema.verify_hash_with_limit(self.alloc, limit)?;
+                        if report.auto_ops.len() > limit
+                            || report.breaking.len() > limit
+                            || prompt_spec.breaking.len() > limit
+                        {
+                            return Err(StateError::WalkLimitExceeded { limit }.into());
+                        }
+                        let report_limit = |err| {
+                            if matches!(err, StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK }) {
+                                StateError::WalkLimitExceeded { limit }
+                            } else {
+                                err
+                            }
+                        };
+                        for deltas in [&report.breaking, &prompt_spec.breaking] {
+                            // Each side may independently use the full schema budget.
+                            let mut from_steps = MAX_SCHEMA_WALK - limit;
+                            let mut to_steps = MAX_SCHEMA_WALK - limit;
+                            for delta in deltas.as_slice() {
+                                match delta {
+                                    BreakingDelta::AddedRequiredFieldNoDefault { ty, .. } => {
+                                        compute_type_hash(ty, &mut to_steps, self.alloc)
+                                            .map_err(report_limit)?;
+                                    }
+                                    BreakingDelta::IncompatibleTypeChange { old_ty, new_ty, .. } => {
+                                        compute_type_hash(old_ty, &mut from_steps, self.alloc)
+                                            .map_err(report_limit)?;
+                                        compute_type_hash(new_ty, &mut to_steps, self.alloc)
+                                            .map_err(report_limit)?;
+                                    }
+                                    BreakingDelta::NarrowingConversion { .. }
+                                    | BreakingDelta::RemovedEnumVariant { .. }
+                                    | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
+                                }
+                            }
+                        }
+                        // Compare only after bounding both descriptor walks above.
+                        if prompt_spec.auto_ops_count != report.auto_ops.len()
+                            || prompt_spec.breaking.as_slice() != report.breaking.as_slice()
+                        {
+                            return Err(StateError::invariant(
+                                "migration prompt disagrees with schema diff",
+                            ).into());
+                        }
+                        (report.from_hash, report.to_hash)
+                    }
+                };
+                if from != self.current_schema {
+                    return Err(ReloadError::State(StateError::SchemaMismatch {
+                        found: from,
+                        wanted: self.current_schema,
+                    }));
+                }
+                if to != new_schema.0.hash {
+                    return Err(ReloadError::State(StateError::SchemaMismatch {
+                        found: to,
+                        wanted: new_schema.0.hash,
+                    }));
+                }
+                with alloc = storage.handle() {
+                    self.migration.try_reserve(1)?;
+                    self.completion.try_reserve(1)?;
+                }
+                push_effect(&mut out, ReloadEffect::StageJit { target, synthesized_code })?;
                 self.state = HostState::ReloadPending {
                     target,
-                    target_schema: new_schema.hash,
-                    plan: Some(plan),
+                    target_schema: to,
+                    plan: core::mem::replace(
+                        &mut received.0, MigrationPlan::Trivial { schema_hash: to },
+                    ),
                 };
-                push_effect(&mut out, ReloadEffect::StageJit { target, synthesized_code })?;
             }
             ReloadEvent::JitStaged { txn_id } => {
                 if !matches!(self.state, HostState::ReloadPending { .. }) {
-                    return Err(StateError::invalid_phase("JitStaged requires ReloadPending phase"));
+                    return Err(ReloadError::State(StateError::invalid_phase(
+                        "JitStaged requires ReloadPending phase",
+                    )));
                 }
                 let prev = core::mem::replace(&mut self.state, HostState::Running);
                 let HostState::ReloadPending { target, target_schema, plan } = prev else {
-                    return Err(StateError::invalid_phase("expected ReloadPending"));
+                    return Err(StateError::invalid_phase("expected ReloadPending").into());
                 };
                 let enter_migrating_now =
                     self.in_flight == 0 || plant.has(StatePlant::SwapBeforeQuiesce);
                 if enter_migrating_now {
-                    let Some(migration_plan) = plan else {
-                        return Err(StateError::invalid_phase("missing migration plan"));
-                    };
+                    swap_linear(&mut out.effects, &mut self.migration);
                     self.state = HostState::Migrating { target, target_schema, txn_id };
                     push_effect(
                         &mut out,
@@ -575,7 +840,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                             from: self.current,
                             target,
                             txn_id,
-                            plan: migration_plan,
+                            plan,
                         },
                     )?;
                 } else {
@@ -590,10 +855,11 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
             }
             ReloadEvent::JitStageFailed { reason } => {
                 if !matches!(self.state, HostState::ReloadPending { .. }) {
-                    return Err(StateError::invalid_phase(
+                    return Err(ReloadError::State(StateError::invalid_phase(
                         "JitStageFailed requires ReloadPending phase",
-                    ));
+                    )));
                 }
+                swap_linear(&mut out.effects, &mut self.completion);
                 self.state = HostState::Running;
                 push_effect(
                     &mut out,
@@ -620,6 +886,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                     | HostState::Migrating { .. } => None,
                 };
                 if let Some(elapsed_ns) = timed_out {
+                    swap_linear(&mut out.effects, &mut self.completion);
                     let prev = core::mem::replace(&mut self.state, HostState::Running);
                     if let HostState::Quiescing { target, txn_id, .. } = prev {
                         let reason = StateError::QuiesceTimeout {
@@ -639,34 +906,76 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                     }
                 }
             }
-            ReloadEvent::MigrationDone { result } => {
-                if !matches!(self.state, HostState::Migrating { .. }) {
-                    return Err(StateError::invalid_phase("MigrationDone requires Migrating phase"));
+            ReloadEvent::MigrationDone { txn_id: completed, result } => {
+                // Reject stale failures as well as successes before taking the staged edit.
+                let HostState::Migrating { txn_id: active, .. } = &self.state else {
+                    return Err(ReloadError::State(StateError::invalid_phase(
+                        "MigrationDone requires Migrating phase",
+                    )));
+                };
+                if completed != *active {
+                    return Err(ReloadError::State(StateError::invalid_phase(
+                        "MigrationDone transaction does not match active migration",
+                    )));
                 }
                 let prev = core::mem::replace(&mut self.state, HostState::Running);
                 let HostState::Migrating { target, target_schema, txn_id } = prev else {
-                    return Err(StateError::invalid_phase("expected Migrating"));
+                    return Err(StateError::invalid_phase("expected Migrating").into());
                 };
 
-                // Validate result + snapshot size + schema hash match.
-                let validated = match result {
-                    Ok(snap) => {
-                        if snap.cbor.len() > self.limits.max_snapshot_bytes {
-                            Err(StateError::SnapshotTooLarge {
-                                len: snap.cbor.len(),
-                                limit: self.limits.max_snapshot_bytes,
-                            })
-                        } else if snap.schema_hash != target_schema {
-                            Err(StateError::SchemaMismatch {
-                                found: snap.schema_hash,
-                                wanted: target_schema,
-                            })
-                        } else {
-                            Ok(snap)
-                        }
+                swap_linear(&mut out.effects, &mut self.completion);
+                // Provenance is part of the hashed CBOR. Rebuild it before publishing
+                // either state or code, routing every failure through the same rollback.
+                let validated = result.and_then(|snap| {
+                    let limit = self.limits.max_snapshot_bytes;
+                    if snap.schema_hash != target_schema {
+                        return Err(StateError::SchemaMismatch {
+                            found: snap.schema_hash,
+                            wanted: target_schema,
+                        });
                     }
-                    Err(e) => Err(e),
-                };
+                    let limits = blaze_cbor::Limits {
+                        most_bytes: limit,
+                        ..blaze_cbor::Limits::SHIPPED
+                    };
+                    let env = decode_snapshot_envelope(
+                        snap.cbor(),
+                        Some(snap.digest),
+                        limits,
+                        self.alloc,
+                    )?;
+                    if env.schema_hash != target_schema {
+                        return Err(StateError::SchemaMismatch {
+                            found: env.schema_hash,
+                            wanted: target_schema,
+                        });
+                    }
+                    if env.generation != snap.generation
+                        || env.committed != snap.committed
+                        || env.preserved_unknown != snap.preserved_unknown
+                    {
+                        return Err(StateError::invariant("migration snapshot metadata mismatch"));
+                    }
+                    let related = match env.committed {
+                        Some(cg) => cg == self.current || cg == target,
+                        None => {
+                            env.generation == self.current.generation
+                                || env.generation == target.generation
+                        }
+                    };
+                    if !related {
+                        return Err(StateError::invalid_provenance("unrelated migration snapshot"));
+                    }
+                    encode_snapshot_envelope(
+                        target_schema,
+                        target.generation,
+                        Some(target),
+                        env.value,
+                        &env.preserved_unknown,
+                        limits,
+                        self.alloc,
+                    )
+                });
 
                 match validated {
                     Ok(mut v2_snapshot) => {
@@ -682,8 +991,9 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                             target
                         };
 
-                        v2_snapshot.generation = committed_stamp.generation;
-                        v2_snapshot.committed = Some(committed_stamp);
+                        if committed_stamp != target {
+                            v2_snapshot.committed = Some(committed_stamp);
+                        }
 
                         self.current = committed_stamp;
                         self.current_schema = target_schema;
@@ -711,7 +1021,8 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                                 committed: Some(target),
                                 schema_hash: target_schema,
                                 generation: target.generation,
-                                cbor: OwnVec::new_in(self.alloc),
+                                cbor: cap::Vec::new(),
+                                alloc: self.alloc,
                                 digest: ContentId::default(),
                                 preserved_unknown: Map::new_in(self.alloc),
                             };
@@ -745,9 +1056,12 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
     }
 }
 
-impl<E, A: Allocator + Copy> DoWorkflow for ReloadHost<E, A> {
+impl<E, A: Allocator + Copy> DoWorkflow for ReloadHost<E, A>
+where
+    Arc<(), A>: Clone,
+{
     type Req = ReloadBatch<E, A>;
-    type Out = Result<CommittedGen, StateError>;
+    type Out = Result<CommittedGen, ReloadError<A>>;
 
     fn step(
         &mut self,
@@ -757,7 +1071,7 @@ impl<E, A: Allocator + Copy> DoWorkflow for ReloadHost<E, A> {
         let Some(event) = answer else {
             // Initial yield: empty effect batch waiting for the first incoming ReloadEvent.
             return DoStep::Ask {
-                request: ReloadBatch { effects: OwnVec::new_in(self.alloc) },
+                request: ReloadBatch::new(self.alloc),
                 point: 0,
             };
         };
@@ -769,7 +1083,7 @@ impl<E, A: Allocator + Copy> DoWorkflow for ReloadHost<E, A> {
                     HostState::Quiescing { .. } => 3,
                     HostState::Migrating { .. } => 4,
                 };
-                DoStep::Ask { request: ReloadBatch { effects }, point }
+                DoStep::Ask { request: effects, point }
             }
             Err(err) => DoStep::Done(Err(err)),
         }

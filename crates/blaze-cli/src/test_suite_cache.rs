@@ -48,6 +48,8 @@ use blaze_own::{Alloc, SharedAlloc};
 use crate::guarded::{Scratch as CapScratch, dedup_sorted, guard};
 use blaze_run::plan::NotKept;
 use blaze_run::postings::FnName;
+use blaze_scope::blocks::ModuleOrigin;
+use blaze_scope::items_record::{ItemsRecordError, ModuleRow};
 use blaze_screen::{Answered, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
@@ -72,7 +74,41 @@ type SuiteSerialMaker<'h> =
     SerialMaker<'h, Runnable, ByKind<crate::engine_body_record::StoreTyped<'h>>>;
 
 /// Cap on warm suite functions queued for batch pre-publishing per suite (rule 18).
-const WARM_CAP: usize = 16_384;
+pub(super) const WARM_CAP: usize = 16_384;
+
+/// Match named components from the item's home back to the crate root. A block
+/// can occur anywhere in the chain, even when its own display path is absent.
+fn audited_module_is<'a>(
+    mut module: blaze_id::ItemKey,
+    root: blaze_id::ItemKey,
+    modules: usize,
+    want: &[&str],
+    read: impl Fn(blaze_id::ItemKey) -> Result<Option<ModuleRow<'a>>, ItemsRecordError>,
+) -> Result<bool, ParentError> {
+    let mut names = want.iter().rev();
+    for _ in 0..modules {
+        let row = read(module).map_err(|error| ParentError::Names {
+            shown: std::format!("reading purity grant module {module:?}: {error:?}").into_boxed_str(),
+        })?;
+        let Some(row) = row else { return Ok(false) };
+        match row.origin {
+            ModuleOrigin::Named => {
+                let Some(name) = names.next() else { return Ok(false) };
+                if row.path.and_then(|path| path.rsplit("::").next()) != Some(*name) {
+                    return Ok(false);
+                }
+            }
+            ModuleOrigin::AnonBlock => {}
+        }
+        match row.parent {
+            Some(parent) => module = parent,
+            None => return Ok(module == root && names.next().is_none()),
+        }
+    }
+    Err(ParentError::Names {
+        shown: std::format!("cycle in purity grant module ancestry at {module:?}").into_boxed_str(),
+    })
+}
 
 fn copy_bytes<'a>(bytes: &[u8]) -> CapScratch<'a, u8> using alloc: Alloc<'a> {
     let mut copy = CapScratch::with_capacity(bytes.len());
@@ -347,6 +383,19 @@ enum StepRow {
     Need(NeedCode),
 }
 
+/// A first visit either completes the row or transfers its pending make to a worker.
+enum StartedRow {
+    Ready(Stepped),
+    Ask(NeedAsk),
+}
+
+pub(crate) enum SpeculativeStep {
+    CachedReady,
+    Ask(NeedAsk),
+    AlreadyDone,
+    Skipped,
+}
+
 /// Per-child tracking of which statics/vtables and inline record bytes have been sent to THIS
 /// child process.
 pub(crate) struct ChildSent<'a> {
@@ -361,11 +410,13 @@ pub(crate) struct ChildSent<'a> {
 enum Ignore {
     /// A static entry in an already-validated `ImageView` cannot fail decoding.
     BootImageStaticEntry,
+    CleanupDiagnostic,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::CleanupDiagnostic => "a dropped waiter cannot return a stderr failure while reporting failed cleanup",
             Ignore::BootImageStaticEntry => "boot-image-static-entry: ImageView::read already verified every static entry row",
         }
     }
@@ -533,11 +584,15 @@ impl<'h> SuiteCache<'h> {
         self.warm_order.len()
     }
 
-    /// Returns the pure compiled `CodeRecord` bytes for `item` when already cached in this suite.
-    pub(crate) fn cached_pure_code_for_item(&self, item: ItemKey) -> Option<&[u8]> {
+    /// The SFI executor calls only the validated unit entry. A report shim may share
+    /// its test's tabled item but requires the launcher's C main calling convention.
+    pub(crate) fn cached_pure_code_for_root(&self, head: StartHead) -> Option<&[u8]> {
+        if head.line.form != blaze_ladder::run::special::EntryForm::Unit {
+            return None;
+        }
         self.pubs
-            .values()
-            .find(|entry| entry.tabled == Some(item) && entry.purity.is_ok())
+            .get(&head.line.symbol.0)
+            .filter(|entry| entry.purity.is_ok())
             .map(|entry| entry.bytes.as_slice())
     }
 
@@ -818,7 +873,7 @@ impl<'h> SuiteCache<'h> {
             let detail = with alloc = self.tables { Covariant::new(String::from_str("unkeyed code entry"), self.tables) };
             (Err(NotKept::Untraced), Some(detail))
         } else {
-            let grant = self.std_purity_grant(tabled, ids);
+            let grant = self.std_purity_grant(tabled, ids)?;
             match check_record_purity_with_grant(record, grant) {
                 Ok(()) => (Ok(()), None),
                 Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
@@ -900,6 +955,58 @@ impl<'h> SuiteCache<'h> {
         )
     }
 
+    /// Direct function edges in declaration order. No publication, static traversal or
+    /// child-specific accounting happens on this path.
+    pub(crate) fn declared_instance_callees<'a>(
+        &self,
+        symbol: [u8; 32],
+        alloc: Alloc<'a>,
+    ) -> CapScratch<'a, (usize, [u8; 32], ItemKey)> {
+        let mut callees = with alloc = alloc { CapScratch::new() };
+        let Some(row) = self.walk.row_of(&CodeSymbol(symbol)) else { return callees };
+        for &child in self.walk.declared(row) {
+            let Ok(child) = usize::try_from(child) else { continue };
+            match self.walk.kind(child) {
+                RowKind::Static | RowKind::ThreadLocal => continue,
+                RowKind::Instance => {}
+            }
+            let sym = self.walk.symbol(child).0;
+            let tabled = self.walk.tabled(child);
+            if !crate::code_pool::Locality::cold(tabled, self.shared_front.as_ref(), || self.name_of(sym)) {
+                with alloc = alloc { callees.push((child, sym, tabled)); }
+            }
+        }
+        callees
+    }
+
+    /// A speculative hit only needs the walk's declarations. Leave copying the entry,
+    /// preparing its publication, and reporting refusals to the actual first call.
+    pub(crate) fn try_begin_speculative(
+        &mut self,
+        row: usize,
+        roots: &Roots<'_>,
+        ids: &ReadableRunIds<'h>,
+        store: &mut dyn CodeStore,
+        cx: &Cx,
+        watch: &dyn Watch,
+    ) -> SpeculativeStep {
+        match self.walk.how(row) {
+            How::Done(_) => return SpeculativeStep::AlreadyDone,
+            How::Making => return SpeculativeStep::Skipped,
+            How::Waiting => {}
+        }
+        let span = cx.span(FIRST_CALL_SPAN);
+        match self.begin_waiting_row(row, Codes::Pooled, roots, ids, store, watch) {
+            Ok(StartedRow::Ready(_)) => {
+                span.event(HOW_FOUND);
+                watch.see(Step::Answered(Answered::Found));
+                SpeculativeStep::CachedReady
+            }
+            Ok(StartedRow::Ask(need)) => SpeculativeStep::Ask(need),
+            Err(_) => SpeculativeStep::Skipped,
+        }
+    }
+
     /// Steps `row` in the shared walk if `How::Waiting`, returns its stored/unkeyed entry if
     /// already `How::Done`, or returns [`StepRow::Need`] under `Codes::Pooled` on a cold miss (or
     /// when another child in this suite already began compiling `row`).
@@ -916,7 +1023,6 @@ impl<'h> SuiteCache<'h> {
         counts: &mut StepCounts,
     ) -> Result<StepRow, ParentError> {
         let symbol = self.walk.symbol(row).0;
-        let tabled = self.walk.tabled(row);
         match self.walk.how(row) {
             How::Done(stepped @ (Stepped::Found(key) | Stepped::Made(key))) => {
                 let bytes = store
@@ -924,9 +1030,10 @@ impl<'h> SuiteCache<'h> {
                     .map_err(|why| ParentError::Store { symbol, why })?
                     .ok_or_else(|| ParentError::NotStored { symbol })?;
                 let copy = with alloc = self.tables { copy_bytes(bytes) };
-                match stepped {
-                    Stepped::Made(_) => counts.made += 1,
-                    _ => counts.found += 1,
+                if matches!(stepped, Stepped::Made(_)) {
+                    counts.made += 1;
+                } else {
+                    counts.found += 1;
                 }
                 Ok(StepRow::Ready(stepped, copy))
             }
@@ -958,86 +1065,10 @@ impl<'h> SuiteCache<'h> {
                 }
             }
             How::Waiting => {
-                let proof = ids
-                    .runnable(tabled)
-                    .map_err(|why| ParentError::NotChecked { function: tabled, symbol, why })?;
-                let shown = watch.paths().then(|| self.shown_of(tabled)).flatten();
-                let path = shown.as_ref().and_then(|s| s.path());
-                watch.see(Step::Resolving { path: path.as_deref() });
-                let enclosers = self.local_enclosers(row, tabled);
                 let span = cx.span(FIRST_CALL_SPAN);
-                let mut vm = LazyVerifyingMaker {
-                    names: self.names,
-                    builder: self.builder,
-                    typed: self.typed,
-                    tables: self.tables,
-                    make_watch: self.make_watch,
-                    entry: roots.maker_entry(),
-                    start: roots.maker_start,
-                    ids: *ids,
-                    enclosers,
-                    shared_front: self.shared_front.as_ref(),
-                    maker: &mut self.maker,
-                    checked_body_digest: None,
-                    verified_closed: &mut self.verified_closed,
-                    verified_workspace: &mut self.verified_workspace,
-                    verified_dirty: &mut self.verified_dirty,
-                };
-                let stepped = match codes {
-                    Codes::Serial => CodePool::walk_one(
-                        &mut self.walk,
-                        row,
-                        ids,
-                        store,
-                        self.builder,
-                        &self.builder.producer,
-                        &mut vm,
-                        &proof,
-                        &EntryForm,
-                        MOST_WALKED,
-                        &mut self.scratch,
-                    )
-                    .map_err(|why| ParentError::Walk { symbol, why })?
-                    .stepped,
-                    Codes::Pooled => {
-                        let stale_before = self.walk.counts().stale_reads;
-                        match self
-                            .walk
-                            .begin(row, ids, store, self.builder, &self.builder.producer, &mut vm, &EntryForm, MOST_WALKED, &mut self.scratch)
-                            .map_err(|why| ParentError::Walk { symbol, why })?
-                        {
-                            Begun::Stepped(one) => one.stepped,
-                            Begun::Make(pending) => {
-                                let epoch = self.next_epoch;
-                                self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
-                                // If `HomeCodeStore` already held a stale entry under `pending.key()`
-                                // (e.g. another suite with a different `#[global_allocator]` wrote
-                                // its entry under the same `CodeKey`), bypass `CodeRelay`'s shared
-                                // key immediately so this suite compiles its own entry directly.
-                                let key = if self.walk.counts().stale_reads > stale_before { None } else { pending.key() };
-                                let order = pending.order();
-                                let entry = roots.maker_entry();
-                                let start = roots.maker_start;
-                                self.in_flight.insert(
-                                    row,
-                                    InFlight {
-                                        pending,
-                                        epoch,
-                                        key,
-                                        order,
-                                        proof,
-                                        symbol,
-                                        entry,
-                                        start,
-                                        enclosers,
-                                        waiters: 1,
-                                        private_active: false,
-                                    },
-                                );
-                                return Ok(StepRow::Need(NeedCode::Ask(NeedAsk { row, epoch, symbol, key, order, proof, entry, start, enclosers })));
-                            }
-                        }
-                    }
+                let stepped = match self.begin_waiting_row(row, codes, roots, ids, store, watch)? {
+                    StartedRow::Ready(stepped) => stepped,
+                    StartedRow::Ask(need) => return Ok(StepRow::Need(NeedCode::Ask(need))),
                 };
                 match stepped {
                     Stepped::Found(_) => {
@@ -1072,6 +1103,78 @@ impl<'h> SuiteCache<'h> {
                 Ok(StepRow::Ready(stepped, copy))
             }
         }
+    }
+
+    /// Demand and speculation share the runnable proof, stored-entry validation, and
+    /// ownership of a newly issued make. Only a waiting row can acquire its first waiter.
+    fn begin_waiting_row(
+        &mut self,
+        row: usize,
+        codes: Codes,
+        roots: &Roots<'_>,
+        ids: &ReadableRunIds<'h>,
+        store: &mut dyn CodeStore,
+        watch: &dyn Watch,
+    ) -> Result<StartedRow, ParentError> {
+        let symbol = self.walk.symbol(row).0;
+        let tabled = self.walk.tabled(row);
+        let proof = ids.runnable(tabled).map_err(|why| ParentError::NotChecked {
+            function: tabled,
+            path: self.shown_of(tabled).and_then(|s| s.path().map(Into::into)),
+            symbol,
+            why,
+        })?;
+        let shown = watch.paths().then(|| self.shown_of(tabled)).flatten();
+        let path = shown.as_ref().and_then(|s| s.path());
+        watch.see(Step::Resolving { path: path.as_deref() });
+        let enclosers = self.local_enclosers(row, tabled);
+        let entry = roots.maker_entry();
+        let start = roots.maker_start;
+        let mut vm = LazyVerifyingMaker {
+            names: self.names,
+            builder: self.builder,
+            typed: self.typed,
+            tables: self.tables,
+            make_watch: self.make_watch,
+            entry,
+            start,
+            ids: *ids,
+            enclosers,
+            shared_front: self.shared_front.as_ref(),
+            maker: &mut self.maker,
+            checked_body_digest: None,
+            verified_closed: &mut self.verified_closed,
+            verified_workspace: &mut self.verified_workspace,
+            verified_dirty: &mut self.verified_dirty,
+        };
+        let stale_before = self.walk.counts().stale_reads;
+        let pending = match codes {
+            Codes::Serial => {
+                let one = CodePool::walk_one(
+                    &mut self.walk, row, ids, store, self.builder, &self.builder.producer, &mut vm,
+                    &proof, &EntryForm, MOST_WALKED, &mut self.scratch,
+                ).map_err(|why| ParentError::Walk { symbol, why })?;
+                return Ok(StartedRow::Ready(one.stepped));
+            }
+            Codes::Pooled => match self.walk.begin(
+                row, ids, store, self.builder, &self.builder.producer, &mut vm,
+                &EntryForm, MOST_WALKED, &mut self.scratch,
+            ).map_err(|why| ParentError::Walk { symbol, why })? {
+                Begun::Stepped(one) => return Ok(StartedRow::Ready(one.stepped)),
+                Begun::Make(pending) => pending,
+            },
+        };
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        // A stale shared entry (e.g. different global allocator) requires a private make.
+        let key = if self.walk.counts().stale_reads > stale_before { None } else { pending.key() };
+        let order = pending.order();
+        self.in_flight.insert(row, InFlight {
+            pending, epoch, key, order, proof, symbol, entry, start, enclosers,
+            waiters: 1,
+            private_active: false,
+        });
+        Ok(StartedRow::Ask(NeedAsk { row, epoch, symbol, key, order, proof, entry, start, enclosers }))
     }
 
     /// Collects any body-local keys (`LibKey::INNER` set) in `tabled` or the encoded generic
@@ -1230,7 +1333,7 @@ impl<'h> SuiteCache<'h> {
         cx: &Cx,
         watch: &dyn Watch,
     ) -> Result<(), ParentError> {
-        if !self.in_flight.get(&row).is_some_and(|flight| flight.epoch == epoch) {
+        if !self.in_flight.get(&row).map_or(false, |flight| flight.epoch == epoch) {
             return Ok(());
         }
         let Some(flight) = self.in_flight.remove(&row) else {
@@ -1285,7 +1388,7 @@ impl<'h> SuiteCache<'h> {
     /// Abandons an in-flight pooled row when a worker refuses it so the row returns cleanly to
     /// `How::Waiting` (refusals are never cached). Idempotent across multiple waiters.
     pub(crate) fn refused_in_flight(&mut self, row: usize, epoch: u64) -> Result<(), ParentError> {
-        if !self.in_flight.get(&row).is_some_and(|flight| flight.epoch == epoch) {
+        if !self.in_flight.get(&row).map_or(false, |flight| flight.epoch == epoch) {
             return Ok(());
         }
         let Some(flight) = self.in_flight.remove(&row) else {
@@ -1299,27 +1402,29 @@ impl<'h> SuiteCache<'h> {
     /// Releases one child's waiter count on `(row, epoch)` (e.g. on child drop, timeout, or late
     /// wake). Abandons the underlying `Walk` row only when the last waiter leaves.
     pub(crate) fn release_in_flight(&mut self, row: usize, epoch: u64, private_retry: bool) {
-        let drop_it = match self.in_flight.get_mut(&row) {
-            Some(flight) if flight.epoch == epoch => {
-                if private_retry {
-                    flight.private_active = false;
-                }
-                flight.waiters = flight.waiters.saturating_sub(1);
-                flight.waiters == 0
-            }
-            _ => false,
-        };
-        if drop_it {
-            let flight = self.in_flight.remove(&row).expect("last waiter owns this in-flight row");
+        let blaze_hash::hash_map::Entry::Occupied(mut entry) = self.in_flight.entry(row) else { return };
+        let flight = entry.get_mut();
+        if flight.epoch != epoch {
+            return;
+        }
+        if private_retry {
+            flight.private_active = false;
+        }
+        flight.waiters = flight.waiters.saturating_sub(1);
+        if flight.waiters == 0 {
+            let flight = entry.remove();
             if let Err(why) = self.walk.abandon::<LadderRunError>(flight.pending) {
-                std::eprintln!("blaze: abandoning suite row {row} at epoch {epoch} failed: {why}");
+                use std::io::Write;
+                if let Err(error) = writeln!(std::io::stderr().lock(), "blaze: abandoning suite row {row} at epoch {epoch} failed: {why}") {
+                    bstd::error::ignored(error, Ignore::CleanupDiagnostic);
+                }
             }
         }
     }
 
     /// Whether `(row, epoch)` is still actively in flight on a worker.
     pub(crate) fn is_in_flight(&self, row: usize, epoch: u64) -> bool {
-        self.in_flight.get(&row).is_some_and(|flight| flight.epoch == epoch)
+        self.in_flight.get(&row).map_or(false, |flight| flight.epoch == epoch)
     }
 
     /// Gathers all unsent datums, transitive declares, named statics, inline byte slices,
@@ -1381,11 +1486,11 @@ impl<'h> SuiteCache<'h> {
             if datum.unkeyed {
                 *any_unkeyed = true;
             }
-            if datums_purity.is_ok()
-                && let Err(why) = datum.purity
-            {
-                *datums_purity = Err(why);
-                *datums_purity_detail = datum.purity_detail.as_ref().map(|detail| detail.as_str());
+            if datums_purity.is_ok() {
+                if let Err(why) = datum.purity {
+                    *datums_purity = Err(why);
+                    *datums_purity_detail = datum.purity_detail.as_ref().map(|detail| detail.as_str());
+                }
             }
             out_data.push(Datum { symbol: static_sym, record: datum.record });
             if child.sent_records.insert(datum.record.0) {
@@ -1534,58 +1639,48 @@ impl<'h> SuiteCache<'h> {
     /// Returns the narrow [`StdPurityGrant`] for `tabled` iff it is one of the audited items in
     /// the pinned toolchain's `std` crate (`CodeClass::Toolchain` + `lang_crates`), never for any
     /// user crate.
-    fn std_purity_grant(&self, tabled: ItemKey, ids: &ReadableRunIds<'h>) -> StdPurityGrant {
+    fn std_purity_grant(&self, tabled: ItemKey, ids: &ReadableRunIds<'h>) -> Result<StdPurityGrant, ParentError> {
         use blaze_ladder::code_records::CodeClass;
         use blaze_ladder::front2::source::NamesSource;
         if ids.class(tabled) != CodeClass::Toolchain {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         }
         let Some(lib) = self.names.records.key_beginning(tabled.0.to_be_bytes()) else {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         };
         let Some(krate) = self.names.records.crate_of(lib) else {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         };
         if !self.names.lang_crates.contains(&krate) {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         }
-        let module_is = |module: blaze_id::ItemKey, want: &[&str]| -> bool {
-            let Some(path) = self.names.records.module_path(module) else {
-                return false;
+        let module_is = |item: blaze_id::ItemKey, want: &[&str]| {
+            let Some(module) = self.names.records.home_of(item) else {
+                return Ok(false);
             };
-            path.split("::")
-                .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
-                .eq(want.iter().copied())
+            let Some(record) = self.names.records.items_record(krate) else {
+                return Ok(false);
+            };
+            audited_module_is(module, record.root_module(), record.modules(), want, |key| record.module(key))
         };
         if self.names.records.name_of(lib) == Some("environ")
-            && self
-                .names
-                .records
-                .home_of(lib)
-                .is_some_and(|m| module_is(m, &["std", "sys", "env", "unix"]))
+            && module_is(lib, &["std", "sys", "env", "unix"])?
         {
-            return StdPurityGrant::StdEnvEnviron;
+            return Ok(StdPurityGrant::StdEnvEnviron);
         }
-        if let Some((owner, member)) = self.names.records.member_owner(lib)
-            && matches!(member, "write" | "write_vectored")
-            && self
-                .names
-                .records
-                .home_of(owner)
-                .is_some_and(|m| module_is(m, &["std", "sys", "fd", "unix"]))
-        {
-            return StdPurityGrant::StdFdWrite;
+        if let Some((owner, member)) = self.names.records.member_owner(lib) {
+            if matches!(member, "write" | "write_vectored")
+                && module_is(owner, &["std", "sys", "fd", "unix"])?
+            {
+                return Ok(StdPurityGrant::StdFdWrite);
+            }
         }
         if self.names.records.name_of(lib) == Some("register")
-            && self
-                .names
-                .records
-                .home_of(lib)
-                .is_some_and(|m| module_is(m, &["std", "sys", "thread_local", "destructors", "linux_like"]))
+            && module_is(lib, &["std", "sys", "thread_local", "destructors", "linux_like"])?
         {
-            return StdPurityGrant::StdLinuxTlsDtor;
+            return Ok(StdPurityGrant::StdLinuxTlsDtor);
         }
-        StdPurityGrant::None
+        Ok(StdPurityGrant::None)
     }
 
     pub(crate) fn name_of(&self, symbol: [u8; 32]) -> Named {
@@ -1622,11 +1717,15 @@ impl<'h> SuiteCache<'h> {
         &self,
         head: StartHead,
         geom: crate::boot_image::Geometry,
+        test_calls: Option<&[Symbol]>,
         scratch: Alloc<'_>,
         out_image: &mut Vec<u8>,
         out_frontier: &mut Vec<u8>,
     ) -> Result<usize, crate::boot_image::BootImageError> {
-        if self.warm_order.is_empty() {
+        // Test entry shims and test functions are deliberately absent from warm_order. Use
+        // this child's own demands, including its entry, without baking sibling code into it.
+        let warm = test_calls.unwrap_or(self.warm_order.as_slice());
+        if warm.is_empty() {
             return Ok(0);
         }
         let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol().0;
@@ -1634,8 +1733,8 @@ impl<'h> SuiteCache<'h> {
 
         // Canonical deterministic ordering (Rule 25): entry symbol first (if warm), then every
         // other warm symbol sorted ascending and deduplicated.
-        let mut syms = with alloc = scratch { CapScratch::with_capacity(self.warm_order.len()) };
-        for &sym in self.warm_order.iter() {
+        let mut syms = with alloc = scratch { CapScratch::with_capacity(warm.len()) };
+        for &sym in warm {
             if self.pubs.contains_key(&sym.0) {
                 with alloc = scratch {
                     syms.push(sym.0);
@@ -1762,7 +1861,7 @@ impl<'h> SuiteCache<'h> {
                     code_bytes: proof.bytes(),
                     proof: Some(proof),
                     values: entry.values.as_slice(),
-                    datums: &flat_datums[from..to],
+                    datums: flat_datums.get(from..to).ok_or(crate::boot_image::BootImageError::BadSection { what: "warm group datums" })?,
                     names_tls_desc,
                     slot_flags: 0,
                 });
@@ -1770,7 +1869,8 @@ impl<'h> SuiteCache<'h> {
         }
         let start = out_image.len();
         build_image(head, inputs.as_slice(), geom, false, scratch, out_image)?;
-        let view = ImageView::read(&out_image[start..])?;
+        let image = out_image.get(start..).ok_or(crate::boot_image::BootImageError::BadSection { what: "warm image" })?;
+        let view = ImageView::read(image)?;
         with alloc = scratch { encode_boot_frontier(&self.walk, &view, out_frontier); }
         Ok(inputs.len())
     }
@@ -1903,6 +2003,10 @@ fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8]) -> Option<CapScratch<'a, Fronti
     }
     let stored_digest = bytes.get(12..44)?;
     let payload = bytes.get(BOOT_FRONTIER_HEADER_LEN..)?;
+    // Every row needs a 16-byte item, declarer and name length before the name itself.
+    if count > payload.len() / 24 {
+        return None;
+    }
     let computed = blaze_blake3::hash(payload);
     if stored_digest != computed.as_slice() {
         return None;
@@ -1941,7 +2045,7 @@ fn decode_boot_frontier<'b, 'a>(bytes: &'b [u8]) -> Option<CapScratch<'a, Fronti
     Some(rows)
 }
 
-impl Places for SuiteCache<'_> {
+impl Places<std::boxed::Box<str>> for SuiteCache<'_> {
     fn named(&mut self, symbol: [u8; 32]) -> Named {
         self.name_of(symbol)
     }
@@ -2200,7 +2304,7 @@ fn preflight_entry_wire_bytes(
         if len == 0 {
             return 0;
         }
-        let parts = len.div_ceil(part_limit);
+        let parts = 1 + (len - 1) / part_limit;
         len.saturating_add(parts.saturating_mul(BYTES_PART_OVERHEAD))
     };
 
@@ -2253,8 +2357,63 @@ fn preflight_entry_wire_bytes(
 }
 
 #[cfg(test)]
+mod purity_module_tests {
+    use super::{ModuleOrigin, ModuleRow, ParentError, audited_module_is};
+    use blaze_id::{ContentId, ItemKey as ModuleKey};
+
+    #[test]
+    fn only_anonymous_ancestors_disappear_from_the_audited_path() {
+        let root = ModuleKey(ContentId([1; 32]));
+        let middle = ModuleKey(ContentId([2; 32]));
+        let leaf = ModuleKey(ContentId([3; 32]));
+        let matches_path = |origin, path: Option<&'static str>, want: &[&str]| {
+            let rows = [
+                ModuleRow {
+                    key: root, parent: None, origin: ModuleOrigin::Named, path: Some("std"),
+                    listed: true, made: false, sans_io: false,
+                },
+                ModuleRow {
+                    key: middle, parent: Some(root), origin, path,
+                    listed: true, made: true, sans_io: false,
+                },
+                ModuleRow {
+                    key: leaf, parent: Some(middle), origin: ModuleOrigin::Named,
+                    path: Some("std::__blaze_block_7::sys"), listed: true, made: true, sans_io: false,
+                },
+            ];
+            audited_module_is(leaf, root, rows.len(), want, |key| {
+                Ok(rows.iter().find(|row| row.key == key).copied())
+            }).expect("valid module chain")
+        };
+        let path = Some("std::__blaze_block_7");
+        let short = &["std", "sys"];
+        assert!(matches_path(ModuleOrigin::AnonBlock, path, short));
+        assert!(matches_path(ModuleOrigin::AnonBlock, None, short));
+        assert!(!matches_path(ModuleOrigin::Named, path, short));
+        assert!(matches_path(ModuleOrigin::Named, path, &["std", "__blaze_block_7", "sys"]));
+    }
+
+    #[test]
+    fn anonymous_parent_cycle_cannot_grant_purity() {
+        let root = ModuleKey(ContentId([1; 32]));
+        let block = ModuleKey(ContentId([2; 32]));
+        let other = ModuleKey(ContentId([3; 32]));
+        let result = audited_module_is(block, root, 3, &["std"], |key| {
+            Ok(Some(ModuleRow {
+                key, parent: Some(if key == block { other } else { block }),
+                origin: ModuleOrigin::AnonBlock, path: None, listed: true, made: true, sans_io: false,
+            }))
+        });
+        assert!(matches!(result, Err(ParentError::Names { .. })));
+    }
+}
+
+#[cfg(test)]
 mod preflight_tests {
-    use super::*;
+    use super::{
+        Alloc, BuildKeyHasher, CachedDatum, CachedPub, CapScratch, ChildSent, CodeKey, Covariant, Datum, Map,
+        MapOpts, Needs, RecordId, Symbol, Vec, preflight_entry_wire_bytes,
+    };
     use crate::run_parent::wire_out;
 
     #[test]

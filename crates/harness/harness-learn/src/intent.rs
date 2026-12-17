@@ -94,12 +94,12 @@ pub fn of(message: &str) -> Intent<'_> {
         return Intent::Learn { topic };
     }
     let words = text.split_whitespace().count();
-    let starts_work =
-        WORK.iter().any(|w| starts(text, w) || (starts(text, "please ") && starts(&text["please ".len()..], w)));
+    let polite = text.get("please ".len()..).filter(|_| starts(text, "please "));
+    let starts_work = WORK.iter().any(|w| starts(text, w) || polite.is_some_and(|rest| starts(rest, w)));
     let about_mine = [" my ", " this ", " our ", " the repo", " the build", " the test"].iter().any(|w| contains(text, w));
     if let Some(q) = QUESTION.iter().find(|q| starts(text, q)) {
         if !about_mine {
-            return Intent::Learn { topic: clean(&text[q.len()..]) };
+            return text.get(q.len()..).map_or(Intent::Do, |rest| Intent::Learn { topic: clean(rest) });
         }
         return Intent::Do;
     }
@@ -115,12 +115,12 @@ fn teach(text: &str) -> Option<&str> {
     let (at, len) = TEACH.iter().filter_map(|k| find(text, k).map(|i| (i, k.len()))).min_by_key(|&(i, _)| i)?;
     // "explain" only opens a request at the start ("can you explain" too): mid-sentence it is a word ("this doesn't
     // explain the crash").
-    let opening = text[..at].trim();
+    let opening = text.get(..at)?.trim();
     let polite = ["can you", "could you", "please", "hey", "hi", "hello", "pls"];
     if !opening.is_empty() && !polite.iter().any(|p| ends_ci(opening.trim_end_matches([',', '!']), p)) {
         return None;
     }
-    let rest = clean(&text[at + len..]);
+    let rest = clean(text.get(at.checked_add(len)?..)?);
     let rest = ["about ", "how to ", "how ", "to ", "me ", "what "]
         .iter()
         .find_map(|p| rest.strip_prefix(p))
@@ -134,7 +134,7 @@ fn teach(text: &str) -> Option<&str> {
 /// Whether `text` ends with `suffix` (lower case ASCII), ASCII case ignored.
 fn ends_ci(text: &str, suffix: &str) -> bool {
     let (t, s) = (text.as_bytes(), suffix.as_bytes());
-    t.len() >= s.len() && t[t.len() - s.len()..].eq_ignore_ascii_case(s)
+    t.get(t.len().saturating_sub(s.len())..).is_some_and(|tail| tail.eq_ignore_ascii_case(s))
 }
 
 /// A topic without the punctuation and filler around it ("bloom filters work?" is "bloom filters").
@@ -146,26 +146,18 @@ fn clean(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bstd::test::assert_eq;
-
-    fn learns(m: &str) -> &str {
-        match of(m) {
-            Intent::Learn { topic } => topic,
-            Intent::Do => panic!("{m:?} was taken as work"),
-        }
-    }
 
     #[test]
     fn asking_to_understand_is_a_lesson() {
-        assert_eq!(learns("explain bloom filters"), "bloom filters");
-        assert_eq!(learns("Explain how bloom filters work?"), "bloom filters");
-        assert_eq!(learns("how does TCP congestion control work"), "TCP congestion control");
-        assert_eq!(learns("what is a monad?"), "a monad");
-        assert_eq!(learns("bloom filters"), "bloom filters");
-        assert_eq!(learns("can you explain raft"), "raft");
-        assert_eq!(learns("teach me about lifetimes"), "lifetimes");
-        assert_eq!(learns("hello teach me somthing?"), SURPRISE);
-        assert_eq!(learns("Teach me about Ünicode"), "Ünicode", "the topic is the text's own, case and all");
+        assert!(of("explain bloom filters") == Intent::Learn { topic: "bloom filters" });
+        assert!(of("Explain how bloom filters work?") == Intent::Learn { topic: "bloom filters" });
+        assert!(of("how does TCP congestion control work") == Intent::Learn { topic: "TCP congestion control" });
+        assert!(of("what is a monad?") == Intent::Learn { topic: "a monad" });
+        assert!(of("bloom filters") == Intent::Learn { topic: "bloom filters" });
+        assert!(of("can you explain raft") == Intent::Learn { topic: "raft" });
+        assert!(of("teach me about lifetimes") == Intent::Learn { topic: "lifetimes" });
+        assert!(of("hello teach me somthing?") == Intent::Learn { topic: SURPRISE });
+        assert!(of("Teach me about Ünicode") == Intent::Learn { topic: "Ünicode" }, "the topic is the text's own, case and all");
     }
 
     #[test]

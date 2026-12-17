@@ -572,9 +572,10 @@ theorem masked_offset_in_slice_bounds (base off : BitVec 64) (k : Nat)
 /--
 **SFI Memory-Bounds & Safety Bridge to `BlazeAarch64.BinaryVerifier`**:
 Any AArch64 machine-code blob accepted by `verifyAarch64Blob` guarantees:
-1. Every speculative or architectural memory access lies strictly within `[base, base + 2^k)`.
-2. Zero `SVC`, zero `MRS`, zero unguarded indirect branches execute.
-3. Execution is guaranteed to terminate in bounded steps.
+1. Every traced address lies in the tenant slice, bounded stack, or hostcall table.
+2. No `SVC` or `MRS` executes. The stack pointer stays in bounds and each hostcall
+   targets a valid table slot.
+3. Architectural execution terminates in bounded steps.
 -/
 theorem verified_blob_sfi_memory_bounds
     (words : List (BitVec 32)) (policy : VerifyPolicy) (hostcalls : HostcallTable)
@@ -588,6 +589,8 @@ theorem verified_blob_sfi_memory_bounds
       hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (s0 : State)
+    (hsp0 : MAX_SFI_FRAME_BYTES ≤ s0.sp.toNat)
+    (hhcBound : hostcallBase.toNat + 8 * HOSTCALL_TABLE_SLOTS ≤ 2 ^ 64)
     (hcode0 : s0.code = loadCode basePc words)
     (hpc0 : s0.pc = basePc)
     (hhcBase0 : readGpr s0 HOSTCALL_TABLE_REG = hostcallBase)
@@ -598,18 +601,21 @@ theorem verified_blob_sfi_memory_bounds
     (hfuel0 : 0 ≤ (readGpr s0 FUEL_REG).toInt) :
     (∀ (mispredicts : List Bool) (stEnd : VeriSpecState),
       stepsVeriSpec hostcalls mispredicts ⟨s0, false, false, [], [], []⟩ = some stEnd →
-        (∀ addr, addr ∈ stEnd.memTrace →
-          base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
-        (∀ w, w ∈ stEnd.execWords → isSvcWord w = false ∧ isMrsWord w = false)) ∧
+        (∀ addr, addr ∈ stEnd.memTrace → VerifiedAddr base hostcallBase k s0.sp.toNat addr) ∧
+        (∀ w, w ∈ stEnd.execWords → isSvcWord w = false ∧ isMrsWord w = false) ∧
+        (s0.sp.toNat - MAX_SFI_FRAME_BYTES ≤ stEnd.arch.sp.toNat ∧ stEnd.arch.sp.toNat ≤ s0.sp.toNat) ∧
+        (∀ tgt, tgt ∈ stEnd.hostcallTrace →
+          ∃ slot : BitVec 12, slot.toNat < HOSTCALL_TABLE_SLOTS ∧ tgt = hostcalls slot)) ∧
     (∃ steps sEnd,
       steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
       stepsVeriArch hostcalls steps s0 = some sEnd ∧
       stepVeriArch hostcalls sEnd = none) := by
   have hsound := verifyAarch64Blob_sound words policy hostcalls basePc hostRetPc hostcallBase
     base mask len k hk hmask hbound hlen_pos hlen_le hretOut hhostcallOut hv
-    s0 hcode0 hpc0 hhcBase0 hbase0 hmask0 hlen0 hlr0 hfuel0
-  refine ⟨fun ms stEnd hrun => ?_, hsound.2.2⟩
-  have hspec := hsound.2.1 ms stEnd hrun
-  exact ⟨hspec.2.1, fun w hw => ⟨(hspec.1 w hw).1, (hspec.1 w hw).2.1⟩⟩
+    s0 hsp0 hhcBound hcode0 hpc0 hhcBase0 hbase0 hmask0 hlen0 hlr0 hfuel0
+  obtain ⟨_, hspec, _, hterm⟩ := hsound
+  refine ⟨fun ms stEnd hrun => ?_, hterm⟩
+  obtain ⟨hexec, hmem, hsp, hcalls, _⟩ := hspec ms stEnd hrun
+  exact ⟨hmem, fun w hw => ⟨(hexec w hw).1, (hexec w hw).2.1⟩, hsp, hcalls⟩
 
 end BlazeSemantics.AArch64

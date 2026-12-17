@@ -1,0 +1,66 @@
+{
+  "crate": "blaze-hashcons",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4286,
+  "fixed": [
+    {
+      "pr": 3945,
+      "lane": "H85",
+      "severity": "P1",
+      "summary": "Keep ContentMap debug sorting within the explicit allocator budget.",
+      "mechanism": "Stable slice sorting can allocate global scratch. Sort the caller-allocated entries in place with blaze_own::Vec::sort_unstable_by_key. Unique ContentIds make the order deterministic. Compare debug output with a BTreeMap and count the single temporary vector allocation.",
+      "files": [
+        "crates/blaze-hashcons/src/content_map.rs"
+      ]
+    },
+    {
+      "pr": 4044,
+      "lane": "H180",
+      "severity": "P1",
+      "summary": "Keep ContentMap debug output available when sort allocation fails.",
+      "mechanism": "Reserve scratch space fallibly and report the entry count and allocation error through the formatter.",
+      "files": [
+        "crates/blaze-hashcons/src/content_map.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Absorb the single-owner map into blaze-std and the domain-based content identity code into blaze-ids, then retire blaze-hashcons.",
+      "files": [
+        "crates/blaze-hashcons/src/lib.rs",
+        "crates/blaze-hashcons/src/content_map.rs",
+        "crates/blaze-std/src/lib.rs",
+        "crates/blaze-ids/src/lib.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "blaze-std",
+      "blaze-ids"
+    ],
+    "notes": "The only workspace consumer is crates/blaze-std. Its batteries feature re-exports Consed as Content, ContentMap, Mismatch and content_of in bstd::map. No other crate calls blaze-hashcons directly. Following docs/plan/design/std.md, move Consed and content_of beside Domain and ContentId in blaze-ids, move ContentMap and Mismatch into blaze-std, preserve the four bstd::map exports and remove the standalone dependency."
+  },
+  "conclusions": [
+    "H42 (#3919) made no changes to this crate.",
+    "H85 found no remaining P0 or P1 defect by static inspection. Claimed IDs are recomputed before insertion and occupied entries compare values for equality.",
+    "The shared HashCons interner was removed. This no_std crate forbids unsafe code, has no shard locks or atomics and delegates capacity and drop handling to blaze-hash and blaze-own.",
+    "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
+    "H214 (#4071) audited hashcons worst-case probes, edge cases, and Stage-0 compatibility; clean within crate scope.",
+    "H241 matched MapOpts, Entry, content hashing and allocator APIs against origin/main. Static review found no listed Stage-0 traps.",
+    "H278 source review, 2 files. Entry, allocator and content ID interfaces match. No Stage-0 changes needed. The placement issue remains open.",
+    "H317 source-only sign-off across all six rules. No fixes needed. Debug sorts by content ID using fallible scratch sized to live entries. The documented collision assertion protects the Consed equality contract.",
+    "H368 source review. ContentMap debug sorting uses cap::BrandedVec with an explicit allocator context for Rust 2024 compatibility. It reserves once in the map allocator and guards teardown. Allocation failures include the cause.",
+    "H407 source review. No legacy blaze-own containers remain. Debug scratch already uses cap::BrandedVec and LinearGuard. blaze-std re-exports ContentMap and Mismatch but no external code calls the changed methods. ContentMap::with_capacity_in now returns AllocFailure on failure. insert and insert_claimed return ContentInsertError for collisions and failed growth, with Mismatch preserved for invalid claims. Updated local callers and added coverage for refusal, capacity overflow and preservation of the original value on collision.",
+    "H428 source audit found no numeric or pointer casts. Tests now use alloc for Vec, BTreeMap and format! without a direct std import (blaze-own/testing still enables std), and assert removed values. The insertion path propagates allocation failures and explicitly discards the successful reference. Mismatch keeps its explicit derives for Rust 2024 with matching Blaze auto-synthesis disabled. No public signatures changed. No builds or tests run.",
+    "H456 reviewed every #4286 hunk statically. Map::try_get_or_insert_with returns Result<&mut V, AllocFailure>, so the insertion path discards only the successful borrow and propagates allocation failures. The test-only alloc imports cover both the ordered debug model and formatting, and Half implements the traits required by the removal assertion. The blaze-std re-exports still match. No regression found. No builds or tests run.",
+    "H479 reviewed both source files. ContentMap verifies claims before mutation and compares full values on ID hits. Added a test for allocation refusal while growing a populated table, preservation of every prior ID and successful retry. No production defect found by inspection."
+  ]
+}

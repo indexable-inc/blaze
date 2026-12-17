@@ -38,7 +38,7 @@ use core::{
     time::Duration,
 };
 
-use blaze_hash::FixedHasher;
+use blaze_hash::Fnv1a64;
 
 use super::{Rng, Sim};
 use crate::{Completion, Effect};
@@ -87,7 +87,11 @@ impl Fault {
     pub const ALL: [Fault; 3] = [Fault::IoFailures, Fault::Delays, Fault::Crashes];
 
     const fn bit(self) -> u8 {
-        1 << self as u8
+        match self {
+            Fault::IoFailures => 1,
+            Fault::Delays => 2,
+            Fault::Crashes => 4,
+        }
     }
 }
 
@@ -215,10 +219,10 @@ impl Plan {
     /// seeds leave out is zeroed after: leaving one out changes nothing else of a seed.
     pub fn of(seed: u64, seeds: &Seeds) -> Plan {
         let mut rng = Rng::new(seed ^ PLAN_SALT);
-        let fail_one_in = [0, 0, 4, 16, 64][rng.index(5)];
-        let latency_us = [0, 50, 200, 2_000, 50_000][rng.index(5)];
-        let crash_one_in = [0, 8, 32, 128, 512][rng.index(5)];
-        let cuts_most = 1 + rng.below(3) as u32;
+        let fail_one_in = [0, 0, 4, 16, 64].get(rng.index(5)).copied().unwrap_or(0);
+        let latency_us = [0, 50, 200, 2_000, 50_000].get(rng.index(5)).copied().unwrap_or(0);
+        let crash_one_in = [0, 8, 32, 128, 512].get(rng.index(5)).copied().unwrap_or(0);
+        let cuts_most = 1 + u32::try_from(rng.below(3)).unwrap_or(0);
         let on = |fault: Fault, drawn: u32| if seeds.injects(fault) { drawn } else { 0 };
         Plan {
             seed,
@@ -255,7 +259,7 @@ struct Capped<'a> {
     out: &'a mut String,
     room: usize,
     more: usize,
-    hash: FixedHasher,
+    hash: Fnv1a64,
 }
 
 impl fmt::Write for Capped<'_> {
@@ -264,11 +268,12 @@ impl fmt::Write for Capped<'_> {
         while !text.is_char_boundary(keep) {
             keep -= 1;
         }
-        self.out.push_str(&text[..keep]);
+        let (prefix, rest) = text.split_at(keep);
+        self.out.push_str(prefix);
         // A character that did not fit whole ends the line's kept part.
         self.room = if keep < text.len() { 0 } else { self.room - keep };
-        self.more += text.len() - keep;
-        self.hash.write(&text.as_bytes()[keep..]);
+        self.more = self.more.saturating_add(text.len() - keep);
+        self.hash.write(rest.as_bytes());
         Ok(())
     }
 }
@@ -278,7 +283,7 @@ impl Trace {
         // Writing into a `String` does not fail, and no `Debug` here does.
         _ = write!(self.text, "{:>14} ", now.as_nanos());
         let mut line =
-            Capped { out: &mut self.text, room: LINE_MOST, more: 0, hash: FixedHasher::default() };
+            Capped { out: &mut self.text, room: LINE_MOST, more: 0, hash: Fnv1a64::new() };
         _ = line.write_fmt(what);
         let (more, hash) = (line.more, line.hash.finish());
         if more > 0 {
@@ -314,13 +319,13 @@ pub(super) fn submitted(sim: &mut Sim, effects: &mut Vec<Effect>) -> bool {
     let Some(armed) = sim.armed.as_deref_mut() else { return false };
     if armed.off {
         for effect in effects.drain(..) {
-            armed.counts.dropped += 1;
+            armed.counts.dropped = armed.counts.dropped.saturating_add(1);
             armed.trace.line(now, format_args!("off, dropped {effect:?}"));
         }
         return true;
     }
     for effect in effects.iter() {
-        armed.counts.effects += 1;
+        armed.counts.effects = armed.counts.effects.saturating_add(1);
         armed.trace.line(now, format_args!("> {effect:?}"));
         if !armed.due && armed.cuts_left > 0 && armed.rng.one_in(u64::from(armed.crash_one_in)) {
             armed.cuts_left -= 1;
@@ -349,7 +354,7 @@ pub(super) fn off(sim: &Sim) -> bool {
 pub(super) fn crashed(sim: &mut Sim) {
     let (now, in_flight) = (sim.now, sim.pending.len());
     let Some(armed) = sim.armed.as_deref_mut() else { return };
-    armed.counts.cuts += 1;
+    armed.counts.cuts = armed.counts.cuts.saturating_add(1);
     let which = match armed.cutting {
         true => "at an effect: the machine is off",
         false => "by its world",
@@ -362,7 +367,7 @@ pub(super) fn crashed(sim: &mut Sim) {
 /// `sim` injected a failure.
 pub(super) fn injected(sim: &mut Sim) {
     if let Some(armed) = sim.armed.as_deref_mut() {
-        armed.counts.failures += 1;
+        armed.counts.failures = armed.counts.failures.saturating_add(1);
     }
 }
 
@@ -517,6 +522,9 @@ pub fn one<W: World>(seed: u64, seeds: &Seeds, boot: &mut impl FnMut(u64) -> W) 
         *healed = true;
     };
     let verdict = loop {
+        if starts == u32::MAX {
+            break Err(Broke { start: starts, why: "simulation start counter exhausted".to_owned() });
+        }
         starts += 1;
         world.with_sim(|sim| sim.note(format_args!("start {starts}")));
         let ended = world.run();
@@ -528,7 +536,7 @@ pub fn one<W: World>(seed: u64, seeds: &Seeds, boot: &mut impl FnMut(u64) -> W) 
         let broke = |why: String| Err(Broke { start: starts, why });
         match ended {
             Ended::Panicked(message) => break broke(format!("panicked: {message}")),
-            _ if off && healed => {
+            Ended::Well | Ended::GaveUp(_) | Ended::PowerLost if off && healed => {
                 break broke(
                     "the simulation cut the power after its faults were healed: a bug of \
                      blaze_core::sim::seeds"
@@ -547,6 +555,9 @@ pub fn one<W: World>(seed: u64, seeds: &Seeds, boot: &mut impl FnMut(u64) -> W) 
             }
             Ended::GaveUp(error) if healed => {
                 break broke(format!("with no fault left to blame, the program gave up: {error}"));
+            }
+            Ended::PowerLost if healed => {
+                break broke("the program reported a power cut after its faults were healed".to_owned());
             }
             Ended::GaveUp(_) | Ended::PowerLost => {}
         }
@@ -732,10 +743,10 @@ pub fn run<W: World>(
         }
         passed.seeds += 1;
         passed.starts += u64::from(run.starts);
-        passed.counts.effects += run.counts.effects;
-        passed.counts.dropped += run.counts.dropped;
-        passed.counts.failures += run.counts.failures;
-        passed.counts.cuts += run.counts.cuts;
+        passed.counts.effects = passed.counts.effects.saturating_add(run.counts.effects);
+        passed.counts.dropped = passed.counts.dropped.saturating_add(run.counts.dropped);
+        passed.counts.failures = passed.counts.failures.saturating_add(run.counts.failures);
+        passed.counts.cuts = passed.counts.cuts.saturating_add(run.counts.cuts);
     }
     if passed.counts.effects == 0 {
         return Err(Failed::Idle { package: package.to_owned(), test: test.to_owned(), seeds: count });

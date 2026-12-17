@@ -276,9 +276,9 @@ pub const fn resolve_drop_with_planted(
     plant: DropWithPlant,
 ) -> Result<ResolvedContext, DropWithResolveError> {
     let mut candidate: Option<ScopeBinding> = None;
-    let mut i: usize = 0;
-    while i < bindings.len() {
-        let binding = bindings[i];
+    let mut remaining = bindings;
+    while let Some((&binding, rest)) = remaining.split_first() {
+        remaining = rest;
         if can_supply(&binding, need) {
             match candidate {
                 None => candidate = Some(binding),
@@ -294,7 +294,6 @@ pub const fn resolve_drop_with_planted(
                 },
             }
         }
-        i += 1;
     }
 
     let Some(sole) = candidate else {
@@ -385,6 +384,131 @@ pub fn classify_context_need<C: TypeCtx>(ctx: &mut C, cx_ty: Ty) -> ContextNeed 
     }
 }
 
+/// A decision about a single resolved site. This is separate from binding
+/// resolution so that borrow checking still sees the original context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropWithPlan {
+    Preserve,
+    ElidedBumpNoDrop,
+}
+
+/// Roles of library definitions in contextual teardown. Match defining paths,
+/// never an imported spelling (in particular, never a bare `Vec` or `Arena`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropItem {
+    Unknown,
+    Bump,
+    BrandedBump,
+    Buffer,
+    IndexedVec,
+    IndexedString,
+    Bits,
+    Buckets,
+    Map,
+    Set,
+    FixedState,
+}
+
+impl DropItem {
+    pub fn from_path(path: &str) -> Self {
+        match path {
+            "blaze_own::alloc_ref::Bump" => Self::Bump,
+            "blaze_own::brand::BrandedBump" => Self::BrandedBump,
+            "blaze_own::cap::Box" | "blaze_own::cap::Soa" | "blaze_own::cap::Lists"
+            | "blaze_own::cap::RawBuf" => Self::Buffer,
+            "blaze_own::cap::VecIdx" => Self::IndexedVec,
+            "blaze_own::cap::StringIdx" => Self::IndexedString,
+            "blaze_own::cap::BitCol" => Self::Bits,
+            "blaze_own::cap::Buckets" => Self::Buckets,
+            "blaze_hash::cap::Map" => Self::Map,
+            "blaze_hash::cap::Set" => Self::Set,
+            "blaze_hash::FixedState" => Self::FixedState,
+            _other => Self::Unknown,
+        }
+    }
+}
+
+/// Only the two by-value contexts implemented by the library containers.
+/// An allocator providing a `Bump` is a different context. In particular
+/// a `DropWith<Frame>` impl may do arbitrary work.
+fn bulk_owner(
+    tys: crate::PTys<'_>,
+    owner: crate::PTy,
+    item: &impl Fn(crate::ItemKey) -> DropItem,
+) -> bool {
+    use crate::PNode;
+    let Ok(PNode::Adt(key, list)) = tys.node(owner) else { return false };
+    let Ok(args) = tys.list(list) else { return false };
+    if item(key) == DropItem::Bump {
+        return args.is_empty();
+    }
+    let [inner] = args else { return false };
+    if item(key) != DropItem::BrandedBump {
+        return false;
+    }
+    let Ok(PNode::Adt(backing, params)) = tys.node(*inner) else { return false };
+    item(backing) == DropItem::Bump && matches!(tys.list(params), Ok([]))
+}
+
+/// Check the selected trait method as well as the context. A blanket impl
+/// or an impl for a concrete specialization has a different self pattern.
+pub fn bump_drop_method(path: &str) -> bool {
+    let Some((receiver, context)) = path.split_once(" as blaze_own::brand::DropWith<") else {
+        return false;
+    };
+    matches!(context,
+        "blaze_own::alloc_ref::Bump>>::drop_with"
+        | "blaze_own::brand::BrandedBump<blaze_own::alloc_ref::Bump>>>::drop_with"
+    ) && matches!(receiver,
+        "<blaze_own::cap::Box<_>" | "<blaze_own::cap::Soa<_>"
+        | "<blaze_own::cap::Lists<_>" | "<blaze_own::cap::RawBuf<_>"
+        | "<blaze_own::cap::VecIdx<_, _>" | "<blaze_own::cap::StringIdx<_>"
+        | "<blaze_own::cap::BitCol" | "<blaze_own::cap::Buckets<_, _>"
+        | "<blaze_hash::cap::Map<_, _, _>" | "<blaze_hash::cap::Set<_, _>"
+    )
+}
+
+/// Inspect checked types before substitution so that a generic payload
+/// cannot become eligible just because this instantiation is trivial.
+/// Resolve the method only after the owner and payload checks succeed.
+pub fn plan_drop_with(
+    tys: crate::PTys<'_>,
+    value: crate::PTy,
+    owner: crate::PTy,
+    item: impl Fn(crate::ItemKey) -> DropItem,
+    no_glue: impl Fn(crate::PTy) -> bool,
+    selected_bump_method: impl FnOnce() -> bool,
+) -> DropWithPlan {
+    use crate::PNode;
+    use DropWithPlan::{ElidedBumpNoDrop, Preserve};
+
+    if !bulk_owner(tys, owner, &item) {
+        return Preserve;
+    }
+    let Ok(PNode::Adt(key, list)) = tys.node(value) else { return Preserve };
+    let Ok(args) = tys.list(list) else { return Preserve };
+    let index = |ty| matches!(tys.node(ty), Ok(PNode::Uint(_)));
+    let plain = |ty| {
+        let Ok(node) = tys.node(ty) else { return false };
+        if let PNode::Adt(k, fields) = node {
+            return item(k) == DropItem::FixedState && matches!(tys.list(fields), Ok([]));
+        }
+        no_glue(ty)
+    };
+    let inert = match item(key) {
+        DropItem::Bits => args.is_empty(),
+        DropItem::IndexedString => matches!(args, [i] if index(*i)),
+        DropItem::IndexedVec => matches!(args, [t, i] if index(*i) && plain(*t)),
+        DropItem::Buffer => matches!(args, [t] if plain(*t)),
+        DropItem::Buckets => matches!(args, [t, n]
+            if matches!(tys.node(*n), Ok(PNode::ConstValue { .. })) && plain(*t)),
+        DropItem::Map => matches!(args, [k, v, s] if plain(*k) && plain(*v) && plain(*s)),
+        DropItem::Set => matches!(args, [k, s] if plain(*k) && plain(*s)),
+        DropItem::Unknown | DropItem::Bump | DropItem::BrandedBump | DropItem::FixedState => false,
+    };
+    if inert && selected_bump_method() { ElidedBumpNoDrop } else { Preserve }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -392,6 +516,96 @@ mod tests {
         ResolvedContext, ScopeBinding, TyId, can_supply, resolve_drop_with_context,
         resolve_drop_with_planted,
     };
+
+    use super::{DropItem, DropWithPlan, plan_drop_with};
+    use crate::{ItemKey, PNode, PTy, PortableTys, UintTy};
+
+    fn nominal(tys: &mut PortableTys<'_>, id: u128, args: &[PTy]) -> PTy {
+        let list = tys.intern_list(args).unwrap();
+        tys.intern(PNode::Adt(ItemKey(id), list)).unwrap()
+    }
+
+    fn site(tys: &PortableTys<'_>, owner: PTy, value: PTy) -> DropWithPlan {
+        let paths = [
+            "blaze_own::alloc_ref::Bump", "blaze_mem::lexical_region::LexicalRegion",
+            "blaze_own::cap::VecIdx", "blaze_own::cap::StringIdx", "blaze_own::cap::Box",
+            "blaze_mem::Heap", "alloc::alloc::Global", "blaze_own::alloc_ref::Alloc",
+            "app::CopyStruct", "app::DropStruct", "app::Vec", "app::Arena",
+            "blaze_own::brand::BrandedBump", "blaze_hash::cap::Map", "blaze_hash::FixedState",
+            "blaze_mem::frame::Frame", "blaze_mem::arena::ArenaLocal", "blaze_mem::arena::Arena",
+            "blaze_machine::task_frame::TaskFrame", "blaze_build::l1_tile::L1TileArena", "app::File",
+        ];
+        plan_drop_with(
+            tys.view(),
+            value,
+            owner,
+            |key| DropItem::from_path(paths[usize::try_from(key.0).unwrap()]),
+            |ty| matches!(tys.view().node(ty), Ok(PNode::Uint(_))),
+            || true,
+        )
+    }
+
+    #[test]
+    fn only_library_bump_methods_are_inert() {
+        use super::bump_drop_method;
+        assert!(bump_drop_method("<blaze_own::cap::VecIdx<_, _> as blaze_own::brand::DropWith<blaze_own::alloc_ref::Bump>>::drop_with"));
+        assert!(!bump_drop_method("<app::Vec<_, _> as blaze_own::brand::DropWith<blaze_own::alloc_ref::Bump>>::drop_with"));
+        assert!(!bump_drop_method("<blaze_own::cap::VecIdx<_, _> as blaze_own::brand::DropWith<app::Frame>>::drop_with"));
+    }
+
+    #[test]
+    fn bump_and_branded_arena_elide_plain_containers() {
+        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+        let word = tys.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let index = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let vec = nominal(&mut tys, 2, &[word, index]);
+        let string = nominal(&mut tys, 3, &[index]);
+        let boxed = nominal(&mut tys, 4, &[word]);
+        let bump = nominal(&mut tys, 0, &[]);
+        let arena = nominal(&mut tys, 12, &[bump]);
+        for owner in [bump, arena] {
+            for value in [vec, string, boxed] {
+                assert_eq!(site(&tys, owner, value), DropWithPlan::ElidedBumpNoDrop);
+            }
+        }
+    }
+
+    #[test]
+    fn heap_global_erased_and_unrelated_owners_keep_teardown() {
+        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+        let word = tys.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let index = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let vec = nominal(&mut tys, 2, &[word, index]);
+        for key in [1, 5, 6, 7, 11, 15, 16, 17, 18, 19] {
+            let owner = nominal(&mut tys, key, &[]);
+            let branded = nominal(&mut tys, 12, &[owner]);
+            assert_eq!(site(&tys, owner, vec), DropWithPlan::Preserve);
+            assert_eq!(site(&tys, branded, vec), DropWithPlan::Preserve);
+        }
+    }
+
+    #[test]
+    fn destructors_generic_parameters_and_user_containers_keep_teardown() {
+        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+        let bump = nominal(&mut tys, 0, &[]);
+        let index = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let dropping = nominal(&mut tys, 9, &[]);
+        let generic = tys.intern(PNode::Param(0)).unwrap();
+        let nested = nominal(&mut tys, 4, &[index]);
+        let hasher = nominal(&mut tys, 14, &[]);
+        let unknown = nominal(&mut tys, 8, &[]);
+        let file = nominal(&mut tys, 20, &[]);
+        for t in [dropping, generic, nested, unknown, file] {
+            let vec = nominal(&mut tys, 2, &[t, index]);
+            let boxed = nominal(&mut tys, 4, &[t]);
+            let map = nominal(&mut tys, 13, &[index, t, hasher]);
+            for value in [vec, boxed, map] {
+                assert_eq!(site(&tys, bump, value), DropWithPlan::Preserve);
+            }
+        }
+        let custom = nominal(&mut tys, 10, &[index, index]);
+        assert_eq!(site(&tys, bump, custom), DropWithPlan::Preserve);
+    }
 
     const BRAND_A: TyId = TyId(10);
     const BRAND_B: TyId = TyId(20);

@@ -23,14 +23,14 @@ use bstd::Cx;
 use bstd::mem::Frame;
 
 use crate::body_types::TreesSeen;
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::phases::Phases;
 use crate::{CliError, run_names};
 
-use super::error::*;
+use super::error::{ExportCliError, box_err, export_err_string, owned_fmt, owned_str};
 use super::lto::steal_next_batch;
 use super::report_build_activity;
-use super::walk_cache::*;
+use super::walk_cache::RowOutcome;
 
 pub(super) fn crate_name_of_item<'a>(list: &'a blaze_world::crate_list::CrateList<'_>, item: ItemKey) -> &'a str {
     let b = item.0.to_be_bytes();
@@ -139,6 +139,7 @@ pub(super) fn datum_to_export<'a>(target: Target, view: &DatumView<'a>, bump: Bu
     let word_count = view.words();
     let mut words: Vec<DataWord, Bump<'a>> = Vec::with_capacity_in(word_count, bump);
     let mut outside: Vec<(CodeSymbol, &'a str), Bump<'a>> = Vec::new_in(bump);
+    let mut named = blaze_own::BTreeSet::new_in(bump);
     for w in 0..word_count {
         let word = view.word(w);
         let word_target = if word.target == OWN_DATUM {
@@ -150,11 +151,10 @@ pub(super) fn datum_to_export<'a>(target: Target, view: &DatumView<'a>, bump: Bu
                 shown: owned_str("word target index exceeds usize", heap.alloc()),
             })?;
             let t = view.target(idx);
-            if t.space.is_outside()
-                && let Some(name) = view.name(t.symbol)
-                && !outside.iter().any(|(s, _)| *s == t.symbol)
-            {
-                outside.push((t.symbol, name));
+            if t.space.is_outside() && named.insert(t.symbol) {
+                if let Some(name) = view.name(t.symbol) {
+                    outside.push((t.symbol, name));
+                }
             }
             Some(t)
         };
@@ -314,17 +314,12 @@ pub(super) fn lpt_assemble_dispatch_order<'a>(
         order.push(idx);
     }
     order.sort_unstable_by(|&a, &b| {
-        let ia = inputs.get(a);
-        let ib = inputs.get(b);
-        match (ia, ib) {
-            (Some(la), Some(lb)) => lb
-                .payload
-                .byte_len()
-                .cmp(&la.payload.byte_len())
-                .then_with(|| la.symbol.0.cmp(&lb.symbol.0))
-                .then_with(|| a.cmp(&b)),
-            _ => a.cmp(&b),
-        }
+        let la = &inputs[a];
+        let lb = &inputs[b];
+        lb.payload.byte_len()
+            .cmp(&la.payload.byte_len())
+            .then_with(|| la.symbol.0.cmp(&lb.symbol.0))
+            .then_with(|| a.cmp(&b))
     });
     order
 }
@@ -371,6 +366,7 @@ pub(super) struct AssembledRow<'a> {
 #[derive(Debug)]
 pub(super) enum AssembleWorkerError {
     Frame,
+    Runner(blaze_export::RunnerError),
     Decode { symbol: [u8; 32], what: &'static str, shown: String<SharedAlloc<'static>> },
     Position { symbol: [u8; 32], shown: String<SharedAlloc<'static>> },
     Materialize { symbol: [u8; 32], shown: String<SharedAlloc<'static>> },
@@ -381,6 +377,10 @@ impl AssembleWorkerError {
     pub(super) fn into_cli_error(self, heap: &'static blaze_own::Heap) -> CliError {
         let err = match self {
             AssembleWorkerError::Frame => ExportCliError::Frame,
+            AssembleWorkerError::Runner(error) => ExportCliError::Export(blaze_export::ExportError::Runner {
+                what: "assemble export records",
+                error,
+            }),
             AssembleWorkerError::Decode { symbol, what, shown } => ExportCliError::Decode {
                 symbol,
                 what,
@@ -423,6 +423,7 @@ pub(super) fn datum_to_export_shared<'a>(
     let word_count = view.words();
     let mut words: Vec<DataWord, SharedAlloc<'static>> = Vec::with_capacity_in(word_count, shared);
     let mut outside: Vec<(CodeSymbol, &'a str), SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut named = blaze_own::BTreeSet::new_in(shared);
     for w in 0..word_count {
         let word = view.word(w);
         let word_target = if word.target == OWN_DATUM {
@@ -434,11 +435,10 @@ pub(super) fn datum_to_export_shared<'a>(
                 shown: export_err_string(format_args!("word target index exceeds usize"), shared),
             })?;
             let t = view.target(idx);
-            if t.space.is_outside()
-                && let Some(name) = view.name(t.symbol)
-                && !outside.iter().any(|(s, _)| *s == t.symbol)
-            {
-                outside.push((t.symbol, name));
+            if t.space.is_outside() && named.insert(t.symbol) {
+                if let Some(name) = view.name(t.symbol) {
+                    outside.push((t.symbol, name));
+                }
             }
             Some(t)
         };
@@ -680,14 +680,9 @@ pub(super) fn assemble_one_row<'a, 'n>(
             blaze_ladder::symbols::tls_getter_symbol(),
             blaze_ladder::symbols::tls_desc_symbol(),
         ),
-        Some((_, AssembledRecord::Materialized(bytes), _)) => read_record(bytes.as_slice()).is_ok_and(|view| {
-            code_touches_tls(
-                &view,
-                blaze_ladder::symbols::tls_getter_symbol(),
-                blaze_ladder::symbols::tls_desc_symbol(),
-            )
-        }),
-        None => false,
+        // The merge reads the final copy, propagates decode errors and scans
+        // materialized records for TLS there.
+        Some((_, AssembledRecord::Materialized(_), _)) | None => false,
     };
     Ok(AssembledRow { func, datums, sym_name, touches_tls })
 }
@@ -701,7 +696,7 @@ pub(super) fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descri
             Space::Tls => return true,
             Space::Func if t.symbol == getter => return true,
             Space::Static if t.symbol == descriptor => return true,
-            _ => {}
+            Space::Func | Space::Static | Space::Vtable | Space::Outside | Space::WeakOutside => {}
         }
     }
     false
@@ -799,7 +794,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     let dispatch_order = with alloc = heap.alloc() { lpt_assemble_dispatch_order(inputs_slice) };
     let dispatch_slice = dispatch_order.as_slice();
     let format_symbols_in_workers = maker.program().is_none();
-    let num_chunks = row_count.div_ceil(ASSEMBLE_CHUNK_SIZE);
+    let num_chunks = row_count / ASSEMBLE_CHUNK_SIZE + usize::from(row_count % ASSEMBLE_CHUNK_SIZE != 0);
     let worker_count = assemble_workers.min(num_chunks).max(1);
     let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
     let next_ref = &next;
@@ -932,7 +927,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
         for row in 0..row_count {
             if inputs_slice
                 .get(row)
-                .is_some_and(|i| matches!(i.payload, AssemblePayload::DeadStripped))
+                .map_or(false, |i| matches!(i.payload, AssemblePayload::DeadStripped))
             {
                 continue;
             }
@@ -984,13 +979,13 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     infra_err = Some(err);
                 }
             }
-            Err(_) => {
-                infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker task panicked or stopped"));
+            Err(error) => {
+                infra_err.get_or_insert(AssembleWorkerError::Runner(super::runner_error(error)));
             }
         }
     }
-    if scope.join(cx).is_err() {
-        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker scope join failed"));
+    if let Err(error) = scope.join(cx) {
+        infra_err.get_or_insert(AssembleWorkerError::Runner(super::runner_error(error)));
     }
     if let Some(err) = infra_err {
         return Err(err.into_cli_error(heap));
@@ -1086,7 +1081,7 @@ pub(super) fn assemble_rows_serial<'p, 'n>(
     let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
 
     for (row, input) in assemble_inputs.iter().enumerate() {
-        if row.is_multiple_of(256) {
+        if row % 256 == 0 {
             let elapsed_ms = phases.since(assemble_began) / 1_000_000;
             report_build_activity(
                 watch,

@@ -20,7 +20,7 @@
 //! (two values under one key) are each caught by the oracle.
 
 use super::engine_check_tests::opts;
-use super::*;
+use super::{Io, Limits, SimWorld};
 
 use blaze_drive::Key;
 use blaze_drive::key::Tool;
@@ -29,6 +29,7 @@ use blaze_ids::ContentId;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::tables::head::{Known, KnownHeads, WANT_BYTES, want_bytes};
 use blaze_own::{Alloc, Vec};
+use blaze_run::guarded::GuardedVec;
 use blaze_sim::{Broke, Config, Tape, check as sim_check, control};
 
 use crate::engine_heads_once::{HeadsOnce, OncePlant, Sources};
@@ -113,14 +114,14 @@ impl HeadRecords for Records {
 
 /// The home's store: committed rows, and puts a crash drops.
 struct ModelStore {
-    committed: Vec<(Key, &'static [u8]), Alloc<'static>>,
-    pending: Vec<(Key, &'static [u8]), Alloc<'static>>,
+    committed: GuardedVec<'static, (Key, &'static [u8])>,
+    pending: GuardedVec<'static, (Key, &'static [u8])>,
     g: Alloc<'static>,
 }
 
 impl ModelStore {
     fn new(g: Alloc<'static>) -> ModelStore {
-        ModelStore { committed: Vec::new_in(g), pending: Vec::new_in(g), g }
+        ModelStore { committed: GuardedVec::new_in(g), pending: GuardedVec::new_in(g), g }
     }
 
     /// One put: two values under one key are the store's refusal (rule 21).
@@ -137,8 +138,8 @@ impl ModelStore {
     }
 
     fn commit(&mut self) {
-        let pending = core::mem::replace(&mut self.pending, Vec::new_in(self.g));
-        self.committed.extend_from_slice(&pending);
+        self.committed.extend_from_slice(&self.pending);
+        self.pending.clear();
         self.committed.sort_unstable_by_key(|(k, _)| *k);
     }
 
@@ -181,7 +182,7 @@ fn command(tape: &Tape, store: &mut ModelStore, features: u8, plant: Plant, heap
         Plant::Rule | Plant::FeatureBlindKey => OncePlant::Rule,
     };
     let mut table: HeadsOnce<Records> = HeadsOnce::empty(heap, once_plant, Sources::Job);
-    let mut crates = blaze_own::Vec::new_in(heap.shared());
+    let mut crates = std::vec::Vec::new_in(heap.shared());
     let mut krate = [0u8; 32];
     krate[..8].copy_from_slice(&PREFIX);
     crates.push(CrateAt { prefix: PREFIX, key: CrateItemKey(ContentId(krate)), names_at: Some(names_at(features, plant)), member: false, closed: true, toolchain: false });
@@ -215,11 +216,12 @@ fn command(tape: &Tape, store: &mut ModelStore, features: u8, plant: Plant, heap
     }
     // The phase's commit: the puts, sorted, each over its names key.
     let puts = table.pending_puts(g);
-    let mut keys: Vec<Key, Alloc<'static>> = Vec::new_in(g);
+    let mut keys = GuardedVec::new_in(g);
     for (key, names_at, bytes) in puts.iter() {
         store.put(*key, joined(&[&names_at.0.0, *bytes], g))?;
         keys.push(*key);
     }
+    drop(puts);
     table.mark_put(&keys);
     read_all(&table, features, g, "a dependency head put but not yet committed was not answered after its put")?;
     let counts = table.counts();
@@ -239,13 +241,14 @@ fn two_commands(tape: &Tape, plant: Plant, heap: &'static blaze_own::Heap) -> Re
     let first_features = u8::from(tape.bool("the first command's features"));
     let second_features = u8::from(tape.bool("the second command's features"));
     let first = command(tape, &mut store, first_features, plant, heap)?;
-    if first.found != 0 || first.frozen < CELLS as u32 {
+    let cells = u32::try_from(CELLS).expect("cell count fits u32");
+    if first.found != 0 || first.frozen < cells {
         return Err(oracle("the first command on an empty home found a head or froze fewer than its cells"));
     }
     let second = command(tape, &mut store, second_features, plant, heap)?;
     let kept = !first.crashed && first_features == second_features;
     match kept {
-        true if second.found != CELLS as u32 || second.frozen != 0 => Err(oracle("the second command on the same home froze a dependency head again")),
+        true if second.found != cells || second.frozen != 0 => Err(oracle("the second command on the same home froze a dependency head again")),
         false if second.found != 0 => Err(oracle("the second command found a head no commit made under its key")),
         _ => Ok(()),
     }

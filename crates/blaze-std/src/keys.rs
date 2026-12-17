@@ -8,6 +8,7 @@
 //! the message, and its "decryption" an XOR with the material: enough for a program's logic
 //! to be tested against, and not cryptography.
 
+use crate::int::Int;
 use core::fmt;
 
 use crate::{
@@ -94,7 +95,7 @@ fn simulated_signature(material: &[u8], message: &[u8]) -> [u8; SIGNATURE_LEN] {
     // The digest is fed in pieces: the same bytes as hashing their concatenation, with none
     // allocated.
     let mut hasher = blaze_ids::b3::Hasher::new();
-    hasher.update(&(material.len() as u64).to_le_bytes());
+    hasher.update(&material.len().widen_to::<u64>().to_le_bytes());
     hasher.update(material);
     hasher.update(message);
     hasher.finalize()

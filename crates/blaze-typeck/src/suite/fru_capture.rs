@@ -56,6 +56,68 @@ fn fru_world() -> FruWorld {
     FruWorld { fx, copy_case, non_copy_case }
 }
 
+#[test]
+fn replaying_nested_captures_excludes_the_outer_closures_own_locals() {
+    let w = fru_world();
+    let mut b = Bb::new();
+    let job = b.param("job");
+    let local = b.bind("local");
+    let one = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+    let init = b.let_(local, None, one);
+    let base = b.local(job);
+    let settings = b.e(Expr::Field { base, name: Name::of("settings") });
+    let kept = b.e(Expr::Field { base: settings, name: Name::of("kept") });
+    let value = b.local(local);
+    let pair = b.tuple(&[kept, value]);
+    let inner = b.closure(&[], pair);
+    let stmt = b.semi(inner);
+    let body = b.block(&[init, stmt], None);
+    let outer = b.closure(&[], body);
+    let st = b.semi(outer);
+    let root = b.block(&[st], None);
+    let c = check_body(&w.fx, &b, w.copy_case, root, Plant::None, InferPlant::None);
+    assert_eq!(c.diags.len(), 0, "{:?}", c.diags);
+    let inner_fields: Vec<_> = c.env_fields_by::<crate::Places>(inner).map(|f| (f.base, f.len)).collect();
+    let outer_fields: Vec<_> = c.env_fields_by::<crate::Places>(outer).map(|f| (f.base, f.len)).collect();
+    assert_eq!(inner_fields, [(job, 2), (local, 0)]);
+    assert_eq!(outer_fields, [(job, 2)]);
+}
+
+#[test]
+fn repeated_reverse_order_field_reads_merge_at_the_packed_boundary() {
+    for packed in [false, true] {
+        let mut w = fru_world();
+        if packed {
+            let settings = w.fx.key_of("Settings");
+            w.fx.set_attrs(settings, crate::world::TypeAttrs(crate::world::TypeAttrs::PACKED));
+        }
+        let mut b = Bb::new();
+        let job = b.param("job");
+        let mut values = Vec::new();
+        for name in ["replaced", "kept", "replaced"] {
+            let base = b.local(job);
+            let settings = b.e(Expr::Field { base, name: Name::of("settings") });
+            values.push(b.e(Expr::Field { base: settings, name: Name::of(name) }));
+        }
+        let tuple = b.tuple(&values);
+        let cl = b.closure(&[], tuple);
+        let st = b.semi(cl);
+        let root = b.block(&[st], None);
+        let c = check_body(&w.fx, &b, w.copy_case, root, Plant::None, InferPlant::None);
+        assert_eq!(c.diags.len(), 0, "{:?}", c.diags);
+        let fields: Vec<_> = c.env_fields_by::<crate::Places>(cl).collect();
+        assert_eq!(fields.len(), if packed { 1 } else { 2 });
+        for (i, f) in fields.iter().enumerate() {
+            assert_eq!((f.base, f.how), (job, CaptureKind::ByRef));
+            assert_eq!(f.len, if packed { 1 } else { 2 });
+            assert_eq!(f.proj(&c, 0).map(|(p, _)| p), Some(CaptureProj::Field { variant: 0, field: 0 }));
+            if !packed {
+                assert_eq!(f.proj(&c, 1).map(|(p, _)| p), Some(CaptureProj::Field { variant: 0, field: crate::fixture::ordinal(i) }));
+            }
+        }
+    }
+}
+
 /// Issue #2914 exact shape: `|| Settings { replaced: 2, ..job.settings }` captures
 /// `job.settings.kept` (`len == 2`, `ByRef`, `&u8`), never widening to `job` (`len == 0`).
 #[test]

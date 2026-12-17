@@ -312,21 +312,24 @@ pub static GHOSTTY: [(&str, Cap); 271] = [
 
 /// The capability named `name`.
 pub fn lookup(name: &[u8]) -> Option<&'static (&'static str, Cap)> {
-    GHOSTTY.binary_search_by(|(n, _)| n.as_bytes().cmp(name)).ok().map(|i| &GHOSTTY[i])
+    let Ok(i) = GHOSTTY.binary_search_by(|(n, _)| n.as_bytes().cmp(name)) else { return None };
+    GHOSTTY.get(i)
 }
 
 /// The capability whose name's upper-case hex is `hex` (XTGETTCAP's key, already upper-cased by
 /// the DCS handler as ghostty's is, dcs.zig:183). Anything that is not upper-case hex of a known
 /// name is `None`: ghostty's map is keyed by that exact text.
 pub fn lookup_hex(hex: &[u8]) -> Option<&'static (&'static str, Cap)> {
-    if hex.len() % 2 != 0 || hex.len() > 2 * MAX_NAME {
+    if hex.len() % 2 != 0 {
         return None;
     }
     let mut name = [0u8; MAX_NAME];
-    for (i, pair) in hex.as_chunks::<2>().0.iter().enumerate() {
-        name[i] = (upper_hex_digit(pair[0])? << 4) | upper_hex_digit(pair[1])?;
+    let decoded = name.get_mut(..hex.len() / 2)?;
+    for (slot, pair) in decoded.iter_mut().zip(hex.chunks_exact(2)) {
+        let &[hi, lo] = pair else { return None };
+        *slot = (upper_hex_digit(hi)? << 4) | upper_hex_digit(lo)?;
     }
-    lookup(&name[..hex.len() / 2])
+    lookup(decoded)
 }
 
 /// An upper-case hex digit's value: blaze-hex's digit, lower case refused (the map's key text).
@@ -341,20 +344,20 @@ pub fn reply_value(s: &str, mut put: impl FnMut(u8)) {
         s.iter().for_each(|&b| put(b));
         return;
     }
-    let mut i = 0;
     // A leading `^X` (ghostty refuses at compile time a `^` anywhere else; the table test holds
     // that none is there).
-    if s.len() >= 2 && s[0] == b'^' {
-        put(if s[1] == b'?' { 0x7F } else { s[1].wrapping_sub(64) });
-        i = 2;
+    let mut rest = s;
+    if let [b'^', c, tail @ ..] = rest {
+        put(if *c == b'?' { 0x7F } else { c.wrapping_sub(64) });
+        rest = tail;
     }
-    while i < s.len() {
-        if s[i] == b'\\' && s.get(i + 1) == Some(&b'E') {
+    while let Some((&b, tail)) = rest.split_first() {
+        if let Some(after) = rest.strip_prefix(b"\\E") {
             put(0x1B);
-            i += 2;
+            rest = after;
         } else {
-            put(s[i]);
-            i += 1;
+            put(b);
+            rest = tail;
         }
     }
 }

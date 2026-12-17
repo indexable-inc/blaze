@@ -7,9 +7,8 @@
 // Inspired by Paul Woolcock's cargo-fmt (https://github.com/pwoolcoc/cargo-fmt/).
 
 use core::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use std::fs;
 use core::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -109,14 +108,16 @@ fn parse_opts(args: Vec<String>) -> Parsed {
     while let Some(arg) = args.next() {
         let (name, mut attached) = match arg.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v)),
-            _ => (arg.as_str(), None),
+            Some(_) | None => (arg.as_str(), None),
         };
         let had_attached = attached.is_some();
-        let mut value = |what: &str| match attached.take().map(str::to_owned).or_else(|| args.next()) {
-            Some(v) => Ok(v),
-            None => Err(format!(
-                "a value is required for '{what}' but none was supplied"
-            )),
+        if had_attached && !matches!(name, "--package" | "--manifest-path" | "--message-format") {
+            return Parsed::Error(format!("unexpected argument '{arg}' found"));
+        }
+        let mut value = |what: &str| {
+            attached.take().map(str::to_owned)
+                .or_else(|| args.next_if(|a| !is_flag(a)))
+                .ok_or_else(|| format!("a value is required for '{what}' but none was supplied"))
         };
         match name {
             "--" => {
@@ -140,16 +141,25 @@ fn parse_opts(args: Vec<String>) -> Parsed {
                     }
                 }
             }
+            "--manifest-path" if opts.manifest_path.is_some() => {
+                return Parsed::Error("multiple --manifest-path arguments".to_owned());
+            }
             "--manifest-path" => match value("--manifest-path <manifest-path>") {
                 Ok(v) => opts.manifest_path = Some(v),
                 Err(e) => return Parsed::Error(e),
             },
+            "--message-format" if opts.message_format.is_some() => {
+                return Parsed::Error("multiple --message-format arguments".to_owned());
+            }
             "--message-format" => match value("--message-format <message-format>") {
                 Ok(v) => opts.message_format = Some(v),
                 Err(e) => return Parsed::Error(e),
             },
             _ => return Parsed::Error(format!("unexpected argument '{arg}' found")),
         }
+    }
+    if opts.format_all && !opts.packages.is_empty() {
+        return Parsed::Error("cannot combine --all and --package".to_owned());
     }
     Parsed::Opts(opts)
 }
@@ -159,7 +169,10 @@ fn parse_opts(args: Vec<String>) -> Parsed {
 /// `alloc`.
 pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     let exit_status = execute(args, alloc);
-    let _ = std::io::stdout().flush();
+    if let Err(error) = io::stdout().flush() {
+        eprintln!("error: flushing formatter output: {error}");
+        return FAILURE;
+    }
     exit_status
 }
 
@@ -197,16 +210,12 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     if opts.version {
         return crate::cli::main(vec![String::from("--version")], alloc);
     }
-    if opts.rustfmt_options.iter().any(|s| {
-        ["--print-config", "-h", "--help", "-V", "--version"].contains(&s.as_str())
-            || s.starts_with("--help=")
-            || s.starts_with("--print-config=")
-    }) {
-        return crate::cli::main(opts.rustfmt_options, alloc);
-    }
-
+    let separator = opts.rustfmt_options.iter().position(|s| s == "--")
+        .unwrap_or(opts.rustfmt_options.len());
     let strategy = CargoFmtStrategy::from_opts(&opts);
     let mut rustfmt_args = opts.rustfmt_options;
+    // Inject options before rustfmt's own --. After it, even --check is a filename.
+    let positional = rustfmt_args.split_off(separator);
     if opts.check {
         let check_flag = "--check";
         if !rustfmt_args.iter().any(|o| o == check_flag) {
@@ -221,13 +230,24 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
         }
     }
 
-    if opts.manifest_path.as_ref().is_some_and(|path| !path.ends_with("Cargo.toml")) {
+    let direct = rustfmt_args.iter().any(|s| {
+        ["--print-config", "-h", "--help", "-V", "--version"].contains(&s.as_str())
+            || s.starts_with("--help=")
+            || s.starts_with("--print-config=")
+    });
+    rustfmt_args.extend(positional);
+    if direct {
+        return crate::cli::grouped(
+            rustfmt_args, crate::cli::Sources::Direct, verbosity == Verbosity::Quiet, alloc,
+        );
+    }
+    if opts.manifest_path.as_ref().is_some_and(|path| !Path::new(path).ends_with("Cargo.toml")) {
         print_usage_to_stderr("the manifest-path must be a path to a Cargo.toml file");
         return FAILURE;
     }
     let manifest = opts.manifest_path.as_deref().map(Path::new);
     match get_targets(&strategy, manifest, alloc) {
-        Ok(targets) => run_rustfmt(&targets, &rustfmt_args, verbosity, alloc),
+        Ok(targets) => run_rustfmt(targets, rustfmt_args, verbosity, alloc),
         Err(error) => {
             print_usage_to_stderr(&error.to_string());
             FAILURE
@@ -312,12 +332,16 @@ pub struct Target {
 }
 
 /// The targets of `package`, their paths canonical.
-fn targets_of(package: &Package) -> impl Iterator<Item = Target> + '_ {
-    package.targets.iter().map(|(path, kind)| Target {
-        path: fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
-        kind: *kind,
-        edition: package.edition,
-    })
+fn add_targets(package: &Package, targets: &mut BTreeSet<Target>) -> io::Result<()> {
+    for (path, kind) in &package.targets {
+        let path = canonical_input(path)?;
+        targets.insert(Target { path, kind: *kind, edition: package.edition });
+    }
+    Ok(())
+}
+
+fn canonical_input(path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
 impl PartialEq for Target {
@@ -373,14 +397,27 @@ fn get_targets(
     alloc: Alloc<'_>,
 ) -> Result<BTreeSet<Target>, io::Error> {
     let mut targets = BTreeSet::new();
+    let manifest = match manifest_path {
+        Some(path) => path.to_owned(),
+        None => {
+            let dir = env::current_dir()?;
+            workspace::nearest_manifest(&dir).map_err(io::Error::other)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no Cargo.toml in {} or any directory above it", dir.display()),
+                )
+            })?
+        }
+    };
+    let manifest = canonical_input(&manifest)?;
 
     match *strategy {
-        CargoFmtStrategy::Root => get_targets_root_only(manifest_path, &mut targets, alloc)?,
+        CargoFmtStrategy::Root => get_targets_root_only(&manifest, &mut targets, alloc)?,
         CargoFmtStrategy::All => {
-            get_targets_recursive(manifest_path, &mut targets, &mut BTreeSet::new(), alloc)?
+            get_all_targets(manifest, &mut targets, alloc)?
         }
         CargoFmtStrategy::Some(ref hitlist) => {
-            get_targets_with_hitlist(manifest_path, hitlist, &mut targets, alloc)?
+            get_targets_with_hitlist(&manifest, hitlist, &mut targets, alloc)?
         }
     }
 
@@ -391,93 +428,48 @@ fn get_targets(
     }
 }
 
-/// The workspace root and member packages of the workspace `manifest_path` (or else the
-/// nearest manifest at or above the working directory) is in: what rustfmt reads from `cargo
-/// metadata --no-deps`. The layout reader's text lives in `alloc` until the packages are copied
-/// out.
-fn get_cargo_metadata(
-    manifest_path: Option<&Path>,
-    alloc: Alloc<'_>,
-) -> Result<(PathBuf, Vec<Package>), io::Error> {
-    let manifest = match manifest_path {
-        Some(path) => path.to_owned(),
-        None => {
-            let dir = env::current_dir()?;
-            workspace::nearest_manifest(&dir).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no Cargo.toml in {} or any directory above it", dir.display()),
-                )
-            })?
-        }
-    };
-    workspace::read(&manifest, alloc).map_err(io::Error::other)
-}
-
 fn get_targets_root_only(
-    manifest_path: Option<&Path>,
+    manifest: &Path,
     targets: &mut BTreeSet<Target>,
     alloc: Alloc<'_>,
 ) -> Result<(), io::Error> {
-    let (workspace_root, packages) = get_cargo_metadata(manifest_path, alloc)?;
-    // `workspace_root_path` is the path to the workspace's root directory
-    let workspace_root_path = workspace_root.canonicalize()?;
-    let (in_workspace_root, current_dir_manifest) = if let Some(target_manifest) = manifest_path {
-        // `target_manifest` is the canonicalized path to a `Cargo.toml` file
-        let target_manifest = target_manifest.canonicalize()?;
-        (
-            target_manifest
-                .parent()
-                .is_some_and(|manifest_dir| workspace_root_path == manifest_dir),
-            target_manifest,
-        )
-    } else {
-        let current_dir = env::current_dir()?.canonicalize()?;
-        (
-            workspace_root_path == current_dir,
-            current_dir.join("Cargo.toml"),
-        )
-    };
+    let (root, packages) = workspace::read(manifest, alloc).map_err(io::Error::other)?;
+    let in_workspace_root = canonical_input(&root.join("Cargo.toml"))? == manifest;
 
     for package in &packages {
-        if packages.len() == 1
-            || in_workspace_root
-            || package.manifest_path.canonicalize().unwrap_or_default() == current_dir_manifest
-        {
-            targets.extend(targets_of(package));
+        if in_workspace_root || canonical_input(&package.manifest_path)? == manifest {
+            add_targets(package, targets)?;
         }
     }
 
     Ok(())
 }
 
-fn get_targets_recursive(
-    manifest_path: Option<&Path>,
+fn get_all_targets(
+    manifest: PathBuf,
     targets: &mut BTreeSet<Target>,
-    visited: &mut BTreeSet<String>,
     alloc: Alloc<'_>,
 ) -> Result<(), io::Error> {
-    let (_, packages) = get_cargo_metadata(manifest_path, alloc)?;
-    for package in &packages {
-        targets.extend(targets_of(package));
-    }
-    for package in &packages {
-        // Look for local dependencies using information available since cargo v1.51
-        // It's theoretically possible someone could use a newer version of rustfmt with
-        // a much older version of `cargo`, but we don't try to explicitly support that scenario.
-        // If someone reports an issue with path-based deps not being formatted, be sure to
-        // confirm their version of `cargo` (not `cargo-fmt`) is >= v1.51
-        // https://github.com/rust-lang/cargo/pull/8994
-        for (name, path) in &package.path_dependencies {
-            if visited.contains(name) {
-                continue;
-            }
-
-            let manifest_path = path.join("Cargo.toml");
-            if manifest_path.exists() && !packages.iter().any(|p| p.manifest_path == manifest_path)
-            {
-                visited.insert(name.to_owned());
-                get_targets_recursive(Some(&manifest_path), targets, visited, alloc)?;
+    // Names are local aliases. Canonical manifests identify dependencies across
+    // workspaces, including cycles through symlinks. Process each workspace once.
+    let mut visited = HashSet::new();
+    let mut pending = vec![manifest];
+    while let Some(manifest) = pending.pop() {
+        if !visited.insert(manifest.clone()) {
+            continue;
+        }
+        let (root, packages) = workspace::read(&manifest, alloc).map_err(io::Error::other)?;
+        visited.insert(canonical_input(&root.join("Cargo.toml"))?);
+        for package in &packages {
+            visited.insert(canonical_input(&package.manifest_path)?);
+            add_targets(package, targets)?;
+        }
+        for package in &packages {
+            for path in &package.path_dependencies {
+                let dependency = canonical_input(&path.join("Cargo.toml"))?;
+                if !visited.contains(&dependency) {
+                    pending.push(dependency);
+                }
             }
         }
     }
@@ -486,17 +478,17 @@ fn get_targets_recursive(
 }
 
 fn get_targets_with_hitlist(
-    manifest_path: Option<&Path>,
+    manifest: &Path,
     hitlist: &[String],
     targets: &mut BTreeSet<Target>,
     alloc: Alloc<'_>,
 ) -> Result<(), io::Error> {
-    let (_, packages) = get_cargo_metadata(manifest_path, alloc)?;
+    let (_, packages) = workspace::read(manifest, alloc).map_err(io::Error::other)?;
     let mut workspace_hitlist: BTreeSet<&str> = hitlist.iter().map(|s| s.as_str()).collect();
 
     for package in &packages {
         if workspace_hitlist.remove(package.name.as_str()) {
-            targets.extend(targets_of(package));
+            add_targets(package, targets)?;
         }
     }
 
@@ -510,88 +502,26 @@ fn get_targets_with_hitlist(
 }
 
 fn run_rustfmt(
-    targets: &BTreeSet<Target>,
-    fmt_args: &[String],
+    targets: BTreeSet<Target>,
+    fmt_args: Vec<String>,
     verbosity: Verbosity,
     alloc: Alloc<'_>,
 ) -> i32 {
-    let by_edition = targets
-        .iter()
-        .inspect(|t| {
-            if verbosity == Verbosity::Verbose {
-                println!("[{} ({})] {:?}", t.kind, t.edition, t.path)
-            }
-        })
-        .fold(BTreeMap::new(), |mut h, t| {
-            h.entry(&t.edition).or_insert_with(Vec::new).push(&t.path);
-            h
-        });
-
-    let mut status = SUCCESS;
-    for (edition, files) in by_edition {
+    let mut groups = BTreeMap::new();
+    for target in targets {
         if verbosity == Verbosity::Verbose {
-            print!("rustfmt");
-            print!(" --edition {}", edition.number());
-            fmt_args.iter().for_each(|f| print!(" {}", f));
-            files.iter().for_each(|f| print!(" {}", f.display()));
-            println!();
+            eprintln!("[{} ({})] {:?}", target.kind, target.edition, target.path);
         }
-
-        let mut args: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-        args.extend(["--edition".to_owned(), edition.number().to_string()]);
-        args.extend(fmt_args.iter().cloned());
-        let _quiet = (verbosity == Verbosity::Quiet)
-            .then(StdoutToNull::new)
-            .flatten();
-        let code = crate::cli::main(args, alloc);
-        if status == SUCCESS {
-            status = code;
-        }
-    }
-    status
-}
-
-/// Standard output sent to `/dev/null` while it lives, as cargo-fmt gives `-q`'s rustfmt child.
-struct StdoutToNull {
-    #[cfg(unix)]
-    saved: std::os::fd::OwnedFd,
-}
-
-impl StdoutToNull {
-    #[cfg(unix)]
-    fn new() -> Option<StdoutToNull> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use blaze_sys::{
-            posix::{io::dup, proc::STDOUT_FILENO},
-            Fd,
+        let path = match target.path.into_os_string().into_string() {
+            Ok(path) => path,
+            Err(path) => {
+                eprintln!("error: target path is not UTF-8: {path:?}");
+                return FAILURE;
+            }
         };
-        let null = fs::OpenOptions::new().write(true).open("/dev/null").ok()?;
-        let _ = io::stdout().flush();
-        let saved = dup(Fd::new(STDOUT_FILENO)).ok()?.into_raw();
-        // SAFETY: `dup` returned a fresh descriptor owned by this value.
-        let saved = unsafe { OwnedFd::from_raw_fd(saved) };
-        if blaze_sys::posix::io::dup2(Fd::new(null.as_raw_fd()), Fd::new(STDOUT_FILENO)).is_err() {
-            return None;
-        }
-        Some(StdoutToNull { saved })
+        groups.entry(Some(target.edition)).or_insert_with(Vec::new).push(path);
     }
-
-    #[cfg(not(unix))]
-    fn new() -> Option<StdoutToNull> {
-        None
-    }
-}
-
-impl Drop for StdoutToNull {
-    fn drop(&mut self) {
-        let _ = io::stdout().flush();
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let _ = blaze_sys::posix::io::dup2(
-                blaze_sys::Fd::new(self.saved.as_raw_fd()),
-                blaze_sys::Fd::new(blaze_sys::posix::proc::STDOUT_FILENO),
-            );
-        }
-    }
+    crate::cli::grouped(
+        fmt_args, crate::cli::Sources::Workspace(groups), verbosity == Verbosity::Quiet, alloc,
+    )
 }

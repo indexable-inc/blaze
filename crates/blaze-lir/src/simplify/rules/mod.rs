@@ -5,10 +5,11 @@
 use core::fmt;
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use super::{
-    aegraph::{emit_int_const, is_commutative},
+    to_idx,
+    aegraph::{is_commutative, try_emit_int_const},
     dce::{EdgeEdit, NONE as NONE_U32, copy_remapped_impl, push_inst_at},
     decode::const_int,
     value_info::{ValueInfo, eval_icmp_facts},
@@ -49,6 +50,19 @@ impl fmt::Display for RuleError {
 
 impl core::error::Error for RuleError {}
 
+const RULE_BOUNDS: RuleError = RuleError::Malformed {
+    pass: "rules", detail: "rewrite index or length outside its column or encoding",
+};
+
+#[inline]
+fn rule_int<T>(value: impl TryInto<T>) -> Result<T, RuleError> {
+    let Ok(encoded) = value.try_into() else { return Err(RULE_BOUNDS) };
+    Ok(encoded)
+}
+
+// Bound speculative reservations. Scratch vectors grow only as rows are emitted.
+const MAX_INITIAL_ROWS: usize = 4096;
+
 /// Shared low-level columnar writer for LIR rewrite `Func<Alloc<'a>>` passes.
 ///
 /// Supports deferred block-target patching and exact `Iconst`/`IconstWide` encoding so every
@@ -73,8 +87,8 @@ impl<'a> FuncWriter<'a> {
     /// Starts a new basic block in layout order and returns its `Block` index.
     #[inline]
     fn begin_block(&mut self, kind: BlockKind) -> Block {
-        let idx = self.func.block_starts.len() as u32;
-        self.func.block_starts.push(self.func.ops.len() as u32);
+        let idx = u32::try_from(self.func.block_starts.len()).unwrap_or(NONE_U32);
+        self.func.block_starts.push(u32::try_from(self.func.ops.len()).unwrap_or(NONE_U32));
         self.func.block_kinds.push(kind.to_byte());
         Block(idx)
     }
@@ -98,8 +112,14 @@ impl<'a> FuncWriter<'a> {
     }
 
     /// Emits a canonical `Op::Iconst` or `Op::IconstWide` obeying `verify.rs` width rules.
-    fn iconst(&mut self, ty: Ty, value: u128, loc: u32) -> Value {
-        Value(emit_int_const(&mut self.func, ty, value, loc))
+    fn iconst(&mut self, ty: Ty, value: u128, loc: u32) -> Result<Value, RuleError> {
+        try_emit_int_const(&mut self.func, ty, value, loc)
+            .map(Value)
+            .map_err(|error| match error {
+                super::SimplifyError::Refused { what, .. } => RuleError::Malformed { pass: "rules", detail: what },
+                super::SimplifyError::Verify(error) => RuleError::Verify { pass: "rules", error },
+                super::SimplifyError::Build(_) => RuleError::Malformed { pass: "rules", detail: "constant emission failed" },
+            })
     }
 
     #[inline]
@@ -117,27 +137,27 @@ impl<'a> FuncWriter<'a> {
         b: Value,
         loc: u32,
     ) -> Value {
-        let start = self.func.extra.len() as u32;
+        let start = u32::try_from(self.func.extra.len()).unwrap_or(NONE_U32);
         self.func.extra.push(a.0);
         self.func.extra.push(b.0);
         self.push_raw(op, flags, ty, start, 0, loc)
     }
 
     #[inline]
-    fn icmp(&mut self, cond: IntCond, a: Value, b: Value, loc: u32) -> Value {
-        let a_ty = Ty(self.func.tys[a.index()]);
+    fn icmp(&mut self, cond: IntCond, a: Value, b: Value, loc: u32) -> Result<Value, RuleError> {
+        let a_ty = Ty(*self.func.tys.get(a.index()).ok_or(RULE_BOUNDS)?);
         let res_ty = a_ty.with_elem(Scalar::I1);
-        let start = self.func.extra.len() as u32;
+        let start = u32::try_from(self.func.extra.len()).unwrap_or(NONE_U32);
         self.func.extra.push(cond.word());
         self.func.extra.push(a.0);
         self.func.extra.push(b.0);
-        self.push_raw(Op::Icmp, Flags::NONE, res_ty, start, 0, loc)
+        Ok(self.push_raw(Op::Icmp, Flags::NONE, res_ty, start, 0, loc))
     }
 
     #[inline]
-    fn ptr_add(&mut self, flags: Flags, ptr: Value, offset: Value, loc: u32) -> Value {
-        let ty = Ty(self.func.tys[ptr.index()]);
-        self.binary(Op::PtrAdd, flags, ty, ptr, offset, loc)
+    fn ptr_add(&mut self, flags: Flags, ptr: Value, offset: Value, loc: u32) -> Result<Value, RuleError> {
+        let ty = Ty(*self.func.tys.get(ptr.index()).ok_or(RULE_BOUNDS)?);
+        Ok(self.binary(Op::PtrAdd, flags, ty, ptr, offset, loc))
     }
 
     #[inline]
@@ -150,9 +170,9 @@ impl<'a> FuncWriter<'a> {
         attrs: u32,
         loc: u32,
     ) -> Value {
-        let start = self.func.extra.len() as u32;
+        let start = u32::try_from(self.func.extra.len()).unwrap_or(NONE_U32);
         self.func.extra.push(ptr.0);
-        self.func.extra.push(offset as u32);
+        self.func.extra.push(u32::from_ne_bytes(offset.to_ne_bytes()));
         self.push_raw(Op::Load, flags, ty, start, attrs, loc)
     }
 
@@ -166,10 +186,10 @@ impl<'a> FuncWriter<'a> {
         attrs: u32,
         loc: u32,
     ) -> Value {
-        let start = self.func.extra.len() as u32;
+        let start = u32::try_from(self.func.extra.len()).unwrap_or(NONE_U32);
         self.func.extra.push(val.0);
         self.func.extra.push(ptr.0);
-        self.func.extra.push(offset as u32);
+        self.func.extra.push(u32::from_ne_bytes(offset.to_ne_bytes()));
         self.push_raw(Op::Store, flags, Ty::NONE, start, attrs, loc)
     }
 
@@ -177,11 +197,11 @@ impl<'a> FuncWriter<'a> {
     fn jump(&mut self, target: Block, args: &[Value], loc: u32) -> usize {
         let start = self.func.extra.len();
         self.func.extra.push(target.0);
-        self.func.extra.push(args.len() as u32);
+        self.func.extra.push(u32::try_from(args.len()).unwrap_or(NONE_U32));
         for &arg in args {
             self.func.extra.push(arg.0);
         }
-        self.push_raw(Op::Jump, Flags::NONE, Ty::NONE, start as u32, 0, loc);
+        let _ = self.push_raw(Op::Jump, Flags::NONE, Ty::NONE, u32::try_from(start).unwrap_or(NONE_U32), 0, loc);
         start
     }
 
@@ -200,27 +220,27 @@ impl<'a> FuncWriter<'a> {
         self.func.extra.push(cond.0);
         let then_at = self.func.extra.len();
         self.func.extra.push(then_target.0);
-        self.func.extra.push(then_args.len() as u32);
+        self.func.extra.push(u32::try_from(then_args.len()).unwrap_or(NONE_U32));
         for &arg in then_args {
             self.func.extra.push(arg.0);
         }
         let else_at = self.func.extra.len();
         self.func.extra.push(else_target.0);
-        self.func.extra.push(else_args.len() as u32);
+        self.func.extra.push(u32::try_from(else_args.len()).unwrap_or(NONE_U32));
         for &arg in else_args {
             self.func.extra.push(arg.0);
         }
-        self.push_raw(Op::Br, flags, Ty::NONE, start as u32, 0, loc);
+        let _ = self.push_raw(Op::Br, flags, Ty::NONE, u32::try_from(start).unwrap_or(NONE_U32), 0, loc);
         (then_at, else_at)
     }
 
     fn ret(&mut self, vals: &[Value], loc: u32) {
-        let start = self.func.extra.len() as u32;
-        self.func.extra.push(vals.len() as u32);
+        let start = u32::try_from(self.func.extra.len()).unwrap_or(NONE_U32);
+        self.func.extra.push(u32::try_from(vals.len()).unwrap_or(NONE_U32));
         for &v in vals {
             self.func.extra.push(v.0);
         }
-        self.push_raw(Op::Return, Flags::NONE, Ty::NONE, start, 0, loc);
+        let _ = self.push_raw(Op::Return, Flags::NONE, Ty::NONE, start, 0, loc);
     }
 
     fn copy_inst_remapped(
@@ -259,17 +279,23 @@ impl<'a> FuncWriter<'a> {
     }
 
     #[inline]
-    fn patch(&mut self, site: FixupSite, value: u32) {
-        match site {
-            FixupSite::Data(idx) => self.func.data[idx] = value,
-            FixupSite::Extra(idx) => self.func.extra[idx] = value,
-        }
+    fn patch(&mut self, site: FixupSite, value: u32) -> Result<(), RuleError> {
+        let word = match site {
+            FixupSite::Data(idx) => self.func.data.get_mut(idx),
+            FixupSite::Extra(idx) => self.func.extra.get_mut(idx),
+        };
+        *word.ok_or(RULE_BOUNDS)? = value;
+        Ok(())
     }
 
     fn finish_verified(
         self,
         pass: &'static str,
     ) -> Result<Func<Alloc<'a>>, RuleError> {
+        // A writer may defer an unencodable position as NONE_U32. Never publish it.
+        for len in [self.func.ops.len(), self.func.block_starts.len(), self.func.extra.len()] {
+            let _ = rule_int::<u32>(len)?;
+        }
         verify_in(self.func.view(), *self.func.allocator())
             .map_err(|error| RuleError::Verify { pass, error })?;
         Ok(self.func)
@@ -283,31 +309,79 @@ enum FixupSite {
     Extra(usize),
 }
 
-// Operations outside the transfer, folding and control-flow cases of this pass.
-// Name each one so a new opcode requires a decision here.
-macro_rules! other_egraph_ops {
-    () => {
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
-         | Op::Uninit | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
-         | Op::UsubSat | Op::SsubSat | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
-         | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
-         | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
-         | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
-         | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs
-         | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
-         | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed
-         | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::Memcpy
-         | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
-         | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
-         | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
-         | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
-         | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
-         | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Project
-         | Op::ReturnAddress | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect
-         | Op::TailCall | Op::TailCallIndirect | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
-         | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
-         | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore
-    };
+/// Distinguish only the operations that this pass handles differently.
+#[derive(Clone, Copy)]
+enum RuleOp {
+    Binary,
+    Mul,
+    Udiv,
+    Urem,
+    SignedDivRem,
+    And,
+    OrShift,
+    Rotate,
+    Unary,
+    Convert,
+    Icmp,
+    Load,
+    Store,
+    SlotLifetime,
+    StackAccess,
+    Jump,
+    Return,
+    Br,
+    Switch,
+    Intrinsic,
+    PtrAdd,
+    Memcmp,
+    Other,
+}
+
+const fn rule_op(op: Op) -> RuleOp {
+    match op {
+        Op::Add | Op::Sub | Op::Xor | Op::Umin | Op::Umax | Op::Smin | Op::Smax => RuleOp::Binary,
+        Op::Mul => RuleOp::Mul,
+        Op::Udiv => RuleOp::Udiv,
+        Op::Urem => RuleOp::Urem,
+        Op::Sdiv | Op::Srem => RuleOp::SignedDivRem,
+        Op::And => RuleOp::And,
+        Op::Or | Op::Shl | Op::Lshr | Op::Ashr => RuleOp::OrShift,
+        Op::Rotl | Op::Rotr => RuleOp::Rotate,
+        Op::Neg | Op::Not => RuleOp::Unary,
+        Op::Zext | Op::Sext | Op::Trunc => RuleOp::Convert,
+        Op::Icmp => RuleOp::Icmp,
+        Op::Load => RuleOp::Load,
+        Op::Store => RuleOp::Store,
+        Op::SlotLive | Op::SlotDead => RuleOp::SlotLifetime,
+        Op::Asm | Op::AsmBr | Op::StackPointer | Op::FrameAddress => RuleOp::StackAccess,
+        Op::Jump => RuleOp::Jump,
+        Op::Return => RuleOp::Return,
+        Op::Br => RuleOp::Br,
+        Op::Switch => RuleOp::Switch,
+        Op::TargetIntrinsic => RuleOp::Intrinsic,
+        Op::PtrAdd => RuleOp::PtrAdd,
+        Op::Memcmp => RuleOp::Memcmp,
+        Op::Select | Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+        | Op::Null | Op::Uninit | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
+        | Op::SsubSat | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+        | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
+        | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp
+        | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum
+        | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt
+        | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
+        | Op::Freeze | Op::Assume | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::Memcpy | Op::Memmove
+        | Op::Memset | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
+        | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+        | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+        | Op::Scatter | Op::Call | Op::CallIndirect | Op::Project | Op::ReturnAddress | Op::Unreachable
+        | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+        | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca
+        | Op::StackSave | Op::StackRestore => RuleOp::Other,
+    }
 }
 
 /// Deterministic O(N) fuel bounds for [`apply_rules`].
@@ -361,6 +435,7 @@ struct RuleStats {
     pub tagphi_promoted: u32,
     pub bump_rewrites: u32,
     pub slicecmp_inlined: u32,
+    /// Dense switches lowered, including tables replaced by affine arithmetic.
     pub switch_lut_emitted: u32,
 }
 
@@ -459,38 +534,47 @@ fn slot_tag_history(view: View<'_>, alloc: Alloc<'_>) -> Vec<SlotTagHistory> {
     }
     let mut stack_observable = false;
     for (slot, rec) in slots.as_mut_slice().iter_mut().zip(view.slots) {
-        slot.escapes = rec.kind == SlotKind::WorkgroupShared as u8;
+        slot.escapes = SlotKind::from_byte(rec.kind) == Some(SlotKind::WorkgroupShared);
     }
-    for b in 0..view.blocks() as u32 {
+    let Ok(blocks) = u32::try_from(view.blocks()) else {
+        for slot in slots.as_mut_slice() { slot.escapes = true; }
+        return slots;
+    };
+    for b in 0..blocks {
         for inst in view.block(Block(b)) {
             let mut o = view.operands(inst);
             let mut written = None;
-            let address = match view.op(inst) {
-                Op::Load => Some(o.value()),
-                Op::Store => {
+            let address = match rule_op(view.op(inst)) {
+                RuleOp::Load => Some(o.value()),
+                RuleOp::Store => {
                     let val = o.value();
                     if let Some(slot) = direct_slot(view, val) {
-                        slots[slot as usize].escapes = true;
+                        if let Some(row) = slots.get_mut(to_idx(slot)) { row.escapes = true; }
+                        else { stack_observable = true; }
                     }
                     let ptr = o.value();
                     written = direct_slot(view, ptr);
                     Some(ptr)
                 }
-                Op::SlotLive | Op::SlotDead => {
+                RuleOp::SlotLifetime => {
                     written = Some(o.slot().0);
                     None
                 }
-                Op::Asm | Op::AsmBr | Op::StackPointer | Op::FrameAddress => {
+                RuleOp::StackAccess => {
                     stack_observable = true;
                     None
                 }
-                other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-                 | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-                 | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext
-                 | Op::Sext | Op::Trunc | Op::Jump | Op::Br | Op::Switch | Op::Return => None,
+                RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate
+                | RuleOp::Binary | RuleOp::Mul | RuleOp::Unary | RuleOp::Udiv
+                | RuleOp::SignedDivRem | RuleOp::Urem | RuleOp::And | RuleOp::OrShift
+                | RuleOp::Icmp | RuleOp::Convert | RuleOp::Jump | RuleOp::Br | RuleOp::Switch
+                | RuleOp::Return => None,
             };
             if let Some(slot) = written {
-                let history = &mut slots[slot as usize];
+                let Some(history) = slots.get_mut(to_idx(slot)) else {
+                    stack_observable = true;
+                    break;
+                };
                 let block = match history.last_write {
                     Some((previous, _)) if previous != b => NONE_U32,
                     Some(_) | None => b,
@@ -500,7 +584,8 @@ fn slot_tag_history(view: View<'_>, alloc: Alloc<'_>) -> Vec<SlotTagHistory> {
             view.each_value(inst, |v| {
                 if address != Some(Value(v)) {
                     if let Some(slot) = direct_slot(view, Value(v)) {
-                        slots[slot as usize].escapes = true;
+                        if let Some(row) = slots.get_mut(to_idx(slot)) { row.escapes = true; }
+                        else { stack_observable = true; }
                     }
                 }
             });
@@ -525,18 +610,18 @@ fn slot_tag_load(view: View<'_>, inst: usize, slots: &[SlotTagHistory]) -> Optio
     if view.op(inst) != Op::Load || view.flags(inst) != Flags::NONE {
         return None;
     }
-    let ty = view.ty(Value(inst as u32));
+    let ty = view.ty(Value(u32::try_from(inst).ok()?));
     if !ty.is_scalar() || !ty.is_int() {
         return None;
     }
     let mut o = view.operands(inst);
     let slot = direct_slot(view, o.value())?;
     let offset = o.offset();
-    let bytes = ty.bits(view.head.ptr_bits).div_ceil(8);
-    let record = view.slots[slot as usize];
-    if slots[slot as usize].escapes
-        || offset < 0
-        || u64::from(offset as u32) + u64::from(bytes) > u64::from(record.size)
+    let bytes = crate::arith::ceil_div_u32(ty.bits(view.head.ptr_bits), 8);
+    let record = view.slots.get(to_idx(slot))?;
+    let byte_offset = u64::try_from(offset).ok()?;
+    if slots.get(to_idx(slot))?.escapes
+        || byte_offset + u64::from(bytes) > u64::from(record.size)
     {
         return None;
     }
@@ -546,7 +631,7 @@ fn slot_tag_load(view: View<'_>, inst: usize, slots: &[SlotTagHistory]) -> Optio
             || attrs.pointee_align != 0
             || attrs.src_align != 0
             || attrs.align > record.align
-            || u32::from(attrs.align) > (offset as u64).trailing_zeros()
+            || u32::from(attrs.align) > byte_offset.trailing_zeros()
     }) {
         return None;
     }
@@ -564,7 +649,7 @@ fn branch_slot_fact(
     let SlotTag { slot, offset, ty } = slot_tag_load(view, value.index(), slots)?;
     // The only writing block dominates the branch. Any path from that block to
     // a colored use must traverse the colored edge, refreshing the fact.
-    let (writer, last) = slots[slot as usize].last_write?;
+    let (writer, last) = slots.get(to_idx(slot))?.last_write?;
     if writer == NONE_U32
         || !cfg.dominates(writer, source)
         || !view.block(Block(source)).contains(&value.index())
@@ -578,9 +663,9 @@ fn branch_slot_fact(
 /// An overlapping write either supplies the whole tag or kills it.
 fn slot_tag_write(view: View<'_>, inst: usize, tag: SlotTag) -> Option<Option<Value>> {
     let mut o = view.operands(inst);
-    match view.op(inst) {
-        Op::SlotLive | Op::SlotDead => (o.slot().0 == tag.slot).then_some(None),
-        Op::Store => {
+    match rule_op(view.op(inst)) {
+        RuleOp::SlotLifetime => (o.slot().0 == tag.slot).then_some(None),
+        RuleOp::Store => {
             let value = o.value();
             if direct_slot(view, o.value()) != Some(tag.slot) {
                 return None;
@@ -595,16 +680,15 @@ fn slot_tag_write(view: View<'_>, inst: usize, tag: SlotTag) -> Option<Option<Va
                 return Some(None);
             }
             let start = i64::from(offset);
-            let end = start + i64::from(bits.div_ceil(8));
+            let end = start + i64::from(crate::arith::ceil_div_u32(bits, 8));
             let tag_start = i64::from(tag.offset);
-            let tag_end = tag_start + i64::from(tag.ty.bits(view.head.ptr_bits).div_ceil(8));
+            let tag_end = tag_start + i64::from(crate::arith::ceil_div_u32(tag.ty.bits(view.head.ptr_bits), 8));
             (start < tag_end && tag_start < end).then_some(None)
         }
-        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
-         | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Umin
-         | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
-         | Op::Load | Op::Asm | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
-         | Op::Return | Op::AsmBr => None,
+        RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate | RuleOp::Binary
+        | RuleOp::Mul | RuleOp::Unary | RuleOp::Udiv | RuleOp::SignedDivRem | RuleOp::Urem
+        | RuleOp::And | RuleOp::OrShift | RuleOp::Icmp | RuleOp::Convert | RuleOp::Load
+        | RuleOp::StackAccess | RuleOp::Jump | RuleOp::Br | RuleOp::Switch | RuleOp::Return => None,
     }
 }
 
@@ -638,25 +722,25 @@ fn promote_enum_slot_tags<'a>(
         alloc,
     );
     let mut dirty = guard_vec(with alloc = alloc { Vec::from_elem(false, n) }, alloc);
-    let mut work = guard_vec(with alloc = alloc { Vec::with_capacity(n) }, alloc);
+    let mut work = guard_vec(with alloc = alloc { Vec::with_capacity(n.min(MAX_INITIAL_ROWS)) }, alloc);
     for &b in &cfg.rpo {
         if b != 0 {
-            nearest_merge[b as usize] = if cfg.preds(b).len() >= 2
+            *nearest_merge.get_mut(to_idx(b)).ok_or(RULE_BOUNDS)? = if cfg.preds(b).len() >= 2
                 && cfg.preds(b).iter().all(|&p| {
                     matches!(view.op(view.terminator(Block(p))), Op::Jump | Op::Br)
                 })
             {
                 b
             } else {
-                nearest_merge[cfg.idom(b) as usize]
+                *nearest_merge.get(to_idx(cfg.idom(b))).ok_or(RULE_BOUNDS)?
             };
         }
     }
 
-    let mut attempts = limit.min(MAX_TAG_PHIS as u32);
+    let mut attempts = limit.min(rule_int::<u32>(MAX_TAG_PHIS)?);
     let mut promoted = 0;
     'candidates: for &b in &cfg.rpo {
-        let merge = nearest_merge[b as usize];
+        let merge = *nearest_merge.get(to_idx(b)).ok_or(RULE_BOUNDS)?;
         if merge == 0 {
             continue;
         }
@@ -664,7 +748,7 @@ fn promote_enum_slot_tags<'a>(
             if attempts == 0 || promoted == limit {
                 break 'candidates;
             }
-            if replacements[inst] != u8::MAX {
+            if *replacements.get(inst).ok_or(RULE_BOUNDS)? != u8::MAX {
                 continue;
             }
             let Some(tag) = slot_tag_load(view, inst, slots.as_slice()) else { continue };
@@ -678,9 +762,10 @@ fn promote_enum_slot_tags<'a>(
                         last_value = value;
                     }
                 }
-                writes[block as usize] = (first, last_value);
+                *writes.get_mut(to_idx(block)).ok_or(RULE_BOUNDS)? = (first, last_value);
             }
-            if cfg.preds(merge).iter().any(|&p| writes[p as usize].1.is_none()) {
+            let tag_input = |p: u32| writes.as_slice().get(to_idx(p)).and_then(|row| row.1);
+            if cfg.preds(merge).iter().any(|&p| tag_input(p).is_none()) {
                 continue;
             }
 
@@ -688,37 +773,41 @@ fn promote_enum_slot_tags<'a>(
             // where the incoming edge supplies a fresh value.
             dirty.as_mut_slice().fill(false);
             for &block in &cfg.rpo {
-                if writes[block as usize].0 != usize::MAX && cfg.dominates(merge, block) {
+                if writes.get(to_idx(block)).ok_or(RULE_BOUNDS)?.0 != usize::MAX && cfg.dominates(merge, block) {
                     with alloc = alloc { work.push(block); }
                 }
             }
             while let Some(block) = work.pop() {
                 for &succ in cfg.succs(block) {
-                    if succ != merge && cfg.dominates(merge, succ) && !dirty[succ as usize] {
-                        dirty[succ as usize] = true;
+                    if succ != merge && cfg.dominates(merge, succ) && !*dirty.get(to_idx(succ)).ok_or(RULE_BOUNDS)? {
+                        *dirty.get_mut(to_idx(succ)).ok_or(RULE_BOUNDS)? = true;
                         with alloc = alloc { work.push(succ); }
                     }
                 }
             }
-            if dirty[b as usize] || inst >= writes[b as usize].0 {
+            if *dirty.get(to_idx(b)).ok_or(RULE_BOUNDS)? || inst >= writes.get(to_idx(b)).ok_or(RULE_BOUNDS)?.0 {
                 continue;
             }
             let phi = phi_count;
-            phis[phi] = (merge, inst);
+            *phis.get_mut(phi).ok_or(RULE_BOUNDS)? = (merge, inst);
             phi_count += 1;
             for &pred in cfg.preds(merge) {
-                let value = writes[pred as usize].1.expect("checked tag input");
-                inputs[pred as usize][phi] = value.0;
+                let value = tag_input(pred).ok_or(RuleError::Malformed {
+                    pass: "rules_tagphi",
+                    detail: "missing predecessor tag input",
+                })?;
+                *inputs.get_mut(to_idx(pred)).ok_or(RULE_BOUNDS)?.get_mut(phi).ok_or(RULE_BOUNDS)? = value.0;
             }
             for &block in &cfg.rpo {
-                if dirty[block as usize] || !cfg.dominates(merge, block) {
+                if *dirty.get(to_idx(block)).ok_or(RULE_BOUNDS)? || !cfg.dominates(merge, block) {
                     continue;
                 }
-                for at in view.block(Block(block)).take_while(|&at| at < writes[block as usize].0) {
-                    if replacements[at] == u8::MAX
+                let stop = writes.get(to_idx(block)).ok_or(RULE_BOUNDS)?.0;
+                for at in view.block(Block(block)).take_while(|&at| at < stop) {
+                    if *replacements.get(at).ok_or(RULE_BOUNDS)? == u8::MAX
                         && slot_tag_load(view, at, slots.as_slice()) == Some(tag)
                     {
-                        replacements[at] = phi as u8;
+                        *replacements.get_mut(at).ok_or(RULE_BOUNDS)? = rule_int::<u8>(phi)?;
                         promoted += 1;
                         if promoted == limit {
                             break 'candidates;
@@ -736,77 +825,79 @@ fn promote_enum_slot_tags<'a>(
     let mut blocks = guard_vec(with alloc = alloc { Vec::from_elem(NONE_U32, n) }, alloc);
     let mut values = guard_vec(with alloc = alloc { Vec::from_elem(NONE_U32, view.len()) }, alloc);
     let mut params = [NONE_U32; MAX_TAG_PHIS];
-    let phis = &phis[..phi_count];
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(view.len() / 4 + 8) }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n + 8) }, alloc);
+    let phis = phis.get(..phi_count).ok_or(RULE_BOUNDS)?;
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity((view.len() / 4 + 8).min(MAX_INITIAL_ROWS)) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n.saturating_add(8).min(MAX_INITIAL_ROWS)) }, alloc);
     for &b in &cfg.rpo {
         let block = Block(b);
-        blocks[b as usize] = writer.begin_block(view.block_kind(block)).0;
+        *blocks.get_mut(to_idx(b)).ok_or(RULE_BOUNDS)? = writer.begin_block(view.block_kind(block)).0;
         let params_end = view.params(block).end;
         for inst in view.block(block) {
             if inst == params_end {
                 for (phi, &(merge, load)) in phis.iter().enumerate() {
                     if merge == b {
-                        params[phi] = writer.param(view.ty(Value(load as u32)), view.locs[load]).0;
+                        *params.get_mut(phi).ok_or(RULE_BOUNDS)? = writer.param(view.ty(Value(rule_int::<u32>(load)?)), *view.locs.get(load).ok_or(RULE_BOUNDS)?).0;
                     }
                 }
             }
-            let phi = replacements[inst];
+            let phi = *replacements.get(inst).ok_or(RULE_BOUNDS)?;
             if phi != u8::MAX {
-                values[inst] = params[phi as usize];
+                *values.get_mut(inst).ok_or(RULE_BOUNDS)? = *params.get(usize::from(phi)).ok_or(RULE_BOUNDS)?;
                 continue;
             }
             let op = view.op(inst);
             if inst == view.terminator(block)
-                && inputs[b as usize][..phi_count].iter().any(|&v| v != NONE_U32)
+                && inputs.get(to_idx(b)).ok_or(RULE_BOUNDS)?.iter().take(phi_count).any(|&v| v != NONE_U32)
             {
                 let mut o = view.operands(inst);
                 let start = writer.func.extra.len();
                 if op == Op::Br {
                     let cond = o.value();
-                    writer.func.extra.push(values[cond.index()]);
-                    if values[cond.index()] == NONE_U32 {
+                    writer.func.extra.push(*values.get(cond.index()).ok_or(RULE_BOUNDS)?);
+                    if *values.get(cond.index()).ok_or(RULE_BOUNDS)? == NONE_U32 {
                         with alloc = alloc { val_fixups.push((FixupSite::Extra(start), cond.0)); }
                     }
                 }
                 let edge_count = if op == Op::Br { 2 } else { 1 };
                 for _ in 0..edge_count {
                     let target = o.target();
-                    let tags = phis.iter().zip(inputs[b as usize]).filter_map(|(&(merge, _), v)| {
+                    let tags = phis.iter().zip(*inputs.get(to_idx(b)).ok_or(RULE_BOUNDS)?).filter_map(|(&(merge, _), v)| {
                         (target.block.0 == merge).then_some(Value(v))
                     });
                     let at = writer.func.extra.len();
-                    let dest = blocks[target.block.index()];
+                    let dest = *blocks.get(target.block.index()).ok_or(RULE_BOUNDS)?;
                     writer.func.extra.push(dest);
-                    writer.func.extra.push((target.args.len() + tags.clone().count()) as u32);
+                    let count = target.args.len().checked_add(tags.clone().count()).ok_or(RULE_BOUNDS)?;
+                    writer.func.extra.push(rule_int::<u32>(count)?);
                     if dest == NONE_U32 {
                         with alloc = alloc { blk_fixups.push((FixupSite::Extra(at), target.block.0)); }
                     }
                     for (i, arg) in target.args.iter().chain(tags).enumerate() {
-                        let mapped = values[arg.index()];
+                        let mapped = *values.get(arg.index()).ok_or(RULE_BOUNDS)?;
                         writer.func.extra.push(mapped);
                         if mapped == NONE_U32 {
                             with alloc = alloc { val_fixups.push((FixupSite::Extra(at + 2 + i), arg.0)); }
                         }
                     }
                 }
-                writer.push_raw(op, view.flags(inst), Ty::NONE, start as u32, 0, view.locs[inst]);
+                let _ = writer.push_raw(op, view.flags(inst), Ty::NONE, rule_int::<u32>(start)?, 0, *view.locs.get(inst).ok_or(RULE_BOUNDS)?);
                 continue;
             }
             let value = writer.copy_inst_remapped(
                 view, inst,
-                |v| values[v as usize], |b| blocks[b as usize],
+                |v| values.get(to_idx(v)).copied().unwrap_or(NONE_U32),
+                |b| blocks.get(to_idx(b)).copied().unwrap_or(NONE_U32),
                 |site, v| with alloc = alloc { val_fixups.push((site, v)); },
                 |site, b| with alloc = alloc { blk_fixups.push((site, b)); },
             );
-            values[inst] = value.0;
+            *values.get_mut(inst).ok_or(RULE_BOUNDS)? = value.0;
         }
     }
     for &(site, v) in val_fixups.as_slice() {
-        writer.patch(site, values[v as usize]);
+        writer.patch(site, *values.get(to_idx(v)).ok_or(RULE_BOUNDS)?)?;
     }
     for &(site, b) in blk_fixups.as_slice() {
-        writer.patch(site, blocks[b as usize]);
+        writer.patch(site, *blocks.get(to_idx(b)).ok_or(RULE_BOUNDS)?)?;
     }
     Ok(Some((writer.finish_verified("rules_tagphi")?, promoted)))
 }
@@ -847,10 +938,10 @@ impl ColoredBranchLayer {
 
     #[inline]
     fn facts_for_color(&self, block: u32) -> &[ColoredFact] {
-        let b = block as usize;
-        let start = self.block_start[b] as usize;
-        let end = self.block_start[b + 1] as usize;
-        &self.facts.as_slice()[start..end]
+        let b = to_idx(block);
+        let Some(&start) = self.block_start.get(b) else { return &[] };
+        let Some(&end) = self.block_start.get(b.saturating_add(1)) else { return &[] };
+        self.facts.get(to_idx(start)..to_idx(end)).unwrap_or(&[])
     }
 
     /// Visits every color scope active at `at_block` (walking up the dominator tree).
@@ -867,18 +958,18 @@ impl ColoredBranchLayer {
         let max_steps = self.color_parent.len().min(64);
         let mut cur = at_block;
         for _ in 0..max_steps {
-            if (cur as usize) >= self.color_parent.len() {
+            if to_idx(cur) >= self.color_parent.len() {
                 break;
             }
             if f(cur) {
                 return;
             }
-            let parent = self.color_parent[cur as usize];
+            let Some(&parent) = self.color_parent.get(to_idx(cur)) else { break };
             #[cfg(test)]
             if P::PLANT_LEAK_COLOR_ACROSS_BRANCHES && parent != NONE_U32 {
                 // Planted-bug control: erroneously visit sibling branch colors sharing `parent`!
                 for &sib in cfg.dom_children(parent).iter().take(64) {
-                    if sib != cur && (sib as usize) < self.color_parent.len() && f(sib) {
+                    if sib != cur && to_idx(sib) < self.color_parent.len() && f(sib) {
                         return;
                     }
                 }
@@ -900,19 +991,19 @@ impl ColoredBranchLayer {
         slots: &[SlotTagHistory],
         fact_cap: usize,
         alloc: Alloc<'_>,
-    ) -> Self {
+    ) -> Result<Self, RuleError> {
         let n_blocks = view.blocks();
-        let mut color_parent = with alloc = alloc { Vec::from_elem(NONE_U32, n_blocks) };
+        let mut color_parent = guard_vec(with alloc = alloc { Vec::from_elem(NONE_U32, n_blocks) }, alloc);
         for &b_u32 in &cfg.rpo {
-            if b_u32 != 0 && (b_u32 as usize) < n_blocks {
-                color_parent[b_u32 as usize] = cfg.idom(b_u32);
+            if b_u32 != 0 && to_idx(b_u32) < n_blocks {
+                *color_parent.get_mut(to_idx(b_u32)).ok_or(RULE_BOUNDS)? = cfg.idom(b_u32);
             }
         }
 
         let mut raw = guard_vec(Vec::<(u32, ColoredFact)>::new(), alloc);
         let mut target_hits = guard_vec(Vec::<u8>::new(), alloc);
         let push_raw = |raw: &mut Vec<(u32, ColoredFact)>, blk: u32, fact: ColoredFact| {
-            if raw.len() < fact_cap && (blk as usize) < n_blocks {
+            if raw.len() < fact_cap && to_idx(blk) < n_blocks {
                 with alloc = alloc {
                     raw.push((blk, fact));
                 }
@@ -933,8 +1024,8 @@ impl ColoredBranchLayer {
                 continue;
             }
             let term = range.end - 1;
-            match view.op(term) {
-                Op::Br => {
+            match rule_op(view.op(term)) {
+                RuleOp::Br => {
                     let mut o = view.operands(term);
                     let cond_v = o.value();
                     let then_b = o.target().block.0;
@@ -960,11 +1051,11 @@ impl ColoredBranchLayer {
                     }
                     let width = lhs_ty.bits(view.head.ptr_bits);
                     let wmask = width_mask(width);
-                    let cl = const_int(&view, lhs as usize).map(|(v, _)| v & wmask);
-                    let cr = const_int(&view, rhs as usize).map(|(v, _)| v & wmask);
+                    let cl = const_int(&view, to_idx(lhs)).map(|(v, _)| v & wmask);
+                    let cr = const_int(&view, to_idx(rhs)).map(|(v, _)| v & wmask);
 
                     for (target, eff_cond) in [(then_b, c), (else_b, IntCond::invert(c))] {
-                        if (target as usize) >= n_blocks || cfg.preds(target).len() != 1 {
+                        if to_idx(target) >= n_blocks || cfg.preds(target).len() != 1 {
                             continue;
                         }
                         push_raw(
@@ -1001,7 +1092,7 @@ impl ColoredBranchLayer {
                         }
                     }
                 }
-                Op::Switch => {
+                RuleOp::Switch => {
                     let mut o = view.operands(term);
                     let scrutinee = o.value();
                     let s_ty = view.ty(scrutinee);
@@ -1019,7 +1110,7 @@ impl ColoredBranchLayer {
                     }
                     let cases = o.cases(scrutinee);
                     for (_, to) in cases {
-                        let hits = &mut target_hits[to.block.index()];
+                        let hits = target_hits.get_mut(to.block.index()).ok_or(RULE_BOUNDS)?;
                         *hits = hits.saturating_add(1);
                     }
 
@@ -1027,7 +1118,7 @@ impl ColoredBranchLayer {
                         let tb = to.block.0;
                         if tb == default_blk
                             || cfg.preds(tb).len() != 1
-                            || target_hits[to.block.index()] != 1
+                            || target_hits.get(to.block.index()) != Some(&1)
                         {
                             continue;
                         }
@@ -1044,42 +1135,47 @@ impl ColoredBranchLayer {
                         );
                     }
                 }
-                other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-                 | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-                 | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext
-                 | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm
-                 | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Return | Op::AsmBr => {}
+                RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate
+                | RuleOp::Binary | RuleOp::Mul | RuleOp::Unary | RuleOp::Udiv
+                | RuleOp::SignedDivRem | RuleOp::Urem | RuleOp::And | RuleOp::OrShift
+                | RuleOp::Icmp | RuleOp::Convert | RuleOp::SlotLifetime | RuleOp::Load
+                | RuleOp::Store | RuleOp::StackAccess | RuleOp::Jump | RuleOp::Return => {}
             }
         }
 
         // Pack into flat CSR layout indexed by block color.
         let mut counts = guard_vec(with alloc = alloc { Vec::from_elem(0u32, n_blocks) }, alloc);
         for &(blk, _) in raw.as_slice() {
-            counts[blk as usize] += 1;
+            *counts.get_mut(to_idx(blk)).ok_or(RULE_BOUNDS)? += 1;
         }
-        let mut block_start = with alloc = alloc { Vec::from_elem(0u32, n_blocks + 1) };
+        let offsets = n_blocks.checked_add(1).ok_or(RULE_BOUNDS)?;
+        let mut block_start = guard_vec(with alloc = alloc { Vec::from_elem(0u32, offsets) }, alloc);
         let mut running = 0u32;
-        for b in 0..n_blocks {
-            block_start[b] = running;
-            running += counts[b];
+        for (start, &count) in block_start.iter_mut().zip(counts.iter()) {
+            *start = running;
+            running += count;
         }
-        block_start[n_blocks] = running;
+        *block_start.last_mut().ok_or(RULE_BOUNDS)? = running;
 
-        let mut write_pos = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks) }, alloc);
-        for b in 0..n_blocks {
+        let mut write_pos = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks.min(MAX_INITIAL_ROWS)) }, alloc);
+        for &start in block_start.iter().take(n_blocks) {
             with alloc = alloc {
-                write_pos.push(block_start[b]);
+                write_pos.push(start);
             }
         }
         let dummy = ColoredFact::EqVar { a: 0, b: 0 };
-        let mut facts = with alloc = alloc { Vec::from_elem(dummy, running as usize) };
+        let mut facts = guard_vec(with alloc = alloc { Vec::from_elem(dummy, to_idx(running)) }, alloc);
         for &(blk, fact) in raw.as_slice() {
-            let idx = write_pos[blk as usize] as usize;
-            write_pos[blk as usize] += 1;
-            facts[idx] = fact;
+            let pos = write_pos.get_mut(to_idx(blk)).ok_or(RULE_BOUNDS)?;
+            *facts.get_mut(to_idx(*pos)).ok_or(RULE_BOUNDS)? = fact;
+            *pos += 1;
         }
 
-        Self { facts, block_start, color_parent }
+        Ok(Self {
+            facts: facts.into_inner(),
+            block_start: block_start.into_inner(),
+            color_parent: color_parent.into_inner(),
+        })
     }
 
     fn slot_const_in_color<P: RulePlantPolicy>(
@@ -1125,11 +1221,11 @@ impl ColoredBranchLayer {
             return true;
         }
         let mut visited = [NONE_U32; 8];
-        visited[0] = a;
+        if let Some(first) = visited.first_mut() { *first = a; }
         let mut count = 1usize;
         let mut head = 0usize;
         while head < count && head < 4 {
-            let cur = visited[head];
+            let Some(&cur) = visited.get(head) else { return false };
             head += 1;
             let mut found = false;
             self.for_each_active_color::<P>(cfg, at_block, |col| {
@@ -1148,14 +1244,15 @@ impl ColoredBranchLayer {
                                 return true;
                             }
                             let mut seen = false;
-                            for &v in &visited[..count] {
+                            for &v in visited.iter().take(count) {
                                 if v == nv {
                                     seen = true;
                                     break;
                                 }
                             }
                             if !seen && count < visited.len() {
-                                visited[count] = nv;
+                                let Some(slot) = visited.get_mut(count) else { return false };
+                                *slot = nv;
                                 count += 1;
                             }
                         }
@@ -1282,14 +1379,13 @@ fn rel_implies<P: RulePlantPolicy>(
     q_rhs: u32,
 ) -> Option<bool> {
     // Normalize swapped direction.
-    let (fc, fl, fr) = if f_lhs == q_lhs && f_rhs == q_rhs {
-        (f_cond, f_lhs, f_rhs)
+    let fc = if f_lhs == q_lhs && f_rhs == q_rhs {
+        f_cond
     } else if f_lhs == q_rhs && f_rhs == q_lhs {
-        (IntCond::swap(f_cond), f_rhs, f_lhs)
+        IntCond::swap(f_cond)
     } else {
         return None;
     };
-    let _ = (fl, fr);
     if fc == q_cond {
         return Some(true);
     }
@@ -1414,7 +1510,7 @@ fn collect_relational_facts<P: RulePlantPolicy>(
 
         // Check if `lhs` is a header block parameter.
         let h_params = view.params(Block(h));
-        if !(lhs as usize >= h_params.start && (lhs as usize) < h_params.end) {
+        if !(to_idx(lhs) >= h_params.start && to_idx(lhs) < h_params.end) {
             continue;
         }
         let (body_b, eff_cond) = if matches!(cond, IntCond::Ult | IntCond::Slt)
@@ -1427,8 +1523,8 @@ fn collect_relational_facts<P: RulePlantPolicy>(
             continue;
         };
 
-        let iv_nonneg = facts_table.base_fact(lhs as usize).srange.lo >= 0;
-        let lim_nonneg = facts_table.base_fact(rhs as usize).srange.lo >= 0;
+        let iv_nonneg = facts_table.base_fact(to_idx(lhs)).srange.lo >= 0;
+        let lim_nonneg = facts_table.base_fact(to_idx(rhs)).srange.lo >= 0;
         if eff_cond == IntCond::Slt && iv_nonneg && lim_nonneg {
             push_rel_fact(
                 &mut out,
@@ -1488,9 +1584,9 @@ fn collect_relational_facts<P: RulePlantPolicy>(
                 break;
             }
             scan_budget -= 1;
-            let f = out[idx];
+            let Some(&f) = out.get(idx) else { break };
             let doms_term = if f.dom_block == h {
-                f.after_inst.is_none_or(|ai| ai < h_term)
+                f.after_inst.map_or(true, |ai| ai < h_term)
             } else {
                 cfg.strictly_dominates(f.dom_block, h)
             };
@@ -1583,8 +1679,8 @@ fn prove_icmp_at<P: RulePlantPolicy>(
             false,
         ));
     }
-    let fa = facts_table.base_fact(lhs as usize);
-    let fb = facts_table.base_fact(rhs as usize);
+    let fa = facts_table.base_fact(to_idx(lhs));
+    let fb = facts_table.base_fact(to_idx(rhs));
     if let Some(res) = eval_icmp_facts(cond, width, fa, fb) {
         return Some((res, false));
     }
@@ -1594,7 +1690,7 @@ fn prove_icmp_at<P: RulePlantPolicy>(
         }
         *rel_fuel -= 1;
         let doms = if f.dom_block == at_block {
-            f.after_inst.is_none_or(|ai| at_inst > ai)
+            f.after_inst.map_or(true, |ai| at_inst > ai)
         } else {
             cfg.strictly_dominates(f.dom_block, at_block)
         };
@@ -1606,7 +1702,7 @@ fn prove_icmp_at<P: RulePlantPolicy>(
     }
     if let Some(res) = colored.prove_icmp_in_color::<P>(
         cfg, at_block, cond, lhs, rhs, rel_fuel,
-    ).or_else(|| facts_table.eval_icmp(Block(at_block), cond, lhs as usize, rhs as usize)) {
+    ).or_else(|| facts_table.eval_icmp(Block(at_block), cond, to_idx(lhs), to_idx(rhs))) {
         return Some((res, true));
     }
     None
@@ -1630,6 +1726,7 @@ enum RewritePlan {
     BinaryWithConst { op: Op, lhs: u32, rhs_const: u128 },
     /// Replace with `op(old_lhs, old_rhs)` (e.g., De Morgan `~(~x & ~y) -> x | y`).
     Binary { op: Op, lhs: u32, rhs: u32 },
+    Powi { base: Value, exponent: i32 },
     RebasedMem { base: Value, offset: i32 },
     SliceCmp { nonzero: bool, constant_len: Option<u128> },
     SwitchLut(u8),
@@ -1645,6 +1742,7 @@ impl RewritePlan {
             Self::Keep | Self::SliceCmp { .. } | Self::SwitchLut(_) => view.each_value(inst, f),
             Self::Alias(v) | Self::BinaryWithConst { lhs: v, .. } => f(v),
             Self::ConstInt(_) => {}
+            Self::Powi { base, .. } => f(base.0),
             Self::Binary { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
@@ -1660,6 +1758,64 @@ impl RewritePlan {
     }
 }
 
+/// Callers check the (T, i32) -> T ABI and supply a resolved runtime or intrinsic name.
+/// Each bit above the first costs one square, each additional set bit one product.
+pub fn small_powi_exponent(name: &[u8], ty: Ty, bits: u32) -> Option<i32> {
+    if !(ty == Ty::F32 && matches!(name, b"__powisf2" | b"llvm.powi.f32.i32"))
+        && !(ty == Ty::F64 && matches!(name, b"__powidf2" | b"llvm.powi.f64.i32"))
+    {
+        return None;
+    }
+    let exponent = i32::from_ne_bytes(bits.to_ne_bytes());
+    let n = exponent.unsigned_abs();
+    (n <= 16 && (n == 0 || n.ilog2() + n.count_ones() - 1 <= 4)).then_some(exponent)
+}
+
+/// Square from the low bit up, as in compiler-rt. Reciprocate only the final
+/// product so rounding and overflow agree. Positive exponents never read `one`.
+pub fn expand_small_powi<V: Copy>(
+    exponent: i32,
+    x: V,
+    one: V,
+    mut binary: impl FnMut(Op, V, V) -> V,
+) -> V {
+    let mut n = exponent.unsigned_abs();
+    let mut power = x;
+    let mut product = None;
+    while n != 0 {
+        if n & 1 != 0 {
+            product = Some(match product {
+                None => power,
+                Some(acc) => binary(Op::Fmul, acc, power),
+            });
+        }
+        n >>= 1;
+        if n != 0 {
+            power = binary(Op::Fmul, power, power);
+        }
+    }
+    let result = product.unwrap_or(one);
+    if exponent < 0 { binary(Op::Fdiv, one, result) } else { result }
+}
+
+// Ordinary Call references only carry a place in the instance table. Never infer
+// the callee from the ABI alone. Named target intrinsics retain the exact name.
+fn powi_plan(view: View<'_>, inst: usize, plans: &[RewritePlan]) -> Option<RewritePlan> {
+    let mut operands = view.operands(inst);
+    let intrinsic = operands.intrinsic();
+    let args = operands.values();
+    let ty = view.ty(Value(u32::try_from(inst).ok()?));
+    let sig = view.sig(SigId(view.intrinsics.get(intrinsic.index())?.sig));
+    if sig.bits != 0 || Conv::from_byte(sig.conv) != Some(Conv::C)
+        || args.len() != 2 || view.ty(args.get(0)) != ty || view.ty(args.get(1)) != Ty::I32
+    {
+        return None;
+    }
+    let (bits, _) = resolve_const(view, args.get(1).0, plans)?;
+    let exponent = small_powi_exponent(view.intrinsic_name(intrinsic), ty, u32::try_from(bits & u128::from(u32::MAX)).ok()?)?;
+    Some(RewritePlan::Powi { base: args.get(0), exponent })
+}
+
 fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
     let adjusts_by_one = |value: Value, op| {
         if view.op(value.index()) != op {
@@ -1669,12 +1825,18 @@ fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
         o.value();
         const_int(&view, o.value().index()).is_some_and(|(c, _)| c == 1)
     };
-    adjusts_by_one(a, Op::PtrAdd) && adjusts_by_one(b, Op::PtrAdd) && adjusts_by_one(len, Op::Sub)
+    // The tail length is either len - 1 or its constant value, whether
+    // emitted directly by lower_slicecmp_fast_guards or folded later.
+    adjusts_by_one(a, Op::PtrAdd)
+        && adjusts_by_one(b, Op::PtrAdd)
+        && (matches!(view.op(len.index()), Op::Iconst | Op::IconstWide)
+            || adjusts_by_one(len, Op::Sub))
 }
 
 /// Ends the current block and starts its continuation with the memcmp result as a parameter.
 fn lower_slicecmp_fast_guards(
     writer: &mut FuncWriter<'_>,
+    ptr_ty: Ty,
     a: Value,
     b: Value,
     len: Value,
@@ -1683,50 +1845,49 @@ fn lower_slicecmp_fast_guards(
     nonzero: bool,
     kind: BlockKind,
     loc: u32,
-) -> Value {
-    let byte = Block(writer.func.block_starts.len() as u32);
-    let tail_check = Block(byte.0 + 1);
-    let tail_call = Block(byte.0 + 2);
-    let join = Block(byte.0 + 3);
-    let zero = writer.iconst(Ty::I32, 0, loc);
+) -> Result<Value, RuleError> {
+    let byte = Block(rule_int::<u32>(writer.func.block_starts.len())?);
+    let tail_check = Block(byte.0.checked_add(1).ok_or(RULE_BOUNDS)?);
+    let tail_call = Block(byte.0.checked_add(2).ok_or(RULE_BOUNDS)?);
+    let join = Block(byte.0.checked_add(3).ok_or(RULE_BOUNDS)?);
+    let zero = writer.iconst(Ty::I32, 0, loc)?;
     if nonzero {
-        writer.jump(byte, &[], loc);
+        let _ = writer.jump(byte, &[], loc);
     } else {
-        let len_zero = writer.iconst(len_ty, 0, loc);
-        let empty = writer.icmp(IntCond::Eq, len, len_zero, loc);
-        writer.br(Flags::NONE, empty, join, &[zero], byte, &[], loc);
+        let len_zero = writer.iconst(len_ty, 0, loc)?;
+        let empty = writer.icmp(IntCond::Eq, len, len_zero, loc)?;
+        let _ = writer.br(Flags::NONE, empty, join, &[zero], byte, &[], loc);
     }
 
-    writer.begin_block(kind);
+    let _ = writer.begin_block(kind);
     let first_a = writer.load(Ty::I8, Flags::NONE, a, 0, 0, loc);
     let first_b = writer.load(Ty::I8, Flags::NONE, b, 0, 0, loc);
     let wide_a = writer.unary(Op::Zext, Flags::NONE, Ty::I32, first_a, loc);
     let wide_b = writer.unary(Op::Zext, Flags::NONE, Ty::I32, first_b, loc);
     let diff = writer.binary(Op::Sub, Flags::NONE, Ty::I32, wide_a, wide_b, loc);
-    let mismatch = writer.icmp(IntCond::Ne, diff, zero, loc);
-    writer.br(Flags::NONE, mismatch, join, &[diff], tail_check, &[], loc);
+    let mismatch = writer.icmp(IntCond::Ne, diff, zero, loc)?;
+    let _ = writer.br(Flags::NONE, mismatch, join, &[diff], tail_check, &[], loc);
 
-    writer.begin_block(kind);
-    let one = writer.iconst(len_ty, 1, loc);
-    let single = writer.icmp(IntCond::Eq, len, one, loc);
-    writer.br(Flags::NONE, single, join, &[zero], tail_call, &[], loc);
+    let _ = writer.begin_block(kind);
+    let one = writer.iconst(len_ty, 1, loc)?;
+    let single = writer.icmp(IntCond::Eq, len, one, loc)?;
+    let _ = writer.br(Flags::NONE, single, join, &[zero], tail_call, &[], loc);
 
-    writer.begin_block(kind);
-    let ptr_ty = Ty::int(writer.ptr_bits()).expect("verified pointer width");
-    let step = writer.iconst(ptr_ty, 1, loc);
-    let a_tail = writer.ptr_add(Flags::NONE, a, step, loc);
-    let b_tail = writer.ptr_add(Flags::NONE, b, step, loc);
+    let _ = writer.begin_block(kind);
+    let step = writer.iconst(ptr_ty, 1, loc)?;
+    let a_tail = writer.ptr_add(Flags::NONE, a, step, loc)?;
+    let b_tail = writer.ptr_add(Flags::NONE, b, step, loc)?;
     let rem = match constant_len {
-        Some(c) => writer.iconst(len_ty, c - 1, loc),
+        Some(c) => writer.iconst(len_ty, c - 1, loc)?,
         None => writer.binary(Op::Sub, Flags::NONE, len_ty, len, one, loc),
     };
-    let operands = writer.func.extra.len() as u32;
+    let operands = rule_int::<u32>(writer.func.extra.len())?;
     writer.func.extra.extend_from_slice(&[a_tail.0, b_tail.0, rem.0]);
     let result = writer.push_raw(Op::Memcmp, Flags::NONE, Ty::I32, operands, 0, loc);
-    writer.jump(join, &[result], loc);
+    let _ = writer.jump(join, &[result], loc);
 
-    writer.begin_block(kind);
-    writer.param(Ty::I32, loc)
+    let _ = writer.begin_block(kind);
+    Ok(writer.param(Ty::I32, loc))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1772,7 +1933,7 @@ fn lut_outcome_values(
             if !matches!(width, 8 | 16 | 32 | 64) {
                 return None;
             }
-            (LutShape::Int(ty), LutEntry { reference: None, integer: integer as u64 })
+            (LutShape::Int(ty), LutEntry { reference: None, integer: u64::try_from(integer).ok()? })
         }
         2 => {
             let ptr = args.get(0);
@@ -1782,10 +1943,10 @@ fn lut_outcome_values(
             }
             let reference = view.operands(ptr.index()).reference().0;
             let (integer, width) = const_int(&view, len.index())?;
-            if width != view.head.ptr_bits || view.refs.get(reference as usize).is_none() {
+            if width != view.head.ptr_bits || view.refs.get(to_idx(reference)).is_none() {
                 return None;
             }
-            (LutShape::Str, LutEntry { reference: Some(reference), integer: integer as u64 })
+            (LutShape::Str, LutEntry { reference: Some(reference), integer: u64::try_from(integer).ok()? })
         }
         0 | 3.. => return None,
     };
@@ -1797,7 +1958,7 @@ fn lut_arm(view: View<'_>, edge: Target<'_>) -> Option<(LutOutcome, LutEntry)> {
         return lut_outcome_values(view, Some(edge.block), edge.args);
     }
     let range = view.block(edge.block);
-    let term = range.end - 1;
+    let term = range.clone().next_back()?;
     if range.len() > 3
         || !(range.start..term)
             .all(|at| matches!(view.op(at), Op::Iconst | Op::IconstWide | Op::DataAddr))
@@ -1805,17 +1966,16 @@ fn lut_arm(view: View<'_>, edge: Target<'_>) -> Option<(LutOutcome, LutEntry)> {
         return None;
     }
     let mut operands = view.operands(term);
-    match view.op(term) {
-        Op::Jump => {
+    match rule_op(view.op(term)) {
+        RuleOp::Jump => {
             let target = operands.target();
             lut_outcome_values(view, Some(target.block), target.args)
         }
-        Op::Return => lut_outcome_values(view, None, operands.values()),
-        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
-         | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Umin
-         | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
-         | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress
-         | Op::StackPointer | Op::Br | Op::Switch | Op::AsmBr => None,
+        RuleOp::Return => lut_outcome_values(view, None, operands.values()),
+        RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate | RuleOp::Binary
+        | RuleOp::Mul | RuleOp::Unary | RuleOp::Udiv | RuleOp::SignedDivRem | RuleOp::Urem
+        | RuleOp::And | RuleOp::OrShift | RuleOp::Icmp | RuleOp::Convert | RuleOp::SlotLifetime
+        | RuleOp::Load | RuleOp::Store | RuleOp::StackAccess | RuleOp::Br | RuleOp::Switch => None,
     }
 }
 
@@ -1843,13 +2003,13 @@ fn dense_switch_lut(view: View<'_>, inst: usize, live_out: &[bool]) -> Option<De
     if count < 3 || max - min >= 256 {
         return None;
     }
-    let span = (max - min + 1) as u32;
+    let span = u32::try_from(max - min + 1).ok()?;
     if count * 4 < span * 3 {
         return None;
     }
     let arm = |target: Target<'_>| {
         // A bypassed block cannot keep defining a value used along the new edge.
-        if target.args.is_empty() && live_out[target.block.index()] {
+        if target.args.is_empty() && *live_out.get(target.block.index())? {
             return None;
         }
         lut_arm(view, target)
@@ -1871,55 +2031,148 @@ fn dense_switch_lut(view: View<'_>, inst: usize, live_out: &[bool]) -> Option<De
     Some(DenseSwitch { min, span, outcome, fill })
 }
 
-fn emit_lut_data(
-    view: View<'_>,
-    cases: crate::op::Cases<'_>,
-    lut: DenseSwitch,
+// The guard proves idx < span <= 256, so even an i8 result index is lossless.
+fn lut_index(writer: &mut FuncWriter<'_>, idx: Value, ty: Ty, loc: u32) -> Result<Value, RuleError> {
+    let from = Ty(*writer.func.tys.get(idx.index()).ok_or(RULE_BOUNDS)?).bits(writer.ptr_bits());
+    Ok(match from.cmp(&ty.bits(writer.ptr_bits())) {
+        core::cmp::Ordering::Less => writer.unary(Op::Zext, Flags::NONE, ty, idx, loc),
+        core::cmp::Ordering::Greater => writer.unary(Op::Trunc, Flags::NONE, ty, idx, loc),
+        core::cmp::Ordering::Equal => idx,
+    })
+}
+
+fn emit_lut_address(
     writer: &mut FuncWriter<'_>,
-) -> (u32, u32, u32) {
-    let ptr_bytes = view.head.ptr_bits / 8;
-    let (elem_bytes, stride) = match lut.outcome.shape {
+    ptr_ty: Ty,
+    entries: &[LutEntry],
+    storage: LutShape,
+    idx: Value,
+    loc: u32,
+) -> Result<Value, RuleError> {
+    let ptr_bytes = writer.ptr_bits() / 8;
+    let (elem_bytes, stride) = match storage {
         LutShape::Int(ty) => {
-            let bytes = ty.bits(view.head.ptr_bits) / 8;
+            let bytes = ty.bits(writer.ptr_bits()) / 8;
             (bytes, bytes)
         }
         LutShape::Str => (ptr_bytes, 2 * ptr_bytes),
     };
-    let mut entries = [lut.fill; 256];
-    for (words, target) in cases {
-        entries[(lut_case_key(words) - lut.min) as usize] =
-            lut_arm(view, target).expect("matched LUT arm").1;
-    }
-    let bytes_first = writer.func.data_bytes.len() as u32;
-    let relocs_first = writer.func.data_relocs.len() as u32;
-    let positions_first = writer.func.data_positions.len() as u32;
-    for (i, entry) in entries[..lut.span as usize].iter().enumerate() {
+    let bytes_first = rule_int::<u32>(writer.func.data_bytes.len())?;
+    let relocs_first = rule_int::<u32>(writer.func.data_relocs.len())?;
+    let positions_first = rule_int::<u32>(writer.func.data_positions.len())?;
+    for (i, entry) in entries.iter().enumerate() {
         if let Some(target) = entry.reference {
             for _ in 0..ptr_bytes {
                 writer.func.data_bytes.push(0);
             }
-            writer.func.data_relocs.push(DataRelocRec { addend: 0, offset: i as u32 * stride, target });
+            writer.func.data_relocs.push(DataRelocRec { addend: 0, offset: rule_int::<u32>(i)? * stride, target });
         }
-        writer.func.data_bytes.extend_from_slice(&entry.integer.to_le_bytes()[..elem_bytes as usize]);
+        let bytes = entry.integer.to_le_bytes();
+        writer.func.data_bytes.extend_from_slice(bytes.get(..to_idx(elem_bytes)).ok_or(RULE_BOUNDS)?);
     }
-    let data = writer.func.datas.len() as u32;
-    let relocs_len = writer.func.data_relocs.len() as u32 - relocs_first;
+    let data = rule_int::<u32>(writer.func.datas.len())?;
+    let relocs_len = rule_int::<u32>(writer.func.data_relocs.len())? - relocs_first;
     writer.func.datas.push(DataRec {
         bytes_first,
-        bytes_len: lut.span * stride,
+        bytes_len: rule_int::<u32>(entries.len())? * stride,
         relocs_first,
         relocs_len,
         align: elem_bytes.trailing_zeros(),
         positions_first,
         positions_len: 0,
     });
-    let reference = writer.func.refs.len() as u32;
-    writer.func.refs.push(RefRec { place: data, kind: RefKind::Data as u32 });
-    (reference, stride, ptr_bytes)
+    let reference = rule_int::<u32>(writer.func.refs.len())?;
+
+    writer.func.refs.push(RefRec { place: data, kind: RefKind::Data.to_word() });
+    let idx = lut_index(writer, idx, ptr_ty, loc)?;
+    let offset = if stride == 1 {
+        idx
+    } else {
+        let shift = writer.iconst(ptr_ty, u128::from(stride.trailing_zeros()), loc)?;
+        writer.binary(Op::Shl, Flags::NONE, ptr_ty, idx, shift, loc)
+    };
+    let base = writer.push_raw(Op::DataAddr, Flags::NONE, Ty::PTR, reference, 0, loc);
+    writer.ptr_add(Flags::NONE, base, offset, loc)
+}
+
+fn emit_lut_integer(
+    writer: &mut FuncWriter<'_>,
+    ptr_ty: Ty,
+    entries: &[LutEntry],
+    ty: Ty,
+    idx: Value,
+    loc: u32,
+) -> Result<Value, RuleError> {
+    let bits = ty.bits(writer.ptr_bits());
+    // Constant first differences modulo 2^bits prove the formula across both
+    // signed and unsigned wrap, including any holes filled by the default arm.
+    let delta = |pair: &[LutEntry]| {
+        let [a, b] = pair else { return None };
+        Some(sign_extend(u128::from(b.integer.wrapping_sub(a.integer)), bits))
+    };
+    let first = entries.first().ok_or(RULE_BOUNDS)?.integer;
+    let step = entries.get(..2).and_then(delta).ok_or(RULE_BOUNDS)?;
+    if matches!(step, 1 | -1 | 2 | -2 | 4 | 8)
+        && entries.windows(2).all(|pair| delta(pair) == Some(step))
+    {
+        let idx = lut_index(writer, idx, ty, loc)?;
+        // Negating a power of two preserves its trailing zero count.
+        let shift = step.trailing_zeros();
+        let scaled = if shift == 0 {
+            idx
+        } else {
+            let shift = writer.iconst(ty, u128::from(shift), loc)?;
+            writer.binary(Op::Shl, Flags::NONE, ty, idx, shift, loc)
+        };
+        if step > 0 && first == 0 {
+            return Ok(scaled);
+        }
+        let base = writer.iconst(ty, u128::from(first), loc)?;
+        let op = if step < 0 { Op::Sub } else { Op::Add };
+        return Ok(writer.binary(op, Flags::NONE, ty, base, scaled, loc));
+    }
+
+    // A single extension must reconstruct every arm. Test unsigned first
+    // at each width so a signed byte still wins over an unsigned halfword.
+    let mut max_unsigned = 0u128;
+    let mut min_signed = 0i128;
+    let mut max_signed = 0i128;
+    for entry in entries {
+        let value = u128::from(entry.integer);
+        let signed = sign_extend(value, bits);
+        max_unsigned = max_unsigned.max(value);
+        min_signed = min_signed.min(signed);
+        max_signed = max_signed.max(signed);
+    }
+    let mut storage = ty;
+    let mut extension = None;
+    for narrow in [Ty::I8, Ty::I16, Ty::I32] {
+        let width = narrow.bits(writer.ptr_bits());
+        if width >= bits {
+            break;
+        }
+        let limit = 1i128 << (width - 1);
+        if max_unsigned <= width_mask(width) {
+            extension = Some(Op::Zext);
+        } else if min_signed >= -limit && max_signed < limit {
+            extension = Some(Op::Sext);
+        } else {
+            continue;
+        }
+        storage = narrow;
+        break;
+    }
+    let addr = emit_lut_address(writer, ptr_ty, entries, LutShape::Int(storage), idx, loc)?;
+    let value = writer.load(storage, Flags::NONE, addr, 0, 0, loc);
+    Ok(match extension {
+        Some(op) => writer.unary(op, Flags::NONE, ty, value, loc),
+        None => value,
+    })
 }
 
 fn lower_dense_switch_luts(
     view: View<'_>,
+    ptr_ty: Ty,
     inst: usize,
     lut: DenseSwitch,
     writer: &mut FuncWriter<'_>,
@@ -1932,29 +2185,27 @@ fn lower_dense_switch_luts(
     let mut o = view.operands(inst);
     let scrutinee = o.value();
     let default = o.target();
-    let (reference, stride, ptr_bytes) = emit_lut_data(view, o.cases(scrutinee), lut, writer);
-    let loc = view.locs[inst];
+    let loc = *view.locs.get(inst).ok_or(RULE_BOUNDS)?;
     let ty = view.ty(scrutinee);
     let bits = ty.bits(view.head.ptr_bits);
-    let ptr_ty = Ty::int(view.head.ptr_bits).expect("verified pointer width");
-    let min = writer.iconst(ty, lut.min, loc);
+    let min = writer.iconst(ty, lut.min, loc)?;
     let idx = writer.binary(Op::Sub, Flags::NONE, ty, map_value(scrutinee)?, min, loc);
-    let table = Block(writer.func.block_starts.len() as u32);
+    let table = Block(rule_int::<u32>(writer.func.block_starts.len())?);
     if u128::from(lut.span) > width_mask(bits) {
         // The entire scrutinee domain is in the table, so its span needs no encoding.
-        writer.jump(table, &[], loc);
+        let _ = writer.jump(table, &[], loc);
     } else {
-        let span = writer.iconst(ty, u128::from(lut.span), loc);
-        let in_bounds = writer.icmp(IntCond::Ult, idx, span, loc);
+        let span = writer.iconst(ty, u128::from(lut.span), loc)?;
+        let in_bounds = writer.icmp(IntCond::Ult, idx, span, loc)?;
         let mut args = guard_vec(
-            with alloc = alloc { Vec::with_capacity(default.args.len()) },
+            with alloc = alloc { Vec::with_capacity(default.args.len().min(MAX_INITIAL_ROWS)) },
             alloc,
         );
         for arg in default.args.iter() {
             let value = map_value(arg)?;
             with alloc = alloc { args.push(value); }
         }
-        let mapped = block_map[default.block.index()];
+        let mapped = *block_map.get(default.block.index()).ok_or(RULE_BOUNDS)?;
         let (_, site) = writer.br(
             Flags::NONE, in_bounds, table, &[], Block(mapped), args.as_slice(), loc,
         );
@@ -1963,30 +2214,36 @@ fn lower_dense_switch_luts(
         }
     }
 
-    writer.begin_block(kind);
-    let idx = match bits.cmp(&view.head.ptr_bits) {
-        core::cmp::Ordering::Less => writer.unary(Op::Zext, Flags::NONE, ptr_ty, idx, loc),
-        core::cmp::Ordering::Greater => writer.unary(Op::Trunc, Flags::NONE, ptr_ty, idx, loc),
-        core::cmp::Ordering::Equal => idx,
-    };
-    let shift = writer.iconst(ptr_ty, u128::from(stride.trailing_zeros()), loc);
-    let offset = writer.binary(Op::Shl, Flags::NONE, ptr_ty, idx, shift, loc);
-    let base = writer.push_raw(Op::DataAddr, Flags::NONE, Ty::PTR, reference, 0, loc);
-    let addr = writer.ptr_add(Flags::NONE, base, offset, loc);
+    let _ = writer.begin_block(kind);
+    let mut table_entries = [lut.fill; 256];
+    let entries = table_entries.get_mut(..to_idx(lut.span))
+        .filter(|entries| entries.len() >= 2)
+        .ok_or(RuleError::Malformed { pass: "rules", detail: "invalid switch LUT span" })?;
+    for (words, target) in o.cases(scrutinee) {
+        let entry = lut_case_key(words).checked_sub(lut.min)
+            .filter(|&offset| offset < u128::from(lut.span))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| entries.get_mut(offset))
+            .ok_or(RuleError::Malformed { pass: "rules", detail: "switch case outside LUT" })?;
+        *entry = lut_arm(view, target)
+            .ok_or(RuleError::Malformed { pass: "rules", detail: "invalid switch LUT arm" })?.1;
+    }
     let (values, len) = match lut.outcome.shape {
         LutShape::Int(elem_ty) => {
-            let value = writer.load(elem_ty, Flags::NONE, addr, 0, 0, loc);
+            let value = emit_lut_integer(writer, ptr_ty, entries, elem_ty, idx, loc)?;
             ([value, value], 1)
         }
         LutShape::Str => {
+            let ptr_bytes = view.head.ptr_bits / 8;
+            let addr = emit_lut_address(writer, ptr_ty, entries, LutShape::Str, idx, loc)?;
             let ptr = writer.load(Ty::PTR, Flags::NONE, addr, 0, 0, loc);
-            let len = writer.load(ptr_ty, Flags::NONE, addr, ptr_bytes as i32, 0, loc);
+            let len = writer.load(ptr_ty, Flags::NONE, addr, rule_int::<i32>(ptr_bytes)?, 0, loc);
             ([ptr, len], 2)
         }
     };
-    let values = &values[..len];
+    let values = values.get(..len).ok_or(RULE_BOUNDS)?;
     if let Some(target) = lut.outcome.target {
-        let mapped = block_map[target.index()];
+        let mapped = *block_map.get(target.index()).ok_or(RULE_BOUNDS)?;
         let site = writer.jump(Block(mapped), values, loc);
         if mapped == NONE_U32 {
             with alloc = alloc { blk_fixups.push((FixupSite::Extra(site), target.0)); }
@@ -2035,14 +2292,14 @@ impl<P: RulePlantPolicy> rule_data::RuleMatchEnv for EgraphRuleEnv<'_, '_, '_, P
     }
 
     fn is_nonzero(&self, v: u32) -> (bool, bool) {
-        let rv = resolve_alias(v, self.plans) as usize;
+        let rv = to_idx(resolve_alias(v, self.plans));
         let known = self.facts.base_fact(rv).is_nonzero();
         let local = !known && self.facts.is_nonzero(Block(self.block), rv);
         (known || local, local)
     }
 
     fn is_nonnegative(&self, v: u32) -> (bool, bool) {
-        let rv = resolve_alias(v, self.plans) as usize;
+        let rv = to_idx(resolve_alias(v, self.plans));
         let known = self.facts.base_fact(rv).srange.lo >= 0;
         let local = !known && self.facts.fact_at(Block(self.block), rv).srange.lo >= 0;
         (known || local, local)
@@ -2050,11 +2307,11 @@ impl<P: RulePlantPolicy> rule_data::RuleMatchEnv for EgraphRuleEnv<'_, '_, '_, P
 
     fn inspect_binconst(&self, v: u32) -> Option<(Op, u32, u128)> {
         let rv = resolve_alias(v, self.plans);
-        match self.plans[rv as usize] {
+        match *self.plans.get(to_idx(rv))? {
             RewritePlan::BinaryWithConst { op, lhs, rhs_const } => Some((op, lhs, rhs_const)),
             RewritePlan::Keep | RewritePlan::Alias(_) | RewritePlan::ConstInt(_)
             | RewritePlan::Binary { .. } | RewritePlan::RebasedMem { .. } | RewritePlan::SliceCmp { .. }
-            | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => None,
+            | RewritePlan::Powi { .. } | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => None,
         }
     }
 }
@@ -2072,7 +2329,7 @@ impl<P: RulePlantPolicy> verified_rules::VerifiedRuleEnv for EgraphRuleEnv<'_, '
                 continue;
             }
             let dom_ok = if f.dom_block == self.block {
-                f.after_inst.is_none_or(|ai| self.inst > ai)
+                f.after_inst.map_or(true, |ai| self.inst > ai)
             } else {
                 self.cfg.dominates(f.dom_block, self.block)
             };
@@ -2092,7 +2349,7 @@ impl<P: RulePlantPolicy> verified_rules::VerifiedRuleEnv for EgraphRuleEnv<'_, '
 /// Resolves an operand through existing `Alias` chains in `plans`.
 fn resolve_alias(mut v: u32, plans: &[RewritePlan]) -> u32 {
     for _ in 0..8 {
-        let RewritePlan::Alias(next) = plans[v as usize] else { break };
+        let Some(&RewritePlan::Alias(next)) = plans.get(to_idx(v)) else { break };
         if next == v { break; }
         v = next;
     }
@@ -2102,13 +2359,57 @@ fn resolve_alias(mut v: u32, plans: &[RewritePlan]) -> u32 {
 /// Returns a constant value for `v` if `v` is an `Iconst`/`IconstWide` or planned `ConstInt`.
 fn resolve_const(view: View<'_>, v: u32, plans: &[RewritePlan]) -> Option<(u128, u32)> {
     let rv = resolve_alias(v, plans);
-    if let RewritePlan::ConstInt(c) = plans[rv as usize] {
+    if let RewritePlan::ConstInt(c) = *plans.get(to_idx(rv))? {
         let ty = view.ty(Value(rv));
         if ty.is_scalar() && ty.is_int() {
             return Some((c, ty.bits(view.head.ptr_bits)));
         }
     }
-    const_int(&view, rv as usize)
+    const_int(&view, to_idx(rv))
+}
+
+/// Return an existing value agreeing on all demanded bits, or None for zero.
+/// Follow at most one operand per level, using only global per-value facts.
+/// The replacement is local to this consumer, even if the pack has other uses.
+fn demanded_value(
+    view: View<'_>,
+    facts: &ValueInfo<'_>,
+    value: Value,
+    want: u128,
+    depth: u8,
+) -> Option<Value> {
+    let possible = |v: Value| !facts.base_fact(v.index()).bits.zeros;
+    if possible(value) & want == 0 {
+        return None;
+    }
+    let op = view.op(value.index());
+    if depth == 0 || !matches!(op, Op::Or | Op::Xor | Op::And | Op::Add) {
+        return Some(value);
+    }
+    let mut args = view.operands(value.index());
+    let (x, y) = (args.value(), args.value());
+    if op == Op::And {
+        for (child, mask) in [(x, y), (y, x)] {
+            if let Some((bits, _)) = const_int(&view, mask.index()) {
+                let sub = want & bits;
+                let replacement = demanded_value(view, facts, child, sub, depth - 1)?;
+                // Removing the mask must not reintroduce a demanded one.
+                if possible(replacement) & (want & !bits) == 0 {
+                    return Some(replacement);
+                }
+                break;
+            }
+        }
+    } else if op != Op::Add || possible(x) & possible(y) == 0 {
+        // Disjoint addends cannot carry, so their sum is also a bitwise OR.
+        if possible(x) & want == 0 {
+            return demanded_value(view, facts, y, want, depth - 1);
+        }
+        if possible(y) & want == 0 {
+            return demanded_value(view, facts, x, want, depth - 1);
+        }
+    }
+    Some(value)
 }
 
 /// Extracts `(inner_var, const_operand)` if `inst` is a `BinaryWithConst` or `op(x, const)`.
@@ -2119,16 +2420,16 @@ fn match_binary_const(
     plans: &[RewritePlan],
 ) -> Option<(u32, u128)> {
     let rv = resolve_alias(v, plans);
-    if let RewritePlan::BinaryWithConst { op, lhs, rhs_const } = plans[rv as usize] {
+    if let RewritePlan::BinaryWithConst { op, lhs, rhs_const } = *plans.get(to_idx(rv))? {
         if op == expected_op {
             return Some((resolve_alias(lhs, plans), rhs_const));
         }
         return None;
     }
-    if view.op(rv as usize) != expected_op {
+    if view.op(to_idx(rv)) != expected_op {
         return None;
     }
-    let mut o = view.operands(rv as usize);
+    let mut o = view.operands(to_idx(rv));
     let a = resolve_alias(o.value().0, plans);
     let b = resolve_alias(o.value().0, plans);
     if let Some((cb, _)) = resolve_const(view, b, plans) {
@@ -2151,8 +2452,8 @@ const MAX_BAG_STATES: usize = 1 << MAX_BAG_SIZE;
 const MAX_SEP_STATES: usize = 1 << MAX_EXTRACTION_TREEWIDTH;
 const MAX_COMP_CLASSES: usize = 48;
 const MAX_BLOCK_CLASSES: usize = 128;
-const _: () = assert!(MAX_COMP_CLASSES <= u64::BITS as usize);
-const _: () = assert!(MAX_BLOCK_CLASSES <= u128::BITS as usize);
+const _: () = assert!(MAX_COMP_CLASSES <= core::mem::size_of::<u64>() * 8);
+const _: () = assert!(MAX_BLOCK_CLASSES <= core::mem::size_of::<u128>() * 8);
 const MAX_ALTS_PER_CLASS: usize = 4;
 const INF_COST: u32 = u32::MAX / 4;
 const NONE_U16: u16 = u16::MAX;
@@ -2237,14 +2538,14 @@ impl DpEClass {
     }
 
     fn push_alt(&mut self, alt: DpNodeAlt) {
-        let cnt = self.alt_count as usize;
-        for existing in &self.alts[..cnt] {
+        let cnt = usize::from(self.alt_count);
+        for existing in self.alts.iter().take(cnt) {
             if *existing == alt {
                 return;
             }
         }
-        if cnt < MAX_ALTS_PER_CLASS {
-            self.alts[cnt] = alt;
+        if let Some(slot) = self.alts.get_mut(cnt) {
+            *slot = alt;
             self.alt_count += 1;
         }
     }
@@ -2253,13 +2554,13 @@ impl DpEClass {
 /// CPU latency/size cost of a pure scalar integer binary op for global DAG extraction.
 #[inline]
 const fn op_dag_cost(op: Op) -> u32 {
-    match op {
-        Op::Mul => 3,
-        Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => 12,
-        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Neg | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl
-         | Op::Lshr | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select
-         | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm
-         | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::AsmBr => 2,
+    match rule_op(op) {
+        RuleOp::Mul => 3,
+        RuleOp::Udiv | RuleOp::SignedDivRem | RuleOp::Urem => 12,
+        RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate | RuleOp::Binary
+        | RuleOp::Unary | RuleOp::And | RuleOp::OrShift | RuleOp::Icmp | RuleOp::Convert
+        | RuleOp::SlotLifetime | RuleOp::Load | RuleOp::Store | RuleOp::StackAccess | RuleOp::Jump
+        | RuleOp::Br | RuleOp::Switch | RuleOp::Return => 2,
     }
 }
 
@@ -2333,9 +2634,9 @@ fn find_class_with_alt(classes: &[DpEClass], ty: Ty, target_alt: DpNodeAlt) -> O
         if cls.ty != ty {
             continue;
         }
-        for &alt in &cls.alts[..cls.alt_count as usize] {
+        for &alt in cls.alts.iter().take(usize::from(cls.alt_count)) {
             if alt == target_alt {
-                return Some(idx as u16);
+                return Some(u16::try_from(idx).ok()?);
             }
         }
     }
@@ -2350,26 +2651,30 @@ fn class_can_reach(classes: &[DpEClass], start: u16, target: u16) -> bool {
     let mut visited = [false; MAX_BLOCK_CLASSES];
     let mut stack = [0u16; MAX_BLOCK_CLASSES];
     let mut sp = 0usize;
-    if (start as usize) >= MAX_BLOCK_CLASSES {
+    if usize::from(start) >= MAX_BLOCK_CLASSES {
         return true;
     }
-    visited[start as usize] = true;
-    stack[sp] = start;
+    let Some(mark) = visited.get_mut(usize::from(start)) else { return true };
+    *mark = true;
+    let Some(slot) = stack.get_mut(sp) else { return true };
+    *slot = start;
     sp += 1;
     while sp > 0 {
         sp -= 1;
-        let cur = stack[sp] as usize;
-        let cls = &classes[cur];
-        for &alt in &cls.alts[..cls.alt_count as usize] {
+        let Some(&cur) = stack.get(sp) else { return true };
+        let Some(cls) = classes.get(usize::from(cur)) else { return true };
+        for &alt in cls.alts.iter().take(usize::from(cls.alt_count)) {
             let (c0, c1) = alt.child_classes();
             for ch in [c0, c1].into_iter().flatten() {
                 if ch == target {
                     return true;
                 }
-                if (ch as usize) < MAX_BLOCK_CLASSES && !visited[ch as usize] {
-                    visited[ch as usize] = true;
+                let Some(mark) = visited.get_mut(usize::from(ch)) else { return true };
+                if !*mark {
+                    *mark = true;
                     if sp < MAX_BLOCK_CLASSES {
-                        stack[sp] = ch;
+                        let Some(slot) = stack.get_mut(sp) else { return true };
+                        *slot = ch;
                         sp += 1;
                     }
                 }
@@ -2393,7 +2698,7 @@ fn intern_helper_class(
     if classes.len() >= MAX_BLOCK_CLASSES {
         return None;
     }
-    let id = classes.len() as u16;
+    let id = u16::try_from(classes.len()).ok()?;
     let mut cls = DpEClass::new(ty, loc, NONE_U32, alt);
     // Unify `Shl(x, 1)` and `Add(x, x)` ONLY for width > 1 (for `i1`, LIR masks shift count
     // `1 & 0 == 0` so `shl i1 x, 1 == x`, whereas `add i1 x, x == 0`).
@@ -2431,22 +2736,22 @@ fn solve_component_tree_greedy(
     let mut pending = [0u64; MAX_COMP_CLASSES];
     let mut ready = 0u64;
     for (li, &id) in comp.iter().enumerate() {
-        let cls = &classes[id as usize];
-        for alt in &cls.alts[..cls.alt_count as usize] {
+        let cls = classes.get(usize::from(id)).ok_or(RULE_BOUNDS)?;
+        for alt in cls.alts.iter().take(usize::from(cls.alt_count)) {
             let (a, b) = alt.child_classes();
             for ch in [a, b].into_iter().flatten() {
-                let child = global_to_local[ch as usize] as usize;
+                let child = usize::from(*global_to_local.get(usize::from(ch)).ok_or(RULE_BOUNDS)?);
                 if child >= n {
                     return Err(RuleError::Malformed {
                         pass: "rules",
                         detail: "extraction edge outside its component",
                     });
                 }
-                pending[li] |= 1u64 << child;
-                parents[child] |= 1u64 << li;
+                *pending.get_mut(li).ok_or(RULE_BOUNDS)? |= 1u64 << child;
+                *parents.get_mut(child).ok_or(RULE_BOUNDS)? |= 1u64 << li;
             }
         }
-        if pending[li] == 0 {
+        if *pending.get(li).ok_or(RULE_BOUNDS)? == 0 {
             ready |= 1u64 << li;
         }
     }
@@ -2457,31 +2762,31 @@ fn solve_component_tree_greedy(
                 detail: "cycle in extraction alternatives",
             });
         }
-        let li = ready.trailing_zeros() as usize;
+        let li = to_idx(ready.trailing_zeros());
         ready &= ready - 1;
-        let cls = &classes[comp[li] as usize];
-        for ai in 0..cls.alt_count as usize {
-            let alt = cls.alts[ai];
+        let cls = classes.get(usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?;
+        for ai in 0..usize::from(cls.alt_count) {
+            let alt = *cls.alts.get(ai).ok_or(RULE_BOUNDS)?;
             let mut cost = u64::from(alt.node_cost());
             let (a, b) = alt.child_classes();
             for ch in [a, b].into_iter().flatten() {
-                let child = global_to_local[ch as usize] as usize;
-                cost = cost.checked_add(tree_cost[child]).ok_or(RuleError::Malformed {
+                let child = usize::from(*global_to_local.get(usize::from(ch)).ok_or(RULE_BOUNDS)?);
+                cost = cost.checked_add(*tree_cost.get(child).ok_or(RULE_BOUNDS)?).ok_or(RuleError::Malformed {
                     pass: "rules",
                     detail: "extraction tree cost overflow",
                 })?;
             }
-            if cost < tree_cost[li] {
-                tree_cost[li] = cost;
-                chosen_alt[li] = ai as u8;
+            if cost < *tree_cost.get(li).ok_or(RULE_BOUNDS)? {
+                *tree_cost.get_mut(li).ok_or(RULE_BOUNDS)? = cost;
+                *chosen_alt.get_mut(li).ok_or(RULE_BOUNDS)? = rule_int::<u8>(ai)?;
             }
         }
-        let mut users = parents[li];
+        let mut users = *parents.get(li).ok_or(RULE_BOUNDS)?;
         while users != 0 {
-            let parent = users.trailing_zeros() as usize;
+            let parent = to_idx(users.trailing_zeros());
             users &= users - 1;
-            pending[parent] &= !(1u64 << li);
-            if pending[parent] == 0 {
+            *pending.get_mut(parent).ok_or(RULE_BOUNDS)? &= !(1u64 << li);
+            if *pending.get(parent).ok_or(RULE_BOUNDS)? == 0 {
                 ready |= 1u64 << parent;
             }
         }
@@ -2492,23 +2797,23 @@ fn solve_component_tree_greedy(
     let mut stack = [0usize; MAX_COMP_CLASSES];
     let mut sp = 0usize;
     for li in 0..n {
-        if classes[comp[li] as usize].is_root && !selected[li] {
-            selected[li] = true;
-            stack[sp] = li;
+        if classes.get(usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?.is_root && !*selected.get(li).ok_or(RULE_BOUNDS)? {
+            *selected.get_mut(li).ok_or(RULE_BOUNDS)? = true;
+            *stack.get_mut(sp).ok_or(RULE_BOUNDS)? = li;
             sp += 1;
         }
     }
     while sp > 0 {
         sp -= 1;
-        let li = stack[sp];
-        let cls = &classes[comp[li] as usize];
-        let alt = cls.alts[chosen_alt[li] as usize];
+        let li = *stack.get(sp).ok_or(RULE_BOUNDS)?;
+        let cls = classes.get(usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?;
+        let alt = *cls.alts.get(usize::from(*chosen_alt.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?;
         let (c0, c1) = alt.child_classes();
         for ch in [c0, c1].into_iter().flatten() {
-            let lch = global_to_local[ch as usize] as usize;
-            if lch < n && !selected[lch] {
-                selected[lch] = true;
-                stack[sp] = lch;
+            let lch = usize::from(*global_to_local.get(usize::from(ch)).ok_or(RULE_BOUNDS)?);
+            if lch < n && !*selected.get(lch).ok_or(RULE_BOUNDS)? {
+                *selected.get_mut(lch).ok_or(RULE_BOUNDS)? = true;
+                *stack.get_mut(sp).ok_or(RULE_BOUNDS)? = lch;
                 sp += 1;
             }
         }
@@ -2516,9 +2821,9 @@ fn solve_component_tree_greedy(
 
     let mut dag_cost = 0u32;
     for li in 0..n {
-        if selected[li] {
-            let cls = &classes[comp[li] as usize];
-            dag_cost = dag_cost.checked_add(cls.alts[chosen_alt[li] as usize].node_cost())
+        if *selected.get(li).ok_or(RULE_BOUNDS)? {
+            let cls = classes.get(usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?;
+            dag_cost = dag_cost.checked_add(cls.alts.get(usize::from(*chosen_alt.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?.node_cost())
                 .ok_or(RuleError::Malformed {
                     pass: "rules",
                     detail: "extraction DAG cost overflow",
@@ -2552,38 +2857,39 @@ fn solve_component_treewidth_dp(
     let mut adj = [0u64; MAX_COMP_CLASSES];
     let mut clique_of = [0u64; MAX_COMP_CLASSES];
     for li in 0..n {
-        let cls = &classes[comp[li] as usize];
+        let cls = classes.get(usize::from(*comp.get(li)?))?;
         let mut mask = 1u64 << li;
-        for ai in 0..cls.alt_count as usize {
-            let (c0, c1) = cls.alts[ai].child_classes();
+        for ai in 0..usize::from(cls.alt_count) {
+            let (c0, c1) = cls.alts.get(ai)?.child_classes();
             for ch in [c0, c1].into_iter().flatten() {
-                let lch = global_to_local[ch as usize];
-                if lch == NONE_U8 || (lch as usize) >= n {
+                let lch = *global_to_local.get(usize::from(ch))?;
+                if lch == NONE_U8 || usize::from(lch) >= n {
                     return None;
                 }
                 mask |= 1u64 << lch;
             }
         }
-        if (mask.count_ones() as usize) > MAX_BAG_SIZE {
+        if to_idx(mask.count_ones()) > MAX_BAG_SIZE {
             return None;
         }
-        clique_of[li] = mask;
+        *clique_of.get_mut(li)? = mask;
         let mut rem = mask;
         while rem != 0 {
-            let u = rem.trailing_zeros() as usize;
+            let u = to_idx(rem.trailing_zeros());
             rem &= rem - 1;
-            adj[u] |= mask & !(1u64 << u);
+            *adj.get_mut(u)? |= mask & !(1u64 << u);
         }
     }
 
     // 2. Min-Degree elimination with hard width cap `MAX_EXTRACTION_TREEWIDTH` (`6`).
     // Keep only eligible degrees. Removing a vertex or filling its clique
     // affects only its neighbors. Low bits break ties by original local ID.
+    const { assert!(MAX_BAG_SIZE <= 64); }
     let mut by_degree = [0u64; MAX_BAG_SIZE];
-    for (v, &edges) in adj[..n].iter().enumerate() {
-        let degree = edges.count_ones() as usize;
+    for (v, &edges) in adj.iter().take(n).enumerate() {
+        let degree = to_idx(edges.count_ones());
         if degree <= MAX_EXTRACTION_TREEWIDTH {
-            by_degree[degree] |= 1u64 << v;
+            *by_degree.get_mut(degree)? |= 1u64 << v;
         }
     }
     let mut bag_verts = [[0u8; MAX_BAG_SIZE]; MAX_COMP_CLASSES];
@@ -2593,35 +2899,35 @@ fn solve_component_treewidth_dp(
 
     for step in 0..n {
         let bucket = by_degree.iter_mut().find(|bits| **bits != 0)?;
-        let v = bucket.trailing_zeros() as usize;
+        let v = to_idx(bucket.trailing_zeros());
         *bucket &= *bucket - 1;
-        let nbrs = adj[v];
-        elim_step[v] = step as u8;
-        bag_verts[step][0] = v as u8;
+        let nbrs = *adj.get(v)?;
+        *elim_step.get_mut(v)? = u8::try_from(step).ok()?;
+        *bag_verts.get_mut(step)?.get_mut(0)? = u8::try_from(v).ok()?;
         let mut len = 1usize;
         let mut rem = nbrs;
         while rem != 0 {
-            let u = rem.trailing_zeros() as usize;
+            let u = to_idx(rem.trailing_zeros());
             rem &= rem - 1;
-            bag_verts[step][len] = u as u8;
+            *bag_verts.get_mut(step)?.get_mut(len)? = u8::try_from(u).ok()?;
             len += 1;
         }
-        bag_len[step] = len as u8;
-        bag_mask[step] = (1u64 << v) | nbrs;
+        *bag_len.get_mut(step)? = u8::try_from(len).ok()?;
+        *bag_mask.get_mut(step)? = (1u64 << v) | nbrs;
 
         // Fill edges among surviving neighbors of `v`.
         let mut fill = nbrs;
         while fill != 0 {
-            let u = fill.trailing_zeros() as usize;
+            let u = to_idx(fill.trailing_zeros());
             fill &= fill - 1;
-            let old_degree = adj[u].count_ones() as usize;
+            let old_degree = to_idx(adj.get(u)?.count_ones());
             if old_degree <= MAX_EXTRACTION_TREEWIDTH {
-                by_degree[old_degree] &= !(1u64 << u);
+                *by_degree.get_mut(old_degree)? &= !(1u64 << u);
             }
-            adj[u] = (adj[u] | nbrs) & !((1u64 << v) | (1u64 << u));
-            let degree = adj[u].count_ones() as usize;
+            *adj.get_mut(u)? = (*adj.get(u)? | nbrs) & !((1u64 << v) | (1u64 << u));
+            let degree = to_idx(adj.get(u)?.count_ones());
             if degree <= MAX_EXTRACTION_TREEWIDTH {
-                by_degree[degree] |= 1u64 << u;
+                *by_degree.get_mut(degree)? |= 1u64 << u;
             }
         }
     }
@@ -2630,38 +2936,38 @@ fn solve_component_treewidth_dp(
     let mut parent_bag = [NONE_U8; MAX_COMP_CLASSES];
     let mut child_bags = [0u64; MAX_COMP_CLASSES];
     for step in 0..n {
-        let len = bag_len[step] as usize;
+        let len = usize::from(*bag_len.get(step)?);
         let mut earliest = NONE_U8;
         for j in 1..len {
-            let u = bag_verts[step][j] as usize;
-            let es = elim_step[u];
+            let u = usize::from(*bag_verts.get(step)?.get(j)?);
+            let es = *elim_step.get(u)?;
             if es < earliest {
                 earliest = es;
             }
         }
-        parent_bag[step] = earliest;
+        *parent_bag.get_mut(step)? = earliest;
         if earliest != NONE_U8 {
-            child_bags[earliest as usize] |= 1u64 << step;
+            *child_bags.get_mut(usize::from(earliest))? |= 1u64 << step;
         }
     }
 
     // 4. Assign unique `owner_bag[li]` containing `{li} U all_children(li)`.
     let mut owner_bag = [NONE_U8; MAX_COMP_CLASSES];
     for li in 0..n {
-        let mut rem = clique_of[li];
+        let mut rem = *clique_of.get(li)?;
         let mut first_step = NONE_U8;
         while rem != 0 {
-            let u = rem.trailing_zeros() as usize;
+            let u = to_idx(rem.trailing_zeros());
             rem &= rem - 1;
-            if elim_step[u] < first_step {
-                first_step = elim_step[u];
+            if *elim_step.get(u)? < first_step {
+                first_step = *elim_step.get(u)?;
             }
         }
-        if first_step == NONE_U8 || (bag_mask[first_step as usize] & clique_of[li]) != clique_of[li]
+        if first_step == NONE_U8 || (*bag_mask.get(usize::from(first_step))? & *clique_of.get(li)?) != *clique_of.get(li)?
         {
             return None;
         }
-        owner_bag[li] = first_step;
+        *owner_bag.get_mut(li)? = first_step;
     }
 
     // 5. Bottom-Up Statewalk DP in elimination order `step = 0..n` (valid post-order since `parent > step`).
@@ -2676,24 +2982,24 @@ fn solve_component_treewidth_dp(
 
     // Helper: position of vertex `v` inside `bag_verts[step][..len]`.
     let pos_in_bag = |step: usize, v: u8| -> Option<u8> {
-        let len = bag_len[step] as usize;
+        let len = usize::from(*bag_len.get(step)?);
         for j in 0..len {
-            if bag_verts[step][j] == v {
-                return Some(j as u8);
+            if *bag_verts.get(step)?.get(j)? == v {
+                return Some(u8::try_from(j).ok()?);
             }
         }
         None
     };
 
     for step in 0..n {
-        let len = bag_len[step] as usize;
+        let len = usize::from(*bag_len.get(step)?);
         let num_states = 1usize << len;
 
         // Precompute root-bit mask and list of e-classes owned by `step`.
         let mut root_bits = 0usize;
         for j in 0..len {
-            let li = bag_verts[step][j] as usize;
-            if classes[comp[li] as usize].is_root {
+            let li = usize::from(*bag_verts.get(step)?.get(j)?);
+            if classes.get(usize::from(*comp.get(li)?))?.is_root {
                 root_bits |= 1usize << j;
             }
         }
@@ -2701,10 +3007,10 @@ fn solve_component_treewidth_dp(
         let mut owned_pos = [0u8; MAX_BAG_SIZE];
         let mut owned_cnt = 0usize;
         for j in 0..len {
-            let li = bag_verts[step][j] as usize;
-            if owner_bag[li] as usize == step {
-                owned[owned_cnt] = li as u8;
-                owned_pos[owned_cnt] = j as u8;
+            let li = usize::from(*bag_verts.get(step)?.get(j)?);
+            if usize::from(*owner_bag.get(li)?) == step {
+                *owned.get_mut(owned_cnt)? = u8::try_from(li).ok()?;
+                *owned_pos.get_mut(owned_cnt)? = u8::try_from(j).ok()?;
                 owned_cnt += 1;
             }
         }
@@ -2717,19 +3023,19 @@ fn solve_component_treewidth_dp(
             let mut cost = 0u32;
             let mut valid = true;
             for k in 0..owned_cnt {
-                let li = owned[k] as usize;
-                let bit = owned_pos[k] as usize;
+                let li = usize::from(*owned.get(k)?);
+                let bit = usize::from(*owned_pos.get(k)?);
                 if ((mask >> bit) & 1) == 0 {
                     continue;
                 }
-                let cls = &classes[comp[li] as usize];
+                let cls = classes.get(usize::from(*comp.get(li)?))?;
                 let mut best_alt_cost = INF_COST;
-                for ai in 0..cls.alt_count as usize {
-                    let alt = cls.alts[ai];
+                for ai in 0..usize::from(cls.alt_count) {
+                    let alt = *cls.alts.get(ai)?;
                     let (c0, c1) = alt.child_classes();
                     let mut children_set = true;
                     for ch in [c0, c1].into_iter().flatten() {
-                        let lch = global_to_local[ch as usize];
+                        let lch = *global_to_local.get(usize::from(ch))?;
                         let Some(p) = pos_in_bag(step, lch) else {
                             children_set = false;
                             break;
@@ -2750,59 +3056,59 @@ fn solve_component_treewidth_dp(
                 cost = cost.saturating_add(best_alt_cost);
             }
             if valid {
-                dp[step][mask] = cost;
+                *dp.get_mut(step)?.get_mut(mask)? = cost;
             }
         }
 
         // Child bits preserve ascending elimination order.
-        let mut children = child_bags[step];
+        let mut children = *child_bags.get(step)?;
         while children != 0 {
-            let ch = children.trailing_zeros() as usize;
+            let ch = to_idx(children.trailing_zeros());
             children &= children - 1;
-            let ch_len = bag_len[ch] as usize;
+            let ch_len = usize::from(*bag_len.get(ch)?);
             let sep_len = ch_len.saturating_sub(1);
             let sep_states = 1usize << sep_len;
 
             // Project `dp[ch]` over forgotten vertex `bag_verts[ch][0]` (bit 0).
             let mut sep_best = [INF_COST; MAX_SEP_STATES];
             for sep_idx in 0..sep_states {
-                let c0 = dp[ch][sep_idx << 1];
-                let c1 = dp[ch][(sep_idx << 1) | 1];
+                let c0 = *dp.get(ch)?.get(sep_idx << 1)?;
+                let c1 = *dp.get(ch)?.get((sep_idx << 1) | 1)?;
                 if c1 < c0 {
-                    sep_best[sep_idx] = c1;
-                    child_best_bit[ch][sep_idx] = 1;
+                    *sep_best.get_mut(sep_idx)? = c1;
+                    *child_best_bit.get_mut(ch)?.get_mut(sep_idx)? = 1;
                 } else {
-                    sep_best[sep_idx] = c0;
-                    child_best_bit[ch][sep_idx] = 0;
+                    *sep_best.get_mut(sep_idx)? = c0;
+                    *child_best_bit.get_mut(ch)?.get_mut(sep_idx)? = 0;
                 }
             }
 
             // Map each separator vertex `bag_verts[ch][1..ch_len]` to its bit in parent bag `step`.
             let mut map_to_parent = [0u8; MAX_EXTRACTION_TREEWIDTH];
             for j in 0..sep_len {
-                let v = bag_verts[ch][j + 1];
+                let v = *bag_verts.get(ch)?.get(j + 1)?;
                 let Some(p) = pos_in_bag(step, v) else {
                     return None;
                 };
-                map_to_parent[j] = p;
+                *map_to_parent.get_mut(j)? = p;
             }
 
             for p_mask in 0..num_states {
-                let cur = dp[step][p_mask];
+                let cur = *dp.get(step)?.get(p_mask)?;
                 if cur >= INF_COST {
                     continue;
                 }
                 let mut sep_idx = 0usize;
                 for j in 0..sep_len {
-                    if ((p_mask >> map_to_parent[j]) & 1) != 0 {
+                    if ((p_mask >> *map_to_parent.get(j)?) & 1) != 0 {
                         sep_idx |= 1usize << j;
                     }
                 }
-                let add = sep_best[sep_idx];
+                let add = *sep_best.get(sep_idx)?;
                 if add >= INF_COST {
-                    dp[step][p_mask] = INF_COST;
+                    *dp.get_mut(step)?.get_mut(p_mask)? = INF_COST;
                 } else {
-                    dp[step][p_mask] = cur.saturating_add(add);
+                    *dp.get_mut(step)?.get_mut(p_mask)? = cur.saturating_add(add);
                 }
             }
         }
@@ -2812,30 +3118,30 @@ fn solve_component_treewidth_dp(
     let mut chosen_mask = [0u8; MAX_COMP_CLASSES];
     let mut total_opt_cost = 0u32;
     for step in (0..n).rev() {
-        let len = bag_len[step] as usize;
+        let len = usize::from(*bag_len.get(step)?);
         let num_states = 1usize << len;
-        let p = parent_bag[step];
+        let p = *parent_bag.get(step)?;
         if p == NONE_U8 {
             let mut best_m = 0usize;
             let mut best_c = INF_COST;
             for mask in 0..num_states {
-                if dp[step][mask] < best_c {
-                    best_c = dp[step][mask];
+                if *dp.get(step)?.get(mask)? < best_c {
+                    best_c = *dp.get(step)?.get(mask)?;
                     best_m = mask;
                 }
             }
             if best_c >= INF_COST {
                 return None;
             }
-            chosen_mask[step] = best_m as u8;
+            *chosen_mask.get_mut(step)? = u8::try_from(best_m).ok()?;
             total_opt_cost = total_opt_cost.saturating_add(best_c);
         } else {
-            let p_step = p as usize;
-            let p_mask = usize::from(chosen_mask[p_step]);
+            let p_step = usize::from(p);
+            let p_mask = usize::from(*chosen_mask.get(p_step)?);
             let sep_len = len.saturating_sub(1);
             let mut sep_idx = 0usize;
             for j in 0..sep_len {
-                let v = bag_verts[step][j + 1];
+                let v = *bag_verts.get(step)?.get(j + 1)?;
                 let Some(pb) = pos_in_bag(p_step, v) else {
                     return None;
                 };
@@ -2843,8 +3149,8 @@ fn solve_component_treewidth_dp(
                     sep_idx |= 1usize << j;
                 }
             }
-            let fbit = usize::from(child_best_bit[step][sep_idx]);
-            chosen_mask[step] = ((sep_idx << 1) | fbit) as u8;
+            let fbit = usize::from(*child_best_bit.get(step)?.get(sep_idx)?);
+            *chosen_mask.get_mut(step)? = u8::try_from((sep_idx << 1) | fbit).ok()?;
         }
     }
 
@@ -2852,24 +3158,24 @@ fn solve_component_treewidth_dp(
     let mut selected = [false; MAX_COMP_CLASSES];
     let mut chosen_alt = [0u8; MAX_COMP_CLASSES];
     for li in 0..n {
-        let ob = owner_bag[li] as usize;
-        let mask = usize::from(chosen_mask[ob]);
-        let Some(bit) = pos_in_bag(ob, li as u8) else {
+        let ob = usize::from(*owner_bag.get(li)?);
+        let mask = usize::from(*chosen_mask.get(ob)?);
+        let Some(bit) = pos_in_bag(ob, u8::try_from(li).ok()?) else {
             return None;
         };
         if ((mask >> bit) & 1) == 0 {
             continue;
         }
-        selected[li] = true;
-        let cls = &classes[comp[li] as usize];
+        *selected.get_mut(li)? = true;
+        let cls = classes.get(usize::from(*comp.get(li)?))?;
         let mut best_c = INF_COST;
         let mut best_a = 0u8;
-        for ai in 0..cls.alt_count as usize {
-            let alt = cls.alts[ai];
+        for ai in 0..usize::from(cls.alt_count) {
+            let alt = *cls.alts.get(ai)?;
             let (c0, c1) = alt.child_classes();
             let mut ok = true;
             for ch in [c0, c1].into_iter().flatten() {
-                let lch = global_to_local[ch as usize];
+                let lch = *global_to_local.get(usize::from(ch))?;
                 let Some(p) = pos_in_bag(ob, lch) else {
                     ok = false;
                     break;
@@ -2881,13 +3187,13 @@ fn solve_component_treewidth_dp(
             }
             if ok && alt.node_cost() < best_c {
                 best_c = alt.node_cost();
-                best_a = ai as u8;
+                best_a = u8::try_from(ai).ok()?;
             }
         }
         if best_c >= INF_COST {
             return None;
         }
-        chosen_alt[li] = best_a;
+        *chosen_alt.get_mut(li)? = best_a;
     }
 
     Some((selected, chosen_alt, total_opt_cost))
@@ -2916,8 +3222,8 @@ fn build_and_extract_block_dp<'a>(
 
     let resolve_opnd = |old_v: u32, inst_to_class: &[u16]| -> DpOperand {
         let rv = resolve_alias(old_v, plans);
-        if range.contains(&(rv as usize)) {
-            let c = inst_to_class[rv as usize - range.start];
+        if range.contains(&to_idx(rv)) {
+            let c = inst_to_class.get(to_idx(rv) - range.start).copied().unwrap_or(NONE_U16);
             if c != NONE_U16 {
                 return DpOperand::Class(c);
             }
@@ -2930,17 +3236,17 @@ fn build_and_extract_block_dp<'a>(
         if classes.len() >= MAX_BLOCK_CLASSES {
             break;
         }
-        let ty = view.ty(Value(inst as u32));
+        let ty = view.ty(Value(rule_int::<u32>(inst)?));
         if !ty.is_scalar() || !ty.is_int() {
             continue;
         }
         let width = ty.bits(view.head.ptr_bits);
         let wmask = width_mask(width);
-        let loc = view.locs[inst];
+        let loc = *view.locs.get(inst).ok_or(RULE_BOUNDS)?;
         let local_idx = inst - range.start;
 
         // Decode either a Step-3 `BinaryWithConst` or an unrewritten pure binary instruction.
-        let (eff_op, lhs_opnd, rhs_opnd, rhs_const_opt) = match plans[inst] {
+        let (eff_op, lhs_opnd, rhs_opnd, rhs_const_opt) = match *plans.get(inst).ok_or(RULE_BOUNDS)? {
             RewritePlan::BinaryWithConst { op, lhs, rhs_const } if is_dp_pure_binop(op) => {
                 let lo = resolve_opnd(lhs, inst_to_class.as_slice());
                 (op, lo, DpOperand::External(NONE_U32), Some(rhs_const & wmask))
@@ -2973,7 +3279,7 @@ fn build_and_extract_block_dp<'a>(
             }
             RewritePlan::BinaryWithConst { .. } | RewritePlan::Alias(_) | RewritePlan::ConstInt(_)
             | RewritePlan::Binary { .. } | RewritePlan::RebasedMem { .. } | RewritePlan::SliceCmp { .. }
-            | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => continue,
+            | RewritePlan::Powi { .. } | RewritePlan::SwitchLut(_) | RewritePlan::DataRule(_) => continue,
         };
 
         let primary_alt = if let Some(rc) = rhs_const_opt {
@@ -3001,14 +3307,14 @@ fn build_and_extract_block_dp<'a>(
         }
 
         let cid = if let Some(existing) = cid_opt {
-            classes[existing as usize].push_alt(primary_alt);
-            if classes[existing as usize].first_inst == NONE_U32 {
-                classes[existing as usize].first_inst = inst as u32;
+            classes.get_mut(usize::from(existing)).ok_or(RULE_BOUNDS)?.push_alt(primary_alt);
+            if classes.get(usize::from(existing)).ok_or(RULE_BOUNDS)?.first_inst == NONE_U32 {
+                classes.get_mut(usize::from(existing)).ok_or(RULE_BOUNDS)?.first_inst = rule_int::<u32>(inst)?;
             }
             existing
         } else {
-            let id = classes.len() as u16;
-            let mut cls = DpEClass::new(ty, loc, inst as u32, primary_alt);
+            let id = rule_int::<u16>(classes.len())?;
+            let mut cls = DpEClass::new(ty, loc, rule_int::<u32>(inst)?, primary_alt);
             // Unify `Shl(x, 1)` <-> `Add(x, x)` strictly for `width > 1`.
             if eff_op == Op::Shl && rhs_const_opt == Some(1) && width > 1 {
                 cls.push_alt(DpNodeAlt::Bin {
@@ -3030,7 +3336,7 @@ fn build_and_extract_block_dp<'a>(
             }
             id
         };
-        inst_to_class[local_idx] = cid;
+        *inst_to_class.get_mut(local_idx).ok_or(RULE_BOUNDS)? = cid;
 
         // Add algebraic strength-reduction alternatives so Treewidth DP can exploit DAG sharing:
         // - `Mul(x, 3) <-> Add(Shl(x, 1), x)`
@@ -3052,7 +3358,7 @@ fn build_and_extract_block_dp<'a>(
                         if let Some(c_2x) = intern_helper_class(&mut classes, ty, loc, shl1, alloc) {
                             if !class_can_reach(classes.as_slice(), c_2x, cid) {
                                 let (a, b) = canonical_bin_operands(Op::Add, DpOperand::Class(c_2x), lhs_opnd);
-                                classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                     op: Op::Add,
                                     lhs: a,
                                     rhs: b,
@@ -3071,7 +3377,7 @@ fn build_and_extract_block_dp<'a>(
                         if let Some(c_4x) = intern_helper_class(&mut classes, ty, loc, shl2, alloc) {
                             if !class_can_reach(classes.as_slice(), c_4x, cid) {
                                 let (a, b) = canonical_bin_operands(Op::Add, DpOperand::Class(c_4x), lhs_opnd);
-                                classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                     op: Op::Add,
                                     lhs: a,
                                     rhs: b,
@@ -3089,7 +3395,7 @@ fn build_and_extract_block_dp<'a>(
                         };
                         if let Some(c_3x) = find_class_with_alt(classes.as_slice(), ty, mul3) {
                             if !class_can_reach(classes.as_slice(), c_3x, cid) {
-                                classes[cid as usize].push_alt(DpNodeAlt::BinConst {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::BinConst {
                                     op: Op::Shl,
                                     lhs: DpOperand::Class(c_3x),
                                     rhs_const: 1,
@@ -3121,7 +3427,7 @@ fn build_and_extract_block_dp<'a>(
                                     DpOperand::Class(c_4x),
                                     DpOperand::Class(c_2x),
                                 );
-                                classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                     op: Op::Add,
                                     lhs: a,
                                     rhs: b,
@@ -3139,7 +3445,7 @@ fn build_and_extract_block_dp<'a>(
                         };
                         if let Some(c_8x) = intern_helper_class(&mut classes, ty, loc, shl3, alloc) {
                             if !class_can_reach(classes.as_slice(), c_8x, cid) {
-                                classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                     op: Op::Sub,
                                     lhs: DpOperand::Class(c_8x),
                                     rhs: lhs_opnd,
@@ -3158,7 +3464,7 @@ fn build_and_extract_block_dp<'a>(
                         if let Some(c_8x) = intern_helper_class(&mut classes, ty, loc, shl3, alloc) {
                             if !class_can_reach(classes.as_slice(), c_8x, cid) {
                                 let (a, b) = canonical_bin_operands(Op::Add, DpOperand::Class(c_8x), lhs_opnd);
-                                classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                     op: Op::Add,
                                     lhs: a,
                                     rhs: b,
@@ -3176,7 +3482,7 @@ fn build_and_extract_block_dp<'a>(
                         };
                         if let Some(c_5x) = find_class_with_alt(classes.as_slice(), ty, mul5) {
                             if !class_can_reach(classes.as_slice(), c_5x, cid) {
-                                classes[cid as usize].push_alt(DpNodeAlt::BinConst {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::BinConst {
                                     op: Op::Shl,
                                     lhs: DpOperand::Class(c_5x),
                                     rhs_const: 1,
@@ -3193,8 +3499,8 @@ fn build_and_extract_block_dp<'a>(
         // Distributivity factoring: `Add/Sub(Mul(a, k), Mul(b, k)) <-> Mul(Add/Sub(a, b), k)`.
         if matches!(eff_op, Op::Add | Op::Sub) && rhs_const_opt.is_none() {
             if let (DpOperand::Class(cl), DpOperand::Class(cr)) = (lhs_opnd, rhs_opnd) {
-                let alt_l = classes[cl as usize].alts[0];
-                let alt_r = classes[cr as usize].alts[0];
+                let alt_l = *classes.get(usize::from(cl)).ok_or(RULE_BOUNDS)?.alts.first().ok_or(RULE_BOUNDS)?;
+                let alt_r = *classes.get(usize::from(cr)).ok_or(RULE_BOUNDS)?.alts.first().ok_or(RULE_BOUNDS)?;
                 match (alt_l, alt_r) {
                     (
                         DpNodeAlt::BinConst { op: Op::Mul, lhs: a, rhs_const: k1, .. },
@@ -3209,7 +3515,7 @@ fn build_and_extract_block_dp<'a>(
                         };
                         if let Some(c_ab) = intern_helper_class(&mut classes, ty, loc, inner_alt, alloc) {
                             if !class_can_reach(classes.as_slice(), c_ab, cid) {
-                                classes[cid as usize].push_alt(DpNodeAlt::BinConst {
+                                classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::BinConst {
                                     op: Op::Mul,
                                     lhs: DpOperand::Class(c_ab),
                                     rhs_const: k1,
@@ -3247,7 +3553,7 @@ fn build_and_extract_block_dp<'a>(
                                 if !class_can_reach(classes.as_slice(), c_xy, cid) {
                                     let (ml, mr) =
                                         canonical_bin_operands(Op::Mul, DpOperand::Class(c_xy), k);
-                                    classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                    classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                         op: Op::Mul,
                                         lhs: ml,
                                         rhs: mr,
@@ -3267,7 +3573,7 @@ fn build_and_extract_block_dp<'a>(
             for (inner_opnd, outer_opnd) in [(lhs_opnd, rhs_opnd), (rhs_opnd, lhs_opnd)] {
                 if let DpOperand::Class(inner_c) = inner_opnd {
                     if let DpNodeAlt::Bin { op: inner_op, lhs: a, rhs: b, .. } =
-                        classes[inner_c as usize].alts[0]
+                        *classes.get(usize::from(inner_c)).ok_or(RULE_BOUNDS)?.alts.first().ok_or(RULE_BOUNDS)?
                     {
                         if inner_op == eff_op {
                             for (other_in, keep_in) in [(b, a), (a, b)] {
@@ -3287,7 +3593,7 @@ fn build_and_extract_block_dp<'a>(
                                             keep_in,
                                             DpOperand::Class(existing_c),
                                         );
-                                        classes[cid as usize].push_alt(DpNodeAlt::Bin {
+                                        classes.get_mut(usize::from(cid)).ok_or(RULE_BOUNDS)?.push_alt(DpNodeAlt::Bin {
                                             op: eff_op,
                                             lhs: nl,
                                             rhs: nr,
@@ -3311,21 +3617,24 @@ fn build_and_extract_block_dp<'a>(
     // 2. Mark roots (values escaping the block or feeding effectful / non-egraph instructions).
     for inst in range.start..range.end {
         let local_idx = inst - range.start;
-        let my_c = inst_to_class[local_idx];
-        if my_c != NONE_U16 && used_outside_block[inst] {
-            classes[my_c as usize].is_root = true;
+        let my_c = *inst_to_class.get(local_idx).ok_or(RULE_BOUNDS)?;
+        if my_c != NONE_U16 && *used_outside_block.get(inst).ok_or(RULE_BOUNDS)? {
+            classes.get_mut(usize::from(my_c)).ok_or(RULE_BOUNDS)?.is_root = true;
         }
         if my_c == NONE_U16 {
             // Effectful/terminator/non-egraph consumer pins its pure operands as roots!
-            plans[inst].each_value(view, inst, |old_v| {
+            let mut invalid = false;
+            plans.get(inst).ok_or(RULE_BOUNDS)?.each_value(view, inst, |old_v| {
                 let rv = resolve_alias(old_v, plans);
-                if range.contains(&(rv as usize)) {
-                    let oc = inst_to_class[rv as usize - range.start];
+                if range.contains(&to_idx(rv)) {
+                    let Some(&oc) = inst_to_class.get(to_idx(rv) - range.start) else { invalid = true; return };
                     if oc != NONE_U16 {
-                        classes[oc as usize].is_root = true;
+                        if let Some(class) = classes.get_mut(usize::from(oc)) { class.is_root = true; }
+                        else { invalid = true; }
                     }
                 }
             });
+            if invalid { return Err(RULE_BOUNDS); }
         }
     }
 
@@ -3335,22 +3644,22 @@ fn build_and_extract_block_dp<'a>(
     let mut rstack = [0u16; MAX_BLOCK_CLASSES];
     let mut rsp = 0usize;
     for c in 0..n_classes {
-        if classes[c].is_root {
-            reachable_cls[c] = true;
-            rstack[rsp] = c as u16;
+        if classes.get(c).ok_or(RULE_BOUNDS)?.is_root {
+            *reachable_cls.get_mut(c).ok_or(RULE_BOUNDS)? = true;
+            *rstack.get_mut(rsp).ok_or(RULE_BOUNDS)? = rule_int::<u16>(c)?;
             rsp += 1;
         }
     }
     while rsp > 0 {
         rsp -= 1;
-        let cur = rstack[rsp] as usize;
-        for ai in 0..classes[cur].alt_count as usize {
-            let (c0, c1) = classes[cur].alts[ai].child_classes();
+        let cur = usize::from(*rstack.get(rsp).ok_or(RULE_BOUNDS)?);
+        for ai in 0..usize::from(classes.get(cur).ok_or(RULE_BOUNDS)?.alt_count) {
+            let (c0, c1) = classes.get(cur).ok_or(RULE_BOUNDS)?.alts.get(ai).ok_or(RULE_BOUNDS)?.child_classes();
             for ch in [c0, c1].into_iter().flatten() {
-                incoming[ch as usize] |= 1u128 << cur;
-                if !reachable_cls[ch as usize] {
-                    reachable_cls[ch as usize] = true;
-                    rstack[rsp] = ch;
+                *incoming.get_mut(usize::from(ch)).ok_or(RULE_BOUNDS)? |= 1u128 << cur;
+                if !*reachable_cls.get(usize::from(ch)).ok_or(RULE_BOUNDS)? {
+                    *reachable_cls.get_mut(usize::from(ch)).ok_or(RULE_BOUNDS)? = true;
+                    *rstack.get_mut(rsp).ok_or(RULE_BOUNDS)? = ch;
                     rsp += 1;
                 }
             }
@@ -3364,43 +3673,43 @@ fn build_and_extract_block_dp<'a>(
     let mut any_dp_active = false;
 
     for seed in 0..n_classes {
-        if !reachable_cls[seed] || comp_visited[seed] {
+        if !*reachable_cls.get(seed).ok_or(RULE_BOUNDS)? || *comp_visited.get(seed).ok_or(RULE_BOUNDS)? {
             continue;
         }
         // BFS undirected connected component over reachable e-classes.
         let mut comp = [0u16; MAX_BLOCK_CLASSES];
         let mut comp_len = 0usize;
-        comp_visited[seed] = true;
-        comp[comp_len] = seed as u16;
+        *comp_visited.get_mut(seed).ok_or(RULE_BOUNDS)? = true;
+        *comp.get_mut(comp_len).ok_or(RULE_BOUNDS)? = rule_int::<u16>(seed)?;
         comp_len += 1;
         let mut head = 0usize;
         let mut has_multi_choice = false;
         while head < comp_len {
-            let cur = comp[head] as usize;
+            let cur = usize::from(*comp.get(head).ok_or(RULE_BOUNDS)?);
             head += 1;
-            if classes[cur].alt_count >= 2 {
+            if classes.get(cur).ok_or(RULE_BOUNDS)?.alt_count >= 2 {
                 has_multi_choice = true;
             }
             // Outgoing edges.
-            for ai in 0..classes[cur].alt_count as usize {
-                let (c0, c1) = classes[cur].alts[ai].child_classes();
+            for ai in 0..usize::from(classes.get(cur).ok_or(RULE_BOUNDS)?.alt_count) {
+                let (c0, c1) = classes.get(cur).ok_or(RULE_BOUNDS)?.alts.get(ai).ok_or(RULE_BOUNDS)?.child_classes();
                 for ch in [c0, c1].into_iter().flatten() {
-                    if reachable_cls[ch as usize] && !comp_visited[ch as usize] {
-                        comp_visited[ch as usize] = true;
-                        comp[comp_len] = ch;
+                    if *reachable_cls.get(usize::from(ch)).ok_or(RULE_BOUNDS)? && !*comp_visited.get(usize::from(ch)).ok_or(RULE_BOUNDS)? {
+                        *comp_visited.get_mut(usize::from(ch)).ok_or(RULE_BOUNDS)? = true;
+                        *comp.get_mut(comp_len).ok_or(RULE_BOUNDS)? = ch;
                         comp_len += 1;
                     }
                 }
             }
             // The traversal above indexed only reachable parents. Low bits
             // preserve the same incoming order as ascending class IDs.
-            let mut users = incoming[cur];
+            let mut users = *incoming.get(cur).ok_or(RULE_BOUNDS)?;
             while users != 0 {
-                let other = users.trailing_zeros() as usize;
+                let other = to_idx(users.trailing_zeros());
                 users &= users - 1;
-                if !comp_visited[other] {
-                    comp_visited[other] = true;
-                    comp[comp_len] = other as u16;
+                if !*comp_visited.get(other).ok_or(RULE_BOUNDS)? {
+                    *comp_visited.get_mut(other).ok_or(RULE_BOUNDS)? = true;
+                    *comp.get_mut(comp_len).ok_or(RULE_BOUNDS)? = rule_int::<u16>(other)?;
                     comp_len += 1;
                 }
             }
@@ -3418,14 +3727,14 @@ fn build_and_extract_block_dp<'a>(
 
         let mut global_to_local = [NONE_U8; MAX_BLOCK_CLASSES];
         for li in 0..comp_len {
-            global_to_local[comp[li] as usize] = li as u8;
+            *global_to_local.get_mut(usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)? = rule_int::<u8>(li)?;
         }
         let (greedy_sel, greedy_alt, greedy_dag_cost) =
-            solve_component_tree_greedy(classes.as_slice(), &comp[..comp_len], &global_to_local)?;
+            solve_component_tree_greedy(classes.as_slice(), comp.get(..comp_len).ok_or(RULE_BOUNDS)?, &global_to_local)?;
 
         match solve_component_treewidth_dp(
             classes.as_slice(),
-            &comp[..comp_len],
+            comp.get(..comp_len).ok_or(RULE_BOUNDS)?,
             &global_to_local,
             alloc,
         ) {
@@ -3440,11 +3749,11 @@ fn build_and_extract_block_dp<'a>(
                 // Commit extracted component whenever DP saves DAG cost or selects any non-0 alt.
                 let mut any_non_orig = saved > 0;
                 for li in 0..comp_len {
-                    if win_sel[li] && win_alt[li] != 0 {
+                    if *win_sel.get(li).ok_or(RULE_BOUNDS)? && *win_alt.get(li).ok_or(RULE_BOUNDS)? != 0 {
                         any_non_orig = true;
                         break;
                     }
-                    if !win_sel[li] && classes[comp[li] as usize].first_inst != NONE_U32 {
+                    if !*win_sel.get(li).ok_or(RULE_BOUNDS)? && classes.get(usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?.first_inst != NONE_U32 {
                         any_non_orig = true;
                         break;
                     }
@@ -3452,10 +3761,10 @@ fn build_and_extract_block_dp<'a>(
                 if any_non_orig {
                     any_dp_active = true;
                     for li in 0..comp_len {
-                        let gc = comp[li] as usize;
-                        in_dp_component[gc] = true;
-                        selected[gc] = win_sel[li];
-                        chosen_alt[gc] = win_alt[li];
+                        let gc = usize::from(*comp.get(li).ok_or(RULE_BOUNDS)?);
+                        *in_dp_component.get_mut(gc).ok_or(RULE_BOUNDS)? = true;
+                        *selected.get_mut(gc).ok_or(RULE_BOUNDS)? = *win_sel.get(li).ok_or(RULE_BOUNDS)?;
+                        *chosen_alt.get_mut(gc).ok_or(RULE_BOUNDS)? = *win_alt.get(li).ok_or(RULE_BOUNDS)?;
                     }
                 }
             }
@@ -3472,9 +3781,9 @@ fn build_and_extract_block_dp<'a>(
     // Any pure e-class unreachable from roots is dead inside this block; mark it skipped so no
     // dead consumer can fall through to Step-6 copy and reference an unselected DP e-class.
     for c in 0..n_classes {
-        if !reachable_cls[c] {
-            in_dp_component[c] = true;
-            selected[c] = false;
+        if !*reachable_cls.get(c).ok_or(RULE_BOUNDS)? {
+            *in_dp_component.get_mut(c).ok_or(RULE_BOUNDS)? = true;
+            *selected.get_mut(c).ok_or(RULE_BOUNDS)? = false;
         }
     }
 
@@ -3503,28 +3812,28 @@ fn emit_dp_class(
     plans: &[RewritePlan],
     val_fixups: &mut Vec<(FixupSite, u32)>,
     alloc: Alloc<'_>,
-) -> u32 {
-    if dp_emitted[root_cid as usize] != NONE_U32 {
-        return dp_emitted[root_cid as usize];
+) -> Result<u32, RuleError> {
+    if *dp_emitted.get(usize::from(root_cid)).ok_or(RULE_BOUNDS)? != NONE_U32 {
+        return Ok(*dp_emitted.get(usize::from(root_cid)).ok_or(RULE_BOUNDS)?);
     }
     let mut stack = [0u16; MAX_BLOCK_CLASSES];
     let mut sp = 0usize;
-    stack[sp] = root_cid;
+    *stack.get_mut(sp).ok_or(RULE_BOUNDS)? = root_cid;
     sp += 1;
 
     while sp > 0 {
-        let cid = stack[sp - 1] as usize;
-        if dp_emitted[cid] != NONE_U32 {
+        let cid = usize::from(*stack.get(sp - 1).ok_or(RULE_BOUNDS)?);
+        if *dp_emitted.get(cid).ok_or(RULE_BOUNDS)? != NONE_U32 {
             sp -= 1;
             continue;
         }
-        let cls = &plan.classes[cid];
-        let alt = cls.alts[plan.chosen_alt[cid] as usize];
+        let cls = plan.classes.get(cid).ok_or(RULE_BOUNDS)?;
+        let alt = *cls.alts.get(usize::from(*plan.chosen_alt.get(cid).ok_or(RULE_BOUNDS)?)).ok_or(RULE_BOUNDS)?;
         let (c0, c1) = alt.child_classes();
         let mut pushed_child = false;
         for ch in [c0, c1].into_iter().flatten() {
-            if dp_emitted[ch as usize] == NONE_U32 && sp < MAX_BLOCK_CLASSES {
-                stack[sp] = ch;
+            if *dp_emitted.get(usize::from(ch)).ok_or(RULE_BOUNDS)? == NONE_U32 && sp < MAX_BLOCK_CLASSES {
+                *stack.get_mut(sp).ok_or(RULE_BOUNDS)? = ch;
                 sp += 1;
                 pushed_child = true;
             }
@@ -3537,17 +3846,17 @@ fn emit_dp_class(
         let emitted_v = match alt {
             DpNodeAlt::Bin { op, lhs, rhs, .. } => {
                 let (lv, l_fix) = match lhs {
-                    DpOperand::Class(ch) => (dp_emitted[ch as usize], NONE_U32),
+                    DpOperand::Class(ch) => (*dp_emitted.get(usize::from(ch)).ok_or(RULE_BOUNDS)?, NONE_U32),
                     DpOperand::External(ov) => {
                         let rv = resolve_alias(ov, plans);
-                        (val_map[rv as usize], rv)
+                        (*val_map.get(to_idx(rv)).ok_or(RULE_BOUNDS)?, rv)
                     }
                 };
                 let (rv_val, r_fix) = match rhs {
-                    DpOperand::Class(ch) => (dp_emitted[ch as usize], NONE_U32),
+                    DpOperand::Class(ch) => (*dp_emitted.get(usize::from(ch)).ok_or(RULE_BOUNDS)?, NONE_U32),
                     DpOperand::External(ov) => {
                         let rv = resolve_alias(ov, plans);
-                        (val_map[rv as usize], rv)
+                        (*val_map.get(to_idx(rv)).ok_or(RULE_BOUNDS)?, rv)
                     }
                 };
                 let extra_pos = writer.func.extra.len();
@@ -3566,13 +3875,13 @@ fn emit_dp_class(
             }
             DpNodeAlt::BinConst { op, lhs, rhs_const, .. } => {
                 let (lv, l_fix) = match lhs {
-                    DpOperand::Class(ch) => (dp_emitted[ch as usize], NONE_U32),
+                    DpOperand::Class(ch) => (*dp_emitted.get(usize::from(ch)).ok_or(RULE_BOUNDS)?, NONE_U32),
                     DpOperand::External(ov) => {
                         let rv = resolve_alias(ov, plans);
-                        (val_map[rv as usize], rv)
+                        (*val_map.get(to_idx(rv)).ok_or(RULE_BOUNDS)?, rv)
                     }
                 };
-                let c_val = writer.iconst(cls.ty, rhs_const, cls.loc);
+                let c_val = writer.iconst(cls.ty, rhs_const, cls.loc)?;
                 let extra_pos = writer.func.extra.len();
                 let v = writer.binary(op, Flags::NONE, cls.ty, Value(lv), c_val, cls.loc);
                 if lv == NONE_U32 && l_fix != NONE_U32 {
@@ -3583,10 +3892,10 @@ fn emit_dp_class(
                 v.0
             }
         };
-        dp_emitted[cid] = emitted_v;
+        *dp_emitted.get_mut(cid).ok_or(RULE_BOUNDS)? = emitted_v;
     }
 
-    dp_emitted[root_cid as usize]
+    Ok(*dp_emitted.get(usize::from(root_cid)).ok_or(RULE_BOUNDS)?)
 }
 
 /// Apply verified rewrites and extract shared expressions under a bounded cost model.
@@ -3633,6 +3942,11 @@ fn egraph_changes<'a, P: RulePlantPolicy>(
         error,
     })?;
 
+    // Branch facts and shared expressions require stable SSA values. Resume
+    // rebinds entry parameters and unfrozen uninit can differ between uses.
+    if super::aegraph::unstable_values(&view) {
+        return Ok((None, RuleStats::default()));
+    }
     let cpu = !Conv::from_byte(view.sig(SigId(view.head.sig)).conv).is_some_and(Conv::is_gpu);
     let initial_cfg = CfgAnalysis::build(&view, alloc);
     let promoted = if cpu {
@@ -3644,9 +3958,8 @@ fn egraph_changes<'a, P: RulePlantPolicy>(
     let view = promoted.as_ref().map_or(view, |(func, _)| func.view());
     let promoted_cfg = promoted.as_ref().map(|_| CfgAnalysis::build(&view, alloc));
     let cfg = promoted_cfg.as_ref().unwrap_or(&initial_cfg);
-    let (replacement, stats) = with_brand(|brand| {
-        let branded = BrandedAlloc::new(alloc, brand);
-        let facts = LinearGuard::new(ValueInfo::analyze(view, &branded), |f| f.free(&branded));
+    let (replacement, stats) = BrandedAlloc::scope(alloc, |branded| {
+        let facts = LinearGuard::new(ValueInfo::analyze(view, branded), |f| f.free(branded));
         rewrite_with_facts::<P>(view, cfg, &facts, cpu, tagphi_promoted, fuel, alloc)
     })?;
     Ok((replacement.or_else(|| promoted.map(|(func, _)| func)), stats))
@@ -3666,27 +3979,30 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
     if n_insts == 0 || n_blocks == 0 {
         return Ok((None, RuleStats::default()));
     }
+    let ptr_ty = Ty::int(view.head.ptr_bits)
+        .filter(|_| matches!(view.head.ptr_bits, 32 | 64))
+        .ok_or(RuleError::Malformed { pass: "rules", detail: "invalid pointer width" })?;
 
     let mut block_of = guard_vec(with alloc = alloc { Vec::from_elem(0u32, n_insts) }, alloc);
     for b in 0..n_blocks {
-        let range = view.block(Block(b as u32));
+        let range = view.block(Block(rule_int::<u32>(b)?));
         for inst in range.start..range.end {
-            block_of[inst] = b as u32;
+            *block_of.get_mut(inst).ok_or(RULE_BOUNDS)? = rule_int::<u32>(b)?;
         }
     }
 
     // Layer only equalities, slot tags and relational guards over canonical ValueInfo.
-    let fact_cap = (n_blocks.saturating_mul(6)).min(fuel.max_facts as usize);
+    let fact_cap = (n_blocks.saturating_mul(6)).min(to_idx(fuel.max_facts));
     let slots = guard_vec(slot_tag_history(view, alloc), alloc);
     let colored = LinearGuard::new(
-        ColoredBranchLayer::build(view, cfg, slots.as_slice(), fact_cap, alloc),
+        ColoredBranchLayer::build(view, cfg, slots.as_slice(), fact_cap, alloc)?,
         move |layer| layer.drop_with_alloc(alloc),
     );
     let rel_facts = guard_vec(
         collect_relational_facts::<P>(view, cfg, facts, &colored, fact_cap, alloc),
         alloc,
     );
-    let mut rel_fuel = (fuel.max_rewrites as usize).saturating_mul(16).max(256);
+    let mut rel_fuel = to_idx(fuel.max_rewrites).saturating_mul(16).max(256);
 
     let mut plans = guard_vec(
         with alloc = alloc { Vec::from_elem(RewritePlan::Keep, n_insts) },
@@ -3700,7 +4016,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
 
     let mut stats = RuleStats { tagphi_promoted, ..RuleStats::default() };
     let mut rewrites_left = fuel.max_rewrites - tagphi_promoted;
-    let mut slot_fuel = (fuel.max_rewrites as usize).saturating_mul(16);
+    let mut slot_fuel = to_idx(fuel.max_rewrites).saturating_mul(16);
     let mut bumps = guard_vec(
         with alloc = alloc { Vec::from_elem(None::<(Value, i32)>, 0) },
         alloc,
@@ -3709,22 +4025,25 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
     let mut lut_count = 0;
     let mut slicecmp_count = 0;
     let lut_enabled = cpu && view.ops.contains(&Op::Switch.to_byte())
-        && view.data_bytes.len() <= u32::MAX as usize - luts.len() * 256 * 16
-        && view.data_relocs.len() <= u32::MAX as usize - luts.len() * 256
-        && view.data_positions.len() <= u32::MAX as usize
-        && view.datas.len().max(view.refs.len()) <= u32::MAX as usize - luts.len();
+        && view.data_bytes.len() <= to_idx(u32::MAX) - luts.len() * 256 * 16
+        && view.data_relocs.len() <= to_idx(u32::MAX) - luts.len() * 256
+        && view.data_positions.len() <= to_idx(u32::MAX)
+        && view.datas.len().max(view.refs.len()) <= to_idx(u32::MAX) - luts.len();
     let mut live_out = guard_vec(
         with alloc = alloc { Vec::from_elem(false, if lut_enabled { n_blocks } else { 0 }) },
         alloc,
     );
     if lut_enabled {
         for inst in 0..n_insts {
+            let mut invalid = false;
             view.each_value(inst, |v| {
-                let source = block_of[v as usize] as usize;
-                if source != block_of[inst] as usize {
-                    live_out[source] = true;
+                let Some(&source) = block_of.get(to_idx(v)) else { invalid = true; return };
+                if block_of.get(inst) != Some(&source) {
+                    if let Some(row) = live_out.get_mut(to_idx(source)) { *row = true; }
+                    else { invalid = true; }
                 }
             });
+            if invalid { return Err(RULE_BOUNDS); }
         }
     }
     for &b_u32 in &cfg.rpo {
@@ -3738,7 +4057,8 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
         bumps.as_mut_slice().fill(None);
         for inst in range.start..range.end {
             let op = view.op(inst);
-            let ty = view.ty(Value(inst as u32));
+            let class = rule_op(op);
+            let ty = view.ty(Value(rule_int::<u32>(inst)?));
             let is_scalar_int = ty.is_scalar() && ty.is_int();
 
             // Check if a rewrite is available within fuel budget.
@@ -3762,8 +4082,8 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 };
 
                 // Constant folding & tag-phi load promotion run before pattern rewrites.
-                match op {
-                    Op::Load if slot_fuel != 0 => {
+                match class {
+                    RuleOp::Load if slot_fuel != 0 => {
                         if let Some(tag) = slot_tag_load(view, inst, slots.as_slice()) {
                             if let Some(value) = colored.slot_const_in_color::<P>(
                                 cfg, b_u32, tag, width, &mut slot_fuel,
@@ -3774,25 +4094,8 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             }
                         }
                     }
-                    Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Udiv
-                    | Op::Sdiv
-                    | Op::Urem
-                    | Op::Srem
-                    | Op::And
-                    | Op::Or
-                    | Op::Xor
-                    | Op::Shl
-                    | Op::Lshr
-                    | Op::Ashr
-                    | Op::Umin
-                    | Op::Umax
-                    | Op::Smin
-                    | Op::Rotl
-                    | Op::Rotr
-                    | Op::Smax => {
+                    RuleOp::Binary | RuleOp::Mul | RuleOp::Udiv | RuleOp::SignedDivRem | RuleOp::Urem
+                    | RuleOp::And | RuleOp::OrShift | RuleOp::Rotate => {
                         let a = resolve_alias(o.value().0, &plans);
                         let b = resolve_alias(o.value().0, &plans);
                         let (ca_opt, ca_col) = env.resolve_const(a);
@@ -3804,31 +4107,33 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             }
                         }
                     }
-                    Op::Neg | Op::Not => {
+                    RuleOp::Unary => {
                         let a = resolve_alias(o.value().0, &plans);
                         let (ca, col) = env.resolve_const(a);
-                        if let Some((va, _)) = ca {
-                            chosen = RewritePlan::ConstInt(arith::unary(op, va, width));
+                        if let Some(value) = ca.and_then(|(va, _)| arith::unary(op, va, width)) {
+                            chosen = RewritePlan::ConstInt(value);
                             used_color = col;
                         }
                     }
-                    Op::Zext | Op::Sext | Op::Trunc => {
+                    RuleOp::Convert => {
                         let a = resolve_alias(o.value().0, &plans);
                         let (ca_opt, ca_col) = env.resolve_const(a);
                         if let Some((va, src_w)) = ca_opt {
-                            chosen = RewritePlan::ConstInt(arith::convert(op, va, src_w, width));
-                            used_color = ca_col;
+                            if let Some(value) = arith::convert(op, va, src_w, width) {
+                                chosen = RewritePlan::ConstInt(value);
+                                used_color = ca_col;
+                            }
                         } else if op == Op::Trunc
-                            && matches!(view.op(a as usize), Op::Zext | Op::Sext)
+                            && matches!(view.op(to_idx(a)), Op::Zext | Op::Sext)
                         {
-                            let mut ao = view.operands(a as usize);
+                            let mut ao = view.operands(to_idx(a));
                             let inner = resolve_alias(ao.value().0, &plans);
                             if view.ty(Value(inner)) == ty {
                                 chosen = RewritePlan::Alias(inner);
                             }
                         }
                     }
-                    Op::Icmp => {
+                    RuleOp::Icmp => {
                         let cond = o.int_cond();
                         let a = resolve_alias(o.value().0, &plans);
                         let b = resolve_alias(o.value().0, &plans);
@@ -3845,9 +4150,9 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             }
                         }
                     }
-                    other_egraph_ops!() | Op::Select | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store
-                     | Op::Asm | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
-                     | Op::Return | Op::AsmBr => {}
+                    RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::SlotLifetime
+                    | RuleOp::Load | RuleOp::Store | RuleOp::StackAccess | RuleOp::Jump
+                    | RuleOp::Br | RuleOp::Switch | RuleOp::Return => {}
                 }
 
                 // Unified Lean-4-verified rewrite table (30 rules from `BlazeSemantics.RewriteVerify.verifiedRules`).
@@ -3882,24 +4187,9 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 // Remaining non-duplicate identities, known-bits masks, and Icmp prover.
                 if chosen == RewritePlan::Keep {
                     let mut o = view.operands(inst);
-                    match op {
-                        Op::Add
-                        | Op::Sub
-                        | Op::Mul
-                        | Op::Udiv
-                        | Op::Sdiv
-                        | Op::Urem
-                        | Op::Srem
-                        | Op::And
-                        | Op::Or
-                        | Op::Xor
-                        | Op::Shl
-                        | Op::Lshr
-                        | Op::Ashr
-                        | Op::Umin
-                        | Op::Umax
-                        | Op::Smin
-                        | Op::Smax => {
+                    match class {
+                        RuleOp::Binary | RuleOp::Mul | RuleOp::Udiv | RuleOp::SignedDivRem | RuleOp::Urem
+                        | RuleOp::And | RuleOp::OrShift => {
                             let a = resolve_alias(o.value().0, &plans);
                             let b = resolve_alias(o.value().0, &plans);
                             let (ca_opt, ca_col) = env.resolve_const(a);
@@ -3915,39 +4205,65 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                                 };
 
                             // Identities outside the 30-rule Lean table + known-bits mask elim.
-                            match (op, rconst) {
-                                (Op::Or | Op::Shl | Op::Lshr | Op::Ashr, Some(0)) => {
+                            match (class, rconst) {
+                                (RuleOp::OrShift, Some(0)) => {
                                     chosen = RewritePlan::Alias(lhs);
                                     used_color = rconst_col;
                                 }
-                                (Op::Udiv, Some(1)) => {
+                                (RuleOp::Udiv, Some(1)) => {
                                     chosen = RewritePlan::Alias(lhs);
                                     used_color = rconst_col;
                                 }
-                                (Op::Urem, Some(1)) => {
+                                (RuleOp::Urem, Some(1)) => {
                                     chosen = RewritePlan::ConstInt(0);
                                     used_color = rconst_col;
                                 }
-                                (Op::And, Some(c)) if c == wmask => {
+                                (RuleOp::And, Some(c)) if c == wmask => {
                                     chosen = RewritePlan::Alias(lhs);
                                     used_color = rconst_col;
                                 }
-                                (Op::And, Some(m)) => {
-                                    let global = facts.base_fact(lhs as usize).bits.zeros;
+                                (RuleOp::And, Some(m)) => {
+                                    let global = facts.base_fact(to_idx(lhs)).bits.zeros;
                                     let known = (global | m) & wmask == wmask;
-                                    if known || (facts.known_bits(Block(b_u32), lhs as usize).zeros | m) & wmask == wmask {
+                                    if known || (facts.known_bits(Block(b_u32), to_idx(lhs)).zeros | m) & wmask == wmask {
                                         chosen = RewritePlan::Alias(lhs);
                                         used_color = rconst_col || !known;
                                     }
                                 }
-                                (Op::And, None)
-                                | (Op::Or | Op::Shl | Op::Lshr | Op::Ashr, None | Some(1..))
-                                | (Op::Udiv | Op::Urem, None | Some(0 | 2..))
-                                | (other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Sdiv
-                                    | Op::Srem | Op::Xor | Op::Not | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-                                    | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive
-                                    | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress
-                                    | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::AsmBr, _) => {}
+                                (RuleOp::And, None)
+                                | (RuleOp::OrShift, None | Some(1..))
+                                | (RuleOp::Udiv | RuleOp::Urem, None | Some(0 | 2..))
+                                | (RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic
+                                    | RuleOp::Rotate | RuleOp::Binary
+                                    | RuleOp::Mul | RuleOp::Unary
+                                    | RuleOp::SignedDivRem | RuleOp::Icmp
+                                    | RuleOp::Convert
+                                    | RuleOp::SlotLifetime | RuleOp::Load
+                                    | RuleOp::Store | RuleOp::StackAccess
+                                    | RuleOp::Jump | RuleOp::Br
+                                    | RuleOp::Switch | RuleOp::Return, _) => {}
+                            }
+
+                            if chosen == RewritePlan::Keep && matches!(op, Op::And | Op::Lshr | Op::Shl) {
+                                if let Some(c) = rconst {
+                                    // Scalar integer widths are powers of two.
+                                    let shift = rule_int::<u32>(c & u128::from(width - 1))?;
+                                    let want = if op == Op::And {
+                                        c
+                                    } else if op == Op::Lshr {
+                                        wmask << shift
+                                    } else {
+                                        wmask >> shift
+                                    };
+                                    match demanded_value(view, facts, Value(lhs), want & wmask, 6) {
+                                        None => chosen = RewritePlan::ConstInt(0),
+                                        Some(v) if v.0 != lhs => {
+                                            chosen = RewritePlan::BinaryWithConst { op, lhs: v.0, rhs_const: c };
+                                        }
+                                        Some(_) => {}
+                                    }
+                                    used_color |= rconst_col && chosen != RewritePlan::Keep;
+                                }
                             }
 
                             // Min/max self-operand identities (not in the 30-rule Lean table).
@@ -3964,7 +4280,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                                 }
                             }
                         }
-                        Op::Icmp => {
+                        RuleOp::Icmp => {
                             let cond = o.int_cond();
                             let a = resolve_alias(o.value().0, &plans);
                             let b = resolve_alias(o.value().0, &plans);
@@ -3989,10 +4305,10 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                                 }
                             }
                         }
-                        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Neg | Op::Not | Op::Select | Op::Zext | Op::Sext
-                         | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm
-                         | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
-                         | Op::Return | Op::AsmBr => {}
+                        RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate
+                        | RuleOp::Unary | RuleOp::Convert | RuleOp::SlotLifetime
+                        | RuleOp::Load | RuleOp::Store | RuleOp::StackAccess
+                        | RuleOp::Jump | RuleOp::Br | RuleOp::Switch | RuleOp::Return => {}
                     }
                 }
 
@@ -4019,35 +4335,40 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
 
             if rewrites_left > 0 && chosen == RewritePlan::Keep {
                 let mut o = view.operands(inst);
-                match op {
-                    Op::PtrAdd if !loop_params.is_empty() => {
+                match class {
+                    RuleOp::Intrinsic if cpu => {
+                        if let Some(plan) = powi_plan(view, inst, &plans) {
+                            chosen = plan;
+                        }
+                    }
+                    RuleOp::PtrAdd if !loop_params.is_empty() => {
                         let ptr = o.value();
                         let step = o.value();
                         if loop_params.contains(&ptr.index()) {
                             if let Some((bits, width)) = const_int(&view, step.index()) {
                                 if let Ok(delta) = i32::try_from(sign_extend(bits, width)) {
                                     if delta != 0 {
-                                        bumps[ptr.index() - loop_params.start] = Some((Value(inst as u32), delta));
+                                        *bumps.get_mut(ptr.index() - loop_params.start).ok_or(RULE_BOUNDS)? = Some((Value(rule_int::<u32>(inst)?), delta));
                                     }
                                 }
                             }
                         }
                     }
-                    Op::Load | Op::Store if !loop_params.is_empty() => {
+                    RuleOp::Load | RuleOp::Store if !loop_params.is_empty() => {
                         if op == Op::Store {
                             o.value();
                         }
                         let ptr = o.value();
                         let offset = o.offset();
                         if loop_params.contains(&ptr.index()) {
-                            if let Some((base, delta)) = bumps[ptr.index() - loop_params.start] {
+                            if let Some((base, delta)) = *bumps.get(ptr.index() - loop_params.start).ok_or(RULE_BOUNDS)? {
                                 if let Some(offset) = offset.checked_sub(delta) {
                                     chosen = RewritePlan::RebasedMem { base, offset };
                                 }
                             }
                         }
                     }
-                    Op::Memcmp if cpu && slicecmp_count < 8 => {
+                    RuleOp::Memcmp if cpu && slicecmp_count < 8 => {
                         let (a, b, len) = (o.value(), o.value(), o.value());
                         let constant_len = const_int(&view, len.index()).map(|(c, _)| c);
                         if !constant_len.is_some_and(|c| c <= 16) && !slicecmp_tail(view, a, b, len) {
@@ -4056,24 +4377,24 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             slicecmp_count += 1;
                         }
                     }
-                    Op::Switch if lut_enabled && lut_count < luts.len() => {
+                    RuleOp::Switch if lut_enabled && lut_count < luts.len() => {
                         if let Some(lut) = dense_switch_lut(view, inst, live_out.as_slice()) {
-                            luts[lut_count] = Some(lut);
-                            chosen = RewritePlan::SwitchLut(lut_count as u8);
+                            *luts.get_mut(lut_count).ok_or(RULE_BOUNDS)? = Some(lut);
+                            chosen = RewritePlan::SwitchLut(rule_int::<u8>(lut_count)?);
                             lut_count += 1;
                         }
                     }
-                    other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-                     | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-                     | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select
-                     | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store
-                     | Op::Asm | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
-                     | Op::Return | Op::AsmBr => {}
+                    RuleOp::Other | RuleOp::PtrAdd | RuleOp::Memcmp | RuleOp::Intrinsic | RuleOp::Rotate
+                    | RuleOp::Binary | RuleOp::Mul | RuleOp::Unary | RuleOp::Udiv
+                    | RuleOp::SignedDivRem | RuleOp::Urem | RuleOp::And | RuleOp::OrShift
+                    | RuleOp::Icmp | RuleOp::Convert | RuleOp::SlotLifetime | RuleOp::Load
+                    | RuleOp::Store | RuleOp::StackAccess | RuleOp::Jump | RuleOp::Br
+                    | RuleOp::Switch | RuleOp::Return => {}
                 }
             }
 
             if chosen != RewritePlan::Keep {
-                plans[inst] = chosen;
+                *plans.get_mut(inst).ok_or(RULE_BOUNDS)? = chosen;
                 rewrites_left = rewrites_left.saturating_sub(1);
                 if !matches!(chosen, RewritePlan::RebasedMem { .. }) {
                     stats.egraph_rewrites_applied += 1;
@@ -4098,8 +4419,8 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 None => {
                     if let Some((cv, _)) = colored.const_in_color::<P>(cfg, b_u32, cond_v) {
                         Some((cv != 0, true))
-                    } else if view.op(cond_v as usize) == Op::Icmp {
-                        let mut co = view.operands(cond_v as usize);
+                    } else if view.op(to_idx(cond_v)) == Op::Icmp {
+                        let mut co = view.operands(to_idx(cond_v));
                         let cond = co.int_cond();
                         let a = resolve_alias(co.value().0, &plans);
                         let b = resolve_alias(co.value().0, &plans);
@@ -4129,7 +4450,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
 
             if let Some((dir, col_hit)) = proven {
                 let live_idx = if dir { 0u32 } else { 1u32 };
-                br_fold[b_u32 as usize] = live_idx;
+                *br_fold.get_mut(to_idx(b_u32)).ok_or(RULE_BOUNDS)? = live_idx;
                 rewrites_left = rewrites_left.saturating_sub(1);
                 if col_hit {
                     stats.colored_branch_facts_used =
@@ -4145,30 +4466,30 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
 
     // 5. Recompute reachable blocks after BCE branch folding so dead trap blocks are pruned.
     let mut reachable = guard_vec(with alloc = alloc { Vec::from_elem(false, n_blocks) }, alloc);
-    let mut work = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks) }, alloc);
-    reachable[0] = true;
+    let mut work = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks.min(MAX_INITIAL_ROWS)) }, alloc);
+    *reachable.get_mut(0).ok_or(RULE_BOUNDS)? = true;
     with alloc = alloc {
         work.push(0u32);
     }
     while let Some(b) = work.pop() {
         let term = view.terminator(Block(b));
-        let fold = br_fold[b as usize];
+        let fold = *br_fold.get(to_idx(b)).ok_or(RULE_BOUNDS)?;
         if view.op(term) == Op::Br && fold != NONE_U32 {
             let mut o = view.operands(term);
-            let _ = o.value();
+            o.value();
             let t0 = o.target().block.0;
             let t1 = o.target().block.0;
             let chosen_target = if fold == 0 { t0 } else { t1 };
-            if !reachable[chosen_target as usize] {
-                reachable[chosen_target as usize] = true;
+            if !*reachable.get(to_idx(chosen_target)).ok_or(RULE_BOUNDS)? {
+                *reachable.get_mut(to_idx(chosen_target)).ok_or(RULE_BOUNDS)? = true;
                 with alloc = alloc {
                     work.push(chosen_target);
                 }
             }
         } else {
             for &succ in cfg.succs(b) {
-                if !reachable[succ as usize] {
-                    reachable[succ as usize] = true;
+                if !*reachable.get(to_idx(succ)).ok_or(RULE_BOUNDS)? {
+                    *reachable.get_mut(to_idx(succ)).ok_or(RULE_BOUNDS)? = true;
                     with alloc = alloc {
                         work.push(succ);
                     }
@@ -4181,21 +4502,24 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
     let mut used_outside_block =
         guard_vec(with alloc = alloc { Vec::from_elem(false, n_insts) }, alloc);
     for &b_u32 in &cfg.rpo {
-        if !reachable[b_u32 as usize] {
+        if !*reachable.get(to_idx(b_u32)).ok_or(RULE_BOUNDS)? {
             continue;
         }
         let range = view.block(Block(b_u32));
         for inst in range.start..range.end {
-            plans[inst].each_value(view, inst, |old_v| {
+            let mut invalid = false;
+            plans.get(inst).ok_or(RULE_BOUNDS)?.each_value(view, inst, |old_v| {
                 let rv = resolve_alias(old_v, &plans);
-                if block_of[rv as usize] != b_u32 {
-                    used_outside_block[rv as usize] = true;
+                if block_of.get(to_idx(rv)) != Some(&b_u32) {
+                    if let Some(row) = used_outside_block.get_mut(to_idx(rv)) { *row = true; }
+                    else { invalid = true; }
                 }
             });
+            if invalid { return Err(RULE_BOUNDS); }
         }
     }
 
-    let mut dp_plans_raw = with alloc = alloc { Vec::<Option<BlockDpPlan>>::with_capacity(n_blocks) };
+    let mut dp_plans_raw = with alloc = alloc { Vec::<Option<BlockDpPlan>>::with_capacity(n_blocks.min(MAX_INITIAL_ROWS)) };
     for _ in 0..n_blocks {
         with alloc = alloc {
             dp_plans_raw.push(None);
@@ -4211,9 +4535,10 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
     });
     let mut any_dp_rewrite = false;
     for &b_u32 in &cfg.rpo {
-        if !reachable[b_u32 as usize] {
+        if !*reachable.get(to_idx(b_u32)).ok_or(RULE_BOUNDS)? {
             continue;
         }
+        let slot = dp_plans.get_mut(to_idx(b_u32)).ok_or(RULE_BOUNDS)?;
         if let Some(dp_plan) = build_and_extract_block_dp(
             view,
             b_u32,
@@ -4222,7 +4547,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
             &mut stats,
             alloc,
         )? {
-            if let Some(old) = blaze_own::replace_linear(&mut dp_plans[b_u32 as usize], Some(dp_plan)) {
+            if let Some(old) = blaze_own::replace_linear(slot, Some(dp_plan)) {
                 old.drop_with_alloc(alloc);
             }
             any_dp_rewrite = true;
@@ -4243,16 +4568,16 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_insts) },
         alloc,
     );
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_insts / 4 + 8) }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks + 8) }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity((n_insts / 4 + 8).min(MAX_INITIAL_ROWS)) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks.saturating_add(8).min(MAX_INITIAL_ROWS)) }, alloc);
 
     for &b_u32 in &cfg.rpo {
-        let b = b_u32 as usize;
-        if !reachable[b] {
+        let b = to_idx(b_u32);
+        if !*reachable.get(b).ok_or(RULE_BOUNDS)? {
             continue;
         }
         let new_b = writer.begin_block(view.block_kind(Block(b_u32)));
-        block_map[b] = new_b.0;
+        *block_map.get_mut(b).ok_or(RULE_BOUNDS)? = new_b.0;
         let continuation_kind = if view.block_kind(Block(b_u32)) == BlockKind::Cold {
             BlockKind::Cold
         } else {
@@ -4264,33 +4589,34 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
 
         for inst in range.start..range.end {
             // Handle folded `Br` -> unconditional `Jump`.
-            if inst == range.end - 1 && view.op(inst) == Op::Br && br_fold[b] != NONE_U32 {
+            if inst == range.end - 1 && view.op(inst) == Op::Br && *br_fold.get(b).ok_or(RULE_BOUNDS)? != NONE_U32 {
                 let mut o = view.operands(inst);
-                let _ = o.value();
+                o.value();
                 let t0 = o.target();
                 let t1 = o.target();
-                let chosen = if br_fold[b] == 0 { t0 } else { t1 };
+                let chosen = if *br_fold.get(b).ok_or(RULE_BOUNDS)? == 0 { t0 } else { t1 };
                 let target_old = chosen.block.0;
                 let mut mapped_args = guard_vec(
-                    with alloc = alloc { Vec::with_capacity(chosen.args.len()) },
+                    with alloc = alloc { Vec::with_capacity(chosen.args.len().min(MAX_INITIAL_ROWS)) },
                     alloc,
                 );
                 let mut arg_old_ids = guard_vec(
-                    with alloc = alloc { Vec::with_capacity(chosen.args.len()) },
+                    with alloc = alloc { Vec::with_capacity(chosen.args.len().min(MAX_INITIAL_ROWS)) },
                     alloc,
                 );
                 for arg in chosen.args.iter() {
                     let ra = resolve_alias(arg.0, &plans);
+                    let mapped = *val_map.get(to_idx(ra)).ok_or(RULE_BOUNDS)?;
                     with alloc = alloc {
-                        mapped_args.push(Value(val_map[ra as usize]));
+                        mapped_args.push(Value(mapped));
                         arg_old_ids.push(ra);
                     }
                 }
-                let mapped_blk = block_map[target_old as usize];
+                let mapped_blk = *block_map.get(to_idx(target_old)).ok_or(RULE_BOUNDS)?;
                 let extra_at = writer.jump(
                     Block(mapped_blk),
                     mapped_args.as_slice(),
-                    view.locs[inst],
+                    *view.locs.get(inst).ok_or(RULE_BOUNDS)?,
                 );
                 if mapped_blk == NONE_U32 {
                     with alloc = alloc {
@@ -4298,7 +4624,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                     }
                 }
                 for (k, &old_v) in arg_old_ids.as_slice().iter().enumerate() {
-                    if val_map[old_v as usize] == NONE_U32 {
+                    if *val_map.get(to_idx(old_v)).ok_or(RULE_BOUNDS)? == NONE_U32 {
                         with alloc = alloc {
                             val_fixups.push((FixupSite::Extra(extra_at + 2 + k), old_v));
                         }
@@ -4309,10 +4635,10 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
 
             // If this instruction belongs to an extracted Treewidth DP component, emit lazily in
             // topological order (shared subexpressions emit once; unselected dead ops are skipped).
-            if let Some(dp_plan) = dp_plans[b].as_ref() {
-                let cid = dp_plan.inst_to_class[inst - dp_plan.block_start_inst];
-                if cid != NONE_U16 && dp_plan.in_dp_component[cid as usize] {
-                    if dp_plan.selected[cid as usize] {
+            if let Some(dp_plan) = dp_plans.get(b).ok_or(RULE_BOUNDS)?.as_ref() {
+                let cid = *dp_plan.inst_to_class.get(inst - dp_plan.block_start_inst).ok_or(RULE_BOUNDS)?;
+                if cid != NONE_U16 && *dp_plan.in_dp_component.get(usize::from(cid)).ok_or(RULE_BOUNDS)? {
+                    if *dp_plan.selected.get(usize::from(cid)).ok_or(RULE_BOUNDS)? {
                         let new_v = emit_dp_class(
                             dp_plan,
                             cid,
@@ -4322,19 +4648,19 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             plans.as_slice(),
                             &mut val_fixups,
                             alloc,
-                        );
-                        val_map[inst] = new_v;
+                        )?;
+                        *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = new_v;
                     }
                     continue;
                 }
             }
 
-            let ty = view.ty(Value(inst as u32));
-            let loc = view.locs[inst];
+            let ty = view.ty(Value(rule_int::<u32>(inst)?));
+            let loc = *view.locs.get(inst).ok_or(RULE_BOUNDS)?;
             // In RPO a dominating operand must already exist. These expansions
             // inspect its type immediately, before deferred fixups can run.
             let map_value = |v: Value| {
-                let mapped = val_map[resolve_alias(v.0, &plans) as usize];
+                let mapped = *val_map.get(to_idx(resolve_alias(v.0, &plans))).ok_or(RULE_BOUNDS)?;
                 if mapped == NONE_U32 {
                     return Err(RuleError::Malformed {
                         pass: "rules",
@@ -4343,19 +4669,35 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 }
                 Ok(Value(mapped))
             };
-            match plans[inst] {
+            match *plans.get(inst).ok_or(RULE_BOUNDS)? {
                 RewritePlan::Alias(target) => {
                     let rt = resolve_alias(target, &plans);
-                    val_map[inst] = val_map[rt as usize];
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = *val_map.get(to_idx(rt)).ok_or(RULE_BOUNDS)?;
                 }
                 RewritePlan::ConstInt(c) => {
-                    let v = writer.iconst(ty, c, loc);
-                    val_map[inst] = v.0;
+                    let v = writer.iconst(ty, c, loc)?;
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = v.0;
+                }
+                RewritePlan::Powi { base, exponent } => {
+                    let x = map_value(base)?;
+                    let one = if exponent > 0 {
+                        x
+                    } else if ty == Ty::F32 {
+                        writer.push_raw(Op::Fconst, Flags::NONE, ty, 1f32.to_bits(), 0, loc)
+                    } else {
+                        let at = rule_int::<u32>(writer.func.extra.len())?;
+                        writer.func.extra.push(0);
+                        writer.func.extra.push(rule_int::<u32>(1f64.to_bits() >> 32)?);
+                        writer.push_raw(Op::FconstWide, Flags::NONE, ty, at, 0, loc)
+                    };
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = expand_small_powi(exponent, x, one, |op, a, b| {
+                        writer.binary(op, Flags::NONE, ty, a, b, loc)
+                    }).0;
                 }
                 RewritePlan::BinaryWithConst { op, lhs, rhs_const } => {
                     let rl = resolve_alias(lhs, &plans);
-                    let c_val = writer.iconst(ty, rhs_const, loc);
-                    let lhs_mapped = val_map[rl as usize];
+                    let c_val = writer.iconst(ty, rhs_const, loc)?;
+                    let lhs_mapped = *val_map.get(to_idx(rl)).ok_or(RULE_BOUNDS)?;
                     let extra_pos = writer.func.extra.len();
                     let v = writer.binary(op, Flags::NONE, ty, Value(lhs_mapped), c_val, loc);
                     if lhs_mapped == NONE_U32 {
@@ -4363,13 +4705,13 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             val_fixups.push((FixupSite::Extra(extra_pos), rl));
                         }
                     }
-                    val_map[inst] = v.0;
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = v.0;
                 }
                 RewritePlan::Binary { op, lhs, rhs } => {
                     let rl = resolve_alias(lhs, &plans);
                     let rr = resolve_alias(rhs, &plans);
-                    let lhs_mapped = val_map[rl as usize];
-                    let rhs_mapped = val_map[rr as usize];
+                    let lhs_mapped = *val_map.get(to_idx(rl)).ok_or(RULE_BOUNDS)?;
+                    let rhs_mapped = *val_map.get(to_idx(rr)).ok_or(RULE_BOUNDS)?;
                     let extra_pos = writer.func.extra.len();
                     let v = writer.binary(
                         op,
@@ -4389,19 +4731,21 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             val_fixups.push((FixupSite::Extra(extra_pos + 1), rr));
                         }
                     }
-                    val_map[inst] = v.0;
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = v.0;
                 }
                 RewritePlan::RebasedMem { base, offset } => {
                     let ptr = map_value(base)?;
-                    let flags = view.flags(inst);
-                    let attrs = view.attrs[inst];
+                    // The effective address is unchanged, but a wrapping bump may
+                    // leave the allocation before the new offset brings it back.
+                    let flags = view.flags(inst).without(Flags::INBOUNDS);
+                    let attrs = *view.attrs.get(inst).ok_or(RULE_BOUNDS)?;
                     let v = if view.op(inst) == Op::Load {
                         writer.load(ty, flags, ptr, offset, attrs, loc)
                     } else {
                         let value = map_value(view.operands(inst).value())?;
                         writer.store(flags, value, ptr, offset, attrs, loc)
                     };
-                    val_map[inst] = v.0;
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = v.0;
                     stats.bump_rewrites += 1;
                     stats.egraph_rewrites_applied += 1;
                 }
@@ -4409,15 +4753,17 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                     let mut o = view.operands(inst);
                     let (a, b, len) = (o.value(), o.value(), o.value());
                     let value = lower_slicecmp_fast_guards(
-                        &mut writer, map_value(a)?, map_value(b)?, map_value(len)?,
+                        &mut writer, ptr_ty, map_value(a)?, map_value(b)?, map_value(len)?,
                         view.ty(len), constant_len, nonzero, continuation_kind, loc,
-                    );
-                    val_map[inst] = value.0;
+                    )?;
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = value.0;
                     stats.slicecmp_inlined += 1;
                 }
                 RewritePlan::SwitchLut(index) => {
+                    let lut = luts.get(usize::from(index)).copied().flatten()
+                        .ok_or(RuleError::Malformed { pass: "rules", detail: "missing planned switch LUT" })?;
                     lower_dense_switch_luts(
-                        view, inst, luts[index as usize].expect("planned switch LUT"), &mut writer,
+                        view, ptr_ty, inst, lut, &mut writer,
                         map_value, block_map.as_slice(), &mut blk_fixups, continuation_kind,
                     )?;
                     stats.switch_lut_emitted += 1;
@@ -4428,7 +4774,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             val_fixups.push((site, old_v));
                         }
                     };
-                    val_map[inst] = rule_data::emit_matched_rhs(
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = rule_data::emit_matched_rhs(
                         rhs,
                         ty,
                         loc,
@@ -4436,7 +4782,7 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                         val_map.as_slice(),
                         |v| resolve_alias(v, &plans),
                         &mut push_fixup,
-                    );
+                    )?;
                 }
                 RewritePlan::Keep => {
                     let v = writer.copy_inst_remapped(
@@ -4444,9 +4790,9 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                         inst,
                         |old_v| {
                             let rv = resolve_alias(old_v, &plans);
-                            val_map[rv as usize]
+                            val_map.get(to_idx(rv)).copied().unwrap_or(NONE_U32)
                         },
-                        |old_b| block_map[old_b as usize],
+                        |old_b| block_map.get(to_idx(old_b)).copied().unwrap_or(NONE_U32),
                         |site, old_v| {
                             let rv = resolve_alias(old_v, &plans);
                             with alloc = alloc {
@@ -4459,31 +4805,31 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                             }
                         },
                     );
-                    val_map[inst] = v.0;
+                    *val_map.get_mut(inst).ok_or(RULE_BOUNDS)? = v.0;
                 }
             }
         }
     }
 
     for &(site, old_v) in val_fixups.as_slice() {
-        let mapped = val_map[old_v as usize];
+        let mapped = *val_map.get(to_idx(old_v)).ok_or(RULE_BOUNDS)?;
         if mapped == NONE_U32 {
             return Err(RuleError::Malformed {
                 pass: "rules",
                 detail: "unresolved forward value after rewrite",
             });
         }
-        writer.patch(site, mapped);
+        writer.patch(site, mapped)?;
     }
     for &(site, old_b) in blk_fixups.as_slice() {
-        let mapped = block_map[old_b as usize];
+        let mapped = *block_map.get(to_idx(old_b)).ok_or(RULE_BOUNDS)?;
         if mapped == NONE_U32 {
             return Err(RuleError::Malformed {
                 pass: "rules",
                 detail: "unresolved forward block after rewrite",
             });
         }
-        writer.patch(site, mapped);
+        writer.patch(site, mapped)?;
     }
 
     let func = writer.finish_verified("rules")?;

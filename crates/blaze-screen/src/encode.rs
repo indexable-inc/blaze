@@ -23,25 +23,17 @@ use crate::test_tui::{TestTuiAction, encode_test_tui_action};
 /// it is. An erase is EL from the cursor: what the draw wrote, and nothing before it.
 pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     match frame {
+        StatusFrame::Remote { cols: 0, .. } => Ok(()),
+        StatusFrame::Draw(line) if line.cols == 0 => Ok(()),
+        StatusFrame::DrawBlock(block) if block.cols == 0 => Ok(()),
         StatusFrame::Remote { label, cols, unicode } => {
             out.write_str("\x1b[?2026h\x1b[?7l\r\x1b[2K")?;
-            let mut text = LineBuf::<{ crate::TARGET_BYTES + 3 }>::new();
             let end = if *unicode { "…" } else { "..." };
             let room = usize::from(*cols).saturating_sub(1);
-            let mut left = room.saturating_sub(columns(end));
-            for cluster in blaze_unicode::graphemes(label) {
-                if cluster.chars().any(char::is_control) {
-                    continue;
-                }
-                let width = blaze_unicode::str_width(cluster);
-                if width > left {
-                    break;
-                }
-                text.write_str(cluster)?;
-                left -= width;
-            }
-            fitting(&mut text, end, room)?;
-            painted(out, terminal, Token::Dim, text.as_str())?;
+            styled(out, terminal, Token::Dim, |out| {
+                let used = fitting(out, label, room.saturating_sub(columns(end)))?;
+                fitting(out, end, room - used).map(drop)
+            })?;
             out.write_str("\x1b[?7h\x1b[?2026l")
         }
         StatusFrame::EraseRemote => out.write_str("\r\x1b[2K"),
@@ -66,13 +58,12 @@ pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn
             write_osc_progress(out, osc_progress(block.progress, cap), terminal.progress, terminal.tmux)
         }
         StatusFrame::EnterAltScreen(dash) | StatusFrame::DrawDashboard(dash) => {
-            if matches!(frame, StatusFrame::EnterAltScreen(_)) {
-                if dash.prev_inline_rows > 0 {
-                    encode_erase_lines(dash.prev_inline_rows, out)?;
-                }
-                out.write_str("\x1b[?1049h\x1b[?25l")?;
+            if dash.rows == 0 || dash.cols == 0 {
+                return Ok(());
             }
-            crate::dashboard::encode_dashboard(dash, terminal, out)?;
+            let enter = matches!(frame, StatusFrame::EnterAltScreen(_))
+                .then_some(dash.prev_inline_rows.min(dash.rows));
+            alt_frame(out, enter, |out| crate::dashboard::encode_dashboard(dash, terminal, out))?;
             let osc = if dash.snapshot.total == 0 {
                 OscProgress::Indeterminate
             } else {
@@ -102,7 +93,7 @@ fn osc_progress(progress: Option<(u32, u32)>, cap: u8) -> OscProgress {
             let pct = u64::from(done.min(total)) * 100 / u64::from(total);
             OscProgress::Normal(u8::try_from(pct).unwrap_or(100).min(cap))
         }
-        _ => OscProgress::Indeterminate,
+        Some(_) | None => OscProgress::Indeterminate,
     }
 }
 
@@ -133,13 +124,42 @@ fn write_bar(
 
 pub(super) fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
     if rows <= 1 {
+        return erase_rows(rows, out);
+    }
+    out.write_str("\x1b[?2026h")?;
+    erase_rows(rows, out)?;
+    out.write_str("\x1b[?2026l")
+}
+
+fn erase_rows(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows == 1 {
         return out.write_str("\x1b[K");
     }
-    out.write_str("\x1b[?2026h\r\x1b[2K")?;
+    out.write_str("\r\x1b[2K")?;
     for _ in 1..rows {
         out.write_str("\r\n\x1b[2K")?;
     }
-    write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
+    write!(out, "\r\x1b[{}A", rows - 1)
+}
+
+/// One synchronized update covers the old inline rows, screen switch and first paint.
+/// DEC 2026 does not nest, so erasing here must not end the update early.
+pub(super) fn alt_frame(
+    out: &mut dyn fmt::Write,
+    enter_from_rows: Option<u16>,
+    render: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result,
+) -> fmt::Result {
+    out.write_str("\x1b[?2026h")?;
+    if let Some(rows) = enter_from_rows {
+        erase_rows(rows, out)?;
+        out.write_str("\x1b[?1049h\x1b[?25l")?;
+    }
+    out.write_str("\x1b[?7l\x1b[H")?;
+    render(out)?;
+    out.write_str("\x1b[?7h\x1b[?2026l")
 }
 
 /// Formats `ms` as a compact live timer (`0.4s`, `42.1s`, `2m05s`).
@@ -184,43 +204,40 @@ fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt
         return Ok(());
     }
     let glyph = if block.unicode { spinner(block.elapsed_ms) } else { "> " };
-    let mut cmd = LineBuf::<32>::new();
-    let _ = write!(cmd, "blaze {}", block.command);
+    let prefix = "blaze ";
 
     let target = block.target.filter(|s| !s.is_empty());
 
-    let mut mid = LineBuf::<48>::new();
-    let mid_is_bar = match block.progress {
+    let mut bar = LineBuf::<64>::new();
+    let (mid, mid_token) = match block.progress {
         Some((done, total)) if total > 0 => {
             let cap = block.progress_cap.min(if block.active > 0 { 9 } else { 10 });
-            let _ = write_bar(&mut mid, done, total, block.unicode, 10, cap);
-            true
+            write_bar(&mut bar, done, total, block.unicode, 10, cap)?;
+            (bar.as_str(), Token::Number)
         }
-        _ => {
-            let _ = mid.write_str(block.verb);
-            false
-        }
+        Some(_) | None => (block.verb, Token::Dim),
     };
 
     let mut time = LineBuf::<24>::new();
-    let _ = write_timer(&mut time, block.elapsed_ms);
+    write_timer(&mut time, block.elapsed_ms)?;
 
     let mut active = LineBuf::<24>::new();
     if block.active > 0 {
-        let _ = write!(active, "({} active)", block.active);
+        write!(active, "({} active)", block.active)?;
     }
 
     let glyph_w = columns(glyph);
-    let cmd_w = columns(cmd.as_str());
+    let cmd_w = prefix.len() + columns(block.command);
     let head = glyph_w + cmd_w;
     if head > budget {
-        let used = fitting(out, glyph, budget)?;
-        return fitting(out, cmd.as_str(), budget.saturating_sub(used)).map(drop);
+        let mut used = fitting(out, glyph, budget)?;
+        used += fitting(out, prefix, budget - used)?;
+        return fitting(out, block.command, budget - used).map(drop);
     }
 
     let target_w = target.map_or(0, |t| 1 + columns(t));
     let time_w = columns(time.as_str());
-    let mid_w = columns(mid.as_str());
+    let mid_w = columns(mid);
     let active_w = columns(active.as_str());
 
     let show_time = head + 2 + time_w <= budget;
@@ -236,15 +253,17 @@ fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt
     let show_active = active_w > 0 && used + 2 + active_w <= budget;
 
     painted(out, terminal, Token::Running, glyph)?;
-    painted(out, terminal, Token::Emphasis, cmd.as_str())?;
-    if show_target && let Some(target_str) = target {
+    styled(out, terminal, Token::Emphasis, |out| {
+        out.write_str(prefix)?;
+        fitting(out, block.command, usize::MAX).map(drop)
+    })?;
+    if let Some(target_str) = target.filter(|_| show_target) {
         out.write_char(' ')?;
         painted(out, terminal, Token::Code, target_str)?;
     }
     if show_mid {
         out.write_str("  ")?;
-        let token = if mid_is_bar { Token::Number } else { Token::Dim };
-        painted(out, terminal, token, mid.as_str())?;
+        painted(out, terminal, mid_token, mid)?;
     }
     if show_time {
         out.write_str("  ")?;
@@ -279,33 +298,26 @@ fn block_group_row(
     let pad = 10usize.saturating_sub(label_w);
     let prefix_w = 2 + label_w + pad + 2;
     if prefix_w >= budget {
-        let mut used = fitting(out, "  ", budget)?;
-        used += fitting(out, label, budget.saturating_sub(used))?;
-        let _ = used;
-        return Ok(());
+        let used = fitting(out, "  ", budget)?;
+        return fitting(out, label, budget - used).map(drop);
     }
 
     // Build optional right-hand suffix (`  [external]` for build.rs, `  · <hint>` for Blaze).
-    let mut suffix = LineBuf::<64>::new();
-    let suffix_token = match group.kind {
-        WorkKind::BuildScript => {
-            let _ = suffix.write_str("  [external]");
-            Token::Warning
-        }
-        WorkKind::Blaze => {
-            if let Some(hint) = block.hint.filter(|s| !s.is_empty()) {
-                let sep = if block.unicode { "  · " } else { "  - " };
-                let _ = suffix.write_str(sep);
-                let _ = suffix.write_str(hint);
-            }
-            Token::Dim
-        }
-        WorkKind::Fetch | WorkKind::ProcMacro => Token::Dim,
+    // A dashboard root cause can exceed the inline hint's byte limit. Measure and
+    // write the borrowed text directly so a failed copy cannot leave just the separator.
+    let (sep, suffix, suffix_token) = match group.kind {
+        WorkKind::BuildScript => ("", "  [external]", Token::Warning),
+        WorkKind::Blaze => match block.hint.filter(|s| !s.is_empty()) {
+            Some(hint) => (if block.unicode { "  · " } else { "  - " }, hint, Token::Dim),
+            None => ("", "", Token::Dim),
+        },
+        WorkKind::Fetch | WorkKind::ProcMacro => ("", "", Token::Dim),
     };
 
     let avail = budget - prefix_w;
-    let suffix_w = columns(suffix.as_str());
-    let show_suffix = suffix_w > 0 && avail >= suffix_w + 16;
+    let text_w = columns(suffix);
+    let suffix_w = columns(sep) + text_w;
+    let show_suffix = text_w > 0 && avail >= suffix_w + 16;
     let items_room = if show_suffix { avail - suffix_w } else { avail };
 
     out.write_str("  ")?;
@@ -331,9 +343,9 @@ fn block_group_row(
     for item in group.items.iter().take(count).flatten() {
         let mut timer = LineBuf::<24>::new();
         if item.elapsed_ms >= 100 {
-            let _ = timer.write_str(" (");
-            let _ = write_timer(&mut timer, item.elapsed_ms);
-            let _ = timer.write_char(')');
+            timer.write_str(" (")?;
+            write_timer(&mut timer, item.elapsed_ms)?;
+            timer.write_char(')')?;
         }
         let name_w = columns(item.label);
         let timer_w = columns(timer.as_str());
@@ -377,7 +389,7 @@ fn block_group_row(
     let omitted = usize::from(group.extra).saturating_add(count.saturating_sub(shown));
     if omitted > 0 {
         let mut plus = LineBuf::<16>::new();
-        let _ = write!(plus, " +{omitted}");
+        write!(plus, " +{omitted}")?;
         let plus_w = columns(plus.as_str());
         if used + plus_w <= items_room {
             painted(out, terminal, Token::Dim, plus.as_str())?;
@@ -385,33 +397,48 @@ fn block_group_row(
     }
 
     if show_suffix {
-        painted(out, terminal, suffix_token, suffix.as_str())?;
+        styled(out, terminal, suffix_token, |out| {
+            out.write_str(sep)?;
+            fitting(out, suffix, text_w).map(drop)
+        })?;
     }
     Ok(())
 }
 
-/// The columns `text` takes, its control characters (which are never written) left out.
+fn cluster_width(cluster: &str) -> Option<usize> {
+    if cluster.chars().any(char::is_control) { None } else { Some(blaze_unicode::str_width(cluster)) }
+}
+
+/// Measure the same whole clusters that `fitting` emits.
 pub(super) fn columns(text: &str) -> usize {
-    text.chars().filter(|c| !c.is_control()).map(|c| blaze_unicode::char_width(c).unwrap_or(0)).sum()
+    if text.is_ascii() {
+        return text.bytes().filter(|b| !b.is_ascii_control()).count();
+    }
+    blaze_unicode::graphemes(text).filter_map(cluster_width).sum()
 }
 
 /// `text`'s characters that fit in `room` columns, control characters left out: the columns
 /// written.
 pub(super) fn fitting(out: &mut dyn fmt::Write, text: &str, room: usize) -> Result<usize, fmt::Error> {
     let mut used = 0;
-    for c in text.chars().filter(|c| !c.is_control()) {
-        let w = blaze_unicode::char_width(c).unwrap_or(0);
-        if used + w > room {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control()) {
+        let end = room.min(text.len());
+        out.write_str(text.get(..end).ok_or(fmt::Error)?)?;
+        return Ok(end);
+    }
+    for cluster in blaze_unicode::graphemes(text) {
+        let Some(w) = cluster_width(cluster) else { continue };
+        if w > room - used {
             break;
         }
-        out.write_char(c)?;
+        out.write_str(cluster)?;
         used += w;
     }
     Ok(used)
 }
 
 /// `text` in `token`'s colour on `terminal` (none on a terminal without colour).
-fn painted(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
+pub(super) fn painted(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
     styled(out, terminal, token, |out| fitting(out, text, usize::MAX).map(drop))
 }
 
@@ -431,6 +458,21 @@ pub(super) fn styled<T>(
     Ok(result)
 }
 
+/// Drop whole clusters from the front until the remaining suffix fits.
+pub(super) fn fitting_tail(text: &str, room: usize) -> &str {
+    let mut remaining = columns(text);
+    let mut tail = text;
+    for cluster in blaze_unicode::graphemes(text) {
+        // Skip bare path separators, never the base of a combining cluster.
+        if remaining <= room && cluster != ":" {
+            break;
+        }
+        remaining = remaining.saturating_sub(cluster_width(cluster).unwrap_or(0));
+        tail = tail.get(cluster.len()..).unwrap_or("");
+    }
+    tail
+}
+
 /// `path` in `room` columns: whole when it fits, else its first segment, the ellipsis and as
 /// much of its end as fits (`std::…stdio::_print`); `cut` when its start was dropped already.
 fn fit_path(out: &mut dyn fmt::Write, path: &str, cut: bool, room: usize, ellipsis: &str) -> fmt::Result {
@@ -442,24 +484,17 @@ fn fit_path(out: &mut dyn fmt::Write, path: &str, cut: bool, room: usize, ellips
         out.write_str(ellipsis)?;
         return fitting(out, path, room - e).map(drop);
     }
-    let head = match (cut, path.find("::")) {
-        (false, Some(at)) if columns(&path[..at + 2]) + e + 4 <= room => &path[..at + 2],
-        _ => "",
+    let (head, rest) = match path.split_inclusive("::").next() {
+        Some(head) if !cut && head.ends_with("::") && columns(head) + e + 4 <= room => {
+            (head, path.strip_prefix(head).ok_or(fmt::Error)?)
+        }
+        Some(_) | None => ("", path),
     };
     let tail_room = room.saturating_sub(columns(head) + e);
-    let mut start = path.len();
-    let mut used = 0;
-    for (at, c) in path.char_indices().rev() {
-        let w = if c.is_control() { 0 } else { blaze_unicode::char_width(c).unwrap_or(0) };
-        if used + w > tail_room || at < head.len() {
-            break;
-        }
-        used += w;
-        start = at;
-    }
+    let tail = fitting_tail(rest, tail_room);
     fitting(out, head, usize::MAX)?;
     out.write_str(ellipsis)?;
-    fitting(out, path[start..].trim_start_matches(':'), tail_room).map(drop)
+    fitting(out, tail, tail_room).map(drop)
 }
 
 /// The line's text in at most `cols - 1` columns: the glyph and the word, the path, the
@@ -473,12 +508,13 @@ fn status_text(line: &StatusLine<'_>, terminal: &Terminal, out: &mut dyn fmt::Wr
         (true, false) => ("▶ ", " · ", "…"),
         (false, _) => ("> ", " - ", "..."),
     };
-    let mut counts = LineBuf::<48>::new();
+    // 12 three-byte blocks, brackets, a space, two u32 counts and a slash.
+    let mut counts = LineBuf::<64>::new();
     match line.progress {
         Some((done, total)) if total > 0 => {
             write_bar(&mut counts, done, total, line.unicode, 12, 12)?;
         }
-        _ => match (line.made, line.found) {
+        Some(_) | None => match (line.made, line.found) {
             (0, 0) => {}
             (made, 0) => write!(counts, "{made} made")?,
             (0, found) => write!(counts, "{found} found")?,
@@ -504,9 +540,7 @@ fn status_text(line: &StatusLine<'_>, terminal: &Terminal, out: &mut dyn fmt::Wr
     painted(out, terminal, Token::Running, glyph)?;
     painted(out, terminal, Token::Emphasis, line.word)?;
     let room = budget.saturating_sub(fixed + 1);
-    if let Some(path) = line.path
-        && room >= 8
-    {
+    if let Some(path) = line.path.filter(|_| room >= 8) {
         out.write_char(' ')?;
         styled(out, terminal, Token::Code, |out| fit_path(out, path, line.cut, room, ellipsis))?;
     }

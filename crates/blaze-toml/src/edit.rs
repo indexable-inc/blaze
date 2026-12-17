@@ -11,12 +11,12 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::Value;
-use blaze_own::{String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, String, cap, cap::Vec, replace_linear};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 use crate::{
-    doc::{Document, Item, Kind, NONE, Origin, low, widen},
-    write::{WriteError, write_inline, write_key},
+    doc::{Document, Item, Kind, NONE, Origin, Span, high, low, narrow, widen},
+    write::{TextSink, WriteError, inline, key_to},
 };
 
 /// Why an edit was refused.
@@ -35,6 +35,7 @@ pub enum EditWhat<B: Allocator> {
     Overlap { at: usize },
     /// The value has no TOML form.
     Value(WriteError<B>),
+    Alloc(AllocFailure),
 }
 
 /// An edit refused: the byte offset of what it named, and why.
@@ -56,6 +57,7 @@ impl<B: Allocator> Show for EditError<B> {
             EditWhat::Index { index, len } => out.str("index ").int(*index).str(" is past the array's ").int(*len).str(" elements"),
             EditWhat::Overlap { at } => out.str("it overlaps another edit at byte ").int(*at),
             EditWhat::Value(error) => out.show(error),
+            EditWhat::Alloc(error) => out.debug(error),
         };
     }
 }
@@ -82,19 +84,33 @@ impl<B: Allocator> fmt::Debug for EditError<B> {
 
 impl<B: Allocator> core::error::Error for EditError<B> {}
 
-struct Splice<B: Allocator> {
+struct Splice {
     /// The order it was asked in, which orders two inserts at one place.
     seq: usize,
-    at: usize,
-    end: usize,
-    text: String<B>,
+    text: cap::String,
+    /// Empty only for non-assignments. Even an empty key is written as `""`.
+    key: core::ops::Range<usize>,
+    span: Span,
+    /// A header starts before EOF, leaving NONE free for root and inline keys.
+    header: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Splice>() == 64);
 
 /// Edits to one [`Document`], applied together by [`Edit::finish`].
 pub struct Edit<'d, 't, 'id, B: Allocator + Clone> {
     doc: &'d Document<'t, 'id>,
-    splices: Vec<Splice<B>, B>,
+    splices: Vec<Splice>,
     alloc: B,
+}
+
+impl<B: Allocator + Clone> Drop for Edit<'_, '_, '_, B> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        let owner = erased.handle();
+        replace_linear(&mut self.splices, Vec::new()).drop_with_fn(owner, |splice| splice.text.drop_with(owner));
+    }
 }
 
 fn blank(b: u8) -> bool {
@@ -107,7 +123,7 @@ fn comma_after(bytes: &[u8], mut at: usize) -> Option<usize> {
     loop {
         match bytes.get(at)? {
             b' ' | b'\t' | b'\n' | b'\r' => at += 1,
-            b'#' => at += bytes[at..].iter().position(|&b| b == b'\n')?,
+            b'#' => at += bytes.get(at..)?.iter().position(|&b| b == b'\n')?,
             b',' => return Some(at),
             _ => return None,
         }
@@ -117,7 +133,7 @@ fn comma_after(bytes: &[u8], mut at: usize) -> Option<usize> {
 impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     /// No edits yet to `doc`; the edits' texts and the result in `alloc`.
     pub fn new_in(doc: &'d Document<'t, 'id>, alloc: B) -> Edit<'d, 't, 'id, B> {
-        Edit { doc, splices: Vec::new_in(alloc.clone()), alloc }
+        Edit { doc, splices: Vec::new(), alloc }
     }
 
     fn mine(&self, item: &Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
@@ -127,15 +143,35 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         }
     }
 
-    fn text_of<V: Allocator>(&self, value: &Value<V>, at: usize) -> Result<String<B>, EditError<B>> {
-        let mut text = String::new_in(self.alloc.clone());
-        write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
-        Ok(text)
+    fn text_of<V: Allocator>(&self, value: &Value<V>, at: usize, scratch: Alloc<'_>) -> Result<cap::String, EditError<B>> {
+        with alloc = scratch {
+            let mut text = cap::String::new();
+            inline(value, &mut TextSink(&mut text, scratch), &[], self.alloc.clone())
+                .map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
+            Ok(text)
+        }
     }
 
-    fn splice(&mut self, at: usize, end: usize, text: String<B>) {
-        let seq = self.splices.len();
-        self.splices.push(Splice { seq, at, end, text });
+    // Retained text and its outer vector must both use Edit's allocator. A clone
+    // can own a different heap. Borrow only the vector mutably while the handle lives.
+    fn splice(
+        splices: &mut Vec<Splice>,
+        owner: Alloc<'_>,
+        at: usize,
+        end: usize,
+        #[blaze::consumes] text: cap::String,
+        assignment: Option<(core::ops::Range<usize>, u32)>,
+    ) -> Result<(), EditError<B>> {
+        let seq = splices.len();
+        // Only source offsets are bounded by the document's u32 byte limit.
+        let span = Span { start: narrow(at), end: narrow(end) };
+        let (key, header) = assignment.unwrap_or((0..0, NONE));
+        let result = with alloc = owner { splices.try_push(Splice { seq, text, key, span, header }) };
+        if let Err(refused) = result {
+            refused.value.text.drop_with(owner);
+            return Err(EditError { at, what: EditWhat::Alloc(refused.why) });
+        }
+        Ok(())
     }
 
     /// The value at `item` becomes `value`; `item` must be a value, an inline table or a
@@ -145,11 +181,16 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let span = item.span();
         match item.origin() {
             Origin::Value | Origin::Inline => {}
-            origin => return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } }),
+            origin @ (Origin::Header | Origin::Implicit | Origin::Dotted) => {
+                return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
+            }
         }
-        let text = self.text_of(value, span.start)?;
-        self.splice(span.start, span.end, text);
-        Ok(())
+        let erased = Erased::new(&self.alloc);
+        let scratch = erased.handle();
+        with alloc = scratch {
+            let text = self.text_of(value, span.start, scratch)?;
+            Self::splice(&mut self.splices, scratch, span.start, span.end, text, None)
+        }
     }
 
     /// `key = value` in `table`: the old value replaced if there is one, else a new entry by
@@ -163,52 +204,71 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         if let Some(old) = table.get(key) {
             return match old.origin() {
                 Origin::Value | Origin::Inline => self.replace(old, value),
-                _ => Err(EditError { at: old.key_span().start, what: EditWhat::IsATable }),
+                Origin::Header | Origin::Implicit | Origin::Dotted => Err(EditError { at: old.key_span().start, what: EditWhat::IsATable }),
             };
         }
-        let mut text = String::new_in(self.alloc.clone());
-        match table.origin() {
-            Origin::Header => {
-                let at = crate::doc::widen(crate::doc::low(table.payload()));
-                let source = self.doc.text();
-                if at == source.len() && !source.is_empty() && !source.ends_with('\n') {
-                    text.push('\n');
-                }
-                write_key(key, &mut text);
-                text.push_str(" = ");
-                write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
-                text.push('\n');
-                self.splice(at, at, text);
-            }
-            Origin::Inline => {
-                // After the last value written in it: before a trailing comma, a comment or
-                // a newline the table closes with, so the text stays TOML whichever it has.
-                // An empty one becomes `{ k = v }`; one holding only comments keeps them intact
-                // by inserting the new entry before the closing `}`.
-                let last = self.value_end_before(table.id, span.end);
-                let bare = self.doc.text()[span.start + 1..span.end - 1].trim().is_empty();
-                let (at, end, lead, tail) = match last {
-                    Some(at) => (at, at, ", ", ""),
-                    None if bare => (span.start, span.end, "{ ", " }"),
-                    None => {
-                        let bytes = self.doc.text().as_bytes();
-                        let mut before_close = span.end - 1;
-                        while before_close > span.start + 1 && blank(bytes[before_close - 1]) {
-                            before_close -= 1;
-                        }
-                        (before_close, before_close, "", "\n")
+        let erased = Erased::new(&self.alloc);
+        let scratch = erased.handle();
+        with alloc = scratch {
+            let mut text = cap::String::new();
+            match table.origin() {
+                Origin::Header => {
+                    let at = crate::doc::widen(crate::doc::low(table.payload()));
+                    let source = self.doc.text();
+                    if at == source.len() && !source.is_empty() && !source.ends_with('\n') {
+                        text.push('\n');
                     }
-                };
-                text.push_str(lead);
-                write_key(key, &mut text);
-                text.push_str(" = ");
-                write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
-                text.push_str(tail);
-                self.splice(at, end, text);
+                    let start = text.len();
+                    key_to(key, &mut TextSink(&mut text, scratch));
+                    let written_key = start..text.len();
+                    text.push_str(" = ");
+                    inline(value, &mut TextSink(&mut text, scratch), &[], self.alloc.clone())
+                        .map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
+                    text.push('\n');
+                    let header = if table.id == 0 { NONE } else { narrow(span.start) };
+                    Self::splice(&mut self.splices, scratch, at, at, text, Some((written_key, header)))?;
+                }
+                Origin::Inline => {
+                    // After the last value written in it: before a trailing comma, a comment or
+                    // a newline the table closes with, so the text stays TOML whichever it has.
+                    // An empty one becomes `{ k = v }`; one holding only comments keeps them intact
+                    // by inserting the new entry before the closing `}`.
+                    let last = low(table.payload());
+                    let invalid = || EditError::<B> { at: span.start, what: EditWhat::NotEditable { origin: Origin::Inline } };
+                    let close = span.end.checked_sub(1).ok_or_else(invalid)?;
+                    let bare = last == 0 && self.doc.text().get(span.start + 1..close).ok_or_else(invalid)?.trim().is_empty();
+                    let (at, end, lead, tail) = match last {
+                        0 if bare => (span.start, span.end, "{ ", " }"),
+                        0 => {
+                            let bytes = self.doc.text().as_bytes();
+                            let mut before_close = close;
+                            while before_close > span.start + 1 && bytes.get(before_close - 1).copied().is_some_and(blank) {
+                                before_close -= 1;
+                            }
+                            // Claim the closing delimiter so a second first entry overlaps.
+                            (before_close, span.end, "", "\n")
+                        }
+                        at => (widen(at), widen(at), ", ", ""),
+                    };
+                    text.push_str(lead);
+                    let start = text.len();
+                    key_to(key, &mut TextSink(&mut text, scratch));
+                    let written_key = start..text.len();
+                    text.push_str(" = ");
+                    inline(value, &mut TextSink(&mut text, scratch), &[], self.alloc.clone())
+                        .map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
+                    text.push_str(tail);
+                    if last == 0 && !bare {
+                        text.push_str(self.doc.text().get(at..end).ok_or_else(invalid)?);
+                    }
+                    Self::splice(&mut self.splices, scratch, at, end, text, Some((written_key, NONE)))?;
+                }
+                origin @ (Origin::Value | Origin::Implicit | Origin::Dotted) => {
+                    return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
+                }
             }
-            origin => return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } }),
+            Ok(())
         }
-        Ok(())
     }
 
     /// `value` appended to `array`.
@@ -231,74 +291,81 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         if index > len {
             return Err(EditError { at: span.start, what: EditWhat::Index { index, len } });
         }
-        let item = self.text_of(value, span.start)?;
-        let source = self.doc.text();
-        let bytes = source.as_bytes();
-        let Some(last) = array.at(len.wrapping_sub(1)) else {
-            let mut text = String::new_in(self.alloc.clone());
-            if source[span.start + 1..span.end - 1].trim().is_empty() {
-                text.push('[');
-                text.push_str(item.as_str());
-                text.push(']');
-                self.splice(span.start, span.end, text);
-            } else {
-                let mut before_close = span.end - 1;
-                while before_close > span.start + 1 && blank(bytes[before_close - 1]) {
-                    before_close -= 1;
+        let erased = Erased::new(&self.alloc);
+        let scratch = erased.handle();
+        with alloc = scratch {
+            let item = self.text_of(value, span.start, scratch)?;
+            let source = self.doc.text();
+            let bytes = source.as_bytes();
+            let invalid = || EditError::<B> { at: span.start, what: EditWhat::NotEditable { origin: Origin::Value } };
+            let Some(last) = len.checked_sub(1).and_then(|i| array.at(i)) else {
+                let mut text = cap::String::new();
+                let close = span.end.checked_sub(1).ok_or_else(invalid)?;
+                if source.get(span.start + 1..close).ok_or_else(invalid)?.trim().is_empty() {
+                    text.push('[');
+                    text.push_str(item.as_str());
+                    text.push(']');
+                    Self::splice(&mut self.splices, scratch, span.start, span.end, text, None)?;
+                } else {
+                    let mut before_close = close;
+                    while before_close > span.start + 1 && bytes.get(before_close - 1).copied().is_some_and(blank) {
+                        before_close -= 1;
+                    }
+                    text.push_str(item.as_str());
+                    text.push('\n');
+                    text.push_str(source.get(before_close..span.end).ok_or_else(invalid)?);
+                    Self::splice(&mut self.splices, scratch, before_close, span.end, text, None)?;
                 }
+                return Ok(());
+            };
+            // The layout, from the element `index` names or else the last: its line's indent when
+            // it starts its line.
+            let model = array.at(index).unwrap_or(last).span().start;
+            let line_start = line_start(bytes, model).ok_or_else(invalid)?;
+            let indent = source.get(line_start..model).ok_or_else(invalid)?;
+            let multi = line_start > span.start && indent.bytes().all(blank);
+            let mut text = cap::String::new();
+            if index < len {
                 text.push_str(item.as_str());
-                text.push('\n');
-                self.splice(before_close, before_close, text);
-            }
-            return Ok(());
-        };
-        // The layout, from the element `index` names or else the last: its line's indent when
-        // it starts its line.
-        let model = array.at(index).unwrap_or(last).span().start;
-        let line_start = bytes[..model].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let multi = bytes[line_start..model].iter().all(|&b| blank(b)) && line_start > span.start;
-        let indent = &source[line_start..model];
-        let mut text = String::new_in(self.alloc.clone());
-        if index < len {
-            text.push_str(item.as_str());
-            match multi {
-                true => {
-                    text.push_str(",\n");
-                    text.push_str(indent);
-                }
-                false => text.push_str(", "),
-            }
-            self.splice(model, model, text);
-            return Ok(());
-        }
-        let end = last.span().end;
-        match comma_after(&bytes[..span.end], end) {
-            Some(comma) => {
                 match multi {
                     true => {
-                        text.push('\n');
+                        text.push_str(",\n");
                         text.push_str(indent);
                     }
-                    false => text.push(' '),
+                    false => text.push_str(", "),
                 }
-                text.push_str(item.as_str());
-                text.push(',');
-                self.splice(comma + 1, comma + 1, text);
+                Self::splice(&mut self.splices, scratch, model, model, text, None)?;
+                return Ok(());
             }
-            None => {
-                text.push(',');
-                match multi {
-                    true => {
-                        text.push('\n');
-                        text.push_str(indent);
+            let end = last.span().end;
+            match comma_after(bytes.get(..span.end).ok_or_else(invalid)?, end) {
+                Some(comma) => {
+                    match multi {
+                        true => {
+                            text.push('\n');
+                            text.push_str(indent);
+                        }
+                        false => text.push(' '),
                     }
-                    false => text.push(' '),
+                    text.push_str(item.as_str());
+                    text.push(',');
+                    Self::splice(&mut self.splices, scratch, comma + 1, comma + 1, text, None)?;
                 }
-                text.push_str(item.as_str());
-                self.splice(end, end, text);
+                None => {
+                    text.push(',');
+                    match multi {
+                        true => {
+                            text.push('\n');
+                            text.push_str(indent);
+                        }
+                        false => text.push(' '),
+                    }
+                    text.push_str(item.as_str());
+                    Self::splice(&mut self.splices, scratch, end, end, text, None)?;
+                }
             }
+            Ok(())
         }
-        Ok(())
     }
 
     /// `item` and everything under it gone, every other byte kept:
@@ -327,21 +394,15 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 None => break,
             }
         }
-        match (parent.kind(), enclosing.origin()) {
+        match enclosing.origin() {
             // An array's element: arrays written `[ ]` are closed, and an element of an array
             // of tables is a table with a header (`Origin::Header` on the array).
-            (Kind::Array, Origin::Value) => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Value } }),
-            (_, Origin::Inline) => match parent.origin() == Origin::Inline && item.origin() != Origin::Dotted {
-                true => {
-                    self.remove_inline_entry(item, parent);
-                    Ok(())
-                }
+            Origin::Value => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Value } }),
+            Origin::Inline => match parent.origin() == Origin::Inline && item.origin() != Origin::Dotted {
+                true => self.remove_inline_entry(item, parent),
                 false => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Dotted } }),
             },
-            _ => {
-                self.remove_lines(item);
-                Ok(())
-            }
+            Origin::Header | Origin::Dotted | Origin::Implicit => self.remove_lines(item),
         }
     }
 
@@ -349,153 +410,209 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     /// from the entry's place among its siblings: an entry of a dotted table (`a.c` after `x`
     /// in `{ a.b = 1, x = 2, a.c = 3 }`) stands between siblings, and a TOML 1.1 table has
     /// comments, newlines and a trailing comma between its entries.
-    fn remove_inline_entry(&mut self, item: Item<'_, '_, 'id>, table: Item<'_, '_, 'id>) {
+    fn remove_inline_entry(&mut self, item: Item<'_, '_, 'id>, table: Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         let bytes = self.doc.text().as_bytes();
         let start = item.key_span().start;
         let end = item.span().end;
-        let mut text = String::new_in(self.alloc.clone());
-        if let Some(comma) = comma_after(bytes, end) {
-            // The comma after it, and the blanks up to what follows.
-            let mut until = comma + 1;
-            while bytes.get(until).copied().is_some_and(blank) {
-                until += 1;
-            }
-            self.splice(start, until, text);
-        } else if let Some(before) = self.value_end_before(table.id, start) {
-            // The last written, with no comma after: the comma before it goes, and what
-            // stood between the two (a comment, a newline) stays, less the entry's indent.
-            let comma = comma_after(bytes, before).unwrap_or_else(|| unreachable!("a comma parts two entries"));
-            let kept = self.doc.text()[comma + 1..start].trim_end_matches([' ', '\t']);
-            text.push_str(kept);
-            self.splice(comma, end, text);
-        } else {
-            // The only one: `{}` in the table's place, unless a comment stands in it too.
-            let span = table.span();
-            let source = self.doc.text();
-            let alone = source[span.start + 1..start].trim().is_empty() && source[end..span.end - 1].trim().is_empty();
-            match alone {
-                true => {
-                    text.push_str("{}");
-                    self.splice(span.start, span.end, text);
+        let invalid = || EditError::<B> { at: start, what: EditWhat::NotEditable { origin: Origin::Inline } };
+        let erased = Erased::new(&self.alloc);
+        let scratch = erased.handle();
+        with alloc = scratch {
+            let mut text = cap::String::new();
+            if let Some(comma) = comma_after(bytes, end) {
+                // TOML 1.1 also allows comments before the separator.
+                let gap = self.doc.text().get(end..comma).ok_or_else(invalid)?;
+                if gap.contains('#') {
+                    text.push_str(gap);
                 }
-                false => self.splice(start, end, text),
+                // The comma after it, and the blanks up to what follows.
+                let mut until = comma + 1;
+                while bytes.get(until).copied().is_some_and(blank) {
+                    until += 1;
+                }
+                Self::splice(&mut self.splices, scratch, start, until, text, None)?;
+            } else if high(table.payload()) != 0 {
+                let before = widen(high(table.payload()));
+                // The last written, with no comma after: the comma before it goes, and what
+                // stood between the two (a comment, a newline) stays, less the entry's indent.
+                let comma = comma_after(bytes.get(..start).ok_or_else(invalid)?, before).ok_or_else(invalid)?;
+                let kept = self.doc.text().get(comma + 1..start).ok_or_else(invalid)?.trim_end_matches([' ', '\t']);
+                text.push_str(kept);
+                Self::splice(&mut self.splices, scratch, comma, end, text, None)?;
+            } else {
+                // The only one: `{}` in the table's place, unless a comment stands in it too.
+                let span = table.span();
+                let source = self.doc.text();
+                let close = span.end.checked_sub(1).ok_or_else(invalid)?;
+                let alone = source.get(span.start + 1..start).ok_or_else(invalid)?.trim().is_empty()
+                    && source.get(end..close).ok_or_else(invalid)?.trim().is_empty();
+                match alone {
+                    true => {
+                        text.push_str("{}");
+                        Self::splice(&mut self.splices, scratch, span.start, span.end, text, None)?;
+                    }
+                    false => {
+                        // Keep the comment but claim the close so an insertion at `end`
+                        // cannot add a comma after the removed entry.
+                        text.push_str(source.get(end..span.end).ok_or_else(invalid)?);
+                        Self::splice(&mut self.splices, scratch, start, span.end, text, None)?;
+                    }
+                }
             }
+            Ok(())
         }
-    }
-
-    /// Where the last value written inside the inline table `table` before byte `limit` ends:
-    /// the end of the entry before `limit`, whatever table of dotted keys it went into.
-    fn value_end_before(&self, table: u32, limit: usize) -> Option<usize> {
-        let nodes = &self.doc.nodes;
-        let within = nodes.spans()[widen(table)].range();
-        let mut last = None;
-        for id in 0..nodes.spans().len() {
-            let span = nodes.spans()[id].range();
-            // A table of dotted keys has no text of its own; a value under it has.
-            let dotted = nodes.kinds()[id] == Kind::Table && nodes.origins()[id] == Origin::Dotted;
-            if !dotted && span.start > within.start && span.end <= limit && span.end < within.end {
-                last = last.max(Some(span.end));
-            }
-        }
-        last
     }
 
     /// The section of every header table at or under `item` and the line of every key/value
     /// at or under it, walked by the node columns without recursion; a line inside a removed
     /// section goes with the section.
-    fn remove_lines(&mut self, item: Item<'_, '_, 'id>) {
+    fn remove_lines(&mut self, item: Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         let nodes = &self.doc.nodes;
         let bytes = self.doc.text().as_bytes();
+        let invalid = || EditError::<B> { at: item.span().start, what: EditWhat::NotEditable { origin: item.origin() } };
         let top = item.id;
         let mut at = top;
-        let mut ranges = Vec::new_in(self.alloc.clone());
-        loop {
-            let i = widen(at);
-            let (kind, origin) = (nodes.kinds()[i], nodes.origins()[i]);
-            let span = nodes.spans()[i].range();
-            match origin {
-                Origin::Header if kind == Kind::Table => {
-                    ranges.push((line_start(bytes, span.start), widen(low(nodes.payloads()[i]))));
-                }
-                // A key/value starts its line (TOML puts each on its own line), after blanks;
-                // its key's first part is where the line's text starts.
-                Origin::Value | Origin::Inline => {
-                    ranges.push((line_start(bytes, nodes.key_spans()[i].range().start), line_end(bytes, span.end)));
-                }
-                Origin::Header | Origin::Implicit | Origin::Dotted => {}
-            }
-            // Headers and key/values sit under tables and arrays of tables made by headers or
-            // keys, never under a value or an inline table.
-            let into = matches!(kind, Kind::Table | Kind::Array) && !matches!(origin, Origin::Value | Origin::Inline);
-            let first = nodes.first_children()[i];
-            if into && first != NONE {
-                at = first;
-                continue;
-            }
+        let erased = Erased::new(&self.alloc);
+        let scratch = erased.handle();
+        with alloc = scratch {
+            let mut ranges = Vec::new();
             loop {
-                if at == top {
-                    ranges.sort_unstable();
-                    let mut done = 0;
-                    for (start, end) in ranges.iter() {
-                        if *start < done {
-                            // Inside a section already removed.
-                            continue;
-                        }
-                        self.splice(*start, *end, String::new_in(self.alloc.clone()));
-                        done = *end;
+                let row = nodes.get(widen(at)).ok_or_else(invalid)?;
+                let (kind, origin) = (*row.kind, *row.origin);
+                let span = row.span.range();
+                match origin {
+                    Origin::Header if kind == Kind::Table => {
+                        let start = line_start(bytes, span.start).ok_or_else(invalid)?;
+                        ranges.try_push((start, widen(low(*row.payload))))
+                            .map_err(|err| EditError { at: start, what: EditWhat::Alloc(err.why) })?;
                     }
-                    return;
+                    // A key/value starts its line (TOML puts each on its own line), after blanks;
+                    // its key's first part is where the line's text starts.
+                    Origin::Value | Origin::Inline => {
+                        let start = line_start(bytes, row.key_span.range().start).ok_or_else(invalid)?;
+                        ranges.try_push((start, line_end(bytes, span.end)))
+                            .map_err(|err| EditError { at: start, what: EditWhat::Alloc(err.why) })?;
+                    }
+                    Origin::Header | Origin::Implicit | Origin::Dotted => {}
                 }
-                let next = nodes.next_siblings()[widen(at)];
-                if next != NONE {
-                    at = next;
-                    break;
+                // Headers and key/values sit under tables and arrays of tables made by headers or
+                // keys, never under a value or an inline table.
+                let into = matches!(kind, Kind::Table | Kind::Array) && !matches!(origin, Origin::Value | Origin::Inline);
+                let first = *row.first_child;
+                if into && first != NONE {
+                    at = first;
+                    continue;
                 }
-                at = nodes.parents()[widen(at)];
+                loop {
+                    if at == top {
+                        // Acquire space for the whole removal before publishing its first splice.
+                        self.splices.try_reserve(ranges.len()).map_err(|error| EditError {
+                            at: item.span().start,
+                            what: EditWhat::Alloc(error),
+                        })?;
+                        ranges.as_mut_slice().sort_unstable();
+                        let mut done = 0;
+                        for (start, end) in ranges.as_slice() {
+                            if *start < done {
+                                // Inside a section already removed.
+                                continue;
+                            }
+                            Self::splice(&mut self.splices, scratch, *start, *end, cap::String::new(), None)?;
+                            done = *end;
+                        }
+                        return Ok(());
+                    }
+                    let row = nodes.get(widen(at)).ok_or_else(invalid)?;
+                    let next = *row.next_sibling;
+                    if next != NONE {
+                        at = next;
+                        break;
+                    }
+                    at = *row.parent;
+                }
             }
         }
     }
 
     /// The text with every edit applied, in the edits' allocator.
     pub fn finish(mut self) -> Result<String<B>, EditError<B>> {
-        self.splices.sort_unstable_by_key(|s| (s.at, s.seq));
+        self.splices.as_mut_slice().sort_unstable_by_key(|s| (s.span.start, s.seq));
         let source = self.doc.text();
-        let grow: usize = self.splices.iter().map(|s| s.text.len()).sum();
-        let mut out = String::with_capacity_in(source.len() + grow, self.alloc.clone());
-        let mut done = 0;
-        for splice in self.splices.iter() {
-            if splice.at < done {
-                return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: done } });
+        // Validate ranges and assignments before allocating the result. Two insertions
+        // at one position can share bytes but cannot both define the same TOML key.
+        let erased = Erased::new(&self.alloc);
+        let scratch = erased.handle();
+        with alloc = scratch {
+            let mut keys = Vec::new();
+            let mut done = 0;
+            let mut previous = 0..0;
+            for splice in self.splices.as_slice() {
+                let span = splice.span.range();
+                let at = span.start;
+                if at < done || source.get(span.clone()).is_none() {
+                    return Err(EditError { at, what: EditWhat::Overlap { at: done } });
+                }
+                if !splice.key.is_empty() {
+                    // A removed section ends exactly where an append would put its new key.
+                    // Without the header, that key would belong to the preceding table.
+                    if splice.header != NONE && previous.contains(&widen(splice.header)) {
+                        return Err(EditError { at, what: EditWhat::Overlap { at: previous.start } });
+                    }
+                    let key = splice.text.as_str().get(splice.key.clone())
+                        .ok_or(EditError { at, what: EditWhat::Overlap { at: done } })?;
+                    keys.try_push((at, key))
+                        .map_err(|err| EditError { at, what: EditWhat::Alloc(err.why) })?;
+                }
+                done = span.end;
+                if !span.is_empty() {
+                    previous = span;
+                }
             }
-            out.push_str(&source[done..splice.at]);
-            out.push_str(splice.text.as_str());
-            done = splice.end;
+            keys.as_mut_slice().sort_unstable();
+            for pair in keys.as_slice().windows(2) {
+                if let [left, right] = pair {
+                    if left == right {
+                        let at = left.0;
+                        return Err(EditError { at, what: EditWhat::Overlap { at } });
+                    }
+                }
+            }
+            let mut out = String::new_in(self.alloc.clone());
+            done = 0;
+            for splice in self.splices.as_slice() {
+                let at = widen(splice.span.start);
+                let gap = source.get(done..at).ok_or(EditError { at, what: EditWhat::Overlap { at: done } })?;
+                out.try_push_str(gap).map_err(|error| EditError { at: done, what: EditWhat::Alloc(error) })?;
+                out.try_push_str(splice.text.as_str()).map_err(|error| EditError { at, what: EditWhat::Alloc(error) })?;
+                done = widen(splice.span.end);
+            }
+            let tail = source.get(done..).ok_or(EditError { at: done, what: EditWhat::Overlap { at: done } })?;
+            out.try_push_str(tail).map_err(|error| EditError { at: done, what: EditWhat::Alloc(error) })?;
+            Ok(out)
         }
-        out.push_str(&source[done..]);
-        Ok(out)
     }
 }
 
 /// The start of the line `at` is on.
-fn line_start(bytes: &[u8], at: usize) -> usize {
-    bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+fn line_start(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(bytes.get(..at)?.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1))
 }
 
 /// Past the rest of the line from `from`: blanks, a comment, and the newline.
 fn line_end(bytes: &[u8], from: usize) -> usize {
     let mut i = from;
-    while i < bytes.len() && blank(bytes[i]) {
+    while bytes.get(i).copied().is_some_and(blank) {
         i += 1;
     }
-    if i < bytes.len() && bytes[i] == b'#' {
-        while i < bytes.len() && bytes[i] != b'\n' {
+    if bytes.get(i) == Some(&b'#') {
+        while bytes.get(i).is_some_and(|&b| b != b'\n') {
             i += 1;
         }
     }
-    if i < bytes.len() && bytes[i] == b'\r' {
+    if bytes.get(i) == Some(&b'\r') {
         i += 1;
     }
-    if i < bytes.len() && bytes[i] == b'\n' {
+    if bytes.get(i) == Some(&b'\n') {
         i += 1;
     }
     i

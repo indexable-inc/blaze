@@ -4,6 +4,7 @@
 CC ?= cc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion
 SANFLAGS ?= -fsanitize=address,undefined
+MATH_LIB := $(if $(filter Windows_NT,$(OS)),,-lm)
 
 SRCS := \
 	src/arena.c \
@@ -42,19 +43,19 @@ mblaze: $(OUT)
 .PHONY: check-parallel-link
 $(OUT): $(PARALLEL_OBJS) check-parallel-link
 	$(if $(parallel_rebuilt)$(filter-out check-parallel-link,$?),\
-	    set -eu; $(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) -o "$@"; \
+	    set -eu; $(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) $(MATH_LIB) -o "$@"; \
 	    tmp=$$(mktemp "$(PARALLEL_FLAGS).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	    $(parallel_flags) > "$$tmp"; mv "$$tmp" "$(PARALLEL_FLAGS)")
 else
 mblaze: $(SRCS)
 	rm -f "$(PARALLEL_FLAGS)"
-	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) -o "$(OUT)"
+	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) $(MATH_LIB) -o "$(OUT)"
 
 # Fixture and bootstrap checks use an unsanitized Stage-0 executable.
 $(OUT): $(SRCS) $(wildcard src/*.h) Makefile
 	mkdir -p "$(@D)"
 	rm -f "$(PARALLEL_FLAGS)"
-	$(CC) $(CFLAGS) $(SRCS) -o "$@"
+	$(CC) $(CFLAGS) $(SRCS) $(MATH_LIB) -o "$@"
 endif
 
 $(PARALLEL_OBJ_DIR):
@@ -63,7 +64,7 @@ $(PARALLEL_OBJ_DIR):
 # macOS Make 3.81 can see equal timestamps after a fast rebuild. Force all
 # objects on a flag mismatch, independent of the stamp's modification time.
 parallel_quote = '$(subst ','"'"',$(1))'
-parallel_flags = printf '%s\000' $(call parallel_quote,$(CC)) $(call parallel_quote,$(CFLAGS)) $(call parallel_quote,$(SANFLAGS))
+parallel_flags = printf '%s\000' $(call parallel_quote,$(CC)) $(call parallel_quote,$(CFLAGS)) $(call parallel_quote,$(SANFLAGS)) $(call parallel_quote,$(MATH_LIB))
 ifneq ($(filter mblaze-parallel $(PARALLEL_OBJS),$(MAKECMDGOALS)),)
 ifneq ($(shell $(parallel_flags) | cmp -s - "$(PARALLEL_FLAGS)" || echo changed),)
 .PHONY: force-parallel-object
@@ -106,9 +107,12 @@ test-engines:
 	    trap 'rm -r "$$dir"' EXIT; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/mono.c tests/test_mono.c -o "$$dir/mono"; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/drop_match.c tests/test_drop_match.c -o "$$dir/drop_match"; \
-	    (cd "$$dir"; ./mono; ./drop_match)
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/core_prelude.c tests/test_core_prelude.c -o "$$dir/core_prelude"; \
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I runtime tests/test_runtime_core.c $(MATH_LIB) -o "$$dir/runtime_core"; \
+	    (cd "$$dir"; ./mono; ./drop_match; ./core_prelude; ./runtime_core)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
-	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt"
+	$(CC) $(CFLAGS) $(SANFLAGS) -D_POSIX_C_SOURCE=200809L -DMBLAZE_PTHREADS -pthread -I runtime runtime/mblaze_std_shim.c tests/test_std_shim.c -o "$(OUT)_test_std_shim" && "$(abspath $(OUT))_test_std_shim"
+	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" "$(OUT)_test_std_shim"
 
 .PHONY: test-process-pool
 test-process-pool: tests/test_process_pool.c src/process_pool.c src/process_pool.h
@@ -120,9 +124,16 @@ test: test-engines test-diag test-abi-contract test-ladder test-process-pool tes
 
 .PHONY: test-ladder
 test-ladder: mblaze
-	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o $(abspath $(OUT))_verify_stage0
-	cd ../.. && $(abspath $(OUT))_verify_stage0 --ladder "$(abspath $(OUT))" tools/mblaze $(CC) "$(SANFLAGS)"
-	rm -f $(abspath $(OUT))_verify_stage0
+	$(CC) $(CFLAGS) $(SANFLAGS) -I src src/workspace.c tests/test_workspace.c -o "$(abspath $(OUT))_workspace"
+	cd ../.. && "$(abspath $(OUT))_workspace" --stage1
+	rm -f "$(abspath $(OUT))_workspace"
+	@set -eu; cd ../..; \
+	graph=$$(mktemp "$(abspath $(OUT)).graph.XXXXXX"); trap 'rm -f "$$graph"' EXIT; \
+	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph-deps > "$$graph"; \
+	awk -f tools/mblaze/tests/stage1_graph.awk tools/mblaze/tests/stage1_graph.txt "$$graph"
+	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o "$(abspath $(OUT))_verify_stage0"
+	cd ../.. && "$(abspath $(OUT))_verify_stage0" --ladder "$(abspath $(OUT))" tools/mblaze "$(CC)" "$(SANFLAGS)"
+	rm -f "$(abspath $(OUT))_verify_stage0"
 
 # Match raw CASE against in-tree filenames before Make can build the compiler.
 ifneq ($(filter test-stage0-case,$(MAKECMDGOALS)),)
@@ -143,7 +154,7 @@ test-stage0-case: $(OUT)
 	"$(abspath $(OUT))" "tools/mblaze/tests/$$CASE.rs" -o "$$dir/test.c"; \
 	for opt in -O0 -O1; do \
 	    step="compile $$opt"; \
-	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" -o "$$dir/test"; \
+	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" $(MATH_LIB) -o "$$dir/test"; \
 	    step="run $$opt"; "$$dir/test" > "$$dir/$$opt.stdout"; \
 	done; \
 	step="compare stdout"; cmp "$$dir/-O0.stdout" "$$dir/-O1.stdout"; \
@@ -156,7 +167,7 @@ verify-chain:
 	rm -f /tmp/mblaze_verify_chain
 
 clean:
-	rm -f $(OUT) "$(OUT)_test_diag" $(abspath $(OUT))_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
+	rm -f "$(OUT)" "$(OUT)_test_diag" "$(abspath $(OUT))_verify_stage0" /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
 	rm -f $(PARALLEL_OBJS) "$(PARALLEL_FLAGS)"
 	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
 	@set -eu; root="$(abspath $(OUT)).stage1"; \
@@ -176,7 +187,7 @@ STAGE1_CFLAGS := $(CFLAGS) $(SANFLAGS)
 .PHONY: mblaze-stage0 bootstrap stage1-live test-stage1-driver
 
 mblaze-stage0: $(SRCS)
-	$(CC) $(CFLAGS) $(SRCS) -o "$(STAGE0_OUT)"
+	$(CC) $(CFLAGS) $(SRCS) $(MATH_LIB) -o "$(STAGE0_OUT)"
 
 bootstrap: bootstrap.c bootstrap_cache.inc bootstrap_sources.inc src/hop_chain.h src/hop_chain.c src/process_pool.h src/process_pool.c
 	$(CC) $(STAGE1_CFLAGS) bootstrap.c -o "$(BOOTSTRAP_OUT)"
@@ -220,7 +231,7 @@ test-host:
 	    prefix="$$work/$$fixture"; \
 	    "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -DMBLAZE_PTHREADS -pthread -I tools/mblaze/runtime "$$prefix.c" \
-	        tools/mblaze/runtime/mblaze_std_shim.c -o "$$prefix"; \
+	        tools/mblaze/runtime/mblaze_std_shim.c $(MATH_LIB) -o "$$prefix"; \
 	done; \
 	mv "$$work/64_exit_code" "$$work/replacement"; \
 	ln "$$work/65_host" "$$work/app"; \
@@ -254,7 +265,7 @@ STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
 .PHONY: stage1-debug-link
 stage1-debug-link:
 	$(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
-		-DMBLAZE_PTHREADS -pthread runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
+		-DMBLAZE_PTHREADS -pthread runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c $(MATH_LIB) -o "$(abspath $(OUT))_stage1_debug"
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)
@@ -384,11 +395,11 @@ $(STAGE1_GRAPH): $(OUT) ../../Cargo.toml ../../Cargo.lock $(STAGE1_MANIFESTS) | 
 	trap 'rm -f "$$raw" "$$tmp"' EXIT; \
 	tmp=$$(mktemp "$@.XXXXXX"); \
 	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph > "$$raw"; \
-	awk 'BEGIN { printf "STAGE1_CRATES :=" } \
+	awk 'BEGIN { expected = 63; printf "STAGE1_CRATES :=" } \
 		{ if (NF != 3 || !sub(/^\(/, "", $$3) || !sub(/\/src\/lib\.rs\)$$/, "", $$3)) \
 		    { print "Invalid Stage-1 graph row: " $$0 > "/dev/stderr"; exit 1 } \
 		  printf " %s", $$3 } \
-		END { print ""; if (NR != 49) { print "Expected 49 Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$$raw" > "$$tmp"; \
+		END { print ""; if (NR != expected) { print "Expected " expected " Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$$raw" > "$$tmp"; \
 	mv "$$raw" "$@.raw"; \
 	mv "$$tmp" "$@"
 
@@ -417,6 +428,8 @@ ifneq ($(filter-out $(wildcard $(STAGE1_GENERATED)),$(STAGE1_GENERATED)),)
 .PHONY: force-stage1-emission
 $(STAGE1_LIST): force-stage1-emission
 endif
+# blaze-toolchain embeds this file with include_bytes! outside its src tree.
+$(STAGE1_LIST): ../../crates/blaze-toolchain/PINNED
 $(STAGE1_LIST): $(STAGE1_GRAPH) $(OUT) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
 	@set -eu; cd ../..; \
 	mkdir -p "$(@D)"; \

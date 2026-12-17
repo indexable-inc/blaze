@@ -1,19 +1,21 @@
-use blaze_zir::nested::*;
+#![feature(register_tool)]
+#![register_tool(blaze)]
+
+mod support;
 
 mod tests {
-    use super::{
+    use super::support::guarded;
+    use blaze_zir::nested::{
+        self,
         NestedEnd, NestedKind, after_first_top_level_comma, may_declare_format_args, scan,
     };
-    use blaze_own::{DropWith, LinearGuard, cap::{String, Vec}};
+    use blaze_own::{Int, cap::{String, Vec}};
 
-    fn shape(text: &str) -> (bool, LinearGuard<Vec<u8>, fn(Vec<u8>)>) {
-        fn release(#[blaze::consumes] buf: Vec<u8>) {
-            buf.drop_with(blaze_own::testing::heap().alloc());
-        }
+    fn shape(text: &str) -> (bool, impl core::ops::Deref<Target = Vec<u8>>) {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut buf = LinearGuard::new(Vec::<u8>::new(), release as fn(Vec<u8>));
+        let mut buf = guarded(Vec::<u8>::new(), alloc);
         let whole = with alloc = alloc {
-            super::digest_body_blocks(text, &mut |bytes| {
+            nested::digest_body_blocks(text, &mut |bytes| {
                 with alloc = alloc { buf.extend_from_slice(bytes) }
             })
         };
@@ -26,7 +28,7 @@ mod tests {
         assert_eq!(n.end, NestedEnd::Whole, "{text}");
         n.items
             .iter()
-            .map(|i| (i.kind, i.block, &text[i.range.start as usize..i.range.end as usize]))
+            .map(|i| (i.kind, i.block, &text[i.range.to_usize()]))
             .collect()
     }
 
@@ -48,7 +50,7 @@ mod tests {
         assert_eq!(n.blocks.len(), 2);
         assert_eq!((n.blocks[0].parent, n.blocks[1].parent), (None, Some(0)));
         assert_eq!(
-            &text[n.blocks[1].open as usize..n.blocks[1].close as usize],
+            &text[n.blocks[1].open.widen_to::<usize>()..n.blocks[1].close.widen_to::<usize>()],
             "{ fn conv() {} }"
         );
         assert!(n.has_impl());
@@ -82,7 +84,7 @@ mod tests {
         let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         assert!(n.items.is_empty());
         let calls: std::vec::Vec<&str> =
-            n.calls.iter().map(|c| &text[c.path.start as usize..c.path.end as usize]).collect();
+            n.calls.iter().map(|c| &text[c.path.to_usize()]).collect();
         assert_eq!(
             calls,
             ["a::b", "c", "d", "e"],
@@ -96,7 +98,7 @@ mod tests {
             "const X: u8 = { const K: u8 = { 1 }; static S: u8 = 2; const fn c() {} async fn a() {} extern \"C\" fn e() {} extern \"C\" { fn x(); } union U { a: u8 } type T = u8; enum E { A } trait R {} mod m {} macro_rules! mr { () => {} } unsafe extern \"C\" fn u() {} let union = 1; let default = union; default };",
         );
         let kinds: std::vec::Vec<_> = got.iter().map(|g| g.0).collect();
-        use NestedKind::*;
+        use NestedKind::{Const, Enum, ExternBlock, Fn, MacroRules, Mod, Static, Trait, TypeAlias, Union};
         assert_eq!(
             kinds,
             [
@@ -120,22 +122,20 @@ mod tests {
         assert_eq!(got[5].2, "extern \"C\" { fn x(); }");
     }
 
-    /// serde_derive 1.0.229 src/dummy.rs `wrap_in_const` writes, around every derived impl:
-    /// `const _: () = { #[allow(unused_extern_crates, clippy::useless_attribute)] extern crate
-    /// serde as _serde; _serde::__require_serde_not_serde_core!(); #code };`. The Reference,
-    /// "Attributes": an attribute's input is a delimited token tree, so the `(..)` inside
-    /// `#[allow(..)]` belongs to the attribute and the `extern crate` after it is the item.
+    /// Adapted from serde_derive 1.0.229's `wrap_in_const` in src/dummy.rs, with
+    /// a warning attribute on the extern crate. The attribute's arguments are a
+    /// delimited token tree. The following `extern crate` must remain an item.
     /// (The tempo census of 2026-11-16, tempo-front-6b.txt: "9781 NEW container head: Resolve
     /// Path" and "7443 NEW gap UnreadImpl", every one `_serde` not found at segment 0.)
     #[test]
     fn an_attribute_with_arguments_keeps_its_item() {
-        let text = "const _: () = {\n    #[allow(unused_extern_crates, clippy::useless_attribute)]\n    extern crate serde as _serde;\n    _serde::__require_serde_not_serde_core!();\n    #[automatically_derived]\n    impl _serde::Serialize for Burn {\n        fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<__S::Ok, __S::Error> where __S: _serde::Serializer { loop {} }\n    }\n};";
+        let text = "const _: () = {\n    #[warn(unused_extern_crates, clippy::useless_attribute)]\n    extern crate serde as _serde;\n    _serde::__require_serde_not_serde_core!();\n    #[automatically_derived]\n    impl _serde::Serialize for Burn {\n        fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<__S::Ok, __S::Error> where __S: _serde::Serializer { loop {} }\n    }\n};";
         let got = items(text);
         let kinds: std::vec::Vec<_> = got.iter().map(|g| (g.0, g.1)).collect();
         assert_eq!(kinds, [(NestedKind::ExternCrate, 0), (NestedKind::Impl, 0)], "{got:?}");
         assert_eq!(
             got[0].2,
-            "#[allow(unused_extern_crates, clippy::useless_attribute)]\n    extern crate serde as _serde;"
+            "#[warn(unused_extern_crates, clippy::useless_attribute)]\n    extern crate serde as _serde;"
         );
         let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         assert_eq!(
@@ -145,16 +145,15 @@ mod tests {
             n.blocks
         );
         let calls: std::vec::Vec<&str> =
-            n.calls.iter().map(|c| &text[c.range.start as usize..c.range.end as usize]).collect();
+            n.calls.iter().map(|c| &text[c.range.to_usize()]).collect();
         assert_eq!(calls, ["_serde::__require_serde_not_serde_core!()"]);
     }
 
-    /// The other attribute shapes real expansions write before a block's item: alloy's `sol!`
-    /// (alloy-sol-macro-expander 1.7.3 src/expand/mod.rs:931) writes `#[doc(hidden)]
-    /// #[allow(dead_code)] type UnderlyingSolTuple<'a> = ..;` and `#[automatically_derived]
-    /// #[doc(hidden)] impl ..`; serde's Deserialize writes `#[allow(non_camel_case_types)]
-    /// #[doc(hidden)] enum __Field { .. }` and `#[doc(hidden)] struct __FieldVisitor;` in the
-    /// body of `fn deserialize`. Nested groups, a call and a brace group inside an attribute
+    /// Adapted from the attribute groups on alloy's `sol!` type aliases and
+    /// impls (alloy-sol-macro-expander 1.7.3 src/expand/mod.rs:931) and serde's
+    /// `__Field` and `__FieldVisitor` in `deserialize`. The fixtures use warning
+    /// attributes in place of lint suppression. Nested groups, a call and a brace group
+    /// inside an attribute
     /// are the attribute's too. An inner attribute (`#![inner(z)]`) is the block's: the
     /// Reference, "Attributes", "Inner attributes" are written only at the start of a block
     /// (rustc: "an inner attribute is not permitted following an outer attribute"), so it
@@ -162,13 +161,13 @@ mod tests {
     #[test]
     fn every_attribute_shape_keeps_its_item() {
         let got = items(
-            "fn deserialize() { #![inner(z)] #[allow(non_camel_case_types)] #[doc(hidden)] enum __Field { __field0, __ignore } #[doc(hidden)] struct __FieldVisitor; #[automatically_derived] #[doc(hidden)] impl A for __Field {} #[doc(hidden)] #[allow(dead_code)] type UnderlyingSolTuple<'a> = (u8,); #[cfg_attr(feature = \"x\", derive(Clone, PartialEq), repr(C))] pub(crate) struct P(u8); #[doc = concat!(\"a\", \"b\")] #[x(y = { impl Not for Counted {} })] fn after() {} let v = 1; #[cfg(test)] { v } }",
+            "fn deserialize() { #![inner(z)] #[warn(non_camel_case_types)] #[doc(hidden)] enum __Field { __field0, __ignore } #[doc(hidden)] struct __FieldVisitor; #[automatically_derived] #[doc(hidden)] impl A for __Field {} #[doc(hidden)] #[warn(dead_code)] type UnderlyingSolTuple<'a> = (u8,); #[cfg_attr(feature = \"x\", derive(Clone, PartialEq), repr(C))] pub(crate) struct P(u8); #[doc = concat!(\"a\", \"b\")] #[x(y = { impl Not for Counted {} })] fn after() {} let v = 1; #[cfg(test)] { v } }",
         );
         let kinds: std::vec::Vec<_> = got.iter().map(|g| g.0).collect();
-        use NestedKind::*;
+        use NestedKind::{Enum, Fn, Impl, Struct, TypeAlias};
         assert_eq!(kinds, [Enum, Struct, Impl, TypeAlias, Struct, Fn], "{got:?}");
         assert!(
-            got[0].2.starts_with("#[allow(non_camel_case_types)] #[doc(hidden)] enum __Field")
+            got[0].2.starts_with("#[warn(non_camel_case_types)] #[doc(hidden)] enum __Field")
                 && got[0].2.ends_with("__ignore }"),
             "{}",
             got[0].2
@@ -214,7 +213,7 @@ mod tests {
         let text = "fn f() { a::b!{ impl G for H {} } c!(1, (2)); let x = d!(); e![x]; }";
         let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         let calls: std::vec::Vec<&str> =
-            n.calls.iter().map(|c| &text[c.range.start as usize..c.range.end as usize]).collect();
+            n.calls.iter().map(|c| &text[c.range.to_usize()]).collect();
         assert_eq!(calls, ["a::b!{ impl G for H {} }", "c!(1, (2))", "d!()", "e![x]"]);
         let expr: std::vec::Vec<bool> = n.calls.iter().map(|c| c.expr).collect();
         assert_eq!(expr, [false, false, true, false], "only `d!()` stands in an expression");
@@ -242,7 +241,7 @@ mod tests {
                     (
                         c.block,
                         std::string::String::from(
-                            &text[c.path.start as usize..c.path.end as usize],
+                            &text[c.path.to_usize()],
                         ),
                     )
                 })
@@ -272,7 +271,7 @@ mod tests {
     /// tempo crates/consensus/src/follow/executor/actor.rs:325: `#[cfg(feature = "fuzz")] let
     /// details = serde_json::json!({ .. });`. The Reference, "Statements": a statement's outer
     /// attributes apply to the whole statement, so an expression call carries them
-    /// ([`super::NestedCall::attrs`]), in a `let`, an expression statement and one starting
+    /// ([`nested::NestedCall::attrs`]), in a `let`, an expression statement and one starting
     /// with a group or an operator. The twin: a call in a statement with no attribute, a
     /// statement call (its path holds its own), and a call after an inner attribute of the
     /// block (`#![..]` is the block's, no statement's) carry none. Without the field's arms
@@ -288,10 +287,10 @@ mod tests {
                 .map(|c| {
                     (
                         std::string::String::from(
-                            &text[c.path.start as usize..c.path.end as usize],
+                            &text[c.path.to_usize()],
                         ),
                         std::string::String::from(
-                            &text[c.attrs.start as usize..c.attrs.end as usize],
+                            &text[c.attrs.to_usize()],
                         ),
                     )
                 })
@@ -301,11 +300,11 @@ mod tests {
         let cfg = "#[cfg(feature = \"fuzz\")]";
         assert_eq!(
             attrs(
-                "fn f() { #[cfg(feature = \"fuzz\")] let d = serde_json::json!({ \"h\": 1 }); #[cfg(feature = \"fuzz\")] #[allow(x)] g(a::m!()); #[cfg(feature = \"fuzz\")] (b!(), 1); #[cfg(feature = \"fuzz\")] *p = c!(); }"
+                "fn f() { #[cfg(feature = \"fuzz\")] let d = serde_json::json!({ \"h\": 1 }); #[cfg(feature = \"fuzz\")] #[warn(x)] g(a::m!()); #[cfg(feature = \"fuzz\")] (b!(), 1); #[cfg(feature = \"fuzz\")] *p = c!(); }"
             ),
             [
                 s("serde_json::json", cfg),
-                s("a::m", "#[cfg(feature = \"fuzz\")] #[allow(x)]"),
+                s("a::m", "#[cfg(feature = \"fuzz\")] #[warn(x)]"),
                 s("b", cfg),
                 s("c", cfg)
             ]
@@ -319,9 +318,9 @@ mod tests {
         // A statement call's own outer attributes stay in `range` while `path` starts at the path.
         let stmt_attr = "fn f() { #[cfg(x)] s!(); }";
         let n = with alloc = heap.alloc() { scan(stmt_attr) };
-        assert_eq!(&stmt_attr[n.calls[0].path.start as usize..n.calls[0].path.end as usize], "s");
+        assert_eq!(&stmt_attr[n.calls[0].path.to_usize()], "s");
         assert_eq!(
-            &stmt_attr[n.calls[0].range.start as usize..n.calls[0].range.end as usize],
+            &stmt_attr[n.calls[0].range.to_usize()],
             "#[cfg(x)] s!()"
         );
     }
@@ -334,7 +333,7 @@ mod tests {
     /// Prints nothing; without the `$crate` arm
     /// the first assertion fails with `[]` for the lowered text.
     #[test]
-    fn a_dollar_crate_statement_call_is_listed_as_its_crate_spelling_is() {
+    fn a_dollar_crate_statement_call_is_listed_as_its_crate_spelling_is() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let lowered = "{ $crate :: select ! (@ { start = 0 ; () } _ = f => {}) \n}";
         let rendered = "{ crate :: select ! (@ { start = 0 ; () } _ = f => {}) \n}";
@@ -344,19 +343,20 @@ mod tests {
             n.calls.iter().map(|c| (c.block, c.range.start, c.range.end - c.range.start)).collect()
         };
         let got = paths(lowered);
-        let start = lowered.find('$').expect("a `$`") as u32;
+        let start = u32::try_from(lowered.find('$').ok_or("missing `$` in lowered call")?)
+            .map_err(|_| "lowered call offset exceeds u32")?;
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!((got[0].0, got[0].1), (0, start));
         assert_eq!(
-            &lowered[got[0].1 as usize..(got[0].1 + got[0].2) as usize],
+            &lowered[got[0].1.widen_to::<usize>()..(got[0].1 + got[0].2).widen_to::<usize>()],
             "$crate :: select ! (@ { start = 0 ; () } _ = f => {})"
         );
         // The same call at the same block and ordinal in the library's spelling.
         assert_eq!(paths(rendered).len(), 1);
-        let attr = "{ #[allow(unreachable_code)] $crate::count!(_ _) ; let x = $crate::m!(); $crater!(); }";
+        let attr = "{ #[warn(unreachable_code)] $crate::count!(_ _) ; let x = $crate::m!(); $crater!(); }";
         let n = with alloc = heap.alloc() { scan(attr) };
         let paths: std::vec::Vec<&str> =
-            n.calls.iter().map(|c| &attr[c.path.start as usize..c.path.end as usize]).collect();
+            n.calls.iter().map(|c| &attr[c.path.to_usize()]).collect();
         assert_eq!(
             paths,
             ["$crate::count", "$crate::m"],
@@ -365,10 +365,11 @@ mod tests {
         assert!(
             n.calls
                 .iter()
-                .map(|c| &attr[c.range.start as usize..c.range.end as usize])
-                .eq(["#[allow(unreachable_code)] $crate::count!(_ _)", "$crate::m!()"]),
+                .map(|c| &attr[c.range.to_usize()])
+                .eq(["#[warn(unreachable_code)] $crate::count!(_ _)", "$crate::m!()"]),
             "the statement call's `range` keeps its attributes"
         );
+        Ok(())
     }
 
     /// `may_declare` is a superset of "writes an item": true for an item word or any macro call
@@ -383,7 +384,7 @@ mod tests {
             "($m:path) => { $m!(1) }",
             "($m:path, $a:tt) => { $m ! $a }",
         ] {
-            assert!(super::may_declare(yes), "{yes}");
+            assert!(nested::may_declare(yes), "{yes}");
         }
         // A call through a repeated path: evm2's `for_each_spec!` (no item word; the `!` follows
         // the repetition), and a path repeated with a `::` separator. Both were false.
@@ -391,11 +392,11 @@ mod tests {
             "([$($x:tt)*] $($m:tt)+) => { $($m)+! { [$($x)*] A a, B b, } }",
             "($($s:ident)::+) => { $($s)::+!() }",
         ] {
-            assert!(super::may_declare(yes), "a call through a repeated path: {yes}");
+            assert!(nested::may_declare(yes), "a call through a repeated path: {yes}");
         }
         // Controls: a repetition that no `!` follows, and one with a `,` separator.
         for no in ["($($e:expr),*) => { 0 $(+ $e)* }", "($($e:expr),*) => { [$($e),*] }"] {
-            assert!(!super::may_declare(no), "{no}");
+            assert!(!nested::may_declare(no), "{no}");
         }
         for no in [
             "() => { $crate::vec::Vec::new() }",
@@ -403,7 +404,7 @@ mod tests {
             "1",
             "// mod m {}\n\"impl\"",
         ] {
-            assert!(!super::may_declare(no), "{no}");
+            assert!(!nested::may_declare(no), "{no}");
         }
     }
 
@@ -418,7 +419,7 @@ mod tests {
     fn a_crate_path_call_declares_what_its_callee_declares() {
         let format = "($($arg:tt)*) => { $crate::__export::must_use({ let res = $crate::fmt::format($crate::__export::format_args!($($arg)*)); res }) }";
         let mut asked: std::vec::Vec<std::vec::Vec<&str>> = std::vec::Vec::new();
-        let declares = super::may_declare_through(format, &mut |path| {
+        let declares = nested::may_declare_through(format, &mut |path| {
             asked.push(path.to_vec());
             false
         });
@@ -429,13 +430,13 @@ mod tests {
             "only the call is asked, by its path after `$crate`"
         );
         assert!(
-            super::may_declare_through(format, &mut |_| true),
+            nested::may_declare_through(format, &mut |_| true),
             "the twin: a callee that may write an item"
         );
-        assert!(super::may_declare(format), "unresolved, the call may write anything");
+        assert!(nested::may_declare(format), "unresolved, the call may write anything");
         let fragment = "($a:tt) => { $crate::m! $a }";
         assert!(
-            !super::may_declare_through(fragment, &mut |path| path != ["m"]),
+            !nested::may_declare_through(fragment, &mut |path| path != ["m"]),
             "`$crate::m! $a` asks `m`"
         );
         for anyway in [
@@ -443,7 +444,7 @@ mod tests {
             "($m:ident) => { $m!() }",
             "() => { $crate::a::b!(); struct S; }",
         ] {
-            assert!(super::may_declare_through(anyway, &mut |_| false), "{anyway}");
+            assert!(nested::may_declare_through(anyway, &mut |_| false), "{anyway}");
         }
     }
 
@@ -519,12 +520,12 @@ mod tests {
 
     /// D189, point 3, the text's part of `MacroEffect`: alloc's `format!` (as pinned) asks its
     /// one `$crate` call and, answered NONE, is NONE; answered "emits", it emits. Its own words:
-    /// `impl` emits (twin: `-> u8`), a `derive` attribute emits (twin: `#[allow(..)]`), a
+    /// `impl` emits (twin: `-> u8`), a `derive` attribute emits (twin: `#[warn(..)]`), a
     /// `#[$m]` emits; `use` and `macro_rules!` bind at top (twin: `let`); a plain-name call and
     /// a metavariable's call are ANY whatever the callee says. Prints nothing.
     #[test]
     fn a_definition_s_effect_is_its_words_and_its_crate_calls() {
-        use super::{MacroEffect, effect_through};
+        use blaze_zir::nested::{MacroEffect, effect_through};
         let format = "($($arg:tt)*) => { $crate::__export::must_use({ $crate::fmt::format($crate::__export::format_args!($($arg)*)) }) }";
         let mut asked: std::vec::Vec<std::vec::Vec<&str>> = std::vec::Vec::new();
         let none = effect_through(format, &mut |path| {
@@ -539,7 +540,7 @@ mod tests {
             ("() => { impl Tr for X {} }", emits),
             ("() => { fn f() -> u8 { 0 } }", MacroEffect::NONE),
             ("() => { #[derive(Clone)] struct S; }", emits),
-            ("() => { #[allow(dead_code)] struct S; }", MacroEffect::NONE),
+            ("() => { #[warn(dead_code)] struct S; }", MacroEffect::NONE),
             ("($(#[$m:meta])*) => { $(#[$m])* struct S; }", emits),
             (
                 "($p:path) => { use $p as format; }",
@@ -607,13 +608,13 @@ mod tests {
             "#[panic_handler] fn p(_: &PanicInfo) -> ! { loop {} }",
             "#[global_allocator] static A: Alloc = Alloc;",
             "#[cfg_attr(feature = \"serde\", derive(Serialize))] struct S;",
-            "#[allow(dead_code)] #[derive(Debug)] struct S;",
+            "#[warn(dead_code)] #[derive(Debug)] struct S;",
         ] {
             let text = std::format!("fn f() {{ {attr} }}");
             assert!(surface(&text), "an emitting attribute: {attr}");
         }
         for inert in [
-            "#[allow(dead_code)] struct S;",
+            "#[warn(dead_code)] struct S;",
             "#[inline] fn g() {}",
             "#[doc = concat!(\"a\", \"b\")] #[must_use] fn g() -> u8 { 0 }",
             "#[rustfmt::skip] #[cfg(test)] fn g() {}",
@@ -658,15 +659,15 @@ mod tests {
     #[test]
     fn std_expr_macros_table_is_sorted_and_digest_body_blocks_classifies_soundly() {
         assert!(
-            super::STD_EXPR_MACROS.windows(2).all(|w| w[0] < w[1]),
+            nested::STD_EXPR_MACROS.windows(2).all(|w| w[0] < w[1]),
             "STD_EXPR_MACROS must be strictly sorted"
         );
-        for &m in super::STD_EXPR_MACROS.iter() {
-            assert!(super::is_std_expr_macro(m), "{m}");
+        for &m in nested::STD_EXPR_MACROS.iter() {
+            assert!(nested::is_std_expr_macro(m), "{m}");
         }
-        assert!(!super::is_std_expr_macro("include"));
-        assert!(!super::is_std_expr_macro("include_str"));
-        assert!(!super::is_std_expr_macro("my_macro"));
+        assert!(!nested::is_std_expr_macro("include"));
+        assert!(!nested::is_std_expr_macro("include_str"));
+        assert!(!nested::is_std_expr_macro("my_macro"));
 
         // Bare std expr macro body edits produce identical shape with whole=false.
         let (w1, s1) =
@@ -782,7 +783,7 @@ mod tests {
             n.blocks
                 .iter()
                 .map(|b| {
-                    std::string::String::from(&text[b.attrs.start as usize..b.attrs.end as usize])
+                    std::string::String::from(&text[b.attrs.to_usize()])
                 })
                 .collect()
         };
@@ -856,7 +857,7 @@ fn h() {
         let n = with alloc = heap.alloc() { scan(match_call) };
         assert_eq!(n.calls.len(), 1);
         assert_eq!(
-            &match_call[n.calls[0].attrs.start as usize..n.calls[0].attrs.end as usize],
+            &match_call[n.calls[0].attrs.to_usize()],
             "#[cfg(not(feature = \"x\"))]"
         );
     }
@@ -905,19 +906,19 @@ fn h() {
     #[test]
     fn direct_macro_calls_in_heads_are_detected_and_scanned_without_false_positives() {
         let heap = blaze_own::testing::heap();
-        assert!(super::has_writing_block("type A = [u8; make_len!()];"));
-        assert!(super::has_writing_block("pub fn f(_: [u8; make_len!()]) {}"));
-        assert!(super::adt_has_writing_block("pub struct T([u8; make_len!()]);"));
-        assert!(super::adt_has_writing_block("pub struct R { pub n: usize = make_len!() }"));
+        assert!(nested::has_writing_block("type A = [u8; make_len!()];"));
+        assert!(nested::has_writing_block("pub fn f(_: [u8; make_len!()]) {}"));
+        assert!(nested::adt_has_writing_block("pub struct T([u8; make_len!()]);"));
+        assert!(nested::adt_has_writing_block("pub struct R { pub n: usize = make_len!() }"));
 
         // Non-macro `!` forms and attribute macros must NOT trigger head scanning.
-        assert!(!super::has_writing_block("pub fn f() -> !"));
-        assert!(!super::has_writing_block("pub const X: bool = !true;"));
-        assert!(!super::has_writing_block("pub const Y: bool = a != b;"));
-        assert!(!super::has_writing_block(
+        assert!(!nested::has_writing_block("pub fn f() -> !"));
+        assert!(!nested::has_writing_block("pub const X: bool = !true;"));
+        assert!(!nested::has_writing_block("pub const Y: bool = a != b;"));
+        assert!(!nested::has_writing_block(
             "#[doc = concat!(\"a\", \"b\")] pub type Plain = [u8; 4];"
         ));
-        assert!(!super::adt_has_writing_block(
+        assert!(!nested::adt_has_writing_block(
             "#![allow(dead_code)] pub struct Plain { #[doc = concat!(\"x\", \"y\")] pub x: u8 }"
         ));
 
@@ -930,7 +931,7 @@ fn h() {
         assert!(n.calls.is_empty());
         assert_eq!(n.head_calls.len(), 1);
         assert_eq!(
-            &text[n.head_calls[0].range.start as usize..n.head_calls[0].range.end as usize],
+            &text[n.head_calls[0].range.to_usize()],
             "make_len!()"
         );
         assert!(n.writes());
@@ -951,28 +952,27 @@ fn h() {
         let heap = blaze_own::testing::heap();
 
         // Fn params: cfg(any()) stays on param 0 and clears before param 1.
-        let fn_src = "fn f(#[allow(unused)] #[cfg(any())] _: [u8; missing!()], #[cfg(all())] _ok: [u8; make_len!()]) {}";
+        let fn_src = "fn f(#[warn(unused)] #[cfg(any())] _: [u8; missing!()], #[cfg(all())] _ok: [u8; make_len!()]) {}";
         let n = with alloc = heap.alloc() { scan(fn_src) };
         assert_eq!(n.head_calls.len(), 2);
         assert_eq!(
-            &fn_src[n.head_calls[0].attrs.start as usize..n.head_calls[0].attrs.end as usize],
-            "#[allow(unused)] #[cfg(any())]"
+            &fn_src[n.head_calls[0].attrs.to_usize()],
+            "#[warn(unused)] #[cfg(any())]"
         );
         assert_eq!(
-            &fn_src[n.head_calls[1].attrs.start as usize..n.head_calls[1].attrs.end as usize],
+            &fn_src[n.head_calls[1].attrs.to_usize()],
             "#[cfg(all())]"
         );
         let alloc = heap.alloc();
-        let new_text = || LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
-        let mut cfgs = new_text();
-        super::for_each_cfg_attr(
+        let mut cfgs = guarded(String::new(), alloc);
+        nested::for_each_cfg_attr(
             fn_src,
             n.head_calls[0].attrs,
             heap.alloc(),
             |piece| with alloc = alloc {
                 match piece {
-                    super::CfgEmit::Lit(s) => cfgs.push_str(s),
-                    super::CfgEmit::Src(r) => cfgs.push_str(&fn_src[r.start as usize..r.end as usize]),
+                    nested::CfgEmit::Lit(s) => cfgs.push_str(s),
+                    nested::CfgEmit::Src(r) => cfgs.push_str(&fn_src[r.to_usize()]),
                 }
             },
         );
@@ -980,63 +980,44 @@ fn h() {
 
         // `cfg_attr` with only non-gating payloads emits nothing; mixed/nested `cfg_attr` emits
         // ONLY the gating `cfg(...)` payload wrapped in its predicate(s), even past 16 levels.
-        let render_cfg = |src: &str| {
-            let mut out = new_text();
-            super::for_each_cfg_attr(
+        let check_cfg = |src: &str, expected: &str| {
+            // All fixtures are literals or twenty short nested attributes.
+            let end = src.len().narrow_or_stop::<u32>();
+            let mut out = guarded(String::new(), alloc);
+            nested::for_each_cfg_attr(
                 src,
-                blaze_surface::Range { start: 0, end: src.len() as u32 },
+                blaze_surface::Range { start: 0, end },
                 heap.alloc(),
                 |piece| with alloc = alloc {
                     match piece {
-                        super::CfgEmit::Lit(s) => out.push_str(s),
-                        super::CfgEmit::Src(r) => out.push_str(&src[r.start as usize..r.end as usize]),
+                        nested::CfgEmit::Lit(s) => out.push_str(s),
+                        nested::CfgEmit::Src(r) => out.push_str(&src[r.to_usize()]),
                     }
                 },
             );
-            out
+            assert_eq!(out.as_str(), expected, "{src}");
         };
-        assert_eq!(render_cfg("#[cfg_attr(all(), non_exhaustive)]").as_str(), "");
-        assert_eq!(render_cfg("#[cfg_attr(all(), non_exhaustive, derive(Debug))]").as_str(), "");
+        check_cfg("#[cfg_attr(all(), non_exhaustive)]", "");
+        check_cfg("#[cfg_attr(all(), non_exhaustive, derive(Debug))]", "");
         // Tool-qualified paths ending in `cfg` or `cfg_attr` are inert tool attributes, NOT builtin gates.
-        assert_eq!(render_cfg("#[xtool::cfg(any())]").as_str(), "");
-        assert_eq!(render_cfg("#[xtool::cfg_attr(all(), cfg(any()))]").as_str(), "");
-        assert_eq!(render_cfg("#[cfg_attr(all(), xtool::cfg(any()))]").as_str(), "");
-        assert_eq!(
-            render_cfg("#[cfg_attr(all(), xtool::cfg_attr(all(), cfg(any())))]").as_str(),
-            ""
-        );
-        assert_eq!(render_cfg("#[::cfg(any())]").as_str(), "");
-        assert_eq!(render_cfg("#[core::cfg(any())]").as_str(), "");
-        assert_eq!(render_cfg("#[xtool::r#cfg(any())]").as_str(), "");
-        assert_eq!(render_cfg("#[xtool::r#cfg_attr(all(), r#cfg(any()))]").as_str(), "");
+        check_cfg("#[xtool::cfg(any())]", "");
+        check_cfg("#[xtool::cfg_attr(all(), cfg(any()))]", "");
+        check_cfg("#[cfg_attr(all(), xtool::cfg(any()))]", "");
+        check_cfg("#[cfg_attr(all(), xtool::cfg_attr(all(), cfg(any())))]", "");
+        check_cfg("#[::cfg(any())]", "");
+        check_cfg("#[core::cfg(any())]", "");
+        check_cfg("#[xtool::r#cfg(any())]", "");
+        check_cfg("#[xtool::r#cfg_attr(all(), r#cfg(any()))]", "");
         // Raw identifiers `r#cfg` and `r#cfg_attr` ARE valid builtin cfg gates.
-        assert_eq!(render_cfg("#[r#cfg(any())]").as_str(), "#[cfg(any())]\n");
-        assert_eq!(
-            render_cfg("#[r#cfg_attr(all(), r#cfg(any()))]").as_str(),
-            "#[cfg_attr(all(), cfg(any()))]\n"
-        );
-        assert_eq!(
-            render_cfg("#[cfg_attr(all(), r#cfg(any()))]").as_str(),
-            "#[cfg_attr(all(), cfg(any()))]\n"
-        );
-        assert_eq!(
-            render_cfg("#[cfg_attr(all(), cfg(any()))]").as_str(),
-            "#[cfg_attr(all(), cfg(any()))]\n"
-        );
-        assert_eq!(
-            render_cfg("#[cfg_attr(all(), non_exhaustive, cfg(any()), allow(dead_code))]").as_str(),
-            "#[cfg_attr(all(), cfg(any()))]\n"
-        );
-        assert_eq!(
-            render_cfg(
-                "#[cfg_attr(all(), non_exhaustive, cfg_attr(any(), derive(Clone), cfg(any())))]"
-            )
-            .as_str(),
-            "#[cfg_attr(all(), cfg_attr(any(), cfg(any())))]\n"
-        );
+        check_cfg("#[r#cfg(any())]", "#[cfg(any())]\n");
+        check_cfg("#[r#cfg_attr(all(), r#cfg(any()))]", "#[cfg_attr(all(), cfg(any()))]\n");
+        check_cfg("#[cfg_attr(all(), r#cfg(any()))]", "#[cfg_attr(all(), cfg(any()))]\n");
+        check_cfg("#[cfg_attr(all(), cfg(any()))]", "#[cfg_attr(all(), cfg(any()))]\n");
+        check_cfg("#[cfg_attr(all(), non_exhaustive, cfg(any()), allow(dead_code))]", "#[cfg_attr(all(), cfg(any()))]\n");
+        check_cfg("#[cfg_attr(all(), non_exhaustive, cfg_attr(any(), derive(Clone), cfg(any())))]", "#[cfg_attr(all(), cfg_attr(any(), cfg(any())))]\n");
         // 20 nested `cfg_attr(all(), ...)` levels ending in `cfg(any())` must not be truncated.
-        let mut deep = new_text();
-        let mut expected = new_text();
+        let mut deep = guarded(String::new(), alloc);
+        let mut expected = guarded(String::new(), alloc);
         with alloc = alloc {
             deep.push_str("#[");
             for _ in 0..20 {
@@ -1050,14 +1031,14 @@ fn h() {
             expected.push_str(deep.as_str());
             expected.push_str("\n");
         }
-        assert_eq!(render_cfg(deep.as_str()).as_str(), expected.as_str());
+        check_cfg(deep.as_str(), expected.as_str());
 
         // Tuple struct fields: cfg(any()) stays on field 0 and clears on `,`.
         let tup_src = "struct T(#[cfg(any())] pub [u8; missing!()], [u8; make_len!()]);";
         let n = with alloc = heap.alloc() { scan(tup_src) };
         assert_eq!(n.head_calls.len(), 2);
         assert_eq!(
-            &tup_src[n.head_calls[0].attrs.start as usize..n.head_calls[0].attrs.end as usize],
+            &tup_src[n.head_calls[0].attrs.to_usize()],
             "#[cfg(any())]"
         );
         assert_eq!(n.head_calls[1].attrs.start, n.head_calls[1].attrs.end);
@@ -1067,12 +1048,12 @@ fn h() {
         let n = with alloc = heap.alloc() { scan(rec_src) };
         assert_eq!(n.calls.len(), 3);
         assert_eq!(
-            &rec_src[n.calls[0].attrs.start as usize..n.calls[0].attrs.end as usize],
+            &rec_src[n.calls[0].attrs.to_usize()],
             "#[cfg(any())]"
         );
         assert_eq!(n.calls[1].attrs.start, n.calls[1].attrs.end);
         assert_eq!(
-            &rec_src[n.calls[2].attrs.start as usize..n.calls[2].attrs.end as usize],
+            &rec_src[n.calls[2].attrs.to_usize()],
             "#[cfg(any())]"
         );
 
@@ -1082,11 +1063,11 @@ fn h() {
         let n = with alloc = heap.alloc() { scan(enum_src) };
         assert_eq!(n.calls.len(), 2);
         assert_eq!(
-            &enum_src[n.calls[0].attrs.start as usize..n.calls[0].attrs.end as usize],
+            &enum_src[n.calls[0].attrs.to_usize()],
             "#[cfg(any())]"
         );
         assert_eq!(
-            &enum_src[n.calls[0].elem_attrs.start as usize..n.calls[0].elem_attrs.end as usize],
+            &enum_src[n.calls[0].elem_attrs.to_usize()],
             "#[cfg(all())]"
         );
         assert_eq!(n.calls[1].attrs.start, n.calls[1].attrs.end);
@@ -1098,7 +1079,7 @@ fn h() {
         let n = with alloc = heap.alloc() { scan(gen_src) };
         assert_eq!(n.head_calls.len(), 2);
         assert_eq!(
-            &gen_src[n.head_calls[0].attrs.start as usize..n.head_calls[0].attrs.end as usize],
+            &gen_src[n.head_calls[0].attrs.to_usize()],
             "#[cfg(any())]"
         );
         assert_eq!(n.head_calls[1].attrs.start, n.head_calls[1].attrs.end);
@@ -1109,7 +1090,7 @@ fn h() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let make = |cfg: &str| {
-            let mut text = LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
+            let mut text = guarded(String::new(), alloc);
             with alloc = alloc {
                 text.push_str("fn many(");
                 for _ in 0..=usize::from(u16::MAX) {
@@ -1117,12 +1098,14 @@ fn h() {
                 }
                 text.push_str("#[cfg(");
                 text.push_str(cfg);
-                text.push_str(")] _: [u8; { matches!(0, 0) as usize }], _: [u8; 1]) { println!(); }");
+                text.push_str(")] _: [u8; { usize::from(matches!(0, 0)) }], _: [u8; 1]) { println!(); }");
             }
-            shape(text.as_str())
+            text
         };
-        let (w_any, d_any) = make("any()");
-        let (w_all, d_all) = make("all()");
+        let any = make("any()");
+        let all = make("all()");
+        let (w_any, d_any) = shape(any.as_str());
+        let (w_all, d_all) = shape(all.as_str());
         assert!(!w_any && !w_all, "scan-backed digest handles > u16::MAX params without bailing");
         assert_ne!(
             d_any.as_slice(),
@@ -1133,7 +1116,7 @@ fn h() {
 
     #[test]
     fn textual_effect_classifies_real_world_and_adversarial_macros() {
-        use super::{
+        use blaze_zir::nested::{
             TextualEffect, call_input_may_emit_textual, is_non_textual_builtin,
             textual_effect_macro2, textual_effect_rules, textual_effect_rules_for,
         };
@@ -1204,7 +1187,7 @@ fn h() {
         );
         assert!(!call_input_may_emit_textual("pub struct Foo { pub a: i32, pub b: [u8; 4] }"));
         assert!(!call_input_may_emit_textual(
-            "#[cfg(unix)] #[allow(dead_code)] pub struct Foo { pub a: i32 }"
+            "#[cfg(unix)] #[warn(dead_code)] pub struct Foo { pub a: i32 }"
         ));
         assert!(call_input_may_emit_textual("#[my_attr_macro] pub struct Foo { pub a: i32 }"));
         assert!(call_input_may_emit_textual("#[derive(MyDerive)] pub struct Foo { pub a: i32 }"));

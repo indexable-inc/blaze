@@ -27,6 +27,18 @@ use crate::{
 const ENCODED_CAP: usize = 65_536;
 const PLAIN_CAP: usize = 32_768;
 
+#[test]
+fn inline_strings_keep_wire_text_but_filter_controls_on_display() {
+    let src = "a\x1b\x07\x08\r\n\u{9b}\u{9d}\x7f界";
+    let fixed = crate::FixedStr::<32>::new(src);
+    let slot = crate::SlotStr::<32>::from_prefix(src);
+    assert_eq!(fixed.as_str(), src);
+    assert_eq!(slot.as_str(), src);
+    let mut out = LineBuf::<32>::new();
+    write!(out, "{fixed}/{slot}").expect("display fits");
+    assert_eq!(out.as_str(), "a界/a界");
+}
+
 fn truecolor_terminal(progress: bool, tmux: bool) -> Terminal {
     Terminal {
         caps: ReportCaps { color: true, links: false, width: Some(140) },
@@ -47,7 +59,7 @@ fn dash_status(cols: u16, rows: u16, unicode: bool) -> RunStatus {
 
 /// Strips CSI (`\x1b[...<alpha>`) and OSC (`\x1b]...\x07`) and DCS (`\x1bP...\x1b\\`) escape
 /// sequences from `raw`, returning only the visible characters and `\r\n` row breaks.
-fn strip_escapes(raw: &str) -> LineBuf<PLAIN_CAP> {
+pub(super) fn strip_escapes(raw: &str) -> LineBuf<PLAIN_CAP> {
     let mut out = LineBuf::<PLAIN_CAP>::new();
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -217,7 +229,7 @@ fn golden_wide_140x40_shows_all_18_workers_aligned_dividers_and_heat_colors() {
     let raw_str = raw.as_str();
 
     // Must enter alt screen, hide cursor, use sync output, OSC 9;4, and NEVER emit ED `\x1b[2J`.
-    assert!(raw_str.starts_with("\x1b[?1049h\x1b[?25l\x1b[?2026h\x1b[?7l\x1b[H"));
+    assert!(raw_str.starts_with("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[H"));
     assert!(!raw_str.contains("\x1b[2J"), "ED \\x1b[2J is forbidden (tmux scrollback corruption)");
     assert!(raw_str.contains("\x1b]9;4;1;89\x07"), "expected OSC 9;4 Normal(89): {raw_str:?}");
 
@@ -389,8 +401,8 @@ fn exhaustive_sweep_holds_width_invariant_and_never_emits_ed_2j() {
     let plain_term = Terminal::PIPE;
     let color_term = truecolor_terminal(true, false);
 
-    let widths: [u16; 13] = [1, 2, 10, 30, 59, 60, 79, 80, 109, 110, 111, 140, 200];
-    let heights: [u16; 8] = [1, 5, 13, 14, 17, 18, 24, 40];
+    let widths: [u16; 14] = [0, 1, 2, 10, 30, 59, 60, 79, 80, 109, 110, 111, 140, 200];
+    let heights: [u16; 9] = [0, 1, 5, 13, 14, 17, 18, 24, 40];
 
     for cols in widths {
         for rows in heights {
@@ -413,6 +425,10 @@ fn exhaustive_sweep_holds_width_invariant_and_never_emits_ed_2j() {
                 for term in [&plain_term, &color_term] {
                     let raw = encode_frame(&frame, term);
                     let raw_str = raw.as_str();
+                    if cols == 0 || rows == 0 {
+                        assert!(raw_str.is_empty());
+                        continue;
+                    }
                     assert!(!raw_str.contains("\x1b[2J"), "ED \\x1b[2J emitted at {cols}x{rows}");
                     assert!(raw_str.contains("\x1b[?2026h") && raw_str.contains("\x1b[?2026l"));
                     let stripped = strip_escapes(raw_str);
@@ -524,6 +540,35 @@ fn resize_transitions_wide_medium_compact_and_back_to_wide() {
     let erase_pos = raw_reenter.as_str().find("\x1b[2K").expect("must erase stale inline block first");
     let alt_pos = raw_reenter.as_str().find("\x1b[?1049h").expect("must enter alt screen");
     assert!(erase_pos < alt_pos, "inline erase must precede alt-screen enter");
+    assert!(raw_reenter.as_str().starts_with("\x1b[?2026h"));
+    assert!(raw_reenter.as_str().ends_with("\x1b[?2026l"));
+    assert_eq!(raw_reenter.as_str().matches("\x1b[?2026h").count(), 1);
+    assert_eq!(raw_reenter.as_str().matches("\x1b[?2026l").count(), 1);
+}
+
+#[test]
+fn crate_percent_and_bar_hold_back_together_until_workers_finish() {
+    let mut snap = DashboardSnapshot::EMPTY;
+    assert!(snap.push_crate(CrateProgress::active("busy", u32::MAX, u32::MAX, 500, 1)));
+    assert!(snap.push_crate(CrateProgress::active("finished", u32::MAX, u32::MAX, 500, 0)));
+    let mut status = dash_status(140, 24, false);
+    status.see(500, Step::Dashboard(&snap));
+    let frame = status.frame().expect("dashboard frame");
+    let raw = encode_frame(&frame, &Terminal::PIPE);
+    let plain = strip_escapes(raw.as_str());
+    let mut rows = plain.as_str().split("\r\n");
+    let busy = rows.find(|row| row.contains("busy")).expect("busy crate");
+    assert!(busy.contains("#######.  99%"));
+    let finished = rows.find(|row| row.contains("finished")).expect("finished crate");
+    assert!(finished.contains("######## 100%"));
+}
+
+#[test]
+fn progress_scaling_preserves_full_width_and_holdback_at_integer_limits() {
+    let cells = usize::MAX / 8;
+    assert_eq!(crate::bar_eighths(u32::MAX, u32::MAX, 100, false, cells), cells * 8);
+    assert_eq!(crate::bar_eighths(u32::MAX, u32::MAX, 100, true, cells), cells * 8 - 1);
+    assert_eq!(crate::bar_eighths(u32::MAX, u32::MAX, 50, false, cells), cells * 4);
 }
 
 #[test]

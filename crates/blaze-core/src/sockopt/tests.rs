@@ -19,7 +19,11 @@ use std::{
 
 use blaze_sys::posix::net;
 
-use super::*;
+use super::{
+    Ask, Bytes, Congestion, Dscp, FastOpen, KeepAlive, Linger, MulticastV4, Opt, Platform, Pmtu,
+    Seconds, Side, Tcp, TcpOptions, UdpOptions, Why, accepted, buffers, check_tcp, check_udp, listen_tcp,
+    native::{Call, Knob, apply_tcp, apply_tcp_in, get_int, get_linger, get_multicast_u8, get_name, knob},
+};
 use crate::dgram::{Batch, Ecn, Head, Slots};
 
 /// What every buffer asks: well under Linux's default `rmem_max`/`wmem_max` (212,992) and
@@ -30,7 +34,7 @@ const BUFFER: u32 = 64 << 10;
 fn buffer_reads(asked: u32) -> u32 {
     match Platform::HOST {
         Platform::Linux => asked * 2,
-        _ => asked,
+        Platform::Macos | Platform::Simulated | Platform::Other => asked,
     }
 }
 
@@ -46,7 +50,8 @@ fn every_tcp(side: Side) -> TcpOptions {
     let fast_open_listen = match (side, Platform::HOST) {
         (Side::Listen, Platform::Linux) => Ask::Must(FastOpen::Queue(16)),
         (Side::Listen, Platform::Macos) => Ask::Must(FastOpen::On),
-        _ => Ask::Leave,
+        (Side::Listen, Platform::Simulated | Platform::Other)
+        | (Side::Connect | Side::Accepted | Side::Bind, _) => Ask::Leave,
     };
     let connect = side == Side::Connect;
     TcpOptions {
@@ -68,14 +73,14 @@ fn every_tcp(side: Side) -> TcpOptions {
         },
         fast_open_listen,
         // `reno` is built into every Linux and allowed to every user.
-        congestion: must(Opt::Congestion, Congestion::new("reno").expect("a name")),
-        dscp: Ask::Must(Dscp::new(10).expect("AF11")),
+        congestion: must(Opt::Congestion, crate::some(Congestion::new("reno"))),
+        dscp: Ask::Must(crate::some(Dscp::new(10))),
         ecn: must(Opt::TcpEcn, true),
     }
 }
 
 fn knob_of(call: Call, v6: bool) -> Knob {
-    knob(call, v6).expect("the option is on the host")
+    crate::some(knob(call, v6))
 }
 
 /// The oracle: every option `options` sets on `side` reads back from `fd` through the true
@@ -94,7 +99,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
     for (call, ask) in [(Call::RecvBuffer, options.recv_buffer), (Call::SendBuffer, options.send_buffer)] {
         if let Some(Bytes(n)) = ask.value() {
             let got = read(call)?;
-            if got as u32 != buffer_reads(n) {
+            if u32::from_ne_bytes(got.to_ne_bytes()) != buffer_reads(n) {
                 return wrong(&format!("{call:?}"), &n.to_string(), got.into());
             }
         }
@@ -105,7 +110,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
         }
         for (call, want) in [(Call::KeepIdle, idle.0), (Call::KeepInterval, interval.0), (Call::KeepCount, probes)] {
             let got = read(call)?;
-            if got as u32 != want {
+            if u32::from_ne_bytes(got.to_ne_bytes()) != want {
                 return wrong(&format!("{call:?}"), &want.to_string(), got.into());
             }
         }
@@ -133,7 +138,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
     }
     if let Some(Bytes(n)) = options.not_sent_low_water.value() {
         let got = read(Call::NotSentLowWater)?;
-        if got as u32 != n {
+        if u32::from_ne_bytes(got.to_ne_bytes()) != n {
             return wrong("TCP_NOTSENT_LOWAT", &n.to_string(), got.into());
         }
     }
@@ -141,7 +146,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
         let got = read(Call::FastOpenListen)?;
         let fine = match fast {
             FastOpen::On => got != 0,
-            FastOpen::Queue(n) => got as u32 == n,
+            FastOpen::Queue(n) => u32::from_ne_bytes(got.to_ne_bytes()) == n,
         };
         if !fine {
             return wrong("TCP_FASTOPEN", &format!("{fast:?}"), got.into());
@@ -157,7 +162,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
     if let Some(dscp) = options.dscp.value() {
         let got = read(Call::Tos)?;
         // The low two bits are ECN's, the kernel's for TCP.
-        if (got as u8) & !0b11 != dscp.tos() {
+        if got.to_le_bytes()[0] & !0b11 != dscp.tos() {
             return wrong("IP_TOS", &dscp.tos().to_string(), got.into());
         }
     }
@@ -165,7 +170,7 @@ fn verify_tcp(fd: RawFd, v6: bool, options: &TcpOptions, side: Side) -> Result<(
 }
 
 fn tcp_socket() -> std::os::fd::OwnedFd {
-    crate::net::stream_socket(net::AF_INET).expect("a TCP socket")
+    crate::ok(crate::net::stream_socket(net::AF_INET))
 }
 
 /// Every option the host has, set on a connect's socket and on a listen's, reads back as asked
@@ -179,19 +184,19 @@ fn every_option_the_host_has_reads_back_as_set() {
     // open once the socket listens (XNU refuses it before).
     let options = every_tcp(Side::Connect);
     let fd = tcp_socket();
-    let skipped = apply_tcp(fd.as_raw_fd(), false, &options, Side::Connect).expect("every option the host has is set");
+    let skipped = crate::ok(apply_tcp(fd.as_raw_fd(), false, &options, Side::Connect));
     assert!(skipped.is_empty(), "nothing asked Must is skipped: {skipped:?}");
     if let Err(why) = verify_tcp(fd.as_raw_fd(), false, &options, Side::Connect) {
         panic!("on a {}: {why}", Side::Connect);
     }
     let options = every_tcp(Side::Listen);
-    let listener = listen_tcp("127.0.0.1:0".parse().expect("an address"), &options).expect("a listen with every option");
+    let listener = crate::ok(listen_tcp(crate::ok("127.0.0.1:0".parse()), &options));
     if let Err(why) = verify_tcp(listener.as_raw_fd(), false, &options, Side::Listen) {
         panic!("on a {}: {why}", Side::Listen);
     }
     let fd = tcp_socket();
-    apply_tcp(fd.as_raw_fd(), false, &every_tcp(Side::Connect), Side::Connect).expect("set");
-    let got = buffers(fd.as_raw_fd(), false).expect("read back");
+    crate::ok(apply_tcp(fd.as_raw_fd(), false, &every_tcp(Side::Connect), Side::Connect));
+    let got = crate::ok(buffers(fd.as_raw_fd(), false));
     assert_eq!(got.recv, Bytes(buffer_reads(BUFFER)));
     println!(
         "sockopt: every TCP option {} has reads back as set (SO_RCVBUF {BUFFER} -> {})",
@@ -207,29 +212,28 @@ fn every_option_the_host_has_reads_back_as_set() {
 /// (rule no-fallback); ...`; on Linux the same of `TCP_ENABLE_ECN` on `Linux`.
 #[test]
 fn an_option_the_host_lacks_is_refused_by_name() {
-    let (opt, mut options) = (
-        match Platform::HOST {
-            Platform::Linux => Opt::TcpEcn,
-            _ => Opt::Congestion,
-        },
-        TcpOptions::DEFAULT,
-    );
-    let reno = Congestion::new("reno").expect("a name");
-    match opt {
-        Opt::TcpEcn => options.ecn = Ask::Must(true),
-        _ => options.congestion = Ask::Must(reno),
-    }
+    let mut required = TcpOptions::DEFAULT;
+    let mut optional = TcpOptions::DEFAULT;
+    let opt = match Platform::HOST {
+        Platform::Linux => {
+            required.ecn = Ask::Must(true);
+            optional.ecn = Ask::WhereAvailable(true);
+            Opt::TcpEcn
+        }
+        Platform::Macos | Platform::Simulated | Platform::Other => {
+            let reno = crate::some(Congestion::new("reno"));
+            required.congestion = Ask::Must(reno);
+            optional.congestion = Ask::WhereAvailable(reno);
+            Opt::Congestion
+        }
+    };
     let fd = tcp_socket();
-    let error = apply_tcp(fd.as_raw_fd(), false, &options, Side::Connect).expect_err("refused");
+    let error = apply_tcp(fd.as_raw_fd(), false, &required, Side::Connect).expect_err("refused");
     let said = error.to_string();
     assert!(said.contains(opt.name()), "{said}");
     assert!(said.contains(&Platform::HOST.to_string()), "{said}");
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    match opt {
-        Opt::TcpEcn => options.ecn = Ask::WhereAvailable(true),
-        _ => options.congestion = Ask::WhereAvailable(reno),
-    }
-    let skipped = apply_tcp(fd.as_raw_fd(), false, &options, Side::Connect).expect("skipped, not refused");
+    let skipped = crate::ok(apply_tcp(fd.as_raw_fd(), false, &optional, Side::Connect));
     assert!(skipped.contains(opt), "{skipped:?}");
     // The pure check says the same for each platform, whatever the host.
     let mut ecn = TcpOptions::DEFAULT;
@@ -264,8 +268,8 @@ fn planted(call: Call, v6: bool) -> Option<Knob> {
 fn a_planted_wrong_level_is_caught_by_the_read_back() {
     let options = TcpOptions { no_delay: Ask::Must(true), reuse_address: Ask::Leave, ..TcpOptions::DEFAULT };
     let fd = tcp_socket();
-    apply_tcp_in(knob, fd.as_raw_fd(), false, &options, Side::Connect).expect("the true table sets it");
-    verify_tcp(fd.as_raw_fd(), false, &options, Side::Connect).expect("the true table reads back");
+    crate::ok(apply_tcp_in(knob, fd.as_raw_fd(), false, &options, Side::Connect));
+    crate::ok(verify_tcp(fd.as_raw_fd(), false, &options, Side::Connect));
     let fd = tcp_socket();
     let how = match apply_tcp_in(planted, fd.as_raw_fd(), false, &options, Side::Connect) {
         Err(error) => format!("the call failed: {error}"),
@@ -286,18 +290,18 @@ fn a_planted_wrong_level_is_caught_by_the_read_back() {
 fn an_accepted_connection_carries_the_listen_s_options() {
     let mut options = TcpOptions::DEFAULT;
     options.keep_alive = Ask::Must(KeepAlive::On { idle: Seconds(40), interval: Seconds(7), probes: 3 });
-    options.dscp = Ask::Must(Dscp::new(46).expect("EF"));
+    options.dscp = Ask::Must(crate::some(Dscp::new(46)));
     options.not_sent_low_water = Ask::Must(Bytes(8192));
-    let at: SocketAddr = "127.0.0.1:0".parse().expect("an address");
-    let listener: TcpListener = listen_tcp(at, &options).expect("a listen with options");
-    let to = listener.local_addr().expect("its address");
-    let _client = TcpStream::connect_timeout(&to, Duration::from_secs(5)).expect("a connect on loopback");
-    let (stream, _) = listener.accept().expect("the connection");
+    let at: SocketAddr = crate::ok("127.0.0.1:0".parse());
+    let listener: TcpListener = crate::ok(listen_tcp(at, &options));
+    let to = crate::ok(listener.local_addr());
+    let _client = crate::ok(TcpStream::connect_timeout(&to, Duration::from_secs(5)));
+    let (stream, _) = crate::ok(listener.accept());
     if Platform::HOST == Platform::Linux {
-        verify_tcp(stream.as_raw_fd(), false, &options, Side::Accepted).expect("Linux copies the listen's options");
+        crate::ok(verify_tcp(stream.as_raw_fd(), false, &options, Side::Accepted));
     }
-    accepted(&stream, &Tcp::new(options)).expect("set again");
-    verify_tcp(stream.as_raw_fd(), false, &options, Side::Accepted).expect("the accepted connection's options");
+    crate::ok(accepted(&stream, &Tcp::new(options)));
+    crate::ok(verify_tcp(stream.as_raw_fd(), false, &options, Side::Accepted));
     println!("sockopt: an accepted connection carries the listen's options ({})", Platform::HOST);
 }
 
@@ -316,16 +320,16 @@ fn a_batch_of_datagrams_crosses_loopback_with_its_marks() {
         ..UdpOptions::DEFAULT
     };
     let options = crate::dgram::Options { ecn: true, local_address: true, tuning, ..crate::dgram::Options::default() };
-    let at: SocketAddr = "127.0.0.1:0".parse().expect("an address");
-    let sender = crate::net::udp::bind(at, options).expect("a socket with tuning");
-    let receiver = crate::net::udp::bind(at, options).expect("a socket with tuning");
-    let got = buffers(receiver.as_raw_fd(), false).expect("read back");
+    let at: SocketAddr = crate::ok("127.0.0.1:0".parse());
+    let sender = crate::ok(crate::net::udp::bind(at, options));
+    let receiver = crate::ok(crate::net::udp::bind(at, options));
+    let got = crate::ok(buffers(receiver.as_raw_fd(), false));
     // Each host may cap it (Linux at twice rmem_max, macOS at maxsockbuf): never more than
     // the host's man page's reading of what was asked.
     assert!(got.recv.0 <= buffer_reads(asked), "{got:?}");
-    let reuse = get_int(receiver.as_raw_fd(), knob_of(Call::ReuseAddress, false)).expect("read back");
+    let reuse = crate::ok(get_int(receiver.as_raw_fd(), knob_of(Call::ReuseAddress, false)));
     assert_ne!(reuse, 0, "SO_REUSEADDR set before the bind");
-    let to = receiver.local_addr().expect("its address");
+    let to = crate::ok(receiver.local_addr());
     let mut batch = Batch::new();
     batch.push(to, Ecn::Ect0, b"first");
     batch.bytes.extend_from_slice(b"aaaabbbbcc");
@@ -334,7 +338,7 @@ fn a_batch_of_datagrams_crosses_loopback_with_its_marks() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sent.done(&batch) {
         assert!(Instant::now() < deadline, "the send did not end in 5 s");
-        sent = crate::net::udp::send(&sender, false, &batch, sent).expect("a send on loopback");
+        sent = crate::ok(crate::net::udp::send(&sender, false, &batch, sent));
     }
     let want: [(&[u8], Ecn); 4] = [(b"first", Ecn::Ect0), (b"aaaa", Ecn::Ect1), (b"bbbb", Ecn::Ect1), (b"cc", Ecn::Ect1)];
     let (mut into, mut seen) = (Batch::new(), 0);
@@ -375,7 +379,7 @@ fn datagram_options_that_contradict_are_refused() {
     assert!(matches!(check_udp(&options, Platform::Macos).unwrap_err().why, Why::Form(_)));
     options.tuning.pmtu = Ask::Leave;
     options.ecn = true;
-    options.tuning.dscp = Ask::Must(Dscp::new(46).expect("EF"));
+    options.tuning.dscp = Ask::Must(crate::some(Dscp::new(46)));
     let refused = check_udp(&options, Platform::Simulated).unwrap_err();
     assert_eq!(refused.option, Opt::Dscp);
     options.ecn = false;
@@ -392,7 +396,7 @@ fn datagram_options_that_contradict_are_refused() {
 
 #[test]
 fn udp_broadcast_and_multicast_options_apply_and_read_back() {
-    let at: SocketAddr = "0.0.0.0:0".parse().expect("bind address");
+    let at: SocketAddr = crate::ok("0.0.0.0:0".parse());
     let mut options = crate::dgram::Options::default();
     options.tuning.reuse_address = Ask::Must(true);
     options.tuning.reuse_port = Ask::Must(true);
@@ -403,9 +407,9 @@ fn udp_broadcast_and_multicast_options_apply_and_read_back() {
         group: core::net::Ipv4Addr::new(239, 255, 77, 77),
         interface: core::net::Ipv4Addr::UNSPECIFIED,
     });
-    let sock = crate::net::udp::bind(at, options).expect("bind udp with broadcast+multicast");
+    let sock = crate::ok(crate::net::udp::bind(at, options));
     let fd = sock.as_raw_fd();
-    assert_ne!(get_int(fd, knob_of(Call::Broadcast, false)).expect("SO_BROADCAST"), 0);
-    assert_eq!(get_multicast_u8(fd, knob_of(Call::MulticastTtl, false)).expect("IP_MULTICAST_TTL"), 1);
-    assert_ne!(get_multicast_u8(fd, knob_of(Call::MulticastLoop, false)).expect("IP_MULTICAST_LOOP"), 0);
+    assert_ne!(crate::ok(get_int(fd, knob_of(Call::Broadcast, false))), 0);
+    assert_eq!(crate::ok(get_multicast_u8(fd, knob_of(Call::MulticastTtl, false))), 1);
+    assert_ne!(crate::ok(get_multicast_u8(fd, knob_of(Call::MulticastLoop, false))), 0);
 }

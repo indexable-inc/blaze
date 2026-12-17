@@ -187,10 +187,10 @@ impl App {
             1.0 / f64::from(self.grid.scale.max(0.5)),
         ));
         self.tree.engine.advance(t);
-        let y = self.tree.engine.report().y as f32;
+        let y = crate::app::scalar(self.tree.engine.report().y);
         let moving = self.tree.engine.needs_frame() || self.tree.glide.is_some();
         self.tree.y = y;
-        if tree.try_cloned::<&ScrollState>().is_none_or(|s| (s.y - y).abs() > 0.001 || s.x != 0.0) {
+        if tree.try_cloned::<&ScrollState>().map_or(true, |s| (s.y - y).abs() > 0.001 || s.x != 0.0) {
             tree.set(ScrollState { x: 0.0, y });
         }
         if moving {

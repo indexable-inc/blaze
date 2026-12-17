@@ -18,7 +18,7 @@ use crate::pgo::{
 };
 use crate::sequences::{DFA_STATES, LIVE, OTHER, PATTERNS, SEQ_DFA};
 use crate::{
-    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, Levels, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
+    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, Levels, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleMask, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
     apply_all, is_hermetic_path, lint, show_message, statics_of_path,
 };
 
@@ -46,9 +46,9 @@ fn none(rule: Rule, texts: &[&str]) {
     }
 }
 
-fn fixture_text(args: Arguments<'_>) -> FixedString<4096> {
+pub(crate) fn fixture_text(args: Arguments<'_>) -> FixedString<4096> {
     let mut text = FixedString::new();
-    text.write_fmt(args).expect("fixture text fits its buffer");
+    assert_eq!(text.write_fmt(args), Ok(()));
     text
 }
 
@@ -73,13 +73,13 @@ fn walk_visits_every_token_once() {
         "}\n",
     );
     let child = "fn cached_child() {}";
-    let start = text.find(child).unwrap() as u32;
-    let holes = [Span::new(start, start + child.len() as u32)];
+    let Some(start) = text.find(child).map(crate::low_u32) else { panic!("missing fixture item") };
+    let holes = [Span::new(start, start + crate::low_u32(child.len()))];
     let unit = Unit { text, holes: &holes, scope: FILE };
     let variants = Variants::new_in(alloc);
-    let item = crate::lint_in_scratch(&RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut out).unwrap();
+    let Ok(item) = crate::lint_in_scratch(&RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut out) else { panic!("lint failed") };
     assert!(item.tokens > 0);
-    assert_eq!(item.walk_visits, item.tokens as usize + holes.len());
+    assert_eq!(item.walk_visits, crate::index(item.tokens) + holes.len());
     for rule in [
         Rule::MutForUniqBorrow, Rule::IoRef, Rule::ParallelVecs, Rule::LinearInLoop, Rule::RawThreadMath,
         Rule::SilentStoreErrorDrop, Rule::IncompleteKeyHashDestructure,
@@ -88,11 +88,12 @@ fn walk_visits_every_token_once() {
     }
 
     let file = with alloc = alloc {
-        crate::engine::run_file_imports(text, FILE, &mut scratch, &mut out).unwrap()
+        crate::engine::run_file_imports(text, FILE, &mut scratch, &mut out)
     };
+    let Ok(file) = file else { panic!("file import lint failed") };
     assert!(file.tokens > item.tokens);
-    assert_eq!(file.walk_visits, file.tokens as usize);
-    assert!(out.list[file.findings.from as usize..file.findings.to as usize]
+    assert_eq!(file.walk_visits, crate::index(file.tokens));
+    assert!(out.list[crate::index(file.findings.from)..crate::index(file.findings.to)]
         .iter().any(|finding| finding.template.rule() == Rule::UnusedImport));
 
     // Keep both entry points free of the retired full-stream dispatch paths.
@@ -157,6 +158,7 @@ fn allocs() {
     let rule = Rule::Allocs;
     assert_eq!(found(&RuleSet::only(&[rule]), "fn f() -> String { g() }", FILE), [("signature", "fn f")]);
     assert_eq!(kinds(rule, "fn f() -> Vec<u8> { g() }"), ["signature"]);
+    assert_eq!(kinds(rule, "fn f() using { alloc: Alloc<'_> } -> std::vec::Vec<u8> { g() }"), ["signature"]);
     assert_eq!(kinds(rule, "fn f(m: BTreeMap<u8, u8>) {}"), ["signature"]);
     assert_eq!(kinds(rule, "fn f(v: Vec<u8, Global>) {}"), ["signature", "global"]);
     assert_eq!(kinds(rule, "fn f() {\n    let x = 1; // alloc: the root's\n}"), ["comment"]);
@@ -168,6 +170,8 @@ fn allocs() {
         "fn main() -> String { g() }",
         "fn f(s: blaze_own::cap::String) {}",
         "fn f(s: blaze_own::cap::Vec<u8>) {}",
+        "use blaze_own::cap::{Vec, String, BTreeMap}; fn f(s: Vec<String>) -> BTreeMap<u8, u8> using alloc: Alloc<'_> { g() }",
+        "fn f(s: bstd::cap::VecDeque<bstd::cap::Box<u8>>) {}",
         "use std::alloc::Global;",
         "fn f() {\n    // alloc:\n}",
         "fn f() { let s = \"Global // alloc: x\"; }",
@@ -187,6 +191,7 @@ fn untyped() {
     assert_eq!(kinds(rule, "fn f(e: anyhow::Error) {}"), ["anyhow"]);
     assert_eq!(kinds(rule, "type R = Result<u8, String>;"), ["alias"]);
     assert_eq!(kinds(rule, "fn f() -> Result<String, String> { g() }"), ["string"]);
+    assert_eq!(kinds(rule, "fn f() -> Result<fn() -> Result<T, String>, E> { g() }"), ["string"]);
     none(rule, &[
         "fn f() -> Result<u8, MyError> { g() }",
         "fn f() -> Result<String> { g() }",
@@ -204,6 +209,10 @@ fn untyped() {
 #[test]
 fn recursion() {
     let rule = Rule::Recursion;
+    assert_eq!(kinds(rule, "fn f() using { alloc: Alloc<'_> } -> u8 { f() }"), ["recursion"]);
+    assert_eq!(kinds(rule, "fn f() -> u8 using { alloc: Alloc<'_> } { f() }"), ["recursion"]);
+    assert_eq!(kinds(rule, "fn f() -> using { f() }"), ["recursion"]);
+    assert_eq!(kinds(rule, "fn f() -> types::using { f() }"), ["recursion"]);
     assert_eq!(
         found(&RuleSet::only(&[rule]), "fn f(n: u32) -> u32 {\n    f(n - 1)\n}", FILE),
         [("recursion", "f")]
@@ -317,7 +326,7 @@ fn ambient_heap() {
     assert_eq!(found(&all, "fn f() { let s = x.to_string(); }", FILE), [("method", "to_string")]);
     assert_eq!(kinds(rule, "fn f() { let o = y.to_owned(); let v = z.to_vec(); }"), ["method", "method"]);
     none(rule, &[
-        "fn f(al: Alloc<'_>) { let v = Vec::new_in(al); let b = Box::new_in(1, al); }",
+        "use bstd::cap::{Vec, Box}; fn f() using alloc: Alloc<'_> { let v = Vec::new(); let b = Box::new(1); }",
         "fn f(al: A) { let v = vec_in![al; 1]; let s = format_in!(al, \"x\"); }",
         "fn f() { let g = Alloc::global; }",
         "fn f() { let r = a..to_vec(); }",
@@ -326,6 +335,72 @@ fn ambient_heap() {
         "#[test]\nfn t() { let v = Vec::new(); }",
         "#[cfg(test)]\nmod t {\n    fn h() { let a = Alloc::global(); }\n}",
     ]);
+}
+
+#[test]
+fn ambient_heap_resolves_collection_bindings() {
+    let rule = Rule::AmbientHeap;
+    none(rule, &[
+        "fn f() { blaze_own::cap::Vec::new(); bstd::cap::String::new(); blaze_own::cap::Box::new(1); }",
+        "use blaze_own::cap::{Vec, String}; fn f() { Vec::new(); Vec::with_capacity(1); String::new(); }",
+        "use blaze_own::{cap::{Vec, Box}, Alloc}; fn f() { Vec::new(); Box::new(1); }",
+        "fn f() { Vec::new(); } use blaze_own::cap::Vec;",
+        "use blaze_own::cap; fn f() { cap::Vec::new(); }",
+        "use bstd::cap::{self, String}; fn f() { cap::Vec::new(); String::new(); }",
+        "use blaze_own::cap::Vec; use std::vec::*; fn f() { Vec::new(); }",
+        "use blaze_own::cap::Vec; use std::vec::Vec as StdVec; fn f() { Vec::new(); }",
+        "use blaze_own::cap::*; mod child { use super::*; fn f() { Vec::new(); } }",
+        "fn f() { use bstd::cap::String; String::with_capacity(2); }",
+    ]);
+    for text in [
+        "use blaze_own::cap::Vec; fn f() { std::vec::Vec::new(); }",
+        "use blaze_own::cap::Vec; fn f() { alloc::vec::Vec::new(); }",
+        "use blaze_own::cap::*; fn f() { std::string::String::new(); }",
+        "use blaze_own::cap::*; fn f() { alloc::boxed::Box::new(1); }",
+        "use blaze_own::cap::Vec; fn f() { std::collections::HashMap::new(); }",
+        "use blaze_own::cap::Vec; fn f() { alloc::collections::BTreeSet::new(); }",
+        "use std::vec::Vec; fn f() { Vec::new(); }",
+        "use alloc::collections::*; fn f() { HashMap::new(); }",
+        "use blaze_own::cap::{Vec as Local}; fn f() { Vec::new(); }",
+        "use bstd::unrelated::*; fn f() { Vec::new(); }",
+        "use blaze_own::cap::*; use std::vec::Vec; fn f() { Vec::new(); }",
+        "use blaze_own::cap::Vec; fn f() { Vec::new(); String::new(); }",
+        "use blaze_own::cap::Vec; fn f() { use std::vec::Vec; Vec::new(); }",
+        "use blaze_own::cap::Vec; mod child { fn f() { Vec::new(); } }",
+        "fn f() { { use blaze_own::cap::Vec; Vec::new(); } Vec::new(); }",
+        "#[cfg(test)] use blaze_own::cap::Vec; fn f() { Vec::new(); }",
+    ] {
+        assert_eq!(kinds(rule, text), ["constructor"], "{text}");
+    }
+}
+
+#[test]
+fn ambient_heap_keys_separate_import_and_function_items() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let check = |text: &str, expected: usize| {
+        let rules = RuleSet::only(&[Rule::AmbientHeap]);
+        let zir = parsed_zir(text, alloc);
+        let view = zir.view();
+        let Ok(units) = Units::plan_zir(view, alloc) else { panic!("plan") };
+        let mut out = Findings::new_in(alloc);
+        let mut scopes = Vec::new();
+        let mut key = None;
+        let Ok(_) = units.lint_all(&rules, text, FILE, alloc, &mut out, &mut scopes, |_| {}) else { panic!("lint fixture failed") };
+        assert_eq!(out.list.len(), expected, "{text}");
+        out.clear();
+        let Ok(_) = units.lint_all_zir(&rules, view, FILE, alloc, &mut out, &mut scopes, |done| {
+            if text[crate::index(units.list[done.unit].base)..].starts_with("fn f") {
+                key = Some(done.scope.key());
+            }
+        }) else { panic!("lint ZIR failed") };
+        with alloc = alloc { scopes.free(); }
+        assert_eq!(out.list.len(), expected, "{text}");
+        let Some(key) = key else { panic!("missing function unit") };
+        key
+    };
+    let owned = check("use blaze_own::cap::Vec;\nfn f() { Vec::new(); }", 0);
+    let global = check("use std::vec::Vec;\nfn f() { Vec::new(); }", 1);
+    assert_ne!(owned, global);
 }
 
 #[test]
@@ -448,7 +523,7 @@ fn ambient_hasher() {
         ["default-hasher", "default-hasher"]
     );
     none(rule, &[
-        "fn f(a: A) { let m = Map::new(MapOpts { hasher: FixedState, alloc: a, capacity: None }); }",
+        "fn f() { let m = bstd::cap::Map::with_hasher(FixedState); }",
         "fn f(a: A) { let m = HashMap::with_hasher_in(FixedState, a); }",
         "use core::hash::{BuildHasher, Hash};",
         "use blaze_hash::hash_map::Entry;",
@@ -459,7 +534,14 @@ fn ambient_hasher() {
         "#[test]\nfn t() { let m = HashMap::new_in(a); }",
         "#[cfg(test)]\nmod t {\n    use std::collections::HashMap;\n}",
     ]);
-    // The message names the one constructor and its options (D126).
+    assert_eq!(
+        kinds(rule, "fn f() { HashSet::with_capacity(8); HashSet::default(); HashMap::default(); }"),
+        ["default-hasher", "default-hasher", "default-hasher"]
+    );
+    for rule in [Rule::AmbientHeap, Rule::AmbientRead, Rule::AmbientHasher] {
+        none(rule, &["use bstd::cap::Map as HashMap; fn f() { HashMap::new(); }"]);
+    }
+    // The message names a capability constructor with the matching capacity (D126).
     let alloc = blaze_own::testing::heap().alloc();
     let text = "fn f(a: A) { let m = HashMap::with_capacity_in(8, a); }";
     let mut out = Findings::new_in(alloc);
@@ -471,7 +553,7 @@ fn ambient_hasher() {
         show_message(&only, text, &out, finding, &mut line);
         said.push(line);
     }
-    assert!(said.iter().any(|s| s.contains("Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) })")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("bstd::cap::Map::with_capacity_and_hasher(n, FixedState)")), "{said:?}");
 }
 
 /// Where a std path and a constructor overlap on one table, one finding: the std path's, the
@@ -585,6 +667,7 @@ fn variant_count_is_silent_off_its_positions() {
         // No enum in the file: the file is not lexed.
         "const N: usize = 3;\nfn f() -> [u8; 3] { [0; 3] }",
         // An enum inside an attribute or a macro body is no fact.
+        "enum K { A, B, C }\nmacro_rules! m ( () => ([0; 3]) ); macro_rules! n [ () => ([0; 3]) ];",
         "macro_rules! m { () => { enum K { A, B, C } } }\nconst N: usize = 3;",
     ] {
         assert_eq!(counted(case).0, [], "variant-count fired on {case:?}");
@@ -650,7 +733,7 @@ fn variant_count_reads_the_file_and_keys_the_unit() {
             Err(error) => panic!("{error:?}"),
         };
         // The constant's unit (its text starts the line `pub const`), and every other's key.
-        let Some(at) = (0..units.list.len()).find(|u| text[units.list[*u].base as usize..].starts_with("pub const")) else {
+        let Some(at) = (0..units.list.len()).find(|u| text[crate::index(units.list[*u].base)..].starts_with("pub const")) else {
             panic!("no unit is the constant in {text:?}")
         };
         let key = |u: usize| {
@@ -738,14 +821,302 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
+    assert_eq!(Rule::COUNT, 147);
+    assert_eq!(crate::rules::MODULES.len(), 84);
+    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 1_048_575, 0]));
+    assert_eq!(Step::EDITION.len(), 76);
+    assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), RuleMask::bit(125));
+    assert_eq!(Rule::TransmuteLifetimeExtend.bit(), RuleMask::bit(126));
+    assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), RuleMask::bit(127));
     assert_eq!(Rule::ALL.len(), Rule::COUNT);
-    assert!(Rule::ALL.iter().enumerate().all(|(at, rule)| rule.id() as usize == at + 1));
+    assert!(Rule::ALL.iter().enumerate().all(|(at, rule)| rule.index() == at + 1));
+}
+
+#[test]
+fn rule_masks_cross_every_word_boundary() {
+    let ids = [
+        0, 63, 64, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144,
+        145, 146, 147, 255,
+    ];
+    let mut mask = RuleMask::EMPTY;
+    for id in ids {
+        let bit = RuleMask::bit(id);
+        assert!(mask.intersect(bit).is_empty());
+        mask = mask.union(bit);
+        assert_eq!(mask.intersect(bit), bit);
+        assert!(mask.without(bit).intersect(bit).is_empty());
+    }
+    let ends = (1u64 << 63) | 1;
+    assert_eq!(mask, RuleMask([ends, ends, 1_048_575, 1u64 << 63]));
+    for id in ids {
+        assert_eq!(mask.pop_first(), Some(id));
+    }
+    assert_eq!(mask.pop_first(), None);
+    assert!(mask.is_empty());
+}
+
+#[test]
+fn high_rule_bits_survive_level_keys_and_forbid() {
+    use crate::{LintLevels, MarksKey};
+    assert_eq!(LintLevels::KEY_BYTES, 160);
+    assert_eq!(MarksKey::BYTES, 165);
+    let rules = [
+        Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen,
+        Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd, Rule::ForbidUnsafeByDefault,
+        Rule::NoMacrosInBlazeEdition, Rule::LossyMapErr, Rule::IgnoredFallibleResult, Rule::UnusedNonUnitReturn,
+        Rule::LegacyVecInBlazeEdition, Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs, Rule::UncheckedIntArith, Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition, Rule::LegacyProofSyntax, Rule::AdHocConstOrSafePrefix,
+    ];
+    for (offset, rule) in rules.into_iter().enumerate() {
+        let set = RuleSet::only(&[rule]);
+        assert_eq!(set.enabled_bits(), RuleMask([0, 0, 1 << offset, 0]));
+        assert_ne!(set.id(), RuleSet::only(&[]).id());
+        for other in rules {
+            assert_eq!(set.id() == RuleSet::only(&[other]).id(), rule == other);
+        }
+        let levels = LintLevels::NONE.set(rule.bit(), LevelSet::Forbid)
+            .under(LintLevels::NONE.set(rule.bit(), LevelSet::Allow));
+        assert!(levels.refused(rule));
+        assert_eq!(levels.of(rule), Some(LevelSet::Forbid));
+        let mut expected = [0; LintLevels::KEY_BYTES];
+        expected[3 * 32 + 16 + offset / 8] = 1 << (offset % 8);
+        expected[4 * 32 + 16 + offset / 8] = 1 << (offset % 8);
+        assert_eq!(levels.key(), expected);
+    }
+}
+
+#[test]
+fn item_rules_round_trip_through_the_tool_registry() {
+    use blaze_lint_defs::{BLAZE_TOOL, Store, groups};
+
+    let store = Store::default();
+    for rule in Rule::ALL {
+        assert_eq!(Rule::from_name(rule.name()), Some(rule));
+        if let Some(name) = rule.lint() {
+            assert_eq!(Rule::from_lint(name), Some(rule));
+            let [lint] = store.lints_named(Some(BLAZE_TOOL), name) else {
+                panic!("expected one registered Blaze lint for {name}");
+            };
+            assert_eq!(lint.name.strip_prefix("blaze::"), Some(name));
+            assert_eq!(Rule::lint_bits(name), rule.bit());
+            if lint.default_level.is_error() {
+                assert_eq!(Step::Edition.levels().of(rule), Level::Error, "{name}");
+                assert_eq!(Step::Strict.levels().of(rule), Level::Error, "{name}");
+            }
+            for group in groups() {
+                if let Some(short) = group.name.strip_prefix("blaze::") {
+                    assert_eq!(Rule::lint_bits(short).contains(rule), group.has(lint.id()), "{short}: {name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn root_and_local_attributes_resolve_tool_groups_and_aliases() {
+    let marks = RootMarks::read("#![forbid(blaze::general)]\n#![warn(blaze::shared_lock, blaze::std_hashmap)]");
+    assert_eq!(marks.levels.of(Rule::SharedLock), Some(LevelSet::Forbid));
+    assert_eq!(marks.levels.of(Rule::AmbientHasher), Some(LevelSet::Warn));
+    assert_eq!(marks.levels.of(Rule::DiscardedError), None);
+    assert!(marks.denies(Rule::WildcardEnumMatch));
+    let rules = marks.rules(Step::Rust.rules());
+    assert!(rules.runs(Rule::SharedLock));
+    assert!(!rules.runs(Rule::WildcardEnumMatch));
+    let group = RootMarks::read(r#"#![expect(blaze::general, reason = "legacy")]"#);
+    assert_eq!(group.levels.of(Rule::SharedLock), Some(LevelSet::Allow));
+    assert_eq!(group.levels.of(Rule::PreferExpectOverAllow), None);
+    let direct = RootMarks::read(r#"#![expect(blaze::prefer_expect_over_allow, reason = "generated")]"#);
+    assert_eq!(direct.levels.of(Rule::PreferExpectOverAllow), Some(LevelSet::Allow));
+    let text = r#"#[expect(blaze::general, reason = "legacy")] fn f() { #[expect(foo)] let a = 0; }"#;
+    assert_eq!(kinds(Rule::PreferExpectOverAllow, text), ["expect-without-reason"]);
+}
+
+#[test]
+fn wildcard_enum_match_is_controlled_by_typed_lint_levels() {
+    let rule = Rule::WildcardEnumMatch;
+    assert_eq!(rule.id(), 99);
+    assert!(rule.typed());
+    assert_eq!(rule.name(), "wildcard-enum-match");
+    assert_eq!(rule.lint(), Some("wildcard_enum_match"));
+    assert_eq!(Rule::from_name("wildcard-enum-match"), Some(rule));
+    assert_eq!(Rule::from_lint("wildcard_enum_match"), Some(rule));
+    for (step, level) in [
+        (Step::Rust, Level::Off),
+        (Step::Suggest, Level::Off),
+        (Step::Edition, Level::Error),
+        (Step::Strict, Level::Error),
+    ] {
+        assert!(!step.rules().runs(rule));
+        assert_eq!(step.levels().of(rule), level);
+    }
+    for (root, level) in [
+        ("#![deny(blaze::wildcard_enum_match)]", LevelSet::Deny),
+        ("#![forbid(blaze::wildcard_enum_match)]", LevelSet::Forbid),
+    ] {
+        let marks = RootMarks::read(root);
+        assert_eq!(marks.levels.of(rule), Some(level));
+        assert!(marks.denies(rule));
+        assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
+        assert!(!marks.rules(Step::Rust.rules()).runs(rule));
+    }
+}
+
+#[test]
+fn edition_module_rules_follow_step_and_file_levels() {
+    for (rule, template, id, name, lint_name) in [
+        (Rule::FailOpenBudgetBreak, Template::FailOpenBudgetBreak, 118, "fail-open-budget-break", "fail_open_budget_break"),
+        (Rule::BoolStateAcrossTry, Template::BoolStateAcrossTry, 119, "bool-state-across-try", "bool_state_across_try"),
+        (Rule::LossyIoInDigest, Template::LossyIoInDigest, 120, "lossy-io-in-digest", "lossy_io_in_digest"),
+        (Rule::NestedLinearScan, Template::NestedLinearScan, 121, "nested-linear-scan", "nested_linear_scan"),
+        (Rule::UncheckedAlignRound, Template::UncheckedAlignRound, 122, "unchecked-align-round", "unchecked_align_round"),
+        (Rule::BrandedAllocNew, Template::BrandedAllocNew, 123, "branded-alloc-new", "branded_alloc_new"),
+        (Rule::UncheckedSliceCopyCast, Template::UncheckedSliceCopyCast, 124, "unchecked-slice-copy-cast", "unchecked_slice_copy_cast"),
+        (Rule::UncheckedSymbolUnderscoreStrip, Template::UncheckedSymbolUnderscoreStrip, 125,
+            "unchecked-symbol-underscore-strip", "unchecked_symbol_underscore_strip"),
+        (Rule::TransmuteLifetimeExtend, Template::TransmuteLifetimeExtend, 126,
+            "transmute-lifetime-extend", "transmute_lifetime_extend"),
+        (Rule::UncheckedNanPartialCmpSort, Template::UncheckedNanPartialCmpSort, 127,
+            "unchecked-nan-partial-cmp-sort", "unchecked_nan_partial_cmp_sort"),
+        (Rule::UnboundedWithCapacity, Template::UnboundedWithCapacity, 128,
+            "unbounded-with-capacity", "unbounded_with_capacity"),
+        (Rule::Stage0UnsupportedStd, Template::Stage0UnsupportedStd, 129,
+            "stage0-unsupported-std", "stage0_unsupported_std"),
+        (Rule::UnorderedMapIterInCodegen, Template::UnorderedMapIterInCodegen, 130,
+            "unordered-map-iter-in-codegen", "unordered_map_iter_in_codegen"),
+    ] {
+        assert_eq!(rule.id(), id);
+        assert_eq!(template.id(), crate::TEMPLATE_BASE + id);
+        assert_eq!(template.rule(), rule);
+        assert_eq!(template.kind(), name);
+        assert_eq!(rule.name(), name);
+        assert_eq!(rule.lint(), Some(lint_name));
+        assert_eq!(Rule::from_name(name), Some(rule));
+        assert_eq!(Rule::from_lint(lint_name), Some(rule));
+        let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
+            | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd);
+        let version = if rule == Rule::LossyIoInDigest {
+            4
+        } else if matches!(rule,
+            Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::NestedLinearScan
+            | Rule::UncheckedNanPartialCmpSort
+            | Rule::UncheckedSliceCopyCast | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend
+        ) { 3 } else { 2 };
+        assert_eq!(rule.version(), version);
+        assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
+        assert!(!rule.typed());
+        for (step, level) in [
+            (Step::Rust, Level::Off),
+            (Step::Suggest, Level::Off),
+            (Step::Edition, Level::Error),
+            (Step::Strict, Level::Error),
+        ] {
+            assert_eq!(step.rules().runs(rule), level == Level::Error, "{name}");
+            assert_eq!(step.levels().of(rule), level, "{name}");
+        }
+        let root = fixture_text(format_args!("#![deny(blaze::{lint_name})]\n"));
+        let marks = RootMarks::read(&root);
+        assert!(marks.denies(rule));
+        assert!(marks.rules(Step::Rust.rules()).runs(rule));
+        assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
+    }
+    assert!(crate::pgo::is_perf_rule(Rule::NestedLinearScan));
+}
+
+#[test]
+fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (template, text, control, kind, range, hint) in [
+        (
+            Template::FailOpenBudgetBreak,
+            "fn f() -> Result<bool, E> { loop { if steps >= MAX_STEPS { break; } } Ok(false) }",
+            "fn f() -> Result<bool, E> { loop { if steps >= MAX_STEPS { return Err(Limit); } } Ok(false) }",
+            "fail-open-break", "break", "explicit `Err(..)` limit error",
+        ),
+        (
+            Template::BoolStateAcrossTry,
+            "impl Db { fn f(&mut self) { self.in_tx = true; self.flush()?; self.in_tx = false; } }",
+            "impl Db { fn f(&mut self) { self.in_tx = true; let r = self.flush(); self.in_tx = false; r?; } }",
+            "bool-across-try", "self.in_tx = true", "RAII rollback",
+        ),
+        (
+            Template::LossyIoInDigest,
+            "fn listing_digest() { for e in fs::read_dir(p)?.flatten() { visit(e); } }",
+            "fn listing_digest() { for e in fs::read_dir(p)? { visit(e?); } }",
+            "read-dir-flatten", "flatten", "directory entry errors",
+        ),
+        (
+            Template::NestedLinearScan,
+            "fn f() { for x in items { Vec::contains(&xs, &x); } }",
+            "fn f() { for x in 0..8 { Vec::contains(&xs, &x); } }",
+            "ufcs-linear-scan", "Vec::contains(&xs, &x)", "linear scan inside a loop",
+        ),
+        (
+            Template::UncheckedAlignRound,
+            "fn round(x: usize) -> usize { (x + 7) & !7 }",
+            "fn round(x: usize) -> Option<usize> { x.checked_add(7).map(|v| v & !7) }",
+            "unchecked-align-round", "(x + 7) & !7", "checked_add",
+        ),
+        (
+            Template::BrandedAllocNew,
+            "fn make() { BrandedAlloc::<A>::new(a, brand); }",
+            "fn make() { BrandedAlloc::scope(a, |alloc| consume(alloc)); }",
+            "branded-alloc-new", "BrandedAlloc::<A>::new", "BrandedAlloc::scope",
+        ),
+        (
+            Template::UncheckedSliceCopyCast,
+            "fn read<T>(p: &[u8]) -> &[T] where T: Copy { unsafe { slice::from_raw_parts(p.as_ptr().cast::<T>(), 1) } }",
+            "fn read<T: Copy>(p: &[T]) -> &[T] { unsafe { slice::from_raw_parts(p.as_ptr(), p.len()) } }",
+            "unchecked-slice-copy-cast", "from_raw_parts", "FromBytes",
+        ),
+        (
+            Template::UncheckedSymbolUnderscoreStrip,
+            "fn resolve_symbol(name: &str) { name.strip_prefix('_'); }",
+            "fn resolve_symbol(name: &str) { if is_macho { name.strip_prefix('_'); } }",
+            "unchecked-symbol-underscore-strip", "strip_prefix", "Mach-O",
+        ),
+        (
+            Template::UncheckedNanPartialCmpSort,
+            "fn sort(xs: &mut [f64]) { xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }",
+            "fn sort(xs: &mut [f64]) { xs.sort_by(f64::total_cmp); }",
+            "unchecked-nan-partial-cmp-sort", "sort_by", "total_cmp",
+        ),
+        (
+            Template::TransmuteLifetimeExtend,
+            "fn f() { let a: Alloc<'static> = unsafe { core::mem::transmute(x) }; }",
+            "fn f() { let a: Alloc<'_> = unsafe { core::mem::transmute(x) }; }",
+            "transmute-lifetime-extend", "transmute", "use-after-free",
+        ),
+    ] {
+        let rules = RuleSet::only(&[template.rule()]);
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: FILE };
+        let mut scratch = crate::Scratch::new_in(alloc);
+        let variants = Variants::new_in(alloc);
+        let Ok(run) = crate::lint_in_scratch(&rules, &unit, &variants, 0, &mut scratch, &mut out)
+        else { panic!("lint edition fixture failed") };
+        assert_eq!(run.walk_visits, crate::index(run.tokens));
+        assert_eq!(out.list.len(), 1, "{text}");
+        let finding = &out.list[0];
+        assert_eq!(finding.template, template);
+        assert_eq!(crate::kind_of(template, out.args_of(finding)), Some(kind));
+        assert_eq!(finding.range.of(text), range);
+        let rendered = message(&rules, text, &out, finding);
+        assert!(rendered.contains(hint), "{rendered}");
+        with alloc = alloc {
+            assert_partitioned_findings(text, FILE, template, &[(template, finding.range.start, finding.range.end)]);
+        }
+        assert!(found(&rules, control, FILE).is_empty(), "{control}");
+        for test in [TestBits::CFG, TestBits::ATTR] {
+            let hits = found(&rules, text, Scope::file(test, false, false));
+            assert_eq!(hits.is_empty(), template.rule().exempt() == TestBits::ANY, "{text}");
+        }
+    }
 }
 
 #[test]
 fn strict_module_rules_are_registered_with_deny_defaults() {
     for (rule, template, id, name, lint) in [
-        (Rule::WildcardInIrMatch, Template::WildcardInIrMatch, 99, "wildcard-in-ir-match", "wildcard_in_ir_match"),
         (Rule::SwallowedErrorCause, Template::SwallowedErrorCause, 100, "swallowed-error-cause", "swallowed_error_cause"),
         (
             Rule::IncompleteKeyHashDestructure,
@@ -756,7 +1127,7 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
         ),
     ] {
         assert_eq!(rule.id(), id);
-        assert_eq!(template as u16, id + crate::rules::TEMPLATE_BASE);
+        assert_eq!(template.id(), id + crate::rules::TEMPLATE_BASE);
         assert_eq!(template.rule(), rule);
         assert_eq!(rule.name(), name);
         assert_eq!(rule.lint(), Some(lint));
@@ -770,22 +1141,38 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 }
 
 #[test]
-fn lossy_map_err_warns_on_discarded_bindings() {
+fn lossy_map_err_denies_discarded_bindings() {
     let rule = Rule::LossyMapErr;
-    assert_eq!(rule.id(), 115);
-    assert_eq!(Template::LossyMapErr as u16, rule.id() + crate::rules::TEMPLATE_BASE);
+    assert_eq!(rule.version(), 4);
+    assert_eq!(Rule::SwallowedErrorCause.version(), 5);
+    assert_eq!(Rule::DiscardedError.version(), 6);
+    assert_eq!(rule.id(), 135);
+    assert_eq!(Template::LossyMapErr.id(), crate::TEMPLATE_BASE + rule.id());
     assert_eq!(Template::LossyMapErr.rule(), rule);
     assert_eq!(Rule::from_name("lossy-map-err"), Some(rule));
     assert_eq!(Rule::from_lint("lossy_map_err"), Some(rule));
     for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
-        assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
-        assert_eq!(step.levels().of(rule), Level::Advice);
+        let active = matches!(step, Step::Edition | Step::Strict);
+        assert_eq!(step.rules().runs(rule), active);
+        assert_eq!(step.levels().of(rule), if active { Level::Error } else { Level::Off });
     }
     let denied = RootMarks::read("#![deny(blaze::lossy_map_err)]");
+    assert!(denied.rules(Step::Rust.rules()).runs(rule));
     assert_eq!(denied.levels(Levels::ADVICE).of(rule), Level::Error);
 
     let only = RuleSet::only(&[rule]);
     for (text, binding) in [
+        ("pub comptime fn f() -> type { r |> map_err(|_| Bad) }", "_"),
+        ("fn f() { r |> Result::map_err(|_| Bad) }", "_"),
+        ("fn f() { r |> core::result::Result::map_err(|_| Bad) }", "_"),
+        ("fn f() { r |> normalize() |> map_err(_, move |_e: Error| Bad) }", "_e"),
+        ("fn f() { r.match { Ok(v) => v, Err(e) => retry(e) |> map_err(|_| Bad) } }", "_"),
+        ("fn f() { read().map_err(|_| ()) }", "_"),
+        ("fn f() { read().map_err(|_| { () }) }", "_"),
+        ("fn f() { read().map_err(move |_e: Foo| { /* ignored */ }) }", "_e"),
+        ("fn f() { read().map_err(|_| {}) }", "_"),
+        ("fn f() { read().map_err(|_| (),) }", "_"),
+        ("fn f() { read().map_err(|_| -> () { log(); }) }", "_"),
         ("fn f() { read().map_err(|_| MyErr::Failed) }", "_"),
         ("fn f() { read().map_err(|_e| MyErr::Bad) }", "_e"),
         ("fn f() { read().map_err(move |_err| MyErr::Bad) }", "_err"),
@@ -808,12 +1195,154 @@ fn lossy_map_err_warns_on_discarded_bindings() {
     ] {
         assert_eq!(found(&only, text, FILE), [("lossy-map-err", binding)], "{text}");
     }
+    let allowed = "#[allow(blaze::lossy_map_err)] fn f() { read().map_err(|_| E::Bad) }";
+    assert!(found(&only.with(Rule::SwallowedErrorCause), allowed, FILE).is_empty());
     let nested = "fn f() { read().map_err(|_outer| wrap(_outer, other().map_err(|_inner| E::Bad))) }";
     assert_eq!(found(&only, nested, FILE), [("lossy-map-err", "_inner")]);
 }
 
 #[test]
-fn swallowed_error_cause_keeps_precedence_for_untyped_bindings() {
+fn result_cost_rules_are_advice_and_render_actionable_messages() {
+    let text = "enum ReadError { Bad([u8; 128]) } fn f() { x.ok_or(make_err(x)) }";
+    for (rule, template, lint_name, hint) in [
+        (Rule::EagerOkOrConstruct, Template::EagerOkOrConstruct, "eager_ok_or_construct", ".ok_or_else(||"),
+        (Rule::LargeResultErr, Template::LargeResultErr, "large_result_err", "Box<"),
+    ] {
+        assert_eq!(template.rule(), rule);
+        assert_eq!(Rule::from_name(template.kind()), Some(rule));
+        assert_eq!(Rule::from_lint(lint_name), Some(rule));
+        for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+            assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
+            assert_eq!(step.levels().of(rule), Level::Advice);
+        }
+        let rules = RuleSet::only(&[rule]);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: FILE };
+        assert!(lint(&rules, &unit, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 1);
+        let finding = &out.list[0];
+        assert_eq!(finding.template, template);
+        assert!(finding.fixes.is_empty());
+        assert!(message(&rules, text, &out, finding).as_str().contains(hint));
+    }
+}
+
+#[test]
+fn eager_ok_or_construct_finds_calls_macros_and_structs() {
+    let only = RuleSet::only(&[Rule::EagerOkOrConstruct]);
+    for text in [
+        "fn f() { x.ok_or(E::Short { what, at: self.at }) }",
+        "fn f() { x.ok_or::<E>(E::Short { what, at: self.at }) }",
+        "fn f() { x.ok_or((E::Short { a: 1 } as _)) }",
+        "fn f() { x.ok_or(make_err(x)) }",
+        "fn f() { x.ok_or(E::Tuple(a, b)) }",
+        "fn f() { x.ok_or(Foo::bar(a)) }",
+        "fn f() { x.ok_or(x.to_err()) }",
+        "fn f() { x.ok_or::<E>(source().to_err::<A, B>()) }",
+        r#"fn f() { x.ok_or(format!("bad: {}", n)) }"#,
+        "fn f() { x.ok_or((E::Short { what, at: self.at })) }",
+        "fn f() { x. /* why */ ok_or ( { make_err(a, b) }, )? }",
+    ] {
+        assert_eq!(found(&only, text, FILE), [("eager-ok-or-construct", "ok_or")], "{text}");
+    }
+}
+
+#[test]
+fn eager_ok_or_construct_skips_cheap_values_and_lazy_calls() {
+    none(Rule::EagerOkOrConstruct, &[
+        "fn f() { x.ok_or(E::Eof); x.ok_or(E::Short) }",
+        r#"fn f() { x.ok_or(0); x.ok_or(0u32); x.ok_or("msg"); x.ok_or(true) }"#,
+        "fn f() { x.ok_or(local_err); x.ok_or(self.err); x.ok_or(&err); x.ok_or(*err) }",
+        "fn f() { x.ok_or((err)); x.ok_or({ E::Eof }) }",
+        "fn f() { x.ok_or(if cond { E::A } else { E::B }) }",
+        "fn f() { x.ok_or(match x { true => E::A, false => E::B }) }",
+        "fn f() { x.ok_or(E::Eof as _); x.ok_or(local_copy as _) }",
+        "x.ok_or(); x.ok_or(,); x.ok_or(())",
+        "x.ok_or::<E",
+        "x.ok_or(E::Short {",
+        "stringify!(x.ok_or(make_err())",
+        "macro_rules! m { () => { x.ok_or(make_err()) } }",
+        "fn f() { x.ok_or(|| make_err()); x.ok_or((a, b)); x.ok_or(arr[0]) }",
+        "fn f() { stringify!(x.ok_or(make_err())); }",
+        "fn f() { x.ok_or_else(|| E::Short { what, at: self.at }) }",
+        "fn f() { ok_or(make_err(x)); Option::ok_or(x, make_err(x)) }",
+        r#"fn f() { let s = "x.ok_or(make_err())"; /* x.ok_or(E::Bad(x)) */ }"#,
+    ]);
+}
+
+#[test]
+fn result_cost_suppression_is_local_to_the_named_rule_and_item() {
+    let rules = RuleSet::only(&[Rule::EagerOkOrConstruct, Rule::LargeResultErr]);
+    for attr in ["expect", "allow"] {
+        let text = fixture_text(format_args!(
+            "#[{attr}(blaze::large_result_err)] enum HiddenErr {{ A([u8; 65]) }}
+             #[{attr}(blaze::eager_ok_or_construct)] fn hidden() {{ x.ok_or(make_err()) }}
+             #[{attr}(blaze::eager_ok_or_construct)] enum VisibleErr {{ A([u8; 65]) }}
+             #[{attr}(blaze::large_result_err)] fn visible() {{ x.ok_or(make_err()) }}"
+        ));
+        let rows = found(&rules, text.as_str(), FILE);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&("large-result-err", "VisibleErr")));
+        assert!(rows.contains(&("eager-ok-or-construct", "ok_or")));
+    }
+}
+
+#[test]
+fn large_result_err_finds_wide_variants_and_multiple_inline_errors() {
+    let only = RuleSet::only(&[Rule::LargeResultErr]);
+    for (text, name) in [
+        ("enum HeadRecordError { OpaqueOwner { error: FillError } }", "HeadRecordError"),
+        ("enum HeadRecordError { OpaqueOwner { key: ItemKey, owner: ItemKey, error: super::fill::FillError } }", "HeadRecordError"),
+        (
+            "enum HeadRecordError { OpaqueOwner { error: FillError, path: String, offset: usize },
+                                    Decode { error: DecodeError, at: usize }, Io(IoError) }",
+            "HeadRecordError",
+        ),
+        ("enum ReadErr { Fill(FillError), Decode(DecodeErr) }", "ReadErr"),
+        ("enum ReadErr { Both(Option<crate::FillError>, DecodeErr) }", "ReadErr"),
+        ("enum ReadErr { Bad(Option<[u16; 0x21]>) }", "ReadErr"),
+        ("enum ReadErr { Bad([u128; 18446744073709551615], u8) }", "ReadErr"),
+        ("enum ReadErr<'a> { Bad(&'a [u8], &'a dyn Display, &'a str, String) }", "ReadErr"),
+        ("enum ParseError { Large([u8; 128]) }", "ParseError"),
+        ("enum IoErr { Large(String, Vec<u8>, PathBuf) }", "IoErr"),
+        ("enum ErrorKind { Bad { data: (u128, [u64; 7]) } }", "ErrorKind"),
+        ("struct Payload([u8; 65]); enum ReadErr { Bad(Payload) }", "ReadErr"),
+        ("enum ReadErr { Bad(Body) } enum Body { Data { bytes: [u32; 17] } }", "ReadErr"),
+    ] {
+        assert_eq!(found(&only, text, FILE), [("large-result-err", name)], "{text}");
+    }
+}
+
+#[test]
+fn large_result_err_skips_small_payloads_indirection_and_non_errors() {
+    none(Rule::LargeResultErr, &[
+        "enum ReadErr { Short { at: usize }, Corrupt { tag: u8, at: usize } }",
+        "enum ErrorCode { Missing, Invalid, Other }",
+        "enum ReadError { A(String), B(String), C(String), D(usize) }",
+        "enum ReadError { Limit([u64; 8]) }",
+        "enum ReadErr<'a> { Message(&'a str, usize), Other(Option<String>) }",
+        "enum HeadRecordError { OpaqueOwner { error: Box<FillError> }, Decode(Box<DecodeError>) }",
+        "enum ReadErr { A(Arc<FillError>), B(Rc<DecodeError>), C(NonNull<IoErr>) }",
+        "enum ReadErr<'a> { A(&'a FillError), B(&'a mut DecodeError), C(*const IoErr), D(*mut IoErr) }",
+        "enum BigState { A([u8; 256]), B(String, String, String) }",
+        "enum Terrain { Bad(FillError, DecodeError) }",
+        "struct SmallError(u8); enum ReadErr { Small(SmallError, String, String) }",
+        "enum ReadErr { Bad(Body) } struct Body(Box<ReadErr>);",
+        "enum ReadErr { Bad(Body) } struct Body(Body);",
+        "enum ReadErr { Bad(Option<Box<FillError>>, std::sync::Arc<DecodeError>) }",
+        "enum ReadErr { Bad([u8; 0], [u8; 64]) }",
+        "struct TinyError(u8); enum ReadErr { Bad { error: TinyError } }",
+        "enum ReadErr { Bad { error: Option<Box<FillError>> } }",
+        "enum ReadErr { Bad { error: [FillError; 0] } }",
+        "enum ReadErr { Bad { error: Box<",
+        "stringify!(enum ReadErr { Bad([u8; 128]) });",
+        "mod m { struct Body([u8; 128]); } enum ReadErr { Bad(Body) }",
+    ]);
+}
+
+#[test]
+fn lossy_map_err_owns_underscore_bindings_once() {
     let rules = RuleSet::only(&[Rule::SwallowedErrorCause, Rule::LossyMapErr]);
     let text = concat!(
         "fn f() { a.map_err(|_| E::Bad); b.map_err(|_e| E::Bad); c.map_err(|_unit| ());\n",
@@ -821,12 +1350,11 @@ fn swallowed_error_cause_keeps_precedence_for_untyped_bindings() {
         "#[cfg(test)]\nfn t() { f.map_err(|_test| E::Bad); }",
     );
     assert_eq!(found(&rules, text, FILE), [
-        ("swallowed-error-cause", "_"),
-        ("swallowed-error-cause", "_e"),
-        ("swallowed-error-cause", "_unit"),
+        ("lossy-map-err", "_"),
+        ("lossy-map-err", "_e"),
+        ("lossy-map-err", "_unit"),
         ("swallowed-error-cause", "cause"),
         ("lossy-map-err", "_typed"),
-        ("swallowed-error-cause", "_test"),
     ]);
 }
 
@@ -834,31 +1362,36 @@ fn swallowed_error_cause_keeps_precedence_for_untyped_bindings() {
 fn nested_map_err_bindings_are_visited_in_one_walk() {
     const DEPTH: usize = 128;
     let mut text = FixedString::<4096>::new();
-    text.write_str("fn f() { ").unwrap();
+    assert_eq!(text.write_str("fn f() { "), Ok(()));
     for _ in 0..DEPTH {
-        text.write_str("r.map_err(|_e| ").unwrap();
+        assert_eq!(text.write_str("r.map_err(|_e| "), Ok(()));
     }
-    text.write_str("wrap(_e)").unwrap();
+    assert_eq!(text.write_str("wrap(_e)"), Ok(()));
     for _ in 0..DEPTH {
-        text.write_str(")").unwrap();
+        assert_eq!(text.write_str(")"), Ok(()));
     }
-    text.write_str(" }").unwrap();
+    assert_eq!(text.write_str(" }"), Ok(()));
     let rules = RuleSet::only(&[Rule::LossyMapErr]);
     let alloc = blaze_own::testing::heap().alloc();
     let mut scratch = crate::Scratch::new_in(alloc);
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text: &text, holes: &[], scope: FILE };
     let variants = Variants::new_in(alloc);
-    let item = crate::lint_in_scratch(&rules, &unit, &variants, 0, &mut scratch, &mut out).unwrap();
-    assert_eq!(item.walk_visits, item.tokens as usize);
+    let Ok(item) = crate::lint_in_scratch(&rules, &unit, &variants, 0, &mut scratch, &mut out) else { panic!("lint failed") };
+    assert_eq!(item.walk_visits, crate::index(item.tokens));
     assert_eq!(out.list.len(), DEPTH - 1);
 }
 
 #[test]
-fn lossy_map_err_skips_preserved_causes_unit_and_tests() {
+fn lossy_map_err_skips_preserved_causes_and_tests() {
     let rule = Rule::LossyMapErr;
     none(rule, &[
         "fn f() { read().map_err(|e| MyErr::Io(e)) }",
+        "fn f() { r |> map_err(|_e| _e |> wrap()) }",
+        "fn f() { r |> helper::map_err(|_| Bad) }",
+        "fn f() { xs.binary_search(key) |> map_err(|_| Missing) }",
+        "fn f() { quote! { r |> map_err(|_| Bad) } }",
+        "fn f() { r |> map_err(|_e| _e.match { E(x) => x }) }",
         "fn f() { read().map_err(MyErr::from) }",
         "fn f() { read().map_err(move |_e: Foo| MyErr::Io { source: _e }) }",
         "fn f() { read().map_err(|_e| format!(\"read failed: {_e:?}\")) }",
@@ -867,12 +1400,6 @@ fn lossy_map_err_skips_preserved_causes_unit_and_tests() {
         "fn f() { read().map_err(|r#_e| wrap(_e)) }",
         "fn f() { read().map_err(|_e| wrap(r#_e)) }",
         "fn f() { read().map_err(|_e| format!(r#\"{_e}\"#)) }",
-        "fn f() { read().map_err(|_| ()) }",
-        "fn f() { read().map_err(|_| { () }) }",
-        "fn f() { read().map_err(move |_e: Foo| { /* ignored */ }) }",
-        "fn f() { read().map_err(|_| {}) }",
-        "fn f() { read().map_err(|_| (),) }",
-        "fn f() { read().map_err(|_| -> () { log(); }) }",
         "fn f() { a..map_err(|_| E::Bad) }",
         "fn f() { xs.binary_search(key).map_err(|_| E::Bad) }",
         "fn f() { read().map_err(|_| panic!(\"failed\")) }",
@@ -921,7 +1448,7 @@ fn store_and_key_levels_follow_root_marks_and_render_module_messages() {
     assert!(lint(&rules, &unit, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 2);
     for (rule, phrase) in [(store, "store result"), (key, "cache key")] {
-        let finding = out.list.iter().find(|f| f.template.rule() == rule).expect("module finding");
+        let Some(finding) = out.list.iter().find(|f| f.template.rule() == rule) else { panic!("module finding") };
         assert!(message(&rules, text, &out, finding).as_str().contains(phrase));
     }
 }
@@ -931,7 +1458,7 @@ fn duplicate_container_is_registered_and_opt_in() {
     let rule = Rule::DuplicateContainer;
     let template = Template::DuplicateContainer;
     assert_eq!(rule.id(), 107);
-    assert_eq!(template as u16, 1107);
+    assert_eq!(template.id(), 1107);
     assert_eq!(template.rule(), rule);
     assert_eq!(rule.name(), "duplicate-container");
     assert_eq!(rule.lint(), Some("duplicate_container"));
@@ -952,7 +1479,7 @@ fn chained_str_match_is_registered_and_strict_enabled() {
     let rule = Rule::ChainedStrMatch;
     let template = Template::ChainedStrMatch;
     assert_eq!(rule.id(), 108);
-    assert_eq!(template as u16, 1108);
+    assert_eq!(template.id(), 1108);
     assert_eq!(template.rule(), rule);
     assert_eq!(rule.name(), "chained-str-match");
     assert_eq!(rule.lint(), Some("chained_str_match"));
@@ -1116,10 +1643,10 @@ fn sans_io_core() {
     }
     // A child item of a core is in the core too.
     let text = "mod m {\n    fn g() {}\n}";
-    let start = text.find("fn g").map_or(0, |at| at as u32);
+    let start = text.find("fn g").map_or(0, crate::low_u32);
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
-    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let holes = [Span::new(start, start + crate::low_u32("fn g() {}".len()))];
     let unit = Unit { text, holes: &holes, scope: CORE };
     match lint(&only, &unit, alloc, &mut out) {
         Ok(linted) => {
@@ -1424,11 +1951,11 @@ fn lock_without_reason() {
     // On an item: its child items have the reason too (the scope's `lock_reason`, in the key),
     // and a sibling after it does not.
     let text = fixture_text(format_args!("{reason}\nfn new() {{}}\nfn other() {{}}"));
-    let first = text.find("fn new").map_or(0, |at| at as u32);
-    let second = text.find("fn other").map_or(0, |at| at as u32);
+    let first = text.find("fn new").map_or(0, crate::low_u32);
+    let second = text.find("fn other").map_or(0, crate::low_u32);
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
-    let holes = [Span::new(first, first + "fn new() {}".len() as u32), Span::new(second, second + "fn other() {}".len() as u32)];
+    let holes = [Span::new(first, first + crate::low_u32("fn new() {}".len())), Span::new(second, second + crate::low_u32("fn other() {}".len()))];
     let unit = Unit { text: &text, holes: &holes, scope: FILE };
     match lint(&only, &unit, alloc, &mut out) {
         Ok(linted) => {
@@ -1480,8 +2007,8 @@ fn sequences_skip_comments_but_not_holes() {
     // `todo !`. With the same bytes as spaces instead of a hole, they are.
     let undone = RuleSet::only(&[Rule::LeftUndone]);
     let text = "fn f() {\n    todo\n    fn g() {}\n    !()\n}";
-    let start = text.find("fn g").map_or(0, |at| at as u32);
-    let hole = Span::new(start, start + "fn g() {}".len() as u32);
+    let start = text.find("fn g").map_or(0, crate::low_u32);
+    let hole = Span::new(start, start + crate::low_u32("fn g() {}".len()));
     assert_eq!(found_holed(&undone, text, &[hole]), []);
     let blank = "fn f() {\n    todo\n             \n    !()\n}";
     assert_eq!(found(&undone, blank, FILE).len(), 1);
@@ -1541,8 +2068,8 @@ fn matched<
         state = dfa.step(state, *sym);
         if dfa.has_match(state) {
             dfa.for_each_match(state, |seq| {
-                let len = patterns[seq as usize].len as usize;
-                got.push((seq, (at + 1 - len) as u32, at as u32));
+                let len = usize::from(patterns[usize::from(seq)].len);
+                got.push((seq, crate::low_u32(at + 1 - len), crate::low_u32(at)));
             });
         }
     }
@@ -1557,7 +2084,8 @@ fn scanned(patterns: &[TokenPattern], syms: &[u8]) -> Vec<(u16, u32, u32)> using
         let pattern = pattern.as_slice();
         for start in 0..syms.len() {
             if syms[start..].starts_with(pattern) {
-                got.push((row as u16, start as u32, (start + pattern.len() - 1) as u32));
+                let Ok(id) = u16::try_from(row) else { panic!("sequence ID out of range") };
+                got.push((id, crate::low_u32(start), crate::low_u32(start + pattern.len() - 1)));
             }
         }
     }
@@ -1601,7 +2129,11 @@ fn control_matcher_root_only() {
 fn rule_trie_equals_a_scan_per_sequence() {
     blaze_sim::check(Config::cases(500), |tape| {
         let pieces = tape.vec(0..=12, "pieces", |t| {
-            (t.below(PATTERNS.len() as u64, "pattern") as usize, t.below(LIVE as u64 + 1, "cut") as usize, t.coin("other"))
+            let Ok(count) = u64::try_from(PATTERNS.len()) else { panic!("too many patterns") };
+            let Ok(live) = u64::try_from(LIVE) else { panic!("sequence too long") };
+            let Ok(pattern) = usize::try_from(t.below(count, "pattern")) else { panic!("invalid pattern") };
+            let Ok(cut) = usize::try_from(t.below(live + 1, "cut")) else { panic!("invalid cut") };
+            (pattern, cut, t.coin("other"))
         });
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -1660,8 +2192,8 @@ fn renamed() {
     let param = "fn f(v: &mut blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove(0)\n}";
     assert_eq!(fixed_rules(&only, param).as_str(), "fn f(v: &mut blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove_shift(0)\n}");
     assert_eq!(fixed(param).as_str(), "fn f(v: &uniq blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove_shift(0)\n}");
-    let init = "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove(0);\n}";
-    assert_eq!(fixed(init).as_str(), "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove_shift(0);\n}");
+    let init = "fn f(al: A) {\n    let mut d = bstd::cap::Vec::new();\n    d.remove(0);\n}";
+    assert_eq!(fixed(init).as_str(), "fn f(al: A) {\n    let mut d = bstd::cap::Vec::new();\n    d.remove_shift(0);\n}");
     assert_eq!(fixed_rules(&only, "fn f() { blaze_own::cap::Vec::swap_remove(&mut v, 0); }").as_str(), "fn f() { blaze_own::cap::Vec::remove_swap(&mut v, 0); }");
     assert_eq!(fixed("fn f() { blaze_own::cap::Vec::swap_remove(&mut v, 0); }").as_str(), "fn f() { blaze_own::cap::Vec::remove_swap(&uniq v, 0); }");
     assert_eq!(kinds(rule, "fn f(x: &mut X) {\n    x.insert_many(0, &[1]);\n}"), ["for-a-person"]);
@@ -1698,7 +2230,8 @@ fn apply_refuses_overlaps() {
     }));
     assert_eq!(apply("é", &[(Span::new(1, 2), "x")], alloc).map(|s| with alloc = alloc { s.free() }), Err(FixError::NotCharBoundary { at: 1 }));
     let made = apply(text, &[(Span::new(3, 3), "-"), (Span::new(0, 1), "A"), (Span::new(5, 6), "")], alloc);
-    let made = copy_fixed_text(made.unwrap(), alloc);
+    let Ok(made) = made else { panic!("failed to apply edits") };
+    let made = copy_fixed_text(made, alloc);
     assert_eq!(made.as_str(), "Abc-de");
 }
 
@@ -1721,7 +2254,7 @@ fn rule_set_identity() {
 #[test]
 fn messages() {
     let alloc = blaze_own::testing::heap().alloc();
-    let text = "fn f(al: A) -> u32 {\n    let v = vec_in![al; 1]; v.contains(&1) as u32\n}";
+    let text = "fn f(al: A) -> u32 {\n    std::vec::Vec::new(); let v = vec_in![al; 1]; v.contains(&1) as u32\n}";
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
@@ -1733,6 +2266,7 @@ fn messages() {
     }
     assert!(said.iter().any(|s| s.contains("`contains` was renamed `scan_for` (then `.is_some()`)")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("a bare cast to `u32`")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("blaze_own::cap::{Vec, String, Box}") && s.contains("using alloc: Alloc<'_>")), "{said:?}");
 }
 
 // ---- the item-alone property ------------------------------------------------------------
@@ -1757,30 +2291,70 @@ fn whole(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
 pub(super) fn parsed_zir<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<ZirFile, impl FnOnce(ZirFile) + 'a> {
     let zir = with alloc = alloc {
         lower_file(text.as_bytes(), Edition::Edition2024, detect_blaze_extensions(text))
-    }.expect("lower ZIR fixture");
+    };
+    let Ok(zir) = zir else { panic!("failed to lower ZIR fixture") };
     LinearGuard::new(zir, move |zir| zir.drop_with(alloc))
+}
+
+#[test]
+fn zir_rejects_an_identifier_ending_inside_a_code_point() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let zir = parsed_zir("fn μ() {}", alloc);
+    let mut view = zir.view();
+    let Ok(units) = Units::plan_zir(view, alloc) else { panic!("plan ZIR fixture") };
+    let mut copy = [view.token_ranges[0]; 16];
+    let ranges = &mut copy[..view.token_ranges.len()];
+    ranges.copy_from_slice(view.token_ranges);
+    let Some(ident) = ranges.iter_mut().find(|range| range.start == 3) else { panic!("identifier") };
+    assert_eq!(ident.end, 5);
+    ident.end = 4;
+    view.token_ranges = ranges;
+    let rules = RuleSet::only(&[Rule::Stops]);
+    let mut out = Findings::new_in(alloc);
+    let mut scratch = Vec::new();
+    let result = units.lint_all_zir(&rules, view, FILE, alloc, &mut out, &mut scratch, |_| {});
+    with alloc = alloc { scratch.free(); }
+    assert_eq!(result, Err(crate::LintError::BadZirUnit { unit: 1 }));
 }
 
 #[test]
 fn zir_tokens_match_text_lint_around_item_holes() {
     let text = concat!(
-        "#![no_std]\nmod μ {\n    /// A documented item.\n",
+        "#![no_std]\nmod μ {\n    enum ReadErr { Bad([u8; 128]) }\n    /// A documented item.\n",
         "    fn f(inputs: Inputs) -> ids::ContentId {\n",
         "        let crate::keys::Inputs { tag, n, .. } = inputs;\n",
         "        let parsed = parse(n).map_err(move |_e: Foo| MyErr::Bad);\n",
-        "        let bare = parse(n).map_err(|_| MyErr::Bad);\n",
+        "        let eager = parsed.ok_or::<ReadErr>(make_err(n));\n",
+        "        let named = parse(n).map_err(|cause| MyErr::Bad);\n",
         "        let kept = parse(n).map_err(|_e| format!(\"{_e}\"));\n",
         "        let value = match store.read(n) { Err(_) => None, Ok(x) => x };\n",
         "        match tag { ZirTag::Bind if n != 0 => digest(0..=n, value), _ => todo /* trivia */ !() }\n",
-        "    }\n    // alloc: after the child\n}\n",
+        "    }\n",
+        "    fn search() -> Result<(), E> { loop { if fuel == 0 { break; } } Ok(()) }\n",
+        "    impl Db { fn commit(&mut self) -> Result<(), E> { self.busy = true; self.flush()?; self.busy = false; Ok(()) } }\n",
+        "    fn scan() { for e in fs::read_dir(p)?.flatten() { Vec::contains(&seen, &e); } }\n",
+        "    fn round(x: usize) -> usize { (x + 15) & !15 }\n",
+        "    fn make() { BrandedAlloc::new(a, brand); }\n",
+        "    fn emit(m: HashMap<K, V>) { v.reserve(read_usize(r)?); x.div_ceil(n); for k in m.keys() { write(k); } }\n",
+        "    fn lookup() { sym.trim_start_matches('_'); }\n",
+        "    fn sort(xs: &mut [f32]) { xs.sort_by(|a, b| a.partial_cmp(b).unwrap()); }\n",
+        "    fn extend() { unsafe { mem::transmute::<_, &'static str>(s) } }\n",
+        "    fn read<T: Copy>(b: &[u8]) -> &[T] { unsafe { slice::from_raw_parts(b.as_ptr().cast(), 1) } }\n",
+        "    use blake3::Hasher;\n",
+        "    // alloc: after the child\n}\n",
     );
     let alloc = blaze_own::testing::heap().alloc();
     let zir = parsed_zir(text, alloc);
     let view = zir.view();
-    let units = Units::plan_zir(view, alloc).expect("plan ZIR fixture");
+    let Ok(units) = Units::plan_zir(view, alloc) else { panic!("plan ZIR fixture") };
     let rules = RuleSet::only(&[
         Rule::Allocs, Rule::LeftUndone, Rule::IncompleteKeyHashDestructure, Rule::SilentStoreErrorDrop,
-        Rule::WildcardInIrMatch, Rule::LossyMapErr, Rule::SwallowedErrorCause,
+        Rule::LossyMapErr, Rule::SwallowedErrorCause,
+        Rule::EagerOkOrConstruct, Rule::LargeResultErr,
+        Rule::FailOpenBudgetBreak, Rule::BoolStateAcrossTry, Rule::LossyIoInDigest, Rule::NestedLinearScan,
+        Rule::UncheckedAlignRound, Rule::BrandedAllocNew, Rule::UncheckedSliceCopyCast,
+        Rule::UncheckedSymbolUnderscoreStrip, Rule::TransmuteLifetimeExtend, Rule::UncheckedNanPartialCmpSort,
+        Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -1788,13 +2362,18 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     let text_run = units.lint_all(&rules, text, FILE, alloc, &mut expected, &mut scratch, |_| {});
     let zir_run = units.lint_all_zir(&rules, view, FILE, alloc, &mut actual, &mut scratch, |_| {});
     with alloc = alloc { scratch.free(); }
-    text_run.expect("lint fixture from source");
-    zir_run.expect("lint fixture from ZIR tokens");
+    let Ok(_) = text_run else { panic!("lint fixture failed") };
+    let Ok(_) = zir_run else { panic!("lint fixture failed") };
     assert!(expected.list.iter().any(|finding| finding.template == Template::UndoneTodo));
     assert!(expected.list.iter().any(|finding| finding.template == Template::AllocComment));
     for template in [
         Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop,
-        Template::WildcardInIrMatch, Template::LossyMapErr, Template::SwallowedErrorCause,
+        Template::LossyMapErr, Template::SwallowedErrorCause,
+        Template::EagerOkOrConstruct, Template::LargeResultErr,
+        Template::FailOpenBudgetBreak, Template::BoolStateAcrossTry, Template::LossyIoInDigest, Template::NestedLinearScan,
+        Template::UncheckedAlignRound, Template::BrandedAllocNew, Template::UncheckedSliceCopyCast,
+        Template::UncheckedSymbolUnderscoreStrip, Template::TransmuteLifetimeExtend, Template::UncheckedNanPartialCmpSort,
+        Template::UnboundedWithCapacity, Template::Stage0UnsupportedStd, Template::UnorderedMapIterInCodegen,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
@@ -1803,21 +2382,30 @@ fn zir_tokens_match_text_lint_around_item_holes() {
 
 /// The file linted item by item, as a driver does: the root with its items as holes, then each
 /// item in its parent's scope for it, its own children as holes. Ranges made absolute.
-fn split(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
+fn split(text: &str, scope: Scope, prelexed: bool) -> Vec<Abs> using alloc: Alloc<'_> {
     let zir = parsed_zir(text, alloc);
-    let units = Units::plan_zir(zir.view(), alloc).expect("plan ZIR fixture");
+    let Ok(units) = Units::plan_zir(zir.view(), alloc) else { panic!("plan ZIR fixture") };
     let mut scopes = Vec::new();
     let mut runs = Vec::with_capacity(units.list.len());
-    let mut got = Vec::new();
     let mut out = Findings::new_in(alloc);
-    units.lint_all_zir(&RuleSet::ALL, zir.view(), scope, alloc, &mut out, &mut scopes, |done| {
+    let record = |done: crate::UnitLinted| {
         runs.push((units.list[done.unit].base, done.findings));
-    }).expect("lint ZIR fixture");
+    };
+    let result = if prelexed {
+        units.lint_all_zir(&RuleSet::ALL, zir.view(), scope, alloc, &mut out, &mut scopes, record)
+    } else {
+        units.lint_all(&RuleSet::ALL, text, scope, alloc, &mut out, &mut scopes, record)
+    };
+    scopes.free();
+    if let Err(error) = result {
+        runs.free();
+        panic!("lint item fixture: {error:?}");
+    }
+    let mut got = Vec::new();
     for (base, run) in runs.iter() {
         got.extend_from_iter(out.list[run.range()].iter().map(|f| (f.template, base + f.range.start, base + f.range.end)));
     }
     runs.free();
-    scopes.free();
     got
 }
 
@@ -1852,7 +2440,7 @@ const STATEMENTS: [&str; 40] = [
     "let z = std::mem::take(&mut a);",
     "let b: std::vec::Vec<u8> = make();",
     "let mut v: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::new();\nv.insert(0, 1);",
-    "let mut d = ADeque::new_in(al);\nd.remove(0);",
+    "let mut d = bstd::cap::Vec::new();\nd.remove(0);",
     "let mut e: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::from_slice(&[1]);\nlet has = e.contains(&1);",
     "items.insert_many(0, &[1]);",
     "map.insert(1, 2);",
@@ -1997,11 +2585,18 @@ fn significant(text: &str) -> (Vec<(u32, u32)>, bool) using alloc: Alloc<'_> {
         at = end;
         match token.kind {
             TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Eof => {}
-            TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::UnknownPrefix => {
+            TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::UnknownPrefix | TokenKind::UnknownPrefixLifetime => {
                 bad = true;
                 out.push((start, end));
             }
-            _ => out.push((start, end)),
+            TokenKind::Frontmatter { .. } | TokenKind::Ident | TokenKind::RawIdent | TokenKind::ForcedKeywordIdent
+            | TokenKind::RawLifetime | TokenKind::GuardedStrPrefix | TokenKind::Literal { .. } | TokenKind::Lifetime { .. }
+            | TokenKind::Semi | TokenKind::Comma | TokenKind::Dot | TokenKind::OpenParen | TokenKind::CloseParen
+            | TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenBracket | TokenKind::CloseBracket
+            | TokenKind::At | TokenKind::Pound | TokenKind::Tilde | TokenKind::Question | TokenKind::Colon
+            | TokenKind::Dollar | TokenKind::Eq | TokenKind::Bang | TokenKind::Lt | TokenKind::Gt | TokenKind::Minus
+            | TokenKind::And | TokenKind::Or | TokenKind::Plus | TokenKind::Star | TokenKind::Slash | TokenKind::Caret
+            | TokenKind::Percent => out.push((start, end)),
         }
     }
     (out, bad)
@@ -2020,7 +2615,7 @@ fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using
         list
     };
     let all = LinearGuard::new(shift(whole(text, scope)), move |rows| rows.drop_with(alloc));
-    let parts = LinearGuard::new(shift(split(text, scope)), move |rows| rows.drop_with(alloc));
+    let parts = LinearGuard::new(shift(split(text, scope, true)), move |rows| rows.drop_with(alloc));
     let cut = LinearGuard::new(boundaries(text), move |cut| with alloc = alloc { cut.free() });
     for (template, start, end) in all.iter() {
         if !cut.contains(start) || !cut.contains(end) {
@@ -2048,7 +2643,7 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> usin
         if let Some(fix) = out.fixes_of(finding).first() {
             for edit in out.edits_of(fix) {
                 let mut range = edit.range;
-                if plant == Plant::FixEatsNeighbour && (range.end as usize) < text.len() {
+                if plant == Plant::FixEatsNeighbour && crate::index(range.end) < text.len() {
                     range.end += 1;
                 }
                 edits.push((range, out.text_of(edit)));
@@ -2091,7 +2686,7 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> usin
             // Single-token rename/strip edits must cover exactly 1 token; multi-token fixes
             // (unused-import line/brace rewrites) start on `use`, `::`, or `{`.
             let multi_ok = matches!(
-                text.get(old_tokens[first_covered].0 as usize..old_tokens[first_covered].1 as usize),
+                text.get(crate::index(old_tokens[first_covered].0)..crate::index(old_tokens[first_covered].1)),
                 Some("use" | "{" | ":")
             );
             if covered > 1 && !multi_ok {
@@ -2110,17 +2705,17 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> usin
                 if !used[at] {
                     used[at] = true;
                     let (put, _) = significant(edits[at].1);
-                    expected.extend_from_iter(put.iter().map(|(a, b)| &edits[at].1[*a as usize..*b as usize]));
+                    expected.extend_from_iter(put.iter().map(|(a, b)| &edits[at].1[crate::index(*a)..crate::index(*b)]));
                     put.free();
                 }
             }
-            None => expected.push(&text[start as usize..end as usize]),
+            None => expected.push(&text[crate::index(start)..crate::index(end)]),
         }
         for (at, (r, put)) in edits.iter().enumerate() {
             if r.is_empty() && r.start == end {
                 used[at] = true;
                 let (tokens, _) = significant(put);
-                expected.extend_from_iter(tokens.iter().map(|(a, b)| &put[*a as usize..*b as usize]));
+                expected.extend_from_iter(tokens.iter().map(|(a, b)| &put[crate::index(*a)..crate::index(*b)]));
                 tokens.free();
             }
         }
@@ -2134,7 +2729,7 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> usin
     }
     let new = new.as_str();
     let (new_tokens, bad) = significant(new);
-    let matches = new_tokens.iter().map(|(a, b)| &new[*a as usize..*b as usize]).eq(expected.iter().copied());
+    let matches = new_tokens.iter().map(|(a, b)| &new[crate::index(*a)..crate::index(*b)]).eq(expected.iter().copied());
     new_tokens.free();
     if bad {
         return Err(blaze_sim::broke!(oracle: format_args!("the fixed text does not lex:\n{new}")));
@@ -2201,10 +2796,16 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Brok
         let own = units.own(at, text, alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("unit {at}'s own text was refused: {e:?}")))?;
         out.clear();
         let geometry = crate::Geometry { base: plan.base, len: plan.end - plan.base, holes };
-        let linted = crate::lint_own_in(&RuleSet::ALL, &own, scopes[at], geometry, Some(variants.view()), alloc, &mut out)
+        // Import items are holes. Supply their bindings before walking this unit, as in lint_all_zir.
+        let mut here = scopes[at];
+        let view = zir.view();
+        if here.test == TestBits::NONE && (at == 0 || view.item_kind.get(at - 1) == Some(&blaze_zir::ItemKind::Mod.byte())) {
+            here = here.with_module_bindings(crate::module_bindings_zir(view, at), at != 0);
+        }
+        let linted = crate::lint_own_in(&RuleSet::ALL, &own, here, geometry, Some(variants.view()), alloc, &mut out)
             .map_err(|e| blaze_sim::broke!(harness: format_args!("lint refused unit {at}'s own text: {e:?}")))?;
         for (child, given) in units.children_of(at).iter().zip(linted.children.iter()) {
-            scopes[*child as usize] = *given;
+            scopes[crate::index(*child)] = *given;
         }
         for finding in out.list.iter() {
             let range = match plant {
@@ -2217,6 +2818,244 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Brok
     }
     got.sort();
     Ok(LinearGuard::dismiss(got))
+}
+
+/// Check just this rule because whole-file import diagnostics need not be item-local.
+fn assert_partitioned_findings(text: &str, scope: Scope, template: Template, expected: &[Abs]) using alloc: Alloc<'_> {
+    let check = |mode: &str, rows: Vec<Abs>| {
+        let matches = rows.iter().filter(|row| row.0 == template).eq(expected.iter());
+        rows.free();
+        assert!(matches, "{mode} expected {expected:?} in {text}");
+    };
+    check("whole", whole(text, scope));
+    check("text items", split(text, scope, false));
+    check("ZIR items", split(text, scope, true));
+    let Ok(own) = split_own(text, scope, OwnPlant::None) else { panic!("lint own fixture failed") };
+    check("own", own);
+}
+
+#[test]
+fn local_scan_helper_and_ufcs_survive_item_holes() {
+    let text = "fn f() { let lookup = |k| xs.iter().position(|x| x == k); for x in items { lookup(x); Vec::contains(&xs, &x); } }";
+    let template = Template::NestedLinearScan;
+    let expected = ["lookup(x)", "Vec::contains(&xs, &x)"].map(|call| {
+        let Some(start) = text.find(call).map(crate::low_u32) else { panic!("missing fixture item") };
+        (template, start, start + crate::low_u32(call.len()))
+    });
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        assert_partitioned_findings(text, FILE, template, &expected);
+    }
+}
+
+#[test]
+fn symbol_context_survives_item_holes_and_stops_at_branch_boundaries() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let template = Template::UncheckedSymbolUnderscoreStrip;
+    for text in [
+        "fn lookup_name(name: &str) -> &str {
+            if let Some(verbatim) = name.strip_prefix('\\x01') {
+                return verbatim.strip_prefix('_').unwrap_or(verbatim);
+            }
+            name
+        }",
+        "fn outer() {
+            fn resolve_symbol(name: &str, path: &str) {
+                path.trim_start_matches('_');
+                name.strip_prefix('_');
+            }
+            fn parse(name: &str) { name.trim_start_matches('_'); }
+        }",
+        "fn f(sym: &str) {
+            if sym.strip_prefix('_').is_some() && is_macho {
+                sym.trim_start_matches('_');
+            }
+        }",
+        "fn f() {
+            if is_macho {
+                fn guarded(sym: &str) { sym.trim_start_matches('_'); }
+            }
+            if !is_macho && enabled { return; } else {
+                fn lookup(sym: &str) { sym.strip_prefix('_'); }
+            }
+        }",
+        "fn f(sym: &str) {
+            match fmt {
+                MachO if enabled => if ready {
+                    sym.trim_start_matches('_');
+                } else {
+                    sym.trim_start_matches('_');
+                },
+                Elf | MachO => { sym.strip_prefix('_'); }
+            }
+        }",
+        "fn f(sym: &str) {
+            stringify!(MachO => value);
+            sym.strip_prefix('_');
+        }",
+    ] {
+        let method = "strip_prefix";
+        let Some(start) = text.rfind(method).map(crate::low_u32) else { panic!("missing fixture item") };
+        with alloc = alloc {
+            assert_partitioned_findings(text, FILE, template, &[(template, start, start + crate::low_u32(method.len()))]);
+        }
+    }
+}
+
+#[test]
+fn inherited_rule_context_has_distinct_scope_key_bits() {
+    for (flag, shift) in [
+        (crate::allowed::ALLOW_UNORDERED, 51),
+        (crate::allowed::ALLOW_STAGE0, 52),
+        (crate::allowed::ALLOW_CAPACITY, 53),
+        (crate::allowed::ALLOW_PARTIAL_SORT, 54),
+        (crate::allowed::SYMBOL_CONTEXT, 55),
+        (crate::allowed::ALLOW_SYMBOL_STRIP, 56),
+        (crate::allowed::ALLOW_TRANSMUTE, 57),
+        (crate::allowed::BLAZE_OWN, 58),
+    ] {
+        let scope = FILE.with_file_facts(OwnHeads::NONE, flag);
+        assert_eq!(scope.key().base_bits() ^ FILE.key().base_bits(), 1u128 << shift);
+    }
+}
+
+#[test]
+fn inherited_rule_exemptions_stop_at_item_boundaries() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (template, text, method) in [
+        (Template::UnboundedWithCapacity,
+            "mod a { #![allow(blaze::unbounded_with_capacity)] fn f() { v.reserve(read_usize(r)?); } }
+             fn g() { v.reserve(read_usize(r)?); }", "reserve"),
+        (Template::Stage0UnsupportedStd,
+            "mod a { #![allow(blaze::stage0_unsupported_std)] fn f() { x.div_ceil(n); } }
+             fn g() { x.div_ceil(n); }", "div_ceil"),
+        (Template::UnorderedMapIterInCodegen,
+            "mod a { #![allow(blaze::unordered_map_iter_in_codegen)] fn emit(m: HashSet<K>) { for k in m {} } }
+             fn emit(m: HashSet<K>) { for k in m {} }", "m"),
+        (Template::UncheckedSymbolUnderscoreStrip,
+            "mod a { #![allow(blaze::unchecked_symbol_underscore_strip)] fn f() { sym.strip_prefix('_'); } }
+             #[cfg(target_os = \"macos\")] mod b { fn f() { sym.strip_prefix('_'); } }
+             fn g() { sym.strip_prefix('_'); }", "strip_prefix"),
+        (Template::UncheckedNanPartialCmpSort,
+            "mod a { #![allow(blaze::unchecked_nan_partial_cmp_sort)] fn f() { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); } }
+             fn g() { xs.sort_by(|a,b| a.partial_cmp(b).unwrap()); }", "sort_by"),
+        (Template::TransmuteLifetimeExtend,
+            "mod a { #![expect(blaze::transmute_lifetime_extend)] fn f() { transmute::<_, &'static T>(x); } }
+             fn g() { transmute::<_, &'static T>(x); }", "transmute"),
+    ] {
+        let Some(start) = text.rfind(method).map(crate::low_u32) else { panic!("missing fixture item") };
+        with alloc = alloc {
+            assert_partitioned_findings(text, FILE, template, &[(template, start, start + crate::low_u32(method.len()))]);
+        }
+    }
+}
+
+#[test]
+fn file_marks_have_distinct_root_and_scope_key_bits() {
+    assert_eq!(crate::ScopeKey::BYTES, 34);
+    for bit in 0..32 {
+        let marks = FileMarks(1u32 << bit);
+        let root = RootMarks { file_marks: marks, ..RootMarks::NONE };
+        assert_eq!(&root.key().0[crate::LintLevels::KEY_BYTES + 1..], &marks.0.to_le_bytes());
+        let mut expected = FILE.key().0;
+        let [a, b, c, d] = marks.0.to_le_bytes();
+        expected[8..10].copy_from_slice(&[a, b]);
+        expected[32..34].copy_from_slice(&[c, d]);
+        assert_eq!(FILE.with_marks(marks).key().0, expected);
+    }
+}
+
+#[test]
+fn impl_copy_params_have_distinct_scope_key_bits() {
+    assert_eq!(FILE.impl_copy_params, 0);
+    for bit in 0..26 {
+        let scope = Scope { impl_copy_params: 1u32 << bit, ..FILE };
+        assert_eq!(scope.key().base_bits() ^ FILE.key().base_bits(), 1u128 << (101 + bit));
+    }
+}
+
+#[test]
+fn method_scope_carries_unproven_copy_params_even_without_parent_rules() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "impl<A: Copy, Z: Copy, T: Copy + Pod> Buffer<A, Z, T> { fn read(&self) {} }";
+    let Some(start) = text.find("fn read").map(crate::low_u32) else { panic!("missing fixture item") };
+    let holes = [Span::new(start, start + crate::low_u32("fn read(&self) {}".len()))];
+    let unit = Unit { text, holes: &holes, scope: FILE };
+    let mut out = Findings::new_in(alloc);
+    let Ok(parent) = lint(&RuleSet::only(&[]), &unit, alloc, &mut out) else { panic!("lint impl") };
+    assert_eq!(parent.children.len(), 1);
+    assert_eq!(parent.children[0].impl_copy_params, 1 | (1 << 25));
+}
+
+#[test]
+fn impl_copy_bounds_survive_method_holes_and_stop_at_nested_functions() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let template = Template::UncheckedSliceCopyCast;
+    for (text, expected) in [
+        (
+            "impl<T: Copy> Buffer<T> {
+                fn read(&self) -> &[T] { unsafe { core::mem::transmute(self.bytes()) } }
+            }",
+            true,
+        ),
+        (
+            "impl<T: Copy + Pod> Buffer<T> {
+                fn read(&self) -> &[T] { unsafe { core::mem::transmute(self.bytes()) } }
+            }",
+            false,
+        ),
+        (
+            "impl<T: Copy> Buffer<T> {
+                fn read(&self) -> &[T] where T: Pod { unsafe { core::mem::transmute(self.bytes()) } }
+            }",
+            false,
+        ),
+        (
+            "impl<T: Copy> Buffer<T> {
+                fn read(&self) {
+                    fn inner<T>(bytes: &[u8]) -> &[T] { unsafe { core::mem::transmute(bytes) } }
+                }
+            }",
+            false,
+        ),
+    ] {
+        let Some(start) = text.find("transmute").map(crate::low_u32) else { panic!("missing fixture item") };
+        let hit = (template, start, start + crate::low_u32("transmute".len()));
+        with alloc = alloc {
+            assert_partitioned_findings(text, FILE, template, expected.then_some(hit).as_slice());
+        }
+    }
+}
+
+#[test]
+fn digest_context_is_local_and_survives_item_holes() {
+    let mut digest = FILE;
+    assert!(!digest.has_digest_context);
+    digest.has_digest_context = true;
+    assert_eq!(digest.key().base_bits() ^ FILE.key().base_bits(), 1u128 << 100);
+    let alloc = blaze_own::testing::heap().alloc();
+    for (text, expected) in [
+        ("use blake3::Hasher; fn scan() { read_dir(p)?.flatten(); }", true),
+        ("fn scan() { read_dir(p)?.flatten(); } use blake3::Hasher;", true),
+        ("fn scan() { read_dir(p)?.flatten(); } extern crate blaze_blake3;", true),
+        ("#[cfg(all(unix, test))] extern crate blake3; fn scan() { read_dir(p)?.flatten(); }", false),
+        ("use blake3::Hasher; mod other { fn scan() { read_dir(p)?.flatten(); } }", false),
+        ("use blake3::Hasher; mod other { use super::*; fn scan() { read_dir(p)?.flatten(); } }", true),
+        ("fn a() { Hasher::new(); } fn b() { read_dir(p)?.flatten(); }", false),
+        ("fn scan() { read_dir(p)?.flatten(); } fn a() { use blake3::Hasher; }", false),
+        ("fn listing_digest() { read_dir(p)?.flatten(); }", true),
+        (
+            "mod a { fn scan() { read_dir(p)?.flatten(); } use keys::ContentId; }
+             mod b { fn scan() { read_dir(q)?.flatten(); } }",
+            true,
+        ),
+    ] {
+        with alloc = alloc {
+            let Some(start) = text.find("flatten").map(crate::low_u32) else { panic!("missing fixture item") };
+            let hit = (Template::LossyIoInDigest, start, start + 7);
+            assert_partitioned_findings(text, FILE, hit.0, expected.then_some(hit).as_slice());
+        }
+    }
 }
 
 /// An impl whose own text has a finding AFTER a child: the `// alloc:` hatch (allocs' `comment`,
@@ -2273,14 +3112,14 @@ fn units_plan_matches_zir_item_parents() {
         let view = zir.view();
         let units = Units::plan_zir(view, alloc).map_err(|e| blaze_sim::broke!(oracle: format_args!("{e:?}")))?;
         for unit in 0..units.list.len() {
-            let parent = unit.checked_sub(1).map_or(blaze_zir::NONE, |at| at as u32);
+            let parent = unit.checked_sub(1).map_or(blaze_zir::NONE, crate::low_u32);
             let base = units.list[unit].base;
             let want = Rows::from_iter(view.item_parent.iter().enumerate()
                 .filter(|&(_, &p)| p == parent)
                 .map(|(index, _)| {
                     let start = view.item_file_starts[index];
-                    let end = view.token_ranges[view.item_tokens[index].end as usize - 1].end;
-                    (Span::new(start - base, end - base), index as u32 + 1)
+                    let end = view.token_ranges[crate::index(view.item_tokens[index].end) - 1].end;
+                    (Span::new(start - base, end - base), crate::low_u32(index) + 1)
                 }));
             let got = Rows::from_iter(units.holes_of(unit).iter().copied().zip(units.children_of(unit).iter().copied()));
             if &*got != &*want {
@@ -2339,6 +3178,8 @@ fn sota_new_rules_and_wired_lints() {
     assert!(found(&sc, "fn f(a: &AtomicU64) {\n    // seqcst: total order across producer and consumer\n    a.load(Ordering::SeqCst);\n}", FILE).is_empty());
 
     // 4. RawSync, BlockingOnPool, Transmute.
+    none(Rule::RawSync, &["use bstd::sync::Barrier; use bstd::sync::RwLock;"]);
+    assert_eq!(kinds(Rule::RawSync, "use std::sync::Barrier; use std::sync::RwLock;"), ["raw-sync", "raw-sync"]);
     assert!(!kinds(Rule::RawSync, "fn f() { let _ = sync::Mutex::new(0); }").is_empty());
     assert!(!kinds(Rule::RawSync, "fn f() { let _ = mpsc::channel(); }").is_empty());
     assert!(!kinds(Rule::BlockingOnPool, "fn f() { thread::sleep(d); }").is_empty());
@@ -2433,9 +3274,9 @@ fn profile_guided_linting_and_advisor() {
         "struct Good { count: CachePadded<AtomicU64> }\n",
     );
 
-    let cold_start = src.find("fn cold_fn").unwrap() as u32;
-    let hot_start = src.find("fn hot_fn").unwrap() as u32;
-    let struct_start = src.find("struct Bad").unwrap() as u32;
+    let Some(cold_start) = src.find("fn cold_fn").map(crate::low_u32) else { panic!("missing fixture item") };
+    let Some(hot_start) = src.find("fn hot_fn").map(crate::low_u32) else { panic!("missing fixture item") };
+    let Some(struct_start) = src.find("struct Bad").map(crate::low_u32) else { panic!("missing fixture item") };
     let fn_spans = [
         FnSpan::for_symbol(Span::new(cold_start, hot_start), "cold_fn"),
         FnSpan::for_symbol(Span::new(hot_start, struct_start), "hot_fn"),
@@ -2449,7 +3290,7 @@ fn profile_guided_linting_and_advisor() {
 
     let rules = RuleSet::only(&[Rule::Clones]);
     let mut findings = Findings::new_in(alloc);
-    lint(&rules, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut findings).unwrap();
+    let Ok(_) = lint(&rules, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut findings) else { panic!("lint fixture failed") };
     assert_eq!(findings.list.len(), 2);
 
     // Default policy: hot_fn's clone is promoted to Error and ranked first; cold_fn stays Advice.
@@ -2482,6 +3323,8 @@ fn profile_guided_linting_and_advisor() {
             AdviceKind::UseInterpSearch,
         ]
     );
+    assert!(AdviceKind::UseSmallVecForHotLocal.message().contains("bstd::vec::FixedVec"));
+    assert!(AdviceKind::UseGenMapForHotClear.message().contains("generation tags"));
     kinds_found.free();
     advice.free();
     hints.free();
@@ -2812,13 +3655,13 @@ fn double_indirection_arc() {
         said.push(line);
     }
     assert_eq!(said.len(), 2);
-    assert!(said[0].contains("blaze_own::ThinArc") && said[0].contains("thin pointer"), "{said:?}");
-    assert!(said[1].contains("blaze_own::ThinStr") && said[1].contains("thin pointer"), "{said:?}");
+    assert!(said[0].contains("bstd::cap::ThinArcSlice") && said[0].contains("thin pointer"), "{said:?}");
+    assert!(said[1].contains("bstd::cap::ThinStr") && said[1].contains("thin pointer"), "{said:?}");
 
     // Negative clean controls.
     none(rule, &[
         "struct S { data: Arc<[u8]>, name: Arc<str> }",
-        "struct S { data: blaze_own::ThinArc<u8>, name: blaze_own::ThinStr }",
+        "struct S { data: bstd::cap::ThinArcSlice<u8>, name: bstd::cap::ThinStr }",
         "struct S { inner: Arc<Mutex<Vec<u8>>>, lock: Arc<RwLock<String>> }",
         "struct S { item: Arc<MyStruct>, list: Arc<MyVec<u8>> }",
         "struct Arc<T>(T);",
@@ -2888,10 +3731,10 @@ fn raw_sandbox_exec() {
     assert!(found(&only, "fn f() { Command::new(\"sandbox-exec\"); }", hermetic).is_empty());
 
     let mod_text = "mod m {\n    fn g() {}\n}";
-    let start = mod_text.find("fn g").unwrap() as u32;
-    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let Some(start) = mod_text.find("fn g").map(crate::low_u32) else { panic!("missing fixture item") };
+    let holes = [Span::new(start, start + crate::low_u32("fn g() {}".len()))];
     out.clear();
-    let linted = lint(&only, &Unit { text: mod_text, holes: &holes, scope: hermetic }, alloc, &mut out).unwrap();
+    let Ok(linted) = lint(&only, &Unit { text: mod_text, holes: &holes, scope: hermetic }, alloc, &mut out) else { panic!("lint failed") };
     assert_eq!(linted.children.len(), 1);
     assert!(linted.children[0].in_hermetic);
 
@@ -2957,7 +3800,7 @@ fn mut_ref_deprecated_with_autofix() {
 
     // Mechanical auto-fix converts every `&mut` / `ref mut` to `&uniq` / `ref uniq`,
     // leaving `let mut n = 0;` untouched.
-    let fixed = apply_all(src, &out, alloc).expect("autofix applies cleanly");
+    let Ok(fixed) = apply_all(src, &out, alloc) else { panic!("autofix failed") };
     assert_eq!(
         fixed.as_str(),
         "fn obj_row<'a>(&'a uniq self, ui: &uniq UiWorld, x: &&uniq i32) { let mut n = 0; let r = &uniq n; let ref uniq y = n; let &uniq z = r; }"
@@ -2989,18 +3832,25 @@ fn mut_ref_deprecated_with_autofix() {
 }
 
 #[test]
-fn clone_handle_autofixes_rc_to_local_share_and_arc_to_share() {
+fn clone_handle_autofixes_only_capability_handles() {
     let alloc = blaze_own::testing::heap().alloc();
     let only = RuleSet::only(&[Rule::Clones]);
-    let src = "fn f(a: &Arc<u8>, r: &Rc<u8>) {\n    let a2 = a.clone();\n    let r2 = r.clone();\n    let r3 = Rc::new_in(1, alloc);\n    let r4 = r3.clone();\n}\n";
+    let src = "use blaze_own::cap::{Arc, Rc};\nfn f(a: &Arc<u8>, r: &Rc<u8>) using alloc: Alloc<'_> {\n    let a2 = a.clone();\n    let r2 = r.clone();\n    let r3 = Rc::new(1);\n    let r4 = r3.clone();\n}\n";
     let mut out = Findings::new_in(alloc);
     assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 3);
-    let fixed = apply_all(src, &out, alloc).expect("autofix applies cleanly");
+    let Ok(fixed) = apply_all(src, &out, alloc) else { panic!("autofix failed") };
     assert_eq!(
         fixed.as_str(),
-        "fn f(a: &Arc<u8>, r: &Rc<u8>) {\n    let a2 = a.share();\n    let r2 = r.local_share();\n    let r3 = Rc::new_in(1, alloc);\n    let r4 = r3.local_share();\n}\n"
+        "use blaze_own::cap::{Arc, Rc};\nfn f(a: &Arc<u8>, r: &Rc<u8>) using alloc: Alloc<'_> {\n    let a2 = a.share();\n    let r2 = r.share();\n    let r3 = Rc::new(1);\n    let r4 = r3.share();\n}\n"
     );
+    for source in [
+        "fn f(a: &std::sync::Arc<u8>) { a.clone(); }",
+        "fn f(r: &blaze_own::Rc<u8, A>) { r.clone(); }",
+        "use bstd::boxed::Rc; fn f(r: &Rc<u8, A>) { r.clone(); }",
+    ] {
+        assert_eq!(fixed_rules(&only, source).as_str(), source);
+    }
     // Re-linting the fixed code produces zero CloneHandle findings!
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
@@ -3033,7 +3883,7 @@ fn magic_slice_len_detects_and_autofixes() {
     let mut msg = FixedString::<2048>::new();
     show_message(&only, autofix_src, &out, &out.list[0], &mut msg);
     assert!(msg.as_str().contains("strip_prefix(&[0xEF, 0xBB, 0xBF])"), "{}", msg.as_str());
-    let fixed = apply_all(autofix_src, &out, alloc).expect("autofix applies cleanly");
+    let Ok(fixed) = apply_all(autofix_src, &out, alloc) else { panic!("autofix failed") };
     assert_eq!(
         fixed.as_str(),
         "fn f(bytes: &[u8], sect: &[u8]) -> bool { bytes.starts_with(&[0xEF, 0xBB, 0xBF]) && bytes.starts_with(b\"RIFF\") && sect.starts_with(b\"__text\\0\") && bytes.starts_with(b\"WEBP\") }"
@@ -3112,7 +3962,7 @@ fn bool_as_int_detects_and_autofixes() {
     let src = "fn f(a: u32, b: u32, opt: Option<u8>) -> usize { (a == b) as usize + opt.is_some() as usize + (a < b) as usize + true as usize }";
     assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 4);
-    let fixed = apply_all(src, &out, alloc).expect("autofix applies cleanly");
+    let Ok(fixed) = apply_all(src, &out, alloc) else { panic!("autofix failed") };
     assert_eq!(
         fixed.as_str(),
         "fn f(a: u32, b: u32, opt: Option<u8>) -> usize { usize::from(a == b) + usize::from(opt.is_some()) + usize::from(a < b) + usize::from(true) }"
@@ -3148,7 +3998,7 @@ fn manual_slice_idioms_detects_and_autofixes() {
     assert!(lint(&only, &Unit { text: len_src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 4);
     assert!(out.list.iter().all(|f| f.template == Template::LenZeroCheck));
-    let fixed = apply_all(len_src, &out, alloc).expect("autofix applies cleanly");
+    let Ok(fixed) = apply_all(len_src, &out, alloc) else { panic!("autofix failed") };
     assert_eq!(
         fixed.as_str(),
         "fn f(xs: &[u8], ys: &[u8]) -> bool { xs.is_empty() && !ys.is_empty() && !xs.is_empty() && !ys.is_empty() }"
@@ -3215,7 +4065,7 @@ fn mut_for_uniq_borrow_autofixes_non_rebound_let_mut_and_keeps_rebindings() {
     assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 1);
     assert_eq!(out.list[0].template, Template::MutForUniqBorrow);
-    let fixed = apply_all(src, &out, alloc).expect("autofix applies cleanly");
+    let Ok(fixed) = apply_all(src, &out, alloc) else { panic!("autofix failed") };
     assert_eq!(fixed.as_str(), "fn demo() -> i32 { let n = 41; bump(&uniq n); n }");
     with alloc = alloc { fixed.free(); }
 
@@ -3268,9 +4118,10 @@ fn unused_import_minimizes_and_autofixes() {
 
     let fix = |src: &str| {
         let mut out = Findings::new_in(alloc);
-        crate::lint_file_imports(src, FILE, alloc, &mut out).unwrap();
-        lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).unwrap();
-        copy_fixed_text(apply_all(src, &out, alloc).unwrap(), alloc)
+        let Ok(_) = crate::lint_file_imports(src, FILE, alloc, &mut out) else { panic!("lint fixture failed") };
+        let Ok(_) = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out) else { panic!("lint fixture failed") };
+        let Ok(fixed) = apply_all(src, &out, alloc) else { panic!("autofix failed") };
+        copy_fixed_text(fixed, alloc)
     };
 
     // Collapse braced import down to minimal single import (`{Io, Missing}` -> `Missing`).
@@ -3333,8 +4184,9 @@ fn unused_mut_autofixes_and_preserves_mutations() {
 
     let fix = |src: &str| {
         let mut out = Findings::new_in(alloc);
-        lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).unwrap();
-        copy_fixed_text(apply_all(src, &out, alloc).unwrap(), alloc)
+        let Ok(_) = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out) else { panic!("lint fixture failed") };
+        let Ok(fixed) = apply_all(src, &out, alloc) else { panic!("autofix failed") };
+        copy_fixed_text(fixed, alloc)
     };
 
     // Unnecessary `mut` on `let mut` and `fn` parameter is removed cleanly.
@@ -3498,7 +4350,7 @@ fn jit_telemetry_driven_perf_lints_rank_soa_and_hot_paths() {
     assert_eq!(adv[0].heat, Heat::Critical);
     assert_eq!(adv[1].heat, Heat::Critical);
     assert!(adv[0].impact_score >= adv[1].impact_score);
-    let soa = adv.iter().find(|a| a.kind == AdviceKind::UseSoaLayout).expect("missing UseSoaLayout");
+    let Some(soa) = adv.iter().find(|a| a.kind == AdviceKind::UseSoaLayout) else { panic!("missing UseSoaLayout") };
     assert_eq!(soa.waste_pct, 87);
     assert_eq!(soa.est_speedup_x10, 80); // 64/8 = 8.0x capped at 80
     assert!(soa.kind.message().contains("Struct-of-Arrays"));
@@ -3616,7 +4468,7 @@ fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
         [("linear-scan-in-loop", ".contains")]
     );
 
-    // 3. Diagnostic messages explain O(N²) risk and name concrete replacements + allow hatch.
+    // 3. Diagnostic messages explain O(N²) risk and name concrete replacements.
     let alloc = blaze_own::testing::heap().alloc();
     for (src, expected_sub) in [
         ("fn f(v: &mut Vec<u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", "O(N²)"),
@@ -3632,7 +4484,7 @@ fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
         assert!(s.contains("Map") && s.contains("Set"), "missing Map/Set suggestion in: {s}");
         assert!(s.contains("Id`-indexed"), "missing dense Id table suggestion in: {s}");
         assert!(s.contains("push") && s.contains("dedup"), "missing push+sort+dedup suggestion in: {s}");
-        assert!(s.contains("#[allow(blaze::linear_in_loop)]"), "missing allow hatch in: {s}");
+        assert!(!s.contains("allow("), "suggested a suppression in: {s}");
     }
 }
 
@@ -3694,7 +4546,8 @@ fn seq_dfa_fits_l1_budget_and_swar_gap_skips_cleanly() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let spaced = "        \n\t\r        // gap comment 1\n                // gap comment 2\n        fn f() {}\n        ";
-    let hole = Span::new(spaced.find("fn f()").unwrap() as u32, spaced.find("fn f()").unwrap() as u32 + 9);
+    let Some(start) = spaced.find("fn f()").map(crate::low_u32) else { panic!("missing hole") };
+    let hole = Span::new(start, start + 9);
     let unit = Unit { text: spaced, holes: &[hole], scope: FILE };
     assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
     assert!(out.list.is_empty());
@@ -3707,29 +4560,30 @@ fn word_phf_matches_every_word_and_rejects_near_misses() {
     for (idx, &w) in WORDS.iter().enumerate() {
         let bytes = w.as_bytes();
         // Exact end-of-buffer (exercises `window_short` fallback for len < 8).
-        assert_eq!(lookup_word_in(bytes, 0, bytes.len()), idx as u16, "eof lookup failed for {w}");
+        let Ok(id) = u16::try_from(idx) else { panic!("word ID out of range") };
+        assert_eq!(lookup_word_in(bytes, 0, bytes.len()), id, "eof lookup failed for {w}");
         // Mid-buffer with 16 trailing bytes (exercises branchless 2-word fast path).
         let mut padded = FixedVec::<u8, 128>::new();
-        padded.try_extend(b"____".iter().chain(bytes).chain(b"___trailing_pad!").copied()).unwrap();
-        assert_eq!(lookup_word_in(padded.as_slice(), 4, bytes.len()), idx as u16, "padded lookup failed for {w}");
+        assert_eq!(padded.try_extend(b"____".iter().chain(bytes).chain(b"___trailing_pad!").copied()), Ok(()));
+        assert_eq!(lookup_word_in(padded.as_slice(), 4, bytes.len()), id, "padded lookup failed for {w}");
 
         // Single-byte mutation at every position (especially middle bytes 8..16 for len > 16!)
         // must never false-match `idx`.
         for pos in 0..bytes.len() {
             let mut mutated = FixedVec::<u8, 128>::new();
-            mutated.try_extend(bytes.iter().copied()).unwrap();
+            assert_eq!(mutated.try_extend(bytes.iter().copied()), Ok(()));
             let byte = &mut mutated.as_mut_slice()[pos];
             *byte = if *byte == b'z' { b'q' } else { b'z' };
             let got = lookup_word_in(mutated.as_slice(), 0, mutated.len());
             if got != NO_WORD {
-                assert_eq!(WORDS[got as usize].as_bytes(), mutated.as_slice(), "false match for mutated {w} at {pos}");
+                assert_eq!(WORDS[usize::from(got)].as_bytes(), mutated.as_slice(), "false match for mutated {w} at {pos}");
             }
             let mut padded_mut = FixedVec::<u8, 128>::new();
-            padded_mut.try_extend(b"__".iter().chain(mutated.as_slice()).chain(b"__pad_extra_bytes").copied()).unwrap();
+            assert_eq!(padded_mut.try_extend(b"__".iter().chain(mutated.as_slice()).chain(b"__pad_extra_bytes").copied()), Ok(()));
             let got_padded = lookup_word_in(padded_mut.as_slice(), 2, mutated.len());
             if got_padded != NO_WORD {
                 assert_eq!(
-                    WORDS[got_padded as usize].as_bytes(),
+                    WORDS[usize::from(got_padded)].as_bytes(),
                     mutated.as_slice(),
                     "false padded match for mutated {w} at {pos}"
                 );
@@ -3742,7 +4596,7 @@ fn word_phf_matches_every_word_and_rejects_near_misses() {
         let b = miss.as_bytes();
         assert_eq!(lookup_word_in(b, 0, b.len()), NO_WORD, "unexpected hit for {miss}");
         let mut padded = FixedVec::<u8, 128>::new();
-        padded.try_extend(b.iter().chain(b"________padding_").copied()).unwrap();
+        assert_eq!(padded.try_extend(b.iter().chain(b"________padding_").copied()), Ok(()));
         assert_eq!(lookup_word_in(padded.as_slice(), 0, b.len()), NO_WORD, "unexpected padded hit for {miss}");
     }
 }
@@ -3812,19 +4666,19 @@ fn constant_time_scope_and_div_lint() {
     // 6. Child scopes inherit `constant_time` from `#![blaze::constant_time]` and `#[blaze::constant_time]`.
     let alloc = blaze_own::testing::heap().alloc();
     let text = "mod m {\n    fn g() {}\n}";
-    let start = text.find("fn g").map_or(0, |at| at as u32);
-    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let start = text.find("fn g").map_or(0, crate::low_u32);
+    let holes = [Span::new(start, start + crate::low_u32("fn g() {}".len()))];
     let mut out = Findings::new_in(alloc);
-    let linted = lint(&only, &Unit { text, holes: &holes, scope: ct_scope }, alloc, &mut out)
-        .expect("lint ct_scope parent");
+    let Ok(linted) = lint(&only, &Unit { text, holes: &holes, scope: ct_scope }, alloc, &mut out)
+        else { panic!("lint parent fixture failed") };
     assert_eq!(linted.children.len(), 1);
     assert!(linted.children[0].constant_time, "child scope must inherit constant_time");
 
     // 7. Diagnostic message mentions KyberSlash and Barrett multiplication.
     out.clear();
     let div_src = "fn f(a: u32) -> u32 { a / 3329 }";
-    let _ = lint(&only, &Unit { text: div_src, holes: &[], scope: ct_scope }, alloc, &mut out)
-        .expect("lint div_src");
+    let Ok(_) = lint(&only, &Unit { text: div_src, holes: &[], scope: ct_scope }, alloc, &mut out)
+        else { panic!("lint division fixture failed") };
     assert_eq!(out.list.len(), 1);
     let mut msg = FixedString::<2048>::new();
     show_message(&only, div_src, &out, &out.list[0], &mut msg);
@@ -3836,19 +4690,18 @@ fn constant_time_scope_and_div_lint() {
 fn tok_size_and_word_table_invariants() {
     use crate::sequences::{
         NO_WORD, SEQ_WORD_COUNT, SYMS, W_MAP_ERR, WC_MOD_ANY, WC_MOD_SWALLOWED_ERROR,
-        WC_MOD_STORE_DROP, WC_MOD_WILDCARD_IR, WORD_CLASS, WORDS, WORD_TRIGGERS, SAW_KEY_BUILDER,
+        WC_MOD_STORE_DROP, WORD_CLASS, WORDS, WORD_TRIGGERS, SAW_KEY_BUILDER,
     };
     assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
-    assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
+    assert!(WORDS.len() < usize::from(NO_WORD), "WORDS must fit in 9-bit word id");
     assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
     assert!(SEQ_WORD_COUNT < WORDS.len());
-    assert_eq!(WORDS[W_MAP_ERR as usize], "map_err");
-    let new_classes = WC_MOD_WILDCARD_IR | WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP;
+    assert_eq!(WORDS[usize::from(W_MAP_ERR)], "map_err");
+    let new_classes = WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP;
     assert_eq!(WC_MOD_ANY & new_classes, new_classes);
     // Every word in WORDS is unique.
     for (i, a) in WORDS.iter().enumerate() {
         let expected = match *a {
-            "match" => WC_MOD_WILDCARD_IR,
             "map_err" => WC_MOD_SWALLOWED_ERROR,
             "Err" => WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP,
             "ok" | "_" | "ignored" => WC_MOD_STORE_DROP,
@@ -3923,7 +4776,7 @@ fn unproven_unsafe_warns_even_with_safety_comment() {
     // Exact actionable diagnostic message.
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
-    let _ = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).expect("lint src");
+    let Ok(_) = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out) else { panic!("lint src") };
     assert_eq!(out.list.len(), 1);
     let mut msg = FixedString::<2048>::new();
     show_message(&only, src, &out, &out.list[0], &mut msg);
@@ -3965,10 +4818,10 @@ fn proven_unsafe_with_blaze_proof_silences_warning() {
     // Child scopes inherit `unsafe_proven` from an enclosing `#[blaze::proof(..)]` item and update `Scope::key()`.
     let alloc = blaze_own::testing::heap().alloc();
     let text = "#[blaze::proof(x != 0)]\nmod m {\n    fn g() {}\n}";
-    let start = text.find("fn g").map_or(0, |at| at as u32);
-    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let start = text.find("fn g").map_or(0, crate::low_u32);
+    let holes = [Span::new(start, start + crate::low_u32("fn g() {}".len()))];
     let mut out = Findings::new_in(alloc);
-    let linted = lint(&only, &Unit { text, holes: &holes, scope: FILE }, alloc, &mut out).expect("lint proof parent");
+    let Ok(linted) = lint(&only, &Unit { text, holes: &holes, scope: FILE }, alloc, &mut out) else { panic!("lint proof parent") };
     assert_eq!(linted.children.len(), 1);
     assert!(linted.children[0].unsafe_proven, "child scope must inherit unsafe_proven");
     assert_ne!(linted.children[0].key(), FILE.key());
@@ -4005,6 +4858,25 @@ fn local_blaze_trust_boundary_silences_unproven_unsafe() {
 }
 
 #[test]
+fn unsafe_fn_inherits_local_trust_but_still_needs_a_contract_under_proof() {
+    let only = RuleSet::only(&[Rule::UnprovenUnsafe]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let child = "unsafe fn f() {}";
+    let parent_scope = |text: &str| {
+        let Some(start) = text.find(child).map(crate::low_u32) else { panic!("missing fixture item") };
+        let holes = [Span::new(start, start + crate::low_u32(child.len()))];
+        let mut out = Findings::new_in(alloc);
+        let Ok(result) = lint(&only, &Unit { text, holes: &holes, scope: FILE }, alloc, &mut out) else { panic!("parent") };
+        result.children[0]
+    };
+    let proof = parent_scope("#[blaze::proof(true)] mod m { unsafe fn f() {} }");
+    let trust = parent_scope("#[blaze::trust(unsafe, reason = \"ABI\")] mod m { unsafe fn f() {} }");
+    assert_ne!(proof.key(), trust.key());
+    assert_eq!(found(&only, child, proof), [("unproven-unsafe", "unsafe")]);
+    assert!(found(&only, child, trust).is_empty());
+}
+
+#[test]
 fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
     let rule = Rule::UnprovenUnsafe;
     let only = RuleSet::only(&[rule]);
@@ -4014,6 +4886,12 @@ fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
         "unsafe fn read_raw(p: *const u8) -> u8 { *p }",
         // Parameter literally named `is` must NOT be misread as an `is` pattern-type refinement.
         "unsafe fn read_raw_is(is: *const u8) -> u8 { *is }",
+        "unsafe fn returns_type() -> requires { loop {} }",
+        "unsafe fn takes_type(x: is) {}",
+        "unsafe fn takes_path(x: module::is) {}",
+        "unsafe fn generic() -> Wrapper<requires> { loop {} }",
+        "unsafe fn empty() requires() {}",
+        "unsafe fn generic_bound<T>() where T: requires {}",
         "pub unsafe extern \"C\" fn ffi_entry(x: u32) -> u32 { x }",
         // `ensures` alone is not a caller-facing safety precondition for `unsafe fn`.
         "unsafe fn f(x: u32) -> (r: u32) ensures(r >= x) { x }",
@@ -4049,7 +4927,7 @@ fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
         ("unsafe impl Send for S {}", "`unsafe impl` has no machine-checked proof obligation"),
     ] {
         let mut out = Findings::new_in(alloc);
-        let _ = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).expect("lint");
+        let Ok(_) = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out) else { panic!("lint") };
         assert_eq!(out.list.len(), 1, "expected 1 finding for {src}");
         let mut msg = FixedString::<2048>::new();
         show_message(&only, src, &out, &out.list[0], &mut msg);
@@ -4110,9 +4988,10 @@ fn blaze_edition_gates_refuse_only_the_opted_in_source() {
     let base = Step::Rust.rules();
     let plain = RootMarks::NONE;
     for (rule, sources) in cases {
+        let Some(name) = rule.lint() else { panic!("unregistered rule") };
         let suppressed = fixture_text(format_args!(
             "#![expect(blaze::{}, reason = \"hard gates refuse local suppression\")]",
-            rule.lint().unwrap()
+            name
         ));
         let marks = strict.inherited().under(RootMarks::read(suppressed.as_str()));
         assert!(marks.rules(base).runs(*rule));
@@ -4123,7 +5002,13 @@ fn blaze_edition_gates_refuse_only_the_opted_in_source() {
         for &source in *sources {
             let findings = found(&marks.rules(base), source, marks.scope(FILE));
             assert_eq!(findings.len(), 1, "{source}");
-            assert_eq!(findings[0].0, rule.name(), "{source}");
+            let definition = matches!(rule, Rule::BlazeEditionMacroRules)
+                || (*rule == Rule::BlazeEditionProcMacro && source.starts_with('#'));
+            let owner = if definition { Rule::NoMacrosInBlazeEdition } else { *rule };
+            assert_eq!(findings[0].0, owner.name(), "{source}");
+            let explicit = found(&asked, source, marks.scope(FILE));
+            assert_eq!(explicit.len(), 1, "{source}");
+            assert_eq!(explicit[0].0, rule.name(), "{source}");
             // Even explicitly asking the low-level pass for the rule cannot enable the gate in Rust.
             assert!(found(&asked, source, FILE).is_empty(), "{source}");
         }
@@ -4136,7 +5021,7 @@ fn blaze_edition_gates_refuse_only_the_opted_in_source() {
         "fn poll(pinned: Pin<&mut A>) {}",
         "fn f(ptr: &u8) -> u8 { *ptr }",
         "fn f() { let _ = crate::other::mem::forget; }",
-        "fn f() -> impl Copy + use<> { crate::other::mem::forget(0) }",
+        concat!("fn f() -> impl Copy + ", "use<> { crate::other::mem::forget(0) }"),
         "use core::mem::{swap, other::{forget}};",
         "fn f() { write!(out, \"macro_rules! nope and Pin::new_unchecked\"); }",
         "#[cfg_attr(proc_macro, inspect)] fn f() {}",
@@ -4150,18 +5035,20 @@ fn blaze_edition_scope_reaches_item_holes() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let text = "mod child { fn example() {} }";
-    let start = text.find("fn example").unwrap() as u32;
-    let holes = [Span::new(start, start + "fn example() {}".len() as u32)];
+    let Some(start) = text.find("fn example").map(crate::low_u32) else { panic!("missing fixture item") };
+    let holes = [Span::new(start, start + crate::low_u32("fn example() {}".len()))];
     let scope = FILE.in_blaze_edition();
     let unit = Unit { text, holes: &holes, scope };
-    let linted = lint(&Step::Rust.rules(), &unit, alloc, &mut out).expect("lint parent");
+    let Ok(linted) = lint(&Step::Rust.rules(), &unit, alloc, &mut out) else { panic!("lint parent") };
     assert!(linted.children[0].blaze_edition);
 }
 
 #[test]
 fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
     let marks = RootMarks::NONE.with_blaze_edition(true);
-    let rules = marks.rules(Step::Rust.rules());
+    // This corpus pins the original unsuppressible language gates, independent of lint policy.
+    let rules = RuleSet::only(&Rule::BLAZE_EDITION);
+    assert!(Rule::BLAZE_EDITION.iter().all(|&rule| marks.rules(Step::Rust.rules()).runs(rule)));
     let scope = marks.scope(FILE);
     for (path, source) in [
         ("blaze-api/src/lib.rs", include_str!("../../blaze-api/src/lib.rs")),
@@ -4209,7 +5096,7 @@ fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
 fn blaze_edition_as_cast_errors_on_blaze_edition_and_is_noop_on_rust() {
     let rule = Rule::BlazeEditionAsCast;
     assert_eq!(rule.id(), 106);
-    assert_eq!(Template::BlazeEditionAsCast as u16, 1106);
+    assert_eq!(Template::BlazeEditionAsCast.id(), 1106);
     assert_eq!(Template::BlazeEditionAsCast.rule(), rule);
     assert_eq!(rule.name(), "blaze-edition-as-cast");
     assert_eq!(rule.lint(), Some("blaze_edition_as_cast"));
@@ -4266,5 +5153,791 @@ fn blaze_edition_as_cast_errors_on_blaze_edition_and_is_noop_on_rust() {
         "fn f() -> &'static str { \"x as u32 and p as *const u8\" }",
     ] {
         assert!(found(&only, clean, blaze_scope).is_empty(), "false positive on {clean}");
+    }
+}
+
+#[test]
+fn edition_expectations_end_at_the_annotated_construct() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UnwrapExpectInProd;
+    let only = RuleSet::only(&[rule]);
+    for text in [
+        "#[expect(blaze::unwrap_expect_in_prod)] #[blaze::reflect] pub comptime fn a() -> type { r |> unwrap() }
+         fn b() { s.expect(msg) }",
+        "fn f() { #[expect(blaze::unwrap_expect_in_prod)] comptime { r |> unwrap() } s.expect(msg) }",
+        "fn f() { #[expect(blaze::unwrap_expect_in_prod)] r.match { A => { r |> unwrap() } } s.expect(msg) }",
+    ] {
+        assert_eq!(found(&only, text, scope), [(rule.name(), "expect")], "{text}");
+    }
+    let macros = RuleSet::only(&[Rule::NoMacrosInBlazeEdition]);
+    let text = "#[expect(blaze::no_macros_in_blaze_edition)] macro a() {} macro b() {}";
+    assert_eq!(found(&macros, text, scope), [("no-macros-in-blaze-edition", "macro b")]);
+}
+
+#[test]
+fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
+    let safety = [
+        (Rule::BlazeEditionAsCast, Template::BlazeEditionAsCast, 106, "blaze_edition_as_cast"),
+        (Rule::UnwrapExpectInProd, Template::UnwrapExpectInProd, 131, "unwrap_expect_in_prod"),
+        (Rule::UncheckedIndexInProd, Template::UncheckedIndexInProd, 132, "unchecked_index_in_prod"),
+        (Rule::ForbidUnsafeByDefault, Template::ForbidUnsafeByDefault, 133, "forbid_unsafe_by_default"),
+        (Rule::NoMacrosInBlazeEdition, Template::NoMacrosInBlazeEdition, 134, "no_macros_in_blaze_edition"),
+        (Rule::UnusedNonUnitReturn, Template::UnusedNonUnitReturn, 137, "unused_non_unit_return"),
+        (Rule::LegacyVecInBlazeEdition, Template::LegacyVecInBlazeEdition, 138, "legacy_vec_in_blaze_edition"),
+        (Rule::GlobImport, Template::GlobImport, 139, "glob_import"),
+        (Rule::LegacyEffectAttr, Template::LegacyEffectAttr, 140, "legacy_effect_attr"),
+        (Rule::ReversedSyntaxSugar, Template::ReversedSyntaxSugar, 141, "reversed_syntax_sugar"),
+        (Rule::AmbiguousPositionalArgs, Template::AmbiguousPositionalArgs, 142, "ambiguous_positional_args"),
+        (Rule::UncheckedIntArith, Template::UncheckedIntArith, 143, "unchecked_int_arith"),
+        (Rule::LegacyContainerWrapper, Template::LegacyContainerWrapper, 144, "legacy_container_wrapper"),
+        (Rule::AsyncAwaitInEdition, Template::AsyncAwaitInEdition, 145, "async_await_in_edition"),
+        (Rule::LegacyProofSyntax, Template::LegacyProofSyntax, 146, "legacy_proof_syntax"),
+        (Rule::AdHocConstOrSafePrefix, Template::AdHocConstOrSafePrefix, 147, "ad_hoc_const_or_safe_prefix"),
+    ];
+    for (rule, template, id, short) in safety {
+        if id >= 131 {
+            let expected = if id >= 145 {
+                1
+            } else if matches!(rule, Rule::LegacyContainerWrapper | Rule::AmbiguousPositionalArgs) {
+                8
+            } else if rule == Rule::UncheckedIntArith {
+                7
+            } else if rule == Rule::LegacyEffectAttr {
+                4
+            } else if rule == Rule::UnwrapExpectInProd {
+                3
+            } else {
+                2
+            };
+            assert_eq!(rule.version(), expected, "{short}");
+        }
+        assert_eq!(rule.id(), id);
+        assert_eq!(template.id(), crate::TEMPLATE_BASE + id);
+        assert_eq!(template.rule(), rule);
+        assert_eq!(rule.lint(), Some(short));
+        if id >= 139 {
+            assert_eq!(template.kind(), rule.name());
+            assert_eq!(Rule::from_lint(short), Some(rule));
+            assert_eq!(rule.exempt(), if rule == Rule::UncheckedIntArith { TestBits::ANY } else { TestBits::NONE });
+            assert!(RuleSet::SAFETY_MASK.contains(rule));
+            assert!(RuleSet::DEFAULT_DENY_MASK.contains(rule));
+            assert!(RuleSet::BLAZE_EDITION_ONLY_MASK.contains(rule));
+            let attr = fixture_text(format_args!("#![allow(blaze::{short})]"));
+            let child = RootMarks::read(&attr).with_blaze_edition(true).inherited().under(RootMarks::NONE);
+            assert!(!child.rules(Step::Strict.rules()).runs(rule));
+            assert_eq!(child.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+        assert!(!rule.typed());
+        for step in [Step::Edition, Step::Strict] {
+            assert!(step.rules().runs(rule));
+            assert_eq!(step.levels().of(rule), Level::Error);
+        }
+        for written in ["2015", "2018", "2021", "2024"] {
+            let Ok(package) = edition::PackageEdition::of_manifest(written) else { panic!("unknown edition {written}") };
+            let marks = RootMarks::NONE.with_blaze_edition(package.is_blaze());
+            assert!(!marks.rules(Step::Strict.rules()).runs(rule));
+            assert_eq!(marks.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+    }
+    for edition in edition::BlazeEdition::ALL {
+        let marks = RootMarks::read(edition.crate_attr());
+        let base = Step::Rust;
+        for rule in [
+            Rule::BlazeEditionAsCast, Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd,
+            Rule::ForbidUnsafeByDefault, Rule::PreferExpectOverAllow, Rule::WildcardEnumMatch,
+            Rule::NoMacrosInBlazeEdition, Rule::LossyMapErr, Rule::IgnoredFallibleResult, Rule::UnusedNonUnitReturn,
+            Rule::LegacyVecInBlazeEdition, Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
+            Rule::AmbiguousPositionalArgs, Rule::UncheckedIntArith, Rule::LegacyContainerWrapper,
+            Rule::AsyncAwaitInEdition, Rule::LegacyProofSyntax, Rule::AdHocConstOrSafePrefix,
+        ] {
+            assert_eq!(marks.rules(base.rules()).runs(rule), !rule.typed());
+            assert_eq!(marks.levels(base.levels()).of(rule), Level::Error);
+            let Some(name) = rule.lint() else { panic!("missing registered lint") };
+            let attr = fixture_text(format_args!(r#"#![expect(blaze::{name}, reason = "generated")]"#));
+            let local = marks.inherited().under(RootMarks::read(&attr));
+            assert_eq!(local.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+    }
+}
+
+#[test]
+fn edition_syntax_allows_stop_at_siblings_and_survive_crate_inheritance() {
+    for (rule, bit, item, sibling) in [
+        (Rule::AsyncAwaitInEdition, 11, "async fn f() { work().await; }", "async fn g() {}"),
+        (Rule::LegacyProofSyntax, 12, "pub spec fn f() {}", "spec fn g() {}"),
+        (Rule::AdHocConstOrSafePrefix, 13, "pub const fn const_new() {}", "struct SafeUrl;"),
+    ] {
+        let only = RuleSet::only(&[rule]);
+        let Some(name) = rule.lint() else { panic!("unregistered rule") };
+        let text = fixture_text(format_args!("#[allow(blaze::{name})] {item} {sibling}"));
+        let blaze = FILE.in_blaze_edition();
+        for scope in [blaze, Scope { test: TestBits::CFG, ..blaze }] {
+            assert!(!found(&only, item, scope).is_empty(), "{item}");
+            let remaining = found(&only, &text, scope);
+            assert_eq!(remaining.len(), 1, "{text}");
+            assert_eq!(remaining.first(), found(&only, sibling, scope).first(), "{text}");
+        }
+        let inherited = crate::rules::inherited_safety(rule.bit());
+        assert_eq!(inherited, FileMarks(1u32 << bit));
+        assert!(found(&only, item, blaze.with_marks(inherited)).is_empty(), "{item}");
+        let attr = fixture_text(format_args!("#![allow(blaze::{name})]"));
+        let root = RootMarks::read(&attr).with_blaze_edition(true);
+        for marks in [root, root.inherited().under(RootMarks::NONE)] {
+            assert!(!marks.rules(only).runs(rule));
+            assert_eq!(marks.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+        for written in ["2018", "2021", "2024"] {
+            let Ok(package) = edition::PackageEdition::of_manifest(written) else { panic!("unknown edition {written}") };
+            let rust = RootMarks::NONE.with_blaze_edition(package.is_blaze()).scope(FILE);
+            assert!(found(&only, item, rust).is_empty(), "{written} {item}");
+            assert!(found(&only, sibling, rust).is_empty(), "{written} {sibling}");
+        }
+    }
+}
+
+#[test]
+fn blaze_tests_exempt_unchecked_indexing_but_deny_panicking_extraction() {
+    let scope = FILE.in_blaze_edition();
+    let unwrap = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    let index = RuleSet::only(&[Rule::UncheckedIndexInProd]);
+    for call in ["x.unwrap()", "x.expect(msg)", "x.unwrap_err()", "x.expect_err(msg)"] {
+        let text = fixture_text(format_args!("fn f() {{ {call}; }}"));
+        assert_eq!(found(&unwrap, &text, scope).len(), 1, "{call}");
+        let test = Scope::file(TestBits::ATTR, false, false).in_blaze_edition();
+        assert_eq!(found(&unwrap, &text, test).len(), 1, "{call}");
+        assert!(found(&unwrap, &text, FILE).is_empty());
+    }
+    assert!(found(&unwrap, "fn f() { unwrap(); x.unwrap_or(0); x.expect_ok(); let f = x.expect; }", scope).is_empty());
+    for access in ["s[i]", "s[a..b]", "s[0]"] {
+        let text = fixture_text(format_args!("fn f(s: &[u8]) {{ let x = {access}; }}"));
+        assert_eq!(found(&index, &text, scope).len(), 1, "{access}");
+        assert!(found(&index, &text, FILE).is_empty());
+    }
+    let both = unwrap.with(Rule::UncheckedIndexInProd);
+    let body = "fn f() { let x = s[i].unwrap(); }";
+    assert_eq!(found(&both, body, scope).len(), 2);
+    // In `blaze-2026.11`+, `UnwrapExpectInProd` denies unwrap/expect everywhere (including tests),
+    // while `UncheckedIndexInProd` still exempts test files/attributes/modules.
+    assert_eq!(
+        found(&both, body, Scope::file(TestBits::CFG, false, false).in_blaze_edition()),
+        [("unwrap-expect-in-prod", "unwrap")],
+    );
+    assert!(found(&index, body, Scope::file(TestBits::CFG, false, false).in_blaze_edition()).is_empty());
+    assert!(found(&unwrap, body, Scope::file(TestBits::CFG, false, false)).is_empty());
+    for attr in ["#[test]", "#[blaze::test]", "#[cfg(test)]"] {
+        let text = fixture_text(format_args!("{attr} {body}"));
+        assert_eq!(found(&both, &text, scope), [("unwrap-expect-in-prod", "unwrap")], "{attr}");
+        assert!(found(&index, &text, scope).is_empty(), "{attr}");
+        assert!(found(&unwrap, &text, FILE).is_empty(), "{attr}");
+    }
+    let module = fixture_text(format_args!("#[cfg(test)] mod tests {{ {body} }} {body}"));
+    assert_eq!(found(&both, &module, scope).len(), 3);
+    assert_eq!(found(&index, &module, scope).len(), 1);
+    assert_eq!(found(&unwrap, &module, scope).len(), 2);
+    let try_from_test = "#[cfg(test)] mod tests { #[test] fn idx(i: usize) { let _ = u32::try_from(i).unwrap(); } }";
+    assert_eq!(found(&unwrap, try_from_test, scope), [("unwrap-expect-in-prod", "unwrap")]);
+    assert!(found(&unwrap, try_from_test, FILE).is_empty());
+}
+
+#[test]
+fn safety_defaults_replace_overlapping_legacy_diagnostics_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "fn f() { x.unwrap(); y.expect(msg); let z = s[i] as u8; }";
+    for scope in [FILE, FILE.in_blaze_edition()] {
+        let mut out = Findings::new_in(alloc);
+        let Ok(_) = lint(&RuleSet::ALL, &Unit { text, holes: &[], scope }, alloc, &mut out) else { panic!("lint fixture failed") };
+        for (template, rust, blaze) in [
+            (Template::StopUnwrap, 1, 0),
+            (Template::StopExpect, 1, 0),
+            (Template::StopIndex, 1, 0),
+            (Template::CastToInt, 1, 0),
+            (Template::UnwrapExpectInProd, 0, 2),
+            (Template::UncheckedIndexInProd, 0, 1),
+            (Template::BlazeEditionAsCast, 0, 1),
+        ] {
+            let count = out.list.iter().filter(|f| f.template == template).count();
+            assert_eq!(count, if scope.blaze_edition { blaze } else { rust }, "{template:?}");
+        }
+    }
+}
+
+#[test]
+fn unsafe_opt_ins_are_scoped_and_allow_unsafe_is_a_distinct_attribute() {
+    let rule = Rule::ForbidUnsafeByDefault;
+    let only = RuleSet::only(&[rule]);
+    let scope = FILE.in_blaze_edition();
+    for text in ["fn f() { unsafe {} }", "unsafe fn f() {}", "unsafe trait T {}", "unsafe impl T for S {}"] {
+        assert_eq!(found(&only, text, scope).len(), 1, "{text}");
+        assert!(found(&only, text, FILE).is_empty());
+    }
+    assert!(found(&only, "fn f() { let s = \"unsafe {}\"; /* unsafe fn */ }", scope).is_empty());
+    assert!(found(&only, "type Callback = unsafe fn(u32);", scope).is_empty());
+    for opt_in in [
+        "allow_unsafe", "allow(unsafe_code)", "allow(blaze::forbid_unsafe_by_default)",
+        r#"expect(blaze::forbid_unsafe_by_default, reason = "audited")"#,
+    ] {
+        let root = fixture_text(format_args!("#![{opt_in}]"));
+        let marks = RootMarks::read(&root).with_blaze_edition(true);
+        assert_eq!(marks.levels(Step::Strict.levels()).of(rule), Level::Off, "{opt_in}");
+        let local = fixture_text(format_args!("#[{opt_in}] unsafe fn a() {{}} unsafe fn b() {{}}"));
+        assert_eq!(found(&only, &local, scope).len(), 1, "{opt_in}");
+    }
+    let attr = RuleSet::only(&[Rule::PreferExpectOverAllow]);
+    for text in ["#![allow(unsafe_code)]", "#[allow(dead_code)] fn f() {}"] {
+        assert_eq!(found(&attr, text, scope).len(), 1);
+    }
+    for text in ["#![allow_unsafe]", r#"#[expect(dead_code, reason = "generated")] fn f() {}"#] {
+        assert!(found(&attr, text, scope).is_empty());
+    }
+}
+
+#[test]
+fn edition_fixes_compose_across_signatures_and_calls() {
+    let text = "use bstd::prelude::*;\n#[blaze::expect(io)] fn f(src: ABox<T>, dst: ABox<T>) { f(a, b); f\"ok\"; }\n\
+        fn next(len: usize) -> Option<usize> { Some(len + 1) }";
+    let expected = "use bstd::prelude::*;\nfn f(src: bstd::cap::Box<T>, dst: bstd::cap::Box<T>) / { io } { f(src: a, dst: b); f\"ok\"; }\n\
+        fn next(len: usize) -> Option<usize> { Some(len + 1) }";
+    let rules = RuleSet::only(&[
+        Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs, Rule::UncheckedIntArith, Rule::LegacyContainerWrapper,
+    ]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let unit = Unit { text, holes: &[], scope: FILE.in_blaze_edition() };
+    let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("combined lint failed") };
+    let Ok(fixed) = apply_all(text, &out, alloc) else { panic!("overlapping fixes") };
+    assert_eq!(fixed.as_str(), expected);
+    let remaining = found(&rules, fixed.as_str(), unit.scope);
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.contains(&(Rule::GlobImport.name(), "bstd::prelude::*")));
+    assert!(remaining.contains(&(Rule::ReversedSyntaxSugar.name(), "f\"ok\"")));
+    assert!(remaining.contains(&(Rule::UncheckedIntArith.name(), "len + 1")));
+    with alloc = alloc { fixed.free(); }
+}
+
+#[test]
+fn qualified_macro_arguments_follow_the_entire_path() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::AmbiguousPositionalArgs;
+    let calls = RuleSet::only(&[rule]);
+    let text = "fn f(offset: u8, len: u8) {} fn g() { crate::vec![f(1, 2)] }";
+    assert_eq!(found(&calls, text, scope), [(rule.name(), "1"), (rule.name(), "2")]);
+    let shadowed = fixture_text(format_args!("macro vec() {{}} {text}"));
+    assert!(found(&calls, &shadowed, scope).is_empty());
+
+    let safety = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for path in [
+        "core::assert_eq", "core::assert_ne", "std::assert_eq", "std::assert_ne",
+        "bstd::test::assert_eq", "bstd::test::assert_ne", "::blaze_std::test::assert_eq",
+    ] {
+        let text = fixture_text(format_args!(
+            "macro assert_eq() {{}} macro assert_ne() {{}} fn g() {{ {path}!(x.unwrap (), y); }}"
+        ));
+        assert_eq!(found(&safety, &text, scope), [("unwrap-expect-in-prod", "unwrap")], "{path}");
+    }
+    for text in [
+        "fn g() { core::assert!(x.unwrap ()); }",
+        "fn g() { core::r#assert!(x.unwrap ()); }",
+        "fn g() { std::assert!(x.unwrap ()); }",
+        "fn g() { alloc::vec![x.unwrap ()]; }",
+        "fn g() { std::vec![x.unwrap ()]; }",
+    ] {
+        assert_eq!(found(&safety, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
+    for path in ["external::assert", "external::test::assert_eq", "crate::bstd::test::assert_ne", "bstd::test::vec"] {
+        let text = fixture_text(format_args!("fn g() {{ {path}!(x.unwrap ()); }}"));
+        assert!(found(&safety, &text, scope).is_empty(), "{path}");
+    }
+    let migrations = RuleSet::only(&[
+        Rule::AsyncAwaitInEdition, Rule::LegacyProofSyntax, Rule::AdHocConstOrSafePrefix,
+    ]);
+    let quoted = "external::assert! { async fn f() { x.await } spec fn g() {} struct SafeUrl; }";
+    assert!(found(&migrations, quoted, scope).is_empty());
+}
+
+#[test]
+fn canonical_library_imports_preserve_evaluated_macro_arguments() {
+    let scope = FILE.in_blaze_edition();
+    let rules = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for text in [
+        "use ::core as core; fn f(x: Option<bool>) { core::assert!(x.unwrap ()); }",
+        "use core; fn f() { core::assert!(x.unwrap ()); }",
+        "use ::std as std; fn f() { std::assert!(x.unwrap ()); }",
+        "use ::alloc as alloc; fn f() { alloc::vec![x.unwrap ()]; }",
+        "use ::bstd as bstd; fn f() { bstd::test::assert_eq!(x.unwrap (), y); }",
+        "use ::blaze_std as blaze_std; fn f() { blaze_std::vec![x.unwrap ()]; }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
+    for text in [
+        "use other::core; fn f() { core::assert!(x.unwrap ()); }",
+        "use other as core; fn f() { core::assert!(x.unwrap ()); }",
+        "use ::other::core as core; fn f() { core::assert!(x.unwrap ()); }",
+        "struct core; fn f() { core::assert!(x.unwrap ()); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn grouped_imports_resolve_self_and_aliases_against_their_prefix() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for import in [
+        "use ::core::{self};",
+        "use core::{self, fmt};",
+        "use ::core::{self as core};",
+        "use ::core::{self, fmt};",
+        "use {core::{fmt::{Debug, Display}, self}, other};",
+        "use ::core::{self as std};",
+    ] {
+        let text = fixture_text(format_args!("{import} fn f() {{ core::assert!(xs[i]); }}"));
+        assert_eq!(found(&rules, &text, scope), [(rule.name(), "[i]")], "{import}");
+    }
+    for text in [
+        "use other::core::{self}; fn f() { core::assert!(xs[i]); }",
+        "use other::{core}; fn f() { core::assert!(xs[i]); }",
+        "use other::{core::{self, fmt}}; fn f() { core::assert!(xs[i]); }",
+        "use ::core::{self as std}; fn f() { std::assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn imported_macro_names_are_scoped_to_their_module() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "use other::assert; fn f() { r#assert!(xs[i]); }",
+        "fn f() { assert!(xs[i]); } use other::{nested::{check as r#assert}};",
+        "use other::assert::{self}; fn f() { assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "use ::core::assert; fn f() { r#assert!(xs[i]); }",
+        "use std::{assert}; fn f() { assert!(xs[i]); }",
+        "use other::assert; mod m { fn f() { assert!(xs[i]); } }",
+        "mod m { use other::assert; } fn f() { assert!(xs[i]); }",
+        "use other::assert; fn f() { ::core::assert!(xs[i]); }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn imported_macros_require_an_evaluated_leaf_and_visible_library_root() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "use core::stringify as assert; fn f() { assert!(xs[i]); }",
+        "use ::core::{stringify as r#assert}; fn f() { r#assert!(xs[i]); }",
+        "use other::foo as assert; fn f() { assert!(xs[i]); }",
+        "mod core {} use core::assert; fn f() { assert!(xs[i]); }",
+        "use core::assert; mod core {} fn f() { assert!(xs[i]); }",
+        "fn f() { use core::assert; assert!(xs[i]); } mod core {}",
+        "extern crate other as core; use ::core::assert; fn f() { assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "use core::assert; fn f() { assert!(xs[i]); }",
+        "mod core {} use ::core::assert as assert; fn f() { assert!(xs[i]); }",
+        "mod core {} mod m { use core::{assert}; fn f() { assert!(xs[i]); } }",
+        "use std::vec; fn f() { vec![xs[i]]; }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn import_depth_cap_skips_only_the_excess_group() {
+    let mut src = fixture_text(format_args!("use other::"));
+    for _ in 0..128 {
+        assert_eq!(src.write_str("{"), Ok(()));
+    }
+    assert_eq!(src.write_str("{assert}, vec"), Ok(()));
+    for _ in 0..128 {
+        assert_eq!(src.write_str("}"), Ok(()));
+    }
+    assert_eq!(src.write_str("; fn f() { assert!(xs[i]); vec![xs[j]]; }"), Ok(()));
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    assert_eq!(found(&rules, &src, FILE.in_blaze_edition()), [(rule.name(), "[i]")]);
+}
+
+#[test]
+fn nested_imports_restore_the_outer_macro_prefix() {
+    let mut src = fixture_text(format_args!("use other::{{"));
+    for _ in 0..65 {
+        assert_eq!(src.write_str("{"), Ok(()));
+    }
+    assert_eq!(src.write_str("assert"), Ok(()));
+    for _ in 0..65 {
+        assert_eq!(src.write_str("}"), Ok(()));
+    }
+    assert_eq!(src.write_str(", vec}; fn f() { assert!(xs[i]); vec![xs[j]]; core::assert!(xs[k]); }"), Ok(()));
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    assert_eq!(found(&rules, &src, FILE.in_blaze_edition()), [(rule.name(), "[k]")]);
+}
+
+#[test]
+fn extern_crate_aliases_shadow_library_roots() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "extern crate other as core; fn f() { core::assert!(xs[i]); }",
+        "extern crate other as core; fn f() { ::core::assert!(xs[i]); }",
+        "extern crate other as core; mod m { fn f() { core::assert!(xs[i]); } }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "extern crate core; fn f() { core::assert!(xs[i]); }",
+        "extern crate core as core; fn f() { core::assert!(xs[i]); }",
+        "mod m { extern crate other as core; fn f() { ::core::assert!(xs[i]); } }",
+        "mod m { extern crate other as core; fn f() { core::assert!(xs[j]); } }
+         fn g() { core::assert!(xs[i]); }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn library_macro_roots_respect_module_and_import_scope() {
+    let scope = FILE.in_blaze_edition();
+    let rules = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for text in [
+        "extern crate other as bstd; mod m { fn f() { ::bstd::vec![x.unwrap ()]; } }",
+        "mod core { macro assert() {} } fn f() { core::assert!(x.unwrap ()); }",
+        "fn f() { std::r#assert!(x.unwrap ()); } mod r#std {}",
+        "use crate::other::alloc; fn f() { alloc::vec![x.unwrap ()]; }",
+        "use crate::other::{bstd, foo}; fn f() { bstd::test::assert_eq!(x.unwrap (), y); }",
+        "use crate::other::blaze_std::{self}; fn f() { blaze_std::vec![x.unwrap ()]; }",
+        "macro r#assert() {} fn f() { assert!(x.unwrap ()); r#assert!(x.unwrap ()); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "mod core { macro assert() {} } fn f() { ::core::assert!(x.unwrap ()); }",
+        "use crate::other::bstd; fn f() { ::bstd::vec![x.unwrap ()]; }",
+        "mod core {} mod child { fn f() { core::assert!(x.unwrap ()); } }",
+        "fn f() { { use crate::core; core::assert!(x.unwrap ()); } core::assert!(x.unwrap ()); }",
+        "use core::fmt; fn f() { core::assert!(x.unwrap ()); }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
+}
+
+#[test]
+fn local_matchers_respect_scope_and_library_roots() {
+    let scope = FILE.in_blaze_edition();
+    let rules = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for text in [
+        "macro_rules ! vec { () => {} } fn f(x: Option<u8>) { std::vec![x.unwrap ()]; }",
+        "macro_rules ! vec { () => {} } fn f(x: Option<u8>) { alloc::vec![x.unwrap ()]; }",
+        "macro_rules ! vec { () => {} } fn f() { ::bstd::vec![x.unwrap ()]; }",
+        "macro_rules ! vec { () => {} } fn f() { blaze_std::vec![x.unwrap ()]; }",
+        "macro_rules ! assert { () => {} } fn f(x: Option<bool>) { core::assert!(x.unwrap ()); }",
+        "fn f() { vec! { macro_rules ! assert { () => {} } } assert!(x.unwrap ()); }",
+        "fn f() { vec! { macro_rules ! assert { () => {} } assert!(x.unwrap ()); } }",
+        "fn f() { vec![macro_rules ! assert { () => {} }]; assert!(x.unwrap ()); }",
+        "fn f() { vec!(macro assert() {}); assert!(x.unwrap ()); }",
+        "mod other { macro_rules ! vec { () => {} } } fn f(x: Option<u8>) { vec![x.unwrap ()]; }",
+        "fn a() { macro_rules ! vec { ($e:expr) => {} } } fn b() { vec![x.unwrap ()]; }",
+        "fn a() { macro vec($e:expr) {} } fn b() { vec![x.unwrap ()]; }",
+        "fn a() { vec![x.unwrap ()]; macro_rules ! vec { ($e:expr) => {} } }",
+        "fn a() { { macro vec($e:expr) {} vec![x.unwrap ()]; } vec![x.unwrap ()]; }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
+    for text in [
+        "macro_rules ! vec { ($e:expr) => {} } fn f(x: Option<u8>) { vec![x.unwrap ()]; }",
+        "macro_rules ! vec { () => {} } fn f() { self::vec![x.unwrap ()]; }",
+        "macro_rules ! vec { () => {} } mod child { fn f() { super::vec![x.unwrap ()]; } }",
+        "macro_rules ! vec { () => {} } fn f() { crate::std::vec![x.unwrap ()]; }",
+        "fn a() { macro_rules ! vec { ($e:expr) => {} } vec![x.unwrap ()]; }",
+        "macro_rules ! vec { ($e:expr) => {} } mod child { fn f() { vec![x.unwrap ()]; } }",
+        "#[macro_use] mod defs { macro_rules ! vec { ($e:expr) => {} } }
+         mod child { fn f() { vec![x.unwrap ()]; } }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    let effects = RuleSet::only(&[Rule::LegacyEffectAttr]);
+    for text in [
+        "macro_rules ! vec { () => {} } fn f() { crate::vec![#[blaze::pure] fn g() {}]; }",
+        "mod m { #[macro_export] macro_rules ! vec { ($($t:tt)*) => {}; } }
+         fn f() { crate::vec![#[blaze::pure] fn g() {}]; }",
+    ] {
+        assert!(found(&effects, text, scope).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn effect_rows_before_contracts_and_capabilities_preserve_parameter_scope() {
+    let scope = FILE.in_blaze_edition();
+    let rules = RuleSet::only(&[Rule::AmbiguousPositionalArgs]);
+    for header in ["/ { io } requires(true)", "! { io } ensures(true)", "/ { io } using { alloc }"] {
+        // Only the call outside f resolves to the named declaration of g.
+        let text = fixture_text(format_args!(
+            "fn g(offset: u8, len: u8) {{}} fn f(g: fn(u8, u8)) {header} {{ g(1, 2); }} fn h() {{ g(3, 4); }}"
+        ));
+        let kind = Rule::AmbiguousPositionalArgs.name();
+        assert_eq!(found(&rules, &text, scope), [(kind, "3"), (kind, "4")], "{header}");
+    }
+}
+
+#[test]
+fn generic_effect_row_fix_preserves_arithmetic_diagnostics() {
+    let text = "fn f(len: usize) -> Option<usize> ! { io } { Some(len + 1) }\n\
+        fn stop(len: usize) -> ! { consume(len + 1); loop {} }";
+    let expected = "fn f(len: usize) -> Option<usize> / { io } { Some(len + 1) }\n\
+        fn stop(len: usize) -> ! { consume(len + 1); loop {} }";
+    let rules = RuleSet::only(&[Rule::LegacyEffectAttr, Rule::UncheckedIntArith]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let unit = Unit { text, holes: &[], scope: FILE.in_blaze_edition() };
+    let Ok(_) = lint(&rules, &unit, alloc, &mut out) else { panic!("combined lint failed") };
+    let Ok(fixed) = apply_all(text, &out, alloc) else { panic!("overlapping fixes") };
+    assert_eq!(fixed.as_str(), expected);
+    assert_eq!(found(&rules, fixed.as_str(), unit.scope), [(Rule::UncheckedIntArith.name(), "len + 1"); 2]);
+    with alloc = alloc { fixed.free(); }
+}
+
+#[test]
+fn inherited_suppressions_cover_unit_local_syntax() {
+    // These checks require syntax or a signature that the item splitter may not retain.
+    let scope = FILE.in_blaze_edition();
+    for (rule, text) in [
+        (Rule::ReversedSyntaxSugar, "fn f() { return .Ready; }"),
+        (Rule::AmbiguousPositionalArgs, "fn f(offset: u32, len: u32) {} fn g() { f(1, 2); }"),
+    ] {
+        let rules = RuleSet::only(&[rule]);
+        assert!(!found(&rules, text, scope).is_empty());
+        let inherited = crate::rules::inherited_safety(rule.bit());
+        assert!(found(&rules, text, scope.with_marks(inherited)).is_empty());
+    }
+}
+
+#[test]
+fn safety_findings_and_suppressions_survive_item_partitioning() {
+    let scope = FILE.in_blaze_edition();
+    let alloc = blaze_own::testing::heap().alloc();
+    for (template, child) in [
+        (Template::BlazeEditionAsCast, "fn f() { let x = n as u8; }"),
+        (Template::UnwrapExpectInProd, "fn f() { x.unwrap_err(); }"),
+        (Template::UncheckedIndexInProd, "fn f() { let x = s[i]; }"),
+        (Template::ForbidUnsafeByDefault, "unsafe fn f() {}"),
+        (Template::NoMacrosInBlazeEdition, "#[proc_macro] pub fn f() {}"),
+        (Template::LossyMapErr, "fn f() { x.map_err(|_: E| Other) }"),
+        (Template::IgnoredFallibleResult, "fn f() { let _ = file.flush(); }"),
+        (Template::UnusedNonUnitReturn, "fn f() { core::option::Option::Some(42); }"),
+        (Template::LegacyVecInBlazeEdition, "struct Rows { values: FrameVec<u8> }"),
+        (Template::GlobImport, "use super::*;"),
+        (Template::GlobImport, "use bstd::prelude::*;"),
+        (Template::LegacyEffectAttr, "#[blaze::pure] fn f() {}"),
+        (Template::UncheckedIntArith, "fn f(len: usize) -> usize { len + 1 }"),
+        (Template::LegacyContainerWrapper, "struct Rows { values: CapVec<u8> }"),
+        (Template::AsyncAwaitInEdition, "async fn f() {}"),
+        (Template::LegacyProofSyntax, "spec fn f() {}"),
+        (Template::AdHocConstOrSafePrefix, "struct SafeUrl;"),
+        (Template::PreferExpectOverAllow, "#[allow(dead_code)] fn f() {}"),
+    ] {
+        let text = fixture_text(format_args!("mod m {{ {child} }}"));
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text: &text, holes: &[], scope };
+        let Ok(_) = lint(&RuleSet::only(&[template.rule()]), &unit, alloc, &mut out) else { panic!("lint fixture failed") };
+        assert_eq!(out.list.len(), 1, "{child}");
+        let range = out.list[0].range;
+        with alloc = alloc {
+            assert_partitioned_findings(&text, scope, template, &[(template, range.start, range.end)]);
+            let Some(name) = template.rule().lint() else { panic!("unregistered rule") };
+            let suppressed = fixture_text(format_args!(r#"#[expect(blaze::{name}, reason = "generated")] {text}"#));
+            assert_partitioned_findings(&suppressed, scope, template, &[]);
+        }
+    }
+}
+
+#[test]
+fn legacy_vec_matches_exact_names_only_outside_blaze_own() {
+    let rule = Rule::LegacyVecInBlazeEdition;
+    let only = RuleSet::only(&[rule]);
+    let blaze = FILE.in_blaze_edition();
+    let own = blaze.with_file_facts(OwnHeads::NONE, statics_of_path("crates/blaze-own/src/lib.rs"));
+    for name in [
+        "UnmanagedVec", "UnmanagedVecIdx", "FrameVec", "FrameVecIdx", "RegionVec", "AVec", "BVec",
+        "FrameDeque", "FrameLists", "FrameBuckets", "UnmanagedBuckets", "UnmanagedBitCol",
+        "FrameBitCol", "FrameBytes", "FrameTexts", "FrameSoa", "FrameBox",
+    ] {
+        let text = fixture_text(format_args!("use legacy::{name};"));
+        assert_eq!(found(&only, &text, blaze), [(rule.name(), name)]);
+        assert!(found(&only, &text, FILE).is_empty(), "{name}");
+        assert!(found(&only, &text, own).is_empty(), "{name}");
+    }
+    let implementation = "struct FrameVec; impl FrameVec { fn new() -> FrameVec { FrameVec } }";
+    assert!(found(&only, implementation, own).is_empty());
+    assert_eq!(found(&only, implementation, blaze).len(), 3);
+    for text in [
+        "struct AVec; enum BVec {} type FrameVec = Vec<u8>; trait FrameBox {} fn FrameBytes() {} mod FrameSoa {}",
+        "fn f(x: T) { x.FrameVec; x.UnmanagedVec(); }",
+        "use cap::{Vec, BrandedVec}; type List = cap::Vec<u8>; use api::{FrameVector, UnmanagedSlice};",
+        r#"#[attr(FrameVec)] fn f() { /* AVec */ let s = "FrameBox"; } // UnmanagedVec"#,
+    ] {
+        assert!(found(&only, text, blaze).is_empty(), "{text}");
+    }
+    for level in ["allow", "expect"] {
+        let text = fixture_text(format_args!(
+            "#[{level}(blaze::legacy_vec_in_blaze_edition)] fn a(x: AVec<u8>) {{}} fn b(x: BVec<u8>) {{}}"
+        ));
+        assert_eq!(found(&only, &text, blaze), [(rule.name(), "BVec")]);
+    }
+    let both = only.with(Rule::DuplicateContainer);
+    let import = "use legacy::FrameVec;";
+    let duplicate = [(Rule::DuplicateContainer.name(), "FrameVec")];
+    assert_eq!(found(&both, import, blaze), [(rule.name(), "FrameVec")]);
+    assert_eq!(found(&both, import, FILE), duplicate);
+    assert_eq!(found(&RuleSet::only(&[Rule::DuplicateContainer]), import, FILE), duplicate);
+    for level in ["allow", "expect"] {
+        let root = fixture_text(format_args!(
+            "#![{level}(blaze::legacy_vec_in_blaze_edition)]\n#![deny(blaze::duplicate_container)]"
+        ));
+        let child = RootMarks::read(&root).with_blaze_edition(true).inherited().under(RootMarks::NONE);
+        assert_eq!(found(&child.rules(Step::Rust.rules()), import, child.scope(FILE)), duplicate);
+    }
+}
+
+#[test]
+fn macro_policy_tracks_the_package_macro_default() {
+    let rule = Rule::NoMacrosInBlazeEdition;
+    for written in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
+        let Ok(package) = edition::PackageEdition::of_manifest(written) else { panic!("unknown edition {written}") };
+        let marks = RootMarks::NONE.with_blaze_edition(package.is_blaze());
+        let rules = marks.rules(Step::Rust.rules());
+        assert_eq!(rules.macro_policy(package.is_blaze()), package.denies_macros(), "{written}");
+        assert_eq!(marks.levels(Step::Rust.levels()).of(rule) == Level::Error, package.denies_macros(), "{written}");
+    }
+    assert_eq!(RuleSet::only(&[rule]).macro_policy(true), edition::BlazeEdition::LATEST.denies_macros());
+    assert!(!RuleSet::only(&[]).macro_policy(true));
+}
+
+#[test]
+fn macro_policy_owns_definitions_once_and_leaves_imports_to_the_gate() {
+    let blaze = FILE.in_blaze_edition();
+    let policy = Rule::NoMacrosInBlazeEdition;
+    let only = RuleSet::only(&[policy]);
+    let combined = only.with(Rule::BlazeEditionMacroRules).with(Rule::BlazeEditionProcMacro)
+        .with(Rule::ProcMacroDef).with(Rule::ProcMacroFnLike);
+    let root = RootMarks::read("#![allow(blaze::no_macros_in_blaze_edition)]").with_blaze_edition(true);
+    assert_eq!(root.levels(Step::Strict.levels()).of(policy), Level::Off);
+    for text in [
+        "macro_rules! m { () => {} }",
+        "#[proc_macro] pub fn m() {}",
+        "#[proc_macro_attribute] pub fn m() {}",
+        "#[proc_macro_derive(M)] pub fn m() {}",
+        "#[cfg_attr(feature = \"a\", proc_macro)] pub fn m() {}",
+    ] {
+        assert!(found(&only, text, FILE).is_empty());
+        let hits = found(&combined, text, blaze);
+        assert_eq!(hits.len(), 1, "{text}");
+        assert_eq!(hits[0].0, policy.name());
+        let allowed = fixture_text(format_args!("#[allow(blaze::no_macros_in_blaze_edition)] {text}"));
+        assert!(found(&only, &allowed, blaze).is_empty(), "{text}");
+        let gate = if text.starts_with('#') { Rule::BlazeEditionProcMacro } else { Rule::BlazeEditionMacroRules };
+        for gated in [found(&combined, &allowed, blaze), found(&root.rules(combined), text, root.scope(FILE))] {
+            assert_eq!(gated.len(), 1, "{text}");
+            assert_eq!(gated[0].0, gate.name(), "{text}");
+        }
+    }
+    let quoted = "quote! { macro_rules! m {} #[proc_macro] fn g() { x.map_err(|_| Oops) } }";
+    assert!(found(&combined, quoted, blaze).is_empty());
+    assert!(found(&RuleSet::only(&Rule::BLAZE_EDITION), quoted, blaze).is_empty());
+    none(Rule::SwallowedErrorCause, &[quoted]);
+    assert!(found(&only, "#[blaze::reflect] struct S; m!();", blaze).is_empty());
+    assert_eq!(found(&combined, "use proc_macro::TokenStream;", blaze).len(), 1);
+    assert_eq!(Rule::ProcMacroFnLike.id(), 115);
+    assert_eq!(Template::ProcMacroFnLike.id(), crate::TEMPLATE_BASE + 115);
+    assert_eq!(Template::ProcMacroFnLike.rule(), Rule::ProcMacroFnLike);
+    let marks = RootMarks::read("#![allow(blaze::lossy_map_err)] #![deny(blaze::proc_macro_fn_like)]");
+    let levels = marks.levels(Step::Strict.levels());
+    assert_eq!(levels.of(Rule::LossyMapErr), Level::Off);
+    assert_eq!(levels.of(Rule::ProcMacroFnLike), Level::Error);
+    assert!(marks.rules(Step::Rust.rules()).runs(Rule::ProcMacroFnLike));
+    assert_eq!(kinds(Rule::ProcMacroFnLike, "#[proc_macro] pub fn m() {}"), ["proc-macro-fn-like"]);
+    none(Rule::ProcMacroFnLike, &["#[proc_macro_derive(M)] pub fn m() {}"]);
+    for (rules, scope, name) in [
+        (only, blaze, "no_macros_in_blaze_edition"),
+        (RuleSet::only(&[Rule::ProcMacroFnLike]), FILE, "proc_macro_fn_like"),
+    ] {
+        for attrs in [
+            fixture_text(format_args!("#[proc_macro] #[allow(blaze::{name})]")),
+            fixture_text(format_args!("#[allow(blaze::{name})] #[proc_macro]")),
+        ] {
+            let text = fixture_text(format_args!("{attrs} pub fn hidden() {{}} #[proc_macro] pub fn visible() {{}}"));
+            assert_eq!(found(&rules, &text, scope).len(), 1, "{text}");
+            let hidden = fixture_text(format_args!("{attrs} pub fn hidden() {{}}"));
+            assert!(found(&rules, &hidden, scope).is_empty(), "{hidden}");
+        }
+    }
+}
+
+#[test]
+fn error_defaults_are_production_only_in_both_package_families() {
+    assert_eq!(Rule::IgnoredFallibleResult.version(), 2);
+    for (rule, id, expr) in [
+        (Rule::LossyMapErr, 135, "r.map_err(|_: E| Other);"),
+        (Rule::IgnoredFallibleResult, 136, "let _ = w.write_all(bytes);"),
+    ] {
+        assert_eq!(rule.id(), id);
+        for step in [Step::Edition, Step::Strict] {
+            assert!(step.rules().runs(rule));
+            assert_eq!(step.levels().of(rule), Level::Error);
+        }
+        let only = RuleSet::only(&[rule]);
+        for scope in [FILE, FILE.in_blaze_edition()] {
+            let body = fixture_text(format_args!("fn f() {{ {expr} }}"));
+            assert_eq!(found(&only, &body, scope).len(), 1);
+            for attr in ["test", "cfg(test)"] {
+                let test = fixture_text(format_args!("#[{attr}] {body}"));
+                assert!(found(&only, &test, scope).is_empty());
+            }
+            let quoted = fixture_text(format_args!("fn f() {{ stringify!({expr}); }}"));
+            assert!(found(&only, &quoted, scope).is_empty());
+        }
+    }
+}
+
+#[test]
+fn unused_returns_require_statement_boundaries_and_known_values() {
+    let only = RuleSet::only(&[Rule::UnusedNonUnitReturn]);
+    let blaze = FILE.in_blaze_edition();
+    let body = "fn f() { 42; true; [1, 2]; core::result::Result::Ok(()); std::fs::write(p, b); }";
+    assert_eq!(found(&only, body, blaze).len(), 5);
+    assert!(found(&only, body, FILE).is_empty());
+    for expr in ["((42))", "(1,)", "(1, 2)", "(a,b)", "(std::fs::read(p))"] {
+        let text = fixture_text(format_args!("fn f() {{ {expr}; }}"));
+        assert_eq!(found(&only, &text, blaze), [("unused-non-unit-return", expr)], "{text}");
+    }
+    for text in [
+        "fn f() { (()); (side_effect()); (1 + side_effect()); }",
+        "fn f() { (generic::<A,B>()); side_effect(1,); }",
+        "fn f() -> i32 { let x = match n { 1 => 2, _ => 3 }; if ready { 4 } else { 5 } }",
+        "fn f() { let a = || 42; let b = || { 42 }; let c = |n| match n { 1 => 2, _ => 3 }; }",
+        "fn f() -> i32 { loop { break 42; } }",
+        "fn f() -> i32 { 42 }",
+        "fn f() { (); write(); x.push(1); side_effect(); if ready { return; } }",
+        "fn f() { let _ = 1; x = false; return 42; }",
+        "fn f() { log!(42); quote! { 1; true; } loop { break; } }",
+        "fn f() { let x = [1; 4]; match x { _ => () }; }",
+        "#[test] fn f() { 42; }",
+        "#[cfg(test)] mod tests { fn f() { 42; } }",
+        "#[allow(blaze::unused_non_unit_return)] fn f() { 42; }",
+    ] {
+        assert!(found(&only, text, blaze).is_empty(), "{text}");
     }
 }

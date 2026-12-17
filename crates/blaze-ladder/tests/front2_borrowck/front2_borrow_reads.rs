@@ -130,17 +130,17 @@ fn seen(name: &str, verdict: &BodyVerdict<'_>) -> Seen {
 
 fn version(text: &'static str) -> Version {
     let heap = blaze_own::testing::heap();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = crate::must_ok(edition::PackageEdition::of_manifest(EDITION), "a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let name_of = |b: &BodyRef<'_>| -> String {
@@ -247,27 +247,27 @@ where
 ";
     let run = |text: &'static str| -> Seen {
         let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
         let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/outlives-read/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
         let user = UserCrate { name: "outlives_read", dir: "/outlives-read/", root: "/outlives-read/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
         let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
         let bodies = world.bodies(heap.alloc());
-        let target = bodies
+        let Some(target) = bodies
             .iter()
             .find(|(b, _)| match b {
                 BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("check_outlives"),
                 BodyRef::Member { name, .. } => *name == "check_outlives",
             })
             .map(|(b, _)| *b)
-            .expect("`check_outlives` listed");
+        else { panic!("`check_outlives` listed") };
         let (types, borrows) = world.check_borrows(target, heap.alloc());
         assert!(borrows.is_clean(), "`check_outlives` is borrow checked clean: {borrows:?}");
         seen("check_outlives", &types)
@@ -292,27 +292,27 @@ where
 fn fn_ptr_abi_and_wide_tuple_clause_subjects_move_clauses_read_digest() {
     let run = |text: String| -> Seen {
         let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
         let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/clause-hash/src/main.rs".to_string(), text.clone())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
         let user = UserCrate { name: "clause_hash", dir: "/clause-hash/", root: "/clause-hash/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
         let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
         let bodies = world.bodies(heap.alloc());
-        let target = bodies
+        let Some(target) = bodies
             .iter()
             .find(|(b, _)| match b {
                 BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("target"),
                 BodyRef::Member { name, .. } => *name == "target",
             })
             .map(|(b, _)| *b)
-            .expect("`target` listed");
+        else { panic!("`target` listed") };
         let (types, borrows) = world.check_borrows(target, heap.alloc());
         assert!(borrows.is_clean(), "`target` is borrow checked clean: {borrows:?}");
         seen("target", &types)
@@ -361,27 +361,27 @@ where
 ";
     let run = |text: &'static str| -> Seen {
         let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
         let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/unread-owner/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
         let user = UserCrate { name: "unread_owner", dir: "/unread-owner/", root: "/unread-owner/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
         let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
         let bodies = world.bodies(heap.alloc());
-        let target = bodies
+        let Some(target) = bodies
             .iter()
             .find(|(b, _)| match b {
                 BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("unread_owner"),
                 BodyRef::Member { name, .. } => *name == "unread_owner",
             })
             .map(|(b, _)| *b)
-            .expect("`unread_owner` listed");
+        else { panic!("`unread_owner` listed") };
         let (types, _borrows) = world.check_borrows(target, heap.alloc());
         seen("unread_owner", &types)
     };
@@ -401,27 +401,27 @@ where
 fn conditional_copy_impl_default_and_adt_outlives_move_read_digests() {
     let run = |text: String| -> Seen {
         let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
+        let home = crate::must_ok(std::env::var("HOME"), "HOME is set");
         let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [("/copy-reads/src/main.rs".to_string(), text.clone())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+        let edition = crate::must_ok(edition::PackageEdition::of_manifest("2024"), "a known edition");
         let user = UserCrate { name: "copy_reads", dir: "/copy-reads/", root: "/copy-reads/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let sources = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the command's frame");
         let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
         let bodies = world.bodies(heap.alloc());
-        let target = bodies
+        let Some(target) = bodies
             .iter()
             .find(|(b, _)| match b {
                 BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("target"),
                 BodyRef::Member { name, .. } => *name == "target",
             })
             .map(|(b, _)| *b)
-            .expect("`target` listed");
+        else { panic!("`target` listed") };
         let (types, _borrows) = world.check_borrows(target, heap.alloc());
         seen("target", &types)
     };

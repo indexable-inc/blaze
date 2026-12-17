@@ -307,6 +307,12 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             }
             s.pages.swap_rows(dst, src);
         } else {
+            // A partial swap leaves cells from both rows in each row. The
+            // placeholder scan may skip a row only when both were clear.
+            if s.pages.row(src).kitty_placeholder || s.pages.row(dst).kitty_placeholder {
+                s.pages.row_mut(src).kitty_placeholder = true;
+                s.pages.row_mut(dst).kitty_placeholder = true;
+            }
             for x in region.left..=region.right {
                 let a = s.pages.cell(dst, x);
                 let b = s.pages.cell(src, x);
@@ -315,6 +321,18 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             }
         }
         s.pages.row_mut(dst).dirty = true;
+    }
+
+    fn blank_shifted_row(&mut self, r: usize) {
+        let region = self.region;
+        self.row_will_be_shifted(r);
+        let s = self.scr();
+        s.clear_cells(r, region.left, region.right + 1);
+        if region.left == 0 && region.right + 1 == s.cols() {
+            s.pages.row_mut(r).reset();
+        } else {
+            s.pages.row_mut(r).dirty = true;
+        }
     }
 
     /// IL (2470).
@@ -336,14 +354,12 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             if i > count {
                 self.shift_row(cur, cur - count);
             } else {
-                self.row_will_be_shifted(cur);
-                let s = self.scr();
-                s.clear_cells(cur, region.left, region.right + 1);
-                s.pages.row_mut(cur).dirty = true;
+                self.blank_shifted_row(cur);
             }
             i -= 1;
         }
         let s = self.scr();
+        s.shift_pins(base, base + rem - 1, region.left, region.right, count, true);
         s.cursor.x = region.left;
         s.cursor.y = y;
         s.cursor.pending_wrap = false;
@@ -367,13 +383,11 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             if i < rem - count {
                 self.shift_row(cur, cur + count);
             } else {
-                self.row_will_be_shifted(cur);
-                let s = self.scr();
-                s.clear_cells(cur, region.left, region.right + 1);
-                s.pages.row_mut(cur).dirty = true;
+                self.blank_shifted_row(cur);
             }
         }
         let s = self.scr();
+        s.shift_pins(base, base + rem - 1, region.left, region.right, count, false);
         s.cursor.x = region.left;
         s.cursor.y = y;
         s.cursor.pending_wrap = false;
@@ -391,7 +405,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         let r = s.cursor_r();
-        if s.pages.cell(r, x).wide() == Wide::SpacerTail {
+        if x > 0 && s.pages.cell(r, x).wide() == Wide::SpacerTail {
             s.clear_cells(r, x - 1, x + 1);
         }
         let rem = region.right - x + 1;
@@ -455,14 +469,18 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         if count != remaining && s.pages.cell(r, x + count - 1).wide() == Wide::Wide {
             count += 1;
         }
-        s.split_cell_boundary(x);
-        s.split_cell_boundary(x + count);
+        // Include the lead when starting on a tail. Splitting the pair first
+        // would erase it before ISO protection can be checked.
+        let start = if x > 0 && s.cursor_cell().wide() == Wide::SpacerTail { x - 1 } else { x };
+        if !s.pages.cell(r, start).protected() || s.protected_mode != ProtectedMode::Iso {
+            s.split_cell_boundary(start);
+        }
         s.cursor_reset_wrap();
         s.mark_cursor_dirty();
         if s.protected_mode != ProtectedMode::Iso {
-            s.clear_cells(r, x, x + count);
+            s.clear_cells(r, start, x + count);
         } else {
-            s.clear_unprotected_cells(r, x, x + count);
+            s.clear_unprotected_cells(r, start, x + count);
         }
     }
 
@@ -563,7 +581,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 s.styles.release(old.style_id(), 1);
                 s.pages.set_cell(r, x, Cell::new(u32::from(b'E'), id, Wide::Narrow));
             }
-            s.styles.add(id, cols as u32);
+            s.styles.add(id, u32::from(super::clamp_u16(cols)));
             s.pages.row_mut(r).dirty = true;
         }
         s.cursor.x = 0;
@@ -580,6 +598,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             if x >= right {
                 return;
             }
+            self.scr().cursor.pending_wrap = false;
             self.scr().cursor.x = x + 1;
             if self.is_tabstop(x + 1) {
                 return;
@@ -595,6 +614,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             if x <= limit {
                 return;
             }
+            self.scr().cursor.pending_wrap = false;
             self.scr().cursor.x = x - 1;
             if self.is_tabstop(x - 1) {
                 return;
@@ -620,14 +640,16 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// HTS.
     pub(super) fn tab_set(&mut self) {
         let x = self.scr().cursor.x;
-        self.tabstops[x] = true;
+        let Some(stop) = self.tabstops.get_mut(x) else { return self.unsupported() };
+        *stop = true;
     }
 
     /// TBC 0: Tabstops.zig `unset` toggles the stop (`^=`), so clearing a column with no stop
     /// sets one: a quirk kept (Tabstops.zig:96).
     pub(super) fn tab_clear_current(&mut self) {
         let x = self.scr().cursor.x;
-        self.tabstops[x] = !self.tabstops[x];
+        let Some(stop) = self.tabstops.get_mut(x) else { return self.unsupported() };
+        *stop = !*stop;
     }
 
     pub(super) fn tab_clear_all(&mut self) {
@@ -716,9 +738,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         let s = self.scr();
         match mode {
             ProtectedMode::Off => s.cursor.protected = false,
-            m => {
+            ProtectedMode::Iso | ProtectedMode::Dec => {
                 s.cursor.protected = true;
-                s.protected_mode = m;
+                s.protected_mode = mode;
             }
         }
     }
@@ -738,11 +760,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     // ---- screens ---------------------------------------------------------------------------
 
     /// Shows `to` (switchScreen, 3705); the screen left, if it changed.
-    fn switch_screen(&mut self, to: Which) -> bool {
-        if self.active == to {
-            return false;
-        }
-        self.scr().end_hyperlink();
+    fn switch_screen(&mut self, to: Which, save: bool) -> bool {
         let charset = self.scr().charset;
         if to == Which::Alternate && self.alternate.is_none() {
             match Screen::new(
@@ -761,6 +779,13 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 }
             }
         }
+        if save {
+            self.save_cursor();
+        }
+        if self.active == to {
+            return false;
+        }
+        self.scr().end_hyperlink();
         self.active = to;
         let s = self.scr();
         s.charset = charset;
@@ -779,33 +804,27 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// Modes 47, 1047, 1049 (switchScreenMode).
     pub(super) fn switch_screen_mode(&mut self, mode: Mode, on: bool) {
-        match mode {
-            Mode::AltScreen if !on && self.active == Which::Alternate => {
-                self.erase_display(EraseDisplay::Complete, false);
-            }
-            Mode::AltScreenSaveCursorClear if on => self.save_cursor(),
-            _ => {}
+        if mode == Mode::AltScreen && !on && self.active == Which::Alternate {
+            self.erase_display(EraseDisplay::Complete, false);
         }
         let to = if on { Which::Alternate } else { Which::Primary };
-        let changed = self.switch_screen(to);
-        match mode {
-            Mode::AltScreenSaveCursorClear => {
-                if on {
-                    self.erase_display(EraseDisplay::Complete, false);
-                    if changed {
-                        let c = self.other_cursor();
-                        self.scr().copy_cursor(&c);
-                    }
-                } else {
-                    self.restore_cursor();
-                }
+        let save = mode == Mode::AltScreenSaveCursorClear;
+        let changed = self.switch_screen(to, save && on);
+        if self.active != to {
+            // The alternate allocation failed. Never apply its clear to the primary.
+            self.modes.set(mode, false);
+            return;
+        }
+        if save {
+            if !on {
+                self.restore_cursor();
+                return;
             }
-            _ => {
-                if changed {
-                    let c = self.other_cursor();
-                    self.scr().copy_cursor(&c);
-                }
-            }
+            self.erase_display(EraseDisplay::Complete, false);
+        }
+        if changed {
+            let c = self.other_cursor();
+            self.scr().copy_cursor(&c);
         }
     }
 
@@ -839,23 +858,26 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        if cols != self.cols {
-            self.tabstops.clear();
-            if self.tabstops.try_reserve(cols).is_err() {
-                self.primary.note(crate::screen::Refused::Alloc(
-                    blaze_own::AllocFailure::Refused {
-                        what: "blaze_vt::terminal::Terminal::tabstops",
-                        layout: core::alloc::Layout::new::<bool>(),
-                    },
-                ));
+        if cols > self.cols {
+            if let Err(f) = (with alloc = self.alloc { self.tabstops.try_reserve(cols - self.cols) }) {
+                self.primary.note(crate::screen::Refused::Alloc(f));
                 return;
             }
-            self.tabstops.resize(cols, false);
-            self.tab_reset();
         }
         let reflow = self.modes.get(Mode::Wraparound);
         let prompt_redraw = self.flags.shell_redraws_prompt;
         self.primary.resize(Resize { cols, rows, reflow, prompt_redraw });
+        // A refused allocation can leave only one dimension resized. Publish only
+        // the geometry backed by the primary's actual pages.
+        let cols = self.primary.cols();
+        let rows = self.primary.rows();
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        if cols != self.cols {
+            with alloc = self.alloc { self.tabstops.resize(cols, false); };
+            self.tab_reset();
+        }
         if let Some(alt) = self.alternate.as_mut() {
             alt.resize(Resize {
                 cols,
@@ -863,6 +885,18 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 reflow: false,
                 prompt_redraw: crate::screen::PromptRedraw::False,
             });
+            if alt.cols() != cols || alt.rows() != rows {
+                // The primary must remain usable even if the alternate cannot
+                // follow. Keep its refusal in the cumulative screen statistics.
+                let (_, stats) = self.stats();
+                self.primary.stats = stats;
+                self.kitty_reset_screen(crate::kitty::exec::ScreenKey::Alternate);
+                self.alternate = None;
+                self.active = Which::Primary;
+                self.modes.set(Mode::AltScreenLegacy, false);
+                self.modes.set(Mode::AltScreen, false);
+                self.modes.set(Mode::AltScreenSaveCursorClear, false);
+            }
         }
         self.cols = cols;
         self.rows = rows;
@@ -878,10 +912,13 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             self.modes.set(Mode::Col132, false);
             return;
         }
-        self.modes.set(Mode::Col132, on);
         let cols: u16 = if on { 132 } else { 80 };
-        let rows = self.rows as u16;
+        let rows = super::clamp_u16(self.rows);
         self.resize(cols, rows);
+        if self.cols != usize::from(cols) {
+            self.modes.set(Mode::Col132, self.cols == 132);
+            return;
+        }
         self.effect(Effect::ColumnMode { cols });
         self.erase_display(EraseDisplay::Complete, false);
         self.set_cursor_pos(1, 1);
@@ -949,7 +986,32 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 self.flags.mouse_format =
                     if on { MouseFormat::SgrPixels } else { MouseFormat::X10 };
             }
-            _ => {}
+            Mode::DisableKeyboard
+            | Mode::Insert
+            | Mode::SendReceive
+            | Mode::Linefeed
+            | Mode::CursorKeys
+            | Mode::SlowScroll
+            | Mode::ReverseColors
+            | Mode::Wraparound
+            | Mode::Autorepeat
+            | Mode::CursorBlinking
+            | Mode::CursorVisible
+            | Mode::EnableMode3
+            | Mode::ReverseWrap
+            | Mode::KeypadKeys
+            | Mode::BackarrowKey
+            | Mode::EnableLeftRightMargin
+            | Mode::FocusEvent
+            | Mode::MouseAlternateScroll
+            | Mode::IgnoreKeypadWithNumlock
+            | Mode::AltEscPrefix
+            | Mode::AltSendsEscape
+            | Mode::ReverseWrapExtended
+            | Mode::BracketedPaste
+            | Mode::GraphemeCluster
+            | Mode::ReportColorScheme
+            | Mode::InBandSizeReports => {}
         }
     }
 
@@ -963,14 +1025,16 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// A size report, when the cell size is known (CSI 18 t needs none).
     pub(super) fn size_report(&mut self, style: crate::reply::SizeReport) {
         use crate::reply::SizeReport;
-        let px = match (self.opts.cell_px, style) {
-            (Some(px), _) => px,
-            (None, SizeReport::Csi18) => super::Pixels::default(),
-            (None, _) => return,
+        let px = match self.opts.cell_px {
+            Some(px) => px,
+            None => match style {
+                SizeReport::Csi18 => super::Pixels::default(),
+                SizeReport::Mode2048 | SizeReport::Csi14 | SizeReport::Csi16 => return,
+            },
         };
         let size = crate::reply::Size {
-            rows: self.rows as u16,
-            columns: self.cols as u16,
+            rows: super::clamp_u16(self.rows),
+            columns: super::clamp_u16(self.cols),
             cell_width: px.width,
             cell_height: px.height,
         };

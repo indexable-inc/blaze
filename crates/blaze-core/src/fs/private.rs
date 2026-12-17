@@ -49,7 +49,10 @@ pub(crate) fn private(dir: &Path, name: &FileName) -> io::Result<Option<(FileNam
     // clone: the listing's name of the store, a refcount.
     for (file, _) in super::list(dir, &crate::DirName::Named(name.share()))? {
         // alloc: once per file of the store, at its open
-        let path = dir.join(&file.as_str()[start..]);
+        let relative = file.as_str().get(start..).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid store-relative name")
+        })?;
+        let path = dir.join(relative);
         match os::under(&path, &gate) {
             Ok(Access::Alone) => {}
             Ok(access) => return Ok(Some((file, access))),
@@ -161,7 +164,7 @@ mod os {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "GetSecurityInfo, the token's user and the access list's entries")]
+#[expect(unsafe_code, reason = "GetSecurityInfo, the token's user and the access list's entries")]
 mod os {
     use std::{
         ffi::c_void,
@@ -174,7 +177,7 @@ mod os {
 
     use blaze_sys::windows::{
         Handle,
-        foundation::{CloseHandle, ERROR_SUCCESS, LocalFree},
+        foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LocalFree},
         fs::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL},
         security::{
             ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityInfo,
@@ -199,17 +202,6 @@ mod os {
     /// its list or its owner, and the generic rights that stand for those.
     const WRITES: u32 =
         0x2 | 0x4 | 0x40 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
-
-    /// An entry that lets in or keeps out, as it is laid out: its identifier starts where
-    /// `sid_start` is and is as long as it says itself.
-    #[repr(C)]
-    struct Entry {
-        kind: u8,
-        flags: u8,
-        size: u16,
-        mask: u32,
-        sid_start: u32,
-    }
 
     /// The identifier of the user the process runs as, in the buffer that holds it: a
     /// `TOKEN_USER` at its start, in words so that it is aligned.
@@ -276,16 +268,33 @@ mod os {
         let token = Token(token);
         let mut len = 0;
         // SAFETY: with no buffer the call only says how long one has to be, in `len`.
-        unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut len) };
+        let probe = unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut len) };
+        if probe.is_true() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "TokenUser probe returned no user"));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(i32::try_from(ERROR_INSUFFICIENT_BUFFER).map_err(io::Error::other)?) {
+            return Err(error);
+        }
+        let room = len;
+        let bytes = usize::try_from(room).map_err(io::Error::other)?;
+        if bytes < size_of::<TOKEN_USER>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short TOKEN_USER buffer"));
+        }
         // alloc: once per check, the token's user
-        let mut buffer = vec![0u64; (len as usize).div_ceil(8).max(1)];
-        let room = (buffer.len() * 8) as u32;
-        // SAFETY: `buffer` is `room` bytes that are this function's to write.
+        let words = crate::chunks_for(bytes, size_of::<u64>());
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(words).map_err(io::Error::other)?;
+        buffer.resize(words, 0u64);
+        // SAFETY: the aligned buffer holds at least the original `room` bytes.
         let got = unsafe {
             GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), room, &mut len)
         };
         if !got.is_true() {
             return Err(io::Error::last_os_error());
+        }
+        if len > room || usize::try_from(len).map_err(io::Error::other)? < size_of::<TOKEN_USER>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid TOKEN_USER length"));
         }
         Ok(buffer)
     }
@@ -346,19 +355,34 @@ mod os {
             if !unsafe { GetAce(list, at, &mut entry) }.is_true() {
                 return Ok(Access::Unknown);
             }
-            // SAFETY: every entry starts with its kind, flags and size, then a mask and an
-            // identifier for the kinds read here; `read_unaligned` asks for no alignment.
-            let Entry { kind, flags, size, mask, .. } =
-                unsafe { entry.cast::<Entry>().read_unaligned() };
-            if kind == DENIED || flags & INHERIT_ONLY != 0 || mask & WRITES == 0 {
-                continue;
-            }
-            if kind != ALLOWED || usize::from(size) < size_of::<Entry>() {
+            if entry.is_null() {
                 return Ok(Access::Unknown);
             }
-            // SAFETY: the identifier of an entry that lets in starts after its mask, inside the
-            // entry, which `size` says holds it.
-            let sid: PSID = unsafe { entry.byte_add(core::mem::offset_of!(Entry, sid_start)) };
+            // SAFETY: GetAce returns a live ACE_HEADER. Only its four bytes are common.
+            let [kind, flags, lo, hi] = unsafe { entry.cast::<[u8; 4]>().read_unaligned() };
+            let size = usize::from(u16::from_le_bytes([lo, hi]));
+            if kind == DENIED || flags & INHERIT_ONLY != 0 {
+                continue;
+            }
+            if size < 8 {
+                return Ok(Access::Unknown);
+            }
+            // SAFETY: the checked entry contains four mask bytes after the header.
+            let mask = unsafe { entry.byte_add(4).cast::<u32>().read_unaligned() };
+            if mask & WRITES == 0 {
+                continue;
+            }
+            if kind != ALLOWED || size < 16 {
+                return Ok(Access::Unknown);
+            }
+            // SAFETY: ACCESS_ALLOWED_ACE has its SID at byte 8. The eight-byte SID
+            // header fits, including its subauthority count at byte 1.
+            let sid: PSID = unsafe { entry.byte_add(8) };
+            // SAFETY: the SID header is in the live entry as checked above.
+            let count = unsafe { sid.cast::<u8>().add(1).read() };
+            if 16 + usize::from(count) * size_of::<u32>() > size {
+                return Ok(Access::Unknown);
+            }
             // SAFETY: `sid` is in the list, which the descriptor keeps alive, and `user` in the
             // gate's buffer; the owner's own rights are the owner's, who was found trusted.
             let known =

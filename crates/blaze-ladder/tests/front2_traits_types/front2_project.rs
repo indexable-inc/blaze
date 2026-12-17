@@ -6,6 +6,7 @@
 //! the first body, the next. Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 
+use crate::test_assert::Must;
 use std::time::Instant;
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -28,11 +29,11 @@ fn bad() {
 #[test]
 fn own_bodies_checked_with_item_relative_diagnostics() {
     let start = Instant::now();
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).must("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -40,7 +41,7 @@ fn own_bodies_checked_with_item_relative_diagnostics() {
     let t_names = start.elapsed();
 
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let alloc = blaze_own::testing::heap().alloc();
     let t = Instant::now();
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -54,8 +55,8 @@ fn own_bodies_checked_with_item_relative_diagnostics() {
     };
     let listed: Vec<(String, Option<u32>)> = bodies.iter().map(|(b, at)| (name_of(b), at.map(|a| a.start))).collect();
     println!("bodies: {listed:?}");
-    let main = bodies.iter().find(|(b, _)| name_of(b) == "main").map(|(b, _)| *b).expect("`main` listed");
-    let bad = bodies.iter().find(|(b, _)| name_of(b) == "bad").map(|(b, _)| *b).expect("`bad` listed");
+    let main = bodies.iter().find(|(b, _)| name_of(b) == "main").map(|(b, _)| *b).must("`main` listed");
+    let bad = bodies.iter().find(|(b, _)| name_of(b) == "bad").map(|(b, _)| *b).must("`bad` listed");
 
     let t = Instant::now();
     let m = world.check(main, alloc);
@@ -75,8 +76,8 @@ fn own_bodies_checked_with_item_relative_diagnostics() {
     assert_eq!(b.diagnostics.len(), 1, "bad: {b:?}");
     let d = &b.diagnostics[0];
     assert_eq!(d.code, "E0308", "bad: {b:?}");
-    let item = names.item_text(match bad { BodyRef::Free(k) => k, BodyRef::Member { container, .. } => container }).expect("bad's text").text;
-    let shown = &item[d.start as usize..d.end as usize];
+    let item = names.item_text(match bad { BodyRef::Free(k) => k, BodyRef::Member { container, .. } => container }).must("bad's text").text;
+    let shown = &item[usize::try_from(d.start).must("source offset")..usize::try_from(d.end).must("source offset")];
     println!("bad's E0308 covers {shown:?} of its item text");
     assert!(shown.contains("\"a\""), "the range {}..{} of {item:?} is {shown:?}", d.start, d.end);
 }

@@ -17,11 +17,49 @@ use blaze_own::{Alloc, Vec as OutputVec, cap::Vec as CapVec};
 use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Guarded, Scratch, Text, guard},
-    refs::ref_name_safe,
+    refs::{ref_name_safe, valid_ref_name},
+    slab::BorrowedRefTarget,
 };
 
 /// The 20-byte all-zero OID used in Git wire protocols to represent absence (create / delete).
 pub const ZERO_OID: Oid = Oid([0u8; 20]);
+
+/// Count symbolic edges, leaving a terminal lookup after the last permitted hop.
+pub(crate) fn resolve_symbolic<'s>(
+    start: &str,
+    file: GitFile,
+    lookup: impl Fn(&str) -> Result<Option<BorrowedRefTarget<'s>>, GitError>,
+) -> Result<Option<Oid>, GitError> {
+    const MAX_HOPS: usize = 16;
+    // Callers probe short branch names before trying the full refs/... form.
+    if !ref_name_safe(start) {
+        return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
+    }
+    let mut seen = [start; MAX_HOPS + 1];
+    let mut current = start;
+    let mut slots = 1usize;
+    loop {
+        match lookup(current)? {
+            None => return Ok(None),
+            Some(BorrowedRefTarget::Direct(oid)) => return Ok(Some(oid)),
+            Some(BorrowedRefTarget::Symbolic(next)) => {
+                if !valid_ref_name(next.as_bytes()) {
+                    return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
+                }
+                if seen.contains(&next) {
+                    return Err(GitError { file, at: 0, kind: ErrorKind::RefCycle });
+                }
+                let Some(slot) = seen.get_mut(slots) else {
+                    let most = crate::narrow(MAX_HOPS, GitError { file, at: 0, kind: ErrorKind::BudgetExceeded })?;
+                    return Err(GitError { file, at: 0, kind: ErrorKind::DepthExceeded { most } });
+                };
+                *slot = next;
+                slots += 1;
+                current = next;
+            }
+        }
+    }
+}
 
 pub(crate) fn kind_to_u8(kind: ObjectKind) -> u8 {
     match kind {
@@ -42,28 +80,56 @@ pub(crate) fn kind_from_u8(v: u8) -> Option<ObjectKind> {
     }
 }
 
+// Stage-0 cannot use slice::get in const functions. Callers validate field
+// extents before decoding. A short field yields zero without a partial read.
+#[inline]
+const fn field_tail(mut bytes: &[u8], mut skip: usize) -> &[u8] {
+    if skip > bytes.len() {
+        return &[];
+    }
+    while skip != 0 {
+        let [_, tail @ ..] = bytes else { return &[] };
+        bytes = tail;
+        skip -= 1;
+    }
+    bytes
+}
+
 #[inline]
 pub(crate) const fn u16_le(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
+    let &[a, b, ..] = field_tail(b, at) else { return 0 };
+    u16::from_le_bytes([a, b])
 }
 
 #[inline]
 pub(crate) const fn u32_le(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    let &[a, b, c, d, ..] = field_tail(b, at) else { return 0 };
+    u32::from_le_bytes([a, b, c, d])
 }
 
 #[inline]
 pub(crate) const fn u64_le(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
+    let &[a, b, c, d, e, f, g, h, ..] = field_tail(b, at) else { return 0 };
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+/// Seek directly to runtime offsets so decoding a table stays linear even
+/// when the compiler doesn't optimize the const reader's prefix walk.
+pub(crate) mod fields {
+    #[inline]
+    pub(crate) fn u16_le(b: &[u8], at: usize) -> u16 {
+        b.get(at..).map_or(0, |tail| super::u16_le(tail, 0))
+    }
+
+    #[inline]
+    pub(crate) fn u32_le(b: &[u8], at: usize) -> u32 {
+        b.get(at..).map_or(0, |tail| super::u32_le(tail, 0))
+    }
+
+    #[inline]
+    pub(crate) fn u64_le(b: &[u8], at: usize) -> u64 {
+        b.get(at..).map_or(0, |tail| super::u64_le(tail, 0))
+    }
 }
 
 /// Target of a Git reference (`HEAD` or `refs/...`).
@@ -74,6 +140,13 @@ pub enum RefTarget<'a> {
 }
 
 impl<'a> RefTarget<'a> {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            RefTarget::Direct(oid) => *oid != ZERO_OID,
+            RefTarget::Symbolic(name) => valid_ref_name(name.as_bytes()),
+        }
+    }
+
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> RefTarget<'b> {
         match self {
             RefTarget::Direct(oid) => RefTarget::Direct(*oid),
@@ -128,7 +201,7 @@ pub trait ObjectStore<'a> {
     fn object_size(&self, oid: &Oid, alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
         with alloc = alloc {
             let mut bytes = Scratch::new();
-            Ok(self.read_object_into(oid, &mut bytes)?.map(|_| bytes.len() as u64))
+            Ok(read_verified(self, oid, &mut bytes)?.map(|_| crate::offset(bytes.len())))
         }
     }
 
@@ -137,6 +210,30 @@ pub trait ObjectStore<'a> {
 
     /// Appends all object OIDs currently stored into `out`.
     fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a>;
+}
+
+/// Validate the identity of every object supplied by a pluggable store before use.
+pub(crate) fn read_verified<'a, S: ObjectStore<'a> + ?Sized>(
+    store: &S,
+    oid: &Oid,
+    out: &mut CapVec<u8>,
+) -> Result<Option<ObjectKind>, GitError> using alloc: Alloc<'a> {
+    out.clear();
+    match store.read_object_into(oid, out) {
+        Ok(Some(kind)) if oid_of(kind, out) == *oid => Ok(Some(kind)),
+        Ok(Some(_)) => {
+            out.clear();
+            Err(GitError { file: GitFile::LooseObject(*oid), at: 0, kind: ErrorKind::ChecksumMismatch })
+        }
+        Ok(None) => {
+            out.clear();
+            Ok(None)
+        }
+        Err(error) => {
+            out.clear();
+            Err(error)
+        }
+    }
 }
 
 /// Pluggable sans-IO Git reference store (`HEAD` + `refs/*` with atomic CAS transactions).
@@ -164,13 +261,14 @@ impl<'a, T: ObjectStore<'a> + RefStore<'a>> RepoStore<'a> for T {}
 #[inline]
 pub fn git_tree_name_cmp(a: &[u8], a_is_dir: bool, b: &[u8], b_is_dir: bool) -> Ordering {
     let n = a.len().min(b.len());
-    match a[..n].cmp(&b[..n]) {
+    match a.get(..n).cmp(&b.get(..n)) {
         Ordering::Equal => {
             let ca = a.get(n).copied().or_else(|| a_is_dir.then_some(b'/'));
             let cb = b.get(n).copied().or_else(|| b_is_dir.then_some(b'/'));
             ca.cmp(&cb)
         }
-        ord => ord,
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
     }
 }
 
@@ -191,7 +289,8 @@ pub fn encode_tree<'a>(
 ) -> Result<(), GitError> {
     out.clear();
     with alloc = alloc {
-        write_tree(entries, |bytes| out.extend_from_slice(bytes));
+        write_tree(entries, |bytes| out.try_extend_from_slice(bytes)
+            .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why)))?;
     }
     Ok(())
 }
@@ -201,46 +300,63 @@ pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) ->
 {
     out.clear();
     write_tree(entries, |bytes| {
-        with alloc = alloc {
-            out.extend_from_slice(bytes);
-        }
-    });
-    Ok(())
+        with alloc = alloc { out.try_extend_from_slice(bytes) }
+            .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))
+    })
 }
 
-fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) using alloc: Alloc<'_> {
-    let mut order = Scratch::with_capacity(entries.len());
-    for i in 0..entries.len() {
-        order.push(i);
+fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
+    using alloc: Alloc<'_>
+{
+    if entries.len() > crate::index32(crate::Limits::SHIPPED.most_worktree_entries) {
+        return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::BudgetExceeded });
     }
-    order.sort_unstable_by(|&a, &b| {
-        let ea = entries[a];
-        let eb = entries[b];
-        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
-            .then_with(|| a.cmp(&b))
-    });
-    for &idx in order.iter() {
-        let e = entries[idx];
-        // Git omits leading zeros on tree entry modes (`40000`, `100644`, `100755`, `120000`, `160000`).
-        let mut octal = [0u8; 11];
-        let mut pos = octal.len();
-        let mut m = e.mode;
-        if m == 0 {
-            pos -= 1;
-            octal[pos] = b'0';
-        } else {
-            while m != 0 {
-                pos -= 1;
-                octal[pos] = b'0' + (m & 7) as u8;
-                m >>= 3;
+    let mut order = Scratch::new();
+    order.try_reserve(entries.len()).map_err(|why| GitError::allocation(GitFile::Worktree, 0, why))?;
+    let mut remaining = crate::slab::MAX_OBJECT_BYTES;
+    let bad = |i: usize| GitError {
+        file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::Malformed,
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        if !crate::valid_git_entry(entry.name, entry.mode) || entry.oid == ZERO_OID
+            || !matches!(entry.mode, 0o040000 | 0o100644 | 0o100755 | 0o120000 | 0o160000)
+        {
+            return Err(bad(i));
+        }
+        // Six mode digits (five for directories), space, name, NUL, raw OID.
+        let overhead = if entry.mode == 0o040000 { 27 } else { 28 };
+        remaining = remaining.checked_sub(entry.name.len() + overhead).ok_or(GitError {
+            file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::BudgetExceeded,
+        })?;
+        order.push((i, entry));
+    }
+    // A file and a directory of the same name need not be adjacent in Git tree order.
+    order.sort_unstable_by(|a, b| a.1.name.cmp(b.1.name));
+    for pair in order.windows(2) {
+        if let [a, b] = pair {
+            if a.1.name == b.1.name {
+                return Err(bad(b.0));
             }
         }
-        write(&octal[pos..]);
-        write(b" ");
-        write(e.name);
-        write(b"\0");
-        write(&e.oid.0);
     }
+    order.sort_unstable_by(|&(_, ea), &(_, eb)| {
+        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
+    });
+    for &(idx, e) in order.iter() {
+        write(match e.mode {
+            0o040000 => b"40000",
+            0o100644 => b"100644",
+            0o100755 => b"100755",
+            0o120000 => b"120000",
+            0o160000 => b"160000",
+            _ => return Err(bad(idx)),
+        })?;
+        write(b" ")?;
+        write(e.name)?;
+        write(b"\0")?;
+        write(&e.oid.0)?;
+    }
+    Ok(())
 }
 
 /// Author or committer identity line (`Name <email> <timestamp> <tz>`).
@@ -318,20 +434,23 @@ fn write_sig_line(prefix: &[u8], sig: Signature<'_>, write: &mut impl FnMut(&[u8
 
 fn write_i64_decimal(val: i64, write: &mut impl FnMut(&[u8])) {
     let mut digits = [0u8; 20];
-    let mut at = digits.len();
     let mut mag = val.unsigned_abs();
     if val < 0 {
         write(b"-");
     }
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (mag % 10) as u8;
+    for slot in digits.iter_mut().rev() {
+        let [digit, ..] = (mag % 10).to_le_bytes();
+        *slot = b'0' + digit;
         mag /= 10;
         if mag == 0 {
             break;
         }
     }
-    write(&digits[at..]);
+    let mut decimal = digits.as_slice();
+    while let [0, rest @ ..] = decimal {
+        decimal = rest;
+    }
+    write(decimal);
 }
 
 /// Parsed fields of a Git annotated tag object.
@@ -344,20 +463,38 @@ pub struct TagObject<'b> {
 
 /// Parses an annotated Git tag object header (`object <hex>\ntype <kind>\ntag <name>\n`).
 pub fn parse_tag(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
-    let bad = |at: usize| GitError { file: GitFile::TagObject(oid), at: at as u64, kind: ErrorKind::Malformed };
+    if oid_of(ObjectKind::Tag, body) != oid {
+        return Err(GitError { file: GitFile::TagObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch });
+    }
+    parse_tag_body(oid, body)
+}
+
+pub(crate) fn parse_tag_body(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
+    let bad = |at: usize| GitError { file: GitFile::TagObject(oid), at: crate::offset(at), kind: ErrorKind::Malformed };
     let mut pos = 0usize;
     let mut object = None;
     let mut target_kind = None;
     let mut name: Option<&[u8]> = None;
     while pos < body.len() {
-        let nl = memchr(b'\n', &body[pos..]).map_or(body.len(), |i| pos + i);
-        let line = &body[pos..nl];
+        let tail = body.get(pos..).ok_or_else(|| bad(pos))?;
+        let nl = memchr(b'\n', tail).map_or(body.len(), |i| pos + i);
+        let line = body.get(pos..nl).ok_or_else(|| bad(pos))?;
         if line.is_empty() {
             break;
         }
         if let Some(rest) = line.strip_prefix(b"object ") {
-            object = Some(Oid::parse_hex(rest).ok_or_else(|| bad(pos))?);
+            if pos != 0 || rest.len() != 40 {
+                return Err(bad(pos));
+            }
+            let target = Oid::parse_hex(rest).ok_or_else(|| bad(pos))?;
+            if target == ZERO_OID {
+                return Err(bad(pos));
+            }
+            object = Some(target);
         } else if let Some(rest) = line.strip_prefix(b"type ") {
+            if object.is_none() || target_kind.is_some() {
+                return Err(bad(pos));
+            }
             target_kind = Some(match rest {
                 b"commit" => ObjectKind::Commit,
                 b"tree" => ObjectKind::Tree,
@@ -366,9 +503,20 @@ pub fn parse_tag(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
                 _ => return Err(bad(pos)),
             });
         } else if let Some(rest) = line.strip_prefix(b"tag ") {
+            // The tag header stores a suffix. Only a standalone ref named "@" is invalid.
+            if target_kind.is_none() || name.is_some()
+                || (rest != b"@" && !core::str::from_utf8(rest).is_ok_and(ref_name_safe))
+            {
+                return Err(bad(pos));
+            }
             name = Some(rest);
+        } else if name.is_none() {
+            return Err(bad(pos));
         }
         pos = nl + 1;
+    }
+    if body.get(pos) != Some(&b'\n') {
+        return Err(bad(pos));
     }
     Ok(TagObject {
         object: object.ok_or_else(|| bad(0))?,
@@ -388,19 +536,38 @@ pub fn peel_tag<'a, S: ObjectStore<'a> + ?Sized>(
     with alloc = alloc {
         let mut buf = Scratch::new();
         let mut cur = oid;
-        let mut peeled = false;
-        for _ in 0..max_depth {
-            let Some(kind) = store.read_object_into(&cur, &mut buf)? else {
-                return Ok(if peeled { Some(cur) } else { None });
+        let mut expected = None;
+        for depth in 0..=max_depth {
+            let Some(kind) = read_verified(store, &cur, &mut buf)? else {
+                if expected.is_some() {
+                    return Err(GitError {
+                        file: GitFile::TagObject(oid), at: 0, kind: ErrorKind::ObjectMissing(cur),
+                    });
+                }
+                return Ok(None);
             };
-            if kind != ObjectKind::Tag {
-                return Ok(if peeled { Some(cur) } else { None });
+            if let Some(want) = expected {
+                if kind != want {
+                    return Err(GitError {
+                        file: GitFile::TagObject(oid), at: 0,
+                        kind: ErrorKind::WrongObjectKind { want, got: kind },
+                    });
+                }
             }
-            let tag = parse_tag(cur, &buf)?;
+            if kind != ObjectKind::Tag {
+                return Ok(expected.map(|_| cur));
+            }
+            if depth == max_depth {
+                break;
+            }
+            let tag = parse_tag_body(cur, &buf)?;
             cur = tag.object;
-            peeled = true;
+            expected = Some(tag.target_kind);
         }
-        Err(GitError { file: GitFile::TagObject(cur), at: 0, kind: ErrorKind::RefCycle })
+        Err(GitError {
+            file: GitFile::TagObject(cur), at: 0,
+            kind: ErrorKind::DepthExceeded { most: u16::from(max_depth) },
+        })
     }
 }
 
@@ -438,7 +605,7 @@ impl<'a> MemStore<'a> {
 
     /// Sets a ref directly (symbolic or direct).
     pub fn set_ref(&mut self, name: &str, target: RefTarget<'a>) -> Result<(), GitError> {
-        if !ref_name_safe(name) {
+        if !valid_ref_name(name.as_bytes()) || !target.valid() {
             return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed });
         }
         with alloc = self.refs.1 {
@@ -449,49 +616,17 @@ impl<'a> MemStore<'a> {
 
     /// Resolves a ref name (including `"HEAD"`) following up to 16 symbolic hops.
     fn resolve_internal(&self, start: &str) -> Result<Option<Oid>, GitError> {
-        let mut current = start;
-        for _ in 0..16 {
+        resolve_symbolic(start, GitFile::Ref, |current| {
             let target = if current == "HEAD" {
                 self.head.as_ref()
             } else {
                 self.refs.0.get(current)
             };
-            match target {
-                None => return Ok(None),
-                Some(RefTarget::Direct(oid)) => return Ok(Some(*oid)),
-                Some(RefTarget::Symbolic(next)) => current = next.as_str(),
-            }
-        }
-        Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::RefCycle })
-    }
-
-    fn visit_refs(
-        &self,
-        prefix: &str,
-        alloc: Alloc<'a>,
-        mut visit: impl FnMut(RefEntry<'a>),
-    ) -> Result<(), GitError> {
-        for (name, target) in self.refs.0.iter() {
-            let name = name.as_str();
-            if !name.starts_with(prefix) {
-                continue;
-            }
-            let oid = match target {
-                RefTarget::Direct(oid) => Some(*oid),
-                RefTarget::Symbolic(_) => self.resolve_internal(name)?,
-            };
-            let peeled = if let Some(oid) = oid {
-                peel_tag(self, oid, 8, alloc)?
-            } else {
-                None
-            };
-            visit(RefEntry {
-                name: Text::from_str_in(name, alloc),
-                target: target.clone_in(alloc),
-                peeled,
-            });
-        }
-        Ok(())
+            Ok(target.map(|target| match target {
+                RefTarget::Direct(oid) => BorrowedRefTarget::Direct(*oid),
+                RefTarget::Symbolic(next) => BorrowedRefTarget::Symbolic(next.as_str()),
+            }))
+        })
     }
 }
 
@@ -507,32 +642,48 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
         let Some(obj) = self.objects.0.get(oid) else {
             return Ok(None);
         };
-        out.extend_from_slice(&obj.body.0);
+        out.try_extend_from_slice(&obj.body.0)
+            .map_err(|why| GitError::allocation(GitFile::LooseObject(*oid), 0, why))?;
         Ok(Some(obj.kind))
     }
 
     fn object_size(&self, oid: &Oid, _alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
-        Ok(self.objects.0.get(oid).map(|object| object.body.0.len() as u64))
+        Ok(self.objects.0.get(oid).map(|object| crate::offset(object.body.0.len())))
     }
 
     fn write_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<Oid, GitError> {
+        if crate::offset(body.len()) > crate::pack_write::MAX_PACK.most_object {
+            return Err(GitError { file: GitFile::LooseObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
+        }
         let oid = oid_of(kind, body);
-        if self.objects.0.contains_key(&oid) {
+        if let Some(existing) = self.objects.0.get(&oid) {
+            if existing.kind != kind || existing.body.0.as_slice() != body {
+                return Err(GitError {
+                    file: GitFile::LooseObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+                });
+            }
             return Ok(oid);
         }
         with alloc = self.objects.1 {
-            let body = guard(CapVec::from_slice(body), alloc);
-            self.objects.0.insert(oid, StoredObject { kind, body });
+            let bytes = CapVec::try_from_slice(body)
+                .map_err(|why| GitError::allocation(GitFile::LooseObject(oid), 0, why))?;
+            let body = guard(bytes, alloc);
+            self.objects.0.try_insert(oid, StoredObject { kind, body })
+                .map_err(|err| GitError::allocation(GitFile::LooseObject(oid), 0, err.why))?;
         }
         Ok(oid)
     }
 
     fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
         let start = out.len();
+        out.try_reserve(self.objects.0.len())
+            .map_err(|why| GitError::allocation(GitFile::SlabIndex, start, why))?;
         for oid in self.objects.0.keys() {
             out.push(*oid);
         }
-        out[start..].sort_unstable();
+        out.get_mut(start..).ok_or(GitError {
+            file: GitFile::SlabIndex, at: crate::offset(start), kind: ErrorKind::Malformed,
+        })?.sort_unstable();
         Ok(())
     }
 }
@@ -543,6 +694,9 @@ impl<'a> RefStore<'a> for MemStore<'a> {
     }
 
     fn write_head(&mut self, target: &RefTarget<'_>) -> Result<(), GitError> {
+        if !target.valid() {
+            return Err(GitError { file: GitFile::Head, at: 0, kind: ErrorKind::Malformed });
+        }
         self.head = Some(target.clone_in(self.refs.1));
         Ok(())
     }
@@ -550,6 +704,9 @@ impl<'a> RefStore<'a> for MemStore<'a> {
     fn read_ref(&self, name: &str, alloc: Alloc<'a>) -> Result<Option<RefTarget<'a>>, GitError> {
         if name == "HEAD" {
             return self.read_head(alloc);
+        }
+        if !ref_name_safe(name) {
+            return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed });
         }
         Ok(self.refs.0.get(name).map(|r| r.clone_in(alloc)))
     }
@@ -562,12 +719,25 @@ impl<'a> RefStore<'a> for MemStore<'a> {
         using alloc: Alloc<'a>
     {
         out.clear();
-        self.visit_refs(prefix, alloc, |entry| {
-            with alloc = alloc {
-                out.push(entry);
+        for (name, target) in self.refs.0.iter() {
+            if name.as_str().starts_with(prefix) {
+                out.push(RefEntry {
+                    name: Text::from_str_in(name.as_str(), alloc),
+                    target: target.clone_in(alloc),
+                    peeled: None,
+                });
             }
-        })?;
+        }
         out.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        for entry in out.iter_mut() {
+            let oid = match &entry.target {
+                RefTarget::Direct(oid) => Some(*oid),
+                RefTarget::Symbolic(_) => self.resolve_internal(entry.name.as_str())?,
+            };
+            if let Some(oid) = oid {
+                entry.peeled = peel_tag(self, oid, 8, alloc)?;
+            }
+        }
         Ok(())
     }
 
@@ -587,10 +757,14 @@ impl<'a> MemStore<'a> {
         updates: &[RefUpdate<'_>],
         atomic: bool,
     ) -> Result<Scratch<'a, RefUpdateStatus>, GitError> using alloc: Alloc<'a> {
+        if updates.len() > crate::index32(crate::Limits::SHIPPED.most_index_entries) {
+            return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::BudgetExceeded });
+        }
         let mut statuses = Scratch::with_capacity(updates.len());
         let mut all_ok = true;
+        let mut seen = guard(Map::new(), alloc);
         for u in updates {
-            if !ref_name_safe(u.name.as_str()) {
+            if !valid_ref_name(u.name.as_bytes()) || seen.0.insert(u.name.as_str(), ()).is_some() {
                 statuses.push(RefUpdateStatus::InvalidName);
                 all_ok = false;
                 continue;

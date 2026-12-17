@@ -7,6 +7,8 @@
 //! alone with [`Flags::UNMADE`] (last.rs), as the page form's (blaze-cli `PagesAnswer`).
 //! The driver counts reads where its page source opens each record.
 
+use core::sync::atomic::Ordering;
+
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Key, Name};
@@ -15,9 +17,45 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, LinearGuard, SharedAlloc};
 
 use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, collect_column, try_guarded_column};
 use crate::overlay::{RowFacts, Work};
+use crate::pages::bep7::sat_u32;
 use crate::pages::{Header, PagesError, StoredDefines, StoredGenReads, StoredReads, StoredRow, VerifiedPage};
+
+pub(crate) fn compact_tasks<S: StoredPages + ?Sized>(stored: &S) -> Result<&crate::TaskTable<'_>, PagesError> {
+    stored.task_table()?.ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "compact task table" })
+}
+
+// An explicit absent cell may outlive its definer. No other digest can be
+// reconstructed from a prefix without the corresponding definition.
+pub(crate) fn compact_digest(
+    page: &VerifiedPage<'_>,
+    tasks: &crate::TaskTable<'_>,
+    id: &CellId,
+    prefix: [u8; 16],
+    base: Gen,
+) -> Result<ContentId, PagesError> {
+    let full = checked_definition(page, id, Some(tasks), base)?.unwrap_or(ABSENT);
+    if crate::pages::digest_prefix16(&full) != prefix {
+        return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" });
+    }
+    Ok(full)
+}
+
+fn checked_definition(
+    page: &VerifiedPage<'_>,
+    id: &CellId,
+    tasks: Option<&crate::TaskTable<'_>>,
+    base: Gen,
+) -> Result<Option<ContentId>, PagesError> {
+    let Some((digest, serial)) = page.try_row_define_of_with_tasks(id.of, id.cell, tasks)? else {
+        return Ok(None);
+    };
+    if serial > base {
+        return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "future definition generation" });
+    }
+    Ok(Some(digest))
+}
 
 /// The driver's immutable, request-local page directory. An implementation retains each
 /// verified page (or its typed refusal), so a worker may borrow its bytes until the merge.
@@ -25,8 +63,7 @@ pub trait StoredPages: Sync {
     fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError>;
     /// [`StoredPages::page`] asked for `ask`'s purpose: a driver that counts its asks tells them
     /// by it (blaze-cli engine_answer.rs `AskedByKind`), so a growth names its reader.
-    fn page_for(&self, name: Name, ask: Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-        let _ = ask;
+    fn page_for(&self, name: Name, _ask: Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
         self.page(name)
     }
     /// Global `BEXT` [`TaskTable`](crate::TaskTable) for compact `BER7`/`BEP7` roots; `Ok(None)`
@@ -41,20 +78,19 @@ pub trait StoredPages: Sync {
             return Ok(None);
         };
         if page.is_compact() {
-            let Some(tasks) = self.task_table()? else {
-                return Ok(None);
-            };
-            let Some(row) = page.row_with_tasks(name, tasks) else {
+            let tasks = compact_tasks(self)?;
+            let Some(row) = page.try_row(name, Some(tasks))? else {
                 return Ok(None);
             };
             return Ok(Some(Header {
                 facts: row.facts,
-                reads: u32::try_from(row.reads_len()).unwrap_or(u32::MAX),
-                defines: u32::try_from(row.defines().len()).unwrap_or(u32::MAX),
-                record: page.record_with_tasks(name, tasks),
+                // Both lengths originate in u32 fields of the verified page.
+                reads: sat_u32(row.reads_len()),
+                defines: sat_u32(row.defines().len()),
+                record: page.try_record(name, Some(tasks))?,
             }));
         }
-        Ok(Header::from_page(page, name))
+        Header::try_from_page(page, name)
     }
     /// The root's findings column, including failed rows which have zero findings.
     fn finding(&self, name: Name) -> Option<u32>;
@@ -123,6 +159,15 @@ impl<'r, 'a> Entry<'r, 'a> {
 }
 
 impl<'a> Answer<'a> {
+    // A tombstone is an empty override. Only an absent entry consults stored pages.
+    fn resident_file_tasks(&self, file: Name) -> Option<&[Name]> {
+        match self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
+            Some(Some(names)) => Some(names.as_slice()),
+            Some(None) => Some(&[]),
+            None => self.by_file.get(&file).map(|names| names.as_slice()),
+        }
+    }
+
     /// Open a request over a stored directory. The caller supplies the root's sparse
     /// findings and owed columns in the corresponding tables before handing it to the engine.
     pub fn from_pages(stored: &'a dyn StoredPages, serial: Gen, alloc: SharedAlloc<'a>) -> Self {
@@ -143,16 +188,34 @@ impl<'a> Answer<'a> {
 
     fn page(&self, name: Name, ask: Ask) -> Result<Option<&VerifiedPage<'_>>, LastError> {
         match self.stored {
-            Some(stored) => stored.page_for(name, ask).map_err(LastError::Pages),
+            Some(stored) => stored.page_for(name, ask).map_err(|error| self.page_refusal(error)),
             None => Ok(None),
         }
     }
 
-    fn task_table(&self) -> Result<Option<&crate::TaskTable<'_>>, LastError> {
-        match self.stored {
-            Some(stored) => stored.task_table().map_err(LastError::Pages),
-            None => Ok(None),
+    fn task_table(&self) -> Result<&crate::TaskTable<'_>, LastError> {
+        let stored = self.stored.ok_or(LastError::Pages(PagesError::Base { serial: self.serial }))?;
+        compact_tasks(stored).map_err(|error| self.page_refusal(error))
+    }
+
+    fn page_refusal(&self, error: PagesError) -> LastError {
+        // Infallible worker queries also use this path. Refuse their batch at merge.
+        self.invalid_page.store(true, Ordering::Release);
+        LastError::Pages(error)
+    }
+
+    // A folded answer can have a newer serial than the immutable pages it shadows.
+    fn stored_serial(&self) -> Gen {
+        self.work.as_ref().map_or(self.serial, Work::base_serial)
+    }
+
+    fn check_stored_generation(&self, serial: Gen) -> Result<(), LastError> {
+        if serial > self.stored_serial() {
+            return Err(self.page_refusal(PagesError::Total {
+                page: crate::pages::ROOT_PAGE, field: "generation newer than stored answer",
+            }));
         }
+        Ok(())
     }
 
     fn entry(&self, name: Name) -> Result<Option<Entry<'_, 'a>>, LastError> {
@@ -166,32 +229,35 @@ impl<'a> Answer<'a> {
             return Ok(None);
         };
         let tasks = if page.is_compact() || page.is_global_delta() {
-            let Some(table) = self.task_table()? else { return Ok(None) };
-            Some(table)
+            Some(self.task_table()?)
         } else {
             None
         };
-        let row = match tasks {
-            Some(table) => page.row_with_tasks(name, table),
-            None => page.row(name),
-        };
+        let row = page.try_row(name, tasks).map_err(|error| self.page_refusal(error))?;
+        if let Some(stored) = row {
+            self.check_stored_generation(stored.facts.serial)?;
+        }
         Ok(row.map(|row| Entry::Stored(row, tasks)))
     }
 
     fn row_header(&self, name: Name) -> Result<Option<(RowFacts, u32, u32)>, LastError> {
-        let owned = |row: &Row<'_>| (
-            RowFacts::of(row),
-            u32::try_from(row.reads.len()).unwrap_or(u32::MAX),
-            u32::try_from(row.defines.len()).unwrap_or(u32::MAX),
-        );
+        let owned = |row: &Row<'_>| {
+            let reads = LastError::row_count(name, "reads", row.reads.len())?;
+            let defines = LastError::row_count(name, "defines", row.defines.len())?;
+            Ok((RowFacts::of(row), reads, defines))
+        };
         if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
-            return Ok(slot.as_ref().map(owned));
+            return slot.as_ref().map(owned).transpose();
         }
         if let Some(row) = self.rows.get(&name) {
-            return Ok(Some(owned(row)));
+            return owned(row).map(Some);
         }
         let Some(source) = self.stored else { return Ok(None) };
-        Ok(source.header(name).map_err(LastError::Pages)?.map(|header| (header.facts, header.reads, header.defines)))
+        let Some(header) = source.header(name).map_err(|error| self.page_refusal(error))? else {
+            return Ok(None);
+        };
+        self.check_stored_generation(header.facts.serial)?;
+        Ok(Some((header.facts, header.reads, header.defines)))
     }
 
     /// A point read after applying the request's changes. An owed plan alone has no row.
@@ -244,23 +310,37 @@ impl<'a> Answer<'a> {
         Ok(())
     }
 
-    fn cell_moved_at(&self, id: &CellId) -> Result<Option<Gen>, LastError> {
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.cells.get(id)) {
-            return Ok(slot.map(|(_, at)| at));
-        }
-        if let Some(&(_, at)) = self.cells.get(id) {
-            return Ok(Some(at));
-        }
-        let Some(page) = self.page(id.of, Ask::Cell(id.cell))? else {
+    // A sparse answer may omit CELLS for an unread definition. Recover its
+    // digest, but never invent a movement time for an existing reader.
+    pub(crate) fn sparse_cell(
+        &self, page: &VerifiedPage<'_>, id: &CellId, tasks: Option<&crate::TaskTable<'_>>,
+    ) -> Result<Option<(ContentId, Gen)>, LastError> {
+        let Some(digest) = checked_definition(page, id, tasks, self.stored_serial()).map_err(|error| self.page_refusal(error))? else {
             return Ok(None);
         };
-        if page.is_compact() {
-            let Some(tasks) = self.task_table()? else {
-                return Ok(None);
-            };
-            return Ok(page.cell_prefix(id, Some(tasks)).map(|(_, moved_at)| moved_at));
+        if digest == ABSENT {
+            return Ok(None);
         }
-        Ok(page.cell(id).map(|(_, at)| at))
+        if let Some(readers) = self.page(crate::pages::readers_slot(id), Ask::Readers)? {
+            // Untouched compact pages can still name retired readers. Only
+            // live readers need a stamp, and an unknown id is never retired.
+            let observed = if readers.is_compact() {
+                let table = self.task_table()?;
+                let mut ids = readers.readers_ids(id, Some(table));
+                ids.any(|raw| {
+                    let task = crate::TaskId(raw);
+                    table.is_live(task) || table.raw_name_of(task).is_none()
+                }) || !ids.is_empty()
+            } else {
+                !readers.readers_ids(id, None).is_empty()
+            };
+            if observed {
+                return Err(self.page_refusal(PagesError::Total {
+                    page: crate::pages::ROOT_PAGE, field: "missing cell generation",
+                }));
+            }
+        }
+        Ok(Some((digest, self.stored_serial())))
     }
 
     fn cell_entry(&self, id: &CellId) -> Result<Option<(ContentId, Gen)>, LastError> {
@@ -274,33 +354,36 @@ impl<'a> Answer<'a> {
             return Ok(None);
         };
         if page.is_compact() {
-            let Some(tasks) = self.task_table()? else {
-                return Ok(None);
-            };
+            let tasks = self.task_table()?;
             let Some((prefix, moved_at)) = page.cell_prefix(id, Some(tasks)) else {
-                return Ok(None);
+                return self.sparse_cell(page, id, Some(tasks));
             };
-            // Compact `BEP8` stores a 16-byte BLAKE3 prefix in `CELLS`; recover the full 32-byte
-            // digest from the definer's `Cell`-sorted `ROWS.defines` in O(log D) without decoding
-            // `row_facts_v7`.
-            let full = page
-                .row_define_of_with_tasks(id.of, id.cell, Some(tasks))
-                .filter(|d| crate::pages::digest_prefix16(d) == prefix)
-                .unwrap_or_else(|| {
-                    let mut bytes = [0u8; 32];
-                    if let Some(dst) = bytes.get_mut(..prefix.len()) {
-                        dst.copy_from_slice(&prefix);
-                    }
-                    ContentId(bytes)
-                });
+            self.check_stored_generation(moved_at)?;
+            // Compact `BEP9` stores a 16-byte BLAKE3 prefix in `CELLS`; recover the full 32-byte
+            // digest from the definer's sorted `ROWS.defines` after checking its generation.
+            let full = compact_digest(page, tasks, id, prefix, self.stored_serial()).map_err(|error| self.page_refusal(error))?;
             return Ok(Some((full, moved_at)));
         }
-        Ok(page.cell(id))
+        self.full_cell(page, id)
+    }
+
+    fn full_cell(&self, page: &VerifiedPage<'_>, id: &CellId) -> Result<Option<(ContentId, Gen)>, LastError> {
+        let Some((digest, at)) = page.cell(id) else {
+            return self.sparse_cell(page, id, None);
+        };
+        self.check_stored_generation(at)?;
+        let definition = checked_definition(page, id, None, self.stored_serial()).map_err(|error| self.page_refusal(error))?;
+        if definition.is_some_and(|defined| defined != digest) {
+            return Err(self.page_refusal(PagesError::Total {
+                page: crate::pages::ROOT_PAGE, field: "cell definition digest",
+            }));
+        }
+        Ok(Some((digest, at)))
     }
 
     /// Presence in the cell table, including an explicitly stored absent digest.
     pub fn has_cell(&self, id: &CellId) -> Result<bool, LastError> {
-        Ok(self.cell_moved_at(id)?.is_some())
+        Ok(self.cell_entry(id)?.is_some())
     }
 
     pub fn current_owed_tasks(&self) -> &SMap<'a, Name, Planned> {
@@ -329,7 +412,7 @@ impl<'r> MemReads<'r> {
         // supplies the cell id, and MemReads discards its placeholder digest.
         let inner = match tasks {
             Some(table) if row.is_gen_reads() => ReadsInner::Gen(row.gen_reads_with_tasks(table)),
-            _ => ReadsInner::Seen(MemSeen::Stored(row.reads())),
+            Some(_) | None => ReadsInner::Seen(MemSeen::Stored(row.reads())),
         };
         Self { inner }
     }
@@ -420,7 +503,16 @@ impl<'a> LastAnswer for Answer<'a> {
         Self: 'r;
 
     fn refusal(&self) -> Option<LastError> {
-        self.stored.and_then(StoredPages::refusal).map(LastError::Pages)
+        // A failed fold remains visible to the next request and to read_audit callers.
+        if let Some(Err(error)) = &self.read_audit {
+            return Some(*error);
+        }
+        self.stored.and_then(StoredPages::refusal).map(LastError::Pages).or_else(|| {
+            self.invalid_page.load(Ordering::Acquire).then_some(LastError::Pages(PagesError::Total {
+                page: crate::pages::ROOT_PAGE,
+                field: "stored page or compact task table",
+            }))
+        })
     }
 
     fn serial(&self) -> Serial {
@@ -501,37 +593,27 @@ impl<'a> LastAnswer for Answer<'a> {
             return Ok(Some(None));
         };
         let tasks = if page.is_compact() || page.is_global_delta() {
-            let Some(t) = self.task_table()? else {
-                return Ok(Some(None));
-            };
-            Some(t)
+            Some(self.task_table()?)
         } else {
             None
         };
-        let stored = match tasks {
-            Some(t) => page.row_with_tasks(task, t),
-            None => page.row(task),
-        };
-        let Some(stored) = stored else {
+        let Some(stored) = page.try_row(task, tasks).map_err(|error| self.page_refusal(error))? else {
             return Ok(Some(None));
         };
         let mut facts = stored.facts;
+        self.check_stored_generation(facts.serial)?;
         if let Some(planned) = self.current_owed_tasks().get(&task) {
             facts.phase = planned.phase;
             facts.file = planned.file;
             facts.source = planned.source;
         }
-        let mut reads = guarded_column(stored.reads_len(), alloc);
-        reads.extend_from_iter(MemReads::stored(&stored, tasks));
-        let defs = stored.defines();
-        let mut defines = guarded_column(defs.len(), alloc);
-        for (cell, digest) in defs {
-            defines.push((cell, CellDigest::of(&digest)));
-        }
+        let mut reads = try_guarded_column(stored.reads_len(), alloc)?;
+        reads.try_extend_from_iter(MemReads::stored(&stored, tasks))?;
         let has_grown = self.work.as_ref().is_some_and(|w| w.by_file.contains_key(&task))
             || self.by_file.contains_key(&task)
             || page.has_file_with_tasks(task, tasks);
-        Ok(Some(Some((facts, LinearGuard::dismiss(reads), LinearGuard::dismiss(defines), has_grown))))
+        let defines = collect_column(stored.defines().map(|(cell, digest)| (cell, CellDigest::of(&digest))))?;
+        Ok(Some(Some((facts, LinearGuard::dismiss(reads), defines, has_grown))))
     }
 
     fn reads(&self, task: Name) -> Option<MemReads<'_>> {
@@ -581,62 +663,32 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn stands(&self, task: Name) -> Option<bool> {
-        if let Some(mut reads) = self.seen(task) {
-            return Some(reads.all(|(id, seen)| self.cell(&id) == seen));
-        }
-        let Some(Entry::Stored(row, tasks)) = self.entry(task).ok()? else {
-            return None;
+        let stands = if let Some(mut reads) = self.seen(task) {
+            reads.all(|(id, seen)| self.content_eq(id, &seen))
+        } else {
+            let Some(Entry::Stored(row, tasks)) = self.entry(task).ok()? else {
+                return None;
+            };
+            let serial = Serial(row.facts.serial.0);
+            MemReads::stored(&row, tasks).all(|id| self.moved(id) <= serial)
         };
-        let serial = Serial(row.facts.serial.0);
-        Some(MemReads::stored(&row, tasks).all(|id| self.moved(id) <= serial))
+        self.refusal().is_none().then_some(stands)
     }
 
     /// A read list is in read order (engine.rs invariant 9), or canonical cell order on compact
     /// generation-checked rows: the cell is found by a binary search, O(log reads).
     fn read_of(&self, task: Name, cell: CellId) -> Result<ReadOf, LastError> {
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&task)) {
-            return Ok(match slot {
-                Some(row) => {
-                    let (seen, compared) = row.read_of(&cell);
-                    ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
-                }
-                None => ReadOf { found: Found::NotRead, compared: 0 },
-            });
-        }
-        if let Some(row) = self.rows.get(&task) {
-            let (seen, compared) = row.read_of(&cell);
-            return Ok(ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared });
-        }
-        let Some(page) = self.page(task, Ask::Row)? else {
-            return Ok(ReadOf { found: Found::NotRead, compared: 0 });
-        };
-        if page.is_gen_reads() {
-            let tasks = if page.is_compact() || page.is_global_delta() {
-                let Some(t) = self.task_table()? else {
-                    return Ok(ReadOf { found: Found::NotRead, compared: 0 });
-                };
-                Some(t)
-            } else {
-                None
-            };
-            return Ok(match page.row_read_of_gen_with_tasks(task, &cell, tasks) {
-                Some((row_serial, Some(_), compared)) => {
-                    ReadOf { found: Found::ReadAt(Serial(row_serial.0)), compared }
-                }
-                Some((_, None, compared)) => ReadOf { found: Found::NotRead, compared },
-                None => ReadOf { found: Found::NotRead, compared: 0 },
-            });
-        }
-        let row = if page.is_compact() {
-            let Some(tasks) = self.task_table()? else {
-                return Ok(ReadOf { found: Found::NotRead, compared: 0 });
-            };
-            page.row_with_tasks(task, tasks)
-        } else {
-            page.row(task)
-        };
-        Ok(match row {
-            Some(row) => {
+        Ok(match self.entry(task)? {
+            Some(Entry::Owned(row)) => {
+                let (seen, compared) = row.try_read_of(&cell)?;
+                ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
+            }
+            Some(Entry::Stored(row, Some(tasks))) if row.is_gen_reads() => {
+                let (position, compared) = row.read_of_gen(&cell, tasks);
+                let found = position.map_or(Found::NotRead, |_| Found::ReadAt(Serial(row.facts.serial.0)));
+                ReadOf { found, compared }
+            }
+            Some(Entry::Stored(row, _)) => {
                 let (seen, compared) = row.read_of(&cell);
                 ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
             }
@@ -655,10 +707,7 @@ impl<'a> LastAnswer for Answer<'a> {
             return Ok(None);
         }
         let tasks = if page.is_compact() {
-            let Some(t) = self.task_table()? else {
-                return Ok(Some(false));
-            };
-            Some(t)
+            Some(self.task_table()?)
         } else {
             None
         };
@@ -672,32 +721,36 @@ impl<'a> LastAnswer for Answer<'a> {
         if let Some(&(digest, _)) = self.cells.get(&cell) {
             return digest == *want;
         }
-        let Ok(Some(page)) = self.page(cell.of, Ask::Cell(cell.cell)) else {
-            return *want == ABSENT;
+        let page = match self.page(cell.of, Ask::Cell(cell.cell)) {
+            Ok(Some(page)) => page,
+            Ok(None) => return *want == ABSENT,
+            Err(_) => return false,
         };
         if page.is_compact() {
-            let Ok(Some(tasks)) = self.task_table() else {
-                return *want == ABSENT;
+            let Ok(tasks) = self.task_table() else {
+                return false;
             };
-            let Some((prefix, _)) = page.cell_prefix(&cell, Some(tasks)) else {
-                return *want == ABSENT;
+            let Some((prefix, at)) = page.cell_prefix(&cell, Some(tasks)) else {
+                return match self.sparse_cell(page, &cell, Some(tasks)) {
+                    Ok(value) => value.map_or(ABSENT, |(digest, _)| digest) == *want,
+                    Err(_) => false,
+                };
             };
-            if prefix != crate::pages::digest_prefix16(want) {
+            if self.check_stored_generation(at).is_err() || prefix != crate::pages::digest_prefix16(want) {
                 return false;
             }
-            let full = page
-                .row_define_of_with_tasks(cell.of, cell.cell, Some(tasks))
-                .filter(|d| crate::pages::digest_prefix16(d) == prefix)
-                .unwrap_or_else(|| {
-                    let mut bytes = [0u8; 32];
-                    if let Some(dst) = bytes.get_mut(..prefix.len()) {
-                        dst.copy_from_slice(&prefix);
-                    }
-                    ContentId(bytes)
-                });
-            return full == *want;
+            return match compact_digest(page, tasks, &cell, prefix, self.stored_serial()) {
+                Ok(full) => full == *want,
+                Err(error) => {
+                    self.page_refusal(error);
+                    false
+                }
+            };
         }
-        page.cell(&cell).map_or(ABSENT, |(digest, _)| digest) == *want
+        match self.full_cell(page, &cell) {
+            Ok(value) => value.map_or(ABSENT, |(digest, _)| digest) == *want,
+            Err(_) => false,
+        }
     }
 
     fn digest(&self, cell: CellId) -> CellDigest {
@@ -710,54 +763,65 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn moved(&self, cell: CellId) -> Serial {
-        match self.cell_moved_at(&cell).ok().flatten() {
-            Some(at) => Serial(at.0),
-            None => Serial(self.current_owed_cells().get(&cell).map_or(0, |at| at.0)),
+        match self.cell_entry(&cell) {
+            Ok(Some((_, at))) => Serial(at.0),
+            Ok(None) => Serial(self.current_owed_cells().get(&cell).map_or(0, |at| at.0)),
+            Err(_) => Serial(u64::MAX),
         }
     }
 
     fn readers(&self, cell: CellId) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
+        let mut out = try_guarded_column(0, alloc)?;
         // A page-backed answer can also carry an eager in-memory index from an earlier fold.
         // Both describe the same base, so combine them before applying the request's delta.
         if let Some(readers) = self.readers.get(&cell) {
-            out.extend_from_iter(readers.iter().copied());
+            out.try_extend_from_iter(readers.iter().copied())?;
         }
         if let Some(stored) = self.stored {
             // On its cell's own page (pages.rs `readers_slot`), not its task's.
-            if let Some(page) = stored.page_for(crate::pages::readers_slot(&cell), Ask::Readers).map_err(LastError::Pages)? {
+            if let Some(page) = stored.page_for(crate::pages::readers_slot(&cell), Ask::Readers).map_err(|error| self.page_refusal(error))? {
                 if page.is_compact() {
-                    if let Some(tasks) = stored.task_table().map_err(LastError::Pages)? {
-                        for raw_id in page.readers_ids(&cell, Some(tasks)) {
-                            if let Some(name) = tasks.name_of(crate::TaskId(raw_id)) {
-                                out.push(name);
-                            }
+                    let tasks = self.task_table()?;
+                    for raw_id in page.readers_ids(&cell, Some(tasks)) {
+                        let id = crate::TaskId(raw_id);
+                        // Untouched pages may still list retired readers, whose raw names remain.
+                        if let Some(name) = tasks.name_of(id) {
+                            out.try_push(name).map_err(|r| r.why)?;
+                        } else if tasks.raw_name_of(id).is_none() {
+                            return Err(LastError::NoName { what: "a reader", id: raw_id });
                         }
                     }
                 } else {
-                    out.extend_from_iter(page.readers(&cell));
+                    out.try_extend_from_iter(page.readers(&cell))?;
                 }
             }
         }
-        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
-        crate::readers::dedup_sorted_copy(&mut out);
+        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
+        out.dedup();
         if let Some(delta) = self.work.as_ref().and_then(|work| work.readers.edits_of(cell)) {
-            crate::readers::merge_readers(&mut *out, delta.iter(), |v, len, value| v.resize(len, value));
+            crate::readers::merge_readers(&mut out, delta.iter())?;
         }
         Ok(LinearGuard::dismiss(out))
     }
 
     fn reader_bloom(&self, cell: CellId, task: Name) -> Option<crate::overlay::ModBloom> {
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.reader_blooms.get(&(cell, task))) {
-            return *slot;
+        if let Some(work) = &self.work {
+            if let Some(slot) = work.reader_blooms.get(&(cell, task)) {
+                return *slot;
+            }
+            if work.rows.contains_key(&task) {
+                return None;
+            }
         }
         if let Some(&bloom) = self.reader_blooms.get(&(cell, task)) {
             return Some(bloom);
         }
-        let stored = self.stored?;
-        let page = stored.page_for(crate::pages::readers_slot(&cell), Ask::Readers).ok()??;
+        let Ok(Some(page)) = self.page(crate::pages::readers_slot(&cell), Ask::Readers) else {
+            return None;
+        };
         let tasks = if page.is_compact() {
-            stored.task_table().ok()?
+            let Ok(table) = self.task_table() else { return None };
+            Some(table)
         } else {
             None
         };
@@ -770,15 +834,7 @@ impl<'a> LastAnswer for Answer<'a> {
         tasks: &[Name],
         mut visit: impl FnMut(usize, crate::overlay::ModBloom),
     ) {
-        let Some(stored) = self.stored else {
-            for (index, &task) in tasks.iter().enumerate() {
-                if let Some(bloom) = self.reader_bloom(cell, task) {
-                    visit(index, bloom);
-                }
-            }
-            return;
-        };
-        if tasks.len() <= 8 || !tasks.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+        if self.stored.is_none() || tasks.len() <= 8 || !tasks.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
             for (index, &task) in tasks.iter().enumerate() {
                 if let Some(bloom) = self.reader_bloom(cell, task) {
                     visit(index, bloom);
@@ -786,7 +842,7 @@ impl<'a> LastAnswer for Answer<'a> {
             }
             return;
         }
-        let work_blooms = self.work.as_ref().filter(|work| !work.reader_blooms.is_empty());
+        let work_blooms = self.work.as_ref();
         let has_mem_blooms = !self.reader_blooms.is_empty();
         if work_blooms.is_some() || has_mem_blooms {
             for (index, &task) in tasks.iter().enumerate() {
@@ -794,17 +850,19 @@ impl<'a> LastAnswer for Answer<'a> {
                     if let Some(bloom) = *slot {
                         visit(index, bloom);
                     }
-                } else if let Some(&bloom) = self.reader_blooms.get(&(cell, task)) {
-                    visit(index, bloom);
+                } else if !work_blooms.is_some_and(|work| work.rows.contains_key(&task)) {
+                    if let Some(&bloom) = self.reader_blooms.get(&(cell, task)) {
+                        visit(index, bloom);
+                    }
                 }
             }
         }
-        let Ok(Some(page)) = stored.page_for(crate::pages::readers_slot(&cell), Ask::Readers) else {
+        let Ok(Some(page)) = self.page(crate::pages::readers_slot(&cell), Ask::Readers) else {
             return;
         };
         let table = if page.is_compact() {
-            match stored.task_table() {
-                Ok(t) => t,
+            match self.task_table() {
+                Ok(t) => Some(t),
                 Err(_) => return,
             }
         } else {
@@ -812,7 +870,7 @@ impl<'a> LastAnswer for Answer<'a> {
         };
         page.for_each_reader_bloom_with_tasks(&cell, table, |name, bloom| {
             if let Ok(index) = tasks.binary_search(&name) {
-                if work_blooms.is_some_and(|work| work.reader_blooms.contains_key(&(cell, name)))
+                if work_blooms.is_some_and(|work| work.rows.contains_key(&name) || work.reader_blooms.contains_key(&(cell, name)))
                     || (has_mem_blooms && self.reader_blooms.contains_key(&(cell, name)))
                 {
                     return;
@@ -823,21 +881,18 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn file_tasks(&self, file: Name) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
-            if let Some(names) = slot {
-                out.extend_from_iter(names.iter().copied());
-            }
-        } else if let Some(names) = self.by_file.get(&file) {
-            out.extend_from_iter(names.iter().copied());
-        } else if let Some(page) = self.page(file, Ask::File)? {
+        if let Some(names) = self.resident_file_tasks(file) {
+            return Ok(Vec::try_from_slice(names)?);
+        }
+        let mut out = try_guarded_column(0, alloc)?;
+        if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
-                if let Some(tasks) = self.task_table()? {
-                    out.extend_from_iter(page.file_tasks_with_tasks(file, tasks));
-                    crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
-                }
+                let tasks = self.task_table()?;
+                let _ = page.try_file_members(file, Some(tasks)).map_err(|error| self.page_refusal(error))?;
+                out.try_extend_from_iter(page.file_tasks_with_tasks(file, tasks))?;
+                crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
             } else {
-                out.extend_from_iter(page.file_tasks(file));
+                out.try_extend_from_iter(page.file_tasks(file))?;
             }
         }
         Ok(LinearGuard::dismiss(out))
@@ -853,41 +908,27 @@ impl<'a> LastAnswer for Answer<'a> {
             }
             None
         };
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
-            let mut out = guarded_column(0, alloc);
-            if let Some(names) = slot {
-                out.reserve(names.len());
-                for &name in names.iter() {
-                    out.push((name, row_key(name).flatten()));
-                }
-            }
-            return Ok(Some(LinearGuard::dismiss(out)));
+        if let Some(names) = self.resident_file_tasks(file) {
+            return Ok(Some(collect_column(names.iter().map(|&name| (name, row_key(name).flatten())))?));
         }
-        if let Some(names) = self.by_file.get(&file) {
-            let mut out = guarded_column(names.len(), alloc);
-            for &name in names.iter() {
-                out.push((name, row_key(name).flatten()));
-            }
-            return Ok(Some(LinearGuard::dismiss(out)));
-        }
-        let mut out = guarded_column(0, alloc);
+        let mut out = try_guarded_column(0, alloc)?;
         if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
-                if let Some(tasks) = self.task_table()? {
-                    let (cap, members) = page.file_member_keys_with_tasks_counted(file, tasks);
-                    out.reserve(cap);
-                    for (name, page_key) in members {
-                        let key = match row_key(name) {
-                            Some(overridden) => overridden,
-                            None => page_key,
-                        };
-                        out.push((name, key));
-                    }
-                    crate::readers::canonicalize(&mut out, alloc, |&(name, _)| crate::readers::name_order(name));
+                let tasks = self.task_table()?;
+                let _ = page.try_file_members(file, Some(tasks)).map_err(|error| self.page_refusal(error))?;
+                let (cap, members) = page.file_member_keys_with_tasks_counted(file, tasks);
+                out.try_reserve(cap)?;
+                for (name, page_key) in members {
+                    let key = match row_key(name) {
+                        Some(overridden) => overridden,
+                        None => page_key,
+                    };
+                    out.push((name, key));
                 }
+                crate::readers::canonicalize(&mut out, alloc, |&(name, _)| crate::readers::name_order(name))?;
             } else {
                 let members = page.file_member_keys(file);
-                out.reserve(members.len());
+                out.try_reserve(members.len())?;
                 for (name, page_key) in members {
                     let key = match row_key(name) {
                         Some(overridden) => overridden,
@@ -911,34 +952,27 @@ impl<'a> LastAnswer for Answer<'a> {
             return Ok(None);
         };
         if page.is_compact() {
-            let Some(tasks) = self.task_table()? else {
-                return Ok(None);
-            };
-            return Ok(page.planned_key_with_tasks(file, name, tasks));
+            return Ok(page.planned_key_with_tasks(file, name, self.task_table()?));
         }
         Ok(page.planned_key(file, name))
     }
 
     fn owed(&self) -> Result<Vec<Planned>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        out.extend_from_iter(self.current_owed_tasks().values().copied());
-        Ok(LinearGuard::dismiss(out))
+        Ok(collect_column(self.current_owed_tasks().values().copied())?)
     }
 
     fn owed_cells(&self) -> Result<Vec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        out.extend_from_iter(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))));
-        Ok(LinearGuard::dismiss(out))
+        Ok(collect_column(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))))?)
     }
 
     fn with_findings(&self) -> Result<Vec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
-        let mut rows = guarded_column(self.with_findings.len(), alloc);
+        let mut rows = try_guarded_column(self.with_findings.len(), alloc)?;
         for &name in self.with_findings.iter() {
             let count = match self.work.as_ref().and_then(|work| work.rows.get(&name)) {
                 Some(slot) => slot.as_ref().map(|row| row.findings),
-                None => match self.stored {
-                    Some(stored) => stored.finding(name),
-                    None => self.rows.get(&name).map(|row| row.findings),
+                None => match self.rows.get(&name) {
+                    Some(row) => Some(row.findings),
+                    None => self.stored.and_then(|stored| stored.finding(name)),
                 },
             };
             let count = count.ok_or(LastError::FindingRow { task: name })?;

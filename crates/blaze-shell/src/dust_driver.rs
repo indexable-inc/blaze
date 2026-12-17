@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -13,7 +13,6 @@ use blaze_dust::{DirEntryMeta, DustLimits, DustMachine, DustNeed, DustProgress, 
 use blaze_own::Alloc;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONCURRENT_SCANS: usize = 4;
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -28,8 +27,13 @@ struct CachedDust {
     progress: DustProgress,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDust>>> = OnceLock::new();
-static IN_FLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[derive(Default)]
+struct DustCache {
+    entries: HashMap<PathBuf, CachedDust>,
+    in_flight: HashSet<PathBuf>,
+}
+
+static CACHE: OnceLock<Mutex<DustCache>> = OnceLock::new();
 
 /// Non-blocking progressive folder size query for `dir_path`.
 ///
@@ -46,76 +50,50 @@ pub fn request_dir_size(dir_path: &Path) -> Option<DustProgress> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
 
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(dir_path)
-    {
-        let fresh = hit.dir_mtime_ns == dir_mtime_ns
-            && (!hit.progress.done || hit.updated_at.elapsed() < CACHE_TTL);
-        if fresh {
-            return Some(hit.progress);
+    let cache = CACHE.get_or_init(|| Mutex::new(DustCache::default()));
+    let root = {
+        // Reserve the path and worker slot in the same critical section as the lookup.
+        let mut state = cache.lock().unwrap_or_else(|err| err.into_inner());
+        let hit = state.entries.get(dir_path);
+        if state.in_flight.contains(dir_path) || state.in_flight.len() >= MAX_CONCURRENT_SCANS {
+            return hit.map(|entry| entry.progress);
         }
-    }
-
-    let inflight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
-    let should_spawn = inflight
-        .lock()
-        .map(|mut set| {
-            if set.contains(dir_path) {
-                false
-            } else if ACTIVE_WORKERS.load(Ordering::Relaxed) >= MAX_CONCURRENT_SCANS {
-                false
-            } else {
-                set.insert(dir_path.to_path_buf());
-                true
+        if let Some(entry) = hit {
+            if entry.dir_mtime_ns == dir_mtime_ns && entry.updated_at.elapsed() < CACHE_TTL {
+                return Some(entry.progress);
             }
-        })
-        .unwrap_or(false);
-
-    if should_spawn {
-        ACTIVE_WORKERS.fetch_add(1, Ordering::Relaxed);
+        }
+        if state.entries.len() >= 256 {
+            state.entries.retain(|_, entry| !entry.progress.done);
+        }
         let root = dir_path.to_path_buf();
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() > 256 {
-                guard.clear();
-            }
-            guard.insert(
-                root.clone(),
-                CachedDust {
-                    dir_mtime_ns,
-                    updated_at: Instant::now(),
-                    progress: DustProgress::default(),
-                },
-            );
-        }
-        let spawn_res = std::thread::Builder::new()
-            .name("blaze-dust".to_owned())
-            .spawn(move || {
-                run_dust_scan(&root, dir_mtime_ns);
-                if let Some(f) = IN_FLIGHT.get()
-                    && let Ok(mut s) = f.lock()
-                {
-                    s.remove(&root);
-                }
-                ACTIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
-            });
-        if spawn_res.is_err() {
-            if let Some(f) = IN_FLIGHT.get()
-                && let Ok(mut s) = f.lock()
-            {
-                s.remove(dir_path);
-            }
-            ACTIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
+        state.in_flight.insert(root.clone());
+        state.entries.insert(
+            root.clone(),
+            CachedDust {
+                dir_mtime_ns,
+                updated_at: Instant::now(),
+                progress: DustProgress::default(),
+            },
+        );
+        root
+    };
 
-    cache
-        .lock()
-        .ok()
-        .and_then(|g| g.get(dir_path).map(|e| e.progress))
+    let spawn_res = std::thread::Builder::new()
+        .name("blaze-dust".to_owned())
+        .spawn(move || run_dust_scan(cache, &root));
+    if let Err(err) = spawn_res {
+        let mut state = cache.lock().unwrap_or_else(|err| err.into_inner());
+        state.entries.remove(dir_path);
+        state.in_flight.remove(dir_path);
+        drop(state);
+        eprintln!("blaze-dust: cannot start scan for {}: {err}", dir_path.display());
+        return None;
+    }
+    Some(DustProgress::default())
 }
 
-fn run_dust_scan(root: &Path, dir_mtime_ns: u128) {
+fn run_dust_scan(cache: &Mutex<DustCache>, root: &Path) {
     let alloc = Alloc::global();
     let root_str = root.to_string_lossy();
     let mut machine = with alloc = alloc { DustMachine::new_in(&root_str, DustLimits::INTERACTIVE) };
@@ -162,7 +140,7 @@ fn run_dust_scan(root: &Path, dir_mtime_ns: u128) {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+                    .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
                 let entry = DirEntryMeta {
                     name: &name,
                     kind,
@@ -180,28 +158,27 @@ fn run_dust_scan(root: &Path, dir_mtime_ns: u128) {
         with alloc = alloc { machine.finish_dir(); }
 
         dirs_since_publish += 1;
+        if machine.progress().done {
+            break;
+        }
         if dirs_since_publish >= 24 || last_publish.elapsed() >= Duration::from_millis(25) {
-            publish_progress(root, dir_mtime_ns, machine.progress());
+            publish_progress(cache, root, machine.progress());
             dirs_since_publish = 0;
             last_publish = Instant::now();
         }
     }
 
-    publish_progress(root, dir_mtime_ns, machine.progress());
+    publish_progress(cache, root, machine.progress());
 }
 
-fn publish_progress(root: &Path, dir_mtime_ns: u128, progress: DustProgress) {
-    if let Some(cache) = CACHE.get()
-        && let Ok(mut guard) = cache.lock()
-    {
-        guard.insert(
-            root.to_path_buf(),
-            CachedDust {
-                dir_mtime_ns,
-                updated_at: Instant::now(),
-                progress,
-            },
-        );
+fn publish_progress(cache: &Mutex<DustCache>, root: &Path, progress: DustProgress) {
+    let mut state = cache.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(entry) = state.entries.get_mut(root) {
+        entry.updated_at = Instant::now();
+        entry.progress = progress;
+    }
+    if progress.done {
+        state.in_flight.remove(root);
     }
     REVISION.fetch_add(1, Ordering::Relaxed);
 }

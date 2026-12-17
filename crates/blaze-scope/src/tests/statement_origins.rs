@@ -54,7 +54,7 @@ fn a_statement_calls_items_have_the_calls_origins() {
     let names = resolve_crates(&crates, Sysroot::default(), &One, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let krate = names.krate(0);
     let mut made = GuardedVec::new_in(g);
-    made.extend(krate.expansions.values().filter_map(|e| e.made));
+    made.extend(crate::resolve::by_item_key(&krate.expansions, g).into_iter().filter_map(|(_, e)| e.made));
     // The expansion whose text declares `needle`, its origins opened.
     let origins_of = |needle: &str, macro_name: &str| {
         let text = made.iter().find(|m| m.text.contains(needle)).unwrap_or_else(|| {

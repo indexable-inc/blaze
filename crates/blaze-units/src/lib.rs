@@ -25,8 +25,8 @@
 //! constructor rounds its argument once to the grid; a value computed two ways that lands on
 //! one grid point is one key. The interpreters' f64 is derived by one fixed conversion
 //! (`as_m`: the integer as f64 divided by 10^9, one rounding). Range: +-9.2 * 10^9 m, a
-//! kilometre ship with nanometre steps with nine orders of magnitude to spare; an operation
-//! leaving it panics (a bug at the caller, never a silent wrap). An angle unit divides a turn
+//! kilometre ship with nanometre steps with nine orders of magnitude to spare.
+//! An angle unit divides a turn
 //! by 4, 8, 12, 360 and 3600: quarter, eighth and twelfth turns and every whole degree,
 //! arc-minute and arc-second are exact, and blaze-math's `sin_cos_turns` makes the sines and
 //! cosines of the first three exact or correctly rounded.
@@ -34,6 +34,14 @@
 //! Derived quantities ([`Area`], [`Volume`], [`Mass`], [`Density`]) are f64 in base units:
 //! they are answers, not keys. A product of two lengths would need 128 bits as an integer (a
 //! square kilometre in square nanometres is 10^24) for no key that needs it.
+//!
+//! # Range and exceptional values
+//!
+//! Constructors and arithmetic returning physical quantities saturate at the nearest
+//! representable endpoint on overflow or infinity. NaN results, including zero divided
+//! by zero and zero multiplied by infinity, become zero. Dividing a nonzero quantity
+//! by signed zero saturates according to the quotient sign. Division by infinity gives
+//! zero. Plain `f64` results, including telemetry ratios, follow IEEE floating-point rules.
 //!
 //! # Units in and out by name only
 //!
@@ -53,10 +61,9 @@
 //! The end state is one type `Quantity<const D: Dim, K>`, `Dim` a struct of small integer
 //! exponents (length, angle, mass, time, bytes), with `Mul` giving `Quantity<{ D1.add(D2) }, _>`.
 //! That needs `generic_const_exprs` (and `adt_const_params` for a struct-valued parameter),
-//! incomplete on the pinned nightly, so it is not used. Every public name here is a struct a
-//! future `type Length<K = Plain> = Quantity<LENGTH, K>` can stand behind with the same
-//! constructors and accessors; the integer-held ones keep their representation as a
-//! parameter of that form.
+//! incomplete on the pinned nightly, so it is not used. The derived quantities already use integer exponents
+//! for metres and kilograms, with explicit impls for cross-dimension products and quotients.
+//! Telemetry aliases bind each kind to its dimension. Authored quantities keep their integer grid.
 //!
 //! # Printing
 //!
@@ -79,9 +86,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate std;
 
 mod exact;
 mod float;

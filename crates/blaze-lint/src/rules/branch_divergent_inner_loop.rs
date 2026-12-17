@@ -23,14 +23,13 @@ pub(crate) const RULE: Module = Module {
     template: Template::BranchDivergentInnerLoop,
     name: "branch-divergent-inner-loop",
     lint: "branch_divergent_inner_loop",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "branch-divergent-inner-loop",
         message: "unbounded or data-dependent `while`/`loop` inside a GPU shader causes \
                   warp/wavefront divergence: use a bounded `for` loop, branchless selection, or \
-                  `gpu::worklist::Worklist` wave compaction \
-                  (`#[allow(blaze::branch_divergent_inner_loop)]` to silence)",
+                  `gpu::worklist::Worklist` wave compaction",
     }],
 };
 
@@ -45,17 +44,17 @@ struct Frame {
 struct WhileHeader {
     at: usize,
     end: usize,
-    ray_query: bool,
 }
 
 pub(crate) struct Stream {
     frames: Vec<Frame>,
     headers: Vec<WhileHeader>,
+    last_proceed: Option<usize>,
 }
 
 impl Stream {
     pub(crate) fn new() -> Self {
-        Self { frames: Vec::new(), headers: Vec::new() }
+        Self { frames: Vec::new(), headers: Vec::new(), last_proceed: None }
     }
 
     pub(crate) fn finish(self, alloc: Alloc<'_>) {
@@ -69,33 +68,35 @@ impl Stream {
         }
         while self.headers.last().is_some_and(|header| i >= header.end) {
             let Some(header) = self.headers.pop() else { break };
-            if !header.ray_query {
+            // A single monotone cursor replaces updating every active header
+            // at every call. Headers expire before we inspect the body.
+            if !self.last_proceed.is_some_and(|at| header.at < at && at < header.end) {
                 sink.report(view.span(header.at, header.end - 1), BRANCH_DIVERGENT_INNER_LOOP);
             }
         }
-        if !self.headers.is_empty() && view.is_ident(i, "proceed") && view.punct(i + 1, b'(')
-            && (view.tok(i).is_some_and(|tok| tok.after_dot())
-                || (i >= 3 && view.colons(i - 2) && view.is_ident(i - 3, "RayQuery")))
-        {
-            for header in self.headers.iter_mut() {
-                if i + 1 < header.end {
-                    header.ray_query = true;
-                }
+        let Some(tok) = view.tok(i) else { return };
+        if tok.in_comptime() || tok.in_attr() {
+            return;
+        }
+        if !self.headers.is_empty() && view.is_ident(i, "proceed") {
+            let qualified = i >= 3 && view.colons(i - 2) && view.is_ident(i - 3, "RayQuery");
+            let call = (tok.after_dot() || qualified) && view.punct(i + 1, b'(');
+            if call || (qualified && crate::loop_tokens::terminal_target(view, i)
+                && super::scope_track::piped_path(view, i - 3))
+            {
+                self.last_proceed = Some(i);
             }
         }
-        let Some(tok) = view.tok(i) else { return };
-        if let Some(frame) = self.frames.last_mut()
-            && i > frame.open
-            && i >= frame.skip_to
-        {
+        let active = self.frames.last_mut().filter(|frame| i > frame.open && i >= frame.skip_to);
+        if let Some(frame) = active {
             if let Some(end) = nested_item_end(view, i) {
                 frame.skip_to = end + 1;
-            } else if !tok.in_attr() && !tok.after_dot() && !tok.after_colons() {
+            } else if !tok.after_dot() && !tok.after_colons() {
                 match view.ident(i) {
                     Some("while") if !is_locally_allowed(view, i, "branch_divergent_inner_loop") => {
                         if let Some(end) = find_loop_body_open(view, i + 1).filter(|&open| open < frame.close) {
                             with alloc = sink.alloc {
-                                self.headers.push(WhileHeader { at: i, end, ray_query: false });
+                                self.headers.push(WhileHeader { at: i, end });
                             }
                         }
                     }
@@ -104,17 +105,18 @@ impl Stream {
                     {
                         sink.report(view.span(i, i), BRANCH_DIVERGENT_INNER_LOOP);
                     }
-                    _ => {}
+                    Some(_) | None => {}
                 }
             }
         }
-        if !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
+        if !tok.after_dot() && !tok.after_colons()
             && view.is_ident(i, "fn")
             && fn_has_gpu_attr(view, i, &["kernel", "fragment"])
-            && let Some((_, _, open, close)) = find_fn_parts(view, i)
         {
-            with alloc = sink.alloc {
-                self.frames.push(Frame { open, close, skip_to: 0 });
+            if let Some((_, _, open, close)) = find_fn_parts(view, i) {
+                with alloc = sink.alloc {
+                    self.frames.push(Frame { open, close, skip_to: 0 });
+                }
             }
         }
     }
@@ -142,6 +144,13 @@ mod tests {
         let deny = RootMarks::read("#![deny(blaze::branch_divergent_inner_loop)]\nfn f() {}");
         assert!(deny.rules(Step::Rust.rules()).runs(R));
         assert!(deny.levels(Step::Rust.levels()).of(R) == Level::Error);
+    }
+
+    #[test]
+    fn ray_query_pipe_only_exempts_its_own_runtime_header() {
+        let text = "#[gpu::kernel] fn k() { comptime { loop { break; } }
+            while rq |> RayQuery::proceed { hit(); } while cond() { step(); } }";
+        assert_eq!(found(R, text, FILE), [("branch-divergent-inner-loop", "while cond()")]);
     }
 
     #[test]

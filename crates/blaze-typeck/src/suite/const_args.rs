@@ -90,8 +90,8 @@ fn a_repeat_of_the_owners_const_parameter() {
     let c = check_body(&fx, &b, f, root, Plant::None, InferPlant::None);
     assert!(c.diags.is_empty(), "{:?}", c.diags);
     let types = c.types.view();
-    let PNode::Array(elem, got) = types.node(c.expr_ty[rep.0 as usize]).expect("the repeat's type") else {
-        panic!("the repeat is no array: {:?}", types.node(c.expr_ty[rep.0 as usize]));
+    let PNode::Array(elem, got) = types.node(c.expr_ty[rep.ix()]).expect("the repeat's type") else {
+        panic!("the repeat is no array: {:?}", types.node(c.expr_ty[rep.ix()]));
     };
     assert_eq!(types.node(elem).expect("the element"), PNode::Uint(UintTy::U8));
     assert_eq!(types.node(got).expect("the length"), PNode::ConstParam(0));

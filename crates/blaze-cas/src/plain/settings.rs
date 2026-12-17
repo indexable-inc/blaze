@@ -35,7 +35,7 @@ impl<A: core::alloc::Allocator + Clone> FromValue<A> for Settings {
             let durable = f.take_opt("durable")?.unwrap_or(false);
             let org = match f.cursor_opt("org")? {
                 Some(org) if !org.is_null() => Some(org.text()?.to_owned()),
-                _ => None,
+                Some(_) | None => None,
             };
             let trusted_writer = f.take_opt("trusted_writer")?.unwrap_or(false);
             Ok(Settings { cap_mib, max_store_bytes, durable, org, trusted_writer })

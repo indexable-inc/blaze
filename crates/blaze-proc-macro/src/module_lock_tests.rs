@@ -12,6 +12,7 @@
 use blaze_fetch::correct::Table;
 use blaze_manifest::lock::{Lock, LockRefused};
 
+use crate::TestValue;
 use super::{ClosureError, LockedPackages, sha256_hex};
 
 /// An excerpt of tempo's `Cargo.lock` (port27/tempo-deps/copy/tempo, 2026-11-21), its lines as
@@ -219,7 +220,7 @@ fn old_closure(lock: &str, name: &str, version: &str, corrections: &Table<blaze_
             let mut parts = dep.splitn(3, ' ');
             let (dep_name, dep_version, dep_source) = (parts.next().unwrap_or(""), parts.next(), parts.next().map(|it| it.trim_matches(|c| c == '(' || c == ')')));
             let mut found = packages.iter().enumerate().filter(|(_, it)| {
-                it.name == dep_name && dep_version.is_none_or(|v| it.version == v) && dep_source.is_none_or(|s| it.source == Some(s))
+                it.name == dep_name && dep_version.map_or(true, |v| it.version == v) && dep_source.map_or(true, |s| it.source == Some(s))
             });
             let (Some((index, _)), None) = (found.next(), found.next()) else {
                 return Err(Err((*dep).to_owned()));
@@ -252,7 +253,7 @@ type Compared = Vec<(String, Result<String, Result<ClosureError, String>>, Resul
 fn compare(old_text: &str, new_text: &str) -> Compared {
     let alloc = blaze_own::testing::heap().alloc();
     let table = Table::checked_in(alloc);
-    let lock = Lock::read(new_text.as_bytes(), alloc).expect("tempo's lock excerpt reads");
+    let lock = Lock::read(new_text.as_bytes(), alloc).required("tempo's lock excerpt reads");
     let locked = LockedPackages::of_in(&lock, alloc);
     let mut out = Vec::new();
     for package in lock.packages.iter() {
@@ -346,16 +347,16 @@ name = "dev-only"
 version = "0.0.0"
 "#;
     let alloc = blaze_own::testing::heap().alloc();
-    let lock = Lock::read(text.as_bytes(), alloc).expect("lock reads");
+    let lock = Lock::read(text.as_bytes(), alloc).required("lock reads");
     let locked = LockedPackages::of_in(&lock, alloc);
-    let pm = lock.named("pm").next().expect("pm");
-    let shared = lock.named("shared").next().expect("shared");
-    let dev_only = lock.named("dev-only").next().expect("dev-only");
+    let pm = lock.named("pm").next().required("pm");
+    let shared = lock.named("shared").next().required("shared");
+    let dev_only = lock.named("dev-only").next().required("dev-only");
 
     // Control: walking Cargo.lock directly hits `dev-only` and refuses it as unpinned.
     let via_lock = locked
         .closure_with("pm", "0.0.0", |id| Ok::<Option<&str>, core::convert::Infallible>((id == shared).then_some("aaa")))
-        .unwrap();
+        .required("pin lookup is infallible");
     assert_eq!(via_lock, Err(ClosureError::Unpinned { name: "dev-only".into(), version: "0.0.0".into() }));
 
     // UnitGraph closure contains only `shared`, not `dev-only`: pins cleanly and changes when
@@ -371,17 +372,17 @@ version = "0.0.0"
             },
             alloc,
         )
-        .unwrap()
-        .expect("compiled path dep pinned");
+        .required("pin lookup is infallible")
+        .required("compiled path dep pinned");
     let d2 = locked
         .closure_of_packages(pm, [shared], |id| Ok::<Option<&str>, core::convert::Infallible>((id == shared).then_some("bbb")), alloc)
-        .unwrap()
-        .expect("compiled path dep pinned");
+        .required("pin lookup is infallible")
+        .required("compiled path dep pinned");
     assert_ne!(d1.as_str(), d2.as_str(), "changing a compiled path dep's digest must change the closure key");
 
     // Negative: missing pin for an actual compiled path dep is still refused.
     let missing = locked
         .closure_of_packages(pm, [shared], |_| Ok::<Option<&str>, core::convert::Infallible>(None), alloc)
-        .unwrap();
+        .required("pin lookup is infallible");
     assert_eq!(missing, Err(ClosureError::Unpinned { name: "shared".into(), version: "0.0.0".into() }));
 }

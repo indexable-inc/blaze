@@ -9,7 +9,7 @@
 //!
 //! A crate keeps those lines in `sim-kept.tapes` beside its `Cargo.toml`: text, one tape a line,
 //! `#` comment lines and blank lines allowed. The file is an input of the build, never read at
-//! run time (rule 75): [`sim_kept!`](crate::sim_kept) expands to its `include_str!` at the call
+//! run time. Pass `include_str!` to [`File::embedded`] at the call
 //! site, and [`check_kept`] replays this test's lines FIRST, in file order, before any search. A
 //! line that does not parse fails the test naming its line. The `v<n>` of a line is its tape's
 //! format: the version of the draws that read it ([`PRIMITIVES`]). A line of another version is
@@ -37,10 +37,11 @@ use crate::text::{self, TextError};
 
 /// The version of the draws a tape is read by. A tape is a list of choices; what a choice means
 /// is the primitives' business, so a tape kept under one version can draw other values under
-/// another. 1 is the draws of today; 2 is the edge-first draws (pieces S1 and S2, behind the
-/// cargo feature `edge-first`). It is the `v<n>` a kept line is written with, its tape's format:
-/// a line of another version is not replayed but refused by name ([`KeptRefusal`]).
-pub const PRIMITIVES: u32 = if cfg!(feature = "edge-first") { 2 } else { 1 };
+/// another. Plain v4 and edge-first v3 correct signed `tiny_cap` scaling. In v1 and v2,
+/// doubling a positive signed minimum could draw the maximum instead. Edge-first v3 also
+/// makes `AnyIn` strings draw the same shape choice as `Tape::text`. Other versions are
+/// refused by name ([`KeptRefusal`]).
+pub const PRIMITIVES: u32 = if cfg!(feature = "edge-first") { 3 } else { 4 };
 
 /// The name of the file a crate keeps its lines in, beside its `Cargo.toml`.
 pub const FILE_NAME: &str = "sim-kept.tapes";
@@ -55,7 +56,7 @@ pub const KEEP: &str = "blaze-sim keep: ";
 /// The most characters of the failure's first line a report writes as the line's why.
 const WHY_MOST: usize = 160;
 
-/// A crate's kept lines, compiled in: what [`sim_kept!`](crate::sim_kept) gives.
+/// A crate's compiled-in `sim-kept.tapes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct File {
     /// The text of the crate's `sim-kept.tapes`.
@@ -67,7 +68,12 @@ pub struct File {
 }
 
 impl File {
-    #[blaze::pure]
+    /// Embed the package's kept tapes, for example from a crate root in `src/lib.rs`:
+    /// `File::embedded(env!("CARGO_PKG_NAME"), include_str!("../sim-kept.tapes"))`.
+    pub const fn embedded(crate_name: &'static str, body: &'static str) -> File {
+        Self::new(body, crate_name)
+    }
+
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -79,21 +85,6 @@ impl File {
     pub fn lines(self) -> Lines {
         Lines { file: self, rest: self.text.lines().enumerate() }
     }
-}
-
-/// The calling crate's `sim-kept.tapes` (beside its `Cargo.toml`), compiled in as a
-/// [`kept::File`](crate::kept::File). The file has to exist: an empty one, or one of comment
-/// lines, keeps nothing.
-///
-/// `const KEPT: blaze_sim::kept::File = blaze_sim::sim_kept!();`
-#[macro_export]
-macro_rules! sim_kept {
-    () => {
-        $crate::kept::File::new(
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/sim-kept.tapes")),
-            env!("CARGO_PKG_NAME"),
-        )
-    };
 }
 
 /// One kept line, parsed; it borrows the file's text.
@@ -141,9 +132,8 @@ impl Iterator for Lines {
 /// Splits one line that is not blank nor a comment, trailing white space cut, into its test
 /// path, version and tape text, the tape checked to parse.
 fn parse(content: &'static str) -> Result<(&'static str, u32, &'static str), LineProblem> {
-    let content = match content.find('#') {
-        Some(hash) => {
-            let before = &content[..hash];
+    let content = match content.split_once('#') {
+        Some((before, _)) => {
             if !before.ends_with(' ') {
                 return Err(LineProblem::NoSpaceBeforeComment);
             }
@@ -160,7 +150,7 @@ fn parse(content: &'static str) -> Result<(&'static str, u32, &'static str), Lin
     let (version, tape) = rest.split_once(' ').unwrap_or((rest, ""));
     let version = version_of(version)?;
     // Only whether it parses: the replay parses it again into the tape it hands the search.
-    text::parse_in(tape, crate::Root::default()).map_err(LineProblem::Tape)?;
+    text::validate(tape).map_err(LineProblem::Tape)?;
     Ok((test, version, tape))
 }
 
@@ -283,20 +273,19 @@ pub fn unknown(file: File, known: &[&str]) -> Result<(), KeptError> {
     Ok(())
 }
 
-/// For a crate's ONE test that lists its sim tests: panics naming the first line of `file` that
+/// For a crate's ONE test that lists its sim tests: returns the first line of `file` that
 /// does not parse or is kept for a test not in `known` (a test renamed or removed). One test
 /// alone cannot see a line kept for no test; the crate's list can. Prints each line kept under
 /// other primitives by name, as `check_kept` does: a refusal, not a failure.
 #[track_caller]
-pub fn all_known(file: File, known: &[&str]) {
-    if let Err(error) = unknown(file, known) {
-        panic!("{error}");
-    }
-    for line in file.lines().map_while(Result::ok) {
-        if let Some(refusal) = KeptRefusal::of(file, &line) {
+pub fn all_known(file: File, known: &[&str]) -> Result<(), KeptError> {
+    unknown(file, known)?;
+    for line in file.lines() {
+        if let Some(refusal) = KeptRefusal::of(file, &line?) {
             say_refused(refusal);
         }
     }
+    Ok(())
 }
 
 /// A kept line this build does not replay. Never a failure: printed by name, and the search finds
@@ -310,7 +299,6 @@ pub enum KeptRefusal {
 
 impl KeptRefusal {
     /// The refusal of `line` of `file`, when this build does not replay it.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -414,18 +402,15 @@ pub(crate) fn write_line_with(
 pub(crate) fn keep_lines(
     out: &mut impl fmt::Write,
     failed: &Failed,
+    values: &[u64],
     place: &str,
     at: &Location<'_>,
 ) -> fmt::Result {
-    // `RecordIn::values_in` and `text::print` take the tape as a list; the report's own list is
-    // inside `report_failed`, so the keep line reads the record once more.
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    failed.least.values_in(&mut values);
     write!(out, "\n{KEEP}")?;
-    match write_line(out, place, PRIMITIVES, &values, DATE_TO_FILL, &failed.failure.text) {
+    match write_line(out, place, PRIMITIVES, values, DATE_TO_FILL, &failed.failure.text) {
         Ok(()) => write!(
             out,
-            "\n  add it to {FILE_NAME} beside the Cargo.toml of the crate holding {}, with today's date for {DATE_TO_FILL}, and replay it first with `blaze_sim::check_kept(config, blaze_sim::sim_kept!(), body)`",
+            "\n  add it to {FILE_NAME} beside the Cargo.toml of the crate holding {}, with today's date for {DATE_TO_FILL}, and pass the file from `blaze_sim::kept::File::embedded` to `blaze_sim::check_kept(config, kept, body)`",
             at.file()
         ),
         Err(LineRefused::Write(error)) => Err(error),
@@ -466,8 +451,8 @@ impl fmt::Display for Test<'_> {
     }
 }
 
-/// `check` with this test's kept failures replayed FIRST (piece S3): the lines of `kept` (from
-/// [`sim_kept!`](crate::sim_kept), the crate's `sim-kept.tapes` compiled in) whose test path is
+/// `check` with this test's kept failures replayed first. Lines from
+/// [the embedded file](File::embedded) whose test path is
 /// this test's, the one `report` names it by, each run alone on its tape in file order; then
 /// `check(config, body)`, the search (which ends in `check_given`), with what the person or the
 /// runner gave. A kept tape that does not pass panics with `kept tape replayed first: case <k> of
@@ -638,9 +623,11 @@ fn replay<O: Outcome>(
                     problem: LineProblem::Tape(error),
                 })
             })?;
-            // A kept tape runs alone, so a point it does not reach is no failure of it.
+            // A replay is one case. Search waives reach for it, and only the following
+            // full run can enforce variation across passing cases.
             let given = Given { seed: None, seeds: None, tape: Some(tape) };
-            let verdict = search(config.clone().must_reach(&[]).given(given), &mut *body);
+            let single = config.clone().observe(crate::ObserveMode::Observe).given(given);
+            let verdict = search(single, &mut *body);
             if !matches!(verdict, Verdict::Passed(_)) {
                 return Err(KeptFailed::Replay(ReplayFailed {
                     case,
@@ -654,6 +641,17 @@ fn replay<O: Outcome>(
         let refused = say_replayed(file, test, of, versions);
         Ok(Replayed { kept: of, refused })
     })
+}
+
+#[test]
+fn kept_replay_precedes_variation_enforcement() {
+    let at = Location::caller();
+    let path = with_test_name(|name| Test { name, at }.to_string());
+    let text = format!("{path} v{PRIMITIVES} 1").leak();
+    let config = Config::cases(10).observe(crate::ObserveMode::Enforce);
+    let mut body = |tape: &Tape| assert_eq!(tape.next_u64("value"), 1);
+    let result = replay(&config, File::new(text, "test"), at, Versions::This, &mut body);
+    assert!(matches!(result, Ok(Replayed { kept: 1, refused: 0 })));
 }
 
 /// Prints the line of a test's kept tapes that all passed.
@@ -697,7 +695,5 @@ fn say_refused(refusal: KeptRefusal) {
     println!("{refusal}");
 }
 
-// Declared after `sim_kept!` so the tests name it by textual scope: `crate::sim_kept!` is refused
-// inside the crate ("macro-expanded `macro_export` macros ... cannot be referred to by absolute paths").
 #[cfg(test)]
 mod tests;

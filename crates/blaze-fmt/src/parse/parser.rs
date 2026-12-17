@@ -4,7 +4,8 @@
 //! a construct the lowering does not cover yet is a parse error, and rustfmt leaves the file
 //! alone.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use crate::ast::{self, attr};
 use crate::parse::lexer::{self, StripTokens};
 use crate::parse::lower::{DelimIndex, Lower};
 use crate::parse::stream::parse_ra;
-use crate::span::{BytePos, SourceFile, Span, sym};
+use crate::span::{SourceFile, Span, sym};
 use syntax::view::{self as ra, AstNode};
 
 use crate::Input;
@@ -61,7 +62,11 @@ impl<'a> ParserBuilder<'a> {
             Input::File(ref path) => load_file(psess, path, None)?,
             Input::Text(text) => psess
                 .source_map()
-                .new_source_file(crate::span::FileName::Custom("stdin".to_owned()), text),
+                .try_new_source_file(crate::span::FileName::Custom("stdin".to_owned()), text)
+                .map_err(|e| {
+                    psess.emit_error(Span::default(), format!("couldn't load stdin: {e}"));
+                    ParserError::ParserCreationError
+                })?,
         };
         Ok(Parser { psess, file })
     }
@@ -110,12 +115,17 @@ fn parse_mod(psess: &ParseSess, file: &SourceFile) -> Option<ast::Crate> {
     let parse = match parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile) {
         Ok(parse) => parse,
         Err((offset, message)) => {
-            let at = base + BytePos(offset as u32);
+            let at = base
+                .checked_add(offset.min(src.len()))
+                .unwrap_or_else(|| file.end_position());
             psess.emit_error(Span::with_root_ctxt(at, at), message);
             return None;
         }
     };
-    let tree = ra::SourceFile::cast(parse.root()).expect("a source file parses to one");
+    let Some(tree) = ra::SourceFile::cast(parse.root()) else {
+        psess.emit_error(Span::with_root_ctxt(base, base), "expected a source file");
+        return None;
+    };
     let lower = Lower::new(base, edition, &delims);
     let krate = lower.krate(tree);
     match lower.finish() {

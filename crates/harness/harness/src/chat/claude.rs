@@ -29,20 +29,33 @@ use std::collections::{HashMap, HashSet};
 /// The content block that gives Claude the picture at `path`: its bytes, base64, under the media type its header names,
 /// in `a`. A picture that cannot be read by now (the daemon checked it as the message came) is a text block saying so,
 /// naming it.
-fn image_block(path: &str, a: H) -> Value {
-    match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| super::picture_type(&b).map(|t| (t, b)).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())) {
-        Ok((media, bytes)) => value!(in a; {"type": "image", "source": {"type": "base64", "media_type": media, "data": base64(&bytes)}}),
+fn image_block(path: &str, remaining: &mut u64, a: H) -> Value {
+    use std::io::Read;
+    let image = super::open_picture(path, remaining).map_err(|e| format!("{e:#}")).and_then(|(file, len)| {
+        let mut bytes = Vec::new();
+        let read = file.take(len).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if u64::try_from(read).map_err(|e| format!("invalid picture length: {e}"))? != len {
+            return Err(format!("picture shortened while reading ({read} of {len} bytes)"));
+        }
+        let media = super::picture_type(&bytes).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())?;
+        base64(&bytes).map(|data| (media, data))
+    });
+    match image {
+        Ok((media, data)) => value!(in a; {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}),
         Err(e) => value!(in a; {"type": "text", "text": format!("[the picture at {path} could not be sent: {e}]")}),
     }
 }
 
 /// `bytes` in standard padded base64, what an image block's `data` is.
-fn base64(bytes: &[u8]) -> String {
+fn base64(bytes: &[u8]) -> Result<String, String> {
     let engine = blaze_base64::STANDARD;
-    let mut text = vec![0u8; engine.encoded_len(bytes.len()).expect("a picture in memory has a base64 length")];
-    let n = engine.encode_into(bytes, &mut text).expect("the buffer is sized by `encoded_len`");
+    let len = engine.encoded_len(bytes.len()).ok_or("base64 length overflow")?;
+    let mut text = Vec::new();
+    text.try_reserve_exact(len).map_err(|e| format!("allocating the base64 buffer: {e}"))?;
+    text.resize(len, 0);
+    let n = engine.encode_into(bytes, &mut text).map_err(|e| format!("encoding base64: {e}"))?;
     text.truncate(n);
-    String::from_utf8(text).expect("base64 symbols are ASCII")
+    String::from_utf8(text).map_err(|e| format!("invalid base64 text: {e}"))
 }
 
 /// What `claude` needs, before the profile's flags, to speak stream-json on stdin and stdout.
@@ -171,11 +184,11 @@ impl Claude {
                 // what its own list resolves the launch's model to.
                 let wanted = self.launched.clone().unwrap_or_else(|| "default".to_owned());
                 let resolved = resp.k("models").items().find(|m| m.k("value").is(&wanted) || m.k("resolvedModel").is(&wanted));
-                if self.model.is_empty()
-                    && let Some(r) = resolved.and_then(|m| m.k("resolvedModel").str()).filter(|r| !r.is_empty())
-                {
-                    self.model = r.to_owned();
-                    out.push(self.session(a));
+                if self.model.is_empty() {
+                    if let Some(r) = resolved.and_then(|m| m.k("resolvedModel").str()).filter(|r| !r.is_empty()) {
+                        self.model = r.to_owned();
+                        out.push(self.session(a));
+                    }
                 }
                 out
             }
@@ -264,7 +277,8 @@ impl Claude {
         let u = v.k("message").k("usage");
         if v.k("parent_tool_use_id").is_null() && u.is_map() {
             let c = context::claude_call(u, None);
-            self.filled = Some((c.input + c.cache_read + c.cache_write + c.output, c));
+            let used = c.input.saturating_add(c.cache_read).saturating_add(c.cache_write).saturating_add(c.output);
+            self.filled = Some((used, c));
         }
         let mut out = Vec::new();
         for b in v.k("message").k("content").items() {
@@ -397,7 +411,7 @@ fn models(answer: J<'_>, a: H) -> List<ModelChoice> {
         .filter(|m| !m.id.is_empty())
         .collect();
     let aliased = |m: &ModelChoice| m.id == "default" && all.iter().any(|o| o.id != "default" && !m.model.is_empty() && o.model == m.model);
-    let mut kept = List::with_capacity_in(all.len() + OFFERED.len(), a);
+    let mut kept = List::with_capacity_in(all.len().min(256) + OFFERED.len(), a);
     kept.extend(all.iter().filter(|m| !aliased(m)).cloned());
     for &(model, name, about) in OFFERED {
         if !kept.iter().any(|m| m.model == model || m.id == model) {
@@ -452,14 +466,16 @@ fn plan(info: J<'_>, a: H) -> Option<Body> {
     };
     let mut keyed: Vec<(&str, PlanWindow)> =
         info.k("unifiedWindows").entries().filter_map(|(k, w)| Some((k, window(k, w)?))).collect();
-    if keyed.is_empty()
-        && let Some(k) = info.k("rateLimitType").str()
-    {
-        keyed.extend(window(k, info).map(|w| (k, w)));
+    if keyed.is_empty() {
+        if let Some(k) = info.k("rateLimitType").str() {
+            keyed.extend(window(k, info).map(|w| (k, w)));
+        }
     }
     keyed.sort_by_key(|&(k, _)| (window_rank(k), k));
-    let mut windows = List::with_capacity_in(keyed.len(), a);
-    windows.extend(keyed.into_iter().map(|(_, w)| w));
+    let mut windows = List::with_capacity_in(keyed.len().min(64), a);
+    for (_, w) in keyed {
+        windows.push(w);
+    }
     (!windows.is_empty()).then_some(Body::Plan { windows })
 }
 
@@ -546,8 +562,11 @@ impl super::Adapter for Claude {
     fn user(&mut self, text: &str, images: &[String]) -> Vec<String> {
         let a = self.a;
         // Each picture before the words, as Claude Code's own paste puts them: an image block of its bytes.
-        let mut content = List::with_capacity_in(images.len() + 1, a);
-        content.extend(images.iter().map(|p| image_block(p, a)));
+        let mut content = blaze_own::Vec::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
+        let mut remaining = super::PICTURE_BYTES;
+        for path in images {
+            content.push(image_block(path, &mut remaining, a));
+        }
         if !text.is_empty() || content.is_empty() {
             content.push(value!(in a; {"type": "text", "text": text}));
         }
@@ -587,48 +606,54 @@ mod tests {
     /// Claude's `rate_limit_event` lines (as a real session wrote them) are `plan` events: both windows, five-hour first,
     /// the weekly one warned past its threshold; a line that names no window's use is none; a rejected window is limited.
     #[test]
-    fn rate_limit_events_are_the_plan() {
+    fn rate_limit_events_are_the_plan() -> Result<(), &'static str> {
         let warned = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1794470400,"rateLimitType":"seven_day","utilization":0.78,"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"surpassedThreshold":0.75,"unifiedWindows":{"seven_day":{"utilization":0.78,"resetsAt":1794470400,"status":"allowed_warning","surpassedThreshold":0.75},"five_hour":{"utilization":0.05,"resetsAt":1794253800,"status":"allowed"}},"overageEnabled":false},"uuid":"2b7f270b-d730-4f58-9f26-5aa2a2df9756","session_id":"f088ac1a-54ed-4adf-bd6d-ca98cd560259"}"#;
         let out = Claude::blank(h()).events(warned, h());
-        let [Body::Plan { windows }] = out.as_slice() else { panic!("not one plan event") };
+        let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
         assert_eq!(
             windows.iter().map(|w| (w.name.as_str(), w.used, w.resets_at, w.warn, w.limited)).collect::<Vec<_>>(),
             [("5h", 0.05, Some(1_794_253_800), false, false), ("week", 0.78, Some(1_794_470_400), true, false)]
         );
         // An `allowed` line: no top-level utilization, its windows' own (an integer 0 among them).
         let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793884800,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.01,"resetsAt":1793884800,"status":"allowed"},"seven_day":{"utilization":0,"resetsAt":1794470400,"status":"allowed"}}},"uuid":"fc0a6cc1-c225-4c68-935e-0271756090f5","session_id":"fe41695e-d6e4-4b78-ab47-6e966dfd33f6"}"#;
-        let Body::Plan { windows } = &Claude::blank(h()).events(allowed, h())[0] else { panic!("not a plan event") };
+        let out = Claude::blank(h()).events(allowed, h());
+        let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
         assert_eq!(windows.iter().map(|w| (w.name.as_str(), w.used, w.warn)).collect::<Vec<_>>(), [("5h", 0.01, false), ("week", 0.0, false)]);
         // Without windows, the one it is about; with no use named, nothing.
         let one = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1794253800,"rateLimitType":"five_hour","utilization":1.0}}"#;
-        let Body::Plan { windows } = &Claude::blank(h()).events(one, h())[0] else { panic!("not a plan event") };
-        assert_eq!((windows.len(), windows[0].name.as_str(), windows[0].limited, windows[0].warn), (1, "5h", true, true));
+        let out = Claude::blank(h()).events(one, h());
+        let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
+        let [window] = windows.as_slice() else { return Err("not one plan window") };
+        assert_eq!((window.name.as_str(), window.limited, window.warn), ("5h", true, true));
         assert!(Claude::blank(h()).events(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#, h()).is_empty());
         assert_eq!(window_name("seven_day_opus"), "Opus week");
+        Ok(())
     }
 
     /// A message with a picture is one user line whose content is the picture's bytes as an image block, then the words.
     #[test]
-    fn a_picture_rides_as_an_image_block() {
+    fn a_picture_rides_as_an_image_block() -> crate::err::Result<()> {
         let dir = std::env::temp_dir().join(format!("harness-claude-image-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let png = dir.join("shot.png");
         let bytes = b"\x89PNG\r\n\x1a\nrest of the picture";
-        std::fs::write(&png, bytes).unwrap();
+        std::fs::write(&png, bytes)?;
         let path = png.to_string_lossy().into_owned();
         let lines = Claude::blank(h()).user("what is this?", core::slice::from_ref(&path));
-        let v = json::read(&lines[0], h()).unwrap();
+        let v = json::read(lines.first().ok_or_else(|| crate::err::Error::msg("missing image line"))?, h())?;
         let content = J::of(&v).k("message").k("content");
         assert!(content.i(0).k("type").is("image"));
         assert!(content.i(0).k("source").k("media_type").is("image/png"));
         assert!(content.i(0).k("source").k("data").is("iVBORw0KGgpyZXN0IG9mIHRoZSBwaWN0dXJl"));
         assert_eq!(content.i(1).text(h()), r#"{"text":"what is this?","type":"text"}"#);
         // A picture gone by the time it is sent says so, naming it, rather than vanishing from the message.
-        std::fs::remove_file(&png).unwrap();
-        let gone = json::read(&Claude::blank(h()).user("", core::slice::from_ref(&path))[0], h()).unwrap();
+        std::fs::remove_file(&png)?;
+        let lines = Claude::blank(h()).user("", core::slice::from_ref(&path));
+        let gone = json::read(lines.first().ok_or_else(|| crate::err::Error::msg("missing error line"))?, h())?;
         let gone = J::of(&gone).k("message").k("content");
-        assert!(gone.i(0).k("text").str().unwrap().contains(&path));
+        assert!(gone.i(0).k("text").str().is_some_and(|s| s.contains(&path)));
         assert_eq!(gone.list().len(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

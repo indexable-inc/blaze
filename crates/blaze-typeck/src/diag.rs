@@ -322,11 +322,35 @@ pub enum DiagCode {
     /// Invalid or non-regular `re"..."` regex pattern (syntax error, backreference, lookaround,
     /// unsupported anchor, or DFA state budget exceeded; `rules/match_exhaust.rs`).
     InvalidRegexPattern,
+    /// Executable code reads a verification-only binding.
+    ModeRead,
+    /// A call or reification crosses a forbidden verification boundary.
+    ModeCall,
+    /// A write or mutable borrow in a logical context.
+    ModeMutation,
+    /// An illegal transition or control transfer across a verification boundary.
+    ModeControl,
+    /// A termination measure other than an integer or a nonempty tuple of integers.
+    InvalidDecreases,
+    DuplicateArgLabel,
+    UnknownArgLabel,
+    MissingArgLabel,
+    PositionalAfterNamedArg,
+    AdjacentSameTypePositionalArgs,
+    UnprovedIntArithOverflow,
+    EffectRowViolation,
+    /// An inline const reads a binding from outside its scope.
+    ConstBlockRuntimeLocal,
+    /// A compile-time argument falsifies a callee precondition.
+    ConstRequiresViolated,
+    /// The callee has intrinsic effects or requires host capabilities.
+    ConstCallImpure,
+    /// Async functions, async blocks and await expressions in an explicit-effect edition.
+    BlazeEditionAsyncDenied,
 }
 
 impl DiagCode {
-    /// Whether a finding of this kind may be about the whole item, with no place in its body: a
-    /// lang item the world does not have, and a `dyn` written in the item's signature. Every
+    /// Whether a finding may concern the whole item, such as an `async fn` declaration. Every
     /// other finding points at the expression or pattern it is about; one that does not is
     /// [`crate::error::CheckError::DiagWithoutPlace`].
     pub const fn covers_the_item(self) -> bool {
@@ -337,6 +361,7 @@ impl DiagCode {
                 | DiagCode::InferredErrorSetCycle
                 | DiagCode::MethodSignatureMismatch
                 | DiagCode::StricterImplRequirement
+                | DiagCode::BlazeEditionAsyncDenied
         )
     }
 
@@ -427,6 +452,10 @@ impl DiagCode {
             | DiagCode::ImmovableMove
             | DiagCode::UnstableConstFn => "E0000",
             DiagCode::NonConstCall => "E0015",
+            DiagCode::ConstBlockRuntimeLocal => "const-block-runtime-local",
+            DiagCode::ConstRequiresViolated => "const-requires-violated",
+            DiagCode::ConstCallImpure => "const-call-impure",
+            DiagCode::BlazeEditionAsyncDenied => "blaze-edition-async-denied",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
             DiagCode::ViewFieldOutside => "E0609",
@@ -446,6 +475,18 @@ impl DiagCode {
             DiagCode::InferredVariantUnknown => "E0599",
             DiagCode::UnalignedBitfieldRef => "E0793",
             DiagCode::InvalidRegexPattern => "E0000",
+            DiagCode::ModeRead => "mode-read",
+            DiagCode::ModeCall => "mode-call",
+            DiagCode::ModeMutation => "mode-mutation",
+            DiagCode::ModeControl => "mode-control",
+            DiagCode::InvalidDecreases => "invalid-decreases",
+            DiagCode::DuplicateArgLabel => "duplicate-arg-label",
+            DiagCode::UnknownArgLabel => "unknown-arg-label",
+            DiagCode::MissingArgLabel => "missing-arg-label",
+            DiagCode::PositionalAfterNamedArg => "positional-after-named-arg",
+            DiagCode::AdjacentSameTypePositionalArgs => "adjacent-same-type-positional-args",
+            DiagCode::UnprovedIntArithOverflow => "unproved-int-arith-overflow",
+            DiagCode::EffectRowViolation => "effect-row-violation",
         }
     }
 }

@@ -67,23 +67,33 @@ pub enum ArithOp {
 }
 
 impl ArithOp {
-    /// Every operator, in declaration order: persisted codes index into it.
+    /// Every operator in persisted code order, shared by arithmetic and compound assignments.
     pub const ALL: [ArithOp; 10] = [
-        ArithOp::Add,
-        ArithOp::Mul,
-        ArithOp::Sub,
-        ArithOp::Div,
-        ArithOp::Rem,
-        ArithOp::Shl,
-        ArithOp::Shr,
-        ArithOp::BitXor,
-        ArithOp::BitOr,
-        ArithOp::BitAnd,
+        Self::Add, Self::Mul, Self::Sub, Self::Div, Self::Rem,
+        Self::Shl, Self::Shr, Self::BitXor, Self::BitOr, Self::BitAnd,
     ];
 
-    /// Its place in [`ArithOp::ALL`]: a persisted code, which never changes.
+    /// Its place in [`ArithOp::ALL`], independent of the enum layout.
     pub const fn code(self) -> u32 {
-        self as u32
+        match self {
+            Self::Add => 0,
+            Self::Mul => 1,
+            Self::Sub => 2,
+            Self::Div => 3,
+            Self::Rem => 4,
+            Self::Shl => 5,
+            Self::Shr => 6,
+            Self::BitXor => 7,
+            Self::BitOr => 8,
+            Self::BitAnd => 9,
+        }
+    }
+
+    const fn decode(code: u32) -> Option<Self> {
+        let Some((_, tail)) = Self::ALL.split_at_checked(blaze_own::blaze_int::idx(code)) else {
+            return None;
+        };
+        tail.first().copied()
     }
 }
 
@@ -99,9 +109,13 @@ impl BinaryOp {
             BinaryOp::LogicOp(LogicOp::And) => 0,
             BinaryOp::LogicOp(LogicOp::Or) => 1,
             BinaryOp::ArithOp(op) => 2 + op.code(),
-            BinaryOp::CmpOp(CmpOp::Eq { negated }) => 12 + negated as u32,
+            BinaryOp::CmpOp(CmpOp::Eq { negated }) => if negated { 13 } else { 12 },
             BinaryOp::CmpOp(CmpOp::Ord { ordering, strict }) => {
-                14 + 2 * ordering as u32 + strict as u32
+                let base = match ordering {
+                    Ordering::Less => 14,
+                    Ordering::Greater => 16,
+                };
+                if strict { base + 1 } else { base }
             }
             BinaryOp::Assignment { op: None } => 18,
             BinaryOp::Assignment { op: Some(op) } => 19 + op.code(),
@@ -115,14 +129,20 @@ impl BinaryOp {
         Some(match code {
             0 => BinaryOp::LogicOp(LogicOp::And),
             1 => BinaryOp::LogicOp(LogicOp::Or),
-            2..12 => BinaryOp::ArithOp(ArithOp::ALL[code as usize - 2]),
+            2..12 => {
+                let Some(op) = ArithOp::decode(code - 2) else { return None };
+                BinaryOp::ArithOp(op)
+            }
             12 | 13 => BinaryOp::CmpOp(CmpOp::Eq { negated: code == 13 }),
             14..18 => BinaryOp::CmpOp(CmpOp::Ord {
                 ordering: if code >= 16 { Ordering::Greater } else { Ordering::Less },
                 strict: code % 2 == 1,
             }),
             18 => BinaryOp::Assignment { op: None },
-            19..29 => BinaryOp::Assignment { op: Some(ArithOp::ALL[code as usize - 19]) },
+            19..29 => {
+                let Some(op) = ArithOp::decode(code - 19) else { return None };
+                BinaryOp::Assignment { op: Some(op) }
+            }
             29 => BinaryOp::Coalesce,
             30 => BinaryOp::Pipe,
             _ => return None,
@@ -193,11 +213,19 @@ impl fmt::Display for BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering};
 
     /// hir-ty's `binary_code`, as it was.
     fn infer_code(op: BinaryOp) -> u32 {
-        let arith = |op: ArithOp| ArithOp::ALL.iter().position(|it| *it == op).unwrap() as u32;
+        let arith = |op: ArithOp| {
+            let Some(index) = ArithOp::ALL.iter().position(|it| *it == op) else {
+                panic!("missing {op:?} in ArithOp::ALL");
+            };
+            let Ok(code) = u32::try_from(index) else {
+                panic!("operator index {index} exceeds u32");
+            };
+            code
+        };
         match op {
             BinaryOp::LogicOp(LogicOp::And) => 0,
             BinaryOp::LogicOp(LogicOp::Or) => 1,
@@ -219,13 +247,13 @@ mod tests {
             None => 0,
             Some(BinaryOp::LogicOp(LogicOp::And)) => 1,
             Some(BinaryOp::LogicOp(LogicOp::Or)) => 2,
-            Some(BinaryOp::ArithOp(op)) => 3 + op as u32,
-            Some(BinaryOp::CmpOp(CmpOp::Eq { negated })) => 13 + negated as u32,
+            Some(BinaryOp::ArithOp(op)) => 3 + op.code(),
+            Some(BinaryOp::CmpOp(CmpOp::Eq { negated })) => 13 + u32::from(negated),
             Some(BinaryOp::CmpOp(CmpOp::Ord { ordering, strict })) => {
-                15 + 2 * ordering as u32 + strict as u32
+                15 + 2 * u32::from(ordering == Ordering::Greater) + u32::from(strict)
             }
             Some(BinaryOp::Assignment { op: None }) => 19,
-            Some(BinaryOp::Assignment { op: Some(op) }) => 20 + op as u32,
+            Some(BinaryOp::Assignment { op: Some(op) }) => 20 + op.code(),
             Some(BinaryOp::Coalesce) => 30,
             Some(BinaryOp::Pipe) => 31,
         }
@@ -234,14 +262,16 @@ mod tests {
     #[test]
     fn codes_are_the_ones_persisted() {
         for code in 0..BinaryOp::CODES {
-            let op = BinaryOp::from_code(code).expect("every code below CODES is an operator");
+            let Some(op) = BinaryOp::from_code(code) else {
+                panic!("missing operator for code {code}");
+            };
             assert_eq!(op.code(), code);
             assert_eq!(infer_code(op), code, "hir-ty's code of {op:?}");
             assert_eq!(column_word(Some(op)), code + 1, "hir-def's word of {op:?}");
         }
         assert_eq!(BinaryOp::from_code(BinaryOp::CODES), None);
         for (code, op) in ArithOp::ALL.into_iter().enumerate() {
-            assert_eq!(op.code() as usize, code);
+            assert_eq!(blaze_own::blaze_int::idx(op.code()), code);
         }
     }
 }

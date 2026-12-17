@@ -48,6 +48,7 @@ use objc2_video_toolbox::{
 
 use super::{Colour, EncoderConfig, Frame, Packet, PixelFormat, VideoError};
 use crate::gpu::Gpu;
+use crate::int::{self, Cast};
 
 /// Frames handed to the encoder and not yet back, past which [`Session::send`] has the encoder
 /// finish the oldest first: each holds a pool buffer (25 MB at 4K in P010).
@@ -93,7 +94,8 @@ unsafe extern "C-unwind" fn encoded(
     // the session (`Live`, its first field) before the outbox can drop, and no callback runs
     // after Invalidate returns. Lock is Sync, so the encoder's threads may share it.
     let outbox = unsafe { &*refcon.cast_const().cast::<Lock<Outbox>>() };
-    let time = frame.addr() as i64;
+    // The refcon carries the signed timestamp's bits, including negative times.
+    let time = i64::from_ne_bytes(Cast::<usize, u64>::widen(frame.addr()).to_ne_bytes());
     let result = if status != 0 {
         Err(VideoError::Platform { call: "VTCompressionOutputCallback", status })
     } else if flags.contains(VTEncodeInfoFlags::FrameDropped) {
@@ -109,7 +111,7 @@ unsafe extern "C-unwind" fn encoded(
     let mut outbox = outbox.lock();
     // alloc: the outbox's ring, on the encoder's thread, which has no caller's allocator.
     outbox.ready.push_back(result);
-    outbox.done += 1;
+    outbox.done = outbox.done.saturating_add(1);
 }
 
 /// A CoreFoundation or VideoToolbox status, as a result naming the call.
@@ -120,7 +122,7 @@ fn checked(call: &'static str, status: i32) -> Result<(), VideoError> {
 /// A CMTime of `value` ticks of `timescale` (checked to fit an i32 by the config).
 fn time(value: i64, timescale: u32) -> CMTime {
     // SAFETY: CMTimeMake, a pure constructor, with a positive timescale.
-    unsafe { CMTime::new(value, timescale as i32) }
+    unsafe { CMTime::new(value, i32::from_ne_bytes(timescale.to_ne_bytes())) }
 }
 
 /// The config's colour as CoreVideo's names: primaries, transfer and matrix. A code point it has
@@ -208,7 +210,7 @@ impl Session {
                 PixelFormat::P010 => kVTProfileLevel_HEVC_Main10_AutoLevel,
             }
         };
-        let (width, height) = (config.width as i32, config.height as i32);
+        let (width, height) = (i32::from_ne_bytes(config.width.to_ne_bytes()), i32::from_ne_bytes(config.height.to_ne_bytes()));
         // SAFETY: CoreVideo and VideoToolbox string constants, alive for the process.
         let (spec, attrs) = unsafe {
             let spec = CFDictionary::<CFString, CFType>::from_slices(
@@ -216,7 +218,7 @@ impl Session {
                 &[CFBoolean::new(true)],
             );
             let (fmt, w, h) =
-                (CFNumber::new_i32(format as i32), CFNumber::new_i32(width), CFNumber::new_i32(height));
+                (CFNumber::new_i32(i32::from_ne_bytes(format.to_ne_bytes())), CFNumber::new_i32(width), CFNumber::new_i32(height));
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
                 &[
@@ -302,6 +304,9 @@ impl Session {
         if self.last_time.is_some_and(|last| at <= last) {
             return Err(VideoError::Frame { time: at, why: "its time is not after the frame before" });
         }
+        let sent = self.sent.checked_add(1).ok_or(VideoError::Frame { time: at, why: "too many frames" })?;
+        let refcon = usize::try_from(u64::from_ne_bytes(at.to_ne_bytes()))
+            .map_err(|_| VideoError::Frame { time: at, why: "its time cannot fit the callback context" })?;
         let buffer = self.pixel_buffer(at)?;
         self.copy_in(&buffer, frame)?;
         tag(&buffer, self.colour);
@@ -315,24 +320,24 @@ impl Session {
                 pts,
                 duration,
                 None,
-                core::ptr::without_provenance_mut(at as usize),
+                core::ptr::without_provenance_mut(refcon),
                 core::ptr::null_mut(),
             )
         };
         checked("VTCompressionSessionEncodeFrame", status)?;
-        self.sent += 1;
+        self.sent = sent;
         self.last_time = Some(at);
         self.recent.push_back(at);
         // The bound on pool buffers held: when more than IN_FLIGHT frames are still inside,
         // have the encoder finish every frame up to the one sent IN_FLIGHT frames ago.
-        if self.recent.len() > IN_FLIGHT
-            && let Some(oldest) = self.recent.pop_front()
-        {
-            let done = self.outbox.lock().done;
-            if self.sent - done > IN_FLIGHT as u64 {
-                // SAFETY: a live session; a numeric time completes the frames up to it.
-                let status = unsafe { self.session.0.complete_frames(time(oldest, self.config.timescale)) };
-                checked("VTCompressionSessionCompleteFrames", status)?;
+        if self.recent.len() > IN_FLIGHT {
+            if let Some(oldest) = self.recent.pop_front() {
+                let done = self.outbox.lock().done;
+                if self.sent.saturating_sub(done) > Cast::<usize, u64>::widen(IN_FLIGHT) {
+                    // SAFETY: a live session; a numeric time completes the frames up to it.
+                    let status = unsafe { self.session.0.complete_frames(time(oldest, self.config.timescale)) };
+                    checked("VTCompressionSessionCompleteFrames", status)?;
+                }
             }
         }
         Ok(())
@@ -355,8 +360,8 @@ impl Session {
     fn copy_in<A: Allocator>(&self, buffer: &CVPixelBuffer, frame: &Frame<A>) -> Result<(), VideoError> {
         let at = frame.time();
         let (width, height) = frame.size();
-        let row = width as usize * frame.format().sample_bytes();
-        let rows = [height as usize, height as usize / 2];
+        let row = int::idx(width) * frame.format().sample_bytes();
+        let rows = [int::idx(height), int::idx(height) / 2];
         // SAFETY: a live buffer from the pool, locked for writing (flags 0) and unlocked below
         // on every path.
         checked("CVPixelBufferLockBaseAddress", unsafe {
@@ -366,7 +371,9 @@ impl Session {
         for (index, (plane, rows)) in frame.planes().iter().zip(rows).enumerate() {
             let base = CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
-            if base.is_null() || stride < row || CVPixelBufferGetHeightOfPlane(buffer, index) < rows {
+            if base.is_null() || stride < row || CVPixelBufferGetHeightOfPlane(buffer, index) < rows
+                || stride > isize::MAX.unsigned_abs() / rows
+            {
                 copied = Err(VideoError::Frame { time: at, why: "the pool's buffer has a plane smaller than the frame's" });
                 break;
             }
@@ -490,7 +497,7 @@ fn configure(
         set(
             "VTSessionSetProperty(MaxKeyFrameInterval)",
             kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            &CFNumber::new_i32(config.keyframe_every as i32),
+            &CFNumber::new_i32(i32::from_ne_bytes(config.keyframe_every.to_ne_bytes())),
         )?;
         set(
             "VTSessionSetProperty(ExpectedFrameRate)",
@@ -531,7 +538,7 @@ fn ticks(t: CMTime, timescale: u32) -> Result<Option<i64>, VideoError> {
     if !t.flags.contains(CMTimeFlags::Valid) || t.timescale <= 0 {
         return Ok(None);
     }
-    if t.timescale as u32 == timescale {
+    if i64::from(t.timescale) == i64::from(timescale) {
         return Ok(Some(t.value));
     }
     let scaled = i128::from(t.value) * i128::from(timescale);
@@ -607,12 +614,12 @@ mod tests {
         };
         let mut encoder = Encoder::hardware(&gpu, &config).expect("a hardware HEVC session");
         let mut packets = Vec::new();
-        for i in 0..10i64 {
-            let shade = (i * 20) as u8;
+        for i in 0..10u8 {
+            let shade = i * 20;
             let heap = blaze_own::testing::heap();
             let luma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(shade, 128 * 64, heap.alloc()) };
             let chroma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(128, 128 * 32, heap.alloc()) };
-            let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i * 20, 20, 600)).expect("a frame");
+            let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i64::from(i) * 20, 20, 600)).expect("a frame");
             encoder.send(&frame).expect("the encoder takes the frame");
             while let Some(p) = encoder.receive(heap.alloc()).expect("a packet") {
                 packets.push(p);

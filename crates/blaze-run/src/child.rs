@@ -41,10 +41,11 @@
 
 use core::fmt;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec};
-use crate::oscall::{Allowed, Asked, Class, Observe, Op, classify, first_reason};
+use crate::oscall::{Allowed, Asked, Class, MAX_READS_PER_TEST, Observe, Op, classify, first_reason};
 use crate::plan::NotKept;
 use crate::postings::{FnName, ReadName};
 use crate::result::{Place, Refusal, capped};
@@ -236,7 +237,7 @@ pub struct Child<'s, 'a> {
     spec: Spec<'s>,
     profile: GuardedString<'a>,
     at: At,
-    reads: GuardedVec<'a, ReadName>,
+    reads: Set<ReadName, FixedState, Alloc<'a>>,
     keep: Result<(), NotKept>,
     refused: Option<(Refusal, GuardedString<'a>)>,
     alloc: Alloc<'a>,
@@ -249,8 +250,8 @@ impl<'s, 'a> Child<'s, 'a> {
     pub fn new(spec: Spec<'s>, alloc: Alloc<'a>) -> Result<Child<'s, 'a>, ChildError<'s>> {
         let mut profile = GuardedString::new_in(alloc);
         write_profile(spec.temp, spec.control, |text| profile.push_str(text))?;
-        for (at, pair) in spec.env.windows(2).enumerate() {
-            if pair[0].0 >= pair[1].0 {
+        for (at, (a, b)) in spec.env.iter().zip(spec.env.iter().skip(1)).enumerate() {
+            if a.0 >= b.0 {
                 return Err(ChildError::EnvOrder { at: at + 1 });
             }
         }
@@ -261,7 +262,7 @@ impl<'s, 'a> Child<'s, 'a> {
             spec,
             profile,
             at: At::Step(0),
-            reads: GuardedVec::new_in(alloc),
+            reads: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
             keep: Ok(()),
             refused: None,
             alloc,
@@ -319,21 +320,35 @@ impl<'s, 'a> Child<'s, 'a> {
         self.at = At::Reported;
         entered.sort_unstable();
         let mut unique = 0;
-        for at in 0..entered.len() {
-            if unique == 0 || entered[unique - 1] != entered[at] {
-                entered[unique] = entered[at];
+        let mut previous = None;
+        let mut at = 0;
+        while let Some(&name) = entered.get(at) {
+            if previous != Some(name) {
+                let len = entered.len();
+                let dst = entered.get_mut(unique).ok_or(ReportError::Wire(WireError::Buffer { len, least: unique + 1 }))?;
+                *dst = name;
+                previous = Some(name);
                 unique += 1;
             }
+            at += 1;
         }
-        self.reads.sort_unstable();
-        self.reads.dedup();
+        let entered = entered.get(..unique).ok_or(ReportError::Wire(WireError::Buffer { len: entered.len(), least: unique }))?;
+        let mut reads = GuardedVec::new_in(alloc);
+        reads.try_reserve(self.reads.len()).map_err(|_| {
+            ReportError::Wire(WireError::Buffer {
+                len: 0,
+                least: self.reads.len().saturating_mul(core::mem::size_of::<ReadName>()),
+            })
+        })?;
+        reads.extend(self.reads.iter().copied());
+        reads.sort_unstable();
         let outcome = match (&self.refused, ending) {
             (Some((refusal, what)), _) => Outcome::Refused { refusal: *refusal, what: capped(what.as_str()) },
             (None, Ending::Returned) => Outcome::Returned,
             (None, Ending::Panicked { message, at }) => Outcome::Panicked { message: capped(message), at },
         };
         let report =
-            Report { row: self.spec.row, outcome, keep: self.keep, entered: &entered[..unique], reads: self.reads.as_slice() };
+            Report { row: self.spec.row, outcome, keep: self.keep, entered, reads: reads.as_slice() };
         wire::encode(&report, alloc).map_err(ReportError::Wire)
     }
 }
@@ -358,27 +373,33 @@ impl core::error::Error for ReportError<'_> {}
 
 impl<'a> Observe for Child<'_, 'a> {
     fn saw(&mut self, op: Op<'_>) -> Allowed {
-        match classify(&op) {
+        let why = match classify(&op) {
             Class::Ask(asked) => {
-                self.reads.push(read_name(&asked));
-                Allowed::Go
+                let name = read_name(&asked);
+                if self.reads.len() < MAX_READS_PER_TEST {
+                    self.reads.insert(name);
+                    return Allowed::Go;
+                }
+                if self.reads.contains(&name) {
+                    return Allowed::Go;
+                }
+                NotKept::Untraced
             }
-            Class::Own => Allowed::Go,
-            Class::NotKept(why) => {
-                self.keep = match self.keep {
-                    Ok(()) => Err(why),
-                    Err(was) => Err(first_reason(was, why)),
-                };
-                Allowed::Go
-            }
+            Class::Own => return Allowed::Go,
+            Class::NotKept(why) => why,
             Class::Refused { refusal, what } => {
                 // The first refusal names the run; the test is ending.
                 if self.refused.is_none() {
                     let text = GuardedString::from_str_in(capped(what), self.alloc);
                     self.refused = Some((refusal, text));
                 }
-                Allowed::Stop
+                return Allowed::Stop;
             }
-        }
+        };
+        self.keep = match self.keep {
+            Ok(()) => Err(why),
+            Err(was) => Err(first_reason(was, why)),
+        };
+        Allowed::Go
     }
 }

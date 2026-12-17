@@ -1,0 +1,140 @@
+{
+  "crate": "blaze-pg",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "lane": "H480",
+      "severity": "P1",
+      "summary": "Reject impossible PostgreSQL frames early and bound binary values and SCRAM messages",
+      "mechanism": "Validate available headers and counts before buffering complete frames, reject unsupported COPY, and retain structural validation while draining failed rounds. Limit results to 1664 columns, reject embedded NULs in passwords and expected names, and validate SCRAM escaping, nonces and message sizes before deriving proofs.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P1",
+      "summary": "Preserve failed-query deadlines until ReadyForQuery and eliminate finite-enum wildcards",
+      "mechanism": "Kept active query deadlines in effect while draining server frames after query failure until ReadyForQuery arrives, and replaced wildcard arms on finite protocol/codec/SCRAM enums with exhaustive variant matches.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs",
+        "crates/blaze-pg/src/tests/sim.rs"
+      ]
+    },
+    {
+      "pr": 3935,
+      "lane": "H75",
+      "severity": "P1",
+      "summary": "Reject embedded NUL bytes with exact byte offsets when decoding PostgreSQL binary text and text-array elements",
+      "mechanism": "Validated decoded UTF-8 binary text payloads (including array elements) for embedded NUL bytes and surfaced a typed error carrying the offending byte offset, aligning PostgreSQL wire text invariants with blaze-sql.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Bound wire pre-allocations and inbox/event memory; index statements and preserve non-allocating next_event",
+      "mechanism": "Validated wire array counts against remaining bytes and preflighted encoded sizes in codec.rs; bounded incoming chunks and queued event memory, indexed live statements via BTreeMap with AllocatorClone bound, preflighted outgoing frames, and preserved non-allocating next_event retrieval in conn.rs.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P1",
+      "summary": "Reject malformed UTF-8 across PostgreSQL wire strings and remove unsupported Stage-0 methods.",
+      "mechanism": "Validate NUL-terminated strings in Reader, reuse bounded reads for headers and preserve all 32 OID bits. Cover overlong and surrogate encodings in values and ParameterStatus.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Track ReadyForQuery status through failed rounds, require idle startup and stable status on successful prepare or close. Reject nonzero statement Describe formats and leading zeros in SCRAM iteration counts. Use const quotient and remainder for Stage-0 nonce sizing.",
+      "files": [
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check statement slot access, remove scratch buffer indexing and tag casts, and bound initial metadata reservations.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs"
+      ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Replace both simulation macros with typed errors, retain parse diagnostics in tests and handle wire truncation and invalid UTF-8 explicitly. No blaze-own or blaze-std dependency.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/tests.rs",
+        "crates/blaze-pg/src/tests/sim.rs"
+      ]
+    },
+    {
+      "lane": "H410",
+      "summary": "Fold put_bare into client_first and return Result<(), AuthError>. Preflight SCRAM and binary value growth with try_reserve and typed OutputCapacity errors. Restore the caller's output on rejected arrays and the connection's outbox on a rejected first message. Route NULL bindings through the same fallible encoder and remove noalloc claims on encoders that can grow a global vector.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Removed test-only std, switched the wire fixtures and simulator to alloc and replaced 20 casts with checked or lossless conversions. The Bind oracle accepts only -1 for NULL.",
+      "files": [
+        "crates/blaze-pg/src/lib.rs",
+        "crates/blaze-pg/src/tests.rs",
+        "crates/blaze-pg/src/tests/sim.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Independent sans-IO PostgreSQL wire protocol core aligned with blaze-sql contracts; single-crate and cross-crate tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "H447 static review of #4279 found no external Rust callers or remaining put_bare calls. The connection and tests handle the fallible client_first result and the new capacity errors. No builds or tests ran.",
+    "Scalar and array OIDs, big-endian widths, -1 NULL framing, array flags, parameter count and type validation, failed-bind rollback, statement generations, and failed-query deadlines verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
+    "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935).",
+    "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static review found matching workspace signatures, bit-preserving binary float and i64 codecs, and ordered parameter and column traversal.",
+    "H260 static review only. The caller retains control of explicit rollback after a transaction error. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit of all six rules. PostgreSQL encoding preserves binary widths and column order. No builds or tests ran.",
+    "H410 static audit found no external Rust callers, macro_rules!, production panic/unwrap/expect or unchecked indexing. No blaze_own containers. codec::{encode, encode_array} and scram::{client_first, client_final} take &mut alloc::vec::Vec<u8, A>. Connection and Statement use alloc collections, vectors and boxes. Adopting cap here requires a new direct dependency on blaze-own outside this lane's manifest permissions. No build or test ran."
+  ]
+}

@@ -10,7 +10,7 @@ crates/blaze-audit	library product, no in-tree user yet: `blaze audit`'s sans-IO
 crates/blaze-bench	benchmark library tested directly by Gate 4 in .github/workflows/verified-opt-automerge.yaml
 crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
 crates/blaze-db	library product, no in-tree user yet: sans-IO embedded SQL engine over 4 KiB BlockDriver pages, with a copy-on-write pager, BLAKE3-verified B+Trees, persistent catalog, cost-aware planner, and typed executor
-crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
+crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze_ecs_explorer::ui, loaded as /explorer.wasm by blaze-ecs-explorer/src/explorer.rs in the browser
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-frost	library product, no in-tree user yet: sans-IO RFC 9591 FROST Ed25519/SHA-512 threshold signing and Pedersen distributed key generation, producing standard RFC 8032 signatures with single-use signing nonces
 crates/blaze-ifc	library product, no in-tree user yet: sans-IO capability and information-flow security primitives for typed SFI compartments, sink-specific taint validation, branded tenant isolation, linear authorization/nonce proofs, and post-quantum suite policy
@@ -25,6 +25,5 @@ crates/blaze-site-wasm	browser WASM client runtime over blaze-ecs::World for the
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
 crates/blaze-state	library product, no in-tree user yet: sans-IO queryable schema state roots, typed schema diffs and deterministic auto-migration, migration prompt/verification hooks, transaction commit gating, and turn-boundary dual-version JIT reload
 crates/blaze-tts	library product (Batch 14B): `#![no_std]` sans-IO Text-to-Speech engine dogfooding `bstd::gpu` & `blaze-gpu-emit` (text normalizer, Klatt formant synth, verified GPU vocoder, WAV encoder)
-crates/blaze-whole-opt	library product, no in-tree user yet: sans-IO whole-program synthesizer for telemetry-guided hot/cold layouts, SoA promotion, bit-packing, internal register ABIs, and budgeted cross-boundary specialization with TAB reports
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
 crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen)

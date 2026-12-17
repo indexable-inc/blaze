@@ -52,23 +52,20 @@ pub fn built_key(script_out: ContentId, toolchain: &Toolchain<'_>, pinned: Pinne
     hasher
         .part(b"built")
         .id(&script_out)
-        .update(&[toolchain.kind as u8])
-        .part(&toolchain.compiler)
-        .part(toolchain.sdk)
-        .part(toolchain.target.as_bytes())
+        .id(&crate::c_tasks::compiler_key(toolchain, blaze_own::planted::NoPlant))
         .part(&pinned.source)
         .part(&pinned.files)
-        .update(&(demand.len() as u64).to_le_bytes());
+        .update(&crate::wire_len(demand.len()).to_le_bytes());
     for name in demand {
         hasher.part(name.as_bytes());
     }
     // After the demand's count and parts: no demand list ends where this begins.
-    hasher.update(&(deps.len() as u64).to_le_bytes());
+    hasher.update(&crate::wire_len(deps.len()).to_le_bytes());
     for (guest, digest) in deps {
         hasher.part(guest.as_bytes()).part(digest);
     }
     if let Some(tree) = tree {
-        hasher.part(b"tree").part(&tree);
+        hasher.part(b"tree").part(&tree).id(&crate::key::host_tool_policy());
     }
     hasher.finish()
 }
@@ -89,7 +86,7 @@ pub fn encode_built(payload: &[u8], out: &mut blaze_own::cap::Vec<u8>) using all
 /// The payload of a built record (a script run's payload form); `None` when `bytes` is not
 /// one.
 pub fn open_built(bytes: &[u8]) -> Option<&[u8]> {
-    bytes.strip_prefix(&BUILT_MAGIC[..])
+    bytes.strip_prefix(BUILT_MAGIC.as_slice())
 }
 
 /// What one crate's C tasks came to, as the command reports it (the first real run reads it):

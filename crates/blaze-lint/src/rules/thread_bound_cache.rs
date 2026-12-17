@@ -2,7 +2,7 @@
 //! cache or a slot behind a thread-bound cell: `RefCell<`, `Cell<` or `UnsafeCell<` (any path
 //! before it: `core::cell::RefCell<`) around a map, a set, a vec or an option (the last path
 //! segment of the cell's first type argument is `Option`, `VecDeque`, or ends `Map`, `Set` or
-//! `Vec`: `HashMap`, `blaze_own::cap::Vec`, `blaze_hash::HashSet`).
+//! `Vec`: `HashMap`, `blaze_own::cap::Vec`, `blaze_hash::cap::Set`).
 //!
 //! Such a field makes its struct `!Sync`, so every worker that reads it holds its own copy, or
 //! one thread serves them all (the 16-worker cap of `blaze test`'s code making, test-serving.md,
@@ -22,6 +22,7 @@
 //! (`#![deny(blaze::thread_bound_cache)]`): blaze-ladder, blaze-scope, blaze-typeck and
 //! blaze-cli's engine modules first.
 
+use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Template, TestBits};
 
@@ -30,7 +31,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ThreadBoundCache,
     name: "thread-bound-cache",
     lint: "thread_bound_cache",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "cell-field",
@@ -49,36 +50,44 @@ const CELLS: [&str; 3] = ["RefCell", "Cell", "UnsafeCell"];
 /// Returns `Some(close + 1)` to skip past the checked struct body.
 #[inline]
 pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
-    if let Some((open, braced)) = body_open(view, i + 1)
-        && let Some(close) = view.closing(open)
-    {
-        fields(view, open, close, braced, sink);
-        return Some(close + 1);
-    }
-    None
+    let open = struct_body_open(view, i)?;
+    let close = view.closing(open)?;
+    fields(view, open, close, view.punct(open, b'{'), sink);
+    Some(close + 1)
 }
 
-/// The `{` or `(` that opens the body of the struct whose name is at or after `from`, and
-/// whether it is braced; none for a unit struct (`struct S;`). After a `where` only a `{` opens
-/// it (`where F: Fn(u32) { .. }`: the parentheses are the bound's).
-fn body_open(view: &View<'_, '_>, from: usize) -> Option<(usize, bool)> {
-    let mut k = from;
-    let mut after_where = false;
-    // Bounded: each turn moves `k` forward.
-    while k < view.len() {
+/// Only parentheses immediately after the name and generics open a tuple
+/// struct. Skip entire groups in bounds, including const generic arguments.
+pub(super) fn struct_body_open(view: &View<'_, '_>, keyword: usize) -> Option<usize> {
+    struct_body_or_semi(view, keyword).filter(|&at| !view.punct(at, b';'))
+}
+
+pub(crate) fn struct_body_or_semi(view: &View<'_, '_>, keyword: usize) -> Option<usize> {
+    view.path_ident(keyword + 1)?;
+    let mut k = keyword + 2;
+    if view.punct(k, b'<') {
+        k = matching_angle_close(view, k)? + 1;
+    }
+    if view.punct(k, b'(') || view.punct(k, b'{') || view.punct(k, b';') {
+        return Some(k);
+    }
+    if !view.is_ident(k, "where") {
+        return None;
+    }
+    while k < view.len() && !view.punct(k, b'}') && !view.is_ident(k, "struct") {
         if view.punct(k, b';') {
-            return None;
+            return Some(k);
         }
-        if view.is_ident(k, "where") {
-            after_where = true;
+        if view.punct(k, b'{') && !matches!(view.ident(k - 1), Some("const" | "comptime")) {
+            return Some(k);
         }
-        if view.punct(k, b'{') {
-            return Some((k, true));
+        if view.punct(k, b'<') {
+            k = matching_angle_close(view, k)? + 1;
+        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k)? + 1;
+        } else {
+            k += 1;
         }
-        if view.punct(k, b'(') && !after_where {
-            return Some((k, false));
-        }
-        k += 1;
     }
     None
 }
@@ -88,12 +97,12 @@ fn fields(view: &View<'_, '_>, open: usize, close: usize, braced: bool, sink: &m
     let mut start = open + 1;
     // Bounded: each turn moves `start` past one field (its next top-level `,`).
     while start < close {
-        let end = next_comma(view, start, close);
+        let Some(end) = field_separator(view, start, close, b',') else { return };
         let mut k = skip_attributes_and_visibility(view, start, end);
         let first = k;
         if braced {
             // `name :` (a single colon, not `::`).
-            if view.ident(k).is_some() && view.punct(k + 1, b':') && !view.colons(k + 1) {
+            if view.path_ident(k).is_some() && view.punct(k + 1, b':') && !view.colons(k + 1) {
                 k += 2;
             } else {
                 start = end + 1;
@@ -107,27 +116,32 @@ fn fields(view: &View<'_, '_>, open: usize, close: usize, braced: bool, sink: &m
     }
 }
 
-/// The first `,` in `from..to` outside brackets and angle brackets, else `to`.
-fn next_comma(view: &View<'_, '_>, from: usize, to: usize) -> usize {
+/// The first top-level field separator, or `to`. Refuse malformed groups so
+/// autofixes never infer publicity when a field boundary is uncertain.
+pub(crate) fn field_separator(view: &View<'_, '_>, from: usize, to: usize, sep: u8) -> Option<usize> {
     let mut k = from;
     let mut angles = 0usize;
+    let mut default_expr = false;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
-        if view.punct(k, b',') && angles == 0 {
-            return k;
+        if view.punct(k, sep) && angles == 0 {
+            return Some(k);
         }
-        if view.punct(k, b'<') {
+        if view.punct(k, b'=') && angles == 0 {
+            default_expr = true;
+        } else if view.punct(k, b'<') && (!default_expr || angles > 0 || (k >= 2 && view.colons(k - 2))) {
+            // A comparison or shift in a default is not a generic argument.
             angles += 1;
-        } else if view.punct(k, b'>') && !(k > 0 && view.punct(k - 1, b'-') && view.touching(k - 1)) {
-            angles = angles.saturating_sub(1);
-        } else if (view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{'))
-            && let Some(shut) = view.closing(k)
+        } else if view.punct(k, b'>') && !view.after_pipe(k + 1)
+            && !(k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>')))
         {
-            k = shut;
+            angles = angles.saturating_sub(1);
+        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k).filter(|&close| close < to)?;
         }
         k += 1;
     }
-    to
+    (angles == 0).then_some(to)
 }
 
 /// Past a field's `#[..]` attributes and its `pub`, `pub(crate)`, `pub(in path)`.
@@ -142,10 +156,8 @@ fn skip_attributes_and_visibility(view: &View<'_, '_>, from: usize, to: usize) -
     }
     if view.is_ident(k, "pub") {
         k += 1;
-        if view.punct(k, b'(')
-            && let Some(shut) = view.closing(k)
-        {
-            k = shut + 1;
+        if view.punct(k, b'(') && matches!(view.ident(k + 1), Some("in" | "self" | "super" | "crate")) {
+            k = view.closing(k).map_or(to, |shut| shut + 1);
         }
     }
     k
@@ -153,9 +165,9 @@ fn skip_attributes_and_visibility(view: &View<'_, '_>, from: usize, to: usize) -
 
 /// Past `a::b::` path segments from `from`: the token of the last segment.
 fn last_segment(view: &View<'_, '_>, from: usize, to: usize) -> usize {
-    let mut k = from;
+    let mut k = if view.colons(from) { from + 2 } else { from };
     // Bounded: each turn moves `k` past one `ident ::`.
-    while k + 2 < to && view.ident(k).is_some() && view.colons(k + 1) {
+    while k + 2 < to && view.path_ident(k).is_some() && view.colons(k + 1) {
         k += 3;
     }
     k
@@ -165,12 +177,12 @@ fn last_segment(view: &View<'_, '_>, from: usize, to: usize) -> usize {
 /// first argument is a container, that argument's last segment's token.
 fn cell_around_container(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let cell = last_segment(view, from, to);
-    let word = view.ident(cell)?;
+    let word = view.path_ident(cell)?;
     if !CELLS.contains(&word) || !view.punct(cell + 1, b'<') {
         return None;
     }
     let inner = last_segment(view, cell + 2, to);
-    container(view.ident(inner)?).then_some(inner)
+    container(view.path_ident(inner)?).then_some(inner)
 }
 
 /// A map, a set, a vec or an option, by its type's name.
@@ -187,12 +199,14 @@ mod tests {
 
     #[test]
     fn a_cell_around_a_container_is_reported() {
+        assert_eq!(kinds(R, "#[blaze::reflect] struct S { a: bool = X < Y, b: Cell<Option<u8>> }"), ["cell-field"]);
+        assert_eq!(kinds(R, "struct S { a: Pair<fn() -> T, U>, b: Cell<Option<u8>> }"), ["cell-field"]);
         assert_eq!(
-            found(R, "pub struct Records<'n> {\n    beginnings: RefCell<HashMap<[u8; 16], Option<ItemKey>, Alloc<'n>>>,\n}", FILE),
-            [("cell-field", "beginnings: RefCell<HashMap")]
+            found(R, "pub struct Records {\n    beginnings: RefCell<bstd::cap::Map<[u8; 16], Option<ItemKey>>>,\n}", FILE),
+            [("cell-field", "beginnings: RefCell<bstd::cap::Map")]
         );
         assert_eq!(kinds(R, "struct S { #[doc = \"x\"] pub(crate) seen: core::cell::Cell<Option<u32>> }"), ["cell-field"]);
-        assert_eq!(kinds(R, "struct S { errors: RefCell<blaze_own::cap::Vec<u32>>, rows: UnsafeCell<blaze_hash::HashSet<u32>> }"), [
+        assert_eq!(kinds(R, "struct S { errors: RefCell<blaze_own::cap::Vec<u32>>, rows: UnsafeCell<blaze_hash::cap::Set<u32>> }"), [
             "cell-field",
             "cell-field"
         ]);
@@ -201,6 +215,8 @@ mod tests {
         assert_eq!(kinds(R, "struct S { a: HashMap<u8, u8>, b: Cell<Option<u8>> }"), ["cell-field"]);
         // A `where` clause's parentheses are not a tuple body.
         assert_eq!(kinds(R, "struct S<F> where F: Fn(u32) { f: F, c: RefCell<Vec<u32>> }"), ["cell-field"]);
+        assert_eq!(kinds(R, "struct S<F: Fn(u32)>(F, RefCell<Vec<u32>>);"), ["cell-field"]);
+        assert_eq!(kinds(R, "struct S { r#type: ::core::cell::Cell<::core::option::Option<u8>> }"), ["cell-field"]);
     }
 
     #[test]

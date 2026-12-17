@@ -65,6 +65,26 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub(crate) const fn tag(self) -> u64 {
+        match self {
+            Self::Abs64 => 0,
+            Self::PcRel32 => 1,
+            Self::GotPcRel32 => 2,
+            Self::Call26 => 3,
+            Self::AdrpPage21 => 4,
+            Self::PageOffset12 => 5,
+            Self::GotPage21 => 6,
+            Self::GotPageOffset12 => 7,
+            Self::TlvRel32 => 8,
+            Self::TlvPage21 => 9,
+            Self::TlvPageOffset12 => 10,
+            Self::TlsDescPage21 => 11,
+            Self::TlsDescLd64Lo12 => 12,
+            Self::TlsDescAddLo12 => 13,
+            Self::TlsDescCall => 14,
+        }
+    }
+
     pub const ALL: [Kind; 15] = [
         Kind::Abs64,
         Kind::PcRel32,
@@ -84,17 +104,29 @@ impl Kind {
     ];
 
     fn of(tag: u64, at: usize) -> Result<Kind, WireError> {
-        usize::try_from(tag)
-            .ok()
-            .and_then(|tag| Kind::ALL.get(tag).copied())
-            .ok_or(WireError::Range { at, what: "a fixup's kind this layout has not" })
+        let unknown = WireError::Range { at, what: "a fixup's kind this layout has not" };
+        let Ok(index) = usize::try_from(tag) else { return Err(unknown) };
+        Kind::ALL.get(index).copied().ok_or(unknown)
     }
 
     /// The bytes of the field the kind writes: an address, or an instruction or 32 bits.
     pub const fn width(self) -> u64 {
         match self {
             Kind::Abs64 => 8,
-            _ => 4,
+            Kind::PcRel32
+            | Kind::GotPcRel32
+            | Kind::Call26
+            | Kind::AdrpPage21
+            | Kind::PageOffset12
+            | Kind::GotPage21
+            | Kind::GotPageOffset12
+            | Kind::TlvRel32
+            | Kind::TlvPage21
+            | Kind::TlvPageOffset12
+            | Kind::TlsDescPage21
+            | Kind::TlsDescLd64Lo12
+            | Kind::TlsDescAddLo12
+            | Kind::TlsDescCall => 4,
         }
     }
 
@@ -236,11 +268,12 @@ pub struct Record<'a> {
 
 /// A signed number as an unsigned one whose size follows its magnitude.
 const fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
+    u64::from_le_bytes(((value << 1) ^ (value >> 63)).to_le_bytes())
 }
 
 const fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
+    let magnitude = i64::from_le_bytes((value >> 1).to_le_bytes());
+    if value & 1 == 0 { magnitude } else { !magnitude }
 }
 
 /// An array's head, which must have exactly `want` items.
@@ -256,7 +289,7 @@ impl Listed<'_> for Fixup {
     fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.array(5);
         to.uint(u64::from(self.at));
-        to.uint(self.kind as u64);
+        to.uint(self.kind.tag());
         let (tag, index) = match self.to {
             To::Place(place) => (0, place),
             To::Data(datum) => (1, datum),
@@ -303,21 +336,30 @@ impl<'a> Listed<'a> for Place<'a> {
         let at = from.at();
         // A number, a text, or an array of one text: told apart by trying each on a copy.
         let mut number = from.clone(); // clone: two words, to try a shape without taking it
-        if let Ok(tag) = number.uint() {
-            *from = number;
-            return match tag {
-                0 => Ok(Place::Function),
-                1 => Ok(Place::Static),
-                _ => Err(WireError::Range { at, what: "a place's kind this layout has not" }),
-            };
+        match number.uint() {
+            Ok(tag) => {
+                *from = number;
+                return match tag {
+                    0 => Ok(Place::Function),
+                    1 => Ok(Place::Static),
+                    _ => Err(WireError::Range { at, what: "a place's kind this layout has not" }),
+                };
+            }
+            Err(WireError::Type { .. }) => {}
+            Err(error) => return Err(error),
         }
         let mut text = from.clone(); // clone: as above
-        if let Ok(name) = text.text() {
-            *from = text;
-            return Ok(Place::Extern(name));
+        match text.text() {
+            Ok(name) => {
+                *from = text;
+                Ok(Place::Extern(name))
+            }
+            Err(WireError::Type { .. }) => {
+                fields(from, 1, "a place: 0, 1, a name, or an array of one name")?;
+                Ok(Place::Weak(from.text()?))
+            }
+            Err(error) => Err(error),
         }
-        fields(from, 1, "a place: 0, 1, a name, or an array of one name")?;
-        Ok(Place::Weak(from.text()?))
     }
 }
 
@@ -334,8 +376,9 @@ impl<'a> Listed<'a> for Datum<'a> {
     fn read(from: &mut Reader<'a>) -> Result<Datum<'a>, WireError> {
         fields(from, 5, "a datum, an array of 5")?;
         let at = from.at();
-        let id = <[u8; 32]>::try_from(from.bytes()?)
-            .map_err(|_| WireError::Range { at, what: "a datum's id is 32 bytes" })?;
+        let Ok(id) = <[u8; 32]>::try_from(from.bytes()?) else {
+            return Err(WireError::Range { at, what: "a datum's id is 32 bytes" });
+        };
         let align = from.uint32("an alignment past 32 bits")?;
         let bytes = from.bytes()?;
         let fixups = List::read(from)?;
@@ -416,7 +459,7 @@ impl<'a> Record<'a> {
         let at = from.at();
         let size = from.uint()?;
         let bytes_ = from.bytes()?;
-        if !(bytes_.len() as u64 == size || (bytes_.is_empty() && what != What::Code)) {
+        if !(crate::wide(bytes_.len()) == size || (bytes_.is_empty() && what != What::Code)) {
             return Err(WireError::Range { at, what: "a size that is not its bytes' length" });
         }
         let fixups_at = from.at();
@@ -431,11 +474,13 @@ impl<'a> Record<'a> {
                 fields(&mut from, 7, "an unwind entry, an array of 7")?;
                 let code_align = from.uint32("a code alignment past 32 bits")?;
                 let at = from.at();
-                let data_align = i32::try_from(unzigzag(from.uint()?))
-                    .map_err(|_| WireError::Range { at, what: "a data alignment past 32 bits" })?;
+                let Ok(data_align) = i32::try_from(unzigzag(from.uint()?)) else {
+                    return Err(WireError::Range { at, what: "a data alignment past 32 bits" });
+                };
                 let at = from.at();
-                let return_address = u16::try_from(from.uint()?)
-                    .map_err(|_| WireError::Range { at, what: "a register past 16 bits" })?;
+                let Ok(return_address) = u16::try_from(from.uint()?) else {
+                    return Err(WireError::Range { at, what: "a register past 16 bits" });
+                };
                 let cie = from.bytes()?;
                 let fde = from.bytes()?;
                 let mut index = || match from.null() {
@@ -451,13 +496,13 @@ impl<'a> Record<'a> {
         from.end()?;
 
         // Every index names something.
-        let (place_count, data_count) = (places.len() as u64, data.len() as u64);
+        let (place_count, data_count) = (crate::wide(places.len()), crate::wide(data.len()));
         let named = |to: To, before: u64| match to {
             To::Place(place) => u64::from(place) < place_count,
             To::Data(datum) => u64::from(datum) < before,
             To::Own => true,
         };
-        let inside = |it: Fixup| u64::from(it.at) + it.kind.width() <= bytes_.len() as u64;
+        let inside = |it: Fixup| u64::from(it.at) + it.kind.width() <= crate::wide(bytes_.len());
         if fixups.iter().any(|it| !named(it.to, data_count) || !inside(it)) {
             let what = "a fixup past the bytes, or against a place or a datum that is not there";
             return Err(WireError::Range { at: fixups_at, what });
@@ -466,8 +511,8 @@ impl<'a> Record<'a> {
             let inside = |it: Fixup| {
                 it.kind == Kind::Abs64
                     && it.to != To::Own
-                    && named(it.to, index as u64)
-                    && u64::from(it.at) + 8 <= datum.bytes.len() as u64
+                    && named(it.to, crate::wide(index))
+                    && u64::from(it.at) + 8 <= crate::wide(datum.bytes.len())
             };
             if !datum.align.is_power_of_two() || !datum.fixups.iter().all(inside) {
                 let what = "a datum whose alignment is no power of two, or with a fixup that \
@@ -476,9 +521,9 @@ impl<'a> Record<'a> {
             }
         }
         if let Some(unwind) = unwind {
-            let function = |place: u32| places.iter().nth(place as usize) == Some(Place::Function);
-            if !unwind.personality.is_none_or(function)
-                || !unwind.lsda.is_none_or(|datum| u64::from(datum) < data_count)
+            let function = |place: u32| places.iter().nth(crate::index(place)) == Some(Place::Function);
+            if !unwind.personality.map_or(true, function)
+                || !unwind.lsda.map_or(true, |datum| u64::from(datum) < data_count)
                 || what != What::Code
             {
                 let what = "an unwind entry of no function, or whose personality is no \

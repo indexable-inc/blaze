@@ -15,7 +15,7 @@
 //! To answer `select1` and `select0` with a short scan, the position of every [`QUANTUM`]-th one
 //! and every [`QUANTUM`]-th zero (from the first) is kept as a `u32`: a scan then starts at the
 //! sampled bit and counts whole words (one `count_ones` each) to the word that holds its target,
-//! then selects within that word in at most 16 steps.
+//! then selects within that word by two parallel byte-prefix comparisons.
 //!
 //! # Layout
 //!
@@ -44,8 +44,9 @@
 //!
 //! The floor for a list of `n` ids from `u` is about `2 + log2(u / n)` bits an id (Elias-Fano's
 //! own bound; the information-theoretic `log2 C(u, n)` is about `1.44 + log2(u / n)`). The upper
-//! bits cost at most `2` an id (`n` ones and at most `u >> l < 2n` zeros), the low bits `l`, the
-//! hints at most `32 / 256 * (1 + zeros / n)`, under 0.375, and the header and pad 26 bytes.
+//! bits cost at most `3` an id (`n` ones and at most `ceil(u / 2^l) <= 2n` zeros), the low bits
+//! `l`, the hints at most 0.375 bits an id plus rounding of the two tables to whole entries,
+//! and the header and pad 26 bytes.
 //! With the ids spread to `u - 1` (the most upper bits a list of that `n` and `u` can take):
 //!
 //! | `u` | `n` | bytes | bits an id | floor | ratio |
@@ -89,7 +90,7 @@ use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::bits::{self, PAD};
-use super::{EncError, len32, patch32};
+use super::{EncError, Output, array_at, groups, len32, patch32};
 
 /// The form number, the column's first byte.
 const KIND_SORTED_IDS: u8 = 4;
@@ -105,7 +106,7 @@ const _: () = assert!(QUANTUM > 64);
 /// Upper bits of at most this many 64-bit words carry no hints: they are scanned whole.
 pub const SHORT_WORDS: usize = 8;
 
-/// The most ids a list holds: its upper bits, at most `3n + 1`, stay positions a `u32` holds.
+/// The most ids a list holds: its upper bits, at most `3n`, stay positions a `u32` holds.
 pub const MOST_IDS: usize = 1 << 30;
 
 /// What `open` refuses, each named by its `EncError::Corrupt { what, .. }`.
@@ -167,11 +168,7 @@ pub fn low_width_for(n: usize, universe: u64) -> u8 {
     if n == 0 {
         return 0;
     }
-    match universe / n.widen_to::<u64>() {
-        0 => 0,
-        // `ilog2` of a `u64` is at most 63.
-        quotient => quotient.ilog2().truncate_to::<u8>(),
-    }
+    bits::width_of(universe / n.widen_to::<u64>()).saturating_sub(1)
 }
 
 /// Where each part of a list lies, from its header's counts.
@@ -193,10 +190,10 @@ impl Layout {
     /// a size overflows.
     fn of(n: usize, w: u8, upper_bits: usize) -> Option<Layout> {
         let zeros = upper_bits.checked_sub(n)?;
-        let low_bytes = n.checked_mul(usize::from(w))?.div_ceil(8);
-        let upper_bytes = upper_bits.div_ceil(8);
-        let (one_hints, zero_hints) = match upper_bits.div_ceil(64) > SHORT_WORDS {
-            true => (n.div_ceil(QUANTUM), zeros.div_ceil(QUANTUM)),
+        let low_bytes = groups(n.checked_mul(usize::from(w))?, 8);
+        let upper_bytes = groups(upper_bits, 8);
+        let (one_hints, zero_hints) = match groups(upper_bits, 64) > SHORT_WORDS {
+            true => (groups(n, QUANTUM), groups(zeros, QUANTUM)),
             false => (0, 0),
         };
         let upper_at = HEADER;
@@ -211,11 +208,13 @@ impl Layout {
 /// The little-endian `u64` at byte `at` of `bytes`, zero past their end: the upper bits have
 /// no pad, and their unused bits are zero (checked by `open`), so a word past them is empty.
 #[inline(always)]
-fn word_at(bytes: &[u8], at: usize) -> u64 {
+pub(crate) fn word_at(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0u8; 8];
     if let Some(tail) = bytes.get(at..) {
-        let take = tail.len().min(8);
-        word[..take].copy_from_slice(&tail[..take]);
+        if let Some(full) = array_at::<8>(tail, 0) {
+            return u64::from_le_bytes(*full);
+        }
+        word[..tail.len()].copy_from_slice(tail);
     }
     u64::from_le_bytes(word)
 }
@@ -223,7 +222,7 @@ fn word_at(bytes: &[u8], at: usize) -> u64 {
 /// The `u32` at byte `at`, if it is inside `bytes`.
 #[inline(always)]
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    bytes.get(at..).and_then(<[u8]>::first_chunk::<4>).map(|b| u32::from_le_bytes(*b))
+    array_at::<4>(bytes, at).map(|b| u32::from_le_bytes(*b))
 }
 
 /// The low `bits` bits set, 0 to 64.
@@ -243,24 +242,30 @@ fn ones(word: u64) -> usize {
     idx(word.count_ones())
 }
 
-/// The place of set bit `rank` (from 0) of `word`, `rank` below its count of ones: a byte at a
-/// time to the byte that holds it (at most 8 steps), then at most 7 bits cleared in that byte.
-#[inline]
-fn select_in_word(word: u64, rank: usize) -> usize {
-    let (mut rest, mut bits, mut base) = (rank, word, 0usize);
-    for _ in 0..8 {
-        let here = ones(bits & 0xFF);
-        if rest < here {
-            break;
-        }
-        rest -= here;
-        bits >>= 8;
-        base += 8;
-    }
-    for _ in 0..rest.min(7) {
-        bits &= bits.wrapping_sub(1);
-    }
-    base + idx(bits.trailing_zeros())
+/// Zero-based select for k < popcount(word). All byte sums are <= 64.
+#[inline(always)]
+pub(crate) fn select_in_word(word: u64, k: u32) -> u32 {
+    const LANES: u64 = 0x0101_0101_0101_0101;
+    const TOP: u64 = LANES << 7;
+    // First byte whose inclusive prefix reaches the one-based target.
+    // Each biased prefix is 128..=192 and the target is 1..=64.
+    // No lane borrows, and its top bit survives exactly when prefix >= target.
+    let pairs = word - ((word >> 1) & 0x5555_5555_5555_5555);
+    let nibbles = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
+    let counts = (nibbles + (nibbles >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    let prefix = counts.wrapping_mul(LANES);
+    let target = u64::from(k + 1);
+    let reached = ((prefix | TOP) - target * LANES) & TOP;
+    let base = reached.trailing_zeros() & !7;
+    let before = ((prefix << 8) >> base) & 255;
+    // Broadcast the chosen byte, isolate bit j in lane j, normalize to 0/1
+    // (adding 127 sets the top bit for any nonzero low seven bits).
+    let lanes = (((word >> base) & 255) * LANES) & 0x8040_2010_0804_0201;
+    let flags = ((((lanes & !TOP) + !TOP) | lanes) >> 7) & LANES;
+    let bits = flags.wrapping_mul(LANES);
+    // The previous prefix missed, so the local target is in 1..=8.
+    let hit = ((bits | TOP) - (target - before) * LANES) & TOP;
+    base + hit.trailing_zeros() / 8
 }
 
 /// The clear bits of upper word `w` that lie inside the upper bits, as set bits.
@@ -275,7 +280,7 @@ fn zeros_in(word: u64, w: usize, upper_bits: usize) -> u64 {
 
 /// Which bits a sample counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Bit {
+pub(crate) enum Bit {
     One,
     Zero,
 }
@@ -283,27 +288,52 @@ enum Bit {
 /// Calls `each(rank, position)` for every [`QUANTUM`]-th one (or zero) of the upper bits, from
 /// the first: the hints. One home for the encoder, which writes them, and `open`, which checks
 /// them. One pass over the words; at most one sample a word (`QUANTUM > 64`).
-fn samples<E>(
+pub(crate) fn samples<E>(
     word: impl Fn(usize) -> u64,
     upper_bits: usize,
     bit: Bit,
     mut each: impl FnMut(usize, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     let (mut seen, mut next, mut rank) = (0usize, 0usize, 0usize);
-    for w in 0..upper_bits.div_ceil(64) {
+    for w in 0..groups(upper_bits, 64) {
         let bits = match bit {
             Bit::One => word(w),
             Bit::Zero => zeros_in(word(w), w, upper_bits),
         };
         let here = ones(bits);
         if next < seen + here {
-            each(rank, w * 64 + select_in_word(bits, next - seen))?;
+            each(rank, w * 64 + idx(select_in_word(bits, (next - seen).truncate_to::<u32>())))?;
             rank += 1;
-            next += QUANTUM;
+            next = next.saturating_add(QUANTUM);
         }
         seen += here;
     }
     Ok(())
+}
+
+/// Both wire formats sample exact bit positions. Return the remaining word
+/// as well, so an adjacent read needs no second sample or word reload.
+#[inline(always)]
+pub(crate) fn select_from(
+    rank: usize, hints: &[u8], words: usize, bits_of: impl Fn(usize) -> u64,
+) -> Option<(usize, u64)> {
+    let (start, mut rest) = if hints.is_empty() {
+        (0, rank)
+    } else {
+        (idx(u32_at(hints, 4 * (rank / QUANTUM))?), rank % QUANTUM)
+    };
+    let mut keep = from_place(start);
+    for w in start / 64..words {
+        let bits = bits_of(w) & keep;
+        let here = ones(bits);
+        if rest < here {
+            let offset = select_in_word(bits, rest.truncate_to::<u32>());
+            return Some((w * 64 + idx(offset), bits & ((u64::MAX - 1) << offset)));
+        }
+        rest -= here;
+        keep = u64::MAX;
+    }
+    None
 }
 
 /// Appends `ids`, strictly increasing and each below `universe`, as a sorted id list in
@@ -331,42 +361,44 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Resul
     // Every id is below the universe and `n` at most `MOST_IDS`, so a high part is below `2n`
     // and fits a `usize`; one that does not is refused as too long, never cut.
     let too_long = || BuildError::Enc(EncError::TooLong { what: "a sorted id list's upper bits", len: n });
-    let high = |id: u64| (id >> w).narrow::<usize>().map_err(|_| too_long());
+    let high = |id: u64| {
+        let size = id >> w;
+        let Ok(value) = usize::try_from(size) else {
+            return Err(BuildError::Enc(EncError::AddressSpace { what: "a sorted id list's upper bits", size }));
+        };
+        Ok(value)
+    };
     let upper_bits = match ids.last() {
         None => 0,
         Some(&last) => n.checked_add(high(last)?).and_then(|b| b.checked_add(1)).ok_or_else(too_long)?,
     };
     let layout = Layout::of(n, w, upper_bits).ok_or_else(too_long)?;
-    let start = out.len();
-    out.try_reserve(layout.total)?;
-    out.extend_from_slice(&[KIND_SORTED_IDS, w]);
-    out.extend_from_slice(&len32(n, "a sorted id list")?.to_le_bytes());
-    out.extend_from_slice(&universe.to_le_bytes());
-    out.extend_from_slice(&len32(upper_bits, "a sorted id list's upper bits")?.to_le_bytes());
-    // The complete layout was reserved before writing the header.
-    let upper_at = out.len();
-    out.resize(upper_at + layout.upper_bytes + 4 * (layout.one_hints + layout.zero_hints), 0);
-    let (upper, hints) = out[upper_at..].split_at_mut(layout.upper_bytes);
+    let count = len32(n, "a sorted id list")?;
+    let upper_len = len32(upper_bits, "a sorted id list's upper bits")?;
+    // Use only offsets from the checked layout, relative to this column.
+    let bytes = out.zeros(layout.total)?;
+    bytes.get_mut(..2).ok_or(corrupt(SHORT, 0))?.copy_from_slice(&[KIND_SORTED_IDS, w]);
+    patch32(bytes, 2, count)?;
+    bytes.get_mut(6..14).ok_or(corrupt(SHORT, 6))?.copy_from_slice(&universe.to_le_bytes());
+    patch32(bytes, 14, upper_len)?;
+    let upper = bytes.get_mut(layout.upper_at..layout.low_at).ok_or(corrupt(LENGTH, layout.upper_at))?;
+    let (upper, hints) = upper.split_at_mut(layout.upper_bytes);
     for (index, &id) in ids.iter().enumerate() {
         let at = high(id)? + index;
-        upper[at / 8] |= 1u8 << (at % 8).truncate_to::<u32>();
+        *upper.get_mut(at / 8).ok_or(corrupt(UPPER, layout.upper_at + at / 8))? |= 1u8 << (at % 8).truncate_to::<u32>();
     }
     if layout.one_hints > 0 {
         let upper: &[u8] = upper;
         let word = |w: usize| word_at(upper, w * 8);
         for (bit, first) in [(Bit::One, 0), (Bit::Zero, 4 * layout.one_hints)] {
             samples(word, upper_bits, bit, |rank, at| {
-                patch32(hints, first + 4 * rank, len32(at, "a sorted id list's upper bits")?);
-                Ok::<(), EncError>(())
+                patch32(hints, first + 4 * rank, len32(at, "a sorted id list's upper bits")?)
             })?;
         }
     }
-    let low_at = out.len();
-    out.resize(low_at + bits::packed_len(n, w), 0);
-    bits::pack_into(n, w, &mut out[low_at..], |j| ids[j] & bits::mask(w));
-    out.extend_from_slice(&[0; PAD]);
-    debug_assert_eq!(out.len() - start, layout.total, "a sorted id list's layout and its bytes disagree");
-    Ok(out.len() - start)
+    let low = bytes.get_mut(layout.low_at..layout.total - PAD).ok_or(corrupt(LENGTH, layout.low_at))?;
+    bits::pack_into(n, w, low, ids.iter().copied())?;
+    Ok(layout.total)
 }
 
 /// A sorted id list, checked once by [`SortedIds::open`]: reads through it check nothing
@@ -391,7 +423,7 @@ fn corrupt(what: &'static str, at: usize) -> EncError {
 impl<'a> SortedIds<'a> {
     /// The list that is all of `bytes`, checked whole (see the module).
     pub fn open(bytes: &'a [u8]) -> Result<SortedIds<'a>, EncError> {
-        let Some(header) = bytes.first_chunk::<HEADER>() else {
+        let Some(header) = array_at::<HEADER>(bytes, 0) else {
             return Err(corrupt(SHORT, bytes.len()));
         };
         let [kind, w, n0, n1, n2, n3, u0, u1, u2, u3, u4, u5, u6, u7, b0, b1, b2, b3] = *header;
@@ -445,7 +477,10 @@ impl<'a> SortedIds<'a> {
         let w = low_width_for(n, universe);
         let upper_bits = match n {
             0 => 0,
-            _ => n.checked_add((((universe - 1) >> w) + 1).narrow::<usize>().ok()?)?,
+            _ => {
+                let Ok(buckets) = usize::try_from(((universe - 1) >> w) + 1) else { return None };
+                n.checked_add(buckets)?
+            }
         };
         Layout::of(n, w, upper_bits).map(|layout| layout.total)
     }
@@ -461,7 +496,7 @@ impl<'a> SortedIds<'a> {
             }
         }
         let low_bits = self.n * usize::from(self.w);
-        let low_bytes = low_bits.div_ceil(8);
+        let low_bytes = groups(low_bits, 8);
         if low_bits % 8 != 0 {
             if let Some(&last) = self.low.get(low_bytes - 1) {
                 if last >> (low_bits % 8).truncate_to::<u32>() != 0 {
@@ -472,7 +507,7 @@ impl<'a> SortedIds<'a> {
         if let Some(at) = self.low.get(low_bytes..).and_then(|pad| pad.iter().position(|&b| b != 0)) {
             return Err(corrupt(PADDING, layout.low_at + low_bytes + at));
         }
-        let words = self.upper_bits.div_ceil(64);
+        let words = groups(self.upper_bits, 64);
         let found: usize = (0..words).map(|w| ones(self.word(w))).sum();
         if found != self.n {
             return Err(corrupt(ONES, layout.upper_at));
@@ -499,8 +534,7 @@ impl<'a> SortedIds<'a> {
             ] {
                 let mut seen = 0;
                 samples(|w| self.word(w), self.upper_bits, bit, |rank, position| {
-                    let want = position.narrow::<u32>().ok();
-                    if want.is_none() || u32_at(stored, 4 * rank) != want {
+                    if u32_at(stored, 4 * rank).map(idx) != Some(position) {
                         return Err(corrupt(HINT, at + 4 * rank));
                     }
                     seen += 1;
@@ -548,6 +582,7 @@ impl<'a> SortedIds<'a> {
     /// The position of the one (or zero) of rank `rank` in the upper bits: from the sample
     /// before it (or from bit 0 in a list without hints), whole words counted, then a select
     /// within the word. At most the upper bits' words.
+    #[inline(always)]
     fn select(&self, bit: Bit, rank: usize) -> Option<usize> {
         let hints = match bit {
             Bit::One => self.one_hints,
@@ -557,27 +592,11 @@ impl<'a> SortedIds<'a> {
             Bit::One => self.word(w),
             Bit::Zero => zeros_in(self.word(w), w, self.upper_bits),
         };
-        let (mut w, mut rest, mut bits) = match hints.is_empty() {
-            true => (0, rank, bits_of(0)),
-            false => {
-                let sample = rank / QUANTUM;
-                let at = idx(u32_at(hints, 4 * sample)?);
-                (at / 64, rank - sample * QUANTUM, bits_of(at / 64) & from_place(at))
-            }
-        };
-        for _ in 0..self.upper_bits.div_ceil(64) {
-            let here = ones(bits);
-            if rest < here {
-                return Some(w * 64 + select_in_word(bits, rest));
-            }
-            rest -= here;
-            w += 1;
-            bits = bits_of(w);
-        }
-        None
+        select_from(rank, hints, groups(self.upper_bits, 64), bits_of).map(|(at, _)| at)
     }
 
     /// Id `index`, or `None` at or past `len`.
+    #[inline(always)]
     pub fn get(&self, index: usize) -> Option<u64> {
         if index >= self.n {
             return None;
@@ -598,7 +617,7 @@ impl<'a> SortedIds<'a> {
             return None;
         }
         // Below `buckets`, a `usize`.
-        let high = high.narrow::<usize>().ok()?;
+        let Ok(high) = usize::try_from(high) else { return None };
         let start = match high {
             0 => 0,
             _ => self.select(Bit::Zero, high - 1)? + 1,
@@ -623,9 +642,9 @@ impl<'a> SortedIds<'a> {
         Iter::at(*self, 0, 0)
     }
 
-    /// The ids in both lists, in order, by leapfrogging `next_geq` from one to the other.
+    /// Leapfrog forward through both lists without rescanning crowded buckets.
     pub fn intersection<'b>(&self, other: &SortedIds<'b>) -> Intersection<'a, 'b> {
-        Intersection { left: *self, right: *other, from: Some(0) }
+        Intersection { left: self.iter(), right: other.iter(), from: Some(0) }
     }
 
     /// Whether any id is in both lists: the first step of [`SortedIds::intersection`].
@@ -657,7 +676,7 @@ impl<'a> Iter<'a> {
         if self.index >= self.ids.n {
             return None;
         }
-        let words = self.ids.upper_bits.div_ceil(64);
+        let words = groups(self.ids.upper_bits, 64);
         // Bounded: the word grows to the last.
         while self.bits == 0 {
             self.word += 1;
@@ -692,8 +711,8 @@ impl ExactSizeIterator for Iter<'_> {}
 /// The ids two lists share, in order ([`SortedIds::intersection`]).
 #[derive(Clone, Debug)]
 pub struct Intersection<'a, 'b> {
-    left: SortedIds<'a>,
-    right: SortedIds<'b>,
+    left: Iter<'a>,
+    right: Iter<'b>,
     /// The least id not yet answered; `None` once done.
     from: Option<u64>,
 }
@@ -702,23 +721,36 @@ impl Iterator for Intersection<'_, '_> {
     type Item = u64;
 
     fn next(&mut self) -> Option<u64> {
-        let mut x = self.from?;
-        // Each round that does not answer moves `x` to a larger id of `right`: at most its
-        // length of rounds.
-        for _ in 0..=self.right.len() {
-            let found = self.left.next_geq(x).and_then(|(_, a)| self.right.next_geq(a).map(|(_, b)| (a, b)));
-            let Some((a, b)) = found else {
-                break;
-            };
-            if a == b {
-                // `a` is below a universe bound, so `a + 1` does not overflow.
-                self.from = a.checked_add(1);
-                return Some(a);
+        let x = self.from.take()?;
+        let advance = |it: &mut Iter<'_>, target: u64| -> Option<u64> {
+            let ids = it.ids;
+            let high = target >> ids.w;
+            if target >= ids.universe || high >= (ids.upper_bits - ids.n).widen_to::<u64>() {
+                return None;
             }
-            x = b;
+            // Jump only to a later word. Zero of rank r ends bucket r,
+            // with exactly position - r ids preceding it.
+            if high > 0 && !ids.zero_hints.is_empty() {
+                let sample = (high.truncate_to::<usize>() - 1) / QUANTUM;
+                let pos = idx(u32_at(ids.zero_hints, 4 * sample)?);
+                if (pos + 1) / 64 > it.word {
+                    *it = Iter::at(ids, pos + 1, pos - sample * QUANTUM);
+                }
+            }
+            it.find(|&id| id >= target)
+        };
+        let mut a = advance(&mut self.left, x)?;
+        let mut b = advance(&mut self.right, a)?;
+        // Keep the larger candidate until the other cursor catches up.
+        while a != b {
+            if a < b {
+                a = advance(&mut self.left, b)?;
+            } else {
+                b = advance(&mut self.right, a)?;
+            }
         }
-        self.from = None;
-        None
+        self.from = a.checked_add(1);
+        Some(a)
     }
 }
 
@@ -728,7 +760,7 @@ mod tests {
     //! take (sparse, dense, clustered, runs, ids at 0 and at the bound); the bytes `open`
     //! refuses, each by name; the builder's refusals; the module doc's size table.
 
-    use std::{format, string::String};
+    use alloc::{format, string::String};
 
     use blaze_int::Int;
     use blaze_own::{DropWith, LinearGuard};
@@ -760,8 +792,8 @@ mod tests {
     }
 
     /// Ids below `universe` (at least 1) in one of the shapes id lists take, sorted, distinct.
-    fn draw_ids(tape: &Tape, universe: u64) -> std::vec::Vec<u64> {
-        let mut ids = std::vec::Vec::new();
+    fn draw_ids(tape: &Tape, universe: u64) -> alloc::vec::Vec<u64> {
+        let mut ids = alloc::vec::Vec::new();
         let shape = tape.below(5, "shape");
         for _ in 0..tape.int_in(0usize..=12, "pieces") {
             match shape {
@@ -815,7 +847,7 @@ mod tests {
         if encode(ids, universe, alloc)?.as_slice() != bytes.as_slice() {
             return Err(oracle(format!("deterministic: two encodes of {} ids differ", ids.len())));
         }
-        if SortedIds::most_bytes(ids.len(), universe).is_none_or(|most| bytes.len() > most) {
+        if SortedIds::most_bytes(ids.len(), universe).map_or(true, |most| bytes.len() > most) {
             return Err(oracle(format!("most_bytes: {} ids took {} bytes, above the bound", ids.len(), bytes.len())));
         }
         let view = SortedIds::open(&bytes).map_err(|e| oracle(format!("open refused {} ids: {e}", ids.len())))?;
@@ -828,7 +860,7 @@ mod tests {
         if view.get(ids.len()).is_some() {
             return Err(oracle(String::from("get: an id past the end")));
         }
-        let mut probes = std::vec::Vec::new();
+        let mut probes = alloc::vec::Vec::new();
         for (i, &id) in ids.iter().enumerate() {
             if view.get(i) != Some(id) {
                 return Err(oracle(format!("get({i}) is {:?}, not {id}", view.get(i))));
@@ -852,8 +884,8 @@ mod tests {
         }
         let other_bytes = encode(other, universe, alloc)?;
         let other_view = SortedIds::open(&other_bytes).map_err(|e| oracle(format!("open refused the other list: {e}")))?;
-        let want: std::vec::Vec<u64> = ids.iter().copied().filter(|id| other.binary_search(id).is_ok()).collect();
-        let got: std::vec::Vec<u64> = view.intersection(&other_view).collect();
+        let want: alloc::vec::Vec<u64> = ids.iter().copied().filter(|id| other.binary_search(id).is_ok()).collect();
+        let got: alloc::vec::Vec<u64> = view.intersection(&other_view).collect();
         if got != want {
             return Err(oracle(format!("intersection: {} ids, not {}", got.len(), want.len())));
         }
@@ -870,7 +902,7 @@ mod tests {
         blaze_sim::check(Config::cases(300), |tape: &Tape| {
             let universe = draw_universe(tape);
             let ids = draw_ids(tape, universe);
-            let mut other: std::vec::Vec<u64> = ids.iter().copied().filter(|_| tape.coin("shared")).collect();
+            let mut other: alloc::vec::Vec<u64> = ids.iter().copied().filter(|_| tape.coin("shared")).collect();
             other.extend(draw_ids(tape, universe));
             other.sort_unstable();
             other.dedup();
@@ -923,11 +955,11 @@ mod tests {
     fn open_refuses_each_fault_by_name() {
         let alloc = blaze_own::testing::heap().alloc();
         let n = 1000usize;
-        let ids: std::vec::Vec<u64> = (0..n).map(|i| i.widen_to::<u64>() * 37 + (i % 5).widen_to::<u64>()).collect();
+        let ids: alloc::vec::Vec<u64> = (0..n).map(|i| i.widen_to::<u64>() * 37 + (i % 5).widen_to::<u64>()).collect();
         let good = encode(&ids, 1 << 20, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         let good = good.as_slice();
         assert_eq!(refused(good), "opened");
-        let with = |change: &dyn Fn(&mut std::vec::Vec<u8>)| {
+        let with = |change: &dyn Fn(&mut alloc::vec::Vec<u8>)| {
             let mut bytes = good.to_vec();
             change(&mut bytes);
             refused(&bytes)
@@ -952,7 +984,13 @@ mod tests {
             ORDER
         );
         // The first one hint (id 0's one, at bit 0), right after the upper bits.
-        let upper_bytes = (n + (ids[n - 1] >> 10).narrow::<usize>().unwrap_or(0) + 1).div_ceil(8);
+        let upper_bytes = groups(n + (ids[n - 1] >> 10).narrow::<usize>().unwrap_or(0) + 1, 8);
+        // Pin the original kind-4 wire independently of the shared selector.
+        // At indices 0, 256, 512, 768 the high parts are 0, 9, 18, 27.
+        // Bucket zero holds indices 0 through 27, so its terminator is at bit 28.
+        assert_eq!(&good[HEADER + upper_bytes..low_at], &[
+            0, 0, 0, 0, 9, 1, 0, 0, 18, 2, 0, 0, 27, 3, 0, 0, 28, 0, 0, 0,
+        ]);
         assert_eq!(with(&|b| b[HEADER + upper_bytes] ^= 1), HINT);
     }
 
@@ -970,7 +1008,7 @@ mod tests {
             (1 << 32, 100_000, 220_022),
         ];
         for (universe, n, want) in rows {
-            let ids: std::vec::Vec<u64> = (0..n)
+            let ids: alloc::vec::Vec<u64> = (0..n)
                 .map(|i| {
                     let spread = (i + 1).widen_to::<u128>() * u128::from(universe) / n.widen_to::<u128>();
                     spread.truncate_to::<u64>() - 1

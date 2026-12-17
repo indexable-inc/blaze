@@ -1,11 +1,11 @@
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, constant-time RFC 8032 Ed25519 signing
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, RFC 8032 Ed25519 signing
 //! paired with strict verification from [`blaze_ed25519`].
 //!
 //! - Uses `blaze_ed25519::sha512::Sha512` for SHA-512 key expansion, deterministic nonce
 //!   derivation, and challenge hashing.
-//! - Uses constant-time `GF(2^255 - 19)` arithmetic (5x 51-bit limbs) and constant-time
-//!   scalar-basepoint multiplication (`ct_select`) for key generation and signing.
-//! - Wipes secret key material on [`Drop`] and redacts [`core::fmt::Debug`] output.
+//! - Uses fixed iteration counts and masked selection for secret scalars. Constant-time
+//!   execution still depends on generated code and the target processor.
+//! - Scrubs key fields on [`Drop`] on a best-effort basis and redacts [`core::fmt::Debug`] output.
 //! - Verification always delegates directly to [`blaze_ed25519::VerifyingKey`] (strict RFC 8032
 //!   cofactorless verification refusing small-order, mixed-order, non-canonical, and malleable
 //!   signatures).
@@ -16,6 +16,16 @@ use core::fmt;
 
 use blaze_ed25519::sha512::Sha512;
 pub use blaze_ed25519::{Encoding, Refused, VerifyingKey, verify, verify_parts};
+use bstd::Secret;
+use bstd::secret::{self, Zeroize};
+
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    secret::ct_eq_bytes(a, b)
+}
+
+pub(crate) fn ct_is_zero_32(a: &[u8; 32]) -> bool {
+    ct_eq_32(a, &[0; 32])
+}
 
 const MASK51: u64 = (1u64 << 51) - 1;
 const MASK51_128: u128 = (1u128 << 51) - 1;
@@ -32,30 +42,17 @@ const fn wide(x: u64) -> u128 {
     u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
 }
 
-#[inline]
-const fn load8_le(b: &[u8; 32], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
-}
-
 #[derive(Clone, Copy)]
 struct Fe([u64; 5]);
 
 #[inline]
 const fn carry_wide(c: [u128; 5]) -> Fe {
-    let c1 = c[1] + (c[0] >> 51);
-    let c2 = c[2] + (c1 >> 51);
-    let c3 = c[3] + (c2 >> 51);
-    let c4 = c[4] + (c3 >> 51);
-    let l0 = (c[0] & MASK51_128) + (c4 >> 51) * 19;
+    let [c0, c1, c2, c3, c4] = c;
+    let c1 = c1 + (c0 >> 51);
+    let c2 = c2 + (c1 >> 51);
+    let c3 = c3 + (c2 >> 51);
+    let c4 = c4 + (c3 >> 51);
+    let l0 = (c0 & MASK51_128) + (c4 >> 51) * 19;
     let l1 = (c1 & MASK51_128) + (l0 >> 51);
     Fe([
         lo64(l0 & MASK51_128),
@@ -71,140 +68,123 @@ impl Fe {
     const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
     const fn from_bytes(bytes: &[u8; 32]) -> Fe {
+        let [a, b, c, d] = scalar_from_32(bytes);
         Fe([
-            load8_le(bytes, 0) & MASK51,
-            (load8_le(bytes, 6) >> 3) & MASK51,
-            (load8_le(bytes, 12) >> 6) & MASK51,
-            (load8_le(bytes, 19) >> 1) & MASK51,
-            (load8_le(bytes, 24) >> 12) & MASK51,
+            a & MASK51,
+            ((a >> 51) | (b << 13)) & MASK51,
+            ((b >> 38) | (c << 26)) & MASK51,
+            ((c >> 25) | (d << 39)) & MASK51,
+            (d >> 12) & MASK51,
         ])
     }
 
     const fn carried(&self) -> Fe {
-        let mut l = self.0;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        l[2] += l[1] >> 51;
-        l[1] &= MASK51;
-        l[3] += l[2] >> 51;
-        l[2] &= MASK51;
-        l[4] += l[3] >> 51;
-        l[3] &= MASK51;
-        l[0] += (l[4] >> 51) * 19;
-        l[4] &= MASK51;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        Fe(l)
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.0;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        l2 += l1 >> 51;
+        l1 &= MASK51;
+        l3 += l2 >> 51;
+        l2 &= MASK51;
+        l4 += l3 >> 51;
+        l3 &= MASK51;
+        l0 += (l4 >> 51) * 19;
+        l4 &= MASK51;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        Fe([l0, l1, l2, l3, l4])
     }
 
-    const fn to_bytes(&self) -> [u8; 32] {
-        let mut l = self.carried().0;
-        let mut q = (l[0] + 19) >> 51;
-        q = (l[1] + q) >> 51;
-        q = (l[2] + q) >> 51;
-        q = (l[3] + q) >> 51;
-        q = (l[4] + q) >> 51;
-        l[0] += 19 * q;
-        l[1] += l[0] >> 51;
-        l[0] &= MASK51;
-        l[2] += l[1] >> 51;
-        l[1] &= MASK51;
-        l[3] += l[2] >> 51;
-        l[2] &= MASK51;
-        l[4] += l[3] >> 51;
-        l[3] &= MASK51;
-        l[4] &= MASK51;
+    fn to_bytes(&self) -> [u8; 32] {
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.carried().0;
+        let mut q = (l0 + 19) >> 51;
+        q = (l1 + q) >> 51;
+        q = (l2 + q) >> 51;
+        q = (l3 + q) >> 51;
+        q = (l4 + q) >> 51;
+        l0 += 19 * q;
+        l1 += l0 >> 51;
+        l0 &= MASK51;
+        l2 += l1 >> 51;
+        l1 &= MASK51;
+        l3 += l2 >> 51;
+        l2 &= MASK51;
+        l4 += l3 >> 51;
+        l3 &= MASK51;
+        l4 &= MASK51;
         let words = [
-            l[0] | (l[1] << 51),
-            (l[1] >> 13) | (l[2] << 38),
-            (l[2] >> 26) | (l[3] << 25),
-            (l[3] >> 39) | (l[4] << 12),
+            l0 | (l1 << 51),
+            (l1 >> 13) | (l2 << 38),
+            (l2 >> 26) | (l3 << 25),
+            (l3 >> 39) | (l4 << 12),
         ];
-        let mut out = [0u8; 32];
-        let mut i = 0;
-        while i < 4 {
-            let b = words[i].to_le_bytes();
-            out[8 * i] = b[0];
-            out[8 * i + 1] = b[1];
-            out[8 * i + 2] = b[2];
-            out[8 * i + 3] = b[3];
-            out[8 * i + 4] = b[4];
-            out[8 * i + 5] = b[5];
-            out[8 * i + 6] = b[6];
-            out[8 * i + 7] = b[7];
-            i += 1;
-        }
-        out
+        scalar_to_32(&words)
     }
 
     const fn add(&self, rhs: &Fe) -> Fe {
-        Fe([
-            self.0[0] + rhs.0[0],
-            self.0[1] + rhs.0[1],
-            self.0[2] + rhs.0[2],
-            self.0[3] + rhs.0[3],
-            self.0[4] + rhs.0[4],
-        ])
-        .carried()
+        let [l0, l1, l2, l3, l4] = self.0;
+        let [r0, r1, r2, r3, r4] = rhs.0;
+        Fe([l0 + r0, l1 + r1, l2 + r2, l3 + r3, l4 + r4]).carried()
     }
 
     const fn sub(&self, rhs: &Fe) -> Fe {
         const P4_0: u64 = 4 * ((1u64 << 51) - 19);
         const P4_REST: u64 = 4 * ((1u64 << 51) - 1);
-        let r = rhs.carried().0;
+        let [l0, l1, l2, l3, l4] = self.0;
+        let [r0, r1, r2, r3, r4] = rhs.carried().0;
         Fe([
-            (self.0[0] + P4_0) - r[0],
-            (self.0[1] + P4_REST) - r[1],
-            (self.0[2] + P4_REST) - r[2],
-            (self.0[3] + P4_REST) - r[3],
-            (self.0[4] + P4_REST) - r[4],
+            (l0 + P4_0) - r0,
+            (l1 + P4_REST) - r1,
+            (l2 + P4_REST) - r2,
+            (l3 + P4_REST) - r3,
+            (l4 + P4_REST) - r4,
         ])
         .carried()
     }
 
     const fn mul(&self, rhs: &Fe) -> Fe {
-        let a = self.0;
-        let b = rhs.0;
-        let (b1_19, b2_19, b3_19, b4_19) = (b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
+        let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
         carry_wide([
-            wide(a[0]) * wide(b[0])
-                + wide(a[4]) * wide(b1_19)
-                + wide(a[3]) * wide(b2_19)
-                + wide(a[2]) * wide(b3_19)
-                + wide(a[1]) * wide(b4_19),
-            wide(a[1]) * wide(b[0])
-                + wide(a[0]) * wide(b[1])
-                + wide(a[4]) * wide(b2_19)
-                + wide(a[3]) * wide(b3_19)
-                + wide(a[2]) * wide(b4_19),
-            wide(a[2]) * wide(b[0])
-                + wide(a[1]) * wide(b[1])
-                + wide(a[0]) * wide(b[2])
-                + wide(a[4]) * wide(b3_19)
-                + wide(a[3]) * wide(b4_19),
-            wide(a[3]) * wide(b[0])
-                + wide(a[2]) * wide(b[1])
-                + wide(a[1]) * wide(b[2])
-                + wide(a[0]) * wide(b[3])
-                + wide(a[4]) * wide(b4_19),
-            wide(a[4]) * wide(b[0])
-                + wide(a[3]) * wide(b[1])
-                + wide(a[2]) * wide(b[2])
-                + wide(a[1]) * wide(b[3])
-                + wide(a[0]) * wide(b[4]),
+            wide(a0) * wide(b0)
+                + wide(a4) * wide(b1_19)
+                + wide(a3) * wide(b2_19)
+                + wide(a2) * wide(b3_19)
+                + wide(a1) * wide(b4_19),
+            wide(a1) * wide(b0)
+                + wide(a0) * wide(b1)
+                + wide(a4) * wide(b2_19)
+                + wide(a3) * wide(b3_19)
+                + wide(a2) * wide(b4_19),
+            wide(a2) * wide(b0)
+                + wide(a1) * wide(b1)
+                + wide(a0) * wide(b2)
+                + wide(a4) * wide(b3_19)
+                + wide(a3) * wide(b4_19),
+            wide(a3) * wide(b0)
+                + wide(a2) * wide(b1)
+                + wide(a1) * wide(b2)
+                + wide(a0) * wide(b3)
+                + wide(a4) * wide(b4_19),
+            wide(a4) * wide(b0)
+                + wide(a3) * wide(b1)
+                + wide(a2) * wide(b2)
+                + wide(a1) * wide(b3)
+                + wide(a0) * wide(b4),
         ])
     }
 
     const fn square(&self) -> Fe {
-        let a = self.0;
-        let (a3_19, a4_19) = (a[3] * 19, a[4] * 19);
-        let (d0, d1, d2) = (a[0] * 2, a[1] * 2, a[2] * 2);
+        let [a0, a1, a2, a3, a4] = self.0;
+        let (a3_19, a4_19) = (a3 * 19, a4 * 19);
+        let (d0, d1, d2) = (a0 * 2, a1 * 2, a2 * 2);
         carry_wide([
-            wide(a[0]) * wide(a[0]) + wide(d1) * wide(a4_19) + wide(d2) * wide(a3_19),
-            wide(a[3]) * wide(a3_19) + wide(d0) * wide(a[1]) + wide(d2) * wide(a4_19),
-            wide(a[1]) * wide(a[1]) + wide(d0) * wide(a[2]) + wide(a[4] * 2) * wide(a3_19),
-            wide(a[4]) * wide(a4_19) + wide(d0) * wide(a[3]) + wide(d1) * wide(a[2]),
-            wide(a[2]) * wide(a[2]) + wide(d0) * wide(a[4]) + wide(d1) * wide(a[3]),
+            wide(a0) * wide(a0) + wide(d1) * wide(a4_19) + wide(d2) * wide(a3_19),
+            wide(a3) * wide(a3_19) + wide(d0) * wide(a1) + wide(d2) * wide(a4_19),
+            wide(a1) * wide(a1) + wide(d0) * wide(a2) + wide(a4 * 2) * wide(a3_19),
+            wide(a4) * wide(a4_19) + wide(d0) * wide(a3) + wide(d1) * wide(a2),
+            wide(a2) * wide(a2) + wide(d0) * wide(a4) + wide(d1) * wide(a3),
         ])
     }
 
@@ -235,12 +215,14 @@ impl Fe {
 
     #[inline]
     const fn ct_select(mask: u64, if_zero: &Fe, if_one: &Fe) -> Fe {
+        let [z0, z1, z2, z3, z4] = if_zero.0;
+        let [o0, o1, o2, o3, o4] = if_one.0;
         Fe([
-            (if_zero.0[0] & !mask) | (if_one.0[0] & mask),
-            (if_zero.0[1] & !mask) | (if_one.0[1] & mask),
-            (if_zero.0[2] & !mask) | (if_one.0[2] & mask),
-            (if_zero.0[3] & !mask) | (if_one.0[3] & mask),
-            (if_zero.0[4] & !mask) | (if_one.0[4] & mask),
+            (z0 & !mask) | (o0 & mask),
+            (z1 & !mask) | (o1 & mask),
+            (z2 & !mask) | (o2 & mask),
+            (z3 & !mask) | (o3 & mask),
+            (z4 & !mask) | (o4 & mask),
         ])
     }
 }
@@ -299,26 +281,30 @@ impl ExtPoint {
         }
     }
 
-    fn scalar_mul_base(scalar: &[u8; 32]) -> ExtPoint {
+    fn encoded_base_multiple(scalar: &[u8; 32]) -> [u8; 32] {
         let base = ExtPoint::basepoint();
         let mut acc = ExtPoint::IDENTITY;
-        let mut bit = 256usize;
-        while bit > 0 {
-            bit -= 1;
-            acc = acc.add(&acc);
-            let added = acc.add(&base);
-            let b = u64::from((scalar[bit / 8] >> (bit % 8)) & 1);
-            let mask = 0u64.wrapping_sub(b);
-            acc = ExtPoint::ct_select(mask, &acc, &added);
+        for &byte in scalar.iter().rev() {
+            for bit in (0..8).rev() {
+                acc = acc.add(&acc);
+                let added = acc.add(&base);
+                let b = u64::from((byte >> bit) & 1);
+                let mask = core::hint::black_box(0u64.wrapping_sub(b));
+                acc = ExtPoint::ct_select(mask, &acc, &added);
+            }
         }
-        acc
-    }
-
-    fn encode(&self) -> [u8; 32] {
-        let z_inv = self.z.invert();
-        let x = self.x.mul(&z_inv).to_bytes();
-        let mut y = self.y.mul(&z_inv).to_bytes();
-        y[31] |= (x[0] & 1) << 7;
+        // Only the affine encoding is public. Clear the projective scale and coordinates.
+        let mut z_inv = acc.z.invert();
+        let x = acc.x.mul(&z_inv).to_bytes();
+        let mut y = acc.y.mul(&z_inv).to_bytes();
+        let [x0, ..] = x;
+        let [.., y31] = &mut y;
+        *y31 |= (x0 & 1) << 7;
+        z_inv.0.zeroize();
+        acc.x.0.zeroize();
+        acc.y.0.zeroize();
+        acc.z.0.zeroize();
+        acc.t.0.zeroize();
         y
     }
 }
@@ -330,48 +316,52 @@ const SCALAR_L: [u64; 4] =
 fn sub_4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     let mut out = [0u64; 4];
     let mut borrow = false;
-    let mut i = 0;
-    while i < 4 {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
+    for ((slot, &left), &right) in out.iter_mut().zip(a).zip(b) {
+        let (d1, b1) = left.overflowing_sub(right);
         let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
-        out[i] = d2;
+        *slot = d2;
         borrow = b1 | b2;
-        i += 1;
     }
     (out, borrow)
 }
 
 fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
     let mut rem = [0u64; 4];
-    let mut bit = 512usize;
-    while bit > 0 {
-        bit -= 1;
-        let incoming = u64::from((bytes[bit / 8] >> (bit % 8)) & 1);
-        rem = [
-            (rem[0] << 1) | incoming,
-            (rem[1] << 1) | (rem[0] >> 63),
-            (rem[2] << 1) | (rem[1] >> 63),
-            (rem[3] << 1) | (rem[2] >> 63),
-        ];
-        let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
-        let mask = 0u64.wrapping_sub(u64::from(!borrow));
-        rem = [
-            (rem[0] & !mask) | (subbed[0] & mask),
-            (rem[1] & !mask) | (subbed[1] & mask),
-            (rem[2] & !mask) | (subbed[2] & mask),
-            (rem[3] & !mask) | (subbed[3] & mask),
-        ];
+    for &byte in bytes.iter().rev() {
+        for bit in (0..8).rev() {
+            let incoming = u64::from((byte >> bit) & 1);
+            let [r0, r1, r2, r3] = rem;
+            let shifted = [
+                (r0 << 1) | incoming,
+                (r1 << 1) | (r0 >> 63),
+                (r2 << 1) | (r1 >> 63),
+                (r3 << 1) | (r2 >> 63),
+            ];
+            let ([s0, s1, s2, s3], borrow) = sub_4(&shifted, &SCALAR_L);
+            let [r0, r1, r2, r3] = shifted;
+            let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(!borrow)));
+            rem = [
+                (r0 & !mask) | (s0 & mask),
+                (r1 & !mask) | (s1 & mask),
+                (r2 & !mask) | (s2 & mask),
+                (r3 & !mask) | (s3 & mask),
+            ];
+        }
     }
     rem
 }
 
 #[inline]
-fn scalar_from_32(bytes: &[u8; 32]) -> [u64; 4] {
+const fn scalar_from_32(b: &[u8; 32]) -> [u64; 4] {
+    let [
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+    ] = *b;
     [
-        load8_le(bytes, 0),
-        load8_le(bytes, 8),
-        load8_le(bytes, 16),
-        load8_le(bytes, 24),
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+        u64::from_le_bytes([b16, b17, b18, b19, b20, b21, b22, b23]),
+        u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]),
     ]
 }
 
@@ -385,82 +375,78 @@ fn scalar_to_32(limbs: &[u64; 4]) -> [u8; 32] {
 }
 
 fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
-    let mut wide_sum = [0u64; 8];
-    for i in 0..4 {
+    let mut bytes64 = Secret::<64>::zeroed();
+    secret::Secret::new([0u64; 8]).expose_mut_with(|wide_sum| {
+        for (i, &ki) in k.iter().enumerate() {
+            let mut carry = 0u128;
+            // Four product limbs and one carry fit in every row of the 8-limb sum.
+            let row = wide_sum.iter_mut().skip(i);
+            for (slot, aj) in row.zip(a.iter().copied().chain([0u64])) {
+                let acc = wide(*slot) + wide(ki) * wide(aj) + carry;
+                *slot = lo64(acc);
+                carry = acc >> 64;
+            }
+        }
         let mut carry = 0u128;
-        for j in 0..4 {
-            let acc = wide(wide_sum[i + j]) + wide(k[i]) * wide(a[j]) + carry;
-            wide_sum[i + j] = lo64(acc);
+        for (slot, addend) in wide_sum.iter_mut().zip(r.iter().copied().chain([0u64; 4])) {
+            let acc = wide(*slot) + wide(addend) + carry;
+            *slot = lo64(acc);
             carry = acc >> 64;
         }
-        wide_sum[i + 4] = lo64(wide(wide_sum[i + 4]) + carry);
-    }
-    let mut carry = 0u128;
-    for i in 0..4 {
-        let acc = wide(wide_sum[i]) + wide(r[i]) + carry;
-        wide_sum[i] = lo64(acc);
-        carry = acc >> 64;
-    }
-    for slot in &mut wide_sum[4..8] {
-        let acc = wide(*slot) + carry;
-        *slot = lo64(acc);
-        carry = acc >> 64;
-    }
-    let mut bytes64 = [0u8; 64];
-    for (slot, &word) in bytes64.chunks_exact_mut(8).zip(wide_sum.iter()) {
-        slot.copy_from_slice(&word.to_le_bytes());
-    }
-    scalar_to_32(&reduce_512_mod_l(&bytes64))
+        bytes64.expose_mut_with(|bytes| {
+            for (slot, &word) in bytes.chunks_exact_mut(8).zip(wide_sum.iter()) {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+        });
+    });
+    scalar_to_32(&reduce_512_mod_l(bytes64.expose()))
 }
 
 /// Deterministic RFC 8032 Ed25519 signing keypair derived from a 32-byte secret seed.
 ///
-/// Secret key material is scrubbed on [`Drop`] and never printed in [`fmt::Debug`].
+/// [`Drop`] overwrites the two secret fields. This cannot guarantee erasure of copies
+/// created by moves or compiler temporaries. [`fmt::Debug`] redacts the entire keypair.
 pub struct Ed25519SigningKey {
     public_key: [u8; 32],
-    clamped_scalar: [u8; 32],
-    nonce_prefix: [u8; 32],
-}
-
-impl Drop for Ed25519SigningKey {
-    fn drop(&mut self) {
-        for b in &mut self.clamped_scalar {
-            *b = 0;
-        }
-        for b in &mut self.nonce_prefix {
-            *b = 0;
-        }
-        core::hint::black_box(&self.clamped_scalar);
-        core::hint::black_box(&self.nonce_prefix);
-    }
+    clamped_scalar: Secret<32>,
+    nonce_prefix: Secret<32>,
 }
 
 impl fmt::Debug for Ed25519SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Ed25519SigningKey(pub={:02x}{:02x}{:02x}{:02x}..)",
-            self.public_key[0], self.public_key[1], self.public_key[2], self.public_key[3]
-        )
+        f.write_str("Ed25519SigningKey(<redacted>)")
     }
 }
 
 impl Ed25519SigningKey {
     /// Derives an Ed25519 signing keypair from a 32-byte secret seed (RFC 8032 section 5.1.5).
+    /// The caller remains responsible for clearing its own copy of the seed.
     #[must_use]
-    pub fn from_seed(seed: [u8; 32]) -> Self {
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
         let mut h = Sha512::new();
-        h.update(&seed);
-        let digest = h.finalize();
-        let mut clamped = [0u8; 32];
-        clamped.copy_from_slice(&digest[0..32]);
-        clamped[0] &= 248;
-        clamped[31] &= 127;
-        clamped[31] |= 64;
-        let mut nonce_prefix = [0u8; 32];
-        nonce_prefix.copy_from_slice(&digest[32..64]);
-        let public_key = ExtPoint::scalar_mul_base(&clamped).encode();
-        Self { public_key, clamped_scalar: clamped, nonce_prefix }
+        {
+            let protected_seed = Secret::new(seed);
+            seed.zeroize();
+            h.update(protected_seed.expose());
+        }
+        let mut key = Self {
+            public_key: [0; 32],
+            clamped_scalar: Secret::zeroed(),
+            nonce_prefix: Secret::zeroed(),
+        };
+        Secret::new(h.finalize_and_clear()).expose_with(|digest| {
+            let (scalar, prefix) = digest.split_at(32);
+            key.clamped_scalar.expose_mut_with(|bytes| {
+                bytes.copy_from_slice(scalar);
+                let [first, .., last] = bytes;
+                *first &= 248;
+                *last &= 127;
+                *last |= 64;
+            });
+            key.nonce_prefix.expose_mut_with(|bytes| bytes.copy_from_slice(prefix));
+        });
+        key.public_key = key.clamped_scalar.expose_with(ExtPoint::encoded_base_multiple);
+        key
     }
 
     /// Returns the 32-byte canonical compressed Ed25519 public key.
@@ -481,13 +467,19 @@ impl Ed25519SigningKey {
     #[must_use]
     pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; 64] {
         let mut h1 = Sha512::new();
-        h1.update(&self.nonce_prefix);
+        h1.update(self.nonce_prefix.expose());
         for part in parts {
             h1.update(part);
         }
-        let r_limbs = reduce_512_mod_l(&h1.finalize());
-        let r_bytes_scalar = scalar_to_32(&r_limbs);
-        let r_point = ExtPoint::scalar_mul_base(&r_bytes_scalar).encode();
+        // The nonce must survive the second message pass, even for multipart input.
+        let r_limbs = {
+            let r_digest = Secret::new(h1.finalize_and_clear());
+            secret::Secret::new(r_digest.expose_with(reduce_512_mod_l))
+        };
+        let r_point = {
+            let r_bytes_scalar = Secret::new(r_limbs.expose_with(scalar_to_32));
+            r_bytes_scalar.expose_with(ExtPoint::encoded_base_multiple)
+        };
 
         let mut h2 = Sha512::new();
         h2.update(&r_point);
@@ -496,12 +488,15 @@ impl Ed25519SigningKey {
             h2.update(part);
         }
         let k_limbs = reduce_512_mod_l(&h2.finalize());
-        let a_limbs = scalar_from_32(&self.clamped_scalar);
-        let s_bytes = mul_add_mod_l(&r_limbs, &k_limbs, &a_limbs);
+        let a_limbs = secret::Secret::new(self.clamped_scalar.expose_with(scalar_from_32));
+        let s_bytes = r_limbs.expose_with(|r| {
+            a_limbs.expose_with(|a| mul_add_mod_l(r, &k_limbs, a))
+        });
 
         let mut sig = [0u8; 64];
-        sig[0..32].copy_from_slice(&r_point);
-        sig[32..64].copy_from_slice(&s_bytes);
+        for (slot, &byte) in sig.iter_mut().zip(r_point.iter().chain(&s_bytes)) {
+            *slot = byte;
+        }
         sig
     }
 }

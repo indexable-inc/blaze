@@ -1,9 +1,9 @@
 /-!
 # OutRefSafety — Machine-Checked Definite-Initialization Soundness for `&out T`
 
-Formalizes Blaze's `&out T` definite-initialization abstract interpretation
-(`AbsInit := uninit | init | maybeInit`), CFG branch join (`meet`), and concrete
-operational slot semantics (`Slot := uninit | val v`).
+Formalizes whole-slot `&out T` definite initialization, exact live-branch
+joins, and concrete slot semantics. Moved-out slots count as uninitialized.
+Partial fields and slice prefixes are outside this model.
 
 Proves that whenever `out_init` accepts a function body:
 1. Every load (`read`) reads an initialized `Slot.val v` (no uninitialized reads).
@@ -14,14 +14,10 @@ Proves that whenever `out_init` accepts a function body:
 
 ## Rust Source Correspondence
 - `crates/blaze-ty/src/out_ref_ty.rs`:
-  - `InitState`: lines 89–99 (`Uninit`, `Init`, `MovedOut`, `PartialSlice`)
-  - `join_states`: lines 279–305 (linear branch join refusing `Init`/`Uninit` mismatch)
-  - `transition_write_full` / `transition_assign`: lines 311–328
-  - `check_read`, `transition_move_out`, `transition_drop_in_place`, `check_exit_state`:
-    lines 388–437
+  - `InitState`, `join_states`, `transition_write_full`, `transition_assign`
+  - `check_read`, `transition_move_out`, `transition_drop_in_place`, `check_exit_state`
 - `crates/blaze-typeck/src/rules/out_init.rs`:
-  - `OutFlowOp`: lines 70–97
-  - `check_out_ref_flow`: lines 319–615
+  - `OutFlowOp`, `check_out_ref_flow`, `FlowFrame::AfterElse`
 - `crates/blaze-flow/src/moves.rs` (`OutTargets`, tracking when calls initialize `&out` targets)
 - `crates/blaze-build/src/drop_lower.rs` (AIR projection into move analysis)
 
@@ -37,9 +33,8 @@ inductive AbsInit where
   | maybeInit
   deriving DecidableEq, Repr
 
-/-- CFG branch join (`meet`) over `AbsInit`:
-    identical states stay precise; disagreeing paths collapse to `maybeInit`
-    (which is refused by `read`, `writeFull`, and normal exit checks). -/
+/-- Abstract meet. The checker rejects disagreeing live paths before merging,
+    even when the subsequent code diverges. -/
 def AbsInit.meet : AbsInit → AbsInit → AbsInit
   | .uninit, .uninit => .uninit
   | .init, .init => .init
@@ -133,7 +128,8 @@ def checkOutStmt (st : AbsInit) : OutStmt → Option (Option AbsInit)
     | some none, some none => some none
     | some (some st1), some none => some (some st1)
     | some none, some (some st2) => some (some st2)
-    | some (some st1), some (some st2) => some (some (st1.meet st2))
+    | some (some st1), some (some st2) =>
+      if st1 = st2 then some (some (st1.meet st2)) else none
 
 /-- Whole-function acceptance predicate (`check_out_ref_flow` entry `uninit` + normal exit `init`). -/
 def checkOutFn (body : OutStmt) : Bool :=
@@ -338,9 +334,11 @@ theorem checkOutStmt_sound
             subst hcheck
             exact ⟨a', rfl, hag⟩
           | some st1 =>
-            simp only [Option.some.injEq] at hcheck
-            subst hcheck
-            exact ⟨st1.meet a', rfl, agrees_meet_right hag⟩
+            by_cases h : st1 = a'
+            · simp only [if_pos h, Option.some.injEq] at hcheck
+              subst hcheck
+              exact ⟨st1.meet a', rfl, agrees_meet_right hag⟩
+            · simp [h] at hcheck
         | cons b rest =>
           cases b with
           | false =>
@@ -356,9 +354,11 @@ theorem checkOutStmt_sound
               subst hcheck
               exact ⟨a', rfl, hag⟩
             | some st1 =>
-              simp only [Option.some.injEq] at hcheck
-              subst hcheck
-              exact ⟨st1.meet a', rfl, agrees_meet_right hag⟩
+              by_cases h : st1 = a'
+              · simp only [if_pos h, Option.some.injEq] at hcheck
+                subst hcheck
+                exact ⟨st1.meet a', rfl, agrees_meet_right hag⟩
+              · simp [h] at hcheck
           | true =>
             simp only [evalOutStmt]
             have ht' := checkThen rest
@@ -372,9 +372,11 @@ theorem checkOutStmt_sound
               subst hcheck
               exact ⟨a', rfl, hag⟩
             | some st2 =>
-              simp only [Option.some.injEq] at hcheck
-              subst hcheck
-              exact ⟨a'.meet st2, rfl, agrees_meet_left hag⟩
+              by_cases h : a' = st2
+              · simp only [if_pos h, Option.some.injEq] at hcheck
+                subst hcheck
+                exact ⟨a'.meet st2, rfl, agrees_meet_left hag⟩
+              · simp [h] at hcheck
 
 /-- Master `&out T` Safety Theorem (`out_init_safety`):
     If `checkOutFn body = true`, then for EVERY branch oracle starting from `OutSlot.uninit`:

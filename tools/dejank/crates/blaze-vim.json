@@ -1,0 +1,70 @@
+{
+  "crate": "blaze-vim",
+  "edition_2026_11_ready": true,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4177,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fix operator/motion count overflow, EOF deletion, stale visual anchors, empty-register paste, counted J/G/cw, and unsafe dot-repeat replay",
+      "mechanism": "Separated operator and motion counts with saturating multiplication and progress guards, validated ranges before mutation, fixed counted J and empty final-line yank registers, and discarded truncated or failed dot-repeat recordings.",
+      "files": [
+        "crates/blaze-vim/src/engine.rs",
+        "crates/blaze-vim/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Eliminate quadratic cursor/join scans and delimiter/paragraph text-object overflows",
+      "mechanism": "Traversed intervening chars/lines directly, collapsed counted joins into a single buffer replacement, fixed >64 delimiter tracking and enclosing-pair fallback, guarded paragraph count overflow, and removed casts/let-chains/wildcards.",
+      "files": [
+        "crates/blaze-vim/src/buffer.rs",
+        "crates/blaze-vim/src/engine.rs",
+        "crates/blaze-vim/src/objects.rs"
+      ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Cap initial edit buffer reservations in Vim buffer and engine",
+      "mechanism": "Bounded speculative initial String::with_capacity reservations with MAX_INITIAL_EDIT_BYTES across buffer.rs and engine.rs.",
+      "files": [
+        "crates/blaze-vim/src/buffer.rs",
+        "crates/blaze-vim/src/engine.rs"
+      ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove the test-only Rust std import.",
+      "mechanism": "Engine tests already use core assertions and explicit allocation.",
+      "files": [
+        "crates/blaze-vim/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained modal editing engine over pluggable TextBuffer and TextObjectResolver traits."
+  },
+  "conclusions": [
+    "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, UTF-8 byte-offset invariants, and Stage-0 compatibility (#3894).",
+    "Added regression tests for multiplied counts, Unicode EOF deletion with undo/redo, counted J, and empty-line yank/paste (#3894).",
+    "H202 static audit closed a stale P2. crates/blaze-vim/src/objects.rs scans quote pairs iteratively without a 32-pair limit. crates/blaze-vim/src/engine.rs already rejects repeated pastes above 8 MiB before allocation and blocks nested dot replay.",
+    "H221 static audit. Reclamped Normal cursors after external edits and replacement. Corrected visual object scope, counted arrows, linewise paste separators, word and sentence counts, and UTF-8 indentation endpoints. Reviewed empty buffers, EOF, delimiter and paragraph traversal, resolver span validation, count saturation and bounded dot replay.",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts or stored-allocator vectors. VimStorage already guards cap::Vec key buffers and history slots with LinearGuard, releasing nested undo and redo snapshots through drop_with_alloc_elems.",
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 static review. Replaced is_some_and in buffer navigation for Stage-0. OwnedBuf construction returns AllocFailure and its unused infallible Clone was removed. Updated all tests. Shell calls feed, checkpoint_undo, undo and redo and implements TextBuffer, so their infallible editing contracts remain. History and key buffers already use guarded cap vectors.",
+    "H442 static audit only. No external OwnedBuf::from_str_in calls remain after #4274. The shell supplies its own TextBuffer."
+  ]
+}

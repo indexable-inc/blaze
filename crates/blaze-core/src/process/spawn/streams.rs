@@ -101,7 +101,7 @@ fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, OwnedFd)> 
 /// A copy of this process's descriptor `own` (0, 1 or 2) past 2, closed on exec.
 fn inherited(own: RawFd) -> io::Result<OwnedFd> {
     // On a closed `own` the call fails with EBADF, which is returned.
-    let copied = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true)
+    let copied = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: the call made it; owned once from here, handed from blaze-sys's owner.
     Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
@@ -111,7 +111,7 @@ fn inherited(own: RawFd) -> io::Result<OwnedFd> {
 mod tests {
     use std::{ffi::OsString, path::Path};
 
-    use super::*;
+    use super::{OsStr, Plan, Program};
 
     /// Prints "spawn plan: argv[0] is the name asked, the path otherwise". execve(2): "argv is
     /// an array of argument strings passed to the new program. By convention, the first of
@@ -123,14 +123,14 @@ mod tests {
         let args = [OsString::from("one")];
         let env: [(OsString, OsString); 0] = [];
         let program = Program { program: Path::new("/bin/sh"), args: &args, env: &env, dir: Path::new("/") };
-        let named = Plan::named(&program, Some(OsStr::new("tempo"))).expect("a plan");
+        let named = crate::ok(Plan::named(&program, Some(OsStr::new("tempo"))));
         // SAFETY: argv[0] and argv[1] are NUL-terminated strings the plan keeps.
         let first = unsafe { core::ffi::CStr::from_ptr(named.argv[0]) };
         // SAFETY: as above.
         let second = unsafe { core::ffi::CStr::from_ptr(named.argv[1]) };
         assert_eq!(first.to_bytes(), b"tempo");
         assert_eq!(second.to_bytes(), b"one");
-        let plain = Plan::named(&program, None).expect("a plan");
+        let plain = crate::ok(Plan::named(&program, None));
         // SAFETY: as above.
         let first = unsafe { core::ffi::CStr::from_ptr(plain.argv[0]) };
         assert_eq!(first.to_bytes(), b"/bin/sh");

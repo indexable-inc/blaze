@@ -17,7 +17,7 @@ use blaze_qtt::Qty;
 use crate::kernel::{
     AccessMode, BoundaryContract, DisjointClass, KernelProof, LoanId, MAX_TRACKED_LOANS,
     MAX_TRACKED_RESOURCES, ProofProducer, ResourceId, ResourceOp, ResourceProof, ResourceSlot,
-    ScopeId, compute_resource_proof_digest,
+    ScopeId, compute_resource_proof_digest, conflicting_slot, spans_overlap,
 };
 
 /// Typed diagnostic emitted by [`ResourceSolver`] on linear / aliasing / frame / scope violations.
@@ -25,6 +25,8 @@ use crate::kernel::{
 pub enum ResourceError {
     AllocFailed,
     CapacityExceeded,
+    TableFull { capacity: usize },
+    BindingOverflow(core::num::TryFromIntError),
     DuplicateResource(ResourceId),
     UnknownResource(ResourceId),
     AlreadyConsumed(ResourceId),
@@ -41,6 +43,12 @@ pub enum ResourceError {
     LinearResourceLeaked { res: ResourceId, scope: ScopeId },
     UnclosedLoan(LoanId),
     BoundaryMismatch(ResourceId),
+}
+
+impl<T: Copy> From<blaze_own::Full<T>> for ResourceError {
+    fn from(full: blaze_own::Full<T>) -> Self {
+        Self::TableFull { capacity: full.cap }
+    }
 }
 
 impl From<AllocFailure> for ResourceError {
@@ -136,8 +144,10 @@ impl ResourceSolver {
                 if existing.id == res {
                     return Err(ResourceError::DuplicateResource(res));
                 }
-                let overlap = byte_lo < existing.byte_hi && existing.byte_lo < byte_hi;
-                if overlap && (mode.is_exclusive() || existing.mode.is_exclusive()) {
+                if spans_overlap(byte_lo, byte_hi, existing.byte_lo, existing.byte_hi)
+                    && (mode.is_exclusive() || existing.mode.is_exclusive()
+                        || existing.group != disjoint_group)
+                {
                     return Err(ResourceError::OverlappingFrame { res, other: existing.id });
                 }
             }
@@ -146,8 +156,8 @@ impl ResourceSolver {
             .try_push(
                 ResourceOp::Alloc { res, mode, qty, scope, disjoint_group, byte_lo, byte_hi },
             )
-            .map_err(|_| ResourceError::AllocFailed)?;
-        let _ = self.resources.push(TrackedResource {
+            .map_err(|refused| refused.why)?;
+        self.resources.push(TrackedResource {
             id: res,
             mode,
             qty,
@@ -159,7 +169,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
+        })?;
         Ok(())
     }
 
@@ -177,21 +187,28 @@ impl ResourceSolver {
             return Err(ResourceError::CapacityExceeded);
         }
         let idx = self.find_live_res(src).ok_or(ResourceError::UnknownResource(src))?;
-        let r = self.resources.as_slice()[idx];
+        let duplicate = self.find_active_loan(loan).is_some();
+        let r = self.resources.as_mut_slice().get_mut(idx).ok_or(ResourceError::UnknownResource(src))?;
         if r.consumed {
             return Err(ResourceError::AlreadyConsumed(src));
+        }
+        // Erased witnesses have no runtime storage to lend.
+        if r.qty == Qty::Zero {
+            return Err(ResourceError::UnknownResource(src));
         }
         if r.active_mut {
             return Err(ResourceError::AliasConflict { res: src });
         }
-        if self.find_active_loan(loan).is_some() {
+        if duplicate {
             return Err(ResourceError::DuplicateLoan(loan));
         }
+        let shared = r.active_shared.checked_add(1).ok_or(ResourceError::CapacityExceeded)?;
         self.trace
             .try_push(ResourceOp::BorrowShared { src, loan, scope })
-            .map_err(|_| ResourceError::AllocFailed)?;
-        let _ = self.loans.push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true });
-        self.resources.as_mut_slice()[idx].active_shared += 1;
+            .map_err(|refused| refused.why)?;
+        self.loans
+            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true })?;
+        r.active_shared = shared;
         Ok(())
     }
 
@@ -209,9 +226,13 @@ impl ResourceSolver {
             return Err(ResourceError::CapacityExceeded);
         }
         let idx = self.find_live_res(src).ok_or(ResourceError::UnknownResource(src))?;
-        let r = self.resources.as_slice()[idx];
+        let duplicate = self.find_active_loan(loan).is_some();
+        let r = self.resources.as_mut_slice().get_mut(idx).ok_or(ResourceError::UnknownResource(src))?;
         if r.consumed {
             return Err(ResourceError::AlreadyConsumed(src));
+        }
+        if r.qty == Qty::Zero {
+            return Err(ResourceError::UnknownResource(src));
         }
         if !r.mode.is_exclusive() {
             return Err(ResourceError::MutableBorrowOfShared(src));
@@ -219,14 +240,15 @@ impl ResourceSolver {
         if r.active_mut || r.active_shared > 0 {
             return Err(ResourceError::AliasConflict { res: src });
         }
-        if self.find_active_loan(loan).is_some() {
+        if duplicate {
             return Err(ResourceError::DuplicateLoan(loan));
         }
         self.trace
             .try_push(ResourceOp::BorrowMut { src, loan, scope })
-            .map_err(|_| ResourceError::AllocFailed)?;
-        let _ = self.loans.push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true });
-        self.resources.as_mut_slice()[idx].active_mut = true;
+            .map_err(|refused| refused.why)?;
+        self.loans
+            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true })?;
+        r.active_mut = true;
         Ok(())
     }
 
@@ -236,17 +258,23 @@ impl ResourceSolver {
         loan: LoanId,
     ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         let l_idx = self.find_active_loan(loan).ok_or(ResourceError::UnknownLoan(loan))?;
-        let entry = self.loans.as_slice()[l_idx];
-        self.loans.as_mut_slice()[l_idx].active = false;
-        if entry.is_mut {
-            self.resources.as_mut_slice()[entry.src_idx].active_mut = false;
+        let entry = self.loans.as_mut_slice().get_mut(l_idx).ok_or(ResourceError::UnknownLoan(loan))?;
+        let slot = self.resources.as_mut_slice().get_mut(entry.src_idx)
+            .ok_or(ResourceError::UnknownLoan(loan))?;
+        let shared = if entry.is_mut {
+            slot.active_shared
         } else {
-            let slot = &mut self.resources.as_mut_slice()[entry.src_idx];
-            slot.active_shared = slot.active_shared.saturating_sub(1);
-        }
+            slot.active_shared.checked_sub(1).ok_or(ResourceError::UnknownLoan(loan))?
+        };
         self.trace
             .try_push(ResourceOp::ReleaseLoan { loan })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
+        entry.active = false;
+        if entry.is_mut {
+            slot.active_mut = false;
+        } else {
+            slot.active_shared = shared;
+        }
         Ok(())
     }
 
@@ -266,7 +294,7 @@ impl ResourceSolver {
             return Err(ResourceError::InvalidFrameSplit { whole, split_at });
         }
         let w_idx = self.find_live_res(whole).ok_or(ResourceError::UnknownResource(whole))?;
-        let w = self.resources.as_slice()[w_idx];
+        let w = *self.resources.as_slice().get(w_idx).ok_or(ResourceError::UnknownResource(whole))?;
         if w.consumed {
             return Err(ResourceError::AlreadyConsumed(whole));
         }
@@ -285,13 +313,20 @@ impl ResourceSolver {
         if self.find_live_res(right).is_some() {
             return Err(ResourceError::DuplicateResource(right));
         }
-        if self.resources.len() + 2 > MAX_TRACKED_RESOURCES {
+        if self.resources.len() > MAX_TRACKED_RESOURCES - 2 {
             return Err(ResourceError::CapacityExceeded);
         }
 
-        self.resources.as_mut_slice()[w_idx].live = false;
-        self.resources.as_mut_slice()[w_idx].consumed = true;
-        let _ = self.resources.push(TrackedResource {
+        let source = self.resources.as_mut_slice().get_mut(w_idx)
+            .ok_or(ResourceError::UnknownResource(whole))?;
+        self.trace
+            .try_push(ResourceOp::SplitFrame {
+                whole, left, right, left_group, right_group, split_at,
+            })
+            .map_err(|refused| refused.why)?;
+        source.live = false;
+        source.consumed = true;
+        self.resources.push(TrackedResource {
             id: left,
             mode: w.mode,
             qty: w.qty,
@@ -303,8 +338,8 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
-        let _ = self.resources.push(TrackedResource {
+        })?;
+        self.resources.push(TrackedResource {
             id: right,
             mode: w.mode,
             qty: w.qty,
@@ -316,20 +351,8 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
+        })?;
 
-        self.trace
-            .try_push(
-                ResourceOp::SplitFrame {
-                    whole,
-                    left,
-                    right,
-                    left_group,
-                    right_group,
-                    split_at,
-                },
-            )
-            .map_err(|_| ResourceError::AllocFailed)?;
         Ok(())
     }
 
@@ -346,8 +369,8 @@ impl ResourceSolver {
         }
         let l_idx = self.find_live_res(left).ok_or(ResourceError::UnknownResource(left))?;
         let r_idx = self.find_live_res(right).ok_or(ResourceError::UnknownResource(right))?;
-        let l = self.resources.as_slice()[l_idx];
-        let r = self.resources.as_slice()[r_idx];
+        let l = *self.resources.as_slice().get(l_idx).ok_or(ResourceError::UnknownResource(left))?;
+        let r = *self.resources.as_slice().get(r_idx).ok_or(ResourceError::UnknownResource(right))?;
         if l.consumed
             || r.consumed
             || l.active_mut
@@ -366,14 +389,29 @@ impl ResourceSolver {
         if self.resources.len() >= MAX_TRACKED_RESOURCES {
             return Err(ResourceError::CapacityExceeded);
         }
+        // A shared frame may still have aliases outside the join. Relabeling
+        // their bytes with a distinct class would assert false disjointness.
+        for other in self.resources.as_slice() {
+            if other.live && other.id != left && other.id != right
+                && other.group != whole_group
+                && spans_overlap(l.byte_lo, r.byte_hi, other.byte_lo, other.byte_hi)
+            {
+                return Err(ResourceError::OverlappingFrame { res: whole, other: other.id });
+            }
+        }
+        let invalid = ResourceError::InvalidFrameJoin { left, right };
+        let (second, before) = self.resources.as_mut_slice()
+            .get_mut(..=l_idx.max(r_idx)).ok_or(invalid)?
+            .split_last_mut().ok_or(invalid)?;
+        let first = before.get_mut(l_idx.min(r_idx)).ok_or(invalid)?;
         self.trace
             .try_push(ResourceOp::JoinFrame { left, right, whole, whole_group })
-            .map_err(|_| ResourceError::AllocFailed)?;
-        self.resources.as_mut_slice()[l_idx].live = false;
-        self.resources.as_mut_slice()[l_idx].consumed = true;
-        self.resources.as_mut_slice()[r_idx].live = false;
-        self.resources.as_mut_slice()[r_idx].consumed = true;
-        let _ = self.resources.push(TrackedResource {
+            .map_err(|refused| refused.why)?;
+        first.live = false;
+        first.consumed = true;
+        second.live = false;
+        second.consumed = true;
+        self.resources.push(TrackedResource {
             id: whole,
             mode: l.mode,
             qty: l.qty,
@@ -385,25 +423,25 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
+        })?;
         Ok(())
     }
 
     /// Linearly consumes `res` once (refuses double-consume or consume-while-borrowed).
     pub fn consume(&mut self, res: ResourceId) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         let idx = self.find_live_res(res).ok_or(ResourceError::UnknownResource(res))?;
-        let r = self.resources.as_slice()[idx];
+        let r = self.resources.as_mut_slice().get_mut(idx).ok_or(ResourceError::UnknownResource(res))?;
         if r.consumed {
             return Err(ResourceError::AlreadyConsumed(res));
         }
         if r.active_mut || r.active_shared > 0 {
             return Err(ResourceError::AliasConflict { res });
         }
-        self.resources.as_mut_slice()[idx].live = false;
-        self.resources.as_mut_slice()[idx].consumed = true;
         self.trace
             .try_push(ResourceOp::Consume { res })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
+        r.live = false;
+        r.consumed = true;
         Ok(())
     }
 
@@ -413,10 +451,12 @@ impl ResourceSolver {
         scope: ScopeId,
     ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         for loan in self.loans.as_slice() {
-            if loan.active
-                && (loan.scope == scope || self.resources.as_slice()[loan.src_idx].scope == scope)
-            {
-                return Err(ResourceError::LoanEscapesScope { loan: loan.loan, scope });
+            if loan.active {
+                let src = self.resources.as_slice().get(loan.src_idx)
+                    .ok_or(ResourceError::UnknownLoan(loan.loan))?;
+                if loan.scope == scope || src.scope == scope {
+                    return Err(ResourceError::LoanEscapesScope { loan: loan.loan, scope });
+                }
             }
         }
         // Validate all resources in `scope` BEFORE mutating any state.
@@ -432,14 +472,14 @@ impl ResourceSolver {
         }
         self.trace
             .try_push(ResourceOp::EndScope { scope })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         for r in self.resources.as_mut_slice() {
             if r.live && r.scope == scope {
                 r.live = false;
             }
         }
         if !self.closed_scopes.as_slice().contains(&scope) {
-            let _ = self.closed_scopes.push(scope);
+            self.closed_scopes.push(scope)?;
         }
         Ok(())
     }
@@ -457,9 +497,11 @@ impl ResourceSolver {
                         qty: r.qty,
                         scope: r.scope,
                         disjoint_group: r.group,
-                    })
-                    .map_err(|_| ResourceError::CapacityExceeded)?;
+                    })?;
             }
+        }
+        if let Some(id) = conflicting_slot(&contract) {
+            return Err(ResourceError::BoundaryMismatch(id));
         }
         Ok(contract)
     }
@@ -472,6 +514,19 @@ impl ResourceSolver {
         for loan in self.loans.as_slice() {
             if loan.active {
                 return Err(ResourceError::UnclosedLoan(loan.loan));
+            }
+        }
+        if let Some(id) = conflicting_slot(boundary) {
+            return Err(ResourceError::BoundaryMismatch(id));
+        }
+        for slot in boundary.slots.as_slice() {
+            let r = self.find_live_res(slot.res)
+                .and_then(|idx| self.resources.as_slice().get(idx))
+                .ok_or(ResourceError::BoundaryMismatch(slot.res))?;
+            if r.mode != slot.mode || r.qty != slot.qty || r.scope != slot.scope
+                || r.group != slot.disjoint_group
+            {
+                return Err(ResourceError::BoundaryMismatch(slot.res));
             }
         }
         for r in self.resources.as_slice() {
@@ -489,27 +544,11 @@ impl ResourceSolver {
     }
 
     fn find_live_res(&self, id: ResourceId) -> Option<usize> {
-        let slice = self.resources.as_slice();
-        let mut i = 0usize;
-        while i < slice.len() {
-            if slice[i].live && slice[i].id == id {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        self.resources.as_slice().iter().position(|r| r.live && r.id == id)
     }
 
     fn find_active_loan(&self, loan: LoanId) -> Option<usize> {
-        let slice = self.loans.as_slice();
-        let mut i = 0usize;
-        while i < slice.len() {
-            if slice[i].active && slice[i].loan == loan {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        self.loans.as_slice().iter().position(|l| l.active && l.loan == loan)
     }
 
     /// Frees the trace buffer back to `alloc`.

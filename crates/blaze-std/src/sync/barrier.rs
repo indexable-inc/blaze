@@ -131,7 +131,8 @@ impl BarrierCore {
             return Arrival::Waits { generation: self.generation };
         }
         self.arrived = 0;
-        self.generation += 1;
+        // Adjacent generations must remain distinct, including at the counter boundary.
+        self.generation = self.generation.wrapping_add(1);
         Arrival::Releases
     }
 

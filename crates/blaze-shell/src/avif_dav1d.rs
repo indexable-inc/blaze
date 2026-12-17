@@ -12,6 +12,7 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use core::ffi::{CStr, c_char, c_int, c_void};
+    use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -23,21 +24,69 @@ mod imp {
     const RTLD_LAZY: c_int = 0x1;
     const EAGAIN: c_int = 35; // macOS EAGAIN
 
+    // SAFETY: signatures match Darwin's <dlfcn.h>.
     unsafe extern "C" {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
+    struct Library(*mut c_void);
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: we own a successful dlopen and no symbol escapes a failed load.
+            unsafe { dlclose(self.0) };
+        }
+    }
+
+    // ABI 7 prefixes followed by opaque storage for the remaining fields, including
+    // pointers and possibly uninitialized C padding. All three records need pointer
+    // alignment on Darwin. Never round-trip the plane pointers through integers.
+    #[repr(C)]
+    struct Settings {
+        n_threads: c_int,
+        max_frame_delay: c_int,
+        rest: MaybeUninit<[usize; 31]>,
+    }
+
+    type Data = MaybeUninit<[usize; 16]>;
+
+    #[repr(C)]
+    struct Picture {
+        headers: MaybeUninit<[usize; 2]>,
+        planes: [*const u8; 3],
+        strides: [isize; 2],
+        width: c_int,
+        height: c_int,
+        layout: c_int,
+        bpc: c_int,
+        rest: MaybeUninit<[usize; 55]>,
+    }
+
+    struct Dav1dRef<'a, T> {
+        value: &'a mut T,
+        release: unsafe extern "C" fn(*mut T),
+    }
+
+    impl<T> Drop for Dav1dRef<'_, T> {
+        fn drop(&mut self) {
+            // SAFETY: created only after successful acquisition with its matching
+            // unref function. A successful send disarms the transferred data guard.
+            unsafe { (self.release)(self.value) };
+        }
+    }
+
     type FnVersionApi = unsafe extern "C" fn() -> u32;
-    type FnDefaultSettings = unsafe extern "C" fn(*mut u8);
-    type FnOpen = unsafe extern "C" fn(*mut *mut c_void, *const u8) -> c_int;
+    type FnDefaultSettings = unsafe extern "C" fn(*mut Settings);
+    type FnOpen = unsafe extern "C" fn(*mut *mut c_void, *const Settings) -> c_int;
     type FnClose = unsafe extern "C" fn(*mut *mut c_void);
     type FnFlush = unsafe extern "C" fn(*mut c_void);
-    type FnDataCreate = unsafe extern "C" fn(*mut u8, usize) -> *mut u8;
-    type FnDataUnref = unsafe extern "C" fn(*mut u8);
-    type FnSendData = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
-    type FnGetPicture = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
-    type FnPictureUnref = unsafe extern "C" fn(*mut u8);
+    type FnDataCreate = unsafe extern "C" fn(*mut Data, usize) -> *mut u8;
+    type FnDataUnref = unsafe extern "C" fn(*mut Data);
+    type FnSendData = unsafe extern "C" fn(*mut c_void, *mut Data) -> c_int;
+    type FnGetPicture = unsafe extern "C" fn(*mut c_void, *mut Picture) -> c_int;
+    type FnPictureUnref = unsafe extern "C" fn(*mut Picture);
 
     #[derive(Clone, Copy)]
     pub(crate) struct Dav1dApi {
@@ -52,20 +101,18 @@ mod imp {
         picture_unref: FnPictureUnref,
     }
 
-    // SAFETY: function pointers live in the process-wide `WebCore` shared cache image for `'static`.
-    unsafe impl Send for Dav1dApi {}
-    unsafe impl Sync for Dav1dApi {}
-
     pub(crate) fn load_dav1d() -> Option<Dav1dApi> {
         static API: OnceLock<Option<Dav1dApi>> = OnceLock::new();
         *API.get_or_init(|| {
-            // SAFETY: loading Apple's system `WebCore` framework from the dyld shared cache and
-            // checking `dav1d_version_api() >> 16 == 7` before binding ABI 7.x entry points.
+            // SAFETY: all names are C strings. Bind only non-null WebCore symbols
+            // with their ABI 7 signatures after checking the stable version function.
+            // Keep the successful dlopen alive as long as these pointers are cached.
             unsafe {
                 let h = dlopen(WEBCORE_DYLIB.as_ptr(), RTLD_LAZY);
                 if h.is_null() {
                     return None;
                 }
+                let library = Library(h);
                 let sym = |name: &CStr| -> Option<*mut c_void> {
                     let p = dlsym(h, name.as_ptr());
                     (!p.is_null()).then_some(p)
@@ -75,7 +122,7 @@ mod imp {
                 if (api_ver >> 16) != 7 {
                     return None;
                 }
-                Some(Dav1dApi {
+                let api = Dav1dApi {
                     default_settings: core::mem::transmute(sym(c"dav1d_default_settings")?),
                     open: core::mem::transmute(sym(c"dav1d_open")?),
                     close: core::mem::transmute(sym(c"dav1d_close")?),
@@ -85,7 +132,10 @@ mod imp {
                     send_data: core::mem::transmute(sym(c"dav1d_send_data")?),
                     get_picture: core::mem::transmute(sym(c"dav1d_get_picture")?),
                     picture_unref: core::mem::transmute(sym(c"dav1d_picture_unref")?),
-                })
+                };
+                // The cached function pointers remain callable for the process lifetime.
+                core::mem::forget(library);
+                Some(api)
             }
         })
     }
@@ -95,6 +145,12 @@ mod imp {
         pub offset: usize,
         pub size: usize,
         pub delay_ms: u32,
+    }
+
+    impl AvifSample {
+        pub(super) fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
+            bytes.get(self.offset..self.offset.checked_add(self.size)?)
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -108,61 +164,60 @@ mod imp {
 
     #[inline]
     fn be_u16(b: &[u8], o: usize) -> Option<u16> {
-        Some(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?))
+        Some(u16::from_be_bytes(b.get(o..o.checked_add(2)?)?.try_into().ok()?))
     }
 
     #[inline]
     fn be_u32(b: &[u8], o: usize) -> Option<u32> {
-        Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?))
+        Some(u32::from_be_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
     }
 
     #[inline]
     fn be_u64(b: &[u8], o: usize) -> Option<u64> {
-        Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?))
+        Some(u64::from_be_bytes(b.get(o..o.checked_add(8)?)?.try_into().ok()?))
     }
 
-    fn iter_boxes(data: &[u8], mut pos: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
-        let mut out = Vec::new();
-        while pos + 8 <= end {
-            let sz32 = be_u32(data, pos).unwrap_or(0) as usize;
-            let typ: [u8; 4] = match data.get(pos + 4..pos + 8) {
-                Some(s) => [s[0], s[1], s[2], s[3]],
-                None => break,
-            };
-            let (hdr, size) = if sz32 == 1 {
-                let sz64 = be_u64(data, pos + 8).unwrap_or(0) as usize;
-                (16usize, sz64)
-            } else if sz32 == 0 {
-                (8usize, end - pos)
-            } else {
-                (8usize, sz32)
-            };
-            if size < hdr || pos + size > end {
-                break;
+    // Walk sibling boxes lazily. A file full of empty boxes needs no side table.
+    fn iter_boxes(data: &[u8], mut pos: usize, end: usize) -> impl Iterator<Item = ([u8; 4], usize, usize)> + '_ {
+        core::iter::from_fn(move || {
+            let remaining = end.checked_sub(pos)?;
+            if remaining < 8 || end > data.len() {
+                return None;
             }
-            out.push((typ, pos + hdr, pos + size));
+            let sz32 = be_u32(data, pos)?;
+            let typ: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
+            let (hdr, size) = match sz32 {
+                0 => (8, remaining),
+                1 => (16, usize::try_from(be_u64(data, pos + 8)?).ok()?),
+                n => (8, usize::try_from(n).ok()?),
+            };
+            if size < hdr || size > remaining {
+                return None;
+            }
+            let body = pos + hdr;
             pos += size;
-        }
-        out
+            Some((typ, body, pos))
+        })
     }
 
     fn find_box(data: &[u8], start: usize, end: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
         iter_boxes(data, start, end)
-            .into_iter()
             .find(|(t, _, _)| t == tag)
             .map(|(_, s, e)| (s, e))
     }
 
     /// Parse an ISOBMFF AVIF image sequence (`avis`) into its raw `av01` sample table + timing.
     pub(crate) fn parse_avif_sequence(data: &[u8]) -> Option<AvifSequence> {
-        let top = iter_boxes(data, 0, data.len());
+        if data.len() > 32 * 1024 * 1024 {
+            return None;
+        }
         // Require `ftyp` naming `avis` or `avif` and a `moov` track containing `av01`.
-        let (ftyp_s, ftyp_e) = top.iter().find(|(t, _, _)| t == b"ftyp").map(|&(_, s, e)| (s, e))?;
+        let (ftyp_s, ftyp_e) = find_box(data, 0, data.len(), b"ftyp")?;
         let ftyp_bytes = data.get(ftyp_s..ftyp_e)?;
         if !ftyp_bytes.windows(4).any(|w| w == b"avis" || w == b"avif") {
             return None;
         }
-        let (moov_s, moov_e) = top.iter().find(|(t, _, _)| t == b"moov").map(|&(_, s, e)| (s, e))?;
+        let (moov_s, moov_e) = find_box(data, 0, data.len(), b"moov")?;
 
         for (typ, trak_s, trak_e) in iter_boxes(data, moov_s, moov_e) {
             if &typ != b"trak" {
@@ -185,8 +240,8 @@ mod imp {
             if stsd_s + 8 > stsd_e {
                 continue;
             }
-            let entry_boxes = iter_boxes(data, stsd_s + 8, stsd_e);
-            let Some((_, av01_s, av01_e)) = entry_boxes.into_iter().find(|(t, _, _)| t == b"av01") else {
+            let mut entry_boxes = iter_boxes(data, stsd_s + 8, stsd_e);
+            let Some((_, av01_s, av01_e)) = entry_boxes.find(|(t, _, _)| t == b"av01") else {
                 continue;
             };
             // VisualSampleEntry payload: 6 reserved + 2 data_ref_idx + 16 reserved + 2 w + 2 h (w @ +24, h @ +26 from box body)
@@ -229,8 +284,11 @@ mod imp {
             if stsz_s + 12 > stsz_e {
                 continue;
             }
-            let fixed_sz = be_u32(data, stsz_s + 4)? as usize;
-            let count = (be_u32(data, stsz_s + 8)? as usize).min(20_000);
+            let fixed_sz = usize::try_from(be_u32(data, stsz_s + 4)?).ok()?;
+            let count = usize::try_from(be_u32(data, stsz_s + 8)?).ok()?;
+            if count > 20_000 {
+                return None;
+            }
             if count <= 1 {
                 continue; // Single still image — let static ImageIO path handle it.
             }
@@ -238,28 +296,31 @@ mod imp {
             if fixed_sz != 0 {
                 sizes.resize(count, fixed_sz);
             } else {
+                if count > (stsz_e - stsz_s - 12) / 4 {
+                    return None;
+                }
                 for i in 0..count {
-                    sizes.push(be_u32(data, stsz_s + 12 + i * 4)? as usize);
+                    sizes.push(usize::try_from(be_u32(data, stsz_s + 12 + i * 4)?).ok()?);
                 }
             }
 
             // 4. `stco` or `co64`: chunk file offsets.
             let mut chunk_offsets: Vec<usize> = Vec::new();
             if let Some((stco_s, stco_e)) = find_box(data, stbl_s, stbl_e, b"stco") {
-                let n = be_u32(data, stco_s + 4)? as usize;
-                for i in 0..n {
+                let n = usize::try_from(be_u32(data, stco_s + 4)?).ok()?;
+                for i in 0..n.min(count) {
                     if stco_s + 8 + i * 4 + 4 > stco_e {
                         break;
                     }
-                    chunk_offsets.push(be_u32(data, stco_s + 8 + i * 4)? as usize);
+                    chunk_offsets.push(usize::try_from(be_u32(data, stco_s + 8 + i * 4)?).ok()?);
                 }
             } else if let Some((co64_s, co64_e)) = find_box(data, stbl_s, stbl_e, b"co64") {
-                let n = be_u32(data, co64_s + 4)? as usize;
-                for i in 0..n {
+                let n = usize::try_from(be_u32(data, co64_s + 4)?).ok()?;
+                for i in 0..n.min(count) {
                     if co64_s + 8 + i * 8 + 8 > co64_e {
                         break;
                     }
-                    chunk_offsets.push(be_u64(data, co64_s + 8 + i * 8)? as usize);
+                    chunk_offsets.push(usize::try_from(be_u64(data, co64_s + 8 + i * 8)?).ok()?);
                 }
             }
             if chunk_offsets.is_empty() {
@@ -269,15 +330,18 @@ mod imp {
             // 5. `stsc`: sample-to-chunk runs `(first_chunk_1based, samples_per_chunk)`.
             let mut stsc_runs: Vec<(usize, usize)> = Vec::new();
             if let Some((stsc_s, stsc_e)) = find_box(data, stbl_s, stbl_e, b"stsc") {
-                let n = be_u32(data, stsc_s + 4).unwrap_or(0) as usize;
-                for i in 0..n {
+                let n = usize::try_from(be_u32(data, stsc_s + 4).unwrap_or(0)).ok()?;
+                for i in 0..n.min(count) {
                     let o = stsc_s + 8 + i * 12;
                     if o + 12 > stsc_e {
                         break;
                     }
-                    let first_chunk = be_u32(data, o)? as usize;
-                    let spc = be_u32(data, o + 4)? as usize;
+                    let first_chunk = usize::try_from(be_u32(data, o)?).ok()?;
+                    let spc = usize::try_from(be_u32(data, o + 4)?).ok()?;
                     if first_chunk >= 1 && spc >= 1 {
+                        if stsc_runs.last().is_some_and(|&(last, _)| first_chunk <= last) {
+                            return None;
+                        }
                         stsc_runs.push((first_chunk, spc));
                     }
                 }
@@ -289,17 +353,16 @@ mod imp {
             // 6. `stts`: decoding time-to-sample -> per-frame delay in ms.
             let mut delays_ms = Vec::with_capacity(count);
             if let Some((stts_s, stts_e)) = find_box(data, stbl_s, stbl_e, b"stts") {
-                let n = be_u32(data, stts_s + 4).unwrap_or(0) as usize;
-                for i in 0..n {
+                let n = usize::try_from(be_u32(data, stts_s + 4).unwrap_or(0)).ok()?;
+                for i in 0..n.min(count) {
                     let o = stts_s + 8 + i * 8;
                     if o + 8 > stts_e {
                         break;
                     }
-                    let run_cnt = be_u32(data, o)? as usize;
-                    let delta = be_u32(data, o + 4)? as u64;
-                    let ms = ((delta.saturating_mul(1000) + u64::from(timescale) / 2)
-                        / u64::from(timescale))
-                    .clamp(8, 5000) as u32;
+                    let run_cnt = usize::try_from(be_u32(data, o)?).ok()?;
+                    let delta = u64::from(be_u32(data, o + 4)?);
+                    let ms = (delta * 1000 + u64::from(timescale) / 2) / u64::from(timescale);
+                    let ms = u32::try_from(ms.clamp(8, 5000)).ok()?;
                     let take = run_cnt.min(count.saturating_sub(delays_ms.len()));
                     delays_ms.resize(delays_ms.len() + take, ms);
                 }
@@ -313,24 +376,21 @@ mod imp {
             let mut sample_idx = 0usize;
             for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
                 let chunk_num = ci + 1;
-                let spc = stsc_runs
-                    .iter()
-                    .rev()
-                    .find(|&&(fc, _)| fc <= chunk_num)
-                    .map_or(count, |&(_, s)| s);
+                let after = stsc_runs.partition_point(|&(first, _)| first <= chunk_num);
+                let spc = stsc_runs.get(after.checked_sub(1)?)?.1;
                 let mut cur_off = chunk_off;
                 for _ in 0..spc {
                     if sample_idx >= count {
                         break;
                     }
-                    let sz = sizes[sample_idx];
-                    if cur_off.checked_add(sz).is_none_or(|e| e > data.len()) {
+                    let sz = *sizes.get(sample_idx)?;
+                    if sz == 0 || cur_off.checked_add(sz)? > data.len() {
                         return None;
                     }
                     samples.push(AvifSample {
                         offset: cur_off,
                         size: sz,
-                        delay_ms: delays_ms[sample_idx],
+                        delay_ms: *delays_ms.get(sample_idx)?,
                     });
                     cur_off += sz;
                     sample_idx += 1;
@@ -339,7 +399,7 @@ mod imp {
                     break;
                 }
             }
-            if samples.len() > 1 {
+            if samples.len() == count {
                 return Some(AvifSequence { width, height, full_range, bt709, samples });
             }
         }
@@ -367,15 +427,16 @@ mod imp {
     impl Dav1dDecoder {
         pub(crate) fn new(threads: i32) -> Option<Self> {
             let api = load_dav1d()?;
-            let mut settings = [0u8; 256];
+            let mut settings = MaybeUninit::<Settings>::zeroed();
             let mut ctx: *mut c_void = core::ptr::null_mut();
-            // SAFETY: `Dav1dSettings` in ABI 7.0.0 is 80 bytes; 256-byte zeroed buffer gives wide
-            // headroom. Offsets 0 and 4 are `n_threads: c_int` and `max_frame_delay: c_int`.
+            // SAFETY: aligned 256-byte ABI 7 storage covers Dav1dSettings. The
+            // defaults initialize both integer fields and all other fields used by open.
             unsafe {
                 (api.default_settings)(settings.as_mut_ptr());
-                settings[0..4].copy_from_slice(&threads.clamp(1, 8).to_ne_bytes());
-                settings[4..8].copy_from_slice(&1i32.to_ne_bytes()); // max_frame_delay = 1 (zero latency)
-                let rc = (api.open)(&mut ctx, settings.as_ptr());
+                let mut settings = settings.assume_init();
+                settings.n_threads = threads.clamp(1, 8);
+                settings.max_frame_delay = 1;
+                let rc = (api.open)(&mut ctx, &settings);
                 if rc != 0 || ctx.is_null() {
                     return None;
                 }
@@ -400,86 +461,85 @@ mod imp {
             bt709: bool,
             dst_rgba: &mut [u8],
         ) -> bool {
-            let mut dav_data = [0u8; 128];
-            let mut dav_pic = [0u8; 512];
-            // SAFETY: `Dav1dData` and `Dav1dPicture` in ABI 7.0.0 fit well inside 128 / 512 bytes,
-            // zero-initialized per `dav1d` API contract and unreferenced before returning.
-            unsafe {
-                let buf = (self.api.data_create)(dav_data.as_mut_ptr(), sample.len());
-                if buf.is_null() {
-                    return false;
+            if sample.is_empty() || sample.len() > 32 * 1024 * 1024 {
+                return false;
+            }
+            let mut data = Data::zeroed();
+            // SAFETY: aligned 128-byte ABI 7 Dav1dData storage is zeroed. A successful
+            // create returns a fresh allocation of sample.len() bytes.
+            let buf = unsafe { (self.api.data_create)(&mut data, sample.len()) };
+            if buf.is_null() {
+                return false;
+            }
+            let packet = Dav1dRef { value: &mut data, release: self.api.data_unref };
+            // SAFETY: the fresh packet cannot overlap the live sample slice.
+            unsafe { core::ptr::copy_nonoverlapping(sample.as_ptr(), buf, sample.len()) };
+
+            let mut got_pic = false;
+            let mut receive = || {
+                let mut storage = MaybeUninit::<Picture>::zeroed();
+                // SAFETY: live decoder and a fresh aligned 512-byte ABI 7 picture.
+                // Success initializes the prefix and grants one picture reference.
+                let rc = unsafe { (self.api.get_picture)(self.ctx, storage.as_mut_ptr()) };
+                if rc != 0 {
+                    return rc;
                 }
-                core::ptr::copy_nonoverlapping(sample.as_ptr(), buf, sample.len());
-                let mut sent = (self.api.send_data)(self.ctx, dav_data.as_mut_ptr());
-                let mut got_pic = false;
-                while sent == -EAGAIN {
-                    dav_pic.fill(0);
-                    if (self.api.get_picture)(self.ctx, dav_pic.as_mut_ptr()) == 0 {
-                        convert_dav1d_picture(
-                            &dav_pic,
-                            dst_w,
-                            dst_h,
-                            x_map,
-                            y_map,
-                            full_range,
-                            bt709,
-                            dst_rgba,
-                        );
-                        (self.api.picture_unref)(dav_pic.as_mut_ptr());
-                        got_pic = true;
-                    }
-                    sent = (self.api.send_data)(self.ctx, dav_data.as_mut_ptr());
-                }
-                if sent != 0 {
-                    (self.api.data_unref)(dav_data.as_mut_ptr());
-                    return false;
-                }
-                loop {
-                    dav_pic.fill(0);
-                    let g = (self.api.get_picture)(self.ctx, dav_pic.as_mut_ptr());
-                    if g == 0 {
-                        convert_dav1d_picture(
-                            &dav_pic,
-                            dst_w,
-                            dst_h,
-                            x_map,
-                            y_map,
-                            full_range,
-                            bt709,
-                            dst_rgba,
-                        );
-                        (self.api.picture_unref)(dav_pic.as_mut_ptr());
-                        got_pic = true;
-                    } else {
-                        break;
+                // SAFETY: get_picture succeeded. The guard keeps all planes alive
+                // until conversion returns, including on unwinding.
+                unsafe {
+                    let picture = Dav1dRef {
+                        value: storage.assume_init_mut(),
+                        release: self.api.picture_unref,
+                    };
+                    if !convert_dav1d_picture(
+                        picture.value, dst_w, dst_h, x_map, y_map, full_range, bt709, dst_rgba,
+                    ) {
+                        return -1;
                     }
                 }
-                got_pic
+                0
+            };
+
+            loop {
+                // SAFETY: the decoder is exclusively held and the packet stays
+                // owned by the caller until send_data succeeds.
+                let sent = unsafe { (self.api.send_data)(self.ctx, packet.value) };
+                if sent == 0 {
+                    core::mem::forget(packet);
+                    break;
+                }
+                if sent != -EAGAIN || receive() != 0 {
+                    return false;
+                }
+                got_pic = true;
+            }
+            loop {
+                let rc = receive();
+                if rc != 0 {
+                    return rc == -EAGAIN && got_pic;
+                }
+                got_pic = true;
             }
         }
     }
 
-    #[inline]
-    fn read_ptr(pic: &[u8; 512], off: usize) -> *const u8 {
-        let raw = usize::from_ne_bytes(pic[off..off + 8].try_into().unwrap());
-        raw as *const u8
-    }
-
-    #[inline]
-    fn read_isize(pic: &[u8; 512], off: usize) -> isize {
-        isize::from_ne_bytes(pic[off..off + 8].try_into().unwrap())
-    }
-
-    #[inline]
-    fn read_i32(pic: &[u8; 512], off: usize) -> i32 {
-        i32::from_ne_bytes(pic[off..off + 4].try_into().unwrap())
+    fn valid_plane(stride: isize, cols: usize, rows: usize, bytes: usize) -> bool {
+        let Some(row) = cols.checked_mul(bytes) else {
+            return false;
+        };
+        let pitch = stride.unsigned_abs();
+        rows > 0 && pitch >= row && pitch.checked_mul(rows - 1)
+            .and_then(|offset| offset.checked_add(row))
+            .is_some_and(|span| isize::try_from(span).is_ok())
     }
 
     /// Fast fixed-point BT.709 / BT.601 YUV (`I444`/`I422`/`I420`/`I400`, 8/10/12-bit) -> RGBA8
     /// converter with direct display-resolution sampling (zero intermediate allocations!).
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// # Safety
+    /// `pic` must be a live ABI 7 picture with decoder-owned planes matching its metadata.
     unsafe fn convert_dav1d_picture(
-        pic: &[u8; 512],
+        pic: &Picture,
         dst_w: usize,
         dst_h: usize,
         x_map: &[usize],
@@ -487,24 +547,34 @@ mod imp {
         full_range: bool,
         bt709: bool,
         dst_rgba: &mut [u8],
-    ) {
-        let y_ptr = read_ptr(pic, 16);
-        let u_ptr = read_ptr(pic, 24);
-        let v_ptr = read_ptr(pic, 32);
-        let y_stride = read_isize(pic, 40);
-        let uv_stride = read_isize(pic, 48);
-        let w = read_i32(pic, 56).max(0) as usize;
-        let h = read_i32(pic, 60).max(0) as usize;
-        let layout = read_i32(pic, 64); // 0=I400, 1=I420, 2=I422, 3=I444
-        let bpc = read_i32(pic, 68);
-        if y_ptr.is_null() || w == 0 || h == 0 || dst_rgba.len() < dst_w * dst_h * 4 {
-            return;
+    ) -> bool {
+        let [y_ptr, u_ptr, v_ptr] = pic.planes;
+        let [y_stride, uv_stride] = pic.strides;
+        let layout = pic.layout; // 0=I400, 1=I420, 2=I422, 3=I444
+        let bpc = pic.bpc;
+        if !(1..=8192).contains(&pic.width) || !(1..=8192).contains(&pic.height)
+            || !(0..=3).contains(&layout)
+            || !matches!(bpc, 8 | 10 | 12) || dst_w == 0 || dst_h == 0
+            || dst_w > x_map.len() || dst_h > y_map.len()
+            || dst_w > dst_rgba.len() / 4 / dst_h
+        {
+            return false;
         }
+        let (Ok(w), Ok(h)) = (usize::try_from(pic.width), usize::try_from(pic.height)) else {
+            return false;
+        };
         let high_bit = bpc > 8;
-        let shift = (bpc - 8).clamp(0, 4) as u32;
+        let bytes = if high_bit { 2 } else { 1 };
+        let shift = bpc - 8;
         let ss_x = usize::from(layout == 1 || layout == 2);
         let ss_y = usize::from(layout == 1);
-        let mono = layout == 0 || u_ptr.is_null() || v_ptr.is_null();
+        let mono = layout == 0;
+        if y_ptr.is_null() || !valid_plane(y_stride, w, h, bytes)
+            || (!mono && (u_ptr.is_null() || v_ptr.is_null()
+                || !valid_plane(uv_stride, (w + ss_x) >> ss_x, (h + ss_y) >> ss_y, bytes)))
+        {
+            return false;
+        }
 
         // Fixed-point 10-bit coefficients (scaled by 1024).
         let (cy, c_rv, c_gu, c_gv, c_bu, y_off): (i32, i32, i32, i32, i32, i32) = match (bt709, full_range) {
@@ -514,66 +584,66 @@ mod imp {
             (false, false) => (1192, 1634, -400, -833, 2066, 16),
         };
 
-        for (dy, &sy_raw) in y_map.iter().take(dst_h).enumerate() {
-            let sy = sy_raw.min(h - 1);
+        let channel = |v: i32| u8::try_from(v.max(0)).unwrap_or(u8::MAX);
+        let write_pixel = |out: &mut [u8], yv: i32, uv: i32, vv: i32| {
+            let y_scaled = (yv - y_off) * cy;
+            let du = uv - 128;
+            let dv = vv - 128;
+            let r = channel((y_scaled + c_rv * dv + 512) >> 10);
+            let g = channel((y_scaled + c_gu * du + c_gv * dv + 512) >> 10);
+            let b = channel((y_scaled + c_bu * du + 512) >> 10);
+            // The caller passes exactly one four-byte chunk.
+            out.copy_from_slice(&[r, g, b, 255]);
+        };
+        // The destination length check above bounds the nonzero row size.
+        let rows = dst_rgba.chunks_exact_mut(dst_w * 4);
+        for (&sy_raw, row_out) in y_map.iter().take(dst_h).zip(rows) {
+            let Ok(sy) = isize::try_from(sy_raw.min(h - 1)) else {
+                return false;
+            };
             let cy_row = sy >> ss_y;
-            let row_out = &mut dst_rgba[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-            // SAFETY: `sy < h` and `sx < w`; `y_stride`/`uv_stride` are valid row byte strides from `dav1d`.
+            // SAFETY: dav1d owns the live planes. valid_plane bounds all signed
+            // row offsets and sample widths, including odd subsampled dimensions.
+            // The clamped coordinates stay inside those rows. Mono skips chroma.
             unsafe {
-                let y_row = y_ptr.offset(sy as isize * y_stride);
-                let u_row = if mono { core::ptr::null() } else { u_ptr.offset(cy_row as isize * uv_stride) };
-                let v_row = if mono { core::ptr::null() } else { v_ptr.offset(cy_row as isize * uv_stride) };
+                let y_row = y_ptr.offset(sy * y_stride);
+                let u_row = if mono { core::ptr::null() } else { u_ptr.offset(cy_row * uv_stride) };
+                let v_row = if mono { core::ptr::null() } else { v_ptr.offset(cy_row * uv_stride) };
 
                 if high_bit {
                     let y16 = y_row.cast::<u16>();
                     let u16p = u_row.cast::<u16>();
                     let v16p = v_row.cast::<u16>();
-                    for (dx, &sx_raw) in x_map.iter().take(dst_w).enumerate() {
+                    for (out, &sx_raw) in row_out.chunks_exact_mut(4).zip(x_map) {
                         let sx = sx_raw.min(w - 1);
-                        let yv = ((*y16.add(sx)) >> shift) as i32;
+                        let yv = i32::from(y16.add(sx).read_unaligned() >> shift);
                         let (uv, vv) = if mono {
                             (128, 128)
                         } else {
                             let cx = sx >> ss_x;
-                            (((*u16p.add(cx)) >> shift) as i32, ((*v16p.add(cx)) >> shift) as i32)
+                            (
+                                i32::from(u16p.add(cx).read_unaligned() >> shift),
+                                i32::from(v16p.add(cx).read_unaligned() >> shift),
+                            )
                         };
-                        let y_scaled = (yv - y_off) * cy;
-                        let du = uv - 128;
-                        let dv = vv - 128;
-                        let r = ((y_scaled + c_rv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let g = ((y_scaled + c_gu * du + c_gv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let b = ((y_scaled + c_bu * du + 512) >> 10).clamp(0, 255) as u8;
-                        let o = dx * 4;
-                        row_out[o] = r;
-                        row_out[o + 1] = g;
-                        row_out[o + 2] = b;
-                        row_out[o + 3] = 255;
+                        write_pixel(out, yv, uv, vv);
                     }
                 } else {
-                    for (dx, &sx_raw) in x_map.iter().take(dst_w).enumerate() {
+                    for (out, &sx_raw) in row_out.chunks_exact_mut(4).zip(x_map) {
                         let sx = sx_raw.min(w - 1);
-                        let yv = *y_row.add(sx) as i32;
+                        let yv = i32::from(*y_row.add(sx));
                         let (uv, vv) = if mono {
                             (128, 128)
                         } else {
                             let cx = sx >> ss_x;
-                            (*u_row.add(cx) as i32, *v_row.add(cx) as i32)
+                            (i32::from(*u_row.add(cx)), i32::from(*v_row.add(cx)))
                         };
-                        let y_scaled = (yv - y_off) * cy;
-                        let du = uv - 128;
-                        let dv = vv - 128;
-                        let r = ((y_scaled + c_rv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let g = ((y_scaled + c_gu * du + c_gv * dv + 512) >> 10).clamp(0, 255) as u8;
-                        let b = ((y_scaled + c_bu * du + 512) >> 10).clamp(0, 255) as u8;
-                        let o = dx * 4;
-                        row_out[o] = r;
-                        row_out[o + 1] = g;
-                        row_out[o + 2] = b;
-                        row_out[o + 3] = 255;
+                        write_pixel(out, yv, uv, vv);
                     }
                 }
             }
         }
+        true
     }
 
     struct StreamShared {
@@ -612,18 +682,34 @@ mod imp {
             dst_w: usize,
             dst_h: usize,
         ) -> Option<(Vec<u8>, Self)> {
+            // Bound the maps and buffers by the same dimensions as the sequence parser.
+            if !(1..=8192).contains(&dst_w) || !(1..=8192).contains(&dst_h)
+                || !(1..=8192).contains(&seq.width) || !(1..=8192).contains(&seq.height)
+                || bytes.len() > 32 * 1024 * 1024 || seq.samples.len() > 20_000
+            {
+                return None;
+            }
+            let frame_bytes = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+            if frame_bytes > 16 * 1024 * 1024 {
+                return None;
+            }
+            let src_w = usize::try_from(seq.width).ok()?;
+            let src_h = usize::try_from(seq.height).ok()?;
+            let s0 = *seq.samples.first()?;
+            for sample in &seq.samples {
+                sample.payload(&bytes)?;
+            }
             let mut dec = Dav1dDecoder::new(4)?;
             let x_map: Vec<usize> = (0..dst_w)
-                .map(|x| (x * seq.width as usize) / dst_w.max(1))
+                .map(|x| (x * src_w) / dst_w.max(1))
                 .collect();
             let y_map: Vec<usize> = (0..dst_h)
-                .map(|y| (y * seq.height as usize) / dst_h.max(1))
+                .map(|y| (y * src_h) / dst_h.max(1))
                 .collect();
 
-            let mut first = vec![0u8; dst_w * dst_h * 4];
-            let s0 = seq.samples[0];
+            let mut first = vec![0u8; frame_bytes];
             if !dec.decode_into_rgba(
-                &bytes[s0.offset..s0.offset + s0.size],
+                s0.payload(&bytes)?,
                 dst_w,
                 dst_h,
                 &x_map,
@@ -638,7 +724,7 @@ mod imp {
             let shared = Arc::new((
                 Mutex::new(StreamShared {
                     ready_frame: None,
-                    recycle_buf: Some(vec![0u8; dst_w * dst_h * 4]),
+                    recycle_buf: Some(vec![0u8; frame_bytes]),
                     stop: false,
                 }),
                 Condvar::new(),
@@ -650,17 +736,17 @@ mod imp {
             let t_shared = Arc::clone(&shared);
             let t_seen = Arc::clone(&last_seen_ms);
             let t_ready = Arc::clone(&has_new_frame);
-            let _ = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("blaze-shell-avif-dav1d".to_owned())
                 .spawn(move || {
                     let mut idx = 1usize % seq.samples.len();
-                    let mut work_buf = vec![0u8; dst_w * dst_h * 4];
+                    let mut work_buf = vec![0u8; frame_bytes];
                     let start = started_at;
                     let mut next_deadline = Instant::now() + Duration::from_millis(u64::from(s0.delay_ms));
 
                     loop {
                         let (lock, cv) = &*t_shared;
-                        let now_rel = start.elapsed().as_millis() as u64;
+                        let now_rel = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                         // Sleep cleanly with 0% CPU whenever the image has been off-screen for >250ms.
                         {
                             let mut g = match lock.lock() {
@@ -676,7 +762,7 @@ mod imp {
                                     };
                                     g = ng;
                                     next_deadline = Instant::now();
-                                    let fresh_now = start.elapsed().as_millis() as u64;
+                                    let fresh_now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                                     let fresh_seen = t_seen.load(Ordering::Relaxed);
                                     if fresh_seen == 0 || fresh_now.saturating_sub(fresh_seen) <= 250 {
                                         break;
@@ -685,32 +771,30 @@ mod imp {
                                     break;
                                 }
                             }
+                            // Wait for the presentation timestamp or shutdown, even on spurious wakes.
+                            let now = Instant::now();
+                            if next_deadline > now {
+                                let Ok((ready, _)) = cv.wait_timeout_while(g, next_deadline - now, |s| !s.stop) else {
+                                    break;
+                                };
+                                g = ready;
+                            }
                             if g.stop {
                                 break;
                             }
-                            if let Some(recycled) = g.recycle_buf.take()
-                                && recycled.len() == work_buf.len()
-                            {
+                            if let Some(recycled) = g.recycle_buf.take().filter(|b| b.len() == frame_bytes) {
                                 work_buf = recycled;
                             }
                         }
 
-                        // Wait until this frame's exact `stts` presentation timestamp.
-                        let now = Instant::now();
-                        if next_deadline > now {
-                            let wait = next_deadline - now;
-                            let (lock, cv) = &*t_shared;
-                            if let Ok(g) = lock.lock() {
-                                let _ = cv.wait_timeout(g, wait);
-                            }
-                        }
-                        if t_shared.0.lock().map_or(true, |g| g.stop) {
+                        let Some(sample) = seq.samples.get(idx) else {
                             break;
-                        }
-
-                        let sample = seq.samples[idx];
+                        };
+                        let Some(payload) = sample.payload(&bytes) else {
+                            break;
+                        };
                         let ok = dec.decode_into_rgba(
-                            &bytes[sample.offset..sample.offset + sample.size],
+                            payload,
                             dst_w,
                             dst_h,
                             &x_map,
@@ -726,7 +810,8 @@ mod imp {
                                 work_buf = prev
                                     .map(|(_, b)| b)
                                     .or_else(|| g.recycle_buf.take())
-                                    .unwrap_or_else(|| vec![0u8; dst_w * dst_h * 4]);
+                                    .filter(|b| b.len() == frame_bytes)
+                                    .unwrap_or_else(|| vec![0u8; frame_bytes]);
                                 t_ready.store(true, Ordering::Release);
                             }
                         }
@@ -740,6 +825,11 @@ mod imp {
                         next_deadline = (next_deadline + step).max(Instant::now());
                     }
                 });
+            if let Err(err) = worker {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: could not start AVIF decoder thread: {err}");
+                return None;
+            }
 
             Some((first, Self { shared, started_at, last_seen_ms, has_new_frame }))
         }
@@ -747,7 +837,9 @@ mod imp {
         /// Mark this animation visible in the current frame and take the newest decoded RGBA8
         /// buffer (if any) without ever blocking the Metal UI thread.
         pub(crate) fn poll_visible(&self) -> Option<(usize, Vec<u8>)> {
-            let now_rel = self.started_at.elapsed().as_millis() as u64 + 1;
+            let now_rel = u64::try_from(self.started_at.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
             let prev = self.last_seen_ms.swap(now_rel, Ordering::Relaxed);
             if prev == 0 || now_rel.saturating_sub(prev) > 200 {
                 self.shared.1.notify_one();
@@ -787,31 +879,41 @@ mod tests {
         // Rule 45: verify macOS WebCore's private dav1d API 7.0.0 symbols are present.
         assert!(load_dav1d().is_some(), "macOS WebCore dav1d API 7.x must be loadable");
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) else {
+            panic!("missing workspace root");
+        };
         let avif = root.join("docs/demo.avif");
         if !avif.is_file() {
             return;
         }
-        let bytes = std::fs::read(&avif).expect("read docs/demo.avif");
-        let seq = parse_avif_sequence(&bytes).expect("parse docs/demo.avif ISOBMFF");
+        let bytes = match std::fs::read(&avif) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("read docs/demo.avif: {error}"),
+        };
+        let Some(seq) = parse_avif_sequence(&bytes) else { panic!("parse docs/demo.avif ISOBMFF") };
         assert_eq!(seq.width, 2560);
         assert_eq!(seq.height, 1440);
         assert!(seq.samples.len() >= 800, "expected full Game of Life sequence, got {}", seq.samples.len());
         // Verify exact 60fps stts timing (~17ms/frame).
-        assert!(seq.samples[0].delay_ms <= 20, "expected ~17ms 60fps delay, got {}ms", seq.samples[0].delay_ms);
+        let Some(first) = seq.samples.first() else { panic!("missing first AVIF sample") };
+        let delay = first.delay_ms;
+        assert!(delay <= 20, "expected ~17ms 60fps delay, got {delay}ms");
 
-        let mut dec = Dav1dDecoder::new(4).expect("dav1d_open");
+        let Some(mut dec) = Dav1dDecoder::new(4) else { panic!("dav1d_open failed") };
         let dst_w = 1280usize;
         let dst_h = 720usize;
-        let x_map: Vec<usize> = (0..dst_w).map(|x| (x * seq.width as usize) / dst_w).collect();
-        let y_map: Vec<usize> = (0..dst_h).map(|y| (y * seq.height as usize) / dst_h).collect();
+        let Ok(width) = usize::try_from(seq.width) else { panic!("invalid source width") };
+        let Ok(height) = usize::try_from(seq.height) else { panic!("invalid source height") };
+        let x_map: Vec<usize> = (0..dst_w).map(|x| (x * width) / dst_w).collect();
+        let y_map: Vec<usize> = (0..dst_h).map(|y| (y * height) / dst_h).collect();
         let mut rgba = vec![0u8; dst_w * dst_h * 4];
 
-        let n = 60usize.min(seq.samples.len());
+        let n = 60u16;
         let t0 = Instant::now();
-        for s in &seq.samples[..n] {
+        for s in seq.samples.iter().take(usize::from(n)) {
+            let Some(payload) = s.payload(&bytes) else { panic!("AVIF sample outside file") };
             let ok = dec.decode_into_rgba(
-                &bytes[s.offset..s.offset + s.size],
+                payload,
                 dst_w,
                 dst_h,
                 &x_map,
@@ -822,9 +924,9 @@ mod tests {
             );
             assert!(ok, "dav1d frame decode failed");
         }
-        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
         // Verify non-blank pixels decoded.
-        assert!(rgba.chunks_exact(4).any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20));
+        assert!(rgba.chunks_exact(4).any(|px| px.iter().take(3).any(|&channel| channel > 20)));
         // Even in debug mode this should beat ImageIO's 141ms/frame by an order of magnitude.
         assert!(ms_per_frame < 40.0, "expected fast dav1d decode+convert, got {ms_per_frame:.2} ms/frame");
     }

@@ -3,6 +3,8 @@
 //! run under `every_failure`, refused at each allocation in turn, which must give the refusal
 //! back and leave the value as it was, leaking nothing.
 
+#![forbid(unsafe_code)]
+
 use std::{format, string::String};
 
 use blaze_int::Int;

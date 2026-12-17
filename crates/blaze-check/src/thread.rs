@@ -9,6 +9,7 @@ use core::{
     cell::{Cell, RefCell},
     error::Error,
     fmt,
+    hash::{Hash, Hasher},
     num::NonZero,
     panic::Location,
     time::Duration,
@@ -76,9 +77,9 @@ impl Builder {
         }));
         // clone: the thread's name, a reference count
         let (tid, epoch) = rt::spawn(Location::caller(), name.clone(), body)
-            .expect("blaze-check: a model thread spawns outside its model");
+            .ok_or_else(|| io::Error::other("blaze-check: a model thread spawns outside its model"))?;
         let thread = Thread { inner: Inner::Model { tid, epoch, name } };
-        Ok(JoinHandle { inner: Handle::Model { tid, result, thread } })
+        Ok(JoinHandle { inner: Handle::Model { result, thread } })
     }
 }
 
@@ -89,7 +90,10 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    Builder::new().spawn(f).expect("failed to spawn thread")
+    match Builder::new().spawn(f) {
+        Ok(handle) => handle,
+        Err(error) => crate::fail(format!("failed to spawn thread: {error}")),
+    }
 }
 
 /// `std::thread::JoinHandle`.
@@ -99,7 +103,7 @@ pub struct JoinHandle<T> {
 
 enum Handle<T> {
     Std(std::thread::JoinHandle<T>, Thread),
-    Model { tid: Tid, result: Arc<crate::held::Mutex<Option<T>>>, thread: Thread },
+    Model { result: Arc<crate::held::Mutex<Option<T>>>, thread: Thread },
 }
 
 impl<T> JoinHandle<T> {
@@ -109,11 +113,25 @@ impl<T> JoinHandle<T> {
     pub fn join(self) -> Result<T> {
         match self.inner {
             Handle::Std(handle, _) => handle.join(),
-            Handle::Model { tid, result, .. } => {
-                rt::join(Location::caller(), tid)
-                    .expect("blaze-check: a model thread joined outside its model");
+            Handle::Model { result, thread } => {
+                let (tid, epoch) = match thread.inner {
+                    Inner::Model { tid, epoch, .. } => (tid, epoch),
+                    Inner::Std(_) => return Err(Box::new("blaze-check: invalid model handle")),
+                };
+                let Some((_, current)) = rt::current() else {
+                    return Err(Box::new("blaze-check: joined a thread outside its model"));
+                };
+                if current != epoch {
+                    rt::stop(String::from("blaze-check: joined a thread from another execution"));
+                }
+                if rt::join(Location::caller(), tid).is_none() {
+                    return Err(Box::new("blaze-check: cannot join during unwinding"));
+                }
                 let out = result.lock().take();
-                Ok(out.expect("blaze-check: a joined model thread left its result"))
+                match out {
+                    Some(value) => Ok(value),
+                    None => Err(Box::new("blaze-check: a joined model thread left no result")),
+                }
             }
         }
     }
@@ -132,22 +150,28 @@ impl<T> fmt::Debug for JoinHandle<T> {
 }
 
 /// `std::thread::Thread`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Thread {
     inner: Inner,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Inner {
     Std(std::thread::Thread),
     Model { tid: Tid, epoch: u64, name: Option<Arc<str>> },
+}
+
+impl fmt::Debug for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Thread").field("id", &self.id()).field("name", &self.name()).finish()
+    }
 }
 
 impl Thread {
     pub fn id(&self) -> ThreadId {
         match &self.inner {
             Inner::Std(thread) => ThreadId(Id::Std(thread.id())),
-            Inner::Model { tid, epoch, .. } => ThreadId(Id::Model(*epoch, *tid as u8)),
+            Inner::Model { tid, epoch, .. } => ThreadId(Id::Model(*epoch, rt::thread_id(*tid))),
         }
     }
 
@@ -174,11 +198,31 @@ impl Thread {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ThreadId(Id);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Id {
     Std(std::thread::ThreadId),
     /// A model thread: its execution's epoch and its index.
     Model(u64, u8),
+}
+
+// Epochs distinguish stale handles, but their process-wide allocation order must
+// never influence a model's hash-based choices or its diagnostics.
+impl Hash for Id {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Id::Std(id) => id.hash(state),
+            Id::Model(_, tid) => tid.hash(state),
+        }
+    }
+}
+
+impl fmt::Debug for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Id::Std(id) => f.debug_tuple("Std").field(id).finish(),
+            Id::Model(_, tid) => f.debug_tuple("Model").field(tid).finish(),
+        }
+    }
 }
 
 /// `std::thread::current`.
@@ -217,8 +261,7 @@ pub fn park() {
     }
 }
 
-/// `std::thread::park_timeout`: in a model it may also return at once with no unpark (a
-/// branch), which stands for every time the timeout could fire.
+/// The modeled timeout competes with unpark for the thread’s token.
 #[track_caller]
 pub fn park_timeout(dur: Duration) {
     if rt::park(Location::caller(), true).is_none() {
@@ -230,15 +273,25 @@ pub fn park_timeout(dur: Duration) {
 /// one shard, and a model needs no more).
 pub fn available_parallelism() -> io::Result<NonZero<usize>> {
     match rt::in_model() {
-        true => Ok(NonZero::new(2).expect("2 is not 0")),
+        true => NonZero::new(2).ok_or_else(|| io::Error::other("invalid model parallelism")),
         false => std::thread::available_parallelism(),
     }
 }
 
-/// `std::thread::LocalKey`, made by [`thread_local!`](crate::thread_local).
+/// A thread-local key made by [`thread_local_slot`] or [`thread_local!`](crate::thread_local).
 pub struct LocalKey<T: 'static> {
     std: &'static std::thread::LocalKey<T>,
     init: fn() -> T,
+}
+
+/// Pair a native key with the same initializer for each model thread.
+/// Store the result in a distinct `static` per key. Its address identifies
+/// the slot in a model, while accesses outside a model use `std_key` directly.
+pub const fn thread_local_slot<T: 'static>(
+    std_key: &'static std::thread::LocalKey<T>,
+    init: fn() -> T,
+) -> LocalKey<T> {
+    LocalKey { std: std_key, init }
 }
 
 /// `std::thread::AccessError` (whose constructor is `std`'s own).
@@ -254,47 +307,63 @@ impl fmt::Display for AccessError {
 
 impl Error for AccessError {}
 
-enum Local<T> {
-    Outside,
-    Value(Rc<T>),
+enum Local<T, V> {
+    Outside(V),
+    Value(Rc<T>, Option<V>),
     Gone,
 }
 
 impl<T: 'static> LocalKey<T> {
-    #[doc(hidden)]
-    pub const fn __new(std: &'static std::thread::LocalKey<T>, init: fn() -> T) -> LocalKey<T> {
-        LocalKey { std, init }
-    }
-
     /// The running model thread's value, made on its first use.
-    fn local(&'static self) -> Local<T> {
+    fn local<V>(&'static self, input: V, init: impl FnOnce(V) -> T) -> Local<T, V> {
         let key = core::ptr::from_ref(self).addr();
         let found = rt::with(|rt| {
-            let th = &rt.threads[rt.current()];
+            let th = rt.thread(rt.current())?;
             if th.dropping_locals {
-                return None;
+                return Ok::<_, String>(None);
             }
-            Some(th.locals.iter().find(|(at, _)| *at == key).map(|(_, value)| Rc::clone(value)))
+            Ok(Some(th.locals.iter().find(|(at, _)| *at == key).map(|(_, value)| Rc::clone(value))))
         });
         match found {
-            None => Local::Outside,
-            Some(None) => Local::Gone,
-            Some(Some(Some(value))) => Local::Value(
-                value
-                    .downcast::<T>()
-                    .unwrap_or_else(|_| unreachable!("a key's values have its type")),
-            ),
-            Some(Some(None)) => {
+            None => Local::Outside(input),
+            Some(Err(error)) => rt::stop(error),
+            Some(Ok(None)) => Local::Gone,
+            Some(Ok(Some(Some(value)))) => match value.downcast::<T>() {
+                Ok(value) => Local::Value(value, Some(input)),
+                Err(_) => rt::stop(String::from("blaze-check: wrong type for thread local")),
+            },
+            Some(Ok(Some(None))) => {
                 // alloc: a thread's `thread_local!` value, once per thread and key, as std's
-                let value = Rc::new((self.init)());
+                let value = Rc::new(init(input));
                 // dyn: see `rt::Thread::locals`.
-                let shared: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
-                rt::with(|rt| {
+                let shared: Rc<dyn Any> = value.clone();
+                match rt::with(|rt| {
                     let thread = rt.current();
-                    rt.threads[thread].locals.push((key, shared));
-                });
-                Local::Value(value)
+                    rt.thread_mut(thread)?.locals.push((key, shared));
+                    Ok::<(), String>(())
+                }) {
+                    Some(Ok(())) => Local::Value(value, None),
+                    Some(Err(error)) => rt::stop(error),
+                    None => Local::Gone,
+                }
             }
+        }
+    }
+
+    // A first set supplies the initial cell itself. Running the declared initializer
+    // here could introduce synchronization (or a panic) absent from std.
+    fn set_cell<V>(
+        &'static self,
+        value: V,
+        outside: impl FnOnce(&'static std::thread::LocalKey<T>, V),
+        new: impl FnOnce(V) -> T,
+        update: impl FnOnce(&T, V),
+    ) {
+        match self.local(value, new) {
+            Local::Value(cell, Some(value)) => update(&*cell, value),
+            Local::Value(_, None) => {}
+            Local::Gone => crate::fail("cannot set a destroyed thread local"),
+            Local::Outside(value) => outside(self.std, value),
         }
     }
 
@@ -304,7 +373,7 @@ impl<T: 'static> LocalKey<T> {
     {
         match self.try_with(f) {
             Ok(out) => out,
-            Err(_) => panic!(
+            Err(AccessError) => crate::fail(
                 "cannot access a Thread Local Storage value during or after destruction: \
                  AccessError"
             ),
@@ -315,9 +384,9 @@ impl<T: 'static> LocalKey<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        match self.local() {
-            Local::Outside => self.std.try_with(f).map_err(|_| AccessError),
-            Local::Value(value) => Ok(f(&*value)),
+        match self.local((), |()| (self.init)()) {
+            Local::Outside(()) => self.std.try_with(f).map_err(|_| AccessError),
+            Local::Value(value, _) => Ok(f(&*value)),
             Local::Gone => Err(AccessError),
         }
     }
@@ -325,7 +394,7 @@ impl<T: 'static> LocalKey<T> {
 
 impl<T: 'static> LocalKey<Cell<T>> {
     pub fn set(&'static self, value: T) {
-        self.with(|cell| cell.set(value));
+        self.set_cell(value, |key, value| key.set(value), Cell::new, Cell::set);
     }
 
     pub fn get(&'static self) -> T
@@ -363,7 +432,9 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 
     pub fn set(&'static self, value: T) {
-        self.with(|cell| *cell.borrow_mut() = value);
+        self.set_cell(value, |key, value| key.set(value), RefCell::new, |cell, value| {
+            *cell.borrow_mut() = value;
+        });
     }
 
     pub fn take(&'static self) -> T
@@ -390,33 +461,19 @@ impl<T: 'static> fmt::Debug for LocalKey<T> {
 #[macro_export]
 macro_rules! thread_local {
     () => {};
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* }; $($rest:tt)*) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, { $($init)* });
-        $crate::thread_local!($($rest)*);
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* } $(; $($rest:tt)*)?) => {
+        $crate::thread_local!($(#[$attr])* $vis static $name: $t = { $($init)* });
+        $($crate::thread_local!($($rest)*);)?
     };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* }) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, { $($init)* });
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, $init);
-        $crate::thread_local!($($rest)*);
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, $init);
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __thread_local_inner {
-    ($(#[$attr:meta])* $vis:vis $name:ident, $t:ty, $init:expr) => {
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr $(; $($rest:tt)*)?) => {
         $(#[$attr])*
         $vis static $name: $crate::thread::LocalKey<$t> = {
             ::std::thread_local!(static STD: $t = $init);
             fn init() -> $t {
                 $init
             }
-            $crate::thread::LocalKey::__new(&STD, init)
+            $crate::thread_local_slot(&STD, init)
         };
+        $($crate::thread_local!($($rest)*);)?
     };
 }

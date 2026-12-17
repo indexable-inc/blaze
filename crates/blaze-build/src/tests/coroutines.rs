@@ -3,9 +3,10 @@
 //! laid out from the seam's two answers. The emit points' tests (an async fn polled to its
 //! value, an await pending twice, drop while suspended, nested) come with the emit points.
 
+use crate::tests::fixture_ok;
 use core::cell::Cell;
-use std::alloc::Global;
-use std::format;
+use alloc::alloc::Global;
+use alloc::format;
 use std::println;
 
 use blaze_lir::Ty;
@@ -30,10 +31,10 @@ struct World {
 impl World {
     fn new() -> World {
         let mut types = PortableTys::new_in(Alloc::global());
-        let wide = types.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let byte = types.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let fields = types.intern_list(&[wide, byte]).unwrap();
-        let env = types.intern(PNode::Tuple(fields)).unwrap();
+        let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let byte = fixture_ok(types.intern(PNode::Uint(UintTy::U8)), "intern type");
+        let fields = fixture_ok(types.intern_list(&[wide, byte]), "intern type list");
+        let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
         World { types, env, output: wide, state: Cell::new(None) }
     }
 }
@@ -69,8 +70,8 @@ impl LayoutFacts for World {
 
 /// The ground type of the world's coroutine in `ground`.
 fn coroutine_ty(ground: &mut PortableTys<'_>) -> PTy {
-    let none = ground.intern_list(&[]).unwrap();
-    coroutine_identity(ground, OWNER, 0, none).unwrap()
+    let none = fixture_ok(ground.intern_list(&[]), "intern type list");
+    fixture_ok(coroutine_identity(ground, OWNER, 0, none), "coroutine identity")
 }
 
 /// A coroutine's state is its upvars, then what the pass keeps, then the tag
@@ -135,20 +136,22 @@ fn a_coroutine_is_named_by_owner_ordinal_and_arguments() {
     let world = World::new();
     let mut from = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut from);
-    let none = from.intern_list(&[]).unwrap();
-    let output = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let none = fixture_ok(from.intern_list(&[]), "intern type list");
+    let output = fixture_ok(from.intern(PNode::Uint(UintTy::U64)), "intern type");
     assert_eq!(coroutine_of(from.view(), t), Some(CoroutineOf { owner: OWNER, owner_args: none, ordinal: 0 }));
-    let second = coroutine_identity(&mut from, OWNER, 1, none).unwrap();
+    let second = fixture_ok(coroutine_identity(&mut from, OWNER, 1, none), "coroutine identity");
     assert_ne!(t, second, "two async blocks of one body share a type");
 
     let mut out = PortableTys::new_in(Alloc::global());
     let copied = crate::ground(from.view(), t, &[], &mut out, Alloc::global(), &world).unwrap_or_else(|error| panic!("the identity form was refused: {error}"));
-    let read = coroutine_of(out.view(), copied).expect("the copy is not a coroutine");
+    let Some(read) = coroutine_of(out.view(), copied) else {
+        panic!("the copy is not a coroutine");
+    };
     assert_eq!((read.owner, read.ordinal), (OWNER, 0));
 
     // The control: `Future(expression 7, u64, ())`, as the checker writes it.
-    let interior = from.intern(PNode::Tuple(none)).unwrap();
-    let raw = from.intern(PNode::Future(ExprId(7), output, interior)).unwrap();
+    let interior = fixture_ok(from.intern(PNode::Tuple(none)), "intern type");
+    let raw = fixture_ok(from.intern(PNode::Future(ExprId(7), output, interior)), "intern type");
     assert_eq!(coroutine_of(from.view(), raw), None);
     let refused = match crate::ground(from.view(), raw, &[], &mut out, Alloc::global(), &world) {
         Ok(_) => panic!("a future named by its expression entered a ground table"),
@@ -167,32 +170,37 @@ fn ground_own_rewrites_nested_future_to_coroutine_identity() {
     let alloc = heap.alloc();
     let world = World::new();
     let mut from = PortableTys::new_in(alloc);
-    let none = from.intern_list(&[]).unwrap();
-    let output = from.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let interior = from.intern(PNode::Tuple(none)).unwrap();
-    let raw = from.intern(PNode::Future(ExprId(0), output, interior)).unwrap();
-    let pair = from.intern_list(&[output, raw]).unwrap();
-    let wrapped = from.intern(PNode::Tuple(pair)).unwrap();
+    let none = fixture_ok(from.intern_list(&[]), "intern type list");
+    let output = fixture_ok(from.intern(PNode::Uint(UintTy::U64)), "intern type");
+    let interior = fixture_ok(from.intern(PNode::Tuple(none)), "intern type");
+    let raw = fixture_ok(from.intern(PNode::Future(ExprId(0), output, interior)), "intern type");
+    let pair = fixture_ok(from.intern_list(&[output, raw]), "intern type list");
+    let wrapped = fixture_ok(from.intern(PNode::Tuple(pair)), "intern type");
 
     let mut out = PortableTys::new_in(alloc);
-    let err = crate::ground(from.view(), wrapped, &[], &mut out, alloc, &world)
-        .expect_err("`ground` without an owning body must refuse a nested PNode::Future");
+    let err = match crate::ground(from.view(), wrapped, &[], &mut out, alloc, &world) {
+        Err(err) => err,
+        Ok(ty) => panic!("{}: got Ok({ty:?})", "`ground` without an owning body must refuse a nested PNode::Future"),
+    };
     assert!(format!("{err}").contains("named by its expression"), "{err}");
 
     let mut b = blaze_typeck::fixture::Bb::new();
     let ab = b.async_block(ExprId(0), blaze_typeck::Capture::Move);
     assert_eq!(ab, ExprId(0));
     let view = b.view(OWNER, ab);
-    let grounded = crate::ground_own(from.view(), wrapped, &[], &view, &mut out, alloc, &world)
-        .expect("`ground_own` must rewrite nested PNode::Future to PNode::Coroutine");
-    let PNode::Tuple(gl) = out.view().node(grounded).unwrap() else {
+    let grounded = fixture_ok(
+        crate::ground_own(from.view(), wrapped, &[], &view, &mut out, alloc, &world),
+        "`ground_own` must rewrite nested PNode::Future to PNode::Coroutine",
+    );
+    let PNode::Tuple(gl) = fixture_ok(out.view().node(grounded), "read type") else {
         panic!("expected grounded tuple");
     };
-    let &[g0, g1] = out.view().list(gl).unwrap() else {
+    let &[g0, g1] = fixture_ok(out.view().list(gl), "read type list") else {
         panic!("expected 2-tuple");
     };
-    assert_eq!(out.view().node(g0).unwrap(), PNode::Uint(UintTy::U64));
-    assert_eq!(coroutine_of(out.view(), g1), Some(CoroutineOf { owner: OWNER, owner_args: out.intern_list(&[]).unwrap(), ordinal: 0 }));
+    assert_eq!(fixture_ok(out.view().node(g0), "read type"), PNode::Uint(UintTy::U64));
+    let owner_args = fixture_ok(out.intern_list(&[]), "intern type list");
+    assert_eq!(coroutine_of(out.view(), g1), Some(CoroutineOf { owner: OWNER, owner_args, ordinal: 0 }));
 }
 
 /// The key of `enum Option<T> { None, Some(T) }` in [`NicheWorld`].
@@ -216,25 +224,27 @@ struct NicheWorld {
 impl NicheWorld {
     fn new(answer_niche: bool) -> NicheWorld {
         let mut types = PortableTys::new_in(Alloc::global());
-        let wide = types.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let fields = types.intern_list(&[wide]).unwrap();
-        let env = types.intern(PNode::Tuple(fields)).unwrap();
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global), suspend_point_ids: std::vec::Vec::new_in(Global) };
+        let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let fields = fixture_ok(types.intern_list(&[wide]), "intern type list");
+        let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
+        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: alloc::vec::Vec::new_in(Global), suspend_point_ids: alloc::vec::Vec::new_in(Global) };
         let state = StateShape::of(&layout);
         let niche = answer_niche.then(|| crate::niche_of(&layout));
         let mut option_types = PortableTys::new_in(Alloc::global());
-        let param = option_types.intern(PNode::Param(0)).unwrap();
+        let param = fixture_ok(option_types.intern(PNode::Param(0)), "intern type");
         let option_fields = [blaze_typeck::Field { name: blaze_typeck::Name(0), ty: param }];
         let none = blaze_typeck::Variant {
             key: ItemKey(OPTION.0 * 64),
             name: blaze_typeck::Name(0),
             ctor: blaze_typeck::CtorKind::Tuple,
+            is_cold: false,
             fields: blaze_typeck::List { start: 0, len: 0 },
         };
         let some = blaze_typeck::Variant {
             key: ItemKey(OPTION.0 * 64 + 1),
             name: blaze_typeck::Name(1),
             ctor: blaze_typeck::CtorKind::Tuple,
+            is_cold: false,
             fields: blaze_typeck::List { start: 0, len: 1 },
         };
         NicheWorld { types, env, output: wide, state, niche, option_types, option_variants: [none, some], option_fields }
@@ -302,14 +312,16 @@ fn option_of_a_future_takes_the_tag_niche() {
     let world = NicheWorld::new(true);
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
-    let arg = ground.intern_list(&[t]).unwrap();
-    let option = ground.intern(PNode::Adt(OPTION, arg)).unwrap();
+    let arg = fixture_ok(ground.intern_list(&[t]), "intern type list");
+    let option = fixture_ok(ground.intern(PNode::Adt(OPTION, arg)), "intern type");
     let mut ls = Layouts::new_in(Global);
 
     let id = ls.of(t, &mut LayoutCx { ground: &mut ground, facts: &world, scratch: Alloc::global() }).unwrap_or_else(|error| panic!("the future was refused: {error}"));
     let future = *ls.get(id);
     assert_eq!((future.size, future.align), (16, 3));
-    let niche = future.niche.expect("a future's state must offer its tag's invalid values as a niche");
+    let Some(niche) = future.niche else {
+        panic!("a future's state must offer its tag's invalid values as a niche");
+    };
     assert_eq!(niche.offset, 8, "the niche is not the tag's");
     assert_eq!(niche.scalar.prim, Prim::Int { bytes: 1, signed: false });
     assert_eq!(niche.scalar.valid, WrappingRange { start: 0, end: 3 }, "one point: tags 0..=3 are valid");
@@ -328,8 +340,8 @@ fn option_of_a_future_takes_the_tag_niche() {
     let plain = NicheWorld::new(false);
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
-    let arg = ground.intern_list(&[t]).unwrap();
-    let option = ground.intern(PNode::Adt(OPTION, arg)).unwrap();
+    let arg = fixture_ok(ground.intern_list(&[t]), "intern type list");
+    let option = fixture_ok(ground.intern(PNode::Adt(OPTION, arg)), "intern type");
     let mut ls = Layouts::new_in(Global);
     let id = ls.of(option, &mut LayoutCx { ground: &mut ground, facts: &plain, scratch: Alloc::global() }).unwrap_or_else(|error| panic!("Option<future> was refused: {error}"));
     let unanswered = ls.get(id).size;

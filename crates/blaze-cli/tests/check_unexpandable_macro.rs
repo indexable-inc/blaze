@@ -65,6 +65,7 @@ fn check(base: &Path, name: &str, main: &str) -> (Option<i32>, String) {
         .arg("check")
         .current_dir(&dir)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", &dir)
         .stdin(Stdio::null())

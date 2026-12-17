@@ -7,7 +7,7 @@
 //!
 //! The names are not called Levenshtein's: a swap of neighbours costs 1 here, 2 under Levenshtein.
 //!
-//! Cost: the common prefix and suffix are cut off first (free); then `O(len(a) * len(b))` steps
+//! Cost: after trimming common ends, each row visits at most `min(len(b), 2 * limit + 1)` cells
 //! over three rows of `len(shorter) + 1` counts, in the allocator the caller hands, plus the code
 //! points of both names when either is not ASCII (or, for cargo's, has an upper-case letter). A
 //! refused allocation is the caller's [`AllocFailure`], never a guess.
@@ -15,17 +15,15 @@
 use core::alloc::Allocator;
 use core::cmp;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, cap::BrandedVec};
 
 /// rustc's distance between `a` and `b` in code points, `None` when it is over `limit` (which
 /// also ends the work early when the lengths alone differ by more). See the module for the cost.
 pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
     if a.is_ascii() && b.is_ascii() {
-        return distance_in(a.as_bytes(), b.as_bytes(), limit, alloc);
+        return BrandedAlloc::scope(alloc, |cx| distance_in(a.as_bytes(), b.as_bytes(), limit, cx));
     }
-    let a = chars_in(a, Lower::AsWritten, alloc.clone())?;
-    let b = chars_in(b, Lower::AsWritten, alloc.clone())?;
-    distance_in(&a, &b, limit, alloc)
+    distance_chars_in(a, b, limit, Lower::AsWritten, alloc)
 }
 
 /// cargo's distance (`src/util/edit_distance.rs` of cargo 1.99.0): [`osa_distance_in`] of `a` and
@@ -33,67 +31,65 @@ pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, all
 /// a limit of 3 and keeps the first of the nearest.
 ///
 /// Lowercasing is core's `char::to_lowercase` plus std's one context rule, a capital sigma at the
-/// end of a word as `ς`. std decides "end of a word" by Unicode's Cased and Case_Ignorable
-/// properties, which core does not expose; here a cased letter is one core calls lower- or
-/// upper-case, and a case-ignorable one is the ASCII five (`'` `.` `:` `^` `` ` ``) or a combining
-/// mark of U+0300..U+036F. So the one divergence from cargo is a capital sigma next to a titlecase
-/// letter or another case-ignorable character, which no crate or feature name has been seen to
-/// hold.
+/// end of a word as `ς`. Use core's Cased and Case_Ignorable properties for that context.
 pub fn cargo_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
     let plain = |text: &str| text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase());
     if plain(a) && plain(b) {
-        return distance_in(a.as_bytes(), b.as_bytes(), limit, alloc);
+        return BrandedAlloc::scope(alloc, |cx| distance_in(a.as_bytes(), b.as_bytes(), limit, cx));
     }
-    let a = chars_in(a, Lower::Lowered, alloc.clone())?;
-    let b = chars_in(b, Lower::Lowered, alloc.clone())?;
-    distance_in(&a, &b, limit, alloc)
+    distance_chars_in(a, b, limit, Lower::Lowered, alloc)
 }
 
-/// Whether [`chars_in`] lowercases.
+/// Whether [`distance_chars_in`] lowercases.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lower {
     AsWritten,
     Lowered,
 }
 
-/// `text`'s code points, lowercased as `str::to_lowercase` when asked, in `alloc`.
-fn chars_in<A: Allocator>(text: &str, lower: Lower, alloc: A) -> Result<Vec<char, A>, AllocFailure> {
-    let mut out = Vec::try_with_capacity_in(text.len(), alloc)?;
-    for (at, ch) in text.char_indices() {
-        if lower == Lower::AsWritten {
-            out.try_reserve(1)?;
-            out.push(ch);
-            continue;
-        }
-        if ch == 'Σ' {
-            out.try_reserve(1)?;
-            out.push(if word_final(text, at) { 'ς' } else { 'σ' });
-            continue;
-        }
-        for lowered in ch.to_lowercase() {
-            out.try_reserve(1)?;
-            out.push(lowered);
-        }
-    }
-    Ok(out)
+fn distance_chars_in<A: Allocator>(
+    a: &str, b: &str, limit: usize, lower: Lower, alloc: A,
+) -> Result<Option<usize>, AllocFailure> {
+    BrandedAlloc::scope(alloc, |cx| {
+        let chars = |text: &str| {
+            let buf = BrandedVec::try_with_capacity_in(cx, text.len())?;
+            let mut out = LinearGuard::new(buf, |v| v.free(cx));
+            for (at, ch) in text.char_indices() {
+                if lower == Lower::AsWritten {
+                    out.try_push(cx, ch).map_err(|e| e.why)?;
+                } else if ch == 'Σ' {
+                    let sigma = if word_final(text, at) { 'ς' } else { 'σ' };
+                    out.try_push(cx, sigma).map_err(|e| e.why)?;
+                } else {
+                    for lowered in ch.to_lowercase() {
+                        out.try_push(cx, lowered).map_err(|e| e.why)?;
+                    }
+                }
+            }
+            Ok::<_, AllocFailure>(out)
+        };
+        let a = chars(a)?;
+        let b = chars(b)?;
+        distance_in(a.as_slice(), b.as_slice(), limit, cx)
+    })
 }
 
-/// std's `map_uppercase_sigma` test, with the properties core lacks approximated (the doc of
-/// [`cargo_distance_in`]): a cased letter before `at` and none after the sigma, skipping
+/// std's `map_uppercase_sigma` test: a cased letter before `at` and none after the sigma, skipping
 /// case-ignorable characters on each side.
 fn word_final(text: &str, at: usize) -> bool {
     let after = at + 'Σ'.len_utf8();
     cased_first(text[..at].chars().rev()) && !cased_first(text[after..].chars())
 }
 
-fn cased_first(chars: impl Iterator<Item = char>) -> bool {
-    let ignorable = |ch: char| matches!(ch, '\'' | '.' | ':' | '^' | '`' | '\u{300}'..='\u{36f}');
-    chars.skip_while(|&ch| ignorable(ch)).next().is_some_and(|ch| ch.is_lowercase() || ch.is_uppercase())
+fn cased_first(mut chars: impl Iterator<Item = char>) -> bool {
+    matches!(chars.find(|ch| !ch.is_case_ignorable()), Some(ch) if ch.is_cased())
 }
 
 /// The distance over code units (bytes when both are ASCII, else `char`s): stdx's
 /// `edit_distance::distance`, three rows in one buffer.
-fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
+fn distance_in<T: PartialEq, A: Allocator>(
+    a: &[T], b: &[T], limit: usize, cx: &BrandedAlloc<'_, A>,
+) -> Result<Option<usize>, AllocFailure> {
     let (mut a, mut b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let min_dist = a.len() - b.len();
     if min_dist > limit {
@@ -122,17 +118,25 @@ fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc
         len: 0,
         additional: usize::MAX,
     })?;
-    let mut rows = Vec::try_with_capacity_in(cells, alloc)?;
-    for _ in 0..cells {
-        rows.push(usize::MAX);
-    }
+    let buf = BrandedVec::try_from_elem_in(cx, usize::MAX, cells)?;
+    let mut guard = LinearGuard::new(buf, |v| v.free(cx));
+    let rows = guard.as_mut_slice();
     let (mut prev_prev, mut prev, mut current) = (0, width, 2 * width);
     for (j, cell) in rows[prev..prev + width].iter_mut().enumerate() {
         *cell = j;
     }
+    // Every path through (i, j) costs at least |i - j|. A transposition
+    // moves diagonally by two, so its predecessor stays inside the band.
+    // Poison both edges on each rotation to prevent reading stale cells.
+    let outside = a.len() + 1;
     for i in 1..=a.len() {
-        rows[current] = i;
-        for j in 1..=b.len() {
+        let start = i.saturating_sub(limit).max(1);
+        let end = i.saturating_add(limit).min(b.len());
+        rows[current + start - 1] = if start == 1 { i } else { outside };
+        if end < b.len() {
+            rows[current + end + 1] = outside;
+        }
+        for j in start..=end {
             let substitution_cost = usize::from(a[i - 1] != b[j - 1]);
             let mut cell = cmp::min(rows[prev + j] + 1, cmp::min(rows[current + j - 1] + 1, rows[prev + j - 1] + substitution_cost));
             // `prev_prev` holds a real row whenever `i > 1`: row 0 after the first rotation.
@@ -149,7 +153,7 @@ fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc
 
 #[cfg(test)]
 mod tests {
-    use std::{string::String as StdString, vec::Vec as StdVec};
+    use alloc::{string::String as StdString, vec::Vec as StdVec};
 
     use blaze_own::Alloc;
     use blaze_sim::{Config, Tape};
@@ -161,11 +165,17 @@ mod tests {
     }
 
     fn osa(a: &str, b: &str, limit: usize) -> Option<usize> {
-        osa_distance_in(a, b, limit, heap()).ok().expect("the test heap grants")
+        let Ok(distance) = osa_distance_in(a, b, limit, heap()) else {
+            panic!("test heap allocation failed for OSA distance");
+        };
+        distance
     }
 
     fn cargo(a: &str, b: &str, limit: usize) -> Option<usize> {
-        cargo_distance_in(a, b, limit, heap()).ok().expect("the test heap grants")
+        let Ok(distance) = cargo_distance_in(a, b, limit, heap()) else {
+            panic!("test heap allocation failed for Cargo distance");
+        };
+        distance
     }
 
     /// rustc's `edit_distance` as `rustc_span` writes it, the oracle (stdx's tests' copy).
@@ -197,9 +207,9 @@ mod tests {
         if b.is_empty() {
             return Some(min_dist);
         }
-        let mut prev_prev = std::vec![usize::MAX; b.len() + 1];
+        let mut prev_prev = alloc::vec![usize::MAX; b.len() + 1];
         let mut prev: StdVec<usize> = (0..=b.len()).collect();
-        let mut current = std::vec![0; b.len() + 1];
+        let mut current = alloc::vec![0; b.len() + 1];
         for i in 1..=a.len() {
             current[0] = i;
             for j in 1..=b.len() {
@@ -236,6 +246,9 @@ mod tests {
         // A capital sigma at a word's end lowercases as std's does.
         assert_eq!(cargo("ΑΣ", "ας", 0), Some(0));
         assert_eq!(cargo("ΣΑ", "σα", 0), Some(0));
+        assert_eq!(cargo("ǅΣ", "ǆς", 0), Some(0));
+        assert_eq!(cargo("Α\u{200d}Σ", "α\u{200d}ς", 0), Some(0));
+        assert_eq!(cargo("ΑΣ\u{200d}Α", "ασ\u{200d}α", 0), Some(0));
     }
 
     /// A refused allocation is the caller's error, not a distance.

@@ -6,8 +6,8 @@
 //! safely during active query iteration without invalidating table slices, and flushes all queued
 //! operations deterministically in FIFO order when defer depth returns to `0`.
 
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{ABox, Alloc, Arena, Box as OwnBox, Bump, DropWith};
+use blaze_own::cap;
+use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
 use super::id::{ComponentId, Entity};
@@ -32,50 +32,85 @@ pub(crate) trait AnyDeferredPairSet<'a> {
 
 // The erased payload's vtable chooses the setter. A copy write can only be
 // constructed for T: Copy, and taking the value makes every write one-shot.
-macro_rules! deferred_write {
-    ($payload:ident, $boxed:ident, $op:ident, [$($bounds:tt)+], $setter:ident($($arg:ident),+)) => {
-        struct $payload<T>(Option<T>);
+struct DeferredWrite<T, const COPY: bool>(Option<T>);
 
-        impl<'a, T: $($bounds)+> $op<'a> for $payload<T> {
-            fn apply(
-                &mut self,
-                world: &mut World<'a>,
-                $($arg: Entity,)+
-            ) -> Result<(), EcsError>
-            using alloc: Alloc<'a> {
-                let Some(value) = self.0.take() else {
-                    return Ok(());
-                };
-                world.$setter($($arg,)+ value)
-            }
-        }
-
-        pub(crate) fn $boxed<'a, T: $($bounds)+>(
-            value: T,
-        ) -> Result<ABox<'a, dyn $op<'a> + 'a>, EcsError>
-        using alloc: Alloc<'a> {
-            let boxed: ABox<'a, $payload<T>> =
-                OwnBox::try_new_in($payload(Some(value)), alloc).map_err(|r| EcsError::Alloc(r.why))?;
-            let erased: ABox<'a, dyn $op<'a> + 'a> = boxed;
-            Ok(erased)
-        }
-    };
+impl<'a, T: 'static> AnyDeferredSet<'a> for DeferredWrite<T, false> {
+    fn apply(
+        &mut self,
+        world: &mut World<'a>,
+        entity: Entity,
+    ) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        let Some(value) = self.0.take() else {
+            return Ok(());
+        };
+        world.set_immediate(entity, value)
+    }
 }
 
-deferred_write!(TypedDeferredSet, box_deferred_set, AnyDeferredSet, ['static], set_immediate(entity));
-deferred_write!(
-    TypedDeferredSetCopy, box_deferred_set_copy, AnyDeferredSet, [Copy + 'static],
-    set_copy_immediate(entity)
-);
-deferred_write!(
-    TypedDeferredPairSet, box_deferred_pair_set, AnyDeferredPairSet, ['static],
-    set_pair_immediate(entity, target)
-);
+pub(crate) fn box_deferred_set<'a, T: 'static>(
+    value: T,
+) -> Result<OwnBox<dyn AnyDeferredSet<'a> + 'a, Alloc<'a>>, EcsError>
+using alloc: Alloc<'a> {
+    let boxed: OwnBox<DeferredWrite<T, false>, Alloc<'a>> =
+        OwnBox::try_new_in(DeferredWrite(Some(value)), alloc).map_err(|r| EcsError::Alloc(r.why))?;
+    let erased: OwnBox<dyn AnyDeferredSet<'a> + 'a, Alloc<'a>> = boxed;
+    Ok(erased)
+}
+
+impl<'a, T: Copy + 'static> AnyDeferredSet<'a> for DeferredWrite<T, true> {
+    fn apply(
+        &mut self,
+        world: &mut World<'a>,
+        entity: Entity,
+    ) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        let Some(value) = self.0.take() else {
+            return Ok(());
+        };
+        world.set_copy_immediate(entity, value)
+    }
+}
+
+pub(crate) fn box_deferred_set_copy<'a, T: Copy + 'static>(
+    value: T,
+) -> Result<OwnBox<dyn AnyDeferredSet<'a> + 'a, Alloc<'a>>, EcsError>
+using alloc: Alloc<'a> {
+    let boxed: OwnBox<DeferredWrite<T, true>, Alloc<'a>> =
+        OwnBox::try_new_in(DeferredWrite(Some(value)), alloc).map_err(|r| EcsError::Alloc(r.why))?;
+    let erased: OwnBox<dyn AnyDeferredSet<'a> + 'a, Alloc<'a>> = boxed;
+    Ok(erased)
+}
+
+impl<'a, T: 'static> AnyDeferredPairSet<'a> for DeferredWrite<T, false> {
+    fn apply(
+        &mut self,
+        world: &mut World<'a>,
+        entity: Entity,
+        target: Entity,
+    ) -> Result<(), EcsError>
+    using alloc: Alloc<'a> {
+        let Some(value) = self.0.take() else {
+            return Ok(());
+        };
+        world.set_pair_immediate(entity, target, value)
+    }
+}
+
+pub(crate) fn box_deferred_pair_set<'a, T: 'static>(
+    value: T,
+) -> Result<OwnBox<dyn AnyDeferredPairSet<'a> + 'a, Alloc<'a>>, EcsError>
+using alloc: Alloc<'a> {
+    let boxed: OwnBox<DeferredWrite<T, false>, Alloc<'a>> =
+        OwnBox::try_new_in(DeferredWrite(Some(value)), alloc).map_err(|r| EcsError::Alloc(r.why))?;
+    let erased: OwnBox<dyn AnyDeferredPairSet<'a> + 'a, Alloc<'a>> = boxed;
+    Ok(erased)
+}
 
 /// One queued structural command executed when defer depth returns to `0`.
 pub(crate) enum DeferredOp<'a> {
-    SetComponent { entity: Entity, payload: ABox<'a, dyn AnyDeferredSet<'a> + 'a> },
-    SetPairData { entity: Entity, target: Entity, payload: ABox<'a, dyn AnyDeferredPairSet<'a> + 'a> },
+    SetComponent { entity: Entity, payload: OwnBox<dyn AnyDeferredSet<'a> + 'a, Alloc<'a>> },
+    SetPairData { entity: Entity, target: Entity, payload: OwnBox<dyn AnyDeferredPairSet<'a> + 'a, Alloc<'a>> },
     RemoveComponent { entity: Entity, cid: ComponentId },
     AddTag { entity: Entity, tag: Entity },
     RemoveTag { entity: Entity, tag: Entity },
@@ -91,13 +126,13 @@ pub(crate) enum DeferredOp<'a> {
 #[blaze::linear]
 pub(crate) struct DeferQueue<'a> {
     pub(crate) depth: u32,
-    pub(crate) ops: CapVec<DeferredOp<'a>>,
+    pub(crate) ops: cap::Vec<DeferredOp<'a>>,
 }
 
 impl<'a> DeferQueue<'a> {
     #[inline]
     pub(crate) const fn new() -> Self {
-        Self { depth: 0, ops: CapVec::new() }
+        Self { depth: 0, ops: cap::Vec::new() }
     }
 
     #[inline]
@@ -112,7 +147,14 @@ impl<'a> DeferQueue<'a> {
     }
 }
 
-drop_fields!(['a] DeferQueue<'a> { ops });
+impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for DeferQueue<'a> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: C) {
+        let Self { ops, .. } = self;
+        cx.buffer(ops);
+    }
+}
 
 /// Linear RAII proof token returned by [`World::defer_guard`], enforcing that every opened
 /// deferred block is paired with an explicit [`DeferGuard::end`] flush.

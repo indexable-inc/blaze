@@ -61,7 +61,8 @@ impl Frame {
     /// `frame_headroom`).
     #[must_use]
     pub fn headroom(&self) -> f32 {
-        if self.textfx[0].is_finite() { self.textfx[0].max(1.0) } else { 1.0 }
+        let [headroom, _] = self.textfx;
+        if headroom.is_finite() { headroom.max(1.0) } else { 1.0 }
     }
 }
 
@@ -104,8 +105,9 @@ pub fn tone_map(x: f32, peak: f32, headroom: f32) -> f32 {
 /// A colour in linear light tone-mapped by its brightest channel, so its hue and saturation hold as it rolls off.
 #[must_use]
 pub fn tone_map_rgb(rgb: [f32; 3], peak: f32, headroom: f32) -> [f32; 3] {
-    let m = rgb[0].max(rgb[1]).max(rgb[2]);
-    if !(m > 0.0) {
+    let [r, g, b] = rgb;
+    let m = r.max(g).max(b);
+    if !(m > 0.0) || !rgb.iter().all(|c| c.is_finite()) {
         return [0.0; 3];
     }
     let k = tone_map(m, peak, headroom) / m;
@@ -153,7 +155,8 @@ pub fn hlg_scene(e: f32) -> f32 {
 #[must_use]
 pub fn hlg_linear(rgb: [f32; 3]) -> [f32; 3] {
     let s = rgb.map(hlg_scene);
-    let y = 0.2627 * s[0] + 0.6780 * s[1] + 0.0593 * s[2];
+    let [r, g, b] = s;
+    let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
     let gain = HLG_PEAK_NITS * y.max(0.0).powf(0.2) / WHITE_NITS;
     s.map(|c| c * gain)
 }
@@ -162,10 +165,11 @@ pub fn hlg_linear(rgb: [f32; 3]) -> [f32; 3] {
 /// target keeps.
 #[must_use]
 pub fn bt2020_to_709(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c;
     [
-        1.660_491 * c[0] - 0.587_641_1 * c[1] - 0.072_849_9 * c[2],
-        -0.124_550_5 * c[0] + 1.132_9 * c[1] - 0.008_349_4 * c[2],
-        -0.018_150_8 * c[0] - 0.100_578_9 * c[1] + 1.118_729_7 * c[2],
+        1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b,
+        -0.124_550_5 * r + 1.132_9 * g - 0.008_349_4 * b,
+        -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b,
     ]
 }
 

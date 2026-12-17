@@ -17,7 +17,7 @@
 //!
 //! A child of main.rs's tests, beside engine_check_tests.rs, whose helpers it uses.
 
-use super::*;
+use super::{Io, Limits, SimWorld, Status, lang_shelf, stdout, write};
 use super::engine_answer_rows_tests::{Asked, ask, universe, with_store};
 use super::engine_check_tests::{engine_opts, error_lines, opts};
 

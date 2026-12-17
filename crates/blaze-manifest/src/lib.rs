@@ -26,7 +26,12 @@
 //! before it holds them).
 
 #![feature(allocator_api)]
+// The lock reader regression walks the host workspace in test builds.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate alloc;
 
 pub mod layout;
 pub mod lock;
@@ -38,3 +43,6 @@ pub mod names;
 pub mod native;
 // cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.
 pub mod rustflags;
+
+// Limit speculative reservations from external lengths. Grow with actual entries after that.
+const MAX_INITIAL_CAPACITY: usize = 1024;

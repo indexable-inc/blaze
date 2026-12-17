@@ -18,8 +18,6 @@ pub(crate) struct Indent {
     pub(crate) alignment: usize,
 }
 
-// INDENT_BUFFER.len() = 81
-const INDENT_BUFFER_LEN: usize = 80;
 const INDENT_BUFFER: &str =
     "\n                                                                                ";
 
@@ -33,9 +31,8 @@ impl Indent {
 
     pub(crate) fn from_width(config: &Config, width: usize) -> Indent {
         if config.hard_tabs() {
-            let tab_num = width / config.tab_spaces();
-            let alignment = width % config.tab_spaces();
-            Indent::new(config.tab_spaces() * tab_num, alignment)
+            let alignment = width % config.tab_spaces().max(1);
+            Indent::new(width - alignment, alignment)
         } else {
             Indent::new(width, 0)
         }
@@ -53,7 +50,7 @@ impl Indent {
     }
 
     pub(crate) fn block_indent(mut self, config: &Config) -> Indent {
-        self.block_indent += config.tab_spaces();
+        self.block_indent = self.block_indent.saturating_add(config.tab_spaces());
         self
     }
 
@@ -67,7 +64,7 @@ impl Indent {
     }
 
     pub(crate) fn width(&self) -> usize {
-        self.block_indent + self.alignment
+        self.block_indent.saturating_add(self.alignment)
     }
 
     pub(crate) fn to_string(&self, config: &Config) -> Cow<'static, str> {
@@ -80,26 +77,29 @@ impl Indent {
 
     fn to_string_inner(&self, config: &Config, offset: usize) -> Cow<'static, str> {
         let (num_tabs, num_spaces) = if config.hard_tabs() {
-            (self.block_indent / config.tab_spaces(), self.alignment)
+            (self.block_indent / config.tab_spaces().max(1), self.alignment)
         } else {
             (0, self.width())
         };
-        let num_chars = num_tabs + num_spaces;
-        if num_tabs == 0 && num_chars + offset <= INDENT_BUFFER_LEN {
-            Cow::from(&INDENT_BUFFER[offset..=num_chars])
-        } else {
-            let mut indent = String::with_capacity(num_chars + if offset == 0 { 1 } else { 0 });
-            if offset == 0 {
-                indent.push('\n');
+        if num_tabs == 0 {
+            if let Some(indent) = INDENT_BUFFER.get(offset..=num_spaces) {
+                return Cow::Borrowed(indent);
             }
-            for _ in 0..num_tabs {
-                indent.push('\t');
-            }
-            for _ in 0..num_spaces {
-                indent.push(' ');
-            }
-            Cow::from(indent)
         }
+        let prefix = if offset == 0 { "\n" } else { "" };
+        let len = num_tabs.saturating_add(num_spaces).saturating_add(prefix.len());
+        let mut indent = String::new();
+        if indent.try_reserve_exact(len).is_err() {
+            return Cow::Borrowed(prefix);
+        }
+        indent.push_str(prefix);
+        for _ in 0..num_tabs {
+            indent.push('\t');
+        }
+        for _ in 0..num_spaces {
+            indent.push(' ');
+        }
+        Cow::Owned(indent)
     }
 }
 
@@ -108,8 +108,8 @@ impl Add for Indent {
 
     fn add(self, rhs: Indent) -> Indent {
         Indent {
-            block_indent: self.block_indent + rhs.block_indent,
-            alignment: self.alignment + rhs.alignment,
+            block_indent: self.block_indent.saturating_add(rhs.block_indent),
+            alignment: self.alignment.saturating_add(rhs.alignment),
         }
     }
 }
@@ -119,8 +119,8 @@ impl Sub for Indent {
 
     fn sub(self, rhs: Indent) -> Indent {
         Indent::new(
-            self.block_indent - rhs.block_indent,
-            self.alignment - rhs.alignment,
+            self.block_indent.saturating_sub(rhs.block_indent),
+            self.alignment.saturating_sub(rhs.alignment),
         )
     }
 }
@@ -129,7 +129,7 @@ impl Add<usize> for Indent {
     type Output = Indent;
 
     fn add(self, rhs: usize) -> Indent {
-        Indent::new(self.block_indent, self.alignment + rhs)
+        Indent::new(self.block_indent, self.alignment.saturating_add(rhs))
     }
 }
 
@@ -137,7 +137,7 @@ impl Sub<usize> for Indent {
     type Output = Indent;
 
     fn sub(self, rhs: usize) -> Indent {
-        Indent::new(self.block_indent, self.alignment - rhs)
+        Indent::new(self.block_indent, self.alignment.saturating_sub(rhs))
     }
 }
 
@@ -194,7 +194,7 @@ impl Shape {
     }
 
     pub(crate) fn visual_indent(&self, delta: usize) -> Shape {
-        let alignment = self.offset + delta;
+        let alignment = self.offset.saturating_add(delta);
         Shape {
             width: self.width,
             indent: Indent::new(self.indent.block_indent, alignment),
@@ -206,14 +206,14 @@ impl Shape {
         if self.indent.alignment == 0 {
             Shape {
                 width: self.width,
-                indent: Indent::new(self.indent.block_indent + delta, 0),
+                indent: Indent::new(self.indent.block_indent.saturating_add(delta), 0),
                 offset: 0,
             }
         } else {
             Shape {
                 width: self.width,
                 indent: self.indent + delta,
-                offset: self.indent.alignment + delta,
+                offset: self.indent.alignment.saturating_add(delta),
             }
         }
     }
@@ -228,7 +228,7 @@ impl Shape {
 
     pub(crate) fn add_offset(&self, delta: usize) -> Shape {
         Shape {
-            offset: self.offset + delta,
+            offset: self.offset.saturating_add(delta),
             ..*self
         }
     }
@@ -272,10 +272,10 @@ impl Shape {
     }
 
     pub(crate) fn shrink_left_opt(&self, delta: usize) -> Option<Shape> {
-        self.width.checked_sub(delta).map(|width| Shape {
-            width,
+        Some(Shape {
+            width: self.width.checked_sub(delta)?,
             indent: self.indent + delta,
-            offset: self.offset + delta,
+            offset: self.offset.checked_add(delta)?,
         })
     }
 
@@ -293,13 +293,13 @@ impl Shape {
     }
 
     pub(crate) fn used_width(&self) -> usize {
-        self.indent.block_indent + self.offset
+        self.indent.block_indent.saturating_add(self.offset)
     }
 
     pub(crate) fn rhs_overhead(&self, config: &Config) -> usize {
         config
             .max_width()
-            .saturating_sub(self.used_width() + self.width)
+            .saturating_sub(self.used_width().saturating_add(self.width))
     }
 
     pub(crate) fn comment(&self, config: &Config) -> Shape {

@@ -11,6 +11,7 @@ use crate::{
     cx::{ExpandCx, HostError, Place, PlaceOf},
     error::{StreamError, Table},
     guarded::{Guarded, GuardedVec, guard},
+    limit::check_table,
     tokens::{Edition, Mark, Sink, Text, TokenHygiene, TokenStream, Transparency, lex, text_range},
 };
 
@@ -157,6 +158,15 @@ pub enum HoleOf {
 }
 
 impl HoleOf {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Self::Line => 0,
+            Self::Column => 1,
+            Self::File => 2,
+            Self::ModulePath => 3,
+        }
+    }
+
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Line),
@@ -258,11 +268,13 @@ impl<'a> Reads<'a> {
         subject: &str,
         answer: ReadAnswer,
     ) -> Result<(), StreamError> {
-        text_range(self.list.0.len(), 1, Table::Reads)?;
+        check_table::<Read>(self.list.0.len(), 1, Table::Reads)?;
+        check_table::<u8>(self.text.0.len(), subject.len(), Table::Reads)?;
         let range = text_range(self.text.0.len(), subject.len(), Table::Reads)?;
         with alloc = self.list.1 {
-            self.list.0.reserve(1);
-            self.text.0.extend_from_slice(subject.as_bytes());
+            let too_large = |_| StreamError::TooLarge { table: Table::Reads };
+            self.list.0.try_reserve(1).map_err(too_large)?;
+            self.text.0.try_extend_from_slice(subject.as_bytes()).map_err(too_large)?;
             self.list.0.push(Read { kind, subject: range, answer });
         }
         Ok(())
@@ -271,11 +283,12 @@ impl<'a> Reads<'a> {
     /// Appends `other`'s reads.
     pub fn extend(&mut self, other: &Reads<'_>) -> Result<(), StreamError> {
         // Validate and reserve both columns before publishing any rows.
-        text_range(self.list.0.len(), other.list.0.len(), Table::Reads)?;
-        text_range(self.text.0.len(), other.text.0.len(), Table::Reads)?;
+        check_table::<Read>(self.list.0.len(), other.list.0.len(), Table::Reads)?;
+        check_table::<u8>(self.text.0.len(), other.text.0.len(), Table::Reads)?;
         with alloc = self.list.1 {
-            self.list.0.reserve(other.list.0.len());
-            self.text.0.reserve(other.text.0.len());
+            let too_large = |_| StreamError::TooLarge { table: Table::Reads };
+            self.list.0.try_reserve(other.list.0.len()).map_err(too_large)?;
+            self.text.0.try_reserve(other.text.0.len()).map_err(too_large)?;
         }
         for read in other.list() {
             self.push(read.kind, other.subject(read), read.answer)?;
@@ -409,7 +422,7 @@ impl Reads<'_> {
 
 impl<'b> PartialEq<Reads<'b>> for Reads<'_> {
     fn eq(&self, other: &Reads<'b>) -> bool {
-        self.list() == other.list() && self.text.0[..] == other.text.0[..]
+        self.list() == other.list() && self.text.0.as_slice() == other.text.0.as_slice()
     }
 }
 
@@ -491,7 +504,8 @@ pub enum ProcLevel {
 }
 
 impl ProcLevel {
-    pub(crate) fn byte(self) -> u8 {
+    /// The diagnostic tag shared by expansion records and the proc-macro bridge.
+    pub fn byte(self) -> u8 {
         match self {
             ProcLevel::Error => 0,
             ProcLevel::Warning => 1,
@@ -500,7 +514,7 @@ impl ProcLevel {
         }
     }
 
-    pub(crate) fn from_byte(byte: u8) -> Option<ProcLevel> {
+    pub fn from_byte(byte: u8) -> Option<ProcLevel> {
         Some(match byte {
             0 => ProcLevel::Error,
             1 => ProcLevel::Warning,
@@ -547,6 +561,7 @@ impl<'a> Expansion<'a> {
     }
 
     pub(crate) fn note(&mut self, text: &str) -> Result<Text, StreamError> {
+        self.notes.try_reserve(text.len(), Table::Notes)?;
         let range = text_range(self.notes.len(), text.len(), Table::Notes)?;
         self.notes.extend_from_slice(text.as_bytes());
         Ok(range)
@@ -557,19 +572,18 @@ impl<'a> Expansion<'a> {
         struct To<'v, 'a>(&'v mut GuardedVec<'a, u8>);
         impl fmt::Write for To<'_, '_> {
             fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.0.try_reserve(text.len(), Table::Notes).map_err(|_| fmt::Error)?;
                 self.0.extend_from_slice(text.as_bytes());
                 Ok(())
             }
         }
         let start = self.notes.len();
         let mut to = To(&mut self.notes);
-        fmt::Write::write_fmt(&mut to, format_args!("{value}"))
-            .expect("writing to a buffer does not fail");
-        let too_large = StreamError::TooLarge { table: Table::Notes };
-        let at = u32::try_from(start).map_err(|_| too_large)?;
-        let len = u32::try_from(self.notes.len() - start).map_err(|_| too_large)?;
-        at.checked_add(len).ok_or(too_large)?;
-        Ok(Text { at, len })
+        if fmt::Write::write_fmt(&mut to, format_args!("{value}")).is_err() {
+            self.notes.truncate(start);
+            return Err(StreamError::TooLarge { table: Table::Notes });
+        }
+        text_range(start, self.notes.len() - start, Table::Notes)
     }
 
     /// A note's text.
@@ -578,8 +592,12 @@ impl<'a> Expansion<'a> {
     }
 
     /// What resolves the names of token `at`: `$crate`'s crate, def-site and local hygiene.
+    /// Outside the stream there is no mark, with the root edition E2015.
     pub fn hygiene(&self, at: usize) -> TokenHygiene {
-        self.tokens.hygiene(self.tokens.tokens()[at].ctx)
+        match self.tokens.tokens().get(at) {
+            Some(token) => self.tokens.hygiene(token.ctx),
+            None => TokenHygiene { mark: None, edition: Edition::E2015 },
+        }
     }
 
     /// The innermost non-transparent mark of token `at` ([`TokenStream::non_transparent_mark`]):
@@ -612,7 +630,7 @@ impl<'a> Expansion<'a> {
         out.put(&crate::tokens::index(self.holes.len()).to_be_bytes());
         for hole in self.holes.iter() {
             out.put(&hole.token.to_be_bytes());
-            out.put(&[hole.of as u8]);
+            out.put(&[hole.of.byte()]);
         }
         self.reads.encode(out);
         out.put(&crate::tokens::index(self.diagnostics.len()).to_be_bytes());
@@ -718,12 +736,12 @@ impl<'a> Expansion<'a> {
 impl<'b> PartialEq<Expansion<'b>> for Expansion<'_> {
     fn eq(&self, other: &Expansion<'b>) -> bool {
         self.tokens == other.tokens
-            && self.origins[..] == other.origins[..]
-            && self.nested[..] == other.nested[..]
-            && self.holes[..] == other.holes[..]
+            && self.origins.as_slice() == other.origins.as_slice()
+            && self.nested.as_slice() == other.nested.as_slice()
+            && self.holes.as_slice() == other.holes.as_slice()
             && self.reads == other.reads
-            && self.diagnostics[..] == other.diagnostics[..]
-            && self.notes[..] == other.notes[..]
+            && self.diagnostics.as_slice() == other.diagnostics.as_slice()
+            && self.notes.as_slice() == other.notes.as_slice()
             && self.arm == other.arm
     }
 }
@@ -738,7 +756,7 @@ pub enum Expanded<'a> {
     NeedsExpanded(GuardedVec<'a, NestedCall>),
 }
 
-// SAFETY: indices of the expansion's own streams and a closed enum.
+// SAFETY: indices in the call and definition streams or a closed transparency value.
 unsafe impl Portable for TokenOrigin {}
 // SAFETY: closed enums.
 unsafe impl Portable for NestedKind {}
@@ -754,16 +772,18 @@ unsafe impl Portable for Hole {}
 unsafe impl Portable for ReadKind {}
 // SAFETY: a content digest, a bool or a number.
 unsafe impl Portable for ReadAnswer {}
-// SAFETY: every field is `Portable`.
+// SAFETY: the closed kind and answer travel with the subject's range in Reads.
 unsafe impl Portable for Read {}
-// SAFETY: a list of `Read`s and UTF-8 bytes.
+// SAFETY: the ordered reads and their subject bytes travel together. The guards'
+// allocator handles and storage addresses are excluded from the encoding.
 unsafe impl Portable for Reads<'_> {}
 // SAFETY: a closed enum.
 unsafe impl Portable for IncludeFailure {}
 // SAFETY: counts, ranges of the expansion's notes and `TokenOrigin`s.
 unsafe impl Portable for Diagnostic {}
-// SAFETY: every field is `Portable`: a token stream, columns of the types above, UTF-8
-// bytes and an index. No span, interned symbol or arena pointer is in it.
+// SAFETY: the stream, reads, notes, rule index and ordered columns above are
+// encoded by value. Their ranges name the accompanying tables or source streams.
+// The guard pointers and allocation metadata have no part in the record.
 unsafe impl Portable for Expansion<'_> {}
 
 #[cfg(test)]
@@ -781,8 +801,8 @@ mod hold_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let held = |predicate: &str| {
             let mut reads = Reads::new_in(alloc);
-            reads.push(ReadKind::Cfg, predicate, ReadAnswer::Bool(true)).expect("fits");
-            reads.hold(&NoCx, Edition::E2021, alloc).expect("the host answers")
+            crate::ok(reads.push(ReadKind::Cfg, predicate, ReadAnswer::Bool(true)));
+            crate::ok(reads.hold(&NoCx, Edition::E2021, alloc))
         };
         assert_eq!(held("\"unterminated"), Held::Unreadable { read: 0 });
         assert_eq!(held("unix"), Held::Moved { read: 0 });

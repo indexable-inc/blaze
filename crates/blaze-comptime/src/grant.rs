@@ -173,6 +173,10 @@ pub enum GrantsError {
     NoOutput,
     /// A proc macro was given an output root: a macro writes nothing.
     MacroOutput,
+    /// The mount was constructed against a different table with more roots.
+    NoMountRoot { at: usize, root: blaze_roots::RootId },
+    /// The working directory must be absolute and canonical even with no mounts.
+    InvalidCwd,
 }
 
 /// A proc macro's grants (the derive's case: `roots` and `mounts` empty, the env its package's;
@@ -210,7 +214,7 @@ pub struct BuildScriptOpts<'g> {
 
 impl<'g> Grants<'g> {
     pub fn proc_macro(opts: ProcMacroOpts<'g>) -> Result<Grants<'g>, GrantsError> {
-        check_env(opts.env)?;
+        check_inputs(opts.env, opts.roots, opts.mounts)?;
         if opts.roots.output().is_some() {
             return Err(GrantsError::MacroOutput);
         }
@@ -232,7 +236,7 @@ impl<'g> Grants<'g> {
     }
 
     pub fn build_script(opts: BuildScriptOpts<'g>) -> Result<Grants<'g>, GrantsError> {
-        check_env(opts.env)?;
+        check_inputs(opts.env, opts.roots, opts.mounts)?;
         if opts.roots.output().is_none() {
             return Err(GrantsError::NoOutput);
         }
@@ -255,7 +259,10 @@ impl<'g> Grants<'g> {
 
     /// The grant of the variable `name`, if any (binary search: the table is sorted).
     pub fn env_of(&self, name: &[u8]) -> Option<EnvValue<'g>> {
-        self.env.binary_search_by(|grant| grant.name.cmp(name)).ok().map(|at| self.env[at].value)
+        match self.env.binary_search_by(|grant| grant.name.cmp(name)) {
+            Ok(at) => Some(self.env[at].value),
+            Err(_) => None,
+        }
     }
 
     pub fn is_macro(&self) -> bool {
@@ -263,7 +270,7 @@ impl<'g> Grants<'g> {
     }
 }
 
-fn check_env(env: &[EnvGrant<'_>]) -> Result<(), GrantsError> {
+fn check_inputs(env: &[EnvGrant<'_>], roots: Roots<'_>, mounts: Mounts<'_>) -> Result<(), GrantsError> {
     for (at, grant) in env.iter().enumerate() {
         if grant.name.is_empty() || grant.name.contains(&b'=') || grant.name.contains(&0) {
             return Err(GrantsError::EnvName { at });
@@ -275,5 +282,46 @@ fn check_env(env: &[EnvGrant<'_>]) -> Result<(), GrantsError> {
             return Err(GrantsError::EnvOrder { at });
         }
     }
+    for (at, mount) in mounts.mounts().iter().enumerate() {
+        if roots.get(mount.root).is_none() {
+            return Err(GrantsError::NoMountRoot { at, root: mount.root });
+        }
+    }
+    // Mounts::new checks cwd inside its loop, which an empty table skips.
+    if let ([], Some(cwd)) = (mounts.mounts(), mounts.cwd()) {
+        let relative = cwd.strip_prefix(b"/").ok_or(GrantsError::InvalidCwd)?;
+        blaze_roots::RelPath::from_bytes(relative, u32::MAX).map_err(|_| GrantsError::InvalidCwd)?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_roots::{Mount, Root, RootId, RootKind};
+
+    #[test]
+    fn grants_validate_mounts_against_the_actual_roots() {
+        let larger = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+        let roots = Roots::new(&[]).unwrap();
+        let mounts = Mounts::new(&[Mount { spelling: b"/out", root: RootId(0) }], None, &larger).unwrap();
+        let result = Grants::proc_macro(ProcMacroOpts {
+            key: CallKey([0; 32]), name: b"m", input: b"", attr: None, roots, mounts, env: &[], ..
+        });
+        assert_eq!(result, Err(GrantsError::NoMountRoot { at: 0, root: RootId(0) }));
+    }
+
+    #[test]
+    fn unmounted_working_directory_still_requires_a_canonical_spelling() {
+        let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+        for cwd in [&b"relative"[..], b"/.", b"//", b"/a/", b"/a/../b", b"/a\0", b"/\xff", b"/", b"/unmounted"] {
+            let mounts = Mounts::new(&[], Some(cwd), &roots).unwrap();
+            let result = Grants::build_script(BuildScriptOpts { key: CallKey([0; 32]), roots, mounts, env: &[], .. });
+            if cwd == b"/" || cwd == b"/unmounted" {
+                assert_eq!(result.unwrap().mounts.cwd(), Some(cwd));
+            } else {
+                assert_eq!(result, Err(GrantsError::InvalidCwd));
+            }
+        }
+    }
 }

@@ -111,12 +111,15 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("unwrap_binder", UNWRAP_BINDER_KW, None),
     ("wrap_binder", WRAP_BINDER_KW, None),
     ("yeet", YEET_KW, None),
-    // blaze_verify's specification clauses (docs/plan/design/contracts.md).
+    // blaze_verify's specification clauses and qualifiers (docs/plan/design/contracts.md).
     ("decreases", DECREASES_KW, None),
     ("ensures", ENSURES_KW, None),
     ("invariant", INVARIANT_KW, None),
     ("recommends", RECOMMENDS_KW, None),
     ("requires", REQUIRES_KW, None),
+    ("spec", SPEC_KW, None),
+    ("proof", PROOF_KW, None),
+    ("ghost", GHOST_KW, None),
     // `#![blaze::uniq]`'s unique reference (docs/plan/design/edition.md, change 10): a
     // keyword only where the grammar's gated rules say (`grammar/uniq.rs`).
     ("uniq", UNIQ_KW, None),
@@ -192,7 +195,7 @@ const WINDOW2_MASKS: [(u64, u64); 17] = {
 /// An identifier of 1 to 8 bytes as one little-endian word, zero above `bytes.len()`.
 #[inline(always)]
 const fn window_1_to_8(bytes: &[u8]) -> u64 {
-    if bytes.len() == 1 { bytes[0] as u64 } else { window(bytes) }
+    if bytes.len() == 1 { u64::from_le_bytes([bytes[0], 0, 0, 0, 0, 0, 0, 0]) } else { window(bytes) }
 }
 
 /// An identifier of 2 to 15 bytes as two little-endian words `(lo, hi)`, zero above its length.
@@ -212,20 +215,23 @@ const fn window2(bytes: &[u8]) -> (u64, u64) {
 /// [`window2`] of `text[start..start + len]` (`len` 2 to 15) with one 16-byte load when `text`
 /// has 16 bytes at `start`.
 #[inline(always)]
-fn window2_in(text: &[u8], start: usize, len: usize) -> (u64, u64) {
-    match text.get(start..).and_then(<[u8]>::first_chunk::<16>) {
+fn window2_in(text: &[u8], start: usize, len: usize) -> Option<(u64, u64)> {
+    let tail = text.get(start..)?;
+    match crate::byte_prefix::<16>(tail) {
         Some(sixteen) => {
-            let raw = u128::from_le_bytes(*sixteen);
+            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *sixteen;
+            let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+            let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
             let (mask_lo, mask_hi) = WINDOW2_MASKS[len];
-            ((raw as u64) & mask_lo, ((raw >> 64) as u64) & mask_hi)
+            Some((lo & mask_lo, hi & mask_hi))
         }
-        None => window2(&text[start..start + len]),
+        None => Some(window2(tail.get(..len)?)),
     }
 }
 
 #[inline(always)]
 const fn contextual_slot(lo: u64, hi: u64, len: usize, multiplier: u64) -> usize {
-    ((lo ^ hi.rotate_left(17) ^ len as u64).wrapping_mul(multiplier) >> 56) as usize
+    strict_slot(lo ^ hi.rotate_left(17), len, multiplier)
 }
 
 #[derive(Clone, Copy)]
@@ -289,12 +295,12 @@ const CONTEXTUAL_MULTIPLIER: u64 = {
 
 /// Each slot's entry in [`CONTEXTUAL_ENTRIES`]; an empty slot names the sentinel entry (`len == 0`).
 static CONTEXTUAL_SLOTS: [u8; 256] = {
-    let mut slots = [CONTEXTUAL.len() as u8; 256];
+    let mut slots = [CONTEXTUAL.len().to_le_bytes()[0]; 256];
     let mut i = 0;
     while i < CONTEXTUAL.len() {
         let bytes = CONTEXTUAL[i].0.as_bytes();
         let (lo, hi) = window2(bytes);
-        slots[contextual_slot(lo, hi, bytes.len(), CONTEXTUAL_MULTIPLIER)] = i as u8;
+        slots[contextual_slot(lo, hi, bytes.len(), CONTEXTUAL_MULTIPLIER)] = i.to_le_bytes()[0];
         i += 1;
     }
     slots
@@ -310,7 +316,7 @@ static CONTEXTUAL_ENTRIES: [ContextualEntry; CONTEXTUAL.len() + 1] = {
         entries[i] = ContextualEntry {
             lo,
             hi,
-            len: name.len() as u8,
+            len: name.len().to_le_bytes()[0],
             kind,
             last: contextual_last_edition(until),
         };
@@ -332,14 +338,14 @@ const fn window(bytes: &[u8]) -> u64 {
 
 #[inline(always)]
 const fn pair(bytes: &[u8], at: usize) -> u64 {
-    (bytes[at] as u64 | (bytes[at + 1] as u64) << 8) << (8 * at)
+    u64::from_le_bytes([bytes[at], bytes[at + 1], 0, 0, 0, 0, 0, 0]) << (8 * at)
 }
 
 /// [`window`] of `text[start..start + len]` (`len` 2 to 8) with one 8-byte load, when `text`
 /// has 8 bytes at `start`.
 #[inline(always)]
 fn window_in(text: &[u8], start: usize, len: usize) -> u64 {
-    match text.get(start..).and_then(<[u8]>::first_chunk::<8>) {
+    match text.get(start..).and_then(crate::byte_prefix::<8>) {
         Some(eight) => u64::from_le_bytes(*eight) & (u64::MAX >> (64 - 8 * len)),
         None => window(&text[start..start + len]),
     }
@@ -347,7 +353,10 @@ fn window_in(text: &[u8], start: usize, len: usize) -> u64 {
 
 #[inline(always)]
 const fn strict_slot(window: u64, len: usize, multiplier: u64) -> usize {
-    ((window ^ len as u64).wrapping_mul(multiplier) >> 56) as usize
+    // Each keyword occupies at most 16 bytes. The hash uses its high byte as the slot.
+    let length = u64::from_le_bytes([len.to_le_bytes()[0], 0, 0, 0, 0, 0, 0, 0]);
+    let slot = (window ^ length).wrapping_mul(multiplier).to_be_bytes()[0];
+    crate::wide(u32::from_le_bytes([slot, 0, 0, 0]))
 }
 
 #[derive(Clone, Copy)]
@@ -396,11 +405,11 @@ const STRICT_MULTIPLIER: u64 = {
 /// Each slot's entry in [`STRICT_ENTRIES`]; an empty slot names the last entry, whose length
 /// (0) no looked-up identifier has.
 static STRICT_SLOTS: [u8; 256] = {
-    let mut slots = [STRICT.len() as u8; 256];
+    let mut slots = [STRICT.len().to_le_bytes()[0]; 256];
     let mut i = 0;
     while i < STRICT.len() {
         let bytes = STRICT[i].0.as_bytes();
-        slots[strict_slot(window(bytes), bytes.len(), STRICT_MULTIPLIER)] = i as u8;
+        slots[strict_slot(window(bytes), bytes.len(), STRICT_MULTIPLIER)] = i.to_le_bytes()[0];
         i += 1;
     }
     slots
@@ -412,7 +421,7 @@ static STRICT_ENTRIES: [StrictEntry; STRICT.len() + 1] = {
     let mut i = 0;
     while i < STRICT.len() {
         let (name, kind, since) = STRICT[i];
-        let (window, len) = (window(name.as_bytes()), name.len() as u8);
+        let (window, len) = (window(name.as_bytes()), name.len().to_le_bytes()[0]);
         entries[i] = StrictEntry { window, len, kind, since };
         i += 1;
     }
@@ -443,7 +452,7 @@ pub(super) fn strict_in(
     len: usize,
     edition: Edition,
 ) -> Option<SyntaxKind> {
-    if len < STRICT_LENGTHS.0 || len > STRICT_LENGTHS.1 {
+    if len < STRICT_LENGTHS.0 || len > STRICT_LENGTHS.1 || len > text.len().saturating_sub(start) {
         return None;
     }
     strict_window(window_in(text, start, len), len, edition)
@@ -456,7 +465,7 @@ pub(super) fn strict_in(
 pub(crate) fn ident_window(text: &[u8], start: usize, len: usize) -> u64 {
     debug_assert!((1..=8).contains(&len));
     match len {
-        1 => text[start] as u64,
+        1 => u64::from(text[start]),
         _ => window_in(text, start, len),
     }
 }
@@ -475,14 +484,14 @@ pub(crate) fn strict_by_window(window: u64, len: usize, edition: Edition) -> Opt
 /// lexer gives an identifier.
 #[inline]
 pub(crate) fn is_strict_kind(kind: SyntaxKind) -> bool {
-    STRICT_KINDS.get(kind as u16 as usize).copied().unwrap_or(false)
+    STRICT_KINDS.get(kind.index()).copied().unwrap_or(false)
 }
 
-static STRICT_KINDS: [bool; SyntaxKind::__LAST as usize + 1] = {
-    let mut kinds = [false; SyntaxKind::__LAST as usize + 1];
+static STRICT_KINDS: [bool; SyntaxKind::__LAST.index() + 1] = {
+    let mut kinds = [false; SyntaxKind::__LAST.index() + 1];
     let mut i = 0;
     while i < STRICT.len() {
-        kinds[STRICT[i].1 as u16 as usize] = true;
+        kinds[STRICT[i].1.index()] = true;
         i += 1;
     }
     kinds
@@ -490,16 +499,16 @@ static STRICT_KINDS: [bool; SyntaxKind::__LAST as usize + 1] = {
 
 #[inline(always)]
 fn strict_window(window: u64, len: usize, edition: Edition) -> Option<SyntaxKind> {
-    let entry = STRICT_ENTRIES[STRICT_SLOTS[strict_slot(window, len, STRICT_MULTIPLIER)] as usize];
-    let found = entry.window == window && entry.len as usize == len && entry.since <= edition;
+    let entry = STRICT_ENTRIES[usize::from(STRICT_SLOTS[strict_slot(window, len, STRICT_MULTIPLIER)])];
+    let found = entry.window == window && usize::from(entry.len) == len && entry.since <= edition;
     found.then_some(entry.kind)
 }
 
 #[inline(always)]
 fn contextual_window(lo: u64, hi: u64, len: usize, edition: Edition) -> Option<SyntaxKind> {
     let entry = CONTEXTUAL_ENTRIES
-        [CONTEXTUAL_SLOTS[contextual_slot(lo, hi, len, CONTEXTUAL_MULTIPLIER)] as usize];
-    let found = entry.lo == lo && entry.hi == hi && entry.len as usize == len && edition <= entry.last;
+        [usize::from(CONTEXTUAL_SLOTS[contextual_slot(lo, hi, len, CONTEXTUAL_MULTIPLIER)])];
+    let found = entry.lo == lo && entry.hi == hi && usize::from(entry.len) == len && edition <= entry.last;
     found.then_some(entry.kind)
 }
 
@@ -527,7 +536,7 @@ pub(super) fn contextual_in(
     if len < CONTEXTUAL_LENGTHS.0 || len > CONTEXTUAL_LENGTHS.1 {
         return None;
     }
-    let (lo, hi) = window2_in(text, start, len);
+    let (lo, hi) = window2_in(text, start, len)?;
     contextual_window(lo, hi, len, edition)
 }
 
@@ -642,6 +651,9 @@ mod tests {
             "invariant" => INVARIANT_KW,
             "recommends" => RECOMMENDS_KW,
             "requires" => REQUIRES_KW,
+            "spec" => SPEC_KW,
+            "proof" => PROOF_KW,
+            "ghost" => GHOST_KW,
             "uniq" => UNIQ_KW,
             "inline" => INLINE_KW,
             "defer" => DEFER_KW,
@@ -759,6 +771,36 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn keyword_kinds_reach_full_and_outline_inputs() {
+        for edition in Edition::iter() {
+            for name in texts().chain(["reuse"]) {
+                let strict = strict_by_match(name, edition);
+                let contextual = contextual_by_match(name, edition);
+                if let Some(kind) = strict.or(contextual) {
+                    assert_eq!(kind.fixed_text(), Some(name));
+                    assert_eq!(kind.is_strict_keyword(edition), strict.is_some());
+                    assert_eq!(kind.is_contextual_keyword(edition), contextual.is_some());
+                    assert!(kind.is_keyword(edition));
+                }
+                let text = format!("{name} r#{name}");
+                for lexed in [
+                    crate::LexedStr::new(edition, &text),
+                    crate::LexedStr::new_outline(edition, &text),
+                ] {
+                    let input = lexed.to_input(edition);
+                    let tokens = input.tokens();
+                    assert_eq!(tokens.len(), 2, "{edition} {text}");
+                    assert_eq!(tokens.kind(0), strict.unwrap_or(IDENT), "{edition} {text}");
+                    let expected = if strict.is_some() { EOF } else { contextual.unwrap_or(IDENT) };
+                    assert_eq!(tokens.contextual_kind(0), expected, "{edition} {text}");
+                    assert_eq!(tokens.kind(1), IDENT, "{edition} {text}");
+                    assert_eq!(tokens.contextual_kind(1), IDENT, "{edition} {text}");
+                }
+            }
+        }
     }
 
     #[test]

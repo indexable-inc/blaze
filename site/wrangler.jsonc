@@ -5,7 +5,7 @@
   "compatibility_date": "2026-10-01",
   "workers_dev": false,
   "build": {
-    "command": "cd .. && blaze build --release --target wasm32-unknown-unknown -p blaze-site-wasm && cp target/wasm32-unknown-unknown/release/blaze_site_wasm.wasm site/static/blaze_site.wasm && blaze run --release -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm",
+    "command": "cd .. && blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm && blaze run -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm",
     "watch_dir": ["../crates/blaze-site-gen", "../crates/blaze-site-wasm", "static"]
   },
   "assets": {

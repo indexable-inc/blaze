@@ -79,11 +79,11 @@ fn is_identifier(text: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Whether every `'` of `text` is one of a doubled `''`.
-fn quotes_doubled(text: &str) -> bool {
+/// Text literals exclude NUL and double every quote.
+fn valid_text_literal(text: &str) -> bool {
     let mut bytes = text.bytes();
     while let Some(byte) = bytes.next() {
-        if byte == b'\'' && bytes.next() != Some(b'\'') {
+        if byte == 0 || (byte == b'\'' && bytes.next() != Some(b'\'')) {
             return false;
         }
     }
@@ -120,7 +120,7 @@ impl<W: fmt::Write> Printer<'_, W> {
 
     fn name(&mut self, name: &Name<'_>) -> fmt::Result {
         if name.quoted {
-            if name.text.is_empty() || name.text.contains('"') {
+            if name.text.is_empty() || name.text.contains(['"', '\0']) {
                 return Err(fmt::Error);
             }
             self.str("\"")?;
@@ -313,7 +313,7 @@ impl<W: fmt::Write> Printer<'_, W> {
     }
 
     fn list_at<A: Allocator>(&mut self, exprs: &[Expr<'_, A>], depth: u32) -> fmt::Result {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         for (at, expr) in exprs.iter().enumerate() {
             if at > 0 {
@@ -331,7 +331,7 @@ impl<W: fmt::Write> Printer<'_, W> {
 
     /// `expr` as an operand: parenthesized unless it is an atom.
     fn operand<A: Allocator>(&mut self, expr: &Expr<'_, A>, depth: u32) -> fmt::Result {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.parentheses && !atom(expr) {
             self.str("(")?;
@@ -373,7 +373,7 @@ impl<W: fmt::Write> Printer<'_, W> {
 
     /// `expr`, `depth` levels down its statement's expression (the top is 1).
     fn expr<A: Allocator>(&mut self, expr: &Expr<'_, A>, depth: u32) -> fmt::Result {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if depth > MAX_DEPTH {
             return Err(fmt::Error);
@@ -392,7 +392,7 @@ impl<W: fmt::Write> Printer<'_, W> {
                 write!(self.out, "{value:?}")
             }
             ExprKind::Text(text) => {
-                if !quotes_doubled(text) {
+                if !valid_text_literal(text) {
                     return Err(fmt::Error);
                 }
                 self.str("'")?;

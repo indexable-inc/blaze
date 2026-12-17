@@ -8,6 +8,7 @@
 //! at 0..16, the local at 16..24, an `i8` tag at 24, 32 bytes aligned to 8. The builder names
 //! the slot at 16; the split places it there and takes the rest as given.
 
+use crate::tests::{must_ok_msg, must_some_msg};
 use blaze_own::testing::TestHeap;
 
 use super::{PENDING, PREFIX, READY, STATE, agree, own_sig};
@@ -70,10 +71,10 @@ fn body(extra: Extra) -> (Func<TestHeap>, SlotId, crate::Value, Option<SlotId>) 
     b.cancelled();
     b.begin(unresumed);
     b.cancelled();
-    (b.finish_checked().expect("the body is LIR"), kept, sum, scratch)
+    (must_ok_msg(b.finish_checked(), "the body is LIR"), kept, sum, scratch)
 }
 
-const SHAPE: Shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
+const SHAPE: Shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
 const LAID: Region = Region { start: 16, end: 24, tag_offset: 24, tag_ty: Ty::I8, size: 32, align: 3 };
 
 fn named(kept: SlotId) -> [SlotName; 1] {
@@ -86,7 +87,10 @@ fn named(kept: SlotId) -> [SlotName; 1] {
 #[test]
 fn a_split_inside_a_region_keeps_its_layout() {
     let (func, kept, _, _) = body(Extra::None);
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the body splits into its region");
+    let split = must_ok_msg(
+        split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap),
+        "the body splits into its region",
+    );
     let l = &split.layout;
     assert_eq!((l.size, l.align, l.tag_offset, l.tag_ty, l.points), (32, 3, 24, Ty::I8, 1));
     assert_eq!(&l.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
@@ -114,8 +118,11 @@ fn a_builder_made_slot_across_a_suspend_is_refused() {
 #[test]
 fn a_scratch_slot_before_the_suspend_is_not_kept() {
     let (func, kept, _, scratch) = body(Extra::ScratchBefore);
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the scratch slot needs no name");
-    let scratch = scratch.expect("made");
+    let split = must_ok_msg(
+        split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap),
+        "the scratch slot needs no name",
+    );
+    let scratch = must_some_msg(scratch, "made");
     assert!(split.layout.fields.iter().all(|f| f.what != Saved::Slot(scratch)), "{:?}", split.layout.fields);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
@@ -130,7 +137,7 @@ fn a_scratch_slot_before_the_suspend_is_not_kept() {
 #[test]
 fn an_escaped_scratch_slot_is_refused() {
     let (func, kept, _, scratch) = body(Extra::Escaped);
-    let scratch = scratch.expect("made");
+    let scratch = must_some_msg(scratch, "made");
     let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::UnnamedAcrossSuspend { slot: scratch.0 }));
     std::println!("an escaped scratch slot is UnnamedAcrossSuspend");
@@ -154,8 +161,11 @@ fn control_a_name_past_the_region_is_refused() {
 fn a_builder_value_across_a_suspend_is_refused() {
     let (func, kept, sum, _) = body(Extra::Value);
     let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
-    assert_eq!(got, Some(CoroutineError::ValueAcrossSuspend { value: sum.index() as u32 }));
-    let old = crate::coroutine::split(func.view(), SHAPE, TestHeap).expect("without a region the value is a field");
+    assert_eq!(got, Some(CoroutineError::ValueAcrossSuspend { value: sum.0 }));
+    let old = must_ok_msg(
+        crate::coroutine::split(func.view(), SHAPE, TestHeap),
+        "without a region the value is a field",
+    );
     assert!(old.layout.fields.iter().any(|f| f.what == Saved::Value(sum)));
     std::println!("a builder value across a suspend is refused in a laid state");
 }
@@ -208,12 +218,14 @@ fn a_zero_suspend_invoke_cleanup_keeps_stack_slot_and_value_without_crossing() {
     b.resume(exception);
     b.begin(unresumed);
     b.cancelled();
-    let func = b.finish_checked().expect("the body is LIR");
+    let func = must_ok_msg(b.finish_checked(), "the body is LIR");
     // Begun in order: entry 0, normal 1, pad 2, unresumed 3.
-    let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
+    let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
     let region = Region { start: 16, end: 16, tag_offset: 16, tag_ty: Ty::I8, size: 24, align: 3 };
-    let split = split_in(func.view(), shape, Panics::NONE, region, &[], a)
-        .expect("0-suspend cleanup using stack slot and entry value must split cleanly");
+    let split = must_ok_msg(
+        split_in(func.view(), shape, Panics::NONE, region, &[], a),
+        "0-suspend cleanup using stack slot and entry value must split cleanly",
+    );
     if let Err(broke) = agree(func.view(), shape, &split, [5, 9]) {
         panic!("{broke}");
     }
@@ -269,19 +281,21 @@ fn a_post_suspend_cleanup_accepts_post_suspend_values_and_refuses_pre_suspend_va
         b.cancelled();
         b.begin(unresumed);
         b.cancelled();
-        let func = b.finish_checked().expect("the body is LIR");
-        let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(4) };
+        let func = must_ok_msg(b.finish_checked(), "the body is LIR");
+        let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(4) };
         (func, shape, kept, pre_val)
     };
     let (func, shape, kept, _) = build(false);
-    let split = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a)
-        .expect("post-suspend cleanup using post-suspend slot and value must split");
+    let split = must_ok_msg(
+        split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a),
+        "post-suspend cleanup using post-suspend slot and value must split",
+    );
     if let Err(broke) = agree(func.view(), shape, &split, [5, 9]) {
         panic!("{broke}");
     }
     let (func_bad, shape_bad, kept_bad, pre_val) = build(true);
     let err = split_in(func_bad.view(), shape_bad, Panics::NONE, LAID, &named(kept_bad), a).err();
-    assert_eq!(err, Some(CoroutineError::ValueAcrossSuspend { value: pre_val.index() as u32 }));
+    assert_eq!(err, Some(CoroutineError::ValueAcrossSuspend { value: pre_val.0 }));
 }
 
 /// Copying bytes between unnamed scratch slots via `Op::Memcpy` before a suspend does not
@@ -318,12 +332,14 @@ fn a_memcpy_between_scratch_slots_before_suspend_is_not_escaped() {
     b.cancelled();
     b.begin(unresumed);
     b.cancelled();
-    let func = b.finish_checked().expect("the body is LIR");
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a)
-        .expect("memcpy between pre-suspend scratch slots must not escape them");
+    let func = must_ok_msg(b.finish_checked(), "the body is LIR");
+    let split = must_ok_msg(
+        split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a),
+        "memcpy between pre-suspend scratch slots must not escape them",
+    );
     assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
-    crate::verify(split.poll.view()).expect("poll verifies");
-    crate::verify(split.drop.view()).expect("drop verifies");
+    must_ok_msg(crate::verify(split.poll.view()), "poll verifies");
+    must_ok_msg(crate::verify(split.drop.view()), "drop verifies");
 }
 
 /// An unescaped unnamed slot inside a loop that is fully overwritten on every path from
@@ -385,13 +401,15 @@ fn a_loop_slot_overwritten_after_resume_is_not_reached_unless_partial() {
         b.begin(unresumed);
         b.cancelled();
 
-        let func = b.finish_checked().expect("the body is LIR");
-        let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(6) };
+        let func = must_ok_msg(b.finish_checked(), "the body is LIR");
+        let shape = Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(6) };
         (func, shape, kept, scratch)
     };
     let (func, shape, kept, _) = build(false);
-    let split = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a)
-        .expect("fully overwritten loop scratch slot must not be marked live across suspend");
+    let split = must_ok_msg(
+        split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a),
+        "fully overwritten loop scratch slot must not be marked live across suspend",
+    );
     assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), shape, &split, [2, 0]) {
         panic!("{broke}");
@@ -443,9 +461,11 @@ fn pure_rematerializable_dags_cross_suspend_without_state_fields() {
     b.begin(unresumed);
     b.cancelled();
 
-    let func = b.finish_checked().expect("the body is LIR");
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a)
-        .expect("pure DAGs over constants, state_param, and kept slot_addr must rematerialize");
+    let func = must_ok_msg(b.finish_checked(), "the body is LIR");
+    let split = must_ok_msg(
+        split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a),
+        "pure DAGs over constants, state_param, and kept slot_addr must rematerialize",
+    );
     assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
@@ -503,10 +523,12 @@ fn overlapping_named_slots_allowed_when_disjoint_and_refused_when_conflicting() 
     b.begin(unresumed);
     b.cancelled();
 
-    let func = b.finish_checked().expect("disjoint LIR");
+    let func = must_ok_msg(b.finish_checked(), "disjoint LIR");
     let shared = [SlotName { slot: s0, offset: 16 }, SlotName { slot: s1, offset: 16 }];
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &shared, a)
-        .expect("disjoint named slots sharing an offset must be accepted");
+    let split = must_ok_msg(
+        split_in(func.view(), SHAPE, Panics::NONE, LAID, &shared, a),
+        "disjoint named slots sharing an offset must be accepted",
+    );
     if let Err(broke) = agree(func.view(), SHAPE, &split, [7, 0]) {
         panic!("{broke}");
     }
@@ -540,7 +562,7 @@ fn overlapping_named_slots_allowed_when_disjoint_and_refused_when_conflicting() 
     bad.begin(b_unresumed);
     bad.cancelled();
 
-    let bad_func = bad.finish_checked().expect("conflicting LIR");
+    let bad_func = must_ok_msg(bad.finish_checked(), "conflicting LIR");
     let bad_shared = [SlotName { slot: a0, offset: 16 }, SlotName { slot: a1, offset: 16 }];
     let err = split_in(bad_func.view(), SHAPE, Panics::NONE, LAID, &bad_shared, a).err();
     assert!(

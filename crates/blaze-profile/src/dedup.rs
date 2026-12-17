@@ -9,7 +9,7 @@
 //!   exactly once on install or wire decode. Subsequent launches read a [`VerifiedCodePage`]
 //!   directly from the read-only slab in O(1) with zero re-hashing.
 //! - **Single-slab SoA layout (Rule 95):** page metadata lives in one alignment-sorted
-//!   [`Soa`] paired with a 1-bit-per-page [`UnmanagedBitCol`] liveness mask, a slot
+//!   [`Soa`] paired with a 1-bit-per-page [`BitCol`] liveness mask, a slot
 //!   free-list for bounded reuse across GC churn, and contiguous payload/key byte slabs compacted
 //!   atomically during GC.
 //! - The branded store supplies the allocator capability for its slabs and manifests.
@@ -24,7 +24,7 @@ use blaze_hash::{BuildKeyHasher, UnmanagedMap};
 use blaze_ids::extent::{ExtentEntry, ExtentGraphManifest, ExtentId, ExtentKind, ExtentRef, ManifestError, STORE_EXTENT_ALIGNMENT};
 use blaze_own::{
     Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, Refused,
-    UnmanagedBitCol, cap::{CompactVec, Soa, String}, swap_linear,
+    cap::{BitCol, CompactVec, Soa, String}, swap_linear,
 };
 
 use crate::generation::GenerationId;
@@ -187,7 +187,7 @@ impl ProfileDigest {
 /// Feeds a length-prefixed byte slice (`u64` LE length followed by bytes) into a BLAKE3 hasher.
 #[inline]
 fn hash_bytes(h: &mut Blake3Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).expect("slice length fits the 64-bit hash format");
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     h.update(&len.to_le_bytes());
     h.update(bytes);
 }
@@ -279,8 +279,11 @@ pub fn compute_app_hash(
     for rec in code_records {
         let entry = page_entry(rec.kind, rec.payload_digest, u64::from(rec.byte_len));
         let mut identity = [0; 64];
-        identity[..32].copy_from_slice(rec.record_hash.as_bytes());
-        identity[32..].copy_from_slice(rec.def_hash.as_bytes());
+        for (dest, src) in identity.iter_mut().zip(
+            rec.record_hash.as_bytes().iter().chain(rec.def_hash.as_bytes()),
+        ) {
+            *dest = *src;
+        }
         graph.push(ExtentRef::new(ExtentKind::Metadata, 1, &identity), entry.startup);
         graph.push(entry.extent, entry.startup);
     }
@@ -394,7 +397,7 @@ impl CodeRecordInput<'_> {
         if len > MAX_CODE_RECORD_BYTES {
             return Err(ProfileError::PayloadTooLarge { len });
         }
-        u32::try_from(len).map_err(|_| ProfileError::PayloadTooLarge { len })
+        u32::try_from(len).map_err(|cause| ProfileError::RecordInteger { field: "payload length", cause })
     }
 }
 
@@ -523,7 +526,9 @@ pub struct DedupStats {
 /// Exhaustive, lossless errors for every failure mode in `blaze-profile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileError {
-    AllocFailed,
+    AllocFailed(AllocFailure),
+    NameBitOverflow(core::num::TryFromIntError),
+    RecordInteger { field: &'static str, cause: core::num::TryFromIntError },
     InvalidName,
     InvalidTargetTriple,
     InvalidTargetChip,
@@ -563,7 +568,8 @@ pub enum ProfileError {
     WireTruncated,
     WireTrailingBytes { remaining: usize },
     WireLimitExceeded,
-    WireInvalidUtf8,
+    WireInteger { field: &'static str, cause: core::num::TryFromIntError },
+    WireInvalidUtf8 { at: usize, cause: core::str::Utf8Error },
     WireInvalidBool { byte: u8 },
     WireRecordHashMismatch { expected: CodeRecordHash, actual: CodeRecordHash },
     WireManifestHashMismatch { expected: AppHash, actual: AppHash },
@@ -585,15 +591,15 @@ pub enum ProfileError {
 
 impl From<AllocFailure> for ProfileError {
     #[inline]
-    fn from(_: AllocFailure) -> Self {
-        Self::AllocFailed
+    fn from(cause: AllocFailure) -> Self {
+        Self::AllocFailed(cause)
     }
 }
 
 impl<T: Copy> From<Refused<T>> for ProfileError {
     #[inline]
-    fn from(_: Refused<T>) -> Self {
-        Self::AllocFailed
+    fn from(refused: Refused<T>) -> Self {
+        Self::AllocFailed(refused.why)
     }
 }
 
@@ -660,7 +666,7 @@ pub type PageColumns = (CodeRecordHash, ExtentId, DefHash, PageMeta);
 #[blaze::linear]
 pub struct SharedCodeRegistry<'id> {
     pages: Soa<PageColumns>,
-    live: UnmanagedBitCol<'id>,
+    live: BitCol,
     free_slots: CompactVec<SharedPageId>,
     payload_slab: CompactVec<u8>,
     key_slab: CompactVec<u8>,
@@ -678,7 +684,7 @@ impl<'id> SharedCodeRegistry<'id> {
     pub const fn new() -> Self {
         Self {
             pages: Soa::new(),
-            live: UnmanagedBitCol::new(),
+            live: BitCol::new(),
             free_slots: CompactVec::new(),
             payload_slab: CompactVec::new(),
             key_slab: CompactVec::new(),
@@ -816,8 +822,7 @@ impl<'id> SharedCodeRegistry<'id> {
         let mut shared_bytes_saved = 0u64;
         let mut shared_records_count = 0u64;
 
-        for idx in self.live.iter_ones() {
-            let meta = metas[idx];
+        for meta in self.live.iter_ones().filter_map(|idx| metas.get(idx)) {
             let len = u64::from(meta.payload.len);
             let refs = u64::from(meta.app_ref_count);
             physical_bytes = physical_bytes.saturating_add(len);
@@ -877,6 +882,9 @@ impl<'id> SharedCodeRegistry<'id> {
         if records.is_empty() {
             return Err(ProfileError::EmptyManifest);
         }
+        if records.len() > crate::wire::MAX_WIRE_REFS_PER_APP {
+            return Err(ProfileError::WireLimitExceeded);
+        }
 
         // Phase 1: Pure validation & verify-once BLAKE3 digest checking (zero logical mutation).
         let mut refs = LinearGuard::new(
@@ -904,8 +912,7 @@ impl<'id> SharedCodeRegistry<'id> {
             if seen.contains_key(&record_hash) {
                 return Err(ProfileError::DuplicateRecordInManifest { record_hash });
             }
-            seen.try_insert(brand, record_hash, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            seen.try_insert(brand, record_hash, ())?;
 
             // Verify-once cryptographic integrity check.
             let actual_digest = record_payload_digest(identity.target_chip, input.payload);
@@ -921,7 +928,8 @@ impl<'id> SharedCodeRegistry<'id> {
             if let Some(existing_id) = self.by_hash.get(&record_hash).copied() {
                 let page = self.read_verified_page(existing_id).ok_or(ProfileError::SlabOverflow)?;
                 let existing_digest = page.payload_digest();
-                let existing_len = self.pages.column::<3>()[existing_id.index()].payload.len;
+                let existing_len = u32::try_from(page.bytes().len())
+                    .map_err(|cause| ProfileError::RecordInteger { field: "existing payload length", cause })?;
                 if existing_digest != actual_digest
                     || page.identity() != identity
                     || existing_len != byte_len
@@ -1023,14 +1031,21 @@ impl<'id> SharedCodeRegistry<'id> {
         let prev_slab_len = self.payload_slab.len();
         let prev_key_slab_len = self.key_slab.len();
 
-        for (i, input) in records.iter().enumerate() {
+        for (input, rec_ref) in records.iter().zip(refs.as_slice()) {
             let identity = input.identity;
-            let rec_ref = refs.as_slice()[i];
             if let Some(existing_id) = self.by_hash.get(&rec_ref.record_hash).copied() {
                 // One reserved slot per input. Record the undo before changing the count.
+                let Some(meta) = self.pages.column_mut::<3>().get_mut(existing_id.index()) else {
+                    self.rollback_partial_install(
+                        prev_pages_len,
+                        prev_slab_len,
+                        prev_key_slab_len,
+                        incremented_existing.as_slice(),
+                        reused_slots.as_slice(),
+                    );
+                    return Err(ProfileError::SlabOverflow);
+                };
                 incremented_existing.push(existing_id);
-                let idx = existing_id.index();
-                let meta = &mut self.pages.column_mut::<3>()[idx];
                 meta.app_ref_count = meta.app_ref_count.saturating_add(1);
             } else {
                 let payload_off = match u32::try_from(self.payload_slab.len()) {
@@ -1086,8 +1101,8 @@ impl<'id> SharedCodeRegistry<'id> {
                     }
                 };
 
-                if self.payload_slab.try_extend_from_slice(input.payload).is_err()
-                    || self.key_slab.try_extend_from_slice(identity.mono_args).is_err()
+                if let Err(cause) = self.payload_slab.try_extend_from_slice(input.payload)
+                    .and_then(|()| self.key_slab.try_extend_from_slice(identity.mono_args))
                 {
                     self.rollback_partial_install(
                         prev_pages_len,
@@ -1096,7 +1111,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         incremented_existing.as_slice(),
                         reused_slots.as_slice(),
                     );
-                    return Err(ProfileError::AllocFailed);
+                    return Err(ProfileError::AllocFailed(cause));
                 }
                 let chip_off = match u32::try_from(self.key_slab.len()) {
                     Ok(v) => v,
@@ -1111,11 +1126,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         return Err(ProfileError::SlabOverflow);
                     }
                 };
-                if self
-                    .key_slab
-                    .try_extend_from_slice(identity.target_chip.as_bytes())
-                    .is_err()
-                {
+                if let Err(cause) = self.key_slab.try_extend_from_slice(identity.target_chip.as_bytes()) {
                     self.rollback_partial_install(
                         prev_pages_len,
                         prev_slab_len,
@@ -1123,7 +1134,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         incremented_existing.as_slice(),
                         reused_slots.as_slice(),
                     );
-                    return Err(ProfileError::AllocFailed);
+                    return Err(ProfileError::AllocFailed(cause));
                 }
 
                 let make_row = |slot_epoch| -> PageColumns {
@@ -1139,7 +1150,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 };
                 if let Some(slot_id) = self.free_slots.pop() {
                     let idx = slot_id.index();
-                    if self.by_hash.try_insert(brand, rec_ref.record_hash, slot_id).is_err() {
+                    if let Err(refused) = self.by_hash.try_insert(brand, rec_ref.record_hash, slot_id) {
                         self.free_slots.push(slot_id);
                         self.rollback_partial_install(
                             prev_pages_len,
@@ -1148,7 +1159,7 @@ impl<'id> SharedCodeRegistry<'id> {
                             incremented_existing.as_slice(),
                             reused_slots.as_slice(),
                         );
-                        return Err(ProfileError::AllocFailed);
+                        return Err(ProfileError::AllocFailed(refused.why));
                     }
                     self.pages.set(idx, make_row(slot_id.epoch()));
                     self.live.set(idx, true);
@@ -1168,9 +1179,9 @@ impl<'id> SharedCodeRegistry<'id> {
                         }
                     };
                     let page_id = SharedPageId::new(raw_id, 1);
-                    if self.pages.try_push(make_row(page_id.epoch())).is_err()
-                        || self.live.try_push(brand, true).is_err()
-                        || self.by_hash.try_insert(brand, rec_ref.record_hash, page_id).is_err()
+                    if let Err(cause) = self.pages.try_push(make_row(page_id.epoch())).map_err(|e| e.why)
+                        .and_then(|()| self.live.try_push(true))
+                        .and_then(|()| self.by_hash.try_insert(brand, rec_ref.record_hash, page_id).map_err(|e| e.why))
                     {
                         self.rollback_partial_install(
                             prev_pages_len,
@@ -1179,7 +1190,7 @@ impl<'id> SharedCodeRegistry<'id> {
                             incremented_existing.as_slice(),
                             reused_slots.as_slice(),
                         );
-                        return Err(ProfileError::AllocFailed);
+                        return Err(ProfileError::AllocFailed(cause));
                     }
                 }
             }
@@ -1203,9 +1214,9 @@ impl<'id> SharedCodeRegistry<'id> {
                 incremented_existing.as_slice(),
                 reused_slots.as_slice(),
             );
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
-        if self.app_index.try_insert(brand, root_hash, app_slot).is_err() {
+        if let Err(refused) = self.app_index.try_insert(brand, root_hash, app_slot) {
             if let Some(m) = self.apps.pop() {
                 m.drop_with(alloc);
             }
@@ -1216,7 +1227,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 incremented_existing.as_slice(),
                 reused_slots.as_slice(),
             );
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
 
         self.dedup_hits = self.dedup_hits.saturating_add(batch_dedup_hits);
@@ -1240,16 +1251,19 @@ impl<'id> SharedCodeRegistry<'id> {
         // Undo pops in reverse so the next install sees the original free-list order.
         for &slot_id in reused_slots.iter().rev() {
             let idx = slot_id.index();
-            let h = self.pages.column::<0>()[idx];
-            let _ = self.by_hash.remove(&h);
+            if let Some(h) = self.pages.column::<0>().get(idx) {
+                let _ = self.by_hash.remove(h);
+            }
             self.live.set(idx, false);
-            self.pages.column_mut::<3>()[idx] = PageMeta::default();
+            if let Some(meta) = self.pages.column_mut::<3>().get_mut(idx) {
+                *meta = PageMeta::default();
+            }
             // `free_slots` previously held `slot_id`, so capacity is already sufficient.
             self.free_slots.push(slot_id);
         }
         let hashes = self.pages.column::<0>();
-        for idx in prev_pages_len..self.pages.len() {
-            let _ = self.by_hash.remove(&hashes[idx]);
+        for hash in hashes.iter().skip(prev_pages_len) {
+            let _ = self.by_hash.remove(hash);
         }
         self.pages.truncate(prev_pages_len);
         self.live.truncate(prev_pages_len);
@@ -1272,9 +1286,9 @@ impl<'id> SharedCodeRegistry<'id> {
         let byte_len = CodeRecordInput { identity, expected_payload_digest, payload }
             .validate_lengths()?;
         let mono_len = u32::try_from(mono_args.len())
-            .map_err(|_| ProfileError::MonoArgsTooLarge { len: mono_args.len() })?;
+            .map_err(|cause| ProfileError::RecordInteger { field: "mono argument length", cause })?;
         let chip_len = u32::try_from(target_chip.len())
-            .map_err(|_| ProfileError::InvalidTargetChip)?;
+            .map_err(|cause| ProfileError::RecordInteger { field: "target chip length", cause })?;
 
         // Recompute key identity BEFORE inserting into hash table (prevents forged keys & hash flooding).
         let actual_record_hash = compute_code_record_hash(identity);
@@ -1298,10 +1312,10 @@ impl<'id> SharedCodeRegistry<'id> {
             });
         }
 
-        let raw_id = u32::try_from(self.pages.len()).map_err(|_| ProfileError::PageTableOverflow)?;
+        let raw_id = u32::try_from(self.pages.len()).map_err(|cause| ProfileError::RecordInteger { field: "page index", cause })?;
         let payload_off =
-            u32::try_from(self.payload_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
-        let mono_off = u32::try_from(self.key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
+            u32::try_from(self.payload_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "payload offset", cause })?;
+        let mono_off = u32::try_from(self.key_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "argument offset", cause })?;
         let final_slab = self
             .payload_slab
             .len()
@@ -1331,7 +1345,7 @@ impl<'id> SharedCodeRegistry<'id> {
         let prev_key = self.key_slab.len();
         let page_id = SharedPageId::new(raw_id, 1);
         let chip_off = u32::try_from(self.key_slab.len() + mono_args.len())
-            .map_err(|_| ProfileError::SlabOverflow)?;
+            .map_err(|cause| ProfileError::RecordInteger { field: "chip offset", cause })?;
         let meta = PageMeta {
             context,
             payload: SlabSpan { offset: payload_off, len: byte_len },
@@ -1342,22 +1356,19 @@ impl<'id> SharedCodeRegistry<'id> {
         };
         let row: PageColumns = (record_hash, actual_digest, def_hash, meta);
 
-        if self.payload_slab.try_extend_from_slice(payload).is_err()
-            || self.key_slab.try_extend_from_slice(mono_args).is_err()
-            || self
-                .key_slab
-                .try_extend_from_slice(target_chip.as_bytes())
-                .is_err()
-            || self.pages.try_push(row).is_err()
-            || self.live.try_push(brand, true).is_err()
-            || self.by_hash.try_insert(brand, record_hash, page_id).is_err()
+        if let Err(cause) = self.payload_slab.try_extend_from_slice(payload)
+            .and_then(|()| self.key_slab.try_extend_from_slice(mono_args))
+            .and_then(|()| self.key_slab.try_extend_from_slice(target_chip.as_bytes()))
+            .and_then(|()| self.pages.try_push(row).map_err(|e| e.why))
+            .and_then(|()| self.live.try_push(true))
+            .and_then(|()| self.by_hash.try_insert(brand, record_hash, page_id).map_err(|e| e.why))
         {
             let _ = self.by_hash.remove(&record_hash);
             self.pages.truncate(prev_pages);
             self.live.truncate(prev_pages);
             self.payload_slab.truncate(prev_slab);
             self.key_slab.truncate(prev_key);
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(cause));
         }
 
         Ok(page_id)
@@ -1405,17 +1416,16 @@ impl<'id> SharedCodeRegistry<'id> {
                     record_hash: rec.record_hash,
                 });
             }
-            seen.try_insert(brand, rec.record_hash, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            seen.try_insert(brand, rec.record_hash, ())?;
             let Some(page_id) = self.by_hash.get(&rec.record_hash).copied() else {
                 return Err(ProfileError::WireMissingReferencedRecord {
                     record_hash: rec.record_hash,
                 });
             };
             let idx = page_id.index();
-            if self.pages.column::<1>()[idx] != rec.payload_digest
-                || self.pages.column::<2>()[idx] != rec.def_hash
-                || self.pages.column::<3>()[idx].payload.len != rec.byte_len
+            if self.pages.column::<1>().get(idx) != Some(&rec.payload_digest)
+                || self.pages.column::<2>().get(idx) != Some(&rec.def_hash)
+                || self.pages.column::<3>().get(idx).map(|meta| meta.payload.len) != Some(rec.byte_len)
             {
                 return Err(ProfileError::WireRecordMetadataMismatch {
                     record_hash: rec.record_hash,
@@ -1446,19 +1456,21 @@ impl<'id> SharedCodeRegistry<'id> {
         let app_slot = self.apps.len();
         if let Err(refused) = self.apps.try_push(manifest) {
             refused.value.drop_with(alloc);
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
-        if self.app_index.try_insert(brand, actual_root, app_slot).is_err() {
+        if let Err(refused) = self.app_index.try_insert(brand, actual_root, app_slot) {
             if let Some(m) = self.apps.pop() {
                 m.drop_with(alloc);
             }
-            return Err(ProfileError::AllocFailed);
+            return Err(ProfileError::AllocFailed(refused.why));
         }
 
-        for rec in self.apps.as_slice()[app_slot].code_records.as_slice() {
+        let app = self.apps.as_slice().get(app_slot).ok_or(ProfileError::WireTruncated)?;
+        for rec in app.code_records.as_slice() {
             if let Some(page_id) = self.by_hash.get(&rec.record_hash).copied() {
                 let idx = page_id.index();
-                let meta = &mut self.pages.column_mut::<3>()[idx];
+                let meta = self.pages.column_mut::<3>().get_mut(idx)
+                    .ok_or(ProfileError::WireTruncated)?;
                 meta.app_ref_count = meta.app_ref_count.saturating_add(1);
             }
         }
@@ -1471,8 +1483,9 @@ impl<'id> SharedCodeRegistry<'id> {
         let hashes = self.pages.column::<0>();
         let metas = self.pages.column::<3>();
         for idx in self.live.iter_ones() {
-            if metas[idx].app_ref_count == 0 {
-                return Err(ProfileError::WireOrphanPage { record_hash: hashes[idx] });
+            if metas.get(idx).ok_or(ProfileError::WireTruncated)?.app_ref_count == 0 {
+                let record_hash = *hashes.get(idx).ok_or(ProfileError::WireTruncated)?;
+                return Err(ProfileError::WireOrphanPage { record_hash });
             }
         }
         Ok(())
@@ -1486,8 +1499,8 @@ impl<'id> SharedCodeRegistry<'id> {
         let metas = self.pages.column::<3>();
         self.live.iter_ones().filter_map(move |idx| {
             let raw = u32::try_from(idx).ok()?;
-            let meta = metas[idx];
-            Some((SharedPageId::new(raw, meta.slot_epoch), hashes[idx], meta.payload.len))
+            let meta = metas.get(idx)?;
+            Some((SharedPageId::new(raw, meta.slot_epoch), *hashes.get(idx)?, meta.payload.len))
         })
     }
 
@@ -1509,8 +1522,9 @@ impl<'id> SharedCodeRegistry<'id> {
                 for rec in manifest.code_records.as_slice() {
                     if let Some(page_id) = self.by_hash.get(&rec.record_hash).copied() {
                         let p_idx = page_id.index();
-                        let meta = &mut self.pages.column_mut::<3>()[p_idx];
-                        meta.app_ref_count = meta.app_ref_count.saturating_sub(1);
+                        if let Some(meta) = self.pages.column_mut::<3>().get_mut(p_idx) {
+                            meta.app_ref_count = meta.app_ref_count.saturating_sub(1);
+                        }
                     }
                 }
                 removed_count = removed_count.saturating_add(1);
@@ -1528,7 +1542,7 @@ impl<'id> SharedCodeRegistry<'id> {
         dead_apps: &[AppHash],
         dead_records: &[CodeRecordHash],
     ) -> Result<PreparedPageReclaim<'id>, ProfileError> using alloc: Alloc<'_> {
-        if dead_records.is_empty() {
+        if dead_records.is_empty() && dead_apps.is_empty() {
             return Ok(PreparedPageReclaim {
                 _brand: brand.brand(),
                 dead_slots: CompactVec::new(),
@@ -1540,10 +1554,11 @@ impl<'id> SharedCodeRegistry<'id> {
         }
 
         // Count how many references each dead app will drop (deduplicated by AppHash).
+        let record_capacity = dead_records.len().min(self.live_page_count());
         let mut seen_dead_apps = LinearGuard::new(
             UnmanagedMap::try_with_capacity_and_hasher_in(
                 brand,
-                dead_apps.len(),
+                dead_apps.len().min(self.app_count()),
                 BuildKeyHasher::new(),
             )?,
             |m| m.free(brand),
@@ -1551,7 +1566,7 @@ impl<'id> SharedCodeRegistry<'id> {
         let mut dropped_refs = LinearGuard::new(
             UnmanagedMap::<CodeRecordHash, u32, BuildKeyHasher>::try_with_capacity_and_hasher_in(
                 brand,
-                dead_records.len(),
+                record_capacity,
                 BuildKeyHasher::new(),
             )?,
             |m| m.free(brand),
@@ -1560,17 +1575,13 @@ impl<'id> SharedCodeRegistry<'id> {
             if seen_dead_apps.contains_key(&app_hash) {
                 continue;
             }
-            seen_dead_apps
-                .try_insert(brand, app_hash, ())
-                .map_err(|_| ProfileError::AllocFailed)?;
+            seen_dead_apps.try_insert(brand, app_hash, ())?;
             if let Some(manifest) = self.resolve_app(&app_hash) {
                 for rec in manifest.code_records {
                     if let Some(cnt) = dropped_refs.get_mut(&rec.record_hash) {
                         *cnt = cnt.saturating_add(1);
                     } else {
-                        dropped_refs
-                            .try_insert(brand, rec.record_hash, 1u32)
-                            .map_err(|_| ProfileError::AllocFailed)?;
+                        dropped_refs.try_insert(brand, rec.record_hash, 1u32)?;
                     }
                 }
             }
@@ -1580,13 +1591,13 @@ impl<'id> SharedCodeRegistry<'id> {
         let mut dead_map = LinearGuard::new(
             UnmanagedMap::try_with_capacity_and_hasher_in(
                 brand,
-                dead_records.len(),
+                record_capacity,
                 BuildKeyHasher::new(),
             )?,
             |m| m.free(brand),
         );
         let mut dead_slots = LinearGuard::new(
-            CompactVec::try_with_capacity(dead_records.len())?,
+            CompactVec::try_with_capacity(record_capacity)?,
             |v| v.drop_with(alloc),
         );
         let mut reclaimed_bytes = 0u64;
@@ -1597,17 +1608,39 @@ impl<'id> SharedCodeRegistry<'id> {
             }
             if let Some(page_id) = self.by_hash.get(&rec_hash).copied() {
                 let idx = page_id.index();
-                let meta = self.pages.column::<3>()[idx];
+                let meta = self.pages.column::<3>().get(idx).ok_or(ProfileError::SlabOverflow)?;
                 let drop_cnt = dropped_refs.get(&rec_hash).copied().unwrap_or(0);
-                if meta.app_ref_count.saturating_sub(drop_cnt) > 0 {
+                if meta.app_ref_count != drop_cnt {
                     return Err(ProfileError::CannotReclaimLiveRecord { record_hash: rec_hash });
                 }
-                dead_map
-                    .try_insert(brand, rec_hash, ())
-                    .map_err(|_| ProfileError::AllocFailed)?;
+                dead_map.try_insert(brand, rec_hash, ())?;
                 dead_slots.try_push((page_id, rec_hash))?;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(u64::from(meta.payload.len));
             }
+        }
+
+        // A stale plan may have retained a page because another app shared it.
+        // If that app was collected meanwhile, deleting the last owner without
+        // its page would produce an image that the wire decoder rejects.
+        // Report the smallest offending key regardless of hash-table order.
+        let mut invalid: Option<(CodeRecordHash, ProfileError)> = None;
+        for (&record_hash, &dropped) in dropped_refs.iter() {
+            if !dead_map.contains_key(&record_hash) {
+                let meta = self.lookup_page(&record_hash)
+                    .and_then(|id| self.pages.column::<3>().get(id.index()));
+                let error = match meta {
+                    None => ProfileError::WireMissingReferencedRecord { record_hash },
+                    Some(page) if page.app_ref_count <= dropped =>
+                        ProfileError::WireOrphanPage { record_hash },
+                    Some(_) => continue,
+                };
+                if invalid.as_ref().map_or(true, |&(key, _)| record_hash < key) {
+                    invalid = Some((record_hash, error));
+                }
+            }
+        }
+        if let Some((_, error)) = invalid {
+            return Err(error);
         }
 
         if dead_slots.is_empty() {
@@ -1629,16 +1662,16 @@ impl<'id> SharedCodeRegistry<'id> {
         let mut live_survivor_count = 0usize;
 
         for idx in self.live.iter_ones() {
-            if dead_map.contains_key(&hashes[idx]) {
+            if dead_map.contains_key(hashes.get(idx).ok_or(ProfileError::SlabOverflow)?) {
                 continue;
             }
-            let meta = metas[idx];
+            let meta = metas.get(idx).ok_or(ProfileError::SlabOverflow)?;
             let plen =
-                usize::try_from(meta.payload.len).map_err(|_| ProfileError::SlabOverflow)?;
+                usize::try_from(meta.payload.len).map_err(|cause| ProfileError::RecordInteger { field: "payload length", cause })?;
             let mlen =
-                usize::try_from(meta.mono_args.len).map_err(|_| ProfileError::SlabOverflow)?;
+                usize::try_from(meta.mono_args.len).map_err(|cause| ProfileError::RecordInteger { field: "mono argument length", cause })?;
             let clen =
-                usize::try_from(meta.target_chip.len).map_err(|_| ProfileError::SlabOverflow)?;
+                usize::try_from(meta.target_chip.len).map_err(|cause| ProfileError::RecordInteger { field: "target chip length", cause })?;
             live_payload_total = live_payload_total
                 .checked_add(plen)
                 .ok_or(ProfileError::SlabOverflow)?;
@@ -1663,10 +1696,10 @@ impl<'id> SharedCodeRegistry<'id> {
         );
 
         for idx in self.live.iter_ones() {
-            if dead_map.contains_key(&hashes[idx]) {
+            if dead_map.contains_key(hashes.get(idx).ok_or(ProfileError::SlabOverflow)?) {
                 continue;
             }
-            let meta = metas[idx];
+            let meta = metas.get(idx).ok_or(ProfileError::SlabOverflow)?;
             let p_slice = meta
                 .payload
                 .slice(self.payload_slab.as_slice())
@@ -1681,13 +1714,13 @@ impl<'id> SharedCodeRegistry<'id> {
                 .ok_or(ProfileError::SlabOverflow)?;
 
             let new_p_off = u32::try_from(new_payload_slab.len())
-                .map_err(|_| ProfileError::SlabOverflow)?;
+                .map_err(|cause| ProfileError::RecordInteger { field: "new payload offset", cause })?;
             let new_m_off =
-                u32::try_from(new_key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
+                u32::try_from(new_key_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "new argument offset", cause })?;
             new_payload_slab.try_extend_from_slice(p_slice)?;
             new_key_slab.try_extend_from_slice(m_slice)?;
             let new_c_off =
-                u32::try_from(new_key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
+                u32::try_from(new_key_slab.len()).map_err(|cause| ProfileError::RecordInteger { field: "new chip offset", cause })?;
             new_key_slab.try_extend_from_slice(c_slice)?;
 
             new_offsets.try_push((idx, new_p_off, new_m_off, new_c_off))?;
@@ -1725,7 +1758,9 @@ impl<'id> SharedCodeRegistry<'id> {
             let _ = self.by_hash.remove(&rec_hash);
             let idx = page_id.index();
             self.live.set(idx, false);
-            self.pages.column_mut::<3>()[idx] = PageMeta::default();
+            if let Some(meta) = self.pages.column_mut::<3>().get_mut(idx) {
+                *meta = PageMeta::default();
+            }
             // Advance epoch before recycling; retire slot permanently if u32::MAX is ever reached.
             if let Some(next_epoch) = page_id.epoch().checked_add(1) {
                 let recycled = SharedPageId::new(page_id.raw(), next_epoch);
@@ -1734,10 +1769,11 @@ impl<'id> SharedCodeRegistry<'id> {
         }
         // Apply updated compacted slab offsets while preserving post-`remove_dead_apps` ref counts.
         for &(idx, payload, mono, chip) in prepared.new_offsets.as_slice() {
-            let cur = &mut self.pages.column_mut::<3>()[idx];
-            cur.payload.offset = payload;
-            cur.mono_args.offset = mono;
-            cur.target_chip.offset = chip;
+            if let Some(cur) = self.pages.column_mut::<3>().get_mut(idx) {
+                cur.payload.offset = payload;
+                cur.mono_args.offset = mono;
+                cur.target_chip.offset = chip;
+            }
         }
 
         swap_linear(&mut self.payload_slab, &mut prepared.new_payload_slab);
@@ -1757,7 +1793,7 @@ impl<'id> SharedCodeRegistry<'id> {
         self.key_slab.drop_with(handle);
         self.payload_slab.drop_with(handle);
         self.free_slots.drop_with(handle);
-        self.live.free(alloc);
+        self.live.drop_with(handle);
         self.pages.drop_with(handle);
     }
 }

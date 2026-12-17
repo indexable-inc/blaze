@@ -6,7 +6,7 @@
 //!
 //! | type | what | instead of |
 //! |---|---|---|
-//! | [`Id`], [`id!`], [`NonMax`] | a typed 32-bit id; `Option<Id>` is 4 bytes | `usize` indices into anything |
+//! | [`Id`], [`TypedId`], [`NonMax`] | a typed 32-bit id with a 4-byte `Option<TypedId<Tag>>` | `usize` indices into anything |
 //! | [`Table`], [`TableSet`], [`TableMap`], [`table::Branded`] | a vector indexed only by its own id; a bit per id; a dense side table; reads proven in range once | `Vec<T>[usize]`, `la_arena`, `index_vec` |
 //! | [`InlineVec`] | `N` values inline, then spilled to the allocator | `smallvec` |
 //! | [`UnionFind`] | union by rank, path halving, values per root, snapshots and rollback | `ena` |
@@ -33,10 +33,9 @@
 //!
 //! # Unsafe code
 //!
-//! [`InlineVec`] (its union of inline slots and a heap block), [`ChunkedBitSet`] (its counted
-//! chunk blocks) and [`table::Branded`] (one unchecked read,
-//! proven in range by the brand) hold the crate's `unsafe`; each block names the invariant it
-//! relies on. Everything else is safe code over blaze-own's vectors.
+//! [`InlineVec`] manages inline slots and heap storage. [`ChunkedBitSet`] manages counted
+//! chunk blocks. These two modules contain the crate's unsafe code. Each block documents
+//! the invariant it relies on.
 //!
 //! # Callers
 //!
@@ -49,31 +48,20 @@
 
 #![no_std]
 #![feature(allocator_ext, core_intrinsics)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for `prefetch_read_data` alone, which has no stable form: \
-              `StaticSearch::lower_bounds` prefetches each probe's next node (measured in \
-              search.rs's doc)"
-)]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
-    reason = "the collections' own memory: `InlineVec`'s union of inline slots and a heap block, `ChunkedBitSet`'s counted chunk blocks and `Branded`'s read proven in range; each block names the invariant it relies on"
+    reason = "InlineVec manages inline slots and heap storage, and ChunkedBitSet manages counted chunk blocks"
 )]
 
 // Tests compare against std's collections and keep the planted bug in a thread-local.
 #[cfg(test)]
 extern crate std;
 
-// `macro_use`, first: the crate's own code (its tests) names `id!` by textual scope; a path to
-// an exported macro is refused in a crate whose root carries a tool attribute, as blaze-own
-// found.
-#[macro_use]
 mod id;
-#[macro_use]
 pub mod newtype;
 mod error;
 
@@ -98,9 +86,10 @@ pub use chunked::ChunkedBitSet;
 pub use dict::Dict;
 // The heap's one home is blaze-own (rule 30); the name stays here for blaze-kit's callers.
 pub use blaze_own::Heap4;
-pub use id::{Id, NonMax};
+pub use id::{Id, NonMax, TypedId};
 pub use inline_vec::InlineVec;
 pub use interval::IntervalSet;
+pub use newtype::Newtype;
 pub use search::StaticSearch;
 pub use sparse::SparseSet;
 pub use table::{Table, TableMap, TableSet};

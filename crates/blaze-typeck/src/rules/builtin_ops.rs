@@ -87,7 +87,13 @@ pub(crate) fn shape(v: TyView) -> Shape {
         TyView::Float(_) | TyView::Infer(Var { kind: VarKind::Float, .. }) => Shape::Floating,
         TyView::Bool => Shape::Bool,
         TyView::Char => Shape::Char,
-        _ => Shape::Other,
+        TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..) | TyView::Ref(..)
+        | TyView::OutRef(..) | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(..) | TyView::Pat(..)
+        | TyView::Adt(..) | TyView::FnDef(..) | TyView::FnPtr(..) | TyView::Closure(..) | TyView::ClosureOf { .. }
+        | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..) | TyView::Alias { .. }
+        | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error | TyView::ConstValue { .. }
+        | TyView::ConstParam(..) | TyView::ConstInfer(..) | TyView::Dynamic(..) | TyView::ExTrait(..)
+        | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => Shape::Other,
     }
 }
 

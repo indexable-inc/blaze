@@ -14,11 +14,14 @@ use blaze_export::linker_diff::{BinaryFormat, BinaryImage, DiffReport, diff_bina
 use blaze_hex::Hex;
 use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
 use blaze_script::{
-    TempDir, Value,
+    TempDir,
     child::{self, Ended},
     exit, fail,
     input::{self, Fields, Input, InputError},
 };
+
+#[path = "thirdparty/file_chunks.rs"]
+mod file_chunks;
 
 const SCRIPT: &str = "bootstrap_fixpoint";
 const FACT_SHIM: &str = "blaze-fact-shim";
@@ -111,10 +114,15 @@ impl Input for Asked {
                 };
                 let timeout = match fields.get("timeout_secs") {
                     None => Some(900),
-                    Some(Value::Int(value)) => value.as_u64().filter(|&n| n > 0),
-                    _ => None,
+                    Some(value) => value.as_u64().filter(|&n| n > 0),
                 }.ok_or_else(|| InputError(format!("{} must be a positive u64", fields.at("timeout_secs"))))?;
                 let bin = fields.str("bin", Some("blaze"))?;
+                let package = fields.str("package", Some("blaze-cli"))?;
+                for (field, value) in [("package", &package), ("bin", &bin)] {
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(InputError(format!("{} must be a nonempty name that does not start with '-'", fields.at(field))));
+                    }
+                }
                 if !matches!(
                     (Path::new(&bin).components().next(), Path::new(&bin).file_name()),
                     (Some(Component::Normal(_)), Some(name)) if name == OsStr::new(&bin)
@@ -125,7 +133,7 @@ impl Input for Asked {
                     blaze: fields.str("blaze", None)?.into(),
                     work: fields.str("work", None)?.into(),
                     tree: fields.str("tree", Some("."))?.into(),
-                    package: fields.str("package", Some("blaze-cli"))?,
+                    package,
                     bin,
                     target: fields.str_or_null("target")?,
                     mode,
@@ -160,21 +168,15 @@ fn read_artifact(path: &Path) -> Result<Artifact, String> {
     if !path_result(path, fs::metadata(path))?.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    let mut file = path_result(path, File::open(path))?;
     let mut bytes = Vec::new();
     let mut hash = Hasher::new();
-    let mut chunk = [0; 64 * 1024];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => path_result(path, result)?,
-        };
-        if n == 0 {
-            return Ok(Artifact { hash: hash.finalize(), bytes });
-        }
-        hash.update(&chunk[..n]);
-        bytes.extend_from_slice(&chunk[..n]);
-    }
+    file_chunks::visit(path, |data| {
+        bytes.try_reserve(data.len()).map_err(|error| format!("reading {}: {error}", path.display()))?;
+        hash.update(data);
+        bytes.extend_from_slice(data);
+        Ok(())
+    })?;
+    Ok(Artifact { hash: hash.finalize(), bytes })
 }
 
 fn compare_binaries(left: &Path, a: &Artifact, right: &Path, b: &Artifact, alloc: Alloc<'_>) -> Result<(), String> {
@@ -258,7 +260,7 @@ fn check_release_gates(bytes: &[u8], cold: bool, alloc: Alloc<'_>) -> Result<(),
         BinaryFormat::Elf64 if !image.integrity.build_id_present || image.integrity.uuid_or_build_id.is_empty() => {
             Err("missing ELF build ID".to_owned())
         }
-        _ => Ok(()),
+        BinaryFormat::MachO64 | BinaryFormat::Elf64 => Ok(()),
     }
 }
 
@@ -411,7 +413,7 @@ fn run_verify(ask: &Verify, alloc: Alloc<'_>) -> Result<(), String> {
         return Err("timeout_secs exceeds the process deadline range".to_owned());
     }
     let home = std::env::var_os("HOME").ok_or("HOME must be set to locate the pinned toolchain")?;
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let path = std::env::var_os("PATH").filter(|p| !p.is_empty()).ok_or("PATH must be set for bootstrap tools")?;
     let bootstrap = path_result(&ask.blaze, ask.blaze.canonicalize())?;
     let tree = path_result(&ask.tree, ask.tree.canonicalize())?;
     path_result(&ask.work, fs::create_dir_all(&ask.work))?;
@@ -475,9 +477,13 @@ fn main() {
 }
 
 mod selftest {
-    use super::*;
-    use blaze_export::sign;
-    use blaze_own::cap;
+    use super::{check_release_gates, compare_binaries, path_result, read_artifact};
+    #[cfg(unix)]
+    use super::{FACT_SHIM, SHIM_REFUSAL, check_fact_shim};
+    use blaze_export::{SequentialExportRunner, sign};
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+    use blaze_script::TempDir;
+    use std::{fs, io::{self, Write as _}};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -486,127 +492,142 @@ mod selftest {
     const SYMTAB: usize = TEXT + 8;
     const STRTAB: usize = SYMTAB + 16;
 
-    fn put(bytes: &mut [u8], at: usize, field: &[u8]) {
-        bytes[at..at + field.len()].copy_from_slice(field);
+    fn put(bytes: &mut [u8], at: usize, field: &[u8]) -> Result<(), String> {
+        let dest = bytes.get_mut(at..).and_then(|tail| tail.get_mut(..field.len()))
+            .ok_or_else(|| format!("fixture field of {} bytes at {at} exceeds buffer", field.len()))?;
+        dest.copy_from_slice(field);
+        Ok(())
     }
 
-    fn word(bytes: &mut [u8], at: usize, value: u32) {
-        put(bytes, at, &value.to_le_bytes());
+    fn word(bytes: &mut [u8], at: usize, value: u32) -> Result<(), String> {
+        put(bytes, at, &value.to_le_bytes())
     }
 
-    fn wide(bytes: &mut [u8], at: usize, value: u64) {
-        put(bytes, at, &value.to_le_bytes());
+    fn wide(bytes: &mut [u8], at: usize, value: u64) -> Result<(), String> {
+        put(bytes, at, &value.to_le_bytes())
+    }
+
+    fn field32(value: usize) -> Result<u32, String> {
+        u32::try_from(value).map_err(|e| format!("Mach-O fixture field {value} exceeds 32 bits: {e}"))
     }
 
     // MH_EXECUTE with one __TEXT section and one N_SECT symbol. Each optional
     // command changes just the gate that the fixture is meant to exercise.
-    fn macho(section: &str, symbol: &str, library: Option<&str>, bad_signature: bool, alloc: Alloc<'_>) -> Vec<u8> {
+    fn macho(section: &str, symbol: &str, library: Option<&str>, bad_signature: bool, alloc: Alloc<'_>) -> Result<Vec<u8>, String> {
         const IDENTIFIER: &str = "bootstrap-fixture";
-        let code_limit = (STRTAB + symbol.len() + 2).next_multiple_of(16);
-        let signature_size = sign::len(IDENTIFIER, code_limit as u64);
+        let code_limit = (STRTAB + symbol.len() + 2 + 15) & !15;
+        let limit = field32(code_limit)?;
+        let signature_size = u32::try_from(sign::len(IDENTIFIER, u64::from(limit)))
+            .map_err(|e| format!("Mach-O signature exceeds 32 bits: {e}"))?;
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
-        with alloc = alloc { bytes.resize(code_limit, 0); }
-        word(&mut bytes, 0, 0xfeed_facf);
-        word(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
-        word(&mut bytes, 12, 2); // MH_EXECUTE
+        with alloc = alloc { bytes.try_resize(code_limit, 0) }.map_err(|e| format!("allocating Mach-O fixture: {e:?}"))?;
+        word(&mut bytes, 0, 0xfeed_facf)?;
+        word(&mut bytes, 4, 0x0100_000c)?; // CPU_TYPE_ARM64
+        word(&mut bytes, 12, 2)?; // MH_EXECUTE
 
         let segment = 32;
-        word(&mut bytes, segment, 0x19); // LC_SEGMENT_64
-        word(&mut bytes, segment + 4, 152);
-        put(&mut bytes, segment + 8, b"__TEXT");
-        wide(&mut bytes, segment + 24, TEXT_ADDR - TEXT as u64);
-        wide(&mut bytes, segment + 32, 4096);
-        let file_size = SYMTAB as u64;
-        wide(&mut bytes, segment + 48, file_size);
-        word(&mut bytes, segment + 56, 5);
-        word(&mut bytes, segment + 60, 5);
-        word(&mut bytes, segment + 64, 1);
+        word(&mut bytes, segment, 0x19)?; // LC_SEGMENT_64
+        word(&mut bytes, segment + 4, 152)?;
+        put(&mut bytes, segment + 8, b"__TEXT")?;
+        let base = TEXT_ADDR - u64::from(field32(TEXT)?);
+        wide(&mut bytes, segment + 24, base)?;
+        wide(&mut bytes, segment + 32, 4096)?;
+        let file_size = u64::from(field32(SYMTAB)?);
+        wide(&mut bytes, segment + 48, file_size)?;
+        word(&mut bytes, segment + 56, 5)?;
+        word(&mut bytes, segment + 60, 5)?;
+        word(&mut bytes, segment + 64, 1)?;
         let row = segment + 72;
-        put(&mut bytes, row, section.as_bytes());
-        put(&mut bytes, row + 16, b"__TEXT");
-        wide(&mut bytes, row + 32, TEXT_ADDR);
-        wide(&mut bytes, row + 40, 4);
-        word(&mut bytes, row + 48, TEXT as u32);
-        word(&mut bytes, row + 52, 2);
-        word(&mut bytes, row + 64, 0x8000_0400);
-        word(&mut bytes, TEXT, 0xd65f_03c0); // ret
+        put(&mut bytes, row, section.as_bytes())?;
+        put(&mut bytes, row + 16, b"__TEXT")?;
+        wide(&mut bytes, row + 32, TEXT_ADDR)?;
+        wide(&mut bytes, row + 40, 4)?;
+        word(&mut bytes, row + 48, field32(TEXT)?)?;
+        word(&mut bytes, row + 52, 2)?;
+        word(&mut bytes, row + 64, 0x8000_0400)?;
+        word(&mut bytes, TEXT, 0xd65f_03c0)?; // ret
 
         let sym = segment + 152;
-        word(&mut bytes, sym, 2); // LC_SYMTAB
-        word(&mut bytes, sym + 4, 24);
-        word(&mut bytes, sym + 8, SYMTAB as u32);
-        word(&mut bytes, sym + 12, 1);
-        word(&mut bytes, sym + 16, STRTAB as u32);
-        word(&mut bytes, sym + 20, (symbol.len() + 2) as u32);
-        word(&mut bytes, SYMTAB, 1);
-        put(&mut bytes, SYMTAB + 4, &[0x0f, 1]); // N_SECT | N_EXT, section 1
-        wide(&mut bytes, SYMTAB + 8, TEXT_ADDR);
-        put(&mut bytes, STRTAB + 1, symbol.as_bytes());
+        word(&mut bytes, sym, 2)?; // LC_SYMTAB
+        word(&mut bytes, sym + 4, 24)?;
+        word(&mut bytes, sym + 8, field32(SYMTAB)?)?;
+        word(&mut bytes, sym + 12, 1)?;
+        word(&mut bytes, sym + 16, field32(STRTAB)?)?;
+        word(&mut bytes, sym + 20, field32(symbol.len() + 2)?)?;
+        word(&mut bytes, SYMTAB, 1)?;
+        put(&mut bytes, SYMTAB + 4, &[0x0f, 1])?; // N_SECT | N_EXT, section 1
+        wide(&mut bytes, SYMTAB + 8, TEXT_ADDR)?;
+        put(&mut bytes, STRTAB + 1, symbol.as_bytes())?;
 
         let mut command = sym + 24;
         let mut count = 2;
         if let Some(library) = library {
-            let size = (24 + library.len() + 1).next_multiple_of(8);
-            word(&mut bytes, command, 0xc); // LC_LOAD_DYLIB
-            word(&mut bytes, command + 4, size as u32);
-            word(&mut bytes, command + 8, 24);
-            put(&mut bytes, command + 24, library.as_bytes());
+            let size = (24 + library.len() + 1 + 7) & !7;
+            word(&mut bytes, command, 0xc)?; // LC_LOAD_DYLIB
+            word(&mut bytes, command + 4, field32(size)?)?;
+            word(&mut bytes, command + 8, 24)?;
+            put(&mut bytes, command + 24, library.as_bytes())?;
             command += size;
             count += 1;
         }
         // __LINKEDIT contains the symbol table, strings and aligned signature.
-        let linkedit_size = code_limit as u64 + signature_size - file_size;
-        word(&mut bytes, command, 0x19); // LC_SEGMENT_64
-        word(&mut bytes, command + 4, 72);
-        put(&mut bytes, command + 8, b"__LINKEDIT");
-        wide(&mut bytes, command + 24, TEXT_ADDR - TEXT as u64 + 4096);
-        wide(&mut bytes, command + 32, 4096);
-        wide(&mut bytes, command + 40, file_size);
-        wide(&mut bytes, command + 48, linkedit_size);
-        word(&mut bytes, command + 56, 1);
-        word(&mut bytes, command + 60, 1);
+        let linkedit_size = u64::from(limit) + u64::from(signature_size) - file_size;
+        word(&mut bytes, command, 0x19)?; // LC_SEGMENT_64
+        word(&mut bytes, command + 4, 72)?;
+        put(&mut bytes, command + 8, b"__LINKEDIT")?;
+        wide(&mut bytes, command + 24, base + 4096)?;
+        wide(&mut bytes, command + 32, 4096)?;
+        wide(&mut bytes, command + 40, file_size)?;
+        wide(&mut bytes, command + 48, linkedit_size)?;
+        word(&mut bytes, command + 56, 1)?;
+        word(&mut bytes, command + 60, 1)?;
         command += 72;
 
-        word(&mut bytes, command, 0x1d); // LC_CODE_SIGNATURE
-        word(&mut bytes, command + 4, 16);
-        word(&mut bytes, command + 8, code_limit as u32);
-        word(&mut bytes, command + 12, signature_size as u32);
+        word(&mut bytes, command, 0x1d)?; // LC_CODE_SIGNATURE
+        word(&mut bytes, command + 4, 16)?;
+        word(&mut bytes, command + 8, limit)?;
+        word(&mut bytes, command + 12, signature_size)?;
         command += 16;
-        word(&mut bytes, 16, count + 2);
-        word(&mut bytes, 20, (command - 32) as u32);
+        word(&mut bytes, 16, count + 2)?;
+        word(&mut bytes, 20, field32(command - 32)?)?;
         // The exporter emits the SuperBlob and hashes the signed pages with SHA-256.
-        with alloc = alloc { sign::sign(&mut bytes, IDENTIFIER, file_size, true); }
+        let signed = with alloc = alloc {
+            sign::sign_par(&mut bytes, IDENTIFIER, file_size, true, &SequentialExportRunner)
+        }.map_err(|e| format!("signing Mach-O fixture: {e}"))?;
+        if !signed {
+            return Err("Mach-O fixture signature is not representable".to_owned());
+        }
         if bad_signature {
             let first_hash = code_limit + sign::BLOB_HEADER + sign::DIRECTORY_HEADER + IDENTIFIER.len() + 1;
-            bytes[first_hash] ^= 1;
+            *bytes.as_mut_slice().get_mut(first_hash).ok_or("Mach-O signature has no first hash")? ^= 1;
         }
-        bytes.as_slice().to_vec()
+        Ok(bytes.as_slice().to_vec())
     }
 
     // Sectionless ELF64 with a PT_NOTE containing a four-byte GNU build ID.
-    fn elf(build_id: bool) -> [u8; 140] {
+    fn elf(build_id: bool) -> Result<[u8; 140], String> {
         let mut bytes = [0; 140];
-        put(&mut bytes, 0, b"\x7fELF\x02\x01\x01");
-        put(&mut bytes, 16, &2u16.to_le_bytes()); // ET_EXEC
-        put(&mut bytes, 18, &183u16.to_le_bytes()); // EM_AARCH64
-        word(&mut bytes, 20, 1);
-        wide(&mut bytes, 32, 64);
-        put(&mut bytes, 52, &64u16.to_le_bytes());
-        put(&mut bytes, 54, &56u16.to_le_bytes());
+        put(&mut bytes, 0, b"\x7fELF\x02\x01\x01")?;
+        put(&mut bytes, 16, &2u16.to_le_bytes())?; // ET_EXEC
+        put(&mut bytes, 18, &183u16.to_le_bytes())?; // EM_AARCH64
+        word(&mut bytes, 20, 1)?;
+        wide(&mut bytes, 32, 64)?;
+        put(&mut bytes, 52, &64u16.to_le_bytes())?;
+        put(&mut bytes, 54, &56u16.to_le_bytes())?;
         if build_id {
-            put(&mut bytes, 56, &1u16.to_le_bytes());
-            word(&mut bytes, 64, 4); // PT_NOTE
-            wide(&mut bytes, 72, 120);
-            wide(&mut bytes, 96, 20);
-            wide(&mut bytes, 104, 20);
-            wide(&mut bytes, 112, 4);
-            word(&mut bytes, 120, 4);
-            word(&mut bytes, 124, 4);
-            word(&mut bytes, 128, 3); // NT_GNU_BUILD_ID
-            put(&mut bytes, 132, b"GNU\0");
-            put(&mut bytes, 136, b"test");
+            put(&mut bytes, 56, &1u16.to_le_bytes())?;
+            word(&mut bytes, 64, 4)?; // PT_NOTE
+            wide(&mut bytes, 72, 120)?;
+            wide(&mut bytes, 96, 20)?;
+            wide(&mut bytes, 104, 20)?;
+            wide(&mut bytes, 112, 4)?;
+            word(&mut bytes, 120, 4)?;
+            word(&mut bytes, 124, 4)?;
+            word(&mut bytes, 128, 3)?; // NT_GNU_BUILD_ID
+            put(&mut bytes, 132, b"GNU\0")?;
+            put(&mut bytes, 136, b"test")?;
         }
-        bytes
+        Ok(bytes)
     }
 
     fn require_rejection<T>(result: Result<T, String>, expected: &str) -> Result<(), String> {
@@ -621,7 +642,7 @@ mod selftest {
         let tmp = TempDir::new("bootstrap-fixpoint-").map_err(|error| error.to_string())?;
         let left = tmp.path().join("stage2");
         let right = tmp.path().join("stage3");
-        let mut clean = macho("__text", "_main", None, false, alloc);
+        let mut clean = macho("__text", "_main", None, false, alloc)?;
         // Cross two 64 KiB read boundaries, then end with a short read.
         clean.resize(2 * 64 * 1024 + 17, 0xa5);
         path_result(&left, fs::write(&left, &clean))?;
@@ -633,7 +654,7 @@ mod selftest {
             return Err("streaming BLAKE3 disagrees with one-shot hashing".to_owned());
         }
         let mut changed = clean.clone();
-        changed[TEXT + 1] ^= 1;
+        *changed.get_mut(TEXT + 1).ok_or("Mach-O fixture lacks second text byte")? ^= 1;
         path_result(&right, fs::write(&right, &changed))?;
         require_rejection(
             compare_binaries(&left, &a, &right, &read_artifact(&right)?, alloc),
@@ -642,10 +663,10 @@ mod selftest {
     }
 
     pub(super) fn release_gates(alloc: Alloc<'_>) -> Result<(), String> {
-        let clean = macho("__text", "_main", Some("/usr/lib/libSystem.B.dylib"), false, alloc);
+        let clean = macho("__text", "_main", Some("/usr/lib/libSystem.B.dylib"), false, alloc)?;
         check_release_gates(&clean, false, alloc)?;
         require_rejection(check_release_gates(&clean, true, alloc), "missing PGO cold section")?;
-        check_release_gates(&macho("__text_cold", "_main", None, false, alloc), true, alloc)?;
+        check_release_gates(&macho("__text_cold", "_main", None, false, alloc)?, true, alloc)?;
         for (symbol, library, bad_signature, expected) in [
             ("_main", Some("/usr/lib/libiconv.2.dylib"), false, "unexpected libiconv"),
             ("_main", Some("@rpath/libcustom.dylib"), false, "unexpected dynamic library"),
@@ -653,11 +674,11 @@ mod selftest {
             ("__blaze_trap_stub", None, false, "stub symbol __blaze_trap_stub"),
             ("_main", None, true, "invalid Mach-O code signature on page 0"),
         ] {
-            let bytes = macho("__text", symbol, library, bad_signature, alloc);
+            let bytes = macho("__text", symbol, library, bad_signature, alloc)?;
             require_rejection(check_release_gates(&bytes, false, alloc), expected)?;
         }
-        check_release_gates(&elf(true), false, alloc)?;
-        require_rejection(check_release_gates(&elf(false), false, alloc), "missing ELF build ID")
+        check_release_gates(&elf(true)?, false, alloc)?;
+        require_rejection(check_release_gates(&elf(false)?, false, alloc), "missing ELF build ID")
     }
 
     #[cfg(unix)]
@@ -685,22 +706,29 @@ mod selftest {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Asked, input, selftest};
+
+    #[track_caller]
+    fn must_ok(result: Result<(), String>) {
+        if let Err(error) = result {
+            panic!("bootstrap selftest failed: {error}");
+        }
+    }
 
     #[test]
     fn streamed_hash_and_byte_diff() {
-        selftest::fixpoint(blaze_own::testing::heap().alloc()).unwrap();
+        must_ok(selftest::fixpoint(blaze_own::testing::heap().alloc()));
     }
 
     #[test]
     fn binary_release_gates() {
-        selftest::release_gates(blaze_own::testing::heap().alloc()).unwrap();
+        must_ok(selftest::release_gates(blaze_own::testing::heap().alloc()));
     }
 
     #[cfg(unix)]
     #[test]
     fn fact_shim_must_refuse() {
-        selftest::fact_shim().unwrap();
+        must_ok(selftest::fact_shim());
     }
 
     #[test]

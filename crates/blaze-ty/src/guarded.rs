@@ -1,19 +1,41 @@
 //! Keeps canonical buffers paired with their teardown capability behind ordinary Rust APIs.
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-type WithAlloc<'a, T> = (T, Alloc<'a>);
-pub(crate) type Guard<'a, T> = LinearGuard<WithAlloc<'a, T>, fn(WithAlloc<'a, T>)>;
+// Only Drop can empty the slot, so every borrow sees the initialized pair.
+pub(crate) struct Guard<'a, T: DropWith<Alloc<'a>>> {
+    pair: Option<(T, Alloc<'a>)>,
+}
 
 pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guard<'a, T> {
-    fn release<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] (value, alloc): WithAlloc<'a, T>) {
-        value.drop_with(alloc);
+    Guard { pair: Some((value, alloc)) }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Guard<'a, T> {
+    fn drop(&mut self) {
+        if let Some((value, alloc)) = blaze_own::take_option(&mut self.pair) {
+            value.drop_with(alloc);
+        }
     }
-    let release_fn: fn(WithAlloc<'a, T>) = release::<T>;
-    LinearGuard::new((value, alloc), release_fn)
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Deref for Guard<'a, T> {
+    type Target = (T, Alloc<'a>);
+
+    fn deref(&self) -> &Self::Target {
+        let Some(pair) = &self.pair else { unreachable!() };
+        pair
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guard<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let Some(pair) = &mut self.pair else { unreachable!() };
+        pair
+    }
 }
 
 /// A capability vector that retains its teardown context across ordinary return boundaries.
@@ -30,8 +52,15 @@ impl<T> Drop for GuardedVec<'_, T> {
 }
 
 impl<'a, T> GuardedVec<'a, T> {
+    /// Arm one local per field before teardown starts. Locals drop in reverse
+    /// declaration order, including when another field's deallocation unwinds.
     #[inline]
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+    pub(crate) fn take_from(field: &mut Vec<T>, alloc: Alloc<'a>) -> Self {
+        Self(blaze_own::replace_linear(field, Vec::new()), alloc)
+    }
+
+    #[inline]
+    pub(crate) const fn new_in(alloc: Alloc<'a>) -> Self {
         Self(Vec::new(), alloc)
     }
 
@@ -48,11 +77,6 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn allocator(&self) -> Alloc<'a> {
-        self.1
-    }
-
-    #[inline]
     pub fn as_slice(&self) -> &[T] {
         self.0.as_slice()
     }
@@ -60,11 +84,6 @@ impl<'a, T> GuardedVec<'a, T> {
     #[inline]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         self.0.as_mut_slice()
-    }
-
-    #[inline]
-    pub(crate) fn capacity(&self) -> usize {
-        self.0.capacity()
     }
 
     #[inline]
@@ -78,11 +97,6 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    #[inline]
     pub fn push(&mut self, value: T) {
         with alloc = self.1 { self.0.push(value) }
     }
@@ -93,27 +107,11 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn extend_from_slice(&mut self, values: &[T])
-    where
-        T: Clone,
-    {
-        with alloc = self.1 { self.0.extend_from_slice(values) }
-    }
-
-    #[inline]
     pub fn resize(&mut self, len: usize, value: T)
     where
         T: Clone,
     {
         with alloc = self.1 { self.0.resize(len, value) }
-    }
-
-    #[inline]
-    pub(crate) fn dedup(&mut self)
-    where
-        T: Copy + PartialEq,
-    {
-        self.dedup_by(|a, b| *a == *b);
     }
 
     #[inline]

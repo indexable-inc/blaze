@@ -52,7 +52,7 @@ impl Nav {
                 (None, true) => 0,
                 (None, false) => n - 1,
                 (Some(i), true) => (i + 1) % n,
-                (Some(i), false) => (i + n - 1) % n,
+                (Some(i), false) => i.checked_sub(1).unwrap_or(n - 1),
             };
             at = Some(next);
             if choosable(next) {
@@ -72,7 +72,7 @@ pub fn light(e: EntityView<'_>, hot: bool) {
         (false, true) => {
             e.remove(Lit::id());
         }
-        _ => {}
+        (true, true) | (false, false) => {}
     }
 }
 

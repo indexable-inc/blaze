@@ -17,15 +17,18 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_own::Alloc;
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
-    mach_egraph::UnionFind,
-    dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead, filled},
-    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32,
+    mach_egraph::{EClass, UnionFind, reindex},
+    dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead},
+    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
+    GuardedVec,
     Block, Flags, Func, Op, Ty, View,
     arith::{binary, iconst_value, sext, unary, wide_value},
     verify,
@@ -107,14 +110,46 @@ pub struct SuperoptOutput<A: Allocator> {
 
 type EId = u32;
 
-#[inline]
-fn trunc_u64(v: u128) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+// Only these binary operations can enter the graph. Costing and rewriting
+// both match this closed set, including when a new operation is added.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Bin {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    Ashr,
+}
+
+impl Bin {
+    fn op(self) -> Op {
+        match self {
+            Bin::Add => Op::Add,
+            Bin::Sub => Op::Sub,
+            Bin::Mul => Op::Mul,
+            Bin::And => Op::And,
+            Bin::Or => Op::Or,
+            Bin::Xor => Op::Xor,
+            Bin::Shl => Op::Shl,
+            Bin::Lshr => Op::Lshr,
+            Bin::Ashr => Op::Ashr,
+        }
+    }
+}
+
+enum PureOp {
+    Iconst,
+    IconstWide,
+    Unary(Op),
+    Binary(Bin),
 }
 
 /// One pure scalar integer e-node inside a single basic block's e-graph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ENode {
     /// Opaque external value (defined outside the block or by a non-pure op), holding its original LIR inst id.
     Var(u32),
@@ -123,12 +158,12 @@ enum ENode {
     /// Unary pure op (`Neg`, `Not`).
     Unary(Op, EId),
     /// Binary pure op (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `Shl`, `Lshr`, `Ashr`).
-    Binary(Op, EId, EId),
+    Binary(Bin, EId, EId),
 }
 
 impl ENode {
     #[inline]
-    fn canonicalize(self, uf: &mut UnionFind<impl Allocator>) -> Self {
+    fn canonicalize(self, uf: &mut UnionFind<'_>) -> Self {
         match self {
             ENode::Var(v) => ENode::Var(v),
             ENode::Const(c) => ENode::Const(c),
@@ -136,7 +171,7 @@ impl ENode {
             ENode::Binary(op, a, b) => {
                 let fa = uf.find(a);
                 let fb = uf.find(b);
-                if matches!(op, Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor) && fa > fb {
+                if matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) && fa > fb {
                     ENode::Binary(op, fb, fa)
                 } else {
                     ENode::Binary(op, fa, fb)
@@ -146,29 +181,22 @@ impl ENode {
     }
 }
 
-struct EClass<A: Allocator> {
-    ty: Ty,
-    bits: u32,
-    nodes: Vec<ENode, A>,
-    const_val: Option<u64>,
-}
-
-struct EGraph<A: Allocator> {
-    uf: UnionFind<A>,
-    classes: Vec<EClass<A>, A>,
+struct EGraph<'a, A: Allocator> {
+    uf: UnionFind<'a>,
+    classes: GuardedVec<'a, EClass<'a, ENode>>,
+    owners: Map<(Ty, ENode), EId, FixedState, A>,
     total_nodes: u32,
     max_nodes: u32,
-    alloc: A,
 }
 
-impl<A: Allocator + Copy> EGraph<A> {
-    fn new(max_nodes: u32, alloc: A) -> Self {
+impl<'a, A: Allocator + Copy> EGraph<'a, A> {
+    fn new(max_nodes: u32, alloc: A, scratch: Alloc<'a>) -> Self {
         Self {
-            uf: UnionFind::new(64, alloc),
-            classes: Vec::with_capacity_in(64, alloc),
+            uf: UnionFind::new(64, scratch),
+            classes: scratch_vec(64, scratch),
+            owners: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
             total_nodes: 0,
             max_nodes,
-            alloc,
         }
     }
 
@@ -180,28 +208,19 @@ impl<A: Allocator + Copy> EGraph<A> {
     /// Looks up or inserts `node` of scalar type `ty` (`bits` wide), returning its canonical class id.
     fn add(&mut self, node: ENode, ty: Ty, bits: u32) -> Option<EId> {
         let canon = node.canonicalize(&mut self.uf);
-        // Linear search over existing active classes (bounded by `max_nodes <= 1024`, deterministic).
-        for id in 0..self.classes.len() {
-            let id_e = to_u32(id);
-            if self.uf.find(id_e) != id_e {
-                continue;
-            }
-            if let Some(cls) = self.classes.get(id)
-                && cls.ty == ty
-                && cls.nodes.scan_for(&canon).is_some()
-            {
-                return Some(id_e);
-            }
+        if let Some(&id) = self.owners.get(&(ty, canon)) {
+            return Some(self.uf.find(id));
         }
         if self.total_nodes >= self.max_nodes {
             return None;
         }
         let id = self.uf.make_set();
-        let mut nodes = Vec::with_capacity_in(4, self.alloc);
+        let mut nodes = scratch_vec(4, self.classes.1);
         nodes.push(canon);
+        self.owners.insert((ty, canon), id);
         let const_val = match canon {
             ENode::Const(c) => Some(c),
-            _ => None,
+            ENode::Var(..) | ENode::Unary(..) | ENode::Binary(..) => None,
         };
         self.classes.push(EClass { ty, bits, nodes, const_val });
         self.total_nodes += 1;
@@ -218,82 +237,83 @@ impl<A: Allocator + Copy> EGraph<A> {
         let keep = self.uf.union(ra, rb);
         let drop = if keep == ra { rb } else { ra };
         let drop_const = self.classes.get(to_idx(drop)).and_then(|c| c.const_val);
-        if let Some(kc) = self.classes.get_mut(to_idx(keep))
-            && kc.const_val.is_none()
-        {
-            kc.const_val = drop_const;
+        if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
+            kc.const_val = kc.const_val.or(drop_const);
         }
         // Move nodes from dropped class into kept class (deduplicated).
-        let mut moved: Vec<ENode, A> = Vec::new_in(self.alloc);
+        let mut moved = scratch_vec(0, self.classes.1);
         if let Some(dc) = self.classes.get_mut(to_idx(drop)) {
             core::mem::swap(&mut moved, &mut dc.nodes);
         }
         if let Some(kc) = self.classes.get_mut(to_idx(keep)) {
-            for n in moved {
-                if kc.nodes.scan_for(&n).is_none() {
-                    kc.nodes.push(n);
-                }
-            }
+            with alloc = kc.nodes.1 { kc.nodes.extend_from_slice(moved.as_slice()) };
         }
         true
     }
 
-    /// Re-canonicalizes all e-nodes after unions and merges congruence-equivalent classes.
-    fn rebuild(&mut self) {
-        loop {
-            let mut merged_any = false;
-            for cid in 0..self.classes.len() {
-                let cid_e = to_u32(cid);
-                let root = self.uf.find(cid_e);
-                if root != cid_e {
-                    continue;
-                }
-                let mut i = 0;
-                while let Some(old) = self.classes.get(cid).and_then(|c| c.nodes.get(i).copied()) {
-                    let new = old.canonicalize(&mut self.uf);
-                    if new != old {
-                        if let Some(cls) = self.classes.get_mut(cid) {
-                            if cls.nodes.scan_for(&new).is_some() {
-                                cls.nodes.remove_swap(i);
-                                continue;
-                            }
-                            set_at(&mut cls.nodes, i, new);
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            // Congruence closure: if two distinct root classes share an identical canonical e-node + type, union them.
-            'outer: for i in 0..self.classes.len() {
-                let i_e = to_u32(i);
-                if self.uf.find(i_e) != i_e {
-                    continue;
-                }
-                let Some(ty_i) = self.classes.get(i).map(|c| c.ty) else {
-                    continue;
-                };
-                for j in (i + 1)..self.classes.len() {
-                    let j_e = to_u32(j);
-                    if self.uf.find(j_e) != j_e {
-                        continue;
-                    }
-                    let overlap = match (self.classes.get(i), self.classes.get(j)) {
-                        (Some(ci), Some(cj)) if cj.ty == ty_i => {
-                            ci.nodes.iter().any(|n| cj.nodes.scan_for(n).is_some())
-                        }
-                        _ => false,
-                    };
-                    if overlap {
-                        self.union(i_e, j_e);
-                        merged_any = true;
-                        break 'outer;
-                    }
-                }
-            }
-            if !merged_any {
-                break;
+    fn shift_left(&mut self, x: EId, k: u32, ty: Ty, bits: u32) -> Option<EId> {
+        if k >= bits {
+            return None;
+        }
+        let kc = self.add(ENode::Const(u64::from(k)), ty, bits)?;
+        self.add(ENode::Binary(Bin::Shl, x, kc), ty, bits)
+    }
+
+    /// Factor out trailing zeros, then synthesize the odd part as 2^k ± 1.
+    fn multiply_const(&mut self, x: EId, c: u64, ty: Ty, bits: u32) -> Option<EId> {
+        if c <= 1 {
+            return None;
+        }
+        let m = c.trailing_zeros();
+        let odd = c >> m;
+        if odd == 1 {
+            return self.shift_left(x, m, ty, bits);
+        }
+        let product = if (odd - 1).is_power_of_two() {
+            let sh = self.shift_left(x, (odd - 1).trailing_zeros(), ty, bits)?;
+            self.add(ENode::Binary(Bin::Add, x, sh), ty, bits)?
+        } else if m == 0 && odd < u64::MAX && (odd + 1).is_power_of_two() {
+            let sh = self.shift_left(x, (odd + 1).trailing_zeros(), ty, bits)?;
+            self.add(ENode::Binary(Bin::Sub, sh, x), ty, bits)?
+        } else {
+            return None;
+        };
+        if m == 0 { Some(product) } else { self.shift_left(product, m, ty, bits) }
+    }
+
+    /// Only child patterns are sampled. Every parent is still visited. At
+    /// most 8 × 8 pairs per parent, even when all classes alias one child.
+    fn alternatives(&self, id: EId) -> [Option<ENode>; 8] {
+        let mut nodes = [None; 8];
+        if let Some(class) = self.classes.get(to_idx(id)) {
+            for (slot, &node) in nodes.iter_mut().zip(class.nodes.iter()) {
+                *slot = Some(node);
             }
         }
+        nodes
+    }
+
+    /// A chain of congruences can otherwise require a full scan per level.
+    /// Never use a partly rebuilt graph for another round or extraction.
+    fn rebuild(&mut self) -> bool {
+        let mut merges = scratch_vec(0, self.classes.1);
+        const MAX_REINDEX_PASSES: usize = 8;
+        for _ in 0..MAX_REINDEX_PASSES {
+            reindex(
+                &mut self.uf,
+                &mut self.classes,
+                &mut self.owners,
+                &mut merges,
+                ENode::canonicalize,
+            );
+            if merges.is_empty() {
+                return true;
+            }
+            for &(a, b) in merges.as_slice() {
+                self.union(a, b);
+            }
+        }
+        false
     }
 }
 
@@ -330,9 +350,8 @@ fn is_single_mov_const(val: u64) -> bool {
 /// - `and/or/xor(a, not(b))` -> `bic` / `orn` / `eon`
 /// - `add/sub(a, imm12)` -> immediate ALU (0 extra cost for constant)
 fn a64_node_cost<A: Allocator>(
-    eg: &EGraph<A>,
+    eg: &EGraph<'_, A>,
     node: ENode,
-    bits: u32,
     best_cost: &[u32],
     best_node: &[Option<ENode>],
     arch: AArch64MicroArch,
@@ -360,8 +379,7 @@ fn a64_node_cost<A: Allocator>(
                 16
             }
         }
-        ENode::Unary(Op::Neg | Op::Not, a) => at(best_cost, to_idx(a)).saturating_add(10),
-        ENode::Unary(_, a) => at(best_cost, to_idx(a)).saturating_add(12),
+        ENode::Unary(_, a) => at(best_cost, to_idx(a)).saturating_add(10),
         ENode::Binary(op, a, b) => {
             let ai = to_idx(a);
             let bi = to_idx(b);
@@ -374,7 +392,7 @@ fn a64_node_cost<A: Allocator>(
 
             // Check AArch64 fused patterns (only pay children's operand cost, NOT intermediate op cost!).
             match op {
-                Op::Add => {
+                Bin::Add => {
                     // Immediate add (`add rd, rn, #imm12`): constant costs 0!
                     if const_b.is_some_and(|v| v <= 4095) {
                         return ca.saturating_add(10);
@@ -383,24 +401,24 @@ fn a64_node_cost<A: Allocator>(
                         return cb.saturating_add(10);
                     }
                     // Fused `add rd, a, b, lsl/lsr #k` (1 cycle total!).
-                    if let Some(ENode::Binary(Op::Shl | Op::Lshr, sb, sk)) = best_b
-                        && eg.classes.get(to_idx(sk)).and_then(|c| c.const_val).is_some()
-                    {
-                        return ca.saturating_add(at(best_cost, to_idx(sb))).saturating_add(10);
+                    if let Some(ENode::Binary(Bin::Shl | Bin::Lshr, sb, sk)) = best_b {
+                        if eg.classes.get(to_idx(sk)).and_then(|c| c.const_val).is_some() {
+                            return ca.saturating_add(at(best_cost, to_idx(sb))).saturating_add(10);
+                        }
                     }
-                    if let Some(ENode::Binary(Op::Shl | Op::Lshr, sa, sk)) = best_a
-                        && eg.classes.get(to_idx(sk)).and_then(|c| c.const_val).is_some()
-                    {
-                        return cb.saturating_add(at(best_cost, to_idx(sa))).saturating_add(10);
+                    if let Some(ENode::Binary(Bin::Shl | Bin::Lshr, sa, sk)) = best_a {
+                        if eg.classes.get(to_idx(sk)).and_then(|c| c.const_val).is_some() {
+                            return cb.saturating_add(at(best_cost, to_idx(sa))).saturating_add(10);
+                        }
                     }
                     // Fused `madd rd, x, y, acc`.
-                    if let Some(ENode::Binary(Op::Mul, mx, my)) = best_a {
+                    if let Some(ENode::Binary(Bin::Mul, mx, my)) = best_a {
                         return at(best_cost, to_idx(mx))
                             .saturating_add(at(best_cost, to_idx(my)))
                             .saturating_add(cb)
                             .saturating_add(fused_madd_cost);
                     }
-                    if let Some(ENode::Binary(Op::Mul, mx, my)) = best_b {
+                    if let Some(ENode::Binary(Bin::Mul, mx, my)) = best_b {
                         return at(best_cost, to_idx(mx))
                             .saturating_add(at(best_cost, to_idx(my)))
                             .saturating_add(ca)
@@ -408,18 +426,18 @@ fn a64_node_cost<A: Allocator>(
                     }
                     ca.saturating_add(cb).saturating_add(10)
                 }
-                Op::Sub => {
+                Bin::Sub => {
                     if const_b.is_some_and(|v| v <= 4095) {
                         return ca.saturating_add(10);
                     }
                     // Fused `sub rd, a, b, lsl #k`.
-                    if let Some(ENode::Binary(Op::Shl, sb, sk)) = best_b
-                        && eg.classes.get(to_idx(sk)).and_then(|c| c.const_val).is_some()
-                    {
-                        return ca.saturating_add(at(best_cost, to_idx(sb))).saturating_add(10);
+                    if let Some(ENode::Binary(Bin::Shl, sb, sk)) = best_b {
+                        if eg.classes.get(to_idx(sk)).and_then(|c| c.const_val).is_some() {
+                            return ca.saturating_add(at(best_cost, to_idx(sb))).saturating_add(10);
+                        }
                     }
                     // Fused `msub rd, x, y, acc`.
-                    if let Some(ENode::Binary(Op::Mul, mx, my)) = best_b {
+                    if let Some(ENode::Binary(Bin::Mul, mx, my)) = best_b {
                         return at(best_cost, to_idx(mx))
                             .saturating_add(at(best_cost, to_idx(my)))
                             .saturating_add(ca)
@@ -427,7 +445,7 @@ fn a64_node_cost<A: Allocator>(
                     }
                     ca.saturating_add(cb).saturating_add(10)
                 }
-                Op::And | Op::Or | Op::Xor => {
+                Bin::And | Bin::Or | Bin::Xor => {
                     // Fused `bic` / `orn` / `eon`: `op(a, not(b))` = 1 instruction!
                     if let Some(ENode::Unary(Op::Not, nb)) = best_b {
                         return ca.saturating_add(at(best_cost, to_idx(nb))).saturating_add(10);
@@ -436,7 +454,7 @@ fn a64_node_cost<A: Allocator>(
                         return cb.saturating_add(at(best_cost, to_idx(na))).saturating_add(10);
                     }
                     // Low bitmask `x & (2^k - 1)` -> `ubfm` (0 extra const cost).
-                    if op == Op::And {
+                    if op == Bin::And {
                         let is_mask = |v: u64| v > 0 && v < u64::MAX && v.wrapping_add(1).is_power_of_two();
                         if const_b.is_some_and(is_mask) {
                             return ca.saturating_add(10);
@@ -447,28 +465,22 @@ fn a64_node_cost<A: Allocator>(
                     }
                     ca.saturating_add(cb).saturating_add(10)
                 }
-                Op::Shl | Op::Lshr | Op::Ashr => {
+                Bin::Shl | Bin::Lshr | Bin::Ashr => {
                     // Immediate shift (`lsl/lsr/asr #k`): constant shift amount costs 0!
                     if const_b.is_some() {
                         return ca.saturating_add(10);
                     }
                     ca.saturating_add(cb).saturating_add(10)
                 }
-                Op::Mul => {
-                    let _ = bits;
-                    ca.saturating_add(cb).saturating_add(mul_cost)
-                }
-                _ => ca.saturating_add(cb).saturating_add(12),
+                Bin::Mul => ca.saturating_add(cb).saturating_add(mul_cost),
             }
         }
     }
 }
 
 /// Runs one round of AArch64-oriented rewrite rules across all active e-classes.
-fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
-    let wave_allocator = blaze_own::Erased::new(eg.alloc);
-    let wave_alloc = wave_allocator.handle();
-    let mut unions: Vec<(EId, EId), A> = Vec::new_in(eg.alloc);
+fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<'_, A>) -> Option<u32> {
+    let mut unions = scratch_vec(0, eg.classes.1);
     let num_classes = eg.classes.len();
 
     for cid in 0..num_classes {
@@ -484,13 +496,10 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
         };
         let mask = mask_of(bits);
 
-        // Snapshot nodes in this class to avoid borrow conflict during `eg.add`.
-        let mut snap: Vec<ENode, A> = Vec::with_capacity_in(node_len, eg.alloc);
-        if let Some(cls) = eg.classes.get(cid) {
-            snap.extend_from_slice(&cls.nodes);
-        }
-
-        for node in snap {
+        // add only appends new classes. Unions are deferred, so the original
+        // nodes stay at stable indices and no class copy is necessary.
+        for index in 0..node_len {
+            let node = *eg.classes.get(cid)?.nodes.get(index)?;
             if eg.at_budget() {
                 break;
             }
@@ -498,22 +507,19 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                 ENode::Unary(op, a) => {
                     let ra = eg.uf.find(a);
                     // Constant fold unary.
-                    if let Some(ca) = eg.classes.get(to_idx(ra)).and_then(|c| c.const_val) {
-                        let res = trunc_u64(unary(op, u128::from(ca), bits)) & mask;
+                    let ca = eg.classes.get(to_idx(ra)).and_then(|c| c.const_val);
+                    if let Some(value) = ca.and_then(|v| unary(op, u128::from(v), bits)) {
+                        let res = trunc_u64(value) & mask;
                         if let Some(c_id) = eg.add(ENode::Const(res), ty, bits) {
                             unions.push((cid_e, c_id));
                         }
                     }
                     // Involution: `neg(neg(x)) == x`, `not(not(x)) == x`.
-                    let mut inner_snap: Vec<ENode, A> = Vec::new_in(eg.alloc);
-                    if let Some(cls) = eg.classes.get(to_idx(ra)) {
-                        inner_snap.extend_from_slice(&cls.nodes);
-                    }
-                    for in_node in inner_snap {
-                        if let ENode::Unary(iop, x) = in_node
-                            && iop == op
-                        {
-                            unions.push((cid_e, x));
+                    for &in_node in eg.alternatives(ra).iter().flatten() {
+                        if let ENode::Unary(iop, x) = in_node {
+                            if iop == op {
+                                unions.push((cid_e, x));
+                            }
                         }
                     }
                 }
@@ -524,43 +530,42 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                     let cb = eg.classes.get(to_idx(rb)).and_then(|c| c.const_val);
 
                     // 1. Exact constant folding.
-                    if let (Some(va), Some(vb)) = (ca, cb)
-                        && let Ok(res) = binary(op, u128::from(va), u128::from(vb), bits)
-                        && let Some(c_id) = eg.add(ENode::Const(trunc_u64(res) & mask), ty, bits)
-                    {
-                        unions.push((cid_e, c_id));
+                    if let (Some(va), Some(vb)) = (ca, cb) {
+                        if let Ok(res) = binary(op.op(), u128::from(va), u128::from(vb), bits) {
+                            if let Some(c_id) = eg.add(ENode::Const(trunc_u64(res) & mask), ty, bits) {
+                                unions.push((cid_e, c_id));
+                            }
+                        }
                     }
 
                     // 2. Algebraic identities & shift-add constant-multiply synthesis.
                     match op {
-                        Op::Add => {
+                        Bin::Add => {
                             if cb == Some(0) {
                                 unions.push((cid_e, ra));
                             } else if ca == Some(0) {
                                 unions.push((cid_e, rb));
                             } else if ra == rb {
                                 // `x + x == x << 1`
-                                if let Some(one) = eg.add(ENode::Const(1), ty, bits)
-                                    && let Some(sh) = eg.add(ENode::Binary(Op::Shl, ra, one), ty, bits)
-                                {
+                                if let Some(sh) = eg.shift_left(ra, 1, ty, bits) {
                                     unions.push((cid_e, sh));
                                 }
                             }
                         }
-                        Op::Sub => {
+                        Bin::Sub => {
                             if cb == Some(0) {
                                 unions.push((cid_e, ra));
                             } else if ra == rb {
                                 if let Some(z) = eg.add(ENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
                                 }
-                            } else if ca == Some(0)
-                                && let Some(neg) = eg.add(ENode::Unary(Op::Neg, rb), ty, bits)
-                            {
-                                unions.push((cid_e, neg));
+                            } else if ca == Some(0) {
+                                if let Some(neg) = eg.add(ENode::Unary(Op::Neg, rb), ty, bits) {
+                                    unions.push((cid_e, neg));
+                                }
                             }
                         }
-                        Op::Mul => {
+                        Bin::Mul => {
                             if ca == Some(0) || cb == Some(0) {
                                 if let Some(z) = eg.add(ENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
@@ -571,66 +576,13 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 unions.push((cid_e, rb));
                             } else {
                                 // Synthesize AArch64 shift-add sequences for constant multipliers!
-                                let pair = if let Some(c) = cb {
-                                    Some((ra, c))
-                                } else if let Some(c) = ca {
-                                    Some((rb, c))
-                                } else {
-                                    None
-                                };
-                                if let Some((x, c)) = pair {
-                                    if c > 1 && c.is_power_of_two() {
-                                        let k = c.trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) = eg.add(ENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) = eg.add(ENode::Binary(Op::Shl, x, kc), ty, bits)
-                                        {
-                                            unions.push((cid_e, sh));
-                                        }
-                                    } else if c > 2 && (c - 1).is_power_of_two() {
-                                        // `x * (2^k + 1) -> add(x, shl(x, k))` = ONE AArch64 `add_lsl`!
-                                        let k = (c - 1).trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) = eg.add(ENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) = eg.add(ENode::Binary(Op::Shl, x, kc), ty, bits)
-                                            && let Some(sum) = eg.add(ENode::Binary(Op::Add, x, sh), ty, bits)
-                                        {
-                                            unions.push((cid_e, sum));
-                                        }
-                                    } else if c >= 7 && c < u64::MAX && (c + 1).is_power_of_two() {
-                                        // `x * (2^k - 1) -> sub(shl(x, k), x)` (2 single-cycle ALU ops vs mov+mul!)
-                                        let k = (c + 1).trailing_zeros();
-                                        if k < bits
-                                            && let Some(kc) = eg.add(ENode::Const(u64::from(k)), ty, bits)
-                                            && let Some(sh) = eg.add(ENode::Binary(Op::Shl, x, kc), ty, bits)
-                                            && let Some(diff) = eg.add(ENode::Binary(Op::Sub, sh, x), ty, bits)
-                                        {
-                                            unions.push((cid_e, diff));
-                                        }
-                                    } else if c > 4 && c % 2 == 0 {
-                                        // `x * ((2^k + 1) << m)` e.g. 6, 10, 12, 18, 20, 24, 36, 40 -> `(x + (x << k)) << m`!
-                                        let m = c.trailing_zeros();
-                                        let odd = c >> m;
-                                        if odd > 2 && (odd - 1).is_power_of_two() {
-                                            let k = (odd - 1).trailing_zeros();
-                                            if k < bits
-                                                && m < bits
-                                                && let (Some(kc), Some(mc)) = (
-                                                    eg.add(ENode::Const(u64::from(k)), ty, bits),
-                                                    eg.add(ENode::Const(u64::from(m)), ty, bits),
-                                                )
-                                                && let Some(sh1) = eg.add(ENode::Binary(Op::Shl, x, kc), ty, bits)
-                                                && let Some(sum) = eg.add(ENode::Binary(Op::Add, x, sh1), ty, bits)
-                                                && let Some(sh2) = eg.add(ENode::Binary(Op::Shl, sum, mc), ty, bits)
-                                            {
-                                                unions.push((cid_e, sh2));
-                                            }
-                                        }
-                                    }
+                                let pair = cb.map(|c| (ra, c)).or_else(|| ca.map(|c| (rb, c)));
+                                if let Some(prod) = pair.and_then(|(x, c)| eg.multiply_const(x, c, ty, bits)) {
+                                    unions.push((cid_e, prod));
                                 }
                             }
                         }
-                        Op::And => {
+                        Bin::And => {
                             if ca == Some(0) || cb == Some(0) {
                                 if let Some(z) = eg.add(ENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
@@ -641,7 +593,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 unions.push((cid_e, rb));
                             }
                         }
-                        Op::Or => {
+                        Bin::Or => {
                             if ca == Some(mask) || cb == Some(mask) {
                                 if let Some(m) = eg.add(ENode::Const(mask), ty, bits) {
                                     unions.push((cid_e, m));
@@ -652,7 +604,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 unions.push((cid_e, rb));
                             }
                         }
-                        Op::Xor => {
+                        Bin::Xor => {
                             if ra == rb {
                                 if let Some(z) = eg.add(ENode::Const(0), ty, bits) {
                                     unions.push((cid_e, z));
@@ -665,49 +617,32 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 if let Some(nt) = eg.add(ENode::Unary(Op::Not, ra), ty, bits) {
                                     unions.push((cid_e, nt));
                                 }
-                            } else if ca == Some(mask)
-                                && let Some(nt) = eg.add(ENode::Unary(Op::Not, rb), ty, bits)
-                            {
-                                unions.push((cid_e, nt));
+                            } else if ca == Some(mask) {
+                                if let Some(nt) = eg.add(ENode::Unary(Op::Not, rb), ty, bits) {
+                                    unions.push((cid_e, nt));
+                                }
                             }
                         }
-                        Op::Shl | Op::Lshr | Op::Ashr => {
-                            if let Some(sh) = cb
-                                && (sh % u64::from(bits)) == 0
-                            {
+                        Bin::Shl | Bin::Lshr | Bin::Ashr => {
+                            if cb.is_some_and(|sh| sh % u64::from(bits) == 0) {
                                 unions.push((cid_e, ra));
                             }
                         }
-                        _ => {}
-                    }
-
-                    // 3. Structural multi-node rewrites: factoring, associativity, De Morgan, cancellation.
-                    let mut a_nodes = blaze_own::LinearGuard::new(
-                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                        move |v: blaze_own::cap::Vec<ENode>| with alloc = wave_alloc { v.free() },
-                    );
-                    let mut b_nodes = blaze_own::LinearGuard::new(
-                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-                        move |v: blaze_own::cap::Vec<ENode>| with alloc = wave_alloc { v.free() },
-                    );
-                    if let Some(cls) = eg.classes.get(to_idx(ra)) {
-                        with alloc = wave_alloc { a_nodes.extend_from_slice(&cls.nodes) };
-                    }
-                    if let Some(cls) = eg.classes.get(to_idx(rb)) {
-                        with alloc = wave_alloc { b_nodes.extend_from_slice(&cls.nodes) };
                     }
 
                     match op {
-                        Op::Add | Op::Sub => {
+                        Bin::Add | Bin::Sub => {
+                            let a_nodes = eg.alternatives(ra);
+                            let b_nodes = eg.alternatives(rb);
                             // Factor common multiplier: `(x * c) +/- (y * c) -> (x +/- y) * c`
                             // Factor common shift: `(x << k) +/- (y << k) -> (x +/- y) << k`
-                            for &an in a_nodes.iter() {
+                            for &an in a_nodes.iter().flatten() {
                                 if eg.at_budget() {
                                     break;
                                 }
-                                if let ENode::Binary(Op::Mul, x1, x2) = an {
-                                    for &bn in b_nodes.iter() {
-                                        if let ENode::Binary(Op::Mul, y1, y2) = bn {
+                                if let ENode::Binary(Bin::Mul, x1, x2) = an {
+                                    for &bn in b_nodes.iter().flatten() {
+                                        if let ENode::Binary(Bin::Mul, y1, y2) = bn {
                                             let common = if x2 == y2 {
                                                 Some((x1, y1, x2))
                                             } else if x1 == y1 {
@@ -719,30 +654,34 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                             } else {
                                                 None
                                             };
-                                            if let Some((lhs, rhs, factor)) = common
-                                                && let Some(comb) = eg.add(ENode::Binary(op, lhs, rhs), ty, bits)
-                                                && let Some(prod) = eg.add(ENode::Binary(Op::Mul, comb, factor), ty, bits)
-                                            {
+                                            let Some((lhs, rhs, factor)) = common else { continue };
+                                            let Some(comb) = eg.add(ENode::Binary(op, lhs, rhs), ty, bits) else {
+                                                break;
+                                            };
+                                            if let Some(prod) = eg.add(ENode::Binary(Bin::Mul, comb, factor), ty, bits) {
                                                 unions.push((cid_e, prod));
                                             }
                                         }
                                     }
-                                } else if let ENode::Binary(Op::Shl, x, k1) = an {
-                                    for &bn in b_nodes.iter() {
-                                        if let ENode::Binary(Op::Shl, y, k2) = bn
-                                            && k1 == k2
-                                            && let Some(comb) = eg.add(ENode::Binary(op, x, y), ty, bits)
-                                            && let Some(sh) = eg.add(ENode::Binary(Op::Shl, comb, k1), ty, bits)
-                                        {
+                                } else if let ENode::Binary(Bin::Shl, x, k1) = an {
+                                    for &bn in b_nodes.iter().flatten() {
+                                        let ENode::Binary(Bin::Shl, y, k2) = bn else { continue };
+                                        if k1 != k2 {
+                                            continue;
+                                        }
+                                        let Some(comb) = eg.add(ENode::Binary(op, x, y), ty, bits) else {
+                                            break;
+                                        };
+                                        if let Some(sh) = eg.add(ENode::Binary(Bin::Shl, comb, k1), ty, bits) {
                                             unions.push((cid_e, sh));
                                         }
                                     }
                                 }
                             }
                             // Cancellation: `(x + y) - y == x`, `(x - y) + y == x`.
-                            if op == Op::Sub {
-                                for &an in a_nodes.iter() {
-                                    if let ENode::Binary(Op::Add, x, y) = an {
+                            if op == Bin::Sub {
+                                for &an in a_nodes.iter().flatten() {
+                                    if let ENode::Binary(Bin::Add, x, y) = an {
                                         if y == rb {
                                             unions.push((cid_e, x));
                                         } else if x == rb {
@@ -751,72 +690,53 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                     }
                                 }
                             } else {
-                                for &an in a_nodes.iter() {
-                                    if let ENode::Binary(Op::Sub, x, y) = an
-                                        && y == rb
-                                    {
-                                        unions.push((cid_e, x));
+                                for &an in a_nodes.iter().flatten() {
+                                    if let ENode::Binary(Bin::Sub, x, y) = an {
+                                        if y == rb {
+                                            unions.push((cid_e, x));
+                                        }
                                     }
                                 }
-                                for &bn in b_nodes.iter() {
-                                    if let ENode::Binary(Op::Sub, x, y) = bn
-                                        && y == ra
-                                    {
-                                        unions.push((cid_e, x));
-                                    }
-                                }
-                            }
-                        }
-                        Op::And => {
-                            // De Morgan: `(!x) & (!y) -> !(x | y)`.
-                            for &an in a_nodes.iter() {
-                                if let ENode::Unary(Op::Not, x) = an {
-                                    for &bn in b_nodes.iter() {
-                                        if let ENode::Unary(Op::Not, y) = bn
-                                            && let Some(or_xy) = eg.add(ENode::Binary(Op::Or, x, y), ty, bits)
-                                            && let Some(not_or) = eg.add(ENode::Unary(Op::Not, or_xy), ty, bits)
-                                        {
-                                            unions.push((cid_e, not_or));
+                                for &bn in b_nodes.iter().flatten() {
+                                    if let ENode::Binary(Bin::Sub, x, y) = bn {
+                                        if y == ra {
+                                            unions.push((cid_e, x));
                                         }
                                     }
                                 }
                             }
-                            // Absorption: `x & (x | y) == x`.
-                            for &bn in b_nodes.iter() {
-                                if let ENode::Binary(Op::Or, x, y) = bn
-                                    && (x == ra || y == ra)
-                                {
-                                    unions.push((cid_e, ra));
+                        }
+                        Bin::And | Bin::Or => {
+                            let a_nodes = eg.alternatives(ra);
+                            let b_nodes = eg.alternatives(rb);
+                            let dual = if op == Bin::And { Bin::Or } else { Bin::And };
+                            // Any two complements in the same class have equivalent
+                            // inputs, so one witness per side suffices for De Morgan.
+                            let complement = |node: &ENode| {
+                                if let ENode::Unary(Op::Not, x) = *node { Some(x) } else { None }
+                            };
+                            let x = a_nodes.iter().flatten().find_map(complement);
+                            let y = b_nodes.iter().flatten().find_map(complement);
+                            if let (Some(x), Some(y)) = (x, y) {
+                                let combined = eg.add(ENode::Binary(dual, x, y), ty, bits);
+                                if let Some(not) = combined.and_then(|v| eg.add(ENode::Unary(Op::Not, v), ty, bits)) {
+                                    unions.push((cid_e, not));
                                 }
                             }
-                        }
-                        Op::Or => {
-                            // De Morgan: `(!x) | (!y) -> !(x & y)`.
-                            for &an in a_nodes.iter() {
-                                if let ENode::Unary(Op::Not, x) = an {
-                                    for &bn in b_nodes.iter() {
-                                        if let ENode::Unary(Op::Not, y) = bn
-                                            && let Some(and_xy) = eg.add(ENode::Binary(Op::And, x, y), ty, bits)
-                                            && let Some(not_and) = eg.add(ENode::Unary(Op::Not, and_xy), ty, bits)
-                                        {
-                                            unions.push((cid_e, not_and));
-                                        }
+                            // Absorption: x & (x | y) == x, and its dual.
+                            for &bn in b_nodes.iter().flatten() {
+                                if let ENode::Binary(inner, x, y) = bn {
+                                    if inner == dual && (x == ra || y == ra) {
+                                        unions.push((cid_e, ra));
+                                        break;
                                     }
                                 }
                             }
-                            // Absorption: `x | (x & y) == x`.
-                            for &bn in b_nodes.iter() {
-                                if let ENode::Binary(Op::And, x, y) = bn
-                                    && (x == ra || y == ra)
-                                {
-                                    unions.push((cid_e, ra));
-                                }
-                            }
                         }
-                        Op::Xor => {
+                        Bin::Xor => {
                             // Cancellation: `(x ^ y) ^ y == x`.
-                            for &an in a_nodes.iter() {
-                                if let ENode::Binary(Op::Xor, x, y) = an {
+                            for &an in eg.alternatives(ra).iter().flatten() {
+                                if let ENode::Binary(Bin::Xor, x, y) = an {
                                     if y == rb {
                                         unions.push((cid_e, x));
                                     } else if x == rb {
@@ -824,8 +744,8 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                     }
                                 }
                             }
-                            for &bn in b_nodes.iter() {
-                                if let ENode::Binary(Op::Xor, x, y) = bn {
+                            for &bn in eg.alternatives(rb).iter().flatten() {
+                                if let ENode::Binary(Bin::Xor, x, y) = bn {
                                     if y == ra {
                                         unions.push((cid_e, x));
                                     } else if x == ra {
@@ -834,28 +754,28 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 }
                             }
                         }
-                        _ => {}
+                        Bin::Mul | Bin::Shl | Bin::Lshr | Bin::Ashr => {}
                     }
                 }
-                _ => {}
+                ENode::Var(..) | ENode::Const(..) => {}
             }
         }
     }
 
     let mut applied = 0u32;
-    for (a, b) in unions {
+    for &(a, b) in unions.as_slice() {
         if eg.union(a, b) {
             applied += 1;
         }
     }
-    if applied > 0 {
-        eg.rebuild();
+    if applied > 0 && !eg.rebuild() {
+        return None;
     }
-    applied
+    Some(applied)
 }
 
 #[inline]
-fn is_superopt_pure(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<u32> {
+fn pure_op(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<(PureOp, u32)> {
     if op.info().flags.meanings_only(flags).0 != 0 {
         return None;
     }
@@ -866,22 +786,43 @@ fn is_superopt_pure(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<u32> 
     if bits != 32 && bits != 64 {
         return None;
     }
-    match op {
-        Op::Iconst
-        | Op::IconstWide
-        | Op::Neg
-        | Op::Not
-        | Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr => Some(bits),
-        _ => None,
-    }
+    let kind = match op {
+        Op::Iconst => PureOp::Iconst,
+        Op::IconstWide => PureOp::IconstWide,
+        Op::Neg | Op::Not => PureOp::Unary(op),
+        Op::Add => PureOp::Binary(Bin::Add),
+        Op::Sub => PureOp::Binary(Bin::Sub),
+        Op::Mul => PureOp::Binary(Bin::Mul),
+        Op::And => PureOp::Binary(Bin::And),
+        Op::Or => PureOp::Binary(Bin::Or),
+        Op::Xor => PureOp::Binary(Bin::Xor),
+        Op::Shl => PureOp::Binary(Bin::Shl),
+        Op::Lshr => PureOp::Binary(Bin::Lshr),
+        Op::Ashr => PureOp::Binary(Bin::Ashr),
+        Op::Param | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Udiv | Op::Sdiv
+        | Op::Urem | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+        | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+        | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select
+        | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp
+        | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum
+        | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt
+        | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze
+        | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+        | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
+        | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle
+        | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
+        | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br
+        | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
+        | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => return None,
+    };
+    Some((kind, bits))
 }
 
 fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, value: u64, loc: u32) -> u32 {
@@ -903,7 +844,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
             func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
-            func.data.push(small.cast_unsigned());
+            func.data.push(u32::from_le_bytes(small.to_le_bytes()));
             func.attrs.push(0);
             func.locs.push(loc);
         }
@@ -930,7 +871,7 @@ enum MatFrame {
 
 fn materialize_class<A: Allocator + Copy>(
     cid: EId,
-    eg: &mut EGraph<A>,
+    eg: &mut EGraph<'_, A>,
     best_node: &[Option<ENode>],
     class_emitted: &mut [u32],
     visiting: &mut [bool],
@@ -1010,7 +951,7 @@ fn materialize_class<A: Allocator + Copy>(
                     ENode::Binary(op, a, b) => {
                         set_at(visiting, ri, true);
                         with alloc = wave_alloc { active.push(root) };
-                        with alloc = wave_alloc { frames.push(MatFrame::FinishBinary { root, op, ty }) };
+                        with alloc = wave_alloc { frames.push(MatFrame::FinishBinary { root, op: op.op(), ty }) };
                         with alloc = wave_alloc { frames.push(MatFrame::Enter(b)) };
                         with alloc = wave_alloc { frames.push(MatFrame::Enter(a)) };
                     }
@@ -1080,7 +1021,9 @@ pub fn superopt_a64<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
-    if view.blocks() == 0 {
+    // A derived value may be saved across suspension while its equivalent
+    // entry argument is rebound on resume (e.g. replacing x + 0 with x).
+    if view.blocks() == 0 || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
     }
 
@@ -1117,12 +1060,12 @@ pub fn superopt_a64<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups = Vec::new_in(alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
+    let mut fixups = scratch_vec(0, wave_alloc);
     let mut stats = SuperoptStats::default();
     let mut any_rewritten = false;
 
-    for b in 0..view.blocks() {
+    'blocks: for b in 0..view.blocks() {
         let b_u32 = to_u32(b);
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at(view.block_kinds, b));
@@ -1142,7 +1085,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         for inst in range.start..range.end {
             let op = view.op(inst);
             let ty = Ty(at(view.tys, inst));
-            if is_superopt_pure(op, ty, Flags(at(view.flags, inst)), ptr_bits).is_some()
+            if pure_op(op, ty, Flags(at(view.flags, inst)), ptr_bits).is_some()
                 && !matches!(op, Op::Iconst | Op::IconstWide)
             {
                 pure_arith += 1;
@@ -1159,13 +1102,16 @@ pub fn superopt_a64<A: Allocator + Copy>(
         stats.blocks_superopted += 1;
 
         // 1. Build bounded E-Graph for all pure scalar integer ops in this block.
-        let mut eg = EGraph::new(opts.max_enodes.max(64), alloc);
-        let mut inst_eid: Vec<u32, A> = filled(range.len(), NONE, &alloc);
-        let mut orig_node: Vec<Option<ENode>, A> = filled(range.len(), None, &alloc);
+        let mut eg = EGraph::new(opts.max_enodes, alloc, wave_alloc);
+        let mut inst_eid = scratch_filled(range.len(), NONE, wave_alloc);
 
         // Helper to resolve an operand `v` to an EId (either in-block pure op or external `Var`).
-        let resolve_operand = |eg: &mut EGraph<A>, inst_eid: &[u32], v: u32, ty: Ty, bits: u32| -> Option<EId> {
+        let resolve_operand = |eg: &mut EGraph<'_, A>, inst_eid: &[u32], v: u32, ty: Ty, bits: u32| -> Option<EId> {
             let vi = to_idx(v);
+            // Two uses of unspecified bits need not denote the same value.
+            if view.op(vi) == Op::Uninit {
+                return None;
+            }
             if vi >= range.start && vi < range.end {
                 let eid = inst_eid.get(vi - range.start).copied().unwrap_or(NONE);
                 if eid != NONE {
@@ -1183,51 +1129,46 @@ pub fn superopt_a64<A: Allocator + Copy>(
             let rel = inst - range.start;
             let op = view.op(inst);
             let ty = Ty(at(view.tys, inst));
-            let Some(bits) = is_superopt_pure(op, ty, Flags(at(view.flags, inst)), ptr_bits) else {
+            let Some((kind, bits)) = pure_op(op, ty, Flags(at(view.flags, inst)), ptr_bits) else {
                 continue;
             };
             let mask = mask_of(bits);
-            let node_opt = match op {
-                Op::Iconst => {
+            let node_opt = match kind {
+                PureOp::Iconst => {
                     let v = trunc_u64(iconst_value(at(view.data, inst), bits)) & mask;
                     Some(ENode::Const(v))
                 }
-                Op::IconstWide => {
+                PureOp::IconstWide => {
                     let idx = to_idx(at(view.data, inst));
                     let w = to_idx(ty.const_words());
-                    let v = trunc_u64(wide_value(view.extra.get(idx..idx + w).unwrap_or(&[]), bits)) & mask;
+                    let words = view.extra.get(idx..).and_then(|tail| tail.get(..w))
+                        .ok_or(SimplifyError::Refused { inst, what: "invalid wide constant" })?;
+                    let v = trunc_u64(wide_value(words, bits)) & mask;
                     Some(ENode::Const(v))
                 }
-                Op::Neg | Op::Not => {
+                PureOp::Unary(op) => {
                     let src = at(view.data, inst);
                     resolve_operand(&mut eg, &inst_eid, src, ty, bits).map(|a| ENode::Unary(op, a))
                 }
-                Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr => {
+                PureOp::Binary(op) => {
                     let idx = to_idx(at(view.data, inst));
-                    let lhs = at(view.extra, idx);
-                    let rhs = at(view.extra, idx + 1);
-                    match (
-                        resolve_operand(&mut eg, &inst_eid, lhs, ty, bits),
-                        resolve_operand(&mut eg, &inst_eid, rhs, ty, bits),
-                    ) {
-                        (Some(a), Some(bv)) => Some(ENode::Binary(op, a, bv)),
-                        _ => None,
-                    }
+                    let Some(&[lhs, rhs, ..]) = view.extra.get(idx..) else {
+                        return Err(SimplifyError::Refused { inst, what: "invalid binary operands" });
+                    };
+                    let a = resolve_operand(&mut eg, &inst_eid, lhs, ty, bits);
+                    let b = resolve_operand(&mut eg, &inst_eid, rhs, ty, bits);
+                    a.zip(b).map(|(a, b)| ENode::Binary(op, a, b))
                 }
-                _ => None,
             };
-            if let Some(n) = node_opt
-                && let Some(eid) = eg.add(n, ty, bits)
-            {
+            if let Some(eid) = node_opt.and_then(|node| eg.add(node, ty, bits)) {
                 set_at(&mut inst_eid, rel, eid);
-                set_at(&mut orig_node, rel, Some(n));
             }
         }
 
         // Compute pre-saturation baseline cost for each class.
         let pre_classes = eg.classes.len();
-        let mut orig_cost: Vec<u32, A> = filled(pre_classes, u32::MAX / 4, &alloc);
-        let mut orig_best: Vec<Option<ENode>, A> = filled(pre_classes, None, &alloc);
+        let mut orig_cost = scratch_filled(pre_classes, u32::MAX / 4, wave_alloc);
+        let mut orig_best = scratch_filled(pre_classes, None, wave_alloc);
         for _ in 0..8 {
             let mut changed = false;
             for cid in 0..pre_classes {
@@ -1238,9 +1179,8 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 let Some(cls) = eg.classes.get(cid) else {
                     continue;
                 };
-                let bits = cls.bits;
-                for &n in &cls.nodes {
-                    let c = a64_node_cost(&eg, n, bits, &orig_cost, &orig_best, opts.microarch);
+                for &n in cls.nodes.as_slice() {
+                    let c = a64_node_cost(&eg, n, &orig_cost, &orig_best, opts.microarch);
                     if c < at(&orig_cost, cid) {
                         set_at(&mut orig_cost, cid, c);
                         set_at(&mut orig_best, cid, Some(n));
@@ -1255,7 +1195,14 @@ pub fn superopt_a64<A: Allocator + Copy>(
 
         // 2. Bounded multi-round equality saturation.
         for _ in 0..opts.max_iters {
-            let applied = saturate_round(&mut eg);
+            let Some(applied) = saturate_round(&mut eg) else {
+                stats.enodes_explored += eg.total_nodes;
+                for inst in range.start..range.end {
+                    let copied = copy_with_source_fixups(&view, inst, &val_map, &mut func, &mut fixups);
+                    set_at(&mut val_map, inst, copied);
+                }
+                continue 'blocks;
+            };
             stats.rewrites_applied += applied;
             if applied == 0 || eg.at_budget() {
                 break;
@@ -1265,8 +1212,8 @@ pub fn superopt_a64<A: Allocator + Copy>(
 
         // 3. Extract minimum AArch64-cost e-node for every root e-class (Bellman-Ford fixed point).
         let n_classes = eg.classes.len();
-        let mut best_cost: Vec<u32, A> = filled(n_classes, u32::MAX / 4, &alloc);
-        let mut best_node: Vec<Option<ENode>, A> = filled(n_classes, None, &alloc);
+        let mut best_cost = scratch_filled(n_classes, u32::MAX / 4, wave_alloc);
+        let mut best_node = scratch_filled(n_classes, None, wave_alloc);
         for _ in 0..16 {
             let mut changed = false;
             for cid in 0..n_classes {
@@ -1277,9 +1224,8 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 let Some(cls) = eg.classes.get(cid) else {
                     continue;
                 };
-                let bits = cls.bits;
-                for &n in &cls.nodes {
-                    let c = a64_node_cost(&eg, n, bits, &best_cost, &best_node, opts.microarch);
+                for &n in cls.nodes.as_slice() {
+                    let c = a64_node_cost(&eg, n, &best_cost, &best_node, opts.microarch);
                     if c < at(&best_cost, cid) {
                         set_at(&mut best_cost, cid, c);
                         set_at(&mut best_node, cid, Some(n));
@@ -1294,8 +1240,8 @@ pub fn superopt_a64<A: Allocator + Copy>(
 
         // 4. Emit instructions: for pure ops whose extracted e-class strictly beats baseline cost,
         //    materialize the optimal extracted DAG (memoized per e-class so shared subexpressions emit once!).
-        let mut class_emitted: Vec<u32, A> = filled(n_classes, NONE, &alloc);
-        let mut visiting: Vec<bool, A> = filled(n_classes, false, &alloc);
+        let mut class_emitted = scratch_filled(n_classes, NONE, wave_alloc);
+        let mut visiting = scratch_filled(n_classes, false, wave_alloc);
 
         for inst in range.start..range.end {
             let rel = inst - range.start;
@@ -1305,8 +1251,8 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 let eid_idx = to_idx(eid);
                 let before = if eid_idx < pre_classes { at(&orig_cost, eid_idx) } else { u32::MAX / 4 };
                 let after = at(&best_cost, to_idx(root));
-                if after < before
-                    && let Some(new_val) = materialize_class(
+                if after < before {
+                    if let Some(new_val) = materialize_class(
                         root,
                         &mut eg,
                         &best_node,
@@ -1317,13 +1263,13 @@ pub fn superopt_a64<A: Allocator + Copy>(
                         ptr_bits,
                         at(view.locs, inst),
                         alloc,
-                    )
-                {
-                    set_at(&mut val_map, inst, new_val);
-                    stats.cost_before += before;
-                    stats.cost_after += after;
-                    any_rewritten = true;
-                    continue;
+                    ) {
+                        set_at(&mut val_map, inst, new_val);
+                        stats.cost_before += before;
+                        stats.cost_after += after;
+                        any_rewritten = true;
+                        continue;
+                    }
                 }
             }
             let copied = copy_with_source_fixups(&view, inst, &val_map, &mut func, &mut fixups);
@@ -1351,12 +1297,35 @@ pub fn superopt_a64<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{EGraph, ENode, SuperoptOpts, superopt_a64};
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
+        Flags, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv},
     };
+
+    #[test]
+    fn rebuild_propagates_congruence_and_keeps_types_distinct() {
+        let heap = blaze_own::Erased::new(TestHeap);
+        let mut graph = EGraph::new(8, TestHeap, heap.handle());
+        let x = must_some(graph.add(ENode::Var(0), Ty::I64, 64));
+        let y = must_some(graph.add(ENode::Var(1), Ty::I64, 64));
+        let narrow = must_some(graph.add(ENode::Var(0), Ty::I32, 32));
+        let a = must_some(graph.add(ENode::Unary(Op::Neg, x), Ty::I64, 64));
+        let b = must_some(graph.add(ENode::Unary(Op::Neg, y), Ty::I64, 64));
+        let left = must_some(graph.add(ENode::Unary(Op::Not, a), Ty::I64, 64));
+        let right = must_some(graph.add(ENode::Unary(Op::Not, b), Ty::I64, 64));
+
+        assert_ne!(left, right);
+        assert!(graph.union(x, y));
+        assert!(graph.rebuild());
+        assert_eq!(graph.uf.find(left), graph.uf.find(right));
+        assert_ne!(graph.uf.find(x), graph.uf.find(narrow));
+        assert_eq!(graph.add(ENode::Unary(Op::Not, b), Ty::I64, 64), Some(left));
+        assert_eq!(graph.owners.len(), 5);
+    }
 
     #[test]
     fn superopt_synthesizes_shift_add_multiply_and_factors_distributive_sum() {
@@ -1381,8 +1350,8 @@ mod tests {
         let sum = b.binary(Op::Add, Flags::NONE, p1, p2);
         b.ret(&[sum]);
 
-        let func = b.finish_checked().unwrap();
-        let out = superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
 
         assert!(out.stats.cost_after < out.stats.cost_before, "expected cost drop: {:?}", out.stats);
         let wave_allocator_ops = blaze_own::Erased::new(alloc);
@@ -1399,8 +1368,8 @@ mod tests {
 
         for &(av, bval) in &[(0u64, 0u64), (1, 2), (7, 13), (u64::MAX, 42), (123_456, 789_012)] {
             let args = [Val::Int(av.into()), Val::Int(bval.into())];
-            let r_before = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-            let r_after = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+            let r_before = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+            let r_after = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
             assert_eq!(r_before, r_after, "superopt diverged on ({av}, {bval})");
             match r_after {
                 Outcome::Returned(vals) => {
@@ -1441,15 +1410,15 @@ mod tests {
         let res = b.binary(Op::Xor, Flags::NONE, dm, scancel);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
-        let out = superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         assert!(out.stats.cost_after < out.stats.cost_before, "expected cost drop: {:?}", out.stats);
         assert!(out.func.ops.len() < func.ops.len(), "expected fewer ops after superopt");
 
         for &(av, bval, xv, yv) in &[(0u64, 0u64, 1u64, 2u64), (0xff00, 0x0f0f, 17, 99), (u64::MAX, 123, 456, 789)] {
             let args = [Val::Int(av.into()), Val::Int(bval.into()), Val::Int(xv.into()), Val::Int(yv.into())];
-            let r_before = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-            let r_after = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+            let r_before = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+            let r_after = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
             assert_eq!(r_before, r_after, "superopt diverged");
         }
     }

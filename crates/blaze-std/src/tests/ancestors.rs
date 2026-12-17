@@ -32,8 +32,8 @@ struct Plan {
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
     let manifests = (0..tape.int_in(0..=4u64, "folders above")).map(|_| tape.int_in(0..=1u64, "a manifest") == 1).collect();
-    let top = tape.int_in(0..=5u64, "granted top") as u8;
-    let step = tape.int_in(0..=6u64, "step") as u8;
+    let top = tape.int_in(0..=5u8, "granted top");
+    let step = tape.int_in(0..=6u8, "step");
     Plan { seed, manifests, top, step }
 }
 
@@ -48,7 +48,7 @@ fn simulated(manifests: &[bool], top: u8, seed: u64, plant: Plant) -> Io {
         .iter()
         .enumerate()
         .map(|(at, &manifest)| {
-            let mut files = vec![(FileName::new("src/lib.rs").expect("a name"), vec![at as u8])];
+            let mut files = vec![(FileName::new("src/lib.rs").expect("a name"), vec![u8::try_from(at).expect("small ancestor index")])];
             if manifest {
                 files.push((FileName::new("Cargo.toml").expect("a name"), MANIFEST.to_vec()));
             }
@@ -82,7 +82,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         }
         let mut into = cx.bytes();
         ancestor.read_all(&cx, &path("src/lib.rs"), &mut into).map_err(|e| format!("read: {e}"))?;
-        if into.as_slice() != [at as u8] {
+        if into.as_slice() != [u8::try_from(at).expect("small ancestor index")] {
             return Err(format!("{ancestor:?}: src/lib.rs read {:?}", into.as_slice()));
         }
         // A name back down toward the start is refused: that file has a shorter name.
@@ -95,7 +95,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let step = fs.ancestor(&cx, plan.step);
     let want = match plan.step {
         0 => Some(AboveRefused::Root),
-        up if usize::from(up) > granted => Some(AboveRefused::PastTop { up, depth: granted as u8 }),
+        up if usize::from(up) > granted => Some(AboveRefused::PastTop { up, depth: u8::try_from(granted).expect("small grant depth") }),
         _ => None,
     };
     match (step, want) {

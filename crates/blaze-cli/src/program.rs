@@ -95,6 +95,7 @@ pub(crate) fn run<'h>(
     root: &'h Dir<ReadWrite>,
     launch: &Launch<'_>,
     picked: &crate::run_package::Program<'_>,
+    program_unit: blaze_id::CrateItemKey,
     units: blaze_drive::Key,
     native: Option<crate::engine_native::NativeSend<'_>>,
     builder: blaze_ladder::code_records::Builder,
@@ -134,7 +135,6 @@ pub(crate) fn run<'h>(
     frame: &Frame,
 ) -> Result<u8, CliError> {
     let cx = cx.span("blaze run: the program");
-    let package = picked.package;
     let run_verified_id = blaze_ids::ContentId::of(RUN_VERIFIED_DOMAIN, &pgo_keys.start_list().id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     if let Err(why) = verified.load_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest) {
@@ -164,7 +164,8 @@ pub(crate) fn run<'h>(
     crate::own_process::run_own(
         &cx,
         launch,
-        package,
+        picked,
+        program_unit,
         builder,
         front,
         procs,
@@ -293,7 +294,8 @@ fn profile_overflow(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame
     let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = Bytes::new_in(frame, "the root manifest");
     crate::sweep::read_checkout_file(cx, root, root_manifest, &mut bytes)?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
+    let text = core::str::from_utf8(bytes.as_slice())
+        .map_err(|why| refused(&format_args!("the root manifest {root_manifest} is not UTF-8: {why}")))?;
     let erased = blaze_own::Erased::new(frame);
     let on = profile::overflow_checks(text, ManifestId(0), root_manifest, which, erased.handle()).map_err(|e| refused(&e))?;
     Ok(if on { OverflowChecks::On } else { OverflowChecks::Off })
@@ -319,7 +321,8 @@ fn profile_panic(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame: &
     let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = Bytes::new_in(frame, "the root manifest");
     crate::sweep::read_checkout_file(cx, root, root_manifest, &mut bytes)?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
+    let text = core::str::from_utf8(bytes.as_slice())
+        .map_err(|why| refused(&format_args!("the root manifest {root_manifest} is not UTF-8: {why}")))?;
     let erased = blaze_own::Erased::new(frame);
     panic::panic_strategy(text, ManifestId(0), root_manifest, which, erased.handle()).map_err(|e| refused(&e))
 }
@@ -332,7 +335,7 @@ pub fn dev_panic(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> Result<blaze_
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Path, encode_launch_grants_wire_parts, is_remote_checkout};
 
     #[test]
     fn encode_grants_wire_fails_closed_on_remote_checkout_and_encodes_capabilities() {

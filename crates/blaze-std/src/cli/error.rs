@@ -147,13 +147,19 @@ pub fn damerau_levenshtein(a: &str, b: &str) -> Option<usize> {
 
     let mut j = 0usize;
     while j <= n {
-        prev1[j] = j as u8;
+        let Ok(distance) = u8::try_from(j) else {
+            return None;
+        };
+        prev1[j] = distance;
         j += 1;
     }
 
     let mut i = 1usize;
     while i <= m {
-        curr[0] = i as u8;
+        let Ok(distance) = u8::try_from(i) else {
+            return None;
+        };
+        curr[0] = distance;
         let mut row_min = curr[0];
         let a_i = ab[i - 1].to_ascii_lowercase();
 
@@ -297,9 +303,8 @@ pub fn suggest_long_option<'a>(spec: &'a CommandSpec<'a>, query: &str) -> Option
     let builtin_version = spec.version.is_some() && !has_long(spec, "version");
 
     // 1. Single-character `--v` targeting a declared `-v` short flag/option.
-    if query.len() == 1
-        && let Some(ch) = query.chars().next()
-    {
+    if query.len() == 1 {
+        let ch = query.chars().next()?;
         for f in spec.flags {
             if !f.hidden && f.short == Some(ch) {
                 return Some(f.long);
@@ -384,15 +389,13 @@ pub fn suggest_short_option<'a>(spec: &'a CommandSpec<'a>, ch: char) -> Option<&
     if !ch.is_ascii_alphanumeric() {
         return None;
     }
-    let target = ch.to_ascii_lowercase() as u8;
+    let target = ch.to_ascii_lowercase();
     let builtin_help = !has_long(spec, "help");
     let builtin_version = spec.version.is_some() && !has_long(spec, "version");
 
     let mut found: Option<&'a str> = None;
     let mut consider = |cand: &'a str| -> bool {
-        if let Some(&first) = cand.as_bytes().first()
-            && first.to_ascii_lowercase() == target
-        {
+        if cand.as_bytes().first().is_some_and(|&b| char::from(b).to_ascii_lowercase() == target) {
             if found.is_some() {
                 return false;
             }
@@ -519,9 +522,7 @@ fn locate_failure<'a>(
             return FailureContext { active, path, path_len, bad_idx: Some(idx) };
         }
 
-        if let Some(rest) = arg.strip_prefix('-')
-            && !rest.is_empty()
-        {
+        if let Some(rest) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
             for (byte_pos, ch) in rest.char_indices() {
                 if (ch == 'h' && !has_short(active, 'h'))
                     || (ch == 'V' && !has_short(active, 'V') && active.version.is_some())
@@ -640,7 +641,16 @@ fn locate_failure<'a>(
             a.starts_with('-') && !a.starts_with("--") && a.contains(flag)
         }),
         CliError::RenamedCommand { old, .. } => args.iter().position(|&a| a == old),
-        _ => None,
+        CliError::PassthroughNotAllowed { .. }
+        | CliError::MissingValue { .. }
+        | CliError::MissingRequiredOpt { .. }
+        | CliError::MissingRequiredPositional { .. }
+        | CliError::DuplicateOpt { .. }
+        | CliError::UnexpectedValue { .. }
+        | CliError::UnexpectedPositional { .. }
+        | CliError::InvalidValue { .. }
+        | CliError::InvalidPossibleValue { .. }
+        | CliError::Alloc(_) => None,
     };
 
     FailureContext { active, path, path_len, bad_idx }
@@ -690,7 +700,19 @@ fn write_suggested_command<W: fmt::Write>(
             }
             Replacement::Subcommand(ren.new_cmd)
         }
-        _ => return Ok(false),
+        CliError::UnknownSubcommand { suggestion: None, .. }
+        | CliError::UnknownFlag { suggestion: None, .. }
+        | CliError::UnknownShort { suggestion: None, .. }
+        | CliError::PassthroughNotAllowed { .. }
+        | CliError::MissingValue { .. }
+        | CliError::MissingRequiredOpt { .. }
+        | CliError::MissingRequiredPositional { .. }
+        | CliError::DuplicateOpt { .. }
+        | CliError::UnexpectedValue { .. }
+        | CliError::UnexpectedPositional { .. }
+        | CliError::InvalidValue { .. }
+        | CliError::InvalidPossibleValue { .. }
+        | CliError::Alloc(_) => return Ok(false),
     };
 
     let Some(bad_idx) = ctx.bad_idx else {
@@ -720,11 +742,11 @@ fn write_suggested_command<W: fmt::Write>(
                 Replacement::LongFlag(s) => {
                     out.write_str("--")?;
                     write_safe_str(out, s)?;
-                    if let Some(rest) = arg.strip_prefix("--")
-                        && let Some((_, val)) = rest.split_once('=')
-                    {
-                        out.write_char('=')?;
-                        write_shell_token(out, val)?;
+                    if let Some(rest) = arg.strip_prefix("--") {
+                        if let Some((_, val)) = rest.split_once('=') {
+                            out.write_char('=')?;
+                            write_shell_token(out, val)?;
+                        }
                     }
                 }
                 Replacement::ShortToLong { bad, long } => {
@@ -812,10 +834,10 @@ pub fn format_error_into<W: fmt::Write>(
         write_commands_footer(ctx.active, opts, palette, out)?;
     }
 
-    if let CliError::InvalidPossibleValue { allowed, .. } = *err
-        && show_possible
-    {
-        write_possible_values_footer(allowed, opts, palette, out)?;
+    if show_possible {
+        if let CliError::InvalidPossibleValue { allowed, .. } = *err {
+            write_possible_values_footer(allowed, opts, palette, out)?;
+        }
     }
 
     write_help_footer(ctx.path_slice(), opts, palette, out)?;
@@ -1111,8 +1133,8 @@ fn write_fix_box<W: fmt::Write>(
     let g = if opts.unicode { &UNICODE_BOX } else { &ASCII_BOX };
     let max_inner = usize::from(opts.width.max(20)).saturating_sub(INDENT + 2).max(16);
     // `  Did you mean   <cmd>  `
-    let row_content_w = 2 + LABEL.len() + GAP + cmd_width;
-    let desired_inner = (row_content_w + 2).max(TITLE.len() + 6);
+    let row_content_w = cmd_width.saturating_add(2 + LABEL.len() + GAP);
+    let desired_inner = row_content_w.saturating_add(2).max(TITLE.len() + 6);
     let min_inner = 42usize.min(max_inner);
     let inner = desired_inner.clamp(min_inner, max_inner);
 
@@ -1185,7 +1207,8 @@ fn write_commands_footer<W: fmt::Write>(
         }
         let sep_w = if first { 0 } else { 2 };
         let name_w = sub.name.len();
-        if opts.box_chrome && !first && col + sep_w + name_w > max_cols {
+        let next_col = col.saturating_add(sep_w).saturating_add(name_w);
+        if opts.box_chrome && !first && next_col > max_cols {
             write!(out, "{}", palette.dim.paint(","))?;
             out.write_char('\n')?;
             write_spaces(out, CONT_INDENT)?;
@@ -1194,10 +1217,9 @@ fn write_commands_footer<W: fmt::Write>(
         } else {
             if !first {
                 write!(out, "{}", palette.dim.paint(", "))?;
-                col += 2;
             }
             write!(out, "{}", palette.dim.paint(sub.name))?;
-            col += name_w;
+            col = next_col;
         }
         first = false;
     }
@@ -1372,12 +1394,12 @@ impl fmt::Write for WidthMeasure {
         if s.is_ascii() {
             for &b in s.as_bytes() {
                 if (0x20..=0x7e).contains(&b) {
-                    self.width += 1;
+                    self.width = self.width.saturating_add(1);
                 }
             }
         } else {
             for ch in s.chars() {
-                self.width += char_width(ch);
+                self.width = self.width.saturating_add(char_width(ch));
             }
         }
         Ok(())

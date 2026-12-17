@@ -51,44 +51,48 @@ fn alloc() -> Alloc<'static> {
 /// value placed in the return register by its caller.
 fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> RecordBytes<'static> {
     let mut record = Emitted::new_in(alloc());
-    let (at, kind, addend) = if platform.is_x86_64() {
-        for _ in 0..nops {
-            record.code.push(0x90);
-        }
-        if let Some(value) = value {
-            record.code.push(0xB8); // mov eax, imm32
-            record.code.extend_from_slice(&u32::from(value).to_le_bytes());
-        }
-        record.code.push(0xE9); // jmp rel32
-        let at = u32::try_from(record.code.len()).unwrap();
-        record.code.extend_from_slice(&[0; 4]);
-        (at, RelocKind::Pc32, -4)
-    } else {
-        for _ in 0..nops {
-            record.code.extend_from_slice(&ARM_NOP.to_le_bytes());
-        }
-        if let Some(value) = value {
-            let mov = 0x5280_0000 | (u32::from(value) << 5); // mov w0, imm16
-            record.code.extend_from_slice(&mov.to_le_bytes());
-        }
-        let at = u32::try_from(record.code.len()).unwrap();
-        record.code.extend_from_slice(&ARM_BRANCH.to_le_bytes());
-        (at, RelocKind::Branch26, 0)
-    };
-    let target = record.target(Target { space: Space::Func, symbol: target });
-    record.relocs.push(Reloc { at, in_relro: false, kind, target, addend });
-    encode_record(platform, record)
+    with alloc = record.allocator() {
+        let (at, kind, addend) = if platform.is_x86_64() {
+            for _ in 0..nops {
+                record.code.push(0x90);
+            }
+            if let Some(value) = value {
+                record.code.push(0xB8); // mov eax, imm32
+                record.code.extend_from_slice(&u32::from(value).to_le_bytes());
+            }
+            record.code.push(0xE9); // jmp rel32
+            let at = u32::try_from(record.code.len()).unwrap();
+            record.code.extend_from_slice(&[0; 4]);
+            (at, RelocKind::Pc32, -4)
+        } else {
+            for _ in 0..nops {
+                record.code.extend_from_slice(&ARM_NOP.to_le_bytes());
+            }
+            if let Some(value) = value {
+                let mov = 0x5280_0000 | (u32::from(value) << 5); // mov w0, imm16
+                record.code.extend_from_slice(&mov.to_le_bytes());
+            }
+            let at = u32::try_from(record.code.len()).unwrap();
+            record.code.extend_from_slice(&ARM_BRANCH.to_le_bytes());
+            (at, RelocKind::Branch26, 0)
+        };
+        let target = record.target(Target { space: Space::Func, symbol: target });
+        record.relocs.push(Reloc { at, in_relro: false, kind, target, addend });
+        encode_record(platform, record)
+    }
 }
 
 fn leaf(platform: Platform) -> RecordBytes<'static> {
     let mut record = Emitted::new_in(alloc());
-    if platform.is_x86_64() {
-        record.code.extend_from_slice(&[0x83, 0xC0, 0x01, 0xC3]); // add eax, 1; ret
-    } else {
-        record.code.extend_from_slice(&0x1100_0400u32.to_le_bytes()); // add w0, w0, #1
-        record.code.extend_from_slice(&ARM_RET.to_le_bytes());
+    with alloc = record.allocator() {
+        if platform.is_x86_64() {
+            record.code.extend_from_slice(&[0x83, 0xC0, 0x01, 0xC3]); // add eax, 1; ret
+        } else {
+            record.code.extend_from_slice(&0x1100_0400u32.to_le_bytes()); // add w0, w0, #1
+            record.code.extend_from_slice(&ARM_RET.to_le_bytes());
+        }
+        encode_record(platform, record)
     }
-    encode_record(platform, record)
 }
 
 fn encode_record(platform: Platform, mut record: Emitted<'static>) -> RecordBytes<'static> {
@@ -113,7 +117,7 @@ fn link(
         .zip(&records)
         .map(|(&symbol, bytes)| RecordFunction {
             symbol,
-            record: read(bytes).unwrap(),
+            record: read(bytes.as_slice()).unwrap(),
             tier: Tier::Optimized,
         })
         .collect();
@@ -280,7 +284,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         let unchanged_main = slot_bytes(&image, main_before).to_vec();
         let unchanged_header = range(&image, 0, initial.text_at).to_vec();
 
-        let in_place = patch(&image, &initial, helper, &call(platform, leaf, Some(41), 1));
+        let in_place = patch(&image, &initial, helper, call(platform, leaf, Some(41), 1).as_slice());
         assert_eq!(in_place.patched_atoms, 1);
         assert_eq!(in_place.relocated_atoms, 0);
         assert_eq!(in_place.link_times.aot_in_place_patched_atoms, 1);
@@ -301,7 +305,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         assert_branch(platform, &image, after, slot_of(&in_place.updated_slots, leaf));
 
         let nops = usize::try_from(before.slot_cap * 2).unwrap();
-        let moved = patch(&image, &in_place.updated_slots, helper, &call(platform, leaf, Some(62), nops));
+        let moved = patch(&image, &in_place.updated_slots, helper, call(platform, leaf, Some(62), nops).as_slice());
         assert_eq!(moved.patched_atoms, 1);
         assert_eq!(moved.relocated_atoms, 1);
         assert_eq!(moved.link_times.aot_full_relink_count, 0);
@@ -320,7 +324,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         assert_traps(platform, &slot_bytes(&image, grown)[usize::try_from(grown.code_len).unwrap()..]);
 
         let nops = usize::try_from(grown.slot_cap * 2).unwrap();
-        let moved_again = patch(&image, &moved.updated_slots, helper, &call(platform, leaf, Some(79), nops));
+        let moved_again = patch(&image, &moved.updated_slots, helper, call(platform, leaf, Some(79), nops).as_slice());
         assert_eq!(moved_again.relocated_atoms, 1);
         assert!(moved_again.updated_slots.free_holes().iter().any(|hole| hole.at == grown.at && hole.cap == grown.slot_cap));
         apply_patch_batch_to_slice(&mut image, &moved_again).unwrap();
@@ -354,7 +358,7 @@ fn incremental_refuses_invalid_baselines_and_exhausted_arena() {
         assert_eq!(slot_of(&slots, helper).slot_cap, 128);
         assert_eq!(slots.overflow_remaining(), 16);
         let edit = call(platform, leaf, Some(42), 200);
-        let changed = [(helper, read(&edit).unwrap())];
+        let changed = [(helper, read(edit.as_slice()).unwrap())];
         assert!(matches!(
             plan_records_par_incremental_patch(
                 &image, &slots, &[changed[0], changed[0]], alloc(), &SequentialExportRunner,

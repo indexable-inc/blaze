@@ -1,5 +1,6 @@
 //! Unit tests for first-class field-quantified predicates (`Pred::ForFields`).
 
+use blaze_own::Int as _;
 use core::mem::size_of;
 
 use blaze_own::Vec as OwnVec;
@@ -184,28 +185,26 @@ impl Facts for World {
             assoc,
             item_bounds: &[],
             portable: Portable::EMPTY,
-            digest: t.0 as u64,
+            digest: t.0.truncate_to::<u64>(),
         })
     }
 
     fn impls(&self, _: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> {
-        let impls: &'static [Def] = match (t, shape) {
-            (TR_CODEC, Shape::Int(IntTy::I32)) => &[IMPL_CODEC_I32, IMPL_CODEC_BLANKET],
-            (TR_CODEC, Shape::Bool) => &[IMPL_CODEC_BOOL, IMPL_CODEC_BLANKET],
-            (TR_CODEC, Shape::Adt(ADT_POS)) if self.with_explicit_pos_impl => {
+        let impls: &'static [Def] = match t {
+            TR_CODEC if shape == Shape::Int(IntTy::I32) => &[IMPL_CODEC_I32, IMPL_CODEC_BLANKET],
+            TR_CODEC if shape == Shape::Bool => &[IMPL_CODEC_BOOL, IMPL_CODEC_BLANKET],
+            TR_CODEC if shape == Shape::Adt(ADT_POS) && self.with_explicit_pos_impl => {
                 &[IMPL_CODEC_POS_EXPLICIT, IMPL_CODEC_BLANKET]
             }
-            (TR_CODEC, _) => &[IMPL_CODEC_BLANKET],
-            (TR_TAG, Shape::Int(IntTy::I32)) => &[IMPL_TAG_I32_U8],
-            (TR_TAG, Shape::Bool) => &[IMPL_TAG_BOOL_U8],
-            (TR_TAG, _) => &[],
-            (TR_COINDUCTIVE, Shape::Int(IntTy::I32)) => &[IMPL_COIND_I32, IMPL_COIND_BLANKET],
-            (TR_COINDUCTIVE, _) => &[IMPL_COIND_BLANKET],
-            (TR_ASSOC, Shape::Adt(ADT_WRAPPER)) => &[IMPL_ASSOC_WRAPPER],
-            (TR_ASSOC, _) => &[],
+            TR_CODEC => &[IMPL_CODEC_BLANKET],
+            TR_TAG if shape == Shape::Int(IntTy::I32) => &[IMPL_TAG_I32_U8],
+            TR_TAG if shape == Shape::Bool => &[IMPL_TAG_BOOL_U8],
+            TR_COINDUCTIVE if shape == Shape::Int(IntTy::I32) => &[IMPL_COIND_I32, IMPL_COIND_BLANKET],
+            TR_COINDUCTIVE => &[IMPL_COIND_BLANKET],
+            TR_ASSOC if shape == Shape::Adt(ADT_WRAPPER) => &[IMPL_ASSOC_WRAPPER],
             _ => &[],
         };
-        Ok(ImplSet { impls, columns: EMPTY_COLS, digest: impls.len() as u64 })
+        Ok(ImplSet { impls, columns: EMPTY_COLS, digest: crate::len64(impls.len()) })
     }
 
     fn impl_header(&self, _: Seal, i: Def) -> Fetch<ImplHeader<'_>> {
@@ -220,7 +219,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_I32,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_CODEC_BOOL => ImplHeader {
                 generics: 0,
@@ -232,7 +231,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_BOOL,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_CODEC_BLANKET => ImplHeader {
                 generics: 1,
@@ -244,7 +243,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_BLANKET,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_CODEC_POS_EXPLICIT => ImplHeader {
                 generics: 0,
@@ -256,7 +255,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_POS,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_TAG_I32_U8 => ImplHeader {
                 generics: 0,
@@ -268,7 +267,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_TAG_I32_U8,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_TAG_BOOL_U8 => ImplHeader {
                 generics: 0,
@@ -280,7 +279,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_TAG_BOOL_U8,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_COIND_I32 => ImplHeader {
                 generics: 0,
@@ -292,7 +291,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_I32,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_COIND_BLANKET => ImplHeader {
                 generics: 1,
@@ -304,7 +303,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_BLANKET,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             IMPL_ASSOC_WRAPPER => ImplHeader {
                 generics: 0,
@@ -316,7 +315,7 @@ impl Facts for World {
                 where_clause_bounds: &[],
                 assoc: ASSOC_WRAPPER_ITEMS,
                 portable: PORT_IMPL_ASSOC_WRAPPER,
-                digest: i.0 as u64,
+                digest: i.0.truncate_to::<u64>(),
             },
             _ => return Err(Missing),
         };
@@ -334,7 +333,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_I32_I32,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_UNIT | ADT_WRAPPER => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -345,7 +344,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: Portable::EMPTY,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_MIXED => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -356,7 +355,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_I32_BOOL,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_BAD => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -367,7 +366,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_I32_F32,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_SHIP => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -378,7 +377,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_SHIP,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_BAD_SHIP => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -389,7 +388,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_BAD_SHIP,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_PAIR => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -400,7 +399,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_PAIR,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_ENUM => AdtDef {
                 flags: AdtFlags(AdtFlags::ENUM),
@@ -411,7 +410,7 @@ impl Facts for World {
                 discr: Discr::Int(IntTy::Isize),
                 where_clauses: &[],
                 portable: PORT_I32_BOOL,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_UNION => AdtDef {
                 flags: AdtFlags(AdtFlags::UNION),
@@ -422,7 +421,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_I32_BOOL,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_SELF_REC => AdtDef {
                 flags: AdtFlags(AdtFlags::STRUCT),
@@ -433,7 +432,7 @@ impl Facts for World {
                 discr: Discr::Unread,
                 where_clauses: &[],
                 portable: PORT_SELF_REC,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             },
             ADT_MISSING => return Err(Missing),
             _ => return Err(Missing),
@@ -453,7 +452,7 @@ impl Facts for World {
                 kind: AssocKind::Type,
                 parent_generics: 1,
                 own_generics: 0,
-                digest: d.0 as u64,
+                digest: d.0.truncate_to::<u64>(),
             })
         } else {
             Err(Missing)
@@ -490,106 +489,106 @@ fn eval_pred(world: &World, tys: &mut TestTys, clauses: &[Clause], pred: Pred) -
 }
 
 #[test]
-fn pred_layout_and_canon_roundtrip() {
+fn pred_layout_and_canon_roundtrip() -> Result<(), Stop> {
     assert!(size_of::<Pred>() <= 32, "Pred grew past 32 bytes: {}", size_of::<Pred>());
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = TestTys::new();
-    let container = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY)).expect("mk adt");
-    let u8_ty = tys.mk(TyKind::Uint(UintTy::U8)).expect("mk u8");
-    let extra = tys.mk_list(&[u8_ty]).expect("mk list");
+    let container = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY))?;
+    let u8_ty = tys.mk(TyKind::Uint(UintTy::U8))?;
+    let extra = tys.mk_list(&[u8_ty])?;
     let pred = Pred::ForFields { container, trait_: TR_TAG, args_after_self: extra };
 
     let mut canon = Canon::new_in(alloc);
-    let mut words = OwnVec::new_in(alloc);
-    canon.pred(&tys, &mut words, pred).expect("canon pred");
+    let mut words = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc { canon.pred_into(&tys, &mut words.0, pred) }?;
 
     let mut dec = Decode::new_in(alloc);
-    let decoded = dec.run(&mut tys, &words).expect("decode pred").expect("some pred");
-    assert_eq!(decoded, pred);
+    assert_eq!(dec.run(&mut tys, &words.0)?, Some(pred));
+    Ok(())
 }
 
 #[test]
-fn for_fields_concrete_structs_enums_unions() {
+fn for_fields_concrete_structs_enums_unions() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
-    let i32_ty = tys.mk(TyKind::Int(IntTy::I32)).expect("i32");
-    let f32_ty = tys.mk(TyKind::Float(FloatTy::F32)).expect("f32");
+    let i32_ty = tys.mk(TyKind::Int(IntTy::I32))?;
+    let f32_ty = tys.mk(TyKind::Float(FloatTy::F32))?;
 
-    let pos = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY)).expect("Pos");
-    let unit = tys.mk(TyKind::Adt(ADT_UNIT, List::EMPTY)).expect("Unit");
-    let mixed = tys.mk(TyKind::Adt(ADT_MIXED, List::EMPTY)).expect("Mixed");
-    let bad = tys.mk(TyKind::Adt(ADT_BAD, List::EMPTY)).expect("Bad");
-    let i32_list = tys.mk_list(&[i32_ty]).expect("l");
-    let f32_list = tys.mk_list(&[f32_ty]).expect("l");
-    let pair_i32 = tys.mk(TyKind::Adt(ADT_PAIR, i32_list)).expect("Pair<i32>");
-    let pair_f32 = tys.mk(TyKind::Adt(ADT_PAIR, f32_list)).expect("Pair<f32>");
-    let enum_ty = tys.mk(TyKind::Adt(ADT_ENUM, List::EMPTY)).expect("Enum");
-    let union_ty = tys.mk(TyKind::Adt(ADT_UNION, List::EMPTY)).expect("Union");
+    let pos = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY))?;
+    let unit = tys.mk(TyKind::Adt(ADT_UNIT, List::EMPTY))?;
+    let mixed = tys.mk(TyKind::Adt(ADT_MIXED, List::EMPTY))?;
+    let bad = tys.mk(TyKind::Adt(ADT_BAD, List::EMPTY))?;
+    let i32_list = tys.mk_list(&[i32_ty])?;
+    let f32_list = tys.mk_list(&[f32_ty])?;
+    let pair_i32 = tys.mk(TyKind::Adt(ADT_PAIR, i32_list))?;
+    let pair_f32 = tys.mk(TyKind::Adt(ADT_PAIR, f32_list))?;
+    let enum_ty = tys.mk(TyKind::Adt(ADT_ENUM, List::EMPTY))?;
+    let union_ty = tys.mk(TyKind::Adt(ADT_UNION, List::EMPTY))?;
 
     let ask = |tys: &mut TestTys, container: Ty| {
         eval_pred(&world, tys, &[], Pred::ForFields { container, trait_: TR_CODEC, args_after_self: List::EMPTY })
-            .expect("eval")
     };
 
-    assert_eq!(ask(&mut tys, pos), Answer::Yes);
-    assert_eq!(ask(&mut tys, unit), Answer::Yes);
-    assert_eq!(ask(&mut tys, mixed), Answer::Yes);
-    assert_eq!(ask(&mut tys, pair_i32), Answer::Yes);
-    assert_eq!(ask(&mut tys, bad), Answer::No);
-    assert_eq!(ask(&mut tys, pair_f32), Answer::No);
+    assert_eq!(ask(&mut tys, pos)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, unit)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, mixed)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, pair_i32)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, bad)?, Answer::No);
+    assert_eq!(ask(&mut tys, pair_f32)?, Answer::No);
     // Enums and unions are NOT structs -> NoSolution.
-    assert_eq!(ask(&mut tys, enum_ty), Answer::No);
-    assert_eq!(ask(&mut tys, union_ty), Answer::No);
+    assert_eq!(ask(&mut tys, enum_ty)?, Answer::No);
+    assert_eq!(ask(&mut tys, union_ty)?, Answer::No);
+    Ok(())
 }
 
 #[test]
-fn for_fields_record_and_tuple() {
+fn for_fields_record_and_tuple() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
-    let i32_ty = tys.mk(TyKind::Int(IntTy::I32)).expect("i32");
-    let bool_ty = tys.mk(TyKind::Bool).expect("bool");
-    let f32_ty = tys.mk(TyKind::Float(FloatTy::F32)).expect("f32");
+    let i32_ty = tys.mk(TyKind::Int(IntTy::I32))?;
+    let bool_ty = tys.mk(TyKind::Bool)?;
+    let f32_ty = tys.mk(TyKind::Float(FloatTy::F32))?;
 
-    let good_list = tys.mk_list(&[i32_ty, bool_ty]).expect("good list");
-    let bad_list = tys.mk_list(&[i32_ty, f32_ty]).expect("bad list");
+    let good_list = tys.mk_list(&[i32_ty, bool_ty])?;
+    let bad_list = tys.mk_list(&[i32_ty, f32_ty])?;
 
-    let rec_good = tys.mk(TyKind::Record(0x1234, 0, good_list)).expect("rec good");
-    let rec_bad = tys.mk(TyKind::Record(0x1234, 0, bad_list)).expect("rec bad");
-    let rec_empty = tys.mk(TyKind::Record(0x0, 0, List::EMPTY)).expect("rec empty");
+    let rec_good = tys.mk(TyKind::Record(0x1234, 0, good_list))?;
+    let rec_bad = tys.mk(TyKind::Record(0x1234, 0, bad_list))?;
+    let rec_empty = tys.mk(TyKind::Record(0x0, 0, List::EMPTY))?;
 
-    let tup_good = tys.mk(TyKind::Tuple(good_list)).expect("tup good");
-    let tup_bad = tys.mk(TyKind::Tuple(bad_list)).expect("tup bad");
-    let tup_empty = tys.mk(TyKind::Tuple(List::EMPTY)).expect("tup empty");
+    let tup_good = tys.mk(TyKind::Tuple(good_list))?;
+    let tup_bad = tys.mk(TyKind::Tuple(bad_list))?;
+    let tup_empty = tys.mk(TyKind::Tuple(List::EMPTY))?;
 
-    let tagged_union = tys.mk(TyKind::Union(good_list)).expect("structural union");
+    let tagged_union = tys.mk(TyKind::Union(good_list))?;
 
     let ask = |tys: &mut TestTys, container: Ty| {
         eval_pred(&world, tys, &[], Pred::ForFields { container, trait_: TR_CODEC, args_after_self: List::EMPTY })
-            .expect("eval")
     };
 
-    assert_eq!(ask(&mut tys, rec_good), Answer::Yes);
-    assert_eq!(ask(&mut tys, rec_bad), Answer::No);
-    assert_eq!(ask(&mut tys, rec_empty), Answer::Yes);
-    assert_eq!(ask(&mut tys, tup_good), Answer::Yes);
-    assert_eq!(ask(&mut tys, tup_bad), Answer::No);
-    assert_eq!(ask(&mut tys, tup_empty), Answer::Yes);
-    assert_eq!(ask(&mut tys, tagged_union), Answer::No);
+    assert_eq!(ask(&mut tys, rec_good)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, rec_bad)?, Answer::No);
+    assert_eq!(ask(&mut tys, rec_empty)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, tup_good)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, tup_bad)?, Answer::No);
+    assert_eq!(ask(&mut tys, tup_empty)?, Answer::Yes);
+    assert_eq!(ask(&mut tys, tagged_union)?, Answer::No);
+    Ok(())
 }
 
 #[test]
-fn for_fields_primitives_and_non_products_fail() {
+fn for_fields_primitives_and_non_products_fail() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
-    let i32_ty = tys.mk(TyKind::Int(IntTy::I32)).expect("i32");
-    let bool_ty = tys.mk(TyKind::Bool).expect("bool");
-    let f64_ty = tys.mk(TyKind::Float(FloatTy::F64)).expect("f64");
-    let re = tys.mk(TyKind::ReStatic).expect("re");
-    let ref_ty = tys.mk(TyKind::Ref(re, i32_ty, Mutbl::Not)).expect("&i32");
-    let slice_ty = tys.mk(TyKind::Slice(i32_ty)).expect("[i32]");
-    let len4 = tys.mk(TyKind::ConstValue(ValTy::USIZE, 4)).expect("4");
-    let arr_ty = tys.mk(TyKind::Array(i32_ty, len4)).expect("[i32; 4]");
+    let i32_ty = tys.mk(TyKind::Int(IntTy::I32))?;
+    let bool_ty = tys.mk(TyKind::Bool)?;
+    let f64_ty = tys.mk(TyKind::Float(FloatTy::F64))?;
+    let re = tys.mk(TyKind::ReStatic)?;
+    let ref_ty = tys.mk(TyKind::Ref(re, i32_ty, Mutbl::Not))?;
+    let slice_ty = tys.mk(TyKind::Slice(i32_ty))?;
+    let len4 = tys.mk(TyKind::ConstValue(ValTy::USIZE, 4))?;
+    let arr_ty = tys.mk(TyKind::Array(i32_ty, len4))?;
 
     for container in [i32_ty, bool_ty, f64_ty, ref_ty, slice_ty, arr_ty] {
         let ans = eval_pred(
@@ -597,18 +596,18 @@ fn for_fields_primitives_and_non_products_fail() {
             &mut tys,
             &[],
             Pred::ForFields { container, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval");
+        )?;
         assert_eq!(ans, Answer::No, "expected No for non-product {container:?}");
     }
+    Ok(())
 }
 
 #[test]
-fn for_fields_param_env_and_infer_vars() {
+fn for_fields_param_env_and_infer_vars() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
-    let param0 = tys.mk(TyKind::Param(0)).expect("Param(0)");
-    let param1 = tys.mk(TyKind::Param(1)).expect("Param(1)");
+    let param0 = tys.mk(TyKind::Param(0))?;
+    let param1 = tys.mk(TyKind::Param(1))?;
 
     let assume_p0 = [Clause {
         pred: Pred::ForFields { container: param0, trait_: TR_CODEC, args_after_self: List::EMPTY },
@@ -622,8 +621,7 @@ fn for_fields_param_env_and_infer_vars() {
             &mut tys,
             &assume_p0,
             Pred::ForFields { container: param0, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval"),
+        )?,
         Answer::Yes
     );
     assert_eq!(
@@ -632,8 +630,7 @@ fn for_fields_param_env_and_infer_vars() {
             &mut tys,
             &[],
             Pred::ForFields { container: param0, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval"),
+        )?,
         Answer::No
     );
     assert_eq!(
@@ -642,51 +639,48 @@ fn for_fields_param_env_and_infer_vars() {
             &mut tys,
             &assume_p0,
             Pred::ForFields { container: param1, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval"),
+        )?,
         Answer::No
     );
 
     // Unresolved inference variable -> Ambiguous (even when a ParamEnv assumption exists!).
-    let var_empty = tys.fresh(VarKind::Ty).expect("fresh");
+    let var_empty = tys.fresh(VarKind::Ty)?;
     assert_eq!(
         eval_pred(
             &world,
             &mut tys,
             &[],
             Pred::ForFields { container: var_empty, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval"),
+        )?,
         Answer::Maybe(Certainty::Ambiguous)
     );
-    let var_with_env = tys.fresh(VarKind::Ty).expect("fresh");
+    let var_with_env = tys.fresh(VarKind::Ty)?;
     assert_eq!(
         eval_pred(
             &world,
             &mut tys,
             &assume_p0,
             Pred::ForFields { container: var_with_env, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval"),
+        )?,
         Answer::Maybe(Certainty::Ambiguous)
     );
     assert!(matches!(tys.kind(tys.shallow_resolve(var_with_env)), TyKind::Infer(_)));
+    Ok(())
 }
 
 #[test]
-fn for_fields_with_args_after_self() {
+fn for_fields_with_args_after_self() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
-    let mixed = tys.mk(TyKind::Adt(ADT_MIXED, List::EMPTY)).expect("Mixed");
-    let param0 = tys.mk(TyKind::Param(0)).expect("Param(0)");
-    let u8_ty = tys.mk(TyKind::Uint(UintTy::U8)).expect("u8");
-    let u16_ty = tys.mk(TyKind::Uint(UintTy::U16)).expect("u16");
-    let arg_u8 = tys.mk_list(&[u8_ty]).expect("[u8]");
-    let arg_u16 = tys.mk_list(&[u16_ty]).expect("[u16]");
+    let mixed = tys.mk(TyKind::Adt(ADT_MIXED, List::EMPTY))?;
+    let param0 = tys.mk(TyKind::Param(0))?;
+    let u8_ty = tys.mk(TyKind::Uint(UintTy::U8))?;
+    let u16_ty = tys.mk(TyKind::Uint(UintTy::U16))?;
+    let arg_u8 = tys.mk_list(&[u8_ty])?;
+    let arg_u16 = tys.mk_list(&[u16_ty])?;
 
     assert_eq!(
-        eval_pred(&world, &mut tys, &[], Pred::ForFields { container: mixed, trait_: TR_TAG, args_after_self: arg_u8 })
-            .expect("eval"),
+        eval_pred(&world, &mut tys, &[], Pred::ForFields { container: mixed, trait_: TR_TAG, args_after_self: arg_u8 })?,
         Answer::Yes
     );
     assert_eq!(
@@ -695,22 +689,20 @@ fn for_fields_with_args_after_self() {
             &mut tys,
             &[],
             Pred::ForFields { container: mixed, trait_: TR_TAG, args_after_self: arg_u16 }
-        )
-        .expect("eval"),
+        )?,
         Answer::No
     );
 
     // Inference variable in args_after_self gets unified across fields!
-    let infer_arg = tys.fresh(VarKind::Ty).expect("fresh arg");
-    let arg_infer = tys.mk_list(&[infer_arg]).expect("[?0]");
+    let infer_arg = tys.fresh(VarKind::Ty)?;
+    let arg_infer = tys.mk_list(&[infer_arg])?;
     assert_eq!(
         eval_pred(
             &world,
             &mut tys,
             &[],
             Pred::ForFields { container: mixed, trait_: TR_TAG, args_after_self: arg_infer }
-        )
-        .expect("eval"),
+        )?,
         Answer::Yes
     );
     assert_eq!(tys.shallow_resolve(infer_arg), u8_ty);
@@ -720,16 +712,15 @@ fn for_fields_with_args_after_self() {
         pred: Pred::ForFields { container: param0, trait_: TR_TAG, args_after_self: arg_u8 },
         bound: 0,
     }];
-    let infer_env = tys.fresh(VarKind::Ty).expect("fresh env arg");
-    let arg_infer_env = tys.mk_list(&[infer_env]).expect("[?1]");
+    let infer_env = tys.fresh(VarKind::Ty)?;
+    let arg_infer_env = tys.mk_list(&[infer_env])?;
     assert_eq!(
         eval_pred(
             &world,
             &mut tys,
             &env_tag,
             Pred::ForFields { container: param0, trait_: TR_TAG, args_after_self: arg_infer_env }
-        )
-        .expect("eval"),
+        )?,
         Answer::Yes
     );
     assert_eq!(tys.shallow_resolve(infer_env), u8_ty);
@@ -739,45 +730,44 @@ fn for_fields_with_args_after_self() {
             &mut tys,
             &env_tag,
             Pred::ForFields { container: param0, trait_: TR_TAG, args_after_self: arg_u16 }
-        )
-        .expect("eval"),
+        )?,
         Answer::No
     );
+    Ok(())
 }
 
 #[test]
-fn for_fields_recursive_blanket_impl_and_coherence() {
+fn for_fields_recursive_blanket_impl_and_coherence() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
-    let i32_ty = tys.mk(TyKind::Int(IntTy::I32)).expect("i32");
-    let bool_ty = tys.mk(TyKind::Bool).expect("bool");
-    let f32_ty = tys.mk(TyKind::Float(FloatTy::F32)).expect("f32");
-    let ship = tys.mk(TyKind::Adt(ADT_SHIP, List::EMPTY)).expect("Ship");
-    let bad_ship = tys.mk(TyKind::Adt(ADT_BAD_SHIP, List::EMPTY)).expect("BadShip");
-    let enum_ty = tys.mk(TyKind::Adt(ADT_ENUM, List::EMPTY)).expect("Enum");
+    let i32_ty = tys.mk(TyKind::Int(IntTy::I32))?;
+    let bool_ty = tys.mk(TyKind::Bool)?;
+    let f32_ty = tys.mk(TyKind::Float(FloatTy::F32))?;
+    let ship = tys.mk(TyKind::Adt(ADT_SHIP, List::EMPTY))?;
+    let bad_ship = tys.mk(TyKind::Adt(ADT_BAD_SHIP, List::EMPTY))?;
+    let enum_ty = tys.mk(TyKind::Adt(ADT_ENUM, List::EMPTY))?;
     let rec_nested = {
-        let pos = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY)).expect("Pos");
-        let l = tys.mk_list(&[pos, bool_ty]).expect("l");
-        tys.mk(TyKind::Record(0x9999, 0, l)).expect("{ pos: Pos, ok: bool }")
+        let pos = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY))?;
+        let l = tys.mk_list(&[pos, bool_ty])?;
+        tys.mk(TyKind::Record(0x9999, 0, l))?
     };
 
     let prove_codec = |tys: &mut TestTys, ty: Ty| {
-        let args = tys.mk_list(&[ty]).expect("args");
+        let args = tys.mk_list(&[ty])?;
         eval_pred(&world, tys, &[], Pred::Trait { trait_: TR_CODEC, args, polarity: Polarity::Positive })
-            .expect("eval")
     };
 
     // Nested struct Ship { pos: Pos { i32, i32 }, ok: bool }: FieldCodec -> Yes!
-    assert_eq!(prove_codec(&mut tys, ship), Answer::Yes);
+    assert_eq!(prove_codec(&mut tys, ship)?, Answer::Yes);
     // Nested structural record { pos: Pos, ok: bool }: FieldCodec -> Yes!
-    assert_eq!(prove_codec(&mut tys, rec_nested), Answer::Yes);
+    assert_eq!(prove_codec(&mut tys, rec_nested)?, Answer::Yes);
     // Primitives with explicit impls -> Yes (NO ambiguity with blanket impl!).
-    assert_eq!(prove_codec(&mut tys, i32_ty), Answer::Yes);
-    assert_eq!(prove_codec(&mut tys, bool_ty), Answer::Yes);
+    assert_eq!(prove_codec(&mut tys, i32_ty)?, Answer::Yes);
+    assert_eq!(prove_codec(&mut tys, bool_ty)?, Answer::Yes);
     // Nested bad struct, unimplemented primitive, enum -> No!
-    assert_eq!(prove_codec(&mut tys, bad_ship), Answer::No);
-    assert_eq!(prove_codec(&mut tys, f32_ty), Answer::No);
-    assert_eq!(prove_codec(&mut tys, enum_ty), Answer::No);
+    assert_eq!(prove_codec(&mut tys, bad_ship)?, Answer::No);
+    assert_eq!(prove_codec(&mut tys, f32_ty)?, Answer::No);
+    assert_eq!(prove_codec(&mut tys, enum_ty)?, Answer::No);
 
     // Coherence: blanket impl is DISJOINT from `impl FieldCodec for i32`,
     // and OVERLAPS with `impl FieldCodec for Pos`!
@@ -785,33 +775,32 @@ fn for_fields_recursive_blanket_impl_and_coherence() {
     let mut solver = Solver::new_in(alloc);
     let mut reads: OwnVec<Read, _> = OwnVec::new_in(alloc);
     assert_eq!(
-        overlap(&mut solver, &mut tys, &world, &mut reads, IMPL_CODEC_BLANKET, IMPL_CODEC_I32).expect("overlap"),
+        overlap(&mut solver, &mut tys, &world, &mut reads, IMPL_CODEC_BLANKET, IMPL_CODEC_I32)?,
         Overlap::Disjoint
     );
     assert_eq!(
-        overlap(&mut solver, &mut tys, &world, &mut reads, IMPL_CODEC_BLANKET, IMPL_CODEC_POS_EXPLICIT)
-            .expect("overlap"),
+        overlap(&mut solver, &mut tys, &world, &mut reads, IMPL_CODEC_BLANKET, IMPL_CODEC_POS_EXPLICIT)?,
         Overlap::Overlap
     );
+    Ok(())
 }
 
 #[test]
-fn for_fields_cycles_normalization_and_missing_adt() {
+fn for_fields_cycles_normalization_and_missing_adt() -> Result<(), Stop> {
     let world = World::new();
     let mut tys = TestTys::new();
 
     // Recursive struct `struct SelfRec { next: SelfRec }`:
     // - Inductive trait: hits cycle protection without infinite loop (Overflow).
     // - Coinductive trait: resolves coinductively (Yes).
-    let self_rec = tys.mk(TyKind::Adt(ADT_SELF_REC, List::EMPTY)).expect("SelfRec");
-    let self_rec_args = tys.mk_list(&[self_rec]).expect("l");
+    let self_rec = tys.mk(TyKind::Adt(ADT_SELF_REC, List::EMPTY))?;
+    let self_rec_args = tys.mk_list(&[self_rec])?;
     let rec_codec = eval_pred(
         &world,
         &mut tys,
         &[],
         Pred::Trait { trait_: TR_CODEC, args: self_rec_args, polarity: Polarity::Positive },
-    )
-    .expect("inductive cycle terminates");
+    )?;
     assert_eq!(rec_codec, Answer::Maybe(Certainty::Overflow));
 
     let rec_coind = eval_pred(
@@ -823,29 +812,26 @@ fn for_fields_cycles_normalization_and_missing_adt() {
             args: self_rec_args,
             polarity: Polarity::Positive,
         },
-    )
-    .expect("coinductive cycle terminates");
+    )?;
     assert_eq!(rec_coind, Answer::Yes);
 
     // Alias container normalization: `<Wrapper as Assoc>::Out` normalizes to `Pos` -> Yes.
-    let wrapper = tys.mk(TyKind::Adt(ADT_WRAPPER, List::EMPTY)).expect("Wrapper");
-    let wrapper_args = tys.mk_list(&[wrapper]).expect("l");
+    let wrapper = tys.mk(TyKind::Adt(ADT_WRAPPER, List::EMPTY))?;
+    let wrapper_args = tys.mk_list(&[wrapper])?;
     let alias_out = tys
-        .mk(TyKind::Alias(Rigid::No, AliasKind::Projection, ASSOC_OUT, wrapper_args))
-        .expect("<Wrapper as Assoc>::Out");
+        .mk(TyKind::Alias(Rigid::No, AliasKind::Projection, ASSOC_OUT, wrapper_args))?;
     assert_eq!(
         eval_pred(
             &world,
             &mut tys,
             &[],
             Pred::ForFields { container: alias_out, trait_: TR_CODEC, args_after_self: List::EMPTY },
-        )
-        .expect("eval"),
+        )?,
         Answer::Yes
     );
 
     // Missing ADT fact propagates `Stop::Need(Question::Adt(ADT_MISSING))`.
-    let missing_adt = tys.mk(TyKind::Adt(ADT_MISSING, List::EMPTY)).expect("Missing");
+    let missing_adt = tys.mk(TyKind::Adt(ADT_MISSING, List::EMPTY))?;
     assert_eq!(
         eval_pred(
             &world,
@@ -855,4 +841,5 @@ fn for_fields_cycles_normalization_and_missing_adt() {
         ),
         Err(Stop::Need(Question::Adt(ADT_MISSING)))
     );
+    Ok(())
 }

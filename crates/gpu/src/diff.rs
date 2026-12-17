@@ -25,18 +25,17 @@
 //!   `x - x -> 0`, basis-vector `dot`/swizzle collapsing), MSL/WGSL emission, and `#![no_std]`
 //!   CPU evaluation ([`DiffArena::eval`] and [`eval_symbolic_grad_fn`]).
 
+#![forbid(unsafe_code)]
+
 use core::fmt::{self, Write};
 
-use crate::emit::{IrBinOp, IrExpr, IrFn, IrStmt, IrTy, IrUnaryOp, StackWriter};
+use crate::emit::{
+    IrBinOp, IrExpr, IrFn, IrStmt, IrTy, IrUnaryOp, StackWriter, msl_builtin_name, wgsl_builtin_name,
+};
 use crate::math;
 use crate::vec::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
 
-/// Target shading language for symbolic derivative emission.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DiffLang {
-    Msl,
-    Wgsl,
-}
+pub use crate::emit::ShaderLang as DiffLang;
 
 /// Typed error returned by symbolic differentiation and emission routines.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -60,7 +59,7 @@ pub enum DiffError {
     /// Reverse-mode AD encountered a `while` loop, dynamic `ForRange` bound, `break`/`continue`,
     /// or constant trip count exceeding [`MAX_UNROLL_ITERS`].
     UnboundedReverseLoop,
-    /// Fixed-capacity `#![no_std]` [`PrimalTape`] exceeded its statement, slot, branch, or phi limit.
+    /// Fixed-capacity [`PrimalTape`] exceeded its statement, slot, branch, phi or iteration limit.
     TapeOverflow,
 }
 
@@ -68,17 +67,16 @@ impl DiffError {
     /// Constructs [`DiffError::UnsupportedCall`] copying up to 32 UTF-8 bytes of `callee`.
     pub fn unsupported_call(callee: &str) -> Self {
         let mut buf = [0u8; 32];
-        let mut n = 0usize;
+        let mut len = 0u8;
         for ch in callee.chars() {
-            let mut tmp = [0u8; 4];
-            let enc = ch.encode_utf8(&mut tmp).as_bytes();
-            if n + enc.len() > buf.len() {
-                break;
-            }
-            buf[n..n + enc.len()].copy_from_slice(enc);
-            n += enc.len();
+            let start = usize::from(len);
+            let end = start + ch.len_utf8();
+            let Some(dst) = buf.get_mut(start..end) else { break };
+            let Ok(next) = u8::try_from(end) else { break };
+            ch.encode_utf8(dst);
+            len = next;
         }
-        Self::UnsupportedCall { name: buf, len: n as u8 }
+        Self::UnsupportedCall { name: buf, len }
     }
 }
 
@@ -103,7 +101,10 @@ impl fmt::Display for DiffError {
             Self::ScopeFull => f.write_str("gpu::diff: variable scope capacity exceeded"),
             Self::UnsupportedExpr(msg) => write!(f, "gpu::diff: unsupported expression ({msg})"),
             Self::UnsupportedCall { ref name, len } => {
-                let s = core::str::from_utf8(&name[..usize::from(len)]).unwrap_or("?");
+                let s = match name.get(..usize::from(len)).map(core::str::from_utf8) {
+                    Some(Ok(s)) => s,
+                    None | Some(Err(_)) => "<invalid call name>",
+                };
                 write!(f, "gpu::diff: unsupported call with non-zero derivative (`{s}`)")
             }
             Self::FormatError => f.write_str("gpu::diff: formatting error"),
@@ -120,12 +121,12 @@ impl fmt::Display for DiffError {
 /// Dense handle into a [`DiffArena`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct SymId(pub u16);
+pub struct SymId(u16);
 
 impl SymId {
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        crate::usize_from_u16(self.0)
     }
 }
 
@@ -187,7 +188,8 @@ impl EvalVal {
     pub fn as_f32(self) -> Option<f32> {
         match self {
             Self::F32(v) => Some(v),
-            _ => None,
+            Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_) | Self::BoolVec4(_)
+            | Self::U32(_) | Self::I32(_) | Self::Vec2(_) | Self::Vec3(_) | Self::Vec4(_) => None,
         }
     }
 
@@ -195,7 +197,8 @@ impl EvalVal {
     pub fn as_vec2(self) -> Option<Vec2> {
         match self {
             Self::Vec2(v) => Some(v),
-            _ => None,
+            Self::F32(_) | Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_)
+            | Self::BoolVec4(_) | Self::U32(_) | Self::I32(_) | Self::Vec3(_) | Self::Vec4(_) => None,
         }
     }
 
@@ -203,7 +206,8 @@ impl EvalVal {
     pub fn as_vec3(self) -> Option<Vec3> {
         match self {
             Self::Vec3(v) => Some(v),
-            _ => None,
+            Self::F32(_) | Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_)
+            | Self::BoolVec4(_) | Self::U32(_) | Self::I32(_) | Self::Vec2(_) | Self::Vec4(_) => None,
         }
     }
 
@@ -211,21 +215,23 @@ impl EvalVal {
     pub fn as_vec4(self) -> Option<Vec4> {
         match self {
             Self::Vec4(v) => Some(v),
-            _ => None,
+            Self::F32(_) | Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_)
+            | Self::BoolVec4(_) | Self::U32(_) | Self::I32(_) | Self::Vec2(_) | Self::Vec3(_) => None,
         }
     }
 
     #[inline]
     pub fn zero_of(ty: IrTy) -> Self {
         match ty {
-            IrTy::F32 => Self::F32(0.0),
             IrTy::Vec2 => Self::Vec2(Vec2::splat(0.0)),
             IrTy::Vec3 => Self::Vec3(Vec3::splat(0.0)),
             IrTy::Vec4 => Self::Vec4(Vec4::splat(0.0)),
             IrTy::Bool => Self::Bool(false),
             IrTy::U32 => Self::U32(0),
             IrTy::I32 => Self::I32(0),
-            _ => Self::F32(0.0),
+            IrTy::Void | IrTy::F32 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2
+            | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4
+            | IrTy::Struct(_) | IrTy::Array(..) => Self::F32(0.0),
         }
     }
 }
@@ -252,28 +258,20 @@ impl<'a> TypeEnv<'a> {
     }
 
     pub fn insert(&mut self, name: &'a str, ty: IrTy) -> Result<(), DiffError> {
-        for i in 0..self.len {
-            if self.entries[i].0 == name {
-                self.entries[i].1 = ty;
+        for entry in self.entries.iter_mut().take(self.len) {
+            if entry.0 == name {
+                entry.1 = ty;
                 return Ok(());
             }
         }
-        if self.len >= self.entries.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.entries[self.len] = (name, ty);
+        *self.entries.get_mut(self.len).ok_or(DiffError::ScopeFull)? = (name, ty);
         self.len += 1;
         Ok(())
     }
 
     #[inline]
     pub fn get(&self, name: &str) -> Option<IrTy> {
-        for i in (0..self.len).rev() {
-            if self.entries[i].0 == name {
-                return Some(self.entries[i].1);
-            }
-        }
-        None
+        self.entries.get(..self.len)?.iter().rev().find(|entry| entry.0 == name).map(|e| e.1)
     }
 }
 
@@ -299,28 +297,20 @@ impl<'a> DiffSeeds<'a> {
     }
 
     pub fn insert(&mut self, name: &'a str, deriv: SymId) -> Result<(), DiffError> {
-        for i in 0..self.len {
-            if self.entries[i].0 == name {
-                self.entries[i].1 = deriv;
+        for entry in self.entries.iter_mut().take(self.len) {
+            if entry.0 == name {
+                entry.1 = deriv;
                 return Ok(());
             }
         }
-        if self.len >= self.entries.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.entries[self.len] = (name, deriv);
+        *self.entries.get_mut(self.len).ok_or(DiffError::ScopeFull)? = (name, deriv);
         self.len += 1;
         Ok(())
     }
 
     #[inline]
     pub fn get(&self, name: &str) -> Option<SymId> {
-        for i in (0..self.len).rev() {
-            if self.entries[i].0 == name {
-                return Some(self.entries[i].1);
-            }
-        }
-        None
+        self.entries.get(..self.len)?.iter().rev().find(|entry| entry.0 == name).map(|e| e.1)
     }
 }
 
@@ -342,7 +332,9 @@ const fn vec_len(ty: IrTy) -> Option<u8> {
         IrTy::Vec2 => Some(2),
         IrTy::Vec3 => Some(3),
         IrTy::Vec4 => Some(4),
-        _ => None,
+        IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32 | IrTy::UVec2
+        | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2
+        | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => None,
     }
 }
 
@@ -352,8 +344,8 @@ const fn is_vec_ty(ty: IrTy) -> bool {
 }
 
 #[inline]
-fn swizzle_ty(field: &str) -> IrTy {
-    match field.len() {
+fn float_ty_for_width(width: usize) -> IrTy {
+    match width {
         1 => IrTy::F32,
         2 => IrTy::Vec2,
         3 => IrTy::Vec3,
@@ -363,7 +355,7 @@ fn swizzle_ty(field: &str) -> IrTy {
 }
 
 #[inline]
-fn comp_index(ch: u8) -> Option<usize> {
+fn comp_index(ch: u8) -> Option<u8> {
     match ch {
         b'x' | b'r' => Some(0),
         b'y' | b'g' => Some(1),
@@ -400,6 +392,19 @@ fn channel_prefix(channel: Option<u8>) -> &'static str {
 
 const ARENA_MAX_NODES: usize = 768;
 const ARENA_MAX_ARGS: usize = 1024;
+const MAX_EXPR_DEPTH: u8 = 64;
+const MAX_BLOCK_DEPTH: usize = 16;
+
+// Array types contain static references and can even be cyclic. Validate
+// before recursive emission or derived structural equality on stored nodes.
+fn validate_type_depth(mut ty: IrTy) -> Result<(), DiffError> {
+    let mut remaining = MAX_EXPR_DEPTH;
+    while let IrTy::Array(elem, _) = ty {
+        remaining = remaining.checked_sub(1).ok_or(DiffError::UnsupportedExpr("array type too deep"))?;
+        ty = *elem;
+    }
+    Ok(())
+}
 
 /// Fixed-capacity `#![no_std]` symbolic expression arena with algebraic simplification
 /// (`0 * x -> 0`, `1 * x -> x`, `-1 * x -> -x`, `x + 0 -> x`, `x - x -> 0`, constant folding,
@@ -407,6 +412,7 @@ const ARENA_MAX_ARGS: usize = 1024;
 pub struct DiffArena<'a> {
     nodes: [SymNode<'a>; ARENA_MAX_NODES],
     tys: [IrTy; ARENA_MAX_NODES],
+    heights: [u8; ARENA_MAX_NODES],
     len: usize,
     args: [SymId; ARENA_MAX_ARGS],
     args_len: usize,
@@ -419,6 +425,7 @@ impl<'a> DiffArena<'a> {
         Self {
             nodes: [SymNode::LitF32(0.0); ARENA_MAX_NODES],
             tys: [IrTy::F32; ARENA_MAX_NODES],
+            heights: [0; ARENA_MAX_NODES],
             len: 0,
             args: [SymId(0); ARENA_MAX_ARGS],
             args_len: 0,
@@ -451,50 +458,109 @@ impl<'a> DiffArena<'a> {
     }
 
     #[inline]
-    pub fn node(&self, id: SymId) -> SymNode<'a> {
-        self.nodes[id.index()]
+    pub fn node(&self, id: SymId) -> Result<SymNode<'a>, DiffError> {
+        self.require_live(id)?;
+        Ok(self.live_node(id))
+    }
+
+    fn live_node(&self, id: SymId) -> SymNode<'a> {
+        // SymId is created only by push, within the fixed node array.
+        self.nodes.get(id.index()).copied().unwrap_or(SymNode::LitF32(0.0))
     }
 
     #[inline]
-    pub fn ty(&self, id: SymId) -> IrTy {
-        self.tys[id.index()]
+    pub fn ty(&self, id: SymId) -> Result<IrTy, DiffError> {
+        self.require_live(id)?;
+        Ok(self.live_ty(id))
+    }
+
+    fn live_ty(&self, id: SymId) -> IrTy {
+        self.tys.get(id.index()).copied().unwrap_or(IrTy::Void)
     }
 
     #[inline]
-    pub fn args_slice(&self, offset: u16, count: u8) -> &[SymId] {
-        let start = offset as usize;
-        let end = start + count as usize;
-        &self.args[start..end]
+    pub fn args_slice(&self, offset: u16, count: u8) -> Option<&[SymId]> {
+        let start = usize::from(offset);
+        let end = start.checked_add(usize::from(count))?;
+        self.args.get(..self.args_len)?.get(start..end)
+    }
+
+    // Only for ranges stored by push_args on live nodes.
+    fn node_args(&self, offset: u16, count: u8) -> &[SymId] {
+        self.args_slice(offset, count).unwrap_or_default()
+    }
+
+    fn require_live(&self, id: SymId) -> Result<(), DiffError> {
+        if id.index() >= self.len {
+            return Err(DiffError::UnsupportedExpr("invalid symbolic expression handle"));
+        }
+        Ok(())
+    }
+
+    fn count_simplification(&mut self) {
+        self.simplifications = self.simplifications.saturating_add(1);
     }
 
     fn push(&mut self, node: SymNode<'a>, ty: IrTy) -> Result<SymId, DiffError> {
+        validate_type_depth(ty)?;
         if self.len >= ARENA_MAX_NODES {
             return Err(DiffError::ArenaFull);
         }
-        let id = SymId(self.len as u16);
-        self.nodes[self.len] = node;
-        self.tys[self.len] = ty;
+        // Children must already exist, even after clear. Bound the resulting
+        // DAG height for all recursive consumers, including public builders.
+        let height = |id: SymId| {
+            self.heights.get(id.index()).copied().ok_or(DiffError::ArenaFull)
+        };
+        let max_child = match node {
+            SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_)
+            | SymNode::Var(_) | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_) => 0,
+            SymNode::Unary(_, a) | SymNode::Field(a, _) | SymNode::Cast(_, a) => height(a)?,
+            SymNode::Binary(_, a, b) => height(a)?.max(height(b)?),
+            SymNode::Select { cond, then_val, else_val, .. } => {
+                height(cond)?.max(height(then_val)?).max(height(else_val)?)
+            }
+            SymNode::Construct(_, off, count) | SymNode::Call(_, off, count) => {
+                let mut max = 0;
+                for &arg in self.node_args(off, count) {
+                    max = max.max(height(arg)?);
+                }
+                max
+            }
+        };
+        if max_child >= MAX_EXPR_DEPTH {
+            return Err(DiffError::UnsupportedExpr("symbolic expression too deep"));
+        }
+        let Ok(index) = u16::try_from(self.len) else { return Err(DiffError::ArenaFull) };
+        let id = SymId(index);
+        *self.heights.get_mut(self.len).ok_or(DiffError::ArenaFull)? = max_child + 1;
+        *self.nodes.get_mut(self.len).ok_or(DiffError::ArenaFull)? = node;
+        *self.tys.get_mut(self.len).ok_or(DiffError::ArenaFull)? = ty;
         self.len += 1;
         Ok(id)
     }
 
     fn push_args(&mut self, slice: &[SymId]) -> Result<(u16, u8), DiffError> {
-        if self.args_len + slice.len() > ARENA_MAX_ARGS || slice.len() > u8::MAX as usize {
-            return Err(DiffError::ArenaFull);
+        // Evaluation uses eight-element temporary arrays.
+        if slice.len() > 8 {
+            return Err(DiffError::UnsupportedExpr("more than 8 symbolic arguments"));
         }
-        let off = self.args_len as u16;
-        for &a in slice {
-            self.args[self.args_len] = a;
-            self.args_len += 1;
+        let end = self.args_len.checked_add(slice.len())
+            .filter(|&end| end <= self.args.len())
+            .ok_or(DiffError::ArenaFull)?;
+        for &id in slice {
+            self.require_live(id)?;
         }
-        Ok((off, slice.len() as u8))
+        let Ok(off) = u16::try_from(self.args_len) else { return Err(DiffError::ArenaFull) };
+        let Ok(count) = u8::try_from(slice.len()) else { return Err(DiffError::ArenaFull) };
+        let dest = self.args.get_mut(self.args_len..end).ok_or(DiffError::ArenaFull)?;
+        dest.copy_from_slice(slice);
+        self.args_len = end;
+        Ok((off, count))
     }
 
     #[inline]
     pub fn lit_f32(&mut self, v: f32) -> Result<SymId, DiffError> {
-        // Normalize `-0.0` to `+0.0`.
-        let clean = if v == 0.0 { 0.0 } else { v };
-        self.push(SymNode::LitF32(clean), IrTy::F32)
+        self.push(SymNode::LitF32(v), IrTy::F32)
     }
 
     #[inline]
@@ -536,13 +602,14 @@ impl<'a> DiffArena<'a> {
     /// when pulling back a scalar operand broadcast to a vector, or splats/passes through when
     /// types already match.
     pub fn reduce_to_ty(&mut self, id: SymId, target_ty: IrTy) -> Result<SymId, DiffError> {
-        let src_ty = self.ty(id);
+        self.require_live(id)?;
+        let src_ty = self.live_ty(id);
         if src_ty == target_ty {
             return Ok(id);
         }
         if target_ty == IrTy::F32 && is_vec_ty(src_ty) {
             if self.is_zero(id) {
-                self.simplifications += 1;
+                self.count_simplification();
                 return self.lit_f32(0.0);
             }
             let ones = self.one(src_ty)?;
@@ -554,7 +621,6 @@ impl<'a> DiffArena<'a> {
     /// Constructs an exact zero value of type `ty`.
     pub fn zero(&mut self, ty: IrTy) -> Result<SymId, DiffError> {
         match ty {
-            IrTy::F32 => self.lit_f32(0.0),
             IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4 => {
                 let z = self.lit_f32(0.0)?;
                 let (off, cnt) = self.push_args(&[z])?;
@@ -563,20 +629,23 @@ impl<'a> DiffArena<'a> {
             IrTy::U32 => self.lit_u32(0),
             IrTy::I32 => self.lit_i32(0),
             IrTy::Bool => self.lit_bool(false),
-            _ => self.lit_f32(0.0),
+            IrTy::Void | IrTy::F32 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2
+            | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4
+            | IrTy::Struct(_) | IrTy::Array(..) => self.lit_f32(0.0),
         }
     }
 
     /// Constructs a scalar `1.0` or vector splat `VecN(1.0)`.
     pub fn one(&mut self, ty: IrTy) -> Result<SymId, DiffError> {
         match ty {
-            IrTy::F32 => self.lit_f32(1.0),
             IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4 => {
                 let o = self.lit_f32(1.0)?;
                 let (off, cnt) = self.push_args(&[o])?;
                 self.push(SymNode::Construct(ty, off, cnt), ty)
             }
-            _ => self.lit_f32(1.0),
+            IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32 | IrTy::UVec2
+            | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2
+            | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => self.lit_f32(1.0),
         }
     }
 
@@ -586,55 +655,77 @@ impl<'a> DiffArena<'a> {
             None => self.lit_f32(1.0),
             Some(n) => {
                 let mut comps = [SymId(0); 4];
-                for i in 0..(n as usize) {
-                    comps[i] = self.lit_f32(if i == comp as usize { 1.0 } else { 0.0 })?;
+                let comps = comps.get_mut(..usize::from(n)).ok_or(DiffError::ArenaFull)?;
+                for (i, dest) in comps.iter_mut().enumerate() {
+                    *dest = self.lit_f32(if i == usize::from(comp) { 1.0 } else { 0.0 })?;
                 }
-                self.construct(ty, &comps[..n as usize])
+                self.construct(ty, comps)
             }
         }
     }
 
     /// Returns `true` if `id` is algebraically known to be zero (scalar `0.0` or all-zero vector).
     pub fn is_zero(&self, id: SymId) -> bool {
-        match self.nodes[id.index()] {
+        if id.index() >= self.len {
+            return false;
+        }
+        match self.live_node(id) {
             SymNode::LitF32(v) => v == 0.0,
             SymNode::LitU32(0) | SymNode::LitI32(0) => true,
             SymNode::Construct(ty, off, cnt) if is_vec_ty(ty) && cnt > 0 => {
-                self.args_slice(off, cnt).iter().all(|&a| self.is_zero(a))
+                self.node_args(off, cnt).iter().all(|&a| self.is_zero(a))
             }
-            _ => false,
+            SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) | SymNode::Var(_)
+            | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_)
+            | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+            | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+            | SymNode::Select { .. } => false,
         }
     }
 
     /// Returns `Some(f)` if `id` is a scalar `LitF32(f)`.
     #[inline]
     pub fn as_lit_f32(&self, id: SymId) -> Option<f32> {
-        match self.nodes[id.index()] {
+        if id.index() >= self.len {
+            return None;
+        }
+        match self.live_node(id) {
             SymNode::LitF32(v) => Some(v),
-            _ => None,
+            SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) | SymNode::Var(_)
+            | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_)
+            | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+            | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+            | SymNode::Select { .. } => None,
         }
     }
 
     /// Returns `true` if `id` is scalar `1.0` or a vector whose components are all `1.0`.
     pub fn is_one(&self, id: SymId) -> bool {
-        match self.nodes[id.index()] {
+        if id.index() >= self.len {
+            return false;
+        }
+        match self.live_node(id) {
             SymNode::LitF32(v) => v == 1.0,
             SymNode::Construct(ty, off, cnt) if is_vec_ty(ty) && cnt > 0 => {
-                self.args_slice(off, cnt).iter().all(|&a| self.is_one(a))
+                self.node_args(off, cnt).iter().all(|&a| self.is_one(a))
             }
-            _ => false,
+            SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) | SymNode::Var(_)
+            | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_)
+            | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+            | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+            | SymNode::Select { .. } => false,
         }
     }
 
     /// Returns `true` if `id` is scalar `-1.0`.
     #[inline]
     pub fn is_neg_one_scalar(&self, id: SymId) -> bool {
-        matches!(self.nodes[id.index()], SymNode::LitF32(v) if v == -1.0)
+        self.as_lit_f32(id) == Some(-1.0)
     }
 
     /// Structural equality check on two symbolic expression nodes (bounded depth for fast folding).
     pub fn sym_eq(&self, a: SymId, b: SymId) -> bool {
-        self.sym_eq_depth(a, b, 6)
+        a.index() < self.len && b.index() < self.len && self.sym_eq_depth(a, b, 6)
     }
 
     fn sym_eq_depth(&self, a: SymId, b: SymId, depth: u8) -> bool {
@@ -644,7 +735,7 @@ impl<'a> DiffArena<'a> {
         if depth == 0 {
             return false;
         }
-        match (self.nodes[a.index()], self.nodes[b.index()]) {
+        match (self.live_node(a), self.live_node(b)) {
             (SymNode::LitF32(x), SymNode::LitF32(y)) => x.to_bits() == y.to_bits(),
             (SymNode::LitBool(x), SymNode::LitBool(y)) => x == y,
             (SymNode::LitU32(x), SymNode::LitU32(y)) => x == y,
@@ -667,19 +758,17 @@ impl<'a> DiffArena<'a> {
             (SymNode::Construct(tx, ox, cx), SymNode::Construct(ty, oy, cy)) => {
                 tx == ty
                     && cx == cy
-                    && self
-                        .args_slice(ox, cx)
+                    && self.node_args(ox, cx)
                         .iter()
-                        .zip(self.args_slice(oy, cy).iter())
+                        .zip(self.node_args(oy, cy).iter())
                         .all(|(&x, &y)| self.sym_eq_depth(x, y, depth - 1))
             }
             (SymNode::Call(nx, ox, cx), SymNode::Call(ny, oy, cy)) => {
                 nx == ny
                     && cx == cy
-                    && self
-                        .args_slice(ox, cx)
+                    && self.node_args(ox, cx)
                         .iter()
-                        .zip(self.args_slice(oy, cy).iter())
+                        .zip(self.node_args(oy, cy).iter())
                         .all(|(&x, &y)| self.sym_eq_depth(x, y, depth - 1))
             }
             (SymNode::Cast(tx, ix), SymNode::Cast(ty, iy)) => {
@@ -694,28 +783,34 @@ impl<'a> DiffArena<'a> {
                     && self.sym_eq_depth(tx, ty, depth - 1)
                     && self.sym_eq_depth(ex, ey, depth - 1)
             }
-            _ => false,
+            (SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_)
+            | SymNode::LitI32(_) | SymNode::Var(_) | SymNode::DVar(..) | SymNode::TapeVar(_)
+            | SymNode::AdjVar(_) | SymNode::Unary(..) | SymNode::Binary(..)
+            | SymNode::Field(..) | SymNode::Construct(..) | SymNode::Call(..)
+            | SymNode::Cast(..) | SymNode::Select { .. }, _) => false,
         }
     }
 
     /// If `id` is a unit basis vector (exactly one component `1.0` and all others `0.0`), returns
     /// `Some(comp_idx)`.
     pub fn as_unit_basis(&self, id: SymId) -> Option<(IrTy, u8)> {
-        let SymNode::Construct(ty, off, cnt) = self.nodes[id.index()] else {
-            return None;
-        };
-        let n = vec_len(ty)? as usize;
-        if cnt as usize != n {
+        if id.index() >= self.len {
             return None;
         }
-        let args = self.args_slice(off, cnt);
+        let SymNode::Construct(ty, off, cnt) = self.live_node(id) else {
+            return None;
+        };
+        if cnt != vec_len(ty)? {
+            return None;
+        }
+        let args = self.node_args(off, cnt);
         let mut found: Option<u8> = None;
-        for (i, &a) in args.iter().enumerate() {
+        for (i, &a) in (0..cnt).zip(args) {
             if self.is_one(a) {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(i as u8);
+                found = Some(i);
             } else if !self.is_zero(a) {
                 return None;
             }
@@ -726,72 +821,65 @@ impl<'a> DiffArena<'a> {
     /// If `id` is a scalar-typed expression that should be promoted to `target_vec_ty` for a
     /// componentwise comparison (`x > lo`), splats it cleanly.
     fn splat_if_needed(&mut self, id: SymId, target_ty: IrTy) -> Result<SymId, DiffError> {
-        if self.ty(id) == target_ty || !is_vec_ty(target_ty) {
+        if self.live_ty(id) == target_ty || !is_vec_ty(target_ty) {
             return Ok(id);
         }
         let (off, cnt) = self.push_args(&[id])?;
         self.push(SymNode::Construct(target_ty, off, cnt), target_ty)
     }
 
-    /// Algebraic negation (`-0 -> 0`, `--x -> x`, `-(lit) -> (-lit)`).
+    /// Negation preserves signed zero, including in primal expressions.
     pub fn neg(&mut self, a: SymId) -> Result<SymId, DiffError> {
-        if self.is_zero(a) {
-            self.simplifications += 1;
-            return Ok(a);
-        }
+        self.require_live(a)?;
         if let Some(v) = self.as_lit_f32(a) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.lit_f32(-v);
         }
-        if let SymNode::Unary(IrUnaryOp::Neg, inner) = self.nodes[a.index()] {
-            self.simplifications += 1;
+        if let SymNode::Unary(IrUnaryOp::Neg, inner) = self.live_node(a) {
+            self.count_simplification();
             return Ok(inner);
         }
-        let ty = self.ty(a);
+        let ty = self.live_ty(a);
         self.push(SymNode::Unary(IrUnaryOp::Neg, a), ty)
     }
 
     /// Algebraic addition (`0 + b -> b`, `a + 0 -> a`, `a + a -> 2 * a`, constant folding).
     pub fn add(&mut self, a: SymId, b: SymId) -> Result<SymId, DiffError> {
-        let res_ty = combine_arith_ty(self.ty(a), self.ty(b));
+        self.require_live(a)?;
+        self.require_live(b)?;
+        let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
         if self.is_zero(a) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.splat_if_needed(b, res_ty);
         }
         if self.is_zero(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.splat_if_needed(a, res_ty);
         }
         if let (Some(x), Some(y)) = (self.as_lit_f32(a), self.as_lit_f32(b)) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.lit_f32(x + y);
         }
         if let (SymNode::LitU32(x), SymNode::LitU32(y)) =
-            (self.nodes[a.index()], self.nodes[b.index()])
+            (self.live_node(a), self.live_node(b))
         {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.lit_u32(x.wrapping_add(y));
         }
         if let (SymNode::LitI32(x), SymNode::LitI32(y)) =
-            (self.nodes[a.index()], self.nodes[b.index()])
+            (self.live_node(a), self.live_node(b))
         {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.lit_i32(x.wrapping_add(y));
         }
-        if let SymNode::Unary(IrUnaryOp::Neg, inner_b) = self.nodes[b.index()]
-            && self.sym_eq(a, inner_b)
+        if matches!(self.live_node(b), SymNode::Unary(IrUnaryOp::Neg, inner) if self.sym_eq(a, inner))
+            || matches!(self.live_node(a), SymNode::Unary(IrUnaryOp::Neg, inner) if self.sym_eq(inner, b))
         {
-            self.simplifications += 1;
-            return self.zero(res_ty);
-        }
-        if let SymNode::Unary(IrUnaryOp::Neg, inner_a) = self.nodes[a.index()]
-            && self.sym_eq(inner_a, b)
-        {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.zero(res_ty);
         }
         if is_diff_ty(res_ty) && self.sym_eq(a, b) {
-            self.simplifications += 1;
+            self.count_simplification();
             let two = self.lit_f32(2.0)?;
             return self.mul(two, a);
         }
@@ -800,22 +888,24 @@ impl<'a> DiffArena<'a> {
 
     /// Algebraic subtraction (`a - 0 -> a`, `0 - b -> -b`, `a - a -> 0`, constant folding).
     pub fn sub(&mut self, a: SymId, b: SymId) -> Result<SymId, DiffError> {
-        let res_ty = combine_arith_ty(self.ty(a), self.ty(b));
+        self.require_live(a)?;
+        self.require_live(b)?;
+        let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
         if self.is_zero(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.splat_if_needed(a, res_ty);
         }
         if self.is_zero(a) {
-            self.simplifications += 1;
+            self.count_simplification();
             let nb = self.neg(b)?;
             return self.splat_if_needed(nb, res_ty);
         }
         if let (Some(x), Some(y)) = (self.as_lit_f32(a), self.as_lit_f32(b)) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.lit_f32(x - y);
         }
         if self.sym_eq(a, b) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.zero(res_ty);
         }
         self.push(SymNode::Binary(IrBinOp::Sub, a, b), res_ty)
@@ -823,58 +913,60 @@ impl<'a> DiffArena<'a> {
 
     /// Algebraic multiplication (`0 * x -> 0`, `1 * x -> x`, `-1 * x -> -x`, constant folding).
     pub fn mul(&mut self, a: SymId, b: SymId) -> Result<SymId, DiffError> {
-        let res_ty = combine_arith_ty(self.ty(a), self.ty(b));
+        self.require_live(a)?;
+        self.require_live(b)?;
+        let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
         if self.is_zero(a) || self.is_zero(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.zero(res_ty);
         }
         if let (Some(x), Some(y)) = (self.as_lit_f32(a), self.as_lit_f32(b)) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.lit_f32(x * y);
         }
         if self.is_one(a) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.splat_if_needed(b, res_ty);
         }
         if self.is_one(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.splat_if_needed(a, res_ty);
         }
         if self.is_neg_one_scalar(a) {
-            self.simplifications += 1;
+            self.count_simplification();
             let nb = self.neg(b)?;
             return self.splat_if_needed(nb, res_ty);
         }
         if self.is_neg_one_scalar(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             let na = self.neg(a)?;
             return self.splat_if_needed(na, res_ty);
         }
         // Fold `c1 * (c2 * x) -> (c1 * c2) * x`.
-        if let Some(c1) = self.as_lit_f32(a)
-            && let SymNode::Binary(IrBinOp::Mul, bl, br) = self.nodes[b.index()]
+        if let (Some(c1), SymNode::Binary(IrBinOp::Mul, bl, br)) =
+            (self.as_lit_f32(a), self.live_node(b))
         {
             if let Some(c2) = self.as_lit_f32(bl) {
-                self.simplifications += 1;
+                self.count_simplification();
                 let prod = self.lit_f32(c1 * c2)?;
                 return self.mul(prod, br);
             }
             if let Some(c2) = self.as_lit_f32(br) {
-                self.simplifications += 1;
+                self.count_simplification();
                 let prod = self.lit_f32(c1 * c2)?;
                 return self.mul(prod, bl);
             }
         }
-        if let Some(c2) = self.as_lit_f32(b)
-            && let SymNode::Binary(IrBinOp::Mul, al, ar) = self.nodes[a.index()]
+        if let (Some(c2), SymNode::Binary(IrBinOp::Mul, al, ar)) =
+            (self.as_lit_f32(b), self.live_node(a))
         {
             if let Some(c1) = self.as_lit_f32(al) {
-                self.simplifications += 1;
+                self.count_simplification();
                 let prod = self.lit_f32(c1 * c2)?;
                 return self.mul(prod, ar);
             }
             if let Some(c1) = self.as_lit_f32(ar) {
-                self.simplifications += 1;
+                self.count_simplification();
                 let prod = self.lit_f32(c1 * c2)?;
                 return self.mul(prod, al);
             }
@@ -884,36 +976,40 @@ impl<'a> DiffArena<'a> {
 
     /// Algebraic division (`0 / x -> 0`, `x / 1 -> x`, `x / -1 -> -x`, constant folding).
     pub fn div(&mut self, a: SymId, b: SymId) -> Result<SymId, DiffError> {
-        let res_ty = combine_arith_ty(self.ty(a), self.ty(b));
+        self.require_live(a)?;
+        self.require_live(b)?;
+        if matches!(self.live_ty(a), IrTy::I32 | IrTy::U32) {
+            return self.binary(IrBinOp::Div, a, b);
+        }
+        let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
         if self.is_zero(a) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.zero(res_ty);
         }
-        if let (Some(x), Some(y)) = (self.as_lit_f32(a), self.as_lit_f32(b))
-            && y != 0.0
-        {
-            self.simplifications += 1;
-            return self.lit_f32(x / y);
+        if let (Some(x), Some(y)) = (self.as_lit_f32(a), self.as_lit_f32(b)) {
+            if y != 0.0 {
+                self.count_simplification();
+                return self.lit_f32(x / y);
+            }
         }
         if self.is_one(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             return self.splat_if_needed(a, res_ty);
         }
         if self.is_neg_one_scalar(b) {
-            self.simplifications += 1;
+            self.count_simplification();
             let na = self.neg(a)?;
             return self.splat_if_needed(na, res_ty);
         }
         self.push(SymNode::Binary(IrBinOp::Div, a, b), res_ty)
     }
 
-    /// Binary comparison or logical operator.
+    /// Preserve primal operations, including integer zero divisors. Algebraic
+    /// identities for inactive tangents apply only during derivative construction.
     pub fn binary(&mut self, op: IrBinOp, a: SymId, b: SymId) -> Result<SymId, DiffError> {
+        self.require_live(a)?;
+        self.require_live(b)?;
         match op {
-            IrBinOp::Add => self.add(a, b),
-            IrBinOp::Sub => self.sub(a, b),
-            IrBinOp::Mul => self.mul(a, b),
-            IrBinOp::Div => self.div(a, b),
             IrBinOp::Eq
             | IrBinOp::Ne
             | IrBinOp::Lt
@@ -922,8 +1018,10 @@ impl<'a> DiffArena<'a> {
             | IrBinOp::Ge
             | IrBinOp::And
             | IrBinOp::Or => self.push(SymNode::Binary(op, a, b), IrTy::Bool),
-            _ => {
-                let res_ty = combine_arith_ty(self.ty(a), self.ty(b));
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div
+            | IrBinOp::Rem | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+            | IrBinOp::Shl | IrBinOp::Shr => {
+                let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
                 self.push(SymNode::Binary(op, a, b), res_ty)
             }
         }
@@ -932,52 +1030,48 @@ impl<'a> DiffArena<'a> {
     /// Field / vector swizzle with algebraic projection collapsing (`vec3(a, b, c).x -> a`,
     /// `vec3(0).xy -> vec2(0)`).
     pub fn field(&mut self, base: SymId, name: &'a str) -> Result<SymId, DiffError> {
-        let fty = swizzle_ty(name);
-        if self.is_zero(base) && is_diff_ty(self.ty(base)) {
-            self.simplifications += 1;
-            return self.zero(fty);
+        self.require_live(base)?;
+        if let Some(width) = vec_len(self.live_ty(base)) {
+            if !(1..=4).contains(&name.len()) {
+                return Err(DiffError::UnsupportedExpr("invalid swizzle length"));
+            }
+            // Check before folding a scalar splat, which would otherwise
+            // turn even vec2(x).z into x and hide the invalid projection.
+            for ch in name.bytes() {
+                let lane = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle"))?;
+                if lane >= width {
+                    return Err(DiffError::UnsupportedExpr("swizzle out of range"));
+                }
+            }
         }
-        if let SymNode::Construct(cty, off, cnt) = self.nodes[base.index()]
-            && is_vec_ty(cty)
-        {
-            let args_len = cnt as usize;
+        let fty = float_ty_for_width(name.len());
+        if let SymNode::Construct(cty, off, cnt) = self.live_node(base) {
+            if !is_vec_ty(cty) || self.node_args(off, cnt).iter().any(|&arg| is_vec_ty(self.live_ty(arg))) {
+                return self.push(SymNode::Field(base, name), fty);
+            }
+            let args = self.node_args(off, cnt);
             let mut extracted = [SymId(0); 4];
-            let mut ok = true;
-            for (k, &b) in name.as_bytes().iter().enumerate() {
-                if k >= 4 {
-                    ok = false;
-                    break;
-                }
-                let Some(ci) = comp_index(b) else {
-                    ok = false;
-                    break;
+            let extracted = extracted.get_mut(..name.len())
+                .ok_or(DiffError::UnsupportedExpr("invalid swizzle length"))?;
+            for (dest, ch) in extracted.iter_mut().zip(name.bytes()) {
+                let lane = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle"))?;
+                let index = if cnt == 1 { 0 } else { usize::from(lane) };
+                let Some(&arg) = args.get(index) else {
+                    return self.push(SymNode::Field(base, name), fty);
                 };
-                if args_len == 1 {
-                    extracted[k] = self.args[off as usize];
-                } else if ci < args_len && !is_vec_ty(self.ty(self.args[off as usize + ci])) {
-                    extracted[k] = self.args[off as usize + ci];
-                } else {
-                    ok = false;
-                    break;
-                }
+                *dest = arg;
             }
-            if ok && !name.is_empty() {
-                self.simplifications += 1;
-                if name.len() == 1 {
-                    return Ok(extracted[0]);
-                }
-                return self.construct(fty, &extracted[..name.len()]);
+            self.count_simplification();
+            if let [only] = extracted {
+                return Ok(*only);
             }
+            return self.construct(fty, extracted);
         }
         self.push(SymNode::Field(base, name), fty)
     }
 
-    /// Vector or struct constructor (collapses all-zero vectors to canonical splat zero).
+    /// Keep the sign of each zero component through construction and projection.
     pub fn construct(&mut self, ty: IrTy, items: &[SymId]) -> Result<SymId, DiffError> {
-        if is_vec_ty(ty) && !items.is_empty() && items.iter().all(|&a| self.is_zero(a)) {
-            self.simplifications += 1;
-            return self.zero(ty);
-        }
         let (off, cnt) = self.push_args(items)?;
         self.push(SymNode::Construct(ty, off, cnt), ty)
     }
@@ -985,33 +1079,41 @@ impl<'a> DiffArena<'a> {
     /// Builtin / helper call with algebraic simplification (`dot(v, e_i) -> v.i`, `dot(0, v) -> 0`,
     /// `pow(x, 0) -> 1`, `pow(x, 1) -> x`).
     pub fn call(&mut self, name: &'a str, items: &[SymId], ret_ty: IrTy) -> Result<SymId, DiffError> {
-        if name == "dot" && items.len() == 2 {
-            let (a, b) = (items[0], items[1]);
+        if let [a, b] = items {
+            self.require_live(*a)?;
+            self.require_live(*b)?;
+        }
+        if let ("dot", &[a, b]) = (name, items) {
             if self.is_zero(a) || self.is_zero(b) {
-                self.simplifications += 1;
+                self.count_simplification();
                 return self.lit_f32(0.0);
             }
             if let Some((_, comp)) = self.as_unit_basis(b) {
-                self.simplifications += 1;
+                self.count_simplification();
                 return self.field(a, comp_name(comp));
             }
             if let Some((_, comp)) = self.as_unit_basis(a) {
-                self.simplifications += 1;
+                self.count_simplification();
                 return self.field(b, comp_name(comp));
             }
         }
-        if name == "pow" && items.len() == 2 {
-            if let Some(p) = self.as_lit_f32(items[1]) {
+        if let ("pow", &[base, exponent]) = (name, items) {
+            if let Some(p) = self.as_lit_f32(exponent) {
                 if p == 0.0 {
-                    self.simplifications += 1;
+                    self.count_simplification();
                     return self.one(ret_ty);
                 }
                 if p == 1.0 {
-                    self.simplifications += 1;
-                    return Ok(items[0]);
+                    self.count_simplification();
+                    return Ok(base);
                 }
             }
         }
+        self.primal_call(name, items, ret_ty)
+    }
+
+    // Even a zero coefficient in a primal dot product can multiply infinity.
+    fn primal_call(&mut self, name: &'a str, items: &[SymId], ret_ty: IrTy) -> Result<SymId, DiffError> {
         let (off, cnt) = self.push_args(items)?;
         self.push(SymNode::Call(name, off, cnt), ret_ty)
     }
@@ -1025,20 +1127,33 @@ impl<'a> DiffArena<'a> {
         then_val: SymId,
         else_val: SymId,
     ) -> Result<SymId, DiffError> {
-        if let SymNode::LitBool(b) = self.nodes[cond.index()] {
-            self.simplifications += 1;
+        self.require_live(cond)?;
+        self.require_live(then_val)?;
+        self.require_live(else_val)?;
+        if let SymNode::LitBool(b) = self.live_node(cond) {
+            self.count_simplification();
             return Ok(if b { then_val } else { else_val });
         }
         if self.sym_eq(then_val, else_val) {
-            self.simplifications += 1;
+            self.count_simplification();
             return Ok(then_val);
         }
-        let ty = self.ty(then_val);
+        let ty = self.live_ty(then_val);
         self.push(SymNode::Select { kind, cond, then_val, else_val }, ty)
     }
 
     /// Lowers a primal [`IrExpr`] into this arena (without differentiation).
     pub fn lower_expr(&mut self, expr: &IrExpr<'a>, env: &TypeEnv<'a>) -> Result<SymId, DiffError> {
+        self.lower_expr_at(expr, env, MAX_EXPR_DEPTH)
+    }
+
+    fn lower_expr_at(
+        &mut self,
+        expr: &IrExpr<'a>,
+        env: &TypeEnv<'a>,
+        depth: u8,
+    ) -> Result<SymId, DiffError> {
+        let next = depth.checked_sub(1).ok_or(DiffError::UnsupportedExpr("expression too deep"))?;
         match expr {
             IrExpr::LitF32(v) => self.lit_f32(*v),
             IrExpr::LitU32(v) => self.lit_u32(*v),
@@ -1049,23 +1164,23 @@ impl<'a> DiffArena<'a> {
                 self.var(name, ty)
             }
             IrExpr::Unary(op, inner) => {
-                let a = self.lower_expr(inner, env)?;
+                let a = self.lower_expr_at(inner, env, next)?;
                 match op {
                     IrUnaryOp::Neg => self.neg(a),
                     IrUnaryOp::Not => self.push(SymNode::Unary(IrUnaryOp::Not, a), IrTy::Bool),
                     IrUnaryOp::BitNot => {
-                        let ty = self.ty(a);
+                        let ty = self.live_ty(a);
                         self.push(SymNode::Unary(IrUnaryOp::BitNot, a), ty)
                     }
                 }
             }
             IrExpr::Binary(op, lhs, rhs) => {
-                let a = self.lower_expr(lhs, env)?;
-                let b = self.lower_expr(rhs, env)?;
+                let a = self.lower_expr_at(lhs, env, next)?;
+                let b = self.lower_expr_at(rhs, env, next)?;
                 self.binary(*op, a, b)
             }
             IrExpr::Field(base, field) => {
-                let b = self.lower_expr(base, env)?;
+                let b = self.lower_expr_at(base, env, next)?;
                 self.field(b, field)
             }
             IrExpr::Construct(ty, args) => {
@@ -1073,30 +1188,32 @@ impl<'a> DiffArena<'a> {
                 if args.len() > lowered.len() {
                     return Err(DiffError::UnsupportedExpr("constructor > 8 args"));
                 }
-                for (i, a) in args.iter().enumerate() {
-                    lowered[i] = self.lower_expr(a, env)?;
+                let lowered = lowered.get_mut(..args.len()).ok_or(DiffError::ArenaFull)?;
+                for (dest, a) in lowered.iter_mut().zip(args.iter()) {
+                    *dest = self.lower_expr_at(a, env, next)?;
                 }
-                self.construct(*ty, &lowered[..args.len()])
+                self.construct(*ty, lowered)
             }
             IrExpr::Call(name, args) => {
                 let mut lowered = [SymId(0); 8];
                 if args.len() > lowered.len() {
                     return Err(DiffError::UnsupportedExpr("call > 8 args"));
                 }
-                for (i, a) in args.iter().enumerate() {
-                    lowered[i] = self.lower_expr(a, env)?;
+                let lowered = lowered.get_mut(..args.len()).ok_or(DiffError::ArenaFull)?;
+                for (dest, a) in lowered.iter_mut().zip(args.iter()) {
+                    *dest = self.lower_expr_at(a, env, next)?;
                 }
-                let ret_ty = infer_call_ret_ty(name, &lowered[..args.len()], self);
-                self.call(name, &lowered[..args.len()], ret_ty)
+                let ret_ty = infer_call_ret_ty(name, lowered, self);
+                self.primal_call(name, lowered, ret_ty)
             }
             IrExpr::Cast(ty, inner) => {
-                let a = self.lower_expr(inner, env)?;
+                let a = self.lower_expr_at(inner, env, next)?;
                 self.push(SymNode::Cast(*ty, a), *ty)
             }
             IrExpr::Select { cond, then_val, else_val } => {
-                let c = self.lower_expr(cond, env)?;
-                let t = self.lower_expr(then_val, env)?;
-                let f = self.lower_expr(else_val, env)?;
+                let c = self.lower_expr_at(cond, env, next)?;
+                let t = self.lower_expr_at(then_val, env, next)?;
+                let f = self.lower_expr_at(else_val, env, next)?;
                 self.select(SymSelectKind::ScalarCond, c, t, f)
             }
             IrExpr::Index(_, _) => Err(DiffError::UnsupportedExpr("index")),
@@ -1122,6 +1239,17 @@ impl<'a> DiffArena<'a> {
         env: &TypeEnv<'a>,
         seeds: &DiffSeeds<'a>,
     ) -> Result<(SymId, SymId), DiffError> {
+        self.differentiate_expr_at(expr, env, seeds, MAX_EXPR_DEPTH)
+    }
+
+    fn differentiate_expr_at(
+        &mut self,
+        expr: &IrExpr<'a>,
+        env: &TypeEnv<'a>,
+        seeds: &DiffSeeds<'a>,
+        depth: u8,
+    ) -> Result<(SymId, SymId), DiffError> {
+        let next = depth.checked_sub(1).ok_or(DiffError::UnsupportedExpr("expression too deep"))?;
         match expr {
             IrExpr::LitF32(v) => {
                 let p = self.lit_f32(*v)?;
@@ -1147,13 +1275,16 @@ impl<'a> DiffArena<'a> {
                 let ty = env.get(name).unwrap_or(IrTy::F32);
                 let p = self.var(name, ty)?;
                 let d = match seeds.get(name) {
-                    Some(seed_id) => seed_id,
+                    Some(seed_id) => {
+                        self.require_live(seed_id)?;
+                        seed_id
+                    }
                     None => self.zero(ty)?,
                 };
                 Ok((p, d))
             }
             IrExpr::Unary(op, inner) => {
-                let (p, dp) = self.differentiate_expr(inner, env, seeds)?;
+                let (p, dp) = self.differentiate_expr_at(inner, env, seeds, next)?;
                 match op {
                     IrUnaryOp::Neg => {
                         let np = self.neg(p)?;
@@ -1166,7 +1297,7 @@ impl<'a> DiffArena<'a> {
                         Ok((np, nd))
                     }
                     IrUnaryOp::BitNot => {
-                        let ty = self.ty(p);
+                        let ty = self.live_ty(p);
                         let np = self.push(SymNode::Unary(IrUnaryOp::BitNot, p), ty)?;
                         let nd = self.zero(ty)?;
                         Ok((np, nd))
@@ -1174,8 +1305,8 @@ impl<'a> DiffArena<'a> {
                 }
             }
             IrExpr::Binary(op, lhs, rhs) => {
-                let (a, da) = self.differentiate_expr(lhs, env, seeds)?;
-                let (b, db) = self.differentiate_expr(rhs, env, seeds)?;
+                let (a, da) = self.differentiate_expr_at(lhs, env, seeds, next)?;
+                let (b, db) = self.differentiate_expr_at(rhs, env, seeds, next)?;
                 let p = self.binary(*op, a, b)?;
                 let d = match op {
                     IrBinOp::Add => self.add(da, db)?,
@@ -1184,7 +1315,7 @@ impl<'a> DiffArena<'a> {
                         // Product rule: `d(a * b) = da * b + a * db`, specialized to
                         // `d(a * a) = 2 * a * da` when operands are structurally equal!
                         if self.sym_eq(a, b) && self.sym_eq(da, db) {
-                            self.simplifications += 1;
+                            self.count_simplification();
                             let two = self.lit_f32(2.0)?;
                             let two_a = self.mul(two, a)?;
                             self.mul(two_a, da)?
@@ -1198,10 +1329,10 @@ impl<'a> DiffArena<'a> {
                         // Quotient rule: `d(a / b) = (da * b - a * db) / (b * b)`,
                         // specialized to `da / b` when `db == 0`!
                         if self.is_zero(db) {
-                            self.simplifications += 1;
+                            self.count_simplification();
                             self.div(da, b)?
                         } else if self.is_zero(da) {
-                            self.simplifications += 1;
+                            self.count_simplification();
                             let num = self.mul(a, db)?;
                             let neg_num = self.neg(num)?;
                             let b2 = self.mul(b, b)?;
@@ -1214,12 +1345,16 @@ impl<'a> DiffArena<'a> {
                             self.div(num, b2)?
                         }
                     }
-                    _ => self.zero(self.ty(p))?,
+                    IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le
+                    | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd
+                    | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr => {
+                        self.zero(self.live_ty(p))?
+                    }
                 };
                 Ok((p, d))
             }
             IrExpr::Field(base, field) => {
-                let (b, db) = self.differentiate_expr(base, env, seeds)?;
+                let (b, db) = self.differentiate_expr_at(base, env, seeds, next)?;
                 let p = self.field(b, field)?;
                 let d = self.field(db, field)?;
                 Ok((p, d))
@@ -1230,34 +1365,34 @@ impl<'a> DiffArena<'a> {
                 if args.len() > ps.len() {
                     return Err(DiffError::UnsupportedExpr("constructor > 8 args"));
                 }
-                for (i, a) in args.iter().enumerate() {
-                    let (pa, da) = self.differentiate_expr(a, env, seeds)?;
-                    ps[i] = pa;
-                    ds[i] = da;
+                let ps = ps.get_mut(..args.len()).ok_or(DiffError::ArenaFull)?;
+                let ds = ds.get_mut(..args.len()).ok_or(DiffError::ArenaFull)?;
+                for ((p, d), a) in ps.iter_mut().zip(ds.iter_mut()).zip(args.iter()) {
+                    (*p, *d) = self.differentiate_expr_at(a, env, seeds, next)?;
                 }
-                let p = self.construct(*ty, &ps[..args.len()])?;
+                let p = self.construct(*ty, ps)?;
                 let d = if is_diff_ty(*ty) {
-                    self.construct(*ty, &ds[..args.len()])?
+                    self.construct(*ty, ds)?
                 } else {
                     self.zero(*ty)?
                 };
                 Ok((p, d))
             }
             IrExpr::Cast(ty, inner) => {
-                let (a, da) = self.differentiate_expr(inner, env, seeds)?;
+                let (a, da) = self.differentiate_expr_at(inner, env, seeds, next)?;
                 let p = self.push(SymNode::Cast(*ty, a), *ty)?;
-                let d = if *ty == IrTy::F32 && self.ty(a) == IrTy::F32 {
+                let d = if *ty == IrTy::F32 && self.live_ty(a) == IrTy::F32 {
                     da
                 } else {
                     self.zero(*ty)?
                 };
                 Ok((p, d))
             }
-            IrExpr::Call(name, args) => self.differentiate_call(name, args, env, seeds),
+            IrExpr::Call(name, args) => self.differentiate_call(name, args, env, seeds, next),
             IrExpr::Select { cond, then_val, else_val } => {
-                let c = self.lower_expr(cond, env)?;
-                let (pt, dt) = self.differentiate_expr(then_val, env, seeds)?;
-                let (pf, df) = self.differentiate_expr(else_val, env, seeds)?;
+                let c = self.lower_expr_at(cond, env, next)?;
+                let (pt, dt) = self.differentiate_expr_at(then_val, env, seeds, next)?;
+                let (pf, df) = self.differentiate_expr_at(else_val, env, seeds, next)?;
                 let p = self.select(SymSelectKind::ScalarCond, c, pt, pf)?;
                 let d = self.select(SymSelectKind::ScalarCond, c, dt, df)?;
                 Ok((p, d))
@@ -1283,6 +1418,7 @@ impl<'a> DiffArena<'a> {
         args: &'a [IrExpr<'a>],
         env: &TypeEnv<'a>,
         seeds: &DiffSeeds<'a>,
+        next: u8,
     ) -> Result<(SymId, SymId), DiffError> {
         let mut ps = [SymId(0); 8];
         let mut ds = [SymId(0); 8];
@@ -1290,87 +1426,87 @@ impl<'a> DiffArena<'a> {
             return Err(DiffError::UnsupportedExpr("call > 8 args"));
         }
         let mut all_zero = true;
-        for (i, a) in args.iter().enumerate() {
-            let (pa, da) = self.differentiate_expr(a, env, seeds)?;
-            ps[i] = pa;
-            ds[i] = da;
-            if !self.is_zero(da) {
+        for ((p, d), a) in ps.iter_mut().zip(ds.iter_mut()).zip(args) {
+            (*p, *d) = self.differentiate_expr_at(a, env, seeds, next)?;
+            if !self.is_zero(*d) {
                 all_zero = false;
             }
         }
-        let p_slice = &ps[..args.len()];
+        let p_slice = ps.get(..args.len()).ok_or(DiffError::ArenaFull)?;
         let ret_ty = infer_call_ret_ty(name, p_slice, self);
-        let primal = self.call(name, p_slice, ret_ty)?;
+        let primal = self.primal_call(name, p_slice, ret_ty)?;
 
         // Fast path: if ALL arguments have zero derivative, ANY pure function (including user
         // helper calls like `fresnel_schlick(vdh, f0)` inside `ggx_spec` when differentiating
         // w.r.t. `rough`!) has exact derivative `0`.
         if all_zero {
-            self.simplifications += 1;
+            self.count_simplification();
             let z = self.zero(ret_ty)?;
             return Ok((primal, z));
         }
 
+        let [p0, p1, p2, ..] = ps;
+        let [d0, d1, d2, ..] = ds;
         let deriv = match (name, args.len()) {
             ("sin", 1) => {
                 // `d(sin(u)) = cos(u) * du`
-                let c = self.call("cos", &[ps[0]], ret_ty)?;
-                self.mul(c, ds[0])?
+                let c = self.call("cos", &[p0], ret_ty)?;
+                self.mul(c, d0)?
             }
             ("cos", 1) => {
                 // `d(cos(u)) = -sin(u) * du`
-                let s = self.call("sin", &[ps[0]], ret_ty)?;
+                let s = self.call("sin", &[p0], ret_ty)?;
                 let ns = self.neg(s)?;
-                self.mul(ns, ds[0])?
+                self.mul(ns, d0)?
             }
             ("tan", 1) => {
                 // `d(tan(u)) = du / (cos(u) * cos(u))`
-                let c = self.call("cos", &[ps[0]], ret_ty)?;
+                let c = self.call("cos", &[p0], ret_ty)?;
                 let c2 = self.mul(c, c)?;
-                self.div(ds[0], c2)?
+                self.div(d0, c2)?
             }
             ("exp", 1) => {
                 // `d(exp(u)) = exp(u) * du`
-                self.mul(primal, ds[0])?
+                self.mul(primal, d0)?
             }
             ("exp2", 1) => {
                 // `d(exp2(u)) = exp2(u) * ln(2) * du`
                 let ln2 = self.lit_f32(core::f32::consts::LN_2)?;
                 let k = self.mul(primal, ln2)?;
-                self.mul(k, ds[0])?
+                self.mul(k, d0)?
             }
             ("log" | "ln", 1) => {
                 // `d(ln(u)) = du / u`
-                self.div(ds[0], ps[0])?
+                self.div(d0, p0)?
             }
             ("log2", 1) => {
                 // `d(log2(u)) = du / (u * ln(2))`
                 let ln2 = self.lit_f32(core::f32::consts::LN_2)?;
-                let denom = self.mul(ps[0], ln2)?;
-                self.div(ds[0], denom)?
+                let denom = self.mul(p0, ln2)?;
+                self.div(d0, denom)?
             }
             ("sqrt", 1) => {
                 // `d(sqrt(u)) = (0.5 * du) / sqrt(u)`
                 let half = self.lit_f32(0.5)?;
-                let num = self.mul(half, ds[0])?;
+                let num = self.mul(half, d0)?;
                 self.div(num, primal)?
             }
             ("rsqrt", 1) => {
                 // `d(u^{-1/2}) = -0.5 * du / (u * sqrt(u))`
                 let neg_half = self.lit_f32(-0.5)?;
-                let num = self.mul(neg_half, ds[0])?;
-                let sq = self.call("sqrt", &[ps[0]], ret_ty)?;
-                let denom = self.mul(ps[0], sq)?;
+                let num = self.mul(neg_half, d0)?;
+                let sq = self.call("sqrt", &[p0], ret_ty)?;
+                let denom = self.mul(p0, sq)?;
                 self.div(num, denom)?
             }
             ("abs", 1) => {
                 // `d(abs(u)) = sign(u) * du` (exact subgradient, works for scalar and vector!)
-                let s = self.call("sign", &[ps[0]], ret_ty)?;
-                self.mul(s, ds[0])?
+                let s = self.call("sign", &[p0], ret_ty)?;
+                self.mul(s, d0)?
             }
             ("pow", 2) => {
-                let (u, v) = (ps[0], ps[1]);
-                let (du, dv) = (ds[0], ds[1]);
+                let (u, v) = (p0, p1);
+                let (du, dv) = (d0, d1);
                 if self.is_zero(dv) {
                     // Power rule with constant exponent: `v * pow(u, v - 1) * du`
                     let one = self.lit_f32(1.0)?;
@@ -1399,10 +1535,10 @@ impl<'a> DiffArena<'a> {
                 } else {
                     SymSelectKind::ScalarCond
                 };
-                let b_cmp = self.splat_if_needed(ps[1], ret_ty)?;
-                let da_v = self.splat_if_needed(ds[0], ret_ty)?;
-                let db_v = self.splat_if_needed(ds[1], ret_ty)?;
-                let cond = self.binary(IrBinOp::Ge, ps[0], b_cmp)?;
+                let b_cmp = self.splat_if_needed(p1, ret_ty)?;
+                let da_v = self.splat_if_needed(d0, ret_ty)?;
+                let db_v = self.splat_if_needed(d1, ret_ty)?;
+                let cond = self.binary(IrBinOp::Ge, p0, b_cmp)?;
                 self.select(kind, cond, da_v, db_v)?
             }
             ("min", 2) => {
@@ -1411,15 +1547,15 @@ impl<'a> DiffArena<'a> {
                 } else {
                     SymSelectKind::ScalarCond
                 };
-                let b_cmp = self.splat_if_needed(ps[1], ret_ty)?;
-                let da_v = self.splat_if_needed(ds[0], ret_ty)?;
-                let db_v = self.splat_if_needed(ds[1], ret_ty)?;
-                let cond = self.binary(IrBinOp::Le, ps[0], b_cmp)?;
+                let b_cmp = self.splat_if_needed(p1, ret_ty)?;
+                let da_v = self.splat_if_needed(d0, ret_ty)?;
+                let db_v = self.splat_if_needed(d1, ret_ty)?;
+                let cond = self.binary(IrBinOp::Le, p0, b_cmp)?;
                 self.select(kind, cond, da_v, db_v)?
             }
             ("clamp", 3) => {
-                let (x, lo, hi) = (ps[0], ps[1], ps[2]);
-                let (dx, dlo, dhi) = (ds[0], ds[1], ds[2]);
+                let (x, lo, hi) = (p0, p1, p2);
+                let (dx, dlo, dhi) = (d0, d1, d2);
                 let lo_c = self.splat_if_needed(lo, ret_ty)?;
                 let hi_c = self.splat_if_needed(hi, ret_ty)?;
                 let zero = self.zero(ret_ty)?;
@@ -1450,8 +1586,8 @@ impl<'a> DiffArena<'a> {
                 }
             }
             ("saturate", 1) => {
-                let x = ps[0];
-                let dx = ds[0];
+                let x = p0;
+                let dx = d0;
                 let zero = self.zero(ret_ty)?;
                 let one = self.one(ret_ty)?;
                 if is_vec_ty(ret_ty) {
@@ -1468,9 +1604,9 @@ impl<'a> DiffArena<'a> {
             }
             ("mix" | "lerp", 3) => {
                 // `d(a + (b - a) * t) = da * (1 - t) + db * t + (b - a) * dt`
-                let (a, b, t) = (ps[0], ps[1], ps[2]);
-                let (da, db, dt) = (ds[0], ds[1], ds[2]);
-                let one = self.one(self.ty(t))?;
+                let (a, b, t) = (p0, p1, p2);
+                let (da, db, dt) = (d0, d1, d2);
+                let one = self.one(self.live_ty(t))?;
                 let omt = self.sub(one, t)?;
                 let term_a = self.mul(da, omt)?;
                 let term_b = self.mul(db, t)?;
@@ -1481,15 +1617,15 @@ impl<'a> DiffArena<'a> {
             }
             ("fma", 3) => {
                 // `d(a * b + c) = da * b + a * db + dc`
-                let t1 = self.mul(ds[0], ps[1])?;
-                let t2 = self.mul(ps[0], ds[1])?;
+                let t1 = self.mul(d0, p1)?;
+                let t2 = self.mul(p0, d1)?;
                 let s = self.add(t1, t2)?;
-                self.add(s, ds[2])?
+                self.add(s, d2)?
             }
             ("smoothstep", 3) => {
                 // `t = clamp((x - e0) / (e1 - e0), 0, 1); d = 6 * t * (1 - t) * dt`
-                let (e0, e1, x) = (ps[0], ps[1], ps[2]);
-                let (de0, de1, dx) = (ds[0], ds[1], ds[2]);
+                let (e0, e1, x) = (p0, p1, p2);
+                let (de0, de1, dx) = (d0, d1, d2);
                 let span = self.sub(e1, e0)?;
                 let xme0 = self.sub(x, e0)?;
                 let raw_t = self.div(xme0, span)?;
@@ -1509,21 +1645,21 @@ impl<'a> DiffArena<'a> {
             }
             ("dot", 2) => {
                 // `d(dot(a, b)) = dot(da, b) + dot(a, db)`
-                let t1 = self.call("dot", &[ds[0], ps[1]], IrTy::F32)?;
-                let t2 = self.call("dot", &[ps[0], ds[1]], IrTy::F32)?;
+                let t1 = self.call("dot", &[d0, p1], IrTy::F32)?;
+                let t2 = self.call("dot", &[p0, d1], IrTy::F32)?;
                 self.add(t1, t2)?
             }
             ("length", 1) => {
                 // `d(length(v)) = dot(v, dv) / max(length(v), 1e-12)`
-                let num = self.call("dot", &[ps[0], ds[0]], IrTy::F32)?;
+                let num = self.call("dot", &[p0, d0], IrTy::F32)?;
                 let eps = self.lit_f32(1e-12)?;
                 let safe_len = self.call("max", &[primal, eps], IrTy::F32)?;
                 self.div(num, safe_len)?
             }
             ("distance", 2) => {
                 // `d(length(a - b)) = dot(a - b, da - db) / max(length(a - b), 1e-12)`
-                let diff = self.sub(ps[0], ps[1])?;
-                let ddiff = self.sub(ds[0], ds[1])?;
+                let diff = self.sub(p0, p1)?;
+                let ddiff = self.sub(d0, d1)?;
                 let num = self.call("dot", &[diff, ddiff], IrTy::F32)?;
                 let eps = self.lit_f32(1e-12)?;
                 let safe_len = self.call("max", &[primal, eps], IrTy::F32)?;
@@ -1531,33 +1667,33 @@ impl<'a> DiffArena<'a> {
             }
             ("normalize", 1) => {
                 // `d(v / ||v||) = (dv - v_hat * dot(v_hat, dv)) / max(||v||, 1e-12)`
-                let raw_len = self.call("length", &[ps[0]], IrTy::F32)?;
+                let raw_len = self.call("length", &[p0], IrTy::F32)?;
                 let eps = self.lit_f32(1e-12)?;
                 let safe_len = self.call("max", &[raw_len, eps], IrTy::F32)?;
-                let proj = self.call("dot", &[primal, ds[0]], IrTy::F32)?;
+                let proj = self.call("dot", &[primal, d0], IrTy::F32)?;
                 let proj_vec = self.mul(primal, proj)?;
-                let perp = self.sub(ds[0], proj_vec)?;
+                let perp = self.sub(d0, proj_vec)?;
                 self.div(perp, safe_len)?
             }
             ("cross", 2) => {
                 // `d(cross(a, b)) = cross(da, b) + cross(a, db)`
-                let t1 = if self.is_zero(ds[0]) {
+                let t1 = if self.is_zero(d0) {
                     self.zero(IrTy::Vec3)?
                 } else {
-                    self.call("cross", &[ds[0], ps[1]], IrTy::Vec3)?
+                    self.call("cross", &[d0, p1], IrTy::Vec3)?
                 };
-                let t2 = if self.is_zero(ds[1]) {
+                let t2 = if self.is_zero(d1) {
                     self.zero(IrTy::Vec3)?
                 } else {
-                    self.call("cross", &[ps[0], ds[1]], IrTy::Vec3)?
+                    self.call("cross", &[p0, d1], IrTy::Vec3)?
                 };
                 self.add(t1, t2)?
             }
             ("reflect", 2) => {
                 // `reflect(i, n) = i - 2 * dot(n, i) * n`
                 // `d = di - 2 * ((dot(dn, i) + dot(n, di)) * n + dot(n, i) * dn)`
-                let (i_v, n_v) = (ps[0], ps[1]);
-                let (di, dn) = (ds[0], ds[1]);
+                let (i_v, n_v) = (p0, p1);
+                let (di, dn) = (d0, d1);
                 let d_dni = self.call("dot", &[dn, i_v], IrTy::F32)?;
                 let d_ndi = self.call("dot", &[n_v, di], IrTy::F32)?;
                 let d_dot = self.add(d_dni, d_ndi)?;
@@ -1570,7 +1706,7 @@ impl<'a> DiffArena<'a> {
                 self.sub(di, scaled)?
             }
             ("floor" | "ceil" | "round" | "trunc" | "sign" | "step", _) => self.zero(ret_ty)?,
-            ("fract" | "frac", 1) => ds[0],
+            ("fract" | "frac", 1) => d0,
             _ => return Err(DiffError::unsupported_call(name)),
         };
 
@@ -1579,14 +1715,12 @@ impl<'a> DiffArena<'a> {
 
     /// Emits `id` as valid MSL or WGSL source code directly into `out`.
     pub fn emit_expr(&self, lang: DiffLang, id: SymId, out: &mut dyn Write) -> fmt::Result {
-        match self.nodes[id.index()] {
+        let Ok(()) = self.require_live(id) else { return Err(fmt::Error) };
+        match self.live_node(id) {
             SymNode::LitF32(v) => write_float_lit(lang, out, v),
             SymNode::LitBool(b) => out.write_str(if b { "true" } else { "false" }),
             SymNode::LitU32(v) => write!(out, "{v}u"),
-            SymNode::LitI32(v) => match lang {
-                DiffLang::Msl => write!(out, "{v}"),
-                DiffLang::Wgsl => write!(out, "{v}i"),
-            },
+            SymNode::LitI32(v) => lang.write_expr(out, None, &IrExpr::LitI32(v)),
             SymNode::Var(name) => out.write_str(name),
             SymNode::DVar(name, ch) => {
                 out.write_str(channel_prefix(ch))?;
@@ -1596,7 +1730,7 @@ impl<'a> DiffArena<'a> {
             SymNode::AdjVar(slot) => write!(out, "d__t{slot}"),
             SymNode::Unary(op, inner) => {
                 let sym = match op {
-                    IrUnaryOp::Neg => "-",
+                    IrUnaryOp::Neg => "- ",
                     IrUnaryOp::Not => "!",
                     IrUnaryOp::BitNot => "~",
                 };
@@ -1618,7 +1752,7 @@ impl<'a> DiffArena<'a> {
             SymNode::Construct(ty, off, cnt) => {
                 write_ty(lang, out, ty)?;
                 out.write_str("(")?;
-                for (i, &a) in self.args_slice(off, cnt).iter().enumerate() {
+                for (i, &a) in self.node_args(off, cnt).iter().enumerate() {
                     if i > 0 {
                         out.write_str(", ")?;
                     }
@@ -1632,7 +1766,7 @@ impl<'a> DiffArena<'a> {
                     DiffLang::Wgsl => wgsl_builtin_name(name),
                 };
                 write!(out, "{emitted_name}(")?;
-                for (i, &a) in self.args_slice(off, cnt).iter().enumerate() {
+                for (i, &a) in self.node_args(off, cnt).iter().enumerate() {
                     if i > 0 {
                         out.write_str(", ")?;
                     }
@@ -1656,7 +1790,8 @@ impl<'a> DiffArena<'a> {
                     self.emit_expr(lang, else_val, out)?;
                     out.write_str("))")
                 }
-                _ => {
+                (DiffLang::Msl, SymSelectKind::ComponentCond)
+                | (DiffLang::Wgsl, SymSelectKind::ScalarCond | SymSelectKind::ComponentCond) => {
                     // Both Metal (`metal::select(a, b, c)`) and WGSL (`select(f, t, c)`) put
                     // `(false_val, true_val, cond)` in the exact same order!
                     out.write_str("select(")?;
@@ -1673,6 +1808,7 @@ impl<'a> DiffArena<'a> {
 
     /// Evaluates `id` directly on CPU (`#![no_std]`) using `crate::math` and `crate::vec`.
     pub fn eval(&self, id: SymId, bindings: &[(&str, EvalVal)]) -> Result<EvalVal, DiffError> {
+        self.require_live(id)?;
         self.eval_with_tangents(id, bindings, &[])
     }
 
@@ -1682,7 +1818,7 @@ impl<'a> DiffArena<'a> {
         primals: &[(&str, EvalVal)],
         tangents: &[(&str, Option<u8>, EvalVal)],
     ) -> Result<EvalVal, DiffError> {
-        match self.nodes[id.index()] {
+        match self.live_node(id) {
             SymNode::LitF32(v) => Ok(EvalVal::F32(v)),
             SymNode::LitBool(b) => Ok(EvalVal::Bool(b)),
             SymNode::LitU32(v) => Ok(EvalVal::U32(v)),
@@ -1706,6 +1842,9 @@ impl<'a> DiffArena<'a> {
             }
             SymNode::Binary(op, lhs, rhs) => {
                 let a = self.eval_with_tangents(lhs, primals, tangents)?;
+                if short_circuits(op, a) {
+                    return Ok(a);
+                }
                 let b = self.eval_with_tangents(rhs, primals, tangents)?;
                 eval_binary(op, a, b)
             }
@@ -1715,19 +1854,21 @@ impl<'a> DiffArena<'a> {
             }
             SymNode::Construct(ty, off, cnt) => {
                 let mut vals = [EvalVal::F32(0.0); 8];
-                let sl = self.args_slice(off, cnt);
-                for (i, &a) in sl.iter().enumerate() {
-                    vals[i] = self.eval_with_tangents(a, primals, tangents)?;
+                let sl = self.node_args(off, cnt);
+                let vals = vals.get_mut(..sl.len()).ok_or(DiffError::ArenaFull)?;
+                for (dest, &a) in vals.iter_mut().zip(sl) {
+                    *dest = self.eval_with_tangents(a, primals, tangents)?;
                 }
-                eval_construct(ty, &vals[..sl.len()])
+                eval_construct(ty, vals)
             }
             SymNode::Call(name, off, cnt) => {
                 let mut vals = [EvalVal::F32(0.0); 8];
-                let sl = self.args_slice(off, cnt);
-                for (i, &a) in sl.iter().enumerate() {
-                    vals[i] = self.eval_with_tangents(a, primals, tangents)?;
+                let sl = self.node_args(off, cnt);
+                let vals = vals.get_mut(..sl.len()).ok_or(DiffError::ArenaFull)?;
+                for (dest, &a) in vals.iter_mut().zip(sl) {
+                    *dest = self.eval_with_tangents(a, primals, tangents)?;
                 }
-                eval_call(name, &vals[..sl.len()])
+                eval_call(name, vals)
             }
             SymNode::Cast(ty, inner) => {
                 let v = self.eval_with_tangents(inner, primals, tangents)?;
@@ -1749,28 +1890,31 @@ impl<'a> DiffArena<'a> {
         slot_vals: &[EvalVal],
         adj_vals: &[EvalVal],
     ) -> Result<EvalVal, DiffError> {
-        match self.nodes[id.index()] {
+        match self.live_node(id) {
             SymNode::LitF32(v) => Ok(EvalVal::F32(v)),
             SymNode::LitBool(b) => Ok(EvalVal::Bool(b)),
             SymNode::LitU32(v) => Ok(EvalVal::U32(v)),
             SymNode::LitI32(v) => Ok(EvalVal::I32(v)),
             SymNode::Var(name) => {
                 let slot = tape.slot_of_param(name).ok_or(DiffError::UnknownParam)?;
-                Ok(slot_vals[slot as usize])
+                slot_vals.get(usize::from(slot)).copied().ok_or(DiffError::TapeOverflow)
             }
             SymNode::DVar(name, None) => {
                 let slot = tape.slot_of_param(name).ok_or(DiffError::UnknownParam)?;
-                Ok(adj_vals[slot as usize])
+                adj_vals.get(usize::from(slot)).copied().ok_or(DiffError::TapeOverflow)
             }
             SymNode::DVar(_, Some(_)) => Err(DiffError::UnsupportedExpr("channel dvar in tape")),
-            SymNode::TapeVar(slot) => Ok(slot_vals[slot as usize]),
-            SymNode::AdjVar(slot) => Ok(adj_vals[slot as usize]),
+            SymNode::TapeVar(slot) => slot_vals.get(usize::from(slot)).copied().ok_or(DiffError::TapeOverflow),
+            SymNode::AdjVar(slot) => adj_vals.get(usize::from(slot)).copied().ok_or(DiffError::TapeOverflow),
             SymNode::Unary(op, inner) => {
                 let v = self.eval_with_tape(inner, tape, slot_vals, adj_vals)?;
                 eval_unary(op, v)
             }
             SymNode::Binary(op, lhs, rhs) => {
                 let a = self.eval_with_tape(lhs, tape, slot_vals, adj_vals)?;
+                if short_circuits(op, a) {
+                    return Ok(a);
+                }
                 let b = self.eval_with_tape(rhs, tape, slot_vals, adj_vals)?;
                 eval_binary(op, a, b)
             }
@@ -1780,19 +1924,21 @@ impl<'a> DiffArena<'a> {
             }
             SymNode::Construct(ty, off, cnt) => {
                 let mut vals = [EvalVal::F32(0.0); 8];
-                let sl = self.args_slice(off, cnt);
-                for (i, &a) in sl.iter().enumerate() {
-                    vals[i] = self.eval_with_tape(a, tape, slot_vals, adj_vals)?;
+                let sl = self.node_args(off, cnt);
+                let vals = vals.get_mut(..sl.len()).ok_or(DiffError::ArenaFull)?;
+                for (dest, &a) in vals.iter_mut().zip(sl) {
+                    *dest = self.eval_with_tape(a, tape, slot_vals, adj_vals)?;
                 }
-                eval_construct(ty, &vals[..sl.len()])
+                eval_construct(ty, vals)
             }
             SymNode::Call(name, off, cnt) => {
                 let mut vals = [EvalVal::F32(0.0); 8];
-                let sl = self.args_slice(off, cnt);
-                for (i, &a) in sl.iter().enumerate() {
-                    vals[i] = self.eval_with_tape(a, tape, slot_vals, adj_vals)?;
+                let sl = self.node_args(off, cnt);
+                let vals = vals.get_mut(..sl.len()).ok_or(DiffError::ArenaFull)?;
+                for (dest, &a) in vals.iter_mut().zip(sl) {
+                    *dest = self.eval_with_tape(a, tape, slot_vals, adj_vals)?;
                 }
-                eval_call(name, &vals[..sl.len()])
+                eval_call(name, vals)
             }
             SymNode::Cast(ty, inner) => {
                 let v = self.eval_with_tape(inner, tape, slot_vals, adj_vals)?;
@@ -1827,9 +1973,11 @@ fn combine_arith_ty(a: IrTy, b: IrTy) -> IrTy {
 
 fn infer_call_ret_ty(name: &str, args: &[SymId], arena: &DiffArena<'_>) -> IrTy {
     match name {
-        "dot" | "length" | "distance" => IrTy::F32,
+        "dot" | "length" | "distance" | "asfloat" => IrTy::F32,
+        "asuint" => IrTy::U32,
+        "asint" => IrTy::I32,
         "cross" => IrTy::Vec3,
-        _ => args.first().map_or(IrTy::F32, |&id| arena.ty(id)),
+        _ => args.first().map_or(IrTy::F32, |&id| arena.live_ty(id)),
     }
 }
 
@@ -1841,7 +1989,7 @@ fn infer_call_ret_ty(name: &str, args: &[SymId], arena: &DiffArena<'_>) -> IrTy 
 enum VarDiff {
     Zero,
     ConstF32(f32),
-    UnitBasis { ty: IrTy, comp: u8 },
+    UnitBasis { comp: u8 },
     TangentVar { channel: Option<u8> },
 }
 
@@ -1855,12 +2003,19 @@ struct ScopeEntry<'a> {
 #[derive(Copy, Clone, Debug)]
 struct DiffScope<'a> {
     entries: [ScopeEntry<'a>; 64],
-    len: usize,
-    channels: usize,
+    len: u8,
+    channels: u8,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<VarDiff>() == 8);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ScopeEntry<'static>>() == 72);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DiffScope<'static>>() == 4616);
+
 impl<'a> DiffScope<'a> {
-    const fn new(channels: usize) -> Self {
+    const fn new(channels: u8) -> Self {
         Self {
             entries: [ScopeEntry { name: "", ty: IrTy::Void, diffs: [VarDiff::Zero; 4] }; 64],
             len: 0,
@@ -1869,34 +2024,27 @@ impl<'a> DiffScope<'a> {
     }
 
     fn set(&mut self, name: &'a str, ty: IrTy, diffs: [VarDiff; 4]) -> Result<(), DiffError> {
-        for i in 0..self.len {
-            if self.entries[i].name == name {
-                self.entries[i].ty = ty;
-                self.entries[i].diffs = diffs;
+        for entry in self.entries.iter_mut().take(usize::from(self.len)) {
+            if entry.name == name {
+                entry.ty = ty;
+                entry.diffs = diffs;
                 return Ok(());
             }
         }
-        if self.len >= self.entries.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.entries[self.len] = ScopeEntry { name, ty, diffs };
+        let next = self.entries.get_mut(usize::from(self.len)).ok_or(DiffError::ScopeFull)?;
+        *next = ScopeEntry { name, ty, diffs };
         self.len += 1;
         Ok(())
     }
 
     fn get(&self, name: &str) -> Option<&ScopeEntry<'a>> {
-        for i in (0..self.len).rev() {
-            if self.entries[i].name == name {
-                return Some(&self.entries[i]);
-            }
-        }
-        None
+        self.entries.iter().take(usize::from(self.len)).rfind(|entry| entry.name == name)
     }
 
     fn to_type_env(&self) -> Result<TypeEnv<'a>, DiffError> {
         let mut env = TypeEnv::new();
-        for i in 0..self.len {
-            env.insert(self.entries[i].name, self.entries[i].ty)?;
+        for entry in self.entries.iter().take(usize::from(self.len)) {
+            env.insert(entry.name, entry.ty)?;
         }
         Ok(env)
     }
@@ -1907,12 +2055,11 @@ impl<'a> DiffScope<'a> {
         arena: &mut DiffArena<'a>,
     ) -> Result<DiffSeeds<'a>, DiffError> {
         let mut seeds = DiffSeeds::new();
-        for i in 0..self.len {
-            let e = &self.entries[i];
-            let sym = match e.diffs[ch] {
+        for e in self.entries.iter().take(usize::from(self.len)) {
+            let sym = match *e.diffs.get(ch).ok_or(DiffError::ScopeFull)? {
                 VarDiff::Zero => continue,
                 VarDiff::ConstF32(v) => arena.lit_f32(v)?,
-                VarDiff::UnitBasis { ty, comp } => arena.unit_basis(ty, comp)?,
+                VarDiff::UnitBasis { comp } => arena.unit_basis(e.ty, comp)?,
                 VarDiff::TangentVar { channel } => arena.dvar(e.name, channel, e.ty)?,
             };
             seeds.insert(e.name, sym)?;
@@ -1926,11 +2073,39 @@ enum DiffTarget<'a> {
     /// Partial derivative w.r.t. scalar parameter `param`.
     ScalarParam(&'a str),
     /// Partial derivative w.r.t. vector component `param.<comp>`.
-    VecComp(&'a str, IrTy, u8),
-    /// Full analytic vector gradient `\nabla_{param} f` returning `vec_ty`.
-    VecGrad(&'a str, IrTy, usize),
-    /// Forward-mode JVP with tangent parameters for all differentiable inputs.
-    Jvp,
+    VecComp(&'a str, u8),
+    /// Full analytic vector gradient with one channel per component.
+    VecGrad(&'a str, u8),
+}
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DiffTarget<'static>>() == 24);
+
+impl DiffTarget<'_> {
+    fn output(self, ret: IrTy) -> (IrTy, u8) {
+        match self {
+            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) => (ret, 1),
+            DiffTarget::VecGrad(_, n) => (float_ty_for_width(usize::from(n)), n),
+        }
+    }
+
+    fn param_diffs(self, name: &str) -> [VarDiff; 4] {
+        let mut diffs = [VarDiff::Zero; 4];
+        let [first, ..] = &mut diffs;
+        match self {
+            DiffTarget::ScalarParam(p) if p == name => *first = VarDiff::ConstF32(1.0),
+            DiffTarget::VecComp(p, comp) if p == name => {
+                *first = VarDiff::UnitBasis { comp };
+            }
+            DiffTarget::VecGrad(p, n) if p == name => {
+                for (comp, diff) in (0..n).zip(&mut diffs) {
+                    *diff = VarDiff::UnitBasis { comp };
+                }
+            }
+            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) | DiffTarget::VecGrad(..) => {}
+        }
+        diffs
+    }
 }
 
 fn resolve_target<'a>(func: &IrFn<'a>, respect_to: &'a str) -> Result<DiffTarget<'a>, DiffError> {
@@ -1941,17 +2116,17 @@ fn resolve_target<'a>(func: &IrFn<'a>, respect_to: &'a str) -> Result<DiffTarget
             .find(|p| p.name == base)
             .ok_or(DiffError::UnknownParam)?;
         let n = vec_len(param.ty).ok_or(DiffError::NonDifferentiableParam)?;
-        if comp_str.len() != 1 {
+        let &[byte] = comp_str.as_bytes() else {
             return Err(DiffError::UnknownParam);
-        }
-        let comp = comp_index(comp_str.as_bytes()[0]).ok_or(DiffError::UnknownParam)? as u8;
+        };
+        let comp = comp_index(byte).ok_or(DiffError::UnknownParam)?;
         if comp >= n {
             return Err(DiffError::UnknownParam);
         }
         if !is_diff_ty(func.ret) {
             return Err(DiffError::NonDifferentiableReturn);
         }
-        return Ok(DiffTarget::VecComp(param.name, param.ty, comp));
+        return Ok(DiffTarget::VecComp(param.name, comp));
     }
 
     let param = func
@@ -1971,7 +2146,7 @@ fn resolve_target<'a>(func: &IrFn<'a>, respect_to: &'a str) -> Result<DiffTarget
             if func.ret != IrTy::F32 {
                 return Err(DiffError::NonDifferentiableReturn);
             }
-            Ok(DiffTarget::VecGrad(param.name, param.ty, n as usize))
+            Ok(DiffTarget::VecGrad(param.name, n))
         }
     }
 }
@@ -2040,30 +2215,11 @@ fn emit_diff_helper(
     out: &mut dyn Write,
 ) -> Result<(), DiffError> {
     let target = resolve_target(func, respect_to)?;
-    let (ret_ty, channels) = match target {
-        DiffTarget::ScalarParam(_) | DiffTarget::VecComp(_, _, _) => (func.ret, 1usize),
-        DiffTarget::VecGrad(_, vty, n) => (vty, n),
-        DiffTarget::Jvp => (func.ret, 1usize),
-    };
+    let (ret_ty, channels) = target.output(func.ret);
 
     let mut scope = DiffScope::new(channels);
     for p in func.params {
-        let mut diffs = [VarDiff::Zero; 4];
-        match target {
-            DiffTarget::ScalarParam(pname) if p.name == pname => {
-                diffs[0] = VarDiff::ConstF32(1.0);
-            }
-            DiffTarget::VecComp(pname, vty, comp) if p.name == pname => {
-                diffs[0] = VarDiff::UnitBasis { ty: vty, comp };
-            }
-            DiffTarget::VecGrad(pname, vty, n) if p.name == pname => {
-                for ch in 0..n {
-                    diffs[ch] = VarDiff::UnitBasis { ty: vty, comp: ch as u8 };
-                }
-            }
-            _ => {}
-        }
-        scope.set(p.name, p.ty, diffs)?;
+        scope.set(p.name, p.ty, target.param_diffs(p.name))?;
     }
 
     let mut fn_name_buf = StackWriter::<128>::new();
@@ -2072,11 +2228,10 @@ fn emit_diff_helper(
     } else {
         match target {
             DiffTarget::ScalarParam(p) => write!(&mut fn_name_buf, "d_{}_d_{p}", func.name)?,
-            DiffTarget::VecComp(p, _, comp) => {
+            DiffTarget::VecComp(p, comp) => {
                 write!(&mut fn_name_buf, "d_{}_d_{p}_{}", func.name, comp_name(comp))?;
             }
-            DiffTarget::VecGrad(p, _, _) => write!(&mut fn_name_buf, "grad_{}_{p}", func.name)?,
-            DiffTarget::Jvp => write!(&mut fn_name_buf, "jvp_{}", func.name)?,
+            DiffTarget::VecGrad(p, _) => write!(&mut fn_name_buf, "grad_{}_{p}", func.name)?,
         }
     }
 
@@ -2100,7 +2255,8 @@ fn emit_jvp_inner(
     for p in func.params {
         let mut diffs = [VarDiff::Zero; 4];
         if is_diff_ty(p.ty) {
-            diffs[0] = VarDiff::TangentVar { channel: None };
+            let [first, ..] = &mut diffs;
+            *first = VarDiff::TangentVar { channel: None };
         }
         scope.set(p.name, p.ty, diffs)?;
     }
@@ -2184,7 +2340,6 @@ fn write_fn_header(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_stmts<'a>(
     lang: DiffLang,
     stmts: &'a [IrStmt<'a>],
@@ -2195,7 +2350,10 @@ fn emit_stmts<'a>(
     depth: usize,
     out: &mut dyn Write,
 ) -> Result<(), DiffError> {
-    let channels = scope.channels;
+    if depth > MAX_BLOCK_DEPTH {
+        return Err(DiffError::UnsupportedExpr("statement nesting too deep"));
+    }
+    let channels = usize::from(scope.channels);
     for (stmt_idx, stmt) in stmts.iter().enumerate() {
         let is_last = is_top_level && stmt_idx + 1 == stmts.len();
         arena.clear();
@@ -2204,7 +2362,7 @@ fn emit_stmts<'a>(
         match stmt {
             IrStmt::Let { name, ty, mutable, init } => {
                 let primal_id = arena.lower_expr(init, &env)?;
-                let var_ty = ty.unwrap_or_else(|| arena.ty(primal_id));
+                let var_ty = ty.unwrap_or_else(|| arena.live_ty(primal_id));
 
                 // Emit primal binding.
                 write_indent(out, depth)?;
@@ -2216,11 +2374,11 @@ fn emit_stmts<'a>(
                 // Differentiate initializer across active channels.
                 let mut diffs = [VarDiff::Zero; 4];
                 if is_diff_ty(var_ty) {
-                    for ch in 0..channels {
+                    for (ch, diff) in (0u8..4).zip(diffs.iter_mut().take(channels)) {
                         arena.clear();
-                        let seeds = scope.seeds_for_channel(ch, arena)?;
+                        let seeds = scope.seeds_for_channel(usize::from(ch), arena)?;
                         let (_, d_id) = arena.differentiate_expr(init, &env, &seeds)?;
-                        let ch_tag = if channels > 1 { Some(ch as u8) } else { None };
+                        let ch_tag = if channels > 1 { Some(ch) } else { None };
 
                         if *mutable {
                             // Always materialize mutable tangent variable so later `if`/loop
@@ -2230,20 +2388,20 @@ fn emit_stmts<'a>(
                             out.write_str(" = ")?;
                             arena.emit_expr(lang, d_id, out)?;
                             writeln!(out, ";")?;
-                            diffs[ch] = VarDiff::TangentVar { channel: ch_tag };
+                            *diff = VarDiff::TangentVar { channel: ch_tag };
                         } else if arena.is_zero(d_id) {
-                            diffs[ch] = VarDiff::Zero;
+                            *diff = VarDiff::Zero;
                         } else if let Some(c) = arena.as_lit_f32(d_id) {
-                            diffs[ch] = VarDiff::ConstF32(c);
-                        } else if let Some((bty, comp)) = arena.as_unit_basis(d_id) {
-                            diffs[ch] = VarDiff::UnitBasis { ty: bty, comp };
+                            *diff = VarDiff::ConstF32(c);
+                        } else if let Some((_, comp)) = arena.as_unit_basis(d_id).filter(|(ty, _)| *ty == var_ty) {
+                            *diff = VarDiff::UnitBasis { comp };
                         } else {
                             write_indent(out, depth)?;
                             write_tangent_decl(lang, out, var_ty, name, ch_tag, false)?;
                             out.write_str(" = ")?;
                             arena.emit_expr(lang, d_id, out)?;
                             writeln!(out, ";")?;
-                            diffs[ch] = VarDiff::TangentVar { channel: ch_tag };
+                            *diff = VarDiff::TangentVar { channel: ch_tag };
                         }
                     }
                 }
@@ -2255,11 +2413,9 @@ fn emit_stmts<'a>(
                 match target {
                     IrExpr::Var(name) => {
                         let target_entry = scope.get(name).copied();
-                        if let Some(entry) = target_entry
-                            && is_diff_ty(entry.ty)
-                        {
-                            for ch in 0..channels {
-                                if let VarDiff::TangentVar { channel } = entry.diffs[ch] {
+                        if let Some(entry) = target_entry.filter(|e| is_diff_ty(e.ty)) {
+                            for (ch, &diff) in entry.diffs.iter().take(channels).enumerate() {
+                                if let VarDiff::TangentVar { channel } = diff {
                                     arena.clear();
                                     let seeds = scope.seeds_for_channel(ch, arena)?;
                                     let (_, d_val) = arena.differentiate_expr(value, &env, &seeds)?;
@@ -2279,11 +2435,9 @@ fn emit_stmts<'a>(
                     }
                     IrExpr::Field(IrExpr::Var(name), field) => {
                         let target_entry = scope.get(name).copied();
-                        if let Some(entry) = target_entry
-                            && is_diff_ty(entry.ty)
-                        {
-                            for ch in 0..channels {
-                                if let VarDiff::TangentVar { channel } = entry.diffs[ch] {
+                        if let Some(entry) = target_entry.filter(|e| is_diff_ty(e.ty)) {
+                            for (ch, &diff) in entry.diffs.iter().take(channels).enumerate() {
+                                if let VarDiff::TangentVar { channel } = diff {
                                     arena.clear();
                                     let seeds = scope.seeds_for_channel(ch, arena)?;
                                     let (_, d_val) = arena.differentiate_expr(value, &env, &seeds)?;
@@ -2301,7 +2455,17 @@ fn emit_stmts<'a>(
                         arena.emit_expr(lang, p_val, out)?;
                         writeln!(out, ";")?;
                     }
-                    _ => return Err(DiffError::UnsupportedExpr("complex assign target")),
+                    IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_)
+                    | IrExpr::LitBool(_) | IrExpr::Unary(..) | IrExpr::Binary(..)
+                    | IrExpr::Field(..) | IrExpr::Index(..) | IrExpr::Construct(..)
+                    | IrExpr::Call(..) | IrExpr::Cast(..) | IrExpr::Select { .. }
+                    | IrExpr::Sample2d { .. } | IrExpr::Load2d { .. }
+                    | IrExpr::LoadTexel2d { .. } | IrExpr::Store2d { .. }
+                    | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+                    | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+                    | IrExpr::ThreadGroup(_) => {
+                        return Err(DiffError::UnsupportedExpr("complex assign target"));
+                    }
                 }
             }
             IrStmt::If { cond, then_body, else_body } => {
@@ -2390,13 +2554,7 @@ fn emit_stmts<'a>(
                 write_indent(out, depth)?;
                 writeln!(out, "continue;")?;
             }
-            IrStmt::WorkgroupBarrier => {
-                write_indent(out, depth)?;
-                match lang {
-                    DiffLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup);")?,
-                    DiffLang::Wgsl => writeln!(out, "workgroupBarrier();")?,
-                }
-            }
+            IrStmt::WorkgroupBarrier => crate::emit::write_stmt(lang, out, None, stmt, depth)?,
             IrStmt::SharedArray { .. } => {
                 return Err(DiffError::UnsupportedExpr("workgroup shared array"));
             }
@@ -2412,7 +2570,6 @@ fn emit_stmts<'a>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_return_deriv<'a>(
     lang: DiffLang,
     expr: &'a IrExpr<'a>,
@@ -2434,7 +2591,7 @@ fn emit_return_deriv<'a>(
         // Multi-channel vector gradient: `float3(d0, d1, d2)` / `vec3<f32>(d0, d1, d2)`.
         write_ty(lang, out, ret_ty)?;
         out.write_str("(")?;
-        for ch in 0..scope.channels {
+        for ch in 0..usize::from(scope.channels) {
             if ch > 0 {
                 out.write_str(", ")?;
             }
@@ -2454,6 +2611,7 @@ fn emit_return_deriv<'a>(
 // ============================================================================
 
 struct EvalFrame<'a> {
+    remaining_iterations: usize,
     primals: [(&'a str, EvalVal); 64],
     primal_len: usize,
     tangents: [(&'a str, Option<u8>, EvalVal); 128],
@@ -2463,6 +2621,7 @@ struct EvalFrame<'a> {
 impl<'a> EvalFrame<'a> {
     const fn new() -> Self {
         Self {
+            remaining_iterations: MAX_LOOP_ITERATIONS,
             primals: [("", EvalVal::F32(0.0)); 64],
             primal_len: 0,
             tangents: [("", None, EvalVal::F32(0.0)); 128],
@@ -2471,41 +2630,35 @@ impl<'a> EvalFrame<'a> {
     }
 
     fn set_primal(&mut self, name: &'a str, val: EvalVal) -> Result<(), DiffError> {
-        for i in 0..self.primal_len {
-            if self.primals[i].0 == name {
-                self.primals[i].1 = val;
+        for entry in self.primals.iter_mut().take(self.primal_len) {
+            if entry.0 == name {
+                entry.1 = val;
                 return Ok(());
             }
         }
-        if self.primal_len >= self.primals.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.primals[self.primal_len] = (name, val);
+        *self.primals.get_mut(self.primal_len).ok_or(DiffError::ScopeFull)? = (name, val);
         self.primal_len += 1;
         Ok(())
     }
 
     fn set_tangent(&mut self, name: &'a str, ch: Option<u8>, val: EvalVal) -> Result<(), DiffError> {
-        for i in 0..self.tangent_len {
-            if self.tangents[i].0 == name && self.tangents[i].1 == ch {
-                self.tangents[i].2 = val;
+        for entry in self.tangents.iter_mut().take(self.tangent_len) {
+            if entry.0 == name && entry.1 == ch {
+                entry.2 = val;
                 return Ok(());
             }
         }
-        if self.tangent_len >= self.tangents.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.tangents[self.tangent_len] = (name, ch, val);
+        *self.tangents.get_mut(self.tangent_len).ok_or(DiffError::ScopeFull)? = (name, ch, val);
         self.tangent_len += 1;
         Ok(())
     }
 
-    fn primals_slice(&self) -> &[(&'a str, EvalVal)] {
-        &self.primals[..self.primal_len]
+    fn primals_slice(&self) -> Result<&[(&'a str, EvalVal)], DiffError> {
+        self.primals.get(..self.primal_len).ok_or(DiffError::ScopeFull)
     }
 
-    fn tangents_slice(&self) -> &[(&'a str, Option<u8>, EvalVal)] {
-        &self.tangents[..self.tangent_len]
+    fn tangents_slice(&self) -> Result<&[(&'a str, Option<u8>, EvalVal)], DiffError> {
+        self.tangents.get(..self.tangent_len).ok_or(DiffError::ScopeFull)
     }
 }
 
@@ -2518,11 +2671,7 @@ pub fn eval_symbolic_grad_fn<'a>(
     args: &[(&'a str, EvalVal)],
 ) -> Result<EvalVal, DiffError> {
     let target = resolve_target(func, respect_to)?;
-    let (ret_ty, channels) = match target {
-        DiffTarget::ScalarParam(_) | DiffTarget::VecComp(_, _, _) => (func.ret, 1usize),
-        DiffTarget::VecGrad(_, vty, n) => (vty, n),
-        DiffTarget::Jvp => (func.ret, 1usize),
-    };
+    let (ret_ty, channels) = target.output(func.ret);
 
     let mut scope = DiffScope::new(channels);
     let mut frame = EvalFrame::new();
@@ -2534,26 +2683,11 @@ pub fn eval_symbolic_grad_fn<'a>(
             .ok_or(DiffError::UnknownParam)?;
         frame.set_primal(p.name, val)?;
 
-        let mut diffs = [VarDiff::Zero; 4];
-        match target {
-            DiffTarget::ScalarParam(pname) if p.name == pname => {
-                diffs[0] = VarDiff::ConstF32(1.0);
-            }
-            DiffTarget::VecComp(pname, vty, comp) if p.name == pname => {
-                diffs[0] = VarDiff::UnitBasis { ty: vty, comp };
-            }
-            DiffTarget::VecGrad(pname, vty, n) if p.name == pname => {
-                for ch in 0..n {
-                    diffs[ch] = VarDiff::UnitBasis { ty: vty, comp: ch as u8 };
-                }
-            }
-            _ => {}
-        }
-        scope.set(p.name, p.ty, diffs)?;
+        scope.set(p.name, p.ty, target.param_diffs(p.name))?;
     }
 
     let mut arena = DiffArena::new();
-    match eval_stmts(func.body, &mut scope, &mut frame, &mut arena, ret_ty, true)? {
+    match eval_stmts(func.body, &mut scope, &mut frame, &mut arena, ret_ty, true, 1)? {
         Some(v) => Ok(v),
         None => Ok(EvalVal::zero_of(ret_ty)),
     }
@@ -2566,8 +2700,12 @@ fn eval_stmts<'a>(
     arena: &mut DiffArena<'a>,
     ret_ty: IrTy,
     is_top_level: bool,
+    depth: usize,
 ) -> Result<Option<EvalVal>, DiffError> {
-    let channels = scope.channels;
+    if depth > MAX_BLOCK_DEPTH {
+        return Err(DiffError::UnsupportedExpr("statement nesting too deep"));
+    }
+    let channels = usize::from(scope.channels);
     for (stmt_idx, stmt) in stmts.iter().enumerate() {
         let is_last = is_top_level && stmt_idx + 1 == stmts.len();
         arena.clear();
@@ -2576,42 +2714,42 @@ fn eval_stmts<'a>(
         match stmt {
             IrStmt::Let { name, ty, mutable, init } => {
                 let primal_id = arena.lower_expr(init, &env)?;
-                let var_ty = ty.unwrap_or_else(|| arena.ty(primal_id));
+                let var_ty = ty.unwrap_or_else(|| arena.live_ty(primal_id));
                 let p_val = arena.eval_with_tangents(
                     primal_id,
-                    frame.primals_slice(),
-                    frame.tangents_slice(),
+                    frame.primals_slice()?,
+                    frame.tangents_slice()?,
                 )?;
 
                 let mut diffs = [VarDiff::Zero; 4];
                 if is_diff_ty(var_ty) {
-                    for ch in 0..channels {
+                    for (ch, diff) in (0u8..4).zip(diffs.iter_mut().take(channels)) {
                         arena.clear();
-                        let seeds = scope.seeds_for_channel(ch, arena)?;
+                        let seeds = scope.seeds_for_channel(usize::from(ch), arena)?;
                         let (_, d_id) = arena.differentiate_expr(init, &env, &seeds)?;
-                        let ch_tag = if channels > 1 { Some(ch as u8) } else { None };
+                        let ch_tag = if channels > 1 { Some(ch) } else { None };
                         if *mutable {
                             let d_val = arena.eval_with_tangents(
                                 d_id,
-                                frame.primals_slice(),
-                                frame.tangents_slice(),
+                                frame.primals_slice()?,
+                                frame.tangents_slice()?,
                             )?;
                             frame.set_tangent(name, ch_tag, d_val)?;
-                            diffs[ch] = VarDiff::TangentVar { channel: ch_tag };
+                            *diff = VarDiff::TangentVar { channel: ch_tag };
                         } else if arena.is_zero(d_id) {
-                            diffs[ch] = VarDiff::Zero;
+                            *diff = VarDiff::Zero;
                         } else if let Some(c) = arena.as_lit_f32(d_id) {
-                            diffs[ch] = VarDiff::ConstF32(c);
-                        } else if let Some((bty, comp)) = arena.as_unit_basis(d_id) {
-                            diffs[ch] = VarDiff::UnitBasis { ty: bty, comp };
+                            *diff = VarDiff::ConstF32(c);
+                        } else if let Some((_, comp)) = arena.as_unit_basis(d_id).filter(|(ty, _)| *ty == var_ty) {
+                            *diff = VarDiff::UnitBasis { comp };
                         } else {
                             let d_val = arena.eval_with_tangents(
                                 d_id,
-                                frame.primals_slice(),
-                                frame.tangents_slice(),
+                                frame.primals_slice()?,
+                                frame.tangents_slice()?,
                             )?;
                             frame.set_tangent(name, ch_tag, d_val)?;
-                            diffs[ch] = VarDiff::TangentVar { channel: ch_tag };
+                            *diff = VarDiff::TangentVar { channel: ch_tag };
                         }
                     }
                 }
@@ -2622,20 +2760,19 @@ fn eval_stmts<'a>(
                 IrExpr::Var(name) => {
                     let entry = scope.get(name).copied();
                     let mut new_tangents = [None; 4];
-                    if let Some(e) = entry
-                        && is_diff_ty(e.ty)
-                    {
-                        for ch in 0..channels {
-                            if let VarDiff::TangentVar { channel } = e.diffs[ch] {
+                    if let Some(e) = entry.filter(|e| is_diff_ty(e.ty)) {
+                        let updates = e.diffs.iter().zip(&mut new_tangents).take(channels);
+                        for (ch, (&diff, update)) in updates.enumerate() {
+                            if let VarDiff::TangentVar { channel } = diff {
                                 arena.clear();
                                 let seeds = scope.seeds_for_channel(ch, arena)?;
                                 let (_, d_id) = arena.differentiate_expr(value, &env, &seeds)?;
                                 let d_val = arena.eval_with_tangents(
                                     d_id,
-                                    frame.primals_slice(),
-                                    frame.tangents_slice(),
+                                    frame.primals_slice()?,
+                                    frame.tangents_slice()?,
                                 )?;
-                                new_tangents[ch] = Some((channel, d_val));
+                                *update = Some((channel, d_val));
                             }
                         }
                     }
@@ -2643,29 +2780,36 @@ fn eval_stmts<'a>(
                     let p_id = arena.lower_expr(value, &env)?;
                     let p_val = arena.eval_with_tangents(
                         p_id,
-                        frame.primals_slice(),
-                        frame.tangents_slice(),
+                        frame.primals_slice()?,
+                        frame.tangents_slice()?,
                     )?;
                     for item in new_tangents.into_iter().flatten() {
                         frame.set_tangent(name, item.0, item.1)?;
                     }
                     frame.set_primal(name, p_val)?;
                 }
-                _ => return Err(DiffError::UnsupportedExpr("eval complex assign")),
+                IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_) | IrExpr::LitBool(_)
+                | IrExpr::Unary(..) | IrExpr::Binary(..) | IrExpr::Field(..)
+                | IrExpr::Index(..) | IrExpr::Construct(..) | IrExpr::Call(..)
+                | IrExpr::Cast(..) | IrExpr::Select { .. } | IrExpr::Sample2d { .. }
+                | IrExpr::Load2d { .. } | IrExpr::LoadTexel2d { .. } | IrExpr::Store2d { .. }
+                | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+                | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+                | IrExpr::ThreadGroup(_) => return Err(DiffError::UnsupportedExpr("eval complex assign")),
             },
             IrStmt::If { cond, then_body, else_body } => {
                 let cond_id = arena.lower_expr(cond, &env)?;
                 let c_val = arena.eval_with_tangents(
                     cond_id,
-                    frame.primals_slice(),
-                    frame.tangents_slice(),
+                    frame.primals_slice()?,
+                    frame.tangents_slice()?,
                 )?;
                 let take_then = matches!(c_val, EvalVal::Bool(true));
                 let mut branch_scope = *scope;
                 let res = if take_then {
-                    eval_stmts(then_body, &mut branch_scope, frame, arena, ret_ty, false)?
+                    eval_stmts(then_body, &mut branch_scope, frame, arena, ret_ty, false, depth + 1)?
                 } else {
-                    eval_stmts(else_body, &mut branch_scope, frame, arena, ret_ty, false)?
+                    eval_stmts(else_body, &mut branch_scope, frame, arena, ret_ty, false, depth + 1)?
                 };
                 if res.is_some() {
                     return Ok(res);
@@ -2675,24 +2819,26 @@ fn eval_stmts<'a>(
                 let s_id = arena.lower_expr(start, &env)?;
                 let s_val = arena.eval_with_tangents(
                     s_id,
-                    frame.primals_slice(),
-                    frame.tangents_slice(),
+                    frame.primals_slice()?,
+                    frame.tangents_slice()?,
                 )?;
                 arena.clear();
                 let e_id = arena.lower_expr(end, &env)?;
                 let e_val = arena.eval_with_tangents(
                     e_id,
-                    frame.primals_slice(),
-                    frame.tangents_slice(),
+                    frame.primals_slice()?,
+                    frame.tangents_slice()?,
                 )?;
                 match (s_val, e_val) {
                     (EvalVal::U32(sv), EvalVal::U32(ev)) => {
                         for k in sv..ev {
+                            frame.remaining_iterations = frame.remaining_iterations.checked_sub(1)
+                                .ok_or(DiffError::UnsupportedExpr("loop iteration limit"))?;
                             let mut loop_scope = *scope;
                             loop_scope.set(var, IrTy::U32, [VarDiff::Zero; 4])?;
                             frame.set_primal(var, EvalVal::U32(k))?;
                             if let Some(r) =
-                                eval_stmts(body, &mut loop_scope, frame, arena, ret_ty, false)?
+                                eval_stmts(body, &mut loop_scope, frame, arena, ret_ty, false, depth + 1)?
                             {
                                 return Ok(Some(r));
                             }
@@ -2700,17 +2846,22 @@ fn eval_stmts<'a>(
                     }
                     (EvalVal::I32(sv), EvalVal::I32(ev)) => {
                         for k in sv..ev {
+                            frame.remaining_iterations = frame.remaining_iterations.checked_sub(1)
+                                .ok_or(DiffError::UnsupportedExpr("loop iteration limit"))?;
                             let mut loop_scope = *scope;
                             loop_scope.set(var, IrTy::I32, [VarDiff::Zero; 4])?;
                             frame.set_primal(var, EvalVal::I32(k))?;
                             if let Some(r) =
-                                eval_stmts(body, &mut loop_scope, frame, arena, ret_ty, false)?
+                                eval_stmts(body, &mut loop_scope, frame, arena, ret_ty, false, depth + 1)?
                             {
                                 return Ok(Some(r));
                             }
                         }
                     }
-                    _ => return Err(DiffError::UnsupportedExpr("for range bounds")),
+                    (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_)
+                    | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_) | EvalVal::U32(_)
+                    | EvalVal::I32(_) | EvalVal::Vec2(_) | EvalVal::Vec3(_)
+                    | EvalVal::Vec4(_), _) => return Err(DiffError::UnsupportedExpr("for range bounds")),
                 }
             }
             IrStmt::Return(Some(expr)) => {
@@ -2719,7 +2870,9 @@ fn eval_stmts<'a>(
             IrStmt::Expr(expr) if is_last && ret_ty != IrTy::Void => {
                 return Ok(Some(eval_return_deriv(expr, &env, scope, frame, arena, ret_ty)?));
             }
-            _ => {}
+            IrStmt::While { .. } | IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier
+            | IrStmt::Break | IrStmt::Continue | IrStmt::Discard | IrStmt::Return(None)
+            | IrStmt::Expr(_) => {}
         }
     }
     Ok(None)
@@ -2737,21 +2890,26 @@ fn eval_return_deriv<'a>(
         arena.clear();
         let seeds = scope.seeds_for_channel(0, arena)?;
         let (_, d_id) = arena.differentiate_expr(expr, env, &seeds)?;
-        arena.eval_with_tangents(d_id, frame.primals_slice(), frame.tangents_slice())
+        arena.eval_with_tangents(d_id, frame.primals_slice()?, frame.tangents_slice()?)
     } else {
         let mut comps = [0.0_f32; 4];
-        for ch in 0..scope.channels {
+        for (ch, component) in comps.iter_mut().take(usize::from(scope.channels)).enumerate() {
             arena.clear();
             let seeds = scope.seeds_for_channel(ch, arena)?;
             let (_, d_id) = arena.differentiate_expr(expr, env, &seeds)?;
-            let v = arena.eval_with_tangents(d_id, frame.primals_slice(), frame.tangents_slice())?;
-            comps[ch] = v.as_f32().ok_or(DiffError::NonDifferentiableReturn)?;
+            let v = arena.eval_with_tangents(d_id, frame.primals_slice()?, frame.tangents_slice()?)?;
+            *component = v.as_f32().ok_or(DiffError::NonDifferentiableReturn)?;
         }
+        let [x, y, z, w] = comps;
         match ret_ty {
-            IrTy::Vec2 => Ok(EvalVal::Vec2(vec2(comps[0], comps[1]))),
-            IrTy::Vec3 => Ok(EvalVal::Vec3(vec3(comps[0], comps[1], comps[2]))),
-            IrTy::Vec4 => Ok(EvalVal::Vec4(vec4(comps[0], comps[1], comps[2], comps[3]))),
-            _ => Err(DiffError::NonDifferentiableReturn),
+            IrTy::Vec2 => Ok(EvalVal::Vec2(vec2(x, y))),
+            IrTy::Vec3 => Ok(EvalVal::Vec3(vec3(x, y, z))),
+            IrTy::Vec4 => Ok(EvalVal::Vec4(vec4(x, y, z, w))),
+            IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32 | IrTy::UVec2
+            | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2
+            | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => {
+                Err(DiffError::NonDifferentiableReturn)
+            }
         }
     }
 }
@@ -2816,6 +2974,11 @@ fn write_tangent_decl(
 }
 
 fn write_ty(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
+    let Ok(()) = validate_type_depth(ty) else { return Err(fmt::Error) };
+    write_validated_ty(lang, out, ty)
+}
+
+fn write_validated_ty(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
     match lang {
         DiffLang::Msl => match ty {
             IrTy::Void => out.write_str("void"),
@@ -2838,7 +3001,7 @@ fn write_ty(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
             IrTy::Struct(name) => out.write_str(name),
             IrTy::Array(elem, n) => {
                 out.write_str("array<")?;
-                write_ty(lang, out, *elem)?;
+                write_validated_ty(lang, out, *elem)?;
                 write!(out, ", {n}>")
             }
         },
@@ -2863,7 +3026,7 @@ fn write_ty(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
             IrTy::Struct(name) => out.write_str(name),
             IrTy::Array(elem, n) => {
                 out.write_str("array<")?;
-                write_ty(lang, out, *elem)?;
+                write_validated_ty(lang, out, *elem)?;
                 write!(out, ", {n}>")
             }
         },
@@ -2871,42 +3034,11 @@ fn write_ty(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result {
 }
 
 fn write_float_lit(lang: DiffLang, out: &mut dyn Write, v: f32) -> fmt::Result {
-    let mut tmp = StackWriter::<64>::new();
-    let abs_v = math::abs(v);
-    if v != 0.0 && v.is_finite() && (abs_v < 1e-6 || abs_v >= 1e9) {
-        write!(&mut tmp, "{v:e}")?;
-    } else {
-        write!(&mut tmp, "{v}")?;
+    lang.write_expr(out, None, &IrExpr::LitF32(v))?;
+    if lang == DiffLang::Msl && v.is_finite() && v.to_bits() != 0x8000_0000 {
+        out.write_str("f")?;
     }
-    let s = tmp.as_str();
-    let suffix = match lang {
-        DiffLang::Msl => "f",
-        DiffLang::Wgsl => "",
-    };
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        write!(out, "{s}{suffix}")
-    } else {
-        write!(out, "{s}.0{suffix}")
-    }
-}
-
-fn msl_builtin_name(name: &str) -> &str {
-    match name {
-        "lerp" => "mix",
-        "frac" => "fract",
-        "ln" => "log",
-        other => other,
-    }
-}
-
-fn wgsl_builtin_name(name: &str) -> &str {
-    match name {
-        "lerp" => "mix",
-        "frac" => "fract",
-        "rsqrt" => "inverseSqrt",
-        "ln" => "log",
-        other => other,
-    }
+    Ok(())
 }
 
 fn bin_op_str(op: IrBinOp) -> &'static str {
@@ -2942,10 +3074,24 @@ fn eval_unary(op: IrUnaryOp, v: EvalVal) -> Result<EvalVal, DiffError> {
         (IrUnaryOp::Neg, EvalVal::Vec2(x)) => Ok(EvalVal::Vec2(-x)),
         (IrUnaryOp::Neg, EvalVal::Vec3(x)) => Ok(EvalVal::Vec3(-x)),
         (IrUnaryOp::Neg, EvalVal::Vec4(x)) => Ok(EvalVal::Vec4(-x)),
-        (IrUnaryOp::Neg, EvalVal::I32(x)) => Ok(EvalVal::I32(-x)),
+        (IrUnaryOp::Neg, EvalVal::I32(x)) => Ok(EvalVal::I32(x.wrapping_neg())),
         (IrUnaryOp::Not, EvalVal::Bool(b)) => Ok(EvalVal::Bool(!b)),
-        _ => Err(DiffError::UnsupportedExpr("eval unary")),
+        (IrUnaryOp::BitNot, EvalVal::U32(x)) => Ok(EvalVal::U32(!x)),
+        (IrUnaryOp::BitNot, EvalVal::I32(x)) => Ok(EvalVal::I32(!x)),
+        (IrUnaryOp::Neg, EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_))
+        | (IrUnaryOp::Not, EvalVal::F32(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_))
+        | (IrUnaryOp::BitNot, EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_)
+            | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_) | EvalVal::Vec2(_)
+            | EvalVal::Vec3(_) | EvalVal::Vec4(_)) => Err(DiffError::UnsupportedExpr("eval unary")),
     }
+}
+
+// Match the emitted && and || before evaluating a potentially invalid RHS.
+fn short_circuits(op: IrBinOp, lhs: EvalVal) -> bool {
+    matches!((op, lhs), (IrBinOp::And, EvalVal::Bool(false)) | (IrBinOp::Or, EvalVal::Bool(true)))
 }
 
 fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError> {
@@ -3032,6 +3178,8 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
             Ok(EvalVal::BoolVec4([x.x >= y.x, x.y >= y.y, x.z >= y.z, x.w >= y.w]))
         }
 
+        (IrBinOp::Eq, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x == y)),
+        (IrBinOp::Ne, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x != y)),
         (IrBinOp::And, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x && y)),
         (IrBinOp::Or, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x || y)),
 
@@ -3040,6 +3188,11 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
         (IrBinOp::Mul, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_mul(y))),
         (IrBinOp::Div, EvalVal::U32(x), EvalVal::U32(y)) if y != 0 => Ok(EvalVal::U32(x / y)),
         (IrBinOp::Rem, EvalVal::U32(x), EvalVal::U32(y)) if y != 0 => Ok(EvalVal::U32(x % y)),
+        (IrBinOp::BitAnd, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x & y)),
+        (IrBinOp::BitOr, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x | y)),
+        (IrBinOp::BitXor, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x ^ y)),
+        (IrBinOp::Shl, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_shl(y))),
+        (IrBinOp::Shr, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_shr(y))),
         (IrBinOp::Lt, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x < y)),
         (IrBinOp::Le, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x <= y)),
         (IrBinOp::Gt, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x > y)),
@@ -3050,15 +3203,35 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
         (IrBinOp::Add, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_add(y))),
         (IrBinOp::Sub, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_sub(y))),
         (IrBinOp::Mul, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_mul(y))),
-        (IrBinOp::Div, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => Ok(EvalVal::I32(x / y)),
-        (IrBinOp::Rem, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => Ok(EvalVal::I32(x % y)),
+        (IrBinOp::Div, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => {
+            Ok(EvalVal::I32(x.wrapping_div(y)))
+        }
+        (IrBinOp::Rem, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => {
+            Ok(EvalVal::I32(x.wrapping_rem(y)))
+        }
+        (IrBinOp::BitAnd, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x & y)),
+        (IrBinOp::BitOr, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x | y)),
+        (IrBinOp::BitXor, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x ^ y)),
+        (IrBinOp::Shl, EvalVal::I32(x), EvalVal::U32(y)) => Ok(EvalVal::I32(x.wrapping_shl(y))),
+        (IrBinOp::Shr, EvalVal::I32(x), EvalVal::U32(y)) => Ok(EvalVal::I32(x.wrapping_shr(y))),
         (IrBinOp::Lt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x < y)),
         (IrBinOp::Le, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x <= y)),
         (IrBinOp::Gt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x > y)),
         (IrBinOp::Ge, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x >= y)),
         (IrBinOp::Eq, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x == y)),
         (IrBinOp::Ne, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x != y)),
-        _ => Err(DiffError::UnsupportedExpr("eval binary")),
+        // Every operator and left operand still has unsupported right operands.
+        // This includes zero divisors rejected by the integer guards above.
+        (
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem
+            | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+            | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+            | IrBinOp::Shl | IrBinOp::Shr,
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+            _,
+        ) => Err(DiffError::UnsupportedExpr("eval binary")),
     }
 }
 
@@ -3075,69 +3248,85 @@ fn eval_field(v: EvalVal, field: &str) -> Result<EvalVal, DiffError> {
             (EvalVal::Vec4(u), 1) => Ok(u.y),
             (EvalVal::Vec4(u), 2) => Ok(u.z),
             (EvalVal::Vec4(u), 3) => Ok(u.w),
-            _ => Err(DiffError::UnsupportedExpr("field index")),
+            (EvalVal::Vec2(_), 2..) | (EvalVal::Vec3(_), 3..) | (EvalVal::Vec4(_), 4..)
+            | (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_), _) => {
+                Err(DiffError::UnsupportedExpr("field index"))
+            }
         }
     };
-    let bytes = field.as_bytes();
-    match bytes.len() {
-        1 => Ok(EvalVal::F32(get(bytes[0])?)),
-        2 => Ok(EvalVal::Vec2(vec2(get(bytes[0])?, get(bytes[1])?))),
-        3 => Ok(EvalVal::Vec3(vec3(get(bytes[0])?, get(bytes[1])?, get(bytes[2])?))),
-        4 => Ok(EvalVal::Vec4(vec4(get(bytes[0])?, get(bytes[1])?, get(bytes[2])?, get(bytes[3])?))),
-        _ => Err(DiffError::UnsupportedExpr("swizzle len")),
+    match field.as_bytes() {
+        &[x] => Ok(EvalVal::F32(get(x)?)),
+        &[x, y] => Ok(EvalVal::Vec2(vec2(get(x)?, get(y)?))),
+        &[x, y, z] => Ok(EvalVal::Vec3(vec3(get(x)?, get(y)?, get(z)?))),
+        &[x, y, z, w] => Ok(EvalVal::Vec4(vec4(get(x)?, get(y)?, get(z)?, get(w)?))),
+        [] | [_, _, _, _, _, ..] => Err(DiffError::UnsupportedExpr("swizzle len")),
     }
 }
 
 fn eval_construct(ty: IrTy, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
     let mut flat = [0.0_f32; 4];
-    let mut n = 0usize;
+    let mut slots = flat.iter_mut();
     for &a in args {
+        let mut push = |value| -> Result<(), DiffError> {
+            *slots.next().ok_or(DiffError::UnsupportedExpr("eval construct"))? = value;
+            Ok(())
+        };
         match a {
-            EvalVal::F32(x) if n < 4 => {
-                flat[n] = x;
-                n += 1;
+            EvalVal::F32(x) => push(x)?,
+            EvalVal::Vec2(v) => {
+                push(v.x)?;
+                push(v.y)?;
             }
-            EvalVal::Vec2(v) if n + 2 <= 4 => {
-                flat[n] = v.x;
-                flat[n + 1] = v.y;
-                n += 2;
+            EvalVal::Vec3(v) => {
+                push(v.x)?;
+                push(v.y)?;
+                push(v.z)?;
             }
-            EvalVal::Vec3(v) if n + 3 <= 4 => {
-                flat[n] = v.x;
-                flat[n + 1] = v.y;
-                flat[n + 2] = v.z;
-                n += 3;
+            EvalVal::Vec4(v) => {
+                push(v.x)?;
+                push(v.y)?;
+                push(v.z)?;
+                push(v.w)?;
             }
-            EvalVal::Vec4(v) if n == 0 => {
-                flat = [v.x, v.y, v.z, v.w];
-                n = 4;
+            EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                return Err(DiffError::UnsupportedExpr("eval construct"));
             }
-            _ => return Err(DiffError::UnsupportedExpr("eval construct")),
         }
+    }
+    let n = 4 - slots.len();
+    let [x, y, z, w] = flat;
+    if n != 1 && vec_len(ty).map(usize::from) != Some(n) {
+        return Err(DiffError::UnsupportedExpr("vector constructor width"));
     }
     match ty {
         IrTy::Vec2 => {
             if n == 1 {
-                Ok(EvalVal::Vec2(Vec2::splat(flat[0])))
+                Ok(EvalVal::Vec2(Vec2::splat(x)))
             } else {
-                Ok(EvalVal::Vec2(vec2(flat[0], flat[1])))
+                Ok(EvalVal::Vec2(vec2(x, y)))
             }
         }
         IrTy::Vec3 => {
             if n == 1 {
-                Ok(EvalVal::Vec3(Vec3::splat(flat[0])))
+                Ok(EvalVal::Vec3(Vec3::splat(x)))
             } else {
-                Ok(EvalVal::Vec3(vec3(flat[0], flat[1], flat[2])))
+                Ok(EvalVal::Vec3(vec3(x, y, z)))
             }
         }
         IrTy::Vec4 => {
             if n == 1 {
-                Ok(EvalVal::Vec4(Vec4::splat(flat[0])))
+                Ok(EvalVal::Vec4(Vec4::splat(x)))
             } else {
-                Ok(EvalVal::Vec4(vec4(flat[0], flat[1], flat[2], flat[3])))
+                Ok(EvalVal::Vec4(vec4(x, y, z, w)))
             }
         }
-        _ => Err(DiffError::UnsupportedExpr("eval construct ty")),
+        IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32
+        | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4
+        | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => {
+            Err(DiffError::UnsupportedExpr("eval construct ty"))
+        }
     }
 }
 
@@ -3145,30 +3334,45 @@ fn eval_cast(ty: IrTy, v: EvalVal) -> Result<EvalVal, DiffError> {
     match (ty, v) {
         (IrTy::F32, EvalVal::F32(x)) => Ok(EvalVal::F32(x)),
         (IrTy::F32, EvalVal::U32(x)) => Ok(EvalVal::F32(math::to_f32(x))),
-        (IrTy::F32, EvalVal::I32(x)) => Ok(EvalVal::F32(x as f32)),
+        (IrTy::F32, EvalVal::I32(x)) => {
+            let magnitude = math::to_f32(x.unsigned_abs());
+            Ok(EvalVal::F32(if x < 0 { -magnitude } else { magnitude }))
+        }
         (IrTy::U32, EvalVal::F32(x)) => Ok(EvalVal::U32(math::to_u32(x))),
-        _ => Err(DiffError::UnsupportedExpr("eval cast")),
+        (IrTy::F32 | IrTy::U32, EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_))
+        | (IrTy::U32, EvalVal::U32(_) | EvalVal::I32(_))
+        | (IrTy::Void | IrTy::Bool | IrTy::I32 | IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4
+            | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4
+            | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..), _) => {
+            Err(DiffError::UnsupportedExpr("eval cast"))
+        }
     }
 }
 
 fn eval_select(cond: EvalVal, then_val: EvalVal, else_val: EvalVal) -> Result<EvalVal, DiffError> {
     match (cond, then_val, else_val) {
         (EvalVal::Bool(c), t, f) => Ok(if c { t } else { f }),
-        (EvalVal::BoolVec2(c), EvalVal::Vec2(t), EvalVal::Vec2(f)) => {
-            Ok(EvalVal::Vec2(vec2(if c[0] { t.x } else { f.x }, if c[1] { t.y } else { f.y })))
+        (EvalVal::BoolVec2([x, y]), EvalVal::Vec2(t), EvalVal::Vec2(f)) => {
+            Ok(EvalVal::Vec2(vec2(if x { t.x } else { f.x }, if y { t.y } else { f.y })))
         }
-        (EvalVal::BoolVec3(c), EvalVal::Vec3(t), EvalVal::Vec3(f)) => Ok(EvalVal::Vec3(vec3(
-            if c[0] { t.x } else { f.x },
-            if c[1] { t.y } else { f.y },
-            if c[2] { t.z } else { f.z },
+        (EvalVal::BoolVec3([x, y, z]), EvalVal::Vec3(t), EvalVal::Vec3(f)) => Ok(EvalVal::Vec3(vec3(
+            if x { t.x } else { f.x },
+            if y { t.y } else { f.y },
+            if z { t.z } else { f.z },
         ))),
-        (EvalVal::BoolVec4(c), EvalVal::Vec4(t), EvalVal::Vec4(f)) => Ok(EvalVal::Vec4(vec4(
-            if c[0] { t.x } else { f.x },
-            if c[1] { t.y } else { f.y },
-            if c[2] { t.z } else { f.z },
-            if c[3] { t.w } else { f.w },
+        (EvalVal::BoolVec4([x, y, z, w]), EvalVal::Vec4(t), EvalVal::Vec4(f)) => Ok(EvalVal::Vec4(vec4(
+            if x { t.x } else { f.x },
+            if y { t.y } else { f.y },
+            if z { t.z } else { f.z },
+            if w { t.w } else { f.w },
         ))),
-        _ => Err(DiffError::UnsupportedExpr("eval select")),
+        (
+            EvalVal::F32(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_)
+            | EvalVal::U32(_) | EvalVal::I32(_) | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+            _,
+            _,
+        ) => Err(DiffError::UnsupportedExpr("eval select")),
     }
 }
 
@@ -3178,7 +3382,10 @@ fn map_unary_f32(v: EvalVal, f: fn(f32) -> f32) -> Result<EvalVal, DiffError> {
         EvalVal::Vec2(u) => Ok(EvalVal::Vec2(vec2(f(u.x), f(u.y)))),
         EvalVal::Vec3(u) => Ok(EvalVal::Vec3(vec3(f(u.x), f(u.y), f(u.z)))),
         EvalVal::Vec4(u) => Ok(EvalVal::Vec4(vec4(f(u.x), f(u.y), f(u.z), f(u.w)))),
-        _ => Err(DiffError::UnsupportedExpr("eval unary fn")),
+        EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+        | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+            Err(DiffError::UnsupportedExpr("eval unary fn"))
+        }
     }
 }
 
@@ -3206,47 +3413,92 @@ fn map_binary_f32(a: EvalVal, b: EvalVal, f: fn(f32, f32) -> f32) -> Result<Eval
         (EvalVal::F32(s), EvalVal::Vec4(x)) => {
             Ok(EvalVal::Vec4(vec4(f(s, x.x), f(s, x.y), f(s, x.z), f(s, x.w))))
         }
-        _ => Err(DiffError::UnsupportedExpr("eval binary fn")),
+        (
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+            _,
+        ) => Err(DiffError::UnsupportedExpr("eval binary fn")),
     }
 }
 
 fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
-    match (name, args.len()) {
-        ("sin", 1) => map_unary_f32(args[0], math::sin),
-        ("cos", 1) => map_unary_f32(args[0], math::cos),
-        ("tan", 1) => map_unary_f32(args[0], math::tan),
-        ("exp", 1) => map_unary_f32(args[0], math::exp),
-        ("exp2", 1) => map_unary_f32(args[0], math::exp2),
-        ("log" | "ln", 1) => map_unary_f32(args[0], math::ln),
-        ("log2", 1) => map_unary_f32(args[0], math::log2),
-        ("sqrt", 1) => map_unary_f32(args[0], math::sqrt),
-        ("rsqrt", 1) => map_unary_f32(args[0], math::rsqrt),
-        ("abs", 1) => map_unary_f32(args[0], math::abs),
-        ("sign", 1) => map_unary_f32(args[0], math::sign),
-        ("floor", 1) => map_unary_f32(args[0], math::floor),
-        ("ceil", 1) => map_unary_f32(args[0], math::ceil),
-        ("round", 1) => map_unary_f32(args[0], math::round),
-        ("trunc", 1) => map_unary_f32(args[0], math::trunc),
-        ("fract" | "frac", 1) => map_unary_f32(args[0], math::fract),
-        ("saturate", 1) => map_unary_f32(args[0], math::saturate),
-        ("pow", 2) => map_binary_f32(args[0], args[1], math::pow),
-        ("max", 2) => map_binary_f32(args[0], args[1], f32::max),
-        ("min", 2) => map_binary_f32(args[0], args[1], f32::min),
-        ("step", 2) => map_binary_f32(args[0], args[1], math::step),
-        ("clamp", 3) => {
-            let hi_clamped = map_binary_f32(args[0], args[2], f32::min)?;
-            map_binary_f32(hi_clamped, args[1], f32::max)
+    if let ("asfloat", [EvalVal::U32(bits)]) = (name, args) {
+        return Ok(EvalVal::F32(math::asfloat(*bits)));
+    }
+    if let ("asuint", [EvalVal::F32(x)]) = (name, args) {
+        return Ok(EvalVal::U32(math::asuint(*x)));
+    }
+    if let ("asint", [EvalVal::F32(x)]) = (name, args) {
+        return Ok(EvalVal::I32(math::asint(*x)));
+    }
+    match (name, args) {
+        ("sin", &[a]) => map_unary_f32(a, math::sin),
+        ("cos", &[a]) => map_unary_f32(a, math::cos),
+        ("tan", &[a]) => map_unary_f32(a, math::tan),
+        ("exp", &[a]) => map_unary_f32(a, math::exp),
+        ("exp2", &[a]) => map_unary_f32(a, math::exp2),
+        ("log" | "ln", &[a]) => map_unary_f32(a, math::ln),
+        ("log2", &[a]) => map_unary_f32(a, math::log2),
+        ("sqrt", &[a]) => map_unary_f32(a, math::sqrt),
+        ("rsqrt", &[a]) => map_unary_f32(a, math::rsqrt),
+        ("abs", &[a]) => map_unary_f32(a, math::abs),
+        ("sign", &[a]) => map_unary_f32(a, math::sign),
+        ("floor", &[a]) => map_unary_f32(a, math::floor),
+        ("ceil", &[a]) => map_unary_f32(a, math::ceil),
+        ("round", &[a]) => map_unary_f32(a, math::round),
+        ("trunc", &[a]) => map_unary_f32(a, math::trunc),
+        ("fract" | "frac", &[a]) => map_unary_f32(a, math::fract),
+        ("saturate", &[a]) => map_unary_f32(a, math::saturate),
+        ("pow", &[a, b]) => map_binary_f32(a, b, math::pow),
+        ("max", &[a, b]) => map_binary_f32(a, b, f32::max),
+        ("min", &[a, b]) => map_binary_f32(a, b, f32::min),
+        ("step", &[a, b]) => map_binary_f32(a, b, math::step),
+        ("clamp", &[a, b, c]) => {
+            let hi_clamped = map_binary_f32(a, c, f32::min)?;
+            map_binary_f32(hi_clamped, b, f32::max)
         }
-        ("mix" | "lerp", 3) => {
-            let diff = eval_binary(IrBinOp::Sub, args[1], args[0])?;
-            let scaled = eval_binary(IrBinOp::Mul, diff, args[2])?;
-            eval_binary(IrBinOp::Add, args[0], scaled)
+        ("mix" | "lerp", &[a, b, c]) => {
+            let diff = eval_binary(IrBinOp::Sub, b, a)?;
+            let scaled = eval_binary(IrBinOp::Mul, diff, c)?;
+            eval_binary(IrBinOp::Add, a, scaled)
         }
-        ("fma", 3) => {
-            let prod = eval_binary(IrBinOp::Mul, args[0], args[1])?;
-            eval_binary(IrBinOp::Add, prod, args[2])
+        ("fma", [_, _, _]) => {
+            // Round once, including when the standalone product would overflow.
+            let mut width = 1;
+            let mut lanes = [[0.0; 4]; 3];
+            for (dst, &arg) in lanes.iter_mut().zip(args) {
+                let n = match arg {
+                    EvalVal::F32(x) => { *dst = [x; 4]; 1 }
+                    EvalVal::Vec2(v) => { *dst = [v.x, v.y, 0.0, 0.0]; 2 }
+                    EvalVal::Vec3(v) => { *dst = [v.x, v.y, v.z, 0.0]; 3 }
+                    EvalVal::Vec4(v) => { *dst = [v.x, v.y, v.z, v.w]; 4 }
+                    EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                    | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                        return Err(DiffError::UnsupportedExpr("eval fma operand"));
+                    }
+                };
+                if width != 1 && n != 1 && width != n {
+                    return Err(DiffError::UnsupportedExpr("eval fma width"));
+                }
+                width = width.max(n);
+            }
+            let [a, b, c] = lanes;
+            let mut result = [0.0; 4];
+            let operands = a.into_iter().zip(b).zip(c).take(width);
+            for (dst, ((x, y), z)) in result.iter_mut().zip(operands) {
+                *dst = math::fma(x, y, z);
+            }
+            let [x, y, z, w] = result;
+            match width {
+                1 => Ok(EvalVal::F32(x)),
+                2 => Ok(EvalVal::Vec2(vec2(x, y))),
+                3 => Ok(EvalVal::Vec3(vec3(x, y, z))),
+                4 => Ok(EvalVal::Vec4(vec4(x, y, z, w))),
+                _ => Err(DiffError::UnsupportedExpr("eval fma width")),
+            }
         }
-        ("smoothstep", 3) => match (args[0], args[1], args[2]) {
+        ("smoothstep", &[a, b, c]) => match (a, b, c) {
             (EvalVal::F32(e0), EvalVal::F32(e1), EvalVal::F32(x)) => {
                 Ok(EvalVal::F32(math::smoothstep(e0, e1, x)))
             }
@@ -3280,41 +3532,73 @@ fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
                 math::smoothstep(e0, e1, x.z),
                 math::smoothstep(e0, e1, x.w),
             ))),
-            _ => Err(DiffError::UnsupportedExpr("eval smoothstep")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval smoothstep")),
         },
-        ("dot", 2) => match (args[0], args[1]) {
+        ("dot", &[a, b]) => match (a, b) {
             (EvalVal::Vec2(a), EvalVal::Vec2(b)) => Ok(EvalVal::F32(math::dot(a, b))),
             (EvalVal::Vec3(a), EvalVal::Vec3(b)) => Ok(EvalVal::F32(math::dot(a, b))),
             (EvalVal::Vec4(a), EvalVal::Vec4(b)) => Ok(EvalVal::F32(math::dot(a, b))),
-            _ => Err(DiffError::UnsupportedExpr("eval dot")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval dot")),
         },
-        ("length", 1) => match args[0] {
+        ("length", &[a]) => match a {
             EvalVal::Vec2(v) => Ok(EvalVal::F32(math::length(v))),
             EvalVal::Vec3(v) => Ok(EvalVal::F32(math::length(v))),
             EvalVal::Vec4(v) => Ok(EvalVal::F32(math::length(v))),
-            _ => Err(DiffError::UnsupportedExpr("eval length")),
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                Err(DiffError::UnsupportedExpr("eval length"))
+            }
         },
-        ("distance", 2) => match (args[0], args[1]) {
+        ("distance", &[a, b]) => match (a, b) {
             (EvalVal::Vec2(a), EvalVal::Vec2(b)) => Ok(EvalVal::F32(math::distance(a, b))),
             (EvalVal::Vec3(a), EvalVal::Vec3(b)) => Ok(EvalVal::F32(math::distance(a, b))),
             (EvalVal::Vec4(a), EvalVal::Vec4(b)) => Ok(EvalVal::F32(math::distance(a, b))),
-            _ => Err(DiffError::UnsupportedExpr("eval distance")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval distance")),
         },
-        ("normalize", 1) => match args[0] {
+        ("normalize", &[a]) => match a {
             EvalVal::Vec2(v) => Ok(EvalVal::Vec2(math::normalize(v))),
             EvalVal::Vec3(v) => Ok(EvalVal::Vec3(math::normalize(v))),
             EvalVal::Vec4(v) => Ok(EvalVal::Vec4(math::normalize(v))),
-            _ => Err(DiffError::UnsupportedExpr("eval normalize")),
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                Err(DiffError::UnsupportedExpr("eval normalize"))
+            }
         },
-        ("cross", 2) => match (args[0], args[1]) {
+        ("cross", &[a, b]) => match (a, b) {
             (EvalVal::Vec3(a), EvalVal::Vec3(b)) => Ok(EvalVal::Vec3(math::cross(a, b))),
-            _ => Err(DiffError::UnsupportedExpr("eval cross")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval cross")),
         },
-        ("reflect", 2) => match (args[0], args[1]) {
+        ("reflect", &[a, b]) => match (a, b) {
             (EvalVal::Vec2(i), EvalVal::Vec2(n)) => Ok(EvalVal::Vec2(math::reflect(i, n))),
             (EvalVal::Vec3(i), EvalVal::Vec3(n)) => Ok(EvalVal::Vec3(math::reflect(i, n))),
             (EvalVal::Vec4(i), EvalVal::Vec4(n)) => Ok(EvalVal::Vec4(math::reflect(i, n))),
-            _ => Err(DiffError::UnsupportedExpr("eval reflect")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval reflect")),
         },
         _ => Err(DiffError::unsupported_call(name)),
     }
@@ -3331,13 +3615,23 @@ pub const MAX_TAPE_STMTS: usize = 128;
 /// Loops with dynamic or larger bounds fail loudly with [`DiffError::UnboundedReverseLoop`].
 pub const MAX_UNROLL_ITERS: usize = 32;
 
+/// Aggregate loop budget per CPU gradient evaluation or reverse tape, including nested loops.
+const MAX_LOOP_ITERATIONS: usize = MAX_TAPE_STMTS * MAX_UNROLL_ITERS;
+
 /// Maximum number of parameters stored in [`BwdGrads`].
 pub const MAX_BWD_PARAMS: usize = 16;
 
 const MAX_TAPE_SLOTS: usize = 192;
+const HOIST_WORDS: usize = (MAX_TAPE_SLOTS + 63) / 64;
 const MAX_TAPE_CONDS: usize = 32;
 const MAX_TAPE_PHIS: usize = 64;
-const TAPE_NONE: u16 = u16::MAX;
+const TAPE_NONE: u8 = u8::MAX;
+
+// Statement links reserve 255 for the empty list. Counts and phi ends can reach capacity.
+const _: () = assert!(MAX_TAPE_STMTS <= crate::usize_from_u8(TAPE_NONE));
+const _: () = assert!(MAX_TAPE_SLOTS <= crate::usize_from_u8(u8::MAX));
+const _: () = assert!(MAX_TAPE_CONDS <= crate::usize_from_u8(u8::MAX));
+const _: () = assert!(MAX_TAPE_PHIS <= crate::usize_from_u8(u8::MAX));
 
 /// Associative gradient accumulation effect (`0` identity, `+=` combine) used by reverse-mode
 /// automatic differentiation (`bwd_diff`) for fan-out variables, vector swizzle scatter-add,
@@ -3418,10 +3712,7 @@ impl<'a> BwdGrads<'a> {
     }
 
     fn push(&mut self, name: &'a str, val: EvalVal) -> Result<(), DiffError> {
-        if self.len >= MAX_BWD_PARAMS {
-            return Err(DiffError::TapeOverflow);
-        }
-        self.entries[self.len] = (name, val);
+        *self.entries.get_mut(self.len).ok_or(DiffError::TapeOverflow)? = (name, val);
         self.len += 1;
         Ok(())
     }
@@ -3429,12 +3720,7 @@ impl<'a> BwdGrads<'a> {
     /// Looks up the reverse-mode gradient for parameter `name`.
     #[inline]
     pub fn get(&self, name: &str) -> Option<EvalVal> {
-        for i in 0..self.len {
-            if self.entries[i].0 == name {
-                return Some(self.entries[i].1);
-            }
-        }
-        None
+        self.iter().iter().find(|(key, _)| *key == name).map(|(_, value)| *value)
     }
 
     /// Accumulates the scalar `f32` gradient for `name` into `target` via [`Accum::accum`].
@@ -3496,7 +3782,8 @@ impl<'a> BwdGrads<'a> {
     /// Slice view over all `(param_name, grad)` entries.
     #[inline]
     pub fn iter(&self) -> &[(&'a str, EvalVal)] {
-        &self.entries[..self.len]
+        // Only push advances len, after a checked write.
+        self.entries.get(..self.len).unwrap_or_default()
     }
 }
 
@@ -3525,7 +3812,11 @@ fn accum_eval_val(target: &mut EvalVal, delta: EvalVal) -> Result<(), DiffError>
             t.accum(d);
             Ok(())
         }
-        _ => Err(DiffError::UnsupportedExpr("accum type mismatch")),
+        (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+        | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) | EvalVal::Vec2(_)
+        | EvalVal::Vec3(_) | EvalVal::Vec4(_), _) => {
+            Err(DiffError::UnsupportedExpr("accum type mismatch"))
+        }
     }
 }
 
@@ -3567,7 +3858,11 @@ fn accum_eval_comp(target: &mut EvalVal, comp: u8, delta: f32) -> Result<(), Dif
             t.w.accum(delta);
             Ok(())
         }
-        _ => Err(DiffError::UnsupportedExpr("accum comp mismatch")),
+        (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+        | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) | EvalVal::Vec2(_)
+        | EvalVal::Vec3(_) | EvalVal::Vec4(_), _) => {
+            Err(DiffError::UnsupportedExpr("accum comp mismatch"))
+        }
     }
 }
 
@@ -3585,24 +3880,9 @@ fn eval_val_matches_ty(val: EvalVal, ty: IrTy) -> bool {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct TapeParam<'a> {
-    name: &'a str,
-    ty: IrTy,
-    slot: u16,
-    diff: bool,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct TapeSlot<'a> {
-    ty: IrTy,
-    param_name: Option<&'a str>,
-    hoisted: bool,
-}
-
-#[derive(Copy, Clone, Debug)]
 struct TapeBlock {
-    head: u16,
-    tail: u16,
+    head: u8,
+    tail: u8,
 }
 
 impl TapeBlock {
@@ -3623,15 +3903,20 @@ enum TapeStmt {
         expr: SymId,
     },
     Branch {
-        cond_id: u16,
         cond_expr: SymId,
-        cond_hoisted: bool,
         then_block: TapeBlock,
         else_block: TapeBlock,
-        phi_start: u16,
-        phi_len: u16,
+        cond_id: u8,
+        phi_start: u8,
+        phi_len: u8,
+        cond_hoisted: bool,
     },
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TapeBlock>() == 2);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<TapeStmt>() == 10);
 
 #[derive(Copy, Clone, Debug)]
 struct TapeVarScope<'a> {
@@ -3645,27 +3930,24 @@ impl<'a> TapeVarScope<'a> {
     }
 
     fn push(&mut self, name: &'a str, slot: u16) -> Result<(), DiffError> {
-        if self.len >= self.entries.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.entries[self.len] = (name, slot);
+        *self.entries.get_mut(self.len).ok_or(DiffError::ScopeFull)? = (name, slot);
         self.len += 1;
         Ok(())
     }
 
     fn get(&self, name: &str) -> Option<u16> {
-        for i in (0..self.len).rev() {
-            if self.entries[i].0 == name {
-                return Some(self.entries[i].1);
+        for &(key, slot) in self.entries.iter().take(self.len).rev() {
+            if key == name {
+                return Some(slot);
             }
         }
         None
     }
 
     fn assign(&mut self, name: &str, slot: u16) -> Result<(), DiffError> {
-        for i in (0..self.len).rev() {
-            if self.entries[i].0 == name {
-                self.entries[i].1 = slot;
+        for entry in self.entries.iter_mut().take(self.len).rev() {
+            if entry.0 == name {
+                entry.1 = slot;
                 return Ok(());
             }
         }
@@ -3685,37 +3967,36 @@ impl<'a> ConstIntScope<'a> {
     }
 
     fn set(&mut self, name: &'a str, val: i64, ty: IrTy) -> Result<(), DiffError> {
-        for i in 0..self.len {
-            if self.entries[i].0 == name {
-                self.entries[i].1 = val;
-                self.entries[i].2 = ty;
+        for entry in self.entries.iter_mut().take(self.len) {
+            if entry.0 == name {
+                entry.1 = val;
+                entry.2 = ty;
                 return Ok(());
             }
         }
-        if self.len >= self.entries.len() {
-            return Err(DiffError::ScopeFull);
-        }
-        self.entries[self.len] = (name, val, ty);
+        *self.entries.get_mut(self.len).ok_or(DiffError::ScopeFull)? = (name, val, ty);
         self.len += 1;
         Ok(())
     }
 
     fn get(&self, name: &str) -> Option<(i64, IrTy)> {
-        for i in (0..self.len).rev() {
-            if self.entries[i].0 == name {
-                return Some((self.entries[i].1, self.entries[i].2));
+        for &(key, val, ty) in self.entries.iter().take(self.len).rev() {
+            if key == name {
+                return Some((val, ty));
             }
         }
         None
     }
 
     fn remove(&mut self, name: &str) {
-        for i in (0..self.len).rev() {
-            if self.entries[i].0 == name {
-                self.len -= 1;
-                self.entries[i] = self.entries[self.len];
-                return;
-            }
+        let Some((last, rest)) = self.entries.get_mut(..self.len).and_then(|s| s.split_last_mut()) else {
+            return;
+        };
+        if last.0 == name {
+            self.len -= 1;
+        } else if let Some(entry) = rest.iter_mut().rfind(|e| e.0 == name) {
+            *entry = *last;
+            self.len -= 1;
         }
     }
 }
@@ -3724,42 +4005,69 @@ fn eval_const_int(
     expr: &IrExpr<'_>,
     loop_consts: &ConstIntScope<'_>,
     let_consts: &ConstIntScope<'_>,
+    depth: u8,
 ) -> Option<(i64, IrTy)> {
-    match expr {
+    let next = depth.checked_sub(1)?;
+    let (value, ty) = match expr {
         IrExpr::LitU32(v) => Some((i64::from(*v), IrTy::U32)),
         IrExpr::LitI32(v) => Some((i64::from(*v), IrTy::I32)),
         IrExpr::Var(name) => loop_consts.get(name).or_else(|| let_consts.get(name)),
         IrExpr::Unary(IrUnaryOp::Neg, inner) => {
-            let (v, ty) = eval_const_int(inner, loop_consts, let_consts)?;
+            let (v, ty) = eval_const_int(inner, loop_consts, let_consts, next)?;
             Some((v.checked_neg()?, ty))
         }
         IrExpr::Binary(op, lhs, rhs) => {
-            let (a, ta) = eval_const_int(lhs, loop_consts, let_consts)?;
-            let (b, _) = eval_const_int(rhs, loop_consts, let_consts)?;
+            let (a, ta) = eval_const_int(lhs, loop_consts, let_consts, next)?;
+            let (b, tb) = eval_const_int(rhs, loop_consts, let_consts, next)?;
+            if ta != tb {
+                return None;
+            }
             let res = match op {
                 IrBinOp::Add => a.checked_add(b)?,
                 IrBinOp::Sub => a.checked_sub(b)?,
                 IrBinOp::Mul => a.checked_mul(b)?,
                 IrBinOp::Div if b != 0 => a.checked_div(b)?,
                 IrBinOp::Rem if b != 0 => a.checked_rem(b)?,
-                _ => return None,
+                IrBinOp::Div | IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt
+                | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or
+                | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl
+                | IrBinOp::Shr => return None,
             };
             Some((res, ta))
         }
-        _ => None,
+        IrExpr::Unary(IrUnaryOp::Not | IrUnaryOp::BitNot, _) | IrExpr::LitF32(_)
+        | IrExpr::LitBool(_) | IrExpr::Field(..) | IrExpr::Index(..) | IrExpr::Construct(..)
+        | IrExpr::Call(..) | IrExpr::Cast(..) | IrExpr::Select { .. }
+        | IrExpr::Sample2d { .. } | IrExpr::Load2d { .. } | IrExpr::LoadTexel2d { .. }
+        | IrExpr::Store2d { .. } | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+        | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+        | IrExpr::ThreadGroup(_) => None,
+    }?;
+    // Reject a constant as soon as an intermediate escapes its shader type.
+    if (ty == IrTy::I32 && i32::try_from(value).is_ok())
+        || (ty == IrTy::U32 && u32::try_from(value).is_ok())
+    {
+        Some((value, ty))
+    } else {
+        None
     }
 }
 
-fn block_always_returns(stmts: &[IrStmt<'_>]) -> bool {
-    match stmts.last() {
+fn block_always_returns(stmts: &[IrStmt<'_>], depth: usize) -> Result<bool, DiffError> {
+    if depth > MAX_BLOCK_DEPTH {
+        return Err(DiffError::UnsupportedExpr("statement nesting too deep"));
+    }
+    Ok(match stmts.last() {
         Some(IrStmt::Return(_)) => true,
         Some(IrStmt::If { then_body, else_body, .. }) => {
             !else_body.is_empty()
-                && block_always_returns(then_body)
-                && block_always_returns(else_body)
+                && block_always_returns(then_body, depth + 1)?
+                && block_always_returns(else_body, depth + 1)?
         }
-        _ => false,
-    }
+        None | Some(IrStmt::Let { .. } | IrStmt::Assign { .. } | IrStmt::ForRange { .. }
+        | IrStmt::While { .. } | IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier
+        | IrStmt::Break | IrStmt::Continue | IrStmt::Discard | IrStmt::Expr(_)) => false,
+    })
 }
 
 /// Fixed-capacity `#![no_std]` SSA-versioned primal tape for reverse-mode AD.
@@ -3768,23 +4076,30 @@ fn block_always_returns(stmts: &[IrStmt<'_>]) -> bool {
 /// phi joins, and statically unrolled bounded `ForRange` (`<= MAX_UNROLL_ITERS`) while loudly
 /// refusing unbounded/dynamic reverse loops with [`DiffError::UnboundedReverseLoop`].
 pub struct PrimalTape<'a> {
+    arena: DiffArena<'a>,
     fn_name: &'a str,
     ret_ty: IrTy,
-    params: [TapeParam<'a>; MAX_BWD_PARAMS],
-    param_len: usize,
-    slots: [TapeSlot<'a>; MAX_TAPE_SLOTS],
-    slot_len: usize,
+    // Parameters occupy the first slots in declaration order.
+    params: &'a [crate::emit::IrFnParam],
+    slot_types: [IrTy; MAX_TAPE_SLOTS],
+    hoisted: [u64; HOIST_WORDS],
+    remaining_iterations: usize,
     stmts: [TapeStmt; MAX_TAPE_STMTS],
-    next: [u16; MAX_TAPE_STMTS],
-    prev: [u16; MAX_TAPE_STMTS],
-    stmt_len: usize,
     phis: [TapePhi; MAX_TAPE_PHIS],
-    phi_len: usize,
-    cond_count: u16,
+    ret_slot: u16,
+    next: [u8; MAX_TAPE_STMTS],
+    prev: [u8; MAX_TAPE_STMTS],
     root_block: TapeBlock,
-    ret_slot: Option<u16>,
-    arena: DiffArena<'a>,
+    slot_len: u8,
+    stmt_len: u8,
+    phi_len: u8,
+    cond_count: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DiffArena<'static>>() == 45_848);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PrimalTape<'static>>() == 52_472);
 
 impl<'a> PrimalTape<'a> {
     /// Records `func` into a fixed-capacity `#![no_std]` SSA primal tape.
@@ -3799,9 +4114,9 @@ impl<'a> PrimalTape<'a> {
         let mut tape = Self {
             fn_name: func.name,
             ret_ty: func.ret,
-            params: [TapeParam { name: "", ty: IrTy::Void, slot: 0, diff: false }; MAX_BWD_PARAMS],
-            param_len: 0,
-            slots: [TapeSlot { ty: IrTy::Void, param_name: None, hoisted: false }; MAX_TAPE_SLOTS],
+            params: func.params,
+            slot_types: [IrTy::Void; MAX_TAPE_SLOTS],
+            hoisted: [0; HOIST_WORDS],
             slot_len: 0,
             stmts: [TapeStmt::Bind { dst: 0, expr: SymId(0) }; MAX_TAPE_STMTS],
             next: [TAPE_NONE; MAX_TAPE_STMTS],
@@ -3810,127 +4125,128 @@ impl<'a> PrimalTape<'a> {
             phis: [TapePhi { phi_slot: 0, then_slot: 0, else_slot: 0 }; MAX_TAPE_PHIS],
             phi_len: 0,
             cond_count: 0,
+            remaining_iterations: MAX_LOOP_ITERATIONS,
             root_block: TapeBlock::EMPTY,
-            ret_slot: None,
+            ret_slot: 0,
             arena: DiffArena::new(),
         };
 
         let mut scope = TapeVarScope::new();
-        let mut any_diff_param = false;
-        for p in func.params {
-            let slot = tape.alloc_slot(p.ty, Some(p.name), false)?;
-            let diff = is_diff_ty(p.ty);
-            if diff {
-                any_diff_param = true;
-            }
-            tape.params[tape.param_len] = TapeParam { name: p.name, ty: p.ty, slot, diff };
-            tape.param_len += 1;
-            scope.push(p.name, slot)?;
-        }
-        if !any_diff_param {
+        if !func.params.iter().any(|p| is_diff_ty(p.ty)) {
             return Err(DiffError::NonDifferentiableParam);
+        }
+        for p in func.params {
+            let slot = tape.alloc_slot(p.ty, false)?;
+            scope.push(p.name, slot)?;
         }
 
         let mut loop_consts = ConstIntScope::new();
         let mut let_consts = ConstIntScope::new();
         let (root, ret_slot) =
-            tape.record_block(func.body, &mut scope, &mut loop_consts, &mut let_consts, true, false)?;
+            tape.record_block(func.body, &mut scope, &mut loop_consts, &mut let_consts, true, false, 1)?;
         tape.root_block = root;
-        tape.ret_slot = ret_slot;
-        if tape.ret_slot.is_none() {
-            return Err(DiffError::NonDifferentiableReturn);
-        }
+        tape.ret_slot = ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
         Ok(tape)
     }
 
     /// Number of recorded primal tape statements (`Bind` + `Branch`).
     #[inline]
     pub const fn stmt_count(&self) -> usize {
-        self.stmt_len
+        crate::usize_from_u8(self.stmt_len)
     }
 
     /// Total number of SSA slots (parameters + intermediate `_t0, _t1, ...` + phi slots).
     #[inline]
     pub const fn slot_count(&self) -> usize {
-        self.slot_len
+        crate::usize_from_u8(self.slot_len)
     }
 
     /// Number of recorded boolean branch predicates (`_c0, _c1, ...`).
     #[inline]
     pub const fn branch_count(&self) -> usize {
-        self.cond_count as usize
+        crate::usize_from_u8(self.cond_count)
     }
 
     #[inline]
     fn slot_of_param(&self, name: &str) -> Option<u16> {
-        for i in 0..self.param_len {
-            if self.params[i].name == name {
-                return Some(self.params[i].slot);
+        for (slot, param) in (0u16..).zip(self.params) {
+            if param.name == name {
+                return Some(slot);
             }
         }
         None
     }
 
-    fn alloc_slot(
-        &mut self,
-        ty: IrTy,
-        param_name: Option<&'a str>,
-        hoisted: bool,
-    ) -> Result<u16, DiffError> {
-        if self.slot_len >= MAX_TAPE_SLOTS {
-            return Err(DiffError::TapeOverflow);
-        }
-        let id = self.slot_len as u16;
-        self.slots[self.slot_len] = TapeSlot { ty, param_name, hoisted };
-        self.slot_len += 1;
-        Ok(id)
+    fn phi_range(&self, start: u8, len: u8) -> Option<&[TapePhi]> {
+        let start = usize::from(start);
+        self.phis.get(start..start.checked_add(usize::from(len))?)
     }
 
-    fn push_stmt(&mut self, block: &mut TapeBlock, stmt: TapeStmt) -> Result<u16, DiffError> {
-        if self.stmt_len >= MAX_TAPE_STMTS {
-            return Err(DiffError::TapeOverflow);
+    fn differentiable_slot(&self, slot: u16) -> bool {
+        self.slot_types.get(usize::from(slot)).is_some_and(|&ty| is_diff_ty(ty))
+    }
+
+    fn is_hoisted(&self, slot: usize) -> Result<bool, fmt::Error> {
+        let word = self.hoisted.get(slot / 64).ok_or(fmt::Error)?;
+        Ok(word & (1u64 << (slot % 64)) != 0)
+    }
+
+    fn alloc_slot(&mut self, ty: IrTy, hoisted: bool) -> Result<u16, DiffError> {
+        let id = self.slot_len;
+        let slot = usize::from(id);
+        *self.slot_types.get_mut(slot).ok_or(DiffError::TapeOverflow)? = ty;
+        if hoisted {
+            *self.hoisted.get_mut(slot / 64).ok_or(DiffError::TapeOverflow)? |= 1u64 << (slot % 64);
         }
-        let id = self.stmt_len as u16;
-        self.stmts[self.stmt_len] = stmt;
-        self.next[self.stmt_len] = TAPE_NONE;
-        self.prev[self.stmt_len] = block.tail;
+        self.slot_len += 1;
+        Ok(u16::from(id))
+    }
+
+    fn push_stmt(&mut self, block: &mut TapeBlock, stmt: TapeStmt) -> Result<(), DiffError> {
+        let id = self.stmt_len;
+        let index = usize::from(id);
+        *self.stmts.get_mut(index).ok_or(DiffError::TapeOverflow)? = stmt;
+        *self.prev.get_mut(index).ok_or(DiffError::TapeOverflow)? = block.tail;
         if block.tail != TAPE_NONE {
-            self.next[block.tail as usize] = id;
+            *self.next.get_mut(usize::from(block.tail)).ok_or(DiffError::TapeOverflow)? = id;
         } else {
             block.head = id;
         }
         block.tail = id;
         self.stmt_len += 1;
-        Ok(id)
+        Ok(())
     }
 
-    fn append_block(&mut self, dst: &mut TapeBlock, src: TapeBlock) {
+    fn append_block(&mut self, dst: &mut TapeBlock, src: TapeBlock) -> Result<(), DiffError> {
         if src.head == TAPE_NONE {
-            return;
+            return Ok(());
         }
         if dst.head == TAPE_NONE {
             *dst = src;
-            return;
+            return Ok(());
         }
-        self.next[dst.tail as usize] = src.head;
-        self.prev[src.head as usize] = dst.tail;
+        *self.next.get_mut(usize::from(dst.tail)).ok_or(DiffError::TapeOverflow)? = src.head;
+        *self.prev.get_mut(usize::from(src.head)).ok_or(DiffError::TapeOverflow)? = dst.tail;
         dst.tail = src.tail;
+        Ok(())
     }
 
     fn slot_primal_sym(&mut self, slot: u16) -> Result<SymId, DiffError> {
-        let info = self.slots[slot as usize];
-        match info.param_name {
-            Some(name) => self.arena.var(name, info.ty),
-            None => self.arena.tape_var(slot, info.ty),
+        let ty = *self.slot_types.get(usize::from(slot)).ok_or(DiffError::TapeOverflow)?;
+        match self.params.get(usize::from(slot)) {
+            Some(param) => self.arena.var(param.name, ty),
+            None => self.arena.tape_var(slot, ty),
         }
     }
 
-    fn lower_tape_expr(
+    fn lower_tape_expr_at(
         &mut self,
         expr: &IrExpr<'a>,
         scope: &TapeVarScope<'a>,
         loop_consts: &ConstIntScope<'a>,
+        depth: u8,
     ) -> Result<SymId, DiffError> {
+        let next = depth.checked_sub(1).ok_or(DiffError::UnsupportedExpr("expression too deep"))?;
         match expr {
             IrExpr::LitF32(v) => self.arena.lit_f32(*v),
             IrExpr::LitU32(v) => self.arena.lit_u32(*v),
@@ -3939,30 +4255,45 @@ impl<'a> PrimalTape<'a> {
             IrExpr::Var(name) => {
                 if let Some((val, ty)) = loop_consts.get(name) {
                     return match ty {
-                        IrTy::U32 => self.arena.lit_u32(val as u32),
-                        IrTy::I32 => self.arena.lit_i32(val as i32),
-                        _ => self.arena.lit_u32(val as u32),
+                        IrTy::I32 => {
+                            let Ok(value) = i32::try_from(val) else {
+                                return Err(DiffError::UnboundedReverseLoop);
+                            };
+                            self.arena.lit_i32(value)
+                        }
+                        IrTy::U32 => {
+                            let Ok(value) = u32::try_from(val) else {
+                                return Err(DiffError::UnboundedReverseLoop);
+                            };
+                            self.arena.lit_u32(value)
+                        }
+                        IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::Vec2
+                        | IrTy::Vec3 | IrTy::Vec4 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4
+                        | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3
+                        | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => {
+                            Err(DiffError::UnsupportedExpr("non-integer loop variable"))
+                        }
                     };
                 }
                 let slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
                 self.slot_primal_sym(slot)
             }
             IrExpr::Unary(op, inner) => {
-                let a = self.lower_tape_expr(inner, scope, loop_consts)?;
+                let a = self.lower_tape_expr_at(inner, scope, loop_consts, next)?;
                 match op {
                     IrUnaryOp::Neg => self.arena.neg(a),
                     IrUnaryOp::Not => self.arena.push(SymNode::Unary(IrUnaryOp::Not, a), IrTy::Bool),
                     IrUnaryOp::BitNot => {
-                        let ty = self.arena.ty(a);
+                        let ty = self.arena.live_ty(a);
                         self.arena.push(SymNode::Unary(IrUnaryOp::BitNot, a), ty)
                     }
                 }
             }
             IrExpr::Binary(op, lhs, rhs) => {
-                let mut a = self.lower_tape_expr(lhs, scope, loop_consts)?;
-                let mut b = self.lower_tape_expr(rhs, scope, loop_consts)?;
+                let mut a = self.lower_tape_expr_at(lhs, scope, loop_consts, next)?;
+                let mut b = self.lower_tape_expr_at(rhs, scope, loop_consts, next)?;
                 if matches!(op, IrBinOp::Add | IrBinOp::Sub) {
-                    let res_ty = combine_arith_ty(self.arena.ty(a), self.arena.ty(b));
+                    let res_ty = combine_arith_ty(self.arena.live_ty(a), self.arena.live_ty(b));
                     if is_vec_ty(res_ty) {
                         a = self.arena.splat_if_needed(a, res_ty)?;
                         b = self.arena.splat_if_needed(b, res_ty)?;
@@ -3971,7 +4302,7 @@ impl<'a> PrimalTape<'a> {
                 self.arena.binary(*op, a, b)
             }
             IrExpr::Field(base, field) => {
-                let b = self.lower_tape_expr(base, scope, loop_consts)?;
+                let b = self.lower_tape_expr_at(base, scope, loop_consts, next)?;
                 self.arena.field(b, field)
             }
             IrExpr::Construct(ty, args) => {
@@ -3979,48 +4310,46 @@ impl<'a> PrimalTape<'a> {
                 if args.len() > lowered.len() {
                     return Err(DiffError::UnsupportedExpr("constructor > 8 args"));
                 }
-                for (i, a) in args.iter().enumerate() {
-                    lowered[i] = self.lower_tape_expr(a, scope, loop_consts)?;
+                let lowered = lowered.get_mut(..args.len()).ok_or(DiffError::TapeOverflow)?;
+                for (item, a) in lowered.iter_mut().zip(args.iter()) {
+                    *item = self.lower_tape_expr_at(a, scope, loop_consts, next)?;
                 }
-                self.arena.construct(*ty, &lowered[..args.len()])
+                self.arena.construct(*ty, lowered)
             }
             IrExpr::Call(name, args) => {
                 let mut lowered = [SymId(0); 8];
                 if args.len() > lowered.len() {
                     return Err(DiffError::UnsupportedExpr("call > 8 args"));
                 }
-                for (i, a) in args.iter().enumerate() {
-                    lowered[i] = self.lower_tape_expr(a, scope, loop_consts)?;
+                let lowered = lowered.get_mut(..args.len()).ok_or(DiffError::TapeOverflow)?;
+                for (item, a) in lowered.iter_mut().zip(args.iter()) {
+                    *item = self.lower_tape_expr_at(a, scope, loop_consts, next)?;
                 }
-                let ret_ty = infer_call_ret_ty(name, &lowered[..args.len()], &self.arena);
+                let ret_ty = infer_call_ret_ty(name, lowered, &self.arena);
                 // Splat scalar bounds/operands for vector `max`/`min`/`clamp` so both MSL and WGSL
                 // receive identically typed arguments.
                 if is_vec_ty(ret_ty) {
-                    match (*name, args.len()) {
-                        ("max" | "min", 2) => {
-                            lowered[0] = self.arena.splat_if_needed(lowered[0], ret_ty)?;
-                            lowered[1] = self.arena.splat_if_needed(lowered[1], ret_ty)?;
+                    match (*name, &mut *lowered) {
+                        ("max" | "min", [a, b]) | ("clamp", [_, a, b]) => {
+                            *a = self.arena.splat_if_needed(*a, ret_ty)?;
+                            *b = self.arena.splat_if_needed(*b, ret_ty)?;
                         }
-                        ("clamp", 3) => {
-                            lowered[1] = self.arena.splat_if_needed(lowered[1], ret_ty)?;
-                            lowered[2] = self.arena.splat_if_needed(lowered[2], ret_ty)?;
-                        }
-                        ("pow", 2) => {
-                            lowered[1] = self.arena.splat_if_needed(lowered[1], ret_ty)?;
+                        ("pow", [_, b]) => {
+                            *b = self.arena.splat_if_needed(*b, ret_ty)?;
                         }
                         _ => {}
                     }
                 }
-                self.arena.call(name, &lowered[..args.len()], ret_ty)
+                self.arena.primal_call(name, lowered, ret_ty)
             }
             IrExpr::Cast(ty, inner) => {
-                let a = self.lower_tape_expr(inner, scope, loop_consts)?;
+                let a = self.lower_tape_expr_at(inner, scope, loop_consts, next)?;
                 self.arena.push(SymNode::Cast(*ty, a), *ty)
             }
             IrExpr::Select { cond, then_val, else_val } => {
-                let c = self.lower_tape_expr(cond, scope, loop_consts)?;
-                let t = self.lower_tape_expr(then_val, scope, loop_consts)?;
-                let f = self.lower_tape_expr(else_val, scope, loop_consts)?;
+                let c = self.lower_tape_expr_at(cond, scope, loop_consts, next)?;
+                let t = self.lower_tape_expr_at(then_val, scope, loop_consts, next)?;
+                let f = self.lower_tape_expr_at(else_val, scope, loop_consts, next)?;
                 self.arena.select(SymSelectKind::ScalarCond, c, t, f)
             }
             IrExpr::Index(_, _) => Err(DiffError::UnsupportedExpr("index")),
@@ -4046,22 +4375,24 @@ impl<'a> PrimalTape<'a> {
         block: &mut TapeBlock,
         in_branch: bool,
     ) -> Result<u16, DiffError> {
-        let expr_id = self.lower_tape_expr(expr, scope, loop_consts)?;
-        match self.arena.node(expr_id) {
+        let expr_id = self.lower_tape_expr_at(expr, scope, loop_consts, MAX_EXPR_DEPTH)?;
+        match self.arena.live_node(expr_id) {
             SymNode::Var(name) => {
                 if let Some(slot) = self.slot_of_param(name) {
                     return Ok(slot);
                 }
             }
             SymNode::TapeVar(slot) => return Ok(slot),
-            _ => {}
+            SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_)
+            | SymNode::DVar(..) | SymNode::AdjVar(_) | SymNode::Unary(..)
+            | SymNode::Binary(..) | SymNode::Field(..) | SymNode::Construct(..)
+            | SymNode::Call(..) | SymNode::Cast(..) | SymNode::Select { .. } => {}
         }
-        let dst = self.alloc_slot(self.ret_ty, None, in_branch)?;
+        let dst = self.alloc_slot(self.ret_ty, in_branch)?;
         self.push_stmt(block, TapeStmt::Bind { dst, expr: expr_id })?;
         Ok(dst)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_block(
         &mut self,
         stmts: &'a [IrStmt<'a>],
@@ -4070,20 +4401,25 @@ impl<'a> PrimalTape<'a> {
         let_consts: &mut ConstIntScope<'a>,
         is_top_level: bool,
         in_branch: bool,
+        depth: usize,
     ) -> Result<(TapeBlock, Option<u16>), DiffError> {
+        if depth > MAX_BLOCK_DEPTH {
+            return Err(DiffError::UnsupportedExpr("statement nesting too deep"));
+        }
+        let next = MAX_EXPR_DEPTH;
         let mut block = TapeBlock::EMPTY;
         for (idx, stmt) in stmts.iter().enumerate() {
             let is_last = is_top_level && idx + 1 == stmts.len();
             match stmt {
                 IrStmt::Let { name, ty, mutable, init } => {
-                    let expr_id = self.lower_tape_expr(init, scope, loop_consts)?;
-                    let var_ty = ty.unwrap_or_else(|| self.arena.ty(expr_id));
-                    let dst = self.alloc_slot(var_ty, None, in_branch)?;
+                    let expr_id = self.lower_tape_expr_at(init, scope, loop_consts, next)?;
+                    let var_ty = ty.unwrap_or_else(|| self.arena.live_ty(expr_id));
+                    let dst = self.alloc_slot(var_ty, in_branch)?;
                     self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: expr_id })?;
                     scope.push(name, dst)?;
                     loop_consts.remove(name);
                     if !*mutable {
-                        if let Some((cv, cty)) = eval_const_int(init, loop_consts, let_consts) {
+                        if let Some((cv, cty)) = eval_const_int(init, loop_consts, let_consts, next) {
                             let_consts.set(name, cv, cty)?;
                         } else {
                             let_consts.remove(name);
@@ -4095,58 +4431,70 @@ impl<'a> PrimalTape<'a> {
                 IrStmt::Assign { target, value } => match target {
                     IrExpr::Var(name) => {
                         let prev_slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
-                        let var_ty = self.slots[prev_slot as usize].ty;
-                        let val_id = self.lower_tape_expr(value, scope, loop_consts)?;
-                        let dst = self.alloc_slot(var_ty, None, in_branch)?;
+                        let var_ty = *self.slot_types.get(usize::from(prev_slot)).ok_or(DiffError::TapeOverflow)?;
+                        let val_id = self.lower_tape_expr_at(value, scope, loop_consts, next)?;
+                        let dst = self.alloc_slot(var_ty, in_branch)?;
                         self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: val_id })?;
                         scope.assign(name, dst)?;
                         let_consts.remove(name);
                     }
                     IrExpr::Field(IrExpr::Var(name), field) => {
                         let prev_slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
-                        let vec_ty = self.slots[prev_slot as usize].ty;
-                        let n = vec_len(vec_ty)
-                            .ok_or(DiffError::UnsupportedExpr("non-vector field assign"))?
-                            as usize;
-                        let val_id = self.lower_tape_expr(value, scope, loop_consts)?;
+                        let vec_ty = *self.slot_types.get(usize::from(prev_slot)).ok_or(DiffError::TapeOverflow)?;
+                        let n = usize::from(vec_len(vec_ty)
+                            .ok_or(DiffError::UnsupportedExpr("non-vector field assign"))?);
+                        let val_id = self.lower_tape_expr_at(value, scope, loop_consts, next)?;
                         let prev_sym = self.slot_primal_sym(prev_slot)?;
                         let mut comps = [SymId(0); 4];
-                        for (i, slot_c) in comps.iter_mut().enumerate().take(n) {
-                            *slot_c = self.arena.field(prev_sym, comp_name(i as u8))?;
+                        for (i, slot_c) in (0u8..).zip(comps.iter_mut()).take(n) {
+                            *slot_c = self.arena.field(prev_sym, comp_name(i))?;
                         }
                         let bytes = field.as_bytes();
-                        for (k, &ch) in bytes.iter().enumerate() {
+                        if bytes.is_empty() || bytes.len() > n {
+                            return Err(DiffError::UnsupportedExpr("invalid assignment swizzle"));
+                        }
+                        for (k, &ch) in (0u8..).zip(bytes) {
                             let ci = comp_index(ch)
                                 .ok_or(DiffError::UnsupportedExpr("invalid field assign"))?;
-                            if ci >= n {
+                            if usize::from(ci) >= n {
                                 return Err(DiffError::UnsupportedExpr("field out of bounds"));
                             }
-                            comps[ci] = if bytes.len() == 1 {
+                            *comps.get_mut(usize::from(ci)).ok_or(DiffError::TapeOverflow)? = if bytes.len() == 1 {
                                 val_id
                             } else {
-                                self.arena.field(val_id, comp_name(k as u8))?
+                                self.arena.field(val_id, comp_name(k))?
                             };
                         }
-                        let new_vec = self.arena.construct(vec_ty, &comps[..n])?;
-                        let dst = self.alloc_slot(vec_ty, None, in_branch)?;
+                        let new_vec = self.arena.construct(vec_ty, comps.get(..n).ok_or(DiffError::TapeOverflow)?)?;
+                        let dst = self.alloc_slot(vec_ty, in_branch)?;
                         self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: new_vec })?;
                         scope.assign(name, dst)?;
                     }
-                    _ => return Err(DiffError::UnsupportedExpr("complex assign target")),
+                    IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_)
+                    | IrExpr::LitBool(_) | IrExpr::Unary(..) | IrExpr::Binary(..)
+                    | IrExpr::Field(..) | IrExpr::Index(..) | IrExpr::Construct(..)
+                    | IrExpr::Call(..) | IrExpr::Cast(..) | IrExpr::Select { .. }
+                    | IrExpr::Sample2d { .. } | IrExpr::Load2d { .. }
+                    | IrExpr::LoadTexel2d { .. } | IrExpr::Store2d { .. }
+                    | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+                    | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+                    | IrExpr::ThreadGroup(_) => {
+                        return Err(DiffError::UnsupportedExpr("complex assign target"));
+                    }
                 },
                 IrStmt::If { cond, then_body, else_body } => {
-                    let cond_expr = self.lower_tape_expr(cond, scope, loop_consts)?;
-                    if self.cond_count as usize >= MAX_TAPE_CONDS {
+                    let cond_expr = self.lower_tape_expr_at(cond, scope, loop_consts, next)?;
+                    if usize::from(self.cond_count) >= MAX_TAPE_CONDS {
                         return Err(DiffError::TapeOverflow);
                     }
                     let cond_id = self.cond_count;
                     self.cond_count += 1;
 
                     let consume_tail_as_else = else_body.is_empty()
-                        && block_always_returns(then_body)
+                        && block_always_returns(then_body, depth + 1)?
                         && idx + 1 < stmts.len();
                     let effective_else: &'a [IrStmt<'a>] = if consume_tail_as_else {
-                        &stmts[idx + 1..]
+                        stmts.get(idx + 1..).ok_or(DiffError::TapeOverflow)?
                     } else {
                         else_body
                     };
@@ -4162,6 +4510,7 @@ impl<'a> PrimalTape<'a> {
                         &mut then_let_c,
                         is_top_level,
                         true,
+                        depth + 1,
                     )?;
 
                     let mut else_scope = *scope;
@@ -4174,46 +4523,41 @@ impl<'a> PrimalTape<'a> {
                         &mut else_let_c,
                         is_top_level,
                         true,
+                        depth + 1,
                     )?;
 
-                    let phi_start = self.phi_len as u16;
-                    for i in 0..outer_len {
-                        let t_slot = then_scope.entries[i].1;
-                        let e_slot = else_scope.entries[i].1;
+                    let phi_start = self.phi_len;
+                    for ((entry, &(_, t_slot)), &(_, e_slot)) in scope.entries.iter_mut()
+                        .zip(then_scope.entries.iter()).zip(else_scope.entries.iter()).take(outer_len)
+                    {
                         if t_slot != e_slot {
-                            let pre_ty = self.slots[scope.entries[i].1 as usize].ty;
-                            let phi_slot = self.alloc_slot(pre_ty, None, true)?;
-                            if self.phi_len >= MAX_TAPE_PHIS {
-                                return Err(DiffError::TapeOverflow);
-                            }
-                            self.phis[self.phi_len] =
+                            let pre_ty = *self.slot_types.get(usize::from(entry.1)).ok_or(DiffError::TapeOverflow)?;
+                            let phi_slot = self.alloc_slot(pre_ty, true)?;
+                            *self.phis.get_mut(usize::from(self.phi_len)).ok_or(DiffError::TapeOverflow)? =
                                 TapePhi { phi_slot, then_slot: t_slot, else_slot: e_slot };
                             self.phi_len += 1;
-                            scope.entries[i].1 = phi_slot;
-                            let_consts.remove(scope.entries[i].0);
+                            entry.1 = phi_slot;
+                            let_consts.remove(entry.0);
                         }
                     }
 
                     let branch_ret = match (then_ret, else_ret) {
                         (Some(tr), Some(er)) => {
-                            let ret_phi = self.alloc_slot(self.ret_ty, None, true)?;
-                            if self.phi_len >= MAX_TAPE_PHIS {
-                                return Err(DiffError::TapeOverflow);
-                            }
-                            self.phis[self.phi_len] =
+                            let ret_phi = self.alloc_slot(self.ret_ty, true)?;
+                            *self.phis.get_mut(usize::from(self.phi_len)).ok_or(DiffError::TapeOverflow)? =
                                 TapePhi { phi_slot: ret_phi, then_slot: tr, else_slot: er };
                             self.phi_len += 1;
                             Some(ret_phi)
                         }
                         (None, None) => None,
-                        _ => {
+                        (Some(_), None) | (None, Some(_)) => {
                             return Err(DiffError::UnsupportedExpr(
                                 "partial early return inside if/else",
                             ));
                         }
                     };
 
-                    let phi_len = (self.phi_len as u16) - phi_start;
+                    let phi_len = self.phi_len - phi_start;
                     self.push_stmt(
                         &mut block,
                         TapeStmt::Branch {
@@ -4232,17 +4576,25 @@ impl<'a> PrimalTape<'a> {
                     }
                 }
                 IrStmt::ForRange { var, start, end, body } => {
-                    let Some((s_val, s_ty)) = eval_const_int(start, loop_consts, let_consts) else {
+                    let Some((s_val, s_ty)) = eval_const_int(start, loop_consts, let_consts, next) else {
                         return Err(DiffError::UnboundedReverseLoop);
                     };
-                    let Some((e_val, _)) = eval_const_int(end, loop_consts, let_consts) else {
+                    let Some((e_val, e_ty)) = eval_const_int(end, loop_consts, let_consts, next) else {
                         return Err(DiffError::UnboundedReverseLoop);
                     };
+                    if s_ty != e_ty {
+                        return Err(DiffError::UnboundedReverseLoop);
+                    }
                     if e_val > s_val {
-                        let trips = (e_val - s_val) as u64;
-                        if trips > MAX_UNROLL_ITERS as u64 {
+                        let Ok(trips) = usize::try_from(e_val.abs_diff(s_val)) else {
+                            return Err(DiffError::UnboundedReverseLoop);
+                        };
+                        if trips > MAX_UNROLL_ITERS {
                             return Err(DiffError::UnboundedReverseLoop);
                         }
+                        // Nested empty loops consume work without allocating tape statements.
+                        self.remaining_iterations = self.remaining_iterations
+                            .checked_sub(trips).ok_or(DiffError::TapeOverflow)?;
                         let saved_loop_consts = *loop_consts;
                         for k in s_val..e_val {
                             let iter_scope_len = scope.len;
@@ -4256,9 +4608,10 @@ impl<'a> PrimalTape<'a> {
                                 &mut iter_let_c,
                                 false,
                                 in_branch,
+                                depth + 1,
                             )?;
                             scope.len = iter_scope_len;
-                            self.append_block(&mut block, iter_block);
+                            self.append_block(&mut block, iter_block)?;
                             if iter_ret.is_some() {
                                 *loop_consts = saved_loop_consts;
                                 return Ok((block, iter_ret));
@@ -4281,7 +4634,7 @@ impl<'a> PrimalTape<'a> {
                     return Ok((block, Some(slot)));
                 }
                 IrStmt::Expr(expr) => {
-                    let _ = self.lower_tape_expr(expr, scope, loop_consts)?;
+                    self.lower_tape_expr_at(expr, scope, loop_consts, next)?;
                 }
                 IrStmt::SharedArray { .. } => {
                     return Err(DiffError::UnsupportedExpr("workgroup shared array"));
@@ -4324,18 +4677,13 @@ impl PullbackContribs {
     }
 
     fn slot_entry(&mut self, slot: u16) -> Result<&mut SlotContrib, DiffError> {
-        for i in 0..self.len {
-            if self.entries[i].slot == slot {
-                return Ok(&mut self.entries[i]);
-            }
+        if let Some(idx) = self.entries.iter().take(self.len).position(|e| e.slot == slot) {
+            return self.entries.get_mut(idx).ok_or(DiffError::TapeOverflow);
         }
-        if self.len >= self.entries.len() {
-            return Err(DiffError::TapeOverflow);
-        }
-        let idx = self.len;
-        self.entries[idx] = SlotContrib { slot, full: None, comps: [None; 4] };
+        let entry = self.entries.get_mut(self.len).ok_or(DiffError::TapeOverflow)?;
+        *entry = SlotContrib { slot, full: None, comps: [None; 4] };
         self.len += 1;
-        Ok(&mut self.entries[idx])
+        Ok(entry)
     }
 
     fn add_full<'a>(
@@ -4366,16 +4714,16 @@ impl PullbackContribs {
             return Ok(());
         }
         let entry = self.slot_entry(slot)?;
-        let c = comp as usize;
-        entry.comps[c] = Some(match entry.comps[c] {
+        let value = entry.comps.get_mut(usize::from(comp)).ok_or(DiffError::TapeOverflow)?;
+        *value = Some(match *value {
             None => delta,
             Some(prev) => arena.add(prev, delta)?,
         });
         Ok(())
     }
 
-    fn slice(&self) -> &[SlotContrib] {
-        &self.entries[..self.len]
+    fn iter(&self) -> impl Iterator<Item = &SlotContrib> {
+        self.entries.iter().take(self.len)
     }
 }
 
@@ -4396,8 +4744,8 @@ fn copy_sym_to<'a>(
     id: SymId,
     dst: &mut DiffArena<'a>,
 ) -> Result<SymId, DiffError> {
-    let ty = src.ty(id);
-    match src.node(id) {
+    let ty = src.live_ty(id);
+    match src.live_node(id) {
         SymNode::LitF32(v) => dst.lit_f32(v),
         SymNode::LitBool(b) => dst.lit_bool(b),
         SymNode::LitU32(v) => dst.lit_u32(v),
@@ -4425,19 +4773,21 @@ fn copy_sym_to<'a>(
         }
         SymNode::Construct(cty, off, cnt) => {
             let mut items = [SymId(0); 8];
-            let sl = src.args_slice(off, cnt);
-            for (i, &a) in sl.iter().enumerate() {
-                items[i] = copy_sym_to(src, a, dst)?;
+            let sl = src.node_args(off, cnt);
+            let items = items.get_mut(..sl.len()).ok_or(DiffError::TapeOverflow)?;
+            for (item, &a) in items.iter_mut().zip(sl) {
+                *item = copy_sym_to(src, a, dst)?;
             }
-            dst.construct(cty, &items[..sl.len()])
+            dst.construct(cty, items)
         }
         SymNode::Call(name, off, cnt) => {
             let mut items = [SymId(0); 8];
-            let sl = src.args_slice(off, cnt);
-            for (i, &a) in sl.iter().enumerate() {
-                items[i] = copy_sym_to(src, a, dst)?;
+            let sl = src.node_args(off, cnt);
+            let items = items.get_mut(..sl.len()).ok_or(DiffError::TapeOverflow)?;
+            for (item, &a) in items.iter_mut().zip(sl) {
+                *item = copy_sym_to(src, a, dst)?;
             }
-            dst.call(name, &items[..sl.len()], ty)
+            dst.primal_call(name, items, ty)
         }
         SymNode::Cast(cty, inner) => {
             let a = copy_sym_to(src, inner, dst)?;
@@ -4453,31 +4803,33 @@ fn copy_sym_to<'a>(
 }
 
 fn has_diff_dep(tape: &PrimalTape<'_>, id: SymId) -> bool {
-    match tape.arena.node(id) {
+    match tape.arena.live_node(id) {
         SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) => {
             false
         }
         SymNode::Var(name) => {
-            tape.slot_of_param(name).is_some_and(|s| is_diff_ty(tape.slots[s as usize].ty))
+            tape.slot_of_param(name).is_some_and(|s| tape.differentiable_slot(s))
         }
-        SymNode::TapeVar(slot) => is_diff_ty(tape.slots[slot as usize].ty),
+        SymNode::TapeVar(slot) => tape.differentiable_slot(slot),
         SymNode::DVar(_, _) | SymNode::AdjVar(_) => false,
         SymNode::Unary(IrUnaryOp::Neg, inner) | SymNode::Field(inner, _) => {
             has_diff_dep(tape, inner)
         }
-        SymNode::Unary(_, _) => false,
+        SymNode::Unary(IrUnaryOp::Not | IrUnaryOp::BitNot, _) => false,
         SymNode::Binary(op, lhs, rhs) => match op {
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div => {
                 has_diff_dep(tape, lhs) || has_diff_dep(tape, rhs)
             }
-            _ => false,
+            IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt
+            | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd | IrBinOp::BitOr
+            | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr => false,
         },
         SymNode::Construct(ty, off, cnt) => {
-            is_diff_ty(ty) && tape.arena.args_slice(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
+            is_diff_ty(ty) && tape.arena.node_args(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
         }
         SymNode::Call(name, off, cnt) => {
             !matches!(name, "floor" | "ceil" | "round" | "trunc" | "sign" | "step")
-                && tape.arena.args_slice(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
+                && tape.arena.node_args(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
         }
         SymNode::Cast(ty, inner) => ty == IrTy::F32 && has_diff_dep(tape, inner),
         SymNode::Select { then_val, else_val, .. } => {
@@ -4486,89 +4838,95 @@ fn has_diff_dep(tape: &PrimalTape<'_>, id: SymId) -> bool {
     }
 }
 
-fn mark_expr_active(tape: &PrimalTape<'_>, id: SymId, active: &mut [bool; MAX_TAPE_SLOTS]) {
-    match tape.arena.node(id) {
+fn mark_expr_active(tape: &PrimalTape<'_>, id: SymId, active: &mut [bool; MAX_TAPE_SLOTS]) -> Result<(), DiffError> {
+    match tape.arena.live_node(id) {
         SymNode::Var(name) => {
-            if let Some(s) = tape.slot_of_param(name)
-                && is_diff_ty(tape.slots[s as usize].ty)
-            {
-                active[s as usize] = true;
+            if let Some(s) = tape.slot_of_param(name).filter(|&s| tape.differentiable_slot(s)) {
+                *active.get_mut(usize::from(s)).ok_or(DiffError::TapeOverflow)? = true;
             }
         }
         SymNode::TapeVar(slot) => {
-            if is_diff_ty(tape.slots[slot as usize].ty) {
-                active[slot as usize] = true;
+            if tape.differentiable_slot(slot) {
+                *active.get_mut(usize::from(slot)).ok_or(DiffError::TapeOverflow)? = true;
             }
         }
         SymNode::Unary(IrUnaryOp::Neg, inner) | SymNode::Field(inner, _) => {
-            mark_expr_active(tape, inner, active);
+            mark_expr_active(tape, inner, active)?;
         }
         SymNode::Binary(op, lhs, rhs)
             if matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div) =>
         {
-            mark_expr_active(tape, lhs, active);
-            mark_expr_active(tape, rhs, active);
+            mark_expr_active(tape, lhs, active)?;
+            mark_expr_active(tape, rhs, active)?;
         }
         SymNode::Construct(ty, off, cnt) if is_diff_ty(ty) => {
-            for &a in tape.arena.args_slice(off, cnt) {
-                mark_expr_active(tape, a, active);
+            for &a in tape.arena.node_args(off, cnt) {
+                mark_expr_active(tape, a, active)?;
             }
         }
         SymNode::Call(name, off, cnt)
             if !matches!(name, "floor" | "ceil" | "round" | "trunc" | "sign" | "step") =>
         {
-            for &a in tape.arena.args_slice(off, cnt) {
-                mark_expr_active(tape, a, active);
+            for &a in tape.arena.node_args(off, cnt) {
+                mark_expr_active(tape, a, active)?;
             }
         }
-        SymNode::Cast(IrTy::F32, inner) => mark_expr_active(tape, inner, active),
+        SymNode::Cast(IrTy::F32, inner) => mark_expr_active(tape, inner, active)?,
         SymNode::Select { then_val, else_val, .. } => {
-            mark_expr_active(tape, then_val, active);
-            mark_expr_active(tape, else_val, active);
+            mark_expr_active(tape, then_val, active)?;
+            mark_expr_active(tape, else_val, active)?;
         }
-        _ => {}
+        SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_)
+        | SymNode::DVar(..) | SymNode::AdjVar(_) | SymNode::Binary(..)
+        | SymNode::Construct(..) | SymNode::Call(..)
+        | SymNode::Unary(IrUnaryOp::Not | IrUnaryOp::BitNot, _)
+        | SymNode::Cast(
+            IrTy::Void | IrTy::Bool | IrTy::I32
+            | IrTy::U32 | IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4 | IrTy::UVec2 | IrTy::UVec3
+            | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3
+            | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..),
+            _,
+        ) => {}
     }
+    Ok(())
 }
 
 fn compute_active_block(
     tape: &PrimalTape<'_>,
     block: TapeBlock,
     active: &mut [bool; MAX_TAPE_SLOTS],
-) {
+) -> Result<(), DiffError> {
     let mut cur = block.tail;
     while cur != TAPE_NONE {
-        match tape.stmts[cur as usize] {
+        match *tape.stmts.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)? {
             TapeStmt::Bind { dst, expr } => {
-                if active[dst as usize] && is_diff_ty(tape.slots[dst as usize].ty) {
-                    mark_expr_active(tape, expr, active);
+                if *active.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)? && tape.differentiable_slot(dst) {
+                    mark_expr_active(tape, expr, active)?;
                 }
             }
             TapeStmt::Branch { then_block, else_block, phi_start, phi_len, .. } => {
-                let start = phi_start as usize;
-                let end = start + phi_len as usize;
-                for phi in &tape.phis[start..end] {
-                    if active[phi.phi_slot as usize]
-                        && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)? {
+                    if *active.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?
+                        && tape.differentiable_slot(phi.phi_slot)
                     {
-                        active[phi.then_slot as usize] = true;
-                        active[phi.else_slot as usize] = true;
+                        *active.get_mut(usize::from(phi.then_slot)).ok_or(DiffError::TapeOverflow)? = true;
+                        *active.get_mut(usize::from(phi.else_slot)).ok_or(DiffError::TapeOverflow)? = true;
                     }
                 }
-                compute_active_block(tape, then_block, active);
-                compute_active_block(tape, else_block, active);
+                compute_active_block(tape, then_block, active)?;
+                compute_active_block(tape, else_block, active)?;
             }
         }
-        cur = tape.prev[cur as usize];
+        cur = *tape.prev.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)?;
     }
+    Ok(())
 }
 
-fn compute_active_adjoints(tape: &PrimalTape<'_>) -> [bool; MAX_TAPE_SLOTS] {
+fn compute_active_adjoints(tape: &PrimalTape<'_>) -> Result<[bool; MAX_TAPE_SLOTS], DiffError> {
     let mut active = [false; MAX_TAPE_SLOTS];
-    if let Some(ret) = tape.ret_slot {
-        active[ret as usize] = true;
-    }
-    compute_active_block(tape, tape.root_block, &mut active);
-    active
+    *active.get_mut(usize::from(tape.ret_slot)).ok_or(DiffError::TapeOverflow)? = true;
+    compute_active_block(tape, tape.root_block, &mut active)?;
+    Ok(active)
 }
 
 fn slot_adj_sym<'a>(
@@ -4576,10 +4934,10 @@ fn slot_adj_sym<'a>(
     slot: u16,
     scratch: &mut DiffArena<'a>,
 ) -> Result<SymId, DiffError> {
-    let info = tape.slots[slot as usize];
-    match info.param_name {
-        Some(name) => scratch.dvar(name, None, info.ty),
-        None => scratch.adj_var(slot, info.ty),
+    let ty = *tape.slot_types.get(usize::from(slot)).ok_or(DiffError::TapeOverflow)?;
+    match tape.params.get(usize::from(slot)) {
+        Some(param) => scratch.dvar(param.name, None, ty),
+        None => scratch.adj_var(slot, ty),
     }
 }
 
@@ -4592,13 +4950,13 @@ fn pullback_bind<'a>(
 ) -> Result<(), DiffError> {
     scratch.clear();
     contribs.clear();
-    let dst_ty = tape.slots[dst as usize].ty;
+    let dst_ty = *tape.slot_types.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)?;
     if !is_diff_ty(dst_ty) {
         return Ok(());
     }
     let adj = slot_adj_sym(tape, dst, scratch)?;
-    let top_primal = match tape.slots[dst as usize].param_name {
-        Some(name) => scratch.var(name, dst_ty)?,
+    let top_primal = match tape.params.get(usize::from(dst)) {
+        Some(param) => scratch.var(param.name, dst_ty)?,
         None => scratch.tape_var(dst, dst_ty)?,
     };
     pullback_sym(tape, expr, adj, Some(top_primal), scratch, contribs)
@@ -4615,7 +4973,7 @@ fn pullback_sym<'a>(
     if scratch.is_zero(adj) {
         return Ok(());
     }
-    match tape.arena.node(expr) {
+    match tape.arena.live_node(expr) {
         SymNode::LitF32(_)
         | SymNode::LitBool(_)
         | SymNode::LitU32(_)
@@ -4623,15 +4981,13 @@ fn pullback_sym<'a>(
         | SymNode::DVar(_, _)
         | SymNode::AdjVar(_) => Ok(()),
         SymNode::Var(name) => {
-            if let Some(slot) = tape.slot_of_param(name)
-                && is_diff_ty(tape.slots[slot as usize].ty)
-            {
+            if let Some(slot) = tape.slot_of_param(name).filter(|&s| tape.differentiable_slot(s)) {
                 contribs.add_full(slot, adj, scratch)?;
             }
             Ok(())
         }
         SymNode::TapeVar(slot) => {
-            if is_diff_ty(tape.slots[slot as usize].ty) {
+            if tape.differentiable_slot(slot) {
                 contribs.add_full(slot, adj, scratch)?;
             }
             Ok(())
@@ -4642,9 +4998,9 @@ fn pullback_sym<'a>(
         }
         SymNode::Unary(_, _) => Ok(()),
         SymNode::Binary(op, lhs, rhs) => {
-            let lty = tape.arena.ty(lhs);
-            let rty = tape.arena.ty(rhs);
-            let aty = scratch.ty(adj);
+            let lty = tape.arena.live_ty(lhs);
+            let rty = tape.arena.live_ty(rhs);
+            let aty = scratch.live_ty(adj);
             match op {
                 IrBinOp::Add => {
                     if has_diff_dep(tape, lhs) {
@@ -4717,72 +5073,83 @@ fn pullback_sym<'a>(
                     }
                     Ok(())
                 }
-                _ => Ok(()),
+                IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le
+                | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd
+                | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr => Ok(()),
             }
         }
         SymNode::Field(base, field) => {
-            let base_ty = tape.arena.ty(base);
+            let base_ty = tape.arena.live_ty(base);
             let Some(n) = vec_len(base_ty) else {
                 return Ok(());
             };
             let bytes = field.as_bytes();
-            let direct_slot = match tape.arena.node(base) {
+            if bytes.is_empty() || bytes.len() > 4 {
+                return Err(DiffError::UnsupportedExpr("invalid swizzle length"));
+            }
+            let direct_slot = match tape.arena.live_node(base) {
                 SymNode::Var(name) => tape.slot_of_param(name),
                 SymNode::TapeVar(s) => Some(s),
-                _ => None,
+                SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_)
+                | SymNode::LitI32(_) | SymNode::DVar(..) | SymNode::AdjVar(_)
+                | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+                | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+                | SymNode::Select { .. } => None,
             };
-            if let Some(slot) = direct_slot
-                && is_diff_ty(tape.slots[slot as usize].ty)
-            {
-                for (k, &ch) in bytes.iter().enumerate() {
+            if let Some(slot) = direct_slot.filter(|&s| tape.differentiable_slot(s)) {
+                for (k, &ch) in (0u8..).zip(bytes) {
                     let ci = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle pullback"))?;
+                    if ci >= n {
+                        return Err(DiffError::UnsupportedExpr("swizzle out of range"));
+                    }
                     let comp_adj = if bytes.len() == 1 {
                         adj
                     } else {
-                        scratch.field(adj, comp_name(k as u8))?
+                        scratch.field(adj, comp_name(k))?
                     };
-                    contribs.add_comp(slot, ci as u8, comp_adj, scratch)?;
+                    contribs.add_comp(slot, ci, comp_adj, scratch)?;
                 }
                 return Ok(());
             }
 
             let mut comps = [SymId(0); 4];
-            for c in comps.iter_mut().take(n as usize) {
+            for c in comps.iter_mut().take(usize::from(n)) {
                 *c = scratch.lit_f32(0.0)?;
             }
-            for (k, &ch) in bytes.iter().enumerate() {
+            for (k, &ch) in (0u8..).zip(bytes) {
                 let ci = comp_index(ch).ok_or(DiffError::UnsupportedExpr("swizzle pullback"))?;
-                if ci >= n as usize {
+                if ci >= n {
                     return Err(DiffError::UnsupportedExpr("swizzle out of range"));
                 }
                 let comp_adj = if bytes.len() == 1 {
                     adj
                 } else {
-                    scratch.field(adj, comp_name(k as u8))?
+                    scratch.field(adj, comp_name(k))?
                 };
-                comps[ci] = scratch.add(comps[ci], comp_adj)?;
+                let value = comps.get_mut(usize::from(ci)).ok_or(DiffError::TapeOverflow)?;
+                *value = scratch.add(*value, comp_adj)?;
             }
-            let base_adj = scratch.construct(base_ty, &comps[..n as usize])?;
+            let base_adj = scratch.construct(base_ty, comps.get(..usize::from(n)).ok_or(DiffError::TapeOverflow)?)?;
             pullback_sym(tape, base, base_adj, None, scratch, contribs)
         }
         SymNode::Construct(ty, off, cnt) => {
             if !is_vec_ty(ty) {
                 return Ok(());
             }
-            let mut arg_ids = [SymId(0); 8];
-            let sl = tape.arena.args_slice(off, cnt);
-            arg_ids[..sl.len()].copy_from_slice(sl);
-            let argc = sl.len();
-            if argc == 1 && tape.arena.ty(arg_ids[0]) == IrTy::F32 {
-                let adj_s = scratch.reduce_to_ty(adj, IrTy::F32)?;
-                return pullback_sym(tape, arg_ids[0], adj_s, None, scratch, contribs);
+            let args = tape.arena.node_args(off, cnt);
+            if let &[arg] = args {
+                if tape.arena.live_ty(arg) == IrTy::F32 {
+                    let adj_s = scratch.reduce_to_ty(adj, IrTy::F32)?;
+                    return pullback_sym(tape, arg, adj_s, None, scratch, contribs);
+                }
             }
             let mut offset = 0usize;
-            for &a in &arg_ids[..argc] {
-                let aty = tape.arena.ty(a);
+            for &a in args {
+                let aty = tape.arena.live_ty(a);
                 match vec_len(aty) {
                     None => {
-                        let comp_adj = scratch.field(adj, comp_name(offset as u8))?;
+                        let Ok(component) = u8::try_from(offset) else { return Err(DiffError::TapeOverflow) };
+                        let comp_adj = scratch.field(adj, comp_name(component))?;
                         pullback_sym(tape, a, comp_adj, None, scratch, contribs)?;
                         offset += 1;
                     }
@@ -4794,14 +5161,14 @@ fn pullback_sym<'a>(
                             scratch.field(adj, swiz)?
                         };
                         pullback_sym(tape, a, sub_adj, None, scratch, contribs)?;
-                        offset += m as usize;
+                        offset += usize::from(m);
                     }
                 }
             }
             Ok(())
         }
         SymNode::Cast(ty, inner) => {
-            if ty == IrTy::F32 && tape.arena.ty(inner) == IrTy::F32 {
+            if ty == IrTy::F32 && tape.arena.live_ty(inner) == IrTy::F32 {
                 pullback_sym(tape, inner, adj, None, scratch, contribs)
             } else {
                 Ok(())
@@ -4809,7 +5176,7 @@ fn pullback_sym<'a>(
         }
         SymNode::Select { kind, cond, then_val, else_val } => {
             let c_c = copy_sym_to(&tape.arena, cond, scratch)?;
-            let z = scratch.zero(scratch.ty(adj))?;
+            let z = scratch.zero(scratch.live_ty(adj))?;
             if has_diff_dep(tape, then_val) {
                 let at = scratch.select(kind, c_c, adj, z)?;
                 pullback_sym(tape, then_val, at, None, scratch, contribs)?;
@@ -4826,7 +5193,6 @@ fn pullback_sym<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pullback_call<'a>(
     tape: &PrimalTape<'a>,
     name: &'a str,
@@ -4837,109 +5203,104 @@ fn pullback_call<'a>(
     scratch: &mut DiffArena<'a>,
     contribs: &mut PullbackContribs,
 ) -> Result<(), DiffError> {
-    let mut arg_ids = [SymId(0); 8];
-    let sl = tape.arena.args_slice(off, cnt);
-    arg_ids[..sl.len()].copy_from_slice(sl);
-    let argc = sl.len();
-
-    if !arg_ids[..argc].iter().any(|&a| has_diff_dep(tape, a)) {
+    let args = tape.arena.node_args(off, cnt);
+    if !args.iter().any(|&a| has_diff_dep(tape, a)) {
         return Ok(());
     }
 
-    let ret_ty = scratch.ty(adj);
-    match (name, argc) {
-        ("sin", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+    let ret_ty = scratch.live_ty(adj);
+    match (name, args) {
+        ("sin", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let c = scratch.call("cos", &[u], ret_ty)?;
             let du = scratch.mul(adj, c)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("cos", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+        ("cos", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let s = scratch.call("sin", &[u], ret_ty)?;
             let ns = scratch.neg(s)?;
             let du = scratch.mul(adj, ns)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("tan", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+        ("tan", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let c = scratch.call("cos", &[u], ret_ty)?;
             let c2 = scratch.mul(c, c)?;
             let du = scratch.div(adj, c2)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("exp", 1) => {
+        ("exp", &[first]) => {
             let p = match top_primal {
                 Some(tp) => tp,
                 None => {
-                    let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+                    let u = copy_sym_to(&tape.arena, first, scratch)?;
                     scratch.call("exp", &[u], ret_ty)?
                 }
             };
             let du = scratch.mul(adj, p)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("exp2", 1) => {
+        ("exp2", &[first]) => {
             let p = match top_primal {
                 Some(tp) => tp,
                 None => {
-                    let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+                    let u = copy_sym_to(&tape.arena, first, scratch)?;
                     scratch.call("exp2", &[u], ret_ty)?
                 }
             };
             let ln2 = scratch.lit_f32(core::f32::consts::LN_2)?;
             let k = scratch.mul(p, ln2)?;
             let du = scratch.mul(adj, k)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("log" | "ln", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+        ("log" | "ln", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let du = scratch.div(adj, u)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("log2", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+        ("log2", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let ln2 = scratch.lit_f32(core::f32::consts::LN_2)?;
             let denom = scratch.mul(u, ln2)?;
             let du = scratch.div(adj, denom)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("sqrt", 1) => {
+        ("sqrt", &[first]) => {
             let p = match top_primal {
                 Some(tp) => tp,
                 None => {
-                    let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+                    let u = copy_sym_to(&tape.arena, first, scratch)?;
                     scratch.call("sqrt", &[u], ret_ty)?
                 }
             };
             let half = scratch.lit_f32(0.5)?;
             let num = scratch.mul(half, adj)?;
             let du = scratch.div(num, p)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("rsqrt", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+        ("rsqrt", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let neg_half = scratch.lit_f32(-0.5)?;
             let num = scratch.mul(neg_half, adj)?;
             let sq = scratch.call("sqrt", &[u], ret_ty)?;
             let denom = scratch.mul(u, sq)?;
             let du = scratch.div(num, denom)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("abs", 1) => {
-            let u = copy_sym_to(&tape.arena, arg_ids[0], scratch)?;
+        ("abs", &[first]) => {
+            let u = copy_sym_to(&tape.arena, first, scratch)?;
             let s = scratch.call("sign", &[u], ret_ty)?;
             let du = scratch.mul(s, adj)?;
-            pullback_sym(tape, arg_ids[0], du, None, scratch, contribs)
+            pullback_sym(tape, first, du, None, scratch, contribs)
         }
-        ("pow", 2) => {
-            let (u_src, v_src) = (arg_ids[0], arg_ids[1]);
-            let uty = tape.arena.ty(u_src);
-            let vty = tape.arena.ty(v_src);
+        ("pow", &[u_src, v_src]) => {
+            let uty = tape.arena.live_ty(u_src);
+            let vty = tape.arena.live_ty(v_src);
             if has_diff_dep(tape, u_src) {
                 let u = copy_sym_to(&tape.arena, u_src, scratch)?;
                 let v = copy_sym_to(&tape.arena, v_src, scratch)?;
-                let one = scratch.one(scratch.ty(v))?;
+                let one = scratch.one(scratch.live_ty(v))?;
                 let vm1 = scratch.sub(v, one)?;
                 let up = scratch.call("pow", &[u, vm1], ret_ty)?;
                 let t = scratch.mul(v, up)?;
@@ -4964,8 +5325,7 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("max", 2) => {
-            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+        ("max", &[a_src, b_src]) => {
             let kind = if is_vec_ty(ret_ty) {
                 SymSelectKind::ComponentCond
             } else {
@@ -4979,18 +5339,17 @@ fn pullback_call<'a>(
             let zero = scratch.zero(ret_ty)?;
             if has_diff_dep(tape, a_src) {
                 let sel = scratch.select(kind, cond, adj, zero)?;
-                let da = scratch.reduce_to_ty(sel, tape.arena.ty(a_src))?;
+                let da = scratch.reduce_to_ty(sel, tape.arena.live_ty(a_src))?;
                 pullback_sym(tape, a_src, da, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, b_src) {
                 let sel = scratch.select(kind, cond, zero, adj)?;
-                let db = scratch.reduce_to_ty(sel, tape.arena.ty(b_src))?;
+                let db = scratch.reduce_to_ty(sel, tape.arena.live_ty(b_src))?;
                 pullback_sym(tape, b_src, db, None, scratch, contribs)?;
             }
             Ok(())
         }
-        ("min", 2) => {
-            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+        ("min", &[a_src, b_src]) => {
             let kind = if is_vec_ty(ret_ty) {
                 SymSelectKind::ComponentCond
             } else {
@@ -5004,18 +5363,17 @@ fn pullback_call<'a>(
             let zero = scratch.zero(ret_ty)?;
             if has_diff_dep(tape, a_src) {
                 let sel = scratch.select(kind, cond, adj, zero)?;
-                let da = scratch.reduce_to_ty(sel, tape.arena.ty(a_src))?;
+                let da = scratch.reduce_to_ty(sel, tape.arena.live_ty(a_src))?;
                 pullback_sym(tape, a_src, da, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, b_src) {
                 let sel = scratch.select(kind, cond, zero, adj)?;
-                let db = scratch.reduce_to_ty(sel, tape.arena.ty(b_src))?;
+                let db = scratch.reduce_to_ty(sel, tape.arena.live_ty(b_src))?;
                 pullback_sym(tape, b_src, db, None, scratch, contribs)?;
             }
             Ok(())
         }
-        ("clamp", 3) => {
-            let (x_src, lo_src, hi_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
+        ("clamp", &[x_src, lo_src, hi_src]) => {
             let kind = if is_vec_ty(ret_ty) {
                 SymSelectKind::ComponentCond
             } else {
@@ -5045,7 +5403,7 @@ fn pullback_call<'a>(
             if has_diff_dep(tape, lo_src) {
                 let le_lo = scratch.binary(IrBinOp::Le, x_c, lo_c)?;
                 let sel = scratch.select(kind, le_lo, adj, zero)?;
-                let dlo = scratch.reduce_to_ty(sel, tape.arena.ty(lo_src))?;
+                let dlo = scratch.reduce_to_ty(sel, tape.arena.live_ty(lo_src))?;
                 pullback_sym(tape, lo_src, dlo, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, hi_src) {
@@ -5053,13 +5411,12 @@ fn pullback_call<'a>(
                 let ge_hi = scratch.binary(IrBinOp::Ge, x_c, hi_c)?;
                 let hi_sel = scratch.select(kind, ge_hi, adj, zero)?;
                 let masked = scratch.select(kind, le_lo, zero, hi_sel)?;
-                let dhi = scratch.reduce_to_ty(masked, tape.arena.ty(hi_src))?;
+                let dhi = scratch.reduce_to_ty(masked, tape.arena.live_ty(hi_src))?;
                 pullback_sym(tape, hi_src, dhi, None, scratch, contribs)?;
             }
             Ok(())
         }
-        ("saturate", 1) => {
-            let x_src = arg_ids[0];
+        ("saturate", &[x_src]) => {
             let x_c = copy_sym_to(&tape.arena, x_src, scratch)?;
             let zero = scratch.zero(ret_ty)?;
             let one = scratch.one(ret_ty)?;
@@ -5076,21 +5433,20 @@ fn pullback_call<'a>(
             };
             pullback_sym(tape, x_src, dx, None, scratch, contribs)
         }
-        ("mix" | "lerp", 3) => {
-            let (a_src, b_src, t_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
-            let t_ty = tape.arena.ty(t_src);
+        ("mix" | "lerp", &[a_src, b_src, t_src]) => {
+            let t_ty = tape.arena.live_ty(t_src);
             if has_diff_dep(tape, a_src) {
                 let t_c = copy_sym_to(&tape.arena, t_src, scratch)?;
                 let one = scratch.one(t_ty)?;
                 let omt = scratch.sub(one, t_c)?;
                 let prod = scratch.mul(adj, omt)?;
-                let da = scratch.reduce_to_ty(prod, tape.arena.ty(a_src))?;
+                let da = scratch.reduce_to_ty(prod, tape.arena.live_ty(a_src))?;
                 pullback_sym(tape, a_src, da, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, b_src) {
                 let t_c = copy_sym_to(&tape.arena, t_src, scratch)?;
                 let prod = scratch.mul(adj, t_c)?;
-                let db = scratch.reduce_to_ty(prod, tape.arena.ty(b_src))?;
+                let db = scratch.reduce_to_ty(prod, tape.arena.live_ty(b_src))?;
                 pullback_sym(tape, b_src, db, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, t_src) {
@@ -5107,11 +5463,10 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("fma", 3) => {
-            let (a_src, b_src, c_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
-            let aty = tape.arena.ty(a_src);
-            let bty = tape.arena.ty(b_src);
-            let cty = tape.arena.ty(c_src);
+        ("fma", &[a_src, b_src, c_src]) => {
+            let aty = tape.arena.live_ty(a_src);
+            let bty = tape.arena.live_ty(b_src);
+            let cty = tape.arena.live_ty(c_src);
             if has_diff_dep(tape, a_src) {
                 let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
                 let da = if is_vec_ty(ret_ty) && aty == IrTy::F32 && is_vec_ty(bty) {
@@ -5138,8 +5493,7 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("smoothstep", 3) => {
-            let (e0_src, e1_src, x_src) = (arg_ids[0], arg_ids[1], arg_ids[2]);
+        ("smoothstep", &[e0_src, e1_src, x_src]) => {
             let e0_raw = copy_sym_to(&tape.arena, e0_src, scratch)?;
             let e1_raw = copy_sym_to(&tape.arena, e1_src, scratch)?;
             let x_c = copy_sym_to(&tape.arena, x_src, scratch)?;
@@ -5159,25 +5513,24 @@ fn pullback_call<'a>(
             let g = scratch.div(dt, span)?;
 
             if has_diff_dep(tape, x_src) {
-                let dx = scratch.reduce_to_ty(g, tape.arena.ty(x_src))?;
+                let dx = scratch.reduce_to_ty(g, tape.arena.live_ty(x_src))?;
                 pullback_sym(tape, x_src, dx, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, e0_src) {
                 let tm1 = scratch.sub(t, o)?;
                 let ge0 = scratch.mul(g, tm1)?;
-                let de0 = scratch.reduce_to_ty(ge0, tape.arena.ty(e0_src))?;
+                let de0 = scratch.reduce_to_ty(ge0, tape.arena.live_ty(e0_src))?;
                 pullback_sym(tape, e0_src, de0, None, scratch, contribs)?;
             }
             if has_diff_dep(tape, e1_src) {
                 let gt = scratch.mul(g, t)?;
                 let ngt = scratch.neg(gt)?;
-                let de1 = scratch.reduce_to_ty(ngt, tape.arena.ty(e1_src))?;
+                let de1 = scratch.reduce_to_ty(ngt, tape.arena.live_ty(e1_src))?;
                 pullback_sym(tape, e1_src, de1, None, scratch, contribs)?;
             }
             Ok(())
         }
-        ("dot", 2) => {
-            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+        ("dot", &[a_src, b_src]) => {
             if has_diff_dep(tape, a_src) {
                 let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
                 let da = scratch.mul(b_c, adj)?;
@@ -5190,8 +5543,7 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("length", 1) => {
-            let v_src = arg_ids[0];
+        ("length", &[v_src]) => {
             let v_c = copy_sym_to(&tape.arena, v_src, scratch)?;
             let len_p = match top_primal {
                 Some(tp) => tp,
@@ -5203,8 +5555,7 @@ fn pullback_call<'a>(
             let dv = scratch.mul(v_c, scale)?;
             pullback_sym(tape, v_src, dv, None, scratch, contribs)
         }
-        ("distance", 2) => {
-            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+        ("distance", &[a_src, b_src]) => {
             let a_c = copy_sym_to(&tape.arena, a_src, scratch)?;
             let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
             let diff = scratch.sub(a_c, b_c)?;
@@ -5225,8 +5576,7 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("normalize", 1) => {
-            let v_src = arg_ids[0];
+        ("normalize", &[v_src]) => {
             let v_c = copy_sym_to(&tape.arena, v_src, scratch)?;
             let v_hat = match top_primal {
                 Some(tp) => tp,
@@ -5241,8 +5591,7 @@ fn pullback_call<'a>(
             let dv = scratch.div(perp, safe_len)?;
             pullback_sym(tape, v_src, dv, None, scratch, contribs)
         }
-        ("cross", 2) => {
-            let (a_src, b_src) = (arg_ids[0], arg_ids[1]);
+        ("cross", &[a_src, b_src]) => {
             if has_diff_dep(tape, a_src) {
                 let b_c = copy_sym_to(&tape.arena, b_src, scratch)?;
                 let da = scratch.call("cross", &[b_c, adj], IrTy::Vec3)?;
@@ -5255,8 +5604,7 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("reflect", 2) => {
-            let (i_src, n_src) = (arg_ids[0], arg_ids[1]);
+        ("reflect", &[i_src, n_src]) => {
             let n_c = copy_sym_to(&tape.arena, n_src, scratch)?;
             let yn = scratch.call("dot", &[adj, n_c], IrTy::F32)?;
             let two = scratch.lit_f32(2.0)?;
@@ -5278,7 +5626,7 @@ fn pullback_call<'a>(
             }
             Ok(())
         }
-        ("fract" | "frac", 1) => pullback_sym(tape, arg_ids[0], adj, None, scratch, contribs),
+        ("fract" | "frac", &[first]) => pullback_sym(tape, first, adj, None, scratch, contribs),
         ("floor" | "ceil" | "round" | "trunc" | "sign" | "step", _) => Ok(()),
         _ => Err(DiffError::unsupported_call(name)),
     }
@@ -5328,25 +5676,35 @@ fn write_zero_lit(lang: DiffLang, out: &mut dyn Write, ty: IrTy) -> fmt::Result 
         (DiffLang::Wgsl, IrTy::Vec3) => out.write_str("vec3<f32>(0.0)"),
         (DiffLang::Msl, IrTy::Vec4) => out.write_str("float4(0.0f)"),
         (DiffLang::Wgsl, IrTy::Vec4) => out.write_str("vec4<f32>(0.0)"),
-        (_, IrTy::Bool) => out.write_str("false"),
-        (_, IrTy::U32) => out.write_str("0u"),
+        (DiffLang::Msl | DiffLang::Wgsl, IrTy::Bool) => out.write_str("false"),
+        (DiffLang::Msl | DiffLang::Wgsl, IrTy::U32) => out.write_str("0u"),
         (DiffLang::Msl, IrTy::I32) => out.write_str("0"),
         (DiffLang::Wgsl, IrTy::I32) => out.write_str("0i"),
-        (DiffLang::Msl, _) => out.write_str("0.0f"),
-        (DiffLang::Wgsl, _) => out.write_str("0.0"),
+        (lang, IrTy::Void | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2
+            | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4
+            | IrTy::Struct(_) | IrTy::Array(..)) => match lang {
+            DiffLang::Msl => out.write_str("0.0f"),
+            DiffLang::Wgsl => out.write_str("0.0"),
+        },
     }
 }
 
 fn write_slot_primal_name(tape: &PrimalTape<'_>, slot: u16, out: &mut dyn Write) -> fmt::Result {
-    match tape.slots[slot as usize].param_name {
-        Some(name) => out.write_str(name),
+    if usize::from(slot) >= tape.slot_count() {
+        return Err(fmt::Error);
+    }
+    match tape.params.get(usize::from(slot)) {
+        Some(param) => out.write_str(param.name),
         None => write!(out, "_t{slot}"),
     }
 }
 
 fn write_slot_adj_name(tape: &PrimalTape<'_>, slot: u16, out: &mut dyn Write) -> fmt::Result {
-    match tape.slots[slot as usize].param_name {
-        Some(name) => write!(out, "d_{name}"),
+    if usize::from(slot) >= tape.slot_count() {
+        return Err(fmt::Error);
+    }
+    match tape.params.get(usize::from(slot)) {
+        Some(param) => write!(out, "d_{}", param.name),
         None => write!(out, "d__t{slot}"),
     }
 }
@@ -5358,15 +5716,15 @@ fn emit_bwd_diff_inner(
     out: &mut dyn Write,
 ) -> Result<(), DiffError> {
     let tape = PrimalTape::record(func)?;
-    let active = compute_active_adjoints(&tape);
-    let ret_slot = tape.ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
+    let active = compute_active_adjoints(&tape)?;
+    let ret_slot = tape.ret_slot;
 
     // 1. Emit result struct (`LocalStruct`) or WGSL CAS atomic-add helper (`AtomicBuffer`).
     match (lang, mode) {
         (DiffLang::Msl, AccumMode::LocalStruct) => {
             writeln!(out, "struct BwdGrad_{} {{", tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     write_indent(out, 1)?;
                     write_ty(lang, out, p.ty)?;
                     writeln!(out, " d_{};", p.name)?;
@@ -5377,8 +5735,8 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::LocalStruct) => {
             writeln!(out, "struct BwdGrad_{} {{", tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     write_indent(out, 1)?;
                     write!(out, "d_{}: ", p.name)?;
                     write_ty(lang, out, p.ty)?;
@@ -5412,7 +5770,7 @@ fn emit_bwd_diff_inner(
     match (lang, mode) {
         (DiffLang::Msl, AccumMode::LocalStruct) => {
             write!(out, "BwdGrad_{} bwd_{}(", tape.fn_name, tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
+            for p in tape.params {
                 write_ty(lang, out, p.ty)?;
                 write!(out, " {}, ", p.name)?;
             }
@@ -5421,7 +5779,7 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Msl, AccumMode::AtomicBuffer) => {
             write!(out, "void bwd_{}_atomic(", tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
+            for p in tape.params {
                 write_ty(lang, out, p.ty)?;
                 write!(out, " {}, ", p.name)?;
             }
@@ -5433,7 +5791,7 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::LocalStruct) => {
             write!(out, "fn bwd_{}(", tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
+            for p in tape.params {
                 write!(out, "{}: ", p.name)?;
                 write_ty(lang, out, p.ty)?;
                 out.write_str(", ")?;
@@ -5444,7 +5802,7 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
             write!(out, "fn bwd_{}_atomic(", tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
+            for p in tape.params {
                 write!(out, "{}: ", p.name)?;
                 write_ty(lang, out, p.ty)?;
                 out.write_str(", ")?;
@@ -5460,22 +5818,21 @@ fn emit_bwd_diff_inner(
 
     // 3. Hoist branch-local primal tape slots and nested branch predicates so they remain in scope
     //    during the reverse pass.
-    for slot_idx in 0..tape.slot_len {
-        let info = tape.slots[slot_idx];
-        if info.param_name.is_none() && info.hoisted {
+    for (slot_idx, &ty) in tape.slot_types.iter().take(tape.slot_count()).enumerate().skip(tape.params.len()) {
+        if tape.is_hoisted(slot_idx)? {
             write_indent(out, 1)?;
             match lang {
                 DiffLang::Msl => {
-                    write_ty(lang, out, info.ty)?;
+                    write_ty(lang, out, ty)?;
                     write!(out, " _t{slot_idx} = ")?;
                 }
                 DiffLang::Wgsl => {
                     write!(out, "var _t{slot_idx}: ")?;
-                    write_ty(lang, out, info.ty)?;
+                    write_ty(lang, out, ty)?;
                     out.write_str(" = ")?;
                 }
             }
-            write_zero_lit(lang, out, info.ty)?;
+            write_zero_lit(lang, out, ty)?;
             writeln!(out, ";")?;
         }
     }
@@ -5485,8 +5842,8 @@ fn emit_bwd_diff_inner(
     emit_tape_forward_block(lang, &tape, tape.root_block, 1, out)?;
 
     // 5. Declare adjoint variables (all differentiable params + active intermediate tape slots).
-    for p in &tape.params[..tape.param_len] {
-        if !p.diff {
+    for (slot, p) in tape.params.iter().enumerate() {
+        if !is_diff_ty(p.ty) {
             continue;
         }
         write_indent(out, 1)?;
@@ -5501,34 +5858,33 @@ fn emit_bwd_diff_inner(
                 out.write_str(" = ")?;
             }
         }
-        if p.slot == ret_slot {
+        if slot == usize::from(ret_slot) {
             out.write_str("d_out")?;
         } else {
             write_zero_lit(lang, out, p.ty)?;
         }
         writeln!(out, ";")?;
     }
-    for slot_idx in 0..tape.slot_len {
-        let info = tape.slots[slot_idx];
-        if info.param_name.is_some() || !active[slot_idx] || !is_diff_ty(info.ty) {
+    for (slot_idx, &ty) in tape.slot_types.iter().take(tape.slot_count()).enumerate().skip(tape.params.len()) {
+        if !*active.get(slot_idx).ok_or(DiffError::TapeOverflow)? || !is_diff_ty(ty) {
             continue;
         }
         write_indent(out, 1)?;
         match lang {
             DiffLang::Msl => {
-                write_ty(lang, out, info.ty)?;
+                write_ty(lang, out, ty)?;
                 write!(out, " d__t{slot_idx} = ")?;
             }
             DiffLang::Wgsl => {
                 write!(out, "var d__t{slot_idx}: ")?;
-                write_ty(lang, out, info.ty)?;
+                write_ty(lang, out, ty)?;
                 out.write_str(" = ")?;
             }
         }
-        if slot_idx as u16 == ret_slot {
+        if slot_idx == usize::from(ret_slot) {
             out.write_str("d_out")?;
         } else {
-            write_zero_lit(lang, out, info.ty)?;
+            write_zero_lit(lang, out, ty)?;
         }
         writeln!(out, ";")?;
     }
@@ -5552,8 +5908,8 @@ fn emit_bwd_diff_inner(
         (DiffLang::Msl, AccumMode::LocalStruct) => {
             write_indent(out, 1)?;
             writeln!(out, "BwdGrad_{} _grads;", tape.fn_name)?;
-            for p in &tape.params[..tape.param_len] {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     write_indent(out, 1)?;
                     writeln!(out, "_grads.d_{} = d_{};", p.name, p.name)?;
                 }
@@ -5565,8 +5921,8 @@ fn emit_bwd_diff_inner(
             write_indent(out, 1)?;
             write!(out, "return BwdGrad_{}(", tape.fn_name)?;
             let mut first = true;
-            for p in &tape.params[..tape.param_len] {
-                if p.diff {
+            for p in tape.params {
+                if is_diff_ty(p.ty) {
                     if !first {
                         out.write_str(", ")?;
                     }
@@ -5578,8 +5934,8 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Msl, AccumMode::AtomicBuffer) => {
             let mut offset = 0u32;
-            for p in &tape.params[..tape.param_len] {
-                if !p.diff {
+            for p in tape.params {
+                if !is_diff_ty(p.ty) {
                     continue;
                 }
                 match vec_len(p.ty) {
@@ -5609,8 +5965,8 @@ fn emit_bwd_diff_inner(
         }
         (DiffLang::Wgsl, AccumMode::AtomicBuffer) => {
             let mut offset = 0u32;
-            for p in &tape.params[..tape.param_len] {
-                if !p.diff {
+            for p in tape.params {
+                if !is_diff_ty(p.ty) {
                     continue;
                 }
                 match vec_len(p.ty) {
@@ -5654,7 +6010,7 @@ fn emit_hoisted_cond_decls(
     let mut cur = block.head;
     while cur != TAPE_NONE {
         if let TapeStmt::Branch { cond_id, cond_hoisted, then_block, else_block, .. } =
-            tape.stmts[cur as usize]
+            *tape.stmts.get(usize::from(cur)).ok_or(fmt::Error)?
         {
             if cond_hoisted {
                 write_indent(out, 1)?;
@@ -5666,7 +6022,7 @@ fn emit_hoisted_cond_decls(
             emit_hoisted_cond_decls(lang, tape, then_block, out)?;
             emit_hoisted_cond_decls(lang, tape, else_block, out)?;
         }
-        cur = tape.next[cur as usize];
+        cur = *tape.next.get(usize::from(cur)).ok_or(fmt::Error)?;
     }
     Ok(())
 }
@@ -5680,22 +6036,22 @@ fn emit_tape_forward_block(
 ) -> fmt::Result {
     let mut cur = block.head;
     while cur != TAPE_NONE {
-        match tape.stmts[cur as usize] {
+        match *tape.stmts.get(usize::from(cur)).ok_or(fmt::Error)? {
             TapeStmt::Bind { dst, expr } => {
-                let info = tape.slots[dst as usize];
+                let ty = *tape.slot_types.get(usize::from(dst)).ok_or(fmt::Error)?;
                 write_indent(out, depth)?;
-                if info.hoisted {
+                if tape.is_hoisted(usize::from(dst))? {
                     write!(out, "_t{dst} = ")?;
                 } else {
                     match lang {
                         DiffLang::Msl => {
                             out.write_str("const ")?;
-                            write_ty(lang, out, info.ty)?;
+                            write_ty(lang, out, ty)?;
                             write!(out, " _t{dst} = ")?;
                         }
                         DiffLang::Wgsl => {
                             write!(out, "let _t{dst}: ")?;
-                            write_ty(lang, out, info.ty)?;
+                            write_ty(lang, out, ty)?;
                             out.write_str(" = ")?;
                         }
                     }
@@ -5724,14 +6080,12 @@ fn emit_tape_forward_block(
                 tape.arena.emit_expr(lang, cond_expr, out)?;
                 writeln!(out, ";")?;
 
-                let p_start = phi_start as usize;
-                let p_end = p_start + phi_len as usize;
                 let has_else = else_block.head != TAPE_NONE || phi_len > 0;
 
                 write_indent(out, depth)?;
                 writeln!(out, "if (_c{cond_id}) {{")?;
                 emit_tape_forward_block(lang, tape, then_block, depth + 1, out)?;
-                for phi in &tape.phis[p_start..p_end] {
+                for phi in tape.phi_range(phi_start, phi_len).ok_or(fmt::Error)? {
                     write_indent(out, depth + 1)?;
                     write!(out, "_t{} = ", phi.phi_slot)?;
                     write_slot_primal_name(tape, phi.then_slot, out)?;
@@ -5741,7 +6095,7 @@ fn emit_tape_forward_block(
                 if has_else {
                     writeln!(out, "}} else {{")?;
                     emit_tape_forward_block(lang, tape, else_block, depth + 1, out)?;
-                    for phi in &tape.phis[p_start..p_end] {
+                    for phi in tape.phi_range(phi_start, phi_len).ok_or(fmt::Error)? {
                         write_indent(out, depth + 1)?;
                         write!(out, "_t{} = ", phi.phi_slot)?;
                         write_slot_primal_name(tape, phi.else_slot, out)?;
@@ -5752,12 +6106,11 @@ fn emit_tape_forward_block(
                 writeln!(out, "}}")?;
             }
         }
-        cur = tape.next[cur as usize];
+        cur = *tape.next.get(usize::from(cur)).ok_or(fmt::Error)?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_tape_backward_block<'a>(
     lang: DiffLang,
     tape: &PrimalTape<'a>,
@@ -5770,27 +6123,23 @@ fn emit_tape_backward_block<'a>(
 ) -> Result<(), DiffError> {
     let mut cur = block.tail;
     while cur != TAPE_NONE {
-        match tape.stmts[cur as usize] {
+        match *tape.stmts.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)? {
             TapeStmt::Bind { dst, expr } => {
-                if active[dst as usize] && is_diff_ty(tape.slots[dst as usize].ty) {
+                if *active.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)? && tape.differentiable_slot(dst) {
                     pullback_bind(tape, dst, expr, scratch, contribs)?;
-                    for entry in contribs.slice() {
-                        if let Some(full_id) = entry.full
-                            && !scratch.is_zero(full_id)
-                        {
+                    for entry in contribs.iter() {
+                        if let Some(full_id) = entry.full.filter(|&id| !scratch.is_zero(id)) {
                             write_indent(out, depth)?;
                             write_slot_adj_name(tape, entry.slot, out)?;
                             out.write_str(" += ")?;
                             scratch.emit_expr(lang, full_id, out)?;
                             writeln!(out, ";")?;
                         }
-                        for (c, opt_id) in entry.comps.iter().enumerate() {
-                            if let Some(cid) = *opt_id
-                                && !scratch.is_zero(cid)
-                            {
+                        for (c, opt_id) in (0u8..).zip(&entry.comps) {
+                            if let Some(cid) = (*opt_id).filter(|&id| !scratch.is_zero(id)) {
                                 write_indent(out, depth)?;
                                 write_slot_adj_name(tape, entry.slot, out)?;
-                                write!(out, ".{} += ", comp_name(c as u8))?;
+                                write!(out, ".{} += ", comp_name(c))?;
                                 scratch.emit_expr(lang, cid, out)?;
                                 writeln!(out, ";")?;
                             }
@@ -5806,15 +6155,13 @@ fn emit_tape_backward_block<'a>(
                 phi_len,
                 ..
             } => {
-                let p_start = phi_start as usize;
-                let p_end = p_start + phi_len as usize;
                 let has_else = else_block.head != TAPE_NONE || phi_len > 0;
 
                 write_indent(out, depth)?;
                 writeln!(out, "if (_c{cond_id}) {{")?;
-                for phi in tape.phis[p_start..p_end].iter().rev() {
-                    if active[phi.phi_slot as usize]
-                        && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)?.iter().rev() {
+                    if *active.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?
+                        && tape.differentiable_slot(phi.phi_slot)
                     {
                         write_indent(out, depth + 1)?;
                         write_slot_adj_name(tape, phi.then_slot, out)?;
@@ -5836,9 +6183,9 @@ fn emit_tape_backward_block<'a>(
                 write_indent(out, depth)?;
                 if has_else {
                     writeln!(out, "}} else {{")?;
-                    for phi in tape.phis[p_start..p_end].iter().rev() {
-                        if active[phi.phi_slot as usize]
-                            && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                    for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)?.iter().rev() {
+                        if *active.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?
+                            && tape.differentiable_slot(phi.phi_slot)
                         {
                             write_indent(out, depth + 1)?;
                             write_slot_adj_name(tape, phi.else_slot, out)?;
@@ -5862,7 +6209,7 @@ fn emit_tape_backward_block<'a>(
                 writeln!(out, "}}")?;
             }
         }
-        cur = tape.prev[cur as usize];
+        cur = *tape.prev.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)?;
     }
     Ok(())
 }
@@ -5883,24 +6230,26 @@ pub fn eval_bwd_diff_fn<'a>(
     if !eval_val_matches_ty(d_out, tape.ret_ty) {
         return Err(DiffError::NonDifferentiableReturn);
     }
-    let ret_slot = tape.ret_slot.ok_or(DiffError::NonDifferentiableReturn)?;
+    let ret_slot = tape.ret_slot;
 
     let mut slot_vals = [EvalVal::F32(0.0); MAX_TAPE_SLOTS];
     let mut adj_vals = [EvalVal::F32(0.0); MAX_TAPE_SLOTS];
-    for i in 0..tape.slot_len {
-        let z = EvalVal::zero_of(tape.slots[i].ty);
-        slot_vals[i] = z;
-        adj_vals[i] = z;
+    for ((slot, adj), &ty) in slot_vals.iter_mut().zip(adj_vals.iter_mut())
+        .zip(tape.slot_types.iter()).take(tape.slot_count())
+    {
+        let z = EvalVal::zero_of(ty);
+        *slot = z;
+        *adj = z;
     }
 
-    for p in &tape.params[..tape.param_len] {
+    for (slot, p) in tape.params.iter().enumerate() {
         let val = bindings
             .iter()
             .rev()
             .find(|(k, _)| *k == p.name)
             .map(|(_, v)| *v)
             .ok_or(DiffError::UnknownParam)?;
-        slot_vals[p.slot as usize] = val;
+        *slot_vals.get_mut(slot).ok_or(DiffError::TapeOverflow)? = val;
     }
 
     // 1. Forward pass: evaluate primal tape & record branch choices.
@@ -5909,8 +6258,8 @@ pub fn eval_bwd_diff_fn<'a>(
 
     // 2. Backward pass: seed return cotangent & walk tape in reverse with `Accum::accum`.
     let mut adj_active = [false; MAX_TAPE_SLOTS];
-    adj_vals[ret_slot as usize] = d_out;
-    adj_active[ret_slot as usize] = true;
+    *adj_vals.get_mut(usize::from(ret_slot)).ok_or(DiffError::TapeOverflow)? = d_out;
+    *adj_active.get_mut(usize::from(ret_slot)).ok_or(DiffError::TapeOverflow)? = true;
 
     let mut scratch = DiffArena::new();
     let mut contribs = PullbackContribs::new();
@@ -5927,9 +6276,9 @@ pub fn eval_bwd_diff_fn<'a>(
 
     // 3. Collect all differentiable parameter gradients into `BwdGrads`.
     let mut grads = BwdGrads::new();
-    for p in &tape.params[..tape.param_len] {
-        if p.diff {
-            grads.push(p.name, adj_vals[p.slot as usize])?;
+    for (slot, p) in tape.params.iter().enumerate() {
+        if is_diff_ty(p.ty) {
+            grads.push(p.name, *adj_vals.get(slot).ok_or(DiffError::TapeOverflow)?)?;
         }
     }
     Ok(grads)
@@ -5944,9 +6293,9 @@ fn eval_tape_forward_block(
     let empty_adj = [EvalVal::F32(0.0); 1];
     let mut cur = block.head;
     while cur != TAPE_NONE {
-        match tape.stmts[cur as usize] {
+        match *tape.stmts.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)? {
             TapeStmt::Bind { dst, expr } => {
-                slot_vals[dst as usize] =
+                *slot_vals.get_mut(usize::from(dst)).ok_or(DiffError::TapeOverflow)? =
                     tape.arena.eval_with_tape(expr, tape, slot_vals, &empty_adj)?;
             }
             TapeStmt::Branch {
@@ -5960,28 +6309,27 @@ fn eval_tape_forward_block(
             } => {
                 let c_val = tape.arena.eval_with_tape(cond_expr, tape, slot_vals, &empty_adj)?;
                 let taken = matches!(c_val, EvalVal::Bool(true));
-                cond_vals[cond_id as usize] = taken;
-                let p_start = phi_start as usize;
-                let p_end = p_start + phi_len as usize;
+                *cond_vals.get_mut(usize::from(cond_id)).ok_or(DiffError::TapeOverflow)? = taken;
                 if taken {
                     eval_tape_forward_block(tape, then_block, slot_vals, cond_vals)?;
-                    for phi in &tape.phis[p_start..p_end] {
-                        slot_vals[phi.phi_slot as usize] = slot_vals[phi.then_slot as usize];
+                    for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)? {
+                        *slot_vals.get_mut(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)? =
+                            *slot_vals.get(usize::from(phi.then_slot)).ok_or(DiffError::TapeOverflow)?;
                     }
                 } else {
                     eval_tape_forward_block(tape, else_block, slot_vals, cond_vals)?;
-                    for phi in &tape.phis[p_start..p_end] {
-                        slot_vals[phi.phi_slot as usize] = slot_vals[phi.else_slot as usize];
+                    for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)? {
+                        *slot_vals.get_mut(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)? =
+                            *slot_vals.get(usize::from(phi.else_slot)).ok_or(DiffError::TapeOverflow)?;
                     }
                 }
             }
         }
-        cur = tape.next[cur as usize];
+        cur = *tape.next.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_tape_backward_block<'a>(
     tape: &PrimalTape<'a>,
     block: TapeBlock,
@@ -5994,28 +6342,24 @@ fn eval_tape_backward_block<'a>(
 ) -> Result<(), DiffError> {
     let mut cur = block.tail;
     while cur != TAPE_NONE {
-        match tape.stmts[cur as usize] {
+        match *tape.stmts.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)? {
             TapeStmt::Bind { dst, expr } => {
-                if adj_active[dst as usize] && is_diff_ty(tape.slots[dst as usize].ty) {
+                if *adj_active.get(usize::from(dst)).ok_or(DiffError::TapeOverflow)? && tape.differentiable_slot(dst) {
                     pullback_bind(tape, dst, expr, scratch, contribs)?;
-                    for entry in contribs.slice() {
-                        if let Some(full_id) = entry.full
-                            && !scratch.is_zero(full_id)
-                        {
+                    for entry in contribs.iter() {
+                        if let Some(full_id) = entry.full.filter(|&id| !scratch.is_zero(id)) {
                             let delta = scratch.eval_with_tape(full_id, tape, slot_vals, adj_vals)?;
-                            accum_eval_val(&mut adj_vals[entry.slot as usize], delta)?;
-                            adj_active[entry.slot as usize] = true;
+                            accum_eval_val(adj_vals.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)?, delta)?;
+                            *adj_active.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)? = true;
                         }
-                        for (c, opt_id) in entry.comps.iter().enumerate() {
-                            if let Some(cid) = *opt_id
-                                && !scratch.is_zero(cid)
-                            {
+                        for (c, opt_id) in (0u8..).zip(&entry.comps) {
+                            if let Some(cid) = (*opt_id).filter(|&id| !scratch.is_zero(id)) {
                                 let delta = scratch
                                     .eval_with_tape(cid, tape, slot_vals, adj_vals)?
                                     .as_f32()
                                     .ok_or(DiffError::UnsupportedExpr("non-scalar comp delta"))?;
-                                accum_eval_comp(&mut adj_vals[entry.slot as usize], c as u8, delta)?;
-                                adj_active[entry.slot as usize] = true;
+                                accum_eval_comp(adj_vals.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)?, c, delta)?;
+                                *adj_active.get_mut(usize::from(entry.slot)).ok_or(DiffError::TapeOverflow)? = true;
                             }
                         }
                     }
@@ -6029,16 +6373,14 @@ fn eval_tape_backward_block<'a>(
                 phi_len,
                 ..
             } => {
-                let p_start = phi_start as usize;
-                let p_end = p_start + phi_len as usize;
-                if cond_vals[cond_id as usize] {
-                    for phi in tape.phis[p_start..p_end].iter().rev() {
-                        if adj_active[phi.phi_slot as usize]
-                            && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                if *cond_vals.get(usize::from(cond_id)).ok_or(DiffError::TapeOverflow)? {
+                    for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)?.iter().rev() {
+                        if *adj_active.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?
+                            && tape.differentiable_slot(phi.phi_slot)
                         {
-                            let v = adj_vals[phi.phi_slot as usize];
-                            accum_eval_val(&mut adj_vals[phi.then_slot as usize], v)?;
-                            adj_active[phi.then_slot as usize] = true;
+                            let v = *adj_vals.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?;
+                            accum_eval_val(adj_vals.get_mut(usize::from(phi.then_slot)).ok_or(DiffError::TapeOverflow)?, v)?;
+                            *adj_active.get_mut(usize::from(phi.then_slot)).ok_or(DiffError::TapeOverflow)? = true;
                         }
                     }
                     eval_tape_backward_block(
@@ -6046,13 +6388,13 @@ fn eval_tape_backward_block<'a>(
                         contribs,
                     )?;
                 } else {
-                    for phi in tape.phis[p_start..p_end].iter().rev() {
-                        if adj_active[phi.phi_slot as usize]
-                            && is_diff_ty(tape.slots[phi.phi_slot as usize].ty)
+                    for phi in tape.phi_range(phi_start, phi_len).ok_or(DiffError::TapeOverflow)?.iter().rev() {
+                        if *adj_active.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?
+                            && tape.differentiable_slot(phi.phi_slot)
                         {
-                            let v = adj_vals[phi.phi_slot as usize];
-                            accum_eval_val(&mut adj_vals[phi.else_slot as usize], v)?;
-                            adj_active[phi.else_slot as usize] = true;
+                            let v = *adj_vals.get(usize::from(phi.phi_slot)).ok_or(DiffError::TapeOverflow)?;
+                            accum_eval_val(adj_vals.get_mut(usize::from(phi.else_slot)).ok_or(DiffError::TapeOverflow)?, v)?;
+                            *adj_active.get_mut(usize::from(phi.else_slot)).ok_or(DiffError::TapeOverflow)? = true;
                         }
                     }
                     eval_tape_backward_block(
@@ -6062,7 +6404,7 @@ fn eval_tape_backward_block<'a>(
                 }
             }
         }
-        cur = tape.prev[cur as usize];
+        cur = *tape.prev.get(usize::from(cur)).ok_or(DiffError::TapeOverflow)?;
     }
     Ok(())
 }
@@ -6071,11 +6413,99 @@ fn eval_tape_backward_block<'a>(
 // Unit Tests
 // ============================================================================
 
+#[test]
+fn empty_loop_nests_consume_gradient_work_budget() {
+    fn repeat<'a>(var: &'a str, body: &'a [IrStmt<'a>]) -> IrStmt<'a> {
+        IrStmt::ForRange {
+            var,
+            start: IrExpr::LitU32(0),
+            end: IrExpr::LitU32(32),
+            body,
+        }
+    }
+    let inner = [repeat("k", &[])];
+    let middle = [repeat("j", &inner)];
+    let body = [repeat("i", &middle), IrStmt::Return(Some(IrExpr::Var("x")))];
+    let f = IrFn {
+        name: "empty_loops",
+        params: &[crate::emit::IrFnParam { name: "x", ty: IrTy::F32 }],
+        ret: IrTy::F32,
+        body: &body,
+    };
+    assert!(matches!(PrimalTape::record(&f), Err(DiffError::TapeOverflow)));
+    assert_eq!(
+        eval_symbolic_grad_fn(&f, "x", &[("x", EvalVal::F32(1.0))]),
+        Err(DiffError::UnsupportedExpr("loop iteration limit")),
+    );
+}
+
+#[test]
+fn primal_bitcasts_preserve_nan_payloads_and_signed_zero() -> Result<(), DiffError> {
+    for bits in [0xffc0_1234u32, 0x8000_0000, 0x7f80_0000] {
+        let input = [IrExpr::LitU32(bits)];
+        let float = [IrExpr::Call("asfloat", &input)];
+        let mut arena = DiffArena::new();
+        let env = TypeEnv::new();
+        let value = arena.lower_expr(&float[0], &env)?;
+        assert_eq!(arena.ty(value), Ok(IrTy::F32));
+        let unsigned = arena.lower_expr(&IrExpr::Call("asuint", &float), &env)?;
+        let signed = arena.lower_expr(&IrExpr::Call("asint", &float), &env)?;
+        assert_eq!(arena.ty(unsigned), Ok(IrTy::U32));
+        assert_eq!(arena.ty(signed), Ok(IrTy::I32));
+        assert_eq!(arena.eval(unsigned, &[]), Ok(EvalVal::U32(bits)));
+        assert_eq!(arena.eval(signed, &[]), Ok(EvalVal::I32(i32::from_ne_bytes(bits.to_ne_bytes()))));
+        for (lang, prefix) in [
+            (DiffLang::Msl, "as_type<uint>(as_type<float>("),
+            (DiffLang::Wgsl, "bitcast<u32>(bitcast<f32>("),
+        ] {
+            let mut out = StackWriter::<64>::new();
+            arena.emit_expr(lang, unsigned, &mut out)?;
+            assert!(out.as_str().starts_with(prefix));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_primal_numeric_edges() -> Result<(), DiffError> {
+    use EvalVal::{F32, I32, U32};
+    let mut arena = DiffArena::new();
+    let zero = arena.lit_i32(0)?;
+    let div = arena.binary(IrBinOp::Div, zero, zero)?;
+    assert!(arena.eval(div, &[]).is_err());
+    let rhs = arena.binary(IrBinOp::Eq, div, zero)?;
+    for (op, skip) in [(IrBinOp::And, false), (IrBinOp::Or, true)] {
+        let lhs = arena.lit_bool(skip)?;
+        let guarded = arena.binary(op, lhs, rhs)?;
+        assert_eq!(arena.eval(guarded, &[]), Ok(EvalVal::Bool(skip)));
+        let equal = arena.binary(IrBinOp::Eq, guarded, lhs)?;
+        let unequal = arena.binary(IrBinOp::Ne, guarded, lhs)?;
+        assert_eq!(arena.eval(equal, &[]), Ok(EvalVal::Bool(true)));
+        assert_eq!(arena.eval(unequal, &[]), Ok(EvalVal::Bool(false)));
+        let other = arena.lit_bool(!skip)?;
+        let required = arena.binary(op, other, rhs)?;
+        assert!(arena.eval(required, &[]).is_err());
+    }
+    assert_eq!(eval_binary(IrBinOp::Div, I32(i32::MIN), I32(-1))?, I32(i32::MIN));
+    assert_eq!(eval_binary(IrBinOp::Shr, I32(-2), U32(33))?, I32(-1));
+    assert_eq!(eval_binary(IrBinOp::Shl, U32(1), U32(32))?, U32(1));
+    assert_eq!(eval_call("fma", &[F32(f32::MAX), F32(2.0), F32(-f32::MAX)])?, F32(f32::MAX));
+    assert!(eval_construct(IrTy::Vec3, &[F32(1.0), F32(2.0)]).is_err());
+    Ok(())
+}
+
 #[cfg(test)]
-#[allow(dead_code)]
 mod tests {
-    use super::*;
-    use crate::prelude::*;
+    use super::{
+        DiffArena, DiffError, DiffSeeds, EvalVal, TypeEnv, emit_msl_diff_helper,
+        emit_msl_symbolic_grad, emit_msl_symbolic_jvp, emit_wgsl_symbolic_grad,
+        eval_symbolic_grad_fn,
+    };
+    use crate::emit::{IrBinOp, IrExpr, IrTy, StackWriter};
+    use crate::math;
+    use crate::prelude::{
+        Vec2, Vec3, cos, dot, exp, length, normalize, pow, reflect, sin, sqrt, vec2, vec3,
+    };
 
     #[gpu::helper]
     fn poly_trig(x: f32) -> f32 {
@@ -6146,12 +6576,11 @@ mod tests {
         length(p) - r
     }
 
-    #[allow(unused_assignments)]
     #[gpu::helper]
     fn piecewise_branch(x: f32) -> f32 {
-        let mut y: f32 = 0.0;
+        let mut y: f32 = 1.0;
         if x > 0.0 {
-            y = x * x + 1.0;
+            y = x * x + y;
         } else {
             y = sin(x) - 2.0 * x;
         }
@@ -6166,9 +6595,9 @@ mod tests {
     }
 
     #[test]
-    fn poly_trig_msl_wgsl_emission_and_cpu_oracle() {
+    fn poly_trig_msl_wgsl_emission_and_cpu_oracle() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&poly_trig::IR, "x", &mut msl).expect("MSL poly_trig grad");
+        emit_msl_symbolic_grad(&poly_trig::IR, "x", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(msl_s.contains("float d_poly_trig_d_x(float x)"), "bad MSL signature:\n{msl_s}");
         assert!(msl_s.contains("cos("), "missing cos in derivative:\n{msl_s}");
@@ -6178,7 +6607,7 @@ mod tests {
         assert!(!msl_s.contains("+ 0.0f"), "dead + 0.0f left in MSL:\n{msl_s}");
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_wgsl_symbolic_grad(&poly_trig::IR, "x", &mut wgsl).expect("WGSL poly_trig grad");
+        emit_wgsl_symbolic_grad(&poly_trig::IR, "x", &mut wgsl)?;
         let wgsl_s = wgsl.as_str();
         assert!(
             wgsl_s.contains("fn d_poly_trig_d_x(x: f32) -> f32"),
@@ -6187,22 +6616,21 @@ mod tests {
 
         let h = 1e-3_f32;
         for &x in &[-1.25_f32, -0.3, 0.0, 0.75, 1.9] {
-            let sym = eval_symbolic_grad_fn(&poly_trig::IR, "x", &[("x", EvalVal::F32(x))])
-                .expect("eval poly_trig grad")
+            let sym = eval_symbolic_grad_fn(&poly_trig::IR, "x", &[("x", EvalVal::F32(x))])?
                 .as_f32()
-                .unwrap();
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let exact = 3.0 * x * x + 2.0 * cos(2.0 * x) + sin(x);
             let fd = (poly_trig(x + h) - poly_trig(x - h)) / (2.0 * h);
             assert!((sym - exact).abs() < 1e-5, "at x={x}: sym={sym} exact={exact}");
             assert!((sym - fd).abs() < 1e-3, "at x={x}: sym={sym} fd={fd}");
         }
+        Ok(())
     }
 
     #[test]
-    fn fresnel_schlick_symbolic_grad_and_jvp_match_fd() {
+    fn fresnel_schlick_symbolic_grad_and_jvp_match_fd() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_diff_helper(&fresnel_schlick::IR, "cos_t", Some("d_fresnel_d_cos_t"), &mut msl)
-            .expect("MSL fresnel grad");
+        emit_msl_diff_helper(&fresnel_schlick::IR, "cos_t", Some("d_fresnel_d_cos_t"), &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 d_fresnel_d_cos_t(float cos_t, float3 f0)"),
@@ -6212,7 +6640,7 @@ mod tests {
         assert!(!msl_s.contains("+ 0.0f"), "unfolded zero add:\n{msl_s}");
 
         let mut jvp = StackWriter::<4096>::new();
-        emit_msl_symbolic_jvp(&fresnel_schlick::IR, &mut jvp).expect("MSL fresnel JVP");
+        emit_msl_symbolic_jvp(&fresnel_schlick::IR, &mut jvp)?;
         assert!(
             jvp.as_str()
                 .contains("float3 jvp_fresnel_schlick(float cos_t, float3 f0, float d_cos_t, float3 d_f0)"),
@@ -6227,20 +6655,20 @@ mod tests {
                 &fresnel_schlick::IR,
                 "cos_t",
                 &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
-            )
-            .expect("eval fresnel grad")
+            )?
             .as_vec3()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
             let fd = (fresnel_schlick(cos_t + h, f0) - fresnel_schlick(cos_t - h, f0)) / (2.0 * h);
             let err = vec3_err(sym, fd);
             assert!(err < 1e-3, "Fresnel mismatch at cos_t={cos_t}: sym={sym:?} fd={fd:?}");
         }
+        Ok(())
     }
 
     #[test]
-    fn beer_lambert_scalar_and_component_grad_match_fd() {
+    fn beer_lambert_scalar_and_component_grad_match_fd() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&beer_lambert::IR, "dist", &mut msl).expect("MSL beer_lambert grad");
+        emit_msl_symbolic_grad(&beer_lambert::IR, "dist", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 d_beer_lambert_d_dist(float3 tint, float dist)"),
@@ -6252,8 +6680,7 @@ mod tests {
         );
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_wgsl_symbolic_grad(&beer_lambert::IR, "dist", &mut wgsl)
-            .expect("WGSL beer_lambert grad");
+        emit_wgsl_symbolic_grad(&beer_lambert::IR, "dist", &mut wgsl)?;
         assert!(wgsl.as_str().contains("fn d_beer_lambert_d_dist(tint: vec3<f32>, dist: f32) -> vec3<f32>"));
 
         let tint = vec3(0.25, 0.72, 0.90);
@@ -6264,10 +6691,9 @@ mod tests {
             &beer_lambert::IR,
             "dist",
             &[("tint", EvalVal::Vec3(tint)), ("dist", EvalVal::F32(dist))],
-        )
-        .expect("eval beer_lambert d/ddist")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_d = (beer_lambert(tint, dist + h) - beer_lambert(tint, dist - h)) / (2.0 * h);
         assert!(vec3_err(sym_d, fd_d) < 1e-4, "Beer-Lambert d/ddist: {sym_d:?} vs {fd_d:?}");
 
@@ -6276,25 +6702,24 @@ mod tests {
             &beer_lambert::IR,
             "tint.x",
             &[("tint", EvalVal::Vec3(tint)), ("dist", EvalVal::F32(dist))],
-        )
-        .expect("eval beer_lambert d/dtint.x")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_tx = (beer_lambert(vec3(tint.x + h, tint.y, tint.z), dist)
             - beer_lambert(vec3(tint.x - h, tint.y, tint.z), dist))
             / (2.0 * h);
         assert!(vec3_err(sym_tx, fd_tx) < 1e-4, "Beer-Lambert d/dtint.x: {sym_tx:?} vs {fd_tx:?}");
         assert_eq!(sym_tx.y, 0.0);
         assert_eq!(sym_tx.z, 0.0);
+        Ok(())
     }
 
     #[test]
-    fn ggx_spec_emits_clean_msl_and_ndf_geom_grad_matches_fd() {
+    fn ggx_spec_emits_clean_msl_and_ndf_geom_grad_matches_fd() -> Result<(), DiffError> {
         // `ggx_spec` calls `fresnel_schlick(vdh, f0)` whose arguments don't depend on `rough`,
         // so symbolic differentiation w.r.t. `rough` eliminates `d_h`, `d_ndh`, `d_f` cleanly!
         let mut msl = StackWriter::<8192>::new();
-        emit_msl_diff_helper(&ggx_spec::IR, "rough", Some("d_ggx_d_rough"), &mut msl)
-            .expect("MSL ggx_spec grad");
+        emit_msl_diff_helper(&ggx_spec::IR, "rough", Some("d_ggx_d_rough"), &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 d_ggx_d_rough(float3 n, float3 v, float3 l, float rough, float3 f0)"),
@@ -6308,6 +6733,7 @@ mod tests {
         let l = normalize(vec3(-0.25, 0.90, 0.35));
         let rough = 0.32_f32;
         let h = 1e-3_f32;
+        assert!(ggx_spec(n, v, l, rough, Vec3::splat(0.04)).x > 0.0);
 
         let sym = eval_symbolic_grad_fn(
             &ggx_ndf_geom::IR,
@@ -6318,19 +6744,19 @@ mod tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .expect("eval ggx_ndf_geom grad")
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd = (ggx_ndf_geom(n, v, l, rough + h) - ggx_ndf_geom(n, v, l, rough - h)) / (2.0 * h);
         assert!((sym - fd).abs() < 2e-3, "GGX d/drough mismatch: sym={sym} fd={fd}");
+        Ok(())
     }
 
     #[test]
-    fn sdf_vec3_analytic_surface_normals_match_fd_and_eikonal() {
+    fn sdf_vec3_analytic_surface_normals_match_fd_and_eikonal() -> Result<(), DiffError> {
         // 1. Torus SDF analytic gradient `grad_torus_sdf_p(float3 p, float2 t) -> float3`.
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&torus_sdf::IR, "p", &mut msl).expect("MSL torus grad");
+        emit_msl_symbolic_grad(&torus_sdf::IR, "p", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 grad_torus_sdf_p(float3 p, float2 t)"),
@@ -6340,7 +6766,7 @@ mod tests {
         assert!(!msl_s.contains("dy_q_x"), "dead dy_q_x emitted:\n{msl_s}");
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_wgsl_symbolic_grad(&torus_sdf::IR, "p", &mut wgsl).expect("WGSL torus grad");
+        emit_wgsl_symbolic_grad(&torus_sdf::IR, "p", &mut wgsl)?;
         assert!(wgsl.as_str().contains("fn grad_torus_sdf_p(p: vec3<f32>, t: vec2<f32>) -> vec3<f32>"));
 
         let t = vec2(1.5, 0.45);
@@ -6350,10 +6776,9 @@ mod tests {
             &torus_sdf::IR,
             "p",
             &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
-        )
-        .expect("eval torus grad")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_p = vec3(
             (torus_sdf(vec3(p.x + h, p.y, p.z), t) - torus_sdf(vec3(p.x - h, p.y, p.z), t))
                 / (2.0 * h),
@@ -6368,64 +6793,65 @@ mod tests {
 
         // 2. Sphere SDF: `grad_sphere_sdf_p(p, r) == normalize(p)`.
         let sp = vec3(0.6, -1.2, 0.9);
+        assert!(sphere_sdf(sp, 1.0) > 0.0);
         let grad_sp = eval_symbolic_grad_fn(
             &sphere_sdf::IR,
             "p",
             &[("p", EvalVal::Vec3(sp)), ("r", EvalVal::F32(1.0))],
-        )
-        .expect("eval sphere grad")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(grad_sp, normalize(sp)) < 1e-5);
+        Ok(())
     }
 
     #[test]
-    fn mutable_and_if_else_branching_symbolic_grad_matches_fd() {
+    fn mutable_and_if_else_branching_symbolic_grad_matches_fd() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&piecewise_branch::IR, "x", &mut msl).expect("MSL piecewise grad");
+        emit_msl_symbolic_grad(&piecewise_branch::IR, "x", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(msl_s.contains("float d_y = 0.0f;"), "missing mutable d_y:\n{msl_s}");
         assert!(msl_s.contains("if ((x > 0.0f))"), "missing if branch:\n{msl_s}");
 
         let h = 1e-3_f32;
         for &x in &[-1.3_f32, -0.4, 0.65, 1.8] {
-            let sym = eval_symbolic_grad_fn(&piecewise_branch::IR, "x", &[("x", EvalVal::F32(x))])
-                .expect("eval piecewise grad")
+            let sym = eval_symbolic_grad_fn(&piecewise_branch::IR, "x", &[("x", EvalVal::F32(x))])?
                 .as_f32()
-                .unwrap();
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fd = (piecewise_branch(x + h) - piecewise_branch(x - h)) / (2.0 * h);
             assert!((sym - fd).abs() < 2e-3, "piecewise mismatch at x={x}: sym={sym} fd={fd}");
         }
+        Ok(())
     }
 
     #[test]
-    fn diff_arena_algebraic_simplification_and_builtins() {
+    fn diff_arena_algebraic_simplification_and_builtins() -> Result<(), DiffError> {
         let mut arena = DiffArena::new();
-        let x = arena.var("x", IrTy::F32).unwrap();
-        let z = arena.lit_f32(0.0).unwrap();
-        let o = arena.lit_f32(1.0).unwrap();
+        let x = arena.var("x", IrTy::F32)?;
+        let z = arena.lit_f32(0.0)?;
+        let o = arena.lit_f32(1.0)?;
 
-        let z_mul_x = arena.mul(z, x).unwrap();
+        let z_mul_x = arena.mul(z, x)?;
         assert!(arena.is_zero(z_mul_x));
-        let o_mul_x = arena.mul(o, x).unwrap();
+        let o_mul_x = arena.mul(o, x)?;
         assert_eq!(o_mul_x, x);
-        let x_add_z = arena.add(x, z).unwrap();
+        let x_add_z = arena.add(x, z)?;
         assert_eq!(x_add_z, x);
-        let x_sub_x = arena.sub(x, x).unwrap();
+        let x_sub_x = arena.sub(x, x)?;
         assert!(arena.is_zero(x_sub_x));
         assert!(arena.simplifications() >= 4);
 
         // Verify `pow`, `sqrt`, `abs`, `mix`, `normalize`, `reflect` via `differentiate_expr`.
         let mut env = TypeEnv::new();
-        env.insert("x", IrTy::F32).unwrap();
-        env.insert("v", IrTy::Vec3).unwrap();
-        env.insert("n", IrTy::Vec3).unwrap();
+        env.insert("x", IrTy::F32)?;
+        env.insert("v", IrTy::Vec3)?;
+        env.insert("n", IrTy::Vec3)?;
 
-        let dx = arena.lit_f32(1.0).unwrap();
-        let dv = arena.unit_basis(IrTy::Vec3, 0).unwrap();
+        let dx = arena.lit_f32(1.0)?;
+        let dv = arena.unit_basis(IrTy::Vec3, 0)?;
         let mut seeds = DiffSeeds::new();
-        seeds.insert("x", dx).unwrap();
-        seeds.insert("v", dv).unwrap();
+        seeds.insert("x", dx)?;
+        seeds.insert("v", dv)?;
 
         // `d/dx sqrt(pow(x, 3.0) + 1.0)`
         let ex_x = IrExpr::Var("x");
@@ -6437,9 +6863,11 @@ mod tests {
         let sqrt_args = [ex_sum];
         let ex_sqrt = IrExpr::Call("sqrt", &sqrt_args);
 
-        let (_, d_sqrt) = arena.differentiate_expr(&ex_sqrt, &env, &seeds).unwrap();
+        let (_, d_sqrt) = arena.differentiate_expr(&ex_sqrt, &env, &seeds)?;
         let xv = 1.7_f32;
-        let sym_val = arena.eval(d_sqrt, &[("x", EvalVal::F32(xv))]).unwrap().as_f32().unwrap();
+        let sym_val = arena.eval(d_sqrt, &[("x", EvalVal::F32(xv))])?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let exact = (3.0 * xv * xv) / (2.0 * sqrt(pow(xv, 3.0) + 1.0));
         assert!((sym_val - exact).abs() < 1e-5, "sym={sym_val} exact={exact}");
 
@@ -6450,27 +6878,35 @@ mod tests {
         let ex_nn = IrExpr::Call("normalize", &norm_args);
         let refl_args = [ex_v, ex_nn];
         let ex_refl = IrExpr::Call("reflect", &refl_args);
-        let (_, d_refl) = arena.differentiate_expr(&ex_refl, &env, &seeds).unwrap();
+        let (_, d_refl) = arena.differentiate_expr(&ex_refl, &env, &seeds)?;
         let vv = vec3(0.4, -0.7, 0.5);
         let nv = vec3(0.2, 0.9, -0.3);
         let sym_r = arena
-            .eval(d_refl, &[("v", EvalVal::Vec3(vv)), ("n", EvalVal::Vec3(nv))])
-            .unwrap()
+            .eval(d_refl, &[("v", EvalVal::Vec3(vv)), ("n", EvalVal::Vec3(nv))])?
             .as_vec3()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let h = 1e-3_f32;
         let fd_r = (reflect(vec3(vv.x + h, vv.y, vv.z), normalize(nv))
             - reflect(vec3(vv.x - h, vv.y, vv.z), normalize(nv)))
             / (2.0 * h);
         assert!(vec3_err(sym_r, fd_r) < 1e-3, "reflect deriv: {sym_r:?} vs {fd_r:?}");
+        Ok(())
     }
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 mod bwd_tests {
-    use super::*;
-    use crate::prelude::*;
+    use super::{
+        Accum, AccumMode, DiffError, EvalVal, emit_msl_bwd_diff, emit_msl_bwd_diff_with,
+        emit_wgsl_bwd_diff, emit_wgsl_bwd_diff_with, eval_bwd_diff_fn, eval_symbolic_grad_fn,
+    };
+    use crate::emit::StackWriter;
+    use crate::math;
+    use crate::prelude::{
+        Vec2, Vec3, Vec4, abs, cos, cross, distance, dot, exp, exp2, fma, fract, length, ln,
+        log2, mix, normalize, pow, reflect, rsqrt, saturate, select, sin, smoothstep, sqrt,
+        step, tan, to_f32, vec2, vec3, vec4,
+    };
 
     #[gpu::helper]
     fn fresnel_schlick_bwd(cos_t: f32, f0: Vec3) -> Vec3 {
@@ -6503,12 +6939,11 @@ mod bwd_tests {
         length(q) - t.y
     }
 
-    #[allow(unused_assignments)]
     #[gpu::helper]
     fn piecewise_branch_bwd(x: f32) -> f32 {
-        let mut y: f32 = 0.0;
+        let mut y: f32 = 1.0;
         if x > 0.0 {
-            y = x * x + 1.0;
+            y = x * x + y;
         } else {
             y = sin(x) - 2.0 * x;
         }
@@ -6639,7 +7074,7 @@ mod bwd_tests {
     }
 
     #[test]
-    fn bwd_fresnel_and_ggx_match_forward_and_fd() {
+    fn bwd_fresnel_and_ggx_match_forward_and_fd() -> Result<(), DiffError> {
         // 1. Fresnel Schlick: vector output with arbitrary upstream cotangent `d_out`.
         let cos_t = 0.42_f32;
         let f0 = vec3(0.04, 0.24, 0.86);
@@ -6648,21 +7083,27 @@ mod bwd_tests {
             &fresnel_schlick_bwd::IR,
             &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
             EvalVal::Vec3(d_out),
-        )
-        .expect("bwd fresnel_schlick");
+        )?;
         assert_eq!(grads.len(), 2);
 
-        let bwd_cos = grads.get("cos_t").unwrap().as_f32().unwrap();
-        let bwd_f0 = grads.get("f0").unwrap().as_vec3().unwrap();
+        let bwd_cos = grads
+            .get("cos_t")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+        let bwd_f0 = grads
+            .get("f0")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
 
         let fwd_cos = eval_symbolic_grad_fn(
             &fresnel_schlick_bwd::IR,
             "cos_t",
             &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let expected_cos = dot(d_out, fwd_cos);
         assert!(
             (bwd_cos - expected_cos).abs() < 1e-5,
@@ -6712,8 +7153,7 @@ mod bwd_tests {
                 ("rough", EvalVal::F32(rough)),
             ],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd ggx_ndf_geom");
+        )?;
         assert_eq!(ggx_grads.len(), 4);
 
         let mut acc_rough = 0.0_f32;
@@ -6727,16 +7167,19 @@ mod bwd_tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .unwrap()
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         assert!(
             (acc_rough - fwd_rough).abs() < 1e-4,
             "GGX rough bwd={acc_rough} vs fwd={fwd_rough}"
         );
 
-        let bwd_v = ggx_grads.get("v").unwrap().as_vec3().unwrap();
+        let bwd_v = ggx_grads
+            .get("v")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fwd_v = eval_symbolic_grad_fn(
             &ggx_ndf_geom_bwd::IR,
             "v",
@@ -6746,13 +7189,16 @@ mod bwd_tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(bwd_v, fwd_v) < 1e-4, "GGX v bwd={bwd_v:?} vs fwd={fwd_v:?}");
 
-        let bwd_n = ggx_grads.get("n").unwrap().as_vec3().unwrap();
+        let bwd_n = ggx_grads
+            .get("n")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fwd_n = eval_symbolic_grad_fn(
             &ggx_ndf_geom_bwd::IR,
             "n",
@@ -6762,10 +7208,9 @@ mod bwd_tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(bwd_n, fwd_n) < 1e-4, "GGX n bwd={bwd_n:?} vs fwd={fwd_n:?}");
         let fd_n = vec3(
             (ggx_ndf_geom_bwd(vec3(n.x + h, n.y, n.z), v, l, rough)
@@ -6780,10 +7225,11 @@ mod bwd_tests {
         );
         let rel_err = vec3_err(bwd_n, fd_n) / bwd_n.y.abs().max(1.0);
         assert!(rel_err < 1e-2, "GGX n bwd={bwd_n:?} vs FD={fd_n:?} (rel={rel_err})");
+        Ok(())
     }
 
     #[test]
-    fn bwd_sdf_and_all_expr_ops_match_forward_and_fd() {
+    fn bwd_sdf_and_all_expr_ops_match_forward_and_fd() -> Result<(), DiffError> {
         // Torus SDF: both `d_p` (Vec3 surface normal) and `d_t` (Vec2 radii sensitivities).
         let p = vec3(1.2, 0.35, 0.9);
         let t = vec2(1.5, 0.45);
@@ -6791,18 +7237,24 @@ mod bwd_tests {
             &torus_sdf_bwd::IR,
             &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd torus_sdf");
-        let dp = sdf_grads.get("p").unwrap().as_vec3().unwrap();
-        let dt = sdf_grads.get("t").unwrap().as_vec2().unwrap();
+        )?;
+        let dp = sdf_grads
+            .get("p")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
+        let dt = sdf_grads
+            .get("t")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec2()
+            .ok_or(DiffError::UnsupportedExpr("expected vec2 gradient"))?;
         let fwd_dp = eval_symbolic_grad_fn(
             &torus_sdf_bwd::IR,
             "p",
             &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(dp, fwd_dp) < 1e-5, "torus dp bwd={dp:?} vs fwd={fwd_dp:?}");
         assert!((length(dp) - 1.0).abs() < 1e-4, "Eikonal violated: {}", length(dp));
 
@@ -6830,18 +7282,29 @@ mod bwd_tests {
                 ("t", EvalVal::F32(u)),
             ],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd ops_kitchen_sink");
+        )?;
 
-        let bwd_x = ks.get("x").unwrap().as_f32().unwrap();
+        let bwd_x = ks
+            .get("x")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd_x = (ops_kitchen_sink(a, b, x + h, u) - ops_kitchen_sink(a, b, x - h, u)) / (2.0 * h);
         assert!((bwd_x - fd_x).abs() < 5e-3, "kitchen_sink x: bwd={bwd_x} fd={fd_x}");
 
-        let bwd_t = ks.get("t").unwrap().as_f32().unwrap();
+        let bwd_t = ks
+            .get("t")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd_t = (ops_kitchen_sink(a, b, x, u + h) - ops_kitchen_sink(a, b, x, u - h)) / (2.0 * h);
         assert!((bwd_t - fd_t).abs() < 5e-3, "kitchen_sink t: bwd={bwd_t} fd={fd_t}");
 
-        let bwd_a = ks.get("a").unwrap().as_vec3().unwrap();
+        let bwd_a = ks
+            .get("a")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_a = vec3(
             (ops_kitchen_sink(vec3(a.x + h, a.y, a.z), b, x, u)
                 - ops_kitchen_sink(vec3(a.x - h, a.y, a.z), b, x, u))
@@ -6855,7 +7318,11 @@ mod bwd_tests {
         );
         assert!(vec3_err(bwd_a, fd_a) < 5e-3, "kitchen_sink a: bwd={bwd_a:?} fd={fd_a:?}");
 
-        let bwd_b = ks.get("b").unwrap().as_vec3().unwrap();
+        let bwd_b = ks
+            .get("b")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_b = vec3(
             (ops_kitchen_sink(a, vec3(b.x + h, b.y, b.z), x, u)
                 - ops_kitchen_sink(a, vec3(b.x - h, b.y, b.z), x, u))
@@ -6868,10 +7335,11 @@ mod bwd_tests {
                 / (2.0 * h),
         );
         assert!(vec3_err(bwd_b, fd_b) < 5e-3, "kitchen_sink b: bwd={bwd_b:?} fd={fd_b:?}");
+        Ok(())
     }
 
     #[test]
-    fn bwd_if_branches_ssa_overwrites_bounded_loop_and_fanout_match_forward_and_fd() {
+    fn bwd_if_branches_ssa_overwrites_bounded_loop_and_fanout_match_forward_and_fd() -> Result<(), DiffError> {
         let h = 1e-3_f32;
 
         // 1. If/else branching + post-branch self-referential overwrite.
@@ -6880,20 +7348,18 @@ mod bwd_tests {
                 &piecewise_branch_bwd::IR,
                 &[("x", EvalVal::F32(x))],
                 EvalVal::F32(1.0),
-            )
-            .expect("bwd piecewise_branch")
+            )?
             .get("x")
-            .unwrap()
+            .ok_or(DiffError::UnknownParam)?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fwd = eval_symbolic_grad_fn(
                 &piecewise_branch_bwd::IR,
                 "x",
                 &[("x", EvalVal::F32(x))],
-            )
-            .unwrap()
+            )?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fd = (piecewise_branch_bwd(x + h) - piecewise_branch_bwd(x - h)) / (2.0 * h);
             assert!((bwd - fwd).abs() < 1e-5, "branch x={x}: bwd={bwd} fwd={fwd}");
             assert!((bwd - fd).abs() < 2e-3, "branch x={x}: bwd={bwd} fd={fd}");
@@ -6905,10 +7371,17 @@ mod bwd_tests {
                 &ssa_overwrite_chain::IR,
                 &[("x", EvalVal::F32(x)), ("y", EvalVal::F32(y))],
                 EvalVal::F32(1.0),
-            )
-            .expect("bwd ssa_overwrite_chain");
-            let bx = g.get("x").unwrap().as_f32().unwrap();
-            let by = g.get("y").unwrap().as_f32().unwrap();
+            )?;
+            let bx = g
+                .get("x")
+                .ok_or(DiffError::UnknownParam)?
+                .as_f32()
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+            let by = g
+                .get("y")
+                .ok_or(DiffError::UnknownParam)?
+                .as_f32()
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fx = (ssa_overwrite_chain(x + h, y) - ssa_overwrite_chain(x - h, y)) / (2.0 * h);
             let fy = (ssa_overwrite_chain(x, y + h) - ssa_overwrite_chain(x, y - h)) / (2.0 * h);
             assert!((bx - fx).abs() < 5e-3, "ssa_chain dx at ({x},{y}): {bx} vs {fx}");
@@ -6921,26 +7394,31 @@ mod bwd_tests {
             &bounded_horner_loop::IR,
             &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd bounded_horner_loop");
-        let bwd_lx = loop_g.get("x").unwrap().as_f32().unwrap();
-        let bwd_lc = loop_g.get("c").unwrap().as_f32().unwrap();
+        )?;
+        let bwd_lx = loop_g
+            .get("x")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+        let bwd_lc = loop_g
+            .get("c")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_lx = eval_symbolic_grad_fn(
             &bounded_horner_loop::IR,
             "x",
             &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
-        )
-        .unwrap()
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_lc = eval_symbolic_grad_fn(
             &bounded_horner_loop::IR,
             "c",
             &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
-        )
-        .unwrap()
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd_lx = (bounded_horner_loop(x + h, c) - bounded_horner_loop(x - h, c)) / (2.0 * h);
         let fd_lc = (bounded_horner_loop(x, c + h) - bounded_horner_loop(x, c - h)) / (2.0 * h);
         assert!((bwd_lx - fwd_lx).abs() < 1e-5, "loop dx bwd={bwd_lx} vs fwd={fwd_lx}");
@@ -6950,42 +7428,55 @@ mod bwd_tests {
 
         // 4. Shared fan-out diamond variable accumulating across 3 branches via `Accum`.
         let (dx_in, dy_in) = (0.8_f32, 0.45_f32);
+        assert_eq!(fanout_diamond(0.0, 0.0), 1.0);
         let fan_g = eval_bwd_diff_fn(
             &fanout_diamond::IR,
             &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
             EvalVal::F32(2.0),
-        )
-        .expect("bwd fanout_diamond");
-        let bwd_fx = fan_g.get("x").unwrap().as_f32().unwrap();
-        let bwd_fy = fan_g.get("y").unwrap().as_f32().unwrap();
+        )?;
+        let bwd_fx = fan_g
+            .get("x")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+        let bwd_fy = fan_g
+            .get("y")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_fx = 2.0
             * eval_symbolic_grad_fn(
                 &fanout_diamond::IR,
                 "x",
                 &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
-            )
-            .unwrap()
+            )?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_fy = 2.0
             * eval_symbolic_grad_fn(
                 &fanout_diamond::IR,
                 "y",
                 &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
-            )
-            .unwrap()
+            )?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         assert!((bwd_fx - fwd_fx).abs() < 1e-5, "fanout dx bwd={bwd_fx} vs fwd={fwd_fx}");
         assert!((bwd_fy - fwd_fy).abs() < 1e-5, "fanout dy bwd={bwd_fy} vs fwd={fwd_fy}");
+        Ok(())
     }
 
     #[test]
     fn bwd_refuses_unbounded_and_dynamic_loops_loudly() {
+        // These inputs terminate on the host. Reverse lowering must still reject
+        // unbounded trip counts and loops that exceed its fixed storage.
+        assert_eq!(unbounded_while_fn(1.0), 4.0);
+        assert!(dynamic_for_fn(1.0, 4) > 4.0);
+        assert!((over_limit_for_fn(1.0) - 1.4).abs() < 1e-5);
+        assert!(tape_overflow_fn(1.0) > 1.0);
         assert_eq!(
             eval_bwd_diff_fn(&unbounded_while_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
-                .unwrap_err(),
-            DiffError::UnboundedReverseLoop
+                .err(),
+            Some(DiffError::UnboundedReverseLoop)
         );
         assert_eq!(
             eval_bwd_diff_fn(
@@ -6993,18 +7484,18 @@ mod bwd_tests {
                 &[("x", EvalVal::F32(1.0)), ("n", EvalVal::U32(4))],
                 EvalVal::F32(1.0),
             )
-            .unwrap_err(),
-            DiffError::UnboundedReverseLoop
+            .err(),
+            Some(DiffError::UnboundedReverseLoop)
         );
         assert_eq!(
             eval_bwd_diff_fn(&over_limit_for_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
-                .unwrap_err(),
-            DiffError::UnboundedReverseLoop
+                .err(),
+            Some(DiffError::UnboundedReverseLoop)
         );
         assert_eq!(
             eval_bwd_diff_fn(&tape_overflow_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
-                .unwrap_err(),
-            DiffError::TapeOverflow
+                .err(),
+            Some(DiffError::TapeOverflow)
         );
 
         let mut sink = StackWriter::<1024>::new();
@@ -7019,10 +7510,10 @@ mod bwd_tests {
     }
 
     #[test]
-    fn bwd_msl_and_wgsl_codegen_local_struct_and_atomic_buffer() {
+    fn bwd_msl_and_wgsl_codegen_local_struct_and_atomic_buffer() -> Result<(), DiffError> {
         // 1. MSL LocalStruct on multi-param GGX & branching function.
         let mut msl_local = StackWriter::<16384>::new();
-        emit_msl_bwd_diff(&ggx_ndf_geom_bwd::IR, &mut msl_local).expect("MSL bwd ggx");
+        emit_msl_bwd_diff(&ggx_ndf_geom_bwd::IR, &mut msl_local)?;
         let s = msl_local.as_str();
         assert!(s.contains("struct BwdGrad_ggx_ndf_geom_bwd {"), "missing struct:\n{s}");
         assert!(
@@ -7037,8 +7528,7 @@ mod bwd_tests {
 
         // 2. MSL AtomicBuffer on Torus SDF.
         let mut msl_atomic = StackWriter::<8192>::new();
-        emit_msl_bwd_diff_with(&torus_sdf_bwd::IR, AccumMode::AtomicBuffer, &mut msl_atomic)
-            .expect("MSL atomic bwd torus");
+        emit_msl_bwd_diff_with(&torus_sdf_bwd::IR, AccumMode::AtomicBuffer, &mut msl_atomic)?;
         let sa = msl_atomic.as_str();
         assert!(
             sa.contains("void bwd_torus_sdf_bwd_atomic(float3 p, float2 t, float d_out, device atomic<float>* grad_buf, uint base_offset)"),
@@ -7055,14 +7545,14 @@ mod bwd_tests {
 
         // 3. MSL branching tape (`_c0` recorded forward & replayed reversed).
         let mut msl_branch = StackWriter::<8192>::new();
-        emit_msl_bwd_diff(&piecewise_branch_bwd::IR, &mut msl_branch).expect("MSL bwd branch");
+        emit_msl_bwd_diff(&piecewise_branch_bwd::IR, &mut msl_branch)?;
         let sb = msl_branch.as_str();
         assert!(sb.contains("const bool _c0 ="), "missing forward branch predicate:\n{sb}");
         assert!(sb.matches("if (_c0)").count() == 2, "expected forward + backward if (_c0):\n{sb}");
 
         // 4. WGSL LocalStruct on Fresnel Schlick.
         let mut wgsl_local = StackWriter::<8192>::new();
-        emit_wgsl_bwd_diff(&fresnel_schlick_bwd::IR, &mut wgsl_local).expect("WGSL bwd fresnel");
+        emit_wgsl_bwd_diff(&fresnel_schlick_bwd::IR, &mut wgsl_local)?;
         let wl = wgsl_local.as_str();
         assert!(wl.contains("struct BwdGrad_fresnel_schlick_bwd {"), "missing WGSL struct:\n{wl}");
         assert!(
@@ -7080,8 +7570,7 @@ mod bwd_tests {
             &bounded_horner_loop::IR,
             AccumMode::AtomicBuffer,
             &mut wgsl_atomic,
-        )
-        .expect("WGSL atomic bwd loop");
+        )?;
         let wa = wgsl_atomic.as_str();
         assert!(
             wa.contains("fn _bwd_bounded_horner_loop_atomic_add_f32("),
@@ -7092,5 +7581,6 @@ mod bwd_tests {
             wa.contains("fn bwd_bounded_horner_loop_atomic(x: f32, c: f32, d_out: f32, grad_buf: ptr<storage, array<atomic<u32>>, read_write>, base_offset: u32)"),
             "bad WGSL atomic signature:\n{wa}"
         );
+        Ok(())
     }
 }

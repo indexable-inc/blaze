@@ -29,9 +29,9 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// blaze: the tests' `format!`, `String` and `test_utils`.
+// blaze: only the test fixtures and snapshots need owned strings.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 #[cfg(test)]
 mod tests;
@@ -254,8 +254,8 @@ pub enum RawStrError {
     /// Non `#` characters exist between `r` and `"`, e.g. `r##~"abcde"##`
     InvalidStarter { bad_char: char },
     /// The string was not terminated, e.g. `r###"abcde"##`.
-    /// `possible_terminator_offset` is the number of characters after `r` or
-    /// `br` where they may have intended to terminate it.
+    /// `possible_terminator_offset` is the byte offset from the literal's
+    /// start to just after a candidate closing quote.
     NoTerminator { expected: u32, found: u32, possible_terminator_offset: Option<u32> },
     /// More than 255 `#`s exist.
     TooManyDelimiters { found: u32 },
@@ -301,14 +301,24 @@ pub fn strip_shebang(input: &str) -> Option<usize> {
 }
 
 /// Validates a raw string literal. Used for getting more information about a
-/// problem with a `RawStr`/`RawByteStr` with a `None` field.
+/// problem with a `RawStr`/`RawByteStr`/`RawCStr` with a `None` field.
+/// `prefix_len` counts the bytes of `r`, `br` or `cr`.
 #[inline]
 pub fn validate_raw_str(input: &str, prefix_len: u32) -> Result<(), RawStrError> {
-    debug_assert!(!input.is_empty());
     let mut cursor = Cursor::new(input, FrontmatterAllowed::No);
-    // Move past the leading `r` or `br`.
-    for _ in 0..prefix_len {
-        cursor.bump().unwrap();
+    // blaze: consuming an arbitrary count of scalars here could accept a
+    // multibyte prefix and shift the diagnostic off a UTF-8 boundary.
+    if prefix_len == 2 {
+        let first = cursor.bump().unwrap_or(EOF_CHAR);
+        if !matches!(first, 'b' | 'c') {
+            return Err(RawStrError::InvalidStarter { bad_char: first });
+        }
+    } else if prefix_len != 1 {
+        return Err(RawStrError::InvalidStarter { bad_char: EOF_CHAR });
+    }
+    let last = cursor.bump().unwrap_or(EOF_CHAR);
+    if last != 'r' {
+        return Err(RawStrError::InvalidStarter { bad_char: last });
     }
     cursor.raw_double_quoted_string(prefix_len).map(|_| ())
 }
@@ -334,15 +344,15 @@ pub fn tokenize(
 /// `text.find(&format!("\n{:-<1$}", "", dashes))` gives it, with no allocation.
 fn find_newline_fence(text: &str, dashes: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut from = 0;
-    while let Some(at) = memchr::memchr(b'\n', &bytes[from..]) {
-        let newline = from + at;
+    let mut from = 0usize;
+    while let Some(at) = memchr::memchr(b'\n', bytes.get(from..)?) {
+        let newline = from.checked_add(at)?;
+        from = newline.checked_add(1)?;
         // Too few bytes left after this newline: none after a later one either.
-        let fence = bytes.get(newline + 1..newline + 1 + dashes)?;
+        let fence = bytes.get(from..)?.get(..dashes)?;
         if fence.iter().all(|&b| b == b'-') {
             return Some(newline);
         }
-        from = newline + 1;
     }
     None
 }
@@ -432,8 +442,8 @@ pub struct Cursor<'a> {
     /// Iterator over chars. Slightly faster than a &str.
     chars: Chars<'a>,
     pub(crate) frontmatter_allowed: FrontmatterAllowed,
-    #[cfg(debug_assertions)]
-    prev: char,
+    /// Bytes of an oversized lexeme left to emit as Unknown tokens.
+    oversized: usize,
 }
 
 const EOF_CHAR: char = '\0';
@@ -444,27 +454,12 @@ impl<'a> Cursor<'a> {
             len_remaining: input.len(),
             chars: input.chars(),
             frontmatter_allowed,
-            #[cfg(debug_assertions)]
-            prev: EOF_CHAR,
+            oversized: 0,
         }
     }
 
     pub fn as_str(&self) -> &'a str {
         self.chars.as_str()
-    }
-
-    /// Returns the last eaten symbol (or `'\0'` in release builds).
-    /// (For debug assertions only.)
-    pub(crate) fn prev(&self) -> char {
-        #[cfg(debug_assertions)]
-        {
-            self.prev
-        }
-
-        #[cfg(not(debug_assertions))]
-        {
-            EOF_CHAR
-        }
     }
 
     /// Peeks the next symbol from the input stream without consuming it.
@@ -498,9 +493,13 @@ impl<'a> Cursor<'a> {
         self.chars.as_str().is_empty()
     }
 
-    /// Returns amount of already consumed symbols.
-    pub(crate) fn pos_within_token(&self) -> u32 {
-        (self.len_remaining - self.chars.as_str().len()) as u32
+    fn pos_within_token(&self) -> usize {
+        self.len_remaining.saturating_sub(self.as_str().len())
+    }
+
+    // An oversized literal is discarded by advance_token before this offset escapes.
+    fn suffix_start(&self) -> u32 {
+        u32::try_from(self.pos_within_token()).unwrap_or(u32::MAX)
     }
 
     /// Resets the number of bytes consumed to 0.
@@ -510,19 +509,12 @@ impl<'a> Cursor<'a> {
 
     /// Moves to the next character.
     pub(crate) fn bump(&mut self) -> Option<char> {
-        let c = self.chars.next()?;
-
-        #[cfg(debug_assertions)]
-        {
-            self.prev = c;
-        }
-
-        Some(c)
+        self.chars.next()
     }
 
     /// Moves to a substring by a number of bytes.
     pub(crate) fn bump_bytes(&mut self, n: usize) {
-        self.chars = self.as_str()[n..].chars();
+        self.chars = self.as_str().get(n..).unwrap_or_default().chars();
     }
 
     /// Eats symbols while predicate returns true or until the end of file is reached.
@@ -535,14 +527,18 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn eat_until(&mut self, byte: u8) {
-        self.chars = match memchr::memchr(byte, self.as_str().as_bytes()) {
-            Some(index) => self.as_str()[index..].chars(),
-            None => "".chars(),
-        }
+        let rest = self.as_str();
+        self.bump_bytes(memchr::memchr(byte, rest.as_bytes()).unwrap_or(rest.len()));
     }
 
-    /// Parses a token from the input string.
+    /// Parses a token from the input string. Lexemes longer than `u32::MAX`
+    /// bytes are reported as consecutive UTF-8-aligned `Unknown` tokens.
     pub fn advance_token(&mut self) -> Token {
+        if self.oversized != 0 {
+            return self.oversized_fragment();
+        }
+        let start = self.as_str();
+        self.reset_pos_within_token();
         let Some(first_char) = self.bump() else {
             return Token::new(TokenKind::Eof, 0);
         };
@@ -593,7 +589,7 @@ impl<'a> Cursor<'a> {
                 }
                 ('#', _) | ('"', _) => {
                     let res = self.raw_double_quoted_string(1);
-                    let suffix_start = self.pos_within_token();
+                    let suffix_start = self.suffix_start();
                     if res.is_ok() {
                         self.eat_literal_suffix();
                     }
@@ -634,7 +630,7 @@ impl<'a> Cursor<'a> {
             // Numeric literal.
             c @ '0'..='9' => {
                 let literal_kind = self.number(c);
-                let suffix_start = self.pos_within_token();
+                let suffix_start = self.suffix_start();
                 self.eat_literal_suffix();
                 TokenKind::Literal { kind: literal_kind, suffix_start }
             }
@@ -679,7 +675,7 @@ impl<'a> Cursor<'a> {
             // String literal.
             '"' => {
                 let terminated = self.double_quoted_string();
-                let suffix_start = self.pos_within_token();
+                let suffix_start = self.suffix_start();
                 if terminated {
                     self.eat_literal_suffix();
                 }
@@ -696,23 +692,33 @@ impl<'a> Cursor<'a> {
             // stop allowing frontmatters after first non-whitespace token
             self.frontmatter_allowed = FrontmatterAllowed::No;
         }
-        let res = Token::new(token_kind, self.pos_within_token());
+        let len = self.pos_within_token();
+        let Ok(len) = u32::try_from(len) else {
+            self.chars = start.chars();
+            self.oversized = len;
+            return self.oversized_fragment();
+        };
         self.reset_pos_within_token();
-        res
+        Token::new(token_kind, len)
+    }
+
+    // Split only at UTF-8 boundaries and never re-lex the tail as Rust source.
+    fn oversized_fragment(&mut self) -> Token {
+        let limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        let bytes = self.as_str().floor_char_boundary(self.oversized.min(limit));
+        self.bump_bytes(bytes);
+        self.oversized = self.oversized.saturating_sub(bytes);
+        self.reset_pos_within_token();
+        Token::new(Unknown, u32::try_from(bytes).unwrap_or(u32::MAX))
     }
 
     /// Given that one `-` was eaten, eat the rest of the frontmatter.
     fn frontmatter(&mut self, has_invalid_preceding_whitespace: bool) -> TokenKind {
-        debug_assert_eq!('-', self.prev());
-
         let pos = self.pos_within_token();
         self.eat_while(|c| c == '-');
 
         // one `-` is eaten by the caller.
-        let length_opening = self.pos_within_token() - pos + 1;
-
-        // must be ensured by the caller
-        debug_assert!(length_opening >= 3);
+        let length_opening = self.pos_within_token().saturating_sub(pos).saturating_add(1);
 
         // whitespace between the opening and the infostring.
         self.eat_while(|ch| ch != '\n' && is_horizontal_whitespace(ch));
@@ -730,10 +736,9 @@ impl<'a> Cursor<'a> {
         let mut found = false;
         // blaze: upstream formats `"\n"` and the dashes into a `String` to `find` it; this finds
         // the same first match with no allocation.
-        let fence_len = 1 + length_opening as usize;
-        if let Some(closing) = find_newline_fence(self.as_str(), length_opening as usize) {
+        if let Some(closing) = find_newline_fence(self.as_str(), length_opening) {
             // candidate found
-            self.bump_bytes(closing + fence_len);
+            self.bump_bytes(closing.saturating_add(1).saturating_add(length_opening));
             // in case like
             // ---cargo
             // --- blahblah
@@ -765,16 +770,15 @@ impl<'a> Cursor<'a> {
             if potential_closing.is_none() {
                 // a less fortunate recovery if all else fails which finds any dashes preceded by whitespace
                 // on a standalone line. Might be wrong.
-                let mut base_index = 0;
-                while let Some(closing) = rest.find("---") {
-                    let preceding_chars_start = rest[..closing].rfind("\n").map_or(0, |i| i + 1);
-                    if rest[preceding_chars_start..closing].chars().all(is_horizontal_whitespace) {
+                while let Some((before, after)) = rest.split_once("---") {
+                    let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+                    if line.chars().all(is_horizontal_whitespace) {
                         // candidate found
-                        potential_closing = Some(closing + base_index);
+                        potential_closing = self.as_str().len().checked_sub(rest.len())
+                            .and_then(|base| base.checked_add(before.len()));
                         break;
                     } else {
-                        rest = &rest[closing + 3..];
-                        base_index += closing + 3;
+                        rest = after;
                     }
                 }
             }
@@ -793,7 +797,6 @@ impl<'a> Cursor<'a> {
     }
 
     fn line_comment(&mut self) -> TokenKind {
-        debug_assert!(self.prev() == '/' && self.first() == '/');
         self.bump();
 
         let doc_style = match self.first() {
@@ -809,7 +812,6 @@ impl<'a> Cursor<'a> {
     }
 
     fn block_comment(&mut self) -> TokenKind {
-        debug_assert!(self.prev() == '/' && self.first() == '*');
         self.bump();
 
         let doc_style = match self.first() {
@@ -846,13 +848,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn whitespace(&mut self) -> TokenKind {
-        debug_assert!(is_whitespace(self.prev()));
         self.eat_while(is_whitespace);
         Whitespace
     }
 
     fn ident_or_unknown_prefix(&mut self) -> TokenKind {
-        debug_assert!(is_id_start(self.prev()));
         // Start is already eaten, eat the rest of identifier.
         self.eat_while(is_id_continue);
         // Known prefixes must have been handled earlier. So if
@@ -883,31 +883,35 @@ impl<'a> Cursor<'a> {
         mk_kind_raw: fn(Option<u8>) -> LiteralKind,
         single_quoted: Option<fn(bool) -> LiteralKind>,
     ) -> TokenKind {
-        match (self.first(), self.second(), single_quoted) {
-            ('\'', _, Some(single_quoted)) => {
+        match self.first() {
+            '\'' => {
+                let single_quoted = match single_quoted {
+                    Some(make_literal) => make_literal,
+                    None => return self.ident_or_unknown_prefix(),
+                };
                 self.bump();
                 let terminated = self.single_quoted_string();
-                let suffix_start = self.pos_within_token();
+                let suffix_start = self.suffix_start();
                 if terminated {
                     self.eat_literal_suffix();
                 }
                 let kind = single_quoted(terminated);
                 Literal { kind, suffix_start }
             }
-            ('"', _, _) => {
+            '"' => {
                 self.bump();
                 let terminated = self.double_quoted_string();
-                let suffix_start = self.pos_within_token();
+                let suffix_start = self.suffix_start();
                 if terminated {
                     self.eat_literal_suffix();
                 }
                 let kind = mk_kind(terminated);
                 Literal { kind, suffix_start }
             }
-            ('r', '"', _) | ('r', '#', _) => {
+            'r' if matches!(self.second(), '"' | '#') => {
                 self.bump();
                 let res = self.raw_double_quoted_string(2);
-                let suffix_start = self.pos_within_token();
+                let suffix_start = self.suffix_start();
                 if res.is_ok() {
                     self.eat_literal_suffix();
                 }
@@ -919,7 +923,6 @@ impl<'a> Cursor<'a> {
     }
 
     fn number(&mut self, first_digit: char) -> LiteralKind {
-        debug_assert!('0' <= self.prev() && self.prev() <= '9');
         let mut base = Base::Decimal;
         if first_digit == '0' {
             // Attempt to parse encoding base.
@@ -992,8 +995,6 @@ impl<'a> Cursor<'a> {
     }
 
     fn lifetime_or_char(&mut self) -> TokenKind {
-        debug_assert!(self.prev() == '\'');
-
         let can_be_a_lifetime = if self.second() == '\'' {
             // It's surely not a lifetime.
             false
@@ -1006,7 +1007,7 @@ impl<'a> Cursor<'a> {
 
         if !can_be_a_lifetime {
             let terminated = self.single_quoted_string();
-            let suffix_start = self.pos_within_token();
+            let suffix_start = self.suffix_start();
             if terminated {
                 self.eat_literal_suffix();
             }
@@ -1040,7 +1041,7 @@ impl<'a> Cursor<'a> {
             '\'' => {
                 self.bump();
                 let kind = Char { terminated: true };
-                Literal { kind, suffix_start: self.pos_within_token() }
+                Literal { kind, suffix_start: self.suffix_start() }
             }
             '#' if !starts_with_number => UnknownPrefixLifetime,
             _ => Lifetime { starts_with_number },
@@ -1048,7 +1049,6 @@ impl<'a> Cursor<'a> {
     }
 
     fn single_quoted_string(&mut self) -> bool {
-        debug_assert!(self.prev() == '\'');
         // Check if it's a one-symbol literal.
         if self.second() == '\'' && self.first() != '\\' {
             self.bump();
@@ -1091,7 +1091,6 @@ impl<'a> Cursor<'a> {
     /// Eats double-quoted string and returns true
     /// if string is terminated.
     fn double_quoted_string(&mut self) -> bool {
-        debug_assert!(self.prev() == '"');
         while let Some(c) = self.bump() {
             match c {
                 '"' => {
@@ -1117,25 +1116,23 @@ impl<'a> Cursor<'a> {
     /// guarded string is not found. It is the caller's
     /// responsibility to do so.
     pub fn guarded_double_quoted_string(&mut self) -> Option<GuardedStr> {
-        debug_assert!(self.prev() != '#');
-
-        let mut n_start_hashes: u32 = 0;
-        while self.first() == '#' {
-            n_start_hashes += 1;
-            self.bump();
+        if self.oversized != 0 {
+            return None;
         }
+        self.reset_pos_within_token();
+        self.eat_while(|c| c == '#');
+        let n_start_hashes = u32::try_from(self.pos_within_token()).ok()?;
 
         if self.first() != '"' {
             return None;
         }
         self.bump();
-        debug_assert!(self.prev() == '"');
 
         // Lex the string itself as a normal string literal
         // so we can recover that for older editions later.
         let terminated = self.double_quoted_string();
         if !terminated {
-            let token_len = self.pos_within_token();
+            let token_len = u32::try_from(self.pos_within_token()).ok()?;
             self.reset_pos_within_token();
 
             return Some(GuardedStr { n_hashes: n_start_hashes, terminated: false, token_len });
@@ -1156,7 +1153,7 @@ impl<'a> Cursor<'a> {
 
         self.eat_literal_suffix();
 
-        let token_len = self.pos_within_token();
+        let token_len = u32::try_from(self.pos_within_token()).ok()?;
         self.reset_pos_within_token();
 
         Some(GuardedStr { n_hashes: n_start_hashes, terminated: true, token_len })
@@ -1175,26 +1172,25 @@ impl<'a> Cursor<'a> {
     }
 
     fn raw_string_unvalidated(&mut self, prefix_len: u32) -> Result<u32, RawStrError> {
-        debug_assert!(self.prev() == 'r');
         let start_pos = self.pos_within_token();
         let mut possible_terminator_offset = None;
         let mut max_hashes = 0;
 
         // Count opening '#' symbols.
-        let mut eaten = 0;
-        while self.first() == '#' {
-            eaten += 1;
-            self.bump();
-        }
-        let n_start_hashes = eaten;
+        self.eat_while(|c| c == '#');
+        // Scan the whole literal even when the opening fence alone exceeds u32.
+        // Otherwise advance_token would re-lex its body as ordinary source.
+        let n_start_hashes = self.pos_within_token().saturating_sub(start_pos);
+        let delimiter_count = match u32::try_from(n_start_hashes) {
+            Ok(count) => Ok(count),
+            Err(_) => Err(RawStrError::TooManyDelimiters { found: u32::MAX }),
+        };
 
         // Check that string is started.
         match self.bump() {
             Some('"') => (),
-            c => {
-                let c = c.unwrap_or(EOF_CHAR);
-                return Err(RawStrError::InvalidStarter { bad_char: c });
-            }
+            Some(bad_char) => return Err(RawStrError::InvalidStarter { bad_char }),
+            None => return Err(RawStrError::InvalidStarter { bad_char: EOF_CHAR }),
         }
 
         // Skip the string contents and on each '#' character met, check if this is
@@ -1204,8 +1200,8 @@ impl<'a> Cursor<'a> {
 
             if self.is_eof() {
                 return Err(RawStrError::NoTerminator {
-                    expected: n_start_hashes,
-                    found: max_hashes,
+                    expected: delimiter_count?,
+                    found: u32::try_from(max_hashes).unwrap_or(u32::MAX),
                     possible_terminator_offset,
                 });
             }
@@ -1225,12 +1221,14 @@ impl<'a> Cursor<'a> {
             }
 
             if n_end_hashes == n_start_hashes {
-                return Ok(n_start_hashes);
+                return delimiter_count;
             } else if n_end_hashes > max_hashes {
                 // Keep track of possible terminators to give a hint about
                 // where there might be a missing terminator
-                possible_terminator_offset =
-                    Some(self.pos_within_token() - start_pos - n_end_hashes + prefix_len);
+                possible_terminator_offset = self.pos_within_token().checked_sub(start_pos)
+                    .and_then(|offset| offset.checked_sub(n_end_hashes))
+                    .and_then(|offset| u32::try_from(offset).ok())
+                    .and_then(|offset| offset.checked_add(prefix_len));
                 max_hashes = n_end_hashes;
             }
         }
@@ -1273,7 +1271,6 @@ impl<'a> Cursor<'a> {
     /// Eats the float exponent. Returns true if at least one digit was met,
     /// and returns false otherwise.
     fn eat_float_exponent(&mut self) -> bool {
-        debug_assert!(self.prev() == 'e' || self.prev() == 'E');
         if self.first() == '-' || self.first() == '+' {
             self.bump();
         }

@@ -225,7 +225,8 @@ fn played_samples_are_the_models_and_recorded_ones_the_script_then_silence() {
     let io = sim();
     let cx = root(&io);
     let (speaker, microphone) = (device("speaker"), device("microphone"));
-    let heard: Vec<i16> = (0..PERIOD as i16 + 10).collect();
+    let samples = i16::try_from(PERIOD).expect("small audio period");
+    let heard: Vec<i16> = (0..samples + 10).collect();
     io.script(|host| {
         // clone: a test's names, refcounts.
         host.audio.outputs.push(speaker.clone());
@@ -243,7 +244,7 @@ fn played_samples_are_the_models_and_recorded_ones_the_script_then_silence() {
         }
     };
     assert_eq!(audio.out().play(&cx, &speaker, pcm, 3, &mut ramp).expect("a stream played"), 3 * PERIOD);
-    let model: Vec<i16> = (0..3 * PERIOD as i16).collect();
+    let model: Vec<i16> = (0..3 * samples).collect();
     assert_eq!(io.script(|host| host.audio.played.clone()), Some(model));
     let mut recorded: Vec<i16> = Vec::with_capacity(2 * PERIOD);
     let mut take = |period: &[i16]| recorded.extend_from_slice(period);

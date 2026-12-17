@@ -1,11 +1,12 @@
 //! Typed Blaze CSS definitions for `/` and `/charter` (`blaze-home.css`) — replaces
 //! `site/styles/home.css`.
 
-use blaze_own::{Alloc, String as OwnString};
+use blaze_own::{Alloc, AllocFailure};
+use crate::RenderBuffer;
 
 use super::{CssSheet, write_fonts};
 
-pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     let mut s = CssSheet::new_in(36 * 1024, alloc);
     write_fonts(&mut s);
 
@@ -327,7 +328,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".closing", &[("margin", "0 0 18px"), ("font", "500 19px/1.5 var(--sans)"), ("color", "var(--hud-ink)")]);
     s.rule(".sig-row", &[("display", "flex"), ("align-items", "center"), ("gap", "20px"), ("margin-bottom", "10px")]);
     s.rule(".sig-svg", &[("width", "150px"), ("color", "var(--hud-ink)")]);
-    s.rule(".sig-svg svg", &[("width", "100%"), ("height", "auto"), ("display", "block"), ("fill", "currentColor")]);
+    s.rule(".sig-svg svg, .sig-svg img", &[("width", "100%"), ("height", "auto"), ("display", "block"), ("fill", "currentColor")]);
     s.rule(".sign-line,.sign-contact", &[("margin", "0"), ("font-size", "var(--fs-small)"), ("line-height", "1.6"), ("color", "var(--crt-dim)")]);
     s.rule(".sign-contact", &[("display", "flex"), ("gap", "0 24px"), ("flex-wrap", "wrap")]);
     s.rule(".sign-contact .lnk", &[("color", "var(--hud-ink)"), ("text-decoration", "underline"), ("text-decoration-color", "var(--crt-fire)")]);

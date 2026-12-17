@@ -51,7 +51,7 @@ impl Trace {
             self.records.push(record);
             self.records.len() < self.most
         } else {
-            self.dropped += 1;
+            self.add_dropped(1);
             false
         }
     }

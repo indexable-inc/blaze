@@ -1,117 +1,146 @@
-//! `value!` in the forms today's `json!` call sites use, typed reading's paths, and the map
+//! Builders for the shapes today's JSON call sites use, typed reading's paths, and the map
 //! against a model with its planted-bug control.
 
-use core::fmt;
-use std::{
-    collections::BTreeMap,
-    format,
-    string::{String as StdString, ToString},
-    vec::Vec as StdVec,
+use core::{alloc::Allocator, fmt};
+
+use blaze_own::{Alloc, String, Vec, cap, planted::Planted, replace_linear, text::format};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
+
+use crate::test_support::{err, ok, some};
+use crate::{
+    ArrayBuilder, Cursor, DataPlant, Field, FromValue, Int, Kind, Map, RecordBuilder, Shape, ShapeError,
+    ToValue, Value,
 };
 
-use blaze_own::{Alloc, String, planted::Planted};
-use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
-
-use crate::{Cursor, DataPlant, FromValue, Int, Kind, Map, Shape, ShapeError, ToValue, Value};
-
 /// The tests' allocator: blaze-own's test heap.
-type Heap = Alloc<'static>;
+pub(crate) type Heap = Alloc<'static>;
 
-fn heap() -> Heap {
+pub(crate) fn shown(value: impl fmt::Display) -> String<Heap> {
+    format(heap(), format_args!("{value}"))
+}
+
+pub(crate) fn heap() -> Heap {
     blaze_own::testing::heap().alloc()
 }
 
-#[cfg(feature = "std")]
 #[test]
-fn std_types_are_read_and_written_strictly() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
-
-    let read = |value: &Value<Heap>| Cursor::root(value, heap()).get::<StdVec<StdString>>();
-    let names: StdVec<StdString> = StdVec::from(["a".to_string(), "b".to_string()]);
-    let value = names.to_value(heap());
-    assert_eq!(value, value!(in heap(); ["a", "b"]));
-    assert_eq!(read(&value).unwrap(), names);
-    let error = read(&value!(in heap(); ["a", 1])).unwrap_err();
-    assert_eq!(error.to_string(), "[1]: expected text, found integer");
-
-    let path = PathBuf::from("/tmp/x y");
-    let value = path.to_value(heap());
-    assert_eq!(value.as_str(), Some("/tmp/x y"));
-    assert_eq!(Cursor::root(&value, heap()).get::<PathBuf>().unwrap(), path);
-    let raw = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"));
-    let value = raw.to_value(heap());
-    assert_eq!(value.as_bytes(), Some(&b"/tmp/\xff"[..]));
-    assert_eq!(Cursor::root(&value, heap()).get::<PathBuf>().unwrap(), raw);
-    assert!(matches!(
-        Cursor::root(&value!(in heap(); 1), heap()).get::<PathBuf>().unwrap_err().shape,
-        Shape::Expected { expected: Kind::Text, found: Kind::Int }
-    ));
+fn extracting_list_and_bytes_transfers_the_original_buffers() {
+    let bytes = Vec::from_slice_in(b"hi", heap());
+    let data = bytes.as_ptr();
+    let list = Vec::from_array_in([Value::Null, Value::Bytes(bytes)], heap());
+    let items = list.as_ptr();
+    let mut children = some(Value::List(list).into_list());
+    assert_eq!(children.as_ptr(), items);
+    let bytes = some(some(children.pop()).into_bytes());
+    assert_eq!(bytes.as_ptr(), data);
+    assert_eq!(bytes.as_slice(), b"hi");
+    assert!(some(children.pop()).into_bytes().is_none());
+    assert!(Value::<Heap>::Null.into_list().is_none());
 }
 
 #[test]
 fn invalid_names_the_type_and_the_reason() {
-    let value = value!(in heap(); {"v": "x"});
+    let value = Value::record(heap()).field("v", "x").build();
     let root = Cursor::root(&value, heap());
-    let error = root.field("v").unwrap().invalid("version", &"no digits at byte 0");
+    let error = ok(root.field("v")).invalid("version", &"no digits at byte 0");
     assert_eq!(error.shape, Shape::Invalid { ty: "version" });
-    assert_eq!(error.to_string(), "v: not a version: no digits at byte 0");
+    assert_eq!(shown(error), "v: not a version: no digits at byte 0");
 }
 
-fn text(s: &str) -> String<Heap> {
+pub(crate) fn text(s: &str) -> String<Heap> {
     String::from_str_in(s, heap())
 }
 
 #[test]
-fn the_macro_takes_the_forms_the_tree_uses() {
+fn builders_cover_the_shapes_the_tree_uses() {
     let pid = 7u32;
     let name = text("link");
     let none: Option<u64> = None;
     let key = "dynamic";
     let on = true;
-    let v = value!(in heap(); {
-        "ph": "X",
-        "pid": pid,
-        "name": name,
-        "args": [1, 2.5, null, true, "x", -3, [], {}],
-        "none": none,
-        (key): if on { "yes" } else { "no" },
-        "nested": {"a": {"b": [false, {"c": null}]}},
-        "op": if pid == 0 { Value::Null } else { value!(in heap(); "text") },
-    });
-    assert_eq!(v.get("ph").unwrap(), &"X");
-    assert_eq!(*v.get("pid").unwrap(), 7u64);
-    assert_eq!(v.get("name").unwrap(), "link", "a String is read by reference, not moved");
+    let args = Value::array(heap())
+        .item(&1)
+        .item(&2.5)
+        .value(Value::Null)
+        .item(&true)
+        .item("x")
+        .item(&-3)
+        .value(Value::empty_array(heap()))
+        .value(Value::empty_object(heap()))
+        .build();
+    let nested = at_a_b_value(Value::array_from(
+        [Value::Bool(false), Value::object_from([("c", Value::Null)], heap())],
+        heap(),
+    ));
+    let v = Value::record(heap())
+        .field("ph", "X")
+        .field("pid", &pid)
+        .field("name", &name)
+        .entry("args", args)
+        .field("none", &none)
+        .field(key, if on { "yes" } else { "no" })
+        .entry("nested", nested)
+        .entry("op", if pid == 0 { Value::Null } else { Value::text("text", heap()) })
+        .build();
+    assert_eq!(some(v.get("ph")), &"X");
+    assert_eq!(*some(v.get("pid")), 7u64);
+    assert_eq!(some(v.get("name")), "link", "a String is read by reference, not moved");
     assert_eq!(name.as_str(), "link");
-    let args = v.get("args").unwrap().as_list().unwrap();
+    let args = some(some(v.get("args")).as_list());
     assert_eq!(args.len(), 8);
-    assert_eq!(args[1].as_f64(), Some(2.5));
-    assert!(args[2].is_null());
-    assert_eq!(args[5].as_i64(), Some(-3));
-    assert_eq!(args[6].as_list().map(<[_]>::len), Some(0));
-    assert_eq!(args[7].as_map().map(Map::len), Some(0));
-    assert!(v.get("none").unwrap().is_null());
-    assert_eq!(v.get("dynamic").unwrap(), &"yes");
-    assert_eq!(v.get("op").unwrap(), &"text");
-    let keys: StdVec<&str> = v.as_map().unwrap().iter().map(|(k, _)| k).collect();
-    assert_eq!(keys, ["ph", "pid", "name", "args", "none", "dynamic", "nested", "op"], "insertion order");
-    let sorted: StdVec<&str> = v.as_map().unwrap().sorted().map(|(k, _)| k).collect();
-    assert_eq!(sorted, ["args", "dynamic", "name", "nested", "none", "op", "ph", "pid"]);
-    assert!(value!(in heap(); null).is_null());
-    assert_eq!(value!(in heap(); [1, 2,]).as_list().map(<[_]>::len), Some(2), "a trailing comma");
-    assert_eq!(value!(in heap(); {"a": 1, "a": 2}).get("a").unwrap(), &2u64, "the later key wins");
-    let inner = value!(in heap(); {"k": [1]});
-    let outer = value!(in heap(); {"inner": inner, "again": inner});
-    assert_eq!(outer.get("again").unwrap(), &inner);
+    assert_eq!(some(args.get(1)).as_f64(), Some(2.5));
+    assert!(some(args.get(2)).is_null());
+    assert_eq!(some(args.get(5)).as_i64(), Some(-3));
+    assert_eq!(some(args.get(6)).as_list().map(<[_]>::len), Some(0));
+    assert_eq!(some(args.get(7)).as_map().map(Map::len), Some(0));
+    assert!(some(v.get("none")).is_null());
+    assert_eq!(some(v.get("dynamic")), &"yes");
+    assert_eq!(some(v.get("op")), &"text");
+    let map = some(v.as_map());
+    let keys = ["ph", "pid", "name", "args", "none", "dynamic", "nested", "op"];
+    assert!(map.iter().map(|(k, _)| k).eq(keys), "insertion order");
+    assert!(map.sorted().map(|(k, _)| k).eq(["args", "dynamic", "name", "nested", "none", "op", "ph", "pid"]));
+    assert!(Value::<Heap>::Null.is_null());
+    let pair = Value::array_from([1, 2,].map(|n| Value::from_in(&n, heap())), heap());
+    assert_eq!(pair.as_list().map(<[_]>::len), Some(2), "a trailing comma");
+    let duplicate = Value::object_from(
+        [("a", Value::from_in(&1i64, heap())), ("b", Value::Null), ("a", Value::from_in(&2i64, heap()))],
+        heap(),
+    );
+    assert_eq!(some(duplicate.get("a")), &2u64, "the later key wins");
+    assert!(some(duplicate.as_map()).iter().map(|(k, _)| k).eq(["a", "b"]));
+    let inner = Value::record(heap()).field("k", &[1]).build();
+    let outer = Value::object_from_fields(
+        [Field::new("inner", inner.clone()), Field::of("again", &inner, heap())],
+        heap(),
+    );
+    assert_eq!(some(outer.get("again")), &inner);
+}
+
+#[test]
+fn mutable_builders_return_containers_and_skip_absent_updates() {
+    let mut array = ArrayBuilder::with_capacity(2, heap());
+    array.push_item("a").push_value(Value::Bool(true));
+    let items = array.build_vec();
+    assert_eq!(items.as_slice(), &[Value::text("a", heap()), Value::Bool(true)]);
+
+    let mut record = RecordBuilder::with_capacity(2, heap());
+    record.push_entry("items", Value::List(items)).push_field("size", &2);
+    record.push_opt_field("size", &None::<u32>);
+    let map = record.build_map();
+    assert_eq!(map.len(), 2);
+    assert_eq!(some(map.get("size")).as_u64(), Some(2));
+    assert_eq!(some(map.get("items")).as_list().map(<[_]>::len), Some(2));
 }
 
 #[test]
 fn debug_is_cbor_diagnostic_notation() {
-    let mut bytes = blaze_own::Vec::new_in(heap());
-    bytes.extend_from_slice(&[0, 255]);
-    let mut v = value!(in heap(); {"a": [1, 2.5, null, "q\""], "z": {}});
-    v.as_map_mut().unwrap().insert(text("b"), Value::Bytes(bytes));
-    assert_eq!(format!("{v:?}"), r#"{"a": [1, 2.5, null, "q\""], "z": {}, "b": h'00ff'}"#);
-    assert_eq!(format!("{:?}", Value::<Heap>::Float(f64::NAN)), "NaN");
+    let bytes = Vec::from_slice_in(&[0, 255], heap());
+    let list = Value::array(heap()).item(&1).item(&2.5).value(Value::Null).item("q\"").build();
+    let mut v = Value::object_from([("a", list), ("z", Value::empty_object(heap()))], heap());
+    some(v.as_map_mut()).insert(text("b"), Value::Bytes(bytes));
+    assert_eq!(format(heap(), format_args!("{v:?}")), r#"{"a": [1, 2.5, null, "q\""], "z": {}, "b": h'00ff'}"#);
+    assert_eq!(format(heap(), format_args!("{:?}", Value::<Heap>::Float(f64::NAN))), "NaN");
 }
 
 #[test]
@@ -124,164 +153,251 @@ fn integers_are_exact_and_floats_compare_by_bits() {
     assert_eq!(Int::from_u64((1 << 53) + 1).as_f64_exact(), None);
     assert_eq!(Value::<Heap>::Float(f64::NAN), Value::<Heap>::Float(f64::NAN));
     assert_ne!(Value::<Heap>::Float(0.0), Value::<Heap>::Float(-0.0));
-    assert_ne!(Value::<Heap>::Float(1.0), value!(in heap(); 1), "a float is not an integer");
+    assert_ne!(Value::<Heap>::Float(1.0), Value::from_in(&1, heap()), "a float is not an integer");
 }
 
 /// A test type read and written by hand, as reflection will.
 #[derive(Debug, PartialEq)]
 struct Run {
-    suite: StdString,
+    suite: String<Heap>,
     timeout_minutes: u32,
-    ids: StdVec<StdString>,
+    ids: cap::Vec<String<Heap>>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        with alloc = heap() {
+            replace_linear(&mut self.ids, cap::Vec::new()).free();
+        }
+    }
 }
 
 impl FromValue<Heap> for Run {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<Run, ShapeError<Heap>> {
         c.fields(|f| {
-            let suite = f.cursor("suite")?.text()?.to_string();
+            let suite = f.take("suite")?;
             let timeout_minutes = f.take_opt("timeout_minutes")?.unwrap_or(300);
-            let ids: Option<blaze_own::Vec<String<Heap>, Heap>> = f.take_opt("ids")?;
-            let ids = ids.map(|ids| ids.iter().map(|s| s.as_str().to_string()).collect()).unwrap_or_default();
-            Ok(Run { suite, timeout_minutes, ids })
+            with alloc = heap() {
+                let mut ids = cap::Vec::new();
+                if let Some(field) = f.cursor_opt("ids")? {
+                    if !field.is_null() {
+                        field.each(|item| {
+                            with alloc = heap() { ids.push(item.get::<String<Heap>>()?); }
+                            Ok::<(), ShapeError<Heap>>(())
+                        })?;
+                    }
+                }
+                Ok(Run { suite, timeout_minutes, ids })
+            }
         })
     }
 }
 
-fn read(v: &Value<Heap>) -> Result<Run, StdString> {
-    Cursor::root(v, heap()).get::<Run>().map_err(|e| e.to_string())
+fn read(v: &Value<Heap>) -> Result<Run, String<Heap>> {
+    Cursor::root(v, heap()).get::<Run>().map_err(shown)
 }
 
 #[test]
 fn typed_reading_names_the_path() {
-    let run = read(&value!(in heap(); {"suite": "uv", "ids": ["a"]})).unwrap();
-    assert_eq!(run, Run { suite: "uv".into(), timeout_minutes: 300, ids: ["a".into()].into() });
-    assert_eq!(read(&value!(in heap(); [1])).unwrap_err(), "the value: expected map, found list");
-    assert_eq!(read(&value!(in heap(); {})).unwrap_err(), "suite: missing");
+    let suite = || Value::record(heap()).field("suite", "uv");
+    let run = ok(read(&suite().field("ids", &["a"]).build()));
+    assert_eq!(run.suite, "uv");
+    assert_eq!(run.timeout_minutes, 300);
+    assert_eq!(run.ids.as_slice(), &[text("a")]);
+    assert_eq!(err(read(&Value::from_in(&[1], heap()))), "the value: expected map, found list");
+    assert_eq!(err(read(&Value::empty_object(heap()))), "suite: missing");
     assert_eq!(
-        read(&value!(in heap(); {"suite": "uv", "zeta": 1})).unwrap_err(),
+        err(read(&suite().field("zeta", &1).build())),
         r#"the value: unknown field "zeta"; known: "suite", "timeout_minutes", "ids""#
     );
     assert_eq!(
-        read(&value!(in heap(); {"suite": "uv", "ids": ["a", 2]})).unwrap_err(),
+        err(read(&suite().entry("ids", Value::array(heap()).item("a").item(&2).build()).build())),
         "ids[1]: expected text, found integer"
     );
     assert_eq!(
-        read(&value!(in heap(); {"suite": "uv", "timeout_minutes": 5000000000u64})).unwrap_err(),
+        err(read(&suite().field("timeout_minutes", &5_000_000_000u64).build())),
         "timeout_minutes: out of range for u32"
     );
-    let deep = value!(in heap(); {"a": {"b": [0, 1, 2, {"x.y": true}]}});
+    let mut list = Value::array(heap());
+    list.push_item(&0).push_item(&1).push_item(&2);
+    list.push_value(Value::record(heap()).field("x.y", &true).build());
+    let deep = at_a_b_value(list.build());
     let root = Cursor::root(&deep, heap());
-    let a = root.field("a").unwrap();
-    let b = a.field("b").unwrap();
-    let three = b.index(3).unwrap();
-    let error = three.field("x.y").unwrap().text().unwrap_err();
-    assert_eq!(error.to_string(), r#"a.b[3]."x.y": expected text, found bool"#);
-    assert_eq!(b.index(9).unwrap_err().shape, Shape::NoIndex { len: 4 });
-    assert_eq!(root.field("a").unwrap().expected(Kind::Text).shape, Shape::Expected { expected: Kind::Text, found: Kind::Map });
+    let a = ok(root.field("a"));
+    let b = ok(a.field("b"));
+    let three = ok(b.index(3));
+    let error = err(ok(three.field("x.y")).text());
+    assert_eq!(shown(error), r#"a.b[3]."x.y": expected text, found bool"#);
+    assert_eq!(err(b.index(9)).shape, Shape::NoIndex { len: 4 });
+    assert_eq!(a.expected(Kind::Text).shape, Shape::Expected { expected: Kind::Text, found: Kind::Map });
 }
 
-/// A plain struct through `fields!`: both fields optional, so only the unknown-field check
-/// speaks.
-struct Paint<A: core::alloc::Allocator> {
+/// Both fields are optional, so only the unknown-field check speaks.
+struct Paint<A: Allocator> {
     color: Option<String<A>>,
     size: Option<u32>,
 }
-fields!(for<A> Paint<A> { ; color, size });
+
+impl<A: Allocator + Clone> FromValue<A> for Paint<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| Ok(Self { color: f.take_opt("color")?, size: f.take_opt("size")? }))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Paint<A> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::record(alloc).opt_field("color", &self.color).opt_field("size", &self.size).build()
+    }
+}
 
 /// One required field, for the missing-but-near case.
-struct Pen<A: core::alloc::Allocator> {
+struct Pen<A: Allocator> {
     color: String<A>,
 }
-fields!(for<A> Pen<A> { color });
 
-fn at_a_b<T: FromValue<Heap>>(v: &Value<Heap>) -> Result<T, StdString> {
+impl<A: Allocator + Clone> FromValue<A> for Pen<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        c.fields(|f| Ok(Self { color: f.take("color")? }))
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for Pen<A> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        Value::record(alloc).field("color", &self.color).build()
+    }
+}
+
+fn at_a_b_value(value: Value<Heap>) -> Value<Heap> {
+    Value::object_from([("a", Value::object_from([("b", value)], heap()))], heap())
+}
+
+fn at_a_b<T: FromValue<Heap>>(v: &Value<Heap>) -> Result<T, String<Heap>> {
     let root = Cursor::root(v, heap());
-    let a = root.field("a").map_err(|e| e.to_string())?;
-    let b = a.field("b").map_err(|e| e.to_string())?;
-    b.get::<T>().map_err(|e| e.to_string())
+    let a = root.field("a").map_err(shown)?;
+    let b = a.field("b").map_err(shown)?;
+    b.get::<T>().map_err(shown)
 }
 
 #[test]
 fn reading_is_strict_by_default() {
-    let paint = at_a_b::<Paint<Heap>>(&value!(in heap(); {"a": {"b": {"color": "red", "size": 3}}})).unwrap();
+    let paint_value = |name| at_a_b_value(Value::record(heap()).field(name, "red").field("size", &3).build());
+    let paint = ok(at_a_b::<Paint<Heap>>(&paint_value("color")));
     assert_eq!((paint.color.as_deref(), paint.size), (Some("red"), Some(3)));
     assert_eq!(
-        at_a_b::<Paint<Heap>>(&value!(in heap(); {"a": {"b": {"colour": "red", "size": 3}}})).err().unwrap(),
+        err(at_a_b::<Paint<Heap>>(&paint_value("colour"))),
         r#"a.b: unknown field "colour" (did you mean "color"?); known: "color", "size""#,
         "the exact text: every extra key, the nearest known name, the known names"
     );
+    let unknown = at_a_b_value(Value::record(heap()).field("colour", &1).field("zzz", &2).build());
     assert_eq!(
-        at_a_b::<Paint<Heap>>(&value!(in heap(); {"a": {"b": {"colour": 1, "zzz": 2}}})).err().unwrap(),
+        err(at_a_b::<Paint<Heap>>(&unknown)),
         r#"a.b: unknown fields "colour" (did you mean "color"?), "zzz"; known: "color", "size""#
     );
+    let typo = at_a_b_value(Value::record(heap()).field("colour", "red").build());
     assert_eq!(
-        at_a_b::<Pen<Heap>>(&value!(in heap(); {"a": {"b": {"colour": "red"}}})).err().unwrap(),
+        err(at_a_b::<Pen<Heap>>(&typo)),
         r#"a.b.color: missing (found unknown field "colour")"#
     );
     let written = Paint::<Heap> { color: None, size: Some(2) }.to_value(heap());
-    assert_eq!(written, value!(in heap(); {"size": 2}), "`None` is left out");
+    assert_eq!(written, Value::record(heap()).field("size", &2).build(), "`None` is left out");
 
     // The opt-out is named at the call and hands the extra keys back.
-    let v = value!(in heap(); {"color": "red", "extra": 1});
-    let (color, extra) = Cursor::root(&v, heap())
-        .fields_allowing_extra(|f| f.take::<String<Heap>>("color"))
-        .unwrap();
+    let v = Value::record(heap()).field("color", "red").field("extra", &1).build();
+    let (color, extra) = ok(Cursor::root(&v, heap()).fields_allowing_extra(|f| f.take::<String<Heap>>("color")));
     assert_eq!((color.as_str(), extra.keys.as_slice()), ("red", ["extra"].as_slice()));
 
     // No coercion between kinds; an integer outside its type is refused.
-    let one = value!(in heap(); 1);
-    let get = |v: &Value<Heap>| Cursor::root(v, heap()).get::<bool>().map_err(|e| e.to_string());
-    assert_eq!(get(&one).unwrap_err(), "the value: expected bool, found integer", "`1` is no `true`");
-    let text_one = value!(in heap(); "1");
+    let one = Value::from_in(&1, heap());
+    let get = |v: &Value<Heap>| Cursor::root(v, heap()).get::<bool>().map_err(shown);
+    assert_eq!(err(get(&one)), "the value: expected bool, found integer", "`1` is no `true`");
+    let text_one = Value::text("1", heap());
     assert_eq!(
-        Cursor::root(&text_one, heap()).get::<u32>().unwrap_err().to_string(),
+        shown(err(Cursor::root(&text_one, heap()).get::<u32>())),
         "the value: expected integer, found text",
         "a number in a string is text"
     );
-    let float_one = value!(in heap(); 1.0);
+    let float_one = Value::from_in(&1.0, heap());
     assert_eq!(
-        Cursor::root(&float_one, heap()).get::<i64>().unwrap_err().to_string(),
+        shown(err(Cursor::root(&float_one, heap()).get::<i64>())),
         "the value: expected integer, found float"
     );
     assert_eq!(
-        Cursor::root(&one, heap()).get::<f64>().unwrap_err().to_string(),
+        shown(err(Cursor::root(&one, heap()).get::<f64>())),
         "the value: expected float, found integer"
     );
-    assert_eq!(Cursor::root(&one, heap()).f64_or_int().unwrap(), 1.0, "only when asked by name");
-    let big = value!(in heap(); 300);
-    assert_eq!(Cursor::root(&big, heap()).get::<u8>().unwrap_err().to_string(), "the value: out of range for u8");
+    assert_eq!(ok(Cursor::root(&one, heap()).f64_or_int()), 1.0, "only when asked by name");
+    let big = Value::from_in(&300, heap());
+    assert_eq!(shown(err(Cursor::root(&big, heap()).get::<u8>())), "the value: out of range for u8");
 
     // An enum's unknown name lists the known ones.
-    let blue = value!(in heap(); "Blue");
+    let blue = Value::text("Blue", heap());
     assert_eq!(
-        Cursor::root(&blue, heap()).one_of(&["red", "blue"]).unwrap_err().to_string(),
+        shown(err(Cursor::root(&blue, heap()).one_of(&["red", "blue"]))),
         r#"the value: unknown variant "Blue" (did you mean "blue"?); known: "red", "blue""#
     );
-    let red = value!(in heap(); "red");
-    assert_eq!(Cursor::root(&red, heap()).one_of(&["red", "blue"]).unwrap(), 0);
+    let red = Value::text("red", heap());
+    assert_eq!(ok(Cursor::root(&red, heap()).one_of(&["red", "blue"])), 0);
 }
 
-/// `body` on a thread with a 64 KiB stack, where a recursion on depth overflows long before a
-/// million levels.
-fn small_stack(body: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(64 << 10).spawn(body).unwrap();
-    thread.join().unwrap();
+/// Exercise the same depths on the runner stack and, with the std adapter, on 64 KiB.
+pub(crate) fn deep_case(body: impl FnOnce() + Send + 'static) {
+    #[cfg(feature = "std")]
+    crate::std_types::on_small_stack(body);
+    #[cfg(not(feature = "std"))]
+    body();
 }
 
 /// A value `n` deep, lists and maps by turns, built without recursion.
 fn deep(n: usize) -> Value<Heap> {
     let mut v = Value::Null;
     for i in 0..n {
-        v = match i % 2 {
-            0 => Value::List(blaze_own::Vec::from_array_in([v], heap())),
-            _ => {
-                let mut map = Map::new_in(heap());
-                map.insert(text("k"), v);
-                Value::Map(map)
-            }
+        v = if i % 2 == 0 {
+            Value::array_from([v], heap())
+        } else {
+            let mut map = Map::new_in(heap());
+            map.insert(text("k"), v);
+            Value::Map(map)
         };
     }
     v
+}
+
+#[test]
+fn strict_cursor_keeps_the_depth_limit() {
+    fn descend(cursor: Cursor<'_, '_, Heap>, remaining: usize) -> Result<(), ShapeError<Heap>> {
+        if remaining == 0 {
+            return Ok(());
+        }
+        let strict = cursor.strict();
+        let child = if remaining % 2 == 0 { strict.field("k")? } else { strict.index(0)? };
+        descend(child, remaining - 1)
+    }
+
+    ok(descend(Cursor::root(&deep(64), heap()), 64));
+    let failure = err(descend(Cursor::root(&deep(65), heap()), 65));
+    assert_eq!(failure.shape, Shape::Invalid { ty: "value" });
+    assert!(failure.path.as_str().ends_with(".k[0]"));
+}
+
+#[test]
+fn length_first_paths_follow_the_open_maps() {
+    let child = Value::record(heap()).field("long", &1).field("b", &2).build();
+    let doc = Value::record(heap())
+        .field("last", &3)
+        .entry("a", Value::array_from([child], heap()))
+        .build();
+    let mut walk = crate::Walk::new_in(&doc, crate::Order::LengthFirst, heap());
+    with alloc = heap() {
+        let mut paths = cap::Vec::new();
+        while let Some(visit) = walk.next() {
+            if let crate::Visit::Leaf(_) = visit {
+                let mut path = String::new_in(heap());
+                ok(walk.path_into(&mut path));
+                paths.push(path);
+            }
+        }
+        assert_eq!(paths.as_slice(), &[text("a[0].b"), text("a[0].long"), text("last")]);
+    }
 }
 
 /// The most containers open at once, walked.
@@ -295,9 +411,78 @@ fn depth_of(v: &Value<Heap>) -> usize {
 }
 
 #[test]
-fn deep_values_copy_and_drop_in_a_small_stack() {
+fn map_growth_failure_keeps_the_index_and_take_needs_no_growth() {
+    for refusal in [0, 1] {
+        let alloc = blaze_own::testing::FailAt::never(heap());
+        let mut map = Map::new_in(&alloc);
+        let key = String::from_str_in("key", &alloc);
+        alloc.fail_at(alloc.seen() + refusal);
+        assert!(map.try_insert(key, Value::Null).is_err());
+        assert!(map.is_empty());
+        assert!(map.get("key").is_none());
+        assert!(ok(map.try_insert(String::from_str_in("key", &alloc), Value::Null)).is_none());
+        let before = alloc.seen();
+        let taken = map.take();
+        assert_eq!(alloc.seen(), before);
+        assert!(map.get("key").is_none());
+        assert_eq!(taken.position("key"), Some(0));
+    }
+}
+
+#[test]
+fn nested_map_clone_preserves_entries_and_sorted_index() {
+    let mut map = Map::new_in(heap());
+    map.insert(text("z"), Value::Null);
+    map.insert(text("m"), Value::Bool(true));
+    map.insert(text("a"), Value::Bool(false));
+    // Reinserting by key would collapse this pair and lose its sorted order.
+    map.insert_planted(text("a"), Value::Null, DataPlant::DuplicateOnHit);
+    let original = Value::array_from([Value::Map(map)], heap());
+    let copy = original.clone();
+    let source = some(some(original.at(0)).as_map());
+    let cloned = some(some(copy.at(0)).as_map());
+    assert!(cloned.iter().eq(source.iter()));
+    assert!(cloned.sorted().eq(source.sorted()));
+    assert_eq!(some(cloned.get("m")).as_bool(), Some(true));
+}
+
+#[test]
+fn builder_bounds_capacity_hints_and_walks_deep_values() {
+    deep_case(|| {
+        let mut build = crate::Build::new_in(heap(), heap());
+        build.start_map(usize::MAX);
+        assert_eq!(build.key(text("k")), Ok(()));
+        build.start_list(usize::MAX);
+        for _ in 0..4096 {
+            build.start_list(1);
+        }
+        build.value(Value::Null);
+        for _ in 0..4098 {
+            build.end();
+        }
+        assert!(!build.alloc_failed());
+        let doc = some(build.finish());
+        assert_eq!(depth_of(&doc), 4098);
+        assert_eq!(doc, doc.clone());
+    });
+}
+
+#[test]
+fn deep_values_clone() {
+    deep_case(|| {
+        for n in [4_000, 4_001] {
+            let original = deep(n);
+            let copy = original.clone();
+            assert_eq!(depth_of(&original), n);
+            assert_eq!(depth_of(&copy), n);
+        }
+    });
+}
+
+#[test]
+fn deep_values_copy_and_drop() {
     for n in [128, 1_000_000] {
-        small_stack(move || {
+        deep_case(move || {
             let v = deep(n);
             let copy = v.copy_in(heap());
             assert_eq!(depth_of(&copy), n);
@@ -310,9 +495,9 @@ fn deep_values_copy_and_drop_in_a_small_stack() {
 #[test]
 fn to_value_covers_the_standard_shapes() {
     let list = [1u8, 2, 3];
-    assert_eq!(list.to_value(heap()), value!(in heap(); [1, 2, 3]));
-    assert_eq!('é'.to_value(heap()), value!(in heap(); "é"));
-    assert_eq!(Some(1i64).to_value(heap()), value!(in heap(); 1));
+    assert_eq!(list.to_value(heap()), Value::array_from([1, 2, 3].map(|n| Value::from_in(&n, heap())), heap()));
+    assert_eq!('é'.to_value(heap()), Value::text("é", heap()));
+    assert_eq!(Some(1i64).to_value(heap()), Value::from_in(&1, heap()));
     assert_eq!(None::<i64>.to_value(heap()), Value::<Heap>::Null);
     assert_eq!(i64::MIN.to_value(heap()).as_i64(), Some(i64::MIN));
 }
@@ -323,9 +508,9 @@ enum MapBroken {
     /// A remove handed back another value than the model's.
     RemoveDiffers { key: &'static str, got: Option<u64>, want: Option<u64> },
     /// The sorted view is not the model's entries.
-    SortedDiffers { sorted: StdVec<(StdString, u64)>, want: StdVec<(StdString, u64)> },
+    SortedDiffers { sorted: String<Heap>, want: String<Heap> },
     /// Insertion order is not the order the model first saw the keys in.
-    OrderDiffers { order: StdVec<StdString>, want: StdVec<StdString> },
+    OrderDiffers { order: String<Heap>, want: String<Heap> },
     /// A lookup is not the model's.
     GetDiffers { key: &'static str },
 }
@@ -337,76 +522,86 @@ impl fmt::Display for MapBroken {
                 write!(f, "remove {key:?} gave {got:?}, unlike the model's {want:?}")
             }
             MapBroken::SortedDiffers { sorted, want } => {
-                write!(f, "the sorted view {sorted:?} differs from the model {want:?}")
+                write!(f, "the sorted view {sorted} differs from the model {want}")
             }
             MapBroken::OrderDiffers { order, want } => {
-                write!(f, "insertion order {order:?} differs from the model {want:?}")
+                write!(f, "insertion order {order} differs from the model {want}")
             }
             MapBroken::GetDiffers { key } => write!(f, "get {key:?} differs from the model"),
         }
     }
 }
 
-/// The map against a `BTreeMap` model under inserts and removes, in both orders; every insert
+/// The map against a sorted array of independent slots under inserts and removes, in both orders; every insert
 /// takes `plant` ([`NoPlant`] for the clean run).
 fn map_agrees(tape: &Tape, plant: impl Planted<DataPlant>) -> Result<(), Broken<MapBroken>> {
     let keys = ["a", "b", "c", "d", "aa", ""];
     let mut map = Map::new_in(heap());
-    let mut model: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut first_seen: StdVec<&str> = StdVec::new();
-    let ops = tape.vec(0..=24, "ops", |t| (t.coin("remove"), *t.one_of(&keys, "key"), t.range(0..100, "n")));
-    for (remove, key, n) in ops {
-        if remove {
-            let got = map.remove(key).and_then(|v| v.as_u64());
-            let want = model.remove(key);
-            if got != want {
-                return Err(Broken::Oracle(MapBroken::RemoveDiffers { key, got, want }));
-            }
-            first_seen.retain(|k| *k != key);
-        } else {
-            map.insert_planted(text(key), Value::Int(Int::from_u64(n)), plant);
-            if model.insert(key, n).is_none() {
-                first_seen.push(key);
+    let mut model = keys.map(|key| (key, None::<u64>));
+    model.sort_unstable();
+    with alloc = heap() {
+        let mut first_seen = cap::Vec::<&str>::new();
+        let ops = tape.vec(0..=24, "ops", |t| (t.coin("remove"), *t.one_of(&keys, "key"), t.range(0..100, "n")));
+        for (remove, key, n) in ops {
+            let (_, slot) = some(model.iter_mut().find(|(k, _)| *k == key));
+            if remove {
+                let got = map.remove(key).and_then(|v| v.as_u64());
+                let want = slot.take();
+                if got != want {
+                    return Err(Broken::Oracle(MapBroken::RemoveDiffers { key, got, want }));
+                }
+                first_seen.retain_mut(|k| *k != key);
+            } else {
+                map.insert_planted(text(key), Value::Int(Int::from_u64(n)), plant);
+                if slot.replace(n).is_none() {
+                    first_seen.push(key);
+                }
             }
         }
+        let mut sorted = cap::Vec::new();
+        sorted.extend_from_iter(map.sorted().map(|(k, v)| (k, v.as_u64().unwrap_or(u64::MAX))));
+        let mut want = cap::Vec::new();
+        want.extend_from_iter(model.iter().filter_map(|(k, v)| v.map(|n| (*k, n))));
+        if sorted != want {
+            return Err(Broken::Oracle(MapBroken::SortedDiffers {
+                sorted: format(heap(), format_args!("{sorted:?}")),
+                want: format(heap(), format_args!("{want:?}")),
+            }));
+        }
+        let mut order = cap::Vec::new();
+        order.extend_from_iter(map.iter().map(|(k, _)| k));
+        if order != first_seen {
+            return Err(Broken::Oracle(MapBroken::OrderDiffers {
+                order: format(heap(), format_args!("{order:?}")),
+                want: format(heap(), format_args!("{first_seen:?}")),
+            }));
+        }
     }
-    let sorted: StdVec<(StdString, u64)> =
-        map.sorted().map(|(k, v)| (k.to_string(), v.as_u64().unwrap_or(u64::MAX))).collect();
-    let want: StdVec<(StdString, u64)> = model.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    if sorted != want {
-        return Err(Broken::Oracle(MapBroken::SortedDiffers { sorted, want }));
-    }
-    let order: StdVec<StdString> = map.iter().map(|(k, _)| k.to_string()).collect();
-    let want: StdVec<StdString> = first_seen.iter().map(|k| k.to_string()).collect();
-    if order != want {
-        return Err(Broken::Oracle(MapBroken::OrderDiffers { order, want }));
-    }
-    for key in keys {
-        if map.get(key).and_then(Value::as_u64) != model.get(key).copied() {
+    for (key, want) in model {
+        if map.get(key).and_then(Value::as_u64) != want {
             return Err(Broken::Oracle(MapBroken::GetDiffers { key }));
         }
     }
     Ok(())
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the map, each with the invariant of the model oracle that must catch
-    /// it.
-    enum MapControl breaks MapBroken {
-        /// The map as it is.
-        None,
-        /// A present key inserted a second time: the sorted view has the key twice, or a remove
-        /// finds the stale copy first.
-        DuplicateOnHit => MapBroken::SortedDiffers { .. } | MapBroken::RemoveDiffers { .. },
-    }
-}
+impl Plant<MapBroken> for DataPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::DuplicateOnHit];
 
-impl MapControl {
-    /// The map's plant this control plants.
-    fn planted(self) -> DataPlant {
+    fn name(self) -> &'static str {
         match self {
-            MapControl::None => DataPlant::None,
-            MapControl::DuplicateOnHit => DataPlant::DuplicateOnHit,
+            Self::None => "None",
+            Self::DuplicateOnHit => "DuplicateOnHit",
+        }
+    }
+
+    fn breaks(self) -> Expect<MapBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::DuplicateOnHit => Expect::new("duplicate key or stale removal", |error| {
+                matches!(error, MapBroken::SortedDiffers { .. } | MapBroken::RemoveDiffers { .. })
+            }),
         }
     }
 }
@@ -418,5 +613,5 @@ fn the_map_agrees_with_a_model() {
 
 #[test]
 fn every_map_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(500), |tape, plant: MapControl| map_agrees(tape, plant.planted()));
+    controls(Config::cases(500), |tape, plant: DataPlant| map_agrees(tape, plant));
 }

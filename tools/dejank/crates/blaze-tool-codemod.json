@@ -1,0 +1,91 @@
+{
+  "crate": "blaze-tool-codemod",
+  "status": "clean",
+  "wave": 5,
+  "last_pr": 4192,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Eliminate missing-target false successes, incomplete walks, invalid UTF-8 panics, stale rewrite plans, non-atomic writes, and broken help rendering",
+      "mechanism": "Rejected missing explicit targets (including absolute --skip-tests paths), completed recursive walks with error propagation, checked UTF-8 before slicing, invalidated stale rewrite plans, switched writes to atomic publication, and fixed help output in codemod_command.rs.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Fix absolute file/directory target detection and reject directory-only suffixes on file targets",
+      "mechanism": "Aligned absolute path classification with filesystem metadata and rejected trailing directory-only suffixes when resolving file targets in codemod_command.rs.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Replace unchecked path slicing and expand finite-enum CLI error match",
+      "mechanism": "Replaced unchecked path slicing with checked prefix removal in resolve_target_scope and explicitly matched every CliError variant in run.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs",
+        "crates/blaze-tool-codemod/src/main.rs"
+      ]
+    },
+    {
+      "pr": 4087,
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound rewrite planning and protect source replacements.",
+      "mechanism": "Limit confined traversal and reserve 512 MiB for planning and previews. Refuse executable rewrites and recheck each source under its replacement lock before synced publication.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
+    },
+    {
+      "pr": 4192,
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Bound argument vector reservations.",
+      "mechanism": "Limit initial capacity for both CLI argument vectors while retaining every argument.",
+      "files": [
+        "crates/blaze-tool-codemod/src/main.rs",
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Check codemod setup and command results explicitly.",
+      "mechanism": "Replaced 20 unwrap/expect calls. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Thin CLI driver over blaze-codemod; Wave-3 H91 cross-crate seam audit complete (#3924, #3948). H331 static production audit. Bound argument vector reservations."
+  },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-codemod/src/main.rs — main() starts the process runtime via bstd::entry::run_with_heap_at and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
+  "conclusions": [
+    "All H41 P1 target, walk, UTF-8, atomic-write, and help issues fixed (#3924).",
+    "Absolute file/directory detection and trailing-slash file-target rejection closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed remaining unchecked slicing and finite-enum wildcard matching (#4048).",
+    "H216 covered source discovery, planning and apply. No P0 or P1 findings remain.",
+    "H252 reviewed CLI parsing, arena-backed plans, confined walks and locked replacements. No signature or listed Stage-0 issues found by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 1 to zero. No local compilation.",
+    "H360 P2 (src/codemod_command.rs, src/main.rs). Use guarded vectors for arguments, candidates, plans and source records. Build joined paths in cap::String and report source length conversion failures.",
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Replaced enum_from! with explicit CliError conversions and clarified the filesystem documentation.",
+    "H476 Static audit. Validate argument count, bytes and NULs before normalization, reject competing rewrite targets, and enforce the source size limit on rewritten files before publication. Added an ambiguous-scope regression and simplified the missing-target assertion."
+  ]
+}

@@ -9,8 +9,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fmt::Write as _,
-    fs::OpenOptions,
-    io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -192,15 +190,13 @@ pub(crate) fn classify_outcomes(outcomes: &[ModeOutcome]) -> DiffVerdict {
 
     // 3. Differential mode status divergence (e.g., JIT passed while AOT or compile-all failed).
     let any_ok = outcomes.iter().any(|o| o.status == 0);
-    let any_err = outcomes.iter().any(|o| o.status != 0);
-    if any_ok && any_err {
+    let first_failure = outcomes.iter().find(|o| o.status != 0);
+    if let (true, Some(failed)) = (any_ok, first_failure) {
         let mut detail = String::from("MODE_DIVERGENCE:");
         for out in outcomes {
             drop(write!(detail, " {}={}", out.mode.as_str(), out.status));
         }
-        if let Some(failed) = outcomes.iter().find(|o| o.status != 0) {
-            drop(write!(detail, "\n{}", failed.stderr));
-        }
+        drop(write!(detail, "\n{}", failed.stderr));
         let kind = SmithFailKind::ModeStatusDivergence;
         let cluster_id = failure_cluster_id(kind.tag(), &detail);
         let signature = normalize_failure_signature(kind.tag(), &detail);
@@ -214,8 +210,7 @@ pub(crate) fn classify_outcomes(outcomes: &[ModeOutcome]) -> DiffVerdict {
     }
 
     // 4. All modes failed -> classify as compile error vs runtime crash.
-    if any_err {
-        let first = &outcomes[0];
+    if let Some(first) = first_failure {
         let combined = format!("{}\n{}", first.stderr, first.stdout);
         let kind = if combined.contains("error[")
             || combined.contains("error:")
@@ -237,11 +232,9 @@ pub(crate) fn classify_outcomes(outcomes: &[ModeOutcome]) -> DiffVerdict {
     }
 
     // 5. All modes exited 0 -> compare `BLAZESMITH_CHECKSUM` + `DROPS` across all execution modes!
-    let digests: Vec<(RunMode, RuntimeDigest)> =
-        outcomes.iter().filter_map(|o| o.digest.map(|d| (o.mode, d))).collect();
-    if digests.len() >= 2 {
-        let (base_mode, base_digest) = digests[0];
-        for &(other_mode, other_digest) in &digests[1..] {
+    let mut digests = outcomes.iter().filter_map(|o| o.digest.map(|d| (o.mode, d)));
+    if let Some((base_mode, base_digest)) = digests.next() {
+        for (other_mode, other_digest) in digests {
             if other_digest != base_digest {
                 // Keep line 1 free of volatile hex/drop values so Stage-1/Stage-2 shrinking and
                 // signature clustering preserve the exact same `cluster_id` as unrelated code drops.
@@ -312,15 +305,17 @@ pub(crate) fn evaluate_source(
     pkg_name: &str,
     cfg: &OracleConfig,
     env: &[(String, OsString)],
+    generated: bool,
 ) -> DiffVerdict {
-    let Ok(tmp) = TempDir::new("blaze-smith-case-") else {
-        return DiffVerdict {
+    let tmp = match TempDir::new("blaze-smith-case-") {
+        Ok(tmp) => tmp,
+        Err(err) => return DiffVerdict {
             kind: SmithFailKind::RuntimeCrash,
             cluster_id: Some("runtime_crash-tmpdir".to_owned()),
             signature: Some("failed to create temp dir".to_owned()),
-            detail: "failed to create temp dir".to_owned(),
+            detail: format!("failed to create temp dir: {err}"),
             outcomes: Vec::new(),
-        };
+        },
     };
 
     let manifest = format!(
@@ -328,26 +323,42 @@ pub(crate) fn evaluate_source(
         cfg.edition.as_str()
     );
     let src_dir = tmp.path().join("src");
-    if std::fs::create_dir_all(&src_dir).is_err()
-        || std::fs::write(tmp.path().join("Cargo.toml"), manifest).is_err()
-        || std::fs::write(src_dir.join("main.rs"), source).is_err()
+    if let Err(err) = std::fs::create_dir_all(&src_dir)
+        .and_then(|()| std::fs::write(tmp.path().join("Cargo.toml"), manifest))
+        .and_then(|()| std::fs::write(src_dir.join("main.rs"), source))
     {
         return DiffVerdict {
             kind: SmithFailKind::RuntimeCrash,
             cluster_id: Some("runtime_crash-write".to_owned()),
             signature: Some("failed to write temp crate".to_owned()),
-            detail: "failed to write temp crate".to_owned(),
+            detail: format!("failed to write temp crate {}: {err}", tmp.path().display()),
             outcomes: Vec::new(),
         };
     }
 
     let env_refs = env_as_refs(env);
-    let mut outcomes = Vec::with_capacity(cfg.modes.len());
+    let mut outcomes = Vec::new();
     for &mode in &cfg.modes {
         let out = run_single_mode(tmp.path(), pkg_name, mode, cfg, &env_refs);
         outcomes.push(out);
     }
-    classify_outcomes(&outcomes)
+    let verdict = classify_outcomes(&outcomes);
+    let expects_digest = outcomes.iter().any(|o| o.digest.is_some())
+        || (cfg.edition == EditionMode::Rust2024 && generated);
+    if !verdict.kind.is_failure() && expects_digest {
+        if let Some(missing) = outcomes.iter().find(|o| o.mode != RunMode::Check && o.digest.is_none()) {
+            let detail = format!("missing runtime checksum in mode={}", missing.mode.as_str());
+            let kind = SmithFailKind::ChecksumDivergence;
+            return DiffVerdict {
+                cluster_id: Some(failure_cluster_id(kind.tag(), &detail)),
+                signature: Some(normalize_failure_signature(kind.tag(), &detail)),
+                kind,
+                detail,
+                outcomes,
+            };
+        }
+    }
+    verdict
 }
 
 fn run_single_mode(
@@ -425,8 +436,23 @@ fn run_logged_argv(
     mode: RunMode,
 ) -> ModeOutcome {
     let ended = child::run_logged(argv, cwd, env, log_stem, timeout);
-    let stdout = read_text_lossy(&log_stem.with_extension("out"));
-    let stderr = read_text_lossy(&log_stem.with_extension("err"));
+    let mut ended = ended;
+    let mut read_log = |ext: &str| {
+        let path = log_stem.with_extension(ext);
+        match read_text_lossy(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                let msg = format!("read {}: {err}", path.display());
+                ended = Err(match &ended {
+                    Err(previous) => format!("{previous}\n{msg}"),
+                    Ok(_) => msg,
+                });
+                String::new()
+            }
+        }
+    };
+    let stdout = read_log("out");
+    let stderr = read_log("err");
     let digest = parse_runtime_digest(&stdout);
     match ended {
         Ok(Ended::Exited(m)) => ModeOutcome {
@@ -480,8 +506,11 @@ impl ShrinkOracle for DifferentialShrinkOracle<'_> {
             .or_else(|| files.get("src/lib.rs"))
             .or_else(|| files.values().next())
             .map_or("", String::as_str);
-        let verdict = evaluate_source(src, self.pkg_name, self.cfg, self.env);
-        let wall_ms = verdict.outcomes.iter().map(|o| o.wall_ms).sum();
+        // Keep the checksum obligation while the shrink candidate still prints it.
+        let verdict = evaluate_source(
+            src, self.pkg_name, self.cfg, self.env, src.contains("BLAZESMITH_CHECKSUM="),
+        );
+        let wall_ms = verdict.outcomes.iter().map(|o| o.wall_ms).fold(0u64, u64::saturating_add);
         OracleVerdict {
             reproduced: verdict.kind.is_failure(),
             cluster_id: verdict.cluster_id,
@@ -529,9 +558,17 @@ pub(crate) fn run_fuzz_campaign(
     alloc: Alloc<'_>,
 ) -> Result<FuzzCampaignReport, String> {
     let env = inherited_blaze_env();
-    let seeds: Vec<u64> =
-        (0..count).map(|i| start_seed.wrapping_add(u64::try_from(i).unwrap_or(0))).collect();
-    let mut results: Vec<FuzzSeedResult> = Vec::with_capacity(count);
+    // fan_out also allocates an ordered result slot for each seed.
+    std::alloc::Layout::array::<Option<FuzzSeedResult>>(count)
+        .map_err(|e| format!("invalid --count {count} for ordered fuzz results: {e}"))?;
+    let mut results: Vec<FuzzSeedResult> = Vec::new();
+    results.try_reserve_exact(count)
+        .map_err(|e| format!("reserve {count} fuzz results: {e}"))?;
+    let mut seeds: Vec<u64> = Vec::new();
+    seeds.try_reserve_exact(count)
+        .map_err(|e| format!("reserve {count} seeds: {e}"))?;
+    let seed_count = u64::try_from(count).map_err(|e| format!("invalid --count {count}: {e}"))?;
+    seeds.extend((0..seed_count).map(|i| start_seed.wrapping_add(i)));
 
     fan_out(
         jobs.max(1),
@@ -539,7 +576,7 @@ pub(crate) fn run_fuzz_campaign(
         |&seed| {
             let (program, _rec) = generate_from_seed(seed, smith_cfg);
             let pkg = format!("smith_s{seed}");
-            let verdict = evaluate_source(&program.source, &pkg, oracle_cfg, &env);
+            let verdict = evaluate_source(&program.source, &pkg, oracle_cfg, &env, true);
             FuzzSeedResult { seed, program, verdict }
         },
         |res| results.push(res),
@@ -581,7 +618,7 @@ pub(crate) fn run_fuzz_campaign(
 
             // Stage 1: `blaze-sim::ShrinkerIn` tape shrinking (deletes unused feature spans!).
             let tape_shrunk = shrink_tape(seed, &initial_record, smith_cfg, 64, alloc, |cand| {
-                let v = evaluate_source(&cand.source, "smith_tshrink", oracle_cfg, &env);
+                let v = evaluate_source(&cand.source, "smith_tshrink", oracle_cfg, &env, true);
                 v.kind.is_failure() && v.cluster_id.as_deref() == Some(target_cid.as_str())
             });
 
@@ -596,6 +633,9 @@ pub(crate) fn run_fuzz_campaign(
             let report =
                 perses::shrink_single_file(&tape_shrunk.program.source, &target, &mut shrink_oracle, alloc);
 
+            if !report.reproduced_originally {
+                return Err(format!("failed to reproduce {target_cid} for seed {seed}"));
+            }
             if let Some(dir) = repro_dir {
                 let meta = ReproHeaderMeta {
                     original_crate: format!("blazesmith:seed={seed}"),
@@ -658,15 +698,15 @@ pub(crate) fn run_slice_batch(
 ) -> SliceBatchReport {
     let env = inherited_blaze_env();
     let indexed: Vec<(usize, &ExtractedSlice)> = slices.iter().enumerate().collect();
-    let mut outcomes: Vec<(usize, DiffVerdict)> = Vec::with_capacity(slices.len());
+    let mut outcomes = Vec::new();
 
     fan_out(
         jobs.max(1),
         &indexed,
         |&(idx, slice)| {
             let pkg = format!("slice_{idx}");
-            let verdict = evaluate_source(&slice.source, &pkg, oracle_cfg, &env);
-            (idx, verdict)
+            let verdict = evaluate_source(&slice.source, &pkg, oracle_cfg, &env, false);
+            (slice, verdict)
         },
         |res| outcomes.push(res),
     );
@@ -674,10 +714,9 @@ pub(crate) fn run_slice_batch(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut clusterer = FailureClusterer::new();
-    for (idx, verdict) in outcomes {
+    for (slice, verdict) in outcomes {
         if verdict.kind.is_failure() {
             failed += 1;
-            let slice = &slices[idx];
             let label = format!("{}::{}", slice.source_file, slice.target_fn);
             clusterer.record(verdict.kind.tag(), &verdict.detail, &label, &slice.source);
         } else {
@@ -703,7 +742,9 @@ pub(crate) fn minimize_standalone_file(
     alloc: Alloc<'_>,
 ) -> Result<(ShrinkReport<SmithFailKind>, String), String> {
     let env = inherited_blaze_env();
-    let initial = evaluate_source(source, "smith_min_init", oracle_cfg, &env);
+    let initial = evaluate_source(
+        source, "smith_min_init", oracle_cfg, &env, source.contains("BLAZESMITH_CHECKSUM="),
+    );
     if !initial.kind.is_failure() {
         return Err("input source did not fail under the configured Blaze oracle modes".to_owned());
     }
@@ -718,6 +759,9 @@ pub(crate) fn minimize_standalone_file(
     let mut files = BTreeMap::new();
     files.insert("src/main.rs".to_owned(), source.to_owned());
     let report = perses::shrink_crate(&files, "src/main.rs", &[], &target, &mut oracle, alloc);
+    if !report.reproduced_originally {
+        return Err(format!("failed to reproduce {}", report.cluster_id));
+    }
     let sig = initial.signature.unwrap_or_else(|| report.cluster_id.clone());
     Ok((report, sig))
 }
@@ -725,26 +769,25 @@ pub(crate) fn minimize_standalone_file(
 /// Appends a formatted `--add-canary` regression test to `canary_path` (e.g.,
 /// `crates/blaze-ladder/tests/canary_ladder.rs`) if a test with the same name is not already present.
 pub(crate) fn append_canary_to_file(canary_path: &Path, snippet: &str) -> Result<bool, String> {
-    if canary_path.exists() {
-        let existing = std::fs::read_to_string(canary_path)
-            .map_err(|e| format!("read canary file {}: {e}", canary_path.display()))?;
-        if let Some(fn_line) = snippet.lines().find(|l| l.starts_with("fn "))
-            && existing.contains(fn_line)
-        {
-            return Ok(false);
-        }
-    } else if let Some(parent) = canary_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create canary parent dir {}: {e}", parent.display()))?;
+    let parent = canary_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create canary parent dir {}: {e}", parent.display()))?;
+    let _guard = super::lock::directory(parent)
+        .map_err(|e| format!("lock canary directory {}: {e}", parent.display()))?;
+    let mut existing = match std::fs::read_to_string(canary_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("read canary file {}: {err}", canary_path.display())),
+    };
+    let header = snippet.lines().find(|l| l.starts_with("fn "))
+        .ok_or_else(|| "missing canary function header".to_owned())?;
+    if existing.lines().any(|line| line.trim() == header) {
+        return Ok(false);
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(canary_path)
-        .map_err(|e| format!("open canary file {}: {e}", canary_path.display()))?;
-    writeln!(file, "\n{snippet}")
-        .map_err(|e| format!("append canary test to {}: {e}", canary_path.display()))?;
+    existing.push('\n');
+    existing.push_str(snippet);
+    existing.push('\n');
+    super::atomic::write(canary_path, existing.as_bytes())
+        .map_err(|e| format!("publish canary test to {}: {e}", canary_path.display()))?;
     Ok(true)
 }

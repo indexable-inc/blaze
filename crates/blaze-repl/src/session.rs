@@ -25,31 +25,33 @@ use crate::state::{
     swap_survivor,
 };
 use crate::syntax::{
-    MetaCommand, ReplDefKey, Snippet, TokKind, TokenIter, canonical_token_text, classify_snippet,
-    infer_rhs_type_hint, infer_var_accesses,
+    ItemKind, MetaCommand, ReplDefKey, Snippet, TokKind, TokenIter, canonical_token_text, classify_snippet,
+    infer_rhs_type_hint, infer_var_accesses, needs_continuation,
 };
 use crate::{ReplEdition, ReplError};
 
-fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
+pub(super) fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
     let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
+    let mut digits = 0;
+    for byte in buf.iter_mut().rev() {
+        *byte = b'0' + u8::try_from(n % 10).unwrap_or_default();
+        digits += 1;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(s);
+    if let Some(bytes) = buf.get(buf.len().saturating_sub(digits)..) {
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            out.push_str(s);
+        }
     }
 }
 
 fn push_hex_byte(out: &mut CompactString, byte: u8) using alloc: Alloc<'_> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let buf = [b'0', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]];
+    let buf = blaze_hex::encode_array::<1, 2>(&[byte]);
     if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str("0x");
         out.push_str(s);
     }
 }
@@ -335,6 +337,12 @@ pub struct ReplSession {
     turn: u64,
 }
 
+impl Default for ReplSession {
+    fn default() -> Self {
+        Self::new(ReplEdition::default())
+    }
+}
+
 impl ReplSession {
     /// Start a new empty REPL session with zero allocations.
     pub const fn new(edition: ReplEdition) -> Self {
@@ -392,13 +400,54 @@ impl ReplSession {
     }
 
     /// Stage a snippet transactionally **without mutating** committed state.
+    /// Limit source before tokenization and bound replay history between resets.
+    /// After turn 4096 only read-only expressions and meta-commands remain available.
     pub fn stage(
         &self,
         raw_snippet: &str,
         opts: RenderOpts<'_>,
     ) -> Result<StagedCell, ReplError> using alloc: Alloc<'_> {
+        const MAX_SNIPPET_BYTES: usize = 64 * 1024;
+        const MAX_TURNS: u64 = 4096;
+        if raw_snippet.len() > MAX_SNIPPET_BYTES {
+            return Err(ReplError::SessionLimit);
+        }
+        if needs_continuation(raw_snippet) {
+            return Err(ReplError::Incomplete);
+        }
         let snippet = classify_snippet(raw_snippet);
-        let next_turn = self.turn + 1;
+        let limited = match &snippet {
+            Snippet::Empty | Snippet::Meta(_) => false,
+            Snippet::Expr { .. } => self.turn == u64::MAX,
+            Snippet::Stmts { .. } => self.turn >= MAX_TURNS,
+            Snippet::Item { .. } | Snippet::Binding { .. } => {
+                // Canonical use/impl keys can grow when tokens are separated.
+                // Count the actual key, and omit the definition being replaced.
+                let mut bytes = if let Snippet::Item { key, src } = &snippet {
+                    src.len().saturating_add(key.name.len())
+                } else {
+                    // The binding name and explicit type are slices of the source.
+                    // A synthesized type hint may instead be a short fixed string.
+                    raw_snippet.len() + 16
+                };
+                for item in self.items.iter() {
+                    if !matches!(&snippet, Snippet::Item { key, .. } if key == &item.key) {
+                        bytes = bytes.saturating_add(item.src.len()).saturating_add(item.key.name.len());
+                    }
+                }
+                for var in self.vars.iter() {
+                    if !matches!(&snippet, Snippet::Binding { name, .. } if name == &var.name) {
+                        bytes = bytes.saturating_add(var.name.len()).saturating_add(var.ty_text.len());
+                    }
+                }
+                self.turn >= MAX_TURNS || bytes > 8 * 1024 * 1024
+            }
+        };
+        if limited {
+            snippet.free();
+            return Err(ReplError::SessionLimit);
+        }
+        let next_turn = self.turn.saturating_add(1);
 
         match snippet {
             empty @ Snippet::Empty => Ok(StagedCell {
@@ -419,11 +468,15 @@ impl ReplSession {
                 rendered: None,
             }),
             Snippet::Item { key, src } => {
-                let mut cand_items = CompactVec::with_capacity(self.items.len() + 1);
+                let mut cand_items = CompactVec::with_capacity(
+                    self.items.len().saturating_add(1).min(crate::MAX_PREALLOC),
+                );
                 let mut replaced = false;
+                let mut affects_layout = defines_type(key.kind, src.as_str());
                 let new_hash = hash_item_tokens(src.as_str());
                 for item in self.items.iter() {
                     if item.key.kind == key.kind && item.key.name.as_str() == key.name.as_str() {
+                        affects_layout |= defines_type(item.key.kind, item.src.as_str());
                         cand_items.push(
                             ItemEntry {
                                 key: key.clone_in(),
@@ -449,7 +502,7 @@ impl ReplSession {
                 }
 
                 let mut stale_var_names = CompactVec::new();
-                if key.kind.affects_type_layout() {
+                if affects_layout {
                     let definitions = type_definitions(cand_items.as_slice());
                     for var in self.vars.iter() {
                         let expected = indexed_layout_hash(var.ty_text.as_str(), &definitions);
@@ -483,20 +536,7 @@ impl ReplSession {
                 })
             }
             Snippet::Binding { name, mutable, ty_text, rhs, src } => {
-                let uses_idx = infer_var_accesses(rhs.as_str(), self.vars.as_slice());
-                let mut var_uses = CompactVec::with_capacity(uses_idx.len());
-                for u in uses_idx.iter() {
-                    let v = &self.vars[u.var_index];
-                    var_uses.push(
-                        CellVarUse {
-                            name: CompactString::from_str(v.name.as_str()),
-                            ty_text: CompactString::from_str(v.ty_text.as_str()),
-                            layout_hash: v.layout_hash,
-                            access: u.access,
-                        },
-                    );
-                }
-                uses_idx.free();
+                let var_uses = self.cell_var_uses(rhs.as_str());
 
                 let resolved_ty = match &ty_text {
                     Some(explicit) => CompactString::from_str(explicit.as_str()),
@@ -543,6 +583,12 @@ impl ReplSession {
             Snippet::Expr { src } => {
                 let (var_uses, rendered) =
                     self.stage_eval_body(next_turn, src.as_str(), true, opts);
+                if self.turn >= MAX_TURNS && var_uses.iter().any(|u| u.access != VarAccess::Borrow) {
+                    src.free();
+                    var_uses.drop_with_alloc_elems(alloc);
+                    rendered.free();
+                    return Err(ReplError::SessionLimit);
+                }
                 Ok(StagedCell {
                     next_turn,
                     snippet: Snippet::Expr { src },
@@ -567,17 +613,11 @@ impl ReplSession {
         }
     }
 
-    fn stage_eval_body(
-        &self,
-        next_turn: u64,
-        src: &str,
-        is_expr: bool,
-        opts: RenderOpts<'_>,
-    ) -> (CompactVec<CellVarUse>, RenderedCell) using alloc: Alloc<'_> {
+    fn cell_var_uses(&self, src: &str) -> CompactVec<CellVarUse> using alloc: Alloc<'_> {
         let uses_idx = infer_var_accesses(src, self.vars.as_slice());
-        let mut var_uses = CompactVec::with_capacity(uses_idx.len());
-        for u in uses_idx.iter() {
-            let v = &self.vars[u.var_index];
+        let mut var_uses = CompactVec::with_capacity(uses_idx.len().min(crate::MAX_PREALLOC));
+        // Inference enumerates this same immutable slice.
+        for (u, v) in uses_idx.iter().filter_map(|u| self.vars.get(u.var_index).map(|v| (u, v))) {
             var_uses.push(
                 CellVarUse {
                     name: CompactString::from_str(v.name.as_str()),
@@ -588,7 +628,17 @@ impl ReplSession {
             );
         }
         uses_idx.free();
+        var_uses
+    }
 
+    fn stage_eval_body(
+        &self,
+        next_turn: u64,
+        src: &str,
+        is_expr: bool,
+        opts: RenderOpts<'_>,
+    ) -> (CompactVec<CellVarUse>, RenderedCell) using alloc: Alloc<'_> {
+        let var_uses = self.cell_var_uses(src);
         let dummy_src = CompactString::from_str(src);
         let temp_snippet = if is_expr {
             Snippet::Expr { src: dummy_src }
@@ -668,12 +718,13 @@ impl ReplSession {
             Snippet::Item { key, src } => {
                 var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
-                let affects_layout = key.kind.affects_type_layout();
+                let mut affects_layout = defines_type(key.kind, src.as_str());
                 let self_hash = hash_item_tokens(src.as_str());
                 let entry = ItemEntry { key, src, self_hash, defined_turn: next_turn };
 
-                if let Some(pos) = self.items.iter().position(|it| it.key == entry.key) {
-                    let old = replace_linear(&mut self.items[pos], entry);
+                if let Some(item) = self.items.as_mut_slice().iter_mut().find(|it| it.key == entry.key) {
+                    let old = replace_linear(item, entry);
+                    affects_layout |= defines_type(old.key.kind, old.src.as_str());
                     old.free();
                 } else {
                     self.items.push(entry);
@@ -723,11 +774,9 @@ impl ReplSession {
                     if let Some(pos) =
                         self.vars.iter().position(|v| v.name.as_str() == binding.name.as_str())
                     {
-                        let old = replace_linear(&mut self.vars[pos], binding);
-                        old.free();
-                    } else {
-                        self.vars.push(binding);
+                        self.vars.remove_shift(pos).free();
                     }
+                    self.vars.push(binding);
 
                     let slot = StateSlot {
                         name: CompactString::from_str(sb.name.as_str()),
@@ -791,8 +840,8 @@ impl ReplSession {
         }
         let mut removed = 0;
         for i in 0..self.vars.len() {
-            if evicted.get(removed).is_some_and(|slot| {
-                slot.name.as_str() == self.vars[i].name.as_str()
+            if evicted.get(removed).zip(self.vars.get(i)).is_some_and(|(slot, var)| {
+                slot.name.as_str() == var.name.as_str()
             }) {
                 removed += 1;
             } else if removed != 0 {
@@ -828,11 +877,11 @@ impl ReplSession {
     /// Deep-clone this session (items, vars, state table, edition, turn) into `alloc` for
     /// transactional multi-unit staging and rollback.
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        let mut items = CompactVec::with_capacity(self.items.len());
+        let mut items = CompactVec::with_capacity(self.items.len().min(crate::MAX_PREALLOC));
         for it in self.items.iter() {
             items.push(it.clone_in());
         }
-        let mut vars = CompactVec::with_capacity(self.vars.len());
+        let mut vars = CompactVec::with_capacity(self.vars.len().min(crate::MAX_PREALLOC));
         for v in self.vars.iter() {
             vars.push(v.clone_in());
         }
@@ -882,7 +931,7 @@ fn hash_item_tokens(src: &str) -> [u8; 32] using alloc: Alloc<'_> {
 }
 
 /// Compute a deterministic 32-byte BLAKE3 layout hash for `ty_text`, transitively incorporating
-/// the canonical token hashes of every session-defined `struct`/`enum`/`type` referenced by
+/// the canonical token hashes of every session-defined type or type function referenced by
 /// `ty_text` (and their referenced types, cycle-safe via a visited set).
 pub fn compute_type_layout_hash(
     ty_text: &str,
@@ -894,12 +943,34 @@ pub fn compute_type_layout_hash(
     digest
 }
 
+// Type functions share the function replacement key with ordinary functions.
+// Ignore tokens inside attributes and restricted visibility before the declaration.
+fn defines_type(kind: ItemKind, src: &str) -> bool {
+    if kind != ItemKind::Fn {
+        return kind.affects_type_layout();
+    }
+    let mut depth = 0usize;
+    let mut previous = "";
+    for token in TokenIter::new(src) {
+        if depth == 0 && token.text == "fn" {
+            return previous == "comptime";
+        }
+        match token.kind {
+            TokKind::OpenDelim => depth += 1,
+            TokKind::CloseDelim => depth = depth.saturating_sub(1),
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
+        }
+        previous = token.text;
+    }
+    false
+}
+
 // Share one name index across an entire stale-slot scan. Reverse insertion
 // preserves the first definition when two kinds have the same name.
 fn type_definitions(items: &[ItemEntry]) -> BTreeMap<&str, &ItemEntry> using alloc: Alloc<'_> {
     let mut definitions = BTreeMap::new();
     for item in items.iter().rev() {
-        if item.key.kind.affects_type_layout() {
+        if defines_type(item.key.kind, item.src.as_str()) {
             let _ = definitions.insert(item.key.name.as_str(), item);
         }
     }
@@ -990,6 +1061,12 @@ fn render_cargo_toml(
     out.push_str(edition.as_str());
     out.push_str("\"\n");
     out.push_str("publish = false\n\n");
+    // The session driver assembles main.rs independently of the staged cells.
+    // Select its IO grants from the same edition that selects the cell prelude.
+    out.push_str("[features]\nblaze_entry = []\n");
+    if edition == ReplEdition::Blaze2026_11 {
+        out.push_str("default = [\"blaze_entry\"]\n");
+    }
     out.push_str("[dependencies]\n");
     if let Some(api_path) = opts.blaze_api_path {
         out.push_str("blaze-api = { path = \"");
@@ -1002,11 +1079,10 @@ fn render_cargo_toml(
 fn render_defs_rs(items: &[ItemEntry]) -> CompactString using alloc: Alloc<'_> {
     let mut out = CompactString::new();
     out.push_str("// Generated by blaze-repl: persistent top-level definitions.\n");
-    out.push_str("#![allow(dead_code, unused_imports)]\n");
     for item in items {
-        out.push_str("\n");
+        out.push('\n');
         out.push_str(item.src.as_str());
-        out.push_str("\n");
+        out.push('\n');
     }
     out
 }
@@ -1021,45 +1097,78 @@ fn render_state_rt_rs() -> CompactString using alloc: Alloc<'_> {
          }\n\
          \n\
          pub struct ReplState {\n\
-             slots: Vec<(&'static str, Slot)>,\n\
+             host: crate::TurnHost,\n\
+             slots: ::alloc::vec::Vec<(&'static str, Slot, ::core::any::TypeId)>,\n\
+         }\n\
+         pub struct SplitSlot<'a>(&'a mut (&'static str, Slot, ::core::any::TypeId), &'a crate::TurnHost);\n\
+         // Slot access has no valid default. Fail the isolated turn before accessing erased storage.\n\
+         fn check_slot<T: 'static>(host: &crate::TurnHost, slot: &Slot, ty: ::core::any::TypeId, layout_hash: [u8; 32]) {\n\
+             if ty != ::core::any::TypeId::of::<T>() || slot.layout_hash != layout_hash {\n\
+                 host.exit(101);\n\
+             }\n\
+         }\n\
+         impl<'a> SplitSlot<'a> {\n\
+             pub fn into_mut<T: 'static>(self, name: &str, layout_hash: [u8; 32]) -> &'a mut T {\n\
+                 let (key, slot, ty) = self.0;\n\
+                 if *key != name { self.1.exit(101); }\n\
+                 check_slot::<T>(self.1, slot, *ty, layout_hash);\n\
+                 // Each view consumes a unique slot with the checked boxed type.\n\
+                 unsafe { &mut *slot.ptr.cast::<T>() }\n\
+             }\n\
+             pub fn into_ref<T: 'static>(self, name: &str, layout_hash: [u8; 32]) -> &'a T {\n\
+                 self.into_mut::<T>(name, layout_hash)\n\
+             }\n\
          }\n\
          \n\
          impl ReplState {\n\
-             pub fn new() -> Self { Self { slots: Vec::new() } }\n\
+             pub(crate) fn new(host: crate::TurnHost) -> Self { Self { host, slots: ::alloc::vec::Vec::new() } }\n\
              pub fn store<T: 'static>(&mut self, name: &'static str, value: T, layout_hash: [u8; 32]) {\n\
-                 unsafe fn drop_erased<T>(p: *mut u8) { unsafe { drop(Box::from_raw(p.cast::<T>())); } }\n\
-                 let ptr = Box::into_raw(Box::new(value)).cast::<u8>();\n\
+                 unsafe fn drop_erased<T>(p: *mut u8) { unsafe { ::core::mem::drop(::alloc::boxed::Box::from_raw(p.cast::<T>())); } }\n\
+                 let ptr = ::alloc::boxed::Box::into_raw(::alloc::boxed::Box::new(value)).cast::<u8>();\n\
                  let slot = Slot { layout_hash, ptr, drop_fn: drop_erased::<T> };\n\
-                 if let Some((_, old)) = self.slots.iter_mut().find(|(k, _)| *k == name) {\n\
-                     let prev = core::mem::replace(old, slot);\n\
+                 if let ::core::option::Option::Some(pos) = self.slots.iter().position(|(k, _, _)| *k == name) {\n\
+                     let (_, prev, _) = self.slots.remove(pos);\n\
+                     self.slots.push((name, slot, ::core::any::TypeId::of::<T>()));\n\
                      unsafe { (prev.drop_fn)(prev.ptr); }\n\
                  } else {\n\
-                     self.slots.push((name, slot));\n\
+                     self.slots.push((name, slot, ::core::any::TypeId::of::<T>()));\n\
                  }\n\
              }\n\
              pub fn borrow<T: 'static>(&self, name: &str, layout_hash: [u8; 32]) -> &T {\n\
-                 let (_, slot) = self.slots.iter().find(|(k, _)| *k == name)\n\
-                     .unwrap_or_else(|| panic!(\"missing REPL slot `{name}`\"));\n\
-                 assert_eq!(slot.layout_hash, layout_hash, \"stale layout hash for `{name}`\");\n\
+                 let (_, slot, ty) = self.slots.iter().find(|(k, _, _)| *k == name)\n\
+                     .unwrap_or_else(|| self.host.exit(101));\n\
+                 check_slot::<T>(&self.host, slot, *ty, layout_hash);\n\
                  unsafe { &*slot.ptr.cast::<T>() }\n\
              }\n\
              pub fn borrow_mut<T: 'static>(&mut self, name: &str, layout_hash: [u8; 32]) -> &mut T {\n\
-                 let (_, slot) = self.slots.iter_mut().find(|(k, _)| *k == name)\n\
-                     .unwrap_or_else(|| panic!(\"missing REPL slot `{name}`\"));\n\
-                 assert_eq!(slot.layout_hash, layout_hash, \"stale layout hash for `{name}`\");\n\
-                 unsafe { &mut *slot.ptr.cast::<T>() }\n\
+                 let entry = self.slots.iter_mut().find(|(k, _, _)| *k == name)\n\
+                     .unwrap_or_else(|| self.host.exit(101));\n\
+                 SplitSlot(entry, &self.host).into_mut::<T>(name, layout_hash)\n\
+             }\n\
+             pub fn split_mut<const N: usize>(&mut self, names: [&str; N]) -> [SplitSlot<'_>; N] {\n\
+                 let mut order: [usize; N] = ::core::array::from_fn(|i| i);\n\
+                 let name_at = |&i: &usize| names.get(i).copied().unwrap_or_else(|| self.host.exit(101));\n\
+                 order.sort_unstable_by_key(name_at);\n\
+                 let mut views: [::core::option::Option<SplitSlot<'_>>; N] = ::core::array::from_fn(|_| ::core::option::Option::None);\n\
+                 for entry in self.slots.iter_mut() {\n\
+                     if let ::core::result::Result::Ok(i) = order.binary_search_by_key(&entry.0, name_at) {\n\
+                         let view = order.get(i).and_then(|&j| views.get_mut(j)).unwrap_or_else(|| self.host.exit(101));\n\
+                         *view = ::core::option::Option::Some(SplitSlot(entry, &self.host));\n\
+                     }\n\
+                 }\n\
+                 views.map(|view| view.unwrap_or_else(|| self.host.exit(101)))\n\
              }\n\
              pub fn take<T: 'static>(&mut self, name: &str, layout_hash: [u8; 32]) -> T {\n\
-                 let pos = self.slots.iter().position(|(k, _)| *k == name)\n\
-                     .unwrap_or_else(|| panic!(\"missing REPL slot `{name}`\"));\n\
-                 assert_eq!(self.slots[pos].1.layout_hash, layout_hash, \"stale layout hash for `{name}`\");\n\
-                 let (_, slot) = self.slots.remove(pos);\n\
-                 unsafe { *Box::from_raw(slot.ptr.cast::<T>()) }\n\
+                 let (pos, (_, slot, ty)) = self.slots.iter().enumerate().find(|(_, entry)| entry.0 == name)\n\
+                     .unwrap_or_else(|| self.host.exit(101));\n\
+                 check_slot::<T>(&self.host, slot, *ty, layout_hash);\n\
+                 let (_, slot, _) = self.slots.remove(pos);\n\
+                 unsafe { *::alloc::boxed::Box::from_raw(slot.ptr.cast::<T>()) }\n\
              }\n\
          }\n\
-         impl Drop for ReplState {\n\
+         impl ::core::ops::Drop for ReplState {\n\
              fn drop(&mut self) {\n\
-                 while let Some((_, slot)) = self.slots.pop() {\n\
+                 while let ::core::option::Option::Some((_, slot, _)) = self.slots.pop() {\n\
                      unsafe { (slot.drop_fn)(slot.ptr); }\n\
                  }\n\
              }\n\
@@ -1091,132 +1200,199 @@ fn render_cell_rs(
     out.push_str("// Generated by blaze-repl: turn ");
     push_u64(&mut out, turn);
     out.push_str(" incremental cell.\n");
-    out.push_str("#![allow(unused_variables, unused_mut)]\n");
     out.push_str("use crate::defs::*;\n");
     out.push_str("use crate::state_rt::ReplState;\n\n");
     out.push_str("pub fn cell_");
     push_u64(&mut out, turn);
-    out.push_str("(state: &mut ReplState) -> Option<String> {\n");
+    // A user binding named state must not shadow the receiver of later calls.
+    let mut receiver = CompactString::from_str("state");
+    while var_uses.iter().any(|u| {
+        let name = u.name.as_str();
+        name.strip_prefix("r#").unwrap_or(name) == receiver.as_str()
+    }) {
+        receiver.push('_');
+    }
+    out.push('(');
+    out.push_str(receiver.as_str());
+    out.push_str(": &mut ReplState) -> ::core::option::Option<::alloc::string::String> {\n");
 
-    for u in var_uses {
+    // Taking a value removes a slot, so finish all moves before borrowing.
+    for u in var_uses.iter().filter(|u| u.access == VarAccess::Move) {
+        out.push_str("    let ");
+        out.push_str(u.name.as_str());
+        out.push_str(": ");
+        out.push_str(u.ty_text.as_str());
+        out.push_str(" = ");
+        out.push_str(receiver.as_str());
+        out.push_str(".take::<");
+        out.push_str(u.ty_text.as_str());
+        out.push_str(">(\"");
+        out.push_str(u.name.as_str());
+        out.push_str("\", ");
+        format_hash_literal(&mut out, &u.layout_hash);
+        out.push_str(");\n");
+    }
+    let borrows = var_uses.iter().filter(|u| u.access != VarAccess::Move);
+    let split = borrows.clone().any(|u| u.access == VarAccess::BorrowMut)
+        && borrows.clone().count() > 1;
+    if split {
+        out.push_str("    let [");
+        for u in borrows.clone() {
+            out.push_str(u.name.as_str());
+            out.push_str(", ");
+        }
+        out.push_str("] = ");
+        out.push_str(receiver.as_str());
+        out.push_str(".split_mut([");
+        for u in borrows.clone() {
+            out.push_str("\"");
+            out.push_str(u.name.as_str());
+            out.push_str("\", ");
+        }
+        out.push_str("]);\n");
+    }
+    for u in borrows {
         let name = u.name.as_str();
         let ty = u.ty_text.as_str();
-        match u.access {
-            VarAccess::Borrow => {
-                out.push_str("    let ");
-                out.push_str(name);
-                out.push_str(": &");
-                out.push_str(ty);
-                out.push_str(" = state.borrow::<");
-                out.push_str(ty);
-                out.push_str(">(\"");
-                out.push_str(name);
-                out.push_str("\", ");
-                format_hash_literal(&mut out, &u.layout_hash);
-                out.push_str(");\n");
-            }
-            VarAccess::BorrowMut => {
-                out.push_str("    let ");
-                out.push_str(name);
-                out.push_str(": &mut ");
-                out.push_str(ty);
-                out.push_str(" = state.borrow_mut::<");
-                out.push_str(ty);
-                out.push_str(">(\"");
-                out.push_str(name);
-                out.push_str("\", ");
-                format_hash_literal(&mut out, &u.layout_hash);
-                out.push_str(");\n");
-            }
-            VarAccess::Move => {
-                out.push_str("    let ");
-                out.push_str(name);
-                out.push_str(": ");
-                out.push_str(ty);
-                out.push_str(" = state.take::<");
-                out.push_str(ty);
-                out.push_str(">(\"");
-                out.push_str(name);
-                out.push_str("\", ");
-                format_hash_literal(&mut out, &u.layout_hash);
-                out.push_str(");\n");
-            }
+        let mutable = u.access == VarAccess::BorrowMut;
+        out.push_str("    let ");
+        out.push_str(name);
+        out.push_str(if mutable { ": &mut " } else { ": &" });
+        out.push_str(ty);
+        if split {
+            out.push_str(" = ");
+            out.push_str(name);
+            out.push_str(if mutable { ".into_mut::<" } else { ".into_ref::<" });
+        } else {
+            out.push_str(" = ");
+            out.push_str(receiver.as_str());
+            out.push_str(if mutable { ".borrow_mut::<" } else { ".borrow::<" });
         }
+        out.push_str(ty);
+        out.push_str(">(\"");
+        out.push_str(name);
+        out.push_str("\", ");
+        format_hash_literal(&mut out, &u.layout_hash);
+        out.push_str(");\n");
     }
 
     match snippet {
         Snippet::Item { .. } | Snippet::Empty | Snippet::Meta(_) => {
-            out.push_str("    let _ = state;\n");
-            out.push_str("    None\n");
+            out.push_str("    let _ = ");
+            out.push_str(receiver.as_str());
+            out.push_str(";\n");
+            out.push_str("    ::core::option::Option::None\n");
         }
         Snippet::Binding { name, ty_text, rhs, .. } => {
             let inferred_ty = new_binding
                 .map(|b| b.ty_text.as_str())
                 .filter(|t| *t != "_" && !t.is_empty());
             let ann = ty_text.as_ref().map(|t| t.as_str()).or(inferred_ty);
+            out.push_str("    let __bound_val");
             if let Some(ty) = ann {
-                out.push_str("    let __bound_val: ");
+                out.push_str(": ");
                 out.push_str(ty);
-                out.push_str(" = { ");
-                out.push_str(rhs.as_str());
-                out.push_str(" };\n");
-            } else {
-                out.push_str("    let __bound_val = { ");
-                out.push_str(rhs.as_str());
-                out.push_str(" };\n");
             }
+            out.push_str(" = { ");
+            out.push_str(rhs.as_str());
+            out.push_str("\n    };\n");
             let hash = new_binding.map_or([0u8; 32], |b| b.layout_hash);
-            out.push_str("    state.store(\"");
+            out.push_str("    ");
+            out.push_str(receiver.as_str());
+            out.push_str(".store(\"");
             out.push_str(name.as_str());
             out.push_str("\", __bound_val, ");
             format_hash_literal(&mut out, &hash);
             out.push_str(");\n");
-            out.push_str("    None\n");
+            out.push_str("    ::core::option::Option::None\n");
         }
         Snippet::Expr { src } => {
             out.push_str("    let __val = { ");
             out.push_str(src.as_str());
-            out.push_str(" };\n");
-            out.push_str("    Some(format!(\"{:?}\", &__val))\n");
+            out.push_str("\n    };\n");
+            out.push_str("    ::core::option::Option::Some(::alloc::fmt::format(::core::format_args!(\"{:?}\", &__val)))\n");
         }
         Snippet::Stmts { src } => {
             out.push_str("    {\n        ");
             out.push_str(src.as_str());
             out.push_str("\n    }\n");
-            out.push_str("    None\n");
+            out.push_str("    ::core::option::Option::None\n");
         }
     }
 
+    receiver.free();
     out.push_str("}\n");
     out
 }
+
+// Descendants of defs see private items. The anonymous const isolates generated
+// module names even if a user defines a type named cell_1.
+const CELL_MODULES_START: &str = r#"extern crate alloc;
+mod state_rt;
+struct Runner;
+
+#[cfg(feature = "blaze_entry")]
+type TurnHost = ::std::host::Host;
+#[cfg(feature = "blaze_entry")]
+fn main(cx: &Cx, out: Out, host: Host) -> Result<(), ::std::out::OutError> {
+    Runner::run(state_rt::ReplState::new(host), |text| {
+        out.write(cx, text)?;
+        out.flush(cx)
+    })
+}
+
+#[cfg(not(feature = "blaze_entry"))]
+struct TurnHost;
+#[cfg(not(feature = "blaze_entry"))]
+impl TurnHost {
+    fn exit(&self, status: i32) -> ! { ::std::process::exit(status) }
+}
+#[cfg(not(feature = "blaze_entry"))]
+fn main() -> ::std::io::Result<()> {
+    ::std::panic::catch_unwind(|| {
+        use ::std::io::Write;
+        Runner::run(state_rt::ReplState::new(TurnHost), |text| {
+            let mut out = ::std::io::stdout().lock();
+            out.write_all(text.as_bytes())?;
+            out.flush()
+        })
+    }).unwrap_or_else(|_| ::std::process::exit(101))
+}
+
+#[path = ""]
+mod defs {
+    ::core::include!("defs.rs");
+    const _: () = {
+"#;
+const CELL_MODULES_END: &str = r#"        impl crate::Runner {
+            pub(crate) fn run<E>(
+                mut state: crate::state_rt::ReplState,
+                mut emit: impl ::core::ops::FnMut(&str) -> ::core::result::Result<(), E>,
+            ) -> ::core::result::Result<(), E> {
+"#;
+const RUN_END: &str = "    ::core::result::Result::Ok(())\n            }\n        }\n    };\n}\n";
 
 fn render_main_rs(turn: u64) -> CompactString using alloc: Alloc<'_> {
     let mut out = CompactString::new();
     out.push_str("// Generated by blaze-repl: turn ");
     push_u64(&mut out, turn);
     out.push_str(" isolated entry harness.\n");
-    out.push_str("mod defs;\n");
-    out.push_str("mod state_rt;\n");
-    out.push_str("mod cell;\n\n");
-    out.push_str("fn main() {\n");
-    out.push_str("    let mut state = state_rt::ReplState::new();\n");
-    out.push_str("    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell::cell_");
+    out.push_str(CELL_MODULES_START);
+    out.push_str("        #[path = \"cell.rs\"] mod cell;\n");
+    out.push_str(CELL_MODULES_END);
+    out.push_str("    if let ::core::option::Option::Some(val) = cell::cell_");
     push_u64(&mut out, turn);
-    out.push_str("(&mut state)));\n");
-    out.push_str("    match res {\n");
-    out.push_str("        Ok(Some(val)) => println!(\"{val}\"),\n");
-    out.push_str("        Ok(None) => {}\n");
-    out.push_str("        Err(_) => std::process::exit(101),\n");
+    out.push_str("(&mut state) {\n");
+    out.push_str("        emit(&val)?;\n        emit(\"\\n\")?;\n");
     out.push_str("    }\n");
-    out.push_str("}\n");
+    out.push_str(RUN_END);
     out
 }
 
 /// Render `src/main.rs` for a multi-turn incremental REPL session crate where each committed
 /// state-modifying turn lives in its own immutable `src/cell_<turn>.rs` module (hitting Blaze's
-/// item-level cache across turns), followed by `turn_marker`, followed by `active_turns` under
-/// `catch_unwind` isolation emitting `value_marker` before the final evaluated value.
+/// item-level cache across turns), followed by `turn_marker`, followed by `active_turns`
+/// emitting `value_marker` before the final evaluated value in the isolated process.
 pub fn render_session_main_rs(
     replay_turns: &[u64],
     active_turns: &[u64],
@@ -1225,26 +1401,19 @@ pub fn render_session_main_rs(
 ) -> CompactString using alloc: Alloc<'_> {
     let mut out = CompactString::new();
     out.push_str("// Generated by blaze-repl: incremental multi-turn session entry.\n");
-    out.push_str("#![allow(dead_code, unused_imports)]\n");
-    out.push_str("mod defs;\n");
-    out.push_str("mod state_rt;\n");
-    let mut replayed = BTreeSet::new();
-    for &t in replay_turns {
-        replayed.insert(t);
-        out.push_str("mod cell_");
-        push_u64(&mut out, t);
-        out.push_str(";\n");
-    }
-    for &t in active_turns {
-        if !replayed.contains(&t) {
-            out.push_str("mod cell_");
+    out.push_str(CELL_MODULES_START);
+    let mut declared = BTreeSet::new();
+    for &t in replay_turns.iter().chain(active_turns.iter()) {
+        if declared.insert(t) {
+            out.push_str("        #[path = \"cell_");
+            push_u64(&mut out, t);
+            out.push_str(".rs\"] mod cell_");
             push_u64(&mut out, t);
             out.push_str(";\n");
         }
     }
-    replayed.free();
-    out.push_str("\nfn main() {\n");
-    out.push_str("    let mut state = state_rt::ReplState::new();\n");
+    declared.free();
+    out.push_str(CELL_MODULES_END);
     for &t in replay_turns {
         out.push_str("    let _ = cell_");
         push_u64(&mut out, t);
@@ -1252,38 +1421,47 @@ pub fn render_session_main_rs(
         push_u64(&mut out, t);
         out.push_str("(&mut state);\n");
     }
-    out.push_str("    {\n");
-    out.push_str("        use std::io::Write as _;\n");
-    out.push_str("        let _ = std::io::stdout().flush();\n");
-    out.push_str("    }\n");
-    out.push_str("    print!(\"");
-    out.push_str(turn_marker);
-    out.push_str("\");\n");
-    out.push_str("    {\n");
-    out.push_str("        use std::io::Write as _;\n");
-    out.push_str("        let _ = std::io::stdout().flush();\n");
-    out.push_str("    }\n");
-    out.push_str("    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
-    out.push_str("        let mut last: Option<String> = None;\n");
+    out.push_str("    emit(\"\")?;\n    emit(\"");
+    for c in turn_marker.escape_debug() {
+        out.push(c);
+    }
+    out.push_str("\")?;\n");
+    out.push_str("    use ::core;\n    let res = {\n");
+    out.push_str("        let mut last: core::option::Option<::alloc::string::String> = ::core::option::Option::None;\n");
     for &t in active_turns {
-        out.push_str("        if let Some(v) = cell_");
+        out.push_str("        if let ::core::option::Option::Some(v) = cell_");
         push_u64(&mut out, t);
         out.push_str("::cell_");
         push_u64(&mut out, t);
-        out.push_str("(&mut state) { last = Some(v); }\n");
+        out.push_str("(&mut state) { last = ::core::option::Option::Some(v); }\n");
     }
     out.push_str("        last\n");
-    out.push_str("    }));\n");
+    out.push_str("    };\n");
     out.push_str("    match res {\n");
-    out.push_str("        Ok(Some(val)) => {\n");
-    out.push_str("            print!(\"");
-    out.push_str(value_marker);
-    out.push_str("{val}\");\n");
+    out.push_str("        ::core::option::Option::Some(val) => {\n");
+    out.push_str("            emit(\"");
+    for c in value_marker.escape_debug() {
+        out.push(c);
+    }
+    out.push_str("\")?;\n            emit(&val)?;\n");
     out.push_str("        }\n");
-    out.push_str("        Ok(None) => {}\n");
-    out.push_str("        Err(_) => std::process::exit(101),\n");
+    out.push_str("        ::core::option::Option::None => emit(\"\")?,\n");
     out.push_str("    }\n");
-    out.push_str("}\n");
+    out.push_str(r#"    use ::core::ops::{Bound, RangeBounds};
+    match crate::completion().end_bound() {
+        Bound::Included(text) | Bound::Excluded(text) => emit(text)?,
+        Bound::Unbounded => {}
+    }
+"#);
+    out.push_str(RUN_END);
+    // blaze-tool-repl appends print!("..."); before the last brace. Capture
+    // its literal with a builtin so both editions use the same checked writer.
+    // Without a driver the open range has no completion marker.
+    out.push_str(r#"fn completion() -> impl ::core::ops::RangeBounds<&'static str> {
+    use ::core::concat as print;
+    return ..
+}
+"#);
     out
 }
 
@@ -1294,12 +1472,9 @@ pub fn split_repl_output<'a>(
     turn_marker: &str,
     value_marker: &str,
 ) -> (&'a str, Option<&'a str>) {
-    let active = match raw_stdout.rfind(turn_marker) {
-        Some(pos) => &raw_stdout[pos + turn_marker.len()..],
-        None => raw_stdout,
-    };
-    match active.rfind(value_marker) {
-        Some(pos) => (&active[..pos], Some(&active[pos + value_marker.len()..])),
+    let active = raw_stdout.rsplit_once(turn_marker).map_or(raw_stdout, |(_, tail)| tail);
+    match active.rsplit_once(value_marker) {
+        Some((output, value)) => (output, Some(value)),
         None => (active, None),
     }
 }

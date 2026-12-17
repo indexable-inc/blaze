@@ -39,10 +39,9 @@
 //!
 //! # `no_std`
 //!
-//! The code names only `core` and blaze-own. `std` is linked for one reason: a builder's output
-//! is `std`'s vector ([`RecordBytes`], what `Writer<Alloc>` hands back). It goes when
-//! `RecordBytes` is `blaze_own::Vec<u8, Alloc>` (each builder on `Writer<Own<Alloc>>`), one port
-//! with the crates that hold it (blaze-ladder, blaze-scope, blaze-expand, blaze-zir).
+//! Builders use capability containers for scratch storage. Their output, [`RecordBytes`],
+//! still links `std` because `Writer<Alloc>` returns a standard vector. Changing that type
+//! also requires porting callers such as blaze-ladder and blaze-expand that construct it.
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool)]
@@ -51,6 +50,18 @@
 // `RecordBytes` names `std`'s vector; see the crate docs.
 #[cfg(not(test))]
 extern crate std;
+
+// Use the same layout metadata as blaze_format::record! and field!. Call
+// inside an inline const so a missing field is a compile-time error.
+struct RecordOffsets<R, const N: usize>(core::marker::PhantomData<R>);
+
+impl<R: 'static, const N: usize> RecordOffsets<R, N> {
+    const fn field(name: &str) -> usize {
+        let offset = blaze_format::declared::Reflected::<R>::offset::<N>(name);
+        assert!(offset != usize::MAX, "missing record field");
+        offset
+    }
+}
 
 mod column;
 mod crate_graph;

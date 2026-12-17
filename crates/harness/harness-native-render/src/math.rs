@@ -9,8 +9,10 @@
 //!
 //! A sans-IO core over RaTeX: [`Formulas`] is the memory of what was typeset, owned by whoever sets words (the painter,
 //! the chat) and handed in; nothing is kept per thread.
+use crate::numeric::to_f32;
+use crate::vector::Scratch;
 use blaze_hash::{Fnv1a64, HashMap};
-use blaze_own::{Alloc, Rc, String, Vec};
+use blaze_own::{Alloc, DropWith, Rc, cap, replace_linear};
 use blaze_text::{Put, Show, Shown, Writes};
 use ratex_font::katex_ttf_glyph_char;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
@@ -46,7 +48,7 @@ pub enum Item<'a> {
     Rule { rect: [f32; 4], ink: Option<[f32; 4]> },
     /// An outline at `at` (a radical, a tall delimiter, a stretchy arrow), filled or stroked; `key` names its shape (an
     /// FNV-1a of its steps' bits: [`shape_key`]).
-    Path { at: [f32; 2], segs: Vec<PathSeg, Alloc<'a>>, fill: bool, ink: Option<[f32; 4]>, key: u64 },
+    Path { at: [f32; 2], segs: Scratch<'a, PathSeg>, fill: bool, ink: Option<[f32; 4]>, key: u64 },
 }
 
 /// A formula laid out: how wide it is, and how far it reaches above and below its baseline, in ems.
@@ -55,8 +57,62 @@ pub struct Typeset<'a> {
     pub width: f32,
     pub height: f32,
     pub depth: f32,
-    pub items: Vec<Item<'a>, Alloc<'a>>,
+    pub items: Scratch<'a, Item<'a>>,
 }
+
+/// A cache key or diagnostic. Both can outlive a lookup and must drop on eviction.
+pub struct FormulaText<'a> {
+    text: cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> FormulaText<'a> {
+    fn new(source: &str, alloc: Alloc<'a>) -> Self {
+        Self { text: with alloc = alloc { cap::String::from_str(source) }, alloc }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl Drop for FormulaText<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
+    }
+}
+
+impl Clone for FormulaText<'_> {
+    fn clone(&self) -> Self {
+        Self::new(self.as_str(), self.alloc)
+    }
+}
+
+impl core::fmt::Debug for FormulaText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl core::borrow::Borrow<str> for FormulaText<'_> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl core::hash::Hash for FormulaText<'_> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(self.as_str(), state);
+    }
+}
+
+impl PartialEq for FormulaText<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for FormulaText<'_> {}
 
 /// Why a formula did not typeset.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,9 +120,9 @@ pub enum MathError<'a> {
     /// Its source is empty (or only spaces).
     Empty,
     /// The typesetter could not read it: its own words for why.
-    Unreadable(String<Alloc<'a>>),
+    Unreadable(FormulaText<'a>),
     /// The typesetter panicked on it (where panics do not unwind, the app stops instead).
-    Panicked,
+    Panicked(FormulaText<'a>),
     /// It came out as more marks than [`MAX_ITEMS`].
     TooMany { items: usize },
     /// It came out with no width, or a size that is not a number.
@@ -77,8 +133,8 @@ impl Show for MathError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             MathError::Empty => out.str("nothing to typeset"),
-            MathError::Unreadable(why) => out.str(why),
-            MathError::Panicked => out.str("the typesetter panicked on it"),
+            MathError::Unreadable(why) => out.str(why.as_str()),
+            MathError::Panicked(why) => out.str("the typesetter panicked: ").str(why.as_str()),
             MathError::TooMany { items } => {
                 out.int(*items).str(" marks, more than the ").int(MAX_ITEMS).str(" a formula may draw")
             }
@@ -102,7 +158,7 @@ pub type Formula<'a> = Result<Rc<Typeset<'a>, Alloc<'a>>, MathError<'a>>;
 pub struct Formulas<'a> {
     alloc: Alloc<'a>,
     now: u64,
-    styles: [HashMap<String<Alloc<'a>>, (Formula<'a>, u64), Alloc<'a>>; 2],
+    styles: [HashMap<FormulaText<'a>, (Formula<'a>, u64), Alloc<'a>>; 2],
 }
 
 impl<'a> Formulas<'a> {
@@ -120,10 +176,11 @@ impl<'a> Formulas<'a> {
     /// The source did not parse, or was empty, or came out too large to draw ([`MathError`]).
     pub fn typeset(&mut self, tex: &str, display: bool) -> Formula<'a> {
         let tex = tex.trim();
-        let style = usize::from(display);
-        self.now += 1;
+        let [text, big] = &mut self.styles;
+        let style = if display { big } else { text };
+        self.now = self.now.saturating_add(1);
         let now = self.now;
-        if let Some((done, used)) = self.styles[style].get_mut(tex) {
+        if let Some((done, used)) = style.get_mut(tex) {
             *used = now;
             return done.clone();
         }
@@ -134,17 +191,22 @@ impl<'a> Formulas<'a> {
             let mut oldest: Option<(u64, usize, &str)> = None;
             for (s, set) in self.styles.iter().enumerate() {
                 for (k, (_, used)) in set.iter() {
-                    if oldest.is_none_or(|(u, _, _)| *used < u) {
-                        oldest = Some((*used, s, k.as_str()));
+                    let candidate = (*used, s, k.as_str());
+                    if oldest.map_or(true, |prior| candidate < prior) {
+                        oldest = Some(candidate);
                     }
                 }
             }
             if let Some((_, s, k)) = oldest {
-                let k = String::from_str_in(k, alloc);
-                self.styles[s].remove(k.as_str());
+                let k = FormulaText::new(k, alloc);
+                if let Some(set) = self.styles.get_mut(s) {
+                    set.remove(k.as_str());
+                }
             }
         }
-        self.styles[style].insert(String::from_str_in(tex, alloc), (done.clone(), now));
+        let [text, big] = &mut self.styles;
+        let style = if display { big } else { text };
+        style.insert(FormulaText::new(tex, alloc), (done.clone(), now));
         done
     }
 }
@@ -162,13 +224,22 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
         Ok(to_display_list(&layout(&nodes, &options)))
     }));
     let list = run
-        .map_err(|_| MathError::Panicked)?
-        .map_err(|why: std::string::String| MathError::Unreadable(String::from_str_in(&why, alloc)))?;
+        .map_err(|payload| {
+            let why = if let Some(message) = payload.downcast_ref::<&str>() {
+                FormulaText::new(message, alloc)
+            } else if let Some(message) = payload.downcast_ref::<std::string::String>() {
+                FormulaText::new(message, alloc)
+            } else {
+                FormulaText::new(&format!("non-text panic payload {:?}", payload.as_ref().type_id()), alloc)
+            };
+            MathError::Panicked(why)
+        })?
+        .map_err(|why: std::string::String| MathError::Unreadable(FormulaText::new(&why, alloc)))?;
     if list.items.len() > MAX_ITEMS {
         return Err(MathError::TooMany { items: list.items.len() });
     }
     let ink = |c: Color| (c != Color::BLACK).then_some([c.r, c.g, c.b, c.a]);
-    let mut items = Vec::with_capacity_in(list.items.len(), alloc);
+    let mut items = Scratch::with_capacity(list.items.len(), alloc);
     for item in &list.items {
         items.push(match item {
             DisplayItem::GlyphPath { x, y, scale, font, char_code, color } => {
@@ -177,23 +248,26 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
                 let id = Katex::parse(font)
                     .filter(|f| !matches!(f, Katex::CjkRegular | Katex::CjkFallback | Katex::EmojiFallback))
                     .unwrap_or(Katex::MainRegular);
-                Item::Glyph { font: id, ch: katex_ttf_glyph_char(id, *char_code), at: [*x as f32, *y as f32], em: *scale as f32, ink: ink(*color) }
+                Item::Glyph { font: id, ch: katex_ttf_glyph_char(id, *char_code), at: [to_f32(*x), to_f32(*y)], em: to_f32(*scale), ink: ink(*color) }
             }
             DisplayItem::Line { x, y, width, thickness, color, .. } => {
-                Item::Rule { rect: [*x as f32, (*y - *thickness * 0.5) as f32, *width as f32, *thickness as f32], ink: ink(*color) }
+                Item::Rule { rect: [to_f32(*x), to_f32(*y - *thickness * 0.5), to_f32(*width), to_f32(*thickness)], ink: ink(*color) }
             }
             DisplayItem::Rect { x, y, width, height, color } => {
-                Item::Rule { rect: [*x as f32, *y as f32, *width as f32, *height as f32], ink: ink(*color) }
+                Item::Rule { rect: [to_f32(*x), to_f32(*y), to_f32(*width), to_f32(*height)], ink: ink(*color) }
             }
             DisplayItem::Path { x, y, commands, fill, color } => {
-                let mut segs = Vec::with_capacity_in(commands.len(), alloc);
-                segs.extend(commands.iter().map(seg));
-                let key = shape_key(&segs);
-                Item::Path { at: [*x as f32, *y as f32], segs, fill: *fill, ink: ink(*color), key }
+                if commands.len() > MAX_ITEMS {
+                    return Err(MathError::TooMany { items: commands.len() });
+                }
+                let mut segs = Scratch::with_capacity(commands.len(), alloc);
+                segs.extend_from_iter(commands.iter().map(seg));
+                let key = shape_key(segs.as_slice());
+                Item::Path { at: [to_f32(*x), to_f32(*y)], segs, fill: *fill, ink: ink(*color), key }
             }
         });
     }
-    let set = Typeset { width: list.width as f32, height: list.height as f32, depth: list.depth as f32, items };
+    let set = Typeset { width: to_f32(list.width), height: to_f32(list.height), depth: to_f32(list.depth), items };
     if !(set.width.is_finite() && set.height.is_finite() && set.depth.is_finite()) || set.width <= 0.0 {
         return Err(MathError::NothingToDraw);
     }
@@ -204,7 +278,7 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
 /// (the painter caches a drawn outline by it).
 #[must_use]
 pub fn shape_key(segs: &[PathSeg]) -> u64 {
-    let pts = |h: Fnv1a64, ps: &[[f32; 2]]| ps.iter().fold(h, |h, p| h.u32_le(p[0].to_bits()).u32_le(p[1].to_bits()));
+    let pts = |h: Fnv1a64, ps: &[[f32; 2]]| ps.iter().fold(h, |h, &[x, y]| h.u32_le(x.to_bits()).u32_le(y.to_bits()));
     segs.iter()
         .fold(Fnv1a64::new(), |h, s| match *s {
             PathSeg::Move(p) => pts(h.byte(0), &[p]),
@@ -218,11 +292,11 @@ pub fn shape_key(segs: &[PathSeg]) -> u64 {
 
 fn seg(c: &PathCommand) -> PathSeg {
     match *c {
-        PathCommand::MoveTo { x, y } => PathSeg::Move([x as f32, y as f32]),
-        PathCommand::LineTo { x, y } => PathSeg::Line([x as f32, y as f32]),
-        PathCommand::QuadTo { x1, y1, x, y } => PathSeg::Quad([x1 as f32, y1 as f32], [x as f32, y as f32]),
+        PathCommand::MoveTo { x, y } => PathSeg::Move([to_f32(x), to_f32(y)]),
+        PathCommand::LineTo { x, y } => PathSeg::Line([to_f32(x), to_f32(y)]),
+        PathCommand::QuadTo { x1, y1, x, y } => PathSeg::Quad([to_f32(x1), to_f32(y1)], [to_f32(x), to_f32(y)]),
         PathCommand::CubicTo { x1, y1, x2, y2, x, y } => {
-            PathSeg::Cubic([x1 as f32, y1 as f32], [x2 as f32, y2 as f32], [x as f32, y as f32])
+            PathSeg::Cubic([to_f32(x1), to_f32(y1)], [to_f32(x2), to_f32(y2)], [to_f32(x), to_f32(y)])
         }
         PathCommand::Close => PathSeg::Close,
     }
@@ -267,31 +341,34 @@ mod tests {
     /// A fraction is its numerator over its denominator with a rule between: glyphs and a rule, reaching above and
     /// below the baseline.
     #[test]
-    fn a_fraction_typesets_to_glyphs_over_a_rule() {
-        let set = formulas().typeset("\\frac{a}{b}", true).unwrap();
+    fn a_fraction_typesets_to_glyphs_over_a_rule() -> Result<(), MathError<'static>> {
+        let set = formulas().typeset("\\frac{a}{b}", true)?;
         let rules = || set.items.iter().filter_map(|i| if let Item::Rule { rect, .. } = i { Some(*rect) } else { None });
         assert_eq!(rules().count(), 1, "one bar: {:?}", set.items);
-        let bar = rules().next().unwrap();
         let at = |c: char| {
-            set.items.iter().find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None }).unwrap()
+            set.items.iter().find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None })
         };
-        let rules = [bar];
-        assert!(at('a')[1] < rules[0][1] && rules[0][1] < at('b')[1], "a above the bar above b (y runs down): {:?}", set.items);
+        assert!(matches!(
+            (at('a'), rules().next(), at('b')),
+            (Some(a), Some(bar), Some(b)) if a[1] < bar[1] && bar[1] < b[1]
+        ), "a above the bar above b (y runs down): {:?}", set.items);
         assert!(set.width > 0.0 && set.height > 0.0 && set.depth > 0.0);
+        Ok(())
     }
 
     /// Display style sets a sum's limits above and below it, text style beside it; a stretchy arrow and tall delimiters
     /// draw outlines (a radical is glyphs from KaTeX's Size fonts and a rule, at any height).
     #[test]
-    fn display_style_stacks_limits_and_a_root_draws_an_outline() {
+    fn display_style_stacks_limits_and_a_root_draws_an_outline() -> Result<(), MathError<'static>> {
         let mut f = formulas();
         let src = "\\sum_{i=1}^{n} i";
-        let (d, t) = (f.typeset(src, true).unwrap(), f.typeset(src, false).unwrap());
+        let (d, t) = (f.typeset(src, true)?, f.typeset(src, false)?);
         assert!(d.height + d.depth > t.height + t.depth, "stacked limits make it taller: {d:?} against {t:?}");
         for src in ["\\xrightarrow{abc}", "\\left(\\begin{matrix}a\\\\b\\\\c\\\\d\\\\e\\end{matrix}\\right)"] {
-            let set = f.typeset(src, true).unwrap();
+            let set = f.typeset(src, true)?;
             assert!(set.items.iter().any(|i| matches!(i, Item::Path { .. })), "{src}: {set:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -304,19 +381,20 @@ mod tests {
     /// The same source is the same formula, remembered (a streaming reply asks for it every frame); the one used longest
     /// ago is forgotten first when the memory is full.
     #[test]
-    fn a_formula_is_remembered_and_the_oldest_is_forgotten_first() {
+    fn a_formula_is_remembered_and_the_oldest_is_forgotten_first() -> Result<(), MathError<'static>> {
         use blaze_text::Writes;
         let mut f = formulas();
-        let (a, b) = (f.typeset(" x^2 ", false).unwrap(), f.typeset("x^2", false).unwrap());
+        let (a, b) = (f.typeset(" x^2 ", false)?, f.typeset("x^2", false)?);
         assert!(Rc::ptr_eq(&a, &b), "trimmed, then remembered");
-        assert_ne!(*f.typeset("x^2", true).unwrap(), *a, "display style is another formula");
-        let old = f.typeset("b", false).unwrap();
+        assert_ne!(*f.typeset("x^2", true)?, *a, "display style is another formula");
+        let old = f.typeset("b", false)?;
         for i in 0..MEMO_CAP {
             let src = blaze_text::text_in(blaze_own::testing::heap().alloc(), |o| o.str("x_{").int(i).str("}"));
-            f.typeset(&src, false).unwrap();
-            assert!(Rc::ptr_eq(&a, &f.typeset("x^2", false).unwrap()), "the formula in use is kept as {i} more come");
+            f.typeset(&src, false)?;
+            assert!(Rc::ptr_eq(&a, &f.typeset("x^2", false)?), "the formula in use is kept as {i} more come");
         }
-        assert!(!Rc::ptr_eq(&old, &f.typeset("b", false).unwrap()), "the one not used since went");
+        assert!(!Rc::ptr_eq(&old, &f.typeset("b", false)?), "the one not used since went");
+        Ok(())
     }
 
     #[test]

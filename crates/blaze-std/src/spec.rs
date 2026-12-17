@@ -144,10 +144,14 @@ pub enum Provider {
 }
 
 impl Provider {
-    const NAMES: [&'static str; 3] = ["real", "fake", "replay"];
+    const NAMES: [&'static str; 3] = [Self::Real.name(), Self::Fake.name(), Self::Replay.name()];
 
-    pub fn name(self) -> &'static str {
-        Provider::NAMES[self as usize]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Fake => "fake",
+            Self::Replay => "replay",
+        }
     }
 
     fn of(at: usize) -> Provider {
@@ -179,8 +183,16 @@ impl Layer {
     const ALL: [Layer; 3] = [Layer::Record, Layer::Overlay, Layer::Ask];
     const NAMES: [&'static str; 3] = ["record", "overlay", "ask"];
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Record => 0,
+            Self::Overlay => 1,
+            Self::Ask => 2,
+        }
+    }
+
     pub fn name(self) -> &'static str {
-        Layer::NAMES[self as usize]
+        Layer::NAMES[self.index()]
     }
 }
 
@@ -188,11 +200,11 @@ impl Layers {
     pub const NONE: Layers = Layers(0);
 
     pub fn with(self, layer: Layer) -> Layers {
-        Layers(self.0 | 1 << layer as u8)
+        Layers(self.0 | 1 << layer.index())
     }
 
     pub fn has(self, layer: Layer) -> bool {
-        self.0 & 1 << layer as u8 != 0
+        self.0 & 1 << layer.index() != 0
     }
 
     /// Each layer in the set, in [`Layer`]'s order: the order they are written in.
@@ -386,7 +398,18 @@ impl<A: Allocator + Clone> RunSpec<A> {
             let (line, col) = error.line_col(bytes);
             match error.what {
                 What::DuplicateKey => SpecError::Duplicate { key: key_at(bytes, error.at, alloc.clone()), line, col },
-                _ => SpecError::Json { error, line, col },
+                What::Utf8
+                | What::TooLarge { .. }
+                | What::TooDeep { .. }
+                | What::End { .. }
+                | What::Unexpected { .. }
+                | What::Control { .. }
+                | What::BadEscape { .. }
+                | What::LoneSurrogate
+                | What::LeadingZero
+                | What::NumberTooLong { .. }
+                | What::IntegerOutOfRange
+                | What::FloatOutOfRange => SpecError::Json { error, line, col },
             }
         })?;
         let root = Cursor::root(&value, alloc.clone());
@@ -597,7 +620,7 @@ fn read_stream<A: Allocator + Clone>(at: &Cursor<'_, '_, A>) -> Result<Stream<A>
                 Err(why) => Err(file.invalid("path", &why)),
             }
         }),
-        _ => match at.one_of(&["inherit", "null"])? {
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) => match at.one_of(&["inherit", "null"])? {
             0 => Ok(Stream::Inherit),
             _ => Ok(Stream::Null),
         },
@@ -650,10 +673,10 @@ fn read_scope<A: Allocator + Clone>(key: &str, at: &Cursor<'_, '_, A>, alloc: A)
         "dir" => at.fields(|f| {
             let path_at = f.cursor("path")?;
             let path: String<A> = path_at.get()?;
-            if path.as_str() != crate::grant::START_FOLDER
-                && let Err(why) = Path::new(path.as_str())
-            {
-                return Err(path_at.invalid("folder", &why));
+            if path.as_str() != crate::grant::START_FOLDER {
+                if let Err(why) = Path::new(path.as_str()) {
+                    return Err(path_at.invalid("folder", &why));
+                }
             }
             Ok(Scope::Dir { path, write: f.take("write")? })
         }),

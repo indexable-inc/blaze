@@ -1,11 +1,12 @@
 //! `clone-in-loop` (`blaze::clone_in_loop`): warns by default on `.clone()` / `Clone::clone(..)`
-//! inside `for`/`while`/`loop` bodies, suggesting borrowing `&T`, `Copy` handles/IDs, or `Soa<T>`.
+//! inside `for`/`while`/`loop` bodies, suggesting borrowing `&T`, `Copy` handles/IDs, or `bstd::cap::Soa<C>`.
 //!
 //! Exempt in test code (`TestBits::ANY`) and locally suppressible with
 //! `#[allow(blaze::clone_in_loop)]` / `#[expect(blaze::clone_in_loop)]` /
 //! `#![allow(blaze::clone_in_loop)]`.
 
-use crate::rules::scope_track::{is_locally_allowed, path_start};
+use crate::loop_tokens::terminal_target;
+use crate::rules::scope_track::{is_locally_allowed, path_start, piped_path};
 use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Template, TestBits};
 
@@ -14,13 +15,12 @@ pub(crate) const RULE: Module = Module {
     template: Template::CloneInLoop,
     name: "clone-in-loop",
     lint: "clone_in_loop",
-    version: 1,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "clone-in-loop",
         message: "`.clone()` inside a loop can copy heap data or contend on refcounts every \
-                  iteration: prefer borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` \
-                  (`#[allow(blaze::clone_in_loop)]` to silence)",
+                  iteration: prefer borrowing `&T`, `Copy` handles/IDs, or `bstd::cap::Soa<C>`",
     }],
 };
 
@@ -35,10 +35,14 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         if !is_locally_allowed(view, i, "clone_in_loop") {
             sink.report(view.span(i - 1, i + 2), CLONE_IN_LOOP);
         }
+    } else if view.after_pipe(i) && terminal_target(view, i) {
+        if !is_locally_allowed(view, i, "clone_in_loop") {
+            sink.report(view.span(i, i), CLONE_IN_LOOP);
+        }
     } else if tok.after_colons()
         && i >= 3
         && view.is_ident(i - 3, "Clone")
-        && view.punct(i + 1, b'(')
+        && (view.punct(i + 1, b'(') || (terminal_target(view, i) && piped_path(view, i - 3)))
         && !is_locally_allowed(view, i, "clone_in_loop")
     {
         let start = path_start(view, i - 3);
@@ -73,6 +77,20 @@ mod tests {
     }
 
     #[test]
+    fn piped_clones_require_a_runtime_loop_and_a_complete_target() {
+        let text = "fn f() { loop { x |> clone |> consume; x |> core::clone::Clone::clone;
+            comptime { x.clone(); } x |> clone::other; x |> clone!(); let f = Clone::clone; } }";
+        assert_eq!(found(R, text, FILE), [
+            ("clone-in-loop", "clone"), ("clone-in-loop", "core::clone::Clone::clone")
+        ]);
+        none(R, &[
+            "pub comptime fn f() -> type { loop { x |> clone; x.clone(); } }",
+            "fn f() { inline for x in fields { x |> clone; } }",
+            "fn f() { loop { x | > clone; } }",
+        ]);
+    }
+
+    #[test]
     fn flags_clone_inside_all_loop_kinds() {
         assert!(
             found(R, "fn f(xs: &[String]) { for x in xs { let _ = x.clone(); } }", FILE)
@@ -98,8 +116,7 @@ mod tests {
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("borrowing `&T`"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("Soa<T>"), "msg: {}", msg.as_str());
-        assert!(msg.as_str().contains("#[allow(blaze::clone_in_loop)]"), "msg: {}", msg.as_str());
+        assert!(msg.as_str().contains("bstd::cap::Soa<C>"), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -113,6 +130,7 @@ mod tests {
                 "fn f(xs: &[String], ids: &[EntityId]) { for x in xs { use_str(x.as_str()); } for &id in ids { use_id(id); } }",
                 // `for` iterator expression runs once before the loop.
                 "fn f(xs: &Vec<u32>) { for x in xs.clone() { let _ = x; } }",
+                "fn unroll() { inline for f in fields { let _ = f.clone(); } }",
                 // `impl Trait for Type`, `for<'a>`, `for const` are not runtime loops.
                 "impl Clone for Foo { fn clone(&self) -> Self { Self { a: self.a.clone() } } }",
                 "fn f<F: for<'a> Fn(&'a str)>(s: &String) { let _ = s.clone(); }",
